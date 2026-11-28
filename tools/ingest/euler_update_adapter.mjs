@@ -8,7 +8,7 @@ import {isNumericObject} from './numeric_objects.mjs';
 const host=globalThis,apply=Reflect.apply,descriptor=Object.getOwnPropertyDescriptor,prototype=Object.getPrototypeOf;
 const hasOwn=Object.hasOwn,freeze=Object.freeze,create=Object.create,source=Function.prototype.toString;
 const get=WeakMap.prototype.get,set=WeakMap.prototype.set,has=WeakSet.prototype.has,add=WeakSet.prototype.add;
-const setHas=Set.prototype.has,setAdd=Set.prototype.add,F64=Float64Array,U8=Uint8Array,SetType=Set;
+const setHas=Set.prototype.has,setAdd=Set.prototype.add,F64=Float64Array,U8=Uint8Array,SetType=Set,WeakMapType=WeakMap;
 const decode=host.atob,charCode=String.prototype.charCodeAt,isInteger=Number.isSafeInteger;
 const kernels=new WeakMap(),plans=new WeakMap(),owners=new WeakMap(),numbers=new WeakMap(),sourceClasses=new WeakMap(),dataObjects=new WeakSet(),statistics=new WeakMap();
 const own=(object,key)=>{if(object==null)return null;const d=descriptor(object,key);return d && hasOwn(d,'value')?d:null;};
@@ -62,33 +62,45 @@ function sameDescriptor(actual,expected){
   return hasOwn(actual,'value')===hasOwn(expected,'value') && actual.value===expected.value &&
     actual.get===expected.get && actual.set===expected.set;
 }
-function numeric(object,name,record,writable=false){
+function numeric(object,name,record,writable=false,classes=null){
   const witness=lookup(numbers,object);
   if(!witness || witness.name!==name)return null;
   const cls=witness.record?.classes[name]??lookup(sourceClasses,witness.Class);
   if(record && cls!==record.classes[name])return null;
-  if(!cls || prototype(object)!==cls.proto || prototype(cls.proto)!==cls.parent)return null;
-  if(name==='Euler')for(const key of ['x','y','z']){
-    if(descriptor(object,key) || !sameDescriptor(descriptor(cls.proto,key),cls.properties[key]))return null;
+  if(!cls || prototype(object)!==cls.proto)return null;
+  // All source witnesses are ordinary allocations. No callback can run during
+  // this admission pass, so shared class descriptors need one check per class.
+  let checked=classes && lookup(classes,cls);
+  if(!checked){
+    if(prototype(cls.proto)!==cls.parent)return null;
+    if(name==='Euler')for(const key of ['x','y','z']){
+      if(!sameDescriptor(descriptor(cls.proto,key),cls.properties[key]))return null;
+    }
+    const key=name==='Euler'?'set':'setFromEuler';
+    checked={inherited:descriptor(cls.proto,key)};
+    if(classes)apply(set,classes,[cls,checked]);
   }
-  const keys=name==='Euler'?fields:quaternionFields,values=[];
+  if(name==='Euler' && (descriptor(object,'x') || descriptor(object,'y') || descriptor(object,'z')))return null;
+  // The kernel completely overwrites each quaternion. Its four writable
+  // destinations need proof but their previous numbers need no snapshot.
+  const keys=name==='Euler'?fields:quaternionFields,values=name==='Euler'?[]:null;
   for(let i=0;i<keys.length;i++){
     const d=own(object,keys[i]);if(!d || typeof d.value!=='number' || writable && !d.writable)return null;
-    values[i]=d.value;
+    if(values)values[i]=d.value;
   }
-  return {cls,values};
+  return {cls,values,inherited:checked.inherited};
 }
-function velocityValues(speed){
+function velocityValues(speed,classes){
   // Pinned Vector3 allocations store their public components as own values.
   // Accept only those cells. Replaced accessors must run in the source loop.
   if(isTransformNumeric(speed)){
     const x=data(speed,'x'),y=data(speed,'y'),z=data(speed,'z');
     if(typeof x==='number' && typeof y==='number' && typeof z==='number')return [x,y,z];
   }
-  return numeric(speed,'Euler',null,false)?.values;
+  return numeric(speed,'Euler',null,false,classes)?.values;
 }
-function method(object,key,cls){
-  const value=descriptor(object,key)??descriptor(cls.proto,key),expected=cls.properties[key];
+function method(object,key,proof){
+  const value=descriptor(object,key)??proof.inherited,expected=proof.cls.properties[key];
   return !!value && hasOwn(value,'value') && value.value===expected?.value && typeof value.value==='function';
 }
 function input(group,bound,plan,scale){
@@ -104,16 +116,18 @@ function input(group,bound,plan,scale){
   }
   if(!isInteger(count) || count<0 || count>root.record.maxRows || count>data(children,'length'))return null;
   const {stride}=root.record;
-  const state=new F64(count*stride),entries=[],targets=new SetType(),speeds=[];
+  const workspace=count && root.record.kernel?.reserveF64(count*stride,plan.operations.length);
+  const state=workspace?workspace.views[0]:new F64(count*stride);
+  const entries=[],targets=new SetType(),speeds=[],classes=new WeakMapType();
   for(let i=0;i<count;i++){
     const child=data(children,i),owner=lookup(owners,child);
     if(!owner || owner.record!==root.record || apply(setHas,targets,[child]) ||
       data(child,'rotation')!==owner.rotation || data(child,'quaternion')!==owner.quaternion)return null;
     apply(setAdd,targets,[child]);
-    const euler=numeric(owner.rotation,'Euler',root.record,true),quaternion=numeric(owner.quaternion,'Quaternion',root.record,true);
+    const euler=numeric(owner.rotation,'Euler',root.record,true,classes),quaternion=numeric(owner.quaternion,'Quaternion',root.record,true,classes);
     const order=own(owner.rotation,'_order');
     if(!euler || !quaternion || !order || !order.writable ||
-      !method(owner.rotation,'set',euler.cls) || !method(owner.quaternion,'setFromEuler',quaternion.cls) ||
+      !method(owner.rotation,'set',euler) || !method(owner.quaternion,'setFromEuler',quaternion) ||
       data(owner.rotation,'_onChangeCallback')!==owner.callback ||
       apply(setHas,targets,[owner.rotation]) || apply(setHas,targets,[owner.quaternion]))return null;
     let orderIndex=-1;
@@ -125,7 +139,7 @@ function input(group,bound,plan,scale){
       if(j>0 && !apply(has,dataObjects,[speed]))return null;
       speed=data(speed,plan.path[j]);
     }
-    const velocity=velocityValues(speed);if(!velocity)return null;
+    const velocity=velocityValues(speed,classes);if(!velocity)return null;
     speeds[i]=speed;
     const offset=i*stride,ops=plan.operations;
     for(let j=0;j<3;j++){
@@ -135,12 +149,13 @@ function input(group,bound,plan,scale){
       state[offset+j+3]=step;
     }
     state[offset+6]=orderIndex;
-    entries[i]={rotation:owner.rotation,quaternion:owner.quaternion,order:order.value,offset};
+    entries[i]=owner;
   }
   // Read-only speeds can be shared, but none may alias ANY output, including
   // a future target. Otherwise earlier source writes could change later reads.
   for(let i=0;i<speeds.length;i++)if(apply(setHas,targets,[speeds[i]]))return null;
-  return {record:root.record,state,count,entries};
+  if(workspace)for(let i=0;i<plan.operations.length;i++)workspace.views[1][i]=plan.operations[i];
+  return {record:root.record,workspace,state,count,entries};
 }
 function kernel(record){
   if(!record.attempted){
@@ -148,7 +163,7 @@ function kernel(record){
     try{
       const binary=apply(decode,host,[record.base64]),bytes=new U8(binary.length);
       for(let i=0;i<binary.length;i++)bytes[i]=apply(charCode,binary,[i]);
-      record.kernel=instantiateNumericKernel(bytes,{resolveMath:()=>math});
+      record.kernel=instantiateNumericKernel(bytes,{resolveMath:()=>math,residentF64:true});
     }catch{record.failure='EULER_UPDATE_INITIALIZATION';}
     record.base64=null;
   }
@@ -169,15 +184,15 @@ export function tryEulerUpdateLoop(group,bound,token,scale){
     runtime=kernel(prepared.record);if(!runtime)return fallback(prepared.record.failure);
     if(!platform())return fallback('EULER_UPDATE_PLATFORM');
     if(!initialized && !(prepared=input(group,bound,plan,scale)))return fallback('EULER_UPDATE_GUARD');
-    runtime.run(prepared.state,plan.operations,prepared.count);
+    if(prepared.workspace)prepared.workspace.run(prepared.count);
+    else runtime.run(prepared.state,plan.operations,prepared.count);
   }catch{return fallback(runtime?.diagnostics.lastGuardFailure??'EULER_UPDATE_EXECUTION');}
   // Publication is outside the fallback catch. Each destination is a witnessed
   // ordinary allocation with writable own cells, and every callback that would
   // run was proven to be the exact inlined source rotation callback.
   for(let i=0;i<prepared.entries.length;i++){
-    const entry=prepared.entries[i],offset=entry.offset;
+    const entry=prepared.entries[i],offset=i*prepared.record.stride;
     for(let j=0;j<3;j++)entry.rotation[fields[j]]=prepared.state[offset+j];
-    entry.rotation._order=entry.order;
     for(let j=0;j<4;j++)entry.quaternion[quaternionFields[j]]=prepared.state[offset+3+j];
   }
   stats.wasmCalls++;stats.objects+=prepared.count;stats.lastFailure=null;return true;

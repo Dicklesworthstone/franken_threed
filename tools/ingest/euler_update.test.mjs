@@ -308,3 +308,25 @@ test('effectful, shadowed and unresolved source variants are left untouched',()=
     base+';eval("0");',
   ])assert.equal(specializeEulerUpdateLoops(source,{runtimeModule:'./runtime.mjs'}).changed,false,source);
 });
+
+test('shared resident rows adopt the operands of each call site and recheck overridden classes on the next frame',()=>{
+  const {api,actual,expected}=pair(compiled.api,12);
+  for(const count of [12,12,5,12]){
+    api.mixed(actual,count);sourceMixed(expected,count);same(actual,expected);
+    api.scaled(actual,0.75);sourceScaled(expected,0.75);same(actual,expected);
+  }
+  assert.equal(api.diagnostics(actual).wasmCalls,8);
+  const calls=[0,0],prototypes=[api.Euler.prototype,reference.Euler.prototype];
+  const original=prototypes.map(proto=>Object.getOwnPropertyDescriptor(proto,'x'));
+  try{
+    for(let i=0;i<2;i++)Object.defineProperty(prototypes[i],'x',{...original[i],
+      get(){calls[i]++;return original[i].get.call(this);}});
+    api.scaled(actual,0.5);sourceScaled(expected,0.5);same(actual,expected);
+    assert.ok(calls[0]>0);assert.equal(calls[0],calls[1]);
+    assert.equal(api.diagnostics(actual).wasmCalls,8);
+  }finally{
+    for(let i=0;i<2;i++)Object.defineProperty(prototypes[i],'x',original[i]);
+  }
+  api.scaled(actual,0.5);sourceScaled(expected,0.5);same(actual,expected);
+  assert.equal(api.diagnostics(actual).wasmCalls,9);
+});
