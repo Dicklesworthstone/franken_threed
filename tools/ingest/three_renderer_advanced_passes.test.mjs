@@ -137,9 +137,9 @@ test('pinned Afterimage swaps physical histories without replacing earlier sampl
     [first.texture, second.texture]);
 });
 
-test('required supersampling capture rejects hooks and shadow/custom-sort paths before target retention', async t => {
+test('required supersampling capture rejects hooks and frozen-shadow/custom-sort paths before target retention', async t => {
   for (const mutate of [f => { f.mesh.onBeforeRender = () => {}; }, f => { f.camera.updateMatrixWorld = () => {}; },
-    f => { f.r.shadowMap.enabled = true; }, f => { f.r.setOpaqueSort(() => 0); }]) {
+    f => { f.r.shadowMap.enabled = true; f.r.shadowMap.autoUpdate = false; }, f => { f.r.setOpaqueSort(() => 0); }]) {
     const f = await make(t); f.r.setRenderTarget(f.write); mutate(f);
     const target = f.r._targets.capture(f.write), targets = f.r._targets.size;
     assert.throws(() => renderThreePassScene(f.r, f.scene, f.camera), {code: 'F3D_RENDERER_UNSUPPORTED'});

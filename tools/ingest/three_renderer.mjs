@@ -40,6 +40,7 @@ import {createThreeBackendOperations} from './three_backend_operations.mjs';
 import {createThreePassSnapshots, captureThreeArrayCamera, captureThreeCamera, captureThreeBackground, updateThreeCameraProjection} from './three_pass_snapshot.mjs';
 import {captureThreeMaterialState, captureThreeLodSource} from './three_material_snapshot.mjs';
 import {createThreePassInstances} from './three_pass_instances.mjs';
+import {createThreePassShadows} from './three_pass_shadows.mjs';
 import {threeWebGPUStencilValue} from './three_program_stencil.mjs';
 import {registerThreePassState, captureThreePassState, finishThreePassState, requiresThreePassCamera, getThreePassExcludedObjects} from './three_pass_state.mjs';
 import {registerThreeGpuComputation} from './three_gpu_computation.mjs';
@@ -210,7 +211,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
     if (backgroundState?.nativeSceneProfile) return backgroundState.nativeSceneProfile.key;
     const selected = backgroundState ? backgroundState.background : scene.background;
     const background = isScene && selected !== null && selected !== undefined && !selected.isColor;
-    return `${isScene && scene.fog ? 1 : 0}${isScene && scene.environment ? 1 : 0}${background ? 1 : 0}${renderer.shadowMap.enabled ? 1 : 0}${renderer._needsGlobalClipping?.() ? 1 : 0}`;
+    return `${isScene && scene.fog ? 1 : 0}${isScene && scene.environment ? 1 : 0}${background ? 1 : 0}${(backgroundState?.shadowMapEnabled ?? renderer.shadowMap.enabled) ? 1 : 0}${renderer._needsGlobalClipping?.() ? 1 : 0}`;
   }
   /** Preparation-time traversal for options that depend on materials. */
   function needsClipping(scene, overrideMaterial = scene.isScene === true ? scene.overrideMaterial : null, nodeFrame = null, materialFrame = null) {
@@ -315,7 +316,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
               fog: passOptions?.backgroundState?.nativeSceneProfile ? null : sourceScene && scene.fog ? {} : null,
               environment: passOptions?.backgroundState?.nativeSceneProfile ? null : sourceScene && scene.environment ? {} : null,
               background: background ? {} : null,
-              shadow: (passOptions?.backgroundState?.nativeSceneProfile?.shadows ?? owner.shadowMap.enabled) ? {} : null,
+              shadow: (passOptions?.backgroundState?.nativeSceneProfile?.shadows ?? passOptions?.backgroundState?.shadowMapEnabled ?? owner.shadowMap.enabled) ? {} : null,
               clipping: clipping || previous?.clipping ? owner._clippingControls ?? clippingControls : null,
             }); } catch (error) {
               // The scene gained/lost fog, environment or background while the
@@ -460,6 +461,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       this._passSnapshots = createThreePassSnapshots(THREE, {targets: this._targets});
       this._passInstances = createThreePassInstances(THREE, {maxBytes: sceneLimits.maxInstanceBytes ?? 128 * 1024 * 1024,
         maxMeshes: sceneLimits.maxInstanceMeshes ?? Math.min(maxBindings, 4096)});
+      this._passShadows = createThreePassShadows(THREE);
       this._programUniformSnapshots = createThreeProgramUniformSnapshots(THREE, {maxMaterials: maxBindings});
       this._nodeProgramSupport = null;
       this._nodeBackgrounds = null;
@@ -730,6 +732,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       this._wanted.clear();
       dispose(() => this._passSnapshots.dispose());
       dispose(() => this._passInstances.dispose());
+      dispose(() => this._passShadows.dispose());
       dispose(() => this._programUniformSnapshots.dispose());
       dispose(() => this._nodeBackgrounds?.dispose()); this._nodeBackgrounds = null;
       this._nativeClearColors.clear();
@@ -1380,16 +1383,21 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       // public state is restored. Check before capturing a destination or retaining GPU
       // generations. Hook-bearing scenes keep their existing public identities;
       // they need a broader synchronous command capture before admission here.
-      let requiredMaterialFrame = null;
+      let requiredMaterialFrame = null, requiredShadows = null;
       if (passCameraRequired) {
-        if (this.shadowMap.enabled || this.sortObjects && (this._opaqueSort || this._transparentSort))
-          fail('UNSUPPORTED', 'Pinned pass capture requires a callback-free scene without shadows or custom sorting');
+        if (this.sortObjects && (this._opaqueSort || this._transparentSort))
+          fail('UNSUPPORTED', 'Pinned pass capture requires a callback-free scene without custom sorting');
         requiredMaterialFrame = captureThreeMaterialState(THREE, scene, {camera, overrideMaterial, selectionOnly: true, allowInstances: true, allowDeformations: true, allowLod: true, lodSource: sourceLod,
           exclusions: getThreePassExcludedObjects(this),
           maxNodes: sceneLimits.maxNodes ?? 16384, maxMaterials: maxBindings,
           maxValues: MAX_MATERIAL_CAPTURE_VALUES - this._materialCaptureValues});
         if (!requiredMaterialFrame?.cameraSafe())
           fail('UNSUPPORTED', 'Pinned pass capture requires ordinary callback-free scene and camera state');
+        requiredShadows = this._passShadows.inspect(scene, requiredMaterialFrame, this.shadowMap, {
+          maxValues: MAX_MATERIAL_CAPTURE_VALUES - this._materialCaptureValues - requiredMaterialFrame.values,
+          maxTextureSize: this._device?.limits.maxTextureDimension2D ?? 8192,
+          reversedDepth: this.reversedDepthBuffer === true,
+          clipping: this.clippingPlanes.length > 0 || this.localClippingEnabled});
       }
       // Each accepted call keeps its source sort selection while pipelines are
       // prepared. Changing a sorter for the next call cannot reorder this one.
@@ -1399,6 +1407,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       if (!this._shaderEncodedOutput) assertThreeNativeTargetWrite(this, target);
       const destination = target ? this._targets.capture(target, {initialize: !this._shaderEncodedOutput}) : this;
       let backgroundState = !this._shaderEncodedOutput || passCameraRequired ? captureThreeBackground(THREE, sceneLifecycle?.backgroundScene ?? scene) : undefined;
+      if (passCameraRequired) backgroundState = Object.freeze({...backgroundState, shadowMapEnabled: this.shadowMap.enabled});
       const outputProfile = target ? null : this._captureOutputProfile(this.outputColorSpace, sourceCanvasOutput);
       const frame = this._frame(scene, clearOnly, target, mipLevel, outputProfile, sceneLifecycle?.rasterState), key = sceneKey(this, scene, backgroundState);
       if (!clearOnly && this._timestampScope) frame.timestamp = this._timestampScope;
@@ -1502,7 +1511,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       if (native && !nodeCaptureDeferred) {
         try { materialFrame = this._captureMaterialFrame({scene, nodeFrame, overrideMaterial}); }
         catch (error) { this._releaseRequest({nodeFrame}); throw error; }
-      } else if (this._shaderEncodedOutput && !clearOnly && !snapshot && !this.shadowMap.enabled) {
+      } else if (this._shaderEncodedOutput && !clearOnly && !snapshot && (!this.shadowMap.enabled || requiredMaterialFrame)) {
         // Keep accepted selectors before asynchronous preparation. Ordinary
         // shader data is captured separately below, preserving source program
         // identities and hooked projection/shadow work's observation boundaries.
@@ -1530,7 +1539,8 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
           cameraSource ??= camera;
           camera = captureThreeCamera(THREE, camera);
           materialFrame.instanceFrame = this._passInstances.capture(scene, camera, materialFrame, {
-            maxValues: MAX_MATERIAL_CAPTURE_VALUES - this._materialCaptureValues, sortObjects: this.sortObjects, required: passCameraRequired,
+            maxValues: MAX_MATERIAL_CAPTURE_VALUES - this._materialCaptureValues - (requiredShadows?.values ?? 0), sortObjects: this.sortObjects, required: passCameraRequired,
+            shadowCasters: requiredShadows?.casters,
             captureTexture: texture => this._capturePMREMTexture(texture, null, 'Instance morph')});
           if (materialFrame.instanceFrame) {
             materialFrame.values += materialFrame.instanceFrame.values;
@@ -1539,6 +1549,11 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
             // work at acceptance. Rewalking the live hierarchy while queued
             // would overwrite later public bone/bind-matrix or topology edits.
             if (passCameraRequired && (materialFrame.instanceFrame.deformations?.size || materialFrame.instanceFrame.lods?.size)) matricesUpdated = true;
+          }
+          if (requiredShadows) {
+            materialFrame.shadowFrame = requiredShadows.capture(materialFrame.instanceFrame, camera);
+            materialFrame.values += requiredShadows.values; this._materialCaptureValues += requiredShadows.values;
+            matricesUpdated = true;
           }
         }
         if (webglSourceCamera && materialFrame?.cameraSafe()) {
@@ -1567,6 +1582,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
             outputColorSpace: this.outputColorSpace, pixelRatio: this._pixelRatio, height: this._height,
             logarithmicDepthBuffer: this.logarithmicDepthBuffer === true,
             reversedDepthBuffer: this.reversedDepthBuffer === true,
+            ...(materialFrame?.shadowFrame ? {shadowMap: materialFrame.shadowFrame.settings, shadowMapType: materialFrame.shadowFrame.settings.type} : {}),
             ...(cameraSource ? {cameraSource, cameraSnapshot: snapshot?.camera ?? camera} : {}),
             ...(this._shaderEncodedOutput ? {
               passClear: clearOnly ? {...clearOnly} : {color: this.autoClear && this.autoClearColor,
@@ -1999,7 +2015,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
         if (request.pmremInput?.owner.preparation([request.pmremInput.lease])) return this._defer(request);
         if (request.snapshot?.preparation?.()) return this._defer(request);
         if (captured?.textureOwner?.preparation(captured.textureUses)) return this._defer(request);
-        this._submit(request); request.materialFrame?.instanceFrame?.publishLod(); this._releaseRequest(request);
+        this._submit(request); request.materialFrame?.instanceFrame?.publishLod(); request.materialFrame?.shadowFrame?.publish(); this._releaseRequest(request);
       }
       catch (error) {
         if (isPrepareBoundary(error) || (error?.code === 'THREE_SCENE_MATERIAL' && !entry.clipping && needsClipping(scene, request.overrideMaterial, request.nodeFrame, request.materialFrame)))
@@ -2034,6 +2050,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       snapshot?.install();
       overrideSnapshot?.install();
       materialFrame?.instanceFrame?.install();
+      materialFrame?.shadowFrame?.install();
       nodeFrame?.installAttributes?.();
       if (nodeFrame) {
         const entry = destination._dispatcher?.entry(scene);
@@ -2062,6 +2079,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
         passTextureEntries: programFrame.passTextureEntries,
         uniformSnapshots: programFrame.uniformSnapshots,
         cameraSource: programFrame.cameraSource, cameraSnapshot: programFrame.cameraSnapshot,
+        ...(materialFrame?.shadowFrame ? {shadowMap: materialFrame.shadowFrame.settings, shadowMapType: materialFrame.shadowFrame.settings.type} : {}),
       } : undefined;
       try {
         const issue = () => {
@@ -2149,6 +2167,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       if (this._pending.length >= maxPendingRenders) fail('LIMIT', 'Too many render operations are waiting for preparation');
       this._pending.push(request);
       request.materialFrame?.instanceFrame?.publishLod();
+      request.materialFrame?.shadowFrame?.publish();
       this._startDrain();
     }
     _startDrain() {
@@ -2391,6 +2410,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
           request?.snapshot?.install();
           request?.overrideSnapshot?.install();
           request?.materialFrame?.instanceFrame?.install();
+          request?.materialFrame?.shadowFrame?.install();
           const prepare = async () => {
           captured?.installAttributes?.();
           if (destination !== this) {

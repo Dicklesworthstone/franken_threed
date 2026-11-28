@@ -1,0 +1,196 @@
+/** Captured source WebGL shadow inputs for camera-mutating postprocessing.
+ * The existing program shadow owner still allocates maps and emits every draw.
+ * These private views retain only admitted source values while preparation waits;
+ * they never install a queued pose on an application-owned object. */
+export function createThreePassShadows(T) {
+  let views = new WeakMap(), lights = new WeakMap();
+  const fail = message => { throw Object.assign(new Error(`F3D_RENDERER_UNSUPPORTED: ${message}`), {code: 'F3D_RENDERER_UNSUPPORTED'}); };
+  const data = (object, key) => {
+    for (let current = object; current; current = Object.getPrototypeOf(current)) {
+      const descriptor = Object.getOwnPropertyDescriptor(current, key);
+      if (descriptor) return Object.hasOwn(descriptor, 'value') ? descriptor.value : undefined;
+    }
+  };
+  const plain = object => object && Object.values(Object.getOwnPropertyDescriptors(object)).every(d => Object.hasOwn(d, 'value'));
+  const lightTypes = [T.AmbientLight, T.HemisphereLight, T.DirectionalLight, T.SpotLight, T.PointLight, T.RectAreaLight];
+  const shadowSources = {};
+  const cameraFields = ['near', 'far', 'zoom', 'left', 'right', 'top', 'bottom', 'fov', 'aspect', 'focus', 'filmGauge', 'filmOffset',
+    'coordinateSystem', '_reversedDepth'];
+  const lightFields = ['intensity', 'distance', 'angle', 'penumbra', 'decay', 'width', 'height', 'castShadow'];
+  const shadowFields = ['bias', 'normalBias', 'radius', 'intensity', 'focus', 'aspect', 'mapType'];
+  const own = (view, fields) => Object.defineProperties(view, Object.fromEntries(Object.entries(fields)
+    .map(([key, value]) => [key, {value, writable: true, configurable: true, enumerable: true}])));
+  function lightView(source) {
+    let owners = lights.get(source);
+    if (!owners) lights.set(source, owners = new WeakMap());
+    const owner = source.isDirectionalLight || source.isSpotLight ? source.shadow : source;
+    let view = owners.get(owner);
+    if (!view) {
+      view = own(Object.create(source), {matrixWorld: new T.Matrix4(), color: new T.Color(),
+        groundColor: new T.Color(), layers: new T.Layers(), target: {matrixWorld: new T.Matrix4()}, children: [],
+        traverse: T.Object3D.prototype.traverse});
+      if (source.isDirectionalLight || source.isSpotLight) {
+        const shadow = source.isDirectionalLight ? new T.DirectionalLight().shadow : new T.SpotLight().shadow;
+        // The source's public map remains the resource/disposal identity. Unlike
+        // value inputs it is output state, so a later queued packet must not
+        // reset a map allocated by its predecessor back to the accepted null.
+        Object.defineProperty(shadow, 'map', {get: () => owner.map, set: value => { owner.map = value; }, configurable: true});
+        own(view, {shadow});
+      }
+      owners.set(owner, view);
+    }
+    return view;
+  }
+  function objectView(source) {
+    let view = views.get(source);
+    if (!view) {
+      view = own(Object.create(source), {children: [], layers: new T.Layers(), matrixWorld: new T.Matrix4(),
+        modelViewMatrix: new T.Matrix4(), normalMatrix: new T.Matrix3(),
+        traverse: T.Object3D.prototype.traverse,
+        onBeforeShadow: T.Object3D.prototype.onBeforeShadow, onAfterShadow: T.Object3D.prototype.onAfterShadow,
+        customDepthMaterial: undefined, customDistanceMaterial: undefined});
+      views.set(source, view);
+    }
+    return view;
+  }
+  function inspect(root, frame, settings, {maxValues = 1048576, clipping = false, maxTextureSize = 8192, reversedDepth = false} = {}) {
+    if (!settings.enabled) return null;
+    if (settings.autoUpdate === false || ![T.BasicShadowMap, T.PCFShadowMap].includes(settings.type) || clipping)
+      fail('Captured pass shadows require updating Basic/PCF maps without clipping');
+    const nodes = [], lightSources = [], casters = new Set(), stack = [root], shadowMaterials = new Map();
+    while (stack.length) {
+      const source = stack.pop(); nodes.push(source);
+      if (!plain(source) || data(source, 'traverse') !== T.Object3D.prototype.traverse)
+        fail('Captured pass shadows require ordinary object data and traversal');
+      if (source.isLOD) fail('Captured pass shadows require explicit LOD selection');
+      for (let i = source.children.length - 1; i >= 0; i--) stack.push(source.children[i]);
+      if (source.isLight) {
+        if (!lightTypes.some(Type => Type && Object.getPrototypeOf(source) === Type.prototype) || source.map)
+          fail('Captured pass shadows require ordinary lights without projected textures');
+        lightSources.push(source);
+        if (source.castShadow) {
+          if (!source.isDirectionalLight && !source.isSpotLight)
+            fail('Captured pass shadows support directional and spot lights');
+          const shadow = source.shadow, kind = source.isDirectionalLight ? 'directional' : 'spot';
+          const prototype = shadowSources[kind] ??= (source.isDirectionalLight ? new T.DirectionalLight() : new T.SpotLight()).shadow;
+          const camera = data(shadow, 'camera'), Camera = source.isDirectionalLight ? T.OrthographicCamera : T.PerspectiveCamera;
+          if (!plain(shadow) || shadow.autoUpdate === false || Object.getPrototypeOf(shadow) !== Object.getPrototypeOf(prototype) ||
+              ['updateMatrices', '_updateMatrix', 'getCamera', 'getFrustum', 'getViewport', 'getViewportCount', 'getFrameExtents'].some(key => data(shadow, key) !== data(prototype, key)) ||
+              !(camera instanceof Camera) || !plain(camera) || camera.parent !== null || camera.children.length ||
+              camera.updateProjectionMatrix !== Camera.prototype.updateProjectionMatrix ||
+              camera.updateMatrixWorld !== T.Camera.prototype.updateMatrixWorld || camera.lookAt !== T.Object3D.prototype.lookAt ||
+              camera.updateWorldMatrix !== T.Camera.prototype.updateWorldMatrix || camera.updateMatrix !== T.Object3D.prototype.updateMatrix ||
+              camera.matrixAutoUpdate !== true || camera.matrixWorldAutoUpdate !== true || camera.view !== null && !plain(camera.view) ||
+              !plain(shadow.mapSize) || !plain(shadow._frameExtents) || !plain(shadow._viewports[0]) ||
+              shadow._viewportCount !== 1 || shadow._frameExtents.x !== 1 || shadow._frameExtents.y !== 1 ||
+              shadow._viewports.length !== 1 || ['x', 'y', 'z', 'w'].some((key, i) => data(shadow._viewports[0], key) !== [0, 0, 1, 1][i]) ||
+              !(source.target instanceof T.Object3D) || !plain(source.target))
+            fail('Captured pass shadows require ordinary updating shadow cameras and viewports');
+          if (![shadow.mapSize.x, shadow.mapSize.y].every(v => Number.isSafeInteger(v) && v > 0))
+            fail('Captured pass shadow maps require positive integer dimensions');
+        }
+      }
+      if (!source.castShadow || source.isLight) continue;
+      if (!source.isMesh || source.isInstancedMesh || source.isSkinnedMesh || source.isBatchedMesh ||
+          Object.values(source.geometry?.morphAttributes ?? {}).some(values => values.length) ||
+          source.customDepthMaterial !== undefined || source.customDistanceMaterial !== undefined ||
+          source.onBeforeShadow !== T.Object3D.prototype.onBeforeShadow || source.onAfterShadow !== T.Object3D.prototype.onAfterShadow)
+        fail('Captured pass shadows require ordinary rigid mesh casters without shadow hooks');
+      casters.add(source);
+      const selected = frame.objects.get(source), materials = Array.isArray(selected) ? selected : [selected];
+      for (const material of materials) if (material && !shadowMaterials.has(material)) {
+        if (!plain(material) || material.displacementMap || material.alphaToCoverage || material.alphaTest > 0 ||
+            material.wireframe || material.clippingPlanes?.length)
+          fail('Captured pass shadows require solid opaque caster materials without displacement or clipping');
+        // The depth owner reads these controls from the ORIGINAL selected
+        // material, even when a source pass temporarily installs an override.
+        shadowMaterials.set(material, own(Object.create(material), Object.fromEntries(
+          ['visible', 'wireframe', 'side', 'shadowSide', 'alphaMap', 'alphaTest', 'map', 'clipShadows',
+            'clippingPlanes', 'clipIntersection', 'displacementMap', 'displacementScale', 'displacementBias',
+            'wireframeLinewidth', 'linewidth', 'alphaToCoverage'].map(key => [key, material[key]]))));
+      }
+    }
+    const values = nodes.length * 24 + lightSources.length * 160 + shadowMaterials.size * 18;
+    if (values > maxValues) fail('Pending pass shadow snapshot capacity exceeded');
+    const controls = {enabled: true, type: settings.type, autoUpdate: true, needsUpdate: settings.needsUpdate === true};
+    return {values, casters, capture(instanceFrame, camera) {
+      const objects = new Map(), lightPackets = [], nodePackets = [], visibility = new Map();
+      for (const source of nodes) {
+        const view = source.isLight ? lightView(source) : objectView(source);
+        objects.set(source, view);
+        const visible = instanceFrame?.visibility.get(source) ??
+          ((visibility.get(source.parent) ?? true) && !frame.excludedObjects?.has(source) && source.visible);
+        visibility.set(source, visible);
+        nodePackets.push({source, view, visible, mask: source.layers.mask, children: source.children.slice(),
+          matrixWorld: new T.Matrix4().copy(source.matrixWorld), castShadow: source.castShadow, receiveShadow: source.receiveShadow,
+          frustumCulled: source.frustumCulled,
+          material: Array.isArray(frame.objects.get(source)) ? frame.objects.get(source).map(m => shadowMaterials.get(m) ?? m)
+            : shadowMaterials.get(frame.objects.get(source)) ?? frame.objects.get(source)});
+      }
+      for (const source of lightSources) {
+        const packet = {source, view: objects.get(source), color: new T.Color().copy(source.color),
+          groundColor: source.groundColor && new T.Color().copy(source.groundColor),
+          fields: Object.fromEntries(lightFields.map(key => [key, source[key]])),
+          target: source.target && new T.Matrix4().copy(source.target.matrixWorld)};
+        if (source.castShadow) {
+          const shadow = source.shadow, sourceCamera = shadow.camera;
+          const camera = source.isDirectionalLight ? new T.OrthographicCamera() : new T.PerspectiveCamera();
+          for (const key of cameraFields) if (sourceCamera[key] !== undefined) camera[key] = sourceCamera[key];
+          camera.view = sourceCamera.view && {...sourceCamera.view};
+          camera.up.copy(sourceCamera.up); camera.projectionMatrix.copy(sourceCamera.projectionMatrix);
+          camera.projectionMatrixInverse.copy(sourceCamera.projectionMatrixInverse);
+          packet.shadow = {camera, mapSize: new T.Vector2(Math.min(maxTextureSize, shadow.mapSize.x), Math.min(maxTextureSize, shadow.mapSize.y)),
+            updateMatrices: shadow.updateMatrices,
+            fields: Object.fromEntries(shadowFields.map(key => [key, shadow[key]]))};
+        }
+        lightPackets.push(packet);
+      }
+      const selectedLights = lightPackets.filter(packet => visibility.get(packet.source) && (packet.source.layers.mask & camera.layers.mask) !== 0);
+      let published = false;
+      return {root: objects.get(root), objects, values, settings: controls, camera,
+        lights: () => selectedLights.map(packet => packet.view),
+        install() {
+          for (const packet of nodePackets) {
+            const view = packet.view, geometry = instanceFrame?.objects.get(packet.source);
+            view.visible = packet.visible; view.layers.mask = packet.mask; view.children = packet.children.map(child => objects.get(child));
+            view.matrixWorld.copy(packet.matrixWorld); view.castShadow = packet.castShadow; view.receiveShadow = packet.receiveShadow;
+            view.frustumCulled = packet.frustumCulled;
+            if (packet.source.isMesh) {
+              view.geometry = geometry?.geometry ?? packet.source.geometry; view.material = packet.material;
+              // The geometry view deliberately shares upload identity. Its
+              // source bounding sphere can still change while queued; use the
+              // object's separately captured sphere for shadow-frustum tests.
+              view.boundingSphere = geometry?.boundingSphere;
+            }
+          }
+          for (const packet of lightPackets) {
+            Object.assign(packet.view, packet.fields); packet.view.color.copy(packet.color);
+            if (packet.groundColor) packet.view.groundColor.copy(packet.groundColor);
+            if (packet.target) packet.view.target.matrixWorld.copy(packet.target);
+            if (packet.shadow) {
+              Object.assign(packet.view.shadow, packet.shadow.fields, {camera: packet.shadow.camera, autoUpdate: true, needsUpdate: true});
+              packet.view.shadow.mapSize.copy(packet.shadow.mapSize);
+            }
+          }
+        },
+        publish() {
+          if (published) return;
+          // Publish the source's camera/matrix and update-flag effects only
+          // after the request is accepted. Execution uses private cameras and
+          // never overwrites a subsequent application's light/camera edit.
+          for (const packet of selectedLights) if (packet.shadow) {
+            const shadow = packet.source.shadow;
+            shadow.mapSize.copy(packet.shadow.mapSize);
+            shadow.camera._reversedDepth = reversedDepth;
+            if (shadow.map === null) shadow.camera.updateProjectionMatrix();
+            packet.shadow.updateMatrices.call(shadow, packet.source);
+            shadow.needsUpdate = false;
+          }
+          if (selectedLights.some(packet => packet.shadow)) settings.needsUpdate = false;
+          published = true;
+        },
+      };
+    }};
+  }
+  return {inspect, dispose() { views = new WeakMap(); lights = new WeakMap(); }};
+}

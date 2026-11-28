@@ -55,7 +55,7 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
     }
     return state;
   }
-  function capture(root, camera, frame, {maxValues = 1048576, sortObjects = true, required = true, captureTexture = null} = {}) {
+  function capture(root, camera, frame, {maxValues = 1048576, sortObjects = true, required = true, captureTexture = null, shadowCasters = null} = {}) {
     if (!frame?.objects?.size) return null;
     const candidates = new Map(), deformationObjects = new Set(), skeletonSources = new Set();
     for (const source of frame.objects.keys()) {
@@ -118,7 +118,7 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
     }
     if (sources.size + [...frame.instances].filter(object => !sources.has(object)).length > maxMeshes)
       return refuse('Pass instance identity capacity exceeded');
-    const hierarchy = new Map(), visibility = new Map(), layers = new Map(), orders = new Map(), selected = new Set(), geometries = new Map();
+    const hierarchy = new Map(), visibility = new Map(), layers = new Map(), orders = new Map(), selected = new Set(), colorSelected = new Set(), geometries = new Map();
     const lodViews = new Map(), levelViews = new Map();
     const stack = [{object: root, visible: true}], objects = new Map(), packets = [], streams = new Set(), shapes = new Map();
     const vp = new three.Matrix4().multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
@@ -167,13 +167,18 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
       geometries.set(object, candidate.geometry);
       if (candidate.instanced)
         for (const attribute of [object.instanceMatrix, object.instanceColor]) if (attribute) bytes += attribute.array.byteLength;
-      if (visible && object.layers.test(camera.layers) && (!object.frustumCulled || object.intersectsFrustum(frustum))) {
+      if (visible && object.layers.test(camera.layers)) {
+        const colorVisible = !object.frustumCulled || object.intersectsFrustum(frustum);
+        if (colorVisible) colorSelected.add(object);
+        // Shadows project the whole caster set from the light. An object outside
+        // this pass's jittered camera can still cast into its visible image.
+        if (!colorVisible && !shadowCasters?.has(object)) continue;
         selected.add(object);
         if (candidate.skinned) selectedSkeletons.add(object.skeleton);
         if (candidate.instanced)
           for (const attribute of [object.instanceMatrix, object.instanceColor]) if (attribute) streams.add(attribute);
         const bounds = candidate.instanced || candidate.skinned ? object : candidate.geometry;
-        if (sortObjects && bounds.boundingSphere === null) bounds.computeBoundingSphere();
+        if (colorVisible && sortObjects && bounds.boundingSphere === null) bounds.computeBoundingSphere();
       }
     }
     try {
@@ -192,8 +197,9 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
           if (source.isSkinnedMesh) skeletonTextures.add(source.skeleton);
           if (source.isInstancedMesh && candidates.get(source).morph) morphTextures.add(source.morphTexture);
           const effective = frame.overrideMaterial && material.allowOverride === true ? frame.overrideMaterial : material;
-          if (source.isMesh && wireframes.get(effective)) shape.edgePlan ??= geometry.edgePlan(selectedGeometry);
-          else if (shape.index) {
+          const wireframe = source.isMesh && wireframes.get(effective);
+          if (wireframe) shape.edgePlan ??= geometry.edgePlan(selectedGeometry);
+          if (shape.index && (!wireframe || shadowCasters?.has(source))) {
             const start = Math.max(shape.drawRange.start, group?.start ?? 0);
             const end = Math.min(shape.drawRange.start + shape.drawRange.count,
               group ? group.start + group.count : Infinity, shape.index.count);
@@ -260,7 +266,7 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
     for (const [source, shape] of shapes) geometryPackets.set(source, geometry.capture(shape, accepted));
     const deformations = new Set();
     for (const [source, candidate] of candidates) {
-      const state = privateObject(source, candidate.instanced, candidate.skinned), view = state.view, active = selected.has(source), captured = [];
+      const state = privateObject(source, candidate.instanced, candidate.skinned), view = state.view, active = colorSelected.has(source), captured = [];
       for (const key of candidate.instanced ? ['instanceMatrix', 'instanceColor'] : []) {
         const attribute = source[key];
         if (!attribute) { captured.push([key, null, null]); continue; }

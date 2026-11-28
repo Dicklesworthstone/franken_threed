@@ -463,6 +463,7 @@ export async function createGpuThreeScene(device,scene,{
   }
   function wantsProgramShadows(nodes){
     if(!shadowEnabled||!programRoute()||!programSupport.createShadows)return false;
+    if(passMaterialFrame?.shadowFrame)return true;
     const lights=nodes.filter(o=>!excludedNodeObject(o)&&o.isLight&&o.castShadow);
     if(!lights.length)return false;
     // Probe lighting selects ShaderLib even when a single shadow map could use
@@ -722,6 +723,7 @@ export async function createGpuThreeScene(device,scene,{
   let programCamera=null;
   /** WebGLRenderer light collection order: depth-first, visible, camera layers. */
   function programLightList(camera){
+    if(passMaterialFrame?.shadowFrame)return passMaterialFrame.shadowFrame.lights(camera);
     const out=[],walk=o=>{if(!o.visible||excludedNodeObject(o))return;if(o.isLight&&(!camera||o.layers.test(camera.layers)))out.push(o);for(const c of o.children)walk(c);};
     walk(root);return out;
   }
@@ -796,6 +798,7 @@ export async function createGpuThreeScene(device,scene,{
   const shadowControls=()=>programSupport.state?.().shadowMap??{enabled:true,autoUpdate:true,needsUpdate:false,type:three.PCFShadowMap};
   const shadowRenderer=()=>programSupport.state?.().renderer??null;
   const castingLights=camera=>programLightList(camera).filter(l=>l.castShadow);
+  const shadowScene=()=>passMaterialFrame?.shadowFrame?.root??root;
   const shadowBoundary=error=>{if(error?.code==='THREE_PROGRAM_SHADOW_PREPARE')fail('PREPARE',error.message);throw error;};
   const transmission=()=>transmissionOwner??=(programSupport.createTransmission?.(device,{scene:root,bindingOf:t=>t?textureBinding(t):placeholderBinding(),captureBatch:captureProgramBatch})??
     fail('MATERIAL','Transmission needs the program transmission owner'));
@@ -1290,8 +1293,8 @@ export async function createGpuThreeScene(device,scene,{
       await Promise.race([textureBindings.prepare(),stopped]);live();
       preparedShadowMode=programShadowMode;
       if(programShadowMode){
-        const camera=programCamera??new three.Camera();
-        await Promise.race([programShadows().prepare(castingLights(programCamera),root,camera,shadowControls(),shadowRenderer()),stopped]).catch(shadowBoundary);live();
+        const camera=passMaterialFrame?.shadowFrame?.camera??programCamera??new three.Camera();
+        await Promise.race([programShadows().prepare(castingLights(camera),shadowScene(),camera,shadowControls(),shadowRenderer()),stopped]).catch(shadowBoundary);live();
       }
       // PMREM sources are owned textures now; generate their cube-UV targets
       // before the descriptions that bind them.
@@ -1914,7 +1917,7 @@ export async function createGpuThreeScene(device,scene,{
           fail('UNSUPPORTED','Locked postprocessing masks with shadow or transmission prepasses are not admitted');
       }
       if(programShadowMode){
-        try{submitShadows=programShadows().render(castingLights(camera),root,camera,shadowControls(),shadowRenderer());}catch(error){shadowBoundary(error);}
+        try{submitShadows=programShadows().render(castingLights(camera),shadowScene(),camera,shadowControls(),shadowRenderer());}catch(error){shadowBoundary(error);}
         programSupport.setLights(programLightList(camera));programSupport.setLightsView(camera);
       }
       textureOwner?.update(frameTextures);
