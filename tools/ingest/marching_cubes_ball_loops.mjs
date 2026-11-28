@@ -87,18 +87,39 @@ export function specializeMarchingCubesBallLoops(source,{runtimeModule,maxLoops=
     let body=source.slice(loop.start,loop.end);
     for(const change of changes.sort((a,b)=>b.start-a.start))
       body=body.slice(0,change.start-loop.start)+change.text+body.slice(change.end-loop.start);
+    // Only consume contiguous plane calls whose arguments can be captured
+    // without user code. Keep the statements verbatim in the replay branch.
+    const planes=[],flags=[];
+    let end=loop.end;
+    const statements=ancestors.at(-2)?.body;
+    if(Array.isArray(statements)){
+      for(const statement of statements.slice(statements.indexOf(loop)+1)){
+        if(planes.length===3)break;
+        let call=statement,flag='true';
+        if(call.type==='IfStatement'){
+          if(call.alternate||!id(call.test)||!bound(call.test.name))break;
+          flag=call.test.name;call=call.consequent;
+        }
+        if(call.type==='BlockStatement'&&call.body.length===1)call=call.body[0];
+        const node=call.type==='ExpressionStatement'?call.expression:null;
+        if(node?.type!=='CallExpression'||node.optional||!id(node.callee?.object,owner))break;
+        const axis=['addPlaneX','addPlaneY','addPlaneZ'].indexOf(property(node.callee));
+        if(axis<0||node.arguments.length!==2||node.arguments.some(arg=>arg.type!=='Literal'||!Number.isFinite(arg.value)))break;
+        planes.push([axis,...node.arguments.map(arg=>arg.value)]);flags.push(flag);end=statement.end;
+      }
+    }
     const n=reports.length,prepare=fresh(source,'prepare_'+n),token=fresh(source,'token_'+n),captured=fresh(source,'capture_'+n);
     const countIndex=[...captures].indexOf(test.right.name);
     // Function declarations can be called through an ESM cycle before this
     // module evaluates. An unregistered var token retains the original loop.
     headers.push('var '+prepare+'=('+records+','+inputs+','+colors+','+colorCount+')=>{'+
       [...captures].map((name,i)=>'const '+name+'='+inputs+'['+i+'];').join('')+'let '+slot+'=0;'+body+'return true;};\n'+
-      'var '+token+'='+recipe+'('+prepare+','+captures.size+','+countIndex+','+JSON.stringify([...math])+','+!!condition+');\n');
-    const values=[...captures,...(condition?['('+condition+')']:[])];
-    edits.push({start:loop.start,end:loop.end,text:'{let '+captured+';try{'+captured+'=['+owner+', ['+
+      'var '+token+'='+recipe+'('+prepare+','+captures.size+','+countIndex+','+JSON.stringify([...math])+','+!!condition+','+JSON.stringify(planes)+');\n');
+    const values=[...captures,...(condition?['('+condition+')']:[]),...flags];
+    edits.push({start:loop.start,end,text:'{let '+captured+';try{'+captured+'=['+owner+', ['+
       values.join(',')+'], '+(palette??'null')+'];}catch{}\nif(!'+captured+'||!'+attempt+'('+token+','+
-      captured+'[0],'+captured+'[1],'+captured+'[2])){'+source.slice(loop.start,loop.end)+'}}'});
-    reports.push({sourceSpan:{start:loop.start,end:loop.end,line:loop.loc.start.line,column:loop.loc.start.column},
+      captured+'[0],'+captured+'[1],'+captured+'[2])){'+source.slice(loop.start,end)+'}}'});
+    reports.push({planes:planes.map(([axis])=>['addPlaneX','addPlaneY','addPlaneZ'][axis]),sourceSpan:{start:loop.start,end,line:loop.loc.start.line,column:loop.loc.start.column},
       palette:!!palette,retainedMath:[...math]});
   });
   if(!reports.length)return unchanged;

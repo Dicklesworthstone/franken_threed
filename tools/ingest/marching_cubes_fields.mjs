@@ -150,11 +150,35 @@ export function compileMarchingCubesBallBatch(source,{maxMemoryPages=2048,maxIte
       text=text.slice(0,edit.start-statement.start)+edit.text+text.slice(edit.end-statement.start);
     return text;
   }).join('\n');
-  const kernelSource='function addBalls(__f3d_field,__f3d_palette,__f3d_size,__f3d_size2,__f3d_balls,__f3d_count){'+
+  // Lift each pinned plane method after the ball loop. Its grid strides and
+  // method identity are verified at the call site. Keep the source evaluation
+  // order, distance clamp, and each rounding Float32 store.
+  const planeBodies=['X','Y','Z'].map((axis,index)=>{
+    const method=ctor.body.body.find(node=>member(node.expression?.left,'this','addPlane'+axis)).expression.right;
+    const [cache,...statements]=method.body.body;
+    const names=new Map([['size','__f3d_size'],['yd','__f3d_size'],['zd','__f3d_size2'],['field','__f3d_field'],
+      ['strength','__f3d_plane_strength'],['subtract','__f3d_plane_subtract']]);
+    if(cache.declarations.length!==4||cache.declarations.some(item=>!member(item.init,'this',item.id.name)||!names.has(item.id.name)))
+      throw new TypeError('Unexpected pinned plane cache');
+    for(const statement of statements)if(statement.type==='VariableDeclaration')
+      for(const item of statement.declarations)names.set(item.id.name,'__f3d_plane_'+axis+'_'+item.id.name);
+    const first=statements[0].start,last=statements.at(-1).end,edits=[];
+    for(const statement of statements)visit(statement,node=>{
+      if(node.type==='VariableDeclarator'&&node.init===null)edits.push({start:node.end,end:node.end,text:'=0'});
+      if(node.type==='Identifier'&&names.has(node.name))edits.push({start:node.start,end:node.end,text:names.get(node.name)});
+    });
+    let body=source.slice(first,last);
+    for(const edit of edits.sort((a,b)=>b.start-a.start))
+      body=body.slice(0,edit.start-first)+edit.text+body.slice(edit.end-first);
+    return 'if(__f3d_axis==='+index+'){'+body+'}';
+  });
+  const kernelSource='function addBalls(__f3d_field,__f3d_palette,__f3d_size,__f3d_size2,__f3d_balls,__f3d_count,__f3d_planes){'+
     'for(let __f3d_ball=0;__f3d_ball<__f3d_count;__f3d_ball++){const __f3d_offset=__f3d_ball*8;'+
     ['ballx','bally','ballz','strength','subtract','__f3d_r','__f3d_g','__f3d_b'].map((name,index)=>
-      'let '+name+'=__f3d_balls[__f3d_offset+'+index+'];').join('')+body+'}}';
-  const artifact=compileNumericKernel(kernelSource,{parameterTypes:['f32[]','f32[]','f64','f64','f64[]','f64'],
+      'let '+name+'=__f3d_balls[__f3d_offset+'+index+'];').join('')+body+'}'+
+    'for(let __f3d_p=0;__f3d_p<__f3d_planes.length;__f3d_p+=3){const __f3d_axis=__f3d_planes[__f3d_p],'+
+    '__f3d_plane_strength=__f3d_planes[__f3d_p+1],__f3d_plane_subtract=__f3d_planes[__f3d_p+2];'+planeBodies.join('else ')+'}}';
+  const artifact=compileNumericKernel(kernelSource,{parameterTypes:['f32[]','f32[]','f64','f64','f64[]','f64','f64[]'],
     allowMath:true,generalControl:true,maxMemoryPages,maxIterations,sourceName:'f3d:marching-cubes-r186:addBall-batch'});
   return Object.freeze({...artifact,kernelSource,sourceSpan:{start:fn.body.start,end:fn.body.end}});
 }

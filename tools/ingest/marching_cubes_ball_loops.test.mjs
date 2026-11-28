@@ -10,6 +10,7 @@ import {instantiateNumericKernel} from './numeric_kernel_runtime.mjs';
 import {readMarchingCubesOracle,loadOracle,sameEffect} from './fixtures/marching_cubes_oracle.mjs';
 
 const source=readMarchingCubesOracle(),artifact=compileMarchingCubesBallBatch(source);
+const noPlanes=new Float64Array(0);
 const oracle=await loadOracle();
 after(()=>fs.rmSync(oracle.root,{recursive:true,force:true}));
 const make=(size=12)=>new oracle.MarchingCubes(size,{flatShading:false},true,true,1000);
@@ -33,30 +34,40 @@ for(const size of [1,4,8,19,32])test(`one native batch preserves every ordered f
   for(const count of [0,1,7,50]) {
     const values=balls(count);
     for(const effect of [a,b]) {effect.reset();effect.field[0]=-0;effect.palette[1]=NaN;}
-    kernel.run(a.field,a.palette,a.size,a.size2,values,count);reference(b,values,count);sameEffect(a,b);
+    kernel.run(a.field,a.palette,a.size,a.size2,values,count,noPlanes);reference(b,values,count);sameEffect(a,b);
   }
   assert.equal(kernel.diagnostics.wasmCalls,4);
+});
+test('planes consume the final ball field in source order, including repeated axes',()=>{
+  const a=make(19),b=make(19),values=balls(12);
+  const kernel=instantiateNumericKernel(artifact.wasm,{resolveMath:()=>Math});
+  const planes=new Float64Array([1,2,12, 2,.75,8, 0,3,16, 1,.125,4]);
+  kernel.run(a.field,a.palette,a.size,a.size2,values,12,planes);
+  reference(b,values,12);
+  b.addPlaneY(2,12);b.addPlaneZ(.75,8);b.addPlaneX(3,16);b.addPlaneY(.125,4);
+  sameEffect(a,b);
+  assert.equal(kernel.diagnostics.copiedBytes,a.field.byteLength*2+a.palette.byteLength*2+values.byteLength+planes.byteLength);
 });
 test('batch retains nonfinite and signed-zero inputs without reassociating contributions',()=>{
   const a=make(),b=make(),kernel=instantiateNumericKernel(artifact.wasm,{resolveMath:()=>Math});
   const values=balls(8);
   values[0]=NaN;values[8+3]=-0;values[16+4]=Infinity;
   values[24+5]=NaN;values[32+6]=Infinity;values[40+7]=-Infinity;values[48+3]=-Infinity;
-  kernel.run(a.field,a.palette,a.size,a.size2,values,8);reference(b,values,8);sameEffect(a,b);
+  kernel.run(a.field,a.palette,a.size,a.size2,values,8,noPlanes);reference(b,values,8);sameEffect(a,b);
 });
 for(const budget of [{maxIterations:1},{maxMemoryPages:1}])test(`batch guard ${JSON.stringify(budget)} publishes nothing before original replay`,()=>{
   const a=make(18),b=make(18),values=balls(7);
   const kernel=instantiateNumericKernel(compileMarchingCubesBallBatch(source,budget).wasm,{resolveMath:()=>Math});
-  assert.throws(()=>kernel.run(a.field,a.palette,a.size,a.size2,values,7));
+  assert.throws(()=>kernel.run(a.field,a.palette,a.size,a.size2,values,7,noPlanes));
   sameEffect(a,b);
   reference(a,values,7);reference(b,values,7);sameEffect(a,b);
 });
 test('late array bounds and writable aliases retain all pre-call state',()=>{
   const a=make(),kernel=instantiateNumericKernel(artifact.wasm,{resolveMath:()=>Math}),values=balls(7);
   const before=a.field.slice();
-  assert.throws(()=>kernel.run(a.field,new Float32Array(3),a.size,a.size2,values,7));
+  assert.throws(()=>kernel.run(a.field,new Float32Array(3),a.size,a.size2,values,7,noPlanes));
   assert.deepEqual(a.field,before);
-  assert.throws(()=>kernel.run(a.field,a.field,a.size,a.size2,values,7));
+  assert.throws(()=>kernel.run(a.field,a.field,a.size,a.size2,values,7,noPlanes));
   assert.deepEqual(a.field,before);
 });
 
@@ -77,6 +88,14 @@ test('recognition is structural and preserves source scalar expressions, names a
   const colored=ordinary.replace('time){','time,colors,mode){').replace('owner.addBall(x,.5,.5,.8,12);',
     'if(mode==="rgb")owner.addBall(x,.5,.5,.8,12,colors[i%7]);else owner.addBall(x,.5,.5,.8,12);');
   assert.equal(transform(colored).report.compiledLoops,1);
+});
+test('plane fusion stops before observable source expressions',()=>{
+  const head=ordinary.slice(0,-1).replace('count,time){','count,time,enabled,other){');
+  for(const tail of ['observe();owner.addPlaneX(2,12);','owner.addPlaneY(value(),12);',
+    'if(other.flag)owner.addPlaneZ(2,12);','if(enabled)other.addPlaneX(2,12);']){
+    const result=transform(head+'if(enabled)owner.addPlaneY(1,8);'+tail+'}');
+    assert.deepEqual(result.report.loops[0].planes,['addPlaneY']);
+  }
 });
 test('an ESM cycle can call the source function before its private recipe initializes',async()=>{
   const main=path.join(oracle.root,'cycle-main.mjs'),caller=path.join(oracle.root,'cycle-caller.mjs');

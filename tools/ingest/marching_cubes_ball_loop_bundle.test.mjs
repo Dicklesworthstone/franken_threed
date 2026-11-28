@@ -149,6 +149,40 @@ test('all thirteen original H2 material choices retain exact public geometry and
     assert.equal(a.effect[key], arrays[index]);
 });
 
+test('the original floor and walls share the ball transaction in all eight configurations',()=>{
+  const [a,b]=pair(12);
+  let total=0;
+  for(let mask=0;mask<8;mask++){
+    const flags=[1,2,4].map(bit=>Boolean(mask&bit)),active=flags.filter(Boolean).length;
+    const before=actual.diagnostics(a.effect).ballLoops.kernel?.copiedBytes??0;
+    update(a,b,.375,7,...flags);
+    const {ballLoops,fieldKernels}=actual.diagnostics(a.effect);
+    total+=active;
+    assert.equal(ballLoops.planes,total);
+    assert.equal(ballLoops.wasmCalls,mask+1);
+    assert.equal(ballLoops.kernel.copiedBytes-before,
+      2*(a.effect.field.byteLength+a.effect.palette.byteLength)+7*8*8+active*3*8);
+    for(const name of ['addPlaneX','addPlaneY','addPlaneZ'])assert.equal(fieldKernels[name]?.wasmCalls??0,0);
+  }
+});
+
+test('an active plane getter observes preceding field writes exactly once, while a disabled getter stays untouched',()=>{
+  const [a,b]=pair(10),trace=[[],[]];
+  for(const [index,application] of [a,b].entries()){
+    const object=application.effect,method=object.addPlaneZ;
+    Object.defineProperty(object,'addPlaneZ',{configurable:true,get(){
+      trace[index].push(object.field.slice());
+      return method;
+    }});
+  }
+  update(a,b,.375,8,true,true,false);
+  assert.equal(actual.diagnostics(a.effect).ballLoops.wasmCalls,1);
+  assert.equal(trace[0].length,0);
+  update(a,b,.375,8,true,true,true);
+  assert.equal(actual.diagnostics(a.effect).ballLoops.fallbackCalls,1);
+  assert.equal(trace[0].length,1);assert.deepEqual(trace[0],trace[1]);
+});
+
 test('resolution, isolation, color and wall changes remain synchronously visible to exporters', () => {
   const [a, b] = pair(), exporter = new OBJExporter();
   for (const [index, resolution] of [8, 18, 14].entries()) {

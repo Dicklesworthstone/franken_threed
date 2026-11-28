@@ -191,13 +191,16 @@ export function attachMarchingCubesBallBatch(token,base64,resolveMath) {
 }
 /** Invoked at allocation of the verified function, BEFORE assignment to the
  * public property. A prototype setter cannot nominate its own replacement. */
-export function registerMarchingCubesBallOwner(object,token,Color,method) {
-  if(objects.has(object))ballOwners.set(object,{record:dispatches.get(token),Color,method});
+export function registerMarchingCubesBallOwner(object,token,Color,name,method) {
+  if(objects.has(object)){
+    if(name==='addBall')ballOwners.set(object,{record:dispatches.get(token),Color,method,planes:new Map()});
+    else ballOwners.get(object)?.planes.set(name,method);
+  }
   return method;
 }
 export function registerMarchingCubesBallArray(array) {apply(setAdd,ballArrays,[array]);return array;}
-export function createMarchingCubesBallRecipe(prepare,scalarCount,countIndex,math,condition) {
-  const token=Object.freeze({});ballRecipes.set(token,{prepare,scalarCount,countIndex,math,condition});return token;
+export function createMarchingCubesBallRecipe(prepare,scalarCount,countIndex,math,condition,planes=[]) {
+  const token=Object.freeze({});ballRecipes.set(token,{prepare,scalarCount,countIndex,math,condition,planes});return token;
 }
 function ballPlatform(recipe) {
   if(!numericArrayIterationIntact()||!platformIntact()||data(globalThis,'Math')!==mathObject)return false;
@@ -226,12 +229,20 @@ function ballColorIntact(record) {
   }
   return true;
 }
-function ballInput(owner,object,palette) {
+const planeMethods=['addPlaneX','addPlaneY','addPlaneZ'];
+function ballInput(owner,object,palette,planes,planeCount) {
   if(data(object,'addBall')!==owner.method)return null;
   const color=ballColors.get(owner.Color);
   if(!ballColorIntact(color))return null;
   const size=data(object,'size'),size2=data(object,'size2');
   if(!isInteger(size)||size<1||size>256||size2!==size*size)return null;
+  if(planeCount){
+    if(data(object,'yd')!==size||data(object,'zd')!==size2)return null;
+    for(let i=0;i<planeCount*3;i+=3){
+      const name=planeMethods[planes[i]],method=owner.planes.get(name);
+      if(!method||data(object,name)!==method)return null;
+    }
+  }
   const field=own(object,'field'),values=own(object,'palette');
   if(!field||!values)return null;
   let colors=empty,colorCount=0;
@@ -259,31 +270,44 @@ export function tryMarchingCubesBallLoop(token,object,values,palette) {
   const recipe=ballRecipes.get(token),owner=ballOwners.get(object);
   if(!recipe||!owner?.record?.balls)return false;
   let stats=ballUpdates.get(object);
-  if(!stats){stats={wasmCalls:0,balls:0,fallbackCalls:0,lastFailure:null};ballUpdates.set(object,stats);}
+  if(!stats){stats={wasmCalls:0,balls:0,planes:0,fallbackCalls:0,lastFailure:null};ballUpdates.set(object,stats);}
   const fallback=reason=>{stats.fallbackCalls++;stats.lastFailure=reason;return false;};
-  if(values.length!==recipe.scalarCount+(recipe.condition?1:0))return fallback('MARCHING_CUBES_BALL_CAPTURE');
+  const flagStart=recipe.scalarCount+(recipe.condition?1:0);
+  if(values.length!==flagStart+recipe.planes.length)return fallback('MARCHING_CUBES_BALL_CAPTURE');
   for(let i=0;i<recipe.scalarCount;i++)if(typeof values[i]!=='number')return fallback('MARCHING_CUBES_BALL_CAPTURE');
   if(recipe.condition&&typeof values[recipe.scalarCount]!=='boolean')return fallback('MARCHING_CUBES_BALL_CAPTURE');
   const count=values[recipe.countIndex];
   if(!isInteger(count)||count<0||count>4096)return fallback('MARCHING_CUBES_BALL_COUNT');
-  if(count===0)return true;
+  let planeCount=0;
+  for(let i=0;i<recipe.planes.length;i++){
+    const flag=values[flagStart+i];
+    if(typeof flag!=='boolean')return fallback('MARCHING_CUBES_PLANE_CAPTURE');
+    if(flag)planeCount++;
+  }
+  if(count===0)return planeCount?fallback('MARCHING_CUBES_EMPTY_BALL_LOOP'):true;
   const record=owner.record.balls;let kernel,input;
   try {
     if(!ballPlatform(recipe))return fallback('MARCHING_CUBES_BALL_PLATFORM');
-    input=ballInput(owner,object,palette);if(!input)return fallback('MARCHING_CUBES_BALL_GUARD');
+    const planes=new F64(planeCount*3);
+    let p=0;
+    for(let i=0;i<recipe.planes.length;i++)if(values[flagStart+i]){
+      const plane=recipe.planes[i];
+      planes[p++]=plane[0];planes[p++]=plane[1];planes[p++]=plane[2];
+    }
+    input=ballInput(owner,object,palette,planes,planeCount);if(!input)return fallback('MARCHING_CUBES_BALL_GUARD');
     const initialized=record.attempted;
     kernel=kernelFor(record);if(!kernel)return fallback(record.initializationFailure);
     if(!ballPlatform(recipe))return fallback('MARCHING_CUBES_BALL_PLATFORM');
-    if(!initialized&&!(input=ballInput(owner,object,palette)))return fallback('MARCHING_CUBES_BALL_GUARD');
+    if(!initialized&&!(input=ballInput(owner,object,palette,planes,planeCount)))return fallback('MARCHING_CUBES_BALL_GUARD');
     const balls=new F64(count*8);
     if(!recipe.prepare(balls,values,input.colors,input.colorCount))return fallback('MARCHING_CUBES_BALL_PREPARATION');
-    kernel.run(input.field,input.palette,input.size,input.size2,balls,count);
+    kernel.run(input.field,input.palette,input.size,input.size2,balls,count,planes);
   }catch{return fallback(kernel?.diagnostics.lastGuardFailure??'MARCHING_CUBES_BALL_EXECUTION');}
   // Publication is complete; no fallback or source callbacks occur below.
-  stats.wasmCalls++;stats.balls+=count;stats.lastFailure=null;return true;
+  stats.wasmCalls++;stats.balls+=count;stats.planes+=planeCount;stats.lastFailure=null;return true;
 }
 function ballDiagnostics(object) {
-  return Object.freeze({...ballUpdates.get(object)??{wasmCalls:0,balls:0,fallbackCalls:0,lastFailure:null},
+  return Object.freeze({...ballUpdates.get(object)??{wasmCalls:0,balls:0,planes:0,fallbackCalls:0,lastFailure:null},
     kernel:ballOwners.get(object)?.record?.balls?.kernel?.diagnostics??null});
 }
 
