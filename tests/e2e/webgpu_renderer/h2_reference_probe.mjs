@@ -1,7 +1,7 @@
 /** Test-only instrumentation of the pinned r186 webgl_marchingcubes example.
  * Keep the application update, loader, GUI, renderer and geometry on their
  * original source paths. Only the schedule and the destination change. */
-export function instrumentH2(source) {
+export function instrumentH2(source, {compiled = false} = {}) {
   function replaceOnce(anchor, replacement) {
     if (source.split(anchor).length !== 2) throw new Error('Missing or duplicate H2 probe site: ' + anchor);
     source = source.replace(anchor, () => replacement);
@@ -26,7 +26,7 @@ export function instrumentH2(source) {
       },
       state() { return [logicalFrame, time, current_material, effect.count, effect.geometry.drawRange.count]; },
       offscreen() {
-        const target = new THREE.WebGLRenderTarget(renderer.domElement.width, renderer.domElement.height,
+        const target = new ${compiled ? '__f3dH2Target' : 'THREE.WebGLRenderTarget'}(renderer.domElement.width, renderer.domElement.height,
           {colorSpace: renderer.outputColorSpace, samples: 0, depthBuffer: true, stencilBuffer: false});
         renderer.setRenderTarget(target);
         return target;
