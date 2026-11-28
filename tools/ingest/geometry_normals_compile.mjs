@@ -8,9 +8,26 @@
 import * as acorn from 'acorn';
 import {compileNumericKernel} from './numeric_kernel.mjs';
 
-export function normalClasses(source) {
+function parseClasses(source) {
   const ast=acorn.parse(source,{ecmaVersion:'latest',sourceType:'module'});
   return new Map(ast.body.filter(node=>node.type==='ClassDeclaration').map(node=>[node.id.name,node]));
+}
+let activeClassIndex=null;
+
+/** Kernel specializers read ASTs and return text edits. Share the class nodes
+ * for one module only while those synchronous analyses are on the stack. */
+export function withNormalClassIndex(source,analyze) {
+  const previous=activeClassIndex;
+  activeClassIndex={source,classes:null};
+  try { return analyze(); }
+  finally { activeClassIndex=previous; }
+}
+
+export function normalClasses(source) {
+  if(!activeClassIndex || activeClassIndex.source!==source)return parseClasses(source);
+  activeClassIndex.classes??=parseClasses(source);
+  // Each consumer still receives its own map, with read-only shared AST nodes.
+  return new Map(activeClassIndex.classes);
 }
 export const normalMethod=(cls,name)=>cls.body.body.find(node=>node.key?.name===name)?.value;
 

@@ -1,5 +1,6 @@
 /** Opt-in library-kernel recognition in the real Rollup module graph. */
 import fs from 'node:fs';
+import {withNormalClassIndex} from './geometry_normals_compile.mjs';
 import {specializeMarchingCubesModule,specializeMarchingCubesBase} from './marching_cubes_specialization.mjs';
 import {specializeMarchingCubesBallLoops} from './marching_cubes_ball_loops.mjs';
 import {geometryNormalSourceRole,specializeGeometryNormals} from './geometry_normals_specialization.mjs';
@@ -95,7 +96,7 @@ export function marchingCubesRollupPlugin(options={}) {
         }
       }
       const normalCandidate=code.includes('class BufferGeometry') || code.includes('class BufferAttribute') || code.includes('class Vector3');
-      const finish=(sources={})=>{
+      const finish=(sources={})=>withNormalClassIndex(code,()=>{
         if(normalCandidate || code.includes('class InterleavedBuffer')) {
           const normals=specializeGeometryNormals(code,{...sources,runtimeModule:NORMALS,objectsModule:OBJECTS,maxMemoryPages,maxIterations});
           if(normals.report)normalReports.push({id,...normals.report});
@@ -173,7 +174,7 @@ export function marchingCubesRollupPlugin(options={}) {
         let transformed=code;
         for(const edit of edits.sort((a,b)=>b.start-a.start))transformed=transformed.slice(0,edit.start)+edit.text+transformed.slice(edit.end);
         return {code:headers.join('')+transformed+tail,map:null};
-      };
+      });
       if(code.includes('class Object3D')&&transformBatchSourceRole(code)==='Object3D') {
         return Promise.all([['matrixSource','../math/Matrix4.js'],['eulerSource','../math/Euler.js'],
           ['quaternionSource','../math/Quaternion.js']].map(async([key,specifier])=>{
