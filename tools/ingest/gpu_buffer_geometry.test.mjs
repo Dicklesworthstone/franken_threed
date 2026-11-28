@@ -129,6 +129,42 @@ test('scene-owned full uploads compare float bits against each resident, includi
   a.dispose(); b.dispose(); history.dispose();
 });
 
+test('scene upload history preserves queued images, synchronous snapshots and retry after a failed span', () => {
+  const d = geometryDevice(), g = new BufferGeometry(), array = new Float32Array(30000);
+  const position = new BufferAttribute(array, 3);
+  g.setAttribute('position', position);
+  const history = createWebGLInstanceHistory({geometry: true});
+  const options = {instanceHistory: history, sceneOwnedBuffers: true};
+  const first = createGpuBufferGeometry(d, g, options), second = createGpuBufferGeometry(d, g, options);
+  const queued = history.capture(position);
+  array[2] = 1; position.needsUpdate = true; first.update();
+  // The queue consumes our accepted words synchronously. Changes to source
+  // storage during the device call belong to a later version.
+  const originalWrite = d.queue.writeBuffer;
+  d.queue.writeBuffer = (...args) => {
+    array[2] = 99;
+    return originalWrite(...args);
+  };
+  array[2] = 2; position.needsUpdate = true; first.update();
+  d.queue.writeBuffer = originalWrite;
+  second.update();
+  assert.equal(queued[2], 0);
+  assert.equal(new Float32Array(second.vertexBuffer.data)[2], 2);
+
+  // A native failure retires only that destination. A surviving one retries
+  // against the last accepted image, even if the source reverted meanwhile.
+  d.writeError = new Error('span upload failed');
+  array[2] = 3; position.needsUpdate = true;
+  assert.throws(() => first.update(), /span upload failed/);
+  d.writeError = null; array[2] = 2;
+  const before = d.writes.length;
+  second.update();
+  assert.equal(d.writes.length, before);
+  assert.equal(history.capture(position)[2], 2);
+  assert.equal(queued[2], 0);
+  first.dispose(); second.dispose(); history.dispose();
+});
+
 test('a full update restores externally modified bytes on a publicly borrowed geometry buffer', () => {
   const d = geometryDevice(), array = new Float32Array(30000);
   const position = new BufferAttribute(array, 3);

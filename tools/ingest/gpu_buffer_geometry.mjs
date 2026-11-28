@@ -387,9 +387,11 @@ function createResidency(device, geometry, {
       while (start < end && next[start] === previous[start]) start++;
     }
     const from = start * array.BYTES_PER_ELEMENT, to = end * array.BYTES_PER_ELEMENT;
-    if (to === from) return;
-    record.shadow.set(new Uint8Array(array.buffer, array.byteOffset + from, to - from), from);
-    const offset = Math.floor(from / 4) * 4, limit = align4(to);
+    if (to !== from) writeBytes(record, from, new Uint8Array(array.buffer, array.byteOffset + from, to - from));
+  }
+  function writeBytes(record, from, bytes) {
+    record.shadow.set(bytes, from);
+    const offset = Math.floor(from / 4) * 4, limit = align4(from + bytes.byteLength);
     native(() => device.queue.writeBuffer(record.buffer, offset, record.shadow, offset, limit - offset));
     record.revision++; stats.uploads++; stats.uploadedBytes += limit-offset;
   }
@@ -480,6 +482,10 @@ function createResidency(device, geometry, {
           record.releasePrivate = instanceHistory?.onPrivateRetire?.(owner, () => retirePrivate(owner, record));
         }
         if (sourceAttributeCallbacks && instanceHistory?.eligible(entry)) {
+          const writeSpan = sceneOwnedBuffers && !record.conversion && record.divisor === 1 &&
+            array instanceof Float32Array && array.byteLength >= 64 * 1024
+            ? (start, words) => writeBytes(record, start * 4, new Uint8Array(words.buffer, words.byteOffset, words.byteLength))
+            : undefined;
           const state = instanceHistory.upload(owner, (accepted, ranges) => {
             if (!ranges) {
               write(record, accepted, 0, accepted.length, true);
@@ -490,7 +496,7 @@ function createResidency(device, geometry, {
             }
           }, () => {
             remember(owner, array); owner.onUploadCallback();
-          }, record.historyRevision);
+          }, record.historyRevision, writeSpan);
           record.version = state.version; record.historyRevision = state.revision;
         } else if (fresh) {
           write(record, array, 0, array.length);

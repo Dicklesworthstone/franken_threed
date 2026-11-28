@@ -37,16 +37,51 @@ export function createWebGLInstanceHistory({maxBytes = 128 * 1024 * 1024, maxAtt
     }
     if (bytes + additions > maxBytes || histories.size + count > maxAttributes) fail('Shared instance upload history capacity exceeded');
   }
-  function upload(attribute, sink, callback, residentRevision = -1) {
+  // Only a scene-owned, raw Float32 destination supplies writeSpan. Its sinks
+  // consume synchronously and its caller receives revision metadata. Once a
+  // public upload or queued capture sees an image, keep that image immutable.
+  const retained = new WeakSet(), writing = new WeakSet();
+  function result(state, writeSpan) {
+    if (writeSpan) return {version: state.version, revision: state.revision};
+    retained.add(state.array);
+    return state;
+  }
+  function updateFloat32(source, image, writeSpan) {
+    const next = new Uint32Array(source.buffer, source.byteOffset, source.length);
+    const prior = new Uint32Array(image.buffer, image.byteOffset, image.length);
+    let start = 0, end = next.length;
+    while (end > start && next[end - 1] === prior[end - 1]) end--;
+    while (start < end && next[start] === prior[start]) start++;
+    if (start === end) return image;
+    if (end - start > next.length / 2) {
+      const full = copy(source);
+      writeSpan(start, new Uint32Array(full.buffer, start * 4, end - start));
+      return full;
+    }
+    // Snapshot before a device call can reenter or edit the source. Keep the
+    // preceding accepted image intact until the destination accepts the write.
+    const changed = next.slice(start, end);
+    writing.add(image);
+    try { writeSpan(start, changed); }
+    finally { writing.delete(image); }
+    const accepted = retained.has(image) ? copy(image) : image;
+    new Uint32Array(accepted.buffer, accepted.byteOffset, accepted.length).set(changed, start);
+    return accepted;
+  }
+  function upload(attribute, sink, callback, residentRevision = -1, writeSpan) {
     validate([attribute]);
     let previous = histories.get(attribute);
     if (previous && previous.version >= attribute.version) {
+      const accepted = result(previous, writeSpan);
       if (residentRevision !== previous.revision) sink(previous.array);
-      return previous;
+      return accepted;
     }
     const source = attribute.array, ranges = attribute.updateRanges;
     const partial = previous && previous.version !== -1 && ranges.length !== 0;
-    const array = copy(partial ? previous.array : source);
+    const residentFloat32 = writeSpan && geometry && !partial && previous?.revision === residentRevision &&
+      previous?.version >= 0 && source instanceof Float32Array && source.byteLength >= 64 * 1024 &&
+      !retained.has(previous.array) && !writing.has(previous.array);
+    const array = residentFloat32 ? updateFloat32(source, previous.array, writeSpan) : copy(partial ? previous.array : source);
     if (partial) {
       // r186 merges with +1, including the otherwise untouched element between
       // adjacent ranges. count=0 is WebGL2's upload-through-the-end operation.
@@ -70,7 +105,8 @@ export function createWebGLInstanceHistory({maxBytes = 128 * 1024 * 1024, maxAtt
     // A destination at the preceding revision already contains every byte
     // outside the merged ranges. A new or lagging destination needs the
     // complete accepted image, including edits consumed by another draw.
-    sink(array, partial && residentRevision === previous.revision ? ranges : null);
+    if (!writeSpan) retained.add(array);
+    if (!residentFloat32) sink(array, partial && residentRevision === previous.revision ? ranges : null);
     if (!previous) bytes += array.byteLength;
     const current = {array, version: previous?.version ?? -1, revision: ++revision};
     histories.set(attribute, current);
@@ -79,7 +115,7 @@ export function createWebGLInstanceHistory({maxBytes = 128 * 1024 * 1024, maxAtt
     // upload version is acknowledged only after the callback returns.
     callback?.();
     current.version = attribute.version;
-    return current;
+    return result(current, writeSpan);
   }
   return {
     eligible, validate, upload,
