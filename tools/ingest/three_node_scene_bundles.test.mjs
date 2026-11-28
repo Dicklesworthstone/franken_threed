@@ -1,4 +1,5 @@
 import test from 'node:test';
+import {execFileSync} from 'node:child_process';
 import assert from 'node:assert/strict';
 import * as T from '../../upstream/three.js/build/three.webgpu.js';
 import {createThreeNodePrograms} from './three_node_program.mjs';
@@ -7,14 +8,14 @@ import {captureThreeNodeScene} from './three_node_scene_capture.mjs';
 import {createWebGPURendererClass} from './three_renderer.mjs';
 import {geometryDevice} from './fixtures/gpu_geometry_device.mjs';
 
-function fixture(t, {camera: selectedCamera} = {}) {
+function fixture(t, {camera: selectedCamera, maxBundleEntries} = {}) {
   const renderer = {library: new T.StandardNodeLibrary(), contextNode: T.TSL.context(),
     debug: {diagnostics: {keywords: false}}, depth: true, lighting: {enabled: true},
     backend: {hasFeature: () => false, capabilities: {getUniformBufferLimit: () => 65536}},
     hasFeature: () => false, getRenderTarget: () => null, getMRT: () => null,
     currentSamples: 1, sortObjects: true, opaque: true, transparent: true,
     _nodes: {nodeFrame: new T.NodeFrame()}, info: {calls: 1}};
-  const programs = createThreeNodePrograms({three: T, renderer}), bundles = createThreeNodeBundles(T);
+  const programs = createThreeNodePrograms({three: T, renderer}), bundles = createThreeNodeBundles(T, {maxEntries: maxBundleEntries});
   const scene = new T.Scene(), group = new T.BundleGroup(), camera = selectedCamera ?? new T.PerspectiveCamera(50, 1, .1, 100);
   camera.position.z = 5; scene.add(group);
   const frames = [], released = new Set(), release = frame => {
@@ -170,6 +171,60 @@ test('compileAsync does not record bundles and nested bundles do not execute', t
   assert.deepEqual(rendered.draws.map(draw => draw.object), [outer]);
   f.group.visible = false;
   assert.equal(f.capture().draws.length, 0);
+});
+
+test('compile-only inspection of other groups does not displace a live recorded bundle', t => {
+  const f = fixture(t, {maxBundleEntries: 1}), original = f.mesh();
+  f.capture();
+  f.scene.remove(f.group);
+  const preview = new T.BundleGroup(); f.scene.add(preview);
+  f.mesh(new T.MeshBasicMaterial(), preview);
+  f.capture({uniforms: false});
+  assert.throws(() => f.capture(), /bundle records exceed their capacity/);
+  f.group.remove(original); f.scene.remove(preview); f.scene.add(f.group);
+  assert.equal(f.capture().draws[0].object, original, 'a live record keeps its selected object until needsUpdate');
+});
+
+test('unreachable source bundle groups or cameras release residency while queued frames retain their leases', () => {
+  // Use a child process to enable explicit V8 collection without altering
+  // process-wide test flags. Keep the opposite key and a second group live.
+  execFileSync(process.execPath, ['--expose-gc', '--input-type=module', '-e', `
+    import assert from 'node:assert/strict';
+    import {setImmediate} from 'node:timers/promises';
+    import {createThreeNodeBundles} from ${JSON.stringify(new URL('./three_node_bundles.mjs', import.meta.url).href)};
+    for (const droppedKey of ['group', 'camera']) {
+      const bundles = createThreeNodeBundles({}, {maxEntries: 2});
+      const shared = {version: 0}, stableCamera = {}, stableGroup = {version: 0};
+      const sharedRef = new WeakRef(shared);
+      const stable = bundles.select(stableGroup, stableCamera, null, null);
+      bundles.commit(stable, []);
+      const released = [], owner = bundles.resources({capture: () => ({}), release: token => released.push(token)});
+      const queued = owner.capture();
+      const weak = (() => {
+        const temporary = {version: 0};
+        const group = droppedKey === 'group' ? temporary : shared;
+        const camera = droppedKey === 'camera' ? temporary : shared;
+        const selection = bundles.select(group, camera, null, null);
+        // Recorded draws point back to both keys, just like real bindings.
+        bundles.commit(selection, [{object: {parent: group}, camera, nodeStorage: [],
+          nodeTextures: [{lease: queued}], bundleTextureOwner: owner}]);
+        return new WeakRef(temporary);
+      })();
+      for (let i = 0; i < 40; i++) {
+        await setImmediate(); globalThis.gc();
+        if (!weak.deref()) break;
+      }
+      assert.equal(weak.deref(), undefined, droppedKey + ' retained by source bundle registry');
+      bundles.select({version: 0}, {}, null, null);
+      assert.equal(sharedRef.deref(), shared, 'the other key remains live');
+      assert.equal(bundles.select(stableGroup, stableCamera, null, null).entry, stable.entry);
+      assert.equal(released.length, 0, 'the pending frame still owns its upload');
+      owner.release(queued);
+      assert.deepEqual(released, [queued], 'the reclaimed record releases its own reference');
+      bundles.dispose();
+      assert.deepEqual(released, [queued]);
+    }
+  `], {timeout: 15000});
 });
 
 test('bundle records partition by source camera and attachment context rather than target identity', t => {

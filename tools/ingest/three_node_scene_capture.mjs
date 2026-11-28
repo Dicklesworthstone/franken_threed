@@ -275,7 +275,8 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     if (bundles && active && object.isBundleGroup === true) {
       if (bundle) blocked = true; // The pinned backend does not execute nested bundles.
       else {
-        bundle = bundles.select(object, camera, renderer.getRenderTarget?.() ?? null, renderer.getMRT?.() ?? null, bundleDepth);
+        bundle = bundles.select(object, camera, renderer.getRenderTarget?.() ?? null,
+          renderer.getMRT?.() ?? null, bundleDepth, uniforms);
         bundleSelections.push(bundle);
       }
     }

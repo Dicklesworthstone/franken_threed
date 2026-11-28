@@ -37,26 +37,50 @@ export function createThreeNodeBundles(three, {maxEntries = 16384, maxBytes = 64
     }});
     wrappers.set(owner, wrapper); return wrapper;
   }
-  function releaseDraw(draw) {
-    for (const binding of draw.nodeTextures) draw.bundleTextureOwner.release(binding.lease);
-    for (const binding of draw.nodeStorage) draw.bundleStorageOwner.release(binding.lease);
-    for (const lease of draw.nodeVertexStorage ?? []) draw.bundleStorageOwner.release(lease);
-    if (draw.nodeIndirect) draw.bundleStorageOwner.release(draw.nodeIndirect.lease);
-    draw.bundleGeometry?.release();
+  // The source cache is weak in both group and camera. Keep only the leases
+  // needed for disposal in the enumerable registry. Holding an entire draw
+  // here would root its object, group, camera and all recorded uniforms.
+  function releaseLeases(leases) {
+    for (let i = leases.length - 2; i >= 0; i -= 2) {
+      const owner = leases[i], lease = leases[i + 1];
+      if (owner === null) lease.release();
+      else owner.release(lease);
+    }
+    leases.length = 0;
+  }
+  function retire(record) {
+    if (!entries.delete(record)) return;
+    finalizer.unregister(record);
+    releaseLeases(record.leases);
+  }
+  const finalizer = new FinalizationRegistry(retire);
+  function reserve(entry) {
+    if (entries.size >= maxEntries) {
+      // Collection and finalization need not happen in the same turn. Reap
+      // collected entries synchronously before reporting a real capacity hit.
+      for (const record of entries) if (!record.ref.deref()) retire(record);
+      if (entries.size >= maxEntries) fail('LIMIT', 'Source bundle records exceed their capacity');
+    }
+    const record = {ref: new WeakRef(entry), leases: []};
+    entries.add(record);
+    finalizer.register(entry, record, record);
+    return record;
   }
   return Object.freeze({resources,
-    select(group, camera, target, mrt, depth = 0) {
+    select(group, camera, target, mrt, depth = 0, record = true) {
       if (disposed) fail('DISPOSED', 'Source bundle owner is disposed');
-      let cameras = groups.get(group);
-      if (!cameras) { cameras = new WeakMap(); groups.set(group, cameras); }
-      let contexts = cameras.get(camera);
-      if (!contexts) { contexts = new Map(); cameras.set(camera, contexts); }
+      let cameras = groups.get(group), contexts = cameras?.get(camera);
       const key = contextKey(target, mrt, depth);
-      let entry = contexts.get(key);
+      let entry = contexts?.get(key);
       if (!entry) {
-        if (entries.size >= maxEntries) fail('LIMIT', 'Source bundle records exceed their capacity');
         entry = {group, camera, key, version: null, draws: null, tokens: new WeakMap()};
-        contexts.set(key, entry); entries.add(entry);
+        // compileAsync projects the group but never records bundle commands.
+        if (record) {
+          entry.record = reserve(entry);
+          if (!cameras) { cameras = new WeakMap(); groups.set(group, cameras); }
+          if (!contexts) { contexts = new Map(); cameras.set(camera, contexts); }
+          contexts.set(key, entry);
+        }
       }
       return {entry, group, warm: entry.draws !== null && entry.version === group.version,
         opaque: [], transparent: []};
@@ -77,42 +101,36 @@ export function createThreeNodeBundles(three, {maxEntries = 16384, maxBytes = 64
       return geometry.capture(view, renderId, inputs?.map(input => input.name) ?? null, captureIndexAttribute);
     },
     commit(selection, draws, version = selection.group.version) {
-      const retained = [], undo = [];
+      if (disposed) fail('DISPOSED', 'Source bundle owner is disposed');
+      const retained = [], leases = [];
+      const retain = (owner, lease) => {
+        owner.retain(lease);
+        leases.push(owner, lease);
+      };
       try {
         for (const draw of draws) {
           const lease = draw.bundleGeometry?.retain() ?? null;
-          if (lease) undo.push(() => lease.release());
-          for (const binding of draw.nodeTextures) {
-            draw.bundleTextureOwner.retain(binding.lease);
-            undo.push(() => draw.bundleTextureOwner.release(binding.lease));
-          }
-          for (const binding of draw.nodeStorage) {
-            draw.bundleStorageOwner.retain(binding.lease);
-            undo.push(() => draw.bundleStorageOwner.release(binding.lease));
-          }
-          for (const vertexLease of draw.nodeVertexStorage ?? []) {
-            draw.bundleStorageOwner.retain(vertexLease);
-            undo.push(() => draw.bundleStorageOwner.release(vertexLease));
-          }
-          if (draw.nodeIndirect) {
-            draw.bundleStorageOwner.retain(draw.nodeIndirect.lease);
-            undo.push(() => draw.bundleStorageOwner.release(draw.nodeIndirect.lease));
-          }
+          if (lease) leases.push(null, lease);
+          for (const binding of draw.nodeTextures) retain(draw.bundleTextureOwner, binding.lease);
+          for (const binding of draw.nodeStorage) retain(draw.bundleStorageOwner, binding.lease);
+          for (const vertexLease of draw.nodeVertexStorage ?? []) retain(draw.bundleStorageOwner, vertexLease);
+          if (draw.nodeIndirect) retain(draw.bundleStorageOwner, draw.nodeIndirect.lease);
           retained.push(Object.freeze({...draw, bundleGeometry: lease}));
         }
       } catch (error) {
-        for (const release of undo.reverse()) release();
+        releaseLeases(leases);
         throw error;
       }
-      for (const previous of selection.entry.draws ?? []) releaseDraw(previous);
+      releaseLeases(selection.entry.record.leases);
+      selection.entry.record.leases = leases;
       selection.entry.draws = Object.freeze(retained);
       selection.entry.version = version;
     },
     dispose() {
       if (disposed) return;
       disposed = true;
-      for (const entry of entries) for (const draw of entry.draws ?? []) releaseDraw(draw);
-      entries.clear(); groups = new WeakMap(); geometry.dispose();
+      for (const record of entries) retire(record);
+      groups = new WeakMap(); geometry.dispose();
     },
   });
 }
