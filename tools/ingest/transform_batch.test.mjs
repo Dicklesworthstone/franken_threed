@@ -763,3 +763,21 @@ test('segmented kernel budget failure retains earlier spans and executes the rem
       wasmCalls:1,objects:2,fallbackCalls:1,lastFailure:'KERNEL_EXECUTION_FAILED'});
   }
 });
+
+test('resident row reuse handles pivot removal, manual matrices and a growing then shrinking hierarchy',()=>{
+  const {api}=native,actual=group(api),expected=group(reference);
+  for(let frame=0;frame<4;frame++){
+    for(const [root,types]of [[actual,api],[expected,reference]]){
+      if(frame===1)root.children[0].add(...group(types,170).children.slice());
+      if(frame===3)root.children[0].clear();
+      const child=root.children[0];
+      child.pivot=frame%2===0?new types.Vector3(5,-2,3):null;
+      child.matrixAutoUpdate=frame!==2;
+      child.matrixWorldAutoUpdate=frame!==1;
+      fill(child.matrix,frame+3);fill(child.matrixWorld,frame+7);
+      root.updateMatrixWorld(true);
+    }
+    same(actual,expected);
+    assert.equal(api.diagnostics(actual).wasmCalls,frame+1);
+  }
+});

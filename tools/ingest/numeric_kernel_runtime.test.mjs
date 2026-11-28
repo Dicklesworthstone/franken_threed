@@ -286,3 +286,27 @@ test("invalid result-sized output refuses before any private write is published"
   assert.equal(engine.run(cache, vertices, 1), 1);
   assert.deepEqual([...cache, ...vertices], [19, 23]);
 });
+
+test("resident rows reuse the Wasm layout and perform no array transfers", () => {
+  const program = compileNumericKernel(integrate.toString(), { parameterTypes: types, generalControl: true, maxMemoryPages: 4 });
+  const engine = instantiateNumericKernel(program.wasm, { residentF64: true, maxMemoryBytes: 4 * 65536 });
+  let previous;
+  for (const size of [3, 8193, 3, 0]) {
+    const block = engine.reserveF64(size, size);
+    if (previous) assert.throws(() => previous.run(1), { code: "KERNEL_STALE_WORKSPACE" });
+    assert.equal(engine.reserveF64(size, size), block);
+    const [position, velocity] = block.views;
+    position.fill(2);
+    velocity.fill(3);
+    block.run(0.5);
+    assert.ok(position.every(value => value === 3.5));
+    assert.ok(velocity.every(value => value === 2.5));
+    previous = block;
+  }
+  assert.throws(() => engine.reserveF64(65536, 1), { code: "KERNEL_MEMORY_LIMIT" });
+  assert.throws(() => engine.reserveF64(-1, 1), { code: "KERNEL_LOOP_EXTENT" });
+  assert.equal(engine.diagnostics.copiedBytes, 0);
+  assert.equal(engine.diagnostics.wasmCalls, 4);
+  engine.dispose();
+  assert.throws(() => previous.run(1), { code: "KERNEL_STALE_WORKSPACE" });
+});

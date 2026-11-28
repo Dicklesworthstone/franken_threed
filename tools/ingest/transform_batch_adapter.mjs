@@ -1,4 +1,4 @@
-/** Copying batches of source-pinned ordinary subtrees. Observable child updates
+/** Guarded batches of source-pinned ordinary subtrees. Observable child updates
  * separate transactions: publish the preceding span, run its original source
  * operation, then guard the following span again. This is not a dirty plan. */
 import {instantiateNumericKernel} from './numeric_kernel_runtime.mjs';
@@ -126,8 +126,7 @@ function input(record,owner,children,force,methodName,start,end,partial){
   // rejected first child must not rescan the entire suffix on every iteration.
   // Full transactions retain their single, exactly sized typed allocation.
   let state=partial?[]:null;
-  const parentState=new F64(16);
-  for(let i=0;i<16;i++)parentState[i]=parent[i];
+  let workspace;
   function prepare(entry,i,entries){
     const child=entry.child;
     const automatic=data(child,'matrixAutoUpdate'),worldAutomatic=data(child,'matrixWorldAutoUpdate'),dirty=own(child,'matrixWorldNeedsUpdate');
@@ -147,6 +146,7 @@ function input(record,owner,children,force,methodName,start,end,partial){
     if(partial)for(let j=0;j<record.stride;j++)state[offset+j]=0;
     state[offset]=automatic?1:0;state[offset+1]=worldAutomatic?1:0;state[offset+2]=dirty.value?1:0;
     state[offset+45]=entry.parent;
+    state[offset+47]=0;
     if(automatic){
       if(!vector(data(child,'position'),xyz,state,offset+3,references) ||
         !vector(data(child,'quaternion'),xyzw,state,offset+6,references) ||
@@ -163,7 +163,10 @@ function input(record,owner,children,force,methodName,start,end,partial){
         apply(setAdd,references,[d.value]);
       }
     }
-    for(let j=0;j<16;j++){state[offset+13+j]=elements[j];state[offset+29+j]=worldElements[j];}
+    // compose and multiply each replace the entire destination before the
+    // kernel reads it. Manual matrices alone can supply incoming values.
+    if(!automatic && worldWrite)for(let j=0;j<16;j++)state[offset+13+j]=elements[j];
+    if(!worldWrite)for(let j=0;j<16;j++)state[offset+29+j]=worldElements[j];
     entry.elements=elements;entry.worldElements=worldElements;entry.localWrite=automatic;
     entry.worldWrite=worldWrite;entry.dirtyWrite=update;entry.offset=offset;
     return true;
@@ -175,10 +178,13 @@ function input(record,owner,children,force,methodName,start,end,partial){
     state.length=count*record.stride;
     state=new F64(state);
   }else{
-    state=new F64(count*record.stride);
+    workspace=record.kernel?.reserveF64(count*record.stride,16);
+    state=workspace?workspace.views[0]:new F64(count*record.stride);
     for(let i=0;i<count;i++)if(!prepare(entries[i],i,entries))return null;
   }
-  return {state,parent:parentState,entries,count,end:tree.end,force:force===true?1:0};
+  const parentState=workspace?workspace.views[1]:new F64(16);
+  for(let i=0;i<16;i++)parentState[i]=parent[i];
+  return {workspace,state,parent:parentState,entries,count,end:tree.end,force:force===true?1:0};
 }
 function kernel(record){
   if(!record.attempted){
@@ -186,7 +192,7 @@ function kernel(record){
     try{
       const binary=apply(decode,host,[record.base64]),bytes=new U8(binary.length);
       for(let i=0;i<binary.length;i++)bytes[i]=apply(charCode,binary,[i]);
-      record.kernel=instantiateNumericKernel(bytes);
+      record.kernel=instantiateNumericKernel(bytes,{residentF64:true});
     }catch{record.failure='TRANSFORM_BATCH_INITIALIZATION';}
     record.base64=null;
   }
@@ -215,7 +221,8 @@ function transaction(owner,children,force,token,methodName,start,end,partial){
     // No source snapshots survive potentially reentrant native initialization.
     if(!matrixNumericPlatformIntact())return fallback('TRANSFORM_BATCH_PLATFORM');
     if(!initialized && !(prepared=input(record,owner,children,force,methodName,start,end,partial)))return fallback('TRANSFORM_BATCH_GUARD');
-    runtime.run(prepared.state,prepared.parent,prepared.count,prepared.force);
+    if(prepared.workspace)prepared.workspace.run(prepared.count,prepared.force);
+    else runtime.run(prepared.state,prepared.parent,prepared.count,prepared.force);
   }catch{return fallback(runtime?.diagnostics.lastGuardFailure??'TRANSFORM_BATCH_EXECUTION');}
   // All writes target proven writable own data properties, with no aliases or
   // callbacks in the borrowed interval. Publish only fields the source writes.

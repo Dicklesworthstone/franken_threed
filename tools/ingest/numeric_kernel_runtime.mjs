@@ -457,7 +457,7 @@ function planNumericStorage(records, refuse) {
  */
 export function instantiateNumericKernel(bytes, {
   fallback = null, maxMemoryBytes = null, resolveMath = null, preserveAliasing = false, captureGuard = null,
-  resultPrefixWidths = null, fitResultPrefixes = false,
+  resultPrefixWidths = null, fitResultPrefixes = false, residentF64 = false,
 } = {}) {
   if (typeof preserveAliasing !== 'boolean') throw new TypeError('preserveAliasing must be a boolean');
   if (typeof fitResultPrefixes !== 'boolean') throw new TypeError('fitResultPrefixes must be a boolean');
@@ -544,6 +544,78 @@ export function instantiateNumericKernel(bytes, {
         !mathMethods.get(name) || dataValue(mathObject, name) !== mathMethods.get(name))) {
       refuse('KERNEL_MATH_BINDING', 'A required Math binding or method has changed');
     }
+  }
+
+  function ensurePages(requiredBytes) {
+    const pages = maximum(1, align(requiredBytes, PAGE_BYTES) / PAGE_BYTES);
+    if (!isSafeInteger(requiredBytes) || pages * PAGE_BYTES > limit)
+      refuse('KERNEL_MEMORY_LIMIT', 'Page-rounded Wasm allocation exceeds the configured limit');
+    const currentPages = memory.buffer.byteLength / PAGE_BYTES;
+    if (pages > currentPages) memory.grow(pages - currentPages);
+    return memory.buffer;
+  }
+
+  // Source adapters that own all packing and publication can borrow the
+  // executable's private rows. A trap may leave these rows partially written.
+  // No public Three.js object may refer to them. The adapter establishes each
+  // live input anew and only publishes after run() returns successfully.
+  if (residentF64 && (!generalControl || !littleEndian || preserveAliasing || fallback || captureGuard ||
+      prefixWidths || manifest.typedArrayMethods || manifest.resultType !== 'void' ||
+      manifest.parameters.some(param => param.type !== 'f64[]' && param.type !== 'f64')))
+    refuse('KERNEL_ABI_MISMATCH', 'Resident rows require a checked, disjoint f64 workspace');
+  let workspace;
+  function reserveF64(...lengths) {
+    if (disposed) refuse('KERNEL_DISPOSED', 'The numeric kernel has been disposed');
+    if (lengths.length !== boundParameters.length)
+      refuse('KERNEL_ARGUMENT_COUNT', 'Expected one length per resident array');
+    if (workspace && workspace.buffer === memory.buffer &&
+        lengths.every((length, i) => length === workspace.lengths[i])) return workspace;
+    let requiredBytes = 0;
+    for (const length of lengths) {
+      if (!isSafeInteger(length) || length < 0 || length > 0xfffffff0)
+        refuse('KERNEL_LOOP_EXTENT', 'Invalid resident array length');
+      requiredBytes += length * 8;
+    }
+    const buffer = ensurePages(requiredBytes);
+    const views = [], args = [], scalarSlots = [];
+    let offset = 0;
+    for (const param of manifest.parameters) {
+      if (param.type === 'f64') {
+        scalarSlots.push(args.length);
+        args.push(0);
+      } else {
+        const length = lengths[views.length];
+        views.push(new F64Array(buffer, offset, length));
+        args.push(offset);
+        offset += length * 8;
+      }
+    }
+    args.push(...lengths);
+    const next = Object.freeze({buffer, lengths:Object.freeze(lengths), views:Object.freeze(views),
+      run(...scalars) {
+        if (disposed || workspace !== next || memory.buffer !== buffer)
+          refuse('KERNEL_STALE_WORKSPACE', 'The resident storage layout has changed');
+        if (scalars.length !== scalarSlots.length)
+          refuse('KERNEL_ARGUMENT_COUNT', 'Expected one value per resident scalar');
+        for (let i = 0; i < scalars.length; i++) {
+          if (typeof scalars[i] !== 'number') refuse('KERNEL_SCALAR_TYPE', 'Expected a numeric resident scalar');
+          args[scalarSlots[i]] = scalars[i];
+        }
+        try {
+          checkMath();
+          execute(...args);
+        } catch (cause) {
+          const error = cause instanceof NumericKernelGuardError ? cause :
+            new NumericKernelGuardError('KERNEL_EXECUTION_FAILED', 'Wasm execution failed before publication', { cause });
+          stats.lastGuardFailure = error.code;
+          throw error;
+        }
+        stats.wasmCalls++;
+        stats.lastGuardFailure = null;
+      },
+    });
+    workspace = next;
+    return next;
   }
 
   function prepare(args) {
@@ -638,15 +710,9 @@ export function instantiateNumericKernel(bytes, {
     if (!Number.isSafeInteger(requiredBytes) || requiredBytes > limit) {
       refuse('KERNEL_MEMORY_LIMIT', `Packed update requires ${requiredBytes} bytes; limit is ${limit}`);
     }
-    const pages = maximum(1, align(requiredBytes, PAGE_BYTES) / PAGE_BYTES);
-    if (pages * PAGE_BYTES > limit) {
-      refuse('KERNEL_MEMORY_LIMIT', 'Page-rounded Wasm allocation exceeds the configured limit');
-    }
-    const currentPages = memory.buffer.byteLength / PAGE_BYTES;
-    if (pages > currentPages) memory.grow(pages - currentPages);
-    checkArrayIteration();
     // Acquire every view AFTER possible memory.grow; never retain detached views.
-    const scratchBuffer = memory.buffer;
+    const scratchBuffer = ensurePages(requiredBytes);
+    checkArrayIteration();
     for (const record of records) values[record.index] = record.ptr;
     const inputs = [], outputs = [], prefixes = prefixWidths ? [] : null;
     let copiedBytes = 0;
@@ -743,7 +809,8 @@ export function instantiateNumericKernel(bytes, {
   return Object.freeze({
     manifest,
     run,
+    ...(residentF64 ? {reserveF64} : {}),
     get diagnostics() { return Object.freeze({ ...stats, memoryBytes: memory?.buffer.byteLength ?? 0, disposed }); },
-    dispose() { disposed = true; memory = null; execute = null; },
+    dispose() { disposed = true; memory = null; execute = null; workspace = null; },
   });
 }
