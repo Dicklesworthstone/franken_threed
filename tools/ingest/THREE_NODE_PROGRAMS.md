@@ -1451,9 +1451,18 @@ Separate three-component half arrays follow the pinned uploader's four-component
 padding when applying update ranges: every affected vertex is refreshed, even
 for an empty range inside a vertex. Unpadded vectors and interleaved inputs retain
 the source's four-byte alignment requirements. Unmarked CPU edits, queued draws,
-dynamic uploads and disposal/reuse keep their established histories. Scalar
-half inputs, normalized half inputs and the separate Uint16-backed
-`Float16BufferAttribute` wrapper retain their existing admission boundaries.
+dynamic uploads and disposal/reuse keep their established histories.
+
+The exact public `Float16BufferAttribute` class admits two- and four-component
+inputs through the same owner. Ordinary materials select that native owner from
+their first draw, including vertex colors without authored TSL slots. Its pinned uploader replaces Uint16 storage with
+Uint32 storage on first upload (including `compileAsync`), while retaining
+`float16x2`/`float16x4` formats with eight-/sixteen-byte strides. The owned draw
+preserves those promoted raw bytes and formats, including subsequent ranges in
+Uint32 element units; it does not reinterpret each public word as one half value.
+Scalar, three-component and normalized wrappers remain outside admission because
+their pinned shader/vertex formats are incompatible. Scalar and normalized
+`Float16Array` inputs also retain their existing admission boundaries.
 Pinned-source uploader comparisons and recording-device draws verify these
 formats and updates; fresh browser pixel and hardware-performance evidence is
 still required.

@@ -494,6 +494,14 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     object.geometry?.index?.isStorageBufferAttribute === true ||
     object.geometry?.index?.isStorageInstancedBufferAttribute === true ||
     object.geometry?.index?.array instanceof Uint8Array || object.geometry?.indirect != null ||
+    // Public half wrappers need the source's promoted bytes and half vertex
+    // formats even with ordinary materials. Select their native owner before
+    // the first upload; an older fixed history cannot be reconstructed here.
+    Object.values(object.geometry?.attributes ?? {}).some(attribute =>
+      attribute instanceof three.Float16BufferAttribute && attribute.constructor === three.Float16BufferAttribute &&
+      attribute.isFloat16BufferAttribute === true && attribute.normalized === false && [2, 4].includes(attribute.itemSize) &&
+      [Uint16Array, Uint32Array].includes(attribute.array?.constructor)) &&
+      !attributeOwners(object).some(owner => fixedAttributeHistory.get(renderer)?.has(owner)) ||
     effective.some(nativeMaterial);
   // Native node updates can change ordinary companions before or after their
   // source draw. Capture the whole list through the existing ordered owner;

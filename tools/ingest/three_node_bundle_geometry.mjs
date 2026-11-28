@@ -119,7 +119,7 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
         !Number.isSafeInteger(range.count) || range.count < 0 || range.start + range.count > array.length))
       reject('ATTRIBUTE', 'Bundle attribute update ranges must fit their source array');
     const half = typeof Float16Array === 'function' && array.constructor === Float16Array;
-    const promoted = !interleaved && attribute.normalized === false && attribute.isFloat16BufferAttribute !== true
+    const promoted = !interleaved && attribute.normalized === false
       ? array.constructor === Int8Array || array.constructor === Int16Array ? Int32Array
         : array.constructor === Uint8Array || array.constructor === Uint16Array ? Uint32Array : null
       : null;

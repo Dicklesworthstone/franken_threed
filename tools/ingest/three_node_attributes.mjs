@@ -46,12 +46,18 @@ function inspectAttribute(three, attribute, reject, shared = false) {
   // must share that upload history. Private raw-array nodes are interleaved.
   const narrowInteger = (shared || interleaved) && attribute?.normalized === false &&
     !attribute.isFloat16BufferAttribute && [Int8Array, Uint8Array, Int16Array, Uint16Array].includes(array?.constructor);
-  // Native Float16Array vectors have real source float16 vertex formats. The
-  // separate Uint16-backed Float16BufferAttribute follows a different source
-  // upload path; neither its flag nor normalization can opt a stream in here.
+  // The exact public half wrapper selects float16x2/x4 even after the source
+  // uploader promotes its Uint16 array to Uint32. Scalar/vec3/normalized
+  // wrappers have incompatible source formats and cannot enter this path.
+  const halfWrapper = shared && !interleaved && attribute?.constructor === three.Float16BufferAttribute &&
+    attribute instanceof three.Float16BufferAttribute && attribute.isFloat16BufferAttribute === true &&
+    attribute.normalized === false && [2, 4].includes(attribute.itemSize) &&
+    [Uint16Array, Uint32Array].includes(array?.constructor);
+  // Native Float16Array vectors use their own source float16 formats.
   const half = shared && typeof Float16Array === 'function' && array?.constructor === Float16Array &&
     attribute?.normalized === false && !attribute.isFloat16BufferAttribute && attribute.itemSize >= 2;
-  if (!normalized && !narrowInteger && !half && (![Float32Array, Int32Array, Uint32Array].includes(array?.constructor) || attribute?.normalized) ||
+  if (!normalized && !narrowInteger && !half && !halfWrapper && (![Float32Array, Int32Array, Uint32Array].includes(array?.constructor) || attribute?.normalized) ||
+      attribute?.isFloat16BufferAttribute && !halfWrapper ||
       !(array.buffer instanceof ArrayBuffer) || array.buffer.resizable ||
       !Number.isSafeInteger(array.length) || !Number.isSafeInteger(attribute?.count) || attribute.count < 0 ||
       !Number.isSafeInteger(attribute?.itemSize) || attribute.itemSize < 1 || attribute.itemSize > 4 ||
@@ -59,7 +65,7 @@ function inspectAttribute(three, attribute, reject, shared = false) {
       narrowInteger && interleaved && attribute.itemSize < 2 ||
       !shared && attribute.gpuType === three.IntType ||
       !Number.isSafeInteger(owner.version) || owner.version < 0)
-    reject('ATTRIBUTE', 'Native vertex inputs require fixed 32-bit streams or shared Float16Array/8/16-bit integer vectors');
+    reject('ATTRIBUTE', 'Native vertex inputs require fixed 32-bit streams, shared Float16Array/integer vectors, or source-valid Float16BufferAttribute vec2/vec4 inputs');
   try { new Uint8Array(array.buffer, 0, 0); }
   catch { reject('ATTRIBUTE', 'Native generated attribute storage is detached'); }
   const stride = interleaved ? owner.stride : attribute.itemSize, offset = interleaved ? attribute.offset : 0;
@@ -78,12 +84,12 @@ function inspectAttribute(three, attribute, reject, shared = false) {
     reject('ATTRIBUTE', 'Shared native interleaved inputs require aligned source vertex formats');
   // First upload changes a separate public narrow array to this 32-bit type.
   // That source transition is one layout, not a graph invalidation.
-  const scalar = narrowInteger && !interleaved
+  const scalar = halfWrapper ? Uint32Array : narrowInteger && !interleaved
     ? array.constructor === Int8Array || array.constructor === Int16Array ? Int32Array : Uint32Array
     : array.constructor;
   return {owner, array, scalar, interleaved, instanced, stride, offset,
     signature: JSON.stringify([scalar.name, array.length, attribute.count, stride, offset, attribute.itemSize,
-      interleaved, instanced, owner.meshPerAttribute, attribute.normalized, attribute.gpuType])};
+      interleaved, instanced, owner.meshPerAttribute, attribute.normalized, attribute.gpuType, halfWrapper])};
 }
 
 export function createThreeNodeAttributes(three, {maxBytes = 64 * 1024 * 1024, fail} = {}) {

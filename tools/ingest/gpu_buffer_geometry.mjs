@@ -21,6 +21,9 @@
  * Native WebGPU callers pass sourceAttributeCallbacks:false (program geometry
  * selects it from attributeTypes): r186's native backend never reads that
  * WebGL-only property. Native source capture owns its separate range history.
+ * Native Float16BufferAttribute vec2/vec4 inputs retain the pinned uploader's
+ * promoted Uint32 bytes and float16 vertex formats, with the promoted stride.
+ * They bypass the WebGL half-to-Float32 conversion above.
  *
  * Explicit API, not a WebGLRenderer replacement or arbitrary-object optimizer.
  * Geometry shape/range validation errors are recoverable. Native errors/loss are
@@ -630,7 +633,14 @@ function describeProgram(program, attributeTypes) {
       if (integerInput !== intType) fail('FORMAT', integerInput ? `Integer attribute ${a.name} needs gpuType IntType` : `Attribute ${a.name} has gpuType IntType but the program reads floats`);
       if (intType && (attribute.normalized === true || attribute.isFloat16BufferAttribute === true)) fail('FORMAT', `Integer attribute ${a.name} cannot be normalized or half-float`);
       const borrowed = isComputeAttribute(owner) ? computeAttributeSnapshot(device, owner, {integer: intType}) : null;
-      const conversion = borrowed ? null : intType ? integerConversionOf(source.kind, a.scalar) : conversionOf(source.kind, attribute.normalized === true, attribute.isFloat16BufferAttribute === true);
+      const nativeHalf = attributeTypes === 'webgpu' && attribute.isFloat16BufferAttribute === true;
+      if (nativeHalf && (borrowed || attribute.isInterleavedBufferAttribute || attribute.normalized !== false ||
+          !(source.kind instanceof Uint32Array) || ![2, 4].includes(attribute.itemSize)))
+        fail('FORMAT', 'Native half wrappers require source-promoted Uint32 vec2/vec4 storage');
+      // r186 promotes the wrapper's public array to Uint32, but still reads
+      // half-word vertex formats with the promoted stride. Keep those bytes
+      // and formats intact; converting each Uint16 value would change pixels.
+      const conversion = borrowed || nativeHalf ? null : intType ? integerConversionOf(source.kind, a.scalar) : conversionOf(source.kind, attribute.normalized === true, attribute.isFloat16BufferAttribute === true);
       const perInstance = attribute.isInstancedBufferAttribute === true || owner.isInstancedInterleavedBuffer === true;
       // The pinned WebGPU backend uses instance step mode directly and ignores
       // meshPerAttribute. Repetition belongs only to the WebGL program route.
@@ -657,7 +667,7 @@ function describeProgram(program, attributeTypes) {
       entry.requiredBytes = Math.max(entry.requiredBytes, count ? ((count - 1) * stride + offset + itemSize) * 4 : 0);
       for (let k = 0; k < columns; k++)
         entry.attributes.push({shaderLocation: a.location + k, offset: (offset + k * width) * 4,
-          format: (intType ? (a.scalar === 'uint' ? 'uint32' : 'sint32') : 'float32') + (width === 1 ? '' : 'x' + width)});
+          format: (nativeHalf ? 'float16' : intType ? (a.scalar === 'uint' ? 'uint32' : 'sint32') : 'float32') + (width === 1 ? '' : 'x' + width)});
     }
     const index = geometry.index ?? null;
     let indexOwner = null, indexFormat = null, indexCount = 0;
