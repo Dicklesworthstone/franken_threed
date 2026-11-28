@@ -84,6 +84,7 @@ const arrayMethods = new Map(ARRAY_METHOD_NAMES.map(name => {
   return [name, typeof value === 'function' &&
     apply(functionSource, value, []) === `function ${nativeName}() { [native code] }` ? value : null];
 }));
+const zeroFill = arrayMethods.get('fill') && Function.prototype.call.bind(arrayMethods.get('fill'));
 const iteratorMethod = arrayMethods.get('Symbol.iterator');
 const iteratorPrototype = iteratorMethod && prototype(apply(iteratorMethod, new F64Array(0), []));
 const iteratorNext = iteratorPrototype && dataValue(iteratorPrototype, 'next');
@@ -364,6 +365,32 @@ function arrayInfo(value, param, checkLength, methods = []) {
   }
   return { buffer, offset: apply(typedOffset, value, []), length: apply(typedLength, value, []),
     ArrayType, elementBytes };
+}
+
+/**
+ * Execute a source-proven set of zero stores directly on public Float32 views.
+ * The caller supplies private range records. Overlap is safe because every
+ * store writes the same bits and no source load depends on a previous store.
+ */
+export function tryZeroNumericF32Ranges(ranges) {
+  if (!zeroFill || !numericArrayIterationIntact()) return false;
+  try {
+    for (let i = 0; i < ranges.length; i++) {
+      const {view, count, stride} = ranges[i];
+      if (!isSafeInteger(count) || count < 0 || !isSafeInteger(stride) || stride < 1) return false;
+      const {length} = arrayInfo(view, {name:'zero destination', type:'f32[]'}, false);
+      const last = (count - 1) * stride;
+      if (count && (!isSafeInteger(last) || last >= length)) return false;
+    }
+  } catch { return false; }
+  // All destinations are genuine, mutable, fixed, unshared views. No callback,
+  // coercion, allocation, or guard follows the first public store.
+  for (let i = 0; i < ranges.length; i++) {
+    const {view, count, stride} = ranges[i];
+    if (stride === 1) zeroFill(view, 0, 0, count);
+    else for (let k = 0; k < count; k++) view[k * stride] = 0;
+  }
+  return true;
 }
 
 /**

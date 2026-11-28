@@ -9,7 +9,7 @@
  * Unknown owners/materials, including proxies around known objects, take the
  * original path without property inspection. Bootstrap trusted platform APIs.
  */
-import {instantiateNumericKernel,numericArrayIterationIntact} from './numeric_kernel_runtime.mjs';
+import {instantiateNumericKernel,numericArrayIterationIntact,tryZeroNumericF32Ranges} from './numeric_kernel_runtime.mjs';
 import {registerNumericObject,isNumericObject} from './numeric_objects.mjs';
 const apply=Reflect.apply, descriptor=Object.getOwnPropertyDescriptor, hasOwn=Object.hasOwn;
 const prototype=Object.getPrototypeOf,setHas=WeakSet.prototype.has,setAdd=WeakSet.prototype.add;
@@ -332,10 +332,23 @@ export function attachMarchingCubesFields(token,specifications,resolveMath) {
       return Object.freeze({...parameter,index});
     });
     fields.set(name,{base64,parameters:Object.freeze(bindings),localCount:locals.length,resultPrefixWidths:specification.resultPrefixWidths,
-      color:bindings.some(p=>p.kind==='color'),resolveMath,
+      color:bindings.some(p=>p.kind==='color'),resolveMath,resetIterationLimit:specification.resetIterationLimit,
       attempted:false,kernel:null,initializationFailure:null});
   }
   dispatch.fields=fields;
+}
+
+// The independently pinned reset has exactly these zero stores. Each cache
+// entry's Y/Z lanes survive, as do all three views' unused tails. Inspect only
+// own descriptors on the witnessed object before admitting direct publication.
+function tryResetInPlace(object,limit) {
+  const count=own(object,'size3')?.value;
+  if(!isInteger(count)||count<0||!isInteger(limit)||count>limit)return false;
+  return tryZeroNumericF32Ranges([
+    {view:own(object,'normal_cache')?.value,count,stride:3},
+    {view:own(object,'field')?.value,count,stride:1},
+    {view:own(object,'palette')?.value,count:count*3,stride:1},
+  ]);
 }
 
 function fieldInput(record,object,locals,color) {
@@ -370,6 +383,9 @@ export function tryMarchingCubesField(receiver,object,token,name,locals,color) {
   if (receiver!==object || !objects.has(object)) return fallback('MARCHING_CUBES_RECEIVER');
   const record=dispatches.get(token)?.fields?.get(name);
   if (!record) return fallback('MARCHING_CUBES_UNREGISTERED');
+  if(name==='reset'&&tryResetInPlace(object,record.resetIterationLimit)){
+    stats.inPlaceCalls=(stats.inPlaceCalls??0)+1;stats.lastFailure=null;return true;
+  }
   if (!fieldInput(record,object,locals,color)) return fallback('MARCHING_CUBES_FIELD_GUARD');
   if (!platformIntact()) return fallback('MARCHING_CUBES_PLATFORM');
   const kernel=kernelFor(record);
@@ -388,7 +404,7 @@ function fieldDiagnostics(object) {
   const report={};
   for (const [name,stats] of fieldUpdates.get(object)??[]) {
     const record=dispatches.get(stats.token)?.fields?.get(name);
-    report[name]=Object.freeze({wasmCalls:stats.wasmCalls,fallbackCalls:stats.fallbackCalls,
+    report[name]=Object.freeze({wasmCalls:stats.wasmCalls,inPlaceCalls:stats.inPlaceCalls??0,fallbackCalls:stats.fallbackCalls,
       lastFailure:stats.lastFailure,initialized:record?.attempted??false,kernel:record?.kernel?.diagnostics??null});
   }
   return Object.freeze(report);

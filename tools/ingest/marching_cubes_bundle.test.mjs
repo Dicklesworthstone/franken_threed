@@ -136,7 +136,7 @@ test('reset and blur skip overwritten inputs but preserve source array tails, ca
   const sameBytes=()=>{for(const key of ['field','palette','normal_cache'])
     assert.deepEqual(new Uint8Array(a[key].buffer),new Uint8Array(b[key].buffer),key);};
   const stats=name=>actualModule.diagnostics(a).fieldKernels[name];
-  const previousReset=stats('reset').kernel.copiedBytes,previousBlur=stats('blur').kernel.copiedBytes;
+  const previousReset=stats('reset').kernel?.copiedBytes??0,previousBlur=stats('blur').kernel.copiedBytes;
   for(const effect of [a,b])effect.blur(.25);
   sameBytes();
   assert.equal(stats('blur').kernel.copiedBytes-previousBlur,a.field.byteLength+4*a.size3);
@@ -147,7 +147,8 @@ test('reset and blur skip overwritten inputs but preserve source array tails, ca
     effect.reset();
   }
   sameBytes();
-  assert.equal(stats('reset').kernel.copiedBytes-previousReset,2*a.normal_cache.byteLength+7*4*(1+3));
+  assert.equal(stats('reset').inPlaceCalls,2);
+  assert.equal(stats('reset').kernel?.copiedBytes??0,previousReset);
   // This is a valid source operation with overlapping rows and untouched
   // destinations. A private dense-prefix result cannot represent its writes.
   for(const effect of [a,b]){effect.size2=2;effect.blur(.75);}
@@ -156,6 +157,36 @@ test('reset and blur skip overwritten inputs but preserve source array tails, ca
   for(const effect of [a,b]){effect.size3=7.5;effect.reset();}
   sameBytes();
   assert.equal(stats('reset').lastFailure,'KERNEL_RESULT_EXTENT');
+});
+
+test('in-place reset preserves aliased subviews, NaN payloads and the order of accessor effects on refusal',()=>{
+  const [a,b]=pair(7);
+  const storage=[];
+  for(const effect of [a,b]){
+    const words=new Uint32Array(effect.size3*3+11);
+    for(let i=0;i<words.length;i++)words[i]=0xffc00001+(i%64);
+    storage.push(words);
+    effect.normal_cache=new Float32Array(words.buffer,4,3*effect.size3);
+    effect.field=new Float32Array(words.buffer,12,effect.size3);
+    effect.palette=new Float32Array(words.buffer,24,3*effect.size3);
+    // Own replacements must never participate in a source indexed store.
+    Object.defineProperty(effect.field,'fill',{get(){throw Error('public fill getter');}});
+    effect.size3=24;
+    effect.reset();
+  }
+  assert.deepEqual(storage[0],storage[1]);assert.equal(actualModule.diagnostics(a).fieldKernels.reset.inPlaceCalls,1);
+  const traces=[[],[]];
+  for(const [index,effect] of [a,b].entries()){
+    const palette=effect.palette;
+    effect.size3=3;effect.field[0]=17;effect.field[2]=-31;effect.normal_cache[0]=19;
+    Object.defineProperty(effect,'palette',{get(){
+      traces[index].push([effect.normal_cache[0],effect.field[0],effect.field[2]]);return palette;
+    }});
+    effect.reset();
+  }
+  assert.deepEqual(storage[0],storage[1]);assert.deepEqual(traces[0],traces[1]);
+  assert.ok(traces[0].length>0);assert.deepEqual(traces[0][0],[0,0,-31]);
+  assert.equal(actualModule.diagnostics(a).fieldKernels.reset.fallbackCalls,1);
 });
 
 test('full objects retain animated fields, material changes, stale normals and reinitialization',()=>{
@@ -290,7 +321,8 @@ test('all six field operations actually run native behind unchanged public metho
   fieldCall(a,b,'blur',[0.5]);fieldCall(a,b,'reset');
   for(const [name,method] of Object.entries(methods)) {
     assert.equal(a[name],method);assert.equal(a[name].length,b[name].length);
-    assert.equal(fieldStats(a,name).wasmCalls,1,name);assert.equal(fieldStats(a,name).fallbackCalls,0,name);
+    assert.equal(name==='reset'?fieldStats(a,name).inPlaceCalls:fieldStats(a,name).wasmCalls,1,name);
+    assert.equal(fieldStats(a,name).fallbackCalls,0,name);
   }
   assert.equal(a.field,field);assert.equal(a.palette,palette);
   assert.equal(a.normal_cache[0],0);assert.equal(a.normal_cache[1],31.25);
