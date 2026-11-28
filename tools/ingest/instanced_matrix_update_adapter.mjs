@@ -71,9 +71,10 @@ function input(record,mesh,speeds,rotation,scratch,reverse){
   // refusal, failed Wasm call or reentrant initializer cannot reuse dirty keys.
   const previous=record.workspace;
   record.workspace=null;
-  const reuse=previous?.count===count;
-  const workspace=reuse?previous:{count,state:new F64(count*39),angles:new F64(count*4)};
-  const {state,angles}=workspace;
+  const resident=record.kernel?.reserveF64(count*39);
+  const reuse=resident && previous?.resident===resident;
+  const workspace=resident && (reuse?previous:{resident,angles:new F64(count*4)});
+  const state=resident?.views[0];
   let reusedRotations=0;
   for(let i=0;i<count;i++){
     const speed=data(speeds,i),angle=eulerUpdateNumericSnapshot(speed);
@@ -81,6 +82,10 @@ function input(record,mesh,speeds,rotation,scratch,reverse){
     let order=-1;
     for(let j=0;j<record.orders.length;j++)if(angle.order===record.orders[j]){order=j;break;}
     if(order<0)return null;
+    // Cold admission checks every speed before initializing Wasm. The caller
+    // repeats admission after initialization, then packs into the private rows.
+    if(!resident)continue;
+    const angles=workspace.angles;
     const offset=i*39;
     for(let j=0;j<16;j++)state[offset+j]=storage[i*16+j];
     const key=i*4,x=angle.values[0],y=angle.values[1],z=angle.values[2];
@@ -106,7 +111,7 @@ function kernel(record){
     try{
       const binary=apply(decode,host,[record.base64]),bytes=new U8(binary.length);
       for(let i=0;i<binary.length;i++)bytes[i]=apply(charCode,binary,[i]);
-      record.kernel=instantiateNumericKernel(bytes);
+      record.kernel=instantiateNumericKernel(bytes,{residentF64:true});
     }catch{record.failure='INSTANCE_MATRIX_INITIALIZATION';}
     record.base64=null;
   }
@@ -127,7 +132,7 @@ export function tryInstancedMatrixLoop(mesh,speeds,rotation,scratch,reverse=fals
     runtime=kernel(record);if(!runtime)return fallback(record.failure);
     if(!eulerUpdatePlatformIntact())return fallback('INSTANCE_MATRIX_PLATFORM');
     if(!initialized&&!(prepared=input(record,mesh,speeds,rotation,scratch,reverse)))return fallback('INSTANCE_MATRIX_GUARD');
-    runtime.run(prepared.state,prepared.count,reverse?1:0);
+    prepared.workspace.resident.run(prepared.count,reverse?1:0);
   }catch{return fallback(runtime?.diagnostics.lastGuardFailure??'INSTANCE_MATRIX_EXECUTION');}
   // Every write target is native unshared storage or writable witnessed cells.
   // No callback or source observation occurs between these original iterations.

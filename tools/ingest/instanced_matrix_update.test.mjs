@@ -148,6 +148,21 @@ test('current counts and Euler values are recaptured while zero iterations prese
   assert.equal(f.api.diagnostics(f.actual.mesh).wasmCalls,3);assert.equal(f.api.diagnostics(f.actual.mesh).instances,22);
 });
 
+test('resident rotations survive mesh switches and are rebuilt when the Wasm row layout changes',()=>{
+  const a=pair(17),b=pair(17),large=pair(257);
+  advance(a);
+  for(const side of [b.actual,b.expected])side.mesh.instanceMatrix.array[4]=19.75;
+  advance(b);
+  assert.equal(b.api.diagnostics(b.actual.mesh).reusedRotations,17);
+  // A 257-row kernel spans more than one Wasm page. Returning to the
+  // previous row count must not revive keys for overwritten/detached rows.
+  advance(large);
+  advance(b);
+  assert.equal(b.api.diagnostics(b.actual.mesh).reusedRotations,17);
+  advance(b);
+  assert.equal(b.api.diagnostics(b.actual.mesh).reusedRotations,34);
+});
+
 test('unknown arrays, proxy wrappers and getters retain exactly the source observations',()=>{
   for(const mode of ['mesh','speeds','speed','component','slot','count']){
     const f=pair(4),traces=[[],[]];
