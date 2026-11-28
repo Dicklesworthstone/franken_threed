@@ -106,11 +106,16 @@ function scoped(device, operation) {
   device.pushErrorScope('validation'); device.pushErrorScope('out-of-memory');
   let value, error;
   try { value = operation(); } catch (caught) { error = caught; }
-  const errors = Promise.all([device.popErrorScope(), device.popErrorScope()]).then(values => {
-    if (error) throw error;
-    const reported = values.find(Boolean);
-    if (reported) fail('DEVICE', reported.message || 'WebGPU operation failed');
-  });
+  // Close both scopes before yielding. Each reported error must reject on its
+  // own: a stalled sibling scope or pipeline must not hide a known failure.
+  const validation = Promise.all([device.popErrorScope(), device.popErrorScope()].map(pending =>
+    Promise.resolve(pending).then(reported => {
+      if (reported) fail('DEVICE', reported.message || 'WebGPU operation failed');
+    })));
+  // A synchronous operation failure already has its source exception. Still
+  // observe every popped scope, including results arriving after that failure.
+  validation.catch(() => {});
+  const errors = error ? Promise.reject(error) : validation;
   return {value, error, errors};
 }
 
