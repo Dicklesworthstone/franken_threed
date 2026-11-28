@@ -5,7 +5,7 @@ import {instantiateNumericKernel} from './numeric_kernel_runtime.mjs';
 import {matrixNumericElements,matrixNumericPlatformIntact} from './matrix_multiply_adapter.mjs';
 import {isNumericObject} from './numeric_objects.mjs';
 const host=globalThis,apply=Reflect.apply,descriptor=Object.getOwnPropertyDescriptor,prototype=Object.getPrototypeOf;
-const ownKey=Object.hasOwn,freeze=Object.freeze,create=Object.create,F64=Float64Array,U8=Uint8Array,S=Set;
+const ownKey=Object.hasOwn,freeze=Object.freeze,create=Object.create,F64=Float64Array,U8=Uint8Array,S=Set,WeakMapType=WeakMap;
 const weakHas=WeakSet.prototype.has,weakAdd=WeakSet.prototype.add,mapGet=WeakMap.prototype.get,mapSet=WeakMap.prototype.set;
 const setHas=Set.prototype.has,setAdd=Set.prototype.add,decode=host.atob,charCode=String.prototype.charCodeAt,floor=Math.floor;
 const objects=new WeakSet(),numbers=new WeakSet(),arrays=new WeakSet(),dispatches=new WeakMap(),statistics=new WeakMap();
@@ -49,22 +49,32 @@ export function registerTransformBatchClass(token,name,Class){
   apply(mapSet,registeredConstructors,[Class,record]);
   if(token)apply(mapGet,dispatches,[token]).classes[name]=record;
 }
-function method(object,key,expected,kinds){
-  if(typeof expected!=='function')return false;
-  let current=object,remaining=4;
-  while(current && remaining--){
-    if(current!==object){
-      const known=apply(mapGet,registeredClasses,[current]);
-      if(!known || prototype(current)!==known.parent)return false;
-      let admitted=false;
-      for(let i=0;i<kinds.length;i++)if(kinds[i]===known.name){admitted=true;break;}
-      if(!admitted)return false;
-    }
+// This cache lives for one callback-free admission pass. Own methods can
+// differ on every object, so only their inherited lookup is shared.
+function inheritedMethod(current,key,expected,kinds){
+  for(let remaining=3;current && remaining--;current=prototype(current)){
+    const known=apply(mapGet,registeredClasses,[current]);
+    if(!known || prototype(current)!==known.parent)return false;
+    let admitted=false;
+    for(let i=0;i<kinds.length;i++)if(kinds[i]===known.name){admitted=true;break;}
+    if(!admitted)return false;
     const d=descriptor(current,key);
     if(d)return ownKey(d,'value') && d.value===expected;
-    current=prototype(current);
   }
   return false;
+}
+function method(object,key,expected,kinds,cache){
+  if(typeof expected!=='function')return false;
+  const ownMethod=descriptor(object,key);
+  if(ownMethod)return ownKey(ownMethod,'value') && ownMethod.value===expected;
+  const proto=prototype(object);
+  if(!proto)return false;
+  let checked=apply(mapGet,cache,[proto]);
+  if(!checked){
+    checked=create(null);apply(mapSet,cache,[proto,checked]);
+  }
+  if(!ownKey(checked,key))checked[key]=inheritedMethod(proto,key,expected,kinds);
+  return checked[key];
 }
 function vector(object,keys,state,offset,seen){
   if(!apply(weakHas,numbers,[object]) || apply(setHas,seen,[object]))return false;
@@ -74,7 +84,7 @@ function vector(object,keys,state,offset,seen){
   }
   return true;
 }
-function hierarchy(record,owner,children,methodName,start,end,partial,prepare){
+function hierarchy(record,owner,children,methodName,start,end,partial,prepare,methods){
   const entries=[],nodes=new S(),objectClass=record.classes.Object3D;
   if(!objectClass || start>=end || (!partial && end-start>record.maxRows))return null;
   apply(setAdd,nodes,[owner]);
@@ -95,7 +105,7 @@ function hierarchy(record,owner,children,methodName,start,end,partial,prepare){
     if(entries.length>=record.maxRows || !apply(weakHas,objects,[child]) ||
       apply(setHas,nodes,[child]) || data(child,'parent')!==frame.owner)return stop();
     apply(setAdd,nodes,[child]);
-    if(!method(child,methodName,objectClass[methodName],nodeKinds))return stop();
+    if(!method(child,methodName,objectClass[methodName],nodeKinds,methods))return stop();
     const descendants=data(child,'children');
     if(!apply(weakHas,arrays,[descendants]))return stop();
     const row=entries.length,descendantCount=data(descendants,'length');
@@ -117,7 +127,7 @@ function input(record,owner,children,force,methodName,start,end,partial){
   if(!matrixClass)return null;
   const parent=matrixNumericElements(data(owner,'matrixWorld'),false),local=matrixNumericElements(data(owner,'matrix'),false);
   if(!parent || !local || parent===local)return null;
-  const references=new S();
+  const references=new S(),methods=new WeakMapType();
   apply(setAdd,references,[parent]);apply(setAdd,references,[local]);
   for(let i=0;i<fields.length;i++){
     const d=own(owner,fields[i]);if(!d)return null;apply(setAdd,references,[d.value]);
@@ -134,13 +144,13 @@ function input(record,owner,children,force,methodName,start,end,partial){
     const inheritedForce=entry.parent<0?force===true:entries[entry.parent].dirtyWrite;
     const update=automatic || dirty.value || inheritedForce,worldWrite=update && worldAutomatic;
     if(update && !dirty.writable)return null;
-    if(automatic && !method(child,'updateMatrix',objectClass.updateMatrix,nodeKinds))return null;
+    if(automatic && !method(child,'updateMatrix',objectClass.updateMatrix,nodeKinds,methods))return null;
     const matrix=data(child,'matrix'),world=data(child,'matrixWorld');
     const elements=matrixNumericElements(matrix,automatic),worldElements=matrixNumericElements(world,worldWrite);
     if(!elements || !worldElements || elements===worldElements ||
       apply(setHas,references,[elements]) || apply(setHas,references,[worldElements]))return null;
-    if(automatic && !method(matrix,'compose',matrixClass.compose,matrixKinds))return null;
-    if(worldWrite && !method(world,'multiplyMatrices',matrixClass.multiplyMatrices,matrixKinds))return null;
+    if(automatic && !method(matrix,'compose',matrixClass.compose,matrixKinds,methods))return null;
+    if(worldWrite && !method(world,'multiplyMatrices',matrixClass.multiplyMatrices,matrixKinds,methods))return null;
     apply(setAdd,references,[elements]);apply(setAdd,references,[worldElements]);
     const offset=i*record.stride;
     if(partial)for(let j=0;j<record.stride;j++)state[offset+j]=0;
@@ -171,7 +181,7 @@ function input(record,owner,children,force,methodName,start,end,partial){
     entry.worldWrite=worldWrite;entry.dirtyWrite=update;entry.offset=offset;
     return true;
   }
-  const tree=hierarchy(record,owner,children,methodName,start,end,partial,partial?prepare:null);
+  const tree=hierarchy(record,owner,children,methodName,start,end,partial,partial?prepare:null,methods);
   if(!tree || tree.entries.length<2)return null;
   const entries=tree.entries,count=entries.length;
   if(partial){

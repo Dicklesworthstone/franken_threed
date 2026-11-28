@@ -675,6 +675,27 @@ test('segmented batches materialize before hooks and reread later transforms, pa
   }
 });
 
+test('a callback can replace the shared prototype between two already visited sibling spans',()=>{
+  for(const library of [native.api,reference]){
+    const root=group(library,6), barrier=root.children[2], trace=[];
+    const proto=library.Mesh.prototype, original=barrier.updateMatrixWorld;
+    barrier.updateMatrixWorld=function(...args){
+      const indices=root.children;
+      Object.defineProperty(proto,'updateMatrixWorld',{configurable:true,value:function(...values){
+        trace.push(indices.indexOf(this));return original.apply(this,values);
+      }});
+      return original.apply(this,args);
+    };
+    try{
+      root.updateMatrixWorld();
+      assert.deepEqual(trace,[3,4,5]);
+      delete barrier.updateMatrixWorld;
+      trace.length=0;root.updateMatrixWorld();
+      assert.deepEqual(trace,[0,1,2,3,4,5], 'later frames observe the same live replacement');
+    }finally{delete proto.updateMatrixWorld;}
+  }
+});
+
 test('segmented batches preserve the captured child array and count across callback mutations',()=>{
   const {api}=native;
   for(const method of ['updateMatrixWorld','updateWorldMatrix'])for(const change of ['append','shrink','replace-array','index-getter']){
