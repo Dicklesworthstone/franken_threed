@@ -8,7 +8,7 @@ import {isNumericObject} from './numeric_objects.mjs';
 const host=globalThis,apply=Reflect.apply,descriptor=Object.getOwnPropertyDescriptor,prototype=Object.getPrototypeOf;
 const hasOwn=Object.hasOwn,freeze=Object.freeze,create=Object.create,source=Function.prototype.toString;
 const get=WeakMap.prototype.get,set=WeakMap.prototype.set,has=WeakSet.prototype.has,add=WeakSet.prototype.add;
-const setHas=Set.prototype.has,setAdd=Set.prototype.add,F64=Float64Array,U8=Uint8Array,SetType=Set,WeakMapType=WeakMap;
+const F64=Float64Array,U8=Uint8Array,WeakMapType=WeakMap;
 const decode=host.atob,charCode=String.prototype.charCodeAt,isInteger=Number.isSafeInteger;
 const kernels=new WeakMap(),plans=new WeakMap(),owners=new WeakMap(),numbers=new WeakMap(),sourceClasses=new WeakMap(),dataObjects=new WeakSet(),statistics=new WeakMap();
 const own=(object,key)=>{if(object==null)return null;const d=descriptor(object,key);return d && hasOwn(d,'value')?d:null;};
@@ -40,7 +40,7 @@ export function bindEulerUpdateClass(token,name,Class){
   if(record && entry?.name===name)record.classes[name]=entry;
 }
 export function registerEulerUpdateNumeric(object,token,name,Class=null){
-  apply(set,numbers,[object,{record:lookup(kernels,token),name,Class}]);
+  apply(set,numbers,[object,{record:lookup(kernels,token),name,Class,lastRead:null,lastWrite:null}]);
 }
 export function registerEulerUpdateOwner(object,rotation,quaternion,callback,token){
   // Object3D is derived: an altered superclass can return a Proxy as `this`.
@@ -62,8 +62,7 @@ function sameDescriptor(actual,expected){
   return hasOwn(actual,'value')===hasOwn(expected,'value') && actual.value===expected.value &&
     actual.get===expected.get && actual.set===expected.set;
 }
-function numeric(object,name,record,writable=false,classes=null){
-  const witness=lookup(numbers,object);
+function numeric(object,witness,name,record,writable,classes,values,offset=0){
   if(!witness || witness.name!==name)return null;
   const cls=witness.record?.classes[name]??lookup(sourceClasses,witness.Class);
   if(record && cls!==record.classes[name])return null;
@@ -77,27 +76,29 @@ function numeric(object,name,record,writable=false,classes=null){
       if(!sameDescriptor(descriptor(cls.proto,key),cls.properties[key]))return null;
     }
     const key=name==='Euler'?'set':'setFromEuler';
-    checked={inherited:descriptor(cls.proto,key)};
+    checked={cls,inherited:descriptor(cls.proto,key)};
     if(classes)apply(set,classes,[cls,checked]);
   }
   if(name==='Euler' && (descriptor(object,'x') || descriptor(object,'y') || descriptor(object,'z')))return null;
   // The kernel completely overwrites each quaternion. Its four writable
   // destinations need proof but their previous numbers need no snapshot.
-  const keys=name==='Euler'?fields:quaternionFields,values=name==='Euler'?[]:null;
+  const keys=name==='Euler'?fields:quaternionFields;
   for(let i=0;i<keys.length;i++){
     const d=own(object,keys[i]);if(!d || typeof d.value!=='number' || writable && !d.writable)return null;
-    if(values)values[i]=d.value;
+    if(values)values[offset+i]=d.value;
   }
-  return {cls,values,inherited:checked.inherited};
+  return checked;
 }
-function velocityValues(speed,classes){
+function readVelocity(speed,witness,classes,values){
   // Pinned Vector3 allocations store their public components as own values.
   // Accept only those cells. Replaced accessors must run in the source loop.
   if(isTransformNumeric(speed)){
     const x=data(speed,'x'),y=data(speed,'y'),z=data(speed,'z');
-    if(typeof x==='number' && typeof y==='number' && typeof z==='number')return [x,y,z];
+    if(typeof x==='number' && typeof y==='number' && typeof z==='number'){
+      values[0]=x;values[1]=y;values[2]=z;return true;
+    }
   }
-  return numeric(speed,'Euler',null,false,classes)?.values;
+  return !!numeric(speed,witness,'Euler',null,false,classes,values);
 }
 function method(object,key,proof){
   const value=descriptor(object,key)??proof.inherited,expected=proof.cls.properties[key];
@@ -118,32 +119,37 @@ function input(group,bound,plan,scale){
   const {stride}=root.record;
   const workspace=count && root.record.kernel?.reserveF64(count*stride,plan.operations.length);
   const state=workspace?workspace.views[0]:new F64(count*stride);
-  const entries=[],targets=new SetType(),speeds=[],classes=new WeakMapType();
+  // Use the same identity to mark every input and output during this one
+  // admission pass. Witnesses only retain an empty token: a removed child
+  // cannot keep its former siblings alive. A failed pass needs no cleanup.
+  const admission={},entries=[],velocity=new F64(3),classes=new WeakMapType();
   for(let i=0;i<count;i++){
     const child=data(children,i),owner=lookup(owners,child);
-    if(!owner || owner.record!==root.record || apply(setHas,targets,[child]) ||
+    if(!owner || owner.record!==root.record ||
       data(child,'rotation')!==owner.rotation || data(child,'quaternion')!==owner.quaternion)return null;
-    apply(setAdd,targets,[child]);
-    const euler=numeric(owner.rotation,'Euler',root.record,true,classes),quaternion=numeric(owner.quaternion,'Quaternion',root.record,true,classes);
+    const rotationWitness=lookup(numbers,owner.rotation),quaternionWitness=lookup(numbers,owner.quaternion);
+    if(!rotationWitness || !quaternionWitness || rotationWitness.lastRead===admission || rotationWitness.lastWrite===admission ||
+      quaternionWitness.lastRead===admission || quaternionWitness.lastWrite===admission)return null;
+    rotationWitness.lastWrite=admission;quaternionWitness.lastWrite=admission;
+    const offset=i*stride,ops=plan.operations;
+    const euler=numeric(owner.rotation,rotationWitness,'Euler',root.record,true,classes,state,offset);
+    const quaternion=numeric(owner.quaternion,quaternionWitness,'Quaternion',root.record,true,classes,null);
     const order=own(owner.rotation,'_order');
     if(!euler || !quaternion || !order || !order.writable ||
       !method(owner.rotation,'set',euler) || !method(owner.quaternion,'setFromEuler',quaternion) ||
-      data(owner.rotation,'_onChangeCallback')!==owner.callback ||
-      apply(setHas,targets,[owner.rotation]) || apply(setHas,targets,[owner.quaternion]))return null;
+      data(owner.rotation,'_onChangeCallback')!==owner.callback)return null;
     let orderIndex=-1;
     for(let j=0;j<root.record.orders.length;j++)if(order.value===root.record.orders[j]){orderIndex=j;break;}
     if(orderIndex<0)return null;
-    apply(setAdd,targets,[owner.rotation]);apply(setAdd,targets,[owner.quaternion]);
     let speed=child;
     for(let j=0;j<plan.path.length;j++){
       if(j>0 && !apply(has,dataObjects,[speed]))return null;
       speed=data(speed,plan.path[j]);
     }
-    const velocity=velocityValues(speed,classes);if(!velocity)return null;
-    speeds[i]=speed;
-    const offset=i*stride,ops=plan.operations;
+    const speedWitness=lookup(numbers,speed);
+    if(speedWitness?.lastWrite===admission || !readVelocity(speed,speedWitness,classes,velocity))return null;
+    if(speedWitness)speedWitness.lastRead=admission;
     for(let j=0;j<3;j++){
-      state[offset+j]=euler.values[j];
       const delta=velocity[ops[j*3+1]],mode=plan.scales[j];
       const step=mode==='none'?delta:mode==='multiply'?delta*scale:mode==='divide'?delta/scale:scale*delta;
       state[offset+j+3]=step;
@@ -151,9 +157,6 @@ function input(group,bound,plan,scale){
     state[offset+6]=orderIndex;
     entries[i]=owner;
   }
-  // Read-only speeds can be shared, but none may alias ANY output, including
-  // a future target. Otherwise earlier source writes could change later reads.
-  for(let i=0;i<speeds.length;i++)if(apply(setHas,targets,[speeds[i]]))return null;
   if(workspace)for(let i=0;i<plan.operations.length;i++)workspace.views[1][i]=plan.operations[i];
   return {record:root.record,workspace,state,count,entries};
 }
@@ -203,9 +206,9 @@ export function eulerUpdateDiagnostics(group){
 
 /** Shared source-allocation proof for a caller that also validates the platform. */
 export function eulerUpdateNumericSnapshot(euler){
-  const value=numeric(euler,'Euler',null,false);
+  const values=[],value=numeric(euler,lookup(numbers,euler),'Euler',null,false,null,values);
   if(!value||descriptor(euler,'order')||!sameDescriptor(descriptor(value.cls.proto,'order'),value.cls.properties.order))return null;
   const order=data(euler,'_order');
-  return typeof order==='string'?{values:value.values,order}:null;
+  return typeof order==='string'?{values,order}:null;
 }
 export function eulerUpdatePlatformIntact(){return platform();}

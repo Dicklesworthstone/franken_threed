@@ -255,6 +255,27 @@ test('native budget failure publishes nothing before the original loop executes 
   assert.equal(f.api.diagnostics(f.actual).lastFailure,'KERNEL_EXECUTION_FAILED');
 });
 
+test('each admission starts fresh after a late alias refusal and after moving a mesh between groups',()=>{
+  const a=pair(),b=pair();
+  for(const [first,second] of [[a.actual,b.actual],[a.expected,b.expected]]){
+    const moved=first.children[1];
+    // Quaternion also has a transform-numeric allocation witness. Making its
+    // public components own data values must not hide its identity as an output.
+    for(const key of ['x','y','z'])Object.defineProperty(moved.quaternion,key,{value:.125,configurable:true});
+    first.children.at(-1).userData.rotationSpeed=moved.quaternion;
+    second.children[1].userData.rotationSpeed=first.children[0].userData.rotationSpeed;
+  }
+  advance(a);assert.equal(a.api.diagnostics(a.actual).wasmCalls,0);
+  advance(b);assert.equal(b.api.diagnostics(b.actual).wasmCalls,1);
+  for(const [first,second] of [[a.actual,b.actual],[a.expected,b.expected]]){
+    first.children.at(-1).userData.rotationSpeed=second.children[1].userData.rotationSpeed;
+    second.add(first.children[1]);
+  }
+  advance(a);advance(b);advance(a);
+  assert.equal(a.api.diagnostics(a.actual).wasmCalls,2);
+  assert.equal(b.api.diagnostics(b.actual).wasmCalls,2);
+});
+
 test('control accessors keep their source read/write frequency and do not gain guard observations',()=>{
   const f=pair(),control=f.api.controls(),original=Object.getOwnPropertyDescriptor(control,'count'),traces=[[],[]];
   const expectedControl={};
