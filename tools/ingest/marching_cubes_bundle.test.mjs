@@ -105,7 +105,7 @@ test('polygonizer transfers only emitted attribute prefixes and preserves all re
   }
   a.update();b.update();
   let previous=actualModule.diagnostics(a).kernel.copiedBytes;
-  const fixedBytes=a.field.byteLength+a.palette.byteLength+2*a.normal_cache.byteLength+
+  const fixedBytes=a.field.byteLength+2*a.normal_cache.byteLength+
     actualModule.edgeTable.byteLength+actualModule.triTable.byteLength+2*3*36*Float32Array.BYTES_PER_ELEMENT;
   for(const [mask,uvs,colors] of [[61,true,true],[1,false,true],[1,true,false],[0,true,true]]) {
     for(const effect of [a,b]) {
@@ -117,7 +117,7 @@ test('polygonizer transfers only emitted attribute prefixes and preserves all re
       assert.ok(Buffer.from(a[key].buffer).equals(Buffer.from(b[key].buffer)),key);
     const {kernel,wasmCalls,fallbackCalls}=actualModule.diagnostics(a);
     assert.ok(wasmCalls>0);assert.equal(fallbackCalls,0);
-    assert.equal(kernel.copiedBytes-previous,fixedBytes+4*a.count*(6+(uvs?2:0)+(colors?3:0)));
+    assert.equal(kernel.copiedBytes-previous,fixedBytes+(colors?a.palette.byteLength:0)+4*a.count*(6+(uvs?2:0)+(colors?3:0)));
     previous=kernel.copiedBytes;
   }
 });
@@ -255,6 +255,24 @@ test('caller memory/fuel budgets propagate through the existing build API to who
       assert.ok(small.count>0);
       assert.equal(m.diagnostics(small).wasmCalls,1);
       assert.equal(m.diagnostics(small).kernel.memoryBytes,65536);
+      // At H2's minimum GUI resolution, field/cache/tables fit one page,
+      // but the additional RGB volume does not. Keep the same public arrays
+      // while toggling between the fast and source paths.
+      const [sparse,oracle]=[m,expectedModule].map(module=>new module.MarchingCubes(
+        14,new module.MeshPhongMaterial(),false,true,100));
+      for(const effect of [sparse,oracle]) {
+        effect.enableColors=false;
+        effect.field[7*14*14+7*14+7]=effect.isolation+1;
+      }
+      update(sparse,oracle);
+      assert.ok(sparse.count>0);
+      assert.equal(m.diagnostics(sparse).wasmCalls,1);
+      sparse.enableColors=oracle.enableColors=true;
+      update(sparse,oracle);
+      assert.equal(m.diagnostics(sparse).lastFailure,'KERNEL_MEMORY_LIMIT');
+      sparse.enableColors=oracle.enableColors=false;
+      update(sparse,oracle);
+      assert.equal(m.diagnostics(sparse).wasmCalls,2);
     }
     const a=new m.MarchingCubes(18,new m.MeshPhongMaterial(),true,true,2000);
     const b=new expectedModule.MarchingCubes(18,new expectedModule.MeshPhongMaterial(),true,true,2000);

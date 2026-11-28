@@ -37,6 +37,7 @@ function compare(o,tables) {
   for(const [name,key] of [['normalCache','normal_cache'],['positions','positionArray'],['normals','normalArray'],['uvs','uvArray'],['colors','colorArray']]) {
     if(expected[name])assert.deepEqual(o[key],expected[name],name);
   }
+  assert.deepEqual(o.testEdgeLists(),[expected.edgePositions,expected.edgeNormals,expected.edgeColors]);
   assert.deepEqual(o.geometry.drawRange,{start:0,count});
 }
 
@@ -191,7 +192,9 @@ test('changed WebAssembly bindings retain source without invoking injected platf
 test('native updates preserve instance-private edge history across shared kernels and table edits',async t=>{
   const {object:o,module:m}=await fixture(t);
   o.init(4);o.field.fill(1);o.field[26]=-1; // Case 4 writes edge 1.
-  o.palette.fill(0.75);compare(o,m);
+  o.enableColors=false;
+  for(let k=0;k<o.palette.length;k++)o.palette[k]=(k%13-4)/7;
+  compare(o,m);
   const history=o.testEdgeLists().map(a=>a.slice());
   assert.notEqual(history[0][4],0);
   // A second instance shares the module but not any retained private lists.
@@ -199,10 +202,12 @@ test('native updates preserve instance-private edge history across shared kernel
   other.field.fill(2);other.field[26]=-3;other.palette.fill(0.25);compare(other,m);
   for(let k=0;k<3;k++)assert.deepEqual(o.testEdgeLists()[k],history[k]);
   o.field.fill(1);o.field[21]=-1; // Case 1 does not write edge 1.
+  o.palette.fill(-2);o.enableColors=true;
   const prior=m.triTable[16];m.triTable[16]=1; // A public edit reads its old contents.
   compare(o,m);
   assert.equal(marchingCubesDiagnostics(o).lastFailure,null);
   assert.deepEqual(o.positionArray.slice(0,3),history[0].slice(3,6));
+  assert.deepEqual(o.colorArray.slice(0,3),history[2].slice(3,6));
   m.triTable[16]=prior;compare(o,m);
   assert.equal(marchingCubesDiagnostics(o).wasmCalls,3);
   assert.equal(marchingCubesDiagnostics(o).fallbackCalls,0);

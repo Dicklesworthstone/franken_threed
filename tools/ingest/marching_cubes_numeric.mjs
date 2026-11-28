@@ -87,10 +87,17 @@ export function triangulateMarchingCubes(
             nlist[at + component] = normalCache[a3 + component] +
               (normalCache[b3 + component] - normalCache[a3 + component]) * mu;
           }
-          // The source updates clist even when public vertex colors are off.
-          for (let component = 0; component < 3; component++) {
-            clist[at + component] = palette[a3 + component] +
-              (palette[b3 + component] - palette[a3 + component]) * mu;
+          // When vertex colors are disabled, only the final value of each
+          // private edge color survives. The guarded host can reconstruct it
+          // from the last endpoints, without transporting the volume palette.
+          if (enableColors === -1) {
+            clist[at] = a;
+            clist[at + 1] = b;
+          } else {
+            for (let component = 0; component < 3; component++) {
+              clist[at + component] = palette[a3 + component] +
+                (palette[b3 + component] - palette[a3 + component]) * mu;
+            }
           }
         }
         const row = cube << 4;

@@ -51,6 +51,15 @@ memory limits and exhausted execution fuel before publication.
 
 The ABI passes live edge and triangle tables, all three instance-private edge
 lists, current field/cache/palette and output views, grid scalars and output flags.
+When vertex colors are disabled and the palette and private edge-color list
+have independent, fixed Float32 storage, the adapter keeps the palette on the
+host. Wasm records the last pair of field indices for each of the twelve edges.
+Before the source publication callbacks run, the adapter interpolates just
+those final edge colors using the original Number arithmetic and Float32
+stores. Earlier colors are unobservable in that update. Untouched edges retain
+their values for later material switches and live lookup-table edits. This
+removes one full palette transfer (12 bytes per grid point) and frees the same
+amount of private memory for geometry. Colored meshes use the full palette.
 It preserves native-to-JavaScript transitions and cross-instance cache isolation.
 UV/color toggles and reinitialization use fresh views; no scene data is baked in.
 Each kernel defaults to 2,048 Wasm pages (128 MiB) and 100 million loop-body entries.

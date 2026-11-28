@@ -367,6 +367,20 @@ function arrayInfo(value, param, checkLength, methods = []) {
     ArrayType, elementBytes };
 }
 
+/** A source-derived operation can keep a float view on the host if none
+ * of its bytes can be changed by its pending Wasm transaction. Use native
+ * slots throughout so checking an unknown view never invokes a getter. */
+export function isolatedNumericF32View(view, minimumLength, otherViews) {
+  try {
+    const {buffer, length} = arrayInfo(view, {name:'host float view', type:'f32[]'}, false);
+    if (length < minimumLength) return false;
+    for (let i = 0; i < otherViews.length; i++) {
+      if (apply(typedBuffer, otherViews[i], []) === buffer) return false;
+    }
+    return true;
+  } catch { return false; }
+}
+
 /**
  * Execute a source-proven set of zero stores directly on public Float32 views.
  * The caller supplies private range records. Overlap is safe because every

@@ -9,7 +9,7 @@
  * Unknown owners/materials, including proxies around known objects, take the
  * original path without property inspection. Bootstrap trusted platform APIs.
  */
-import {instantiateNumericKernel,numericArrayIterationIntact,tryZeroNumericF32Ranges} from './numeric_kernel_runtime.mjs';
+import {instantiateNumericKernel,isolatedNumericF32View,numericArrayIterationIntact,tryZeroNumericF32Ranges} from './numeric_kernel_runtime.mjs';
 import {registerNumericObject,isNumericObject} from './numeric_objects.mjs';
 const apply=Reflect.apply, descriptor=Object.getOwnPropertyDescriptor, hasOwn=Object.hasOwn;
 const prototype=Object.getPrototypeOf,setHas=WeakSet.prototype.has,setAdd=WeakSet.prototype.add;
@@ -18,7 +18,7 @@ const materialPrototypes=new WeakSet();
 // Inspect its live flatShading descriptor too; inherited getters must retain JS.
 apply(setAdd,materialPrototypes,[Object.prototype]);
 const isInteger=Number.isInteger, U8=Uint8Array, decode=globalThis.atob, charCodeAt=String.prototype.charCodeAt;
-const empty=new Float32Array(0);
+const F32=Float32Array,empty=new F32(0);
 // The polygonizer never reads these attributes. It writes every component
 // of each emitted vertex and returns the vertex count. Disabled attributes
 // receive empty views; cache and edge lists keep their full input histories.
@@ -124,6 +124,34 @@ function snapshot(object) {
   return {values,uvs:uvs??empty,colors:colors??empty,flat:shading.flat};
 }
 
+// For the non-colored mesh, no triangle reads clist. Its twelve final RGB
+// triples still matter if an application later edits the exported lookup
+// tables or switches materials. Endpoints fit exactly in f32 for size <= 256.
+function deferredColorEdges(record,input,edgePositions,edgeNormals,edgeColors) {
+  const v=input.values;
+  if(v.enableColors)return null;
+  const others=[edgeColors,v.field,v.normal_cache,v.positionArray,v.normalArray,input.uvs,
+    edgePositions,edgeNormals,record.edgeTable,record.triTable];
+  if(!isolatedNumericF32View(v.palette,v.size3*3,others))return null;
+  others[0]=v.palette;
+  if(!isolatedNumericF32View(edgeColors,36,others))return null;
+  const edges=record.colorEndpoints??=new F32(36);
+  for(let i=0;i<36;i+=3)edges[i]=-1;
+  return edges;
+}
+
+function publishEdgeColors(edges,field,palette,isolation,colors) {
+  for(let at=0;at<36;at+=3) {
+    const a=edges[at],b=edges[at+1];
+    if(a<0)continue;
+    const mu=(isolation-field[a])/(field[b]-field[a]);
+    for(let i=0;i<3;i++) {
+      const first=palette[a*3+i],second=palette[b*3+i];
+      colors[at+i]=first+(second-first)*mu;
+    }
+  }
+}
+
 /**
  * Compiler-emitted branch at the start of the original update function. False
  * means execute its retained numeric body once; true skips only that body.
@@ -148,15 +176,17 @@ export function tryMarchingCubesUpdate(receiver,object,token,edgePositions,edgeN
   const input=snapshot(object);
   if (!input) return fallback('MARCHING_CUBES_OBJECT_GUARD');
   const v=input.values;
-  let count;
+  let count,edges;
   try {
-    count=kernel.run(v.field,v.normal_cache,v.palette,v.positionArray,v.normalArray,input.uvs,input.colors,
-      edgePositions,edgeNormals,edgeColors,record.edgeTable,record.triTable,
+    edges=deferredColorEdges(record,input,edgePositions,edgeNormals,edgeColors);
+    count=kernel.run(v.field,v.normal_cache,edges?empty:v.palette,v.positionArray,v.normalArray,input.uvs,input.colors,
+      edgePositions,edgeNormals,edges??edgeColors,record.edgeTable,record.triTable,
       v.size,v.size2,v.halfsize,v.delta,v.yd,v.zd,v.isolation,
-      input.flat,v.enableUvs ? 1 : 0,v.enableColors ? 1 : 0);
+      input.flat,v.enableUvs ? 1 : 0,edges ? -1 : v.enableColors ? 1 : 0);
   } catch {return fallback(kernel.diagnostics.lastGuardFailure ?? 'MARCHING_CUBES_EXECUTION');}
   // Own writable data count was guarded. No caller code has run since the last
   // snapshot. This is after native output publication: no fallback below here.
+  if(edges)publishEdgeColors(edges,v.field,v.palette,v.isolation,edgeColors);
   object.count=count;
   stats.wasmCalls++;stats.lastFailure=null;
   return true;

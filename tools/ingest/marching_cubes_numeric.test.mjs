@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {compileMarchingCubesKernel, MARCHING_CUBES_PARAMETERS} from './marching_cubes_compile.mjs';
 import {instantiateNumericKernel} from './numeric_kernel_runtime.mjs';
+import {createMarchingCubesDispatch,registerMarchingCubesObject,tryMarchingCubesUpdate,marchingCubesDiagnostics} from './marching_cubes_adapter.mjs';
 import {loadOracle, sameEffect, sameArrays, cubeField, outputNames} from './fixtures/marching_cubes_oracle.mjs';
 
 const oracle = await loadOracle();
@@ -145,6 +146,25 @@ test('a bounded Wasm heap polygonizes into the original H2 capacity without allo
   actual.positionArray=new Float32Array(shared,0,normal.length);
   actual.normalArray=new Float32Array(shared,actual.positionArray.byteLength-4,normal.length);
   assert.throws(()=>kernel.run(...args(actual)),{code:'KERNEL_ARRAY_ALIAS'});
+});
+
+test('a 16-page heap runs uncolored H2 geometry even when the RGB volume would exceed the budget',()=>{
+  const {wasm}=compileMarchingCubesKernel({maxMemoryPages:16});
+  const token=createMarchingCubesDispatch(Buffer.from(wasm).toString('base64'),oracle.edgeTable,oracle.triTable);
+  for(const size of [28,34]) {
+    const [actual,expected]=pair(size,0,100000);
+    for(const effect of [actual,expected]) {
+      effect.addBall(.46,.53,.48,.9,12);
+      effect.addPlaneY(.2,9);
+    }
+    registerMarchingCubesObject(actual);
+    registerMarchingCubesObject(actual.material);
+    assert.equal(tryMarchingCubesUpdate(actual,actual,token,...actual.__f3dLists),true,marchingCubesDiagnostics(actual).lastFailure);
+    assert.ok(actual.count>0);
+    expected.update();sameEffect(actual,expected);
+    assert.ok(marchingCubesDiagnostics(actual).kernel.memoryBytes<=16*65536);
+    if(size===34)assert.ok(actual.field.byteLength+actual.normal_cache.byteLength+actual.palette.byteLength>16*65536);
+  }
 });
 
 test('a dense surface over the private window publishes nothing and a later sparse surface recovers',()=>{
