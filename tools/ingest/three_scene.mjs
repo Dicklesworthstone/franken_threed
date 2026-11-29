@@ -1236,7 +1236,14 @@ export async function createGpuThreeScene(device,scene,{
   }
   function scanTextures(){
     textureScan=new Set();
-    try{desired(graph());return textureScan;}finally{textureScan=null;}
+    try{
+      desired(graph());
+      if(programShadowMode&&passMaterialFrame?.shadowFrame){
+        const camera=passMaterialFrame.shadowFrame.camera;
+        programShadows().scanTextures(castingLights(camera),shadowScene(),camera,shadowControls(),shadowRenderer());
+      }
+      return textureScan;
+    }finally{textureScan=null;}
   }
   function sameDesired(a,b){return a.length===b.length&&a.every((item,i)=>item.key===b[i].key&&item.geometry===b[i].geometry&&item.programSource===b[i].programSource&&item.deformationSource===b[i].deformationSource&&item.instanceSignature===b[i].instanceSignature&&item.material===b[i].material&&same(item.desc.structural,b[i].desc.structural));}
   function publish(next){

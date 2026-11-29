@@ -1391,8 +1391,9 @@ ordinary rendering path; required supersampling capture explicitly refuses
 them. Custom sorting and batching remain outside this supersampling capture
 profile.
 
-Required scene captures now compose ordinary rigid and CPU-instanced mesh shadows with the pinned
-SSAA and TAA passes. Directional and spot lights use updating `BasicShadowMap`
+Required scene captures now compose ordinary rigid, CPU-instanced, skinned and
+morphing mesh shadows with the pinned SSAA and TAA passes. Directional and spot
+lights use updating `BasicShadowMap`
 or `PCFShadowMap` through the existing program shadow owner. Each accepted draw
 retains the camera projection, light/target transforms and color, shadow camera
 and settings, caster transforms, hierarchy, layers, geometry uploads and bounds.
@@ -1406,22 +1407,35 @@ geometry and culling bounds. Ordinary shadow-only uploads also join the renderer
 shared attribute history, so a later captured pass preserves partial updates and
 GPU-stale bytes instead of exposing CPU edits without `needsUpdate`.
 
+Skinned and morphing shadow draws share the color packet's private skeleton,
+bind matrices, morph weights and atlas generation, including per-instance morph
+textures. Shared skeletons retain the source's once-per-frame palette update.
+Casters outside the color camera prepare their depth program's bone and morph
+textures independently of color visibility. Automatic LOD retains the accepted
+level and hysteresis selection for both depth and color draws; queued work does
+not replay that selection onto the application's newer public state.
+
 Shadow passes use the original caster material even when the source pass selects
 a color/depth override. A wireframe override retains both the derived color
 edges and the original shadow triangle indices. This bounded capture requires
 ordinary solid caster materials and default shadow hooks. Point/VSM shadows,
-frozen shadow histories, custom shadow cameras/materials/callbacks, deformed
-casters, automatic LOD, alpha-tested/displaced/wireframe caster
+frozen shadow histories, custom shadow cameras/materials/callbacks,
+alpha-tested/displaced/wireframe caster
 materials and clipping remain explicit refusals for required shadow capture.
 Their existing ordinary rendering routes retain their separate support.
 
-`three_renderer_postprocessing_shadows.test.mjs` executes the exact-source SSAA
-and TAA transforms through the production facade, scene bridge, compiler and
+`three_renderer_postprocessing_shadows.test.mjs` and
+`three_renderer_postprocessing_deformation.test.mjs` execute the exact-source
+SSAA and TAA transforms through the production facade, scene bridge, compiler and
 shadow owner. Recording-device regressions inspect both depth and color uniform
 bytes across queued camera/light changes, caster removal, off-camera geometry
-uploads, shadow replacement, override indices, changed bounds and reversed
-depth. These checks establish command and input retention; browser pixel parity
-and hardware performance for this composition remain unmeasured.
+uploads, shadow replacement, override indices, changed bounds, reversed depth,
+animated poses and LOD selection. All 48 focused cases pass. The source/candidate
+browser suite `tests/e2e/webgpu_renderer/program_postprocessing_shadows.mjs`
+covers SSAA/TAA with instanced, skinned and morphing casters, including an isolated
+receiver-shadow comparison. Browser execution is unverified because the local
+Chromium executable is missing; these checks establish command and input
+retention, with browser pixel parity and hardware performance still unmeasured.
 
 Rigid `InstancedMesh` objects with ordinary Float32 matrix and RGB color streams
 now participate in these captures, including the verified AO and outline scene

@@ -428,6 +428,21 @@ export function createThreeProgramShadows({three: T, device, support, bindingOf,
   function refresh(depthMaterial) {
     return support.refresh(depthMaterial, {distanceLight: distanceLights.get(depthMaterial)});
   }
+  /** Captured passes may select a caster which has no color draw. Include its
+   * actual depth-program samplers in the caller's existing texture scan before
+   * preparing pipelines; bone/morph textures cannot depend on color visibility. */
+  function scanTextures(lights, scene, camera, settings, renderer) {
+    live();
+    if (!runs(settings)) return;
+    const type = normalizedType(settings);
+    for (const light of lights) {
+      if (light.shadow === undefined || !updates(light)) continue;
+      casters(scene, camera, light, type, null, (object, material) => {
+        const depth = getDepthMaterial(object, material, light, type, renderer);
+        textureBindings(compile(depth, object).program.reflection, refresh(depth), object);
+      });
+    }
+  }
   /** One record per (program, geometry layout, textures, side); built at preparation. */
   async function recordFor(depthMaterial, object) {
     const compiled = compile(depthMaterial, object);
@@ -681,6 +696,7 @@ export function createThreeProgramShadows({three: T, device, support, bindingOf,
     prepare, render,
     /** Receiver binding of a shadow map's depth texture, or undefined. */
     binding: texture => maps.get(texture)?.binding ?? colorBindings.get(texture),
+    scanTextures,
     dispose() {
       disposed = true;
       for (const m of maps.values()) destroyMap(m);

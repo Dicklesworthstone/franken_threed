@@ -151,6 +151,132 @@ function morphOracle() {
   };
 }
 
+function shadowLight(t, f) {
+  const light = new T.DirectionalLight(); light.position.set(1, 2, 4); light.castShadow = true;
+  light.shadow.mapSize.set(16, 16); f.scene.add(light, light.target);
+  f.renderer.shadowMap.enabled = true; f.renderer.shadowMap.type = T.PCFShadowMap;
+  t.after(() => light.shadow.dispose()); return light;
+}
+const depthDraws = device => programDraws(device).filter(draw => draw.pipeline.fragment.targets.length === 0);
+const colorDraws = device => programDraws(device).filter(draw => draw.pipeline.fragment.targets.length === 1);
+function attributeFloats(draw, reflection, name, count) {
+  const location = reflection.attributes.find(attribute => attribute.name === name)?.location;
+  assert.notEqual(location, undefined, `compiled source attribute ${name}`);
+  const slot = draw.pipeline.vertex.buffers.findIndex(layout => layout.attributes.some(attribute => attribute.shaderLocation === location));
+  return new Float32Array(draw.contents.get(draw.streams.get(slot)).buffer).slice(0, count);
+}
+
+for (const morph of [false, true]) test(`SSAA shadows retain queued ${morph ? 'morphed ' : ''}skinned poses and shared palettes beside their color draws`, async t => {
+  const f = await fixture(t), a = animatedMesh(t, {skin: true, morph}); shadowLight(t, f);
+  const sibling = new T.SkinnedMesh(a.geometry, a.material); sibling.bind(a.skeleton, a.mesh.bindMatrix);
+  sibling.bindMode = T.DetachedBindMode; sibling.frustumCulled = false; sibling.position.x = .75;
+  a.mesh.bindMode = T.DetachedBindMode; a.mesh.castShadow = sibling.castShadow = true;
+  f.scene.add(a.mesh, sibling);
+  const pass = new SSAARenderPass(f.scene, f.camera); pass.sampleLevel = 1; t.after(() => pass.dispose());
+  const depth = new T.MeshDepthMaterial(); t.after(() => depth.dispose());
+  const colorReflection = f.reflection(a.mesh), depthReflection = f.reflection(a.mesh, depth);
+  a.tip.rotation.z = .25;
+  if (morph) { a.mesh.morphTargetInfluences[0] = .125; sibling.morphTargetInfluences[0] = .625; }
+  pass.render(f.renderer, f.write, f.read);
+  const first = sourcePalette(a.mesh);
+  assert.equal(a.skeleton.boneTexture.version, 2, 'depth and color share one source skeleton update per sample');
+  a.tip.rotation.z = -.625; a.mesh.bindMatrix.makeTranslation(.2, .1, 0);
+  if (morph) { a.mesh.morphTargetInfluences[0] = .875; sibling.morphTargetInfluences[0] = .25; }
+  pass.render(f.renderer, f.write, f.read);
+  const second = sourcePalette(a.mesh), bind = a.mesh.bindMatrix.elements.map(Math.fround);
+  const inverse = a.mesh.bindMatrixInverse.elements.map(Math.fround);
+  assert.equal(a.skeleton.boneTexture.version, 4, 'shared meshes and shadow maps do not multiply source updates');
+  a.tip.rotation.z = 2; a.skeleton.boneMatrices.fill(99); a.mesh.bindMatrix.identity();
+  if (morph) { a.mesh.morphTargetInfluences.fill(99); sibling.morphTargetInfluences.fill(99); a.target.array.fill(99); }
+  a.skeleton.dispose(); a.geometry.dispose(); a.material.dispose(); f.scene.clear();
+  await drain(f.renderer);
+  for (const [draws, reflection] of [[depthDraws(f.device), depthReflection], [colorDraws(f.device), colorReflection]]) {
+    assert.equal(draws.length, 8);
+    for (const [i, draw] of draws.entries()) assert.deepEqual(palette(draw), i < 4 ? first : second);
+    for (const index of [4, 6]) {
+      assert.deepEqual(uniformFloats(draws[index], reflection, 'bindMatrix', 16), bind);
+      assert.deepEqual(uniformFloats(draws[index], reflection, 'bindMatrixInverse', 16), inverse);
+    }
+    if (morph) assert.deepEqual(draws.map(draw => uniformFloats(draw, reflection, 'morphTargetInfluences')[0]),
+      [.125, .625, .125, .625, .875, .25, .875, .25]);
+  }
+  assert.equal(a.tip.rotation.z, 2); assert.ok(a.skeleton.boneMatrices.every(value => value === 99));
+  assert.deepEqual(a.mesh.bindMatrix.elements, new T.Matrix4().elements, 'depth submission never installs its accepted bind on the public mesh');
+  assert.equal(f.renderer._passInstances.pendingBytes, 0); assert.equal(f.renderer._materialCaptureValues, 0);
+});
+
+for (const relative of [false, true]) test(`TAA shadows preserve ${relative ? 'relative' : 'absolute'} morph atlas history and accepted weights`, async t => {
+  const f = await fixture(t), a = animatedMesh(t, {morph: true, relative}), reference = morphOracle();
+  f.scene.add(a.mesh); a.mesh.morphTargetInfluences[0] = .25;
+  f.renderer.render(f.scene, f.camera); await drain(f.renderer);
+  const initial = reference(a.mesh), start = f.device.snapshots.length;
+  shadowLight(t, f); a.mesh.castShadow = true;
+  const depth = new T.MeshDepthMaterial(); t.after(() => depth.dispose());
+  const reflections = [f.reflection(a.mesh, depth), f.reflection(a.mesh)];
+  const pass = new TAARenderPass(f.scene, f.camera); pass.sampleLevel = 0; pass.accumulate = true; t.after(() => pass.dispose());
+  a.target.array[0] = 77; a.target.needsUpdate = true; a.mesh.morphTargetInfluences[0] = .125;
+  pass.render(f.renderer, f.write, f.read);
+  a.mesh.morphTargetInfluences[0] = .75; pass.render(f.renderer, f.write, f.read);
+  a.mesh.morphTargetInfluences[0] = 99; a.target.array.fill(99); a.geometry.dispose(); f.scene.clear();
+  await drain(f.renderer);
+  const draws = f.device.snapshots.slice(start).flat().filter(draw => draw.pipeline.vertex.module.code.includes('morphTargetInfluences'));
+  for (const [targets, reflection] of reflections.entries()) {
+    const selected = draws.filter(draw => draw.pipeline.fragment.targets.length === targets);
+    assert.equal(selected.length, 3);
+    assert.deepEqual(selected.map(draw => uniformFloats(draw, reflection, 'morphTargetInfluences')[0]), [.125, .125, .75]);
+    for (const draw of selected) assert.deepEqual(atlas(draw), initial.pixels,
+      'depth and color retain the original source atlas until its source generation changes');
+  }
+  assert.equal(pass.accumulateIndex, 2); assert.equal(a.mesh.morphTargetInfluences[0], 99);
+  assert.equal(f.renderer._passInstances.pendingBytes, 0); assert.equal(f.renderer._materialCaptureValues, 0);
+});
+
+test('off-camera skinned morph shadows retain their pose and partial skin uploads without a color draw', async t => {
+  const f = await fixture(t), a = animatedMesh(t, {skin: true, morph: true}); shadowLight(t, f);
+  a.mesh.position.x = 4; a.mesh.frustumCulled = true; a.mesh.boundingSphere = new T.Sphere(new T.Vector3(), .5);
+  a.mesh.castShadow = true; f.scene.add(a.mesh); f.renderer.setRenderTarget(f.write);
+  const depth = new T.MeshDepthMaterial(); t.after(() => depth.dispose());
+  const reflection = f.reflection(a.mesh, depth), weights = a.geometry.attributes.skinWeight;
+  a.tip.rotation.z = .25; a.mesh.morphTargetInfluences[0] = .125;
+  const firstWeights = weights.array.slice(); renderThreePassScene(f.renderer, f.scene, f.camera);
+  const first = sourcePalette(a.mesh);
+  assert.ok(a.skeleton.boneTexture, 'a caster outside the main camera still prepares its shadow skeleton');
+  weights.array[0] = .25; weights.array[1] = .75; weights.array[8] = 99;
+  weights.addUpdateRange(0, 2); weights.needsUpdate = true;
+  const secondWeights = firstWeights.slice(); secondWeights[0] = .25; secondWeights[1] = .75;
+  a.tip.rotation.z = -.5; a.mesh.morphTargetInfluences[0] = .75;
+  renderThreePassScene(f.renderer, f.scene, f.camera); const second = sourcePalette(a.mesh);
+  weights.array.fill(99); a.tip.rotation.z = 99; a.mesh.position.x = 999; a.mesh.morphTargetInfluences[0] = 99;
+  f.scene.clear(); await drain(f.renderer);
+  assert.equal(colorDraws(f.device).length, 0);
+  const draws = depthDraws(f.device); assert.equal(draws.length, 2);
+  assert.deepEqual(palette(draws[0]), first); assert.deepEqual(palette(draws[1]), second);
+  assert.deepEqual(draws.map(draw => uniformFloats(draw, reflection, 'morphTargetInfluences')[0]), [.125, .75]);
+  assert.deepEqual(attributeFloats(draws[0], reflection, 'skinWeight', weights.array.length), firstWeights);
+  assert.deepEqual(attributeFloats(draws[1], reflection, 'skinWeight', weights.array.length), secondWeights);
+  assert.equal(a.tip.rotation.z, 99); assert.equal(a.mesh.position.x, 999);
+  assert.equal(f.renderer._passInstances.pendingBytes, 0); assert.equal(f.renderer._materialCaptureValues, 0);
+});
+
+test('SSAA instanced morph shadows retain accepted influence textures, instance counts and color histories', async t => {
+  const f = await fixture(t), a = animatedInstances(t), reference = morphOracle(); shadowLight(t, f);
+  a.mesh.castShadow = true; f.scene.add(a.mesh);
+  const pass = new SSAARenderPass(f.scene, f.camera); pass.sampleLevel = 0; t.after(() => pass.dispose());
+  const first = reference(a.mesh); pass.render(f.renderer, f.write, f.read);
+  a.weights([.75, .25, .625]); a.mesh.morphTexture.needsUpdate = true; a.mesh.count = 2;
+  const second = reference(a.mesh); pass.render(f.renderer, f.write, f.read);
+  a.weights([.875, .125, .5]); a.mesh.count = 1; a.mesh.dispose(); a.geometry.dispose(); f.scene.clear();
+  await drain(f.renderer);
+  for (const draws of [depthDraws(f.device), colorDraws(f.device)]) {
+    assert.equal(draws.length, 2);
+    assert.deepEqual(draws.map(draw => draw.args[1]), [3, 2]);
+    assert.deepEqual(instanceWeights(draws[0]), first.weights); assert.deepEqual(instanceWeights(draws[1]), second.weights);
+    for (const draw of draws) assert.deepEqual(atlas(draw), first.pixels);
+  }
+  assert.equal(a.mesh.count, 1); assert.equal(a.mesh.morphTexture, null);
+  assert.equal(f.renderer._passInstances.pendingBytes, 0); assert.equal(f.renderer._materialCaptureValues, 0);
+});
+
 for (const relative of [false, true]) test(`SSAA retains ${relative ? 'relative' : 'absolute'} per-instance morph uploads from ordinary draws through queued animation and disposal`, async t => {
   const f = await fixture(t), a = animatedInstances(t, relative), reference = morphOracle(); f.scene.add(a.mesh);
   const initial = reference(a.mesh);
@@ -423,11 +549,16 @@ for (const morph of [false, true]) test(`SSAA retains queued ${morph ? 'morphed 
   assert.equal(f.renderer._passInstances.pendingBytes, 0); assert.equal(f.renderer._materialCaptureValues, 0);
 });
 
-test('SSAA automatic LOD retains each selected skinned morph pose and source hysteresis across queued camera changes', async t => {
+for (const shadows of [false, true]) test(`SSAA automatic LOD retains each selected skinned morph pose and source hysteresis across queued camera changes${shadows ? ' with shadows' : ''}`, async t => {
   const lod = new T.LOD(), oracle = new T.LOD(), sourceUpdate = T.LOD.prototype.update; let updates = 0;
   T.LOD.prototype.update = function (camera) { if (Object.getPrototypeOf(this) === lod) updates++; return sourceUpdate.call(this, camera); };
   t.after(() => { T.LOD.prototype.update = sourceUpdate; });
   const f = await fixture(t), near = animatedMesh(t, {skin: true, morph: true}), far = animatedMesh(t, {skin: true, morph: true});
+  const depth = shadows ? new T.MeshDepthMaterial() : null;
+  if (shadows) {
+    shadowLight(t, f); near.mesh.castShadow = far.mesh.castShadow = true;
+    t.after(() => depth.dispose());
+  }
   lod.addLevel(near.mesh, 0); lod.addLevel(far.mesh, 10, .2); f.scene.add(lod);
   oracle.addLevel(new T.Object3D(), 0); oracle.addLevel(new T.Object3D(), 10, .2);
   const pass = new SSAARenderPass(f.scene, f.camera); pass.sampleLevel = 1; t.after(() => pass.dispose());
@@ -444,7 +575,8 @@ test('SSAA automatic LOD retains each selected skinned morph pose and source hys
     selectedCounts.set(selected, selectedCounts.get(selected) + 2);
     for (const object of [near, far]) assert.equal(object.skeleton.boneTexture?.version ?? 0, selectedCounts.get(object),
       'only the selected level updates its public skeleton');
-    const value = {palette: sourcePalette(selected.mesh), influence: selected.mesh.morphTargetInfluences[0], reflection: f.reflection(selected.mesh)};
+    const value = {palette: sourcePalette(selected.mesh), influence: selected.mesh.morphTargetInfluences[0],
+      reflection: f.reflection(selected.mesh), depthReflection: shadows ? f.reflection(selected.mesh, depth) : null};
     expected.push(value, value);
   }
   f.camera.position.z = 99; lod.levels.reverse(); lod._currentLevel = 77; f.scene.clear();
@@ -454,10 +586,12 @@ test('SSAA automatic LOD retains each selected skinned morph pose and source hys
     object.skeleton.dispose(); object.geometry.dispose(); object.material.dispose();
   }
   await drain(f.renderer);
-  const draws = programDraws(f.device); assert.equal(draws.length, expected.length);
-  for (const [index, draw] of draws.entries()) {
-    assert.deepEqual(palette(draw), expected[index].palette);
-    assert.deepEqual(uniformFloats(draw, expected[index].reflection, 'morphTargetInfluences'), [expected[index].influence]);
+  for (const [draws, key] of [[colorDraws(f.device), 'reflection'], ...(shadows ? [[depthDraws(f.device), 'depthReflection']] : [])]) {
+    assert.equal(draws.length, expected.length, `${key} draws retain only the accepted LOD level`);
+    for (const [index, draw] of draws.entries()) {
+      assert.deepEqual(palette(draw), expected[index].palette);
+      assert.deepEqual(uniformFloats(draw, expected[index][key], 'morphTargetInfluences'), [expected[index].influence]);
+    }
   }
   assert.equal(updates, 8); assert.equal(lod.getCurrentLevel(), 77); assert.ok(near.mesh.visible && far.mesh.visible);
   assert.equal(f.renderer._passInstances.pendingBytes, 0); assert.equal(f.renderer._materialCaptureValues, 0);
