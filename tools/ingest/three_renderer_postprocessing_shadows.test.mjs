@@ -69,6 +69,141 @@ function field(draw, reflection, name, member) {
 const shadowDraws = device => device.snapshots.flat().filter(draw => draw.pipeline.fragment.targets.length === 0);
 const colorDraws = device => device.snapshots.flat().filter(draw => draw.pipeline.fragment.targets.length === 1 &&
   /directionalShadowMatrix|spotLightMatrix/.test(draw.pipeline.vertex.module.code));
+function instanceStream(draw, width = 16) {
+  const slot = draw.pipeline.vertex.buffers.findIndex(layout => layout.stepMode === 'instance' && layout.arrayStride === width * 4);
+  if (slot < 0) return null;
+  const bytes = draw.contents.get(draw.streams.get(slot));
+  return [...new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4)];
+}
+function positionStream(draw) {
+  const match = draw.pipeline.vertex.module.code.match(/@location\((\d+)\)\s+position:/);
+  assert.ok(match, 'source position vertex input');
+  const slot = draw.pipeline.vertex.buffers.findIndex(layout => layout.stepMode !== 'instance' &&
+    layout.attributes.some(attribute => attribute.shaderLocation === Number(match[1])));
+  const bytes = draw.contents.get(draw.streams.get(slot));
+  return [...new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4)];
+}
+function instanceMesh(t, f, count = 3) {
+  const mesh = new T.InstancedMesh(f.mesh.geometry, f.mesh.material, count);
+  mesh.castShadow = mesh.receiveShadow = true; mesh.frustumCulled = false;
+  for (let i = 0; i < count; i++) mesh.setMatrixAt(i, new T.Matrix4().makeTranslation(i * .25, 0, 0));
+  f.scene.remove(f.mesh); f.scene.add(mesh); f.mesh = mesh;
+  t.after(() => mesh.dispose()); return mesh;
+}
+
+for (const [Light, type] of [[T.DirectionalLight, T.BasicShadowMap], [T.SpotLight, T.PCFShadowMap]])
+test(`pinned SSAA keeps CPU instance streams and counts aligned with ${Light.name} shadows`, async t => {
+  const f = await fixture(t, Light, type), mesh = instanceMesh(t, f), pass = new SSAARenderPass(f.scene, f.camera);
+  t.after(() => pass.dispose()); pass.sampleLevel = 1;
+  mesh.setColorAt(0, new T.Color(.25, .5, .75));
+  mesh.setColorAt(1, new T.Color(.75, .5, .25));
+  mesh.setColorAt(2, new T.Color(.5, .25, .75));
+  const first = [...mesh.instanceMatrix.array], firstColors = [...mesh.instanceColor.array];
+  pass.render(f.renderer, f.write, f.read);
+  mesh.instanceMatrix.array[12] = 90; // Source CPU edit without an upload range.
+  mesh.instanceMatrix.array[28] = .75; mesh.instanceMatrix.addUpdateRange(28, 1); mesh.instanceMatrix.needsUpdate = true;
+  mesh.instanceColor.array[0] = 90;
+  mesh.instanceColor.array[3] = .125; mesh.instanceColor.addUpdateRange(3, 1); mesh.instanceColor.needsUpdate = true;
+  mesh.count = 2;
+  pass.render(f.renderer, f.write, f.read);
+  const second = first.slice(); second[28] = .75;
+  const secondColors = firstColors.slice(); secondColors[3] = .125;
+  assert.deepEqual(mesh.instanceMatrix.updateRanges, []); assert.deepEqual(mesh.instanceColor.updateRanges, []);
+  mesh.count = 1; mesh.instanceMatrix.array.fill(99); mesh.instanceColor.array.fill(99);
+  mesh.castShadow = mesh.receiveShadow = false;
+  let callbacks = 0;
+  mesh.onBeforeShadow = mesh.onAfterShadow = () => { callbacks++; };
+  await drain(f.renderer);
+  const shadows = shadowDraws(f.device), colors = colorDraws(f.device);
+  assert.equal(shadows.length, 4); assert.equal(colors.length, 4);
+  for (const draws of [shadows, colors]) {
+    assert.deepEqual(draws.map(draw => draw.args[1]), [3, 3, 2, 2]);
+    assert.deepEqual(draws.map(draw => instanceStream(draw)), [first, first, second, second]);
+  }
+  assert.deepEqual(colors.map(draw => instanceStream(draw, 3)), [firstColors, firstColors, secondColors, secondColors]);
+  assert.equal(callbacks, 0, 'accepted default shadow hooks never invoke later application callbacks');
+  assert.equal(mesh.count, 1); assert.ok(mesh.instanceMatrix.array.every(value => value === 99));
+  assert.equal(f.renderer._materialCaptureValues, 0); assert.equal(f.renderer._passInstances.pendingBytes, 0);
+});
+
+test('captured instanced shadows retain off-camera casters and their shared geometry uploads', async t => {
+  const f = await fixture(t), mesh = instanceMesh(t, f, 2), caster = new T.InstancedMesh(mesh.geometry, mesh.material, 2);
+  caster.castShadow = true; caster.position.x = 4; f.scene.add(caster); t.after(() => caster.dispose());
+  const position = mesh.geometry.attributes.position, first = [...position.array], matrices = [...caster.instanceMatrix.array];
+  renderThreePassScene(f.renderer, f.scene, f.camera);
+  position.array[0] += .125; position.array[1] = 90;
+  position.addUpdateRange(0, 1); position.needsUpdate = true;
+  caster.instanceMatrix.array[28] = .5; caster.instanceMatrix.addUpdateRange(28, 1); caster.instanceMatrix.needsUpdate = true;
+  caster.count = 1;
+  renderThreePassScene(f.renderer, f.scene, f.camera);
+  const second = first.slice(); second[0] += .125;
+  const nextMatrices = matrices.slice(); nextMatrices[28] = .5;
+  position.array.fill(99); caster.instanceMatrix.array.fill(99); caster.position.x = 99; f.scene.remove(caster);
+  await drain(f.renderer);
+  const shadows = shadowDraws(f.device), colors = colorDraws(f.device);
+  assert.equal(shadows.length, 4, 'both light-visible casters retain one draw per accepted frame');
+  assert.equal(colors.length, 2, 'the off-camera caster remains absent from the color pass');
+  assert.deepEqual(shadows.map(positionStream), [first, first, second, second]);
+  assert.deepEqual(colors.map(positionStream), [first, second]);
+  assert.deepEqual(shadows.filter((_, index) => index % 2).map(draw => instanceStream(draw)), [matrices, nextMatrices]);
+  assert.deepEqual(shadows.map(draw => draw.args[1]), [2, 2, 2, 1]);
+  assert.equal(f.renderer._passInstances.pendingBytes, 0);
+});
+
+test('captured instance shadows reuse live GPU-visible history instead of later unrequested CPU edits', async t => {
+  const f = await fixture(t), mesh = instanceMesh(t, f), position = mesh.geometry.attributes.position;
+  const original = [...mesh.instanceMatrix.array], originalPosition = [...position.array];
+  f.renderer.render(f.scene, f.camera); await drain(f.renderer); f.device.snapshots.length = 0;
+  mesh.instanceMatrix.array[12] = 90; position.array[0] = 90;
+  renderThreePassScene(f.renderer, f.scene, f.camera);
+  mesh.instanceMatrix.array[28] = .75; mesh.instanceMatrix.addUpdateRange(28, 1); mesh.instanceMatrix.needsUpdate = true;
+  position.array[1] = .125; position.addUpdateRange(1, 1); position.needsUpdate = true;
+  renderThreePassScene(f.renderer, f.scene, f.camera);
+  const updated = original.slice(); updated[28] = .75;
+  const updatedPosition = originalPosition.slice(); updatedPosition[1] = .125;
+  await drain(f.renderer);
+  for (const draws of [shadowDraws(f.device), colorDraws(f.device)]) {
+    assert.equal(draws.length, 2);
+    assert.deepEqual(draws.map(draw => instanceStream(draw)), [original, updated]);
+    assert.deepEqual(draws.map(positionStream), [originalPosition, updatedPosition]);
+  }
+  assert.equal(f.renderer._passInstances.pendingBytes, 0);
+});
+
+test('a first shadow-only upload seeds the same instance history used by later captured passes', async t => {
+  const f = await fixture(t), mesh = instanceMesh(t, f), position = mesh.geometry.attributes.position;
+  mesh.frustumCulled = true; mesh.position.x = 4;
+  const original = [...mesh.instanceMatrix.array], originalPosition = [...position.array];
+  f.renderer.render(f.scene, f.camera); await drain(f.renderer);
+  assert.equal(shadowDraws(f.device).length, 1); assert.equal(colorDraws(f.device).length, 0);
+  f.device.snapshots.length = 0;
+  mesh.instanceMatrix.array[12] = 90; position.array[0] = 90;
+  renderThreePassScene(f.renderer, f.scene, f.camera);
+  mesh.position.x = 0; mesh.frustumCulled = false;
+  renderThreePassScene(f.renderer, f.scene, f.camera);
+  await drain(f.renderer);
+  const shadows = shadowDraws(f.device), colors = colorDraws(f.device);
+  assert.equal(shadows.length, 2); assert.equal(colors.length, 1);
+  for (const draw of [...shadows, ...colors]) {
+    assert.deepEqual(instanceStream(draw), original);
+    assert.deepEqual(positionStream(draw), originalPosition);
+  }
+  assert.equal(f.renderer._passInstances.pendingBytes, 0);
+});
+
+test('queued instance shadow generations survive public disposal and reuse', async t => {
+  const f = await fixture(t), mesh = instanceMesh(t, f), first = [...mesh.instanceMatrix.array];
+  renderThreePassScene(f.renderer, f.scene, f.camera);
+  mesh.dispose(); mesh.geometry.dispose();
+  mesh.instanceMatrix.array[12] = .75; mesh.geometry.attributes.position.array[0] = .25;
+  const second = [...mesh.instanceMatrix.array];
+  renderThreePassScene(f.renderer, f.scene, f.camera);
+  mesh.instanceMatrix.array.fill(99); mesh.geometry.attributes.position.array.fill(99);
+  await drain(f.renderer);
+  for (const draws of [shadowDraws(f.device), colorDraws(f.device)])
+    assert.deepEqual(draws.map(draw => instanceStream(draw)), [first, second]);
+  assert.equal(f.renderer._materialCaptureValues, 0); assert.equal(f.renderer._passInstances.pendingBytes, 0);
+});
 
 for (const Light of [T.DirectionalLight, T.SpotLight]) for (const type of [T.BasicShadowMap, T.PCFShadowMap])
 test(`pinned SSAA retains queued camera, caster and ${Light.name} shadow values (${type})`, async t => {

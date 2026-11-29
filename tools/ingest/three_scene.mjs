@@ -791,7 +791,7 @@ export async function createGpuThreeScene(device,scene,{
     return null;
   }
   const programShadows=()=>programShadowOwner??=(programSupport.createShadows?.(device,{bindingOf:t=>textureBinding(t),
-    sourceOf:programSource,
+    sourceOf:programSource,instanceHistory,sourceAttributeCallbacks,
     clipping:programClippingControls,updateObject,captureBatch:captureProgramBatch})??
     fail('SHADOW','Program shadow maps need the program shadow owner'));
   // The renderer's shadowMap controls and the renderer object passed to shadow callbacks.

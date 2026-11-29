@@ -91,11 +91,12 @@ export function createThreePassShadows(T) {
         }
       }
       if (!source.castShadow || source.isLight) continue;
-      if (!source.isMesh || source.isInstancedMesh || source.isSkinnedMesh || source.isBatchedMesh ||
+      if (!source.isMesh || source.isSkinnedMesh || source.isBatchedMesh ||
+          source.isInstancedMesh && (!frame.instances.has(source) || source.morphTexture !== null) ||
           Object.values(source.geometry?.morphAttributes ?? {}).some(values => values.length) ||
           source.customDepthMaterial !== undefined || source.customDistanceMaterial !== undefined ||
           source.onBeforeShadow !== T.Object3D.prototype.onBeforeShadow || source.onAfterShadow !== T.Object3D.prototype.onAfterShadow)
-        fail('Captured pass shadows require ordinary rigid mesh casters without shadow hooks');
+        fail('Captured pass shadows require ordinary rigid or CPU-instanced mesh casters without deformation or shadow hooks');
       casters.add(source);
       const selected = frame.objects.get(source), materials = Array.isArray(selected) ? selected : [selected];
       for (const material of materials) if (material && !shadowMaterials.has(material)) {
@@ -121,7 +122,7 @@ export function createThreePassShadows(T) {
         const visible = instanceFrame?.visibility.get(source) ??
           ((visibility.get(source.parent) ?? true) && !frame.excludedObjects?.has(source) && source.visible);
         visibility.set(source, visible);
-        nodePackets.push({source, view, visible, mask: source.layers.mask, children: source.children.slice(),
+        nodePackets.push({source, view, visible, mask: source.layers.mask, children: source.children.slice(), instanced: source.isInstancedMesh === true,
           matrixWorld: new T.Matrix4().copy(source.matrixWorld), castShadow: source.castShadow, receiveShadow: source.receiveShadow,
           frustumCulled: source.frustumCulled,
           material: Array.isArray(frame.objects.get(source)) ? frame.objects.get(source).map(m => shadowMaterials.get(m) ?? m)
@@ -161,6 +162,16 @@ export function createThreePassShadows(T) {
               // source bounding sphere can still change while queued; use the
               // object's separately captured sphere for shadow-frustum tests.
               view.boundingSphere = geometry?.boundingSphere;
+              if (packet.instanced) {
+                // The color packet installs first. Share its private attribute
+                // identities and accepted upload generations with the depth
+                // program; rereading the public instance streams here would
+                // render a newer pose in an earlier queued shadow pass.
+                view.count = geometry.count;
+                view.instanceMatrix = geometry.instanceMatrix;
+                view.instanceColor = geometry.instanceColor;
+                view.morphTexture = null;
+              }
             }
           }
           for (const packet of lightPackets) {

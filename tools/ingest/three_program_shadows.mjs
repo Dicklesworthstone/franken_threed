@@ -128,7 +128,8 @@ function scoped(device, operation) {
 export function createThreeProgramShadows({three: T, device, support, bindingOf, sourceOf = (o, wireframe) => {
   if (wireframe) fail('CASTER', 'Wireframe shadows require the source edge-index adapter');
   return o.geometry;
-}, clipping = () => null, updateObject = () => {}, captureBatch = null, label = 'f3d-program-shadows',
+}, clipping = () => null, updateObject = () => {}, captureBatch = null, instanceHistory = null,
+  sourceAttributeCallbacks = true, label = 'f3d-program-shadows',
   maxDraws = 4096, maxGeometryBytes = 256 * 1024 * 1024}) {
   const maxTextureSize = device.limits.maxTextureDimension2D ?? 8192;
   const depthMaterialBase = new T.MeshDepthMaterial(), distanceMaterialBase = new T.MeshDistanceMaterial();
@@ -405,7 +406,11 @@ export function createThreeProgramShadows({three: T, device, support, bindingOf,
     if (!byKey) geometries.set(source, byKey = new Map());
     let gpu = byKey.get(compiled.attributesKey);
     if (!gpu) {
-      gpu = support.createGeometry(device, source, compiled.program.reflection.attributes, {maxBytes: maxGeometryBytes, label: `${label}/geometry`});
+      // A caster outside the color camera may be the renderer's first user of
+      // these bytes. Share that upload history so later color/captured passes
+      // cannot promote CPU edits without the source's needsUpdate request.
+      gpu = support.createGeometry(device, source, compiled.program.reflection.attributes, {
+        maxBytes: maxGeometryBytes, label: `${label}/geometry`, instanceHistory, sourceAttributeCallbacks, sceneOwnedBuffers: true});
       byKey.set(compiled.attributesKey, gpu);
     }
     return gpu;

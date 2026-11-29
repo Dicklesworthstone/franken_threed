@@ -1391,7 +1391,7 @@ ordinary rendering path; required supersampling capture explicitly refuses
 them. Custom sorting and batching remain outside this supersampling capture
 profile.
 
-Required scene captures now compose ordinary rigid mesh shadows with the pinned
+Required scene captures now compose ordinary rigid and CPU-instanced mesh shadows with the pinned
 SSAA and TAA passes. Directional and spot lights use updating `BasicShadowMap`
 or `PCFShadowMap` through the existing program shadow owner. Each accepted draw
 retains the camera projection, light/target transforms and color, shadow camera
@@ -1401,12 +1401,17 @@ Source shadow cameras and update flags advance at acceptance; deferred work
 uses private views and leaves subsequent public edits intact. Replacing a
 light's shadow between queued requests retains both accepted public map owners.
 
+Instanced shadow and color draws share the accepted count, matrix/color streams,
+geometry and culling bounds. Ordinary shadow-only uploads also join the renderer's
+shared attribute history, so a later captured pass preserves partial updates and
+GPU-stale bytes instead of exposing CPU edits without `needsUpdate`.
+
 Shadow passes use the original caster material even when the source pass selects
 a color/depth override. A wireframe override retains both the derived color
 edges and the original shadow triangle indices. This bounded capture requires
 ordinary solid caster materials and default shadow hooks. Point/VSM shadows,
-frozen shadow histories, custom shadow cameras/materials/callbacks, deformed or
-instanced casters, automatic LOD, alpha-tested/displaced/wireframe caster
+frozen shadow histories, custom shadow cameras/materials/callbacks, deformed
+casters, automatic LOD, alpha-tested/displaced/wireframe caster
 materials and clipping remain explicit refusals for required shadow capture.
 Their existing ordinary rendering routes retain their separate support.
 
