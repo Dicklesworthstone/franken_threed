@@ -14,6 +14,8 @@ export function createThreePassShadows(T) {
   const plain = object => object && Object.values(Object.getOwnPropertyDescriptors(object)).every(d => Object.hasOwn(d, 'value'));
   const lightTypes = [T.AmbientLight, T.HemisphereLight, T.DirectionalLight, T.SpotLight, T.PointLight, T.RectAreaLight];
   const shadowSources = {};
+  const shadowType = source => source.isDirectionalLight ? T.DirectionalLight : source.isSpotLight ? T.SpotLight : T.PointLight;
+  const pointLookTarget = new T.Vector3(), pointProjection = new T.Matrix4();
   const cameraFields = ['near', 'far', 'zoom', 'left', 'right', 'top', 'bottom', 'fov', 'aspect', 'focus', 'filmGauge', 'filmOffset',
     'coordinateSystem', '_reversedDepth'];
   const lightFields = ['intensity', 'distance', 'angle', 'penumbra', 'decay', 'width', 'height', 'castShadow'];
@@ -23,14 +25,15 @@ export function createThreePassShadows(T) {
   function lightView(source) {
     let owners = lights.get(source);
     if (!owners) lights.set(source, owners = new WeakMap());
-    const owner = source.isDirectionalLight || source.isSpotLight ? source.shadow : source;
+    const hasShadow = source.isDirectionalLight || source.isSpotLight || source.isPointLight;
+    const owner = hasShadow ? source.shadow : source;
     let view = owners.get(owner);
     if (!view) {
       view = own(Object.create(source), {matrixWorld: new T.Matrix4(), color: new T.Color(),
         groundColor: new T.Color(), layers: new T.Layers(), target: {matrixWorld: new T.Matrix4()}, children: [],
         traverse: T.Object3D.prototype.traverse});
-      if (source.isDirectionalLight || source.isSpotLight) {
-        const shadow = source.isDirectionalLight ? new T.DirectionalLight().shadow : new T.SpotLight().shadow;
+      if (hasShadow) {
+        const shadow = new (shadowType(source))().shadow;
         // The source's public map remains the resource/disposal identity. Unlike
         // value inputs it is output state, so a later queued packet must not
         // reset a map allocated by its predecessor back to the accepted null.
@@ -69,10 +72,10 @@ export function createThreePassShadows(T) {
           fail('Captured pass shadows require ordinary lights without projected textures');
         lightSources.push(source);
         if (source.castShadow) {
-          if (!source.isDirectionalLight && !source.isSpotLight)
-            fail('Captured pass shadows support directional and spot lights');
-          const shadow = source.shadow, kind = source.isDirectionalLight ? 'directional' : 'spot';
-          const prototype = shadowSources[kind] ??= (source.isDirectionalLight ? new T.DirectionalLight() : new T.SpotLight()).shadow;
+          if (!source.isDirectionalLight && !source.isSpotLight && !source.isPointLight)
+            fail('Captured pass shadows support directional, spot and point lights');
+          const shadow = source.shadow, kind = source.isDirectionalLight ? 'directional' : source.isSpotLight ? 'spot' : 'point';
+          const prototype = shadowSources[kind] ??= new (shadowType(source))().shadow;
           const camera = data(shadow, 'camera'), Camera = source.isDirectionalLight ? T.OrthographicCamera : T.PerspectiveCamera;
           if (!plain(shadow) || shadow.autoUpdate === false || Object.getPrototypeOf(shadow) !== Object.getPrototypeOf(prototype) ||
               ['updateMatrices', '_updateMatrix', 'getCamera', 'getFrustum', 'getViewport', 'getViewportCount', 'getFrameExtents'].some(key => data(shadow, key) !== data(prototype, key)) ||
@@ -84,7 +87,7 @@ export function createThreePassShadows(T) {
               !plain(shadow.mapSize) || !plain(shadow._frameExtents) || !plain(shadow._viewports[0]) ||
               shadow._viewportCount !== 1 || shadow._frameExtents.x !== 1 || shadow._frameExtents.y !== 1 ||
               shadow._viewports.length !== 1 || ['x', 'y', 'z', 'w'].some((key, i) => data(shadow._viewports[0], key) !== [0, 0, 1, 1][i]) ||
-              !(source.target instanceof T.Object3D) || !plain(source.target))
+              !source.isPointLight && (!(source.target instanceof T.Object3D) || !plain(source.target)))
             fail('Captured pass shadows require ordinary updating shadow cameras and viewports');
           if (![shadow.mapSize.x, shadow.mapSize.y].every(v => Number.isSafeInteger(v) && v > 0))
             fail('Captured pass shadow maps require positive integer dimensions');
@@ -140,7 +143,8 @@ export function createThreePassShadows(T) {
           const camera = source.isDirectionalLight ? new T.OrthographicCamera() : new T.PerspectiveCamera();
           for (const key of cameraFields) if (sourceCamera[key] !== undefined) camera[key] = sourceCamera[key];
           camera.view = sourceCamera.view && {...sourceCamera.view};
-          camera.up.copy(sourceCamera.up); camera.projectionMatrix.copy(sourceCamera.projectionMatrix);
+          camera.up.copy(sourceCamera.up); camera.scale.copy(sourceCamera.scale);
+          camera.projectionMatrix.copy(sourceCamera.projectionMatrix);
           camera.projectionMatrixInverse.copy(sourceCamera.projectionMatrixInverse);
           packet.shadow = {camera, mapSize: new T.Vector2(Math.min(maxTextureSize, shadow.mapSize.x), Math.min(maxTextureSize, shadow.mapSize.y)),
             updateMatrices: shadow.updateMatrices,
@@ -205,7 +209,20 @@ export function createThreePassShadows(T) {
             shadow.mapSize.copy(packet.shadow.mapSize);
             shadow.camera._reversedDepth = reversedDepth;
             if (shadow.map === null) shadow.camera.updateProjectionMatrix();
-            packet.shadow.updateMatrices.call(shadow, packet.source);
+            if (packet.source.isPointLight) {
+              // r186 WebGLShadowMap updates point cameras itself for six cube
+              // faces; LightShadow.updateMatrices expects a directional target.
+              // With ordinary data/cameras and no hooks, only the final (-Z)
+              // face's public state is observable when the source render ends.
+              const camera = shadow.camera, far = packet.source.distance || camera.far;
+              if (far !== camera.far) { camera.far = far; camera.updateProjectionMatrix(); }
+              camera.position.setFromMatrixPosition(packet.source.matrixWorld);
+              pointLookTarget.copy(camera.position); pointLookTarget.z -= 1;
+              camera.up.set(0, -1, 0); camera.lookAt(pointLookTarget); camera.updateMatrixWorld();
+              shadow.matrix.makeTranslation(-camera.position.x, -camera.position.y, -camera.position.z);
+              pointProjection.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+              shadow._frustum.setFromProjectionMatrix(pointProjection, camera.coordinateSystem, camera.reversedDepth);
+            } else packet.shadow.updateMatrices.call(shadow, packet.source);
             shadow.needsUpdate = false;
           }
           if (selectedLights.some(packet => packet.shadow)) settings.needsUpdate = false;

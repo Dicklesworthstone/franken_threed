@@ -1378,9 +1378,10 @@ Whole-target clears cover the attachment independently of the next draw's
 viewport. Mask variants reuse pipelines, and clear uniforms participate in the
 renderer memory budget and disposal. The 17 recording-device tests in
 `animation_render_state.test.mjs` passed, including six partial-clear cases.
-The expanded state, renderer-facade and two source/candidate browser checkpoints
-were added but could not run after the execution environment disconnected;
-the pixel results above predate these new partial-clear checkpoints.
+The 20 pass-state tests and all four new renderer-facade cases also pass. Two
+other facade failures reproduce against the pre-change implementation. The two
+new source/candidate browser checkpoints remain unexecuted because Chromium is
+unavailable; the pixel results above predate these partial-clear checkpoints.
 
 ## Bloom, depth of field, temporal accumulation and supersampling
 
@@ -1402,8 +1403,8 @@ them. Custom sorting and batching remain outside this supersampling capture
 profile.
 
 Required scene captures now compose ordinary rigid, CPU-instanced, skinned and
-morphing mesh shadows with the pinned SSAA and TAA passes. Directional and spot
-lights use updating `BasicShadowMap`
+morphing mesh shadows with the pinned SSAA and TAA passes. Directional, spot and
+point lights use updating `BasicShadowMap`
 or `PCFShadowMap` through the existing program shadow owner. Each accepted draw
 retains the camera projection, light/target transforms and color, shadow camera
 and settings, caster transforms, hierarchy, layers, geometry uploads and bounds.
@@ -1411,6 +1412,13 @@ Casters outside the viewing camera remain eligible for the light's frustum.
 Source shadow cameras and update flags advance at acceptance; deferred work
 uses private views and leaves subsequent public edits intact. Replacing a
 light's shadow between queued requests retains both accepted public map owners.
+
+Point lights retain all six cube faces, source distance-material inputs and
+square map allocation. Their accepted public camera, translation matrix and
+frustum match the pinned source's final negative-Z face. A distance reset to
+zero retains the previously accepted far plane; subsequent light/camera edits
+cannot replace an earlier sample's pose. Shadow cameras also retain their
+accepted scale, including nonuniform transforms.
 
 Instanced shadow and color draws share the accepted count, matrix/color streams,
 geometry and culling bounds. Ordinary shadow-only uploads also join the renderer's
@@ -1428,7 +1436,7 @@ not replay that selection onto the application's newer public state.
 Shadow passes use the original caster material even when the source pass selects
 a color/depth override. A wireframe override retains both the derived color
 edges and the original shadow triangle indices. This bounded capture requires
-ordinary solid caster materials and default shadow hooks. Point/VSM shadows,
+ordinary solid caster materials and default shadow hooks. VSM shadows,
 frozen shadow histories, custom shadow cameras/materials/callbacks,
 alpha-tested/displaced/wireframe caster
 materials and clipping remain explicit refusals for required shadow capture.
@@ -1440,7 +1448,12 @@ SSAA and TAA transforms through the production facade, scene bridge, compiler an
 shadow owner. Recording-device regressions inspect both depth and color uniform
 bytes across queued camera/light changes, caster removal, off-camera geometry
 uploads, shadow replacement, override indices, changed bounds, reversed depth,
-animated poses and LOD selection. All 48 focused cases pass. The source/candidate
+animated poses and LOD selection. The point-light cases execute the unchanged
+pinned `WebGLShadowMap` traversal as an independent six-face command oracle and
+compare public camera state plus submitted distance/depth/color uniforms. They
+also cover Basic/PCF filtering, queued distance changes, cube-map replacement,
+reversed depth, instance upload histories and TAA accumulation. The shadow suite
+passes all 22 cases, and all 31 deformation cases also pass. The source/candidate
 browser suite `tests/e2e/webgpu_renderer/program_postprocessing_shadows.mjs`
 covers SSAA/TAA with instanced, skinned and morphing casters, including an isolated
 receiver-shadow comparison. Browser execution is unverified because the local

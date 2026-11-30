@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import * as T from '../../upstream/three.js/build/three.module.js';
+import {WebGLShadowMap} from '../../upstream/three.js/src/renderers/webgl/WebGLShadowMap.js';
 import {createWebGLRendererClass} from './three_renderer.mjs';
 import {createThreeProgramSupport} from './three_program.mjs';
 import {transformThreePostProcessing} from './postprocessing_contracts.mjs';
@@ -46,7 +47,8 @@ async function fixture(t, Light = T.DirectionalLight, type = T.PCFShadowMap) {
   const material = new T.MeshPhongMaterial({color: 0x80a0ff}), geometry = new T.PlaneGeometry();
   const mesh = new T.Mesh(geometry, material); mesh.castShadow = mesh.receiveShadow = true;
   const light = new Light(); light.castShadow = true; light.position.set(1, 2, 4); light.shadow.mapSize.set(16, 16);
-  const ambient = new T.AmbientLight(0xffffff, .2); scene.add(mesh, light, light.target, ambient);
+  const ambient = new T.AmbientLight(0xffffff, .2); scene.add(mesh, light, ambient);
+  if (light.target) scene.add(light.target);
   const read = new T.WebGLRenderTarget(32, 32, {type: T.HalfFloatType}), write = read.clone();
   const programs = createThreeProgramSupport({three: T, state: () => ({toneMapping: T.NoToneMapping, outputColorSpace: T.LinearSRGBColorSpace})});
   t.after(async () => { renderer.dispose(); await renderer._disposePromise; light.shadow.dispose(); geometry.dispose(); material.dispose();
@@ -68,7 +70,7 @@ function field(draw, reflection, name, member) {
 }
 const shadowDraws = device => device.snapshots.flat().filter(draw => draw.pipeline.fragment.targets.length === 0);
 const colorDraws = device => device.snapshots.flat().filter(draw => draw.pipeline.fragment.targets.length === 1 &&
-  /directionalShadowMatrix|spotLightMatrix/.test(draw.pipeline.vertex.module.code));
+  /directionalShadowMatrix|spotLightMatrix|pointShadowMatrix/.test(draw.pipeline.vertex.module.code));
 function instanceStream(draw, width = 16) {
   const slot = draw.pipeline.vertex.buffers.findIndex(layout => layout.stepMode === 'instance' && layout.arrayStride === width * 4);
   if (slot < 0) return null;
@@ -90,6 +92,124 @@ function instanceMesh(t, f, count = 3) {
   f.scene.remove(f.mesh); f.scene.add(mesh); f.mesh = mesh;
   t.after(() => mesh.dispose()); return mesh;
 }
+
+function pointCameraState(shadow) {
+  const camera = shadow.camera;
+  return {position: camera.position.toArray(), up: camera.up.toArray(), quaternion: camera.quaternion.toArray(),
+    view: camera.matrixWorldInverse.elements.slice(), projection: camera.projectionMatrix.elements.slice(),
+    matrix: shadow.matrix.elements.slice(), near: camera.near, far: camera.far,
+    planes: shadow.getFrustum().planes.map(plane => [...plane.normal.toArray(), plane.constant])};
+}
+function sourcePointFrame(f) {
+  // Execute the unchanged pinned source's six-face traversal. Only its renderer
+  // seam records draws; expected transforms are not reimplemented in this test.
+  const light = f.light.clone(), mesh = f.mesh.clone(), scene = new T.Scene(), draws = [];
+  mesh.material = mesh.material.clone(); scene.add(light, mesh); scene.updateMatrixWorld();
+  let face = 0;
+  const renderer = {
+    getRenderTarget: () => null, getActiveCubeFace: () => 0, getActiveMipmapLevel: () => 0,
+    setRenderTarget(target, value) { if (target) face = value; }, clear() {},
+    state: {setBlending() {}, setScissorTest() {}, viewport() {}, buffers: {
+      color: {setClear() {}}, depth: {getReversed: () => f.renderer.reversedDepthBuffer === true, setTest() {}}}},
+    properties: {get: () => ({})},
+    renderBufferDirect(camera, _scene, _geometry, _material, object) {
+      draws.push({face, modelView: object.modelViewMatrix.elements.map(Math.fround),
+        projection: camera.projectionMatrix.elements.map(Math.fround), near: Math.fround(camera.near), far: Math.fround(camera.far)});
+    },
+  };
+  const owner = new WebGLShadowMap(renderer, {update: object => object.geometry}, {maxTextureSize: 8192});
+  owner.enabled = true; owner.type = f.renderer.shadowMap.type; owner.render([light], scene, f.camera);
+  const state = pointCameraState(light.shadow); light.shadow.dispose(); mesh.material.dispose();
+  return {draws, state};
+}
+
+for (const type of [T.BasicShadowMap, T.PCFShadowMap])
+test(`pinned SSAA retains all six point-shadow faces and queued distance values (${type})`, async t => {
+  const f = await fixture(t, T.PointLight, type), pass = new SSAARenderPass(f.scene, f.camera);
+  t.after(() => pass.dispose()); pass.sampleLevel = 1; f.mesh.frustumCulled = false;
+  f.light.shadow.camera.scale.set(1.2, .8, 1.1);
+  const expected = [], render = f.renderer.render.bind(f.renderer);
+  f.renderer.render = (scene, camera) => {
+    const result = render(scene, camera);
+    if (scene === f.scene) {
+      const source = sourcePointFrame(f);
+      assert.deepEqual(pointCameraState(f.light.shadow), source.state, 'publish the source final cube-face camera before returning');
+      expected.push({...source, position: new T.Vector3().setFromMatrixPosition(f.light.matrixWorld).toArray().map(Math.fround),
+        matrix: f.light.shadow.matrix.elements.map(Math.fround), bias: Math.fround(f.light.shadow.bias),
+        color: f.light.color.toArray().map(value => Math.fround(value * f.light.intensity))});
+    }
+    return result;
+  };
+  f.light.distance = 12; pass.render(f.renderer, f.write, f.read);
+  f.light.position.set(-2, 1, 3); f.light.distance = 20; f.light.shadow.camera.near = .2;
+  f.light.shadow.camera.updateProjectionMatrix(); f.mesh.position.x = .3; f.camera.position.x = .4;
+  f.light.shadow.bias = .002; f.light.color.setRGB(.2, .4, .6);
+  pass.render(f.renderer, f.write, f.read);
+  f.light.distance = 0; pass.render(f.renderer, f.write, f.read);
+  assert.equal(expected.length, 6); assert.equal(f.light.shadow.camera.far, 20, 'zero distance keeps the previous source far plane');
+  f.light.position.set(99, 99, 99); f.light.distance = 99; f.light.shadow.camera.near = 99; f.light.shadow.camera.far = 999;
+  f.light.shadow.needsUpdate = true; f.mesh.position.x = 99; f.scene.clear(); f.renderer.shadowMap.enabled = false;
+  await drain(f.renderer);
+  const distance = new T.MeshDistanceMaterial(); t.after(() => distance.dispose());
+  const reflection = f.programs.compile(distance, f.mesh, {renderTarget: true}).program.reflection;
+  const shadows = shadowDraws(f.device), faces = expected.flatMap(value => value.draws);
+  assert.equal(shadows.length, 36);
+  assert.deepEqual(shadows.map(draw => uniform(draw, reflection, 'modelViewMatrix')), faces.map(value => value.modelView));
+  assert.deepEqual(shadows.map(draw => uniform(draw, reflection, 'projectionMatrix')), faces.map(value => value.projection));
+  assert.deepEqual(shadows.map(draw => uniform(draw, reflection, 'nearDistance', 1)[0]), faces.map(value => value.near));
+  assert.deepEqual(shadows.map(draw => uniform(draw, reflection, 'farDistance', 1)[0]), faces.map(value => value.far));
+  assert.deepEqual(shadows.map(draw => uniform(draw, reflection, 'referencePosition', 3)), expected.flatMap(value => Array(6).fill(value.position)));
+  const depthPasses = f.device.passes.map(value => value.desc).filter(value => value.colorAttachments.length === 0);
+  assert.deepEqual(depthPasses.map(value => value.depthStencilAttachment.view.baseArrayLayer), faces.map(value => value.face));
+  assert.ok(depthPasses.every(value => value.depthStencilAttachment.view.texture.depthOrArrayLayers === 6 &&
+    value.depthStencilAttachment.depthLoadOp === 'clear'));
+  f.programs.setLights([f.light, f.ambient]);
+  const colorReflection = f.programs.compile(f.mesh.material, f.mesh, {shadows: true}).program.reflection;
+  const colors = colorDraws(f.device); assert.equal(colors.length, 6);
+  assert.deepEqual(colors.map(draw => uniform(draw, colorReflection, 'pointShadowMatrix')), expected.map(value => value.matrix));
+  assert.deepEqual(colors.map(draw => field(draw, colorReflection, 'pointLights', 'color')), expected.map(value => value.color));
+  assert.deepEqual(colors.map(draw => field(draw, colorReflection, 'pointLightShadows', 'shadowBias')[0]), expected.map(value => value.bias));
+  assert.equal(f.light.shadow.camera.near, 99); assert.equal(f.light.shadow.camera.far, 999); assert.equal(f.light.shadow.needsUpdate, true);
+  assert.equal(f.renderer._materialCaptureValues, 0); assert.equal(f.renderer._passInstances.pendingBytes, 0);
+});
+
+test('queued point-shadow replacements retain square cube maps and reversed-depth cameras', async t => {
+  const f = await fixture(t, T.PointLight), first = f.light.shadow;
+  f.mesh.frustumCulled = false; f.renderer.reversedDepthBuffer = true;
+  renderThreePassScene(f.renderer, f.scene, f.camera);
+  const firstState = pointCameraState(first); assert.deepEqual(firstState, sourcePointFrame(f).state);
+  f.light.shadow = new T.PointLight().shadow; const second = f.light.shadow;
+  second.mapSize.set(32, 8); f.light.position.x = -3; f.light.distance = 15;
+  renderThreePassScene(f.renderer, f.scene, f.camera);
+  const secondState = pointCameraState(second); assert.deepEqual(secondState, sourcePointFrame(f).state);
+  t.after(() => first.dispose()); f.renderer.reversedDepthBuffer = false; f.light.position.x = 99;
+  await drain(f.renderer);
+  assert.ok(first.map); assert.ok(second.map); assert.notEqual(first.map, second.map);
+  assert.deepEqual([first.map.width, first.map.height, second.map.width, second.map.height], [16, 16, 32, 32]);
+  const passes = f.device.passes.map(value => value.desc).filter(value => value.colorAttachments.length === 0);
+  assert.equal(passes.length, 12);
+  assert.deepEqual(passes.map(value => value.depthStencilAttachment.view.texture.width), [...Array(6).fill(16), ...Array(6).fill(32)]);
+  assert.ok(passes.every(value => value.depthStencilAttachment.depthClearValue === 0));
+  assert.ok(shadowDraws(f.device).every(draw => draw.pipeline.depthStencil.depthCompare === 'greater-equal'));
+  assert.deepEqual(pointCameraState(first), firstState); assert.deepEqual(pointCameraState(second), secondState);
+});
+
+test('captured point shadows share accepted instance uploads across every cube face', async t => {
+  const f = await fixture(t, T.PointLight), mesh = instanceMesh(t, f, 2), first = [...mesh.instanceMatrix.array];
+  renderThreePassScene(f.renderer, f.scene, f.camera);
+  mesh.instanceMatrix.array[12] = 90;
+  mesh.instanceMatrix.array[28] = .75; mesh.instanceMatrix.addUpdateRange(28, 1); mesh.instanceMatrix.needsUpdate = true; mesh.count = 1;
+  renderThreePassScene(f.renderer, f.scene, f.camera);
+  const second = first.slice(); second[28] = .75;
+  mesh.instanceMatrix.array.fill(99); mesh.count = 0; mesh.castShadow = false;
+  await drain(f.renderer);
+  const shadows = shadowDraws(f.device), colors = colorDraws(f.device);
+  assert.deepEqual(shadows.map(draw => draw.args[1]), [...Array(6).fill(2), ...Array(6).fill(1)]);
+  assert.deepEqual(shadows.map(draw => instanceStream(draw)), [...Array(6).fill(first), ...Array(6).fill(second)]);
+  assert.deepEqual(colors.map(draw => instanceStream(draw)), [first, second]);
+  assert.equal(mesh.count, 0); assert.ok(mesh.instanceMatrix.array.every(value => value === 99));
+  assert.equal(f.renderer._materialCaptureValues, 0); assert.equal(f.renderer._passInstances.pendingBytes, 0);
+});
 
 for (const [Light, type] of [[T.DirectionalLight, T.BasicShadowMap], [T.SpotLight, T.PCFShadowMap]])
 test(`pinned SSAA keeps CPU instance streams and counts aligned with ${Light.name} shadows`, async t => {
@@ -279,15 +399,17 @@ test('captured shadows retain off-camera caster geometry and original material t
   assert.equal(f.renderer._materialCaptureValues, 0);
 });
 
-test('pinned TAA composes its hold and accumulation draws with updating captured shadows', async t => {
-  const f = await fixture(t), pass = new TAARenderPass(f.scene, f.camera); pass.sampleLevel = 1;
+for (const Light of [T.DirectionalLight, T.PointLight])
+test(`pinned TAA composes its hold and accumulation draws with updating ${Light.name} shadows`, async t => {
+  const f = await fixture(t, Light), pass = new TAARenderPass(f.scene, f.camera); pass.sampleLevel = 1;
+  if (Light === T.PointLight) f.mesh.frustumCulled = false;
   t.after(() => pass.dispose());
   pass.render(f.renderer, f.write, f.read, .016); pass.accumulate = true;
   f.light.position.x = -1; pass.render(f.renderer, f.write, f.read, .016);
   assert.equal(pass.accumulateIndex, 2);
   f.light.castShadow = false; f.mesh.castShadow = false;
   await drain(f.renderer);
-  assert.equal(shadowDraws(f.device).length, 6);
+  assert.equal(shadowDraws(f.device).length, Light === T.PointLight ? 36 : 6);
   assert.equal(f.renderer._materialCaptureValues, 0);
 });
 
