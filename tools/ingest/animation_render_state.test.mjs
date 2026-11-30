@@ -95,3 +95,96 @@ test('invalid volume slices and multisampled volume attachments reject before GP
   const d=geometryDevice(),r=await createGpuAnimationRenderer(d);r.render(frame([]));
   assert.equal(Object.hasOwn(d.passes[0].desc.colorAttachments[0],'depthSlice'),false);await r.whenIdle();r.dispose();
 });
+
+async function maskedClearFixture(t, options = {}) {
+  const device = geometryDevice(), encoder = device.createCommandEncoder;
+  device.createRenderPipeline = descriptor => {
+    const pipeline = {...descriptor, getBindGroupLayout: () => ({})};
+    device.pipelines.push(pipeline); return pipeline;
+  };
+  device.createCommandEncoder = () => {
+    const native = encoder();
+    return {...native, beginRenderPass(descriptor) {
+      const pass = native.beginRenderPass(descriptor), record = device.passes.at(-1);
+      return {...pass, setViewport(...value) { record.viewport = value; }, setScissorRect(...value) { record.scissor = value; }};
+    }};
+  };
+  const renderer = await createGpuAnimationRenderer(device, {depthFormat: 'depth24plus-stencil8', ...options});
+  t.after(() => renderer.dispose());
+  return {device, renderer, render: values => renderer.render({...frame([]), ...values})};
+}
+
+for (const sampleCount of [1, 4]) test(`partial stencil clears preserve other aspects and ignore the draw viewport (${sampleCount} samples)`, async t => {
+  const f = await maskedClearFixture(t, {sampleCount}), viewport = [3, 4, 5, 6, 0, 1];
+  const pipelines = [];
+  for (const [mask, reference] of [[0x0f, 0xb6], [0xf0, 0x23], [0x0f, 0x48]]) {
+    f.render({clearStencilMask: mask, clearStencil: reference, viewport});
+    const [clear, main] = f.device.passes.slice(-2), draw = clear.draws[0];
+    assert.equal(clear.viewport, undefined); assert.equal(clear.scissor, undefined, 'the prepass covers the attachment');
+    assert.deepEqual(main.viewport, viewport);
+    assert.equal(clear.desc.colorAttachments[0].loadOp, 'load');
+    assert.equal(clear.desc.depthStencilAttachment.depthLoadOp, 'load');
+    assert.equal(clear.desc.depthStencilAttachment.stencilLoadOp, 'load');
+    assert.equal(main.desc.colorAttachments[0].loadOp, 'clear');
+    assert.equal(main.desc.depthStencilAttachment.depthLoadOp, 'clear');
+    assert.equal(main.desc.depthStencilAttachment.stencilLoadOp, 'load');
+    assert.equal(draw.pipeline.fragment.targets[0].writeMask, 0);
+    assert.equal(draw.pipeline.depthStencil.depthWriteEnabled, false);
+    assert.equal(draw.pipeline.depthStencil.depthCompare, 'always');
+    assert.equal(draw.pipeline.depthStencil.stencilWriteMask, mask);
+    assert.equal(draw.pipeline.depthStencil.stencilFront.compare, 'always');
+    assert.equal(draw.pipeline.depthStencil.stencilFront.passOp, 'replace');
+    assert.deepEqual(draw.pipeline.depthStencil.stencilBack, draw.pipeline.depthStencil.stencilFront);
+    assert.equal(draw.pipeline.multisample.count, sampleCount);
+    assert.equal(draw.stencilReference, reference); pipelines.push(draw.pipeline);
+  }
+  assert.notEqual(pipelines[0], pipelines[1]); assert.equal(pipelines[0], pipelines[2], 'only mask changes require another fixed pipeline');
+  const uniforms = f.device.buffers.filter(buffer => buffer.label.endsWith('/scissor-clear'));
+  assert.equal(uniforms.length, 1, 'mask variants share one ordered uniform allocation');
+  await f.renderer.whenIdle(); f.renderer.dispose(); assert.equal(uniforms[0].destroyed, true);
+});
+
+test('scissored partial stencil clears share color/depth clear coverage and retain empty rectangles', async t => {
+  const f = await maskedClearFixture(t), scissor = [4, 5, 6, 7];
+  f.render({clearStencilMask: 0xa5, clearStencil: 0x69, scissor, clearDepth: 0.25});
+  const [clear, main] = f.device.passes, draw = clear.draws[0];
+  assert.deepEqual(clear.scissor, scissor); assert.deepEqual(clear.viewport, [...scissor, 0, 1]);
+  assert.equal(draw.pipeline.fragment.targets[0].writeMask, 15); assert.equal(draw.pipeline.depthStencil.depthWriteEnabled, true);
+  assert.equal(draw.pipeline.depthStencil.stencilWriteMask, 0xa5); assert.equal(draw.stencilReference, 0x69);
+  assert.equal(main.desc.colorAttachments[0].loadOp, 'load'); assert.equal(main.desc.depthStencilAttachment.depthLoadOp, 'load');
+  assert.equal(main.desc.depthStencilAttachment.stencilLoadOp, 'load');
+  f.render({clearStencilMask: 0xa5, scissor: [4, 5, 0, 7]});
+  assert.equal(f.device.passes.at(-2).draws.length, 0, 'empty scissors do not clear any samples');
+  assert.equal(f.device.passes.at(-1).desc.depthStencilAttachment.stencilLoadOp, 'load');
+  await f.renderer.whenIdle();
+});
+
+test('native whole-attachment clear policy keeps partial masks independent of later scissors', async t => {
+  const f = await maskedClearFixture(t), scissor = [4, 5, 6, 7];
+  f.render({clearStencilMask: 0x5a, clearStencil: 0x61, clearAttachmentsBeforeScissor: true, scissor});
+  const [clear, main] = f.device.passes;
+  assert.equal(clear.scissor, undefined); assert.equal(clear.viewport, undefined);
+  assert.deepEqual(main.scissor, scissor);
+  assert.equal(main.desc.colorAttachments[0].loadOp, 'clear'); assert.equal(main.desc.depthStencilAttachment.depthLoadOp, 'clear');
+  assert.equal(main.desc.depthStencilAttachment.stencilLoadOp, 'load'); await f.renderer.whenIdle();
+});
+
+test('zero stencil write masks keep every stored bit without introducing an empty clear draw', async t => {
+  const f = await maskedClearFixture(t);
+  for (const scissor of [null, [2, 3, 4, 5]]) {
+    const count = f.device.passes.length;
+    f.render({loadOp: 'load', depthLoadOp: 'load', stencilLoadOp: 'clear', clearStencilMask: 0, scissor});
+    assert.equal(f.device.passes.length, count + 1); assert.equal(f.device.passes.at(-1).draws.length, 0);
+    assert.equal(f.device.passes.at(-1).desc.depthStencilAttachment.stencilLoadOp, 'load');
+  }
+  assert.equal(f.device.buffers.some(buffer => buffer.label.endsWith('/scissor-clear')), false); await f.renderer.whenIdle();
+});
+
+test('invalid stencil clear masks and attachment mismatches fail before GPU effects', async t => {
+  const f = await maskedClearFixture(t), before = [f.device.buffers.length, f.device.writes.length, f.device.passes.length];
+  for (const clearStencilMask of [-1, 256, 0.5, NaN, Infinity]) assert.throws(() => f.render({clearStencilMask}));
+  assert.deepEqual([f.device.buffers.length, f.device.writes.length, f.device.passes.length], before);
+  const plain = await maskedClearFixture(t, {depthFormat: 'depth24plus'});
+  assert.throws(() => plain.render({clearStencilMask: 0x0f}), {code: 'ANIMATION_RENDER_ATTACHMENT'});
+  assert.equal(plain.device.passes.length, 0);
+});

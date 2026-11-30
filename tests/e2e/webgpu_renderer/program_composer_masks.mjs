@@ -124,6 +124,29 @@ async function capture(mode) {
         follower.renderOrder = 1; intoBoth(inherited);
         await snapshot('locked-material-stencil-inheritance'); unmask.render(renderer);
 
+        // MaskPass locks the preceding material's stencil write mask without
+        // resetting it. Its clear/draw must retain high bits instead of using
+        // an unconditional attachment clear. Probe those bits through the
+        // unchanged material stencil comparison on the next source draw.
+        const stencilSeed = new T.Scene(), armPartialMask = new T.Scene(), inspectPartialMask = new T.Scene();
+        plane(stencilSeed, 2, 2, new T.MeshBasicMaterial({color: new T.Color(.1, .2, .3), depthTest: false, depthWrite: false,
+          stencilWrite: true, stencilRef: 0xa4, stencilWriteMask: 0xff, stencilZPass: T.ReplaceStencilOp}));
+        plane(armPartialMask, 2, 2, new T.MeshBasicMaterial({colorWrite: false, depthTest: false, depthWrite: false,
+          stencilWrite: true, stencilWriteMask: 0x0f, stencilZPass: T.KeepStencilOp}));
+        plane(inspectPartialMask, 2, 2, new T.MeshBasicMaterial({color: new T.Color(.8, .3, .6), depthTest: false, depthWrite: false,
+          stencilWrite: true, stencilFunc: T.EqualStencilFunc, stencilRef: 0xa1, stencilZPass: T.KeepStencilOp}));
+        for (const scissored of [false, true]) {
+          intoBoth(stencilSeed); intoBoth(armPartialMask);
+          for (const target of [composer.readBuffer, composer.writeBuffer]) {
+            target.scissor.set(8, 12, 24, 24); target.scissorTest = scissored;
+          }
+          mask.render(renderer, composer.writeBuffer, composer.readBuffer);
+          intoBoth(inspectPartialMask);
+          await snapshot(`inherited-partial-stencil-${scissored ? 'scissor' : 'full'}`);
+          unmask.render(renderer);
+          for (const target of [composer.readBuffer, composer.writeBuffer]) target.scissorTest = false;
+        }
+
         const effect = fragmentShader => new ShaderPass({uniforms: {tDiffuse: {value: null}, amount: {value: .8}}, vertexShader,
           fragmentShader: 'uniform sampler2D tDiffuse;uniform float amount;varying vec2 vUv;void main(){vec4 c=texture2D(tDiffuse,vUv);' + fragmentShader + '}'});
         const first = effect('gl_FragColor=vec4(mix(c.rgb,vec3(1.0-c.r,c.b,c.g),amount),c.a);');
@@ -168,6 +191,11 @@ try {
     assert.notDeepEqual(pixel(byName('normal-two-masked-swaps'), buffer, 16, 24), pixel(seed, buffer, 16, 24), 'both masked effects are visible');
     assert.notDeepEqual(pixel(byName('clear-mask-full-frame-effect'), 0, 5, 5), pixel(seed, 0, 5, 5), 'ClearMaskPass permits the full-frame effect');
     assert.deepEqual(pixel(byName('locked-material-stencil-inheritance'), buffer, 5, 5), [204, 115, 26, 255], 'ordinary material inherits the earlier unlocked function setter');
+    for (const name of ['inherited-partial-stencil-full', 'inherited-partial-stencil-scissor'])
+      assert.notDeepEqual(pixel(byName(name), buffer, 16, 24), pixel(byName(name), buffer, 50, 24),
+        `${name}: the source preserves high stencil bits while drawing the masked low-bit selection`);
+    assert.notDeepEqual(pixel(byName('inherited-partial-stencil-full'), buffer, 5, 24),
+      pixel(byName('inherited-partial-stencil-scissor'), buffer, 5, 24), 'a partial clear respects the target scissor');
   }
   for (const [a, b] of [['normal-two-masked-swaps', 'inverse-two-masked-swaps'], ['normal-two-masked-swaps', 'mask-disabled'],
     ['resized-normal', 'queued-0-normal'], ['queued-0-normal', 'queued-1-inverse'], ['queued-0-normal', 'queued-2-normal']])

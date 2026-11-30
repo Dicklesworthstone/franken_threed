@@ -1368,9 +1368,19 @@ stencil inheritance, ClearMaskPass, resize and queued controls. Nineteen of 24
 images match byte-for-byte; the other five differ by at most one channel unit,
 with zero outliers under the existing WebGL tolerance and zero GPU/browser
 errors on Chromium 151.0.7922.34 / SwiftShader. Full H6 application and hardware
-performance closure are separate gates. Locked partial stencil clears and
-locked masks combined with shadow/transmission prepasses are explicit runtime
-boundaries.
+performance closure are separate gates. Locked masks combined with
+shadow/transmission prepasses remain an explicit runtime boundary.
+
+Locked partial stencil clears now use the existing native clear-draw path with
+an immutable eight-bit write mask. Unselected stencil bits survive; color/depth
+locks, target scissors, multisampling and accepted queue order remain intact.
+Whole-target clears cover the attachment independently of the next draw's
+viewport. Mask variants reuse pipelines, and clear uniforms participate in the
+renderer memory budget and disposal. The 17 recording-device tests in
+`animation_render_state.test.mjs` passed, including six partial-clear cases.
+The expanded state, renderer-facade and two source/candidate browser checkpoints
+were added but could not run after the execution environment disconnected;
+the pixel results above predate these new partial-clear checkpoints.
 
 ## Bloom, depth of field, temporal accumulation and supersampling
 

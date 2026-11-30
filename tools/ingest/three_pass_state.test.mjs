@@ -314,12 +314,35 @@ test('requested clears reset unlocked state even without attachments, and false 
   assert.equal(retainedFinal.depthMask, false); assert.equal(retainedFinal.stencilWriteMask, 0);
 });
 
-test('a partial locked stencil clear never silently overwrites unmasked bits', () => {
+test('a partial locked stencil clear carries its captured mask without changing material state', () => {
+  const {state, capture} = fixture();
+  state.buffers.color.setMask(false); state.buffers.color.setLocked(true);
+  state.buffers.depth.setMask(false); state.buffers.depth.setLocked(true);
+  state.buffers.stencil.setMask(0x10f); state.buffers.stencil.setLocked(true);
+  state.buffers.stencil.setTest(false); state.buffers.stencil.setClear(0x1b6);
+  const token = capture(), clear = applyThreePassClear(token, frame);
+  assert.equal(clear.clearStencilMask, 0x0f); assert.equal(clear.clearStencil, 0xb6);
+  assert.equal(clear.stencilLoadOp, 'clear'); assert.equal(clear.loadOp, 'load'); assert.equal(clear.depthLoadOp, 'load');
+  assert.equal(beginThreePassState(token).stencilWriteMask, 0x10f);
+  assert.equal(beginThreePassState(token).stencilTest, false, 'a clear does not enable source stencil testing');
+  finishThreePassState(token, {render: false});
+  state.buffers.stencil.setLocked(false); state.buffers.stencil.setMask(0xf0); state.buffers.stencil.setLocked(true);
+  state.buffers.stencil.setClear(2);
+  const second = capture();
+  assert.equal(applyThreePassClear(second, frame).clearStencilMask, 0xf0);
+  assert.equal(clear.clearStencilMask, 0x0f, 'a later mask cannot mutate a previously accepted clear');
+  assert.equal(clear.clearStencil, 0xb6); finishThreePassState(second, {render: false});
+});
+
+test('unlocking after a partial clear restores the source full-mask clear boundary', () => {
   const {state, capture} = fixture();
   state.buffers.stencil.setMask(0x0f); state.buffers.stencil.setLocked(true);
-  const token = capture();
-  assert.throws(() => applyThreePassClear(token, frame), {code: 'THREE_PASS_STATE_UNSUPPORTED'});
-  finishThreePassState(token, {render: false});
+  const first = capture(); assert.equal(applyThreePassClear(first, frame).clearStencilMask, 0x0f);
+  finishThreePassState(first, {render: false});
+  state.buffers.stencil.setLocked(false);
+  const next = capture(), full = applyThreePassClear(next, frame);
+  assert.equal(full.stencilLoadOp, 'clear'); assert.equal(full.clearStencilMask, undefined);
+  assert.equal(beginThreePassState(next).stencilWriteMask, 0xffffffff); finishThreePassState(next, {render: false});
 });
 
 test('renderer instances keep separate explicit writes and ordered material histories', () => {

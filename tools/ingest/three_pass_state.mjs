@@ -230,7 +230,10 @@ export function applyThreePassClear(token, frame, {depth = frame.depthLoadOp ===
   if (frame.stencilLoadOp === 'clear') {
     const mask = state.stencilWriteMask & 0xff;
     if (mask === 0) result.stencilLoadOp = 'load';
-    else if (mask !== 0xff) fail('UNSUPPORTED', 'A locked partial stencil clear requires a masked clear draw');
+    // A source clear ignores stencil comparisons, but preserves the locked
+    // write mask. Load-op clears cannot express that: the GPU owner emits a
+    // separate replace draw without touching the unselected stencil bits.
+    else if (mask !== 0xff) result.clearStencilMask = mask;
     result.clearStencil = state.stencilClear & 0xff;
   }
   return result;

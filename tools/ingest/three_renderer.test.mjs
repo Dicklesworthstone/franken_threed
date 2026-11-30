@@ -10,6 +10,7 @@ import {pathToFileURL} from 'node:url';
 import {createWebGPURendererClass, createWebGLRendererClass, F3DRendererError} from './three_renderer.mjs';
 import {withThreeCompute} from './three_compute.mjs';
 import {withStorageTextureCopies} from './three_storage_texture_copy.mjs';
+import {getThreePassState} from './three_pass_state.mjs';
 import {geometryDevice} from './fixtures/gpu_geometry_device.mjs';
 const root = process.env.F3D_THREE_ROOT ?? path.resolve('upstream/three.js');
 const T = await import(pathToFileURL(path.join(root, 'build/three.webgpu.js')));
@@ -1243,6 +1244,43 @@ test('scissored stencil clears use a bounded native clear draw and retain other 
     assert.equal(main.desc.depthStencilAttachment.stencilLoadOp, 'load');
   } finally { renderer.dispose(); }
 });
+
+for (const antialias of [false, true]) for (const offscreen of [false, true])
+  test(`WebGL locked partial stencil clears retain queued masks and buffer locks (${antialias ? 4 : 1} samples, ${offscreen ? 'target' : 'canvas'})`, async () => {
+    const TC = await import(pathToFileURL(path.join(root, 'build/three.module.js')));
+    const device = recordingDevice(), c = canvasFixture(), Renderer = createWebGLRendererClass(TC);
+    const renderer = new Renderer({canvas: c.canvas, device, stencil: true, antialias});
+    const target = offscreen ? new TC.WebGLRenderTarget(32, 16, {stencilBuffer: true, samples: antialias ? 4 : 0}) : null;
+    try {
+      await renderer.init(); renderer.setRenderTarget(target);
+      const {color, depth, stencil} = getThreePassState(renderer).buffers;
+      color.setMask(false); color.setLocked(true); depth.setMask(false); depth.setLocked(true);
+      for (const [mask, value] of [[0x0f, 0x1b6], [0xf0, 0x23], [0x0f, 0x48]]) {
+        stencil.setLocked(false); stencil.setMask(mask); stencil.setLocked(true);
+        renderer.setClearStencil(value); renderer.clear();
+      }
+      renderer.setClearStencil(0);
+      stencil.setLocked(false); stencil.setMask(0xffffffff);
+      await flush(renderer);
+      const clears = device.passes.filter(pass => pass.desc.label?.endsWith('/scissor-clear'));
+      assert.equal(clears.length, 3);
+      assert.deepEqual(clears.map(pass => pass.draws[0].pipeline.depthStencil.stencilWriteMask), [0x0f, 0xf0, 0x0f]);
+      assert.deepEqual(clears.map(pass => pass.draws[0].stencilReference), [0xb6, 0x23, 0x48]);
+      assert.equal(clears[0].draws[0].pipeline, clears[2].draws[0].pipeline);
+      for (const pass of clears) {
+        assert.equal(pass.draws[0].pipeline.multisample.count, antialias ? 4 : 1);
+        assert.equal(pass.draws[0].pipeline.fragment.targets[0].writeMask, 0);
+        assert.equal(pass.draws[0].pipeline.depthStencil.depthWriteEnabled, false);
+        assert.equal(pass.desc.colorAttachments[0].loadOp, 'load');
+        assert.equal(pass.desc.depthStencilAttachment.depthLoadOp, 'load');
+        assert.equal(pass.desc.depthStencilAttachment.stencilLoadOp, 'load');
+      }
+      renderer.clearStencil(); await flush(renderer);
+      assert.equal(device.passes.at(-1).desc.depthStencilAttachment.stencilLoadOp, 'clear', 'unlocking restores an ordinary full clear');
+      assert.equal(device.passes.filter(pass => pass.desc.label?.endsWith('/scissor-clear')).length, 3);
+      await renderer.waitForGPU();
+    } finally { target?.dispose(); renderer.dispose(); }
+  });
 
 test('stencil clear values preserve public state and ignore dormant attachment controls', async () => {
   const {renderer, device} = await create({stencil: true}); await renderer.init();

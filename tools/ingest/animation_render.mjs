@@ -30,6 +30,8 @@
  * (default) or 'discard'; multisample color resolves still run when discarded.
  * clearAttachmentsBeforeScissor:true uses full-attachment load-op clears.
  * The default uses GL-style scissored clears when a rectangle is supplied.
+ * clearStencilMask preserves unselected bits of an eight-bit stencil clear;
+ * partial masks use a replace draw, independently of the draw viewport.
  * With format:null the same draw/index/alpha-mask path writes only depth. A
  * depth attachment is required, color/resolve attachments are forbidden, and
  * materials must be unlit OPAQUE or MASK (no guessed BLEND shadow policy).
@@ -1440,6 +1442,7 @@ export async function createGpuAnimationRenderer(
     pipelines.clear(); variants.clear(); shaderSources.clear();
     sharedBuffers?.clear();
     sharedGroups?.clear();
+    clearPipelines?.clear(); clearUniform = null;
   }
   let rejectLost;
   const lost = new Promise((_, reject) => { rejectLost = reject; });
@@ -1461,12 +1464,16 @@ export async function createGpuAnimationRenderer(
   // Native Three node builders provide WGSL and bind-group layouts directly.
   // Keep their group order/uniform arenas separate from ESSL-reflected programs.
   let nodePrograms = null;
-  /** A scissor-limited clear: one full-target triangle (the scissor rect clips
-   * it) writing the clear color, depth (frag_depth) and stencil (replace). */
+  /** One full-target triangle clears selected aspects; an optional rectangle
+   * limits its coverage and a stencil mask preserves unselected bits. */
   let clearPipelines = null, clearUniform = null;
-  function scissorClear(pass, rectangle, {colors, depth, stencil}) {
+  function scissorClear(pass, rectangle, {colors, depth, stencil, stencilMask = 0xff}) {
     clearPipelines ??= new Map();
-    const key = `${colors !== null}|${depth !== null}|${stencil !== null}`, slots = Math.max(1, colorFormats.length);
+    const mask = stencil !== null ? stencilMask : 0;
+    const key = `${colors !== null}|${depth !== null}|${mask}`, slots = Math.max(1, colorFormats.length);
+    const clearBytes = (slots + 1) * 16;
+    if (!clearUniform && allocatedBytes + clearBytes > maxBytes)
+      fail("ANIMATION_RENDER_LIMIT", "Clear uniforms exceed byte budget");
     let entry = clearPipelines.get(key);
     if (!entry) {
       const module = device.createShaderModule({label: `${label}/scissor-clear`, code: `
@@ -1485,9 +1492,9 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
         fragment: {module, entryPoint: "fs", targets: colorFormats.map(format => ({format, writeMask: colors !== null ? 0xf : 0}))},
         ...(depthFormat ? {depthStencil: {format: depthFormat, depthWriteEnabled: depth !== null, depthCompare: "always",
           ...(stencilAttachment ? {stencilFront: {compare: "always", passOp: stencil !== null ? "replace" : "keep"},
-            stencilBack: {compare: "always", passOp: stencil !== null ? "replace" : "keep"}, stencilWriteMask: stencil !== null ? 0xff : 0} : {})}} : {}),
+            stencilBack: {compare: "always", passOp: stencil !== null ? "replace" : "keep"}, stencilWriteMask: mask} : {})}} : {}),
         multisample: {count: sampleCount}});
-      clearUniform ??= device.createBuffer({label: `${label}/scissor-clear`, size: (slots + 1) * 16, usage: 64 | 8});
+      clearUniform ??= remember(device.createBuffer({label: `${label}/scissor-clear`, size: clearBytes, usage: 64 | 8}), clearBytes);
       entry = {pipeline, group: device.createBindGroup({layout: pipeline.getBindGroupLayout(0), entries: [{binding: 0, resource: {buffer: clearUniform}}]})};
       clearPipelines.set(key, entry);
     }
@@ -1495,18 +1502,20 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
     // Keep integer clear words exact, including values beyond f32 precision.
     // WebGPU converts finite integer clear components with EnforceRange:
     // truncation toward zero, followed by a signed/unsigned range check.
-    const clearBytes = new ArrayBuffer((slots + 1) * 16);
+    const clearValues = new ArrayBuffer(clearBytes);
     if (colors) for (let index = 0; index < colors.length; index++) {
       const Type = colorTargets[index].componentType === 'u32' ? Uint32Array
         : colorTargets[index].componentType === 'i32' ? Int32Array : Float32Array;
-      new Type(clearBytes, index * 16, 4).set(colors[index]);
+      new Type(clearValues, index * 16, 4).set(colors[index]);
     }
-    new Float32Array(clearBytes, slots * 16, 4)[0] = depth ?? 1;
-    device.queue.writeBuffer(clearUniform, 0, new Uint8Array(clearBytes));
-    const [x, y, w, h] = rectangle;
-    if (w === 0 || h === 0) return;
-    // The scissor rectangle as viewport: the triangle covers exactly that area.
-    pass.setViewport(x, y, w, h, 0, 1);
+    new Float32Array(clearValues, slots * 16, 4)[0] = depth ?? 1;
+    device.queue.writeBuffer(clearUniform, 0, new Uint8Array(clearValues));
+    if (rectangle) {
+      const [x, y, w, h] = rectangle;
+      if (w === 0 || h === 0) return;
+      // The scissor rectangle as viewport: the triangle covers exactly that area.
+      pass.setViewport(x, y, w, h, 0, 1);
+    }
     pass.setPipeline(entry.pipeline);
     pass.setBindGroup(0, entry.group);
     if (stencil !== null) pass.setStencilReference(stencil);
@@ -2608,7 +2617,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
           "clearColor",
           "clearColors",
           "clearDepth",
-          "stencilLoadOp", "stencilStoreOp", "clearStencil",
+          "stencilLoadOp", "stencilStoreOp", "clearStencil", "clearStencilMask",
           "clearAttachmentsBeforeScissor",
           "viewport",
           "scissor",
@@ -2643,6 +2652,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
         stencilLoadOp = depthLoadOp,
         stencilStoreOp = "store",
         clearStencil = 0,
+        clearStencilMask = 0xff,
         clearAttachmentsBeforeScissor = false,
         viewport = null,
         scissor = null,
@@ -2679,12 +2689,13 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
         fail("ANIMATION_RENDER_ATTACHMENT", "Invalid store operation");
       if (typeof clearAttachmentsBeforeScissor !== "boolean")
         fail("ANIMATION_RENDER_ATTACHMENT", "clearAttachmentsBeforeScissor must be boolean");
-      if (!stencilAttachment && (frame.stencilLoadOp !== undefined || frame.stencilStoreOp !== undefined || frame.clearStencil !== undefined))
+      if (!stencilAttachment && (frame.stencilLoadOp !== undefined || frame.stencilStoreOp !== undefined || frame.clearStencil !== undefined || frame.clearStencilMask !== undefined))
         fail("ANIMATION_RENDER_ATTACHMENT", "Stencil controls require a depth-stencil attachment");
       if (stencilAttachment) {
         if (!["clear", "load"].includes(stencilLoadOp)) fail("ANIMATION_RENDER_ATTACHMENT", "Invalid stencil load operation");
         if (!["store", "discard"].includes(stencilStoreOp)) fail("ANIMATION_RENDER_ATTACHMENT", "Invalid stencil store operation");
         integer(clearStencil, 0, 255, "clear stencil");
+        integer(clearStencilMask, 0, 255, "clear stencil mask");
       }
       if (!colorTarget.integer) color(clearColor, format?.endsWith('float') === true);
       for (const [index, value] of clearColors.entries()) {
@@ -3047,9 +3058,11 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
         const encoder = device.createCommandEncoder({ label });
         // GL clears honor the scissor test; native WebGPU load-op clears cover
         // the whole attachment, even when later draws use a scissor rectangle.
+        const stencilClear = stencilAttachment && stencilLoadOp === "clear" && clearStencilMask !== 0;
+        const maskedStencilClear = stencilAttachment && stencilLoadOp === "clear" && clearStencilMask !== 0xff;
         const scissoredClear = !clearAttachmentsBeforeScissor && scissor !== null &&
-          ((format !== null && loadOp === "clear") || (depthFormat && depthLoadOp === "clear") || (stencilAttachment && stencilLoadOp === "clear"));
-        if (scissoredClear) {
+          ((format !== null && loadOp === "clear") || (depthFormat && depthLoadOp === "clear") || stencilClear);
+        if (scissoredClear || maskedStencilClear && stencilClear) {
           // Its own pass, ahead of the frame's, so no pass state leaks into draws.
           const clearDescriptor = {label: `${label}/scissor-clear`,
             timestampWrites: frame.timestamp?.writes(),
@@ -3058,9 +3071,13 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
               ...(stencilAttachment ? {stencilLoadOp: "load", stencilStoreOp: "store"} : {})}} : {})};
           const clearPass = frame.operations ? frame.operations.backend.beginRender(frame.operations.context, encoder, clearDescriptor)
             : encoder.beginRenderPass(clearDescriptor);
-          clearPass.setScissorRect(...scissor);
-          scissorClear(clearPass, scissor, {colors: format !== null && loadOp === "clear" ? clearColors : null,
-            depth: depthFormat && depthLoadOp === "clear" ? clearDepth : null, stencil: stencilAttachment && stencilLoadOp === "clear" ? clearStencil : null});
+          if (scissoredClear) clearPass.setScissorRect(...scissor);
+          // A full-target partial stencil clear leaves color/depth load ops in
+          // the main pass. The default clear viewport covers the attachment,
+          // even when the following source draw selects a smaller viewport.
+          scissorClear(clearPass, scissoredClear ? scissor : null, {colors: scissoredClear && format !== null && loadOp === "clear" ? clearColors : null,
+            depth: scissoredClear && depthFormat && depthLoadOp === "clear" ? clearDepth : null,
+            stencil: stencilClear ? clearStencil : null, stencilMask: clearStencilMask});
           if (frame.operations) frame.operations.backend.finishRender(frame.operations.context, clearPass);
           else clearPass.end();
         }
@@ -3082,7 +3099,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
                   depthLoadOp: scissoredClear ? "load" : depthLoadOp,
                   depthStoreOp,
                   depthClearValue: clearDepth,
-                  ...(stencilAttachment ? {stencilLoadOp: scissoredClear ? "load" : stencilLoadOp, stencilStoreOp, stencilClearValue: clearStencil} : {}),
+                  ...(stencilAttachment ? {stencilLoadOp: scissoredClear || maskedStencilClear ? "load" : stencilLoadOp, stencilStoreOp, stencilClearValue: clearStencil} : {}),
                 },
               }
             : {}),
