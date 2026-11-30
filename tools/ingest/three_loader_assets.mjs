@@ -35,6 +35,14 @@ const SINGLE_FILE_ADDONS = new Map([
   ["UltraHDRLoader", new Set(["setDataType"])],
   ["IESLoader", new Set()],
   ["FontLoader", new Set()],
+  ["TTFLoader", new Set()],
+  ["SVGLoader", new Set()],
+  ["AMFLoader", new Set()],
+  ["MD2Loader", new Set()],
+  ["MDDLoader", new Set()],
+  ["PVRLoader", new Set()],
+  ["TIFFLoader", new Set()],
+  ["LUTImageLoader", new Set()],
   ["STLLoader", new Set()],
   ["PLYLoader", new Set(["setPropertyNameMapping", "setCustomPropertyNameMapping"])],
   ["GaussianSplatPLYLoader", new Set()],
@@ -62,6 +70,8 @@ const SINGLE_FILE_ADDONS = new Map([
 // These source-defined switches affect decoding only, including changes made
 // while a load is pending. Their original reads and writes stay in the source.
 const BOOLEAN_OPTIONS = new Map([
+  ["TTFLoader", new Set(["reversed"])],
+  ["LUTImageLoader", new Set(["flip"])],
   ["FBXLoader", new Set(["trimAnimationClips"])],
   ["TDSLoader", new Set(["debug"])],
   ["PCDLoader", new Set(["littleEndian"])],
@@ -70,7 +80,7 @@ const BOOLEAN_OPTIONS = new Map([
   ["LDrawLoader", new Set(["smoothNormals"])],
   ["NRRDLoader", new Set(["segmentation"])],
 ]);
-const CUBE_URL_LOADERS = new Set(["CubeTextureLoader", "HDRCubeTextureLoader", "DDSLoader", "KTXLoader"]);
+const CUBE_URL_LOADERS = new Set(["CubeTextureLoader", "HDRCubeTextureLoader", "DDSLoader", "KTXLoader", "PVRLoader"]);
 const TEXTURE_DATA_TYPES = new Set(["FloatType", "HalfFloatType", "UnsignedByteType"]);
 const DATA_TYPE_LOADERS = new Set(["IESLoader", "LUTCubeLoader", "LUT3dlLoader"]);
 const ADDON_FILES = new Map([["ThreeMFLoader", "3MFLoader.js"], ["Rhino3dmLoader", "3DMLoader.js"]]);
@@ -560,9 +570,12 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
       // Only source-owned data configuration and simple value reads are admitted. An app
       // may replace the field with a method whose `this` can mutate loader paths.
       const textureType = DATA_TYPE_LOADERS.has(value.loader) && method === "type";
-      if (member?.object === ref.node && (textureType || BOOLEAN_OPTIONS.get(value.loader)?.has(method))) {
+      const scalarType = value.loader === "SVGLoader" && method === "defaultDPI" ? "number" :
+        value.loader === "SVGLoader" && method === "defaultUnit" ? "string" :
+        BOOLEAN_OPTIONS.get(value.loader)?.has(method) ? "boolean" : null;
+      if (member?.object === ref.node && (textureType || scalarType)) {
         const dataAssignment = call?.type === "AssignmentExpression" && call.left === member && call.operator === "=" &&
-          (textureType ? textureDataType(call.right) : call.right.type === "Literal" && typeof call.right.value === "boolean");
+          (textureType ? textureDataType(call.right) : call.right.type === "Literal" && typeof call.right.value === scalarType);
         const read = call?.type === "VariableDeclarator" && call.init === member ||
           ["IfStatement", "ConditionalExpression"].includes(call?.type) && call.test === member ||
           call?.type === "UnaryExpression" && call.operator === "!" && call.argument === member ||
