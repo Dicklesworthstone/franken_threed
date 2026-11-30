@@ -1085,6 +1085,40 @@ image host records completion and bytes without browser pixel decoding, so
 these checks establish resource closure and retained parser behavior rather
 than image-decoder, rendering or performance parity.
 
+## MaterialX documents and texture resources
+
+Finite pinned `MaterialXLoader.load()` and `loadAsync()` requests now package
+original MaterialX documents and local image resources in ordinary and standalone
+builds. Image inputs inherit the nearest `fileprefix`, including an explicitly
+empty override. XML entities, encoded filenames and query/fragment identity keep
+their source meaning; prefixes use the native loader's literal concatenation.
+
+Both `loadAsync(url, options)` and `loadAsync(url, progress, options)` are
+recognized when options are fresh, inspectable dictionaries. Inline `path`
+overrides and finite pending `setPath()` changes contribute their possible image
+bases because the source reads the loader path when parsing the response.
+`setResourcePath()` retains its source behavior and does not choose these images.
+
+A bounded XML metadata reader discovers resource names without rewriting the
+document. The retained loader still owns material selection, node-material
+construction, image decoding, callbacks, runtime parsing and errors. Malformed
+metadata leaves original bytes for the source parser; byte, node and nesting
+bounds report `MATERIALX_BUDGET`. DTD-based texture discovery refuses with
+`MATERIALX_XML_UNSUPPORTED` rather than asserting standalone closure.
+
+Mutable or opaque options, unproven progress bindings, unknown pending paths and
+consumed `load()`/`dispose()` return aliases leave image discovery on the
+existing host route. Custom managers and escaping loaders retain their existing
+boundaries. Discarded ordinary loader returns and consumed `loadAsync()`
+Promises remain eligible.
+
+All ten cases in `three_materialx_loader_assets.test.mjs` pass, including actual
+application build/pack byte preservation and the original MaterialX
+parser/compiler requesting an ImageBitmap texture through recording host
+interfaces. `materialx_package.browser.mjs` provides source, relocated and packed
+browser comparisons, but was not executed because this environment has no browser
+binary. Browser image decoding, rendered pixels and performance remain unverified.
+
 ## FBX scenes, textures and animation
 
 Finite pinned `FBXLoader.load()` and `loadAsync()` requests now package their

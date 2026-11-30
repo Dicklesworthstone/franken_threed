@@ -15,6 +15,7 @@ import { fbxAssetUris } from "./pack_fbx.mjs";
 import { colladaAssetUris } from "./pack_collada.mjs";
 import { tdsAssetUris } from "./pack_tds.mjs";
 import { vrmlAssetUris } from "./pack_vrml.mjs";
+import { materialxAssetUris } from "./pack_materialx.mjs";
 import { collectLDrawPartAssets } from "./pack_ldraw.mjs";
 import { isRootRelativeDocumentUrl, normalizeDocumentRoot, resolveDocumentUrl } from "./document_urls.mjs";
 
@@ -93,6 +94,7 @@ const ADDON_SETTINGS = new Map([
   ["ColladaLoader", new Set()],
   ["TDSLoader", new Set()],
   ["VRMLLoader", new Set()],
+  ["MaterialXLoader", new Set()],
   // Self-contained USDZ archives keep their layers and images inside the ZIP.
   // Loose USD layers may still need runtime resources, so these are not in the
   // single-file family above. Their retained parsers also accept runtime bytes.
@@ -116,6 +118,7 @@ const ADDON_USES = new Map([
   ["ColladaLoader", new Set(["parse"])],
   ["TDSLoader", new Set(["parse"])],
   ["VRMLLoader", new Set(["parse"])],
+  ["MaterialXLoader", new Set(["parse", "parseBuffer"])],
   ["USDLoader", new Set(["parse"])],
   ["USDZLoader", new Set(["parse"])],
   ["LDrawLoader", new Set(["parse", "preloadMaterials"])],
@@ -324,6 +327,32 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
     const value = classifyString(node);
     return value.classification === "literal" ? [value.specifier] :
       value.classification === "finite_set" ? value.candidates : null;
+  };
+  // Options remain source objects. Inspect only fresh data dictionaries; a
+  // mutable alias, accessor or spread can change the path during an async load.
+  const materialxOptions = (call, method) => {
+    const absent = node => !node || node.type === "Identifier" && node.name === "undefined" && !lookup(node.name, node);
+    let options = call.arguments[method === "load" ? 4 : 2];
+    if (method === "loadAsync") {
+      const progress = call.arguments[1];
+      if (progress?.type === "ObjectExpression") options = progress;
+      else if (!(absent(progress) || progress.type === "Literal" && progress.value === null ||
+          FUNCTION_TYPES.has(progress.type))) return null;
+    }
+    if (absent(options)) return [""];
+    if (options?.type !== "ObjectExpression") return null;
+    let paths = [""];
+    for (const property of options.properties) {
+      if (property.type !== "Property" || property.kind !== "init" || property.method || property.computed) return null;
+      const key = property.key.name ?? property.key.value;
+      if (!["path", "materialName", "uvSpace", "throwOnErrors"].includes(key)) return null;
+      if (key === "path") {
+        paths = absent(property.value) || property.value.type === "Literal" && property.value.value === null
+          ? [""] : finite(property.value);
+        if (!paths) return null;
+      }
+    }
+    return paths;
   };
   const constructor = (node, active = new Set()) => {
     if (node?.type === "Identifier") {
@@ -640,7 +669,7 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
     return binding?.kind === "const" && !active.has(binding)
       ? instanceOrigin(binding.init, new Set(active).add(binding)) : null;
   };
-  const requests = [], objectLoads = new Map(), materialLoads = new Map(), rhinoLoads = new Map(), ldrawLoads = new Map(), unresolvedLoads = new Set();
+  const requests = [], objectLoads = new Map(), materialLoads = new Map(), materialxLoads = new Map(), rhinoLoads = new Map(), ldrawLoads = new Map(), unresolvedLoads = new Set();
   for (const call of calls) {
     const method = memberName(call.callee);
     if (!["load", "loadAsync", "parse", "parseAsync", "preload", "preloadMaterials", "init", "decodeGeometry", "decodeDracoFile", "decodeObjects"].includes(method)) continue;
@@ -679,6 +708,15 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
         materialGroup = materialLoads.get(value.origin);
         for (const prefix of value.resourcePaths) materialGroup.paths.add(prefix);
       }
+      let materialxGroup;
+      const materialxPaths = value.loader === "MaterialXLoader" ? materialxOptions(call, method) : null;
+      if (value.loader === "MaterialXLoader") {
+        // parseBuffer reads this.path after the document response arrives.
+        // Unlike Collada/FBX, setResourcePath does not participate here.
+        if (!materialxLoads.has(value.origin)) materialxLoads.set(value.origin, {paths: new Set(), requests: [], unknown: false});
+        materialxGroup = materialxLoads.get(value.origin);
+        for (const prefix of value.paths) materialxGroup.paths.add(prefix);
+      }
       let partGroup;
       if (value.loader === "LDrawLoader" && method !== "preloadMaterials") {
         if (!ldrawLoads.has(value.origin)) ldrawLoads.set(value.origin, { paths: new Set(), maps: [], requests: [], unknown: false });
@@ -696,6 +734,7 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
           requests.push(request);
           objectGroup?.requests.push(request);
           materialGroup?.requests.push(request);
+          materialxGroup?.requests.push({request, paths: materialxPaths});
           partGroup?.requests.push(request);
         }
       }
@@ -715,6 +754,21 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
     }
   }
   for (const call of calls) {
+    if (["load", "dispose"].includes(memberName(call.callee))) {
+      const group = materialxLoads.get(instanceOrigin(call.callee.object));
+      // MaterialX returns this from load/dispose. A consumed return value may
+      // alias the loader and change its path or parser while a load is pending.
+      // Until those aliases are proven confined, leave sidecars host-owned.
+      if (group && ancestorsByNode.get(call)?.at(-2)?.type !== "ExpressionStatement") group.unknown = true;
+    }
+    if (memberName(call.callee) === "setPath") {
+      const group = materialxLoads.get(instanceOrigin(call.callee.object));
+      if (group) {
+        const paths = finite(call.arguments[0]);
+        if (!paths) group.unknown = true;
+        else for (const prefix of paths) group.paths.add(prefix);
+      }
+    }
     if (["setPartsLibraryPath", "setFileMap"].includes(memberName(call.callee))) {
       const group = ldrawLoads.get(instanceOrigin(call.callee.object));
       if (group) {
@@ -755,6 +809,11 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
   for (const group of materialLoads.values()) {
     for (const request of group.requests) request.texturePaths = group.unknown || group.paths.size > LIMIT
       ? null : [...new Set([...group.paths].map(prefix => prefix || request.path || extractUrlBase(request.originalUrl)))];
+  }
+  for (const group of materialxLoads.values()) {
+    for (const {request, paths} of group.requests) request.texturePaths = !paths || group.unknown || paths.length * group.paths.size > LIMIT
+      ? null : [...new Set(paths.flatMap(prefix => prefix ? [prefix]
+        : [...group.paths].map(loaderPath => loaderPath || (request.originalUrl.includes("/") ? extractUrlBase(request.originalUrl) : ""))))];
   }
   for (const group of rhinoLoads.values()) {
     if (group.unknown || group.urls.size > LIMIT) continue;
@@ -912,6 +971,18 @@ export function collectThreeLoaderAssets(requests, { documentUrl, documentBaseUr
       catch (error) {
         if (error.code === "VRML_PARSE") continue; // Keep malformed bytes and the native parse error.
         if (error.code === "VRML_BUDGET") fail?.(error.code, error.message);
+        throw error;
+      }
+      for (const uri of uris) for (const base of request.texturePaths) add(base + uri);
+      continue;
+    }
+    if (request.loader === "MaterialXLoader") {
+      if (!request.texturePaths) continue;
+      let uris;
+      try { uris = materialxAssetUris(asset.source); }
+      catch (error) {
+        if (error.code === "MATERIALX_XML") continue; // The retained DOM parser keeps malformed-input behavior.
+        if (error.code === "MATERIALX_BUDGET") fail?.(error.code, error.message);
         throw error;
       }
       for (const uri of uris) for (const base of request.texturePaths) add(base + uri);
