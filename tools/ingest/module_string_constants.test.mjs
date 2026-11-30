@@ -68,6 +68,115 @@ test('namespace proof respects shadowing, live mutable exports and opaque member
   assert.deepEqual(sites.at(-1).candidates, ['./a.mjs']);
 });
 
+test('namespace reexports close nested finite selections through named and namespace imports', () => {
+  const files = {
+    'config.mjs': `export const first=(observe(),'./a.mjs'); export const second='./b.mjs';
+      export default './default.mjs';`,
+    'namespace.mjs': `export * as paths from './config.mjs';`,
+    'relay.mjs': `export {paths as default, paths as assets} from './namespace.mjs';`,
+    'local.mjs': `import * as paths from './config.mjs'; export {paths as resources};`,
+    'outer.mjs': `export * as nested from './relay.mjs'; export * from './local.mjs';`,
+  };
+  const {sites, reads} = analyze(`import chosen, {assets} from './relay.mjs';
+    import * as outer from './outer.mjs'; const alias=assets; const {resources}=outer;
+    const {nested:{default: unsupported}}=outer;
+    import(assets.first); import(chosen.default); import(alias[choose()?'first':'second']);
+    import(outer.nested.assets.second); import(resources.first);
+    const {assets: selected}=outer.nested; import(selected.default);
+    import(unsupported.first); import(assets);`, files);
+  assert.deepEqual(sites.map(site => site.candidates), [
+    ['./a.mjs'], ['./default.mjs'], ['./a.mjs', './b.mjs'], ['./b.mjs'],
+    ['./a.mjs'], ['./default.mjs'], undefined, undefined,
+  ]);
+  assert.equal(reads.length, 5, 'reexports share the existing exact module snapshots');
+});
+
+test('namespace star diamonds compare target module identity and preserve ambiguity', () => {
+  const files = {
+    'config.mjs': `export const entry='./a.mjs';`,
+    'left.mjs': `export * as paths from './config.mjs';`,
+    'right.mjs': `import * as values from './config.mjs'; export {values as paths};`,
+    'diamond.mjs': `export * from './left.mjs'; export * from './right.mjs';`,
+    'other.mjs': `export const entry='./a.mjs';`,
+    'different.mjs': `export * as paths from './other.mjs';`,
+    'ambiguous.mjs': `export * from './left.mjs'; export * from './different.mjs';`,
+    'copied.mjs': `import * as values from './config.mjs'; export const paths=values;`,
+    'copied-barrel.mjs': `export * from './left.mjs'; export * from './copied.mjs';`,
+  };
+  assert.deepEqual(analyze(`import {paths} from './diamond.mjs'; import(paths.entry);`, files).sites[0].candidates,
+    ['./a.mjs']);
+  for (const name of ['ambiguous', 'copied-barrel'])
+    assert.equal(analyze(`import {paths} from './${name}.mjs'; import(paths.entry);`, files).sites[0].classification,
+      'nonliteral', name);
+  const {sites} = analyze(`import {paths} from './barrel.mjs'; import(paths.entry);`, {
+    'config.mjs': `export const entry='./a.mjs';`,
+    'left.mjs': `export * as paths from './config.mjs?left';`,
+    'right.mjs': `export * as paths from './config.mjs?right';`,
+    'barrel.mjs': `export * from './left.mjs'; export * from './right.mjs';`,
+  });
+  assert.equal(sites[0].classification, 'nonliteral', 'namespace identities include query and fragment');
+});
+
+test('namespace reexports retain opaque objects, shadowed aliases and unproved intermediate keys', () => {
+  const files = {
+    'config.mjs': `export const entry='./a.mjs'; export let changing='./changing.mjs';
+      export const object={entry:'./object.mjs'};`,
+    'barrel.mjs': `export * as paths from './config.mjs';
+      export const object={entry:'./object.mjs'};
+      export * as json from './json.mjs' with {type:'json'};
+      export * as missing from './missing.mjs';`,
+    'json.mjs': `export const entry='./json.mjs';`,
+  };
+  const {sites} = analyze(`import {paths,object,json,missing} from './barrel.mjs';
+    import * as barrel from './barrel.mjs';
+    import(object.entry); import(paths.object.entry); import(paths.changing);
+    import(json.entry); import(missing.entry); import(barrel[choose()].entry);
+    import(barrel[flag?'paths':'object'].entry);
+    let mutable=paths; import(mutable.entry);
+    function scoped(paths){return import(paths.entry);}
+    function local(){import(paths.entry);const paths=plugin();}
+    import(paths.entry);`, files);
+  assert.deepEqual(sites.map(site => site.classification), [
+    ...Array(10).fill('nonliteral'), 'finite_set',
+  ]);
+  assert.deepEqual(sites.at(-1).candidates, ['./a.mjs']);
+});
+
+test('namespace member chains preserve cycle and combined depth bounds', () => {
+  const files = {
+    'a.mjs': `export * as next from './b.mjs'; export const entry='./a-entry.mjs';`,
+    'b.mjs': `export * as next from './a.mjs';`,
+  };
+  assert.deepEqual(analyze(`import {next} from './a.mjs'; import(next.next.entry);`, files).sites[0].candidates,
+    ['./a-entry.mjs']);
+  assert.equal(analyze(`import * as paths from './a.mjs'; import(paths.${'next.'.repeat(70)}entry);`, files)
+    .sites[0].classification, 'nonliteral');
+  const chain = Object.fromEntries(Array.from({length: 70}, (_, index) => [`c${index}.mjs`,
+    index === 69 ? `export * as paths from './leaf.mjs';` : `export {paths} from './c${index + 1}.mjs';`]));
+  chain['leaf.mjs'] = `export const entry='./a.mjs';`;
+  assert.equal(analyze(`import {paths} from './c0.mjs'; import(paths.entry);`, chain).sites[0].classification,
+    'nonliteral', 'namespace and reexport traversal share the existing bound');
+  assert.equal(analyze(`import {paths} from './cycle.mjs'; import(paths.entry);`, {
+    'cycle.mjs': `export {paths} from './cycle.mjs';`,
+  }).sites[0].classification, 'nonliteral');
+});
+
+test('total literal arrow selectors retain finite outputs without guessing opaque inputs', () => {
+  const {sites} = analyze(`const value='./outer.mjs';
+    import((value=>value==='a'?'./a.mjs':'./b.mjs')(opaque()));
+    import((value=>(observe(value),'./a.mjs'))(opaque()));
+    import((()=>value)(opaque()));
+    import((value=>value)(opaque()));
+    import((async value=>'./a.mjs')(opaque()));
+    import((value=>{return './a.mjs'})(opaque()));
+    import((value=>'./a.mjs')?.(opaque()));
+    import(((value=effect())=>'./a.mjs')());`, {});
+  assert.deepEqual(sites.map(site=>site.candidates), [
+    ['./a.mjs','./b.mjs'], ['./a.mjs'], ['./outer.mjs'],
+    undefined, undefined, undefined, undefined, undefined,
+  ]);
+});
+
 test('mutable, opaque, JSON and unresolved cyclic selector exports stay conservative', () => {
   const cases = [
     [`import {entry} from './config.mjs'; import(entry);`, `export let entry='./a.mjs';`],

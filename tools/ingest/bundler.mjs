@@ -631,6 +631,23 @@ export function f3dRollupPlugin(options = {}) {
             priority: 2, text: JSON.stringify(targetUrl)});
         }
         if (resourceSource === undefined) discoverDocumentResources(this, code, id, referrerUrl, ast);
+        if (options.documentUrl && code.includes("fetch")) {
+          const wrapped = new Set();
+          for (const request of analyzeDocumentFetch(ast, {resolveImportedString: importedStrings(referrerUrl)}).sites) {
+            if (!request.admitted || wrapped.has(request.argument) || request.argument.type === "Literal") continue;
+            wrapped.add(request.argument);
+            // Rollup may materialize an escaped ESM namespace as a frozen
+            // object, losing the source proof of its immutable URL members.
+            // Preserve that already-proved value set at the original read.
+            // The total selector returns the same string and keeps the input's
+            // effects/TDZ once; no authored frozen object becomes trusted.
+            const values = request.candidates;
+            const result = values.slice(0, -1).map(value =>
+              `s === ${JSON.stringify(value)} ? ${JSON.stringify(value)} : `).join("") + JSON.stringify(values.at(-1));
+            edits.push({type: "insert", pos: request.argument.start, priority: 1, text: `(s => ${result})((`},
+              {type: "insert", pos: request.argument.end, priority: 3, text: "))"});
+          }
+        }
         const classifyImport = createDynamicImportClassifier(ast, importedStrings(referrerUrl));
         const inspectorImports = new Map(analysis.dynamicImports.filter(request => request.runtime_fallback === true)
           .map(request => [request.source_span.start.offset, request]));

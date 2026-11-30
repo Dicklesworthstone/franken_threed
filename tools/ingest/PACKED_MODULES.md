@@ -515,6 +515,28 @@ member/key reads and effects stay intact; a namespace's exported objects are not
 assumed immutable. Unambiguous export-star chains use the same primitive export
 proof; star exports do not forward a default export. Ambiguous bindings, missing
 or unreadable star targets, and unresolved external branches remain conservative.
+Namespace reexports can also carry those selectors through barrel modules:
+
+```js
+// assets.mjs
+export const mesh = './models/scene.glb';
+// resources.mjs
+export * as assets from './assets.mjs';
+// application.mjs
+import { assets } from './resources.mjs';
+fetch(assets.mesh);
+```
+
+Named/default reexports and nested namespace selections follow the actual ESM
+namespace binding. Two star-export paths to the same module namespace agree;
+different module URLs remain distinct even when their exported strings match.
+Every intermediate member must be a proved namespace, so an exported mutable
+object cannot masquerade as a resource table. The existing candidate and depth
+limits apply, and the original imports and member reads remain executable.
+Build output preserves an already-proved fetch selector's finite string choices
+around that original read. Packing the build can therefore retain its resource
+closure even when Rollup materializes an escaped namespace as a frozen object;
+arbitrary frozen objects still do not establish this proof.
 Unknown keys, mutable bindings, opaque values, JSON/CommonJS imports and
 unresolved external modules do not prove a finite selector. Ordinary worker graphs share this proof for lazy imports,
 worker entries, fetch requests, module-relative URL assets and nested worker

@@ -501,6 +501,57 @@ test('imported document resources and default exports retain responses, effects 
   assert.equal(expected.raw,'document-relative imported bytes');assert.equal(expected.wasm,42);
 });
 
+test('namespace barrels preserve fetch and lazy-module closure through relocation and both packing paths', async () => {
+  const f=fixture({
+    'index.html':'<script type="module" src="src/main.mjs"></script>',
+    'src/main.mjs':`import files from '../config/relay.mjs';
+      import {config} from '../config/outer.mjs'; import {log} from '../config/files.mjs';
+      const alias=config.resources; const {first}=alias;
+      export async function run(){const initial=log.slice(),responses=[];
+        for(const flag of [true,false]){
+          const uri=alias[(log.push('key:'+flag),flag?'first':'second')];
+          const response=await fetch(new Request((log.push('url'),uri),(log.push('options'),{method:'GET'})));
+          const clone=response.clone();responses.push([uri,await response.json(),await clone.text()]);}
+        const raw=await(await fetch(files.raw)).text();
+        const a=await import(config.modules.entry),again=await import(config.modules.entry);
+        const other=await import(config.modules.variant);a.bump();
+        function mutate(target){target.first='missing.json';}
+        let mutation,tdz;try{mutate(files);}catch(error){mutation=error.name;}
+        function before(){return fetch(early.first);const early=files;}
+        try{before();}catch(error){tdz=error.name;}
+        return {initial,responses,raw,first,same:a===again,different:a!==other,
+          values:[a.value,other.value],mutation,tdz,log:log.slice()};}`,
+    'config/files.mjs':`export const log=[];export const first=(log.push('files'),'data/first.json?v=1#selected');
+      export const second='data/second.json';export const raw='raw/body.txt';`,
+    'config/modules.mjs':`export const entry='../lazy/value.mjs',variant='../lazy/value.mjs?variant#view';`,
+    'config/barrel.mjs':`export * as resources from './files.mjs';export * as modules from './modules.mjs';`,
+    'config/relay.mjs':`export {resources as default} from './barrel.mjs';`,
+    'config/outer.mjs':`import * as config from './barrel.mjs';export {config};`,
+    'lazy/value.mjs':`export let value=7;export const bump=()=>++value;`,
+    'data/first.json':'{"value":42}','data/second.json':'{"value":17}','raw/body.txt':'namespace resource bytes',
+  });
+  const directFile=path.join(f.root,'direct.html');packHtml(f.entry,directFile);
+  const direct=application(fs.readFileSync(directFile,'utf8'),f.source);
+  const built=await buildApplication(f.entry,f.out);
+  for(const name of ['data/first.json','data/second.json','raw/body.txt'])
+    assert.deepEqual(fs.readFileSync(path.join(f.out,name)),fs.readFileSync(path.join(f.source,name)));
+  const referenceHost=await host(f.source);let expected;
+  try{expected=await execute({...application(fs.readFileSync(f.entry,'utf8'),f.source),base:referenceHost.base});}
+  finally{await referenceHost.close();}
+  fs.renameSync(f.source,path.join(f.root,'source-unavailable'));
+  const relocated=path.join(f.root,'relocated');fs.renameSync(f.out,relocated);
+  const builtEntry=path.join(relocated,built.htmlFile),builtHost=await host(relocated);
+  try{assert.deepEqual(await execute({...application(fs.readFileSync(builtEntry,'utf8'),relocated),base:builtHost.base}),expected);}
+  finally{await builtHost.close();}
+  packHtml(builtEntry,f.packed);const packed=application(fs.readFileSync(f.packed,'utf8'),relocated);
+  fs.renameSync(relocated,path.join(f.root,'build-unavailable'));
+  assert.deepEqual(await execute(direct),expected);assert.deepEqual(await execute(packed),expected);
+  assert.deepEqual(expected.initial,['files']);assert.equal(expected.same,true);assert.equal(expected.different,true);
+  assert.deepEqual(expected.values,[8,7]);assert.equal(expected.mutation,'TypeError');assert.equal(expected.tdz,'ReferenceError');
+  assert.equal(expected.raw,'namespace resource bytes');assert.equal(expected.first,'data/first.json?v=1#selected');
+  assert.deepEqual(expected.log,['files','key:true','url','options','key:false','url','options']);
+});
+
 test('retained inline and scoped modules copy imported fetch resources from the same frontend snapshot', async () => {
   const f=fixture({
     'index.html': `<script type="importmap">{"imports":{"settings":"./config/default.mjs"},

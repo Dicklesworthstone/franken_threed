@@ -68,7 +68,7 @@ function toSourceSpan(node, offsets = {}) {
  * - ConditionalExpression (both branches finite string expressions)
  *
  * Strictly rejects:
- * - Unproved references, CallExpressions, TaggedTemplateExpressions
+ * - Unproved references/calls and TaggedTemplateExpressions
  * - Non-string Literals (numbers, booleans, null, regex)
  * - Binary operators other than '+'
  * - Expressions whose Cartesian expansion exceeds limit
@@ -160,6 +160,16 @@ function extractFiniteStringCandidates(node, limit = 128, resolveReference = nul
 
     case "SequenceExpression":
       return expand(node.expressions.at(-1));
+
+    case "CallExpression":
+      // A synchronous literal arrow whose every return value is a proved
+      // string stays finite even when its input is opaque. Its arguments and
+      // predicates still execute unchanged; parameter-dependent return values
+      // remain unproved through the ordinary lexical-shadow check.
+      if (!node.optional && node.callee.type === "ArrowFunctionExpression" && !node.callee.async &&
+          node.callee.expression && node.callee.params.length <= 1 &&
+          node.callee.params.every(param => param.type === "Identifier")) return expand(node.callee.body);
+      return null;
 
     default:
       return null;
@@ -316,10 +326,16 @@ function createStringReferenceResolver(ast, resolveImportedString) {
     // An actual ESM namespace cannot acquire replacement exports through an
     // escaped alias. Only its immutable primitive exports are proved below;
     // ordinary imported objects still require the private-record proof.
-    const seen = new Set();
+    const seen = new Set(), members = [];
     for (let hops = 0; node && hops < 64; hops++) {
       const binding = imported.get(node);
-      if (binding?.name === null) return {...binding, hops};
+      // Named imports can reexport a namespace through one or more barrels.
+      // The linked resolver must prove every intermediate member is an actual
+      // ESM namespace; this path never admits ordinary exported objects.
+      if (binding) return {...binding, hops, members: members.reverse()};
+      if (node.type === "MemberExpression" && !node.optional) {
+        members.push(node); node = node.object; continue;
+      }
       if (node.type !== "Identifier" || seen.has(node)) return null;
       seen.add(node);
       node = initializerOf(node);
@@ -338,12 +354,16 @@ function createStringReferenceResolver(ast, resolveImportedString) {
         selections.set(node, null);
         depth++;
         try {
-          const names = !node.computed && node.property.type === "Identifier" ? [node.property.name]
-            : extractFiniteStringCandidates(node.property, 128, resolveReference);
-          if (!names?.length) return null;
+          let paths = [namespace.name === null ? [] : [namespace.name]];
+          for (const member of [...namespace.members, node]) {
+            const names = !member.computed && member.property.type === "Identifier" ? [member.property.name]
+              : extractFiniteStringCandidates(member.property, 128, resolveReference);
+            if (!names?.length || paths.length * names.length > 128) return null;
+            paths = paths.flatMap(path => names.map(name => [...path, name]));
+          }
           const result = new Set();
-          for (const name of names) {
-            const candidates = resolveImportedString(namespace.source, name, depth + namespace.hops);
+          for (const [name, ...members] of paths) {
+            const candidates = resolveImportedString(namespace.source, name, depth + namespace.hops, members);
             if (!validImportedCandidates(candidates)) return null;
             for (const candidate of candidates) result.add(candidate);
             if (result.size > 128) return null;

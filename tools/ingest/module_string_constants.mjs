@@ -9,6 +9,7 @@ import {createDynamicImportClassifier} from './ast_analyzer.mjs';
 export function createImportedStringResolver({readModule, resolveModule}) {
   const modules = new Map(), results = new Map(), active = new Set();
   const unknown = Symbol('unproved export');
+  const namespaceBinding = Symbol('namespace binding');
   let bytes = 0, referenceDepth = 0;
   const nameOf = node => node?.name ?? node?.value;
 
@@ -48,14 +49,17 @@ export function createImportedStringResolver({readModule, resolveModule}) {
       if (node.type === 'ImportDeclaration') {
         for (const specifier of node.specifiers) imports.set(specifier.local.name, {
           source: node.source.value, attributes: node.attributes,
-          name: specifier.type === 'ImportDefaultSpecifier' ? 'default' : nameOf(specifier.imported),
+          name: specifier.type === 'ImportDefaultSpecifier' ? 'default'
+            : specifier.type === 'ImportNamespaceSpecifier' ? null : nameOf(specifier.imported),
         });
       }
       if (node.type === 'ExportDefaultDeclaration') exports.set('default', {
         value: node.declaration, local: node.declaration.id?.name ?? '*default*',
       });
       if (node.type === 'ExportAllDeclaration') {
-        if (node.exported) exports.set(nameOf(node.exported), {namespace: true});
+        if (node.exported) exports.set(nameOf(node.exported), {
+          source: node.source.value, name: null, attributes: node.attributes,
+        });
         else stars.push({source: node.source.value, attributes: node.attributes});
       }
       if (node.type !== 'ExportNamedDeclaration') continue;
@@ -86,11 +90,18 @@ export function createImportedStringResolver({readModule, resolveModule}) {
   }
 
   function linkedBinding(from, entry, name, seen) {
-    if (entry.attributes?.length || typeof name !== 'string' || referenceDepth >= 64) return unknown;
+    if (entry.attributes?.length || name !== null && typeof name !== 'string' || referenceDepth >= 64) return unknown;
     const url = sourceUrl(entry.source, from);
     if (!url) return unknown;
     referenceDepth++;
-    try { return bindingFor(url, name, seen); }
+    try {
+      // ESM resolves a namespace reexport to the target module's namespace
+      // binding. Two barrels naming that same namespace are not ambiguous;
+      // copied local values and different module URLs still are.
+      if (name === null) return moduleFor(url)
+        ? {url, local: namespaceBinding, namespace: true, depth: referenceDepth} : unknown;
+      return bindingFor(url, name, seen);
+    }
     finally { referenceDepth--; }
   }
 
@@ -102,7 +113,6 @@ export function createImportedStringResolver({readModule, resolveModule}) {
     if (!record) return unknown;
     const entry = record.exports.get(name);
     if (entry) {
-      if (entry.namespace) return unknown;
       if (entry.source) return linkedBinding(url, entry, entry.name, seen);
       const imported = record.imports.get(entry.local);
       if (imported) return linkedBinding(url, imported, imported.name, seen);
@@ -121,8 +131,8 @@ export function createImportedStringResolver({readModule, resolveModule}) {
     return found;
   }
 
-  function exportedStrings(url, name) {
-    const key = JSON.stringify([url, name]);
+  function exportedStrings(url, name, members) {
+    const key = JSON.stringify([url, name, members]);
     if (results.has(key)) return results.get(key);
     if (active.has(key) || active.size >= 64) return null;
     active.add(key);
@@ -130,9 +140,17 @@ export function createImportedStringResolver({readModule, resolveModule}) {
     try {
       // A resolution's visited set belongs to this search. Caching a partial
       // miss while traversing a star cycle would hide another reachable export.
-      const entry = bindingFor(url, name, new Set());
+      let entry = bindingFor(url, name, new Set());
+      for (const member of members) {
+        // Only actual reexported ESM namespaces can be followed. An imported
+        // object with an identically shaped field may have mutable properties
+        // or accessors and does not establish a finite resource closure.
+        if (!entry || entry === unknown || !entry.namespace || entry.depth >= 64) return null;
+        referenceDepth = entry.depth + 1;
+        entry = bindingFor(entry.url, member, new Set());
+      }
       let candidates = null;
-      if (entry && entry !== unknown) {
+      if (entry && entry !== unknown && !entry.namespace) {
         referenceDepth = entry.depth;
         const result = entry.record.classify(entry.value);
         candidates = result.classification === 'literal' ? [result.specifier]
@@ -144,15 +162,16 @@ export function createImportedStringResolver({readModule, resolveModule}) {
   }
 
   function forModule(from) {
-    return (specifier, name, localDepth = 0) => {
+    return (specifier, name, localDepth = 0, members = []) => {
       // Local aliases and export hops share one stack budget. Separate bounds
       // would permit 64 modules with 64 aliases each to exhaust the host stack.
-      if (referenceDepth + localDepth >= 64) return null;
+      if (referenceDepth + localDepth >= 64 || !Array.isArray(members) || members.length >= 64 ||
+          members.some(member => typeof member !== 'string')) return null;
       const previousDepth = referenceDepth;
       referenceDepth += localDepth + 1;
       try {
         const url = sourceUrl(specifier, from);
-        return url ? exportedStrings(url, name) : null;
+        return url ? exportedStrings(url, name, members) : null;
       } finally { referenceDepth = previousDepth; }
     };
   }
