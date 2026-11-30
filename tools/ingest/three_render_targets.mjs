@@ -418,7 +418,7 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
   // without assigning its renderTarget pointer. Register the exact identities
   // privately; native sampling must not patch that public ownership pointer or
   // mistake uninitialized attachment descriptors for CPU upload sources.
-  const ownedColorTargets = new WeakMap();
+  const ownedColorTargets = new WeakMap(), ownedColorSources = new WeakSet(), detachedColorTextures = new WeakSet();
   const allEntries = () => new Set([...entries.values(), ...historyEntries, ...preserved]);
   let disposed = false, allocatedBytes = 0, terminal = null;
   const live = () => { if (disposed) fail('DISPOSED', 'Render target owner is disposed'); if (terminal) throw terminal; };
@@ -606,6 +606,7 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
           Object.values(nativePasses.get(owner)?._previousTextures ?? {}).includes(texture)))
         fail('SOURCE', 'A color texture cannot belong to two registered render targets');
       ownedColorTargets.set(texture, target);
+      ownedColorSources.add(texture.source);
     }
     const device = getDevice();
     if (device && (shape.textures.length > 1 || shape.colorFormats.includes('rg11b10ufloat')))
@@ -785,6 +786,7 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
               Object.values(nativePasses.get(owner)?._previousTextures ?? {}).includes(texture)))
             fail('SOURCE', 'A history color texture cannot belong to two registered render targets');
           ownedColorTargets.set(texture, target);
+          ownedColorSources.add(texture.source);
         }
         if (!group.watched.has(texture)) {
           group.watched.add(texture); texture.addEventListener('dispose', group.onDispose);
@@ -1438,12 +1440,19 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
     // Texture.copy retains renderTarget even when the copy is an independent
     // GPU image. Actual attachments and registered pass histories keep their
     // target generations; a detached copy must own separate sampled storage.
+    // Cube constructors leave renderTarget null, including on their clones.
+    // Only a registered attachment's Source proves such an alias is detached;
+    // a cold, unregistered cube still requires its target to be selected first.
+    // Once recognized, its private allocation survives an unrequested Source
+    // replacement. Exact registered attachments always keep target ownership.
     isDetachedColorTexture(texture) {
       live();
       const target = textureTarget(texture);
-      return texture?.isRenderTargetTexture === true && !texture.isDepthTexture && !texture.isStorageTexture &&
-        target !== null && !target.textures?.includes(texture) &&
-        !Object.values(nativePasses.get(target)?._previousTextures ?? {}).includes(texture);
+      if (texture?.isRenderTargetTexture !== true || texture.isDepthTexture || texture.isStorageTexture) return false;
+      const detached = target === null ? detachedColorTextures.has(texture) || ownedColorSources.has(texture.source)
+        : !target.textures?.includes(texture) && !Object.values(nativePasses.get(target)?._previousTextures ?? {}).includes(texture);
+      if (detached) detachedColorTextures.add(texture);
+      return detached;
     },
     // Retained shadow/pass updates and declared private effect targets enter
     // these scopes.

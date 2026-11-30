@@ -246,23 +246,26 @@ function textureInspector(T,{
   function describe(t,{initialize=false}={}){
     if(typeof initialize!=='boolean')fail('OPTIONS','initialize must be boolean');
     const nativeTarget=nativeMedia&&nativeTargetDescriptors?.has(t)===true;
-    if(nativeTarget&&(t.isCubeTexture||t.isArrayTexture||t.isDataArrayTexture||t.isData3DTexture||t.isCompressedTexture))
-      fail('SOURCE','Detached target allocations currently require ordinary 2D color textures');
+    if(nativeTarget&&(t.isCompressedTexture||t.isCubeTexture&&t.image?.[0]?.isCompressedTexture))
+      fail('SOURCE','Detached target allocations require uncompressed color textures');
     if(t instanceof T.Texture&&(t.isCompressedTexture===true||t.isCubeTexture===true&&t.image?.[0]?.isCompressedTexture===true))
       return describeCompressed(t,initialize);
     if(!(t instanceof T.Texture)||t.isDepthTexture||
       t.isFramebufferTexture||t.isRenderTargetTexture&&!nativeTarget||t.isExternalTexture)
       fail('SOURCE','Expected a data texture, VideoTexture or CubeTexture');
     const video=t.isVideoTexture===true,cube=t.isCubeTexture===true;
-    const volume=t.isData3DTexture===true,array=t.isDataArrayTexture===true,layered=volume||array;
+    const volume=t.isData3DTexture===true,nativeArray=nativeTarget&&t.isArrayTexture===true&&!volume;
+    const array=t.isDataArrayTexture===true||nativeArray,layered=volume||array;
     // Native Textures.updateTexture allocates a one-texel default before the
     // first requested upload, and full empty storage when dataReady is false.
     // These are real zero-initialized GPU allocations, not captured CPU pixels.
     const nativeAllocation=nativeTarget?'target':nativeMedia&&!video
       ?t.version===0?(volume?null:'default'):t.source?.dataReady===false?'unready':null:null;
-    if(layered&&(video||cube||t.isDataTexture||volume&&array||
+    // RenderTarget(depth > 1) uses an ordinary Texture with isArrayTexture;
+    // detached clones keep that source class and allocate their own array.
+    if(layered&&(video||cube||t.isDataTexture||volume&&array||!nativeArray&&(
         typeof T[volume?'Data3DTexture':'DataArrayTexture']!=='function'||
-        !(t instanceof T[volume?'Data3DTexture':'DataArrayTexture'])))
+        !(t instanceof T[volume?'Data3DTexture':'DataArrayTexture']))))
       fail('SOURCE','Expected an unambiguous source Data3DTexture or DataArrayTexture');
     if(!nativeAllocation&&(layered||t.isDataTexture)&&(!t.image||t.image.data==null))fail('NOT_READY','Source texture data has not loaded');
     const layers=layered?nativeAllocation==='default'?1:
@@ -314,7 +317,8 @@ function textureInspector(T,{
     if(t.onUpdate!==null&&typeof t.onUpdate!=='function')fail('SOURCE','Invalid upload callback');
     const filter=filters.get(t.minFilter),mag=filters.get(t.magFilter);
     if(!filter||!mag||mag[2]||!wraps.has(t.wrapS)||!wraps.has(t.wrapT))fail('SAMPLER','Unsupported texture sampling');
-    if(layered&&!wraps.has(t.wrapR))fail('SAMPLER','Unsupported depth-axis wrapping');
+    const wrapR=nativeArray&&t.wrapR===undefined?T.ClampToEdgeWrapping:t.wrapR;
+    if(layered&&!wraps.has(wrapR))fail('SAMPLER','Unsupported depth-axis wrapping');
     for(const name of ['flipY','premultiplyAlpha','generateMipmaps'])if(typeof t[name]!=='boolean')fail('SOURCE',`Expected boolean ${name}`);
     if(layered&&((t.flipY&&(!nativeMedia||volume))||t.premultiplyAlpha&&!nativeMedia))
       fail('FORMAT','Layered transforms require native array uploads; the source cannot flip volume data');
@@ -370,7 +374,7 @@ function textureInspector(T,{
       ?nativeAllocation?[t.image[0]?.image??t.image[0]]:t.image.map(unwrap):[unwrap(t.image)];
     if(nativeAllocation==='unready'&&(!base[0]||!cube&&base[0].complete===false))fail('NOT_READY','Source image is unavailable or incomplete');
     const {width,height}=mediaDefault||nativeAllocation==='default'?{width:1,height:1}:nativeAllocation==='unready'||nativeTarget
-      ?{width:integer(base[0].width||1,1,maxDimension,'image width'),height:integer(base[0].height||1,1,maxDimension,'image height')}
+      ?{width:integer(base[0].width||1,1,volume?maxDimension3D:maxDimension,'image width'),height:integer(base[0].height||1,1,volume?maxDimension3D:maxDimension,'image height')}
       :dimensions(base[0],data,video,volume),full=1+Math.floor(Math.log2(Math.max(width,height,volume?layers:1)));
     if(cube&&width!==height)fail('SOURCE','Cube faces must be square');
     if(width*height*layers>maxPixels)fail('LIMIT','All texture faces/layers/voxels together exceed the pixel budget');
@@ -382,10 +386,13 @@ function textureInspector(T,{
       fail('MIPS','Live video uses the source single-level, non-mipmapped sampling profile');
     // r186 uploads a 2D texture's authored mips (images, canvases or data) and
     // then sets texture.generateMipmaps=false itself (see update()).
-    if(manual&&cube&&t.generateMipmaps)fail('MIPS','Authored cube mips require generation disabled');
+    if(manual&&cube&&t.generateMipmaps&&!nativeTarget)fail('MIPS','Authored cube mips require generation disabled');
     // r186 uncompressed cubes list ADDITIONAL mip levels; ordinary DataTextures
     // include the base level in mipmaps. Do not drop or duplicate either base.
-    const levels=nativeAllocation==='default'?1:reservedMips||(manual?t.mipmaps.length+Number(cube):generate?full:1);
+    // The native target allocation computes generated levels from width/height,
+    // even for a deep volume. Explicit levels may still use its full 3D extent.
+    const generatedLevels=nativeTarget&&volume?1+Math.floor(Math.log2(Math.max(width,height))):full;
+    const levels=nativeAllocation==='default'?1:reservedMips||(manual?t.mipmaps.length+Number(cube):generate?generatedLevels:1);
     if(levels>full||(!nativeMedia&&filter[2]&&levels!==full))fail('MIPS','Mipmapped filtering requires a complete source pyramid');
     if(norm16&&!manual&&!reservedMips&&levels>1)fail('MIPS','Normalized 16-bit mipmaps require authored source levels');
     const renderable=norm?features.has('texture-formats-tier1'):!packed||packed==='rg11b10ufloat'&&features.has('rg11b10ufloat-renderable');
@@ -466,7 +473,7 @@ function textureInspector(T,{
     const viewFormat=cubeDefault?'rgba8unorm':srgbColor&&srgbView?'rgba8unorm-srgb':baseFormat,
       format=nativeAllocation==='default'?viewFormat:baseFormat;
     const sampler={addressModeU:wraps.get(t.wrapS),addressModeV:wraps.get(t.wrapT),magFilter:mag[0],minFilter:filter[0],
-      mipmapFilter:filter[1],lodMinClamp:0,lodMaxClamp:nativeMedia?32:filter[2]?levels-1:0,maxAnisotropy,...(layered?{addressModeW:wraps.get(t.wrapR)}:{})};
+      mipmapFilter:filter[1],lodMinClamp:0,lodMaxClamp:nativeMedia?32:filter[2]?levels-1:0,maxAnisotropy,...(layered?{addressModeW:wraps.get(wrapR)}:{})};
     const viewDimension=volume?'3d':array?'2d-array':cube?'cube':'2d';
     // Typed native uploads ignore alpha premultiplication. Ignored source
     // metadata must not change the upload bytes or split compatible residency.

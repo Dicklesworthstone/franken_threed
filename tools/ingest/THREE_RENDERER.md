@@ -1898,19 +1898,34 @@ existing construction and attachment checks.
 
 The previous-normal texture is a source clone whose public `renderTarget`
 pointer and `isRenderTargetTexture` flag still refer to its origin, although it
-is not an attachment of that target. Ordinary detached 2D color clones now get
-independent GPU storage through the existing sampled-texture owner. They retain
+is not an attachment of that target. Detached 2D, cube, array and volume color
+clones now get independent GPU storage through the existing sampled-texture owner. They retain
 their public identity and shared `Source` without sharing their writable GPU
 image. Allocation does not upload CPU pixels or invoke `onUpdate`; requested
 versions reallocate, and copies use the existing GPU transfer path. Actual
 attachments and registered PassNode history textures retain target ownership.
 
+Cube clones retain the pinned constructor's null `renderTarget` pointer. Their
+origin must first be registered by `initRenderTarget()` or normal target use;
+only a registered attachment's Source establishes ownership for a null-pointer
+alias. Cold unregistered cubes remain refused. Once recognized, a clone keeps
+its private ownership across an unrequested Source replacement. Disposing or
+reinitializing the original target does not dispose or rebind its clones.
+
+Cube storage retains six faces at each mip, array layers retain their count,
+and volume depth shrinks with each mip. Explicit face/slice copies preserve
+captured extents and allocations across queued resizes. The native volume
+allocation's generated mip count follows width/height, without filtering or
+uploading CPU pixels. These are allocation and transfer capabilities, with no
+new browser pixel-equivalence or hardware-performance evidence.
+
 Source effect updates may retire their inspected private history textures while
 older frames are queued. A synchronous update scope preserves only those
 already accepted leases until their final use, matching the existing target
 resize lifetime. Ordinary application disposal still invalidates queued uses.
-Cube, array, volume and compressed detached color clones remain outside this
-allocation profile.
+Compressed detached color clones remain outside this allocation profile.
+Native 3D base-level automatic mip generation remains an explicit copy boundary;
+explicit copies into allocated lower levels are admitted.
 
 The original recurrent-denoiser composition can update its temporal producer
 directly through `NodeFrame`; already inspected nested producers now enter the

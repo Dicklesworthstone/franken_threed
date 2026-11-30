@@ -1199,6 +1199,175 @@ function pinnedTargetNative(renderer, texture) {
   let native; renderer._targets.withNativeTexture(captured, value => { native = value; }); return native;
 }
 
+const detachedTargetKinds = [
+  {kind: 'cube', create: () => new Pinned.CubeRenderTarget(4, {depthBuffer: false}), dimension: 'cube', depths: [6, 6, 6]},
+  {kind: 'array', create: () => new Pinned.RenderTarget(4, 4, {depth: 4, depthBuffer: false}), dimension: '2d-array', depths: [4, 4, 4]},
+  {kind: 'volume', create: () => new Pinned.RenderTarget3D(4, 4, 4, {depthBuffer: false}), dimension: '3d', depths: [4, 2, 1]},
+];
+
+for (const {kind, create, dimension, depths} of detachedTargetKinds)
+test(`detached pinned ${kind} target clones own writable faces or slices and independent mip storage`, async t => {
+  const f = await pinnedCopySetup(t), target = create(), a = target.texture.clone(), b = target.texture.clone();
+  t.after(() => { a.dispose(); b.dispose(); target.dispose(); });
+  const publicSource = target.texture.source, publicImage = target.texture.image;
+  // The source allocates by mip count; it never reads these unbacked entries.
+  const mipmaps = new Array(kind === 'cube' ? 2 : 3);
+  let updates = 0;
+  for (const texture of [a, b]) {
+    texture.mipmaps = mipmaps; texture.minFilter = Pinned.NearestMipmapNearestFilter;
+    texture.onUpdate = () => updates++;
+  }
+  if (kind === 'cube') {
+    const allocated = f.textures.length;
+    for (const texture of [target.texture, a]) {
+      assert.equal(texture.renderTarget, null);
+      assert.equal(f.renderer._targets.isDetachedColorTexture(texture), false);
+      assert.throws(() => sampledNative(f, texture), {code: 'THREE_TARGET_SOURCE'});
+    }
+    assert.equal(f.textures.length, allocated, 'cold cubes require registration before sampling any allocation');
+  }
+  f.renderer.initRenderTarget(target);
+  assert.equal(f.renderer._targets.isDetachedColorTexture(target.texture), false);
+  assert.equal(f.renderer._targets.isDetachedColorTexture(a), true);
+  const source = pinnedTargetNative(f.renderer, target.texture), first = sampledNative(f, a), second = sampledNative(f, b);
+  assert.equal(new Set([source, first, second]).size, 3);
+  for (const native of [first, second]) {
+    assert.deepEqual(native.levels.map(level => [level.width, level.height, level.depth]),
+      depths.map((depth, level) => [4 >> level, 4 >> level, depth]));
+    assert.equal(native.descriptor.dimension ?? '2d', kind === 'volume' ? '3d' : '2d');
+  }
+  const lease = f.inputs.captureBinding({texture: a, isSampledTexture: true});
+  assert.equal(f.inputs.resolve(lease).view.dimension, dimension);
+  assert.deepEqual(f.inputs.copyShape(lease), {width: 4, height: 4, depth: depths[0], mipLevelCount: 3,
+    format: 'rgba8unorm', viewDimension: kind === 'cube' ? '2d-array' : dimension});
+  f.inputs.release(lease);
+  if (kind === 'array') {
+    assert.equal(a.isArrayTexture, true); assert.equal(a.isDataArrayTexture, undefined);
+    assert.equal(a.wrapR, undefined, 'source ordinary array textures retain their implicit clamp mode');
+  }
+  pattern(source, 31);
+  f.renderer.copyTextureToTexture(target.texture, a, box(1, 1, 1, 2, 2, 2), point(0, 0, 0), 0, 1);
+  assert.equal(f.commands.at(-1).from.texture, source); assert.equal(f.commands.at(-1).to.texture, first);
+  checkRegion(source, first, {sourceOrigin: [1, 1, 1], destinationLevel: 1, size: [2, 2, 2]});
+  assert.ok(second.levels.every(level => level.data.every(value => value === 213)), 'the sibling allocation remains untouched');
+  f.renderer.copyTextureToTexture(a, b, box(0, 0, 0, 2, 2, 2), point(0, 0, 0), 1, 1);
+  assert.equal(f.commands.at(-1).from.texture, first); assert.equal(f.commands.at(-1).to.texture, second);
+  checkRegion(first, second, {sourceLevel: 1, destinationLevel: 1, size: [2, 2, 2]});
+  source.levels[0].data.fill(213);
+  f.renderer.copyTextureToTexture(b, target.texture, box(0, 0, 0, 2, 2, 2), point(1, 1, 1), 1, 0);
+  assert.equal(f.commands.at(-1).from.texture, second); assert.equal(f.commands.at(-1).to.texture, source);
+  checkRegion(second, source, {sourceLevel: 1, destinationOrigin: [1, 1, 1], size: [2, 2, 2]});
+  assert.equal(f.commands.length, 3, 'copies reuse the independent allocations without GPU seeding');
+  for (const texture of [a, b]) {
+    assert.equal(texture.source, publicSource); assert.equal(texture.image, publicImage);
+    assert.equal(texture.renderTarget, kind === 'cube' ? null : target); assert.equal(texture.isRenderTargetTexture, true);
+    assert.equal(texture.mipmaps, mipmaps); assert.equal(texture.generateMipmaps, false);
+    assert.equal(target.textures.includes(texture), false);
+  }
+  assert.equal(updates, 0); assert.equal(f.events.filter(event => event === 'upload').length, 0);
+  await f.renderer.waitForGPU();
+  target.dispose();
+  assert.equal(sampledNative(f, a), first); assert.equal(sampledNative(f, b), second);
+  assert.equal(source.destroyed, 1); assert.equal(first.destroyed, 0); assert.equal(second.destroyed, 0);
+  const beforeReinitialize = f.textures.length;
+  f.renderer.initRenderTarget(target);
+  const recreated = pinnedTargetNative(f.renderer, target.texture);
+  assert.equal(f.textures.length, beforeReinitialize + 1);
+  assert.notEqual(recreated, source); assert.notEqual(recreated, first); assert.notEqual(recreated, second);
+  assert.equal(f.renderer._targets.isDetachedColorTexture(target.texture), false);
+  assert.equal(sampledNative(f, a), first); assert.equal(sampledNative(f, b), second);
+  const allocated = f.textures.slice(); f.renderer.dispose();
+  assert.ok(allocated.every(texture => texture.destroyed === 1), 'renderer disposal retires every independent image once');
+});
+
+for (const {kind, create, depths} of detachedTargetKinds)
+test(`queued detached pinned ${kind} copies retain captured generations across a requested resize`, async t => {
+  const f = await pinnedCopySetup(t), target = create(), source = target.texture.clone(), destination = target.texture.clone();
+  t.after(() => { source.dispose(); destination.dispose(); target.dispose(); });
+  let updates = 0;
+  for (const texture of [source, destination]) {
+    texture.mipmaps = new Array(kind === 'cube' ? 2 : 3); texture.onUpdate = () => updates++;
+  }
+  if (kind === 'cube') f.renderer.initRenderTarget(target);
+  const sourceLease = f.inputs.captureBinding({texture: source, isSampledTexture: true});
+  const destinationLease = f.inputs.captureBinding({texture: destination, isSampledTexture: true});
+  const oldSource = f.inputs.withTexture(sourceLease, value => value), oldDestination = f.inputs.withTexture(destinationLease, value => value);
+  pattern(oldSource, 41);
+  const gate = deferred(), region = box(0, 0, 0, 1, 1, 1), position = point(1, 1, 1);
+  f.renderer._enqueue({transfer: true, awaitSubmission: true, issue: () => gate.promise, resolve() {}, reject: assert.fail});
+  f.renderer.copyTextureToTexture(source, destination, region, position, 1, 1);
+  source.image = kind === 'cube' ? Array.from({length: 6}, () => ({width: 8, height: 8})) : {width: 8, height: 4, depth: 8};
+  source.source.dataReady = false; source.needsUpdate = true; destination.needsUpdate = true;
+  const nextSource = sampledNative(f, source), nextDestination = sampledNative(f, destination);
+  assert.notEqual(nextSource, oldSource); assert.notEqual(nextDestination, oldDestination);
+  assert.deepEqual(nextDestination.levels.map(level => [level.width, level.height, level.depth]),
+    [0, 1, 2].map(level => [8 >> level, (kind === 'cube' ? 8 : 4) >> level,
+      kind === 'cube' ? 6 : kind === 'volume' ? 8 >> level : 8]));
+  assert.ok(nextDestination.levels.every(level => level.data.every(value => value === 213)), 'needsUpdate never seeds old target pixels');
+  pattern(nextSource, 71);
+  f.renderer.copyTextureToTexture(source, destination, box(1, 1, 1, 1, 1, 1), point(0, 0, 0), 1, 1);
+  region.min.x = 999; position.z = 999;
+  source.image = kind === 'cube' ? [{width: 1, height: 1}] : {width: 1, height: 1, depth: 1};
+  if (kind === 'cube') {
+    source.source = new Pinned.Source(source.image);
+    assert.equal(source.renderTarget, null); assert.notEqual(source.source, target.texture.source);
+    assert.equal(f.renderer._targets.isDetachedColorTexture(source), true, 'recognized clones keep ownership across unrequested Source replacement');
+  }
+  assert.equal(sampledNative(f, source), nextSource); assert.equal(sampledNative(f, destination), nextDestination);
+  assert.equal(oldSource.destroyed, 0); assert.equal(oldDestination.destroyed, 0);
+  gate.resolve(); await f.renderer.waitForGPU();
+  assert.equal(f.commands.length, 2);
+  assert.deepEqual(f.commands.map(command => [command.from.texture, command.to.texture]),
+    [[oldSource, oldDestination], [nextSource, nextDestination]]);
+  checkRegion(oldSource, oldDestination, {sourceLevel: 1, destinationLevel: 1, destinationOrigin: [1, 1, 1], size: [1, 1, 1]});
+  checkRegion(nextSource, nextDestination, {sourceLevel: 1, destinationLevel: 1, sourceOrigin: [1, 1, 1], size: [1, 1, 1]});
+  assert.deepEqual(oldDestination.levels.map(level => level.depth), depths);
+  assert.equal(updates, 0); assert.equal(f.events.filter(event => event === 'upload').length, 0);
+  f.inputs.release(sourceLease); f.inputs.release(destinationLease);
+  assert.equal(oldSource.destroyed, 1); assert.equal(oldDestination.destroyed, 1);
+  assert.equal(nextSource.destroyed, 0); assert.equal(nextDestination.destroyed, 0);
+});
+
+test('detached pinned volume allocation uses width and height for generated mip counts and accepts explicit lower-level copies', async t => {
+  const f = await pinnedCopySetup(t), target = new Pinned.RenderTarget3D(2, 2, 8, {depthBuffer: false});
+  const texture = target.texture.clone(), source = target.texture.clone(); texture.generateMipmaps = true;
+  t.after(() => { texture.dispose(); source.dispose(); target.dispose(); });
+  let updates = 0; texture.onUpdate = source.onUpdate = () => updates++;
+  const native = sampledNative(f, texture);
+  assert.deepEqual(native.levels.map(level => [level.width, level.height, level.depth]), [[2, 2, 8], [1, 1, 4]]);
+  assert.ok(native.levels.every(level => level.data.every(value => value === 213)));
+  const sourceNative = sampledNative(f, source); pattern(sourceNative, 31);
+  assert.throws(() => f.renderer.copyTextureToTexture(source, texture), {code: 'THREE_COMPUTE_TEXTURE_COPY'});
+  assert.equal(f.commands.length, 0);
+  f.renderer.copyTextureToTexture(source, texture, box(1, 1, 2, 1, 1, 4), point(0, 0, 0), 0, 1);
+  checkRegion(sourceNative, native, {sourceOrigin: [1, 1, 2], destinationLevel: 1, size: [1, 1, 4]});
+  assert.equal(texture.generateMipmaps, true, 'a nonzero copy never rewrites the source generation policy');
+  assert.equal(f.commands.length, 1); assert.equal(f.events.filter(event => event === 'upload').length, 0); assert.equal(updates, 0);
+  await f.renderer.waitForGPU();
+});
+
+test('detached pinned cube target clones reject compressed faces before creating sampled allocations', async t => {
+  const f = await pinnedCopySetup(t), target = new Pinned.CubeRenderTarget(4, {depthBuffer: false});
+  f.renderer.initRenderTarget(target);
+  const texture = target.texture.clone(), face = new Pinned.CompressedTexture([], 4, 4);
+  texture.image = Array(6).fill(face);
+  t.after(() => { texture.dispose(); face.dispose(); target.dispose(); });
+  const allocated = f.textures.length;
+  assert.equal(f.renderer._targets.isDetachedColorTexture(texture), true);
+  assert.throws(() => sampledNative(f, texture), {code: 'THREE_TEXTURE_SOURCE'});
+  assert.equal(f.textures.length, allocated); assert.equal(f.commands.length, 0);
+  assert.equal(f.events.filter(event => event === 'upload').length, 0);
+});
+
+test('detached pinned volume allocation validates width against the native 3D limit', async t => {
+  const f = await pinnedCopySetup(t), target = new Pinned.RenderTarget3D(4, 2, 2, {depthBuffer: false});
+  f.device.limits.maxTextureDimension3D = 2;
+  const texture = target.texture.clone(), allocated = f.textures.length;
+  t.after(() => { texture.dispose(); target.dispose(); });
+  assert.throws(() => sampledNative(f, texture), {code: 'THREE_TEXTURE_VALUE', message: 'THREE_TEXTURE_VALUE: Invalid image width'});
+  assert.equal(f.textures.length, allocated); assert.equal(f.commands.length, 0);
+});
+
 test('detached pinned target clones own independent writable images without changing public source metadata', async t => {
   const f = await pinnedCopySetup(t), target = new Pinned.RenderTarget(2, 2, {depthBuffer: false});
   const a = target.texture.clone(), b = target.texture.clone();
@@ -1284,16 +1453,20 @@ test('registered pinned PassNode histories remain target-owned while detached co
   await f.renderer.waitForGPU();
 });
 
+for (const {kind, create} of [{kind: '2d', create: () => new Pinned.RenderTarget(2, 2, {depthBuffer: false})}, ...detachedTargetKinds])
 for (const disposed of ['source', 'destination'])
-test(`application disposal of a detached pinned ${disposed} still cancels its queued ordinary copy`, async t => {
-  const f = await pinnedCopySetup(t), target = new Pinned.RenderTarget(2, 2, {depthBuffer: false}), gate = deferred();
+test(`application disposal of a detached pinned ${kind} ${disposed} still cancels its queued ordinary copy`, async t => {
+  const f = await pinnedCopySetup(t), target = create(), gate = deferred();
   const source = target.texture.clone(), destination = target.texture.clone();
   t.after(() => { source.dispose(); destination.dispose(); target.dispose(); });
+  if (kind === 'cube') f.renderer.initRenderTarget(target);
   sampledNative(f, source).levels[0].data.fill(31);
   f.renderer._enqueue({transfer: true, awaitSubmission: true, issue: () => gate.promise, resolve() {}, reject: assert.fail});
-  f.renderer.copyTextureToTexture(source, destination);
-  (disposed === 'source' ? source : destination).dispose();
-  gate.resolve(); while (f.renderer._drain) await f.renderer._drain;
+  try {
+    f.renderer.copyTextureToTexture(source, destination, box(0, 0, 0, 1, 1, 1), point(0, 0, 0));
+    (disposed === 'source' ? source : destination).dispose();
+  } finally { gate.resolve(); }
+  while (f.renderer._drain) await f.renderer._drain;
   assert.equal(f.commands.length, 0);
   await assert.rejects(f.renderer.waitForGPU(), {code: 'THREE_COMPUTE_TEXTURE_STALE'});
 });

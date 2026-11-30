@@ -662,7 +662,8 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
     // existing GPU seed preserves all faces/mips when a Source alias detaches.
     // The pinned native mip generator builds 2D layer views; it has no 3D
     // shader entry. Explicit writes at higher levels never request generation.
-    if (shape.volume && (level === 0 && texture.generateMipmaps === true || shape.levels > 1 && !shape.reservedMips))
+    if (shape.volume && (level === 0 && texture.generateMipmaps === true ||
+        shape.levels > 1 && !shape.reservedMips && shape.nativeAllocation !== 'target'))
       fail('COPY', 'Volume copy destinations require a non-generated mip selection');
     // This policy belongs to the copy call, not the residency descriptor:
     // r186 reads generateMipmaps even when updateTexture kept an older upload.
