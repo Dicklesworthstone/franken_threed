@@ -85,7 +85,7 @@ export function inspectThreeTexture(texture, three, limits={}) {
 }
 function textureInspector(T,{
   maxTextureBytes=128*1024*1024,maxPixels=16*1024*1024,maxDimension=32768,maxDimension3D=32768,maxLayers=2048,float32Filterable=false,features=new Set(),
-  imageSnapshots=null,mediaSnapshots=null,nativeCube=false,nativeMedia=false,
+  imageSnapshots=null,mediaSnapshots=null,nativeTargetDescriptors=null,nativeCube=false,nativeMedia=false,
 }={}) {
   if(T?.REVISION!=='186'||typeof T.Texture!=='function')fail('SOURCE','Supply the pinned r186 module');
   integer(maxTextureBytes,1,Number.MAX_SAFE_INTEGER,'texture budget');
@@ -245,17 +245,20 @@ function textureInspector(T,{
   }
   function describe(t,{initialize=false}={}){
     if(typeof initialize!=='boolean')fail('OPTIONS','initialize must be boolean');
+    const nativeTarget=nativeMedia&&nativeTargetDescriptors?.has(t)===true;
+    if(nativeTarget&&(t.isCubeTexture||t.isArrayTexture||t.isDataArrayTexture||t.isData3DTexture||t.isCompressedTexture))
+      fail('SOURCE','Detached target allocations currently require ordinary 2D color textures');
     if(t instanceof T.Texture&&(t.isCompressedTexture===true||t.isCubeTexture===true&&t.image?.[0]?.isCompressedTexture===true))
       return describeCompressed(t,initialize);
     if(!(t instanceof T.Texture)||t.isDepthTexture||
-      t.isFramebufferTexture||t.isRenderTargetTexture||t.isExternalTexture)
+      t.isFramebufferTexture||t.isRenderTargetTexture&&!nativeTarget||t.isExternalTexture)
       fail('SOURCE','Expected a data texture, VideoTexture or CubeTexture');
     const video=t.isVideoTexture===true,cube=t.isCubeTexture===true;
     const volume=t.isData3DTexture===true,array=t.isDataArrayTexture===true,layered=volume||array;
     // Native Textures.updateTexture allocates a one-texel default before the
     // first requested upload, and full empty storage when dataReady is false.
     // These are real zero-initialized GPU allocations, not captured CPU pixels.
-    const nativeAllocation=nativeMedia&&!video
+    const nativeAllocation=nativeTarget?'target':nativeMedia&&!video
       ?t.version===0?(volume?null:'default'):t.source?.dataReady===false?'unready':null:null;
     if(layered&&(video||cube||t.isDataTexture||volume&&array||
         typeof T[volume?'Data3DTexture':'DataArrayTexture']!=='function'||
@@ -366,7 +369,7 @@ function textureInspector(T,{
     const base=nativeAllocation==='default'?[{width:1,height:1}]:cube
       ?nativeAllocation?[t.image[0]?.image??t.image[0]]:t.image.map(unwrap):[unwrap(t.image)];
     if(nativeAllocation==='unready'&&(!base[0]||!cube&&base[0].complete===false))fail('NOT_READY','Source image is unavailable or incomplete');
-    const {width,height}=mediaDefault||nativeAllocation==='default'?{width:1,height:1}:nativeAllocation==='unready'
+    const {width,height}=mediaDefault||nativeAllocation==='default'?{width:1,height:1}:nativeAllocation==='unready'||nativeTarget
       ?{width:integer(base[0].width||1,1,maxDimension,'image width'),height:integer(base[0].height||1,1,maxDimension,'image height')}
       :dimensions(base[0],data,video,volume),full=1+Math.floor(Math.log2(Math.max(width,height,volume?layers:1)));
     if(cube&&width!==height)fail('SOURCE','Cube faces must be square');
@@ -479,13 +482,13 @@ function textureInspector(T,{
 
 export function createGpuThreeTextures(device,{
   three:T,maxTextureBytes=128*1024*1024,maxTextures=256,maxPixels=16*1024*1024,label='f3d-three-textures',
-  imageSnapshots=null,mediaSnapshots=null,nativeCube=false,nativeMedia=false,webglVersioning=false,
+  imageSnapshots=null,mediaSnapshots=null,nativeTargetDescriptors=null,nativeCube=false,nativeMedia=false,webglVersioning=false,
 }={}) {
   if(T?.REVISION!=='186'||typeof T.Texture!=='function')fail('SOURCE','Supply the pinned r186 module');
   integer(maxTextureBytes,1,Number.MAX_SAFE_INTEGER,'texture budget');integer(maxTextures,1,65536,'texture capacity');
   integer(maxPixels,1,Number.MAX_SAFE_INTEGER,'pixel capacity');if(typeof label!=='string')fail('VALUE','Expected a label');
   if(typeof webglVersioning!=='boolean')fail('OPTIONS','Expected a boolean WebGL upload profile');
-  const describe=textureInspector(T,{maxTextureBytes,maxPixels,imageSnapshots,mediaSnapshots,nativeCube,nativeMedia,features:device?.features??new Set(),float32Filterable:device?.features?.has?.('float32-filterable')===true,
+  const describe=textureInspector(T,{maxTextureBytes,maxPixels,imageSnapshots,mediaSnapshots,nativeTargetDescriptors,nativeCube,nativeMedia,features:device?.features??new Set(),float32Filterable:device?.features?.has?.('float32-filterable')===true,
     maxDimension:device?.limits?.maxTextureDimension2D??32768,maxDimension3D:device?.limits?.maxTextureDimension3D??1,maxLayers:device?.limits?.maxTextureArrayLayers??1});
   const records=new Map(),sources=new Map(),pipelines=new Map(),samplers=new Map();
   let textureBytes=0,disposed=false,terminal=null,busy=false,pending=Promise.resolve(),mipSampler=null,rejectStop,releaseDeviceLoss=null;
@@ -635,6 +638,10 @@ export function createGpuThreeTextures(device,{
       t.update();
     }
     if(r.version===t.version)return;
+    // Target clones receive independent zero-initialized storage. Like the
+    // source Textures.updateTexture target branch, allocation never uploads an
+    // image, generates mips, or invokes the ordinary upload callback.
+    if(d.nativeAllocation==='target'){r.version=t.version;return;}
     const a=r.resource;
     if(a.sourceVersion!==t.source.version){
       if(d.nativeAllocation==='unready'){ /* Keep allocated or GPU-seeded pixels until a ready requested version. */ }

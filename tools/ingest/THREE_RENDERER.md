@@ -1869,6 +1869,44 @@ RenderPipeline recording-device checks cover temporal feedback, mixed-format
 MRT, budgets, queued resizes and borrowed-pair retirement. This volume coverage
 does not extend the browser pixel comparisons above or claim a speedup.
 
+## Native temporal reprojection
+
+The retained `TemporalReprojectNode` now executes its seed, resolve and history
+copies through the native renderer. Its source graph, camera-jitter controls,
+normal/depth histories and accumulation policy remain in the pinned addon.
+Shared pipeline state accepts the source's first view-offset claim whether it
+happens before or after `getSharedContext()`, including an inner effect first
+built by a later material. Subsequent owner replacement or removal remains
+refused. Generated contexts and texture-producing nodes still require their
+existing construction and attachment checks.
+
+The previous-normal texture is a source clone whose public `renderTarget`
+pointer and `isRenderTargetTexture` flag still refer to its origin, although it
+is not an attachment of that target. Ordinary detached 2D color clones now get
+independent GPU storage through the existing sampled-texture owner. They retain
+their public identity and shared `Source` without sharing their writable GPU
+image. Allocation does not upload CPU pixels or invoke `onUpdate`; requested
+versions reallocate, and copies use the existing GPU transfer path. Actual
+attachments and registered PassNode history textures retain target ownership.
+
+Source effect updates may retire their inspected private history textures while
+older frames are queued. A synchronous update scope preserves only those
+already accepted leases until their final use, matching the existing target
+resize lifetime. Ordinary application disposal still invalidates queued uses.
+Cube, array, volume and compressed detached color clones remain outside this
+allocation profile.
+
+The original recurrent-denoiser composition can update its temporal producer
+directly through `NodeFrame`; already inspected nested producers now enter the
+same history scopes while source frame deduplication stays in control. Tests
+cover external denoiser feedback and four queued frames across resize, as well
+as Gaussian blur composed with TRAA or temporal reprojection. Seven lifecycle,
+eight focused pipeline and 87 native-copy checks pass (**102 total**, including
+16 new regressions). The complete pipeline-file run did not finish: the direct
+Node invocation exited with code 137, without an individual assertion result.
+These checks use pinned source classes and recording devices; browser raster
+equivalence and hardware performance remain unmeasured for this extension.
+
 ## Registered native output color spaces
 
 The native `WebGPURenderer` route accepts output spaces registered through the

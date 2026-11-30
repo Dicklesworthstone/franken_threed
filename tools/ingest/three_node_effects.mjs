@@ -27,6 +27,7 @@ export function createThreeNodeEffects(three, renderer, {fail, maxTargets = 64} 
   if (typeof fail !== 'function' || !Number.isSafeInteger(maxTargets) || maxTargets < 1)
     throw new TypeError('Expected native effect limits and an admission error factory');
   let producers = new WeakMap(), sharedContexts = new WeakMap(), pipelineStates = new WeakMap(), contextSerial = 0;
+  const frameUpdates = new WeakMap();
   // PassTextureNode is intentionally not a public namespace export. Its
   // retained TSL factory supplies the exact constructor/prototype identity.
   let passTexturePrototype;
@@ -64,26 +65,51 @@ export function createThreeNodeEffects(three, renderer, {fail, maxTargets = 64} 
   }
 
   function installBuilder(builder) {
-    const sourceSharedContext = builder.getSharedContext;
+    const sourceSharedContext = builder.getSharedContext, sourceBuild = builder.build, states = new Set();
+    let claimState = null;
+    const captureState = state => {
+      const owner = state.viewOffsetOwner;
+      if (pipelineStates.has(state) && pipelineStates.get(state) !== owner &&
+          !(pipelineStates.get(state) === null && claimState === state))
+        fail('PASS', 'A source pipeline cannot replace its captured view-offset owner');
+      pipelineStates.set(state, owner);
+    };
     builder.getSharedContext = function (...args) {
       const value = sourceSharedContext.apply(this, args);
       // Keep the exact object returned by the retained builder. Contexts
       // invented by an application never acquire this construction provenance.
       sharedContexts.set(value, {id: ++contextSerial, entries: Object.entries(value)});
       const state = value.renderPipelineState;
-      if (state?.viewOffsetOwner != null) {
-        const previous = pipelineStates.get(state);
-        if (previous && previous !== state.viewOffsetOwner)
-          fail('PASS', 'A source pipeline cannot replace its captured view-offset owner');
-        pipelineStates.set(state, state.viewOffsetOwner);
+      if (state) {
+        states.add(state);
+        if (state.viewOffsetOwner != null) captureState(state);
       }
       return value;
+    };
+    builder.build = function (...args) {
+      // A composed effect can build its inner material later. Match the source
+      // prebuild context precedence before any material/node setup executes.
+      const context = {...this.context};
+      for (const node of [renderer.contextNode, this.material?.contextNode])
+        if (node?.isContextNode) Object.assign(context, three.ContextNode.prototype.getFlowContextData.call(node));
+      const state = context.renderPipelineState;
+      if (state && pipelineStates.has(state) && pipelineStates.get(state) !== state.viewOffsetOwner)
+        fail('PASS', 'A source pipeline cannot replace its captured view-offset owner');
+      claimState = state?.viewOffsetOwner === null ? state : null;
+      try {
+        const result = sourceBuild.apply(this, args);
+        // Temporal reprojection claims after getSharedContext; TRAA claims
+        // before it. Only a genuine build entered with empty state may make
+        // that first claim, and later non-null owner identity remains sealed.
+        for (const state of states) captureState(state);
+        return result;
+      } finally { claimState = null; }
     };
   }
 
   function inspectPipelineState(state, code = 'PASS') {
     const owner = state?.viewOffsetOwner, captured = state && pipelineStates.get(state);
-    if (owner === null && captured === undefined) return;
+    if (owner === null && (captured === undefined || captured === null)) return;
     // The effect claims this shared state while constructing its source graph,
     // before its PassTextureNode registers the producer. Runtime inspection
     // requires both relationships; assigning a lookalike context is insufficient.
@@ -106,19 +132,35 @@ export function createThreeNodeEffects(three, renderer, {fail, maxTargets = 64} 
 
   function update(node, frame) {
     const record = inspectProducer(node);
-    const run = () => withThreeNativeComputePrerequisites(renderer, () => frame.updateBeforeNode(node));
+    const sourceUpdate = frameUpdates.get(frame) ?? frame.updateBeforeNode;
+    const run = () => withThreeNativeComputePrerequisites(renderer, () => sourceUpdate.call(frame, node));
     if (frame.updateBeforeMap.get(node)?.frameId === frame.frameId) return run();
     if (typeof renderer._targets?.withNativeEffectTargets !== 'function')
       fail('PASS', 'Native effects require the renderer target-generation owner');
     const state = three.RendererUtils.saveRendererState(renderer);
     const fields = Object.fromEntries(['autoClearColor', 'autoClearDepth', 'autoClearStencil',
       'transparent', 'opaque', 'lighting', 'contextNode'].map(key => [key, renderer[key]]));
-    try { return renderer._targets.withNativeEffectTargets(record.targets, run); }
+    const textures = Object.values(Object.getOwnPropertyDescriptors(node)).map(descriptor => descriptor.value)
+      .filter(value => value instanceof three.Texture && renderer._targets.isDetachedColorTexture?.(value));
+    const outer = !frameUpdates.has(frame);
+    if (outer) {
+      // Retained composites can update another producer directly through the
+      // NodeFrame. Keep its source update/deduplication while giving inspected
+      // nested producers the same generation scopes as scheduled producers.
+      frameUpdates.set(frame, sourceUpdate);
+      frame.updateBeforeNode = function (child) {
+        return producers.has(child) ? update(child, this) : sourceUpdate.call(this, child);
+      };
+    }
+    try {
+      return renderer._targets.withNativeEffectTargets(record.targets, () => textures.length
+        ? renderer._getSampledTextureInputs().withNativeEffectTextures(textures, run) : run());
+    }
     catch (error) {
       Object.assign(renderer, fields);
       three.RendererUtils.restoreRendererState(renderer, state);
       throw error;
-    }
+    } finally { if (outer) { frame.updateBeforeNode = sourceUpdate; frameUpdates.delete(frame); } }
   }
 
   return {

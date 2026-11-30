@@ -32,8 +32,12 @@ export function withStorageTextureCopies(Base) {
       // inherited method suppresses that installation, so super cannot reach it.
       // Keep WebGL/depth and pre-initialization behavior on that original path.
       // Initialized native color copies additionally address faces and layers.
-      const nativeTargets = this.isWebGPURenderer && this._initialized && targetColor(source) && targetColor(destination);
-      if (!nativeTargets && ordinaryTargetTexture(source) && ordinaryTargetTexture(destination) &&
+      const native = this.isWebGPURenderer && this._initialized;
+      const detachedSource = native && this._targets?.isDetachedColorTexture?.(source) === true;
+      const detachedDestination = native && this._targets?.isDetachedColorTexture?.(destination) === true;
+      const sourceTarget = targetColor(source) && !detachedSource, destinationTarget = targetColor(destination) && !detachedDestination;
+      const nativeTargets = native && sourceTarget && destinationTarget;
+      if (!nativeTargets && !detachedSource && !detachedDestination && ordinaryTargetTexture(source) && ordinaryTargetTexture(destination) &&
           typeof this._transfers?.copyTexture === 'function') {
         this._transfers.copyTexture(source, destination, region, position, sourceLevel, destinationLevel)
           .catch(error => { this._deferredError ??= error; });
@@ -55,20 +59,20 @@ export function withStorageTextureCopies(Base) {
       let request;
       if (nativeTargets) {
         request = captureTargetColorCopy(this, source, destination, sourceRegion(), position, sourceLevel, destinationLevel);
-      } else if (targetColor(source) && destination?.isStorageTexture) {
+      } else if (sourceTarget && destination?.isStorageTexture) {
         request = captureTargetToStorageCopy(this, source, destination, sourceRegion(), position, sourceLevel, destinationLevel);
-      } else if (source?.isStorageTexture && targetColor(destination)) {
+      } else if (source?.isStorageTexture && destinationTarget) {
         request = captureStorageToTargetCopy(this, source, destination, sourceRegion(), position, sourceLevel, destinationLevel);
       } else if (source?.isStorageTexture && destination?.isStorageTexture) {
         const owner = this._storageTextures;
         const copy = owner.captureCopy(source, destination, sourceRegion(), position, sourceLevel, destinationLevel);
         request = {issue: () => { owner.copy(copy); }};
-      } else if ((source?.isStorageTexture || targetColor(source)) && destination?.isTexture &&
-          !destination.isStorageTexture && !destination.isRenderTargetTexture && !destination.isDepthTexture && !destination.isFramebufferTexture) {
+      } else if ((source?.isStorageTexture || sourceTarget) && destination?.isTexture &&
+          !destination.isStorageTexture && (!destination.isRenderTargetTexture || detachedDestination) && !destination.isDepthTexture && !destination.isFramebufferTexture) {
         copySampledTexture(this, source, destination, sourceRegion(), position, sourceLevel, destinationLevel, rejected);
         this.inspector?.copyTextureToTexture?.(source, destination);
         return;
-      } else if (source?.isTexture && !source.isStorageTexture && !source.isRenderTargetTexture &&
+      } else if (source?.isTexture && !source.isStorageTexture && (!source.isRenderTargetTexture || detachedSource) &&
           (destination?.isStorageTexture || destination?.isRenderTargetTexture || destination?.isTexture)) {
         copySampledTexture(this, source, destination, sourceRegion(), position, sourceLevel, destinationLevel, rejected);
         this.inspector?.copyTextureToTexture?.(source, destination);

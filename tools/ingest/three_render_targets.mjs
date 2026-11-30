@@ -1435,6 +1435,16 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
     // Raw transfers need ownership without admitting a sampled/filtering use.
     // This also resolves constructors that leave the public owner pointer null.
     getTextureTarget(texture) { live(); return textureTarget(texture); },
+    // Texture.copy retains renderTarget even when the copy is an independent
+    // GPU image. Actual attachments and registered pass histories keep their
+    // target generations; a detached copy must own separate sampled storage.
+    isDetachedColorTexture(texture) {
+      live();
+      const target = textureTarget(texture);
+      return texture?.isRenderTargetTexture === true && !texture.isDepthTexture && !texture.isStorageTexture &&
+        target !== null && !target.textures?.includes(texture) &&
+        !Object.values(nativePasses.get(target)?._previousTextures ?? {}).includes(texture);
+    },
     // Retained shadow/pass updates and declared private effect targets enter
     // these scopes.
     // Public setSize()/dispose() outside the synchronous operation still

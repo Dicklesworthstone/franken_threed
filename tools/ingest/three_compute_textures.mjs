@@ -39,6 +39,8 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
   const copyDestinations = new WeakSet();
   const samplerHistories = new WeakMap();
   const leases = new WeakSet(), imageSnapshots = new WeakMap(), mediaSnapshots = new WeakMap();
+  const nativeTargetDescriptors = new WeakSet();
+  const nativeRetirements = new Set();
   let captureState = null;
   let targetInputs = null;
   let framebufferInputs = null;
@@ -57,11 +59,12 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
     if (typeof targetFactory !== 'function') fail('SOURCE', 'Native render-target inputs require the renderer target owner');
     return targetInputs ??= targetFactory();
   };
-  const isTarget = binding => binding?.texture?.isRenderTargetTexture === true ||
+  const isDetachedColor = texture => texture?.isRenderTargetTexture === true && targets().isDetachedColorTexture?.(texture) === true;
+  const isTarget = binding => binding?.texture?.isRenderTargetTexture === true && !isDetachedColor(binding.texture) ||
     binding?.texture?.isDepthTexture === true && binding.texture.renderTarget != null;
   let pool = null, disposed = false, snapshotBytes = 0, resolving = false, poolDirty = false;
   const live = () => { if (disposed) fail('DISPOSED', 'Compute texture inputs are disposed'); };
-  const sourcePool = () => { live(); return pool ??= poolFactory({imageSnapshots, mediaSnapshots}); };
+  const sourcePool = () => { live(); return pool ??= poolFactory({imageSnapshots, mediaSnapshots, nativeTargetDescriptors}); };
   const isStorage = binding => binding?.texture?.isStorageTexture === true;
   function allocationImage({width, height, layers, cube, layered}) {
     const image = {width, height, data: null, ...(layered ? {depth: layers} : {})};
@@ -71,7 +74,7 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
     live();
     const t = binding?.texture;
     if (!t || !(t.isTexture || t.isDataTexture || t.isDataArrayTexture || t.isData3DTexture || t.isCompressedTexture || t.isCubeTexture) ||
-        t.isRenderTargetTexture)
+        t.isRenderTargetTexture && !isDetachedColor(t))
       fail('SOURCE', 'Compute sampled inputs require ready source data, decoded images or canvases');
     if (binding.store) fail('ACCESS', 'Source textures are read-only compute inputs; use StorageTexture for writes');
     if (!binding.isSampler && !binding.isSampledTexture) fail('BINDING', 'Expected a source texture or sampler binding');
@@ -83,6 +86,9 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
       return sourcePool().inspect(destination.texture, {initialize});
     }
     let input = t;
+    if (isDetachedColor(t)) {
+      input = privateDescriptor(t); input.source = t.source; input.mipmaps = t.mipmaps;
+    }
     const accepted = current.get(t);
     // The source checks Texture.version before image readiness. Loading an
     // image or toggling dataReady without needsUpdate cannot replace either a
@@ -96,7 +102,7 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
     if (accepted?.alive && accepted.native2D && !accepted.nativeMedia &&
         accepted.version === t.version && accepted.source !== t.source)
       return sourcePool().inspect(accepted.texture, {initialize: true});
-    if (accepted?.alive && accepted.nativeAllocation !== 'default' &&
+    if (accepted?.alive && !isDetachedColor(t) && accepted.nativeAllocation !== 'default' &&
         t.source?.dataReady === false && t.version > 0 && !t.isVideoTexture && !t.isCompressedTexture) {
       // A no-data update keeps its existing physical extent. Sampler changes
       // still belong to the new binding; the CPU image cannot resize storage.
@@ -288,6 +294,15 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
   function watch(original) {
     if (watches.has(original)) return;
     const listener = () => {
+      if (nativeRetirements.has(original)) {
+        // Source effect restarts replace private history images synchronously,
+        // after older frames have already accepted them. Detach only future
+        // captures; the existing leases retire their GPU residency on release.
+        current.delete(original); copyDestinations.delete(original);
+        for (const record of records) if (record.original === original && record.refs === 0 &&
+            !captureState?.records.has(record)) retire(record);
+        syncPool(); return;
+      }
       // A texture's dispose event invalidates queued uses, not just future ones.
       for (const record of records) if (record.original === original) retire(record);
       copyDestinations.delete(original);
@@ -302,6 +317,7 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
     const descriptors = Object.getOwnPropertyDescriptors(original);
     for (const key of ['source', 'image', 'mipmaps', 'updateRanges', 'layerUpdates', '_listeners', 'onUpdate']) delete descriptors[key];
     const texture = Object.create(Object.getPrototypeOf(original), descriptors);
+    if (nativeTargetDescriptors.has(original) || isDetachedColor(original)) nativeTargetDescriptors.add(texture);
     texture.updateRanges = []; texture.onUpdate = null;
     if (original.layerUpdates instanceof Set) texture.layerUpdates = new Set();
     return texture;
@@ -577,7 +593,7 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
     }
     const shape = describe(binding, {copyDestination}), original = binding.texture;
     let record = current.get(original);
-    const privateDestination = copyDestination || copyDestinations.has(original);
+    const privateDestination = copyDestination || copyDestinations.has(original) || shape.nativeAllocation === 'target';
     const unchanged = record && record.key === shape.key && (privateDestination || record.source === original.source ||
       record.nativeAllocation || record.native2D && !record.nativeMedia) &&
       record.version === original.version;
@@ -609,7 +625,7 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
         // Even a full host upload of a layered mip allocation only writes level
         // zero. Keep higher GPU-produced levels across compatible sampler and
         // base-pixel updates, including pending copies earlier in the FIFO.
-        const preserveMips = shape.reservedMips > 1 && record &&
+        const preserveMips = shape.nativeAllocation !== 'target' && shape.reservedMips > 1 && record &&
           ['width', 'height', 'layers', 'levels', 'viewDimension', 'format'].every(key => shape[key] === record[key]);
         if (!replacement.copyBase && record?.privateDestination && (partial || preserveMips)) {
           replacement.copyBase = record; record.refs++;
@@ -751,6 +767,18 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
   }
   return {
     layoutOf, captureBinding, captureShared, captureCopyDestination,
+    withNativeEffectTextures(textures, run) {
+      live();
+      if (!Array.isArray(textures) || textures.length > 64 || typeof run !== 'function' ||
+          textures.some(texture => !isDetachedColor(texture) || nativeRetirements.has(texture)))
+        fail('SOURCE', 'Expected detached source effect textures and a synchronous update');
+      for (const texture of textures) nativeRetirements.add(texture);
+      try {
+        const result = run();
+        if (result?.then) fail('ASYNC_USE', 'Native effect texture scopes cannot cross an await');
+        return result;
+      } finally { for (const texture of textures) nativeRetirements.delete(texture); }
+    },
     // Only GPU-authored storage can share compute-before-parent residency.
     // CPU uploads, render targets and framebuffer histories keep their existing
     // ordering boundaries; an ordinary sampled lease never acquires this proof.

@@ -884,7 +884,7 @@ export function withThreeCompute(Base, THREE) {
       else check(this);
       if (!this._device) fail('DEVICE', 'Initialize the renderer before capturing sampled texture inputs');
       return this._sampledTextureInputs ??= createThreeComputeTextures({storage: this._storageTextures,
-        poolFactory: ({imageSnapshots, mediaSnapshots}) => createGpuThreeTextures(this._device, {three: THREE, imageSnapshots, mediaSnapshots,
+        poolFactory: ({imageSnapshots, mediaSnapshots, nativeTargetDescriptors}) => createGpuThreeTextures(this._device, {three: THREE, imageSnapshots, mediaSnapshots, nativeTargetDescriptors,
           nativeCube: this._shaderEncodedOutput !== true, nativeMedia: this._shaderEncodedOutput !== true}),
         targetFactory: () => createThreeComputeTargets({targets: this._targets, device: this._device,
           signal: this._targetLifetime.signal}),

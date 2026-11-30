@@ -22,7 +22,8 @@ function captureDestination(renderer, texture, level, inputs) {
       preflight: () => storage.validateAllocations([entry]),
       withTexture: (run, validation) => storage.withTexture(entry, run, write, {validation})};
   }
-  if (texture?.isTexture === true && !texture.isRenderTargetTexture && !texture.isDepthTexture && !texture.isFramebufferTexture) {
+  if (texture?.isTexture === true && (!texture.isRenderTargetTexture || renderer._targets?.isDetachedColorTexture?.(texture)) &&
+      !texture.isDepthTexture && !texture.isFramebufferTexture) {
     if (renderer.isWebGPURenderer !== true || renderer._shaderEncodedOutput === true)
       fail('ROUTE', 'Ordinary sampled copy destinations require the native WebGPU renderer surface');
     const lease = inputs.captureCopyDestination(texture, level);
@@ -107,7 +108,7 @@ function captureProducedSource(renderer, texture) {
         return () => texture.removeEventListener('dispose', disposed);
       }};
   }
-  if (!texture?.isRenderTargetTexture) return null;
+  if (!texture?.isRenderTargetTexture || renderer._targets?.isDetachedColorTexture?.(texture)) return null;
   if (!renderer._targets) fail('DEVICE', 'Initialize the target owner before copying');
   let release;
   try {

@@ -12,6 +12,8 @@ import {gaussianBlur} from '../../upstream/three.js/examples/jsm/tsl/display/Gau
 import {ssgi} from '../../upstream/three.js/examples/jsm/tsl/display/SSGINode.js';
 import {traa} from '../../upstream/three.js/examples/jsm/tsl/display/TRAANode.js';
 import {ssr} from '../../upstream/three.js/examples/jsm/tsl/display/SSRNode.js';
+import {temporalReproject} from '../../upstream/three.js/examples/jsm/tsl/display/TemporalReprojectNode.js';
+import {recurrentDenoise} from '../../upstream/three.js/examples/jsm/tsl/display/RecurrentDenoiseNode.js';
 
 const Renderer = createWebGPURendererClass(T), N = T.TSL;
 const drain = async renderer => { while (renderer._drain) await renderer._drain; };
@@ -78,6 +80,97 @@ function traaPipeline(t, f, Pipeline = T.RenderPipeline) {
   t.after(() => { pipeline.dispose(); effect.dispose(); pass.dispose(); });
   return {pass, effect, pipeline};
 }
+
+function temporalPipeline(t, f, feedback = false) {
+  const pass = N.pass(f.scene, f.camera);
+  pass.setMRT(N.mrt({output: N.output, normal: N.vec4(N.packNormalToRGB(N.normalView).rgb, N.float(.45)), velocity: N.velocity}));
+  const color = pass.getTextureNode(), depth = pass.getTextureNode('depth'), normal = pass.getTextureNode('normal');
+  const effect = temporalReproject(color, depth, normal, pass.getTextureNode('velocity'), f.camera,
+    {mode: feedback ? 'specular' : 'diffuse', accumulate: !feedback});
+  const denoise = feedback ? recurrentDenoise(effect, f.camera,
+    {depth, normal, raw: color, mode: 'specular', accumulate: true}) : null;
+  if (denoise) effect.setHistoryTexture(denoise);
+  // The retained SSR denoise example composes its scene color with denoised
+  // output, ensuring the scene inputs update before the temporal feedback.
+  const pipeline = new T.RenderPipeline(f.renderer, denoise ? N.vec4(color.rgb.add(denoise.rgb), 1) : effect);
+  t.after(() => { pipeline.dispose(); denoise?.dispose(); effect.dispose(); pass.dispose(); });
+  return {pass, effect, denoise, pipeline};
+}
+
+test('queued TemporalReproject preserves private normal history through source resize', async t => {
+  const f = fixture(t); await f.renderer.init();
+  const {pass, effect, pipeline} = temporalPipeline(t, f), histories = [];
+  const updateBefore = f.renderer._nodes.nodeFrame.updateBeforeNode;
+  for (let frame = 0; frame < 4; frame++) {
+    if (frame === 2) f.renderer.setSize(32, 24, false);
+    f.renderer._nodes.nodeFrame.update(); pipeline.render();
+    const history = effect._previousNormalTexture;
+    histories.push(history);
+    assert.equal(history.isRenderTargetTexture, true);
+    assert.equal(history.renderTarget, pass.renderTarget);
+    assert.equal(history.source, pass.getTexture('normal').source);
+    assert.ok(!pass.renderTarget.textures.includes(history));
+    assert.equal(f.renderer._nodes.nodeFrame.updateBeforeNode, updateBefore);
+  }
+  await drain(f.renderer); await f.renderer.waitForGPU();
+  assert.equal(histories[0], histories[1]); assert.equal(histories[2], histories[3]);
+  assert.notEqual(histories[0], histories[2]);
+  const normalCopies = f.device.textureCopies.filter(copy => copy.destination.texture.label === 'f3d-three-textures');
+  assert.equal(normalCopies.length, 4);
+  assert.deepEqual(normalCopies.map(copy => [copy.destination.texture.width, copy.destination.texture.height]),
+    [[64, 48], [64, 48], [32, 24], [32, 24]]);
+  assert.equal(normalCopies[0].destination.texture, normalCopies[1].destination.texture);
+  assert.notEqual(normalCopies[0].destination.texture, normalCopies[2].destination.texture);
+  assert.ok(normalCopies.every(copy => copy.source.texture !== copy.destination.texture));
+  const reads = nativeDraws(f.device).flatMap(textures);
+  assert.ok(normalCopies.every(copy => reads.some(view => view.texture === copy.destination.texture)),
+    'resolves sample the same private GPU normal history written by source copies');
+  assert.equal(pipeline._contextData.renderPipelineState.viewOffsetOwner, effect);
+  assert.equal(pipeline._contextData.onBeforePipelineCallbacks.length, 1);
+  assert.equal(pipeline._contextData.onAfterPipelineCallbacks.length, 1);
+  assert.equal(f.device.textureWrites.length, 0); assert.equal(f.renderer._deferredError, null);
+  assert.equal(f.renderer._nodeCaptureBytes, 0);
+});
+
+test('recurrent denoising retains external temporal history and nested source updates across queued resize', async t => {
+  const f = fixture(t); await f.renderer.init();
+  const {effect, denoise, pipeline} = temporalPipeline(t, f, true);
+  const updateBefore = f.renderer._nodes.nodeFrame.updateBeforeNode;
+  for (let frame = 0; frame < 4; frame++) {
+    if (frame === 2) f.renderer.setSize(32, 24, false);
+    f.renderer._nodes.nodeFrame.update(); pipeline.render();
+    assert.equal(effect._historyTextureNode.value, denoise.getRenderTarget().texture);
+    assert.equal(f.renderer._nodes.nodeFrame.updateBeforeNode, updateBefore);
+    assert.equal(f.renderer._nodes.nodeFrame.updateBeforeMap.get(effect).frameId, f.renderer._nodes.nodeFrame.frameId);
+  }
+  await drain(f.renderer); await f.renderer.waitForGPU();
+  const normalCopies = f.device.textureCopies.filter(copy => copy.destination.texture.label === 'f3d-three-textures');
+  assert.deepEqual(normalCopies.map(copy => [copy.destination.texture.width, copy.destination.texture.height]),
+    [[64, 48], [64, 48], [32, 24], [32, 24]]);
+  assert.equal(new Set(normalCopies.map(copy => copy.destination.texture)).size, 2);
+  assert.equal(effect._externalHistoryTexture, denoise.getRenderTarget().texture);
+  assert.equal(pipeline._contextData.renderPipelineState.viewOffsetOwner, effect);
+  assert.equal(pipeline._contextData.onBeforePipelineCallbacks.length, 1);
+  assert.equal(pipeline._contextData.onAfterPipelineCallbacks.length, 1);
+  assert.equal(f.device.textureWrites.length, 0); assert.equal(f.renderer._deferredError, null);
+  assert.equal(f.renderer.getRenderTarget(), null); assert.equal(f.renderer._nodeCaptureBytes, 0);
+});
+
+test('composed blur permits the first temporal owner claim during its later source material build', async t => {
+  for (const makePipeline of [traaPipeline, temporalPipeline]) {
+    const f = fixture(t); await f.renderer.init();
+    const {effect, pipeline} = makePipeline(t, f), blur = gaussianBlur(effect);
+    t.after(() => blur.dispose()); pipeline.outputNode = blur;
+    for (let frame = 0; frame < 2; frame++) {
+      f.renderer._nodes.nodeFrame.update(); pipeline.render(); await drain(f.renderer);
+      assert.equal(pipeline._contextData.renderPipelineState.viewOffsetOwner, effect);
+      assert.equal(pipeline._contextData.onBeforePipelineCallbacks.length, 1);
+      assert.equal(pipeline._contextData.onAfterPipelineCallbacks.length, 1);
+    }
+    assert.ok(nativeDraws(f.device).length > 0);
+    assert.equal(f.renderer._deferredError, null); assert.equal(f.renderer._nodeCaptureBytes, 0);
+  }
+});
 
 for (const stochastic of [false, true]) test(`native SSR starts from its cold authored mip target (stochastic ${stochastic})`, async t => {
   const f = fixture(t); await f.renderer.init();

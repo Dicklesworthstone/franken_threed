@@ -90,6 +90,7 @@ export function createThreeComputeTargets({targets, device, signal = null,
   }
   return {
     owns(snapshot) { return leases.has(snapshot); },
+    isDetachedColorTexture(texture) { live(); return targets.isDetachedColorTexture?.(texture) === true; },
     layoutOf(binding) { return describe(binding, false).layout; },
     sampleData(texture) { return describe({texture, isSampledTexture: true}, false).source.sampleData; },
     captureBinding(binding) {
