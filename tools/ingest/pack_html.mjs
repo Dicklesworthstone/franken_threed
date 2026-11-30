@@ -648,6 +648,7 @@ export function packHtml(
       resolveImportedString: sourceType === "module" ? importedStrings(from) : null,
     });
     const documentFetchSites = new Map(documentFetch.sites.map(site => [site.node, site]));
+    const documentFetchArguments = new Set();
     documentFetchMutated ||= Boolean(documentFetch.hostMutated);
     documentRequestMutated ||= Boolean(documentFetch.requestMutated);
     const replacements = [],
@@ -1130,6 +1131,10 @@ export function packHtml(
             fail("FETCH_URL", `${from}: external or unmapped document-root fetches require the normal networked build`);
           documentFetchUsed = true;
           documentRequestUsed ||= Boolean(request.request);
+          // Several fetches can consume one private const Request. Its URL
+          // still evaluates once, at the original constructor, not per use.
+          if (documentFetchArguments.has(request.argument)) return;
+          documentFetchArguments.add(request.argument);
           const mapping = request.candidates.map(value =>
             [value, assetFor(local(value, base), false, true)]);
           // Only the argument changes. Keep its effects/TDZ behavior, the

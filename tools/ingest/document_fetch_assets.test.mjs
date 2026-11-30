@@ -141,6 +141,106 @@ test('direct native Request discovery preserves URL leaves and rejects unproved 
   ]) assert.equal(analyzeDocumentFetch(source, {sourceType:'script'}).requestMutated, false, source);
 });
 
+test('private const Request discovery follows lexical aliases and retains construction boundaries', () => {
+  const source = `const uri=choice?'left.json':'right.json';
+    const request=(effect(),new Request((effect(),uri),{method:'GET'}));
+    const alias=(effect(),request);fetch((effect(),alias));fetch(request);
+    function nested(value=fetch(request)){var request;fetch(request);}
+    function shadow(request){fetch(request);}
+    {let request;fetch(request);}
+    try{throw 0}catch(request){fetch(request);}
+    for(const request of requests){fetch(request);}`;
+  const sites = analyzeDocumentFetch(source).sites;
+  assert.equal(sites.length, 3);
+  assert.ok(sites.every(site => site.admitted));
+  assert.ok(sites.every(site => site.argument === sites[0].argument && site.request === sites[0].request));
+  assert.equal(source.slice(sites[0].argument.start, sites[0].argument.end), 'effect(),uri');
+  assert.deepEqual(sites[0].candidates, ['left.json', 'right.json']);
+  const tdz = analyzeDocumentFetch(`fetch(request);const request=new Request('data.json');`).sites;
+  assert.equal(tdz[0].admitted, true, 'discovery leaves the earlier TDZ read and later construction in place');
+  for (const suffix of [
+    `request.url;fetch(request);`, `request.headers.set('x','changed');fetch(request);`,
+    `consume(request);fetch(request);`, `const alias=request;globalThis.exposed=alias;fetch(request);`,
+    `export {request};fetch(request);`, `export default request;fetch(request);`,
+    `fetch(request,{method:'POST'});fetch(request);`, `fetch(request,options);fetch(request);`,
+    `fetch?.(request);fetch(request);`, `request=other;fetch(request);`,
+    `await request;fetch(request);`, `eval('request.url');fetch(request);`,
+  ]) {
+    const found = analyzeDocumentFetch(`const request=new Request('data.json');${suffix}`).sites;
+    assert.ok(found.length > 0 && found.every(site => !site.admitted && site.reason === 'request-escape'), suffix);
+  }
+  assert.equal(analyzeDocumentFetch(`export const request=new Request('data.json');fetch(request);`).sites[0].admitted, false);
+  assert.equal(analyzeDocumentFetch(`const request=new Request('data.json');fetch(request);`, {sourceType:'script'}).sites[0].admitted,
+    false, 'classic lexical bindings remain observable to other document scripts');
+  assert.deepEqual(analyzeDocumentFetch(`let request=new Request('data.json');fetch(request);`).sites, []);
+});
+
+test('private Request aliases execute unchanged in source, relocated and offline packed applications', async () => {
+  const json = '{"answer":42}', integrity = 'sha256-' + createHash('sha256').update(json).digest('base64');
+  const f = fixture({
+    'index.html': '<script type="module" src="src/main.mjs"></script>',
+    'src/main.mjs': `export async function run(){const log=[];
+      async function load(left){const uri=left?'data/left.json?v=1#chosen':'data/right.json';
+        const request=(log.push('construct'),new Request((log.push('url'),uri),
+          (log.push('options'),{method:(log.push('method'),'get'),headers:{'x-source':'request'},
+          integrity:${JSON.stringify(integrity)}})));
+        const alias=(log.push('alias'),request);
+        const first=await fetch((log.push('first'),alias),(log.push('first-options'),{headers:{'x-source':'override'}}));
+        const second=await globalThis.fetch(request,(log.push('second-options'),{credentials:'omit'}));
+        const clone=first.clone();
+        return [uri,await first.json(),await clone.text(),await second.json(),first.bodyUsed];}
+      const left=await load(true),right=await load(false),controller=new AbortController();
+      const abortedRequest=new Request('data/left.json',{signal:controller.signal});
+      controller.abort('source-abort');let aborted=false,invalidBody=false,tdz=false;
+      try{await fetch(abortedRequest)}catch(error){aborted=error==='source-abort'}
+      try{const invalid=new Request('data/left.json',{method:'GET',body:'invalid'});await fetch(invalid)}
+      catch(error){invalidBody=error instanceof TypeError}
+      try{await fetch(early);const early=new Request('data/left.json')}catch(error){tdz=error instanceof ReferenceError}
+      const overriddenRequest=new Request('data/left.json',{signal:controller.signal,
+        integrity:'sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='});
+      const overridden=await fetch(overriddenRequest,{signal:new AbortController().signal,integrity:${JSON.stringify(integrity)}});
+      return {left,right,log,aborted,invalidBody,tdz,overridden:await overridden.json()};}`,
+    'data/left.json': json, 'data/right.json': json,
+  });
+  const directFile = path.join(f.root, 'direct.html');
+  packHtml(f.entry, directFile);
+  const direct = application(fs.readFileSync(directFile, 'utf8'), f.source);
+  const built = await buildApplication(f.entry, f.out);
+  for (const name of ['data/left.json', 'data/right.json'])
+    assert.deepEqual(fs.readFileSync(path.join(f.out, name)), fs.readFileSync(path.join(f.source, name)));
+  const sourceHost = await host(f.source);
+  let expected;
+  try { expected = await execute({...application(fs.readFileSync(f.entry, 'utf8'), f.source), base:sourceHost.base}); }
+  finally { await sourceHost.close(); }
+  fs.renameSync(f.source, path.join(f.root, 'source-unavailable'));
+  const relocated = path.join(f.root, 'relocated'); fs.renameSync(f.out, relocated);
+  const builtEntry = path.join(relocated, built.htmlFile), builtHost = await host(relocated);
+  try {
+    assert.deepEqual(await execute({...application(fs.readFileSync(builtEntry, 'utf8'), relocated), base:builtHost.base}), expected);
+  } finally { await builtHost.close(); }
+  packHtml(builtEntry, f.packed);
+  const packed = application(fs.readFileSync(f.packed, 'utf8'), relocated);
+  fs.renameSync(relocated, path.join(f.root, 'build-unavailable'));
+  assert.deepEqual(await execute(direct), expected);
+  assert.deepEqual(await execute(packed), expected);
+  const order = ['construct','url','options','method','alias','first','first-options','second-options'];
+  assert.deepEqual(expected.log, [...order, ...order]);
+  assert.ok(expected.aborted && expected.invalidBody && expected.tdz);
+  assert.deepEqual(expected.overridden, {answer:42});
+});
+
+test('observed and escaped Request aliases retain the host route and block standalone publication', async () => {
+  for (const extra of ['request.url;', 'globalThis.saved=request;', "fetch(request,{method:'POST'});"]) {
+    const f = fixture({'index.html':'<script type="module" src="main.mjs"></script>',
+      'main.mjs':`const request=new Request('data.json');${extra}fetch(request);`, 'data.json':'{}'});
+    const built = await buildApplication(f.entry, f.out);
+    assert.equal(fs.existsSync(path.join(f.out, 'data.json')), false);
+    assert.ok(fs.existsSync(path.join(f.out, built.htmlFile)), 'ordinary networked output remains available');
+    assert.throws(() => packHtml(f.entry, f.packed), {code:'FETCH_URL'});
+    assert.equal(fs.existsSync(f.packed), false);
+  }
+});
+
 test('native Request resources execute in source, emitted and offline packed applications', async () => {
   const json = '{"answer":42}', integrity = 'sha256-' + createHash('sha256').update(json).digest('base64');
   const f = fixture({

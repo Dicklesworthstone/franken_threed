@@ -380,8 +380,16 @@ also close finite URL choices, including document classic scripts and native
 global-qualified constructors. Only the constructor's URL operand is rewritten;
 Request creation, inner and outer options, abort/integrity overrides and native
 constructor failures retain their source ordering and host implementation.
-Shadowed or replaced constructors, existing Request values, constructor/fetch
-aliases and runtime-selected URLs keep the existing host path; their closure is
+Module-local `const` Request allocations and immutable aliases also close when
+every object use is a native GET fetch or another confined const alias. Repeated
+fetches share the original Request and one constructor URL mapping; the build
+does not recreate the object or move its initialization. URL/property reads,
+exports, opaque consumers, mutation, mixed methods and unknown fetch options
+keep the Request on its host route and prevent standalone embedding. Classic
+script bindings remain host-owned because other scripts can observe them.
+
+Shadowed or replaced constructors, other existing Request values, constructor/fetch
+function aliases and runtime-selected URLs keep the existing host path; their closure is
 not newly proved. Remote requests and origin-root requests without an explicit
 `documentRoot` still need ordinary deployment. Embedded Response URLs are data URLs; server HTTP headers, cache
 behavior and live endpoints are not reproduced by this static-resource mode.
@@ -397,6 +405,9 @@ The Request extension uses the same source/emitted/packed execution comparison
 with actual native Request and fetch in packed output. It covers finite choices,
 classic scripts, response clones, failed construction, aborts and integrity,
 including outer fetch overrides. No new browser run is claimed for that extension.
+The const Request comparison additionally executes direct-packed and relocated
+build-then-pack artifacts, verifies one construction across repeated fetches,
+and preserves alias effects, TDZ errors and aborted-request overrides.
 
 An independent Chrome 151.0.7922.34 run opens that packed HTML with the browser
 offline, both original trees unavailable, and no fetch or response interception.
