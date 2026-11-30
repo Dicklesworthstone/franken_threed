@@ -1551,7 +1551,8 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
             if (passCameraRequired && (materialFrame.instanceFrame.deformations?.size || materialFrame.instanceFrame.lods?.size)) matricesUpdated = true;
           }
           if (requiredShadows) {
-            materialFrame.shadowFrame = requiredShadows.capture(materialFrame.instanceFrame, camera);
+            materialFrame.shadowFrame = requiredShadows.capture(materialFrame.instanceFrame, camera, {
+              captureTexture: texture => this._capturePMREMTexture(texture, null, 'Pass shadow')});
             materialFrame.values += requiredShadows.values; this._materialCaptureValues += requiredShadows.values;
             matricesUpdated = true;
           }
@@ -1981,6 +1982,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       if (request.programFrame) delete request.programFrame.uniformSnapshots;
       if (request.materialFrame) {
         request.materialFrame.instanceFrame?.release();
+        request.materialFrame.shadowFrame?.release();
         this._materialCaptureValues -= request.materialFrame.values; request.materialFrame = null;
       }
       if (request.nodeFrame) {
@@ -2014,6 +2016,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
         const captured = request.nodeFrame;
         if (request.pmremInput?.owner.preparation([request.pmremInput.lease])) return this._defer(request);
         if (request.snapshot?.preparation?.()) return this._defer(request);
+        if (request.materialFrame?.shadowFrame?.preparation()) return this._defer(request);
         if (captured?.textureOwner?.preparation(captured.textureUses)) return this._defer(request);
         this._submit(request); request.materialFrame?.instanceFrame?.publishLod(); request.materialFrame?.shadowFrame?.publish(); this._releaseRequest(request);
       }
@@ -2281,6 +2284,8 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
         if (request?.pmremInput) await request.pmremInput.owner.preparation([request.pmremInput.lease]);
         const snapshotPreparation = request?.snapshot?.preparation?.();
         if (snapshotPreparation) await snapshotPreparation;
+        const shadowPreparation = request?.materialFrame?.shadowFrame?.preparation();
+        if (shadowPreparation) await shadowPreparation;
         if (request?.nodeCaptureDeferred) {
           // The source's async-before-init path observes scene inputs at this
           // boundary. Refresh the selector before callbacks so fixed background

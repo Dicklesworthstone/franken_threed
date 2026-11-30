@@ -278,10 +278,11 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
       hierarchy.set(view, hierarchy.get(source)); visibility.set(view, visibility.get(source));
       layers.set(view, layers.get(source)); orders.set(view, orders.get(source));
       let materials = frame.objects.get(source);
-      if (deformationObjects.has(source)) {
+      if (required || deformationObjects.has(source)) {
         // WebGL projects a skinned mesh (updating its skeleton) before it
         // selects visible materials. An unselected material must not prepare
-        // an index/atlas that the source never consumed for this request.
+        // an index/atlas or texture that the source never consumed for this
+        // required pass. Rigid captures have the same material visibility gate.
         materials = Array.isArray(materials) ? materials.map(material => material?.visible ? material : null)
           : materials?.visible ? materials : null;
       }

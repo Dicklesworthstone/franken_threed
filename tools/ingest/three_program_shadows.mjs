@@ -133,7 +133,7 @@ export function createThreeProgramShadows({three: T, device, support, bindingOf,
   maxDraws = 4096, maxGeometryBytes = 256 * 1024 * 1024}) {
   const maxTextureSize = device.limits.maxTextureDimension2D ?? 8192;
   const depthMaterialBase = new T.MeshDepthMaterial(), distanceMaterialBase = new T.MeshDistanceMaterial();
-  const materialCache = {}, distanceLights = new WeakMap();
+  const materialCache = {}, materialListeners = new Map(), distanceLights = new WeakMap();
   const shadowSide = {[T.FrontSide]: T.BackSide, [T.BackSide]: T.FrontSide, [T.DoubleSide]: T.DoubleSide};
   const cubeDirections = [new T.Vector3(1, 0, 0), new T.Vector3(-1, 0, 0), new T.Vector3(0, 1, 0), new T.Vector3(0, -1, 0), new T.Vector3(0, 0, 1), new T.Vector3(0, 0, -1)];
   const cubeUps = [new T.Vector3(0, -1, 0), new T.Vector3(0, -1, 0), new T.Vector3(0, 0, 1), new T.Vector3(0, 0, -1), new T.Vector3(0, -1, 0), new T.Vector3(0, -1, 0)];
@@ -173,6 +173,7 @@ export function createThreeProgramShadows({three: T, device, support, bindingOf,
   function onMaterialDispose(event) {
     const material = event.target;
     material.removeEventListener('dispose', onMaterialDispose);
+    materialListeners.delete(material.uuid);
     for (const id in materialCache) {
       const cache = materialCache[id];
       if (material.uuid in cache) { cache[material.uuid].dispose(); delete cache[material.uuid]; }
@@ -191,7 +192,10 @@ export function createThreeProgramShadows({three: T, device, support, bindingOf,
         let variants = materialCache[keyA];
         if (variants === undefined) materialCache[keyA] = variants = {};
         let cached = variants[keyB];
-        if (cached === undefined) { cached = result.clone(); variants[keyB] = cached; material.addEventListener('dispose', onMaterialDispose); }
+        if (cached === undefined) {
+          cached = result.clone(); variants[keyB] = cached;
+          material.addEventListener('dispose', onMaterialDispose); materialListeners.set(keyB, material);
+        }
         result = cached;
       }
     }
@@ -455,7 +459,12 @@ export function createThreeProgramShadows({three: T, device, support, bindingOf,
     const glRaster = {...raster, frontFace: raster.frontFace === 'ccw' ? 'cw' : 'ccw', blend: null, writeMask: 0};
     const key = recordKey(compiled, gpu, geometry, glRaster, textures) + '\u0001' + topology;
     let entry = records.get(key);
-    if (entry) return entry;
+    if (entry) {
+      // Accepted snapshots can use distinct source descriptors for the same
+      // immutable GPU image. Keep the physical binding cache, but validate
+      // this use's uniforms against its own descriptor identities.
+      entry.textures = textures; return entry;
+    }
     const strip = stripFormat(object, topology);
     const record = await meshes.add(gpu, {program: compiled.program, textures, raster: glRaster, topology, ...(strip ? {stripIndexFormat: strip} : {})});
     entry = {record, textures, gpu};
@@ -652,6 +661,7 @@ export function createThreeProgramShadows({three: T, device, support, bindingOf,
     const glRaster = {...raster, frontFace: raster.frontFace === 'ccw' ? 'cw' : 'ccw', blend: null, writeMask: 0};
     const entry = records.get(recordKey(compiled, gpu, geometry, glRaster, textures) + '\u0001' + topology);
     if (!entry) fail('PREPARE', 'A shadow caster program or binding changed; call prepare()');
+    entry.textures = textures;
     return entry;
   }
   function submit(passes, depthClearValue) {
@@ -706,6 +716,9 @@ export function createThreeProgramShadows({three: T, device, support, bindingOf,
       shadowMaterialVertical.dispose(); shadowMaterialHorizontal.dispose();
       for (const byKey of geometries.values()) for (const gpu of byKey.values()) gpu.dispose();
       geometries.clear(); records.clear(); meshes.dispose();
+      for (const material of materialListeners.values()) material.removeEventListener('dispose', onMaterialDispose);
+      materialListeners.clear();
+      for (const variants of Object.values(materialCache)) for (const material of Object.values(variants)) material.dispose();
       depthMaterialBase.dispose(); distanceMaterialBase.dispose();
     },
   });

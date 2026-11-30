@@ -28,7 +28,7 @@ async function pinnedPass(name) {
 const SSAARenderPass = await pinnedPass('SSAARenderPass');
 const TAARenderPass = await pinnedPass('TAARenderPass');
 
-async function fixture(t, Light = T.DirectionalLight, type = T.PCFShadowMap) {
+async function fixture(t, Light = T.DirectionalLight, type = T.PCFShadowMap, options = {}) {
   const device = geometryDevice(); device.features = new Set(['float32-filterable']);
   Object.assign(device.limits, {maxTextureDimension2D: 8192, maxTextureArrayLayers: 256, maxBindingsPerBindGroup: 1000});
   device.createTexture = descriptor => ({dimension: '2d', sampleCount: 1, mipLevelCount: 1, ...descriptor,
@@ -36,11 +36,23 @@ async function fixture(t, Light = T.DirectionalLight, type = T.PCFShadowMap) {
     depthOrArrayLayers: descriptor.size.depthOrArrayLayers ?? descriptor.size[2] ?? 1,
     createView(options = {}) { return {texture: this, ...options}; }, destroy() { this.destroyed = true; }});
   device.createRenderPipeline = descriptor => ({...descriptor, getBindGroupLayout: () => ({})});
-  device.createSampler = descriptor => ({...descriptor}); device.queue.writeTexture = () => {};
+  device.createSampler = descriptor => ({...descriptor});
+  device.queue.writeTexture = (destination, data) => {
+    destination.texture.pixels = new Uint8Array(data.buffer ?? data, data.byteOffset ?? 0, data.byteLength).slice();
+  };
+  const submit = device.queue.submit;
+  device.queue.submit = commands => {
+    submit(commands);
+    for (const draw of device.snapshots.at(-1)) {
+      draw.textureContents = new Map();
+      for (const {group} of draw.groups.values()) for (const {resource} of group.entries ?? [])
+        if (resource?.texture?.pixels) draw.textureContents.set(resource.texture, resource.texture.pixels.slice());
+    }
+  };
   let configuration;
   const canvas = {width: 32, height: 32, style: {}, getContext: () => ({configure(value) { configuration = value; }, unconfigure() {},
     getCurrentTexture: () => device.createTexture({size: [32, 32], format: configuration.format, usage: 16})})};
-  const Renderer = createWebGLRendererClass(T, {maxDraws: 64, maxBindings: 64, maxPendingRenders: 256});
+  const Renderer = createWebGLRendererClass(T, {maxDraws: 64, maxBindings: 64, maxPendingRenders: 256, ...options});
   const renderer = new Renderer({canvas, device}); await renderer.init();
   renderer.shadowMap.enabled = true; renderer.shadowMap.type = type;
   const scene = new T.Scene(), camera = new T.PerspectiveCamera(50, 1, .1, 30); camera.position.z = 5;
@@ -84,6 +96,48 @@ function positionStream(draw) {
     layout.attributes.some(attribute => attribute.shaderLocation === Number(match[1])));
   const bytes = draw.contents.get(draw.streams.get(slot));
   return [...new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4)];
+}
+function mappedTexture(t, values) {
+  const texture = new T.DataTexture(new Uint8Array(values), 1, 1, T.RGBAFormat);
+  texture.needsUpdate = true; t.after(() => texture.dispose()); return texture;
+}
+function sampledBytes(draw, reflection, name) {
+  const binding = reflection.textures.find(value => value.name === name)?.textureBinding;
+  assert.notEqual(binding, undefined, `compiled source sampler ${name}`);
+  const view = draw.groups.get(1).group.entries.find(entry => entry.binding === binding).resource;
+  return [...draw.textureContents.get(view.texture).subarray(0, 4)];
+}
+function sourceShadowInputs(f) {
+  const light = f.light.clone(), mesh = f.mesh.clone(), scene = new T.Scene(), draws = [];
+  mesh.material = f.mesh.material.clone(); scene.add(light, mesh);
+  if (light.target) scene.add(light.target);
+  scene.updateMatrixWorld();
+  const renderer = {
+    getRenderTarget: () => null, getActiveCubeFace: () => 0, getActiveMipmapLevel: () => 0,
+    setRenderTarget() {}, clear() {},
+    state: {setBlending() {}, setScissorTest() {}, viewport() {}, buffers: {
+      color: {setClear() {}}, depth: {getReversed: () => false, setTest() {}}}},
+    properties: {get: () => ({})},
+    renderBufferDirect(camera, _scene, _geometry, material, object) {
+      if (!material.isMeshDepthMaterial && !material.isMeshDistanceMaterial) return;
+      const program = f.programs.compile(material, object, {renderTarget: true}).program;
+      const uniforms = f.programs.refresh(material, {distanceLight: light});
+      const bytes = new Uint8Array(program.reflection.uniformBufferSize);
+      f.programs.pack(program.reflection, uniforms, object, camera, bytes);
+      draws.push({program, bytes});
+    },
+  };
+  const owner = new WebGLShadowMap(renderer, {update: object => object.geometry}, {maxTextureSize: 8192});
+  owner.enabled = true; owner.type = f.renderer.shadowMap.type; owner.render([light], scene, f.camera);
+  light.shadow.dispose(); mesh.material.dispose(); return draws;
+}
+function assertShadowProgram(draw, expected) {
+  assert.equal(draw.pipeline.vertex.module.code, expected.program.vertex);
+  assert.equal(draw.pipeline.fragment.module.code, expected.program.fragment);
+  const {group, offsets} = draw.groups.get(0), resource = group.entries.find(entry => entry.binding === 0).resource;
+  const bytes = draw.contents.get(resource.buffer), start = (resource.offset ?? 0) + (offsets[0] ?? 0);
+  assert.deepEqual(bytes.subarray(start, start + expected.bytes.byteLength), expected.bytes,
+    'all accepted caster uniforms match the unchanged source shadow material');
 }
 function instanceMesh(t, f, count = 3) {
   const mesh = new T.InstancedMesh(f.mesh.geometry, f.mesh.material, count);
@@ -154,6 +208,142 @@ function sourceVsmFrame(f) {
 }
 
 const vsmDraws = device => device.snapshots.flat().filter(draw => draw.pipeline.label === 'f3d-program-shadows/vsm');
+
+test('pinned SSAA captures alpha-cutout shadow shader variants, UV transforms and requested map versions', async t => {
+  const f = await fixture(t), pass = new SSAARenderPass(f.scene, f.camera);
+  t.after(() => pass.dispose()); pass.sampleLevel = 1; f.mesh.frustumCulled = false;
+  const map = mappedTexture(t, [160, 80, 40, 224]), alpha = mappedTexture(t, [20, 180, 30, 255]);
+  Object.assign(f.mesh.material, {map, alphaMap: alpha, alphaTest: .25});
+  map.offset.set(.1, .2); alpha.repeat.set(2, 3);
+  const expected = [], render = f.renderer.render.bind(f.renderer);
+  f.renderer.render = (scene, camera) => {
+    const result = render(scene, camera);
+    if (scene === f.scene) expected.push(...sourceShadowInputs(f));
+    return result;
+  };
+  pass.render(f.renderer, f.write, f.read);
+  assert.deepEqual(map.matrix.elements, new T.Matrix3().setUvTransform(.1, .2, 1, 1, 0, 0, 0).elements,
+    'accepted shadow refresh publishes the source UV-matrix effect');
+  map.image.data.set([40, 120, 240, 96]); map.needsUpdate = true;
+  alpha.image.data.fill(99); // No upload request: preserve its accepted GPU bytes.
+  map.offset.set(.4, .6); alpha.repeat.set(4, 5); f.mesh.material.alphaTest = .75;
+  pass.render(f.renderer, f.write, f.read);
+  map.image.data.fill(17); map.offset.set(9, 9); alpha.repeat.set(9, 9); f.mesh.material.alphaTest = .9;
+  await drain(f.renderer);
+  const shadows = shadowDraws(f.device); assert.equal(shadows.length, 4);
+  shadows.forEach((draw, i) => assertShadowProgram(draw, expected[i]));
+  assert.deepEqual(shadows.map((draw, i) => sampledBytes(draw, expected[i].program.reflection, 'map')),
+    [[160, 80, 40, 224], [160, 80, 40, 224], [40, 120, 240, 96], [40, 120, 240, 96]]);
+  assert.deepEqual(shadows.map((draw, i) => sampledBytes(draw, expected[i].program.reflection, 'alphaMap')),
+    Array.from({length: 4}, () => [20, 180, 30, 255]));
+  assert.equal(f.mesh.material.alphaTest, .9); assert.deepEqual(map.offset.toArray(), [9, 9]);
+  assert.equal(f.renderer._materialCaptureValues, 0); assert.equal(f.renderer._passInstances.pendingBytes, 0);
+});
+
+for (const [Light, type] of [[T.SpotLight, T.VSMShadowMap], [T.PointLight, T.PCFShadowMap]])
+test(`captured ${Light.name} shadows preserve source displacement and alpha-to-coverage depth inputs`, async t => {
+  const f = await fixture(t, Light, type); f.mesh.frustumCulled = false;
+  const map = mappedTexture(t, [80, 160, 40, 224]), displacement = mappedTexture(t, [64, 0, 0, 255]);
+  Object.assign(f.mesh.material, {map, alphaToCoverage: true, alphaTest: .1,
+    displacementMap: displacement, displacementScale: .25, displacementBias: -.1});
+  displacement.offset.set(.2, .3);
+  const expected = sourceShadowInputs(f); renderThreePassScene(f.renderer, f.scene, f.camera);
+  displacement.image.data.set([192, 0, 0, 255]); displacement.needsUpdate = true;
+  displacement.offset.set(.6, .7); f.mesh.material.displacementScale = 1.5; f.mesh.material.displacementBias = .4;
+  expected.push(...sourceShadowInputs(f)); renderThreePassScene(f.renderer, f.scene, f.camera);
+  // The original color material stays on its established live-input route.
+  // Sharing that Source with a later color upload must not replace an earlier
+  // captured shadow's detached pixels or transform/scalar uniforms.
+  map.image.data.set([24, 48, 96, 255]); map.needsUpdate = true;
+  displacement.image.data.set([240, 0, 0, 255]); displacement.needsUpdate = true;
+  await drain(f.renderer);
+  const shadows = shadowDraws(f.device), faces = Light === T.PointLight ? 6 : 1;
+  assert.equal(shadows.length, 2 * faces);
+  shadows.forEach((draw, i) => assertShadowProgram(draw, expected[i]));
+  assert.deepEqual(shadows.map((draw, i) => sampledBytes(draw, expected[i].program.reflection, 'displacementMap')),
+    [...Array.from({length: faces}, () => [64, 0, 0, 255]), ...Array.from({length: faces}, () => [192, 0, 0, 255])]);
+  assert.deepEqual(shadows.map((draw, i) => sampledBytes(draw, expected[i].program.reflection, 'map')),
+    Array.from({length: 2 * faces}, () => [80, 160, 40, 224]));
+  f.programs.setLights([f.light, f.ambient]);
+  const reflection = f.programs.compile(f.mesh.material, f.mesh, {shadows: true}).program.reflection;
+  const colors = colorDraws(f.device); assert.equal(colors.length, 2);
+  assert.deepEqual(colors.map(draw => sampledBytes(draw, reflection, 'map')), [[24, 48, 96, 255], [24, 48, 96, 255]]);
+  assert.deepEqual(colors.map(draw => sampledBytes(draw, reflection, 'displacementMap')), [[240, 0, 0, 255], [240, 0, 0, 255]]);
+  assert.equal(f.renderer._materialCaptureValues, 0); assert.equal(f.renderer._passInstances.pendingBytes, 0);
+});
+
+test('pinned TAA accumulates accepted alpha-cutout and displaced shadow inputs after source disposal', async t => {
+  const f = await fixture(t), pass = new TAARenderPass(f.scene, f.camera); pass.sampleLevel = 1;
+  t.after(() => pass.dispose()); f.mesh.frustumCulled = false;
+  const map = mappedTexture(t, [48, 96, 192, 224]);
+  Object.assign(f.mesh.material, {map, alphaTest: .4, displacementMap: map, displacementScale: .2});
+  const expected = [], render = f.renderer.render.bind(f.renderer);
+  f.renderer.render = (scene, camera) => {
+    const result = render(scene, camera);
+    if (scene === f.scene) expected.push(...sourceShadowInputs(f));
+    return result;
+  };
+  pass.render(f.renderer, f.write, f.read, .016); pass.accumulate = true;
+  pass.render(f.renderer, f.write, f.read, .016);
+  assert.equal(pass.accumulateIndex, 2);
+  map.dispose(); f.mesh.material.dispose(); f.mesh.geometry.dispose(); f.scene.clear();
+  await drain(f.renderer);
+  const shadows = shadowDraws(f.device); assert.equal(shadows.length, 6);
+  shadows.forEach((draw, i) => assertShadowProgram(draw, expected[i]));
+  assert.deepEqual(shadows.map((draw, i) => sampledBytes(draw, expected[i].program.reflection, 'map')),
+    Array.from({length: 6}, () => [48, 96, 192, 224]));
+  assert.equal(f.renderer._materialCaptureValues, 0); assert.equal(f.renderer._passInstances.pendingBytes, 0);
+  f.renderer.dispose(); await f.renderer._disposePromise;
+  assert.deepEqual(f.renderer._sampledTextureInputs.diagnostics, {textures: 0, versions: 0, snapshotBytes: 0});
+});
+
+test('rejected mapped-shadow FIFO captures release leases and do not publish UV transforms', async t => {
+  const f = await fixture(t, T.DirectionalLight, T.PCFShadowMap, {maxPendingRenders: 1});
+  const map = mappedTexture(t, [48, 96, 192, 224]); f.mesh.material.map = map; f.mesh.material.alphaTest = .4;
+  map.offset.set(.1, .2); renderThreePassScene(f.renderer, f.scene, f.camera);
+  const matrix = map.matrix.elements.slice(), budget = {...f.renderer._sampledTextureInputs.diagnostics};
+  const values = f.renderer._materialCaptureValues, bytes = f.renderer._passInstances.pendingBytes;
+  map.offset.set(.7, .8); map.image.data.fill(77); map.needsUpdate = true;
+  assert.throws(() => renderThreePassScene(f.renderer, f.scene, f.camera), {code: 'F3D_RENDERER_LIMIT'});
+  assert.deepEqual(map.matrix.elements, matrix);
+  assert.deepEqual(f.renderer._sampledTextureInputs.diagnostics, budget);
+  assert.equal(f.renderer._materialCaptureValues, values); assert.equal(f.renderer._passInstances.pendingBytes, bytes);
+  f.renderer.dispose(); await f.renderer._disposePromise;
+  assert.equal(shadowDraws(f.device).length, 0);
+  assert.equal(f.renderer._materialCaptureValues, 0); assert.equal(f.renderer._passInstances.pendingBytes, 0);
+  assert.deepEqual(f.renderer._sampledTextureInputs.diagnostics, {textures: 0, versions: 0, snapshotBytes: 0});
+});
+
+test('hidden shadow material maps do not acknowledge a requested image before their first selected draw', async t => {
+  const f = await fixture(t), map = mappedTexture(t, [48, 96, 192, 224]);
+  f.mesh.material.map = map; f.mesh.material.alphaTest = .4; f.mesh.material.visible = false;
+  renderThreePassScene(f.renderer, f.scene, f.camera); await drain(f.renderer);
+  assert.equal(shadowDraws(f.device).length, 0);
+  assert.equal(f.renderer._sampledTextureInputs?.diagnostics.snapshotBytes ?? 0, 0);
+  map.image.data.set([80, 160, 20, 192]); f.mesh.material.visible = true;
+  const expected = sourceShadowInputs(f); renderThreePassScene(f.renderer, f.scene, f.camera); await drain(f.renderer);
+  const shadows = shadowDraws(f.device); assert.equal(shadows.length, 1);
+  assertShadowProgram(shadows[0], expected[0]);
+  assert.deepEqual(sampledBytes(shadows[0], expected[0].program.reflection, 'map'), [80, 160, 20, 192]);
+});
+
+test('mapped shadows reject simultaneous Source aliases before retaining destination or geometry state', async t => {
+  const f = await fixture(t), map = mappedTexture(t, [48, 96, 192, 224]), alpha = map.clone();
+  t.after(() => alpha.dispose()); Object.assign(f.mesh.material, {map, alphaMap: alpha, alphaTest: .4});
+  assert.throws(() => renderThreePassScene(f.renderer, f.scene, f.camera), /Captured shadow Source aliases/);
+  assert.equal(f.renderer._pending.length, 0); assert.equal(f.renderer._targets.size, 0);
+  assert.equal(f.renderer._materialCaptureValues, 0); assert.equal(f.renderer._passInstances.pendingBytes, 0);
+});
+
+test('mapped shadow capture refuses prior independent texture residency without promoting CPU edits', async t => {
+  const f = await fixture(t), map = mappedTexture(t, [48, 96, 192, 224]);
+  Object.assign(f.mesh.material, {map, alphaTest: .4});
+  f.renderer.render(f.scene, f.camera); await drain(f.renderer);
+  map.image.data.fill(99);
+  assert.throws(() => renderThreePassScene(f.renderer, f.scene, f.camera), /already resident in a separate scene texture owner/);
+  assert.equal(f.renderer._pending.length, 0); assert.equal(f.renderer._materialCaptureValues, 0);
+  assert.equal(f.renderer._passInstances.pendingBytes, 0);
+});
 
 for (const Light of [T.DirectionalLight, T.SpotLight])
 test(`pinned SSAA captures ${Light.name} VSM blur programs, uniforms and source camera effects`, async t => {
@@ -655,10 +845,10 @@ test('accepted reversed-depth shadows publish the source camera convention and k
 
 test('required shadow capture refuses unproven histories and hooks before resource retention', async t => {
   for (const mutate of [f => { f.renderer.shadowMap.autoUpdate = false; }, f => { f.light.shadow.autoUpdate = false; },
-    f => { f.renderer.shadowMap.type = T.VSMShadowMap; f.mesh.castShadow = false; f.mesh.material.alphaTest = .5; },
+    f => { f.renderer.shadowMap.type = T.VSMShadowMap; f.mesh.castShadow = false; f.mesh.material.wireframe = true; },
     f => { f.mesh.onBeforeShadow = () => {}; },
     f => { f.mesh.customDepthMaterial = new T.MeshDepthMaterial(); t.after(() => f.mesh.customDepthMaterial.dispose()); },
-    f => { f.mesh.material.alphaTest = .5; }]) {
+    f => { f.mesh.material.map = mappedTexture(t, [255, 255, 255, 255]); f.mesh.material.map.onUpdate = () => {}; }]) {
     const f = await fixture(t); mutate(f);
     assert.throws(() => renderThreePassScene(f.renderer, f.scene, f.camera), {code: 'F3D_RENDERER_UNSUPPORTED'});
     assert.equal(f.renderer._pending.length, 0); assert.equal(f.renderer._targets.size, 0);

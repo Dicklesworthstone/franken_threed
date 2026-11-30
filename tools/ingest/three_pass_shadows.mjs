@@ -20,6 +20,7 @@ export function createThreePassShadows(T) {
     'coordinateSystem', '_reversedDepth'];
   const lightFields = ['intensity', 'distance', 'angle', 'penumbra', 'decay', 'width', 'height', 'castShadow'];
   const shadowFields = ['bias', 'normalBias', 'radius', 'blurSamples', 'intensity', 'focus', 'aspect', 'mapType'];
+  const textureFields = ['map', 'alphaMap', 'displacementMap'];
   const own = (view, fields) => Object.defineProperties(view, Object.fromEntries(Object.entries(fields)
     .map(([key, value]) => [key, {value, writable: true, configurable: true, enumerable: true}])));
   function lightView(source) {
@@ -61,7 +62,7 @@ export function createThreePassShadows(T) {
     if (!settings.enabled) return null;
     if (settings.autoUpdate === false || ![T.BasicShadowMap, T.PCFShadowMap, T.VSMShadowMap].includes(settings.type) || clipping)
       fail('Captured pass shadows require updating Basic/PCF/VSM maps without clipping');
-    const nodes = [], lightSources = [], casters = new Set(), stack = [root], shadowMaterials = new Map();
+    const nodes = [], lightSources = [], casters = new Set(), stack = [root], shadowMaterials = new Map(), materialTextures = new Set();
     while (stack.length) {
       const source = stack.pop(); nodes.push(source);
       if (!plain(source) || data(source, 'traverse') !== T.Object3D.prototype.traverse)
@@ -112,21 +113,50 @@ export function createThreePassShadows(T) {
       casters.add(source);
       const selected = frame.objects.get(source), materials = Array.isArray(selected) ? selected : [selected];
       for (const material of materials) if (material && !shadowMaterials.has(material)) {
-        if (!plain(material) || material.displacementMap || material.alphaToCoverage || material.alphaTest > 0 ||
-            material.wireframe || material.clippingPlanes?.length)
-          fail('Captured pass shadows require solid opaque caster materials without displacement or clipping');
+        if (!plain(material) || material.wireframe || material.clippingPlanes?.length ||
+            data(material, 'addEventListener') !== T.EventDispatcher.prototype.addEventListener ||
+            data(material, 'removeEventListener') !== T.EventDispatcher.prototype.removeEventListener)
+          fail('Captured pass shadows require ordinary caster materials without wireframe or clipping');
+        for (const key of textureFields) {
+          const texture = material[key];
+          if (texture == null) continue;
+          if (!(texture instanceof T.Texture) || !plain(texture) || texture.onUpdate !== null ||
+              data(texture, 'updateMatrix') !== T.Texture.prototype.updateMatrix ||
+              !['offset', 'repeat', 'center'].every(key => Object.getPrototypeOf(texture[key] ?? {}) === T.Vector2.prototype && plain(texture[key])) ||
+              Object.getPrototypeOf(texture.matrix ?? {}) !== T.Matrix3.prototype || !plain(texture.matrix) || !plain(texture.matrix.elements) ||
+              data(texture.matrix, 'setUvTransform') !== T.Matrix3.prototype.setUvTransform)
+            fail('Captured shadow maps require ordinary texture data and UV transforms without upload callbacks');
+          materialTextures.add(texture);
+        }
         // The depth owner reads these controls from the ORIGINAL selected
         // material, even when a source pass temporarily installs an override.
-        shadowMaterials.set(material, own(Object.create(material), Object.fromEntries(
+        shadowMaterials.set(material, own(Object.create(material), {...Object.fromEntries(
           ['visible', 'wireframe', 'side', 'shadowSide', 'alphaMap', 'alphaTest', 'map', 'clipShadows',
             'clippingPlanes', 'clipIntersection', 'displacementMap', 'displacementScale', 'displacementBias',
-            'wireframeLinewidth', 'linewidth', 'alphaToCoverage'].map(key => [key, material[key]]))));
+            'wireframeLinewidth', 'linewidth', 'alphaToCoverage'].map(key => [key, material[key]])),
+          // Depth variants keep the original material's disposal identity even
+          // though their selected map/value inputs belong to this request.
+          addEventListener: (type, listener) => T.EventDispatcher.prototype.addEventListener.call(material, type, listener),
+          removeEventListener: (type, listener) => T.EventDispatcher.prototype.removeEventListener.call(material, type, listener)}));
       }
     }
-    const values = nodes.length * 24 + lightSources.length * 161 + shadowMaterials.size * 18;
+    const textureSources = new Map();
+    for (const texture of materialTextures) {
+      const previous = textureSources.get(texture.source);
+      if (previous && previous !== texture) fail('Captured shadow Source aliases require per-draw ordered texture histories');
+      textureSources.set(texture.source, texture);
+    }
+    // A sibling color sampler can advance the same Source with a different
+    // Texture.version gate. This bounded snapshot cannot reorder those gates.
+    for (const material of frame.materials.keys()) for (const descriptor of Object.values(Object.getOwnPropertyDescriptors(material))) {
+      const texture = descriptor.value;
+      if (texture instanceof T.Texture && textureSources.has(texture.source) && textureSources.get(texture.source) !== texture)
+        fail('Captured shadow Source aliases require per-draw ordered texture histories');
+    }
+    const values = nodes.length * 24 + lightSources.length * 161 + shadowMaterials.size * 18 + materialTextures.size * 32;
     if (values > maxValues) fail('Pending pass shadow snapshot capacity exceeded');
     const controls = {enabled: true, type: settings.type, autoUpdate: true, needsUpdate: settings.needsUpdate === true};
-    return {values, casters, capture(instanceFrame, camera) {
+    return {values, casters, capture(instanceFrame, camera, {captureTexture = null} = {}) {
       const objects = new Map(), lightPackets = [], nodePackets = [], visibility = new Map();
       for (const source of nodes) {
         const view = source.isLight ? lightView(source) : objectView(source);
@@ -161,10 +191,46 @@ export function createThreePassShadows(T) {
         lightPackets.push(packet);
       }
       const selectedLights = lightPackets.filter(packet => visibility.get(packet.source) && (packet.source.layers.mask & camera.layers.mask) !== 0);
-      let published = false;
+      const sampled = new Set(), inputs = new Map();
+      // Match the program owner's caster scan, including off-camera casters
+      // and VSM receivers. Hidden/unselected materials must not establish an
+      // upload version merely because their maps appear in the scene graph.
+      if (selectedLights.some(packet => packet.shadow && !(packet.source.isPointLight && controls.type === T.VSMShadowMap)))
+        for (const packet of nodePackets) if (casters.has(packet.source) && packet.visible && (packet.mask & camera.layers.mask) !== 0) {
+          const geometry = instanceFrame?.geometries.get(packet.source) ?? packet.source.geometry;
+          const materials = Array.isArray(packet.material) ? geometry.groups.map(group => packet.material[group.materialIndex]) : [packet.material];
+          for (const material of materials) if (material?.visible)
+            for (const key of textureFields) if (material[key]) sampled.add(material[key]);
+        }
+      if (sampled.size && typeof captureTexture !== 'function') fail('Captured shadow maps require the shared sampled-texture owner');
+      try {
+        for (const texture of sampled) {
+          const input = captureTexture(texture); inputs.set(texture, input);
+          // The sampled owner freezes pixels, sampler state and version gates;
+          // texture transforms are shader values, captured independently here.
+          const captured = input.texture;
+          for (const key of ['offset', 'repeat', 'center']) own(captured, {[key]: new T.Vector2().copy(texture[key])});
+          own(captured, {matrix: new T.Matrix3().copy(texture.matrix), channel: texture.channel,
+            rotation: texture.rotation, matrixAutoUpdate: texture.matrixAutoUpdate});
+          if (captured.matrixAutoUpdate) T.Texture.prototype.updateMatrix.call(captured);
+        }
+        for (const material of shadowMaterials.values()) for (const key of textureFields)
+          if (inputs.has(material[key])) material[key] = inputs.get(material[key]).texture;
+      } catch (error) { for (const input of inputs.values()) input.release(); throw error; }
+      let published = false, released = false;
       return {root: objects.get(root), objects, values, settings: controls, camera,
         lights: () => selectedLights.map(packet => packet.view),
+        preparation() {
+          const pending = [...inputs.values()].map(input => input.owner.preparation([input.lease])).filter(Boolean);
+          if (!pending.length) return null;
+          const ready = Promise.all(pending).then(() => {});
+          // The synchronous submit check only asks whether preparation is
+          // needed; the FIFO awaits and reports this same decode failure.
+          ready.catch(() => {}); return ready;
+        },
+        release() { if (!released) { released = true; for (const input of inputs.values()) input.release(); } },
         install() {
+          if (released) fail('Captured pass shadows were released before submission');
           for (const packet of nodePackets) {
             const view = packet.view, geometry = instanceFrame?.objects.get(packet.source);
             view.visible = packet.visible; view.layers.mask = packet.mask; view.children = packet.children.map(child => objects.get(child));
@@ -209,6 +275,8 @@ export function createThreePassShadows(T) {
         },
         publish() {
           if (published) return;
+          for (const [source, input] of inputs) if (input.texture.matrixAutoUpdate)
+            T.Matrix3.prototype.copy.call(source.matrix, input.texture.matrix);
           // Publish the source's camera/matrix and update-flag effects only
           // after the request is accepted. Execution uses private cameras and
           // never overwrites a subsequent application's light/camera edit.

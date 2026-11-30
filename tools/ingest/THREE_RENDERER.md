@@ -1449,19 +1449,33 @@ not replay that selection onto the application's newer public state.
 Shadow passes use the original caster material even when the source pass selects
 a color/depth override. A wireframe override retains both the derived color
 edges and the original shadow triangle indices. This bounded capture requires
-ordinary solid caster materials and default shadow hooks. Directional and spot
+ordinary caster materials and default shadow hooks. Alpha cutouts,
+alpha-to-coverage depth variants and displacement maps retain each accepted
+map's pixels, upload-version gate, sampler and independent UV transform, plus
+the material's alpha threshold and displacement scale/bias. Unmarked CPU edits
+remain stale. Repeated SSAA/TAA samples can share a physical GPU binding while
+retaining their own descriptors and shader values. Selected shadow maps use the
+existing sampled-texture owner; hidden materials do not acknowledge an upload.
+Accepted leases survive source disposal and release on submission or cancellation.
+
+These snapshots cover shadow inputs. Ordinary built-in color-material values
+and maps keep their existing live preparation behavior; a later color upload
+through the same Texture cannot replace an earlier shadow snapshot. Distinct
+Texture aliases sharing one Source, upload callbacks and prior residency in a
+separate scene texture owner remain explicit capture boundaries.
+
+Directional and spot
 VSM shadows retain the source depth and two blur passes, including queued
 `radius`/`blurSamples`, receiver-only shadow geometry, original `mapPass`
 ownership and VSM/PCF transitions. Unallocated point-light VSM maps retain the
 source warning and skip; captured point VSM with an existing map remains an
 explicit boundary because its behavior depends on prior shadow-map type.
 Frozen shadow histories, custom shadow cameras/materials/callbacks,
-alpha-tested/displaced/wireframe caster
-materials and clipping remain explicit refusals for required shadow capture.
+wireframe caster materials and clipping remain explicit refusals for required shadow capture.
 Their existing ordinary rendering routes retain their separate support.
 
-The captured-shadow, deformation and ordinary program-shadow suites pass 77
-recording-device tests, including unchanged source-generated VSM programs and
+The captured-shadow, deformation and ordinary program-shadow suites exercise
+recording-device behavior, including unchanged source-generated VSM programs and
 source camera effects. The browser comparison accepts
 `F3D_PASS_SHADOW_MAPS=basic,vsm`; that lane could not run in this environment
 because the Chromium executable is absent. These results establish command and
@@ -1478,7 +1492,9 @@ pinned `WebGLShadowMap` traversal as an independent six-face command oracle and
 compare public camera state plus submitted distance/depth/color uniforms. They
 also cover Basic/PCF filtering, queued distance changes, cube-map replacement,
 reversed depth, instance upload histories and TAA accumulation. The shadow suite
-passes all 22 cases, and all 31 deformation cases also pass. The source/candidate
+also compares source-generated alpha/displacement shader and uniform bytes,
+queued texture versions, UV transforms, hidden-material uploads, disposal and
+failed-capture rollback. The source/candidate
 browser suite `tests/e2e/webgpu_renderer/program_postprocessing_shadows.mjs`
 covers SSAA/TAA with instanced, skinned and morphing casters, including an isolated
 receiver-shadow comparison. Browser execution is unverified because the local
