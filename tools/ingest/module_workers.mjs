@@ -15,6 +15,7 @@ import {createHash} from 'node:crypto';
 import {fileURLToPath, pathToFileURL} from 'node:url';
 import * as acorn from 'acorn';
 import * as walk from 'acorn-walk';
+import {audioWorkletImports, audioWorkletMethod, findAudioWorkletCalls, mayMutateAudioWorklet} from './audio_worklets.mjs';
 import {moduleSourcesFor} from './module_sources.mjs';
 import {resolveModuleSpecifier} from './resolver.mjs';
 import {createImportedStringResolver} from './module_string_constants.mjs';
@@ -208,7 +209,7 @@ function scopedGlobals(ast, nativeImports = new Set()) {
         !['globalThis', 'self', 'window'].includes(node.object.name) || bound(node.object.name, node)) return;
     const name = node.computed ? text(node.property) : node.property.name;
     if (name !== null) writes.add(name);
-    else ['URL', 'Worker', 'SharedWorker'].forEach(value => writes.add(value));
+    else ['URL', 'Worker', 'SharedWorker', 'AudioContext', 'OfflineAudioContext'].forEach(value => writes.add(value));
   }
   walk.simple(ast, {
     AssignmentExpression: node => mutation(node.left), UpdateExpression: node => mutation(node.argument),
@@ -217,7 +218,7 @@ function scopedGlobals(ast, nativeImports = new Set()) {
   return node => {
     const ancestors = ancestorsByNode.get(node) ?? [];
     return new Set([...writes, ...ancestors.flatMap(parent => [...(scopes.get(parent) ?? [])]),
-      ...(ancestors.some(parent => parent.type === 'WithStatement') ? ['Worker', 'SharedWorker', 'URL'] : [])]);
+      ...(ancestors.some(parent => parent.type === 'WithStatement') ? ['Worker', 'SharedWorker', 'URL', 'AudioContext', 'OfflineAudioContext'] : [])]);
   };
 }
 function sitesIn(ast, changed, {classic = false, relative = false, withConstructors = false,
@@ -261,8 +262,16 @@ export function findWorkerSites(source, {sourceType = 'module', relative = false
   resolveImportedString = null} = {}) {
   const ast = typeof source === 'string' ? parse(source, null, sourceType) : source;
   const globals = scopedGlobals(ast);
-  return sitesIn(ast, node => new Set([...globals(node), ...unavailableGlobals]), {classic: true, relative,
-    classify: createDynamicImportClassifier(ast, resolveImportedString)});
+  const unavailable = node => new Set([...globals(node), ...unavailableGlobals]);
+  const classify = createDynamicImportClassifier(ast, resolveImportedString);
+  const sites = sitesIn(ast, unavailable, {classic: true, relative, classify});
+  for (const {node} of findAudioWorkletCalls(ast, (node, name) => unavailable(node).has(name))) {
+    for (const choice of urlChoices(node.arguments[0], unavailable(node), relative, [], 0, classify) ?? []) {
+      sites.push({kind: 'AudioWorklet', workerType: 'audio-worklet', ...choice,
+        specifier: choice.specifier ?? text(choice.argument)});
+    }
+  }
+  return sites;
 }
 
 /** Native worker URL operands belong to the worker transform, including host
@@ -365,7 +374,9 @@ function nodeWorkerEntry(url) {
  * not become document globals; top-level classic bindings do. */
 export function workerGlobalBindings(source, {sourceType = 'script'} = {}) {
   const ast = typeof source === 'string' ? parse(source, null, sourceType) : source;
-  return scopedGlobals(ast)(sourceType === 'script' ? ast : null);
+  const globals = scopedGlobals(ast)(sourceType === 'script' ? ast : null);
+  if (mayMutateAudioWorklet(ast)) globals.add(audioWorkletMethod);
+  return globals;
 }
 
 const realmKey = (url, workerType) => JSON.stringify([workerType, url]);
@@ -457,9 +468,11 @@ export function buildWorkerGraph(entryUrl, {
       ? (specifier, referrer) => resolveModuleSpecifier(specifier, referrer, {}, {target, _moduleSources: moduleSources, allowCommonJS: true})
       : (specifier, referrer) => resolveLocal(specifier, referrer, documentRoot);
   const nativeExternal = url => target === 'node' && url.startsWith('node:');
-  const numericSettings = specializeNumeric === undefined || specializeNumeric === false ? null
+  const worklet = workerType === 'audio-worklet';
+  if (worklet) resolveModule = (value, from) => resolveLocal(value, from, documentRoot);
+  const numericSettings = worklet || specializeNumeric === undefined || specializeNumeric === false ? null
     : numericApplicationSettings(specializeNumeric === true ? {} : specializeNumeric);
-  if (!['classic', 'module'].includes(workerType)) fail('OPTIONS', 'Expected classic or module workerType');
+  if (!['classic', 'module', 'audio-worklet'].includes(workerType)) fail('OPTIONS', 'Expected classic or module workerType');
   if (typeof resolveModule !== 'function' || ![maxModules, maxAssets, maxBytes].every(n => Number.isSafeInteger(n) && n > 0))
     fail('OPTIONS', 'Expected a synchronous resolver and positive graph limits');
   const modules = new Map(), assets = new Map(), queue = [], inputs = new Map(), roots = new Map();
@@ -483,6 +496,8 @@ export function buildWorkerGraph(entryUrl, {
     if (!record) {
       if (modules.size >= maxModules) fail('BUDGET', 'Worker module count exceeds maxModules', url);
       const extension = path.extname(fileURLToPath(url));
+      if (worklet && !['.js', '.mjs'].includes(extension.toLowerCase()))
+        fail('WORKLET_MIME', 'Relocated audio worklets require JavaScript module files', url);
       const nativeResource = sourceType === 'json' ||
         (sourceType === 'module' && extension.toLowerCase() === '.json');
       // Preserve MIME independently of the requested import type. Missing or
@@ -575,6 +590,15 @@ export function buildWorkerGraph(entryUrl, {
     const methods = options.properties.filter(p => (p.key.name ?? p.key.value) === 'method');
     return methods.length === 0 || (methods.length === 1 && text(methods[0].value)?.toUpperCase() === 'GET');
   }
+  function finishModule(record, source, edits) {
+    record.original = source; record.edits = edits.sort((a, b) => b.start - a.start);
+    // Hash symbolic links, not final output URLs, so mutually spawning workers
+    // have a finite content address and SharedWorker URLs don't depend on who
+    // happened to discover their graph first.
+    const link = e => [e.target.external ?? e.target.key, e.suffix, e.fetch];
+    record.signature = digest(JSON.stringify([record.key, source, record.edits.map(e =>
+      [e.start, e.end, ...(e.choices ? [e.choices.map(choice => [choice.selector, ...link(choice)])] : link(e))])]));
+  }
   const entry = worker(entryUrl, workerType);
   if (entry.external) fail('ENTRY', 'Worker graph entry must be a local file', entryUrl);
   for (let index = 0; index < queue.length; index++) {
@@ -651,6 +675,14 @@ export function buildWorkerGraph(entryUrl, {
       // format decision, including runtime-computed options.
       const sourceType = remote(resolved) || nativeExternal(resolved) ? 'module' : importSourceType(declaration, record.url);
       replace(choice, module(resolved, record.realm, sourceType));
+    }
+    if (worklet) {
+      // addModule() entries share a module map in the same audio global. Only
+      // relocate static ESM; import() is a host error on a worklet. Preserve it.
+      const reject = (code, message) => fail(code, message, record.url);
+      for (const node of audioWorkletImports(ast, reject)) dependency({argument: node.source}, node);
+      finishModule(record, source, edits);
+      continue;
     }
     function uses(name, callee = null) {
       record.hostUses.add(name);
@@ -811,13 +843,7 @@ export function buildWorkerGraph(entryUrl, {
         }
       },
     });
-    record.original = source; record.edits = edits.sort((a, b) => b.start - a.start);
-    // Hash symbolic links, not final output URLs, so mutually spawning workers
-    // have a finite content address and SharedWorker URLs don't depend on who
-    // happened to discover their graph first.
-    const link = e => [e.target.external ?? e.target.key, e.suffix, e.fetch];
-    record.signature = digest(JSON.stringify([record.key, source, record.edits.map(e =>
-      [e.start, e.end, ...(e.choices ? [e.choices.map(choice => [choice.selector, ...link(choice)])] : link(e))])]));
+    finishModule(record, source, edits);
   }
   // Classic scripts share a global lexical/var environment. Conservatively reject
   // cross-script host-name rebinding rather than relocate a custom loader's args.
@@ -848,7 +874,9 @@ export function buildWorkerGraph(entryUrl, {
     const hash = createHash('sha256').update('f3d-worker-realms-v2\0').update(url);
     for (const record of [...reached].sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
       hash.update(record.signature);
-    directories.set(url, `f3d-workers/${hash.digest('hex')}`);
+    // A shared DSP dependency must have the same module URL across all
+    // addModule calls in a context, even when the entry graphs differ.
+    directories.set(url, worklet ? 'f3d-audio-worklets' : `f3d-workers/${hash.digest('hex')}`);
   }
   for (const record of modules.values()) record.fileName = `${directories.get(record.realm)}/${record.name}`;
   let outputBytes = [...assets.values()].reduce((n, record) => n + record.source.length, 0);
@@ -955,7 +983,7 @@ export function moduleWorkerRollupPlugin(options = {}) {
     },
     transform(code, id) {
       const nodeTarget = options.target === 'node';
-      if (!code.includes(nodeTarget ? 'worker_threads' : 'Worker')) return null;
+      if (nodeTarget ? !code.includes('worker_threads') : !code.includes('Worker') && !code.includes('audioWorklet')) return null;
       const base = id.startsWith('file:') ? id : path.isAbsolute(id) ? pathToFileURL(id).href : null;
       const resolveImported = base ? sourceStrings()(base) : null;
       const resolveImportedString = resolveImported && ((...args) => {

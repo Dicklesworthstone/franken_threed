@@ -1155,3 +1155,24 @@ This is not browser HTML/Worker, HTTP/CORS, CSP, Trusted Types, SharedWorker or 
 validation. The existing source-CSP refusal, root containment, fresh-output rule
 and file/identity/depth/byte limits remain in force. No custom loader, evaluator,
 fetch wrapper or worker runtime is added to the production artifact.
+
+### Browser audio worklets
+
+A browser application can register a processor and its static JavaScript
+imports and reexports through the original Web Audio API:
+
+```js
+const context = new AudioContext();
+await context.audioWorklet.addModule(new URL('./dsp/processor.js', import.meta.url));
+const processor = new AudioWorkletNode(context, 'my-processor');
+```
+
+Direct AudioContext and OfflineAudioContext constructions and same-block
+constant context bindings are recognized. Document-relative string arguments
+resolve from the document base. Module-relative URL arguments resolve from the
+calling module. The options and the returned Promise stay under host control.
+Different processor entries share the same imported DSP module identity within
+a context. Multi-file builds support static cycles; the standalone export
+embeds acyclic graphs using worklet-local module URLs. Worklet source with
+observable import.meta or typed module imports needs its original host route.
+The document import map does not resolve worklet imports.

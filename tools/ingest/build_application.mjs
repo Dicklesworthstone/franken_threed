@@ -1035,7 +1035,8 @@ export async function buildApplication(entryPath, outDir, options = {}) {
         const url = new URL(resolveDocumentUrl(attrs.src, parsed.baseUrl, documentRoot));
         if (url.protocol !== "file:" || !isDocumentResourceUrl(attrs.src, documentRoot)) {
           // An uninspected external script can replace the document globals.
-          documentWorkerGlobals.add("Worker"); documentWorkerGlobals.add("SharedWorker"); continue;
+          for (const host of ["Worker", "SharedWorker", "AudioContext", "OfflineAudioContext"]) documentWorkerGlobals.add(host);
+          continue;
         }
         file = fileURLToPath(url);
         const relative = documentRoot ? documentRelativePath(file, documentRoot) : path.relative(entryDir, file);

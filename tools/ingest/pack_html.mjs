@@ -16,6 +16,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import * as acorn from "acorn";
 import * as walk from "acorn-walk";
+import { audioWorkletImports, audioWorkletMethod, findAudioWorkletCalls, mayMutateAudioWorklet } from "./audio_worklets.mjs";
 import { embedGltfAssets } from "./pack_gltf.mjs";
 import { createDynamicImportClassifier } from "./ast_analyzer.mjs";
 import { createImportedStringResolver } from "./module_string_constants.mjs";
@@ -507,6 +508,22 @@ export function packHtml(
     if (!mime) fail("MODULE_MIME", `Module needs a known emitted MIME suffix: ${url}`);
     return mime;
   }
+  function packAudioWorklet(source, url, realm) {
+    const ast = acorn.parse(source, {ecmaVersion: "latest", sourceType: "module"});
+    const replacements = [];
+    let bytes = Buffer.byteLength(source);
+    for (const node of audioWorkletImports(ast, fail)) {
+      const specifier = node.source.value;
+      if (!/^(\.?\.?\/|[a-z][\w+.-]*:)/i.test(specifier))
+        fail("WORKLET_IMPORT", "Bare worklet imports need the original host route");
+      const dependency = workerModuleFor(local(specifier, url), "javascript", realm);
+      const value = JSON.stringify(dependency.data);
+      bytes += Buffer.byteLength(value) - (node.source.end - node.source.start);
+      if (bytes > maxBytes) fail("PACK_LIMIT", "Expanded audio worklet exceeds packing limit");
+      replacements.push({start: node.source.start, end: node.source.end, value});
+    }
+    return edits(source, replacements);
+  }
   function workerModuleFor(url, kind, worker) {
     const key = JSON.stringify([worker.kind, worker.entryUrl, kind, url]);
     if (workerActive.has(key))
@@ -527,7 +544,10 @@ export function packHtml(
       // Requested type and response MIME are separate. Never turn a missing
       // JSON attribute or a JSON import of JavaScript into a successful load.
       // JSON and MIME-mismatched resources retain exact bytes and native errors.
-      record.source = kind === "javascript" && JS_TYPES.has(record.mime)
+      if (worker.kind === "audio-worklet" && !JS_TYPES.has(record.mime))
+        fail("WORKLET_MIME", "Packed audio worklets require JavaScript MIME");
+      record.source = worker.kind === "audio-worklet" ? packAudioWorklet(text(original), url, worker)
+        : kind === "javascript" && JS_TYPES.has(record.mime)
         ? javascript(text(original), url, "module", worker) : original;
       record.data =
         dataUrl(record.source, record.mime) +
@@ -703,7 +723,7 @@ export function packHtml(
           ["globalThis", "self", "window"].includes(node.object.name)) {
         const name = node.computed ? literal(node.property) : node.property.name;
         if (name !== null) target.add(name);
-        else ["Worker", "URL", "Blob", "fetch", "importScripts"].forEach((n) => target.add(n));
+        else ["Worker", "URL", "Blob", "fetch", "importScripts", "AudioContext", "OfflineAudioContext"].forEach((n) => target.add(n));
       }
     }
     function bindIn(scope, pattern) {
@@ -792,6 +812,7 @@ export function packHtml(
     });
     writes.forEach(recordHostWrite);
     if (!worker) {
+      if (mayMutateAudioWorklet(ast)) documentBindings.add(audioWorkletMethod);
       for (const name of names) documentNames.add(name);
       for (const name of hostWrites) documentBindings.add(name);
       if (sourceType === "script")
@@ -855,6 +876,17 @@ export function packHtml(
         // own import/resource/worker edits. The original value is read once.
         replacements.push({start: node.start, end: node.start, value: `((v) => ${chain}v)(`});
         replacements.push({start: node.end, end: node.end, value: ")"});
+      }
+    }
+    if (!worker && source.includes("audioWorklet")) {
+      // The same processor dependency loaded through two entry points must
+      // evaluate once in each AudioContext. Share its URL across these entries.
+      const realm = {kind: "audio-worklet", entryUrl: documentUrl};
+      for (const {node, host} of findAudioWorkletCalls(ast, boundAt, () =>
+        fail("WORKLET_BINDING", "An unknown or customized audio worklet needs the normal build"))) {
+        uses(host, audioWorkletMethod);
+        rewriteURLs(node.arguments[0], base, (value, origin) =>
+          JSON.stringify(workerModuleFor(local(value, origin), "javascript", realm).data), "WORKLET_URL");
       }
     }
     for (const site of workerSites) {
