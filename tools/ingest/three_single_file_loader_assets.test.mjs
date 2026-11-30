@@ -23,8 +23,9 @@ const files = {
 };
 const types = ['SVGLoader', 'AMFLoader', 'MD2Loader', 'MDDLoader', 'TIFFLoader', 'PVRLoader', 'LUTImageLoader'];
 
-function application(base) {
-  return types.map(type => `import {${type}} from ${JSON.stringify(base + type + '.js')};`).join('\n') + `
+function application(base, includeTiff = true) {
+  const loaders = types.filter(type => includeTiff || type !== 'TIFFLoader');
+  return loaders.map(type => `import {${type}} from ${JSON.stringify(base + type + '.js')};`).join('\n') + `
     globalThis.runLoaders = async function() {
       const svg = new SVGLoader().setPath('assets/');
       svg.defaultDPI = 96; svg.defaultUnit = 'mm';
@@ -32,7 +33,7 @@ function application(base) {
       const model = await new AMFLoader().setPath('assets/').loadAsync('model.amf');
       const geometry = await new MD2Loader().setPath('assets/').loadAsync('mesh.md2');
       const motion = await new MDDLoader().setPath('assets/').loadAsync('motion.mdd');
-      const pixels = await new TIFFLoader().setPath('assets/').loadAsync('image.tif');
+      ${includeTiff ? "const pixels = await new TIFFLoader().setPath('assets/').loadAsync('image.tif');" : ''}
       const mipmaps = await new PVRLoader().setPath('assets/').loadAsync('map.pvr');
       const colors = new LUTImageLoader().setPath('assets/'); colors.flip = true;
       const lut = await colors.loadAsync('lut.png');
@@ -43,7 +44,7 @@ function application(base) {
         positions,
         geometry: [geometry.attributes.position.count, geometry.morphAttributes.position.length, geometry.animations.map(clip => clip.name)],
         motion: [motion.clip.duration, motion.morphTargets.length, [...motion.morphTargets[0].array]],
-        pixels: [pixels.image.width, pixels.image.height, [...pixels.image.data.subarray(0,128)]],
+        ${includeTiff ? 'pixels: [pixels.image.width, pixels.image.height, [...pixels.image.data.subarray(0,128)]],' : ''}
         mipmaps: mipmaps.mipmaps.map(mip => [mip.width, mip.height, [...mip.data.subarray(0,128)]]),
         lut: [lut.size, [...lut.texture3D.image.data.subarray(0,128)]],
       };
@@ -67,7 +68,7 @@ test('finite loader discovery follows scalar parse settings and six PVR faces, r
   assert.deepEqual(discover(`import {TTFLoader} from 'file:///other/TTFLoader.js'; new TTFLoader().load('x.ttf');`), []);
 });
 
-test('seven self-contained loader assets survive relocation and pack with their original bytes', async t => {
+test('relocated loaders retain their assets and self-contained parsers pack offline', async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'f3d-single-file-loaders-'));
   const source = path.join(dir, 'source'), out = path.join(dir, 'out'), deployed = path.join(dir, 'deployed');
   fs.mkdirSync(path.join(source, 'assets'), {recursive: true});
@@ -80,8 +81,16 @@ test('seven self-contained loader assets survive relocation and pack with their 
   fs.renameSync(out, deployed);
   for (const name of Object.keys(files)) assert.deepEqual(
     fs.readFileSync(path.join(deployed, 'assets', name)), fs.readFileSync(path.join(source, 'assets', name)), name);
+  // Pinned UTIF also exports a page-image replacement API with a live XHR.
+  // Preserve this library in the ordinary build and the packer's host boundary.
+  assert.throws(() => packHtml(path.join(deployed, 'index.html'), path.join(dir, 'tiff.html')),
+    error => error.code === 'HOST_RESOURCE' && /XMLHttpRequest/.test(error.message));
+  fs.writeFileSync(path.join(source, 'app.mjs'), application(loaders.href, false));
+  const selfContained = path.join(dir, 'self-contained');
+  await buildApplication(path.join(source, 'index.html'), selfContained, {prepareStandaloneLoaders: true});
   const packed = path.join(dir, 'offline.html');
-  packHtml(path.join(deployed, 'index.html'), packed);
+  packHtml(path.join(selfContained, 'index.html'), packed);
+  fs.renameSync(selfContained, selfContained + '-unavailable');
 
   // Opt in to native XML, image, canvas and font decoding in a real browser.
   await t.test('pinned parsers agree across source, relocated modules and offline HTML', {skip: !process.env.CHROMIUM_PATH}, async () => {
@@ -119,7 +128,9 @@ test('seven self-contained loader assets survive relocation and pack with their 
       fs.renameSync(source, source + '-unavailable');
       assert.deepEqual(await run('relocated'), original);
       fs.renameSync(deployed, deployed + '-unavailable');
-      assert.deepEqual(await run('offline'), original);
+      const {pixels, ...selfContainedResult} = original;
+      assert.ok(pixels[0] > 0 && pixels[1] > 0 && pixels[2].length > 0);
+      assert.deepEqual(await run('offline'), selfContainedResult);
     } finally { await browser.close(); }
   });
 });
