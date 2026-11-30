@@ -1901,6 +1901,23 @@ three new renderer integration tests pass using recording devices. This is
 command/data/lifecycle evidence, not real-browser pixel parity or a performance
 measurement.
 
+## Native cubemap backgrounds
+
+Ordinary native `CubeTexture` backgrounds now use the pinned source sphere and
+node texture sampling with both perspective and orthographic cameras. This
+preserves source face orientation, RGB-only cube sampling, background rotation,
+intensity and orthographic projection without routing through the perspective-only
+explicit background bridge. Positive blur selects the existing native PMREM
+owner. Separate raw and filtered graphs keep queued zero/nonzero blur transitions
+from replacing an earlier frame's program or texture bindings.
+
+Two focused recording-device cases pass for orthographic zoom, requested face
+uploads, queued source mutations, raw/PMREM transitions and shared atlas reuse:
+`node --test --test-name-pattern='cube (skies|backgrounds)' tools/ingest/three_renderer_background_nodes.test.mjs`.
+Five older assertions in that file already fail on the unchanged baseline because
+they assume earlier canvas-output pass counts. No browser pixel or hardware
+performance result was obtained; the browser executable is unavailable.
+
 ## Explicit differences
 
 - Structural edits (new objects/materials, material structure, enabling fog,

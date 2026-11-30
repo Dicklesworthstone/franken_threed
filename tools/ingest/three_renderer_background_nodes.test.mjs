@@ -15,10 +15,21 @@ function panorama(value = 0x3800) {
   texture.colorSpace = THREE.LinearSRGBColorSpace; texture.needsUpdate = true;
   return texture;
 }
+function cube(value = 0x3800) {
+  const faces = Array.from({length: 6}, (_, index) => {
+    const data = new Uint16Array(16 * 16 * 4).fill(value + index);
+    for (let i = 3; i < data.length; i += 4) data[i] = 0x3400;
+    return new THREE.DataTexture(data, 16, 16, THREE.RGBAFormat, THREE.HalfFloatType);
+  });
+  const texture = new THREE.CubeTexture(faces); texture.type = THREE.HalfFloatType;
+  texture.minFilter = texture.magFilter = THREE.LinearFilter; texture.generateMipmaps = false;
+  texture.colorSpace = THREE.LinearSRGBColorSpace; texture.needsUpdate = true;
+  return texture;
+}
 function fixture(t) {
   const device = geometryDevice();
-  Object.assign(device.limits, {maxTextureDimension2D: 8192, maxBindingsPerBindGroup: 1000});
-  device.textures = [];
+  Object.assign(device.limits, {maxTextureDimension2D: 8192, maxTextureArrayLayers: 256, maxBindingsPerBindGroup: 1000});
+  device.textures = []; device.textureWrites = [];
   device.createTexture = descriptor => {
     const texture = {dimension: '2d', depthOrArrayLayers: 1, sampleCount: 1, ...descriptor,
       width: descriptor.size.width ?? descriptor.size[0], height: descriptor.size.height ?? descriptor.size[1],
@@ -29,6 +40,8 @@ function fixture(t) {
   device.createSampler = descriptor => ({...descriptor});
   device.queue.writeTexture = (destination, data) => {
     destination.texture.pixels = new Uint8Array(data.buffer ?? data, data.byteOffset ?? 0, data.byteLength).slice();
+    device.textureWrites.push({texture: destination.texture, layer: destination.origin?.[2] ?? 0,
+      bytes: destination.texture.pixels});
   };
   let configuration;
   const canvas = {width: 32, height: 32, style: {}, getContext: () => ({
@@ -115,6 +128,76 @@ test('queued background swaps retain differently sized atlases and reuse earlier
   assert.ok(atlases.every(Boolean)); assert.notEqual(atlases[0], atlases[1]); assert.equal(atlases[0], atlases[2]);
   assert.notEqual(atlases[0].height, atlases[1].height);
   assert.equal(f.scene.children.length, 1); assert.equal(f.renderer._nodeCaptureBytes, 0);
+});
+
+test('ordinary cube skies use the source sphere with orthographic cameras and captured face uploads', async t => {
+  const f = fixture(t); await f.renderer.init(); f.scene.environment = null;
+  const target = new THREE.RenderTarget(32, 32); t.after(() => target.dispose());
+  f.renderer.setRenderTarget(target);
+  f.scene.children[0].material = new THREE.MeshBasicMaterial({color: 0xff0000});
+  const source = cube(); f.scene.background = source;
+  const camera = new THREE.OrthographicCamera(-2, 2, 1, -1, .1, 30); camera.position.z = 4;
+  const children = f.scene.children.slice();
+  f.renderer.render(f.scene, camera);
+  source.image.forEach((face, index) => face.image.data.fill(0x3400 + index));
+  source.needsUpdate = true;
+  f.scene.backgroundIntensity = .375; f.scene.backgroundRotation.y = .5;
+  camera.zoom = 2; camera.updateProjectionMatrix();
+  f.renderer.render(f.scene, camera);
+  source.image.forEach(face => face.image.data.fill(0));
+  f.scene.backgroundIntensity = 9; camera.zoom = 7; camera.updateProjectionMatrix();
+  await f.renderer.waitForGPU();
+  const frames = f.device.snapshots.filter(draws => draws.length === 2);
+  assert.equal(frames.length, 2);
+  const cubes = frames.map(draws => {
+    const sky = draws[0];
+    assert.equal(sky.pipeline.primitive.frontFace, 'cw');
+    assert.equal(sky.pipeline.depthStencil.depthWriteEnabled, false);
+    assert.ok(sky.pipeline.fragment.module.code.includes('texture_cube<f32>'));
+    return [...sky.groups.values()].flatMap(({group}) => group.entries)
+      .map(entry => entry.resource).find(view => view?.dimension === 'cube')?.texture;
+  });
+  assert.ok(cubes.every(Boolean)); assert.notEqual(cubes[0], cubes[1]);
+  for (let version = 0; version < 2; version++) {
+    const writes = f.device.textureWrites.filter(write => write.texture === cubes[version]);
+    assert.equal(writes.length, 6);
+    for (const write of writes) {
+      const values = new Uint16Array(write.bytes.buffer);
+      assert.equal(values[0], (version === 0 ? 0x3800 : 0x3400) + write.layer);
+    }
+  }
+  assert.ok(uniformValues(frames[1][0]).includes(.375));
+  assert.ok(uniformValues(frames[1][0]).some(value => Math.abs(value - Math.cos(.5)) < 1e-6));
+  assert.equal(f.renderer.info.f3d.offscreenRenders, 2, 'only the two source target renders; no PMREM conversion');
+  assert.deepEqual(f.scene.children, children); assert.equal(f.scene.background, source);
+  assert.equal(f.renderer._nodeCaptureBytes, 0);
+});
+
+test('cube backgrounds keep independent raw and PMREM programs across queued blur transitions', async t => {
+  const f = fixture(t); await f.renderer.init(); f.scene.environment = null;
+  const target = new THREE.RenderTarget(32, 32); t.after(() => target.dispose());
+  f.renderer.setRenderTarget(target);
+  f.scene.children[0].material = new THREE.MeshBasicMaterial({color: 0xff0000});
+  const source = cube(); f.scene.background = source;
+  for (const [blur, intensity] of [[0, .375], [.5, .625], [0, .875], [.75, .25]]) {
+    f.scene.backgroundBlurriness = blur; f.scene.backgroundIntensity = intensity;
+    f.renderer.render(f.scene, f.camera);
+  }
+  f.scene.backgroundBlurriness = 0; f.scene.backgroundIntensity = 9;
+  await f.renderer.waitForGPU();
+  const frames = f.device.snapshots.filter(draws => draws.length === 2 && draws[0].pipeline.primitive?.frontFace === 'cw');
+  assert.equal(frames.length, 4);
+  for (const [index, intensity] of [.375, .625, .875, .25].entries()) {
+    assert.ok(uniformValues(frames[index][0]).includes(intensity));
+    const shader = frames[index][0].pipeline.fragment.module.code;
+    assert.equal(shader.includes('texture_cube<f32>'), index % 2 === 0);
+    assert.equal(shader.includes('fn roughnessToMip'), index % 2 === 1);
+  }
+  assert.equal(frames[0][0].pipeline.fragment.module.code, frames[2][0].pipeline.fragment.module.code);
+  assert.equal(frames[1][0].pipeline.fragment.module.code, frames[3][0].pipeline.fragment.module.code);
+  assert.equal(targetTextures(frames[1][0])[0], targetTextures(frames[3][0])[0]);
+  assert.equal(f.renderer.info.f3d.offscreenRenders, 17, 'four source frames share one 13-pass PMREM atlas');
+  assert.equal(f.renderer._nodeCaptureBytes, 0);
 });
 
 test('authored H7 sky nodes take precedence and capture original render context and controls', async t => {
