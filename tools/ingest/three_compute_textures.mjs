@@ -499,7 +499,8 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
       try {
         const image = shape.nativeAllocation ? allocationImage(shape)
           : shape.nativeMedia ? copyMedia() : copyImage(original.image);
-        const mipmaps = shape.nativeAllocation ? shape.manual ? Array.from({length: shape.levels - Number(shape.cube)}, (_, index) => {
+        const mipmaps = shape.reservedMips ? new Array(shape.reservedMips)
+          : shape.nativeAllocation ? shape.manual ? Array.from({length: shape.levels - Number(shape.cube)}, (_, index) => {
           const level = index + Number(shape.cube);
           return {width: Math.max(1, shape.width >> level), height: Math.max(1, shape.height >> level), data: null};
         }) : []
@@ -540,7 +541,8 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
     texture.onUpdate = () => acknowledge(original.onUpdate);
     return record = {original, texture, key: shape.key, source, version, sourceVersion, nativeMedia: shape.nativeMedia === true,
       nativeAllocation: shape.nativeAllocation, native2D: shape.native2D === true, width: shape.width, height: shape.height,
-      layers: shape.layers, cube: shape.cube, layered: shape.layered,
+      layers: shape.layers, levels: shape.levels, viewDimension: shape.viewDimension, format: shape.format,
+      cube: shape.cube, layered: shape.layered,
       partialRanges: updates && rangeValues.length ? rangeValues.map(({start, count}) => ({start, count})) : null,
       partialLayers: updates && layerValues.length ? layerValues : null,
       pixels, acknowledge, refs: 0, alive: true, binding: null};
@@ -602,10 +604,14 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
       if (privateDestination) {
         replacement.privateDestination = true;
         replacement.texture.source = {...replacement.texture.source};
-        if ((replacement.partialRanges || replacement.partialLayers) && record?.privateDestination &&
-            record.key === replacement.key && record.source === replacement.source) {
-          // Preserve GPU patches outside the captured host ranges. The old
-          // residency remains pinned until this version has been initialized.
+        const partial = (replacement.partialRanges || replacement.partialLayers) &&
+          record?.key === replacement.key && record.source === replacement.source;
+        // Even a full host upload of a layered mip allocation only writes level
+        // zero. Keep higher GPU-produced levels across compatible sampler and
+        // base-pixel updates, including pending copies earlier in the FIFO.
+        const preserveMips = shape.reservedMips > 1 && record &&
+          ['width', 'height', 'layers', 'levels', 'viewDimension', 'format'].every(key => shape[key] === record[key]);
+        if (!replacement.copyBase && record?.privateDestination && (partial || preserveMips)) {
           replacement.copyBase = record; record.refs++;
           if (replacement.partialRanges) replacement.texture.updateRanges = replacement.partialRanges.map(range => ({...range}));
           if (replacement.partialLayers) replacement.texture.layerUpdates = new Set(replacement.partialLayers);
@@ -639,10 +645,9 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
     // copyShape exposes those layers to the shared subresource planner; the
     // existing GPU seed preserves all faces/mips when a Source alias detaches.
     // The pinned native mip generator builds 2D layer views; it has no 3D
-    // shader entry. Keep ordinary volume copies on their source-valid base
-    // allocation instead of treating our general pool's reducer as that API.
-    if (shape.volume && (texture.generateMipmaps === true || shape.levels !== 1))
-      fail('COPY', 'Ordinary volume copy destinations require a base-only, non-generated allocation');
+    // shader entry. Explicit writes at higher levels never request generation.
+    if (shape.volume && (level === 0 && texture.generateMipmaps === true || shape.levels > 1 && !shape.reservedMips))
+      fail('COPY', 'Volume copy destinations require a non-generated mip selection');
     // This policy belongs to the copy call, not the residency descriptor:
     // r186 reads generateMipmaps even when updateTexture kept an older upload.
     const generateMipmaps = level === 0 && texture.generateMipmaps === true;

@@ -329,10 +329,16 @@ function textureInspector(T,{
     if(!nativeAllocation&&(integral||norm||bpc!==1)&&(!data||video))fail('FORMAT','Integer, signed normalized, half-float and float storage require data textures');
     if(integral&&(mag[0]!=='nearest'||filter[0]!=='nearest'||filter[1]!=='nearest'||anisotropy!==1))
       fail('SAMPLER','Integer textures require nearest sampling without anisotropy');
-    if(integral&&t.generateMipmaps)fail('MIPS','Integer textures require authored mip levels, not filtered mip generation');
+    if(!Array.isArray(t.mipmaps))fail('SOURCE','Expected source mipmaps');
+    // Native Textures.getMipLevels uses the length, but WebGPUTextureUtils
+    // uploads only image to level zero for uncompressed arrays and volumes.
+    // The other levels can receive GPU copies; their JS entries are never read.
+    const reservedMips=nativeMedia&&layered&&nativeAllocation!=='default'?t.mipmaps.length:0;
+    const generate=t.generateMipmaps&&!reservedMips;
+    if(integral&&generate)fail('MIPS','Integer textures require authored mip levels, not filtered mip generation');
     // generateMipmap on half-float/float storage: render-pass box filtering, as for
     // bytes; float32 needs float32-filterable (WebGL: OES_texture_float_linear).
-    if(!integral&&!packed&&bpc===4&&t.generateMipmaps&&!float32Filterable)fail('MIPS','Generated float32 mipmaps need the float32-filterable device feature');
+    if(!integral&&!packed&&bpc===4&&generate&&!float32Filterable)fail('MIPS','Generated float32 mipmaps need the float32-filterable device feature');
     // Float32 linear filtering needs the device's float32-filterable feature (WebGL
     // OES_texture_float_linear); never silently degrade to nearest.
     const filterable=!integral&&!norm16&&(!!packed||bpc!==4||float32Filterable);
@@ -365,8 +371,7 @@ function textureInspector(T,{
       :dimensions(base[0],data,video,volume),full=1+Math.floor(Math.log2(Math.max(width,height,volume?layers:1)));
     if(cube&&width!==height)fail('SOURCE','Cube faces must be square');
     if(width*height*layers>maxPixels)fail('LIMIT','All texture faces/layers/voxels together exceed the pixel budget');
-    if(!Array.isArray(t.mipmaps))fail('SOURCE','Expected source mipmaps');
-    const manual=nativeAllocation!=='default'&&t.mipmaps.length>0;
+    const manual=!reservedMips&&nativeAllocation!=='default'&&t.mipmaps.length>0;
     // r186's uncompressed array/3D branches upload only image at level zero.
     // Do not reinterpret their ignored mipmaps array as an authored pyramid.
     if(layered&&manual)fail('MIPS','Authored array and 3D mipmaps require an explicit source profile');
@@ -377,13 +382,13 @@ function textureInspector(T,{
     if(manual&&cube&&t.generateMipmaps)fail('MIPS','Authored cube mips require generation disabled');
     // r186 uncompressed cubes list ADDITIONAL mip levels; ordinary DataTextures
     // include the base level in mipmaps. Do not drop or duplicate either base.
-    const levels=nativeAllocation==='default'?1:manual?t.mipmaps.length+Number(cube):t.generateMipmaps?full:1;
+    const levels=nativeAllocation==='default'?1:reservedMips||(manual?t.mipmaps.length+Number(cube):generate?full:1);
     if(levels>full||(!nativeMedia&&filter[2]&&levels!==full))fail('MIPS','Mipmapped filtering requires a complete source pyramid');
-    if(norm16&&!manual&&levels>1)fail('MIPS','Normalized 16-bit mipmaps require authored source levels');
+    if(norm16&&!manual&&!reservedMips&&levels>1)fail('MIPS','Normalized 16-bit mipmaps require authored source levels');
     const renderable=norm?features.has('texture-formats-tier1'):!packed||packed==='rg11b10ufloat'&&features.has('rg11b10ufloat-renderable');
     if(nativeMedia&&array&&t.flipY&&(!filterable||!renderable))
       fail('FORMAT','Native array flipY requires the source filterable render-attachment format');
-    if(packed&&!renderable&&!manual&&levels>1)
+    if(packed&&!renderable&&!manual&&!reservedMips&&levels>1)
       fail('MIPS',packed==='rgb9e5ufloat'?'RGB9E5 mipmaps require authored source levels':
         'Generated RGB11F mipmaps need the rg11b10ufloat-renderable device feature');
     const uploads=[];
@@ -463,8 +468,8 @@ function textureInspector(T,{
     // Typed native uploads ignore alpha premultiplication. Ignored source
     // metadata must not change the upload bytes or split compatible residency.
     const premultiplyAlpha=nativeMedia&&data?false:t.premultiplyAlpha;
-    const key=JSON.stringify([width,height,levels,format,viewFormat,sampler,t.flipY,premultiplyAlpha,alignment,t.generateMipmaps&&!manual,manual,data,...(nativeAllocation==='default'?['native-default',viewDimension,layers]:layered?[viewDimension,layers]:cube?['cube']:video?['video']:[])]);
-    return {source:t.source,width,height,levels,layers,cube,volume,array,layered,layerUpdates,viewDimension,video,videoReady,nativeMedia:nativeMedia&&video,nativeAllocation,
+    const key=JSON.stringify([width,height,levels,format,viewFormat,sampler,t.flipY,premultiplyAlpha,alignment,generate&&!manual,manual,data,...(nativeAllocation==='default'?['native-default',viewDimension,layers]:layered?[viewDimension,layers,reservedMips]:cube?['cube']:video?['video']:[])]);
+    return {source:t.source,width,height,levels,layers,cube,volume,array,layered,layerUpdates,viewDimension,video,videoReady,nativeMedia:nativeMedia&&video,nativeAllocation,reservedMips,
       native2D:nativeMedia&&!layered&&!cube,native2DData:nativeMedia&&data&&!layered&&!cube,imagesPending,bytes,format,viewFormat,sampler,key,data,images,uploads,manual,channels,bpc,
       integral,packed,renderable:cubeDefault||renderable,sampleType:integral?kind.sampleType:filterable?'float':'unfilterable-float',
       nativeData:nativeMedia&&data,flipY:t.flipY,premultiplyAlpha,alignment};
@@ -593,7 +598,7 @@ export function createGpuThreeTextures(device,{
     rs.length=last+1;return rs;
   }
   function downsample(resource,d,force=false){
-    if(d.manual&&!force||d.levels===1)return;
+    if((d.manual||d.reservedMips)&&!force||d.levels===1)return;
     const key=(d.volume?'3d/':'2d/')+d.viewFormat,code=d.volume?VOLUME_MIP_SHADER:MIP_SHADER;
     let pipeline=pipelines.get(key);
     if(!pipeline){pipeline=native(()=>device.createRenderPipeline({label:label+'/mips',layout:'auto',

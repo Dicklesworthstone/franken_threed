@@ -925,6 +925,43 @@ test('layered omitted copy regions match the pinned native one-slice default', a
   }
 });
 
+for (const type of ['Data3DTexture', 'DataArrayTexture'])
+  test(`${type} retains GPU-authored mip levels across queued base uploads`, async t => {
+    const f = cubeSetup(t), size = 4, layers = 4;
+    const destination = new f.T[type](new Uint8Array(size * size * layers * 4).fill(7), size, size, layers);
+    // r186 reads only the length for these texture types. Accessing an entry
+    // during admission, deferred snapshotting or upload would invoke user code.
+    destination.mipmaps = new Array(3);
+    Object.defineProperty(destination.mipmaps, 1, {get() { assert.fail('unexpected layered mip payload read'); }});
+    destination.generateMipmaps = true;
+    let uploads = 0; destination.onUpdate = () => uploads++;
+    const source = new f.T.DataTexture(rgba([31]), 1, 1);
+    const initial = sampledNative(f, destination);
+    assert.deepEqual(initial.levels.map(level => level.depth), type === 'Data3DTexture' ? [4, 2, 1] : [4, 4, 4]);
+    assert.ok(initial.levels[0].data.every(byte => byte === 7));
+    assert.ok(initial.levels[1].data.every(byte => byte === 213), 'the recording allocation sentinel is untouched');
+    f.renderer._preparing = true;
+    f.renderer.copyTextureToTexture(source, destination, null, point(0, 0, 1), 0, 1);
+    const captured = f.inputs.captureBinding({texture: destination, isSampledTexture: true});
+    destination.image.data.fill(42);
+    if (type === 'DataArrayTexture') destination.layerUpdates.add(2);
+    destination.needsUpdate = true;
+    const next = f.inputs.captureBinding({texture: destination, isSampledTexture: true});
+    destination.image.data.fill(99);
+    f.flush();
+    const old = f.inputs.withTexture(captured, value => value);
+    const updated = f.inputs.withTexture(next, value => value);
+    const expectedMip = initial.levels[1].data.slice(); expectedMip.set(rgba([31]), 2 * 2 * 4);
+    assert.deepEqual(old.levels[1].data, expectedMip); assert.deepEqual(updated.levels[1].data, expectedMip);
+    assert.ok(old.levels[0].data.every(byte => byte === 7));
+    const expectedBase = old.levels[0].data.slice();
+    if (type === 'DataArrayTexture') expectedBase.fill(42, 128, 192);
+    else expectedBase.fill(42);
+    assert.deepEqual(updated.levels[0].data, expectedBase);
+    assert.equal(uploads, 2); assert.equal(destination.generateMipmaps, true);
+    f.inputs.release(captured); f.inputs.release(next); await f.renderer.waitForGPU();
+  });
+
 test('layered copy admission rejects unsupported mips, feature limits and aggregate budgets before uploads', t => {
   for (const mode of ['volume-generation', 'array-budget', 'array-layers', 'volume-size', 'array-mips', 'volume-mips']) {
     const f = cubeSetup(t, {poolOptions: mode === 'array-budget' ? {maxTextureBytes: 31} : {}});
@@ -934,7 +971,7 @@ test('layered copy admission rejects unsupported mips, feature limits and aggreg
     if (mode === 'volume-generation') destination.generateMipmaps = true;
     if (mode === 'array-layers') f.device.limits.maxTextureArrayLayers = 1;
     if (mode === 'volume-size') f.device.limits.maxTextureDimension3D = 1;
-    if (mode.endsWith('-mips')) destination.mipmaps = [{}, {}];
+    if (mode.endsWith('-mips')) destination.mipmaps = new Array(3); // 2x2x2 admits at most two levels.
     assert.throws(() => f.renderer.copyTextureToTexture(source, destination), undefined, mode);
     assert.equal(f.textures.length, 0, mode); assert.equal(f.commands.length, 0, mode);
     assert.equal(f.inputs.diagnostics.snapshotBytes, 0, mode);

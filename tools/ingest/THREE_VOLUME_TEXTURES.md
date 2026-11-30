@@ -75,9 +75,13 @@ precision. There is no automatic half-float conversion or nearest fallback.
 ## Explicit boundaries
 
 Array/3D `flipY` and `premultiplyAlpha` must be false. Generic 2D `updateRanges`
-are not accepted for layered data. Authored uncompressed array/3D mipmaps are
-rejected: r186's WebGL array/3D upload branches consume only the base image, so
-this owner does not invent a different meaning for their `mipmaps` array.
+are not accepted for layered data. On the native WebGPU route a nonempty
+uncompressed array or volume `mipmaps` list reserves exactly its length in GPU
+levels. The pinned uploader reads base pixels from `image.data`, skips automatic
+generation, and leaves the upper levels available for explicit GPU copies.
+Array layers keep their count at each level. Volume depth halves with each mip.
+Queued base uploads preserve earlier writes to those upper levels. The WebGL
+profile continues to reject manual layered mip lists.
 Compressed and depth storage retain their separate admission boundaries. Integer
 R/RG/RGBA storage uses signed/unsigned 8/16/32-bit arrays and nearest sampling;
 integer color transfer and generated mipmaps are not supported.
