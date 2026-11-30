@@ -51,6 +51,51 @@ export const MeshStandardNodeMaterial = THREE.MeshStandardNodeMaterial;
 export const REVISION = THREE.REVISION;
 `;
 
+function installThree(directory) {
+  const root = path.join(directory, 'node_modules', 'three');
+  fs.mkdirSync(path.join(root, 'build'), {recursive: true});
+  for (const relative of ['package.json', 'build/three.core.js', 'build/three.webgpu.js', 'build/three.module.js'])
+    fs.copyFileSync(path.join(upstreamBuild, '..', relative), path.join(root, relative));
+  return root;
+}
+
+test('an installed r186 package routes bare browser imports and retains public class identities', async t => {
+  const dir = fs.mkdtempSync(path.join(tmpdir(), 'f3d-installed-route-'));
+  const root = installThree(dir), entry = path.join(dir, 'app.mjs');
+  fs.writeFileSync(entry, `import {Scene as CoreScene, Vector2} from 'three';
+    import {WebGPURenderer, Scene} from 'three/webgpu';
+    const renderer = new WebGPURenderer({antialias: false});
+    renderer.setSize(36, 24, false);
+    export const result = [renderer.isF3DRenderer, renderer instanceof WebGPURenderer,
+      Scene === CoreScene, ...renderer.getSize(new Vector2()).toArray()];
+  `);
+  const out = path.join(dir, 'out');
+  const result = await buildSourceApplication(entry, out, {routeWebGPURenderer: true});
+  assert.deepEqual(result.rendererRoute.substitutedModules,
+    [pathToFileURL(path.join(root, 'build/three.webgpu.js')).href]);
+  const previous = globalThis.document;
+  globalThis.document = {createElementNS: () => ({width: 0, height: 0, style: {}})};
+  t.after(() => {globalThis.document = previous;});
+  const built = await import(pathToFileURL(path.join(out, result.entryFiles[0])).href);
+  assert.deepEqual(built.result, [true, true, true, 36, 24]);
+});
+
+test('an explicit package root with a patched core preserves its original renderer', async () => {
+  const dir = fs.mkdtempSync(path.join(tmpdir(), 'f3d-patched-route-'));
+  const root = installThree(dir), entry = path.join(dir, 'app.mjs'), out = path.join(dir, 'out');
+  fs.appendFileSync(path.join(root, 'build/three.core.js'), '\nexport const applicationPatch = 123;');
+  fs.writeFileSync(entry, `import {WebGPURenderer} from 'three/webgpu';
+    import {applicationPatch} from './node_modules/three/build/three.core.js';
+    if (false) new WebGPURenderer();
+    export { applicationPatch };
+  `);
+  const result = await buildSourceApplication(entry, out, {routeWebGPURenderer: true, packageRootUrl: root});
+  assert.equal(result.rendererRoute.routed, false);
+  assert.equal(result.rendererRoute.reason, 'unpinned-three-webgpu-module');
+  const built = await import(pathToFileURL(path.join(out, result.entryFiles[0])).href);
+  assert.equal(built.applicationPatch, 123);
+});
+
 test("decider admits the general route only when the implementation is supplied", () => {
   const input = { constructorName: "WebGPURenderer", hostCapabilities: { hasWebGPU: true, hasWebGL: true } };
   assert.equal(decideRendererRoute(input).route, "retained-upstream");

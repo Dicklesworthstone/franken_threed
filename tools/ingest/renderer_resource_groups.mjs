@@ -12,8 +12,7 @@ import * as acorn from 'acorn';
 import * as walk from 'acorn-walk';
 import {ConnectedCompatibilityGroups} from '../compat/connected_groups.mjs';
 import {analyzeModuleAst} from './ast_analyzer.mjs';
-import {isInternalLibraryModule} from './route_bridge.mjs';
-import {isPinnedRendererBuild} from './renderer_module_ownership.mjs';
+import {pinnedRendererBuilds} from './pinned_renderer_builds.mjs';
 import {parseTagAttributes, stripHtmlComments, stripScriptAndStyleBodies} from './html_parser.mjs';
 
 const CONSTRUCTORS = new Set([
@@ -91,21 +90,13 @@ function closedDocument(graph) {
  * Unknown imports, mutable bindings, native observations, callbacks carrying
  * unknown parameters and resource escapes keep the existing exact route.
  */
-export function resolveClosedRendererGroups(graph, moduleSources, decisions, packageRootUrl) {
+export function resolveClosedRendererGroups(graph, moduleSources, decisions) {
   try {
     if (graph.root_entries?.length !== 1 || graph.external_modules?.length || decisions.length < 2 ||
         decisions.some(site => !['WebGLRenderer', 'WebGPURenderer'].includes(site.constructorName)) || !closedDocument(graph)) return null;
-    const modules = Object.values(graph.modules), libraries = new Set(), applications = new Map();
-    for (const module of modules) {
-      if (isInternalLibraryModule(module.id, packageRootUrl)) {
-        if (!isPinnedRendererBuild(module) || module.dynamic_imports.length) return null;
-        libraries.add(module.id);
-      } else applications.set(module.id, module);
-    }
+    const modules = Object.values(graph.modules), libraries = pinnedRendererBuilds(modules);
+    const applications = new Map(modules.filter(module => !libraries.has(module.id)).map(module => [module.id, module]));
     if (!applications.has(graph.root_entries[0]) || applications.size > 128) return null;
-    for (const module of modules.filter(module => libraries.has(module.id)))
-      if (module.static_imports.some(request => !libraries.has(request.resolved_id) ||
-          new URL(request.specifier, module.id).href !== request.resolved_id)) return null;
     // Module URL, not source bytes or a local identifier, owns every binding and
     // allocation. Equal source at separate URLs must not share renderer groups.
     const contexts = new Map(), sites = new Map(), nodes = [], enclosing = new WeakMap(), owners = new WeakMap();

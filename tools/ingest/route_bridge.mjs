@@ -8,6 +8,8 @@
  * consumed by decideRendererRoute and RendererConstructionRouter.
  */
 
+import {pinnedRendererBuilds} from "./pinned_renderer_builds.mjs";
+
 const DEFAULT_PINNED_ROOT = new URL("../../upstream/three.js/", import.meta.url).href;
 
 const ADMITTED_BUILD_FILES = new Set([
@@ -108,6 +110,9 @@ export function extractGraphRoutingFacts(bundle, options = {}) {
   let hasNativeContextAccess = false;
   let hasUnresolvedContextAccess = false;
   const modules = Object.values(bundle.modules || {});
+  // Older fact-only callers supply library paths without content hashes.
+  // Ingested graphs always carry source hashes and resolved import edges.
+  const pinned = modules.some(mod => mod.content_hash) ? pinnedRendererBuilds(modules) : null;
   const hasUnanalyzedModules =
     (Array.isArray(bundle.external_modules) && bundle.external_modules.length > 0) ||
     modules.some(mod => mod.analysis_complete === false || mod.dynamic_imports?.some(request => request.module_type === "unknown"));
@@ -116,7 +121,7 @@ export function extractGraphRoutingFacts(bundle, options = {}) {
 
   // Pass 1: Aggregate application-wide escapes across reachable modules
   for (const mod of modules) {
-    if (!includeInternal && isInternalLibraryModule(mod.id, packageRootUrl)) {
+    if (!includeInternal && (pinned ? pinned.has(mod.id) : isInternalLibraryModule(mod.id, packageRootUrl))) {
       continue;
     }
 

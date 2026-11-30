@@ -56,6 +56,7 @@ import { cssResources } from "./css_resources.mjs";
 export { CSS_RESOURCE_REGEX } from "./css_resources.mjs";
 import { gltfAssetUris } from "./pack_gltf.mjs";
 import { evaluateGraphRoutes, isInternalLibraryModule } from "./route_bridge.mjs";
+import { pinnedRendererBuilds } from "./pinned_renderer_builds.mjs";
 import { resolveClosedRendererGroups } from "./renderer_resource_groups.mjs";
 import { decideRendererRoute } from "../compat/route_decider.mjs";
 import { transformThreeGpuComputation } from "./gpu_computation_contracts.mjs";
@@ -1664,6 +1665,7 @@ function decideRendererRoutes(graph, entryAbs, packageRootUrl, enabled, moduleSo
     enabled.webgpu && { exportName: "WebGPURenderer", urls: buildFile("three.webgpu.js") },
     enabled.webgl && { exportName: "WebGLRenderer", urls: buildFile("three.module.js") },
   ].filter(Boolean);
+  const pinned = pinnedRendererBuilds(Object.values(graph.modules));
   const targets = [];
   const reasons = [];
   // A frontend may change a library as well as application code. The source
@@ -1681,7 +1683,7 @@ function decideRendererRoutes(graph, entryAbs, packageRootUrl, enabled, moduleSo
   // shared or unknown resource ownership continues to choose the source route.
   const mixed = decisions.some(decision => decision.route === 'general-webgpu') &&
     decisions.some(decision => decision.route === 'exact-backend');
-  const grouped = mixed ? resolveClosedRendererGroups(graph, moduleSources, decisions, packageRootUrl) : null;
+  const grouped = mixed ? resolveClosedRendererGroups(graph, moduleSources, decisions) : null;
   if (grouped) decisions = grouped;
   const keepSource = decision => sourceSelected(decision) || Boolean(grouped &&
     decision.constructorName === 'WebGPURenderer' && decision.route === 'exact-backend');
@@ -1689,7 +1691,10 @@ function decideRendererRoutes(graph, entryAbs, packageRootUrl, enabled, moduleSo
     const gl = exportName === "WebGLRenderer";
     const sites = decisions.filter((d) => d.constructorName === exportName);
     let reason = null;
-    if (mixed && !grouped) reason = 'mixed-renderer-resource-ownership-unproved';
+    if (changedThree) reason = "transformed-three-module";
+    else if (urls.length && !urls.every(id => pinned.has(id)))
+      reason = gl ? "unpinned-three-module" : "unpinned-three-webgpu-module";
+    else if (mixed && !grouped) reason = 'mixed-renderer-resource-ownership-unproved';
     else if (sites.length === 0) reason = gl ? "no-webgl-renderer-construction" : "no-webgpu-renderer-construction";
     else if (!sites.some((d) => d.route === "general-webgpu") ||
         sites.some((d) => d.route !== "general-webgpu" && (gl || !keepSource(d))))
@@ -1697,9 +1702,6 @@ function decideRendererRoutes(graph, entryAbs, packageRootUrl, enabled, moduleSo
     else if (!grouped && decisions.some((d) => d.route === "exact-backend" && (gl || !sourceSelected(d))))
       reason = "exact-backend-renderer-present";
     else if (urls.length === 0) reason = gl ? "no-three-module-import" : "no-three-webgpu-import";
-    else if (!urls.every((id) => isInternalLibraryModule(id, packageRootUrl)))
-      reason = gl ? "unpinned-three-module" : "unpinned-three-webgpu-module";
-    else if (changedThree) reason = "transformed-three-module";
     else if (gl && readsGlContextState(graph, entryAbs, packageRootUrl, moduleSources, documentRoot)) reason = "gl-context-state-read";
     if (reason) reasons.push(reason);
     else for (const url of urls) targets.push({ url, exportName });
@@ -1736,6 +1738,7 @@ export function readsGlContextState(graph, entryAbs, packageRootUrl, moduleSourc
     const key = classifyDynamicImportArgument(node.property);
     return key.classification === "literal" ? [key.specifier] : key.candidates;
   };
+  const pinned = pinnedRendererBuilds(Object.values(graph.modules));
   const inline = new Map();
   if (/\.html?$/.test(entryAbs)) {
     const entryUrl = pathToFileURL(entryAbs).href;
@@ -1743,7 +1746,7 @@ export function readsGlContextState(graph, entryAbs, packageRootUrl, moduleSourc
       if (script.inlineContent !== null) inline.set(script.id, script.inlineContent);
   }
   for (const id of Object.keys(graph.modules)) {
-    if (!id.startsWith("file:") || isInternalLibraryModule(id, packageRootUrl)) continue;
+    if (!id.startsWith("file:") || pinned.has(id)) continue;
     // Pinned upstream addons are library code that receives the renderer
     // explicitly; their own GL-specific paths are guarded inside upstream.
     if (/\/upstream\/three\.js\/(examples\/jsm|src)\//.test(new URL(id).pathname)) continue;
