@@ -26,6 +26,7 @@ import { transformThreeGpuComputation } from "./gpu_computation_contracts.mjs";
 import { analyzeDocumentFetch, collectDocumentFetchAssets } from "./document_fetch_assets.mjs";
 import { gltfAssetUris } from "./pack_gltf.mjs";
 import { cssResources } from "./css_resources.mjs";
+import { createCoreLoaderBuildCheck } from "./pinned_renderer_builds.mjs";
 import { collectThreeLoaderAssets, findThreeLoaderRequests } from "./three_loader_assets.mjs";
 import { prepareUsdAssetUris } from "./pack_usd.mjs";
 import {
@@ -155,6 +156,12 @@ export function f3dRollupPlugin(options = {}) {
       target, mapBaseUrl, documentRoot, _moduleSources: moduleSources, packageRootUrl: options.packageRootUrl,
     }),
   });
+  const ownsInstalledLoaders = createCoreLoaderBuildCheck(
+    id => moduleSources.read(id).contentHash,
+    id => resolveModuleSpecifier('./three.core.js', id, importMap, {
+      target, mapBaseUrl, documentRoot, packageRootUrl: options.packageRootUrl, _moduleSources: moduleSources,
+    }),
+  );
   const emittedAssetsByPath = new Map();
   const emittedChunksByUrl = new Map();
   const emittedJsonByUrl = new Map();
@@ -187,7 +194,7 @@ export function f3dRollupPlugin(options = {}) {
           node.specifiers.some(specifier => specifier.type === "ImportNamespaceSpecifier") ||
           ["ExportNamedDeclaration", "ExportAllDeclaration"].includes(node.type) && node.source))) {
       const requests = findThreeLoaderRequests(ast, {
-        moduleUrl: id, source: code, resolveImportedString: importedStrings(referrerUrl),
+        ownsInstalledLoaders, moduleUrl: id, source: code, resolveImportedString: importedStrings(referrerUrl),
         resolveModule: (specifier) => resolveModuleSpecifier(specifier, referrerUrl, importMap, {
           target, mapBaseUrl, documentRoot, packageRootUrl: options.packageRootUrl, _moduleSources: moduleSources,
         }),

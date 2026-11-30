@@ -50,9 +50,13 @@ export function threeLoaderResourceEdits(source, ast, id, packageRootUrl) {
   };
   const root = packageRootUrl ? canonical(packageRootUrl).replace(/\/?$/, "/") : ROOT;
   const module = canonical(id);
-  if (!module.startsWith(root) || hash(source) !== MODULES.get(module.slice(root.length))) return [];
+  // The built core has no imports. Its complete source fingerprint also
+  // identifies the three host call sites in a project-local installation.
+  const relative = module.startsWith(root) ? module.slice(root.length) :
+    module.endsWith("/build/three.core.js") ? "build/three.core.js" : null;
+  if (!MODULES.has(relative) || hash(source) !== MODULES.get(relative)) return [];
   const edits = [], imports = new Set();
-  const workerArgument = WORKER_ARGUMENTS.get(module.slice(root.length));
+  const workerArgument = WORKER_ARGUMENTS.get(relative);
   if (workerArgument) {
     const sites = [];
     walk.simple(ast, {
@@ -62,7 +66,7 @@ export function threeLoaderResourceEdits(source, ast, id, packageRootUrl) {
             source.slice(value.arguments[0].start, value.arguments[0].end) === workerArgument) sites.push(value);
       },
     });
-    if (sites.length !== 1) throw new Error(`Pinned ${module.slice(root.length)} has an unexpected worker constructor shape`);
+    if (sites.length !== 1) throw new Error(`Pinned ${relative} has an unexpected worker constructor shape`);
     // Keep source-created Blobs, self-contained decoder payloads, transferred
     // buffers, pools and disposal. Only native construction crosses this exact
     // source boundary, before bundling erases module identity.

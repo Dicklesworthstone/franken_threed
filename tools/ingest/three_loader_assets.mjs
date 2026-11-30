@@ -153,9 +153,10 @@ function relativeUrl(value) {
 }
 
 /** Returns finite load requests, following lexical const bindings without guessing names. */
-export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, onDefaultManagerExposure, onManagerConstructorExposure, moduleUrl, source, resolveImportedString = null } = {}) {
+export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ownsInstalledLoaders, onDefaultManagerExposure, onManagerConstructorExposure, moduleUrl, source, resolveImportedString = null } = {}) {
   const root = packageRootUrl ? canonicalUrl(packageRootUrl).replace(/\/?$/, "/") : PINNED_ROOT;
   const currentModule = moduleUrl ? canonicalUrl(moduleUrl) : null;
+  const coreBuild = id => isInternalLibraryModule(id, root) || ownsInstalledLoaders?.(id);
   // This exact retained module only reads the default manager as the fallback
   // for MaterialCreator.loadTexture(). It neither changes nor exposes it to app
   // code. A modified module or an identically named file keeps the escape rule.
@@ -166,12 +167,15 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, on
   // A bridge can expose the constructor without creating an imported binding.
   // The pinned build/source entry points already forward their own exports;
   // those declarations are library structure, not an application escape.
-  const libraryModule = currentModule && (isInternalLibraryModule(currentModule, root) || currentModule.startsWith(root + "src/"));
+  const libraryModule = currentModule && (coreBuild(moduleUrl) || currentModule.startsWith(root + "src/"));
   if (!libraryModule) for (const node of ast.body) {
     if (!["ExportNamedDeclaration", "ExportAllDeclaration"].includes(node.type) || !node.source) continue;
-    let resolved;
-    try { resolved = canonicalUrl(resolveModule(node.source.value)); } catch { continue; }
-    if (!(isInternalLibraryModule(resolved, root) && resolved !== root + "build/three.tsl.js") &&
+    let id, resolved;
+    try {
+      id = resolveModule(node.source.value);
+      resolved = canonicalUrl(id);
+    } catch { continue; }
+    if (!(coreBuild(id) && !resolved.endsWith("/build/three.tsl.js")) &&
         resolved !== root + "src/loaders/LoadingManager.js") continue;
     if (node.type === "ExportAllDeclaration" || node.specifiers.some(specifier =>
       (specifier.local.name ?? specifier.local.value) === "LoadingManager")) managerReexported = true;
@@ -179,9 +183,12 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, on
   const importedBindings = new Map();
   for (const node of ast.body) {
     if (node.type !== "ImportDeclaration") continue;
-    let resolved;
-    try { resolved = canonicalUrl(resolveModule(node.source.value)); } catch { continue; }
-    const core = isInternalLibraryModule(resolved, root);
+    let id, resolved;
+    try {
+      id = resolveModule(node.source.value);
+      resolved = canonicalUrl(id);
+    } catch { continue; }
+    const core = coreBuild(id);
     const managerModule = resolved === root + "src/loaders/LoadingManager.js";
     const addons = [...ADDON_SETTINGS.keys()].filter(name =>
       resolved === root + "examples/jsm/Addons.js" ||

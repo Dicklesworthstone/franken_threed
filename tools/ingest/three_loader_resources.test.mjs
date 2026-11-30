@@ -1143,6 +1143,37 @@ test("resource lookup preserves unknown and manager-owned URLs and exact bytes w
   } finally { if (previous === undefined) delete globalThis.document; else globalThis.document = previous; }
 });
 
+test("installed Three.js core loaders keep cube faces and file bytes in relocated and offline builds", async () => {
+  const files = {
+    "index.html": '<script type="module" src="./main.mjs"></script>',
+    "main.mjs": `import {CubeTextureLoader, FileLoader} from 'three';
+      export async function run() {
+        const texture = await new CubeTextureLoader().setPath('faces/').loadAsync(
+          ['px.png','nx.png','py.png','ny.png','pz.png','nz.png']);
+        const text = await new FileLoader().loadAsync('state.txt');
+        return [texture.isCubeTexture, texture.images.length, text];
+      }`,
+    "state.txt": "installed package",
+    "node_modules/three/package.json": fs.readFileSync(new URL("../package.json", core)),
+    "node_modules/three/build/three.module.js": fs.readFileSync(new URL("three.module.js", core)),
+    "node_modules/three/build/three.core.js": fs.readFileSync(core),
+  };
+  const faces = ["px","nx","py","ny","pz","nz"].map(face => "faces/" + face + ".png");
+  for (const face of faces) files[face] = pixel;
+  const f = fixture(files);
+  await buildApplication(f.entry, f.out, {prepareStandaloneLoaders: true});
+  for (const relative of [...faces, "state.txt"])
+    assert.deepEqual(fs.readFileSync(path.join(f.out, relative)), Buffer.from(files[relative]));
+  packHtml(path.join(f.out, "index.html"), f.packed);
+  fs.renameSync(path.dirname(f.entry), path.join(f.root, "source-unavailable"));
+  fs.renameSync(f.out, path.join(f.root, "build-unavailable"));
+  const result = await execute(fs.readFileSync(f.packed, "utf8"));
+  assert.equal(result.ok, true, result.error?.slice(0, 400));
+  assert.deepEqual(result.result, [true, 6, "installed package"]);
+  assert.equal(result.images.length, 6);
+  assert.equal(result.requests.length, 1);
+});
+
 test("host-call transformation requires both pinned module identity and exact source bytes", () => {
   const source = fs.readFileSync(core, "utf8"), ast = parse(source, { ecmaVersion: "latest", sourceType: "module" });
   assert.equal(threeLoaderResourceEdits(source, ast, core.href).filter(edit => edit.type === "replace").length, 3);

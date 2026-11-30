@@ -8,6 +8,30 @@ const BUILDS = new Map([
   ['three.webgpu.nodes.js', 'a6a3a3b59fff0496783cd77162f1733141af31d4b596a5a77004b4f1790d53f6'],
 ]);
 
+function buildName(id) {
+  return id?.startsWith('file:') ? /\/build\/([^/]+)$/.exec(new URL(id).pathname)?.[1] : undefined;
+}
+
+// Loader discovery also runs during a plain bundle without a prebuilt graph.
+// The verified r186 renderer modules import and re-export one relative core.
+// Check its actual resolution in this importer before using loader semantics.
+export function createCoreLoaderBuildCheck(readHash, resolveCore) {
+  const cache = new Map();
+  function ownsLoaders(id) {
+    if (cache.has(id)) return cache.get(id);
+    const name = buildName(id);
+    if (!BUILDS.has(name) || name === 'three.tsl.js') return false;
+    let verified = readHash(id) === 'sha256:' + BUILDS.get(name);
+    if (verified && name !== 'three.core.js') {
+      const sibling = new URL('./three.core.js', id).href;
+      verified = resolveCore(id) === sibling && ownsLoaders(sibling);
+    }
+    cache.set(id, verified);
+    return verified;
+  }
+  return ownsLoaders;
+}
+
 /** A renderer build owns its internal native calls only when its resolved
  * dependencies are the pinned modules from the same distribution. Keep full
  * module URLs as identities, including when two installations have equal bytes.
@@ -17,8 +41,7 @@ export function pinnedRendererBuilds(modules) {
   for (const mod of modules) {
     if (!mod.id?.startsWith('file:') || mod.analysis_complete === false ||
         mod.dynamic_imports?.length || !Array.isArray(mod.static_imports)) continue;
-    const match = /\/build\/([^/]+)$/.exec(new URL(mod.id).pathname);
-    const expected = match && BUILDS.get(match[1]);
+    const expected = BUILDS.get(buildName(mod.id));
     if (expected && mod.content_hash === 'sha256:' + expected) candidates.set(mod.id, mod);
   }
 
