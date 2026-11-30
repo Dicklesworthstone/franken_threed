@@ -1436,11 +1436,23 @@ not replay that selection onto the application's newer public state.
 Shadow passes use the original caster material even when the source pass selects
 a color/depth override. A wireframe override retains both the derived color
 edges and the original shadow triangle indices. This bounded capture requires
-ordinary solid caster materials and default shadow hooks. VSM shadows,
-frozen shadow histories, custom shadow cameras/materials/callbacks,
+ordinary solid caster materials and default shadow hooks. Directional and spot
+VSM shadows retain the source depth and two blur passes, including queued
+`radius`/`blurSamples`, receiver-only shadow geometry, original `mapPass`
+ownership and VSM/PCF transitions. Unallocated point-light VSM maps retain the
+source warning and skip; captured point VSM with an existing map remains an
+explicit boundary because its behavior depends on prior shadow-map type.
+Frozen shadow histories, custom shadow cameras/materials/callbacks,
 alpha-tested/displaced/wireframe caster
 materials and clipping remain explicit refusals for required shadow capture.
 Their existing ordinary rendering routes retain their separate support.
+
+The captured-shadow, deformation and ordinary program-shadow suites pass 77
+recording-device tests, including unchanged source-generated VSM programs and
+source camera effects. The browser comparison accepts
+`F3D_PASS_SHADOW_MAPS=basic,vsm`; that lane could not run in this environment
+because the Chromium executable is absent. These results establish command and
+state behavior, not new pixel-equivalence or hardware-performance evidence.
 
 `three_renderer_postprocessing_shadows.test.mjs` and
 `three_renderer_postprocessing_deformation.test.mjs` execute the exact-source

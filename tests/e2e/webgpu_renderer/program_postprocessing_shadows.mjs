@@ -1,4 +1,4 @@
-// Pinned SSAA/TAA source loops with queued instance and deformation shadows.
+// Pinned SSAA/TAA source loops with queued instance/deformation and VSM shadows.
 // Both color and receiver-shadow pixels use the actual WebGL source oracle.
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
@@ -29,6 +29,7 @@ const select = (value, allowed) => {
 };
 const kinds = select(process.env.F3D_PASS_SHADOW_KINDS, ['instanced', 'skinned', 'morph']);
 const effects = select(process.env.F3D_PASS_SHADOW_EFFECTS, ['ssaa', 'taa']);
+const maps = select(process.env.F3D_PASS_SHADOW_MAPS, ['basic', 'vsm']);
 const three = pathToFileURL(path.join(upstream, 'build/three.module.js')).href;
 const names = ['EffectComposer', 'SSAARenderPass', 'TAARenderPass', 'ShaderPass'];
 const imports = Object.fromEntries(names.map(name => [name,
@@ -86,7 +87,7 @@ async function capture(mode) {
     page.on('pageerror', error => browserErrors.push(String(error)));
     page.on('console', message => { if (message.type() === 'error') browserErrors.push(message.text()); });
     await page.goto(`http://127.0.0.1:${server.address().port}/`);
-    const result = await page.evaluate(async ({mode, kinds, effects}) => {
+    const result = await page.evaluate(async ({mode, kinds, effects, maps}) => {
       const {T, EffectComposer, SSAARenderPass, TAARenderPass, ShaderPass, CopyShader} = await import(`/${mode}.mjs`);
       const renderer = new T.WebGLRenderer({antialias: false}), errors = [], frames = [], observations = [];
       document.body.appendChild(renderer.domElement);
@@ -96,9 +97,10 @@ async function capture(mode) {
           renderer._device.addEventListener('uncapturederror', event => errors.push(event.error.message));
         }
         renderer.setSize(96, 64, false); renderer.outputColorSpace = T.LinearSRGBColorSpace; renderer.toneMapping = T.NoToneMapping;
-        renderer.shadowMap.enabled = true; renderer.shadowMap.type = T.BasicShadowMap;
+        renderer.shadowMap.enabled = true;
         renderer.setClearColor(0x102030, 1);
-        for (const kind of kinds) for (const family of effects) {
+        for (const map of maps) for (const kind of kinds) for (const family of effects) {
+          renderer.shadowMap.type = map === 'vsm' ? T.VSMShadowMap : T.BasicShadowMap;
           const scene = new T.Scene(), camera = new T.OrthographicCamera(-2.25, 2.25, 1.5, -1.5, .1, 20);
           camera.position.z = 6; camera.updateMatrixWorld();
           scene.background = new T.Color(.025, .04, .06);
@@ -138,6 +140,7 @@ async function capture(mode) {
           };
           const visible = makeCaster(false), hidden = makeCaster(true), casters = [visible, hidden];
           const pose = step => {
+            if (map === 'vsm') { sun.shadow.radius = 1 + step * .5; sun.shadow.blurSamples = 3 + step * 2; }
             for (const {mesh, tip, offscreen} of casters) {
               if (kind === 'instanced') {
                 mesh.count = step === 1 ? 1 : 2;
@@ -165,7 +168,7 @@ async function capture(mode) {
             composer.render(.016);
             if (camera.view?.enabled) throw Error(`${kind}/${family}: pass leaked a camera jitter`);
             copy.render(renderer, output, composer.readBuffer);
-            const frame = {name: `${kind}/${family}/${name}`, width: 96, height: 64, camera: cameraState()}; frames.push(frame);
+            const frame = {name: `${map}/${kind}/${family}/${name}`, width: 96, height: 64, camera: cameraState()}; frames.push(frame);
             const pixels = new Uint8Array(96 * 64 * 4);
             return renderer.readRenderTargetPixelsAsync(output, 0, 0, 96, 64, pixels)
               .then(() => { frame.pixels = Array.from(pixels); });
@@ -190,7 +193,7 @@ async function capture(mode) {
             const edited = casters.map(({mesh, tip}) => [mesh.position.x, mesh.count ?? null,
               tip?.rotation.z ?? mesh.morphTargetInfluences?.[0] ?? null, mesh.castShadow]);
             await Promise.all(pending);
-            observations.push({name: `${kind}/${family}`, edited, afterDrain: casters.map(({mesh, tip}) =>
+            observations.push({name: `${map}/${kind}/${family}`, edited, afterDrain: casters.map(({mesh, tip}) =>
               [mesh.position.x, mesh.count ?? null, tip?.rotation.z ?? mesh.morphTargetInfluences?.[0] ?? null, mesh.castShadow]),
             accumulateIndex: effect.accumulateIndex ?? null});
             if (mode === 'candidate') await renderer.waitForGPU();
@@ -205,7 +208,7 @@ async function capture(mode) {
           nativeDrawCalls: renderer.info.f3d?.nativeDrawCalls ?? null};
       } catch (error) { return {failure: error.stack, frames, observations, errors}; }
       finally { renderer.dispose(); }
-    }, {mode, kinds, effects});
+    }, {mode, kinds, effects, maps});
     result.browserVersion = browser.version(); result.browserErrors = browserErrors;
     return result;
   } finally { await browser.close(); }

@@ -123,6 +123,188 @@ function sourcePointFrame(f) {
   return {draws, state};
 }
 
+function sourceVsmFrame(f) {
+  // The unchanged source selects receivers, caster sides and both blur shaders.
+  // Capture its actual commands at the renderer seam, without a second shadow
+  // implementation in the expected-value code.
+  const light = f.light.clone(), scene = new T.Scene(), depths = [], blurs = [];
+  const meshes = f.scene.children.filter(object => object.isMesh).map(object => {
+    const clone = object.clone(); clone.material = object.material.clone(); return clone;
+  });
+  scene.add(light, light.target, ...meshes); scene.updateMatrixWorld();
+  const renderer = {
+    getRenderTarget: () => null, getActiveCubeFace: () => 0, getActiveMipmapLevel: () => 0,
+    setRenderTarget() {}, clear() {},
+    state: {setBlending() {}, setScissorTest() {}, viewport() {}, buffers: {
+      color: {setClear() {}}, depth: {getReversed: () => f.renderer.reversedDepthBuffer === true, setTest() {}}}},
+    properties: {get: () => ({})},
+    renderBufferDirect(camera, _scene, _geometry, material, object) {
+      if (material.isMeshDepthMaterial) depths.push({side: material.side,
+        modelView: object.modelViewMatrix.elements.map(Math.fround),
+        projection: camera.projectionMatrix.elements.map(Math.fround)});
+      else blurs.push({program: f.programs.compile(material, object, {renderTarget: true}).program,
+        radius: Math.fround(material.uniforms.radius.value), resolution: material.uniforms.resolution.value.toArray()});
+    },
+  };
+  const owner = new WebGLShadowMap(renderer, {update: object => object.geometry}, {maxTextureSize: 8192});
+  owner.enabled = true; owner.type = T.VSMShadowMap; owner.render([light], scene, f.camera);
+  const state = pointCameraState(light.shadow);
+  light.shadow.dispose(); for (const mesh of meshes) mesh.material.dispose();
+  return {depths, blurs, state};
+}
+
+const vsmDraws = device => device.snapshots.flat().filter(draw => draw.pipeline.label === 'f3d-program-shadows/vsm');
+
+for (const Light of [T.DirectionalLight, T.SpotLight])
+test(`pinned SSAA captures ${Light.name} VSM blur programs, uniforms and source camera effects`, async t => {
+  const f = await fixture(t, Light, T.VSMShadowMap), pass = new SSAARenderPass(f.scene, f.camera);
+  t.after(() => pass.dispose()); pass.sampleLevel = 1; f.mesh.frustumCulled = false;
+  f.light.shadow.radius = 1.25; f.light.shadow.blurSamples = 3;
+  const expected = [], render = f.renderer.render.bind(f.renderer);
+  f.renderer.render = (scene, camera) => {
+    const result = render(scene, camera);
+    if (scene === f.scene) {
+      const reference = sourceVsmFrame(f);
+      assert.deepEqual(pointCameraState(f.light.shadow), reference.state);
+      expected.push(reference);
+    }
+    return result;
+  };
+  pass.render(f.renderer, f.write, f.read);
+  f.light.position.x = -2; f.light.target.position.y = .5;
+  f.light.shadow.radius = 2.75; f.light.shadow.blurSamples = 5; f.light.shadow.mapSize.set(32, 16);
+  f.mesh.position.x = .25; f.camera.position.x = .5;
+  pass.render(f.renderer, f.write, f.read);
+  assert.equal(expected.length, 4);
+  f.light.shadow.radius = 99; f.light.shadow.blurSamples = 99; f.light.shadow.mapSize.set(64, 64);
+  f.light.shadow.needsUpdate = true; f.light.position.x = 99; f.scene.clear();
+  await drain(f.renderer);
+  const depth = new T.MeshDepthMaterial(); t.after(() => depth.dispose());
+  const reflection = f.programs.compile(depth, f.mesh, {renderTarget: true}).program.reflection;
+  const shadows = shadowDraws(f.device), sourceDepths = expected.flatMap(value => value.depths);
+  assert.equal(shadows.length, sourceDepths.length);
+  assert.deepEqual(shadows.map(draw => uniform(draw, reflection, 'modelViewMatrix')), sourceDepths.map(value => value.modelView));
+  assert.deepEqual(shadows.map(draw => uniform(draw, reflection, 'projectionMatrix')), sourceDepths.map(value => value.projection));
+  assert.ok(shadows.every(draw => draw.pipeline.primitive.cullMode === 'back'), 'VSM keeps the source front side');
+  const blurs = vsmDraws(f.device), sourceBlurs = expected.flatMap(value => value.blurs);
+  assert.equal(blurs.length, 8);
+  for (let i = 0; i < blurs.length; i++) {
+    const draw = blurs[i], source = sourceBlurs[i];
+    assert.equal(draw.pipeline.fragment.module.code, source.program.fragment);
+    assert.deepEqual(uniform(draw, source.program.reflection, 'radius', 1), [source.radius]);
+    assert.deepEqual(uniform(draw, source.program.reflection, 'resolution', 2), source.resolution);
+  }
+  const passes = f.device.passes.filter(pass => pass.desc.label === 'f3d-program-shadows');
+  assert.equal(passes.length, 12);
+  for (let i = 0; i < passes.length; i += 3) {
+    const [depthPass, vertical, horizontal] = passes.slice(i, i + 3);
+    assert.equal(vertical.draws[0].groups.get(1).group.entries[0].resource.texture, depthPass.desc.depthStencilAttachment.view.texture);
+    assert.equal(horizontal.draws[0].groups.get(1).group.entries[0].resource.texture, vertical.desc.colorAttachments[0].view.texture);
+    assert.equal(horizontal.desc.depthStencilAttachment.view.texture, depthPass.desc.depthStencilAttachment.view.texture);
+  }
+  assert.ok(f.light.shadow.mapPass, 'the original LightShadow owns its blur target');
+  assert.deepEqual([f.light.shadow.mapPass.width, f.light.shadow.mapPass.height], [32, 16]);
+  assert.equal(f.light.shadow.mapPass.texture.format, T.RGFormat); assert.equal(f.light.shadow.mapPass.texture.type, T.HalfFloatType);
+  assert.equal(f.light.shadow.radius, 99); assert.equal(f.light.shadow.blurSamples, 99); assert.equal(f.light.shadow.needsUpdate, true);
+  assert.deepEqual(f.light.shadow.mapSize.toArray(), [64, 64]);
+  assert.equal(f.renderer._materialCaptureValues, 0); assert.equal(f.renderer._passInstances.pendingBytes, 0);
+});
+
+test('captured VSM retains off-camera receiver-only geometry, source sides and partial instance uploads', async t => {
+  const f = await fixture(t, T.DirectionalLight, T.VSMShadowMap), mesh = instanceMesh(t, f, 2);
+  mesh.castShadow = false; mesh.receiveShadow = true; mesh.position.x = 4; mesh.frustumCulled = true;
+  const first = [...mesh.instanceMatrix.array], position = mesh.geometry.attributes.position, firstPosition = [...position.array];
+  renderThreePassScene(f.renderer, f.scene, f.camera);
+  mesh.instanceMatrix.array[12] = 90;
+  mesh.instanceMatrix.array[28] = .75; mesh.instanceMatrix.addUpdateRange(28, 1); mesh.instanceMatrix.needsUpdate = true;
+  position.array[0] += .125; position.array[1] = 90; position.addUpdateRange(0, 1); position.needsUpdate = true;
+  mesh.count = 1; mesh.material.shadowSide = T.BackSide;
+  renderThreePassScene(f.renderer, f.scene, f.camera);
+  const second = first.slice(); second[28] = .75;
+  const secondPosition = firstPosition.slice(); secondPosition[0] += .125;
+  mesh.instanceMatrix.array.fill(99); position.array.fill(99); mesh.receiveShadow = false; mesh.count = 0;
+  await drain(f.renderer);
+  const shadows = shadowDraws(f.device);
+  assert.equal(shadows.length, 2); assert.equal(colorDraws(f.device).length, 0);
+  assert.deepEqual(shadows.map(draw => draw.args[1]), [2, 1]);
+  assert.deepEqual(shadows.map(draw => instanceStream(draw)), [first, second]);
+  assert.deepEqual(shadows.map(positionStream), [firstPosition, secondPosition]);
+  assert.deepEqual(shadows.map(draw => draw.pipeline.primitive.frontFace), ['cw', 'ccw']);
+  assert.equal(vsmDraws(f.device).length, 4); assert.equal(mesh.count, 0);
+  assert.equal(f.renderer._materialCaptureValues, 0); assert.equal(f.renderer._passInstances.pendingBytes, 0);
+});
+
+test('queued VSM shadow replacements retain their original map and blur target owners', async t => {
+  const f = await fixture(t, T.SpotLight, T.VSMShadowMap), first = f.light.shadow;
+  f.mesh.frustumCulled = false; f.renderer.reversedDepthBuffer = true;
+  renderThreePassScene(f.renderer, f.scene, f.camera);
+  f.light.shadow = new T.SpotLight().shadow; const second = f.light.shadow;
+  second.mapSize.set(32, 8); second.blurSamples = 4; second.radius = 2; f.light.position.x = -3;
+  renderThreePassScene(f.renderer, f.scene, f.camera); t.after(() => first.dispose());
+  f.renderer.reversedDepthBuffer = false;
+  await drain(f.renderer);
+  assert.ok(first.mapPass); assert.ok(second.mapPass); assert.notEqual(first.mapPass, second.mapPass);
+  assert.notEqual(first.map, second.map);
+  assert.deepEqual([first.mapPass.width, first.mapPass.height, second.mapPass.width, second.mapPass.height], [16, 16, 32, 8]);
+  assert.ok(shadowDraws(f.device).every(draw => draw.pipeline.depthStencil.depthCompare === 'greater-equal'));
+  assert.equal(vsmDraws(f.device).length, 4);
+  const attachments = f.device.passes.flatMap(pass => [pass.desc.depthStencilAttachment?.view?.texture,
+    ...pass.desc.colorAttachments.map(attachment => attachment.view.texture)]).filter(texture => texture?.label?.startsWith('f3d-program-shadows/'));
+  f.renderer.dispose(); await f.renderer._disposePromise;
+  assert.ok(attachments.length); assert.ok(attachments.every(texture => texture.destroyed));
+});
+
+test('queued VSM and PCF transitions retain each accepted caster rule and blur program', async t => {
+  const f = await fixture(t, T.DirectionalLight, T.VSMShadowMap);
+  const receiver = new T.Mesh(f.mesh.geometry, f.mesh.material); receiver.receiveShadow = true;
+  receiver.position.x = .5; receiver.frustumCulled = f.mesh.frustumCulled = false; f.scene.add(receiver);
+  renderThreePassScene(f.renderer, f.scene, f.camera);
+  f.renderer.shadowMap.type = T.PCFShadowMap; renderThreePassScene(f.renderer, f.scene, f.camera);
+  f.renderer.shadowMap.type = T.VSMShadowMap; f.light.shadow.blurSamples = 4;
+  renderThreePassScene(f.renderer, f.scene, f.camera);
+  f.renderer.shadowMap.type = T.BasicShadowMap; receiver.receiveShadow = false;
+  await drain(f.renderer);
+  const depthPasses = f.device.passes.filter(pass => pass.desc.colorAttachments.length === 0);
+  assert.deepEqual(depthPasses.map(pass => pass.draws.length), [2, 1, 2]);
+  assert.deepEqual(shadowDraws(f.device).map(draw => draw.pipeline.primitive.frontFace), ['cw', 'cw', 'ccw', 'cw', 'cw']);
+  assert.equal(vsmDraws(f.device).length, 4);
+  assert.equal(f.light.shadow.map.texture.format, T.RGFormat); assert.ok(f.light.shadow.mapPass);
+  assert.equal(f.renderer.shadowMap.type, T.BasicShadowMap); assert.equal(receiver.receiveShadow, false);
+  assert.equal(f.renderer._materialCaptureValues, 0); assert.equal(f.renderer._passInstances.pendingBytes, 0);
+});
+
+test('captured VSM point lights retain the source skip, warning and untouched shadow camera', async t => {
+  const f = await fixture(t, T.PointLight, T.VSMShadowMap), warnings = [];
+  const before = pointCameraState(f.light.shadow); f.light.shadow.needsUpdate = true;
+  const warn = console.warn; console.warn = (...values) => warnings.push(values.join(' '));
+  t.after(() => { console.warn = warn; });
+  renderThreePassScene(f.renderer, f.scene, f.camera);
+  renderThreePassScene(f.renderer, f.scene, f.camera);
+  assert.deepEqual(pointCameraState(f.light.shadow), before); assert.equal(f.light.shadow.needsUpdate, true);
+  await drain(f.renderer);
+  assert.equal(f.light.shadow.map, null); assert.equal(f.light.shadow.mapPass, null);
+  assert.equal(shadowDraws(f.device).length, 0); assert.equal(vsmDraws(f.device).length, 0);
+  assert.ok(warnings.some(message => message.includes('VSM shadow maps are not supported for PointLights')));
+});
+
+test('captured point PCF-to-VSM transitions refuse existing maps before retaining work or changing public state', async t => {
+  const f = await fixture(t, T.PointLight, T.PCFShadowMap);
+  f.mesh.frustumCulled = false;
+  renderThreePassScene(f.renderer, f.scene, f.camera); await drain(f.renderer);
+  const shadow = f.light.shadow, map = shadow.map, depth = map.depthTexture;
+  const state = pointCameraState(shadow), draws = shadowDraws(f.device).length, targets = f.renderer._targets.size;
+  f.renderer.shadowMap.type = T.VSMShadowMap; f.light.position.x = 3; shadow.needsUpdate = true;
+  let disposals = 0; map.addEventListener('dispose', () => { disposals++; });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    assert.throws(() => renderThreePassScene(f.renderer, f.scene, f.camera), /Captured VSM point lights require an unallocated shadow map/);
+    assert.equal(f.renderer._pending.length, 0); assert.equal(f.renderer._targets.size, targets);
+    assert.equal(f.renderer._materialCaptureValues, 0); assert.equal(f.renderer._passInstances.pendingBytes, 0);
+    assert.deepEqual(pointCameraState(shadow), state); assert.equal(shadow.needsUpdate, true);
+    assert.equal(shadow.map, map); assert.equal(map.depthTexture, depth); assert.equal(disposals, 0);
+    assert.equal(shadowDraws(f.device).length, draws);
+  }
+});
+
 for (const type of [T.BasicShadowMap, T.PCFShadowMap])
 test(`pinned SSAA retains all six point-shadow faces and queued distance values (${type})`, async t => {
   const f = await fixture(t, T.PointLight, type), pass = new SSAARenderPass(f.scene, f.camera);
@@ -399,9 +581,10 @@ test('captured shadows retain off-camera caster geometry and original material t
   assert.equal(f.renderer._materialCaptureValues, 0);
 });
 
-for (const Light of [T.DirectionalLight, T.PointLight])
-test(`pinned TAA composes its hold and accumulation draws with updating ${Light.name} shadows`, async t => {
-  const f = await fixture(t, Light), pass = new TAARenderPass(f.scene, f.camera); pass.sampleLevel = 1;
+for (const [Light, type] of [[T.DirectionalLight, T.PCFShadowMap], [T.PointLight, T.PCFShadowMap],
+  [T.DirectionalLight, T.VSMShadowMap], [T.SpotLight, T.VSMShadowMap]])
+test(`pinned TAA composes its hold and accumulation draws with updating ${Light.name} shadows (${type})`, async t => {
+  const f = await fixture(t, Light, type), pass = new TAARenderPass(f.scene, f.camera); pass.sampleLevel = 1;
   if (Light === T.PointLight) f.mesh.frustumCulled = false;
   t.after(() => pass.dispose());
   pass.render(f.renderer, f.write, f.read, .016); pass.accumulate = true;
@@ -410,6 +593,7 @@ test(`pinned TAA composes its hold and accumulation draws with updating ${Light.
   f.light.castShadow = false; f.mesh.castShadow = false;
   await drain(f.renderer);
   assert.equal(shadowDraws(f.device).length, Light === T.PointLight ? 36 : 6);
+  assert.equal(vsmDraws(f.device).length, type === T.VSMShadowMap ? 12 : 0);
   assert.equal(f.renderer._materialCaptureValues, 0);
 });
 
@@ -471,7 +655,8 @@ test('accepted reversed-depth shadows publish the source camera convention and k
 
 test('required shadow capture refuses unproven histories and hooks before resource retention', async t => {
   for (const mutate of [f => { f.renderer.shadowMap.autoUpdate = false; }, f => { f.light.shadow.autoUpdate = false; },
-    f => { f.renderer.shadowMap.type = T.VSMShadowMap; }, f => { f.mesh.onBeforeShadow = () => {}; },
+    f => { f.renderer.shadowMap.type = T.VSMShadowMap; f.mesh.castShadow = false; f.mesh.material.alphaTest = .5; },
+    f => { f.mesh.onBeforeShadow = () => {}; },
     f => { f.mesh.customDepthMaterial = new T.MeshDepthMaterial(); t.after(() => f.mesh.customDepthMaterial.dispose()); },
     f => { f.mesh.material.alphaTest = .5; }]) {
     const f = await fixture(t); mutate(f);

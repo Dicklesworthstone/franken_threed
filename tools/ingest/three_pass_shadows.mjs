@@ -19,7 +19,7 @@ export function createThreePassShadows(T) {
   const cameraFields = ['near', 'far', 'zoom', 'left', 'right', 'top', 'bottom', 'fov', 'aspect', 'focus', 'filmGauge', 'filmOffset',
     'coordinateSystem', '_reversedDepth'];
   const lightFields = ['intensity', 'distance', 'angle', 'penumbra', 'decay', 'width', 'height', 'castShadow'];
-  const shadowFields = ['bias', 'normalBias', 'radius', 'intensity', 'focus', 'aspect', 'mapType'];
+  const shadowFields = ['bias', 'normalBias', 'radius', 'blurSamples', 'intensity', 'focus', 'aspect', 'mapType'];
   const own = (view, fields) => Object.defineProperties(view, Object.fromEntries(Object.entries(fields)
     .map(([key, value]) => [key, {value, writable: true, configurable: true, enumerable: true}])));
   function lightView(source) {
@@ -37,7 +37,8 @@ export function createThreePassShadows(T) {
         // The source's public map remains the resource/disposal identity. Unlike
         // value inputs it is output state, so a later queued packet must not
         // reset a map allocated by its predecessor back to the accepted null.
-        Object.defineProperty(shadow, 'map', {get: () => owner.map, set: value => { owner.map = value; }, configurable: true});
+        for (const key of ['map', 'mapPass'])
+          Object.defineProperty(shadow, key, {get: () => owner[key], set: value => { owner[key] = value; }, configurable: true});
         own(view, {shadow});
       }
       owners.set(owner, view);
@@ -58,8 +59,8 @@ export function createThreePassShadows(T) {
   }
   function inspect(root, frame, settings, {maxValues = 1048576, clipping = false, maxTextureSize = 8192, reversedDepth = false} = {}) {
     if (!settings.enabled) return null;
-    if (settings.autoUpdate === false || ![T.BasicShadowMap, T.PCFShadowMap].includes(settings.type) || clipping)
-      fail('Captured pass shadows require updating Basic/PCF maps without clipping');
+    if (settings.autoUpdate === false || ![T.BasicShadowMap, T.PCFShadowMap, T.VSMShadowMap].includes(settings.type) || clipping)
+      fail('Captured pass shadows require updating Basic/PCF/VSM maps without clipping');
     const nodes = [], lightSources = [], casters = new Set(), stack = [root], shadowMaterials = new Map();
     while (stack.length) {
       const source = stack.pop(); nodes.push(source);
@@ -91,9 +92,16 @@ export function createThreePassShadows(T) {
             fail('Captured pass shadows require ordinary updating shadow cameras and viewports');
           if (![shadow.mapSize.x, shadow.mapSize.y].every(v => Number.isSafeInteger(v) && v > 0))
             fail('Captured pass shadow maps require positive integer dimensions');
+          // r186's point-VSM skip depends on the owner's previous map type.
+          // A pre-existing point map may instead be disposed or rendered again;
+          // that history is outside this capture's cold unsupported-light case.
+          if (source.isPointLight && settings.type === T.VSMShadowMap && shadow.map !== null)
+            fail('Captured VSM point lights require an unallocated shadow map');
         }
       }
-      if (!source.castShadow || source.isLight) continue;
+      // VSM records receivers as depth occluders too. Their geometry and
+      // original material need the same capture as explicit shadow casters.
+      if (!(source.castShadow || source.receiveShadow && settings.type === T.VSMShadowMap) || source.isLight) continue;
       if (!source.isMesh || !frame.objects.has(source) || source.isBatchedMesh ||
           source.isInstancedMesh && !frame.instances.has(source) ||
           !frame.allowDeformations && (source.isSkinnedMesh || source.morphTexture != null ||
@@ -115,7 +123,7 @@ export function createThreePassShadows(T) {
             'wireframeLinewidth', 'linewidth', 'alphaToCoverage'].map(key => [key, material[key]]))));
       }
     }
-    const values = nodes.length * 24 + lightSources.length * 160 + shadowMaterials.size * 18;
+    const values = nodes.length * 24 + lightSources.length * 161 + shadowMaterials.size * 18;
     if (values > maxValues) fail('Pending pass shadow snapshot capacity exceeded');
     const controls = {enabled: true, type: settings.type, autoUpdate: true, needsUpdate: settings.needsUpdate === true};
     return {values, casters, capture(instanceFrame, camera) {
@@ -208,6 +216,9 @@ export function createThreePassShadows(T) {
             const shadow = packet.source.shadow;
             shadow.mapSize.copy(packet.shadow.mapSize);
             shadow.camera._reversedDepth = reversedDepth;
+            // The pinned owner warns and skips a point light with no VSM map.
+            // It does not advance its camera, matrix or needsUpdate flag.
+            if (packet.source.isPointLight && controls.type === T.VSMShadowMap && shadow.map === null) continue;
             if (shadow.map === null) shadow.camera.updateProjectionMatrix();
             if (packet.source.isPointLight) {
               // r186 WebGLShadowMap updates point cameras itself for six cube
