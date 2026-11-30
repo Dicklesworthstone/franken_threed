@@ -1561,7 +1561,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
             material => destination._programSupport?.uniformsSourceFor(material));
         }
         Object.assign(request, {scene: snapshot?.root ?? scene, camera: snapshot?.camera ?? camera, matricesUpdated, clearOnly, destination, mipLevel, face, frame,
-          overrideMaterial: request.overrideSnapshot?.material ?? overrideMaterial, mrt,
+          overrideMaterial: snapshot?.overrideMaterial !== undefined ? snapshot.overrideMaterial : request.overrideSnapshot?.material ?? overrideMaterial, mrt,
           webglSourceCamera, passCameraRequired,
           nodeCaptureDeferred, captureCameras, backgroundState, renderId, sourceTarget, canvasTarget, canvas, canvasSize, sortState, sceneLifecycle, sourceCanvasOutput,
           canvasFrameToken: this._shaderEncodedOutput ? this._webglFrameToken ?? null : null,

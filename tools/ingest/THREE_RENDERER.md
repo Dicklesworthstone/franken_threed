@@ -812,8 +812,14 @@ device before ordinary renderer uploads; a conflicting batch releases all newly
 acquired claims. Disposal cancels pending work and releases captured payloads.
 
 The admitted scene profile comprises rigid, skinned and morphed meshes, CPU instances,
-ordinary source materials, texture-free and admitted textured shaders, and unshadowed lights, with
-a solid or absent background. Skinned captures retain call-time bone worlds,
+lines, line segments, closed line loops, points and sprites, ordinary source materials,
+texture-free and admitted textured shaders, and unshadowed lights, with a solid or
+absent background. Scene material overrides retain the original materials' visibility,
+sorting and `allowOverride` selection; the selected override's values and sampled maps
+are captured independently for every queued bake. Primitive captures preserve source
+topology, group/draw ranges, point size, sprite center/rotation and selected upload
+histories through later edits and disposal. Sprite selection does not compute bounds
+on its shared geometry. Skinned captures retain call-time bone worlds,
 inverse binds, bind mode and bind matrices, including shared skeletons and
 detached bones outside the captured hierarchy. Each accepted cube face preserves
 the source's synchronous skeleton update and bone-texture creation behavior;
@@ -948,6 +954,13 @@ frustum history, disposal-based owner transfer, pre-allocation budget rejection,
 and concurrent GPU waits across size changes and generator disposal. Startup
 regressions cover adapter-gated scene acceptance, queued edits/disposal, cancellation
 and atomic device-history claim rollback.
+
+The later primitive/override extension passes **52 scene and texture tests**,
+including four new regressions for the public queued primitive path, source
+visibility/layer/frustum upload selection, selected point/sprite/override maps and
+three queued override generations with original-material sorting. This checkpoint
+uses the pinned source classes and a recording device; new browser pixels and
+hardware performance have not been measured for these cases.
 
 `tests/e2e/webgpu_renderer/program_public_pmrem_scene.mjs` compares five
 source captures against both initialized and pre-initialization candidates

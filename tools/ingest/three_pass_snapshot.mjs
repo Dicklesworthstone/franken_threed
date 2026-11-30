@@ -544,6 +544,15 @@ function createPMREMSceneSnapshots(T, {maxBytes, maxCaptureBytes, maxRoots, maxV
   const ordinaryMatrix = matrix => Object.getPrototypeOf(matrix ?? {}) === T.Matrix4.prototype &&
     Object.values(Object.getOwnPropertyDescriptors(matrix)).every(property => Object.hasOwn(property, 'value')) &&
     Array.isArray(matrix.elements) && matrix.elements.length === 16;
+  const drawable = object => object.isMesh || object.isLine || object.isPoints || object.isSprite;
+  const drawablePrototype = object => object.isSprite ? T.Sprite.prototype : object.isPoints ? T.Points.prototype :
+    object.isLine ? T.Line.prototype : object.isSkinnedMesh ? T.SkinnedMesh.prototype : T.Mesh.prototype;
+  const inspectMaterial = material => {
+    if (material && (!(material instanceof T.Material) || field(material, 'onBeforeRender') !== T.Material.prototype.onBeforeRender ||
+        field(material, 'onBeforeCompile') !== T.Material.prototype.onBeforeCompile ||
+        field(material, 'customProgramCacheKey') !== T.Material.prototype.customProgramCacheKey || material.transmission > 0 || material.wireframe || material.envMap))
+      fail('SCENE', 'PMREM scene materials require ordinary source programs without custom hooks, environments or transmission');
+  };
   function inspectMorphs(object) {
     const geometry = object.geometry, attributes = geometry.morphAttributes;
     if (!attributes || ![Object.prototype, null].includes(Object.getPrototypeOf(attributes)))
@@ -669,6 +678,8 @@ function createPMREMSceneSnapshots(T, {maxBytes, maxCaptureBytes, maxRoots, maxV
     if (!(root instanceof T.Object3D) || !(camera instanceof T.Camera) || camera.isArrayCamera ||
         camera.updateMatrixWorld !== T.Camera.prototype.updateMatrixWorld)
       fail('SCENE', 'PMREM scene capture requires source objects and an ordinary camera');
+    const overrideMaterial = root.isScene === true ? root.overrideMaterial : null;
+    inspectMaterial(overrideMaterial);
     let state = states.get(root);
     if (!state && retained.size >= maxRoots) fail('BUDGET', 'Too many PMREM scene roots');
     const nodes = [], stack = [root], seen = new Set(), sourceResources = new Map(), morphLayouts = new Map();
@@ -683,29 +694,25 @@ function createPMREMSceneSnapshots(T, {maxBytes, maxCaptureBytes, maxRoots, maxV
           field(object, 'updateMatrixWorld') !== (object.isSkinnedMesh ? T.SkinnedMesh.prototype : T.Object3D.prototype).updateMatrixWorld ||
           field(object, 'updateMatrix') !== T.Object3D.prototype.updateMatrix)
         fail('SCENE', 'PMREM scene callbacks require their source synchronous draw owner');
-      if (object.isScene && (object.background && !object.background.isColor || object.environment || object.overrideMaterial))
-        fail('SCENE', 'PMREM scene capture currently requires a solid background without an environment or override');
-      if (object.isLOD || object.isBatchedMesh || object.isLine || object.isPoints || object.isSprite ||
+      if (object.isScene && (object.background && !object.background.isColor || object.environment))
+        fail('SCENE', 'PMREM scene capture currently requires a solid background without an environment');
+      if (object.isLOD || object.isBatchedMesh ||
           object.isLight && object.castShadow || object.isInstancedMesh && object.morphTexture)
-        fail('SCENE', 'PMREM capture requires rigid/skinned meshes, CPU instances and unshadowed source lights');
-      if (object.isMesh) {
+        fail('SCENE', 'PMREM capture requires source meshes, lines, points, sprites, CPU instances and unshadowed lights');
+      if (drawable(object)) {
         const geometry = object.geometry, materials = Array.isArray(object.material) ? object.material : [object.material];
         if (!(geometry instanceof T.BufferGeometry))
           fail('SCENE', 'PMREM scene geometry requires source BufferGeometry');
         const morphs = inspectMorphs(object);
         if (morphs) morphLayouts.set(geometry, morphs);
-        for (const material of materials) if (material && (
-          !(material instanceof T.Material) || field(material, 'onBeforeRender') !== T.Material.prototype.onBeforeRender ||
-          field(material, 'onBeforeCompile') !== T.Material.prototype.onBeforeCompile ||
-          field(material, 'customProgramCacheKey') !== T.Material.prototype.customProgramCacheKey || material.transmission > 0 || material.wireframe || material.envMap))
-          fail('SCENE', 'PMREM scene materials require ordinary source programs without custom hooks, environments or transmission');
-        if (morphs) for (const material of materials) if (material?.isShaderMaterial &&
+        for (const material of materials) inspectMaterial(material);
+        if (morphs) for (const material of [...materials, overrideMaterial]) if (material?.isShaderMaterial &&
             ['morphTargetsTexture', 'morphTargetsTextureSize', 'morphTargetBaseInfluence', 'morphTargetInfluences', 'morphTexture']
               .some(key => Object.hasOwn(material.uniforms, key)))
           fail('SCENE', 'PMREM shader uniforms cannot replace renderer-owned morph inputs');
         sourceResources.set(geometry, sourceOwners(geometry));
         if (object.isSkinnedMesh) inspectSkeleton(object);
-        if (field(object, 'intersectsFrustum') !== (object.isSkinnedMesh ? T.SkinnedMesh.prototype : T.Mesh.prototype).intersectsFrustum ||
+        if (field(object, 'intersectsFrustum') !== drawablePrototype(object).intersectsFrustum ||
             field(geometry, 'computeBoundingSphere') !== T.BufferGeometry.prototype.computeBoundingSphere ||
             object.isInstancedMesh && field(object, 'computeBoundingSphere') !== T.InstancedMesh.prototype.computeBoundingSphere ||
             object.isSkinnedMesh && field(object, 'computeBoundingSphere') !== T.SkinnedMesh.prototype.computeBoundingSphere)
@@ -747,15 +754,19 @@ function createPMREMSceneSnapshots(T, {maxBytes, maxCaptureBytes, maxRoots, maxV
     while (visible.length) {
       const object = visible.pop(); if (object.visible === false) continue;
       if (object.isLight && object.layers.test(camera.layers)) sceneLights.push(object);
-      if (object.isMesh && object.layers.test(camera.layers) &&
-          (!object.frustumCulled || frusta.some(frustum => frustum.intersectsObject(object)))) {
-        const geometry = object.geometry, materials = Array.isArray(object.material)
+      if (drawable(object) && object.layers.test(camera.layers) &&
+          (!object.frustumCulled || frusta.some(frustum => object.intersectsFrustum(frustum)))) {
+        const geometry = object.geometry, materials = !object.isSprite && Array.isArray(object.material)
           ? geometry.groups.map(group => [object.material[group.materialIndex], group]) : [[object.material, null]];
         // WebGLRenderer sets the program (and its sampled uniforms) before
         // checking the draw range, including an otherwise empty draw.
         for (const [material] of materials) if (material?.visible) {
-          let objects = selectedMaterials.get(material);
-          if (!objects) selectedMaterials.set(material, objects = new Set());
+          // Source list membership and sorting use the object's original
+          // material. The override is selected only for the accepted draw;
+          // its own visibility does not remove a visible original material.
+          const selected = material.allowOverride === true && overrideMaterial !== null ? overrideMaterial : material;
+          let objects = selectedMaterials.get(selected);
+          if (!objects) selectedMaterials.set(selected, objects = new Set());
           objects.add(object);
           if (morphLayouts.has(geometry)) selectedMorphs.add(geometry);
         }
@@ -768,7 +779,7 @@ function createPMREMSceneSnapshots(T, {maxBytes, maxCaptureBytes, maxRoots, maxV
         for (const attribute of Object.values(geometry.attributes))
           selectedOwners.add(attribute.isInterleavedBufferAttribute ? attribute.data : attribute);
         if (object.isInstancedMesh) for (const owner of sourceResources.get(object)) selectedOwners.add(owner);
-        if (sortObjects) {
+        if (sortObjects && !object.isSprite) {
           const bounds = object.boundingSphere !== undefined ? object : geometry;
           if (bounds.boundingSphere === null) bounds.computeBoundingSphere();
         }
@@ -970,8 +981,9 @@ function createPMREMSceneSnapshots(T, {maxBytes, maxCaptureBytes, maxRoots, maxV
         if (!lights) { lights = webglLights(T); lights.setup(sceneLights); }
         const source = threeProgramSources(T, capturedMaterial, capturedObject,
           {fog, lights: lights.state, toneMapping: T.NoToneMapping, outputColorSpace: T.LinearSRGBColorSpace});
-        let reflection = programs.get(source.key);
-        if (!reflection) { reflection = compileEsslProgram(source.vertex, source.fragment).reflection; programs.set(source.key, reflection); }
+        const key = source.key + (object.isPoints ? '\u0000points' : '');
+        let reflection = programs.get(key);
+        if (!reflection) { reflection = compileEsslProgram(source.vertex, source.fragment, {points: object.isPoints === true}).reflection; programs.set(key, reflection); }
         inspectPMREMShaderSamplers(source, reflection, capturedMaterial, object.isSkinnedMesh);
         const uniforms = webglMaterialUniforms(T, capturedMaterial);
         refreshWebGLMaterialUniforms(T, uniforms, capturedMaterial, {fog, lights: lights.state, envMap: null,
@@ -1044,6 +1056,13 @@ function createPMREMSceneSnapshots(T, {maxBytes, maxCaptureBytes, maxRoots, maxV
     }
     if (!state) { state = {root: view(root), views: new WeakMap(), morphs: new WeakMap(), record: null}; states.set(root, state); retained.add(state); }
     state.views.set(root, new WeakRef(state.root));
+    // The renderer captures the selector before this generation is installed.
+    // Give it the same stable private identity that install() fills from data,
+    // never the application's still-mutable override material.
+    let overrideView = overrideMaterial === null ? null : state.views.get(overrideMaterial)?.deref();
+    if (overrideMaterial !== null && !overrideView) {
+      overrideView = view(overrideMaterial); state.views.set(overrideMaterial, new WeakRef(overrideView));
+    }
     const record = {state, data, sources, textureInputs, morphs: capturedMorphs, bytes: charged, pending: 0, installed: false}; records.add(record); bytes += charged;
     for (const history of capturedMorphs.values()) history.references++;
     function install() {
@@ -1084,7 +1103,7 @@ function createPMREMSceneSnapshots(T, {maxBytes, maxCaptureBytes, maxRoots, maxV
       live(); record.pending++;
       if (camera.parent === null && camera.matrixWorldAutoUpdate === true) camera.updateMatrixWorld();
       let released = false;
-      return Object.freeze({root: state.root, camera: captureThreeCamera(T, camera), bytes: charged, install, retain,
+      return Object.freeze({root: state.root, camera: captureThreeCamera(T, camera), overrideMaterial: overrideView, bytes: charged, install, retain,
         preparation() {
           live(); if (!record.pending) fail('RELEASED', 'PMREM scene capture was released');
           const owners = new Map(), waiting = [];

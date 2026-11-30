@@ -37,6 +37,129 @@ const drain=async renderer=>{await renderer.waitForGPU();await Promise.resolve()
 import {RoomEnvironment} from '../../upstream/three.js/examples/jsm/environments/RoomEnvironment.js';
 import {Sky} from '../../upstream/three.js/examples/jsm/objects/Sky.js';
 
+function pmremUniformValues(draw) {
+ const {group,offsets}=draw.groups.get(0),entry=group.entries.find(entry=>entry.binding===0);
+ const layout=group.layout?.entries?.find(entry=>entry.binding===0)?.buffer;
+ if(!layout)return [];
+ const resource=entry.resource,bytes=draw.contents.get(resource.buffer),stride=layout.minBindingSize;
+ // Fixed materials index their shared storage arena by firstInstance; source
+ // programs bind one dynamic uniform slice. Never inspect neighboring draws.
+ const storage=layout.type==='read-only-storage',first=storage?draw.args[draw.indexed?4:3]:0;
+ const offset=(resource.offset??0)+(storage?first*stride:offsets[0]??0),size=storage?draw.args[1]*stride:stride;
+ return Array.from(new Float32Array(bytes.buffer,bytes.byteOffset+offset,size/4));
+}
+const containsWords=(values,expected)=>values.some((_,start)=>expected.every((value,index)=>values[start+index]===value));
+
+test('public PMREM queues line, loop, point and sprite scenes with captured topology and source inputs',async t=>{
+ const {renderer,device,release}=fixture(t,{deferred:true}),scene=new T.Scene(),generator=new Generator(renderer);
+ const vertices=[-.75,-.5,-2,.75,-.5,-2,.75,.5,-2,-.75,.5,-2];
+ const geometry=()=>new T.BufferGeometry().setAttribute('position',new T.Float32BufferAttribute(vertices,3));
+ const line=new T.Line(geometry(),new T.LineBasicMaterial({color:0x804020}));
+ const hidden=new T.LineBasicMaterial({visible:false}),shown=new T.LineBasicMaterial({color:0x208040});
+ const segments=new T.LineSegments(geometry(),[hidden,shown]);
+ segments.geometry.addGroup(0,2,0);segments.geometry.addGroup(2,2,1);segments.geometry.setDrawRange(1,3);
+ const loop=new T.LineLoop(geometry(),new T.LineBasicMaterial({color:0x402080}));
+ const points=new T.Points(geometry(),new T.PointsMaterial({size:5,sizeAttenuation:false,color:0x402080}));
+ points.geometry.setDrawRange(1,2);
+ const sprite=new T.Sprite(new T.SpriteMaterial({rotation:.375}));
+ sprite.center.set(.25,.75);sprite.position.set(0,0,-2);sprite.scale.set(2,3,1);
+ for(const object of [line,segments,loop,points,sprite]){object.frustumCulled=false;scene.add(object);}
+ const output=generator.fromScene(scene,0,.1,20,{size:16});
+ assert.equal(sprite.geometry.boundingSphere,null,'source sprite sorting reads its origin without computing shared geometry bounds');
+ for(const object of [line,segments,loop,points]){
+  object.geometry.attributes.position.array.fill(900);object.geometry.attributes.position.needsUpdate=true;object.geometry.dispose();
+  for(const material of Array.isArray(object.material)?object.material:[object.material])material.dispose();
+ }
+ sprite.center.set(.9,.1);sprite.material.rotation=2;sprite.scale.setScalar(9);sprite.geometry.dispose();sprite.material.dispose();
+ scene.clear();generator.dispose();release();await drain(renderer);
+ const draws=device.snapshots.flat(),strips=draws.filter(draw=>draw.pipeline.primitive.topology==='line-strip');
+ const segmentDraws=draws.filter(draw=>draw.pipeline.primitive.topology==='line-list');
+ assert.equal(segmentDraws.length,6);assert.ok(segmentDraws.every(draw=>draw.args[0]===2&&draw.args[2]===2));
+ assert.equal(strips.length,12);assert.equal(strips.filter(draw=>draw.args[0]===4).length,6);
+ assert.equal(strips.filter(draw=>draw.args[0]===5).length,6,'LineLoop closes the source strip on every cube face');
+ for(const draw of [...strips,...segmentDraws]){
+  const position=draw.contents.get(draw.streams.get(0));
+  assert.deepEqual(Array.from(new Float32Array(position.buffer,position.byteOffset,vertices.length)),vertices);
+ }
+ const pointDraws=draws.filter(draw=>draw.pipeline.vertex.buffers?.some(buffer=>buffer.stepMode==='instance'));
+ assert.equal(pointDraws.length,6);assert.ok(pointDraws.every(draw=>draw.args[0]===6&&draw.args[1]===2&&draw.args[3]===1));
+ assert.ok(pointDraws.every(draw=>pmremUniformValues(draw).includes(5)),'source point size survives later material disposal');
+ const spriteDraws=draws.filter(draw=>draw.indexed&&draw.args[0]===6&&draw.pipeline.vertex.module.code.includes('center'));
+ assert.equal(spriteDraws.length,6);
+ assert.ok(spriteDraws.every(draw=>containsWords(pmremUniformValues(draw),[.25,.75])&&pmremUniformValues(draw).includes(.375)));
+ assert.equal(renderer._passSnapshots.rootCount,0);assert.equal(renderer._passSnapshots.allocatedBytes,0);output.dispose();
+});
+
+test('PMREM line and point uploads follow source visibility, layers and frustum selection',()=>{
+ const device=geometryDevice(),owner=createThreePassSnapshots(T),camera=new T.PerspectiveCamera(60,1,.1,10);
+ const scene=new T.Scene(),parent=new T.Group();scene.add(parent);
+ const geometry=()=>new T.BufferGeometry().setAttribute('position',new T.Float32BufferAttribute([0,0,0,1,0,0],3));
+ const objects=[new T.Line(geometry(),new T.LineBasicMaterial()),new T.Points(geometry(),new T.PointsMaterial())];
+ for(const object of objects){object.position.z=-2;parent.add(object);}
+ const take=()=>{const snapshot=owner.capturePMREMScene(scene,camera,device);snapshot.install();
+  const values=snapshot.root.children[0].children.map(object=>Array.from(object.geometry.attributes.position.array));snapshot.release();return values;};
+ take();
+ for(const object of objects){const attribute=object.geometry.attributes.position;attribute.array.fill(17);
+  attribute.addUpdateRange(3,1);attribute.needsUpdate=true;}
+ parent.visible=false;take();assert.ok(objects.every(object=>object.geometry.attributes.position.updateRanges.length===1));
+ parent.visible=true;for(const object of objects)object.layers.set(1);take();
+ assert.ok(objects.every(object=>object.geometry.attributes.position.updateRanges.length===1));
+ for(const object of objects){object.layers.set(0);object.position.x=100;}take();
+ assert.ok(objects.every(object=>object.geometry.attributes.position.updateRanges.length===1));
+ for(const object of objects)object.position.x=0;
+ assert.deepEqual(take(),[[0,0,0,17,0,0],[0,0,0,17,0,0]]);
+ assert.ok(objects.every(object=>object.geometry.attributes.position.updateRanges.length===0));
+ owner.dispose();for(const object of objects){object.geometry.dispose();object.material.dispose();}
+});
+
+test('PMREM primitive maps and override sampling respect source visibility and allowOverride',()=>{
+ const owner=createThreePassSnapshots(T),device=geometryDevice(),scene=new T.Scene(),camera=new T.PerspectiveCamera();
+ const maps=Array.from({length:6},(_,i)=>{const texture=new T.DataTexture(new Uint8Array([32+i,0,0,255]),1,1);texture.needsUpdate=true;return texture;});
+ const base=new T.MeshBasicMaterial({map:maps[0]}),kept=new T.MeshBasicMaterial({map:maps[1],allowOverride:false});
+ const hidden=new T.MeshBasicMaterial({map:maps[2],visible:false}),override=new T.MeshBasicMaterial({map:maps[3],visible:false});
+ const mesh=new T.Mesh(new T.BoxGeometry(),[base,kept,hidden]);mesh.frustumCulled=false;scene.add(mesh);
+ mesh.geometry.clearGroups();mesh.geometry.addGroup(0,6,0);mesh.geometry.addGroup(6,6,1);mesh.geometry.addGroup(12,6,2);
+ const points=new T.Points(new T.BufferGeometry().setAttribute('position',new T.Float32BufferAttribute([0,0,-2],3)),
+  new T.PointsMaterial({map:maps[4],allowOverride:false}));
+ const sprite=new T.Sprite(new T.SpriteMaterial({map:maps[5],allowOverride:false}));
+ points.frustumCulled=sprite.frustumCulled=false;scene.add(points,sprite);
+ scene.overrideMaterial=override;const sampled=[];
+ const snapshot=owner.capturePMREMScene(scene,camera,device,{captureTexture(texture){
+  sampled.push(texture);return {texture:Object.create(Object.getPrototypeOf(texture),Object.getOwnPropertyDescriptors(texture)),release(){}};
+ }});
+ assert.deepEqual(new Set(sampled),new Set([maps[1],maps[3],maps[4],maps[5]]));
+ scene.overrideMaterial=null;override.color.setRGB(.875,.625,.375);override.map=null;kept.allowOverride=true;base.visible=false;
+ snapshot.install();assert.equal(snapshot.overrideMaterial,snapshot.root.overrideMaterial);assert.notEqual(snapshot.overrideMaterial,override);
+ assert.equal(snapshot.overrideMaterial.visible,false);assert.equal(snapshot.overrideMaterial.color.r,1);
+ assert.notEqual(snapshot.overrideMaterial.map,maps[3]);assert.equal(snapshot.root.children[0].material[1].allowOverride,false);
+ assert.equal(snapshot.root.children[0].material[0].visible,true);
+ assert.notEqual(snapshot.root.children[1].material.map,maps[4]);assert.notEqual(snapshot.root.children[2].material.map,maps[5]);
+ snapshot.release();owner.dispose();mesh.geometry.dispose();points.geometry.dispose();
+ for(const material of [base,kept,hidden,override,points.material,sprite.material])material.dispose();for(const map of maps)map.dispose();
+});
+
+test('public PMREM retains queued override values and selector changes with original material ordering',async t=>{
+ const {renderer,device,release}=fixture(t,{deferred:true}),scene=new T.Scene(),generator=new Generator(renderer);
+ const original=new T.MeshBasicMaterial({color:new T.Color(.25,.75,.5),side:T.BackSide});
+ const kept=new T.MeshBasicMaterial({color:new T.Color(.375,.875,.125),side:T.BackSide,allowOverride:false});
+ const override=new T.MeshBasicMaterial({color:new T.Color(.125,.375,.625),side:T.BackSide,visible:false});
+ const first=new T.Mesh(new T.BoxGeometry(10,10,10),original),second=new T.Mesh(new T.BoxGeometry(8,8,8),kept);
+ first.frustumCulled=second.frustumCulled=false;scene.add(first,second);scene.overrideMaterial=override;
+ const outputs=[generator.fromScene(scene,0,.1,20,{size:16})];
+ override.color.setRGB(.875,.5,.25);outputs.push(generator.fromScene(scene,0,.1,20,{size:16}));
+ scene.overrideMaterial=null;outputs.push(generator.fromScene(scene,0,.1,20,{size:16}));
+ original.color.setRGB(1,0,0);override.color.setRGB(1,0,0);kept.color.setRGB(1,0,0);
+ for(const object of [first,second])object.geometry.dispose();for(const material of [original,override,kept])material.dispose();
+ scene.clear();generator.dispose();release();await drain(renderer);
+ const colors=[[.125,.375,.625],[.875,.5,.25],[.25,.75,.5],[.375,.875,.125]];
+ const matches=colors.map(color=>device.snapshots.flat().filter(draw=>containsWords(pmremUniformValues(draw),color)).length);
+ assert.deepEqual(matches,[6,6,6,18],'each captured override and the non-overridable material survive later edits');
+ const order=device.snapshots.flat().flatMap(draw=>{const index=colors.findIndex(color=>containsWords(pmremUniformValues(draw),color));return index<0?[]:[index];});
+ assert.deepEqual(order,[0,1,2].flatMap(index=>Array.from({length:6},()=>[index,3]).flat()),'sorting retains the original material IDs before selecting the override');
+ assert.equal(renderer._passSnapshots.rootCount,0);assert.equal(renderer._passSnapshots.allocatedBytes,0);
+ for(const output of outputs)output.dispose();
+});
+
 test('initialized fromScene returns a real owned target and captures the actual RoomEnvironment',async t=>{
  const {renderer,device}=fixture(t);await renderer.init();
  const environment=new RoomEnvironment(),generator=new Generator(renderer),selected=new T.WebGLRenderTarget(8,8);
