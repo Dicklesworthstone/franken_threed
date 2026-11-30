@@ -1907,6 +1907,28 @@ Node invocation exited with code 137, without an individual assertion result.
 These checks use pinned source classes and recording devices; browser raster
 equivalence and hardware performance remain unmeasured for this extension.
 
+## Native render-to-texture composition
+
+The retained `RTTNode`, including nodes created by `convertToTexture()`, now
+registers its own output with the existing effect target-generation owner.
+Automatic size and resolution-scale changes preserve each queued generation,
+its accepted shader uniforms and the texture subsequently sampled by the outer
+effect. Gaussian blur composed with TRAA or temporal reprojection can therefore
+queue frames across resize before submission drains.
+
+Source `autoUpdate` and `textureNeedsUpdate` control whether rendering and
+automatic resizing occur. Frame deduplication uses the output texture, as the
+inherited `TextureNode.updateReference()` requires; per-object UV-matrix updates
+also retain their source lifecycle. Admission requires the retained RTT methods
+and its own output attachment. Explicit application disposal still invalidates
+pending work, and application-driven `setSize()` remains outside the automatic
+source update scope.
+
+Three new RTT regressions, the strengthened composed-blur regression and seven
+producer lifecycle tests pass (**11 focused checks**). These verify accepted
+resource identity, dimensions, uniform values, update controls and disposal on
+recording devices; browser pixels and hardware performance remain unmeasured.
+
 ## Registered native output color spaces
 
 The native `WebGPURenderer` route accepts output spaces registered through the

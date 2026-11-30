@@ -32,18 +32,37 @@ export function createThreeNodeEffects(three, renderer, {fail, maxTargets = 64} 
   // retained TSL factory supplies the exact constructor/prototype identity.
   let passTexturePrototype;
 
+  function inspectRTT(node) {
+    const source = three.RTTNode?.prototype, target = Object.getOwnPropertyDescriptor(node, 'renderTarget')?.value;
+    if (!source || node.constructor !== three.RTTNode || Object.getPrototypeOf(node) !== source ||
+        node.isRTTNode !== true || Object.hasOwn(node, 'value') || Object.hasOwn(node, 'autoResize') ||
+        ['setup', 'clone', 'updateBefore', 'setSize', 'setResolutionScale', 'getResolutionScale', 'dispose']
+          .some(key => node[key] !== source[key]) || node.update !== three.TextureNode.prototype.update ||
+        !(target instanceof three.RenderTarget) || node.value !== target.texture ||
+        !(target.texture instanceof three.Texture) || target.texture.isRenderTargetTexture !== true ||
+        target.texture.renderTarget !== target)
+      fail('PASS', 'Native render-to-texture nodes require the retained RTT lifecycle and their own output attachment');
+    return target;
+  }
+
   function inspectProducer(node) {
+    const rtt = node?.isRTTNode === true || typeof three.RTTNode === 'function' && node instanceof three.RTTNode;
+    const rttTarget = rtt ? inspectRTT(node) : null;
     if (!(node instanceof three.Node) || node.isPassNode === true ||
-        node.updateBeforeType !== 'frame' || node.updateType !== 'none' || node.updateAfterType !== 'none' ||
+        node.updateBeforeType !== 'frame' || !(rtt ? ['none', 'object'] : ['none']).includes(node.updateType) || node.updateAfterType !== 'none' ||
         typeof node.updateBefore !== 'function' || node.updateBefore === three.Node.prototype.updateBefore ||
-        ['getUpdateBeforeType', 'getUpdateType', 'getUpdateAfterType', 'updateReference']
-          .some(key => node[key] !== three.Node.prototype[key]))
+        ['getUpdateBeforeType', 'getUpdateType', 'getUpdateAfterType'].some(key => node[key] !== three.Node.prototype[key]) ||
+        node.updateReference !== (rtt ? three.TextureNode.prototype : three.Node.prototype).updateReference)
       fail('PASS', 'Native texture-producing effects require an ordinary source NodeFrame lifecycle');
-    const targets = inspectThreeNativeEffectTargets(three, node, fail, maxTargets);
+    const targets = rtt ? [rttTarget] : inspectThreeNativeEffectTargets(three, node, fail, maxTargets);
     if (!targets.length) fail('PASS', 'Native texture-producing effects must own their render targets');
     let record = producers.get(node);
     if (!record) { record = {outputs: new Set(), targets}; producers.set(node, record); }
     record.targets = targets;
+    // RTT is itself the sampled TextureNode. Its retained updateReference()
+    // deduplicates NodeFrame work by the output texture, not by the node.
+    record.reference = rtt ? rttTarget.texture : node;
+    if (rtt) record.outputs.add(rttTarget.texture);
     for (const texture of record.outputs) {
       const target = texture.renderTarget;
       if (!targets.includes(target) || !(target.textures.includes(texture) || target.depthTexture === texture))
@@ -134,7 +153,7 @@ export function createThreeNodeEffects(three, renderer, {fail, maxTargets = 64} 
     const record = inspectProducer(node);
     const sourceUpdate = frameUpdates.get(frame) ?? frame.updateBeforeNode;
     const run = () => withThreeNativeComputePrerequisites(renderer, () => sourceUpdate.call(frame, node));
-    if (frame.updateBeforeMap.get(node)?.frameId === frame.frameId) return run();
+    if (frame.updateBeforeMap.get(record.reference)?.frameId === frame.frameId) return run();
     if (typeof renderer._targets?.withNativeEffectTargets !== 'function')
       fail('PASS', 'Native effects require the renderer target-generation owner');
     const state = three.RendererUtils.saveRendererState(renderer);
@@ -164,7 +183,7 @@ export function createThreeNodeEffects(three, renderer, {fail, maxTargets = 64} 
   }
 
   return {
-    inspectTexture, installBuilder, contextKey, inspectPipelineState,
+    inspectTexture, inspectRenderToTexture: inspectProducer, installBuilder, contextKey, inspectPipelineState,
     owns: node => producers.has(node), update,
     dispose() { producers = new WeakMap(); sharedContexts = new WeakMap(); pipelineStates = new WeakMap(); },
   };

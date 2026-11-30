@@ -97,6 +97,69 @@ function temporalPipeline(t, f, feedback = false) {
   return {pass, effect, denoise, pipeline};
 }
 
+test('queued RTT automatic size and resolution changes retain source output generations', async t => {
+  const f = fixture(t); await f.renderer.init();
+  const value = N.uniform(.125).setName('queuedRttValue'), node = N.rtt(N.vec4(value, value, value, 1));
+  node.setUpdateMatrix(true);
+  const pipeline = new T.RenderPipeline(f.renderer, node), texture = node.value;
+  t.after(() => { pipeline.dispose(); node.dispose(); });
+  const frames = [[64, 48, 1, .125], [96, 64, .5, .375], [96, 64, .25, .625]];
+  for (const [width, height, scale, color] of frames) {
+    f.renderer.setSize(width, height, false); node.setResolutionScale(scale); value.value = color;
+    texture.offset.x = color;
+    f.renderer._nodes.nodeFrame.update(); pipeline.render();
+    assert.equal(node.value, texture, 'automatic resize retains the public output texture');
+    assert.equal(node.updateType, T.NodeUpdateType.OBJECT, 'the retained texture matrix update stays enabled');
+    assert.equal(f.renderer._nodes.nodeFrame.updateBeforeMap.get(texture).frameId, f.renderer._nodes.nodeFrame.frameId);
+    assert.equal(f.renderer._nodes.nodeFrame.updateBeforeMap.has(node), false);
+  }
+  assert.equal(f.device.submissions.length, 0);
+  await drain(f.renderer);
+  const draws = nativeDraws(f.device), outputs = draws.filter(draw => !shader(draw).includes('queuedRttValue'));
+  const producers = draws.filter(draw => shader(draw).includes('queuedRttValue'));
+  assert.equal(producers.length, 3); assert.equal(outputs.length, 3);
+  assert.ok(producers.every((draw, index) => uniformWords(draw).includes(frames[index][3])),
+    'each source render retains its accepted uniform value');
+  const images = outputs.map(draw => textures(draw).find(view => view.texture.format === 'rgba16float').texture);
+  assert.deepEqual(images.map(image => [image.width, image.height]), [[64, 48], [48, 32], [24, 16]]);
+  assert.equal(new Set(images).size, 3);
+  assert.equal(texture.matrix.elements[6], .625);
+  assert.equal(f.renderer.getRenderTarget(), null); assert.equal(f.renderer._nodeCaptureBytes, 0);
+});
+
+test('RTT retains source autoUpdate, textureNeedsUpdate and output-texture frame deduplication', async t => {
+  const f = fixture(t); await f.renderer.init();
+  const value = N.uniform(.25).setName('manualRttValue');
+  const node = N.rtt(N.vec4(value, value, value, 1), null, null, {autoUpdate: false});
+  const pipeline = new T.RenderPipeline(f.renderer, node);
+  t.after(() => { pipeline.dispose(); node.dispose(); });
+  const renderFrame = () => { f.renderer._nodes.nodeFrame.update(); pipeline.render(); };
+  renderFrame(); pipeline.render();
+  assert.equal(node.textureNeedsUpdate, true, 'the initial source resize requests another update');
+  renderFrame();
+  assert.equal(node.textureNeedsUpdate, false);
+  node.setResolutionScale(.5); renderFrame();
+  assert.deepEqual([node.renderTarget.width, node.renderTarget.height], [64, 48],
+    'source autoUpdate=false skips before the automatic resize check');
+  node.textureNeedsUpdate = true; renderFrame();
+  assert.deepEqual([node.renderTarget.width, node.renderTarget.height], [32, 24]);
+  await drain(f.renderer);
+  const draws = nativeDraws(f.device);
+  assert.equal(draws.filter(draw => shader(draw).includes('manualRttValue')).length, 3,
+    'two output renders in one frame share one RTT update and an unrequested frame adds none');
+  assert.equal(draws.filter(draw => !shader(draw).includes('manualRttValue')).length, 5);
+  assert.equal(f.renderer.getRenderTarget(), null); assert.equal(f.renderer._nodeCaptureBytes, 0);
+});
+
+test('application disposal of queued RTT output still invalidates accepted renders', async t => {
+  const f = fixture(t); await f.renderer.init();
+  const node = N.rtt(N.vec4(.25, .5, .75, 1)), pipeline = new T.RenderPipeline(f.renderer, node);
+  t.after(() => pipeline.dispose());
+  f.renderer._nodes.nodeFrame.update(); pipeline.render(); node.dispose();
+  await assert.rejects(drain(f.renderer), /disposed|replaced|stale/i);
+  assert.equal(f.renderer.info.f3d.presentedRenders, 0); assert.equal(f.renderer._nodeCaptureBytes, 0);
+});
+
 test('queued TemporalReproject preserves private normal history through source resize', async t => {
   const f = fixture(t); await f.renderer.init();
   const {pass, effect, pipeline} = temporalPipeline(t, f), histories = [];
@@ -161,12 +224,17 @@ test('composed blur permits the first temporal owner claim during its later sour
     const f = fixture(t); await f.renderer.init();
     const {effect, pipeline} = makePipeline(t, f), blur = gaussianBlur(effect);
     t.after(() => blur.dispose()); pipeline.outputNode = blur;
-    for (let frame = 0; frame < 2; frame++) {
-      f.renderer._nodes.nodeFrame.update(); pipeline.render(); await drain(f.renderer);
+    for (let frame = 0; frame < 3; frame++) {
+      if (frame === 1) f.renderer.setSize(32, 24, false);
+      f.renderer._nodes.nodeFrame.update(); pipeline.render();
       assert.equal(pipeline._contextData.renderPipelineState.viewOffsetOwner, effect);
       assert.equal(pipeline._contextData.onBeforePipelineCallbacks.length, 1);
       assert.equal(pipeline._contextData.onAfterPipelineCallbacks.length, 1);
     }
+    assert.equal(f.device.submissions.length, 0);
+    await drain(f.renderer);
+    assert.ok(blur.textureNode instanceof T.RTTNode, 'source conversion renders the temporal expression to a texture');
+    assert.deepEqual([blur.textureNode.renderTarget.width, blur.textureNode.renderTarget.height], [32, 24]);
     assert.ok(nativeDraws(f.device).length > 0);
     assert.equal(f.renderer._deferredError, null); assert.equal(f.renderer._nodeCaptureBytes, 0);
   }

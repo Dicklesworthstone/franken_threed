@@ -1429,6 +1429,8 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       if (node.passNode?.isPassNode === true) inspectThreeNativePass(three, renderer, node.passNode);
       else effects.inspectTexture(node);
     }
+    if (node.isRTTNode === true || typeof three.RTTNode === 'function' && node instanceof three.RTTNode)
+      effects.inspectRenderToTexture(node);
     if (node.isTexture3DNode && (node.constructor !== three.Texture3DNode ||
         Object.getPrototypeOf(node) !== three.Texture3DNode.prototype || node.gatherNode != null))
       fail('TEXTURE', 'Native volume graphs require the pinned Texture3DNode without unsupported 3D gathers');
