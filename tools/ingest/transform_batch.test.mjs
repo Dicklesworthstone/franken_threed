@@ -191,6 +191,23 @@ test('H1 scene batches its light, BundleGroup, 4000 Mesh children and InstancedM
     assert.deepEqual(instanced.instanceMatrix.array,refInstanced.instanceMatrix.array);
     assert.deepEqual(api.diagnostics(scene),{wasmCalls:frame+1,objects:4003*(frame+1),fallbackCalls:0,lastFailure:null});
   }
+  // H1's static control leaves every source transform unchanged, including
+  // the scene's light and the InstancedMesh in its BundleGroup.
+  scene.updateMatrixWorld();refScene.updateMatrixWorld();same(scene,refScene);
+  assert.deepEqual(api.diagnostics(scene),{
+    wasmCalls:3,objects:4003*3,reusedCalls:1,repairedMatrixCells:0,fallbackCalls:0,lastFailure:null,
+  });
+  for(const g of [actual,expected]){
+    g.children[23].matrix.elements[2]=NaN;
+    g.children[171].matrixWorld.elements[3]=-7;
+    g.children[0].matrixWorldNeedsUpdate=true;
+  }
+  scene.updateWorldMatrix(false,true,true);refScene.updateWorldMatrix(false,true,true);same(scene,refScene);
+  assert.equal(api.diagnostics(scene).reusedCalls,2);
+  assert.equal(api.diagnostics(scene).repairedMatrixCells,2);
+  for(const g of [actual,expected])g.children[166].position.x+=1;
+  scene.updateMatrixWorld();refScene.updateMatrixWorld();same(scene,refScene);
+  assert.equal(api.diagnostics(scene).wasmCalls,4);
   for(let i=0;i<actual.children.length;i++){
     const child=actual.children[i];
     const current=[child.matrix,child.matrix.elements,child.matrixWorld,child.matrixWorld.elements,
@@ -198,6 +215,43 @@ test('H1 scene batches its light, BundleGroup, 4000 Mesh children and InstancedM
     for(let j=0;j<current.length;j++)assert.equal(current[j],identities[i][j]);
     assert.equal(api.matrixDiagnostics(child.matrixWorld).wasmCalls,0);
   }
+});
+
+test('static transform reuse checks signed zeros, parent matrices, topology and public write guards',()=>{
+  const {api}=native,actual=subtree(api),expected=subtree(reference);
+  const advance=()=>{actual.updateMatrixWorld();expected.updateMatrixWorld();same(actual,expected);};
+  const roots=[actual,expected];
+  for(const root of roots)root.children[0].position.x=0;
+  advance();advance();
+  assert.equal(api.diagnostics(actual).reusedCalls,1);
+  for(const root of roots)root.children[0].position.x=-0;
+  advance();assert.equal(api.diagnostics(actual).wasmCalls,2);
+  for(const root of roots)root.position.y+=1;
+  advance();assert.equal(api.diagnostics(actual).wasmCalls,3);
+  for(const root of roots)root.children[1].add(root.children[0].children[0]);
+  advance();assert.equal(api.diagnostics(actual).wasmCalls,4);
+  for(const root of roots){
+    const node=root.children[1];node.matrixAutoUpdate=false;
+    node.matrix.makeTranslation(5,6,7);
+  }
+  advance();advance();assert.equal(api.diagnostics(actual).wasmCalls,6);
+  for(const root of roots)root.children[1].matrixAutoUpdate=true;
+  advance();advance();assert.equal(api.diagnostics(actual).reusedCalls,2);
+  for(const root of roots){
+    root.children[0].position.z+=2;
+    const barrier=root.children[1];const update=barrier.updateMatrix;
+    barrier.updateMatrix=function(){return update.call(this);};
+  }
+  advance();
+  for(const root of roots)delete root.children[1].updateMatrix;
+  const afterBarrier=api.diagnostics(actual);
+  advance();
+  assert.equal(api.diagnostics(actual).wasmCalls,afterBarrier.wasmCalls+1);
+  assert.equal(api.diagnostics(actual).reusedCalls,afterBarrier.reusedCalls);
+  for(const root of roots)Object.defineProperty(root.children[1].matrixWorld.elements,0,{writable:false});
+  assert.throws(()=>actual.updateMatrixWorld(),TypeError);
+  assert.throws(()=>expected.updateMatrixWorld(),TypeError);
+  same(actual,expected);
 });
 
 test('all 24 manual flags/force combinations retain projective math and sibling-local force',()=>{

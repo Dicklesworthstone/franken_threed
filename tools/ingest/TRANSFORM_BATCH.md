@@ -50,6 +50,25 @@ when the source's `updateChildren === true` branch runs. Each descendant is
 checked against the method the source would call; overriding the other method
 does not create an observation or block the batch.
 
+## Repeated automatic updates
+
+When every descendant has both automatic matrix flags enabled, a subsequent
+whole-subtree call can reuse the previous resident local and world matrices.
+Admission still checks the current hierarchy, methods, writable cells, numeric
+inputs, pivot presence and parent world matrix. A change to any arithmetic
+input recomputes the whole batch. Signed zero is significant and NaN inputs
+always force arithmetic.
+
+The public matrix arrays can change between calls. On reuse the adapter checks
+each output cell, repairs external edits from the previous calculation and
+clears dirty flags. A stable H1 scene can therefore skip one Wasm dispatch and
+128,096 descendant matrix-cell assignments across its 4,003 nodes. The owner
+still runs its source update. The cache uses the existing resident workspace,
+retains no scene objects and applies to a single most recent whole batch per
+kernel. Manual matrix modes and partial sibling spans use their normal paths.
+`reusedCalls` and `repairedMatrixCells` appear in the diagnostics on the
+first successful reuse.
+
 ## Public state and pivot behavior
 
 The transaction rebuilds a depth-first view of the current hierarchy. Insertion,

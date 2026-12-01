@@ -7,7 +7,7 @@ import {isNumericObject} from './numeric_objects.mjs';
 const host=globalThis,apply=Reflect.apply,descriptor=Object.getOwnPropertyDescriptor,prototype=Object.getPrototypeOf;
 const ownKey=Object.hasOwn,freeze=Object.freeze,create=Object.create,F64=Float64Array,U8=Uint8Array,S=Set,WeakMapType=WeakMap;
 const weakHas=WeakSet.prototype.has,weakAdd=WeakSet.prototype.add,mapGet=WeakMap.prototype.get,mapSet=WeakMap.prototype.set;
-const setHas=Set.prototype.has,setAdd=Set.prototype.add,decode=host.atob,charCode=String.prototype.charCodeAt,floor=Math.floor;
+const setHas=Set.prototype.has,setAdd=Set.prototype.add,decode=host.atob,charCode=String.prototype.charCodeAt,floor=Math.floor,same=Object.is;
 const objects=new WeakSet(),numbers=new WeakSet(),arrays=new WeakSet(),dispatches=new WeakMap(),statistics=new WeakMap();
 const registeredClasses=new WeakMap(),registeredConstructors=new WeakMap();
 const own=(object,key)=>{const d=descriptor(object,key);return d && ownKey(d,'value')?d:null;};
@@ -35,7 +35,7 @@ export function createTransformBatchDispatch(base64,stride,maxMemoryPages,Matrix
   const matrix=Matrix4 && apply(mapGet,registeredConstructors,[Matrix4]);
   if(matrix?.name==='Matrix4')classes.Matrix4=matrix;
   apply(mapSet,dispatches,[token,{base64,stride,maxRows:floor((maxMemoryPages*65536-128)/(stride*8)),
-    attempted:false,kernel:null,classes}]);
+    attempted:false,kernel:null,classes,cachedWorkspace:null,cacheOwner:null}]);
   return token;
 }
 /** Emitted immediately after each pinned class definition, before later source
@@ -76,11 +76,19 @@ function method(object,key,expected,kinds,cache){
   if(!ownKey(checked,key))checked[key]=inheritedMethod(proto,key,expected,kinds);
   return checked[key];
 }
-function vector(object,keys,state,offset,seen){
+// Cached Numbers must match even at signed zero. NaNs always take the
+// arithmetic path or are republished, preserving source payloads.
+const sameNumber=(a,b)=>a===b && (a!==0 || same(a,b));
+function vector(object,keys,state,offset,seen,match){
   if(!apply(weakHas,numbers,[object]) || apply(setHas,seen,[object]))return false;
   apply(setAdd,seen,[object]);
   for(let i=0;i<keys.length;i++){
-    const d=own(object,keys[i]);if(!d || typeof d.value!=='number')return false;state[offset+i]=d.value;
+    const d=own(object,keys[i]);if(!d || typeof d.value!=='number')return false;
+    if(match.unchanged){
+      if(sameNumber(state[offset+i],d.value))continue;
+      match.unchanged=false;
+    }
+    state[offset+i]=d.value;
   }
   return true;
 }
@@ -117,7 +125,7 @@ function hierarchy(record,owner,children,methodName,start,end,partial,prepare,me
   }
   return {entries,end};
 }
-function input(record,owner,children,force,methodName,start,end,partial){
+function input(record,owner,children,force,methodName,start,end,partial,previous){
   if(!apply(weakHas,arrays,[children]) || (!partial && data(owner,'children')!==children) ||
     (force!==undefined && typeof force!=='boolean'))return null;
   // Segments use the source loop's captured array and length, even if a prior
@@ -137,10 +145,13 @@ function input(record,owner,children,force,methodName,start,end,partial){
   // Full transactions retain their single, exactly sized typed allocation.
   let state=partial?[]:null;
   let workspace;
+  let allAutomatic=!partial;
+  const match={unchanged:false};
   function prepare(entry,i,entries){
     const child=entry.child;
     const automatic=data(child,'matrixAutoUpdate'),worldAutomatic=data(child,'matrixWorldAutoUpdate'),dirty=own(child,'matrixWorldNeedsUpdate');
     if(typeof automatic!=='boolean' || typeof worldAutomatic!=='boolean' || !dirty || typeof dirty.value!=='boolean')return null;
+    if(!automatic || !worldAutomatic){allAutomatic=false;match.unchanged=false;}
     const inheritedForce=entry.parent<0?force===true:entries[entry.parent].dirtyWrite;
     const update=automatic || dirty.value || inheritedForce,worldWrite=update && worldAutomatic;
     if(update && !dirty.writable)return null;
@@ -155,17 +166,19 @@ function input(record,owner,children,force,methodName,start,end,partial){
     const offset=i*record.stride;
     if(partial)for(let j=0;j<record.stride;j++)state[offset+j]=0;
     state[offset]=automatic?1:0;state[offset+1]=worldAutomatic?1:0;state[offset+2]=dirty.value?1:0;
+    if(match.unchanged && state[offset+45]!==entry.parent)match.unchanged=false;
     state[offset+45]=entry.parent;
-    state[offset+47]=0;
     if(automatic){
-      if(!vector(data(child,'position'),xyz,state,offset+3,references) ||
-        !vector(data(child,'quaternion'),xyzw,state,offset+6,references) ||
-        !vector(data(child,'scale'),xyz,state,offset+10,references))return null;
+      if(!vector(data(child,'position'),xyz,state,offset+3,references,match) ||
+        !vector(data(child,'quaternion'),xyzw,state,offset+6,references,match) ||
+        !vector(data(child,'scale'),xyz,state,offset+10,references,match))return null;
       const pivot=own(child,'pivot');
       if(!pivot)return null;
-      if(pivot.value!==null){
-        if(!vector(pivot.value,xyz,state,offset+48,references))return null;
-        state[offset+47]=1;
+      const hasPivot=pivot.value===null?0:1;
+      if(match.unchanged && state[offset+47]!==hasPivot)match.unchanged=false;
+      state[offset+47]=hasPivot;
+      if(hasPivot){
+        if(!vector(pivot.value,xyz,state,offset+48,references,match))return null;
       }
     }else{
       for(let j=0;j<fields.length;j++){
@@ -189,12 +202,20 @@ function input(record,owner,children,force,methodName,start,end,partial){
     state=new F64(state);
   }else{
     workspace=record.kernel?.reserveF64(count*record.stride,16);
+    match.unchanged=!!workspace && workspace===previous;
     state=workspace?workspace.views[0]:new F64(count*record.stride);
     for(let i=0;i<count;i++)if(!prepare(entries[i],i,entries))return null;
   }
   const parentState=workspace?workspace.views[1]:new F64(16);
-  for(let i=0;i<16;i++)parentState[i]=parent[i];
-  return {workspace,state,parent:parentState,entries,count,end:tree.end,force:force===true?1:0};
+  for(let i=0;i<16;i++){
+    if(match.unchanged){
+      if(sameNumber(parentState[i],parent[i]))continue;
+      match.unchanged=false;
+    }
+    parentState[i]=parent[i];
+  }
+  return {workspace,state,parent:parentState,entries,count,end:tree.end,force:force===true?1:0,
+    allAutomatic,reused:match.unchanged};
 }
 function kernel(record){
   if(!record.attempted){
@@ -211,7 +232,7 @@ function kernel(record){
 function transaction(owner,children,force,token,methodName,start,end,partial){
   if(!apply(weakHas,objects,[owner]) || !apply(weakHas,arrays,[children]) || (!partial && data(children,'length')===0))return 0;
   let stats=apply(mapGet,statistics,[owner]);
-  if(!stats){stats={wasmCalls:0,objects:0,fallbackCalls:0,lastFailure:null};apply(mapSet,statistics,[owner,stats]);}
+  if(!stats){stats={__proto__:null,wasmCalls:0,objects:0,fallbackCalls:0,lastFailure:null};apply(mapSet,statistics,[owner,stats]);}
   const fallback=reason=>{
     // The whole-loop attempt already records selection of the retained loop.
     // A failed span neither replays earlier spans nor creates another call.
@@ -222,29 +243,56 @@ function transaction(owner,children,force,token,methodName,start,end,partial){
   const record=apply(mapGet,dispatches,[token]);
   if(!record || !matrixNumericPlatformIntact() ||
     (methodName!=='updateMatrixWorld' && methodName!=='updateWorldMatrix'))return fallback('TRANSFORM_BATCH_PLATFORM');
+  // Keep just the last successful whole automatic batch per kernel. The
+  // diagnostics record identifies the owner without retaining its scene.
+  // A partial run or late refusal can overwrite scratch before returning.
+  const previous=record.cacheOwner===stats?record.cachedWorkspace:null;
+  record.cachedWorkspace=null;record.cacheOwner=null;
   let prepared,runtime;
   try{
-    prepared=input(record,owner,children,force,methodName,start,end,partial);
+    prepared=input(record,owner,children,force,methodName,start,end,partial,previous);
     if(!prepared)return fallback('TRANSFORM_BATCH_GUARD');
     const initialized=record.attempted;
     runtime=kernel(record);if(!runtime)return fallback(record.failure);
     // No source snapshots survive potentially reentrant native initialization.
     if(!matrixNumericPlatformIntact())return fallback('TRANSFORM_BATCH_PLATFORM');
-    if(!initialized && !(prepared=input(record,owner,children,force,methodName,start,end,partial)))return fallback('TRANSFORM_BATCH_GUARD');
-    if(prepared.workspace)prepared.workspace.run(prepared.count,prepared.force);
-    else runtime.run(prepared.state,prepared.parent,prepared.count,prepared.force);
+    if(!initialized && !(prepared=input(record,owner,children,force,methodName,start,end,partial,null)))return fallback('TRANSFORM_BATCH_GUARD');
+    if(!prepared.reused){
+      if(prepared.workspace)prepared.workspace.run(prepared.count,prepared.force);
+      else runtime.run(prepared.state,prepared.parent,prepared.count,prepared.force);
+    }
   }catch{return fallback(runtime?.diagnostics.lastGuardFailure??'TRANSFORM_BATCH_EXECUTION');}
   // All writes target proven writable own data properties, with no aliases or
   // callbacks in the borrowed interval. Publish only fields the source writes.
+  let repaired=0;
   for(let i=0;i<prepared.entries.length;i++){
     const entry=prepared.entries[i],offset=entry.offset;
+    if(prepared.reused){
+      // Public element arrays remain authoritative and may have been edited
+      // since the preceding call. The source overwrites both in an automatic
+      // update. Repair changed cells; an ordinary matching cell needs no write.
+      for(let j=0;j<16;j++){
+        const local=prepared.state[offset+13+j],world=prepared.state[offset+29+j];
+        if(!sameNumber(entry.elements[j],local)){entry.elements[j]=local;repaired++;}
+        if(!sameNumber(entry.worldElements[j],world)){entry.worldElements[j]=world;repaired++;}
+      }
+      if(entry.child.matrixWorldNeedsUpdate)entry.child.matrixWorldNeedsUpdate=false;
+      continue;
+    }
     if(entry.localWrite)for(let j=0;j<16;j++)entry.elements[j]=prepared.state[offset+13+j];
     if(entry.worldWrite)for(let row=0;row<4;row++)for(let column=0;column<4;column++){
       const j=row+column*4;entry.worldElements[j]=prepared.state[offset+29+j];
     }
     if(entry.dirtyWrite)entry.child.matrixWorldNeedsUpdate=false;
   }
-  stats.wasmCalls++;stats.objects+=prepared.count;stats.lastFailure=null;
+  if(prepared.reused){
+    stats.reusedCalls=(stats.reusedCalls??0)+1;
+    stats.repairedMatrixCells=(stats.repairedMatrixCells??0)+repaired;
+  }else{stats.wasmCalls++;stats.objects+=prepared.count;}
+  if(prepared.allAutomatic && prepared.workspace){
+    record.cachedWorkspace=prepared.workspace;record.cacheOwner=stats;
+  }
+  stats.lastFailure=null;
   return partial?prepared.end-start:1;
 }
 export function tryTransformBatch(owner,children,force,token,methodName='updateMatrixWorld'){
