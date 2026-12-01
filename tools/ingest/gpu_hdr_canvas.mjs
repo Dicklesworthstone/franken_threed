@@ -3,6 +3,7 @@
  * into the selected linear texture format (optionally MSAA), then runs the existing output pass onto
  * the same-turn canvas texture. No readback, texture copy or frame loop.
  */
+import {waitForGpuWork} from './gpu_device_loss.mjs';
 import {createGpuCanvasRenderer} from './gpu_canvas_renderer.mjs';
 import {createGpuRenderTarget} from './gpu_render_target.mjs';
 import {animationOutputSettings, animationOutputColorMatrix, createGpuAnimationOutput} from './animation_output.mjs';
@@ -66,7 +67,7 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
     let rejectStopped;
     const stopped = new Promise((_, reject) => { rejectStopped = reject; }); stopped.catch(() => {});
     const closed = () => disposed || terminal !== null;
-    const wait = promise => Promise.race([promise, stopped]);
+    const wait = promise => waitForGpuWork(promise, stopped);
     const aborted = () => stop(signal.reason ?? new GpuHdrCanvasError('ABORTED', 'HDR owner stopped'));
     function release() {
       signal.removeEventListener('abort', aborted);
@@ -175,13 +176,16 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
         if (!['linear', 'srgb'].includes(next.outputColorSpace) || typeof next.sourceOutput !== 'boolean')
           fail('OPTIONS', 'Expected a linear/sRGB output transfer and boolean source-output selection');
         preparing = true;
-        let replacement = null;
+        let replacement = null, accepting = true;
         try {
           if (JSON.stringify(next) !== JSON.stringify(outputProfile)) {
-            replacement = await wait(createOutput(next)); live();
-            // Retain delayed errors and in-flight uniforms from the preceding
-            // output. Preparation is serialized by the enclosing canvas owner.
-            await wait(finalOutput.whenIdle()); live();
+            // Compile while the previous draws validate. Either failure can
+            // end preparation; a late candidate never replaces a failed owner.
+            const build = createOutput(next).then(value => {
+              if (accepting) replacement = value;
+              else value.dispose();
+            });
+            await wait(Promise.all([build, finalOutput.whenValidated()])); live();
             const previous = finalOutput;
             finalOutput = replacement; replacement = null;
             outputProfile = next; defaults = defaultsFor(next.sourceOutput);
@@ -190,14 +194,15 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
           await wait(renderer.prepare?.()); live(); return api;
         }
         catch (error) { return childFailure(error); }
-        finally { replacement?.dispose(); preparing = false; }
+        finally { accepting = false; replacement?.dispose(); preparing = false; }
       },
       async whenReady() {
         live();
         // Output construction already awaited its checked pipeline creation.
         // No frame has been submitted here; unrelated GPU work must not delay
         // renderer initialization or admission of its first animation frame.
-        await wait(Promise.all([renderer.whenIdle(), offscreen.validation]));
+        const sceneReady = typeof renderer.whenReady === 'function' ? renderer.whenReady() : renderer.whenIdle();
+        await wait(Promise.all([sceneReady, offscreen.validation]));
         live(); return api;
       },
       async whenIdle() {

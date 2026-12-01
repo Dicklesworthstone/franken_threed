@@ -479,3 +479,43 @@ test("WGSL exposes every pinned operator and uses exact texel loads, no filter o
   ])
     assert.ok(ANIMATION_OUTPUT_WGSL.includes(constant));
 });
+
+test("pipeline validation failure releases preparation while compilation and another scope stall", async () => {
+  const compilation = later(), validation = later(), memory = later();
+  const g = gpu({compilation, scopes: [validation.promise, memory.promise]});
+  const building = createGpuAnimationOutput(g.device);
+  assert.equal(g.depth, 0);
+  memory.resolve({message: "output pipeline out of memory"});
+  await assert.rejects(building, /output pipeline out of memory/);
+  assert.equal(g.buffers.length, 0);
+  compilation.reject(Error("late compilation failure")); validation.resolve(null);
+  await tick();
+});
+
+test("a later invalid frame stops prior validation and idle waits even when the queue stalls", async () => {
+  const scopes = [], first = later(), sibling = later(), done = later();
+  const g = gpu({scopes, done}), out = await createGpuAnimationOutput(g.device);
+  const frame = {source: g.texture(), target: g.texture("bgra8unorm")};
+  scopes.push(first.promise); out.render(frame);
+  const validating = out.whenValidated(), idle = out.whenIdle();
+  scopes.push(sibling.promise, Promise.resolve({message: "invalid second frame"})); out.render(frame);
+  await Promise.all([validating, idle].map(wait => assert.rejects(wait, /invalid second frame/)));
+  assert.equal(out.version, 2);
+  assert.equal(g.buffers[0].destroyed, 1);
+  first.resolve(null); sibling.resolve(null); done.resolve();
+  await tick(); assert.equal(g.buffers[0].destroyed, 1);
+});
+
+test("replacing many output passes shares one native device loss reaction", async () => {
+  const g = gpu(), lost = g.device.lost;
+  let subscriptions = 0;
+  g.device.lost = {then(yes, no) { subscriptions++; return lost.then(yes, no); }};
+  for (let i = 0; i < 16; i++) {
+    const out = await createGpuAnimationOutput(g.device);
+    out.render({source: g.texture(), target: g.texture("bgra8unorm")});
+    await out.whenIdle(); out.dispose();
+  }
+  assert.equal(subscriptions, 1);
+  g.lost.resolve({message: "late loss"}); await tick();
+  assert.ok(g.buffers.every(buffer => buffer.destroyed === 1));
+});

@@ -9,6 +9,8 @@
  * Negative radiance is clamped before mapping unless sourceOutput retains
  * the native r186 RenderOutputNode profile. Alpha is not tone mapped.
  */
+import {subscribeGpuDeviceLoss, waitForGpuWork} from "./gpu_device_loss.mjs";
+
 export class AnimationOutputError extends Error {
   constructor(code, message) {
     super(`${code}: ${message}`);
@@ -235,13 +237,16 @@ export async function createGpuAnimationOutput(device, options = {}) {
     boundSource,
     boundGroup,
     version = 0,
-    validation = Promise.resolve();
+    releaseDeviceLoss = null;
+  const pendingValidation = new Set();
   let rejectStop;
   const stopped = new Promise((_, reject) => {
     rejectStop = reject;
   });
   stopped.catch(() => {});
   function release() {
+    releaseDeviceLoss?.(); releaseDeviceLoss = null;
+    pendingValidation.clear();
     uniform?.destroy();
     uniform = undefined;
     boundSource = undefined;
@@ -261,7 +266,7 @@ export async function createGpuAnimationOutput(device, options = {}) {
     if (disposed) fail("DISPOSED", "Output pass is disposed");
   }
   if (device.lost && typeof device.lost.then === "function")
-    device.lost.then(
+    releaseDeviceLoss = subscribeGpuDeviceLoss(device.lost,
       (info) =>
         stop(
           new AnimationOutputError("ANIMATION_OUTPUT_DEVICE_LOST", info?.message ?? "Device lost"),
@@ -272,18 +277,21 @@ export async function createGpuAnimationOutput(device, options = {}) {
     live();
     device.pushErrorScope("out-of-memory");
     device.pushErrorScope("validation");
-    let value, error;
+    let value;
     try {
       value = operation();
     } catch (cause) {
-      error = cause;
+      value = Promise.reject(cause);
     }
     // Pop synchronously: do not capture unrelated work on this borrowed device.
     const v = device.popErrorScope(),
       m = device.popErrorScope();
-    const checked = Promise.all([value, v, m]).then(([result, invalid, oom]) => {
-      if (error) throw error;
-      if (invalid || oom) fail("GPU", (invalid || oom).message ?? "GPU output failure");
+    // A reported error invalidates the operation even when compilation or
+    // another scope is still pending on the device.
+    const checks = [v, m].map(scope => Promise.resolve(scope).then(error => {
+      if (error) fail("GPU", error.message ?? "GPU output failure");
+    }));
+    const checked = Promise.all([value, ...checks]).then(([result]) => {
       live();
       return result;
     });
@@ -340,10 +348,10 @@ export async function createGpuAnimationOutput(device, options = {}) {
         primitive: { topology: "triangle-list" },
       });
     });
-    pipeline = await Promise.race([compiled, stopped]);
+    pipeline = await waitForGpuWork(compiled, stopped);
     live();
     abort();
-    await Promise.race([
+    await waitForGpuWork(
       checked(() => {
         uniform = device.createBuffer({
           label: "Animation output parameters",
@@ -352,7 +360,7 @@ export async function createGpuAnimationOutput(device, options = {}) {
         });
       }),
       stopped,
-    ]);
+    );
     live();
     abort();
   } catch (error) {
@@ -480,9 +488,10 @@ export async function createGpuAnimationOutput(device, options = {}) {
             throw error;
           }
         });
+        pendingValidation.add(next);
+        const settled = () => pendingValidation.delete(next);
+        next.then(settled, settled);
         frame.timestamp?.validate(next);
-        validation = Promise.all([validation, next]);
-        validation.catch(stop);
         if (syncError) {
           stop(syncError);
           throw syncError;
@@ -493,13 +502,17 @@ export async function createGpuAnimationOutput(device, options = {}) {
         busy = false;
       }
     },
+    // Already submitted commands keep their native resources alive. Only
+    // their outstanding validation must settle to replace this output pass.
+    async whenValidated() {
+      live();
+      await waitForGpuWork(Promise.all(pendingValidation), stopped);
+      live();
+    },
     async whenIdle() {
       live();
       try {
-        await Promise.race([
-          Promise.all([validation, device.queue.onSubmittedWorkDone()]),
-          stopped,
-        ]);
+        await waitForGpuWork(Promise.all([...pendingValidation, device.queue.onSubmittedWorkDone()]), stopped);
         live();
         return result;
       } catch (error) {

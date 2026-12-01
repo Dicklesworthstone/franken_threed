@@ -322,3 +322,56 @@ test('depthless HDR can use rgba canvas presentation without extra attachments',
   assert.equal(f.calls.pipelines[0].fragment.targets[0].format, 'rgba8unorm-srgb');
   r.dispose(); drained(f);
 });
+
+test('HDR initialization uses scene readiness when an unrelated queue fence is pending', async () => {
+  const f = fixture(), fence = deferred();
+  let readyCalls = 0;
+  f.source.whenReady = () => { readyCalls++; };
+  f.source.whenIdle = () => fence.promise;
+  const r = await make(f);
+  assert.equal(readyCalls, 1);
+  r.render(null);
+  let idle = false;
+  const draining = r.whenIdle().then(() => { idle = true; });
+  await new Promise(resolve => setImmediate(resolve)); assert.equal(idle, false);
+  fence.resolve(); await draining;
+  r.dispose(); drained(f);
+});
+
+test('HDR conversion changes await previous output validation without draining the shared queue', async () => {
+  const f = fixture(), r = await make(f), validation = deferred(), fence = deferred();
+  const submit = f.device.queue.submit;
+  f.device.queue.submit = commands => {
+    submit(commands);
+    if (f.calls.submissions.length === 2) f.controls.scopeError = validation.promise;
+  };
+  r.render(null);
+  const firstUniform = f.calls.buffers[0], history = f.sceneFrames[0].frame.colorView.texture;
+  let fences = 0, changed = false;
+  f.device.queue.onSubmittedWorkDone = () => { fences++; return fence.promise; };
+  const preparing = r.prepare({sourceOutput: true}).then(() => { changed = true; });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(changed, false); assert.equal(firstUniform.destroyed, 0);
+  validation.resolve(null); await preparing;
+  assert.equal(fences, 0); assert.equal(firstUniform.destroyed, 1);
+  r.render(null, {loadOp: 'load'}); assert.equal(f.sceneFrames[1].frame.colorView.texture, history);
+  const draining = r.whenIdle(); assert.ok(fences > 0);
+  fence.resolve(); await draining; r.dispose(); drained(f);
+});
+
+test('an invalid submitted HDR frame ends conversion replacement during stalled compilation', async () => {
+  const f = fixture(), r = await make(f), validation = deferred(), compilation = deferred();
+  const submit = f.device.queue.submit;
+  f.device.queue.submit = commands => {
+    submit(commands);
+    if (f.calls.submissions.length === 2) f.controls.scopeError = validation.promise;
+  };
+  r.render(null);
+  f.controls.compile = compilation;
+  const changing = r.prepare({sourceOutput: true});
+  validation.resolve({message: 'old output invalid'});
+  await assert.rejects(changing, /old output invalid/);
+  assert.equal(r.failed, true);
+  compilation.resolve(); await new Promise(resolve => setImmediate(resolve));
+  r.dispose(); drained(f);
+});
