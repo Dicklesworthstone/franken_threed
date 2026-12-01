@@ -86,6 +86,7 @@ function deviceFixture() {
       const data = new Uint8Array(size);
       return allocation("buffer", { size, usage, data, mapState: mappedAtCreation ? "mapped" : "unmapped",
         mapAsync() {
+          if (this.mapState !== "unmapped") return Promise.reject(Error("native buffer is already mapped"));
           this.mapState = "pending"; events.push(["map", this]);
           return Promise.resolve(mappings.shift()).then(() => { this.mapState = "mapped"; });
         },
@@ -441,4 +442,36 @@ test("a decode failure unwinds the scope stack and rejects while native validati
   const fresh = f.host.textures.get(2);
   slow.reject(Error("late rejection"));
   await complete(f); assert.equal(f.host.textures.get(2), fresh);
+});
+
+test("overlapping readbacks through aliased IDs leave the first mapping intact", async () => {
+  const f = fixture(), gate = deferred();
+  await f.host.executePacket(packet([buffer(20, 16, 9)]));
+  const value = f.host.buffers.get(20);
+  value.data.fill(91); f.host.buffers.set(21, value); f.mappings.push(gate.promise);
+  const first = f.host.readbackBuffer(20, 16);
+  await assert.rejects(f.host.readbackBuffer(21, 16), /active mapping/);
+  assert.equal(value.mapState, "pending");
+  assert.equal(f.events.filter(([event]) => event === "map").length, 1);
+  assert.equal(f.events.some(([event]) => event === "unmap"), false);
+  await f.host.executePacket(packet([release(0, 20)]));
+  gate.resolve();
+  assert.deepEqual([...await first], Array(16).fill(91));
+  assert.deepEqual([...await f.host.readbackBuffer(21, 16)], Array(16).fill(91));
+  assert.equal(value.mapState, "unmapped");
+});
+
+for (const state of ["pending", "mapped"]) test("readback leaves an external " + state + " map to its owner", async () => {
+  const f = fixture(), gate = deferred();
+  await f.host.executePacket(packet([buffer(20, 16, 9)]));
+  const value = f.host.buffers.get(20);
+  value.data.fill(53); f.mappings.push(gate.promise);
+  const external = value.mapAsync();
+  if (state === "mapped") { gate.resolve(); await external; }
+  await assert.rejects(f.host.readbackBuffer(20, 16), /active mapping/);
+  assert.equal(value.mapState, state);
+  assert.equal(f.events.filter(([event]) => event === "map").length, 1);
+  assert.equal(f.events.some(([event]) => event === "unmap"), false);
+  gate.resolve(); await external; value.unmap();
+  assert.deepEqual([...await f.host.readbackBuffer(20, 16)], Array(16).fill(53));
 });

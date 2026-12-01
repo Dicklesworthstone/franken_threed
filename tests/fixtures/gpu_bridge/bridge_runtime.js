@@ -159,7 +159,7 @@ export class WebGpuBridgeHost {
     this.retiringResources = new Map();
     this.destroyedResources = new WeakSet();
     this.retiredDevices = new WeakSet();
-    this.readbackPins = new WeakMap();
+    this.readbackPins = new WeakSet();
     this.bufferEpochs = new Map();
     this.errorScopeActive = false;
     this.lastRenderTargetId = null;
@@ -203,7 +203,7 @@ export class WebGpuBridgeHost {
   // Logical release detaches a numeric ID. Cached native bindings and active
   // mappings can continue owning that exact residency independently of the ID.
   resourceIsPinned(resource) {
-    if (this.readbackPins.get(resource)) return true;
+    if (this.readbackPins.has(resource)) return true;
     for (const value of this.buffers.values()) if (value === resource) return true;
     for (const value of this.textures.values()) if (value === resource) return true;
     for (const pipeline of this.pipelines.values()) if (pipeline.texture === resource) return true;
@@ -3220,12 +3220,18 @@ export class WebGpuBridgeHost {
       throw new Error("readbackBuffer: resource residency has already been retired");
     }
 
+    // WebGPU permits one mapping per native buffer. A failed second map must
+    // not unmap the first reader, even when two packet IDs alias that buffer.
+    if (this.readbackPins.has(buffer) || buffer.mapState === "pending" || buffer.mapState === "mapped") {
+      throw new Error("readbackBuffer: buffer already has an active mapping");
+    }
+
     // Capture metadata with this buffer: a later packet can reuse its numeric ID
     // while mapAsync is pending, but must not relabel these older GPU bytes.
     const allocation = this.pendingPreparations.get(buffer);
     const content = this.pendingWrites.get(buffer);
     const { epochHi, epochLo, preparation } = this.bufferEpochs.get(bufferId) || { epochHi: 0, epochLo: 0 };
-    this.readbackPins.set(buffer, (this.readbackPins.get(buffer) || 0) + 1);
+    this.readbackPins.add(buffer);
     const retirement = this.retiringResources.get(buffer);
     if (retirement) retirement.lastUse++;
     let copy;
@@ -3252,9 +3258,7 @@ export class WebGpuBridgeHost {
       try {
         buffer.unmap();
       } finally {
-        const pins = this.readbackPins.get(buffer) - 1;
-        if (pins) this.readbackPins.set(buffer, pins);
-        else this.readbackPins.delete(buffer);
+        this.readbackPins.delete(buffer);
         this.flushRetirements();
       }
     }
