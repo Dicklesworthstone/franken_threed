@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {execFileSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
-import {subscribeGpuDeviceLoss} from './gpu_device_loss.mjs';
+import {subscribeGpuDeviceLoss, waitForGpuWork} from './gpu_device_loss.mjs';
 import {createGpuBufferGeometry} from './gpu_buffer_geometry.mjs';
 
 function lossFixture() {
@@ -12,6 +12,22 @@ function lossFixture() {
   promise.then = (...args) => { subscriptions++; return then(...args); };
   return {promise, resolve, reject, get subscriptions() { return subscriptions; }};
 }
+
+test('completed operations share a single shutdown reaction across frames', async () => {
+  const stopped = lossFixture();
+  for (let frame = 0; frame < 2000; frame++) {
+    assert.equal(await waitForGpuWork(Promise.resolve(frame), stopped.promise), frame);
+  }
+  const workFailure = new Error('validation');
+  await assert.rejects(waitForGpuWork(Promise.reject(workFailure), stopped.promise), error => error === workFailure);
+  const live = lossFixture();
+  const waiting = [waitForGpuWork(live.promise, stopped.promise), waitForGpuWork(live.promise, stopped.promise)];
+  assert.equal(stopped.subscriptions, 1);
+  const lost = new Error('device lost');
+  stopped.reject(lost);
+  for (const pending of waiting) await assert.rejects(pending, error => error === lost);
+  live.reject(new Error('late native failure'));
+});
 
 test('disposed owners remove subscriptions without accumulating native promise reactions', async () => {
   const lost = lossFixture(), seen = [];

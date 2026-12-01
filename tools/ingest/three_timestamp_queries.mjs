@@ -2,7 +2,7 @@
  * logical call across its actual native passes: the first pass writes start,
  * each subsequent pass replaces end. No clock estimate or timing-only pass.
  * Pending queries and published frames are bounded independently. */
-import {subscribeGpuDeviceLoss} from './gpu_device_loss.mjs';
+import {subscribeGpuDeviceLoss, waitForGpuWork} from './gpu_device_loss.mjs';
 
 export class ThreeTimestampError extends Error {
   constructor(code, message) {
@@ -132,8 +132,8 @@ export function createThreeTimestampQueries({getDevice, enabled, signal = null, 
           }
           d.queue.submit([encoder.finish()]);
         });
-        await Promise.race([Promise.all([submitted.validation, ...batch.map(record => record.validation),
-          ...batch.map(record => record.read.mapAsync(1, 0, 16))]), stopped]);
+        await waitForGpuWork(Promise.all([submitted.validation, ...batch.map(record => record.validation),
+          ...batch.map(record => record.read.mapAsync(1, 0, 16))]), stopped);
         live();
         const values = new Map(), totals = new Map(), frames = new Set(skipped);
         for (const record of batch) {

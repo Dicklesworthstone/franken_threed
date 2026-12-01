@@ -105,7 +105,7 @@
 import {readGpuTargetPixels, readGpuTargetDepth} from './gpu_target_readback.mjs';
 import {inspectGpuTargetWrite, gpuTargetWriteData, inspectGpuTargetCopy, gpuTargetCopyOverlaps} from './gpu_target_transfer.mjs';
 import {inspectGpuDepthCopy, submitGpuDepthCopy} from './gpu_depth_transfer.mjs';
-import {subscribeGpuDeviceLoss} from './gpu_device_loss.mjs';
+import {subscribeGpuDeviceLoss, waitForGpuWork} from './gpu_device_loss.mjs';
 // Authenticate target handles and device identity without exposing GPU textures.
 const transferTargets = new WeakMap();
 
@@ -1102,7 +1102,7 @@ export function createGpuRenderTarget(device, options = {}) {
     async whenIdle() {
       exclusive();
       try {
-        await Promise.race([Promise.all([dependencyValidation(), retirement, device.queue.onSubmittedWorkDone()]), stopped]);
+        await waitForGpuWork(Promise.all([dependencyValidation(), retirement, device.queue.onSubmittedWorkDone()]), stopped);
         live(); return api;
       } catch (error) { stop(error); throw error; }
     },

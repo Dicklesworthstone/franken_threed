@@ -49,3 +49,18 @@ export function subscribeGpuDeviceLoss(lost, fulfill, reject) {
     subscription = record = null;
   };
 }
+
+/** Wait for one GPU operation while a longer-lived loss or shutdown promise
+ * remains pending. A plain Promise.race installs a permanent reaction on that
+ * promise on every frame. Share its native reaction and retire this operation's
+ * subscription as soon as the operation settles.
+ */
+export function waitForGpuWork(work, stopped) {
+  return new Promise((resolve, reject) => {
+    const release = subscribeGpuDeviceLoss(stopped, reject, reject);
+    Promise.resolve(work).then(
+      value => { release(); resolve(value); },
+      error => { release(); reject(error); },
+    );
+  });
+}

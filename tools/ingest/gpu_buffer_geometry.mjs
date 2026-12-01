@@ -47,7 +47,7 @@
  * GPU-authored motion: no CPU readback is performed to recompute bounds.
  */
 import {isComputeAttribute, computeAttributeSnapshot} from './gpu_compute_attributes.mjs';
-import {subscribeGpuDeviceLoss} from './gpu_device_loss.mjs';
+import {subscribeGpuDeviceLoss, waitForGpuWork} from './gpu_device_loss.mjs';
 
 export class BufferGeometryGpuError extends Error {
   constructor(code, message) { super(`${code}: ${message}`); this.name = 'BufferGeometryGpuError'; this.code = code; }
@@ -573,7 +573,7 @@ function createResidency(device, geometry, {
     worldMatrix,
     async whenIdle() {
       live(); const uploaded = pending;
-      try { await Promise.race([Promise.all([uploaded, device.queue.onSubmittedWorkDone(), ...(current?.shared ?? []).map(borrowed => borrowed.whenIdle())]), stopped]); }
+      try { await waitForGpuWork(Promise.all([uploaded, device.queue.onSubmittedWorkDone(), ...(current?.shared ?? []).map(borrowed => borrowed.whenIdle())]), stopped); }
       catch (error) { if (!disposed && !terminal) stop(error); throw error; }
       live();
     },

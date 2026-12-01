@@ -6,7 +6,7 @@
  */
 import {createGpuCanvasRenderer} from './gpu_canvas_renderer.mjs';
 import {GpuCanvasError} from './gpu_canvas.mjs';
-import {subscribeGpuDeviceLoss} from './gpu_device_loss.mjs';
+import {subscribeGpuDeviceLoss, waitForGpuWork} from './gpu_device_loss.mjs';
 
 const fail = (code, message) => { throw new GpuCanvasError(code, message); };
 const leases = new WeakMap();
@@ -179,7 +179,7 @@ async function createRecoverableCanvas(createSession, canvas, createRenderer, in
     const record = ready();
     if (method === 'prepare') record.preparing = true;
     try {
-      await Promise.race([record.session[method](), record.stop.promise]);
+      await waitForGpuWork(record.session[method](), record.stop.promise);
       check(record);
       return api;
     } catch (error) { throw operationError(record, error, method === 'whenIdle'); }
@@ -232,7 +232,7 @@ async function createRecoverableCanvas(createSession, canvas, createRenderer, in
         record.session = session;
         return session;
       });
-      await Promise.race([construction, record.stop.promise]);
+      await waitForGpuWork(construction, record.stop.promise);
       check(record);
       record.published = true;
       lastReady = record;

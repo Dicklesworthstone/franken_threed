@@ -6,7 +6,7 @@
  * It borrows the device; the session owns the returned renderer. No frame loop.
  */
 import {createGpuCanvasTarget, GpuCanvasError} from './gpu_canvas.mjs';
-import {subscribeGpuDeviceLoss} from './gpu_device_loss.mjs';
+import {subscribeGpuDeviceLoss, waitForGpuWork} from './gpu_device_loss.mjs';
 const fail = (code, message) => { throw new GpuCanvasError(code, message); };
 const object = (value, label) => {
   if (!value || typeof value !== 'object' || Array.isArray(value)) fail('OPTIONS', `Expected ${label}`);
@@ -80,7 +80,7 @@ export async function createGpuCanvasRenderer(canvas, createRenderer, options = 
         fail('LIMIT', `Required device limit is unavailable: ${name}`);
     }
   }
-  const wait = promise => Promise.race([promise, stopped]);
+  const wait = promise => waitForGpuWork(promise, stopped);
   function exclusive(operation) {
     live();
     if (busy || preparing) fail('REENTRANT', 'Canvas rendering cannot overlap preparation or another operation');

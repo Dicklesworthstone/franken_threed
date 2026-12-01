@@ -9,7 +9,7 @@
  * Straight-alpha presentation keeps encoded drawing-buffer texels separate
  * from the premultiplied page image, including framebuffer-copy sources.
  */
-import {subscribeGpuDeviceLoss} from './gpu_device_loss.mjs';
+import {subscribeGpuDeviceLoss, waitForGpuWork} from './gpu_device_loss.mjs';
 
 export class GpuCanvasError extends Error {
   constructor(code, message) {
@@ -335,8 +335,8 @@ export function createGpuCanvasTarget(device, canvas, options = {}) {
       live();
       if (busy) fail('REENTRANT', 'Cannot wait during a frame or resize');
       try {
-        await Promise.race([Promise.all([validation, ...[...retired].map(t => t.done),
-          current?.used ? device.queue.onSubmittedWorkDone() : undefined]), stopped]);
+        await waitForGpuWork(Promise.all([validation, ...[...retired].map(t => t.done),
+          current?.used ? device.queue.onSubmittedWorkDone() : undefined]), stopped);
         live(); return target;
       } catch (error) { stop(error); throw error; }
     },

@@ -34,7 +34,7 @@
  */
 import {AnimationPoseError} from './animation_runtime.mjs';
 import {createAnimationDeformer} from './animation_deformer.mjs';
-import {subscribeGpuDeviceLoss} from './gpu_device_loss.mjs';
+import {subscribeGpuDeviceLoss, waitForGpuWork} from './gpu_device_loss.mjs';
 const fail = (code, message) => { throw new AnimationPoseError(code, message); };
 const F32_BOUND = 3.4028234663852886e38 / 4;
 // WebGPU's stable flag values; no browser globals are needed merely to import.
@@ -490,15 +490,15 @@ export async function createGpuAnimationDeformer(device, pose, geometry, {
       cacheState.bytes += inputBytes;
       shared.ready.catch(() => {});
     }
-    [[pipeline, normalPipeline]] = await Promise.race([Promise.all([allocated.value, allocated.errors, shared?.ready]), lost]);
+    [[pipeline, normalPipeline]] = await waitForGpuWork(Promise.all([allocated.value, allocated.errors, shared?.ready]), lost);
     live();
     const bound = scoped(device, () => device.createBindGroup({label, layout: pipeline.getBindGroupLayout(0),
       entries: buffers.map((buffer, binding) => ({binding, resource: {buffer}}))}));
-    bindGroup = bound.value; await Promise.race([bound.errors, lost]); live();
+    bindGroup = bound.value; await waitForGpuWork(bound.errors, lost); live();
     if (flatNormals) {
       const normalsBound = scoped(device, () => device.createBindGroup({label: `${label}/flat-normals`, layout: normalPipeline.getBindGroupLayout(0),
         entries: [{binding: 0, resource: {buffer: buffers[5]}}, {binding: 1, resource: {buffer: buffers[6]}}]}));
-      normalBindGroup = normalsBound.value; await Promise.race([normalsBound.errors, lost]); live();
+      normalBindGroup = normalsBound.value; await waitForGpuWork(normalsBound.errors, lost); live();
     }
   } catch (error) { release(); throw error; }
   const attributes = [{shaderLocation: 0, offset: 0, format: 'float32x3'}];
@@ -515,7 +515,7 @@ export async function createGpuAnimationDeformer(device, pose, geometry, {
     execution: 'webgpu-compute-f32', update,
     async whenIdle() {
       live();
-      await Promise.race([Promise.all([completion, device.queue.onSubmittedWorkDone()]), lost]);
+      await waitForGpuWork(Promise.all([completion, device.queue.onSubmittedWorkDone()]), lost);
       live(); return result;
     },
     get version() { return version; }, get poseVersion() { return poseVersion; },
@@ -558,7 +558,7 @@ export async function createGpuAnimationDeformer(device, pose, geometry, {
     publish(nextVersion, submitted) {
       // A later batch must not hide an earlier unresolved error scope.
       if (submitted !== null) {
-        completion = Promise.race([Promise.all([completion, submitted]), lost])
+        completion = waitForGpuWork(Promise.all([completion, submitted]), lost)
           .then(() => { if (terminal) throw terminal; }, error => { terminal ??= error; throw terminal; });
         completion.catch(() => {});
       }
