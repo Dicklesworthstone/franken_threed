@@ -481,7 +481,7 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
     // A source-owned default loader also exposes the document's singleton.
     // Check the owner independently of instance confinement: accessing manager
     // intentionally makes that receiver ineligible for ordinary load discovery.
-    if (node.type === "MemberExpression" && namespaceMemberName(node) === "manager" && defaultLoader(node.object) ||
+    if (node.type === "MemberExpression" && defaultLoader(node.object) && namespaceMemberName(node) === "manager" ||
         node.type === "VariableDeclarator" && node.id.type === "ObjectPattern" && defaultLoader(node.init) &&
           node.id.properties.some(property => property.type === "Property" &&
             (!property.computed && (property.key.name ?? property.key.value) === "manager" ||
