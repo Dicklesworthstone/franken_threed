@@ -158,7 +158,7 @@ the pinned built core or its verified source-module graph, ordinary child arrays
 and source Euler values reached through witnessed data objects such as the
 original `Object3D.userData`.
 
-One Wasm call computes Euler results and the pinned `Quaternion.setFromEuler`
+Each batch computes Euler results and the pinned `Quaternion.setFromEuler`
 arithmetic for all six rotation orders. The kernel calls the original JavaScript
 engine's guarded native `Math.cos` and `Math.sin` in source order. Each row's
 three angles, three velocity terms and order occupy 56 bytes. The kernel reuses
@@ -168,11 +168,13 @@ The public Euler and Quaternion objects keep identity and remain authoritative
 between calls. This is a copying transaction, not persistent packed ownership or
 a measured performance result.
 
-Duplicate output objects, any speed/output alias, changed methods or rotation
-callbacks, getters, proxies, nonwritable fields, unsupported counts and exhausted
-native budgets retain the original loop before any native publication. Reentrant
-callbacks and exceptions therefore keep their source partial effects. Live child
-membership, API counts and input values are rechecked every call. The report's
+Larger counts run in successive batches within the configured Wasm memory limit.
+Each completed batch publishes before the next reads its live inputs, so later
+rows see earlier updates. Within a batch, duplicate targets, speed/output aliases,
+changed methods, callbacks, getters, proxies, or nonwritable cells keep that
+batch in JavaScript. A failed guard or native call resumes the original loop at
+the first unpublished index. Callbacks can change its remaining bound or throw
+with the preceding source effects visible. The report's
 `libraryKernels.eulerUpdates` records source spans, operations, retained trig and
 the original-loop fallback.
 
@@ -215,6 +217,11 @@ order match, including signed-zero checks. Changed rows compute native JavaScrip
 matrix in one bulk Wasm call. Instance stores retain Float32 or Float64 conversion,
 while both public scratch matrices retain their full-precision final values and
 array identities. The upload request remains at its original source boundary.
+Each 208-byte row contains 16 instance entries, nine variable rotation coefficients
+and an order flag. Changed rows stage their six trigonometric inputs in the
+coefficient cells. The seven constant matrix entries come from the pinned source
+and are restored when the final public rotation matrix is published. Two 64-KiB
+Wasm pages hold up to 630 rows.
 
 Constructor and literal-array allocation witnesses precede descriptor-only
 guards for methods, Euler accessors, counts, indexed inputs and writable output

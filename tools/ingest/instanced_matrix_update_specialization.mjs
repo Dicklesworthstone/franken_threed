@@ -11,7 +11,9 @@ import {sourceBlob} from './marching_cubes_specialization.mjs';
 const CORE_HASH='9edde002b066a9a05676a6127f67735b62baf399bdea529f2f7e31657da769e6';
 const SOURCE_BLOBS={InstancedMesh:'d55dc5d1311200f9ea7815c7cb7669a593f73948',
   Matrix4:'6522a6b57300d20bf6a36fbcbb3862e81291d060'};
-export const INSTANCE_MATRIX_STRIDE=39;
+// Each row holds the 16 live instance entries, the nine variable rotation
+// coefficients, and an Euler order (negative when the coefficients are cached).
+export const INSTANCE_MATRIX_STRIDE=26;
 const fresh=(source,name)=>{let value='__f3d_instance_update_'+name;while(source.includes(value))value+='_';return value;};
 const property=node=>node?.type!=='MemberExpression'||node.optional?null:
   !node.computed&&node.property.type==='Identifier'?node.property.name:
@@ -40,28 +42,36 @@ export function specializeInstancedMatrixBase(source,{runtimeModule,matrixSource
   const rotation=normalMethod(matrix,'makeRotationFromEuler'),multiply=normalMethod(matrix,'multiplyMatrices');
   const branch=rotation.body.body.find(node=>node.type==='IfStatement'),orders=[];
   for(let current=branch;current?.type==='IfStatement';current=current.alternate)orders.push(current.test.right.value);
+  // In the pinned source these trailing assignments set the homogeneous row
+  // and translation column identically for every Euler order. Inline those
+  // literal operands into multiplyMatrices, retaining every multiply and add
+  // (including 0 * Infinity and signed zero). Only varying cells need storage.
+  const tail=rotation.body.body.slice(rotation.body.body.indexOf(branch)+1,-1);
+  const constants=new Map(tail.map(({expression})=>[expression.left.property.value,expression.right.value]));
+  const coefficients=Array.from({length:16},(_,i)=>i).filter(i=>!constants.has(i));
+  const rotationCell=index=>constants.has(index)?String(constants.get(index)):'state[offset+'+(16+coefficients.indexOf(index))+']';
+  const orderCell='state[offset+'+(INSTANCE_MATRIX_STRIDE-1)+']';
   function rewrite(node,arrays,rotationOrder=false) {
     const edits=[];
     walk.simple(node,{MemberExpression(value){
       if(value.computed&&Object.hasOwn(arrays,value.object.name))
         edits.push({start:value.start,end:value.end,text:arrays[value.object.name](value.property.value)});
       else if(rotationOrder&&property(value)==='order'&&identifier(value.object,'euler'))
-        edits.push({start:value.start,end:value.end,text:'state[offset+22]'});
+        edits.push({start:value.start,end:value.end,text:orderCell});
     },Literal(value){if(rotationOrder&&orders.includes(value.value))
       edits.push({start:value.start,end:value.end,text:String(orders.indexOf(value.value))});}});
     let text=matrixText.slice(node.start,node.end);
     for(const edit of edits.sort((a,b)=>b.start-a.start))text=text.slice(0,edit.start-node.start)+edit.text+text.slice(edit.end-node.start);
     return text;
   }
-  const rotate=rotation.body.body.slice(rotation.body.body.indexOf(branch),-1)
-    .map(node=>rewrite(node,{te:index=>'state[offset+'+(23+index)+']'},true)).join('\n');
+  const rotate=rewrite(branch,{te:rotationCell},true);
   const product=multiply.body.body.slice(3,-1).map(node=>rewrite(node,{
-    ae:index=>'(reverse===0?state[offset+'+index+']:state[offset+'+(23+index)+'])',
-    be:index=>'(reverse===0?state[offset+'+(23+index)+']:state[offset+'+index+'])',
+    ae:index=>'(reverse===0?state[offset+'+index+']:'+rotationCell(index)+')',
+    be:index=>'(reverse===0?'+rotationCell(index)+':state[offset+'+index+'])',
     te:index=>'state[offset+'+index+']',
   })).join('\n');
   const kernelSource='function rotateInstanceMatrices(state,count,reverse){for(let i=0;i<count;i++){const offset=i*'+INSTANCE_MATRIX_STRIDE+';'+
-    'if(state[offset+22]>=0){'+['a','b','c','d','e','f'].map((name,index)=>'const '+name+'=state[offset+'+(16+index)+'];').join('')+
+    'if('+orderCell+'>=0){'+['a','b','c','d','e','f'].map((name,index)=>'const '+name+'=state[offset+'+(16+index)+'];').join('')+
     rotate+'}\n'+product+'}}';
   const artifact=compileNumericKernel(kernelSource,{parameterTypes:['f64[]','f64','f64'],generalControl:true,
     maxMemoryPages,maxIterations,sourceName:'pinned Matrix4.makeRotationFromEuler / multiplyMatrices instanced loop'});
@@ -69,11 +79,12 @@ export function specializeInstancedMatrixBase(source,{runtimeModule,matrixSource
   const constructor=normalMethod(mesh,'constructor'),superCall=constructor.body.body.find(node=>node.expression?.callee?.type==='Super');
   return {changed:true,header:'import {createInstancedMatrixKernel as '+create+',registerInstancedMatrixClass as '+register+
     ',registerInstancedMatrixOwner as '+owner+',bindInstancedMatrixClass as '+bind+'} from '+JSON.stringify(runtimeModule)+';\nvar '+token+'='+create+'('+
-    JSON.stringify(Buffer.from(artifact.wasm).toString('base64'))+','+JSON.stringify(orders)+','+maxMemoryPages+');\n',
+    JSON.stringify(Buffer.from(artifact.wasm).toString('base64'))+','+JSON.stringify(orders)+','+maxMemoryPages+','+
+    JSON.stringify({stride:INSTANCE_MATRIX_STRIDE,coefficients,constants:[...constants]})+');\n',
     edits:[{start:superCall.end,end:superCall.end,text:'\n'+owner+'(this,'+token+');\n'},
       ...(role==='core'?[matrix,mesh]:[mesh]).map(cls=>({start:cls.end,end:cls.end,text:'\n'+register+'('+token+','+JSON.stringify(cls.id.name)+','+cls.id.name+');\n'})),
       ...(role==='core'?[]:[{start:mesh.end,end:mesh.end,text:'\n'+bind+'('+token+',"Matrix4",Matrix4);\n'}])],
-    report:{kind:'pinned-instanced-matrix-kernel',role,sourceDerived:true,wasmBytes:artifact.wasm.length,
+    report:{kind:'pinned-instanced-matrix-kernel',role,sourceDerived:true,wasmBytes:artifact.wasm.length,bytesPerInstance:INSTANCE_MATRIX_STRIDE*8,
       upstreamCommit:'148ef33ecb6d2502ff796d4554abd1549c95d519',retainedMath:['cos','sin'],accelerationClaim:false}};
 }
 

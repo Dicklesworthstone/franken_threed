@@ -19,9 +19,9 @@ const records=new WeakMap(),owners=new WeakMap(),sourceClasses=new WeakMap(),arr
 const lookup=(map,key)=>apply(get,map,[key]);
 const methods=['makeRotationFromEuler','multiply','premultiply','multiplyMatrices','fromArray','toArray','getMatrixAt','setMatrixAt'];
 
-export function createInstancedMatrixKernel(base64,orders,maxMemoryPages){
-  const token=freeze({}),capacity=(maxMemoryPages*65536-128)/(39*8);
-  apply(set,records,[token,{base64,orders,maxRows:capacity-capacity%1,classes:create(null),attempted:false,kernel:null,workspace:null}]);
+export function createInstancedMatrixKernel(base64,orders,maxMemoryPages,layout){
+  const token=freeze({}),capacity=maxMemoryPages*65536/(layout.stride*8);
+  apply(set,records,[token,{base64,orders,layout,maxRows:capacity-capacity%1,classes:create(null),attempted:false,kernel:null,workspace:null}]);
   return token;
 }
 export function registerInstancedMatrixClass(token,name,Class){
@@ -71,7 +71,8 @@ function input(record,mesh,speeds,rotation,scratch,reverse){
   // refusal, failed Wasm call or reentrant initializer cannot reuse dirty keys.
   const previous=record.workspace;
   record.workspace=null;
-  const resident=record.kernel?.reserveF64(count*39);
+  const stride=record.layout.stride;
+  const resident=record.kernel?.reserveF64(count*stride);
   const reuse=resident && previous?.resident===resident;
   const workspace=resident && (reuse?previous:{resident,angles:new F64(count*4)});
   const state=resident?.views[0];
@@ -86,7 +87,7 @@ function input(record,mesh,speeds,rotation,scratch,reverse){
     // repeats admission after initialization, then packs into the private rows.
     if(!resident)continue;
     const angles=workspace.angles;
-    const offset=i*39;
+    const offset=i*stride;
     for(let j=0;j<16;j++)state[offset+j]=storage[i*16+j];
     const key=i*4,x=angle.values[0],y=angle.values[1],z=angle.values[2];
     // Keep signed zeros distinct and recompute NaNs, whose payload bits can
@@ -94,12 +95,13 @@ function input(record,mesh,speeds,rotation,scratch,reverse){
     // their getters' identities, source instance storage and the rotation order.
     if(reuse && angles[key+3]===order && x===x && y===y && z===z &&
         same(angles[key],x) && same(angles[key+1],y) && same(angles[key+2],z)){
-      state[offset+22]=-1;
+      state[offset+stride-1]=-1;
       reusedRotations++;
     }else{
-      // Source order: cos(x),sin(x),cos(y),sin(y),cos(z),sin(z).
+      // On a miss, stage the six source trig results in coefficient cells.
+      // The kernel loads all six into locals before writing the new rotation.
       for(let j=0;j<3;j++){state[offset+16+j*2]=cos(angle.values[j]);state[offset+17+j*2]=sin(angle.values[j]);}
-      state[offset+22]=order;
+      state[offset+stride-1]=order;
       angles[key]=x;angles[key+1]=y;angles[key+2]=z;angles[key+3]=order;
     }
   }
@@ -138,9 +140,12 @@ export function tryInstancedMatrixLoop(mesh,speeds,rotation,scratch,reverse=fals
   // No callback or source observation occurs between these original iterations.
   // Float32 assignment rounds only the instance stores; scratch matrices retain
   // the full Number result of the last iteration, including projective terms.
-  for(let i=0;i<prepared.count;i++)for(let j=0;j<16;j++)prepared.storage[i*16+j]=prepared.state[i*39+j];
-  const last=(prepared.count-1)*39;
-  for(let j=0;j<16;j++){prepared.rotate[j]=prepared.state[last+23+j];prepared.result[j]=prepared.state[last+j];}
+  const {stride,coefficients,constants}=record.layout;
+  for(let i=0;i<prepared.count;i++)for(let j=0;j<16;j++)prepared.storage[i*16+j]=prepared.state[i*stride+j];
+  const last=(prepared.count-1)*stride;
+  for(let j=0;j<16;j++)prepared.result[j]=prepared.state[last+j];
+  for(let j=0;j<coefficients.length;j++)prepared.rotate[coefficients[j]]=prepared.state[last+16+j];
+  for(let j=0;j<constants.length;j++)prepared.rotate[constants[j][0]]=constants[j][1];
   record.workspace=prepared.workspace;
   stats.wasmCalls++;stats.instances+=prepared.count;stats.reusedRotations+=prepared.reusedRotations;stats.lastFailure=null;return true;
 }

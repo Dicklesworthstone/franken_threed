@@ -52,7 +52,7 @@ async function fixture(options={}){
   }finally{await bundle.close();}
 }
 let compiled,limited;
-before(async()=>{compiled=await fixture();limited=await fixture({maxIterations:1});});
+before(async()=>{compiled=await fixture({maxMemoryPages:2});limited=await fixture({maxIterations:1});});
 const makeSpeeds=(T,count)=>Array.from({length:count},(_,i)=>new T.Euler((i+1)/107,(i+2)/211,-(i+3)/307,
   ['XYZ','YXZ','ZXY','ZYX','YZX','XZY'][i%6]));
 function state(T,speeds,count){
@@ -91,6 +91,30 @@ test('the H1 update uses one transaction, preserves every instance, final scratc
   }
   assert.deepEqual([a.mesh.instanceMatrix,a.mesh.instanceMatrix.array,a.rotation,a.rotation.elements,a.scratch,a.scratch.elements],identity);
   assert.equal(f.api.multiplyDiagnostics(a.scratch).wasmCalls,0,'no per-instance multiply bridge crossings');
+});
+
+test('630 projective matrices fit two pages with cached and changed Euler rotations',()=>{
+  const kernel=compiled.report.modules.find(record=>record.kind==='pinned-instanced-matrix-kernel');
+  assert.equal(kernel.bytesPerInstance,208);
+  const f=pair(630);
+  for(const side of [f.actual,f.expected]){
+    side.mesh.instanceMatrix.array=new Float64Array(side.mesh.instanceMatrix.array);
+    side.mesh.instanceMatrix.array[3]=-0;
+    side.mesh.instanceMatrix.array[16+12]=Infinity;
+    side.mesh.instanceMatrix.array[2*16+15]=-Infinity;
+  }
+  advance(f);advance(f);
+  assert.equal(f.api.diagnostics(f.actual.mesh).reusedRotations,630);
+  for(const side of [f.actual,f.expected]){
+    side.speeds[629].order='XYZ';side.speeds[629].set(-0,0,-0);
+    // All sixteen public scratch cells are observed, including the seven
+    // homogeneous constants omitted from each packed row.
+    side.rotation.elements.fill(NaN);side.scratch.elements.fill(NaN);
+  }
+  f.api.reverse(...args(f.actual));reverse(...args(f.expected));same(f.actual,f.expected);
+  assert.deepEqual(f.api.diagnostics(f.actual.mesh),{
+    wasmCalls:3,instances:1890,reusedRotations:1259,fallbackCalls:0,lastFailure:null,
+  });
 });
 
 test('literal allocation witnesses preserve new-expression precedence for array-selected constructors',()=>{
@@ -149,12 +173,12 @@ test('current counts and Euler values are recaptured while zero iterations prese
 });
 
 test('resident rotations survive mesh switches and are rebuilt when the Wasm row layout changes',()=>{
-  const a=pair(17),b=pair(17),large=pair(257);
+  const a=pair(17),b=pair(17),large=pair(317);
   advance(a);
   for(const side of [b.actual,b.expected])side.mesh.instanceMatrix.array[4]=19.75;
   advance(b);
   assert.equal(b.api.diagnostics(b.actual.mesh).reusedRotations,17);
-  // A 257-row kernel spans more than one Wasm page. Returning to the
+  // A 317-row kernel spans more than one Wasm page. Returning to the
   // previous row count must not revive keys for overwritten/detached rows.
   advance(large);
   advance(b);
