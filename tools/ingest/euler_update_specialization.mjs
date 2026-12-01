@@ -196,8 +196,11 @@ export function specializeEulerUpdateLoops(source,{runtimeModule,maxLoops=32}={}
     // Capture failures (e.g. a zero-trip loop with a TDZ body binding) merely
     // retain the original. Dispatch/publication is outside this catch so a
     // post-publication exception can never replay source effects.
+    const resume=fresh(source,'resume_'+serial),initial=node.init.declarations[0].init;
+    const fallback=source.slice(node.start,initial.start)+resume+source.slice(initial.end,node.end);
     edits.push({start:node.start,end:node.end,text:'{let '+args+';try{'+args+'=['+candidate.group+','+candidate.bound+','+(candidate.scale??'1')+'];}catch{}\n'+
-      'if(!'+args+'||!'+attempt+'('+args+'[0],'+args+'[1],'+token+','+args+'[2])){'+source.slice(node.start,node.end)+'}}'});
+      'const '+resume+'='+args+'?'+attempt+'('+args+'[0],'+args+'[1],'+token+','+args+'[2]):0;'+
+      'if('+resume+'>=0){'+fallback+'}}'});
   });
   if(!plans.length)return unchanged;
   return {changed:true,edits,header:'import {createEulerUpdatePlan as '+create+',tryEulerUpdateLoop as '+attempt+
@@ -205,5 +208,5 @@ export function specializeEulerUpdateLoops(source,{runtimeModule,maxLoops=32}={}
     plans.map(plan=>'var '+plan.token+'='+create+'('+JSON.stringify(plan.metadata)+');').join('\n')+'\n',
     report:{kind:'source-euler-update-loops',compiledLoops:plans.length,sourceDerived:true,accelerationClaim:false,
       loops:plans.map(({sourceSpan,metadata})=>({sourceSpan,...metadata,retainedMath:['cos','sin'],
-        ownership:'synchronous-copying-transaction',fallback:'original-loop-before-publication'}))}};
+        ownership:'synchronous-copying-transaction',fallback:'original-loop-from-first-unpublished-index'}))}};
 }

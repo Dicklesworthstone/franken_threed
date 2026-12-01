@@ -104,7 +104,7 @@ function method(object,key,proof){
   const value=descriptor(object,key)??proof.inherited,expected=proof.cls.properties[key];
   return !!value && hasOwn(value,'value') && value.value===expected?.value && typeof value.value==='function';
 }
-function input(group,bound,plan,scale){
+function input(group,bound,plan,scale,start){
   if(typeof scale!=='number')return null;
   const root=lookup(owners,group),children=data(group,'children');
   if(!root || !isTransformChildren(children))return null;
@@ -115,7 +115,9 @@ function input(group,bound,plan,scale){
     if(!apply(has,dataObjects,[bound]))return null;
     count=data(bound,plan.boundField);
   }
-  if(!isInteger(count) || count<0 || count>root.record.maxRows || count>data(children,'length'))return null;
+  if(!isInteger(count) || count<start || count>data(children,'length'))return null;
+  const total=count,remaining=total-start;
+  count=remaining>root.record.maxRows?root.record.maxRows:remaining;
   const {stride}=root.record;
   const workspace=count && root.record.kernel?.reserveF64(count*stride,plan.operations.length);
   const state=workspace?workspace.views[0]:new F64(count*stride);
@@ -124,7 +126,7 @@ function input(group,bound,plan,scale){
   // cannot keep its former siblings alive. A failed pass needs no cleanup.
   const admission={},entries=[],velocity=new F64(3),classes=new WeakMapType();
   for(let i=0;i<count;i++){
-    const child=data(children,i),owner=lookup(owners,child);
+    const child=data(children,start+i),owner=lookup(owners,child);
     if(!owner || owner.record!==root.record ||
       data(child,'rotation')!==owner.rotation || data(child,'quaternion')!==owner.quaternion)return null;
     const rotationWitness=lookup(numbers,owner.rotation),quaternionWitness=lookup(numbers,owner.quaternion);
@@ -158,7 +160,7 @@ function input(group,bound,plan,scale){
     entries[i]=owner;
   }
   if(workspace)for(let i=0;i<plan.operations.length;i++)workspace.views[1][i]=plan.operations[i];
-  return {record:root.record,workspace,state,count,entries};
+  return {record:root.record,workspace,state,count,total,entries};
 }
 function kernel(record){
   if(!record.attempted){
@@ -172,33 +174,40 @@ function kernel(record){
   }
   return record.kernel;
 }
+// Return -1 on completion, otherwise the first iteration still owned by the
+// source loop. A runtime failure can occur after earlier chunks have committed.
 export function tryEulerUpdateLoop(group,bound,token,scale){
-  if(!lookup(owners,group))return false;
+  if(!lookup(owners,group))return 0;
   let stats=lookup(statistics,group);
   if(!stats){stats={wasmCalls:0,objects:0,fallbackCalls:0,lastFailure:null};apply(set,statistics,[group,stats]);}
-  const fallback=reason=>{stats.fallbackCalls++;stats.lastFailure=reason;return false;};
+  let start=0;
+  const fallback=reason=>{stats.fallbackCalls++;stats.lastFailure=reason;return start;};
   const plan=lookup(plans,token);
   if(!plan || !platform())return fallback('EULER_UPDATE_PLATFORM');
-  let prepared,runtime;
-  try{
-    prepared=input(group,bound,plan,scale);if(!prepared)return fallback('EULER_UPDATE_GUARD');
-    if(prepared.count===0)return true;
-    const initialized=prepared.record.attempted;
-    runtime=kernel(prepared.record);if(!runtime)return fallback(prepared.record.failure);
-    if(!platform())return fallback('EULER_UPDATE_PLATFORM');
-    if(!initialized && !(prepared=input(group,bound,plan,scale)))return fallback('EULER_UPDATE_GUARD');
-    if(prepared.workspace)prepared.workspace.run(prepared.count);
-    else runtime.run(prepared.state,plan.operations,prepared.count);
-  }catch{return fallback(runtime?.diagnostics.lastGuardFailure??'EULER_UPDATE_EXECUTION');}
-  // Publication is outside the fallback catch. Each destination is a witnessed
-  // ordinary allocation with writable own cells, and every callback that would
-  // run was proven to be the exact inlined source rotation callback.
-  for(let i=0;i<prepared.entries.length;i++){
-    const entry=prepared.entries[i],offset=i*prepared.record.stride;
-    for(let j=0;j<3;j++)entry.rotation[fields[j]]=prepared.state[offset+j];
-    for(let j=0;j<4;j++)entry.quaternion[quaternionFields[j]]=prepared.state[offset+3+j];
+  for(;;){
+    let prepared,runtime;
+    try{
+      prepared=input(group,bound,plan,scale,start);if(!prepared)return fallback('EULER_UPDATE_GUARD');
+      if(prepared.count===0)return -1;
+      const initialized=prepared.record.attempted;
+      runtime=kernel(prepared.record);if(!runtime)return fallback(prepared.record.failure);
+      if(!platform())return fallback('EULER_UPDATE_PLATFORM');
+      if(!initialized && !(prepared=input(group,bound,plan,scale,start)))return fallback('EULER_UPDATE_GUARD');
+      if(prepared.workspace)prepared.workspace.run(prepared.count);
+      else runtime.run(prepared.state,plan.operations,prepared.count);
+    }catch{return fallback(runtime?.diagnostics.lastGuardFailure??'EULER_UPDATE_EXECUTION');}
+    // Only a completed chunk publishes. A later alias reads these updated
+    // cells just as the source would, and a later getter/callback executes in
+    // the original suffix with all preceding effects visible.
+    for(let i=0;i<prepared.entries.length;i++){
+      const entry=prepared.entries[i],offset=i*prepared.record.stride;
+      for(let j=0;j<3;j++)entry.rotation[fields[j]]=prepared.state[offset+j];
+      for(let j=0;j<4;j++)entry.quaternion[quaternionFields[j]]=prepared.state[offset+3+j];
+    }
+    stats.wasmCalls++;stats.objects+=prepared.count;stats.lastFailure=null;
+    start+=prepared.count;
+    if(start===prepared.total)return -1;
   }
-  stats.wasmCalls++;stats.objects+=prepared.count;stats.lastFailure=null;return true;
 }
 export function eulerUpdateDiagnostics(group){
   return freeze({...lookup(statistics,group)??{wasmCalls:0,objects:0,fallbackCalls:0,lastFailure:null}});

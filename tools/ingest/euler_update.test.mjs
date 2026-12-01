@@ -101,6 +101,41 @@ test('4000 source H1 mesh updates fit four Wasm pages and preserve Euler/quatern
     [f.actual.children[i].rotation,f.actual.children[i].quaternion,f.actual.children[i].userData.rotationSpeed],identities[i]);
 });
 
+const fourPageRows=Math.floor((4*65536-9*8)/56);
+
+test('H1 rows beyond the memory limit run in order across shared workspaces',()=>{
+  const f=pair(compiled.api,fourPageRows+3);
+  for(const root of [f.actual,f.expected]){
+    // The last chunk must use the value that the first chunk just published.
+    root.children[fourPageRows].userData.rotationSpeed=root.children[0].rotation;
+    // A repeated target on the other side of the boundary executes twice.
+    root.children[fourPageRows+1]=root.children[2];
+  }
+  for(let frame=1;frame<=2;frame++){
+    advance(f);
+    assert.deepEqual(f.api.diagnostics(f.actual),{
+      wasmCalls:2*frame,objects:(fourPageRows+3)*frame,fallbackCalls:0,lastFailure:null,
+    });
+  }
+});
+
+test('a late effect resumes the original suffix once, with the live control bound',()=>{
+  const f=pair(compiled.api,fourPageRows+4),calls=[[],[]],expectedControl={count:f.actual.children.length};
+  for(const [index,root] of [f.actual,f.expected].entries()){
+    const rotation=root.children[fourPageRows+1].rotation,original=rotation._onChangeCallback;
+    const control=index===0?f.api.controls():expectedControl;
+    rotation._onChange(()=>{
+      calls[index].push([root.children[0].rotation.x,root.children[fourPageRows].rotation.y]);
+      original();control.count=fourPageRows+2;
+    });
+  }
+  f.api.update(f.actual,f.actual.children.length);sourceUpdate(f.expected,expectedControl);
+  same(f.actual,f.expected);assert.deepEqual(calls[0],calls[1]);assert.equal(calls[0].length,1);
+  assert.deepEqual(f.api.diagnostics(f.actual),{
+    wasmCalls:1,objects:fourPageRows,fallbackCalls:1,lastFailure:'EULER_UPDATE_GUARD',
+  });
+});
+
 test('renamed source loops, cross-axis arithmetic and all six Euler orders retain exact public values',()=>{
   const f=pair(compiled.api,30);
   for(let frame=0;frame<4;frame++){
