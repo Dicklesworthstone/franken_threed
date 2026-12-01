@@ -35,7 +35,8 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import * as acorn from "acorn";
 import * as walk from "acorn-walk";
-import { analyzeModuleAst, classifyDynamicImportArgument, classifyImportType } from "./ast_analyzer.mjs";
+import { classifyDynamicImportArgument, classifyImportType, createDynamicImportClassifier, moduleUrlAsset, parseModuleSource } from "./ast_analyzer.mjs";
+import { verifiedInspectorExtensionImports } from "./inspector_extension_imports.mjs";
 import { bundleWithRollup } from "./bundler.mjs";
 import {
   parseHtmlEntries,
@@ -421,7 +422,7 @@ function extractConditionalStringLiterals(node) {
  * Scans JavaScript code (module or classic script) to discover static and dynamic
  * module specifiers as well as static asset references (new URL(..., import.meta.url)).
  *
- * Uses AST analysis via analyzeModuleAst for ESM, falling back to Acorn AST parsing
+ * Uses the module resource classifier for ESM, falling back to Acorn AST parsing
  * with sourceType: 'script' and acorn-walk ImportExpression visitor for classic scripts.
  * Never uses regex on JavaScript code.
  * Propagates the actual parse error if neither module nor script parses.
@@ -444,48 +445,42 @@ export function extractJsModuleDependencies(code, contextUrl = "script.js") {
   };
   const assetSpecifiers = new Set();
 
-  let moduleError = null;
+  let moduleError, ast;
   try {
-    const analysis = analyzeModuleAst(code, contextUrl);
-    if (analysis) {
-      if (Array.isArray(analysis.staticImports)) {
-        for (const st of analysis.staticImports) {
-          if (st.specifier) addModule(st.specifier, st.module_type);
-        }
-      }
-      if (Array.isArray(analysis.staticExports)) {
-        for (const ex of analysis.staticExports) {
-          if (ex.specifier) addModule(ex.specifier, ex.module_type);
-        }
-      }
-      if (Array.isArray(analysis.dynamicImports)) {
-        for (const dyn of analysis.dynamicImports) {
-          if (dyn.classification === "nonliteral" || dyn.module_type === "unknown") runtimeImports = true;
-          if (dyn.classification === "literal" && dyn.specifier) {
-            addModule(dyn.specifier, dyn.module_type);
-          } else if (dyn.classification === "finite_set" && Array.isArray(dyn.candidates)) {
-            for (const cand of dyn.candidates) {
-              if (cand) addModule(cand, dyn.module_type);
-            }
-          }
-        }
-      }
-      if (Array.isArray(analysis.assetReferences)) {
-        for (const assetRef of analysis.assetReferences) {
-          for (const specifier of assetRef.candidates ?? [assetRef.specifier]) {
-            if (specifier) assetSpecifiers.add(specifier);
-          }
-        }
-      }
-      return {
-        moduleSpecifiers: Array.from(moduleSpecifiers),
-        moduleRequests: Array.from(moduleRequests.values()),
-        assetSpecifiers: Array.from(assetSpecifiers),
-        runtimeImports,
-      };
-    }
+    ast = parseModuleSource(code, contextUrl, {}, false);
   } catch (err) {
     moduleError = err;
+  }
+  if (ast) {
+    // Retained scripts need the same resource decisions as emitted chunks.
+    // Keep static imports before reexports, preserving discovery order.
+    for (const node of ast.body) {
+      if (node.type === "ImportDeclaration" && node.source.value) addModule(node.source.value, classifyImportType(node));
+    }
+    for (const node of ast.body) {
+      if ((node.type === "ExportNamedDeclaration" || node.type === "ExportAllDeclaration") && node.source?.value)
+        addModule(node.source.value, classifyImportType(node));
+    }
+    const classify = createDynamicImportClassifier(ast);
+    const inspectorImports = verifiedInspectorExtensionImports(code, ast);
+    walk.ancestor(ast, {
+      ImportExpression(node) {
+        const request = inspectorImports.get(node.start) ?? classify(node.source);
+        const type = classifyImportType(node);
+        if (request.classification === "nonliteral" || type === "unknown") runtimeImports = true;
+        for (const specifier of request.candidates ?? [request.specifier]) {
+          if (specifier) addModule(specifier, type);
+        }
+      },
+      NewExpression(node, ancestors) {
+        const asset = moduleUrlAsset(node, ancestors, classify);
+        if (asset) for (const specifier of asset.candidates ?? [asset.specifier]) {
+          if (specifier) assetSpecifiers.add(specifier);
+        }
+      },
+    });
+    return {moduleSpecifiers: [...moduleSpecifiers], moduleRequests: [...moduleRequests.values()],
+      assetSpecifiers: [...assetSpecifiers], runtimeImports};
   }
 
   // Fallback: parse as classic script (sourceType: 'script') via Acorn AST

@@ -2061,21 +2061,13 @@ function isImportMetaUrl(node) {
   }
 }
 
-/**
- * Analyzes ES module source code using Acorn.
- *
- * @param {string} code - JavaScript module source
- * @param {string} moduleUrl - Canonical URL of the module
- * @param {Object} [offsets] - Line/column offsets for inline scripts
- * @returns {Object} Structured module AST analysis
- */
-export function analyzeModuleAst(code, moduleUrl, offsets = {}, consumerContract = null, resolveImportedString = null) {
-  let ast;
+/** Parse once with the same error coordinates for graph analysis and emission. */
+export function parseModuleSource(code, moduleUrl, offsets = {}, locations = true) {
   try {
-    ast = acorn.parse(code, {
+    return acorn.parse(code, {
       ecmaVersion: "latest",
       sourceType: "module",
-      locations: true,
+      locations,
     });
   } catch (err) {
     const span = err.loc
@@ -2101,6 +2093,42 @@ export function analyzeModuleAst(code, moduleUrl, offsets = {}, consumerContract
       span,
     );
   }
+}
+
+/** Discover files resolved against this module by the unshadowed URL constructor. */
+export function moduleUrlAsset(node, ancestors, classifyImport, offsets = {}) {
+  if (node.callee.type !== "Identifier" || node.callee.name !== "URL" ||
+      node.arguments.length !== 2 || !isImportMetaUrl(node.arguments[1]) ||
+      isIdentifierShadowedAtAncestors("URL", ancestors)) return null;
+  const argument = node.arguments[0];
+  const classified = classifyImport(argument);
+  const candidates = classified.classification === "literal" ? [classified.specifier] : classified.candidates ?? [];
+  const assets = candidates.filter(specifier => {
+    const path = specifier.split(/[?#]/)[0];
+    return !path.endsWith("/") && path !== "." && path !== "..";
+  });
+  if (!assets.length) return null;
+  const span = toSourceSpan(node, offsets);
+  return {
+    classification: classified.classification,
+    specifier: classified.specifier,
+    ...(classified.classification === "finite_set" ? {candidates: assets} : {}),
+    argument_span: toSourceSpan(argument, offsets),
+    source_span: span,
+    sourceSpan: span,
+  };
+}
+
+/**
+ * Analyzes ES module source code using Acorn.
+ *
+ * @param {string} code - JavaScript module source
+ * @param {string} moduleUrl - Canonical URL of the module
+ * @param {Object} [offsets] - Line/column offsets for inline scripts
+ * @returns {Object} Structured module AST analysis
+ */
+export function analyzeModuleAst(code, moduleUrl, offsets = {}, consumerContract = null, resolveImportedString = null) {
+  const ast = parseModuleSource(code, moduleUrl, offsets);
 
   const staticImports = [];
   const staticExports = [];
@@ -2349,41 +2377,8 @@ export function analyzeModuleAst(code, moduleUrl, offsets = {}, consumerContract
     },
 
     NewExpression(node, ancestors) {
-      // 1. Check for URL assets with literal or finite lexical string choices.
-      if (
-        node.callee &&
-        node.callee.type === "Identifier" &&
-        node.callee.name === "URL" &&
-        node.arguments.length === 2 &&
-        !isIdentifierShadowedAtAncestors("URL", ancestors)
-      ) {
-        const firstArg = node.arguments[0];
-        const secondArg = node.arguments[1];
-        const classified = classifyImport(firstArg);
-        const candidates = classified.classification === "literal"
-          ? [classified.specifier] : classified.candidates ?? [];
-
-        if (isImportMetaUrl(secondArg)) {
-          // Directory branches keep their existing runtime route; a finite
-          // choice of filenames never grants permission to copy a directory.
-          const assets = candidates.filter(specifier => {
-            const pathPart = specifier.split(/[?#]/)[0];
-            return !pathPart.endsWith("/") && pathPart !== "." && pathPart !== ".." &&
-              !pathPart.endsWith("/.") && !pathPart.endsWith("/..");
-          });
-          if (assets.length) {
-            const span = toSourceSpan(node, offsets);
-            assetReferences.push({
-              classification: classified.classification,
-              specifier: classified.specifier,
-              ...(classified.classification === "finite_set" ? {candidates: assets} : {}),
-              argument_span: toSourceSpan(firstArg, offsets),
-              source_span: span,
-              sourceSpan: span,
-            });
-          }
-        }
-      }
+      const asset = moduleUrlAsset(node, ancestors, classifyImport, offsets);
+      if (asset) assetReferences.push(asset);
 
       // 2. Check for Renderer construction: new THREE.WebGLRenderer, new WebGPURenderer, etc.
       let constructorName = rendererResources.constructorName(node.callee);

@@ -11,7 +11,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import * as walk from "acorn-walk";
 import { rollup } from "rollup";
 
-import { analyzeModuleAst, createDynamicImportClassifier, classifyImportType } from "./ast_analyzer.mjs";
+import { analyzeModuleAst, createDynamicImportClassifier, classifyImportType, moduleUrlAsset, parseModuleSource } from "./ast_analyzer.mjs";
+import { verifiedInspectorExtensionImports } from "./inspector_extension_imports.mjs";
 import { parseHtmlEntries } from "./html_parser.mjs";
 import { normalizeDocumentRoot, resolveDocumentUrl, documentRelativePath, isRootRelativeDocumentUrl } from "./document_urls.mjs";
 import { numericKernelRollupPlugin } from "./numeric_rollup.mjs";
@@ -546,8 +547,15 @@ export function f3dRollupPlugin(options = {}) {
       const edits = [];
 
       // 1. Asset reference replacements: new URL(..., import.meta.url)
-      const analysis = analyzeModuleAst(code, id, {}, null, importedStrings(referrerUrl));
-      const assetRefs = analysis && analysis.assetReferences ? analysis.assetReferences : [];
+      // Emission needs module requests and asset offsets. Renderer ownership is
+      // decided separately on the original graph, before Rollup instruments it.
+      const ast = parseModuleSource(code, id, {}, false);
+      const classifyImport = createDynamicImportClassifier(ast, importedStrings(referrerUrl));
+      const assetRefs = [];
+      walk.ancestor(ast, {NewExpression(node, ancestors) {
+        const asset = moduleUrlAsset(node, ancestors, classifyImport);
+        if (asset) assetRefs.push(asset);
+      }});
       const workerUrls = new Set(target === 'node' && code.includes('worker_threads')
         ? findNodeWorkerUrlOperands(code).map(node => node.start)
         : documentRoot && code.includes("Worker")
@@ -603,14 +611,7 @@ export function f3dRollupPlugin(options = {}) {
       // 2. Finite dynamic import replacements: import(flag ? './a.js' : './b.js')
       // Emits candidate branches as separate chunks (with preserveSignature: 'strict')
       // and wraps the dynamic argument with a safe own-key runtime specifier mapping.
-      let ast;
-      try {
-        ast = this.parse(code);
-      } catch {
-        ast = null;
-      }
-
-      if (ast) {
+      {
         // Rollup merges static requests by specifier before resolveId sees
         // their attributes. Isolate conflicting CSS requests first, including
         // wrong-MIME URLs, so their native type errors cannot become successes.
@@ -648,9 +649,7 @@ export function f3dRollupPlugin(options = {}) {
               {type: "insert", pos: request.argument.end, priority: 3, text: "))"});
           }
         }
-        const classifyImport = createDynamicImportClassifier(ast, importedStrings(referrerUrl));
-        const inspectorImports = new Map(analysis.dynamicImports.filter(request => request.runtime_fallback === true)
-          .map(request => [request.source_span.start.offset, request]));
+        const inspectorImports = verifiedInspectorExtensionImports(code, ast);
         if (options.prepareStandaloneLoaders && options.documentUrl && id.startsWith("file:")) {
           const loaderEdits = loaderHooks.length ? relocateLoaderHooks(code, ast, loaderHooks)
             : threeLoaderResourceEdits(code, ast, id, options.packageRootUrl);
