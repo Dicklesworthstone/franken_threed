@@ -391,3 +391,54 @@ test("shutdown drains both current and older devices even when retirement fences
   assert.equal(f.events.filter(([name]) => name === "device-destroy").length, 1);
   assert.equal(next.events.filter(([name]) => name === "device-destroy").length, 1);
 });
+
+for (const ending of ["replacement", "destruction", "loss"]) {
+  test(ending + " interrupts a stalled packet and readback without waiting for the old device", async () => {
+    const f = deviceFixture(), host = new WebGpuBridgeHost(), lost = deferred();
+    f.device.lost = lost.promise;
+    host.installDeviceForTest({}, f.device);
+    await host.executePacket(packet([buffer(1, 16, 9)]));
+    const old = host.buffers.get(1), scope = deferred(), mapping = deferred();
+    f.validations.push(scope.promise); f.mappings.push(mapping.promise);
+    const reading = assert.rejects(host.readbackBuffer(1, 16), /device changed before mapping completed/);
+    const recording = assert.rejects(host.executePacket(packet([texture(2)])), /device changed before scoped work completed/);
+    assert.equal(f.events.at(-1)[0], "submit", "the packet already reached the old queue");
+    const next = deviceFixture();
+    if (ending === "replacement") host.installDeviceForTest({}, next.device);
+    if (ending === "destruction") host.destroyDevice();
+    if (ending === "loss") lost.resolve({message: "driver reset"});
+    await Promise.all([recording, reading]);
+    assert.equal(old.mapState, "unmapped");
+    assert.equal(host.buffers.size, 0); assert.equal(host.textures.size, 0);
+    if (ending !== "replacement") host.installDeviceForTest({}, next.device);
+    await host.executePacket(packet([buffer(1), texture(2)]));
+    const fresh = host.textures.get(2);
+    scope.resolve({message: "late validation failure"}); mapping.reject(Error("mapping cancelled"));
+    await complete(f);
+    assert.equal(host.textures.get(2), fresh); assert.equal(fresh.destroys, 0);
+    assert.ok(host.buffers.has(1));
+    host.destroyDevice();
+  });
+}
+
+test("packet validation fails as soon as a scope returns an error even if its sibling stalls", async () => {
+  const f = fixture(), slow = deferred();
+  f.device.popErrorScope = () => f.scopes.pop() === "validation" ?
+    Promise.resolve({message: "invalid texture"}) : slow.promise;
+  await assert.rejects(f.host.executePacket(packet([texture(7)])), /invalid texture/);
+  assert.equal(f.host.textures.has(7), false);
+  assert.deepEqual(f.scopes, []);
+  slow.reject(Error("late rejection"));
+  await complete(f); assert.equal(f.allocations[0].destroys, 1);
+});
+
+test("a decode failure unwinds the scope stack and rejects while native validation stalls", async () => {
+  const f = fixture(), slow = deferred();
+  f.validations.push(slow.promise);
+  await assert.rejects(f.host.executePacket(packet([texture(2), [0xffff, []]])), /Unknown opcode/);
+  assert.equal(f.host.textures.has(2), false); assert.deepEqual(f.scopes, []);
+  await f.host.executePacket(packet([texture(2)]));
+  const fresh = f.host.textures.get(2);
+  slow.reject(Error("late rejection"));
+  await complete(f); assert.equal(f.host.textures.get(2), fresh);
+});

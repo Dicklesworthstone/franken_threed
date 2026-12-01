@@ -146,6 +146,7 @@ export class WebGpuBridgeHost {
     this.capabilityRecord = null;
     this.deviceGeneration = 0;
     this.deviceRequest = 0;
+    this.deviceWaiters = new Set();
     this.buffers = new Map();
     this.textures = new Map();
     this.pipelines = new Map();
@@ -164,6 +165,24 @@ export class WebGpuBridgeHost {
     this.lastRenderTargetId = null;
     this.wrongImplSkipBundleStateReset = options.wrongImplSkipBundleStateReset === true;
     this.wrongImplSkipReadbackDeviceCheck = options.wrongImplSkipReadbackDeviceCheck === true;
+  }
+
+  // Release the caller as soon as its generation ends, even if a native map
+  // or scope never settles. Only outstanding operations subscribe to turnover.
+  waitForDevice(work, device, generation, message) {
+    let cancel;
+    const result = new Promise((resolve, reject) => {
+      cancel = () => reject(new Error(message));
+      Promise.resolve(work).then(resolve, reject);
+      if (device !== this.device || generation !== this.deviceGeneration) cancel();
+      else this.deviceWaiters.add(cancel);
+    });
+    return result.finally(() => this.deviceWaiters.delete(cancel));
+  }
+
+  cancelDeviceWaits() {
+    for (const cancel of this.deviceWaiters) cancel();
+    this.deviceWaiters.clear();
   }
 
   clearDeviceResources() {
@@ -261,6 +280,7 @@ export class WebGpuBridgeHost {
   destroyDevice() {
     // Also cancel a pending request that has not published a device yet.
     this.deviceRequest++;
+    this.cancelDeviceWaits();
     const records = [...this.retiringResources.values()];
     const devices = new Set(records.map((record) => record.device).filter(Boolean));
     if (this.device) devices.add(this.device);
@@ -446,6 +466,7 @@ export class WebGpuBridgeHost {
     // and active mappings still own the old allocations until completion.
     for (const buffer of this.buffers.values()) this.retireResource(buffer);
     for (const texture of this.textures.values()) this.retireResource(texture);
+    this.cancelDeviceWaits();
     this.clearDeviceResources();
     this.adapter = adapter;
     this.device = device;
@@ -456,6 +477,7 @@ export class WebGpuBridgeHost {
       this.finishDeviceRetirements(device, generation);
       // A late loss notification from a retired device must not clear its successor.
       if (this.device !== device || this.deviceGeneration !== generation) return;
+      this.cancelDeviceWaits();
       this.clearDeviceResources();
       this.device = null;
       this.adapter = null;
@@ -493,48 +515,46 @@ export class WebGpuBridgeHost {
       throw new Error("Cannot execute error scopes: device not initialized");
     }
 
-    // Push all requested scopes synchronously
-    for (const kind of kinds) {
-      device.pushErrorScope(kind);
-    }
-
-    let syncResult;
-    let syncError = null;
+    let pushed = 0, syncResult, failure, failed = false;
+    const checks = [];
     try {
+      for (const kind of kinds) {
+        device.pushErrorScope(kind);
+        pushed++;
+      }
       syncResult = syncAction();
       if (syncResult && typeof syncResult.then === "function") {
+        void Promise.resolve(syncResult).catch(() => {});
         throw new Error(
           "Error-scope violation: syncAction returned a Promise. Awaits inside error-scope body are strictly forbidden",
         );
       }
-    } catch (err) {
-      syncError = err;
+    } catch (error) {
+      failed = true;
+      failure = error;
     } finally {
-      // Pop all scopes synchronously in reverse order
-      const popPromises = [];
-      for (let i = kinds.length - 1; i >= 0; i--) {
-        popPromises.push(device.popErrorScope());
-      }
-      this.errorScopeActive = false;
-
-      // If syncAction threw, await settled pops and re-throw
-      if (syncError) {
-        await Promise.allSettled(popPromises);
-        throw syncError;
-      }
-
-      // Await error scope results after synchronous execution
-      const errors = await Promise.all(popPromises);
-      for (const err of errors) {
-        if (err) {
-          throw new Error(`WebGPU error scope reported error: ${err.message || err}`);
+      while (pushed-- > 0) {
+        try {
+          const check = Promise.resolve(device.popErrorScope()).then(error => {
+            if (error) throw new Error(`WebGPU error scope reported error: ${error.message || error}`);
+          });
+          checks.push(check);
+        } catch (error) {
+          if (!failed) { failed = true; failure = error; }
         }
       }
-      if (this.device !== device || this.deviceGeneration !== deviceGeneration) {
-        throw new Error("WebGPU device changed before scoped work completed");
-      }
+      this.errorScopeActive = false;
     }
-
+    // A known decode or native validation failure is already conclusive.
+    // Consume all scope results without waiting on a stalled sibling to fail.
+    const validation = Promise.all(checks);
+    if (failed) {
+      void validation.catch(() => {});
+      throw failure;
+    }
+    const stale = "WebGPU device changed before scoped work completed";
+    await this.waitForDevice(validation, device, deviceGeneration, stale);
+    if (this.device !== device || this.deviceGeneration !== deviceGeneration) throw new Error(stale);
     return syncResult;
   }
 
@@ -3214,10 +3234,13 @@ export class WebGpuBridgeHost {
       // buffer was discarded. Never stamp those bytes with the failed writer's epoch.
       // Observe failures concurrently so a stalled map cannot hide a rejected
       // producer; the finally block also cancels a still-pending mapping.
-      await Promise.all([
+      const mapped = Promise.all([
         buffer.mapAsync(GPUMapMode.READ, 0, byteLength),
         allocation?.promise, content?.promise, preparation?.promise,
       ]);
+      if (this.wrongImplSkipReadbackDeviceCheck) await mapped;
+      else await this.waitForDevice(mapped, device, deviceGeneration,
+        "readbackBuffer: device changed before mapping completed");
       if (
         !this.wrongImplSkipReadbackDeviceCheck &&
         (this.device !== device || this.deviceGeneration !== deviceGeneration)
