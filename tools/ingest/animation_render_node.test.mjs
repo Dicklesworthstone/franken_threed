@@ -81,6 +81,69 @@ test(`mixed builtin/native/ESSL draws preserve source order and current group by
   assert.equal(gpu.disposed,false);assert.equal(ordinary.disposed,false);gpu.dispose();ordinary.dispose();
 });
 
+for(const kind of ['native','ESSL'])
+test(`4,000 ${kind} draws omit 1,024,000 unused core uniform bytes on first and cached frames`,async t=>{
+  const count=4000,label='core-upload-window';
+  const {d,r,ordinary,gpu,node}=await setup({maxDraws:count,instancing:true,renderBundles:true,label});
+  t.after(async()=>{await r.whenIdle();r.dispose();gpu.dispose();ordinary.dispose();});
+  const core=d.buffers.find(buffer=>buffer.label===label);
+  assert.equal(core.size,count*256);
+  const mesh=kind==='native'?node:await r.addMesh(gpu,{program:{vertex:'// ESSL vertex',fragment:'// ESSL fragment',
+    reflection:{textures:[],outputs:[{location:0}],uniformBufferSize:16}},raster:raster()});
+  for(const value of [1,7]) {
+    const start=d.writes.length;
+    r.render(frame(Array.from({length:count},(_,i)=>kind==='native'?draw(mesh,value+i):
+      {mesh,programUniforms:bytes(4,value+i)})));
+    const writes=d.writes.slice(start),snapshots=d.snapshots.at(-1);
+    assert.equal(writes.filter(write=>write.buffer===core).length,0);
+    assert.ok(writes.length>0,'live program uniforms must still reach the queue');
+    assert.equal(snapshots.length,count);
+    assert.ok(snapshots.every(snapshot=>snapshot.pipeline.vertex.entryPoint===(kind==='native'?'main':'f3d_vertex')));
+    for(const i of [0,count-1]) {
+      assert.deepEqual([...words(snapshots[i],0)],Array(4).fill(value+i));
+      if(kind==='native')assert.deepEqual([...words(snapshots[i],1)],Array(8).fill(value+i+10));
+    }
+  }
+  assert.equal(r.drawCount,count);assert.equal(r.drawCallCount,count);
+  assert.equal(r.bundleDiagnostics.builds,1);assert.equal(r.bundleDiagnostics.reuses,1);
+});
+
+for(const instancing of [false,true]) for(const renderBundles of [false,true])
+test(`mixed core upload windows preserve logical offsets and padded packet ends (${instancing}/${renderBundles})`,async t=>{
+  const label='mixed-core-upload-window',stride=512,packetBytes=288;
+  const {d,r,ordinary,gpu,builtin,node}=await setup({instancing,renderBundles,label,clipping:true,maxClippingPlanes:1});
+  t.after(async()=>{await r.whenIdle();r.dispose();gpu.dispose();ordinary.dispose();});
+  const core=d.buffers.find(buffer=>buffer.label===label);
+  assert.equal(core.size,8*stride);
+  for(const value of [0.25,0.75]) {
+    const start=d.writes.length,rgba=[value,1-value,0,1],plane=[1,0,0,value];
+    r.render(frame([draw(node,1),{mesh:builtin,baseColor:rgba,clippingPlanes:[plane]},draw(node,2),
+      {mesh:builtin,baseColor:rgba,clippingPlanes:[plane]},draw(node,3)]));
+    const writes=d.writes.slice(start).filter(write=>write.buffer===core),snapshots=d.snapshots.at(-1);
+    assert.equal(writes.length,1);assert.equal(writes[0].offset,stride);
+    assert.equal(writes[0].input.byteLength,2*stride+packetBytes);
+    assert.deepEqual(snapshots.map(snapshot=>snapshot.pipeline.vertex.entryPoint),['main','vertex_main','main','vertex_main','main']);
+    for(const i of [1,3]) {
+      const binding=snapshots[i].groups.get(0);
+      assert.equal(binding.group.entries[0].resource.buffer,core);
+      assert.deepEqual(binding.offsets,instancing?[]:[i*stride]);
+      assert.equal(snapshots[i].args[4],instancing?i:0);
+      const packet=new Float32Array(snapshots[i].contents.get(core).buffer,i*stride,packetBytes/4);
+      assert.deepEqual([...packet.slice(16,20)],rgba);
+      assert.deepEqual([...packet.slice(-4)],plane);
+    }
+  }
+  if(renderBundles){assert.equal(r.bundleDiagnostics.builds,1);assert.equal(r.bundleDiagnostics.reuses,1);}
+  let start=d.writes.length;
+  r.render(frame([draw(node,4)]));r.render(frame([]));
+  assert.equal(d.writes.slice(start).filter(write=>write.buffer===core).length,0);
+  start=d.writes.length;
+  r.render(frame([{mesh:builtin,baseColor:[0,0,1,1]}]));
+  const writes=d.writes.slice(start).filter(write=>write.buffer===core);
+  assert.equal(writes.length,1);assert.equal(writes[0].offset,0);assert.equal(writes[0].input.byteLength,packetBytes);
+  assert.deepEqual([...new Float32Array(writes[0].input.buffer).slice(16,20)],[0,0,1,1]);
+});
+
 test('a rejected final mixed draw writes nothing and retry restarts all native group offsets',async()=>{
   const {d,r,ordinary,gpu,builtin,node}=await setup({renderBundles:true,instancing:true});
   const writes=d.writes.length;

@@ -2778,6 +2778,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
       }
       programs.begin();
       nodePrograms?.begin();
+      let firstCoreDraw = -1, lastCoreDraw = -1;
       for (let i = 0; i < draws.length; i++) {
         const input = owned.has(draws[i]) ? { mesh: draws[i] } : draws[i];
         const programRecord = owned.get(input?.mesh);
@@ -2844,6 +2845,8 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
           fail("ANIMATION_RENDER_VALUE", "World matrix must be affine");
         const rgba = color(input.baseColor ?? record.rgba),
           offset = (i * stride) / 4;
+        if (firstCoreDraw === -1) firstCoreDraw = i;
+        lastCoreDraw = i;
         for (let column = 0; column < 4; column++)
           for (let row = 0; row < 4; row++) {
             const value =
@@ -3117,13 +3120,16 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
         else pass.end();
         queryPlan?.resolve(encoder);
         const command = encoder.finish();
-        if (draws.length)
+        // Node/ESSL programs upload their own arenas. Keep the core packets at
+        // their logical draw offsets for bindings/bundles, but omit unused ends
+        // (or the entire core upload for a frame containing only program draws).
+        if (firstCoreDraw !== -1)
           device.queue.writeBuffer(
             uniformBuffer,
-            0,
+            firstCoreDraw * stride,
             staged,
-            0,
-            ((draws.length - 1) * stride) / 4 + packetBytes / 4,
+            (firstCoreDraw * stride) / 4,
+            ((lastCoreDraw - firstCoreDraw) * stride + packetBytes) / 4,
           );
         // Reset disabled frames too: a prior fogged submission must not leak
         // into a later unfogged span. Queue writes precede their consuming submit.
