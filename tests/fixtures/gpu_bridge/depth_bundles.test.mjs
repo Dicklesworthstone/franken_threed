@@ -394,8 +394,9 @@ test("old-device validation cannot invalidate replacement-device residency", asy
   f.host.installDeviceForTest({}, replacement.host.device);
   await f.host.executePacket(packet([createPipeline(), createCompute()], SHADER));
   const current = f.host.pipelines.get(100), compute = f.host.computePipelines.get(101);
+  assert.match(await old, /device changed before scoped work completed/);
   validation.resolve({ message: "retired device failed" });
-  assert.match(await old, /retired device failed/);
+  await new Promise(resolve => setImmediate(resolve));
   assert.equal(f.host.pipelines.get(100), current);
   assert.equal(f.host.computePipelines.get(101), compute);
 });
