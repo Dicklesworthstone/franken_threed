@@ -54,10 +54,12 @@ import { createImportedStringResolver } from "./module_string_constants.mjs";
 import { moduleWorkerRollupPlugin, workerGlobalBindings } from "./module_workers.mjs";
 import { analyzeDocumentFetch, collectDocumentFetchAssets } from "./document_fetch_assets.mjs";
 import { cssResources } from "./css_resources.mjs";
+import { collectThreeLoaderAssets, createThreeLoaderDiscovery } from "./three_loader_assets.mjs";
+import { prepareUsdAssetUris } from "./pack_usd.mjs";
 export { CSS_RESOURCE_REGEX } from "./css_resources.mjs";
 import { gltfAssetUris } from "./pack_gltf.mjs";
 import { evaluateGraphRoutes, isInternalLibraryModule } from "./route_bridge.mjs";
-import { pinnedRendererBuilds } from "./pinned_renderer_builds.mjs";
+import { createCoreLoaderBuildCheck, pinnedRendererBuilds } from "./pinned_renderer_builds.mjs";
 import { resolveClosedRendererGroups } from "./renderer_resource_groups.mjs";
 import { decideRendererRoute } from "../compat/route_decider.mjs";
 import { transformThreeGpuComputation } from "./gpu_computation_contracts.mjs";
@@ -931,6 +933,7 @@ export async function buildApplication(entryPath, outDir, options = {}) {
   }
 
   const targetFiles = new Map(); // relativePath -> string | Buffer
+  const loaderDiscovery = createThreeLoaderDiscovery();
   if (!isHtml) {
     // .js chunks must keep their ESM semantics even when deployed beneath a
     // CommonJS package. Reserve the scope file before merging emitted resources
@@ -947,7 +950,7 @@ export async function buildApplication(entryPath, outDir, options = {}) {
     documentRoot, _moduleSources: moduleSources, packageRootUrl: options.packageRootUrl,
   });
   let nativeMapRouting = false;
-  const classicWorkerSources = new Map(), classicScriptRewrites = new Map();
+  const classicWorkerSources = new Map(), classicScriptRewrites = new Map(), classicScriptFiles = new Set();
   const documentWorkerGlobals = new Set();
   const workerNumericUnits = new Map();
 
@@ -994,7 +997,9 @@ export async function buildApplication(entryPath, outDir, options = {}) {
       if (attrs.src !== undefined) {
         const url = new URL(resolveDocumentUrl(attrs.src, parsed.baseUrl, documentRoot));
         if (url.protocol !== "file:" || !isDocumentResourceUrl(attrs.src, documentRoot)) {
-          // An uninspected external script can replace the document globals.
+          // An uninspected external script can replace document globals or
+          // access the same loader/manager instances as retained app modules.
+          loaderDiscovery.exposeManagers();
           for (const host of ["Worker", "SharedWorker", "AudioContext", "OfflineAudioContext"]) documentWorkerGlobals.add(host);
           continue;
         }
@@ -1006,7 +1011,10 @@ export async function buildApplication(entryPath, outDir, options = {}) {
         source = moduleSources.read(url.href, {sourceType}).code;
       }
       for (const name of workerGlobalBindings(source, {sourceType})) documentWorkerGlobals.add(name);
-      if (sourceType === "script") scripts.push({tag, attrs, source, file, original});
+      if (sourceType === "script") {
+        if (file) classicScriptFiles.add(file);
+        scripts.push({tag, attrs, source, file, original});
+      }
     }
     const plugin = moduleWorkerRollupPlugin({_moduleSources: moduleSources, sourceType: "script",
       specializeNumeric: options.specializeNumeric, _workerNumericUnits: workerNumericUnits,
@@ -1063,6 +1071,24 @@ export async function buildApplication(entryPath, outDir, options = {}) {
         _moduleSources: moduleSources, packageRootUrl: options.packageRootUrl,
       }),
     });
+    const resolveLoaderModule = (specifier, from) => resolveModuleSpecifier(specifier, from, importMap, {
+      target, mapBaseUrl: parsedHtml.baseUrl, documentRoot, _moduleSources: moduleSources,
+      packageRootUrl: options.packageRootUrl,
+    });
+    const ownsInstalledLoaders = createCoreLoaderBuildCheck(
+      id => moduleSources.read(id).contentHash,
+      id => resolveLoaderModule("./three.core.js", id),
+    );
+    const discoverLoaderResources = (source, sourceType, moduleUrl, referrerUrl = moduleUrl) => {
+      let ast;
+      try { ast = acorn.parse(source, {ecmaVersion: "latest", sourceType}); }
+      catch { return; } // A retained script that cannot parse never evaluates its loaders.
+      loaderDiscovery.add(ast, {source, sourceType, moduleUrl, ownsInstalledLoaders,
+        packageRootUrl: options.packageRootUrl,
+        resolveImportedString: sourceType === "module" ? importedStrings(referrerUrl) : null,
+        resolveModule: specifier => resolveLoaderModule(specifier, referrerUrl),
+      });
+    };
     const copyFetchResources = (source, sourceType, moduleUrl = parsedHtml.baseUrl) => {
       if (!source.includes("fetch")) return;
       const {sites} = analyzeDocumentFetch(source, {sourceType,
@@ -1096,14 +1122,14 @@ export async function buildApplication(entryPath, outDir, options = {}) {
       for (const relUrl of specifiers) {
         // Host URLs and references to the module itself keep their native URL.
         if (isDocumentResourceUrl(relUrl.split(/[?#]/, 1)[0], documentRoot))
-          assetQueue.push({relUrl, referrerDir, referrerPath, runtimeModule});
+          assetQueue.push({relUrl, referrerDir, referrerPath, runtimeModule, executes: false});
       }
     };
-    let runtimeTargetsQueued = false;
-    const retainRuntimeTargets = () => {
-      if (runtimeTargetsQueued || !nativeMapRouting) return;
-      runtimeTargetsQueued = true;
-      hasRuntimeImports = true;
+    const runtimeTargetsQueued = new Set();
+    const retainRuntimeTargets = (executes = true) => {
+      if (runtimeTargetsQueued.has(executes) || !nativeMapRouting) return;
+      runtimeTargetsQueued.add(executes);
+      hasRuntimeImports ||= executes;
       // Exact import-map addresses are finite even when the selected name is
       // supplied by a user or live data. Prefix mappings remain open routes.
       for (const entries of [importMap.imports, ...Object.values(importMap.scopes ?? {})]) {
@@ -1122,20 +1148,22 @@ export async function buildApplication(entryPath, outDir, options = {}) {
             continue;
           }
           if (url.startsWith("file:")) assetQueue.push({specifier: key, resolvedUrl: url,
-            referrerUrl: parsedHtml.baseUrl, isModuleSpecifier: true, runtimeModule: true});
+            referrerUrl: parsedHtml.baseUrl, isModuleSpecifier: true, runtimeModule: true, executes});
         }
       }
     };
     for (const url of runtimeModuleUrls) assetQueue.push({specifier: url, resolvedUrl: url,
-      referrerUrl: parsedHtml.baseUrl, isModuleSpecifier: true, runtimeModule: true});
+      referrerUrl: parsedHtml.baseUrl, isModuleSpecifier: true, runtimeModule: true, executes: true});
     for (const [id, source] of retainedHtmlModules) {
       const script = parsedHtml.moduleScripts.find(script => script.id === id);
       if (script?.inlineContent === null) continue;
-      const {moduleRequests, assetSpecifiers} = extractJsModuleDependencies(source, id, importedStrings(parsedHtml.baseUrl));
+      const {moduleRequests, assetSpecifiers, runtimeImports} = extractJsModuleDependencies(source, id, importedStrings(parsedHtml.baseUrl));
+      if (runtimeImports) loaderDiscovery.exposeManagers();
       for (const {specifier, moduleType} of moduleRequests) assetQueue.push({specifier, moduleType,
-        referrerUrl: parsedHtml.baseUrl, isModuleSpecifier: true, runtimeModule: true});
+        referrerUrl: parsedHtml.baseUrl, isModuleSpecifier: true, runtimeModule: true, executes: true});
       enqueueModuleAssets(assetSpecifiers, effectiveBaseDir, resolvedEntryAbs, true);
       copyFetchResources(source, "module");
+      discoverLoaderResources(source, "module", id, parsedHtml.baseUrl);
     }
     if (runtimeModuleUrls.size || retainedHtmlModules.size) retainRuntimeTargets();
     for (const relUrl of relativeAssetUrls) {
@@ -1157,12 +1185,13 @@ export async function buildApplication(entryPath, outDir, options = {}) {
       const scriptBody = tag.body;
       if (!scriptBody || !scriptBody.trim()) continue;
       copyFetchResources(scriptBody, "script");
+      discoverLoaderResources(scriptBody, "script", `${entryBaseUrl}#classic-${tag.start}`, parsedHtml.baseUrl);
 
       const { moduleRequests, assetSpecifiers, runtimeImports } = extractJsModuleDependencies(
         scriptBody,
         parsedHtml.baseUrl,
       );
-      if (runtimeImports) retainRuntimeTargets();
+      if (runtimeImports) { loaderDiscovery.exposeManagers(); retainRuntimeTargets(); }
       for (const {specifier, moduleType} of moduleRequests) {
         assetQueue.push({
           specifier,
@@ -1171,6 +1200,7 @@ export async function buildApplication(entryPath, outDir, options = {}) {
           referrerDir: effectiveBaseDir,
           referrerPath: resolvedEntryAbs,
           isModuleSpecifier: true,
+          executes: true,
         });
       }
       enqueueModuleAssets(assetSpecifiers, effectiveBaseDir, resolvedEntryAbs);
@@ -1218,7 +1248,9 @@ export async function buildApplication(entryPath, outDir, options = {}) {
         }
 
         if (!resolvedUrl.startsWith("file://")) {
-          // Non-file URL (e.g. http://, https:, data:); resolved at runtime by browser
+          // Its code can share the document's managers, but is not in the
+          // inspected local graph. Keep loader URLs on their authored route.
+          if (item.executes !== false) loaderDiscovery.exposeManagers();
           continue;
         }
 
@@ -1306,9 +1338,10 @@ export async function buildApplication(entryPath, outDir, options = {}) {
         runtimeFiles.add(srcAssetAbs);
       }
 
+      const executes = item.executes ?? classicScriptFiles.has(srcAssetAbs);
       const javascript = !item.modelResource && !["json", "css"].includes(item.moduleType) &&
         ![".json", ".css"].includes(path.extname(srcAssetAbs).toLowerCase()) &&
-        (item.isModuleSpecifier || /\.(?:mjs|cjs|js)$/.test(srcAssetAbs));
+        (item.isModuleSpecifier || classicScriptFiles.has(srcAssetAbs) || /\.(?:mjs|cjs|js)$/.test(srcAssetAbs));
       // Retained scripts must use the same frontend output as bundled imports.
       // URL variants can share a physical output only when their bytes agree.
       if (javascript && item.isModuleSpecifier && !item.runtimeModule) assertUnbundledModule(moduleUrl, moduleSources);
@@ -1372,7 +1405,7 @@ export async function buildApplication(entryPath, outDir, options = {}) {
       if (javascript) {
         const fileUrl = moduleUrl || pathToFileURL(srcAssetAbs).href;
         const sourceType = item.isModuleSpecifier ? "module" : "script";
-        const identity = `${sourceType}:${fileUrl}`;
+        const identity = `${sourceType}:${executes}:${fileUrl}`;
         if (visitedJsUrls.has(identity)) continue;
         visitedJsUrls.add(identity);
         const jsContent = assetData.toString("utf-8");
@@ -1385,8 +1418,9 @@ export async function buildApplication(entryPath, outDir, options = {}) {
           continue; // Preserve a lazy module's native syntax rejection.
         }
         copyFetchResources(jsContent, sourceType, fileUrl);
+        if (executes) discoverLoaderResources(jsContent, sourceType, fileUrl);
         const {moduleRequests, assetSpecifiers, runtimeImports} = dependencies;
-        if (runtimeImports) retainRuntimeTargets();
+        if (runtimeImports) { if (executes) loaderDiscovery.exposeManagers(); retainRuntimeTargets(executes); }
         const jsDir = path.dirname(srcAssetAbs);
 
         for (const {specifier, moduleType} of moduleRequests) {
@@ -1398,6 +1432,7 @@ export async function buildApplication(entryPath, outDir, options = {}) {
             referrerPath: srcAssetAbs,
             isModuleSpecifier: true,
             runtimeModule: item.runtimeModule,
+            executes,
           });
         }
 
@@ -1475,6 +1510,7 @@ export async function buildApplication(entryPath, outDir, options = {}) {
   const bundleResult = await bundleWithRollup(resolvedEntryAbs, {
     target,
     _moduleSources: moduleSources,
+    _loaderDiscovery: loaderDiscovery,
     packageRootUrl: options.packageRootUrl,
     documentRoot,
     workerHostBindings: documentWorkerGlobals,
@@ -1502,6 +1538,28 @@ export async function buildApplication(entryPath, outDir, options = {}) {
     }
   }
   collectHtmlAssets(preloadChunkMap, emittedChunkNames);
+
+  if (isHtml) {
+    // Classic-only documents have no Rollup entry or generateBundle hook.
+    // Finalize the same admission decision after the full retained walk.
+    const documentUrl = pathToFileURL(resolvedEntryAbs).href;
+    const {baseUrl} = parseHtmlEntries(fs.readFileSync(resolvedEntryAbs, "utf8"), documentUrl, {documentRoot});
+    for (const {requests, id} of loaderDiscovery.entries({unemitted: true})) {
+      const usdAssetUris = await prepareUsdAssetUris(requests, {packageRootUrl: options.packageRootUrl,
+        strict: options.prepareStandaloneLoaders === true});
+      for (const [name, asset] of collectThreeLoaderAssets(requests, {
+        usdAssetUris, documentUrl, documentBaseUrl: baseUrl, documentRoot,
+        fail(code, message) { const error = new Error(`${code}: ${message} (loader in ${JSON.stringify(id)})`); error.code = code; throw error; },
+      })) {
+        if (emittedChunkNames.has(name))
+          throw new Error(`Document loader resource ${JSON.stringify(name)} collides with an emitted chunk or HTML entry`);
+        const previous = targetFiles.get(name);
+        if (previous !== undefined && !Buffer.from(previous).equals(asset.source))
+          throw new Error(`Document loader bytes disagree with retained resource ${JSON.stringify(name)}`);
+        targetFiles.set(name, asset.source);
+      }
+    }
+  }
 
   for (const [fileName, code] of Object.entries(bundleResult.files)) {
     const existing = targetFiles.get(fileName);

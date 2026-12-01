@@ -28,7 +28,7 @@ import { analyzeDocumentFetch, collectDocumentFetchAssets } from "./document_fet
 import { gltfAssetUris } from "./pack_gltf.mjs";
 import { cssResources } from "./css_resources.mjs";
 import { createCoreLoaderBuildCheck } from "./pinned_renderer_builds.mjs";
-import { collectThreeLoaderAssets, findThreeLoaderRequests } from "./three_loader_assets.mjs";
+import { collectThreeLoaderAssets, createThreeLoaderDiscovery } from "./three_loader_assets.mjs";
 import { prepareUsdAssetUris } from "./pack_usd.mjs";
 import {
   LOADER_RESOURCES_IMPORT, LOADER_RESOURCES_FILE,
@@ -175,10 +175,8 @@ export function f3dRollupPlugin(options = {}) {
   const documentAssets = new Map();
   const rootedModuleAssets = new Map();
   const documentResourceURLs = new Map();
-  const documentRequests = [];
+  const loaderDiscovery = options._loaderDiscovery ?? createThreeLoaderDiscovery();
   const documentFetchSites = [];
-  let defaultManagerExposed = false;
-  let managerConstructorExposed = false;
   let loaderResourceCalls = false;
 
   function discoverDocumentResources(context, code, id, referrerUrl, ast = null) {
@@ -190,20 +188,17 @@ export function f3dRollupPlugin(options = {}) {
       documentFetchSites.push(...analyzeDocumentFetch(ast, {resolveImportedString: importedStrings(referrerUrl)}).sites);
     // The compiler-owned facade forwards the pinned namespace to its known
     // renderer factory; it contains no application loader calls or escapes.
-    if (!id.startsWith(ROUTED_RENDERER_PREFIX) && (code.includes("load") || code.includes("LoadingManager") ||
+    if (!id.startsWith(ROUTED_RENDERER_PREFIX) && (code.includes("load") || code.includes("LoadingManager") || code.includes("import") ||
         ast.body.some(node => node.type === "ImportDeclaration" &&
           node.specifiers.some(specifier => specifier.type === "ImportNamespaceSpecifier") ||
           ["ExportNamedDeclaration", "ExportAllDeclaration"].includes(node.type) && node.source))) {
-      const requests = findThreeLoaderRequests(ast, {
+      loaderDiscovery.add(ast, {
         ownsInstalledLoaders, moduleUrl: id, source: code, resolveImportedString: importedStrings(referrerUrl),
         resolveModule: (specifier) => resolveModuleSpecifier(specifier, referrerUrl, importMap, {
           target, mapBaseUrl, documentRoot, packageRootUrl: options.packageRootUrl, _moduleSources: moduleSources,
         }),
         packageRootUrl: options.packageRootUrl,
-        onDefaultManagerExposure: () => { defaultManagerExposed = true; },
-        onManagerConstructorExposure: () => { managerConstructorExposed = true; },
       });
-      if (requests.length) documentRequests.push({ requests, id });
     }
   }
 
@@ -356,12 +351,11 @@ export function f3dRollupPlugin(options = {}) {
     },
 
     async generateBundle(_outputOptions, bundle) {
-      for (const { requests, id } of defaultManagerExposed ? [] : documentRequests) {
-        const admitted = managerConstructorExposed ? requests.filter(request => !request.localManager) : requests;
-        const usdAssetUris = await prepareUsdAssetUris(admitted, {
+      for (const { requests, id } of loaderDiscovery.entries()) {
+        const usdAssetUris = await prepareUsdAssetUris(requests, {
           packageRootUrl: options.packageRootUrl, strict: options.prepareStandaloneLoaders === true,
         });
-        for (const [fileName, asset] of collectThreeLoaderAssets(admitted, {
+        for (const [fileName, asset] of collectThreeLoaderAssets(requests, {
           usdAssetUris,
           documentUrl: options.documentUrl,
           documentBaseUrl: mapBaseUrl,
@@ -374,6 +368,7 @@ export function f3dRollupPlugin(options = {}) {
           fail: (code, message) => this.error({ code, message: `${message} (loader in ${JSON.stringify(id)})` }),
         })) documentAssets.set(fileName, asset);
       }
+      loaderDiscovery.markEmitted();
       const resources = new Map(documentAssets);
       for (const [name, asset] of rootedModuleAssets) {
         if (resources.has(name) && !Buffer.from(resources.get(name).source).equals(asset.source))
@@ -1129,6 +1124,7 @@ export async function bundleWithRollup(entryPath, options = {}) {
           target,
           _moduleSources: moduleSources,
           _resourceSourceSnapshots: resourceSourceSnapshots,
+          _loaderDiscovery: options._loaderDiscovery,
           commonJS: true,
           importMap,
           mapBaseUrl,

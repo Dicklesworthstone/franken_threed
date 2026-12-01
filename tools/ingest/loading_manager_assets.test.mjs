@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import vm from "node:vm";
 import { pathToFileURL } from "node:url";
 import { Worker } from "node:worker_threads";
 import { parse } from "acorn";
@@ -89,7 +90,7 @@ test("changed, escaping and addon-shared managers keep their authored host route
     import {FileLoader} from 'three'; new FileLoader(new LoadingManager()).load('foreign.txt');`), []);
 });
 
-test("constructor and namespace exposure disables only local-manager discovery", () => {
+test("constructor exposure disables only local-manager discovery", () => {
   for (const effect of [
     "Object.defineProperty(LoadingManager.prototype, 'onProgress', {set(value){ globalThis.observe(this); }});",
     "const Manager=LoadingManager; Object.assign(Manager.prototype,globalThis.methods);",
@@ -98,9 +99,6 @@ test("constructor and namespace exposure disables only local-manager discovery",
     "const Manager=LoadingManager; export {Manager};",
     "globalThis.customize(THREE.LoadingManager.prototype);",
     "globalThis.customize(THREE['Loading'+'Manager']);",
-    "globalThis.customize(THREE);",
-    "const Core=THREE;",
-    "export {THREE};",
   ]) {
     let exposed = 0;
     const source = `import * as THREE from 'three'; import {LoadingManager,FileLoader} from 'three';
@@ -110,6 +108,27 @@ test("constructor and namespace exposure disables only local-manager discovery",
     assert.deepEqual(discover(source, { onManagerConstructorExposure: () => { exposed++; } }), ['default.txt'], effect);
     assert.equal(exposed, 1, effect);
   }
+});
+
+test("whole-namespace escapes expose the default manager while private aliases retain identity", () => {
+  for (const effect of [
+    "globalThis.customize(THREE[globalThis.member]);",
+    "globalThis.customize(THREE);",
+    "export {THREE};",
+  ]) {
+    let defaults = 0, constructors = 0;
+    const source = `import * as THREE from 'three'; import {LoadingManager,FileLoader} from 'three';
+      ${effect}
+      const manager=new LoadingManager(); new FileLoader(manager).load('managed.txt');
+      new FileLoader().load('default.txt');`;
+    assert.deepEqual(discover(source, {onDefaultManagerExposure: () => {defaults++;},
+      onManagerConstructorExposure: () => {constructors++;}}), [], effect);
+    assert.equal(defaults, 1, effect);
+    assert.equal(constructors, 1, effect);
+  }
+  assert.deepEqual(discover(`import * as THREE from 'three';const Core=THREE;
+    const manager=new Core.LoadingManager();new Core.FileLoader(manager).load('managed.txt');
+    new Core.FileLoader().load('default.txt');`), ['managed.txt','default.txt']);
 });
 
 test("application re-exports expose constructors while pinned library forwarding does not", () => {
@@ -203,11 +222,43 @@ async function execute(url, { root = null, imports = {} } = {}) {
     });
   } finally { clearTimeout(timer); await worker.terminate(); }
 }
-function packedModule(html) {
-  return {
-    url: /<script type="module" src="([^"]+)"/.exec(html)[1],
-    imports: JSON.parse(/<script type="importmap">([\s\S]*?)<\/script>/.exec(html)[1]).imports,
-  };
+async function packedModule(html) {
+  const imports = {}, blobs = new Map();
+  let entry = null;
+  // Execute the emitted parser bootstrap against a minimal document host.
+  // Node cannot import blob: modules, so translate the resulting Blob bytes to
+  // distinct data: module URLs only at the host boundary, preserving aliases.
+  const context = vm.createContext({Blob, Uint8Array, atob,
+    URL: class extends URL {
+      static createObjectURL(blob) {
+        const key = "blob:https://packed.example/" + blobs.size;
+        blobs.set(key, blob);
+        return key;
+      }
+    },
+    document: {
+      createElement(name) { assert.equal(name, "script"); return {}; },
+      currentScript: {
+        after(node) { assert.equal(node.type, "importmap"); Object.assign(imports, JSON.parse(node.textContent).imports); },
+        remove() {},
+      },
+      write(source) { entry = /<script type="module" src="([^"]+)"/.exec(source)?.[1] ?? entry; },
+    },
+  });
+  for (const [, attrs, body] of html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/g)) {
+    if (/type="importmap"/.test(attrs)) Object.assign(imports, JSON.parse(body).imports);
+    else if (/type="module"/.test(attrs)) entry = /src="([^"]+)"/.exec(attrs)?.[1] ?? entry;
+    else {
+      const src = /src="([^"]+)"/.exec(attrs)?.[1];
+      vm.runInContext(src ? Buffer.from(src.split(",")[1], "base64").toString("utf8") : body, context);
+    }
+  }
+  const urls = new Map();
+  for (const [key, blob] of blobs) urls.set(key,
+    "data:" + blob.type + ";base64," + Buffer.from(await blob.arrayBuffer()).toString("base64") + "#" + encodeURIComponent(key));
+  assert.ok(entry, "packed document installs a module entry");
+  return {url: urls.get(entry) ?? entry,
+    imports: Object.fromEntries(Object.entries(imports).map(([key, url]) => [key, urls.get(url) ?? url]))};
 }
 
 test("managed text, textures and ObjectLoader scenes survive relocation and packing with source lifecycle behavior", async () => {
@@ -269,7 +320,7 @@ test("managed text, textures and ObjectLoader scenes survive relocation and pack
   assert.equal(built.ok, true, built.error); assert.deepEqual(built.result, source.result);
   const output = path.join(f.root, "packed.html");
   packHtml(path.join(relocatedPrepared, "index.html"), output);
-  const packed = packedModule(fs.readFileSync(output, "utf8"));
+  const packed = await packedModule(fs.readFileSync(output, "utf8"));
   fs.renameSync(relocatedPrepared, path.join(f.root, "standalone-unavailable"));
   const offline = await execute(packed.url, { imports: packed.imports });
   assert.equal(offline.ok, true, offline.error); assert.deepEqual(offline.result, source.result);
@@ -306,7 +357,7 @@ test("a manager URL modifier still runs and unrelated local model bytes are not 
   const result = await buildApplication(f.entry, path.join(f.root, "build"), { prepareStandaloneLoaders: true });
   assert.equal(result.emittedFiles.includes("logical.gltf"), false);
   const output = path.join(f.root, "packed.html"); packHtml(path.join(result.outDir, "index.html"), output);
-  const packed = packedModule(fs.readFileSync(output, "utf8"));
+  const packed = await packedModule(fs.readFileSync(output, "utf8"));
   fs.renameSync(f.source, path.join(f.root, "source-unavailable"));
   fs.renameSync(result.outDir, path.join(f.root, "build-unavailable"));
   const execution = await execute(packed.url, { imports: packed.imports });
@@ -314,7 +365,7 @@ test("a manager URL modifier still runs and unrelated local model bytes are not 
   assert.deepEqual(execution.result, { text: "selected by manager", urls: ["logical.gltf"] });
 });
 
-test("a constructor prototype mutation in another module retains live routing and default-loader assets", async () => {
+test("constructor-only mutations package default resources while namespace re-exports retain their host route", async () => {
   for (const [kind, declaration, receiver] of [
     ['direct', `import * as Core from ${JSON.stringify(core)};`, "Core['Loading'+'Manager']"],
     ['named', "import {Manager} from './bridge.mjs';", 'Manager'],
@@ -351,8 +402,17 @@ test("a constructor prototype mutation in another module retains live routing an
     const built = await buildApplication(f.entry, path.join(f.root, "build"));
     const relocated = path.join(f.root, "relocated");
     fs.renameSync(f.source, path.join(f.root, "source-unavailable")); fs.renameSync(built.outDir, relocated);
-    assert.equal(fs.readFileSync(path.join(relocated, "default.txt"), "utf8"), "unchanged default-manager resource");
-    const result = await execute(pathToFileURL(path.join(relocated, built.entryFiles[0])).href, { root: relocated });
+    let resourceHost = relocated;
+    if (kind === 'star') {
+      // Forwarding the whole namespace also exposes DefaultLoadingManager.
+      // Its URL remains host-owned, even when this particular consumer reads
+      // only the constructor. Supply that host separately from the artifact.
+      assert.equal(built.emittedFiles.includes("default.txt"), false);
+      resourceHost = path.join(f.root, "resource-host");
+      fs.mkdirSync(resourceHost);
+      fs.writeFileSync(path.join(resourceHost, "default.txt"), "unchanged default-manager resource");
+    } else assert.equal(fs.readFileSync(path.join(relocated, "default.txt"), "utf8"), "unchanged default-manager resource");
+    const result = await execute(pathToFileURL(path.join(relocated, built.entryFiles[0])).href, { root: resourceHost });
     assert.equal(result.ok, true, result.error); assert.deepEqual(result.result, source.result);
     assert.deepEqual(result.result, { selected: "configured resource", original: "unchanged default-manager resource" });
   }

@@ -8,7 +8,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import * as walk from "acorn-walk";
-import { createDynamicImportClassifier } from "./ast_analyzer.mjs";
+import { classifyImportType, createDynamicImportClassifier } from "./ast_analyzer.mjs";
 import { isInternalLibraryModule } from "./route_bridge.mjs";
 import { gltfAssetUris } from "./pack_gltf.mjs";
 import { fbxAssetUris } from "./pack_fbx.mjs";
@@ -165,8 +165,34 @@ function relativeUrl(value) {
   return text !== "" && !/^(?:[/#]|[a-z][a-z0-9+.-]*:)/i.test(text);
 }
 
-/** Returns finite load requests, following lexical const bindings without guessing names. */
-export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ownsInstalledLoaders, onDefaultManagerExposure, onManagerConstructorExposure, moduleUrl, source, resolveImportedString = null } = {}) {
+/** Shared admission for retained and bundled scripts in one document. */
+export function createThreeLoaderDiscovery() {
+  const sources = new Map(), requests = new Map(), emitted = new Set();
+  let defaultManagerExposed = false, managerConstructorExposed = false;
+  return {
+    add(ast, options) {
+      const id = options.moduleUrl, key = `${options.sourceType ?? "module"}:${id}`;
+      if (typeof options.source === "string" && sources.get(key) === options.source) return;
+      sources.set(key, options.source);
+      emitted.delete(key);
+      const found = findThreeLoaderRequests(ast, {...options,
+        onDefaultManagerExposure: () => { defaultManagerExposed = true; },
+        onManagerConstructorExposure: () => { managerConstructorExposed = true; },
+      });
+      if (found.length) requests.set(key, {id, requests: found});
+      else requests.delete(key);
+    },
+    exposeManagers() { defaultManagerExposed = true; managerConstructorExposed = true; },
+    markEmitted() { for (const key of requests.keys()) emitted.add(key); },
+    entries({unemitted = false} = {}) {
+      return defaultManagerExposed ? [] : [...requests].filter(([key]) => !unemitted || !emitted.has(key)).map(([, {id, requests}]) => ({id,
+        requests: managerConstructorExposed ? requests.filter(request => !request.localManager) : requests}));
+    },
+  };
+}
+
+/** Returns finite load requests, following lexical bindings without guessing names. */
+export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ownsInstalledLoaders, onDefaultManagerExposure, onManagerConstructorExposure, moduleUrl, source, sourceType = "module", resolveImportedString = null } = {}) {
   const root = packageRootUrl ? canonicalUrl(packageRootUrl).replace(/\/?$/, "/") : PINNED_ROOT;
   const currentModule = moduleUrl ? canonicalUrl(moduleUrl) : null;
   const coreBuild = id => isInternalLibraryModule(id, root) || ownsInstalledLoaders?.(id);
@@ -176,96 +202,123 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
   if (moduleUrl && typeof source === "string" &&
       currentModule === root + "examples/jsm/loaders/MTLLoader.js" &&
       createHash("sha256").update(source).digest("hex") === "f1f8f0c6fcfa09671cb609954ea436521d835606853c110c5aff2dc8188f5e61") return [];
-  let managerReexported = false;
-  // A bridge can expose the constructor without creating an imported binding.
-  // The pinned build/source entry points already forward their own exports;
-  // those declarations are library structure, not an application escape.
-  const libraryModule = currentModule && (coreBuild(moduleUrl) || currentModule.startsWith(root + "src/"));
-  if (!libraryModule) for (const node of ast.body) {
-    if (!["ExportNamedDeclaration", "ExportAllDeclaration"].includes(node.type) || !node.source) continue;
+  // Static imports, awaited namespaces and import().then callbacks share one
+  // source-identity proof. Names and user-created objects never establish it.
+  const loaderValues = new Map([...CORE_LOADERS, ...ADDON_SETTINGS.keys(), "LoadingManager"].map(loader => [loader, {loader}]));
+  const managerValue = {manager: true}, dataTypeValue = {textureDataType: true};
+  const namespaces = new Map();
+  let externalModule = false;
+  const namespaceFor = specifier => {
     let id, resolved;
-    try {
-      id = resolveModule(node.source.value);
-      resolved = canonicalUrl(id);
-    } catch { continue; }
-    if (!(coreBuild(id) && !resolved.endsWith("/build/three.tsl.js")) &&
-        resolved !== root + "src/loaders/LoadingManager.js") continue;
-    if (node.type === "ExportAllDeclaration" || node.specifiers.some(specifier =>
-      (specifier.local.name ?? specifier.local.value) === "LoadingManager")) managerReexported = true;
-  }
+    try { id = resolveModule(specifier); resolved = canonicalUrl(id); }
+    catch (error) { if (error.code === "F3D_SOURCE_TRANSFORM") throw error; return null; }
+    if (/^[a-z][a-z0-9+.-]*:/i.test(id) && !id.startsWith("file:")) externalModule = true;
+    if (namespaces.has(resolved)) return namespaces.get(resolved);
+    const members = new Map();
+    const core = coreBuild(id) && !resolved.endsWith("/build/three.tsl.js");
+    if (core) for (const loader of CORE_LOADERS) members.set(loader, loaderValues.get(loader));
+    if (core || resolved === root + "src/loaders/LoadingManager.js") {
+      members.set("LoadingManager", loaderValues.get("LoadingManager"));
+      members.set("DefaultLoadingManager", managerValue);
+    }
+    if (core || resolved === root + "src/constants.js")
+      for (const name of TEXTURE_DATA_TYPES) members.set(name, dataTypeValue);
+    for (const loader of CORE_LOADERS)
+      if (resolved === root + `src/loaders/${loader}.js`) members.set(loader, loaderValues.get(loader));
+    for (const loader of ADDON_SETTINGS.keys())
+      if (resolved === root + "examples/jsm/Addons.js" ||
+          resolved === root + `examples/jsm/loaders/${ADDON_FILES.get(loader) ?? loader + ".js"}`)
+        members.set(loader, loaderValues.get(loader));
+    const value = members.size ? {members, managerNamespace: members.has("LoadingManager"),
+      defaultNamespace: members.has("DefaultLoadingManager")} : null;
+    namespaces.set(resolved, value);
+    return value;
+  };
+  let managerReexported = false, defaultManagerReexported = false;
+  // Pinned entry points forward their own exports as library structure.
+  const libraryModule = currentModule && (coreBuild(moduleUrl) || currentModule.startsWith(root + "src/"));
   const importedBindings = new Map();
   for (const node of ast.body) {
-    if (node.type !== "ImportDeclaration") continue;
-    let id, resolved;
-    try {
-      id = resolveModule(node.source.value);
-      resolved = canonicalUrl(id);
-    } catch { continue; }
-    const core = coreBuild(id);
-    const managerModule = resolved === root + "src/loaders/LoadingManager.js";
-    const addons = [...ADDON_SETTINGS.keys()].filter(name =>
-      resolved === root + "examples/jsm/Addons.js" ||
-      resolved === root + `examples/jsm/loaders/${ADDON_FILES.get(name) ?? name + ".js"}`);
-    for (const specifier of node.specifiers) {
-      let value;
-      if (specifier.type === "ImportNamespaceSpecifier" && core) value = {
-        namespace: true, managerNamespace: resolved !== root + "build/three.tsl.js",
-      };
-      if (specifier.type === "ImportNamespaceSpecifier" && managerModule) value = { managerNamespace: true };
-      if (specifier.type === "ImportNamespaceSpecifier" && addons.length) value = { addonNamespace: new Set(addons) };
-      if (specifier.type === "ImportSpecifier") {
-        const imported = specifier.imported.name ?? specifier.imported.value;
-        if ((core || resolved === root + "src/constants.js") && TEXTURE_DATA_TYPES.has(imported)) value = { textureDataType: true };
-        if (core && imported === "DefaultLoadingManager") value = { manager: true };
-        if ((core || managerModule) && imported === "LoadingManager") value = { loader: imported };
-        if ((core && CORE_LOADERS.has(imported)) ||
-            (CORE_LOADERS.has(imported) && resolved === root + `src/loaders/${imported}.js`) ||
-            addons.includes(imported)) {
-          value = { loader: imported };
-        }
+    if (node.type === "ImportDeclaration") {
+      const namespace = classifyImportType(node) === "javascript" ? namespaceFor(node.source.value) : null;
+      for (const specifier of node.specifiers) importedBindings.set(specifier.local.name, {kind: "import",
+        value: specifier.type === "ImportNamespaceSpecifier" ? namespace :
+          namespace?.members.get(specifier.type === "ImportDefaultSpecifier" ? "default" : specifier.imported.name ?? specifier.imported.value)});
+    }
+    if (!libraryModule && ["ExportNamedDeclaration", "ExportAllDeclaration"].includes(node.type) && node.source) {
+      const namespace = namespaceFor(node.source.value);
+      if (node.type === "ExportAllDeclaration") {
+        managerReexported ||= namespace?.managerNamespace === true;
+        defaultManagerReexported ||= namespace?.defaultNamespace === true;
+      } else for (const specifier of node.specifiers) {
+        const value = namespace?.members.get(specifier.local.name ?? specifier.local.value);
+        managerReexported ||= value?.loader === "LoadingManager";
+        defaultManagerReexported ||= value?.manager === true;
       }
-      importedBindings.set(specifier.local.name, { kind: "import", value });
     }
   }
-  if (![...importedBindings.values()].some((binding) => binding.value)) {
-    if (managerReexported) onManagerConstructorExposure?.();
-    return [];
+  if (![...importedBindings.values()].some(binding => binding.value)) {
+    let dynamic = false, dynamicScope = false;
+    walk.simple(ast, {
+      ImportExpression() { dynamic = true; },
+      WithStatement() { dynamicScope = true; },
+    });
+    if (!dynamic && !dynamicScope) {
+      if (defaultManagerReexported || externalModule) onDefaultManagerExposure?.();
+      if (managerReexported || externalModule) onManagerConstructorExposure?.();
+      return [];
+    }
   }
-  const ancestorsByNode = new WeakMap(), scopes = new Map(), calls = [];
+  const ancestorsByNode = new WeakMap(), scopes = new Map(), calls = [], declarationIdentifiers = new WeakSet();
   const put = (scope, name, binding) => {
     if (!scopes.has(scope)) scopes.set(scope, new Map());
     scopes.get(scope).set(name, binding);
   };
   const containing = (ancestors, predicate) => [...ancestors].reverse().find(predicate);
+  const bindPattern = (scope, pattern, binding, projection = []) => {
+    if (!pattern) return;
+    if (pattern.type === "Identifier") {
+      declarationIdentifiers.add(pattern);
+      const redeclared = binding.kind === "parameter" && scopes.get(scope)?.has(pattern.name);
+      put(scope, pattern.name, {...binding, redeclared, valueInit: binding.init,
+        init: projection?.length === 0 ? binding.init : null, projection});
+    } else if (pattern.type === "ObjectPattern") {
+      for (const property of pattern.properties) {
+        const key = property.type === "Property" && !property.computed ? property.key.name ?? property.key.value :
+          property.type === "Property" && property.key.type === "Literal" ? property.key.value : null;
+        bindPattern(scope, property.value ?? property.argument, binding,
+          projection && typeof key === "string" ? [...projection, key] : null);
+      }
+    } else if (pattern.type === "ArrayPattern") {
+      for (const element of pattern.elements) bindPattern(scope, element, binding, null);
+    } else if (pattern.type === "AssignmentPattern") bindPattern(scope, pattern.left, binding, null);
+    else if (pattern.type === "RestElement") bindPattern(scope, pattern.argument, binding, null);
+  };
   walk.fullAncestor(ast, (node, _state, ancestors) => {
     ancestorsByNode.set(node, ancestors.slice());
     const parents = ancestors.slice(0, -1);
     if (node.type === "ImportDeclaration") {
-      for (const specifier of node.specifiers) {
-        put(ast, specifier.local.name, importedBindings.get(specifier.local.name) ?? { kind: "import" });
-      }
+      for (const specifier of node.specifiers)
+        put(ast, specifier.local.name, importedBindings.get(specifier.local.name) ?? {kind: "import"});
     } else if (node.type === "VariableDeclaration") {
       for (const declaration of node.declarations) {
-        const scope = containing(parents, (parent) => node.kind === "var"
-          ? FUNCTION_TYPES.has(parent.type) || parent.type === "Program"
-          : SCOPE_TYPES.has(parent.type));
-        for (const name of names(declaration.id)) {
-          const binding = { kind: node.kind, init: declaration.id.type === "Identifier" ? declaration.init : null, declaration };
-          put(scope, name, binding);
-        }
+        const scope = containing(parents, parent => node.kind === "var"
+          ? FUNCTION_TYPES.has(parent.type) || parent.type === "Program" : SCOPE_TYPES.has(parent.type));
+        bindPattern(scope, declaration.id, {kind: node.kind, init: declaration.init, declaration});
       }
     } else if (FUNCTION_TYPES.has(node.type)) {
-      for (const parameter of node.params) for (const name of names(parameter)) put(node, name, { kind: "parameter" });
+      for (let index = 0; index < node.params.length; index++)
+        bindPattern(node, node.params[index], {kind: "parameter", function: node, parameterIndex: index});
       if (node.id) {
-        put(node, node.id.name, { kind: "function" });
-        if (node.type === "FunctionDeclaration") put(containing(parents, (parent) => SCOPE_TYPES.has(parent.type)), node.id.name, { kind: "function" });
+        put(node, node.id.name, {kind: "function"});
+        if (node.type === "FunctionDeclaration") put(containing(parents, parent => SCOPE_TYPES.has(parent.type)), node.id.name, {kind: "function"});
       }
     } else if (node.type === "CatchClause") {
-      for (const name of names(node.param)) put(node, name, { kind: "catch" });
+      for (const name of names(node.param)) put(node, name, {kind: "catch"});
     } else if (node.type === "ClassDeclaration" || node.type === "ClassExpression") {
       if (node.id) {
-        put(node, node.id.name, { kind: "class" });
-        if (node.type === "ClassDeclaration") put(containing(parents, (parent) => SCOPE_TYPES.has(parent.type)), node.id.name, { kind: "class" });
+        put(node, node.id.name, {kind: "class"});
+        if (node.type === "ClassDeclaration") put(containing(parents, parent => SCOPE_TYPES.has(parent.type)), node.id.name, {kind: "class"});
       }
     }
     if (node.type === "CallExpression") calls.push(node);
@@ -283,51 +336,193 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
     const binding = lookup(node.name, node);
     if (!binding) return;
     const parent = ancestors.at(-2);
-    // Declaration identifiers and uncomputed property keys are not reads.
-    if (parent?.type === "VariableDeclarator" && parent.id === node) return;
+    if (declarationIdentifiers.has(node) || parent?.type === "VariableDeclarator" && parent.id === node) return;
     if (parent?.type === "MemberExpression" && parent.property === node && !parent.computed) return;
     if (!refs.has(binding)) refs.set(binding, []);
-    refs.get(binding).push({ node, parent, ancestors: ancestors.slice() });
+    refs.get(binding).push({node, parent, ancestors: ancestors.slice()});
   });
-  // Acorn's ordinary walker does not visit local export specifiers. A manager
-  // or one of its loaders exported this way is just as exposed as a returned one.
   const exported = new Set();
   for (const node of ast.body) {
     if (node.type !== "ExportNamedDeclaration" || node.source) continue;
     const locals = node.specifiers.map(specifier => specifier.local.name);
-    if (node.declaration?.type === "VariableDeclaration") {
+    if (node.declaration?.type === "VariableDeclaration")
       for (const declaration of node.declaration.declarations) names(declaration.id, locals);
-    }
     for (const name of locals) exported.add(lookup(name, ast));
   }
-  const defaultManager = (node, active = new Set()) => {
-    if (node?.type === "Identifier") {
-      const binding = lookup(node.name, node);
-      if (binding?.value?.manager) return true;
-      if (binding?.kind === "const" && !active.has(binding)) return defaultManager(binding.init, new Set(active).add(binding));
-    }
-    return node?.type === "MemberExpression" && memberName(node) === "DefaultLoadingManager" &&
-      node.object.type === "Identifier" && lookup(node.object.name, node.object)?.value?.namespace;
-  };
-  let managerExposed = false;
-  walk.fullAncestor(ast, (node, _state, ancestors) => {
-    if (!defaultManager(node)) return;
-    const parent = ancestors.at(-2);
-    if (parent?.type === "ImportSpecifier" || parent?.type === "VariableDeclarator" && parent.id === node) return;
-    // Once the shared manager is exposed to application code, another module
-    // can change URL mapping too. Keep its host route across the whole bundle.
-    managerExposed = true;
-  });
-  if (managerExposed) { onDefaultManagerExposure?.(); return []; }
-  // Use the same bounded lexical/ownership proof as module, fetch and worker
-  // closure. Discover possible resource strings without folding their reads,
-  // selector effects or TDZ failures out of the retained loading expression.
+  // Use the same finite-string classifier as the module/resource closure.
   const classifyString = createDynamicImportClassifier(ast, resolveImportedString);
   const finite = node => {
     const value = classifyString(node);
     return value.classification === "literal" ? [value.specifier] :
       value.classification === "finite_set" ? value.candidates : null;
   };
+  const namespaceMemberName = node => {
+    if (node?.type !== "MemberExpression") return null;
+    if (!node.computed && node.property.type === "Identifier") return node.property.name;
+    const candidates = finite(node.property);
+    return candidates?.length === 1 ? candidates[0] : null;
+  };
+  const sameValue = (left, right) => left === right || Boolean(left?.members && right?.members &&
+    left.members.size === right.members.size && [...left.members].every(([name, value]) => right.members.get(name) === value));
+  const importNamespace = (node, active = new Set()) => {
+    if (active.size >= 64) return null;
+    if (node?.type === "ImportExpression" && classifyImportType(node) === "javascript") {
+      const candidates = finite(node.source);
+      if (!candidates?.length) return null;
+      const values = candidates.map(namespaceFor);
+      return values[0] && values.every(value => sameValue(value, values[0])) ? values[0] : null;
+    }
+    if (node?.type === "Identifier") {
+      const binding = lookup(node.name, node);
+      if (binding?.kind === "const" && binding.projection?.length === 0 && !active.has(binding))
+        return importNamespace(binding.init, new Set(active).add(binding));
+    }
+    if (node?.type === "SequenceExpression") return importNamespace(node.expressions.at(-1), active);
+    return null;
+  };
+  const namespacePattern = pattern => !pattern || pattern.type === "Identifier" ||
+    pattern.type === "ObjectPattern" && pattern.properties.every(property => property.type === "Property" &&
+      (!property.computed || property.key.type === "Literal" && typeof property.key.value === "string") && property.value.type === "Identifier");
+  const callbackNamespace = fn => {
+    const call = ancestorsByNode.get(fn)?.at(-2);
+    return call?.type === "CallExpression" && !call.optional && call.arguments[0] === fn &&
+      memberName(call.callee) === "then" ? importNamespace(call.callee.object) : null;
+  };
+  const parameterChanged = binding => binding.redeclared || (refs.get(binding) ?? []).some(({node, parent, ancestors}) =>
+    parent?.type === "AssignmentExpression" && parent.left === node || parent?.type === "UpdateExpression" ||
+    ancestors.some(ancestor => ["AssignmentPattern", "ObjectPattern", "ArrayPattern", "ForOfStatement", "ForInStatement"].includes(ancestor.type)));
+  const bindingValue = (binding, active = new Set()) => {
+    if (!binding || active.has(binding) || active.size >= 64) return null;
+    if (binding.value) return binding.value;
+    const next = new Set(active).add(binding);
+    let value;
+    if (binding.kind === "const") value = valueOf(binding.valueInit, next);
+    else if (binding.kind === "parameter" && binding.parameterIndex === 0) {
+      // Callback parameters are mutable bindings. Reassignment prevents using
+      // the fulfilled namespace as the identity of later constructor reads.
+      if (parameterChanged(binding)) return null;
+      value = callbackNamespace(binding.function);
+    }
+    for (const member of binding.projection ?? [null]) value = value?.members?.get(member);
+    return value ?? null;
+  };
+  const valueOf = (node, active = new Set()) => {
+    if (node?.type === "Literal" && typeof node.value === "number" && Number.isFinite(node.value)) return dataTypeValue;
+    if (node?.type === "Identifier") return bindingValue(lookup(node.name, node), active);
+    if (node?.type === "AwaitExpression") return importNamespace(node.argument, active);
+    if (node?.type === "MemberExpression") return valueOf(node.object, active)?.members?.get(namespaceMemberName(node)) ?? null;
+    if (node?.type === "SequenceExpression") return valueOf(node.expressions.at(-1), active);
+    if (node?.type === "ConditionalExpression") {
+      const consequent = valueOf(node.consequent, active), alternate = valueOf(node.alternate, active);
+      return consequent && sameValue(consequent, alternate) ? consequent : null;
+    }
+    return null;
+  };
+  const defaultLoader = (node, active = new Set()) => {
+    if (active.size >= 64) return null;
+    if (node?.type === "NewExpression") {
+      const loader = valueOf(node.callee)?.loader;
+      const argument = node.arguments[0];
+      const omitted = node.arguments.length === 0 || node.arguments.length === 1 &&
+        (argument.type === "Identifier" && argument.name === "undefined" && !lookup(argument.name, argument) ||
+         argument.type === "UnaryExpression" && argument.operator === "void");
+      return omitted && loader && loader !== "LoadingManager" ? loader : null;
+    }
+    if (node?.type === "Identifier") {
+      const binding = lookup(node.name, node);
+      if (binding?.kind === "const" && !active.has(binding))
+        return defaultLoader(binding.init, new Set(active).add(binding));
+    }
+    if (node?.type === "CallExpression") {
+      const loader = defaultLoader(node.callee?.object, active);
+      if (loader && isSetting(loader, memberName(node.callee))) return loader;
+    }
+    return null;
+  };
+  const identityObservation = parent => parent?.type === "BinaryExpression" && ["===", "!=="].includes(parent.operator);
+  const constPattern = node => {
+    if (node?.type === "Identifier") return lookup(node.name, node)?.kind === "const";
+    return node?.type === "ObjectPattern" && node.properties.every(property => property.type === "Property" &&
+      (!property.computed || property.key.type === "Literal" && typeof property.key.value === "string") && property.value.type === "Identifier" && constPattern(property.value));
+  };
+  let managerExposed = defaultManagerReexported || externalModule, namespaceConstructorExposed = externalModule;
+  const exposeNamespace = value => {
+    managerExposed ||= value?.defaultNamespace === true;
+    namespaceConstructorExposed ||= value?.managerNamespace === true;
+  };
+  for (const binding of exported) {
+    const value = bindingValue(binding);
+    managerExposed ||= value?.manager === true;
+    exposeNamespace(value ?? importNamespace(binding?.init));
+  }
+  for (const bindings of scopes.values()) for (const binding of bindings.values()) {
+    if (binding.kind === "parameter" && binding.parameterIndex === 0 && (binding.projection === null || parameterChanged(binding)))
+      exposeNamespace(callbackNamespace(binding.function));
+  }
+  // Ordinary fulfillment callbacks also receive the namespace via arguments,
+  // including when their named parameter is destructured or never read.
+  walk.fullAncestor(ast, node => {
+    if (node.type !== "FunctionExpression") return;
+    const namespace = callbackNamespace(node);
+    if (!namespace) return;
+    let argumentsUsed = false;
+    walk.full(node.body, child => {
+      if (child.type === "Identifier" && (child.name === "arguments" || child.name === node.id?.name)) argumentsUsed = true;
+    });
+    if (argumentsUsed) exposeNamespace(namespace);
+  });
+  // Classic top-level bindings are visible to other document scripts. A local
+  // callback or IIFE still has ordinary lexical confinement.
+  if (sourceType === "script") for (const binding of scopes.get(ast)?.values() ?? [])
+    exposeNamespace(bindingValue(binding) ?? importNamespace(binding.init));
+  walk.fullAncestor(ast, (node, _state, ancestors) => {
+    if (declarationIdentifiers.has(node)) return;
+    const parent = ancestors.at(-2), value = valueOf(node);
+    // A source-owned default loader also exposes the document's singleton.
+    // Check the owner independently of instance confinement: accessing manager
+    // intentionally makes that receiver ineligible for ordinary load discovery.
+    if (node.type === "MemberExpression" && namespaceMemberName(node) === "manager" && defaultLoader(node.object) ||
+        node.type === "VariableDeclarator" && node.id.type === "ObjectPattern" && defaultLoader(node.init) &&
+          node.id.properties.some(property => property.type === "Property" &&
+            (!property.computed && (property.key.name ?? property.key.value) === "manager" ||
+             property.computed && property.key.type === "Literal" && property.key.value === "manager")))
+      managerExposed = true;
+    if (sourceType === "script" && node.type === "WithStatement") managerExposed = namespaceConstructorExposed = true;
+    if (node.type === "ImportExpression") {
+      const candidates = finite(node.source), type = classifyImportType(node);
+      if (!libraryModule && (!candidates || type === "unknown")) {
+        // An opaque import can evaluate code outside the inspected graph.
+        managerExposed = namespaceConstructorExposed = true;
+      } else if (type === "javascript" && !importNamespace(node)) {
+        // Constructor identity requires agreement across every branch. An
+        // escape needs only one branch to reach a real shared manager.
+        for (const specifier of candidates ?? []) exposeNamespace(namespaceFor(specifier));
+      }
+    }
+    if (value?.manager) managerExposed = true;
+    if (value?.members) {
+      if (parent?.type === "MemberExpression" && parent.object === node && namespaceMemberName(parent) !== null ||
+          parent?.type === "VariableDeclarator" && parent.init === node && constPattern(parent.id) || identityObservation(parent) ||
+          parent?.type === "SequenceExpression" && parent.expressions.at(-1) === node) return;
+      exposeNamespace(value);
+    }
+    const namespace = importNamespace(node);
+    if (!namespace) return;
+    if (parent?.type === "AwaitExpression" || parent?.type === "ExpressionStatement" ||
+        parent?.type === "VariableDeclarator" && parent.init === node && parent.id.type === "Identifier" && constPattern(parent.id) ||
+        parent?.type === "SequenceExpression" && parent.expressions.at(-1) === node) return;
+    const call = ancestors.at(-3);
+    if (parent?.type === "MemberExpression" && parent.object === node && memberName(parent) === "then" &&
+        call?.type === "CallExpression" && !call.optional && call.callee === parent &&
+        FUNCTION_TYPES.has(call.arguments[0]?.type) && call.arguments[0].params.length <= 1 &&
+        namespacePattern(call.arguments[0].params[0])) return;
+    exposeNamespace(namespace);
+  });
+  if (calls.some(call => call.callee.type === "Identifier" && call.callee.name === "eval")) {
+    for (const value of namespaces.values()) exposeNamespace(value);
+  }
+  if (externalModule) managerExposed = namespaceConstructorExposed = true;
+  if (managerExposed) onDefaultManagerExposure?.();
   // Options remain source objects. Inspect only fresh data dictionaries; a
   // mutable alias, accessor or spread can change the path during an async load.
   const materialxOptions = (call, method) => {
@@ -354,32 +549,11 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
     }
     return paths;
   };
-  const constructor = (node, active = new Set()) => {
-    if (node?.type === "Identifier") {
-      const binding = lookup(node.name, node);
-      if (binding?.kind === "import") return binding.value?.loader ?? null;
-      if (binding?.kind === "const" && !active.has(binding)) return constructor(binding.init, new Set(active).add(binding));
-    }
-    if (node?.type === "MemberExpression" && node.object.type === "Identifier") {
-      const binding = lookup(node.object.name, node.object), name = memberName(node);
-      if ((binding?.value?.namespace && CORE_LOADERS.has(name)) || binding?.value?.addonNamespace?.has(name)) return name;
-      if (name === "LoadingManager" && (binding?.value?.namespace || binding?.value?.managerNamespace)) return name;
-    }
-    return null;
-  };
+  const constructor = node => valueOf(node)?.loader ?? null;
   // IES and LUT loaders expose their parse-time texture type as a data field.
-  // Preserve live assignments without admitting callable fields or opaque aliases.
-  const textureDataType = (node, active = new Set()) => {
-    if (node?.type === "Literal") return typeof node.value === "number" && Number.isFinite(node.value);
-    if (node?.type === "Identifier") {
-      const binding = lookup(node.name, node);
-      if (binding?.kind === "import") return binding.value?.textureDataType === true;
-      return binding?.kind === "const" && !active.has(binding) && textureDataType(binding.init, new Set(active).add(binding));
-    }
-    if (node?.type === "MemberExpression" && node.object.type === "Identifier")
-      return lookup(node.object.name, node.object)?.value?.namespace === true && TEXTURE_DATA_TYPES.has(memberName(node));
-    return node?.type === "ConditionalExpression" && textureDataType(node.consequent, active) && textureDataType(node.alternate, active);
-  };
+  const textureDataType = node => node?.type === "Literal" && typeof node.value === "number" && Number.isFinite(node.value) ||
+    valueOf(node)?.textureDataType === true || node?.type === "ConditionalExpression" &&
+      textureDataType(node.consequent) && textureDataType(node.alternate);
   const statementList = (node) => containing(ancestorsByNode.get(node) ?? [], (parent) => parent.type === "BlockStatement" || parent.type === "Program");
   const receiverSetter = (use, call) => {
     let receiver = use.callee.object;
@@ -459,7 +633,6 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
     return value;
   };
   const directEval = calls.some(call => call.callee.type === "Identifier" && call.callee.name === "eval");
-  const identityObservation = parent => parent?.type === "BinaryExpression" && ["===", "!=="].includes(parent.operator);
   const managerCallback = (node, active = new Set()) => {
     if (node?.type === "Identifier") {
       const binding = lookup(node.name, node);
@@ -479,22 +652,14 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
     });
     return safe;
   };
-  let managerConstructorExposed = managerReexported;
+  let managerConstructorExposed = managerReexported || namespaceConstructorExposed;
   for (const binding of exported) {
-    if (binding?.value?.managerNamespace || binding?.value?.loader === "LoadingManager" ||
-        binding?.declaration && constructor(binding.declaration.id) === "LoadingManager") managerConstructorExposed = true;
-  }
-  for (const [binding, uses] of refs) {
-    if (!binding.value?.managerNamespace) continue;
-    for (const ref of uses) {
-      if (ref.parent?.type === "MemberExpression" && ref.parent.object === ref.node && memberName(ref.parent) !== null) continue;
-      if (!identityObservation(ref.parent)) managerConstructorExposed = true;
-    }
+    if (bindingValue(binding)?.managerNamespace || bindingValue(binding)?.loader === "LoadingManager") managerConstructorExposed = true;
   }
   walk.fullAncestor(ast, (node, _state, ancestors) => {
     if (constructor(node) !== "LoadingManager") return;
     const parent = ancestors.at(-2);
-    if (parent?.type === "NewExpression" && parent.callee === node || identityObservation(parent)) return;
+    if (declarationIdentifiers.has(node) || parent?.type === "NewExpression" && parent.callee === node || identityObservation(parent)) return;
     if (parent?.type === "VariableDeclarator" && (parent.id === node || parent.init === node &&
         parent.id.type === "Identifier" && lookup(parent.id.name, parent.id)?.kind === "const")) return;
     managerConstructorExposed = true;
@@ -503,6 +668,7 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
   // constructed. Only the new local-manager requests depend on this proof;
   // existing default-manager discovery retains its separate exposure rule.
   if (managerConstructorExposed) onManagerConstructorExposure?.();
+  if (managerExposed) return [];
   const checkingManagers = new Set();
   const localManager = node => {
     let binding, creation = node;
