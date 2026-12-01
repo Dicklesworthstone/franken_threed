@@ -325,8 +325,10 @@ test('the complete application build wires the ball batch through generic numeri
   // One 40^3 field plus its RGB palette needs 1,024,000 bytes before records.
   // This source update touches 21 slabs. The batch fits nine 64 KiB pages.
   const local=module.create(40),reference=expected.create(40);
+  module.select(local,'shiny');expected.select(reference,'shiny');
   module.update(local,0,1);expected.update(reference,0,1);
   equal(local.effect,reference.effect);
   assert.equal(module.diagnostics(local.effect).ballLoops.wasmCalls,1);
   assert.equal(module.diagnostics(local.effect).ballLoops.fallbackCalls,0);
+  assert.equal(module.diagnostics(local.effect).wasmCalls,1,'polygonization also fits the nine-page heap');
 });

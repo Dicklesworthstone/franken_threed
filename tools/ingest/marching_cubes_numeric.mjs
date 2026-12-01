@@ -10,7 +10,9 @@
  * they retain stale entries across calls, including after public table edits.
  *
  * This body does not own public objects, materials, upload versions or callbacks.
- * Flags are numeric 0/1, and flatShading is a proven ordinary data property.
+ * Normal modes 0/1 use the live cache for smooth/flat shading. Modes 2/3
+ * use two endpoint triples and a 16-point touch mask per following Float32.
+ * The adapter verifies zero X sentinels before selecting these latter modes.
  * The guarded adapter must retain original JS for aliases/accessors/unsupported
  * storage. Capacity/bounds/fuel failures abort private execution before publish.
  * No mesh welding, normal normalization, new topology or speedup is implied.
@@ -26,6 +28,8 @@ export function triangulateMarchingCubes(
 ) {
   let count = 0;
   const end = size - 2;
+  const compactNormals = flatShading === 2 || flatShading === 3 ? 1 : 0;
+  const flatNormals = flatShading === 1 || flatShading === 3 ? 1 : 0;
   for (let z = 1; z < end; z++) {
     const zOffset = size2 * z;
     const fz = (z - halfsize) / halfsize;
@@ -66,13 +70,17 @@ export function triangulateMarchingCubes(
           const b = a + (axis === 0 ? 1 : axis === 1 ? yd : zd);
           for (let endpoint = 0; endpoint < 2; endpoint++) {
             const point = endpoint === 0 ? a : b;
-            const at = point * 3;
+            const at = compactNormals ? endpoint * 3 : point * 3;
             // Upstream's sentinel is ONLY the X component. Do not clear the
             // cache per update or reinterpret a zero gradient as a cached bit.
-            if (normalCache[at] === 0) {
+            if (compactNormals || normalCache[at] === 0) {
               normalCache[at] = field[point - 1] - field[point + 1];
               normalCache[at + 1] = field[point - yd] - field[point + yd];
               normalCache[at + 2] = field[point - zd] - field[point + zd];
+              if (compactNormals) {
+                const word = 6 + (point >>> 4);
+                normalCache[word] = normalCache[word] | (1 << (point & 15));
+              }
             }
           }
           const mu = (isolation - field[a]) / (field[b] - field[a]);
@@ -83,9 +91,10 @@ export function triangulateMarchingCubes(
           vlist[at] = axis === 0 ? px + mu * delta : px;
           vlist[at + 1] = axis === 1 ? py + mu * delta : py;
           vlist[at + 2] = axis === 2 ? pz + mu * delta : pz;
+          const normalA = compactNormals ? 0 : a3, normalB = compactNormals ? 3 : b3;
           for (let component = 0; component < 3; component++) {
-            nlist[at + component] = normalCache[a3 + component] +
-              (normalCache[b3 + component] - normalCache[a3 + component]) * mu;
+            nlist[at + component] = normalCache[normalA + component] +
+              (normalCache[normalB + component] - normalCache[normalA + component]) * mu;
           }
           // When vertex colors are disabled, only the final value of each
           // private edge color survives. The guarded host can reconstruct it
@@ -110,7 +119,7 @@ export function triangulateMarchingCubes(
             position[at + component] = vlist[o1 + component];
             position[at + 3 + component] = vlist[o2 + component];
             position[at + 6 + component] = vlist[o3 + component];
-            if (flatShading === 1) {
+            if (flatNormals) {
               const mean = (nlist[o1 + component] + nlist[o2 + component] + nlist[o3 + component]) / 3;
               normal[at + component] = mean;
               normal[at + 3 + component] = mean;

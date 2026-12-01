@@ -29,7 +29,13 @@ With a smaller build-time memory budget the addon keeps its full public output
 arrays and fits private vertex, normal, UV and color buffers to the available
 pages. Each store checks its private buffer limit. A surface that exceeds that
 space resumes the original update before any new geometry or cache is published.
-Inputs and caches still require their complete working storage.
+When the field, active palette and full normal cache would already exceed the
+private budget, the adapter checks the live X component of every cached normal.
+If every sentinel is zero and storage is independent, Wasm computes each
+edge's two gradients in six Float32 scratch lanes and records touched grid
+points in a packed mask. After success the adapter writes those gradients to
+the original public cache. Untouched components and array tails keep their
+bits. An edited nonzero or NaN sentinel retains the dense-cache behavior.
 Buffers are copied by the current host, not zero-copy. No GPU submission,
 attribute upload, material callback, render control, or performance gate is
 established by numerical equivalence alone. Field-building methods remain

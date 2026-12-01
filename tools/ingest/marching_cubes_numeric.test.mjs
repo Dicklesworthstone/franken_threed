@@ -167,6 +167,69 @@ test('a 16-page heap runs uncolored H2 geometry even when the RGB volume would e
   }
 });
 
+test('tight heaps polygonize reset caches and publish only the gradients actually computed',()=>{
+  const pages=16,{wasm}=compileMarchingCubesKernel({maxMemoryPages:pages});
+  for(const [size,flags] of [[46,0],[34,7]]){
+    const token=createMarchingCubesDispatch(Buffer.from(wasm).toString('base64'),oracle.edgeTable,oracle.triTable,pages);
+    const [actual,expected]=pair(size,flags,12000);
+    registerMarchingCubesObject(actual);
+    registerMarchingCubesObject(actual.material);
+    const run=()=>tryMarchingCubesUpdate(actual,actual,token,...actual.__f3dLists);
+    const cache=actual.normal_cache;
+    for(const effect of [actual,expected]){
+      effect.addBall(.5,.5,.5,.8,12);
+      effect.addPlaneY(.2,9);
+      for(let i=0;i<effect.size3;i++){
+        effect.normal_cache[3*i]=-0;
+        effect.normal_cache[3*i+1]=17;
+        effect.normal_cache[3*i+2]=-23;
+      }
+    }
+    assert.ok(actual.field.byteLength+cache.byteLength+(flags?actual.palette.byteLength:0)>pages*65536);
+    assert.equal(run(),true,marchingCubesDiagnostics(actual).lastFailure);
+    expected.update();sameEffect(actual,expected);
+    assert.ok(actual.count>0);
+    assert.equal(actual.normal_cache,cache);
+    const maskBytes=(6+Math.ceil(actual.size3/16))*4;
+    const outputBytes=actual.count*(flags?11:6)*4;
+    const tableBytes=oracle.edgeTable.byteLength+oracle.triTable.byteLength+6*36*4;
+    assert.equal(marchingCubesDiagnostics(actual).kernel.copiedBytes,
+      actual.field.byteLength+(flags?actual.palette.byteLength:0)+2*maskBytes+tableBytes+outputBytes);
+    assert.ok(Object.is(cache[0],-0));assert.equal(cache[1],17);assert.equal(cache[2],-23);
+    // Preserve the addon's stale normal on an update without reset. The
+    // dense geometry cannot fit, so a refused attempt must publish nothing.
+    const before=snapshot(actual);
+    assert.equal(run(),false);
+    unchanged(actual,before);
+    assert.equal(marchingCubesDiagnostics(actual).lastFailure,'KERNEL_MEMORY_LIMIT');
+    actual.reset();expected.reset();
+    assert.equal(run(),true);
+    expected.update();sameEffect(actual,expected);
+    assert.ok(marchingCubesDiagnostics(actual).kernel.memoryBytes<=pages*65536);
+  }
+});
+
+test('a late compact-cache capacity failure leaves gradients, geometry and edge lists untouched',()=>{
+  const pages=8,{wasm}=compileMarchingCubesKernel({maxMemoryPages:pages});
+  const token=createMarchingCubesDispatch(Buffer.from(wasm).toString('base64'),oracle.edgeTable,oracle.triTable,pages);
+  const [effect]=pair(34,0,1);
+  registerMarchingCubesObject(effect);registerMarchingCubesObject(effect.material);
+  effect.addBall(.5,.5,.5,1,12);effect.addPlaneY(.2,9);
+  const before=snapshot(effect);
+  assert.equal(tryMarchingCubesUpdate(effect,effect,token,...effect.__f3dLists),false);
+  assert.equal(marchingCubesDiagnostics(effect).lastFailure,'KERNEL_EXECUTION_FAILED');
+  unchanged(effect,before);assert.equal(effect.count,0);
+
+  // Public aliasing changes source read-after-write behavior. Never replay
+  // the deferred gradient stores onto another input, even with zero sentinels.
+  effect.normal_cache=effect.palette;
+  effect.normal_cache.fill(0);
+  const aliased=snapshot(effect);
+  assert.equal(tryMarchingCubesUpdate(effect,effect,token,...effect.__f3dLists),false);
+  assert.equal(marchingCubesDiagnostics(effect).lastFailure,'KERNEL_ARRAY_ALIAS');
+  unchanged(effect,aliased);
+});
+
 test('a dense surface over the private window publishes nothing and a later sparse surface recovers',()=>{
   const kernel=instantiateNumericKernel(artifact.wasm,{maxMemoryBytes:65536,
     resultPrefixWidths:{position:3,normal:3,uv:2,color:3},fitResultPrefixes:true});

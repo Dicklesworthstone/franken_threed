@@ -80,10 +80,10 @@ function flatShading(material) {
 }
 
 /** No binary decoding or Wasm allocation until the first admitted update. */
-export function createMarchingCubesDispatch(base64,edgeTable,triTable) {
+export function createMarchingCubesDispatch(base64,edgeTable,triTable,maxMemoryPages=0) {
   if (typeof base64!=='string' || base64.length>1024*1024) throw new TypeError('Expected bounded compiled Wasm');
   const token=Object.freeze({});
-  dispatches.set(token,{base64,edgeTable,triTable,resultPrefixWidths:vertexWidths,attempted:false,kernel:null,initializationFailure:null});
+  dispatches.set(token,{base64,edgeTable,triTable,byteBudget:maxMemoryPages*65536,resultPrefixWidths:vertexWidths,attempted:false,kernel:null,initializationFailure:null});
   return token;
 }
 function kernelFor(record) {
@@ -152,6 +152,42 @@ function publishEdgeColors(edges,field,palette,isolation,colors) {
   }
 }
 
+// If the mandatory dense inputs alone exceed the Wasm budget, try the
+// reset-cache case. Any nonzero or NaN X sentinel retains the original cache
+// path. Untouched Y/Z values and caller-owned tails must remain bit-identical.
+function compactNormalCache(record,input,edges,edgePositions,edgeNormals,edgeColors) {
+  const v=input.values,points=v.size3;
+  const inputBytes=points*(edges?4:16);
+  if(!record.byteBudget || inputBytes+points*12<=record.byteBudget || inputBytes>=record.byteBudget)return null;
+  const others=[v.normal_cache,v.palette,v.positionArray,v.normalArray,input.uvs,input.colors,
+    edgePositions,edgeNormals,edgeColors,record.edgeTable,record.triTable];
+  if(!isolatedNumericF32View(v.field,points,others))return null;
+  others[0]=v.field;
+  if(!isolatedNumericF32View(v.normal_cache,points*3,others))return null;
+  for(let i=0;i<points*3;i+=3)if(v.normal_cache[i]!==0)return null;
+  // Each 16-bit integer is exactly representable in the existing Float32 ABI.
+  // Fresh zero bits refer to this invocation only, including after a trap.
+  return new F32(6+((points+15)>>>4));
+}
+
+function publishNormalCache(touches,v) {
+  const {field,normal_cache,yd,zd}=v;
+  const end=6+((v.size3+15)>>>4);
+  for(let word=6;word<end;word++){
+    let bits=touches[word],point=(word-6)*16;
+    while(bits){
+      if(bits&1){
+        const at=point*3;
+        normal_cache[at]=field[point-1]-field[point+1];
+        normal_cache[at+1]=field[point-yd]-field[point+yd];
+        normal_cache[at+2]=field[point-zd]-field[point+zd];
+      }
+      bits>>>=1;
+      point++;
+    }
+  }
+}
+
 /**
  * Compiler-emitted branch at the start of the original update function. False
  * means execute its retained numeric body once; true skips only that body.
@@ -176,16 +212,18 @@ export function tryMarchingCubesUpdate(receiver,object,token,edgePositions,edgeN
   const input=snapshot(object);
   if (!input) return fallback('MARCHING_CUBES_OBJECT_GUARD');
   const v=input.values;
-  let count,edges;
+  let count,edges,compact;
   try {
     edges=deferredColorEdges(record,input,edgePositions,edgeNormals,edgeColors);
-    count=kernel.run(v.field,v.normal_cache,edges?empty:v.palette,v.positionArray,v.normalArray,input.uvs,input.colors,
+    compact=compactNormalCache(record,input,edges,edgePositions,edgeNormals,edgeColors);
+    count=kernel.run(v.field,compact??v.normal_cache,edges?empty:v.palette,v.positionArray,v.normalArray,input.uvs,input.colors,
       edgePositions,edgeNormals,edges??edgeColors,record.edgeTable,record.triTable,
       v.size,v.size2,v.halfsize,v.delta,v.yd,v.zd,v.isolation,
-      input.flat,v.enableUvs ? 1 : 0,edges ? -1 : v.enableColors ? 1 : 0);
+      compact?input.flat+2:input.flat,v.enableUvs ? 1 : 0,edges ? -1 : v.enableColors ? 1 : 0);
   } catch {return fallback(kernel.diagnostics.lastGuardFailure ?? 'MARCHING_CUBES_EXECUTION');}
   // Own writable data count was guarded. No caller code has run since the last
   // snapshot. This is after native output publication: no fallback below here.
+  if(compact)publishNormalCache(compact,v);
   if(edges)publishEdgeColors(edges,v.field,v.palette,v.isolation,edgeColors);
   object.count=count;
   stats.wasmCalls++;stats.lastFailure=null;
