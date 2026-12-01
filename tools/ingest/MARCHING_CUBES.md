@@ -6,6 +6,13 @@ in `marching_cubes_numeric.mjs`; no renderer or browser binding is needed to
 compile it. This is new generated Wasm execution, not a Rust rewrite or a
 measured-speedup claim.
 
+The fixed twelve cube edges, endpoint pairs and vector channels expand during
+compilation. Grid traversal and live triangle table lookup remain bounded
+runtime loops. Field values, grid dimensions, material modes and edge history
+are read from the current invocation. Expansion increases the kernel's Wasm
+payload while removing the repeated edge-orientation tests and small loop
+counters from each active cube.
+
 The parameters are ten independent Float32 arrays (field, normal cache,
 palette, positions, normals, UVs, colors, and the three original edge lists),
 two live Int32 lookup tables, then the seven grid/isolation scalars and three

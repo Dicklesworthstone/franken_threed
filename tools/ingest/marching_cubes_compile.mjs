@@ -1,6 +1,6 @@
 /** Build-time only. Reuse the numeric compiler; do not ship a second executor. */
 import { compileNumericKernel } from './numeric_kernel.mjs';
-import { triangulateMarchingCubes } from './marching_cubes_numeric.mjs';
+import { marchingCubesKernelSource } from './marching_cubes_numeric.mjs';
 
 export const MARCHING_CUBES_PARAMETERS = Object.freeze([
   ...Array(10).fill('f32[]'), 'i32[]', 'i32[]', ...Array(10).fill('f64'),
@@ -14,7 +14,7 @@ export const MARCHING_CUBES_PARAMETERS = Object.freeze([
  * complete original update, never a truncated mesh or partly published cache.
  */
 export function compileMarchingCubesKernel({maxMemoryPages = 2048, maxIterations = 100000000} = {}) {
-  return compileNumericKernel(triangulateMarchingCubes.toString(), {
+  return compileNumericKernel(marchingCubesKernelSource(), {
     parameterTypes: [...MARCHING_CUBES_PARAMETERS],
     sourceName: 'f3d:marching-cubes-r186',
     generalControl: true,

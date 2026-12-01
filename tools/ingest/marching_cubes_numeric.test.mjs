@@ -277,6 +277,6 @@ test('deterministic bounded artifact uses the existing host ABI and no host impo
   assert.deepEqual(artifact.manifest.parameters.map(p=>p.type),MARCHING_CUBES_PARAMETERS);
   assert.equal(artifact.manifest.version,9);assert.equal(artifact.manifest.resultType,'f64');
   assert.equal(artifact.manifest.automaticRouteAdmission,false);
-  assert.equal(artifact.manifest.loopCount,9);assert.equal(artifact.manifest.maxLoopDepth,5);
+  assert.equal(artifact.manifest.loopCount,4);assert.equal(artifact.manifest.maxLoopDepth,4);
   assert.equal(artifact.manifest.mathIntrinsics,undefined);
 });

@@ -1,6 +1,8 @@
 /**
  * Closed numeric body of the pinned r186 MarchingCubes.update triangulation.
  * The build-time compiler lowers this entire body to one import-free Wasm call.
+ * Fixed cube edges, endpoints and vector channels expand during compilation.
+ * Only grid traversal and the live triangle table remain runtime loops.
  *
  * Arrays are independent, fixed, unshared storage. All floating arrays,
  * INCLUDING the three edge lists, are Float32Array; tables are Int32Array.
@@ -20,7 +22,56 @@
  * Algorithm reference: Three.js r186 148ef33ecb6d2502ff796d4554abd1549c95d519,
  * examples/jsm/objects/MarchingCubes.js (MIT, see MARCHING_CUBES.md).
  */
-export function triangulateMarchingCubes(
+// Orient each edge in the same positive-axis direction as upstream VIntX/Y/Z.
+// Reversing one is algebraically equivalent but can round differently.
+const edges = [
+  [0, 0, 0, 0], [1, 0, 0, 1], [0, 1, 0, 0], [0, 0, 0, 1],
+  [0, 0, 1, 0], [1, 0, 1, 1], [0, 1, 1, 0], [0, 0, 1, 1],
+  [0, 0, 0, 2], [1, 0, 0, 2], [1, 1, 0, 2], [0, 1, 0, 2],
+];
+const components = [0, 1, 2];
+
+function edgeSource([cx, cy, cz, axis], edge) {
+  const coordinates = [cx ? 'fx2' : 'fx', cy ? 'fy2' : 'fy', cz ? 'fz2' : 'fz'];
+  return `if ((bits & ${1 << edge}) !== 0) {
+    const a = q + ${cx} + ${cy} * yd + ${cz} * zd;
+    const b = a + ${['1', 'yd', 'zd'][axis]};
+    ${['a', 'b'].map((point, endpoint) => `{
+      const point = ${point};
+      const at = compactNormals ? ${endpoint * 3} : point * 3;
+      // Upstream's sentinel is ONLY the X component. Preserve zero gradients.
+      if (compactNormals || normalCache[at] === 0) {
+        normalCache[at] = field[point - 1] - field[point + 1];
+        normalCache[at + 1] = field[point - yd] - field[point + yd];
+        normalCache[at + 2] = field[point - zd] - field[point + zd];
+        if (compactNormals) {
+          const word = 6 + (point >>> 4);
+          normalCache[word] = normalCache[word] | (1 << (point & 15));
+        }
+      }
+    }`).join('\n')}
+    const mu = (isolation - field[a]) / (field[b] - field[a]);
+    const at = ${edge * 3}, a3 = a * 3, b3 = b * 3;
+    ${coordinates.map((value, component) =>
+      `vlist[at + ${component}] = ${component === axis ? value + ' + mu * delta' : value};`).join('\n')}
+    const normalA = compactNormals ? 0 : a3, normalB = compactNormals ? 3 : b3;
+    ${components.map(component => `nlist[at + ${component}] = normalCache[normalA + ${component}] +
+      (normalCache[normalB + ${component}] - normalCache[normalA + ${component}]) * mu;`).join('\n')}
+    // Disabled vertex colors still retain the final private edge history.
+    if (enableColors === -1) {
+      clist[at] = a;
+      clist[at + 1] = b;
+    } else {
+      ${components.map(component => `clist[at + ${component}] = palette[a3 + ${component}] +
+        (palette[b3 + ${component}] - palette[a3 + ${component}]) * mu;`).join('\n')}
+    }
+  }`;
+}
+
+/** Source generation specializes only the fixed topology of one cube. Grid
+ * sizes, modes, fields, edge/triangle tables and private histories stay live. */
+export function marchingCubesKernelSource() {
+  return `function triangulateMarchingCubes(
   field, normalCache, palette, position, normal, uv, color,
   vlist, nlist, clist, edgeTable, triTable,
   size, size2, halfsize, delta, yd, zd, isolation,
@@ -56,85 +107,33 @@ export function triangulateMarchingCubes(
         if (bits === 0) continue;
         const fx = (x - halfsize) / halfsize;
         const fx2 = fx + delta, fy2 = fy + delta, fz2 = fz + delta;
-        for (let edge = 0; edge < 12; edge++) {
-          if ((bits & (1 << edge)) === 0) continue;
-          // Orient every edge in the same positive-axis direction as VIntX/Y/Z.
-          // Reversing an edge is algebraically equivalent but can round differently.
-          let cx = 0, cy = 0, cz = 0, axis = 0;
-          if (edge === 1 || edge === 5 || edge === 9 || edge === 10) cx = 1;
-          if (edge === 2 || edge === 6 || edge === 10 || edge === 11) cy = 1;
-          if (edge >= 4 && edge <= 7) cz = 1;
-          if (edge === 1 || edge === 3 || edge === 5 || edge === 7) axis = 1;
-          if (edge >= 8) axis = 2;
-          const a = q + cx + cy * yd + cz * zd;
-          const b = a + (axis === 0 ? 1 : axis === 1 ? yd : zd);
-          for (let endpoint = 0; endpoint < 2; endpoint++) {
-            const point = endpoint === 0 ? a : b;
-            const at = compactNormals ? endpoint * 3 : point * 3;
-            // Upstream's sentinel is ONLY the X component. Do not clear the
-            // cache per update or reinterpret a zero gradient as a cached bit.
-            if (compactNormals || normalCache[at] === 0) {
-              normalCache[at] = field[point - 1] - field[point + 1];
-              normalCache[at + 1] = field[point - yd] - field[point + yd];
-              normalCache[at + 2] = field[point - zd] - field[point + zd];
-              if (compactNormals) {
-                const word = 6 + (point >>> 4);
-                normalCache[word] = normalCache[word] | (1 << (point & 15));
-              }
-            }
-          }
-          const mu = (isolation - field[a]) / (field[b] - field[a]);
-          const at = edge * 3, a3 = a * 3, b3 = b * 3;
-          const px = cx === 0 ? fx : fx2;
-          const py = cy === 0 ? fy : fy2;
-          const pz = cz === 0 ? fz : fz2;
-          vlist[at] = axis === 0 ? px + mu * delta : px;
-          vlist[at + 1] = axis === 1 ? py + mu * delta : py;
-          vlist[at + 2] = axis === 2 ? pz + mu * delta : pz;
-          const normalA = compactNormals ? 0 : a3, normalB = compactNormals ? 3 : b3;
-          for (let component = 0; component < 3; component++) {
-            nlist[at + component] = normalCache[normalA + component] +
-              (normalCache[normalB + component] - normalCache[normalA + component]) * mu;
-          }
-          // When vertex colors are disabled, only the final value of each
-          // private edge color survives. The guarded host can reconstruct it
-          // from the last endpoints, without transporting the volume palette.
-          if (enableColors === -1) {
-            clist[at] = a;
-            clist[at + 1] = b;
-          } else {
-            for (let component = 0; component < 3; component++) {
-              clist[at + component] = palette[a3 + component] +
-                (palette[b3 + component] - palette[a3 + component]) * mu;
-            }
-          }
-        }
+        ${edges.map(edgeSource).join('\n')}
         const row = cube << 4;
         for (let entry = 0; triTable[row + entry] !== -1; entry += 3) {
           const o1 = 3 * triTable[row + entry];
           const o2 = 3 * triTable[row + entry + 1];
           const o3 = 3 * triTable[row + entry + 2];
           const at = count * 3;
-          for (let component = 0; component < 3; component++) {
-            position[at + component] = vlist[o1 + component];
-            position[at + 3 + component] = vlist[o2 + component];
-            position[at + 6 + component] = vlist[o3 + component];
+          ${components.map(component => `{
+            position[at + ${component}] = vlist[o1 + ${component}];
+            position[at + 3 + ${component}] = vlist[o2 + ${component}];
+            position[at + 6 + ${component}] = vlist[o3 + ${component}];
             if (flatNormals) {
-              const mean = (nlist[o1 + component] + nlist[o2 + component] + nlist[o3 + component]) / 3;
-              normal[at + component] = mean;
-              normal[at + 3 + component] = mean;
-              normal[at + 6 + component] = mean;
+              const mean = (nlist[o1 + ${component}] + nlist[o2 + ${component}] + nlist[o3 + ${component}]) / 3;
+              normal[at + ${component}] = mean;
+              normal[at + 3 + ${component}] = mean;
+              normal[at + 6 + ${component}] = mean;
             } else {
-              normal[at + component] = nlist[o1 + component];
-              normal[at + 3 + component] = nlist[o2 + component];
-              normal[at + 6 + component] = nlist[o3 + component];
+              normal[at + ${component}] = nlist[o1 + ${component}];
+              normal[at + 3 + ${component}] = nlist[o2 + ${component}];
+              normal[at + 6 + ${component}] = nlist[o3 + ${component}];
             }
             if (enableColors === 1) {
-              color[at + component] = clist[o1 + component];
-              color[at + 3 + component] = clist[o2 + component];
-              color[at + 6 + component] = clist[o3 + component];
+              color[at + ${component}] = clist[o1 + ${component}];
+              color[at + 3 + ${component}] = clist[o2 + ${component}];
+              color[at + 6 + ${component}] = clist[o3 + ${component}];
             }
-          }
+          }`).join('\n')}
           if (enableUvs === 1) {
             const atUv = count * 2;
             uv[atUv] = vlist[o1];
@@ -150,4 +149,5 @@ export function triangulateMarchingCubes(
     }
   }
   return count;
+}`;
 }
