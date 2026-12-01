@@ -14,7 +14,11 @@ const SOURCE_BLOBS={Object3D:'a0a09156f7e781130de6a361cf2c443b8c27d925',
   Euler:'5a19278c75a36e01454ae988d59c178a8295a14a',Quaternion:'c9faca31665218cee87a7110e2badc7ba868beca'};
 const XYZ=['x','y','z'],OPERATORS=['+','-','*','/'];
 export const EULER_UPDATE_STRIDE=7;
-const fresh=(source,name)=>{let value='__f3d_euler_'+name;while(source.includes(value))value+='_';return value;};
+const generatedName=(role,isTaken)=>{
+  let name='__f3d_euler_'+role;
+  while(isTaken(name))name+='_';
+  return name;
+};
 const property=node=>node?.type!=='MemberExpression' || node.optional?null:
   !node.computed && node.property.type==='Identifier'?node.property.name:
     node.computed && node.property.type==='Literal' && typeof node.property.value==='string'?node.property.value:null;
@@ -30,10 +34,11 @@ export function eulerUpdateSourceRole(source) {
 export function specializeEulerUpdateBase(source,{runtimeModule,eulerSource,quaternionSource,maxMemoryPages=2048,maxIterations=100000000}={}) {
   const role=eulerUpdateSourceRole(source),unchanged={changed:false,edits:[],header:''};
   if(!role)return unchanged;
+  const fresh=role=>generatedName(role,name=>source.includes(name));
   const classes=normalClasses(source);
   if(role==='Euler' || role==='Quaternion') {
     const cls=classes.get(role),ctor=normalMethod(cls,'constructor');
-    const register=fresh(source,'class'),numeric=fresh(source,'numeric');
+    const register=fresh('class'),numeric=fresh('numeric');
     // The local class definition and its fresh instances are witnessed here.
     // An Object3D module later binds its actual imports through that identity;
     // it never probes a replaced constructor to infer compatible behavior.
@@ -80,8 +85,8 @@ export function specializeEulerUpdateBase(source,{runtimeModule,eulerSource,quat
       branch.consequent.filter(node=>node.type!=='BreakStatement').map(arithmetic).join('\n')+'}').join('')+'}}';
   const artifact=compileNumericKernel(kernelSource,{parameterTypes:['f64[]','f64[]','f64'],generalControl:true,allowMath:true,
     maxMemoryPages,maxIterations,sourceName:'pinned Euler.set / Object3D.onRotationChange / Quaternion.setFromEuler'});
-  const token=fresh(source,'kernel'),create=fresh(source,'create_kernel'),register=fresh(source,'class');
-  const numeric=fresh(source,'numeric'),owner=fresh(source,'owner'),data=fresh(source,'data'),bind=fresh(source,'bind'),edits=[];
+  const token=fresh('kernel'),create=fresh('create_kernel'),register=fresh('class');
+  const numeric=fresh('numeric'),owner=fresh('owner'),data=fresh('data'),bind=fresh('bind'),edits=[];
   for(const name of role==='core'?['Euler','Quaternion']:[]) {
     const cls=classes.get(name),ctor=normalMethod(cls,'constructor');
     edits.push({start:ctor.body.start+1,end:ctor.body.start+1,text:'\n'+numeric+'(this,'+token+','+JSON.stringify(name)+');\n'});
@@ -165,19 +170,25 @@ function shape(loop) {
 export function specializeEulerUpdateLoops(source,{runtimeModule,maxLoops=32}={}) {
   const unchanged={changed:false,edits:[],header:'',report:null};
   if(!source.includes('rotation') || !source.includes('children'))return unchanged;
+  // A Unicode escape can spell any of our generated locals without those
+  // literal bytes appearing in source. Reserve decoded token names, including
+  // bindings in loop headers and module imports.
+  const identifiers=new Set(),localName=role=>generatedName(role,name=>identifiers.has(name));
   let ast;
-  try{ast=acorn.parse(source,{ecmaVersion:'latest',sourceType:'module',locations:true});}catch{return unchanged;}
+  try{ast=acorn.parse(source,{ecmaVersion:'latest',sourceType:'module',locations:true,onToken(token){
+    if(token.type===acorn.tokTypes.name && token.value.startsWith('__f3d_euler_'))identifiers.add(token.value);
+  }});}catch{return unchanged;}
   let evalCall=false;
   walk.simple(ast,{CallExpression(node){if(identifier(node.callee,'eval'))evalCall=true;}});
   if(evalCall)return unchanged;
   const bindings=numericLoopScopeBindings(),edits=[],plans=[],literalRegistrations=new Set();
-  const create=fresh(source,'create_plan'),attempt=fresh(source,'try_loop'),register=fresh(source,'literal');
+  const create=localName('create_plan'),attempt=localName('try_loop'),register=localName('literal');
   walk.fullAncestor(ast,(node,_state,ancestors)=>{
     if(node.type!=='ForStatement' || plans.length>=maxLoops || ancestors.at(-2)?.type==='LabeledStatement')return;
     const candidate=shape(node);if(!candidate)return;
     const scopes=ancestors.slice(0,-1),owner=name=>[...scopes].reverse().find(scope=>bindings(scope,node).has(name));
     if(candidate.captures.some(name=>name==='arguments' || !owner(name)))return;
-    const serial=plans.length,token=fresh(source,'plan_'+serial),args=fresh(source,'inputs_'+serial);
+    const serial=plans.length,token=localName('plan_'+serial),args=localName('inputs_'+serial);
     // The source API/control object remains ordinary and keeps its identity.
     // Only its literal allocation is witnessed; a proxy or rebound unregistered
     // object can never acquire the witness by shape or prototype imitation.
@@ -196,7 +207,7 @@ export function specializeEulerUpdateLoops(source,{runtimeModule,maxLoops=32}={}
     // Capture failures (e.g. a zero-trip loop with a TDZ body binding) merely
     // retain the original. Dispatch/publication is outside this catch so a
     // post-publication exception can never replay source effects.
-    const resume=fresh(source,'resume_'+serial),initial=node.init.declarations[0].init;
+    const resume=localName('resume_'+serial),initial=node.init.declarations[0].init;
     const fallback=source.slice(node.start,initial.start)+resume+source.slice(initial.end,node.end);
     edits.push({start:node.start,end:node.end,text:'{let '+args+';try{'+args+'=['+candidate.group+','+candidate.bound+','+(candidate.scale??'1')+'];}catch{}\n'+
       'const '+resume+'='+args+'?'+attempt+'('+args+'[0],'+args+'[1],'+token+','+args+'[2]):0;'+

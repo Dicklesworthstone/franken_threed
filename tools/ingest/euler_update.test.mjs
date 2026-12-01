@@ -365,6 +365,23 @@ test('effectful, shadowed and unresolved source variants are left untouched',()=
   ])assert.equal(specializeEulerUpdateLoops(source,{runtimeModule:'./runtime.mjs'}).changed,false,source);
 });
 
+test('escaped source bindings keep their identity in generated imports, captures and resume initializers',async()=>{
+  const groupName='__f3d_euler_inp\\u0075ts_0',indexName='__f3d_euler_res\\u0075me_0';
+  const source='const __f3d_euler_try_l\\u006fop=17;export function update('+groupName+'){'+
+    childrenLoop.replace(/\bgroup\b/g,groupName).replace(/\bi\b/g,indexName)+
+    'return __f3d_euler_try_l\\u006fop;}';
+  const runtime='data:text/javascript,'+encodeURIComponent(
+    'export const createEulerUpdatePlan=()=>({}),tryEulerUpdateLoop=()=>0,registerEulerUpdateData=x=>x;');
+  const result=specializeEulerUpdateLoops(source,{runtimeModule:runtime});
+  assert.equal(result.report.compiledLoops,1);
+  let code=source;
+  for(const edit of [...result.edits].sort((a,b)=>b.start-a.start))
+    code=code.slice(0,edit.start)+edit.text+code.slice(edit.end);
+  const compiled=await import('data:text/javascript,'+encodeURIComponent(result.header+code));
+  const actual=group(reference),expected=group(reference);
+  assert.equal(compiled.update(actual),17);sourceUpdate(expected,{count:expected.children.length});same(actual,expected);
+});
+
 test('shared resident rows adopt the operands of each call site and recheck overridden classes on the next frame',()=>{
   const {api,actual,expected}=pair(compiled.api,12);
   for(const count of [12,12,5,12]){
