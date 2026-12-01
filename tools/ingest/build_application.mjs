@@ -397,28 +397,6 @@ export function isClassicJavaScriptType(typeAttr) {
 }
 
 /**
- * Recursively extracts static string literals from conditional expression branches.
- * @param {any} node
- * @returns {string[] | null}
- */
-function extractConditionalStringLiterals(node) {
-  if (!node) return null;
-  if (node.type === "ConditionalExpression") {
-    const consequent = extractConditionalStringLiterals(node.consequent);
-    const alternate = extractConditionalStringLiterals(node.alternate);
-    if (!consequent || !alternate) return null;
-    return [...consequent, ...alternate];
-  }
-  if (node.type === "Literal" && typeof node.value === "string") {
-    return [node.value];
-  }
-  if (node.type === "TemplateLiteral" && node.expressions.length === 0 && node.quasis.length > 0) {
-    return [node.quasis.map((q) => q.value.cooked ?? q.value.raw).join("")];
-  }
-  return null;
-}
-
-/**
  * Scans JavaScript code (module or classic script) to discover static and dynamic
  * module specifiers as well as static asset references (new URL(..., import.meta.url)).
  *
@@ -429,9 +407,10 @@ function extractConditionalStringLiterals(node) {
  *
  * @param {string} code - Script or module source code
  * @param {string} [contextUrl='script.js'] - File URL or identifier for error reporting
- * @returns {{ moduleSpecifiers: string[], assetSpecifiers: string[] }}
+ * @param {Function | null} [resolveImportedString] - String export lookup for the importing ES module
+ * @returns {{ moduleSpecifiers: string[], moduleRequests: {specifier: string, moduleType: string}[], assetSpecifiers: string[], runtimeImports?: boolean }}
  */
-export function extractJsModuleDependencies(code, contextUrl = "script.js") {
+export function extractJsModuleDependencies(code, contextUrl = "script.js", resolveImportedString = null) {
   if (!code || typeof code !== "string") {
     return { moduleSpecifiers: [], moduleRequests: [], assetSpecifiers: [] };
   }
@@ -461,7 +440,7 @@ export function extractJsModuleDependencies(code, contextUrl = "script.js") {
       if ((node.type === "ExportNamedDeclaration" || node.type === "ExportAllDeclaration") && node.source?.value)
         addModule(node.source.value, classifyImportType(node));
     }
-    const classify = createDynamicImportClassifier(ast);
+    const classify = createDynamicImportClassifier(ast, resolveImportedString);
     const inspectorImports = verifiedInspectorExtensionImports(code, ast);
     walk.ancestor(ast, {
       ImportExpression(node) {
@@ -499,25 +478,11 @@ export function extractJsModuleDependencies(code, contextUrl = "script.js") {
 
   walk.simple(scriptAst, {
     ImportExpression(node) {
-      if (!node.source) return;
-      if (classifyDynamicImportArgument(node.source).classification === "nonliteral") runtimeImports = true;
+      const request = classifyDynamicImportArgument(node.source);
       const moduleType = classifyImportType(node);
-      if (node.source.type === "Literal" && typeof node.source.value === "string") {
-        addModule(node.source.value, moduleType);
-      } else if (
-        node.source.type === "TemplateLiteral" &&
-        node.source.expressions.length === 0 &&
-        node.source.quasis.length > 0
-      ) {
-        const spec = node.source.quasis.map((q) => q.value.cooked ?? q.value.raw).join("");
-        if (spec) addModule(spec, moduleType);
-      } else if (node.source.type === "ConditionalExpression") {
-        const branches = extractConditionalStringLiterals(node.source);
-        if (branches && Array.isArray(branches)) {
-          for (const b of branches) {
-            if (b) addModule(b, moduleType);
-          }
-        }
+      if (request.classification === "nonliteral" || moduleType === "unknown") runtimeImports = true;
+      for (const specifier of request.candidates ?? [request.specifier]) {
+        if (typeof specifier === "string") addModule(specifier, moduleType);
       }
     },
   });
@@ -1127,6 +1092,13 @@ export async function buildApplication(entryPath, outDir, options = {}) {
     // Bounded asset processing queue: handles direct HTML assets, transitive CSS/model children,
     // and literal dynamic imports in retained classic scripts and modules.
     const assetQueue = [];
+    const enqueueModuleAssets = (specifiers, referrerDir, referrerPath, runtimeModule = false) => {
+      for (const relUrl of specifiers) {
+        // Host URLs and references to the module itself keep their native URL.
+        if (isDocumentResourceUrl(relUrl.split(/[?#]/, 1)[0], documentRoot))
+          assetQueue.push({relUrl, referrerDir, referrerPath, runtimeModule});
+      }
+    };
     let runtimeTargetsQueued = false;
     const retainRuntimeTargets = () => {
       if (runtimeTargetsQueued || !nativeMapRouting) return;
@@ -1159,11 +1131,10 @@ export async function buildApplication(entryPath, outDir, options = {}) {
     for (const [id, source] of retainedHtmlModules) {
       const script = parsedHtml.moduleScripts.find(script => script.id === id);
       if (script?.inlineContent === null) continue;
-      const {moduleRequests, assetSpecifiers} = extractJsModuleDependencies(source, id);
+      const {moduleRequests, assetSpecifiers} = extractJsModuleDependencies(source, id, importedStrings(parsedHtml.baseUrl));
       for (const {specifier, moduleType} of moduleRequests) assetQueue.push({specifier, moduleType,
         referrerUrl: parsedHtml.baseUrl, isModuleSpecifier: true, runtimeModule: true});
-      for (const relUrl of assetSpecifiers) assetQueue.push({relUrl, referrerDir: effectiveBaseDir,
-        referrerPath: resolvedEntryAbs, runtimeModule: true});
+      enqueueModuleAssets(assetSpecifiers, effectiveBaseDir, resolvedEntryAbs, true);
       copyFetchResources(source, "module");
     }
     if (runtimeModuleUrls.size || retainedHtmlModules.size) retainRuntimeTargets();
@@ -1202,14 +1173,7 @@ export async function buildApplication(entryPath, outDir, options = {}) {
           isModuleSpecifier: true,
         });
       }
-      for (const assetSpec of assetSpecifiers) {
-        assetQueue.push({
-          relUrl: assetSpec,
-          referrerDir: effectiveBaseDir,
-          referrerPath: resolvedEntryAbs,
-          isModuleSpecifier: false,
-        });
-      }
+      enqueueModuleAssets(assetSpecifiers, effectiveBaseDir, resolvedEntryAbs);
     }
 
     const visitedCssPaths = new Set();
@@ -1405,20 +1369,22 @@ export async function buildApplication(entryPath, outDir, options = {}) {
 
       // If resource is a module or JS/MJS/CJS file (retained classic script),
       // scan for transitive module dependencies (static/dynamic imports, exports) and asset references
-      if (
-        javascript &&
-        !visitedJsUrls.has(moduleUrl || pathToFileURL(srcAssetAbs).href)
-      ) {
+      if (javascript) {
         const fileUrl = moduleUrl || pathToFileURL(srcAssetAbs).href;
-        visitedJsUrls.add(fileUrl);
+        const sourceType = item.isModuleSpecifier ? "module" : "script";
+        const identity = `${sourceType}:${fileUrl}`;
+        if (visitedJsUrls.has(identity)) continue;
+        visitedJsUrls.add(identity);
         const jsContent = assetData.toString("utf-8");
         let dependencies;
-        try { dependencies = extractJsModuleDependencies(jsContent, fileUrl); }
-        catch (error) {
+        try {
+          dependencies = extractJsModuleDependencies(jsContent, fileUrl,
+            item.isModuleSpecifier ? importedStrings(fileUrl) : null);
+        } catch (error) {
           if (!item.runtimeModule || !(error instanceof IngestionParseError)) throw error;
           continue; // Preserve a lazy module's native syntax rejection.
         }
-        copyFetchResources(jsContent, item.isModuleSpecifier ? "module" : "script", fileUrl);
+        copyFetchResources(jsContent, sourceType, fileUrl);
         const {moduleRequests, assetSpecifiers, runtimeImports} = dependencies;
         if (runtimeImports) retainRuntimeTargets();
         const jsDir = path.dirname(srcAssetAbs);
@@ -1435,15 +1401,7 @@ export async function buildApplication(entryPath, outDir, options = {}) {
           });
         }
 
-        for (const assetSpec of assetSpecifiers) {
-          assetQueue.push({
-            relUrl: assetSpec,
-            referrerDir: jsDir,
-            referrerPath: srcAssetAbs,
-            isModuleSpecifier: false,
-            runtimeModule: item.runtimeModule,
-          });
-        }
+        enqueueModuleAssets(assetSpecifiers, jsDir, srcAssetAbs, item.runtimeModule);
       }
     }
   }

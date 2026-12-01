@@ -2841,6 +2841,57 @@ test("buildApplication preserves single module evaluation and identity when shar
   );
 });
 
+
+test("classic bootstrap and retained ESM deploy their finite lazy modules and assets after relocation", async () => {
+  const scratch = makeScratch("f3d_app_retained_strings");
+  const source = path.join(scratch, "source");
+  const widgets = path.join(source, "widgets");
+  fs.mkdirSync(widgets, { recursive: true });
+  const html = `<script>with (window) {
+    globalThis.openWidget = inline => import('./widgets/' + (inline ? 'viewer' : 'fallback') + '.mjs');
+  }</script>`;
+  fs.writeFileSync(path.join(source, "index.html"), html);
+  fs.writeFileSync(path.join(widgets, "fallback.mjs"), "export default 'fallback';");
+  fs.writeFileSync(path.join(widgets, "viewer.mjs"), `
+    import * as paths from './names.mjs';
+    export const mesh = new URL(paths.mesh, import.meta.url);
+    export const remote = new URL(paths.remote, import.meta.url);
+    export const open = () => import(paths.panel);
+  `);
+  fs.writeFileSync(path.join(widgets, "names.mjs"), "export {mesh, remote, panel} from './manifest.mjs';");
+  fs.writeFileSync(path.join(widgets, "manifest.mjs"), `
+    export const mesh = './model%20data.bin?v=2#mesh';
+    export const remote = 'https://example.org/optional.bin';
+    export const panel = './panel.mjs?view=main#open';
+  `);
+  fs.writeFileSync(path.join(widgets, "panel.mjs"), "export const instance = import.meta.url;");
+  fs.writeFileSync(path.join(widgets, "model data.bin"), Buffer.from([0, 255, 7]));
+
+  const build = await buildApplication(path.join(source, "index.html"), path.join(scratch, "dist"));
+  const deployed = path.join(scratch, "deployed");
+  fs.renameSync(build.outDir, deployed);
+  fs.renameSync(source, path.join(scratch, "source-unavailable"));
+  assert.equal(fs.readFileSync(path.join(deployed, "index.html"), "utf8"), html);
+  const fromWidgets = name => pathToFileURL(path.join(deployed, "widgets", name));
+  assert.equal((await import(fromWidgets("fallback.mjs"))).default, "fallback");
+  const viewer = await import(fromWidgets("viewer.mjs"));
+  assert.equal(viewer.mesh.href, fromWidgets("model data.bin").href + "?v=2#mesh");
+  assert.equal(viewer.remote.href, "https://example.org/optional.bin");
+  assert.deepEqual(fs.readFileSync(viewer.mesh), Buffer.from([0, 255, 7]));
+  assert.equal((await viewer.open()).instance, fromWidgets("panel.mjs").href + "?view=main#open");
+});
+
+test("classic finite imports preserve import attributes and recognize runtime-selected types", () => {
+  const code = "with (settings) { import(`./${high ? 'h' : 'l'}.json`, {with: {type:'json'}}); import('./panel.mjs', options); }";
+  const result = extractJsModuleDependencies(code);
+  assert.deepEqual(result.moduleRequests, [
+    {specifier: "./h.json", moduleType: "json"},
+    {specifier: "./l.json", moduleType: "json"},
+    {specifier: "./panel.mjs", moduleType: "unknown"},
+  ]);
+  assert.equal(result.runtimeImports, true);
+});
+
 test("buildApplication preserves transitive retained module namespaces, mutations, and distinct query/fragment identities", async () => {
   const scratch = makeScratch("f3d_app_transitive_shared");
   const outDir = path.join(scratch, "dist");
