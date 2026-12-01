@@ -123,7 +123,7 @@ export function compileMarchingCubesFields(source,{maxMemoryPages=2048,maxIterat
  * caller supplies the original numeric arguments and already-guarded RGB data;
  * all radius, bounds, contribution and Float32-store arithmetic comes from the
  * independently verified addon, including the scalar prefix of each call. */
-export function compileMarchingCubesBallBatch(source,{maxMemoryPages=2048,maxIterations=100000000}={}) {
+export function compileMarchingCubesBallBatch(source,{maxMemoryPages=2048,maxIterations=100000000,windowed=false}={}) {
   const bytes=Buffer.from(source);
   if(createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex')!==SOURCE_BLOB)
     throw new TypeError('MarchingCubes ball batch source pin mismatch');
@@ -140,6 +140,14 @@ export function compileMarchingCubesBallBatch(source,{maxMemoryPages=2048,maxIte
     visit(statement,node=>{
       if(node.type==='VariableDeclarator'&&node.init===null)
         edits.push({start:node.end,end:node.end,text:'=0'});
+      if(windowed && node.type==='MemberExpression' && node.computed) {
+        // Rebase only the final array index. Keep every grid coordinate and
+        // source arithmetic expression in the addon's original index space.
+        for(const name of ['field','palette'])if(member(node.object,'this',name)){
+          edits.push({start:node.property.start,end:node.property.start,text:'('},
+            {start:node.property.end,end:node.property.end,text:')-__f3d_'+name+'_base'});
+        }
+      }
       for(const [object,names] of [['this',['field','palette','size','size2']],['ballColor',['r','g','b']]])
         for(const name of names)if(member(node,object,name)) {
           edits.push({start:node.start,end:node.end,text:'__f3d_'+name});return false;
@@ -172,13 +180,14 @@ export function compileMarchingCubesBallBatch(source,{maxMemoryPages=2048,maxIte
       body=body.slice(0,edit.start-first)+edit.text+body.slice(edit.end-first);
     return 'if(__f3d_axis==='+index+'){'+body+'}';
   });
-  const kernelSource='function addBalls(__f3d_field,__f3d_palette,__f3d_size,__f3d_size2,__f3d_balls,__f3d_count,__f3d_planes){'+
+  const bases=windowed?',__f3d_field_base,__f3d_palette_base':'';
+  const kernelSource='function addBalls(__f3d_field,__f3d_palette,__f3d_size,__f3d_size2,__f3d_balls,__f3d_count,__f3d_planes'+bases+'){'+
     'for(let __f3d_ball=0;__f3d_ball<__f3d_count;__f3d_ball++){const __f3d_offset=__f3d_ball*8;'+
     ['ballx','bally','ballz','strength','subtract','__f3d_r','__f3d_g','__f3d_b'].map((name,index)=>
       'let '+name+'=__f3d_balls[__f3d_offset+'+index+'];').join('')+body+'}'+
     'for(let __f3d_p=0;__f3d_p<__f3d_planes.length;__f3d_p+=3){const __f3d_axis=__f3d_planes[__f3d_p],'+
     '__f3d_plane_strength=__f3d_planes[__f3d_p+1],__f3d_plane_subtract=__f3d_planes[__f3d_p+2];'+planeBodies.join('else ')+'}}';
-  const artifact=compileNumericKernel(kernelSource,{parameterTypes:['f32[]','f32[]','f64','f64','f64[]','f64','f64[]'],
+  const artifact=compileNumericKernel(kernelSource,{parameterTypes:['f32[]','f32[]','f64','f64','f64[]','f64','f64[]',...(windowed?['f64','f64']:[])],
     allowMath:true,generalControl:true,maxMemoryPages,maxIterations,sourceName:'f3d:marching-cubes-r186:addBall-batch'});
   return Object.freeze({...artifact,kernelSource,sourceSpan:{start:fn.body.start,end:fn.body.end}});
 }

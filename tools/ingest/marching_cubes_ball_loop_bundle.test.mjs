@@ -160,9 +160,43 @@ test('the original floor and walls share the ball transaction in all eight confi
     total+=active;
     assert.equal(ballLoops.planes,total);
     assert.equal(ballLoops.wasmCalls,mask+1);
-    assert.equal(ballLoops.kernel.copiedBytes-before,
-      2*(a.effect.field.byteLength+a.effect.palette.byteLength)+7*8*8+active*3*8);
+    const fullTransfer=2*(a.effect.field.byteLength+a.effect.palette.byteLength)+7*8*8+active*3*8;
+    // At least the first and last palette slices are unreachable, even with every wall.
+    assert.ok(ballLoops.kernel.copiedBytes-before<=fullTransfer-2*2*a.effect.size2*3*4);
     for(const name of ['addPlaneX','addPlaneY','addPlaneZ'])assert.equal(fieldKernels[name]?.wasmCalls??0,0);
+  }
+});
+
+test('one localized blob transfers only the occupied z slabs, including offset views with public tails',()=>{
+  const [a,b]=pair(40);
+  for(const {effect} of [a,b]){
+    effect.reset=()=>{};
+    for(const name of ['field','palette']){
+      const storage=new Float32Array(effect[name].length+19);
+      storage.fill(.125);
+      effect[name]=new Float32Array(storage.buffer,16,effect[name].length+10);
+    }
+  }
+  const before=actual.diagnostics(a.effect).ballLoops.kernel?.copiedBytes??0;
+  update(a,b,0,1);
+  const {ballLoops}=actual.diagnostics(a.effect);
+  assert.equal(ballLoops.wasmCalls,1);
+  // At t=0, the source's single ball has z=.77 and radius=40*sqrt(1.2/12).
+  // The pinned integer bounds cover slices 18 through 38 inclusive.
+  assert.equal(ballLoops.kernel.copiedBytes-before,21*40*40*(4+12)*2+8*8);
+});
+
+test('mutated grid strides and overlapping writable windows preserve source execution',()=>{
+  for(const mode of ['stride','overlap']){
+    const [a,b]=pair(10);
+    for(const {effect} of [a,b]){
+      if(mode==='stride')effect.size2+=1;
+      else effect.field=new Float32Array(effect.palette.buffer,4,effect.field.length);
+    }
+    update(a,b,.25,7,true,true,true);
+    const stats=actual.diagnostics(a.effect).ballLoops;
+    assert.equal(stats.wasmCalls,0,mode);
+    assert.equal(stats.fallbackCalls,1,mode);
   }
 });
 
@@ -268,7 +302,7 @@ test('the complete application build wires the ball batch through generic numeri
   const entry = path.join(root, 'application.mjs');
   await fs.writeFile(entry, await applicationSource(true), {flag: 'wx'});
   const build = await buildApplication(entry, path.join(root, 'application-output'), {
-    packageRootUrl: pathToFileURL(upstream).href, specializeNumeric: true,
+    packageRootUrl: pathToFileURL(upstream).href, specializeNumeric: {maxMemoryPages:9},
   });
   const metadata = path.join(build.outDir, 'package.json');
   try { await fs.writeFile(metadata, '{"type":"module"}', {flag: 'wx'}); }
@@ -288,4 +322,11 @@ test('the complete application build wires the ball batch through generic numeri
   assert.equal(module.diagnostics(a.effect).ballLoops.wasmCalls, 1);
   assert.equal(module.diagnostics(a.effect).ballLoops.balls, 50);
   assert.equal(module.diagnostics(a.effect).ballLoops.fallbackCalls, 0);
+  // One 40^3 field plus its RGB palette needs 1,024,000 bytes before records.
+  // This source update touches 21 slabs. The batch fits nine 64 KiB pages.
+  const local=module.create(40),reference=expected.create(40);
+  module.update(local,0,1);expected.update(reference,0,1);
+  equal(local.effect,reference.effect);
+  assert.equal(module.diagnostics(local.effect).ballLoops.wasmCalls,1);
+  assert.equal(module.diagnostics(local.effect).ballLoops.fallbackCalls,0);
 });

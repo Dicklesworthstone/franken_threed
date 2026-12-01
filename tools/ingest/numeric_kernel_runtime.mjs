@@ -381,6 +381,15 @@ export function isolatedNumericF32View(view, minimumLength, otherViews) {
   } catch { return false; }
 }
 
+/** A checked subview for a source-proven Float32 access interval. Construct
+ * directly from native slots so neither public getters nor species run. */
+export function numericF32Window(view, start, end) {
+  const {buffer, offset, length} = arrayInfo(view, {name:'float window', type:'f32[]'}, false);
+  if (!isSafeInteger(start) || !isSafeInteger(end) || start < 0 || end < start || end > length)
+    refuse('KERNEL_ARRAY_LENGTH', 'Float window exceeds its public view');
+  return new F32Array(buffer, offset + start * 4, end - start);
+}
+
 /**
  * Execute a source-proven set of zero stores directly on public Float32 views.
  * The caller supplies private range records. Overlap is safe because every

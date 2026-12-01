@@ -64,7 +64,7 @@ export function specializeMarchingCubesModule(source,{
   // Fixture-specific expectedBlob overrides do not authorize field lifting.
   // Its own pin is independent and covers every original loop and prefix.
   const fields=hash===MARCHING_CUBES_SOURCE_BLOB?compileMarchingCubesFields(source,{maxMemoryPages,maxIterations}):[];
-  const balls=fields.length?compileMarchingCubesBallBatch(source,{maxMemoryPages,maxIterations}):null;
+  const balls=fields.length?compileMarchingCubesBallBatch(source,{maxMemoryPages,maxIterations,windowed:true}):null;
   const tryName=fresh(source,'try'),createName=fresh(source,'create'),token=fresh(source,'dispatch');
   const fieldTry=fresh(source,'field_try'),attach=fresh(source,'attach_fields');
   const attachBalls=fresh(source,'attach_balls'),ballOwner=fresh(source,'ball_owner');

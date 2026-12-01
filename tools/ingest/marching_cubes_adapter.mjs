@@ -9,7 +9,7 @@
  * Unknown owners/materials, including proxies around known objects, take the
  * original path without property inspection. Bootstrap trusted platform APIs.
  */
-import {instantiateNumericKernel,isolatedNumericF32View,numericArrayIterationIntact,tryZeroNumericF32Ranges} from './numeric_kernel_runtime.mjs';
+import {instantiateNumericKernel,isolatedNumericF32View,numericF32Window,numericArrayIterationIntact,tryZeroNumericF32Ranges} from './numeric_kernel_runtime.mjs';
 import {registerNumericObject,isNumericObject} from './numeric_objects.mjs';
 const apply=Reflect.apply, descriptor=Object.getOwnPropertyDescriptor, hasOwn=Object.hasOwn;
 const prototype=Object.getPrototypeOf,setHas=WeakSet.prototype.has,setAdd=WeakSet.prototype.add;
@@ -293,6 +293,37 @@ function ballInput(owner,object,palette,planes,planeCount) {
   }
   return {field:field.value,palette:values.value,size,size2,colors,colorCount};
 }
+// Each addBall only visits slices in its source-clamped [min_z, max_z).
+// Use the union of those slabs as the copy window. Planes never read colors.
+// Any active plane keeps the field origin at zero for its source indices.
+function ballWindows(input, balls, count, planes, planeCount) {
+  const {size,size2}=input;
+  const abs=ballMath.get('abs'),sqrt=ballMath.get('sqrt'),floor=ballMath.get('floor');
+  let first=size,last=0;
+  for(let i=0;i<count*8;i+=8){
+    const radius=size*sqrt(abs(balls[i+3])/balls[i+4]),z=balls[i+2]*size;
+    const lo=floor(z-radius),hi=floor(z+radius);
+    const start=lo<1?1:lo,end=hi>size-1?size-1:hi;
+    if(start<end){
+      if(start<first)first=start;
+      if(end>last)last=end;
+    }
+  }
+  if(last===0)first=0;
+  const paletteBase=3*first*size2,fieldBase=planeCount?0:first*size2;
+  let fieldEnd=last;
+  for(let i=0;i<planeCount*3;i+=3){
+    if(planes[i]!==2){fieldEnd=size;break;}
+    // The Z-plane visits every integer slice below dist, capped at size.
+    const dist=size*sqrt(planes[i+1]/planes[i+2]);
+    if(dist>fieldEnd)fieldEnd=dist>=size?size:-floor(-dist);
+  }
+  return {
+    field:numericF32Window(input.field,fieldBase,fieldEnd*size2),
+    palette:numericF32Window(input.palette,paletteBase,3*last*size2),
+    fieldBase,paletteBase
+  };
+}
 /** Every preparation expression is compiler-checked scalar arithmetic over
  * numeric lexical captures and intact native Math. No field read, callback,
  * getter or application helper can observe the deferred per-ball writes. */
@@ -331,7 +362,8 @@ export function tryMarchingCubesBallLoop(token,object,values,palette) {
     if(!initialized&&!(input=ballInput(owner,object,palette,planes,planeCount)))return fallback('MARCHING_CUBES_BALL_GUARD');
     const balls=new F64(count*8);
     if(!recipe.prepare(balls,values,input.colors,input.colorCount))return fallback('MARCHING_CUBES_BALL_PREPARATION');
-    kernel.run(input.field,input.palette,input.size,input.size2,balls,count,planes);
+    const windows=ballWindows(input,balls,count,planes,planeCount);
+    kernel.run(windows.field,windows.palette,input.size,input.size2,balls,count,planes,windows.fieldBase,windows.paletteBase);
   }catch{return fallback(kernel?.diagnostics.lastGuardFailure??'MARCHING_CUBES_BALL_EXECUTION');}
   // Publication is complete; no fallback or source callbacks occur below.
   stats.wasmCalls++;stats.balls+=count;stats.planes+=planeCount;stats.lastFailure=null;return true;
