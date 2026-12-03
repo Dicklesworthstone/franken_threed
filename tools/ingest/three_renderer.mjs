@@ -49,7 +49,7 @@ import {createThreeProgramUniformSnapshots} from './three_program_uniform_snapsh
 import {gpuProgramModule} from './gpu_program_modules.mjs';
 import {createThreeProgramPMREM} from './three_program_pmrem.mjs';
 import {hasThreeWebGLTextureResidency} from './three_textures.mjs';
-import {createThreeProgramShadows} from './three_program_shadows.mjs';
+import {createThreeProgramShadows, createThreeProgramShadowState} from './three_program_shadows.mjs';
 import {createThreeProgramTransmission} from './three_program_transmission.mjs';
 import {withThreeCompute} from './three_compute.mjs';
 import {createThreeNodePrograms} from './three_node_program.mjs';
@@ -299,6 +299,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
               textureTransforms: true, alphaMaps: true,
               // ShaderMaterial programs (WebGLRenderer semantics) on the WebGL surface.
               program: owner._shaderEncodedOutput && (destination !== owner || !owner._hdr) ? destination._programSupport ??= createThreeProgramSupport({three: THREE, pmrem: createThreeProgramPMREM, shadows: createThreeProgramShadows, transmission: createThreeProgramTransmission,
+                shadowState: owner._programShadowState ??= createThreeProgramShadowState({three: THREE}),
                 instanceMorphTexture: texture => owner._registerInstanceMorphTexture(texture),
                 state: () => ({toneMapping: owner.toneMapping, toneMappingExposure: owner.toneMappingExposure, outputColorSpace: owner.outputColorSpace,
                   canvasOutput: destination === owner,
@@ -742,6 +743,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       dispose(() => this._nodeProgramSupport?.dispose());
       this._nodeProgramSupport = null;
       dispose(() => this._programSupport?.dispose()); this._programSupport = null;
+      dispose(() => this._programShadowState?.dispose()); this._programShadowState = null;
       dispose(() => this._nodeBundles?.dispose()); this._nodeBundles = null;
       dispose(() => this._occlusionQueries?.dispose());
       dispose(() => this._canvasTarget?.dispose());
@@ -1553,6 +1555,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
           materialFrame.instanceFrame = this._passInstances.capture(scene, camera, materialFrame, {
             maxValues: MAX_MATERIAL_CAPTURE_VALUES - this._materialCaptureValues - (requiredShadows?.values ?? 0), sortObjects: this.sortObjects, required: passCameraRequired,
             shadowCasters: requiredShadows?.casters,
+            selectShadowCasters: requiredShadows?.selectCasters,
             captureTexture: texture => this._capturePMREMTexture(texture, null, 'Instance morph')});
           if (materialFrame.instanceFrame) {
             materialFrame.values += materialFrame.instanceFrame.values;

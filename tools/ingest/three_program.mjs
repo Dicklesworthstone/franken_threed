@@ -326,7 +326,7 @@ function write(view, node, value, name, base = 0) {
  * owns one WebGLLights state (setLights/setLightsView per frame, as
  * WebGLRenderer.render does) and per-material ShaderLib uniform clones.
  * Compiled programs are cached by their exact assembled source text (bounded). */
-export function createThreeProgramSupport({three: T, state, maxPrograms = 256, maxPointSize = 1024, pmrem = null, shadows = null, transmission = null,
+export function createThreeProgramSupport({three: T, state, maxPrograms = 256, maxPointSize = 1024, pmrem = null, shadows = null, shadowState = null, transmission = null,
   instanceMorphTexture = texture => texture}) {
   const compiled = new Map(), lights = webglLights(T, {floatLinear: () => state().floatLinear === true});
   let clones = new WeakMap();
@@ -458,7 +458,8 @@ export function createThreeProgramSupport({three: T, state, maxPrograms = 256, m
     /** r186 PMREM owner (three_program_pmrem.mjs) when injected. */
     createPMREM: pmrem ? (device, bindingOf) => pmrem({three: T, device, bindingOf}) : null,
     /** r186 WebGLShadowMap port (three_program_shadows.mjs) when injected. */
-    createShadows: shadows ? (device, options) => shadows({three: T, device, support, ...options}) : null,
+    createShadows: shadows ? (device, options) => shadows({three: T, device, support, shadowState, ...options}) : null,
+    shadowBinding: texture => shadowState?.binding(texture),
     /** r186 renderTransmissionPass port (three_program_transmission.mjs) when injected. */
     createTransmission: transmission ? (device, options) => transmission({three: T, device, support, ...options}) : null,
     get lightList() { return lightList; }, shaderLibMaterial: m => SHADER_IDS[m?.type] !== undefined,

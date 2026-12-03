@@ -545,7 +545,7 @@ export async function createGpuThreeScene(device,scene,{
    * Program volume and morph arrays follow the same scan/update/retain lifetime
    * as ordinary maps; they must not allocate or upload during description. */
   function textureBinding(t,reflection=null,initialize=false){
-    const generated=pmremOwner?.binding(t)??programShadowOwner?.binding(t)??transmissionOwner?.binding(t);
+    const generated=pmremOwner?.binding(t)??programShadowOwner?.binding(t)??programSupport?.shadowBinding?.(t)??transmissionOwner?.binding(t);
     if(generated)return generated;
     // A scan needs the reflected depth/comparison type before the target or
     // program shadow owner prepares its actual sampled attachment.
@@ -914,7 +914,7 @@ export async function createGpuThreeScene(device,scene,{
         const value=samplers?.[t.name]??uniforms?.[t.name]?.value,texture=t.element===null?value:value?.[t.element];
         if(texture!=null&&!(texture instanceof three.Texture))fail('TEXTURE',`Uniform ${t.name} is not a texture`);
         if(texture&&t.dimension!==textureBindings.dimension(texture))fail('TEXTURE',`Uniform ${t.name} texture dimension differs from its sampler`);
-        const shadowMap=!!texture&&!!programShadowOwner?.binding(texture);
+        const shadowMap=!!texture&&!!(programShadowOwner?.binding(texture)??programSupport?.shadowBinding?.(texture));
         // A shadow sampler without a rendered map (r186 binds an incomplete unit).
         if(!texture&&!textureScan&&/Shadow/.test(t.glslType))fail('SHADOW',`Shadow map ${t.name} was never rendered`);
         if(direct&&texture&&!textures.has(texture)&&!shadowMap){

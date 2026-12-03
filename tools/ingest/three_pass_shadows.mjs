@@ -60,8 +60,11 @@ export function createThreePassShadows(T) {
   }
   function inspect(root, frame, settings, {maxValues = 1048576, clipping = false, maxTextureSize = 8192, reversedDepth = false} = {}) {
     if (!settings.enabled) return null;
-    if (settings.autoUpdate === false || ![T.BasicShadowMap, T.PCFShadowMap, T.VSMShadowMap].includes(settings.type) || clipping)
-      fail('Captured pass shadows require updating Basic/PCF/VSM maps without clipping');
+    if (![T.BasicShadowMap, T.PCFShadowMap, T.VSMShadowMap].includes(settings.type) || clipping)
+      fail('Captured pass shadows require Basic/PCF/VSM maps without clipping');
+    const acceptedControls = {enabled: true, type: settings.type, autoUpdate: settings.autoUpdate, needsUpdate: settings.needsUpdate};
+    const controls = {...acceptedControls};
+    const rendersShadows = !(controls.autoUpdate === false && controls.needsUpdate === false);
     const nodes = [], lightSources = [], casters = new Set(), stack = [root], shadowMaterials = new Map(), materialTextures = new Set();
     while (stack.length) {
       const source = stack.pop(); nodes.push(source);
@@ -79,7 +82,7 @@ export function createThreePassShadows(T) {
           const shadow = source.shadow, kind = source.isDirectionalLight ? 'directional' : source.isSpotLight ? 'spot' : 'point';
           const prototype = shadowSources[kind] ??= new (shadowType(source))().shadow;
           const camera = data(shadow, 'camera'), Camera = source.isDirectionalLight ? T.OrthographicCamera : T.PerspectiveCamera;
-          if (!plain(shadow) || shadow.autoUpdate === false || Object.getPrototypeOf(shadow) !== Object.getPrototypeOf(prototype) ||
+          if (!plain(shadow) || Object.getPrototypeOf(shadow) !== Object.getPrototypeOf(prototype) ||
               ['updateMatrices', '_updateMatrix', 'getCamera', 'getFrustum', 'getViewport', 'getViewportCount', 'getFrameExtents'].some(key => data(shadow, key) !== data(prototype, key)) ||
               !(camera instanceof Camera) || !plain(camera) || camera.parent !== null || camera.children.length ||
               camera.updateProjectionMatrix !== Camera.prototype.updateProjectionMatrix ||
@@ -90,7 +93,7 @@ export function createThreePassShadows(T) {
               shadow._viewportCount !== 1 || shadow._frameExtents.x !== 1 || shadow._frameExtents.y !== 1 ||
               shadow._viewports.length !== 1 || ['x', 'y', 'z', 'w'].some((key, i) => data(shadow._viewports[0], key) !== [0, 0, 1, 1][i]) ||
               !source.isPointLight && (!(source.target instanceof T.Object3D) || !plain(source.target)))
-            fail('Captured pass shadows require ordinary updating shadow cameras and viewports');
+            fail('Captured pass shadows require ordinary shadow cameras and viewports');
           if (![shadow.mapSize.x, shadow.mapSize.y].every(v => Number.isSafeInteger(v) && v > 0))
             fail('Captured pass shadow maps require positive integer dimensions');
           // r186's point-VSM skip depends on the owner's previous map type.
@@ -156,10 +159,18 @@ export function createThreePassShadows(T) {
       if (texture instanceof T.Texture && textureSources.has(texture.source) && textureSources.get(texture.source) !== texture)
         fail('Captured shadow Source aliases require per-draw ordered texture histories');
     }
-    const values = nodes.length * 28 + lightSources.length * 161 + shadowMaterials.size * 18 + materialTextures.size * 32;
+    const values = nodes.length * 28 + lightSources.length * 240 + shadowMaterials.size * 18 + materialTextures.size * 32;
     if (values > maxValues) fail('Pending pass shadow snapshot capacity exceeded');
-    const controls = {enabled: true, type: settings.type, autoUpdate: true, needsUpdate: settings.needsUpdate === true};
-    return {values, casters, capture(instanceFrame, camera, {captureTexture = null} = {}) {
+    return {values, casters,
+      selectCasters(visibility, layers, camera) {
+        // Frozen maps do not read off-camera caster geometry. Use the same
+        // accepted visibility/LOD and light layers as the color projection.
+        return rendersShadows && lightSources.some(source => visibility.get(source) &&
+          (layers.get(source) & camera.layers.mask) !== 0 && source.castShadow &&
+          !(source.isPointLight && controls.type === T.VSMShadowMap) &&
+          !(source.shadow.autoUpdate === false && source.shadow.needsUpdate === false)) ? casters : null;
+      },
+      capture(instanceFrame, camera, {captureTexture = null} = {}) {
       const objects = new Map(), lightPackets = [], nodePackets = [], visibility = new Map();
       for (const source of nodes) {
         const view = source.isLight ? lightView(source) : objectView(source);
@@ -187,9 +198,16 @@ export function createThreePassShadows(T) {
           for (const key of cameraFields) if (sourceCamera[key] !== undefined) camera[key] = sourceCamera[key];
           camera.view = sourceCamera.view && {...sourceCamera.view};
           camera.up.copy(sourceCamera.up); camera.scale.copy(sourceCamera.scale);
+          camera.position.copy(sourceCamera.position); camera.quaternion.copy(sourceCamera.quaternion);
+          camera.matrix.copy(sourceCamera.matrix); camera.matrixWorld.copy(sourceCamera.matrixWorld);
+          camera.matrixWorldInverse.copy(sourceCamera.matrixWorldInverse);
           camera.projectionMatrix.copy(sourceCamera.projectionMatrix);
           camera.projectionMatrixInverse.copy(sourceCamera.projectionMatrixInverse);
-          packet.shadow = {camera, mapSize: new T.Vector2(Math.min(maxTextureSize, shadow.mapSize.x), Math.min(maxTextureSize, shadow.mapSize.y)),
+          const update = rendersShadows && !(shadow.autoUpdate === false && shadow.needsUpdate === false);
+          packet.shadow = {camera, update, autoUpdate: shadow.autoUpdate, needsUpdate: shadow.needsUpdate,
+            matrix: new T.Matrix4().copy(shadow.matrix),
+            mapSize: update ? new T.Vector2(Math.min(maxTextureSize, shadow.mapSize.x), Math.min(maxTextureSize, shadow.mapSize.y))
+              : new T.Vector2().copy(shadow.mapSize),
             updateMatrices: shadow.updateMatrices,
             fields: Object.fromEntries(shadowFields.map(key => [key, shadow[key]]))};
         }
@@ -200,7 +218,7 @@ export function createThreePassShadows(T) {
       // Match the program owner's caster scan, including off-camera casters
       // and VSM receivers. Hidden/unselected materials must not establish an
       // upload version merely because their maps appear in the scene graph.
-      if (selectedLights.some(packet => packet.shadow && !(packet.source.isPointLight && controls.type === T.VSMShadowMap)))
+      if (selectedLights.some(packet => packet.shadow?.update && !(packet.source.isPointLight && controls.type === T.VSMShadowMap)))
         for (const packet of nodePackets) if (casters.has(packet.source) && packet.visible && (packet.mask & camera.layers.mask) !== 0) {
           const geometry = instanceFrame?.geometries.get(packet.source) ?? packet.source.geometry;
           const materials = Array.isArray(packet.material) ? geometry.groups.map(group => packet.material[group.materialIndex]) : [packet.material];
@@ -236,6 +254,9 @@ export function createThreePassShadows(T) {
         release() { if (!released) { released = true; for (const input of inputs.values()) input.release(); } },
         install() {
           if (released) fail('Captured pass shadows were released before submission');
+          // A preparation retry must replay the accepted request even if an
+          // earlier submit attempt consumed the private one-shot flag.
+          Object.assign(controls, acceptedControls);
           for (const packet of nodePackets) {
             const view = packet.view, geometry = instanceFrame?.objects.get(packet.source);
             view.visible = packet.visible; view.layers.mask = packet.mask; view.children = packet.children.map(child => objects.get(child));
@@ -275,7 +296,9 @@ export function createThreePassShadows(T) {
             if (packet.groundColor) packet.view.groundColor.copy(packet.groundColor);
             if (packet.target) packet.view.target.matrixWorld.copy(packet.target);
             if (packet.shadow) {
-              Object.assign(packet.view.shadow, packet.shadow.fields, {camera: packet.shadow.camera, autoUpdate: true, needsUpdate: true});
+              Object.assign(packet.view.shadow, packet.shadow.fields, {camera: packet.shadow.camera,
+                autoUpdate: packet.shadow.autoUpdate, needsUpdate: packet.shadow.needsUpdate});
+              packet.view.shadow.matrix.copy(packet.shadow.matrix);
               packet.view.shadow.mapSize.copy(packet.shadow.mapSize);
             }
           }
@@ -287,7 +310,7 @@ export function createThreePassShadows(T) {
           // Publish the source's camera/matrix and update-flag effects only
           // after the request is accepted. Execution uses private cameras and
           // never overwrites a subsequent application's light/camera edit.
-          for (const packet of selectedLights) if (packet.shadow) {
+          for (const packet of selectedLights) if (packet.shadow?.update) {
             const shadow = packet.source.shadow;
             shadow.mapSize.copy(packet.shadow.mapSize);
             shadow.camera._reversedDepth = reversedDepth;
@@ -311,7 +334,7 @@ export function createThreePassShadows(T) {
             } else packet.shadow.updateMatrices.call(shadow, packet.source);
             shadow.needsUpdate = false;
           }
-          if (selectedLights.some(packet => packet.shadow)) settings.needsUpdate = false;
+          if (rendersShadows && selectedLights.some(packet => packet.shadow)) settings.needsUpdate = false;
           published = true;
         },
       };

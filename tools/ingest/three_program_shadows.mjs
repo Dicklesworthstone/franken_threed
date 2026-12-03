@@ -119,6 +119,36 @@ function scoped(device, operation) {
   return {value, error, errors};
 }
 
+/** Physical shadow maps belong to the source renderer, not a destination's
+ * scene/program owner. Frozen maps and public depth samplers can be consumed
+ * by another target after the producer's local owner has been disposed.
+ * Keep source-disposed generations resident for accepted queued draws, as the
+ * individual shadow owners did; the renderer releases the shared residency. */
+export function createThreeProgramShadowState({three: T}) {
+  const maps = new Map(), colorBindings = new Map();
+  let disposed = false;
+  function destroy(map) {
+    map.texture.destroy();
+    if (map.vsm) {
+      map.vsm.map.destroy(); map.vsm.pass.destroy(); map.vsm.passDepth.destroy();
+      colorBindings.delete(map.vsm.texture);
+      if (map.vsm.passTexture) colorBindings.delete(map.vsm.passTexture);
+    }
+  }
+  return {
+    maps, colorBindings, previousType: T.PCFShadowMap,
+    get disposed() { return disposed; },
+    binding: texture => maps.get(texture)?.binding ?? colorBindings.get(texture),
+    destroy,
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      for (const map of maps.values()) destroy(map);
+      maps.clear(); colorBindings.clear();
+    },
+  };
+}
+
 /** support: createThreeProgramSupport(); bindingOf(texture) -> {view, sampler, sampleType};
  * sourceOf(object, wireframe) -> the attribute source a program reads, including
  * the scene's derived edge index when wireframe is true. Indexed points keep
@@ -128,7 +158,7 @@ function scoped(device, operation) {
 export function createThreeProgramShadows({three: T, device, support, bindingOf, sourceOf = (o, wireframe) => {
   if (wireframe) fail('CASTER', 'Wireframe shadows require the source edge-index adapter');
   return o.geometry;
-}, clipping = () => null, updateObject = () => {}, captureBatch = null, instanceHistory = null,
+}, clipping = () => null, updateObject = () => {}, captureBatch = null, instanceHistory = null, shadowState = null,
   sourceAttributeCallbacks = true, label = 'f3d-program-shadows',
   maxDraws = 4096, maxGeometryBytes = 256 * 1024 * 1024}) {
   const maxTextureSize = device.limits.maxTextureDimension2D ?? 8192;
@@ -139,8 +169,11 @@ export function createThreeProgramShadows({three: T, device, support, bindingOf,
   const cubeUps = [new T.Vector3(0, -1, 0), new T.Vector3(0, -1, 0), new T.Vector3(0, 0, 1), new T.Vector3(0, 0, -1), new T.Vector3(0, -1, 0), new T.Vector3(0, -1, 0)];
   const projScreenMatrix = new T.Matrix4(), lightPositionWorld = new T.Vector3(), lookTarget = new T.Vector3();
   const shadowMapSize = new T.Vector2(), viewportSize = new T.Vector2(), viewport = new T.Vector4();
-  let previousType = T.PCFShadowMap, disposed = false;
-  const maps = new Map(), geometries = new Map(), records = new Map(), lost = new Promise(() => {}), identityCamera = new T.Camera();
+  const ownsShadowState = shadowState === null;
+  shadowState ??= createThreeProgramShadowState({three: T});
+  const {maps, colorBindings} = shadowState;
+  let disposed = false;
+  const geometries = new Map(), records = new Map(), lost = new Promise(() => {}), identityCamera = new T.Camera();
   const meshFail = (code, message) => { throw new ThreeProgramShadowError(code.replace(/^ANIMATION_RENDER_/, ''), message); };
   const meshes = createProgramMeshes({device, format: null, depthFormat: DEPTH_FORMAT, sampleCount: 1, maxDraws, label, fail: meshFail, scoped, lost});
   // ---- VSM blur (WebGLShadowMap's shadowMaterialVertical/Horizontal + VSMPass) --
@@ -153,7 +186,7 @@ export function createThreeProgramShadows({three: T, device, support, bindingOf,
   const fullScreenTri = new T.BufferGeometry();
   fullScreenTri.setAttribute('position', new T.BufferAttribute(new Float32Array([-1, -1, 0.5, 3, -1, 0.5, -1, 3, 0.5]), 3));
   const fullScreenMesh = new T.Mesh(fullScreenTri, shadowMaterialVertical);
-  const blurGeometries = new Map(), colorBindings = new Map();
+  const blurGeometries = new Map();
   const isVSMTarget = target => target.isWebGLCubeRenderTarget !== true && target.texture.format === T.RGFormat;
 
   const ids = new WeakMap();
@@ -163,10 +196,10 @@ export function createThreeProgramShadows({three: T, device, support, bindingOf,
   // unrelated geometries, so the residency's identity is part of the key.
   const recordKey = (compiled, gpu, geometry, glRaster, textures) =>
     [compiled.key, idOf(gpu), geometry.signature, JSON.stringify(glRaster), ...textures.map(t => idOf(t.view) + ':' + idOf(t.sampler))].join('\u0001');
-  const live = () => { if (disposed) fail('DISPOSED', 'Program shadow owner is disposed'); };
+  const live = () => { if (disposed || shadowState.disposed) fail('DISPOSED', 'Program shadow owner is disposed'); };
   const normalizedType = settings => settings.type === T.PCFSoftShadowMap ? T.PCFShadowMap : settings.type;
   const reversedDepth = () => support.state().reversedDepthBuffer === true;
-  const runs = settings => settings.enabled === true && (settings.autoUpdate !== false || settings.needsUpdate === true);
+  const runs = settings => settings.enabled === true && !(settings.autoUpdate === false && settings.needsUpdate === false);
   const updates = light => !(light.shadow.autoUpdate === false && light.shadow.needsUpdate === false);
 
   // ---- WebGLShadowMap.getDepthMaterial (port) ------------------------------
@@ -271,8 +304,7 @@ export function createThreeProgramShadows({three: T, device, support, bindingOf,
     return true;
   }
   function destroyMap(m) {
-    m.texture.destroy();
-    if (m.vsm) { m.vsm.map.destroy(); m.vsm.pass.destroy(); m.vsm.passDepth.destroy(); colorBindings.delete(m.vsm.texture); if (m.vsm.passTexture) colorBindings.delete(m.vsm.passTexture); }
+    shadowState.destroy(m);
   }
   /** shadow.mapPass, created and sized as VSMPass does; it binds the owned RG16F pass texture. */
   function mapPassOf(shadow, m) {
@@ -478,7 +510,7 @@ export function createThreeProgramShadows({three: T, device, support, bindingOf,
     live();
     const type = normalizedType(settings);
     if (!runs(settings) || lights.length === 0) return;
-    const typeChanged = previousType !== type;
+    const typeChanged = shadowState.previousType !== type;
     for (const light of lights) {
       if (light.shadow === undefined || !updates(light)) continue;
       if (allocate(light, type, typeChanged) === false) continue;
@@ -488,10 +520,10 @@ export function createThreeProgramShadows({three: T, device, support, bindingOf,
       scene.traverse(object => {
         if (object.material) for (const m of Array.isArray(object.material) ? object.material : [object.material]) m.needsUpdate = true;
       });
-      previousType = type;
+      shadowState.previousType = type;
     }
     for (const light of lights) {
-      if (light.shadow === undefined || !light.shadow.map) continue;
+      if (light.shadow === undefined || !light.shadow.map || !updates(light)) continue;
       const pending = [];
       casters(scene, camera, light, type, null, (object, material) => pending.push([object, material]));
       // The shared depth/distance material is re-stated per caster (as each
@@ -521,7 +553,7 @@ export function createThreeProgramShadows({three: T, device, support, bindingOf,
       settings.type = T.PCFShadowMap;
     }
     const type = settings.type;
-    if (previousType !== type) fail('PREPARE', 'Shadow map type changed; call prepare()');
+    if (shadowState.previousType !== type) fail('PREPARE', 'Shadow map type changed; call prepare()');
     meshes.begin(); blurMeshes.begin();
     const passes = [];
     for (const light of lights) {
@@ -592,7 +624,7 @@ export function createThreeProgramShadows({three: T, device, support, bindingOf,
       }
       shadow.needsUpdate = false;
     }
-    previousType = type;
+    shadowState.previousType = type;
     settings.needsUpdate = false;
     const depthClearValue = reversedDepth() ? 0 : 1;
     return () => submit(passes, depthClearValue);
@@ -705,12 +737,11 @@ export function createThreeProgramShadows({three: T, device, support, bindingOf,
   return Object.freeze({
     prepare, render,
     /** Receiver binding of a shadow map's depth texture, or undefined. */
-    binding: texture => maps.get(texture)?.binding ?? colorBindings.get(texture),
+    binding: texture => shadowState.binding(texture),
     scanTextures,
     dispose() {
       disposed = true;
-      for (const m of maps.values()) destroyMap(m);
-      maps.clear();
+      if (ownsShadowState) shadowState.dispose();
       for (const gpu of blurGeometries.values()) gpu.dispose();
       blurGeometries.clear(); blurMeshes.dispose(); fullScreenTri.dispose();
       shadowMaterialVertical.dispose(); shadowMaterialHorizontal.dispose();

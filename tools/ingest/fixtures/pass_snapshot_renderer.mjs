@@ -9,6 +9,7 @@ export {passFixture};
 export const createThreeProgramSupport = options => ({...options, dispose() {}});
 export const createThreeProgramPMREM = () => {};
 export const createThreeProgramShadows = () => {};
+export const createThreeProgramShadowState = () => ({binding: () => undefined, dispose() {}});
 const boundary = () => Object.assign(new Error('prepare required'), {code: 'THREE_SCENE_PREPARE'});
 async function gate(device, signal) {
   if (!device.prepareGate) return;

@@ -1492,8 +1492,26 @@ Point-cloud casters and receiver-only VSM Points remain explicit refusals for
 required shadow capture: their generated commands matched the source, but the
 Basic/SSAA browser comparison exposed a receiver-shadow pixel discrepancy.
 This boundary does not change ordinary program point rendering.
-Frozen shadow histories, custom shadow cameras/materials/callbacks and clipping
-also remain explicit refusals for required shadow capture.
+
+Captured passes retain frozen and manually updated shadow histories at both
+the renderer and light levels. Each accepted call keeps its update flags,
+shadow matrix and complete shadow-camera pose. A one-shot update publishes the
+source's flag/camera effects before the next synchronous pass call; a frozen
+call leaves those effects alone. Shadow-only off-camera geometry and textures
+do not acknowledge uploads until an update actually reads them. The update
+selection uses accepted ancestor visibility, light layers and automatic LOD
+results, so an excluded light cannot consume a frozen caster's pending upload.
+Cold frozen
+directional, spot and point lights wait for an update before allocating a map.
+
+Physical program-shadow maps belong to the renderer and are shared across its
+scene/target owners. A frozen receiver on another target, or an explicit sample
+of a public shadow depth/color texture in a later scene, reads the same GPU
+image. Disposing the producing target does not invalidate queued consumers.
+Retained map generations survive source disposal and are released with the
+renderer; target disposal releases only its local programs and geometry.
+Custom shadow cameras/materials/callbacks and clipping remain explicit
+refusals for required shadow capture.
 Their existing ordinary rendering routes retain their separate support.
 
 The captured-shadow, deformation and ordinary program-shadow suites exercise
@@ -1502,10 +1520,9 @@ source camera effects. The browser comparison accepts
 `F3D_PASS_SHADOW_MAPS=basic,vsm`. A Chrome 158 SwiftShader Basic/SSAA run
 compared five accepted frames for each of Line, LineSegments, LineLoop and
 wireframe casters against pinned source Three.js. All four stayed within
-the existing full-image tolerances; isolated receiver-shadow checks also passed
-for Line, LineSegments and LineLoop. The wireframe isolated-receiver assertion
-was not reached after the separate Points case failed. The instanced baseline
-matched exactly.
+the existing full-image tolerances. A subsequent four-kind run passed all
+isolated receiver-shadow checks, including wireframe, with zero pixels over
+tolerance and no GPU/browser errors. The instanced baseline matched exactly.
 The broader VSM/TAA browser matrix was interrupted by an executor outage and
 is not verified. Software rasterization establishes no hardware-performance
 claim.
@@ -1529,6 +1546,17 @@ covers SSAA/TAA with instanced, skinned, morphing, line and wireframe casters,
 including an isolated receiver-shadow comparison. The verified browser scope
 is the Basic/SSAA subset above; broader pixel coverage and hardware performance
 remain unmeasured.
+
+`three_renderer_postprocessing_shadow_updates.test.mjs` compares manual update
+flags and public camera/matrix effects against the unchanged pinned
+`WebGLShadowMap`. Recording-device checks verify queued receiver matrices,
+independent global/light gates, cold maps, unconsumed upload ranges, physical
+map identity across targets, producer disposal and public depth sampling.
+The browser harness also accepts `F3D_PASS_SHADOW_UPDATES=renderer,light` for
+64x64 Basic/SSAA initial, frozen, requested-refresh, target-switch and isolated
+receiver frames. That mode passed syntax checking and review; its first browser
+execution ended with exit 137 before producing a result. Manual-shadow pixel
+parity is therefore not yet established.
 
 Rigid `InstancedMesh` objects with ordinary Float32 matrix and RGB color streams
 now participate in these captures, including the verified AO and outline scene

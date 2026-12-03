@@ -926,8 +926,7 @@ test('accepted reversed-depth shadows publish the source camera convention and k
 });
 
 test('required shadow capture refuses unproven histories and hooks before resource retention', async t => {
-  for (const mutate of [f => { f.renderer.shadowMap.autoUpdate = false; }, f => { f.light.shadow.autoUpdate = false; },
-    f => { f.mesh.material.clippingPlanes = [new T.Plane(new T.Vector3(1, 0, 0), 0)]; },
+  for (const mutate of [f => { f.mesh.material.clippingPlanes = [new T.Plane(new T.Vector3(1, 0, 0), 0)]; },
     f => { f.mesh.onBeforeShadow = () => {}; },
     f => {
       const points = new T.Points(f.mesh.geometry, new T.PointsMaterial()); points.castShadow = true;

@@ -1,5 +1,6 @@
 // Pinned SSAA/TAA loops with queued deformation, line and wireframe shadows.
 // Both color and receiver-shadow pixels use the actual WebGL source oracle.
+// F3D_PASS_SHADOW_UPDATES=renderer,light selects a small manual-update SSAA proof.
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {mkdtemp, readFile, writeFile} from 'node:fs/promises';
@@ -27,10 +28,12 @@ const select = (value, allowed) => {
   assert.ok(selected.length && selected.every(name => allowed.includes(name)), `Expected one or more of ${allowed}`);
   return [...new Set(selected)];
 };
-const kinds = select(process.env.F3D_PASS_SHADOW_KINDS,
+const manualScopes = process.env.F3D_PASS_SHADOW_UPDATES
+  ? select(process.env.F3D_PASS_SHADOW_UPDATES, ['renderer', 'light']) : [];
+const kinds = manualScopes.length ? ['instanced'] : select(process.env.F3D_PASS_SHADOW_KINDS,
   ['instanced', 'skinned', 'morph', 'line', 'segments', 'loop', 'wireframe']);
-const effects = select(process.env.F3D_PASS_SHADOW_EFFECTS, ['ssaa', 'taa']);
-const maps = select(process.env.F3D_PASS_SHADOW_MAPS, ['basic', 'vsm']);
+const effects = manualScopes.length ? ['ssaa'] : select(process.env.F3D_PASS_SHADOW_EFFECTS, ['ssaa', 'taa']);
+const maps = manualScopes.length ? ['basic'] : select(process.env.F3D_PASS_SHADOW_MAPS, ['basic', 'vsm']);
 const three = pathToFileURL(path.join(upstream, 'build/three.module.js')).href;
 const names = ['EffectComposer', 'SSAARenderPass', 'TAARenderPass', 'ShaderPass'];
 const imports = Object.fromEntries(names.map(name => [name,
@@ -88,7 +91,7 @@ async function capture(mode) {
     page.on('pageerror', error => browserErrors.push(String(error)));
     page.on('console', message => { if (message.type() === 'error') browserErrors.push(message.text()); });
     await page.goto(`http://127.0.0.1:${server.address().port}/`);
-    const result = await page.evaluate(async ({mode, kinds, effects, maps}) => {
+    const result = await page.evaluate(async ({mode, kinds, effects, maps, manualScopes}) => {
       const {T, EffectComposer, SSAARenderPass, TAARenderPass, ShaderPass, CopyShader} = await import(`/${mode}.mjs`);
       const renderer = new T.WebGLRenderer({antialias: false}), errors = [], frames = [], observations = [];
       document.body.appendChild(renderer.domElement);
@@ -97,10 +100,13 @@ async function capture(mode) {
           await renderer.init();
           renderer._device.addEventListener('uncapturederror', event => errors.push(event.error.message));
         }
-        renderer.setSize(96, 64, false); renderer.outputColorSpace = T.LinearSRGBColorSpace; renderer.toneMapping = T.NoToneMapping;
+        const width = manualScopes.length ? 64 : 96, height = 64;
+        renderer.setSize(width, height, false); renderer.outputColorSpace = T.LinearSRGBColorSpace; renderer.toneMapping = T.NoToneMapping;
         renderer.shadowMap.enabled = true;
         renderer.setClearColor(0x102030, 1);
-        for (const map of maps) for (const kind of kinds) for (const family of effects) {
+        for (const map of maps) for (const kind of kinds) for (const family of effects)
+        for (const scope of manualScopes.length ? manualScopes : ['automatic']) {
+          const label = `${map}/${kind}/${family}${scope === 'automatic' ? '' : `/${scope}`}`;
           renderer.shadowMap.type = map === 'vsm' ? T.VSMShadowMap : T.BasicShadowMap;
           const scene = new T.Scene(), camera = new T.OrthographicCamera(-2.25, 2.25, 1.5, -1.5, .1, 20);
           camera.position.z = 6; camera.updateMatrixWorld();
@@ -111,6 +117,8 @@ async function capture(mode) {
           sun.shadow.mapSize.set(128, 128); sun.shadow.bias = -.0001;
           Object.assign(sun.shadow.camera, {left: -5, right: 5, top: 4, bottom: -4, near: .1, far: 20});
           sun.shadow.camera.updateProjectionMatrix(); scene.add(sun, sun.target, new T.AmbientLight(0xffffff, .15));
+          const controls = scope === 'renderer' ? renderer.shadowMap : sun.shadow;
+          if (scope !== 'automatic') { controls.autoUpdate = false; controls.needsUpdate = true; }
           const makeCaster = offscreen => {
             const color = offscreen ? 0x80b461 : 0xd16b33;
             let geometry, material;
@@ -186,23 +194,54 @@ async function capture(mode) {
           const frustum = new T.Frustum().setFromProjectionMatrix(new T.Matrix4().multiplyMatrices(camera.projectionMatrix,
             camera.matrixWorldInverse), T.WebGLCoordinateSystem);
           if (hidden.mesh.intersectsFrustum(frustum)) throw Error(`${kind}: shadow-only caster must be outside the color view`);
-          const target = new T.WebGLRenderTarget(96, 64, {type: T.HalfFloatType});
+          const target = new T.WebGLRenderTarget(width, height, {type: T.HalfFloatType});
           const composer = new EffectComposer(renderer, target); composer.renderToScreen = false;
           const effect = family === 'ssaa' ? new SSAARenderPass(scene, camera) : new TAARenderPass(scene, camera);
           effect.sampleLevel = 1; effect.unbiased = true; composer.addPass(effect);
-          const output = new T.WebGLRenderTarget(96, 64), copy = new ShaderPass(CopyShader);
+          const output = new T.WebGLRenderTarget(width, height), copy = new ShaderPass(CopyShader);
           const cameraState = () => ({projection: camera.projectionMatrix.elements.slice(),
             inverse: camera.projectionMatrixInverse.elements.slice(), viewEnabled: camera.view?.enabled === true});
-          const snapshot = name => {
-            composer.render(.016);
+          const snapshot = (name, activeComposer = composer) => {
+            activeComposer.render(.016);
             if (camera.view?.enabled) throw Error(`${kind}/${family}: pass leaked a camera jitter`);
-            copy.render(renderer, output, composer.readBuffer);
-            const frame = {name: `${map}/${kind}/${family}/${name}`, width: 96, height: 64, camera: cameraState()}; frames.push(frame);
-            const pixels = new Uint8Array(96 * 64 * 4);
-            return renderer.readRenderTargetPixelsAsync(output, 0, 0, 96, 64, pixels)
+            copy.render(renderer, output, activeComposer.readBuffer);
+            const frame = {name: `${label}/${name}`, width, height, camera: cameraState()}; frames.push(frame);
+            const pixels = new Uint8Array(width * height * 4);
+            return renderer.readRenderTargetPixelsAsync(output, 0, 0, width, height, pixels)
               .then(() => { frame.pixels = Array.from(pixels); });
           };
           try {
+            if (scope !== 'automatic') {
+              const checkpoints = [];
+              const manualSnapshot = async (name, activeComposer = composer) => {
+                const pending = snapshot(name, activeComposer);
+                checkpoints.push({name, needsUpdate: controls.needsUpdate});
+                if (controls.needsUpdate) throw Error(`${label}/${name}: one-shot request was not consumed synchronously`);
+                await pending;
+              };
+              await manualSnapshot('initial');
+              // This object cannot change color pixels directly. Its moved
+              // shadow must remain frozen until the explicit refresh below.
+              hidden.mesh.position.y += .7; scene.updateMatrixWorld(true);
+              await manualSnapshot('frozen');
+              controls.needsUpdate = true;
+              await manualSnapshot('refresh');
+              const nextTarget = new T.WebGLRenderTarget(width, height, {type: T.HalfFloatType});
+              const nextComposer = new EffectComposer(renderer, nextTarget); nextComposer.renderToScreen = false;
+              const nextEffect = new SSAARenderPass(scene, camera);
+              nextEffect.sampleLevel = 1; nextEffect.unbiased = true; nextComposer.addPass(nextEffect);
+              try {
+                hidden.mesh.position.y -= 1.4; scene.updateMatrixWorld(true);
+                // A fresh SSAA pass owns a different sample target, but must
+                // sample the same frozen physical shadow map.
+                await manualSnapshot('target-switch', nextComposer);
+                hidden.mesh.castShadow = false; controls.needsUpdate = true;
+                await manualSnapshot('no-offscreen-shadow', nextComposer);
+                if (mode === 'candidate') await renderer.waitForGPU();
+                observations.push({name: label, checkpoints});
+              } finally { nextEffect.dispose(); nextComposer.dispose(); }
+              continue;
+            }
             await snapshot('cold');
             hidden.mesh.castShadow = false; await snapshot('no-offscreen-shadow'); hidden.mesh.castShadow = true;
             const pending = [];
@@ -228,6 +267,7 @@ async function capture(mode) {
             accumulateIndex: effect.accumulateIndex ?? null});
             if (mode === 'candidate') await renderer.waitForGPU();
           } finally {
+            renderer.shadowMap.autoUpdate = true; renderer.shadowMap.needsUpdate = false;
             copy.dispose(); output.dispose(); effect.dispose(); composer.dispose(); sun.shadow.dispose();
             floor.geometry.dispose(); floor.material.dispose();
             for (const {mesh} of casters) { mesh.geometry.dispose(); mesh.material.dispose(); mesh.skeleton?.dispose(); mesh.dispose?.(); }
@@ -238,7 +278,7 @@ async function capture(mode) {
           nativeDrawCalls: renderer.info.f3d?.nativeDrawCalls ?? null};
       } catch (error) { return {failure: error.stack, frames, observations, errors}; }
       finally { renderer.dispose(); }
-    }, {mode, kinds, effects, maps});
+    }, {mode, kinds, effects, maps, manualScopes});
     result.browserVersion = browser.version(); result.browserErrors = browserErrors;
     return result;
   } finally { await browser.close(); }
@@ -250,14 +290,14 @@ try {
   for (const [name, result] of Object.entries({source, candidate})) {
     assert.equal(result.failure, undefined, `${name}: ${result.failure}; ${dir}/results.json`);
     assert.deepEqual(result.errors, [], name); assert.deepEqual(result.browserErrors, [], name);
-    for (const observation of result.observations)
+    for (const observation of result.observations) if (observation.edited)
       assert.deepEqual(observation.afterDrain, observation.edited, `${name}/${observation.name}: draining must not restore an old public pose`);
   }
   assert.equal(candidate.route, 'general-webgpu'); assert.ok(candidate.nativeDrawCalls > 0);
   assert.deepEqual(candidate.observations, source.observations); assert.equal(candidate.frames.length, source.frames.length);
   const shadowRegions = [];
   for (let index = 0; index < source.frames.length; index += 5) {
-    const frame = source.frames[index], clear = source.frames[index + 1], changed = new Set();
+    const frame = source.frames[index], clear = source.frames[index + (manualScopes.length ? 4 : 1)], changed = new Set();
     for (let pixel = 0; pixel < frame.width * frame.height; pixel++)
       if (Math.max(...[0, 1, 2].map(channel => clear.pixels[pixel * 4 + channel] - frame.pixels[pixel * 4 + channel])) > 32)
         changed.add(pixel);
@@ -275,8 +315,19 @@ try {
       Math.abs(frame.pixels[pixel * 4 + channel] - candidate.frames[index].pixels[pixel * 4 + channel]) > 12)) over++;
     assert.ok(over / interior.length <= .02, `${frame.name}: ${over}/${interior.length} receiver-shadow pixels exceed existing tolerance`);
     shadowRegions.push({checkpoint: frame.name, receiverShadowPixels: interior.length, pixelsOverTolerance: over});
-    assert.notDeepEqual(source.frames[index + 2].pixels, source.frames[index + 3].pixels,
-      `${frame.name}: source pose/count changes must affect pixels`);
+    if (manualScopes.length) {
+      for (const [name, result] of Object.entries({source, candidate})) {
+        assert.deepEqual(result.frames[index + 1].pixels, result.frames[index].pixels,
+          `${name}/${frame.name}: moving an offscreen caster must not change a frozen shadow`);
+        assert.deepEqual(result.frames[index + 3].pixels, result.frames[index + 2].pixels,
+          `${name}/${frame.name}: switching targets must retain the refreshed shadow`);
+      }
+      assert.notDeepEqual(source.frames[index + 2].pixels, source.frames[index].pixels,
+        `${frame.name}: a requested source shadow update must affect pixels`);
+    } else {
+      assert.notDeepEqual(source.frames[index + 2].pixels, source.frames[index + 3].pixels,
+        `${frame.name}: source pose/count changes must affect pixels`);
+    }
   }
   const results = source.frames.map((reference, i) => {
     const actual = candidate.frames[i]; assert.equal(actual.name, reference.name);
@@ -295,7 +346,8 @@ try {
       `${reference.name}: ${over} pixels exceed existing WebGL tolerance (max ${maxError}); ${dir}/results.json`);
     return {checkpoint: reference.name, maxError, differingBytes, pixelsOverTolerance: over};
   });
-  console.log(JSON.stringify({case: 'program_postprocessing_shadows', status: 'pass', results, shadowRegions,
+  console.log(JSON.stringify({case: manualScopes.length ? 'program_postprocessing_manual_shadows' : 'program_postprocessing_shadows',
+    status: 'pass', results, shadowRegions,
     rgbaBytes: source.frames.reduce((sum, frame) => sum + frame.pixels.length, 0), channelTolerance: 12, pixelBudget: .02,
     route: candidate.route, nativeDrawCalls: candidate.nativeDrawCalls, gpuErrors: 0, browserErrors: 0,
     browserVersion: candidate.browserVersion, sourcePin: pin}));

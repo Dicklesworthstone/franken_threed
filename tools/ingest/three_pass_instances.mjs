@@ -55,7 +55,7 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
     }
     return state;
   }
-  function capture(root, camera, frame, {maxValues = 1048576, sortObjects = true, required = true, captureTexture = null, shadowCasters = null} = {}) {
+  function capture(root, camera, frame, {maxValues = 1048576, sortObjects = true, required = true, captureTexture = null, shadowCasters = null, selectShadowCasters = null} = {}) {
     if (!frame?.objects?.size) return null;
     const candidates = new Map(), deformationObjects = new Set(), skeletonSources = new Set();
     for (const source of frame.objects.keys()) {
@@ -167,7 +167,14 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
       geometries.set(object, candidate.geometry);
       if (candidate.instanced)
         for (const attribute of [object.instanceMatrix, object.instanceColor]) if (attribute) bytes += attribute.array.byteLength;
-      if (visible && object.layers.test(camera.layers)) {
+    }
+    // Light selection needs the complete accepted hierarchy, including private
+    // LOD results. Resolve it before a shadow-only object can acknowledge an
+    // upload: a hidden or layer-excluded updating light cannot thaw a map.
+    if (selectShadowCasters) shadowCasters = selectShadowCasters(visibility, layers, camera);
+    for (const object of geometries.keys()) {
+      const candidate = candidates.get(object);
+      if (visibility.get(object) && (layers.get(object) & camera.layers.mask) !== 0) {
         const colorVisible = !object.frustumCulled || object.intersectsFrustum(frustum);
         if (colorVisible) colorSelected.add(object);
         // Shadows project the whole caster set from the light. An object outside
