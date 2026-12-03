@@ -57,3 +57,34 @@ The suite asserts actual Wasm execution and source-equivalent observations.
 Node/Wasm checks cover actual compiled kernels and emitted Rollup applications;
 they do not establish browser or physical-device rendering/performance results.
 No speedup has been measured.
+
+## Bounds of skinned meshes
+
+The same build option also specializes the complete vertex loops in the pinned
+`SkinnedMesh.computeBoundingBox()` and `SkinnedMesh.computeBoundingSphere()`.
+These bounds use the current CPU skinning pose, which applications update for
+animated culling, picking and synchronous bounds observations. Each admitted
+scan executes one Wasm transaction using the live position, skin-index and
+skin-weight attributes, bone world matrices, inverse binds and mesh bind
+matrices. It does not require a prior `Skeleton.update()` or read a stale GPU
+palette. The build report exposes `libraryKernels.skinnedBounds`.
+
+The compiler derives the skinning and box/sphere recurrences from the pinned
+methods. It preserves their f64 operation order, non-normalized weight sums,
+homogeneous-coordinate handling and incremental sphere expansion. The source
+allocation and `makeEmpty()` prefix stay in place. Successful execution updates
+the existing public bounds and all affected private vectors/matrix, including
+scratch values exposed by earlier method overrides; identities stay unchanged.
+
+The initial profile accepts ordinary contiguous, unnormalized attributes on
+fixed, unshared numeric storage. Morph targets, interleaved or normalized
+attributes, custom accessors/methods, modified iterator protocols, unsafe aliases
+and unsupported ownership retain the original loop. Native failure or NaN
+results publish no speculative bounds or scratch changes. The original loop
+then preserves its own partial effects and exceptions. A zero-vertex scan keeps
+the source empty bounds without consulting skin or skeleton data.
+
+`skinned_bounds.test.mjs` compares the native path with the pinned source using
+real Wasm and source/core module imports. This remains a guarded CPU
+specialization with packing and publication costs, not a new skinning API,
+whole-animation replacement or measured performance result.

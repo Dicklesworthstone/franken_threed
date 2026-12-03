@@ -18,6 +18,9 @@ const statistics=()=>({wasmCalls:0,bones:0,fallbackCalls:0,lastFailure:null});
 export function registerSkeletonObject(object){apply(add,objects,[object]);}
 export function registerSkeletonOwner(object){apply(add,owners,[object]);}
 export function registerSkeletonArray(array){apply(add,arrays,[array]);return array;}
+export const isSkeletonNumericObject=object=>apply(has,objects,[object]);
+export const isSkeletonNumericOwner=object=>apply(has,owners,[object]);
+export const isSkeletonNumericArray=array=>apply(has,arrays,[array]);
 const platform=()=>numericArrayIterationIntact()&&matrixNumericPlatformIntact();
 
 /** A successful native slice creates an ordinary Array only when its receiver

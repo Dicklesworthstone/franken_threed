@@ -1187,6 +1187,7 @@ export async function bundleWithRollup(entryPath, options = {}) {
           animationInterpolants: marchingPlugin.api.getAnimationInterpolantsReport(),
           propertyMixers: marchingPlugin.api.getPropertyMixerReport(),
           skeletonUpdates: marchingPlugin.api.getSkeletonUpdatesReport(),
+          skinnedBounds: marchingPlugin.api.getSkinnedBoundsReport(),
           transformBatches: marchingPlugin.api.getTransformBatchesReport(),
           eulerUpdates: marchingPlugin.api.getEulerUpdatesReport(),
           instancedMatrixUpdates: marchingPlugin.api.getInstancedMatrixUpdatesReport() },

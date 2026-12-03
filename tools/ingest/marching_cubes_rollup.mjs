@@ -15,6 +15,7 @@ import {specializeGeometryTangents} from './geometry_tangents_specialization.mjs
 import {animationInterpolantSourceRole,specializeAnimationInterpolants} from './animation_interpolants_specialization.mjs';
 import {propertyMixerSourceRole,specializePropertyMixer} from './property_mixer_specialization.mjs';
 import {skeletonUpdateSourceRole,specializeSkeletonUpdate,specializeSkeletonArrayWitnesses} from './skeleton_update_specialization.mjs';
+import {skinnedBoundsSourceRole,specializeSkinnedBounds} from './skinned_bounds_specialization.mjs';
 const ADAPTER='\0f3d-marching-cubes-adapter',RUNTIME='\0f3d-marching-cubes-runtime';
 const NORMALS='\0f3d-geometry-normals-adapter',OBJECTS='\0f3d-numeric-objects';
 const MATRICES='\0f3d-matrix-multiply-adapter',TRANSFORMS='\0f3d-transform-batch-adapter';
@@ -27,6 +28,7 @@ const TANGENTS='\0f3d-geometry-tangents-adapter';
 const INTERPOLANTS='\0f3d-animation-interpolants-adapter';
 const PROPERTY_MIXER='\0f3d-property-mixer-adapter';
 const SKELETON='\0f3d-skeleton-update-adapter';
+const SKIN_BOUNDS='\0f3d-skinned-bounds-adapter';
 
 /**
  * Place before generic URL resolvers so these private virtual IDs never become
@@ -44,11 +46,17 @@ export function marchingCubesRollupPlugin(options={}) {
       !Number.isInteger(maxIterations) || maxIterations<1 || maxIterations>1000000000) {
     throw new RangeError('Invalid marching-cubes memory or iteration budget');
   }
-  const reports=[],ballLoopReports=[],normalReports=[],matrixReports=[],transformReports=[],attributeReports=[],eulerReports=[],instanceReports=[],quaternionReports=[],boundsReports=[],tangentReports=[],interpolantReports=[],propertyMixerReports=[],skeletonReports=[];let registrations=0,colorRegistrations=0;
+  const reports=[],ballLoopReports=[],normalReports=[],matrixReports=[],transformReports=[],attributeReports=[],eulerReports=[],instanceReports=[],quaternionReports=[],boundsReports=[],tangentReports=[],interpolantReports=[],propertyMixerReports=[],skeletonReports=[],skinBoundsReports=[];let registrations=0,colorRegistrations=0;
   return {
     name:'f3d-marching-cubes',
-    buildStart() {reports.length=0;ballLoopReports.length=0;normalReports.length=0;matrixReports.length=0;transformReports.length=0;attributeReports.length=0;eulerReports.length=0;instanceReports.length=0;quaternionReports.length=0;boundsReports.length=0;tangentReports.length=0;interpolantReports.length=0;propertyMixerReports.length=0;skeletonReports.length=0;registrations=0;colorRegistrations=0;},
+    buildStart() {reports.length=0;ballLoopReports.length=0;normalReports.length=0;matrixReports.length=0;transformReports.length=0;attributeReports.length=0;eulerReports.length=0;instanceReports.length=0;quaternionReports.length=0;boundsReports.length=0;tangentReports.length=0;interpolantReports.length=0;propertyMixerReports.length=0;skeletonReports.length=0;skinBoundsReports.length=0;registrations=0;colorRegistrations=0;},
     resolveId(source,importer) {
+      if(source===SKIN_BOUNDS)return source;
+      if(importer===SKIN_BOUNDS) {
+        const dependencies={'./numeric_kernel_runtime.mjs':RUNTIME,'./numeric_objects.mjs':OBJECTS,
+          './matrix_multiply_adapter.mjs':MATRICES,'./skeleton_update_adapter.mjs':SKELETON};
+        if(dependencies[source])return dependencies[source];
+      }
       if ([ADAPTER,RUNTIME,NORMALS,OBJECTS,MATRICES,TRANSFORMS,ATTRIBUTE_TRANSFORMS,EULER_UPDATES,INSTANCE_UPDATES,QUATERNIONS,BOUNDS,TANGENTS,INTERPOLANTS,PROPERTY_MIXER,SKELETON].includes(source)) return source;
       if ([ADAPTER,NORMALS,MATRICES,TRANSFORMS,ATTRIBUTE_TRANSFORMS,EULER_UPDATES,INSTANCE_UPDATES,QUATERNIONS,BOUNDS,TANGENTS,INTERPOLANTS,PROPERTY_MIXER,SKELETON].includes(importer) && source==='./numeric_kernel_runtime.mjs') return RUNTIME;
       if ([TRANSFORMS,ATTRIBUTE_TRANSFORMS,EULER_UPDATES,INSTANCE_UPDATES,QUATERNIONS,BOUNDS,TANGENTS,INTERPOLANTS,PROPERTY_MIXER,SKELETON].includes(importer) && source==='./matrix_multiply_adapter.mjs') return MATRICES;
@@ -59,6 +67,7 @@ export function marchingCubesRollupPlugin(options={}) {
       return null;
     },
     load(id) {
+      if(id===SKIN_BOUNDS)return fs.readFileSync(new URL('./skinned_bounds_adapter.mjs',import.meta.url),'utf8');
       if (id===ADAPTER) return fs.readFileSync(new URL('./marching_cubes_adapter.mjs',import.meta.url),'utf8');
       if (id===RUNTIME) return fs.readFileSync(new URL('./numeric_kernel_runtime.mjs',import.meta.url),'utf8');
       if (id===NORMALS) return fs.readFileSync(new URL('./geometry_normals_adapter.mjs',import.meta.url),'utf8');
@@ -77,6 +86,7 @@ export function marchingCubesRollupPlugin(options={}) {
       return null;
     },
     transform(code,id) {
+      if(id===SKIN_BOUNDS)return null;
       if ([ADAPTER,RUNTIME,NORMALS,OBJECTS,MATRICES,TRANSFORMS,ATTRIBUTE_TRANSFORMS,EULER_UPDATES,INSTANCE_UPDATES,QUATERNIONS,BOUNDS,TANGENTS,INTERPOLANTS,PROPERTY_MIXER,SKELETON].includes(id) || typeof code!=='string') return null;
       // Cheap discovery only. Complete source hashes, never this spelling or
       // the application's filename, authorize the transformation below.
@@ -97,10 +107,15 @@ export function marchingCubesRollupPlugin(options={}) {
       }
       const normalCandidate=code.includes('class BufferGeometry') || code.includes('class BufferAttribute') || code.includes('class Vector3');
       const finish=(sources={})=>withNormalClassIndex(code,()=>{
+        if(['SkinnedMesh','Vector4','Sphere','Box3','Vector3','BufferAttribute','BufferGeometry'].some(name=>code.includes('class '+name))) {
+          const skinned=specializeSkinnedBounds(code,{...sources,runtimeModule:SKIN_BOUNDS,maxMemoryPages,maxIterations});
+          if(skinned.report)skinBoundsReports.push({id,...skinned.report});
+          if(skinned.changed){edits.push(...skinned.edits);headers.push(skinned.header);tail+=skinned.tail;}
+        }
         if(normalCandidate || code.includes('class InterleavedBuffer')) {
           const normals=specializeGeometryNormals(code,{...sources,runtimeModule:NORMALS,objectsModule:OBJECTS,maxMemoryPages,maxIterations});
           if(normals.report)normalReports.push({id,...normals.report});
-          if(normals.changed){edits.push(...normals.edits);headers.push(normals.header);tail=normals.tail;}
+          if(normals.changed){edits.push(...normals.edits);headers.push(normals.header);tail+=normals.tail;}
         }
         if(normalCandidate || code.includes('class Vector2') || code.includes('class InterleavedBufferAttribute')) {
           const tangents=specializeGeometryTangents(code,{...sources,runtimeModule:TANGENTS,maxMemoryPages,maxIterations});
@@ -175,6 +190,16 @@ export function marchingCubesRollupPlugin(options={}) {
         for(const edit of edits.sort((a,b)=>b.start-a.start))transformed=transformed.slice(0,edit.start)+edit.text+transformed.slice(edit.end);
         return {code:headers.join('')+transformed+tail,map:null};
       });
+      if(code.includes('class SkinnedMesh')&&skinnedBoundsSourceRole(code)==='skin') {
+        return Promise.all([['vectorSource','../math/Vector3.js'],['vector4Source','../math/Vector4.js'],
+          ['matrixSource','../math/Matrix4.js'],['boxSource','../math/Box3.js'],['sphereSource','../math/Sphere.js'],
+          ['meshSource','./Mesh.js'],['attributeSource','../core/BufferAttribute.js']].map(async([key,specifier])=>{
+          const resolved=await this.resolve(specifier,id,{skipSelf:true});
+          if(resolved&&!resolved.external)try{return [key,fs.readFileSync(resolved.id.startsWith('file:')?new URL(resolved.id):resolved.id,'utf8')];}
+          catch{/* A changed dependency keeps the original skinning loops. */}
+          return [key,undefined];
+        })).then(values=>finish(Object.fromEntries(values)));
+      }
       if(code.includes('class Object3D')&&transformBatchSourceRole(code)==='Object3D') {
         return Promise.all([['matrixSource','../math/Matrix4.js'],['eulerSource','../math/Euler.js'],
           ['quaternionSource','../math/Quaternion.js']].map(async([key,specifier])=>{
@@ -263,6 +288,8 @@ export function marchingCubesRollupPlugin(options={}) {
         compiledModules:propertyMixerReports.length,modules:propertyMixerReports.map(report=>({...report}))};},
       getSkeletonUpdatesReport(){return {version:1,accelerationClaim:false,
         compiledModules:skeletonReports.length,modules:skeletonReports.map(report=>({...report}))};},
+      getSkinnedBoundsReport(){return {version:1,accelerationClaim:false,
+        compiledModules:skinBoundsReports.filter(report=>report.compiledMethods.length).length,modules:skinBoundsReports.map(report=>({...report}))};},
       getGeometryBoundsReport(){return {version:1,accelerationClaim:false,
         compiledModules:boundsReports.filter(report=>report.compiledMethods.length).length,modules:boundsReports.map(report=>({...report}))};},
       getTransformBatchesReport(){return {version:1,accelerationClaim:false,
