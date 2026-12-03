@@ -20,7 +20,7 @@ import { audioWorkletImports, audioWorkletMethod, findAudioWorkletCalls, mayMuta
 import { embedGltfAssets } from "./pack_gltf.mjs";
 import { createDynamicImportClassifier } from "./ast_analyzer.mjs";
 import { createImportedStringResolver } from "./module_string_constants.mjs";
-import { isThreeLoaderResourceModule } from "./three_loader_resources.mjs";
+import { isThreeLoaderResourceModule, isThreeWorkerLoaderResourceModule } from "./three_loader_resources.mjs";
 import { analyzeDocumentFetch, isLocalDocumentFetchUrl } from "./document_fetch_assets.mjs";
 import { documentRelativePath, isRootRelativeDocumentUrl, normalizeDocumentRoot, resolveDocumentUrl } from "./document_urls.mjs";
 import { cssResources } from "./css_resources.mjs";
@@ -659,6 +659,7 @@ export function packHtml(
       names = new Set(),
       bindings = new Set();
     const sourceLoaderRuntime = !worker && sourceType === "module" && isThreeLoaderResourceModule(source, ast);
+    const workerLoaderRuntime = worker && sourceType === "module" && isThreeWorkerLoaderResourceModule(source, ast);
     const ancestorsByNode = new WeakMap(), scopedBindings = new WeakMap(), hostWrites = new Set(), writes = [];
     const functions = new Set(["FunctionDeclaration", "FunctionExpression", "ArrowFunctionExpression"]);
     const strictScope = node => ["ClassDeclaration", "ClassExpression", "StaticBlock"].includes(node.type) ||
@@ -1070,7 +1071,7 @@ export function packHtml(
         uses("URL");
         allowedMeta.add(origin.object);
         if (value !== null) {
-          add(node, `new URL(${JSON.stringify(assetFor(local(value, from)))})`);
+          add(node, `new URL(${JSON.stringify(assetFor(local(value, from), false, Boolean(workerLoaderRuntime)))})`);
         } else {
           let candidates;
           try { candidates = [...finiteImports(ref, new Map(), 0, classifyImport)]; }

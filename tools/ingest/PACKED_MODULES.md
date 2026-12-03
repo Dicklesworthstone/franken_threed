@@ -670,6 +670,42 @@ location reflection remain outside this standalone route.
 Build-then-pack output also supports the existing numeric Wasm opt-in inside
 worker ESM; see [Numeric specialization in module workers](MODULE_WORKERS.md).
 
+## Loader resources inside application workers
+
+Finite, confined `FileLoader` and `ImageBitmapLoader` requests now travel with
+relocated worker graphs. Each worker realm receives an explicit virtual base
+matching its original entry, so relative paths in imported helpers resolve from
+that worker rather than the helper module or the generated Blob. Nested workers
+keep separate resource maps even when they import the same source loader.
+`setPath`, response type, MIME type, bitmap options, encoded filenames, URL
+suffixes and private observation-only loading managers retain source behavior.
+
+Ordinary output copies the original assets and uses native network requests.
+Packing embeds those bytes at exact source-owned Request/fetch boundaries,
+without replacing host globals or loader methods. The generated helper has an
+exact source fingerprint, allowing raw FileLoader responses such as glTF JSON
+and CSS to bypass format-specific asset rewriting. The source loader still owns
+callbacks, parser errors, caches and logical manager URLs. Resource files,
+generated modules, per-realm copies and output bytes count toward the existing
+worker budgets and watched inputs.
+
+This route requires complete constructor and receiver confinement. Dynamic or
+missing relative resources, escaped namespaces/constructors/loaders, modified
+source implementations, custom manager routing and arbitrary Request/fetch
+consumers do not acquire a finite worker resource route. The strict graph is
+refused and ordinary open graphs retain their previous host behavior. Public
+parsers such as the mutable GLTF parser require their original host route.
+Finite Draco/KTX2 codec configuration and pending path changes use the same
+closure hooks, including guards against methods that expose their loader;
+the focused worker regression does not claim runtime codec decoding coverage.
+
+Native-thread tests execute source, relocated and packed FileLoader operations,
+including nested realms and raw response bytes. The browser regression executes
+real module workers and ImageBitmap decoding in all three modes, compares
+OffscreenCanvas pixels and bitmap disposal, and denies every offline network
+subresource after source/build directories become unavailable. These are
+retained JavaScript and browser-host checks, not native rendering or speed claims.
+
 ## Retained Draco, KTX2 and Meshopt workers
 
 Application builds retain finite glTF model and sidecar discovery through

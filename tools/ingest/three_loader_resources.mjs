@@ -14,6 +14,8 @@ export const LOADER_RESOURCES_IMPORT = "f3d:standalone-loader-resources";
 export const LOADER_RESOURCES_FILE = "f3d-loader-resources.mjs";
 const RESOLVE = "__f3dResolveLoaderResource";
 const CREATE_WORKER = "__f3dCreateLoaderWorker";
+const FETCH = "__f3dFetchLoaderResource";
+const REQUEST = "__f3dCreateLoaderRequest";
 const ROOT = new URL("../../upstream/three.js/", import.meta.url).href;
 // Exact modules from r186 source commit 148ef33ecb6d2502ff796d4554abd1549c95d519.
 // The surrounding lexical scope is part of the fingerprint: a custom Request,
@@ -21,6 +23,9 @@ const ROOT = new URL("../../upstream/three.js/", import.meta.url).href;
 // class body happens to be unchanged.
 const MODULES = new Map([
   ["build/three.core.js", "9edde002b066a9a05676a6127f67735b62baf399bdea529f2f7e31657da769e6"],
+  ["build/three.module.js", "9052042d676cb0fdc1ddfefe193053f34b7ac0513a616fdac4535d49987812ea"],
+  ["src/loaders/Loader.js", "951f06ea3126819c2ccceea3db3fbeaaaf8159fde3edfd4a6119a4d59e5b7abc"],
+  ["src/loaders/Cache.js", "e07792536bda2efe6ba985ff8b0fd4c33635bfebc283fece85125218d66fa653"],
   ["src/loaders/FileLoader.js", "e3f730f2fdefdd4e9285883fb2eb7ca40e13d58ea96e969a669d3eaacd7d0c03"],
   ["src/loaders/ImageLoader.js", "0507db81b6214afd32f4c781e08acd88005ab4988f93de583f34ded571f1fbcc"],
   ["src/loaders/ImageBitmapLoader.js", "466fc2172c6d1c8d4ee40dc041785a783e09bbef79c3017a945024b8d2166c30"],
@@ -43,7 +48,11 @@ const WORKER_ARGUMENTS = new Map([
 const hash = value => createHash("sha256").update(value).digest("hex");
 
 /** Return focused AST edits; modified or foreign implementations are untouched. */
-export function threeLoaderResourceEdits(source, ast, id, packageRootUrl) {
+export function isThreeLoaderWorkerSource(source, id, packageRootUrl) {
+  return pinnedLoaderModule(source, id, packageRootUrl) !== null;
+}
+
+function pinnedLoaderModule(source, id, packageRootUrl) {
   const canonical = value => {
     const url = value.startsWith("file:") ? new URL(value) : pathToFileURL(path.resolve(value));
     url.search = ""; url.hash = ""; return url.href;
@@ -54,7 +63,12 @@ export function threeLoaderResourceEdits(source, ast, id, packageRootUrl) {
   // identifies the three host call sites in a project-local installation.
   const relative = module.startsWith(root) ? module.slice(root.length) :
     module.endsWith("/build/three.core.js") ? "build/three.core.js" : null;
-  if (!MODULES.has(relative) || hash(source) !== MODULES.get(relative)) return [];
+  return MODULES.has(relative) && hash(source) === MODULES.get(relative) ? relative : null;
+}
+
+export function threeLoaderResourceEdits(source, ast, id, packageRootUrl, {worker = false} = {}) {
+  const relative = pinnedLoaderModule(source, id, packageRootUrl);
+  if (relative === null) return [];
   const edits = [], imports = new Set();
   const workerArgument = WORKER_ARGUMENTS.get(relative);
   if (workerArgument) {
@@ -99,10 +113,64 @@ export function threeLoaderResourceEdits(source, ast, id, packageRootUrl) {
     edits.push({ type: "replace", pos: sites[0].start, end: sites[0].end,
       text: `${RESOLVE}(url)`, priority: 2 });
     imports.add(`resolveThreeLoaderResource as ${RESOLVE}`);
+    if (worker && ["FileLoader", "ImageBitmapLoader"].includes(node.id.name)) {
+      // The complete source fingerprint owns these host sites. Wrappers keep
+      // their native objects/options and expose no arbitrary application fetch.
+      walk.simple(load.value.body, {
+        NewExpression(value) {
+          if (node.id.name !== "FileLoader" || value.callee.type !== "Identifier" || value.callee.name !== "Request") return;
+          edits.push({type: "replace", pos: value.start, end: value.arguments[0].start,
+            text: `${REQUEST}(Request, `, priority: 2});
+          imports.add(`createThreeLoaderRequest as ${REQUEST}`);
+        },
+        CallExpression(value) {
+          if (value.callee.type !== "Identifier" || value.callee.name !== "fetch") return;
+          edits.push({type: "replace", pos: value.callee.start, end: value.arguments[0].start,
+            text: `${FETCH}(fetch, `, priority: 2});
+          imports.add(`fetchThreeLoaderResource as ${FETCH}`);
+        },
+      });
+    }
   }
   if (edits.length) edits.push({ type: "insert", pos: 0, priority: 0,
     text: `import { ${[...imports].join(", ")} } from ${JSON.stringify(LOADER_RESOURCES_IMPORT)};\n` });
   return edits;
+}
+
+/** Worker lookup uses the original entry's explicit virtual URL. Physical
+ * resources remain native URL assets: ordinary builds fetch copied files and
+ * the existing packer embeds them. Neither document nor worker globals change.
+ */
+export function createThreeWorkerLoaderResourceModule(entries, virtualBase) {
+  return `const resources = new Map([${entries.map(([logical, physical]) =>
+    `[${JSON.stringify(logical)}, new URL(${JSON.stringify(physical)}, import.meta.url).href]`).join(",")}]);
+const virtualBase = ${JSON.stringify(virtualBase)};
+export function resolveThreeLoaderResource(url) {
+  if (typeof url !== 'string' || /^[a-z][a-z0-9+.-]*:/i.test(url)) return url;
+  try { return resources.get(new URL(url, virtualBase).href) ?? url; }
+  catch { return url; }
+}
+
+export function createThreeLoaderRequest(NativeRequest, ...args) { return new NativeRequest(...args); }
+export function fetchThreeLoaderResource(nativeFetch, ...args) { return nativeFetch(...args); }
+export function createThreeLoaderWorker(NativeWorker, ...args) { return new NativeWorker(...args); }
+`;
+}
+
+export function isThreeWorkerLoaderResourceModule(source, ast) {
+  const values = ast.body[0]?.declarations?.[0]?.init?.arguments?.[0];
+  const base = ast.body[1]?.declarations?.[0]?.init;
+  if (values?.type !== 'ArrayExpression' || base?.type !== 'Literal' || typeof base.value !== 'string') return false;
+  try {
+    const entries = values.elements.map(entry => {
+      const [logical, physical] = entry.elements;
+      const value = physical.object.arguments[0];
+      if (logical.type !== 'Literal' || typeof logical.value !== 'string' || value.type !== 'Literal' || typeof value.value !== 'string')
+        throw new Error('Nonliteral worker loader resource');
+      return [logical.value, value.value];
+    });
+    return source === createThreeWorkerLoaderResourceModule(entries, base.value);
+  } catch { return false; }
 }
 
 const MIME = {

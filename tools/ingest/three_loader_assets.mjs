@@ -32,6 +32,8 @@ const SETTINGS = new Set(["setPath", "setResourcePath", "setCrossOrigin", "setWi
 // These dictionaries configure the retained parser, not the request URL. Keep
 // their objects, registered constructors and UUID lookups in the application.
 const CORE_SETTINGS = new Map([
+  ["FileLoader", new Set(["setResponseType", "setMimeType"])],
+  ["ImageBitmapLoader", new Set(["setOptions"])],
   ["MaterialLoader", new Set(["setTextures"])],
   ["NodeLoader", new Set(["setTextures", "setNodes"])],
   ["NodeMaterialLoader", new Set(["setTextures", "setNodes", "setNodeMaterials"])],
@@ -129,7 +131,7 @@ const ADDON_SETTINGS = new Map([
 ]);
 const ADDON_USES = new Map([
   ["GLTFLoader", new Set(["parse", "parseAsync"])],
-  ["DRACOLoader", new Set(["decodeDracoFile", "decodeGeometry"])],
+  ["DRACOLoader", new Set(["parse", "decodeDracoFile", "decodeGeometry"])],
   ["KTX2Loader", new Set(["parse", "init", "detectSupportAsync"])],
   ["MTLLoader", new Set(["parse"])],
   ["FBXLoader", new Set(["parse"])],
@@ -194,8 +196,8 @@ export function createThreeLoaderDiscovery() {
       sources.set(key, options.source);
       emitted.delete(key);
       const found = findThreeLoaderRequests(ast, {...options,
-        onDefaultManagerExposure: () => { defaultManagerExposed = true; },
-        onManagerConstructorExposure: () => { managerConstructorExposed = true; },
+        onDefaultManagerExposure: () => { defaultManagerExposed = true; options.onDefaultManagerExposure?.(); },
+        onManagerConstructorExposure: () => { managerConstructorExposed = true; options.onManagerConstructorExposure?.(); },
       });
       if (found.length) requests.set(key, {id, requests: found});
       else requests.delete(key);
@@ -210,7 +212,7 @@ export function createThreeLoaderDiscovery() {
 }
 
 /** Returns finite load requests, following lexical bindings without guessing names. */
-export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ownsInstalledLoaders, onDefaultManagerExposure, onManagerConstructorExposure, moduleUrl, source, sourceType = "module", resolveImportedString = null } = {}) {
+export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ownsInstalledLoaders, onDefaultManagerExposure, onManagerConstructorExposure, moduleUrl, source, sourceType = "module", resolveImportedString = null, workerLoaders = null, onUnresolvedWorkerLoader = null } = {}) {
   const root = packageRootUrl ? canonicalUrl(packageRootUrl).replace(/\/?$/, "/") : PINNED_ROOT;
   const currentModule = moduleUrl ? canonicalUrl(moduleUrl) : null;
   const coreBuild = id => isInternalLibraryModule(id, root) || ownsInstalledLoaders?.(id);
@@ -227,6 +229,7 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
   // Static imports, awaited namespaces and import().then callbacks share one
   // source-identity proof. Names and user-created objects never establish it.
   const loaderValues = new Map([...CORE_LOADERS, ...ADDON_SETTINGS.keys(), "LoadingManager"].map(loader => [loader, {loader}]));
+  if (workerLoaders) loaderValues.set("Loader", {loader: "Loader"});
   const managerValue = {manager: true}, dataTypeValue = {textureDataType: true};
   const namespaces = new Map();
   let externalModule = false;
@@ -239,6 +242,7 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
     const members = new Map();
     const core = coreBuild(id) && !resolved.endsWith("/build/three.tsl.js");
     if (core) for (const loader of CORE_LOADERS) members.set(loader, loaderValues.get(loader));
+    if (workerLoaders && (core || resolved === root + "src/loaders/Loader.js")) members.set("Loader", loaderValues.get("Loader"));
     if (core || resolved === root + "src/loaders/LoadingManager.js") {
       members.set("LoadingManager", loaderValues.get("LoadingManager"));
       members.set("DefaultLoadingManager", managerValue);
@@ -270,13 +274,17 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
         value: specifier.type === "ImportNamespaceSpecifier" ? namespace :
           namespace?.members.get(specifier.type === "ImportDefaultSpecifier" ? "default" : specifier.imported.name ?? specifier.imported.value)});
     }
-    if (!libraryModule && ["ExportNamedDeclaration", "ExportAllDeclaration"].includes(node.type) && node.source) {
+    if ((!libraryModule || workerLoaders) && ["ExportNamedDeclaration", "ExportAllDeclaration"].includes(node.type) && node.source) {
       const namespace = namespaceFor(node.source.value);
       if (node.type === "ExportAllDeclaration") {
+        if (workerLoaders && [...namespace?.members.values() ?? []].some(value => value.loader && value.loader !== "LoadingManager"))
+          onUnresolvedWorkerLoader?.("Worker loader constructors are re-exported");
         managerReexported ||= namespace?.managerNamespace === true;
         defaultManagerReexported ||= namespace?.defaultNamespace === true;
       } else for (const specifier of node.specifiers) {
         const value = namespace?.members.get(specifier.local.name ?? specifier.local.value);
+        if (workerLoaders && value?.loader && value.loader !== "LoadingManager")
+          onUnresolvedWorkerLoader?.(`${value.loader} is re-exported from a worker module`);
         managerReexported ||= value?.loader === "LoadingManager";
         defaultManagerReexported ||= value?.manager === true;
       }
@@ -472,6 +480,8 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
   };
   let managerExposed = defaultManagerReexported || externalModule, namespaceConstructorExposed = externalModule;
   const exposeNamespace = value => {
+    if (workerLoaders && [...value?.members?.values() ?? []].some(member => member.loader && member.loader !== "LoadingManager"))
+      onUnresolvedWorkerLoader?.("A worker loader namespace escapes its proven uses");
     managerExposed ||= value?.defaultNamespace === true;
     namespaceConstructorExposed ||= value?.managerNamespace === true;
   };
@@ -734,6 +744,10 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
     // Core loader results do not expose their manager. GLTF's parser and MTL's
     // MaterialCreator do; those and other addon consumers keep their host route.
     if (!CORE_LOADERS.has(loader) || node.arguments.length !== 1) return false;
+    return confinedLoader(node);
+  };
+  const confinedLoader = node => {
+    const loader = constructor(node.callee);
     const ancestors = ancestorsByNode.get(node);
     let value = node, index = ancestors.length - 1;
     while (index > 0) {
@@ -742,6 +756,7 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
           next?.type === "CallExpression" && next.callee === parent) {
         const method = memberName(parent);
         if (isSetting(loader, method)) { value = next; index -= 2; continue; }
+        if (workerLoaders && returnsWorkerLoader(loader, method) && !discardedCall(next)) return false;
         return isUse(loader, method) && instance(value, next) !== null;
       }
       if (parent.type === "VariableDeclarator" && parent.init === value && parent.id.type === "Identifier") {
@@ -751,6 +766,12 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
       return parent.type === "ExpressionStatement" && parent.expression === value;
     }
     return false;
+  };
+  const returnsWorkerLoader = (loader, method) => loader === "DRACOLoader" && method === "dispose" ||
+    loader === "KTX2Loader" && method === "detectSupportAsync";
+  const discardedCall = call => {
+    const parents = ancestorsByNode.get(call), parent = parents?.at(-2);
+    return parent?.type === "ExpressionStatement" || parent?.type === "AwaitExpression" && parents?.at(-3)?.type === "ExpressionStatement";
   };
   const instance = (node, use, active = new Set()) => {
     if (node?.type === "NewExpression") {
@@ -787,6 +808,7 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
             value.loader === "KTX2Loader" && attachment === "setKTX2Loader") &&
           instance(attached.callee.object, attached, new Set(active).add(binding))?.loader === "GLTFLoader") continue;
       const member = ref.parent, call = ref.ancestors.at(-3), method = memberName(member);
+      if (workerLoaders && returnsWorkerLoader(value.loader, method) && !discardedCall(call)) return null;
       // Only source-owned data configuration and simple value reads are admitted. An app
       // may replace the field with a method whose `this` can mutate loader paths.
       const textureType = DATA_TYPE_LOADERS.has(value.loader) && method === "type";
@@ -861,6 +883,29 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
       ? instanceOrigin(binding.init, new Set(active).add(binding)) : null;
   };
   const requests = [], objectLoads = new Map(), materialLoads = new Map(), materialxLoads = new Map(), rhinoLoads = new Map(), ldrawLoads = new Map(), unresolvedLoads = new Set();
+  if (workerLoaders) {
+    // Workers move to a different native URL. Unlike document discovery, a
+    // partial list cannot establish that their relative loader requests close.
+    // Every constructor and instance must remain confined to understood uses.
+    const unresolved = loader => onUnresolvedWorkerLoader?.(`${loader} needs its original worker resource base`);
+    for (const binding of exported) {
+      const value = bindingValue(binding);
+      if (value?.loader && value.loader !== "LoadingManager") unresolved(value.loader);
+    }
+    walk.fullAncestor(ast, (node, _state, ancestors) => {
+      const loader = constructor(node);
+      if (!loader || loader === "LoadingManager" || declarationIdentifiers.has(node)) return;
+      const parent = ancestors.at(-2);
+      if (!workerLoaders.has(loader)) { unresolved(loader); return; }
+      if (parent?.type === "NewExpression" && parent.callee === node) {
+        if (!confinedLoader(parent)) unresolved(loader);
+        return;
+      }
+      if (parent?.type === "VariableDeclarator" && parent.init === node && parent.id.type === "Identifier" &&
+          lookup(parent.id.name, parent.id)?.kind === "const") return;
+      unresolved(loader);
+    });
+  }
   for (const call of calls) {
     const method = memberName(call.callee);
     if (!["load", "loadAsync", "parse", "parseAsync", "preload", "preloadMaterials", "init", "decodeGeometry", "decodeDracoFile", "decodeObjects"].includes(method)) continue;
@@ -875,6 +920,8 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
       const argument = call.arguments[0];
       const urls = ["CubeTextureLoader", "HDRCubeTextureLoader"].includes(value.loader) ? cubeUrls(argument) :
         finite(argument) ?? (CUBE_URL_LOADERS.has(value.loader) ? cubeUrls(argument) : null);
+      if (workerLoaders && (!urls || urls.length * value.paths.length * value.resourcePaths.length > LIMIT))
+        onUnresolvedWorkerLoader?.(`${value.loader} has an unbounded worker URL`);
       let objectGroup;
       if (OBJECT_LOADERS.has(value.loader)) {
         // ObjectLoader keeps its first default base, but reads resourcePath
@@ -945,6 +992,16 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
     }
   }
   for (const call of calls) {
+    if (workerLoaders && ["setDecoderPath", "setTranscoderPath"].includes(memberName(call.callee))) {
+      // Codec initialization can happen after an outstanding model response.
+      // Close every finite path reset that its retained loader may then read.
+      if (!instanceOrigin(call.callee.object)) continue;
+      const value = instance(call.callee.object, call);
+      const configured = value && setting(value, memberName(call.callee), call);
+      if (!configured) onUnresolvedWorkerLoader?.("A pending worker codec path is unresolved");
+      else for (const url of configured.codecUrls)
+        requests.push({loader: configured.loader, url, resourcePath: "", path: "", originalUrl: url});
+    }
     if (["load", "dispose"].includes(memberName(call.callee))) {
       const group = materialxLoads.get(instanceOrigin(call.callee.object));
       // MaterialX returns this from load/dispose. A consumed return value may
@@ -1060,30 +1117,34 @@ function mtlTextureUris(text) {
 }
 
 /** Copies the finite local closure without changing the loader's original URL strings. */
-export function collectThreeLoaderAssets(requests, { documentUrl, documentBaseUrl = documentUrl, documentRoot, fail, onResource, usdAssetUris = null }) {
+export function collectThreeLoaderAssets(requests, { documentUrl, documentBaseUrl = documentUrl, documentRoot, fail, onResource, onUnresolvedResource, readResource = filename => fs.readFileSync(filename), usdAssetUris = null }) {
   documentRoot = normalizeDocumentRoot(documentRoot);
   const result = new Map(), entryDir = documentRoot ?? path.dirname(fileURLToPath(documentUrl));
   const add = (uri) => {
-    if (!relativeUrl(uri) && !(documentRoot && isRootRelativeDocumentUrl(uri))) return null;
+    const unresolved = () => { onUnresolvedResource?.(uri); return null; };
+    if (!relativeUrl(uri) && !(documentRoot && isRootRelativeDocumentUrl(uri))) {
+      if (!/^[a-z][a-z0-9+.-]*:/i.test(uri)) return unresolved();
+      return null;
+    }
     const resolved = documentRoot ? resolveDocumentUrl(uri, documentBaseUrl, documentRoot) : uri;
     let filename, url;
     try { url = new URL(resolved, documentBaseUrl); filename = fileURLToPath(url); }
-    catch { return null; }
+    catch { return unresolved(); }
     const relative = path.relative(entryDir, filename);
     // External resources keep their original host route. An out-of-root
     // authored route cannot be reproduced inside this application's directory.
-    if (relative === ".." || relative.startsWith(".." + path.sep) || path.isAbsolute(relative)) return null;
+    if (relative === ".." || relative.startsWith(".." + path.sep) || path.isAbsolute(relative)) return unresolved();
     // Loader URLs can also name responses provided by the host at runtime.
     // Unlike an explicit module file asset, absence on disk does not prove a
     // missing resource. Retain that request and its source success/error path.
-    if (!fs.existsSync(filename) || !fs.statSync(filename).isFile()) return null;
+    if (!fs.existsSync(filename) || !fs.statSync(filename).isFile()) return unresolved();
     if (documentRoot) {
       const real = path.relative(fs.realpathSync(entryDir), fs.realpathSync(filename));
-      if (real === ".." || real.startsWith(".." + path.sep) || path.isAbsolute(real)) return null;
+      if (real === ".." || real.startsWith(".." + path.sep) || path.isAbsolute(real)) return unresolved();
     }
     const fileName = relative.split(path.sep).join("/");
     onResource?.(fileName, url.href);
-    if (!result.has(fileName)) result.set(fileName, { source: fs.readFileSync(filename), originalFileName: filename });
+    if (!result.has(fileName)) result.set(fileName, { source: readResource(filename, url.href), originalFileName: filename });
     return result.get(fileName);
   };
   for (const request of requests) {

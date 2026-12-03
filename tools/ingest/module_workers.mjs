@@ -23,11 +23,15 @@ import {assertUnbundledModule, commonjsFormat} from './commonjs_modules.mjs';
 import {createDynamicImportClassifier} from './ast_analyzer.mjs';
 import {isRootRelativeDocumentUrl, normalizeDocumentRoot, resolveDocumentUrl} from './document_urls.mjs';
 import {numericApplicationSettings, specializeNumericModule} from './numeric_specialization.mjs';
+import {createThreeLoaderDiscovery, collectThreeLoaderAssets} from './three_loader_assets.mjs';
+import {LOADER_RESOURCES_IMPORT, threeLoaderResourceEdits, isThreeLoaderWorkerSource,
+  createThreeWorkerLoaderResourceModule} from './three_loader_resources.mjs';
 
 const numericDispatchUrl = new URL('./numeric_dispatch.mjs', import.meta.url).href;
 const numericRuntimeUrls = new Set([
   numericDispatchUrl, new URL('./numeric_kernel_runtime.mjs', import.meta.url).href,
 ]);
+const workerLoaders = new Set(['FileLoader', 'ImageBitmapLoader', 'DRACOLoader', 'KTX2Loader']);
 
 export class ModuleWorkerBuildError extends Error {
   constructor(code, message, url = null) {
@@ -458,6 +462,7 @@ export function buildWorkerGraph(entryUrl, {
   resolveModule, maxModules = 4096, maxAssets = 4096, maxBytes = 64 * 1024 * 1024,
   requireClosedRuntimeUrls = false,
   documentRoot, transformModule, _moduleSources, specializeNumeric, target = 'browser',
+  packageRootUrl, documentUrl = null, _disableWorkerLoaders = false,
 } = {}) {
   documentRoot = normalizeDocumentRoot(documentRoot);
   const moduleSources = moduleSourcesFor({transformModule, _moduleSources, target});
@@ -476,6 +481,21 @@ export function buildWorkerGraph(entryUrl, {
   if (typeof resolveModule !== 'function' || ![maxModules, maxAssets, maxBytes].every(n => Number.isSafeInteger(n) && n > 0))
     fail('OPTIONS', 'Expected a synchronous resolver and positive graph limits');
   const modules = new Map(), assets = new Map(), queue = [], inputs = new Map(), roots = new Map();
+  const loaderRealms = new Map();
+  const loaderSupport = target === 'browser' && !worklet && !_disableWorkerLoaders;
+  function loaderRealm(root) {
+    if (!loaderRealms.has(root.realm)) loaderRealms.set(root.realm, {root, discovery: createThreeLoaderDiscovery(),
+      issues: new Set(), helper: null, native: false});
+    return loaderRealms.get(root.realm);
+  }
+  function loaderHelper(state) {
+    if (state.helper) return state.helper;
+    if (modules.size >= maxModules) fail('BUDGET', 'Worker module count exceeds maxModules', state.root.url);
+    const key = JSON.stringify([state.root.realm, 'loader-resources']);
+    const record = {key, url: state.root.url, realm: state.root.realm, sourceType: 'module',
+      name: 'f3d-loader-resources.mjs', edges: new Set(), hostUses: new Set()};
+    modules.set(key, record); state.helper = record; return record;
+  }
   const digest = value => createHash('sha256').update(value).digest('hex');
   let inputBytes = 0, analyzedBytes = 0;
   const normalize = url => {
@@ -635,7 +655,9 @@ export function buildWorkerGraph(entryUrl, {
       record.signature = digest(JSON.stringify([record.key, digest(bytes)]));
       continue;
     }
-    const ast = parse(source, record.url, record.sourceType), changed = changedGlobals(ast), edits = [];
+    let ast = parse(source, record.url, record.sourceType);
+    const root = roots.get(record.realm), state = loaderSupport ? loaderRealm(root) : null;
+    const trustedLoader = state && isThreeLoaderWorkerSource(source, record.url, packageRootUrl);
     const resolveImported = importedStrings(record.url);
     const resolveImportedString = (...args) => {
       selectorFailure = null;
@@ -643,11 +665,28 @@ export function buildWorkerGraph(entryUrl, {
       if (selectorFailure) throw selectorFailure;
       return candidates;
     };
+    if (state) {
+      state.discovery.add(ast, {source, sourceType: record.sourceType, moduleUrl: record.url, packageRootUrl,
+        resolveModule: specifier => resolveModule(specifier, record.url), resolveImportedString,
+        ownsInstalledLoaders: id => id.endsWith('/build/three.core.js') && isThreeLoaderWorkerSource(read(id).toString('utf8'), id, packageRootUrl),
+        workerLoaders: trustedLoader ? null : workerLoaders,
+        onUnresolvedWorkerLoader: reason => state.issues.add(reason),
+        onDefaultManagerExposure: () => state.issues.add('A worker default loading manager escapes'),
+        onManagerConstructorExposure: () => state.issues.add('A worker loading manager constructor escapes')});
+      if (!trustedLoader && ['Request', 'fetch', 'URL', 'Worker', 'globalThis', 'self'].some(name => changedGlobals(ast).has(name)))
+        state.issues.add('A worker rebinds loader host functions');
+      const hostEdits = threeLoaderResourceEdits(source, ast, record.url, packageRootUrl, {worker: true});
+      if (hostEdits.length) {
+        state.native = true;
+        source = applyWorkerEdits(source, hostEdits.map(edit => ({start: edit.pos, end: edit.end ?? edit.pos, value: edit.text})), record.url);
+        ast = parse(source, record.url, record.sourceType);
+      }
+    }
+    const changed = changedGlobals(ast), edits = [];
     // Resource operands and executable dependencies share the same source
     // snapshot and bounded primitive-string proof. The importer's URL still
     // determines module-relative values; fetch/worker strings keep the realm.
     const classify = createDynamicImportClassifier(ast, resolveImportedString);
-    const root = roots.get(record.realm);
     record.changed = changed;
     function replace(choice, target, fetch = false) {
       const actual = target.asset ?? target;
@@ -656,6 +695,10 @@ export function buildWorkerGraph(entryUrl, {
     }
     function dependency(choice, declaration) {
       const value = choice.specifier ?? text(choice.argument), asUrl = choice.base === 'module';
+      if (trustedLoader && value === LOADER_RESOURCES_IMPORT) {
+        const helper = loaderHelper(state);
+        record.edges.add(helper); workerEdit(edits, choice, {target: helper, suffix: '', fetch: false}); return;
+      }
       let resolved;
       try {
         // Generated imports cannot be redirected by an application's package
@@ -705,20 +748,25 @@ export function buildWorkerGraph(entryUrl, {
       withConstructors: true, classify});
     const workerConstructors = new Set(workers.map(site => site.constructorNode));
     const workerURLs = new Set((nodeWorkers?.urls ?? workers.map(site => site.urlNode)).map(node => node.start));
-    if (requireClosedRuntimeUrls && !compilerOwned) {
+    if ((requireClosedRuntimeUrls || state) && !compilerOwned && !trustedLoader) {
       // Unrecognized native URL consumers and escaped host functions can still
       // use relative URLs. Keep those workers at their original document route
       // rather than relocate only the calls this bounded transform recognizes.
       const consumers = new Set(['fetch', 'importScripts', 'Worker', 'SharedWorker', 'URL',
         'XMLHttpRequest', 'Request', 'WebSocket', 'EventSource', 'eval', 'Function']);
+      const unclosed = message => {
+        if (requireClosedRuntimeUrls) fail('DYNAMIC_RESOURCE', message, record.url);
+        state.issues.add(message);
+      };
       if ([...consumers, 'globalThis', 'self'].some(name => changed.has(name)))
-        fail('DYNAMIC_RESOURCE', 'Rebound worker URL consumers need the original host route', record.url);
+        unclosed('Rebound worker URL consumers need the original host route');
       walk.fullAncestor(ast, (node, _state, ancestors) => {
         const parent = ancestors.at(-2);
         if (node.type === 'Identifier' && ['globalThis', 'self'].includes(node.name)) {
+          if (parent?.type === 'UnaryExpression' && parent.operator === 'typeof') return;
           if (parent?.type !== 'MemberExpression' || parent.object !== node ||
               (parent.computed && text(parent.property) === null))
-            fail('DYNAMIC_RESOURCE', 'An escaped worker global needs the original host route', record.url);
+            unclosed('An escaped worker global needs the original host route');
         }
         const name = node.type === 'Identifier' ? node.name
           : node.type === 'MemberExpression' && node.object.type === 'Identifier' &&
@@ -728,7 +776,7 @@ export function buildWorkerGraph(entryUrl, {
         if (['fetch', 'importScripts'].includes(name) && direct && parent.type === 'CallExpression' && hostCall(node, name)) return;
         if (['Worker', 'SharedWorker'].includes(name) && direct && parent.type === 'NewExpression' && workerConstructors.has(parent)) return;
         if (name === 'URL' && direct && parent.type === 'NewExpression' && urlOperand(parent)) return;
-        fail('DYNAMIC_RESOURCE', `The worker ${name} consumer needs the original host route`, record.url);
+        unclosed(`The worker ${name} consumer needs the original host route`);
       });
     }
     const imports = new Map(), scriptImports = new Map(), fetchUrlArguments = new Map();
@@ -803,6 +851,7 @@ export function buildWorkerGraph(entryUrl, {
           // relocating an unknown relative request would change its base.
           if (requireClosedRuntimeUrls)
             fail('DYNAMIC_RESOURCE', 'A dynamic fetch URL needs the original worker host route', record.url);
+          state?.issues.add('A dynamic fetch URL needs the original worker host route');
           return;
         }
         for (const choice of choices) {
@@ -844,6 +893,47 @@ export function buildWorkerGraph(entryUrl, {
       },
     });
     finishModule(record, source, edits);
+  }
+  for (const state of loaderRealms.values()) {
+    if (!state.native) continue;
+    const entries = new Map(), rootDirectory = documentRoot ?? path.dirname(fileURLToPath(documentUrl ?? state.root.url));
+    const logicalRoot = pathToFileURL(rootDirectory + path.sep).href;
+    const virtualRoot = 'https://f3d-worker.invalid/';
+    const virtualBase = new URL(state.root.url.slice(logicalRoot.length), virtualRoot).href;
+    if (!state.root.url.startsWith(logicalRoot)) state.issues.add('A worker entry is outside its declared resource root');
+    for (const {requests} of state.discovery.entries()) {
+      for (const request of requests) if ((!documentRoot && request.url.startsWith('/')) ||
+          /^[a-z][a-z0-9+.-]*:/i.test(request.url) && !/^(?:data|blob):/i.test(request.url))
+        state.issues.add(`Worker loader resource needs its original host route: ${request.url}`);
+      collectThreeLoaderAssets(requests, {
+      documentUrl: state.root.url, documentRoot: rootDirectory,
+      readResource: (_filename, url) => read(url),
+      onUnresolvedResource: url => state.issues.add(`Unclosed worker loader resource ${JSON.stringify(url)}`),
+      onResource(_name, url) {
+        const reference = asset(url), logical = new URL(url.slice(logicalRoot.length), virtualRoot).href;
+        entries.set(logical, reference);
+      },
+      fail: (code, message) => fail(code, message, state.root.url),
+      });
+    }
+    if (state.issues.size) {
+      if (requireClosedRuntimeUrls) fail('DYNAMIC_RESOURCE', [...state.issues][0], state.root.url);
+      // Open module-worker profiles retain their existing host route. Do not
+      // partially install a finite map in a realm whose loader aliases escape.
+      return buildWorkerGraph(entryUrl, {workerType, resolveModule, maxModules, maxAssets, maxBytes,
+        requireClosedRuntimeUrls, documentRoot, _moduleSources: moduleSources, specializeNumeric,
+        target, packageRootUrl, documentUrl, _disableWorkerLoaders: true});
+    }
+    const helper = loaderHelper(state), source = createThreeWorkerLoaderResourceModule(
+      [...entries].map(([logical, reference]) => [logical, reference.url]), virtualBase);
+    const ast = parse(source, helper.url), edits = [];
+    walk.simple(ast, {NewExpression(node) {
+      const operand = urlOperand(node);
+      if (!operand) return;
+      const reference = asset(text(operand)); helper.edges.add(reference.asset);
+      workerEdit(edits, {argument: operand}, {target: reference.asset, suffix: suffix(reference.url), fetch: false});
+    }});
+    finishModule(helper, source, edits);
   }
   // Classic scripts share a global lexical/var environment. Conservatively reject
   // cross-script host-name rebinding rather than relocate a custom loader's args.
