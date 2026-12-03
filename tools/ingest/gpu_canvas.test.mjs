@@ -578,6 +578,100 @@ test('lazy frames acquire the swapchain only when a view is read', () => {
   target.dispose();
 });
 
+for (const consumed of [false, true]) test(`lazy frame accessors expire on return, consumed=${consumed}`, () => {
+  const f = fixture(), target = createGpuCanvasTarget(f.device, f.canvas, {sampleCount: 4});
+  let reads;
+  assert.equal(target.withFrame((views, texture, depth) => {
+    const descriptors = Object.getOwnPropertyDescriptors(views);
+    const copied = Object.defineProperties({}, descriptors);
+    reads = [() => views.colorView, () => copied.depthView, () => copied.resolveTarget,
+      descriptors.colorView.get, descriptors.depthView.get, descriptors.resolveTarget.get, texture, depth];
+    if (consumed) {
+      assert.equal(views.colorView, copied.colorView);
+      assert.equal(copied.resolveTarget.texture, texture());
+      assert.equal(copied.depthView.texture, depth());
+    }
+  }, {lazy: true}), consumed);
+  const before = [...f.calls], diagnostics = target.diagnostics;
+  for (const read of reads) assert.throws(read, failCode('FRAME_EXPIRED'));
+  assert.deepEqual(f.calls, before); assert.deepEqual(target.diagnostics, diagnostics);
+  assert.equal(count(f, 'acquire'), consumed ? 1 : 0);
+  target.dispose();
+});
+
+test('expired frame access cannot borrow another frame, resized attachments or a replacement canvas owner', () => {
+  const f = fixture(), target = createGpuCanvasTarget(f.device, f.canvas, {frameHistory: true, sampleCount: 4});
+  let previous;
+  target.withFrame((views, color, depth) => { previous = [() => views.colorView, () => views.depthView,
+    () => views.resolveTarget, color, depth]; }, {lazy: true, frameToken: {}});
+  const expired = () => {
+    const before = [...f.calls], diagnostics = target.diagnostics;
+    for (const read of previous) assert.throws(read, failCode('FRAME_EXPIRED'));
+    assert.deepEqual(f.calls, before); assert.deepEqual(target.diagnostics, diagnostics);
+  };
+  target.withFrame((views, color) => {
+    expired();
+    assert.throws(() => target.withFrame(() => {}), failCode('REENTRANT'));
+    assert.equal(views.resolveTarget.texture, color());
+  }, {lazy: true, frameToken: {}});
+  assert.equal(count(f, 'initialize'), 1); assert.equal(count(f, 'copy'), 1);
+  target.resize(8, 4); expired();
+  target.dispose(); expired();
+  const replacement = createGpuCanvasTarget(f.device, f.canvas);
+  replacement.withFrame(views => { expired(); assert.ok(views.colorView); }, {lazy: true});
+  assert.equal(replacement.failed, false); replacement.dispose();
+});
+
+for (const consumed of [false, true]) test(`throwing lazy callbacks revoke access and retain issued effects, consumed=${consumed}`, () => {
+  const f = fixture(), target = createGpuCanvasTarget(f.device, f.canvas, {preserveDrawingBuffer: true});
+  const error = new Error('source callback failed');
+  let reads, effects = 0;
+  assert.throws(() => target.withFrame((views, color, depth) => {
+    reads = [() => views.colorView, () => views.depthView, color, depth];
+    if (consumed) void views.colorView;
+    effects++; throw error;
+  }, {lazy: true}), cause => cause === error);
+  const before = [...f.calls];
+  for (const read of reads) assert.throws(read, failCode('FRAME_EXPIRED'));
+  assert.deepEqual(f.calls, before); assert.equal(effects, 1);
+  assert.equal(count(f, 'copy'), consumed ? 1 : 0);
+  assert.equal(count(f, 'initialize'), consumed ? 1 : 0);
+  assert.equal(target.failed, false); target.dispose();
+});
+
+test('rejected async callbacks cannot acquire lazy attachments after yielding', async () => {
+  const f = fixture(), target = createGpuCanvasTarget(f.device, f.canvas, {sampleCount: 4});
+  let continuation, effects = 0;
+  assert.throws(() => target.withFrame((views, color, depth) => {
+    continuation = (async () => {
+      effects++; await Promise.resolve(); effects++;
+      for (const read of [() => views.colorView, () => views.depthView, () => views.resolveTarget, color, depth])
+        assert.throws(read, failCode('FRAME_EXPIRED'));
+    })();
+    return continuation;
+  }, {lazy: true}), failCode('ASYNC_FRAME'));
+  await continuation;
+  assert.equal(effects, 2, 'caller work continues, but its frame borrow is revoked');
+  assert.equal(count(f, 'acquire'), 0); assert.equal(target.diagnostics.frames, 0);
+  target.dispose();
+});
+
+test('lazy borrows end before callback-result thenable getters or reactions execute', async () => {
+  const f = fixture(), target = createGpuCanvasTarget(f.device, f.canvas);
+  let getters = 0, reactions = 0;
+  assert.throws(() => target.withFrame((views, color, depth) => ({get then() {
+    getters++;
+    for (const read of [() => views.colorView, color, depth]) assert.throws(read, failCode('FRAME_EXPIRED'));
+    return resolve => {
+      reactions++; assert.throws(color, failCode('FRAME_EXPIRED')); resolve();
+    };
+  }}), {lazy: true}), failCode('ASYNC_FRAME'));
+  await tick();
+  assert.equal(getters, 2); assert.equal(reactions, 1);
+  assert.equal(count(f, 'acquire'), 0); assert.equal(target.failed, false);
+  target.dispose();
+});
+
 for (const preserveDrawingBuffer of [false, true]) test(`lazy depth-only borrows retain initialized storage without presentation, preserved=${preserveDrawingBuffer}`, async () => {
   const f = fixture(), target = createGpuCanvasTarget(f.device, f.canvas, {preserveDrawingBuffer});
   let depth;

@@ -2,7 +2,8 @@
  * No frame loop, camera mutation, device ownership, or retained renderer.
  * withFrame() lends views, its second-argument presentation texture and third-
  * argument depth texture only for synchronous, immediately submitted work.
- * Lazy texture arguments are accessors; borrowing depth does not present color.
+ * Lazy texture arguments are accessors revoked when the callback exits;
+ * borrowing depth does not present color.
  * Canvas textures are reacquired on every use, never retained across host turns.
  * Optional frameHistory retains owned attachments for one non-null frameToken;
  * a new token starts a fresh buffer, while null keeps direct canvas borrowing.
@@ -207,7 +208,11 @@ export function createGpuCanvasTarget(device, canvas, options = {}) {
       fail('SIZE_CHANGED', 'Canvas dimensions changed outside the target; call resize() first');
     if (!width || !height) return false;
     const history = preserveDrawingBuffer || frameHistory && frameToken !== null || premultiplyPresentation;
-    let presentation, canvasTexture, views = null, historyToken = frameToken;
+    let presentation, canvasTexture, views = null, historyToken = frameToken, borrowing = true;
+    const checkBorrow = () => {
+      if (!borrowing) fail('FRAME_EXPIRED', 'Canvas frame accessors are valid only inside their synchronous draw callback');
+      live();
+    };
     const allocationBytes = () => {
       const extra = current.preserved ? 0 : width * height * colorBytes;
       if (!Number.isSafeInteger(extra) || extra > maxBytes - bytes())
@@ -243,6 +248,7 @@ export function createGpuCanvasTarget(device, canvas, options = {}) {
       });
     };
     const acquire = () => {
+      checkBorrow();
       if (premultiplyPresentation && !preserveDrawingBuffer && frameToken === null && !views) {
         allocationBytes(); // A refused allocation must not acquire a page image.
         canvasTexture = checked(() => context.getCurrentTexture());
@@ -281,6 +287,7 @@ export function createGpuCanvasTarget(device, canvas, options = {}) {
         ...(v.resolveTarget ? {resolveTarget: v.resolveTarget} : {})});
     }
     const depth = () => {
+      checkBorrow();
       // A direct depth-only borrow has no presentation lifetime to observe.
       // As on the direct canvas path, it never acquires a color image. Public
       // framebuffer copies use a full borrow and therefore resolve its epoch.
@@ -288,7 +295,14 @@ export function createGpuCanvasTarget(device, canvas, options = {}) {
       current.used = true; return current.depth;
     };
     try {
-      const result = draw(attachments, lazy ? () => acquire() && presentation : presentation, lazy ? depth : current.depth);
+      let result;
+      try {
+        result = draw(attachments, lazy ? () => acquire() && presentation : presentation, lazy ? depth : current.depth);
+      } finally {
+        // A later frame also holds the owner's busy flag. Revoke this call's
+        // accessors before inspecting a caller-owned thenable or presenting.
+        borrowing = false;
+      }
       if (result && typeof result.then === 'function') {
         Promise.resolve(result).catch(() => {});
         fail('ASYNC_FRAME', 'Frame views must be consumed and submitted synchronously; returned work is not cancelled');
