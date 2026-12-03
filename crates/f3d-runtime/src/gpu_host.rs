@@ -409,6 +409,12 @@ pub const OPCODE_DISPATCH_COMPUTE_INDIRECT: u16 = 33;
 pub const OPCODE_SET_INDIRECT_DRAW_PARAMETERS: u16 = 34;
 /// Configure the following render command with an index slice and GPU draw arguments.
 pub const OPCODE_SET_INDEXED_INDIRECT_DRAW_PARAMETERS: u16 = 35;
+/// Create a render pipeline with an ordered, variable-length color target layout.
+pub const OPCODE_CREATE_PIPELINE_MRT: u16 = 36;
+/// Open or continue a render pass with independent color attachment operations.
+pub const OPCODE_RENDER_PASS_MRT: u16 = 37;
+/// Record a bundle batch with an ordered, variable-length color target layout.
+pub const OPCODE_RECORD_BUNDLE_MRT: u16 = 38;
 
 /// Compute binding type: uniform buffer (`GPUBufferBindingType.uniform`).
 pub const BINDING_TYPE_UNIFORM: u32 = 0;
@@ -663,6 +669,47 @@ pub enum GpuResourceKind {
     RenderBundle = 4,
 }
 
+/// One shader output location in an MRT pipeline's ordered target layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GpuColorTarget {
+    /// Color format: 0 = preferred canvas, 1 = bgra8unorm, 2 = rgba8unorm.
+    pub format: u32,
+    /// WebGPU color write mask, in the range 0..=15.
+    pub write_mask: u32,
+}
+
+/// One ordered MRT color attachment, including its independent resolve and lifetime operations.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GpuColorAttachment {
+    /// Offscreen texture or the current canvas texture.
+    pub target_type: u32,
+    /// Registered texture identity for offscreen attachments.
+    pub target_id: u32,
+    /// Clear value, used only when the pass opens with a clear operation.
+    pub clear_color: [f32; 4],
+    /// Clear, load, or don't-care operation.
+    pub load_op: u32,
+    /// Store or discard operation.
+    pub store_op: u32,
+    /// Optional distinct, single-sampled offscreen resolve destination.
+    pub resolve_target_id: Option<u32>,
+}
+
+/// Optional depth attachment shared by every color output in an MRT pass.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GpuDepthAttachment {
+    /// Nonzero registered depth texture identity.
+    pub target_id: u32,
+    /// Depth load operation; native read-only attachments omit this operation.
+    pub load_op: u32,
+    /// Depth store operation; native read-only attachments omit this operation.
+    pub store_op: u32,
+    /// Normalized depth clear value.
+    pub clear_value: f32,
+    /// Whether the pass may only read the attachment's existing contents.
+    pub read_only: bool,
+}
+
 /// High-level typed commands serialized into the checked packet.
 #[derive(Clone, Debug, PartialEq)]
 pub enum GpuCommand {
@@ -759,6 +806,36 @@ pub enum GpuCommand {
         vertex_stride: u32,
         /// WebGPU sample count: 1 or 4.
         sample_count: u32,
+    },
+    /// Create a pipeline with one target per fragment output location.
+    /// The host validates the attachment count against the actual device limit.
+    CreatePipelineMrt {
+        pipeline_id: u32,
+        wgsl_code: String,
+        color_targets: Vec<GpuColorTarget>,
+        has_vertex_buffer: bool,
+        has_uniform_buffer: bool,
+        uniform_size: u32,
+        vertex_stride: u32,
+        /// None omits depth state; Some uses depth24plus (3) or depth32float (4).
+        depth_format: Option<u32>,
+        depth_write_enabled: bool,
+        depth_compare: u32,
+        cull_mode: u32,
+        front_face: u32,
+        sample_count: u32,
+    },
+    /// Open or continue a pass over an ordered set of independently operated color attachments.
+    /// Zero vertices permits an explicit attachment-only pass or a bundle opener.
+    RenderPassMrt {
+        color_attachments: Vec<GpuColorAttachment>,
+        depth_attachment: Option<GpuDepthAttachment>,
+        pipeline_id: u32,
+        vertex_buffer_id: u32,
+        vertex_count: u32,
+        uniform_dynamic_offset: u32,
+        uniform_buffer_id: u32,
+        pass_flags: u32,
     },
     /// Command to encode and execute a complete render pass.
     RenderPass {
@@ -900,6 +977,19 @@ pub enum GpuCommand {
         /// Zero records a legal empty bundle.
         draw_count: u32,
         /// Byte stride added to the uniform offset after each draw.
+        dynamic_offset_stride: u32,
+    },
+    /// Record a bundle batch with the same ordered color layout as its pipeline.
+    /// A single draw uses draw_count = 1 and dynamic_offset_stride = 0.
+    RecordBundleMrt {
+        bundle_id: u32,
+        pipeline_id: u32,
+        vertex_buffer_id: u32,
+        vertex_count: u32,
+        uniform_dynamic_offset: u32,
+        uniform_buffer_id: u32,
+        target_formats: Vec<u32>,
+        draw_count: u32,
         dynamic_offset_stride: u32,
     },
     /// Command to execute a list of pre-recorded GPURenderBundle objects inside an active render pass.
@@ -1353,6 +1443,116 @@ impl GpuSubmissionPacket {
 
         for (cmd_idx, cmd) in self.commands.iter().enumerate() {
             match cmd {
+                GpuCommand::CreatePipelineMrt {
+                    pipeline_id, wgsl_code, color_targets, has_vertex_buffer,
+                    has_uniform_buffer, uniform_size, vertex_stride, depth_format,
+                    depth_write_enabled, depth_compare, cull_mode, front_face, sample_count,
+                } => {
+                    let count = u32::try_from(color_targets.len()).map_err(|_| {
+                        PacketEncodeError::InvalidDimensions("MRT target count exceeds u32::MAX".to_string())
+                    })?;
+                    if count == 0 || color_targets.iter().any(|target| target.format > 2 || target.write_mask > 15)
+                        || !matches!(*sample_count, 1 | 4) || *cull_mode > CULL_MODE_BACK || *front_face > FRONT_FACE_CW
+                        || match depth_format {
+                            Some(format) => !matches!(*format, TARGET_FORMAT_DEPTH24PLUS | TARGET_FORMAT_DEPTH32FLOAT)
+                                || !(1..=8).contains(depth_compare),
+                            None => *depth_write_enabled || *depth_compare != 0,
+                        }
+                    {
+                        return Err(PacketEncodeError::InvalidDimensions("Invalid MRT pipeline layout".to_string()));
+                    }
+                    let bytes = wgsl_code.as_bytes();
+                    let code_len = u32::try_from(bytes.len()).map_err(|_| PacketEncodeError::CommandDataOverflow {
+                        command_index: cmd_idx, length: bytes.len(),
+                    })?;
+                    let offset = data_payload.len();
+                    if offset.checked_add(bytes.len()).map_or(true, |sum| sum > max_payload_len) {
+                        return Err(PacketEncodeError::DataPayloadOverflow { offset, length: bytes.len() });
+                    }
+                    let code_offset = u32::try_from(offset).map_err(|_| PacketEncodeError::DataPayloadOverflow {
+                        offset, length: bytes.len(),
+                    })?;
+                    data_payload.extend_from_slice(bytes);
+                    command_records.extend_from_slice(&OPCODE_CREATE_PIPELINE_MRT.to_le_bytes());
+                    // 56-byte header, then ordered [format, write_mask] pairs.
+                    for value in [*pipeline_id, code_offset, code_len, count,
+                        u32::from(*has_vertex_buffer), u32::from(*has_uniform_buffer),
+                        *uniform_size, *vertex_stride, depth_format.unwrap_or(0),
+                        u32::from(*depth_write_enabled), *depth_compare, *cull_mode, *front_face, *sample_count] {
+                        command_records.extend_from_slice(&value.to_le_bytes());
+                    }
+                    for target in color_targets {
+                        command_records.extend_from_slice(&target.format.to_le_bytes());
+                        command_records.extend_from_slice(&target.write_mask.to_le_bytes());
+                    }
+                }
+                GpuCommand::RenderPassMrt {
+                    color_attachments, depth_attachment, pipeline_id, vertex_buffer_id,
+                    vertex_count, uniform_dynamic_offset, uniform_buffer_id, pass_flags,
+                } => {
+                    let count = u32::try_from(color_attachments.len()).map_err(|_| {
+                        PacketEncodeError::InvalidDimensions("MRT attachment count exceeds u32::MAX".to_string())
+                    })?;
+                    if count == 0 || *pass_flags > PASS_FLAG_NEW_PASS
+                        || color_attachments.iter().filter(|color| color.target_type == TARGET_CANVAS).count() > 1
+                        || color_attachments.iter().any(|color| {
+                            color.target_type > TARGET_CANVAS || color.load_op > LOAD_OP_DONT_CARE
+                                || color.store_op > STORE_OP_DISCARD
+                                || color.target_type == TARGET_OFFSCREEN && color.target_id == 0
+                                || color.resolve_target_id.is_some_and(|id| id == 0 || id == color.target_id
+                                    || color.target_type != TARGET_OFFSCREEN)
+                        })
+                        || depth_attachment.is_some_and(|depth| depth.target_id == 0
+                            || depth.load_op > LOAD_OP_DONT_CARE || depth.store_op > STORE_OP_DISCARD
+                            || !depth.clear_value.is_finite() || !(0.0..=1.0).contains(&depth.clear_value)
+                            || depth.read_only && depth.load_op == LOAD_OP_CLEAR)
+                    {
+                        return Err(PacketEncodeError::InvalidDimensions("Invalid MRT attachment operations".to_string()));
+                    }
+                    command_records.extend_from_slice(&OPCODE_RENDER_PASS_MRT.to_le_bytes());
+                    // 40-byte header, then 28 bytes per color attachment. Zero depth ID means absent.
+                    for value in [*pass_flags, count, *pipeline_id, *vertex_buffer_id, *vertex_count,
+                        *uniform_dynamic_offset, *uniform_buffer_id,
+                        depth_attachment.map_or(0, |depth| depth.target_id),
+                        depth_attachment.map_or(0, |depth| pack_depth_ops(depth.load_op, depth.store_op, depth.read_only))] {
+                        command_records.extend_from_slice(&value.to_le_bytes());
+                    }
+                    command_records.extend_from_slice(&depth_attachment.map_or(1.0, |depth| depth.clear_value).to_le_bytes());
+                    for color in color_attachments {
+                        let packed = pack_target_type(color.target_type, color.load_op, color.store_op, 0);
+                        command_records.extend_from_slice(&packed.to_le_bytes());
+                        command_records.extend_from_slice(&color.target_id.to_le_bytes());
+                        for value in color.clear_color {
+                            command_records.extend_from_slice(&value.to_le_bytes());
+                        }
+                        command_records.extend_from_slice(&color.resolve_target_id.unwrap_or(0).to_le_bytes());
+                    }
+                }
+                GpuCommand::RecordBundleMrt {
+                    bundle_id, pipeline_id, vertex_buffer_id, vertex_count,
+                    uniform_dynamic_offset, uniform_buffer_id, target_formats, draw_count, dynamic_offset_stride,
+                } => {
+                    let count = u32::try_from(target_formats.len()).map_err(|_| {
+                        PacketEncodeError::InvalidDimensions("MRT bundle target count exceeds u32::MAX".to_string())
+                    })?;
+                    if count == 0 || target_formats.iter().any(|format| *format > 2) {
+                        return Err(PacketEncodeError::InvalidDimensions("Invalid MRT bundle layout".to_string()));
+                    }
+                    if *draw_count > 0 {
+                        (draw_count - 1).checked_mul(*dynamic_offset_stride)
+                            .and_then(|span| uniform_dynamic_offset.checked_add(span))
+                            .ok_or_else(|| PacketEncodeError::InvalidDimensions("bundle dynamic offset overflow".to_string()))?;
+                    }
+                    command_records.extend_from_slice(&OPCODE_RECORD_BUNDLE_MRT.to_le_bytes());
+                    // 36-byte header, then one format code per ordered color target.
+                    for value in [*bundle_id, *pipeline_id, *vertex_buffer_id, *vertex_count,
+                        *uniform_dynamic_offset, *uniform_buffer_id, count, *draw_count, *dynamic_offset_stride] {
+                        command_records.extend_from_slice(&value.to_le_bytes());
+                    }
+                    for format in target_formats {
+                        command_records.extend_from_slice(&format.to_le_bytes());
+                    }
+                }
                 GpuCommand::ReleaseResource { kind, resource_id } => {
                     command_records.extend_from_slice(&OPCODE_RELEASE_RESOURCE.to_le_bytes());
                     command_records.extend_from_slice(&(*kind as u32).to_le_bytes());
@@ -16653,6 +16853,82 @@ mod tests {
             }
             other => panic!("expected DispatchCompute, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn mrt_wire_preserves_ordered_layout_operations_and_payload_bounds() {
+        let shader = "// MRT shader payload";
+        let pipeline = GpuCommand::CreatePipelineMrt {
+            pipeline_id: 100, wgsl_code: shader.to_string(),
+            color_targets: alloc::vec![GpuColorTarget { format: 2, write_mask: 15 }, GpuColorTarget { format: 1, write_mask: 9 }],
+            has_vertex_buffer: false, has_uniform_buffer: true, uniform_size: 32, vertex_stride: 0,
+            depth_format: Some(4), depth_write_enabled: true, depth_compare: 2,
+            cull_mode: 0, front_face: 0, sample_count: 4,
+        };
+        let pass = GpuCommand::RenderPassMrt {
+            color_attachments: alloc::vec![
+                GpuColorAttachment { target_type: 0, target_id: 10, clear_color: [0.25, 0.5, 0.75, 1.0],
+                    load_op: LOAD_OP_LOAD, store_op: STORE_OP_STORE, resolve_target_id: Some(11) },
+                GpuColorAttachment { target_type: 0, target_id: 20, clear_color: [1.0, 0.0, 0.5, 1.0],
+                    load_op: LOAD_OP_CLEAR, store_op: STORE_OP_DISCARD, resolve_target_id: Some(21) },
+            ],
+            depth_attachment: Some(GpuDepthAttachment { target_id: 99, load_op: LOAD_OP_LOAD,
+                store_op: STORE_OP_STORE, clear_value: 0.75, read_only: true }),
+            pipeline_id: 100, vertex_buffer_id: 0, vertex_count: 3, uniform_dynamic_offset: 512,
+            uniform_buffer_id: 1, pass_flags: PASS_FLAG_NEW_PASS,
+        };
+        let bundle = GpuCommand::RecordBundleMrt {
+            bundle_id: 42, pipeline_id: 100, vertex_buffer_id: 0, vertex_count: 3,
+            uniform_dynamic_offset: 256, uniform_buffer_id: 1, target_formats: alloc::vec![2, 1],
+            draw_count: 2, dynamic_offset_stride: 256,
+        };
+        let packet = GpuSubmissionPacket::from_commands(alloc::vec![pipeline, pass, bundle]);
+        let bytes = packet.encode_bounded(shader.len()).unwrap();
+        let word = |offset| u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
+        let opcode = |offset| u16::from_le_bytes(bytes[offset..offset + 2].try_into().unwrap());
+        assert_eq!(word(8), 3);
+        assert_eq!(opcode(16), OPCODE_CREATE_PIPELINE_MRT);
+        assert_eq!([word(18), word(22), word(26), word(30)], [100, 0, shader.len() as u32, 2]);
+        assert_eq!([word(50), word(54), word(58), word(70)], [4, 1, 2, 4]);
+        assert_eq!([word(74), word(78), word(82), word(86)], [2, 15, 1, 9]);
+        assert_eq!(opcode(90), OPCODE_RENDER_PASS_MRT);
+        assert_eq!([word(92), word(96), word(112), word(120)], [1, 2, 512, 99]);
+        assert_eq!(word(124), pack_depth_ops(LOAD_OP_LOAD, STORE_OP_STORE, true));
+        assert_eq!(f32::from_bits(word(128)), 0.75);
+        assert_eq!([word(132), word(136), word(156)], [0x100, 10, 11]);
+        assert_eq!([word(160), word(164), word(184)], [0x10000, 20, 21]);
+        assert_eq!(opcode(188), OPCODE_RECORD_BUNDLE_MRT);
+        assert_eq!([word(190), word(214), word(218), word(222), word(226), word(230)], [42, 2, 2, 256, 2, 1]);
+        assert_eq!(&bytes[234..], shader.as_bytes());
+        assert!(matches!(packet.encode_bounded(shader.len() - 1), Err(PacketEncodeError::DataPayloadOverflow { .. })));
+    }
+
+    #[test]
+    fn mrt_encoder_rejects_empty_layouts_invalid_ops_and_bundle_offset_overflow() {
+        let pass = |colors, depth| GpuCommand::RenderPassMrt {
+            color_attachments: colors, depth_attachment: depth, pipeline_id: 0, vertex_buffer_id: 0,
+            vertex_count: 0, uniform_dynamic_offset: 0, uniform_buffer_id: 0, pass_flags: PASS_FLAG_NEW_PASS,
+        };
+        let color = GpuColorAttachment { target_type: TARGET_OFFSCREEN, target_id: 10,
+            clear_color: [0.0; 4], load_op: LOAD_OP_CLEAR, store_op: STORE_OP_STORE, resolve_target_id: None };
+        let invalid = alloc::vec![
+            pass(alloc::vec![], None),
+            pass(alloc::vec![GpuColorAttachment { resolve_target_id: Some(0), ..color }], None),
+            pass(alloc::vec![GpuColorAttachment { resolve_target_id: Some(10), ..color }], None),
+            pass(alloc::vec![GpuColorAttachment { load_op: 256, ..color }], None),
+            pass(alloc::vec![GpuColorAttachment { target_type: TARGET_DEPTH_ONLY, ..color }], None),
+            pass(alloc::vec![color], Some(GpuDepthAttachment { target_id: 99, load_op: LOAD_OP_CLEAR,
+                store_op: STORE_OP_STORE, clear_value: 1.0, read_only: true })),
+        ];
+        for command in invalid {
+            assert!(matches!(GpuSubmissionPacket::from_commands(alloc::vec![command]).encode(), Err(PacketEncodeError::InvalidDimensions(_))));
+        }
+        let bundle = |count| GpuCommand::RecordBundleMrt { bundle_id: 42, pipeline_id: 100,
+            vertex_buffer_id: 0, vertex_count: 3, uniform_dynamic_offset: u32::MAX - 255,
+            uniform_buffer_id: 1, target_formats: alloc::vec![2, 1], draw_count: count, dynamic_offset_stride: 256 };
+        assert!(GpuSubmissionPacket::from_commands(alloc::vec![bundle(0)]).encode().is_ok());
+        assert!(GpuSubmissionPacket::from_commands(alloc::vec![bundle(1)]).encode().is_ok());
+        assert!(matches!(GpuSubmissionPacket::from_commands(alloc::vec![bundle(2)]).encode(), Err(PacketEncodeError::InvalidDimensions(_))));
     }
 
     #[test]

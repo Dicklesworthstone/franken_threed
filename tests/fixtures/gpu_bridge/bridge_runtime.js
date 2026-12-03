@@ -47,6 +47,9 @@ export const OPCODE_RELEASE_RESOURCE = 32;
 export const OPCODE_DISPATCH_COMPUTE_INDIRECT = 33;
 export const OPCODE_SET_INDIRECT_DRAW_PARAMETERS = 34;
 export const OPCODE_SET_INDEXED_INDIRECT_DRAW_PARAMETERS = 35;
+export const OPCODE_CREATE_PIPELINE_MRT = 36;
+export const OPCODE_RENDER_PASS_MRT = 37;
+export const OPCODE_RECORD_BUNDLE_MRT = 38;
 
 export const BINDING_TYPE_UNIFORM = 0;
 export const BINDING_TYPE_STORAGE_READ = 1;
@@ -702,6 +705,8 @@ export class WebGpuBridgeHost {
         let currentPassEncoder = null;
         let currentPassTargetKey = null;
         let currentPassSampleCount = 1;
+        let currentMrtLayout = null;
+        let frameCanvasTexture = null;
         let frameCanvasView = null;
         let pendingDrawParameters = null;
         let pendingIndexedDrawParameters = null;
@@ -763,9 +768,124 @@ export class WebGpuBridgeHost {
           }
         };
 
+        const colorFormat = (code) => {
+          if (code === 0) return this.capabilityRecord?.preferredCanvasFormat || "bgra8unorm";
+          if (code === 1) return "bgra8unorm";
+          if (code === 2) return "rgba8unorm";
+          throw new Error("Invalid MRT color formatCode: " + code);
+        };
+        const validateMrtCount = (count, bytesPerColor, name) => {
+          if (count < 1 || count > (device.limits.maxColorAttachments ?? 8)) {
+            throw new Error(name + ": color count exceeds the device attachment limit");
+          }
+          if (cursor + count * bytesPerColor > dataBlockStart) {
+            throw new Error("Truncated " + name + " color attachments");
+          }
+        };
+        // The same binding cache and indexed/indirect issuer serve every
+        // attachment layout. executeBundles resets this state for all of them.
+        const drawWithBindings = (pipelineRecord, pipelineId, vertexBufferId, vertexCount,
+          dynamicOffset, uniformBufferId, drawParameters, indexedParameters, indirectParameters, name) => {
+          if (passState.pipelineId !== pipelineId) {
+            currentPassEncoder.setPipeline(pipelineRecord.pipeline);
+            passState.pipelineId = pipelineId;
+            // The new pipeline may require a different layout or binding size
+            // even when the underlying buffer and dynamic offset are unchanged.
+            passState.uniformBufferId = null;
+            passState.dynamicOffset = null;
+            passState.boundPipelineId = null;
+          }
+
+          const hasUniform = pipelineRecord.hasUniformBuffer;
+          const isTextured = Boolean(
+            pipelineRecord.isTextured || (pipelineRecord.texture && pipelineRecord.sampler),
+          );
+          if (isTextured) usePrepared(pipelineRecord.texture);
+          if (hasUniform || isTextured) {
+            const needsRebind = hasUniform
+              ? passState.uniformBufferId !== uniformBufferId ||
+                passState.dynamicOffset !== dynamicOffset ||
+                passState.boundPipelineId !== pipelineId
+              : passState.boundPipelineId !== pipelineId;
+            if (needsRebind) {
+              let uniformBuf = null;
+              if (hasUniform) {
+                uniformBuf = usePrepared(this.buffers.get(uniformBufferId));
+                if (!uniformBuf) {
+                  throw new Error(
+                    `${name}: uniform buffer ${uniformBufferId} missing for pipeline`,
+                  );
+                }
+              }
+
+              let pipelineBindGroups = packetBindGroups.get(pipelineRecord);
+              if (!pipelineBindGroups) {
+                pipelineBindGroups = new Map();
+                packetBindGroups.set(pipelineRecord, pipelineBindGroups);
+              }
+
+              let bindGroup = pipelineBindGroups.get(uniformBuf);
+              if (!bindGroup) {
+                const bindGroupEntries = [];
+                if (hasUniform) {
+                  bindGroupEntries.push({
+                    binding: 0,
+                    resource: {
+                      buffer: uniformBuf,
+                      offset: 0,
+                      size: pipelineRecord.uniformSize || 48,
+                    },
+                  });
+                }
+                if (isTextured) {
+                  bindGroupEntries.push(
+                    {
+                      binding: 1,
+                      resource:
+                        pipelineRecord.textureView || pipelineRecord.texture.createView(),
+                    },
+                    {
+                      binding: 2,
+                      resource: pipelineRecord.sampler,
+                    },
+                  );
+                }
+                bindGroup = this.device.createBindGroup({
+                  layout: pipelineRecord.bindGroupLayout,
+                  entries: bindGroupEntries,
+                });
+                pipelineBindGroups.set(uniformBuf, bindGroup);
+              }
+
+              if (hasUniform) {
+                currentPassEncoder.setBindGroup(0, bindGroup, [dynamicOffset]);
+                passState.uniformBufferId = uniformBufferId;
+                passState.dynamicOffset = dynamicOffset;
+              } else {
+                currentPassEncoder.setBindGroup(0, bindGroup);
+              }
+              passState.boundPipelineId = pipelineId;
+            }
+          }
+
+          if (vertexBufferId > 0) {
+            if (passState.vertexBufferId !== vertexBufferId) {
+              const vb = usePrepared(this.buffers.get(vertexBufferId));
+              if (!vb) {
+                throw new Error(`${name}: unknown vertexBufferId ${vertexBufferId}`);
+              }
+              currentPassEncoder.setVertexBuffer(0, vb);
+              passState.vertexBufferId = vertexBufferId;
+            }
+          }
+
+          issueDraw(vertexCount, drawParameters, indexedParameters, indirectParameters);
+        };
+
         const getCanvasView = () => {
           if (!frameCanvasView && canvasContext) {
-            frameCanvasView = canvasContext.getCurrentTexture().createView();
+            frameCanvasTexture = canvasContext.getCurrentTexture();
+            frameCanvasView = frameCanvasTexture.createView();
           }
           return frameCanvasView;
         };
@@ -776,6 +896,7 @@ export class WebGpuBridgeHost {
             currentPassEncoder = null;
             currentPassTargetKey = null;
             currentPassSampleCount = 1;
+            currentMrtLayout = null;
             passState = {
               pipelineId: null,
               uniformBufferId: null,
@@ -798,7 +919,8 @@ export class WebGpuBridgeHost {
             opcode !== OPCODE_RENDER_PASS &&
             opcode !== OPCODE_RENDER_PASS_DEPTH &&
             opcode !== OPCODE_RENDER_PASS_RESOLVE &&
-            opcode !== OPCODE_RENDER_PASS_DEPTH_RESOLVE
+            opcode !== OPCODE_RENDER_PASS_DEPTH_RESOLVE &&
+            opcode !== OPCODE_RENDER_PASS_MRT
           ) {
             throw new Error(
               `${pendingParameterName()} must immediately precede a render-pass draw command`,
@@ -1174,15 +1296,17 @@ export class WebGpuBridgeHost {
               break;
             }
 
+            case OPCODE_CREATE_PIPELINE_MRT:
             case OPCODE_CREATE_PIPELINE_DEPTH:
             case OPCODE_CREATE_PIPELINE_DEPTH_CULL:
             case OPCODE_CREATE_PIPELINE_DEPTH_CULL_COLOR:
             case OPCODE_CREATE_PIPELINE_DEPTH_MULTISAMPLED: {
               closeActivePass();
-              const hasSampleCount = opcode === OPCODE_CREATE_PIPELINE_DEPTH_MULTISAMPLED;
+              const isMrt = opcode === OPCODE_CREATE_PIPELINE_MRT;
+              const hasSampleCount = isMrt || opcode === OPCODE_CREATE_PIPELINE_DEPTH_MULTISAMPLED;
               const hasColorFields = opcode === OPCODE_CREATE_PIPELINE_DEPTH_CULL_COLOR || hasSampleCount;
               const hasCullFields = opcode === OPCODE_CREATE_PIPELINE_DEPTH_CULL || hasColorFields;
-              const expectedHeaderSize = hasSampleCount ? 60 : hasColorFields ? 56 : hasCullFields ? 52 : 44;
+              const expectedHeaderSize = isMrt ? 56 : hasSampleCount ? 60 : hasColorFields ? 56 : hasCullFields ? 52 : 44;
               if (cursor + expectedHeaderSize > dataBlockStart) {
                 throw new Error(`Truncated CREATE_PIPELINE_DEPTH fields at command ${i}`);
               }
@@ -1204,14 +1328,25 @@ export class WebGpuBridgeHost {
                 cullModeCode = dataView.getUint32(cursor + 44, true);
                 frontFaceCode = dataView.getUint32(cursor + 48, true);
               }
-              if (hasColorFields) {
+              if (hasColorFields && !isMrt) {
                 writeMask = dataView.getUint32(cursor + 52, true);
               }
-              const sampleCount = hasSampleCount ? dataView.getUint32(cursor + 56, true) : 1;
+              const sampleCount = hasSampleCount ? dataView.getUint32(cursor + (isMrt ? 52 : 56), true) : 1;
               if (sampleCount !== 1 && sampleCount !== 4) {
                 throw new Error(`CreatePipelineDepth: unsupported sample count ${sampleCount}`);
               }
               cursor += expectedHeaderSize;
+              const colorTargets = [];
+              if (isMrt) {
+                validateMrtCount(formatCode, 8, "CreatePipelineMrt");
+                for (let color = 0; color < formatCode; color++) {
+                  const format = colorFormat(dataView.getUint32(cursor, true));
+                  const mask = dataView.getUint32(cursor + 4, true);
+                  if (mask > 0xf) throw new Error("CreatePipelineMrt: invalid color write mask");
+                  colorTargets.push({ format, writeMask: mask });
+                  cursor += 8;
+                }
+              }
 
               if (cullModeCode > 2 || !(cullModeCode in CULL_MODE_NAMES)) {
                 throw new Error(`CreatePipelineDepth: invalid cull_mode ${cullModeCode}`);
@@ -1229,20 +1364,21 @@ export class WebGpuBridgeHost {
                 );
               }
 
-              const depthOnly = formatCode === TARGET_FORMAT_DEPTH_ONLY;
+              const depthOnly = !isMrt && formatCode === TARGET_FORMAT_DEPTH_ONLY;
               let format;
-              if (formatCode === 0) {
-                format = this.capabilityRecord?.preferredCanvasFormat || "bgra8unorm";
-              } else if (formatCode === 1) {
-                format = "bgra8unorm";
-              } else if (formatCode === 2) {
-                format = "rgba8unorm";
-              } else if (!depthOnly) {
-                throw new Error(`Invalid pipeline target formatCode: ${formatCode}`);
+              if (!isMrt) {
+                if (formatCode === 0) format = this.capabilityRecord?.preferredCanvasFormat || "bgra8unorm";
+                else if (formatCode === 1) format = "bgra8unorm";
+                else if (formatCode === 2) format = "rgba8unorm";
+                else if (!depthOnly) throw new Error("Invalid pipeline target formatCode: " + formatCode);
               }
 
               let depthFormat;
-              if (depthFormatCode === 3) {
+              if (isMrt && depthFormatCode === 0) {
+                if (depthWriteEnabled || depthCompareCode !== 0) {
+                  throw new Error("CreatePipelineMrt: absent depth format requires disabled depth writes and comparison");
+                }
+              } else if (depthFormatCode === 3) {
                 depthFormat = "depth24plus";
               } else if (depthFormatCode === 4) {
                 depthFormat = "depth32float";
@@ -1250,7 +1386,7 @@ export class WebGpuBridgeHost {
                 throw new Error(`CreatePipelineDepth: invalid depth formatCode ${depthFormatCode}`);
               }
 
-              if (depthCompareCode < 1 || depthCompareCode > 8) {
+              if (depthFormat && (depthCompareCode < 1 || depthCompareCode > 8)) {
                 throw new Error(
                   `CreatePipelineDepth: invalid depth_compare code ${depthCompareCode}`,
                 );
@@ -1321,18 +1457,18 @@ export class WebGpuBridgeHost {
                   module: shaderModule,
                   entryPoint: "fs_main",
                   // Keep the fragment stage: discard and frag_depth still affect depth-only passes.
-                  targets: depthOnly ? [] : [{ format: format, writeMask: writeMask }],
+                  targets: isMrt ? colorTargets : depthOnly ? [] : [{ format: format, writeMask: writeMask }],
                 },
                 primitive: {
                   topology: "triangle-list",
                   cullMode,
                   frontFace,
                 },
-                depthStencil: {
+                depthStencil: depthFormat ? {
                   format: depthFormat,
                   depthWriteEnabled: depthWriteEnabled,
                   depthCompare: depthCompare,
-                },
+                } : undefined,
                 multisample: { count: sampleCount },
               });
 
@@ -1341,7 +1477,8 @@ export class WebGpuBridgeHost {
                 bindGroupLayout,
                 hasUniformBuffer,
                 uniformSize,
-                hasDepth: true,
+                hasDepth: Boolean(depthFormat),
+                colorFormats: isMrt ? colorTargets.map(target => target.format) : undefined,
                 depthOnly,
                 depthFormat,
                 depthWriteEnabled,
@@ -1647,100 +1784,151 @@ export class WebGpuBridgeHost {
                   );
                 }
 
-                if (passState.pipelineId !== pipelineId) {
-                  currentPassEncoder.setPipeline(pipelineRecord.pipeline);
-                  passState.pipelineId = pipelineId;
-                  // The new pipeline may require a different layout or binding size
-                  // even when the underlying buffer and dynamic offset are unchanged.
-                  passState.uniformBufferId = null;
-                  passState.dynamicOffset = null;
-                  passState.boundPipelineId = null;
+                drawWithBindings(pipelineRecord, pipelineId, vertexBufferId, vertexCount,
+                  dynamicOffset, uniformBufferId, drawParameters, indexedParameters, indirectParameters, "RenderPass");
+              }
+              break;
+            }
+
+            case OPCODE_RENDER_PASS_MRT: {
+              const parameterName = pendingParameterName();
+              const indirectParameters = pendingIndirectDrawParameters;
+              const indexedParameters = pendingIndexedDrawParameters || indirectParameters?.indexed || null;
+              const hasDrawParameters = pendingDrawParameters !== null || indexedParameters !== null || indirectParameters !== null;
+              const drawParameters = pendingDrawParameters || [1, 0, 0];
+              pendingDrawParameters = null;
+              pendingIndexedDrawParameters = null;
+              pendingIndirectDrawParameters = null;
+              if (cursor + 40 > dataBlockStart) throw new Error("Truncated RENDER_PASS_MRT fields");
+              const passFlags = dataView.getUint32(cursor, true);
+              const colorCount = dataView.getUint32(cursor + 4, true);
+              const pipelineId = dataView.getUint32(cursor + 8, true);
+              const vertexBufferId = dataView.getUint32(cursor + 12, true);
+              const vertexCount = dataView.getUint32(cursor + 16, true);
+              const dynamicOffset = dataView.getUint32(cursor + 20, true);
+              const uniformBufferId = dataView.getUint32(cursor + 24, true) || 1;
+              const depthTargetId = dataView.getUint32(cursor + 28, true);
+              const depthOps = dataView.getUint32(cursor + 32, true);
+              const depthClearValue = dataView.getFloat32(cursor + 36, true);
+              cursor += 40;
+              validateMrtCount(colorCount, 28, "RenderPassMrt");
+              if (passFlags > 1) throw new Error("RenderPassMrt: invalid pass flags");
+              const depthLoad = depthOps & 0xff, depthStore = (depthOps >>> 8) & 0xff;
+              const depthReadOnly = (depthOps >>> 16) & 0xff;
+              if (depthLoad > 2 || depthStore > 1 || depthReadOnly > 1 || (depthOps >>> 24) !== 0 ||
+                  (!depthTargetId && depthOps !== 0)) {
+                throw new Error("RenderPassMrt: invalid depth operations");
+              }
+              if (depthTargetId && (!Number.isFinite(depthClearValue) || depthClearValue < 0 || depthClearValue > 1)) {
+                throw new Error("RenderPassMrt: invalid depth clear value");
+              }
+              const colors = [];
+              let canvasCount = 0;
+              for (let color = 0; color < colorCount; color++) {
+                const packed = dataView.getUint32(cursor, true);
+                const kind = packed & 0xff, load = (packed >>> 8) & 0xff, store = (packed >>> 16) & 0xff;
+                const id = dataView.getUint32(cursor + 4, true);
+                const clear = Array.from({length: 4}, (_, channel) => dataView.getFloat32(cursor + 8 + channel * 4, true));
+                const resolveId = dataView.getUint32(cursor + 24, true);
+                cursor += 28;
+                if ((kind !== TARGET_OFFSCREEN && kind !== TARGET_CANVAS) || load > 2 || store > 1 ||
+                    (packed >>> 24) !== 0 || !clear.every(Number.isFinite)) {
+                  throw new Error("RenderPassMrt: invalid color attachment operations");
                 }
-
-                const hasUniform = pipelineRecord.hasUniformBuffer;
-                const isTextured = Boolean(
-                  pipelineRecord.isTextured || (pipelineRecord.texture && pipelineRecord.sampler),
-                );
-                if (isTextured) usePrepared(pipelineRecord.texture);
-                if (hasUniform || isTextured) {
-                  const needsRebind = hasUniform
-                    ? passState.uniformBufferId !== uniformBufferId ||
-                      passState.dynamicOffset !== dynamicOffset ||
-                      passState.boundPipelineId !== pipelineId
-                    : passState.boundPipelineId !== pipelineId;
-                  if (needsRebind) {
-                    let uniformBuf = null;
-                    if (hasUniform) {
-                      uniformBuf = usePrepared(this.buffers.get(uniformBufferId));
-                      if (!uniformBuf) {
-                        throw new Error(
-                          `RenderPass: uniform buffer ${uniformBufferId} missing for pipeline`,
-                        );
-                      }
-                    }
-
-                    let pipelineBindGroups = packetBindGroups.get(pipelineRecord);
-                    if (!pipelineBindGroups) {
-                      pipelineBindGroups = new Map();
-                      packetBindGroups.set(pipelineRecord, pipelineBindGroups);
-                    }
-
-                    let bindGroup = pipelineBindGroups.get(uniformBuf);
-                    if (!bindGroup) {
-                      const bindGroupEntries = [];
-                      if (hasUniform) {
-                        bindGroupEntries.push({
-                          binding: 0,
-                          resource: {
-                            buffer: uniformBuf,
-                            offset: 0,
-                            size: pipelineRecord.uniformSize || 48,
-                          },
-                        });
-                      }
-                      if (isTextured) {
-                        bindGroupEntries.push(
-                          {
-                            binding: 1,
-                            resource:
-                              pipelineRecord.textureView || pipelineRecord.texture.createView(),
-                          },
-                          {
-                            binding: 2,
-                            resource: pipelineRecord.sampler,
-                          },
-                        );
-                      }
-                      bindGroup = this.device.createBindGroup({
-                        layout: pipelineRecord.bindGroupLayout,
-                        entries: bindGroupEntries,
-                      });
-                      pipelineBindGroups.set(uniformBuf, bindGroup);
-                    }
-
-                    if (hasUniform) {
-                      currentPassEncoder.setBindGroup(0, bindGroup, [dynamicOffset]);
-                      passState.uniformBufferId = uniformBufferId;
-                      passState.dynamicOffset = dynamicOffset;
-                    } else {
-                      currentPassEncoder.setBindGroup(0, bindGroup);
-                    }
-                    passState.boundPipelineId = pipelineId;
+                if (kind === TARGET_CANVAS && (++canvasCount > 1 || resolveId !== 0)) {
+                  throw new Error("RenderPassMrt: at most one canvas attachment without a resolve target is supported");
+                }
+                colors.push({kind, id, load, store, clear, resolveId});
+              }
+              const targetKey = "mrt:" + colors.map(color => [color.kind, color.id, color.resolveId].join(":")).join("|") +
+                ":depth:" + depthTargetId;
+              const isNewPass = (passFlags & 1) !== 0;
+              if (hasDrawParameters && (isNewPass || currentPassTargetKey !== targetKey)) {
+                throw new Error(parameterName + " cannot cross a render-pass boundary");
+              }
+              if (!currentPassEncoder || currentPassTargetKey !== targetKey || isNewPass) {
+                closeActivePass();
+                const attachments = [], formats = [], used = new Set(), writesThisPass = [];
+                let width, height, sampleCount, depthFormat;
+                const attachmentTexture = (id, depth = false, nativeTexture = null) => {
+                  const texture = nativeTexture ?? this.textures.get(id);
+                  if (!texture) throw new Error("RenderPassMrt: unknown attachment texture " + id);
+                  if (used.has(texture)) throw new Error("RenderPassMrt: attachment textures must not alias");
+                  used.add(texture);
+                  if (!(texture.usage & TEXTURE_USAGE_RENDER_ATTACHMENT) ||
+                      !(depth ? ["depth24plus", "depth32float"] : ["rgba8unorm", "bgra8unorm"]).includes(texture.format)) {
+                    throw new Error("RenderPassMrt: attachment has an incompatible format or usage");
+                  }
+                  if (width !== undefined && (texture.width !== width || texture.height !== height)) {
+                    throw new Error("RenderPassMrt: attachment dimensions must match");
+                  }
+                  if (sampleCount !== undefined && texture.sampleCount !== sampleCount) {
+                    throw new Error("RenderPassMrt: attachment sample counts must match");
+                  }
+                  width = texture.width; height = texture.height; sampleCount = texture.sampleCount;
+                  return texture;
+                };
+                for (const color of colors) {
+                  let texture, view, format;
+                  if (color.kind === TARGET_CANVAS) {
+                    if (!canvasContext) throw new Error("RenderPassMrt: canvas target requires a canvas context");
+                    view = getCanvasView();
+                    format = attachmentTexture(color.id, false, frameCanvasTexture).format;
+                  } else {
+                    texture = attachmentTexture(color.id);
+                    usePrepared(texture, color.load === 1 || !fullTextureWrite(texture, 0, 0, texture.width, texture.height, 1));
+                    view = texture.createView(); format = texture.format; writesThisPass.push(texture);
+                  }
+                  const attachment = {view, loadOp: color.load === 1 ? "load" : "clear", storeOp: color.store === 1 ? "discard" : "store"};
+                  if (attachment.loadOp === "clear") attachment.clearValue = color.clear;
+                  if (color.resolveId) {
+                    const resolve = this.textures.get(color.resolveId);
+                    if (used.has(resolve)) throw new Error("RenderPassMrt: attachment textures must not alias");
+                    attachment.resolveTarget = colorResolveView(texture, resolve);
+                    used.add(resolve);
+                    usePrepared(resolve, !fullTextureWrite(resolve, 0, 0, texture.width, texture.height, 1));
+                    writesThisPass.push(resolve);
+                  }
+                  attachments.push(attachment); formats.push(format);
+                }
+                let depthStencilAttachment;
+                if (depthTargetId) {
+                  const depth = attachmentTexture(depthTargetId, true);
+                  usePrepared(depth, depthReadOnly === 1 || depthLoad === 1 || !fullTextureWrite(depth, 0, 0, depth.width, depth.height, 1));
+                  depthFormat = depth.format;
+                  depthStencilAttachment = {view: depth.createView(), depthReadOnly: depthReadOnly === 1};
+                  if (!depthReadOnly) {
+                    depthStencilAttachment.depthLoadOp = depthLoad === 1 ? "load" : "clear";
+                    depthStencilAttachment.depthStoreOp = depthStore === 1 ? "discard" : "store";
+                    if (depthLoad !== 1) depthStencilAttachment.depthClearValue = depthClearValue;
+                    writesThisPass.push(depth);
                   }
                 }
-
-                if (vertexBufferId > 0) {
-                  if (passState.vertexBufferId !== vertexBufferId) {
-                    const vb = usePrepared(this.buffers.get(vertexBufferId));
-                    if (!vb) {
-                      throw new Error(`RenderPass: unknown vertexBufferId ${vertexBufferId}`);
-                    }
-                    currentPassEncoder.setVertexBuffer(0, vb);
-                    passState.vertexBufferId = vertexBufferId;
-                  }
+                currentPassEncoder = encoder().beginRenderPass({colorAttachments: attachments, depthStencilAttachment});
+                for (const texture of writesThisPass) encodedWrites.add(texture);
+                currentPassTargetKey = targetKey;
+                currentPassSampleCount = sampleCount;
+                currentMrtLayout = {formats, depthFormat, depthReadOnly: depthReadOnly === 1};
+                const first = colors[0];
+                if (first.kind === TARGET_OFFSCREEN) this.lastRenderTargetId = first.resolveId || first.id;
+                passState = {pipelineId: null, uniformBufferId: null, dynamicOffset: null, vertexBufferId: null, boundPipelineId: null};
+              }
+              if (vertexCount > 0 || indexedParameters !== null || indirectParameters !== null) {
+                const pipelineRecord = usePrepared(this.pipelines.get(pipelineId));
+                if (!pipelineRecord) throw new Error("RenderPassMrt: unknown pipelineId " + pipelineId);
+                if (pipelineRecord.colorFormats?.length !== currentMrtLayout.formats.length ||
+                    currentMrtLayout.formats.some((format, index) => pipelineRecord.colorFormats[index] !== format) ||
+                    pipelineRecord.depthFormat !== currentMrtLayout.depthFormat) {
+                  throw new Error("RenderPassMrt: pipeline attachment layout does not match the pass");
                 }
-
-                issueDraw(vertexCount, drawParameters, indexedParameters, indirectParameters);
+                if ((pipelineRecord.sampleCount ?? 1) !== currentPassSampleCount) {
+                  throw new Error("RenderPassMrt: pipeline sample count does not match the attachments");
+                }
+                if (currentMrtLayout.depthReadOnly && pipelineRecord.depthWriteEnabled) {
+                  throw new Error("RenderPassMrt: pipeline writes a read-only depth attachment");
+                }
+                drawWithBindings(pipelineRecord, pipelineId, vertexBufferId, vertexCount,
+                  dynamicOffset, uniformBufferId, drawParameters, indexedParameters, indirectParameters, "RenderPassMrt");
               }
               break;
             }
@@ -1935,83 +2123,8 @@ export class WebGpuBridgeHost {
                   throw new Error("RenderPassDepth: pipeline sample count does not match the attachment");
                 }
 
-                if (passState.pipelineId !== pipelineId) {
-                  currentPassEncoder.setPipeline(pipelineRecord.pipeline);
-                  passState.pipelineId = pipelineId;
-                  passState.uniformBufferId = null;
-                  passState.dynamicOffset = null;
-                  passState.boundPipelineId = null;
-                }
-
-                const hasUniform = pipelineRecord.hasUniformBuffer;
-                const isTextured = Boolean(
-                  pipelineRecord.isTextured || (pipelineRecord.texture && pipelineRecord.sampler),
-                );
-                if (isTextured) usePrepared(pipelineRecord.texture);
-                if (hasUniform || isTextured) {
-                  const needsRebind = hasUniform
-                    ? passState.uniformBufferId !== uniformBufferId ||
-                      passState.dynamicOffset !== dynamicOffset ||
-                      passState.boundPipelineId !== pipelineId
-                    : passState.boundPipelineId !== pipelineId;
-                  if (needsRebind) {
-                    const bindGroupEntries = [];
-                    if (hasUniform) {
-                      const uniformBuf = usePrepared(this.buffers.get(uniformBufferId));
-                      if (!uniformBuf) {
-                        throw new Error(
-                          `RenderPassDepth: uniform buffer ${uniformBufferId} missing for pipeline`,
-                        );
-                      }
-                      bindGroupEntries.push({
-                        binding: 0,
-                        resource: {
-                          buffer: uniformBuf,
-                          offset: 0,
-                          size: pipelineRecord.uniformSize || 48,
-                        },
-                      });
-                    }
-                    if (isTextured) {
-                      bindGroupEntries.push(
-                        {
-                          binding: 1,
-                          resource:
-                            pipelineRecord.textureView || pipelineRecord.texture.createView(),
-                        },
-                        {
-                          binding: 2,
-                          resource: pipelineRecord.sampler,
-                        },
-                      );
-                    }
-                    const bindGroup = this.device.createBindGroup({
-                      layout: pipelineRecord.bindGroupLayout,
-                      entries: bindGroupEntries,
-                    });
-                    if (hasUniform) {
-                      currentPassEncoder.setBindGroup(0, bindGroup, [dynamicOffset]);
-                      passState.uniformBufferId = uniformBufferId;
-                      passState.dynamicOffset = dynamicOffset;
-                    } else {
-                      currentPassEncoder.setBindGroup(0, bindGroup);
-                    }
-                    passState.boundPipelineId = pipelineId;
-                  }
-                }
-
-                if (vertexBufferId > 0) {
-                  if (passState.vertexBufferId !== vertexBufferId) {
-                    const vb = usePrepared(this.buffers.get(vertexBufferId));
-                    if (!vb) {
-                      throw new Error(`RenderPassDepth: unknown vertexBufferId ${vertexBufferId}`);
-                    }
-                    currentPassEncoder.setVertexBuffer(0, vb);
-                    passState.vertexBufferId = vertexBufferId;
-                  }
-                }
-
-                issueDraw(vertexCount, drawParameters, indexedParameters, indirectParameters);
+                drawWithBindings(pipelineRecord, pipelineId, vertexBufferId, vertexCount,
+                  dynamicOffset, uniformBufferId, drawParameters, indexedParameters, indirectParameters, "RenderPassDepth");
               }
               break;
             }
@@ -2302,10 +2415,12 @@ export class WebGpuBridgeHost {
               break;
             }
 
+            case OPCODE_RECORD_BUNDLE_MRT:
             case OPCODE_RECORD_BUNDLE:
             case OPCODE_RECORD_BUNDLE_BATCH: {
               closeActivePass();
-              const isBatch = opcode === OPCODE_RECORD_BUNDLE_BATCH;
+              const isMrt = opcode === OPCODE_RECORD_BUNDLE_MRT;
+              const isBatch = isMrt || opcode === OPCODE_RECORD_BUNDLE_BATCH;
               const fieldBytes = isBatch ? 36 : 28;
               if (cursor + fieldBytes > dataBlockStart) {
                 throw new Error(`Truncated RECORD_BUNDLE fields at command ${i}`);
@@ -2320,15 +2435,26 @@ export class WebGpuBridgeHost {
               const drawCount = isBatch ? dataView.getUint32(cursor + 28, true) : 1;
               const offsetStride = isBatch ? dataView.getUint32(cursor + 32, true) : 0;
               cursor += fieldBytes;
+              let colorFormats;
+              if (isMrt) {
+                validateMrtCount(targetFormatCode, 4, "RecordBundleMrt");
+                colorFormats = [];
+                for (let color = 0; color < targetFormatCode; color++) {
+                  colorFormats.push(colorFormat(dataView.getUint32(cursor, true)));
+                  cursor += 4;
+                }
+              }
               const lastOffset =
                 drawCount === 0 ? dynamicOffset : dynamicOffset + (drawCount - 1) * offsetStride;
               if (drawCount > 0 && (!Number.isSafeInteger(lastOffset) || lastOffset > 0xffffffff)) {
                 throw new Error("RecordBundleBatch: dynamic offset overflow");
               }
 
-              const depthOnly = targetFormatCode === TARGET_FORMAT_DEPTH_ONLY;
+              const depthOnly = !isMrt && targetFormatCode === TARGET_FORMAT_DEPTH_ONLY;
               let format;
-              if (targetFormatCode === 0) {
+              if (isMrt) {
+                // The complete ordered color layout was decoded above.
+              } else if (targetFormatCode === 0) {
                 format = this.capabilityRecord?.preferredCanvasFormat || "bgra8unorm";
               } else if (targetFormatCode === 1) {
                 format = "bgra8unorm";
@@ -2344,6 +2470,10 @@ export class WebGpuBridgeHost {
               }
               if (Boolean(pipelineRecord.depthOnly) !== depthOnly || (depthOnly && !pipelineRecord.hasDepth)) {
                 throw new Error("RecordBundle: pipeline color layout does not match the bundle");
+              }
+              if (isMrt && (pipelineRecord.colorFormats?.length !== colorFormats.length ||
+                  colorFormats.some((format, index) => pipelineRecord.colorFormats[index] !== format))) {
+                throw new Error("RecordBundleMrt: pipeline color layout does not match the bundle");
               }
               const sampleCount = pipelineRecord.sampleCount ?? 1;
               if (sampleCount !== 1 && sampleCount !== 4) {
@@ -2370,7 +2500,7 @@ export class WebGpuBridgeHost {
                 }
               }
 
-              const bundleDescriptor = { colorFormats: depthOnly ? [] : [format] };
+              const bundleDescriptor = { colorFormats: isMrt ? colorFormats : depthOnly ? [] : [format] };
               if (sampleCount !== 1) bundleDescriptor.sampleCount = sampleCount;
               if (pipelineRecord.hasDepth) {
                 // Bundle layout must match the depth attachment. A bundle whose
@@ -2490,6 +2620,8 @@ export class WebGpuBridgeHost {
                       foundTarget = true;
                     }
                     break;
+                  } else if (nextOp === OPCODE_RENDER_PASS_MRT) {
+                    throw new Error("ExecuteBundles: MRT bundles require an explicit RenderPassMrt opener");
                   } else if (nextOp === OPCODE_RENDER_PASS_DEPTH || nextOp === OPCODE_RENDER_PASS_DEPTH_RESOLVE) {
                     throw new Error(
                       "ExecuteBundles: depth bundles require an explicit RenderPassDepth opener",
@@ -2514,6 +2646,9 @@ export class WebGpuBridgeHost {
                     scanCursor += 36;
                   } else if (nextOp === OPCODE_CREATE_PIPELINE_CULL) {
                     scanCursor += 40;
+                  } else if (nextOp === OPCODE_CREATE_PIPELINE_MRT) {
+                    if (scanCursor + 56 > dataBlockStart) break;
+                    scanCursor += 56 + dataView.getUint32(scanCursor + 12, true) * 8;
                   } else if (nextOp === OPCODE_CREATE_PIPELINE_DEPTH) {
                     scanCursor += 44;
                   } else if (nextOp === OPCODE_CREATE_PIPELINE_DEPTH_CULL) {
@@ -2534,6 +2669,9 @@ export class WebGpuBridgeHost {
                     scanCursor += 36;
                   } else if (nextOp === OPCODE_RECORD_BUNDLE) {
                     scanCursor += 28;
+                  } else if (nextOp === OPCODE_RECORD_BUNDLE_MRT) {
+                    if (scanCursor + 36 > dataBlockStart) break;
+                    scanCursor += 36 + dataView.getUint32(scanCursor + 24, true) * 4;
                   } else if (nextOp === OPCODE_RECORD_BUNDLE_BATCH) {
                     scanCursor += 36;
                   } else if (nextOp === OPCODE_COPY_BUFFER_TO_BUFFER) {
@@ -3179,6 +3317,7 @@ export class WebGpuBridgeHost {
           throw new Error(`${pendingParameterName()} has no following RenderPass or RenderPassDepth`);
         }
         closeActivePass();
+        frameCanvasTexture = null;
         frameCanvasView = null;
         // Finish and submit synchronously inside the error scope
         const commandBuffer = encoder().finish();

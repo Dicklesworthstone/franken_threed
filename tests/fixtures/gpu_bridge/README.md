@@ -84,6 +84,51 @@ browser/GPU errors occur. This is JavaScript bridge execution on a software GPU;
 Rust lowering is checked separately, and this run does not execute a Wasm export
 or establish a hardware speedup.
 
+## Multiple render target packets
+
+The Rust packet encoder and JavaScript host support ordered multiple color
+outputs through three additional opcodes. Existing opcodes keep their layouts.
+All fixed fields and repeated fields use little-endian 32-bit words; clear
+values use their `f32` representation.
+
+| Opcode | Command | Fixed bytes | Repeated color fields |
+| --- | --- | --- | --- |
+| 36 | `CreatePipelineMrt` | 56 | 8 bytes per output: format and write mask |
+| 37 | `RenderPassMrt` | 40 | 28 bytes per attachment: packed kind/load/store, target ID, RGBA clear, resolve ID |
+| 38 | `RecordBundleMrt` | 36 | 4 bytes per output format, following the batch draw count and offset stride |
+
+Color formats remain preferred canvas (0), `bgra8unorm` (1), and `rgba8unorm`
+(2). Each output has its own write mask; each attachment has independent
+clear/load/store and optional resolve operations. A zero resolve ID means no
+resolve. Pipelines and passes optionally include `depth24plus` or `depth32float`
+depth, including read-only depth, and support sample counts 1 and 4. Attachment
+count follows the negotiated device limit. Native texture format, usage,
+dimensions, samples, and physical aliases are validated. A canvas attachment
+uses its actual configured texture and the existing single acquisition per
+packet. Bundle execution and direct, instanced, indexed, and indirect draws use
+the existing state and resource-lifetime owners.
+
+`mrt.test.mjs` checks production decoding and resource receipts with a recording
+device. The native Rust example `crates/f3d-runtime/examples/mrt_packets.rs`
+emits four real packet binaries for `tests/e2e/bridge/mrt.mjs`:
+
+```sh
+cargo run -p f3d-runtime --example mrt_packets -- out/mrt-packets
+F3D_MRT_PACKET_DIR=out/mrt-packets CHROMIUM_PATH=/path/to/chromium \
+  PLAYWRIGHT_MODULE_DIR=/path/to/node_modules/ node tests/e2e/bridge/mrt.mjs
+```
+
+On Chromium 158.0.8127.0 with SwiftShader, all 32,768 RGBA/BGRA output bytes
+match independently encoded WebGPU commands and analytical expected pixels.
+The four cases cover 1x/4x sampling with and without depth, two outputs, two
+passes, independent write masks, direct/bundle/direct sequencing, mixed
+load/clear operations, far-depth rejection, and discard followed by resolve.
+Changing the second write mask changes pixels; skipping state restoration after
+bundles triggers native validation. There are no unexpected browser/GPU errors.
+These packets come from native Rust; this check does not execute Wasm or measure
+hardware performance. At this stage `lower_plan` still rejects multiple color
+attachments; compilation of graph MRT segments is a separate integration step.
+
 ## No-Claim Boundary
 
 - **Unbenchmarked Slice**: This is an unbenchmarked first bridge slice establishing structural correctness and execution invariants, not a production-selected fastest variant, full renderer, or passed M5/iPhone hardware gate.
