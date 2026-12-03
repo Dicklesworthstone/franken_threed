@@ -976,6 +976,22 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
           partGroup?.requests.push(request);
         }
       }
+    } else if (value.loader === "GLTFLoader" && ["parse", "parseAsync"].includes(method)) {
+      // Raw text has no primary file URL, but its buffers/images still use the
+      // parser's captured path. Preserve the original immutable text and call;
+      // do not evaluate JSON.stringify, mutable objects or runtime file input.
+      const texts = finite(call.arguments[0]), argument = call.arguments[1];
+      const absent = !argument || argument.type === "Literal" && argument.value === null ||
+        argument.type === "Identifier" && argument.name === "undefined" && !lookup(argument.name, argument);
+      const explicitPaths = absent ? [""] : finite(argument);
+      const paths = explicitPaths && [...new Set(explicitPaths.flatMap(prefix => prefix ? [prefix] : value.resourcePaths))];
+      if (texts && paths && texts.length * paths.length <= LIMIT) {
+        for (const parseText of texts) for (const parsePath of paths) {
+          const request = {loader: value.loader, parseText, parsePath};
+          if (value.localManager) request.localManager = true;
+          requests.push(request);
+        }
+      }
     } else if (!isUse(value.loader, method) && !(value.loader === "DRACOLoader" && method === "preload")) continue;
     const codecs = value.loader === "GLTFLoader"
       ? [...value.codecs.values()].map(node => instance(node, call)).filter(Boolean) : [value];
@@ -1148,7 +1164,8 @@ export function collectThreeLoaderAssets(requests, { documentUrl, documentBaseUr
     return result.get(fileName);
   };
   for (const request of requests) {
-    const asset = add(request.url);
+    const inline = request.loader === "GLTFLoader" && typeof request.parseText === "string";
+    const asset = inline ? {source: request.parseText} : add(request.url);
     if (!asset) continue;
     if (request.loader === "LDrawLoader") {
       if (request.partPaths) collectLDrawPartAssets(asset, request, add, fail);
@@ -1259,15 +1276,26 @@ export function collectThreeLoaderAssets(requests, { documentUrl, documentBaseUr
       continue;
     }
     if (request.loader !== "GLTFLoader") continue;
-    const binary = asset.source.length >= 4 && asset.source.readUInt32LE(0) === 0x46546c67;
-    const base = request.resourcePath || (request.path
+    const binary = !inline && asset.source.length >= 4 && asset.source.readUInt32LE(0) === 0x46546c67;
+    const base = inline ? request.parsePath : request.resourcePath || (request.path
       ? request.path + extractUrlBase(request.originalUrl)
       : extractUrlBase(request.originalUrl));
-    for (const uri of gltfAssetUris(asset.source, binary, fail)) {
-      // The pinned LoaderUtils concatenates a local path even when the model's
-      // URI starts with '/'. Preserve that source URL instead of treating it
-      // like new URL(uri, model), which would discard the configured prefix.
-      if (relativeUrl(uri) || documentRoot && isRootRelativeDocumentUrl(uri)) add(base + uri);
+    let uris;
+    try {
+      uris = gltfAssetUris(asset.source, binary, inline ? (code, message) => {
+        const error = new Error(message); error.code = code; throw error;
+      } : fail);
+    } catch (error) {
+      // Inline malformed input must still reach the retained parser at runtime,
+      // with its original synchronous throw or asynchronous rejection.
+      if (inline && ["GLTF_JSON", "GLTF_VERSION", "GLTF_RESOURCE"].includes(error.code)) continue;
+      throw error;
+    }
+    for (const uri of uris) {
+      // LoaderUtils bypasses these host URLs, but otherwise concatenates
+      // literally, including a leading '/' and a base without a final '/'.
+      if (/^(https?:)?\/\//i.test(uri) || /^data:.*,.*$/i.test(uri) || /^blob:.*$/i.test(uri)) continue;
+      add(base + uri);
     }
   }
   return result;

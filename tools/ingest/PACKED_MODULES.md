@@ -777,6 +777,30 @@ GLTFLoader after source and build directories become unavailable; it verifies
 raw bytes, encoded filenames, URL suffixes and independent scene construction.
 This is retained-loader resource closure, not browser image or GPU validation.
 
+## In-memory glTF parsing
+
+Finite immutable glTF 2.0 strings passed to pinned `GLTFLoader.parse()` and
+`parseAsync()` now include their external buffers and images in normal output
+and the existing embedded loader resource map. Discovery copies sidecar bytes;
+the original JSON string, parser calls, callbacks and returned scene objects
+remain source-owned. No synthetic model file is created.
+
+Each parse captures its own resource base: a nonempty second argument wins,
+otherwise the current `setResourcePath()` value applies, then the empty string.
+`setPath()` does not supply this parse base. Later resource-path changes do not
+alter an already captured base. Prefixes concatenate literally, including a
+missing trailing slash or a sidecar URI beginning with a single slash. HTTP,
+protocol-relative, data and Blob URLs keep their source host route.
+
+The existing finite-string and loader-confinement checks apply. Runtime text,
+mutable object or ArrayBuffer inputs, evaluated `JSON.stringify()` calls,
+unknown paths, custom managers and unproved parser extensions retain their
+existing behavior. Malformed inline JSON and unsupported resource records are
+left for the retained parser's original runtime error path. Discovery preserves
+the JavaScript string directly, including its UTF-16 contents, without an
+intermediate UTF-8 conversion. This support does not widen application-worker
+loader admission.
+
 ## Saved ObjectLoader scenes
 
 Finite `ObjectLoader.load()` and `loadAsync()` requests now include external

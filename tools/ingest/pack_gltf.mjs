@@ -32,7 +32,7 @@ function readGltfAssets(bytes, binary, fail) {
   }
   let model;
   try {
-    model = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(jsonBytes));
+    model = JSON.parse(typeof jsonBytes === "string" ? jsonBytes : new TextDecoder("utf-8", { fatal: true }).decode(jsonBytes));
   } catch {
     fail("GLTF_JSON", "Invalid glTF JSON");
   }
