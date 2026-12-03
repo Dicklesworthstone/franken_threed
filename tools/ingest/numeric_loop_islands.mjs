@@ -8,7 +8,8 @@ import * as walk from 'acorn-walk';
 import {compileNumericCandidate} from './numeric_candidate.mjs';
 import {NumericKernelCompileError} from './numeric_kernel.mjs';
 import {discoverNumericStorageHints} from './numeric_storage_hints.mjs';
-import {discoverNumericArrayParameters, isNumericBulkCall} from './numeric_loop_discovery.mjs';
+import {discoverNumericArrayParameters, discoverNumericBooleanParameters,
+  numericBooleanParameterProfiles, isNumericBulkCall} from './numeric_loop_discovery.mjs';
 import {isNumericForEachCall, isNumericReductionCall, isNumericSearchCall,
   numericForEachCallbackBody, numericReductionCallbackBody, isNumericBooleanExpression} from './numeric_typed_array_ops.mjs';
 
@@ -356,8 +357,11 @@ export function planNumericLoopIslands(source, {
         `${stateName}[${i}] = ${name}${stateKinds?.[i] === 'boolean' ? ' ? 1 : 0' : ''};`).join('\n');
       return `function ${functionName}(${parameters.join(',')}) {\n${prologue}\n${body}\n${epilogue}\n}`;
     };
-    const parameterTypes = parameters.map(name => arrays.has(name) || name === stateName ||
+    let parameterTypes = parameters.map(name => arrays.has(name) || name === stateName ||
       lifted?.arrayParameters.has(name) ? 'f64[]' : 'f64');
+    const flags = discoverNumericBooleanParameters({params:inputs.map(name => ({type:'Identifier', name})), body:node}, helperDeclarations);
+    for (const name of lifted?.booleanParameters ?? []) flags.add(name);
+    const profiles = numericBooleanParameterProfiles(parameters, parameterTypes, flags);
     const compile = types => compileNumericCandidate(kernelSource(), {
       parameterTypes:types, helperSources:lifted?.helperSources ?? helperSources,
       allowMath:usesMath || helperSources.size > 0, generalControl:true,
@@ -365,15 +369,21 @@ export function planNumericLoopIslands(source, {
     });
     let artifact, refused;
     const booleanKinds = stateName ? booleanStateKinds(node, scalarOutputs, bindings) : null;
-    for (const kinds of booleanKinds ? [null, booleanKinds] : [null]) {
-      stateKinds = kinds;
-      try {
-        artifact = compile(parameterTypes);
-        if (artifact.manifest.resultType !== 'void') throw new Error('Loop compiler produced a non-void result');
-        break;
-      } catch (error) {
-        if (!(error instanceof NumericKernelCompileError)) throw error;
-        refused = error;
+    const attempted = new Set();
+    admission: for (const types of [parameterTypes, ...profiles]) {
+      const key = types.join(','); if (attempted.has(key)) continue; attempted.add(key);
+      // Keep the existing Number-input/state proposals first. State has only
+      // its two existing aggregate contracts, never independently varied slots.
+      for (const kinds of booleanKinds ? [null, booleanKinds] : [null]) {
+        stateKinds = kinds;
+        try {
+          artifact = compile(types); parameterTypes = types;
+          if (artifact.manifest.resultType !== 'void') throw new Error('Loop compiler produced a non-void result');
+          break admission;
+        } catch (error) {
+          if (!(error instanceof NumericKernelCompileError)) throw error;
+          refused = error;
+        }
       }
     }
     if (!artifact) { item.reason=refused.code; item.detail=refused.message; continue; }
@@ -383,14 +393,20 @@ export function planNumericLoopIslands(source, {
       ({type:'Identifier',name:captureNames.get(name) ?? name}))}],params,
       {includeFloat:!!lifted?.arrayParameters.size});
     for (const [read,write] of [['f32[]','f32[]'],['f64[]','f32[]'],['f32[]','f64[]']])
-      layouts.push(params.map(p => p.type==='f64' ? 'f64' : p.write ? write : read));
+      layouts.push(params.map(p => ['f64','boolean'].includes(p.type) ? p.type : p.write ? write : read));
     const alternatives=[], seen=new Set([parameterTypes.join(',')]);
-    for (const layout of layouts) {
+    const float32Types = parameterTypes.map((type, index) => type === 'f64[]' && parameters[index] !== stateName ? 'f32[]' : type);
+    const flagLayout = (profile, layout) => layout.map((type, index) => ['f64','boolean'].includes(profile[index]) ? profile[index] : type);
+    const flagLayouts = profiles.flatMap(profile => [parameterTypes, float32Types].map(layout => flagLayout(profile, layout)));
+    const mixedFlagLayouts = profiles.flatMap(profile => layouts.map(layout => flagLayout(profile, layout)));
+    let variantAttempts = 0;
+    for (const layout of [...(profiles.length ? [float32Types] : []), ...flagLayouts, ...layouts, ...mixedFlagLayouts]) {
       // Scalar observations must never narrow to f32 just because a geometry
       // output uses that storage. The private output channel is always f64.
       const types = layout.map((type, i) => parameters[i] === stateName ? 'f64[]' : type);
-      if (alternatives.length===16) break;
+      if (alternatives.length===16 || variantAttempts===64) break;
       const key=types.join(','); if(seen.has(key)) continue; seen.add(key);
+      variantAttempts++;
       try { alternatives.push({parameterTypes:types,bytes:[...compile(types).wasm]}); }
       catch(error) { if(!(error instanceof NumericKernelCompileError)) throw error; }
     }
@@ -403,10 +419,17 @@ export function planNumericLoopIslands(source, {
     // Capture that resolver lazily at module registration, without reading its
     // value during initialization (including ESM cycles and lexical TDZ).
     const moduleMath = !!artifact.manifest.mathIntrinsics && artifact.helpers.some(helper => usesHelperMath(helper.name));
-    const captureKinds = lifted?.arrayParameters.size ? `, captureKinds:${JSON.stringify(lifted.captureKinds)}` : '';
+    const explicitCaptures = lifted?.captureKinds.some(kind => kind !== 'number');
+    const captureKinds = explicitCaptures ? `, captureKinds:${JSON.stringify(lifted.captureKinds)}` : '';
+    // New Boolean input/capture families revalidate their declarative snapshots
+    // around host initialization/packing. A hidden capture guard alone cannot
+    // detect a host hook changing direct inputs or mutable outer scalar state.
+    const guardInputs = [parameterTypes, ...alternatives.map(variant => variant.parameterTypes)]
+      .some(types => types.includes('boolean'));
     const captureOptions = lifted ? `, ${moduleMath ? '() => Math' : 'null'}, {parameterCount:${parameters.length - lifted.captures.length}, captureCount:${lifted.captures.length}${captureKinds}, resolve:() => [${lifted.captures.join(',')}]}`
       : moduleMath ? ', () => Math' : '';
-    const registration = `var ${token} = ${createName}([${artifact.wasm.join(',')}], ${JSON.stringify(alternatives)}${captureOptions});`;
+    const guardOptions = guardInputs ? (lifted ? ', true' : moduleMath ? ', null, true' : ', null, null, true') : '';
+    const registration = `var ${token} = ${createName}([${artifact.wasm.join(',')}], ${JSON.stringify(alternatives)}${captureOptions}${guardOptions});`;
     const initializedAfter = Math.max(0, ...artifact.helpers.map(helper => helperInitializers.get(helper.name) ?? 0));
     // var is hoisted, but native execution becomes available only after every
     // reachable lexical helper initializes. Earlier calls keep the original
@@ -450,8 +473,8 @@ export function planNumericLoopIslands(source, {
     if (nestedCalls.length) item.absorbedCalls = nestedCalls.map(call => ({...call}));
     Object.assign(item, {route:'guarded-loop-wasm', captures:params.map(p => ({...p})),
       ...(lifted ? {helperCaptures:[...lifted.captures],
-        helperCaptureSemantics:lifted.arrayParameters.size ? 'live-readonly-module-bindings' : 'live-readonly-module-numbers',
-        ...(lifted.arrayParameters.size ? {helperCaptureKinds:[...lifted.captureKinds]} : {})} : {}),
+        helperCaptureSemantics:explicitCaptures ? 'live-readonly-module-bindings' : 'live-readonly-module-numbers',
+        ...(explicitCaptures ? {helperCaptureKinds:[...lifted.captureKinds]} : {})} : {}),
       ...(stateName ? {scalarOutputs:[...scalarOutputs],
         scalarOutputSemantics:stateKinds ? 'mutable-lexical-boolean-and-number-publication' : 'mutable-lexical-f64-publication',
         ...(stateKinds ? {scalarOutputKinds:[...stateKinds]} : {})} : {}),

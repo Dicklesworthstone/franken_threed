@@ -30,11 +30,13 @@ const records = new WeakMap();
 // properties. The kernel separately enforces prototypes, ownership and lengths.
 function captureValueMatches(kind, value) {
   return kind === 'number' ? typeof value === 'number'
+    : kind === 'scalar' ? typeof value === 'number' || typeof value === 'boolean'
     : hasOwn(CAPTURE_ARRAY_TAGS, apply(typedTag, value, []));
 }
 
 function captureTypeMatches(kind, type) {
-  return kind === 'number' ? type === 'f64' : hasOwn(ARRAY_TAGS, type);
+  return kind === 'number' ? type === 'f64'
+    : kind === 'scalar' ? type === 'f64' || type === 'boolean' : hasOwn(ARRAY_TAGS, type);
 }
 
 // A guard miss must not expose compiler-added arguments to the source function,
@@ -84,7 +86,7 @@ function state(target, bytes, parameterTypes = null, resolveMath = null, preserv
  * it is not an application callback. Capture values never become source args.
  */
 export function createNumericDispatch(
-  target, bytes, alternatives = [], resolveMath = null, preserveAliasing = false, captureOptions = null,
+  target, bytes, alternatives = [], resolveMath = null, preserveAliasing = false, captureOptions = null, inputGuard = null,
 ) {
   if (typeof preserveAliasing !== "boolean")
     throw new TypeError("preserveAliasing must be a boolean");
@@ -92,6 +94,8 @@ export function createNumericDispatch(
     throw new TypeError("Numeric dispatch target must be a function");
   if (resolveMath !== null && typeof resolveMath !== "function")
     throw new TypeError("resolveMath must be a function or null");
+  if (inputGuard !== null && typeof inputGuard !== 'function')
+    throw new TypeError('inputGuard must be a function or null');
   if (!Array.isArray(alternatives) || alternatives.length > 16)
     throw new TypeError("Expected at most 16 numeric dispatch alternatives");
   let captures = null, root;
@@ -105,13 +109,15 @@ export function createNumericDispatch(
     if (!isArray(captureKinds) || captureKinds.length !== captureCount)
       throw new TypeError('Invalid numeric helper capture kinds');
     for (let i = 0; i < captureCount; i++)
-      if (captureKinds[i] !== 'number' && captureKinds[i] !== 'array')
+      if (captureKinds[i] !== 'number' && captureKinds[i] !== 'array' && captureKinds[i] !== 'scalar')
         throw new TypeError('Invalid numeric helper capture kinds');
     captures = Object.freeze({parameterCount, captureCount, resolve,
       captureKinds: Object.freeze(captureKinds.slice())});
   }
-  const captureGuard = captures === null ? null : () => {
+  const captureGuard = captures === null && inputGuard === null ? null : () => {
     try {
+      if (inputGuard && !inputGuard()) return false;
+      if (captures === null) return true;
       const values = captures.resolve();
       if (!root.captureValues || !isArray(values) || values.length !== captures.captureCount) return false;
       for (let i = 0; i < values.length; i++)
@@ -323,10 +329,18 @@ const loopRecords = new WeakMap();
  * module environment. The per-invocation resolver remains in the loop's own
  * lexical environment; neither binding is read until a guarded native attempt.
  */
-export function createNumericLoopDispatch(bytes, alternatives = [], resolveHelperMath = null, captureOptions = null) {
+export function createNumericLoopDispatch(bytes, alternatives = [], resolveHelperMath = null, captureOptions = null, guardInputs = false) {
   if (resolveHelperMath !== null && typeof resolveHelperMath !== "function")
     throw new TypeError("resolveHelperMath must be a function or null");
-  const record = { active: false, resolveMath: null, captureMisses: 0, reentrantMisses: 0 };
+  if (typeof guardInputs !== 'boolean') throw new TypeError('guardInputs must be a boolean');
+  const record = { active: false, resolveMath: null, captureMisses: 0, reentrantMisses: 0,
+    guardInputs, resolveCaptures:null, captureValues:null };
+  const inputGuard = guardInputs ? () => {
+    const values = record.resolveCaptures?.();
+    if (!isArray(values) || !record.captureValues || values.length !== record.captureValues.length) return false;
+    for (let i=0; i<values.length; i++) if (!sameValue(values[i], record.captureValues[i])) return false;
+    return true;
+  } : null;
   record.fallback = () => retainedLoop;
   record.dispatch = createNumericDispatch(record.fallback, bytes, alternatives,
     () => {
@@ -339,7 +353,7 @@ export function createNumericLoopDispatch(bytes, alternatives = [], resolveHelpe
       if (resolveHelperMath === null) return local;
       const helper = resolveHelperMath();
       return record.resolveMath === null || local === helper ? helper : undefined;
-    }, true, captureOptions);
+    }, true, captureOptions, inputGuard);
   const token = Object.freeze({});
   loopRecords.set(token, record);
   return token;
@@ -362,12 +376,15 @@ export function dispatchNumericLoop(token, resolveCaptures, resolveMath = null) 
     let args;
     try { args = resolveCaptures(); }
     catch { record.captureMisses++; return false; }
+    if (record.guardInputs) { record.resolveCaptures = resolveCaptures; record.captureValues = args; }
     record.resolveMath = resolveMath;
     // dispatchNumericCall only falls back before publication. In particular,
     // do not wrap this in a catch that could replay a partially published loop.
     return dispatchNumericCall(record.dispatch, record.fallback, args) !== retainedLoop;
   } finally {
     record.resolveMath = null;
+    record.resolveCaptures = null;
+    record.captureValues = null;
     record.active = false;
   }
 }
@@ -408,9 +425,18 @@ export function dispatchNumericStateLoop(token, resolveCaptures, stateCount, res
     if (start < 0) throw retainedLoop;
     for (let i = start; i < args.length; i++)
       if (typeof args[i] !== (stateKinds?.[i - start] ?? 'number')) throw retainedLoop;
-    state = new LoopStateArray(stateCount);
-    for (let i = 0; i < stateCount; i++) state[i] = stateKinds?.[i] === 'boolean'
-      ? args[start + i] ? 1 : 0 : args[start + i];
+    if (state === null) {
+      state = new LoopStateArray(stateCount);
+      for (let i = 0; i < stateCount; i++) state[i] = stateKinds?.[i] === 'boolean'
+        ? args[start + i] ? 1 : 0 : args[start + i];
+    } else {
+      // Guard reads compare public scalar inputs against the original private
+      // snapshot. They neither repack nor replace the output channel.
+      for (let i=0; i<stateCount; i++) {
+        const value = stateKinds?.[i] === 'boolean' ? args[start+i] ? 1 : 0 : args[start+i];
+        if (!sameValue(value, state[i])) throw retainedLoop;
+      }
+    }
     // args is a fresh compiler-created literal, never an application array.
     args.length = start;
     args[start] = state;

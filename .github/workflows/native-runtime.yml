@@ -32,7 +32,7 @@ jobs:
           cache-dependency-path: tools/package-lock.json
       - name: Install compiler dependencies
         run: npm ci --prefix tools --no-audit --no-fund
-      - name: Run native geometry and lifecycle regressions
+      - name: Run native geometry, capture and lifecycle regressions
         run: >-
           node --max-old-space-size=768 --unhandled-rejections=strict
           --test --test-concurrency=1
@@ -41,3 +41,12 @@ jobs:
           tools/ingest/skeleton_update.test.mjs
           tools/ingest/three_node_effects.test.mjs
           tools/ingest/three_renderer_reflector.test.mjs
+          tools/ingest/three_render_target_effects.test.mjs
+          tools/ingest/numeric_boolean_captures.test.mjs
+          tools/ingest/numeric_helper_captures.test.mjs
+          tools/ingest/numeric_helper_capture_runtime.test.mjs
+          tools/ingest/numeric_helper_array_captures.integration.test.mjs
+          tools/ingest/numeric_boolean_locals.test.mjs
+          tools/ingest/numeric_boolean_parameters.test.mjs
+          tools/ingest/numeric_loop_boolean_state.test.mjs
+          tools/ingest/numeric_loop_state.test.mjs

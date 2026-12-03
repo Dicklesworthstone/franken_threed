@@ -5,7 +5,7 @@
  */
 import * as acorn from 'acorn';
 import * as walk from 'acorn-walk';
-import {discoverNumericArrayParameters} from './numeric_loop_discovery.mjs';
+import {discoverNumericArrayParameters, discoverNumericBooleanParameters} from './numeric_loop_discovery.mjs';
 
 const contains = (outer, inner) => outer.start <= inner.start && inner.end <= outer.end;
 const varScope = scope => ['Program', 'FunctionDeclaration', 'FunctionExpression',
@@ -170,13 +170,20 @@ export function createNumericHelperCapturePlanner({source, ast, tokens, helperSo
       if (!(error instanceof SyntaxError)) throw error;
       return {refusal:'KERNEL_NOT_CLOSED'};
     }
-    const arrayParameters = new Set();
-    for (const declaration of declarations.values())
+    const arrayParameters = new Set(), booleanParameters = new Set();
+    for (const declaration of declarations.values()) {
       for (const name of discoverNumericArrayParameters(declaration, declarations))
         if (parameters.includes(name)) arrayParameters.add(name);
-    const captureKinds = parameters.map(name => arrayParameters.has(name) ? 'array' : 'number');
+      for (const name of discoverNumericBooleanParameters(declaration, declarations))
+        if (parameters.includes(name)) booleanParameters.add(name);
+    }
+    for (const name of arrayParameters) booleanParameters.delete(name);
+    // A live flag can change between Number and Boolean on different calls.
+    // The capture envelope permits either primitive; each native specialization
+    // still guards its exact scalar tag, with no coercion or baked value.
+    const captureKinds = parameters.map(name => arrayParameters.has(name) ? 'array' : booleanParameters.has(name) ? 'scalar' : 'number');
     return {
-      captures, parameters, captureKinds, arrayParameters, helperSources:convertedHelpers,
+      captures, parameters, captureKinds, arrayParameters, booleanParameters, helperSources:convertedHelpers,
       rewrite:(start = root.start, end = root.end, overrides = []) => rewrite(source, start, end, entryEdits, overrides),
       originalSpan(name, span) {
         const record = name ? reachable.get(name) : entry;

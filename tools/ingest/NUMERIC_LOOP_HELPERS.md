@@ -141,13 +141,17 @@ helper and exported function objects, declarations and source text stay intact.
 The same conversion applies to helper graphs inside extracted callback loops;
 ordinary surrounding effects remain at their original boundaries.
 
-Captured scalar bindings must hold primitive Numbers and remain read-only for
-the selected region and all reachable helpers. Changes between invocations,
-such as `configure` above, are supported. Writes inside the region, including a
-module `var` loop header, retain JavaScript. Uninitialized or non-number captures
-also retain JavaScript, preserving zero-trip behavior, partial exceptions and
-per-iteration coercions. Guarded preparation rechecks the live values before
-native execution so host reentry cannot publish a stale snapshot.
+Captured scalar bindings support primitive Numbers and source-derived Boolean
+flag profiles. They must remain read-only for the selected region and all
+reachable helpers. Changes between invocations, including Number/Boolean type
+changes, are supported when an emitted signature matches. Number signatures
+remain first; Boolean profiles use the same bounded aggregate/individual
+selection as public parameters, without coercing `true` to Number `1`.
+Writes inside the region, including a module `var` loop header, retain
+JavaScript. Uninitialized or unsupported captures also retain JavaScript,
+preserving zero-trip behavior, partial exceptions and per-iteration coercions.
+Guarded preparation rechecks live values before and after input packing, so
+initialization or memory-growth reentry cannot publish a stale snapshot.
 
 Helpers can also read and write live captured numeric typed arrays:
 
@@ -181,7 +185,9 @@ so initialization or memory-growth reentry cannot publish an obsolete view.
 This conversion reads declarative bindings only. It does not read properties,
 invoke getters, inspect proxies or bake initializer values. Reports identify
 admitted bindings in `helperCaptures` and distinguish array/scalar slots with
-`helperCaptureKinds` when arrays are present. The raw numeric compiler and
+`helperCaptureKinds` when arrays or Boolean-capable scalar slots are present.
+Each selected artifact still requires its exact Number or Boolean ABI tag.
+The raw numeric compiler and
 standalone kernel source API still require explicitly closed helper functions.
 
 ## Binding and fallback boundaries

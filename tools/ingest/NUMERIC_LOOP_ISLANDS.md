@@ -53,6 +53,14 @@ Only declarative binding reads qualify; a property access inside the loop is not
 assumed pure. Ordinary property reads outside the island remain in their original
 location, as in the `attribute.array` example.
 
+Read-only Boolean flags used by an admitted loop can also cross this boundary.
+Source-derived flag profiles retain strict Boolean/Number distinctions and
+refresh closure or module bindings on every call. These families recheck their
+input snapshot around native preparation. Mixed mutable Number/Boolean state
+keeps one private output buffer during those checks, so a host hook cannot
+replace it or publish stale scalar values. Unemitted type combinations retain
+the original loop.
+
 Array type, shape, backing-storage, alias and intrinsic guards run on every
 invocation. The existing native runtime keeps source-order writes and each
 storage conversion, including f32 rounding and integer wrapping/clamping.

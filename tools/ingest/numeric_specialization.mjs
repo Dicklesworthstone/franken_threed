@@ -27,7 +27,7 @@ import * as walk from "acorn-walk";
 import MagicString from "magic-string";
 import { compileNumericCandidate } from "./numeric_candidate.mjs";
 import { NumericKernelCompileError } from "./numeric_kernel.mjs";
-import { hasNumericLoop, discoverNumericArrayParameters, discoverNumericBooleanParameters } from "./numeric_loop_discovery.mjs";
+import { hasNumericLoop, discoverNumericArrayParameters, discoverNumericBooleanParameters, numericBooleanParameterProfiles } from "./numeric_loop_discovery.mjs";
 import { discoverNumericStorageHints } from "./numeric_storage_hints.mjs";
 import { planNumericLoopIslands, numericLoopScopeBindings } from "./numeric_loop_islands.mjs";
 import { createNumericHelperCapturePlanner, numericHelperSource } from "./numeric_helper_captures.mjs";
@@ -517,12 +517,11 @@ export function specializeNumericModule(
       ? helperSources.get(name) : source.slice(fn.start, fn.end);
     const candidateHelpers = lifted?.helperSources ?? helperSources;
     const flags = discoverNumericBooleanParameters(fn, helperDeclarations);
-    const flagPositions = fn.params.flatMap((param, index) => flags.has(param.name) && parameterTypes[index] === "f64" ? [index] : []);
-    // At most one aggregate flag profile plus bounded individual slots. Keep
-    // hidden captures fixed to their independently guarded number/array kinds.
-    // Every hint is only a proposed signature, never a source type proof.
-    const profiles = flagPositions.length ? [flagPositions, ...flagPositions.map(index => [index])]
-      .slice(0, 16).map(positions => parameterTypes.map((type, index) => positions.includes(index) ? "boolean" : type)) : [];
+    for (const name of lifted?.booleanParameters ?? []) flags.add(name);
+    // Hidden flags use the same bounded proposals as public arguments, while
+    // their separate capture contract guards live values and source arity.
+    const profiles = numericBooleanParameterProfiles(
+      [...fn.params.map(param => param.name), ...(lifted?.parameters ?? [])], parameterTypes, flags);
     const compile = types => compileNumericCandidate(kernelSource, {
         parameterTypes: types,
         helperSources: candidateHelpers,
@@ -587,11 +586,11 @@ export function specializeNumericModule(
     // consume the total 16-alternative budget. No hints means legacy order and
     // bytes are unchanged. All extra signatures still need full compilation.
     const flagLayout = (profile, layout) => layout.map((type, index) =>
-      index < fn.params.length && !arrays.has(fn.params[index].name) ? profile[index] : type);
+      ["f64", "boolean"].includes(profile[index]) ? profile[index] : type);
     const flagLayouts = profiles.flatMap(profile => [parameterTypes, float32Types].map(layout => flagLayout(profile, layout)));
     const mixedFlagLayouts = profiles.flatMap(profile => [...hintedLayouts, ...layouts].map(layout => flagLayout(profile, layout)));
     let variantAttempts = 0;
-    for (const types of [...flagLayouts, ...hintedLayouts, ...layouts, ...mixedFlagLayouts]) {
+    for (const types of [...(lifted?.booleanParameters.size ? [float32Types] : []), ...flagLayouts, ...hintedLayouts, ...layouts, ...mixedFlagLayouts]) {
       if (alternatives.length === 16 || variantAttempts === 64) break;
       if (seenLayouts.has(types.join(","))) continue;
       seenLayouts.add(types.join(","));
@@ -617,7 +616,8 @@ export function specializeNumericModule(
     // Assert that producer contract for all AOT variants, not a guessed lack of
     // aliases. Future no-alias optimizations must not reuse this assertion.
     const mathResolver = artifact.manifest.mathIntrinsics ? "() => Math" : "null";
-    const captureKinds = lifted?.arrayParameters.size ? `, captureKinds:${JSON.stringify(lifted.captureKinds)}` : "";
+    const explicitCaptures = lifted?.captureKinds.some(kind => kind !== "number");
+    const captureKinds = explicitCaptures ? `, captureKinds:${JSON.stringify(lifted.captureKinds)}` : "";
     const captureOptions = lifted ? `, {parameterCount:${fn.params.length}, captureCount:${lifted.captures.length}${captureKinds}, resolve:() => [${lifted.captures.join(",")}]}` : "";
     const registration = `var ${tokenName} = ${createName}(${name}, [${artifact.wasm.join(",")}], ${JSON.stringify(alternatives)}, ${mathResolver}, true${captureOptions});`;
     const initializedAfter = Math.max(helperInitializers.get(name) ?? 0,
@@ -642,9 +642,9 @@ export function specializeNumericModule(
     item.parameterTypes = parameterTypes;
     if (lifted) {
       item.helperCaptures = [...lifted.captures];
-      item.helperCaptureSemantics = lifted.arrayParameters.size
+      item.helperCaptureSemantics = explicitCaptures
         ? "live-readonly-module-bindings" : "live-readonly-module-numbers";
-      if (lifted.arrayParameters.size) item.helperCaptureKinds = [...lifted.captureKinds];
+      if (explicitCaptures) item.helperCaptureKinds = [...lifted.captureKinds];
     }
     if (artifact.manifest.typedArrayMethods)
       item.typedArrayMethods = [...artifact.manifest.typedArrayMethods];

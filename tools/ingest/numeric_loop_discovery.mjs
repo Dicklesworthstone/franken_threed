@@ -303,3 +303,12 @@ export function discoverNumericBooleanParameters(fn, immutableHelpers = new Map(
   const record = graph.get(fn);
   return new Set(fn.params.filter(param => record.boolean.has(param.name) && !record.number.has(param.name)).map(param => param.name));
 }
+
+// Shared bounded proposals for public arguments and read-only captures. Always
+// keep the unchanged Number signature first at the caller. An aggregate hint
+// and individual slots avoid enumerating the power set of scalar signatures.
+export function numericBooleanParameterProfiles(names, parameterTypes, booleans) {
+  const positions = names.flatMap((name, index) => booleans.has(name) && parameterTypes[index] === 'f64' ? [index] : []);
+  return positions.length ? [positions, ...positions.map(index => [index])].slice(0, 16)
+    .map(group => parameterTypes.map((type, index) => group.includes(index) ? 'boolean' : type)) : [];
+}
