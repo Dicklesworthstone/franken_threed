@@ -70,6 +70,100 @@ function samples() {
 }
 const inputs = samples();
 
+for (const name of ["E", "LN10", "LN2", "LOG10E", "LOG2E", "PI", "SQRT1_2", "SQRT2"])
+  for (const ArrayType of [Float32Array, Float64Array]) {
+    test(`Math.${name}: exact constant arithmetic and ${ArrayType.name} store rounding without imports`, () => {
+      const source = `function update(out,input){for(let i=0;i<out.length;i++)out[i]=input[i]*Math.${name};}`;
+      const artifact = compile(source, [type(ArrayType), type(ArrayType)]), kernel = host(artifact);
+      const input = new ArrayType([1, ...edges]), actual = new ArrayType(input.length), expected = actual.slice();
+      original(source)(expected, input); kernel.run(actual, input); same(actual, expected);
+      assert.deepEqual(artifact.manifest.mathIntrinsics, [name]);
+      assert.equal(artifact.manifest.mathImports, undefined);
+      assert.deepEqual(WebAssembly.Module.imports(new WebAssembly.Module(artifact.wasm)), []);
+      assert.equal(kernel.diagnostics.wasmCalls, 1); assert.equal(kernel.diagnostics.fallbackCalls, 0);
+    });
+  }
+
+test("constant helpers keep their lexical Math binding while caller parameters retain their own meaning", () => {
+  const source = "function update(a,Math){for(let i=0;i<a.length;i++)a[i]=angle(a[i])+Math;}";
+  const artifact = compile(source, ["f64[]", "f64"], {
+    helperSources: new Map([["angle", "function angle(x){return x*Math.PI/180;}"]]),
+  });
+  const a = new Float64Array([0, 90, 180]), kernel = host(artifact);
+  kernel.run(a, 2); same(a, [2, 90 * Math.PI / 180 + 2, Math.PI + 2]);
+  assert.deepEqual(artifact.manifest.mathIntrinsics, ["PI"]);
+  assert.equal(kernel.diagnostics.wasmCalls, 1);
+  const arraySource = "function update(Math){for(let i=0;i<Math.length;i++)Math[i]=twice(Math,i);}";
+  const arrayArtifact = compile(arraySource, ["f64[]"], {
+    checkedIndexing:true,
+    helperSources: new Map([["twice", "function twice(Math,index){return Math[index]*2;}"]]),
+  });
+  const b = new Float64Array([3, 4]); host(arrayArtifact).run(b); same(b, [6, 8]);
+  assert.equal(arrayArtifact.manifest.mathIntrinsics, undefined);
+});
+
+test("constant reads require explicit admission and reject computed, optional and unknown properties", () => {
+  const source = "function update(a){for(let i=0;i<a.length;i++)a[i]=Math.PI;}";
+  assert.throws(() => compileNumericKernel(source, {parameterTypes:["f64[]"]}), NumericKernelCompileError);
+  for (const expression of ['Math["PI"]', "Math?.PI", "Math.UNKNOWN", "Math.PI()"]) {
+    assert.throws(() => compile(source.replace("Math.PI", expression)), NumericKernelCompileError);
+  }
+});
+
+test("constant kernels follow a live lexical Math binding without speculative replacement proxy traps", () => {
+  const source = "function update(a){for(let i=0;i<a.length;i++)a[i]+=Math.PI;}";
+  const scope = Function(`let Math=globalThis.Math;return {
+    update:(${source}),get(){return Math;},set(value){Math=value;}
+  };`)();
+  const kernel = host(compile(source), {resolveMath:scope.get, fallback:scope.update});
+  const a = new Float64Array([1, 2]), expected = a.slice();
+  scope.update(expected); kernel.run(a); same(a, expected);
+  let gets = 0, descriptors = 0;
+  scope.set(new Proxy({PI:7}, {
+    get(target,key,receiver) { gets++; return Reflect.get(target,key,receiver); },
+    getOwnPropertyDescriptor(target,key) { descriptors++; return Reflect.getOwnPropertyDescriptor(target,key); },
+  }));
+  for (let i = 0; i < expected.length; i++) expected[i] += 7;
+  kernel.run(a); same(a, expected);
+  assert.equal(gets, 2); assert.equal(descriptors, 0);
+  assert.equal(kernel.diagnostics.lastGuardFailure, "KERNEL_MATH_BINDING");
+  scope.set(Math); scope.update(expected); kernel.run(a);
+  same(a, expected);
+  assert.equal(kernel.diagnostics.wasmCalls, 2); assert.equal(kernel.diagnostics.fallbackCalls, 1);
+});
+
+test("constant guards do not read a replaced global Math getter, including an empty loop", () => {
+  const source = "function update(a){for(let i=0;i<a.length;i++)a[i]=Math.PI;}";
+  const kernel = host(compile(source), {fallback:original(source)});
+  const saved = Object.getOwnPropertyDescriptor(globalThis, "Math");
+  let gets = 0;
+  const a = new Float64Array(2);
+  try {
+    Object.defineProperty(globalThis, "Math", {configurable:true, get(){gets++;return saved.value;}});
+    kernel.run(new Float64Array()); kernel.run(a);
+  } finally { Object.defineProperty(globalThis, "Math", saved); }
+  same(a, [Math.PI, Math.PI]); assert.equal(gets, 2);
+  assert.equal(kernel.diagnostics.wasmCalls, 0); assert.equal(kernel.diagnostics.fallbackCalls, 2);
+});
+
+test("constant-only kernels revalidate lexical Math after memory growth before publishing writes", () => {
+  const source = "function update(a){for(let i=0;i<a.length;i++)a[i]+=Math.PI;}";
+  const scope = Function(`let Math=globalThis.Math;return {
+    update:(${source}),get(){return Math;},set(value){Math=value;}
+  };`)();
+  const kernel = host(compile(source), {resolveMath:scope.get, fallback:scope.update});
+  const grow = WebAssembly.Memory.prototype.grow, a = new Float64Array(10000).fill(1);
+  let grows = 0;
+  try {
+    WebAssembly.Memory.prototype.grow = function(...args) {
+      grows++; scope.set({PI:7}); return Reflect.apply(grow, this, args);
+    };
+    kernel.run(a);
+  } finally { WebAssembly.Memory.prototype.grow = grow; }
+  same(a, new Float64Array(a.length).fill(8)); assert.equal(grows, 1);
+  assert.equal(kernel.diagnostics.wasmCalls, 0); assert.equal(kernel.diagnostics.fallbackCalls, 1);
+});
+
 for (const name of ["sin", "cos", "tan", "asin", "acos", "atan", "exp", "log",
   "acosh", "asinh", "atanh", "cbrt", "cosh", "expm1", "f16round", "log1p", "log2", "log10", "sinh", "tanh"])
   for (const ArrayType of [Float32Array, Float64Array]) {

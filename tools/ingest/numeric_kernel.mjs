@@ -529,7 +529,12 @@ export function compileNumericKernel(source, {
       if (array && (checkedIndexing || bounds.has(name)) && member(node, name, 'length', false))
         return [...arrayLength(array), 0xb8];
     } else if (member(node, boundParam.name, 'length', false)) return [...get(countLocal), 0xb8];
-    if (node.type === 'MemberExpression') return load(arrayParameter(node, false, depth));
+    if (node.type === 'MemberExpression') {
+      const constant = intrinsics.constant(node,
+        params.has('Math') || temporaries.has('Math') || indexName === 'Math' ||
+        fn.id.name === 'Math' || helperSources.has('Math'));
+      return constant ?? load(arrayParameter(node, false, depth));
+    }
     if (node.type === 'UnaryExpression' && ['+', '-', '~'].includes(node.operator)) {
       const operand = expression(node.argument, depth + 1);
       if (node.operator === '~') return emitBitwiseNot(operand, () => temporaryBase + temporaryCount++);

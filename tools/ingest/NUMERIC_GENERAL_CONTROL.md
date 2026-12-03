@@ -178,6 +178,17 @@ source evaluation order, including helper calls that mutate staged arrays.
 Existing directly lowered operations such as `sqrt`, `abs`, `round` and `min`
 continue to execute inside Wasm without a host call.
 
+Direct reads of all eight standard Math constants are also admitted: `E`,
+`LN10`, `LN2`, `LOG10E`, `LOG2E`, `PI`, `SQRT1_2` and `SQRT2`. They lower to
+their specified binary64 values without a host import, including in helper
+functions and captured callback loops. For example, `degrees * Math.PI / 180`
+can stay in the same Wasm transaction as an application's vertex update.
+The constants remain declared in `mathIntrinsics`, with the same live lexical
+Math binding and own-data-property guards as methods. Replaced Math objects,
+getters and unavailable bindings use the retained source; arbitrary build-time
+property values are never baked into a kernel. Computed property reads such
+as `Math["PI"]` remain on the JavaScript path.
+
 `hypot` retains the host's scaling and rounding for very large or small vectors,
 its Infinity/NaN precedence and positive-zero result for an empty call. It is not
 replaced with a sum of squares or a pairwise fold. A kernel may use several

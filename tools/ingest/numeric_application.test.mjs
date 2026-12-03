@@ -242,3 +242,33 @@ test("actual Rollup plugin supports repeated generation and preserves requested 
     await bundle.close();
   }
 });
+
+test("application callback islands compile angular helpers and constants across linked source modules", async (t) => {
+  const counts = observeWasm(t);
+  const source = `function radians(degrees){return degrees*Math.PI/180;}
+    export function createWave(out,trace) {
+      return function tick(step) {
+        trace.push('before');
+        for(let i=0;i<out.length;i++)out[i]=Math.sin(radians(out[i]+step))*Math.SQRT2;
+        trace.push('after');
+      };
+    }`;
+  const app = fixture({
+    "update.mjs":source,
+    "entry.mjs":"export {createWave} from './update.mjs';",
+  });
+  const result = await buildApplication(app.entry, app.out, {specializeNumeric:true});
+  assert.ok(result.numericSpecialization.compiledKernels >= 1);
+  const module = await importEntry(result);
+  const reference = await import(pathToFileURL(path.join(app.source, "update.mjs")));
+  for (const ArrayType of [Float32Array, Float64Array]) {
+    const actual = new ArrayType([0,-0,45,90,180,Infinity,NaN]), expected = actual.slice();
+    const trace = [], expectedTrace = [];
+    const tick = module.createWave(actual,trace), retained = reference.createWave(expected,expectedTrace);
+    for(let frame=0;frame<12;frame++) {
+      retained(frame*15);tick(frame*15);assert.deepEqual(actual,expected);
+    }
+    assert.deepEqual(trace,expectedTrace);
+  }
+  assert.equal(counts.calls,24);
+});

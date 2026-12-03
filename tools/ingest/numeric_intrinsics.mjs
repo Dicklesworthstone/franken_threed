@@ -16,6 +16,13 @@ const UNARY = Object.freeze({
   abs: [0x99], ceil: [0x9b], floor: [0x9c], trunc: [0x9d], sqrt: [0x9f],
   fround: [0xb6, 0xbb], // round to f32 here, then promote back to a JS Number
 });
+// Specified binary64 values, independent of the build host's mutable Math
+// binding. Execution still requires the source binding and data descriptors.
+const MATH_CONSTANTS = Object.freeze({
+  E: 2.718281828459045, LN10: 2.302585092994046, LN2: 0.6931471805599453,
+  LOG10E: 0.4342944819032518, LOG2E: 1.4426950408889634, PI: 3.141592653589793,
+  SQRT1_2: 0.7071067811865476, SQRT2: 1.4142135623730951,
+});
 export const MATH_IMPORT_ARITIES = Object.freeze({
   sin: 1, cos: 1, tan: 1, asin: 1, acos: 1, atan: 1, atan2: 2,
   exp: 1, log: 1, pow: 2, acosh: 1, asinh: 1, atanh: 1, cbrt: 1,
@@ -37,6 +44,15 @@ function number(value) {
 export function createMathIntrinsicCompiler(enabled, fail) {
   const used = new Set(), imported = new Map();
   return {
+    constant(node, shadowed) {
+      if (node.type !== 'MemberExpression' || node.object.type !== 'Identifier' ||
+          node.object.name !== 'Math' || shadowed) return null;
+      if (!enabled || node.optional || node.computed || node.property.type !== 'Identifier' ||
+          !Object.hasOwn(MATH_CONSTANTS, node.property.name))
+        fail('Math constants require an admitted unshadowed binding and a standard direct property', node);
+      used.add(node.property.name);
+      return number(MATH_CONSTANTS[node.property.name]);
+    },
     call(node, emitArgument, shadowed, allocateLocal) {
       const callee = node.callee;
       if (callee.type !== 'MemberExpression' || callee.object.type !== 'Identifier' ||

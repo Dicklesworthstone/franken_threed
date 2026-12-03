@@ -45,7 +45,15 @@ const ARRAY_METHOD_NAMES = Object.freeze(['Symbol.iterator', 'keys', 'values', '
 // only host imports admitted by the numeric ABI; generated operands are f64.
 const NATIVE_MATH_NAMES = Object.freeze(['acos', 'acosh', 'asin', 'asinh', 'atan', 'atan2', 'atanh',
   'cbrt', 'cos', 'cosh', 'exp', 'expm1', 'f16round', 'hypot', 'log', 'log1p', 'log2', 'log10', 'pow', 'sin', 'sinh', 'tan', 'tanh']);
-const MATH_NAMES = Object.freeze(['abs', 'ceil', 'clz32', 'floor', 'fround', 'imul', 'max', 'min', 'round', 'sign', 'sqrt', 'trunc', ...NATIVE_MATH_NAMES]);
+// Kept local because this host is also emitted without compiler dependencies.
+// Constants are guarded data values; they are never installed as host imports.
+const MATH_CONSTANTS = Object.freeze({
+  E: 2.718281828459045, LN10: 2.302585092994046, LN2: 0.6931471805599453,
+  LOG10E: 0.4342944819032518, LOG2E: 1.4426950408889634, PI: 3.141592653589793,
+  SQRT1_2: 0.7071067811865476, SQRT2: 1.4142135623730951,
+});
+const MATH_NAMES = Object.freeze(['abs', 'ceil', 'clz32', 'floor', 'fround', 'imul', 'max', 'min', 'round', 'sign', 'sqrt', 'trunc',
+  ...NATIVE_MATH_NAMES, ...Object.keys(MATH_CONSTANTS)]);
 function nativeMathImportMethod(name) {
   if (typeof name !== 'string') return null;
   // Arity is part of the private import name, never a property read on Math.
@@ -604,9 +612,10 @@ export function instantiateNumericKernel(bytes, {
     let binding;
     try { binding = resolveMath(); }
     catch { refuse('KERNEL_MATH_BINDING', 'The lexical Math binding is uninitialized or unavailable'); }
-    if (binding !== mathObject || manifest.mathIntrinsics.some(name =>
-        !mathMethods.get(name) || dataValue(mathObject, name) !== mathMethods.get(name))) {
-      refuse('KERNEL_MATH_BINDING', 'A required Math binding or method has changed');
+    if (binding !== mathObject || manifest.mathIntrinsics.some(name => hasOwn(MATH_CONSTANTS, name)
+        ? dataValue(mathObject, name) !== MATH_CONSTANTS[name]
+        : !mathMethods.get(name) || dataValue(mathObject, name) !== mathMethods.get(name))) {
+      refuse('KERNEL_MATH_BINDING', 'A required Math binding, method or constant has changed');
     }
   }
 

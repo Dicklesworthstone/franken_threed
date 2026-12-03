@@ -563,3 +563,23 @@ for (const replacement of ["function", "getter", "bound", "proxy"])
       Object.defineProperty(Math, "sqrt", saved);
     }
   });
+
+test("standalone constant helpers relocate with guarded metadata and no-Wasm source fallback", async (t) => {
+  const source = `function radians(x){return x*Math.PI/180;}
+    export function update(a){for(let i=0;i<a.length;i++)a[i]=radians(a[i])*Math.SQRT2;}`;
+  const {module,result} = await packageOf(t,source,["f64[]"]);
+  assert.deepEqual(result.kernel.mathIntrinsics,["PI","SQRT2"]);
+  assert.equal(result.kernel.mathImports,undefined);
+  const kernel = module.createKernel(), actual = new Float64Array([0,-0,90,180,Infinity,NaN]), expected = actual.slice();
+  module.retained(expected);kernel.run(actual);same(actual,expected);
+  assert.equal(kernel.diagnostics.wasmCalls,1);assert.equal(kernel.diagnostics.fallbackCalls,0);
+  const native = globalThis.WebAssembly;
+  let fallback;
+  try { globalThis.WebAssembly=undefined;fallback=module.createKernel(); }
+  finally { globalThis.WebAssembly=native; }
+  const a = [0,-0,90,180], reference = a.slice();
+  module.retained(reference);fallback.run(a);same(a,reference);
+  assert.deepEqual(fallback.manifest.mathIntrinsics,["PI","SQRT2"]);
+  assert.ok(Object.isFrozen(fallback.manifest.mathIntrinsics));
+  assert.equal(fallback.diagnostics.fallbackCalls,1);
+});

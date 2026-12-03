@@ -302,6 +302,8 @@ export function createScalarHelperCompiler(helperSources, fail, intrinsics = nul
       if (node.type === 'Literal' && typeof node.value === 'number') return number(node.value);
       if (node.type === 'Identifier') return get(lookup(node));
       if (node.type === 'MemberExpression') {
+        const constant = intrinsics?.constant(node, environment.has('Math') || helperSources.has('Math'));
+        if (constant) return constant;
         const array = resolveArray(node.object);
         if (array && !node.optional && !node.computed && node.property.name === 'length')
           return [...arrayLength(array), 0xb8];
