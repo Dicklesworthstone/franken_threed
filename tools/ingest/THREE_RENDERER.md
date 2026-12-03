@@ -1480,16 +1480,35 @@ VSM shadows retain the source depth and two blur passes, including queued
 ownership and VSM/PCF transitions. Unallocated point-light VSM maps retain the
 source warning and skip; captured point VSM with an existing map remains an
 explicit boundary because its behavior depends on prior shadow-map type.
-Frozen shadow histories, custom shadow cameras/materials/callbacks,
-wireframe caster materials and clipping remain explicit refusals for required shadow capture.
+Captured shadow passes also retain Line, LineSegments and LineLoop casters,
+plus wireframe meshes. Source line-loop closure, material groups and draw
+ranges follow the existing program geometry path. Wireframe edge versions are captured independently from triangle-index
+uploads, including a solid scene override over an originally wireframe caster.
+VSM still includes receiver-only geometry; sprite and non-renderable hierarchy
+shadow flags are ignored as in the source. Queued poses, partial uploads and
+accepted generations survive subsequent edits and disposal.
+
+Point-cloud casters and receiver-only VSM Points remain explicit refusals for
+required shadow capture: their generated commands matched the source, but the
+Basic/SSAA browser comparison exposed a receiver-shadow pixel discrepancy.
+This boundary does not change ordinary program point rendering.
+Frozen shadow histories, custom shadow cameras/materials/callbacks and clipping
+also remain explicit refusals for required shadow capture.
 Their existing ordinary rendering routes retain their separate support.
 
 The captured-shadow, deformation and ordinary program-shadow suites exercise
 recording-device behavior, including unchanged source-generated VSM programs and
 source camera effects. The browser comparison accepts
-`F3D_PASS_SHADOW_MAPS=basic,vsm`; that lane could not run in this environment
-because the Chromium executable is absent. These results establish command and
-state behavior, not new pixel-equivalence or hardware-performance evidence.
+`F3D_PASS_SHADOW_MAPS=basic,vsm`. A Chrome 158 SwiftShader Basic/SSAA run
+compared five accepted frames for each of Line, LineSegments, LineLoop and
+wireframe casters against pinned source Three.js. All four stayed within
+the existing full-image tolerances; isolated receiver-shadow checks also passed
+for Line, LineSegments and LineLoop. The wireframe isolated-receiver assertion
+was not reached after the separate Points case failed. The instanced baseline
+matched exactly.
+The broader VSM/TAA browser matrix was interrupted by an executor outage and
+is not verified. Software rasterization establishes no hardware-performance
+claim.
 
 `three_renderer_postprocessing_shadows.test.mjs` and
 `three_renderer_postprocessing_deformation.test.mjs` execute the exact-source
@@ -1506,10 +1525,10 @@ also compares source-generated alpha/displacement shader and uniform bytes,
 queued texture versions, UV transforms, hidden-material uploads, disposal and
 failed-capture rollback. The source/candidate
 browser suite `tests/e2e/webgpu_renderer/program_postprocessing_shadows.mjs`
-covers SSAA/TAA with instanced, skinned and morphing casters, including an isolated
-receiver-shadow comparison. Browser execution is unverified because the local
-Chromium executable is missing; these checks establish command and input
-retention, with browser pixel parity and hardware performance still unmeasured.
+covers SSAA/TAA with instanced, skinned, morphing, line and wireframe casters,
+including an isolated receiver-shadow comparison. The verified browser scope
+is the Basic/SSAA subset above; broader pixel coverage and hardware performance
+remain unmeasured.
 
 Rigid `InstancedMesh` objects with ordinary Float32 matrix and RGB color streams
 now participate in these captures, including the verified AO and outline scene

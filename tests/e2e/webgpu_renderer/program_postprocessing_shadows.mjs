@@ -1,4 +1,4 @@
-// Pinned SSAA/TAA source loops with queued instance/deformation and VSM shadows.
+// Pinned SSAA/TAA loops with queued deformation, line and wireframe shadows.
 // Both color and receiver-shadow pixels use the actual WebGL source oracle.
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
@@ -27,7 +27,8 @@ const select = (value, allowed) => {
   assert.ok(selected.length && selected.every(name => allowed.includes(name)), `Expected one or more of ${allowed}`);
   return [...new Set(selected)];
 };
-const kinds = select(process.env.F3D_PASS_SHADOW_KINDS, ['instanced', 'skinned', 'morph']);
+const kinds = select(process.env.F3D_PASS_SHADOW_KINDS,
+  ['instanced', 'skinned', 'morph', 'line', 'segments', 'loop', 'wireframe']);
 const effects = select(process.env.F3D_PASS_SHADOW_EFFECTS, ['ssaa', 'taa']);
 const maps = select(process.env.F3D_PASS_SHADOW_MAPS, ['basic', 'vsm']);
 const three = pathToFileURL(path.join(upstream, 'build/three.module.js')).href;
@@ -111,10 +112,29 @@ async function capture(mode) {
           Object.assign(sun.shadow.camera, {left: -5, right: 5, top: 4, bottom: -4, near: .1, far: 20});
           sun.shadow.camera.updateProjectionMatrix(); scene.add(sun, sun.target, new T.AmbientLight(0xffffff, .15));
           const makeCaster = offscreen => {
-            const geometry = new T.BoxGeometry(.45, .7, .35, 1, 4, 1);
-            const material = new T.MeshLambertMaterial({color: offscreen ? 0x80b461 : 0xd16b33});
+            const color = offscreen ? 0x80b461 : 0xd16b33;
+            let geometry, material;
+            if (['line', 'segments', 'loop'].includes(kind)) {
+              // Dense parallel strokes make a shadow interior rather than
+              // measuring only one-pixel rasterization boundary choices.
+              const positions = [], rows = 48;
+              for (let row = 0; row <= rows; row++) {
+                const y = row / rows - .5, sign = row % 2 ? -1 : 1;
+                positions.push(-.4 * sign, y, 0, .4 * sign, y, 0);
+              }
+              geometry = new T.BufferGeometry().setAttribute('position', new T.Float32BufferAttribute(positions, 3));
+              material = new T.LineBasicMaterial({color});
+            } else {
+              geometry = kind === 'wireframe' ? new T.PlaneGeometry(.8, 1, 32, 32)
+                : new T.BoxGeometry(.45, .7, .35, 1, 4, 1);
+              material = new T.MeshLambertMaterial({color, wireframe: kind === 'wireframe'});
+            }
             let mesh, tip = null;
             if (kind === 'instanced') mesh = new T.InstancedMesh(geometry, material, 2);
+            else if (kind === 'line') mesh = new T.Line(geometry, material);
+            else if (kind === 'segments') mesh = new T.LineSegments(geometry, material);
+            else if (kind === 'loop') mesh = new T.LineLoop(geometry, material);
+            else if (kind === 'wireframe') mesh = new T.Mesh(geometry, material);
             else if (kind === 'skinned') {
               const indices = [], weights = [], position = geometry.attributes.position;
               for (let i = 0; i < position.count; i++) {
@@ -148,7 +168,16 @@ async function capture(mode) {
                   i * .6 - .3 + step * .08, i * -.65 + step * .14, 0));
                 mesh.instanceMatrix.needsUpdate = true; mesh.computeBoundingSphere();
               } else if (tip) { tip.rotation.z = -.65 + step * .65; mesh.boundingSphere = null; }
-              else mesh.morphTargetInfluences[0] = .1 + step * .45;
+              else if (kind === 'morph') mesh.morphTargetInfluences[0] = .1 + step * .45;
+              else {
+                // Mutate the source attribute between queued accepted frames.
+                // Its GPU-upload history, not its later CPU array, is rendered.
+                const position = mesh.geometry.attributes.position;
+                for (let i = 0; i < position.count; i++)
+                  position.setZ(i, Math.sin(position.getY(i) * 4) * step * .12);
+                position.needsUpdate = true; mesh.geometry.boundingSphere = null;
+                mesh.rotation.z = step * .13;
+              }
               mesh.position.y = (offscreen ? .1 : .35) + step * .08;
             }
             scene.updateMatrixWorld(true);
@@ -187,7 +216,8 @@ async function capture(mode) {
               mesh.castShadow = false; mesh.position.x = 100;
               if (kind === 'instanced') { mesh.count = 0; mesh.instanceMatrix.array.fill(0); }
               else if (tip) tip.rotation.z = 2.5;
-              else mesh.morphTargetInfluences[0] = -3;
+              else if (kind === 'morph') mesh.morphTargetInfluences[0] = -3;
+              else { mesh.geometry.attributes.position.array.fill(100); mesh.geometry.attributes.position.needsUpdate = true; }
             }
             scene.updateMatrixWorld(true);
             const edited = casters.map(({mesh, tip}) => [mesh.position.x, mesh.count ?? null,

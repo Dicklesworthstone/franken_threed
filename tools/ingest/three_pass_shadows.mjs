@@ -102,21 +102,24 @@ export function createThreePassShadows(T) {
       }
       // VSM records receivers as depth occluders too. Their geometry and
       // original material need the same capture as explicit shadow casters.
-      if (!(source.castShadow || source.receiveShadow && settings.type === T.VSMShadowMap) || source.isLight) continue;
-      if (!source.isMesh || !frame.objects.has(source) || source.isBatchedMesh ||
+      // WebGLShadowMap ignores sprites and non-renderable hierarchy nodes even
+      // if their public castShadow/receiveShadow flags are set.
+      if (!(source.isMesh || source.isLine || source.isPoints) ||
+          !(source.castShadow || source.receiveShadow && settings.type === T.VSMShadowMap)) continue;
+      if (source.isPoints || !frame.objects.has(source) || source.isBatchedMesh ||
           source.isInstancedMesh && !frame.instances.has(source) ||
           !frame.allowDeformations && (source.isSkinnedMesh || source.morphTexture != null ||
             Object.values(source.geometry?.morphAttributes ?? {}).some(values => values.length)) ||
           source.customDepthMaterial !== undefined || source.customDistanceMaterial !== undefined ||
           source.onBeforeShadow !== T.Object3D.prototype.onBeforeShadow || source.onAfterShadow !== T.Object3D.prototype.onAfterShadow)
-        fail('Captured pass shadows require admitted mesh geometry and deformation without shadow hooks');
+        fail('Captured pass shadows require admitted mesh or line geometry and deformation without shadow hooks');
       casters.add(source);
       const selected = frame.objects.get(source), materials = Array.isArray(selected) ? selected : [selected];
       for (const material of materials) if (material && !shadowMaterials.has(material)) {
-        if (!plain(material) || material.wireframe || material.clippingPlanes?.length ||
+        if (!plain(material) || material.clippingPlanes?.length ||
             data(material, 'addEventListener') !== T.EventDispatcher.prototype.addEventListener ||
             data(material, 'removeEventListener') !== T.EventDispatcher.prototype.removeEventListener)
-          fail('Captured pass shadows require ordinary caster materials without wireframe or clipping');
+          fail('Captured pass shadows require ordinary caster materials without clipping');
         for (const key of textureFields) {
           const texture = material[key];
           if (texture == null) continue;
@@ -153,7 +156,7 @@ export function createThreePassShadows(T) {
       if (texture instanceof T.Texture && textureSources.has(texture.source) && textureSources.get(texture.source) !== texture)
         fail('Captured shadow Source aliases require per-draw ordered texture histories');
     }
-    const values = nodes.length * 24 + lightSources.length * 161 + shadowMaterials.size * 18 + materialTextures.size * 32;
+    const values = nodes.length * 28 + lightSources.length * 161 + shadowMaterials.size * 18 + materialTextures.size * 32;
     if (values > maxValues) fail('Pending pass shadow snapshot capacity exceeded');
     const controls = {enabled: true, type: settings.type, autoUpdate: true, needsUpdate: settings.needsUpdate === true};
     return {values, casters, capture(instanceFrame, camera, {captureTexture = null} = {}) {
@@ -165,7 +168,9 @@ export function createThreePassShadows(T) {
           ((visibility.get(source.parent) ?? true) && !frame.excludedObjects?.has(source) && source.visible);
         visibility.set(source, visible);
         nodePackets.push({source, view, visible, mask: source.layers.mask, children: source.children.slice(),
-          mesh: source.isMesh === true, instanced: source.isInstancedMesh === true, skinned: source.isSkinnedMesh === true,
+          mesh: source.isMesh === true, line: source.isLine === true, points: source.isPoints === true,
+          lineLoop: source.isLineLoop === true, lineSegments: source.isLineSegments === true,
+          instanced: source.isInstancedMesh === true, skinned: source.isSkinnedMesh === true,
           matrixWorld: new T.Matrix4().copy(source.matrixWorld), castShadow: source.castShadow, receiveShadow: source.receiveShadow,
           frustumCulled: source.frustumCulled,
           material: Array.isArray(frame.objects.get(source)) ? frame.objects.get(source).map(m => shadowMaterials.get(m) ?? m)
@@ -236,7 +241,9 @@ export function createThreePassShadows(T) {
             view.visible = packet.visible; view.layers.mask = packet.mask; view.children = packet.children.map(child => objects.get(child));
             view.matrixWorld.copy(packet.matrixWorld); view.castShadow = packet.castShadow; view.receiveShadow = packet.receiveShadow;
             view.frustumCulled = packet.frustumCulled; view.isMesh = packet.mesh;
-            if (packet.mesh) {
+            view.isLine = packet.line; view.isPoints = packet.points;
+            view.isLineLoop = packet.lineLoop; view.isLineSegments = packet.lineSegments;
+            if (packet.mesh || packet.line || packet.points) {
               view.geometry = geometry?.geometry ?? packet.source.geometry; view.material = packet.material;
               // The geometry view deliberately shares upload identity. Its
               // source bounding sphere can still change while queued; use the

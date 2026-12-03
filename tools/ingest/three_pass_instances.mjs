@@ -198,8 +198,13 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
           if (source.isInstancedMesh && candidates.get(source).morph) morphTextures.add(source.morphTexture);
           const effective = frame.overrideMaterial && material.allowOverride === true ? frame.overrideMaterial : material;
           const wireframe = source.isMesh && wireframes.get(effective);
-          if (wireframe) shape.edgePlan ??= geometry.edgePlan(selectedGeometry);
-          if (shape.index && (!wireframe || shadowCasters?.has(source))) {
+          // Shadows use the original material even when a scene override
+          // selects a solid color program. Both draws must keep the edge/index
+          // generation accepted here instead of deriving it from later edits.
+          const shadow = shadowCasters?.has(source);
+          const shadowWireframe = source.isMesh && shadow && wireframes.get(material);
+          if (wireframe || shadowWireframe) shape.edgePlan ??= geometry.edgePlan(selectedGeometry);
+          if (shape.index && (!wireframe || shadow && !shadowWireframe)) {
             const start = Math.max(shape.drawRange.start, group?.start ?? 0);
             const end = Math.min(shape.drawRange.start + shape.drawRange.count,
               group ? group.start + group.count : Infinity, shape.index.count);
