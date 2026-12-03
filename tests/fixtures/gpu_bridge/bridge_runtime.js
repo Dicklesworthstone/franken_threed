@@ -81,10 +81,12 @@ export const FRONT_FACE_NAMES = {
 
 export const TARGET_OFFSCREEN = 0;
 export const TARGET_CANVAS = 1;
+export const TARGET_DEPTH_ONLY = 2;
 
 export const TARGET_FORMAT_PREFERRED_CANVAS = 0;
 export const TARGET_FORMAT_BGRA8UNORM = 1;
 export const TARGET_FORMAT_RGBA8UNORM = 2;
+export const TARGET_FORMAT_DEPTH_ONLY = 5;
 
 export const TEXTURE_FORMAT_BGRA8UNORM = 1;
 export const TEXTURE_FORMAT_RGBA8UNORM = 2;
@@ -1227,6 +1229,7 @@ export class WebGpuBridgeHost {
                 );
               }
 
+              const depthOnly = formatCode === TARGET_FORMAT_DEPTH_ONLY;
               let format;
               if (formatCode === 0) {
                 format = this.capabilityRecord?.preferredCanvasFormat || "bgra8unorm";
@@ -1234,7 +1237,7 @@ export class WebGpuBridgeHost {
                 format = "bgra8unorm";
               } else if (formatCode === 2) {
                 format = "rgba8unorm";
-              } else {
+              } else if (!depthOnly) {
                 throw new Error(`Invalid pipeline target formatCode: ${formatCode}`);
               }
 
@@ -1317,7 +1320,8 @@ export class WebGpuBridgeHost {
                 fragment: {
                   module: shaderModule,
                   entryPoint: "fs_main",
-                  targets: [{ format: format, writeMask: writeMask }],
+                  // Keep the fragment stage: discard and frag_depth still affect depth-only passes.
+                  targets: depthOnly ? [] : [{ format: format, writeMask: writeMask }],
                 },
                 primitive: {
                   topology: "triangle-list",
@@ -1338,6 +1342,7 @@ export class WebGpuBridgeHost {
                 hasUniformBuffer,
                 uniformSize,
                 hasDepth: true,
+                depthOnly,
                 depthFormat,
                 depthWriteEnabled,
                 depthCompare,
@@ -1757,7 +1762,8 @@ export class WebGpuBridgeHost {
               }
               const rawTargetType = dataView.getUint32(cursor, true);
               const targetKind = rawTargetType & 0xff;
-              if (targetKind !== TARGET_OFFSCREEN && targetKind !== TARGET_CANVAS) {
+              const depthOnly = targetKind === TARGET_DEPTH_ONLY;
+              if (targetKind !== TARGET_OFFSCREEN && targetKind !== TARGET_CANVAS && !depthOnly) {
                 throw new Error(
                   `RenderPassDepth: invalid target kind ${targetKind} in 0x${rawTargetType.toString(16)}`,
                 );
@@ -1790,6 +1796,9 @@ export class WebGpuBridgeHost {
               const depthClearValue = dataView.getFloat32(cursor + 52, true);
               const resolveTargetId = hasResolve ? dataView.getUint32(cursor + 56, true) : null;
               cursor += fieldBytes;
+              if (depthOnly && (targetId !== 0 || depthTargetId === 0)) {
+                throw new Error("RenderPassDepth: depth-only passes require color target ID zero and a nonzero depth target");
+              }
               if (hasResolve && targetKind !== TARGET_OFFSCREEN) {
                 throw new Error("RenderPassDepthResolve: multisampled color source must be offscreen");
               }
@@ -1845,7 +1854,7 @@ export class WebGpuBridgeHost {
                     !fullTextureWrite(texture, 0, 0, texture.width, texture.height, 1));
                   sourceTexture = texture;
                   targetView = texture.createView();
-                } else {
+                } else if (!depthOnly) {
                   throw new Error(`Invalid render pass targetKind: ${targetKind}`);
                 }
 
@@ -1855,7 +1864,7 @@ export class WebGpuBridgeHost {
                 }
                 usePrepared(depthTexture, depthReadOnlyCode === 1 || depthLoadOpCode === 1 ||
                   !fullTextureWrite(depthTexture, 0, 0, depthTexture.width, depthTexture.height, 1));
-                const sampleCount = sourceTexture?.sampleCount ?? 1;
+                const sampleCount = depthOnly ? depthTexture.sampleCount : sourceTexture?.sampleCount ?? 1;
                 if (depthTexture.sampleCount !== sampleCount ||
                     (sourceTexture && (sourceTexture.width !== depthTexture.width ||
                       sourceTexture.height !== depthTexture.height))) {
@@ -1897,7 +1906,7 @@ export class WebGpuBridgeHost {
                 }
 
                 currentPassEncoder = encoder().beginRenderPass({
-                  colorAttachments: [colorAttachmentDesc],
+                  colorAttachments: depthOnly ? [] : [colorAttachmentDesc],
                   depthStencilAttachment: depthAttachmentDesc,
                 });
                 if (sourceTexture) encodedWrites.add(sourceTexture);
@@ -1919,8 +1928,11 @@ export class WebGpuBridgeHost {
                 if (!pipelineRecord) {
                   throw new Error(`RenderPassDepth: unknown pipelineId ${pipelineId}`);
                 }
+                if (Boolean(pipelineRecord.depthOnly) !== depthOnly || (depthOnly && !pipelineRecord.hasDepth)) {
+                  throw new Error("RenderPassDepth: pipeline color layout does not match the pass");
+                }
                 if ((pipelineRecord.sampleCount ?? 1) !== currentPassSampleCount) {
-                  throw new Error("RenderPassDepth: pipeline sample count does not match the color attachment");
+                  throw new Error("RenderPassDepth: pipeline sample count does not match the attachment");
                 }
 
                 if (passState.pipelineId !== pipelineId) {
@@ -2314,6 +2326,7 @@ export class WebGpuBridgeHost {
                 throw new Error("RecordBundleBatch: dynamic offset overflow");
               }
 
+              const depthOnly = targetFormatCode === TARGET_FORMAT_DEPTH_ONLY;
               let format;
               if (targetFormatCode === 0) {
                 format = this.capabilityRecord?.preferredCanvasFormat || "bgra8unorm";
@@ -2321,13 +2334,16 @@ export class WebGpuBridgeHost {
                 format = "bgra8unorm";
               } else if (targetFormatCode === 2) {
                 format = "rgba8unorm";
-              } else {
+              } else if (!depthOnly) {
                 throw new Error(`Invalid bundle target formatCode: ${targetFormatCode}`);
               }
 
               const pipelineRecord = usePrepared(this.pipelines.get(pipelineId));
               if (!pipelineRecord) {
                 throw new Error(`RecordBundle: unknown pipelineId ${pipelineId}`);
+              }
+              if (Boolean(pipelineRecord.depthOnly) !== depthOnly || (depthOnly && !pipelineRecord.hasDepth)) {
+                throw new Error("RecordBundle: pipeline color layout does not match the bundle");
               }
               const sampleCount = pipelineRecord.sampleCount ?? 1;
               if (sampleCount !== 1 && sampleCount !== 4) {
@@ -2354,7 +2370,7 @@ export class WebGpuBridgeHost {
                 }
               }
 
-              const bundleDescriptor = { colorFormats: [format] };
+              const bundleDescriptor = { colorFormats: depthOnly ? [] : [format] };
               if (sampleCount !== 1) bundleDescriptor.sampleCount = sampleCount;
               if (pipelineRecord.hasDepth) {
                 // Bundle layout must match the depth attachment. A bundle whose

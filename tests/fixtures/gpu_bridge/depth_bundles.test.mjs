@@ -37,22 +37,22 @@ function packet(commands, payload = new Uint8Array()) {
   return bytes;
 }
 const ONE_F32 = 0x3f800000;
-function depthPass(vertexCount = 0, { newPass = true, readOnly = false, resolve = false } = {}) {
+function depthPass(vertexCount = 0, { newPass = true, readOnly = false, resolve = false, depthOnly = false } = {}) {
   // Color load/store; explicit depth pass opener, then continued direct draws.
   return [resolve ? 27 : 13, [
-    (newPass ? 1 << 24 : 0) | (1 << 8), 10, 0, 0, 0, ONE_F32,
+    (newPass ? 1 << 24 : 0) | (1 << 8) | (depthOnly ? 2 : 0), depthOnly ? 0 : 10, 0, 0, 0, ONE_F32,
     100, 2, vertexCount, 256, 1, 99, 1 | (readOnly ? 1 << 16 : 0), ONE_F32,
     ...(resolve ? [11] : []),
   ]];
 }
-function recordBundle({ batch = false, drawCount = 2, offset = 0, stride = 256 } = {}) {
-  const fields = [42, 100, 2, 3, offset, 1, 2];
+function recordBundle({ batch = false, drawCount = 2, offset = 0, stride = 256, depthOnly = false } = {}) {
+  const fields = [42, 100, 2, 3, offset, 1, depthOnly ? 5 : 2];
   if (batch) fields.push(drawCount, stride);
   return [batch ? 19 : 7, fields];
 }
 const executeBundles = (ids = [42]) => [8, [ids.length, ...ids]];
 
-function fixture({ depthFormat = "depth24plus", depthWriteEnabled = true, scopeError = null, sampleCount = 1 } = {}) {
+function fixture({ depthFormat = "depth24plus", depthWriteEnabled = true, scopeError = null, sampleCount = 1, depthOnly = false } = {}) {
   const events = [], descriptors = [], passes = [], scopes = [], validationResults = [];
   let nextPipeline = 100;
   const host = new WebGpuBridgeHost();
@@ -62,6 +62,7 @@ function fixture({ depthFormat = "depth24plus", depthWriteEnabled = true, scopeE
     hasUniformBuffer: true,
     uniformSize: 16,
     hasDepth: true,
+    depthOnly,
     depthFormat,
     depthWriteEnabled,
     sampleCount,
@@ -307,6 +308,105 @@ test("depth resolve validates attachment samples, size, destination and packet b
     assert.deepEqual(f.scopes, []);
   }
 });
+// These passes have no color allocation or canvas acquisition at all. Bundles
+// and direct draws must still share depth and restore binding state correctly.
+for (const depthFormat of ["depth24plus", "depth32float"]) {
+  for (const sampleCount of [1, 4]) {
+    for (const readOnly of [false, true]) {
+      test(`depth-only ${depthFormat}, ${sampleCount} samples, readOnly=${readOnly}`, async () => {
+        const f = fixture({ depthFormat, sampleCount, depthOnly: true, depthWriteEnabled: !readOnly });
+        f.host.textures.delete(10);
+        f.host.textures.delete(11);
+        f.host.lastRenderTargetId = 77;
+        const canvas = { getCurrentTexture() { assert.fail("depth-only pass borrowed canvas"); } };
+        await f.host.executePacket(packet([
+          recordBundle({ depthOnly: true, batch: true }),
+          depthPass(3, { depthOnly: true, readOnly }),
+          executeBundles(),
+          depthPass(3, { depthOnly: true, readOnly, newPass: false }),
+          executeBundles([]),
+          depthPass(3, { depthOnly: true, readOnly, newPass: false }),
+        ]), canvas);
+        assert.equal(f.passes.length, 1);
+        assert.deepEqual(f.passes[0].colorAttachments, []);
+        assert.deepEqual(f.descriptors[0], {
+          colorFormats: [], depthStencilFormat: depthFormat,
+          depthReadOnly: readOnly, stencilReadOnly: true,
+          ...(sampleCount === 4 ? { sampleCount: 4 } : {}),
+        });
+        const depth = f.passes[0].depthStencilAttachment;
+        assert.equal(depth.view.id, 99);
+        assert.equal(depth.depthReadOnly, readOnly);
+        assert.equal("depthLoadOp" in depth, !readOnly);
+        assert.equal("depthStoreOp" in depth, !readOnly);
+        for (const kind of ["pipeline", "bind", "vertex", "draw"]) {
+          assert.equal(f.events.filter(([name]) => name === "pass:" + kind).length, 3);
+        }
+        assert.equal(f.host.lastRenderTargetId, 77, "depth must not replace the last color output");
+        assert.deepEqual(f.scopes, []);
+      });
+    }
+  }
+}
+
+test("depth-only clear, load/discard, and read-only passes work without a pipeline", async () => {
+  const f = fixture({ depthOnly: true });
+  f.host.pipelines.clear();
+  const clear = depthPass(0, { depthOnly: true });
+  clear[1][12] = 0;
+  clear[1][13] = 0x3e800000; // 0.25
+  const discard = depthPass(0, { depthOnly: true });
+  discard[1][12] = 1 | (1 << 8);
+  await f.host.executePacket(packet([clear, discard, depthPass(0, { depthOnly: true, readOnly: true })]));
+  assert.equal(f.passes.length, 3);
+  for (const pass of f.passes) assert.deepEqual(pass.colorAttachments, []);
+  assert.equal(f.passes[0].depthStencilAttachment.depthLoadOp, "clear");
+  assert.equal(f.passes[0].depthStencilAttachment.depthClearValue, 0.25);
+  assert.equal(f.passes[1].depthStencilAttachment.depthLoadOp, "load");
+  assert.equal(f.passes[1].depthStencilAttachment.depthStoreOp, "discard");
+  assert.deepEqual(f.passes[2].depthStencilAttachment, {
+    view: { id: 99, format: "depth24plus" }, depthReadOnly: true,
+  });
+});
+
+test("depth-only pipelines keep the fragment entry point for discard and frag_depth", async () => {
+  for (const opcode of [12, 15, 16, 26]) {
+    const f = fixture({ depthOnly: true });
+    const fields = [100, 0, SHADER.length, 5, 1, 1, 16, 20, 4, 1, 2];
+    if (opcode !== 12) fields.push(2, 1);
+    if (opcode === 16 || opcode === 26) fields.push(7);
+    if (opcode === 26) fields.push(4);
+    await f.host.executePacket(packet([[opcode, fields], recordBundle({ depthOnly: true })], SHADER));
+    const record = f.host.pipelines.get(100), descriptor = record.pipeline.descriptor;
+    assert.equal(record.depthOnly, true);
+    assert.equal(descriptor.fragment.entryPoint, "fs_main");
+    assert.deepEqual(descriptor.fragment.targets, []);
+    assert.equal(descriptor.depthStencil.format, "depth32float");
+    assert.deepEqual(f.descriptors[0].colorFormats, []);
+    assert.equal(f.descriptors[0].sampleCount ?? 1, opcode === 26 ? 4 : 1);
+  }
+});
+
+test("depth-only layout mistakes reject before submission", async () => {
+  const badId = depthPass(3, { depthOnly: true }); badId[1][1] = 10;
+  const badDepth = depthPass(3, { depthOnly: true }); badDepth[1][11] = 0;
+  for (const [commands, depthOnly, expected] of [
+    [[badId], true, /color target ID zero/],
+    [[badDepth], true, /nonzero depth target/],
+    [[depthPass(3, { depthOnly: true, resolve: true })], true, /color source must be offscreen/],
+    [[depthPass(3, { depthOnly: true })], false, /pipeline color layout/],
+    [[depthPass(3)], true, /pipeline color layout/],
+    [[recordBundle({ depthOnly: true })], false, /pipeline color layout/],
+    [[recordBundle()], true, /pipeline color layout/],
+    [[[3, [100, 0, SHADER.length, 5, 1, 1, 16, 20]]], false, /Invalid pipeline target/],
+  ]) {
+    const f = fixture({ depthOnly });
+    await assert.rejects(f.host.executePacket(packet(commands, SHADER)), expected);
+    assert.equal(f.events.some(([name]) => name === "submit"), false);
+    assert.deepEqual(f.scopes, []);
+  }
+});
+
 function computeCommand(opcode, fields) {
   // Compute headers contain a two-byte pad before their u32 fields.
   const bytes = new Uint8Array(4 + fields.length * 4), view = new DataView(bytes.buffer);

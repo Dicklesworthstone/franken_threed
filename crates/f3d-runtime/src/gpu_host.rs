@@ -491,6 +491,8 @@ pub const TEXTURE_USAGE_RENDER_ATTACHMENT: u32 = 16;
 pub const TARGET_OFFSCREEN: u32 = 0;
 /// Target kind flag indicating the canvas swapchain texture.
 pub const TARGET_CANVAS: u32 = 1;
+/// Target kind for a depth attachment with no color attachment (depth-pass opcodes only).
+pub const TARGET_DEPTH_ONLY: u32 = 2;
 
 /// Load operation: clear attachment to clear color.
 pub const LOAD_OP_CLEAR: u32 = 0;
@@ -511,10 +513,10 @@ pub const PASS_FLAG_NEW_PASS: u32 = 1;
 
 /// Packs target kind, load op, store op, and pass boundary flags into a 32-bit wire integer.
 ///
-/// Panics if target_kind > 1, load_op > 2, store_op > 1, or flags > 1.
+/// Panics if target_kind > 2, load_op > 2, store_op > 1, or flags > 1.
 #[inline]
 pub const fn pack_target_type(target_kind: u32, load_op: u32, store_op: u32, flags: u32) -> u32 {
-    assert!(target_kind <= 1, "target_kind must be 0 (TARGET_OFFSCREEN) or 1 (TARGET_CANVAS)");
+    assert!(target_kind <= 2, "target_kind must be offscreen (0), canvas (1), or depth-only (2)");
     assert!(load_op <= 2, "load_op must be 0 (Clear), 1 (Load), or 2 (DontCare)");
     assert!(store_op <= 1, "store_op must be 0 (Store) or 1 (Discard)");
     assert!(flags <= 1, "pass_flags can only set bit 0 (PASS_FLAG_NEW_PASS)");
@@ -528,10 +530,10 @@ pub const fn validate_target_type(target_type: u32) -> bool {
     let load = unpack_load_op(target_type);
     let store = unpack_store_op(target_type);
     let flags = unpack_pass_flags(target_type);
-    kind <= 1 && load <= 2 && store <= 1 && flags <= 1
+    kind <= 2 && load <= 2 && store <= 1 && flags <= 1
 }
 
-/// Extracts the target kind (TARGET_OFFSCREEN or TARGET_CANVAS) from a packed target_type integer.
+/// Extracts the offscreen, canvas, or depth-only target kind from a packed wire integer.
 #[inline]
 pub const fn unpack_target_kind(target_type: u32) -> u32 {
     target_type & 0xFF
@@ -565,6 +567,9 @@ pub const TARGET_FORMAT_RGBA8UNORM: u32 = 2;
 pub const TARGET_FORMAT_DEPTH24PLUS: u32 = 3;
 /// Target format code for standard depth32float format.
 pub const TARGET_FORMAT_DEPTH32FLOAT: u32 = 4;
+/// Pipeline/bundle target code for no color outputs; requires a depth pipeline.
+/// The fragment entry point still executes, including discard and fragment-depth writes.
+pub const TARGET_FORMAT_DEPTH_ONLY: u32 = 5;
 
 /// Depth comparison function: Never.
 pub const DEPTH_COMPARE_NEVER: u32 = 1;
@@ -879,7 +884,7 @@ pub enum GpuCommand {
         uniform_dynamic_offset: u32,
         /// Uniform buffer identifier bound to group 0 (defaults to 1 if 0).
         uniform_buffer_id: u32,
-        /// Color attachment target format code (0 = preferred canvas, 1 = bgra8unorm, 2 = rgba8unorm).
+        /// Color target: 0 = preferred canvas, 1 = bgra8unorm, 2 = rgba8unorm, 5 = depth-only.
         target_format: u32,
     },
     /// Record one bundle with `draw_count` draws and checked dynamic-offset progression.
@@ -989,7 +994,7 @@ pub enum GpuCommand {
         pipeline_id: u32,
         /// Complete WGSL shader source code.
         wgsl_code: String,
-        /// Color attachment format code (0 = preferred canvas, 1 = bgra8unorm, 2 = rgba8unorm).
+        /// Color target: 0 = preferred canvas, 1 = bgra8unorm, 2 = rgba8unorm, 5 = depth-only.
         target_format: u32,
         /// Whether the pipeline consumes a vertex buffer at location 0.
         has_vertex_buffer: bool,
@@ -1033,7 +1038,7 @@ pub enum GpuCommand {
         pipeline_id: u32,
         /// Complete WGSL shader source code.
         wgsl_code: String,
-        /// Color attachment format code (0 = preferred canvas, 1 = bgra8unorm, 2 = rgba8unorm).
+        /// Color target: 0 = preferred canvas, 1 = bgra8unorm, 2 = rgba8unorm, 5 = depth-only.
         target_format: u32,
         /// Whether the pipeline consumes a vertex buffer at location 0.
         has_vertex_buffer: bool,
@@ -1060,7 +1065,7 @@ pub enum GpuCommand {
         pipeline_id: u32,
         /// Complete WGSL shader source code.
         wgsl_code: String,
-        /// Color attachment format code (0 = preferred canvas, 1 = bgra8unorm, 2 = rgba8unorm).
+        /// Color target: 0 = preferred canvas, 1 = bgra8unorm, 2 = rgba8unorm, 5 = depth-only.
         target_format: u32,
         /// Whether the pipeline consumes a vertex buffer at location 0.
         has_vertex_buffer: bool,
@@ -1089,7 +1094,7 @@ pub enum GpuCommand {
         pipeline_id: u32,
         /// Complete WGSL source with `vs_main` and `fs_main` entry points.
         wgsl_code: String,
-        /// Color attachment format code.
+        /// Color attachment format code, or `TARGET_FORMAT_DEPTH_ONLY` for no color outputs.
         target_format: u32,
         /// Whether vertex buffer 0 is consumed.
         has_vertex_buffer: bool,
@@ -1116,9 +1121,9 @@ pub enum GpuCommand {
     },
     /// Command to encode and execute a complete render pass with a depth attachment.
     RenderPassDepth {
-        /// Target kind (0 = offscreen texture, 1 = canvas texture).
+        /// Target kind (0 = offscreen color, 1 = canvas color, 2 = depth-only).
         target_type: u32,
-        /// Texture identifier when target_type is TARGET_OFFSCREEN.
+        /// Color texture ID for offscreen color; must be zero for depth-only passes.
         target_id: u32,
         /// Clear color [R, G, B, A] normalized to [0.0, 1.0].
         clear_color: [f32; 4],
@@ -2244,7 +2249,7 @@ impl GpuSubmissionPacket {
 /// Structured error during lowering of an execution plan to GPU commands.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PlanLoweringError {
-    /// Render segment is missing a required color attachment.
+    /// Render segment has neither a color nor a depth attachment.
     MissingColorAttachment {
         /// Diagnostic name of the pass segment.
         segment_name: String,
@@ -2403,7 +2408,7 @@ impl core::fmt::Display for PlanLoweringError {
             Self::MissingColorAttachment { segment_name } => {
                 write!(
                     f,
-                    "Render segment '{segment_name}' is missing a required color attachment"
+                    "Render segment '{segment_name}' has neither a color nor a depth attachment"
                 )
             }
             Self::MissingDrawCommand { segment_name } => {
@@ -2660,6 +2665,7 @@ fn validate_texture_copy_layers(source_layer: u32, destination_layer: u32, layer
 /// # Architecture & Invariants (§6.1, §6.7)
 /// - **Render Segments**: Primary color attachments map to `TARGET_CANVAS` (if swapchain epoch is bound)
 ///   or `TARGET_OFFSCREEN`. Clear colors and explicit `LoadOp` / `StoreOp` semantics are preserved verbatim.
+///   Depth-only segments use `TARGET_DEPTH_ONLY` with color target ID zero; they never borrow a canvas.
 ///   The opening command of each render pass segment receives `PASS_FLAG_NEW_PASS` to enforce pass boundaries.
 ///   Each draw is lowered with its bound pipeline, vertex buffer ID (or 0), vertex count, 256-byte aligned
 ///   dynamic uniform offset, and uniform buffer ID (from declared uniform resource use, defaulting to 1).
@@ -2736,37 +2742,38 @@ pub fn lower_plan(plan: &ExecutionPlan) -> Result<Vec<GpuCommand>, PlanLoweringE
                         });
                     }
                 }
-                let Some(ca) = segment.primary_color_attachment() else {
+                let color_attachment = segment.primary_color_attachment();
+                if color_attachment.is_none() && depth_attachment.is_none() {
                     return Err(PlanLoweringError::MissingColorAttachment {
                         segment_name: segment.name().to_string(),
                     });
-                };
-                validate_attachment_view(
-                    segment.name(), ca.target_id(), &ca.view_subresource, TextureAspect::Color,
-                )?;
-                let resolve_target_id = ca.resolve_target().map(|id| id.get());
-                if let Some(resolve_target) = resolve_target_id.filter(|_| ca.is_canvas()) {
-                    return Err(PlanLoweringError::UnsupportedResolveTarget {
-                        segment_name: segment.name().to_string(),
-                        resolve_target,
-                    });
                 }
-                let target_type = if ca.is_canvas() {
-                    TARGET_CANVAS
-                } else {
-                    TARGET_OFFSCREEN
-                };
-                let target_id = ca.target_id().get();
-                let clear_color = ca.clear_color();
-                let load_op = match ca.load_op() {
-                    LoadOp::Clear => LOAD_OP_CLEAR,
-                    LoadOp::Load => LOAD_OP_LOAD,
-                    LoadOp::DontCare => LOAD_OP_DONT_CARE,
-                };
-                let store_op = match ca.store_op() {
-                    StoreOp::Store => STORE_OP_STORE,
-                    StoreOp::Discard => STORE_OP_DISCARD,
-                };
+                let (target_type, target_id, clear_color, load_op, store_op, resolve_target_id) =
+                    if let Some(ca) = color_attachment {
+                        validate_attachment_view(
+                            segment.name(), ca.target_id(), &ca.view_subresource, TextureAspect::Color,
+                        )?;
+                        let resolve_target_id = ca.resolve_target().map(|id| id.get());
+                        if let Some(resolve_target) = resolve_target_id.filter(|_| ca.is_canvas()) {
+                            return Err(PlanLoweringError::UnsupportedResolveTarget {
+                                segment_name: segment.name().to_string(), resolve_target,
+                            });
+                        }
+                        let load_op = match ca.load_op() {
+                            LoadOp::Clear => LOAD_OP_CLEAR,
+                            LoadOp::Load => LOAD_OP_LOAD,
+                            LoadOp::DontCare => LOAD_OP_DONT_CARE,
+                        };
+                        let store_op = match ca.store_op() {
+                            StoreOp::Store => STORE_OP_STORE,
+                            StoreOp::Discard => STORE_OP_DISCARD,
+                        };
+                        (if ca.is_canvas() { TARGET_CANVAS } else { TARGET_OFFSCREEN },
+                            ca.target_id().get(), ca.clear_color(), load_op, store_op, resolve_target_id)
+                    } else {
+                        // Keep the fixed packet layout. Color fields have no effect in this mode.
+                        (TARGET_DEPTH_ONLY, 0, [0.0; 4], LOAD_OP_LOAD, STORE_OP_STORE, None)
+                    };
 
                 let (depth_target_id, depth_load_op, depth_store_op, depth_clear_value, depth_read_only) =
                     if let Some(dsa) = depth_attachment {
@@ -2865,11 +2872,13 @@ pub fn lower_plan(plan: &ExecutionPlan) -> Result<Vec<GpuCommand>, PlanLoweringE
                 };
 
                 if segment.draws().is_empty() {
-                    let has_color_clear = ca.load_op() == LoadOp::Clear;
+                    let has_color_clear = color_attachment.is_some_and(|ca| ca.load_op() == LoadOp::Clear);
                     let has_depth_clear = depth_attachment
                         .and_then(|d| d.depth_load_op())
                         .map_or(false, |op| op == LoadOp::Clear);
-                    if has_color_clear || has_depth_clear || resolve_target_id.is_some() {
+                    if has_color_clear || has_depth_clear || resolve_target_id.is_some()
+                        || color_attachment.is_none() && depth_attachment.is_some()
+                    {
                         emit_render_pass(&mut commands, 0, 0, 0, 0, 0, PASS_FLAG_NEW_PASS);
                         continue;
                     } else {
@@ -9615,7 +9624,7 @@ mod tests {
     }
 
     #[test]
-    fn lower_plan_rejects_render_pass_without_color_attachment() {
+    fn lower_plan_rejects_render_pass_without_attachments() {
         use f3d_graph::{Pass, PassId};
 
         let p = Pass::new_render(PassId::new(1), "empty_pass");
@@ -11504,7 +11513,11 @@ mod tests {
         assert!(validate_target_type(packed));
         assert!(validate_target_type(packed_discard));
 
-        assert!(!validate_target_type(2)); // target_kind > 1
+        assert!(validate_target_type(TARGET_DEPTH_ONLY));
+        assert_eq!(unpack_target_kind(pack_target_type(
+            TARGET_DEPTH_ONLY, LOAD_OP_LOAD, STORE_OP_STORE, PASS_FLAG_NEW_PASS,
+        )), TARGET_DEPTH_ONLY);
+        assert!(!validate_target_type(3)); // target_kind > 2
         assert!(!validate_target_type(0x0300)); // load_op > 2
         assert!(!validate_target_type(0x020000)); // store_op > 1
         assert!(!validate_target_type(0x02000000)); // pass_flags has bit 1 set (reserved)
@@ -11974,6 +11987,52 @@ mod tests {
     }
 
     #[test]
+    fn depth_only_clear_load_discard_and_readonly_passes_lower_without_draws() {
+        use f3d_graph::DepthStencilAttachment;
+        for load in [LoadOp::Clear, LoadOp::Load, LoadOp::DontCare] {
+            for store in [StoreOp::Store, StoreOp::Discard] {
+                let mut pass = Pass::new_render(PassId::new(1), "depth_only_empty");
+                let mut depth = DepthStencilAttachment::new_depth_clear(ResourceId::new(99), 0.25);
+                depth.depth_load_op = Some(load);
+                depth.depth_store_op = Some(store);
+                pass.depth_stencil_attachment = Some(depth);
+                let mut graph = PassGraph::new();
+                graph.add_pass(pass).unwrap();
+                let commands = lower_plan(&graph.compile(None).unwrap()).unwrap();
+                assert!(matches!(commands.as_slice(), [GpuCommand::RenderPassDepth {
+                    target_type: TARGET_DEPTH_ONLY, target_id: 0, vertex_count: 0,
+                    pipeline_id: 0, depth_target_id: 99, depth_clear_value: 0.25,
+                    depth_read_only: false, pass_flags: PASS_FLAG_NEW_PASS, ..
+                }]));
+                let bytes = GpuSubmissionPacket::from_commands(commands).encode().unwrap();
+                assert_eq!(bytes.len(), 16 + 58, "existing depth packet layout is retained");
+                let ops = u32::from_le_bytes(bytes[66..70].try_into().unwrap());
+                assert_eq!(unpack_depth_load_op(ops), match load {
+                    LoadOp::Clear => LOAD_OP_CLEAR,
+                    LoadOp::Load => LOAD_OP_LOAD,
+                    LoadOp::DontCare => LOAD_OP_DONT_CARE,
+                });
+                assert_eq!(unpack_depth_store_op(ops), match store {
+                    StoreOp::Store => STORE_OP_STORE,
+                    StoreOp::Discard => STORE_OP_DISCARD,
+                });
+            }
+        }
+        let mut pass = Pass::new_render(PassId::new(1), "depth_only_readonly");
+        let mut depth = DepthStencilAttachment::new_depth_clear(ResourceId::new(99), 1.0);
+        depth.depth_read_only = true;
+        depth.depth_load_op = None;
+        depth.depth_store_op = None;
+        pass.depth_stencil_attachment = Some(depth);
+        let mut graph = PassGraph::new();
+        graph.add_pass(pass).unwrap();
+        assert!(matches!(lower_plan(&graph.compile(None).unwrap()).unwrap().as_slice(),
+            [GpuCommand::RenderPassDepth { target_type: TARGET_DEPTH_ONLY, target_id: 0,
+                vertex_count: 0, depth_read_only: true, depth_load_op: LOAD_OP_LOAD, .. }]
+        ));
+    }
+
+    #[test]
     fn test_lower_plan_supports_depth_stencil_attachment() {
         use f3d_graph::{
             pass::{ColorAttachment, DepthStencilAttachment, Draw, Pass, PassId},
@@ -12140,11 +12199,13 @@ mod tests {
             resource::ResourceId,
         };
 
-        for read_only in [false, true] {
+        for (read_only, depth_only) in [(false, false), (true, false), (false, true), (true, true)] {
             for bundle_first in [false, true] {
                 let mut pass = Pass::new_render(PassId::new(1), "depth_bundle_pass");
-                pass.color_attachments
-                    .push(ColorAttachment::new_load(ResourceId::new(10)));
+                if !depth_only {
+                    pass.color_attachments
+                        .push(ColorAttachment::new_load(ResourceId::new(10)));
+                }
                 let mut depth =
                     DepthStencilAttachment::new_depth_clear(ResourceId::new(99), 0.5);
                 if read_only {
@@ -12169,9 +12230,9 @@ mod tests {
                 };
                 let commands = lower_plan(&plan).expect("depth bundle lowering");
                 let expected_pass = |vertex_count, pass_flags| GpuCommand::RenderPassDepth {
-                    target_type: TARGET_OFFSCREEN,
-                    target_id: 10,
-                    clear_color: [0.0, 0.0, 0.0, 1.0],
+                    target_type: if depth_only { TARGET_DEPTH_ONLY } else { TARGET_OFFSCREEN },
+                    target_id: if depth_only { 0 } else { 10 },
+                    clear_color: if depth_only { [0.0; 4] } else { [0.0, 0.0, 0.0, 1.0] },
                     pipeline_id: if vertex_count == 0 { 0 } else { 100 },
                     vertex_buffer_id: 0,
                     vertex_count,
@@ -12211,6 +12272,9 @@ mod tests {
                         opcode
                     );
                 }
+                let packed_target = u32::from_le_bytes(bytes[18..22].try_into().unwrap());
+                assert_eq!(unpack_target_kind(packed_target),
+                    if depth_only { TARGET_DEPTH_ONLY } else { TARGET_OFFSCREEN });
                 let packed_depth = u32::from_le_bytes(bytes[66..70].try_into().unwrap());
                 assert_eq!(unpack_depth_read_only(packed_depth), read_only);
                 assert_eq!(

@@ -57,6 +57,33 @@ triangle and a bundle followed by a direct draw. Its pixel checks require an
 actual Wasm build and a capable browser run; the fixture's presence is not a
 passed browser result or a speedup measurement.
 
+## Depth-only compiled passes
+
+`lower_plan` also accepts render segments with a depth attachment and no color
+attachment, including clear-only, load/discard, read-only, bundle, and direct
+draw sequences. They use target kind `TARGET_DEPTH_ONLY` (2), color target ID
+zero, and the existing depth-pass opcode and field sizes. No dummy color target
+is allocated, no canvas texture is borrowed, and the last color output is
+preserved. The depth texture supplies the pass sample count (1 or 4).
+
+Create a matching depth pipeline and bundle with target format
+`TARGET_FORMAT_DEPTH_ONLY` (5). Its fragment stage still runs `fs_main` with an
+empty color-target list, preserving `discard` and `frag_depth`. The existing depth format, comparison,
+culling, uniform, viewport/scissor, and draw semantics still apply. Color
+resolves require a color source and are not legal for a depth-only pass.
+
+Rust graph/packet tests and `depth_bundles.test.mjs` cover this route and unchanged
+color-plus-depth packets. The direct-module browser lane is
+`tests/e2e/bridge/depth_only.mjs`. On Chromium 158.0.8127.0 with SwiftShader,
+7,680 depth samples match independently encoded WebGPU commands and analytical
+expected values exactly, at sample counts 1 and 4. Clear-only, bundle-to-direct
+state restoration, load/scissor preservation, discard holes and explicit
+fragment depth are exercised. Removing the fragment stage changes the result;
+disabling bundle state restoration triggers native validation. No unexpected
+browser/GPU errors occur. This is JavaScript bridge execution on a software GPU;
+Rust lowering is checked separately, and this run does not execute a Wasm export
+or establish a hardware speedup.
+
 ## No-Claim Boundary
 
 - **Unbenchmarked Slice**: This is an unbenchmarked first bridge slice establishing structural correctness and execution invariants, not a production-selected fastest variant, full renderer, or passed M5/iPhone hardware gate.
