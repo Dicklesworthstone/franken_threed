@@ -1498,7 +1498,6 @@ impl GpuSubmissionPacket {
                         || color_attachments.iter().any(|color| {
                             color.target_type > TARGET_CANVAS || color.load_op > LOAD_OP_DONT_CARE
                                 || color.store_op > STORE_OP_DISCARD
-                                || color.target_type == TARGET_OFFSCREEN && color.target_id == 0
                                 || color.resolve_target_id.is_some_and(|id| id == 0 || id == color.target_id
                                     || color.target_type != TARGET_OFFSCREEN)
                         })
@@ -2459,13 +2458,6 @@ pub enum PlanLoweringError {
         /// Diagnostic name of the pass segment.
         segment_name: String,
     },
-    /// Render segment configures multiple color attachments (MRT not yet supported by bridge lowering).
-    UnsupportedMultipleColorAttachments {
-        /// Diagnostic name of the pass segment.
-        segment_name: String,
-        /// Number of configured color attachments.
-        count: usize,
-    },
     /// An attachment view cannot be represented by the bridge's texture profile.
     UnsupportedAttachmentView {
         /// Diagnostic name of the pass segment.
@@ -2615,12 +2607,6 @@ impl core::fmt::Display for PlanLoweringError {
                 write!(
                     f,
                     "Render segment '{segment_name}' contains zero draw commands"
-                )
-            }
-            Self::UnsupportedMultipleColorAttachments { segment_name, count } => {
-                write!(
-                    f,
-                    "Render segment '{segment_name}' configures {count} color attachments; MRT is not supported by bridge lowering"
                 )
             }
             Self::UnsupportedAttachmentView {
@@ -2865,6 +2851,8 @@ fn validate_texture_copy_layers(source_layer: u32, destination_layer: u32, layer
 /// # Architecture & Invariants (§6.1, §6.7)
 /// - **Render Segments**: Primary color attachments map to `TARGET_CANVAS` (if swapchain epoch is bound)
 ///   or `TARGET_OFFSCREEN`. Clear colors and explicit `LoadOp` / `StoreOp` semantics are preserved verbatim.
+///   Multiple colors use `RenderPassMrt`, preserving ordered views, independent operations and resolves.
+///   Empty MRT segments still execute their attachment operations. Every color view is validated.
 ///   Depth-only segments use `TARGET_DEPTH_ONLY` with color target ID zero; they never borrow a canvas.
 ///   The opening command of each render pass segment receives `PASS_FLAG_NEW_PASS` to enforce pass boundaries.
 ///   Each draw is lowered with its bound pipeline, vertex buffer ID (or 0), vertex count, 256-byte aligned
@@ -2881,12 +2869,6 @@ pub fn lower_plan(plan: &ExecutionPlan) -> Result<Vec<GpuCommand>, PlanLoweringE
     for segment in plan.segments() {
         match segment.kind() {
             PassKind::Render => {
-                if segment.color_attachments().len() > 1 {
-                    return Err(PlanLoweringError::UnsupportedMultipleColorAttachments {
-                        segment_name: segment.name().to_string(),
-                        count: segment.color_attachments().len(),
-                    });
-                }
                 let depth_attachment = segment.depth_stencil_attachment();
                 if let Some(dsa) = depth_attachment {
                     validate_attachment_view(
@@ -2948,8 +2930,7 @@ pub fn lower_plan(plan: &ExecutionPlan) -> Result<Vec<GpuCommand>, PlanLoweringE
                         segment_name: segment.name().to_string(),
                     });
                 }
-                let (target_type, target_id, clear_color, load_op, store_op, resolve_target_id) =
-                    if let Some(ca) = color_attachment {
+                let color_attachments = segment.color_attachments().iter().map(|ca| {
                         validate_attachment_view(
                             segment.name(), ca.target_id(), &ca.view_subresource, TextureAspect::Color,
                         )?;
@@ -2968,8 +2949,16 @@ pub fn lower_plan(plan: &ExecutionPlan) -> Result<Vec<GpuCommand>, PlanLoweringE
                             StoreOp::Store => STORE_OP_STORE,
                             StoreOp::Discard => STORE_OP_DISCARD,
                         };
-                        (if ca.is_canvas() { TARGET_CANVAS } else { TARGET_OFFSCREEN },
-                            ca.target_id().get(), ca.clear_color(), load_op, store_op, resolve_target_id)
+                        Ok(GpuColorAttachment {
+                            target_type: if ca.is_canvas() { TARGET_CANVAS } else { TARGET_OFFSCREEN },
+                            target_id: ca.target_id().get(), clear_color: ca.clear_color(),
+                            load_op, store_op, resolve_target_id,
+                        })
+                    }).collect::<Result<Vec<_>, PlanLoweringError>>()?;
+                let is_mrt = color_attachments.len() > 1;
+                let (target_type, target_id, clear_color, load_op, store_op, resolve_target_id) =
+                    if let Some(ca) = color_attachments.first() {
+                        (ca.target_type, ca.target_id, ca.clear_color, ca.load_op, ca.store_op, ca.resolve_target_id)
                     } else {
                         // Keep the fixed packet layout. Color fields have no effect in this mode.
                         (TARGET_DEPTH_ONLY, 0, [0.0; 4], LOAD_OP_LOAD, STORE_OP_STORE, None)
@@ -3006,14 +2995,24 @@ pub fn lower_plan(plan: &ExecutionPlan) -> Result<Vec<GpuCommand>, PlanLoweringE
                         (0, LOAD_OP_CLEAR, STORE_OP_STORE, 1.0f32, false)
                     };
 
-                let mut emit_render_pass = |commands: &mut Vec<GpuCommand>,
+                let emit_render_pass = |commands: &mut Vec<GpuCommand>,
                                             pipeline_id: u32,
                                             vertex_buffer_id: u32,
                                             vertex_count: u32,
                                             uniform_dynamic_offset: u32,
                                             uniform_buffer_id: u32,
                                             pass_flags: u32| {
-                    if let (Some(_), Some(resolve_target_id)) = (depth_attachment, resolve_target_id) {
+                    if is_mrt {
+                        commands.push(GpuCommand::RenderPassMrt {
+                            color_attachments: color_attachments.clone(),
+                            depth_attachment: depth_attachment.map(|_| GpuDepthAttachment {
+                                target_id: depth_target_id, load_op: depth_load_op, store_op: depth_store_op,
+                                clear_value: depth_clear_value, read_only: depth_read_only,
+                            }),
+                            pipeline_id, vertex_buffer_id, vertex_count, uniform_dynamic_offset,
+                            uniform_buffer_id, pass_flags,
+                        });
+                    } else if let (Some(_), Some(resolve_target_id)) = (depth_attachment, resolve_target_id) {
                         commands.push(GpuCommand::RenderPassDepthResolve {
                             target_type, target_id, clear_color, pipeline_id, vertex_buffer_id,
                             vertex_count, uniform_dynamic_offset, uniform_buffer_id,
@@ -3076,7 +3075,9 @@ pub fn lower_plan(plan: &ExecutionPlan) -> Result<Vec<GpuCommand>, PlanLoweringE
                     let has_depth_clear = depth_attachment
                         .and_then(|d| d.depth_load_op())
                         .map_or(false, |op| op == LoadOp::Clear);
-                    if has_color_clear || has_depth_clear || resolve_target_id.is_some()
+                    // Every MRT slot has explicit operations, including discard or a resolve
+                    // confined to a secondary attachment. Preserve even an otherwise empty pass.
+                    if is_mrt || has_color_clear || has_depth_clear || resolve_target_id.is_some()
                         || color_attachment.is_none() && depth_attachment.is_some()
                     {
                         emit_render_pass(&mut commands, 0, 0, 0, 0, 0, PASS_FLAG_NEW_PASS);
@@ -8955,6 +8956,181 @@ mod tests {
 
 
     #[test]
+    fn mrt_lowering_preserves_empty_secondary_attachment_effects() {
+        use f3d_graph::{ColorAttachment, DepthStencilAttachment};
+        for (load, store, resolve) in [
+            (LoadOp::Clear, StoreOp::Store, false),
+            (LoadOp::DontCare, StoreOp::Store, false),
+            (LoadOp::Load, StoreOp::Discard, false),
+            (LoadOp::Load, StoreOp::Discard, true),
+            (LoadOp::Load, StoreOp::Store, false),
+        ] {
+            for read_only_depth in [false, true] {
+                let mut secondary = ColorAttachment::new_clear(ResourceId::new(20), [0.2, 0.4, 0.6, 0.8]);
+                secondary.load_op = load;
+                secondary.store_op = store;
+                secondary.resolve_target = resolve.then_some(ResourceId::new(21));
+                let mut pass = Pass::new_render(PassId::new(1), "mrt_empty")
+                    .with_color_attachment(ColorAttachment::new_load(ResourceId::new(10)))
+                    .with_color_attachment(secondary);
+                if read_only_depth {
+                    let mut depth = DepthStencilAttachment::new_depth_clear(ResourceId::new(40), 0.25);
+                    depth.depth_read_only = true;
+                    depth.depth_load_op = None;
+                    depth.depth_store_op = None;
+                    pass.depth_stencil_attachment = Some(depth);
+                }
+                let mut graph = PassGraph::new();
+                graph.add_pass(pass).unwrap();
+                let commands = lower_plan(&graph.compile(None).unwrap()).unwrap();
+                assert_eq!(commands, vec![GpuCommand::RenderPassMrt {
+                    color_attachments: vec![
+                        GpuColorAttachment {
+                            target_type: TARGET_OFFSCREEN, target_id: 10, clear_color: [0.0, 0.0, 0.0, 1.0],
+                            load_op: LOAD_OP_LOAD, store_op: STORE_OP_STORE, resolve_target_id: None,
+                        },
+                        GpuColorAttachment {
+                            target_type: TARGET_OFFSCREEN, target_id: 20, clear_color: [0.2, 0.4, 0.6, 0.8],
+                            load_op: match load { LoadOp::Clear => LOAD_OP_CLEAR, LoadOp::Load => LOAD_OP_LOAD, LoadOp::DontCare => LOAD_OP_DONT_CARE },
+                            store_op: if store == StoreOp::Discard { STORE_OP_DISCARD } else { STORE_OP_STORE },
+                            resolve_target_id: resolve.then_some(21),
+                        },
+                    ],
+                    depth_attachment: read_only_depth.then_some(GpuDepthAttachment {
+                        target_id: 40, load_op: LOAD_OP_LOAD, store_op: STORE_OP_STORE,
+                        clear_value: 0.25, read_only: true,
+                    }),
+                    pipeline_id: 0, vertex_buffer_id: 0, vertex_count: 0,
+                    uniform_dynamic_offset: 0, uniform_buffer_id: 0, pass_flags: PASS_FLAG_NEW_PASS,
+                }]);
+                GpuSubmissionPacket::from_commands(commands).encode().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn mrt_lowering_preserves_all_attachments_at_graph_split_boundaries() {
+        use f3d_graph::{ColorAttachment, DepthStencilAttachment};
+        for read_only_depth in [false, true] {
+            let mut first = ColorAttachment::new_clear(ResourceId::new(10), [0.1, 0.2, 0.3, 1.0]);
+            first.resolve_target = Some(ResourceId::new(11));
+            first.store_op = StoreOp::Discard;
+            let mut second = ColorAttachment::new_load(ResourceId::new(20));
+            second.resolve_target = Some(ResourceId::new(21));
+            second.store_op = StoreOp::Discard;
+            let mut pass = Pass::new_render(PassId::new(1), "mrt_split")
+                .with_color_attachment(first).with_color_attachment(second);
+            let mut depth = DepthStencilAttachment::new_depth_clear(ResourceId::new(40), 0.5);
+            depth.depth_store_op = Some(StoreOp::Discard);
+            if read_only_depth {
+                depth.depth_read_only = true;
+                depth.depth_load_op = None;
+                depth.depth_store_op = None;
+            }
+            pass.depth_stencil_attachment = Some(depth);
+            pass.draws.push(Draw::new(0, 100, 3, 0, vec![
+                ResourceUse::buffer_uniform(ResourceId::new(55), DataVersion::new(1), Some(0), Some(256)),
+            ]).with_viewport_rect([1, 2, 6, 7]).with_scissor_rect([2, 3, 4, 5]));
+            pass.draws.push(Draw::new(1, 101, 3, 256, vec![
+                ResourceUse::buffer_storage_write(ResourceId::new(55), DataVersion::new(2), Some(256), Some(256)),
+            ]).with_rebind_required(false));
+            let mut graph = PassGraph::new();
+            graph.add_pass(pass).unwrap();
+            let plan = graph.compile(None).unwrap();
+            assert_eq!(plan.split_count(), 1);
+            let commands = lower_plan(&plan).unwrap();
+            let passes: Vec<_> = commands.iter().filter_map(|command| match command {
+                GpuCommand::RenderPassMrt { color_attachments, depth_attachment, pipeline_id, vertex_count, pass_flags, .. } =>
+                    Some((color_attachments, depth_attachment, *pipeline_id, *vertex_count, *pass_flags)),
+                _ => None,
+            }).collect();
+            assert_eq!(passes.len(), 4, "each resumed raster state needs an opener before its draw");
+            for (index, (colors, depth, pipeline, count, flags)) in passes.iter().enumerate() {
+                let segment = index / 2;
+                assert_eq!((*pipeline, *count, *flags), if index % 2 == 0 {
+                    (0, 0, PASS_FLAG_NEW_PASS)
+                } else { (100 + segment as u32, 3, PASS_FLAG_NONE) });
+                assert_eq!(colors.iter().map(|color| color.target_id).collect::<Vec<_>>(), [10, 20]);
+                assert_eq!(colors[0].clear_color, [0.1, 0.2, 0.3, 1.0]);
+                assert_eq!(colors[1].clear_color, [0.0, 0.0, 0.0, 1.0]);
+                for (slot, color) in colors.iter().enumerate() {
+                    assert_eq!(color.load_op, if segment == 0 && slot == 0 { LOAD_OP_CLEAR } else { LOAD_OP_LOAD });
+                    assert_eq!(color.store_op, if segment == 0 { STORE_OP_STORE } else { STORE_OP_DISCARD });
+                    assert_eq!(color.resolve_target_id, (segment == 1).then_some(11 + slot as u32 * 10));
+                }
+                assert_eq!(depth.as_ref().unwrap(), &GpuDepthAttachment {
+                    target_id: 40,
+                    load_op: if read_only_depth || segment == 1 { LOAD_OP_LOAD } else { LOAD_OP_CLEAR },
+                    store_op: if read_only_depth || segment == 0 { STORE_OP_STORE } else { STORE_OP_DISCARD },
+                    clear_value: 0.5, read_only: read_only_depth,
+                });
+            }
+            assert_eq!(commands.iter().filter(|command| matches!(command, GpuCommand::SetViewport { .. })).count(), 2);
+            assert_eq!(commands.iter().filter(|command| matches!(command, GpuCommand::SetScissorRect { .. })).count(), 2);
+            GpuSubmissionPacket::from_commands(commands).encode().unwrap();
+        }
+    }
+
+    #[test]
+    fn mrt_lowering_keeps_bundle_indexed_and_indirect_draws_in_one_pass() {
+        use f3d_graph::ColorAttachment;
+        for indexed_indirect in [false, true] {
+            let mut pass = Pass::new_render(PassId::new(1), "mrt_draw_kinds")
+                .with_color_attachment(ColorAttachment::new_clear(ResourceId::new(10), [0.0, 0.0, 1.0, 1.0]))
+                .with_color_attachment(ColorAttachment::new_clear(ResourceId::new(20), [1.0, 0.0, 0.0, 1.0]));
+            pass.draws.push(Draw::new_bundle(0, 42, 100, Vec::new()));
+            pass.draws.push(Draw::new(1, 101, 3, 256, vec![
+                ResourceUse::buffer_vertex(ResourceId::new(55), DataVersion::INITIAL, Some(0), Some(96)),
+                ResourceUse::buffer_index(ResourceId::new(66), DataVersion::INITIAL, Some(8), Some(32)),
+                ResourceUse::buffer_uniform(ResourceId::new(77), DataVersion::INITIAL, Some(256), Some(48)),
+            ]).with_range([3, 2, 4, 5]).with_indexed(1, IndexFormat::Uint32, -7).with_rebind_required(true));
+            let mut indirect = Draw::new(2, 102, 0, 512, vec![
+                ResourceUse::buffer_indirect(ResourceId::new(88), DataVersion::INITIAL, Some(4), Some(20)),
+                ResourceUse::buffer_uniform(ResourceId::new(77), DataVersion::INITIAL, Some(512), Some(48)),
+                ResourceUse::buffer_index(ResourceId::new(66), DataVersion::INITIAL, Some(8), Some(32)),
+            ]).with_range([0, 0, u32::MAX, u32::MAX]).with_indirect_buffer(0);
+            if indexed_indirect { indirect = indirect.with_indexed(2, IndexFormat::Uint32, i32::MIN); }
+            pass.draws.push(indirect);
+            pass.draws.push(Draw::new(3, 103, 6, 0, vec![
+                ResourceUse::buffer_uniform(ResourceId::new(77), DataVersion::INITIAL, Some(0), Some(48)),
+            ]).with_range([6, 3, 2, 9]));
+            let mut graph = PassGraph::new();
+            graph.add_pass(pass).unwrap();
+            let plan = graph.compile(None).unwrap();
+            assert_eq!(plan.split_count(), 0);
+            let commands = lower_plan(&plan).unwrap();
+            assert_eq!(commands.len(), 8);
+            assert_eq!(commands[1], GpuCommand::ExecuteBundles { bundle_ids: vec![42] });
+            assert_eq!(commands[2], GpuCommand::SetIndexedDrawParameters {
+                index_buffer_id: 66, index_format: IndexFormat::Uint32, index_offset: 8, index_size: 32,
+                instance_count: 2, first_index: 4, base_vertex: -7, first_instance: 5,
+            });
+            assert_eq!(commands[4], if indexed_indirect {
+                GpuCommand::SetIndexedIndirectDrawParameters {
+                    index_buffer_id: 66, index_format: IndexFormat::Uint32, index_offset: 8, index_size: 32,
+                    indirect_buffer_id: 88, indirect_offset: 4,
+                }
+            } else { GpuCommand::SetIndirectDrawParameters { indirect_buffer_id: 88, indirect_offset: 4 } });
+            assert_eq!(commands[6], GpuCommand::SetDrawParameters { instance_count: 3, first_vertex: 2, first_instance: 9 });
+            let passes: Vec<_> = commands.iter().filter_map(|command| match command {
+                GpuCommand::RenderPassMrt { color_attachments, pipeline_id, vertex_buffer_id, vertex_count,
+                    uniform_dynamic_offset, uniform_buffer_id, pass_flags, .. } => {
+                    assert_eq!(color_attachments.iter().map(|color| color.target_id).collect::<Vec<_>>(), [10, 20]);
+                    Some((*pipeline_id, *vertex_buffer_id, *vertex_count, *uniform_dynamic_offset, *uniform_buffer_id, *pass_flags))
+                },
+                _ => None,
+            }).collect();
+            assert_eq!(passes, [
+                (0, 0, 0, 0, 0, PASS_FLAG_NEW_PASS),
+                (101, 55, 3, 256, 77, PASS_FLAG_NONE),
+                (102, 0, 0, 512, 77, PASS_FLAG_NONE),
+                (103, 0, 6, 0, 77, PASS_FLAG_NONE),
+            ]);
+            GpuSubmissionPacket::from_commands(commands).encode().unwrap();
+        }
+    }
+
+    #[test]
     fn texture_readback_lowering_preserves_declared_row_pitch() {
         use f3d_graph::{CopyCommand, Pass, PassId, PlanSegment, ResourceId};
         let epoch = Epoch::new(0x1234_5678_9abc_def0);
@@ -9734,6 +9910,27 @@ mod tests {
             split_count: 0,
             split_reasons: Vec::new(),
         }
+    }
+
+    #[test]
+    fn mrt_lowering_validates_secondary_views_and_preserves_zero_color_ids() {
+        use f3d_graph::ColorAttachment;
+        let mut plan = attachment_view_test_plan(SubresourceRange::full_texture(), false);
+        plan.segments[0].color_attachments[0].target_id = ResourceId::new(0);
+        plan.segments[0].color_attachments.push(ColorAttachment::new_load(ResourceId::new(20)));
+        let commands = lower_plan(&plan).expect("valid MRT attachment views");
+        let [GpuCommand::RenderPassMrt { color_attachments, .. }] = commands.as_slice() else {
+            panic!("expected one MRT attachment-only pass");
+        };
+        assert_eq!(color_attachments.iter().map(|color| color.target_id).collect::<Vec<_>>(), [0, 20]);
+        GpuSubmissionPacket::from_commands(commands).encode().expect("color ID zero is not an absence sentinel");
+
+        let view = SubresourceRange::single_mip_layer(1, 0, TextureAspect::Color);
+        plan.segments[0].color_attachments[1].view_subresource = view.clone();
+        assert_eq!(lower_plan(&plan), Err(PlanLoweringError::UnsupportedAttachmentView {
+            segment_name: "attachment_view".to_string(), target_id: 20,
+            attachment_aspect: TextureAspect::Color, view_subresource: view,
+        }));
     }
 
     #[test]
@@ -11916,7 +12113,7 @@ mod tests {
     }
 
     #[test]
-    fn test_lower_plan_rejects_multiple_color_attachments() {
+    fn test_lower_plan_preserves_multiple_color_attachments() {
         use f3d_graph::{
             pass::{ColorAttachment, Draw, Pass, PassId},
             plan::{ExecutionPlan, PlanSegment},
@@ -11942,16 +12139,14 @@ mod tests {
             split_reasons: Vec::new(),
         };
 
-        match lower_plan(&plan) {
-            Err(PlanLoweringError::UnsupportedMultipleColorAttachments {
-                segment_name,
-                count,
-            }) => {
-                assert_eq!(segment_name, "mrt_pass");
-                assert_eq!(count, 2);
-            }
-            other => panic!("Expected UnsupportedMultipleColorAttachments error, got {other:?}"),
-        }
+        let commands = lower_plan(&plan).expect("MRT plan lowers");
+        let [GpuCommand::RenderPassMrt { color_attachments, depth_attachment, pipeline_id,
+            vertex_count, pass_flags, .. }] = commands.as_slice() else { panic!("Expected one MRT draw"); };
+        assert_eq!(color_attachments.iter().map(|color| color.target_id).collect::<Vec<_>>(), vec![10, 11]);
+        assert_eq!(color_attachments[1].clear_color, [1.0, 0.0, 0.0, 1.0]);
+        assert_eq!((*pipeline_id, *vertex_count, *pass_flags), (100, 3, PASS_FLAG_NEW_PASS));
+        assert!(depth_attachment.is_none());
+        assert!(GpuSubmissionPacket::from_commands(commands).encode().is_ok());
     }
 
     #[test]

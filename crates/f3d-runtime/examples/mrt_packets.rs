@@ -1,6 +1,10 @@
-// Emit real Rust packets consumed by tests/e2e/bridge/mrt.mjs.
+// Compile real pass graphs into Rust packets consumed by tests/e2e/bridge/mrt.mjs.
 // cargo run -p f3d-runtime --example mrt_packets -- /path/to/packets
-use f3d_core::ownership::Epoch;
+use f3d_core::ownership::DataVersion;
+use f3d_graph::{
+    ColorAttachment, CopyCommand, DepthStencilAttachment, Draw, LoadOp, Pass, PassGraph, PassId,
+    ResourceId, ResourceUse, StoreOp,
+};
 use f3d_runtime::gpu_host::*;
 use std::{error::Error, path::PathBuf};
 
@@ -124,91 +128,79 @@ fn packet(samples: u32, with_depth: bool) -> Result<Vec<u8>, PacketEncodeError> 
         draw_count: 1,
         dynamic_offset_stride: 0,
     });
-    let render = |stage: u32, vertices, offset, flags| GpuCommand::RenderPassMrt {
-        color_attachments: vec![
-            GpuColorAttachment {
-                target_type: TARGET_OFFSCREEN,
-                target_id: 10,
-                clear_color: [0.125, 0.25, 0.5, 1.0],
-                load_op: if stage == 0 {
-                    LOAD_OP_CLEAR
-                } else {
-                    LOAD_OP_LOAD
-                },
-                store_op: STORE_OP_STORE,
-                resolve_target_id: (samples == 4).then_some(11),
-            },
-            GpuColorAttachment {
-                target_type: TARGET_OFFSCREEN,
-                target_id: 20,
-                clear_color: [0.5, 0.25, 0.125, 1.0],
-                load_op: LOAD_OP_CLEAR,
-                store_op: if stage == 1 && samples == 4 {
-                    STORE_OP_DISCARD
-                } else {
-                    STORE_OP_STORE
-                },
-                resolve_target_id: (samples == 4).then_some(21),
-            },
-        ],
-        depth_attachment: with_depth.then_some(GpuDepthAttachment {
-            target_id: 99,
-            load_op: if stage == 0 {
-                LOAD_OP_CLEAR
-            } else {
-                LOAD_OP_LOAD
-            },
-            store_op: STORE_OP_STORE,
-            clear_value: 1.0,
-            read_only: false,
-        }),
-        pipeline_id: 100,
-        vertex_buffer_id: 0,
-        vertex_count: vertices,
-        uniform_dynamic_offset: offset,
-        uniform_buffer_id: 1,
-        pass_flags: flags,
+    let uniform = |offset| {
+        vec![ResourceUse::buffer_uniform(
+            ResourceId::new(1),
+            DataVersion::INITIAL,
+            Some(offset),
+            Some(32),
+        )]
     };
-    let readback = |stage: u32, packet: &mut GpuSubmissionPacket| {
+    let mut graph = PassGraph::new();
+    let graph_error =
+        |error: f3d_graph::GraphError| PacketEncodeError::InvalidDimensions(error.to_string());
+    for stage in 0..2 {
+        let pass_id = PassId::new(stage * 2 + 1);
+        let mut first = ColorAttachment::new_clear(ResourceId::new(10), [0.125, 0.25, 0.5, 1.0]);
+        first.load_op = if stage == 0 {
+            LoadOp::Clear
+        } else {
+            LoadOp::Load
+        };
+        first.resolve_target = (samples == 4).then_some(ResourceId::new(11));
+        let mut second = ColorAttachment::new_clear(ResourceId::new(20), [0.5, 0.25, 0.125, 1.0]);
+        second.resolve_target = (samples == 4).then_some(ResourceId::new(21));
+        second.store_op = if stage == 1 && samples == 4 {
+            StoreOp::Discard
+        } else {
+            StoreOp::Store
+        };
+        let mut pass = Pass::new_render(pass_id, format!("mrt-{stage}"))
+            .with_color_attachment(first)
+            .with_color_attachment(second);
+        if stage == 1 {
+            pass.dependencies.push(PassId::new(2));
+        }
+        if with_depth {
+            let mut depth = DepthStencilAttachment::new_depth_clear(ResourceId::new(99), 1.0);
+            depth.depth_load_op = Some(if stage == 0 {
+                LoadOp::Clear
+            } else {
+                LoadOp::Load
+            });
+            pass.depth_stencil_attachment = Some(depth);
+        }
+        if stage == 0 {
+            pass.draws
+                .push(Draw::new(0, 100, 3, 0, uniform(0)).with_scissor_rect([0, 0, 32, 8]));
+            pass.draws
+                .push(Draw::new_bundle(1, 42, 100, uniform(256)).with_scissor_rect([0, 0, 32, 16]));
+            pass.draws.push(Draw::new(2, 100, 3, 0, uniform(0)));
+        } else {
+            pass.draws
+                .push(Draw::new(0, 100, 3, 512, uniform(512)).with_scissor_rect([8, 4, 16, 8]));
+            pass.draws.push(Draw::new(1, 100, 3, 768, uniform(768)));
+        }
+        graph.add_pass(pass).map_err(graph_error)?;
+        let mut copy = Pass::new_copy(PassId::new(stage * 2 + 2), format!("readback-{stage}"))
+            .with_dependency(pass_id);
         for (index, source) in [10, 20].into_iter().enumerate() {
-            packet.push(GpuCommand::CopyTextureToBuffer {
-                texture_id: source + u32::from(samples == 4),
-                buffer_id: 50 + stage * 2 + index as u32,
+            copy.copies.push(CopyCommand::TextureToBuffer {
+                texture_id: ResourceId::new(source + u32::from(samples == 4)),
+                buffer_id: ResourceId::new(50 + stage * 2 + index as u32),
                 width: 32,
                 height: 16,
-                epoch: Epoch::ZERO,
+                bytes_per_row: 256,
             });
         }
-    };
-    packet.push(render(0, 0, 0, PASS_FLAG_NEW_PASS));
-    packet.push(GpuCommand::SetScissorRect {
-        x: 0,
-        y: 0,
-        width: 32,
-        height: 8,
-    });
-    packet.push(render(0, 3, 0, PASS_FLAG_NONE));
-    packet.push(GpuCommand::SetScissorRect {
-        x: 0,
-        y: 0,
-        width: 32,
-        height: 16,
-    });
-    packet.push(GpuCommand::ExecuteBundles {
-        bundle_ids: vec![42],
-    });
-    packet.push(render(0, 3, 0, PASS_FLAG_NONE));
-    readback(0, &mut packet);
-    packet.push(render(1, 0, 0, PASS_FLAG_NEW_PASS));
-    packet.push(GpuCommand::SetScissorRect {
-        x: 8,
-        y: 4,
-        width: 16,
-        height: 8,
-    });
-    packet.push(render(1, 3, 512, PASS_FLAG_NONE));
-    packet.push(render(1, 3, 768, PASS_FLAG_NONE));
-    readback(1, &mut packet);
+        graph.add_pass(copy).map_err(graph_error)?;
+    }
+    let plan = graph.compile(None).map_err(graph_error)?;
+    for command in lower_plan(&plan)
+        .map_err(|error| PacketEncodeError::InvalidDimensions(error.to_string()))?
+    {
+        packet.push(command);
+    }
     packet.encode()
 }
 

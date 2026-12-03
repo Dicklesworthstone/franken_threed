@@ -84,12 +84,12 @@ browser/GPU errors occur. This is JavaScript bridge execution on a software GPU;
 Rust lowering is checked separately, and this run does not execute a Wasm export
 or establish a hardware speedup.
 
-## Multiple render target packets
+## Multiple render target packets and compiled passes
 
-The Rust packet encoder and JavaScript host support ordered multiple color
-outputs through three additional opcodes. Existing opcodes keep their layouts.
-All fixed fields and repeated fields use little-endian 32-bit words; clear
-values use their `f32` representation.
+The Rust graph lowerer, packet encoder, and JavaScript host support ordered
+multiple color outputs through three additional opcodes. Existing opcodes keep
+their layouts. All fixed fields and repeated fields use little-endian 32-bit
+words; clear values use their `f32` representation.
 
 | Opcode | Command | Fixed bytes | Repeated color fields |
 | --- | --- | --- | --- |
@@ -108,9 +108,20 @@ uses its actual configured texture and the existing single acquisition per
 packet. Bundle execution and direct, instanced, indexed, and indirect draws use
 the existing state and resource-lifetime owners.
 
+`lower_plan` emits `RenderPassMrt` for segments with multiple color attachments,
+preserving every attachment and the optional depth attachment through direct,
+bundle, and indexed/indirect draw sequences. Graph splits retain intermediate
+contents and publish each resolve at its final segment. Zero-draw MRT segments
+also preserve attachment operations, including effects on secondary outputs
+when the primary output only loads. Single-color and depth-only segments retain
+their existing packet layouts. The bridge texture profile still allocates one
+mip and one layer; unsupported attachment views and stencil operations remain
+explicit errors.
+
 `mrt.test.mjs` checks production decoding and resource receipts with a recording
 device. The native Rust example `crates/f3d-runtime/examples/mrt_packets.rs`
-emits four real packet binaries for `tests/e2e/bridge/mrt.mjs`:
+compiles real `PassGraph` plans through `lower_plan` and emits four packet
+binaries for `tests/e2e/bridge/mrt.mjs`:
 
 ```sh
 cargo run -p f3d-runtime --example mrt_packets -- out/mrt-packets
@@ -118,16 +129,17 @@ F3D_MRT_PACKET_DIR=out/mrt-packets CHROMIUM_PATH=/path/to/chromium \
   PLAYWRIGHT_MODULE_DIR=/path/to/node_modules/ node tests/e2e/bridge/mrt.mjs
 ```
 
-On Chromium 158.0.8127.0 with SwiftShader, all 32,768 RGBA/BGRA output bytes
-match independently encoded WebGPU commands and analytical expected pixels.
+On Chromium 158.0.8127.0 with SwiftShader, all 32,768 RGBA/BGRA output bytes from
+the graph-derived packets match independently encoded WebGPU commands and
+analytical expected pixels. Direct Rust-command packets passed the same check
+before the graph integration.
 The four cases cover 1x/4x sampling with and without depth, two outputs, two
 passes, independent write masks, direct/bundle/direct sequencing, mixed
 load/clear operations, far-depth rejection, and discard followed by resolve.
 Changing the second write mask changes pixels; skipping state restoration after
 bundles triggers native validation. There are no unexpected browser/GPU errors.
-These packets come from native Rust; this check does not execute Wasm or measure
-hardware performance. At this stage `lower_plan` still rejects multiple color
-attachments; compilation of graph MRT segments is a separate integration step.
+These packets come from native Rust graph compilation; this check does not
+execute Wasm or measure hardware performance.
 
 ## No-Claim Boundary
 
