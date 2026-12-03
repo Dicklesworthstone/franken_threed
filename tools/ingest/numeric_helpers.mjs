@@ -318,6 +318,15 @@ export function createScalarHelperCompiler(helperSources, fail, intrinsics = nul
           (Object.hasOwn(OPS, node.operator) || Object.hasOwn(BITWISE_OPS, node.operator))) {
         return binary(node.operator, expression(node.left, depth + 1), expression(node.right, depth + 1));
       }
+      if (node.type === 'LogicalExpression' && ['&&', '||'].includes(node.operator)) {
+        const value = allocateLocal();
+        const left = expression(node.left, depth + 1), right = expression(node.right, depth + 1);
+        // The result is an operand Number; only the branch test uses truthiness.
+        // A skipped right operand must neither mutate staged arrays nor trap.
+        return [...left, ...set(value), ...number(0), ...get(value), 0x99, 0x63,
+          0x04, F64, ...(node.operator === '||' ? get(value) : right), 0x05,
+          ...(node.operator === '||' ? right : get(value)), 0x0b];
+      }
       if (node.type === 'ConditionalExpression') {
         return [...condition(node.test, depth + 1), 0x04, F64,
           ...expression(node.consequent, depth + 1), 0x05, ...expression(node.alternate, depth + 1), 0x0b];

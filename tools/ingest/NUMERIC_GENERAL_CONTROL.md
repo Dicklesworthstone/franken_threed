@@ -81,6 +81,22 @@ alias default. Mixed-type writable overlaps retain JavaScript. Shared,
 resizable, detached, proxy, and unsupported typed-array inputs remain subject
 to the existing guards; no new coercions or user getters are introduced.
 
+## Number-valued short-circuit expressions
+
+Numeric expressions can use `left || right` and `left && right` in kernels,
+helpers and captured callback loops. The selected operand remains a Number;
+the compiler does not replace it with a Boolean. The left operand executes
+once, and the right executes only when source truthiness selects it. Both zero
+signs and NaN are false; every other Number is true. Selected zero signs and NaN
+values are preserved through the existing store boundaries.
+
+This admits normalization formulas such as `Math.sqrt(x*x+y*y+z*z) || 1`.
+Skipped right operands perform no array accesses or helper effects. A trap in
+an executed operand uses the existing transaction rollback and original-source
+fallback. Boolean-only logical expressions keep their distinct Boolean result
+proof; mixed Boolean/Number results, nullish coalescing and logical assignment
+remain outside this numeric lowering. This adds no host imports or ABI changes.
+
 ## Boolean local control state
 
 Initialized `let` and `const` Boolean locals now stay inside a closed numeric

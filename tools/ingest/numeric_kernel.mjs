@@ -544,6 +544,15 @@ export function compileNumericKernel(source, {
         (Object.hasOwn(OPS, node.operator) || Object.hasOwn(BITWISE_OPS, node.operator))) {
       return binary(node.operator, expression(node.left, depth + 1), expression(node.right, depth + 1));
     }
+    if (node.type === 'LogicalExpression' && ['&&', '||'].includes(node.operator)) {
+      const value = temporaryBase + temporaryCount++;
+      const left = expression(node.left, depth + 1), right = expression(node.right, depth + 1);
+      // Preserve the selected Number, including -0/NaN, rather than its truth
+      // value. Save the left once; Wasm's typed branch keeps right effects lazy.
+      return [...left, ...set(value), ...number(0), ...get(value), 0x99, 0x63,
+        0x04, F64, ...(node.operator === '||' ? get(value) : right), 0x05,
+        ...(node.operator === '||' ? right : get(value)), 0x0b];
+    }
     if (node.type === 'ConditionalExpression') {
       return [...condition(node.test, depth + 1), 0x04, F64,
         ...expression(node.consequent, depth + 1), 0x05,

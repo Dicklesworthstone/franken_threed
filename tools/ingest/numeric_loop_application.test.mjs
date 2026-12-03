@@ -40,6 +40,60 @@ function observe(t) {
 const importEntry=result=>import(pathToFileURL(path.join(result.outDir,result.entryFiles[0])));
 const hash=value=>crypto.createHash('sha256').update(value).digest('hex');
 
+test('relocated normalization callbacks compile numeric short circuits and retain source upload effects',async t=>{
+  const counts=observe(t),app=fixture({
+    'entry.mjs':"export const load=()=>import('./normalize.mjs');",
+    'length.mjs':"export function divisor(x,y,z){return Math.sqrt(x*x+y*y+z*z)||1;}",
+    'normalize.mjs':`import {divisor} from './length.mjs';
+      export function createNormalizer(attribute,events){
+        let weight=1;
+        const frame=function normalize(gain){
+          events.push('before');const out=attribute.array;
+          for(let i=0;i<out.length;i+=3){
+            const x=out[i],y=out[i+1],z=out[i+2],length=divisor(x,y,z);
+            const scale=weight&&(gain||1);
+            out[i]=x/length*scale;out[i+1]=y/length*scale;out[i+2]=z/length*scale;
+          }
+          attribute.needsUpdate=true;events.push('after');return attribute;
+        };
+        return {frame,alias:frame,setWeight(value){weight=value;}};
+      }`,
+  });
+  const result=await buildApplication(app.entry,app.out,{specializeNumeric:true});
+  assert.equal(result.numericSpecialization.compiledLoopIslands,1);
+  const candidate=result.numericSpecialization.units.flatMap(unit=>unit.loopIslands?.candidates??[])
+    .find(item=>item.route==='guarded-loop-wasm');
+  assert.deepEqual(candidate.mathIntrinsics,['sqrt']);
+  const moved=path.join(app.root,'relocated');fs.renameSync(app.out,moved);
+  const entry=await import(pathToFileURL(path.join(moved,result.entryFiles[0])));
+  const module=await entry.load(),reference=await import(pathToFileURL(path.join(app.source,'normalize.mjs')));
+  const seed=[0,-0,0,3,4,0,-3,0,4,1e-300,-1e-300,0,Infinity,-0,1,NaN,2,3];
+  for(const Storage of [Float32Array,Float64Array]) {
+    const attribute={array:null},expected={array:null},trace=[],expectedTrace=[];
+    const actual=module.createNormalizer(attribute,trace),original=reference.createNormalizer(expected,expectedTrace);
+    assert.equal(actual.frame,actual.alias);assert.equal(actual.frame.name,'normalize');
+    for(const [gain,weight] of [[0,1],[-0,1],[NaN,1],[2,0],[-1,-0],[1/3,2]]) {
+      attribute.array=new Storage(seed);expected.array=new Storage(seed);
+      actual.setWeight(weight);original.setWeight(weight);
+      assert.equal(actual.frame(gain),attribute);assert.equal(original.frame(gain),expected);
+      assert.deepEqual(attribute.array,expected.array);
+    }
+    assert.equal(attribute.needsUpdate,true);assert.deepEqual(trace,expectedTrace);
+  }
+  assert.deepEqual(counts,{instances:2,calls:12});
+  const native=globalThis.WebAssembly;
+  try {
+    globalThis.WebAssembly=undefined;
+    const chunk=result.chunks.find(chunk=>chunk.isDynamicEntry);
+    const fallback=await import(pathToFileURL(path.join(moved,chunk.fileName)).href+'?without-wasm');
+    const attribute={array:new Float64Array(seed)},expected={array:new Float64Array(seed)},trace=[],expectedTrace=[];
+    fallback.createNormalizer(attribute,trace).frame(0);
+    reference.createNormalizer(expected,expectedTrace).frame(0);
+    assert.deepEqual(attribute.array,expected.array);assert.deepEqual(trace,expectedTrace);
+    assert.equal(attribute.needsUpdate,true);assert.equal(counts.calls,12);
+  } finally {globalThis.WebAssembly=native;}
+});
+
 test('ordinary application builds compile closure updates and preserve real attribute upload boundaries',async t=>{
   const counts=observe(t),app=fixture(),result=await buildApplication(app.entry,app.out,{specializeNumeric:true});
   const report=result.numericSpecialization;

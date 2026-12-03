@@ -29,6 +29,103 @@ function compare(fn, kernel, args) {
 }
 const types = ArrayType => ArrayType === Float32Array ? 'f32[]' : 'f64[]';
 
+const logicalValues = [0, -0, NaN, Infinity, -Infinity, Number.MIN_VALUE, -Number.MIN_VALUE,
+  Number.MAX_VALUE, -Number.MAX_VALUE, 1, -1, 0.5, 1 + 2 ** -24];
+for (const [operator, select] of [['||', (a,b) => a || b], ['&&', (a,b) => a && b]]) {
+  for (const ArrayType of [Float32Array, Float64Array]) for (const generalControl of [false, true]) {
+    test(`numeric ${operator} keeps operand values in ${ArrayType.name} (generalControl=${generalControl})`, () => {
+      const source = `function update(out,left,right){for(let i=0;i<out.length;i++)out[i]=left[i] ${operator} right[i];}`;
+      const pairs = logicalValues.flatMap(a => logicalValues.map(b => [a,b]));
+      const left = new ArrayType(pairs.map(pair => pair[0])), right = new ArrayType(pairs.map(pair => pair[1]));
+      const artifact = compileNumericKernel(source, {parameterTypes:[types(ArrayType),types(ArrayType),types(ArrayType)],generalControl});
+      const out = new ArrayType(pairs.length), expected = out.slice(), kernel = runtime(artifact);
+      for(let i=0;i<out.length;i++)expected[i]=select(left[i],right[i]);
+      kernel.run(out,left,right);assert.deepEqual(out,expected);
+      assert.equal(kernel.diagnostics.wasmCalls,1);assert.equal(kernel.diagnostics.fallbackCalls,0);
+      assert.deepEqual(WebAssembly.Module.imports(new WebAssembly.Module(artifact.wasm)),[]);
+    });
+  }
+
+  for (const insideHelper of [false, true]) test(`numeric ${operator} evaluates its left once and right lazily (helper=${insideHelper})`, () => {
+    function visit(state,slot,value){state[slot]+=1;state[2]=state[2]*10+slot+1;return value;}
+    const body = `visit(state,0,x) ${operator} visit(state,1,y)`;
+    const helper = `function pick(state,x,y){return ${body};}`;
+    const source = `function update(state,x,y){return ${insideHelper ? 'pick(state,x,y)' : body};}`;
+    const helpers = new Map([['visit',visit.toString()],...(insideHelper ? [['pick',helper]] : [])]);
+    const artifact = compile(source,['f64[]','f64','f64'],{helperSources:helpers}), kernel = runtime(artifact);
+    for(const x of logicalValues) {
+      const state = new Float64Array(3), reference = state.slice();
+      const expected = operator === '||' ? visit(reference,0,x) || visit(reference,1,-0)
+        : visit(reference,0,x) && visit(reference,1,-0);
+      assert.ok(Object.is(kernel.run(state,x,-0),expected));assert.deepEqual(state,reference);
+    }
+    assert.equal(kernel.diagnostics.wasmCalls,logicalValues.length);
+  });
+
+  test(`numeric ${operator} skips bounds checks on its right and rolls back selected helper effects on a late trap`, () => {
+    function read(state,input,index){state[0]+=10;return input[index];}
+    const source = `function update(out,state,input,x,index){out[0]+=1;out[1]=x ${operator} read(state,input,index);}`;
+    const original = Function('read',`return (${source});`)(read);
+    const artifact = compile(source,['f64[]','f64[]','f64[]','f64','f64'],{helperSources:new Map([['read',read.toString()]])});
+    let fallbackCalls=0;
+    const kernel=runtime(artifact,{fallback(...args){fallbackCalls++;return original(...args);}});
+    const out=new Float64Array([3,4]),state=new Float64Array([5]),empty=new Float64Array();
+    const skip=operator==='||'?2:-0, expected=out.slice(),expectedState=state.slice();
+    original(expected,expectedState,empty,skip,0);kernel.run(out,state,empty,skip,0);
+    assert.deepEqual(out,expected);assert.deepEqual(state,expectedState);
+    assert.equal(kernel.diagnostics.wasmCalls,1);assert.equal(fallbackCalls,0);
+    const use=operator==='||'?0:1;
+    original(expected,expectedState,empty,use,0);kernel.run(out,state,empty,use,0);
+    assert.deepEqual(out,expected);assert.deepEqual(state,expectedState);
+    assert.equal(fallbackCalls,1);assert.equal(kernel.diagnostics.fallbackCalls,1);
+  });
+
+  test(`numeric ${operator} guard fallback preserves skipped getters and original partial effects on exceptions`, () => {
+    const source=`function update(out,input,x){out[0]+=1;out[1]=x ${operator} input[0];}`;
+    const original=Function(`return (${source});`)(), sentinel={};
+    let reads=0,fallbackCalls=0;
+    const input={get 0(){reads++;throw sentinel;}},out=new Float64Array([3,4]);
+    const kernel=runtime(compile(source,['f64[]','f64[]','f64']),{fallback(...args){fallbackCalls++;return original(...args);}});
+    kernel.run(out,input,operator==='||'?2:-0);
+    assert.equal(reads,0);assert.equal(out[0],4);
+    assert.throws(()=>kernel.run(out,input,operator==='||'?0:1),error=>error===sentinel);
+    assert.equal(reads,1);assert.equal(out[0],5);assert.equal(fallbackCalls,2);
+    assert.equal(kernel.diagnostics.wasmCalls,0);
+  });
+
+  for(const scalarType of ['f64','boolean']) test(`${operator} helper returns retain the proven ${scalarType} result type`, () => {
+    const source='function update(a,b){return pick(a,b);}';
+    const artifact=compile(source,[scalarType,scalarType],{helperSources:new Map([['pick',`function pick(a,b){return a ${operator} b;}`]])});
+    const kernel=runtime(artifact),values=scalarType==='boolean'?[false,true]:logicalValues;
+    assert.equal(artifact.manifest.resultType,scalarType);
+    for(const a of values)for(const b of values)assert.ok(Object.is(kernel.run(a,b),select(a,b)));
+    assert.equal(kernel.diagnostics.fallbackCalls,0);
+  });
+}
+
+test('nested numeric logical operands retain Number identity in strict Boolean comparisons', () => {
+  function update(x,y){return ((x || y) && (y || x)) === true;}
+  const artifact=compile(update,['f64','f64']),kernel=runtime(artifact);
+  assert.equal(artifact.manifest.resultType,'boolean');
+  for(const x of logicalValues)for(const y of logicalValues)assert.equal(kernel.run(x,y),false);
+  for(const expression of ['x || true','false && x','flag && x','x ?? 1']) {
+    assert.throws(()=>compile(`function update(x,flag){return ${expression};}`,['f64','boolean']),NumericKernelCompileError);
+  }
+  assert.throws(()=>compile('function update(x,y){x ||= y;return x;}',['f64','f64']),NumericKernelCompileError);
+});
+
+test('numeric logical operands work in reducer values and discarded forEach returns', () => {
+  function mark(out,index){out[2]+=1;return index;}
+  function update(out,input) {
+    out[0]=input.reduce((sum,value)=>sum+(value||2),0);
+    input.forEach((value,index)=>{out[1]+=1;return value&&mark(out,index);});
+  }
+  const artifact=compile(update,['f64[]','f64[]'],{helperSources:new Map([['mark',mark.toString()]])}),kernel=runtime(artifact);
+  const out=new Float64Array(3),expected=out.slice(),input=new Float64Array([0,-0,NaN,3,-4]);
+  update(expected,input);kernel.run(out,input);assert.deepEqual(out,expected);
+  assert.deepEqual([...out],[5,5,2]);assert.equal(kernel.diagnostics.wasmCalls,1);
+});
+
 test('straight-line scalar branches and helpers execute without fabricated source loops', () => {
   function f(x, y) { if (x < 0) return x * y; return add(x, y); }
   const artifact = compile(f, ['f64', 'f64'], {helperSources:new Map([['add','function add(x,y){return x+y;}']])});
