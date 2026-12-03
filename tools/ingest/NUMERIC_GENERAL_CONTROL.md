@@ -81,6 +81,44 @@ alias default. Mixed-type writable overlaps retain JavaScript. Shared,
 resizable, detached, proxy, and unsupported typed-array inputs remain subject
 to the existing guards; no new coercions or user getters are introduced.
 
+## Boolean local control state
+
+Initialized `let` and `const` Boolean locals now stay inside a closed numeric
+kernel, including helper functions and inline typed-array callbacks. This
+admits iterative algorithms that use a convergence, activity or search flag:
+
+```js
+let changed = true;
+let pass = 0;
+while (changed && pass < limit) {
+  changed = false;
+  for (let i = 1; i < positions.length; i++) {
+    const next = (positions[i - 1] + positions[i]) / 2;
+    const differs = next !== positions[i];
+    if (differs) { positions[i] = next; changed = true; }
+  }
+  pass++;
+}
+```
+
+Boolean bindings keep their lexical scope, initialization and mutability.
+Comparisons, negation, Boolean `&&`/`||`, conditionals and Boolean-returning
+helpers can initialize or update a flag. Short circuits keep source evaluation
+order. Strict equality distinguishes Booleans from Numbers even though the
+private Wasm local representation shares the existing f64 allocator. Both
+operands still execute when their different source types fix the result.
+Boolean local returns use the existing Boolean result contract.
+
+All flags and array effects remain in the same invocation transaction and work
+budget. A bounds or fuel failure publishes nothing before original-source
+fallback. Arithmetic on flags, mixed Boolean/Number local assignments and
+returns, Boolean helper/public parameters, and Boolean captures crossing an
+extracted island's Number ABI remain on the JavaScript path. This adds no
+runtime coercion, scheduler or new ABI. The focused
+`numeric_boolean_locals.test.mjs` suite checks actual Wasm execution and a
+relocated lazy application with matching native and no-Wasm behavior; it is
+implementation evidence, without a measured speedup claim.
+
 ## Native Math inside numeric loops
 
 Closed loops and their helpers can use `Math.sin`, `cos`, `tan`, `asin`, `acos`,
@@ -216,8 +254,8 @@ loop spans in the original source unit's coordinates.
 
 The admitted expressions and helpers remain deliberately bounded. Object
 properties, arbitrary host calls, capturing closures, `var`, labeled control,
-and unsupported expressions retain the original application. Numeric-returning
-entries still require a final numeric return. Integer topology arrays remain
+and unsupported expressions retain the original application. Value-returning
+entries still require a final return with one consistent Number or Boolean type. Integer topology arrays remain
 read-only. This is not arbitrary-JavaScript compilation, zero-copy execution,
 or a measured-speedup claim.
 

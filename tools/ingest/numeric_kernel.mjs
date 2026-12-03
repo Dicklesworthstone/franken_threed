@@ -13,7 +13,7 @@
  */
 import * as acorn from 'acorn';
 import { compileTypedArrayOperation, compileTypedArrayReduction, compileTypedArrayForEach,
-  compileTypedArraySearch, isNumericBooleanSearchCall } from './numeric_typed_array_ops.mjs';
+  compileTypedArraySearch, isNumericBooleanSearchCall, isNumericBooleanExpression } from './numeric_typed_array_ops.mjs';
 import { createArrayReferenceCompiler, createArrayValueIteration, arrayIterationShape, arrayPointer, arrayLength, reboundArrayParameters } from './numeric_array_references.mjs';
 import { compileNumericSwitch, numericSwitchBindings } from './numeric_switch.mjs';
 import { createScalarHelperCompiler } from './numeric_helpers.mjs';
@@ -288,7 +288,7 @@ export function compileNumericKernel(source, {
     },
   } : null;
   const helperCompiler = createScalarHelperCompiler(helperSources, fail, intrinsics, control, checkedIndexing);
-  const resultType = !resultNode ? 'void' : helperCompiler.booleanExpression(resultNode.argument) ? 'boolean' : 'f64';
+  let resultType = !resultNode ? 'void' : null;
   let temporaries = new Map();
   let temporaryCount = 0;
   let statementCount = 0;
@@ -299,6 +299,10 @@ export function compileNumericKernel(source, {
   let generalDepth = 0, maxGeneralDepth = 0, generalFuel = null;
   let controlDepth = 0, callbackReturnDepth = null, callbackPredicate = null, callbackResult = null;
   const mutableLocals = new Set();
+  // Local types are lexical compiler facts, not Number coercions. Boolean
+  // cells use the existing f64 local allocator but cannot enter arithmetic,
+  // array stores or the public Number parameter ABI.
+  const booleanLocals = new Set();
   const scalarWrites = new Set();
   const reads = new Set();
   const writes = new Set();
@@ -308,6 +312,13 @@ export function compileNumericKernel(source, {
   let inLoop = false;
   const arrayReferences = createArrayReferenceCompiler({resolveArray:helperArray,
     allocateLocal:() => temporaryBase + temporaryCount++, condition, expression, control, fail, enabled:checkedIndexing});
+  function booleanExpression(node) {
+    return generalControl && isNumericBooleanExpression(node, (name, callNode) =>
+      helperCompiler.callResultType(callNode, params.has(name) || temporaries.has(name) ||
+        name === indexName || name === fn.id.name,
+      callNode.arguments.map(arg => arrayReferences.type(arg) ?? 'f64')) === 'boolean',
+    0, name => temporaries.has(name) && booleanLocals.has(temporaries.get(name)));
+  }
   const reboundParameters = reboundArrayParameters(fn, parameterTypes), referenceInitializers = [];
   // Counted-prefix loops cache their bound. Rebinding that parameter can change
   // the next source test, so only general control may use mutable parameters.
@@ -483,9 +494,10 @@ export function compileNumericKernel(source, {
     });
   }
   function resultExpression(node) {
-    if (resultType !== 'boolean') return expression(node);
-    if (!helperCompiler.booleanExpression(node)) fail('Boolean kernel returns cannot mix with Number returns', node);
-    return [...condition(node), 0xb8];
+    const type = booleanExpression(node) ? 'boolean' : 'f64';
+    if (resultType === null) resultType = type;
+    if (resultType !== type) fail('Boolean kernel returns cannot mix with Number returns', node);
+    return type === 'boolean' ? [...condition(node), 0xb8] : expression(node);
   }
   function expression(node, depth = 0) {
     if (!node || depth > 128) fail('Expression nesting exceeds the admitted bound', node);
@@ -499,6 +511,7 @@ export function compileNumericKernel(source, {
         const local = temporaries.get(node.name);
         if (local === null) fail(`Binding ${node.name} is used before initialization`, node);
         if (local.reference) fail('Array references cannot escape or be coerced to Numbers', node);
+        if (booleanLocals.has(local)) fail('Boolean bindings cannot be used as Numbers', node);
         return get(local);
       }
       const param = params.get(node.name);
@@ -550,10 +563,20 @@ export function compileNumericKernel(source, {
   function condition(node, depth = 0) {
     if (!node || depth > 128) fail('Predicate nesting exceeds the admitted bound', node);
     if (node.type === 'Literal' && typeof node.value === 'boolean') return [0x41, Number(node.value)];
+    if (node.type === 'Identifier' && temporaries.has(node.name) && booleanLocals.has(temporaries.get(node.name)))
+      return [...get(temporaries.get(node.name)), 0xab];
     if (isNumericBooleanSearchCall(node)) return [...search(node, depth), 0xab];
     if (node.type === 'CallExpression' && node.callee.type === 'Identifier')
       return [...number(0), ...helperCall(node, depth, 'predicate'), 0x99, 0x63];
     if (node.type === 'BinaryExpression' && Object.hasOwn(COMPARE, node.operator)) {
+      if (['===', '!=='].includes(node.operator)) {
+        const left = booleanExpression(node.left), right = booleanExpression(node.right);
+        if (left && right) return [...condition(node.left, depth + 1), ...condition(node.right, depth + 1), node.operator === '===' ? 0x46 : 0x47];
+        // Strict comparisons across source types have a fixed result, but both
+        // operands (including helper writes) must still run in source order.
+        if (left || right) return [...(left ? condition(node.left, depth + 1) : expression(node.left, depth + 1)), 0x1a,
+          ...(right ? condition(node.right, depth + 1) : expression(node.right, depth + 1)), 0x1a, 0x41, Number(node.operator === '!==')];
+      }
       return [...expression(node.left, depth + 1), ...expression(node.right, depth + 1), COMPARE[node.operator]];
     }
     if (node.type === 'UnaryExpression' && node.operator === '!') {
@@ -759,9 +782,11 @@ export function compileNumericKernel(source, {
               bytes.push(...reference.bytes);
               continue;
             }
-            const initializer = expression(variable.init);
+            const boolean = booleanExpression(variable.init);
+            const initializer = boolean ? [...condition(variable.init), 0xb8] : expression(variable.init);
             const local = temporaryBase + temporaryCount++;
             temporaries.set(variable.id.name, local);
+            if (boolean) booleanLocals.add(local);
             if (statement.kind === 'let') mutableLocals.add(local);
             bytes.push(...initializer, ...set(local));
           }
@@ -868,6 +893,7 @@ export function compileNumericKernel(source, {
             bytes.push(...store(target, binary(assignment.operator[0], load(target, true), number(1)), conditional));
           } else {
             const local = mutableScalar(assignment.argument);
+            if (booleanLocals.has(local)) fail('Boolean bindings cannot be incremented or decremented', assignment);
             bytes.push(...get(local), ...number(1), OPS[assignment.operator[0]], ...set(local));
             scalarWrites.add(local);
           }
@@ -888,7 +914,10 @@ export function compileNumericKernel(source, {
             continue;
           }
           const local = mutableScalar(assignment.left);
-          const value = expression(assignment.right);
+          const boolean = booleanLocals.has(local);
+          if (boolean && (assignment.operator !== '=' || !booleanExpression(assignment.right)))
+            fail('Boolean bindings require Boolean simple assignments', assignment);
+          const value = boolean ? [...condition(assignment.right), 0xb8] : expression(assignment.right);
           bytes.push(...(assignment.operator === '=' ? value
             : binary(assignment.operator.slice(0, -1), get(local), value)), ...set(local));
           scalarWrites.add(local);

@@ -138,6 +138,22 @@ export function createArrayReferenceCompiler({resolveArray, allocateLocal, condi
     return value.emit(target);
   }
   return {
+    // Query a helper's storage signature without emitting argument setup or
+    // recording another borrowed reference. Actual compilation still validates
+    // every branch, subarray argument and effect at the original call site.
+    type(node, depth = 0) {
+      if (!node || depth > 128) return null;
+      const array = resolveArray(node);
+      if (array) return array.type;
+      if (node.type === 'CallExpression' && node.callee.type === 'MemberExpression' &&
+          !node.callee.computed && node.callee.property.name === 'subarray')
+        return this.type(node.callee.object, depth + 1);
+      if (node.type === 'ConditionalExpression') {
+        const left = this.type(node.consequent, depth + 1), right = this.type(node.alternate, depth + 1);
+        if (left && left === right) return left;
+      }
+      return null;
+    },
     argument(node) {
       const array = resolveArray(node);
       if (array) return array;

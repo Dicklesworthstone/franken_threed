@@ -51,17 +51,18 @@ export function isNumericBooleanSearchCall(node) {
 
 // This is a result-type proof, not a coercion. In particular JS &&/|| may
 // return a Number, so only Boolean operands establish a Boolean result.
-export function isNumericBooleanExpression(node, booleanHelper = () => false, depth = 0) {
+export function isNumericBooleanExpression(node, booleanHelper = () => false, depth = 0, booleanBinding = () => false) {
   if (!node || depth > 128) return false;
   if (node.type === 'Literal') return typeof node.value === 'boolean';
+  if (node.type === 'Identifier') return booleanBinding(node.name);
   if (node.type === 'UnaryExpression') return node.operator === '!';
   if (node.type === 'BinaryExpression') return ['===', '!==', '<', '>', '<=', '>='].includes(node.operator);
   if (node.type === 'LogicalExpression' && ['&&', '||'].includes(node.operator))
-    return isNumericBooleanExpression(node.left, booleanHelper, depth + 1) && isNumericBooleanExpression(node.right, booleanHelper, depth + 1);
+    return isNumericBooleanExpression(node.left, booleanHelper, depth + 1, booleanBinding) && isNumericBooleanExpression(node.right, booleanHelper, depth + 1, booleanBinding);
   if (node.type === 'ConditionalExpression')
-    return isNumericBooleanExpression(node.consequent, booleanHelper, depth + 1) && isNumericBooleanExpression(node.alternate, booleanHelper, depth + 1);
+    return isNumericBooleanExpression(node.consequent, booleanHelper, depth + 1, booleanBinding) && isNumericBooleanExpression(node.alternate, booleanHelper, depth + 1, booleanBinding);
   return isNumericBooleanSearchCall(node) ||
-    (node.type === 'CallExpression' && node.callee.type === 'Identifier' && booleanHelper(node.callee.name));
+    (node.type === 'CallExpression' && node.callee.type === 'Identifier' && booleanHelper(node.callee.name, node));
 }
 
 function inlineCallback(node, parameters) {

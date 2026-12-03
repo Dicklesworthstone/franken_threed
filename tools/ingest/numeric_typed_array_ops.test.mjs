@@ -788,6 +788,18 @@ for(const method of searches)test(`${method}: live method guards preserve litera
   assert.equal(kernel.diagnostics.wasmCalls,1);
 });
 
+test('search Boolean results keep their type in local bindings and strict Number comparisons',()=>{
+  for(const source of ['function run(a){const found=a.some(value=>value);return found;}',
+    'function run(a){return a.some(value=>value)===1;}',
+    'function run(a){const found=a.every(value=>value);return found!==0;}']) {
+    const {kernel}=compile(source,['f64[]']),reference=Function(`return (${source});`)();
+    for(const values of [[],[0,-0],[1,-1],[NaN,2]]) {
+      const a=new Float64Array(values);assert.equal(kernel.run(a),reference(a));
+    }
+    assert.equal(kernel.diagnostics.wasmCalls,4);assert.equal(kernel.diagnostics.fallbackCalls,0);
+  }
+});
+
 test('search admission keeps Boolean arithmetic, mixed result types and general callback values in JavaScript',()=>{
   for(const expression of ['a.some(callback)','a.find(async value=>value)',
     'a.every(function named(value){return value;})','a.findIndex((value=1)=>value)',
@@ -795,11 +807,10 @@ test('search admission keeps Boolean arithmetic, mixed result types and general 
     'a.find(function(value){return arguments[0];})','a.some(value=>a)',
     'a.some((value,index,view)=>{view=b;return value;})',
     'a.some?.(value=>value)','a["some"](value=>value)',
-    'a.some(value=>value)+1','a.some(value=>value)===1','a.some(value=>value)||2']) {
+    'a.some(value=>value)+1','a.some(value=>value)||2']) {
     assert.throws(()=>compile(`function run(a,b){return ${expression};}`,['f64[]','f64[]']));
   }
-  for(const source of ['function run(a){const found=a.some(value=>value);return found;}',
-    'function run(a){if(a.length)return 1;return a.some(value=>value);}',
+  for(const source of ['function run(a){if(a.length)return 1;return a.some(value=>value);}',
     'function run(a){if(a.length)return a.some(value=>value);return 1;}']) {
     assert.throws(()=>compile(source,['f64[]']));
   }
