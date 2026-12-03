@@ -90,6 +90,8 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
       input = privateDescriptor(t); input.source = t.source; input.mipmaps = t.mipmaps;
     }
     const accepted = current.get(t);
+    if (t.isExternalTexture && accepted?.alive && accepted.version !== t.version)
+      fail('INITIALIZED', 'ExternalTexture must be disposed before requesting reinitialization');
     // The source checks Texture.version before image readiness. Loading an
     // image or toggling dataReady without needsUpdate cannot replace either a
     // default or an explicitly acknowledged no-data allocation.
@@ -570,7 +572,7 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
     if (isTarget(binding)) return targets().captureBinding(binding);
     if (isFramebuffer(binding)) return framebuffers().captureBinding(binding);
     if (isDetachedDepth(binding)) return depths().captureBinding(binding);
-    if (binding.isSampler && !binding.isSampledTexture && copyDestinations.has(binding.texture)) {
+    if (binding.isSampler && !binding.isSampledTexture && (copyDestinations.has(binding.texture) || binding.texture?.isExternalTexture)) {
       const lease = captureBinding({texture: binding.texture, isSampledTexture: true});
       try {
         const texture = binding.texture, identity = binding.samplerIdentity, lifetime = watches.get(texture);
@@ -654,6 +656,7 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
   }
   function captureCopyDestination(texture, level = 0) {
     const shape = describe({texture, isSampledTexture: true}, {copyDestination: true});
+    if (shape.externalTexture) fail('COPY', 'Borrowed external texture residency currently supports sampling only');
     if (!Number.isSafeInteger(level) || level < 0 || level >= shape.levels ||
         !['2d', '2d-array', '3d', 'cube'].includes(shape.viewDimension) || shape.cube && shape.blockUploads || shape.nativeMedia)
       fail('COPY', 'Ordinary sampled copy destinations require an existing 2D, array, volume or uncompressed cube mip level');
@@ -904,6 +907,7 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
         fail('BINDING', 'Texture copies require an owned sampled-texture lease');
       validate(snapshot);
       const shape = sourcePool().inspect(snapshot.record.texture);
+      if (shape.externalTexture) fail('COPY', 'Borrowed external texture residency currently supports sampling only');
       return Object.freeze({width: shape.width, height: shape.height, depth: shape.layers,
         mipLevelCount: shape.levels, format: shape.format,
         ...(shape.compressed ? {blockWidth: shape.blockWidth, blockHeight: shape.blockHeight} : {}),

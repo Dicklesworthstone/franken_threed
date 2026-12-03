@@ -243,8 +243,49 @@ function textureInspector(T,{
     const height=integer(video?videoHeight||1:data?image.height:image.naturalHeight??image.height,1,limit,'image height');
     if(width*height>maxPixels)fail('LIMIT','Source exceeds pixel budget');return {width,height};
   }
-  function describe(t,{initialize=false}={}){
+  function describeExternal(t,texture){
+    if(!nativeMedia||typeof T.ExternalTexture!=='function'||!(t instanceof T.ExternalTexture)||
+        t.isDepthTexture||t.isCubeTexture||t.isArrayTexture||t.is3DTexture||t.isDataTexture||
+        t.isDataArrayTexture||t.isData3DTexture||t.isVideoTexture||t.isRenderTargetTexture)
+      fail('SOURCE','External textures require the native source 2D color profile');
+    if(!texture||typeof texture.createView!=='function'||
+        typeof globalThis.GPUTexture==='function'&&!(texture instanceof globalThis.GPUTexture)||
+        texture.dimension!=='2d'||texture.depthOrArrayLayers!==1||texture.sampleCount!==1||
+        !Number.isSafeInteger(texture.usage)||(texture.usage&4)===0)
+      fail('SOURCE','ExternalTexture requires a single-sample 2D GPUTexture with TEXTURE_BINDING usage');
+    const width=integer(texture.width,1,maxDimension,'external width');
+    const height=integer(texture.height,1,maxDimension,'external height');
+    const levels=integer(texture.mipLevelCount,1,1+Math.floor(Math.log2(Math.max(width,height))),'external mip levels');
+    if(width*height>maxPixels)fail('LIMIT','External texture exceeds the pixel capacity');
+    const format=texture.format;
+    if(!/^(?:r|rg|rgba)(?:8unorm|16float|32float)$|^(?:rgba|bgra)8unorm-srgb$|^bgra8unorm$/.test(format))
+      fail('FORMAT','External color sampling requires normalized byte or floating-point GPU storage');
+    if(![T.UnsignedByteType,T.HalfFloatType,T.FloatType].includes(t.type)||
+        ![T.RedFormat,T.RGFormat,T.RGBAFormat].includes(t.format)||t.compareFunction!=null)
+      fail('FORMAT','External color metadata requires a floating-point source sampler');
+    integer(t.version,0,Number.MAX_SAFE_INTEGER,'external texture version');
+    srgbTransfer(t.colorSpace);
+    const filter=filters.get(t.minFilter),mag=filters.get(t.magFilter);
+    if(!filter||!mag||mag[2]||!wraps.has(t.wrapS)||!wraps.has(t.wrapT))
+      fail('SAMPLER','Unsupported external texture sampling');
+    const anisotropy=integer(t.anisotropy,1,16,'anisotropy');
+    const filterable=!format.endsWith('32float')||float32Filterable;
+    if(!filterable&&(mag[0]==='linear'||filter[0]==='linear'||filter[1]==='linear'))
+      fail('SAMPLER','Linear external float32 sampling requires float32-filterable');
+    const sampler={addressModeU:wraps.get(t.wrapS),addressModeV:wraps.get(t.wrapT),
+      magFilter:mag[0],minFilter:filter[0],mipmapFilter:filter[1],lodMinClamp:0,lodMaxClamp:32,
+      maxAnisotropy:mag[0]==='linear'&&t.minFilter===T.LinearMipmapLinearFilter?anisotropy:1};
+    // The caller owns these pixels and their GPU queue history. Texture image,
+    // flipY, premultiplication and generateMipmaps do not upload or alter them.
+    return {source:texture,externalTexture:texture,nativeAllocation:'external',native2D:true,
+      width,height,levels,layers:1,viewDimension:'2d',cube:false,volume:false,array:false,layered:false,
+      format,viewFormat:format,sampleType:filterable?'float':'unfilterable-float',sampler,
+      key:JSON.stringify(['external',width,height,levels,format,sampler]),bytes:0,
+      data:false,images:[],uploads:[],manual:true,renderable:false};
+  }
+  function describe(t,{initialize=false,externalTexture}={}){
     if(typeof initialize!=='boolean')fail('OPTIONS','initialize must be boolean');
+    if(t?.isExternalTexture)return describeExternal(t,externalTexture===undefined?t.sourceTexture:externalTexture);
     const nativeTarget=nativeMedia&&nativeTargetDescriptors?.has(t)===true;
     if(nativeTarget&&(t.isCompressedTexture||t.isCubeTexture&&t.image?.[0]?.isCompressedTexture))
       fail('SOURCE','Detached target allocations require uncompressed color textures');
@@ -503,6 +544,12 @@ export function createGpuThreeTextures(device,{
   const stats={allocations:0,uploads:0,writeCalls:0,externalCopies:0,mipPasses:0};
   function inspect(t,options){
     const r=records.get(t),accepted=r?.description;
+    if(accepted?.externalTexture){
+      // r186 returns early at the accepted Texture.version. Reinitializing an
+      // external texture otherwise throws until its source disposal resets it.
+      if(r.version!==t.version)fail('INITIALIZED','ExternalTexture must be disposed before requesting reinitialization');
+      return describe(t,{...options,externalTexture:accepted.externalTexture});
+    }
     // WebGL checks Texture.version before reading upload/sampler parameters.
     // Video's fallback hook can request a version from the current image, so
     // only a built-in rVFC no-op may reuse accepted video metadata unchanged.
@@ -523,7 +570,7 @@ export function createGpuThreeTextures(device,{
     return d;
   }
   function remember(r,d){
-    if(!webglVersioning||r.description===d)return;
+    if(!webglVersioning&&!d.externalTexture||r.description===d)return;
     // Warm inspection needs metadata only. Do not keep replaced image/mipmap
     // payloads alive; Source and GPU residency already have their existing owner.
     const {images,uploads,layerUpdates,...description}=d;
@@ -536,10 +583,10 @@ export function createGpuThreeTextures(device,{
         const owners=registry.get(device),count=owners.get(key)-1;if(count)owners.set(key,count);else owners.delete(key);
       }
     }
-    if(--r.resource.refs===0){const a=r.resource;a.texture.destroy();textureBytes-=a.bytes;sources.get(a.source)?.delete(a.key);
+    if(--r.resource.refs===0){const a=r.resource;if(!a.external)a.texture.destroy();textureBytes-=a.bytes;sources.get(a.source)?.delete(a.key);
       if(sources.get(a.source)?.size===0)sources.delete(a.source);}}
   function release(){releaseDeviceLoss?.();releaseDeviceLoss=null;for(const t of [...records.keys()])drop(t);
-    for(const variants of sources.values())for(const r of variants.values())r.texture.destroy();
+    for(const variants of sources.values())for(const r of variants.values())if(!r.external)r.texture.destroy();
     sources.clear();textureBytes=0;pipelines.clear();samplers.clear();mipSampler=null;}
   function stop(error){if(!terminal){terminal=error;release();rejectStop(error);}return terminal;}
   // Scope only owned GPU work. Source getters, range clearing and onUpdate
@@ -636,6 +683,7 @@ export function createGpuThreeTextures(device,{
     native(()=>device.queue.submit([encoder.finish()]));
   }
   function upload(t,r,d){
+    if(d.externalTexture){r.version=t.version;r.resource.sourceVersion=t.source.version;return;}
     if((!d.video||d.nativeMedia)&&t.version===0){r.version=0;return;}
     if(d.video&&!d.nativeMedia){
       if(!d.videoReady)return;
@@ -747,6 +795,8 @@ export function createGpuThreeTextures(device,{
         if(list.length!==1)fail('OPTIONS','A GPU seed requires exactly one sampled destination');
         seed=check(copyFrom);
         const d=list[0].d,s=seed.d;
+        if(d.externalTexture||s.externalTexture)
+          fail('COPY','Borrowed external texture residency currently supports sampling only');
         if(!['2d','2d-array','3d','cube'].includes(d.viewDimension)||d.viewDimension!==s.viewDimension||
           d.levels!==s.levels||d.layers!==s.layers||d.width!==s.width||d.height!==s.height||d.format!==s.format)
           fail('COPY','Sampled GPU seeds require matching complete mip and layer storage');
@@ -758,12 +808,12 @@ export function createGpuThreeTextures(device,{
         if(!r){
           let resource=sources.get(d.source)?.get(d.key);
           if(!resource){
-            const texture=native(()=>device.createTexture({label,size:[d.width,d.height,d.layers],format:d.format,
+            const texture=d.externalTexture??native(()=>device.createTexture({label,size:[d.width,d.height,d.layers],format:d.format,
               ...(d.layered?{dimension:d.volume?'3d':'2d'}:{}),
               // COPY_SRC lets captured sampled inputs feed native texture copies.
               // The allocation, upload versions and disposal owner stay shared.
               viewFormats:d.format===d.viewFormat?[]:[d.viewFormat],mipLevelCount:d.levels,usage:d.integral||d.blockUploads||d.renderable===false?1|2|4:1|2|4|16}));
-            resource={texture,source:d.source,key:d.key,bytes:d.bytes,sourceVersion:-1,refs:0};
+            resource={texture,source:d.source,key:d.key,bytes:d.bytes,external:!!d.externalTexture,sourceVersion:-1,refs:0};
             // Own immediately so a subsequent native view/sampler failure retires it.
             let keys=sources.get(d.source);if(!keys)sources.set(d.source,keys=new Map());keys.set(d.key,resource);textureBytes+=d.bytes;
             try{
@@ -774,8 +824,8 @@ export function createGpuThreeTextures(device,{
               if(d.cube&&d.integral)resource.cubeArrayView=native(()=>texture.createView({format:d.viewFormat,dimension:'2d-array',baseArrayLayer:0,arrayLayerCount:6}));
               resource.sampler=samplerFor(d.sampler);
             }
-            catch(e){texture.destroy();keys.delete(d.key);textureBytes=Math.max(0,textureBytes-d.bytes);throw e;}
-            stats.allocations++;
+            catch(e){if(!d.externalTexture)texture.destroy();keys.delete(d.key);textureBytes=Math.max(0,textureBytes-d.bytes);throw e;}
+            if(!d.externalTexture)stats.allocations++;
             created=true;
           }
           resource.refs++;drop(t);
@@ -824,6 +874,7 @@ export function createGpuThreeTextures(device,{
       if(typeof run!=='function')fail('OPTIONS','Expected a synchronous native texture write');
       const {r,d}=check(t);if(!['2d','2d-array','3d','cube'].includes(d.viewDimension))
         fail('COPY','Sampled writes require 2D, array, volume or cube storage');
+      if(d.externalTexture)fail('COPY','Borrowed external texture residency currently supports sampling only');
       if(d.volume&&generateMipmaps)
         fail('COPY','Ordinary volume copies do not generate mipmaps in the pinned native backend');
       if(generateMipmaps&&d.levels>1&&(d.integral||d.sampleType==='unfilterable-float'||d.renderable===false))

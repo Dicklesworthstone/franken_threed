@@ -2108,3 +2108,43 @@ Ordinary Basic/Toon/Lambert/Phong/Standard/Physical wireframe materials enter th
 path automatically. Normal and Matcap source-library conversions also work in
 native programs, preserving mixed scenes that share the native shadow owner.
 Other existing material routes keep their prior selection.
+
+## Native external GPU textures
+
+`ExternalTexture` can import a caller-owned `GPUTexture` from the renderer's
+device for ordinary material maps, authored TSL texture graphs and compute
+inputs. `initTexture()` and queued draws/dispatches share that exact native
+image and its authored mip chain. The renderer creates views and samplers;
+it neither allocates replacement pixel storage nor uploads, flips, filters
+mipmaps or destroys the imported texture. Its pixel allocation stays owned by
+the caller and is excluded from the renderer's owned-texture byte count.
+
+This slice admits single-sample, single-layer 2D color with `TEXTURE_BINDING`
+usage: normalized byte R/RG/RGBA/BGRA and 16/32-bit floating-point R/RG/RGBA
+storage, including the native RGBA/BGRA sRGB formats. Float32 linear sampling
+requires `float32-filterable`; native mip levels remain available to explicit
+TSL level selection. Other dimensions, integer/depth imports and renderer
+texture-copy operations remain outside this sampling slice.
+
+Pinned r186 initializes an external texture at version zero. Reassigning
+`sourceTexture` without disposal keeps the previously imported handle, and
+requesting `needsUpdate` on an initialized import fails. Call
+`texture.dispose()` before importing its replacement. Disposal invalidates
+queued source uses and releases the renderer's references without destroying
+either native image. Independent aliases and per-binding sampler histories
+retain their source lifetimes. GPU producers can update the imported image
+through the same device queue without requesting a Three.js upload.
+
+`three_external_textures.test.mjs` compares the pinned source lifecycle and
+checks shared graphics/compute bindings, source WGSL, queued handles, sampler
+history, rollback, disposal and device loss. These recording-device checks do
+not establish browser pixels or hardware performance.
+
+The direct-module browser comparison in
+`tests/e2e/webgpu_renderer/external_textures.mjs` also passes against pinned r186
+on Chromium 158.0.8127.0 with SwiftShader WebGPU: six checkpoints, 49,152 RGBA
+bytes and 96 computed words match exactly, with zero browser/GPU errors.
+Checkpoints cover base and nonzero mips, unchanged import identity, native
+producer writes and disposal/reimport. Raw WebGPU copies after renderer
+disposal confirm both caller-owned images remain alive. This is software-GPU
+correctness evidence; hardware performance remains unmeasured.

@@ -980,6 +980,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     const storage = texture?.isStorageTexture === true;
     const framebuffer = texture?.isFramebufferTexture === true;
     const media = texture?.isVideoTexture === true;
+    const external = texture?.isExternalTexture === true;
     const target = texture?.isRenderTargetTexture === true || texture?.isDepthTexture === true && texture.renderTarget != null;
     const targetLayout = target && texture instanceof three.Texture
       ? renderer._getSampledTextureInputs?.().layoutOf({texture, isSampledTexture: true, isSampler: true, store: false}) : null;
@@ -999,8 +1000,8 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
         array && !storage && !target && !(compressedArray
           ? typeof three.CompressedArrayTexture === 'function' && texture instanceof three.CompressedArrayTexture
           : texture instanceof three.DataArrayTexture) ||
-        texture.isVideoFrameTexture && !media ||
-        texture.isExternalTexture)
+        texture.isVideoFrameTexture && !media || external &&
+        (typeof three.ExternalTexture !== 'function' || !(texture instanceof three.ExternalTexture)))
       fail('TEXTURE', 'Native graphics nodes sample ordinary or compressed 2D/array/cube textures, data volumes, 2D/array/3D storage and target-owned color/depth textures');
     // Compute owns these images. Admission must use the same residency owner,
     // never the CPU texture pool or an independently inferred storage layout.
@@ -1062,14 +1063,16 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       fail('TEXTURE', 'Native graphics texture formats must have floating-point samples');
     if (depth && texture.compareFunction !== null && typeof renderer.hasCompatibility !== 'function')
       fail('SOURCE', 'Native depth comparison requires source renderer compatibility metadata');
-    const compressedLayout = compressed
+    const sourceLayout = compressed || external
       ? renderer._getSampledTextureInputs?.().layoutOf({texture, isSampledTexture: true, isSampler: true, store: false}) : null;
-    if (compressed && !compressedLayout?.texture)
+    if ((compressed || external) && !sourceLayout?.texture)
       fail('TEXTURE', 'Missing shared GPU texture sampling layout');
     // Compressed block formats (including BC6H HDR) have filterable float
     // samples independently of the source's upload type. The shared owner
     // validates source classes, mip blocks, color space and device features.
-    const sampleType = compressed ? compressedLayout.texture.sampleType : integerType ?? (depth ? 'depth' : normalized16 || texture.type === three.FloatType && !renderer.hasFeature('float32-filterable')
+    // ExternalTexture imports keep their actual native format. Source upload
+    // metadata never allocates, converts or substitutes the caller's image.
+    const sampleType = compressed || external ? sourceLayout.texture.sampleType : integerType ?? (depth ? 'depth' : normalized16 || texture.type === three.FloatType && !renderer.hasFeature('float32-filterable')
       ? 'unfilterable-float' : 'float');
     if (sampleType === 'unfilterable-float' && !normalized16 &&
         (texture.magFilter !== three.NearestFilter ||
@@ -1080,7 +1083,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     const {primarySamples} = renderer.backend.utils.getTextureSampleData(texture), multisampled = primarySamples > 1;
     if (primarySamples !== 1 && !(primarySamples === 4 && depth && viewDimension === '2d'))
       fail('TEXTURE', 'Native graphics require resolved color or one/four-sample 2D depth views');
-    const layout = targetLayout ?? compressedLayout ?? renderer._getSampledTextureInputs?.().layoutOf({texture, isSampledTexture: true, isSampler: true, store: false});
+    const layout = targetLayout ?? sourceLayout ?? renderer._getSampledTextureInputs?.().layoutOf({texture, isSampledTexture: true, isSampler: true, store: false});
     if ((media || storage || dataVolume || integerData || integerType && target || framebuffer || target && ['cube', '2d-array', '3d'].includes(viewDimension)) && !layout?.texture)
       fail('TEXTURE', 'Missing shared GPU texture sampling layout');
     if (layout && (layout.texture?.sampleType !== sampleType || layout.texture.viewDimension !== viewDimension ||
