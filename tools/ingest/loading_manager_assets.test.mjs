@@ -13,11 +13,81 @@ import { findThreeLoaderRequests } from "./three_loader_assets.mjs";
 
 const upstream = new URL("../../upstream/three.js/", import.meta.url);
 const core = new URL("build/three.core.js", upstream).href;
+const webgpu = new URL("build/three.webgpu.js", upstream).href;
 const discover = (source, options = {}) => findThreeLoaderRequests(parse(source, { ecmaVersion: "latest", sourceType: "module" }), {
   resolveModule: specifier => specifier === "three" ? core : specifier,
   ...options,
 }).map(request => request.url);
 const data = source => "data:text/javascript;base64," + Buffer.from(source).toString("base64");
+
+test("only the exact pinned Loader fallback avoids a transitive default-manager escape", () => {
+  const moduleUrl = new URL('src/loaders/Loader.js', upstream).href;
+  const source = fs.readFileSync(new URL(moduleUrl), 'utf8');
+  for (const [url, code, expected] of [[moduleUrl, source, false],
+    [moduleUrl, source + '\n// customized\n', true], ['file:///foreign/Loader.js', source, true]]) {
+    let exposed = false;
+    assert.deepEqual(discover(code, {moduleUrl: url, source: code,
+      resolveModule: specifier => new URL(specifier, moduleUrl).href,
+      onDefaultManagerExposure: () => { exposed = true; }}), []);
+    assert.equal(exposed, expected, url);
+  }
+  // Reading the inherited manager from an application loader still exposes it.
+  assert.deepEqual(discover(`import NodeObjectLoader from ${JSON.stringify(new URL('src/loaders/nodes/NodeObjectLoader.js', upstream).href)};
+    const loader=new NodeObjectLoader();loader.manager.setURLModifier(resolve);loader.load('host.json');`), []);
+});
+
+test("serialized animation, material and node loaders retain their source imports, parser dictionaries and local managers", () => {
+  assert.deepEqual(discover(`import {AnimationLoader,MaterialLoader,LoadingManager} from 'three';
+    import {NodeLoader,NodeMaterialLoader,NodeObjectLoader} from ${JSON.stringify(webgpu)};
+    const manager=new LoadingManager(), nodes={}, materials={}, textures={};
+    const clips=new AnimationLoader(manager).setPath('clips/'); clips.loadAsync('walk.json'); clips.parse([]);
+    const material=new MaterialLoader(manager).setTextures(textures); material.load('surface.json');
+    const node=new NodeLoader(manager).setNodes(nodes).setTextures(textures); node.load('graph.json'); node.parseNodes([]);
+    new NodeMaterialLoader(manager).setNodeMaterials(materials).setNodes(nodes).setTextures(textures).loadAsync('node-material.json');
+    const scenes=new NodeObjectLoader(manager).setNodes(nodes).setNodeMaterials(materials);
+    scenes.setPath('models/'); scenes.loadAsync('scene.json'); scenes.parseAsync(runtimeScene);`), [
+    'clips/walk.json', 'surface.json', 'graph.json', 'node-material.json', 'models/scene.json',
+  ]);
+  for (const name of ['AnimationLoader', 'MaterialLoader', 'NodeLoader', 'NodeMaterialLoader', 'NodeObjectLoader']) {
+    const nativeNode = name.startsWith('Node');
+    const module = new URL(`src/loaders/${nativeNode ? 'nodes/' : ''}${name}.js`, upstream).href;
+    const declaration = nativeNode ? 'Source' : `{${name} as Source}`;
+    assert.deepEqual(discover(`import ${declaration} from ${JSON.stringify(module)};
+      const Alias=Source;new Alias().setPath('source/').load('saved.json');`), ['source/saved.json'], name);
+    assert.deepEqual(discover(`import ${declaration} from ${JSON.stringify(module.replace(upstream.href, 'file:///foreign/'))};
+      new Source().load('foreign.json');`), [], name);
+  }
+  assert.deepEqual(discover(`import * as Saved from ${JSON.stringify(webgpu)};
+    new Saved.AnimationLoader().load('clips.json');new Saved.NodeObjectLoader().load('scene.json');`), ['clips.json', 'scene.json']);
+  assert.deepEqual(discover(`import(${JSON.stringify(webgpu)}).then(({NodeLoader:Loader})=>new Loader().load('lazy.json'));`), ['lazy.json']);
+});
+
+test("serialized loader escapes and changed managers preserve the original host route", () => {
+  for (const name of ['AnimationLoader', 'MaterialLoader', 'NodeLoader', 'NodeMaterialLoader', 'NodeObjectLoader']) {
+    for (const setup of ['customize(loader);', "loader.setPath(runtimePath);", 'loader.load=customLoad;']) {
+      assert.deepEqual(discover(`import {${name}} from ${JSON.stringify(webgpu)};
+        const loader=new ${name}();${setup}loader.load('unproved.json');`), [], `${name}: ${setup}`);
+    }
+    assert.deepEqual(discover(`import {${name},LoadingManager} from ${JSON.stringify(webgpu)};
+      const manager=new LoadingManager();manager.setURLModifier(resolve);
+      new ${name}(manager).load('logical.json');`), [], name);
+  }
+  // Passing the complete namespace into a mutable parser dictionary retains
+  // the existing conservative manager-exposure rule.
+  assert.deepEqual(discover(`import * as THREE from ${JSON.stringify(webgpu)};
+    new THREE.NodeMaterialLoader().setTextures(THREE).load('unproved.json');`), []);
+});
+
+test("NodeObjectLoader inherits the sticky image base and pending resource-path changes", () => {
+  const requests = findThreeLoaderRequests(parse(`import {NodeObjectLoader} from ${JSON.stringify(webgpu)};
+    const loader=new NodeObjectLoader().setNodes({}).setNodeMaterials({});
+    loader.load('first/scene.json');loader.loadAsync('second/scene.json');loader.setResourcePath('shared/');
+    const unknown=new NodeObjectLoader();unknown.load('known.json');unknown.setResourcePath(runtimePath);`,
+    {ecmaVersion: 'latest', sourceType: 'module'}), {resolveModule: value => value});
+  assert.deepEqual(requests.slice(0, 2).map(({imagePaths}) => imagePaths),
+    [['first/', 'second/', 'shared/'], ['first/', 'second/', 'shared/']]);
+  assert.equal(requests[2].imagePaths, null);
+});
 
 test("local pinned managers retain finite core-loader assets and observation callbacks", () => {
   const sourceManager = new URL("src/loaders/LoadingManager.js", upstream).href;
@@ -222,6 +292,27 @@ async function execute(url, { root = null, imports = {} } = {}) {
     });
   } finally { clearTimeout(timer); await worker.terminate(); }
 }
+
+// Release each full node-material module graph before constructing the next
+// deployment mode. The compiler API and emitted files are otherwise identical.
+async function buildIsolated(entry, outDir, options = {}) {
+  const worker = new Worker(new URL(data(`
+    import {parentPort,workerData} from 'node:worker_threads';
+    import {buildApplication} from ${JSON.stringify(new URL('./build_application.mjs', import.meta.url).href)};
+    const {outDir,entryFiles,htmlFile}=await buildApplication(workerData.entry,workerData.outDir,workerData.options);
+    parentPort.postMessage({outDir,entryFiles,htmlFile});
+  `)), {workerData: {entry, outDir, options}});
+  let timer, result;
+  try {
+    return await new Promise((resolve, reject) => {
+      timer = setTimeout(() => reject(new Error('Serialized loader build timed out')), 180000);
+      worker.once('message', value => { result = value; });
+      worker.once('error', reject);
+      worker.once('exit', code => code === 0 && result ? resolve(result) : reject(new Error(`Build worker exited ${code}`)));
+    });
+  } finally { clearTimeout(timer); await worker.terminate(); }
+}
+
 async function packedModule(html) {
   const imports = {}, blobs = new Map();
   let entry = null;
@@ -431,4 +522,111 @@ test("pinned re-exports and compiler renderer facades preserve managed core-load
   const built = await buildApplication(f.entry, path.join(f.root, "build"), { routeWebGLRenderer: true });
   assert.equal(built.rendererRoute.routed, true);
   assert.equal(fs.readFileSync(path.join(built.outDir, 'asset.txt'), 'utf8'), "managed resource beside a routed renderer");
+});
+
+test("serialized animations, materials and node scenes execute after relocation and offline packing", async () => {
+  const THREE = await import(webgpu);
+  const pixel = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==", "base64");
+  const texture = new THREE.DataTexture(new Uint8Array([255, 0, 0, 255]), 1, 1);
+  texture.uuid = 'paint'; texture.source.uuid = 'paint-image';
+  const color = new THREE.ConstNode(new THREE.Color(.25, .5, .75), 'color');
+  const node = color.toJSON();
+  const graphMaterial = new THREE.MeshBasicNodeMaterial({name: 'authored graph'});
+  graphMaterial.colorNode = color;
+  const material = new THREE.MeshBasicMaterial({name: 'saved material', map: texture});
+  const sceneMaterial = new THREE.MeshBasicNodeMaterial({name: 'saved node scene', map: texture});
+  const scene = new THREE.Scene(), mesh = new THREE.Mesh(new THREE.PlaneGeometry(2, 3), sceneMaterial);
+  mesh.name = 'saved plane'; mesh.position.set(2, 3, 4); scene.add(mesh);
+  scene.updateMatrixWorld(true);
+  const savedScene = scene.toJSON();
+  savedScene.images[0].url = 'paint%20%23.png?version=2#surface';
+  const clip = new THREE.AnimationClip('move', 2, [new THREE.NumberKeyframeTrack('.position[x]', [0, 1, 2], [2, 5, 7])]);
+  const assets = {
+    'clips/move #.json': JSON.stringify([THREE.AnimationClip.toJSON(clip)]),
+    'clips/bad.json': '{source parse error',
+    'materials/surface.json': JSON.stringify(material.toJSON()),
+    'materials/node.json': JSON.stringify(graphMaterial.toJSON()),
+    'nodes/color.json': JSON.stringify({...node, type: 'StoredColorNode'}),
+    'nodes/builtin.json': JSON.stringify(node),
+    'models/nested/scene.json': JSON.stringify(savedScene),
+    'textures/paint #.png': pixel,
+  };
+  const f = fixture({'index.html': '<script type="module" src="app.mjs"></script>', ...assets,
+    'app.mjs': `import {AnimationLoader} from ${JSON.stringify(new URL('src/loaders/AnimationLoader.js', upstream).href)};
+      import {MaterialLoader} from ${JSON.stringify(new URL('src/loaders/MaterialLoader.js', upstream).href)};
+      import {LoadingManager} from ${JSON.stringify(new URL('src/loaders/LoadingManager.js', upstream).href)};
+      import {TextureLoader} from ${JSON.stringify(new URL('src/loaders/TextureLoader.js', upstream).href)};
+      import NodeLoader from ${JSON.stringify(new URL('src/loaders/nodes/NodeLoader.js', upstream).href)};
+      import NodeMaterialLoader from ${JSON.stringify(new URL('src/loaders/nodes/NodeMaterialLoader.js', upstream).href)};
+      import NodeObjectLoader from ${JSON.stringify(new URL('src/loaders/nodes/NodeObjectLoader.js', upstream).href)};
+      import MeshBasicNodeMaterial from ${JSON.stringify(new URL('src/materials/nodes/MeshBasicNodeMaterial.js', upstream).href)};
+      import ConstNode from ${JSON.stringify(new URL('src/nodes/core/ConstNode.js', upstream).href)};
+    // r186 NodeLoader assigns uuid, while built-in Node has only a getter.
+    // This application-authored registration admits that source assignment;
+    // the ordinary built-in failure is checked independently below.
+    class StoredColorNode extends ConstNode {
+      get uuid(){return super.uuid;}set uuid(value){this._uuid=value;}
+    }
+    export async function run(){
+      const events=[],order=[],manager=new LoadingManager(undefined,
+        url=>events.push(['loaded',url]),url=>events.push(['error',url]));
+      const clips=new AnimationLoader(manager).setPath('clips/');
+      const animation=await new Promise((resolve,reject)=>{
+        clips.load('move%20%23.json?revision=1#clip',value=>{order.push('loaded');resolve(value);},undefined,reject);
+        order.push('returned');
+      });
+      const texture=await new TextureLoader(manager).setPath('textures/').loadAsync('paint%20%23.png?version=2#surface');
+      const materials=new MaterialLoader(manager).setPath('materials/').setTextures({paint:texture});
+      const material=await materials.loadAsync('surface.json');
+      const nodes=new NodeLoader(manager).setPath('nodes/').setNodes({StoredColorNode,ConstNode});
+      const color=await nodes.loadAsync('color.json');
+      const nodeMaterials=new NodeMaterialLoader(manager).setNodeMaterials({MeshBasicNodeMaterial})
+        .setTextures({paint:texture}).setNodes({[color.uuid]:color}).setPath('materials/');
+      const nodeMaterial=await nodeMaterials.loadAsync('node.json');
+      const scenes=new NodeObjectLoader(manager).setNodes({}).setNodeMaterials({MeshBasicNodeMaterial})
+        .setPath('models/').setResourcePath('textures/');
+      const first=await scenes.loadAsync('nested/scene.json'),second=await scenes.loadAsync('nested/scene.json');
+      const mesh=first.children[0],other=second.children[0];
+      let malformed,builtin;
+      try{await clips.loadAsync('bad.json');}catch(error){malformed=error.name;}
+      try{await nodes.loadAsync('builtin.json');}catch(error){builtin={name:error.name,uuid:error.message.includes('uuid')};}
+      return {order,events,malformed,builtin,
+        animation:animation.map(clip=>({name:clip.name,duration:clip.duration,
+          tracks:clip.tracks.map(track=>({name:track.name,times:[...track.times],values:[...track.values]}))})),
+        material:{name:material.name,sameTexture:material.map===texture,pixel:texture.image.bytes},
+        nodeMaterial:{name:nodeMaterial.name,sameNode:nodeMaterial.colorNode===color,color:color.value.toArray(),uuid:color.uuid},
+        scene:{name:mesh.name,position:mesh.position.toArray(),positions:[...mesh.geometry.attributes.position.array],
+          material:mesh.material.name,nodeMaterial:mesh.material.isNodeMaterial,pixel:mesh.material.map.image.bytes,
+          texture:mesh.material.map.uuid,independent:mesh!==other&&mesh.material!==other.material&&mesh.geometry!==other.geometry}};
+    }`,
+  });
+  const source = await execute(pathToFileURL(path.join(f.source, 'app.mjs')).href, {root: f.source});
+  assert.equal(source.ok, true, source.error);
+  const normal = await buildIsolated(f.entry, path.join(f.root, 'build'));
+  const prepared = await buildIsolated(f.entry, path.join(f.root, 'standalone'), {prepareStandaloneLoaders: true});
+  const relocated = path.join(f.root, 'relocated');
+  fs.renameSync(f.source, path.join(f.root, 'source-unavailable'));
+  fs.renameSync(normal.outDir, relocated);
+  for (const [name, bytes] of Object.entries(assets)) {
+    assert.deepEqual(fs.readFileSync(path.join(relocated, name)), Buffer.from(bytes), name);
+    assert.deepEqual(fs.readFileSync(path.join(prepared.outDir, name)), Buffer.from(bytes), name);
+  }
+  const moved = await execute(pathToFileURL(path.join(relocated, normal.entryFiles[0])).href, {root: relocated});
+  assert.equal(moved.ok, true, moved.error); assert.deepEqual(moved.result, source.result);
+  const output = path.join(f.root, 'packed.html');
+  packHtml(path.join(prepared.outDir, prepared.htmlFile), output);
+  const packed = await packedModule(fs.readFileSync(output, 'utf8'));
+  fs.renameSync(prepared.outDir, path.join(f.root, 'standalone-unavailable'));
+  const offline = await execute(packed.url, {imports: packed.imports});
+  assert.equal(offline.ok, true, offline.error); assert.deepEqual(offline.result, source.result);
+  assert.ok(offline.requests.every(request => request.url.startsWith('data:')));
+  for (const bytes of Object.values(assets))
+    assert.ok(offline.requests.some(request => Buffer.from(request.bytes).equals(Buffer.from(bytes))));
+  assert.deepEqual(offline.result.order, ['returned', 'loaded']);
+  assert.equal(offline.result.material.sameTexture, true); assert.equal(offline.result.nodeMaterial.sameNode, true);
+  assert.deepEqual(offline.result.nodeMaterial.color, [.25, .5, .75]); assert.equal(offline.result.nodeMaterial.uuid, node.uuid);
+  assert.deepEqual(offline.result.scene.position, [2, 3, 4]); assert.equal(offline.result.scene.nodeMaterial, true);
+  assert.equal(offline.result.scene.independent, true); assert.equal(offline.result.scene.texture, 'paint');
+  assert.deepEqual(offline.result.scene.pixel, [...pixel]); assert.equal(offline.result.malformed, 'SyntaxError');
+  assert.deepEqual(offline.result.builtin, {name: 'TypeError', uuid: true});
 });

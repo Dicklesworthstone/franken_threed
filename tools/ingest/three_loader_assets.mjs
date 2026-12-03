@@ -20,12 +20,30 @@ import { collectLDrawPartAssets } from "./pack_ldraw.mjs";
 import { isRootRelativeDocumentUrl, normalizeDocumentRoot, resolveDocumentUrl } from "./document_urls.mjs";
 
 const PINNED_ROOT = new URL("../../upstream/three.js/", import.meta.url).href;
+const NODE_LOADERS = new Set(["NodeLoader", "NodeMaterialLoader", "NodeObjectLoader"]);
 const CORE_LOADERS = new Set([
   "TextureLoader", "CubeTextureLoader", "ImageLoader", "ImageBitmapLoader",
   "FileLoader", "AudioLoader", "BufferGeometryLoader", "ObjectLoader",
+  "AnimationLoader", "MaterialLoader", ...NODE_LOADERS,
 ]);
+const OBJECT_LOADERS = new Set(["ObjectLoader", "NodeObjectLoader"]);
 const MANAGER_CALLBACKS = new Set(["onStart", "onLoad", "onProgress", "onError"]);
 const SETTINGS = new Set(["setPath", "setResourcePath", "setCrossOrigin", "setWithCredentials", "setRequestHeader"]);
+// These dictionaries configure the retained parser, not the request URL. Keep
+// their objects, registered constructors and UUID lookups in the application.
+const CORE_SETTINGS = new Map([
+  ["MaterialLoader", new Set(["setTextures"])],
+  ["NodeLoader", new Set(["setTextures", "setNodes"])],
+  ["NodeMaterialLoader", new Set(["setTextures", "setNodes", "setNodeMaterials"])],
+  ["NodeObjectLoader", new Set(["setNodes", "setNodeMaterials"])],
+]);
+const CORE_USES = new Map([
+  ["AnimationLoader", new Set(["parse"])],
+  ["MaterialLoader", new Set(["parse"])],
+  ["NodeLoader", new Set(["parse", "parseNodes"])],
+  ["NodeMaterialLoader", new Set(["parse"])],
+  ["NodeObjectLoader", new Set(["parse", "parseAsync"])],
+]);
 // These pinned loaders fetch one source file; their parsers do not fetch model
 // sidecars. OBJ's material creator executes upstream and has its own MTL closure.
 // The setters below change decoding, not the URL, and still execute upstream.
@@ -124,10 +142,10 @@ const ADDON_USES = new Map([
   ["LDrawLoader", new Set(["parse", "preloadMaterials"])],
   ["Rhino3dmLoader", new Set(["parse", "parseAsync", "decodeObjects"])],
 ]);
-const ALL_SETTINGS = new Set([...SETTINGS, ...[...ADDON_SETTINGS.values()].flatMap(value => [...value])]);
-const isSetting = (loader, method) => SETTINGS.has(method) || ADDON_SETTINGS.get(loader)?.has(method);
+const ALL_SETTINGS = new Set([...SETTINGS, ...[...CORE_SETTINGS.values(), ...ADDON_SETTINGS.values()].flatMap(value => [...value])]);
+const isSetting = (loader, method) => SETTINGS.has(method) || CORE_SETTINGS.get(loader)?.has(method) || ADDON_SETTINGS.get(loader)?.has(method);
 const isUse = (loader, method) => ["load", "loadAsync", "dispose"].includes(method) ||
-  (SINGLE_FILE_ADDONS.has(loader) && method === "parse") || ADDON_USES.get(loader)?.has(method);
+  CORE_USES.get(loader)?.has(method) || (SINGLE_FILE_ADDONS.has(loader) && method === "parse") || ADDON_USES.get(loader)?.has(method);
 const FUNCTION_TYPES = new Set(["FunctionDeclaration", "FunctionExpression", "ArrowFunctionExpression"]);
 const SCOPE_TYPES = new Set([
   "Program", "BlockStatement", "StaticBlock", "SwitchStatement", "CatchClause",
@@ -196,12 +214,16 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
   const root = packageRootUrl ? canonicalUrl(packageRootUrl).replace(/\/?$/, "/") : PINNED_ROOT;
   const currentModule = moduleUrl ? canonicalUrl(moduleUrl) : null;
   const coreBuild = id => isInternalLibraryModule(id, root) || ownsInstalledLoaders?.(id);
-  // This exact retained module only reads the default manager as the fallback
-  // for MaterialCreator.loadTexture(). It neither changes nor exposes it to app
-  // code. A modified module or an identically named file keeps the escape rule.
-  if (moduleUrl && typeof source === "string" &&
-      currentModule === root + "examples/jsm/loaders/MTLLoader.js" &&
-      createHash("sha256").update(source).digest("hex") === "f1f8f0c6fcfa09671cb609954ea436521d835606853c110c5aff2dc8188f5e61") return [];
+  // These exact retained modules forward the singleton as a source-owned
+  // fallback. Loader's internal assignment is not an application escape;
+  // application reads of a loader's manager still use the checks below.
+  // A modified module or an identically named file keeps the escape rule.
+  const managerFallbackHash = currentModule === root + "src/loaders/Loader.js"
+    ? "951f06ea3126819c2ccceea3db3fbeaaaf8159fde3edfd4a6119a4d59e5b7abc"
+    : currentModule === root + "examples/jsm/loaders/MTLLoader.js"
+      ? "f1f8f0c6fcfa09671cb609954ea436521d835606853c110c5aff2dc8188f5e61" : null;
+  if (managerFallbackHash && typeof source === "string" &&
+      createHash("sha256").update(source).digest("hex") === managerFallbackHash) return [];
   // Static imports, awaited namespaces and import().then callbacks share one
   // source-identity proof. Names and user-created objects never establish it.
   const loaderValues = new Map([...CORE_LOADERS, ...ADDON_SETTINGS.keys(), "LoadingManager"].map(loader => [loader, {loader}]));
@@ -223,8 +245,11 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
     }
     if (core || resolved === root + "src/constants.js")
       for (const name of TEXTURE_DATA_TYPES) members.set(name, dataTypeValue);
-    for (const loader of CORE_LOADERS)
-      if (resolved === root + `src/loaders/${loader}.js`) members.set(loader, loaderValues.get(loader));
+    for (const loader of CORE_LOADERS) {
+      const nodeLoader = NODE_LOADERS.has(loader);
+      if (resolved === root + `src/loaders/${nodeLoader ? "nodes/" : ""}${loader}.js`)
+        members.set(nodeLoader ? "default" : loader, loaderValues.get(loader));
+    }
     for (const loader of ADDON_SETTINGS.keys())
       if (resolved === root + "examples/jsm/Addons.js" ||
           resolved === root + `examples/jsm/loaders/${ADDON_FILES.get(loader) ?? loader + ".js"}`)
@@ -851,7 +876,7 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
       const urls = ["CubeTextureLoader", "HDRCubeTextureLoader"].includes(value.loader) ? cubeUrls(argument) :
         finite(argument) ?? (CUBE_URL_LOADERS.has(value.loader) ? cubeUrls(argument) : null);
       let objectGroup;
-      if (value.loader === "ObjectLoader") {
+      if (OBJECT_LOADERS.has(value.loader)) {
         // ObjectLoader keeps its first default base, but reads resourcePath
         // again when asynchronous JSON loading finishes. Preserve all finite
         // first-load bases and explicit resets, including for pending requests.
@@ -1154,7 +1179,7 @@ export function collectThreeLoaderAssets(requests, { documentUrl, documentBaseUr
       for (const uri of uris) for (const base of request.texturePaths) add(base + uri);
       continue;
     }
-    if (request.loader === "ObjectLoader") {
+    if (OBJECT_LOADERS.has(request.loader)) {
       if (!request.imagePaths) continue; // An unknown earlier load can own the sticky base.
       let json;
       try { json = JSON.parse(asset.source.toString("utf8")); } catch { continue; }

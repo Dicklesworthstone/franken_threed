@@ -767,6 +767,50 @@ callback loading, sticky image bases and pending resets, cube faces, embedded da
 independent instances, and editing/exporting/re-importing a loaded scene. Its
 image host checks resource bytes and ownership, not browser image-decoder parity.
 
+## Saved animations, materials and node scenes
+
+Finite `AnimationLoader`, `MaterialLoader`, `NodeLoader`, `NodeMaterialLoader`
+and `NodeObjectLoader` requests participate in the same resource closure.
+Their JSON files are copied into normal output and embedded in standalone
+output without rewriting the serialized contents. Discovery follows the
+pinned core/WebGPU exports and each loader's actual source module, including
+the default exports of the three node loaders. Aliases, finite paths and
+confined `LoadingManager` observation callbacks retain their existing behavior.
+The exact pinned `Loader.js` fallback is recognized by path and source hash,
+so its internal default-manager assignment does not suppress every asset in a
+source-module build. Changed source and application manager exposure retain
+the existing conservative checks.
+
+`setTextures()`, `setNodes()` and `setNodeMaterials()` keep the application's
+original dictionaries and registered constructors. The retained parsers perform
+UUID lookups and construct the resulting animations, materials and nodes;
+packaging does not replace those objects or serialize a second copy of a texture
+already supplied by the application. `NodeObjectLoader` inherits the saved
+scene image closure, sticky image base and pending `setResourcePath()` behavior
+described above. External image URLs are resolved using the source loader's
+resource path, not the JSON module's import location. Unproved paths, changed
+request methods and escaping managers retain their existing host route.
+
+The serialized-loader regression compares original pinned source, relocated
+application output and packed output with the original directories unavailable.
+It exercises animation tracks, material texture identity, registered node
+construction, node-material UUID references, image sidecars, independent scene
+instances, callback ordering and original parse errors. This resource and
+retained-parser coverage does not assert arbitrary runtime codec closure or
+native shader support. The pinned source also has a `NodeLoader` limitation:
+it assigns `uuid` during parsing, while built-in `Node` exposes a getter-only
+property. That source `TypeError` is preserved. A source-valid registered node
+class that accepts the assignment is covered separately; packaging does not
+repair the pinned loader or alter the source oracle.
+
+`serialized_loader_package.browser.mjs` repeats the five-loader workflow in
+Chromium with real image decoding and `AnimationMixer` playback. It compares
+original source, a relocated prepared build and the standalone HTML after the
+source and build directories are unavailable. The offline run rejects external
+requests and checks identical decoded RGBA pixels, animated positions, callback
+ordering and independent scene objects. This browser check uses the retained
+source loaders and does not require or claim GPU shader execution.
+
 ## Single-file addon assets
 
 Finite `GaussianSplatPLYLoader`, `SPLATLoader`, `SPZLoader` and `KSPLATLoader`
