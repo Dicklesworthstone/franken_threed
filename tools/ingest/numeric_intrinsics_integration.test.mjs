@@ -69,8 +69,22 @@ for (const name of [
   "atan",
   "exp",
   "log",
+  "acosh",
+  "asinh",
+  "atanh",
+  "cbrt",
+  "cosh",
+  "expm1",
+  "f16round",
+  "hypot",
+  "log1p",
+  "log2",
+  "log10",
+  "sinh",
+  "tanh",
 ]) {
-  test(`ordinary application calls discover Math.${name} and select f32/f64 native variants`, async (t) => {
+  test(`ordinary application calls discover Math.${name} and select f32/f64 native variants`,
+    {skip: typeof Math[name] !== 'function' && `Host lacks Math.${name}`}, async (t) => {
     const declaration = `export function update(a) { for(let i=0;i<a.length;i++) a[i]=Math.${name}(a[i]); }`;
     const { module, result } = await application(
       t,
@@ -78,8 +92,8 @@ for (const name of [
     );
     assert.equal(result.report.compiledKernels, 1);
     assert.deepEqual(result.report.candidates[0].mathIntrinsics, [name]);
-    if (["sin", "cos", "tan", "asin", "acos", "atan", "exp", "log"].includes(name))
-      assert.deepEqual(result.report.candidates[0].mathImports, [name]);
+    if (!["abs", "ceil", "floor", "fround", "max", "min", "round", "sign", "sqrt", "trunc"].includes(name))
+      assert.deepEqual(result.report.candidates[0].mathImports, [name === 'hypot' ? 'hypot:1' : name]);
     assert.equal(module.identity, module.update);
     assert.equal(module.update.toString(), declaration.slice(7));
     assert.equal(module.__stats()[0].initialized, false);
@@ -315,7 +329,7 @@ test("callee identity misses and missing ESM-cycle tokens do not evaluate Math r
 });
 
 for (const expression of [
-  "Math.hypot(a[i],1)",
+  "Math.hypot(...a)",
   'Math["sqrt"](a[i])',
   "Math.sqrt(...a)",
 ]) {
@@ -400,13 +414,14 @@ test("single-function standalone source enables Math without explicit compiler o
 });
 
 test("standalone native Math package relocates with exact results and immutable fallback imports", async (t) => {
-  const source = `function phase(x){return Math.sin(x)+Math.cos(x);}
+  const source = `function phase(x){return Math.sin(x)+Math.cos(x)+Math.cbrt(x);}
     export function update(a,time){for(let i=0;i<a.length;i++)
-      a[i]=phase(a[i]+time)+Math.atan2(a[i],2)+Math.pow(a[i],3);}`;
+      a[i]=phase(a[i]+time)+Math.atan2(a[i],2)+Math.pow(a[i],3)+
+        Math.hypot(a[i],time)+Math.hypot(a[i],time,1)+Math.hypot()+Math.log1p(Math.expm1(time));}`;
   const {module,result} = await packageOf(t, source, ["f64[]", "f64"]);
   const kernel = module.createKernel(), a = new Float64Array([0,-0,0.5,-0.5,1e20,Infinity,NaN]);
   const expected = a.slice();
-  assert.deepEqual(result.kernel.mathImports, ["atan2", "cos", "pow", "sin"]);
+  assert.deepEqual(result.kernel.mathImports, ["atan2", "cbrt", "cos", "expm1", "hypot:0", "hypot:2", "hypot:3", "log1p", "pow", "sin"]);
   assert.ok(Object.isFrozen(kernel.manifest.mathImports));
   module.retained(expected, 1 / 60);kernel.run(a, 1 / 60);same(a, expected);
   assert.equal(kernel.diagnostics.wasmCalls, 1);

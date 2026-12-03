@@ -17,7 +17,7 @@ import { compileTypedArrayOperation, compileTypedArrayReduction, compileTypedArr
 import { createArrayReferenceCompiler, createArrayValueIteration, arrayIterationShape, arrayPointer, arrayLength, reboundArrayParameters } from './numeric_array_references.mjs';
 import { compileNumericSwitch, numericSwitchBindings } from './numeric_switch.mjs';
 import { createScalarHelperCompiler } from './numeric_helpers.mjs';
-import { createMathIntrinsicCompiler, MATH_IMPORT_ARITIES } from './numeric_intrinsics.mjs';
+import { createMathIntrinsicCompiler } from './numeric_intrinsics.mjs';
 import { BITWISE_OPS, INTEGER_ARRAY_LAYOUTS, emitBitwiseBinary, emitBitwiseNot,
   emitToUint32, emitToUint8Clamp } from './numeric_integer.mjs';
 
@@ -1037,8 +1037,8 @@ export function compileNumericKernel(source, {
   const wasm = new Uint8Array([
     0, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
     ...section(1, vector([[0x60, ...vector(types.map(type => [type])), ...(resultNode ? [1, F64] : [0])],
-      ...helperCode.types, ...mathImports.map(name => [0x60, ...u32(MATH_IMPORT_ARITIES[name]),
-        ...Array(MATH_IMPORT_ARITIES[name]).fill(F64), 1, F64])])),
+      ...helperCode.types, ...mathImports.map(name => [0x60, ...u32(intrinsics.importArity(name)),
+        ...Array(intrinsics.importArity(name)).fill(F64), 1, F64])])),
     ...(mathImports.length ? section(2, vector(mathImports.map((name, index) =>
       [...text('f3d.math'), ...text(name), 0, ...u32(1 + helperCode.types.length + index)]))) : []),
     ...section(3, vector([[0], ...helperCode.functions])),

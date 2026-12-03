@@ -167,7 +167,7 @@ test("unsupported loops, wrong typed arrays and unavailable Wasm retain working 
   }
   globalThis.WebAssembly = native;
   const refused = fixture({
-    "entry.mjs": `function magnitude(a) { for (let i = 0; i < a.length; i++) a[i] = Math.hypot(a[i]); }
+    "entry.mjs": `function magnitude(a) { for (let i = 0; i < a.length; i++) a[i] = Math["hypot"](a[i]); }
     export const tick = a => magnitude(a);`,
   });
   const retained = await buildApplication(refused.entry, refused.out, { specializeNumeric: true });

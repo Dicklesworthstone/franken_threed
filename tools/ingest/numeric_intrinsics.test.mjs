@@ -70,9 +70,11 @@ function samples() {
 }
 const inputs = samples();
 
-for (const name of ["sin", "cos", "tan", "asin", "acos", "atan", "exp", "log"])
+for (const name of ["sin", "cos", "tan", "asin", "acos", "atan", "exp", "log",
+  "acosh", "asinh", "atanh", "cbrt", "cosh", "expm1", "f16round", "log1p", "log2", "log10", "sinh", "tanh"])
   for (const ArrayType of [Float32Array, Float64Array]) {
-    test(`native Math.${name}: exact host Number results and storage rounding in ${ArrayType.name}`, () => {
+    test(`native Math.${name}: exact host Number results and storage rounding in ${ArrayType.name}`,
+      {skip: typeof Math[name] !== 'function' && `Host lacks Math.${name}`}, () => {
       const source = `function update(out, input) { for(let i=0;i<out.length;i++) out[i]=Math.${name}(input[i]); }`;
       const artifact = compile(source, [type(ArrayType), type(ArrayType)]), kernel = host(artifact);
       assert.deepEqual(WebAssembly.Module.imports(new WebAssembly.Module(artifact.wasm)),
@@ -90,6 +92,70 @@ for (const name of ["sin", "cos", "tan", "asin", "acos", "atan", "exp", "log"])
       assert.equal(kernel.diagnostics.fallbackCalls, 0);
     });
   }
+
+for (const arity of [0, 1, 2, 3, 4, 8, 64]) for (const ArrayType of [Float32Array, Float64Array]) {
+  test(`Math.hypot(${arity} arguments): host scaling, exceptional values and zero signs in ${ArrayType.name}`, () => {
+    const cases = edges.map(value => [value]);
+    cases.push([1e300, 1e300], [1e-300, 1e-300], [Number.MAX_VALUE, 1],
+      [NaN, Infinity], [Infinity, NaN], [NaN, -Infinity], [-Infinity, NaN],
+      [-0, -0], [0, -0], [3, 4, 12], [1e308, 1e-308, -1e308]);
+    const input = new ArrayType(cases.flatMap(values =>
+      Array.from({length: arity}, (_, index) => values[index % values.length])));
+    const args = Array.from({length: arity}, (_, index) => `input[i*${arity}+${index}]`).join(',');
+    const source = `function update(out,input){for(let i=0;i<out.length;i++)out[i]=Math.hypot(${args});}`;
+    const artifact = compile(source, [type(ArrayType), type(ArrayType)], {checkedIndexing: true});
+    const kernel = host(artifact), actual = new ArrayType(cases.length), expected = actual.slice();
+    original(source)(expected, input); kernel.run(actual, input); same(actual, expected);
+    assert.deepEqual(artifact.manifest.mathIntrinsics, ['hypot']);
+    assert.deepEqual(artifact.manifest.mathImports, [`hypot:${arity}`]);
+    assert.deepEqual(WebAssembly.Module.imports(new WebAssembly.Module(artifact.wasm)),
+      [{module:'f3d.math', name:`hypot:${arity}`, kind:'function'}]);
+    assert.equal(kernel.diagnostics.wasmCalls, 1); assert.equal(kernel.diagnostics.fallbackCalls, 0);
+  });
+}
+
+test('all 65 finite hypot signatures coexist and link deterministically with private helpers', () => {
+  const statements = Array.from({length:65}, (_, arity) =>
+    `out[${arity}]=Math.hypot(${Array.from({length:arity}, (_, index) => `sample(input,${index})`).join(',')});`);
+  const source = `function update(out,input){${statements.join('')}}`;
+  const sample = 'function sample(input,index){return input[index];}';
+  const options = {generalControl:true, helperSources:new Map([['sample',sample]])};
+  const artifact = compile(source, ['f64[]','f64[]'], options), kernel = host(artifact);
+  const input = new Float64Array(64).map((_, index) => (index % 2 ? -1 : 1) * 10 ** (index - 32));
+  const actual = new Float64Array(65), expected = actual.slice();
+  Function(sample + `;return (${source});`)()(expected, input); kernel.run(actual, input); same(actual, expected);
+  assert.deepEqual(artifact.wasm, compile(source, ['f64[]','f64[]'], options).wasm);
+  assert.deepEqual(artifact.manifest.mathImports, Array.from({length:65}, (_, arity) => `hypot:${arity}`).sort());
+  assert.equal(kernel.diagnostics.wasmCalls, 1);
+});
+
+test('hypot evaluates every helper argument once in source order even with Infinity and NaN', () => {
+  const helper = 'function take(state,value){state[0]+=1;return value+state[0];}';
+  const source = `function update(out,state,input){for(let i=0;i<out.length;i++)
+    out[i]=Math.hypot(take(state,input[i]),take(state,100),take(state,-2))+Math.hypot();}`;
+  const artifact = compile(source, ['f64[]','f64[]','f64[]'], {
+    generalControl:true, helperSources:new Map([['take',helper]]),
+  });
+  const kernel = host(artifact), input = new Float64Array([NaN,Infinity,-Infinity,-0,1e300,1e-300]);
+  const actual = new Float64Array(input.length), expected = actual.slice(), state = new Float64Array([0]), reference = state.slice();
+  Function(helper + `;return (${source});`)()(expected, reference, input);
+  kernel.run(actual,state,input); same(actual,expected); same(state,reference);
+  assert.equal(state[0],3 * input.length); assert.equal(kernel.diagnostics.wasmCalls,1);
+});
+
+test('late hypot argument bounds and fuel failures publish no speculative writes before fallback', () => {
+  const source = `function update(out,input){for(let i=0;i<out.length;i++){
+    out[i]+=1;out[i]=Math.hypot(out[i],input[i]);}}`;
+  for (const [input, maxIterations] of [[new Float64Array([4]), 10], [new Float64Array([4,5,6]), 2]]) {
+    const artifact = compile(source, ['f64[]','f64[]'], {generalControl:true,maxIterations});
+    const actual = new Float64Array([3,4,5]), before = actual.slice(), expected = actual.slice();
+    assert.throws(() => host(artifact).run(actual,input), {code:'KERNEL_EXECUTION_FAILED'}); same(actual,before);
+    let fallbacks = 0;
+    const kernel = host(artifact, {fallback(out,values){fallbacks++;same(out,before);return original(source)(out,values);}});
+    original(source)(expected,input); kernel.run(actual,input); same(actual,expected);
+    assert.equal(fallbacks,1); assert.equal(kernel.diagnostics.wasmCalls,0);
+  }
+});
 
 for (const name of ["atan2", "pow"])
   for (const ArrayType of [Float32Array, Float64Array]) {
@@ -503,7 +569,7 @@ const rejected = [
   'Math["sin"](a[i])',
   'Math.sin("1")',
   "Math.random()",
-  "Math.hypot(a[i],1)",
+  "Math.hypot(...a)",
   'Math["sqrt"](a[i])',
   "Math.sqrt(...a)",
   "Math.sqrt()",

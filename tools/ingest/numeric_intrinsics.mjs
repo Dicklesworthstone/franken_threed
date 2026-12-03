@@ -18,7 +18,8 @@ const UNARY = Object.freeze({
 });
 export const MATH_IMPORT_ARITIES = Object.freeze({
   sin: 1, cos: 1, tan: 1, asin: 1, acos: 1, atan: 1, atan2: 2,
-  exp: 1, log: 1, pow: 2,
+  exp: 1, log: 1, pow: 2, acosh: 1, asinh: 1, atanh: 1, cbrt: 1,
+  cosh: 1, expm1: 1, f16round: 1, log1p: 1, log2: 1, log10: 1, sinh: 1, tanh: 1,
 });
 function u32(value) {
   const bytes = [];
@@ -34,7 +35,7 @@ function number(value) {
 }
 
 export function createMathIntrinsicCompiler(enabled, fail) {
-  const used = new Set(), imported = new Set();
+  const used = new Set(), imported = new Map();
   return {
     call(node, emitArgument, shadowed, allocateLocal) {
       const callee = node.callee;
@@ -46,20 +47,27 @@ export function createMathIntrinsicCompiler(enabled, fail) {
       }
       const name = callee.property.name;
       const variadic = name === 'min' || name === 'max';
-      const nativeArity = Object.hasOwn(MATH_IMPORT_ARITIES, name) ? MATH_IMPORT_ARITIES[name] : null;
+      const hypot = name === 'hypot';
+      const nativeArity = hypot ? node.arguments.length
+        : Object.hasOwn(MATH_IMPORT_ARITIES, name) ? MATH_IMPORT_ARITIES[name] : null;
       if (!variadic && !Object.hasOwn(UNARY, name) &&
-          !['round', 'sign', 'imul', 'clz32'].includes(name) && !nativeArity) {
+          !['round', 'sign', 'imul', 'clz32'].includes(name) && nativeArity === null) {
         fail(`Math.${name} has no closed numeric lowering`, node);
       }
-      if (nativeArity && node.arguments.length !== nativeArity)
+      if (nativeArity !== null && node.arguments.length !== nativeArity)
         fail(`Math.${name} requires exactly ${nativeArity} numeric arguments`, node);
-      if (variadic ? node.arguments.length > 64 : node.arguments.length !== (nativeArity ?? (name === 'imul' ? 2 : 1))) {
-        fail('Unary Math calls require one argument, imul two; min/max admit at most 64', node);
+      if (variadic || hypot ? node.arguments.length > 64 : node.arguments.length !== (nativeArity ?? (name === 'imul' ? 2 : 1))) {
+        fail('Unary Math calls require one argument, imul two; min/max/hypot admit at most 64', node);
       }
       used.add(name);
-      if (nativeArity) {
-        imported.add(name);
-        return [...node.arguments.flatMap(emitArgument), 0x10, {mathImport: name}];
+      if (nativeArity !== null) {
+        // A kernel can use several hypot arities. Give each an exact Wasm
+        // signature while retaining ONE guarded source Math.hypot identity.
+        // Never fold hypot: source scaling/rounding and Infinity-before-NaN
+        // behavior belong to the host, including zero and one arguments.
+        const importName = hypot ? `hypot:${nativeArity}` : name;
+        imported.set(importName, nativeArity);
+        return [...node.arguments.flatMap(emitArgument), 0x10, {mathImport: importName}];
       }
       if (variadic) {
         if (!node.arguments.length) return number(name === 'min' ? Infinity : -Infinity);
@@ -92,13 +100,14 @@ export function createMathIntrinsicCompiler(enabled, fail) {
         ...get(x), 0xa6];
     },
     requirements() { return Object.freeze([...used].sort()); },
-    imports() { return Object.freeze([...imported].sort()); },
+    imports() { return Object.freeze([...imported.keys()].sort()); },
+    importArity(name) { return imported.get(name); },
     // Imports occupy the first Wasm function indices, but a later reachable
     // helper may discover one. Link symbolic calls only after closure is known;
     // instruction bytes and old import-free artifacts otherwise stay identical.
     localCall(index) { return [0x10, {definedFunction: index}]; },
     link(bytes) {
-      const names = [...imported].sort();
+      const names = [...imported.keys()].sort();
       return bytes.flatMap(value => {
         if (typeof value === 'number') return [value];
         const index = value.mathImport === undefined ? names.length + value.definedFunction

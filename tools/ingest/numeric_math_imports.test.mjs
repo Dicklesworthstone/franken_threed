@@ -105,6 +105,56 @@ test('old import-free artifacts cannot claim an absent native Math import', () =
   assert.throws(() => host({ wasm }), { code: 'KERNEL_ABI_MISMATCH' });
 });
 
+const hypotArtifact = compile('function update(a){for(let i=0;i<a.length;i++)a[i]=Math.hypot()+Math.hypot(a[i],1)+Math.cbrt(a[i]);}');
+for (const [name, imports] of [
+  ['plain public name', ['cbrt','hypot']],
+  ['leading zero', ['cbrt','hypot:00','hypot:2']],
+  ['negative arity', ['cbrt','hypot:-1','hypot:2']],
+  ['out-of-range arity', ['cbrt','hypot:0','hypot:65']],
+  ['non-integer arity', ['cbrt','hypot:0','hypot:2.0']],
+  ['duplicate signature', ['cbrt','hypot:0','hypot:0']],
+  ['unsorted signatures', ['cbrt','hypot:2','hypot:0']],
+  ['missing guarded method', ['cbrt']],
+  ['unguarded method', ['cbrt','expm1','hypot:0','hypot:2']],
+]) test(`hypot import declarations reject ${name}`, () => {
+  const wasm = editManifest(hypotArtifact.wasm, manifest => {manifest.mathImports = imports;});
+  assert.ok(WebAssembly.validate(wasm));
+  assert.throws(() => host({wasm}), {code:'KERNEL_ABI_MISMATCH'});
+});
+
+test('hypot declared signatures must agree with the executable import names', () => {
+  const wasm = editManifest(hypotArtifact.wasm, manifest => {manifest.mathImports = ['cbrt','hypot:0','hypot:3'];});
+  assert.throws(() => host({wasm}), {code:'KERNEL_ABI_MISMATCH'});
+});
+
+for (const name of ['hypot','log1p','expm1']) test(`native Math.${name} guards preserve getter effects and recover after restoration`, () => {
+  const body = `function update(a){for(let i=0;i<a.length;i++)a[i]+=1;for(let i=0;i<a.length;i++)a[i]=Math.${name}(a[i]);}`;
+  const kernel = host(compile(body), {fallback:original(body)}), saved = Object.getOwnPropertyDescriptor(Math,name);
+  const values = new Float64Array([2,3]), sentinel = {};
+  let reads = 0;
+  try {
+    Object.defineProperty(Math,name,{configurable:true,get(){reads++;throw sentinel;}});
+    assert.throws(() => kernel.run(values), error => error === sentinel);
+  } finally {Object.defineProperty(Math,name,saved);}
+  assert.equal(reads,1); assert.deepEqual(values,new Float64Array([3,4]));
+  const expected = values.slice(); original(body)(expected); kernel.run(values);
+  assert.deepEqual(values,expected);
+  assert.equal(kernel.diagnostics.fallbackCalls,1); assert.equal(kernel.diagnostics.wasmCalls,1);
+});
+
+test('hypot aliases never capture a replacement installed before runtime bootstrap', async () => {
+  const runtime = await readFile(new URL('./numeric_kernel_runtime.mjs', import.meta.url),'utf8');
+  const url = `data:text/javascript;base64,${Buffer.from(runtime).toString('base64')}#hypot`;
+  const saved = Object.getOwnPropertyDescriptor(Math,'hypot');
+  let reads = 0;
+  try {
+    Object.defineProperty(Math,'hypot',{configurable:true,get(){reads++;return saved.value;}});
+    const candidate = await import(url);
+    assert.throws(() => candidate.instantiateNumericKernel(hypotArtifact.wasm), {code:'KERNEL_MATH_BINDING'});
+  } finally {Object.defineProperty(Math,'hypot',saved);}
+  assert.equal(reads,0);
+});
+
 test('changed native Math falls back once per call and recovers when restored', () => {
   const body = 'function update(a) { for(let i=0;i<a.length;i++) a[i]+=1; for(let i=0;i<a.length;i++) a[i]=Math.sin(a[i]); }';
   const kernel = host(compile(body), { fallback: original(body) });
@@ -159,21 +209,21 @@ test('native imports require the original lexical Math without trapping replacem
   assert.throws(() => unresolved.run(values), { code: 'KERNEL_MATH_BINDING' });
 });
 
-test('revalidates imported native Math after memory growth, before publication', () => {
-  const body = 'function update(a) { for(let i=0;i<a.length;i++) a[i]=Math.sin(a[i]); }';
+for (const name of ['sin','hypot']) test(`revalidates imported native Math.${name} after memory growth, before publication`, () => {
+  const body = `function update(a) { for(let i=0;i<a.length;i++) a[i]=Math.${name}(a[i]); }`;
   const kernel = host(compile(body), { fallback: original(body) });
-  const grow = WebAssembly.Memory.prototype.grow, sin = Math.sin;
+  const grow = WebAssembly.Memory.prototype.grow, method = Math[name];
   const values = new Float64Array(10000).fill(2);
   let calls = 0;
   try {
     WebAssembly.Memory.prototype.grow = function (...args) {
-      Math.sin = x => { calls++; return x + 20; };
+      Math[name] = x => { calls++; return x + 20; };
       return Reflect.apply(grow, this, args);
     };
     kernel.run(values);
   } finally {
     WebAssembly.Memory.prototype.grow = grow;
-    Math.sin = sin;
+    Math[name] = method;
   }
   assert.ok(values.every(value => value === 22));
   assert.equal(calls, values.length);

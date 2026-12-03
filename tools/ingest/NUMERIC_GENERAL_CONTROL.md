@@ -168,12 +168,23 @@ Number guards and relocated lazy application behavior on native/no-Wasm hosts.
 ## Native Math inside numeric loops
 
 Closed loops and their helpers can use `Math.sin`, `cos`, `tan`, `asin`, `acos`,
-`atan`, `atan2`, `exp`, `log`, and `pow`. These operations call the host's captured
-native Math functions from Wasm, preserving that host's Number results, including
-NaN, infinities and signed zero. Unary methods take exactly one numeric argument;
-`atan2` and `pow` take exactly two. Arguments retain their source evaluation order.
+`atan`, `atan2`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh`, `exp`, `expm1`,
+`log`, `log1p`, `log2`, `log10`, `pow`, `cbrt`, `f16round`, and `hypot`. These
+operations call the host's captured native Math functions from Wasm, preserving
+that host's Number results, including NaN, infinities and signed zero. Unary
+methods take exactly one numeric argument; `atan2` and `pow` take exactly two.
+`hypot` accepts zero through 64 positional numeric arguments. Arguments retain
+source evaluation order, including helper calls that mutate staged arrays.
 Existing directly lowered operations such as `sqrt`, `abs`, `round` and `min`
 continue to execute inside Wasm without a host call.
+
+`hypot` retains the host's scaling and rounding for very large or small vectors,
+its Infinity/NaN precedence and positive-zero result for an empty call. It is not
+replaced with a sum of squares or a pairwise fold. A kernel may use several
+arities; private import names such as `hypot:2` and `hypot:3` carry distinct Wasm
+signatures while the runtime guards the one source `Math.hypot` method. Both the
+declared import names and their guarded source methods must agree with the
+executable imports. Existing import names and older artifact bytes are unchanged.
 
 For example, automatic numeric specialization can compile the entire loop and
 its numeric state in this ordinary application function:
@@ -203,9 +214,16 @@ artifacts without native calls retain their import-free format and bytes.
 The host Math boundary is intentional: these functions use the host's exact
 implementation rather than a new approximation. Loop control, array accesses,
 helper bodies and arithmetic run in Wasm; each listed Math operation still calls
-the native JavaScript Math function. This has no measured-speedup claim. Arbitrary
-host calls, `Math.random`, variadic `Math.hypot`, computed method access, optional
-calls, spread arguments and coercing operands remain outside this profile.
+the native JavaScript Math function. This has no measured-speedup claim. Automatic
+application and package dispatch retain original JavaScript behavior when host
+methods are missing, including `f16round` on older hosts. Arbitrary host calls,
+`Math.random`, iterable-consuming Math operations, computed method access,
+optional calls, spread arguments and coercing operands remain outside this profile.
+
+`numeric_intrinsics.test.mjs`, `numeric_math_imports.test.mjs` and the existing
+application/package suites exercise all finite `hypot` signatures, Number edge
+cases, source-ordered argument effects, transactional rollback, method-identity
+guards and relocated native/no-Wasm execution.
 
 ## Typed-array value iteration
 

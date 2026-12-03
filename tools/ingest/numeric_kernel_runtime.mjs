@@ -43,8 +43,16 @@ const ARRAY_METHOD_NAMES = Object.freeze(['Symbol.iterator', 'keys', 'values', '
   'reduce', 'reduceRight', 'forEach', 'some', 'every', 'find', 'findIndex', 'findLast', 'findLastIndex']);
 // Transcendentals use the host's exact Number implementation. These are the
 // only host imports admitted by the numeric ABI; generated operands are f64.
-const NATIVE_MATH_NAMES = Object.freeze(['acos', 'asin', 'atan', 'atan2', 'cos', 'exp', 'log', 'pow', 'sin', 'tan']);
+const NATIVE_MATH_NAMES = Object.freeze(['acos', 'acosh', 'asin', 'asinh', 'atan', 'atan2', 'atanh',
+  'cbrt', 'cos', 'cosh', 'exp', 'expm1', 'f16round', 'hypot', 'log', 'log1p', 'log2', 'log10', 'pow', 'sin', 'sinh', 'tan', 'tanh']);
 const MATH_NAMES = Object.freeze(['abs', 'ceil', 'clz32', 'floor', 'fround', 'imul', 'max', 'min', 'round', 'sign', 'sqrt', 'trunc', ...NATIVE_MATH_NAMES]);
+function nativeMathImportMethod(name) {
+  if (typeof name !== 'string') return null;
+  // Arity is part of the private import name, never a property read on Math.
+  // Canonical names bound the contract and reject unknown/ambiguous spellings.
+  if (/^hypot:(?:[0-9]|[1-5][0-9]|6[0-4])$/.test(name)) return 'hypot';
+  return name !== 'hypot' && NATIVE_MATH_NAMES.includes(name) ? name : null;
+}
 function dataValue(object, key) {
   const entry = descriptor(object, key);
   return entry && hasOwn(entry, 'value') ? entry.value : undefined;
@@ -233,13 +241,19 @@ function readManifest(module, wasm) {
   if (guardedMath) Object.freeze(manifest.mathIntrinsics);
   const nativeMath = guardedMath
     ? manifest.mathIntrinsics.filter(name => NATIVE_MATH_NAMES.includes(name)).sort() : [];
-  if (nativeMath.length ? !Array.isArray(manifest.mathImports) ||
-      manifest.mathImports.length !== nativeMath.length ||
-      manifest.mathImports.some((name, index) => name !== nativeMath[index])
-    : manifest?.mathImports !== undefined) {
-    refuse('KERNEL_ABI_MISMATCH', 'Native Math imports must match the sorted guarded requirements');
+  if (nativeMath.length) {
+    if (!Array.isArray(manifest.mathImports) || !manifest.mathImports.length ||
+        manifest.mathImports.length > NATIVE_MATH_NAMES.length + 64 ||
+        manifest.mathImports.some((name, index) => !nativeMathImportMethod(name) ||
+          (index > 0 && name <= manifest.mathImports[index - 1])))
+      refuse('KERNEL_ABI_MISMATCH', 'Native Math imports must be sorted, unique, known signatures');
+    const methods = [...new Set(manifest.mathImports.map(nativeMathImportMethod))].sort();
+    if (methods.length !== nativeMath.length || methods.some((name, index) => name !== nativeMath[index]))
+      refuse('KERNEL_ABI_MISMATCH', 'Native Math imports must match the guarded methods');
+    Object.freeze(manifest.mathImports);
+  } else if (manifest?.mathImports !== undefined) {
+    refuse('KERNEL_ABI_MISMATCH', 'Native Math imports require guarded methods');
   }
-  if (nativeMath.length) Object.freeze(manifest.mathImports);
   if ([7, 8, 9].includes(manifest?.version)) return indexedManifest(manifest);
   const pipeline = manifest?.version === 6 && manifest.kind === 'closed-numeric-pipeline';
   const float32Abi = pipeline || ([2, 3, 4, 5].includes(manifest?.version) && manifest.kind === 'closed-numeric-loop');
@@ -559,8 +573,8 @@ export function instantiateNumericKernel(bytes, {
   }
   const nativeMath = { __proto__: null };
   for (const name of mathImports) {
-    const method = mathMethods.get(name);
-    if (!method) refuse('KERNEL_MATH_BINDING', `The native Math.${name} implementation is unavailable`);
+    const sourceName = nativeMathImportMethod(name), method = mathMethods.get(sourceName);
+    if (!method) refuse('KERNEL_MATH_BINDING', `The native Math.${sourceName} implementation is unavailable`);
     nativeMath[name] = method;
   }
   const requestedLimit = maxMemoryBytes ?? MAX_BYTES;
