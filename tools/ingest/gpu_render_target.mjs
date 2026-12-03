@@ -74,10 +74,12 @@
  * Enable sampleDepth on the source and copyDestination on the destination.
  * Submission is synchronous; whenIdle includes validation and the copy fence.
  * No framebuffer emulation or frame loop.
- * cube:true admits six square single-sample attachments, including authored
- * color mip levels. withFrame's face and mipLevel select one 2D attachment;
- * private depth is allocated at each selected mip across its six faces. Depth
- * borrowers retain the entire native base-level cube.
+ * cube:true admits six square one- or four-sample attachments. Four-sample
+ * rendering keeps a persistent MSAA image per face and resolves into the
+ * sampled cube. Authored rendering at nonzero mips requires one sample.
+ * withFrame's face and mipLevel select one 2D attachment; cube depth defaults
+ * to six independent faces. depthArray:false shares one private 2D depth
+ * attachment across faces. Sampled cube depth requires one sample and six faces.
  * readPixels({face}) and readDepthPixels({face}) select one explicit cube face,
  * retaining bounded staging, call-time submission and cancellation on disposal.
  * writePixels(data, {face}) and copyFrom(source, {sourceFace, face}) transfer
@@ -89,8 +91,8 @@
  * arrayLayers selects an ordinary 2D array. Frame face indices select its
  * color layer; sampling borrows the complete array, and transfers/readbacks
  * require explicit layer indices. Array mipmaps reduce each layer separately.
- * depthArray opts into independent depth layers; the default shares one 2D
- * depth attachment across color layers, matching source RenderTarget behavior.
+ * For arrays/volumes, depthArray opts into independent depth layers; the default
+ * shares one 2D depth attachment across color layers, matching RenderTarget.
  * Four-sample array rendering keeps separate persistent 2D MSAA images per
  * layer, including each alternate history image. History selection preserves
  * every layer and shares ordinary or per-layer depth across both color images.
@@ -266,7 +268,7 @@ export function createGpuRenderTarget(device, options = {}) {
     format = options.colorFormats?.[0] ?? 'rgba16float', depthFormat = 'depth24plus', sampleCount = 1,
     maxBytes = 256 * 1024 * 1024, label = 'Offscreen render target', generateMipmaps = false,
     mipLevelCount: requestedMipLevels, sampleDepth = false, copyDestination = false, cube = false,
-    arrayLayers, volumeDepth, depthArray = false, depthSource = null,
+    arrayLayers, volumeDepth, depthArray = cube, depthSource = null,
   } = options;
   const colorFormats = inspectGpuRenderTargetColors(device, options.colorFormats ?? [format]), multiple = colorFormats.length > 1;
   const colorOptions = (value, fallback, valid, name) => {
@@ -299,16 +301,16 @@ export function createGpuRenderTarget(device, options = {}) {
   const array = arrayLayers !== undefined, volume = volumeDepth !== undefined;
   if (array && (!Number.isSafeInteger(arrayLayers) || arrayLayers < 1) ||
       volume && (!Number.isSafeInteger(volumeDepth) || volumeDepth < 1) ||
-      typeof depthArray !== 'boolean' || depthArray && !(array || volume))
-    fail('OPTIONS', 'Layered targets require positive arrayLayers or volumeDepth and an optional depthArray flag');
+      typeof depthArray !== 'boolean' || depthArray && !(cube || array || volume))
+    fail('OPTIONS', 'Layered targets require a cube, positive arrayLayers or volumeDepth and an optional depthArray flag');
   if (Number(cube) + Number(array) + Number(volume) > 1)
     fail('OPTIONS', 'Cube, 2D array and 3D volume dimensions are mutually exclusive');
   if (volume && sampleCount !== 1)
     fail('UNSUPPORTED', 'Volume targets require one sample');
   if (array && depthArray && sampleDepth && sampleCount !== 1)
     fail('UNSUPPORTED', 'Sampled array depth requires one sample');
-  if (cube && sampleCount !== 1)
-    fail('UNSUPPORTED', 'Cube targets require one sample');
+  if (cube && sampleDepth && (sampleCount !== 1 || !depthArray))
+    fail('UNSUPPORTED', 'Sampled cube depth requires one sample and independent faces');
   if (requestedMipLevels !== undefined && (!Number.isSafeInteger(requestedMipLevels) || requestedMipLevels < 1))
     fail('OPTIONS', 'mipLevelCount must be a positive integer');
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || typeof label !== 'string')
@@ -319,7 +321,7 @@ export function createGpuRenderTarget(device, options = {}) {
     fail('FEATURE', 'depth32float-stencil8 must be enabled on the supplied device');
   const limit = device.limits?.[volume ? 'maxTextureDimension3D' : 'maxTextureDimension2D'];
   if (!Number.isSafeInteger(limit) || limit < 1) fail('DEVICE', 'Missing texture dimension limit');
-  let layers = cube ? 6 : arrayLayers ?? volumeDepth ?? 1, depthLayers = cube || depthArray ? layers : 1;
+  let layers = cube ? 6 : arrayLayers ?? volumeDepth ?? 1, depthLayers = depthArray ? layers : 1;
   if ((cube || array || depthArray && depthFormat !== null) &&
       (!Number.isSafeInteger(device.limits?.maxTextureArrayLayers) || device.limits.maxTextureArrayLayers < layers))
     fail('DEVICE', 'Target layers exceed the device texture array limit');
@@ -364,7 +366,7 @@ export function createGpuRenderTarget(device, options = {}) {
   const transferShape = () => ({width, height, format, colorFormats, sampleCount, generateMipmaps,
     colorGenerateMipmaps, colorMipLevelCounts: colorFormats.map((_, index) => levels(width, height, layers, index)),
     mipLevelCount: levels(width, height), cube, array, volume, depth: volume ? layers : 1, layers});
-  const depthShape = () => ({width, height, depthFormat, sampleCount, sampleDepth, cube, array: depthArray, layers: depthLayers, depthLayers});
+  const depthShape = () => ({width, height, depthFormat, sampleCount, sampleDepth, cube, array: !cube && depthArray, layers: depthLayers, depthLayers});
   if (sharedDepth) {
     const source = sharedDepth.depthShape(), shape = depthShape();
     if (Object.keys(shape).some(key => shape[key] !== source[key]))
@@ -392,7 +394,7 @@ export function createGpuRenderTarget(device, options = {}) {
     const colorBytes = colorFormats.reduce((sum, _, index) => sum +
       colorCost(w, h, d, index) * (historyIndices.has(index) ? 2 : 1), 0);
     const bytes = colorBytes +
-      (sharedDepth ? 0 : (cube || depthArray ? d : 1) * base * DEPTH_BYTES.get(depthFormat) * sampleCount);
+      (sharedDepth ? 0 : (depthArray ? d : 1) * base * DEPTH_BYTES.get(depthFormat) * sampleCount);
     if (!Number.isSafeInteger(bytes)) fail('BUDGET', 'Target byte count exceeds safe integer precision');
     return bytes;
   };
@@ -451,7 +453,7 @@ export function createGpuRenderTarget(device, options = {}) {
   }
   function allocate(w, h, bytes, layerCount = layers) {
     if (w === 0 || h === 0) return null;
-    const layers = layerCount, depthLayers = cube || depthArray ? layers : 1;
+    const layers = layerCount, depthLayers = depthArray ? layers : 1;
     const pair = {bytes, used: false, colors: [], multisamples: [], historyColors: new Map(), historyMultisamples: new Map(),
       historyViews: new Map(), historyMultisampleViews: new Map(), color: null, multisample: null, depth: null, depths: [], mipDepths: new Map(), frames: new Map(),
       mipLevelCount: levels(w, h, layers), colorMipLevelCounts: colorFormats.map((_, index) => levels(w, h, layers, index)),
@@ -484,7 +486,7 @@ export function createGpuRenderTarget(device, options = {}) {
         for (const index of historyIndices) allocateHistory(pair, index, w, h, layers);
         if (depthFormat !== null) {
           if (sharedDepth) {
-            const shared = sharedDepth.shareDepth({width: w, height: h, depthFormat, sampleCount, depthLayers, cube, array: depthArray});
+            const shared = sharedDepth.shareDepth({width: w, height: h, depthFormat, sampleCount, depthLayers, cube, array: !cube && depthArray});
             pair.depthStorage = shared.storage; pair.validateDepth = shared.validate;
             pair.depths = shared.storage.textures;
           } else {
@@ -660,8 +662,10 @@ export function createGpuRenderTarget(device, options = {}) {
     if (!Array.isArray(mipLevels) || mipLevels.length !== colorFormats.length || mipLevels.some((count, index) =>
       !Number.isSafeInteger(count) || count < 1 || count > maximum || !colors.includes(index) && count !== current?.colorMipLevelCounts[index]))
       fail('MIP', 'Replacement mip counts must preserve all unselected attachments');
-    const bytes = colors.reduce((sum, index) => sum + colorImageCost(width, height, layers, index, mipLevels[index]), 0);
-    const previousBytes = colors.reduce((sum, index) => sum + colorImageCost(width, height, layers, index, current.colorMipLevelCounts[index]), 0);
+    const multisampleBytes = sampleCount === 4 ? colors.reduce((sum, index) => sum +
+      COLOR_BYTES.get(colorFormats[index]) * width * height * layers * sampleCount, 0) : 0;
+    const bytes = multisampleBytes + colors.reduce((sum, index) => sum + colorImageCost(width, height, layers, index, mipLevels[index]), 0);
+    const previousBytes = multisampleBytes + colors.reduce((sum, index) => sum + colorImageCost(width, height, layers, index, current.colorMipLevelCounts[index]), 0);
     return replaceColors({colors, bytes, previousBytes, mipLevels}, false);
   }
   function replaceColors(plan, preserve) {
@@ -669,7 +673,7 @@ export function createGpuRenderTarget(device, options = {}) {
     if (plan.bytes > maxBytes - allocated()) fail('BUDGET', 'Peak color replacement allocation exceeds maxBytes');
     if (preserve && (typeof device.createCommandEncoder !== 'function' || typeof device.queue.submit !== 'function'))
       fail('DEVICE', 'Mip growth requires a command encoder and queue submission');
-    const replacements = new Map();
+    const replacements = new Map(), multisamples = new Map();
     let frames;
     busy = true;
     try {
@@ -682,21 +686,33 @@ export function createGpuRenderTarget(device, options = {}) {
             ...(attachmentFormat.endsWith('-srgb') ? {viewFormats: [attachmentFormat.replace(/-srgb$/, '')]} : {}),
             dimension: volume ? '3d' : '2d', sampleCount: 1, mipLevelCount: plan.mipLevels[index], usage: 1 | 2 | 4 | 16});
           replacements.set(index, texture);
+          // A source texture version resets its complete color allocation,
+          // including persistent MSAA samples. Mip growth preserves samples.
+          if (!preserve && sampleCount === 4) for (let layer = 0; layer < layers; layer++) {
+            const multisample = device.createTexture({label: `${label} MSAA ${index}/${layer} replacement`,
+              size: {width, height, depthOrArrayLayers: 1}, format: attachmentFormat,
+              dimension: '2d', sampleCount, mipLevelCount: 1, usage: 16});
+            const replacement = {texture: multisample}; multisamples.set(index * layers + layer, replacement);
+            replacement.view = multisample.createView();
+          }
           if (preserve) for (let level = 0; level < current.colorMipLevelCounts[index]; level++)
             encoder.copyTextureToTexture({texture: current.colors[index], mipLevel: level}, {texture, mipLevel: level},
               {width: Math.max(1, Math.floor(width / 2 ** level)), height: Math.max(1, Math.floor(height / 2 ** level)),
                 depthOrArrayLayers: volume ? Math.max(1, Math.floor(layers / 2 ** level)) : layers});
         }
-        // Retain every depth view, sibling view and multisample image. Only
-        // resolved references to replaced color images need new views.
+        // Retain every depth and sibling color view. Rebind selected resolved
+        // images and, for source reinitialization, their MSAA attachments.
         frames = new Map([...current.frames].filter(([level]) => plan.mipLevels.every(count => level < count)).map(([level, cached]) => {
           const rebind = (frame, layer) => {
             const original = frame.resolveTargets ?? (frame.resolveTarget ? [frame.resolveTarget] : frame.colorViews ?? [frame.colorView]);
             const resolved = original.map((view, index) => replacements.has(index)
               ? replacements.get(index).createView({baseMipLevel: level, mipLevelCount: 1,
                 ...(volume ? {dimension: '3d'} : cube || array ? {dimension: '2d', baseArrayLayer: layer, arrayLayerCount: 1} : {})}) : view);
+            const views = sampleCount === 4 ? (frame.colorViews ?? [frame.colorView]).map((view, index) =>
+              multisamples.get(index * layers + layer)?.view ?? view) : resolved;
             return Object.freeze({...frame, ...(sampleCount === 4
-              ? {resolveTarget: resolved[0], ...(multiple ? {resolveTargets: Object.freeze(resolved)} : {})}
+              ? {...(multisamples.size ? {colorView: views[0], ...(multiple ? {colorViews: Object.freeze(views)} : {})} : {}),
+                resolveTarget: resolved[0], ...(multiple ? {resolveTargets: Object.freeze(resolved)} : {})}
               : {colorView: resolved[0], ...(multiple ? {colorViews: Object.freeze(resolved)} : {})})});
           };
           return [level, cube || array || volume ? Object.freeze(cached.map(rebind)) : rebind(cached, 0)];
@@ -705,7 +721,8 @@ export function createGpuRenderTarget(device, options = {}) {
         // subsequent generation. Growth itself never synthesizes mip pixels.
         if (encoder) device.queue.submit([encoder.finish()]);
       });
-      const previous = {colors: plan.colors.map(index => current.colors[index]), bytes: plan.previousBytes, used: true};
+      const previous = {colors: plan.colors.map(index => current.colors[index]),
+        multisamples: [...multisamples.keys()].map(index => current.multisamples[index]), bytes: plan.previousBytes, used: true};
       for (const [index, texture] of replacements) {
         current.mipsDirty.delete(current.colors[index]); current.mipSteps.delete(current.colors[index]);
         current.colors[index] = texture; current.colorMipLevelCounts[index] = plan.mipLevels[index];
@@ -713,18 +730,23 @@ export function createGpuRenderTarget(device, options = {}) {
         if (preserve) grownMipColors.add(index); else replacedMipLevels.set(index, plan.mipLevels[index]);
       }
       current.color = current.colors[0]; current.mipLevelCount = current.colorMipLevelCounts[0];
+      for (const [index, replacement] of multisamples) {
+        current.multisamples[index] = replacement.texture; current.multisampleViews[index] = replacement.view;
+      }
+      current.multisample = current.multisamples[0]; current.multisampleView = current.multisampleViews[0];
       current.frames = frames; current.layerFrames = cube || array || volume ? frames.get(0) : [frames.get(0)];
       current.frame = current.layerFrames[0];
       current.views = current.frame.resolveTargets ?? (current.frame.resolveTarget ? [current.frame.resolveTarget]
         : current.frame.colorViews ?? [current.frame.colorView]);
       current.view = current.views[0]; current.bytes += plan.bytes - plan.previousBytes; current.used = true;
-      replacements.clear();
+      replacements.clear(); multisamples.clear();
       // The logical extent/content and shared depth epoch did not change.
       // Callers refresh physical bindings; this is not a resize version.
       retire(previous); live();
       return true;
     } catch (error) {
       for (const texture of replacements.values()) texture.destroy();
+      for (const replacement of multisamples.values()) replacement.texture.destroy();
       stop(error); throw error;
     } finally { busy = false; if (disposed || terminal !== null) release(); }
   }
@@ -830,7 +852,9 @@ export function createGpuRenderTarget(device, options = {}) {
       const frame = kind === 'frame' ? selectedFrame(selected, slots, mipLevel, face) : null;
       // Each nonzero color mip has its own one-level depth image. Copies use
       // mip zero of that image, not mip zero of the target's base depth image.
-      const depth = frameDepth && mipLevel > 0 ? current.mipDepths.get(mipLevel) ?? null : current.depth;
+      const frameDepthTexture = (level, layer) => level > 0 ? current.mipDepths.get(level) ?? null
+        : current.depths[sampleCount === 4 && depthLayers > 1 ? layer : 0] ?? null;
+      const depth = frameDepth ? frameDepthTexture(mipLevel, face) : current.depth;
       const colors = current.colors.map((_, index) => colorTexture(current, index, slots));
       const handles = Object.freeze({colors: Object.freeze(current.colors.slice()),
         historyColors: Object.freeze(colorFormats.map((_, index) => current.historyColors.get(index) ?? null)), depth});
@@ -846,7 +870,7 @@ export function createGpuRenderTarget(device, options = {}) {
         if (bytes > maxBytes - allocated()) fail('BUDGET', 'Mip depth allocation exceeds maxBytes');
         const frame = selectedFrame(frameAt(mipLevel, bytes, face), choice, mipLevel, face);
         for (const index of colorFormats.keys()) current.mipsDirty.add(colorTexture(current, index, choice));
-        const frameHandles = mipLevel > 0 ? Object.freeze({...handles, depth: current.mipDepths.get(mipLevel) ?? null}) : handles;
+        const frameHandles = Object.freeze({...handles, depth: frameDepthTexture(mipLevel, face)});
         const result = run(frame, colorTexture(current, 0, choice), frameHandles);
         if (result?.then) { Promise.resolve(result).catch(() => {}); fail('ASYNC_USE', 'A history frame cannot cross an await'); }
         live();
@@ -947,7 +971,7 @@ export function createGpuRenderTarget(device, options = {}) {
         replacement = allocate(w, h, bytes, nextLayers);
         const previous = current;
         current = replacement; replacement = null;
-        width = w; height = h; layers = nextLayers; depthLayers = cube || depthArray ? layers : 1; version++;
+        width = w; height = h; layers = nextLayers; depthLayers = depthArray ? layers : 1; version++;
         retire(previous); live();
         return api;
       } catch (error) { destroy(replacement); stop(error); throw error; }

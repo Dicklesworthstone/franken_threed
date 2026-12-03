@@ -96,7 +96,7 @@ test('cube MRT generates only captured attachment indices even when the primary 
 test('cube version updates preserve sibling pixels and depth through repeated pyramid replacement', async t => {
   const f = mrtTransferDevice(), owner = createThreeRenderTargets(T, {getDevice: () => f.device, flipY: false});
   t.after(() => owner.dispose());
-  const target = cube(); target.depthBuffer = true;
+  const target = cube(); target.depthBuffer = true; target.useArrayDepthTexture = true;
   const first = owner.capture(target); owner.ensure(first);
   const storage = first.storage, [primary, secondary, depth] = f.calls.textures;
   owner.render(first, () => {}, {mipLevel: 2, face: 5});

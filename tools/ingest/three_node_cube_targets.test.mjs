@@ -137,7 +137,7 @@ test('cube color feedback, aggregate budgets and ambiguous target ownership fail
   const alias = new THREE.CubeRenderTarget(4); alias.texture = target.texture;
   assert.throws(() => f.targets.capture(alias), {code: 'THREE_TARGET_SOURCE'});
   f.inputs.release(source);
-  const limited = ownerFixture(t, {maxBytes: 4 * 4 * 6 * 8 - 1}), other = new THREE.CubeRenderTarget(4);
+  const limited = ownerFixture(t, {maxBytes: 4 * 4 * (6 * 4 + 4) - 1}), other = new THREE.CubeRenderTarget(4);
   limited.targets.capture(other); const lease = limited.inputs.captureBinding(sampled(other.texture));
   assert.throws(() => limited.inputs.withDispatch([lease], () => assert.fail('over budget')), {code: 'THREE_TARGET_BUDGET'});
   assert.equal(limited.calls.textures.length, 0); limited.inputs.release(lease);
@@ -150,7 +150,7 @@ test('CubeCamera output reaches exact native cube shaders without texture upload
   f.material.colorNode = N.cubeTexture(target.texture, N.vec3(.25, .5, 1)).level(0)
     .mul(N.uniform(1).setName('targetCubeSurface'));
   f.renderer.render(f.scene, f.camera); await f.renderer.waitForGPU();
-  assert.equal(f.renderer.info.f3d.offscreenRenders, 6);
+  assert.equal(f.renderer.info.f3d.offscreenRenders, 7, 'six cube faces and the canvas output scene');
   const consumers = tagged(f.device, 'targetCubeSurface'); assert.equal(consumers.length, 1);
   const view = cubeView(consumers[0]); assert.ok(view);
   assert.equal(view.texture.depthOrArrayLayers, 6); assert.equal(view.texture.format, 'rgba8unorm');
@@ -166,6 +166,53 @@ test('CubeCamera output reaches exact native cube shaders without texture upload
   const descriptor = programs.compile(f.material, f.mesh, context);
   const builder = new THREE.WGSLNodeBuilder(f.mesh, f.renderer); builder.scene = f.scene; builder.camera = f.camera; builder.build();
   assert.equal(descriptor.vertex, builder.vertexShader); assert.equal(descriptor.fragment, builder.fragmentShader);
+});
+
+test('4x CubeCamera resolves each persistent face before cube mip generation and native shader sampling', async t => {
+  const f = fixture(t); await f.renderer.init();
+  const target = new THREE.CubeRenderTarget(8, {samples: 4, type: THREE.HalfFloatType, generateMipmaps: true});
+  // Exact source WebGPU allocation reads the color's public owner pointer.
+  target.texture.renderTarget = target;
+  target.texture.mipmaps = [{}, {}, {}];
+  const p = producer(target), images = target.texture.image;
+  f.material.colorNode = N.cubeTexture(target.texture, N.vec3(.25, .5, 1)).level(2)
+    .mul(N.uniform(1).setName('targetCubeMSAASurface'));
+  p.camera.update(f.renderer, p.scene); f.renderer.render(f.scene, f.camera);
+  f.renderer.autoClear = false;
+  p.camera.update(f.renderer, p.scene); f.renderer.render(f.scene, f.camera);
+  await f.renderer.waitForGPU();
+  const consumers = tagged(f.device, 'targetCubeMSAASurface'); assert.equal(consumers.length, 2);
+  const resolved = cubeView(consumers[0]).texture;
+  assert.equal(cubeView(consumers[1]).texture, resolved);
+  assert.equal(resolved.sampleCount, 1); assert.equal(resolved.depthOrArrayLayers, 6); assert.equal(resolved.mipLevelCount, 4);
+  const producers = f.device.passes.filter(pass => pass.desc.colorAttachments[0].resolveTarget?.texture === resolved);
+  assert.equal(producers.length, 12);
+  assert.deepEqual(producers.map(pass => pass.desc.colorAttachments[0].resolveTarget.baseArrayLayer), [0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5]);
+  assert.equal(new Set(producers.map(pass => pass.desc.colorAttachments[0].view.texture)).size, 6);
+  assert.equal(new Set(producers.map(pass => pass.desc.depthStencilAttachment.view.texture)).size, 1);
+  for (const [index, pass] of producers.entries()) {
+    const color = pass.desc.colorAttachments[0];
+    assert.equal(color.view.texture.sampleCount, 4); assert.equal(color.view.texture.depthOrArrayLayers, 1);
+    assert.equal(color.loadOp, index < 6 ? 'clear' : 'load');
+    assert.equal(pass.desc.depthStencilAttachment.depthLoadOp, index < 6 ? 'clear' : 'load');
+    assert.ok(pass.draws.every(draw => draw.pipeline.multisample.count === 4));
+  }
+  const mips = f.device.passes.filter(pass => pass.desc.colorAttachments[0].view.texture === resolved);
+  assert.equal(mips.length, 36, 'three resolved mip levels across six faces per CubeCamera update');
+  assert.ok(mips.every(pass => pass.desc.colorAttachments[0].view.texture.sampleCount === 1));
+  const consumerPasses = f.device.events.filter(event => event.draws?.some(draw =>
+    draw.pipeline.fragment.module.code.includes('targetCubeMSAASurface')));
+  for (let update = 0; update < 2; update++) {
+    const end = f.device.events.indexOf(producers[update * 6 + 5]);
+    assert.ok(mips.slice(update * 18, update * 18 + 18).every(pass => {
+      const index = f.device.events.indexOf(pass);
+      return index > end && index < f.device.events.indexOf(consumerPasses[update]);
+    }));
+  }
+  assert.equal(f.renderer.info.f3d.offscreenRenders, 14, 'twelve cube faces and two canvas output scenes');
+  assert.equal(f.device.textureWrites.length, 0);
+  assert.equal(target.texture.renderTarget, target); assert.equal(target.texture.image, images);
+  assert.equal(f.renderer._nodeCaptureBytes, 0);
 });
 
 test('queued cube producers and consumers retain source submission order and reuse the native color image', async t => {
@@ -185,7 +232,8 @@ test('queued cube producers and consumers retain source submission order and reu
     return [];
   });
   assert.deepEqual(relevant, [...Array(6).fill('produce'), 'consume', ...Array(6).fill('produce'), 'consume']);
-  assert.equal(f.renderer.info.f3d.offscreenRenders, 12); assert.equal(f.renderer._nodeCaptureBytes, 0);
+  assert.equal(f.renderer.info.f3d.offscreenRenders, 14, 'twelve cube faces and two canvas output scenes');
+  assert.equal(f.renderer._nodeCaptureBytes, 0);
 });
 
 test('native cube environments filter rendered faces through retained PMREM before their PBR consumer', async t => {
@@ -202,7 +250,7 @@ test('native cube environments filter rendered faces through retained PMREM befo
   const source = cubeView(conversions[0]).texture;
   assert.equal(source.depthOrArrayLayers, 6); assert.equal(source.format, 'rgba8unorm');
   assert.ok(views(consumer[0]).some(view => view.texture.format === 'rgba16float' && view.texture.width === 336 && view.texture.height === 64));
-  assert.equal(f.renderer.info.f3d.offscreenRenders, 19);
+  assert.equal(f.renderer.info.f3d.offscreenRenders, 20, 'cube faces, retained PMREM and the canvas output scene');
   assert.equal(f.device.textureWrites.filter(write => write.texture === source).length, 0);
   assert.equal(f.renderer._nodeCaptureBytes, 0);
 });

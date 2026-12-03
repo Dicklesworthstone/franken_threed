@@ -158,12 +158,12 @@ test('retained PassNode cube cloning and swaps preserve private ownership and ev
   assert.equal(original.renderTarget, null); assert.equal(alternate.renderTarget, null);
   assert.equal(pass._textureNodes.output.value, pass.renderTarget.texture);
   assert.equal(pass._previousTextureNodes.output.value, pass.getPreviousTexture('output'));
-  assert.equal(f.owner.allocatedBytes, 8 * 8 * 6 * (8 * 2 + 4));
+  assert.equal(f.owner.allocatedBytes, 8 * 8 * (6 * 8 * 2 + 4), 'native private depth is shared across faces and history colors');
   await f.owner.whenIdle(); f.owner.dispose(); gone(f.textures);
 });
 
 test('late cube history preserves initialized mip storage and source generation choices', async () => {
-  const f = fixture(), pass = new CubeHistoryPass(8, {generateMipmaps: true, minFilter: T.LinearMipmapLinearFilter});
+  const f = fixture(), pass = new CubeHistoryPass(8, {generateMipmaps: true, minFilter: T.LinearMipmapLinearFilter, useArrayDepthTexture: true});
   const original = pass.renderTarget.texture, first = f.owner.capture(pass.renderTarget);
   let imageBefore;
   f.owner.render(first, frame => { imageBefore = image(frame); }, {face: 5, generateColorMipmaps: [0]});

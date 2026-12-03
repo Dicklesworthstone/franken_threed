@@ -141,8 +141,13 @@ function inspectThreeRenderTargetColor(target, three, texture, cubeMipLevelCount
     if (typeof three.CubeTexture !== 'function' || !(texture instanceof three.CubeTexture) || texture.isCubeTexture !== true ||
         texture.renderTarget != null && texture.renderTarget !== target)
       fail('SOURCE', 'Expected the source cube target color texture');
-    if (![0, 1].includes(target.samples) || target.stencilBuffer || target.useArrayDepthTexture)
-      fail('UNSUPPORTED', 'Cube targets require one sample and no stencil or array depth');
+    if (target.stencilBuffer || webglCube && (target.samples > 1 || target.useArrayDepthTexture))
+      fail('UNSUPPORTED', 'Cube stencil and multisampled or array-depth WebGL cubes are not admitted');
+    // WebGPUUtils.getTextureSampleData reads the texture's owner, not the
+    // current render target. A null pointer produces a single-sample color
+    // even when the source target requests four samples. Do not repair it.
+    if (target.samples === 4 && texture.renderTarget !== target)
+      fail('UNSUPPORTED', 'Multisampled native cube colors require their explicit source renderTarget owner');
     // WebGLTextures.setupFrameBufferTexture uses the target's extent. Native
     // Textures.getSize instead reads image[0], even after RenderTarget.setSize.
     if (!webglCube) ({width, height} = inspectCubeFaces(texture, 'color'));
@@ -190,8 +195,11 @@ function inspectThreeRenderTargetColor(target, three, texture, cubeMipLevelCount
     fail('UNSUPPORTED', 'Integer targets require one sample and authored mip levels');
   const sampleCount = target.samples === 4 ? 4 : 1, depthTexture = target.depthTexture ?? null;
   const layers = cube ? 6 : array || volume ? target.depth : 1;
-  const depthArray = (array || volume) && layers > 1 && (target.useArrayDepthTexture === true || (depthTexture?.image?.depth ?? 1) > 1);
-  const depthLayers = cube || depthArray ? layers : 1;
+  const depthArray = cube ? webglCube || target.useArrayDepthTexture === true || depthTexture?.isCubeTexture === true
+    : (array || volume) && layers > 1 && (target.useArrayDepthTexture === true || (depthTexture?.image?.depth ?? 1) > 1);
+  const depthLayers = depthArray ? layers : 1;
+  if (cube && sampleCount !== 1 && depthTexture !== null)
+    fail('UNSUPPORTED', 'Sampled cube depth requires one sample');
   if (depthArray && sampleCount !== 1 && depthTexture !== null)
     fail('UNSUPPORTED', 'Sampled array depth requires one sample');
   const depthAttachment = target.depthBuffer === true || target.stencilBuffer === true;
@@ -275,7 +283,7 @@ function inspectThreeRenderTargetColor(target, three, texture, cubeMipLevelCount
   const bytes = colorBytes + (sampleCount === 4 ? baseColorBytes * 4 : 0) +
     (depthFormat && !sharedDepth ? width * height * (depthFormat.endsWith('-stencil8') ? 8 : depthFormat === 'depth16unorm' ? 2 : 4) * sampleCount * depthLayers : 0);
   if (!Number.isSafeInteger(bytes)) fail('BUDGET', 'Target byte size exceeds safe integer precision');
-  const layoutKey = `${cube ? `cube/${webglCube}/${width}/${height}/` : volume ? `volume/${webglVolume}/${layers}/${depthArray}/` : array ? `array/${webglArray}/${layers}/${depthArray}/` : ''}${target.width}/${target.height}/${format}/${depthFormat}/${depthAttachment}/${sampleCount}`;
+  const layoutKey = `${cube ? `cube/${webglCube}/${width}/${height}/${depthArray}/` : volume ? `volume/${webglVolume}/${layers}/${depthArray}/` : array ? `array/${webglArray}/${layers}/${depthArray}/` : ''}${target.width}/${target.height}/${format}/${depthFormat}/${depthAttachment}/${sampleCount}`;
   const mipKey = `${mipLevelCount}${webglCube ? `/authored/${authoredMipLevelCount}` : ''}`;
   const key = `${layoutKey}/${cube ? texture.version : generateMipmaps}/${mipKey}`;
   // CubeTexture.clone() advances its own version. History layout equality must
@@ -285,7 +293,7 @@ function inspectThreeRenderTargetColor(target, three, texture, cubeMipLevelCount
     mipLevelCount, authoredMipLevelCount, maximumMipLevels, float32, integerType,
     ...(webglArray || webglVolume ? {webglSampler: captureWebGLTargetSampler(texture, webglVolume)} : {}),
     cube, webglCube, webglArray, webglVolume, array, volume, depth: volume ? layers : 1, layers, depthArray, depthLayers, viewDimension: cube ? 'cube' : volume ? '3d' : array ? '2d-array' : '2d',
-    depthViewDimension: cube ? 'cube' : depthArray ? '2d-array' : '2d',
+    depthViewDimension: cube && depthTexture !== null ? 'cube' : depthArray ? '2d-array' : '2d',
     sourceVersion: texture.version,
     depthTexture, depthOwner, sharedDepth, depthSampleBytes: depthTexture ? width * height * 4 * depthLayers : 0,
     key, historyKey};
@@ -339,6 +347,8 @@ export function inspectThreeRenderTargetMip(shape, mipLevel = 0, face = 0, {webg
       : shape.array ? 'Array layer is out of range' : '2D targets require face zero');
   if (mipLevel > 0 && (shape.sampleCount !== 1 || shape.depthTexture !== null))
     fail('MIP', 'Nonzero target mips require single-sample color and private depth');
+  if (mipLevel > 0 && shape.cube && !shape.webglCube && shape.depthAttachment && !shape.depthArray)
+    fail('MIP', 'Native cube mip rendering with private depth requires explicit array depth');
   return {width: Math.max(1, Math.floor(shape.width / 2 ** mipLevel)),
     height: Math.max(1, Math.floor(shape.height / 2 ** mipLevel))};
 }
@@ -648,8 +658,12 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
   }
   function refreshCubeGeneration(previous, shape) {
     const before = previous.shape, storage = previous.storage;
+    // Source private depth retains its allocated array extent. Flipping the
+    // public flag alone neither recreates it nor reliably clears array mode.
+    if (before.cube && !before.webglCube && storage && before.depthArray !== shape.depthArray)
+      fail('UNSUPPORTED', 'Changing initialized cube depth layout requires disposing the source target');
     const compatible = !flipY && shape.cube && !shape.webglCube && storage && sameColors(before, shape) &&
-      ['width', 'height', 'sampleCount', 'depthFormat', 'depthAttachment', 'depthTexture', 'depthOwner']
+      ['width', 'height', 'sampleCount', 'depthFormat', 'depthAttachment', 'depthTexture', 'depthOwner', 'depthArray', 'depthLayers']
         .every(key => before[key] === shape[key]);
     const changed = compatible ? shape.colors.flatMap((color, index) =>
       color.sourceVersion !== before.colors[index].sourceVersion ? [index] : []) : [];
@@ -658,12 +672,13 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
       fail('UNSUPPORTED', 'Changing initialized cube MRT storage layout requires disposing the source target');
     if (!changed.length) { retire(previous); return null; }
     if (previous.busy) fail('REENTRANT', 'Cannot reinitialize cube colors during a target submission');
-    const added = changed.reduce((sum, index) => sum + shape.colors[index].colorBytes, 0);
-    const retiredBytes = changed.reduce((sum, index) => sum + before.colors[index].colorBytes, 0);
+    const physicalColorBytes = color => color.colorBytes + (color.sampleCount === 4 ? color.baseColorBytes * 4 : 0);
+    const added = changed.reduce((sum, index) => sum + physicalColorBytes(shape.colors[index]), 0);
+    const retiredBytes = changed.reduce((sum, index) => sum + physicalColorBytes(before.colors[index]), 0);
     budget(added);
     // Source updateTexture destroys only the color whose version changed.
-    // Reuse the existing per-color replacement and GPU-fence ownership; the
-    // other colors, base depth and previously initialized mip depth stay live.
+    // Replace that resolved color and its per-face MSAA surfaces under the
+    // same fence; sibling colors, base depth and initialized mip depth stay live.
     storage.reinitializeCubeColors(changed, shape.colorMipLevelCounts);
     const charged = previous.charged + added;
     allocatedBytes += added;
@@ -965,7 +980,7 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
       ? {depthSource: depthEntry.storage} : {depthFormat: null, sampleDepth: false} : {};
     if (group) {
       group.storage ??= gpuTargets.createGpuRenderTarget(device, {width, height, format, colorFormats, depthFormat, sampleCount, maxBytes, generateMipmaps: false, mipLevelCount, ...mipOptions,
-        sampleDepth: entry.shape.depthTexture !== null, copyDestination: true, cube, ...depthOptions, ...(array ? {arrayLayers: layers, depthArray} : volume ? {volumeDepth: layers, depthArray} : {})});
+        sampleDepth: entry.shape.depthTexture !== null, copyDestination: true, cube, depthArray, ...depthOptions, ...(array ? {arrayLayers: layers} : volume ? {volumeDepth: layers} : {})});
       if (group.charged !== needed)
         group.storage.reserveColorHistory(group.pairs.flatMap((pair, index) => pair.length > 1 ? [index] : []));
       allocatedBytes += needed - group.charged; group.charged = needed;
@@ -973,7 +988,7 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
       initializeHistory(group);
     } else if (!entry.storage) {
       entry.storage = gpuTargets.createGpuRenderTarget(device, {width, height, format, colorFormats, depthFormat, sampleCount, maxBytes, generateMipmaps: cube || capturedMips ? false : generateMipmaps, mipLevelCount, ...mipOptions,
-        sampleDepth: entry.shape.depthTexture !== null, copyDestination: true, cube, ...depthOptions, ...(array ? {arrayLayers: layers, depthArray} : volume ? {volumeDepth: layers, depthArray} : {})});
+        sampleDepth: entry.shape.depthTexture !== null, copyDestination: true, cube, depthArray, ...depthOptions, ...(array ? {arrayLayers: layers} : volume ? {volumeDepth: layers} : {})});
       entry.charged += entry.shape.bytes; allocatedBytes += entry.shape.bytes;
     }
     // The readback helper consumes this session-shaped object. It copies the

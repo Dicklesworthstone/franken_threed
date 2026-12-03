@@ -21,7 +21,8 @@ const formats = [
 ];
 function cube(size = 4, levels = 3, options = {}) {
   const target = new T.CubeRenderTarget(size, {type: T.HalfFloatType,
-    generateMipmaps: false, minFilter: T.NearestMipmapNearestFilter, magFilter: T.NearestFilter, ...options});
+    generateMipmaps: false, minFilter: T.NearestMipmapNearestFilter, magFilter: T.NearestFilter,
+    useArrayDepthTexture: true, ...options});
   // Pinned Textures.updateTexture adds the base level to uncompressed cubes.
   target.texture.mipmaps = Array.from({length: levels - 1}, () => ({}));
   return target;

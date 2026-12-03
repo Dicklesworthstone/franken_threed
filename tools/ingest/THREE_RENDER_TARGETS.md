@@ -54,8 +54,9 @@ one `Uint8Array` value per texel; packed R11G11B10 returns one original
 `Uint32Array` word per texel. Native R/RG/RGBA32 integer attachments return
 one/two/four `Int32Array` or `Uint32Array` components without a float conversion.
 Reads use base mip zero regardless of the active
-render mip or cube face. The native cube profile remains single-sample; source
-`WebGLCubeRenderTarget` retains its explicit admission limit. Array layers and
+render mip or cube face. Admitted four-sample native cubes read their resolved
+single-sample color image; source `WebGLCubeRenderTarget` retains its explicit
+admission limit. Array layers and
 3D slices use the same explicit `faceIndex` argument; they do not infer a layer
 from mutable renderer state.
 
@@ -307,7 +308,8 @@ cancels pending readbacks.
 ## Native cube color inputs
 
 The native `CubeRenderTarget` profile supports RGBA8 (linear or sRGB), linear
-RGBA16F and linear R/RG/RGBA32F color with one sample. `CubeCamera.update()` renders
+RGBA16F and linear R/RG/RGBA32F color with one sample. Source-owned RGBA8 and
+RGBA16F cubes also support four samples under the admission rules below. `CubeCamera.update()` renders
 all six faces through the new backend; its color can then feed
 `TSL.cubeTexture()` graphs or ordinary Standard/Physical material environments.
 HDR captures retain their floating-point attachment precision. The source PMREM
@@ -346,6 +348,7 @@ const cubeTarget = new THREE.CubeRenderTarget(8, {
   type: THREE.HalfFloatType,
   generateMipmaps: false,
   minFilter: THREE.LinearMipmapLinearFilter,
+  useArrayDepthTexture: true,
 });
 cubeTarget.texture.mipmaps = [{}, {}, {}]; // 8x8, 4x4, 2x2 and 1x1 per face.
 renderer.setRenderTarget(cubeTarget, 5, 2); // -Z face, 2x2 mip.
@@ -356,8 +359,13 @@ const halfFloatBits = await renderer.readRenderTargetMipPixelsAsync(
 ```
 
 `CubeCamera.activeMipmapLevel` can also select each authored level before its six
-renders. A selected nonzero mip acquires a matching private six-face depth image,
-charged once to the shared budget and reused on subsequent face draws. Targets
+renders. A selected nonzero mip acquires matching private depth, charged once
+to the shared budget and reused on subsequent face draws. Native private depth
+is shared across faces by default, as in pinned `Textures.updateRenderTarget`;
+`useArrayDepthTexture: true` selects independent depth faces and is required when
+rendering nonzero native cube mips with private depth. Without this flag, pinned
+source mip depth changes its array classification between first use and revisit;
+that profile is refused before allocation. Color-only mip rendering is supported. Targets
 with an attached sampled `CubeDepthTexture` retain the existing base-level render
 restriction. Public source-shaped pixel reads still select mip zero; the explicit
 mip readback extension above selects higher levels.
@@ -372,6 +380,49 @@ required. Dynamic point-shadow `mapSize` updates follow the same source behavior
 Their recognized source resize preserves earlier queued six-face generations and
 charges each until its final consumer completes. Public `setSize()` and
 `dispose()` still invalidate pending uses of their replaced residency.
+
+### Native four-sample cube rendering
+
+Pinned `WebGPUUtils.getTextureSampleData()` derives a color's sample count from
+its `texture.renderTarget` owner. The `CubeRenderTarget` constructor leaves that
+pointer null, so a source-valid four-sample cube must explicitly own every color:
+
+```js
+const cubeTarget = new THREE.CubeRenderTarget(256, {
+  samples: 4,
+  type: THREE.HalfFloatType,
+});
+cubeTarget.texture.renderTarget = cubeTarget;
+const captureCamera = new THREE.CubeCamera(0.1, 100, cubeTarget);
+captureCamera.update(renderer, environmentScene);
+```
+
+The bridge validates this ownership without changing public pointers. Each color
+keeps six persistent one-layer MSAA images and resolves the selected face into
+its single-sample cube. Native sampling, mip generation and face readback use
+that resolved image. The pinned descriptor's resolve policy remains cached per
+face. Loading a face reuses its MSAA color samples; private depth follows the
+source's shared default or explicit `useArrayDepthTexture` selection. Changing
+that initialized depth layout requires disposing the source target first.
+
+Source color version changes replace that color's resolved cube and all six
+MSAA images, while sibling colors and depth remain live. Peak allocation budgets
+include both generations until submitted GPU work completes. Raw cube histories
+retain a separate set of six MSAA images for each color slot and share depth;
+their existing default remains independent depth faces (`depthArray: false`
+selects shared private depth explicitly).
+
+Sampled `CubeDepthTexture` and rendering into nonzero color mips still require
+one sample. Cube stencil, multisampled WebGL cubes and four-sample Float32 or
+integer color remain outside this profile. A registered native history must
+satisfy the same explicit owner-pointer admission for every four-sample color.
+
+`three_render_target_cube_msaa.test.mjs` compares pinned source sample, depth and
+per-face resolve decisions, and checks histories, mip generation, selected-face
+transfer bytes, budgets and resource retirement. `three_node_cube_targets.test.mjs`
+records the complete `CubeCamera` → face resolves → cube mips → retained source
+WGSL consumer sequence. These are source and recording checks, not browser pixel
+parity or hardware performance evidence.
 
 ### Native cube multiple color attachments
 
