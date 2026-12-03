@@ -801,6 +801,16 @@ the JavaScript string directly, including its UTF-16 contents, without an
 intermediate UTF-8 conversion. This support does not widen application-worker
 loader admission.
 
+All 16 targeted Node tests passed; reproduce with `node --test tools/ingest/three_gltf_parse_assets.test.mjs tools/ingest/pack_gltf.test.mjs`.
+Run `node tools/ingest/gltf_parse_package.browser.mjs` with `CHROMIUM_PATH` and
+`PLAYWRIGHT_MODULE_DIR` configured, plus `F3D_CHROMIUM_PACKAGE` when using packaged
+Chromium. Chromium 158.0.8127.0 matched original source, ordinary relocated output
+and standalone HTML, including geometry, native image pixels `[255, 0, 0, 255]`,
+captured parse paths, callbacks and parser errors. The offline comparison made
+the source and both build directories unavailable and blocked network
+subrequests. These checks establish retained-loader functionality and packaging;
+they make no renderer or performance claim.
+
 ## Saved ObjectLoader scenes
 
 Finite `ObjectLoader.load()` and `loadAsync()` requests now include external
