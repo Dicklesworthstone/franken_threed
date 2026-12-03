@@ -1,0 +1,42 @@
+name: Native Runtime Functional Tests
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'tools/ingest/**'
+      - 'tools/package*.json'
+      - 'upstream/pin.json'
+      - '.github/workflows/native-runtime.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native-runtime:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check out pinned Three.js source
+        uses: actions/checkout@v4
+        with:
+          repository: mrdoob/three.js
+          ref: 148ef33ecb6d2502ff796d4554abd1549c95d519
+          path: upstream/three.js
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: tools/package-lock.json
+      - name: Install compiler dependencies
+        run: npm ci --prefix tools --no-audit --no-fund
+      - name: Run native geometry and lifecycle regressions
+        run: >-
+          node --max-old-space-size=768 --unhandled-rejections=strict
+          --test --test-concurrency=1
+          tools/ingest/skinned_bounds.test.mjs
+          tools/ingest/geometry_bounds.test.mjs
+          tools/ingest/skeleton_update.test.mjs
+          tools/ingest/three_node_effects.test.mjs

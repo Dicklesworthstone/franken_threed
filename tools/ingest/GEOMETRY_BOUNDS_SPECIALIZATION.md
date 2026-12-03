@@ -76,10 +76,17 @@ allocation and `makeEmpty()` prefix stay in place. Successful execution updates
 the existing public bounds and all affected private vectors/matrix, including
 scratch values exposed by earlier method overrides; identities stay unchanged.
 
-The initial profile accepts ordinary contiguous, unnormalized attributes on
-fixed, unshared numeric storage. Morph targets, interleaved or normalized
-attributes, custom accessors/methods, modified iterator protocols, unsafe aliases
-and unsupported ownership retain the original loop. Native failure or NaN
+The profile accepts ordinary contiguous, unnormalized attributes on fixed,
+unshared numeric storage, including live relative and absolute morph positions.
+The compiler derives `Mesh.getVertexPosition()` before the skinning recurrence:
+it preserves source morph order, zero-influence skips, and the distinction
+between disabled morphs and enabled empty lists. Source-owned morph lists and
+influence arrays are refreshed for each scan, including copied meshes and live
+attribute/influence replacements. Successful scans also publish the original
+Mesh morph scratch vectors; skipped influences leave their scratch unchanged.
+
+Interleaved or normalized attributes, custom accessors/methods, modified iterator
+protocols, unsafe aliases and unsupported ownership retain the original loop. Native failure or NaN
 results publish no speculative bounds or scratch changes. The original loop
 then preserves its own partial effects and exceptions. A zero-vertex scan keeps
 the source empty bounds without consulting skin or skeleton data.

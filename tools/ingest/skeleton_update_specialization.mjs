@@ -91,10 +91,10 @@ export function specializeSkeletonUpdate(source,{runtimeModule,matrixSource,maxM
 }
 
 /** Allocation witnesses authorize inspection, never a replacement class name.
- * Only modules mentioning Skeleton are candidates; unknown constructors and
- * arbitrary values still fail the runtime owner/matrix guards. */
+ * Modules mentioning skeletons or morph data are candidates; unknown owners
+ * and arbitrary values still fail the runtime object/attribute guards. */
 export function specializeSkeletonArrayWitnesses(source,{runtimeModule}={}) {
-  if(!source.includes('Skeleton')||skeletonUpdateSourceRole(source))return unchanged();
+  if(!['Skeleton','SkinnedMesh','morphAttributes'].some(name=>source.includes(name))||skeletonUpdateSourceRole(source))return unchanged();
   let ast;try{ast=acorn.parse(source,{ecmaVersion:'latest',sourceType:'module'});}catch{return unchanged();}
   let dynamic=false;walk.simple(ast,{CallExpression(node){if(node.callee.type==='Identifier'&&node.callee.name==='eval')dynamic=true;}});
   if(dynamic)return unchanged();

@@ -32,12 +32,20 @@ function make(api,count=9) {
   bones[0].rotation.set(.2,.3,-.1);bones[1].scale.set(-.7,1.4,.8);bones[0].updateMatrixWorld(true);
   return mesh;
 }
+function morph(api,mesh,relative=false) {
+  const base=mesh.geometry.attributes.position.array,first=new Float64Array(base.length),second=new Float32Array(base.length);
+  for(let i=0;i<base.length;i++){first[i]=base[i]+(i%5-2)/7;second[i]=base[i]*.6+(i%3-1)/4;}
+  mesh.geometry.morphAttributes.position=[new api.BufferAttribute(first,3),new api.BufferAttribute(second,3)];
+  mesh.geometry.morphTargetsRelative=relative;mesh.updateMorphTargets();
+  mesh.morphTargetInfluences[0]=1.25;mesh.morphTargetInfluences[1]=-.35;
+  return mesh;
+}
 async function fixture(core=false) {
   const entry='\0skinned-bounds-fixture',plugin=marchingCubesRollupPlugin();
   const source=(core?`import {${Object.keys(constructors)}} from ${JSON.stringify(path.join(upstream,'build/three.core.js'))};`:
     Object.entries(constructors).map(([name,file])=>`import {${name}} from ${JSON.stringify(path.join(upstream,'src',file))};`).join('\n'))+
-    `export {${Object.keys(constructors)}};const api={${Object.keys(constructors)}};`+make.toString()+
-    '\nexport const create=count=>make(api,count);'+
+    `export {${Object.keys(constructors)}};const api={${Object.keys(constructors)}};`+make.toString()+morph.toString()+
+    '\nexport const create=count=>make(api,count),withMorphs=(mesh,relative)=>morph(api,mesh,relative),array=(...values)=>[...values];'+
     `export {skinnedBoundsDiagnostics as diagnostics} from ${JSON.stringify('\0f3d-skinned-bounds-adapter')};`;
   const bundle=await rollup({input:entry,plugins:[{name:'skinned-bounds-fixture',resolveId:id=>id===entry?id:null,
     load:id=>id===entry?source:null},plugin]});
@@ -93,7 +101,123 @@ test('empty scans and zero/non-normalized weights preserve source semantics',()=
   }
 });
 
-test('morphs, normalized/interleaved attributes, overrides and invalid indices retain exact source effects',()=>{
+test('relative and absolute morphs execute native bounds with live influences, targets and bones',()=>{
+  for(const {api}of fixtures)for(const relative of [false,true]) {
+    const meshes=pair(api,6);api.withMorphs(meshes[0],relative);morph(reference,meshes[1],relative);
+    for(let frame=0;frame<4;frame++) {
+      for(const mesh of meshes) {
+        mesh.morphTargetInfluences[0]=1.1-frame*.35;mesh.morphTargetInfluences[1]=frame===1?-0:-.15*frame;
+        mesh.geometry.morphAttributes.position[0].array[frame]+=frame/9;
+        mesh.geometry.attributes.position.array[frame+1]-=frame/17;
+        mesh.skeleton.bones[1].matrixWorld.elements[13]+=frame/5;
+        mesh.bindMatrix.elements[3]=frame/90;mesh.bindMatrixInverse.elements[14]=frame/8;
+      }
+      runPair(meshes);
+    }
+    assert.equal(api.diagnostics(meshes[0]).wasmCalls,8);
+    for(let side=0;side<2;side++) {
+      const mesh=meshes[side],array=side===0?api.array:(...values)=>values;
+      const targets=mesh.geometry.morphAttributes.position;
+      mesh.geometry.morphAttributes.position=array(targets[1],targets[0]);
+      mesh.morphTargetInfluences=array(-.75,1.8);mesh.geometry.morphTargetsRelative=!relative;
+    }
+    runPair(meshes);assert.equal(api.diagnostics(meshes[0]).wasmCalls,10);
+  }
+});
+
+test('copied meshes retain native morph bounds and custom influence slice runs once',()=>{
+  for(const {api}of fixtures) {
+    const source=pair(api,4);api.withMorphs(source[0]);morph(reference,source[1]);
+    const copied=source.map(mesh=>mesh.clone());runPair(copied);
+    assert.equal(api.diagnostics(copied[0]).wasmCalls,2);
+    assert.notEqual(copied[0].morphTargetInfluences,source[0].morphTargetInfluences);
+    const calls=[0,0];
+    for(let side=0;side<2;side++)source[side].morphTargetInfluences.slice=function(){calls[side]++;return [this[1],this[0]];};
+    const custom=source.map(mesh=>mesh.clone());runPair(custom);
+    assert.deepEqual(calls,[1,1]);assert.equal(api.diagnostics(custom[0]).wasmCalls,0);
+  }
+});
+
+test('morph scratch publication preserves skipped and empty targets, signed zero and alias feedback',()=>{
+  for(const {api}of fixtures) {
+    const meshes=pair(api,1),captured=[];api.withMorphs(meshes[0]);morph(reference,meshes[1]);
+    for(let side=0;side<2;side++) {
+      const mesh=meshes[side],lib=side===0?api:reference,seen={};
+      const add=lib.Vector3.prototype.addScaledVector,apply=lib.Vector4.prototype.applyMatrix4;
+      lib.Vector3.prototype.addScaledVector=function(value,scale){
+        if(value.isVector3){seen.sum=this;seen.point=value;}return add.call(this,value,scale);
+      };
+      lib.Vector4.prototype.applyMatrix4=function(matrix){if(matrix===mesh.bindMatrix)seen.base=this;return apply.call(this,matrix);};
+      try{mesh.computeBoundingBox();}finally{lib.Vector3.prototype.addScaledVector=add;lib.Vector4.prototype.applyMatrix4=apply;}
+      assert.ok(seen.sum&&seen.point&&seen.base);captured.push(seen);
+    }
+    for(const mesh of meshes){mesh.morphTargetInfluences[1]=.55;mesh.geometry.morphAttributes.position[1].array[0]+=1.3;}
+    runPair(meshes);assert.equal(api.diagnostics(meshes[0]).wasmCalls,2);
+    const scratch=seen=>[seen.sum.toArray(),seen.point.toArray(),seen.base.toArray()];
+    assert.deepEqual(scratch(captured[0]),scratch(captured[1]));
+    const previousPoint=captured[0].point.toArray();
+    for(let side=0;side<2;side++) {
+      const mesh=meshes[side],array=side===0?api.array:(...values)=>values;
+      mesh.geometry.morphAttributes.position=array(null,undefined);mesh.morphTargetInfluences=array(0,-0);
+    }
+    runPair(meshes);assert.equal(api.diagnostics(meshes[0]).wasmCalls,4);
+    assert.deepEqual(captured[0].sum.toArray(),[0,0,0]);assert.deepEqual(captured[0].point.toArray(),previousPoint);
+    assert.deepEqual(scratch(captured[0]),scratch(captured[1]));
+    for(let side=0;side<2;side++) {
+      const mesh=meshes[side],array=side===0?api.array:(...values)=>values;
+      mesh.geometry.morphAttributes.position=array();mesh.morphTargetInfluences=array();
+      mesh.geometry.attributes.position.array.fill(-0);mesh.geometry.attributes.skinWeight.array.fill(0);
+      const matrix=mesh.bindMatrix.elements;matrix[0]=matrix[4]=matrix[8]=1;matrix[12]=-0;
+      captured[side].sum.set(2,3,4);
+    }
+    runPair(meshes);assert.equal(api.diagnostics(meshes[0]).wasmCalls,6);
+    assert.deepEqual(captured[0].sum.toArray(),[0,0,0]);assert.deepEqual(captured[0].point.toArray(),previousPoint);
+    assert.equal(Object.is(captured[0].base.x,0),true);assert.deepEqual(scratch(captured[0]),scratch(captured[1]));
+    for(let side=0;side<2;side++){meshes[side].morphTargetInfluences=null;captured[side].sum.set(7,8,9);}
+    runPair(meshes);assert.equal(api.diagnostics(meshes[0]).wasmCalls,8);
+    assert.deepEqual(captured[0].sum.toArray(),[7,8,9]);assert.equal(Object.is(captured[0].base.x,-0),true);
+    assert.deepEqual(scratch(captured[0]),scratch(captured[1]));
+    api.withMorphs(meshes[0]);morph(reference,meshes[1]);
+    for(let side=0;side<2;side++) {
+      meshes[side].geometry.attributes.skinWeight.array.fill(.25);
+      meshes[side].boundingBox.min=captured[side].sum;meshes[side].boundingSphere.center=captured[side].point;
+    }
+    runPair(meshes);assert.equal(api.diagnostics(meshes[0]).wasmCalls,8);
+    assert.deepEqual(scratch(captured[0]),scratch(captured[1]));
+  }
+});
+
+test('morph getters, custom methods and unsupported storage retain exact effects and partial results',()=>{
+  for(const {api}of fixtures)for(const mode of ['target-getter','influence-getter','relative-getter','skipped-getter',
+    'short-target','short-influences','normalized','interleaved','method']) {
+    const meshes=pair(api,4),logs=[[],[]],errors=[];
+    api.withMorphs(meshes[0]);morph(reference,meshes[1]);
+    for(let side=0;side<2;side++) {
+      const mesh=meshes[side],lib=side===0?api:reference,targets=mesh.geometry.morphAttributes.position;
+      const influences=mesh.morphTargetInfluences,attribute=targets[0];
+      if(mode==='target-getter') {
+        const value=targets[1];Object.defineProperty(targets,1,{configurable:true,get(){
+          logs[side].push('target');if(logs[side].length===3)throw new RangeError('morph stop');return value;
+        }});
+      }
+      if(mode==='influence-getter')Object.defineProperty(influences,0,{configurable:true,get(){logs[side].push('influence');return 1.25;}});
+      if(mode==='relative-getter')Object.defineProperty(mesh.geometry,'morphTargetsRelative',{configurable:true,get(){logs[side].push('relative');return false;}});
+      if(mode==='skipped-getter') {
+        influences[0]=-0;Object.defineProperty(targets,0,{configurable:true,get(){logs[side].push('skipped');return null;}});
+      }
+      if(mode==='short-target')targets[0]=new lib.BufferAttribute(new Float64Array([1,2,3]),3);
+      if(mode==='short-influences')influences.length=1;
+      if(mode==='normalized')attribute.normalized=true;
+      if(mode==='interleaved')targets[0]=new lib.InterleavedBufferAttribute(new lib.InterleavedBuffer(attribute.array,3),3,0);
+      if(mode==='method'){const original=attribute.getX;attribute.getX=function(index){logs[side].push(index);return original.call(this,index)*2;};}
+      try{mesh.computeBoundingBox();mesh.computeBoundingSphere();}catch(error){errors[side]=[error.name,error.message];}
+    }
+    assert.deepEqual(values(meshes[0]),values(meshes[1]),mode);assert.deepEqual(logs[0],logs[1],mode);assert.deepEqual(errors[0],errors[1],mode);
+    assert.equal(api.diagnostics(meshes[0]).wasmCalls,0,mode);
+  }
+});
+
+test('unwitnessed morphs, normalized/interleaved attributes, overrides and invalid indices retain exact source effects',()=>{
   for(const {api}of fixtures)for(const mode of ['morph','normalized','interleaved','override','invalid']) {
     const meshes=pair(api),logs=[[],[]],errors=[];
     for(let side=0;side<2;side++) {
@@ -187,8 +311,8 @@ test('cold no-Wasm imports retain both source methods',async()=>{
 
 test('ordinary relocated application reports and executes skinned bounds with matching no-Wasm output',async()=>{
   const root=fs.mkdtempSync(path.join(os.tmpdir(),'f3d-skinned-bounds-')),entry=path.join(root,'main.mjs'),out=path.join(root,'out');
-  fs.writeFileSync(entry,`import * as api from 'three';${make.toString()}
-    const mesh=make(api,5);mesh.computeBoundingBox();mesh.computeBoundingSphere();
+  fs.writeFileSync(entry,`import * as api from 'three';${make.toString()}${morph.toString()}
+    const mesh=morph(api,make(api,5),true);mesh.computeBoundingBox();mesh.computeBoundingSphere();
     export const result={box:[...mesh.boundingBox.min,...mesh.boundingBox.max],sphere:[...mesh.boundingSphere.center,mesh.boundingSphere.radius]};`);
   const built=await buildApplication(entry,out,{specializeNumeric:true,packageRootUrl:pathToFileURL(upstream+path.sep).href});
   const report=JSON.parse(fs.readFileSync(path.join(out,fs.readdirSync(out).find(name=>name.includes('numeric')&&name.endsWith('.json'))),'utf8'));
@@ -201,6 +325,6 @@ test('ordinary relocated application reports and executes skinned bounds with ma
     const child=spawnSync(process.execPath,['--max-old-space-size=256','--input-type=module','-e',script],{encoding:'utf8',timeout:30000});
     assert.equal(child.status,0,child.stderr);results.push(JSON.parse(child.stdout.trim()));
   }
-  const expected=make(reference,5);expected.computeBoundingBox();expected.computeBoundingSphere();
+  const expected=morph(reference,make(reference,5),true);expected.computeBoundingBox();expected.computeBoundingSphere();
   assert.deepEqual(results,[values(expected),values(expected)]);
 });

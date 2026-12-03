@@ -47,6 +47,8 @@ export function deriveSkinnedBounds(sources) {
   }
   for(const [name,parameters,bindings]of [
     ['copy','state,offset,other',new Map([...cells('this','offset'),...cells('v','other')])],
+    ['add','state,offset,other',new Map([...cells('this','offset'),...cells('v','other')])],
+    ['sub','state,offset,other',new Map([...cells('this','offset'),...cells('v','other')])],
     ['min','state,offset,other',new Map([...cells('this','offset'),...cells('v','other')])],
     ['max','state,offset,other',new Map([...cells('this','offset'),...cells('v','other')])],
     ['subVectors','state,offset,a,b',new Map([...cells('this','offset'),...cells('a','a'),...cells('b','b')])],
@@ -76,6 +78,25 @@ export function deriveSkinnedBounds(sources) {
   });
   helper('expandBox','Box3','expandByPoint','state',new Map(),node=>node.type==='CallExpression'?
     path(node.callee)==='this.min.min'?'min(state,0,6)':path(node.callee)==='this.max.max'?'max(state,3,6)':null:null);
+  const mesh=method('Mesh','getVertexPosition'),morphBranch=mesh.node.body.body.find(node=>node.type==='IfStatement');
+  const morphLoop=morphBranch.consequent.body.find(node=>node.type==='ForStatement');
+  const morphSum=morphBranch.consequent.body[0].expression.callee.object.name;
+  const morphPoint=morphLoop.body.body.find(node=>node.type==='ExpressionStatement').expression.callee.object.name;
+  const morphBindings=new Map([['morphPosition.length','morphCount'],['morphInfluences','influences'],['morphTargetsRelative','morphRelative']]);
+  const morphing=rewrite(mesh.source,morphBranch,morphBindings,node=>{
+    if(node===morphBranch.test)return 'morphEnabled';
+    // The descriptor guard proves this read has no effects. Its actual value
+    // is validated before packing, including entries whose influence is zero.
+    if(node.type==='VariableDeclaration'&&node.declarations[0]?.id.name==='morphAttribute')return '';
+    if(node.type!=='CallExpression')return null;
+    const callee=path(node.callee);
+    if(callee===morphSum+'.set')return 'set3(state,44,0,0,0)';
+    if(callee===morphPoint+'.fromBufferAttribute')return 'load3(state,47,morphs,vertex+i*count)';
+    if(callee===morphSum+'.addScaledVector')return node.arguments[0].type==='CallExpression'
+      ? '{sub(state,47,6);addScaledVector(state,44,47,influence);}' : 'addScaledVector(state,44,47,influence)';
+    if(callee==='target.add')return 'add(state,6,44)';
+    return null;
+  });
   const skin=method('SkinnedMesh','applyBoneTransform'),body=skin.node.body.body;
   const indexScratch=body[2].expression.callee.object.name,weightScratch=body[3].expression.callee.object.name;
   const branch=body.find(node=>node.type==='IfStatement'),baseScratch=branch.alternate.body[0].expression.callee.object.name;
@@ -108,15 +129,15 @@ export function deriveSkinnedBounds(sources) {
     const header=source.slice(loop.start,loop.body.start).replace(/positionAttribute\.count/g,'count');
     const induction=loop.init.declarations[0].id.name;
     return {kind:kind.toLowerCase(),span:{start:loop.start,end:loop.end},scratch,
-      source:`function bounds(positions,indices,weights,matrices,state,count){${header}{const vertex=${induction};`+
-        `load3(state,6,positions,vertex);${skinning}expand${kind}(state);}}`};
+      source:`function bounds(positions,indices,weights,matrices,state,morphs,influences,count,morphCount,morphEnabled,morphRelative){${header}{const vertex=${induction};`+
+        `load3(state,6,positions,vertex);${morphing}${skinning}expand${kind}(state);}}`};
   });
   return {helpers,scans,sphereScratch,scratches:[indexScratch,weightScratch,baseScratch,vectorScratch,matrixScratch]};
 }
 
 export function compileSkinnedBounds(derived,{maxMemoryPages=2048,maxIterations=100000000}={}) {
   return derived.scans.map(scan=>{
-    const artifact=compileNumericKernel(scan.source,{parameterTypes:[...Array(5).fill('f64[]'),'f64'],
+    const artifact=compileNumericKernel(scan.source,{parameterTypes:[...Array(7).fill('f64[]'),...Array(4).fill('f64')],
       helperSources:derived.helpers,generalControl:true,allowMath:true,maxMemoryPages,maxIterations,
       sourceName:'pinned SkinnedMesh.computeBounding'+scan.kind});
     return {kind:scan.kind,base64:Buffer.from(artifact.wasm).toString('base64')};
