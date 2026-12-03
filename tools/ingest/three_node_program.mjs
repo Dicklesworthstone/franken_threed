@@ -1434,6 +1434,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     }
     if (node.isRTTNode === true || typeof three.RTTNode === 'function' && node instanceof three.RTTNode)
       effects.inspectRenderToTexture(node);
+    effects.inspectReflector(node);
     if (node.isTexture3DNode && (node.constructor !== three.Texture3DNode ||
         Object.getPrototypeOf(node) !== three.Texture3DNode.prototype || node.gatherNode != null))
       fail('TEXTURE', 'Native volume graphs require the pinned Texture3DNode without unsupported 3D gathers');
@@ -2813,7 +2814,8 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       else if (node.isComputeNode) {
         inspectCompute(node, state.sharedBuilder?.geometrySetup === true);
         withThreeNativeComputePrerequisites(renderer, () => frame.updateBeforeNode(node), true);
-      } else if (effects.owns(node)) effects.update(node, frame);
+      } else if (effects.ownsReflector(node)) effects.updateReflector(node, frame);
+      else if (effects.owns(node)) effects.update(node, frame);
       else frame.updateBeforeNode(node);
       // PMREM refresh keeps its separate ordered-prefix contract. Shadow
       // recursion runs outside draw-resource capture at its source boundary.

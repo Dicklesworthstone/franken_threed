@@ -40,3 +40,4 @@ jobs:
           tools/ingest/geometry_bounds.test.mjs
           tools/ingest/skeleton_update.test.mjs
           tools/ingest/three_node_effects.test.mjs
+          tools/ingest/three_renderer_reflector.test.mjs

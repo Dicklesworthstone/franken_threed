@@ -1970,6 +1970,27 @@ producer lifecycle tests pass (**11 focused checks**). These verify accepted
 resource identity, dimensions, uniform values, update controls and disposal on
 recording devices; browser pixels and hardware performance remain unmeasured.
 
+## Native planar reflector lifetime
+
+Retained `ReflectorNode` updates preserve previously accepted target generations
+when automatic resolution changes occur before queued renders drain. Each
+update protects the existing target for its current source camera; it does not
+create cameras early or grant unrelated map entries the same lifetime. Color
+and depth samples keep their matching accepted generations, including MSAA
+targets. Source mirror transforms, clipping and render-state changes remain in
+the original implementation.
+
+The original `NodeFrame` still controls FRAME/RENDER frequencies, bounce
+suppression and `false` update results. Nested inspected producers use that
+same lifecycle. The shared placeholder target is also protected during source
+graph construction, including reflectors introduced by `Fn` and mirrors facing
+away before their first output. Changed lifecycle methods retain the ordinary
+NodeFrame route; explicit application disposal still invalidates queued uses.
+
+`three_renderer_reflector.test.mjs` exercises these paths with the pinned source
+builder and recording devices. It verifies resource lifetime and command
+generation; it does not establish browser pixel parity or hardware performance.
+
 ## Registered native output color spaces
 
 The native `WebGPURenderer` route accepts output spaces registered through the

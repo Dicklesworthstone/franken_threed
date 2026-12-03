@@ -4,6 +4,32 @@
  */
 import {withThreeNativeComputePrerequisites} from './three_node_shadows.mjs';
 
+const reflectorSources = new WeakMap();
+const dataProperty = (object, key) => {
+  for (let owner = object; owner; owner = Object.getPrototypeOf(owner)) {
+    const descriptor = Object.getOwnPropertyDescriptor(owner, key);
+    if (descriptor) return Object.hasOwn(descriptor, 'value') ? descriptor.value : undefined;
+  }
+};
+
+function reflectorSource(three) {
+  let source = reflectorSources.get(three);
+  if (source || typeof three.ReflectorNode !== 'function') return source;
+  // The retained factory supplies the private ReflectorBaseNode identity and
+  // its shared placeholder target. Constructing it does not render or resize.
+  const node = new three.ReflectorNode({target: null}), base = node._reflectorBaseNode;
+  source = {node: three.ReflectorNode.prototype, base: Object.getPrototypeOf(base),
+    nodeMethods: Object.fromEntries(['setup', 'clone', 'getDepthNode', 'dispose']
+      .map(key => [key, dataProperty(node, key)])),
+    baseMethods: Object.fromEntries(['setup', 'updateBefore', 'getVirtualCamera', 'getRenderTarget', '_updateResolution', 'dispose']
+      .map(key => [key, dataProperty(base, key)])),
+    lifecycle: Object.fromEntries(['getUpdateBeforeType', 'getUpdateType', 'getUpdateAfterType', 'updateReference']
+      .map(key => [key, dataProperty(three.Node.prototype, key)])),
+    target: node.value.renderTarget};
+  reflectorSources.set(three, source);
+  return source;
+}
+
 /** Inspect the producer's finite private target fields without running getters.
  * Scene-pass subclasses and texture effects use the same generation owner. */
 export function inspectThreeNativeEffectTargets(three, node, fail, maxTargets = 64) {
@@ -28,9 +54,68 @@ export function createThreeNodeEffects(three, renderer, {fail, maxTargets = 64} 
     throw new TypeError('Expected native effect limits and an admission error factory');
   let producers = new WeakMap(), sharedContexts = new WeakMap(), pipelineStates = new WeakMap(), contextSerial = 0;
   const frameUpdates = new WeakMap();
+  let reflectors = new WeakSet();
+  const reflectorScopes = new Set();
   // PassTextureNode is intentionally not a public namespace export. Its
   // retained TSL factory supplies the exact constructor/prototype identity.
   let passTexturePrototype;
+
+  function inspectReflectorBase(node) {
+    const source = reflectorSource(three);
+    if (!source || Object.getPrototypeOf(node) !== source.base ||
+        Object.entries(source.baseMethods).some(([key, method]) => dataProperty(node, key) !== method) ||
+        Object.entries(source.lifecycle).some(([key, method]) => dataProperty(node, key) !== method) ||
+        !['frame', 'render'].includes(dataProperty(node, 'updateBeforeType')) ||
+        dataProperty(node, 'updateType') !== 'none' || dataProperty(node, 'updateAfterType') !== 'none') return null;
+    const cameras = dataProperty(node, 'virtualCameras'), targets = dataProperty(node, 'renderTargets');
+    if (!(cameras instanceof WeakMap) || Object.getPrototypeOf(cameras) !== WeakMap.prototype ||
+        !(targets instanceof Map) || Object.getPrototypeOf(targets) !== Map.prototype ||
+        dataProperty(cameras, 'get') !== WeakMap.prototype.get || dataProperty(cameras, 'set') !== WeakMap.prototype.set ||
+        dataProperty(targets, 'get') !== Map.prototype.get || dataProperty(targets, 'set') !== Map.prototype.set) return null;
+    const textureNode = dataProperty(node, 'textureNode');
+    if (!(textureNode instanceof three.ReflectorNode) || Object.getPrototypeOf(textureNode) !== source.node ||
+        dataProperty(textureNode, '_reflectorBaseNode') !== node ||
+        dataProperty(textureNode, 'getDepthNode') !== source.nodeMethods.getDepthNode) return null;
+    return {cameras, targets};
+  }
+
+  function inspectReflector(node) {
+    if (typeof three.ReflectorNode !== 'function' || !(node instanceof three.ReflectorNode)) return;
+    const source = reflectorSource(three), base = dataProperty(node, '_reflectorBaseNode');
+    if (Object.getPrototypeOf(node) !== source.node ||
+        Object.entries(source.nodeMethods).some(([key, method]) => dataProperty(node, key) !== method) ||
+        !base || !inspectReflectorBase(base)) return;
+    reflectors.add(base);
+  }
+
+  function withReflectorTargets(targets, run) {
+    const fresh = targets.filter(target => !reflectorScopes.has(target));
+    if (!fresh.length) return run();
+    if (typeof renderer._targets?.withNativeEffectTargets !== 'function') return run();
+    for (const target of fresh) reflectorScopes.add(target);
+    try { return renderer._targets.withNativeEffectTargets(fresh, run); }
+    finally { for (const target of fresh) reflectorScopes.delete(target); }
+  }
+
+  function updateReflector(node, frame) {
+    const record = inspectReflectorBase(node);
+    const sourceUpdate = frameUpdates.get(frame) ?? frame.updateBeforeNode;
+    const run = () => sourceUpdate.call(frame, node);
+    // Replaced methods retain their ordinary NodeFrame path. Only the pinned
+    // source resize operation receives generation-preserving ownership.
+    if (!record) return run();
+    const marker = dataProperty(node, 'updateBeforeType') === 'frame' ? 'frameId' : 'renderId';
+    // A skipped source update must not inspect an unused target's current
+    // shape or enter a resize scope. NodeFrame still owns marker creation.
+    if ((frame.updateBeforeMap.get(node)?.[marker] ?? 0) === frame[marker]) return run();
+    const camera = WeakMap.prototype.get.call(record.cameras, frame.camera);
+    const target = camera && Map.prototype.get.call(record.targets, camera);
+    if (target !== undefined && !(target instanceof three.RenderTarget)) return run();
+    // Do not create a camera/target ahead of the source update or bypass its
+    // return-false marker rule. A new target has no earlier queued generation.
+    return withReflectorTargets(target ? [target] : [], () =>
+      withThreeNativeComputePrerequisites(renderer, run));
+  }
 
   function inspectRTT(node) {
     const source = three.RTTNode?.prototype, target = Object.getOwnPropertyDescriptor(node, 'renderTarget')?.value;
@@ -116,7 +201,13 @@ export function createThreeNodeEffects(three, renderer, {fail, maxTargets = 64} 
         fail('PASS', 'A source pipeline cannot replace its captured view-offset owner');
       claimState = state?.viewOffsetOwner === null ? state : null;
       try {
-        const result = sourceBuild.apply(this, args);
+        // ReflectorBaseNode.setup resizes a shared placeholder, including when
+        // a back-facing mirror has never produced a reflection. Generated Fn
+        // graphs can introduce it during this build; preserve earlier readers
+        // without replacing setup or materializing the virtual camera early.
+        const target = renderer._targets?.withNativeEffectTargets && reflectorSource(three)?.target;
+        const result = target ? withReflectorTargets([target], () => sourceBuild.apply(this, args))
+          : sourceBuild.apply(this, args);
         // Temporal reprojection claims after getSharedContext; TRAA claims
         // before it. Only a genuine build entered with empty state may make
         // that first claim, and later non-null owner identity remains sealed.
@@ -168,7 +259,8 @@ export function createThreeNodeEffects(three, renderer, {fail, maxTargets = 64} 
       // nested producers the same generation scopes as scheduled producers.
       frameUpdates.set(frame, sourceUpdate);
       frame.updateBeforeNode = function (child) {
-        return producers.has(child) ? update(child, this) : sourceUpdate.call(this, child);
+        return reflectors.has(child) ? updateReflector(child, this)
+          : producers.has(child) ? update(child, this) : sourceUpdate.call(this, child);
       };
     }
     try {
@@ -183,8 +275,9 @@ export function createThreeNodeEffects(three, renderer, {fail, maxTargets = 64} 
   }
 
   return {
-    inspectTexture, inspectRenderToTexture: inspectProducer, installBuilder, contextKey, inspectPipelineState,
+    inspectTexture, inspectRenderToTexture: inspectProducer, inspectReflector, installBuilder, contextKey, inspectPipelineState,
+    ownsReflector: node => reflectors.has(node), updateReflector,
     owns: node => producers.has(node), update,
-    dispose() { producers = new WeakMap(); sharedContexts = new WeakMap(); pipelineStates = new WeakMap(); },
+    dispose() { producers = new WeakMap(); sharedContexts = new WeakMap(); pipelineStates = new WeakMap(); reflectors = new WeakSet(); },
   };
 }
