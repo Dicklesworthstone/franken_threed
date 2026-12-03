@@ -1725,6 +1725,12 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
     "getOutputBufferType", "getMRT", "setMRT", "writeRenderTargetPixelsAsync", "copyRenderTargetPixelsAsync",
     "waitForGPU", "getAnimationLoop", "getCurrentViewport",
   ]);
+  // Native Renderer.resetState delegates to its WebGPU backend; the legacy
+  // WebGL method exposes an actual GL state-cache boundary and must retain
+  // that renderer. Do not discharge a mixed or unproved receiver by name.
+  const nativeMethods = new Set(["resetState", "getColorBufferType"]);
+  const admittedRendererMethod = (receiver, name) => publicMethods.has(name) ||
+    nativeMethods.has(name) && closedConsumerValue(receiver, WEBGPU);
   const hasRenderer = nodes.some(node => node.type === "NewExpression" && kind(node) & RENDERER);
   const closedReturn = (node, visiting = new Set(), depth = 0) => {
     if (!node || depth > 64) return false;
@@ -1857,7 +1863,7 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
         report(node, "unclosed-pipeline-constructor");
       if (node.type === "CallExpression" && node.callee.type === "MemberExpression" &&
           kind(node.callee.object) & RENDERER &&
-          !staticPropertyNames(node.callee)?.every(name => publicMethods.has(name)))
+          !staticPropertyNames(node.callee)?.every(name => admittedRendererMethod(node.callee.object, name)))
         report(node, "opaque-renderer-method");
       if (node.type === "CallExpression" && node.callee.type === "MemberExpression") {
         if (kind(node.callee.object) & CONTROLS && (!closedConsumerValue(node.callee.object, CONTROLS) ||
@@ -1906,7 +1912,7 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
       if (kind(node.right) & RESOURCE &&
           (node.left.type !== "Identifier" || !binding(node.left).local) && !inspectorAttachment(node)) report(node, "external-store");
       if (node.left.type === "MemberExpression" && kind(node.left.object) & RENDERER &&
-          staticPropertyNames(node.left)?.some(name => publicMethods.has(name)))
+          staticPropertyNames(node.left)?.some(name => publicMethods.has(name) || nativeMethods.has(name)))
         report(node, "renderer-method-replacement");
       if (node.left.type === "MemberExpression" && kind(node.left.object) & ALL_CONSTRUCTORS)
         report(node, "renderer-constructor-mutation");

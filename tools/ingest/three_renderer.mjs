@@ -522,7 +522,10 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
         capabilities: {getUniformBufferLimit: () => this._device.limits.maxUniformBufferBindingSize},
         hasTimestampQuery: timestamps.hasTimestampQuery, getTimestampUID: timestamps.getTimestampUID,
         getTimestamp: timestamps.getTimestamp, getTimestampFrames: timestamps.getTimestampFrames,
-        resolveTimestampsAsync: type => this.resolveTimestampsAsync(type), delete: target => this._canvases.forget(target)}));
+        resolveTimestampsAsync: type => this.resolveTimestampsAsync(type), delete: target => this._canvases.forget(target),
+        // Like the pinned WebGPU backend, there is no shared GL state cache to
+        // reset. Accepted render/compute requests and their resources stay live.
+        resetState() {}}));
       // The source frame clock (Animation advances it once per loop tick).
       this._nodes = {nodeFrame: typeof THREE.NodeFrame === 'function' ? new THREE.NodeFrame() : {frameId: 0, time: 0, deltaTime: 0, update() { this.frameId++; }}};
       this._inspector = typeof THREE.InspectorBase === 'function' ? new THREE.InspectorBase() : inspectorStub();
@@ -1138,6 +1141,10 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       this._outputRenderTarget = target;
     }
     getOutputBufferType() { return this._outputBufferType; }
+    getColorBufferType() {
+      THREE.warnOnce('Renderer: ".getColorBufferType()" has been renamed to ".getOutputBufferType()".');
+      return this.getOutputBufferType();
+    }
     getMRT() { return this._mrt; }
     setMRT(value) { this._mrt = value; return this; }
     initRenderTarget(target) {
@@ -1174,6 +1181,11 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       return this._transfers.readPixels(target, options);
     }
     getContext() { return this._initialized ? this.domElement.getContext('webgpu') : null; }
+    resetState() {
+      if (this._initialized === false)
+        throw new Error('THREE.Renderer: .resetState() called before the backend is initialized. Use "await renderer.init();" before using this method.');
+      this.backend.resetState();
+    }
 
     // ---- frames ----
     _captureNativeDepthInitialization(target, mipLevel, face, clearOnly) {
@@ -2820,6 +2832,7 @@ export function createWebGLRendererClass(THREE, classOptions = {}) {
     init() { return super.init(); }
     setAnimationLoop(callback) { this._setLoop(callback); }
     getContext() { fail('UNSUPPORTED', 'This WebGLRenderer route has no GL context'); }
+    resetState() { fail('UNSUPPORTED', 'This WebGLRenderer route has no GL state cache'); }
     setClearStencil(value) {
       super.setClearStencil(value);
       registerThreePassState(this, THREE).buffers.stencil.setClear(value);

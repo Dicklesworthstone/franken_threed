@@ -113,6 +113,22 @@ test('imported factories and consumers retain one owned renderer and original so
     const renderer = create(); draw(renderer, scene, camera);`, 'create.mjs': create, 'draw.mjs': consume});
 });
 
+test('native renderer state methods close across imported helpers without admitting GL state', async () => {
+  const sources = consumerCase('r.resetState(); const type=r.getColorBufferType(); r.render(scene,camera);');
+  await closes(sources);
+  // WebGL.resetState() requires the actual GL renderer, including through the
+  // same local helper and the same statically named call.
+  await remainsExact({...sources, 'entry.mjs': sources['entry.mjs'].replaceAll('WebGPURenderer', 'WebGLRenderer')});
+  await remainsExact({...sources, 'entry.mjs': sources['entry.mjs'].replace('const renderer = new WebGPURenderer();',
+    'const renderer = chooseNative ? new WebGPURenderer() : new WebGLRenderer();')
+    .replace('{WebGPURenderer}', '{WebGPURenderer,WebGLRenderer}')});
+  for (const name of ['resetState', 'getColorBufferType']) {
+    await remainsExact(consumerCase(`r.${name}=plugin; r.${name}();`));
+    await remainsExact(consumerCase(`plugin(r); r.${name}();`));
+  }
+  await remainsExact(consumerCase('r[operation]();'));
+});
+
 test('imported setup helpers close immutable renderer factory callbacks without rewriting source', async () => {
   const sources = {
     'entry.mjs': `import {create} from './create.mjs'; import {setup} from './setup.mjs';

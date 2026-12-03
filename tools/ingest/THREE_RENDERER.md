@@ -282,6 +282,16 @@ error before `init()`), `renderAsync()`, `compileAsync()`, `setAnimationLoop()`,
 color/alpha/depth, `autoClear*`, `toneMapping`,
 `toneMappingExposure`, `shadowMap.enabled`, `info`, `dispose()`.
 
+Native `resetState()` preserves the pinned initialization error and synchronously
+delegates to the owned WebGPU backend. That backend has no shared GL state cache,
+so resetting does not discard accepted requests, uniforms, resources or prepared
+pipelines. `getColorBufferType()` retains the source deprecation warning and
+delegates to the live `getOutputBufferType()` method. Application routing admits
+these calls through proven native renderer helpers; mixed or escaped owners and
+method replacements keep their exact route. WebGL `resetState()` continues to
+require the actual GL renderer. The focused renderer-state and module-ownership
+tests verify these contracts with the pinned source and a recording device.
+
 `waitForGPU()` waits for accepted renderer work and reports deferred submission
 failures even when the failed destination has already retired. Observing a
 failure through this completion API preserves it for the next render/compile
