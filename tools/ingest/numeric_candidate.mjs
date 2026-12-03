@@ -73,6 +73,9 @@ function compileStructuredCandidate(source, options) {
  */
 export function compileNumericCandidate(source, options = {}) {
   if (options.generalControl === true) return compileNumericKernel(source, options);
+  if (options.parameterTypes?.includes('boolean') && options.generalControl !== false &&
+      options.checkedIndexing !== false && options.structuredLoops !== false)
+    return compileNumericKernel(source, { ...options, generalControl: true, checkedIndexing: true, structuredLoops: true });
   try { return compileStructuredCandidate(source, options); }
   catch (error) {
     if (!(error instanceof NumericKernelCompileError) || error.code !== 'KERNEL_NOT_CLOSED' ||

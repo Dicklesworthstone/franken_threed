@@ -111,13 +111,59 @@ Boolean local returns use the existing Boolean result contract.
 
 All flags and array effects remain in the same invocation transaction and work
 budget. A bounds or fuel failure publishes nothing before original-source
-fallback. Arithmetic on flags, mixed Boolean/Number local assignments and
-returns, Boolean helper/public parameters, and Boolean captures crossing an
-extracted island's Number ABI remain on the JavaScript path. This adds no
-runtime coercion, scheduler or new ABI. The focused
+fallback. Arithmetic on flags and mixed Boolean/Number local assignments or
+returns remain on the JavaScript path. This adds no runtime coercion or
+scheduler. The focused
 `numeric_boolean_locals.test.mjs` suite checks actual Wasm execution and a
 relocated lazy application with matching native and no-Wasm behavior; it is
 implementation evidence, without a measured speedup claim.
+
+## Boolean public and helper parameters
+
+Closed general-control kernels accept an explicit `boolean` parameter type:
+
+```javascript
+compileNumericCandidate(update.toString(), {
+  parameterTypes: ['f32[]', 'boolean'],
+});
+
+function update(values, enabled) {
+  let active = enabled;
+  for (let i = 0; i < values.length; i++) {
+    if (active) values[i] += 1;
+    active = false;
+  }
+  return active;
+}
+```
+
+The host requires a primitive Boolean before any array data is copied. Its
+private Wasm slot carries exactly zero or one as f64; the manifest records
+`boolean`, distinct from Number `f64`. Array length slots exclude both scalar
+types. Number, boxed Boolean, object, string and other arguments retain their
+original JavaScript values on fallback. Existing Number guards and executable
+bytes are unchanged. Boolean parameters require general control in ABI v8 or
+the integer-array v9 extension; older readers reject the unfamiliar type.
+
+Closed helpers receive exact Boolean argument types, including local flags,
+Boolean-returning calls and inline callback flags. Helpers may mutate their own
+Boolean formals and return Booleans. Source ordering, short circuits, lexical
+scope, helper work limits and the single publication transaction still apply.
+Boolean arithmetic, implicit coercion and assignments that change source type
+remain unsupported in the native route.
+
+Ordinary application specialization first tries the unchanged Number signature.
+Bounded source hints follow flag tests, local assignments and immutable helper
+arguments, while numeric uses exclude unsuitable flag slots. Even when the
+Number signature refuses, one aggregate Boolean profile and bounded individual
+profiles can admit the function. Each complete proposal must pass the compiler;
+hints never replace lexical/type proofs or runtime guards. Common Float32 and
+Float64 layouts receive flag variants, with at most 16 dispatch alternatives
+and 64 alternative compilation attempts. No power set of scalar signatures is
+enumerated. Hidden helper captures retain their independently guarded Number
+or array types. The focused `numeric_boolean_parameters.test.mjs` suite covers
+actual native calls, Number fallback, helper propagation, rollback, captured
+Number guards and relocated lazy application behavior on native/no-Wasm hosts.
 
 ## Native Math inside numeric loops
 
@@ -243,6 +289,23 @@ The focused suite includes packed RGB-to-HSL conversion compared with pinned
 `Color.getHSL`, source-ordered effectful cases, nested exits, scopes, rollback,
 and automatic whole-function and callback dispatch. This is native numeric
 control lowering, without a measured-speedup claim.
+
+## Boolean state in enclosing scopes
+
+Extracted loop islands can preserve Boolean state declared in their enclosing
+JavaScript scope alongside Number counters and typed arrays. The existing
+Number-state profile stays first. If it refuses, one bounded Boolean proposal
+uses actual outer assignments as hints and still requires whole-kernel
+compilation. A primitive-Boolean guard protects each input state slot.
+
+The private output channel stores Booleans as f64 zero/one and decodes them only
+after the complete native transaction succeeds. A bounds or work-budget failure
+publishes neither the array writes nor the updated flags before original-source
+fallback. Output-only flags start at private `false` without reading the outer
+binding, preserving its temporal dead zone. Number and Boolean state can share
+the same island; implicit coercions and mixed-type assignments retain JavaScript.
+The Boolean-state suite and existing Number-state regressions cover native
+Float32/Float64 calls, strict guards, rollback, TDZ and relocated/no-Wasm builds.
 
 ## Scope and evidence
 

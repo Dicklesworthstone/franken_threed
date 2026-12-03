@@ -27,7 +27,7 @@ import * as walk from "acorn-walk";
 import MagicString from "magic-string";
 import { compileNumericCandidate } from "./numeric_candidate.mjs";
 import { NumericKernelCompileError } from "./numeric_kernel.mjs";
-import { hasNumericLoop, discoverNumericArrayParameters } from "./numeric_loop_discovery.mjs";
+import { hasNumericLoop, discoverNumericArrayParameters, discoverNumericBooleanParameters } from "./numeric_loop_discovery.mjs";
 import { discoverNumericStorageHints } from "./numeric_storage_hints.mjs";
 import { planNumericLoopIslands, numericLoopScopeBindings } from "./numeric_loop_islands.mjs";
 import { createNumericHelperCapturePlanner, numericHelperSource } from "./numeric_helper_captures.mjs";
@@ -99,7 +99,7 @@ function indexedLayouts(fn, parameters) {
     }
   }
   const topology = parameters.flatMap((param, index) =>
-    param.type !== "f64" && !param.write && required.has(param.name) ? [index] : [],
+    !["f64", "boolean"].includes(param.type) && !param.write && required.has(param.name) ? [index] : [],
   );
   const bases = [];
   for (const [read, write] of [
@@ -109,7 +109,7 @@ function indexedLayouts(fn, parameters) {
     ["f32[]", "f64[]"],
   ]) {
     bases.push(
-      parameters.map((param) => (param.type === "f64" ? "f64" : param.write ? write : read)),
+      parameters.map((param) => (["f64", "boolean"].includes(param.type) ? param.type : param.write ? write : read)),
     );
   }
   const layouts = [],
@@ -511,27 +511,39 @@ export function specializeNumericModule(
     const arrays = discoverNumericArrayParameters(fn, helperDeclarations);
     const lifted = helperCapturePlan(fn, [ast], expressionRoot ? name : null);
     if (lifted?.refusal) { item.reason = lifted.refusal; continue; }
-    const parameterTypes = [...fn.params.map((param) => (arrays.has(param.name) ? "f64[]" : "f64")),
+    let parameterTypes = [...fn.params.map((param) => (arrays.has(param.name) ? "f64[]" : "f64")),
       ...(lifted?.captureKinds.map(kind => kind === "array" ? "f64[]" : "f64") ?? [])];
     const kernelSource = lifted ? lifted.rewrite() : expressionRoot
       ? helperSources.get(name) : source.slice(fn.start, fn.end);
     const candidateHelpers = lifted?.helperSources ?? helperSources;
-    let artifact;
-    try {
-      artifact = compileNumericCandidate(kernelSource, {
-        parameterTypes,
+    const flags = discoverNumericBooleanParameters(fn, helperDeclarations);
+    const flagPositions = fn.params.flatMap((param, index) => flags.has(param.name) && parameterTypes[index] === "f64" ? [index] : []);
+    // At most one aggregate flag profile plus bounded individual slots. Keep
+    // hidden captures fixed to their independently guarded number/array kinds.
+    // Every hint is only a proposed signature, never a source type proof.
+    const profiles = flagPositions.length ? [flagPositions, ...flagPositions.map(index => [index])]
+      .slice(0, 16).map(positions => parameterTypes.map((type, index) => positions.includes(index) ? "boolean" : type)) : [];
+    const compile = types => compileNumericCandidate(kernelSource, {
+        parameterTypes: types,
         helperSources: candidateHelpers,
         allowMath: true,
         sourceName: `${sourceName}:${name}`,
         maxMemoryPages,
         maxIterations,
       });
-    } catch (error) {
-      if (!(error instanceof NumericKernelCompileError)) throw error;
-      item.reason = error.code;
-      item.detail = error.message;
-      continue;
+    let artifact, failure;
+    const attempted = new Set();
+    for (const types of [parameterTypes, ...profiles]) {
+      const key = types.join(",");
+      if (attempted.has(key)) continue;
+      attempted.add(key);
+      try { artifact = compile(types); parameterTypes = types; break; }
+      catch (error) {
+        if (!(error instanceof NumericKernelCompileError)) throw error;
+        failure ??= error;
+      }
     }
+    if (!artifact) { item.reason = failure.code; item.detail = failure.message; continue; }
     // Keep legacy layouts unchanged. Checked-index kernels additionally cover
     // topology and mixed input/output precision, within the dispatch AOT budget.
     const float32Types = parameterTypes.map((type) => (type === "f64[]" ? "f32[]" : type));
@@ -547,8 +559,8 @@ export function specializeNumericModule(
       for (const uniformType of ["f64[]", "f32[]"]) {
         layouts.push(
           artifact.manifest.parameters.map((param) =>
-            param.type === "f64"
-              ? "f64"
+            ["f64", "boolean"].includes(param.type)
+              ? param.type
               : param.access.indexed
                 ? uniformType === "f64[]"
                   ? "f32[]"
@@ -571,19 +583,21 @@ export function specializeNumericModule(
       : sites;
     const hintedLayouts = storageHints(hintSites, artifact.manifest.parameters,
       {includeFloat:!!lifted?.arrayParameters.size});
-    for (const types of [...hintedLayouts, ...layouts]) {
-      if (alternatives.length === 16) break;
+    // Give flags both common float layouts before speculative topology layouts
+    // consume the total 16-alternative budget. No hints means legacy order and
+    // bytes are unchanged. All extra signatures still need full compilation.
+    const flagLayout = (profile, layout) => layout.map((type, index) =>
+      index < fn.params.length && !arrays.has(fn.params[index].name) ? profile[index] : type);
+    const flagLayouts = profiles.flatMap(profile => [parameterTypes, float32Types].map(layout => flagLayout(profile, layout)));
+    const mixedFlagLayouts = profiles.flatMap(profile => [...hintedLayouts, ...layouts].map(layout => flagLayout(profile, layout)));
+    let variantAttempts = 0;
+    for (const types of [...flagLayouts, ...hintedLayouts, ...layouts, ...mixedFlagLayouts]) {
+      if (alternatives.length === 16 || variantAttempts === 64) break;
       if (seenLayouts.has(types.join(","))) continue;
       seenLayouts.add(types.join(","));
+      variantAttempts++;
       try {
-        const variant = compileNumericCandidate(kernelSource, {
-          parameterTypes: types,
-          helperSources: candidateHelpers,
-          allowMath: true,
-          sourceName: `${sourceName}:${name}`,
-          maxMemoryPages,
-          maxIterations,
-        });
+        const variant = compile(types);
         alternatives.push({ parameterTypes: types, bytes: [...variant.wasm] });
       } catch (error) {
         // One unsuitable speculative layout must not discard an admitted

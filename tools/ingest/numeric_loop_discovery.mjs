@@ -7,7 +7,7 @@
  * Every discovered function still passes whole-function numeric compilation.
  */
 import {isNumericForEachCall, isNumericReductionCall, isNumericSearchCall,
-  numericForEachCallbackBody, numericReductionCallbackBody} from './numeric_typed_array_ops.mjs';
+  numericForEachCallbackBody, numericReductionCallbackBody, isNumericBooleanExpression} from './numeric_typed_array_ops.mjs';
 
 // A method spelling only proposes a candidate. Actual receiver types, method
 // identities, lexical scope and effects must still pass compiler/host guards.
@@ -189,4 +189,117 @@ export function discoverNumericArrayParameters(fn, immutableHelpers = new Map())
   } while (changed);
   const {positions, arrays} = graph.get(fn);
   return new Set([...positions].filter(([, index]) => arrays.has(index)).map(([name]) => name));
+}
+
+/** Propose flag slots through control tests, local aliases and closed helpers.
+ * These bounded, name-based hints are not a type proof: each proposed complete
+ * signature still compiles independently and receives strict runtime guards.
+ * Numeric uses prune candidates; aliases and helper forwarding propagate both
+ * requirements. No combinations of all scalar types are enumerated here.
+ */
+export function discoverNumericBooleanParameters(fn, immutableHelpers = new Map()) {
+  const graph = new Map(), pending = [fn];
+  let visited = 0, edges = 0;
+  // Only source values forward a scalar type. Comparisons produce a new Boolean
+  // and member reads a new Number; neither forwards its operand/receiver type.
+  function references(node) {
+    const names = [], nodes = [node];
+    while (nodes.length) {
+      if (++visited > 32768) return [];
+      const value = nodes.pop();
+      if (value?.type === 'Identifier') names.push(value.name);
+      else if (value?.type === 'ConditionalExpression') nodes.push(value.consequent, value.alternate);
+      else if (value?.type === 'LogicalExpression') nodes.push(value.left, value.right);
+      else if (value?.type === 'UnaryExpression') nodes.push(value.argument);
+    }
+    return names;
+  }
+  while (pending.length) {
+    const current = pending.pop();
+    if (graph.has(current)) continue;
+    if (graph.size === 65 || visited > 32768 || edges > 32768) return new Set();
+    const record = {fn:current, boolean:new Set(), number:new Set(), dependencies:new Map(), calls:[]};
+    graph.set(current, record);
+    const mark = (kind, value) => { for (const name of references(value)) record[kind].add(name); };
+    const bind = (target, value) => {
+      if (target?.type !== 'Identifier') return;
+      if (!record.dependencies.has(target.name)) record.dependencies.set(target.name, new Set());
+      for (const name of references(value)) {
+        if (++edges > 32768) return;
+        record.dependencies.get(target.name).add(name);
+      }
+      if (isNumericBooleanExpression(value)) record.boolean.add(target.name);
+    };
+    const nodes = [current.body];
+    while (nodes.length) {
+      if (++visited > 32768 || edges > 32768) return new Set();
+      const node = nodes.pop();
+      if (!node || ['FunctionDeclaration', 'FunctionExpression', 'ArrowFunctionExpression',
+        'ClassDeclaration', 'ClassExpression'].includes(node.type)) continue;
+      if (['IfStatement', 'WhileStatement', 'DoWhileStatement', 'ForStatement', 'ConditionalExpression'].includes(node.type))
+        mark('boolean', node.test);
+      if (node.type === 'UnaryExpression') mark(node.operator === '!' ? 'boolean' : 'number', node.argument);
+      if (node.type === 'VariableDeclarator') bind(node.id, node.init);
+      if (node.type === 'AssignmentExpression') {
+        if (node.operator === '=') bind(node.left, node.right);
+        else { mark('number', node.left); mark('number', node.right); }
+        if (node.left.type === 'MemberExpression') mark('number', node.right);
+      }
+      if (node.type === 'UpdateExpression') mark('number', node.argument);
+      if (node.type === 'MemberExpression' && node.computed) mark('number', node.property);
+      if (node.type === 'BinaryExpression') {
+        if (['===', '!=='].includes(node.operator)) {
+          if (isNumericBooleanExpression(node.left)) mark('boolean', node.right);
+          if (isNumericBooleanExpression(node.right)) mark('boolean', node.left);
+        } else { mark('number', node.left); mark('number', node.right); }
+      }
+      if (node.type === 'CallExpression' && !node.optional) {
+        const callee = node.callee.type === 'Identifier' ? immutableHelpers.get(node.callee.name) : null;
+        if (['FunctionDeclaration', 'FunctionExpression', 'ArrowFunctionExpression'].includes(callee?.type)) {
+          record.calls.push({callee, arguments:node.arguments.map(references)});
+          if (!graph.has(callee)) pending.push(callee);
+        } else if (node.callee.type === 'MemberExpression' && node.callee.object.name === 'Math') {
+          for (const arg of node.arguments) mark('number', arg);
+        }
+        // Callback-local shadows may overpropose a signature, but cannot admit
+        // it. The compiler restores exact lexical scopes and scalar types.
+        if (isNumericReductionCall(node) || isNumericForEachCall(node) || isNumericSearchCall(node)) {
+          const callback = node.arguments[0];
+          const body = isNumericReductionCall(node) ? numericReductionCallbackBody(callback) : numericForEachCallbackBody(callback);
+          if (body) nodes.push(body);
+        }
+      }
+      for (const value of Object.values(node)) {
+        if (Array.isArray(value)) {
+          for (const child of value) if (child && typeof child.type === 'string') nodes.push(child);
+        } else if (value && typeof value.type === 'string') nodes.push(value);
+      }
+    }
+  }
+  function require(record, kind, names) {
+    let changed = false;
+    const pending = [...names];
+    while (pending.length) {
+      const name = pending.pop();
+      if (record[kind].has(name)) continue;
+      record[kind].add(name); changed = true;
+      pending.push(...(record.dependencies.get(name) ?? []));
+    }
+    return changed;
+  }
+  for (const record of graph.values()) for (const kind of ['boolean', 'number']) {
+    const names = record[kind]; record[kind] = new Set(); require(record, kind, names);
+  }
+  let changed;
+  do {
+    changed = false;
+    for (const record of graph.values()) for (const call of record.calls) {
+      const callee = graph.get(call.callee);
+      for (const kind of ['boolean', 'number']) callee.fn.params.forEach((param, index) => {
+        if (callee[kind].has(param.name)) changed = require(record, kind, call.arguments[index] ?? []) || changed;
+      });
+    }
+  } while (changed);
+  const record = graph.get(fn);
+  return new Set(fn.params.filter(param => record.boolean.has(param.name) && !record.number.has(param.name)).map(param => param.name));
 }

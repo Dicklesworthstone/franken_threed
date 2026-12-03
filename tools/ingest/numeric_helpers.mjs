@@ -71,6 +71,7 @@ export function createScalarHelperCompiler(helperSources, fail, intrinsics = nul
   }
 
   function requireHelper(name, callNode, parameterTypes) {
+    if (!control && parameterTypes.includes('boolean')) fail('Boolean helper parameters require generalControl', callNode);
     const key = JSON.stringify([name, parameterTypes]);
     if (active.has(name)) fail(`Recursive scalar helper ${name} is not closed`, callNode);
     if (compiled.has(key)) return compiled.get(key);
@@ -96,7 +97,7 @@ export function createScalarHelperCompiler(helperSources, fail, intrinsics = nul
     // Classify returns in their real lexical scopes while compiling the body.
     // A Boolean local cannot be classified from the return's syntax alone.
     const resultType = !results.length ? 'void' : null;
-    const wasmTypes = parameterTypes.flatMap(type => type === 'f64' ? [F64] : [I32, I32]);
+    const wasmTypes = parameterTypes.flatMap(type => ['f64', 'boolean'].includes(type) ? [F64] : [I32, I32]);
     const entry = { name, arity: fn.params.length, index: entries.length + 1, body: null,
       parameterTypes, wasmTypes, resultType,
       effects: parameterTypes.map(() => ({ read: false, write: false })) };
@@ -112,19 +113,19 @@ export function createScalarHelperCompiler(helperSources, fail, intrinsics = nul
     if (node.optional || node.callee.type !== 'Identifier' || shadowed ||
         node.arguments.some(arg => arg.type === 'SpreadElement'))
       fail('Scalar calls require an unshadowed direct immutable helper binding and positional numbers', node);
-    if (!checkedArrays && parameterTypes.some(type => type !== 'f64'))
+    if (!checkedArrays && parameterTypes.some(type => !['f64', 'boolean'].includes(type)))
       fail('Typed-array helpers require checkedIndexing', node);
     return requireHelper(node.callee.name, node, parameterTypes).resultType;
   }
 
-  function call(node, emitArgument, shadowed = false, owner = null, loopDepth = 0, resolveArray = null, resultUsed = true) {
+  function call(node, emitArgument, shadowed = false, owner = null, loopDepth = 0, resolveArray = null, resultUsed = true, booleanArgument = () => false) {
     if (node.optional || node.callee.type !== 'Identifier' || shadowed ||
         node.arguments.some(arg => arg.type === 'SpreadElement')) {
       fail('Scalar calls require an unshadowed direct immutable helper binding and positional numbers', node);
     }
     const arrays = node.arguments.map(arg => resolveArray?.(arg) ?? null);
     if (!checkedArrays && arrays.some(Boolean)) fail('Typed-array helpers require checkedIndexing', node);
-    const parameterTypes = arrays.map(array => array?.type ?? 'f64');
+    const parameterTypes = arrays.map((array, index) => array?.type ?? (booleanArgument(node.arguments[index]) ? 'boolean' : 'f64'));
     const entry = requireHelper(node.callee.name, node, parameterTypes);
     if (resultUsed && (entry.resultType === 'void' || (entry.resultType === 'boolean' && resultUsed !== 'predicate')))
       fail('A void or Boolean helper call cannot be used as a Number', node);
@@ -160,7 +161,7 @@ export function createScalarHelperCompiler(helperSources, fail, intrinsics = nul
     fn.params.forEach((param, position) => {
       if (environment.has(param.name)) fail('Scalar helper parameters must be distinct', param);
       const type = owner.parameterTypes[position], index = nextParameter++;
-      if (type === 'f64') environment.set(param.name, { index, mutable: true });
+      if (type === 'f64' || type === 'boolean') environment.set(param.name, { index, mutable: true, boolean: type === 'boolean' });
       else {
         if (!['f32[]', 'f64[]', ...Object.keys(INTEGER_ARRAY_LAYOUTS)].includes(type))
           fail('Unsupported helper array storage', param);
@@ -187,10 +188,16 @@ export function createScalarHelperCompiler(helperSources, fail, intrinsics = nul
     }
     const arrayReferences = createArrayReferenceCompiler({resolveArray, allocateLocal, condition, expression, control, fail, enabled:checkedArrays});
     const arrayArgument = node => arrayReferences.argument(node);
-    function booleanExpression(node) {
+    function booleanExpression(node, depth = 0) {
+      if (depth > 128) fail('Boolean helper argument nesting exceeds the admitted bound', node);
       return !!control && isNumericBooleanExpression(node, (name, callNode) =>
-        callResultType(callNode, environment.has(name), callNode.arguments.map(arg => arrayReferences.type(arg) ?? 'f64')) === 'boolean',
-      0, name => environment.get(name)?.boolean === true);
+        callResultType(callNode, environment.has(name), callNode.arguments.map(arg => arrayReferences.type(arg) ??
+          (booleanExpression(arg, depth + 1) ? 'boolean' : 'f64'))) === 'boolean',
+      depth, name => environment.get(name)?.boolean === true);
+    }
+    function helperCall(node, depth = 0, resultUsed = true) {
+      return call(node, arg => booleanExpression(arg) ? [...condition(arg, depth + 1), 0xb8] : expression(arg, depth + 1),
+        environment.has(node.callee.name), owner, loopDepth, arrayArgument, resultUsed, booleanExpression);
     }
     const reboundParameters = reboundArrayParameters(fn, owner.parameterTypes), referenceInitializers = [];
     for (const param of fn.params) if (reboundParameters.has(param.name)) {
@@ -322,7 +329,7 @@ export function createScalarHelperCompiler(helperSources, fail, intrinsics = nul
         const intrinsic = intrinsics?.call(node, arg => expression(arg, depth + 1),
           environment.has('Math') || helperSources.has('Math'), () => owner.wasmTypes.length + localCount++);
         if (intrinsic) return intrinsic;
-        return call(node, arg => expression(arg, depth + 1), environment.has(node.callee.name), owner, loopDepth, arrayArgument);
+        return helperCall(node, depth);
       }
       fail(`Scalar helper expression ${node.type} is not closed`, node);
     }
@@ -333,8 +340,7 @@ export function createScalarHelperCompiler(helperSources, fail, intrinsics = nul
         return [...get(lookup(node, false, true)), 0xab];
       if (isNumericBooleanSearchCall(node)) return [...search(node, depth), 0xab];
       if (node.type === 'CallExpression' && node.callee.type === 'Identifier')
-        return [...number(0), ...call(node, arg => expression(arg, depth + 1), environment.has(node.callee.name),
-          owner, loopDepth, arrayArgument, 'predicate'), 0x99, 0x63];
+        return [...number(0), ...helperCall(node, depth, 'predicate'), 0x99, 0x63];
       if (node.type === 'BinaryExpression' && Object.hasOwn(COMPARE, node.operator)) {
         if (['===', '!=='].includes(node.operator)) {
           const left = booleanExpression(node.left), right = booleanExpression(node.right);
@@ -533,7 +539,7 @@ export function createScalarHelperCompiler(helperSources, fail, intrinsics = nul
             if (bulk) { bytes.push(...bulk); }
             else if (reduced) { bytes.push(...reduced, 0x1a); }
             else if (update?.type === 'CallExpression' && update.callee.type === 'Identifier') {
-              bytes.push(...call(update, arg => expression(arg), environment.has(update.callee.name), owner, loopDepth, arrayArgument, false));
+              bytes.push(...helperCall(update, depth, false));
             } else if (control && update?.type === 'SequenceExpression') {
               bytes.push(...effects(update, depth + 1));
             } else if (update?.type === 'UpdateExpression' && ['++', '--'].includes(update.operator)) {

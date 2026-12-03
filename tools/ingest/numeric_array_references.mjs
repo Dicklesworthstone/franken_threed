@@ -212,7 +212,7 @@ export function createArrayReferenceCompiler({resolveArray, allocateLocal, condi
  * by the caller and every assignment still passes the closed compiler.
  */
 export function reboundArrayParameters(fn, parameterTypes) {
-  const arrays = new Set(fn.params.filter((_param, index) => parameterTypes[index] !== 'f64').map(param => param.name));
+  const arrays = new Set(fn.params.filter((_param, index) => !['f64', 'boolean'].includes(parameterTypes[index])).map(param => param.name));
   const rebound = new Set(), pending = [fn.body];
   while (pending.length && arrays.size) {
     const node = pending.pop();

@@ -162,15 +162,15 @@ function indexedManifest(manifest) {
   let writes = false;
   manifest.parameters.forEach((param, index) => {
     if (!param || typeof param.name !== 'string' || names.has(param.name) ||
-        !(integerAbi ? param.type === 'f64' || hasOwn(ARRAY_TYPES, param.type)
+        !(generalControl && param.type === 'boolean') && !(integerAbi ? param.type === 'f64' || hasOwn(ARRAY_TYPES, param.type)
           : ['f64', 'f32[]', 'f64[]', 'u16[]', 'u32[]'].includes(param.type)) ||
         typeof param.read !== 'boolean' || typeof param.write !== 'boolean' || param.access !== undefined ||
-        (param.type === 'f64' && (param.read || param.write)) ||
+        (['f64', 'boolean'].includes(param.type) && (param.read || param.write)) ||
         (param.write && (!param.read || (!integerAbi && !['f32[]', 'f64[]'].includes(param.type))))) {
       refuse('KERNEL_ABI_MISMATCH', 'Invalid checked-index parameter');
     }
     names.add(param.name);
-    if (param.type !== 'f64') arrays.push(index);
+    if (hasOwn(ARRAY_TYPES, param.type)) arrays.push(index);
     writes ||= param.write;
     Object.freeze(param);
   });
@@ -677,6 +677,9 @@ export function instantiateNumericKernel(bytes, {
       const param = manifest.parameters[i];
       if (param.type === 'f64') {
         if (typeof args[i] !== 'number') refuse('KERNEL_SCALAR_TYPE', `${param.name} must be a number without coercion`);
+      } else if (param.type === 'boolean') {
+        if (typeof args[i] !== 'boolean') refuse('KERNEL_SCALAR_TYPE', `${param.name} must be a boolean without coercion`);
+        values[i] = args[i] ? 1 : 0;
       } else {
         records.push({ ...arrayInfo(args[i], param, boundSet.has(i), manifest.typedArrayMethods), param, index: i });
       }
@@ -809,7 +812,7 @@ export function instantiateNumericKernel(bytes, {
       if (captureGuard && !captureGuard()) refuse('KERNEL_CAPTURE_BINDING', 'A live numeric helper capture changed');
       if (manifest.typedArrayMethods) for (let i = 0; i < manifest.parameters.length; i++) {
         const param = manifest.parameters[i];
-        if (param.type !== 'f64') arrayInfo(args[i], param, boundSet.has(i), manifest.typedArrayMethods);
+        if (hasOwn(ARRAY_TYPES, param.type)) arrayInfo(args[i], param, boundSet.has(i), manifest.typedArrayMethods);
       }
       result = execute(...prepared.values, ...prepared.counts);
       if (manifest.version >= 5 && manifest.resultType === 'f64' && typeof result !== 'number') {

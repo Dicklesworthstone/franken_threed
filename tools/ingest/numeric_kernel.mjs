@@ -167,7 +167,7 @@ export function compileNumericKernel(source, {
   }
   if (!Array.isArray(parameterTypes) || parameterTypes.length !== fn.params.length ||
       parameterTypes.length > 64 ||
-      parameterTypes.some(type => type !== 'f64' && !arrayTypes.includes(type))) {
+      parameterTypes.some(type => type !== 'f64' && !(generalControl && type === 'boolean') && !arrayTypes.includes(type))) {
     fail('Supply one numeric ABI type per parameter (at most 64); integer arrays require checkedIndexing', fn, 'INVALID_KERNEL_ABI');
   }
   const params = new Map();
@@ -194,7 +194,7 @@ export function compileNumericKernel(source, {
   // prefix ABI, an indirect access is checked against its OWN view, not the
   // loop bound or the shared Wasm allocation. Legacy signatures are unchanged.
   if (checkedIndexing) for (const param of params.values()) {
-    if (param.type !== 'f64') bounds.set(param.name, params.size + bounds.size);
+    if (arrayTypes.includes(param.type)) bounds.set(param.name, params.size + bounds.size);
   }
   const passes = new Map(loops.map(node => {
     const init = node.init;
@@ -300,9 +300,9 @@ export function compileNumericKernel(source, {
   let controlDepth = 0, callbackReturnDepth = null, callbackPredicate = null, callbackResult = null;
   const mutableLocals = new Set();
   // Local types are lexical compiler facts, not Number coercions. Boolean
-  // cells use the existing f64 local allocator but cannot enter arithmetic,
-  // array stores or the public Number parameter ABI.
-  const booleanLocals = new Set();
+  // cells use f64 slots but cannot enter arithmetic or array stores. Public
+  // Boolean parameters have a distinct strict runtime guard before packing.
+  const booleanLocals = new Set([...params.values()].filter(param => param.type === 'boolean').map(param => param.index));
   const scalarWrites = new Set();
   const reads = new Set();
   const writes = new Set();
@@ -312,12 +312,13 @@ export function compileNumericKernel(source, {
   let inLoop = false;
   const arrayReferences = createArrayReferenceCompiler({resolveArray:helperArray,
     allocateLocal:() => temporaryBase + temporaryCount++, condition, expression, control, fail, enabled:checkedIndexing});
-  function booleanExpression(node) {
+  function booleanExpression(node, depth = 0) {
+    if (depth > 128) fail('Boolean argument nesting exceeds the admitted bound', node);
     return generalControl && isNumericBooleanExpression(node, (name, callNode) =>
       helperCompiler.callResultType(callNode, params.has(name) || temporaries.has(name) ||
         name === indexName || name === fn.id.name,
-      callNode.arguments.map(arg => arrayReferences.type(arg) ?? 'f64')) === 'boolean',
-    0, name => temporaries.has(name) && booleanLocals.has(temporaries.get(name)));
+      callNode.arguments.map(arg => arrayReferences.type(arg) ?? (booleanExpression(arg, depth + 1) ? 'boolean' : 'f64'))) === 'boolean',
+    depth, name => temporaries.has(name) ? booleanLocals.has(temporaries.get(name)) : params.get(name)?.type === 'boolean');
   }
   const reboundParameters = reboundArrayParameters(fn, parameterTypes), referenceInitializers = [];
   // Counted-prefix loops cache their bound. Rebinding that parameter can change
@@ -417,10 +418,11 @@ export function compileNumericKernel(source, {
     } };
   }
   function helperCall(node, depth = 0, resultUsed = true) {
-    return helperCompiler.call(node, arg => expression(arg, depth + 1),
+    return helperCompiler.call(node, arg => booleanExpression(arg)
+      ? [...condition(arg, depth + 1), 0xb8] : expression(arg, depth + 1),
       params.has(node.callee.name) || temporaries.has(node.callee.name) ||
       node.callee.name === indexName || node.callee.name === fn.id.name,
-      null, generalDepth, arg => arrayReferences.argument(arg), resultUsed);
+      null, generalDepth, arg => arrayReferences.argument(arg), resultUsed, booleanExpression);
   }
   function binary(operator, left, right) {
     return emitBitwiseBinary(operator, left, right, () => temporaryBase + temporaryCount++)
@@ -565,6 +567,8 @@ export function compileNumericKernel(source, {
     if (node.type === 'Literal' && typeof node.value === 'boolean') return [0x41, Number(node.value)];
     if (node.type === 'Identifier' && temporaries.has(node.name) && booleanLocals.has(temporaries.get(node.name)))
       return [...get(temporaries.get(node.name)), 0xab];
+    if (node.type === 'Identifier' && !temporaries.has(node.name) && params.get(node.name)?.type === 'boolean')
+      return [...get(params.get(node.name).index), 0xab];
     if (isNumericBooleanSearchCall(node)) return [...search(node, depth), 0xab];
     if (node.type === 'CallExpression' && node.callee.type === 'Identifier')
       return [...number(0), ...helperCall(node, depth, 'predicate'), 0x99, 0x63];
@@ -611,7 +615,7 @@ export function compileNumericKernel(source, {
       return local;
     }
     const param = params.get(node.name);
-    if (param?.type === 'f64') return param.index;
+    if (param?.type === 'f64' || param?.type === 'boolean') return param.index;
     fail(`Unresolved or non-scalar assignment ${node.name}`, node);
   }
 
@@ -1021,7 +1025,7 @@ export function compileNumericKernel(source, {
     ...(integerAbi ? { integerSemantics: 'ecmascript-integer-elements-v1' } : {}),
     automaticRouteAdmission: false,
   };
-  const types = [...parameterTypes.map(type => type === 'f64' ? F64 : I32), ...Array(bounds.size).fill(I32)];
+  const types = [...parameterTypes.map(type => ['f64', 'boolean'].includes(type) ? F64 : I32), ...Array(bounds.size).fill(I32)];
   const locals = generalControl ? [] : [[...u32(loops.length), I32]];
   if (temporaryCount) locals.push([...u32(temporaryCount), F64]);
   const body = intrinsics.link([

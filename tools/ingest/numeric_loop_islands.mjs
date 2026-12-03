@@ -10,7 +10,7 @@ import {NumericKernelCompileError} from './numeric_kernel.mjs';
 import {discoverNumericStorageHints} from './numeric_storage_hints.mjs';
 import {discoverNumericArrayParameters, isNumericBulkCall} from './numeric_loop_discovery.mjs';
 import {isNumericForEachCall, isNumericReductionCall, isNumericSearchCall,
-  numericForEachCallbackBody, numericReductionCallbackBody} from './numeric_typed_array_ops.mjs';
+  numericForEachCallbackBody, numericReductionCallbackBody, isNumericBooleanExpression} from './numeric_typed_array_ops.mjs';
 
 const FUNCTIONS = new Set(['FunctionDeclaration', 'FunctionExpression', 'ArrowFunctionExpression']);
 const LOOPS = new Set(['ForStatement', 'ForOfStatement', 'WhileStatement', 'DoWhileStatement']);
@@ -215,6 +215,38 @@ function outputOnlyScalars(loop, scalarOutputs) {
   return overwritten;
 }
 
+// A bounded fallback proposal, not a type proof. Only assignments to the actual
+// outer bindings propose Boolean slots; inner lexical shadows do not. The
+// whole kernel must still compile with consistent types, and incoming values
+// are guarded at every invocation. Existing Number-state kernels keep priority.
+function booleanStateKinds(loop, scalarOutputs, bindings) {
+  const outputs = new Set(scalarOutputs), writes = [], booleans = new Set();
+  walk.fullAncestor(loop, (node, _state, ancestors) => {
+    let target, value;
+    if (node.type === 'AssignmentExpression' && node.operator === '=') {
+      target = node.left; value = node.right;
+    } else if (node.type === 'VariableDeclarator' && ancestors.at(-2)?.kind === 'var') {
+      target = node.id; value = node.init;
+    }
+    if (target?.type !== 'Identifier' || !outputs.has(target.name) || !value) return;
+    if (ancestors.slice(0, -1).some(scope => {
+      const kind = bindings(scope, node).get(target.name);
+      return kind !== undefined && kind !== 'var';
+    })) return;
+    writes.push({name:target.name, value});
+  });
+  // Flags may be copied between outer slots. At most one new slot per pass is
+  // needed; this cannot grow into a power set of possible state layouts.
+  for (let pass = 0; pass < scalarOutputs.length; pass++) {
+    const before = booleans.size;
+    for (const {name, value} of writes)
+      if (isNumericBooleanExpression(value, () => false, 0, name => booleans.has(name)))
+        booleans.add(name);
+    if (booleans.size === before) break;
+  }
+  return booleans.size ? scalarOutputs.map(name => booleans.has(name) ? 'boolean' : 'number') : null;
+}
+
 /**
  * Plan disjoint statement replacements in the ORIGINAL parsed source unit.
  * Called after whole-function discovery so its admitted regions keep priority.
@@ -307,8 +339,7 @@ export function planNumericLoopIslands(source, {
     const inputs = captures.filter(name => !scalarOutputs.includes(name));
     const stateName = scalarOutputs.length ? fresh('loop_state') : null;
     const parameters = [...inputs, ...(stateName ? [stateName] : []), ...(lifted?.parameters ?? [])];
-    const prologue = scalarOutputs.map((name, i) => `let ${name} = ${stateName}[${i}];`).join('\n');
-    const epilogue = scalarOutputs.map((name, i) => `${stateName}[${i}] = ${name};`).join('\n');
+    let stateKinds = null;
     const functionName = fresh('loop_kernel');
     const varEdits = [...varInitializers].sort((a, b) => b.start - a.start).map(declaration => {
       const assignments = declaration.declarations.filter(d => d.init)
@@ -318,22 +349,34 @@ export function planNumericLoopIslands(source, {
     let body = lifted ? lifted.rewrite(node.start, node.end, varEdits) : source.slice(node.start, node.end);
     if (!lifted) for (const edit of varEdits)
       body = body.slice(0, edit.start - node.start) + edit.text + body.slice(edit.end - node.start);
-    const kernelSource = `function ${functionName}(${parameters.join(',')}) {\n${prologue}\n${body}\n${epilogue}\n}`;
+    const kernelSource = () => {
+      const prologue = scalarOutputs.map((name, i) =>
+        `let ${name} = ${stateName}[${i}]${stateKinds?.[i] === 'boolean' ? ' !== 0' : ''};`).join('\n');
+      const epilogue = scalarOutputs.map((name, i) =>
+        `${stateName}[${i}] = ${name}${stateKinds?.[i] === 'boolean' ? ' ? 1 : 0' : ''};`).join('\n');
+      return `function ${functionName}(${parameters.join(',')}) {\n${prologue}\n${body}\n${epilogue}\n}`;
+    };
     const parameterTypes = parameters.map(name => arrays.has(name) || name === stateName ||
       lifted?.arrayParameters.has(name) ? 'f64[]' : 'f64');
-    const compile = types => compileNumericCandidate(kernelSource, {
+    const compile = types => compileNumericCandidate(kernelSource(), {
       parameterTypes:types, helperSources:lifted?.helperSources ?? helperSources,
       allowMath:usesMath || helperSources.size > 0, generalControl:true,
       maxMemoryPages, maxIterations, sourceName:`${sourceName}:loop@${node.start}`,
     });
-    let artifact;
-    try {
-      artifact = compile(parameterTypes);
-      if (artifact.manifest.resultType !== 'void') throw new Error('Loop compiler produced a non-void result');
-    } catch (error) {
-      if (!(error instanceof NumericKernelCompileError)) throw error;
-      item.reason=error.code; item.detail=error.message; continue;
+    let artifact, refused;
+    const booleanKinds = stateName ? booleanStateKinds(node, scalarOutputs, bindings) : null;
+    for (const kinds of booleanKinds ? [null, booleanKinds] : [null]) {
+      stateKinds = kinds;
+      try {
+        artifact = compile(parameterTypes);
+        if (artifact.manifest.resultType !== 'void') throw new Error('Loop compiler produced a non-void result');
+        break;
+      } catch (error) {
+        if (!(error instanceof NumericKernelCompileError)) throw error;
+        refused = error;
+      }
     }
+    if (!artifact) { item.reason=refused.code; item.detail=refused.message; continue; }
     const params=artifact.manifest.parameters;
     const captureNames = new Map(lifted?.parameters.map((name, i) => [name, lifted.captures[i]]));
     const layouts=hints([{arguments:parameters.map(name =>
@@ -383,10 +426,13 @@ export function planNumericLoopIslands(source, {
       // source must fall back before any native array publication. The comma
       // expression ignores only its old value, without coercion or property access.
       const result=fresh('loop_result'), values=[...inputs,
-        ...scalarOutputs.map(name => outputOnly.has(name) ? `(${name}, 0)` : name)].join(',');
-      const publish=scalarOutputs.map((name,i) => `${name} = ${result}[${i}];`).join('\n');
+        ...scalarOutputs.map((name,i) => outputOnly.has(name)
+          ? `(${name}, ${stateKinds?.[i] === 'boolean' ? 'false' : '0'})` : name)].join(',');
+      const publish=scalarOutputs.map((name,i) =>
+        `${name} = ${result}[${i}]${stateKinds?.[i] === 'boolean' ? ' !== 0' : ''};`).join('\n');
+      const stateContract = stateKinds ? `, ${JSON.stringify(stateKinds)}` : '';
       const prefix =
-        `{ const ${result} = ${stateDispatchName}(${token}, () => [${values}], ${scalarOutputs.length}, ${mathResolver});\n` +
+        `{ const ${result} = ${stateDispatchName}(${token}, () => [${values}], ${scalarOutputs.length}, ${mathResolver}${stateContract});\n` +
         `if (${result} === null) {\n`;
       edits.push({start:node.start,end:node.end,retainedOffset:prefix.length,text:
         prefix + `${source.slice(node.start,node.end)}\n} else {\n${publish}\n} }`});
@@ -406,7 +452,9 @@ export function planNumericLoopIslands(source, {
       ...(lifted ? {helperCaptures:[...lifted.captures],
         helperCaptureSemantics:lifted.arrayParameters.size ? 'live-readonly-module-bindings' : 'live-readonly-module-numbers',
         ...(lifted.arrayParameters.size ? {helperCaptureKinds:[...lifted.captureKinds]} : {})} : {}),
-      ...(stateName ? {scalarOutputs:[...scalarOutputs], scalarOutputSemantics:'mutable-lexical-f64-publication'} : {}),
+      ...(stateName ? {scalarOutputs:[...scalarOutputs],
+        scalarOutputSemantics:stateKinds ? 'mutable-lexical-boolean-and-number-publication' : 'mutable-lexical-f64-publication',
+        ...(stateKinds ? {scalarOutputKinds:[...stateKinds]} : {})} : {}),
       ...(outputOnly.size ? {outputOnlyScalars:[...outputOnly]} : {}),
       storageSemantics:'same-type-alias-preserving-v1', guardFallback:'original-loop-in-place',
       controlSemantics:artifact.manifest.controlSemantics, maxIterations:artifact.manifest.maxIterations,

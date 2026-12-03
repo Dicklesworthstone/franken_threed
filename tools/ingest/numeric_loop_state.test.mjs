@@ -253,10 +253,16 @@ for(const source of [
   const a=new Float64Array([1,2]);assert.throws(()=>candidate.tick(a),TypeError);assert.deepEqual([...a],[2,2]);
 });
 
-test('scalar type changes cannot silently turn booleans into numeric observations',async()=>{
+test('scalar type changes cannot silently turn booleans into numeric observations',async t=>{
+  const counts=observe(t);
   const source=`export const tick=a=>{let result=0;for(let i=0;i<a.length;i++)result=a[i]>0;return result;};`;
   const built=compile(source),candidate=await load(built.code);
-  assert.equal(built.report.compiledKernels,0);assert.equal(candidate.tick(new Float64Array([1])),true);
+  assert.equal(built.report.compiledKernels,1);
+  // The Boolean profile may compile, but a current Number must retain source
+  // execution, including its Number result when the loop takes zero trips.
+  assert.equal(candidate.tick(new Float64Array()),0);
+  assert.equal(candidate.tick(new Float64Array([1])),true);
+  assert.equal(counts.calls,0);
 });
 
 test('mutable scalar TDZ stays unobserved until a source statement actually reads it',async()=>{

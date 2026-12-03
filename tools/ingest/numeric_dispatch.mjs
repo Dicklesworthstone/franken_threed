@@ -126,7 +126,7 @@ export function createNumericDispatch(
       !Array.isArray(variant.parameterTypes) ||
       variant.parameterTypes.length > 64 ||
       variant.parameterTypes.some(
-        (type) => type !== "f64" && !hasOwn(ARRAY_TAGS, type),
+        (type) => !["f64", "boolean"].includes(type) && !hasOwn(ARRAY_TAGS, type),
       )
     ) {
       throw new TypeError("Invalid numeric dispatch alternative ABI");
@@ -151,6 +151,7 @@ function matches(types, args) {
     return types.every((type, index) =>
       type === "f64"
         ? typeof args[index] === "number"
+        : type === "boolean" ? typeof args[index] === "boolean"
         : apply(typedTag, args[index], []) === ARRAY_TAGS[type],
     );
   } catch {
@@ -386,23 +387,30 @@ export function numericLoopDispatchDiagnostics(token) {
 const LoopStateArray = Float64Array;
 
 /**
- * Compiler-only variant for loops updating outer numeric counters/reductions.
- * Captures end with stateCount current primitive Numbers. No coercion, global
+ * Compiler-only variant for loops updating outer counters, reductions or flags.
+ * Captures end with stateCount current primitive Numbers or explicitly tagged
+ * Booleans. Older callers omit stateKinds and retain Number-only behavior. No coercion, global
  * property access or state publication is allowed while evaluating captures.
  * Null means run the original statements; a non-null private f64 result means
  * the generated caller must assign its scalar outputs without yielding.
  */
-export function dispatchNumericStateLoop(token, resolveCaptures, stateCount, resolveMath = null) {
+export function dispatchNumericStateLoop(token, resolveCaptures, stateCount, resolveMath = null, stateKinds = null) {
   if (typeof stateCount !== "number" || !(stateCount > 0 && stateCount <= 64 && stateCount % 1 === 0))
     return null;
+  if (stateKinds !== null) {
+    if (!isArray(stateKinds) || stateKinds.length !== stateCount) return null;
+    for (let i = 0; i < stateCount; i++)
+      if (stateKinds[i] !== 'number' && stateKinds[i] !== 'boolean') return null;
+  }
   let state = null;
   const completed = dispatchNumericLoop(token, () => {
     const args = resolveCaptures(), start = args.length - stateCount;
     if (start < 0) throw retainedLoop;
     for (let i = start; i < args.length; i++)
-      if (typeof args[i] !== "number") throw retainedLoop;
+      if (typeof args[i] !== (stateKinds?.[i - start] ?? 'number')) throw retainedLoop;
     state = new LoopStateArray(stateCount);
-    for (let i = 0; i < stateCount; i++) state[i] = args[start + i];
+    for (let i = 0; i < stateCount; i++) state[i] = stateKinds?.[i] === 'boolean'
+      ? args[start + i] ? 1 : 0 : args[start + i];
     // args is a fresh compiler-created literal, never an application array.
     args.length = start;
     args[start] = state;

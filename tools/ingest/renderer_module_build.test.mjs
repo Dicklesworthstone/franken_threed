@@ -78,6 +78,44 @@ function fileslice(f, name, span) {
   return fs.readFileSync(path.join(f.dir, name), 'utf8').slice(span.start.offset, span.end.offset);
 }
 
+test('emitted native applications preserve state reset errors and deprecated output queries through helpers', async t => {
+  host(t);
+  const f = fixture({
+    'renderer.mjs': `import {WebGPURenderer, FloatType} from 'three';
+      export function create() { return new WebGPURenderer({outputBufferType:FloatType}); }`,
+    'state.mjs': `export function observe(renderer) {
+      let error;
+      try { renderer.resetState(); } catch (caught) { error=[caught.name,caught.message]; }
+      return [renderer.getColorBufferType(),renderer.getOutputBufferType(),error];
+    }`,
+    'main.mjs': `import {create} from './renderer.mjs'; import {observe} from './state.mjs';
+      const renderer=create(); export const observed=observe(renderer);
+      export const native=renderer.isF3DRenderer===true;
+      export const dispose=()=>renderer.dispose();`,
+  });
+  const result = await buildApplication(f.entry, path.join(f.dir, 'candidate'), {routeWebGPURenderer:true});
+  assert.equal(result.rendererRoute.routed, true, result.rendererRoute.reason);
+  assert.deepEqual(result.rendererRoute.decisions.map(site => site.route), ['general-webgpu']);
+  const warnings = [], warn = console.warn;
+  console.warn = (...args) => warnings.push(args.join(' '));
+  let candidate;
+  try {
+    // The unchanged helper runs against the actual pinned source constructor.
+    // Only the candidate needs a full emitted graph for this routing regression.
+    const T = await import(new URL('build/three.webgpu.js', upstream).href);
+    const {observe} = await import(pathToFileURL(path.join(f.dir, 'state.mjs')).href);
+    const source = new T.WebGPURenderer({outputBufferType:T.FloatType});
+    const reference = {native:source.isF3DRenderer===true, observed:observe(source)};
+    candidate = await import(pathToFileURL(path.join(f.dir, 'candidate', result.entryFiles[0])).href);
+    assert.equal(reference.native, false); assert.equal(candidate.native, true);
+    assert.deepEqual(candidate.observed, reference.observed);
+    assert.equal(candidate.observed[0], candidate.observed[1]);
+    assert.match(candidate.observed[2][1], /resetState.*before the backend is initialized/);
+    assert.equal(warnings.length, 2, 'each independent source module instance emits its warning');
+    assert.equal(warnings[0], warnings[1]);
+  } finally { console.warn = warn; await candidate?.dispose(); }
+});
+
 test('mixed imported consumers retain source until shared resource ownership is proved', async () => {
   const f = fixture({
     'setup.mjs': 'export function setup(r) { r.setSize(24,16,false); }',

@@ -116,7 +116,7 @@ export function discoverNumericStorageHints(ast) {
     };
     for (const site of sites.slice(0, 256)) {
       if (site.arguments.length !== parameters.length || site.arguments.some(arg => arg.type === 'SpreadElement')) continue;
-      const masks = parameters.map((param, i) => param.type === 'f64' ? 0 : mask(site.arguments[i]));
+      const masks = parameters.map((param, i) => ['f64', 'boolean'].includes(param.type) ? 0 : mask(site.arguments[i]));
       if (exhausted) return [];
       // Preserve existing float-only layout order unless a new caller needs
       // concrete mixed storage, such as hidden captured geometry buffers.
@@ -125,7 +125,7 @@ export function discoverNumericStorageHints(ast) {
         let tuples = [[]];
         for (let i = 0; i < parameters.length; i++) {
           const param = parameters[i];
-          const choices = param.type === 'f64' ? ['f64'] : masks[i]
+          const choices = ['f64', 'boolean'].includes(param.type) ? [param.type] : masks[i]
             ? TYPES.filter((type, bit) => masks[i] & (1 << bit)) : [param.write ? write : read];
           const next = [];
           for (const tuple of tuples) for (const type of choices) {
