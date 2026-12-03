@@ -5,6 +5,7 @@ import * as acorn from 'acorn';
 import * as walk from 'acorn-walk';
 import {sourceBlob} from './marching_cubes_specialization.mjs';
 import {normalClasses,normalMethod} from './geometry_normals_compile.mjs';
+import {geometryNormalSourceRole} from './geometry_normals_specialization.mjs';
 import {compileNumericKernel} from './numeric_kernel.mjs';
 
 const skeletonBlob='31384a9bcd40eb0b57063eeb1f1434dccb39ce82';
@@ -95,6 +96,9 @@ export function specializeSkeletonUpdate(source,{runtimeModule,matrixSource,maxM
  * and arbitrary values still fail the runtime object/attribute guards. */
 export function specializeSkeletonArrayWitnesses(source,{runtimeModule}={}) {
   if(!['Skeleton','SkinnedMesh','morphAttributes'].some(name=>source.includes(name))||skeletonUpdateSourceRole(source))return unchanged();
+  // Its whole-method replacements own nested allocations; original-coordinate
+  // array insertions inside those spans cannot be composed independently.
+  if(geometryNormalSourceRole(source)==='geometry')return unchanged();
   let ast;try{ast=acorn.parse(source,{ecmaVersion:'latest',sourceType:'module'});}catch{return unchanged();}
   let dynamic=false;walk.simple(ast,{CallExpression(node){if(node.callee.type==='Identifier'&&node.callee.name==='eval')dynamic=true;}});
   if(dynamic)return unchanged();
