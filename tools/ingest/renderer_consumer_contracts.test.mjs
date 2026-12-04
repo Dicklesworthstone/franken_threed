@@ -464,6 +464,49 @@ const passContract = verifiedRendererConsumerContracts(new Map(Object.entries(pa
 assert.ok(passContract);
 const inspectPass = body => analyzeModuleAst(passImports + passSetup + body, 'file:///application.js', {}, passContract).routing_facts;
 
+test('HDR setEffects retains closed source pass chains and conditional disabling', async () => {
+  for (const body of [
+    'renderer.setEffects([effect]);',
+    'renderer.setEffects([mask, effect, new Unmask()]);',
+    'renderer.setEffects(enabled ? [effect] : null);',
+    'renderer["setEffects"](enabled ? [effect] : []);',
+    'const local = effect; renderer.setEffects([local]);',
+    'renderer.setEffects((update(), [effect]));',
+    'renderer.setEffects([]); renderer.setEffects(null); renderer.setEffects();',
+  ]) assert.deepEqual(inspectPass(body).escapes, [], body);
+  const graph = await buildModuleGraph(passFixture('renderer.setEffects([effect]); renderer.render(scene, camera);').entry);
+  assert.equal(evaluateGraphRoutes(graph, decideRendererRoute, environment)[0].decision.route, 'general-webgpu');
+  const facts = analyzeModuleAst(passImports + passSetup + 'renderer.setEffects([effect]);', 'file:///application.js').routing_facts;
+  assert.equal(facts.has_opaque_gl_escapes, true, 'source identity must be verified before accepting a pass receiver');
+});
+
+test('HDR effect ownership refuses mutable arrays, custom passes and receiver overrides', () => {
+  for (const body of [
+    'renderer.setEffects([plugin]);',
+    'renderer.setEffects([new CustomPass()]);',
+    'renderer.setEffects(enabled ? [effect] : plugin);',
+    'renderer.setEffects([effect, ...extra]);',
+    'renderer.setEffects([...[]]);',
+    'renderer.setEffects([, effect]);',
+    'renderer.setEffects(...args);',
+    'renderer.setEffects([effect], extra);',
+    'const effects = [effect]; renderer.setEffects(effects); effects.push(plugin);',
+    'const effects = [effect]; renderer.setEffects(effects); plugin(effects);',
+    'renderer.setEffects([effect]); effect.render = plugin;',
+    'renderer.setEffects([effect]); ShaderPass.prototype.render = plugin;',
+    'renderer.setEffects = plugin; renderer.setEffects([effect]);',
+    '({method: renderer.setEffects} = plugin); renderer.setEffects([effect]);',
+    '[renderer.setEffects] = callbacks; renderer.setEffects([effect]);',
+    'for (renderer.setEffects of callbacks) {} renderer.setEffects([effect]);',
+    'for (renderer.setEffects in callbacks) {} renderer.setEffects([effect]);',
+    'delete renderer.setEffects; renderer.setEffects([effect]);',
+    'const gpu = new THREE.WebGPURenderer(); gpu.setEffects([effect]);',
+    'let owner = renderer; owner = plugin; owner.setEffects([effect]);',
+    'const unused = [effect]; renderer.setEffects([]);',
+  ]) assert.equal(decideRendererRoute({constructorName: 'WebGLRenderer', analysis: inspectPass(body), ...environment}).route,
+    'exact-backend', body);
+});
+
 test('the original H6 graph routes its closed standard-pass chain with three source-verified transforms', async () => {
   const h6 = await buildModuleGraph(fileURLToPath(new URL('examples/webgl_postprocessing_advanced.html', upstream)));
   assert.deepEqual(extractGraphRoutingFacts(h6).escapes, []);

@@ -1062,6 +1062,71 @@ Native WebGPU custom output operators remain unsupported.
 source edits, shader hooks, bypasses and queued transitions. These are compiler
 and recording-device checks, not rasterized-pixel or performance measurements.
 
+## Floating-point WebGL output and renderer effects
+
+`createWebGLRendererClass(THREE)` admits `outputBufferType: HalfFloatType` and
+`FloatType`. Its output owner follows the pinned `WebGLOutput` sequence: render
+the scene into working-linear floating-point storage, run the selected effects
+through half-float ping-pong targets, then draw the source `RawShaderMaterial`
+for tone mapping and output transfer. The ordinary program compiler translates
+that shader into WGSL, including its exposure uniform. All scene, effect and
+output draws execute through the new WebGPU owner. Intermediate quantization
+and sampling boundaries remain distinct; no effect is fused.
+
+`renderer.setEffects(effects)` accepts the standard source pass chain. The first
+`isRenderPass` effect owns the scene draw, even when that effect is disabled;
+otherwise the renderer supplies the scene image. Effects run in source order,
+skip `enabled === false`, and swap only when `needsSwap !== false`. They receive
+the source's undefined delta time. `NoToneMapping` with no effects bypasses this
+output owner, and explicit offscreen targets retain their ordinary rendering
+path. Setting effects on the default byte-output renderer emits the source
+error; including an `OutputPass` emits the source warning about the automatic
+final conversion. Removing the chain with `null`, `undefined` or an empty array
+retains the source behavior.
+
+Construction-time routing admits fresh literal arrays of source-verified
+standard passes, including conditional disabling with `null`. Mutable or
+escaping effect arrays, custom pass receivers and replacement methods retain
+the exact backend; this is not a general exemption for callbacks receiving a
+renderer.
+
+The existing required-pass snapshots capture camera, object, material, shader
+uniform and shadow inputs before an effect restores or changes them. Changing
+effect uniforms, enabled state, output tone mapping or exposure between queued
+renders does not overwrite an earlier accepted frame. Recognized output-target
+resizes retain older image generations until queued scene writes and sampled
+effect/output reads finish. The multisampled scene image resolves before
+single-sampled effects, and renderer disposal releases private targets,
+geometry and material without disposing application-owned passes.
+
+This composition route currently requires ordinary callback-free scene and
+camera state. Scene/object/material render hooks, shader compilation hooks,
+custom sorting and unsupported capture shapes fail explicitly before output
+selection or effect callbacks begin. A first `RenderPass` combined with enabled
+renderer shadows still requires the source outer shadow lifecycle and is not
+admitted here. The source route remains necessary for those cases; the output
+owner does not move deferred hooks after effects or drop them. This restriction
+is separate from ordinary direct WebGL-authored rendering.
+
+`three_renderer_webgl_output.test.mjs` compares the helper's pass order, target
+swapping, resize notifications and final shader with pinned `WebGLOutput`, and
+records actual native draw descriptors and uniform bytes. Fifteen regressions
+cover both scene precisions, MSAA, signed backgrounds, queued controls and
+resize, first-pass suppression, diagnostics, removal, disposal and callback
+admission. `tests/e2e/webgpu_renderer/webgl_hdr_effects.mjs` performs the
+separate browser comparison against actual source WebGL canvas pixels.
+
+Chromium 158.0.8127.0 / SwiftShader passed 22 source/candidate checkpoints and
+55,296 RGBA bytes across both scene precisions. Twenty frames matched exactly;
+the resized effect frame for each precision had nine channel bytes differ by
+one, within the unchanged maximum channel tolerance of two. The run reported
+zero browser/GPU errors and exercised bypass, Reinhard/ACES/linear tone mapping,
+linear/sRGB output, one/two effects, disabled/non-swapping effects, a first
+RenderPass rendering a different scene, resize and effect removal. The runner
+uses a separate GPU process for canvas readback, as the native HDR runner does.
+This is software-adapter rendering evidence, not a physical-device performance
+result.
+
 ## Logarithmic depth for WebGL-authored programs
 
 `createWebGLRendererClass(THREE)` admits `logarithmicDepthBuffer: true` on

@@ -51,7 +51,7 @@ const selectorArray = (array, limit) => {
  * uniforms stay live. Hooks that could change selection during projection keep
  * their existing live-source path instead of being moved ahead of source work.
  */
-function captureSelections(three, root, {camera, overrideMaterial, exclusions, allowInstances, allowDeformations, allowLod, lodSource, maxNodes, maxMaterials, maxValues}) {
+function captureSelections(three, root, {camera, overrideMaterial, exclusions, allowInstances, allowDeformations, allowLod, allowEmpty, lodSource, maxNodes, maxMaterials, maxValues}) {
   const materials = new Map(), objects = new Map(), seen = new Set(), instances = new Set(), lods = new Set(), stack = [root];
   let values = 0;
   const claim = count => {
@@ -275,16 +275,16 @@ function captureSelections(three, root, {camera, overrideMaterial, exclusions, a
     claim(lods.size);
     for (const lod of lods) claim(data(lod, 'levels').length * 3);
   }
-  selection = objects.size ? {materials, objects, values, cameraSafe, excludedObjects, excludedRoots, instances, overrideMaterial, allowDeformations,
+  selection = objects.size || allowEmpty ? {materials, objects, values, cameraSafe, excludedObjects, excludedRoots, instances, overrideMaterial, allowDeformations,
     lods: allowLod ? lods : null, lodUpdate: lodSource?.update} : null;
   return selection;
 }
 
 export function captureThreeMaterialState(three, root, {overrideMaterial = null, nodeFrame = null,
-  selectionOnly = false, camera = null, exclusions = null, allowInstances = false, allowDeformations = false, allowLod = false, lodSource = null, maxNodes = 16384, maxMaterials = 16384, maxValues = 1048576} = {}) {
+  selectionOnly = false, camera = null, exclusions = null, allowInstances = false, allowDeformations = false, allowLod = false, allowEmpty = false, lodSource = null, maxNodes = 16384, maxMaterials = 16384, maxValues = 1048576} = {}) {
   if (![maxNodes, maxMaterials, maxValues].every(n => Number.isSafeInteger(n) && n >= 0) || !maxNodes || !maxMaterials)
     fail('LIMIT', 'Invalid material snapshot capacity');
-  if (selectionOnly) return captureSelections(three, root, {camera, overrideMaterial, exclusions, allowInstances, allowDeformations, allowLod, lodSource, maxNodes, maxMaterials, maxValues});
+  if (selectionOnly) return captureSelections(three, root, {camera, overrideMaterial, exclusions, allowInstances, allowDeformations, allowLod, allowEmpty, lodSource, maxNodes, maxMaterials, maxValues});
   const materials = new Map(), objects = new Map(), seen = new Set(), copies = new WeakMap(), stack = [root];
   const valuePrototypes = new Set(['Color', 'Vector2', 'Vector3', 'Vector4', 'Quaternion', 'Euler', 'Matrix3', 'Matrix4', 'Plane']
     .map(name => three[name]?.prototype).filter(Boolean));

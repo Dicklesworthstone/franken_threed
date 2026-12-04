@@ -1700,6 +1700,37 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
       call.type === "CallExpression" && call.callee.type === "MemberExpression" &&
       (closedConsumerValue(call.callee.object, COMPOSER) && staticPropertyNames(call.callee)?.every(name => ["addPass", "insertPass", "removePass"].includes(name)) && closedConsumerValue(argument, PASS) ||
         closedConsumerValue(call.callee.object, PASS) && staticPropertyNames(call.callee)?.every(name => name === "render") && kind(argument) & RENDERER && closedConsumerValue(argument, WEBGL)));
+  // WebGL's HDR output retains the actual effects array and calls each pass
+  // with its renderer. Admit a fresh literal chain of verified source passes,
+  // including a conditional disable, without publishing that array to another
+  // consumer that could later inject a native-context observer.
+  const closedEffects = (node, depth = 0) => {
+    if (!node || depth > 64) return false;
+    if (node.type === "Literal") return node.value === null;
+    if (node.type === "ArrayExpression") return node.elements.length <= 128 &&
+      node.elements.every(element => element && element.type !== "SpreadElement" && closedConsumerValue(element, PASS));
+    if (node.type === "SequenceExpression") return closedEffects(node.expressions.at(-1), depth + 1);
+    if (node.type === "ChainExpression") return closedEffects(node.expression, depth + 1);
+    if (node.type === "ConditionalExpression" || node.type === "LogicalExpression")
+      return closedEffects(node.consequent ?? node.left, depth + 1) && closedEffects(node.alternate ?? node.right, depth + 1);
+    return false;
+  };
+  const isEffectsCall = call => call.type === "CallExpression" && call.callee.type === "MemberExpression" &&
+    staticPropertyNames(call.callee)?.every(name => name === "setEffects") &&
+    closedConsumerValue(call.callee.object, WEBGL) && call.arguments.length <= 1 &&
+    (!call.arguments.length || closedEffects(call.arguments[0]));
+  const isEffectsArray = node => {
+    let value = node;
+    for (let depth = 0; depth < 64; depth++) {
+      const parent = parents.get(value);
+      if (!parent) return false;
+      if (parent.type === "ConditionalExpression" && (parent.consequent === value || parent.alternate === value) ||
+          parent.type === "LogicalExpression" || parent.type === "ChainExpression" ||
+          parent.type === "SequenceExpression" && parent.expressions.at(-1) === value) { value = parent; continue; }
+      return isEffectsCall(parent) && parent.arguments[0] === value;
+    }
+    return false;
+  };
   const isComputationInput = (call, argument, index) => index === 2 && call.type === "NewExpression" &&
     !call.arguments.some(value => value.type === "SpreadElement") && closedConsumerValue(call.callee, GPGPU_CTOR) &&
     kind(argument) & RENDERER && closedConsumerValue(argument, WEBGL);
@@ -1866,7 +1897,7 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
         report(node, "unclosed-pipeline-constructor");
       if (node.type === "CallExpression" && node.callee.type === "MemberExpression" &&
           kind(node.callee.object) & RENDERER &&
-          !staticPropertyNames(node.callee)?.every(name => admittedRendererMethod(node.callee.object, name)))
+          !staticPropertyNames(node.callee)?.every(name => admittedRendererMethod(node.callee.object, name)) && !isEffectsCall(node))
         report(node, "opaque-renderer-method");
       if (node.type === "CallExpression" && node.callee.type === "MemberExpression") {
         if (kind(node.callee.object) & CONTROLS && (!closedConsumerValue(node.callee.object, CONTROLS) ||
@@ -1980,6 +2011,8 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
     } else if (node.type === "MemberExpression" && kind(node.object) & RESOURCE) {
       const names = staticPropertyNames(node);
       if (!names) report(node, "unresolved-resource-member");
+      else if (kind(node.object) & RENDERER && names.includes("setEffects") && recordWrite(node))
+        report(node, "renderer-method-replacement");
       else if (kind(node.object) & RENDERER && names.some(name => name === "inspector" && consumerContract?.inspectors
           ? !closedConsumerValue(node.object, WEBGPU) || recordWrite(node) && !inspectorAttachment(parents.get(node))
           : nativeState.has(name) || name.startsWith("_")))
@@ -2017,7 +2050,7 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
           kind(node.value) & CANVAS && owner?.type === "NewExpression" &&
           owner.arguments[0] === object && kind(owner.callee) & CONSTRUCTOR)) report(node, "resource-container");
     } else if (node.type === "ArrayExpression") {
-      if (node.elements.some(element => kind(element?.argument ?? element) & RESOURCE)) report(node, "resource-container");
+      if (node.elements.some(element => kind(element?.argument ?? element) & RESOURCE) && !isEffectsArray(node)) report(node, "resource-container");
     } else if (node.type === "SpreadElement" && kind(node.argument) & RESOURCE) report(node, "resource-container");
     else if (classes.has(node.type) && kind(node.superClass) & ALL_CONSTRUCTORS) report(node, "renderer-subclass");
   }

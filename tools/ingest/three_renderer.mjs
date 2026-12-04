@@ -42,7 +42,8 @@ import {captureThreeMaterialState, captureThreeLodSource} from './three_material
 import {createThreePassInstances} from './three_pass_instances.mjs';
 import {createThreePassShadows} from './three_pass_shadows.mjs';
 import {threeWebGPUStencilValue} from './three_program_stencil.mjs';
-import {registerThreePassState, captureThreePassState, finishThreePassState, requiresThreePassCamera, getThreePassExcludedObjects} from './three_pass_state.mjs';
+import {registerThreePassState, captureThreePassState, finishThreePassState, requiresThreePassCamera, getThreePassExcludedObjects, renderThreePassScene, withThreeComposerResize} from './three_pass_state.mjs';
+import {createThreeWebGLOutput} from './three_webgl_output.mjs';
 import {registerThreeGpuComputation} from './three_gpu_computation.mjs';
 import {createThreeProgramSupport} from './three_program.mjs';
 import {createThreeProgramUniformSnapshots} from './three_program_uniform_snapshots.mjs';
@@ -1402,6 +1403,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
         if (this.sortObjects && (this._opaqueSort || this._transparentSort))
           fail('UNSUPPORTED', 'Pinned pass capture requires a callback-free scene without custom sorting');
         requiredMaterialFrame = captureThreeMaterialState(THREE, scene, {camera, overrideMaterial, selectionOnly: true, allowInstances: true, allowDeformations: true, allowLod: true, lodSource: sourceLod,
+          allowEmpty: this._webglOutputCapture === true,
           exclusions: getThreePassExcludedObjects(this),
           maxNodes: sceneLimits.maxNodes ?? 16384, maxMaterials: maxBindings,
           maxValues: MAX_MATERIAL_CAPTURE_VALUES - this._materialCaptureValues});
@@ -1421,7 +1423,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       if (!this._shaderEncodedOutput) assertThreeNativeTargetWrite(this, target);
       const destination = target ? this._targets.capture(target, {initialize: !this._shaderEncodedOutput}) : this;
       let backgroundState = !this._shaderEncodedOutput || passCameraRequired ? captureThreeBackground(THREE, sceneLifecycle?.backgroundScene ?? scene) : undefined;
-      if (passCameraRequired) backgroundState = Object.freeze({...backgroundState, shadowMapEnabled: this.shadowMap.enabled});
+      if (passCameraRequired) backgroundState = Object.freeze({background: null, ...backgroundState, shadowMapEnabled: this.shadowMap.enabled});
       const outputProfile = target ? null : this._captureOutputProfile(this.outputColorSpace, sourceCanvasOutput);
       const frame = this._frame(scene, clearOnly, target, mipLevel, outputProfile, sceneLifecycle?.rasterState), key = sceneKey(this, scene, backgroundState);
       if (!clearOnly && this._timestampScope) frame.timestamp = this._timestampScope;
@@ -2753,6 +2755,7 @@ export function createWebGLRendererClass(THREE, classOptions = {}) {
   // Native WGSL leaves render-target UVs unchanged; WebGL programs retain their
   // bottom-left sampling convention. Keep this owner policy fixed per facade.
   const Base = createWebGPURendererClass(THREE, {...options, targetTextureFlipY: true});
+  const outputLodSource = captureThreeLodSource(THREE);
   const glOnly = name => ({get() { fail('UNSUPPORTED', `WebGLRenderer.${name} describes a GL context; this route has none`); }, configurable: true});
   class WebGLRenderer extends Base {
     // CubeCamera selects its face directions/up vectors from this public
@@ -2812,7 +2815,7 @@ export function createWebGLRendererClass(THREE, classOptions = {}) {
       // property edits must not reinterpret an existing drawing buffer.
       this._straightAlphaCanvas = premultipliedAlpha === false;
       this.preserveDrawingBuffer = preserveDrawingBuffer;
-      this._outputBufferType = outputBufferType;
+      this._outputBufferType = outputBufferType ?? THREE.UnsignedByteType;
       this.clippingPlanes = [];
       this.localClippingEnabled = false;
       this.shadowMap = {enabled: false, autoUpdate: true, needsUpdate: false, type: THREE.PCFShadowMap};
@@ -2829,14 +2832,82 @@ export function createWebGLRendererClass(THREE, classOptions = {}) {
       this._pixelRound = Math.round;
       registerThreePassState(this, THREE);
       registerThreeGpuComputation(this);
+      this._webglOutput = this._outputBufferType === THREE.UnsignedByteType ? null : createThreeWebGLOutput(THREE, {
+        type: this._outputBufferType, width: this.domElement.width, height: this.domElement.height,
+        antialias: this.antialias, depth: this.depth, stencil: this.stencil,
+        resize: (target, width, height) => this._targets.withNativePassResize(target, width, height, () => target.setSize(width, height)),
+        resizeEffects: (passes, run) => withThreeComposerResize({renderer: this, passes}, run),
+      });
       // Source construction is synchronous: start device negotiation now.
       this.init().catch(error => { this._deferredError ??= error; });
     }
     _parameterNames() { return WEBGL_PARAMETERS; }
     async _init() {
-      if (this._outputBufferType !== undefined && this._outputBufferType !== THREE.UnsignedByteType)
-        fail('UNSUPPORTED', 'Non-8-bit output buffers are not admitted');
+      if (![THREE.UnsignedByteType, THREE.HalfFloatType, THREE.FloatType].includes(this._outputBufferType))
+        fail('UNSUPPORTED', 'Output buffers require unsigned-byte, half-float or float texture storage');
       return super._init();
+    }
+    setSize(width, height, updateStyle = true) {
+      this._width = width; this._height = height;
+      this._resize();
+      if (updateStyle === true && this.domElement.style) {
+        this.domElement.style.width = width + 'px'; this.domElement.style.height = height + 'px';
+      }
+      this._webglOutput?.setSize(this.domElement.width, this.domElement.height);
+      this.setViewport(0, 0, width, height);
+    }
+    setEffects(effects) {
+      if (this._outputBufferType === THREE.UnsignedByteType) {
+        (THREE.error ?? console.error)('WebGLRenderer: setEffects() requires outputBufferType set to HalfFloatType or FloatType.');
+        return;
+      }
+      if (effects) for (let i = 0; i < effects.length; i++) if (effects[i].isOutputPass === true) {
+        (THREE.warn ?? console.warn)('WebGLRenderer: OutputPass is not needed in setEffects(). Tone mapping and color space conversion are applied automatically.');
+        break;
+      }
+      this._webglOutput.setEffects(effects || []);
+    }
+    _captureWebGLOutputScene(scene, camera) {
+      // Composition executes each effect synchronously, before this call returns.
+      // Its draws therefore require the existing accepted pass snapshots: user
+      // render/compile/upload hooks cannot be moved past later effect callbacks.
+      if (this.sortObjects && (this._opaqueSort || this._transparentSort))
+        fail('UNSUPPORTED', 'HDR output requires callback-free scenes without custom sorting');
+      const selection = captureThreeMaterialState(THREE, scene, {camera,
+        overrideMaterial: scene.isScene === true ? scene.overrideMaterial : null,
+        selectionOnly: true, allowInstances: true, allowDeformations: true, allowLod: true, allowEmpty: true,
+        lodSource: outputLodSource, maxNodes: options.scene?.maxNodes ?? 16384, maxMaterials: options.maxBindings ?? 16384});
+      if (!selection?.cameraSafe()) fail('UNSUPPORTED', 'HDR output requires ordinary callback-free scene and camera state');
+    }
+    _renderCall(scene, camera) {
+      const output = this._webglOutput;
+      if (!output || this._webglOutputCapture || !output.isCompositing() &&
+          (this.getRenderTarget() !== null || !output.enabled(this))) return super._renderCall(scene, camera);
+      if (this._disposed) fail('DISPOSED', 'Renderer is disposed');
+      if (this._deferredError) { const error = this._deferredError; this._deferredError = null; throw error; }
+      if (!(scene instanceof THREE.Object3D) || !(camera instanceof THREE.Camera)) fail('SOURCE', 'Expected a source scene and camera');
+      this._captureWebGLOutputScene(scene, camera);
+      const capture = () => {
+        const previous = this._webglOutputCapture;
+        this._webglOutputCapture = true;
+        try { return renderThreePassScene(this, scene, camera); }
+        finally { this._webglOutputCapture = previous; }
+      };
+      if (output.isCompositing()) return capture();
+      if (output.hasRenderPass() && this.shadowMap.enabled)
+        fail('UNSUPPORTED', 'HDR output with a first RenderPass and shadows requires the source outer shadow lifecycle');
+      output.begin(this, this.getRenderTarget());
+      if (output.hasRenderPass()) {
+        // The first effect renders its own scene. The outer call still updates
+        // public matrices and counts the logical API call, without a beauty draw.
+        this._updateNativeMatrices(scene, camera); this._beforeRender();
+        this.info.calls++; this.info.render.calls++; this.info.render.frameCalls++;
+      } else capture();
+      output.end(this);
+    }
+    _release(dispose) {
+      dispose(() => this._webglOutput?.dispose());
+      super._release(dispose);
     }
     _needsGlobalClipping() { return this.clippingPlanes.length > 0; }
     _beforeRender() {
