@@ -37,6 +37,7 @@ test('local declarations, lexical functions and immediate callbacks retain the n
     'function ratio(r) { return r.getPixelRatio(); } const value = ratio(renderer);',
     'function identity(r) { return r; } const local=identity(renderer); local.render(scene,camera);',
     'const identity = r => r; identity(renderer).render(scene,camera);',
+    'async function draw(r) { r.render(scene, camera); } draw(renderer);',
   ]) native(body);
 });
 
@@ -90,7 +91,6 @@ test('call-frame access and unsupported parameter binding models remain exact', 
     'function draw({domElement}) { plugin(domElement); } draw(renderer);',
     'function draw(r = renderer) { r.render(scene, camera); } draw(renderer);',
     'function draw(...items) { plugin(items); } draw(renderer);',
-    'async function draw(r) { r.render(scene, camera); } draw(renderer);',
     'function* draw(r) { yield r; } draw(renderer);',
     'function draw(r) { r.render(scene, camera); } draw(...[renderer]);',
     'function draw(r) { r.render(scene, camera); } new draw(renderer);',

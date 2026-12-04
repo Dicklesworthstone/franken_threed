@@ -1192,9 +1192,12 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
     const fn = functions.has(callee.type) ? callee : callee.type === "Identifier" && !helperWrites.has(binding(callee))
       ? helperTargets.get(binding(callee)) : null;
     if (!fn || reassignedHelpers.has(fn)) return null;
-    // Every local reference to an async helper must consume its Promise here.
-    // Callback inference uses synthetic calls with no parent and remains opaque.
-    if (fn.async && !(parents.get(call)?.type === "AwaitExpression" && parents.get(call).argument === call)) return null;
+    // A closed async helper with only primitive/void results cannot publish its
+    // renderer through Promise fulfillment. Its direct caller may retain,
+    // observe or ignore that Promise; every resource use in the helper still
+    // reaches the ordinary escape checks. Synthetic callback calls remain
+    // opaque because their scheduling/return contract is not proved here.
+    if (fn.async && !parents.has(call)) return null;
     if (!helperSafety.has(fn)) {
       const names = new Set(fn.params.filter(value => value.type === "Identifier").map(value => value.name));
       let safe = !fn.generator && names.size === fn.params.length && !names.has(fn.id?.name) &&

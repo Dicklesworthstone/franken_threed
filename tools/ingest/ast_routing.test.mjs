@@ -437,13 +437,27 @@ test("async setup promises cannot return resources or unproven object results", 
   ]) assert.equal(decision(analyzeModuleAst(source, moduleUrl)).route, "exact-backend", source);
 });
 
-test("async setup calls require immediate await and a closed local call graph", () => {
+test("closed async setup results support deferred await, Promise observers and detached startup", () => {
+  for (const use of [
+    "setup(r);", "void setup(r);", "const promise=setup(r);await promise;",
+    "const promise=setup(r);const alias=promise;alias.then(done);",
+    "setup(r).then(done);", "setup(r).catch(failed);", "setup(r).finally(cleanup);",
+    "await Promise.all([setup(r)]);", "await setup(r);setup(r);",
+    "export const ready=setup(r);", "globalThis.ready=setup(r);",
+  ]) {
+    const source = "const r=new WebGPURenderer();async function setup(r){await r.init();return true;}" +
+      use + "r.render(scene,camera);";
+    const result = analyzeModuleAst(source, moduleUrl);
+    assert.deepEqual(result.routingFacts.escapes, [], source);
+    assert.equal(decision(result).route, "general-webgpu", source);
+  }
+});
+
+test("async setup calls still require a closed local call graph", () => {
   const setup = "async function setup(r){await r.init();}";
   const declaration = "const r=new WebGPURenderer();";
   for (const use of [
-    "setup(r);", "const promise=setup(r);await promise;", "setup(r).then(done);",
-    "setup(r).catch(failed);", "await Promise.all([setup(r)]);",
-    "await setup(r);setup(r);", "const alias=setup;await alias(r);",
+    "const alias=setup;await alias(r);",
     "register(setup);await setup(r);", "export {setup};await setup(r);",
     "await setup(r);setup=unknown;", "await setup.call(null,r);", "await setup(...[r]);",
   ]) {
@@ -466,6 +480,23 @@ test("async setup calls require immediate await and a closed local call graph", 
   const callback = declaration + "async function initialize(r){await r.init();}" +
     "function setup(callback,r){callback(r);}setup(initialize,r);r.render(scene,camera);";
   assert.equal(decision(analyzeModuleAst(callback, moduleUrl)).route, "exact-backend", callback);
+});
+
+test("observed setup promises cannot publish resources through fulfillment, rejection or callbacks", () => {
+  for (const body of [
+    "return r;", "return r.domElement;", "return r.init();", "return await r.init();",
+    "return {renderer:r};", "throw r;", "throw r.domElement;", "await r;",
+    "await r.init();plugin(r);", "return void plugin(r);", "return unknown();",
+    "await r.init();return /ready/;", "try{return true;}finally{return r;}",
+  ]) {
+    const source = "const r=new WebGPURenderer();async function setup(r){" + body +
+      "}export const ready=setup(r).then(done,failed);";
+    assert.equal(decision(analyzeModuleAst(source, moduleUrl)).route, "exact-backend", source);
+  }
+  for (const observer of ["()=>plugin(r)", "()=>r", "()=>r.domElement", "function(){throw r;}"])
+    assert.equal(decision(analyzeModuleAst("const r=new WebGPURenderer();" +
+      "async function setup(r){await r.init();return true;}setup(r).then(" + observer + ");", moduleUrl)).route,
+    "exact-backend", observer);
 });
 
 test("awaiting owned objects cannot expose async setup resources through thenable assimilation", () => {

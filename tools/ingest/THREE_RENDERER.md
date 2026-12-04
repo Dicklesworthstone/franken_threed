@@ -120,10 +120,12 @@ targets, spread calls, async/generator callbacks and opaque canvas inputs retain
 the exact route. `ast_routing.test.mjs`, `renderer_module_ownership.test.mjs` and
 `renderer_route_build.test.mjs` cover these boundaries and production emission.
 
-Immediately awaited async setup helpers can also keep renderer and canvas
-ownership closed while initializing the renderer. Every reference must be a
-directly awaited local call in the closed, acyclic helper graph. Every return
-must be absent, bare, a literal primitive, or a `void` expression; identifiers
+Async setup helpers can also keep renderer and canvas ownership closed while
+initializing the renderer. Every reference must be a direct local call in the
+closed, acyclic helper graph. A caller may await immediately, retain or export
+the returned Promise, attach fulfillment/rejection/finalization observers, or
+start setup without awaiting it. Every return must be absent, bare, a literal
+primitive, or a `void` expression; identifiers
 (including potentially shadowed `undefined`), regular expressions and other
 object or unknown results remain conservative. Nested eligible setup helpers
 and closed synchronous factory callbacks are supported:
@@ -138,8 +140,9 @@ await initialize(renderer);
 renderer.render(scene, camera);
 ```
 
-Setup Promise aliases, unawaited calls, exported or escaping helpers, async factory
-callbacks and resource-returning async factories retain the exact route.
+Exported or escaping helpers, async factory callbacks and resource-returning
+async factories retain the exact route. Observers that publish the renderer or
+canvas, including through rejection, also retain the exact route.
 Awaiting an owned object also retains the exact route because Promise resolution
 can expose it to an inherited `then`. The `renderer.init()` Promise may be
 awaited directly or through proven local aliases and closed synchronous helpers;

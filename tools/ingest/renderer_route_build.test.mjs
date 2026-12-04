@@ -401,7 +401,13 @@ export const load = () => import('./lazy.js');
   }
 });
 
-test('an immediately awaited async setup helper initializes and renders through the emitted native owner', async () => {
+for (const [name, startup, order] of [
+  ['an immediately awaited async setup helper', 'const result=await initialize(renderer);',
+    ['before','setup','ready','rendered','after']],
+  ['an observed startup Promise', `const pending=initialize(renderer);host.order.push('pending');
+    const result=await pending.then(value=>value);`,
+    ['before','setup','pending','ready','rendered','after']],
+]) test(`${name} initializes and renders through the emitted native owner`, async () => {
   const a = app(`import * as THREE from 'three/webgpu';
 const host=globalThis.__f3d_async_setup_host;
 const renderer=new THREE.WebGPURenderer({device:host.device,antialias:false});
@@ -420,7 +426,7 @@ async function initialize(r) {
   host.order.push('rendered');
 }
 host.order.push('before');
-const result=await initialize(renderer);
+${startup}
 host.order.push('after');
 export const observed={native:renderer.isF3DRenderer===true,route:renderer.info.f3d?.route,
   drawCalls:renderer.info.render.drawCalls,size:renderer.getSize(new THREE.Vector2()).toArray(),voidResult:result===undefined};
@@ -446,13 +452,73 @@ export const dispose=()=>renderer.dispose();
   try {
     emitted=await import(pathToFileURL(path.join(a.out,result.entryFiles[0])).href);
     assert.deepEqual(emitted.observed,{native:true,route:'general-webgpu',drawCalls:2,size:[32,24],voidResult:true});
-    assert.deepEqual(host.order,['before','setup','ready','rendered','after']);
+    assert.deepEqual(host.order,order);
     assert.equal(device.snapshots.flat().length,2,'Both renders submit a draw even when its bundle is encoded once');
     assert.ok(device.submissions.length>0);
   } finally {
     await emitted?.dispose();globalThis.document=previous.document;
     if(previous.host===undefined)delete globalThis.__f3d_async_setup_host;
     else globalThis.__f3d_async_setup_host=previous.host;
+  }
+});
+
+test('exported startup Promises preserve source suspension, fulfillment and rejection observers', async () => {
+  // A literal pinned import lets the authored source run directly as the
+  // reference, without giving its initialization another bundling transform.
+  const a=app(`import * as THREE from ${JSON.stringify(pathToFileURL(path.join(upstreamBuild,'three.webgpu.js')).href)};
+const host=globalThis.__f3d_observed_setup_host;
+const renderer=new THREE.WebGPURenderer({antialias:false});
+async function initialize(r) {
+  host.events.push('setup');
+  await host.gate;
+  r.setSize(32,24,false);
+  host.events.push('sized');
+  if(host.reject)throw 29;
+  return 17;
+}
+host.events.push('before');
+const started=initialize(renderer);
+host.events.push('after');
+export const native=renderer.isF3DRenderer===true;
+export const completion=started.then(value=>{
+  host.events.push('fulfilled');
+  return {value,size:renderer.getSize(new THREE.Vector2()).toArray()};
+}).catch(error=>{
+  host.events.push('rejected');
+  return {error,size:renderer.getSize(new THREE.Vector2()).toArray()};
+}).finally(()=>host.events.push('finally'));
+export const dispose=()=>renderer.dispose();
+`);
+  const candidate=await buildApplication(a.entry,a.out,{routeWebGPURenderer:true});
+  assert.equal(candidate.rendererRoute.routed,true);
+  assert.deepEqual(candidate.rendererRoute.decisions.map(site=>site.route),['general-webgpu']);
+  const previous={document:globalThis.document,host:globalThis.__f3d_observed_setup_host};
+  globalThis.document={createElementNS:()=>({width:16,height:16,style:{}})};
+  try {
+    for(const reject of [false,true]) {
+      const results=[];
+      for(const [entry,native] of [[path.join(a.dir,'main.js'),false],[path.join(a.out,candidate.entryFiles[0]),true]]) {
+        let release;
+        const host=globalThis.__f3d_observed_setup_host={reject,events:[],gate:new Promise(resolve=>{release=resolve;})};
+        const url=pathToFileURL(entry);url.searchParams.set('reject',String(reject));
+        const emitted=await import(url.href);
+        assert.equal(emitted.native,native);
+        assert.deepEqual(host.events,['before','setup','after'],'module evaluation does not await the exported startup Promise');
+        release();
+        const value=await emitted.completion;
+        results.push({value,events:host.events.slice()});
+        if(native)await emitted.dispose(); // The source renderer never initialized any GPU residency.
+      }
+      assert.deepEqual(results[1],results[0]);
+      assert.deepEqual(results[1],{
+        value:reject?{error:29,size:[32,24]}:{value:17,size:[32,24]},
+        events:['before','setup','after','sized',reject?'rejected':'fulfilled','finally'],
+      });
+    }
+  } finally {
+    globalThis.document=previous.document;
+    if(previous.host===undefined)delete globalThis.__f3d_observed_setup_host;
+    else globalThis.__f3d_observed_setup_host=previous.host;
   }
 });
 
