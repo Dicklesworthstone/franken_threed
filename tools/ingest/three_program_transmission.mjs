@@ -19,24 +19,26 @@
  *   drawing into the multisampled attachment, then resolve and mips again.
  *
  * GPU storage: rgba16float color (4x MSAA) resolved into a mipmapped
- * rgba16float texture, depth24plus. Receivers bind the resolved texture as
+ * rgba16float texture, depth24plus (depth24plus-stencil8 when the WebGL renderer
+ * was constructed with stencil). Receivers bind the resolved texture as
  * `transmissionSamplerMap` with r186's sampler (trilinear, clamp).
  *
- * Stated difference: r186 invalidates the multisampled depth after the first
- * resolve (storeMultisampledDepthBuffer: false), leaving the back-face pass's
- * depth test against undefined contents; here the opaque depth is kept.
- * Frames never create pipelines: a missing record or a resized target is a
- * THREE_PROGRAM_TRANSMISSION_PREPARE boundary, raised before any source callback
- * of the pass runs. Explicit errors: scene.overrideMaterial is skipped exactly as
+ * Stated difference: r186 invalidates multisampled depth/stencil after the first
+ * resolve, leaving the back-face pass's tests against undefined contents; here
+ * the opaque depth/stencil is kept. Missing programs or a resized target raise a
+ * THREE_PROGRAM_TRANSMISSION_PREPARE boundary before source callbacks. Captured
+ * pass locks select cached raster variants synchronously without replaying those
+ * callbacks. Explicit errors: scene.overrideMaterial is skipped exactly as
  * r186 skips it (no pass). No performance claim.
  */
 import {createProgramMeshes} from './animation_program_mesh.mjs';
+import {applyThreePassClear, applyThreePassMaterial, beginThreePassState} from './three_pass_state.mjs';
 
 export class ThreeProgramTransmissionError extends Error {
   constructor(code, message) { super(`THREE_PROGRAM_TRANSMISSION_${code}: ${message}`); this.name = 'ThreeProgramTransmissionError'; this.code = 'THREE_PROGRAM_TRANSMISSION_' + code; }
 }
 const fail = (code, message) => { throw new ThreeProgramTransmissionError(code, message); };
-const COLOR_FORMAT = 'rgba16float', DEPTH_FORMAT = 'depth24plus', SAMPLES = 4;
+const COLOR_FORMAT = 'rgba16float', SAMPLES = 4;
 // WebGLRenderStates owns these by scene/render depth and camera id, independently
 // of the current canvas or render target. Destination bridges keep their own
 // programs, but borrow the same source target identity and GPU image.
@@ -73,7 +75,11 @@ function scoped(device, operation) {
  * gpu is the program geometry residency it reads, and bindingOf(texture) resolves samplers. */
 export function createThreeProgramTransmission({three: T, device, support, bindingOf, captureBatch = null, scene = null, label = 'f3d-program-transmission', maxDraws = 4096}) {
   const records = new Map(), lost = new Promise(() => {});
-  const meshes = createProgramMeshes({device, format: COLOR_FORMAT, depthFormat: DEPTH_FORMAT, sampleCount: SAMPLES, maxDraws, label,
+  // r186 closes over the construction attribute, independently of the current
+  // destination and later public renderer property changes.
+  const stencilAttachment = support.state?.().renderer?._webglConstructorStencil === true;
+  const depthFormat = stencilAttachment ? 'depth24plus-stencil8' : 'depth24plus';
+  const meshes = createProgramMeshes({device, format: COLOR_FORMAT, depthFormat, sampleCount: SAMPLES, maxDraws, label,
     fail: (code, message) => { throw new ThreeProgramTransmissionError(code.replace(/^ANIMATION_RENDER_/, ''), message); }, scoped, lost});
   const sampler = device.createSampler({label, magFilter: 'linear', minFilter: 'linear', mipmapFilter: 'linear',
     addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge'});
@@ -81,7 +87,9 @@ export function createThreeProgramTransmission({three: T, device, support, bindi
   const {targets, bindings} = shared.pool;
   const clearColor = new T.Color();
   let disposed = false, mipper = null, pending = [];
-  const live = () => { if (disposed) fail('DISPOSED', 'Transmission owner is disposed'); };
+  const clearPipelines = new Map();
+  let clearValidation = Promise.resolve(), clearError = null;
+  const live = () => { if (disposed) fail('DISPOSED', 'Transmission owner is disposed'); if (clearError) throw clearError; };
   const ids = new WeakMap();
   let nextId = 0;
   const idOf = o => { let id = ids.get(o); if (id === undefined) ids.set(o, id = ++nextId); return id; };
@@ -91,7 +99,7 @@ export function createThreeProgramTransmission({three: T, device, support, bindi
     let state = targets.get(camera.id);
     if (!state) {
       const target = new T.WebGLRenderTarget(1, 1, {generateMipmaps: true, type: T.HalfFloatType, minFilter: T.LinearMipmapLinearFilter,
-        samples: SAMPLES, stencilBuffer: false, resolveDepthBuffer: false, resolveStencilBuffer: false,
+        samples: SAMPLES, stencilBuffer: stencilAttachment, resolveDepthBuffer: false, resolveStencilBuffer: false,
         storeMultisampledDepthBuffer: false, storeMultisampledStencilBuffer: false, colorSpace: T.ColorManagement.workingColorSpace});
       targets.set(camera.id, state = {target, gpu: null});
     }
@@ -105,7 +113,7 @@ export function createThreeProgramTransmission({three: T, device, support, bindi
     if (state.gpu) release(state);
     const mips = Math.floor(Math.log2(Math.max(width, height))) + 1;
     const msaa = device.createTexture({label: `${label}/msaa`, size: [width, height], format: COLOR_FORMAT, sampleCount: SAMPLES, usage: 16});
-    const depth = device.createTexture({label: `${label}/depth`, size: [width, height], format: DEPTH_FORMAT, sampleCount: SAMPLES, usage: 16});
+    const depth = device.createTexture({label: `${label}/depth`, size: [width, height], format: depthFormat, sampleCount: SAMPLES, usage: 16});
     const resolve = device.createTexture({label: `${label}/color`, size: [width, height], format: COLOR_FORMAT, mipLevelCount: mips, usage: 16 | 4});
     state.gpu = {width, height, mips, msaa, depth, resolve, msaaView: msaa.createView(), depthView: depth.createView(),
       levels: Array.from({length: mips}, (_, level) => resolve.createView({baseMipLevel: level, mipLevelCount: 1})),
@@ -143,9 +151,10 @@ export function createThreeProgramTransmission({three: T, device, support, bindi
     for (const item of list) {
       const {key, compiled, textures, glRaster, entry} = lookup(item);
       if (entry) continue;
-      const record = await meshes.add(item.gpu, {program: compiled.program, textures, raster: glRaster, topology: item.topology ?? 'triangles',
-        ...(item.stripIndexFormat ? {stripIndexFormat: item.stripIndexFormat} : {})});
-      records.set(key, {record, textures});
+      const options = {program: compiled.program, textures, raster: glRaster, topology: item.topology ?? 'triangles',
+        ...(item.stripIndexFormat ? {stripIndexFormat: item.stripIndexFormat} : {})};
+      const record = await meshes.add(item.gpu, options);
+      records.set(key, {record, textures, options, variants: new Map()});
     }
   }
 
@@ -170,7 +179,7 @@ export function createThreeProgramTransmission({three: T, device, support, bindi
   /** renderTransmissionPass for this frame. Source-visible effects (target size,
    * callbacks, side/needsUpdate toggles) happen now; the returned function
    * submits the pass (after this frame's uploads, before the main pass). */
-  function render(opaqueItems, transmissiveItems, camera, {width, height, background, renderer, sourceScene, prepared = null}) {
+  function render(opaqueItems, transmissiveItems, camera, {width, height, background, renderer, sourceScene, prepared = null, passState = null}) {
     live();
     prepared ??= preflight(opaqueItems, transmissiveItems, camera, {width, height});
     if (!prepared) fail('PREPARE', 'Transmission pass programs need prepare()');
@@ -187,7 +196,17 @@ export function createThreeProgramTransmission({three: T, device, support, bindi
       object.modelViewMatrix.multiplyMatrices(camera.matrixWorldInverse, object.matrixWorld);
       object.normalMatrix.getNormalMatrix(object.modelViewMatrix);
       if (item.material.onBeforeRender !== T.Material.prototype.onBeforeRender) item.material.onBeforeRender(renderer, sourceScene, camera, geometry, object, item.group);
-      const reflection = r.entry.record.reflection, batch = object.isBatchedMesh === true;
+      const raster = applyThreePassMaterial(passState, item.material, r.entry.options.raster);
+      let record = r.entry.record;
+      if (raster !== r.entry.options.raster) {
+        const key = JSON.stringify(raster);
+        record = r.entry.variants.get(key);
+        if (!record) {
+          record = meshes.addImmediate(item.gpu, {...r.entry.options, raster});
+          r.entry.variants.set(key, record);
+        }
+      }
+      const reflection = record.reflection, batch = object.isBatchedMesh === true;
       const drawCount = batch ? object._multiDrawCount : 1;
       if (!Number.isSafeInteger(drawCount) || drawCount < 0 || drawCount > maxDraws - stagedDraws ||
           batch && (drawCount > object._multiDrawStarts.length || drawCount > object._multiDrawCounts.length))
@@ -213,7 +232,7 @@ export function createThreeProgramTransmission({three: T, device, support, bindi
         const current = item.pack(bytes, camera, [state.gpu.width, state.gpu.height, state.gpu.width, state.gpu.height], reflection, batch ? id : null);
         if (current.some((t, k) => (t ?? null) !== r.entry.textures[k].texture)) fail('PREPARE', 'Transmission pass textures changed; call prepare()');
         const command = {};
-        meshes.stage(r.entry.record, {programUniforms: bytes, ...ranges[id], programRangeCaptured: batch,
+        meshes.stage(record, {programUniforms: bytes, ...ranges[id], programRangeCaptured: batch,
           ...(batch && item.group ? {programRangeGroup: {start: item.group.start * (item.material.wireframe ? 2 : 1),
             count: item.group.count * (item.material.wireframe ? 2 : 1)}} : {}),
           frontFaceCW: object.isMesh === true && object.matrixWorld.determinant() < 0, instanceCount}, command);
@@ -222,14 +241,46 @@ export function createThreeProgramTransmission({three: T, device, support, bindi
       }
       if (hooked) object.onAfterRender(renderer, sourceScene, camera, geometry, item.material, item.group);
     };
-    // _this.clear() then background.render(scene): see the header for the color rules.
-    let clear;
-    if (background?.isColor) clear = [background.r, background.g, background.b, 1];
-    else {
-      renderer.getClearColor(clearColor);
-      let alpha = renderer.getClearAlpha();
-      if (alpha < 1) { clearColor.setRGB(1, 1, 1); alpha = 0.5; }
-      clear = [clearColor.r * alpha, clearColor.g * alpha, clearColor.b * alpha, alpha];
+    // Source first clears with the renderer's temporary transmission color.
+    // A Color background only replaces those pixels if its later clear writes.
+    const rendererState = support.state(), acceptedClear = rendererState.transmissionClearColor;
+    if (acceptedClear) clearColor.setRGB(...acceptedClear.slice(0, 3));
+    else renderer.getClearColor(clearColor);
+    const sourceAlpha = acceptedClear?.[3] ?? renderer.getClearAlpha();
+    let alpha = sourceAlpha;
+    if (alpha < 1) { clearColor.setRGB(1, 1, 1); alpha = 0.5; }
+    let clear = [clearColor.r * alpha, clearColor.g * alpha, clearColor.b * alpha, alpha];
+    // clear() requests both write masks even without a stencil attachment.
+    // Resolve its locked-mask effects before any source draw callback runs.
+    const clearPolicy = applyThreePassClear(passState, {loadOp: 'clear', depthLoadOp: 'clear',
+      ...(stencilAttachment ? {stencilLoadOp: 'clear', clearStencil: renderer._clearStencil & 0xff} : {})},
+    {depth: true, stencil: true});
+    const backgroundFlags = rendererState.passAutoClear === undefined ? {
+      color: renderer.autoClearColor, depth: renderer.autoClearDepth, stencil: renderer.autoClearStencil,
+    } : rendererState.passBackgroundClear;
+    if ((rendererState.passAutoClear ?? renderer.autoClear) || background?.isColor) {
+      // WebGLBackground.render restores unlocked color/depth masks before its
+      // optional aspect clears. No draw separates the clears, so merge only
+      // the aspects actually written while retaining both logical transitions.
+      const masks = beginThreePassState(passState);
+      if (masks) {
+        if (!masks.colorLocked) masks.colorMask = true;
+        if (!masks.depthLocked) masks.depthMask = true;
+      }
+      const second = applyThreePassClear(passState, {
+        loadOp: backgroundFlags.color ? 'clear' : 'load', depthLoadOp: backgroundFlags.depth ? 'clear' : 'load',
+        ...(stencilAttachment ? {stencilLoadOp: backgroundFlags.stencil ? 'clear' : 'load', clearStencil: renderer._clearStencil & 0xff} : {}),
+      }, {depth: !!backgroundFlags.depth, stencil: !!backgroundFlags.stencil});
+      if (second.loadOp === 'clear') {
+        clearPolicy.loadOp = 'clear';
+        if (background?.isColor) clear = [background.r, background.g, background.b, 1];
+      }
+      if (second.depthLoadOp === 'clear') clearPolicy.depthLoadOp = 'clear';
+      if (second.stencilLoadOp === 'clear') {
+        clearPolicy.stencilLoadOp = 'clear'; clearPolicy.clearStencil = second.clearStencil;
+        delete clearPolicy.clearStencilMask;
+        if (second.clearStencilMask !== undefined) clearPolicy.clearStencilMask = second.clearStencilMask;
+      }
     }
     const opaqueCommands = [], backCommands = [];
     const previousTarget = renderer._renderTarget, previousFace = renderer._activeCubeFace,
@@ -241,7 +292,7 @@ export function createThreeProgramTransmission({three: T, device, support, bindi
       // renderer does when it selects the transmission target.
       renderer._renderTarget = state.target; renderer._activeCubeFace = 0; renderer._activeMipmapLevel = 0;
       renderer.toneMapping = T.NoToneMapping;
-      if (previousAlpha < 1) renderer.setClearColor(0xffffff, 0.5);
+      if (sourceAlpha < 1) renderer.setClearColor(0xffffff, 0.5);
       if (previousViewport !== undefined) camera.viewport = undefined;
       opaqueItems.forEach(item => {
         if (item.object.layers.test(camera.layers)) draw(item, found.get(item), opaqueCommands);
@@ -265,18 +316,23 @@ export function createThreeProgramTransmission({three: T, device, support, bindi
       if (previousViewport !== undefined) camera.viewport = previousViewport;
     }
     const gpu = state.gpu, depthClearValue = support.state().reversedDepthBuffer === true ? 0 : 1;
-    return () => submit(gpu, clear, opaqueCommands, backCommands, depthClearValue);
+    return () => submit(gpu, clear, opaqueCommands, backCommands, depthClearValue, clearPolicy);
   }
-  function encodeDraws(encoder, commands, descriptor, gpu) {
+  function encodeDraws(encoder, commands, descriptor, gpu, maskedClear = null) {
     let pass = null, started = false;
     const segmented = commands.some(command => command.encodeBatch);
     const begin = () => {
       const colorAttachments = descriptor.colorAttachments.map(attachment => ({...attachment,
         ...(started ? {loadOp: 'load'} : {}), ...(segmented ? {storeOp: 'store'} : {})}));
       const depthStencilAttachment = {...descriptor.depthStencilAttachment,
-        ...(started ? {depthLoadOp: 'load'} : {}), ...(segmented ? {depthStoreOp: 'store'} : {})};
+        ...(started ? {depthLoadOp: 'load', ...(stencilAttachment ? {stencilLoadOp: 'load'} : {})} : {}),
+        ...(segmented ? {depthStoreOp: 'store', ...(stencilAttachment ? {stencilStoreOp: 'store'} : {})} : {})};
       pass = encoder.beginRenderPass({...descriptor, colorAttachments, depthStencilAttachment});
-      pass.setViewport(0, 0, gpu.width, gpu.height, 0, 1); started = true;
+      pass.setViewport(0, 0, gpu.width, gpu.height, 0, 1);
+      if (!started && maskedClear) {
+        pass.setPipeline(maskedClear.pipeline); pass.setStencilReference(maskedClear.reference); pass.draw(3);
+      }
+      started = true;
     };
     for (const c of commands) {
       if (c.encodeBatch) {
@@ -286,6 +342,8 @@ export function createThreeProgramTransmission({three: T, device, support, bindi
       if (!pass) begin();
       if (!c.count || !c.instanceCount) continue;
       pass.setPipeline(c.pipeline);
+      if (c.blendConstant) pass.setBlendConstant(c.blendConstant);
+      if (c.stencilReference !== null && c.stencilReference !== undefined) pass.setStencilReference(c.stencilReference);
       pass.setBindGroup(0, c.program.group, [c.program.offset]);
       if (c.record.textureGroup) pass.setBindGroup(1, c.record.textureGroup);
       c.vertexBuffers.forEach((b, slot) => pass.setVertexBuffer(slot, b));
@@ -296,19 +354,53 @@ export function createThreeProgramTransmission({three: T, device, support, bindi
     if (!pass) begin();
     pass.end();
   }
-  function submit(gpu, clear, opaqueCommands, backCommands, depthClearValue) {
+  function maskedStencilClear(mask, reference) {
+    if (clearError) throw clearError;
+    let pipeline = clearPipelines.get(mask);
+    if (!pipeline) {
+      const created = scoped(device, () => {
+        const module = device.createShaderModule({label: `${label}/stencil-clear`, code: `
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+  let xy = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+  return vec4<f32>(xy * 2.0 - 1.0, 0.0, 1.0);
+}
+@fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(0.0); }`});
+        return device.createRenderPipeline({label: `${label}/stencil-clear`, layout: 'auto',
+          vertex: {module, entryPoint: 'vs'}, fragment: {module, entryPoint: 'fs', targets: [{format: COLOR_FORMAT, writeMask: 0}]},
+          depthStencil: {format: depthFormat, depthWriteEnabled: false, depthCompare: 'always',
+            stencilFront: {compare: 'always', passOp: 'replace'}, stencilBack: {compare: 'always', passOp: 'replace'}, stencilWriteMask: mask},
+          multisample: {count: SAMPLES}});
+      });
+      const validation = created.errors.catch(error => {
+        if (clearPipelines.get(mask) === created.value) clearPipelines.delete(mask);
+        clearError ??= error;
+        throw error;
+      });
+      clearValidation = Promise.all([clearValidation, validation]);
+      clearValidation.catch(() => {});
+      if (created.error) throw created.error;
+      pipeline = created.value; clearPipelines.set(mask, pipeline);
+    }
+    return {pipeline, reference};
+  }
+  function submit(gpu, clear, opaqueCommands, backCommands, depthClearValue, clearPolicy) {
     meshes.write();
     const encoder = device.createCommandEncoder({label});
     const back = backCommands.length > 0;
+    const maskedClear = clearPolicy.clearStencilMask === undefined ? null
+      : maskedStencilClear(clearPolicy.clearStencilMask, clearPolicy.clearStencil);
     encodeDraws(encoder, opaqueCommands, {label,
-      colorAttachments: [{view: gpu.msaaView, resolveTarget: gpu.levels[0], clearValue: clear, loadOp: 'clear', storeOp: back ? 'store' : 'discard'}],
-      depthStencilAttachment: {view: gpu.depthView, depthClearValue, depthLoadOp: 'clear', depthStoreOp: back ? 'store' : 'discard'}}, gpu);
+      colorAttachments: [{view: gpu.msaaView, resolveTarget: gpu.levels[0], clearValue: clear, loadOp: clearPolicy.loadOp, storeOp: back ? 'store' : 'discard'}],
+      depthStencilAttachment: {view: gpu.depthView, depthClearValue, depthLoadOp: clearPolicy.depthLoadOp, depthStoreOp: back ? 'store' : 'discard',
+        ...(stencilAttachment ? {stencilLoadOp: maskedClear ? 'load' : clearPolicy.stencilLoadOp,
+          stencilClearValue: clearPolicy.clearStencil, stencilStoreOp: back ? 'store' : 'discard'} : {})}}, gpu, maskedClear);
     generateMips(encoder, gpu);
     if (back) {
       // The back faces sample the resolved texture, so this pass only writes the
       // multisampled attachment; an empty pass then resolves it.
       encodeDraws(encoder, backCommands, {label, colorAttachments: [{view: gpu.msaaView, loadOp: 'load', storeOp: 'store'}],
-        depthStencilAttachment: {view: gpu.depthView, depthLoadOp: 'load', depthStoreOp: 'discard'}}, gpu);
+        depthStencilAttachment: {view: gpu.depthView, depthLoadOp: 'load', depthStoreOp: 'discard',
+          ...(stencilAttachment ? {stencilLoadOp: 'load', stencilStoreOp: 'discard'} : {})}}, gpu);
       encoder.beginRenderPass({label, colorAttachments: [{view: gpu.msaaView, resolveTarget: gpu.levels[0], loadOp: 'load', storeOp: 'discard'}]}).end();
       generateMips(encoder, gpu);
     }
@@ -336,6 +428,7 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
   }
   return Object.freeze({
     prepare, preflight, render,
+    async whenIdle() { await Promise.all([meshes.whenIdle(), clearValidation]); if (clearError) throw clearError; },
     /** r186's transmissionRenderTarget for a camera, created/sized as the pass does (uniform refresh reads it). */
     target(camera, width, height) { live(); const state = targetFor(camera, width, height); allocate(state); return state.target; },
     /** Receiver binding of a transmission target texture, or undefined. */
@@ -348,7 +441,7 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
         for (const state of targets.values()) { if (state.gpu) release(state); state.target.dispose(); }
         targets.clear();
       }
-      records.clear(); meshes.dispose(); pending = [];
+      records.clear(); clearPipelines.clear(); meshes.dispose(); pending = [];
     },
   });
 }

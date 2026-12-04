@@ -1481,8 +1481,29 @@ changes still advance logical stencil state in source order for later main
 rendering. Immediate caster and VSM raster validation participates in renderer
 completion. Focused recording-boundary tests compare these transitions with
 pinned WebGLShadowMap/WebGLState and exercise asynchronous pipeline failure.
-A browser pixel run for this composition extension remains unverified. Locked
-masks combined with transmission prepasses remain an explicit runtime boundary.
+A browser pixel run for this composition extension remains unverified.
+
+Within the existing pass-capture domain, masks also compose with physical-material
+transmission prepasses. Ordinary MeshPhysicalMaterial selection retains its live
+`reflectivity` alias without evaluating it during capture; changed accessor
+descriptors and callbacks retain their existing boundaries. The WebGL
+constructor's stencil option selects the
+offscreen attachment independently of the destination target and later public
+property changes. Captured color/depth locks and source-ordered stencil changes
+govern both opaque and back-face transmission draws. Both native clear phases
+retain their source order, including the background's unlocked write-mask reset.
+Queued calls retain their clear flags, background and original clear RGB/alpha;
+immediate callbacks continue to observe live renderer controls. A locked partial stencil
+clear uses a full-target replace draw that preserves unselected bits and ignores
+the stencil comparison without writing color or depth. Cached raster variants
+and partial-clear pipelines participate in renderer completion; asynchronous
+validation failures remain observable and failed clear pipelines cannot be reused.
+Recording-boundary checks execute the pinned transmission functions,
+WebGLBackground and WebGLState to compare clear/draw state and callback order. Browser pixels remain
+unverified. The pre-existing transmission profile retains multisampled opaque
+depth/stencil for back-face rendering, while pinned WebGL invalidates those
+contents after resolve; this extension does not establish equivalence for reads
+of those undefined source contents.
 
 Locked partial stencil clears now use the existing native clear-draw path with
 an immutable eight-bit write mask. Unselected stencil bits survive; color/depth

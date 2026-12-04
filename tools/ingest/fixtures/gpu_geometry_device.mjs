@@ -71,7 +71,8 @@ export function geometryDevice() {
     const draw=(indexed,args)=>{
       d.encodedDrawCalls++;
       // Pipelines without vertex buffers (full-screen passes) draw from vertex_index.
-      assert.ok(pipeline && groups.has(0) && (streams.has(0) || !pipeline.vertex?.buffers?.length),'complete draw bindings');
+      const group0 = /@group\s*\(\s*0\s*\)/.test((pipeline?.vertex?.module?.code ?? '') + (pipeline?.fragment?.module?.code ?? ''));
+      assert.ok(pipeline && (!group0 || groups.has(0)) && (streams.has(0) || !pipeline.vertex?.buffers?.length),'complete draw bindings');
       if(indexed)assert.ok(index,'index binding');
       target.draws.push({indexed,args,pipeline,index,streams:new Map(streams),groups:new Map(groups),...passState()});
     };

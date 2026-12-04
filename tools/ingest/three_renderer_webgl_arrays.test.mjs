@@ -2,12 +2,21 @@
  * through the real scene bridge. Browser coverage verifies rendered pixels. */
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import {readFile} from 'node:fs/promises';
+import {createHash} from 'node:crypto';
+import {parse} from 'acorn';
+import {simple} from 'acorn-walk';
 import * as T from '../../upstream/three.js/build/three.module.js';
 import {WebGLRenderList} from '../../upstream/three.js/src/renderers/webgl/WebGLRenderLists.js';
+import {WebGLState} from '../../upstream/three.js/src/renderers/webgl/WebGLState.js';
+import {WebGLBackground} from '../../upstream/three.js/src/renderers/webgl/WebGLBackground.js';
 import {createWebGLRendererClass} from './three_renderer.mjs';
+import {createThreeProgramTransmission} from './three_program_transmission.mjs';
+import {transformThreePostProcessing} from './postprocessing_contracts.mjs';
+import {captureThreePassState, finishThreePassState, getThreePassState, renderThreePassScene} from './three_pass_state.mjs';
 import {geometryDevice} from './fixtures/gpu_geometry_device.mjs';
 
-function fixture(t) {
+function fixture(t, parameters = {}) {
   const device = geometryDevice(); device.features = new Set();
   Object.assign(device.limits, {maxTextureDimension2D: 8192, maxBindingsPerBindGroup: 1000});
   device.createTexture = desc => {
@@ -34,7 +43,7 @@ function fixture(t) {
       acquisitions++; return device.createTexture({size: [canvas.width, canvas.height], format: configured.format, usage: 16});
     },
   })};
-  const Renderer = createWebGLRendererClass(T), renderer = new Renderer({canvas, device});
+  const Renderer = createWebGLRendererClass(T), renderer = new Renderer({canvas, device, ...parameters});
   renderer.setSize(60, 40, false); t.after(() => renderer.dispose());
   const children = [-1, 1].map((x, i) => {
     const camera = new T.PerspectiveCamera(50, .75, .1, 50);
@@ -239,6 +248,258 @@ test('later view callbacks cannot rewrite fixed draws captured for an earlier vi
 const transmissionPasses = device => drawPasses(device).filter(pass => pass.desc.label === 'f3d-program-transmission');
 const sampledTextures = draw => [...draw.groups.values()].flatMap(({group}) => group.entries ?? [])
   .map(entry => entry.resource?.texture).filter(Boolean);
+
+let maskPasses, transmissionSource;
+async function sourceMaskPasses() {
+  if (maskPasses) return maskPasses;
+  const url = new URL('../../upstream/three.js/examples/jsm/postprocessing/MaskPass.js', import.meta.url);
+  const source = await readFile(url, 'utf8');
+  const code = transformThreePostProcessing(source, {name: 'MaskPass.js', transform: true,
+    sourceHash: 'sha256:' + createHash('sha256').update(source).digest('hex')});
+  const resolved = code.replace(/from '([^']+)'/g, (_, specifier) => `from ${JSON.stringify(specifier === 'three'
+    ? new URL('../../upstream/three.js/build/three.module.js', import.meta.url).href : new URL(specifier, url).href)}`);
+  return maskPasses = import('data:text/javascript;base64,' + Buffer.from(resolved).toString('base64'));
+}
+function traceTransmissionCallbacks(scene, read, write, events) {
+  for (const object of scene.children.filter(object => object.isMesh)) object.onBeforeRender = (renderer, _scene, camera) => {
+    const target = renderer.getRenderTarget(), transmission = target !== read && target !== write;
+    events.push([transmission, object.name, object.material.side, camera.viewport === undefined, target?.stencilBuffer]);
+  };
+}
+function maskedTransmissionFixture(t, stencil) {
+  const f = fixture(t, {stencil}); f.camera = f.camera.cameras[0];
+  mesh(f.scene, 0xff0000, 0); mesh(f.scene, 0, 1, new T.MeshPhysicalMaterial({transmission: .5, side: T.DoubleSide}));
+  f.read = new T.WebGLRenderTarget(60, 40, {stencilBuffer: true});
+  f.read.scissor.set(3, 4, 8, 9); f.read.scissorTest = true; f.write = f.read.clone();
+  t.after(() => { f.read.dispose(); f.write.dispose(); });
+  f.callbacks = []; return f;
+}
+async function sourceTransmissionOracle(f, stencil) {
+  // Extract the pinned functions unchanged: their actual target options, clear,
+  // object callbacks and side changes execute against the actual WebGLState.
+  // Only native framebuffer/draw calls are recorded; no second pass algorithm.
+  if (!transmissionSource) {
+    const source = await readFile(new URL('../../upstream/three.js/src/renderers/WebGLRenderer.js', import.meta.url), 'utf8');
+    const names = new Set(['renderTransmissionPass', 'renderObjects', 'renderObject']), functions = [];
+    simple(parse(source, {ecmaVersion: 'latest', sourceType: 'module'}), {FunctionDeclaration(node) {
+      if (names.has(node.id?.name)) functions.push(source.slice(node.start, node.end));
+    }});
+    assert.equal(functions.length, 3);
+    transmissionSource = new Function('scope', `let {_this, currentRenderState, extensions, capabilities, stencil,
+      WebGLRenderTarget, HalfFloatType, UnsignedByteType, LinearMipmapLinearFilter, ColorManagement,
+      NoToneMapping, DoubleSide, BackSide, FrontSide, _currentViewport, _currentClearColor, _currentClearAlpha,
+      _renderBackground, background, _clippingEnabled, clipping, textures, _nodesHandler} = scope;
+      ${functions.join('\n')}\nreturn {renderTransmissionPass, renderObjects};`);
+  }
+  const scene = f.scene.clone(true), camera = f.camera.clone(), callbacks = [], draws = [], clears = [], main = [];
+  camera.viewport = f.camera.viewport?.clone(); camera.updateMatrixWorld(); scene.updateMatrixWorld();
+  for (const object of scene.children.filter(object => object.isMesh)) object.material = object.material.clone();
+  traceTransmissionCallbacks(scene, f.read, f.write, callbacks);
+  const items = scene.children.filter(object => object.isMesh).map(object => ({object, geometry: object.geometry, material: object.material, group: null}));
+  const opaque = items.filter(item => !item.material.transmission), transmissive = items.filter(item => item.material.transmission);
+  const values = {color: true, depth: true, depthTest: true, stencilTest: false, stencilMask: 0xffffffff}, constants = new Map();
+  const gl = new Proxy({
+    ALWAYS: T.AlwaysStencilFunc, EQUAL: T.EqualStencilFunc, NEVER: T.NeverStencilFunc, KEEP: T.KeepStencilOp, REPLACE: T.ReplaceStencilOp,
+    colorMask(value) { values.color = value; }, depthMask(value) { values.depth = value; },
+    clearColor(...value) { values.clearColor = value; },
+    stencilMask(value) { values.stencilMask = value; }, clearStencil(value) { values.stencilClear = value; },
+    stencilFunc(func, reference, mask) { Object.assign(values, {func, reference, mask}); },
+    enable(cap) { if (cap === gl.STENCIL_TEST) values.stencilTest = true; if (cap === gl.DEPTH_TEST) values.depthTest = true; },
+    disable(cap) { if (cap === gl.STENCIL_TEST) values.stencilTest = false; if (cap === gl.DEPTH_TEST) values.depthTest = false; },
+    createTexture: () => ({}),
+    getParameter(name) { return name === gl.VERSION ? 'WebGL 2.0' : name === gl.MAX_COMBINED_TEXTURE_IMAGE_UNITS ? 16 : [0, 0, 60, 40]; },
+  }, {get(object, key) {
+    if (key in object) return object[key];
+    if (/^[A-Z_0-9]+$/.test(key)) { if (!constants.has(key)) constants.set(key, 0x10000 + constants.size); return constants.get(key); }
+    return () => {};
+  }});
+  const state = WebGLState(gl, {get: () => null});
+  let target = null, inTransmission = false, currentClear = null;
+  const raster = () => ({colorWrite: values.color, depthWrite: values.depth && values.depthTest,
+    stencil: target?.stencilBuffer && values.stencilTest ? {
+      compare: new Map([[gl.ALWAYS, 'always'], [gl.EQUAL, 'equal'], [gl.NEVER, 'never']]).get(values.func),
+      reference: values.reference, readMask: values.mask & 0xff, writeMask: values.stencilMask & 0xff,
+    } : null});
+  const renderer = {
+    state, getContext: () => gl, transmissionResolutionScale: 1, toneMapping: T.NoToneMapping,
+    outputColorSpace: T.SRGBColorSpace, xr: {getEnvironmentBlendMode: () => null},
+    autoClear: f.renderer.autoClear, autoClearColor: f.renderer.autoClearColor,
+    autoClearDepth: f.renderer.autoClearDepth, autoClearStencil: f.renderer.autoClearStencil,
+    getRenderTarget: () => target, getActiveCubeFace: () => 0, getActiveMipmapLevel: () => 0,
+    setRenderTarget(value) { target = value; },
+    getClearColor(value) { return value.copy(background.getClearColor()); }, getClearAlpha: () => background.getClearAlpha(),
+    setClearColor(value, opacity) { background.setClearColor(value, opacity); },
+    clear(color = true, depth = true, stencil = true) {
+      if (depth) state.buffers.depth.setMask(true);
+      if (stencil) state.buffers.stencil.setMask(0xffffffff);
+      if (inTransmission) {
+        // Normalize successive native clears with no intervening draw. The
+        // source itself decides masks, colors and whether each clear happens.
+        if (!currentClear) clears.push(currentClear = {colorClear: false, colorValue: null, depthClear: false,
+          stencil: target.stencilBuffer ? {value: values.stencilClear & 0xff, mask: 0} : null, scissor: target.scissorTest});
+        if (color && values.color) { currentClear.colorClear = true; currentClear.colorValue = [...values.clearColor]; }
+        if (depth && values.depth) currentClear.depthClear = true;
+        if (stencil && target.stencilBuffer) currentClear.stencil.mask |= values.stencilMask & 0xff;
+      }
+    },
+    renderBufferDirect(_camera, _scene, _geometry, material) {
+      state.setMaterial(material, false); (inTransmission ? draws : main).push(raster());
+    },
+    render(root, activeCamera) {
+      currentClear = null; inTransmission = true; source.renderTransmissionPass(opaque, transmissive, root, activeCamera); inTransmission = false;
+      background.render(root);
+      source.renderObjects(opaque, root, activeCamera); source.renderObjects(transmissive, root, activeCamera);
+      state.buffers.depth.setTest(true); state.buffers.depth.setMask(true); state.buffers.color.setMask(true);
+    },
+  };
+  const background = WebGLBackground(renderer, {get: texture => texture}, state, {}, false, true);
+  renderer.setClearColor(f.renderer.getClearColor(new T.Color()), f.renderer.getClearAlpha());
+  const source = transmissionSource({...T, _this: renderer, stencil, currentRenderState: {state: {transmissionRenderTarget: {}}, setupLightsView() {}},
+    extensions: {has: name => name === 'EXT_color_buffer_float'}, capabilities: {samples: 0},
+    _currentViewport: new T.Vector4(0, 0, 60, 40), _currentClearColor: new T.Color(), _currentClearAlpha: 1,
+    _renderBackground: true, background, _clippingEnabled: false, _nodesHandler: null,
+    textures: {updateMultisampleRenderTarget() {}, updateRenderTargetMipmap() {}}});
+  return {renderer, scene, camera, callbacks, draws, clears, main};
+}
+function acceptedTransmissionRaster(draw) {
+  const depth = draw.pipeline.depthStencil;
+  return {colorWrite: draw.pipeline.fragment.targets[0].writeMask !== 0, depthWrite: depth.depthWriteEnabled,
+    stencil: depth.stencilFront ? {compare: depth.stencilFront.compare, reference: draw.stencilReference,
+      readMask: depth.stencilReadMask & 0xff, writeMask: depth.stencilWriteMask & 0xff} : null};
+}
+function acceptedTransmissionClear(pass) {
+  const depth = pass.desc.depthStencilAttachment, clear = pass.draws.find(draw => draw.pipeline.label.endsWith('/stencil-clear'));
+  const color = pass.desc.colorAttachments[0];
+  return {colorClear: color.loadOp === 'clear', colorValue: color.loadOp === 'clear' ? color.clearValue : null, depthClear: depth.depthLoadOp === 'clear',
+    stencil: depth.stencilLoadOp === undefined ? null : {value: depth.stencilClearValue,
+      mask: depth.stencilLoadOp === 'clear' ? 0xff : clear?.pipeline.depthStencil.stencilWriteMask ?? 0}, scissor: !!pass.scissor};
+}
+async function maskTransmissionSequence(renderer, scene, camera, write, read) {
+  const {MaskPass, ClearMaskPass} = await sourceMaskPasses();
+  new MaskPass(scene, camera).render(renderer, write, read); renderThreePassScene(renderer, scene, camera);
+  new ClearMaskPass().render(renderer); renderThreePassScene(renderer, scene, camera);
+}
+for (const stencil of [false, true]) test(`MaskPass transmission preserves pinned native clear/draw states with constructor stencil ${stencil}`, async t => {
+  const f = maskedTransmissionFixture(t, stencil); f.renderer.stencil = !stencil;
+  const source = await sourceTransmissionOracle(f, stencil);
+  await maskTransmissionSequence(source.renderer, source.scene, source.camera, f.write, f.read);
+  await maskTransmissionSequence(f.renderer, f.scene, f.camera, f.write, f.read); await f.renderer.waitForGPU();
+  const passes = transmissionPasses(f.device);
+  assert.equal(passes.length, 8, 'each of the four accepted renders has opaque and back-face transmission draws');
+  assert.deepEqual(passes.filter(pass => pass.desc.colorAttachments[0].resolveTarget).map(acceptedTransmissionClear), source.clears);
+  assert.deepEqual(passes.flatMap(pass => pass.draws).map(acceptedTransmissionRaster), source.draws);
+  assert.deepEqual(drawPasses(f.device).filter(pass => !passes.includes(pass)).flatMap(pass => pass.draws).map(acceptedTransmissionRaster), source.main);
+  for (const pass of passes) {
+    assert.equal(pass.desc.depthStencilAttachment.view.texture.format, stencil ? 'depth24plus-stencil8' : 'depth24plus');
+    assert.equal(pass.scissor, undefined, 'the transmission target does not inherit the destination scissor');
+    assert.deepEqual(pass.viewport, [0, 0, 30, 40, 0, 1]);
+  }
+});
+
+function lockedTransmissionState(state, mask) {
+  state.buffers.color.setMask(false); state.buffers.color.setLocked(true);
+  state.buffers.depth.setMask(false); state.buffers.depth.setLocked(true);
+  state.buffers.stencil.setTest(true); state.buffers.stencil.setMask(mask);
+  state.buffers.stencil.setFunc(T.NeverStencilFunc, 7, 0xff);
+  state.buffers.stencil.setOp(T.KeepStencilOp, T.KeepStencilOp, T.KeepStencilOp);
+  state.buffers.stencil.setClear(0xa5); state.buffers.stencil.setLocked(true);
+}
+test('transmission partial locked stencil clear ignores comparison and preserves color/depth and destination scissor', async t => {
+  const f = maskedTransmissionFixture(t, true), source = await sourceTransmissionOracle(f, true);
+  traceTransmissionCallbacks(f.scene, f.read, f.write, f.callbacks);
+  lockedTransmissionState(source.renderer.state, 0x0f); source.renderer.setRenderTarget(f.read); source.renderer.render(source.scene, source.camera);
+  lockedTransmissionState(getThreePassState(f.renderer), 0x0f); f.renderer.setRenderTarget(f.read);
+  f.renderer.render(f.scene, f.camera); await f.renderer.waitForGPU();
+  const passes = transmissionPasses(f.device), first = passes[0], clear = first.draws[0];
+  assert.deepEqual(acceptedTransmissionClear(first), source.clears[0]);
+  assert.deepEqual(passes.flatMap(pass => pass.draws).filter(draw => draw.streams.has(0)).map(acceptedTransmissionRaster), source.draws);
+  assert.equal(first.desc.depthStencilAttachment.stencilLoadOp, 'load');
+  assert.equal(clear.pipeline.label, 'f3d-program-transmission/stencil-clear');
+  assert.equal(clear.pipeline.fragment.targets[0].writeMask, 0); assert.equal(clear.pipeline.depthStencil.depthWriteEnabled, false);
+  assert.equal(clear.pipeline.depthStencil.depthCompare, 'always'); assert.equal(clear.pipeline.depthStencil.stencilWriteMask, 0x0f);
+  for (const face of ['stencilFront', 'stencilBack']) assert.deepEqual(clear.pipeline.depthStencil[face], {compare: 'always', passOp: 'replace'});
+  assert.equal(clear.stencilReference, 0xa5); assert.equal(clear.pipeline.multisample.count, 4);
+  assert.equal(first.scissor, undefined); assert.deepEqual(first.viewport, [0, 0, 30, 40, 0, 1]);
+  assert.deepEqual(f.callbacks, source.callbacks);
+});
+
+test('transmission partial stencil failures reject completion while mesh validation remains pending', async t => {
+  const f = maskedTransmissionFixture(t, true), create = f.device.createRenderPipeline, pop = f.device.popErrorScope;
+  const held = []; let report = false, rejected = false, hold = 0, timer;
+  f.device.createRenderPipeline = descriptor => {
+    if (descriptor.label === 'f3d-program-transmission' && descriptor.fragment.targets[0].writeMask === 0 &&
+        descriptor.depthStencil.depthWriteEnabled === false) hold = 2;
+    if (descriptor.label === 'f3d-program-transmission/stencil-clear') report = rejected = true;
+    return create(descriptor);
+  };
+  f.device.popErrorScope = () => {
+    const pending = pop();
+    if (hold) { hold--; return new Promise(resolve => held.push(resolve)); }
+    if (!report) return pending;
+    report = false; return Promise.resolve({message: 'transmission stencil pipeline rejected'});
+  };
+  lockedTransmissionState(getThreePassState(f.renderer), 0x0f); f.renderer.setRenderTarget(f.read);
+  renderThreePassScene(f.renderer, f.scene, f.camera);
+  try {
+    await assert.rejects(Promise.race([f.renderer.waitForGPU(), new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('clear failure was hidden behind pending mesh validation')), 2000);
+    })]), {code: 'THREE_PROGRAM_TRANSMISSION_DEVICE', message: /transmission stencil pipeline rejected/});
+    assert.equal(rejected, true); assert.ok(held.length > 0, 'independent mesh validation was still pending');
+  } finally { clearTimeout(timer); for (const resolve of held) resolve(null); }
+});
+
+test('transmission rejects later preparation and draws after a cached partial-clear pipeline fails', async t => {
+  const f = fixture(t, {stencil: true}), camera = f.camera.cameras[0], create = f.device.createRenderPipeline, pop = f.device.popErrorScope;
+  let report = false, created = 0;
+  f.device.createRenderPipeline = descriptor => {
+    if (descriptor.label === 'f3d-program-transmission/stencil-clear') { created++; report = true; }
+    return create(descriptor);
+  };
+  f.device.popErrorScope = () => {
+    const pending = pop(); if (!report) return pending;
+    report = false; return Promise.resolve({message: 'cached stencil clear rejected'});
+  };
+  const owner = createThreeProgramTransmission({three: T, device: f.device, support: {state: () => ({renderer: f.renderer})},
+    bindingOf() { throw new Error('empty transmission list has no sampler'); }, scene: f.scene});
+  t.after(() => owner.dispose()); lockedTransmissionState(getThreePassState(f.renderer), 0x0f);
+  const passState = captureThreePassState(f.renderer), options = {width: 4, height: 4, background: null,
+    renderer: f.renderer, sourceScene: f.scene, passState};
+  const prepared = owner.preflight([], [], camera, options);
+  owner.render([], [], camera, {...options, prepared})(); finishThreePassState(passState);
+  let failure;
+  await assert.rejects(owner.whenIdle(), error => { failure = error; return error.code === 'THREE_PROGRAM_TRANSMISSION_DEVICE' && /cached stencil clear rejected/.test(error.message); });
+  assert.throws(() => owner.preflight([], [], camera, options), error => error === failure);
+  assert.throws(() => owner.render([], [], camera, {...options, prepared}), error => error === failure);
+  await assert.rejects(owner.prepare(), error => error === failure);
+  assert.equal(created, 1, 'the failed owner cannot recreate or reuse the cached clear pipeline');
+});
+
+test('transmission background clears restore unlocked writes and retain queued flags, colors and backgrounds', async t => {
+  const f = maskedTransmissionFixture(t, true), source = await sourceTransmissionOracle(f, true);
+  f.renderer.setRenderTarget(f.read); source.renderer.setRenderTarget(f.read);
+  const states = [
+    {color: 0x204080, alpha: 1, background: null, autoClear: true, autoClearColor: true, mask: false},
+    {color: 0x804020, alpha: 1, background: new T.Color(0xff0000), autoClear: false, autoClearColor: false, mask: true},
+    {color: 0x408020, alpha: 1, background: null, autoClear: false, autoClearColor: true, mask: false},
+    {color: 0x208040, alpha: .25, background: null, autoClear: true, autoClearColor: true, mask: true},
+  ];
+  for (const state of states) {
+    for (const [renderer, scene, camera] of [[source.renderer, source.scene, source.camera], [f.renderer, f.scene, f.camera]]) {
+      renderer.autoClear = state.autoClear; renderer.autoClearColor = state.autoClearColor;
+      renderer.setClearColor(state.color, state.alpha); scene.background = state.background;
+      getThreePassState(renderer).buffers.color.setMask(state.mask);
+      renderThreePassScene(renderer, scene, camera);
+    }
+  }
+  f.renderer.autoClear = f.renderer.autoClearColor = true;
+  f.renderer.setClearColor(0xffff00, 1); f.scene.background = new T.Color(0x0000ff);
+  await f.renderer.waitForGPU();
+  const clears = transmissionPasses(f.device).filter(pass => pass.desc.colorAttachments[0].resolveTarget).map(acceptedTransmissionClear);
+  assert.deepEqual(source.clears.map(clear => clear.colorClear), [true, true, false, true]);
+  assert.deepEqual(clears, source.clears, 'actual background clear resets and per-aspect writes match every accepted source render');
+  assert.deepEqual(clears.at(-1).colorValue, [.5, .5, .5, .5], 'temporary transmission white uses the accepted alpha');
+  assert.equal(f.renderer.getClearColor(new T.Color()).getHex(), 0xffff00); assert.equal(f.renderer.getClearAlpha(), 1);
+});
 
 test('WebGL ArrayCamera transmission prepares every child before source callbacks and binds each child target', async t => {
   const f = fixture(t), events = [], targets = new Map();

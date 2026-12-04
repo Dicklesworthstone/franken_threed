@@ -34,7 +34,7 @@ import {hasThreeDeformation, inspectThreeDeformation, createGpuThreeDeformation,
 import {createThreeSceneRaster} from './three_scene_raster.mjs';
 import {threeSpriteCount,threeSpriteWorldMatrix} from './three_sprites.mjs';
 import {hasThreeNodeProgram} from './three_node_program.mjs';
-import {beginThreePassState, applyThreePassMaterial, applyThreePassClear,
+import {applyThreePassMaterial, applyThreePassClear,
   recordThreePassMaterial, recordThreePassClear} from './three_pass_state.mjs';
 export class ThreeSceneError extends Error {
   constructor(code,message){super(`THREE_SCENE_${code}: ${message}`);this.name='ThreeSceneError';this.code='THREE_SCENE_'+code;}
@@ -1918,11 +1918,6 @@ export async function createGpuThreeScene(device,scene,{
         }
       }
       let submitShadows=null;
-      if(passState&&transmissionPasses.length){
-        const state=beginThreePassState(passState);
-        if(state.colorLocked||state.depthLocked||state.stencilLocked||state.stencilTest)
-          fail('UNSUPPORTED','Locked postprocessing masks with transmission prepasses are not admitted');
-      }
       if(programShadowMode){
         try{submitShadows=programShadows().render(castingLights(camera),shadowScene(),camera,shadowControls(),shadowRenderer(),{passState});}catch(error){shadowBoundary(error);}
         programSupport.setLights(programLightList(camera));programSupport.setLightsView(camera);
@@ -1944,7 +1939,7 @@ export async function createGpuThreeScene(device,scene,{
         // replay their effects or an already-submitted transmission prefix.
         backgroundSubmitted=true;
         try{transmission().render(pass.passItems,pass.transmissiveItems,pass.child,{width,height,prepared:pass.prepared,
-          background:scene.background,renderer:shadowRenderer(),sourceScene:root})();}
+          background:backgroundScene().background,renderer:shadowRenderer(),sourceScene:root,passState})();}
         catch(error){if(error?.code==='THREE_PROGRAM_TRANSMISSION_PREPARE')fail('PREPARE',error.message);throw error;}
         if(batchHistory?.latest.size)restoreBatchHistory([...batchHistory.latest.values()]);
       }
@@ -2474,7 +2469,7 @@ export async function createGpuThreeScene(device,scene,{
       backgroundBytes:(backgroundOwner?.allocatedBytes??0)+(pendingBackground?.allocatedBytes??0),backgroundPasses,
       colorPasses:backgroundEnabled?backgroundColorPasses:shadowEnabled||environmentEnabled||fogEnabled?(renderer?.colorPassCount??0):null,
       bundles:renderer?.bundleDiagnostics??null});},
-    async whenIdle(){live();try{await Promise.race([Promise.all([renderer.whenIdle(),programShadowOwner?.whenIdle(),textureOwner?.whenIdle(),batchHistoryValidation,shadowOwner?.whenIdle(),pendingShadow?.whenIdle(),environmentOwner?.whenIdle(),pendingEnvironment?.whenIdle(),backgroundOwner?.whenIdle(),pendingBackground?.whenIdle(),...[...geometries.values(),...programGpus(),...instances.values(),...deformations.values(),...pendingDeformations].map(g=>g.whenIdle())]),stopped]);live();return bridge;}catch(error){return failed(error);}},
+    async whenIdle(){live();try{await Promise.race([Promise.all([renderer.whenIdle(),programShadowOwner?.whenIdle(),transmissionOwner?.whenIdle(),textureOwner?.whenIdle(),batchHistoryValidation,shadowOwner?.whenIdle(),pendingShadow?.whenIdle(),environmentOwner?.whenIdle(),pendingEnvironment?.whenIdle(),backgroundOwner?.whenIdle(),pendingBackground?.whenIdle(),...[...geometries.values(),...programGpus(),...instances.values(),...deformations.values(),...pendingDeformations].map(g=>g.whenIdle())]),stopped]);live();return bridge;}catch(error){return failed(error);}},
     dispose(){if(busy&&!preparing)fail('REENTRANT','Cannot dispose during source submission');if(!disposed){disposed=true;rejectStopped(new ThreeSceneError('DISPOSED','Source scene bridge is disposed'));release();}},
   });
   try{

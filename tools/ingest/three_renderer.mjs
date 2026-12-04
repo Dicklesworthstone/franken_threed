@@ -1603,6 +1603,8 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
             ...(materialFrame?.shadowFrame ? {shadowMap: materialFrame.shadowFrame.settings, shadowMapType: materialFrame.shadowFrame.settings.type} : {}),
             ...(cameraSource ? {cameraSource, cameraSnapshot: snapshot?.camera ?? camera} : {}),
             ...(this._shaderEncodedOutput ? {
+              passAutoClear: this.autoClear,
+              transmissionClearColor: [c.r, c.g, c.b, a],
               passClear: clearOnly ? {...clearOnly} : {color: this.autoClear && this.autoClearColor,
                 depth: this.autoClear && this.autoClearDepth, stencil: this.autoClear && this.autoClearStencil},
               passBackgroundClear: clearOnly ? null : {color: this.autoClearColor, depth: this.autoClearDepth, stencil: this.autoClearStencil},
@@ -2809,6 +2811,7 @@ export function createWebGLRendererClass(THREE, classOptions = {}) {
         ...(powerPreference === 'default' ? {} : {powerPreference})});
       this.isWebGPURenderer = false;
       this.isWebGLRenderer = true;
+      Object.defineProperty(this, '_webglConstructorStencil', {value: !!this.stencil});
       delete this.library; // WebGLRenderer has no node library.
       this.premultipliedAlpha = premultipliedAlpha;
       // Context creation attributes do not change after construction. Public
