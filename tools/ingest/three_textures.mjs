@@ -281,7 +281,7 @@ function textureInspector(T,{
       width,height,levels,layers:1,viewDimension:'2d',cube:false,volume:false,array:false,layered:false,
       format,viewFormat:format,sampleType:filterable?'float':'unfilterable-float',sampler,
       key:JSON.stringify(['external',width,height,levels,format,sampler]),bytes:0,
-      data:false,images:[],uploads:[],manual:true,renderable:false};
+      data:false,images:[],uploads:[],manual:true,renderable:(texture.usage&16)!==0};
   }
   function describe(t,{initialize=false,externalTexture}={}){
     if(typeof initialize!=='boolean')fail('OPTIONS','initialize must be boolean');
@@ -874,7 +874,8 @@ export function createGpuThreeTextures(device,{
       if(typeof run!=='function')fail('OPTIONS','Expected a synchronous native texture write');
       const {r,d}=check(t);if(!['2d','2d-array','3d','cube'].includes(d.viewDimension))
         fail('COPY','Sampled writes require 2D, array, volume or cube storage');
-      if(d.externalTexture)fail('COPY','Borrowed external texture residency currently supports sampling only');
+      if(d.externalTexture&&(d.externalTexture.usage&2)===0)
+        fail('COPY','External texture writes require native COPY_DST usage');
       if(d.volume&&generateMipmaps)
         fail('COPY','Ordinary volume copies do not generate mipmaps in the pinned native backend');
       if(generateMipmaps&&d.levels>1&&(d.integral||d.sampleType==='unfilterable-float'||d.renderable===false))

@@ -138,7 +138,7 @@ test('failed view creation, capture rollback and device loss never destroy borro
 });
 
 function rendererFixture(t) {
-  const device = geometryDevice(), textures = [], computes = [];
+  const device = geometryDevice(), textures = [], computes = [], copies = [];
   device.features = new Set(); Object.assign(device.limits, {maxTextureDimension2D: 8192, maxBindingsPerBindGroup: 1000});
   device.createTexture = descriptor => {
     const native = image({...descriptor, width: descriptor.size.width ?? descriptor.size[0],
@@ -151,7 +151,7 @@ function rendererFixture(t) {
   const encode = device.createCommandEncoder;
   device.createCommandEncoder = () => {
     const encoder = encode(), passes = [];
-    return {...encoder, beginComputePass() {
+    return {...encoder, copyTextureToTexture(source, destination, size) { copies.push({source, destination, size}); }, beginComputePass() {
       const pass = {draws: [], groups: new Map(), dispatches: []}; passes.push(pass); computes.push(pass);
       return {setPipeline(pipeline) { pass.pipeline = pipeline; }, setBindGroup(index, group) { pass.groups.set(index, group); },
         dispatchWorkgroups(...size) { pass.dispatches.push(size); }, end() {}};
@@ -162,8 +162,103 @@ function rendererFixture(t) {
     getCurrentTexture: () => device.createTexture({size: [16, 16], format: configured.format, usage: configured.usage})})};
   const Renderer = createWebGPURendererClass(T), renderer = new Renderer({canvas, device});
   renderer.outputColorSpace = T.LinearSRGBColorSpace;
-  t.after(() => renderer.dispose()); return {renderer, device, textures, computes};
+  t.after(() => renderer.dispose()); return {renderer, device, textures, computes, copies};
 }
+
+const copyBox = (x, y, width, height) => new T.Box2(new T.Vector2(x, y), new T.Vector2(x + width, y + height));
+function copyTexture(native, {width = native.width, height = native.height} = {}) {
+  const texture = new T.ExternalTexture(native);
+  texture.image = {width, height}; texture.generateMipmaps = false;
+  return texture;
+}
+
+test('public native copies write the caller image and preserve accepted import and alias identity', async t => {
+  const f = rendererFixture(t), from = image({usage: 5}), to = image({usage: 6});
+  const source = copyTexture(from, {width: 4, height: 2}), destination = copyTexture(to);
+  const alias = copyTexture(to), inputs = f.renderer._getSampledTextureInputs;
+  t.after(() => { source.dispose(); destination.dispose(); alias.dispose(); });
+  await f.renderer.init();
+  const allocated = f.textures.length;
+  const owner = inputs.call(f.renderer), before = owner.captureBinding(sampled(alias));
+  assert.equal(owner.resolve(before).texture, to);
+  assert.equal(f.renderer.copyTextureToTexture(source, destination), undefined);
+  assert.equal(f.copies.length, 1);
+  assert.equal(f.copies[0].source.texture, from); assert.equal(f.copies[0].destination.texture, to);
+  assert.deepEqual(f.copies[0].size, [4, 2, 1], 'public source metadata controls the default extent');
+  assert.equal(owner.resolve(before).texture, to, 'a previously captured alias observes the same written image');
+  destination.sourceTexture = image({usage: 6}); source.sourceTexture = image({usage: 5});
+  f.renderer.copyTextureToTexture(source, destination, copyBox(1, 0, 1, 1), new T.Vector2(0, 0), 1, 2);
+  assert.equal(f.copies[1].source.texture, from); assert.equal(f.copies[1].destination.texture, to);
+  assert.equal(f.copies[1].source.mipLevel, 1); assert.equal(f.copies[1].destination.mipLevel, 2);
+  assert.deepEqual(f.copies[1].source.origin, [1, 0, 0]);
+  assert.equal(f.textures.length, allocated, 'no private copy image is allocated');
+  assert.equal(owner.diagnostics.snapshotBytes, 0);
+  owner.release(before); await f.renderer.waitForGPU(); f.renderer.dispose();
+  assert.equal(from.destroyed + to.destroyed, 0);
+});
+
+test('external copy permissions, source metadata and same-native-image hazards fail before submission', async t => {
+  const f = rendererFixture(t); await f.renderer.init();
+  const allocated = f.textures.length;
+  const native = image({usage: 7}), source = copyTexture(native), alias = copyTexture(native);
+  const noRead = copyTexture(image({usage: 6})), noWrite = copyTexture(image({usage: 5}));
+  const missingImage = new T.ExternalTexture(image({usage: 5}));
+  t.after(() => { for (const texture of [source, alias, noRead, noWrite, missingImage]) texture.dispose(); });
+  assert.throws(() => f.renderer.copyTextureToTexture(noRead, alias), /COPY_SRC/);
+  assert.throws(() => f.renderer.copyTextureToTexture(source, noWrite), /COPY_DST/);
+  assert.throws(() => f.renderer.copyTextureToTexture(missingImage, alias, copyBox(0, 0, 1, 1)), TypeError);
+  assert.throws(() => f.renderer.copyTextureToTexture(source, alias, copyBox(0, 0, 1, 1), new T.Vector2(2, 0)),
+    {code: 'THREE_STORAGE_COPY_FEEDBACK'});
+  assert.equal(f.copies.length, 0); assert.equal(f.textures.length, allocated);
+  f.renderer.copyTextureToTexture(source, alias, copyBox(0, 0, 1, 1), null, 0, 1);
+  assert.equal(f.copies.length, 1, 'distinct native mip subresources can copy without a clone');
+  assert.equal(f.copies[0].source.texture, f.copies[0].destination.texture);
+  await f.renderer.waitForGPU();
+});
+
+test('queued external copies retain native endpoints and ranges, while disposal cancels pending uses', async t => {
+  const f = rendererFixture(t); await f.renderer.init();
+  const from = image({usage: 5}), to = image({usage: 6});
+  const source = copyTexture(from), destination = copyTexture(to);
+  t.after(() => { source.dispose(); destination.dispose(); });
+  let resume;
+  const blocked = new Promise(resolve => { resume = resolve; });
+  f.renderer._enqueue({transfer: true, awaitSubmission: true, issue: () => blocked, resolve() {}, reject: assert.fail});
+  const region = copyBox(1, 0, 2, 1), position = new T.Vector2(0, 1);
+  f.renderer.copyTextureToTexture(source, destination, region, position, 1, 1);
+  source.sourceTexture = image({usage: 5}); destination.sourceTexture = image({usage: 6});
+  region.min.x = 99; position.y = 99;
+  assert.equal(f.copies.length, 0); resume();
+  while (f.renderer._drain) await f.renderer._drain;
+  assert.equal(f.copies.length, 1);
+  assert.equal(f.copies[0].source.texture, from); assert.equal(f.copies[0].destination.texture, to);
+  assert.deepEqual(f.copies[0].source.origin, [1, 0, 0]);
+  assert.deepEqual(f.copies[0].destination.origin, [0, 1, 0]);
+  await f.renderer.waitForGPU();
+  const cancelled = new Promise(resolve => { resume = resolve; });
+  f.renderer._enqueue({transfer: true, awaitSubmission: true, issue: () => cancelled, resolve() {}, reject: assert.fail});
+  f.renderer.copyTextureToTexture(source, destination);
+  destination.dispose(); resume();
+  while (f.renderer._drain) await f.renderer._drain;
+  assert.equal(f.copies.length, 1);
+  await assert.rejects(f.renderer.waitForGPU(), {code: 'THREE_COMPUTE_TEXTURE_STALE'});
+  assert.equal(from.destroyed + to.destroyed, 0);
+});
+
+test('external destination mip generation uses only the caller-provided render attachment capability', async t => {
+  const f = fixture(t), noRender = copyTexture(image({usage: 6})); noRender.generateMipmaps = true;
+  assert.throws(() => f.inputs.captureCopyDestination(noRender), /Generated sampled mips/);
+  const native = image({usage: 2 | 4 | 16}), texture = copyTexture(native); texture.generateMipmaps = true;
+  const destination = f.inputs.captureCopyDestination(texture);
+  assert.throws(() => f.inputs.copyShape(destination), /COPY_SRC/);
+  assert.equal(f.inputs.copyShape(destination, {destination: true}).mipLevelCount, 3);
+  let written;
+  f.inputs.writeCopyDestination(destination, image => { written = image; });
+  assert.equal(written, native); assert.equal(f.device.mipPasses.length, 2);
+  assert.equal(f.device.textures.length, 0); assert.equal(f.device.textureWrites.length, 0);
+  f.inputs.release(destination); texture.dispose(); noRender.dispose();
+  await f.inputs.whenIdle(); assert.equal(native.destroyed, 0);
+});
 
 test('public native renderer shares an external mip image between material drawing, initTexture and TSL compute', async t => {
   const f = rendererFixture(t), native = image(), texture = new T.ExternalTexture(native), N = T.TSL;

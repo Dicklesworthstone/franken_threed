@@ -28,7 +28,7 @@ function captureDestination(renderer, texture, level, inputs) {
       fail('ROUTE', 'Ordinary sampled copy destinations require the native WebGPU renderer surface');
     const lease = inputs.captureCopyDestination(texture, level);
     try {
-      return {lease, shape: inputs.copyShape(lease),
+      return {lease, shape: inputs.copyShape(lease, {destination: true}),
         check: () => inputs.validateDispatch([lease]),
         preflight: source => inputs.validateCopyAllocations(source ? [source, lease] : [lease]),
         release: () => inputs.release(lease)};

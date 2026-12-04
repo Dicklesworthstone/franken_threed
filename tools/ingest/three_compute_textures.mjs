@@ -656,7 +656,8 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
   }
   function captureCopyDestination(texture, level = 0) {
     const shape = describe({texture, isSampledTexture: true}, {copyDestination: true});
-    if (shape.externalTexture) fail('COPY', 'Borrowed external texture residency currently supports sampling only');
+    if (shape.externalTexture && (shape.externalTexture.usage & 2) === 0)
+      fail('COPY', 'External texture destinations require native COPY_DST usage');
     if (!Number.isSafeInteger(level) || level < 0 || level >= shape.levels ||
         !['2d', '2d-array', '3d', 'cube'].includes(shape.viewDimension) || shape.cube && shape.blockUploads || shape.nativeMedia)
       fail('COPY', 'Ordinary sampled copy destinations require an existing 2D, array, volume or uncompressed cube mip level');
@@ -673,8 +674,15 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
     const generateMipmaps = level === 0 && texture.generateMipmaps === true;
     if (generateMipmaps && shape.levels > 1 && (shape.integral || shape.sampleType === 'unfilterable-float' || shape.renderable === false))
       fail('COPY', 'Generated sampled mips require filterable floating-point samples');
-    const lease = captureBinding({texture, isSampledTexture: true}, {copyDestination: true}), previous = lease.record;
+    const lease = captureBinding({texture, isSampledTexture: true}, {copyDestination: !shape.externalTexture}), previous = lease.record;
     lease.generateMipmaps = generateMipmaps;
+    if (shape.externalTexture) {
+      // An imported image is already the source's authoritative GPU storage.
+      // Its aliases must observe writes to that very image: private detachment
+      // would turn an interoperable native handle into an unrelated replica.
+      lease.externalDestination = true;
+      return lease;
+    }
     const markDestination = () => {
       if (!copyDestinations.has(texture)) { copyDestinations.add(texture); captureState?.copyDestinations.add(texture); }
     };
@@ -849,6 +857,9 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
     isCopyDestination: texture => copyDestinations.has(texture),
     sameTexture(first, second) {
       validate(first); validate(second);
+      if (first.record.nativeAllocation === 'external' || second.record.nativeAllocation === 'external')
+        return first.record.nativeAllocation === 'external' && second.record.nativeAllocation === 'external' &&
+          first.record.texture.sourceTexture === second.record.texture.sourceTexture;
       return first.record.texture.source === second.record.texture.source && first.record.key === second.record.key;
     },
     validateCopyAllocations(snapshots) {
@@ -865,7 +876,7 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
     },
     copyTextures(source, destination, run) {
       live(); validate(source); validate(destination);
-      if (!destination.record.privateDestination || typeof run !== 'function')
+      if (!(destination.record.privateDestination || destination.externalDestination) || typeof run !== 'function')
         fail('COPY', 'Expected an owned ordinary sampled destination');
       // Resolve both uploads before borrowing: onUpdate callbacks must not run
       // inside the GPU write's validation scopes or another texture borrow.
@@ -881,7 +892,7 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
      * pool owns destination initialization, detachment and all later pixels. */
     writeCopyDestination(destination, run, {validation: sourceValidation} = {}) {
       live(); validate(destination);
-      if (!destination.record.privateDestination || typeof run !== 'function')
+      if (!(destination.record.privateDestination || destination.externalDestination) || typeof run !== 'function')
         fail('COPY', 'Expected an owned ordinary sampled destination');
       if (resolving) fail('REENTRY', 'Cannot write during another native texture operation');
       this.resolve(destination);
@@ -901,13 +912,14 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
     /** Metadata and a synchronous native borrow for source-shaped copies.
      * These use the SAME immutable upload history as material/compute reads.
      * Never expose the caller's mutable CPU image as the queued copy source. */
-    copyShape(snapshot) {
+    copyShape(snapshot, {destination = false} = {}) {
       live();
       if (!leases.has(snapshot) || snapshot.sampler)
         fail('BINDING', 'Texture copies require an owned sampled-texture lease');
       validate(snapshot);
       const shape = sourcePool().inspect(snapshot.record.texture);
-      if (shape.externalTexture) fail('COPY', 'Borrowed external texture residency currently supports sampling only');
+      if (shape.externalTexture && (shape.externalTexture.usage & (destination ? 2 : 1)) === 0)
+        fail('COPY', `External texture ${destination ? 'destinations' : 'sources'} require native ${destination ? 'COPY_DST' : 'COPY_SRC'} usage`);
       return Object.freeze({width: shape.width, height: shape.height, depth: shape.layers,
         mipLevelCount: shape.levels, format: shape.format,
         ...(shape.compressed ? {blockWidth: shape.blockWidth, blockHeight: shape.blockHeight} : {}),

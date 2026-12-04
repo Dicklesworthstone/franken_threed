@@ -50,8 +50,17 @@ export function withStorageTextureCopies(Base) {
       // range planner can copy a whole mip; that default is not the source API.
       // Resolve only on an admitted native route so inherited operations keep
       // their own argument/error behavior, and capture the scalar extent now.
-      const sourceRegion = () => region === null ? {isBox2: true,
-        min: {x: 0, y: 0}, max: {x: source.image.width, y: source.image.height}} : region;
+      const sourceRegion = () => {
+        if (source?.isExternalTexture === true) {
+          // WebGPUBackend reads public image metadata even with an explicit
+          // box. ExternalTexture starts with image=null: importing its native
+          // handle alone must not manufacture a valid public copy source.
+          const width = source.image.width, height = source.image.height;
+          return region === null ? {isBox2: true, min: {x: 0, y: 0}, max: {x: width, y: height}} : region;
+        }
+        return region === null ? {isBox2: true,
+          min: {x: 0, y: 0}, max: {x: source.image.width, y: source.image.height}} : region;
+      };
       const rejected = error => {
         if (!failures.has(this)) failures.set(this, error);
         this._deferredError ??= error;

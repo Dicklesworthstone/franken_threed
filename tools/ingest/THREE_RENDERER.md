@@ -2198,8 +2198,8 @@ This slice admits single-sample, single-layer 2D color with `TEXTURE_BINDING`
 usage: normalized byte R/RG/RGBA/BGRA and 16/32-bit floating-point R/RG/RGBA
 storage, including the native RGBA/BGRA sRGB formats. Float32 linear sampling
 requires `float32-filterable`; native mip levels remain available to explicit
-TSL level selection. Other dimensions, integer/depth imports and renderer
-texture-copy operations remain outside this sampling slice.
+TSL level selection. Other dimensions and integer/depth imports remain outside
+this profile.
 
 Pinned r186 initializes an external texture at version zero. Reassigning
 `sourceTexture` without disposal keeps the previously imported handle, and
@@ -2210,6 +2210,23 @@ either native image. Independent aliases and per-binding sampler histories
 retain their source lifetimes. GPU producers can update the imported image
 through the same device queue without requesting a Three.js upload.
 
+`copyTextureToTexture()` also reads and writes these imported images through the
+renderer submission queue. Imports must carry `COPY_SRC` or `COPY_DST` for the
+corresponding endpoint. Copies retain the captured native handle, source box,
+destination position and mip levels; writing an import never creates a private
+replacement. Independent wrappers around the same GPU image observe those
+writes. Same-mip feedback is rejected even through different wrappers, while
+copies between separate mip levels remain legal. Disposal cancels accepted
+copies that have not submitted and never destroys the caller's image.
+
+Source-shaped copies preserve r186's public image-metadata requirement: set the
+external source's `image.width` and `image.height`, even when supplying a copy
+box. Base-level destination writes regenerate mips only when the live
+`generateMipmaps` flag requests it; the native image then needs
+`RENDER_ATTACHMENT` usage and a filterable renderable format. This generation
+policy is captured with each queued copy. Ordinary import and sampling still
+perform no automatic upload or mip generation.
+
 `three_external_textures.test.mjs` compares the pinned source lifecycle and
 checks shared graphics/compute bindings, source WGSL, queued handles, sampler
 history, rollback, disposal and device loss. These recording-device checks do
@@ -2217,9 +2234,11 @@ not establish browser pixels or hardware performance.
 
 The direct-module browser comparison in
 `tests/e2e/webgpu_renderer/external_textures.mjs` also passes against pinned r186
-on Chromium 158.0.8127.0 with SwiftShader WebGPU: six checkpoints, 49,152 RGBA
-bytes and 96 computed words match exactly, with zero browser/GPU errors.
-Checkpoints cover base and nonzero mips, unchanged import identity, native
-producer writes and disposal/reimport. Raw WebGPU copies after renderer
+on Chromium 158.0.8127.0 with SwiftShader WebGPU: eleven checkpoints, 90,112 RGBA
+bytes, 176 computed words and 1,024 render-target copy bytes match exactly, with
+zero browser/GPU errors. Checkpoints cover base and nonzero mips, unchanged
+import identity, native producer writes, disposal/reimport, external copies,
+CPU uploads into imports, ordinary-texture and target round trips, and explicit
+mip generation. Raw WebGPU copies after renderer
 disposal confirm both caller-owned images remain alive. This is software-GPU
 correctness evidence; hardware performance remains unmeasured.

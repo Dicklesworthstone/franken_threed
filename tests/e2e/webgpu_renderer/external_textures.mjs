@@ -58,10 +58,10 @@ async function capture(mode) {
       const Renderer = mode === 'source' ? T.WebGPURenderer
         : (await import('/tools/ingest/three_renderer.mjs')).createWebGPURendererClass(T);
       const adapter = await navigator.gpu.requestAdapter(), device = await adapter.requestDevice();
-      const errors = [], frames = [], canvas = document.createElement('canvas'); document.body.appendChild(canvas);
+      const errors = [], frames = [], copiedTargets = [], canvas = document.createElement('canvas'); document.body.appendChild(canvas);
       device.addEventListener('uncapturederror', event => { errors.push(event.error.message); event.preventDefault(); });
       const renderer = new Renderer({canvas, device, antialias: false, outputType: T.UnsignedByteType});
-      let target, texture, geometry, material, kernel, first, second;
+      let target, texture, geometry, material, kernel, first, second, copySource, cpuSource, sampledCopy, copyTarget;
       const width = 64, height = 32;
       const pattern = (size, seed) => Uint8Array.from({length: size * size * 4}, (_, i) => {
         const pixel = Math.floor(i / 4), channel = i % 4;
@@ -74,7 +74,7 @@ async function capture(mode) {
       };
       const image = seed => {
         const result = device.createTexture({size: [8, 8], mipLevelCount: 4, format: 'rgba8unorm',
-          usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST});
+          usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT});
         for (let level = 0; level < 4; level++) upload(result, level, seed + level * 31);
         return result;
       };
@@ -109,6 +109,31 @@ async function capture(mode) {
         texture.sourceTexture = second; await frame('unrequested-pointer-change', 1);
         upload(first, 1, 223); await frame('producer-write', 1);
         texture.dispose(); renderer.initTexture(texture); await frame('disposed-and-reimported', 1);
+        const box = (x, y, w, h) => new T.Box2(new T.Vector2(x, y), new T.Vector2(x + w, y + h));
+        texture.image = {width: 8, height: 8}; texture.generateMipmaps = false;
+        copySource = new T.ExternalTexture(first); copySource.image = {width: 8, height: 8}; copySource.generateMipmaps = false;
+        renderer.copyTextureToTexture(copySource, texture, box(0, 0, 2, 2), new T.Vector2(1, 1), 1, 1);
+        await frame('external-to-external-mip', 1);
+        cpuSource = new T.DataTexture(pattern(4, 81), 4, 4); cpuSource.needsUpdate = true;
+        renderer.copyTextureToTexture(cpuSource, texture, null, null, 0, 1);
+        await frame('host-to-external-mip', 1);
+        sampledCopy = new T.DataTexture(new Uint8Array(4 * 4 * 4), 4, 4); sampledCopy.needsUpdate = true;
+        renderer.copyTextureToTexture(texture, sampledCopy, box(0, 0, 2, 2), new T.Vector2(1, 1), 1, 0);
+        renderer.copyTextureToTexture(sampledCopy, texture, null, null, 0, 1);
+        await frame('external-owned-round-trip', 1);
+        // A 256-byte row keeps native readback padding outside this copy test.
+        copyTarget = new T.RenderTarget(64, 4, {type: T.UnsignedByteType, depthBuffer: false, generateMipmaps: false});
+        renderer.initRenderTarget(copyTarget);
+        renderer.copyTextureToTexture(texture, copyTarget.texture, box(0, 0, 4, 4), null, 1, 0);
+        await idle();
+        copiedTargets.push(Array.from(await renderer.readRenderTargetPixelsAsync(copyTarget, 0, 0, 64, 4)));
+        renderer.copyTextureToTexture(copyTarget.texture, texture, box(1, 1, 2, 2), new T.Vector2(0, 0), 0, 1);
+        await frame('target-to-external-mip', 1);
+        cpuSource.dispose(); cpuSource = new T.DataTexture(pattern(8, 41), 8, 8); cpuSource.needsUpdate = true;
+        texture.generateMipmaps = true;
+        renderer.copyTextureToTexture(cpuSource, texture);
+        await frame('external-generated-mips', 1);
+        texture.generateMipmaps = false;
         await idle();
         // Prove neither source disposal nor renderer teardown destroyed the
         // caller's two images. Read their bytes through raw WebGPU afterwards.
@@ -120,10 +145,11 @@ async function capture(mode) {
         device.queue.submit([encoder.finish()]); await readback.mapAsync(GPUMapMode.READ);
         const bytes = new Uint8Array(readback.getMappedRange()), retained = [bytes[0], bytes[1024]];
         readback.unmap(); readback.destroy();
-        return {frames, errors, retained, route: renderer.info.f3d?.route,
+        return {frames, copiedTargets, errors, retained, route: renderer.info.f3d?.route,
           nativeBackend: renderer.backend?.isF3DBackend, width, height};
       } finally {
         kernel?.dispose(); texture?.dispose(); target?.dispose(); geometry?.dispose(); material?.dispose();
+        copySource?.dispose(); cpuSource?.dispose(); sampledCopy?.dispose(); copyTarget?.dispose();
         renderer.dispose(); first?.destroy(); second?.destroy(); device.destroy(); canvas.remove();
       }
     }, mode), `${mode} external texture comparison`);
@@ -154,15 +180,16 @@ try {
   const candidate = await capture('candidate');
   assert.equal(candidate.route, 'general-webgpu'); assert.equal(candidate.nativeBackend, true);
   assert.deepEqual(candidate.frames, source.frames, 'Source/candidate pixels and computed values must match exactly');
-  assert.deepEqual(candidate.retained, source.retained); assert.deepEqual(source.retained, [223, 170]);
+  assert.deepEqual(candidate.copiedTargets, source.copiedTargets, 'Copies into native render targets must preserve exact bytes');
+  assert.deepEqual(candidate.retained, source.retained); assert.equal(source.retained[0], 223);
   assert.deepEqual(source.frames[1].pixels, source.frames[3].pixels, 'Unrequested pointer edits must preserve the accepted import');
-  for (const [a, b] of [[0, 1], [1, 2], [3, 4], [4, 5]])
+  for (const [a, b] of [[0, 1], [1, 2], [3, 4], [4, 5], [5, 6], [6, 7], [7, 8], [8, 9], [9, 10]])
     assert.notDeepEqual(source.frames[a].pixels, source.frames[b].pixels, 'Mip, producer and replacement changes must affect pixels');
   assert.notDeepEqual(source.frames[3].compute, source.frames[4].compute, 'Compute must observe the native producer write');
   assert.notDeepEqual(source.frames[4].compute, source.frames[5].compute, 'Compute must observe the replacement import');
   const summary = {case: 'native_external_textures', status: 'pass', exactComparison: true,
     frames: candidate.frames.map(frame => frame.name), rgbaBytes: candidate.frames.length * candidate.width * candidate.height * 4,
-    computeWords: candidate.frames.length * 16, gpuErrors: 0, retained: candidate.retained,
+    computeWords: candidate.frames.length * 16, copiedTargetBytes: candidate.copiedTargets.flat().length, gpuErrors: 0, retained: candidate.retained,
     browserVersion: browser.version(), adapter: host, sourcePin: pin, route: candidate.route};
   if (process.env.F3D_EXTERNAL_TEXTURE_OUTPUT) {
     await mkdir(process.env.F3D_EXTERNAL_TEXTURE_OUTPUT, {recursive: true});
