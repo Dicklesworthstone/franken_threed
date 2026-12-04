@@ -25,6 +25,7 @@ import { commonjsEntry, commonjsPlugins, commonjsSourceUrl, commonjsJsonSourceUr
 import { transformThreePostProcessing } from "./postprocessing_contracts.mjs";
 import { transformThreeGpuComputation } from "./gpu_computation_contracts.mjs";
 import { analyzeDocumentFetch, collectDocumentFetchAssets } from "./document_fetch_assets.mjs";
+import { analyzeDocumentMedia } from "./document_media_assets.mjs";
 import { gltfAssetUris } from "./pack_gltf.mjs";
 import { cssResources } from "./css_resources.mjs";
 import { createCoreLoaderBuildCheck } from "./pinned_renderer_builds.mjs";
@@ -177,6 +178,7 @@ export function f3dRollupPlugin(options = {}) {
   const documentResourceURLs = new Map();
   const loaderDiscovery = options._loaderDiscovery ?? createThreeLoaderDiscovery();
   const documentFetchSites = [];
+  const documentMediaSites = [];
   let loaderResourceCalls = false;
 
   function discoverDocumentResources(context, code, id, referrerUrl, ast = null) {
@@ -186,6 +188,8 @@ export function f3dRollupPlugin(options = {}) {
     }
     if (code.includes("fetch"))
       documentFetchSites.push(...analyzeDocumentFetch(ast, {resolveImportedString: importedStrings(referrerUrl)}).sites);
+    if (/Image|Audio|createElement/.test(code))
+      documentMediaSites.push(...analyzeDocumentMedia(ast, {resolveImportedString: importedStrings(referrerUrl)}).sites);
     // The compiler-owned facade forwards the pinned namespace to its known
     // renderer factory; it contains no application loader calls or escapes.
     if (!id.startsWith(ROUTED_RENDERER_PREFIX) && (code.includes("load") || code.includes("LoadingManager") || code.includes("import") ||
@@ -375,11 +379,11 @@ export function f3dRollupPlugin(options = {}) {
           this.error(`Rooted model bytes disagree with document resource ${JSON.stringify(name)}`);
         resources.set(name, asset);
       }
-      if (options.documentUrl) for (const [name, asset] of collectDocumentFetchAssets(documentFetchSites, {
+      if (options.documentUrl) for (const [name, asset] of collectDocumentFetchAssets([...documentFetchSites, ...documentMediaSites], {
         documentUrl: options.documentUrl, documentBaseUrl: mapBaseUrl, documentRoot,
       })) {
         if (resources.has(name) && !Buffer.from(resources.get(name).source).equals(asset.source))
-          this.error(`Document fetch bytes disagree with loader resource ${JSON.stringify(name)}`);
+          this.error(`Document bytes disagree with loader resource ${JSON.stringify(name)}`);
         resources.set(name, asset);
       }
       for (const [fileName, asset] of resources) {
@@ -627,9 +631,10 @@ export function f3dRollupPlugin(options = {}) {
             priority: 2, text: JSON.stringify(targetUrl)});
         }
         if (resourceSource === undefined) discoverDocumentResources(this, code, id, referrerUrl, ast);
-        if (options.documentUrl && code.includes("fetch")) {
+        if (options.documentUrl && /fetch|Image|Audio|createElement/.test(code)) {
           const wrapped = new Set();
-          for (const request of analyzeDocumentFetch(ast, {resolveImportedString: importedStrings(referrerUrl)}).sites) {
+          const discovery = {resolveImportedString: importedStrings(referrerUrl)};
+          for (const request of [...analyzeDocumentFetch(ast, discovery).sites, ...analyzeDocumentMedia(ast, discovery).sites]) {
             if (!request.admitted || wrapped.has(request.argument) || request.argument.type === "Literal") continue;
             wrapped.add(request.argument);
             // Rollup may materialize an escaped ESM namespace as a frozen

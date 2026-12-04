@@ -22,6 +22,7 @@ import { createDynamicImportClassifier } from "./ast_analyzer.mjs";
 import { createImportedStringResolver } from "./module_string_constants.mjs";
 import { isThreeLoaderResourceModule, isThreeWorkerLoaderResourceModule } from "./three_loader_resources.mjs";
 import { analyzeDocumentFetch, isLocalDocumentFetchUrl } from "./document_fetch_assets.mjs";
+import { analyzeDocumentMedia } from "./document_media_assets.mjs";
 import { documentRelativePath, isRootRelativeDocumentUrl, normalizeDocumentRoot, resolveDocumentUrl } from "./document_urls.mjs";
 import { cssResources } from "./css_resources.mjs";
 import { htmlContextTags } from "./html_parser.mjs";
@@ -303,6 +304,7 @@ export function packHtml(
   let inputBytes = 0, workerBytes = 0, documentFetchUsed = false, documentFetchMutated = false;
   let liveImportSites = 0;
   let documentRequestUsed = false, documentRequestMutated = false;
+  const documentMediaUsed = new Set(), documentMediaMutations = new Set();
   function chargeWorker(encoded) {
     const size = Buffer.byteLength(encoded);
     if (size > maxBytes - workerBytes)
@@ -651,10 +653,41 @@ export function packHtml(
     const documentFetchArguments = new Set();
     documentFetchMutated ||= Boolean(documentFetch.hostMutated);
     documentRequestMutated ||= Boolean(documentFetch.requestMutated);
+    const documentMedia = worker ? {sites: [], mutations: []} : analyzeDocumentMedia(ast, {
+      resolveImportedString: sourceType === "module" ? importedStrings(from) : null,
+    });
+    for (const name of documentMedia.mutations) documentMediaMutations.add(name);
     const replacements = [],
       allowedMeta = new Set(),
       workerURLs = new Set(),
       workerImports = [];
+    for (const media of documentMedia.sites) {
+      if (media.candidates.length && media.candidates.every(value => value.startsWith("data:"))) continue;
+      if (!media.admitted)
+        fail("MEDIA_URL", `${from}: ${media.reason} requires the normal networked build`);
+      if (media.candidates.some(value => !value.startsWith("data:") &&
+          !isLocalDocumentFetchUrl(value, {documentRoot: documentBaseRoot})))
+        fail("MEDIA_URL", `${from}: external or unmapped document-root media requires the normal networked build`);
+      documentMediaUsed.add(media.host);
+      const mapping = media.candidates.map(value => [value, assetFor(local(value, base))]);
+      const dispatch = mapping.map(([value, target]) =>
+        `s===${JSON.stringify(value)}?${JSON.stringify(target)}:`).join("");
+      if (media.node.type === "AssignmentExpression") {
+        // A setter receives the physical URL, but the assignment expression
+        // still returns its original logical string. Evaluate its receiver
+        // before the RHS, once each, and preserve nested resource edits.
+        const receiver = media.node.left.object;
+        replacements.push({start: media.node.start, end: receiver.start,
+          value: `((r,s)=>(r[${JSON.stringify(media.field)}]=${dispatch}s,s))((`},
+        {start: receiver.end, end: media.argument.start, value: "),("},
+        {start: media.argument.end, end: media.node.end, value: "))"});
+      } else {
+        // Native Audio construction/calls retain all arguments and their
+        // order; only the URL operand changes at its original evaluation.
+        replacements.push({start: media.argument.start, end: media.argument.start, value: `(s=>${dispatch}s)((`},
+          {start: media.argument.end, end: media.argument.end, value: "))"});
+      }
+    }
     const workerSites = [],
       names = new Set(),
       bindings = new Set();
@@ -1393,6 +1426,8 @@ export function packHtml(
     fail("FETCH_URL", "A document script replaces fetch; keep its original networked host route");
   if (documentRequestUsed && documentRequestMutated)
     fail("FETCH_URL", "A document script replaces Request; keep its original networked host route");
+  for (const name of documentMediaUsed) if (documentMediaMutations.has(name))
+    fail("MEDIA_URL", `A document script replaces ${name} or its native media behavior; keep its original networked host route`);
   for (const name of documentWorkerUses)
     if (documentBindings.has(name))
       fail("WORKER_BINDING", `Document scripts rebind the host name ${name}`);

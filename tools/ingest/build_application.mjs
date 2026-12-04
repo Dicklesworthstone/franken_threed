@@ -53,6 +53,7 @@ import { assertUnbundledModule, commonjsFormat } from "./commonjs_modules.mjs";
 import { createImportedStringResolver } from "./module_string_constants.mjs";
 import { moduleWorkerRollupPlugin, workerGlobalBindings } from "./module_workers.mjs";
 import { analyzeDocumentFetch, collectDocumentFetchAssets } from "./document_fetch_assets.mjs";
+import { analyzeDocumentMedia } from "./document_media_assets.mjs";
 import { cssResources } from "./css_resources.mjs";
 import { collectThreeLoaderAssets, createThreeLoaderDiscovery } from "./three_loader_assets.mjs";
 import { prepareUsdAssetUris } from "./pack_usd.mjs";
@@ -1089,18 +1090,21 @@ export async function buildApplication(entryPath, outDir, options = {}) {
         resolveModule: specifier => resolveLoaderModule(specifier, referrerUrl),
       });
     };
-    const copyFetchResources = (source, sourceType, moduleUrl = parsedHtml.baseUrl) => {
-      if (!source.includes("fetch")) return;
-      const {sites} = analyzeDocumentFetch(source, {sourceType,
-        resolveImportedString: sourceType === "module" ? importedStrings(moduleUrl) : null});
+    const copyDocumentResources = (source, sourceType, moduleUrl = parsedHtml.baseUrl) => {
+      const discovery = {sourceType,
+        resolveImportedString: sourceType === "module" ? importedStrings(moduleUrl) : null};
+      const sites = [
+        ...(source.includes("fetch") ? analyzeDocumentFetch(source, discovery).sites : []),
+        ...(/Image|Audio|createElement/.test(source) ? analyzeDocumentMedia(source, discovery).sites : []),
+      ];
       for (const [name, asset] of collectDocumentFetchAssets(sites, {
         documentUrl: entryBaseUrl, documentBaseUrl: parsedHtml.baseUrl, documentRoot,
       })) {
         if (emittedChunkNames.has(name))
-          throw new Error(`Document fetch resource ${JSON.stringify(name)} collides with an emitted chunk or HTML entry`);
+          throw new Error(`Document resource ${JSON.stringify(name)} collides with an emitted chunk or HTML entry`);
         const previous = targetFiles.get(name);
         if (previous !== undefined && !Buffer.from(previous).equals(asset.source))
-          throw new Error(`Document fetch bytes disagree with retained resource ${JSON.stringify(name)}`);
+          throw new Error(`Document bytes disagree with retained resource ${JSON.stringify(name)}`);
         targetFiles.set(name, asset.source);
       }
     };
@@ -1162,7 +1166,7 @@ export async function buildApplication(entryPath, outDir, options = {}) {
       for (const {specifier, moduleType} of moduleRequests) assetQueue.push({specifier, moduleType,
         referrerUrl: parsedHtml.baseUrl, isModuleSpecifier: true, runtimeModule: true, executes: true});
       enqueueModuleAssets(assetSpecifiers, effectiveBaseDir, resolvedEntryAbs, true);
-      copyFetchResources(source, "module");
+      copyDocumentResources(source, "module");
       discoverLoaderResources(source, "module", id, parsedHtml.baseUrl);
     }
     if (runtimeModuleUrls.size || retainedHtmlModules.size) retainRuntimeTargets();
@@ -1184,7 +1188,7 @@ export async function buildApplication(entryPath, outDir, options = {}) {
       }
       const scriptBody = tag.body;
       if (!scriptBody || !scriptBody.trim()) continue;
-      copyFetchResources(scriptBody, "script");
+      copyDocumentResources(scriptBody, "script");
       discoverLoaderResources(scriptBody, "script", `${entryBaseUrl}#classic-${tag.start}`, parsedHtml.baseUrl);
 
       const { moduleRequests, assetSpecifiers, runtimeImports } = extractJsModuleDependencies(
@@ -1417,7 +1421,7 @@ export async function buildApplication(entryPath, outDir, options = {}) {
           if (!item.runtimeModule || !(error instanceof IngestionParseError)) throw error;
           continue; // Preserve a lazy module's native syntax rejection.
         }
-        copyFetchResources(jsContent, sourceType, fileUrl);
+        copyDocumentResources(jsContent, sourceType, fileUrl);
         if (executes) discoverLoaderResources(jsContent, sourceType, fileUrl);
         const {moduleRequests, assetSpecifiers, runtimeImports} = dependencies;
         if (runtimeImports) { if (executes) loaderDiscovery.exposeManagers(); retainRuntimeTargets(executes); }

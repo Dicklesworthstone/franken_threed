@@ -433,6 +433,40 @@ request produces two expected console diagnostics and its caught native failure.
 Native `AudioContext.decodeAudioData()` decodes the embedded 52-byte PCM WAV into
 one channel at 8,000 Hz with four frames.
 
+## Native document image, audio and video resources
+
+HTML builds also collect finite local media URLs used by native `Image`,
+`Audio` and `document.createElement('img' | 'audio' | 'video' | 'source')`.
+This includes `src` assignments, video `poster`, and the URL argument to
+`new Audio(url)` or `Audio(url)`. Confined module `const` elements and aliases
+can retain their native properties, decoding/playback methods and closed
+callbacks. Finite imported string selectors use the existing bounded analysis.
+Ordinary relative URLs resolve against the document's effective base, including
+local `<base>` and explicit `documentRoot` mappings. Explicit
+`new URL(..., import.meta.url)` resources retain their separate module base.
+
+Normal builds copy admitted resources at their original document paths.
+Standalone packing embeds their bytes at the original constructor or setter
+evaluation. The browser still creates every element and owns native setters,
+loading, decoding, events and playback. Receiver and URL selector effects run
+once in source order, and a `src` or `poster` assignment expression still returns
+its original logical value even though the setter receives the embedded URL.
+Calls remain inside their original async setup or interaction callback.
+
+Mutable or escaped element bindings, opaque event targets/listeners, replaced
+hosts or prototypes, URL-property/attribute observations, runtime-selected URLs
+and JavaScript `srcset` retain the normal host route and prevent standalone
+embedding. Shadowed constructors and custom elements do not become native media
+sites. Remote resources and unmapped origin-root URLs require ordinary
+deployment. HTML-authored `srcset` retains its existing separate resource path.
+
+The focused comparison executes source, relocated, direct-packed and
+build-then-packed modules with the original source/build paths unavailable.
+A recording DOM host verifies constructor/setter/method effects, callback order
+and logical assignment results; native HTTP/data fetch verifies exact resource
+bytes. These checks do not establish browser image decoding, media playback,
+autoplay policy or pixel parity.
+
 ## Typed imports and source errors
 
 Static imports, reexports and bounded lazy imports retain their original import
