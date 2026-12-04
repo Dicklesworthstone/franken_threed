@@ -80,6 +80,140 @@ function jelly(f) {
   f.material.positionNode = N.attribute('storagePosition');
   return state;
 }
+function customGeneratedGeometry(f) {
+  const count = f.object.geometry.attributes.position.count, attribute = new T.StorageBufferAttribute(count, 3);
+  const values = N.storage(attribute, 'vec3', count), base = N.storage(f.object.geometry.attributes.position, 'vec3', count);
+  const state = {builds: 0, initializations: 0, attributes: [attribute], kernels: []};
+  const init = N.Fn(() => { values.element(N.instanceIndex).assign(base.element(N.instanceIndex)); })().compute(count).setName('geometry-init');
+  class GeometryStep extends T.ComputeNode {
+    setup(builder) {
+      if (builder.object) { state.builds++; builder.geometry.setAttribute('storagePosition', attribute); }
+      return super.setup(builder);
+    }
+  }
+  const kernel = new GeometryStep(N.Fn(() => { values.element(N.instanceIndex).addAssign(N.vec3(.125, 0, 0)); })(), [64]);
+  kernel.count = count; kernel.name = 'geometry-step';
+  kernel.onInit(() => { state.initializations++; f.renderer.compute(init); }); state.kernels.push(kernel);
+  f.material.geometryNode = kernel; f.material.positionNode = N.attribute('storagePosition');
+  return state;
+}
+function deformingGeometryObject(f, kind) {
+  const geometry = f.object.geometry;
+  f.scene.remove(f.object);
+  if (kind === 'InstancedMesh') {
+    f.object = new T.InstancedMesh(geometry, f.material, 3);
+    f.object.setMatrixAt(1, new T.Matrix4().makeTranslation(.5, 0, 0));
+    f.object.setMatrixAt(2, new T.Matrix4().makeTranslation(1, 0, 0));
+    f.object.count = 2;
+  } else {
+    const count = geometry.attributes.position.count;
+    geometry.setAttribute('skinIndex', new T.Uint16BufferAttribute(Array.from({length: count}, () => [0, 1, 0, 0]).flat(), 4));
+    geometry.setAttribute('skinWeight', new T.Float32BufferAttribute(Array.from({length: count}, () => [.25, .75, 0, 0]).flat(), 4));
+    f.object = new T.SkinnedMesh(geometry, f.material);
+    const root = new T.Bone(), child = new T.Bone(); root.add(child); f.object.add(root);
+    f.object.bind(new T.Skeleton([root, child]));
+    child.position.y = .5;
+  }
+  f.object.name = kind; f.object.frustumCulled = false; f.scene.add(f.object);
+  return f.object;
+}
+
+for (const kind of ['InstancedMesh', 'SkinnedMesh']) for (const custom of [false, true])
+test(`${custom ? 'custom' : 'lazy'} geometry compute composes with ${kind} source deformation and queued updates`, async t => {
+  const reference = fixture(t, {background: false}), candidate = fixture(t, {background: false});
+  for (const f of [reference, candidate]) deformingGeometryObject(f, kind);
+  const setup = custom ? customGeneratedGeometry : jelly, expected = setup(reference), actual = setup(candidate);
+  await reference.renderer.init(); await candidate.renderer.init();
+  const source = sourceGeometryPrograms(t, reference), graphics = source.use().state;
+  const compute = source.nodes.getForCompute(expected.kernels[0]);
+  let steps = 0;
+  candidate.device.onCompute = pass => {
+    if (pass.pipeline.compute.module.label === 'geometry-step') new Float32Array(storage(pass)[0].data).fill(++steps * .25);
+  };
+  candidate.renderer.render(candidate.scene, candidate.camera); await drain(candidate.renderer);
+  const first = packets(candidate)[0].binding.nodeProgram;
+  const canonical = code => code.replace(/NodeBuffer_\d+/g, 'NodeBuffer');
+  assert.equal(canonical(first.vertex), canonical(graphics.vertexShader));
+  assert.equal(canonical(first.fragment), canonical(graphics.fragmentShader));
+  assert.equal(canonical(candidate.computes.find(pass => pass.pipeline.compute.module.label === 'geometry-step').pipeline.compute.module.code),
+    canonical(compute.computeShader));
+  const gpu = storage(candidate.computes.find(pass => pass.pipeline.compute.module.label === 'geometry-step'))[0];
+  assert.ok(draws(candidate).every(draw => [...draw.streams.values()].includes(gpu)), 'generated vertices use the compute allocation');
+  if (kind === 'InstancedMesh') {
+    candidate.object.count = 1;
+    candidate.object.setMatrixAt(0, new T.Matrix4().makeTranslation(.75, 0, 0));
+    candidate.object.instanceMatrix.needsUpdate = true;
+  } else candidate.object.skeleton.bones[1].position.y = .75;
+  candidate.renderer._nodes.nodeFrame.update(); candidate.renderer.render(candidate.scene, candidate.camera);
+  if (kind === 'InstancedMesh') candidate.object.count = 99;
+  else candidate.object.skeleton.bones[1].position.y = 99;
+  await drain(candidate.renderer);
+  assert.equal(actual.builds, 1); assert.equal(actual.initializations, 1);
+  assert.equal(packets(candidate)[1].binding.nodeProgram, first, 'pose/count updates retain source geometry construction');
+  assert.deepEqual(draws(candidate).map(draw => draw.args[1]), kind === 'InstancedMesh' ? [2, 1] : [1, 1]);
+  assert.deepEqual(draws(candidate).map(draw => new Float32Array(draw.contents.get(gpu).buffer)[0]), [.25, .5]);
+  const uniforms = draw => draw.nodeUniforms.flatMap(bytes => [...new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4)]);
+  assert.ok(uniforms(packets(candidate)[0]).includes(.5));
+  assert.ok(uniforms(packets(candidate)[1]).includes(.75));
+  assert.ok(!uniforms(packets(candidate)[1]).includes(99), 'queued skin/instance uniforms retain the accepted pose');
+  assert.deepEqual(candidate.events, ['geometry-init', 'geometry-step', 'render', 'geometry-step', 'render']);
+  assert.equal(candidate.renderer._nodeCaptureBytes, 0);
+});
+
+for (const interleaved of [false, true])
+test(`geometry compute retains named ${interleaved ? 'interleaved' : 'separate'} instance streams and queued partial uploads`, async t => {
+  const reference = fixture(t, {background: false}), candidate = fixture(t, {background: false});
+  const authored = [reference, candidate].map(f => {
+    const original = f.object.geometry, geometry = new T.InstancedBufferGeometry().copy(original);
+    f.object.geometry = geometry; geometry.instanceCount = 3; f.object.count = 19;
+    const offsets = [-.5, 0, 0, 0, 0, 0, .5, 0, 0], colors = [.125, .25, .5, .25, .5, .75, .5, .75, 1];
+    let owner, offset, color;
+    if (interleaved) {
+      const array = new Float32Array(18);
+      for (let i = 0; i < 3; i++) { array.set(offsets.slice(i * 3, i * 3 + 3), i * 6); array.set(colors.slice(i * 3, i * 3 + 3), i * 6 + 3); }
+      owner = new T.InstancedInterleavedBuffer(array, 6, 2);
+      offset = new T.InterleavedBufferAttribute(owner, 3, 0); color = new T.InterleavedBufferAttribute(owner, 3, 3);
+    } else {
+      owner = offset = new T.InstancedBufferAttribute(new Float32Array(offsets), 3, false, 2);
+      color = new T.InstancedBufferAttribute(new Float32Array(colors), 3, false, 2);
+    }
+    geometry.setAttribute('instanceOffset', offset); geometry.setAttribute('instanceTint', color);
+    const state = customGeneratedGeometry(f);
+    f.material.positionNode = N.attribute('storagePosition').add(N.attribute('instanceOffset'));
+    f.material.colorNode = N.attribute('instanceTint');
+    t.after(() => original.dispose());
+    return {geometry, owner, state};
+  });
+  await reference.renderer.init(); await candidate.renderer.init();
+  const source = sourceGeometryPrograms(t, reference), expected = source.use();
+  candidate.renderer.render(candidate.scene, candidate.camera); await drain(candidate.renderer);
+  const program = packets(candidate)[0].binding.nodeProgram, canonical = code => code.replace(/NodeBuffer_\d+/g, 'NodeBuffer');
+  assert.equal(canonical(program.vertex), canonical(expected.state.vertexShader));
+  assert.equal(canonical(program.fragment), canonical(expected.state.fragmentShader));
+  assert.ok(expected.attributes.includes(authored[0].geometry.attributes.instanceOffset));
+  const sourceLayouts = new SourceAttributeUtils({}).createShaderVertexBuffers(expected.owner).filter(layout => layout.stepMode === 'instance');
+  assert.deepEqual(draws(candidate)[0].pipeline.vertex.buffers.filter(layout => layout.stepMode === 'instance'), sourceLayouts,
+    'named shared streams use the exact pinned WebGPU step modes, strides, offsets and formats');
+  const {geometry, owner, state} = authored[1];
+  owner.array[0] = .875; owner.array[2] = 42; owner.addUpdateRange(0, 1); owner.needsUpdate = true;
+  geometry.instanceCount = 2; candidate.object.count = 0;
+  candidate.renderer._nodes.nodeFrame.update(); candidate.renderer.render(candidate.scene, candidate.camera);
+  owner.array[0] = 99; geometry.instanceCount = 99; await drain(candidate.renderer);
+  assert.equal(state.builds, 1); assert.equal(state.initializations, 1);
+  assert.deepEqual(draws(candidate).map(draw => draw.args[1]), [3, 2], 'geometry count takes source precedence over Mesh.count');
+  const values = draw => draw.pipeline.vertex.buffers.flatMap((layout, index) => {
+    if (layout.stepMode !== 'instance') return [];
+    const bytes = draw.contents.get(draw.streams.get(index));
+    return [[...new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4)]];
+  });
+  const first = values(draws(candidate)[0]), second = values(draws(candidate)[1]);
+  assert.equal(first.length, interleaved ? 1 : 2);
+  assert.ok(first.every(stream => stream.length === (interleaved ? 18 : 9)), 'source WebGPU ignores the WebGL divisor without expanding instance records');
+  assert.ok(first.some(stream => stream[0] === -.5));
+  assert.ok(second.some(stream => stream[0] === .875 && stream[2] === 0), 'partial uploads retain earlier bytes for unrequested CPU edits');
+  assert.ok(second.every(stream => !stream.includes(99)), 'queued instance streams retain accepted partial upload bytes');
+  assert.equal(owner.updateRanges.length, 0); assert.equal(candidate.renderer._nodeCaptureBytes, 0);
+});
 function sourceCode(f) {
   const builder = new T.WGSLNodeBuilder(f.object, f.renderer);
   builder.scene = f.scene; builder.camera = f.camera; builder.lightsNode = N.lights([]); builder.build(); return builder;
@@ -440,6 +574,45 @@ function compileGeometry(f, object = f.object) {
     {object, material: object.material, scene: f.scene, camera: f.camera, lights: [],
       frameId: f.renderer._nodes.nodeFrame.frameId, renderId: f.renderer.info.calls});
 }
+
+for (const kind of ['InstancedMesh', 'SkinnedMesh'])
+test(`custom geometry constructors retain source ${kind} sharing and later geometry selection`, async t => {
+  const reference = fixture(t, {background: false}), candidate = fixture(t, {background: false});
+  const groups = [reference, candidate].map(f => {
+    const a = deformingGeometryObject(f, kind); a.name = 'A';
+    const state = customSetupKernel(f), b = deformingGeometryObject({...f}, kind); b.name = 'B';
+    f.scene.add(a); if (kind === 'SkinnedMesh') b.skeleton.bones[1].position.y = .875;
+    else b.setMatrixAt(1, new T.Matrix4().makeTranslation(.875, 0, 0));
+    return {f, a, b, state};
+  });
+  await reference.renderer.init(); await candidate.renderer.init();
+  const source = sourceGeometryPrograms(t, reference), canonical = code => code.replace(/NodeBuffer_\d+/g, 'NodeBuffer');
+  const compare = name => {
+    const expected = source.use(groups[0][name]), program = compileGeometry(candidate, groups[1][name]);
+    assert.equal(canonical(program.vertex), canonical(expected.state.vertexShader));
+    assert.equal(canonical(program.fragment), canonical(expected.state.fragmentShader));
+    assert.deepEqual(groups[1].state.setups, groups[0].state.setups);
+    return {expected, program};
+  };
+  const first = compare('a'), second = compare('b');
+  assert.equal(first.expected.state === second.expected.state, kind === 'SkinnedMesh',
+    'skin builders share by bone count while Instance.js retains the source object UUID');
+  assert.notEqual(first.program, second.program, 'each render object owns its binding wrappers');
+  assert.deepEqual(groups[1].state.setups, kind === 'SkinnedMesh' ? ['A'] : ['A', 'B']);
+  for (const {f, a} of groups) {
+    const geometry = a.geometry.clone(); a.geometry = geometry;
+    geometry.attributes.position.setX(0, .875); f.renderer.info.calls++;
+    t.after(() => geometry.dispose());
+  }
+  const changed = compare('a');
+  assert.equal(changed.expected.state, first.expected.state, 'source geometry replacement retains its constructed graph');
+  assert.equal(changed.program.vertex, first.program.vertex);
+  for (const {f} of groups) { f.material.needsUpdate = true; f.renderer.info.calls++; }
+  const invalidated = compare('a');
+  assert.equal(invalidated.expected.state, first.expected.state, 'equal geometry layout retains the source material key');
+  assert.equal(invalidated.program.vertex, first.program.vertex);
+  assert.deepEqual(groups[1].state.setups, kind === 'SkinnedMesh' ? ['A'] : ['A', 'B']);
+});
 
 test('custom geometry setup follows source shared keys, final-owner release and geometry disposal', async t => {
   const reference = fixture(t, {background: false}), candidate = fixture(t, {background: false});

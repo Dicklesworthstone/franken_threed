@@ -71,10 +71,13 @@ function inspectAttribute(three, attribute, reject, shared = false) {
   const stride = interleaved ? owner.stride : attribute.itemSize, offset = interleaved ? attribute.offset : 0;
   // Source WebGPU selects interleaved step mode from the owner only. A raw
   // BufferAttributeNode's instanced flag does not promote its plain owner.
+  // Public instance streams retain that same source step mode regardless of
+  // the WebGL-only meshPerAttribute divisor. Their ordinary upload owner must
+  // keep the original records, without expanding or copying them here.
   const instanced = interleaved ? owner.isInstancedInterleavedBuffer === true : attribute.isInstancedBufferAttribute === true;
   if (!Number.isSafeInteger(stride) || stride < attribute.itemSize || stride > 512 ||
       !Number.isSafeInteger(offset) || offset < 0 || offset + attribute.itemSize > stride ||
-      array.length !== attribute.count * stride || (instanced && owner.meshPerAttribute !== 1))
+      array.length !== attribute.count * stride || (!shared && instanced && owner.meshPerAttribute !== 1))
     reject('ATTRIBUTE', 'Native generated streams require a complete source stride and instance divisor one');
   // WebGPUAttributeUtils rounds narrow vector formats to four-byte groups.
   // Separate inputs receive source padding; interleaved inputs must already

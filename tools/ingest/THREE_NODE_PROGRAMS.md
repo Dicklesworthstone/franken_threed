@@ -348,7 +348,7 @@ receivers, context restoration, false-return retry and shared-object scheduling;
 the compute owner retains initialization, dispatches, storage and queued uniform
 snapshots.
 
-Direct compute nodes can override `setup()` in the shared rigid, opaque
+Direct compute nodes can override `setup()` in the shared opaque
 Basic/Standard/Physical node-material profile, with ordinary Float32 geometry
 attributes, named storage vertex inputs and storage reads through `positionNode`. Equivalent source keys
 share one graphics construction while each object keeps its own bindings.
@@ -357,9 +357,28 @@ and later owners observe the changed layout. Geometry disposal preserves the
 constructed graph; final-owner disposal releases it. A kernel's `needsUpdate`
 rebuilds compute without replaying graphics setup, while material invalidation
 rechecks the source graphics key. Maps, lights, fog, shadow receivers and
-instanced/skinned/morphed meshes remain outside this shared geometry profile.
+morph-target compositions remain outside this shared geometry profile.
 Existing broader pinned-setup paths remain available outside it. Custom
 generation, scheduling overrides and lifecycle property accessors remain unsupported.
+
+Custom and lazy geometry constructors also compose with `InstancedMesh`,
+`SkinnedMesh` and ordinary `InstancedBufferGeometry`. The source render-object
+keys keep instance bindings isolated by object UUID and allow equivalent skin
+builders to share by bone count. Generated attributes, queued pose/count changes,
+equal-layout geometry replacement and material version changes retain the
+source construction lifetime; they do not independently replay application
+setup or kernel initialization. Compute-produced vertices use the same live
+storage allocation in the subsequent draw.
+
+Named separate and interleaved instance streams share the ordinary geometry
+upload owner. They retain the source WebGPU vertex layout, geometry instance
+count precedence and partial-upload history, including queued bytes and stale
+unrequested CPU edits. The source WebGL-only `meshPerAttribute` divisor does not
+expand these public WebGPU streams. Private generated instance attributes keep
+their existing divisor-one restriction. Eight focused geometry cases compare
+pinned graphics/compute WGSL, constructor effects, command order and recorded
+bytes; two attribute-owner cases check public identity and the private boundary.
+These checks do not execute shaders or establish browser-pixel parity.
 
 Lazy geometry `Fn` graphs use the same shared source ownership. Ordinary rendering
 constructs each graph after the preceding object's node updates, so earlier

@@ -444,8 +444,9 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       }
       if (!node?.attribute) {
         named.push([attribute.name, namedAttributeId(source), source]);
-        if (pinNamed && inspectThreeNodeSharedAttribute(three, source, fail).instanced)
-          fail('ATTRIBUTE', 'Shared named geometry requires ordinary vertex inputs');
+        if (pinNamed && inspectThreeNodeSharedAttribute(three, source, fail).instanced &&
+            geometry.isInstancedBufferGeometry !== true)
+          fail('ATTRIBUTE', 'Shared named instance inputs require source InstancedBufferGeometry');
       }
       if (node || storage || pinNamed) generated.push({name: attribute.name, attribute: source,
         shared: node ? inspectAttributeInput(node, object) === true : !storage});
@@ -1623,8 +1624,11 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     // close over that object's matrix/color attributes. Reuse the existing
     // CPU histories and compute storage owner without sharing captured
     // instance bindings across mesh identities.
-    const skinExtension = extension && Object.getPrototypeOf(object) === three.SkinnedMesh.prototype;
-    const instanceExtension = extension && Object.getPrototypeOf(object) === three.InstancedMesh.prototype;
+    // Geometry constructors use these same per-object skin/instance bindings.
+    // Keeping them under the source RenderObject key prevents a generated
+    // attribute or a pose/count update from replaying application setup.
+    const skinExtension = (extension || geometrySetup) && Object.getPrototypeOf(object) === three.SkinnedMesh.prototype;
+    const instanceExtension = (extension || geometrySetup) && Object.getPrototypeOf(object) === three.InstancedMesh.prototype;
     // Batch.js captures this object's matrix/index/color textures. The source
     // key already includes batch texture UUIDs; selection and draw ordinals
     // continue through the existing batch owner.
@@ -1638,7 +1642,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     // Named instance streams share source construction by geometry layout.
     // Each render object's ordinary geometry owner still selects and captures
     // its own attributes, including interleaved version/range history.
-    const instancedGeometryExtension = extension && Object.getPrototypeOf(object) === three.Mesh.prototype &&
+    const instancedGeometryExtension = (extension || geometrySetup) && Object.getPrototypeOf(object) === three.Mesh.prototype &&
       object.geometry.isInstancedBufferGeometry === true;
     // Named storage vertices use the compute owner's live allocation. Public
     // interleaved/normalized inputs retain the ordinary upload owner and the
@@ -2094,7 +2098,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       } finally { builder.addChain = addChain; }
       if (construction?.geometrySetup && (object.geometry !== constructionGeometry ||
           !sharedConstruction(material, preparedMaterial, object, context, lights, rendererContextSignature, true, true)?.geometrySetup))
-        fail('STORAGE', 'Custom geometry setup must retain its selected rigid Float32 geometry');
+        fail('STORAGE', 'Custom geometry setup must retain its selected source geometry and deformation layout');
       graphicsNode = node => node.isComputeNode || !computeChildren.has(node) || graphicsNodes.has(node) || generatedNodes.has(node);
       if (construction) sharedBuilder = {key: sharedKey, builder, captureShadowGraphs, environmentNode, graphicsNode,
         preparedPrototype: materialPrototype(preparedMaterial), geometrySetup: construction.geometrySetup,

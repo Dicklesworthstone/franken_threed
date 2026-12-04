@@ -182,6 +182,25 @@ test('public node attributes share budgets, first-upload gates and disposal with
   assert.equal(captures.diagnostics.allocatedBytes,0);
 });
 
+for (const interleaved of [false, true])
+test(`shared ${interleaved ? 'interleaved' : 'separate'} instance inputs keep source records while private generated divisors remain bounded`, () => {
+  const array = new Float32Array([-.5, 0, 0, .5, 0, 0]);
+  const source = interleaved
+    ? new T.InterleavedBufferAttribute(new T.InstancedInterleavedBuffer(array, 3, 2), 3, 0)
+    : new T.InstancedBufferAttribute(array, 3, false, 2);
+  const histories = createThreeNodeAttributes(T), geometry = new T.InstancedBufferGeometry(), descriptor = {};
+  try {
+    assert.throws(() => histories.register({}, geometry, [{name: 'offset', attribute: source}]), /instance divisor one/);
+    const view = histories.register(descriptor, geometry, [{name: 'offset', attribute: source, shared: true}]);
+    assert.equal(view.attributes.offset, source); assert.equal(view.attributes.offset.array, array);
+    const packet = histories.capture(descriptor, 1); packet.install();
+    assert.equal(packet.bytes, 0); assert.equal(histories.diagnostics.allocatedBytes, 0);
+    const layouts = new SourceWebGPUAttributeUtils({}).createShaderVertexBuffers({getAttributes: () => [source]});
+    assert.deepEqual(layouts, [{arrayStride: 12, stepMode: 'instance',
+      attributes: [{shaderLocation: 0, offset: 0, format: 'float32x3'}]}]);
+  } finally { histories.dispose(); geometry.dispose(); }
+});
+
 test('generated instance colors retain queued versions, partial uploads and unmarked stale bytes',()=>{
   const histories=createThreeNodeAttributes(T),descriptor={},geometry=new T.PlaneGeometry();
   const colors=new T.InstancedBufferAttribute(new Float32Array([.125,.25,.5,.75,.875,1]),3);
