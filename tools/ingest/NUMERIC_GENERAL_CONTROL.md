@@ -85,8 +85,8 @@ to the existing guards; no new coercions or user getters are introduced.
 
 General-control kernels can return one unchanged typed-array parameter. This
 admits fluent buffer writers such as `function update(out, input) { ...; return
-out; }`, including early returns and calls to closed void helpers. Every valued
-return must name the same original parameter. After all private writes have
+out; }`, including early returns and calls to closed helpers. Every valued
+return must name or forward the same original parameter. After all private writes have
 been validated and published, the runtime returns that exact JavaScript object.
 Two distinct views over identical bytes retain their distinct identities.
 
@@ -97,9 +97,20 @@ the result type instead of exposing an internal Number. Existing artifacts
 retain their bytecode and ABI. Guard misses, late traps and unavailable Wasm
 retain the original function and its return value through the existing fallback.
 
+Closed immutable helpers can also return one unchanged formal array parameter.
+A caller may discard that result or forward it directly through an acyclic
+helper chain, including reordered arguments and early returns. Each call runs
+once with left-to-right argument evaluation inside the existing shared
+transaction; forwarding maps the helper's formal parameter back to the caller's
+original argument identity. Discarded results can use local subarray inputs
+without exposing those private references. Whole application helper graphs use
+the same lowering, including after production-build relocation.
+
 Rebound parameters, shadowed bindings, local aliases, newly created views,
 different array choices across branches, and mixed scalar/array returns remain
-in JavaScript. This first result form does not add an allocation or arbitrary
+in JavaScript when returned. Using an array-returning call as a Number, as a
+new local reference, or as another helper's argument also retains source
+execution. This result form does not add an allocation or arbitrary
 reference-return ABI. The checks exercise all nine supported numeric array
 layouts, overlapping views, transactional failure, and relocated production
 builds with and without Wasm; they establish behavior, not a measured speedup.

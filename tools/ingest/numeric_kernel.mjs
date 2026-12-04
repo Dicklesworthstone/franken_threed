@@ -498,18 +498,27 @@ export function compileNumericKernel(source, {
     });
   }
   function resultExpression(node) {
+    let value = node, forwarded = false;
+    if (generalControl && node.type === 'CallExpression' && node.callee.type === 'Identifier') {
+      const result = helperCompiler.callResult(node,
+        params.has(node.callee.name) || temporaries.has(node.callee.name) ||
+        node.callee.name === indexName || node.callee.name === fn.id.name,
+        node.arguments.map(arg => arrayReferences.type(arg) ?? (booleanExpression(arg) ? 'boolean' : 'f64')));
+      if (result.resultType === 'array') { value = node.arguments[result.resultParameter]; forwarded = true; }
+    }
     // A borrowed result names the original argument, not its packed pointer:
     // distinct JS views may have identical buffer, offset and length. Keep
     // mutable parameters, local aliases and newly created views on the source
     // path until their reference identities have an explicit result ABI.
-    const parameter = generalControl && node.type === 'Identifier' &&
-      !temporaries.has(node.name) && !reboundParameters.has(node.name) ? params.get(node.name) : null;
+    const parameter = generalControl && value.type === 'Identifier' &&
+      !temporaries.has(value.name) && !reboundParameters.has(value.name) ? params.get(value.name) : null;
     if (arrayTypes.includes(parameter?.type)) {
       if (resultType === null) { resultType = 'array'; resultParameter = parameter.index; }
       if (resultType !== 'array' || resultParameter !== parameter.index)
         fail('Borrowed array returns must name one unchanged parameter', node);
-      return number(parameter.index);
+      return [...(forwarded ? helperCall(node, 0, false) : []), ...number(parameter.index)];
     }
+    if (forwarded) fail('Borrowed helper results must return one unchanged kernel parameter', node);
     const type = booleanExpression(node) ? 'boolean' : 'f64';
     if (resultType === null) resultType = type;
     if (resultType !== type) fail('Kernel returns cannot mix Number, Boolean or borrowed-array results', node);

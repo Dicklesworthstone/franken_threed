@@ -109,14 +109,16 @@ export function createScalarHelperCompiler(helperSources, fail, intrinsics = nul
     return entry;
   }
 
-  function callResultType(node, shadowed, parameterTypes) {
+  function callResult(node, shadowed, parameterTypes) {
     if (node.optional || node.callee.type !== 'Identifier' || shadowed ||
         node.arguments.some(arg => arg.type === 'SpreadElement'))
       fail('Scalar calls require an unshadowed direct immutable helper binding and positional numbers', node);
     if (!checkedArrays && parameterTypes.some(type => !['f64', 'boolean'].includes(type)))
       fail('Typed-array helpers require checkedIndexing', node);
-    return requireHelper(node.callee.name, node, parameterTypes).resultType;
+    const entry = requireHelper(node.callee.name, node, parameterTypes);
+    return {resultType:entry.resultType, resultParameter:entry.resultParameter};
   }
+  const callResultType = (node, shadowed, parameterTypes) => callResult(node, shadowed, parameterTypes).resultType;
 
   function call(node, emitArgument, shadowed = false, owner = null, loopDepth = 0, resolveArray = null, resultUsed = true, booleanArgument = () => false) {
     if (node.optional || node.callee.type !== 'Identifier' || shadowed ||
@@ -127,8 +129,9 @@ export function createScalarHelperCompiler(helperSources, fail, intrinsics = nul
     if (!checkedArrays && arrays.some(Boolean)) fail('Typed-array helpers require checkedIndexing', node);
     const parameterTypes = arrays.map((array, index) => array?.type ?? (booleanArgument(node.arguments[index]) ? 'boolean' : 'f64'));
     const entry = requireHelper(node.callee.name, node, parameterTypes);
-    if (resultUsed && (entry.resultType === 'void' || (entry.resultType === 'boolean' && resultUsed !== 'predicate')))
-      fail('A void or Boolean helper call cannot be used as a Number', node);
+    if (resultUsed && (entry.resultType === 'void' || entry.resultType === 'array' ||
+        (entry.resultType === 'boolean' && resultUsed !== 'predicate')))
+      fail('A void, Boolean or borrowed-array helper call cannot be used as a Number', node);
     // Count lexical loop nesting THROUGH calls, not just within each function.
     // Acyclic helpers compile once, but every call site's nesting is checked.
     if (control) control.checkDepth(loopDepth + entry.loopDepth, node);
@@ -166,7 +169,7 @@ export function createScalarHelperCompiler(helperSources, fail, intrinsics = nul
         if (!['f32[]', 'f64[]', ...Object.keys(INTEGER_ARRAY_LAYOUTS)].includes(type))
           fail('Unsupported helper array storage', param);
         const effect = owner.effects[position];
-        environment.set(param.name, { type, index, lengthIndex: nextParameter++, mutable: false,
+        environment.set(param.name, { type, index, lengthIndex: nextParameter++, parameterIndex:position, mutable: false,
           mark({ read, write }) { effect.read ||= read || write; effect.write ||= write; } });
       }
     });
@@ -204,6 +207,29 @@ export function createScalarHelperCompiler(helperSources, fail, intrinsics = nul
       const reference = arrayReferences.declare(param, true);
       environment.set(param.name, reference.binding);
       referenceInitializers.push(...reference.bytes);
+    }
+    function resultExpression(node) {
+      let value = node, forwarded = false;
+      if (control && node.type === 'CallExpression' && node.callee.type === 'Identifier') {
+        const result = callResult(node, environment.has(node.callee.name),
+          node.arguments.map(arg => arrayReferences.type(arg) ?? (booleanExpression(arg) ? 'boolean' : 'f64')));
+        if (result.resultType === 'array') { value = node.arguments[result.resultParameter]; forwarded = true; }
+      }
+      const array = control ? resolveArray(value) : null;
+      // A helper's result tag is its formal argument position, never a pointer.
+      // Forwarding translates that tag to THIS function's unchanged parameter;
+      // execute the actual call once before producing the caller's result tag.
+      if (array && !array.reference && Number.isInteger(array.parameterIndex)) {
+        if (owner.resultType === null) { owner.resultType = 'array'; owner.resultParameter = array.parameterIndex; }
+        if (owner.resultType !== 'array' || owner.resultParameter !== array.parameterIndex)
+          fail('Borrowed helper returns must name one unchanged parameter', node);
+        return [...(forwarded ? helperCall(node, 0, false) : []), ...number(array.parameterIndex)];
+      }
+      if (forwarded) fail('Borrowed helper results must forward one unchanged parameter', node);
+      const type = booleanExpression(node) ? 'boolean' : 'f64';
+      if (owner.resultType === null) owner.resultType = type;
+      if (owner.resultType !== type) fail('Helper returns cannot mix Number, Boolean or borrowed-array results', node);
+      return type === 'boolean' ? [...condition(node), 0xb8] : expression(node);
     }
     function target(node, depth = 0) {
       const array = node?.type === 'MemberExpression' && !node.optional && node.computed
@@ -522,13 +548,7 @@ export function createScalarHelperCompiler(helperSources, fail, intrinsics = nul
             }
             else {
               if (owner.resultType !== 'void' && !statement.argument) fail('Numeric helper returns cannot mix with void returns', statement);
-              if (statement.argument) {
-                const type = booleanExpression(statement.argument) ? 'boolean' : 'f64';
-                if (owner.resultType === null) owner.resultType = type;
-                if (owner.resultType !== type) fail('Boolean helper returns cannot mix with Number returns', statement);
-              }
-              bytes.push(...(statement.argument ? owner.resultType === 'boolean'
-                ? [...condition(statement.argument), 0xb8] : expression(statement.argument) : []), 0x0f);
+              bytes.push(...(statement.argument ? resultExpression(statement.argument) : []), 0x0f);
             }
             advance(['return']);
           } else if (statement.type === 'BlockStatement') {
@@ -636,6 +656,7 @@ export function createScalarHelperCompiler(helperSources, fail, intrinsics = nul
 
   return {
     call,
+    callResult,
     callResultType,
     finish() {
       return {
@@ -647,9 +668,10 @@ export function createScalarHelperCompiler(helperSources, fail, intrinsics = nul
           return [...u32(body.length), ...body];
         }),
         // Build-time provenance only: internal calls do not change the host ABI.
-        helpers: Object.freeze(entries.map(({ name, arity, parameterTypes, resultType }) => Object.freeze({
+        helpers: Object.freeze(entries.map(({ name, arity, parameterTypes, resultType, resultParameter }) => Object.freeze({
           name, arity, ...(parameterTypes.some(type => type !== 'f64') || resultType !== 'f64'
             ? { parameterTypes: Object.freeze([...parameterTypes]), resultType } : {}),
+          ...(resultType === 'array' ? {resultParameter} : {}),
         }))),
       };
     },

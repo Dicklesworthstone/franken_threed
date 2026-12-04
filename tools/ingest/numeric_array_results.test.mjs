@@ -9,6 +9,7 @@ import test from 'node:test';
 import {compileNumericCandidate} from './numeric_candidate.mjs';
 import {NumericKernelCompileError} from './numeric_kernel.mjs';
 import {instantiateNumericKernel} from './numeric_kernel_runtime.mjs';
+import {specializeNumericModule} from './numeric_specialization.mjs';
 import {buildApplication} from './build_application.mjs';
 
 const original = source => Function(`'use strict';return (${source});`)();
@@ -64,6 +65,75 @@ test('early returns, guarded methods and closed void helpers publish before retu
   assert.equal(kernel.diagnostics.wasmCalls,2);
   const identity = instantiateNumericKernel(compile('function identity(input){return input;}',['f64[]']).wasm);
   assert.equal(identity.run(input),input);assert.equal(identity.diagnostics.wasmCalls,1);
+});
+
+test('discarded and forwarded helper results close whole graphs with reordered arguments and exact view identities', () => {
+  const helperSources=new Map([
+    ['write','function write(out,input){for(let i=0;i<out.length;i++)out[i]+=input[i];return out;}'],
+    ['forward','function forward(input,out,skip){if(skip)return out;return write(out,input);}'],
+    ['chain','function chain(out,input,skip){forward(input,out,skip);return forward(input,out,skip);}'],
+  ]);
+  const source='function update(input,out,skip){return chain(out,input,skip);}';
+  const reference=Function([...helperSources.values()].join('\n')+'\nreturn ('+source+');')();
+  for(const [Type,type] of layouts){
+    const artifact=compile(source,[type,type,'boolean'],{helperSources});
+    assert.equal(artifact.manifest.resultParameter,1);
+    assert.deepEqual(artifact.helpers.map(({name,resultType,resultParameter})=>({name,resultType,resultParameter})),[
+      {name:'chain',resultType:'array',resultParameter:0},
+      {name:'forward',resultType:'array',resultParameter:1},
+      {name:'write',resultType:'array',resultParameter:0},
+    ]);
+    const kernel=instantiateNumericKernel(artifact.wasm,{preserveAliasing:true});
+    for(const skip of [false,true]){
+      const data=new Type([1,2,3]),expected=data.slice();
+      const input=new Type(data.buffer),out=new Type(data.buffer);
+      assert.notEqual(input,out);
+      reference(new Type(expected.buffer),new Type(expected.buffer),skip);
+      assert.equal(kernel.run(input,out,skip),out);assert.deepEqual(data,expected);
+    }
+    assert.equal(kernel.diagnostics.wasmCalls,2);assert.equal(kernel.diagnostics.fallbackCalls,0);
+  }
+});
+
+test('forwarded result calls evaluate scalar arguments once from left to right within the shared transaction', () => {
+  const helperSources=new Map([
+    ['next','function next(trace){trace[0]+=1;return trace[0];}'],
+    ['write','function write(input,out,left,right){for(let i=0;i<out.length;i++)out[i]+=input[i]+left*10+right;return out;}'],
+    ['forward','function forward(out,input,left,right){return write(input,out,left,right);}'],
+  ]);
+  const source='function update(out,input,trace){return forward(out,input,next(trace),next(trace));}';
+  const reference=Function([...helperSources.values()].join('\n')+'\nreturn ('+source+');')();
+  let fallbacks=0;
+  const kernel=instantiateNumericKernel(compile(source,['f64[]','f64[]','f64[]'],{helperSources}).wasm,
+    {fallback(...args){fallbacks++;assert.deepEqual([...args[0]],[7,8]);assert.equal(args[2][0],0);return reference(...args);}});
+  for(const input of [new Float64Array([1,2]),new Float64Array([1])]){
+    const out=new Float64Array([7,8]),expected=out.slice(),trace=new Float64Array([0]),expectedTrace=trace.slice();
+    reference(expected,input,expectedTrace);
+    assert.equal(kernel.run(out,input,trace),out);assert.deepEqual(out,expected);assert.deepEqual(trace,expectedTrace);
+    assert.equal(trace[0],2);
+  }
+  assert.equal(fallbacks,1);assert.equal(kernel.diagnostics.wasmCalls,1);assert.equal(kernel.diagnostics.fallbackCalls,1);
+});
+
+test('discarded borrowed helper results can consume local views without escaping their identity', () => {
+  const helperSources=new Map([['write','function write(out){out[0]+=2;return out;}']]);
+  const source='function update(out){const view=out.subarray(1);write(view);return out;}';
+  const kernel=instantiateNumericKernel(compile(source,['f64[]'],{helperSources}).wasm),out=new Float64Array([3,4]);
+  assert.equal(kernel.run(out),out);assert.deepEqual([...out],[3,6]);assert.equal(kernel.diagnostics.wasmCalls,1);
+});
+
+test('helper result forwarding refuses reference escapes, rebinding, shadowing and Number coercions', () => {
+  for(const body of ['if(flag)return out;return input;','out=input;return out;',
+    '{const out=input;return out;}return out;','const view=out;return view;','return out.subarray(0);']){
+    const helperSources=new Map([['choose',`function choose(out,input,flag){${body}}`]]);
+    assert.throws(()=>compileNumericCandidate('function update(out,input,flag){return choose(out,input,flag);}',
+      {parameterTypes:['f64[]','f64[]','f64'],helperSources}),NumericKernelCompileError);
+  }
+  const helperSources=new Map([['keep','function keep(out){return out;}']]);
+  for(const body of ['return keep(out)+1;','return keep(out)?1:0;','const view=keep(out);return out;',
+    'const view=out;return keep(view);','return keep(out.subarray(0));','out=input;return keep(out);'])
+    assert.throws(()=>compileNumericCandidate(`function update(out,input){${body}}`,
+      {parameterTypes:['f64[]','f64[]'],helperSources}),NumericKernelCompileError);
 });
 
 test('late bounds and work-budget refusal execute the original once with no private stores published', () => {
@@ -137,8 +207,13 @@ test('borrowed result metadata and returned tags are validated before any store 
 
 test('production builds preserve fluent array results after relocation and on cold no-Wasm startup', async t => {
   const root=fs.mkdtempSync(path.join(os.tmpdir(),'f3d-array-results-'));
-  const source=`export function write(out,input){for(let i=0;i<out.length;i++)out[i]=input[i]*2;return out;}
+  const source=`function copy(out,input){for(let i=0;i<out.length;i++)out[i]=input[i]*2;return out;}
+    function forward(input,out){return copy(out,input);}
+    export function write(out,input){return forward(input,out);}
     export function run(out,input){return write(out,input).fill(11,1,2);}`;
+  const candidate=specializeNumericModule(source).report.candidates.find(item=>item.functionName==='write');
+  assert.equal(candidate.route,'guarded-numeric-wasm');assert.equal(candidate.resultType,'array');
+  assert.deepEqual(candidate.scalarHelpers.map(item=>[item.name,item.resultType]),[['forward','array'],['copy','array']]);
   const entry=path.join(root,'source.mjs');fs.writeFileSync(entry,source);
   const built=await buildApplication(entry,path.join(root,'built'),{specializeNumeric:true});
   assert.ok(built.numericSpecialization.compiledKernels>0);
