@@ -650,6 +650,12 @@ generation, including casters outside the main camera's frustum. Later node
 companions and shadow toggles keep the same upload owner; unrequested CPU edits
 cannot replace its GPU-visible bytes.
 
+That ownership starts even when the first frame has no active receiver, caster
+or shadow light, or the light is on another layer. Activating those participants,
+installing render callbacks and adding node companions later preserves the prior
+upload history, partial update ranges and queued transforms. Disposing and
+reusing geometry starts fresh residency while preserving its public identity.
+
 The narrow admission checks source descriptors before reading candidate values
 and leaves unrelated application annotations untouched. Custom hooks, accessors,
 material arrays, clipping, broader geometry and established fixed upload histories

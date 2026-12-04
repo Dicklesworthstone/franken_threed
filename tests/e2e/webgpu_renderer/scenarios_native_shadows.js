@@ -154,6 +154,52 @@ function pointShadowScene(T, renderer, shadowType) {
 }
 
 export const nativeShadowScenarios = {
+  native_ordinary_shadow_transitions(T, renderer) {
+    const scene = new T.Scene(), camera = new T.PerspectiveCamera(45, 320 / 240, .1, 40);
+    scene.background = new T.Color(0xbac9d8);
+    camera.position.set(5.8, 4.7, 6.8); camera.lookAt(0, .6, 0);
+    renderer.shadowMap.enabled = true; renderer.shadowMap.type = T.PCFShadowMap;
+    const light = new T.DirectionalLight(0xffe6c8, 3);
+    light.position.set(-3, 6, 4); light.castShadow = true; light.shadow.mapSize.set(128, 128);
+    Object.assign(light.shadow.camera, {left: -5, right: 5, top: 5, bottom: -5, near: .2, far: 20});
+    light.shadow.camera.updateProjectionMatrix(); light.shadow.bias = -.001;
+    scene.add(new T.HemisphereLight(0xcbe1ff, 0x564733, .6));
+    const ground = new T.Mesh(new T.PlaneGeometry(10, 8),
+      new T.MeshPhongMaterial({color: 0xb4b8ae, shininess: 8}));
+    ground.rotation.x = -Math.PI / 2; scene.add(ground);
+    const caster = new T.Mesh(new T.BoxGeometry(1, 1.8, 1), new T.MeshBasicMaterial({color: 0xd98036}));
+    caster.position.set(-.5, .9, .1); caster.frustumCulled = false; scene.add(caster);
+    const render = renderer.render.bind(renderer); let frame = 0;
+    renderer.render = (...args) => {
+      if (args[0] === scene && args[1] === camera) {
+        frame++;
+        if (frame === 8) {
+          // The first upload had no shadow light, caster or receiver. Enabling
+          // their source behavior must preserve that same attribute history.
+          scene.add(light, light.target); ground.receiveShadow = true; caster.castShadow = true;
+        }
+        if (frame === 10) {
+          const material = new T.MeshBasicNodeMaterial(); material.colorNode = T.TSL.vec3(.15, .3, .65);
+          const companion = new T.Mesh(new T.SphereGeometry(.4, 16, 12), material);
+          companion.position.set(1.4, .4, .6); scene.add(companion);
+          ground.onBeforeRender = () => ground.material.color.setRGB(.4, .5, .6);
+        }
+        if (frame === 12) {
+          const position = caster.geometry.attributes.position;
+          position.array[0] += .25;
+          position.array[5] += 8; // Deliberately GPU-stale outside the requested range.
+          position.addUpdateRange(0, 1); position.needsUpdate = true;
+        }
+        if (frame === 13) {
+          ground.onBeforeRender = T.Object3D.prototype.onBeforeRender;
+          renderer.shadowMap.enabled = false;
+        }
+        if (frame === 30) renderer.shadowMap.enabled = true;
+      }
+      return render(...args);
+    };
+    return {scene, camera};
+  },
   native_tsl_shadows(T, renderer) {
     return shadowScene(T, renderer, T.PCFShadowMap);
   },

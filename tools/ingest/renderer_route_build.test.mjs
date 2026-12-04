@@ -343,6 +343,7 @@ scene.add(new THREE.Mesh(new THREE.PlaneGeometry(2, 2), new THREE.MeshBasicMater
 const camera = new THREE.PerspectiveCamera(60, 1, 0.1, 10); camera.position.z = 2;
 host.order.push('compile');
 await renderer.compileAsync(scene, camera);
+export const drawsAfterCompile = renderer.info.render.drawCalls;
 await renderer.renderAsync(scene, camera);
 host.order.push('rendered');
 export const isF3DRenderer = renderer.isF3DRenderer;
@@ -386,7 +387,9 @@ export const load = () => import('./lazy.js');
       new Promise((_, reject) => {timer = setTimeout(() => reject(new Error("Top-level renderer preparation deadlocked")), 5000);}),
     ]);
     assert.equal(emitted.isF3DRenderer, true);
-    assert.equal(emitted.drawCalls, 1);
+    assert.equal(emitted.drawsAfterCompile, 0, "compilation prepares pipelines without submitting draws");
+    // Default sRGB output submits the scene draw and its color-transform quad.
+    assert.equal(emitted.drawCalls, 2);
     assert.deepEqual(host.order, ["before", "compile", "rendered"], "application effects keep their evaluation order");
     assert.equal((await emitted.load()).value, 42);
     assert.deepEqual(host.order, ["before", "compile", "rendered", "lazy"], "application dynamic imports remain deferred");

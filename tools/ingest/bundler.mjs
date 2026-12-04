@@ -964,6 +964,7 @@ export async function bundleWithRollup(entryPath, options = {}) {
       })
     : null;
   const resourceSourceSnapshots = new Map();
+  const asynchronousModules = new Set();
   compilerResourceSnapshots.add(resourceSourceSnapshots);
   if (marchingPlugin) {
     const transform = marchingPlugin.transform;
@@ -1092,6 +1093,34 @@ export async function bundleWithRollup(entryPath, options = {}) {
     bundle = await rollup({
       input,
       plugins: [
+        {
+          name: "f3d-async-module-boundaries",
+          moduleParsed({ id, ast }) {
+            // Await inside an async function does not suspend module evaluation.
+            // Use Rollup's transformed AST so project/library transforms share
+            // the same boundary as the code actually being emitted.
+            walk.recursive(ast, null, {
+              FunctionDeclaration() {},
+              FunctionExpression() {},
+              ArrowFunctionExpression() {},
+              AwaitExpression() { asynchronousModules.add(id); },
+              ForOfStatement(node, state, visit) {
+                if (node.await) asynchronousModules.add(id);
+                walk.base.ForOfStatement(node, state, visit);
+              },
+            });
+          },
+          buildEnd(error) {
+            if (error) return;
+            // Static importers also await an asynchronous dependency. Keeping
+            // only the module containing `await` separate can still fold a
+            // dependent lazy module into an earlier synchronous helper chunk.
+            // Set iteration visits newly added importers, including cycles.
+            for (const id of asynchronousModules)
+              for (const importer of this.getModuleInfo(id)?.importers ?? [])
+                asynchronousModules.add(importer);
+          },
+        },
         ...(routePlugin ? [routePlugin] : []),
         // Resolve the compiler-owned virtual modules before the import-map
         // resolver sees them; they are not application package/asset paths.
@@ -1158,12 +1187,20 @@ export async function bundleWithRollup(entryPath, options = {}) {
       // r186 applications use native import attributes; Rollup's default
       // legacy `assert` syntax is rejected by current supported hosts.
       importAttributesKey: "with",
-      // An application may await compileAsync/renderAsync at module scope. The
-      // renderer then imports optional UV/fog/background modules, which share
-      // helpers with its static runtime. Keep that runtime (and its static
-      // dependencies) outside the still-evaluating application entry; otherwise
-      // Rollup's shared exports introduce a dynamic-import/TLA deadlock.
-      ...(routePlugin ? {
+      // A library called during module evaluation can import a lazy module
+      // sharing one of its static helpers. Merging that helper into the caller's
+      // async chunk makes the lazy module wait for the caller that awaits it.
+      // Keep actual async evaluation units separate, without pulling their
+      // dependencies into the same chunk. The host still owns TLA, live bindings,
+      // errors and genuine source cycles; no Promise/bootstrap shim is needed.
+      ...(asynchronousModules.size ? {
+        onlyExplicitManualChunks: true,
+        manualChunks: (id) => asynchronousModules.has(id)
+          ? `f3d-async-${createHash("sha256").update(id).digest("hex").slice(0, 16)}`
+          : routePlugin && id.startsWith(ROUTED_RENDERER_PREFIX) ? "f3d-renderer-runtime" : undefined,
+      } : routePlugin ? {
+        // Keep the renderer's optional modules independent of the application
+        // entry even when startup is awaited by an external module consumer.
         manualChunks: (id) => id.startsWith(ROUTED_RENDERER_PREFIX)
           ? "f3d-renderer-runtime" : undefined,
       } : {}),

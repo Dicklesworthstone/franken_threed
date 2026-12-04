@@ -12,6 +12,22 @@ URL for a given identity. Small modules keep their data URLs. If the hosting
 server supplies a Content Security Policy, it must allow the generated inline
 bootstrap and the module URL schemes used by the document.
 
+## Asynchronous module initialization
+
+Application builds preserve top-level `await` and `for await`, including in
+imported dependencies. Modules with asynchronous evaluation and their static
+importers keep separate chunk boundaries so a lazy library import cannot wait
+on the entry that is awaiting it. Synchronous sibling modules still execute
+while an earlier dependency is suspended, including when a sibling resolves
+that dependency's awaited Promise.
+
+The native module loader owns evaluation order, live bindings, singleton identity
+and initialization errors in both relocated builds and packed HTML. Genuine
+source-level evaluation deadlocks remain source deadlocks. Asynchronous graphs
+may emit additional chunks; ordinary synchronous builds keep their existing
+bundling behavior. `bundler_async.test.mjs` exercises emitted files and packed
+module maps with the original source and output directories made unavailable.
+
 ## Live Inspector extensions
 
 The r186 Inspector lets an application change an extension's URL at runtime.
