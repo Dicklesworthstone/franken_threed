@@ -503,6 +503,40 @@ export function compileNumericKernel(source, {
     if (resultType !== type) fail('Boolean kernel returns cannot mix with Number returns', node);
     return type === 'boolean' ? [...condition(node), 0xb8] : expression(node);
   }
+  function mutationExpression(node, depth) {
+    const update = node.type === 'UpdateExpression' && ['++', '--'].includes(node.operator);
+    const assignment = node.type === 'AssignmentExpression' &&
+      ['=', '+=', '-=', '*=', '/=', '%=', '**=', '&=', '|=', '^=', '<<=', '>>=', '>>>='].includes(node.operator);
+    if (!update && !assignment) return null;
+    const destination = update ? node.argument : node.left;
+    if (destination.type === 'Identifier') {
+      const local = mutableScalar(destination);
+      if (booleanLocals.has(local)) fail('Numeric mutation expressions require a Number binding', node);
+      scalarWrites.add(local);
+      if (update) {
+        const previous = temporaryBase + temporaryCount++;
+        return [...get(local), ...set(previous), ...get(previous), ...number(1), OPS[node.operator[0]],
+          ...set(local), ...get(node.prefix ? local : previous)];
+      }
+      const value = expression(node.right, depth + 1);
+      return [...(node.operator === '=' ? value : binary(node.operator.slice(0, -1), get(local), value)),
+        ...set(local), ...get(local)];
+    }
+    const target = arrayParameter(destination, true, depth);
+    const value = temporaryBase + temporaryCount++;
+    // Capture the expression result before storage converts it. Prefix ++ on
+    // a Float32/Uint8 cell returns the Number sum, not the rounded/wrapped cell.
+    // store() evaluates/checks the destination once before reading it or the RHS.
+    const remember = [0x22, ...u32(value)]; // local.tee f64
+    const payload = update
+      ? [...load(target, true), ...(node.prefix ? [] : remember), ...number(1), OPS[node.operator[0]],
+        ...(node.prefix ? remember : [])]
+      : [...(node.operator === '=' ? expression(node.right, depth + 1)
+        : binary(node.operator.slice(0, -1), load(target, true), expression(node.right, depth + 1))), ...remember];
+    // An expression can be behind a short circuit even in a counted loop.
+    // Preserve skipped destination bytes rather than treating it as dense output.
+    return [...store(target, payload, true), ...get(value)];
+  }
   function expression(node, depth = 0) {
     if (!node || depth > 128) fail('Expression nesting exceeds the admitted bound', node);
     if (node.type === 'Literal' && typeof node.value === 'number') return number(node.value);
@@ -536,6 +570,12 @@ export function compileNumericKernel(source, {
         params.has('Math') || temporaries.has('Math') || indexName === 'Math' ||
         fn.id.name === 'Math' || helperSources.has('Math'));
       return constant ?? load(arrayParameter(node, false, depth));
+    }
+    const mutation = mutationExpression(node, depth);
+    if (mutation) return mutation;
+    if (node.type === 'SequenceExpression') {
+      return [...node.expressions.slice(0, -1).flatMap(value => [...expression(value, depth + 1), 0x1a]),
+        ...expression(node.expressions.at(-1), depth + 1)];
     }
     if (node.type === 'UnaryExpression' && ['+', '-', '~'].includes(node.operator)) {
       const operand = expression(node.argument, depth + 1);

@@ -300,6 +300,32 @@ export function createScalarHelperCompiler(helperSources, fail, intrinsics = nul
         },
       });
     }
+    function mutationExpression(node, depth) {
+      const update = node.type === 'UpdateExpression' && ['++', '--'].includes(node.operator);
+      const assignment = node.type === 'AssignmentExpression' &&
+        ['=', '+=', '-=', '*=', '/=', '%=', '**=', '&=', '|=', '^=', '<<=', '>>=', '>>>='].includes(node.operator);
+      if (!update && !assignment) return null;
+      const destination = update ? node.argument : node.left;
+      if (destination.type === 'Identifier') {
+        const local = lookup(destination, true);
+        if (update) {
+          const previous = allocateLocal();
+          return [...get(local), ...set(previous), ...get(previous), ...number(1), OPS[node.operator[0]],
+            ...set(local), ...get(node.prefix ? local : previous)];
+        }
+        const value = expression(node.right, depth + 1);
+        return [...(node.operator === '=' ? value : binary(node.operator.slice(0, -1), get(local), value)),
+          ...set(local), ...get(local)];
+      }
+      const access = target(destination, depth), value = allocateLocal();
+      const remember = [0x22, ...u32(value)]; // retain the Number before store conversion
+      const payload = update
+        ? [...load(access, true), ...(node.prefix ? [] : remember), ...number(1), OPS[node.operator[0]],
+          ...(node.prefix ? remember : [])]
+        : [...(node.operator === '=' ? expression(node.right, depth + 1)
+          : binary(node.operator.slice(0, -1), load(access, true), expression(node.right, depth + 1))), ...remember];
+      return [...store(access, payload), ...get(value)];
+    }
     function expression(node, depth = 0) {
       if (!node || depth > 128) fail('Scalar helper expression exceeds the nesting limit', node);
       if (node.type === 'Literal' && typeof node.value === 'number') return number(node.value);
@@ -311,6 +337,12 @@ export function createScalarHelperCompiler(helperSources, fail, intrinsics = nul
         if (array && !node.optional && !node.computed && node.property.name === 'length')
           return [...arrayLength(array), 0xb8];
         return load(target(node, depth));
+      }
+      const mutation = mutationExpression(node, depth);
+      if (mutation) return mutation;
+      if (node.type === 'SequenceExpression') {
+        return [...node.expressions.slice(0, -1).flatMap(value => [...expression(value, depth + 1), 0x1a]),
+          ...expression(node.expressions.at(-1), depth + 1)];
       }
       if (node.type === 'UnaryExpression' && ['+', '-', '~'].includes(node.operator)) {
         const operand = expression(node.argument, depth + 1);

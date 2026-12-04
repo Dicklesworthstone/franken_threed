@@ -188,7 +188,6 @@ test('array-reference reassignment, captures, object escape, unsupported calls a
     'function helper(a,i){return a.slice(i);}', 'function helper(a,i){a[i]=1;}',
     'function helper(a,i){if(i)return 1;return;}', 'function helper(a,i){return helper(a,i);}',
     'function helper(a,i){return nested(a,i);} function nested(a,i){return a[i];}',
-    'function helper(a,i){return a[i]=2;}', 'function helper(a,i){return a[i]++;}',
   ]) assert.throws(() => compileNumericKernel(root.toString(), { parameterTypes: ['f64[]'], generalControl: true,
     helperSources: new Map([['helper', source]]) }), { code: 'KERNEL_NOT_CLOSED' }, source);
 });

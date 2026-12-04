@@ -122,6 +122,30 @@ their existing ABI and emitted bytes. Reports expose the same import names.
 Input guard misses and late bounds failures retain the ordinary transactional
 fallback. Unsupported Number coercions still execute the original JavaScript.
 
+## Mutations used as Number values
+
+Closed expressions can use prefix/postfix `++` and `--`, numeric assignments
+and compound assignments, and comma expressions. This includes geometry
+writers such as `out[cursor++] = value`, loop-carried accumulation such as
+`out[i] = (total += input[i])`, and convergence predicates such as
+`while ((error = error * 0.5) > epsilon)`.
+
+Operands retain source order. A computed destination is evaluated once before
+its right-hand side; compound assignments read the destination's old value
+before later operand effects. Postfix updates return the original Number.
+Prefix updates and assignments return the computed Number before the
+typed-array store converts it: `++float32[index]` can return a value that the
+Float32 cell cannot represent, and `++uint8[index]` can return 256 while storing
+zero. Comma expressions execute their Number operands left to right and return
+the last value.
+
+These forms emit native Wasm instructions under the existing ABI and private
+transaction. Short-circuited writes preserve untouched bytes. Bounds or budget
+failures publish neither partial arrays nor captured scalar state before the
+original source resumes once. Const, Boolean, unowned object/property and
+array-reference mutations remain outside this Number-valued lowering; their
+source behavior stays in JavaScript. No speedup is claimed.
+
 ## Boolean local control state
 
 Initialized `let` and `const` Boolean locals now stay inside a closed numeric
