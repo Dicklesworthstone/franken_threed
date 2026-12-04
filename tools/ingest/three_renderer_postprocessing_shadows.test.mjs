@@ -7,6 +7,7 @@ import {readFile} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import * as T from '../../upstream/three.js/build/three.module.js';
 import {WebGLShadowMap} from '../../upstream/three.js/src/renderers/webgl/WebGLShadowMap.js';
+import {WebGLState} from '../../upstream/three.js/src/renderers/webgl/WebGLState.js';
 import {createWebGLRendererClass} from './three_renderer.mjs';
 import {createThreeProgramSupport} from './three_program.mjs';
 import {transformThreePostProcessing} from './postprocessing_contracts.mjs';
@@ -14,7 +15,7 @@ import {renderThreePassScene} from './three_pass_state.mjs';
 import {geometryDevice} from './fixtures/gpu_geometry_device.mjs';
 
 const passURLs = new Map();
-async function pinnedPass(name) {
+async function pinnedPass(name, exported = name) {
   const url = new URL(`../../upstream/three.js/examples/jsm/postprocessing/${name}.js`, import.meta.url);
   const source = await readFile(url, 'utf8');
   const code = transformThreePostProcessing(source, {name: `${name}.js`, transform: true,
@@ -23,10 +24,123 @@ async function pinnedPass(name) {
     ? new URL('../../upstream/three.js/build/three.module.js', import.meta.url).href
     : passURLs.get(new URL(specifier, url).href) ?? new URL(specifier, url).href)}`);
   const moduleURL = 'data:text/javascript;base64,' + Buffer.from(resolved).toString('base64');
-  passURLs.set(url.href, moduleURL); return (await import(moduleURL))[name];
+  passURLs.set(url.href, moduleURL); return (await import(moduleURL))[exported];
 }
 const SSAARenderPass = await pinnedPass('SSAARenderPass');
 const TAARenderPass = await pinnedPass('TAARenderPass');
+const MaskPass = await pinnedPass('MaskPass');
+const ClearMaskPass = await pinnedPass('MaskPass', 'ClearMaskPass');
+
+function maskedSequence(renderer, scene, camera, write, read) {
+  new MaskPass(scene, camera).render(renderer, write, read);
+  renderThreePassScene(renderer, scene, camera);
+  new ClearMaskPass().render(renderer);
+  renderThreePassScene(renderer, scene, camera);
+}
+
+function sourceMaskedShadows(f) {
+  // Execute the pinned state machine and ShadowMap, with only the framebuffer
+  // and renderBufferDirect seams recorded. The mask passes are the same verified
+  // source modules that the production facade executes below.
+  const light = f.light.clone(), mesh = f.mesh.clone(), scene = new T.Scene();
+  scene.add(light, mesh); if (light.target) scene.add(light.target);
+  scene.updateMatrixWorld(); f.camera.updateMatrixWorld();
+  const values = {color: true, depth: true, depthTest: true, stencilTest: false}, constants = new Map();
+  const gl = new Proxy({
+    ALWAYS: T.AlwaysStencilFunc, EQUAL: T.EqualStencilFunc, REPLACE: T.ReplaceStencilOp, KEEP: T.KeepStencilOp,
+    colorMask(value) { values.color = value; }, depthMask(value) { values.depth = value; },
+    stencilFunc(func, ref) { values.stencilFunc = func; values.stencilRef = ref; },
+    enable(cap) { if (cap === gl.STENCIL_TEST) values.stencilTest = true; if (cap === gl.DEPTH_TEST) values.depthTest = true; },
+    disable(cap) { if (cap === gl.STENCIL_TEST) values.stencilTest = false; if (cap === gl.DEPTH_TEST) values.depthTest = false; },
+    createTexture: () => ({}),
+    getParameter(name) { return name === gl.VERSION ? 'WebGL 2.0' : name === gl.MAX_COMBINED_TEXTURE_IMAGE_UNITS ? 16 : [0, 0, 32, 32]; },
+  }, {get(object, key) {
+    if (key in object) return object[key];
+    if (/^[A-Z_0-9]+$/.test(key)) { if (!constants.has(key)) constants.set(key, 0x10000 + constants.size); return constants.get(key); }
+    return () => {};
+  }});
+  const state = WebGLState(gl, {get: () => null}), passes = [], main = [];
+  let target = null, shadowPass = null, inShadows = false;
+  const renderer = {
+    state, getContext: () => gl, properties: {get: () => ({})},
+    getRenderTarget: () => target, getActiveCubeFace: () => 0, getActiveMipmapLevel: () => 0,
+    setRenderTarget(value) { target = value; },
+    clear() {
+      // WebGLRenderer.clear requests both write masks before gl.clear. The
+      // unchanged WebGLState decides whether the source locks admit them.
+      state.buffers.depth.setMask(true); state.buffers.stencil.setMask(0xffffffff);
+      if (inShadows) { shadowPass = {colorClear: values.color, depthClear: values.depth, draws: []}; passes.push(shadowPass); }
+    },
+    renderBufferDirect(_camera, _scene, _geometry, material) {
+      state.setMaterial(material, false);
+      const blur = material.isShaderMaterial === true;
+      shadowPass.blur = blur;
+      shadowPass.draws.push({depthWrite: values.depth && values.depthTest,
+        ...(blur ? {colorWrite: values.color} : {}), stencil: false});
+      assert.equal(target.stencilBuffer, false, 'source shadow targets have no stencil attachment');
+    },
+    render(root, camera) {
+      inShadows = true; shadows.render([light], root, camera); inShadows = false;
+      state.setMaterial(mesh.material, false);
+      main.push({colorWrite: values.color, depthWrite: values.depth && values.depthTest,
+        stencil: values.stencilTest ? {compare: values.stencilFunc === gl.EQUAL ? 'equal' : 'always', reference: values.stencilRef} : null});
+      state.buffers.depth.setTest(true); state.buffers.depth.setMask(true); state.buffers.color.setMask(true);
+    },
+  };
+  const shadows = new WebGLShadowMap(renderer, {update: object => object.geometry}, {maxTextureSize: 8192});
+  shadows.enabled = true; shadows.type = f.renderer.shadowMap.type;
+  maskedSequence(renderer, scene, f.camera, f.write, f.read);
+  light.shadow.dispose();
+  return {passes: passes.map(({colorClear, blur, ...pass}) => ({...pass, ...(blur ? {colorClear} : {})})), main};
+}
+
+for (const [Light, type] of [[T.DirectionalLight, T.PCFShadowMap], [T.DirectionalLight, T.BasicShadowMap],
+  [T.DirectionalLight, T.VSMShadowMap], [T.PointLight, T.PCFShadowMap]])
+  test(`queued MaskPass shadow prepasses preserve pinned buffer locks and main stencil, ${Light.name}/${type}`, async t => {
+    const f = await fixture(t, Light, type);
+    f.read.stencilBuffer = f.write.stencilBuffer = true;
+    const source = sourceMaskedShadows(f);
+    maskedSequence(f.renderer, f.scene, f.camera, f.write, f.read);
+    await drain(f.renderer);
+    const passes = f.device.passes.filter(pass => pass.desc.label === 'f3d-program-shadows').map(pass => {
+      const blur = pass.desc.colorAttachments.length > 0, depth = pass.desc.depthStencilAttachment;
+      assert.equal(depth.stencilLoadOp, undefined, 'stencil masks have no attachment in a shadow map');
+      return {depthClear: depth.depthLoadOp === 'clear', draws: pass.draws.map(draw => ({
+        depthWrite: draw.pipeline.depthStencil.depthWriteEnabled,
+        ...(blur ? {colorWrite: draw.pipeline.fragment.targets[0].writeMask !== 0} : {}),
+        stencil: draw.pipeline.depthStencil.stencilFront !== undefined,
+      })), ...(blur ? {colorClear: pass.desc.colorAttachments[0].loadOp === 'clear'} : {})};
+    });
+    assert.deepEqual(passes, source.passes, 'all source shadow clears and caster/blur draws, including locked mask construction');
+    const main = colorDraws(f.device).map(draw => ({
+      colorWrite: draw.pipeline.fragment.targets[0].writeMask !== 0,
+      depthWrite: draw.pipeline.depthStencil.depthWriteEnabled,
+      stencil: draw.pipeline.depthStencil.stencilFront ? {compare: draw.pipeline.depthStencil.stencilFront.compare, reference: draw.stencilReference} : null,
+    }));
+    assert.equal(main.length, 4);
+    assert.deepEqual(main, source.main, 'two mask writes, the masked draw and ClearMaskPass retain their own accepted states');
+  });
+
+test('MaskPass shadow raster validation failures reject renderer completion', async t => {
+  const f = await fixture(t);
+  f.read.stencilBuffer = f.write.stencilBuffer = true;
+  const createPipeline = f.device.createRenderPipeline, pop = f.device.popErrorScope;
+  let rejected = false, report = false;
+  f.device.createRenderPipeline = descriptor => {
+    if (!rejected && descriptor.label === 'f3d-program-shadows' && descriptor.depthStencil.depthWriteEnabled === false) {
+      rejected = report = true;
+    }
+    return createPipeline(descriptor);
+  };
+  f.device.popErrorScope = () => {
+    const pending = pop();
+    if (!report) return pending;
+    report = false; return Promise.resolve({message: 'masked shadow pipeline rejected'});
+  };
+  new MaskPass(f.scene, f.camera).render(f.renderer, f.write, f.read);
+  await assert.rejects(drain(f.renderer), {code: 'THREE_PROGRAM_SHADOW_DEVICE', message: /masked shadow pipeline rejected/});
+  assert.equal(rejected, true, 'the failure came from a dynamically selected shadow raster variant');
+});
 
 async function fixture(t, Light = T.DirectionalLight, type = T.PCFShadowMap, options = {}) {
   const device = geometryDevice(); device.features = new Set(['float32-filterable']);

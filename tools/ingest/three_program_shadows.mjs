@@ -42,6 +42,7 @@
  * No performance claim.
  */
 import {createProgramMeshes} from './animation_program_mesh.mjs';
+import {applyThreePassClear, applyThreePassMaterial} from './three_pass_state.mjs';
 
 // r186 src/renderers/shaders/ShaderLib/vsm.glsl.js (MIT, three.js authors), verbatim;
 // it is not reachable from the public THREE namespace.
@@ -357,20 +358,43 @@ export function createThreeProgramShadows({three: T, device, support, bindingOf,
   async function blurRecord(material) {
     const {key, compiled, gpu, textures, glRaster, entry} = blurLookup(material, true);
     if (entry) return entry;
-    const created = {record: await blurMeshes.add(gpu, {program: compiled.program, textures, raster: glRaster, topology: 'triangles'}), textures, gpu};
+    const options = {program: compiled.program, textures, raster: glRaster, topology: 'triangles'};
+    const created = {record: await blurMeshes.add(gpu, options), textures, gpu, options};
     records.set(key, created);
     return created;
   }
   function blurRecordSync(material) {
     return blurLookup(material, false).entry ?? fail('PREPARE', 'A VSM blur program or binding changed; call prepare()');
   }
-  function blurCommand(entry, material, camera, width, height) {
-    const reflection = entry.record.reflection, bytes = new Uint8Array(reflection.uniformBufferSize);
+  function passRecord(entry, material, owner, passState, color) {
+    if (!passState) return entry.record;
+    // Shadow targets have no stencil attachment, but setMaterial still updates
+    // the source stencil machine for later targets. Preserve those effects and
+    // bake only the effective color/depth masks into this target's pipeline.
+    const {stencil, stencilReference, ...raster} = applyThreePassMaterial(passState, material, entry.options.raster);
+    if (!color) raster.writeMask = 0;
+    if (raster.writeMask === entry.options.raster.writeMask &&
+        raster.depthWriteEnabled === entry.options.raster.depthWriteEnabled) return entry.record;
+    const key = `${raster.writeMask}:${raster.depthWriteEnabled}`;
+    entry.passVariants ??= new Map();
+    if (!entry.passVariants.has(key)) entry.passVariants.set(key,
+      owner.addImmediate(entry.gpu, {...entry.options, textures: entry.textures, raster}));
+    return entry.passVariants.get(key);
+  }
+  function passClear(clear, passState) {
+    const frame = {loadOp: clear ? 'clear' : 'load', depthLoadOp: clear ? 'clear' : 'load'};
+    // WebGLRenderer.clear resets unlocked depth/stencil masks even when the
+    // target has no stencil attachment. A later destination observes the reset.
+    return clear ? applyThreePassClear(passState, frame, {depth: true, stencil: true}) : frame;
+  }
+  function blurCommand(entry, material, camera, width, height, passState) {
+    const record = passRecord(entry, material, blurMeshes, passState, true);
+    const reflection = record.reflection, bytes = new Uint8Array(reflection.uniformBufferSize);
     const current = support.pack(reflection, support.refresh(material), fullScreenMesh, camera, bytes,
       {targetSize: [width, height, width, height], textureBindings: entry.textures});
     if (current.some((t, k) => (t ?? null) !== entry.textures[k].texture)) fail('PREPARE', 'VSM blur textures changed; call prepare()');
     const command = {};
-    blurMeshes.stage(entry.record, {programUniforms: bytes, first: 0, count: 3, frontFaceCW: false, instanceCount: 1}, command);
+    blurMeshes.stage(record, {programUniforms: bytes, first: 0, count: 3, frontFaceCW: false, instanceCount: 1}, command);
     return command;
   }
   function mapState(target) {
@@ -498,8 +522,9 @@ export function createThreeProgramShadows({three: T, device, support, bindingOf,
       entry.textures = textures; return entry;
     }
     const strip = stripFormat(object, topology);
-    const record = await meshes.add(gpu, {program: compiled.program, textures, raster: glRaster, topology, ...(strip ? {stripIndexFormat: strip} : {})});
-    entry = {record, textures, gpu};
+    const options = {program: compiled.program, textures, raster: glRaster, topology, ...(strip ? {stripIndexFormat: strip} : {})};
+    const record = await meshes.add(gpu, options);
+    entry = {record, textures, gpu, options};
     records.set(key, entry);
     return entry;
   }
@@ -543,7 +568,7 @@ export function createThreeProgramShadows({three: T, device, support, bindingOf,
   /** WebGLShadowMap.render for this frame: source-visible effects (shadow cameras,
    * matrices, modelViewMatrix, callbacks, needsUpdate flags) happen now; the
    * returned function submits the recorded depth passes (after texture uploads). */
-  function render(lights, scene, camera, settings, renderer) {
+  function render(lights, scene, camera, settings, renderer, {passState = null} = {}) {
     live();
     if (settings.enabled === false) return null;
     if (settings.autoUpdate === false && settings.needsUpdate === false) return null;
@@ -592,7 +617,7 @@ export function createThreeProgramShadows({three: T, device, support, bindingOf,
           rect = [viewport.x, viewport.y, viewport.z, viewport.w];
         }
         // r186 clears each cube face, and a 2D map once before its first viewport.
-        const pass = {view: map.faces[cube ? face : 0], clear: cube || face === 0, rect, commands: []};
+        const pass = {view: map.faces[cube ? face : 0], ...passClear(cube || face === 0, passState), rect, commands: []};
         const frustum = shadow.getFrustum(face);
         casters(scene, camera, light, type, frustum, (object, material, group) => {
           object.modelViewMatrix.multiplyMatrices(shadowCamera.matrixWorldInverse, object.matrixWorld);
@@ -600,7 +625,7 @@ export function createThreeProgramShadows({three: T, device, support, bindingOf,
           const geometry = object.geometry;
           object.onBeforeShadow(renderer, object, camera, shadowCamera, geometry, depthMaterial, group);
           // renderBufferDirect(shadowCamera, null, geometry, depthMaterial, object, group)
-          pass.commands.push(...draw(object, depthMaterial, group, shadowCamera, [map.width, map.height, rect[2], rect[3]]));
+          pass.commands.push(...draw(object, depthMaterial, group, shadowCamera, [map.width, map.height, rect[2], rect[3]], passState));
           object.onAfterShadow(renderer, object, camera, shadowCamera, geometry, depthMaterial, group);
         });
         passes.push(pass);
@@ -614,13 +639,13 @@ export function createThreeProgramShadows({three: T, device, support, bindingOf,
         // vertical pass - read from native depth texture
         setBlurUniforms(shadowMaterialVertical, shadow, shadow.map.depthTexture);
         fullScreenMesh.material = shadowMaterialVertical;
-        passes.push({color: m.pass.createView(), view: m.passDepth.createView(), clear: true, rect: [0, 0, map.width, map.height],
-          commands: [blurCommand(blurRecordSync(shadowMaterialVertical), shadowMaterialVertical, camera, map.width, map.height)]});
+        passes.push({color: m.pass.createView(), view: m.passDepth.createView(), ...passClear(true, passState), rect: [0, 0, map.width, map.height],
+          commands: [blurCommand(blurRecordSync(shadowMaterialVertical), shadowMaterialVertical, camera, map.width, map.height, passState)]});
         // horizontal pass
         setBlurUniforms(shadowMaterialHorizontal, shadow, mapPass.texture);
         fullScreenMesh.material = shadowMaterialHorizontal;
-        passes.push({color: m.map.createView(), view: map.faces[0], clear: true, rect: [0, 0, map.width, map.height],
-          commands: [blurCommand(blurRecordSync(shadowMaterialHorizontal), shadowMaterialHorizontal, camera, map.width, map.height)]});
+        passes.push({color: m.map.createView(), view: map.faces[0], ...passClear(true, passState), rect: [0, 0, map.width, map.height],
+          commands: [blurCommand(blurRecordSync(shadowMaterialHorizontal), shadowMaterialHorizontal, camera, map.width, map.height, passState)]});
       }
       shadow.needsUpdate = false;
     }
@@ -647,9 +672,10 @@ export function createThreeProgramShadows({three: T, device, support, bindingOf,
     }
     return ranges;
   }
-  function draw(object, depthMaterial, group, shadowCamera, targetSize) {
+  function draw(object, depthMaterial, group, shadowCamera, targetSize, passState) {
     const entry = recordForSync(depthMaterial, object);
-    const reflection = entry.record.reflection;
+    const record = passRecord(entry, depthMaterial, meshes, passState, false);
+    const reflection = record.reflection;
     const uniforms = refresh(depthMaterial);
     updateObject(object);
     const clip = support.clippingState(clipping(), depthMaterial, shadowCamera, {shadows: true});
@@ -672,7 +698,7 @@ export function createThreeProgramShadows({three: T, device, support, bindingOf,
       const current = support.pack(reflection, uniforms, object, shadowCamera, bytes, {values, targetSize, textureBindings: entry.textures});
       if (current.some((t, k) => (t ?? null) !== entry.textures[k].texture)) fail('PREPARE', 'Shadow caster textures changed; call prepare()');
       const command = {};
-      meshes.stage(entry.record, {programUniforms: bytes, first, count, programRangeCaptured: batch,
+      meshes.stage(record, {programUniforms: bytes, first, count, programRangeCaptured: batch,
         ...(batch && group ? {programRangeGroup: {start: group.start * rangeFactor, count: group.count * rangeFactor}} : {}),
         frontFaceCW: object.isMesh === true && object.matrixWorld.determinant() < 0, instanceCount}, command);
       if (batch && commands.length === 0) command.encodeBatch = encodeBatch;
@@ -681,7 +707,8 @@ export function createThreeProgramShadows({three: T, device, support, bindingOf,
     return commands;
   }
   function recordForSync(depthMaterial, object) {
-    // Same key as recordFor(), but frames never create pipelines.
+    // The source program/bindings must be prepared. Private pass masks may add
+    // only a finite color/depth raster variant of that prepared registration.
     const compiled = compile(depthMaterial, object);
     const source = sourceOf(object, depthMaterial.wireframe === true), gpu = geometries.get(source)?.get(compiled.attributesKey);
     if (!gpu) fail('PREPARE', 'A shadow caster geometry needs prepare()');
@@ -702,14 +729,14 @@ export function createThreeProgramShadows({three: T, device, support, bindingOf,
     meshes.write(); blurMeshes.write();
     const encoder = device.createCommandEncoder({label});
     for (const pass of passes) {
-      let p = null, clear = pass.clear, emitted = false;
+      let p = null, first = true, emitted = false;
       const begin = () => {
         // Replay copies cannot occur inside a render pass. A resumed face
         // loads its earlier depth/color instead of clearing those draws away.
-        const colorAttachments = pass.color ? [{view: pass.color, clearValue: {r: 0, g: 0, b: 0, a: 0}, loadOp: clear ? 'clear' : 'load', storeOp: 'store'}] : [];
+        const colorAttachments = pass.color ? [{view: pass.color, clearValue: {r: 0, g: 0, b: 0, a: 0}, loadOp: first ? pass.loadOp : 'load', storeOp: 'store'}] : [];
         const next = encoder.beginRenderPass({label, colorAttachments,
-          depthStencilAttachment: {view: pass.view, depthClearValue, depthLoadOp: clear ? 'clear' : 'load', depthStoreOp: 'store'}});
-        clear = false; emitted = true;
+          depthStencilAttachment: {view: pass.view, depthClearValue, depthLoadOp: first ? pass.depthLoadOp : 'load', depthStoreOp: 'store'}});
+        first = false; emitted = true;
         // rows:'gl': WebGPU row index equals GL's bottom-up window y.
         const [x, y, w, h] = pass.rect; next.setViewport(x, y, w, h, 0, 1);
         return next;
@@ -736,6 +763,7 @@ export function createThreeProgramShadows({three: T, device, support, bindingOf,
   }
   return Object.freeze({
     prepare, render,
+    async whenIdle() { await Promise.all([meshes.whenIdle(), blurMeshes.whenIdle()]); },
     /** Receiver binding of a shadow map's depth texture, or undefined. */
     binding: texture => shadowState.binding(texture),
     scanTextures,

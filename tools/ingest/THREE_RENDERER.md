@@ -1472,8 +1472,17 @@ stencil inheritance, ClearMaskPass, resize and queued controls. Nineteen of 24
 images match byte-for-byte; the other five differ by at most one channel unit,
 with zero outliers under the existing WebGL tolerance and zero GPU/browser
 errors on Chromium 151.0.7922.34 / SwiftShader. Full H6 application and hardware
-performance closure are separate gates. Locked masks combined with
-shadow/transmission prepasses remain an explicit runtime boundary.
+performance closure are separate gates.
+
+MaskPass/ClearMaskPass also compose with Basic, PCF and VSM shadow prepasses,
+including every point-light face. Accepted color/depth locks govern their
+clears and draws. Shadow maps have no stencil attachment; clear and material
+changes still advance logical stencil state in source order for later main
+rendering. Immediate caster and VSM raster validation participates in renderer
+completion. Focused recording-boundary tests compare these transitions with
+pinned WebGLShadowMap/WebGLState and exercise asynchronous pipeline failure.
+A browser pixel run for this composition extension remains unverified. Locked
+masks combined with transmission prepasses remain an explicit runtime boundary.
 
 Locked partial stencil clears now use the existing native clear-draw path with
 an immutable eight-bit write mask. Unselected stencil bits survive; color/depth

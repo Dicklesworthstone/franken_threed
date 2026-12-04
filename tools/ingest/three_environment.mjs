@@ -583,6 +583,7 @@ export function withThreeEnvironmentReceivers(renderer, maxDraws = 1024) {
   function live() { if (terminal) throw terminal; if (renderer.disposed) fail('DISPOSED', 'Source color renderer is disposed'); }
   const owner = Object.freeze({
     addMesh(gpu, options) { live(); return renderer.addMesh(gpu, options); },
+    addProgramMeshImmediate(gpu, options) { live(); return renderer.addProgramMeshImmediate(gpu, options); },
     get disposed() { return renderer.disposed; }, get failed() { return terminal !== null || renderer.failed; },
     get allocatedBytes() { return renderer.allocatedBytes; }, get bundleDiagnostics() { return renderer.bundleDiagnostics; },
     get drawCount() { return drawCount; }, get drawCallCount() { return drawCallCount; }, get colorPassCount() { return colorPassCount; },
