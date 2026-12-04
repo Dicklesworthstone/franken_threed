@@ -1937,23 +1937,20 @@ test('fixed material capture budgets are released on disposal and preparation fa
 });
 
 
-test('fixed raw history rejects legacy shadows adoption without poisoning later draws',async t=>{
+test('fixed raw history survives ordinary shadow activation and returns without exposing stale CPU bytes',async t=>{
   const f=fixture(t);f.mesh.material=new T.MeshBasicMaterial();f.mesh.frustumCulled=false;
   const geometry=f.mesh.geometry,position=geometry.attributes.position;position.array.fill(.125);
   await f.renderer.compileAsync(f.scene,f.camera);position.array.fill(99);
-  const writes=f.device.writes.length,submissions=f.device.submissions.length;
   f.renderer.shadowMap.enabled=true;
-  assert.throws(()=>f.renderer.render(f.scene,f.camera),{code:'THREE_NODE_PROGRAM_CHANGED'});
-  assert.equal(f.device.writes.length,writes);assert.equal(f.device.submissions.length,submissions);
-  assert.equal(f.renderer._nodeCaptureBytes,0,'refused route retains no queued leases');
+  f.renderer.render(f.scene,f.camera);
   f.renderer.shadowMap.enabled=false;f.renderer.render(f.scene,f.camera);await drain(f.renderer);
-  const draws=()=>f.device.snapshots.flat().filter(draw=>draw.streams.size>0);
+  const draws=()=>f.device.snapshots.flat().filter(draw=>draw.indexed&&draw.streams.size>0);
   const firstWord=draw=>{const bytes=draw.contents.get(draw.streams.get(0));
     return new Float32Array(bytes.buffer,bytes.byteOffset,bytes.byteLength/4)[0];};
-  assert.equal(draws().length,1);assert.equal(firstWord(draws()[0]),.125,'refusal preserves the accepted history');
+  assert.deepEqual(draws().map(firstWord),[.125,.125],'shadow activation preserves the accepted history');
   geometry.dispose();f.renderer.shadowMap.enabled=true;f.renderer.render(f.scene,f.camera);await drain(f.renderer);
-  const fresh=draws().slice(1);assert.equal(fresh.length,1);
-  assert.ok(fresh.every(draw=>firstWord(draw)===99),'source disposal permits a fresh fixed upload');
+  const fresh=draws().slice(2);assert.equal(fresh.length,1);
+  assert.ok(fresh.every(draw=>firstWord(draw)===99),'source disposal permits a fresh upload');
   assert.equal(f.renderer._nodeCaptureBytes,0);
 });
 

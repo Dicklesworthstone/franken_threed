@@ -152,7 +152,7 @@ test('public dynamic node inputs share the first upload across ordinary companio
 
 test('external public node inputs cannot replace an earlier uncaptured fixed upload history', async t => {
   const f = fixture(t), source = new T.BufferAttribute(new Float32Array(12).fill(.25), 3);
-  f.mesh.geometry.setAttribute('color', source); f.mesh.material = new T.MeshBasicMaterial({vertexColors: true});
+  f.mesh.geometry.setAttribute('color', source); f.mesh.material = new T.MeshPhysicalMaterial({vertexColors: true});
   f.renderer.shadowMap.enabled = true;
   await f.renderer.init(); await f.renderer.renderAsync(f.scene, f.camera);
   assert.ok(f.device.snapshots.flat().some(draw => draw.pipeline.vertex.entryPoint === 'vertex_main'));

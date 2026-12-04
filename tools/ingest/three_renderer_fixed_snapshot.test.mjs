@@ -330,16 +330,42 @@ test('ordinary source shadows retain their upload owner through node companions 
   assert.equal(fixedPackets(f.device).length, 0); assert.equal(f.renderer._nodeCaptureBytes, 0);
 });
 
-test('automatic ordinary shadow capture never migrates established fixed shadow uploads', async t => {
-  const f = ordinaryShadowFixture(t), position = f.geometry.attributes.position;
-  f.mesh.receiveShadow = false; position.setX(0, .125);
+for (const inactive of ['receiver', 'caster', 'light', 'light layer'])
+test(`ordinary shadows retain upload history when the initial ${inactive} becomes active`, async t => {
+  const f = ordinaryShadowFixture(t), position = f.geometry.attributes.position, events = [];
+  f.mesh.frustumCulled = false; position.setX(0, .125);
+  if (inactive === 'receiver') f.mesh.receiveShadow = false;
+  if (inactive === 'caster') f.caster.castShadow = false;
+  if (inactive === 'light') f.scene.remove(f.light);
+  if (inactive === 'light layer') f.light.layers.set(1);
   await f.renderer.init(); f.renderer.render(f.scene, f.camera); await drain(f.renderer);
-  f.mesh.receiveShadow = true; position.setX(0, 99);
+
+  f.mesh.receiveShadow = true; f.caster.castShadow = true; f.scene.add(f.light); f.light.layers.set(0);
+  position.setX(0, 99); position.setY(0, 99);
+  const companion = addNativeMesh(t, f);
+  f.mesh.onBeforeRender = () => events.push('before');
+  f.mesh.onAfterRender = () => events.push('after');
+  f.renderer._nodes.nodeFrame.update(); f.renderer.render(f.scene, f.camera);
+  position.setX(0, .625); position.addUpdateRange(0, 1); position.needsUpdate = true;
+  f.mesh.position.x = .5; f.renderer._nodes.nodeFrame.update(); f.renderer.render(f.scene, f.camera);
+  f.scene.remove(companion); f.mesh.position.x = 9; position.setX(0, 77);
+  await drain(f.renderer);
+
+  const color = canvasNativePackets(f.device).filter(draw => colorIn(draw, [.125, .375, .625]));
+  assert.equal(color.length, 3);
+  assert.deepEqual(color.map(draw => nativePosition(draw).slice(0, 2)), [[.125, .5], [.125, .5], [.625, .5]],
+    'later native features preserve unmarked bytes and consume only the requested update range');
+  assert.ok(colorIn(color[2], new T.Matrix4().makeTranslation(.5, 0, 0).elements));
+  assert.deepEqual(events, ['before', 'after', 'before', 'after'], 'preparation cannot replay source hooks');
+  assert.equal(fixedPackets(f.device).length, 0); assert.equal(f.renderer._nodeCaptureBytes, 0);
+
+  f.mesh.onBeforeRender = T.Object3D.prototype.onBeforeRender;
+  f.mesh.onAfterRender = T.Object3D.prototype.onAfterRender;
+  f.geometry.dispose(); f.renderer.shadowMap.enabled = false; f.mesh.position.x = 0;
   f.renderer.render(f.scene, f.camera); await drain(f.renderer);
-  const color = fixedPackets(f.device).filter(({draw}) =>
-    draw.pipeline.fragment.targets.some(target => target?.format === 'bgra8unorm'));
-  assert.equal(color.length, 2); assert.deepEqual(color.map(({draw}) => vertex(draw)[0]), [.125, .125]);
-  assert.equal(nativePackets(f.device).length, 0); assert.equal(f.renderer._nodeCaptureBytes, 0);
+  const fresh = canvasNativePackets(f.device).filter(draw => colorIn(draw, [.125, .375, .625])).at(-1);
+  assert.deepEqual(nativePosition(fresh).slice(0, 2), [77, 99], 'source disposal starts a fresh residency');
+  assert.equal(f.mesh.geometry, f.geometry); assert.equal(f.mesh.material, f.material);
 });
 
 for (const legacy of ['material callback', 'material accessor', 'clipping planes', 'nonstandard attribute', 'proxied attribute'])
@@ -635,7 +661,9 @@ test('growing an empty-capacity instance retains its established fixed upload hi
 });
 
 test('a refused legacy fixed-shadow transition preserves its prior route and GPU-stale bytes', async t => {
-  const f = fixture(t);
+  // Physical materials retain their separate admission profile; this test
+  // exercises a genuinely uncaptured legacy owner, not an inactive shadow.
+  const f = fixture(t, T.MeshPhysicalMaterial);
   f.renderer.shadowMap.enabled = true; f.mesh.castShadow = true; f.mesh.frustumCulled = false;
   const position = f.geometry.attributes.position; position.array.fill(.125);
   await f.renderer.init(); f.renderer.render(f.scene, f.camera); await drain(f.renderer);

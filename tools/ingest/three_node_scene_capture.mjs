@@ -86,14 +86,12 @@ function freshOrdinaryShadowScene(three, root, camera, renderer, hierarchy, visi
   const containers = new Set([three.Scene, three.Group, three.Object3D, three.PerspectiveCamera, three.OrthographicCamera]
     .map(Source => Source.prototype));
   const history = fixedAttributeHistory.get(renderer), shadows = [];
-  let light = false, caster = false, receiver = false;
   for (const object of hierarchy.keys()) {
     if (!visibility.get(object)) continue;
     if (!dataOnly(object) || !dataOnly(object.layers) || dataProperty(object.layers, 'test') !== three.Layers.prototype.test) return false;
     const source = Object.getPrototypeOf(object);
     const mask = dataProperty(object.layers, 'mask');
     if (typeof mask !== 'number') return false;
-    const onLayer = (mask & cameraMask) !== 0;
     if (lights.has(source)) {
       if (Object.hasOwn(object, 'constructor') || dataProperty(object, 'map')) return false;
       if (!object.castShadow) continue;
@@ -102,7 +100,6 @@ function freshOrdinaryShadowScene(three, root, camera, renderer, hierarchy, visi
       const shadow = object.shadow;
       if (!dataOnly(shadow) || !dataOnly(shadow.camera) || shadow.map !== null || shadow.filterNode || shadow.shadowNode || shadow.biasNode) return false;
       shadows.push({Source, shadow});
-      light ||= onLayer;
       continue;
     }
     if (containers.has(source)) continue;
@@ -131,10 +128,11 @@ function freshOrdinaryShadowScene(three, root, camera, renderer, hierarchy, visi
         material.allowOverride !== true || material.clippingPlanes !== null ||
         ['onBeforeCompile', 'onBeforeRender', 'customProgramCacheKey']
           .some(key => dataProperty(material, key) !== three.Material.prototype[key])) return false;
-    caster ||= object.castShadow === true && material.visible === true;
-    receiver ||= object.receiveShadow === true && material.visible === true && litMaterial(material) && onLayer;
   }
-  if (!(light && caster && receiver)) return false;
+  // A source scene can enable receivers, casters or lights after its first
+  // render. Keep the same captured attribute owner even while no shadow can
+  // contribute: choosing a legacy upload owner from that temporary state
+  // would make later hooks or node materials lose GPU-stale attribute bytes.
   // Share the existing source-class cache, and never construct its witness for
   // a scene already excluded by the ordinary profile above.
   return shadows.every(({Source, shadow}) => {
