@@ -23,6 +23,32 @@ const data = (object, key) => {
 const dataOnly = object => Object.values(Object.getOwnPropertyDescriptors(object))
   .every(descriptor => Object.hasOwn(descriptor, 'value'));
 
+const functionSource = Function.prototype.toString, physicalSources = new WeakMap();
+const compactFunctionSource = value => functionSource.call(value).replace(/\s+/g, '');
+function materialSelectionDataOnly(three, material) {
+  const descriptors = Object.getOwnPropertyDescriptors(material);
+  const accessors = Reflect.ownKeys(descriptors).filter(key => !Object.hasOwn(descriptors[key], 'value'));
+  if (!accessors.length) return true;
+  if (accessors.length !== 1 || accessors[0] !== 'reflectivity') return false;
+  const Type = data(three, 'MeshPhysicalMaterial'), descriptor = descriptors.reflectivity;
+  if (typeof Type !== 'function' || Object.getPrototypeOf(material) !== data(Type, 'prototype') ||
+      descriptors.isMeshPhysicalMaterial?.value !== true || typeof descriptors.ior?.value !== 'number' ||
+      descriptor.enumerable !== false || descriptor.configurable !== false ||
+      typeof descriptor.get !== 'function' || typeof descriptor.set !== 'function') return false;
+  // The pinned constructor installs fresh functions on each instance. This
+  // selection-only path borrows the material identity and never reads/copies
+  // reflectivity, an alias unused by projection and camera capture. Check its
+  // finite source descriptor shape without invoking it or constructing a sample
+  // material. Function text is a shape check, not a claim of closure provenance.
+  let source = physicalSources.get(Type);
+  if (source === undefined) { source = compactFunctionSource(Type); physicalSources.set(Type, source); }
+  const pair = `{get:${compactFunctionSource(descriptor.get)},set:${compactFunctionSource(descriptor.set)}`;
+  // Read spans from the actual constructor, so emitted identifier renaming and
+  // formatting remain valid. Never consult an application's own .toString.
+  return ["'reflectivity'", '"reflectivity"'].some(key => ['', ','].some(comma =>
+    source.includes(`Object.defineProperty(this,${key},${pair}${comma}})`)));
+}
+
 /** Retain the finite method dependencies of the pinned LOD.update at facade
  * installation, before application prototype changes can introduce callbacks. */
 export function captureThreeLodSource(three) {
@@ -153,7 +179,7 @@ function captureSelections(three, root, {camera, overrideMaterial, exclusions, a
     }
     return true;
   };
-  const ordinaryMaterial = material => material instanceof three.Material && dataOnly(material) &&
+  const ordinaryMaterial = material => material instanceof three.Material && materialSelectionDataOnly(three, material) &&
     data(material, 'onBeforeRender') === three.Material.prototype.onBeforeRender &&
     data(material, 'onBeforeCompile') === three.Material.prototype.onBeforeCompile &&
     data(material, 'customProgramCacheKey') === three.Material.prototype.customProgramCacheKey;

@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {rollup} from 'rollup';
 import * as THREE from '../../upstream/three.js/build/three.core.js';
 import {captureThreeMaterialState} from './three_material_snapshot.mjs';
 
@@ -131,6 +132,82 @@ test('WebGL selections retain material identities and live shader uniform aliase
   const next = captureThreeMaterialState(THREE, scene, {selectionOnly: true, camera});
   assert.equal(next.objects.get(mesh), b);
   assert.equal(next.materials.has(a), false);
+});
+
+test('WebGL physical material selections retain the pinned live reflectivity alias', () => {
+  const material = new THREE.MeshPhysicalMaterial({transmission: .75}), scene = sceneWith(material);
+  const camera = new THREE.PerspectiveCamera(), descriptor = Object.getOwnPropertyDescriptor(material, 'reflectivity');
+  let calls = 0;
+  Object.defineProperty(descriptor.get, 'toString', {get() { calls++; throw new Error('application function inspection'); }});
+  const selected = captureThreeMaterialState(THREE, scene, {selectionOnly: true, camera});
+  assert.ok(selected);
+  assert.equal(selected.materials.get(material), material);
+  assert.equal(selected.cameraSafe(), true);
+  material.ior = 2;
+  assert.equal(selected.materials.get(material).reflectivity, THREE.MathUtils.clamp(2.5 / 3, 0, 1));
+  assert.equal(Object.getOwnPropertyDescriptor(material, 'reflectivity').get, descriptor.get);
+  assert.equal(calls, 0, 'eligibility uses intrinsic source inspection, never an authored toString');
+  Object.defineProperty(material, 'ior', {get() { calls++; return 1.5; }, configurable: true});
+  assert.equal(selected.cameraSafe(), false, 'accepted selectors recheck dependent data descriptors');
+  assert.equal(calls, 0);
+});
+
+test('WebGL physical selector admission survives emitted constructor formatting and renamed bindings', async () => {
+  // Compile only the unchanged pinned class, not an application bundle. This
+  // deliberately renames its imported clamp binding and reformats both fresh
+  // per-instance functions, as actual emitted modules can do.
+  const source = Function.prototype.toString.call(THREE.MeshPhysicalMaterial);
+  const modules = new Map([
+    ['entry', "export {default as Type} from 'physical'; export const clamp = 17;"],
+    ['physical', "import {MeshStandardMaterial, Vector2, Color} from 'pinned-base'; import {clamp} from 'pinned-math'; export default " + source],
+    ['pinned-math', 'export const clamp = ' + Function.prototype.toString.call(THREE.MathUtils.clamp) + ';'],
+  ]);
+  const bundle = await rollup({input: 'entry', external: ['pinned-base'], plugins: [{name: 'pinned-physical-fixture',
+    resolveId: id => modules.has(id) ? id : null, load: id => modules.get(id) ?? null}]});
+  let code;
+  try { code = (await bundle.generate({format: 'cjs', compact: true})).output[0].code; }
+  finally { await bundle.close(); }
+  const exported = {};
+  new Function('exports', 'require', code)(exported, name => { assert.equal(name, 'pinned-base'); return THREE; });
+  const Type = exported.Type;
+  const material = new Type({transmission: .5}), scene = sceneWith(material), camera = new THREE.PerspectiveCamera();
+  const three = {...THREE, MeshPhysicalMaterial: Type};
+  assert.notEqual(Function.prototype.toString.call(Type), source);
+  const selected = captureThreeMaterialState(three, scene, {selectionOnly: true, camera});
+  assert.ok(selected);
+  assert.equal(selected.materials.get(material), material);
+  assert.equal(selected.cameraSafe(), true);
+});
+
+test('WebGL physical selector eligibility rejects changed or fabricated accessors without invoking them', () => {
+  const source = new THREE.MeshPhysicalMaterial(), original = Object.getOwnPropertyDescriptor(source, 'reflectivity');
+  let calls = 0;
+  const getter = () => { calls++; throw new Error('application getter'); };
+  const setter = () => { calls++; throw new Error('application setter'); };
+  getter.toString = () => { calls++; return Function.prototype.toString.call(original.get); };
+  setter.toString = () => { calls++; return Function.prototype.toString.call(original.set); };
+  const mutations = [
+    descriptors => { descriptors.reflectivity.get = getter; },
+    descriptors => { descriptors.reflectivity.set = setter; },
+    descriptors => { descriptors.reflectivity.get = undefined; },
+    descriptors => { descriptors.reflectivity.set = undefined; },
+    descriptors => { descriptors.reflectivity.enumerable = true; },
+    descriptors => { descriptors.reflectivity.configurable = true; },
+    descriptors => { descriptors.ior = {get: getter, configurable: true}; },
+    descriptors => { descriptors.ior.value = {valueOf: getter}; },
+    descriptors => { descriptors.opacity = {get: getter, configurable: true}; },
+    descriptors => { descriptors[Symbol('custom')] = {get: getter}; },
+    descriptors => { descriptors.isMeshPhysicalMaterial.value = false; },
+    descriptors => { descriptors.onBeforeCompile = {value: getter}; },
+  ];
+  for (const mutate of mutations) {
+    const descriptors = Object.getOwnPropertyDescriptors(source); mutate(descriptors);
+    const material = Object.create(THREE.MeshPhysicalMaterial.prototype, descriptors);
+    assert.equal(captureThreeMaterialState(THREE, sceneWith(material), {selectionOnly: true}), null);
+  }
+  const wrongPrototype = Object.create(THREE.MeshStandardMaterial.prototype, Object.getOwnPropertyDescriptors(source));
+  assert.equal(captureThreeMaterialState(THREE, sceneWith(wrongPrototype), {selectionOnly: true}), null);
+  assert.equal(calls, 0);
 });
 
 test('WebGL material selection leaves projection and upload hooks on their source path', () => {
