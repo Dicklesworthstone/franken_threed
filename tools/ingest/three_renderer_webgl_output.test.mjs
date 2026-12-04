@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as T from '../../upstream/three.js/build/three.module.js';
 import {WebGLOutput} from '../../upstream/three.js/src/renderers/webgl/WebGLOutput.js';
+import {RenderPass} from '../../upstream/three.js/examples/jsm/postprocessing/RenderPass.js';
 import {createWebGLRendererClass} from './three_renderer.mjs';
 import {createThreeWebGLOutput} from './three_webgl_output.mjs';
 import {geometryDevice} from './fixtures/gpu_geometry_device.mjs';
@@ -127,6 +128,47 @@ test('a first RenderPass draws the scene once, including needsSwap:false and dis
   assert.equal(f.renderer.info.f3d.offscreenRenders, 2);
   renderPass.enabled = false; await f.renderer.renderAsync(f.scene, f.camera);
   assert.equal(draws(f).length, 5, 'disabled first RenderPass still suppresses the outer scene, as in the source');
+});
+
+for (const enabled of [true, false])
+test(`leading RenderPass enabled=${enabled} consumes the outer shadow update before composing`, async t => {
+  const f = fixture(t), {renderer, scene, camera} = f, e = effect(t, renderer);
+  const light = new T.DirectionalLight(); light.position.set(0, 0, 4); light.castShadow = true;
+  light.shadow.mapSize.set(16, 16); light.shadow.autoUpdate = false; light.shadow.needsUpdate = true;
+  scene.add(light, light.target); f.mesh.castShadow = true;
+  // The outer scene projects casters but never compiles a color shader or
+  // acquires a canvas attachment. The nested RenderPass owns a different scene.
+  const skipped = new T.ShaderMaterial({fragmentShader: 'invalid skipped color shader'});
+  f.mesh.material = skipped;
+  const inner = new T.Scene(); inner.add(new T.Mesh(f.mesh.geometry, f.material));
+  const renderPass = new RenderPass(inner, camera); renderPass.enabled = enabled;
+  renderer.shadowMap.enabled = true; renderer.shadowMap.type = T.BasicShadowMap;
+  renderer.shadowMap.autoUpdate = false; renderer.shadowMap.needsUpdate = true;
+  renderer.setEffects([renderPass, e.pass]);
+  renderer.render(scene, camera);
+  assert.equal(renderer.shadowMap.needsUpdate, false); assert.equal(light.shadow.needsUpdate, false);
+  f.mesh.position.x = 99;
+  await renderer.waitForGPU();
+  assert.ok(light.shadow.map); const original = light.shadow.map;
+  renderer.render(scene, camera); await renderer.waitForGPU();
+  const commands = f.device.snapshots.flat().filter(sceneDraw);
+  assert.equal(commands.filter(draw => draw.pipeline.fragment.targets.length === 0).length, 1);
+  assert.equal(commands[0].pipeline.fragment.targets.length, 0);
+  assert.equal(commands.filter(draw => draw.pipeline.fragment.targets.length > 0).length, enabled ? 6 : 4);
+  assert.equal(light.shadow.map, original); assert.equal(renderer.info.f3d.presentedRenders, 2);
+  assert.equal(renderer._materialCaptureValues, 0);
+  t.after(() => { skipped.dispose(); light.shadow.dispose(); renderPass.dispose(); });
+});
+
+test('a rejected HDR shadow capture restores the output state before another frame', async t => {
+  const f = fixture(t), renderPass = new RenderPass(f.scene, f.camera);
+  f.renderer.setEffects([renderPass]); f.renderer.shadowMap.enabled = true;
+  f.mesh.castShadow = true; f.mesh.customDepthMaterial = new T.MeshDepthMaterial();
+  assert.throws(() => f.renderer.render(f.scene, f.camera), /Captured pass shadows/);
+  assert.equal(f.renderer.getRenderTarget(), null); assert.equal(f.renderer.toneMapping, T.ReinhardToneMapping);
+  f.mesh.customDepthMaterial.dispose(); f.mesh.customDepthMaterial = undefined;
+  await f.renderer.renderAsync(f.scene, f.camera); assert.equal(f.renderer.info.f3d.presentedRenders, 1);
+  renderPass.dispose();
 });
 
 test('resizing an effect preserves its own intermediate targets until accepted reads finish', async t => {

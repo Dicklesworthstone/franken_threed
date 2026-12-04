@@ -81,6 +81,19 @@ async function capture(mode) {
           fragmentShader: 'uniform sampler2D tDiffuse; uniform float gain; varying vec2 vUv; void main(){vec4 c=texture2D(tDiffuse,vUv);gl_FragColor=vec4(c.rgb*gain,c.a);}',
         });
         const first = effect(), second = effect(), renderPass = new RenderPass(other, camera);
+        const shadows = new T.Scene(), outerCamera = camera.clone(), innerCamera = camera.clone();
+        outerCamera.layers.enable(1);
+        const receiverMaterial = new T.MeshLambertMaterial({color: 0xffffff});
+        const casterMaterial = new T.MeshBasicMaterial({side: T.DoubleSide});
+        const receiver = new T.Mesh(geometry, receiverMaterial), caster = new T.Mesh(geometry, casterMaterial);
+        receiver.receiveShadow = true; caster.castShadow = true;
+        caster.position.z = .35; caster.scale.x = .35; caster.layers.set(1);
+        const light = new T.DirectionalLight(0xffffff, 2); light.castShadow = true;
+        light.position.set(0, 0, 2); light.shadow.mapSize.set(32, 32);
+        Object.assign(light.shadow.camera, {left: -1, right: 1, top: 1, bottom: -1, near: .1, far: 4});
+        light.shadow.camera.updateProjectionMatrix();
+        shadows.add(receiver, caster, light, light.target, new T.AmbientLight(0xffffff, .1));
+        const shadowPass = new RenderPass(shadows, innerCamera);
         let device, originalSubmit, current = null, readback = null, format;
         try {
           if (mode === 'candidate') {
@@ -109,6 +122,8 @@ async function capture(mode) {
             {name: 'disabled-effect', tone: T.ReinhardToneMapping, space: T.SRGBColorSpace, effects: [first, second], disabled: true},
             {name: 'no-swap-effect', tone: T.ReinhardToneMapping, space: T.SRGBColorSpace, effects: [first], noSwap: true},
             {name: 'render-pass', tone: T.ReinhardToneMapping, space: T.SRGBColorSpace, effects: [renderPass, second]},
+            {name: 'outer-shadow-left', tone: T.ReinhardToneMapping, space: T.SRGBColorSpace, effects: [shadowPass, second], casterX: -.45},
+            {name: 'outer-shadow-right', tone: T.ReinhardToneMapping, space: T.SRGBColorSpace, effects: [shadowPass, second], casterX: .45},
             {name: 'resized-effects', tone: T.ACESFilmicToneMapping, space: T.SRGBColorSpace, effects: [first, second], resize: true},
             {name: 'effects-removed', tone: T.ReinhardToneMapping, space: T.LinearSRGBColorSpace},
           ];
@@ -118,12 +133,21 @@ async function capture(mode) {
             first.enabled = !profile.disabled; first.needsSwap = !profile.noSwap;
             first.uniforms.gain.value = .5; second.uniforms.gain.value = .75;
             renderer.toneMapping = profile.tone; renderer.outputColorSpace = profile.space;
+            const shadowFrame = profile.casterX !== undefined;
+            renderer.shadowMap.enabled = shadowFrame;
+            if (shadowFrame) {
+              caster.position.x = profile.casterX; renderer.shadowMap.type = T.BasicShadowMap;
+              renderer.shadowMap.autoUpdate = light.shadow.autoUpdate = false;
+              renderer.shadowMap.needsUpdate = light.shadow.needsUpdate = true;
+            }
             renderer.setEffects(profile.effects ?? null);
             if (profile.resize) renderer.setSize(48, 24, false);
             const width = canvas.width, height = canvas.height;
             if (device) readback = device.createBuffer({size: 256 * height,
               usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ});
-            renderer.render(scene, camera);
+            renderer.render(shadowFrame ? shadows : scene, shadowFrame ? outerCamera : camera);
+            if (shadowFrame && (light.shadow.needsUpdate || renderer.shadowMap.needsUpdate))
+              throw Error(`${profile.name}: outer shadow update was not consumed`);
             const pixels = new Uint8Array(width * height * 4);
             if (device) {
               await renderer.waitForGPU();
@@ -151,7 +175,8 @@ async function capture(mode) {
           readback?.destroy();
           current = readback = null;
           if (device) device.queue.submit = originalSubmit;
-          first.dispose(); second.dispose(); renderPass.dispose();
+          first.dispose(); second.dispose(); renderPass.dispose(); shadowPass.dispose();
+          receiverMaterial.dispose(); casterMaterial.dispose(); light.shadow.dispose();
           geometry.dispose(); material.dispose(); otherMaterial.dispose(); renderer.dispose(); canvas.remove();
         }
       }
@@ -195,6 +220,10 @@ try {
     assert.notDeepEqual(frame('one-effect'), frame('no-tone-bypass'));
     assert.notDeepEqual(frame('two-effects'), frame('disabled-effect'));
     assert.notDeepEqual(frame('render-pass'), frame('two-effects'));
+    const left = frame('outer-shadow-left'), right = frame('outer-shadow-right');
+    const channel = (image, x) => image[4 * (8 * 32 + x)];
+    assert.ok(channel(left, 8) + 30 < channel(right, 8) && channel(right, 24) + 30 < channel(left, 24),
+      'Only the outer camera sees the occluder, and moving it must move the shadow in the inner effect image');
   }
   console.log(JSON.stringify({case: 'webgl_hdr_effects', status: 'pass', sourcePin: pin,
     frames: comparisons, rgbaBytes: source.frames.reduce((sum, frame) => sum + frame.pixels.length, 0),

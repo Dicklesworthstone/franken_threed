@@ -1399,16 +1399,18 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       // generations. Hook-bearing scenes keep their existing public identities;
       // they need a broader synchronous command capture before admission here.
       let requiredMaterialFrame = null, requiredShadows = null;
+      const shadowOnly = this._webglOutputCapture === 'shadows';
       if (passCameraRequired) {
         if (this.sortObjects && (this._opaqueSort || this._transparentSort))
           fail('UNSUPPORTED', 'Pinned pass capture requires a callback-free scene without custom sorting');
         requiredMaterialFrame = captureThreeMaterialState(THREE, scene, {camera, overrideMaterial, selectionOnly: true, allowInstances: true, allowDeformations: true, allowLod: true, lodSource: sourceLod,
-          allowEmpty: this._webglOutputCapture === true,
+          allowEmpty: !!this._webglOutputCapture,
           exclusions: getThreePassExcludedObjects(this),
           maxNodes: sceneLimits.maxNodes ?? 16384, maxMaterials: maxBindings,
           maxValues: MAX_MATERIAL_CAPTURE_VALUES - this._materialCaptureValues});
         if (!requiredMaterialFrame?.cameraSafe())
           fail('UNSUPPORTED', 'Pinned pass capture requires ordinary callback-free scene and camera state');
+        requiredMaterialFrame.shadowOnly = shadowOnly;
         requiredShadows = this._passShadows.inspect(scene, requiredMaterialFrame, this.shadowMap, {
           maxValues: MAX_MATERIAL_CAPTURE_VALUES - this._materialCaptureValues - requiredMaterialFrame.values,
           maxTextureSize: this._device?.limits.maxTextureDimension2D ?? 8192,
@@ -1437,7 +1439,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       const pmremDraw = pmrem && pmrem._lodMeshes.includes(scene) &&
         [pmrem._cubemapMaterial, pmrem._equirectMaterial, pmrem._ggxMaterial, pmrem._blurMaterial].includes(scene.material);
       const pmremScene = pmremScope?.scene && (scene === pmremScope.scene || scene === pmrem._backgroundBox);
-      const snapshot = this._shaderEncodedOutput ? pmremDraw ? this._passSnapshots.capturePMREM(scene, camera)
+      const snapshot = this._shaderEncodedOutput && !shadowOnly ? pmremDraw ? this._passSnapshots.capturePMREM(scene, camera)
         : pmremScene ? scene === pmremScope.scene ? pmremScope.snapshot.retain(camera)
           : this._passSnapshots.capturePMREMScene(scene, camera, this._device)
         : this._passSnapshots.capture(scene, camera) : null;
@@ -1538,7 +1540,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       // lease immediately so a later acquisition failure can release all of it.
       Object.assign(request, {snapshot, nodeFrame, materialFrame, pmremInput: pmremDraw ? pmremScope.input : null});
       try {
-        if (passCameraRequired && overrideMaterial?.isShaderMaterial) {
+        if (passCameraRequired && !shadowOnly && overrideMaterial?.isShaderMaterial) {
           request.overrideSnapshot = this._passSnapshots.captureMaterial(overrideMaterial);
           if (!request.overrideSnapshot) fail('UNSUPPORTED', 'Pinned pass shader overrides require ordinary callback-free material values');
         }
@@ -1574,7 +1576,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
             matricesUpdated = true;
           }
         }
-        if (webglSourceCamera && materialFrame?.cameraSafe()) {
+        if (!shadowOnly && webglSourceCamera && materialFrame?.cameraSafe()) {
           request.uniformSnapshots = this._programUniformSnapshots.capture(materialFrame.materials.keys(),
             material => destination._programSupport?.uniformsSourceFor(material));
         }
@@ -2105,7 +2107,11 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       } : undefined;
       try {
         const issue = () => {
-          if (destination === this) this._session.render({scene, camera, overrideMaterial, matricesUpdated, nodeFrame, backgroundState, materialFrame, sortState},
+          // WebGLOutput skips the entire outer color pass for a leading
+          // RenderPass. Its shadow commands use only the light's own targets.
+          if (materialFrame?.shadowOnly) destination._dispatcher.render({scene, camera, overrideMaterial,
+            matricesUpdated, backgroundState, materialFrame, sortState}, frame);
+          else if (destination === this) this._session.render({scene, camera, overrideMaterial, matricesUpdated, nodeFrame, backgroundState, materialFrame, sortState},
             this._hdr ? {...frame, outputEnabled: nodeFrame?.phases?.output !== false} : frame, {frameToken: canvasFrameToken});
           else {
             // Source Renderer initializes depth once per destination target,
@@ -2155,7 +2161,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
           textures.withDispatch(nodeFrame.textureUses, readStorage);
         } else readStorage();
         occlusion?.commit();
-        finishThreePassState(programFrame.passState, {render: !clearOnly});
+        finishThreePassState(programFrame.passState, {render: !clearOnly && !materialFrame?.shadowOnly});
       } catch (error) { occlusion?.cancel(); if (!isPrepareBoundary(error)) frame.timestamp?.cancel(); throw error; }
       finally {
         this._programFrame = previous; this._programFramebufferFrame = previousFramebufferFrame; this._webglSubmissionDepth = previousSubmissionDepth;
@@ -2164,6 +2170,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
           this._renderTarget = previousTarget.target; this._activeCubeFace = previousTarget.face; this._activeMipmapLevel = previousTarget.mip;
         }
       }
+      if (materialFrame?.shadowOnly) return;
       if (initializeOutputDepth) this._targetDepthInitialized.add(initializeOutputDepth);
       const d = destination._dispatcher.entry(scene)?.lastDiagnostics;
       if (d && !this._disposed) {
@@ -2890,22 +2897,30 @@ export function createWebGLRendererClass(THREE, classOptions = {}) {
       if (this._deferredError) { const error = this._deferredError; this._deferredError = null; throw error; }
       if (!(scene instanceof THREE.Object3D) || !(camera instanceof THREE.Camera)) fail('SOURCE', 'Expected a source scene and camera');
       this._captureWebGLOutputScene(scene, camera);
-      const capture = () => {
+      const capture = (shadowOnly = false) => {
         const previous = this._webglOutputCapture;
-        this._webglOutputCapture = true;
+        this._webglOutputCapture = shadowOnly ? 'shadows' : true;
         try { return renderThreePassScene(this, scene, camera); }
         finally { this._webglOutputCapture = previous; }
       };
       if (output.isCompositing()) return capture();
-      if (output.hasRenderPass() && this.shadowMap.enabled)
-        fail('UNSUPPORTED', 'HDR output with a first RenderPass and shadows requires the source outer shadow lifecycle');
-      output.begin(this, this.getRenderTarget());
-      if (output.hasRenderPass()) {
-        // The first effect renders its own scene. The outer call still updates
-        // public matrices and counts the logical API call, without a beauty draw.
-        this._updateNativeMatrices(scene, camera); this._beforeRender();
-        this.info.calls++; this.info.render.calls++; this.info.render.frameCalls++;
-      } else capture();
+      const target = this.getRenderTarget(), toneMapping = this.toneMapping;
+      output.begin(this, target);
+      try {
+        if (!output.hasRenderPass()) capture();
+        else if (this.shadowMap.enabled) capture(true);
+        else {
+          // The first effect renders its own scene. The outer call still
+          // updates public matrices and counts the logical API call.
+          this._updateNativeMatrices(scene, camera); this._beforeRender();
+          this.info.calls++; this.info.render.calls++; this.info.render.frameCalls++;
+        }
+      } catch (error) {
+        // A rejected source capture never reaches output.end().
+        this.toneMapping = toneMapping;
+        if (this.getRenderTarget() !== target) this.setRenderTarget(target);
+        throw error;
+      }
       output.end(this);
     }
     _release(dispose) {

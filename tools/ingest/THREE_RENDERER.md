@@ -1102,27 +1102,30 @@ geometry and material without disposing application-owned passes.
 This composition route currently requires ordinary callback-free scene and
 camera state. Scene/object/material render hooks, shader compilation hooks,
 custom sorting and unsupported capture shapes fail explicitly before output
-selection or effect callbacks begin. A first `RenderPass` combined with enabled
-renderer shadows still requires the source outer shadow lifecycle and is not
-admitted here. The source route remains necessary for those cases; the output
-owner does not move deferred hooks after effects or drop them. This restriction
-is separate from ordinary direct WebGL-authored rendering.
+selection or effect callbacks begin. With a leading `RenderPass`, the outer
+scene and camera update the renderer's shadow maps before the effects run.
+The effect's own scene and camera supply its color image. One-shot shadow
+updates retain their accepted caster pose and layer selection, including when
+the first effect is disabled. The same captured-shadow material and light
+restrictions apply as for camera-mutating postprocessing passes.
 
 `three_renderer_webgl_output.test.mjs` compares the helper's pass order, target
 swapping, resize notifications and final shader with pinned `WebGLOutput`, and
-records actual native draw descriptors and uniform bytes. Fifteen regressions
+records actual native draw descriptors and uniform bytes. Its regressions
 cover both scene precisions, MSAA, signed backgrounds, queued controls and
 resize, first-pass suppression, diagnostics, removal, disposal and callback
 admission. `tests/e2e/webgpu_renderer/webgl_hdr_effects.mjs` performs the
 separate browser comparison against actual source WebGL canvas pixels.
 
-Chromium 158.0.8127.0 / SwiftShader passed 22 source/candidate checkpoints and
-55,296 RGBA bytes across both scene precisions. Twenty frames matched exactly;
+Chromium 158.0.8127.0 / SwiftShader passed 26 source/candidate checkpoints and
+63,488 RGBA bytes across both scene precisions. Twenty-four frames matched exactly;
 the resized effect frame for each precision had nine channel bytes differ by
 one, within the unchanged maximum channel tolerance of two. The run reported
 zero browser/GPU errors and exercised bypass, Reinhard/ACES/linear tone mapping,
 linear/sRGB output, one/two effects, disabled/non-swapping effects, a first
-RenderPass rendering a different scene, resize and effect removal. The runner
+RenderPass rendering a different scene, resize and effect removal. Four frames
+move a shadow caster visible only to the outer camera and compare the composed
+receiver pixels with upstream. The runner
 uses a separate GPU process for canvas readback, as the native HDR runner does.
 This is software-adapter rendering evidence, not a physical-device performance
 result.

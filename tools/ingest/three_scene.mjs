@@ -231,6 +231,7 @@ export async function createGpuThreeScene(device,scene,{
   const batchHistoryBuffers=new Map();
   let batchHistoryBytes=0,batchHistoryValidation=Promise.resolve(),passBatchHistory=null;
   let programShadowMode=false,programShadowSticky=false,preparedShadowMode=false,programShadowOwner=null,programLightMode=false,nativeLightMode=false;
+  let preparedShadowOnly=false;
   let programTransmissionMode=false,transmissionOwner=null,programViewportSize=null,transmissionCamera=null,transmissionView=null;
   const ownedTextures=()=>textureOwner??=createGpuThreeTextures(device,{...textureOptions,three,webglVersioning:!!programSupport});
   const textureBindings=createThreeTextureBindings(device,{
@@ -1237,8 +1238,8 @@ export async function createGpuThreeScene(device,scene,{
   function scanTextures(){
     textureScan=new Set();
     try{
-      desired(graph());
-      if(programShadowMode&&passMaterialFrame?.shadowFrame){
+      if(!passMaterialFrame?.shadowOnly)desired(graph());
+      if((programShadowMode||passMaterialFrame?.shadowOnly)&&passMaterialFrame?.shadowFrame){
         const camera=passMaterialFrame.shadowFrame.camera;
         programShadows().scanTextures(castingLights(camera),shadowScene(),camera,shadowControls(),shadowRenderer());
       }
@@ -1299,9 +1300,13 @@ export async function createGpuThreeScene(device,scene,{
       textureOwner?.prepare([...owned].filter(texture=>!textures.has(texture)),{initialize:true});
       await Promise.race([textureBindings.prepare(),stopped]);live();
       preparedShadowMode=programShadowMode;
-      if(programShadowMode){
+      if(programShadowMode||passMaterialFrame?.shadowOnly){
         const camera=passMaterialFrame?.shadowFrame?.camera??programCamera??new three.Camera();
         await Promise.race([programShadows().prepare(castingLights(camera),shadowScene(),camera,shadowControls(),shadowRenderer()),stopped]).catch(shadowBoundary);live();
+      }
+      if(passMaterialFrame?.shadowOnly){
+        textureOwner?.update(owned);retainedTextures=owned;textureOwner?.retain(owned);
+        preparedShadowOnly=true;prepareVersion++;return bridge;
       }
       // PMREM sources are owned textures now; generate their cube-UV targets
       // before the descriptions that bind them.
@@ -1539,7 +1544,7 @@ export async function createGpuThreeScene(device,scene,{
       environmentOwner=nextEnvironment;pendingEnvironment=null;
       if(backgroundOwner!==nextBackground)backgroundOwner?.dispose();
       backgroundOwner=nextBackground;pendingBackground=null;
-      publish(next);retainedTextures=owned;textureOwner?.retain(owned);prepareVersion++;return bridge;
+      publish(next);retainedTextures=owned;textureOwner?.retain(owned);preparedShadowOnly=false;prepareVersion++;return bridge;
     }catch(error){
       if(nextBackground!==backgroundOwner)nextBackground?.dispose();pendingBackground=null;
       if(nextEnvironment!==environmentOwner)nextEnvironment?.dispose();pendingEnvironment=null;
@@ -1632,6 +1637,16 @@ export async function createGpuThreeScene(device,scene,{
       passNodeFrame=options.nodeFrame??null;
       passBackgroundState=options.backgroundState;
       passMaterialFrame=options.materialFrame??null;
+      if(passMaterialFrame?.shadowOnly){
+        frameTextures=new Set();frameSkeletons=new Set();programCamera=camera;programSupport.beginFrame?.();
+        let submit;
+        try{submit=programShadows().render(castingLights(camera),shadowScene(),camera,shadowControls(),shadowRenderer(),{passState});}
+        catch(error){shadowBoundary(error);}
+        textureOwner?.update(frameTextures);
+        if(submit){submit();live();}
+        return bridge;
+      }
+      if(preparedShadowOnly)fail('PREPARE','Call prepare() before rendering color after a shadow-only pass');
       const sorting=options.sortState?.sortObjects??passNodeFrame?.sortObjects??sortObjects;
       // Framebuffer size for program gl_FragCoord; not a core renderer frame key.
       programTargetSize=frame.targetSize??null;
