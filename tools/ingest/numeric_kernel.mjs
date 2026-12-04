@@ -75,8 +75,9 @@ function member(node, object, property, computed) {
 }
 
 /**
- * Compile a single source function into a standalone Wasm module. Only admitted
- * native Math operations may introduce fixed-signature, guarded host imports.
+ * Compile a single source function into a standalone Wasm module. Admitted
+ * native Math operations use fixed-signature, guarded host imports. Number
+ * remainder/exponentiation use private operator imports without a Math binding.
  * parameterTypes is positional: 'f32[]', 'f64[]' or scalar 'f64'. A matching
  * manifest is embedded in the module, so runtime ABI metadata cannot drift from
  * a separately loaded JSON sidecar. The returned bytes are deterministic.
@@ -425,7 +426,8 @@ export function compileNumericKernel(source, {
       null, generalDepth, arg => arrayReferences.argument(arg), resultUsed, booleanExpression);
   }
   function binary(operator, left, right) {
-    return emitBitwiseBinary(operator, left, right, () => temporaryBase + temporaryCount++)
+    return intrinsics.operator(operator, left, right)
+      ?? emitBitwiseBinary(operator, left, right, () => temporaryBase + temporaryCount++)
       ?? [...left, ...right, OPS[operator]];
   }
   function reduction(node, depth) {
@@ -541,7 +543,8 @@ export function compileNumericKernel(source, {
       return node.operator === '-' ? [...operand, 0x9a] : operand;
     }
     if (node.type === 'BinaryExpression' &&
-        (Object.hasOwn(OPS, node.operator) || Object.hasOwn(BITWISE_OPS, node.operator))) {
+        (Object.hasOwn(OPS, node.operator) || Object.hasOwn(BITWISE_OPS, node.operator) ||
+          ['%', '**'].includes(node.operator))) {
       return binary(node.operator, expression(node.left, depth + 1), expression(node.right, depth + 1));
     }
     if (node.type === 'LogicalExpression' && ['&&', '||'].includes(node.operator)) {
@@ -922,7 +925,7 @@ export function compileNumericKernel(source, {
           continue;
         }
         if (assignment?.type !== 'AssignmentExpression' ||
-            !['=', '+=', '-=', '*=', '/=', '&=', '|=', '^=', '<<=', '>>=', '>>>='].includes(assignment.operator)) {
+            !['=', '+=', '-=', '*=', '/=', '%=', '**=', '&=', '|=', '^=', '<<=', '>>=', '>>>='].includes(assignment.operator)) {
           fail('Loop statements must initialize scalars, branch, or assign scalars/array[index]', statement);
         }
         if (assignment.left.type === 'Identifier') {
@@ -996,6 +999,11 @@ export function compileNumericKernel(source, {
 
   const mathIntrinsics = intrinsics.requirements();
   const mathImports = intrinsics.imports();
+  const operatorImports = intrinsics.operatorImports();
+  const nativeImports = [
+    ...mathImports.map(name => ({module:'f3d.math', name, arity:intrinsics.importArity(name)})),
+    ...operatorImports.map(name => ({module:'f3d.numeric', name, arity:2})),
+  ];
   const integerAbi = checkedIndexing && [...params.values()].some(param =>
     Object.hasOwn(INTEGER_ARRAY_LAYOUTS, param.type) &&
     (writes.has(param.name) || !['u16[]', 'u32[]'].includes(param.type)));
@@ -1035,6 +1043,7 @@ export function compileNumericKernel(source, {
     numericSemantics: control?.methods.size ? 'f64-operator-order+guarded-array-methods-v1' : mathIntrinsics.length ? 'f64-operator-order+guarded-math-v1' : 'f64-operator-order',
     ...(mathIntrinsics.length ? { mathIntrinsics } : {}),
     ...(mathImports.length ? { mathImports } : {}),
+    ...(operatorImports.length ? { operatorImports, operatorSemantics:'ecmascript-number-operators-v1' } : {}),
     ...(control?.methods.size ? { typedArrayMethods: [...control.methods].sort() } : {}),
     ...(integerAbi ? { integerSemantics: 'ecmascript-integer-elements-v1' } : {}),
     automaticRouteAdmission: false,
@@ -1051,14 +1060,14 @@ export function compileNumericKernel(source, {
   const wasm = new Uint8Array([
     0, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
     ...section(1, vector([[0x60, ...vector(types.map(type => [type])), ...(resultNode ? [1, F64] : [0])],
-      ...helperCode.types, ...mathImports.map(name => [0x60, ...u32(intrinsics.importArity(name)),
-        ...Array(intrinsics.importArity(name)).fill(F64), 1, F64])])),
-    ...(mathImports.length ? section(2, vector(mathImports.map((name, index) =>
-      [...text('f3d.math'), ...text(name), 0, ...u32(1 + helperCode.types.length + index)]))) : []),
+      ...helperCode.types, ...nativeImports.map(({arity}) => [0x60, ...u32(arity),
+        ...Array(arity).fill(F64), 1, F64])])),
+    ...(nativeImports.length ? section(2, vector(nativeImports.map(({module, name}, index) =>
+      [...text(module), ...text(name), 0, ...u32(1 + helperCode.types.length + index)]))) : []),
     ...section(3, vector([[0], ...helperCode.functions])),
     ...section(5, vector([[1, ...u32(1), ...u32(maxMemoryPages)]])),
     ...(sharedLoopBudget ? section(6, vector([[F64, 1, ...number(0), 0x0b]])) : []),
-    ...section(7, vector([[...text('run'), 0, ...u32(mathImports.length)], [...text('memory'), 2, 0]])),
+    ...section(7, vector([[...text('run'), 0, ...u32(nativeImports.length)], [...text('memory'), 2, 0]])),
     ...section(10, vector([[...u32(body.length), ...body], ...helperCode.bodies])),
     ...section(0, [...text(NUMERIC_KERNEL_SECTION), ...new TextEncoder().encode(JSON.stringify(manifest))]),
   ]);

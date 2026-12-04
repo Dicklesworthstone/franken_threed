@@ -97,6 +97,31 @@ fallback. Boolean-only logical expressions keep their distinct Boolean result
 proof; mixed Boolean/Number results, nullish coalescing and logical assignment
 remain outside this numeric lowering. This adds no host imports or ABI changes.
 
+## Number remainder and exponentiation
+
+Closed kernels, helpers and captured loops admit `%`, `**`, `%=` and `**=`.
+These preserve Number semantics, source operand order, computed destination
+evaluation and each typed-array store conversion. Remainder keeps the dividend's
+zero sign, and zero divisors, infinities, NaNs, negative bases and nonintegral
+exponents follow the host's original language operators.
+
+Wasm has no native floating-point remainder or exponentiation instruction.
+The compiled loop therefore imports only the required private `f3d.numeric`
+`remainder` and `power` functions, each with two f64 inputs and one f64 result.
+These functions use JavaScript's operators on already guarded Numbers; they
+cannot invoke application coercions or consult the source's `Math` binding.
+They are retained host arithmetic inside a Wasm loop, with no measured speedup
+claim. In particular, remainder is never approximated by
+`x - Math.trunc(x / y) * y`, which loses correctness at extreme magnitudes.
+
+The embedded manifest declares sorted `operatorImports` and
+`operatorSemantics: "ecmascript-number-operators-v1"`; the runtime checks these
+against the executable import namespace/names before instantiation. Older hosts
+reject the newly declared imports. Artifacts without these operators retain
+their existing ABI and emitted bytes. Reports expose the same import names.
+Input guard misses and late bounds failures retain the ordinary transactional
+fallback. Unsupported Number coercions still execute the original JavaScript.
+
 ## Boolean local control state
 
 Initialized `let` and `const` Boolean locals now stay inside a closed numeric

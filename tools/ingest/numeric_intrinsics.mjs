@@ -42,8 +42,17 @@ function number(value) {
 }
 
 export function createMathIntrinsicCompiler(enabled, fail) {
-  const used = new Set(), imported = new Map();
+  const used = new Set(), imported = new Map(), operators = new Set();
   return {
+    operator(operator, left, right) {
+      const name = operator === '%' ? 'remainder' : operator === '**' ? 'power' : null;
+      if (!name) return null;
+      // Wasm has neither f64 remainder nor exponentiation. Keep the host's
+      // Number operators, without reading the source's mutable Math binding.
+      // Both operands have already passed numeric closure and run left to right.
+      operators.add(name);
+      return [...left, ...right, 0x10, {operatorImport: name}];
+    },
     constant(node, shadowed) {
       if (node.type !== 'MemberExpression' || node.object.type !== 'Identifier' ||
           node.object.name !== 'Math' || shadowed) return null;
@@ -117,6 +126,7 @@ export function createMathIntrinsicCompiler(enabled, fail) {
     },
     requirements() { return Object.freeze([...used].sort()); },
     imports() { return Object.freeze([...imported.keys()].sort()); },
+    operatorImports() { return Object.freeze([...operators].sort()); },
     importArity(name) { return imported.get(name); },
     // Imports occupy the first Wasm function indices, but a later reachable
     // helper may discover one. Link symbolic calls only after closure is known;
@@ -124,11 +134,14 @@ export function createMathIntrinsicCompiler(enabled, fail) {
     localCall(index) { return [0x10, {definedFunction: index}]; },
     link(bytes) {
       const names = [...imported.keys()].sort();
+      const operatorNames = [...operators].sort();
       return bytes.flatMap(value => {
         if (typeof value === 'number') return [value];
-        const index = value.mathImport === undefined ? names.length + value.definedFunction
-          : names.indexOf(value.mathImport);
-        if (!Number.isInteger(index) || index < 0)
+        const index = value.mathImport !== undefined ? names.indexOf(value.mathImport)
+          : value.operatorImport !== undefined ? names.length + operatorNames.indexOf(value.operatorImport)
+          : names.length + operatorNames.length + value.definedFunction;
+        if (!Number.isInteger(index) || index < 0 ||
+            value.operatorImport !== undefined && !operators.has(value.operatorImport))
           fail('Unresolved numeric function call', null, 'INVALID_KERNEL_ABI');
         return u32(index);
       });

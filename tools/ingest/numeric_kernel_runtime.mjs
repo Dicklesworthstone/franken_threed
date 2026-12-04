@@ -41,8 +41,14 @@ const MATH_SEMANTICS = 'f64-operator-order+guarded-math-v1';
 const ARRAY_METHOD_SEMANTICS = 'f64-operator-order+guarded-array-methods-v1';
 const ARRAY_METHOD_NAMES = Object.freeze(['Symbol.iterator', 'keys', 'values', 'entries', 'copyWithin', 'fill', 'set', 'subarray',
   'reduce', 'reduceRight', 'forEach', 'some', 'every', 'find', 'findIndex', 'findLast', 'findLastIndex']);
-// Transcendentals use the host's exact Number implementation. These are the
-// only host imports admitted by the numeric ABI; generated operands are f64.
+// Transcendentals use the host's exact Number implementation; generated operands
+// are f64. The two language operators below likewise take only Number operands.
+// They read no application/global binding and cannot invoke coercion callbacks.
+const NUMBER_OPERATORS = Object.freeze({__proto__:null,
+  power: (left, right) => left ** right,
+  remainder: (left, right) => left % right,
+});
+const OPERATOR_SEMANTICS = 'ecmascript-number-operators-v1';
 const NATIVE_MATH_NAMES = Object.freeze(['acos', 'acosh', 'asin', 'asinh', 'atan', 'atan2', 'atanh',
   'cbrt', 'cos', 'cosh', 'exp', 'expm1', 'f16round', 'hypot', 'log', 'log1p', 'log2', 'log10', 'pow', 'sin', 'sinh', 'tan', 'tanh']);
 // Kept local because this host is also emitted without compiler dependencies.
@@ -261,6 +267,17 @@ function readManifest(module, wasm) {
     Object.freeze(manifest.mathImports);
   } else if (manifest?.mathImports !== undefined) {
     refuse('KERNEL_ABI_MISMATCH', 'Native Math imports require guarded methods');
+  }
+  if (manifest?.operatorImports !== undefined) {
+    if (manifest.operatorSemantics !== OPERATOR_SEMANTICS ||
+        !Array.isArray(manifest.operatorImports) || !manifest.operatorImports.length ||
+        manifest.operatorImports.length > 2 || manifest.operatorImports.some((name, index) =>
+          typeof name !== 'string' || !hasOwn(NUMBER_OPERATORS, name) ||
+          index > 0 && name <= manifest.operatorImports[index - 1]))
+      refuse('KERNEL_ABI_MISMATCH', 'Number operator imports must be sorted, unique, known signatures');
+    Object.freeze(manifest.operatorImports);
+  } else if (manifest?.operatorSemantics !== undefined) {
+    refuse('KERNEL_ABI_MISMATCH', 'Number operator semantics require declared imports');
   }
   if ([7, 8, 9].includes(manifest?.version)) return indexedManifest(manifest);
   const pipeline = manifest?.version === 6 && manifest.kind === 'closed-numeric-pipeline';
@@ -505,7 +522,9 @@ function planNumericStorage(records, refuse) {
  * Instantiate a trusted compiler-produced artifact once and reuse it across
  * updates. A custom section is ABI metadata, NOT authentication of arbitrary
  * Wasm supplied by another party. The only permitted host imports are captured
- * native Math methods declared by the compiler, with Number-only operands.
+ * native Math methods and the private Number remainder/exponent operators
+ * declared by the compiler. Every operand is already a Number; no application
+ * callback, property access or coercion can run while staging memory is live.
  *
  * fallback must be the original function for conservative execution. It is
  * called with the same arguments and receiver; return values and exceptions
@@ -572,12 +591,18 @@ export function instantiateNumericKernel(bytes, {
   const exports = wasm.Module.exports(module);
   const imports = wasm.Module.imports(module);
   const mathImports = manifest.mathImports ?? [];
-  if (imports.length !== mathImports.length || imports.some((item, index) =>
-      item.module !== 'f3d.math' || item.kind !== 'function' || item.name !== mathImports[index]) ||
+  const operatorImports = manifest.operatorImports ?? [];
+  const declaredImports = [
+    ...mathImports.map(name => ({module:'f3d.math', name})),
+    ...operatorImports.map(name => ({module:'f3d.numeric', name})),
+  ];
+  if (imports.length !== declaredImports.length || imports.some((item, index) =>
+      item.module !== declaredImports[index].module || item.kind !== 'function' ||
+      item.name !== declaredImports[index].name) ||
       exports.length !== 2 ||
       !exports.some(item => item.name === 'run' && item.kind === 'function') ||
       !exports.some(item => item.name === 'memory' && item.kind === 'memory')) {
-    refuse('KERNEL_ABI_MISMATCH', 'Kernel must export only run and memory and import only its declared native Math methods');
+    refuse('KERNEL_ABI_MISMATCH', 'Kernel must export only run and memory and import only its declared Number operators and native Math methods');
   }
   const nativeMath = { __proto__: null };
   for (const name of mathImports) {
@@ -585,11 +610,13 @@ export function instantiateNumericKernel(bytes, {
     if (!method) refuse('KERNEL_MATH_BINDING', `The native Math.${sourceName} implementation is unavailable`);
     nativeMath[name] = method;
   }
+  const nativeOperators = {__proto__:null};
+  for (const name of operatorImports) nativeOperators[name] = NUMBER_OPERATORS[name];
   const requestedLimit = maxMemoryBytes ?? MAX_BYTES;
   const declaredLimit = manifest.maxMemoryPages * PAGE_BYTES;
   const limit = requestedLimit < declaredLimit ? requestedLimit : declaredLimit;
-  const instance = mathImports.length
-    ? new wasm.Instance(module, { 'f3d.math': nativeMath }) : new wasm.Instance(module);
+  const instance = declaredImports.length
+    ? new wasm.Instance(module, { 'f3d.math': nativeMath, 'f3d.numeric': nativeOperators }) : new wasm.Instance(module);
   let { memory, run: execute } = instance.exports;
   if (memory.buffer.byteLength > limit) refuse('KERNEL_MEMORY_LIMIT', 'Initial Wasm memory exceeds the configured limit');
   let disposed = false;

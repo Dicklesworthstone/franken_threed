@@ -652,6 +652,8 @@ export function specializeNumericModule(
       item.mathIntrinsics = [...artifact.manifest.mathIntrinsics];
     if (artifact.manifest.mathImports)
       item.mathImports = [...artifact.manifest.mathImports];
+    if (artifact.manifest.operatorImports)
+      item.operatorImports = [...artifact.manifest.operatorImports];
     if (artifact.manifest.version === 8) {
       item.controlSemantics = artifact.manifest.controlSemantics;
       item.maxIterations = artifact.manifest.maxIterations;

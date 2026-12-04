@@ -237,7 +237,10 @@ export function createScalarHelperCompiler(helperSources, fail, intrinsics = nul
           : array.type === 'f32[]' ? [0xb6, 0x38, 2, 0] : [0x39, 3, 0])];
     }
     function binary(operator, left, right) {
-      return emitBitwiseBinary(operator, left, right, () => owner.wasmTypes.length + localCount++)
+      if (['%', '**'].includes(operator) && !intrinsics)
+        fail('Number remainder and exponentiation require the numeric host contract', fn);
+      return intrinsics?.operator(operator, left, right)
+        ?? emitBitwiseBinary(operator, left, right, () => owner.wasmTypes.length + localCount++)
         ?? [...left, ...right, OPS[operator]];
     }
     function reduction(node, depth) {
@@ -315,7 +318,8 @@ export function createScalarHelperCompiler(helperSources, fail, intrinsics = nul
         return [...operand, ...(node.operator === '-' ? [0x9a] : [])];
       }
       if (node.type === 'BinaryExpression' &&
-          (Object.hasOwn(OPS, node.operator) || Object.hasOwn(BITWISE_OPS, node.operator))) {
+          (Object.hasOwn(OPS, node.operator) || Object.hasOwn(BITWISE_OPS, node.operator) ||
+            intrinsics && ['%', '**'].includes(node.operator))) {
         return binary(node.operator, expression(node.left, depth + 1), expression(node.right, depth + 1));
       }
       if (node.type === 'LogicalExpression' && ['&&', '||'].includes(node.operator)) {
@@ -562,7 +566,7 @@ export function createScalarHelperCompiler(helperSources, fail, intrinsics = nul
               const local = lookup(update.argument, true);
               bytes.push(...get(local), ...number(1), OPS[update.operator[0]], ...set(local));
             } else if (update?.type === 'AssignmentExpression' &&
-                ['=', '+=', '-=', '*=', '/=', '&=', '|=', '^=', '<<=', '>>=', '>>>='].includes(update.operator)) {
+                ['=', '+=', '-=', '*=', '/=', '%=', '**=', '&=', '|=', '^=', '<<=', '>>=', '>>>='].includes(update.operator)) {
               if (update.left.type === 'MemberExpression') {
                 const access = target(update.left), value = expression(update.right);
                 bytes.push(...store(access, update.operator === '=' ? value

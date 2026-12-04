@@ -487,6 +487,7 @@ export function planNumericLoopIslands(source, {
       ...(artifact.manifest.typedArrayMethods ? {typedArrayMethods:[...artifact.manifest.typedArrayMethods]} : {}),
       ...(artifact.manifest.mathIntrinsics ? {mathIntrinsics:[...artifact.manifest.mathIntrinsics]} : {}),
       ...(artifact.manifest.mathImports ? {mathImports:[...artifact.manifest.mathImports]} : {}),
+      ...(artifact.manifest.operatorImports ? {operatorImports:[...artifact.manifest.operatorImports]} : {}),
       ...(artifact.helpers.length ? {
         helperBindingSemantics:initializedAfter ? 'immutable-module-bindings-after-initialization' : 'immutable-module-declarations',
         helpers:artifact.helpers.map(helper => ({...helper, sourceSpan:span(helperDeclarations.get(helper.name))})),

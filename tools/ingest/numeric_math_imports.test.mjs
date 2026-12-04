@@ -56,6 +56,31 @@ function editManifest(bytes, edit) {
   });
 }
 
+const operatorArtifact = compile('function update(a){for(let i=0;i<a.length;i++)a[i]=(a[i]**2)%3;}');
+for (const [name, edit] of [
+  ['missing', m => { delete m.operatorImports; }],
+  ['empty', m => { m.operatorImports = []; }],
+  ['unsorted', m => { m.operatorImports.reverse(); }],
+  ['duplicate', m => { m.operatorImports = ['power','power']; }],
+  ['unknown', m => { m.operatorImports = ['power','random']; }],
+  ['missing semantics', m => { delete m.operatorSemantics; }],
+  ['wrong semantics', m => { m.operatorSemantics = 'integer-remainder'; }],
+]) test(`rejects ${name} Number operator declarations before instantiation`, () => {
+  const wasm = editManifest(operatorArtifact.wasm, edit);
+  assert.ok(WebAssembly.validate(wasm));
+  assert.throws(() => host({wasm}), {code:'KERNEL_ABI_MISMATCH'});
+});
+test('Number operator declarations must match actual native imports', () => {
+  const wasm = editSection(operatorArtifact.wasm, 2, bytes => new TextEncoder().encode(
+    new TextDecoder().decode(bytes).replaceAll('f3d.numeric','f3d.invalid')));
+  assert.ok(WebAssembly.validate(wasm));
+  assert.throws(() => host({wasm}), {code:'KERNEL_ABI_MISMATCH'});
+  const absent = editManifest(artifact.wasm, manifest => {
+    manifest.operatorImports=['power'];manifest.operatorSemantics='ecmascript-number-operators-v1';
+  });
+  assert.throws(() => host({wasm:absent}), {code:'KERNEL_ABI_MISMATCH'});
+});
+
 test('native Math import requirements are frozen and match actual imports', () => {
   const kernel = host(artifact);
   assert.deepEqual(kernel.manifest.mathImports, ['cos', 'sin']);
