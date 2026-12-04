@@ -174,7 +174,7 @@ function indexedManifest(manifest) {
       (integerAbi ? manifest.integerSemantics !== 'ecmascript-integer-elements-v1'
         : manifest.integerSemantics !== undefined) ||
       manifest.automaticRouteAdmission !== false || manifest.iterationSemantics !== 'ordered' ||
-      !(generalControl ? ['f64', 'void', 'boolean'] : ['f64', 'void']).includes(manifest.resultType) ||
+      !(generalControl ? ['f64', 'void', 'boolean', 'array'] : ['f64', 'void']).includes(manifest.resultType) ||
       !Number.isInteger(manifest.maxMemoryPages) || manifest.maxMemoryPages < 1 ||
       manifest.maxMemoryPages > 16384 ||
       !Array.isArray(manifest.parameters) || (!generalControl && !manifest.parameters.length) || manifest.parameters.length > 64 ||
@@ -196,6 +196,11 @@ function indexedManifest(manifest) {
     writes ||= param.write;
     Object.freeze(param);
   });
+  if (manifest.resultType === 'array' ?
+      !Number.isInteger(manifest.resultParameter) || !arrays.includes(manifest.resultParameter)
+      : manifest.resultParameter !== undefined) {
+    refuse('KERNEL_ABI_MISMATCH', 'Invalid borrowed-array result parameter');
+  }
   const lengths = manifest.lengthParameters;
   if ((!generalControl && !arrays.length) || !Array.isArray(lengths) || lengths.length !== arrays.length ||
       arrays.some((index, i) => lengths[i] !== index) ||
@@ -891,6 +896,9 @@ export function instantiateNumericKernel(bytes, {
       if (manifest.resultType === 'boolean' && result !== 0 && result !== 1) {
         refuse('KERNEL_ABI_MISMATCH', 'Boolean return was not produced before publication');
       }
+      if (manifest.resultType === 'array' && result !== manifest.resultParameter) {
+        refuse('KERNEL_ABI_MISMATCH', 'Borrowed-array return was not produced before publication');
+      }
     } catch (cause) {
       const error = cause instanceof NumericKernelGuardError ? cause :
         new NumericKernelGuardError('KERNEL_EXECUTION_FAILED', 'Wasm preparation/execution failed before publication', { cause });
@@ -907,6 +915,7 @@ export function instantiateNumericKernel(bytes, {
     stats.copiedBytes += prepared.copiedBytes;
     if (manifest.version >= 5 && manifest.resultType === 'f64') return result;
     if (manifest.resultType === 'boolean') return result === 1;
+    if (manifest.resultType === 'array') return args[manifest.resultParameter];
   }
 
   return Object.freeze({

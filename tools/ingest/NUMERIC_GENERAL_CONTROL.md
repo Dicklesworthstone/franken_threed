@@ -81,6 +81,29 @@ alias default. Mixed-type writable overlaps retain JavaScript. Shared,
 resizable, detached, proxy, and unsupported typed-array inputs remain subject
 to the existing guards; no new coercions or user getters are introduced.
 
+## Returning an original typed-array argument
+
+General-control kernels can return one unchanged typed-array parameter. This
+admits fluent buffer writers such as `function update(out, input) { ...; return
+out; }`, including early returns and calls to closed void helpers. Every valued
+return must name the same original parameter. After all private writes have
+been validated and published, the runtime returns that exact JavaScript object.
+Two distinct views over identical bytes retain their distinct identities.
+
+The manifest declares `resultType: "array"` and its fixed `resultParameter`.
+The executable returns that parameter's index; the runtime validates both the
+metadata and returned tag before publishing any writes. Older runtimes reject
+the result type instead of exposing an internal Number. Existing artifacts
+retain their bytecode and ABI. Guard misses, late traps and unavailable Wasm
+retain the original function and its return value through the existing fallback.
+
+Rebound parameters, shadowed bindings, local aliases, newly created views,
+different array choices across branches, and mixed scalar/array returns remain
+in JavaScript. This first result form does not add an allocation or arbitrary
+reference-return ABI. The checks exercise all nine supported numeric array
+layouts, overlapping views, transactional failure, and relocated production
+builds with and without Wasm; they establish behavior, not a measured speedup.
+
 ## Number-valued short-circuit expressions
 
 Numeric expressions can use `left || right` and `left && right` in kernels,

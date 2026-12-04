@@ -289,7 +289,7 @@ export function compileNumericKernel(source, {
     },
   } : null;
   const helperCompiler = createScalarHelperCompiler(helperSources, fail, intrinsics, control, checkedIndexing);
-  let resultType = !resultNode ? 'void' : null;
+  let resultType = !resultNode ? 'void' : null, resultParameter = null;
   let temporaries = new Map();
   let temporaryCount = 0;
   let statementCount = 0;
@@ -498,9 +498,21 @@ export function compileNumericKernel(source, {
     });
   }
   function resultExpression(node) {
+    // A borrowed result names the original argument, not its packed pointer:
+    // distinct JS views may have identical buffer, offset and length. Keep
+    // mutable parameters, local aliases and newly created views on the source
+    // path until their reference identities have an explicit result ABI.
+    const parameter = generalControl && node.type === 'Identifier' &&
+      !temporaries.has(node.name) && !reboundParameters.has(node.name) ? params.get(node.name) : null;
+    if (arrayTypes.includes(parameter?.type)) {
+      if (resultType === null) { resultType = 'array'; resultParameter = parameter.index; }
+      if (resultType !== 'array' || resultParameter !== parameter.index)
+        fail('Borrowed array returns must name one unchanged parameter', node);
+      return number(parameter.index);
+    }
     const type = booleanExpression(node) ? 'boolean' : 'f64';
     if (resultType === null) resultType = type;
-    if (resultType !== type) fail('Boolean kernel returns cannot mix with Number returns', node);
+    if (resultType !== type) fail('Kernel returns cannot mix Number, Boolean or borrowed-array results', node);
     return type === 'boolean' ? [...condition(node), 0xb8] : expression(node);
   }
   function mutationExpression(node, depth) {
@@ -1052,6 +1064,7 @@ export function compileNumericKernel(source, {
     kind: generalControl ? 'closed-numeric-control' : checkedIndexing ? 'closed-indexed-numeric' : pipeline ? 'closed-numeric-pipeline' : extentAbi || loopStride > 1 || parameterTypes.includes('f32[]') ? 'closed-numeric-loop' : 'closed-f64-loop',
     ...(!checkedIndexing && !pipeline && (extentAbi || loopStride > 1) ? { loopStride } : {}),
     ...(orderedAbi ? { resultType, iterationSemantics: 'ordered' } : {}),
+    ...(resultType === 'array' ? { resultParameter } : {}),
     functionName: fn.id.name,
     sourceName: String(sourceName),
     sourceSpan: { start: fn.start, end: fn.end },
