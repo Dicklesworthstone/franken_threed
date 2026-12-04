@@ -17,7 +17,7 @@ const {chromium} = createRequire(process.env.PLAYWRIGHT_MODULE_DIR ?? '/opt/node
 const pin = '148ef33ecb6d2502ff796d4554abd1549c95d519';
 const digest = value => createHash('sha256').update(value).digest('hex');
 for (const file of ['build/three.core.js', 'build/three.module.js',
-  'examples/jsm/postprocessing/RenderPass.js', 'examples/jsm/postprocessing/ShaderPass.js']) {
+  ...['RenderPass', 'ShaderPass', 'SSAARenderPass', 'TAARenderPass', 'UnrealBloomPass'].map(name => `examples/jsm/postprocessing/${name}.js`)]) {
   const expected = execFileSync('git', ['show', `${pin}:${file}`],
     {cwd: path.join(repo, 'upstream/three.js'), maxBuffer: 16 * 1024 * 1024});
   assert.equal(digest(await readFile(path.join(repo, 'upstream/three.js', file))), digest(expected), `Oracle changed: ${file}`);
@@ -56,6 +56,8 @@ async function capture(mode) {
       const T = await import('three');
       const {ShaderPass} = await import('/upstream/three.js/examples/jsm/postprocessing/ShaderPass.js');
       const {RenderPass} = await import('/upstream/three.js/examples/jsm/postprocessing/RenderPass.js');
+      const {TAARenderPass} = await import('/upstream/three.js/examples/jsm/postprocessing/TAARenderPass.js');
+      const {UnrealBloomPass} = await import('/upstream/three.js/examples/jsm/postprocessing/UnrealBloomPass.js');
       const Renderer = mode === 'source' ? T.WebGLRenderer
         : (await import('/tools/ingest/three_renderer.mjs')).createWebGLRendererClass(T);
       const frames = [], errors = [], observations = [];
@@ -94,6 +96,10 @@ async function capture(mode) {
         light.shadow.camera.updateProjectionMatrix();
         shadows.add(receiver, caster, light, light.target, new T.AmbientLight(0xffffff, .1));
         const shadowPass = new RenderPass(shadows, innerCamera);
+        const physical = new T.MeshPhysicalMaterial({color: 0xd0c080, metalness: .15, roughness: .65});
+        physical.shadowSide = T.DoubleSide;
+        const taa = new TAARenderPass(shadows, innerCamera); taa.sampleLevel = 1;
+        const bloom = new UnrealBloomPass(new T.Vector2(32, 16), .75, .2, .1);
         let device, originalSubmit, current = null, readback = null, format;
         try {
           if (mode === 'candidate') {
@@ -124,6 +130,10 @@ async function capture(mode) {
             {name: 'render-pass', tone: T.ReinhardToneMapping, space: T.SRGBColorSpace, effects: [renderPass, second]},
             {name: 'outer-shadow-left', tone: T.ReinhardToneMapping, space: T.SRGBColorSpace, effects: [shadowPass, second], casterX: -.45},
             {name: 'outer-shadow-right', tone: T.ReinhardToneMapping, space: T.SRGBColorSpace, effects: [shadowPass, second], casterX: .45},
+            {name: 'physical-taa', tone: T.ReinhardToneMapping, space: T.SRGBColorSpace, effects: [taa], casterX: .45, physical: true},
+            {name: 'physical-taa-bloom', tone: T.ReinhardToneMapping, space: T.SRGBColorSpace, effects: [taa, bloom], casterX: .45, physical: true},
+            {name: 'physical-history-start', tone: T.ReinhardToneMapping, space: T.SRGBColorSpace, effects: [taa, bloom], casterX: -.45, physical: true, history: 2},
+            {name: 'physical-history-advance', tone: T.ReinhardToneMapping, space: T.SRGBColorSpace, effects: [taa, bloom], casterX: .45, physical: true, history: 4},
             {name: 'resized-effects', tone: T.ACESFilmicToneMapping, space: T.SRGBColorSpace, effects: [first, second], resize: true},
             {name: 'effects-removed', tone: T.ReinhardToneMapping, space: T.LinearSRGBColorSpace},
           ];
@@ -134,9 +144,12 @@ async function capture(mode) {
             first.uniforms.gain.value = .5; second.uniforms.gain.value = .75;
             renderer.toneMapping = profile.tone; renderer.outputColorSpace = profile.space;
             const shadowFrame = profile.casterX !== undefined;
+            taa.accumulate = !!profile.history;
             renderer.shadowMap.enabled = shadowFrame;
             if (shadowFrame) {
               caster.position.x = profile.casterX; renderer.shadowMap.type = T.BasicShadowMap;
+              caster.material = profile.physical ? physical : casterMaterial;
+              receiver.material = profile.physical ? physical : receiverMaterial;
               renderer.shadowMap.autoUpdate = light.shadow.autoUpdate = false;
               renderer.shadowMap.needsUpdate = light.shadow.needsUpdate = true;
             }
@@ -148,6 +161,8 @@ async function capture(mode) {
             renderer.render(shadowFrame ? shadows : scene, shadowFrame ? outerCamera : camera);
             if (shadowFrame && (light.shadow.needsUpdate || renderer.shadowMap.needsUpdate))
               throw Error(`${profile.name}: outer shadow update was not consumed`);
+            if (profile.history && taa.accumulateIndex !== profile.history)
+              throw Error(`${profile.name}: the TAA history did not advance`);
             const pixels = new Uint8Array(width * height * 4);
             if (device) {
               await renderer.waitForGPU();
@@ -176,7 +191,7 @@ async function capture(mode) {
           current = readback = null;
           if (device) device.queue.submit = originalSubmit;
           first.dispose(); second.dispose(); renderPass.dispose(); shadowPass.dispose();
-          receiverMaterial.dispose(); casterMaterial.dispose(); light.shadow.dispose();
+          taa.dispose(); bloom.dispose(); physical.dispose(); receiverMaterial.dispose(); casterMaterial.dispose(); light.shadow.dispose();
           geometry.dispose(); material.dispose(); otherMaterial.dispose(); renderer.dispose(); canvas.remove();
         }
       }
@@ -220,6 +235,8 @@ try {
     assert.notDeepEqual(frame('one-effect'), frame('no-tone-bypass'));
     assert.notDeepEqual(frame('two-effects'), frame('disabled-effect'));
     assert.notDeepEqual(frame('render-pass'), frame('two-effects'));
+    assert.notDeepEqual(frame('physical-taa'), frame('physical-taa-bloom'));
+    assert.notDeepEqual(frame('physical-history-start'), frame('physical-history-advance'));
     const left = frame('outer-shadow-left'), right = frame('outer-shadow-right');
     const channel = (image, x) => image[4 * (8 * 32 + x)];
     assert.ok(channel(left, 8) + 30 < channel(right, 8) && channel(right, 24) + 30 < channel(left, 24),

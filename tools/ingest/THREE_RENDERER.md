@@ -1117,15 +1117,17 @@ resize, first-pass suppression, diagnostics, removal, disposal and callback
 admission. `tests/e2e/webgpu_renderer/webgl_hdr_effects.mjs` performs the
 separate browser comparison against actual source WebGL canvas pixels.
 
-Chromium 158.0.8127.0 / SwiftShader passed 26 source/candidate checkpoints and
-63,488 RGBA bytes across both scene precisions. Twenty-four frames matched exactly;
+Chromium 158.0.8127.0 / SwiftShader passed 34 source/candidate checkpoints and
+79,872 RGBA bytes across both scene precisions. Thirty-two frames matched exactly;
 the resized effect frame for each precision had nine channel bytes differ by
 one, within the unchanged maximum channel tolerance of two. The run reported
 zero browser/GPU errors and exercised bypass, Reinhard/ACES/linear tone mapping,
 linear/sRGB output, one/two effects, disabled/non-swapping effects, a first
 RenderPass rendering a different scene, resize and effect removal. Four frames
 move a shadow caster visible only to the outer camera and compare the composed
-receiver pixels with upstream. The runner
+receiver pixels with upstream. Eight frames use a physical caster and receiver
+with the pinned TAA and UnrealBloom passes, including successive temporal
+accumulation updates after the caster moves. The runner
 uses a separate GPU process for canvas readback, as the native HDR runner does.
 This is software-adapter rendering evidence, not a physical-device performance
 result.

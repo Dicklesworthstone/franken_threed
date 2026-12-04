@@ -388,8 +388,10 @@ test(`captured ${Light.name} shadows preserve source displacement and alpha-to-c
   assert.equal(f.renderer._materialCaptureValues, 0); assert.equal(f.renderer._passInstances.pendingBytes, 0);
 });
 
-test('pinned TAA accumulates accepted alpha-cutout and displaced shadow inputs after source disposal', async t => {
+for (const Type of [T.MeshPhongMaterial, T.MeshPhysicalMaterial])
+test(`pinned TAA accumulates ${Type.name} alpha-cutout and displaced shadow inputs after source disposal`, async t => {
   const f = await fixture(t), pass = new TAARenderPass(f.scene, f.camera); pass.sampleLevel = 1;
+  f.mesh.material = new Type();
   t.after(() => pass.dispose()); f.mesh.frustumCulled = false;
   const map = mappedTexture(t, [48, 96, 192, 224]);
   Object.assign(f.mesh.material, {map, alphaTest: .4, displacementMap: map, displacementScale: .2});

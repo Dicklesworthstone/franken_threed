@@ -119,7 +119,10 @@ export function createThreePassShadows(T) {
       casters.add(source);
       const selected = frame.objects.get(source), materials = Array.isArray(selected) ? selected : [selected];
       for (const material of materials) if (material && !shadowMaterials.has(material)) {
-        if (!plain(material) || material.clippingPlanes?.length ||
+        // Projection already admitted this exact material and its source
+        // accessors. MeshPhysicalMaterial has an own reflectivity accessor
+        // which the shadow depth/distance program never reads.
+        if (!frame.materials.has(material) || material.clippingPlanes?.length ||
             data(material, 'addEventListener') !== T.EventDispatcher.prototype.addEventListener ||
             data(material, 'removeEventListener') !== T.EventDispatcher.prototype.removeEventListener)
           fail('Captured pass shadows require ordinary caster materials without clipping');
