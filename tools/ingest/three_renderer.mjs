@@ -2515,6 +2515,16 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
     }
     async waitForGPU() {
       this._gpuWaiters = (this._gpuWaiters ?? 0) + 1;
+      let ownersStarted = false;
+      const release = () => {
+        // Public failure is not completion of every independent owner. Keep
+        // private PMREM/ping-pong images until all active drains relinquish
+        // their submitted work, even after one wait has already rejected.
+        if (--this._gpuWaiters === 0) {
+          const releases = this._pmremIdleReleases ?? []; this._pmremIdleReleases = null;
+          for (const release of releases) try { release(); } catch (error) { this._deferredError ??= error; }
+        }
+      };
       try {
         // A failed submission can finish and retire its destination before a
         // caller starts waiting. The absent drain/owner is not proof of success.
@@ -2522,18 +2532,19 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
         if (this._deferredError) throw this._deferredError;
         while (this._drain) await this._drain;
         if (this._preparing) await this._preparing;
-        await this._canvases.whenIdle();
-        await this._transfers.whenIdle();
-        await this._targets.whenIdle();
-        await this._occlusionQueries?.whenIdle();
+        // The queue high-water marks and validation/mapping results belong to
+        // independent owners. Observe all of them before waiting: a stalled
+        // canvas fence must not hide an already known target or query failure.
+        // Scheduling each call also turns synchronous owner failures into
+        // observed rejections without preventing the remaining drains.
+        const waits = [this._canvases, this._transfers, this._targets, this._occlusionQueries]
+          .map(owner => Promise.resolve().then(() => owner?.whenIdle()));
+        ownersStarted = true;
+        const retired = Promise.allSettled(waits).then(release);
+        await Promise.all(waits);
+        await retired;
       } finally {
-        // Concurrent callers can still be awaiting a private PMREM bridge or
-        // ping-pong image after the first fence finishes. Retire only once all
-        // active waits have relinquished their resources.
-        if (--this._gpuWaiters === 0) {
-          const releases = this._pmremIdleReleases ?? []; this._pmremIdleReleases = null;
-          for (const release of releases) try { release(); } catch (error) { this._deferredError ??= error; }
-        }
+        if (!ownersStarted) release();
       }
       // Fire-and-forget transfers and retired-resource cleanup can fail while
       // the awaited owners settle, after removing their own pending records.

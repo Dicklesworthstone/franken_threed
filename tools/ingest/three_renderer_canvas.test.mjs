@@ -535,6 +535,66 @@ for (const alreadyWaiting of [false, true])
     assert.equal(r._gpuWaiters, 0);
   });
 
+for (const finish of ['completion', 'disposal'])
+test(`independent target validation rejects GPU waits before canvas ${finish}`, async t => {
+  const f = fixture(t), r = f.renderer, failure = new Error('independent target validation failed');
+  const destination = new T.RenderTarget(2, 2);
+  t.after(() => destination.dispose());
+  await r.init(); f.quad.render(r); await r.waitForGPU();
+  let finishFence, rejectValidation, releases = 0;
+  const fence = new Promise(resolve => { finishFence = resolve; });
+  const validation = new Promise((resolve, reject) => { rejectValidation = reject; });
+  f.device.completion = fence;
+  f.device.scopeError = validation;
+  const upload = r.writeRenderTargetPixelsAsync(destination, new Uint8Array(16));
+  const rejectedUpload = assert.rejects(upload, error => error === failure);
+  f.device.scopeError = null;
+  // These are the renderer's private PMREM/ping-pong release callbacks. A
+  // rejected independent owner cannot retire images still used by the canvas.
+  r._pmremIdleReleases = [() => { releases++; }];
+  const outcomes = [{}, {}];
+  const waits = outcomes.map(outcome => r.waitForGPU().then(
+    () => { outcome.success = true; }, error => { outcome.error = error; }));
+  try {
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(r._transfers.pendingRequests, 1);
+    rejectValidation(failure);
+    await rejectedUpload;
+    await new Promise(resolve => setImmediate(resolve));
+    for (const outcome of outcomes)
+      assert.equal(outcome.error, failure, 'the known target error must not wait for an unrelated canvas fence');
+    assert.equal(releases, 0, 'submitted canvas resources stay retained after public rejection');
+    assert.equal(r._gpuWaiters, 2, 'each failed caller still owns its outstanding drain');
+    if (finish === 'disposal') await r.dispose();
+    else finishFence();
+    await Promise.all(waits);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(r._gpuWaiters, 0);
+    assert.equal(releases, 1, 'shared private images retire once after both drains settle');
+  } finally { finishFence(); }
+});
+
+test('successful GPU waits retain private images through independent target validation', async t => {
+  const f = fixture(t), r = f.renderer, destination = new T.RenderTarget(2, 2);
+  t.after(() => destination.dispose());
+  await r.init(); f.quad.render(r); await r.waitForGPU();
+  let validate, releases = 0, completed = false;
+  const validation = new Promise(resolve => { validate = resolve; });
+  f.device.scopeError = validation;
+  const upload = r.writeRenderTargetPixelsAsync(destination, new Uint8Array(16));
+  f.device.scopeError = null;
+  r._pmremIdleReleases = [() => { releases++; }];
+  const waiting = r.waitForGPU().then(() => { completed = true; });
+  try {
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(completed, false, 'a completed canvas fence does not validate independent target work');
+    assert.equal(releases, 0);
+    validate(null);
+    await Promise.all([upload, waiting]);
+    assert.equal(completed, true); assert.equal(releases, 1); assert.equal(r._gpuWaiters, 0);
+  } finally { validate(null); }
+});
+
 test('accepted preview draws and framebuffer copies keep the captured canvas when domElement changes', async t => {
   const f = fixture(t), r = f.renderer, image = new T.FramebufferTexture(8, 8);
   t.after(() => image.dispose());

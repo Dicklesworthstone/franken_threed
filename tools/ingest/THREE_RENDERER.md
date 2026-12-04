@@ -296,6 +296,13 @@ tests verify these contracts with the pinned source and a recording device.
 failures even when the failed destination has already retired. Observing a
 failure through this completion API preserves it for the next render/compile
 error boundary; an empty pending queue does not clear an unreported failure.
+After accepted preparation has submitted, canvas, target-transfer, target and
+query owners are observed concurrently. A validation or mapping failure rejects
+the wait without waiting for an independent owner's stalled completion fence.
+Private images remain retained until every outstanding drain settles, including
+when disposal cancels it. Source preparation and FIFO submission still finish
+before these completion snapshots are taken. This is F3D's completion helper;
+the pinned r186 method instead emits its deprecated-removal diagnostic.
 
 Native `outputType: HalfFloatType` presents into `rgba16float` with the pinned
 extended canvas tone-mapping mode. Omitting the option keeps the browser's
