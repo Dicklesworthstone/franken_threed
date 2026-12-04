@@ -1,11 +1,12 @@
 /** Reconstruct device-local animation resources while the application retains
  * its pose, controller, actions and clock. No update is replayed on recovery.
- * Geometry/material source data stays live for reconstruction; native material
- * bindings require the existing explicit renderer reconstruction factory.
+ * Geometry, material texture requests and encoded image providers stay available
+ * for reconstruction. Each generation owns its own uploaded textures.
  */
 import {createRecoverableGpuCanvasRenderer, createRecoverableGpuHdrCanvasRenderer} from './gpu_canvas_recovery.mjs';
 import {createGpuAnimationScene} from './animation_scene.mjs';
 import {GpuCanvasError} from './gpu_canvas.mjs';
+import {createGltfTextureResources} from './gltf_textures.mjs';
 
 const fail = (code, message) => { throw new GpuCanvasError(code, message); };
 const object = (value, label) => {
@@ -28,20 +29,31 @@ export function createRecoverableGpuAnimationHdrCanvas(canvas, controller, drawa
 }
 
 function animationCanvas(createCanvas, canvas, controller, drawables, options) {
+  const {scene: selected = {}, textures: textureInput = null, ...canvasOptions} = object(options, 'animation canvas options');
+  const textures = textureInput === null ? null : {...object(textureInput, 'texture options')};
+  if (textures && (typeof textures.readImage !== 'function' || Object.hasOwn(textures, 'signal')))
+    fail('OPTIONS', 'Supply textures.readImage and use the canvas lifetime signal');
   const pose = controller?.pose;
-  function source() {
+  function source(snapshot = false) {
     if (!pose || pose.disposed || controller.pose !== pose || controller.disposed !== false ||
         typeof controller.update !== 'function') fail('RECOVERY_CONTROLLER', 'Lend a live animation controller and pose');
     if (!Array.isArray(drawables) || !drawables.length || drawables.length > 4096)
       fail('OPTIONS', 'Expected bounded retained animation drawables');
-    for (const drawable of drawables) {
+    const inputs = snapshot && textures ? drawables.map(drawable => ({...object(drawable, 'animation drawable')})) : drawables;
+    for (const drawable of inputs) {
       object(drawable, 'animation drawable');
-      if (TEXTURES.some(key => drawable[key] != null))
-        fail('RECOVERY_BINDINGS', 'Recreate native material bindings in an explicit renderer factory');
+      for (const field of TEXTURES) {
+        const request = drawable[field];
+        if (request == null) continue;
+        if (!textures || typeof request !== 'object' || 'view' in request ||
+            !Number.isSafeInteger(request.imageIndex) || request.imageIndex < 0 ||
+            !Number.isSafeInteger(request.textureIndex) || request.textureIndex < 0)
+          fail('RECOVERY_BINDINGS', 'Lend glTF texture source requests with textures.readImage, or rebuild native bindings in a renderer factory');
+      }
     }
+    return inputs;
   }
   source();
-  const {scene: selected = {}, ...canvasOptions} = {...object(options, 'animation canvas options')};
   const settings = {...object(selected, 'animation scene options')};
   if (Object.hasOwn(settings, 'controller') || Object.hasOwn(settings, 'signal'))
     fail('OPTIONS', 'Supply the borrowed controller and lifetime signal at the canvas boundary');
@@ -77,21 +89,47 @@ function animationCanvas(createCanvas, canvas, controller, drawables, options) {
       })};
     });
   }
-  return createCanvas(canvas, async (device, attachments) => {
-    source();
+  return createCanvas(canvas, async (device, attachments, {signal}) => {
+    const inputs = source(true);
     const renderer = settings.renderer ?? {};
     for (const [key, value] of Object.entries(attachments))
       if (renderer[key] !== undefined && renderer[key] !== value)
         fail('FORMAT', `Animation renderer ${key} differs from the canvas attachment`);
-    const scene = await createGpuAnimationScene(device, pose, drawables,
-      {...settings, controller, renderer: {...renderer, ...attachments}});
+    // Resolve a generation's descriptors together so meshes share image storage
+    // and the source sampler/transfer settings, without mutating caller fields.
+    let resources = null, scene;
+    try {
+      if (textures) {
+        const requests = new Map(), bindings = [];
+        for (const input of inputs) {
+          for (const field of TEXTURES) {
+            const request = input[field];
+            if (request == null) continue;
+            if (!requests.has(request)) requests.set(request, {...request});
+            bindings.push({input, field, request: requests.get(request)});
+          }
+        }
+        if (requests.size) {
+          resources = await createGltfTextureResources(device, [...requests.values()], textures.readImage,
+            {...textures, signal});
+          for (const {input, field, request} of bindings) input[field] = resources.resolveTexture(request);
+        }
+      }
+      signal.throwIfAborted();
+      scene = await createGpuAnimationScene(device, pose, inputs,
+        {...settings, controller, renderer: {...renderer, ...attachments}});
+    } catch (error) {
+      resources?.dispose();
+      throw error;
+    }
     const upload = () => {
       if (pose.disposed || controller.disposed) fail('RECOVERY_CONTROLLER', 'Borrowed animation state has been disposed');
       if (scene.poseVersion !== pose.version) scene.upload();
     };
     return {
       get disposed() { return scene.disposed; }, get failed() { return scene.failed; },
-      get diagnostics() { return Object.freeze({poseVersion: scene.poseVersion, bufferBytes: scene.bufferBytes}); },
+      get diagnostics() { return Object.freeze({poseVersion: scene.poseVersion, bufferBytes: scene.bufferBytes,
+        textureCount: resources?.textureCount ?? 0, textureBytes: resources?.textureBytes ?? 0}); },
       prepare: upload,
       render(input, frame) {
         if ((!Array.isArray(input) && !ArrayBuffer.isView(input)) || input.length !== 16)
@@ -107,7 +145,9 @@ function animationCanvas(createCanvas, canvas, controller, drawables, options) {
         scene.render({...packet, viewProjection});
       },
       whenIdle: () => scene.whenIdle(),
-      dispose: () => scene.dispose(),
+      dispose() {
+        try { scene.dispose(); } finally { resources?.dispose(); }
+      },
     };
   }, canvasOptions);
 }

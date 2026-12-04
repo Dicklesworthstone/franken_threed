@@ -267,21 +267,42 @@ state preservation, not a checkpoint of every renderer history. GPU-only
 simulation data, accumulated frame contents and externally discarded source
 data are not restored.
 
-Material texture descriptors contain native views and samplers. These convenience
-factories reject such bindings before initial acquisition and again on every
-reconstruction, including bindings added while the device was lost. For textured
-applications, use the generic reconstruction factory, rebuild bindings for each
-new device, and pass `{controller}` to `createGpuAnimationScene`:
+For textured glTF animation, retain the model's material source requests and
+give the canvas access to their encoded images. The same setup works for HDR.
 
 ```js
-const scene = await createGpuAnimationScene(device, controller.pose, freshDrawables, {
-  controller,
-  renderer: attachments,
+import {loadGltfAsset} from './gltf_asset.mjs';
+import {prepareGltfAnimationModel} from './animation_model.mjs';
+import {createAnimationPlayer} from './animation_runtime.mjs';
+import {createAnimationController} from './animation_controller.mjs';
+import {createRecoverableGpuAnimationCanvas} from './animation_canvas_recovery.mjs';
+
+const asset = await loadGltfAsset(new URL('actor.glb', import.meta.url).href);
+const model = prepareGltfAnimationModel(asset.json, asset.buffers).retainTextureSources();
+const pose = createAnimationPlayer(model.definition);
+const controller = createAnimationController(pose);
+const view = await createRecoverableGpuAnimationCanvas(canvas, controller, model.drawables, {
+  textures: {readImage: asset.readImage, maxTextureBytes: 64 * 1024 * 1024},
 });
 ```
 
-That option borrows a live controller for the exact supplied pose. Ordinary
-scene construction still creates and owns its default controller. Borrowed
+Both the initial and replacement devices run the glTF texture loader. It obtains
+each referenced image once per generation, shares compatible texture storage and
+samplers between drawables, and rebuilds the selected color-space views and mip
+levels. `asset.readImage` caches encoded bytes across generations. A custom
+`readImage(index, {signal})` may supply current bytes at each reconstruction.
+The `textures` object also accepts the image decoder and storage/read limits
+from `createGltfTextureResources`. For WebP or KTX2 extension images, use the
+matching model preparation option. KTX2 requires a configured `ktx2Loader`
+whose output format the replacement device supports.
+
+The generation owns its texture allocations through retirement. Its renderer
+diagnostics report `textureCount` and `textureBytes`. A failed decode, upload
+or scene construction cleans up the candidate and leaves the controller
+available for a later attempt. Drawables with existing native views and samplers
+require a custom reconstruction factory that creates their replacements. Such a
+factory can pass `{controller}` to `createGpuAnimationScene` to borrow playback.
+Ordinary scene construction still creates and owns its default controller. Borrowed
 controllers and poses survive scene disposal, failed initialization, native
 device loss, failed retries and late cancelled construction. The caller must
 dispose them when the application ends. Per-frame native environment/shadow
@@ -347,5 +368,6 @@ package after relocation. The older source/generic packaging fixture is separate
 `GPUDevice.destroy()` to produce an observed `destroyed` loss. It compares a
 skinned and morphed scene before/after reconstruction and its next animation
 update against uninterrupted execution, in direct and four-sample HDR canvases.
-It checks fresh adapter/device acquisition and retained clocks/events. This
+It checks fresh adapter/device acquisition, colored pixels from a sampled PNG
+material, one source-image read on each device, and retained clocks/events. This
 injection does not emulate spontaneous hardware loss or establish performance.

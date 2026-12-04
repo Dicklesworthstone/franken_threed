@@ -39,6 +39,13 @@ try {
     const {createAnimationPlayer} = await import('/tools/ingest/animation_runtime.mjs');
     const {createAnimationController} = await import('/tools/ingest/animation_controller.mjs');
     const {createRecoverableGpuAnimationCanvas, createRecoverableGpuAnimationHdrCanvas} = await import('/tools/ingest/animation_canvas_recovery.mjs');
+    const {imageBytes, pngBase64} = await import('/tools/ingest/fixtures/animation/image_fixture.mjs');
+    let imageReads = 0;
+    const textures = {readImage(index) {
+      if (index !== 0) throw Error('Unexpected material image');
+      imageReads++;
+      return {bytes: imageBytes(pngBase64), mimeType: 'image/png'};
+    }};
     const width = 64, height = 32, errors = [], losses = [], cases = [], adapters = [], devices = [];
     const gpu = {getPreferredCanvasFormat: () => navigator.gpu.getPreferredCanvasFormat(), async requestAdapter(settings) {
       const adapter = await navigator.gpu.requestAdapter(settings);
@@ -60,7 +67,9 @@ try {
       ]}]};
     const drawables = [{geometry: {node: 0, positions: [-0.6, -0.6, 0, 0.5, -0.6, 0, 0, 0.6, 0],
       joints: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], weights: [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0],
-      morphTargets: [{positions: [0, 0.2, 0, 0, 0.2, 0, 0, 0.2, 0]}]}, baseColor: [0.8, 0.2, 0.1, 1]}];
+      morphTargets: [{positions: [0, 0.2, 0, 0, 0.2, 0, 0, 0.2, 0]}]}, baseColor: [1, 1, 1, 1],
+      texCoords: [0, 0, 1, 0, .5, 1], baseColorTexture: {textureIndex: 0, imageIndex: 0, colorSpace: 'srgb',
+        sampler: {minFilter: 9987, magFilter: 9728}}}];
     const snapshot = (controller, action) => JSON.stringify({version: controller.pose.version, time: controller.time,
       actionTime: action.time, weight: action.weight, speed: action.timeScale, palette: [...controller.pose.jointMatrices],
       morph: [...controller.pose.morphWeights], events: controller.events.map(({type, direction}) => ({type, direction})),
@@ -89,17 +98,21 @@ try {
           const action = controller.createAction(0, {weight: 0.5, markers: [{name: 'step', time: 0.2}]}).play().fadeTo(1, 2).warp(1, 2, 2);
           controller.update(0.5); controllers.push(controller); actions.push(action);
           sessions.push(await (hdr ? createRecoverableGpuAnimationHdrCanvas : createRecoverableGpuAnimationCanvas)(canvas, controller, drawables,
-            {gpu, ...(hdr ? {renderTarget: {sampleCount: 4}, output: {toneMapping: 'agx'}} : {target: {sampleCount: 1}})}));
+            {gpu, textures, ...(hdr ? {renderTarget: {sampleCount: 4}, output: {toneMapping: 'agx'}} : {target: {sampleCount: 1}})}));
         }
         const [app, uninterrupted] = sessions, [controller, reference] = controllers, [action, referenceAction] = actions;
         const before = snapshot(controller, action), first = await pixels(app, 'initial candidate'), initialReference = await pixels(uninterrupted, 'initial reference');
         check(JSON.stringify(first) === JSON.stringify(initialReference), 'Independent initial poses differ');
-        check(first.some((value, index) => index % 4 !== 3 && value > 0), 'First pose produced no colored pixels');
+        const pixelsWithColor = first.filter((_, i) => i % 4 === 0 &&
+          Math.max(first[i], first[i + 1], first[i + 2]) - Math.min(first[i], first[i + 1], first[i + 2]) > 48).length;
+        check(pixelsWithColor > 8, 'White material did not sample the colored PNG');
+        const readsBeforeLoss = imageReads;
         const oldDevice = app.device, pendingLoss = app.whenLost(); oldDevice.destroy();
         const loss = await pendingLoss;
         check(loss.reason === 'destroyed' && app.state === 'lost', 'Native destroyed-device loss was not observed');
         check(!controller.disposed && !action.disposed && !controller.pose.disposed, 'Loss disposed CPU playback state');
         await app.recover();
+        check(imageReads === readsBeforeLoss + 1, 'Replacement did not reload the material image exactly once');
         check(app.device !== oldDevice && app.generation === 2, 'Recovery reused the lost generation');
         check(snapshot(controller, action) === before, 'Recovery advanced or reset playback');
         check(app.lastFrameRendered === false, 'Recovery replayed a displayed frame');
@@ -110,7 +123,7 @@ try {
         check(JSON.stringify(advanced) === JSON.stringify(advancedReference), 'Playback continuation differs from uninterrupted execution');
         check(JSON.stringify(advanced) !== JSON.stringify(first), 'The next animation update did not change the rendered pose');
         check(snapshot(controller, action) === snapshot(reference, referenceAction), 'Recovered playback clocks or events diverged');
-        cases.push({hdr, samples: hdr ? 4 : 1, generation: app.generation, lossReason: loss.reason, comparedBytes: width * height * 4 * 3});
+        cases.push({hdr, pixelsWithColor, samples: hdr ? 4 : 1, generation: app.generation, lossReason: loss.reason, comparedBytes: width * height * 4 * 3});
       } finally {
         for (const app of sessions) { app.dispose(); app.canvas.remove(); }
         for (const controller of controllers) {
@@ -119,10 +132,11 @@ try {
         }
       }
     }
-    return {cases, gpuErrors: errors, adapterRequests: adapters.length, deviceRequests: devices.length,
+    return {cases, imageReads, gpuErrors: errors, adapterRequests: adapters.length, deviceRequests: devices.length,
       distinctAdapters: new Set(adapters).size, distinctDevices: new Set(devices).size};
   }), new Promise((_, reject) => { timer = setTimeout(() => reject(Error('Animation recovery browser check timed out')), 45000); })]);
   assert.deepEqual(browserErrors, []); assert.deepEqual(result.gpuErrors, []);
+  assert.equal(result.imageReads, 6);
   assert.equal(result.adapterRequests, 6); assert.equal(result.deviceRequests, 6);
   assert.equal(result.distinctAdapters, 6); assert.equal(result.distinctDevices, 6);
   console.log(JSON.stringify({case: 'animation_device_recovery', status: 'pass', browserVersion: browser.version(), ...result}));

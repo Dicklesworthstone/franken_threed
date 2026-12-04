@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {createHash} from 'node:crypto';
+import {imageBytes, pngBase64} from './fixtures/animation/image_fixture.mjs';
 import {createAnimationPlayer} from './animation_runtime.mjs';
 import {createAnimationController} from './animation_controller.mjs';
 import {createRecoverableGpuAnimationCanvas, createRecoverableGpuAnimationHdrCanvas} from './animation_canvas_recovery.mjs';
@@ -24,6 +25,7 @@ function fixture() {
   f.device = (name, options) => {
     const d = createDevice(name, options);
     Object.assign(d.limits, {maxStorageBuffersPerShaderStage: 8, maxUniformBuffersPerShaderStage: 12,
+      maxSamplersPerShaderStage: 16, maxSampledTexturesPerShaderStage: 16,
       maxBindingsPerBindGroup: 1000, maxComputeInvocationsPerWorkgroup: 256, maxComputeWorkgroupSizeX: 256,
       maxComputeWorkgroupsPerDimension: 65535, maxUniformBufferBindingSize: 65536,
       maxStorageBufferBindingSize: 1048576, maxDynamicUniformBuffersPerPipelineLayout: 8,
@@ -40,6 +42,11 @@ function fixture() {
       d.pipelines.push(pipeline); return pipeline;
     };
     d.computes = [];
+    d.createSampler = descriptor => ({device: d, descriptor});
+    d.queue.writeTexture = ({texture}, data) => {
+      assert.equal(texture.device, d); assert.equal(texture.destroyed, 0);
+      texture.pixels = Uint8Array.from(data);
+    };
     d.createCommandEncoder = descriptor => {
       const encoder = createEncoder(descriptor), begin = encoder.beginRenderPass.bind(encoder);
       encoder.beginRenderPass = descriptor => Object.assign(begin(descriptor), {
@@ -142,6 +149,67 @@ test('view-projection elements are snapshotted before current-pose GPU uploads',
   assert.equal(projection[12], 5); app.dispose(); controller.dispose(); pose.dispose();
 });
 
+const imageRequest = {textureIndex: 0, imageIndex: 0, colorSpace: 'srgb',
+  sampler: {minFilter: 9728, magFilter: 9728, wrapS: 33648, wrapT: 33071}};
+const texturedDrawable = (request = imageRequest) => ({
+  ...drawables()[0], texCoords: [0, 0, 1, 0, 0, 1], baseColorTexture: request,
+});
+const readImage = () => ({bytes: imageBytes(pngBase64), mimeType: 'image/png'});
+const decodeImage = (value = 200) => ({width: 2, height: 2, data: new Uint8Array(16).fill(value)});
+
+for (const hdr of [false, true]) test(`recovered ${hdr ? 'HDR' : 'direct'} drawable textures share current image data and use fresh material bindings`, async () => {
+  const f = fixture(), first = f.enqueue(f.device('first'));
+  const pose = createAnimationPlayer(definition), controller = createAnimationController(pose);
+  const action = controller.createAction(0).play(); controller.update(0.5);
+  const items = [texturedDrawable(), texturedDrawable()];
+  let value = 18, reads = 0;
+  const textures = {readImage(index) { assert.equal(index, 0); reads++; return readImage(); },
+    decodeImage: () => decodeImage(value), maxTextureBytes: 16};
+  const create = hdr ? createRecoverableGpuAnimationHdrCanvas : createRecoverableGpuAnimationCanvas;
+  const app = await create(f.canvas, controller, items, {gpu: f.gpu, textures});
+  const materialTextures = d => d.textures.filter(t => t.descriptor.label === 'glTF image 0 srgb');
+  const inspect = device => {
+    assert.equal(materialTextures(device).length, 1);
+    const [uploaded] = materialTextures(device);
+    assert.deepEqual(uploaded.descriptor.viewFormats, ['rgba8unorm-srgb']); assert.equal(uploaded.pixels[0], value);
+    assert.ok(device.groups.some(g => g.descriptor.entries.some(e =>
+      e.resource.texture === uploaded && e.resource.descriptor.format === 'rgba8unorm-srgb')));
+  };
+  app.render(frame()); await app.whenIdle(); inspect(first);
+  assert.equal(reads, 1); assert.equal(items[0].baseColorTexture, imageRequest);
+  first.lose(); await app.whenLost(); assert.equal(materialTextures(first)[0].destroyed, 1);
+  value = 75; textures.maxTextureBytes = 0;
+  const next = f.enqueue(f.device('next')); await app.recover(); app.render(frame()); await app.whenIdle();
+  inspect(next); assert.equal(reads, 2); assert.equal(action.time, 0.5);
+  app.dispose(); assert.equal(materialTextures(next)[0].destroyed, 1);
+  controller.dispose(); pose.dispose();
+});
+
+test('failed generation releases uploaded images, retry reads sources again, and cancellation ignores late decode', async () => {
+  const f = fixture(), first = f.enqueue(f.device('first')), pose = createAnimationPlayer(definition);
+  const controller = createAnimationController(pose), items = [texturedDrawable()];
+  const decodeStarted = deferred(), decodeResult = deferred();
+  let delay = false, closed = 0;
+  const app = await createRecoverableGpuAnimationCanvas(f.canvas, controller, items, {gpu: f.gpu,
+    textures: {readImage, decodeImage() {
+      if (!delay) return decodeImage();
+      decodeStarted.resolve(); return decodeResult.promise;
+    }}});
+  first.lose(); await app.whenLost();
+  const geometry = items[0].geometry; items[0].geometry = null;
+  const rejected = f.enqueue(f.device('rejected')); await assert.rejects(app.recover());
+  assert.equal(app.state, 'lost'); assert.equal(controller.disposed, false);
+  assert.equal(rejected.textures.find(t => t.descriptor.label === 'glTF image 0 srgb').destroyed, 1);
+  items[0].geometry = geometry; delay = true;
+  const next = f.enqueue(f.device('cancelled')), recovery = app.recover();
+  await decodeStarted.promise; app.dispose();
+  await assert.rejects(recovery, {code: 'GPU_CANVAS_DISPOSED'});
+  decodeResult.resolve({...decodeImage(), close() { closed++; }}); await turns(40);
+  assert.equal(closed, 1); assert.equal(controller.disposed, false);
+  assert.ok(!next.textures.some(t => t.descriptor.label === 'glTF image 0 srgb'));
+  controller.dispose(); pose.dispose();
+});
+
 test('native bindings introduced while lost reject reconstruction without damaging playback', async () => {
   const f = fixture(), first = f.enqueue(f.device('first')), pose = createAnimationPlayer(definition), controller = createAnimationController(pose);
   const action = controller.createAction(0).play(), items = drawables();
@@ -215,7 +283,8 @@ test('a real relocated animation package reconstructs playback and charges its c
   const f = fixture(), first = f.enqueue(f.device('first')), pose = api.createPlayer(), controller = api.createAnimationController(pose);
   const action = controller.createAction(0).play(); controller.update(0.5);
   assert.equal(typeof api.createRecoverableGpuAnimationHdrCanvas, 'function');
-  const app = await api.createRecoverableGpuAnimationCanvas(f.canvas, controller, drawables(), {gpu: f.gpu});
+  const app = await api.createRecoverableGpuAnimationCanvas(f.canvas, controller, [texturedDrawable()],
+    {gpu: f.gpu, textures: {readImage, decodeImage: () => decodeImage()}});
   app.render(frame()); await app.whenIdle(); first.lose(); await app.whenLost(); f.enqueue(f.device('next')); await app.recover();
   app.render(frame()); await app.whenIdle(); assert.equal(action.time, 0.5); assert.equal(app.generation, 2);
   app.dispose(); assert.equal(controller.disposed, false); controller.dispose(); pose.dispose();

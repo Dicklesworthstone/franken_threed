@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { createCpuGltfAnimationModel, decodeGltfAnimationModel } from "./animation_model.mjs";
+import { createCpuGltfAnimationModel, decodeGltfAnimationModel, prepareGltfAnimationModel } from "./animation_model.mjs";
 
 const code = (expected) => (error) => error.code === expected;
 const close = (a, b) => {
@@ -99,6 +99,21 @@ function maps(f) {
   return f;
 }
 const resources = () => ({ view: {}, sampler: {} });
+
+test("recoverable CPU drawables retain scoped texture requests, source coordinates and one-shot ownership", () => {
+  const f = maps(fixture({skin: true, morph: true}));
+  const prepared = prepareGltfAnimationModel(f.model, f.buffers);
+  const {drawables: [drawable], definition} = prepared.retainTextureSources();
+  assert.equal(drawable.baseColorTexture, drawable.emissiveTexture);
+  assert.equal(drawable.baseColorTexture.colorSpace, "srgb");
+  assert.equal(drawable.normalTexture.colorSpace, "linear");
+  assert.equal(drawable.normalTexture.imageIndex, drawable.baseColorTexture.imageIndex);
+  assert.equal(drawable.normalTexture.sampler.wrapT, 33648);
+  assert.ok(Object.isFrozen(drawable.normalTexture));
+  assert.equal(drawable.geometry.morphTargets.length, 1);
+  assert.equal(definition.skins.length, 1);
+  assert.throws(() => prepared.resolveTextures(resources), code("GLTF_MODEL_PREPARED"));
+});
 
 test("decoded core materials use PBR defaults, alpha, colors and original source IDs", () => {
   const f = fixture(),
@@ -452,7 +467,7 @@ const gpuBoundary = encoded(
 let gpuSource = readFileSync(new URL("./animation_model_gpu.mjs", import.meta.url), "utf8");
 for (const name of ["animation_model.mjs", "animation_runtime.mjs", "animation_scene.mjs"])
   gpuSource = gpuSource.replace(
-    "'./" + name + "'",
+    JSON.stringify("./" + name),
     JSON.stringify(
       name === "animation_scene.mjs" ? gpuBoundary : new URL("./" + name, import.meta.url).href,
     ),

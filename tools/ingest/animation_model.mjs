@@ -409,10 +409,11 @@ export function decodeGltfAnimationModel(
   return prepareGltfAnimationModel(model, suppliedBuffers, options).resolveTextures(resolveTexture);
 }
 
-/** Preflight and decode once, before asynchronous texture loading. Only frozen,
- * unique texture requests are exposed; no unresolved/fake drawable is published.
- * resolveTextures(resolver) consumes the plan on success. A failed resolver can
- * be retried without decoding again; borrowed resolver effects are not rolled back.
+/** Preflight and decode once, before asynchronous texture loading. The frozen
+ * plan exposes unique texture requests. resolveTextures(resolver) produces GPU
+ * drawable bindings. retainTextureSources() produces CPU drawables for a
+ * recoverable canvas. Either consumes the plan on success. A failed resolver
+ * can be retried without decoding again; borrowed resolver effects are not rolled back.
  * basisu:true selects KHR_texture_basisu sources for a preloaded KTX2 resolver.
  * webp:true selects still EXT_texture_webp sources for a WebP-capable image decoder.
  * Both default false; optional extensions use authored PNG/JPEG core fallbacks.
@@ -506,34 +507,43 @@ export function prepareGltfAnimationModel(
       unique.set(request.textureIndex + ":" + request.colorSpace, request);
   let busy = false,
     consumed = false;
+  function consume(resolveTexture, retainSources) {
+    if (consumed) fail("PREPARED", "Prepared model has already been resolved");
+    if (busy) fail("REENTRANT", "Texture resolution cannot be reentered");
+    if (resolveTexture !== null && typeof resolveTexture !== "function")
+      fail("TEXTURE", "resolveTexture must be a function");
+    busy = true;
+    try {
+      const result = resolveModelTextures(definition, geometry, plans, resolveTexture, sceneView, retainSources);
+      consumed = true;
+      return { ...result, copyright, ...instanceMetadata, ...variantMetadata };
+    } finally {
+      busy = false;
+    }
+  }
   return Object.freeze({
     sceneView,
     ...instanceMetadata,
     ...variantMetadata,
     textureRequests: Object.freeze([...unique.values()]),
-    resolveTextures(resolveTexture = null) {
-      if (consumed) fail("PREPARED", "Prepared model has already been resolved");
-      if (busy) fail("REENTRANT", "Texture resolution cannot be reentered");
-      if (resolveTexture !== null && typeof resolveTexture !== "function")
-        fail("TEXTURE", "resolveTexture must be a function");
-      busy = true;
-      try {
-        const result = resolveModelTextures(definition, geometry, plans, resolveTexture, sceneView);
-        consumed = true;
-        return { ...result, copyright, ...instanceMetadata, ...variantMetadata };
-      } finally {
-        busy = false;
-      }
-    },
+    resolveTextures(resolveTexture = null) { return consume(resolveTexture, false); },
+    // Recoverable canvases recreate each binding from this exact glTF request.
+    // No image read or native handle is needed to finish CPU model preparation.
+    retainTextureSources() { return consume(null, true); },
   });
 }
-function resolveModelTextures(definition, geometry, plans, resolveTexture, sceneView) {
-  if (plans.some((p) => p.requests.length) && resolveTexture === null)
+function resolveModelTextures(definition, geometry, plans, resolveTexture, sceneView, retainSources) {
+  if (!retainSources && plans.some((p) => p.requests.length) && resolveTexture === null)
     fail("TEXTURE", "Textured materials require an explicit loaded-texture resolver");
   const resolved = new Map();
   for (const plan of plans)
     for (const { field, request } of plan.requests) {
       const key = request.textureIndex + ":" + request.colorSpace;
+      if (retainSources) {
+        if (!resolved.has(key)) resolved.set(key, request);
+        plan.drawable[field] = resolved.get(key);
+        continue;
+      }
       if (!resolved.has(key)) {
         const borrowed = resolveTexture(request);
         if (borrowed && typeof borrowed.then === "function") {
