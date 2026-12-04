@@ -56,7 +56,7 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
     return state;
   }
   function capture(root, camera, frame, {maxValues = 1048576, sortObjects = true, required = true, captureTexture = null, shadowCasters = null, selectShadowCasters = null} = {}) {
-    if (!frame?.objects?.size) return null;
+    if (!frame?.objects) return null;
     const candidates = new Map(), deformationObjects = new Set(), skeletonSources = new Set();
     for (const source of frame.objects.keys()) {
       const instanced = frame.instances.has(source);
@@ -68,7 +68,9 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
         if (skinned) skeletonSources.add(source.skeleton);
       }
     }
-    if (!candidates.size) return null;
+    // A required empty pass still owns its accepted hierarchy. A loader may
+    // add the first mesh while an earlier sky or clear frame is preparing.
+    if (!candidates.size && (!required || frame.objects.size)) return null;
     const refuse = message => { if (required) fail(message); return null; };
     if (frame.lods?.size && !frame.cameraSafe()) return refuse('Automatic LOD source state changed before pass capture');
     // Attribute uploads precede Skeleton.update in WebGLObjects. Shared palette

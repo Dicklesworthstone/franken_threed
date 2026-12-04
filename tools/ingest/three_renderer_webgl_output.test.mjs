@@ -198,6 +198,20 @@ test('background-only HDR output keeps signed floating-point color and source st
   assert.equal(draws(f).length, 1); assert.equal(f.renderer.getRenderTarget(), null);
 });
 
+test('a model arriving after an empty HDR frame first appears in the next accepted frame', async t => {
+  const f = fixture(t);
+  f.scene.remove(f.mesh);
+  f.scene.background = new T.Color(.125, .25, .5);
+  f.renderer.render(f.scene, f.camera);
+  f.scene.add(f.mesh);
+  f.renderer.render(f.scene, f.camera);
+  await f.renderer.waitForGPU();
+  assert.deepEqual(passes(f).map(pass => pass.desc.colorAttachments[0].view.texture.format),
+    ['bgra8unorm', 'rgba16float', 'bgra8unorm']);
+  assert.equal(f.renderer.info.f3d.presentedRenders, 2);
+  assert.equal(f.renderer._materialCaptureValues, 0);
+});
+
 test('multisampled HDR scene storage resolves before single-sampled effect buffers', async t => {
   const f = fixture(t, {antialias: true}), e = effect(t, f.renderer);
   f.renderer.toneMapping = T.NoToneMapping; f.renderer.setEffects([e.pass]);

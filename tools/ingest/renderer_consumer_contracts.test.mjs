@@ -120,6 +120,34 @@ test('the original H2 graph becomes eligible while H1 retains its Inspector back
     (escape.reason === 'renderer-prototype-access' || escape.reason === 'controls-contract-reflection')));
 });
 
+test('private constructor method installation keeps the retained tween application on the native route', async () => {
+  for (const name of ['webgl_lights_spotlights', 'webgl_watch']) {
+    const entry = new URL(`examples/${name}.html`, upstream);
+    const graph = await buildModuleGraph(fileURLToPath(entry), {packageRootUrl: upstream.href});
+    assert.deepEqual(extractGraphRoutingFacts(graph).escapes, [], name);
+    assert.equal(evaluateGraphRoutes(graph, decideRendererRoute, environment)[0].decision.route, 'general-webgpu', name);
+  }
+});
+
+test('prototype installation proof ends when a local constructor or its prototype can escape', () => {
+  const factory = body => `const Helper=(function(){function Local(){} ${body};return Local;})();`;
+  const install = 'Local.prototype.tick=function(){return this.value};';
+  assert.equal(inspect(factory(install + 'Local.prototype.stop=function(){}')).has_opaque_gl_escapes, false);
+  for (const body of [
+    factory('Local=Navigation;' + install),
+    factory('publish(Local);' + install),
+    factory('Local.prototype=Navigation.prototype;' + install),
+    factory('Local.prototype.__proto__=Navigation.prototype;' + install),
+    factory('Local.prototype[key()]=function(){};' + install),
+    factory('Local.prototype.tick=getMethod()'),
+    factory('Local.prototype.tick=function(){Navigation.prototype.update=plugin}'),
+    factory('Local.prototype.tick=function(){expose(renderer.domElement)}'),
+    factory(install) + 'Helper.prototype=Navigation.prototype;',
+    'const Alias=Navigation; Alias.prototype.tick=function(){};',
+    'const Helper=(function(Local){Local.prototype.tick=function(){};return Local})(Navigation);',
+  ]) assert.equal(inspect(body).has_opaque_gl_escapes, true, body);
+});
+
 test('closed controls aliases, configuration, vector views and DOM attachment preserve ownership', () => {
   for (const body of [
     'controls.autoRotate = true; controls.autoRotateSpeed = 1; controls.update();',

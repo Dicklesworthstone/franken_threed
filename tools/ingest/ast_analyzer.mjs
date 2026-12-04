@@ -822,6 +822,35 @@ const OPAQUE_GL_METHODS = new Set([
   "getExtension", "getParameter", "createBuffer", "bindBuffer", "createTexture", "bindTexture",
 ]);
 
+// TypeScript's ES5 class emit creates the constructor and installs its methods
+// before publishing it. Recognize only that uninterrupted initialization. No
+// method body runs here, and all its contents still receive the ordinary scan.
+function freshPrototypeInstallations(nodes) {
+  const local = new WeakSet();
+  for (const call of nodes) {
+    if (call.type !== "CallExpression" || call.arguments.length || call.optional) continue;
+    const fn = call.callee;
+    if (fn.type !== "FunctionExpression" || fn.id || fn.async || fn.generator || fn.params.length) continue;
+    const [ctor, ...rest] = fn.body.body;
+    if (ctor?.type !== "FunctionDeclaration" || ctor.async || ctor.generator) continue;
+    const publish = rest.pop();
+    if (publish?.type !== "ReturnStatement" || publish.argument?.type !== "Identifier" ||
+        publish.argument.name !== ctor.id.name) continue;
+    const prototypes = [];
+    for (const statement of rest) {
+      const assignment = statement.expression, method = assignment?.left, proto = method?.object;
+      if (statement.type !== "ExpressionStatement" || assignment?.type !== "AssignmentExpression" ||
+          assignment.operator !== "=" || assignment.right.type !== "FunctionExpression" ||
+          method.type !== "MemberExpression" || method.computed || method.property.name === "__proto__" ||
+          proto.type !== "MemberExpression" || proto.computed || proto.property.name !== "prototype" ||
+          proto.object.type !== "Identifier" || proto.object.name !== ctor.id.name) break;
+      prototypes.push(proto);
+    }
+    if (prototypes.length === rest.length) for (const proto of prototypes) local.add(proto);
+  }
+  return local;
+}
+
 /**
  * A renderer's route must be chosen before an opaque consumer can observe it.
  * Track lexical aliases monotonically: reassignment cannot prove that an earlier
@@ -1640,6 +1669,7 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
   const pipelineMethods = new Set(["render", "renderAsync", "dispose"]);
   const pipelineSettings = new Set(["outputNode", "outputColorTransform", "needsUpdate"]);
   const pipelineViews = new Set([...pipelineSettings, "renderer", "isRenderPipeline", "isDirectRenderPipeline"]);
+  const privatePrototypes = consumerContract && freshPrototypeInstallations(nodes);
   const reflection = new Set(["prototype", "__proto__", "constructor", "getPrototypeOf", "setPrototypeOf",
     "defineProperty", "defineProperties", "getOwnPropertyDescriptor", "getOwnPropertyDescriptors",
     "__defineGetter__", "__defineSetter__", "__lookupGetter__", "__lookupSetter__", "eval", "Function", "Reflect"]);
@@ -1844,7 +1874,8 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
     // that intrinsic helper is a boundary when an alias invokes it later. Pattern
     // reads can extract those helpers or native prototypes without producing a
     // MemberExpression, including nested and computed destructuring.
-    if (consumerContract && (node.type === "MemberExpression" && staticPropertyNames(node)?.some(name => reflection.has(name)) ||
+    if (consumerContract && (node.type === "MemberExpression" && !privatePrototypes.has(node) &&
+        staticPropertyNames(node)?.some(name => reflection.has(name)) ||
         node.type === "MemberExpression" && (!staticPropertyNames(node) || staticPropertyNames(node).includes("assign")) &&
           objectIntrinsic(node.object) ||
         node.type === "ObjectPattern" && node.properties.some(property => {

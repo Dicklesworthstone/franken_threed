@@ -195,6 +195,14 @@ redirected base classes and unresolved code invalidate the proof. The original
 H2 application is consequently eligible with `--route-webgl-renderer`, retaining
 its actual OrbitControls and camera identities while using the new GPU backend.
 
+The route analyzer recognizes a transpiled class factory that declares its own
+constructor, installs literal prototype methods and returns that constructor.
+This admits the original tween library used by the spotlight and watch examples.
+An intervening call, a borrowed prototype or a mutation inside a method still
+passes through the ordinary ownership checks. When an HDR pass starts before a
+model finishes loading, it retains the accepted empty hierarchy so the model
+first appears in the following render.
+
 `DragControls` retains its original `(objects, camera, domElement)` constructor,
 object-array identity, raycaster, recursive selection, group transforms, rotation
 speed and mouse/touch mappings. The source analyzer distinguishes its third canvas
