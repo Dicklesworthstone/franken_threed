@@ -621,3 +621,55 @@ test('CLI-generated dynamic output relocates and executes with native Wasm or or
     assert.equal(run.status,0,run.stderr);assert.equal(Number(run.stdout.trim()),wasm?30:0);
   }
 });
+
+test('texture record writers execute in a real relocated numeric application and without Wasm',async t=>{
+  const root=folder(t),src=path.join(root,'src'),out=path.join(root,'dist');
+  fs.mkdirSync(src);
+  const source=`function pixel(pixels,x,y,phase,width){
+      pixels.set([35+(x*7+phase*63)%220,25+(y*14+phase*57)%225,(x+y)%2?224:48,255],(y*width+x)*4);
+    }
+    function repaint(pixels,width,height,phase){
+      for(let y=0;y<height;y++)for(let x=0;x<width;x++)pixel(pixels,x,y,phase,width);
+    }
+    export const pixels=new Uint8Array(8*6*4);
+    export function frame(phase){repaint(pixels,8,6,phase);return pixels;}`;
+  const entry=path.join(src,'paint.mjs');fs.writeFileSync(entry,source);
+  const built=await buildApplication(entry,out,{specializeNumeric:true});
+  assert.ok(built.numericSpecialization.compiledKernels>0);
+  fs.renameSync(src,path.join(root,'source-unavailable'));const relocated=path.join(root,'relocated');fs.renameSync(out,relocated);
+  const runner=path.join(root,'run.mjs');
+  fs.writeFileSync(runner,`import assert from 'node:assert/strict';import {pathToFileURL} from 'node:url';
+    const disabled=process.argv[3]==='no-wasm';let calls=0;
+    if(disabled)globalThis.WebAssembly=undefined;
+    else {const Native=WebAssembly.Instance;WebAssembly.Instance=function(...args){
+      const instance=Reflect.construct(Native,args);return {exports:{...instance.exports,run(...values){
+        calls++;return instance.exports.run(...values);}}};};}
+    const app=await import(pathToFileURL(process.argv[2]));
+    const reference=await import('data:text/javascript;base64,'+Buffer.from(${JSON.stringify(source)}).toString('base64'));
+    for(const phase of [0,1,3,-1]){assert.equal(app.frame(phase),app.pixels);assert.deepEqual(app.pixels,reference.frame(phase));}
+    assert.equal(calls,disabled?0:4);`);
+  for(const mode of ['native','no-wasm']){
+    const result=spawnSync(process.execPath,[runner,path.join(relocated,built.entryFiles[0]),mode],{encoding:'utf8'});
+    assert.equal(result.status,0,result.stderr);
+  }
+});
+
+test('extracted literal set island publishes cursor changes once on success and source failure',async t=>{
+  const source=`export const run=(a,log)=>{let cursor=0;return {index(){return cursor;},step(n){
+    log.push(cursor);a.set([cursor++,cursor++,cursor++],n);log.push(cursor);return a;
+  }}};`;
+  const app=await application(t,source,{loopIslands:true});
+  assert.equal(regions(app).length,1);
+  assert.deepEqual(regions(app)[0].scalarOutputs,['cursor']);
+  const actual=new Float32Array(4),expected=actual.slice(),log=[],expectedLog=[];
+  const writer=app.app.run(actual,log),oracle=app.reference.run(expected,expectedLog);
+  for(const index of [0,3,1]){
+    if(index===3){
+      assert.throws(()=>writer.step(index),RangeError);assert.throws(()=>oracle.step(index),RangeError);
+    }else{
+      assert.equal(writer.step(index),actual);assert.equal(oracle.step(index),expected);
+    }
+    assert.equal(writer.index(),oracle.index());assert.deepEqual(actual,expected);assert.deepEqual(log,expectedLog);
+  }
+  assert.equal(count(app),2);assert.equal(count(app,'fallbackCalls'),1);
+});

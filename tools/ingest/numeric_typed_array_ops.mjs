@@ -242,13 +242,18 @@ export function compileTypedArrayOperation(node, {
   if (node.arguments.length > (method === 'set' ? 2 : 3) ||
       (method === 'set' && !node.arguments.length))
     fail('Unsupported typed-array bulk argument count', node);
-  const source = method === 'set' ? resolveArray(node.arguments[0]) : receiver;
-  if (!source) fail('TypedArray.set requires a closed typed-array source', node);
+  const record = method === 'set' && node.arguments[0].type === 'ArrayExpression' ? node.arguments[0] : null;
+  // Dense literals create own data properties. Holes and spreads can invoke
+  // inherited getters/iterators and must keep the original allocation and call.
+  if (record && (record.elements.length > 64 || record.elements.some(element => !element || element.type === 'SpreadElement')))
+    fail('TypedArray.set requires a dense literal record of at most 64 Numbers', record);
+  const source = method === 'set' && !record ? resolveArray(node.arguments[0]) : null;
+  if (method === 'set' && !record && !source) fail('TypedArray.set requires a closed typed-array source or numeric literal record', node);
   control.methods.add(method);
   control.recordLoop(node, loopDepth + 1, owner?.name ?? null);
   if (owner) owner.loopDepth = Math.max(owner.loopDepth, loopDepth + 1);
   receiver.mark({read:true, write:true});
-  if (method === 'set') source.mark({read:true});
+  if (source) source.mark({read:true});
   // Reference setup may evaluate range/selector helpers. Snapshot the receiver
   // before evaluating set's source, and the source before its scalar offset.
   const code = [...(receiver.setup ?? [])];
@@ -283,12 +288,29 @@ export function compileTypedArrayOperation(node, {
     ...get(index), ...number(1), 0xa0, ...set(index), 0x0c, 0, 0x0b, 0x0b];
 
   if (method === 'set') {
-    code.push(...(source.setup ?? []));
-    const fromPtr = save([...arrayPointer(source), 0xb8]), count = save([...arrayLength(source), 0xb8]);
+    // Evaluate the complete record before the offset and before any destination
+    // write. Its components may read aliased storage or mutate staged state.
+    const fields = record?.elements.map(element => save(expression(element)));
+    if (source) code.push(...(source.setup ?? []));
+    const fromPtr = source ? save([...arrayPointer(source), 0xb8]) : null;
+    const count = save(source ? [...arrayLength(source), 0xb8] : number(fields.length));
     const offset = arg(1, number(0));
     code.push(...integer(offset), ...trapUnless([...get(offset), ...number(0), 0x66,
       ...get(offset), ...get(count), 0xa0, ...get(length), 0x65, 0x71]),
       ...control.charge(get(count)));
+    if (record) {
+      const index = allocateLocal();
+      for (const [field, value] of fields.entries()) {
+        // The host's ordinary Array representation may quiet/canonicalize a
+        // noncanonical NaN before a float store. Preserve its exact bytes by
+        // taking the existing private transaction fallback for that rare case.
+        if (receiver.type === 'f32[]' || receiver.type === 'f64[]')
+          code.push(...trapUnless([...get(value), ...get(value), 0x61]));
+        code.push(...get(offset), ...number(field), 0xa0, ...set(index),
+          ...store(ptr, index, receiver.type, get(value)));
+      }
+      return code;
+    }
     const index = save(number(0));
     if (source.type === receiver.type) code.push(...copy(fromPtr, index, offset, count, receiver.type));
     else {

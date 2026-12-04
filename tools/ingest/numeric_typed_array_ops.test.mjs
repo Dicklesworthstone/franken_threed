@@ -818,3 +818,89 @@ test('search admission keeps Boolean arithmetic, mixed result types and general 
   assert.throws(()=>compile('function run(a){return a.some(value=>positive(value)+1);}',
     ['f64[]'],{helperSources:new Map([['positive',helper]])}));
 });
+
+for (const [Type, type] of types) {
+  test(`${Type.name}: dense literal set snapshots every field before the offset and writes`, () => {
+    const source = `function run(a, offset, value) {
+      a.set([a[1], a[0], value, ++a[4]], (a[1] = a[4], offset));
+    }`;
+    const reference = Function('return (' + source + ')')();
+    const {artifact, kernel} = compile(source, [type, 'f64', 'f64'], {runtime: {fallback: reference}});
+    assert.deepEqual(artifact.manifest.typedArrayMethods, ['set']);
+    const input = [-0, -0.5, 127.5, 126.5, 255.5, 1/3, 2**32 + 1, Infinity];
+    for (const value of input) {
+      const actual = new Type([4, 13, -1, 17, 255, 12]);
+      const expected = actual.slice();
+      kernel.run(actual, 0.75, value); reference(expected, 0.75, value);
+      assert.deepEqual(new Uint8Array(actual.buffer), new Uint8Array(expected.buffer));
+    }
+    assert.equal(kernel.diagnostics.wasmCalls, input.length);
+    assert.equal(kernel.diagnostics.fallbackCalls, 0);
+  });
+}
+
+test('literal set preserves receiver capture and element/offset mutations through helper calls', () => {
+  const helper = 'function write(a, b, cursor) { a.set([b[cursor++]++, a[cursor], b[cursor]], (b[cursor] += 5, cursor - 1)); }';
+  const source = 'function run(out, src) { write(out.subarray((src[0] += 1, 1)), src, 0); }';
+  const {kernel} = compile(source, ['f64[]', 'f64[]'], {helperSources: new Map([['write', helper]])});
+  const reference = Function(helper + ';return (' + source + ')')();
+  for (const [left, right] of [[0, 1], [1, 0], [1, 1]]) {
+    const actual = new Float64Array([3, 5, 7, 11, 13, 17]), expected = actual.slice();
+    kernel.run(actual.subarray(left), actual.subarray(right));
+    reference(expected.subarray(left), expected.subarray(right));
+    assert.deepEqual(actual, expected);
+  }
+  assert.equal(kernel.diagnostics.wasmCalls, 3);
+});
+
+test('empty and oversized literal writes preserve offset checks and exactly-once source errors', () => {
+  for (const fields of ['', '++a[0], a[1]++, 7']) {
+    const source = 'function run(a,n){a[0]+=2;a.set([' + fields + '],(a[1]+=3,n));}';
+    const reference = Function('return (' + source + ')')();
+    let calls = 0;
+    const {kernel} = compile(source, ['f64[]','f64'], {runtime: {fallback(...args) { calls++; return reference(...args); }}});
+    for (const offset of [-Infinity, -1, 3, Infinity]) {
+      const actual = new Float64Array([7, 11]), expected = actual.slice();
+      assert.throws(() => kernel.run(actual,offset), RangeError);
+      assert.throws(() => reference(expected,offset), RangeError);
+      assert.deepEqual(actual, expected);
+    }
+    assert.equal(calls, 4);
+    if (!fields.length) {
+      const actual = new Float64Array([1, 2]); kernel.run(actual,2);
+      assert.deepEqual(actual, new Float64Array([3,5]));
+      assert.equal(kernel.diagnostics.wasmCalls,1);
+    }
+  }
+});
+
+test('literal float NaN representations preserve the actual host Array to typed-array conversion', () => {
+  for (const [Type, type] of types.slice(0,2)) {
+    const source = 'function run(out, src) {out[0]+=1;out.set([src[0],src[1]],1);}';
+    const reference = Function('return (' + source + ')')();
+    const {kernel} = compile(source,[type,'f64[]'],{runtime:{fallback:reference}});
+    const bits = new BigUint64Array([0x7ff0000000000001n,0xfff8123456789abcn]);
+    const input = new Float64Array(bits.buffer), actual = new Type([1,2,3]), expected=actual.slice();
+    kernel.run(actual,input); reference(expected,input);
+    assert.deepEqual(new Uint8Array(actual.buffer), new Uint8Array(expected.buffer));
+    assert.equal(kernel.diagnostics.fallbackCalls,1);
+  }
+});
+
+test('record writes charge their element count, guard the source method, and retain literal identity on fallback', () => {
+  const source = 'function run(a,n){a[0]+=1;a.set([++a[0], a[1], n], 1);}';
+  const reference = Function('return (' + source + ')')();
+  for (const limit of [2,3]) {
+    const {kernel} = compile(source,['f64[]','f64'],{maxIterations:limit,runtime:{fallback:reference}});
+    const actual = new Float64Array([1,2,3,4]),expected=actual.slice();
+    kernel.run(actual,8);reference(expected,8);assert.deepEqual(actual,expected);
+    assert.equal(kernel.diagnostics.wasmCalls, Number(limit === 3));
+    const records = [];
+    actual.set = function(record,offset) { records.push(record); assert.equal(this,actual); assert.equal(offset,1); };
+    kernel.run(actual,9);kernel.run(actual,9);
+    assert.deepEqual(records,[[5,3,9],[7,3,9]]);
+    assert.notEqual(records[0],records[1]);assert.ok(records.every(Array.isArray));
+  }
+  for (const fields of ['1,,3','...a','{x:1}',Array(65).fill('1').join(',')])
+    assert.throws(() => compileNumericCandidate('function run(a){a.set(['+fields+']);}',{parameterTypes:['f64[]']}));
+});

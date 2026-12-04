@@ -56,6 +56,25 @@ identities across chunks. The generated application needs only the existing
 self-contained runtime and dispatcher assets; the bulk emitter is build-time
 code, not another shipping interpreter or host adapter.
 
+## Writing geometry, pixel and uniform records
+
+A dense array literal passed directly to `set` can contribute up to 64
+closed Number expressions. For example, a procedural texture loop can write
+`pixels.set([r, g, b, 255], (y * width + x) * 4)`. The compiler captures
+the destination view, evaluates every component from left to right into Wasm
+locals, then evaluates the offset and checks the entire record fits. Stores
+perform the normal conversion for the destination's typed-array layout. An
+aliased component therefore sees earlier component expressions' effects, and
+the destination receives the values captured before any of its record writes.
+
+This applies in compiled functions, helpers and extracted callback loops.
+The existing method guard preserves the real array and original call for
+overridden methods. Holes, spreads and arbitrary array-like inputs retain
+source execution. A NaN component targeting floating-point storage also uses
+source execution, preserving the host array's NaN payload representation.
+Bounds and work-budget failures retain the original invocation's partial
+effects and exception behavior.
+
 ## Borrowed windows in bulk calls
 
 Inline `subarray` windows and conditional array references can be receivers of
