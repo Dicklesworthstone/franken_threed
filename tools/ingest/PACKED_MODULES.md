@@ -1364,9 +1364,14 @@ await context.audioWorklet.addModule(new URL('./dsp/processor.js', import.meta.u
 const processor = new AudioWorkletNode(context, 'my-processor');
 ```
 
-Direct AudioContext and OfflineAudioContext constructions and same-block
-constant context bindings are recognized. Document-relative string arguments
-resolve from the document base. Module-relative URL arguments resolve from the
+Direct AudioContext and OfflineAudioContext constructions and constant context
+bindings are recognized. In ES modules, setup functions, interaction callbacks,
+methods and nested blocks can use an enclosing context without losing the
+processor closure. A nearer parameter, declaration, catch/loop binding or class
+name still selects its own receiver; mutable or customized receivers retain
+their original host route. Classic scripts keep the same-block binding rule.
+Document-relative string arguments resolve from the document base.
+Module-relative URL arguments resolve from the
 calling module. The options and the returned Promise stay under host control.
 Different processor entries share the same imported DSP module identity within
 a context. Multi-file builds support static cycles; the standalone export

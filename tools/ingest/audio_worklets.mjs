@@ -1,6 +1,7 @@
-/** Source-owned Web Audio worklet calls. Direct constructions and same-block
- * immutable bindings preserve the original host receiver. */
+/** Source-owned Web Audio worklet calls. Direct constructions and immutable
+ * lexical context bindings preserve the original host receiver. */
 import * as walk from 'acorn-walk';
+import {isIdentifierShadowedAtAncestors} from './ast_analyzer.mjs';
 
 export const audioWorkletMethod = 'AudioWorklet.addModule';
 
@@ -66,12 +67,26 @@ export function findAudioWorkletCalls(ast, boundAt, onUnknown) {
       const scope = parents.findLast(item => ['BlockStatement', 'Program', 'SwitchStatement', 'CatchClause',
         'ForStatement', 'ForInStatement', 'ForOfStatement', 'StaticBlock', 'FunctionExpression',
         'FunctionDeclaration', 'ArrowFunctionExpression', 'ClassExpression', 'ClassDeclaration'].includes(item.type));
-      calls.push({node, receiver, scope});
+      calls.push({node, receiver, scope, parents: parents.slice()});
     },
   });
   const mutated = calls.length > 0 && mayMutateAudioWorklet(ast);
-  return calls.flatMap(({node, receiver, scope}) => {
-    const host = constructor(receiver) ?? (receiver.type === 'Identifier' && bindings.get(scope)?.get(receiver.name));
+  return calls.flatMap(({node, receiver, scope, parents}) => {
+    let host = constructor(receiver);
+    if (!host && receiver.type === 'Identifier') {
+      // ES module closures retain their original lexical context. Resolve the
+      // nearest proven construction, then reject any intervening parameter,
+      // local/hoisted declaration, catch binding, class name or loop binding.
+      // Classic scripts retain their conservative same-block route: sloppy
+      // eval and Annex B declarations can introduce additional bindings.
+      if (ast.sourceType !== 'module') host = bindings.get(scope)?.get(receiver.name);
+      else for (let index = parents.length - 1; index >= 0; index--) {
+        const candidate = bindings.get(parents[index])?.get(receiver.name);
+        if (!candidate) continue;
+        if (!isIdentifierShadowedAtAncestors(receiver.name, parents.slice(index + 1))) host = candidate;
+        break;
+      }
+    }
     if (host && !mutated && !boundAt(node, audioWorkletMethod)) return [{node, host}];
     onUnknown?.(node);
     return [];
