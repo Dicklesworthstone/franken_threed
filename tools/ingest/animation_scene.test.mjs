@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createAnimationPlayer } from "./animation_runtime.mjs";
+import { createAnimationController } from "./animation_controller.mjs";
 import { createGpuAnimationScene } from "./animation_scene.mjs";
 
 const identity = () => [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
@@ -169,6 +170,40 @@ function deviceSpy() {
   return d;
 }
 const frame = () => ({ colorView: {}, depthView: {}, viewProjection: identity() });
+
+test("a borrowed controller retains actions and playback through device loss and scene reconstruction", async () => {
+  const p = pose(), controller = createAnimationController(p), action = controller.createAction(0).play();
+  const first = deviceSpy(), scene = await createGpuAnimationScene(first, p, drawables(), {controller});
+  assert.equal(scene.controller, controller);
+  scene.update(0.5); scene.render(frame()); await scene.whenIdle();
+  const version = p.version, time = controller.time, actionTime = action.time;
+  first.lose();
+  await assert.rejects(scene.whenIdle());
+  scene.dispose();
+  assert.equal(controller.disposed, false); assert.equal(action.disposed, false); assert.equal(p.disposed, false);
+  assert.equal(controller.time, time); assert.equal(p.version, version);
+  const second = deviceSpy(), replacement = await createGpuAnimationScene(second, p, drawables(), {controller});
+  assert.equal(replacement.controller, controller); assert.equal(replacement.poseVersion, version);
+  assert.equal(controller.time, time); assert.equal(action.time, actionTime);
+  replacement.render(frame()); replacement.update(0.25); await replacement.whenIdle();
+  assert.equal(controller.time, 0.75); assert.equal(action.time, 0.75);
+  replacement.dispose(); assert.equal(action.disposed, false);
+  controller.dispose(); p.dispose();
+});
+
+test("borrowed controller admission and failed reconstruction preserve caller CPU state", async () => {
+  const p = pose(), controller = createAnimationController(p), other = createAnimationController(pose());
+  for (const selected of [other, {}, {pose:p}, {pose:p, update(){}, disposed:true}]) {
+    const d = deviceSpy();
+    await assert.rejects(createGpuAnimationScene(d, p, drawables(), {controller:selected}), code("ANIMATION_SCENE_CONTROLLER"));
+    assert.equal(d.buffers.length, 0);
+  }
+  await assert.rejects(createGpuAnimationScene(deviceSpy(), p, drawables(), {controller,maxBytes:1}));
+  assert.equal(controller.disposed, false); assert.equal(p.disposed, false);
+  controller.createAction(0).play(); controller.update(0.25);
+  assert.equal(controller.time, 0.25);
+  other.dispose(); other.pose.dispose(); controller.dispose(); p.dispose();
+});
 
 test("real controller advances once while every mesh uploads before the render pass", async () => {
   const p = pose(),

@@ -212,11 +212,86 @@ depth and sample-count conflicts are errors, not silently repaired settings. The
 separate original `three_canvas.mjs` factories retain their existing behavior;
 recovery is explicitly selected, not enabled by a global renderer patch.
 
+## Retained animation playback
+
+`createRecoverableGpuAnimationCanvas` and
+`createRecoverableGpuAnimationHdrCanvas` rebuild the existing GPU animation
+scene while borrowing the application's **same controller and pose**. Actions,
+playheads, fades, warps, schedules, marker events and root-motion state retain
+their identities. The application still advances its own clock:
+
+```js
+import {createPlayer, createAnimationController,
+  createRecoverableGpuAnimationCanvas} from './gpu_playback.mjs';
+
+const pose = createPlayer();
+const controller = createAnimationController(pose);
+const action = controller.createAction(0).play();
+const view = await createRecoverableGpuAnimationCanvas(canvas, controller, drawables, {
+  scene: {deformationBatch: true},
+  target: {sampleCount: 4, depthFormat: 'depth32float'},
+  maxRecoveryAttempts: 3,
+});
+
+// In the application's existing frame loop:
+controller.update(deltaSeconds);
+view.render(viewProjection, {lighting, clearColor: [0, 0, 0, 1]});
+
+// In its existing device-loss handler:
+await view.whenLost();
+await view.recover();
+view.render(viewProjection, {lighting}); // same action and current pose
+```
+
+The first `render` argument is a 16-element world-to-WebGPU-clip matrix, supplied
+as an array or typed array. The second holds the existing scene frame settings,
+including lighting, clear values, viewport and scissor. HDR output overrides
+also belong in that second argument. The canvas supplies its own attachments
+and draws; replacing those, or passing a second view-projection matrix in the
+frame settings, is rejected. The matrix is captured before a pose upload.
+
+Construction and each explicit `recover()` rebuild pipelines, skin/morph input
+and output buffers, material/index buffers, and optional derived shadow targets.
+They upload the current pose without calling `controller.update()`, emitting new
+controller events, or replaying a displayed frame. After an ordinary application
+update, `render()` uploads a changed pose before drawing; `await view.prepare()`
+can upload it earlier. Unchanged pose versions do not trigger extra deformation.
+Keep the pose stable while asynchronous construction/reconstruction is pending;
+the underlying scene rejects a version change during initialization.
+
+The caller retains the drawables array and its CPU geometry/material sources.
+Reconstruction reads their current values. Scene budgets, renderer settings,
+LOD groups and shadow configuration are captured before initial acquisition.
+Device-local draw caches and LOD hysteresis are recreated; this is playback
+state preservation, not a checkpoint of every renderer history. GPU-only
+simulation data, accumulated frame contents and externally discarded source
+data are not restored.
+
+Material texture descriptors contain native views and samplers. These convenience
+factories reject such bindings before initial acquisition and again on every
+reconstruction, including bindings added while the device was lost. For textured
+applications, use the generic reconstruction factory, rebuild bindings for each
+new device, and pass `{controller}` to `createGpuAnimationScene`:
+
+```js
+const scene = await createGpuAnimationScene(device, controller.pose, freshDrawables, {
+  controller,
+  renderer: attachments,
+});
+```
+
+That option borrows a live controller for the exact supplied pose. Ordinary
+scene construction still creates and owns its default controller. Borrowed
+controllers and poses survive scene disposal, failed initialization, native
+device loss, failed retries and late cancelled construction. The caller must
+dispose them when the application ends. Per-frame native environment/shadow
+bindings remain caller-supplied and must belong to the current device.
+
 ## Generated-package deployment
 
 The build API's `canvasRecovery:true` switch requires `webgpu:true`. It exports
-both generic recovery factories from `gpu_playback.mjs` and includes their direct
-and HDR dependencies. With `threeScene:true`, it also exports both source recovery
+the generic and retained-animation recovery factories from `gpu_playback.mjs`
+and includes their direct and HDR dependencies. With `threeScene:true`, it also exports both source recovery
 factories. The new switch does not itself enable IBL, background rendering,
 external HDR decoding, retained Three components, or native services at import:
 
@@ -241,7 +316,9 @@ entry points, not how the application starts a canvas or chooses to recover it.
 node --test tools/ingest/gpu_canvas_recovery.test.mjs \
   tools/ingest/gpu_hdr_canvas_recovery.test.mjs \
   tools/ingest/three_canvas_recovery.test.mjs \
-  tools/ingest/gpu_canvas_recovery.package.test.mjs
+  tools/ingest/gpu_canvas_recovery.package.test.mjs \
+  tools/ingest/animation_scene.test.mjs \
+  tools/ingest/animation_canvas_recovery.test.mjs
 ```
 
 Tests execute the production recovery manager, device negotiator and canvas
@@ -259,3 +336,16 @@ and import its emitted entry to render, lose, reconstruct and resume. Their mode
 decoder/pose metadata and unrelated mesh/source factory remain explicit fixtures.
 Artifact hashing, exact/one-byte-short budget admission and feature isolation are
 checked. These tests do not claim native GPU pixels or full Three.js scene coverage.
+
+The animation tests execute the real player, controller, GPU deformer, draw
+renderer and recovery owner. They retain actions with active fades/warps across
+loss, observe edited CPU geometry on reconstruction, check borrowed device
+ownership and late construction cancellation, and execute the actual generated
+package after relocation. The older source/generic packaging fixture is separate.
+
+`tests/e2e/bridge/animation_recovery.mjs` exercises the native browser path using
+`GPUDevice.destroy()` to produce an observed `destroyed` loss. It compares a
+skinned and morphed scene before/after reconstruction and its next animation
+update against uninterrupted execution, in direct and four-sample HDR canvases.
+It checks fresh adapter/device acquisition and retained clocks/events. This
+injection does not emulate spontaneous hardware loss or establish performance.

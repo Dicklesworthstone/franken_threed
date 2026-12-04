@@ -138,7 +138,8 @@ function decodeDataUri(uri) {
  * for direct or whole-image tone-mapped canvas presentation;
  * device/canvas initialization still happens only when its factory is called.
  * canvasRecovery:true with webgpu:true packages explicit device-loss reconstruction
- * for direct/HDR factories. Add threeScene:true for recoverable source canvases.
+ * for direct/HDR factories and animation canvases with retained playback state.
+ * Add threeScene:true for recoverable source canvases.
  * No retry, device, scene, or animation clock is started by importing a package.
  * See GPU_CANVAS_RECOVERY.md for retained-source and borrowed-binding constraints.
  * import { createPlayer } from './animation.mjs'; const p=createPlayer();
@@ -422,11 +423,12 @@ export {fitAnimationShadowView,animationShadowWorldBounds} from './animation_sha
     // Direct and HDR reconstruction share the existing owners. Map insertion
     // deduplicates these modules when threeScene already included them.
     for (const name of ["gpu_canvas_recovery.mjs", "gpu_canvas.mjs", "gpu_canvas_renderer.mjs",
-      "gpu_hdr_canvas.mjs", "gpu_render_target.mjs", "animation_output.mjs"]) {
+      "gpu_hdr_canvas.mjs", "gpu_render_target.mjs", "animation_output.mjs", "animation_canvas_recovery.mjs"]) {
       outputs.set(name, fs.readFileSync(new URL("./" + name, import.meta.url), "utf8"));
     }
     outputs.set("gpu_playback.mjs", outputs.get("gpu_playback.mjs") +
-      "export {createRecoverableGpuCanvasRenderer,createRecoverableGpuHdrCanvasRenderer} from './gpu_canvas_recovery.mjs';\n");
+      "export {createRecoverableGpuCanvasRenderer,createRecoverableGpuHdrCanvasRenderer} from './gpu_canvas_recovery.mjs';\n" +
+      "export {createRecoverableGpuAnimationCanvas,createRecoverableGpuAnimationHdrCanvas} from './animation_canvas_recovery.mjs';\n");
     if (threeScene) {
       outputs.set("three_canvas_recovery.mjs", fs.readFileSync(new URL("./" + "three_canvas_recovery.mjs", import.meta.url), "utf8"));
       outputs.set("gpu_playback.mjs", outputs.get("gpu_playback.mjs") +

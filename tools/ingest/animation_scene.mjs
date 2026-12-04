@@ -20,8 +20,10 @@
  *
  * Keep pose and geometry stable until initialization resolves. An observed pose
  * version change during initialization cancels the construction and releases
- * everything created so far. Scene disposal owns its controller, draw resources
- * and deformers, never the borrowed pose/device/attachments. maxBytes bounds
+ * everything created so far. Scene disposal owns its default controller, draw
+ * resources and deformers, never the borrowed pose/device/attachments. Supplying
+ * controller borrows that exact player's controller, retaining its actions and
+ * clock across device-local scene reconstruction. maxBytes bounds
  * owned GPU buffers (not driver pipelines, CPU pose arrays or caller textures).
  * Drawable material fields match renderer.addMesh: texCoords, vertexColors,
  * baseColorTexture, metallicRoughnessTexture, normalTexture, emissiveTexture, occlusionTexture,
@@ -98,6 +100,7 @@ const TEXTURE_FIELDS = ['baseColorTexture', 'metallicRoughnessTexture', 'normalT
 const COAT_FIELDS = ['clearcoatFactor', 'clearcoatRoughnessFactor', 'clearcoatNormalScale'];
 
 export async function createGpuAnimationScene(device, pose, drawables, {
+  controller: suppliedController = null,
   deformationBatch = false, rigidGeometry = false, shadow = null, lod = null, sortObjects = true, frustumCulling = false, maxBoundsBytes = 16*1024*1024, maxBoundsComponents = 16777216, renderer: renderOptions = {}, deformer: deformOptions = {}, maxMeshes = 256, maxBytes = 256 * 1024 * 1024,
 } = {}) {
   if (!Number.isSafeInteger(maxMeshes) || maxMeshes < 1 || maxMeshes > 4096 ||
@@ -107,7 +110,10 @@ export async function createGpuAnimationScene(device, pose, drawables, {
   if (typeof rigidGeometry !== 'boolean') fail('ANIMATION_SCENE_RIGID', 'rigidGeometry must be boolean');
   if (typeof sortObjects !== 'boolean') fail('ANIMATION_SCENE_SORT', 'sortObjects must be boolean');
   if (typeof frustumCulling !== 'boolean' || (frustumCulling && (!Number.isSafeInteger(maxBoundsBytes) || maxBoundsBytes < 1 || !Number.isSafeInteger(maxBoundsComponents) || maxBoundsComponents < 1))) fail('ANIMATION_SCENE_CULL', 'Invalid frustum culling options');
-  const controller = createAnimationController(pose), initialVersion = pose.version;
+  if (suppliedController !== null && (!suppliedController || suppliedController.pose !== pose ||
+      suppliedController.disposed !== false || typeof suppliedController.update !== 'function'))
+    fail('ANIMATION_SCENE_CONTROLLER', 'Lend a live animation controller for this exact pose');
+  const controller = suppliedController ?? createAnimationController(pose), initialVersion = pose.version;
   const deformers = [], computeDeformers = [], rigidDeformers = [], meshes = [], ordering = [];
   let rigidApi, rigidPool, deformationStats = null;
   const deformationTotal = () => deformationBytes + (rigidPool?.bufferBytes ?? 0);
@@ -127,7 +133,9 @@ export async function createGpuAnimationScene(device, pose, drawables, {
     sceneShadows?.dispose(); drawOrder?.dispose(); lodState?.dispose(); lodStats = null; deformationStats = null;
     for (const mesh of meshes) mesh.dispose();
     for (const gpu of deformers) gpu.dispose();
-    rigidPool?.dispose(); renderer?.dispose(); controller.dispose(); deformationBytes = 0;
+    rigidPool?.dispose(); renderer?.dispose();
+    if (suppliedController === null) controller.dispose();
+    deformationBytes = 0;
   }
   function failGroup(error) { terminal ??= error; release(); throw terminal; }
   function live() {
