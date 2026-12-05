@@ -20,6 +20,16 @@ function image(options = {}) {
     }, destroy() { this.destroyed++; }};
 }
 const sampled = texture => ({texture, isSampledTexture: true});
+function integerTexture(native) {
+  const texture = new T.ExternalTexture(native), [, channels, , sign] = /^(r|rg|rgba)(8|16|32)(sint|uint)$/.exec(native.format);
+  // The source builder selects i32/u32 shader components from these public
+  // types, independently of the imported image's eight/sixteen-bit storage.
+  texture.type = sign === 'sint' ? T.IntType : T.UnsignedIntType;
+  texture.format = {r: T.RedIntegerFormat, rg: T.RGIntegerFormat, rgba: T.RGBAIntegerFormat}[channels];
+  texture.minFilter = texture.magFilter = T.NearestFilter;
+  texture.generateMipmaps = false;
+  return texture;
+}
 function fixture(t, limits = {}) {
   const device = textureDevice(); device.features = new Set();
   let pool;
@@ -117,6 +127,41 @@ test('external imports validate source 2D sampling without adopting other native
   const lease = f.inputs.captureBinding(sampled(texture));
   assert.throws(() => f.inputs.copyShape(lease), {code: 'THREE_COMPUTE_TEXTURE_COPY'});
   f.inputs.release(lease); assert.equal(f.device.textures.length, 0);
+});
+
+test('external integer imports retain signed and unsigned R/RG/RGBA storage at every native bit width', async t => {
+  const f = fixture(t), natives = [];
+  for (const channels of ['r', 'rg', 'rgba']) for (const bits of [8, 16, 32]) for (const sign of ['sint', 'uint']) {
+    const native = image({format: `${channels}${bits}${sign}`, usage: 7}), texture = integerTexture(native);
+    natives.push(native);
+    const description = inspectThreeTexture(texture, T, {nativeMedia: true});
+    assert.equal(description.format, native.format); assert.equal(description.sampleType, sign);
+    assert.equal(description.integral, true); assert.equal(description.bytes, 0);
+    const lease = f.inputs.captureBinding(sampled(texture));
+    assert.deepEqual(f.inputs.layout(lease), {texture: {sampleType: sign, viewDimension: '2d', multisampled: false}});
+    assert.equal(f.inputs.resolve(lease).texture, native);
+    assert.equal(f.inputs.copyShape(lease).format, native.format);
+    f.inputs.release(lease); texture.dispose();
+  }
+  await f.inputs.whenIdle();
+  assert.equal(f.device.textures.length, 0); assert.equal(f.device.textureWrites.length, 0);
+  assert.ok(natives.every(native => native.destroyed === 0));
+});
+
+test('integer native imports reject mismatched shader types, conversion metadata and filtering before allocation', t => {
+  const f = fixture(t);
+  for (const change of [
+    {type: T.IntType}, {type: T.UnsignedByteType}, {format: T.RGBAFormat},
+    {normalized: true}, {colorSpace: T.SRGBColorSpace}, {colorSpace: T.LinearSRGBColorSpace},
+    {compareFunction: T.LessCompare}, {magFilter: T.LinearFilter}, {minFilter: T.NearestMipmapLinearFilter},
+  ]) {
+    const native = image({format: 'rgba16uint'}), texture = Object.assign(integerTexture(native), change);
+    assert.throws(() => f.inputs.captureBinding(sampled(texture)), /THREE_(?:COMPUTE_)?TEXTURE_(?:FORMAT|SAMPLER)/);
+    texture.dispose(); assert.equal(native.destroyed, 0);
+  }
+  const float = new T.ExternalTexture(image()); float.type = T.UnsignedIntType; float.format = T.RGBAIntegerFormat;
+  assert.throws(() => f.inputs.captureBinding(sampled(float)), /TEXTURE_FORMAT/);
+  assert.equal(f.device.textures.length, 0); assert.equal(f.device.textureWrites.length, 0);
 });
 
 test('failed view creation, capture rollback and device loss never destroy borrowed GPU textures', async t => {
@@ -283,4 +328,56 @@ test('public native renderer shares an external mip image between material drawi
   const canonical = code => code.replace(/nodeUniform\d+/g, 'nodeUniform');
   assert.equal(canonical(draws[0].pipeline.fragment.module.code), canonical(source.fragmentShader));
   f.renderer.dispose(); assert.equal(native.destroyed, 0);
+});
+
+for (const format of ['r8uint', 'rgba16sint', 'rg32sint', 'rgba32uint'])
+test(`${format} imported pixels share native graphics, typed compute and copy ownership`, async t => {
+  const f = rendererFixture(t), native = image({format, usage: 7}), texture = integerTexture(native), N = T.TSL;
+  const material = new T.NodeMaterial(); material.fragmentNode = N.vec4(N.textureLoad(texture, N.ivec2(0), 1));
+  const object = new T.Mesh(new T.PlaneGeometry(), material), scene = new T.Scene(); scene.add(object);
+  const camera = new T.PerspectiveCamera(50, 1, .1, 20); camera.position.z = 4;
+  const signed = format.endsWith('sint'), component = signed ? 'i32' : 'u32';
+  const output = new T.StorageBufferAttribute(signed ? new Int32Array(4) : new Uint32Array(4), 4);
+  const values = N.storage(output, signed ? 'ivec4' : 'uvec4', 1);
+  const kernel = N.Fn(() => { values.element(0).assign(N.textureLoad(texture, N.ivec2(0), 1)); })().compute(1);
+  const copiedNative = image({format, usage: 7}), copied = integerTexture(copiedNative);
+  texture.image = {width: native.width, height: native.height};
+  t.after(() => { kernel.dispose(); texture.dispose(); copied.dispose(); object.geometry.dispose(); material.dispose(); });
+  await f.renderer.init(); f.renderer.initTexture(texture);
+  await f.renderer.renderAsync(scene, camera); await f.renderer.computeAsync(kernel);
+  f.renderer.copyTextureToTexture(texture, copied, copyBox(0, 0, 2, 1), null, 1, 1);
+  await f.renderer.waitForGPU();
+  const draws = f.device.snapshots.flat().filter(draw => draw.pipeline.vertex.entryPoint === 'main');
+  assert.equal(draws.length, 1); assert.equal(f.computes.length, 1);
+  const resources = groups => [...groups.values()].flatMap(value => (value.group ?? value).entries.map(entry => entry.resource));
+  const drawn = resources(draws[0].groups).find(resource => resource?.texture === native);
+  assert.ok(drawn); assert.equal(resources(f.computes[0].groups).find(resource => resource?.texture === native), drawn);
+  const fragment = draws[0].pipeline.fragment.module.code, compute = f.computes[0].pipeline.compute.module.code;
+  for (const code of [fragment, compute]) {
+    assert.ok(code.includes(`texture_2d<${component}>`)); assert.match(code, /textureLoad/);
+    assert.doesNotMatch(code, /textureSample|:\s*sampler\b/);
+  }
+  assert.ok(compute.includes(`array< vec4<${component}> >`), 'compute storage keeps integer shader values');
+  const source = new T.WGSLNodeBuilder(object, f.renderer); source.scene = scene; source.camera = camera; source.build();
+  const canonical = code => code.replace(/nodeUniform\d+/g, 'nodeUniform');
+  assert.equal(canonical(fragment), canonical(source.fragmentShader));
+  assert.equal(f.copies.length, 1); assert.equal(f.copies[0].source.texture, native);
+  assert.equal(f.copies[0].destination.texture, copiedNative); assert.deepEqual(f.copies[0].size, [2, 1, 1]);
+  assert.equal(f.renderer._getSampledTextureInputs().diagnostics.snapshotBytes, 0);
+  assert.ok(!f.textures.includes(native)); assert.ok(!f.textures.includes(copiedNative));
+  f.renderer.dispose(); assert.equal(native.destroyed + copiedNative.destroyed, 0);
+});
+
+test('integer external copy destinations cannot generate filtered mipmaps or reinterpret signedness', async t => {
+  const f = rendererFixture(t), native = image({format: 'rgba16uint', usage: 2 | 4 | 16});
+  const texture = integerTexture(native); texture.generateMipmaps = true;
+  const signed = integerTexture(image({format: 'rgba16sint', usage: 7}));
+  const unsigned = integerTexture(image({format: 'rgba16uint', usage: 7}));
+  signed.image = unsigned.image = {width: 8, height: 4};
+  t.after(() => { texture.dispose(); signed.dispose(); unsigned.dispose(); });
+  await f.renderer.init();
+  const allocated = f.textures.length, owner = f.renderer._getSampledTextureInputs();
+  assert.throws(() => owner.captureCopyDestination(texture), /Generated sampled mips/);
+  assert.throws(() => f.renderer.copyTextureToTexture(signed, unsigned), {code: 'THREE_STORAGE_COPY_FORMAT'});
+  assert.equal(f.copies.length, 0); assert.equal(f.textures.length, allocated);
 });

@@ -2315,8 +2315,15 @@ This slice admits single-sample, single-layer 2D color with `TEXTURE_BINDING`
 usage: normalized byte R/RG/RGBA/BGRA and 16/32-bit floating-point R/RG/RGBA
 storage, including the native RGBA/BGRA sRGB formats. Float32 linear sampling
 requires `float32-filterable`; native mip levels remain available to explicit
-TSL level selection. Other dimensions and integer/depth imports remain outside
-this profile.
+TSL level selection. Signed and unsigned R/RG/RGBA integer storage at 8, 16 or
+32 bits per component is also admitted for authored `textureLoad()` graphics and
+compute inputs. Set the public `type` to `IntType` or `UnsignedIntType` to match
+the native signedness, the corresponding integer `format`, nearest filtering
+and `NoColorSpace`. The pinned builder widens integer texels to `i32`/`u32`
+shader values without floating-point conversion, including when the native
+storage uses eight or sixteen bits. Normalization, color transfer and filtered
+integer mip generation are rejected. Other dimensions and depth imports remain
+outside this profile.
 
 Pinned r186 initializes an external texture at version zero. Reassigning
 `sourceTexture` without disposal keeps the previously imported handle, and
@@ -2347,7 +2354,10 @@ perform no automatic upload or mip generation.
 `three_external_textures.test.mjs` compares the pinned source lifecycle and
 checks shared graphics/compute bindings, source WGSL, queued handles, sampler
 history, rollback, disposal and device loss. These recording-device checks do
-not establish browser pixels or hardware performance.
+not establish browser pixels or hardware performance. Integer regressions cover
+all eighteen native storage formats and compare the pinned source WGSL through
+graphics, typed compute and source-shaped copies. Every path keeps the caller's
+native image, authored mip levels and disposal ownership.
 
 The direct-module browser comparison in
 `tests/e2e/webgpu_renderer/external_textures.mjs` also passes against pinned r186

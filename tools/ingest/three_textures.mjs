@@ -258,9 +258,19 @@ function textureInspector(T,{
     const levels=integer(texture.mipLevelCount,1,1+Math.floor(Math.log2(Math.max(width,height))),'external mip levels');
     if(width*height>maxPixels)fail('LIMIT','External texture exceeds the pixel capacity');
     const format=texture.format;
-    if(!/^(?:r|rg|rgba)(?:8unorm|16float|32float)$|^(?:rgba|bgra)8unorm-srgb$|^bgra8unorm$/.test(format))
-      fail('FORMAT','External color sampling requires normalized byte or floating-point GPU storage');
-    if(![T.UnsignedByteType,T.HalfFloatType,T.FloatType].includes(t.type)||
+    const integerFormat=/^(?:r|rg|rgba)(?:8|16|32)(sint|uint)$/.exec(format);
+    const integral=integerFormat!==null;
+    if(!integral&&!/^(?:r|rg|rgba)(?:8unorm|16float|32float)$|^(?:rgba|bgra)8unorm-srgb$|^bgra8unorm$/.test(format))
+      fail('FORMAT','External color sampling requires normalized byte, floating-point or integer GPU storage');
+    if(integral){
+      // WGSLNodeBuilder selects the shader component from Texture.type, not
+      // GPUTexture.format. Integer loads widen native 8/16-bit components to
+      // i32/u32 without converting or re-uploading the caller's image.
+      const type=integerFormat[1]==='sint'?T.IntType:T.UnsignedIntType;
+      if(t.type!==type||!integerChannels.has(t.format)||t.normalized===true||
+          t.colorSpace!==T.NoColorSpace||t.compareFunction!=null)
+        fail('FORMAT','External integer metadata requires a matching signed or unsigned source type, integer format and NoColorSpace');
+    }else if(![T.UnsignedByteType,T.HalfFloatType,T.FloatType].includes(t.type)||
         ![T.RedFormat,T.RGFormat,T.RGBAFormat].includes(t.format)||t.compareFunction!=null)
       fail('FORMAT','External color metadata requires a floating-point source sampler');
     integer(t.version,0,Number.MAX_SAFE_INTEGER,'external texture version');
@@ -269,8 +279,10 @@ function textureInspector(T,{
     if(!filter||!mag||mag[2]||!wraps.has(t.wrapS)||!wraps.has(t.wrapT))
       fail('SAMPLER','Unsupported external texture sampling');
     const anisotropy=integer(t.anisotropy,1,16,'anisotropy');
-    const filterable=!format.endsWith('32float')||float32Filterable;
-    if(!filterable&&(mag[0]==='linear'||filter[0]==='linear'||filter[1]==='linear'))
+    const filterable=!integral&&(!format.endsWith('32float')||float32Filterable);
+    if(integral&&(mag[0]!=='nearest'||filter[0]!=='nearest'||filter[1]!=='nearest'))
+      fail('SAMPLER','External integer textures require nearest sampling');
+    if(!integral&&!filterable&&(mag[0]==='linear'||filter[0]==='linear'||filter[1]==='linear'))
       fail('SAMPLER','Linear external float32 sampling requires float32-filterable');
     const sampler={addressModeU:wraps.get(t.wrapS),addressModeV:wraps.get(t.wrapT),
       magFilter:mag[0],minFilter:filter[0],mipmapFilter:filter[1],lodMinClamp:0,lodMaxClamp:32,
@@ -279,7 +291,7 @@ function textureInspector(T,{
     // flipY, premultiplication and generateMipmaps do not upload or alter them.
     return {source:texture,externalTexture:texture,nativeAllocation:'external',native2D:true,
       width,height,levels,layers:1,viewDimension:'2d',cube:false,volume:false,array:false,layered:false,
-      format,viewFormat:format,sampleType:filterable?'float':'unfilterable-float',sampler,
+      format,viewFormat:format,integral,sampleType:integral?integerFormat[1]:filterable?'float':'unfilterable-float',sampler,
       key:JSON.stringify(['external',width,height,levels,format,sampler]),bytes:0,
       data:false,images:[],uploads:[],manual:true,renderable:(texture.usage&16)!==0};
   }

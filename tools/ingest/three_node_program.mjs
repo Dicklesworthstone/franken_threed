@@ -1051,8 +1051,8 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     const integerData = integerType && (dataVolume || texture.isDataArrayTexture === true || typeof three.DataTexture === 'function' &&
       texture instanceof three.DataTexture && texture.isDataTexture === true && !volume) &&
       !texture.isCubeTexture && !target;
-    if (integerType && ((!storage && !integerData && !target) || texture.normalized === true || texture.colorSpace !== three.NoColorSpace))
-      fail('TEXTURE', 'Native integer graphics inputs require unnormalized storage, data or target-owned textures with NoColorSpace');
+    if (integerType && ((!storage && !integerData && !target && !external) || texture.normalized === true || texture.colorSpace !== three.NoColorSpace))
+      fail('TEXTURE', 'Native integer graphics inputs require unnormalized storage, data, external or target-owned textures with NoColorSpace');
     const packed = three.RGBFormat !== undefined && texture.format === three.RGBFormat &&
       (three.UnsignedInt101111Type !== undefined && texture.type === three.UnsignedInt101111Type ||
         three.UnsignedInt5999Type !== undefined && texture.type === three.UnsignedInt5999Type);
