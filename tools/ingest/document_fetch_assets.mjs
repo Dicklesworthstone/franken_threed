@@ -190,7 +190,7 @@ export function collectDocumentFetchAssets(sites, {documentUrl, documentBaseUrl 
   documentRoot = normalizeDocumentRoot(documentRoot);
   const result = new Map(), root = documentRoot ?? path.dirname(fileURLToPath(documentUrl));
   let bytes = 0;
-  for (const site of sites) for (const value of site.admitted ? site.candidates : []) {
+  for (const site of sites) for (const value of site.admitted ? (site.resources ?? site.candidates) : []) {
     if (!isLocalDocumentFetchUrl(value, {documentRoot})) continue;
     // Validate explicit origin-root mappings outside the optional-resource
     // catch: an escaping symlink must not become a silently retained request.

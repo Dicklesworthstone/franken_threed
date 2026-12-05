@@ -10,6 +10,7 @@ import {analyzeDocumentMedia} from './document_media_assets.mjs';
 import {collectDocumentFetchAssets} from './document_fetch_assets.mjs';
 import {buildApplication} from './build_application.mjs';
 import {packHtml} from './pack_html.mjs';
+import {parseSrcsetCandidates, parseSrcsetUrls} from './html_parser.mjs';
 
 const data = source => 'data:text/javascript;base64,' + Buffer.from(source).toString('base64');
 const decode = url => Buffer.from(url.slice(url.indexOf(',') + 1).split('#')[0], 'base64').toString();
@@ -45,6 +46,7 @@ const runner = new URL(data(`
   import path from 'node:path';
   import {registerHooks} from 'node:module';
   import {parentPort,workerData} from 'node:worker_threads';
+  const {parseSrcsetCandidates}=await import(workerData.srcsetParser);
   registerHooks({resolve(specifier,context,next){return next(workerData.imports?.[specifier]??specifier,context);}});
   const events=[], resources=[], pending=[];
   globalThis.mark=value=>events.push(value);
@@ -68,6 +70,14 @@ const runner = new URL(data(`
     get src(){return this.source;}
     set poster(value){this.posterSource=String(value);resource(this,'poster',value);}
     get poster(){return this.posterSource;}
+    set srcset(value){
+      this.sourceSet=String(value);const candidates=parseSrcsetCandidates(this.sourceSet);
+      let shape=this.sourceSet;
+      for(const {start,end} of [...candidates].reverse())shape=shape.slice(0,start)+'<url>'+shape.slice(end);
+      events.push(['srcset',this.tagName,shape]);
+      this.loaded=Promise.all(candidates.map(({url})=>resource(this,'srcset',url))).then(()=>{this.complete=true;this.onload?.();});
+    }
+    get srcset(){return this.sourceSet;}
     decode(){events.push(['decode',this.tagName]);return this.loaded;}
     play(){events.push(['play',this.tagName]);return Promise.resolve();}
     pause(){events.push(['pause',this.tagName]);}
@@ -84,7 +94,7 @@ const runner = new URL(data(`
   parentPort.postMessage({events,result,resources:resources.sort((a,b)=>JSON.stringify(a).localeCompare(JSON.stringify(b)))});
 `));
 async function execute(input) {
-  const thread = new Worker(runner, {workerData: input});
+  const thread = new Worker(runner, {workerData: {...input, srcsetParser: new URL('./html_parser.mjs', import.meta.url).href}});
   let timer;
   try {
     return await new Promise((resolve, reject) => {
@@ -156,7 +166,8 @@ test('mutable, escaped, redefined and open media remain outside native packaging
     `const host=window;const factory=host.document;factory.createElement=custom;const image=document.createElement('img');image.src='a.png'`,
     `document.createElement=custom;const image=document.createElement('img');image.src='a.png'`,
     `const image=new Image();image.src=runtimeURL`,
-    `const image=new Image();image.srcset='a.png 1x, b.png 2x'`,
+    `const image=new Image();image.srcset=runtimeURL`,
+    `const image=new Image();image.srcset='a.png 1x, b.png 2x';observe(image.srcset)`,
   ]) assert.equal(analyzeDocumentMedia(source).sites.at(-1).admitted, false, source);
   assert.equal(analyzeDocumentMedia(`const image=new Image();image.src='a.png'`, {sourceType: 'script'}).sites[0].admitted, false);
   assert.deepEqual(analyzeDocumentMedia(`const image=new Image();const url=new URL('./own.png',import.meta.url);
@@ -242,7 +253,7 @@ test('document-root media closes locally while remote, missing and mutated hosts
     ['remote', `new Audio('https://example.invalid/live.wav')`, ''],
     ['open', `const image=new Image();image.src=runtimeURL`, ''],
     ['escaped', `const image=new Image();custom(image);image.src='asset.png'`, ''],
-    ['srcset', `const image=new Image();image.srcset='a.png 1x, b.png 2x'`, ''],
+    ['srcset', `const image=new Image();image.srcset=runtimeURL`, ''],
     ['replaced', `new Audio('sound.wav')`, '<script>globalThis.Audio=custom;</script>'],
   ]) {
     const rejected = fixture({'index.html': `${classic}<script type="module" src="app.mjs"></script>`,
@@ -250,5 +261,112 @@ test('document-root media closes locally while remote, missing and mutated hosts
     const destination = path.join(rejected.root, `${name}.html`);
     assert.throws(() => packHtml(rejected.entry, destination), /MEDIA_URL/, name);
     assert.equal(fs.existsSync(destination), false, 'reject before writing output');
+  }
+});
+
+test('finite responsive media discovers only valid browser candidates and retains URL spans', () => {
+  const value = '\n small.png\t1x , large.png 2x, missing.png 0w, also-missing.png 1x 2x, ' +
+    'data:image/png;base64,YWJj 3x, a,b.png 4x, width.png 800w 600h, trailing.png,, ';
+  const expected = ['small.png', 'large.png', 'data:image/png;base64,YWJj', 'a,b.png', 'width.png', 'trailing.png'];
+  assert.deepEqual(parseSrcsetUrls(value), expected);
+  assert.deepEqual(parseSrcsetCandidates(value).map(({start, end}) => value.slice(start, end)), expected);
+  const source = `const narrow=${JSON.stringify(value)};const wide='other.png 1x, large.png 2x';
+    const image=new Image();const alias=image;alias.sizes='(max-width: 600px) 100vw, 600px';
+    alias.srcset=(effect(),choice?narrow:wide);const source=document.createElement('source');source.srcset=wide;`;
+  const [image, element] = analyzeDocumentMedia(source).sites;
+  assert.ok(image.admitted && element.admitted);
+  assert.deepEqual(image.candidates, [value, 'other.png 1x, large.png 2x']);
+  assert.deepEqual(image.resources, [...expected, 'other.png']);
+  assert.deepEqual(element.resources, ['other.png', 'large.png']);
+  for (const input of ['', ', ,', 'missing.png 0w, bad.png 1x 2x']) {
+    const [site] = analyzeDocumentMedia(`new Image().srcset=${JSON.stringify(input)}`).sites;
+    assert.ok(site.admitted);
+    assert.deepEqual(site.resources, []);
+  }
+  for (const source of [
+    `const image=new Image();image.srcset='small.png 1x';observe(image.currentSrc)`,
+    `const image=new Image();image.srcset='small.png 1x';observe(image.getAttribute('srcset'))`,
+    `const image=new Image();external(image);image.srcset='small.png 1x'`,
+    `HTMLImageElement.prototype.srcset=custom;new Image().srcset='small.png 1x'`,
+    `Object.defineProperty(HTMLSourceElement.prototype,'srcset',{set:custom});document.createElement('source').srcset='small.png 1x'`,
+  ]) assert.equal(analyzeDocumentMedia(source).sites[0].admitted, false, source);
+});
+
+test('responsive images survive relocation and both packing paths with source selectors and descriptors intact', async () => {
+  const narrow = 'images/small.svg?size=small 1x, images/large.svg?size=large#view 2x, absent.png 0w';
+  const wide = 'images/same.svg 1x, images/large.svg?size=large#view 2x';
+  const inline = 'data:image/svg+xml;base64,' + Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"/>').toString('base64');
+  const f = fixture({
+    'index.html': '<!doctype html><base href="./media/"><script type="module" src="../app/main.mjs"></script>',
+    'app/choices.mjs': `export const NARROW=${JSON.stringify(narrow)}, WIDE=${JSON.stringify(wide)};`,
+    'app/main.mjs': `import * as choices from './choices.mjs';observeConfig(choices);
+      export async function run(){
+        const image=new Image();image.onload=()=>mark('loaded');image.sizes='100vw';
+        const assigned=[];
+        for(const mode of [true,false]){
+          assigned.push(((mark('receiver'),image).srcset=(mark('selector'),mode?choices.NARROW:choices.WIDE)));
+          await image.decode();
+        }
+        const source=document.createElement('source');source.type='image/svg+xml';source.media='(min-width: 600px)';
+        source.srcset='images/small.svg 400w, images/large.svg 800w';
+        const mixed=new Image();mixed.srcset=${JSON.stringify(inline + ' 1x, images/small.svg 2x')};await mixed.decode();
+        new Image().srcset='never.png 0w, invalid.png 1x 2x';
+        return [assigned,image.complete,image.sizes,source.type,source.media];
+      }`,
+    'media/images/small.svg': '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"/>',
+    'media/images/same.svg': '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"/>',
+    'media/images/large.svg': '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"/>',
+  });
+  const sourceHost = await host(f.source);
+  let reference;
+  try {
+    reference = await execute({...application(fs.readFileSync(f.entry, 'utf8'), f.source), directory: f.source,
+      origin: sourceHost.origin, base: new URL('media/', sourceHost.origin).href});
+  } finally { await sourceHost.close(); }
+  assert.deepEqual(reference.result, [[narrow, wide], true, '100vw', 'image/svg+xml', '(min-width: 600px)']);
+  assert.equal(reference.resources.length, 8, 'every reachable responsive candidate is retained');
+  const direct = path.join(f.root, 'direct.html');
+  packHtml(f.entry, direct);
+  const result = await buildApplication(f.entry, f.out);
+  for (const resource of ['small.svg', 'same.svg', 'large.svg'])
+    assert.ok(result.emittedFiles.includes(`media/images/${resource}`));
+  assert.ok(!result.emittedFiles.some(name => /absent|never|invalid/.test(name)));
+  fs.renameSync(f.source, path.join(f.root, 'source-unavailable'));
+  const html = fs.readFileSync(path.join(f.out, 'index.html'), 'utf8');
+  const builtHost = await host(f.out);
+  try {
+    assert.deepEqual(await execute({...application(html, f.out), directory: f.out,
+      origin: builtHost.origin, base: new URL('media/', builtHost.origin).href}), reference);
+  } finally { await builtHost.close(); }
+  const built = path.join(f.root, 'built.html');
+  packHtml(path.join(f.out, 'index.html'), built);
+  fs.renameSync(f.out, path.join(f.root, 'build-unavailable'));
+  for (const packed of [direct, built])
+    assert.deepEqual(await execute(application(fs.readFileSync(packed, 'utf8'), f.root)), reference);
+});
+
+test('responsive root URLs, empty sets and missing resources preserve closure boundaries', async () => {
+  const f = fixture({
+    'index.html': '<script type="module" src="main.mjs"></script>',
+    'main.mjs': `export async function run(){const image=new Image();image.srcset='/images/hero.svg 1x';await image.decode();
+      image.srcset='';image.srcset='missing.png 0w';return 'rooted';}`,
+    'images/hero.svg': '<svg xmlns="http://www.w3.org/2000/svg"/>',
+  });
+  assert.throws(() => packHtml(f.entry, path.join(f.root, 'unmapped.html')), /MEDIA_URL/);
+  const packed = path.join(f.root, 'rooted.html');
+  packHtml(f.entry, packed, {documentRoot: f.source});
+  const actual = await execute(application(fs.readFileSync(packed, 'utf8'), f.root));
+  assert.equal(actual.resources.length, 1);
+  assert.equal(actual.result, 'rooted');
+  for (const [name, source, pattern] of [
+    ['remote', `new Image().srcset='https://example.invalid/a.svg 1x'`, /MEDIA_URL/],
+    ['missing', `new Image().srcset='missing.svg 1x'`, /ENOENT/],
+    ['opaque', `new Image().srcset=runtimeURLs`, /MEDIA_URL/],
+    ['observed', `const image=new Image();image.srcset='a.svg 1x';observe(image.srcset)`, /MEDIA_URL/],
+  ]) {
+    const rejected = fixture({'index.html': '<script type="module" src="main.mjs"></script>', 'main.mjs': source});
+    const output = path.join(rejected.root, `${name}.html`);
+    assert.throws(() => packHtml(rejected.entry, output), pattern);
+    assert.equal(fs.existsSync(output), false);
   }
 });

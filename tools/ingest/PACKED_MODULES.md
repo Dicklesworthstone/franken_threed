@@ -437,7 +437,7 @@ one channel at 8,000 Hz with four frames.
 
 HTML builds also collect finite local media URLs used by native `Image`,
 `Audio` and `document.createElement('img' | 'audio' | 'video' | 'source')`.
-This includes `src` assignments, video `poster`, and the URL argument to
+This includes `src` and responsive-image `srcset` assignments, video `poster`, and the URL argument to
 `new Audio(url)` or `Audio(url)`. Confined module `const` elements and aliases
 can retain their native properties, decoding/playback methods and closed
 callbacks. Finite imported string selectors use the existing bounded analysis.
@@ -449,16 +449,25 @@ Normal builds copy admitted resources at their original document paths.
 Standalone packing embeds their bytes at the original constructor or setter
 evaluation. The browser still creates every element and owns native setters,
 loading, decoding, events and playback. Receiver and URL selector effects run
-once in source order, and a `src` or `poster` assignment expression still returns
+once in source order, and a `src`, `srcset` or `poster` assignment expression still returns
 its original logical value even though the setter receives the embedded URL.
 Calls remain inside their original async setup or interaction callback.
 
 Mutable or escaped element bindings, opaque event targets/listeners, replaced
 hosts or prototypes, URL-property/attribute observations, runtime-selected URLs
-and JavaScript `srcset` retain the normal host route and prevent standalone
+retain the normal host route and prevent standalone
 embedding. Shadowed constructors and custom elements do not become native media
 sites. Remote resources and unmapped origin-root URLs require ordinary
-deployment. HTML-authored `srcset` retains its existing separate resource path.
+deployment.
+
+Finite `srcset` choices on images and source elements include every valid image
+candidate while preserving the original `sizes`, media conditions, density/width
+descriptors and setter timing. Only URL spans change; whitespace, separators and
+invalid candidates remain as authored. Browser-ignored descriptors do not trigger
+missing-file failures. HTML-authored `srcset` shares this candidate parser.
+Data URLs keep their internal commas, and distinct source URLs keep distinct
+embedded image identities even when their bytes match. URL-property observations,
+including `srcset` and `currentSrc`, retain the existing host boundary.
 
 The focused comparison executes source, relocated, direct-packed and
 build-then-packed modules with the original source/build paths unavailable.

@@ -39,7 +39,8 @@ const files = {
     const {instance} = await WebAssembly.instantiateStreaming(fetch(new URL('./add.wasm', import.meta.url)));
     const model=await (await fetch(new URL('./model.gltf',import.meta.url))).json();
     const geometry=await (await fetch(model.buffers[0].uri)).arrayBuffer();
-    const texture=new Image();texture.src=model.images[0].uri;await texture.decode();
+    const texture=await createImageBitmap(await (await fetch(model.images[0].uri)).blob());
+    const responsive=new Image();responsive.srcset='missing.png 0w, pixel.png 1x, pixel2.png 2x';await responsive.decode();
     await document.querySelector('#pixel').decode();
     const style = await new Promise(resolve => {
       const check=()=>{const c=getComputedStyle(document.querySelector('#title')).color;
@@ -47,7 +48,8 @@ const files = {
     });
     globalThis.result={events:globalThis.events, live:value, cyclic:read(), shared:lazy.object===object,
       distinct:a!==b, lazy:lazy.answer, left:(await choose(true)).value, right:(await choose(false)).value,
-      wasm:instance.exports.add(20,22), settings:config.answer, mesh:[...new Float32Array(geometry)], texture:texture.naturalWidth, pixel:document.querySelector('#pixel').naturalWidth, style};
+      wasm:instance.exports.add(20,22), settings:config.answer, mesh:[...new Float32Array(geometry)], texture:texture.width,
+      responsive:[responsive.naturalWidth,responsive.naturalHeight], pixel:document.querySelector('#pixel').naturalWidth, style};
     document.body.setAttribute('data-result',JSON.stringify(globalThis.result));`,
   "shared.mjs": `import {read} from './cycle.mjs'; export let value=1; export const object={}; export function bump(){value++;}`,
   "cycle.mjs": `import {value} from './shared.mjs'; export function read(){return value;}`,
@@ -235,6 +237,7 @@ try {
     settings: 42,
     mesh: [1, 2, 3],
     texture: 1,
+    responsive: [1, 1],
     pixel: 1,
     style: "rgb(12, 34, 56)",
   });

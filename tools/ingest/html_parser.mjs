@@ -298,6 +298,13 @@ function isAsciiWhitespace(ch) {
  * @returns {string[]} Candidate image URLs extracted in document order
  */
 export function parseSrcsetUrls(srcsetString) {
+  return parseSrcsetCandidates(srcsetString).map(candidate => candidate.url);
+}
+
+/** Valid browser candidates and their URL spans. Retaining spans lets packaging
+ * change only URLs: descriptors, whitespace and ignored candidates stay intact.
+ */
+export function parseSrcsetCandidates(srcsetString) {
   if (!srcsetString || typeof srcsetString !== "string") {
     return [];
   }
@@ -448,7 +455,7 @@ export function parseSrcsetUrls(srcsetString) {
 
     // Only append valid candidate if no parse error and URL is non-empty
     if (!error && url.length > 0) {
-      urls.push(url);
+      urls.push({url, start: urlStart, end: urlStart + url.length});
     }
   }
 

@@ -25,7 +25,7 @@ import { analyzeDocumentFetch, isLocalDocumentFetchUrl } from "./document_fetch_
 import { analyzeDocumentMedia } from "./document_media_assets.mjs";
 import { documentRelativePath, isRootRelativeDocumentUrl, normalizeDocumentRoot, resolveDocumentUrl } from "./document_urls.mjs";
 import { cssResources } from "./css_resources.mjs";
-import { htmlContextTags } from "./html_parser.mjs";
+import { htmlContextTags, parseSrcsetCandidates } from "./html_parser.mjs";
 
 export class HtmlPackingError extends Error {
   constructor(code, message) {
@@ -224,35 +224,10 @@ function finiteImports(node, environment = new Map(), depth = 0, classify = null
 }
 
 function rewriteSrcset(source, embed) {
-  // Follow the URL/descriptor separation used by HTML: a data URL's internal
-  // comma is not a candidate separator, and descriptors stay browser-owned.
-  const candidates = [];
-  let offset = 0;
-  while (offset < source.length) {
-    while (offset < source.length && /[\t\n\f\r ,]/.test(source[offset])) offset++;
-    if (offset === source.length) break;
-    const start = offset;
-    while (offset < source.length && !/[\t\n\f\r ]/.test(source[offset])) offset++;
-    let url = source.slice(start, offset),
-      descriptor = "";
-    if (url.endsWith(",")) url = url.replace(/,+$/, "");
-    else {
-      const begin = offset;
-      let parentheses = 0;
-      while (offset < source.length) {
-        const char = source[offset];
-        if (char === "," && !parentheses) break;
-        if (char === "(") parentheses++;
-        else if (char === ")" && parentheses) parentheses--;
-        offset++;
-      }
-      descriptor = source.slice(begin, offset).trim();
-      if (source[offset] === ",") offset++;
-    }
-    if (!url) fail("SRCSET", "Empty responsive image candidate");
-    candidates.push(embed(url) + (descriptor ? " " + descriptor : ""));
-  }
-  return candidates.join(", ");
+  // Share discovery's browser descriptor validation. Invalid candidates remain
+  // ignored rather than causing missing-file errors or becoming valid output.
+  return edits(source, parseSrcsetCandidates(source).map(({start, end, url}) =>
+    ({start, end, value: embed(url)})));
 }
 
 /**
@@ -662,14 +637,17 @@ export function packHtml(
       workerURLs = new Set(),
       workerImports = [];
     for (const media of documentMedia.sites) {
-      if (media.candidates.length && media.candidates.every(value => value.startsWith("data:"))) continue;
+      const resources = media.resources ?? media.candidates;
+      if (media.candidates.length && resources.every(value => value.startsWith("data:"))) continue;
       if (!media.admitted)
         fail("MEDIA_URL", `${from}: ${media.reason} requires the normal networked build`);
-      if (media.candidates.some(value => !value.startsWith("data:") &&
+      if (resources.some(value => !value.startsWith("data:") &&
           !isLocalDocumentFetchUrl(value, {documentRoot: documentBaseRoot})))
         fail("MEDIA_URL", `${from}: external or unmapped document-root media requires the normal networked build`);
       documentMediaUsed.add(media.host);
-      const mapping = media.candidates.map(value => [value, assetFor(local(value, base))]);
+      const embed = value => assetFor(local(value, base));
+      const mapping = media.candidates.map(value => [value,
+        media.field === "srcset" ? rewriteSrcset(value, embed) : embed(value)]);
       const dispatch = mapping.map(([value, target]) =>
         `s===${JSON.stringify(value)}?${JSON.stringify(target)}:`).join("");
       if (media.node.type === "AssignmentExpression") {

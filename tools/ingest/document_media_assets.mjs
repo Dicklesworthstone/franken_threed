@@ -4,6 +4,7 @@
 import * as acorn from 'acorn';
 import * as walk from 'acorn-walk';
 import {createDynamicImportClassifier, isIdentifierShadowedAtAncestors, moduleUrlAsset} from './ast_analyzer.mjs';
+import {parseSrcsetUrls} from './html_parser.mjs';
 
 const globals = new Set(['globalThis', 'self', 'window']);
 const kinds = new Set(['img', 'audio', 'video', 'source']);
@@ -214,10 +215,10 @@ export function analyzeDocumentMedia(source, {sourceType = 'module', resolveImpo
     const escaped = owners.get(created.node)?.confined === false ||
       receiver && tail(receiver) !== created.node && !owners.has(created.node);
     const mutated = mutations.has(created.host);
-    const admitted = !mutated && !escaped && !directEval && field !== 'srcset' && candidates.length > 0;
-    sites.push({node, argument, candidates, host: created.host, field, admitted,
-      reason: mutated ? 'host-mutation' : escaped ? 'media-escape' : directEval ? 'dynamic-code' :
-        field === 'srcset' ? 'dynamic-srcset' : 'media-url'});
+    const resources = field === 'srcset' ? [...new Set(candidates.flatMap(parseSrcsetUrls))] : candidates;
+    const admitted = !mutated && !escaped && !directEval && candidates.length > 0;
+    sites.push({node, argument, candidates, resources, host: created.host, field, admitted,
+      reason: mutated ? 'host-mutation' : escaped ? 'media-escape' : directEval ? 'dynamic-code' : 'media-url'});
   }
   walk.simple(ast, {
     NewExpression(node) { const created = construction(node); if (created?.kind === 'audio') site(node, node.arguments[0], created); },

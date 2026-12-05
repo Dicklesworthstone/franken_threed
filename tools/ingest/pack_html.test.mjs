@@ -335,6 +335,19 @@ test("standalone image-set does not silently retain remote, missing or escaping 
   }
 });
 
+test("HTML srcset keeps descriptor spelling and ignored candidates while preserving image URL identity", () => {
+  const f = build({
+    "index.html": '<img srcset=" a.png\t1x , b.png 2x, missing.png 0w, invalid.png 1x 2x, data:image/png;base64,AQ== 3x ">',
+    "a.png": Buffer.from([1]), "b.png": Buffer.from([1]),
+  });
+  assert.equal(f.result.assetCount, 2);
+  assert.match(f.html, /\t1x , data:image\/png/);
+  assert.ok(f.html.includes('missing.png 0w, invalid.png 1x 2x, data:image/png;base64,AQ== 3x '));
+  const embedded = [...f.html.matchAll(/data:image\/png;f3d-resource=[^,]+;base64,AQ==/g)].map(match => match[0]);
+  assert.equal(embedded.length, 2);
+  assert.notEqual(embedded[0], embedded[1], 'different source URLs must retain distinct image density identities');
+});
+
 test("HTML raw text and comments are not scanned as resource tags; closing script text is encoded", () => {
   const f = build({
     "index.html": `<!doctype html><!-- <img src="missing.png"> --><textarea><img src="missing.png"></textarea><script>const fake='<img src="missing.png">';</script><script type="module" src="app.mjs"></script>`,
