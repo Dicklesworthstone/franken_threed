@@ -100,6 +100,33 @@ export function createThreeComputeTargets({targets, device, signal = null,
       record.releaseGeneration = targets.retainGeneration?.(record.source.entry);
       const snapshot = Object.freeze({}); records.set(snapshot, record); leases.add(snapshot); return snapshot;
     },
+    captureCopy(texture) {
+      live();
+      if (active) fail('REENTRY', 'Cannot capture a depth copy during a borrowed dispatch');
+      const source = targets.captureNativeTexture(texture, {sampled: false});
+      if (!source.depth) fail('SOURCE', 'Raw depth copies require a target depth texture');
+      if (source.device !== device) fail('DEVICE', 'Depth copies must use the renderer device');
+      if (records.size >= maxBindings) fail('BUDGET', 'Queued target copies exceed maxBindings');
+      const record = {source, copy: true, sampler: false, layout: null,
+        releaseGeneration: targets.retainGeneration?.(source.entry)};
+      const snapshot = Object.freeze({}); records.set(snapshot, record); leases.add(snapshot); return snapshot;
+    },
+    copyShape(snapshot) {
+      const record = validate(snapshot), {source} = record;
+      if (!record.copy) fail('BINDING', 'Expected a captured raw depth copy');
+      const shape = source.entry.shape;
+      return Object.freeze({width: shape.width, height: shape.height, depth: shape.depthLayers ?? 1,
+        mipLevelCount: 1, format: shape.depthFormat, sampleCount: source.sampleData.primarySamples,
+        viewDimension: source.viewDimension});
+    },
+    copySignal(snapshot) { return validate(snapshot).source.entry.lifetime?.signal ?? null; },
+    nativeTexture(snapshot) {
+      const {source} = validate(snapshot);
+      if (!active?.tokens.has(snapshot)) fail('BORROW', 'Borrow target depth inside its submitted dispatch');
+      const texture = active.textures.get(source.entry)?.get(source.texture);
+      if (!texture) fail('BORROW', 'The captured native depth image has not been borrowed');
+      return texture;
+    },
     layout(snapshot) { return validate(snapshot).layout; },
     validateDispatch(snapshots) { for (const snapshot of snapshots) validate(snapshot); },
     withDispatch(snapshots, run) {

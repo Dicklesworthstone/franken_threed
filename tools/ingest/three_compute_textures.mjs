@@ -787,6 +787,53 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
   }
   return {
     layoutOf, captureBinding, captureShared, captureCopyDestination,
+    captureDepthCopy(texture, {destination = false} = {}) {
+      live();
+      if (texture?.isDepthTexture !== true) fail('COPY', 'Depth copies require two source depth textures');
+      if (isTarget({texture})) return targets().captureCopy(texture);
+      if (isDetachedDepth({texture})) return depths().captureCopy(texture);
+      if (texture.isExternalTexture !== true) fail('COPY', 'Expected external, detached or target-owned depth');
+      const snapshot = captureBinding({texture, isSampledTexture: true});
+      try {
+        this.depthCopyShape(snapshot, {destination});
+        if (destination) { snapshot.externalDestination = true; snapshot.generateMipmaps = false; }
+        return snapshot;
+      } catch (error) { releaseLease(snapshot); throw error; }
+    },
+    depthCopyShape(snapshot, {destination = false} = {}) {
+      live();
+      if (targetInputs?.owns(snapshot)) return targetInputs.copyShape(snapshot);
+      if (depthInputs?.owns(snapshot)) return depthInputs.copyShape(snapshot);
+      if (!leases.has(snapshot) || snapshot.sampler) fail('BINDING', 'Expected a captured external depth image');
+      validate(snapshot);
+      const shape = sourcePool().inspect(snapshot.record.texture);
+      if (!shape.externalTexture || shape.sampleType !== 'depth') fail('COPY', 'Expected borrowed native depth storage');
+      if ((shape.externalTexture.usage & (destination ? 2 : 1)) === 0)
+        fail('COPY', `External depth ${destination ? 'destinations' : 'sources'} require native ${destination ? 'COPY_DST' : 'COPY_SRC'} usage`);
+      return Object.freeze({width: shape.width, height: shape.height, depth: 1, mipLevelCount: 1,
+        format: shape.format, sampleCount: 1, viewDimension: '2d'});
+    },
+    depthCopySignal(snapshot) { return targetInputs?.owns(snapshot) ? targetInputs.copySignal(snapshot) : null; },
+    copyDepthTextures(source, destination, run) {
+      live();
+      if (typeof run !== 'function') fail('COPY', 'Expected a synchronous native depth copy');
+      const snapshots = [source, destination]; this.validateDispatch(snapshots);
+      // Import external views before entering any owned attachment borrow.
+      // All three families keep their existing allocation and error owners.
+      for (const snapshot of snapshots) if (leases.has(snapshot)) this.resolve(snapshot);
+      const nativeTexture = snapshot => targetInputs?.owns(snapshot) ? targetInputs.nativeTexture(snapshot)
+        : depthInputs?.owns(snapshot) ? depthInputs.nativeTexture(snapshot) : sourcePool().nativeTexture(snapshot.record.texture);
+      return this.withDispatch(snapshots, () => {
+        const copy = nativeDestination => {
+          const result = run(nativeTexture(source), nativeDestination);
+          this.validateDispatch(snapshots); return result;
+        };
+        if (leases.has(destination)) return this.writeCopyDestination(destination, copy);
+        if (depthInputs?.owns(destination)) return depthInputs.writeTexture(destination, copy);
+        // Target dispatches already capture native validation and completion.
+        return copy(nativeTexture(destination));
+      });
+    },
     withNativeEffectTextures(textures, run) {
       live();
       if (!Array.isArray(textures) || textures.length > 64 || typeof run !== 'function' ||

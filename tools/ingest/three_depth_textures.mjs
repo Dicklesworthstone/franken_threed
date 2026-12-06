@@ -178,6 +178,27 @@ export function createThreeDepthTextures({three, device, getSamples = () => 1, s
       const entry = entryOf(texture, shape), token = Object.freeze({});
       entry.refs++; leases.set(token, {entry, copy: true}); tokens.add(token); return token;
     },
+    captureCopy(texture) { return this.captureFramebuffer(texture); },
+    copyShape(token) {
+      const {entry, copy} = validate(token);
+      if (!copy) fail('BINDING', 'Expected a captured raw depth copy');
+      return Object.freeze({...entry.shape, depth: 1, mipLevelCount: 1, viewDimension: '2d'});
+    },
+    nativeTexture(token) {
+      const {entry} = validate(token);
+      if (!active?.has(entry)) fail('BORROW', 'Borrow detached depth inside its submitted use');
+      return entry.native;
+    },
+    writeTexture(token, run) {
+      const {copy} = validate(token);
+      if (!copy || typeof run !== 'function') fail('BINDING', 'Expected a raw depth copy and synchronous write');
+      const native = this.nativeTexture(token);
+      return checked(() => {
+        const result = run(native);
+        if (result?.then) { Promise.resolve(result).catch(() => {}); fail('ASYNC_USE', 'Depth writes cannot cross an await'); }
+        validate(token); return result;
+      });
+    },
     captureBinding(binding) {
       if (active) fail('REENTRY', 'Cannot capture detached depth during a submitted use');
       const record = describe(binding);

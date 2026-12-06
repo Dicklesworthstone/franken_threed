@@ -4,6 +4,7 @@ import {ThreeStorageCopyError} from './three_texture_copy_plan.mjs';
 import {captureTargetToStorageCopy, captureStorageToTargetCopy, captureTargetColorCopy} from './three_target_texture_copy.mjs';
 import {submitTextureCopy} from './three_texture_copy_lifetime.mjs';
 import {copySampledTexture} from './three_sampled_texture_copy.mjs';
+import {captureDepthTextureCopy} from './three_depth_texture_copy.mjs';
 import {assertThreeNativeTextureWrite} from './three_node_shadows.mjs';
 export {ThreeStorageCopyError, inspectStorageTextureCopy} from './three_texture_copy_plan.mjs';
 const fail = (code, message) => { throw new ThreeStorageCopyError(code, message); };
@@ -28,11 +29,22 @@ export function withStorageTextureCopies(Base) {
       if (this._disposed) fail('DISPOSED', 'Renderer is disposed');
       if (this._deferredError) { const error = this._deferredError; this._deferredError = null; throw error; }
       assertThreeNativeTextureWrite(this, destination);
+      const rejected = error => {
+        if (!failures.has(this)) failures.set(this, error);
+        this._deferredError ??= error;
+      };
       // The target transfer facade installs source methods per instance. This
       // inherited method suppresses that installation, so super cannot reach it.
-      // Keep WebGL/depth and pre-initialization behavior on that original path.
-      // Initialized native color copies additionally address faces and layers.
+      // Keep WebGL and pre-initialization behavior on that original path.
+      // Native depth uses raw, full-subresource GPU copies; color additionally
+      // addresses the existing faces, layers and explicit mip chains.
       const native = this.isWebGPURenderer && this._initialized;
+      if (native && (source?.isDepthTexture === true || destination?.isDepthTexture === true)) {
+        const request = captureDepthTextureCopy(this, source, destination, region, position, sourceLevel, destinationLevel);
+        submitTextureCopy(this, request, rejected);
+        this.inspector?.copyTextureToTexture?.(source, destination);
+        return;
+      }
       const detachedSource = native && this._targets?.isDetachedColorTexture?.(source) === true;
       const detachedDestination = native && this._targets?.isDetachedColorTexture?.(destination) === true;
       const sourceTarget = targetColor(source) && !detachedSource, destinationTarget = targetColor(destination) && !detachedDestination;
@@ -60,10 +72,6 @@ export function withStorageTextureCopies(Base) {
         }
         return region === null ? {isBox2: true,
           min: {x: 0, y: 0}, max: {x: source.image.width, y: source.image.height}} : region;
-      };
-      const rejected = error => {
-        if (!failures.has(this)) failures.set(this, error);
-        this._deferredError ??= error;
       };
       let request;
       if (nativeTargets) {

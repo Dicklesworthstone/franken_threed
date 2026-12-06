@@ -2188,6 +2188,38 @@ half-float output, ordinary and node materials, signed/HDR values, tone mapping,
 alpha, MSAA, queued changes and retained drawing. Hardware performance remains
 unmeasured.
 
+## Native depth texture copies
+
+The native `copyTextureToTexture()` API copies between imported external depth,
+ordinary detached `DepthTexture` storage and render-target depth attachments.
+Every source/destination pairing uses the existing texture owner and its actual
+GPU image. Later graphics samples, comparison graphs and compute loads observe
+that same destination storage. Copies issue one raw GPU command, without shader
+conversion, staging images or CPU uploads.
+
+Native depth copies require equal formats and complete, equally sized 2D
+subresources: one sample, one layer and mip level zero. Both endpoints retain
+all native aspects, including stencil for the already admitted combined
+depth-stencil owned formats. External inputs retain their existing depth-format
+profile and require `COPY_SRC` or `COPY_DST` for their respective role. Owned
+single-sample target depth allocations enable destination copies; MSAA allocation
+flags remain unchanged. The source's public `image.width`/`image.height` are
+required even with an explicit region, and destination `generateMipmaps` must
+be false, matching the pinned API's image and mip-generation boundaries.
+
+The renderer captures regions, endpoint generations and their lifetimes before
+queueing the copy. A later external depth `needsUpdate` imports the next image
+without redirecting an accepted copy. Disposal or target resize cancels queued
+uses; submitted owned allocations retain their existing completion fences.
+Different wrappers around one native depth image cannot copy onto themselves.
+GPU validation failures remain visible through `waitForGPU()`.
+
+`three_depth_texture_copy.test.mjs` checks the pinned raw-copy command, all nine
+external/detached/target pairings, depth-stencil aspects, subsequent material and
+compute bindings, queued replacement/cancellation, allocation usage and rejected
+regions, formats, samples and permissions. These are recording-device command
+and lifetime proofs; they do not establish executed depth/stencil pixel parity.
+
 ## Depth copies between layers
 
 The explicit `copyRenderTargetDepthPixelsAsync(source, destination, options)`
@@ -2339,8 +2371,9 @@ native depth view. With `FloatType`, the pinned builder needs
 `float32-filterable` for ordinary comparison sampler declarations; unavailable
 device or source-builder support is rejected before submission. Sampler-free
 texel loads and source comparison gathers remain available without this feature.
-Combined depth-stencil images, multisampled depth, depth arrays and depth copies
-are outside this import profile. These imports never allocate a detached
+Combined depth-stencil images, multisampled depth and depth arrays are outside
+this import profile. Admitted depth imports also participate in the native
+depth texture copies described above. These imports never allocate a detached
 `DepthTexture` or change the caller's image.
 
 Pinned r186 initializes an external texture at version zero. Reassigning

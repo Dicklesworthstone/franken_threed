@@ -10,6 +10,7 @@ const filename = new URL('./three_storage_texture_copy.mjs', import.meta.url);
 const boundaries = new Map([
   ['./three_storage_texture_transfer.mjs', 'export const createStorageTextureTransfers = renderer => renderer._pixelTransfers;'],
   ['./three_sampled_texture_copy.mjs', 'export function copySampledTexture(renderer, ...args) { renderer._sampledCalls.push(args); }'],
+  ['./three_depth_texture_copy.mjs', 'export function captureDepthTextureCopy(renderer, ...args) { renderer._depthCalls.push(args); return {issue() {}}; }'],
   ['./three_node_shadows.mjs', 'export function assertThreeNativeTextureWrite(renderer, destination) { renderer._assertWrite?.(destination); }'],
 ]);
 const asModule = text => 'data:text/javascript;charset=utf-8,' + encodeURIComponent(text);
@@ -25,7 +26,7 @@ const Renderer = withStorageTextureCopies(class {
 function fixture() {
   const f = targetCopyFixture(), legacy = [];
   Object.setPrototypeOf(f.renderer, Renderer.prototype);
-  Object.assign(f.renderer, {isWebGPURenderer: true, _initialized: true, _sampledCalls: [], _fallbackCalls: [],
+  Object.assign(f.renderer, {isWebGPURenderer: true, _initialized: true, _sampledCalls: [], _depthCalls: [], _fallbackCalls: [],
     _transfers: {copyTexture(...args) { legacy.push(args); return Promise.resolve(); }}});
   f.legacy = legacy;
   return f;
@@ -43,15 +44,22 @@ test('the public native path admits explicitly selected complete cube sources an
   assert.equal(f.commands.length, 1); assert.deepEqual(f.commands[0].size, [4, 4, 6]); assert.equal(f.legacy.length, 0);
 });
 
-test('WebGL, target depth and pre-initialization calls retain their existing transfer path', () => {
-  for (const mode of ['webgl', 'depth', 'cold']) {
+test('WebGL and pre-initialization calls retain their existing transfer path', () => {
+  for (const mode of ['webgl', 'cold']) {
     const f = fixture(), source = f.target(), destination = f.target();
     if (mode === 'webgl') f.renderer.isWebGPURenderer = false;
     if (mode === 'cold') f.renderer._initialized = false;
-    if (mode === 'depth') source.texture.isDepthTexture = destination.texture.isDepthTexture = true;
     f.renderer.copyTextureToTexture(source.texture, destination.texture);
     assert.equal(f.legacy.length, 1); assert.equal(f.commands.length, 0);
   }
+});
+
+test('initialized native target depth uses the raw depth-copy path', () => {
+  const f = fixture(), source = f.target(), destination = f.target();
+  source.texture.isDepthTexture = destination.texture.isDepthTexture = true;
+  f.renderer.copyTextureToTexture(source.texture, destination.texture);
+  assert.equal(f.renderer._depthCalls.length, 1); assert.equal(f.legacy.length, 0);
+  assert.deepEqual(f.renderer._depthCalls[0], [source.texture, destination.texture, null, null, 0, 0]);
 });
 
 test('source-shaped cube-to-storage copies share the new generation-aware submission slot', () => {

@@ -495,7 +495,8 @@ export function createGpuRenderTarget(device, options = {}) {
             for (let layer = 0; layer < (separate ? depthLayers : 1); layer++) {
               const depth = device.createTexture({label: `${label} depth${separate ? ` ${layer}` : ''}`,
                 size: {width: w, height: h, depthOrArrayLayers: separate ? 1 : depthLayers}, format: depthFormat,
-                dimension: '2d', sampleCount, mipLevelCount: 1, usage: 16 | 1 | (sampleDepth ? 4 : 0)});
+                dimension: '2d', sampleCount, mipLevelCount: 1,
+                usage: 16 | 1 | (sampleDepth ? 4 : 0) | (copyDestination && sampleCount === 1 ? 2 : 0)});
               pair.depths.push(depth);
             }
           }
