@@ -20,7 +20,7 @@ import {moduleSourcesFor} from './module_sources.mjs';
 import {resolveModuleSpecifier} from './resolver.mjs';
 import {createImportedStringResolver} from './module_string_constants.mjs';
 import {assertUnbundledModule, commonjsFormat} from './commonjs_modules.mjs';
-import {createDynamicImportClassifier} from './ast_analyzer.mjs';
+import {createDynamicImportClassifier, isIdentifierShadowedAtAncestors} from './ast_analyzer.mjs';
 import {analyzeDocumentFetch} from './document_fetch_assets.mjs';
 import {isRootRelativeDocumentUrl, normalizeDocumentRoot, resolveDocumentUrl} from './document_urls.mjs';
 import {numericApplicationSettings, specializeNumericModule} from './numeric_specialization.mjs';
@@ -495,7 +495,7 @@ export function buildWorkerGraph(entryUrl, {
     if (modules.size >= maxModules) fail('BUDGET', 'Worker module count exceeds maxModules', state.root.url);
     const key = JSON.stringify([state.root.realm, 'loader-resources']);
     const record = {key, url: state.root.url, realm: state.root.realm, sourceType: 'module',
-      name: 'f3d-loader-resources.mjs', edges: new Set(), hostUses: new Set()};
+      name: 'f3d-loader-resources.mjs', edges: new Set(), staticImports: new Set(), dynamicImports: new Set(), hostUses: new Set()};
     modules.set(key, record); state.helper = record; return record;
   }
   const digest = value => createHash('sha256').update(value).digest('hex');
@@ -528,7 +528,8 @@ export function buildWorkerGraph(entryUrl, {
       const name = sourceType === 'script' ? `c-${digest(url)}.js`
         : nativeResource ? `${sourceType === 'json' ? 'j' : 'm'}-${digest(url)}${extension}`
         : `m-${digest(url)}.mjs`;
-      record = {key, url, realm, sourceType, nativeResource, name, edges: new Set(), hostUses: new Set()};
+      record = {key, url, realm, sourceType, nativeResource, name, edges: new Set(),
+        staticImports: new Set(), dynamicImports: new Set(), hostUses: new Set()};
       modules.set(key, record); queue.push(record);
     }
     return record;
@@ -700,6 +701,7 @@ export function buildWorkerGraph(entryUrl, {
       const value = choice.specifier ?? text(choice.argument), asUrl = choice.base === 'module';
       if (trustedLoader && value === LOADER_RESOURCES_IMPORT) {
         const helper = loaderHelper(state);
+        record.staticImports.add(helper);
         record.edges.add(helper); workerEdit(edits, choice, {target: helper, suffix: '', fetch: false}); return;
       }
       let resolved;
@@ -720,7 +722,10 @@ export function buildWorkerGraph(entryUrl, {
       // Remote modules keep host-owned attribute handling and require no local
       // format decision, including runtime-computed options.
       const sourceType = remote(resolved) || nativeExternal(resolved) ? 'module' : importSourceType(declaration, record.url);
-      replace(choice, module(resolved, record.realm, sourceType));
+      const dependency = module(resolved, record.realm, sourceType);
+      if (!dependency.external)
+        (declaration.type === 'ImportExpression' ? record.dynamicImports : record.staticImports).add(dependency);
+      replace(choice, dependency);
     }
     if (worklet) {
       // addModule() entries share a module map in the same audio global. Only
@@ -1038,11 +1043,208 @@ export function buildWorkerGraph(entryUrl, {
     type: 'asset', fileName: record.fileName, source: record.source,
   }));
   return {entryFile: entry.fileName, files, moduleCount: modules.size, assetCount: assets.size, outputBytes,
+    moduleFiles: [...modules.values()].map(record => ({fileName: record.fileName, realm: record.realm,
+      sourceType: record.sourceType, nativeResource: Boolean(record.nativeResource),
+      staticImports: [...record.staticImports].map(dependency => dependency.fileName),
+      dynamicImports: [...record.dynamicImports].map(dependency => dependency.fileName)})),
     ...(numericSettings ? {numericUnits: [...modules.values()].filter(record => record.numericReport).map(record => ({
       key: record.key, realm: record.realm, fileName: record.fileName,
       ...record.numericReport, coordinateSpace: 'normalized-worker-module-before-specialization-and-relocation',
     }))} : {}),
     watchFiles: [...inputs.keys()], entries: [...roots.values()].map(root => ({url: root.url, workerType: root.workerType, fileName: root.fileName}))};
+}
+
+/** Coalesce only fixed-entry synchronous worker cycles. Rollup owns lexical
+ * binding rewrites; native module facades still own lazy namespaces and linking.
+ * This runs after resource relocation, so every module in a realm already uses
+ * one output directory and its original module/worker URL bases are resolved.
+ */
+export async function prepareStandaloneWorkerGraph(graph, {maxBytes = 64 * 1024 * 1024, maxModules = 4096} = {}) {
+  const files = new Map(graph.files.map(file => [file.fileName, file]));
+  let moduleCount = graph.moduleCount;
+  for (const entry of graph.entries) {
+    if (entry.workerType !== 'module') continue;
+    const realm = graph.moduleFiles.filter(record => record.realm === realmKey(entry.url, 'module'));
+    const modules = new Map(realm.filter(record => !record.nativeResource).map(record => [record.fileName, record]));
+    const reject = message => fail('STANDALONE_CYCLE', message, entry.url);
+    const indexes = new Map(), lows = new Map(), active = new Set(), stack = [], cycles = [];
+    let serial = 0;
+    function visit(id, depth = 0) {
+      if (depth > 512) reject('Worker cycle analysis exceeds its depth bound');
+      indexes.set(id, serial); lows.set(id, serial++); stack.push(id); active.add(id);
+      for (const child of modules.get(id).staticImports) {
+        if (!modules.has(child)) continue;
+        if (!indexes.has(child)) { visit(child, depth + 1); lows.set(id, Math.min(lows.get(id), lows.get(child))); }
+        else if (active.has(child)) lows.set(id, Math.min(lows.get(id), indexes.get(child)));
+      }
+      if (lows.get(id) !== indexes.get(id)) return;
+      const component = [];
+      for (;;) { const child = stack.pop(); active.delete(child); component.push(child); if (child === id) break; }
+      if (component.length > 1 || modules.get(id).staticImports.includes(id)) cycles.push(component);
+    }
+    for (const id of modules.keys()) if (!indexes.has(id)) visit(id);
+    if (!cycles.length) continue;
+    const order = [], visited = new Set();
+    function evaluate(id, depth = 0) {
+      if (!modules.has(id) || visited.has(id)) return;
+      if (depth > 512) reject('Worker evaluation order exceeds its depth bound');
+      visited.add(id);
+      for (const child of modules.get(id).staticImports) evaluate(child, depth + 1);
+      order.push(id);
+    }
+    evaluate(entry.fileName);
+    const positions = new Map(order.map((id, index) => [id, index])), chunks = new Map();
+    for (const component of cycles) {
+      if (component.some(id => !visited.has(id))) reject('Lazy-only cycles need their original native module graph');
+      const offsets = component.map(id => positions.get(id));
+      if (Math.max(...offsets) - Math.min(...offsets) + 1 !== component.length)
+        reject('Interleaved cycle initialization needs its original native module graph');
+      const name = `cycle-${createHash('sha256').update(component.slice().sort().join('\0')).digest('hex').slice(0, 16)}`;
+      for (const id of component) chunks.set(id, name);
+    }
+    for (const record of modules.values())
+      if (record.dynamicImports.some(id => chunks.has(id))) reject('Dynamic imports into a coalesced cycle require native module namespaces');
+    const callableNames = new Map(), declarations = new Map(), imports = [];
+    const names = (node, result = []) => {
+      if (!node) return result;
+      if (node.type === 'Identifier') result.push(node.name);
+      else if (node.type === 'RestElement') names(node.argument, result);
+      else if (node.type === 'AssignmentPattern') names(node.left, result);
+      else if (node.type === 'ArrayPattern') node.elements.forEach(value => names(value, result));
+      else if (node.type === 'ObjectPattern') node.properties.forEach(value => names(value.argument ?? value.value, result));
+      return result;
+    };
+    const asts = new Map(), exported = new Map(), importedBindings = new Map();
+    const localModule = (from, specifier) => path.posix.normalize(path.posix.join(path.posix.dirname(from), specifier.split(/[?#]/)[0]));
+    for (const record of modules.values()) {
+      const source = String(files.get(record.fileName).source), ast = parse(source, record.fileName);
+      asts.set(record.fileName, ast);
+      const chunk = chunks.get(record.fileName), exports = new Map(); exported.set(record.fileName, exports);
+      const moduleImports = new Map(); importedBindings.set(record.fileName, moduleImports);
+      walk.recursive(ast, null, {
+        FunctionDeclaration() {}, FunctionExpression() {}, ArrowFunctionExpression() {},
+        AwaitExpression() { reject('Top-level await must keep its native asynchronous module graph'); },
+        ForOfStatement(node, state, next) {
+          if (node.await) reject('Top-level for-await must keep its native asynchronous module graph');
+          walk.base.ForOfStatement(node, state, next);
+        },
+      });
+      walk.fullAncestor(ast, (node, _state, parents) => {
+        if (node.type === 'ImportNamespaceSpecifier' || node.type === 'ExportAllDeclaration' && node.exported)
+          reject('Module namespace reflection needs its original native module graph');
+        if (node.type === 'CallExpression' && node.callee.type === 'Identifier' && node.callee.name === 'eval')
+          reject('Direct eval needs its original module lexical environment');
+        if (node.type !== 'MetaProperty') return;
+        const member = parents.at(-2), constructor = parents.at(-3);
+        if (!metaUrl(member) || !urlOperand(constructor) || constructor.arguments[1] !== member)
+          reject('Observable import.meta must keep its original module URL');
+      });
+      for (const statement of ast.body) {
+        const declaration = statement.declaration ?? statement;
+        if (statement.type === 'ImportDeclaration') for (const specifier of statement.specifiers) {
+          const value = {record, chunk, name: specifier.local.name, target: localModule(record.fileName, statement.source.value),
+            imported: specifier.type === 'ImportDefaultSpecifier' ? 'default' : specifier.imported?.name ?? specifier.imported?.value};
+          moduleImports.set(value.name, value);
+          if (chunk) imports.push(value);
+        }
+        if (statement.type === 'ExportNamedDeclaration' && statement.source)
+          for (const specifier of statement.specifiers) exports.set(specifier.exported.name ?? specifier.exported.value,
+            {target: localModule(record.fileName, statement.source.value), imported: specifier.local.name ?? specifier.local.value});
+        if (statement.type === 'ExportNamedDeclaration' && !statement.source) {
+          for (const specifier of statement.specifiers) exports.set(specifier.exported.name ?? specifier.exported.value, specifier.local.name);
+          if (statement.declaration) for (const name of declaration.type === 'VariableDeclaration'
+            ? declaration.declarations.flatMap(value => names(value.id)) : names(declaration.id)) exports.set(name, name);
+        }
+        if (statement.type === 'ExportDefaultDeclaration') {
+          if (declaration.type === 'Identifier') exports.set('default', declaration.name);
+          else if (declaration.id) exports.set('default', declaration.id.name);
+          else if (/Function|Class/.test(declaration.type)) reject('Anonymous default callable exports require native name inference');
+        }
+        if (!chunk) continue;
+        const values = declaration.type === 'VariableDeclaration' ? declaration.declarations
+          : /^(Function|Class)Declaration$/.test(declaration.type) ? [declaration] : [];
+        for (const value of values) for (const name of names(value.id)) {
+          const key = `${chunk}\0${name}`, owner = `${record.fileName}\0${name}`;
+          if (!declarations.has(key)) declarations.set(key, new Set());
+          declarations.get(key).add(owner);
+          if (/^(Function|Class)Declaration$/.test(value.type) || /Function|Class/.test(value.init?.type ?? ''))
+            callableNames.set(key, owner);
+        }
+      }
+    }
+    // Import aliases of a cycle's own live binding are not independent local
+    // declarations. Distinct callable names, however, cannot be deconflicted
+    // without changing the observable Function.name/Class.name.
+    function exportOwner(target, name) {
+      const seen = new Set();
+      for (let depth = 0; depth < 64; depth++) {
+        const key = `${target}\0${name}`;
+        if (seen.has(key)) return null;
+        seen.add(key);
+        const value = exported.get(target)?.get(name);
+        if (typeof value === 'string') {
+          const imported = importedBindings.get(target)?.get(value);
+          if (!imported) return `${target}\0${value}`;
+          target = imported.target; name = imported.imported;
+        } else if (value) { target = value.target; name = value.imported; }
+        else return null;
+      }
+      return null;
+    }
+    for (const value of imports) {
+      const key = `${value.chunk}\0${value.name}`;
+      if (!callableNames.has(key)) continue;
+      const owner = exportOwner(value.target, value.imported);
+      if (owner !== callableNames.get(key)) reject('Callable import-name collisions need their original module scope');
+    }
+    for (const [key] of callableNames) if (declarations.get(key).size !== 1)
+      reject('Callable declaration-name collisions need their original module scope');
+    const scopeCache = new WeakMap();
+    for (const [id, ast] of asts) if (chunks.has(id)) walk.fullAncestor(ast, (node, _state, parents) => {
+      if (node.type === 'Identifier' && callableNames.has(`${chunks.get(id)}\0${node.name}`) &&
+          !isIdentifierShadowedAtAncestors(node.name, parents, scopeCache))
+        reject('Callable names colliding with free globals need their original module scope');
+    });
+    const directory = path.posix.dirname(entry.fileName), native = new Set(realm.filter(record => record.nativeResource).map(record => record.fileName));
+    // Rollup sorts multiple entry IDs lexically before choosing cycle execution
+    // order. The real worker must be first regardless of content-addressed file
+    // names; facade names remain the original emitted module filenames.
+    const rootId = '\0f3d-worker-entry', originalId = id => id === rootId ? entry.fileName : id;
+    const rollupId = id => id === entry.fileName ? rootId : id;
+    const {rollup} = await import('rollup');
+    let bundle;
+    try {
+      bundle = await rollup({input: Object.fromEntries([...modules.keys()].map(id => [id, rollupId(id)])),
+        treeshake: false, preserveEntrySignatures: 'strict',
+        plugins: [{name: 'f3d-standalone-worker-cycle',
+          resolveId(specifier, importer) {
+            if (!importer && (specifier === rootId || modules.has(specifier))) return specifier;
+            const id = path.posix.normalize(path.posix.join(path.posix.dirname(originalId(importer)), specifier.split(/[?#]/)[0]));
+            if (modules.has(id)) return rollupId(id);
+            if (native.has(id)) return {id: specifier, external: true};
+            reject(`Unclosed worker module ${JSON.stringify(specifier)}`);
+          },
+          // Keep import() native, including repeated namespace identity and
+          // options. Strict entry facades exist even for otherwise unused lazies.
+          resolveDynamicImport(specifier) { return typeof specifier === 'string' ? {id: specifier, external: true} : null; },
+          load(id) { return String(files.get(originalId(id)).source); },
+        }],
+        onwarn(warning) { if (warning.code !== 'CIRCULAR_DEPENDENCY') reject(warning.message); },
+      });
+      const {output} = await bundle.generate({format: 'es', entryFileNames: '[name]',
+        chunkFileNames: `${directory}/[name]-[hash].mjs`, manualChunks: id => chunks.get(originalId(id)),
+        onlyExplicitManualChunks: true, hoistTransitiveImports: false, minifyInternalExports: false,
+        generatedCode: {constBindings: true}, importAttributesKey: 'with'});
+      for (const item of output) {
+        if (item.type !== 'chunk') reject('Unexpected worker bundle resource');
+        if (!files.has(item.fileName) && ++moduleCount > maxModules) fail('BUDGET', 'Prepared worker modules exceed maxModules', entry.url);
+        files.set(item.fileName, {type: 'asset', fileName: item.fileName, source: item.code});
+      }
+    } finally { await bundle?.close(); }
+  }
+  const outputBytes = [...files.values()].reduce((size, file) => size + Buffer.byteLength(file.source), 0);
+  if (outputBytes > maxBytes) fail('BUDGET', 'Prepared worker output exceeds maxBytes', graph.entryFile);
+  return {...graph, files: [...files.values()], moduleCount, outputBytes};
 }
 
 /** Build-time counts, never a claim about executed native calls or speedup. */
@@ -1062,6 +1264,8 @@ export function moduleWorkerRollupPlugin(options = {}) {
   options = {...options, documentRoot: normalizeDocumentRoot(options.documentRoot), _moduleSources: moduleSourcesFor(options)};
   const emitted = new Map(), references = new Map(), filesByName = new Map();
   const closedRealmEntries = new Set();
+  const standaloneGraphs = [];
+  let standaloneFiles = null;
   let totalBytes = 0, totalModules = 0, totalAssets = 0;
   const maxBytes = options.maxBytes ?? 64 * 1024 * 1024;
   const maxModules = options.maxModules ?? 4096, maxAssets = options.maxAssets ?? 4096;
@@ -1069,6 +1273,25 @@ export function moduleWorkerRollupPlugin(options = {}) {
   const ownedNumericUnits = new Map();
   const selectorInputs = new Set();
   let importedStrings = null, selectorFailure = null;
+  async function prepareStandalone() {
+    if (!options.prepareStandaloneWorkers) return [];
+    return standaloneFiles ??= (async () => {
+      const files = new Map();
+      let bytes = totalBytes, count = totalModules;
+      for (const graph of standaloneGraphs) {
+        const prepared = await prepareStandaloneWorkerGraph(graph, {maxBytes, maxModules});
+        bytes += prepared.outputBytes - graph.outputBytes; count += prepared.moduleCount - graph.moduleCount;
+        if (bytes > maxBytes || count > maxModules) fail('BUDGET', 'Prepared workers exceed the shared build budget');
+        for (const file of prepared.files) {
+          const previous = files.get(file.fileName);
+          if (previous && !Buffer.from(previous.source).equals(Buffer.from(file.source)))
+            fail('STANDALONE_CYCLE', 'Prepared worker realms disagree on shared output');
+          files.set(file.fileName, file);
+        }
+      }
+      return [...files.values()];
+    })();
+  }
   function sourceStrings() {
     return importedStrings ??= createImportedStringResolver({
       readModule(url) {
@@ -1093,9 +1316,10 @@ export function moduleWorkerRollupPlugin(options = {}) {
   }
   return {
     name: 'f3d-module-workers',
-    api: {getNumericReport: () => workerNumericReport(numericUnits)},
+    api: {getNumericReport: () => workerNumericReport(numericUnits), prepareStandalone},
     buildStart() {
       emitted.clear(); references.clear(); filesByName.clear(); closedRealmEntries.clear();
+      standaloneGraphs.length = 0; standaloneFiles = null;
       totalBytes = totalModules = totalAssets = 0;
       importedStrings = null; selectorFailure = null; selectorInputs.clear();
       // Watch rebuilds must re-read edited inputs, while every realm within a
@@ -1113,6 +1337,12 @@ export function moduleWorkerRollupPlugin(options = {}) {
       if (!references.has(referenceId)) return null;
       const relative = relativePath.startsWith('.') ? relativePath : './' + relativePath;
       return JSON.stringify(relative + references.get(referenceId).suffix);
+    },
+    async generateBundle(_outputOptions, output) {
+      for (const file of await prepareStandalone()) {
+        if (output[file.fileName]?.type === 'asset') output[file.fileName].source = file.source;
+        else this.emitFile(file);
+      }
     },
     transform(code, id) {
       const nodeTarget = options.target === 'node';
@@ -1179,6 +1409,7 @@ export function moduleWorkerRollupPlugin(options = {}) {
             fail('BUDGET', 'Module worker graphs exceed the shared build budget', url);
           }
           for (const filename of graph.watchFiles) this.addWatchFile?.(filename);
+          if (options.prepareStandaloneWorkers) { standaloneGraphs.push(graph); standaloneFiles = null; }
           for (const file of graph.files) {
             let ref = filesByName.get(file.fileName);
             if (!ref) { ref = this.emitFile(file); filesByName.set(file.fileName, ref); }

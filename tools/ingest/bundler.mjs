@@ -995,7 +995,7 @@ export async function bundleWithRollup(entryPath, options = {}) {
   const entryUrl = pathToFileURL(resolvedEntryAbs).href;
   if (documentRoot) documentRelativePath(entryUrl, documentRoot);
   const isHtml = entryPath.endsWith(".html") || entryPath.endsWith(".htm");
-  if (target === 'node' && (isHtml || documentRoot || options.rendererRoute || options.prepareStandaloneLoaders))
+  if (target === 'node' && (isHtml || documentRoot || options.rendererRoute || options.prepareStandaloneLoaders || options.prepareStandaloneWorkers))
     throw new TypeError('The Node target requires a JavaScript entry without browser document or renderer options');
 
   let importMap = { imports: {}, scopes: {} };
@@ -1144,6 +1144,7 @@ export async function bundleWithRollup(entryPath, options = {}) {
         moduleWorkerRollupPlugin({
           target,
           _moduleSources: moduleSources,
+          prepareStandaloneWorkers: options.prepareStandaloneWorkers,
           specializeNumeric: specialization,
           _workerNumericUnits: workerNumericUnits,
           documentRoot,

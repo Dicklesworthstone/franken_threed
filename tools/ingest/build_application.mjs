@@ -886,6 +886,7 @@ function pathExistsOrSymlink(targetPath) {
  * @param {string} [options.packageRootUrl] - Base URL or directory for package fallback
  * @param {Function} [options.transformModule] - Synchronous project frontend: (source, {url, sourceType}) => code | {code} | null
  * @param {boolean} [options.prepareStandaloneLoaders] - Embed finite pinned-loader resources for a following packHtml call; unknown routes remain networked
+ * @param {boolean} [options.prepareStandaloneWorkers] - Coalesce closed synchronous module-worker cycles for a following packHtml call
  * @returns {Promise<{
  *   entryPoint: string,
  *   outDir: string,
@@ -920,7 +921,7 @@ export async function buildApplication(entryPath, outDir, options = {}) {
   const entryDir = path.dirname(resolvedEntryAbs);
   const documentRoot = normalizeDocumentRoot(options.documentRoot);
   if (target === 'node' && (isHtml || documentRoot || options.routeWebGPURenderer ||
-      options.routeWebGLRenderer || options.prepareStandaloneLoaders))
+      options.routeWebGLRenderer || options.prepareStandaloneLoaders || options.prepareStandaloneWorkers))
     throw new TypeError('The Node target requires a JavaScript entry without browser document, packing or renderer options');
   const applicationRoot = documentRoot ?? entryDir;
   const htmlFileName = isHtml ? documentRoot ? documentRelativePath(resolvedEntryAbs, documentRoot) : path.basename(resolvedEntryAbs) : null;
@@ -1020,6 +1021,7 @@ export async function buildApplication(entryPath, outDir, options = {}) {
     }
     const plugin = moduleWorkerRollupPlugin({_moduleSources: moduleSources, sourceType: "script",
       specializeNumeric: options.specializeNumeric, _workerNumericUnits: workerNumericUnits,
+      prepareStandaloneWorkers: options.prepareStandaloneWorkers,
       documentUrl, documentBaseUrl: parsed.baseUrl, documentRoot, unavailableGlobals: documentWorkerGlobals,
       resolveModule: (specifier, from) => resolveModuleSpecifier(specifier, from, {}, {
         packageRootUrl: options.packageRootUrl, _moduleSources: moduleSources, documentRoot})});
@@ -1053,6 +1055,7 @@ export async function buildApplication(entryPath, outDir, options = {}) {
         }
       } else classicScriptRewrites.set(tag.text, `<script${tag.attributes}>${transformed.code}</script>`);
     }
+    for (const file of await plugin.api.prepareStandalone()) targetFiles.set(file.fileName, file.source);
   }
 
   // The same closure walk runs before bundling to establish retained module identity,
@@ -1525,6 +1528,7 @@ export async function buildApplication(entryPath, outDir, options = {}) {
     specializeNumeric: options.specializeNumeric,
     _workerNumericUnits: workerNumericUnits,
     prepareStandaloneLoaders: options.prepareStandaloneLoaders,
+    prepareStandaloneWorkers: options.prepareStandaloneWorkers,
     networkedImports: options.networkedImports,
     ...(rendererRoute?.routed ? { rendererRoute: { targets: rendererRoute.targets, exactSites: rendererRoute.exactSites,
       postprocessingTransforms: rendererRoute.postprocessingTransforms,

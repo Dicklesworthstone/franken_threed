@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import vm from "node:vm";
+import { spawnSync } from "node:child_process";
 import { registerHooks } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { Worker as Thread, isMainThread, parentPort, workerData } from "node:worker_threads";
@@ -396,6 +397,154 @@ if (!isMainThread) {
     const code=fs.readFileSync(path.join(built.outDir,built.entryFiles[0]),'utf8');
     assert.ok(code.includes('./root.mjs'),'normal document strings retain their original networked route');
     assert.equal(built.emittedFiles.some(name=>name.startsWith('f3d-workers/')),false,'no partially transformed worker emitted');
+  });
+
+  test("prepared worker cycles retain TDZ, live bindings, lazy execution and per-realm resource bases", async t => {
+    const moduleBytes=[0,255,128,1];
+    const f=fixture(t,{
+      'app.mjs':driver(`${receive}return Promise.all([
+        receive(new Worker('./a/main.mjs',{type:'module'})),receive(new Worker('./b/main.mjs',{type:'module'}))]);`),
+      'a/main.mjs':`import {run} from '../shared/run.mjs';run();`,
+      'b/main.mjs':`import {run} from '../shared/run.mjs';run();`,
+      'shared/state.mjs':`export const events=['state'],singleton={};
+        globalThis.__cycleStateRuns=(globalThis.__cycleStateRuns||0)+1;export const stateRuns=globalThis.__cycleStateRuns;`,
+      'shared/a.mjs':`import {read} from './b.mjs';import {events,singleton} from './state.mjs';
+        events.push('a');export let value=1;export const tokenA=singleton;
+        export function bump(){value++;}export function hoisted(){return 'hoisted';}
+        export function roundTrip(){return read();}`,
+      'shared/b.mjs':`import {value,hoisted} from './a.mjs';import {events,singleton} from './state.mjs';
+        events.push('b');let tdz;try{tdz=value;}catch(error){tdz=error.name;}
+        events.push(hoisted());export {tdz};export const tokenB=singleton;export function read(){return value;}`,
+      'shared/lazy.mjs':`import {value,bump} from './a.mjs';import {events} from './state.mjs';
+        events.push('lazy');bump();export const observed=value;export function lazyBump(){bump();}
+        export {singleton as token} from './state.mjs';`,
+      'shared/run.mjs':`import {value,bump,tokenA,roundTrip} from './a.mjs';
+        import {read,tdz,tokenB} from './b.mjs';import {events,singleton,stateRuns} from './state.mjs';
+        export async function run(){
+          events.push('run');const initial={value:read(),events:events.slice(),tdz};
+          const lazy=await import('./lazy.mjs'),again=await import('./lazy.mjs');
+          lazy.lazyBump();bump();
+          const entry=Array.from(new Uint8Array(await(await fetch(new Request('./entry.bin'))).arrayBuffer()));
+          const module=Array.from(new Uint8Array(await(await fetch(new Request(
+            new URL((events.push('asset'),'./asset.css'),import.meta.url)))).arrayBuffer()));
+          const nested=await new Promise((resolve,reject)=>{const worker=new Worker('./child.mjs',{type:'module'});
+            worker.onmessage=event=>{worker.terminate();resolve(event.data);};worker.onerror=reject;});
+          postMessage({initial,events,value,read:read(),roundTrip:roundTrip(),entry,module,nested,stateRuns,
+            singleton:tokenA===tokenB&&tokenA===singleton&&lazy.token===singleton,
+            lazy:{same:lazy===again,observed:lazy.observed,native:Object.getPrototypeOf(lazy)===null&&
+              Object.getOwnPropertyDescriptor(lazy,'observed').writable===true}});
+        }`,
+      'a/child.mjs':`import {bump,tokenA} from '../shared/a.mjs';import {read,tdz,tokenB} from '../shared/b.mjs';
+        import {events,stateRuns} from '../shared/state.mjs';const initial=read();bump();
+        postMessage({initial,value:read(),tdz,singleton:tokenA===tokenB,stateRuns,events});`,
+      'b/child.mjs':`import {bump,tokenA} from '../shared/a.mjs';import {read,tdz,tokenB} from '../shared/b.mjs';
+        import {events,stateRuns} from '../shared/state.mjs';const initial=read();bump();
+        postMessage({initial,value:read(),tdz,singleton:tokenA===tokenB,stateRuns,events});`,
+      'a/entry.bin':Buffer.from([10,11]),'b/entry.bin':Buffer.from([20,21]),
+      'shared/asset.css':Buffer.from(moduleBytes),
+    });
+    const events=['state','b','hoisted','a'];
+    const result=entry=>({initial:{value:1,events:[...events,'run'],tdz:'ReferenceError'},
+      events:[...events,'run','lazy','asset'],value:4,read:4,roundTrip:4,entry,module:moduleBytes,
+      nested:{initial:1,value:2,tdz:'ReferenceError',singleton:true,stateRuns:1,events},stateRuns:1,
+      singleton:true,lazy:{same:true,observed:2,native:true}});
+    const expected=[result([10,11]),result([20,21])];
+    assert.deepEqual(await execute(f.original),expected,'native cyclic source behavior');
+    assert.throws(()=>f.pack(),{code:'WORKER_MODULE_CYCLE'},'direct synchronous packing retains its cycle boundary');
+    const normal=await buildApplication(path.join(f.source,'index.html'),path.join(f.root,'normal'));
+    const prepared=await buildApplication(path.join(f.source,'index.html'),path.join(f.root,'prepared'),
+      {prepareStandaloneWorkers:true});
+    fs.renameSync(f.source,path.join(f.root,'source-unavailable'));
+    for(const built of [normal,prepared]){
+      const htmlFile=path.join(built.outDir,built.htmlFile),entryUrl=pathToFileURL(htmlFile).href;
+      const modulePath=/<script type="module" src="([^"]+)"/.exec(fs.readFileSync(htmlFile,'utf8'))[1];
+      assert.deepEqual(await execute({driver:true,kind:'document',entryUrl,url:new URL(modulePath,entryUrl).href}),expected,
+        built===normal?'ordinary build retains native cycles':'prepared cycle chunks preserve source behavior');
+    }
+    assert.throws(()=>packHtml(path.join(normal.outDir,normal.htmlFile),path.join(f.root,'normal-packed.html')),
+      {code:'WORKER_MODULE_CYCLE'});
+    packHtml(path.join(prepared.outDir,prepared.htmlFile),f.output);const packed=f.emitted();
+    fs.renameSync(normal.outDir,path.join(f.root,'normal-unavailable'));
+    fs.renameSync(prepared.outDir,path.join(f.root,'prepared-unavailable'));
+    assert.deepEqual(await execute(packed),expected,'standalone worker cycles execute without source or build files');
+  });
+
+  test("worker cycle preparation rejects namespace, async, lazy-only and interleaved evaluation boundaries", async t => {
+    const base={
+      'root.mjs':`import {value} from './a.mjs';postMessage(value);`,
+      'a.mjs':`import {read} from './b.mjs';export let value=1;export function probe(){return read();}`,
+      'b.mjs':`import {value} from './a.mjs';export function read(){return value;}`,
+    };
+    const cases=[
+      ['namespace reflection',{'root.mjs':`import * as a from './a.mjs';postMessage(Object.getOwnPropertyDescriptor(a,'value').writable);`},true],
+      ['callable name reflection',{
+        'root.mjs':`import {f as a} from './a.mjs';import {f as b} from './b.mjs';postMessage([a.name,b.name]);`,
+        'a.mjs':`import {f as other} from './b.mjs';export function f(){return other;}`,
+        'b.mjs':`import {f as other} from './a.mjs';export function f(){return other;}`,
+      },['f','f']],
+      ['callable collision with a free global',{
+        'root.mjs':`import {f} from './a.mjs';import {read} from './b.mjs';globalThis.f='global';postMessage([f.name,read()]);`,
+        'a.mjs':`import {read} from './b.mjs';export function f(){return read();}`,
+        'b.mjs':`import {f as fromA} from './a.mjs';export function read(){return f;}`,
+      },['f','global']],
+      ['dynamic import into a cycle',{'root.mjs':`import {value} from './a.mjs';
+        async function run(){const other=await import('./a.mjs');postMessage(other.value===value);}run();`},true],
+      ['transitive await',{'a.mjs':`import './support.mjs';import {read} from './b.mjs';export let value=1;`,
+        'support.mjs':`import './async.mjs';`,'async.mjs':`await Promise.resolve();`},1],
+      ['transitive for-await',{'a.mjs':`import './support.mjs';import {read} from './b.mjs';export let value=1;`,
+        'support.mjs':`import './async.mjs';`,'async.mjs':`for await(const value of [1]){void value;}`},1],
+      ['lazy-only cycle',{'root.mjs':`async function run(){const module=await import('./a.mjs');postMessage(module.value);}run();`},1],
+      ['observable import.meta',{'a.mjs':`import {read} from './b.mjs';export let value=import.meta.url.startsWith('file:');`},true],
+      ['interleaved external dependency',{
+        'root.mjs':`import './a.mjs';postMessage(globalThis.__cycleEvents);`,
+        'a.mjs':`import './trace.mjs';import './b.mjs';import './outside.mjs';globalThis.__cycleEvents.push('a');`,
+        'b.mjs':`import './a.mjs';globalThis.__cycleEvents.push('b');`,
+        'outside.mjs':`globalThis.__cycleEvents.push('outside');`,'trace.mjs':`globalThis.__cycleEvents=[];`,
+      },['b','outside','a']],
+    ];
+    for(const [name,extra,expected] of cases){
+      const f=fixture(t,{'app.mjs':driver(`${receive}return receive(new Worker('./root.mjs',{type:'module'}));`),...base,...extra});
+      assert.deepEqual(await execute(f.original),expected,name+' is valid native worker behavior');
+      const out=path.join(f.root,'prepared');
+      await assert.rejects(buildApplication(path.join(f.source,'index.html'),out,{prepareStandaloneWorkers:true}),
+        /F3D_WORKER_STANDALONE_CYCLE/,name);
+      assert.equal(fs.existsSync(path.join(out,'index.html')),false,name+' refuses before HTML publication');
+    }
+  });
+
+  test("CLI build plus pack closes a synchronous module-worker cycle", async t => {
+    for(const kind of ['module','classic']){
+      const f=fixture(t,{
+        ...(kind==='classic'?{'index.html':`<script>"use strict";const worker=new Worker('./root.mjs',{type:'module'});
+          worker.onmessage=event=>{worker.terminate();globalThis.__classicCycleDone(event.data);};
+          worker.onerror=globalThis.__classicCycleError;</script>`}:{}),
+        'app.mjs':driver(`${receive}return receive(new Worker('./root.mjs',{type:'module'}));`),
+        'root.mjs':`import {read} from './a.mjs';postMessage(read());`,
+        'a.mjs':`import {value} from './b.mjs';export function read(){return value;}`,
+        'b.mjs':`import {read} from './a.mjs';export const value=42;export function again(){return read();}`,
+      });
+      const out=path.join(f.root,'build');
+      const result=spawnSync(process.execPath,[fileURLToPath(new URL('./cli.mjs',import.meta.url)),
+        path.join(f.source,'index.html'),'--build-app',out,'--pack-html',f.output],
+      {encoding:'utf8',timeout:30000});
+      assert.equal(result.error,undefined,result.error?.message);
+      assert.equal(result.status,0,kind+': '+result.stderr+'\n'+result.stdout);
+      let packed;
+      if(kind==='module')packed=f.emitted();
+      else{
+        const html=fs.readFileSync(f.output,'utf8');
+        const scripts=[...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)]
+          .filter(([,attributes])=>!/type="(?:module|importmap)"/.test(attributes))
+          .map(([,attributes,body])=>{const src=/src="([^"]+)"/.exec(attributes);return src?decode(src[1]):body;});
+        packed={driver:true,kind:'document',entryUrl:pathToFileURL(f.output).href,
+          url:dataURL(`import vm from 'node:vm';export function run(){return new Promise((resolve,reject)=>{
+            globalThis.__classicCycleDone=resolve;globalThis.__classicCycleError=reject;
+            for(const source of ${JSON.stringify(scripts)})vm.runInThisContext(source);});}`)};
+      }
+      fs.renameSync(f.source,path.join(f.root,'source-unavailable'));
+      fs.renameSync(out,path.join(f.root,'build-unavailable'));
+      assert.equal(await execute(packed),42,kind+' HTML reaches the CLI standalone cycle preparation path');
+    }
   });
 
   test("conditional Worker URLs preserve selector, URL construction and option ordering", async (t) => {

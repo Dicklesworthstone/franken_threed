@@ -14,11 +14,18 @@ The same direct constructor pattern is supported for `SharedWorker`. The worker
 entry, static imports/reexports, literal dynamic imports, conditionals whose
 branches are literal imports, nested module workers, and module-relative
 `new URL` assets are emitted beneath content-addressed `f3d-workers/` directories.
-All worker modules remain native ESM; cycles, top-level await, live bindings,
+In ordinary builds all worker modules remain native ESM; cycles, top-level await, live bindings,
 separate query/fragment instances and lazy evaluation are not reimplemented.
 Native constructors continue to own messaging, transferable buffers, isolation,
 SharedWorker naming and lifetime. Options are not evaluated or changed at build
 time. No worker is executed by the compiler.
+
+For a following standalone export, `prepareStandaloneWorkers: true` on
+`buildApplication` or `bundleWithRollup` coalesces supported synchronous cycles
+through Rollup while retaining native entry facades and lazy modules. The CLI
+enables this option for `--build-app --pack-html`. Direct `packHtml` still accepts
+only acyclic worker graphs. See [Synchronous module-worker cycles](PACKED_MODULES.md#synchronous-module-worker-cycles)
+for initialization, namespace, asynchronous and callable-reflection boundaries.
 
 Worker imports use installed-package resolution without inheriting the page's
 import map. The existing explicit Three.js package override is retained. Renderer

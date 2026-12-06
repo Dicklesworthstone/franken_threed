@@ -662,8 +662,8 @@ Workers use absolute embedded data-module URLs and never inherit document maps.
 Document URL operands use absolute `f3d-packed:` aliases in the generated import
 map, allowing native document cycles and live bindings to close without recursive
 data-URL expansion. The aliases and ordinary import keys resolve to the same
-module URL. Worker module cycles still fail explicitly rather than shipping a
-replacement linker. Source `import.meta` reflection outside admitted static URL
+module URL. Direct worker packing still rejects cycles; build-then-pack can
+prepare the synchronous cycles described below. Source `import.meta` reflection outside admitted static URL
 operands remains unsupported, as do reflective changes to host constructors.
 
 ## Immutable worker URL selectors
@@ -767,8 +767,8 @@ raw bytes, request reuse, option order, aborts, integrity and streaming Wasm.
 The test adapter supplies browser worker-relative URL resolution; actual browser
 Worker execution and hardware performance are not established by these checks.
 
-Worker module cycles, recursive classic script imports and cyclic worker
-construction still require the ordinary multi-file build. Closure identity,
+Unprepared worker module cycles, recursive classic script imports and cyclic worker
+construction require the ordinary multi-file build. Closure identity,
 nesting and finite-choice limits are enforced before publication. Realm-expanded
 encoded worker resources also consume a cumulative byte budget, independently
 of the final HTML size check. Open URL expressions, opaque host mutation and
@@ -776,6 +776,46 @@ location reflection remain outside this standalone route.
 
 Build-then-pack output also supports the existing numeric Wasm opt-in inside
 worker ESM; see [Numeric specialization in module workers](MODULE_WORKERS.md).
+
+## Synchronous module-worker cycles
+
+`--build-app dist --pack-html application.html` now prepares closed synchronous
+module-worker cycles before standalone export. Programmatic callers select the
+same route with `buildApplication(entry, outDir, {prepareStandaloneWorkers: true})`
+and then pass the emitted HTML to `packHtml`. Ordinary builds keep their native
+multi-file worker graphs, including asynchronous and reflective applications.
+
+Preparation uses the existing Rollup compiler with tree shaking disabled. Only
+cyclic static groups are coalesced; each original module keeps a native entry
+facade and lazy imports continue to call native `import()`. The original worker
+constructor, messaging, transfer and lifetime remain host-owned. Named live
+bindings, hoisted functions, caught temporal-dead-zone errors, initialization
+order and separate worker realms are preserved. Shared lazy dependencies remain
+separate modules, so this route neither eagerly executes a lazy module nor
+replaces its namespace with an ordinary object.
+
+Resource closure runs first. Each worker realm already has its own output
+directory, with module-relative assets and worker-entry-relative fetches resolved
+from their original bases. Cycle chunks stay in that directory. Raw response
+bytes, finite Request resources, nested workers and independent query instances
+retain the existing ownership rules. Native JSON imports keep their original
+bytes and import attributes. Prepared output is charged to the existing module
+and byte bounds before any application files are published.
+
+This route requires cycles reachable through the worker entry's static imports
+whose member initialization is contiguous in native evaluation order. It refuses
+top-level await/for-await, lazy-only cycles, dynamic imports into a coalesced
+cycle, namespace imports/namespace reexports, observable `import.meta`, direct
+eval and callable-name collisions that bundling would change. Interleaved outside
+module initialization also remains native. These cases report
+`F3D_WORKER_STANDALONE_CYCLE`; direct synchronous `packHtml` retains its existing
+`WORKER_MODULE_CYCLE` boundary. No worker runtime linker is added.
+
+Native-thread regressions compare source, relocated and offline packed execution,
+including live state, lazy namespace descriptors, initialization errors, two
+parent/two child realms and distinct module/worker resource bases. The actual
+CLI build-and-pack route is exercised. These checks establish retained-JavaScript
+packaging behavior, not browser pixel parity or acceleration.
 
 ## Loader resources inside application workers
 

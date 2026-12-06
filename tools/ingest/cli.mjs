@@ -428,6 +428,7 @@ async function main() {
         routeWebGPURenderer,
         routeWebGLRenderer,
         prepareStandaloneLoaders: Boolean(packHtmlFile),
+        prepareStandaloneWorkers: Boolean(packHtmlFile),
         networkedImports,
       });
       if (appResult.rendererRoute) {
