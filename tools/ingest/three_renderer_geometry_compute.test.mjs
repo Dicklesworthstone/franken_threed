@@ -2,7 +2,9 @@
  * The device records dispatches and queue-visible bytes; it does not run WGSL. */
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import * as T from '../../upstream/three.js/build/three.webgpu.js';
+// Use one source module graph: NodeManager's fog and the builder must share
+// renderGroup and accessor singletons when comparing layouts and uniforms.
+import * as T from '../../upstream/three.js/src/Three.WebGPU.js';
 import SourceNodeManager from '../../upstream/three.js/src/renderers/common/nodes/NodeManager.js';
 import SourceRenderObjects from '../../upstream/three.js/src/renderers/common/RenderObjects.js';
 import SourceAttributeUtils from '../../upstream/three.js/src/renderers/webgpu/utils/WebGPUAttributeUtils.js';
@@ -21,14 +23,16 @@ const storage = pass => [...pass.groups.values()].flatMap(group => group.entries
 const draws = f => f.device.snapshots.flat().filter(draw => draw.pipeline.vertex.entryPoint === 'main' && draw.streams.size);
 const packets = f => f.captures.flatMap(frame => frame.draws ?? []).filter(draw => draw.object === f.object);
 function fixture(t, {background = true} = {}) {
-  const device = geometryDevice(), events = [], captured = [], computes = [];
+  const device = geometryDevice(), events = [], captured = [], computes = [], uploads = [];
   Object.assign(device.limits, {maxTextureDimension2D: 8192, maxTextureDimension3D: 256,
     maxTextureArrayLayers: 256, maxBindingsPerBindGroup: 1000});
   device.createTexture = desc => ({dimension: '2d', depthOrArrayLayers: 1, sampleCount: 1, ...desc,
     width: desc.size.width ?? desc.size[0], height: desc.size.height ?? desc.size[1],
     depthOrArrayLayers: desc.size.depthOrArrayLayers ?? desc.size[2] ?? 1,
     createView(options = {}) { return {texture: this, ...options}; }, destroy() { this.destroyed = true; }});
-  device.createSampler = desc => ({...desc}); device.queue.writeTexture = () => {};
+  device.createSampler = desc => ({...desc});
+  device.queue.writeTexture = (destination, data) => uploads.push({texture: destination.texture,
+    bytes: new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice()});
   device.createRenderPipeline = desc => ({...desc, getBindGroupLayout: index => ({index})});
   device.createComputePipeline = desc => ({...desc, getBindGroupLayout: index => ({index})});
   device.createComputePipelineAsync = desc => Promise.resolve(device.createComputePipeline(desc));
@@ -63,7 +67,7 @@ function fixture(t, {background = true} = {}) {
   const capture = renderer._captureNodeFrame;
   renderer._captureNodeFrame = function (request) { const frame = capture.call(this, request); if (frame) captured.push(frame); return frame; };
   t.after(() => { renderer.dispose(); object.geometry.dispose(); material.dispose(); });
-  return {renderer, device, scene, camera, material, object, events, computes, captures: captured};
+  return {renderer, device, scene, camera, material, object, events, computes, uploads, captures: captured};
 }
 function jelly(f) {
   const state = {builds: 0, initializations: 0, kernels: [], attributes: [], step: N.uniform(.125).setName('geometryStep')};
@@ -563,6 +567,8 @@ function sourceGeometryPrograms(t, f) {
   const lights = N.lights([]), context = {id: 0};
   t.after(() => objects.dispose());
   return {nodes, use(object = f.object, selectAttributes = true) {
+    lights.setLights(f.sourceLights ?? []);
+    nodes.updateFog(f.scene); nodes.updateEnvironment(f.scene);
     const owner = objects.get(object, object.material, f.scene, f.camera, lights, context, null);
     return {owner, state: owner.getNodeBuilderState(), attributes: selectAttributes ? owner.getAttributes() : null};
   }};
@@ -571,9 +577,170 @@ function compileGeometry(f, object = f.object) {
   f.scene.updateMatrixWorld(); f.camera.updateMatrixWorld();
   const programs = f.renderer._nodeProgramSupport ??= createThreeNodePrograms({three: T, renderer: f.renderer});
   return programs.compile(object.material, object,
-    {object, material: object.material, scene: f.scene, camera: f.camera, lights: [],
+    {object, material: object.material, scene: f.scene, camera: f.camera, lights: f.sourceLights ?? [],
       frameId: f.renderer._nodes.nodeFrame.frameId, renderId: f.renderer.info.calls});
 }
+
+function shadedGeometry(t, f, feature = 'combined', Material = T.MeshStandardNodeMaterial) {
+  f.material = new Material({color: 0x804020}); f.object.material = f.material;
+  t.after(() => f.material.dispose());
+  if (feature === 'light' || feature === 'combined') {
+    const light = new T.DirectionalLight(new T.Color(.125, .25, .5), .75);
+    light.position.set(2, 3, 4); f.sourceLights = [light, new T.HemisphereLight(0xffffff, 0x223344, .25)];
+    f.scene.add(...f.sourceLights);
+  }
+  if (feature === 'map' || feature === 'combined') {
+    const map = new T.DataTexture(new Uint8Array([63, 127, 191, 255]), 1, 1);
+    map.needsUpdate = true; f.material.map = map; t.after(() => map.dispose());
+  }
+  if (feature === 'fog' || feature === 'combined') f.scene.fog = new T.FogExp2(0x102030, .0625);
+  if (feature === 'environment' || feature === 'combined') {
+    const map = new T.DataTexture(new Uint16Array(336 * 64 * 4).fill(0x3800), 336, 64, T.RGBAFormat, T.HalfFloatType);
+    map.mapping = T.CubeUVReflectionMapping; map.minFilter = map.magFilter = T.LinearFilter;
+    map.colorSpace = T.LinearSRGBColorSpace; map.needsUpdate = true;
+    f.scene.environment = map; f.scene.environmentIntensity = .375; t.after(() => map.dispose());
+  }
+  return f;
+}
+
+for (const custom of [false, true]) for (const feature of ['light', 'map', 'fog', 'environment', 'combined'])
+test(`${custom ? 'custom' : 'lazy'} geometry compute retains source ${feature} shading and construction keys`, async t => {
+  const reference = shadedGeometry(t, fixture(t, {background: false}), feature);
+  const candidate = shadedGeometry(t, fixture(t, {background: false}), feature);
+  const setup = custom ? customGeneratedGeometry : jelly, expected = setup(reference), actual = setup(candidate);
+  await reference.renderer.init(); await candidate.renderer.init();
+  const source = sourceGeometryPrograms(t, reference), first = source.use().state, program = compileGeometry(candidate);
+  const canonical = code => code.replace(/NodeBuffer_\d+/g, 'NodeBuffer');
+  assert.equal(canonical(program.vertex), canonical(first.vertexShader));
+  assert.equal(canonical(program.fragment), canonical(first.fragmentShader));
+  assert.equal(actual.builds, expected.builds); assert.equal(actual.builds, 1);
+  for (const f of [reference, candidate]) {
+    if (f.sourceLights) f.sourceLights[0].intensity = 1.25;
+    if (f.material.map) { f.material.map.image.data[0] = 239; f.material.map.needsUpdate = true; }
+    if (f.scene.fog) f.scene.fog.density = .09375;
+    f.scene.environmentIntensity = .625;
+    f.material.geometryNode.needsUpdate = true; f.renderer.info.calls++;
+  }
+  assert.equal(source.use().state, first); assert.equal(compileGeometry(candidate), program);
+  assert.equal(actual.builds, expected.builds); assert.equal(actual.builds, 1,
+    'live shading and compute versions do not replay graphics construction');
+  if (feature === 'light' || feature === 'fog' || feature === 'environment' || feature === 'combined') {
+    for (const f of [reference, candidate]) {
+      if (feature === 'light') { const light = new T.AmbientLight(0xffffff, .5); f.sourceLights.push(light); f.scene.add(light); }
+      else if (feature === 'fog') f.scene.fog = new T.Fog(0x304050, 1, 9);
+      else f.scene.environmentNode = N.uniform(new T.Color(.1875, .3125, .4375)).setName('geometryEnvironment');
+      f.renderer.info.calls++;
+    }
+    const changed = source.use().state, rebuilt = compileGeometry(candidate);
+    assert.notEqual(changed, first); assert.notEqual(rebuilt, program);
+    assert.equal(actual.builds, expected.builds, 'dynamic source scene keys own geometry setup invalidation');
+    assert.equal(canonical(rebuilt.vertex), canonical(changed.vertexShader));
+    assert.equal(canonical(rebuilt.fragment), canonical(changed.fragmentShader));
+  }
+});
+
+for (const Material of [T.MeshBasicNodeMaterial, T.MeshPhysicalNodeMaterial])
+for (const kind of ['InstancedMesh', 'SkinnedMesh'])
+test(`textured ${Material.name} geometry compute composes with ${kind} source construction`, async t => {
+  const reference = shadedGeometry(t, fixture(t, {background: false}), 'combined', Material);
+  const candidate = shadedGeometry(t, fixture(t, {background: false}), 'combined', Material);
+  for (const f of [reference, candidate]) deformingGeometryObject(f, kind);
+  const expected = customGeneratedGeometry(reference), actual = customGeneratedGeometry(candidate);
+  await reference.renderer.init(); await candidate.renderer.init();
+  const source = sourceGeometryPrograms(t, reference), state = source.use().state, program = compileGeometry(candidate);
+  const canonical = code => code.replace(/NodeBuffer_\d+/g, 'NodeBuffer');
+  assert.equal(canonical(program.vertex), canonical(state.vertexShader));
+  assert.equal(canonical(program.fragment), canonical(state.fragmentShader));
+  assert.equal(actual.builds, expected.builds); assert.equal(actual.builds, 1);
+});
+
+test('shared shaded geometry constructors retain each material map and uniform bindings', async t => {
+  const reference = shadedGeometry(t, fixture(t, {background: false}));
+  const candidate = shadedGeometry(t, fixture(t, {background: false}));
+  const groups = [reference, candidate].map(f => {
+    f.object.name = 'A'; f.material.color.setRGB(.1875, .3125, .4375); f.material.roughness = .125;
+    const state = customSetupKernel(f), material = f.material.clone();
+    const map = new T.DataTexture(new Uint8Array([211, 127, 191, 255]), 1, 1);
+    map.needsUpdate = true; material.map = map; material.color.setRGB(.5625, .6875, .8125); material.roughness = .625;
+    const other = new T.Mesh(f.object.geometry, material); other.name = 'B'; other.frustumCulled = false; other.renderOrder = 1;
+    f.scene.add(other); t.after(() => { material.dispose(); map.dispose(); });
+    return {f, state, objects: [f.object, other]};
+  });
+  await reference.renderer.init(); await candidate.renderer.init();
+  const source = sourceGeometryPrograms(t, reference), states = groups[0].objects.map(object => source.use(object).state);
+  const programs = groups[1].objects.map(object => compileGeometry(candidate, object));
+  assert.equal(states[0], states[1], 'same-layout maps and live material values share the pinned source builder');
+  assert.notEqual(programs[0], programs[1], 'each render object retains its own bindings');
+  assert.deepEqual(groups[1].state.setups, groups[0].state.setups); assert.deepEqual(groups[1].state.setups, ['A']);
+  const canonical = code => code.replace(/NodeBuffer_\d+/g, 'NodeBuffer');
+  for (const program of programs) {
+    assert.equal(canonical(program.vertex), canonical(states[0].vertexShader));
+    assert.equal(canonical(program.fragment), canonical(states[0].fragmentShader));
+  }
+  candidate.renderer.render(candidate.scene, candidate.camera);
+  candidate.material.color.setRGB(.21875, .34375, .46875);
+  groups[1].objects[1].material.color.setRGB(.59375, .71875, .84375);
+  candidate.renderer._nodes.nodeFrame.update(); candidate.renderer.render(candidate.scene, candidate.camera);
+  await drain(candidate.renderer); await candidate.renderer.waitForGPU();
+  const accepted = candidate.captures.flatMap(frame => frame.draws ?? []), submitted = draws(candidate);
+  assert.equal(accepted.length, 4); assert.equal(submitted.length, 4);
+  const values = packet => packet.nodeUniforms.flatMap(bytes => [...new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4)]);
+  for (const [index, color] of [.1875, .5625, .21875, .59375].entries()) assert.ok(values(accepted[index]).includes(color));
+  for (const [index, value] of [63, 211, 63, 211].entries()) {
+    const sampled = [...submitted[index].groups.values()].flatMap(({group}) => group.entries)
+      .map(entry => entry.resource?.texture).filter(Boolean);
+    const map = candidate.uploads.find(upload => upload.bytes.length === 4 && upload.bytes[0] === value).texture;
+    assert.ok(sampled.includes(map), `draw ${index} samples its own material map`);
+    assert.equal(accepted[index].binding.nodeProgram, programs[index % 2]);
+  }
+  assert.deepEqual(groups[1].state.setups.filter(name => name !== 'compute'), ['A']);
+  assert.equal(groups[1].state.initializations, 1); assert.equal(candidate.renderer._nodeCaptureBytes, 0);
+});
+
+for (const custom of [false, true])
+test(`${custom ? 'custom' : 'lazy'} lit geometry compute captures queued map, fog and environment values`, async t => {
+  const f = shadedGeometry(t, fixture(t, {background: false})), state = (custom ? customGeneratedGeometry : jelly)(f);
+  await f.renderer.init(); let steps = 0;
+  f.device.onCompute = pass => {
+    if (pass.pipeline.compute.module.label === 'geometry-step') new Float32Array(storage(pass)[0].data).fill(++steps * .25);
+  };
+  f.renderer.render(f.scene, f.camera);
+  f.material.map.image.data[0] = 239; f.material.map.needsUpdate = true;
+  f.scene.fog.density = .09375; f.scene.environmentIntensity = .625; f.sourceLights[0].intensity = 1.25;
+  f.renderer._nodes.nodeFrame.update(); f.renderer.render(f.scene, f.camera);
+  f.material.map.image.data[0] = 17; f.scene.fog.density = 99; f.scene.environmentIntensity = 99;
+  f.sourceLights[0].intensity = 99;
+  await drain(f.renderer); await f.renderer.waitForGPU();
+  const accepted = packets(f), submitted = draws(f), first = accepted[0].binding.nodeProgram;
+  assert.equal(accepted.length, 2); assert.equal(submitted.length, 2);
+  assert.equal(accepted[1].binding.nodeProgram, first); assert.equal(state.builds, 1); assert.equal(state.initializations, 1);
+  assert.match(first.fragment, /directDiffuse/); assert.match(first.fragment, /roughnessToMip/);
+  const values = packet => packet.nodeUniforms.flatMap(bytes => [...new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4)]);
+  assert.ok(values(accepted[0]).includes(.0625)); assert.ok(values(accepted[0]).includes(.375));
+  assert.ok(values(accepted[1]).includes(.09375)); assert.ok(values(accepted[1]).includes(.625));
+  assert.ok(values(accepted[0]).includes(.1875)); assert.ok(values(accepted[1]).includes(.15625));
+  assert.ok(accepted.every(packet => !values(packet).includes(12.375)), 'light colors retain the accepted intensity');
+  assert.ok(accepted.every(packet => !values(packet).includes(99)));
+  assert.deepEqual(f.uploads.filter(upload => upload.bytes.length === 4).map(upload => upload.bytes[0]), [63, 239]);
+  const gpu = storage(f.computes.find(pass => pass.pipeline.compute.module.label === 'geometry-step'))[0];
+  assert.ok(submitted.every(draw => [...draw.streams.values()].includes(gpu)));
+  assert.deepEqual(submitted.map(draw => new Float32Array(draw.contents.get(gpu).buffer)[0]), [.25, .5]);
+  assert.deepEqual(f.events, ['geometry-init', 'geometry-step', 'render', 'geometry-step', 'render']);
+  assert.equal(f.renderer._nodeCaptureBytes, 0);
+});
+
+test('shaded geometry compute keeps unsupported receiver, morph and transmission construction outside its profile', async t => {
+  for (const feature of ['receiver', 'morph', 'transmission']) {
+    const f = shadedGeometry(t, fixture(t, {background: false}), 'combined', T.MeshPhysicalNodeMaterial);
+    const state = customGeneratedGeometry(f);
+    if (feature === 'receiver') f.object.receiveShadow = true;
+    else if (feature === 'morph') { f.object.geometry.morphAttributes.position = [f.object.geometry.attributes.position.clone()]; f.object.updateMorphTargets(); }
+    else f.material.transmission = .5;
+    await f.renderer.init();
+    assert.throws(() => compileGeometry(f), {code: 'THREE_NODE_PROGRAM_STORAGE'}, feature);
+    assert.equal(state.builds, 0); assert.equal(state.initializations, 0); assert.equal(f.computes.length, 0);
+  }
+});
 
 for (const kind of ['InstancedMesh', 'SkinnedMesh'])
 test(`custom geometry constructors retain source ${kind} sharing and later geometry selection`, async t => {

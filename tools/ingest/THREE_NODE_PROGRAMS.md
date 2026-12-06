@@ -356,8 +356,14 @@ Setup can add ordinary attributes: the first owner retains its pre-setup key,
 and later owners observe the changed layout. Geometry disposal preserves the
 constructed graph; final-owner disposal releases it. A kernel's `needsUpdate`
 rebuilds compute without replaying graphics setup, while material invalidation
-rechecks the source graphics key. Maps, lights, fog, shadow receivers and
-morph-target compositions remain outside this shared geometry profile.
+rechecks the source graphics key. Custom and lazy geometry constructors retain
+the source material profile for texture maps, scene lights, fog and scene or
+material environments. Source dynamic keys invalidate construction when light
+membership or scene graphs change; live map pixels, light intensities, fog
+parameters and environment strength retain it. Equivalent materials share the
+builder while each object keeps its own texture and uniform bindings, including
+queued changes. Shadow receivers, morph targets, transmission and transparent
+materials remain outside this shared geometry profile.
 Existing broader pinned-setup paths remain available outside it. Custom
 generation, scheduling overrides and lifecycle property accessors remain unsupported.
 
@@ -369,6 +375,13 @@ equal-layout geometry replacement and material version changes retain the
 source construction lifetime; they do not independently replay application
 setup or kernel initialization. Compute-produced vertices use the same live
 storage allocation in the subsequent draw.
+
+Eighteen shading-composition cases compare pinned source WGSL and construction
+counts for isolated and combined maps, lights, fog and environments, including
+Basic/Physical skin and instance composition. Recording-device draws verify
+compute-before-draw order, queued resource values and separate material inputs
+on a shared builder. These checks establish source construction and submission
+behavior; they do not execute WGSL or establish browser-pixel parity.
 
 Named separate and interleaved instance streams share the ordinary geometry
 upload owner. They retain the source WebGPU vertex layout, geometry instance

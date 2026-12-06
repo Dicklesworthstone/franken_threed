@@ -1318,7 +1318,8 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       volume = prototype === three.VolumeNodeMaterial?.prototype;
     if (!lit && !material.isMeshBasicNodeMaterial && material.lights !== false)
       fail('LIGHTS', 'Base NodeMaterial graphs must be unlit');
-    const lights = sourceLights(material, context, extension), lightsNode = authoredLightsNode(material);
+    const geometrySetup = customGeometrySetup(sourceMaterial) || lazyGeometrySetup(sourceMaterial);
+    const lights = sourceLights(material, context, extension || geometrySetup), lightsNode = authoredLightsNode(material);
     const authoredNodes = new Set(authoredLightings(lightsNode));
     if (physical && material.useTransmission && (typeof renderer.copyFramebufferToTexture !== 'function' ||
         typeof renderer.getCanvasTarget !== 'function' || typeof renderer._getSampledTextureInputs !== 'function'))
@@ -1626,6 +1627,10 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     // some later enum/mapping changes on that existing NodeBuilderState.
     const extension = registeredExtension || !geometrySetup &&
       (retainMaterial || hasThreeCustomProgramCacheKey(three, material) || sharedBasicEnvironmentMaterial(material));
+    // Geometry setup and material shading have one source RenderObject owner.
+    // Its dynamic key and NodeManager scene entrances must survive together;
+    // a texture/light/fog change must not fall back to an unshared constructor.
+    const materialProfile = !!extension || geometrySetup;
     const prototype = materialPrototype(prepared);
     // r186 keys InstancedMesh builders by object UUID: their instance nodes
     // close over that object's matrix/color attributes. Reuse the existing
@@ -1691,7 +1696,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
         !extension && !geometrySetup && prepared.lights !== true || prepared.isShadowPassMaterial === true ||
         (geometrySetup ? ['lightsNode', 'contextNode'] : extension ? ['geometryNode', 'lightsNode', 'contextNode']
           : [...GRAPH_SLOTS, 'contextNode']).some(name => prepared[name] != null) ||
-        !extension && [...MATERIAL_MAPS].some(name => prepared[name] != null) ||
+        !materialProfile && [...MATERIAL_MAPS].some(name => prepared[name] != null) ||
         Object.values(Object.getOwnPropertyDescriptors(material)).some(property => property.enumerable && !Object.hasOwn(property, 'value')) ||
         Object.entries(object.geometry.attributes).some(([name, attribute]) =>
           attribute.array?.constructor !== Float32Array && !(skinExtension && name === 'skinIndex' &&
@@ -1705,9 +1710,9 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
           !instancedGeometryExtension && (attribute.isInstancedBufferAttribute || attribute.data?.isInstancedInterleavedBuffer) ||
           attribute.isStorageInstancedBufferAttribute ||
           attribute.isStorageBufferAttribute && !geometrySetup && !ordinaryGeometryExtension && !primitiveExtension) ||
-        !extension && (context.scene?.environment || context.scene?.environmentNode || context.scene?.fog || context.scene?.fogNode) ||
-        !extension && context.camera?.isArrayCamera || context.lightsNode || !extension && (context.lights?.length || lights.length ||
-          context.lightingEnabled === false || renderer.lighting?.enabled === false || rendererContextSignature !== null) ||
+        !materialProfile && (context.scene?.environment || context.scene?.environmentNode || context.scene?.fog || context.scene?.fogNode) ||
+        !extension && context.camera?.isArrayCamera || context.lightsNode || !materialProfile && (context.lights?.length || lights.length ||
+          context.lightingEnabled === false || renderer.lighting?.enabled === false) || !extension && rendererContextSignature !== null ||
         !extension && (context.clippingContext?.unionPlanes?.length || context.clippingContext?.intersectionPlanes?.length) ||
         !extension && ((context.colorAttachmentCount ?? 1) !== 1 || renderer.getMRT?.() != null) ||
         renderer.getOutputRenderTarget?.()?.multiview) return null;
@@ -1722,7 +1727,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     const clippingKey = threeNodeClippingCacheKey(context, fail);
     // Admission runs during projection, before the source light list is ready.
     // Only actual program construction may initialize NodeManager's call key.
-    if (validationOnly) return {chain, geometrySetup, namedGeometry, materialProfile: !!extension, clippingKey};
+    if (validationOnly) return {chain, geometrySetup, namedGeometry, materialProfile, clippingKey};
     let contextId = builderContexts.get(attachment);
     if (contextId === undefined) builderContexts.set(attachment, contextId = builderContexts.size);
     const {hash, hashArray} = three.NodeUtils;
@@ -1744,10 +1749,10 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       const enabled = renderer.lighting?.enabled !== false, values = [0, enabled ? 1 : 0];
       if (enabled) {
         values.push(lightsNode.getCacheKey(true), renderer.shadowMap?.enabled ? 1 : 0, renderer.shadowMap?.type);
-        const environmentNode = extension ? sceneEnvironmentNode(context.scene) : null;
+        const environmentNode = materialProfile ? sceneEnvironmentNode(context.scene) : null;
         if (environmentNode) values.push(environmentNode.getCacheKey());
       }
-      const fogNode = extension ? sceneFogNode(context) : null;
+      const fogNode = materialProfile ? sceneFogNode(context) : null;
       if (fogNode) values.push(fogNode.getCacheKey());
       callKey.key = hashArray(values);
     }
@@ -1757,7 +1762,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       ? hash(callKey.key, context.camera.cameras.length) : callKey.key;
     const dynamic = hash(object.receiveShadow ? hash(cameraKey, 1) : cameraKey,
       renderer.contextNode.id, renderer.contextNode.version);
-    return {contextId, dynamic, chain, lightsNode, geometrySetup, namedGeometry, materialProfile: !!extension, clippingKey};
+    return {contextId, dynamic, chain, lightsNode, geometrySetup, namedGeometry, materialProfile, clippingKey};
   }
   function keyOf(material, object, {camera, scene, colorAttachmentCount = renderer.getRenderTarget?.()?.textures.length ?? 1, lightsNode = null, lightingEnabled = renderer.lighting?.enabled !== false} = {}, lights = [], environment = null, instanceSignature = null, skinSignature = null, morphSignature = null, fogKey = null, clippingKey = '0/0', filtering = null, side = material.side, version = material.version, rendererContextSignature = inspectRendererContext()) {
     // Match the source's graph cache key. Uniform values never participate.
@@ -1838,7 +1843,8 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       fail('MATERIAL_CACHE', 'Adding shared geometry setup to an existing native material requires material.dispose()');
     const profile = () => {
       const prepared = inspect(material, object, context);
-      const construction = sharedConstruction(material, prepared, object, context, sourceLights(prepared, context, materialExtension(material)),
+      const construction = sharedConstruction(material, prepared, object, context, sourceLights(prepared, context,
+        materialExtension(material) || geometryProfile || customGeometrySetup(material) || lazyGeometrySetup(material)),
         inspectRendererContext(), false, geometryProfile, materialProfile);
       if (!construction || construction.chain !== chain)
         fail('HOOK', 'Custom native material construction must retain its shared source profile');
