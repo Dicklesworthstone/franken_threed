@@ -381,3 +381,24 @@ test('integer external copy destinations cannot generate filtered mipmaps or rei
   assert.throws(() => f.renderer.copyTextureToTexture(signed, unsigned), {code: 'THREE_STORAGE_COPY_FORMAT'});
   assert.equal(f.copies.length, 0); assert.equal(f.textures.length, allocated);
 });
+
+test('external FloatType comparisons reject an unavailable pinned sampler even on a later capable device', async t => {
+  const first = rendererFixture(t); await first.renderer.init();
+  const source = new T.WGSLNodeBuilder(null, first.renderer);
+  assert.equal(source.isAvailable('float32Filterable'), false);
+  const f = rendererFixture(t); f.device.features.add('float32-filterable'); await f.renderer.init();
+  const native = image({format: 'depth32float', mipLevelCount: 1});
+  const texture = Object.assign(new T.ExternalTexture(native), {isDepthTexture: true,
+    format: T.DepthFormat, type: T.FloatType, compareFunction: T.LessEqualCompare});
+  const material = new T.MeshBasicNodeMaterial(); material.colorNode = T.TSL.vec3(T.TSL.texture(texture).compare(.5));
+  const object = new T.Mesh(new T.PlaneGeometry(), material), scene = new T.Scene(); scene.add(object);
+  const camera = new T.PerspectiveCamera(50, 1, .1, 20); camera.position.z = 4;
+  t.after(() => { texture.dispose(); material.dispose(); object.geometry.dispose(); });
+  assert.throws(() => f.renderer.render(scene, camera), /external depth comparisons require float32-filterable/);
+  assert.equal(f.device.submissions.length, 0); assert.equal(native.destroyed, 0);
+  material.colorNode = T.TSL.vec3(T.TSL.texture(texture).compare(.5).gather()); material.needsUpdate = true;
+  await first.renderer.renderAsync(scene, camera); await first.renderer.waitForGPU();
+  const draw = first.device.snapshots.flat().find(draw => draw.pipeline.vertex.entryPoint === 'main');
+  assert.match(draw.pipeline.fragment.module.code, /textureGatherCompare\(/);
+  assert.match(draw.pipeline.fragment.module.code, /sampler_comparison/);
+});

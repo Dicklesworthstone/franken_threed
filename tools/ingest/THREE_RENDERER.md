@@ -2322,19 +2322,40 @@ the native signedness, the corresponding integer `format`, nearest filtering
 and `NoColorSpace`. The pinned builder widens integer texels to `i32`/`u32`
 shader values without floating-point conversion, including when the native
 storage uses eight or sixteen bits. Normalization, color transfer and filtered
-integer mip generation are rejected. Other dimensions and depth imports remain
-outside this profile.
+integer mip generation are rejected. Other dimensions remain outside this
+profile.
+
+GPU-produced depth images also share this external owner, including raw TSL
+graphics reads, fragment comparisons and compute `textureLoad()` inputs. The
+admitted formats are `depth16unorm`, `depth24plus` and `depth32float`, with one
+sample, one 2D layer and one mip. Set `isDepthTexture = true`,
+`format = DepthFormat`, `colorSpace = NoColorSpace`, and the corresponding type
+`UnsignedShortType`, `UnsignedIntType` or `FloatType` on the source
+`ExternalTexture`. Set `compareFunction` to `null` for ordinary reads or to a
+source comparison constant for a comparison graph. Ordinary depth sampler
+bindings use nearest filtering, as r186 requires; comparison bindings retain
+their own captured filters and comparison function while sharing the same
+native depth view. With `FloatType`, the pinned builder needs
+`float32-filterable` for ordinary comparison sampler declarations; unavailable
+device or source-builder support is rejected before submission. Sampler-free
+texel loads and source comparison gathers remain available without this feature.
+Combined depth-stencil images, multisampled depth, depth arrays and depth copies
+are outside this import profile. These imports never allocate a detached
+`DepthTexture` or change the caller's image.
 
 Pinned r186 initializes an external texture at version zero. Reassigning
-`sourceTexture` without disposal keeps the previously imported handle, and
-requesting `needsUpdate` on an initialized import fails. Call
-`texture.dispose()` before importing its replacement. Disposal invalidates
+`sourceTexture` without requesting an update keeps the previously imported
+handle. For color imports, requesting `needsUpdate` after initialization fails;
+call `texture.dispose()` before importing the replacement. Depth imports follow
+r186's depth generation path: `needsUpdate = true` accepts the new native image,
+while earlier queued draws and dispatches retain their captured generation.
+Neither import path destroys the caller's old image. Disposal invalidates
 queued source uses and releases the renderer's references without destroying
 either native image. Independent aliases and per-binding sampler histories
 retain their source lifetimes. GPU producers can update the imported image
 through the same device queue without requesting a Three.js upload.
 
-`copyTextureToTexture()` also reads and writes these imported images through the
+`copyTextureToTexture()` also reads and writes imported color images through the
 renderer submission queue. Imports must carry `COPY_SRC` or `COPY_DST` for the
 corresponding endpoint. Copies retain the captured native handle, source box,
 destination position and mip levels; writing an import never creates a private
@@ -2358,6 +2379,12 @@ not establish browser pixels or hardware performance. Integer regressions cover
 all eighteen native storage formats and compare the pinned source WGSL through
 graphics, typed compute and source-shaped copies. Every path keeps the caller's
 native image, authored mip levels and disposal ownership.
+
+`three_external_depth_textures.test.mjs` adds source depth lifecycle and sampler
+comparisons, all three admitted formats through native graphics and compute,
+exact source WGSL, versioned imports behind a blocked renderer queue, and
+explicit metadata/copy/feature refusals. These depth regressions record native
+commands and resource identity; they do not execute depth sampling on a GPU.
 
 The direct-module browser comparison in
 `tests/e2e/webgpu_renderer/external_textures.mjs` also passes against pinned r186

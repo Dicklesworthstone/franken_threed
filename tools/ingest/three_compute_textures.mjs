@@ -49,7 +49,8 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
     if (typeof depthFactory !== 'function') fail('SOURCE', 'Detached depth inputs require the renderer depth owner');
     return depthInputs ??= depthFactory();
   };
-  const isDetachedDepth = binding => binding?.texture?.isDepthTexture === true && binding.texture.renderTarget == null;
+  const isDetachedDepth = binding => binding?.texture?.isDepthTexture === true && binding.texture.renderTarget == null &&
+    binding.texture.isExternalTexture !== true;
   const framebuffers = () => {
     if (typeof framebufferFactory !== 'function') fail('SOURCE', 'Framebuffer inputs require the renderer framebuffer owner');
     return framebufferInputs ??= framebufferFactory();
@@ -90,7 +91,7 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
       input = privateDescriptor(t); input.source = t.source; input.mipmaps = t.mipmaps;
     }
     const accepted = current.get(t);
-    if (t.isExternalTexture && accepted?.alive && accepted.version !== t.version)
+    if (t.isExternalTexture && t.isDepthTexture !== true && accepted?.alive && accepted.version !== t.version)
       fail('INITIALIZED', 'ExternalTexture must be disposed before requesting reinitialization');
     // The source checks Texture.version before image readiness. Loading an
     // image or toggling dataReady without needsUpdate cannot replace either a
@@ -214,8 +215,13 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
   }
   function inputLayout(binding, shape) {
     // SampledTexture also has isSampler=true in r186.
-    if (binding.isSampler && !binding.isSampledTexture)
+    if (binding.isSampler && !binding.isSampledTexture) {
+      if (shape.sampleType === 'depth' && binding.comparison === true) {
+        if (!shape.comparisonSampler) fail('SAMPLER', 'External depth comparison requires a source compare function');
+        return {sampler: {type: 'comparison'}};
+      }
       return {sampler: {type: shape.sampleType === 'float' ? 'filtering' : 'non-filtering'}};
+    }
     return {texture: {sampleType: shape.sampleType, viewDimension: shape.viewDimension, multisampled: false}};
   }
   function layoutOf(binding) {
@@ -585,8 +591,9 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
           for (const key of ['wrapS', 'wrapT', 'wrapR', 'minFilter', 'magFilter', 'anisotropy', 'compareFunction'])
             descriptor[key] = texture[key];
           const shape = sourcePool().inspect(descriptor, {initialize: true});
+          const sampler = shape.sampleType === 'depth' && binding.comparison === true ? shape.comparisonSampler : shape.sampler;
           history = {texture, version: texture.version, lifetime,
-            descriptor: Object.freeze({...shape.sampler}), layout: inputLayout(binding, shape)};
+            descriptor: Object.freeze({...sampler}), layout: inputLayout(binding, shape)};
           if (identity) samplerHistories.set(identity, history);
         }
         lease.sampler = true; lease.samplerDescriptor = history.descriptor; lease.layout = history.layout;
@@ -656,6 +663,7 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
   }
   function captureCopyDestination(texture, level = 0) {
     const shape = describe({texture, isSampledTexture: true}, {copyDestination: true});
+    if (shape.sampleType === 'depth') fail('COPY', 'External depth imports support sampling, not color-copy destinations');
     if (shape.externalTexture && (shape.externalTexture.usage & 2) === 0)
       fail('COPY', 'External texture destinations require native COPY_DST usage');
     if (!Number.isSafeInteger(level) || level < 0 || level >= shape.levels ||
@@ -918,6 +926,7 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
         fail('BINDING', 'Texture copies require an owned sampled-texture lease');
       validate(snapshot);
       const shape = sourcePool().inspect(snapshot.record.texture);
+      if (shape.sampleType === 'depth') fail('COPY', 'External depth imports do not use color-copy subresource rules');
       if (shape.externalTexture && (shape.externalTexture.usage & (destination ? 2 : 1)) === 0)
         fail('COPY', `External texture ${destination ? 'destinations' : 'sources'} require native ${destination ? 'COPY_DST' : 'COPY_SRC'} usage`);
       return Object.freeze({width: shape.width, height: shape.height, depth: shape.layers,

@@ -1025,11 +1025,11 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       inputs.prepareFramebuffer(texture, renderer.getRenderTarget()?.texture.type ?? three.UnsignedByteType);
     }
     const depth = texture.isDepthTexture === true;
-    if (depth && (!(texture instanceof three.DepthTexture) || texture.renderTarget != null &&
+    if (depth && (!(texture instanceof three.DepthTexture) && !external || texture.renderTarget != null &&
         (!(texture.renderTarget instanceof three.RenderTarget) || texture.renderTarget.depthTexture !== texture) ||
         texture.isCubeTexture && (!(texture instanceof three.CubeDepthTexture) || texture.isCubeDepthTexture !== true ||
           texture.renderTarget == null)))
-      fail('TEXTURE', 'Native depth sampling requires a source DepthTexture or attached CubeDepthTexture');
+      fail('TEXTURE', 'Native depth sampling requires a source DepthTexture, attached CubeDepthTexture or external depth import');
     const viewDimension = volume ? '3d' : texture.isCubeTexture === true ? 'cube' : array ? '2d-array' : '2d';
     // The shared owner supplies native cube defaults and no-data allocations.
     // Their source images are deliberately not ready and must not be sampled
@@ -1423,7 +1423,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       ? prototype === three.BasicLightMapNode.prototype && node.lightMapNode === three.TSL.materialLightMap
       : prototype === three.IrradianceNode.prototype && node.node === three.TSL.materialLightMap;
   }
-  function checkNode(node, lightsNode = null, lights = [], environmentNode = null, boundTextures = null, material = null, contextLightings = null, shadowGraphs = null, sharedSetup = false) {
+  function checkNode(node, lightsNode = null, lights = [], environmentNode = null, boundTextures = null, material = null, contextLightings = null, shadowGraphs = null, sharedSetup = false, sourceBuilder = null) {
     if (!node?.isNode) fail('GRAPH', 'Expected source TSL nodes');
     if (node.isStorageArrayElementNode && node.node?.structTypeNode && node.node.isAtomic === true)
       fail('STORAGE', 'Native atomic structs use direct source member access, not array indexing');
@@ -1466,6 +1466,13 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
           fail('TEXTURE', 'Multisampled depth supports source texel loads without comparison, gather, gradients, bias or filtered levels');
         if (node.isSampleCompare?.() === true && (!node.value.isDepthTexture || node.value.compareFunction === null || !node.sampler))
           fail('TEXTURE', 'Native comparison sampling requires an attached depth texture with a comparison function');
+        // r186 suppresses nongather FloatType sampler uniforms without this
+        // feature and caches availability across builders. Check both the
+        // device and the actual builder before admitting a comparison.
+        if (node.value.isExternalTexture === true && comparison(node) && node.value.type === three.FloatType &&
+            node.gatherNode == null && (!renderer.hasFeature('float32-filterable') ||
+              sourceBuilder?.isAvailable('float32Filterable') === false))
+          fail('TEXTURE', 'Pinned FloatType external depth comparisons require float32-filterable; textureLoad remains available');
       }
       if (node.depthNode !== null && node.value?.isDataArrayTexture !== true && node.value?.isCompressedArrayTexture !== true &&
           !(node.value?.isArrayTexture === true && (node.value.isStorageTexture === true ||
@@ -2169,7 +2176,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     for (const node of builder.nodes) {
       if (!graphicsNode(node)) continue;
       checkNode(node, lightsNode, lights, environmentNode, boundTextures, preparedMaterial, contextLightings, shadowGraphs,
-        sharedBuilder?.geometrySetup === true);
+        sharedBuilder?.geometrySetup === true, builder);
       if (node instanceof three.BufferAttributeNode) inspectAttributeInput(node, object);
     }
     // Producer inspection above registers source-owned pipeline state created

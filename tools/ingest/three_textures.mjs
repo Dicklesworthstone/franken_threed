@@ -24,8 +24,8 @@
  * through this same owner; optional device features are checked before allocation.
  * See THREE_COMPRESSED_TEXTURES.md for block layout and format boundaries.
  * Native typed data uses tightly packed rows and ignores premultiplyAlpha;
- * the WebGL-compatible profile retains unpack alignment. Depth textures use
- * their separate owner.
+ * the WebGL-compatible profile retains unpack alignment. Allocated depth
+ * textures use their separate owner; external depth borrows native storage.
  * See THREE_TEXTURES.md for source-state, color, bounds and completion contracts.
  */
 import {subscribeGpuDeviceLoss} from './gpu_device_loss.mjs';
@@ -245,9 +245,9 @@ function textureInspector(T,{
   }
   function describeExternal(t,texture){
     if(!nativeMedia||typeof T.ExternalTexture!=='function'||!(t instanceof T.ExternalTexture)||
-        t.isDepthTexture||t.isCubeTexture||t.isArrayTexture||t.is3DTexture||t.isDataTexture||
-        t.isDataArrayTexture||t.isData3DTexture||t.isVideoTexture||t.isRenderTargetTexture)
-      fail('SOURCE','External textures require the native source 2D color profile');
+        t.isCubeTexture||t.isArrayTexture||t.is3DTexture||t.isDataTexture||t.isStorageTexture||
+        t.isDataArrayTexture||t.isData3DTexture||t.isVideoTexture||t.isRenderTargetTexture||t.renderTarget!=null)
+      fail('SOURCE','External textures require the native source 2D color or depth profile');
     if(!texture||typeof texture.createView!=='function'||
         typeof globalThis.GPUTexture==='function'&&!(texture instanceof globalThis.GPUTexture)||
         texture.dimension!=='2d'||texture.depthOrArrayLayers!==1||texture.sampleCount!==1||
@@ -257,10 +257,20 @@ function textureInspector(T,{
     const height=integer(texture.height,1,maxDimension,'external height');
     const levels=integer(texture.mipLevelCount,1,1+Math.floor(Math.log2(Math.max(width,height))),'external mip levels');
     if(width*height>maxPixels)fail('LIMIT','External texture exceeds the pixel capacity');
-    const format=texture.format;
+    const format=texture.format,depth=t.isDepthTexture===true;
     const integerFormat=/^(?:r|rg|rgba)(?:8|16|32)(sint|uint)$/.exec(format);
     const integral=integerFormat!==null;
-    if(!integral&&!/^(?:r|rg|rgba)(?:8unorm|16float|32float)$|^(?:rgba|bgra)8unorm-srgb$|^bgra8unorm$/.test(format))
+    const depthTypes=new Map([['depth16unorm',T.UnsignedShortType],['depth24plus',T.UnsignedIntType],['depth32float',T.FloatType]]);
+    const comparisons=new Map([[T.NeverCompare,'never'],[T.LessCompare,'less'],[T.EqualCompare,'equal'],
+      [T.LessEqualCompare,'less-equal'],[T.GreaterCompare,'greater'],[T.NotEqualCompare,'not-equal'],
+      [T.GreaterEqualCompare,'greater-equal'],[T.AlwaysCompare,'always']]);
+    if(depth){
+      if(!depthTypes.has(format)||t.type!==depthTypes.get(format)||t.format!==T.DepthFormat||
+          levels!==1||t.normalized===true||t.colorSpace!==T.NoColorSpace)
+        fail('FORMAT','External depth requires one native depth-only mip, matching DepthFormat/type and NoColorSpace');
+      if(t.compareFunction!==null&&!comparisons.has(t.compareFunction))
+        fail('SAMPLER','External depth comparison requires a source compare function or null');
+    }else if(!integral&&!/^(?:r|rg|rgba)(?:8unorm|16float|32float)$|^(?:rgba|bgra)8unorm-srgb$|^bgra8unorm$/.test(format))
       fail('FORMAT','External color sampling requires normalized byte, floating-point or integer GPU storage');
     if(integral){
       // WGSLNodeBuilder selects the shader component from Texture.type, not
@@ -270,8 +280,8 @@ function textureInspector(T,{
       if(t.type!==type||!integerChannels.has(t.format)||t.normalized===true||
           t.colorSpace!==T.NoColorSpace||t.compareFunction!=null)
         fail('FORMAT','External integer metadata requires a matching signed or unsigned source type, integer format and NoColorSpace');
-    }else if(![T.UnsignedByteType,T.HalfFloatType,T.FloatType].includes(t.type)||
-        ![T.RedFormat,T.RGFormat,T.RGBAFormat].includes(t.format)||t.compareFunction!=null)
+    }else if(!depth&&(![T.UnsignedByteType,T.HalfFloatType,T.FloatType].includes(t.type)||
+        ![T.RedFormat,T.RGFormat,T.RGBAFormat].includes(t.format)||t.compareFunction!=null))
       fail('FORMAT','External color metadata requires a floating-point source sampler');
     integer(t.version,0,Number.MAX_SAFE_INTEGER,'external texture version');
     srgbTransfer(t.colorSpace);
@@ -279,19 +289,24 @@ function textureInspector(T,{
     if(!filter||!mag||mag[2]||!wraps.has(t.wrapS)||!wraps.has(t.wrapT))
       fail('SAMPLER','Unsupported external texture sampling');
     const anisotropy=integer(t.anisotropy,1,16,'anisotropy');
-    const filterable=!integral&&(!format.endsWith('32float')||float32Filterable);
+    const filterable=!integral&&!depth&&(!format.endsWith('32float')||float32Filterable);
     if(integral&&(mag[0]!=='nearest'||filter[0]!=='nearest'||filter[1]!=='nearest'))
       fail('SAMPLER','External integer textures require nearest sampling');
-    if(!integral&&!filterable&&(mag[0]==='linear'||filter[0]==='linear'||filter[1]==='linear'))
+    if(!integral&&!depth&&!filterable&&(mag[0]==='linear'||filter[0]==='linear'||filter[1]==='linear'))
       fail('SAMPLER','Linear external float32 sampling requires float32-filterable');
     const sampler={addressModeU:wraps.get(t.wrapS),addressModeV:wraps.get(t.wrapT),
       magFilter:mag[0],minFilter:filter[0],mipmapFilter:filter[1],lodMinClamp:0,lodMaxClamp:32,
       maxAnisotropy:mag[0]==='linear'&&t.minFilter===T.LinearMipmapLinearFilter?anisotropy:1};
+    const comparisonSampler=depth&&t.compareFunction!==null?{...sampler,compare:comparisons.get(t.compareFunction)}:null;
+    // Pinned updateSampler forces ordinary depth reads to nearest, even when
+    // the same texture also has linearly filtered comparison bindings.
+    if(depth)Object.assign(sampler,{magFilter:'nearest',minFilter:'nearest',mipmapFilter:'nearest',maxAnisotropy:1});
     // The caller owns these pixels and their GPU queue history. Texture image,
     // flipY, premultiplication and generateMipmaps do not upload or alter them.
     return {source:texture,externalTexture:texture,nativeAllocation:'external',native2D:true,
       width,height,levels,layers:1,viewDimension:'2d',cube:false,volume:false,array:false,layered:false,
-      format,viewFormat:format,integral,sampleType:integral?integerFormat[1]:filterable?'float':'unfilterable-float',sampler,
+      format,viewFormat:format,integral,sampleType:depth?'depth':integral?integerFormat[1]:filterable?'float':'unfilterable-float',sampler,
+      ...(depth?{comparisonSampler}:{}),
       key:JSON.stringify(['external',width,height,levels,format,sampler]),bytes:0,
       data:false,images:[],uploads:[],manual:true,renderable:(texture.usage&16)!==0};
   }
@@ -557,10 +572,11 @@ export function createGpuThreeTextures(device,{
   function inspect(t,options){
     const r=records.get(t),accepted=r?.description;
     if(accepted?.externalTexture){
-      // r186 returns early at the accepted Texture.version. Reinitializing an
-      // external texture otherwise throws until its source disposal resets it.
-      if(r.version!==t.version)fail('INITIALIZED','ExternalTexture must be disposed before requesting reinitialization');
-      return describe(t,{...options,externalTexture:accepted.externalTexture});
+      // r186 retains unchanged imports. Depth updates discard the backend
+      // record (without destroying external storage) before importing again;
+      // ordinary external colors instead require explicit disposal.
+      if(r.version===t.version)return describe(t,{...options,externalTexture:accepted.externalTexture});
+      if(t.isDepthTexture!==true)fail('INITIALIZED','ExternalTexture must be disposed before requesting reinitialization');
     }
     // WebGL checks Texture.version before reading upload/sampler parameters.
     // Video's fallback hook can request a version from the current image, so
