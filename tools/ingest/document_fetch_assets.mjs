@@ -30,10 +30,52 @@ export function analyzeDocumentFetch(source, {sourceType = 'module', resolveImpo
   walk.fullAncestor(ast, (node, _state, parents) => ancestors.set(node, parents.slice()));
   const bound = (node, name) => isIdentifierShadowedAtAncestors(name, ancestors.get(node) ?? [ast, node], cache);
   const host = node => node?.type === 'Identifier' && hosts.has(node.name) && !bound(node, node.name);
-  const dictionaryPrototype = node => node?.type === 'MemberExpression' && node.object.name === 'Object' &&
-    !bound(node.object, 'Object') && property(node) === 'prototype';
   const native = (node, name) => node?.type === 'Identifier' && node.name === name && !bound(node, name) ||
     node?.type === 'MemberExpression' && host(node.object) && property(node) === name;
+  // Const Request ownership and conservative native-mutator aliases share the
+  // same lexical lookup. Mutable bindings are followed only to find possible
+  // host writes; they never establish private Request ownership.
+  const scopes = new WeakMap(), bindings = [], origins = new Map(), owners = new Map();
+  const lexical = new Set(['Program', 'BlockStatement', 'StaticBlock', 'SwitchStatement',
+    'ForStatement', 'ForInStatement', 'ForOfStatement']);
+  let directEval = false;
+  walk.simple(ast, {
+    VariableDeclaration(node) {
+      const parents = ancestors.get(node), scope = parents.slice(0, -1).findLast(parent => lexical.has(parent.type));
+      if (!scope) return;
+      if (!scopes.has(scope)) scopes.set(scope, new Map());
+      for (const declaration of node.declarations) if (declaration.id.type === 'Identifier') {
+        const binding = {declaration, kind: node.kind, scope, exported: parents.at(-2)?.type === 'ExportNamedDeclaration'};
+        scopes.get(scope).set(declaration.id.name, binding);
+        if (node.kind === 'const') bindings.push(binding);
+      }
+    },
+    CallExpression(node) { if (node.callee.type === 'Identifier' && node.callee.name === 'eval') directEval = true; },
+  });
+  function bindingOf(node) {
+    if (node?.type !== 'Identifier') return null;
+    const parents = ancestors.get(node) ?? [];
+    for (let index = parents.length - 2; index >= 0; index--) {
+      const scope = parents[index], binding = scopes.get(scope)?.get(node.name);
+      if (!binding || scope.type === 'SwitchStatement' && parents[index + 1] === scope.discriminant) continue;
+      return isIdentifierShadowedAtAncestors(node.name, parents.slice(index + 1), cache) ? null : binding;
+    }
+    return null;
+  }
+  function alias(node) {
+    const seen = new Set();
+    for (let depth = 0; depth < 64; depth++) {
+      node = tail(node);
+      const binding = bindingOf(node);
+      if (!binding?.declaration.init || seen.has(binding)) return node;
+      seen.add(binding); node = binding.declaration.init;
+    }
+    return node;
+  }
+  const nativeAlias = (node, name) => {
+    node = alias(node);
+    return native(node, name) || node?.type === 'MemberExpression' && host(alias(node.object)) && property(node) === name;
+  };
   let hostMutated = false, requestMutated = false;
   if (ast.sourceType === 'script') {
     // Query the existing Program scope, including vars hoisted out of blocks,
@@ -53,29 +95,32 @@ export function analyzeDocumentFetch(source, {sourceType = 'module', resolveImpo
   }
   function mutation(node) {
     if (!node) return;
-    if (node.type === 'Identifier') {
-      if ((node.name === 'fetch' || hosts.has(node.name)) && !bound(node, node.name)) hostMutated = true;
-      if ((node.name === 'Request' || hosts.has(node.name)) && !bound(node, node.name)) requestMutated = true;
-    } else if (node.type === 'MemberExpression' && host(node.object)) {
-      if (property(node) === 'fetch' || property(node) === null) hostMutated = true;
-      if (property(node) === 'Request' || property(node) === null) requestMutated = true;
-    } else if (node.type === 'MemberExpression' && dictionaryPrototype(node.object)) {
+    if (node.type === 'RestElement' || node.type === 'AssignmentPattern') return mutation(node.argument ?? node.left);
+    if (node.type === 'ArrayPattern') return node.elements.forEach(mutation);
+    if (node.type === 'ObjectPattern') return node.properties.forEach(p => mutation(p.argument ?? p.value));
+    node = alias(node);
+    if (host(node) || node?.type === 'MemberExpression' && host(alias(node.object)) && property(node) === null)
+      hostMutated = requestMutated = true;
+    if (nativeAlias(node, 'fetch')) hostMutated = true;
+    if (nativeAlias(node, 'Request')) requestMutated = true;
+    for (let object = node, depth = 0; object?.type === 'MemberExpression' && depth < 64; depth++, object = alias(object.object)) {
+      if (property(object) !== 'prototype') continue;
       // RequestInit reads inherited dictionary fields too (method, headers,
       // etc.). A changed Object.prototype is not a proved default GET.
-      hostMutated = requestMutated = true;
-    } else if (node.type === 'RestElement' || node.type === 'AssignmentPattern') mutation(node.argument ?? node.left);
-    else if (node.type === 'ArrayPattern') node.elements.forEach(mutation);
-    else if (node.type === 'ObjectPattern') node.properties.forEach(p => mutation(p.argument ?? p.value));
+      if (nativeAlias(object.object, 'Object')) hostMutated = requestMutated = true;
+      if (nativeAlias(object.object, 'Request')) requestMutated = true;
+      if (nativeAlias(object.object, 'fetch')) hostMutated = true;
+    }
   }
   walk.simple(ast, {
     AssignmentExpression: node => mutation(node.left), UpdateExpression: node => mutation(node.argument),
     UnaryExpression: node => { if (node.operator === 'delete') mutation(node.argument); },
     ForInStatement: node => mutation(node.left), ForOfStatement: node => mutation(node.left),
     CallExpression(node) {
-      if (node.callee.type === 'MemberExpression' && ['Object', 'Reflect'].includes(node.callee.object.name) &&
-          !bound(node.callee.object, node.callee.object.name) && (host(node.arguments[0]) || dictionaryPrototype(node.arguments[0])) &&
-          ['assign', 'defineProperty', 'defineProperties', 'set', 'deleteProperty'].includes(property(node.callee)))
-        hostMutated = requestMutated = true;
+      const callee = alias(node.callee);
+      if (callee?.type === 'MemberExpression' && ['Object', 'Reflect'].some(name => nativeAlias(callee.object, name)) &&
+          ['assign', 'defineProperty', 'defineProperties', 'setPrototypeOf', 'set', 'deleteProperty'].includes(property(callee)))
+        mutation(node.arguments[0]);
     },
   });
   function plainGet(value) {
@@ -88,40 +133,12 @@ export function analyzeDocumentFetch(source, {sourceType = 'module', resolveImpo
     return plain && (!methods.length || literal(tail(methods.at(-1).value))?.toUpperCase() === 'GET');
   }
   // A Request URL can be embedded at its original construction boundary only
-  // while the object stays private to native GET consumers. Index consts, then
-  // use the existing lexical-shadow proof for intervening declarations; this
-  // does not infer ownership from the spelling of an identifier.
-  const scopes = new WeakMap(), bindings = [], origins = new Map(), owners = new Map();
-  const lexical = new Set(['Program', 'BlockStatement', 'StaticBlock', 'SwitchStatement',
-    'ForStatement', 'ForInStatement', 'ForOfStatement']);
-  let directEval = false;
-  walk.simple(ast, {
-    VariableDeclaration(node) {
-      if (node.kind !== 'const') return;
-      const parents = ancestors.get(node), scope = parents.slice(0, -1).findLast(parent => lexical.has(parent.type));
-      if (!scope) return;
-      if (!scopes.has(scope)) scopes.set(scope, new Map());
-      for (const declaration of node.declarations) if (declaration.id.type === 'Identifier') {
-        const binding = {declaration, scope, exported: parents.at(-2)?.type === 'ExportNamedDeclaration'};
-        scopes.get(scope).set(declaration.id.name, binding); bindings.push(binding);
-      }
-    },
-    CallExpression(node) { if (node.callee.type === 'Identifier' && node.callee.name === 'eval') directEval = true; },
-  });
+  // while the object stays private to native GET consumers.
   for (const node of ast.body) if (node.type === 'ExportNamedDeclaration' && !node.source) {
     for (const specifier of node.specifiers) {
       const binding = scopes.get(ast)?.get(specifier.local.name);
       if (binding) binding.exported = true;
     }
-  }
-  function bindingOf(node) {
-    const parents = ancestors.get(node) ?? [];
-    for (let index = parents.length - 2; index >= 0; index--) {
-      const scope = parents[index], binding = scopes.get(scope)?.get(node.name);
-      if (!binding || scope.type === 'SwitchStatement' && parents[index + 1] === scope.discriminant) continue;
-      return isIdentifierShadowedAtAncestors(node.name, parents.slice(index + 1), cache) ? null : binding;
-    }
-    return null;
   }
   function requestOrigin(node) {
     const seen = new Set();
@@ -130,7 +147,7 @@ export function analyzeDocumentFetch(source, {sourceType = 'module', resolveImpo
       if (node?.type === 'NewExpression' && native(node.callee, 'Request')) return node;
       if (node?.type !== 'Identifier') return null;
       const binding = bindingOf(node);
-      if (!binding || seen.has(binding)) return null;
+      if (binding?.kind !== 'const' || seen.has(binding)) return null;
       seen.add(binding); node = binding.declaration.init;
     }
     return null;
@@ -160,7 +177,7 @@ export function analyzeDocumentFetch(source, {sourceType = 'module', resolveImpo
         parent.arguments[0] === value && parent.arguments.length <= 2 && plainGet(parent.arguments[1])) return;
     owners.get(request).confined = false;
   });
-  const sites = [];
+  const sites = [], requestSites = [];
   walk.simple(ast, {CallExpression(node) {
     if (!native(node.callee, 'fetch')) return;
     const input = tail(node.arguments[0]);
@@ -168,17 +185,20 @@ export function analyzeDocumentFetch(source, {sourceType = 'module', resolveImpo
     // Rewrite the constructor's URL only: Request creation, its options and
     // outer fetch overrides remain native, in their original evaluation order.
     const argument = request ? request.arguments[0] : node.arguments[0], classified = classify(argument);
-    const candidates = classified.classification === 'literal' ? [classified.specifier] : classified.candidates;
-    // Opaque Request values and open URLs keep their host route.
-    if (!candidates?.length) return;
+    const candidates = classified.classification === 'literal' ? [classified.specifier] : classified.candidates ?? [];
     const mutated = hostMutated || request && requestMutated;
     const escaped = request && input !== request && !owners.get(request)?.confined;
     const admitted = !mutated && !escaped && !node.optional && node.arguments.length <= 2 && plainGet(node.arguments[1]) &&
       (!request || request.arguments.length <= 2 && plainGet(request.arguments[1]));
-    sites.push({node, argument, request, candidates, admitted,
-      reason: mutated ? 'host-mutation' : escaped ? 'request-escape' : 'request-options'});
+    const site = {node, argument, request, candidates, admitted,
+      reason: mutated ? 'host-mutation' : escaped ? 'request-escape' : 'request-options'};
+    // Worker URL closure also accepts new URL(..., import.meta.url). Expose
+    // ownership/options proofs independently of primitive-string discovery;
+    // admitted requestSites still require a caller's separate URL proof.
+    if (request) requestSites.push(site);
+    if (candidates.length) sites.push(site);
   }});
-  return {sites, hostMutated, requestMutated};
+  return {sites, requestSites, hostMutated, requestMutated};
 }
 
 /** Copy responses at the document's original paths, never their importing

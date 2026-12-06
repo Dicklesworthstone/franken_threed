@@ -21,6 +21,7 @@ import {resolveModuleSpecifier} from './resolver.mjs';
 import {createImportedStringResolver} from './module_string_constants.mjs';
 import {assertUnbundledModule, commonjsFormat} from './commonjs_modules.mjs';
 import {createDynamicImportClassifier} from './ast_analyzer.mjs';
+import {analyzeDocumentFetch} from './document_fetch_assets.mjs';
 import {isRootRelativeDocumentUrl, normalizeDocumentRoot, resolveDocumentUrl} from './document_urls.mjs';
 import {numericApplicationSettings, specializeNumericModule} from './numeric_specialization.mjs';
 import {createThreeLoaderDiscovery, collectThreeLoaderAssets} from './three_loader_assets.mjs';
@@ -481,6 +482,7 @@ export function buildWorkerGraph(entryUrl, {
   if (typeof resolveModule !== 'function' || ![maxModules, maxAssets, maxBytes].every(n => Number.isSafeInteger(n) && n > 0))
     fail('OPTIONS', 'Expected a synchronous resolver and positive graph limits');
   const modules = new Map(), assets = new Map(), queue = [], inputs = new Map(), roots = new Map();
+  const uninspectedRealms = new Set();
   const loaderRealms = new Map();
   const loaderSupport = target === 'browser' && !worklet && !_disableWorkerLoaders;
   function loaderRealm(root) {
@@ -508,6 +510,7 @@ export function buildWorkerGraph(entryUrl, {
     if (remote(url)) {
       if (requireClosedRuntimeUrls)
         fail('DYNAMIC_RESOURCE', 'Uninspected remote worker code needs the original host route', url);
+      uninspectedRealms.add(realm);
       return {external: url};
     }
     if (new URL(url).protocol !== 'file:') fail('RESOLUTION', 'Only local files and explicit http/https/data imports are supported', url);
@@ -727,6 +730,17 @@ export function buildWorkerGraph(entryUrl, {
       finishModule(record, source, edits);
       continue;
     }
+    // A native Request may be consumed more than once. Its URL belongs to the
+    // original construction, while the RequestInit and fetch overrides remain
+    // host-owned. URL-object operands still use the module-relative path below.
+    const requestAnalysis = target === 'browser'
+      ? analyzeDocumentFetch(ast, {resolveImportedString}) : {requestSites: []};
+    const requestSites = new Map(requestAnalysis.requestSites.map(site => [site.node, site]));
+    const requestConstructors = new Set([...requestSites.values()].filter(site => site.admitted).map(site => site.request));
+    const rewrittenRequests = new Set();
+    record.fetchMutations = new Set();
+    if (requestAnalysis.hostMutated) record.fetchMutations.add('fetch');
+    if (requestAnalysis.requestMutated) record.fetchMutations.add('Request');
     function uses(name, callee = null) {
       record.hostUses.add(name);
       if (callee?.type === 'MemberExpression') record.hostUses.add(callee.object.name);
@@ -774,12 +788,13 @@ export function buildWorkerGraph(entryUrl, {
         if (!consumers.has(name)) return;
         const direct = parent?.callee === node;
         if (['fetch', 'importScripts'].includes(name) && direct && parent.type === 'CallExpression' && hostCall(node, name)) return;
+        if (name === 'Request' && direct && parent.type === 'NewExpression' && requestConstructors.has(parent) && hostCall(node, name)) return;
         if (['Worker', 'SharedWorker'].includes(name) && direct && parent.type === 'NewExpression' && workerConstructors.has(parent)) return;
         if (name === 'URL' && direct && parent.type === 'NewExpression' && urlOperand(parent)) return;
         unclosed(`The worker ${name} consumer needs the original host route`);
       });
     }
-    const imports = new Map(), scriptImports = new Map(), fetchUrlArguments = new Map();
+    const imports = new Map(), scriptImports = new Map(), fetchUrlArguments = new Map(), requestModuleArguments = new Set();
     // acorn-walk visits new URL before its enclosing import/call. Claim those
     // operands first so executable dependencies cannot also become raw assets.
     walk.simple(ast, {
@@ -791,8 +806,12 @@ export function buildWorkerGraph(entryUrl, {
       },
       CallExpression(node) {
         if (hostCall(node.callee, 'fetch')) {
-          for (const choice of urlChoices(node.arguments[0], changed, true, [], 0, classify) ?? [])
-            if (choice.base === 'module') fetchUrlArguments.set(choice.argument, staticGet(node.arguments[1]));
+          const request = requestSites.get(node);
+          for (const choice of urlChoices(request?.argument ?? node.arguments[0], changed, true, [], 0, classify) ?? []) {
+            if (choice.base !== 'module') continue;
+            fetchUrlArguments.set(choice.argument, request ? request.admitted : staticGet(node.arguments[1]));
+            if (request?.admitted) requestModuleArguments.add(choice.argument);
+          }
         }
         if (!hostCall(node.callee, 'importScripts')) return;
         const choices = node.arguments.map(argument => urlChoices(argument, changed, true, [], 0, classify));
@@ -845,7 +864,11 @@ export function buildWorkerGraph(entryUrl, {
           return;
         }
         if (!hostCall(node.callee, 'fetch')) return;
-        const choices = urlChoices(node.arguments[0], changed, true, [], 0, classify);
+        const request = requestSites.get(node);
+        if (request && (!request.admitted || !hostCall(request.request.callee, 'Request')))
+          fail('FETCH', `Worker Request ${request.reason} needs its original host route`, record.url);
+        if (request && rewrittenRequests.has(request.argument)) return;
+        const choices = urlChoices(request?.argument ?? node.arguments[0], changed, true, [], 0, classify);
         if (!choices) {
           // A document Worker string must retain its host route:
           // relocating an unknown relative request would change its base.
@@ -854,21 +877,27 @@ export function buildWorkerGraph(entryUrl, {
           state?.issues.add('A dynamic fetch URL needs the original worker host route');
           return;
         }
+        if (request) {
+          rewrittenRequests.add(request.argument);
+          uses('Request', request.request.callee); uses('fetch', node.callee);
+        }
+        const get = request ? request.admitted : staticGet(node.arguments[1]);
         for (const choice of choices) {
           // Module-relative URL operands are closed by the URL-asset visit.
           if (choice.base === 'module') continue;
           const value = choice.specifier ?? text(choice.argument);
           if (hostRootUrl(value, documentRoot) || URL.canParse(value)) continue;
           const rooted = documentRoot && isRootRelativeDocumentUrl(value);
-          if (!rooted && !staticGet(node.arguments[1]))
+          if (!rooted && !get)
             fail('FETCH', 'Relative worker resource fetches require a statically known GET request', record.url);
           const url = resolveDocumentUrl(value, root.url, documentRoot);
           // Root paths keep the same origin when a worker moves. A live API
           // request or absent static file can therefore retain its native URL.
           if (rooted &&
-              (!staticGet(node.arguments[1]) || !localFileExists(url))) continue;
+              (!get || !localFileExists(url))) continue;
           // fetch()/importScripts() use the worker entry, NOT an imported script.
           replace(choice, asset(url), true);
+          if (request) record.requestRelocated = true;
           uses('fetch', node.callee);
         }
       },
@@ -889,6 +918,7 @@ export function buildWorkerGraph(entryUrl, {
           if (documentRoot && isRootRelativeDocumentUrl(value) && fetchUrlArguments.has(choice.argument) &&
               (!fetchUrlArguments.get(choice.argument) || !localFileExists(url))) continue;
           replace(choice, asset(url)); uses('URL');
+          if (requestModuleArguments.has(choice.argument)) record.requestRelocated = true;
         }
       },
     });
@@ -949,6 +979,19 @@ export function buildWorkerGraph(entryUrl, {
     for (const name of record.hostUses) if (changes?.has(name))
       fail('BINDING', `Classic worker scripts rebind the host name ${name}`, record.url);
   }
+  // ESM declarations are local, but writes to the worker's native fetch,
+  // Request or RequestInit dictionary prototype affect every module in that
+  // realm, including a request constructed before an imported helper runs.
+  const fetchChanges = new Map();
+  for (const record of modules.values()) {
+    if (!fetchChanges.has(record.realm)) fetchChanges.set(record.realm, new Set());
+    for (const name of record.fetchMutations ?? []) fetchChanges.get(record.realm).add(name);
+  }
+  for (const record of modules.values()) for (const name of record.hostUses)
+    if (fetchChanges.get(record.realm)?.has(name))
+      fail('BINDING', `Worker modules replace native ${name}; keep the original host route`, record.url);
+  for (const record of modules.values()) if (record.requestRelocated && uninspectedRealms.has(record.realm))
+    fail('DYNAMIC_RESOURCE', 'Uninspected worker modules can replace Request/fetch; keep the original host route', record.url);
   let visits = 0;
   const maxVisits = Math.min(Number.MAX_SAFE_INTEGER, 16 * (maxModules + maxAssets));
   const directories = new Map();

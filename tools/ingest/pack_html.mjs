@@ -581,6 +581,8 @@ export function packHtml(
     let entry;
     try {
       entry = kind === "classic" ? workerClassicFor(url, worker) : workerModuleFor(url, "javascript", worker);
+      if (worker.fetchUsed && worker.fetchMutated || worker.requestUsed && worker.requestMutated)
+        fail("WORKER_BINDING", "Worker modules replace native fetch/Request; keep the normal networked build");
       for (const name of worker.hostUses)
         if (worker.bindings.has(name))
           fail("WORKER_BINDING", `Classic worker scripts rebind the host name ${name}`);
@@ -623,11 +625,20 @@ export function packHtml(
     } catch (error) {
       fail("SCRIPT_PARSE", `${from}: ${error.message}`);
     }
-    const documentFetch = worker ? {sites: []} : analyzeDocumentFetch(ast, {
-      resolveImportedString: sourceType === "module" ? importedStrings(from) : null,
+    const fetchAnalysis = analyzeDocumentFetch(ast, {
+      resolveImportedString: sourceType === "module" ? (worker ? workerImportedStrings : importedStrings)(from) : null,
     });
+    const documentFetch = worker ? {sites: []} : fetchAnalysis;
     const documentFetchSites = new Map(documentFetch.sites.map(site => [site.node, site]));
     const documentFetchArguments = new Set();
+    const workerRequestSites = new Map((worker ? fetchAnalysis.requestSites : []).map(site => [site.node, site]));
+    const workerRequestArguments = new Set();
+    if (worker) {
+      // Every imported module shares these globals, although its lexical
+      // declarations remain private. Check the complete realm after traversal.
+      worker.fetchMutated ||= fetchAnalysis.hostMutated;
+      worker.requestMutated ||= fetchAnalysis.requestMutated;
+    }
     documentFetchMutated ||= Boolean(documentFetch.hostMutated);
     documentRequestMutated ||= Boolean(documentFetch.requestMutated);
     const documentMedia = worker ? {sites: [], mutations: []} : analyzeDocumentMedia(ast, {
@@ -1054,7 +1065,7 @@ export function packHtml(
         if (worker?.kind === "classic" && hostCall(node, "importScripts"))
           node.arguments.forEach((argument) => markImportURLs(argument));
         if (worker && hostCall(node, "fetch"))
-          markImportURLs(node.arguments[0]);
+          markImportURLs(workerRequestSites.get(node)?.argument ?? node.arguments[0]);
       },
     });
     walk.simple(ast, {
@@ -1143,6 +1154,7 @@ export function packHtml(
           return; // Keep the native call, order, repeated evaluation and throws.
         }
         if (worker && hostCall(node, "fetch")) {
+          const request = workerRequestSites.get(node);
           const options = result(node.arguments[1]);
           if (node.arguments.length > 2 || node.optional || hostBinding(node, "fetch") ||
               options && !(options.type === "Literal" && options.value === null) &&
@@ -1153,11 +1165,23 @@ export function packHtml(
           const methods = options?.properties?.filter((p) => (p.key.name ?? p.key.value) === "method") ?? [];
           if (methods.length && literal(result(methods.at(-1).value))?.toUpperCase() !== "GET")
             fail("WORKER_FETCH", "Only static GET worker fetches are packaged");
+          if (request && (!request.admitted || hostBinding(request.request, "Request")))
+            fail("WORKER_FETCH", `${from}: Request ${request.reason} requires the normal networked build`);
           useHost(node, "fetch");
-          rewriteURLs(node.arguments[0], worker.entryUrl, (value, origin) => {
+          worker.fetchUsed = true;
+          if (request) {
+            useHost(request.request, "Request");
+            worker.requestUsed = true;
+            // Several native fetch calls can consume one confined Request.
+            // Embed its URL once at construction, never reconstruct at a use.
+            if (workerRequestArguments.has(request.argument)) return;
+            workerRequestArguments.add(request.argument);
+          }
+          rewriteURLs(request?.argument ?? node.arguments[0], worker.entryUrl, (value, origin) => {
             if (!value.startsWith("data:") && new URL(value, origin).protocol !== "file:")
               fail("FETCH_URL", "External worker fetches require the normal networked build");
-            return JSON.stringify(assetFor(local(value, origin)));
+            // A GET response is an opaque body, even with a CSS/model suffix.
+            return JSON.stringify(assetFor(local(value, origin), false, true));
           }, "WORKER_FETCH");
           return;
         }

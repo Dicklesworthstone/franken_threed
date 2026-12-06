@@ -10,6 +10,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { Worker as Thread, isMainThread, parentPort, workerData } from "node:worker_threads";
 import { packHtml } from "./pack_html.mjs";
 import { buildApplication } from "./build_application.mjs";
+import { buildWorkerGraph } from "./module_workers.mjs";
 
 const dataURL = (source) => "data:text/javascript;base64," + Buffer.from(source).toString("base64");
 const decode = (url) => Buffer.from(url.slice(url.indexOf(",") + 1).split("#")[0], "base64").toString();
@@ -22,6 +23,16 @@ const digest = (value) => createHash("sha256").update(value).digest("hex");
 // is executed verbatim; no Worker or loader shim is added to the packed HTML.
 if (!isMainThread) {
   const nativeFetch = globalThis.fetch, children = new Set(), listeners = new Set(), inbox = [];
+  const NativeRequest = globalThis.Request, requestIds = new WeakMap();
+  const requestAudit = globalThis.__f3dRequestAudit = { constructed: 0, inputs: [] };
+  // Native Request owns validation/options. The test host only supplies the
+  // browser's worker-entry base, which Node's constructor does not have.
+  globalThis.Request = class extends NativeRequest {
+    constructor(input, options) {
+      super(input instanceof NativeRequest ? input : new URL(String(input), workerData.entryUrl), options);
+      requestIds.set(this, ++requestAudit.constructed);
+    }
+  };
   let ready = false, start;
   const started = new Promise((resolve) => { start = resolve; });
   function dispatch(value) {
@@ -35,10 +46,19 @@ if (!isMainThread) {
   globalThis.removeEventListener = (name, listener) => { if (name === "message") listeners.delete(listener); };
   globalThis.postMessage = (value, transfer = []) => parentPort.postMessage({ event: "message", value }, transfer);
   globalThis.fetch = async (input, options) => {
-    const url = new URL(String(input), workerData.entryUrl);
-    if (url.protocol !== "file:") return nativeFetch(url, options);
+    const request = input instanceof NativeRequest ? input : null;
+    if (request) requestAudit.inputs.push(requestIds.get(request) ?? null);
+    const url = new URL(request ? request.url : String(input), workerData.entryUrl);
+    if (url.protocol !== "file:") return nativeFetch(request ?? url, options);
     const mime = url.pathname.endsWith(".wasm") ? "application/wasm" :
       url.pathname.endsWith(".json") ? "application/json" : "application/octet-stream";
+    if (request) {
+      // Node cannot fetch file URLs. Native data fetch still owns RequestInit
+      // overrides, aborts, integrity, cloning and body consumption. Packed
+      // requests reach nativeFetch above without this test-host conversion.
+      const body = `data:${mime};base64,${fs.readFileSync(url).toString("base64")}`;
+      return nativeFetch(new NativeRequest(body, request), options);
+    }
     return new Response(fs.readFileSync(url), { headers: { "content-type": mime } });
   };
   function script(source, url) {
@@ -255,6 +275,127 @@ if (!isMainThread) {
     fs.renameSync(f.source,path.join(f.root,'source-unavailable'));
     fs.renameSync(built.outDir,path.join(f.root,'build-unavailable'));
     assert.deepEqual(await execute(packedBuild),expected,'packed normal build with both source and build unavailable');
+  });
+
+  test("worker Request resources preserve native identity, effects and realm/module bases through all builds", async (t) => {
+    const moduleBytes = [0, 1, 0, 0, 255, 254, 128];
+    const f = fixture(t, {
+      "app.mjs": driver(`${receive}return Promise.all([
+        receive(new Worker('./a/main.mjs',{type:'module'})),receive(new Worker('./b/main.mjs',{type:'module'}))]);`),
+      "a/main.mjs": "import '../shared/helper.mjs';", "b/main.mjs": "import '../shared/helper.mjs';",
+      "shared/paths.mjs": `export const left='./payload.css?entry=left#bytes',right='./alternate.css?entry=right#bytes';`,
+      "shared/helper.mjs": `import {left,right} from './paths.mjs';
+        const events=[],rows=[];
+        for(const flag of [true,false]){
+          const request=new Request((events.push('url:'+flag),flag?left:right),
+            (events.push('init:'+flag),{method:(events.push('method:'+flag),'get'),headers:(events.push('headers:'+flag),{})}));
+          const alias=(events.push('alias:'+flag),request);
+          const first=await fetch(alias,(events.push('fetch-a:'+flag),{}));
+          const second=await self.fetch(request,(events.push('fetch-b:'+flag),{}));
+          rows.push([Array.from(new Uint8Array(await first.arrayBuffer())),
+            Array.from(new Uint8Array(await second.clone().arrayBuffer()))]);
+        }
+        const module=Array.from(new Uint8Array(await (await fetch(new globalThis.Request(
+          new URL((events.push('module-url'),'./payload.css?module=1#bytes'),import.meta.url),
+          (events.push('module-init'),{headers:(events.push('module-headers'),{})})),
+          (events.push('module-fetch'),{}))).arrayBuffer()));
+        const wasm=await WebAssembly.compileStreaming(fetch(new Request(new URL('./empty.wasm',import.meta.url))));
+        const controller=new AbortController(),reason=new Error('stopped'),failures=[];
+        const aborted=new Request(left,{signal:controller.signal});controller.abort(reason);
+        try{await fetch(aborted);}catch(error){failures.push(error===reason);}
+        const recovered=Array.from(new Uint8Array(await (await fetch(aborted,{signal:new AbortController().signal})).arrayBuffer()));
+        try{await fetch(new Request(left,{integrity:'sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='}));}
+        catch(error){failures.push(error.name);}
+        try{await fetch(new Request(left,{body:(events.push('invalid-body'),'invalid GET body')}));}
+        catch(error){failures.push(error.name);}
+        try{fetch(new Request(early,{headers:(events.push('late-options'),{})}));}
+        catch(error){failures.push(error.name);}
+        const early='./payload.css';
+        postMessage({rows,module,recovered,wasm:WebAssembly.Module.exports(wasm),events,failures,audit:globalThis.__f3dRequestAudit});`,
+      "shared/payload.css": Buffer.from(moduleBytes),
+      "shared/empty.wasm": Buffer.from([0,97,115,109,1,0,0,0]),
+      "a/payload.css": Buffer.from([1,255,2]), "a/alternate.css": Buffer.from([3,254,4]),
+      "b/payload.css": Buffer.from([5,253,6]), "b/alternate.css": Buffer.from([7,252,8]),
+    });
+    const result = (left, right) => ({rows:[[left,left],[right,right]],module:moduleBytes,recovered:left,wasm:[],
+      events:[...['true','false'].flatMap(flag=>['url','init','method','headers','alias','fetch-a','fetch-b'].map(name=>`${name}:${flag}`)),
+        'module-url','module-init','module-headers','module-fetch','invalid-body'],
+      failures:[true,'TypeError','TypeError','ReferenceError'],audit:{constructed:6,inputs:[1,1,2,2,3,4,5,5,6]}});
+    const expected = [result([1,255,2],[3,254,4]),result([5,253,6],[7,252,8])];
+    assert.deepEqual(await execute(f.original),expected,'source native Request behavior');
+    f.pack();const direct=f.emitted();
+    const built=await buildApplication(path.join(f.source,'index.html'),path.join(f.root,'build'));
+    const htmlFile=path.join(built.outDir,built.htmlFile),entryUrl=pathToFileURL(htmlFile).href;
+    const modulePath=/<script type="module" src="([^"]+)"/.exec(fs.readFileSync(htmlFile,'utf8'))[1];
+    fs.renameSync(f.source,path.join(f.root,'source-unavailable'));
+    assert.deepEqual(await execute({driver:true,kind:'document',entryUrl,url:new URL(modulePath,entryUrl).href}),expected,
+      'relocated Requests with original source unavailable');
+    const output=path.join(f.root,'built-packed.html');packHtml(htmlFile,output);const packedBuild=f.emitted(output);
+    fs.renameSync(built.outDir,path.join(f.root,'build-unavailable'));
+    assert.deepEqual(await execute(direct),expected,'direct-packed Request bytes and native errors');
+    assert.deepEqual(await execute(packedBuild),expected,'build-packed Requests with both trees unavailable');
+  });
+
+  test("classic direct Request construction retains finite selectors and native option ordering", async (t) => {
+    await equivalent(t, {
+      "app.mjs": driver(`${receive}return receive(new Worker('./tasks/main.js'));`),
+      "tasks/main.js": `(async()=>{const events=[],flag=false;
+        const body=await(await self.fetch(new self.Request((events.push('url'),flag?'./left.txt':'./right.txt'),
+          (events.push('init'),{method:(events.push('method'),'GET'),headers:(events.push('headers'),{})})),
+          (events.push('fetch'),{}))).text();postMessage({body,events,audit:globalThis.__f3dRequestAudit});})();`,
+      "tasks/left.txt": "left", "tasks/right.txt": "right",
+    },{body:'right',events:['url','init','method','headers','fetch'],audit:{constructed:1,inputs:[1]}});
+  });
+
+  test("unclosed worker Requests and cross-module host mutations refuse before publication", t => {
+    const cases = [
+      ['POST Request',`fetch(new Request('./body.css',{method:'POST'}));`],
+      ['POST override',`fetch(new Request('./body.css'),{method:'POST'});`],
+      ['escaped Request',`const request=new Request('./body.css');observe(request);fetch(request);`],
+      ['observed Request URL',`const request=new Request('./body.css');observe(request.url);fetch(request);`],
+      ['runtime URL',`fetch(new Request(runtimeUrl));`],
+      ['classic const alias',`const request=new Request('./body.css');const alias=request;fetch(alias);`,'classic'],
+    ];
+    for(const [name,body,kind='module'] of cases){
+      const f=fixture(t,{'app.mjs':`new Worker('./root.js',{type:'${kind}'});`,'root.js':body,'body.css':'bytes'});
+      assert.throws(()=>buildWorkerGraph(pathToFileURL(path.join(f.source,'root.js')).href,
+        {workerType:kind,requireClosedRuntimeUrls:true}),error=>/^F3D_WORKER_(?:DYNAMIC_RESOURCE|FETCH|BINDING)$/.test(error.code),name);
+      assert.throws(()=>f.pack(),error=>/^(?:WORKER_FETCH|WORKER_BINDING|FETCH_URL)$/.test(error.code),name);
+      assert.equal(fs.existsSync(f.output),false,name);
+    }
+    for(const mutation of [
+      `self.Request=class {};`,
+      `globalThis.fetch=()=>{};`,
+      `Object.prototype.method='POST';`,
+      `const define=Object.defineProperty;define(self,'Request',{value:class {}});`,
+      `const set=Reflect.set;set(globalThis,'fetch',()=>{});`,
+      `const prototype=Object.prototype,define=Object.defineProperty;define(prototype,'method',{value:'POST'});`,
+    ]){
+      const f=fixture(t,{'app.mjs':`new Worker('./root.mjs',{type:'module'});`,
+        'root.mjs':`import './mutation.mjs';const request=new Request('./body.css');fetch(request);`,
+        'mutation.mjs':mutation,'body.css':'bytes'});
+      assert.throws(()=>buildWorkerGraph(pathToFileURL(path.join(f.source,'root.mjs')).href,
+        {requireClosedRuntimeUrls:true}),error=>/^F3D_WORKER_(?:DYNAMIC_RESOURCE|FETCH|BINDING)$/.test(error.code),mutation);
+      assert.throws(()=>f.pack(),error=>/^(?:WORKER_FETCH|WORKER_BINDING|FETCH_URL)$/.test(error.code),mutation);
+      assert.equal(fs.existsSync(f.output),false,mutation);
+    }
+  });
+
+  test("uninspected worker modules cannot authorize native Request relocation", async t => {
+    const patch = dataURL(`globalThis.Request=class {constructor(url){globalThis.observed=url;}};
+      globalThis.fetch=async()=>new Response('custom host');`);
+    const f=fixture(t,{
+      'app.mjs':driver(`${receive}return receive(new Worker('./root.mjs',{type:'module'}));`),
+      'root.mjs':`import ${JSON.stringify(patch)};await fetch(new Request('./body.css'));postMessage(globalThis.observed);`,
+      'body.css':'opaque response',
+    });
+    assert.equal(await execute(f.original),'./body.css','uninspected code receives the authored constructor value');
+    assert.throws(()=>buildWorkerGraph(pathToFileURL(path.join(f.source,'root.mjs')).href),
+      {code:'F3D_WORKER_DYNAMIC_RESOURCE'},'the open module-URL profile cannot prove its Request host');
+    const built=await buildApplication(path.join(f.source,'index.html'),path.join(f.root,'build'));
+    const code=fs.readFileSync(path.join(built.outDir,built.entryFiles[0]),'utf8');
+    assert.ok(code.includes('./root.mjs'),'normal document strings retain their original networked route');
+    assert.equal(built.emittedFiles.some(name=>name.startsWith('f3d-workers/')),false,'no partially transformed worker emitted');
   });
 
   test("conditional Worker URLs preserve selector, URL construction and option ordering", async (t) => {

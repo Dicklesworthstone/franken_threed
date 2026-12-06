@@ -747,6 +747,26 @@ their selectors and option effects remain. Other runtime networking is unchanged
 not proved closed. Native errors for unsupported host operations are not converted
 into successful module loads.
 
+Native GET `Request` inputs now participate in the same worker resource closure.
+Direct `fetch(new Request(url, init), overrides)` calls and confined module-local
+const Request aliases retain their native constructor, object identity, options,
+abort signals and repeated fetches. Only the original constructor URL operand is
+mapped, once. Finite imported string choices use the worker entry base; explicit
+`new URL(..., import.meta.url)` operands use their containing module. Response
+bytes remain raw even when their filenames end in `.css` or a model extension.
+
+Constructor/fetch replacement and inherited RequestInit mutations are checked
+across every module in the worker realm, including aliased Object/Reflect
+mutators. Escaped or URL-observed Requests, non-GET/opaque options, open URLs and
+classic-script const Request aliases retain an explicit boundary. Uninspected
+executable dependencies cannot justify rewriting a native Request URL; ordinary
+document-string worker sites retain their original host route in that case.
+Native-thread regressions compare source, relocated, directly packed and
+build-then-packed execution after original paths become unavailable, including
+raw bytes, request reuse, option order, aborts, integrity and streaming Wasm.
+The test adapter supplies browser worker-relative URL resolution; actual browser
+Worker execution and hardware performance are not established by these checks.
+
 Worker module cycles, recursive classic script imports and cyclic worker
 construction still require the ordinary multi-file build. Closure identity,
 nesting and finite-choice limits are enforced before publication. Realm-expanded

@@ -175,6 +175,85 @@ test('private const Request discovery follows lexical aliases and retains constr
   assert.deepEqual(analyzeDocumentFetch(`let request=new Request('data.json');fetch(request);`).sites, []);
 });
 
+test('Request ownership sites expose URL operands without claiming primitive resource closure', () => {
+  const source = `const request=new Request((effect(),new URL('./payload.bin',import.meta.url)),{method:'GET'});
+    const alias=(effect(),request);fetch((effect(),alias));fetch(request);fetch('document.json');`;
+  const result = analyzeDocumentFetch(source);
+  assert.deepEqual(result.sites.map(site => site.candidates), [['document.json']],
+    'document discovery remains limited to existing finite string resources');
+  assert.equal(result.requestSites.length, 2);
+  assert.ok(result.requestSites.every(site => site.admitted && site.candidates.length === 0));
+  assert.equal(result.requestSites[0].argument, result.requestSites[1].argument);
+  assert.equal(result.requestSites[0].request, result.requestSites[1].request);
+  assert.equal(source.slice(result.requestSites[0].argument.start, result.requestSites[0].argument.end),
+    "effect(),new URL('./payload.bin',import.meta.url)");
+  const finite = analyzeDocumentFetch(`fetch(new Request('finite.json'));`);
+  assert.equal(finite.requestSites[0], finite.sites[0], 'both views retain the same construction boundary');
+  const open = analyzeDocumentFetch(`fetch(new Request(runtimeURL));`);
+  assert.deepEqual(open.sites, []);
+  assert.equal(open.requestSites[0].argument.type, 'Identifier');
+  assert.equal(open.requestSites[0].admitted, true, 'ownership proof is deliberately separate from URL closure');
+  for (const source of [
+    `function f(Request){fetch(new Request(new URL('a',import.meta.url)))}`,
+    `const Constructor=Request;fetch(new Constructor(new URL('a',import.meta.url)));`,
+    `let request=new Request(new URL('a',import.meta.url));fetch(request);`,
+    `fetch(existingRequest);`,
+  ]) assert.deepEqual(analyzeDocumentFetch(source).requestSites, [], source);
+});
+
+test('URL Request ownership sites preserve native options, escape and classic-script boundaries', () => {
+  const url = `new URL('./payload.bin',import.meta.url)`;
+  for (const suffix of [
+    `request.url;fetch(request);`, `export {request};fetch(request);`,
+    `consume(request);fetch(request);`, `fetch(request,{method:'POST'});fetch(request);`,
+    `fetch?.(request);fetch(request);`, `eval('request.url');fetch(request);`,
+  ]) {
+    const {sites, requestSites} = analyzeDocumentFetch(`const request=new Request(${url});${suffix}`);
+    assert.deepEqual(sites, []);
+    assert.ok(requestSites.length > 0 && requestSites.every(site => !site.admitted && site.reason === 'request-escape'), suffix);
+  }
+  for (const source of [
+    `fetch(new Request(${url},{method:'POST'}));`, `fetch(new Request(${url}),options);`,
+    `fetch(new Request(${url},{get method(){return 'GET'}}));`, `fetch?.(new Request(${url}));`,
+  ]) assert.equal(analyzeDocumentFetch(source).requestSites[0].admitted, false, source);
+  assert.equal(analyzeDocumentFetch(`fetch(new Request(runtimeURL));`, {sourceType:'script'}).requestSites[0].admitted, true);
+  assert.equal(analyzeDocumentFetch(`const request=new Request(runtimeURL);fetch(request);`,
+    {sourceType:'script'}).requestSites[0].admitted, false);
+});
+
+test('native fetch and Request mutation guards follow bounded helper, global and prototype aliases', () => {
+  for (const mutation of [
+    `const define=Object.defineProperty;define(globalThis,'Request',{value:Custom});`,
+    `const set=Reflect.set;set(self,'Request',Custom);`,
+    `globalThis.Object.defineProperty(globalThis,'fetch',{value:Custom});`,
+    `const owner=globalThis;owner.Request=Custom;`,
+    `const Native=Request;const prototype=Native.prototype;const define=Object.defineProperty;
+      define(prototype,'url',{get(){return 'changed'}});`,
+    `const assign=globalThis.Object.assign;const dictionary=Object.prototype;assign(dictionary,{method:'POST'});`,
+    `const NativeObject=globalThis.Object;const dictionary=NativeObject.prototype;dictionary.method='POST';`,
+    `const change=Reflect.setPrototypeOf;change(Object.prototype,other);`,
+    `let define=Object.defineProperty;define(globalThis,'Request',{value:Custom});`,
+    `const remove=globalThis.Reflect.deleteProperty;remove(globalThis,'Request');`,
+  ]) {
+    const {sites, requestSites, requestMutated} = analyzeDocumentFetch(`${mutation}
+      fetch(new Request(new URL('./payload.bin',import.meta.url)));fetch(new Request('data.json'));`);
+    assert.equal(requestMutated, true, mutation);
+    assert.equal(sites.length, 1);
+    assert.equal(requestSites.length, 2);
+    assert.ok(requestSites.every(site => !site.admitted && site.reason === 'host-mutation'), mutation);
+  }
+  for (const mutation of [
+    `const dictionary=Object.prototype;const set=Reflect.set;set(dictionary,'method','POST');`,
+    `const owner=window;const define=Object.defineProperty;define(owner,'fetch',{value:Custom});`,
+  ]) assert.equal(analyzeDocumentFetch(`${mutation}fetch('data.json',{});`).sites[0].admitted, false, mutation);
+  for (const unrelated of [
+    `function local(Object){const define=Object.defineProperty;define(globalThis,'Request',{value:Custom});}`,
+    `function local(Reflect){const set=Reflect.set;set(globalThis,'Request',Custom);}`,
+    `function local(globalThis){const define=Object.defineProperty;define(globalThis,'Request',{value:Custom});}`,
+    `const local={prototype:{}};const set=Reflect.set;set(local.prototype,'method','POST');`,
+  ]) assert.equal(analyzeDocumentFetch(`${unrelated}fetch(new Request('data.json'));`).sites[0].admitted, true, unrelated);
+});
+
 test('private Request aliases execute unchanged in source, relocated and offline packed applications', async () => {
   const json = '{"answer":42}', integrity = 'sha256-' + createHash('sha256').update(json).digest('base64');
   const f = fixture({
