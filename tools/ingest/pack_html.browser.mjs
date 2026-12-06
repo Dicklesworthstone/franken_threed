@@ -47,6 +47,17 @@ const files = {
     const context=document.createElement('canvas').getContext('2d');context.font='20px F3DNative';
     const brokenFont=new FontFace('F3DBroken','url(broken-font.ttf)');
     const fontError=await brokenFont.load().then(()=>null,error=>error.name);
+    const componentCSS='@import url(ignored-component.css);:host{color:rgb(23,45,67);background-image:url(pixel.png)}';
+    const componentSheet=new CSSStyleSheet();
+    const componentPromise=componentSheet.replace(componentCSS);
+    const componentIdentity=componentPromise instanceof Promise && await componentPromise===componentSheet;
+    const borderSheet=new CSSStyleSheet();
+    const syncResult=borderSheet.replaceSync(':host{border-top:7px solid black}');
+    const component=document.createElement('section'),shadow=component.attachShadow({mode:'open'});
+    shadow.adoptedStyleSheets=[componentSheet,borderSheet];shadow.innerHTML='<span>Native component</span>';
+    document.body.append(component);
+    const componentStyle=getComputedStyle(component);
+    const componentImage=await createImageBitmap(await (await fetch(componentStyle.backgroundImage.slice(5,-2))).blob());
     await document.querySelector('#pixel').decode();
     const style = await new Promise(resolve => {
       const check=()=>{const c=getComputedStyle(document.querySelector('#title')).color;
@@ -56,6 +67,9 @@ const files = {
       distinct:a!==b, lazy:lazy.answer, left:(await choose(true)).value, right:(await choose(false)).value,
       wasm:instance.exports.add(20,22), settings:config.answer, mesh:[...new Float32Array(geometry)], texture:texture.width,
       responsive:[responsive.naturalWidth,responsive.naturalHeight],
+      constructed:{identity:componentIdentity && componentSheet instanceof CSSStyleSheet && shadow.adoptedStyleSheets[0]===componentSheet,
+        sync:syncResult===undefined,source:componentCSS.includes('url(pixel.png)'),rules:componentSheet.cssRules.length,
+        color:componentStyle.color,border:componentStyle.borderTopWidth,image:componentImage.width},
       font:{status:font.status,identity:fontIdentity,width:context.measureText('AA').width,source:fontSource,
         checked:document.fonts.check('20px F3DNative','AA'),error:fontError,failedStatus:brokenFont.status},
       pixel:document.querySelector('#pixel').naturalWidth, style};
@@ -254,6 +268,8 @@ try {
     mesh: [1, 2, 3],
     texture: 1,
     responsive: [1, 1],
+    constructed: {identity: true, sync: true, source: true, rules: 1,
+      color: "rgb(23, 45, 67)", border: "7px", image: 1},
     font: {status: "loaded", identity: true, width: 30,
       source: 'local("F3D Definitely Absent"), url(native-font.ttf) format("truetype")',
       checked: true, error: "NetworkError", failedStatus: "error"},

@@ -24,6 +24,7 @@ import { isThreeLoaderResourceModule, isThreeWorkerLoaderResourceModule } from "
 import { analyzeDocumentFetch, isLocalDocumentFetchUrl } from "./document_fetch_assets.mjs";
 import { analyzeDocumentMedia } from "./document_media_assets.mjs";
 import { analyzeDocumentFonts, rewriteFontSource } from "./document_font_assets.mjs";
+import { analyzeDocumentStylesheets, rewriteStylesheetSource } from "./document_stylesheet_assets.mjs";
 import { documentRelativePath, isRootRelativeDocumentUrl, normalizeDocumentRoot, resolveDocumentUrl } from "./document_urls.mjs";
 import { cssResources } from "./css_resources.mjs";
 import { htmlContextTags, parseSrcsetCandidates } from "./html_parser.mjs";
@@ -282,6 +283,8 @@ export function packHtml(
   let documentRequestUsed = false, documentRequestMutated = false;
   const documentMediaUsed = new Set(), documentMediaMutations = new Set();
   const documentFontHosts = new Set(), documentFontMutations = new Set();
+  const documentStylesheetMutations = new Set();
+  let documentStylesheetsUsed = false;
   function chargeWorker(encoded) {
     const size = Buffer.byteLength(encoded);
     if (size > maxBytes - workerBytes)
@@ -649,10 +652,32 @@ export function packHtml(
       resolveImportedString: sourceType === "module" ? importedStrings(from) : null,
     });
     for (const name of documentFonts.mutations) documentFontMutations.add(name);
+    const documentStylesheets = worker ? {sites: [], mutations: []} : analyzeDocumentStylesheets(ast, {
+      resolveImportedString: sourceType === "module" ? importedStrings(from) : null, documentBaseUrl: base,
+    });
+    for (const name of documentStylesheets.mutations) documentStylesheetMutations.add(name);
     const replacements = [],
       allowedMeta = new Set(),
       workerURLs = new Set(),
       workerImports = [];
+    for (const sheet of documentStylesheets.sites) {
+      if (!sheet.admitted)
+        fail("STYLESHEET_URL", `${from}: ${sheet.reason} requires the normal networked build`);
+      if (!sheet.resources.length) continue;
+      if (sheet.resources.some(value => !isLocalDocumentFetchUrl(value, {documentRoot: documentBaseRoot})))
+        fail("STYLESHEET_URL", `${from}: external or unmapped stylesheet resources require the normal networked build`);
+      documentStylesheetsUsed = true;
+      const mapping = sheet.candidates.map(value => [value, rewriteStylesheetSource(value, url => {
+        const target = local(url, base), ext = path.extname(new URL(target).pathname).toLowerCase();
+        return assetFor(target, false, !MIME[ext]?.startsWith("image/"));
+      })]);
+      const dispatch = mapping.map(([value, target]) =>
+        `s===${JSON.stringify(value)}?${JSON.stringify(target)}:`).join("");
+      // Resolve the native method before evaluating the original argument.
+      // Its return value (including replace()'s native Promise) is untouched.
+      replacements.push({start: sheet.argument.start, end: sheet.argument.start, value: `(s=>${dispatch}s)((`},
+        {start: sheet.argument.end, end: sheet.argument.end, value: "))"});
+    }
     for (const font of documentFonts.sites) {
       if (!font.admitted)
         fail("FONT_URL", `${from}: ${font.reason} requires the normal networked build`);
@@ -1464,6 +1489,8 @@ export function packHtml(
     fail("MEDIA_URL", `A document script replaces ${name} or its native media behavior; keep its original networked host route`);
   for (const name of documentFontHosts) if (documentFontMutations.has(name))
     fail("FONT_URL", `A document script replaces ${name} or its native font behavior; keep its original networked host route`);
+  if (documentStylesheetsUsed && documentStylesheetMutations.size)
+    fail("STYLESHEET_URL", "A document script changes the stylesheet host or document base; keep its original networked host route");
   for (const name of documentWorkerUses)
     if (documentBindings.has(name))
       fail("WORKER_BINDING", `Document scripts rebind the host name ${name}`);

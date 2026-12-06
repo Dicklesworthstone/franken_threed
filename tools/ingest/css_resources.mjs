@@ -82,7 +82,7 @@ export function cssResources(source, {ignoreImports = false} = {}) {
 }
 
 function importRuleEnd(source, start) {
-  let depth = 0;
+  let depth = 0, blocks = 0;
   for (let i = start; i < source.length; i++) {
     const char = source[i];
     if (char === "\\") { i++; continue; }
@@ -95,7 +95,11 @@ function importRuleEnd(source, start) {
       while (++i < source.length && source[i] !== quote) if (source[i] === "\\") i++;
     } else if (char === "(" || char === "[") depth++;
     else if (char === ")" || char === "]") depth = Math.max(0, depth - 1);
-    else if (!depth && (char === ";" || char === "{" || char === "}")) return i + 1;
+    // A malformed @import with a block is discarded as one at-rule. URLs
+    // inside that ignored block are not dependencies of a constructed sheet.
+    else if (!depth && char === "{") blocks++;
+    else if (!depth && char === "}") { if (!blocks || !--blocks) return i + 1; }
+    else if (!depth && !blocks && char === ";") return i + 1;
   }
   return source.length;
 }

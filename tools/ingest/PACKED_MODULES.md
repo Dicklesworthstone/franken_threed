@@ -118,6 +118,47 @@ layer, supports, and media conditions. Comments and ordinary CSS strings do not
 create dependencies. Missing or escaping images remain build errors, and a
 standalone export rejects remote image candidates it cannot embed.
 
+## Native constructed stylesheets
+
+Component and shadow-DOM applications can initialize a fresh native
+`CSSStyleSheet` with finite `replaceSync(css)` or `replace(css)` source strings.
+Ordinary builds copy the sheet's local image and font resources at their document
+paths. Standalone exports embed those resources in the replacement argument,
+including CSS escapes, `image-set()` candidates, encoded names and declared
+origin-root mappings. Font and other non-image bytes stay opaque regardless of
+their file extension; SVG images keep the existing nested-resource checks.
+
+The supported initialization is a direct construction-and-call expression or a
+private `const` sheet followed immediately by its initial replacement in the
+same block. Constant sheet aliases may intervene. The sheet can then be adopted
+by a document or shadow root, returned or published by the application. Finite
+imported primitive CSS selectors use the existing module string proof. An
+effectful intervening statement, control-flow edge, exported live binding,
+changed native prototype, open source or later replacement of that sheet stays
+on the ordinary host route; strict standalone packing reports `STYLESHEET_URL`.
+This closes these initialization sites, not arbitrary later CSSOM edits.
+
+The base is the document's base captured at construction, including an authored
+HTML `<base>`; it is never the containing JavaScript module directory. Options
+are absent/null or a plain literal dictionary. A `baseURL` member is null or a
+finite string proven to resolve to that same document base. Distinct explicit
+bases, getters/coercing values and recognized runtime document-base changes
+require ordinary deployment. Constructor options are left in place, and no
+getter is evaluated during discovery. CSSOM `replace` and `replaceSync` discard
+`@import`; ignored import preludes, including malformed ones, create no file
+dependency and remain untouched in the authored CSS text.
+
+Only the replacement argument is mapped at its original evaluation point.
+Receiver/method lookup precedes selector effects, each selector runs once, other
+reads of the original CSS string stay unchanged, and native sheet objects,
+`replace()` promises, `replaceSync()` return values, parsing and adoption remain
+browser-owned. CSSOM `cssText` and computed URL observations expose the embedded
+resource URLs, as with other packed stylesheets. No constructor, method, Promise
+or CSSOM getter wrapper is installed. The focused execution tests compare source,
+relocated and direct/build-packed applications with a recording CSSOM host and
+real HTTP/data resource bytes; the existing browser fixture separately exercises
+native shadow-root adoption, stylesheet image decoding and Promise identity.
+
 ## Native font loading
 
 Finite `new FontFace(family, source, descriptors)` CSS source strings now carry

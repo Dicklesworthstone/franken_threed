@@ -55,6 +55,7 @@ import { moduleWorkerRollupPlugin, workerGlobalBindings } from "./module_workers
 import { analyzeDocumentFetch, collectDocumentFetchAssets } from "./document_fetch_assets.mjs";
 import { analyzeDocumentMedia } from "./document_media_assets.mjs";
 import { analyzeDocumentFonts } from "./document_font_assets.mjs";
+import { analyzeDocumentStylesheets } from "./document_stylesheet_assets.mjs";
 import { cssResources } from "./css_resources.mjs";
 import { collectThreeLoaderAssets, createThreeLoaderDiscovery } from "./three_loader_assets.mjs";
 import { prepareUsdAssetUris } from "./pack_usd.mjs";
@@ -1095,12 +1096,13 @@ export async function buildApplication(entryPath, outDir, options = {}) {
       });
     };
     const copyDocumentResources = (source, sourceType, moduleUrl = parsedHtml.baseUrl) => {
-      const discovery = {sourceType,
+      const discovery = {sourceType, documentBaseUrl: parsedHtml.baseUrl,
         resolveImportedString: sourceType === "module" ? importedStrings(moduleUrl) : null};
       const sites = [
         ...(source.includes("fetch") ? analyzeDocumentFetch(source, discovery).sites : []),
         ...(/Image|Audio|createElement/.test(source) ? analyzeDocumentMedia(source, discovery).sites : []),
         ...(source.includes("FontFace") ? analyzeDocumentFonts(source, discovery).sites : []),
+        ...(source.includes("CSSStyleSheet") ? analyzeDocumentStylesheets(source, discovery).sites : []),
       ];
       for (const [name, asset] of collectDocumentFetchAssets(sites, {
         documentUrl: entryBaseUrl, documentBaseUrl: parsedHtml.baseUrl, documentRoot,
