@@ -198,3 +198,47 @@ test("component budgets admit exact storage and reject before copying oversized 
     assert.throws(()=>createAnimationRootMotionTrack(input,2,{maxComponents}),error("LIMIT"));
   assert.throws(()=>createAnimationRootMotionTrack(input,2,{maxComponents:0}),error("LIMIT"));
 });
+
+const transformTrack = () => ({format:"f3d-root-transform-v1",duration:2,
+  translation:{times:[0,2],values:[0,0,0,1,0,0]},
+  rotation:{times:[0,2],values:[0,0,0,1,0,1,0,0]}});
+
+test("rigid motion composes billion-cycle turns without adding translations in fixed model axes", () => {
+  const motion=createAnimationRootMotionTrack(transformTrack(),2);
+  assert.equal(motion.transform,true); assert.equal(motion.components,18);
+  close(motion.advance(0,0,1000000000),applyAnimationRootMotion(null,[0,0,0]));
+  const once=motion.advance(0,2), reverse=motion.advance(2,0);
+  close(once.slice(12,15),[1,0,0]);
+  close(applyAnimationRootMotion(once,reverse),applyAnimationRootMotion(null,[0,0,0]));
+  close(motion.advance(0,0,999999999),once);
+});
+
+test("rigid tracks copy nested arrays, freeze metadata and preflight both channel budgets", () => {
+  const input=transformTrack(), motion=createAnimationRootMotionTrack(input,2,{maxComponents:18});
+  input.translation.values.fill(0); input.rotation.values.fill(0);
+  close(motion.advance(0,2).slice(12,15),[1,0,0]);
+  for (const channel of [motion.definition.translation,motion.definition.rotation]) {
+    assert.ok(Object.isFrozen(channel)); assert.ok(Object.isFrozen(channel.times)); assert.ok(Object.isFrozen(channel.values));
+  }
+  let accessed=false;
+  const over=transformTrack();
+  Object.defineProperty(over.translation,"values",{enumerable:true,get(){accessed=true;throw Error("must preflight");}});
+  assert.throws(()=>createAnimationRootMotionTrack(over,2,{maxComponents:17}),error("LIMIT"));
+  assert.equal(accessed,false);
+  for (const malformed of [{...transformTrack(),rotation:null},
+    {...transformTrack(),rotation:{times:[0],values:[0,0,0,2]}},
+    {...transformTrack(),translation:{times:[0],values:[0,0,0],scale:1}}])
+    assert.throws(()=>createAnimationRootMotionTrack(malformed,2),AnimationRootMotionError);
+});
+
+test("rotation extraction refuses partial axes, missing channels and non-boolean selection", () => {
+  const source=fixture();
+  assert.throws(()=>extractAnimationRootMotion(source.pose,{node:0,rotation:true}),error("CHANNEL"));
+  assert.throws(()=>extractAnimationRootMotion(source.pose,{node:0,rotation:true,axes:[true,false,true]}),error("AXES"));
+  assert.throws(()=>extractAnimationRootMotion(source.pose,{node:0,rotation:1}),error("OPTIONS"));
+  const transform=transformTrack(), pose=fixture({channels:[
+    {node:0,path:"translation",...transform.translation}, {node:0,path:"rotation",...transform.rotation}]}).pose;
+  const extracted=extractAnimationRootMotion(pose,{node:0,rotation:true});
+  assert.equal(JSON.parse(JSON.stringify(extracted)).rootMotion.format,"f3d-root-transform-v1");
+  assert.deepEqual(extracted.clip.channels[1].values,[0,0,0,1,0,0,0,1]);
+});

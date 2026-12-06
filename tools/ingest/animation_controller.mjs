@@ -44,6 +44,7 @@
  * See ANIMATION_MARKERS.md for endpoints, zero-duration clips and event limits.
  *
  * Optional rootMotion tracks publish unweighted per-action rootMotionDelta
+ * and rootMotionTransform (a matrix, including authored rotation when extracted)
  * from the same travel segments. update(delta, {rootMotionAction, rootMatrix})
  * explicitly applies one action's displacement to the supplied placement before
  * the single pose blend. rootMotionMatrix is its immutable successful result;
@@ -90,6 +91,7 @@ function loopOptions(loop, repetitions) {
 }
 const EMPTY = Object.freeze([]);
 const ZERO_MOTION = Object.freeze([0, 0, 0]);
+const IDENTITY_MOTION = Object.freeze([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]);
 const MAX_MOTION_COMPONENTS = 16777216;
 
 export function createAnimationController(pose, options = {}) {
@@ -294,6 +296,7 @@ export function createAnimationController(pose, options = {}) {
       markerTrack: createAnimationMarkerTrack(markers, duration),
       motionTrack: copyRootMotion(rootMotion, duration),
       nextMotion: [0, 0, 0], pendingMotion: ZERO_MOTION, motion: ZERO_MOTION,
+      nextTransform: IDENTITY_MOTION, pendingTransform: IDENTITY_MOTION, transform: IDENTITY_MOTION,
     };
     const mutate = (operation) =>
       exclusive(() => {
@@ -429,6 +432,9 @@ export function createAnimationController(pose, options = {}) {
       },
       get rootMotionDelta() {
         return record.motion;
+      },
+      get rootMotionTransform() {
+        return record.transform;
       },
       fadeTo(target, seconds, options = {}) {
         return mutate(() => {
@@ -572,8 +578,11 @@ export function createAnimationController(pose, options = {}) {
       // motion telescopes across reflections; it must not add a repeat stride.
       const delta = record.motionTrack.advance(start, state.time,
         state.loop === "repeat" ? state.loopDelta : 0, direction);
-      for (let axis = 0; axis < 3; axis++) record.nextMotion[axis] =
-        finite(record.nextMotion[axis] + delta[axis], "Accumulated root motion");
+      if (record.motionTrack.transform) {
+        record.nextTransform = applyAnimationRootMotion(record.nextTransform, delta);
+        for (let axis = 0; axis < 3; axis++) record.nextMotion[axis] = record.nextTransform[12 + axis];
+      } else for (let axis = 0; axis < 3; axis++) record.nextMotion[axis] =
+          finite(record.nextMotion[axis] + delta[axis], "Accumulated root motion");
     }
     if (marked) record.markerTrack.append(pendingMarkers, record.action, {
       start, end: state.time, direction: localDirection, loop: state.loop,
@@ -653,6 +662,7 @@ export function createAnimationController(pose, options = {}) {
         next = record.next;
       Object.assign(next, state);
       record.nextMotion.fill(0);
+      record.nextTransform = IDENTITY_MOTION;
       next.loopDelta = 0;
       next.endEvent = false;
       let actionDelta = delta;
@@ -694,15 +704,20 @@ export function createAnimationController(pose, options = {}) {
     }
     const nextEvents = pendingEvents.length ? Object.freeze(pendingEvents.slice()) : EMPTY;
     const nextMarkers = pendingMarkers.length ? Object.freeze(pendingMarkers.slice()) : EMPTY;
-    const nextRootMatrix = mover ? applyAnimationRootMotion(options.rootMatrix, mover.nextMotion) : null;
-    for (const record of records) record.pendingMotion = record.motionTrack ?
-      Object.freeze(record.nextMotion.slice()) : ZERO_MOTION;
+    const nextRootMatrix = mover ? applyAnimationRootMotion(options.rootMatrix,
+      mover.motionTrack.transform ? mover.nextTransform : mover.nextMotion) : null;
+    for (const record of records) {
+      record.pendingMotion = record.motionTrack ? Object.freeze(record.nextMotion.slice()) : ZERO_MOTION;
+      record.pendingTransform = record.motionTrack?.transform ? record.nextTransform :
+        record.motionTrack ? applyAnimationRootMotion(null, record.nextMotion) : IDENTITY_MOTION;
+    }
     // Motion and optional external placement publish with the one pose blend.
     // No allocation, caller input, extra edit or second sampler follows commit.
     pose.blend(layers, mover ? { rootMatrix: nextRootMatrix } : options);
     for (const record of records) {
       Object.assign(record.state, record.next);
       record.motion = record.pendingMotion;
+      record.transform = record.pendingTransform;
     }
     rootMotionMatrix = nextRootMatrix;
     time = nextTime;

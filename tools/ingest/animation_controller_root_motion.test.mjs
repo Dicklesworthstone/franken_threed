@@ -3,6 +3,9 @@ import assert from "node:assert/strict";
 import { createAnimationPlayer } from "./animation_runtime.mjs";
 import { createAnimationController } from "./animation_controller.mjs";
 import { extractAnimationRootMotion, createAnimationRootMotionTrack, applyAnimationRootMotion } from "./animation_root_motion.mjs";
+import { createAnimationDeformer } from "./animation_deformer.mjs";
+import { exportAnimationPoseGLB } from "./animation_pose_export.mjs";
+import { Matrix4, Quaternion, Vector3, Euler } from "../../upstream/three.js/build/three.core.js";
 
 const channel = (node, path, values, times = [0,2], interpolation = "LINEAR") => ({node,path,values,times,interpolation});
 const cues = [{name:"left",time:0.5},{name:"right",time:1.5},{name:"end",time:2}];
@@ -338,4 +341,146 @@ test("large and partitioned updates agree for reverse/finite/warped locomotion a
       close(a.action.rootMotionDelta,sum); assert.deepEqual(a.controller.rootMotionMatrix,b.controller.rootMotionMatrix);
       assert.deepEqual(bytes(a.pose),bytes(b.pose),JSON.stringify({loop,speed,reverse,repetitions}));
     }
+});
+
+const firstQ = new Quaternion().setFromEuler(new Euler(0.2,0.3,-0.1)).toArray();
+const lastQ = new Quaternion().setFromEuler(new Euler(-0.1,1.4,0.4)).toArray();
+function turningDefinition(interpolation = "LINEAR") {
+  const cubic = interpolation === "CUBICSPLINE";
+  return {format:"f3d-animation-v1",nodes:[
+    {translation:[10,4,-3],rotation:firstQ,scale:[1.25,0.75,2]},
+    {parent:0,translation:[0,1,0]}, {parent:0,translation:[2,0,0],weights:[0.25]},
+    {parent:1,translation:[0,1,0]},
+  ],skins:[{joints:[0,1,3]}],instances:[{node:2,skin:0}],clips:[{name:"turning-walk",channels:[
+    channel(0,"translation",cubic ? [0,0,2, 10,4,-3, 0,0,2, 12,4,2, 18,6,1, 12,4,2] :
+      [10,4,-3,18,6,1],[0.25,1.75],interpolation),
+    channel(0,"rotation",cubic ? [0,0,0,0,...firstQ,0,0.2,0,0, 0.1,0,0,0,...lastQ,0,0,0,0] :
+      [...firstQ,...lastQ.map(v=>-v)],[0,2],interpolation),
+    channel(0,"scale",[1.25,0.75,2, 2,1.5,0.5]),
+    channel(1,"rotation",[0,0,0,1,0,0,Math.SQRT1_2,Math.SQRT1_2]),
+    channel(2,"weights",[0.25,0.75]),
+  ]}]};
+}
+function turningSetup(options = {}, interpolation = "LINEAR", input = turningDefinition(interpolation)) {
+  const pose = createAnimationPlayer(input), source = createAnimationPlayer(input),
+    controller = createAnimationController(pose), take = extractAnimationRootMotion(pose,{node:0,rotation:true});
+  const [clip] = pose.addClips([take.clip]);
+  const action = controller.createAction(clip,{rootMotion:take.rootMotion,...options}).play();
+  return {pose,source,controller,action,take};
+}
+// Pinned Three's Matrix4 composition/inversion is independent of the motion
+// module's quaternion/translation algebra. The source player supplies authored
+// sampling, including glTF cubic quaternions and independently timed channels.
+function frame(source,time) {
+  source.blend([{clip:0,time,weight:1}]);
+  return new Matrix4().compose(new Vector3().fromArray(source.translations),
+    new Quaternion().fromArray(source.rotations),new Vector3(1,1,1));
+}
+function relative(source,time) {return frame(source,time).multiply(frame(source,0).invert());}
+const turnGeometry = {node:2,positions:[0,0,0, 1,0,0, 0,1,0],normals:[0,0,1, 0,0,1, 0,0,1],
+  influences:1,joints:[0,1,2],weights:[1,1,1],morphTargets:[{positions:[0,0,0.5, 0,0,0.5, 0,0,0.5]}]};
+
+for (const interpolation of ["STEP","LINEAR","CUBICSPLINE"]) {
+  test(`${interpolation} turning motion reconstructs authored world pose, skinning and exported vertices`, async () => {
+    const s = turningSetup({loop:"once",clampWhenFinished:true},interpolation);
+    const original = s.source.snapshotClips().clips[0];
+    assert.deepEqual(s.take.axes,[true,true,true]); assert.equal(s.take.rotation,true);
+    assert.equal(s.take.rootMotion.format,"f3d-root-transform-v1");
+    assert.deepEqual(s.take.clip.channels.slice(2),original.channels.slice(2));
+    const placed = new Matrix4().compose(new Vector3(5,-2,7),
+      new Quaternion().setFromEuler(new Euler(-0.3,0.2,0.5)),new Vector3(2,0.5,1.5));
+    const deformer = createAnimationDeformer(s.pose,turnGeometry), expected = createAnimationDeformer(s.source,turnGeometry);
+    let placement = placed.toArray();
+    for (let i=1;i<=16;i++) {
+      step(s.controller,s.action,0.125,placement); placement = s.controller.rootMotionMatrix;
+      s.source.blend([{clip:0,time:i/8,weight:1}],{rootMatrix:placed.toArray()});
+      close(Array.from(s.pose.worldMatrices),Array.from(s.source.worldMatrices));
+      close(Array.from(s.pose.jointMatrices),Array.from(s.source.jointMatrices));
+      close(Array.from(s.pose.translations.slice(0,3)),[10,4,-3]);
+      close(Array.from(s.pose.rotations.slice(0,4)),firstQ);
+      close(Array.from(s.pose.scales),Array.from(s.source.scales));
+      deformer.update(); expected.update();
+      close(Array.from(deformer.positions),Array.from(expected.positions),1e-6);
+      close(Array.from(deformer.worldMatrix),Array.from(expected.worldMatrix));
+      assert.equal(s.pose.version,i); assert.equal(deformer.poseVersion,s.pose.version);
+    }
+    const buffer = await exportAnimationPoseGLB(s.pose,[{deformer,
+      drawable:{shading:"unlit",baseColor:[1,1,1,1],indices:[0,1,2]},source:{node:2,mesh:0,primitive:0}}]);
+    const header = new DataView(buffer), jsonLength = header.getUint32(12,true),
+      json = JSON.parse(new TextDecoder().decode(new Uint8Array(buffer,20,jsonLength))),
+      accessor = json.accessors[json.meshes[0].primitives[0].attributes.POSITION],
+      view = json.bufferViews[accessor.bufferView], data = new DataView(buffer,28+jsonLength+view.byteOffset);
+    const world = new Matrix4().fromArray(expected.worldMatrix);
+    for (let vertex=0;vertex<3;vertex++) {
+      const position = new Vector3().fromArray(expected.positions,vertex*3).applyMatrix4(world).toArray();
+      close(position.map((_,axis)=>data.getFloat32((vertex*3+axis)*4,true)),position,2e-5);
+    }
+    assert.ok(Object.isFrozen(s.action.rootMotionTransform));
+    close(s.action.rootMotionDelta,s.action.rootMotionTransform.slice(12,15));
+  });
+}
+
+test("turning repeat/reverse/finite seams follow ordered independent matrix composition", () => {
+  for (const speed of [-1,1]) for (const repetitions of [3,Infinity]) {
+    const s = turningSetup({timeScale:speed,repetitions,clampWhenFinished:true});
+    const start = s.action.time, travel = repetitions === Infinity ? 9.5 : 6;
+    step(s.controller,s.action,9.5);
+    const wraps = Math.round((start + speed*travel - s.action.time)/2),
+      cycle = relative(s.source,2), expected = relative(s.source,start).invert();
+    if (wraps < 0) cycle.invert();
+    for (let i=0;i<Math.abs(wraps);i++) expected.multiply(cycle);
+    expected.multiply(relative(s.source,s.action.time));
+    close(s.controller.rootMotionMatrix,expected.toArray());
+    assert.equal(s.action.finished,repetitions !== Infinity);
+  }
+});
+
+test("near-unit authored endpoint quaternions reconstruct the original controller blend", () => {
+  for (const interpolation of ["STEP","LINEAR"]) for (const norm of [1.0005,1+3e-8]) {
+    const input=turningDefinition(interpolation), values=input.clips[0].channels[1].values;
+    for (let i=0;i<values.length;i++) values[i] *= i < 4 ? norm : 2-norm;
+    const s=turningSetup({loop:"once",clampWhenFinished:true},interpolation,input),
+      original=createAnimationController(s.source);
+    original.createAction(0,{loop:"once",clampWhenFinished:true}).play();
+    for (const dt of [0,0.5,1.5]) {
+      step(s.controller,s.action,dt); original.update(dt);
+      close(Array.from(s.pose.worldMatrices),Array.from(s.source.worldMatrices));
+      close(Array.from(s.pose.jointMatrices),Array.from(s.source.jointMatrices));
+    }
+  }
+});
+
+test("turning ping-pong reflections telescope and reversing warps compose both travel legs", () => {
+  for (const loop of ["repeat","pingpong","once"]) for (const speed of [-2,2]) {
+    const a = turningSetup({loop,timeScale:speed,clampWhenFinished:true}),
+      b = turningSetup({loop,timeScale:speed,clampWhenFinished:true});
+    a.action.warp(speed,-speed,2); b.action.warp(speed,-speed,2);
+    step(a.controller,a.action,4);
+    for (let i=0;i<32;i++) step(b.controller,b.action,0.125);
+    close(a.controller.rootMotionMatrix,b.controller.rootMotionMatrix);
+    close(Array.from(a.pose.worldMatrices),Array.from(b.pose.worldMatrices));
+  }
+  for (const speed of [-1,1]) {
+    const s = turningSetup({loop:"pingpong",timeScale:speed,repetitions:7,clampWhenFinished:true}), start=s.action.time;
+    step(s.controller,s.action,100);
+    close(s.controller.rootMotionMatrix,relative(s.source,start).invert().multiply(relative(s.source,s.action.time)).toArray());
+  }
+});
+
+test("turning seek/reset/pause and failed cubic sampling preserve transactional motion snapshots", () => {
+  const input = turningDefinition("CUBICSPLINE"), rotation=input.clips[0].channels[1];
+  rotation.values=[0,0,0,0,...firstQ,0,0,0,0, 0,0,0,0,...firstQ.map(v=>-v),0,0,0,0];
+  const s = turningSetup({},"CUBICSPLINE",input);
+  step(s.controller,s.action,0.25);
+  const before=snapshot(s), transform=s.action.rootMotionTransform;
+  assert.throws(()=>step(s.controller,s.action,0.75),error("ANIMATION_ROOT_MOTION_ROTATION"));
+  unchanged(s,before); assert.equal(s.action.rootMotionTransform,transform);
+  s.action.seek(1.5); step(s.controller,s.action,0);
+  close(s.action.rootMotionTransform,new Matrix4().toArray());
+  close(s.controller.rootMotionMatrix,before.root);
+  s.action.pause(); step(s.controller,s.action,2);
+  close(s.action.rootMotionTransform,new Matrix4().toArray());
+  s.action.reset(); step(s.controller,s.action,0);
+  close(s.action.rootMotionTransform,new Matrix4().toArray());
+  assert.equal(s.controller.rootMotionComponents,46);
 });

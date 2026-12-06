@@ -1,13 +1,14 @@
-# Translation root motion and in-place locomotion
+# Root motion and in-place locomotion
 
 A walk or run clip often moves the character's skeleton across its model space.
 Simply repeating that clip resets this translation at every loop. The packed
 playback path can now separate selected root translation axes into an explicit
 motion track, play the remaining skeletal animation in place, and advance the
-character's external placement without that repeat seam.
+character's external placement without that repeat seam. An optional full
+translation/rotation track also preserves authored turns across repeating steps.
 
-This is translation extraction and playback, not automatic humanoid recognition,
-yaw extraction, physics, foot locking, or a second animation clock.
+The application selects the root explicitly. Automatic humanoid recognition, yaw
+decomposition, physics and foot locking remain outside this playback path.
 
 ## Extract, install, and move
 
@@ -99,6 +100,54 @@ to that new clip's action. This pairing matters: attaching motion to the origina
 traveling clip and also applying external displacement would double the travel.
 Extraction does not silently install anything or mark an authored clip as replaced.
 
+## Turning locomotion
+
+Use `rotation: true` to extract the root's complete authored rotation and XYZ
+translation together:
+
+```js
+const take = extractAnimationRootMotion(pose, {
+  clip: 0, node: rootNodeIndex, rotation: true,
+});
+const [clip] = pose.addClips([take.clip]);
+const locomotion = controller.createAction(clip, {
+  rootMotion: take.rootMotion, loop: 'repeat',
+}).play();
+// The same update(delta, {rootMotionAction: locomotion, rootMatrix: placement})
+// call now applies both translation and orientation to the external placement.
+```
+
+This option requires translation **and** rotation channels on the same forest-root
+TRS node. It defaults `axes` to `[true,true,true]` and refuses partial-axis selection:
+retaining arbitrary translation components inside a rotating pose would not
+reconstruct the authored transform. The in-place clip holds the first authored
+translation and rotation, with zero cubic tangents. Root scale, including animated
+nonuniform scale, and every other channel remain unchanged. Translation and
+rotation may have independent key times and interpolation modes. Rotation uses
+STEP, shortest-path SLERP for LINEAR, and normalized Hermite quaternions for
+CUBICSPLINE, without yaw decomposition or resampling.
+
+Reconstruction follows the controller's full-weight `pose.blend()` behavior,
+which normalizes quaternion endpoints, including near-unit keys admitted by the
+player. Direct `pose.sample()` retains raw LINEAR/STEP endpoint quaternions and
+can differ for those near-unit keys. Partial pose weights, masks and additive
+layers retain the existing unweighted motion policy described below.
+
+The returned `rotation` flag is true and `rootMotion.format` is
+`f3d-root-transform-v1`. The descriptor contains `duration` and separate
+`translation` and `rotation` objects, each with `interpolation`, `times`, `values`.
+Their storage shares the existing controller component budget. Persist this
+descriptor alongside the in-place clip as with translation-only motion.
+
+The first T/R transform is the pivot, including a nonzero initial translation or
+orientation. If `F(t)` is the sampled rigid transform, placement relative to this
+pivot is `P(t) = F(t) * inverse(F(0))`. A segment from `a` to `b` with signed repeat
+count `w` produces `inverse(P(a)) * P(duration)^w * P(b)`. Matrix order matters:
+successive steps follow the authored turn rather than accumulating translation
+along fixed axes. Cycles use logarithmic work; reverse cycles invert the full
+transform. Ping-pong reflections telescope without adding cycles. Existing
+seek/reset, scheduled starts, fades, warps and transactional failure rules apply.
+
 ## Action motion and placement ownership
 
 `createAction(clip, {rootMotion})` validates and copies the optional descriptor.
@@ -118,6 +167,12 @@ publishes zero on the next successful update. Configuration changes leave the
 previous successful snapshot intact until another update commits, just like the
 controller's event snapshots. Consume a result once, not again after an error.
 
+`action.rootMotionTransform` exposes the corresponding immutable 16-element,
+column-major matrix, initially identity. For a turning action, `rootMotionDelta`
+is its translation column in the pre-update placement coordinates; applying that
+three-vector alone would omit the turn. Translation-only actions also expose a
+matrix containing their existing delta, so manual consumers can use one shape.
+
 Motion is deliberately **unweighted**. Pose weight, additive mode and node masks
 do not scale it. A zero-weight action with a running clock still produces motion,
 just as it can still produce loop and marker events. During a crossfade, both
@@ -134,9 +189,10 @@ the original pose `rootMatrix` semantics; per-action deltas are still available.
 Applications with their own controller/physics policy may omit `rootMotionAction`
 and consume each action's delta themselves. `applyAnimationRootMotion(matrix,
 delta)` independently returns a frozen affine placement calculated as
-`matrix * Translation(delta)`. Existing rotation, scale or shear transforms the
-model-space displacement; the linear part is unchanged. There is no inferred
-heading and no source-root rotation extraction. The application owns collision
+`matrix * Translation(delta)` for a three-vector, or `matrix * delta` for a
+16-element motion matrix. Existing rotation, scale or shear transforms the
+model-space motion; translation-only motion leaves the linear part unchanged.
+The application owns collision
 response, action switching and any deliberate motion blending. Such external
 placement is not part of the controller's atomic publication unless supplied to
 the controller before its blend.
@@ -175,7 +231,7 @@ imported rest translation; extraction does not rewrite the player's rest pose.
 
 ## Limits, rollback and persistence
 
-A motion track accepts at most 1,048,576 keys and requires finite values and
+A motion channel accepts at most 1,048,576 keys and requires finite values and
 strictly increasing times inside its duration. Cubic tracks require at least two
 keys. The controller has a shared limit of **16,777,216 copied time/value
 components** across all live action motion tracks, independently of the player's
@@ -214,7 +270,10 @@ node --test tools/ingest/animation_root_motion.test.mjs \
 Tests cover analytic translation/cubic motion, 10,000 periodic-path comparisons,
 real morph and distinct skin-palette publication, loop/reversal/schedule/fade
 boundaries, partitioned updates, explicit crossfade leadership, failure rollback,
-exact storage ceilings and released budgets. Production package tests build real
+exact storage ceilings and released budgets. Turning tests compare ordered cycle
+composition against pinned Three.js Matrix4, reconstruct actual world transforms,
+skin/morph deformation and exported GLB vertices, and exercise billion-cycle
+turns. Production package tests build real
 glTF data, relocate the generated directory, delete source assets, and import and
 execute each interpolation mode with the production pose and CPU deformer. They
 also verify emitted artifact hashes and output-budget refusal. These are CPU
