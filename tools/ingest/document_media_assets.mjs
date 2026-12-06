@@ -110,9 +110,9 @@ export function analyzeDocumentMedia(source, {sourceType = 'module', resolveImpo
     ForInStatement: node => mutation(node.left), ForOfStatement: node => mutation(node.left),
     CallExpression(node) {
       if (node.callee.type === 'Identifier' && node.callee.name === 'eval') directEval = true;
-      if (node.callee.type === 'MemberExpression' && ['Object', 'Reflect'].includes(node.callee.object.name) &&
-          !bound(node.callee.object, node.callee.object.name) &&
-          ['assign', 'defineProperty', 'defineProperties', 'setPrototypeOf', 'set', 'deleteProperty'].includes(property(node.callee)))
+      const callee = alias(node.callee);
+      if (callee?.type === 'MemberExpression' && ['Object', 'Reflect'].some(name => mutatedNative(callee.object, name)) &&
+          ['assign', 'defineProperty', 'defineProperties', 'setPrototypeOf', 'set', 'deleteProperty'].includes(property(callee)))
         mutation(node.arguments[0]);
     },
   });

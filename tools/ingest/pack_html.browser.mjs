@@ -41,6 +41,12 @@ const files = {
     const geometry=await (await fetch(model.buffers[0].uri)).arrayBuffer();
     const texture=await createImageBitmap(await (await fetch(model.images[0].uri)).blob());
     const responsive=new Image();responsive.srcset='missing.png 0w, pixel.png 1x, pixel2.png 2x';await responsive.decode();
+    const fontSource='local("F3D Definitely Absent"), url(native-font.ttf) format("truetype")';
+    const font=new FontFace('F3DNative',fontSource,{weight:'400'});document.fonts.add(font);
+    const fontIdentity=await font.load()===font && await font.loaded===font;
+    const context=document.createElement('canvas').getContext('2d');context.font='20px F3DNative';
+    const brokenFont=new FontFace('F3DBroken','url(broken-font.ttf)');
+    const fontError=await brokenFont.load().then(()=>null,error=>error.name);
     await document.querySelector('#pixel').decode();
     const style = await new Promise(resolve => {
       const check=()=>{const c=getComputedStyle(document.querySelector('#title')).color;
@@ -49,7 +55,10 @@ const files = {
     globalThis.result={events:globalThis.events, live:value, cyclic:read(), shared:lazy.object===object,
       distinct:a!==b, lazy:lazy.answer, left:(await choose(true)).value, right:(await choose(false)).value,
       wasm:instance.exports.add(20,22), settings:config.answer, mesh:[...new Float32Array(geometry)], texture:texture.width,
-      responsive:[responsive.naturalWidth,responsive.naturalHeight], pixel:document.querySelector('#pixel').naturalWidth, style};
+      responsive:[responsive.naturalWidth,responsive.naturalHeight],
+      font:{status:font.status,identity:fontIdentity,width:context.measureText('AA').width,source:fontSource,
+        checked:document.fonts.check('20px F3DNative','AA'),error:fontError,failedStatus:brokenFont.status},
+      pixel:document.querySelector('#pixel').naturalWidth, style};
     document.body.setAttribute('data-result',JSON.stringify(globalThis.result));`,
   "shared.mjs": `import {read} from './cycle.mjs'; export let value=1; export const object={}; export function bump(){value++;}`,
   "cycle.mjs": `import {value} from './shared.mjs'; export function read(){return value;}`,
@@ -68,6 +77,13 @@ const files = {
     0, 97, 115, 109, 1, 0, 0, 0, 1, 7, 1, 96, 2, 127, 127, 1, 127, 3, 2, 1, 0, 7, 7, 1, 3, 97, 100,
     100, 0, 0, 10, 9, 1, 7, 0, 32, 0, 32, 1, 106, 11,
   ]),
+  // Authored two-glyph SFNT: a rectangle at A, 768-unit advance / 1024 em.
+  // Two A glyphs at 20px therefore measure 30px with this actual loaded font.
+  "native-font.ttf": Buffer.from(
+    "AAEAAAAKAIAAAwAgT1MvMkUhRN0AAAEoAAAAYGNtYXAADACUAAABkAAAADRnbHlmi0mLSAAAAcwAAAA0aGVhZFphpPgAAACsAAAANmhoZWEGIgJ6AAAA5AAAACRobXR4A0AAQAAAAYgAAAAGbG9jYQAaAA0AAAHEAAAABm1heHAABAAGAAABCAAAACBuYW1lN40+TQAAAgAAAAFQcG9zdAAoAAAAAANQAAAAJgABAAAAAQAAzX0tGV8PPPUAAwQAAAAAAHwlsIAAAAAAfCWwgABAAAACwAMAAAAAAwACAAAAAAAAAAEAAAMg/zgAAAMAAEAAQALAAAEAAAAAAAAAAAAAAAAAAAABAAEAAAACAAQAAQAAAAAAAgAAAAAAAAAAAAAAAAAAAAAAAwMAAZAABQAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAPz8/PwAAAEEAQQMg/zgAAAMgAMgAAAAAAAAAAAAAAAAAAAAgAAADAABAAEAAAAAAAAIAAAADAAAAFAADAAEAAAAUAAQAIAAAAAQABAABAAAAQf//AAAAQf///8AAAQAAAAAAAAANABoAAAABAEAAAALAAwAAAwAAMyERIUACgP2AAwAAAAEAQAAAAsADAAADAAAzIREhQAKA/YADAAAAAAAKAH4AAQAAAAAAAQALAAAAAQAAAAAAAgAHAAsAAQAAAAAAAwAPABIAAQAAAAAABAATACEAAQAAAAAABgASADQAAwABBAkAAQAWAEYAAwABBAkAAgAOAFwAAwABBAkAAwAeAGoAAwABBAkABAAmAIgAAwABBAkABgAkAK5GM0QgRml4dHVyZVJlZ3VsYXJGM0QtUmVjdGFuZ2xlLTFGM0QgRml4dHVyZSBSZWd1bGFyRjNERml4dHVyZS1SZWd1bGFyAEYAMwBEACAARgBpAHgAdAB1AHIAZQBSAGUAZwB1AGwAYQByAEYAMwBEAC0AUgBlAGMAdABhAG4AZwBsAGUALQAxAEYAMwBEACAARgBpAHgAdAB1AHIAZQAgAFIAZQBnAHUAbABhAHIARgAzAEQARgBpAHgAdAB1AHIAZQAtAFIAZQBnAHUAbABhAHIAAgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAAAJAAA",
+    "base64",
+  ),
+  "broken-font.ttf": Buffer.from("not a font"),
 };
 // These become blob-backed modules. The repeated entry, its preload and its
 // importer must share one evaluation. Identical bytes at distinct query URLs
@@ -238,6 +254,9 @@ try {
     mesh: [1, 2, 3],
     texture: 1,
     responsive: [1, 1],
+    font: {status: "loaded", identity: true, width: 30,
+      source: 'local("F3D Definitely Absent"), url(native-font.ttf) format("truetype")',
+      checked: true, error: "NetworkError", failedStatus: "error"},
     pixel: 1,
     style: "rgb(12, 34, 56)",
   });

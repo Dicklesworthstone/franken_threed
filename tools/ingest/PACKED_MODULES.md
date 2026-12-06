@@ -118,6 +118,34 @@ layer, supports, and media conditions. Comments and ordinary CSS strings do not
 create dependencies. Missing or escaping images remain build errors, and a
 standalone export rejects remote image candidates it cannot embed.
 
+## Native font loading
+
+Finite `new FontFace(family, source, descriptors)` CSS source strings now carry
+their local font files with document builds and standalone HTML. Source strings
+may contain multiple `url()` fallbacks, `local()` font names and `format()` or
+`tech()` options. Existing CSS URL escaping, document bases, declared origin roots,
+encoded filenames and URL suffixes use the same resource mapping as stylesheets.
+Font bytes remain opaque even when their filename has a stylesheet or model
+extension. Source strings assembled around closed `new URL(..., import.meta.url)`
+operands retain the existing module-relative asset route.
+
+Ordinary builds preserve constructor source strings and copy their font bytes.
+Standalone packing changes only the constructor's source argument, leaving the
+original selector and family/descriptor expressions in order. Primitive imported
+string selectors use the existing bounded module proof. Other reads of those
+strings keep their original values. FontFace objects, `load()`/`loaded` promises,
+FontFaceSet membership, validation and canvas/DOM text stay browser-owned; no
+FontFace constructor or font-set wrapper is installed. Local font fallbacks and
+format/technology decisions remain native.
+
+Known native ArrayBuffer and typed-array sources remain binary inputs. Open source
+values, replaced constructors/prototypes and source syntax outside this finite
+CSS URL profile require ordinary deployment. Missing or escaping local font files
+fail before standalone publication; remote font URLs retain the normal networked
+route. This document-level analysis does not close arbitrary font sources or font
+loading inside workers. It adds retained JavaScript resource packaging, not a
+font decoder or rendering acceleration.
+
 ## Runtime imports in ordinary module builds
 
 HTML applications with an import map and an open `import(name)` can keep the

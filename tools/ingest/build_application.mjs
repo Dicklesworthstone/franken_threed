@@ -54,6 +54,7 @@ import { createImportedStringResolver } from "./module_string_constants.mjs";
 import { moduleWorkerRollupPlugin, workerGlobalBindings } from "./module_workers.mjs";
 import { analyzeDocumentFetch, collectDocumentFetchAssets } from "./document_fetch_assets.mjs";
 import { analyzeDocumentMedia } from "./document_media_assets.mjs";
+import { analyzeDocumentFonts } from "./document_font_assets.mjs";
 import { cssResources } from "./css_resources.mjs";
 import { collectThreeLoaderAssets, createThreeLoaderDiscovery } from "./three_loader_assets.mjs";
 import { prepareUsdAssetUris } from "./pack_usd.mjs";
@@ -1096,6 +1097,7 @@ export async function buildApplication(entryPath, outDir, options = {}) {
       const sites = [
         ...(source.includes("fetch") ? analyzeDocumentFetch(source, discovery).sites : []),
         ...(/Image|Audio|createElement/.test(source) ? analyzeDocumentMedia(source, discovery).sites : []),
+        ...(source.includes("FontFace") ? analyzeDocumentFonts(source, discovery).sites : []),
       ];
       for (const [name, asset] of collectDocumentFetchAssets(sites, {
         documentUrl: entryBaseUrl, documentBaseUrl: parsedHtml.baseUrl, documentRoot,

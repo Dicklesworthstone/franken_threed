@@ -289,6 +289,9 @@ test('finite responsive media discovers only valid browser candidates and retain
     `const image=new Image();external(image);image.srcset='small.png 1x'`,
     `HTMLImageElement.prototype.srcset=custom;new Image().srcset='small.png 1x'`,
     `Object.defineProperty(HTMLSourceElement.prototype,'srcset',{set:custom});document.createElement('source').srcset='small.png 1x'`,
+    `const define=Object.defineProperty;define(globalThis,'Image',{value:Custom});new Image().srcset='small.png 1x'`,
+    `const set=Reflect.set;set(globalThis,'Image',Custom);new Image().srcset='small.png 1x'`,
+    `const define=globalThis.Object.defineProperty;define(HTMLImageElement.prototype,'srcset',{set:custom});new Image().srcset='small.png 1x'`,
   ]) assert.equal(analyzeDocumentMedia(source).sites[0].admitted, false, source);
 });
 

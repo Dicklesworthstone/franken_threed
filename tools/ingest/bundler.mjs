@@ -26,6 +26,7 @@ import { transformThreePostProcessing } from "./postprocessing_contracts.mjs";
 import { transformThreeGpuComputation } from "./gpu_computation_contracts.mjs";
 import { analyzeDocumentFetch, collectDocumentFetchAssets } from "./document_fetch_assets.mjs";
 import { analyzeDocumentMedia } from "./document_media_assets.mjs";
+import { analyzeDocumentFonts } from "./document_font_assets.mjs";
 import { gltfAssetUris } from "./pack_gltf.mjs";
 import { cssResources } from "./css_resources.mjs";
 import { createCoreLoaderBuildCheck } from "./pinned_renderer_builds.mjs";
@@ -179,6 +180,7 @@ export function f3dRollupPlugin(options = {}) {
   const loaderDiscovery = options._loaderDiscovery ?? createThreeLoaderDiscovery();
   const documentFetchSites = [];
   const documentMediaSites = [];
+  const documentFontSites = [];
   let loaderResourceCalls = false;
 
   function discoverDocumentResources(context, code, id, referrerUrl, ast = null) {
@@ -190,6 +192,8 @@ export function f3dRollupPlugin(options = {}) {
       documentFetchSites.push(...analyzeDocumentFetch(ast, {resolveImportedString: importedStrings(referrerUrl)}).sites);
     if (/Image|Audio|createElement/.test(code))
       documentMediaSites.push(...analyzeDocumentMedia(ast, {resolveImportedString: importedStrings(referrerUrl)}).sites);
+    if (code.includes("FontFace"))
+      documentFontSites.push(...analyzeDocumentFonts(ast, {resolveImportedString: importedStrings(referrerUrl)}).sites);
     // The compiler-owned facade forwards the pinned namespace to its known
     // renderer factory; it contains no application loader calls or escapes.
     if (!id.startsWith(ROUTED_RENDERER_PREFIX) && (code.includes("load") || code.includes("LoadingManager") || code.includes("import") ||
@@ -379,7 +383,7 @@ export function f3dRollupPlugin(options = {}) {
           this.error(`Rooted model bytes disagree with document resource ${JSON.stringify(name)}`);
         resources.set(name, asset);
       }
-      if (options.documentUrl) for (const [name, asset] of collectDocumentFetchAssets([...documentFetchSites, ...documentMediaSites], {
+      if (options.documentUrl) for (const [name, asset] of collectDocumentFetchAssets([...documentFetchSites, ...documentMediaSites, ...documentFontSites], {
         documentUrl: options.documentUrl, documentBaseUrl: mapBaseUrl, documentRoot,
       })) {
         if (resources.has(name) && !Buffer.from(resources.get(name).source).equals(asset.source))
@@ -631,11 +635,12 @@ export function f3dRollupPlugin(options = {}) {
             priority: 2, text: JSON.stringify(targetUrl)});
         }
         if (resourceSource === undefined) discoverDocumentResources(this, code, id, referrerUrl, ast);
-        if (options.documentUrl && /fetch|Image|Audio|createElement/.test(code)) {
+        if (options.documentUrl && /fetch|Image|Audio|createElement|FontFace/.test(code)) {
           const wrapped = new Set();
           const discovery = {resolveImportedString: importedStrings(referrerUrl)};
-          for (const request of [...analyzeDocumentFetch(ast, discovery).sites, ...analyzeDocumentMedia(ast, discovery).sites]) {
-            if (!request.admitted || wrapped.has(request.argument) || request.argument.type === "Literal") continue;
+          for (const request of [...analyzeDocumentFetch(ast, discovery).sites, ...analyzeDocumentMedia(ast, discovery).sites,
+            ...analyzeDocumentFonts(ast, discovery).sites]) {
+            if (!request.admitted || !request.candidates.length || wrapped.has(request.argument) || request.argument.type === "Literal") continue;
             wrapped.add(request.argument);
             // Rollup may materialize an escaped ESM namespace as a frozen
             // object, losing the source proof of its immutable URL members.

@@ -23,6 +23,7 @@ import { createImportedStringResolver } from "./module_string_constants.mjs";
 import { isThreeLoaderResourceModule, isThreeWorkerLoaderResourceModule } from "./three_loader_resources.mjs";
 import { analyzeDocumentFetch, isLocalDocumentFetchUrl } from "./document_fetch_assets.mjs";
 import { analyzeDocumentMedia } from "./document_media_assets.mjs";
+import { analyzeDocumentFonts, rewriteFontSource } from "./document_font_assets.mjs";
 import { documentRelativePath, isRootRelativeDocumentUrl, normalizeDocumentRoot, resolveDocumentUrl } from "./document_urls.mjs";
 import { cssResources } from "./css_resources.mjs";
 import { htmlContextTags, parseSrcsetCandidates } from "./html_parser.mjs";
@@ -280,6 +281,7 @@ export function packHtml(
   let liveImportSites = 0;
   let documentRequestUsed = false, documentRequestMutated = false;
   const documentMediaUsed = new Set(), documentMediaMutations = new Set();
+  const documentFontHosts = new Set(), documentFontMutations = new Set();
   function chargeWorker(encoded) {
     const size = Buffer.byteLength(encoded);
     if (size > maxBytes - workerBytes)
@@ -632,10 +634,40 @@ export function packHtml(
       resolveImportedString: sourceType === "module" ? importedStrings(from) : null,
     });
     for (const name of documentMedia.mutations) documentMediaMutations.add(name);
+    const documentFonts = worker ? {sites: [], mutations: []} : analyzeDocumentFonts(ast, {
+      resolveImportedString: sourceType === "module" ? importedStrings(from) : null,
+    });
+    for (const name of documentFonts.mutations) documentFontMutations.add(name);
     const replacements = [],
       allowedMeta = new Set(),
       workerURLs = new Set(),
       workerImports = [];
+    for (const font of documentFonts.sites) {
+      if (!font.admitted)
+        fail("FONT_URL", `${from}: ${font.reason} requires the normal networked build`);
+      if (font.binary) {
+        documentFontHosts.add(font.binaryHost);
+        continue;
+      }
+      if (font.moduleRelative) {
+        documentFontHosts.add("FontFace"); documentFontHosts.add("URL");
+        continue;
+      }
+      if (!font.resources.length || font.resources.every(value => value.startsWith("data:"))) continue;
+      if (font.resources.some(value => !value.startsWith("data:") &&
+          !isLocalDocumentFetchUrl(value, {documentRoot: documentBaseRoot})))
+        fail("FONT_URL", `${from}: external or unmapped document-root fonts require the normal networked build`);
+      documentFontHosts.add("FontFace");
+      const mapping = font.candidates.map(value => [value,
+        rewriteFontSource(value, url => assetFor(local(url, base), false, true))]);
+      const dispatch = mapping.map(([value, target]) =>
+        `s===${JSON.stringify(value)}?${JSON.stringify(target)}:`).join("");
+      // Keep family/source/descriptors evaluation at the native constructor.
+      // A FontFace does not expose its source string, so its object, methods,
+      // loading promises and FontFaceSet membership need no wrapper or mirror.
+      replacements.push({start: font.argument.start, end: font.argument.start, value: `(s=>${dispatch}s)((`},
+        {start: font.argument.end, end: font.argument.end, value: "))"});
+    }
     for (const media of documentMedia.sites) {
       const resources = media.resources ?? media.candidates;
       if (media.candidates.length && resources.every(value => value.startsWith("data:"))) continue;
@@ -1406,6 +1438,8 @@ export function packHtml(
     fail("FETCH_URL", "A document script replaces Request; keep its original networked host route");
   for (const name of documentMediaUsed) if (documentMediaMutations.has(name))
     fail("MEDIA_URL", `A document script replaces ${name} or its native media behavior; keep its original networked host route`);
+  for (const name of documentFontHosts) if (documentFontMutations.has(name))
+    fail("FONT_URL", `A document script replaces ${name} or its native font behavior; keep its original networked host route`);
   for (const name of documentWorkerUses)
     if (documentBindings.has(name))
       fail("WORKER_BINDING", `Document scripts rebind the host name ${name}`);
