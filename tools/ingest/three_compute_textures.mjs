@@ -64,6 +64,8 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
   const isTarget = binding => binding?.texture?.isRenderTargetTexture === true && !isDetachedColor(binding.texture) ||
     binding?.texture?.isDepthTexture === true && binding.texture.renderTarget != null;
   let pool = null, disposed = false, snapshotBytes = 0, resolving = false, poolDirty = false;
+  // Texture -> descriptions by option set, only while withInspection() runs.
+  let inspection = null;
   const live = () => { if (disposed) fail('DISPOSED', 'Compute texture inputs are disposed'); };
   const sourcePool = () => { live(); return pool ??= poolFactory({imageSnapshots, mediaSnapshots, nativeTargetDescriptors}); };
   const isStorage = binding => binding?.texture?.isStorageTexture === true;
@@ -79,6 +81,19 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
       fail('SOURCE', 'Compute sampled inputs require ready source data, decoded images or canvases');
     if (binding.store) fail('ACCESS', 'Source textures are read-only compute inputs; use StorageTexture for writes');
     if (!binding.isSampler && !binding.isSampledTexture) fail('BINDING', 'Expected a source texture or sampler binding');
+    // Inside withInspection() nothing can change the texture or this owner, so
+    // one description per texture and option set answers every repeat.
+    const slot = (initialize ? 1 : 0) + (copyDestination ? 2 : 0);
+    let described = inspection?.get(t);
+    if (described?.[slot] !== undefined) return described[slot];
+    const shape = describeSource(t, initialize, copyDestination);
+    if (inspection) {
+      if (!described) inspection.set(t, described = []);
+      described[slot] = shape;
+    }
+    return shape;
+  }
+  function describeSource(t, initialize, copyDestination) {
     const destination = (copyDestination || copyDestinations.has(t)) && current.get(t);
     if (destination?.alive && destination.version === t.version) {
       // Native Textures.updateTexture returns early for an unchanged Texture
@@ -787,6 +802,13 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
   }
   return {
     layoutOf, captureBinding, captureShared, captureCopyDestination,
+    /** Run read-only layout and sample queries that share texture descriptions.
+     * The caller guarantees run() mutates no texture, image or capture state. */
+    withInspection(run) {
+      if (inspection) return run();
+      inspection = new Map();
+      try { return run(); } finally { inspection = null; }
+    },
     captureDepthCopy(texture, {destination = false} = {}) {
       live();
       if (texture?.isDepthTexture !== true) fail('COPY', 'Depth copies require two source depth textures');

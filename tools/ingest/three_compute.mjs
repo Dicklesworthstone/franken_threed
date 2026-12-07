@@ -819,11 +819,15 @@ export function withThreeCompute(Base, THREE) {
       // Report the captured target's MSAA state and its resolved primary view.
       if (this._backend) {
         this._backend.utils ??= {};
-        this._backend.utils.getTextureSampleData = texture => {
+        const getTextureSampleData = texture => {
           if (!texture?.isStorageTexture) return this._getSampledTextureInputs().sampleData(texture);
           inspectThreeStorageTexture(texture, THREE);
           return {samples: 1, primarySamples: 1, isMSAA: false};
         };
+        // Native program admission may share texture descriptions between this
+        // query and its layout query only while this exact owner answers it.
+        Object.defineProperty(getTextureSampleData, Symbol.for('f3d.nativeSampleData'), {value: true});
+        this._backend.utils.getTextureSampleData = getTextureSampleData;
         this._backend.hasFeature = name => !!this._device?.features?.has(name);
         // Match the pinned WebGPU backend's depth comparison compatibility
         // policy. TextureNode retains its source shader fallback on Android.

@@ -53,6 +53,8 @@ export class ThreeNodeProgramError extends Error {
 }
 const fail = (code, message) => { throw new ThreeNodeProgramError(code, message); };
 const functionToString = Function.prototype.toString;
+// Marks the native renderer's getTextureSampleData (three_compute.mjs).
+const NATIVE_SAMPLE_DATA = Symbol.for('f3d.nativeSampleData');
 function cacheKeyProperty(material) {
   for (let owner = material; owner; owner = Object.getPrototypeOf(owner)) {
     const property = Object.getOwnPropertyDescriptor(owner, 'customProgramCacheKey');
@@ -1114,10 +1116,19 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       fail('TEXTURE', 'Native float32 texture filtering requires the float32-filterable feature; nearest texel reads remain available');
     if (typeof renderer.backend?.utils?.getTextureSampleData !== 'function')
       fail('SOURCE', 'The native renderer must provide source texture sample metadata');
-    const {primarySamples} = renderer.backend.utils.getTextureSampleData(texture), multisampled = primarySamples > 1;
-    if (primarySamples !== 1 && !(primarySamples === 4 && depth && viewDimension === '2d'))
-      fail('TEXTURE', 'Native graphics require resolved color or one/four-sample 2D depth views');
-    const layout = targetLayout ?? sourceLayout ?? renderer._getSampledTextureInputs?.().layoutOf({texture, isSampledTexture: true, isSampler: true, store: false});
+    const queries = () => {
+      const {primarySamples} = renderer.backend.utils.getTextureSampleData(texture), multisampled = primarySamples > 1;
+      if (primarySamples !== 1 && !(primarySamples === 4 && depth && viewDimension === '2d'))
+        fail('TEXTURE', 'Native graphics require resolved color or one/four-sample 2D depth views');
+      return {multisampled, layout: targetLayout ?? sourceLayout ??
+        renderer._getSampledTextureInputs?.().layoutOf({texture, isSampledTexture: true, isSampler: true, store: false})};
+    };
+    // The native sample query begins by acquiring the shared texture owner, and
+    // nothing between the two queries mutates sources or owners: let them share
+    // one description of an ordinary texture instead of describing it twice.
+    const shared = !storage && renderer.backend.utils.getTextureSampleData[NATIVE_SAMPLE_DATA] === true &&
+      typeof renderer._getSampledTextureInputs === 'function' ? renderer._getSampledTextureInputs() : null;
+    const {multisampled, layout} = typeof shared?.withInspection === 'function' ? shared.withInspection(queries) : queries();
     if ((media || storage || dataVolume || integerData || integerType && target || framebuffer || target && ['cube', '2d-array', '3d'].includes(viewDimension)) && !layout?.texture)
       fail('TEXTURE', 'Missing shared GPU texture sampling layout');
     if (layout && (layout.texture?.sampleType !== sampleType || layout.texture.viewDimension !== viewDimension ||
