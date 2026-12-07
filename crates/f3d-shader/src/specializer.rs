@@ -187,6 +187,17 @@ struct VertexInput {
 #ifndef F3D_DEPTH_ONLY_PREPASS
   @location(1) normal: vec3<f32>,
   @location(2) uv: vec2<f32>,
+#ifdef F3D_NORMAL_MAP
+#ifdef F3D_TANGENT_ATTR
+  @location(3) tangent: vec4<f32>,
+#endif
+#endif
+#ifdef F3D_VERTEX_COLORS
+  @location(4) color: vec4<f32>,
+#endif
+#ifdef F3D_INSTANCING
+  @builtin(instance_index) instance_index: u32,
+#endif
 #endif
 }
 
@@ -205,9 +216,20 @@ fn vs_main(input: VertexInput) -> VertexOutput {
   out.world_pos = world.xyz;
   out.world_normal = normalize(input.normal);
 #endif
+#ifdef F3D_NORMAL_MAP
+#ifdef F3D_TANGENT_ATTR
+  out.world_tangent = input.tangent;
+#endif
+#endif
+#ifdef F3D_VERTEX_COLORS
+  out.vertex_color = input.color;
+#endif
 #ifdef F3D_MOTION_VECTORS
   out.curr_clip = out.position;
   out.prev_clip = frame.prev_view_proj * world;
+#endif
+#ifdef F3D_INSTANCING
+  out.instance_id = input.instance_index;
 #endif
 #endif
   return out;
@@ -226,8 +248,13 @@ fn f3d_kaplanyan_roughness(r: f32, n: vec3<f32>, variance_scale: f32) -> f32 {
 
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
+#ifdef F3D_VERTEX_COLORS
+  let albedo = material.base_color.rgb * input.vertex_color.rgb;
+  let alpha = material.base_color.a * input.vertex_color.a;
+#else
   let albedo = material.base_color.rgb;
   let alpha = material.base_color.a;
+#endif
 #ifdef F3D_ALPHA_TEST
   if (alpha < material.params.z) { discard; }
 #endif

@@ -38,12 +38,22 @@ test("ShadowAtlasCache skips static shadow rasterization on clean frames and inv
   assert.equal(cache.stats.staticHits, 2);
 
   // Frame 3: lamp light moves -> only lamp static tile invalidates!
+  // AND sun's 2 dynamic casters departed (2 -> 0) -> MUST emit ONE static-cache copy to clear ghost shadow!
   const f3 = cache.planFrame([
     { lightId: "sun", lightVersion: 1, staticCasterVersion: 1, dynamicCasterCount: 0 },
     { lightId: "lamp", lightVersion: 2, staticCasterVersion: 1, dynamicCasterCount: 0 },
   ]);
   assert.equal(f3[0].renderStatic, false);
+  assert.equal(f3[0].copyStaticCacheToDynamic, true, "departed dynamic casters must clear sun tile from static cache");
   assert.equal(f3[1].renderStatic, true);
+
+  // Frame 4: sun stays at 0 dynamic casters -> now truly idle (zero redundant copy!)
+  const f4 = cache.planFrame([
+    { lightId: "sun", lightVersion: 1, staticCasterVersion: 1, dynamicCasterCount: 0 },
+    { lightId: "lamp", lightVersion: 2, staticCasterVersion: 1, dynamicCasterCount: 0 },
+  ]);
+  assert.equal(f4[0].copyStaticCacheToDynamic, false);
+  assert.equal(f4[1].renderStatic, false);
 });
 
 test("3D Clustered Forward+ builds 3,456 cluster AABBs, assigns 1,024 lights, and spills overflow with zero dropped lights on real hardware WebGPU", async () => {

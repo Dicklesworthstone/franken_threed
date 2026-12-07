@@ -1607,6 +1607,24 @@ export async function buildApplication(entryPath, outDir, options = {}) {
     );
   }
 
+  if (!resolvedPreset.isParity) {
+    const ingestDir = path.dirname(fileURLToPath(import.meta.url));
+    const visualModules = [
+      "visual_preset.mjs",
+      "gpu_xegtao.mjs",
+      "gpu_taa_rcas.mjs",
+      "gpu_hiz_ssr.mjs",
+      "gpu_atmosphere_froxel.mjs",
+      "gpu_visual_pipeline.mjs",
+    ];
+    for (const fileName of visualModules) {
+      const destRel = `f3d_visual/${fileName}`;
+      if (!targetFiles.has(destRel)) {
+        targetFiles.set(destRel, fs.readFileSync(path.join(ingestDir, fileName), "utf8"));
+      }
+    }
+  }
+
   let rustCoreReport = null;
   if (options.specializeRustCore) {
     const bridgeSrcPath = path.join(path.dirname(fileURLToPath(import.meta.url)), "rust_core_bridge.mjs");

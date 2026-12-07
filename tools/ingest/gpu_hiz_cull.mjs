@@ -47,7 +47,7 @@ export function packGpuCullObjects(objects) {
     view.setFloat32(base + 48, ext[0], true);
     view.setFloat32(base + 52, ext[1], true);
     view.setFloat32(base + 56, ext[2], true);
-    view.setFloat32(base + 60, Math.max(1, o.instanceCount ?? 1), true);
+    view.setFloat32(base + 60, Math.max(0, o.instanceCount ?? 1), true);
   }
   return buf;
 }
@@ -292,9 +292,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     return;
   }
 
-  let base_instances = max(u32(round(obj.aabb_extent.w)), 1u);
+  let base_instances = u32(max(round(obj.aabb_extent.w), 0.0));
   let is_visible_flag = (obj.flags & 1u) != 0u;
-  if (!is_visible_flag) {
+  if (!is_visible_flag || base_instances == 0u) {
     indirect_args[idx] = DrawIndexedIndirectArgs(obj.index_count, 0u, obj.first_index, obj.base_vertex, obj.object_slot);
     occluded_flags[idx] = 0u;
     return;
@@ -329,7 +329,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       let sz = select(-1.0, 1.0, (c & 4u) != 0u);
       let corner = center + vec3<f32>(sx * ext.x, sy * ext.y, sz * ext.z);
       let clip = cull.view_proj * vec4<f32>(corner, 1.0);
-      if (clip.w <= 1e-4) {
+      if (clip.w <= 1e-4 || (!reversed_z && clip.z < 0.0) || (reversed_z && clip.z > clip.w)) {
         crosses_near = true;
         break;
       }
@@ -351,20 +351,28 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       let y0 = clamp(i32(floor(min_uv.y * cull.hiz_info.y)), 0, h - 1);
       let x1 = clamp(i32(floor(max_uv.x * cull.hiz_info.x)), 0, w - 1);
       let y1 = clamp(i32(floor(max_uv.y * cull.hiz_info.y)), 0, h - 1);
-      let d00 = sample_hiz_clamped(x0, y0, w, h);
-      let d10 = sample_hiz_clamped(x1, y0, w, h);
-      let d01 = sample_hiz_clamped(x0, y1, w, h);
-      let d11 = sample_hiz_clamped(x1, y1, w, h);
-      let xm = (x0 + x1) >> 1;
-      let ym = (y0 + y1) >> 1;
-      let dmm = sample_hiz_clamped(xm, ym, w, h);
-      let bias = cull.hiz_info.z;
-      if (reversed_z) {
-        let min_occ = min(min(min(d00, d10), min(d01, d11)), dmm);
-        hiz_occluded = (nearest_z + bias) < min_occ;
-      } else {
-        let max_occ = max(max(max(d00, d10), max(d01, d11)), dmm);
-        hiz_occluded = (nearest_z - bias) > max_occ;
+      let span_x = x1 - x0;
+      let span_y = y1 - y0;
+      // Strictly conservative: scan EVERY covered Hi-Z texel up to 8x8 footprint;
+      // huge screen-filling footprints stay conservatively visible (zero false culls).
+      if (span_x <= 7 && span_y <= 7) {
+        var extreme_occ = select(0.0, 1.0, reversed_z);
+        for (var hy: i32 = y0; hy <= y1; hy = hy + 1) {
+          for (var hx: i32 = x0; hx <= x1; hx = hx + 1) {
+            let d = sample_hiz_clamped(hx, hy, w, h);
+            if (reversed_z) {
+              extreme_occ = min(extreme_occ, d);
+            } else {
+              extreme_occ = max(extreme_occ, d);
+            }
+          }
+        }
+        let bias = cull.hiz_info.z;
+        if (reversed_z) {
+          hiz_occluded = (nearest_z + bias) < extreme_occ;
+        } else {
+          hiz_occluded = (nearest_z - bias) > extreme_occ;
+        }
       }
     }
   }

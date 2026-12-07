@@ -159,10 +159,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let contrib_p = weight * (mass * vel + affine * dpos);
         let contrib_m = weight * mass;
         let cell = u32((iz * n + iy) * n + ix) * 4u;
-        atomicAdd(&grid_atomic[cell + 0u], i32(round(contrib_p.x * scale)));
-        atomicAdd(&grid_atomic[cell + 1u], i32(round(contrib_p.y * scale)));
-        atomicAdd(&grid_atomic[cell + 2u], i32(round(contrib_p.z * scale)));
-        atomicAdd(&grid_atomic[cell + 3u], i32(round(contrib_m * scale)));
+        atomicAdd(&grid_atomic[cell + 0u], i32(clamp(round(contrib_p.x * scale), -1.0e9, 1.0e9)));
+        atomicAdd(&grid_atomic[cell + 1u], i32(clamp(round(contrib_p.y * scale), -1.0e9, 1.0e9)));
+        atomicAdd(&grid_atomic[cell + 2u], i32(clamp(round(contrib_p.z * scale), -1.0e9, 1.0e9)));
+        atomicAdd(&grid_atomic[cell + 3u], i32(clamp(round(contrib_m * scale), -1.0e9, 1.0e9)));
       }
     }
   }

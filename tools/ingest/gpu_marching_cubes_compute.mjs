@@ -149,7 +149,8 @@ fn interp_edge(p0: vec3<f32>, fg0: vec4<f32>, p1: vec3<f32>, fg1: vec4<f32>) -> 
 }
 
 fn write_vert(slot: u32, v: InterpVert) {
-  if (slot < params.max_vertices) {
+  let safe_max = (params.max_vertices / 3u) * 3u;
+  if (slot < safe_max) {
     out_vertices[slot * 2u] = vec4<f32>(v.pos, 1.0);
     out_vertices[slot * 2u + 1u] = vec4<f32>(v.norm, 0.0);
   }
@@ -161,7 +162,7 @@ fn main(
   @builtin(local_invocation_index) lidx: u32,
 ) {
   let n = params.grid_dim;
-  let cells = n - 1u;
+  let cells = select(0u, n - 1u, n >= 2u);
   let is_active = gid.x < cells && gid.y < cells && gid.z < cells;
 
   var c_pos: array<vec3<f32>, 8>;
@@ -193,8 +194,10 @@ fn main(
       wg_offsets[i] = sum;
       sum += wg_counts[i];
     }
+    let safe_max = (params.max_vertices / 3u) * 3u;
     if (sum > 0u) {
       wg_base_vertex = atomicAdd(&draw_indirect[0], sum);
+      atomicMin(&draw_indirect[0], safe_max);
     } else {
       wg_base_vertex = 0u;
     }

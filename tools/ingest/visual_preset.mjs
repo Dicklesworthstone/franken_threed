@@ -67,6 +67,9 @@ const PRESETS = Object.freeze({
       stepsPerSlice: 0,
       bentNormals: false,
     }),
+    taa: Object.freeze({ enabled: false, rcasSharpness: 2.0 }),
+    ssr: Object.freeze({ enabled: false, maxRoughness: 0.0 }),
+    atmosphere: Object.freeze({ enabled: false, froxelFog: false }),
   }),
   studio: Object.freeze({
     name: "studio",
@@ -103,6 +106,9 @@ const PRESETS = Object.freeze({
       stepsPerSlice: 3,
       bentNormals: true,
     }),
+    taa: Object.freeze({ enabled: true, rcasSharpness: 0.35 }),
+    ssr: Object.freeze({ enabled: true, maxRoughness: 0.55 }),
+    atmosphere: Object.freeze({ enabled: false, froxelFog: false }),
   }),
   cinematic: Object.freeze({
     name: "cinematic",
@@ -139,6 +145,9 @@ const PRESETS = Object.freeze({
       stepsPerSlice: 4,
       bentNormals: true,
     }),
+    taa: Object.freeze({ enabled: true, rcasSharpness: 0.2 }),
+    ssr: Object.freeze({ enabled: true, maxRoughness: 0.65 }),
+    atmosphere: Object.freeze({ enabled: true, froxelFog: true }),
   }),
 });
 

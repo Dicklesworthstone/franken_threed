@@ -265,7 +265,12 @@ impl IndirectBucketPlanner {
                 }
             };
 
-            let instances = sub.instance_count.max(1);
+            let instances = sub.instance_count;
+            let initial_visible_instances = if (sub.flags & CullFlag::VISIBLE) != 0 {
+                instances
+            } else {
+                0
+            };
             cull_objects.push(GpuCullObject {
                 bound_sphere: sub.bound_sphere,
                 index_count: sub.index_count,
@@ -285,7 +290,7 @@ impl IndirectBucketPlanner {
             });
             indirect_args.push(DrawIndexedIndirectArgs {
                 index_count: sub.index_count,
-                instance_count: instances,
+                instance_count: initial_visible_instances,
                 first_index: sub.first_index,
                 base_vertex: sub.base_vertex,
                 first_instance: sub.object_slot,

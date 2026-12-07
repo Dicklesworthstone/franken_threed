@@ -49,18 +49,20 @@ export function animationBloomSettings(input = {}, defaults = DEFAULTS) {
 export function animationBloomPlan(
   width,
   height,
-  { levels = 5, maxBytes = 128 * 1024 * 1024 } = {},
+  { levels = 5, maxBytes = 128 * 1024 * 1024, mode = "separable-box" } = {},
 ) {
   integer(width, 1, 32768, "width");
   integer(height, 1, 32768, "height");
   integer(levels, 1, 6, "levels");
   integer(maxBytes, 16, Number.MAX_SAFE_INTEGER, "maxBytes");
+  if (!ANIMATION_BLOOM_MODES.includes(mode)) fail("OPTIONS", `Unknown bloom mode: ${mode}`);
+  const bytesPerPixel = mode === "dual-kawase-karis" ? 8 : 16;
   const sizes = [];
   let textureBytes = 0;
   for (let level = 0; level < levels; level++) {
     width = Math.ceil(width / 2);
     height = Math.ceil(height / 2);
-    textureBytes += width * height * 16;
+    textureBytes += width * height * bytesPerPixel;
     if (textureBytes + 16 > maxBytes) fail("LIMIT", "Bloom texture payload exceeds maxBytes");
     sizes.push(Object.freeze({ width, height }));
     if (width === 1 && height === 1) break;
@@ -414,9 +416,10 @@ export async function createGpuAnimationBloom(device, options = {}) {
         textureEntry(0),
         { binding: 1, visibility: 2, buffer: { type: "uniform", minBindingSize: 16 } },
       ];
+      const compositeLevels = dualKawase ? 1 : levels;
       filterLayout = device.createBindGroupLayout({ entries: base });
       compositeLayout = device.createBindGroupLayout({
-        entries: [...base, ...Array.from({ length: levels }, (_, i) => textureEntry(i + 2))],
+        entries: [...base, ...Array.from({ length: compositeLevels }, (_, i) => textureEntry(i + 2))],
       });
       const module = device.createShaderModule({
         label: dualKawase ? "Animation bloom dual-kawase-karis" : "Animation bloom filters",
@@ -424,7 +427,7 @@ export async function createGpuAnimationBloom(device, options = {}) {
       });
       const composite = device.createShaderModule({
         label: "Animation bloom composite",
-        code: animationBloomCompositeWgsl(levels),
+        code: animationBloomCompositeWgsl(compositeLevels),
       });
       const make = (module, entryPoint, layout, additive = false) =>
         device.createRenderPipelineAsync({
@@ -519,8 +522,9 @@ export async function createGpuAnimationBloom(device, options = {}) {
     };
     try {
       for (const size of plan.sizes) {
+        const texturesPerStage = dualKawase ? 1 : 2;
         const pair = [];
-        for (let i = 0; i < 2; i++) {
+        for (let i = 0; i < texturesPerStage; i++) {
           const texture = device.createTexture({
             label: `Animation bloom ${size.width}x${size.height}`,
             size,
@@ -533,9 +537,9 @@ export async function createGpuAnimationBloom(device, options = {}) {
         const previous = next.stages.at(-1);
         next.stages.push({
           a: pair[0],
-          b: pair[1],
+          b: pair[1] ?? null,
           horizontal: group(filterLayout, [pair[0]]),
-          vertical: group(filterLayout, [pair[1]]),
+          vertical: pair[1] ? group(filterLayout, [pair[1]]) : null,
           downsample: previous ? group(filterLayout, [previous.a]) : null,
         });
       }
@@ -617,7 +621,7 @@ export async function createGpuAnimationBloom(device, options = {}) {
         const resize =
           enabled && (!pack || pack.width !== source.width || pack.height !== source.height);
         const plan = resize
-          ? animationBloomPlan(source.width, source.height, { levels, maxBytes })
+          ? animationBloomPlan(source.width, source.height, { levels, maxBytes, mode })
           : null;
         if (resize && plan.allocatedBytes + (pack?.bytes ?? 0) > maxBytes)
           fail("LIMIT", "Bloom resize old/new overlap exceeds maxBytes");
@@ -627,32 +631,44 @@ export async function createGpuAnimationBloom(device, options = {}) {
             destroyPack(pack);
             pack = next;
           }
+          const compositeLevels = dualKawase ? 1 : levels;
           let composite;
           if (enabled) {
             if (pack.source !== source.value) {
               const sourceView = view(source.value);
               const extract = group(filterLayout, [sourceView]);
-              composite = group(compositeLayout, [
-                sourceView,
-                ...Array.from(
-                  { length: levels },
-                  (_, i) => pack.stages[Math.min(i, pack.stages.length - 1)].a,
-                ),
-              ]);
+              composite = group(
+                compositeLayout,
+                dualKawase
+                  ? [sourceView, pack.stages[0].a]
+                  : [
+                      sourceView,
+                      ...Array.from(
+                        { length: levels },
+                        (_, i) => pack.stages[Math.min(i, pack.stages.length - 1)].a,
+                      ),
+                    ],
+              );
               pack.source = source.value;
               pack.extract = extract;
               pack.composite = composite;
             } else composite = pack.composite;
           } else {
             const sourceView = view(source.value);
-            composite = group(compositeLayout, Array(levels + 1).fill(sourceView));
+            composite = group(compositeLayout, Array(compositeLevels + 1).fill(sourceView));
           }
           const bytes = new ArrayBuffer(16),
             data = new DataView(bytes);
           data.setFloat32(0, settings.threshold, true);
           data.setFloat32(4, settings.threshold * settings.softKnee, true);
-          data.setFloat32(8, settings.strength, true);
-          data.setUint32(12, enabled ? pack.stages.length : 0, true);
+          // Dual-Kawase upsample already accumulates all N pyramid levels into stage[0].a;
+          // divide strength by N and sample only bloom0 once so energy matches without multi-counting.
+          data.setFloat32(
+            8,
+            dualKawase && enabled ? settings.strength / pack.stages.length : settings.strength,
+            true,
+          );
+          data.setUint32(12, enabled ? (dualKawase ? 1 : pack.stages.length) : 0, true);
           device.queue.writeBuffer(uniform, 0, bytes);
           const encoder = device.createCommandEncoder({ label: "Animation bloom frame" });
           if (enabled) {

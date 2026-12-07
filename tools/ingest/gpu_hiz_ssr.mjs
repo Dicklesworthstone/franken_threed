@@ -208,7 +208,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   var end_v = pos_v + refl_v * ray_len;
   if (-end_v.z < params.near_plane) {
     let t_clip = (-pos_v.z - params.near_plane) / max(refl_v.z, 1e-4);
-    end_v = pos_v + refl_v * max(t_clip, 0.01);
+    if (t_clip <= 1e-4) {
+      ssr_out[idx] = vec4<f32>(0.0);
+      return;
+    }
+    end_v = pos_v + refl_v * t_clip;
   }
 
   // Perspective-correct McGuire & Mara (2014) screen-space raymarch in (u, v, 1/z):

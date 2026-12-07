@@ -17,7 +17,10 @@ import {
 import {
   ANIMATION_BLOOM_DUAL_KAWASE_WGSL,
   ANIMATION_BLOOM_MODES,
+  animationBloomPlan,
 } from "./animation_bloom.mjs";
+import { createGpuAnimationPostprocessor } from "./animation_postprocess.mjs";
+import { createGpuAnimationRenderer } from "./animation_render.mjs";
 import { projectedShadowWgsl } from "./animation_shadow_receiver.mjs";
 import {
   KAPLANYAN_HILL_SPECULAR_AA_WGSL,
@@ -128,4 +131,68 @@ test("snapDirectionalShadowViewProjection snaps sub-texel translation to exact s
   assert.ok(Math.abs(texelX - Math.round(texelX)) < 1e-9, `Expected integer texel X, got ${texelX}`);
   assert.ok(Math.abs(texelY - Math.round(texelY)) < 1e-9, `Expected integer texel Y, got ${texelY}`);
   assert.equal(snapped[14], mat[14], "Z depth translation must remain untouched");
+});
+
+test("Dual-Kawase bloom uses 50% VRAM and visualPreset wires cleanly into postprocessor and renderer", async () => {
+  const sepPlan = animationBloomPlan(256, 256, { levels: 4, mode: "separable-box" });
+  const dkPlan = animationBloomPlan(256, 256, { levels: 4, mode: "dual-kawase-karis" });
+  assert.equal(dkPlan.textureBytes * 2, sepPlan.textureBytes, "Dual-Kawase needs 1 texture/level vs 2");
+
+  const cinematic = resolveVisualPreset("cinematic");
+  assert.equal(cinematic.taa.enabled, true);
+  assert.equal(cinematic.ssr.enabled, true);
+  assert.equal(cinematic.atmosphere.enabled, true);
+  assert.equal(cinematic.atmosphere.froxelFog, true);
+
+  const parity = resolveVisualPreset("parity");
+  assert.equal(parity.taa.enabled, false);
+  assert.equal(parity.ssr.enabled, false);
+  assert.equal(parity.atmosphere.enabled, false);
+
+  // Verify createGpuAnimationPostprocessor wires visualPreset='studio' -> dual-kawase-karis + blue-noise dither + agx
+  const shaderModules = [];
+  const mockDevice = {
+    limits: {
+      maxTextureDimension2D: 8192,
+      maxSampledTexturesPerShaderStage: 16,
+      minUniformBufferOffsetAlignment: 256,
+      maxBufferSize: 268435456,
+      maxUniformBufferBindingSize: 65536,
+      maxVertexBuffers: 8,
+      maxVertexAttributes: 16,
+      maxDynamicUniformBuffersPerPipelineLayout: 8,
+      maxUniformBuffersPerShaderStage: 12,
+      maxStorageBuffersPerShaderStage: 8,
+      maxVertexBufferArrayStride: 2048,
+      maxSamplersPerShaderStage: 16,
+      maxBindGroups: 4,
+      maxColorAttachments: 4,
+      maxInterStageShaderVariables: 16,
+    },
+    lost: new Promise(() => {}),
+    queue: { writeBuffer() {}, submit() {}, onSubmittedWorkDone: async () => {} },
+    pushErrorScope() {},
+    popErrorScope: async () => null,
+    createBuffer: (d) => ({ ...d, destroy() {} }),
+    createTexture: (d) => ({ ...d, createView: () => ({}), destroy() {} }),
+    createShaderModule: (d) => { shaderModules.push(d); return d; },
+    createBindGroupLayout: (d) => d,
+    createPipelineLayout: (d) => d,
+    createBindGroup: (d) => d,
+    createRenderPipelineAsync: async (d) => d,
+    createCommandEncoder: () => ({ beginRenderPass: () => ({ setPipeline() {}, setBindGroup() {}, draw() {}, end() {} }), finish: () => ({}) }),
+  };
+
+  const post = await createGpuAnimationPostprocessor(mockDevice, { visualPreset: "studio" });
+  assert.ok(shaderModules.some((m) => m.code.includes("karis_extract_main")), "studio preset must compile Dual-Kawase Karis bloom");
+  assert.ok(shaderModules.some((m) => m.code.includes("f3d_blue_noise_triangular_dither")), "studio preset must compile blue-noise dithering");
+  post.dispose();
+
+  // Verify createGpuAnimationRenderer accepts visualQuality cleanly without rejecting options
+  const renderer = await createGpuAnimationRenderer(mockDevice, {
+    format: "rgba8unorm",
+    depthFormat: "depth32float",
+    visualQuality: cinematic.material,
+  });
+  renderer.dispose();
 });

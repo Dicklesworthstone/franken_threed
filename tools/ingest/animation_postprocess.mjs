@@ -8,6 +8,7 @@ import {
   createGpuAnimationBloom,
 } from "./animation_bloom.mjs";
 import { animationOutputSettings, createGpuAnimationOutput } from "./animation_output.mjs";
+import { resolveVisualPreset, visualPresetProvenance } from "./visual_preset.mjs";
 
 export class AnimationPostprocessError extends Error {
   constructor(code, message) {
@@ -43,11 +44,30 @@ const OUTPUT_KEYS = ["toneMapping", "exposure"];
  */
 export async function createGpuAnimationPostprocessor(device, options = {}) {
   object(options, "postprocessor options");
-  keys(options, ["bloom", "output", "depthFormat", "maxBytes", "signal"]);
-  const bloomOptions = { ...object(options.bloom ?? {}, "bloom options") };
-  const outputOptions = { ...object(options.output ?? {}, "output options") };
-  keys(bloomOptions, [...BLOOM_KEYS, "levels"]);
-  keys(outputOptions, [...OUTPUT_KEYS, "format", "outputColorSpace"]);
+  keys(options, ["bloom", "output", "depthFormat", "maxBytes", "signal", "visualPreset"]);
+  const preset = options.visualPreset !== undefined ? resolveVisualPreset(options.visualPreset) : null;
+  const bloomOptions = {
+    ...(preset && !preset.isParity
+      ? {
+          mode: preset.bloom.mode,
+          threshold: preset.bloom.threshold,
+          softKnee: preset.bloom.softKnee,
+          strength: preset.bloom.strength,
+        }
+      : {}),
+    ...object(options.bloom ?? {}, "bloom options"),
+  };
+  const outputOptions = {
+    ...(preset && !preset.isParity
+      ? {
+          toneMapping: preset.output.toneMappingOverride ?? "agx",
+          dither: preset.output.dither,
+        }
+      : {}),
+    ...object(options.output ?? {}, "output options"),
+  };
+  keys(bloomOptions, [...BLOOM_KEYS, "levels", "mode"]);
+  keys(outputOptions, [...OUTPUT_KEYS, "format", "outputColorSpace", "dither"]);
   const signal = options.signal;
   const maxBytes = options.maxBytes ?? 256 * 1024 * 1024,
     depthFormat = options.depthFormat === undefined ? "depth32float" : options.depthFormat;

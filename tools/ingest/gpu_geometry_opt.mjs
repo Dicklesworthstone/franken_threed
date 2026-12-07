@@ -75,10 +75,8 @@ export function optimizeVertexCacheForsyth(indices, vertexCount) {
   if (triCount <= 1) return new OutCtor(indices);
 
   let maxVert = vertexCount ?? 0;
-  if (!maxVert) {
-    for (let i = 0; i < triCount * 3; i++) {
-      if (indices[i] + 1 > maxVert) maxVert = indices[i] + 1;
-    }
+  for (let i = 0; i < triCount * 3; i++) {
+    if (indices[i] + 1 > maxVert) maxVert = indices[i] + 1;
   }
 
   // Build vertex -> triangle adjacency CSR

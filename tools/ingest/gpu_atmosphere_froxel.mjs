@@ -314,16 +314,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let slice_stride = fp.grid_x * fp.grid_y;
   let xy_idx = gid.y * fp.grid_x + gid.x;
 
+  let inv_cos_z = 1.0 / max(-ray_dir.z, 1e-3);
   for (var z: u32 = 0u; z < fp.grid_z; z = z + 1u) {
     let z0 = slice_depth(f32(z) / f32(fp.grid_z));
     let z1 = slice_depth(f32(z + 1u) / f32(fp.grid_z));
-    let dz = max(z1 - z0, 1e-4);
-    let z_mid = 0.5 * (z0 + z1);
-    let world_y = max(ray_dir.y * z_mid + 2.0, 0.0);
+    let ds = max(z1 - z0, 1e-4) * inv_cos_z;
+    let dist_mid = 0.5 * (z0 + z1) * inv_cos_z;
+    let world_y = max(ray_dir.y * dist_mid + 2.0, 0.0);
     let density = fp.base_density * exp(-fp.height_falloff * world_y);
 
     let sigma_t = max(density, 0.0);
-    let step_trans = exp(-sigma_t * dz);
+    let step_trans = exp(-sigma_t * ds);
     let in_scatter = density * (fp.sun_color.rgb * phase + fp.ambient_color.rgb);
     let step_scatter = (in_scatter - in_scatter * step_trans) / max(sigma_t, 1e-5);
 

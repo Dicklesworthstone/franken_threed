@@ -138,13 +138,22 @@ export function createRustCoreWebGpuBridge({
     stageUniformBytes(bytes, version = activeEpoch) {
       ensureLive();
       if (activeSlot < 0) throw new Error('RUST_CORE_NO_FRAME: call beginFrame() before staging');
-      const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-      const [slot, offset, alignedLen] = core.stage_uniform_slice(u8.byteLength, version >>> 0);
-      device.queue.writeBuffer(ringBuffers[slot], offset, u8);
-      stagingUploadsTotal += 1;
-      lastFrameUploads += 1;
-      lastFrameBytes += u8.byteLength;
-      return {slot, offset, byteLength: u8.byteLength, alignedLength: alignedLen, buffer: ringBuffers[slot]};
+      const raw = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      const [slot, offset, alignedLen] = core.stage_uniform_slice(raw.byteLength, version >>> 0);
+      if (raw.byteLength > 0) {
+        // WebGPU queue.writeBuffer requires a 4-byte multiple upload size.
+        let upload = raw;
+        if ((raw.byteLength & 3) !== 0) {
+          const paddedLen = (raw.byteLength + 3) & ~3;
+          upload = new Uint8Array(paddedLen);
+          upload.set(raw);
+        }
+        device.queue.writeBuffer(ringBuffers[slot], offset, upload);
+        stagingUploadsTotal += 1;
+        lastFrameUploads += 1;
+        lastFrameBytes += upload.byteLength;
+      }
+      return {slot, offset, byteLength: raw.byteLength, alignedLength: alignedLen, buffer: ringBuffers[slot]};
     },
 
     /**

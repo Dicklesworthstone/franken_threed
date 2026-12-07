@@ -35,6 +35,13 @@ pub enum ShaderError {
         /// Binding index within the group.
         binding: u32,
     },
+    /// Declared `@group(g)` index exceeds the WebGPU device `max_bind_groups` limit.
+    BindGroupLimitExceeded {
+        /// Offending bind group index.
+        group: u32,
+        /// Device maximum bind group count.
+        limit: u32,
+    },
     /// Compute `@workgroup_size` exceeds device limits.
     WorkgroupLimitExceeded {
         /// Requested `[x, y, z]` workgroup dimensions.
@@ -65,6 +72,9 @@ impl fmt::Display for ShaderError {
             }
             Self::DuplicateBinding { group, binding } => {
                 write!(f, "duplicate WGSL binding @group({group}) @binding({binding})")
+            }
+            Self::BindGroupLimitExceeded { group, limit } => {
+                write!(f, "WGSL @group({group}) exceeds device max_bind_groups limit {limit}")
             }
             Self::WorkgroupLimitExceeded {
                 requested,

@@ -1,6 +1,7 @@
 //! Pure-Rust structural WGSL validator enforcing delimiter balance, entry-point
 //! presence, unique `@group/@binding` slots, and `DeviceLimits` workgroup bounds.
 
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use f3d_core::capability::DeviceLimits;
@@ -49,19 +50,54 @@ pub struct ValidationReport {
     pub workgroup_sizes: Vec<WorkgroupSize>,
 }
 
+/// Strips `//` line comments and nested `/* ... */` WGSL block comments while
+/// preserving newlines so reported error line numbers stay exact.
+fn strip_wgsl_comments(source: &str) -> String {
+    let bytes = source.as_bytes();
+    let mut out = String::with_capacity(source.len());
+    let mut i = 0usize;
+    let mut block_depth = 0usize;
+    while i < bytes.len() {
+        if block_depth > 0 {
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                block_depth += 1;
+                i += 2;
+            } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                block_depth -= 1;
+                i += 2;
+            } else {
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+        } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            block_depth = 1;
+            i += 2;
+        } else {
+            let ch = source[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
 /// Performs pure-Rust structural validation on a WGSL module against `limits`.
 pub fn validate_wgsl_module(
     source: &str,
     limits: &DeviceLimits,
 ) -> Result<ValidationReport, ShaderError> {
-    // 1. Check for unexpanded preprocessor directives and balanced delimiters (ignoring // comments).
+    let stripped = strip_wgsl_comments(source);
+
+    // 1. Check for unexpanded preprocessor directives and balanced delimiters.
     let mut delims: Vec<(char, usize)> = Vec::new();
-    for (idx, raw_line) in source.lines().enumerate() {
+    for (idx, code_part) in stripped.lines().enumerate() {
         let line_no = idx + 1;
-        let code_part = match raw_line.find("//") {
-            Some(pos) => &raw_line[..pos],
-            None => raw_line,
-        };
         let trimmed = code_part.trim();
         if trimmed.starts_with("#ifdef")
             || trimmed.starts_with("#ifndef")
@@ -100,17 +136,14 @@ pub fn validate_wgsl_module(
         });
     }
 
-    // 2. Scan entry-point stages, @group/@binding uniqueness, and @workgroup_size bounds.
+    // 2. Scan entry-point stages, @group/@binding uniqueness (same or adjacent lines),
+    //    and @workgroup_size bounds.
     let mut stages = Vec::new();
     let mut bindings: Vec<BindingSlot> = Vec::new();
     let mut workgroup_sizes: Vec<WorkgroupSize> = Vec::new();
+    let mut pending_group: Option<u32> = None;
 
-    for raw_line in source.lines() {
-        let line = match raw_line.find("//") {
-            Some(pos) => &raw_line[..pos],
-            None => raw_line,
-        };
-
+    for line in stripped.lines() {
         if line.contains("@vertex") {
             stages.push(ShaderStage::Vertex);
         }
@@ -121,21 +154,24 @@ pub fn validate_wgsl_module(
             stages.push(ShaderStage::Compute);
         }
 
-        if let (Some(g), Some(b)) = (parse_attr_u32(line, "@group("), parse_attr_u32(line, "@binding(")) {
-            if g >= limits.max_bind_groups.max(1) {
-                return Err(ShaderError::InterStageLimitExceeded {
-                    required: g + 1,
-                    limit: limits.max_bind_groups.max(1),
-                });
+        if let Some(g) = parse_attr_u32(line, "@group(") {
+            pending_group = Some(g);
+        }
+        if let Some(b) = parse_attr_u32(line, "@binding(") {
+            if let Some(g) = pending_group.take() {
+                let limit = limits.max_bind_groups.max(1);
+                if g >= limit {
+                    return Err(ShaderError::BindGroupLimitExceeded { group: g, limit });
+                }
+                let slot = BindingSlot { group: g, binding: b };
+                if bindings.contains(&slot) {
+                    return Err(ShaderError::DuplicateBinding {
+                        group: g,
+                        binding: b,
+                    });
+                }
+                bindings.push(slot);
             }
-            let slot = BindingSlot { group: g, binding: b };
-            if bindings.contains(&slot) {
-                return Err(ShaderError::DuplicateBinding {
-                    group: g,
-                    binding: b,
-                });
-            }
-            bindings.push(slot);
         }
 
         if let Some(wg) = parse_workgroup_size(line) {
@@ -291,5 +327,28 @@ mod tests {
             specialize_wgsl_template(bad_directive, &[]),
             Err(ShaderError::UnbalancedDirective { .. })
         ));
+
+        // Block comments containing unbalanced braces must be ignored, multiline @group/@binding tracked,
+        // and out-of-range @group returns BindGroupLimitExceeded (not InterStageLimitExceeded).
+        let with_comment = "/* { unclosed in comment */\n@group(0)\n@binding(0) var<uniform> u: vec4<f32>;\n@compute @workgroup_size(8) fn main() {}";
+        let rep = validate_wgsl_module(with_comment, &limits).unwrap();
+        assert_eq!(rep.bindings, alloc::vec![BindingSlot { group: 0, binding: 0 }]);
+
+        let bad_group = "@group(9) @binding(0) var<uniform> u: vec4<f32>;\n@compute @workgroup_size(8) fn main() {}";
+        assert_eq!(
+            validate_wgsl_module(bad_group, &limits),
+            Err(ShaderError::BindGroupLimitExceeded { group: 9, limit: 4 })
+        );
+
+        // Full feature combination initializes every VertexOutput field cleanly.
+        let full_flags = MaterialFeatureFlags::LIT
+            .union(MaterialFeatureFlags::NORMAL_MAP)
+            .union(MaterialFeatureFlags::TANGENT_ATTR)
+            .union(MaterialFeatureFlags::VERTEX_COLORS)
+            .union(MaterialFeatureFlags::INSTANCING);
+        let full = emit_specialized_pbr_wgsl(full_flags, &limits).unwrap();
+        assert!(full.wgsl.contains("out.world_tangent = input.tangent;"));
+        assert!(full.wgsl.contains("out.vertex_color = input.color;"));
+        assert!(full.wgsl.contains("out.instance_id = input.instance_index;"));
     }
 }

@@ -16,6 +16,13 @@
  * `--visual-preset parity` or r186 parity benchmarks.
  */
 
+export const XEGTAO_VISUAL_PRESET_POLICY = Object.freeze({
+  optInOnly: true,
+  isParity: false,
+  allowParityBenchmarkClaim: false,
+  presets: Object.freeze(["studio", "cinematic"]),
+});
+
 export const XEGTAO_UNIFORM_BYTES = 80;
 
 /**

@@ -1184,6 +1184,7 @@ export async function createGpuAnimationRenderer(
     maxBytes = 64 * 1024 * 1024,
     label = "f3d-animation-draw",
     outputTransfer = "linear",
+    visualQuality = null,
   } = {},
 ) {
   // 'srgb': shaders apply the sRGB OETF and write a non-sRGB 8-bit attachment,
@@ -1747,6 +1748,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
               srgbOutput,
               alphaTextureComponent,
               matcap,
+              visualQuality,
             )
           : ANIMATION_RENDER_WGSL;
     const module = device.createShaderModule({label, code});

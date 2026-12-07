@@ -1,0 +1,21 @@
+[package]
+name = "f3d-assets"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Safe glTF 2.0 GLB validation, Forsyth vertex-cache optimization, and quantized attribute packing for FrankenThreeD"
+
+[lints]
+workspace = true
+
+[features]
+default = ["std"]
+std = ["f3d-core/std"]
+serde = ["dep:serde", "f3d-core/serde"]
+
+[dependencies]
+f3d-core = { workspace = true }
+serde = { workspace = true, optional = true }

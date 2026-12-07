@@ -143,7 +143,6 @@ fn sample_hist_catmull_rom(uv: vec2<f32>) -> vec3<f32> {
   let tex_pos1 = floor(sample_pos - vec2<f32>(0.5)) + vec2<f32>(0.5);
   let f = sample_pos - tex_pos1;
   let f2 = f * f;
-  let f3 = f2 * f;
 
   let w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
   let w1 = vec2<f32>(1.0) + f2 * (-2.5 + 1.5 * f);
@@ -302,10 +301,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let mn4_l = min(min(b_l, d_l), min(f_l, h_l));
   let mx4_l = max(max(b_l, d_l), max(f_l, h_l));
 
-  // Limit negative lobe so no channel rings outside local contrast range
+  // Limit negative lobe so no channel rings outside local contrast range.
+  // For LDR (<= 0.8), peak = 1.0 matches FidelityFX RCAS; for HDR (> 0.8),
+  // peak scales above max(mx4_l, e_l) so bright highlights sharpen without
+  // flipping hit_max positive or ringing outside [min(mn4, e), max(mx4, e)].
   let peak_limit = 0.25 - (1.0 / 16.0);
+  let max_l = max(mx4_l, e_l);
+  let peak = max(1.0, max_l * 1.25);
   let hit_min = min(mn4_l, e_l) / max(4.0 * mx4_l, 1e-5);
-  let hit_max = (1.0 - max(mx4_l, e_l)) / min(4.0 * mn4_l - 4.0, -1e-5);
+  let hit_max = (peak - max_l) / min(4.0 * mn4_l - 4.0 * peak, -1e-5);
   let lobe_rgb = max(-hit_min, hit_max);
   let sharp_scale = exp2(-params.sharpness);
   let w = clamp(max(-peak_limit, min(lobe_rgb, 0.0)) * sharp_scale, -peak_limit, 0.0);

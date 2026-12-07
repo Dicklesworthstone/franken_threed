@@ -141,8 +141,19 @@ impl MegabufferPool {
         if alignment < min_align || !alignment.is_power_of_two() {
             return Err(MegabufferError::InvalidAlignment { alignment });
         }
-        // Round logical size up to 4-byte WebGPU writeBuffer multiple.
-        let padded_size = align_up(size, min_align);
+        // Round logical size up to 4-byte WebGPU writeBuffer multiple (overflow-safe).
+        let padded_size = match checked_align_up(size, min_align) {
+            Some(s) => s,
+            None => {
+                let largest_free = self.free_list.iter().map(|r| r.len).max().unwrap_or(0);
+                let total_free = self.capacity.saturating_sub(self.used_bytes);
+                return Err(MegabufferError::PoolExhausted {
+                    requested: size,
+                    largest_free,
+                    total_free,
+                });
+            }
+        };
 
         // Best-fit search minimizes fragmentation across heterogeneous meshes.
         let mut best_idx: Option<usize> = None;
@@ -151,7 +162,10 @@ impl MegabufferPool {
         let mut best_reserved_len = 0u64;
 
         for (i, range) in self.free_list.iter().enumerate() {
-            let aligned_offset = align_up(range.offset, alignment);
+            let aligned_offset = match checked_align_up(range.offset, alignment) {
+                Some(o) => o,
+                None => continue,
+            };
             let leading_pad = aligned_offset.saturating_sub(range.offset);
             let needed = match leading_pad.checked_add(padded_size) {
                 Some(n) => n,
@@ -187,15 +201,8 @@ impl MegabufferPool {
         let block = self.free_list[idx];
         let reserved_start = block.offset;
         let remainder = block.len - best_reserved_len;
-        if remainder == 0 {
-            self.free_list.remove(idx);
-        } else {
-            self.free_list[idx] = FreeRange {
-                offset: block.offset + best_reserved_len,
-                len: remainder,
-            };
-        }
 
+        // Reserve handle in Arena BEFORE mutating free_list so an arena error never leaks bytes.
         let placeholder = MegabufferAllocation {
             handle: GpuHandle::new(
                 f3d_core::handle::Handle::from_raw(0, 1).expect("valid placeholder"),
@@ -211,9 +218,17 @@ impl MegabufferPool {
             .insert(placeholder)
             .map_err(|_| MegabufferError::PoolExhausted {
                 requested: padded_size,
-                largest_free: 0,
-                total_free: 0,
+                largest_free: self.free_list.iter().map(|r| r.len).max().unwrap_or(0),
+                total_free: self.capacity.saturating_sub(self.used_bytes),
             })?;
+        if remainder == 0 {
+            self.free_list.remove(idx);
+        } else {
+            self.free_list[idx] = FreeRange {
+                offset: block.offset + best_reserved_len,
+                len: remainder,
+            };
+        }
         let gpu_handle = GpuHandle::new(raw_handle, self.device_generation);
         let alloc = MegabufferAllocation {
             handle: gpu_handle,
@@ -318,9 +333,9 @@ impl MegabufferPool {
 }
 
 #[inline]
-fn align_up(value: u64, alignment: u64) -> u64 {
+fn checked_align_up(value: u64, alignment: u64) -> Option<u64> {
     let mask = alignment - 1;
-    (value + mask) & !mask
+    value.checked_add(mask).map(|v| v & !mask)
 }
 
 #[cfg(test)]

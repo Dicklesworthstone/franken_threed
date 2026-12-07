@@ -1,0 +1,46 @@
+[package]
+name = "f3d-conformance"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Four-Promises manifest auditor, honesty-gate validator, and cross-crate conformance suite for FrankenThreeD"
+
+[lints]
+workspace = true
+
+[features]
+default = ["std"]
+std = [
+    "f3d-core/std",
+    "f3d-math/std",
+    "f3d-scene/std",
+    "f3d-assets/std",
+    "f3d-shader/std",
+    "f3d-graph/std",
+    "f3d-gpu/std",
+    "f3d-compiler/std",
+]
+serde = [
+    "dep:serde",
+    "f3d-core/serde",
+    "f3d-scene/serde",
+    "f3d-assets/serde",
+    "f3d-shader/serde",
+    "f3d-graph/serde",
+    "f3d-gpu/serde",
+    "f3d-compiler/serde",
+]
+
+[dependencies]
+f3d-assets = { workspace = true }
+f3d-compiler = { workspace = true }
+f3d-core = { workspace = true }
+f3d-gpu = { workspace = true }
+f3d-graph = { workspace = true }
+f3d-math = { workspace = true }
+f3d-scene = { workspace = true }
+f3d-shader = { workspace = true }
+serde = { workspace = true, optional = true }

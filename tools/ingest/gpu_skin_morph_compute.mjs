@@ -178,7 +178,7 @@ fn main(
       }
     }
 
-    if ((params.flags & 2u) != 0u) {
+    if ((params.flags & 2u) != 0u && params.bone_count > 0u) {
       let joints = skin_joints[v];
       let weights = skin_weights[v];
       let p4 = vec4<f32>(pos, 1.0);

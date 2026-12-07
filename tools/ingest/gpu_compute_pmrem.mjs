@@ -192,6 +192,7 @@ fn main(
   @builtin(workgroup_id) wid: vec3<u32>,
   @builtin(local_invocation_id) lid: vec3<u32>,
 ) {
+  if (spd.src_width == 0u || spd.src_height == 0u) { return; }
   let m1_w = max(spd.src_width >> 1u, 1u);
   let m1_h = max(spd.src_height >> 1u, 1u);
   let gx1 = wid.x * 8u + lid.x;

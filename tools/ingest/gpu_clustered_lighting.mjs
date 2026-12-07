@@ -247,10 +247,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         // Exact overflow spill: mark light bit in global overflow bitmap so
         // fragment shaders evaluate it explicitly rather than dropping it.
         let word = li >> 5u;
-        let bit = 1u << (li & 31u);
-        let prev = atomicOr(&overflow_bitmap[word], bit);
-        if ((prev & bit) == 0u) {
-          atomicAdd(&counters.overflow_count, 1u);
+        if (word < arrayLength(&overflow_bitmap)) {
+          let bit = 1u << (li & 31u);
+          let prev = atomicOr(&overflow_bitmap[word], bit);
+          if ((prev & bit) == 0u) {
+            atomicAdd(&counters.overflow_count, 1u);
+          }
         }
         spilled = 1u;
       }
@@ -269,13 +271,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       atomicAdd(&counters.total_assignments, local_count);
     } else {
       // Global index table saturated: spill every local light to overflow_bitmap.
+      let bmp_words = arrayLength(&overflow_bitmap);
       for (var k: u32 = 0u; k < local_count; k = k + 1u) {
         let li = local_list[k];
         let word = li >> 5u;
-        let bit = 1u << (li & 31u);
-        let prev = atomicOr(&overflow_bitmap[word], bit);
-        if ((prev & bit) == 0u) {
-          atomicAdd(&counters.overflow_count, 1u);
+        if (word < bmp_words) {
+          let bit = 1u << (li & 31u);
+          let prev = atomicOr(&overflow_bitmap[word], bit);
+          if ((prev & bit) == 0u) {
+            atomicAdd(&counters.overflow_count, 1u);
+          }
         }
       }
       offset = 0u;
@@ -350,6 +355,7 @@ export class ShadowAtlasCache {
           uvRect: Object.freeze([tx * scale, ty * scale, scale, scale]),
           lastLightVersion: -1,
           lastStaticVersion: -1,
+          hadDynamicLastFrame: false,
         };
         this.tiles.set(req.lightId, entry);
       }
@@ -357,6 +363,7 @@ export class ShadowAtlasCache {
         entry.lastLightVersion !== req.lightVersion ||
         entry.lastStaticVersion !== req.staticCasterVersion;
       const dynamicDirty = req.dynamicCasterCount > 0;
+      const clearDepartedDynamic = !staticDirty && !dynamicDirty && entry.hadDynamicLastFrame;
 
       if (staticDirty) {
         entry.lastLightVersion = req.lightVersion;
@@ -368,13 +375,14 @@ export class ShadowAtlasCache {
       if (dynamicDirty) {
         this.stats.dynamicRenders++;
       }
+      entry.hadDynamicLastFrame = dynamicDirty;
 
       plan.push({
         lightId: req.lightId,
         tileIndex: entry.tileIndex,
         uvRect: entry.uvRect,
         renderStatic: staticDirty,
-        copyStaticCacheToDynamic: !staticDirty && dynamicDirty,
+        copyStaticCacheToDynamic: (!staticDirty && dynamicDirty) || clearDepartedDynamic,
         renderDynamic: dynamicDirty,
       });
     }

@@ -6,7 +6,7 @@
 import {waitForGpuWork} from './gpu_device_loss.mjs';
 import {createGpuCanvasRenderer} from './gpu_canvas_renderer.mjs';
 import {createGpuRenderTarget} from './gpu_render_target.mjs';
-import {animationOutputSettings, animationOutputColorMatrix, createGpuAnimationOutput} from './animation_output.mjs';
+import {ANIMATION_DITHER_MODES, animationOutputSettings, animationOutputColorMatrix, createGpuAnimationOutput} from './animation_output.mjs';
 
 export class GpuHdrCanvasError extends Error {
   constructor(code, message) {
@@ -26,10 +26,10 @@ const DEFAULTS = Object.freeze({toneMapping: 'aces-filmic', exposure: 1, inputAl
 
 export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options = {}) {
   const all = capture(options, ['device', 'gpu', 'powerPreference', 'requiredFeatures', 'requiredLimits',
-    'target', 'signal', 'renderTarget', 'output', 'outputColorSpace', 'outputColorMatrix', 'sourceOutput'], 'HDR canvas');
+    'target', 'signal', 'renderTarget', 'output', 'outputColorSpace', 'outputColorMatrix', 'sourceOutput', 'dither'], 'HDR canvas');
   if (typeof createRenderer !== 'function') fail('FACTORY', 'Expected a linear-scene renderer factory');
   const {renderTarget = {}, output = {}, outputColorSpace, outputColorMatrix: selectedMatrix,
-    sourceOutput = false, ...session} = all;
+    sourceOutput = false, dither = 'none', ...session} = all;
   const outputColorMatrix = animationOutputColorMatrix(selectedMatrix);
   const hdr = {format: 'rgba16float', depthFormat: 'depth24plus', sampleCount: 1, maxBytes: 256 * 1024 * 1024,
     ...capture(renderTarget, ['format', 'depthFormat', 'sampleCount', 'maxBytes', 'label'], 'HDR target')};
@@ -43,6 +43,8 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
     'maxBytes', 'width', 'height', 'toneMappingMode', 'colorSpace'], 'presentation target');
   if (outputColorSpace !== undefined && !['linear', 'srgb'].includes(outputColorSpace) || typeof sourceOutput !== 'boolean')
     fail('OPTIONS', 'Expected a linear/sRGB output transfer and boolean source-output selection');
+  if (!ANIMATION_DITHER_MODES.includes(dither))
+    fail('OPTIONS', `Unknown dither mode: ${dither}`);
   // A premultiplied canvas composites over the page. The linear scene target is
   // cleared/blended into premultiplied values (straight-alpha blending over a
   // premultiplied clear), so the output pass reads premultiplied input and
@@ -61,7 +63,7 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
   return createGpuCanvasRenderer(canvas, async (device, presentation, {signal}) => {
     let offscreen = null, finalOutput = null, renderer = null;
     let outputProfile = {outputColorSpace: outputColorSpace ?? (target.srgbView === false ? 'linear' : 'srgb'),
-      outputColorMatrix, sourceOutput};
+      outputColorMatrix, sourceOutput, dither};
     let defaults = defaultsFor(sourceOutput);
     let disposed = false, terminal = null, busy = false, preparing = false;
     let rejectStopped;

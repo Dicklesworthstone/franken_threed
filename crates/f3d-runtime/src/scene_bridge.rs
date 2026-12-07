@@ -237,12 +237,12 @@ impl SceneCoreBridge {
     #[must_use]
     pub fn stats_words(&self) -> [u32; 6] {
         [
-            self.scene.live_count() as u32,
-            self.last_dirty_slots.len() as u32,
-            self.staging.in_flight_count() as u32,
-            self.total_wasm_calls as u32,
-            self.total_staging_bytes as u32,
-            self.staging.slot_count() as u32,
+            u32::try_from(self.scene.live_count()).unwrap_or(u32::MAX),
+            u32::try_from(self.last_dirty_slots.len()).unwrap_or(u32::MAX),
+            u32::try_from(self.staging.in_flight_count()).unwrap_or(u32::MAX),
+            u32::try_from(self.total_wasm_calls).unwrap_or(u32::MAX),
+            u32::try_from(self.total_staging_bytes).unwrap_or(u32::MAX),
+            u32::try_from(self.staging.slot_count()).unwrap_or(u32::MAX),
         ]
     }
 }

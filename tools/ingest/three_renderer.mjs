@@ -62,6 +62,7 @@ import {assertThreeNativeTargetWrite, captureThreeShadowMaterialState} from './t
 import {createThreeNodeBackgrounds} from './three_node_background.mjs';
 import {createThreeSceneRaster} from './three_scene_raster.mjs';
 import {resolveVisualPreset, visualPresetProvenance} from './visual_preset.mjs';
+import {formatF3dDiagnosticHud} from './gpu_geometry_opt.mjs';
 // r186 src/renderers/webgpu/utils/WebGPUConstants.js GPUFeatureName values.
 const R186_GPU_FEATURES = ['core-features-and-limits', 'depth-clip-control', 'depth32float-stencil8', 'texture-compression-bc',
   'texture-compression-bc-sliced-3d', 'texture-compression-etc2', 'texture-compression-astc', 'texture-compression-astc-sliced-3d',
@@ -309,6 +310,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
                 owner._shaderEncodedOutput ? owner._framebufferBindings(sceneLimits.textures) : sceneLimits.textures,
                 owner._shaderEncodedOutput ? texture => owner._programFrame?.passTextureEntries?.get(texture) : null),
               renderer: {...attachments, instancing: true, renderBundles: true, maxDraws,
+                ...(resolvedVisualPreset.isParity ? {} : {visualQuality: resolvedVisualPreset.material}),
                 ...(destination !== owner || owner._hdr || !owner._shaderEncodedOutput ? {} : {outputTransfer: 'srgb'})},
               textureTransforms: true, alphaMaps: true,
               // ShaderMaterial programs (WebGLRenderer semantics) on the WebGL surface.
@@ -442,6 +444,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
           nativeDrawCalls: 0,
           preparations: 0,
           visualPreset: visualPresetInfo,
+          hud: () => formatF3dDiagnosticHud(this.info),
         },
         memoryMap: new WeakMap(),
         reset() {
@@ -732,6 +735,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
           renderTarget: {depthFormat, sampleCount, format: this._outputBufferFormat()},
           outputColorSpace: outputProfile?.transfer ?? (srgbView ? 'srgb' : 'linear'),
           ...(outputProfile?.matrix ? {outputColorMatrix: outputProfile.matrix} : {}),
+          ...(resolvedVisualPreset.isParity ? {} : {dither: resolvedVisualPreset.output.dither}),
           sourceOutput: extended || outputProfile?.sourceOutput === true,
           output: {toneMapping: this._toneMapping(this._programFrame?.toneMapping ?? this.toneMapping),
             exposure: this._programFrame?.toneMappingExposure ?? this.toneMappingExposure}})

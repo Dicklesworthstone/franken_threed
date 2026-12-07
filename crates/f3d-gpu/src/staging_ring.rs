@@ -31,6 +31,11 @@ pub enum StagingRingError {
     },
     /// No frame slot has been begun yet; call `begin_frame` first.
     NoActiveFrame,
+    /// A frame slot is already active; call `finish_frame` before starting another.
+    FrameAlreadyActive {
+        /// Active ring slot index.
+        active_slot: usize,
+    },
     /// All ring slots are still in flight on the GPU (backpressure).
     RingFull {
         /// Total slots in ring.
@@ -57,6 +62,9 @@ impl fmt::Display for StagingRingError {
                 write!(f, "invalid staging allocation: bytes={bytes}, alignment={alignment}")
             }
             Self::NoActiveFrame => write!(f, "no active staging frame; call begin_frame() first"),
+            Self::FrameAlreadyActive { active_slot } => {
+                write!(f, "staging frame slot {active_slot} is already active; call finish_frame() first")
+            }
             Self::RingFull {
                 slots,
                 oldest_in_flight,
@@ -151,6 +159,9 @@ impl StagingRing {
     ///
     /// Fails with [`StagingRingError::RingFull`] if all slots are still awaiting GPU completion.
     pub fn begin_frame(&mut self, submission_epoch: Epoch) -> Result<usize, StagingRingError> {
+        if let Some(active_slot) = self.active_slot {
+            return Err(StagingRingError::FrameAlreadyActive { active_slot });
+        }
         let n = self.slots.len();
         for probe in 0..n {
             let idx = (self.next_slot_cursor + probe) % n;
@@ -189,17 +200,24 @@ impl StagingRing {
             return Err(StagingRingError::InvalidRequest { bytes, alignment });
         }
 
-        let aligned_len = align_up(bytes, min_align);
         let slot = &mut self.slots[slot_idx];
-        let offset = align_up(slot.cursor, alignment);
+        let remaining = self.slot_capacity.saturating_sub(slot.cursor);
+        let aligned_len = checked_align_up(bytes, min_align).ok_or(StagingRingError::FrameArenaExhausted {
+            requested: bytes,
+            remaining,
+        })?;
+        let offset = checked_align_up(slot.cursor, alignment).ok_or(StagingRingError::FrameArenaExhausted {
+            requested: aligned_len,
+            remaining,
+        })?;
         let end = offset.checked_add(aligned_len).ok_or(StagingRingError::FrameArenaExhausted {
             requested: aligned_len,
-            remaining: self.slot_capacity.saturating_sub(slot.cursor),
+            remaining,
         })?;
         if end > self.slot_capacity {
             return Err(StagingRingError::FrameArenaExhausted {
                 requested: aligned_len,
-                remaining: self.slot_capacity.saturating_sub(slot.cursor),
+                remaining,
             });
         }
         slot.cursor = end;
@@ -243,9 +261,9 @@ impl StagingRing {
 }
 
 #[inline]
-fn align_up(v: u64, align: u64) -> u64 {
+fn checked_align_up(v: u64, align: u64) -> Option<u64> {
     let m = align - 1;
-    (v + m) & !m
+    v.checked_add(m).map(|x| x & !m)
 }
 
 #[cfg(test)]
