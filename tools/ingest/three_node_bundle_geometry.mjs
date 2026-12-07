@@ -3,6 +3,7 @@
  * Baselines and retained views share array generations, charged once per copy.
  */
 import {snapshotComputeAttributeView} from './gpu_compute_attributes.mjs';
+import {declareImmutableGeometrySource} from './gpu_buffer_geometry.mjs';
 
 export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 1024, fail} = {}) {
   const reject = (code, message) => {
@@ -304,12 +305,15 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
     }
     const generations = new Set(selected.filter(source => !source.gpu).map(source => source.generation));
     for (const generation of generations) keep(generation);
+    const geometry = Object.freeze({attributes: Object.freeze(capturedAttributes), index, drawRange: Object.freeze({...range}), vertexCount,
+      isInstancedBufferGeometry: instanced,
+      addEventListener: (...args) => state.source.addEventListener?.(...args),
+      removeEventListener: (...args) => state.source.removeEventListener?.(...args)});
+    // Private owners over copy-on-write generations: nothing in this view
+    // changes after capture. GPU storage views keep their live checks.
+    if (!selected.some(source => source.gpu)) declareImmutableGeometrySource(geometry);
     return {refs: 1, state, key, selected, generations,
-      bytes: [...generations].reduce((sum, generation) => sum + generation.array.byteLength, 0),
-      geometry: Object.freeze({attributes: Object.freeze(capturedAttributes), index, drawRange: Object.freeze({...range}), vertexCount,
-        isInstancedBufferGeometry: instanced,
-        addEventListener: (...args) => state.source.addEventListener?.(...args),
-        removeEventListener: (...args) => state.source.removeEventListener?.(...args)})};
+      bytes: [...generations].reduce((sum, generation) => sum + generation.array.byteLength, 0), geometry};
   }
   return Object.freeze({capture, hasHistory: owner => !!owners.get(owner)?.generation,
     dispose() {

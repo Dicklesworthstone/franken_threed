@@ -55,6 +55,11 @@ export class BufferGeometryGpuError extends Error {
 const fail = (code, message) => { throw new BufferGeometryGpuError('GEOMETRY_GPU_' + code, message); };
 const states = new WeakMap(), instanceStates = new WeakMap();
 const accounts = new WeakMap();
+// Geometry views whose attribute objects, arrays, ranges and layout never change
+// after creation, such as captured bundle generations. Once a residency has
+// accepted one, a later update has nothing left to read, upload or validate.
+const immutableSources = new WeakSet();
+export function declareImmutableGeometrySource(geometry) { immutableSources.add(geometry); return geometry; }
 /** A ledger an owner (a source scene) shares with the residencies it creates.
  * Each residency charges every change of its bufferBytes and raises failed
  * once when it stops, so the owner can read the sum of its residencies' bytes
@@ -304,6 +309,10 @@ function createResidency(device, geometry, {
   const maximum = integer(device.limits.maxBufferSize, 4, Number.MAX_SAFE_INTEGER, 'device buffer limit');
   let records = new Map(), retiredRecords = new Map(), allocatedBytes = 0, disposed = false, terminal = null, busy = false,
     current = null, version = 0, generation = 0, pending = Promise.resolve(), rejectStopped, releaseDeviceLoss = null;
+  // The accepted state of an immutable source. Release, retirement and failure
+  // clear current, so the next update reads the source again.
+  const immutable = immutableSources.has(geometry);
+  let settled = null;
   const stopped = new Promise((_, reject) => { rejectStopped = reject; }); stopped.catch(() => {});
   const stats = {allocations: 0, uploads: 0, uploadedBytes: 0, updates: 0};
   const worldMatrix = new Float64Array([1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]);
@@ -426,6 +435,7 @@ function createResidency(device, geometry, {
   function update({maxAdditionalBytes = maxBytes} = {}) {
     live(); if (busy) fail('REENTRANT', 'Cannot update geometry from an upload callback');
     integer(maxAdditionalBytes, 0, maxBytes, 'additional allocation budget');
+    if (settled !== null && settled === current) { version++; stats.updates++; return handle; }
     busy = true;
     try {
       const shape = describeSource(geometry, device);
@@ -566,6 +576,7 @@ function createResidency(device, geometry, {
         vertexCount: shape.vertexCount, indexBuffer: indexRecord?.buffer ?? null,
         indexFormat: shape.indexFormat, indexCount: shape.indexCount, generation,
         ...(shape.instanceCapacity !== undefined ? {instanceCapacity: shape.instanceCapacity, instanced: shape.instanced} : {})});
+      settled = immutable && shared.length === 0 ? current : null;
       version++; stats.updates++;
       return handle;
     } finally { busy = false; }
@@ -612,7 +623,7 @@ function createResidency(device, geometry, {
       }
     },
   });
-  registry.set(handle, {device, geometry, live, current: () => current});
+  registry.set(handle, {device, geometry, live, current: () => current, settled: () => settled !== null && settled === current});
   ledger?.adopt(handle);
   releaseDeviceLoss = subscribeGpuDeviceLoss(device.lost,
     info => { if (!disposed) stop(new BufferGeometryGpuError('GEOMETRY_GPU_LOST', info?.message || 'Device lost')); },
@@ -743,8 +754,18 @@ export function programGeometrySnapshot(handle, device) {
   const snapshot = state.current();
   if (!snapshot) fail('RELEASED', 'Call geometry.update() after releasing residency');
   snapshot.assertCurrent?.();
-  return {...snapshot, source: state.geometry, drawRange: range(state.geometry, snapshot.indexBuffer ? snapshot.indexCount : snapshot.vertexCount)};
+  if (!state.settled?.())
+    return {...snapshot, source: state.geometry, drawRange: range(state.geometry, snapshot.indexBuffer ? snapshot.indexCount : snapshot.vertexCount)};
+  // A settled immutable source has one snapshot per accepted residency state.
+  let settled = settledSnapshots.get(snapshot);
+  if (!settled) {
+    settled = Object.freeze({...snapshot, source: state.geometry,
+      drawRange: Object.freeze(range(state.geometry, snapshot.indexBuffer ? snapshot.indexCount : snapshot.vertexCount))});
+    settledSnapshots.set(snapshot, settled);
+  }
+  return settled;
 }
+const settledSnapshots = new WeakMap();
 
 /** Ordinary vertex/index residency. Instance streams have a separate identity
  * and budget so many InstancedMeshes may borrow one shared geometry allocation. */
