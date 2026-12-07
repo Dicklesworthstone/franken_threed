@@ -43,6 +43,7 @@ test("visual preset resolution defaults strictly to parity and enforces honesty 
 
   for (const optIn of ["studio", "cinematic"]) {
     const preset = resolveVisualPreset(optIn);
+    assert.equal(resolveVisualPreset(preset), preset, "resolveVisualPreset must be idempotent on resolved preset objects");
     assert.equal(preset.isParity, false);
     assert.equal(preset.allowParityBenchmarkClaim, false);
     assert.equal(preset.output.toneMappingOverride, "agx");

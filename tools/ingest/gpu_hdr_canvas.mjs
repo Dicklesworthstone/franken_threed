@@ -6,7 +6,10 @@
 import {waitForGpuWork} from './gpu_device_loss.mjs';
 import {createGpuCanvasRenderer} from './gpu_canvas_renderer.mjs';
 import {createGpuRenderTarget} from './gpu_render_target.mjs';
+import {createGpuAnimationBloom} from './animation_bloom.mjs';
 import {ANIMATION_DITHER_MODES, animationOutputSettings, animationOutputColorMatrix, createGpuAnimationOutput} from './animation_output.mjs';
+import {createGpuVisualQualityPipeline} from './gpu_visual_pipeline.mjs';
+import {resolveVisualPreset} from './visual_preset.mjs';
 
 export class GpuHdrCanvasError extends Error {
   constructor(code, message) {
@@ -26,10 +29,18 @@ const DEFAULTS = Object.freeze({toneMapping: 'aces-filmic', exposure: 1, inputAl
 
 export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options = {}) {
   const all = capture(options, ['device', 'gpu', 'powerPreference', 'requiredFeatures', 'requiredLimits',
-    'target', 'signal', 'renderTarget', 'output', 'outputColorSpace', 'outputColorMatrix', 'sourceOutput', 'dither'], 'HDR canvas');
+    'target', 'signal', 'renderTarget', 'output', 'outputColorSpace', 'outputColorMatrix', 'sourceOutput',
+    'dither', 'visualPreset', 'visualPipeline'], 'HDR canvas');
   if (typeof createRenderer !== 'function') fail('FACTORY', 'Expected a linear-scene renderer factory');
   const {renderTarget = {}, output = {}, outputColorSpace, outputColorMatrix: selectedMatrix,
-    sourceOutput = false, dither = 'none', ...session} = all;
+    sourceOutput = false, visualPreset, visualPipeline: borrowedVisualPipeline = null, ...rest} = all;
+  const resolvedPreset = visualPreset !== undefined
+    ? resolveVisualPreset(visualPreset)
+    : borrowedVisualPipeline && !borrowedVisualPipeline.isParity
+      ? resolveVisualPreset(borrowedVisualPipeline.preset)
+      : null;
+  const activePreset = resolvedPreset && !resolvedPreset.isParity ? resolvedPreset : null;
+  const {dither = activePreset ? activePreset.output.dither : 'none', ...session} = rest;
   const outputColorMatrix = animationOutputColorMatrix(selectedMatrix);
   const hdr = {format: 'rgba16float', depthFormat: 'depth24plus', sampleCount: 1, maxBytes: 256 * 1024 * 1024,
     ...capture(renderTarget, ['format', 'depthFormat', 'sampleCount', 'maxBytes', 'label'], 'HDR target')};
@@ -52,7 +63,11 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
   const transparent = target.alphaMode === 'premultiplied';
   if (target.alphaMode !== undefined && !['opaque', 'premultiplied'].includes(target.alphaMode))
     fail('OPTIONS', 'HDR canvas alpha mode must be opaque or premultiplied');
-  const initialDefaults = Object.freeze(animationOutputSettings(capture(output, OUTPUT_KEYS, 'output'), DEFAULTS));
+  const capturedOutput = capture(output, OUTPUT_KEYS, 'output');
+  const effectiveOutput = activePreset && capturedOutput.toneMapping === undefined && activePreset.output.toneMappingOverride
+    ? {toneMapping: activePreset.output.toneMappingOverride, ...capturedOutput}
+    : capturedOutput;
+  const initialDefaults = Object.freeze(animationOutputSettings(effectiveOutput, DEFAULTS));
   const defaultsFor = source => Object.freeze(transparent || source
     ? {...initialDefaults, inputAlpha: 'premultiplied', outputAlpha: 'premultiplied'} : initialDefaults);
   if ((target.depthFormat !== undefined && target.depthFormat !== null) ||
@@ -62,6 +77,10 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
   session.lazyAttachments = true;
   return createGpuCanvasRenderer(canvas, async (device, presentation, {signal}) => {
     let offscreen = null, finalOutput = null, renderer = null;
+    let activeVisualPipeline = null, ownsVisualPipeline = false, visualBloom = null;
+    let visualOut = null, bloomOut = null, visualTargetW = 0, visualTargetH = 0;
+    let visualFrameIndex = 0, lastVisualResult = null;
+    const retiredVisualTextures = new Set();
     let outputProfile = {outputColorSpace: outputColorSpace ?? (target.srgbView === false ? 'linear' : 'srgb'),
       outputColorMatrix, sourceOutput, dither};
     let defaults = defaultsFor(sourceOutput);
@@ -71,11 +90,72 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
     const closed = () => disposed || terminal !== null;
     const wait = promise => waitForGpuWork(promise, stopped);
     const aborted = () => stop(signal.reason ?? new GpuHdrCanvasError('ABORTED', 'HDR owner stopped'));
+    function destroyVisualTargetsNow() {
+      const a = visualOut, b = bloomOut;
+      visualOut = bloomOut = null; visualTargetW = visualTargetH = 0;
+      try { a?.destroy?.(); } finally { b?.destroy?.(); }
+      for (const tex of retiredVisualTextures) {
+        retiredVisualTextures.delete(tex);
+        try { tex.destroy?.(); } catch {}
+      }
+    }
+    function ensureVisualTargets(width, height) {
+      if (visualTargetW === width && visualTargetH === height &&
+          (!activeVisualPipeline || visualOut) && (!visualBloom || bloomOut)) return;
+      const oldA = visualOut, oldB = bloomOut;
+      let nextA = null, nextB = null;
+      try {
+        if (activeVisualPipeline) {
+          nextA = device.createTexture({
+            label: 'F3D HDR visual quality output',
+            size: {width, height},
+            format: 'rgba16float',
+            usage: 4 | 16,
+          });
+        }
+        if (visualBloom) {
+          nextB = device.createTexture({
+            label: 'F3D HDR visual bloom output',
+            size: {width, height},
+            format: 'rgba16float',
+            usage: 4 | 16,
+          });
+        }
+      } catch (err) {
+        nextA?.destroy?.();
+        nextB?.destroy?.();
+        throw err;
+      }
+      visualOut = nextA;
+      bloomOut = nextB;
+      visualTargetW = width;
+      visualTargetH = height;
+      const retire = [oldA, oldB].filter(Boolean);
+      if (retire.length) {
+        for (const t of retire) retiredVisualTextures.add(t);
+        device.queue.onSubmittedWorkDone?.().finally(() => {
+          for (const t of retire) {
+            if (retiredVisualTextures.delete(t)) {
+              try { t.destroy?.(); } catch {}
+            }
+          }
+        }).catch(() => {});
+      }
+    }
     function release() {
       signal.removeEventListener('abort', aborted);
-      const a = renderer, b = finalOutput, c = offscreen;
-      renderer = finalOutput = offscreen = null;
-      try { a?.dispose?.(); } finally { try { b?.dispose(); } finally { c?.dispose(); } }
+      const a = renderer, b = finalOutput, c = offscreen, d = visualBloom;
+      const vp = ownsVisualPipeline ? activeVisualPipeline : null;
+      renderer = finalOutput = offscreen = visualBloom = activeVisualPipeline = null;
+      ownsVisualPipeline = false;
+      destroyVisualTargetsNow();
+      try { a?.dispose?.(); } finally {
+        try { d?.dispose?.(); } finally {
+          try { vp?.dispose?.(); } finally {
+            try { b?.dispose(); } finally { c?.dispose(); }
+          }
+        }
+      }
     }
     function stop(error) {
       if (closed()) return;
@@ -85,13 +165,13 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
     function live() {
       if (disposed) fail('DISPOSED', 'HDR composition is disposed');
       if (terminal !== null) throw terminal;
-      if ([renderer, finalOutput, offscreen].some(value => value?.failed || value?.disposed)) {
+      if ([renderer, finalOutput, offscreen, visualBloom].some(value => value?.failed || value?.disposed)) {
         stop(new GpuHdrCanvasError('GPU', 'An owned HDR stage failed'));
         throw terminal;
       }
     }
     function childFailure(error) {
-      if (renderer?.failed || finalOutput?.failed || offscreen?.failed) stop(error);
+      if (renderer?.failed || finalOutput?.failed || offscreen?.failed || visualBloom?.failed) stop(error);
       throw error;
     }
     function createOutput(profile) {
@@ -107,10 +187,16 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
     }
     const api = Object.freeze({
       get disposed() { return disposed; },
-      get failed() { return terminal !== null || !!renderer?.failed || !!finalOutput?.failed || !!offscreen?.failed; },
+      get failed() { return terminal !== null || !!renderer?.failed || !!finalOutput?.failed || !!offscreen?.failed || !!visualBloom?.failed; },
       get diagnostics() { return Object.freeze({scene: renderer?.diagnostics ?? null,
         hdr: offscreen?.diagnostics ?? null, outputSubmissions: finalOutput?.version ?? 0,
-        outputBytes: finalOutput?.allocatedBytes ?? 0, defaults}); },
+        outputBytes: finalOutput?.allocatedBytes ?? 0,
+        ...(activePreset ? {
+          visualPreset: activePreset.name,
+          visualPasses: lastVisualResult?.passesDispatched ?? 0,
+          visualBloomMode: visualBloom?.mode ?? null,
+        } : {}),
+        defaults}); },
       render(input, frame, texture) {
         live(); if (busy || preparing) fail('REENTRANT', 'HDR rendering cannot overlap another operation');
         busy = true;
@@ -147,7 +233,35 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
             // Only its quad draw is suppressed; successful empty passes retain
             // the same presentation lifecycle as the pinned renderer.
             const target = typeof texture === 'function' ? texture() : texture;
-            if (outputEnabled) finalOutput.render({source, target, ...selected, timestamp: frame.timestamp});
+            if (outputEnabled) {
+              let presentSource = source;
+              if (activeVisualPipeline || visualBloom) {
+                ensureVisualTargets(source.width, source.height);
+                if (activeVisualPipeline) {
+                  const depthTex =
+                    handles.depth &&
+                    handles.depth.sampleCount === 1 &&
+                    Number.isInteger(handles.depth.usage) &&
+                    (handles.depth.usage & 4) === 4
+                      ? handles.depth
+                      : null;
+                  const enc = device.createCommandEncoder({label: 'F3D HDR visual quality'});
+                  lastVisualResult = activeVisualPipeline.executeTextureFrame(enc, {
+                    colorTexture: presentSource,
+                    depthTexture: depthTex,
+                    targetTexture: visualOut,
+                    frameIndex: visualFrameIndex++,
+                  });
+                  device.queue.submit([enc.finish()]);
+                  presentSource = visualOut;
+                }
+                if (visualBloom) {
+                  visualBloom.render({source: presentSource, target: bloomOut});
+                  presentSource = bloomOut;
+                }
+              }
+              finalOutput.render({source: presentSource, target, ...selected, timestamp: frame.timestamp});
+            }
           });
           live(); return api;
         } catch (error) { return childFailure(error); }
@@ -174,6 +288,7 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
           outputColorSpace: selected.outputColorSpace ?? outputProfile.outputColorSpace,
           outputColorMatrix: animationOutputColorMatrix(selected.outputColorMatrix),
           sourceOutput: selected.sourceOutput ?? outputProfile.sourceOutput,
+          dither: outputProfile.dither,
         } : outputProfile;
         if (!['linear', 'srgb'].includes(next.outputColorSpace) || typeof next.sourceOutput !== 'boolean')
           fail('OPTIONS', 'Expected a linear/sRGB output transfer and boolean source-output selection');
@@ -209,7 +324,15 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
       },
       async whenIdle() {
         live(); if (busy || preparing) fail('REENTRANT', 'Cannot await HDR idle during another operation');
-        try { await wait(Promise.all([renderer.whenIdle(), finalOutput.whenIdle(), offscreen.whenIdle()])); live(); return api; }
+        try {
+          await wait(Promise.all([
+            renderer.whenIdle(),
+            finalOutput.whenIdle(),
+            offscreen.whenIdle(),
+            ...(visualBloom ? [visualBloom.whenIdle()] : []),
+          ]));
+          live(); return api;
+        }
         catch (error) { stop(error); throw error; }
       },
       dispose() {
@@ -221,12 +344,58 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
     signal.addEventListener('abort', aborted, {once: true});
     try {
       if (signal.aborted) aborted(); live();
-      offscreen = createGpuRenderTarget(device, {...hdr, width: canvas.width, height: canvas.height});
+      const wantSampleDepth = Boolean(activePreset) && hdr.sampleCount === 1 && hdr.depthFormat !== null;
+      offscreen = createGpuRenderTarget(device, {
+        ...hdr,
+        ...(wantSampleDepth ? {sampleDepth: true} : {}),
+        width: canvas.width,
+        height: canvas.height,
+      });
       const outputReady = createOutput(outputProfile).then(value => {
         finalOutput = value; return value;
       });
       await wait(outputReady);
       live();
+      if (activePreset) {
+        if (borrowedVisualPipeline && !borrowedVisualPipeline.isParity) {
+          activeVisualPipeline = borrowedVisualPipeline;
+          ownsVisualPipeline = false;
+        } else if (typeof device.createComputePipelineAsync === 'function') {
+          const vpReady = createGpuVisualQualityPipeline(device, {
+            visualPreset: activePreset.name,
+            outputFormat: 'rgba16float',
+          }).then(
+            vp => {
+              if (closed()) { vp.dispose(); throw terminal; }
+              activeVisualPipeline = vp;
+              ownsVisualPipeline = true;
+              return vp;
+            },
+            err => { if (closed()) throw terminal; throw err; },
+          );
+          await wait(vpReady);
+          live();
+        }
+        if (activePreset.bloom.strength > 0) {
+          const bloomReady = createGpuAnimationBloom(device, {
+            mode: activePreset.bloom.mode,
+            threshold: activePreset.bloom.threshold,
+            softKnee: activePreset.bloom.softKnee,
+            strength: activePreset.bloom.strength,
+            maxBytes: hdr.maxBytes,
+            signal,
+          }).then(
+            b => {
+              if (closed()) { b.dispose(); throw terminal; }
+              visualBloom = b;
+              return b;
+            },
+            err => { if (closed()) throw terminal; throw err; },
+          );
+          await wait(bloomReady);
+          live();
+        }
+      }
       const acquisition = Promise.resolve(createRenderer(device, offscreen.rendererOptions, {signal})).then(value => {
         if (closed()) { value?.dispose?.(); throw terminal; }
         renderer = value;

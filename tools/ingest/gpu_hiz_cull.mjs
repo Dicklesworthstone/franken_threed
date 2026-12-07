@@ -137,11 +137,12 @@ struct SpdParams {
 var<workgroup> tile_m1: array<f32, 64>; // 8x8 reduced values
 var<workgroup> tile_m2: array<f32, 16>; // 4x4 reduced values
 
+fn reduce2(a: f32, b: f32, reversed_z: bool) -> f32 {
+  return select(max(a, b), min(a, b), reversed_z);
+}
+
 fn reduce4(a: f32, b: f32, c: f32, d: f32, reversed_z: bool) -> f32 {
-  if (reversed_z) {
-    return min(min(a, b), min(c, d));
-  }
-  return max(max(a, b), max(c, d));
+  return reduce2(reduce2(a, b, reversed_z), reduce2(c, d, reversed_z), reversed_z);
 }
 
 fn load_mip0(x: u32, y: u32) -> f32 {
@@ -161,16 +162,27 @@ fn main(
   let gx1 = wid.x * 8u + lid.x;
   let gy1 = wid.y * 8u + lid.y;
 
-  // Mip 0 (16x16 footprint) -> Mip 1 (8x8)
+  // Mip 0 (16x16 footprint) -> Mip 1 (8x8), with conservative NPOT odd-border inclusion
   let bx = gx1 * 2u;
   let by = gy1 * 2u;
-  let v1 = reduce4(
+  var v1 = reduce4(
     load_mip0(bx, by),
     load_mip0(bx + 1u, by),
     load_mip0(bx, by + 1u),
     load_mip0(bx + 1u, by + 1u),
     rev
   );
+  let odd_x = (spd.src_width & 1u) != 0u && gx1 + 1u == m1_w;
+  let odd_y = (spd.src_height & 1u) != 0u && gy1 + 1u == m1_h;
+  if (odd_x) {
+    v1 = reduce2(v1, reduce2(load_mip0(bx + 2u, by), load_mip0(bx + 2u, by + 1u), rev), rev);
+  }
+  if (odd_y) {
+    v1 = reduce2(v1, reduce2(load_mip0(bx, by + 2u), load_mip0(bx + 1u, by + 2u), rev), rev);
+  }
+  if (odd_x && odd_y) {
+    v1 = reduce2(v1, load_mip0(bx + 2u, by + 2u), rev);
+  }
   tile_m1[lid.y * 8u + lid.x] = v1;
   if (gx1 < m1_w && gy1 < m1_h) {
     mip1[gy1 * m1_w + gx1] = v1;

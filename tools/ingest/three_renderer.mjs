@@ -686,13 +686,10 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       const outputProfile = this._captureOutputProfile(this.outputColorSpace,
         !this._shaderEncodedOutput && this.needsFrameBufferTarget);
       const hdr = !outputProfile.sourceCanvasOutput && this._wantsHdr(this._toneMapping());
-      await wait(this._createSession(hdr, this._canvasSrgbView(this.outputColorSpace, hdr, outputProfile),
-        this.getCanvasTarget(), this._bufferSize(), this.domElement, outputProfile));
-      live();
       if (!resolvedVisualPreset.isParity && typeof this._device?.createComputePipelineAsync === 'function') {
         const vpPromise = createGpuVisualQualityPipeline(this._device, {
           visualPreset: resolvedVisualPreset.name,
-          outputFormat: this._preferredFormat || 'rgba16float',
+          outputFormat: 'rgba16float',
         }).then(
           vp => {
             if (signal.aborted || this._disposed) {
@@ -709,6 +706,9 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
         this._visualPipeline = await wait(vpPromise);
         this.info.f3d.visualPipeline = this._visualPipeline;
       }
+      live();
+      await wait(this._createSession(hdr, this._canvasSrgbView(this.outputColorSpace, hdr, outputProfile),
+        this.getCanvasTarget(), this._bufferSize(), this.domElement, outputProfile));
       live();
       this._initialized = true;
       // Source Animation.start() advances once during initialization and keeps
@@ -760,7 +760,11 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
           renderTarget: {depthFormat, sampleCount, format: this._outputBufferFormat()},
           outputColorSpace: outputProfile?.transfer ?? (srgbView ? 'srgb' : 'linear'),
           ...(outputProfile?.matrix ? {outputColorMatrix: outputProfile.matrix} : {}),
-          ...(resolvedVisualPreset.isParity ? {} : {dither: resolvedVisualPreset.output.dither}),
+          ...(resolvedVisualPreset.isParity ? {} : {
+            visualPreset: resolvedVisualPreset.name,
+            ...(this._visualPipeline ? {visualPipeline: this._visualPipeline} : {}),
+            dither: resolvedVisualPreset.output.dither,
+          }),
           sourceOutput: extended || outputProfile?.sourceOutput === true,
           output: {toneMapping: this._toneMapping(this._programFrame?.toneMapping ?? this.toneMapping),
             exposure: this._programFrame?.toneMappingExposure ?? this.toneMappingExposure}})
@@ -806,7 +810,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
      * needed a draw the program route cannot take (sticky fallback). Custom
      * operators require their source program and cannot use that fallback. */
     _wantsHdr(tone, space = this.outputColorSpace) { return !this._shaderEncodedOutput && tone !== 'source' &&
-      (tone !== 'none' || space !== THREE.LinearSRGBColorSpace) ||
+      (!resolvedVisualPreset.isParity || tone !== 'none' || space !== THREE.LinearSRGBColorSpace) ||
       tone !== 'none' && tone !== 'custom' && this._hdrFallback === true; }
     _outputBufferFormat() {
       return this._outputBufferType === THREE.UnsignedByteType ? 'rgba8unorm' :
@@ -874,7 +878,12 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
         return 'custom';
       }
       const name = TONE_MAPPINGS.get(toneMapping);
-      if (name !== undefined) return name;
+      if (name !== undefined) {
+        if (!resolvedVisualPreset.isParity && name === 'none' && resolvedVisualPreset.output.toneMappingOverride) {
+          return resolvedVisualPreset.output.toneMappingOverride;
+        }
+        return name;
+      }
       // Keep registration/source graph construction in the retained library.
       // A registered operator may prepare before init() without asking the
       // fixed canvas shader to implement an unknown curve. Native output uses

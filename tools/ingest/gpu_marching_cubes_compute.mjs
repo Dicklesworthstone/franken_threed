@@ -156,6 +156,21 @@ fn write_vert(slot: u32, v: InterpVert) {
   }
 }
 
+// Guarantees consistent outward CCW triangle winding matching analytical outward normals.
+fn write_tri(slot: u32, a: InterpVert, b: InterpVert, c: InterpVert) {
+  let face_n = cross(b.pos - a.pos, c.pos - a.pos);
+  let avg_n = a.norm + b.norm + c.norm;
+  if (dot(face_n, avg_n) < 0.0) {
+    write_vert(slot, a);
+    write_vert(slot + 1u, c);
+    write_vert(slot + 2u, b);
+  } else {
+    write_vert(slot, a);
+    write_vert(slot + 1u, b);
+    write_vert(slot + 2u, c);
+  }
+}
+
 @compute @workgroup_size(4, 4, 4)
 fn main(
   @builtin(global_invocation_id) gid: vec3<u32>,
@@ -231,14 +246,14 @@ fn main(
       let v0 = interp_edge(c_pos[i0], c_fg[i0], c_pos[outside_idx[0]], c_fg[outside_idx[0]]);
       let v1 = interp_edge(c_pos[i0], c_fg[i0], c_pos[outside_idx[1]], c_fg[outside_idx[1]]);
       let v2 = interp_edge(c_pos[i0], c_fg[i0], c_pos[outside_idx[2]], c_fg[outside_idx[2]]);
-      write_vert(cursor, v0); write_vert(cursor + 1u, v1); write_vert(cursor + 2u, v2);
+      write_tri(cursor, v0, v1, v2);
       cursor += 3u;
     } else if (nin == 3u) {
       let o0 = outside_idx[0];
       let v0 = interp_edge(c_pos[o0], c_fg[o0], c_pos[inside_idx[0]], c_fg[inside_idx[0]]);
       let v1 = interp_edge(c_pos[o0], c_fg[o0], c_pos[inside_idx[2]], c_fg[inside_idx[2]]);
       let v2 = interp_edge(c_pos[o0], c_fg[o0], c_pos[inside_idx[1]], c_fg[inside_idx[1]]);
-      write_vert(cursor, v0); write_vert(cursor + 1u, v1); write_vert(cursor + 2u, v2);
+      write_tri(cursor, v0, v1, v2);
       cursor += 3u;
     } else if (nin == 2u) {
       let i0 = inside_idx[0]; let i1 = inside_idx[1];
@@ -247,8 +262,8 @@ fn main(
       let v01 = interp_edge(c_pos[i0], c_fg[i0], c_pos[o1], c_fg[o1]);
       let v10 = interp_edge(c_pos[i1], c_fg[i1], c_pos[o0], c_fg[o0]);
       let v11 = interp_edge(c_pos[i1], c_fg[i1], c_pos[o1], c_fg[o1]);
-      write_vert(cursor, v00); write_vert(cursor + 1u, v01); write_vert(cursor + 2u, v11);
-      write_vert(cursor + 3u, v00); write_vert(cursor + 4u, v11); write_vert(cursor + 5u, v10);
+      write_tri(cursor, v00, v01, v11);
+      write_tri(cursor + 3u, v00, v11, v10);
       cursor += 6u;
     }
   }

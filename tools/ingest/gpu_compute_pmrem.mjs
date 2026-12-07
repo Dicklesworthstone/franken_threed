@@ -95,19 +95,19 @@ fn sample_cubemap_nearest_bilinear(dir: vec3<f32>, size: u32) -> vec3<f32> {
   let u = clamp(0.5 * (sc / ma + 1.0), 0.0, 1.0);
   let v = clamp(0.5 * (tc / ma + 1.0), 0.0, 1.0);
   let fsize = f32(size);
-  let fx = u * fsize - 0.5;
-  let fy = v * fsize - 0.5;
-  let x0 = clamp(i32(floor(fx)), 0, i32(size) - 1);
-  let y0 = clamp(i32(floor(fy)), 0, i32(size) - 1);
-  let x1 = min(x0 + 1, i32(size) - 1);
-  let y1 = min(y0 + 1, i32(size) - 1);
-  let tx = fract(max(fx, 0.0));
-  let ty = fract(max(fy, 0.0));
+  let fx = clamp(u * fsize - 0.5, 0.0, max(fsize - 1.0, 0.0));
+  let fy = clamp(v * fsize - 0.5, 0.0, max(fsize - 1.0, 0.0));
+  let x0 = u32(floor(fx));
+  let y0 = u32(floor(fy));
+  let x1 = min(x0 + 1u, size - 1u);
+  let y1 = min(y0 + 1u, size - 1u);
+  let tx = fract(fx);
+  let ty = fract(fy);
   let face_off = face * size * size;
-  let c00 = src_cube[face_off + u32(y0) * size + u32(x0)].rgb;
-  let c10 = src_cube[face_off + u32(y0) * size + u32(x1)].rgb;
-  let c01 = src_cube[face_off + u32(y1) * size + u32(x0)].rgb;
-  let c11 = src_cube[face_off + u32(y1) * size + u32(x1)].rgb;
+  let c00 = src_cube[face_off + y0 * size + x0].rgb;
+  let c10 = src_cube[face_off + y0 * size + x1].rgb;
+  let c01 = src_cube[face_off + y1 * size + x0].rgb;
+  let c11 = src_cube[face_off + y1 * size + x1].rgb;
   return mix(mix(c00, c10, tx), mix(c01, c11, tx), ty);
 }
 

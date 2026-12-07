@@ -156,7 +156,8 @@ const PRESETS = Object.freeze({
  * @param {string | undefined | null} name
  */
 export function resolveVisualPreset(name = "parity") {
-  const key = name === undefined || name === null ? "parity" : String(name).trim().toLowerCase();
+  const raw = name && typeof name === "object" && typeof name.name === "string" ? name.name : name;
+  const key = raw === undefined || raw === null ? "parity" : String(raw).trim().toLowerCase();
   if (!Object.hasOwn(PRESETS, key)) {
     throw new F3DVisualPresetError(
       "F3D_VISUAL_PRESET_INVALID",

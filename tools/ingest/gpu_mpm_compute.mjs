@@ -197,11 +197,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let pad = 2u;
     if (gid.x < pad && vel.x < 0.0) { vel.x = 0.0; }
-    if (gid.x >= n - pad && vel.x > 0.0) { vel.x = 0.0; }
+    if (gid.x + pad >= n && vel.x > 0.0) { vel.x = 0.0; }
     if (gid.y < pad && vel.y < 0.0) { vel.y = 0.0; }
-    if (gid.y >= n - pad && vel.y > 0.0) { vel.y = 0.0; }
+    if (gid.y + pad >= n && vel.y > 0.0) { vel.y = 0.0; }
     if (gid.z < pad && vel.z < 0.0) { vel.z = 0.0; }
-    if (gid.z >= n - pad && vel.z > 0.0) { vel.z = 0.0; }
+    if (gid.z + pad >= n && vel.z > 0.0) { vel.z = 0.0; }
   }
   grid_vel_mass[flat] = vec4<f32>(vel, mass);
 }
@@ -257,7 +257,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
 
   let min_b = 1.5;
-  let max_b = f32(params.grid_dim) - 2.5;
+  let max_b = max(f32(params.grid_dim) - 2.5, min_b);
   let next_x = clamp(x + params.dt * new_vel, vec3<f32>(min_b), vec3<f32>(max_b));
   let div_v = new_c0.x + new_c1.y + new_c2.z;
   let next_j = clamp(pt.vel_j.w * (1.0 + params.dt * div_v), 0.25, 4.0);

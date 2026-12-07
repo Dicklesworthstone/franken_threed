@@ -579,3 +579,152 @@ test('createGpuVisualQualityPipeline preserves prior buffers atomically on resiz
   );
   postSep.dispose();
 });
+
+test('createGpuHdrCanvasRenderer wires FULL live Cinematic visual pipeline + Dual-Kawase Bloom + AgX/Dither onto real WebGPU canvas and preserves dither across prepare()', async () => {
+  const ingestDir = path.dirname(new URL(import.meta.url).pathname);
+  const server = await serveDirCors(ingestDir);
+  const session = await launchChromeWebGpuSession();
+  try {
+    const gpuRes = await session.runGpuScript(
+      `async ({ device }, p) => {
+        const { createGpuHdrCanvasRenderer } = await import(p.baseUrl + '/gpu_hdr_canvas.mjs');
+
+        device.pushErrorScope('out-of-memory');
+        device.pushErrorScope('validation');
+
+        const makeSceneFactory = (dev) => {
+          const mod = dev.createShaderModule({
+            label: 'f3d-hdr-canvas-e2e-scene',
+            code: \`
+              struct VOut { @builtin(position) pos: vec4<f32>, @location(0) color: vec3<f32> };
+              @vertex fn vs(@builtin(vertex_index) vid: u32) -> VOut {
+                var pts = array<vec3<f32>, 12>(
+                  vec3<f32>(-1.0, -1.0, 0.70), vec3<f32>( 1.0, -1.0, 0.70), vec3<f32>( 1.0,  0.2, 0.88),
+                  vec3<f32>(-1.0, -1.0, 0.70), vec3<f32>( 1.0,  0.2, 0.88), vec3<f32>(-1.0,  0.2, 0.88),
+                  vec3<f32>(-0.4, -0.3, 0.45), vec3<f32>( 0.4, -0.3, 0.45), vec3<f32>( 0.4,  0.6, 0.45),
+                  vec3<f32>(-0.4, -0.3, 0.45), vec3<f32>( 0.4,  0.6, 0.45), vec3<f32>(-0.4,  0.6, 0.45),
+                );
+                var cols = array<vec3<f32>, 2>(vec3<f32>(0.5, 0.5, 0.55), vec3<f32>(3.8, 2.0, 0.8));
+                var out: VOut;
+                out.pos = vec4<f32>(pts[vid], 1.0);
+                out.color = cols[vid / 6u];
+                return out;
+              }
+              @fragment fn fs(v: VOut) -> @location(0) vec4<f32> { return vec4<f32>(v.color, 1.0); }
+            \`,
+          });
+          return async (d, opts) => {
+            const pipe = await d.createRenderPipelineAsync({
+              layout: 'auto',
+              vertex: { module: mod, entryPoint: 'vs' },
+              fragment: { module: mod, entryPoint: 'fs', targets: [{ format: opts.format }] },
+              depthStencil: opts.depthFormat
+                ? { format: opts.depthFormat, depthWriteEnabled: true, depthCompare: 'less' }
+                : undefined,
+              primitive: { topology: 'triangle-list' },
+            });
+            return {
+              render(_input, frame) {
+                const enc = d.createCommandEncoder();
+                const rp = enc.beginRenderPass({
+                  colorAttachments: [{
+                    view: frame.colorView,
+                    loadOp: 'clear',
+                    storeOp: 'store',
+                    clearValue: { r: 0.04, g: 0.06, b: 0.1, a: 1.0 },
+                  }],
+                  ...(frame.depthView ? {
+                    depthStencilAttachment: {
+                      view: frame.depthView,
+                      depthLoadOp: 'clear',
+                      depthStoreOp: 'store',
+                      depthClearValue: 1.0,
+                    },
+                  } : {}),
+                });
+                rp.setPipeline(pipe);
+                rp.draw(12);
+                rp.end();
+                d.queue.submit([enc.finish()]);
+              },
+              whenIdle() { return d.queue.onSubmittedWorkDone(); },
+              dispose() {},
+            };
+          };
+        };
+
+        const canvas = document.createElement('canvas');
+        canvas.width = 32;
+        canvas.height = 32;
+        document.body.appendChild(canvas);
+
+        // Count createRenderPipelineAsync calls across prepare() to confirm dither preservation prevents redundant recompile!
+        let renderPipeCalls = 0;
+        const origCreateRp = device.createRenderPipelineAsync.bind(device);
+        device.createRenderPipelineAsync = (...args) => {
+          renderPipeCalls++;
+          return origCreateRp(...args);
+        };
+
+        const cinCanvas = await createGpuHdrCanvasRenderer(canvas, makeSceneFactory(device), {
+          device,
+          visualPreset: 'cinematic',
+          renderTarget: { format: 'rgba16float', depthFormat: 'depth32float', sampleCount: 1 },
+          target: { width: 32, height: 32 },
+        });
+        cinCanvas.render(null);
+        await cinCanvas.whenIdle();
+        const diag1 = cinCanvas.diagnostics.renderer;
+
+        // No-op prepare with same profile MUST NOT recompile output pipeline (dither must stay preserved!)
+        const pipesBeforePrepare = renderPipeCalls;
+        await cinCanvas.prepare({ outputColorSpace: 'srgb', sourceOutput: false });
+        const pipesAfterPrepare = renderPipeCalls;
+
+        // Resize to NPOT 33x33 and render again cleanly
+        cinCanvas.resize(33, 33);
+        cinCanvas.render(null);
+        await cinCanvas.whenIdle();
+        const diag2 = cinCanvas.diagnostics.renderer;
+
+        device.createRenderPipelineAsync = origCreateRp;
+        cinCanvas.dispose();
+        canvas.remove();
+
+        const valErr = await device.popErrorScope();
+        const oomErr = await device.popErrorScope();
+
+        return {
+          valErr: valErr ? valErr.message : null,
+          oomErr: oomErr ? oomErr.message : null,
+          visualPreset: diag1.visualPreset,
+          visualPasses1: diag1.visualPasses,
+          visualPasses2: diag2.visualPasses,
+          visualBloomMode: diag1.visualBloomMode,
+          defaultToneMapping: diag1.defaults.toneMapping,
+          pipesBeforePrepare,
+          pipesAfterPrepare,
+        };
+      }`,
+      {baseUrl: server.baseUrl},
+    );
+
+    assert.equal(gpuRes.ok, true, JSON.stringify(gpuRes));
+    const r = gpuRes.result;
+    assert.equal(r.valErr, null, `WebGPU validation error: ${r.valErr}`);
+    assert.equal(r.oomErr, null, `WebGPU OOM error: ${r.oomErr}`);
+    assert.equal(r.visualPreset, 'cinematic');
+    assert.equal(r.visualPasses1, 15, `expected 15 live visual GPU passes on canvas, got ${r.visualPasses1}`);
+    assert.equal(r.visualPasses2, 15, `expected 15 live visual GPU passes after 33x33 resize, got ${r.visualPasses2}`);
+    assert.equal(r.visualBloomMode, 'dual-kawase-karis');
+    assert.equal(r.defaultToneMapping, 'agx');
+    assert.equal(
+      r.pipesAfterPrepare,
+      r.pipesBeforePrepare,
+      `prepare() with unchanged profile must preserve dither and not recompile output pipeline (${r.pipesBeforePrepare} -> ${r.pipesAfterPrepare})`,
+    );
+  } finally {
+    await session.close();
+    await server.close();
+  }
+});

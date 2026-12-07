@@ -1611,11 +1611,15 @@ export async function buildApplication(entryPath, outDir, options = {}) {
     const ingestDir = path.dirname(fileURLToPath(import.meta.url));
     const visualModules = [
       "visual_preset.mjs",
+      "gpu_device_loss.mjs",
       "gpu_xegtao.mjs",
       "gpu_taa_rcas.mjs",
       "gpu_hiz_ssr.mjs",
       "gpu_atmosphere_froxel.mjs",
       "gpu_visual_pipeline.mjs",
+      "animation_bloom.mjs",
+      "animation_output.mjs",
+      "animation_postprocess.mjs",
     ];
     for (const fileName of visualModules) {
       const destRel = `f3d_visual/${fileName}`;

@@ -99,7 +99,7 @@ test('H2 Zero-Upload GPU Compute Marching Cubes emits watertight triangles & exa
           const ind = Array.from(new Uint32Array(readInd.getMappedRange()));
           const count = Math.min(ind[0], p.maxVertices);
           const fv = new Float32Array(readVerts.getMappedRange());
-          let sumX = 0, maxNormErr = 0, outOfBounds = 0, nanCount = 0;
+          let sumX = 0, maxNormErr = 0, outOfBounds = 0, nanCount = 0, backfacingTris = 0;
           for (let i = 0; i < count; i++) {
             const px = fv[i * 8], py = fv[i * 8 + 1], pz = fv[i * 8 + 2];
             const nx = fv[i * 8 + 4], ny = fv[i * 8 + 5], nz = fv[i * 8 + 6];
@@ -109,8 +109,20 @@ test('H2 Zero-Upload GPU Compute Marching Cubes emits watertight triangles & exa
             const err = Math.abs(Math.hypot(nx, ny, nz) - 1.0);
             if (err > maxNormErr) maxNormErr = err;
           }
+          for (let t = 0; t + 2 < count; t += 3) {
+            const a = t * 8, b = (t + 1) * 8, c = (t + 2) * 8;
+            const e1x = fv[b] - fv[a], e1y = fv[b + 1] - fv[a + 1], e1z = fv[b + 2] - fv[a + 2];
+            const e2x = fv[c] - fv[a], e2y = fv[c + 1] - fv[a + 1], e2z = fv[c + 2] - fv[a + 2];
+            const fx = e1y * e2z - e1z * e2y;
+            const fy = e1z * e2x - e1x * e2z;
+            const fz = e1x * e2y - e1y * e2x;
+            const nx = fv[a + 4] + fv[b + 4] + fv[c + 4];
+            const ny = fv[a + 5] + fv[b + 5] + fv[c + 5];
+            const nz = fv[a + 6] + fv[b + 6] + fv[c + 6];
+            if (fx * nx + fy * ny + fz * nz < -1e-6) backfacingTris++;
+          }
           readInd.unmap(); readVerts.unmap();
-          return { ind, meanX: count > 0 ? sumX / count : 0, maxNormErr, outOfBounds, nanCount };
+          return { ind, meanX: count > 0 ? sumX / count : 0, maxNormErr, outOfBounds, nanCount, backfacingTris };
         }
 
         const f0 = await runFrame(p.ballsFrame0);
@@ -137,11 +149,13 @@ test('H2 Zero-Upload GPU Compute Marching Cubes emits watertight triangles & exa
     assert.deepEqual(f0.ind.slice(1), [1, 0, 0]);
     assert.equal(f0.nanCount, 0);
     assert.equal(f0.outOfBounds, 0);
+    assert.equal(f0.backfacingTris, 0, 'all emitted Marching Tetrahedra triangles must have consistent outward CCW winding');
     assert.ok(f0.maxNormErr < 1e-4, `non-unit normals detected: ${f0.maxNormErr}`);
 
     // 2. Moving metaballs shifts generated isosurface centroid cleanly with zero CPU vertex upload!
     assert.ok(f1.ind[0] >= 300 && f1.ind[0] % 3 === 0);
     assert.equal(f1.nanCount, 0);
+    assert.equal(f1.backfacingTris, 0, 'frame 1 emitted triangles must preserve outward CCW winding');
     assert.ok(f1.meanX > f0.meanX + 0.25, `expected shifted metaballs meanX (${f1.meanX}) > frame 0 (${f0.meanX}) + 0.25`);
   } finally {
     await session.close();
