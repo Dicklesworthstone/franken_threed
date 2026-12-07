@@ -370,6 +370,61 @@ test('ArrayCamera bundled draws inherit the last ordinary viewport and retain qu
   assert.ok(f.renderer._dispatcher.entry(f.scene).bridge.diagnostics.bundles.builds > 0);
 });
 
+test('alternating cameras keep each other\'s native draws resident between passes', async t => {
+  const f = await gpuFixture(t), aim = x => {
+    const camera = new T.PerspectiveCamera(50, 1, .1, 100); camera.position.set(x, 0, 5); camera.lookAt(x, 0, 0); return camera;
+  };
+  const native = () => { const material = new T.MeshBasicNodeMaterial(); material.colorNode = T.TSL.color(0xffffff); return material; };
+  const left = new T.Mesh(new T.BoxGeometry(), native()), right = new T.Mesh(new T.PlaneGeometry(), native());
+  left.position.x = -20; right.position.x = 20; f.scene.add(left, right);
+  const toLeft = aim(-20), toRight = aim(20);
+  let vertexBuffers = 0;
+  const create = f.device.createBuffer.bind(f.device);
+  f.device.createBuffer = descriptor => { if (descriptor.usage & 32) vertexBuffers++; return create(descriptor); };
+  f.renderer.render(f.scene, toLeft); f.renderer.render(f.scene, toRight);
+  await f.renderer.waitForGPU();
+  const warm = vertexBuffers, drawn = gpuDraws(f.device).length;
+  for (let i = 0; i < 3; i++) { f.renderer.render(f.scene, toLeft); f.renderer.render(f.scene, toRight); }
+  await f.renderer.waitForGPU();
+  // Each camera draws its own mesh through its own source views: the box (36) or the plane (6).
+  assert.deepEqual(gpuDraws(f.device).slice(drawn).map(draw => draw.args[0]), [36, 6, 36, 6, 36, 6]);
+  assert.ok(warm > 0);
+  assert.equal(vertexBuffers, warm, 'no geometry residency is rebuilt when the other camera renders');
+  assert.equal(f.renderer._nodeCaptureBytes, 0);
+});
+
+test('a residency that needs the geometry budget displaces retained draws of other cameras', async t => {
+  const native = () => { const material = new T.MeshBasicNodeMaterial(); material.colorNode = T.TSL.color(0xffffff); return material; };
+  const aim = x => { const camera = new T.PerspectiveCamera(50, 1, .1, 100); camera.position.set(x, 0, 5); camera.lookAt(x, 0, 0); return camera; };
+  const plane = (segments, x) => { const mesh = new T.Mesh(new T.PlaneGeometry(1, 1, segments, segments), native()); mesh.position.x = x; return mesh; };
+  const bytesOf = async segments => {
+    const f = await gpuFixture(t); f.scene.add(plane(segments, 0));
+    f.renderer.render(f.scene, aim(0)); await f.renderer.waitForGPU();
+    return f.renderer._dispatcher.entry(f.scene).bridge.diagnostics.geometryBytes;
+  };
+  const small = await bytesOf(8), large = await bytesOf(32);
+  assert.ok(small > 0 && large > 2 * small);
+  // Each mesh holds two residencies here (its scene and its camera passes). The budget lets the large one be
+  // retained (all four within the 3/4 retained share) and has room for every residency the scene needs at once,
+  // but not for its replacement beside the retired one.
+  const budget = Math.ceil((2 * small + 2 * large) / .75) + small;
+  assert.ok(budget < 2 * small + 3 * large);
+  const f = await gpuFixture(t, {classOptions: {scene: {maxGeometryBytes: budget}}});
+  const a = plane(8, -40), x = plane(32, 40), y = plane(32, 40);
+  f.scene.add(a, x);
+  const pass = async camera => {
+    const before = gpuDraws(f.device).length; f.renderer.render(f.scene, camera); await f.renderer.waitForGPU();
+    return gpuDraws(f.device).slice(before).map(draw => draw.args[0]);
+  };
+  assert.deepEqual(await pass(aim(40)), [6144]);
+  assert.deepEqual(await pass(aim(-40)), [384]);
+  // X leaves while retired; its replacement Y needs the bytes X still holds.
+  f.scene.remove(x); f.scene.add(y);
+  assert.deepEqual(await pass(aim(40)), [6144]);
+  assert.deepEqual(await pass(aim(-40)), [384]);
+  assert.ok(f.renderer._dispatcher.entry(f.scene).bridge.diagnostics.geometryBytes <= budget);
+});
+
 test('native renderer executes ordinary draws before retained bundle commands without replaying updates', async t => {
   const f = await gpuFixture(t), seen = [];
   const add = (name, geometry, parent) => {

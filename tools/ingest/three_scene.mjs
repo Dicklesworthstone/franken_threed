@@ -35,6 +35,7 @@ import {hasThreeDeformation, inspectThreeDeformation, createGpuThreeDeformation,
 import {createThreeSceneRaster} from './three_scene_raster.mjs';
 import {threeSpriteCount,threeSpriteWorldMatrix} from './three_sprites.mjs';
 import {hasThreeNodeProgram} from './three_node_program.mjs';
+import {isRetiredBundleGeometry,bundleGeometryBase} from './three_node_bundle_geometry.mjs';
 import {applyThreePassMaterial, applyThreePassClear,
   recordThreePassMaterial, recordThreePassClear} from './three_pass_state.mjs';
 export class ThreeSceneError extends Error {
@@ -256,6 +257,8 @@ export async function createGpuThreeScene(device,scene,{
   const resourceFailed=()=>!!renderer?.failed||!!textureOwner?.failed||!!shadowOwner?.failed||!!pendingShadow?.failed||!!environmentOwner?.failed||!!pendingEnvironment?.failed||!!backgroundOwner?.failed||!!pendingBackground?.failed||
     residencyFailed()||anyFailed(deformations.values())||anyFailed(pendingDeformations);
   let programTargetSize=null;
+  // Native node draws the last preparation left out, kept for later passes: entry -> preparations since drawn.
+  let retired=new Map();
   let entries=[],lookup=new Map(),renderer,disposed=false,terminal=null,busy=false,preparing=false,prepareVersion=0,sourceDraws=0,logicalDraws=0,drawCalls=0;
   // End the owner's wait without claiming to cancel already-issued GPU work.
   // Renderer registration still retires its private resources if it resolves late.
@@ -288,7 +291,7 @@ export async function createGpuThreeScene(device,scene,{
     backgroundOwner?.dispose();pendingBackground?.dispose();backgroundOwner=null;pendingBackground=null;
     environmentOwner?.dispose();pendingEnvironment?.dispose();environmentOwner=null;pendingEnvironment=null;
     pmremOwner?.dispose();pmremOwner=null;programShadowOwner?.dispose();programShadowOwner=null;transmissionOwner?.dispose();transmissionOwner=null;shadowOwner?.dispose();pendingShadow?.dispose();shadowOwner=null;pendingShadow=null;casters.clear();
-    for(const entry of entries)entry.mesh.dispose();entries=[];lookup.clear();
+    for(const entry of [...entries,...retired.keys()])entry.mesh.dispose();entries=[];retired.clear();lookup.clear();
     for(const gpu of [...deformations.values(),...pendingDeformations])gpu.dispose();deformations.clear();pendingDeformations.clear();
     for(const [m,state] of materials)m.removeEventListener('dispose',state.listener);materials.clear();
     for(const gpu of geometries.values())gpu.dispose();geometries.clear();
@@ -311,7 +314,7 @@ export async function createGpuThreeScene(device,scene,{
     if(!materials.has(m)){
       if(materials.size>=2*maxBindings)fail('LIMIT','Source material identity capacity exceeded');
       const state={epoch:0,listener:null};
-      state.listener=()=>{state.epoch++;for(const entry of entries)if(entry.material===m)entry.mesh.dispose();};
+      state.listener=()=>{state.epoch++;for(const entry of [...entries,...retired.keys()])if(entry.material===m)entry.mesh.dispose();};
       materials.set(m,state);m.addEventListener('dispose',state.listener);
     }
     return materials.get(m).epoch;
@@ -1265,10 +1268,61 @@ export async function createGpuThreeScene(device,scene,{
     }finally{textureScan=null;}
   }
   function sameDesired(a,b){return a.length===b.length&&a.every((item,i)=>item.key===b[i].key&&item.geometry===b[i].geometry&&item.programSource===b[i].programSource&&item.deformationSource===b[i].deformationSource&&item.instanceSignature===b[i].instanceSignature&&item.material===b[i].material&&same(item.desc.structural,b[i].desc.structural));}
-  function publish(next){
-    for(const entry of entries)if(!next.includes(entry))entry.mesh.dispose();
+  // Cameras of one frame (a main view, robot eyes, a shadow pass) each capture
+  // their own draws: the objects they see, through source views of their own.
+  // Native node draws one pass leaves out stay resident for RETAIN_PREPARES
+  // preparations, so the next camera reuses their geometry residency, record
+  // and pipeline instead of rebuilding them. Retired draws are only found
+  // through lookup when a later frame captures them again.
+  // Together with the published draws they stay within maxBindings (the
+  // renderer holds 2*maxBindings meshes across a preparation) and within
+  // RETAIN_BYTE_SHARE of the geometry budget, oldest dropped first.
+  const RETAIN_PREPARES=8,RETAIN_BYTE_SHARE=0.75;
+  function retainUndrawn(next){
+    const drawn=new Set(next),kept=[];
+    for(const [entry,age] of retired)if(!drawn.has(entry))kept.push([entry,age+1]);
+    for(const entry of entries)if(!drawn.has(entry)&&!retired.has(entry))kept.push([entry,1]);
+    // A storage view drawn now replaces its base view's draws for good.
+    const replaced=new Set();
+    for(const entry of next){const base=bundleGeometryBase(entry.programSource);if(base)replaced.add(base);}
+    // Pass variants and direct bindings keep their own lifetimes.
+    const retainable=kept.filter(([entry,age])=>entry.nodeProgram===true&&entry.programGeometry&&entry.passVariant!==true&&entry.direct!==true&&
+      // A source its bundle owner retired (replaced attributes) is never drawn again.
+      !entry.mesh.disposed&&age<=RETAIN_PREPARES&&!isRetiredBundleGeometry(entry.programSource)&&!replaced.has(entry.programSource))
+      .sort((a,b)=>a[1]-b[1]);
+    const gpus=new Set(next.map(e=>e.programGeometry).filter(Boolean));
+    let bytes=sumBytes(0,geometries.values());for(const gpu of gpus)bytes+=gpu.bufferBytes;
+    const out=new Map();
+    for(const [entry,age] of retainable){
+      if(next.length+out.size>=maxBindings)break;
+      const gpu=entry.programGeometry,more=gpus.has(gpu)?0:gpu.bufferBytes;
+      if(bytes+more>RETAIN_BYTE_SHARE*maxGeometryBytes)continue;
+      out.set(entry,age);if(more){gpus.add(gpu);bytes+=more;}
+    }
+    return out;
+  }
+  // A residency that would exceed the geometry budget first displaces the
+  // retired draws: wait until submitted work no longer reads them, then free
+  // the residencies only they hold.
+  async function evictRetired(next){
+    if(!retired.size)return false;
+    await Promise.race([bridge.whenIdle(),stopped]);live();
+    const keep=new Set([...entries,...next].map(e=>e.programGeometry).filter(Boolean));
+    for(const entry of retired.keys())entry.mesh.dispose();
+    retired=new Map();
+    for(const [source,byKey] of programGeometries){
+      for(const [key,gpu] of byKey)if(!keep.has(gpu)){gpu.dispose();byKey.delete(key);}
+      if(!byKey.size)programGeometries.delete(source);
+    }
+    return true;
+  }
+  function publish(next,nextRetired=new Map()){
+    const drawn=new Set(next);
+    for(const entry of entries)if(!drawn.has(entry)&&!nextRetired.has(entry))entry.mesh.dispose();
+    for(const entry of retired.keys())if(!drawn.has(entry)&&!nextRetired.has(entry))entry.mesh.dispose();
+    retired=nextRetired;
     entries=next;lookup=new Map();const used=new Set(next.filter(e=>!e.deformation).map(e=>e.geometry)),usedInstances=new Set(next.map(e=>e.instanceSource)),usedMaterials=new Set();
-    for(const entry of next){
+    for(const entry of [...next,...retired.keys()]){
       let byMaterial=lookup.get(entry.key);if(!byMaterial)lookup.set(entry.key,byMaterial=new Map());
       let records=byMaterial.get(entry.material);if(!records)byMaterial.set(entry.material,records=[]);records.push(entry);usedMaterials.add(entry.material);
     }
@@ -1276,7 +1330,7 @@ export async function createGpuThreeScene(device,scene,{
     for(const [source,gpu] of deformations)if(!usedDeformations.has(gpu)){gpu.dispose();deformations.delete(source);}
     for(const gpu of usedDeformations){deformations.set(gpu.source,gpu);pendingDeformations.delete(gpu);}
     for(const [g,gpu] of geometries)if(!used.has(g)){gpu.dispose();geometries.delete(g);}
-    const usedProgramGpus=new Set(next.map(e=>e.programGeometry).filter(Boolean));
+    const usedProgramGpus=new Set([...next,...retired.keys()].map(e=>e.programGeometry).filter(Boolean));
     for(const [source,byKey] of programGeometries){
       for(const [key,gpu] of byKey)if(!usedProgramGpus.has(gpu)){gpu.dispose();byKey.delete(key);}
       if(!byKey.size)programGeometries.delete(source);
@@ -1346,10 +1400,15 @@ export async function createGpuThreeScene(device,scene,{
           if(!byKey)programGeometries.set(item.programSource,byKey=new Map());
           gpu=byKey.get(compiled.attributesKey);
           if(!gpu){
-            gpu=(native?createGpuProgramGeometry:programSupport.createGeometry)(device,item.programSource,native?compiled.attributes:compiled.program.reflection.attributes,{...geometryOptions,maxBytes:maxGeometryBytes,
+            const create=()=>(native?createGpuProgramGeometry:programSupport.createGeometry)(device,item.programSource,native?compiled.attributes:compiled.program.reflection.attributes,{...geometryOptions,maxBytes:maxGeometryBytes,
               instanceHistory,sceneOwnedBuffers:true,account:geometryAccount,
               ...(native?{attributeTypes:'webgpu'}:{}),
               maxInitialBytes:Math.max(0,maxGeometryBytes-geometryBytes())});
+            try{gpu=create();}
+            catch(error){
+              if(!String(error?.code).endsWith('_LIMIT')||!await evictRetired(next))throw error;
+              gpu=create();if(!programGeometries.has(item.programSource))programGeometries.set(item.programSource,byKey);
+            }
             byKey.set(compiled.attributesKey,held(geometryAccount,gpu));
           }else gpu.update({maxAdditionalBytes:Math.max(0,maxGeometryBytes-geometryBytes())});
           signature=programSignature((native?programGeometrySnapshot:programSupport.geometrySnapshot)(gpu,device),native,item.desc.options.topology);
@@ -1499,7 +1558,8 @@ export async function createGpuThreeScene(device,scene,{
       // then recheck source structure after this additional asynchronous boundary.
       const usedGeometry=new Set(next.filter(e=>!e.deformation).map(e=>e.geometry)),usedInstances=new Set(next.map(e=>e.instanceSource));
       const usedDeformations=new Set(next.map(e=>e.deformation).filter(Boolean));
-      const usedProgramGpus=new Set(next.map(e=>e.programGeometry).filter(Boolean));
+      const nextRetired=retainUndrawn(next);
+      const usedProgramGpus=new Set([...next,...nextRetired.keys()].map(e=>e.programGeometry).filter(Boolean));
       if([...geometries.keys()].some(g=>!usedGeometry.has(g))||[...instances.keys()].some(s=>!usedInstances.has(s))||
           [...deformations.values()].some(g=>!usedDeformations.has(g))||
           [...programGeometries.values()].some(byKey=>[...byKey.values()].some(gpu=>!usedProgramGpus.has(gpu)))||
@@ -1562,7 +1622,7 @@ export async function createGpuThreeScene(device,scene,{
       environmentOwner=nextEnvironment;pendingEnvironment=null;
       if(backgroundOwner!==nextBackground)backgroundOwner?.dispose();
       backgroundOwner=nextBackground;pendingBackground=null;
-      publish(next);retainedTextures=owned;textureOwner?.retain(owned);preparedShadowOnly=false;prepareVersion++;return bridge;
+      publish(next,nextRetired);retainedTextures=owned;textureOwner?.retain(owned);preparedShadowOnly=false;prepareVersion++;return bridge;
     }catch(error){
       if(nextBackground!==backgroundOwner)nextBackground?.dispose();pendingBackground=null;
       if(nextEnvironment!==environmentOwner)nextEnvironment?.dispose();pendingEnvironment=null;

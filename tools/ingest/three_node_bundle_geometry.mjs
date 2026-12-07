@@ -5,6 +5,15 @@
 import {snapshotComputeAttributeView} from './gpu_compute_attributes.mjs';
 import {declareImmutableGeometrySource} from './gpu_buffer_geometry.mjs';
 
+// Each captured view's geometry, so a consumer can tell a retired view (no
+// cache variant or lease holds it) from one a later draw can still select,
+// and which view a storage view's GPU metadata replaces for its draws.
+const viewsOf = new WeakMap();
+/** True when the bundle view that produced this geometry has retired. */
+export const isRetiredBundleGeometry = geometry => viewsOf.get(geometry)?.refs === 0;
+/** For a storage view's geometry, the geometry of the view it refreshes; otherwise null. */
+export const bundleGeometryBase = geometry => viewsOf.get(geometry)?.base?.geometry ?? null;
+
 export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 1024, fail} = {}) {
   const reject = (code, message) => {
     if (fail) return fail(code, message);
@@ -85,8 +94,9 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
           const attribute = source.name === null ? index : attributes[source.name];
           return {...source, attribute, generation: attribute};
         });
-        const next = {refs: 1, state: view.state, key: view.key, selected, generations: view.generations, bytes: view.bytes,
+        const next = {refs: 1, state: view.state, key: view.key, selected, generations: view.generations, bytes: view.bytes, base: view,
           geometry: Object.freeze({...view.geometry, attributes: Object.freeze(attributes), index})};
+        viewsOf.set(next.geometry, next);
         if (previous) dropView(previous);
         view.storageView = next;
         return lease(next);
@@ -312,8 +322,10 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
     // Private owners over copy-on-write generations: nothing in this view
     // changes after capture. GPU storage views keep their live checks.
     if (!selected.some(source => source.gpu)) declareImmutableGeometrySource(geometry);
-    return {refs: 1, state, key, selected, generations,
+    const view = {refs: 1, state, key, selected, generations,
       bytes: [...generations].reduce((sum, generation) => sum + generation.array.byteLength, 0), geometry};
+    viewsOf.set(geometry, view);
+    return view;
   }
   return Object.freeze({capture, hasHistory: owner => !!owners.get(owner)?.generation,
     dispose() {
