@@ -976,6 +976,8 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       if (!uniforms && nativeLifecycle) binding.geometry = inspectGeometry(binding.object);
       withBinding(binding, () => {
         binding.nodeProgram = programs.compile(binding.material, binding.object, context);
+        // A retained draw reuses its accepted source RenderObject (r186 RenderObjects.get).
+        binding.retained = programs.retainedHit === true;
         if ((binding.material.envMap || binding.material.envNode) && ['MeshBasic', 'MeshLambert', 'MeshPhong'].some(name =>
           binding.material[`is${name}Material`] === true || binding.material[`is${name}NodeMaterial`] === true)) {
           let retained = environmentMaterialHistory.get(renderer);
@@ -988,7 +990,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
           topology: binding.nodeProgram.topology ?? (binding.nodeProgram.wireframe ? 'lines' : 'triangles')});
         if (shadowPass) binding.shadowState = Object.freeze(captureThreeShadowMaterialState(binding.material));
         Object.freeze(binding);
-        if (programs.textures(binding.nodeProgram).length) {
+        if (binding.retained ? programs.sampledBindings(binding.nodeProgram) : programs.textures(binding.nodeProgram).length) {
           if (typeof getTextures !== 'function') fail('SOURCE', 'Native sampled graphs require the renderer texture owner');
           textureOwner ??= textureInputs();
         }
@@ -1034,7 +1036,10 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       }
     if (deferredCompilation) return;
     for (const binding of selectedBindings)
-      if (!nativeLifecycle || !deferred.has(binding)) withBinding(binding, () => programs.inspect(binding.material, binding.object, context));
+      if (!nativeLifecycle || !deferred.has(binding)) withBinding(binding, () => {
+        // Admission runs where the source would build or re-key its RenderObject.
+        if (programs.retained?.(binding.material, binding.object, context) !== true) programs.inspect(binding.material, binding.object, context);
+      });
     const readyBindings = selectedBindings.filter(binding => !deferred.has(binding));
     compileBindings(readyBindings);
     if (!uniforms) return;
