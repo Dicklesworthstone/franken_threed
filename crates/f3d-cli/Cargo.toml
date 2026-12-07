@@ -1,0 +1,24 @@
+[package]
+name = "f3d-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Native CLI orchestrator (inspect, verify-shader, conformance) for FrankenThreeD"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "f3d"
+path = "src/main.rs"
+
+[dependencies]
+f3d-compiler = { workspace = true, features = ["std", "serde"] }
+f3d-conformance = { workspace = true, features = ["std", "serde"] }
+f3d-core = { workspace = true, features = ["std", "serde"] }
+f3d-shader = { workspace = true, features = ["std", "serde"] }
+serde = { workspace = true, features = ["alloc", "derive"] }
+serde_json = { workspace = true, features = ["alloc"] }

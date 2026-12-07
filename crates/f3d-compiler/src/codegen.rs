@@ -208,23 +208,31 @@ mod tests {
 
     #[test]
     fn compiler_deduplicates_material_pipelines_and_links_scene_and_graph() {
-        let mut scene = SceneState::with_capacity(8);
-        let root = scene
-            .add_node(None, [0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0], 1.0)
-            .unwrap();
-        let _child = scene
-            .add_node(Some(root), [2.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0], 0.5)
-            .unwrap();
+        use f3d_core::ownership::DataVersion;
+        use f3d_graph::ResourceId;
 
-        let graph_plan = build_red_a_blue_b_render_plan().expect("valid Red-A/Blue-B plan");
-        let base_flags = MaterialFeatureFlags::from_bits(
-            MaterialFeatureFlags::BASE_COLOR_MAP | MaterialFeatureFlags::NORMAL_MAP,
-        );
-        let instanced_flags = MaterialFeatureFlags::from_bits(
-            MaterialFeatureFlags::BASE_COLOR_MAP
-                | MaterialFeatureFlags::INSTANCING
-                | MaterialFeatureFlags::SHADOW_PCSS,
-        );
+        let mut scene = SceneState::with_capacity(8);
+        let root = scene.insert_node(None).unwrap();
+        let _child = scene.insert_node(Some(root)).unwrap();
+
+        let graph_plan = build_red_a_blue_b_render_plan(
+            ResourceId::new(1),
+            ResourceId::new(2),
+            ResourceId::new(3),
+            DataVersion::from_words(0, 1),
+            DataVersion::from_words(0, 2),
+            0,
+            256,
+            1,
+        )
+        .expect("valid Red-A/Blue-B plan");
+        let base_flags = MaterialFeatureFlags::LIT
+            .union(MaterialFeatureFlags::PBR_STANDARD)
+            .union(MaterialFeatureFlags::NORMAL_MAP);
+        let instanced_flags = MaterialFeatureFlags::LIT
+            .union(MaterialFeatureFlags::PBR_STANDARD)
+            .union(MaterialFeatureFlags::INSTANCING)
+            .union(MaterialFeatureFlags::SHADOW_PCSS);
         let mats = vec![
             MaterialSpec { label: String::from("wall_a"), flags: base_flags },
             MaterialSpec { label: String::from("wall_b"), flags: base_flags },
@@ -246,7 +254,7 @@ mod tests {
             &mats,
             &scene,
             &graph_plan,
-            &DeviceLimits::default(),
+            &DeviceLimits::default_webgpu_limits(),
         )
         .expect("specialized app compiles cleanly");
 

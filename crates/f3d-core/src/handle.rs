@@ -249,6 +249,7 @@ impl DeviceGeneration {
 /// A handle to a GPU-resident resource, paired with its owning device generation.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(bound = ""))]
 pub struct GpuHandle<D: Domain> {
     /// Base arena handle.
     pub handle: Handle<D>,

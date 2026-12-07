@@ -1,6 +1,10 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/f3d-assets",
+    "crates/f3d-cli",
+    "crates/f3d-compiler",
+    "crates/f3d-conformance",
     "crates/f3d-core",
     "crates/f3d-gpu",
     "crates/f3d-graph",
@@ -53,6 +57,9 @@ serde = { version = "=1.0.229", default-features = false, features = ["alloc", "
 serde_json = { version = "=1.0.151", default-features = false, features = ["alloc"] }
 
 # Internal workspace crates
+f3d-assets = { path = "crates/f3d-assets", default-features = false }
+f3d-compiler = { path = "crates/f3d-compiler", default-features = false }
+f3d-conformance = { path = "crates/f3d-conformance", default-features = false }
 f3d-core = { path = "crates/f3d-core", default-features = false }
 f3d-gpu = { path = "crates/f3d-gpu", default-features = false }
 f3d-graph = { path = "crates/f3d-graph", default-features = false }

@@ -175,12 +175,15 @@ test('RustCoreWebGpuBridge enforces 3-frame staging ring & passes Red-A/Blue-B c
         });
 
         // 1. Add 3 scene nodes and flush all 3 in ONE bulk staging write
-        const n0 = bridge.addNode(-1, 1, 2, 3, 0, 0, 0, 1, 1, 1, 1, 1);
-        const n1 = bridge.addNode(n0, 4, 5, 6, 0, 0, 0, 1, 1, 1, 1, 1);
-        const n2 = bridge.addNode(-1, -1, 0, 2, 0, 0, 0, 1, 1, 1, 1, 1);
+        const n0 = bridge.addNode(-1, [1, 2, 3], [0, 0, 0, 1], [1, 1, 1], 1);
+        const n1 = bridge.addNode(n0, [4, 5, 6], [0, 0, 0, 1], [1, 1, 1], 1);
+        const n2 = bridge.addNode(-1, [-1, 0, 2], [0, 0, 0, 1], [1, 1, 1], 1);
 
         const frame = bridge.beginFrame();
         const xformUpload = bridge.flushDirtyTransformsToStaging();
+
+        // 1b. Non-4-byte-aligned uniform upload (10 bytes) must be padded cleanly for WebGPU writeBuffer!
+        const oddSlice = bridge.stageUniformBytes(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]), 0);
 
         // 2. Red-A / Blue-B Counterexample in ONE GPU submit:
         //    Stage RED uniform -> stage BLUE uniform (disjoint 256B offset!) -> encode BOTH passes -> ONE submit!
@@ -235,6 +238,8 @@ test('RustCoreWebGpuBridge enforces 3-frame staging ring & passes Red-A/Blue-B c
         return {
           xformDirty: xformUpload.dirtyCount,
           xformBytes: xformUpload.byteLength,
+          oddByteLength: oddSlice.byteLength,
+          oddAlignedLength: oddSlice.alignedLength,
           redOffset: redSlice.offset,
           blueOffset: blueSlice.offset,
           pxA,
@@ -248,6 +253,8 @@ test('RustCoreWebGpuBridge enforces 3-frame staging ring & passes Red-A/Blue-B c
     assert.equal(gpuRes.ok, true, JSON.stringify(gpuRes));
     const r = gpuRes.result;
     assert.equal(r.xformDirty, 3);
+    assert.equal(r.oddByteLength, 10);
+    assert.equal(r.oddAlignedLength, 12);
     assert.equal(r.xformBytes, 144);
     assert.ok(r.blueOffset >= r.redOffset + 256, `Red-A (${r.redOffset}) and Blue-B (${r.blueOffset}) must be strictly disjoint!`);
     assert.deepEqual(r.pxA, [255, 0, 0, 255], `Target A must stay RED, got ${r.pxA}`);
