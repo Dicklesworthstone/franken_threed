@@ -1,0 +1,749 @@
+//! Packed SoA scene transform graph with dirty-root bitsets and sparse GPU deltas.
+
+use alloc::vec;
+use alloc::vec::Vec;
+use core::fmt;
+
+use f3d_core::handle::{Arena, Handle, ObjectDomain};
+use f3d_core::layout::{AFFINE_ROWS_BYTES, AffineRows, LayoutError};
+use f3d_core::ownership::DataVersion;
+use f3d_math::{Frustum, Matrix4, Quaternion, Sphere, Vector3};
+
+const VEC3_ZERO: Vector3 = Vector3::new(0.0, 0.0, 0.0);
+const VEC3_ONE: Vector3 = Vector3::new(1.0, 1.0, 1.0);
+
+/// Errors produced by [`SceneState`] operations.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SceneError {
+    /// The supplied object handle is invalid or stale.
+    InvalidHandle,
+    /// Assigning a parent would create a cycle (including self-parenting).
+    CycleDetected {
+        /// Dense slot of the node involved in the cycle.
+        slot: u32,
+    },
+    /// A transform could not be packed as an affine 3x4 GPU record.
+    NonAffineTransform {
+        /// Dense slot whose world matrix is non-affine.
+        slot: u32,
+        /// Underlying layout error.
+        layout: LayoutError,
+    },
+    /// Scene node capacity exceeded `u32::MAX`.
+    CapacityExceeded,
+}
+
+impl fmt::Display for SceneError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidHandle => write!(f, "invalid or stale scene object handle"),
+            Self::CycleDetected { slot } => write!(f, "hierarchy cycle detected at slot {slot}"),
+            Self::NonAffineTransform { slot, layout } => {
+                write!(f, "non-affine world transform at slot {slot}: {layout}")
+            }
+            Self::CapacityExceeded => write!(f, "scene object capacity exceeded"),
+        }
+    }
+}
+
+/// Statistics returned by [`SceneState::propagate_transforms`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct PropagationStats {
+    /// Number of nodes whose local TRS was recomposed into `local_matrices`.
+    pub local_recomposed: usize,
+    /// Number of nodes whose world matrix was recomputed.
+    pub world_updated: usize,
+    /// Number of nodes whose world bounding sphere was refitted.
+    pub bounds_updated: usize,
+    /// Total live nodes tracked in the scene.
+    pub live_nodes: usize,
+}
+
+/// A single sparse dirty transform delta ready for GPU upload.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct AffineDeltaRecord {
+    /// Stable dense slot index in the scene storage buffer.
+    pub slot: u32,
+    /// Monotonic CPU content version for this slot.
+    pub version: DataVersion,
+    /// Packed 48-byte GPU affine transform record.
+    pub affine: AffineRows,
+}
+
+/// Packed Structure-of-Arrays (SoA) scene graph with bitset dirty tracking.
+///
+/// Separates CPU transform mutations (`local_dirty`, `world_dirty`, per-slot
+/// [`DataVersion`]) from GPU upload visibility (`gpu_dirty`, `gpu_visible_versions`).
+pub struct SceneState {
+    handles: Arena<ObjectDomain, u32>,
+    alive: Vec<bool>,
+    free_slots: Vec<u32>,
+
+    // Authored TRS in f64 (Three.js r186 semantics)
+    positions: Vec<Vector3>,
+    rotations: Vec<Quaternion>,
+    scales: Vec<Vector3>,
+
+    // Cached matrices & bounds
+    local_matrices: Vec<Matrix4>,
+    world_matrices: Vec<Matrix4>,
+    local_bounds: Vec<Sphere>,
+    world_bounds: Vec<Sphere>,
+
+    // Hierarchy & visibility
+    parents: Vec<Option<u32>>,
+    visible: Vec<bool>,
+    world_visible: Vec<bool>,
+
+    // Dirty tracking bitsets (64 slots per u64 word)
+    local_dirty: Vec<u64>,
+    world_dirty: Vec<u64>,
+    gpu_dirty: Vec<u64>,
+
+    // Separate CPU vs GPU-visible versions (Core Invariant #3)
+    cpu_versions: Vec<DataVersion>,
+    gpu_visible_versions: Vec<DataVersion>,
+
+    // Cached topological traversal order (parents strictly before children)
+    topo_order: Vec<u32>,
+    topo_dirty: bool,
+    live_count: usize,
+}
+
+impl Default for SceneState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SceneState {
+    /// Creates an empty [`SceneState`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            handles: Arena::new(),
+            alive: Vec::new(),
+            free_slots: Vec::new(),
+            positions: Vec::new(),
+            rotations: Vec::new(),
+            scales: Vec::new(),
+            local_matrices: Vec::new(),
+            world_matrices: Vec::new(),
+            local_bounds: Vec::new(),
+            world_bounds: Vec::new(),
+            parents: Vec::new(),
+            visible: Vec::new(),
+            world_visible: Vec::new(),
+            local_dirty: Vec::new(),
+            world_dirty: Vec::new(),
+            gpu_dirty: Vec::new(),
+            cpu_versions: Vec::new(),
+            gpu_visible_versions: Vec::new(),
+            topo_order: Vec::new(),
+            topo_dirty: true,
+            live_count: 0,
+        }
+    }
+
+    /// Creates an empty [`SceneState`] with pre-allocated slot capacity.
+    #[must_use]
+    pub fn with_capacity(capacity: usize) -> Self {
+        let words = capacity.div_ceil(64);
+        Self {
+            handles: Arena::new(),
+            alive: Vec::with_capacity(capacity),
+            free_slots: Vec::new(),
+            positions: Vec::with_capacity(capacity),
+            rotations: Vec::with_capacity(capacity),
+            scales: Vec::with_capacity(capacity),
+            local_matrices: Vec::with_capacity(capacity),
+            world_matrices: Vec::with_capacity(capacity),
+            local_bounds: Vec::with_capacity(capacity),
+            world_bounds: Vec::with_capacity(capacity),
+            parents: Vec::with_capacity(capacity),
+            visible: Vec::with_capacity(capacity),
+            world_visible: Vec::with_capacity(capacity),
+            local_dirty: Vec::with_capacity(words),
+            world_dirty: Vec::with_capacity(words),
+            gpu_dirty: Vec::with_capacity(words),
+            cpu_versions: Vec::with_capacity(capacity),
+            gpu_visible_versions: Vec::with_capacity(capacity),
+            topo_order: Vec::with_capacity(capacity),
+            topo_dirty: true,
+            live_count: 0,
+        }
+    }
+
+    /// Number of currently live nodes in the scene.
+    #[must_use]
+    pub const fn live_count(&self) -> usize {
+        self.live_count
+    }
+
+    /// Total dense slot table length (including retired slots).
+    #[must_use]
+    pub fn slot_count(&self) -> usize {
+        self.alive.len()
+    }
+
+    /// Resolves a generational object handle into its dense slot index.
+    pub fn slot_of(&self, handle: Handle<ObjectDomain>) -> Result<u32, SceneError> {
+        self.handles.get(handle).copied().map_err(|_| SceneError::InvalidHandle)
+    }
+
+    /// Inserts a new root node with identity transform and unit bounding sphere.
+    pub fn insert_node(&mut self, parent: Option<Handle<ObjectDomain>>) -> Result<Handle<ObjectDomain>, SceneError> {
+        let parent_slot = match parent {
+            Some(h) => Some(self.slot_of(h)?),
+            None => None,
+        };
+
+        let slot = if let Some(reused) = self.free_slots.pop() {
+            let idx = reused as usize;
+            self.alive[idx] = true;
+            self.positions[idx] = VEC3_ZERO;
+            self.rotations[idx] = Quaternion::identity();
+            self.scales[idx] = VEC3_ONE;
+            self.local_matrices[idx] = Matrix4::identity();
+            self.world_matrices[idx] = Matrix4::identity();
+            self.local_bounds[idx] = Sphere::new(VEC3_ZERO, 0.0);
+            self.world_bounds[idx] = Sphere::new(VEC3_ZERO, 0.0);
+            self.parents[idx] = parent_slot;
+            self.visible[idx] = true;
+            self.world_visible[idx] = true;
+            self.cpu_versions[idx] = DataVersion::INITIAL;
+            self.gpu_visible_versions[idx] = DataVersion::INITIAL;
+            reused
+        } else {
+            let idx = self.alive.len();
+            if idx >= u32::MAX as usize {
+                return Err(SceneError::CapacityExceeded);
+            }
+            self.alive.push(true);
+            self.positions.push(VEC3_ZERO);
+            self.rotations.push(Quaternion::identity());
+            self.scales.push(VEC3_ONE);
+            self.local_matrices.push(Matrix4::identity());
+            self.world_matrices.push(Matrix4::identity());
+            self.local_bounds.push(Sphere::new(VEC3_ZERO, 0.0));
+            self.world_bounds.push(Sphere::new(VEC3_ZERO, 0.0));
+            self.parents.push(parent_slot);
+            self.visible.push(true);
+            self.world_visible.push(true);
+            self.cpu_versions.push(DataVersion::INITIAL);
+            self.gpu_visible_versions.push(DataVersion::INITIAL);
+            let required_words = (idx + 1).div_ceil(64);
+            if self.local_dirty.len() < required_words {
+                self.local_dirty.resize(required_words, 0);
+                self.world_dirty.resize(required_words, 0);
+                self.gpu_dirty.resize(required_words, 0);
+            }
+            idx as u32
+        };
+
+        let handle = self.handles.insert(slot).map_err(|_| SceneError::CapacityExceeded)?;
+        set_bit(&mut self.local_dirty, slot as usize);
+        set_bit(&mut self.world_dirty, slot as usize);
+        set_bit(&mut self.gpu_dirty, slot as usize);
+        self.topo_dirty = true;
+        self.live_count += 1;
+        Ok(handle)
+    }
+
+    /// Removes a node; any direct children are detached to root and marked dirty.
+    pub fn remove_node(&mut self, handle: Handle<ObjectDomain>) -> Result<(), SceneError> {
+        let slot = self.handles.remove(handle).map_err(|_| SceneError::InvalidHandle)?;
+        let idx = slot as usize;
+        self.alive[idx] = false;
+        self.parents[idx] = None;
+        clear_bit(&mut self.local_dirty, idx);
+        clear_bit(&mut self.world_dirty, idx);
+        clear_bit(&mut self.gpu_dirty, idx);
+        self.free_slots.push(slot);
+        self.live_count -= 1;
+
+        for child_idx in 0..self.parents.len() {
+            if self.alive[child_idx] && self.parents[child_idx] == Some(slot) {
+                self.parents[child_idx] = None;
+                set_bit(&mut self.world_dirty, child_idx);
+            }
+        }
+        self.topo_dirty = true;
+        Ok(())
+    }
+
+    /// Reparents `child` under `new_parent`, rejecting cycles immediately.
+    pub fn set_parent(
+        &mut self,
+        child: Handle<ObjectDomain>,
+        new_parent: Option<Handle<ObjectDomain>>,
+    ) -> Result<(), SceneError> {
+        let child_slot = self.slot_of(child)?;
+        let parent_slot = match new_parent {
+            Some(h) => Some(self.slot_of(h)?),
+            None => None,
+        };
+
+        if let Some(mut cursor) = parent_slot {
+            loop {
+                if cursor == child_slot {
+                    return Err(SceneError::CycleDetected { slot: child_slot });
+                }
+                match self.parents[cursor as usize] {
+                    Some(next) => cursor = next,
+                    None => break,
+                }
+            }
+        }
+
+        if self.parents[child_slot as usize] != parent_slot {
+            self.parents[child_slot as usize] = parent_slot;
+            set_bit(&mut self.world_dirty, child_slot as usize);
+            self.topo_dirty = true;
+        }
+        Ok(())
+    }
+
+    /// Sets a node's local position and marks its subtree dirty.
+    pub fn set_position(&mut self, handle: Handle<ObjectDomain>, position: Vector3) -> Result<(), SceneError> {
+        let slot = self.slot_of(handle)? as usize;
+        self.positions[slot] = position;
+        set_bit(&mut self.local_dirty, slot);
+        Ok(())
+    }
+
+    /// Sets a node's local quaternion rotation and marks its subtree dirty.
+    pub fn set_rotation(&mut self, handle: Handle<ObjectDomain>, rotation: Quaternion) -> Result<(), SceneError> {
+        let slot = self.slot_of(handle)? as usize;
+        self.rotations[slot] = rotation;
+        set_bit(&mut self.local_dirty, slot);
+        Ok(())
+    }
+
+    /// Sets a node's local scale and marks its subtree dirty.
+    pub fn set_scale(&mut self, handle: Handle<ObjectDomain>, scale: Vector3) -> Result<(), SceneError> {
+        let slot = self.slot_of(handle)? as usize;
+        self.scales[slot] = scale;
+        set_bit(&mut self.local_dirty, slot);
+        Ok(())
+    }
+
+    /// Sets position, rotation, and scale atomically and marks the node dirty.
+    pub fn set_trs(
+        &mut self,
+        handle: Handle<ObjectDomain>,
+        position: Vector3,
+        rotation: Quaternion,
+        scale: Vector3,
+    ) -> Result<(), SceneError> {
+        let slot = self.slot_of(handle)? as usize;
+        self.positions[slot] = position;
+        self.rotations[slot] = rotation;
+        self.scales[slot] = scale;
+        set_bit(&mut self.local_dirty, slot);
+        Ok(())
+    }
+
+    /// Sets the node's local bounding sphere (in object space) and triggers world-bound refit.
+    pub fn set_local_bound(&mut self, handle: Handle<ObjectDomain>, bound: Sphere) -> Result<(), SceneError> {
+        let slot = self.slot_of(handle)? as usize;
+        self.local_bounds[slot] = bound;
+        set_bit(&mut self.world_dirty, slot);
+        Ok(())
+    }
+
+    /// Sets a node's local visibility flag (inherited by descendants).
+    pub fn set_visible(&mut self, handle: Handle<ObjectDomain>, visible: bool) -> Result<(), SceneError> {
+        let slot = self.slot_of(handle)? as usize;
+        if self.visible[slot] != visible {
+            self.visible[slot] = visible;
+            set_bit(&mut self.world_dirty, slot);
+        }
+        Ok(())
+    }
+
+    /// Reads the cached world matrix for `handle`.
+    pub fn world_matrix(&self, handle: Handle<ObjectDomain>) -> Result<&Matrix4, SceneError> {
+        let slot = self.slot_of(handle)? as usize;
+        Ok(&self.world_matrices[slot])
+    }
+
+    /// Reads the cached world bounding sphere for `handle`.
+    pub fn world_bound(&self, handle: Handle<ObjectDomain>) -> Result<&Sphere, SceneError> {
+        let slot = self.slot_of(handle)? as usize;
+        Ok(&self.world_bounds[slot])
+    }
+
+    /// Reads whether `handle` is effectively visible after parent inheritance.
+    pub fn is_world_visible(&self, handle: Handle<ObjectDomain>) -> Result<bool, SceneError> {
+        let slot = self.slot_of(handle)? as usize;
+        Ok(self.world_visible[slot])
+    }
+
+    /// Returns `(cpu_version, gpu_visible_version)` for `handle`.
+    pub fn versions(&self, handle: Handle<ObjectDomain>) -> Result<(DataVersion, DataVersion), SceneError> {
+        let slot = self.slot_of(handle)? as usize;
+        Ok((self.cpu_versions[slot], self.gpu_visible_versions[slot]))
+    }
+
+    /// Rebuilds the cached parent-before-child topological ordering using Kahn's algorithm.
+    fn rebuild_topo_order(&mut self) -> Result<(), SceneError> {
+        let n = self.alive.len();
+        self.topo_order.clear();
+        let mut children: Vec<Vec<u32>> = vec![Vec::new(); n];
+        let mut indegree: Vec<u32> = vec![0; n];
+
+        for slot in 0..n {
+            if !self.alive[slot] {
+                continue;
+            }
+            if let Some(p) = self.parents[slot] {
+                if (p as usize) < n && self.alive[p as usize] {
+                    children[p as usize].push(slot as u32);
+                    indegree[slot] = 1;
+                }
+            }
+        }
+
+        let mut queue: Vec<u32> = Vec::with_capacity(self.live_count);
+        for slot in 0..n {
+            if self.alive[slot] && indegree[slot] == 0 {
+                queue.push(slot as u32);
+            }
+        }
+
+        let mut head = 0;
+        while head < queue.len() {
+            let u = queue[head];
+            head += 1;
+            self.topo_order.push(u);
+            for &v in &children[u as usize] {
+                indegree[v as usize] -= 1;
+                if indegree[v as usize] == 0 {
+                    queue.push(v);
+                }
+            }
+        }
+
+        if self.topo_order.len() != self.live_count {
+            let offending = (0..n)
+                .find(|&i| self.alive[i] && indegree[i] > 0)
+                .unwrap_or(0) as u32;
+            return Err(SceneError::CycleDetected { slot: offending });
+        }
+
+        self.topo_dirty = false;
+        Ok(())
+    }
+
+    /// Propagates dirty local transforms and visibility through affected subtrees only.
+    ///
+    /// Untouched subtrees perform zero recompositions and zero matrix multiplications.
+    pub fn propagate_transforms(&mut self) -> Result<PropagationStats, SceneError> {
+        if self.topo_dirty {
+            self.rebuild_topo_order()?;
+        }
+
+        let mut stats = PropagationStats {
+            live_nodes: self.live_count,
+            ..PropagationStats::default()
+        };
+
+        // Fast exit if no dirty bits are set anywhere.
+        let any_dirty = self.local_dirty.iter().any(|&w| w != 0)
+            || self.world_dirty.iter().any(|&w| w != 0);
+        if !any_dirty {
+            return Ok(stats);
+        }
+
+        // Track nodes updated during this propagation pass so descendants inherit dirty state.
+        let mut propagated_dirty = vec![0u64; self.world_dirty.len()];
+
+        for idx_pos in 0..self.topo_order.len() {
+            let slot = self.topo_order[idx_pos] as usize;
+            let is_local_dirty = test_bit(&self.local_dirty, slot);
+            let mut is_world_dirty = test_bit(&self.world_dirty, slot);
+
+            if let Some(parent_slot) = self.parents[slot] {
+                if test_bit(&propagated_dirty, parent_slot as usize) {
+                    is_world_dirty = true;
+                }
+            }
+
+            if is_local_dirty {
+                let mut local = Matrix4::identity();
+                local.compose(&self.positions[slot], &self.rotations[slot], &self.scales[slot]);
+                self.local_matrices[slot] = local;
+                clear_bit(&mut self.local_dirty, slot);
+                is_world_dirty = true;
+                stats.local_recomposed += 1;
+            }
+
+            if is_world_dirty {
+                let (world_mat, world_vis) = match self.parents[slot] {
+                    Some(p) => {
+                        let p_idx = p as usize;
+                        let mut mat = Matrix4::identity();
+                        mat.multiply_matrices(&self.world_matrices[p_idx], &self.local_matrices[slot]);
+                        (mat, self.world_visible[p_idx] && self.visible[slot])
+                    }
+                    None => (self.local_matrices[slot], self.visible[slot]),
+                };
+                self.world_matrices[slot] = world_mat;
+                self.world_visible[slot] = world_vis;
+                self.world_bounds[slot] = transform_bounding_sphere(&self.local_bounds[slot], &world_mat);
+
+                clear_bit(&mut self.world_dirty, slot);
+                set_bit(&mut propagated_dirty, slot);
+                set_bit(&mut self.gpu_dirty, slot);
+                self.cpu_versions[slot] =
+                    DataVersion::new(self.cpu_versions[slot].get().saturating_add(1));
+                stats.world_updated += 1;
+                stats.bounds_updated += 1;
+            }
+        }
+
+        Ok(stats)
+    }
+
+    /// Collects sparse 48-byte [`AffineRows`] deltas for all slots whose `gpu_dirty` bit is set.
+    ///
+    /// Does **not** clear `gpu_dirty` or advance `gpu_visible_versions` until the caller
+    /// explicitly invokes [`SceneState::acknowledge_gpu_upload`] after enqueueing the upload
+    /// (preserving separation between CPU mutations and GPU-visible history).
+    pub fn collect_dirty_affine_deltas(&self) -> Result<Vec<AffineDeltaRecord>, SceneError> {
+        let mut deltas = Vec::new();
+        for (word_idx, &word_val) in self.gpu_dirty.iter().enumerate() {
+            let mut word = word_val;
+            while word != 0 {
+                let bit = word.trailing_zeros() as usize;
+                let slot = word_idx * 64 + bit;
+                if slot < self.alive.len() && self.alive[slot] {
+                    let affine = self.world_matrices[slot].to_affine_rows().map_err(|layout| {
+                        SceneError::NonAffineTransform {
+                            slot: slot as u32,
+                            layout,
+                        }
+                    })?;
+                    deltas.push(AffineDeltaRecord {
+                        slot: slot as u32,
+                        version: self.cpu_versions[slot],
+                        affine,
+                    });
+                }
+                word &= word - 1;
+            }
+        }
+        Ok(deltas)
+    }
+
+    /// Serializes a slice of [`AffineDeltaRecord`] entries into tightly packed
+    /// 48-byte-per-entry little-endian GPU bytes (zero `unsafe` pointer casts).
+    pub fn serialize_affine_deltas(deltas: &[AffineDeltaRecord]) -> Vec<u8> {
+        let mut out = vec![0u8; deltas.len() * AFFINE_ROWS_BYTES];
+        for (i, delta) in deltas.iter().enumerate() {
+            let base = i * AFFINE_ROWS_BYTES;
+            let _ = delta.affine.write_to_slice(&mut out[base..base + AFFINE_ROWS_BYTES]);
+        }
+        out
+    }
+
+    /// Acknowledges that a batch of deltas was actually enqueued to the GPU,
+    /// advancing `gpu_visible_versions` and clearing `gpu_dirty` ONLY for slots
+    /// whose CPU version has not mutated further since the delta was captured.
+    pub fn acknowledge_gpu_upload(&mut self, uploaded: &[AffineDeltaRecord]) {
+        for record in uploaded {
+            let slot = record.slot as usize;
+            if slot < self.alive.len() && self.alive[slot] {
+                self.gpu_visible_versions[slot] = record.version;
+                if self.cpu_versions[slot] == record.version {
+                    clear_bit(&mut self.gpu_dirty, slot);
+                }
+            }
+        }
+    }
+
+    /// Performs conservative frustum culling over all live, visible nodes using
+    /// their refitted world bounding spheres.
+    #[must_use]
+    pub fn cull_visible_spheres(&self, frustum: &Frustum) -> Vec<u32> {
+        let mut visible_slots = Vec::new();
+        for slot in 0..self.alive.len() {
+            if !self.alive[slot] || !self.world_visible[slot] {
+                continue;
+            }
+            if frustum.intersects_sphere(&self.world_bounds[slot]) {
+                visible_slots.push(slot as u32);
+            }
+        }
+        visible_slots
+    }
+}
+
+/// Transforms a local bounding sphere by a world `Matrix4` using Three.js r186's
+/// `Sphere.applyMatrix4` maximum-scale-axis rule.
+#[must_use]
+fn transform_bounding_sphere(local: &Sphere, world: &Matrix4) -> Sphere {
+    let mut out = *local;
+    out.apply_matrix4(world);
+    out
+}
+
+#[inline]
+fn set_bit(words: &mut [u64], idx: usize) {
+    words[idx >> 6] |= 1u64 << (idx & 63);
+}
+
+#[inline]
+fn clear_bit(words: &mut [u64], idx: usize) {
+    words[idx >> 6] &= !(1u64 << (idx & 63));
+}
+
+#[inline]
+fn test_bit(words: &[u64], idx: usize) -> bool {
+    (words[idx >> 6] & (1u64 << (idx & 63))) != 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dirty_root_propagation_skips_untouched_subtrees() {
+        let mut scene = SceneState::new();
+        let root_a = scene.insert_node(None).unwrap();
+        let child_a = scene.insert_node(Some(root_a)).unwrap();
+        let root_b = scene.insert_node(None).unwrap();
+        let child_b = scene.insert_node(Some(root_b)).unwrap();
+
+        scene.set_position(root_a, Vector3::new(10.0, 0.0, 0.0)).unwrap();
+        scene.set_position(child_a, Vector3::new(0.0, 5.0, 0.0)).unwrap();
+        scene.set_position(root_b, Vector3::new(-4.0, 0.0, 0.0)).unwrap();
+        scene.set_position(child_b, Vector3::new(0.0, 2.0, 0.0)).unwrap();
+
+        let first = scene.propagate_transforms().unwrap();
+        assert_eq!(first.world_updated, 4);
+        assert_eq!(first.local_recomposed, 4);
+
+        // Verify child_a world translation = (10, 5, 0)
+        let wa = scene.world_matrix(child_a).unwrap();
+        assert!((wa.elements[12] - 10.0).abs() < 1e-12);
+        assert!((wa.elements[13] - 5.0).abs() < 1e-12);
+
+        // Second propagation with zero edits does zero work.
+        let idle = scene.propagate_transforms().unwrap();
+        assert_eq!(idle.world_updated, 0);
+        assert_eq!(idle.local_recomposed, 0);
+
+        // Mutating ONLY root_a updates root_a + child_a (2 nodes), skipping root_b + child_b!
+        scene.set_position(root_a, Vector3::new(25.0, 0.0, 0.0)).unwrap();
+        let partial = scene.propagate_transforms().unwrap();
+        assert_eq!(partial.local_recomposed, 1);
+        assert_eq!(partial.world_updated, 2);
+
+        let wa2 = scene.world_matrix(child_a).unwrap();
+        assert!((wa2.elements[12] - 25.0).abs() < 1e-12);
+        assert!((wa2.elements[13] - 5.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn cpu_mutation_and_gpu_visibility_remain_separated() {
+        let mut scene = SceneState::new();
+        let n = scene.insert_node(None).unwrap();
+        scene.set_position(n, Vector3::new(1.0, 2.0, 3.0)).unwrap();
+        scene.propagate_transforms().unwrap();
+
+        let deltas = scene.collect_dirty_affine_deltas().unwrap();
+        assert_eq!(deltas.len(), 1);
+        assert_eq!(deltas[0].affine.r0[3], 1.0);
+        assert_eq!(deltas[0].affine.r1[3], 2.0);
+        assert_eq!(deltas[0].affine.r2[3], 3.0);
+
+        // Before acknowledgement, GPU-visible version still lags CPU version.
+        let (cpu_v1, gpu_v1) = scene.versions(n).unwrap();
+        assert!(cpu_v1 > gpu_v1);
+
+        // Mutate again on CPU before acknowledging the earlier capture.
+        scene.set_position(n, Vector3::new(9.0, 0.0, 0.0)).unwrap();
+        scene.propagate_transforms().unwrap();
+
+        // Acknowledging the old delta must NOT clear gpu_dirty because CPU moved ahead!
+        scene.acknowledge_gpu_upload(&deltas);
+        let deltas2 = scene.collect_dirty_affine_deltas().unwrap();
+        assert_eq!(deltas2.len(), 1);
+        assert_eq!(deltas2[0].affine.r0[3], 9.0);
+
+        // Acknowledging the latest delta clears gpu_dirty.
+        scene.acknowledge_gpu_upload(&deltas2);
+        assert!(scene.collect_dirty_affine_deltas().unwrap().is_empty());
+        let (cpu_v2, gpu_v2) = scene.versions(n).unwrap();
+        assert_eq!(cpu_v2, gpu_v2);
+    }
+
+    #[test]
+    fn reparenting_rejects_cycles() {
+        let mut scene = SceneState::new();
+        let a = scene.insert_node(None).unwrap();
+        let b = scene.insert_node(Some(a)).unwrap();
+        let c = scene.insert_node(Some(b)).unwrap();
+
+        assert!(matches!(scene.set_parent(a, Some(c)), Err(SceneError::CycleDetected { .. })));
+        assert!(matches!(scene.set_parent(a, Some(a)), Err(SceneError::CycleDetected { .. })));
+    }
+
+    #[test]
+    fn world_bounds_scale_and_frustum_culling_work() {
+        let mut scene = SceneState::new();
+        let near_mesh = scene.insert_node(None).unwrap();
+        let far_mesh = scene.insert_node(None).unwrap();
+
+        scene.set_local_bound(near_mesh, Sphere::new(VEC3_ZERO, 1.0)).unwrap();
+        scene.set_position(near_mesh, Vector3::new(0.0, 0.0, -5.0)).unwrap();
+        scene.set_scale(near_mesh, Vector3::new(2.0, 3.0, 1.0)).unwrap();
+
+        scene.set_local_bound(far_mesh, Sphere::new(VEC3_ZERO, 1.0)).unwrap();
+        scene.set_position(far_mesh, Vector3::new(0.0, 0.0, 50.0)).unwrap(); // Behind camera
+
+        scene.propagate_transforms().unwrap();
+
+        let bound = scene.world_bound(near_mesh).unwrap();
+        assert!((bound.radius - 3.0).abs() < 1e-12);
+        assert!((bound.center.z - (-5.0)).abs() < 1e-12);
+
+        // Perspective looking down -Z (near=0.1, far=100)
+        let mut proj = Matrix4::identity();
+        proj.make_perspective(
+            -0.1,
+            0.1,
+            0.1,
+            -0.1,
+            0.1,
+            100.0,
+            f3d_math::CoordinateSystem::WebGPU,
+            false,
+        );
+        let frustum = Frustum::from_projection_matrix(
+            &proj,
+            f3d_math::CoordinateSystem::WebGPU,
+            false,
+        );
+        let visible = scene.cull_visible_spheres(&frustum);
+        assert_eq!(visible, vec![scene.slot_of(near_mesh).unwrap()]);
+    }
+
+    #[test]
+    fn parent_visibility_hides_descendants() {
+        let mut scene = SceneState::new();
+        let root = scene.insert_node(None).unwrap();
+        let child = scene.insert_node(Some(root)).unwrap();
+        scene.propagate_transforms().unwrap();
+        assert!(scene.is_world_visible(child).unwrap());
+
+        scene.set_visible(root, false).unwrap();
+        scene.propagate_transforms().unwrap();
+        assert!(!scene.is_world_visible(root).unwrap());
+        assert!(!scene.is_world_visible(child).unwrap());
+    }
+}

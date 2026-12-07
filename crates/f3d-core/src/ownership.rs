@@ -1768,3 +1768,25 @@ impl BorrowScope {
         self.accounting.record_staging_copy(bytes);
     }
 }
+
+#[cfg(test)]
+mod store_id_overflow_tests {
+    use super::*;
+    use crate::handle::MaterialDomain;
+
+    #[test]
+    fn store_id_overflow_near_max_fails_cleanly() {
+        let counter = AtomicU64::new(u64::MAX - 1);
+        assert_eq!(allocate_store_id_for_testing(&counter), Ok(u64::MAX - 1));
+        let err = allocate_store_id_for_testing(&counter)
+            .expect_err("store ID at u64::MAX must overflow");
+        assert_eq!(
+            err,
+            OwnershipError::StoreIdOverflow { current: u64::MAX }
+        );
+        assert_eq!(counter.load(Ordering::Relaxed), u64::MAX);
+        assert_eq!(allocate_store_id_for_testing(&counter), Err(err));
+        // Fault injection must not affect ordinary stores or parallel tests.
+        assert!(PerUseByteBuffer::<MaterialDomain>::new(256).is_ok());
+    }
+}

@@ -895,25 +895,6 @@ fn invalid_alignment_rejected() {
 }
 
 #[test]
-fn store_id_overflow_near_max_fails_cleanly() {
-    use core::sync::atomic::{AtomicU64, Ordering};
-    use f3d_core::ownership::allocate_store_id_for_testing;
-
-    let counter = AtomicU64::new(u64::MAX - 1);
-    assert_eq!(allocate_store_id_for_testing(&counter), Ok(u64::MAX - 1));
-    let err = allocate_store_id_for_testing(&counter)
-        .expect_err("store ID at u64::MAX must overflow");
-    assert_eq!(
-        err,
-        OwnershipError::StoreIdOverflow { current: u64::MAX }
-    );
-    assert_eq!(counter.load(Ordering::Relaxed), u64::MAX);
-    assert_eq!(allocate_store_id_for_testing(&counter), Err(err));
-    // Fault injection must not affect ordinary stores or the parallel property test.
-    assert!(PerUseByteBuffer::<MaterialDomain>::new(256).is_ok());
-}
-
-#[test]
 fn borrow_scope_positive_lifecycle_and_view_accounting() {
     let mut scope = BorrowScope::new();
     assert_eq!(scope.state(), BorrowState::Idle);

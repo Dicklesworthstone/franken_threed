@@ -14,8 +14,13 @@ pub mod gpu_host;
 pub mod hierarchy;
 pub mod mesh;
 pub mod publication;
+pub mod scene_bridge;
 pub mod simd_compose;
 pub mod skeleton;
+
+pub use scene_bridge::SceneCoreBridge;
+#[cfg(all(feature = "browser", target_arch = "wasm32"))]
+pub use scene_bridge::WasmSceneCoreBridge;
 
 pub use deformation_batch::{deform_position_batch, DeformationBatch};
 #[cfg(all(feature = "browser", target_arch = "wasm32"))]

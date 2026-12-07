@@ -2,9 +2,12 @@
 resolver = "3"
 members = [
     "crates/f3d-core",
+    "crates/f3d-gpu",
     "crates/f3d-graph",
     "crates/f3d-math",
     "crates/f3d-runtime",
+    "crates/f3d-scene",
+    "crates/f3d-shader",
 ]
 
 # Planned 11 workspace crates (Plan §17.1 / AGENTS.md "Planned Workspace Crates"):
@@ -51,5 +54,8 @@ serde_json = { version = "=1.0.151", default-features = false, features = ["allo
 
 # Internal workspace crates
 f3d-core = { path = "crates/f3d-core", default-features = false }
+f3d-gpu = { path = "crates/f3d-gpu", default-features = false }
 f3d-graph = { path = "crates/f3d-graph", default-features = false }
 f3d-math = { path = "crates/f3d-math", default-features = false }
+f3d-scene = { path = "crates/f3d-scene", default-features = false }
+f3d-shader = { path = "crates/f3d-shader", default-features = false }

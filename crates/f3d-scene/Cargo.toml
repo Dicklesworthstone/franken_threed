@@ -1,0 +1,22 @@
+[package]
+name = "f3d-scene"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Packed SoA scene state, dirty-root transform propagation, and skeleton batching for FrankenThreeD"
+
+[lints]
+workspace = true
+
+[features]
+default = ["std"]
+std = ["f3d-core/std", "f3d-math/std"]
+serde = ["dep:serde", "f3d-core/serde", "f3d-math/serde"]
+
+[dependencies]
+f3d-core = { workspace = true }
+f3d-math = { workspace = true }
+serde = { workspace = true, optional = true }

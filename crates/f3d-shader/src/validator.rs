@@ -1,0 +1,295 @@
+//! Pure-Rust structural WGSL validator enforcing delimiter balance, entry-point
+//! presence, unique `@group/@binding` slots, and `DeviceLimits` workgroup bounds.
+
+use alloc::vec::Vec;
+
+use f3d_core::capability::DeviceLimits;
+
+use crate::material_key::ShaderError;
+
+/// Shader stage entry-point category.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShaderStage {
+    /// `@vertex` stage.
+    Vertex,
+    /// `@fragment` stage.
+    Fragment,
+    /// `@compute` stage.
+    Compute,
+}
+
+/// A parsed `@group(g) @binding(b)` resource slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct BindingSlot {
+    /// Bind group index.
+    pub group: u32,
+    /// Binding index within the group.
+    pub binding: u32,
+}
+
+/// A parsed `@workgroup_size(x, y, z)` attribute.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WorkgroupSize {
+    /// X dimension.
+    pub x: u32,
+    /// Y dimension.
+    pub y: u32,
+    /// Z dimension.
+    pub z: u32,
+}
+
+/// Structural validation metadata produced by [`validate_wgsl_module`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ValidationReport {
+    /// Discovered shader stages in declaration order.
+    pub stages: Vec<ShaderStage>,
+    /// Unique `@group(g) @binding(b)` resource declarations.
+    pub bindings: Vec<BindingSlot>,
+    /// Compute workgroup sizes validated against device limits.
+    pub workgroup_sizes: Vec<WorkgroupSize>,
+}
+
+/// Performs pure-Rust structural validation on a WGSL module against `limits`.
+pub fn validate_wgsl_module(
+    source: &str,
+    limits: &DeviceLimits,
+) -> Result<ValidationReport, ShaderError> {
+    // 1. Check for unexpanded preprocessor directives and balanced delimiters (ignoring // comments).
+    let mut delims: Vec<(char, usize)> = Vec::new();
+    for (idx, raw_line) in source.lines().enumerate() {
+        let line_no = idx + 1;
+        let code_part = match raw_line.find("//") {
+            Some(pos) => &raw_line[..pos],
+            None => raw_line,
+        };
+        let trimmed = code_part.trim();
+        if trimmed.starts_with("#ifdef")
+            || trimmed.starts_with("#ifndef")
+            || trimmed == "#else"
+            || trimmed == "#endif"
+        {
+            return Err(ShaderError::UnexpandedDirective { line: line_no });
+        }
+        for ch in code_part.chars() {
+            match ch {
+                '{' | '(' | '[' => delims.push((ch, line_no)),
+                '}' | ')' | ']' => {
+                    let expected = match ch {
+                        '}' => '{',
+                        ')' => '(',
+                        _ => '[',
+                    };
+                    match delims.pop() {
+                        Some((open, _)) if open == expected => {}
+                        _ => {
+                            return Err(ShaderError::UnbalancedDelimiter {
+                                delimiter: ch,
+                                line: line_no,
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some((open, line)) = delims.pop() {
+        return Err(ShaderError::UnbalancedDelimiter {
+            delimiter: open,
+            line,
+        });
+    }
+
+    // 2. Scan entry-point stages, @group/@binding uniqueness, and @workgroup_size bounds.
+    let mut stages = Vec::new();
+    let mut bindings: Vec<BindingSlot> = Vec::new();
+    let mut workgroup_sizes: Vec<WorkgroupSize> = Vec::new();
+
+    for raw_line in source.lines() {
+        let line = match raw_line.find("//") {
+            Some(pos) => &raw_line[..pos],
+            None => raw_line,
+        };
+
+        if line.contains("@vertex") {
+            stages.push(ShaderStage::Vertex);
+        }
+        if line.contains("@fragment") {
+            stages.push(ShaderStage::Fragment);
+        }
+        if line.contains("@compute") {
+            stages.push(ShaderStage::Compute);
+        }
+
+        if let (Some(g), Some(b)) = (parse_attr_u32(line, "@group("), parse_attr_u32(line, "@binding(")) {
+            if g >= limits.max_bind_groups.max(1) {
+                return Err(ShaderError::InterStageLimitExceeded {
+                    required: g + 1,
+                    limit: limits.max_bind_groups.max(1),
+                });
+            }
+            let slot = BindingSlot { group: g, binding: b };
+            if bindings.contains(&slot) {
+                return Err(ShaderError::DuplicateBinding {
+                    group: g,
+                    binding: b,
+                });
+            }
+            bindings.push(slot);
+        }
+
+        if let Some(wg) = parse_workgroup_size(line) {
+            let total = wg
+                .x
+                .saturating_mul(wg.y)
+                .saturating_mul(wg.z);
+            let max_inv: u32 = 256;
+            if wg.x == 0
+                || wg.y == 0
+                || wg.z == 0
+                || wg.x > 256
+                || wg.y > 256
+                || wg.z > 64
+                || total > max_inv
+            {
+                return Err(ShaderError::WorkgroupLimitExceeded {
+                    requested: [wg.x, wg.y, wg.z],
+                    max_invocations: max_inv,
+                });
+            }
+            workgroup_sizes.push(wg);
+        }
+    }
+
+    if stages.is_empty() {
+        return Err(ShaderError::NoEntryPoint);
+    }
+
+    Ok(ValidationReport {
+        stages,
+        bindings,
+        workgroup_sizes,
+    })
+}
+
+fn parse_attr_u32(line: &str, prefix: &str) -> Option<u32> {
+    let start = line.find(prefix)? + prefix.len();
+    let rest = &line[start..];
+    let end = rest.find(')')?;
+    let token = rest[..end].trim().trim_end_matches('u');
+    token.parse::<u32>().ok()
+}
+
+fn parse_workgroup_size(line: &str) -> Option<WorkgroupSize> {
+    let prefix = "@workgroup_size(";
+    let start = line.find(prefix)? + prefix.len();
+    let rest = &line[start..];
+    let end = rest.find(')')?;
+    let mut parts = rest[..end].split(',').map(|s| s.trim().trim_end_matches('u'));
+    let x = parts.next()?.parse::<u32>().ok()?;
+    let y = match parts.next() {
+        Some(s) if !s.is_empty() => s.parse::<u32>().ok()?,
+        _ => 1,
+    };
+    let z = match parts.next() {
+        Some(s) if !s.is_empty() => s.parse::<u32>().ok()?,
+        _ => 1,
+    };
+    Some(WorkgroupSize { x, y, z })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::material_key::{MaterialFeatureFlags, VaryingKind, VaryingPacker};
+    use crate::specializer::{emit_specialized_pbr_wgsl, specialize_wgsl_template};
+
+    #[test]
+    fn varying_packer_pairs_vec2_channels_and_enforces_limit() {
+        let mut packer = VaryingPacker::new(4);
+        packer.add("uv0", VaryingKind::Float2);
+        packer.add("uv1", VaryingKind::Float2);
+        packer.add("world_pos", VaryingKind::Float3);
+        packer.add("draw_id", VaryingKind::FlatU32);
+        let layout = packer.pack().unwrap();
+        // uv0 + uv1 packed into 1 vec4 + world_pos + draw_id = 3 locations!
+        assert_eq!(layout.location_count, 3);
+        let wgsl = layout.emit_wgsl_struct("VertexOutput");
+        assert!(wgsl.contains("packed_uv0_uv1: vec4<f32>"));
+        assert!(wgsl.contains("@interpolate(flat) draw_id: u32"));
+
+        let mut tiny = VaryingPacker::new(1);
+        tiny.add("a", VaryingKind::Float4);
+        tiny.add("b", VaryingKind::Float4);
+        assert_eq!(
+            tiny.pack(),
+            Err(ShaderError::InterStageLimitExceeded {
+                required: 2,
+                limit: 1,
+            })
+        );
+    }
+
+    #[test]
+    fn dead_feature_specialization_prunes_unused_branches_and_validates() {
+        let limits = DeviceLimits::default_webgpu_limits();
+
+        // Depth-only early-Z pre-pass strips fragment shader & material uniforms completely.
+        let depth = emit_specialized_pbr_wgsl(MaterialFeatureFlags::DEPTH_ONLY_PREPASS, &limits).unwrap();
+        assert!(!depth.wgsl.contains("fs_main"));
+        assert!(!depth.wgsl.contains("material:"));
+        assert_eq!(depth.validation.stages, alloc::vec![ShaderStage::Vertex]);
+        assert_eq!(depth.varying_layout.location_count, 0);
+
+        // Studio PBR with Specular AA + Multi-Scattering + UV1
+        let studio_flags = MaterialFeatureFlags::LIT
+            .union(MaterialFeatureFlags::PBR_STANDARD)
+            .union(MaterialFeatureFlags::SPECULAR_AA_KAPLANYAN)
+            .union(MaterialFeatureFlags::MULTI_SCATTERING_GGX)
+            .union(MaterialFeatureFlags::UV1);
+        let studio = emit_specialized_pbr_wgsl(studio_flags, &limits).unwrap();
+        assert!(studio.wgsl.contains("f3d_kaplanyan_roughness"));
+        assert!(studio.wgsl.contains("ms_boost"));
+        assert!(studio.wgsl.contains("packed_uv0_uv1"));
+        assert_eq!(
+            studio.validation.stages,
+            alloc::vec![ShaderStage::Vertex, ShaderStage::Fragment]
+        );
+
+        // Parity PBR strips opt-in Specular AA & Multi-Scattering cleanly.
+        let parity_flags = MaterialFeatureFlags::LIT.union(MaterialFeatureFlags::PBR_STANDARD);
+        let parity = emit_specialized_pbr_wgsl(parity_flags, &limits).unwrap();
+        assert!(!parity.wgsl.contains("f3d_kaplanyan_roughness"));
+        assert!(!parity.wgsl.contains("ms_boost"));
+        assert_ne!(studio.content_hash, parity.content_hash);
+    }
+
+    #[test]
+    fn validator_catches_duplicate_bindings_workgroup_overflow_and_unbalanced_braces() {
+        let limits = DeviceLimits::default_webgpu_limits();
+
+        let dup = "@group(0) @binding(0) var<uniform> a: vec4<f32>;\n@group(0) @binding(0) var<uniform> b: vec4<f32>;\n@compute @workgroup_size(8) fn main() {}";
+        assert_eq!(
+            validate_wgsl_module(dup, &limits),
+            Err(ShaderError::DuplicateBinding { group: 0, binding: 0 })
+        );
+
+        let big_wg = "@compute @workgroup_size(64, 64, 1) fn main() {}";
+        assert!(matches!(
+            validate_wgsl_module(big_wg, &limits),
+            Err(ShaderError::WorkgroupLimitExceeded { .. })
+        ));
+
+        let bad_brace = "@compute @workgroup_size(8) fn main() { let x = 1u;";
+        assert!(matches!(
+            validate_wgsl_module(bad_brace, &limits),
+            Err(ShaderError::UnbalancedDelimiter { delimiter: '{', .. })
+        ));
+
+        let bad_directive = "#ifdef FOO\nfn x() {}\n";
+        assert!(matches!(
+            specialize_wgsl_template(bad_directive, &[]),
+            Err(ShaderError::UnbalancedDirective { .. })
+        ));
+    }
+}
