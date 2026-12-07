@@ -13,7 +13,7 @@ const N = T.TSL;
 const canonical = shader => shader.replace(/NodeBuffer_\d+/g, 'NodeBuffer');
 const unpack = (descriptor, packet) => descriptor.groups.flatMap((group, index) =>
   group.uniforms.map(member => packet.uniforms[index].slice(member.offset, member.offset + member.byteLength)));
-function fixture(t, family = 'MeshStandard', registered = false) {
+function fixture(t, family = 'MeshStandard', registered = false, geometrySetup = null) {
   const trace = [];
   class Extension extends T[family + 'NodeMaterial'] {
     constructor() { super(); this.applicationGain = .375; this.applicationVariant = 0; }
@@ -45,7 +45,28 @@ function fixture(t, family = 'MeshStandard', registered = false) {
   camera.updateProjectionMatrix(); camera.updateMatrixWorld();
   const lights = N.lights([]), renderContext = {id: 0}, clipping = new SourceClippingContext();
   clipping.updateGlobal(scene, camera);
-  const material = new (registered ? Application : Extension)(), geometry = new T.PlaneGeometry();
+  const material = new (geometrySetup ? T[family + 'NodeMaterial'] : registered ? Application : Extension)(), geometry = new T.PlaneGeometry();
+  let computation = null;
+  if (geometrySetup) {
+    const attribute = new T.StorageBufferAttribute(new Float32Array(4), 4), values = N.storage(attribute, 'vec4', 1);
+    class GeometryStep extends T.ComputeNode {
+      setup(builder) { if (builder.object) trace.push(['setup', builder.object]); return super.setup(builder); }
+    }
+    const body = N.Fn(() => { values.element(0).assign(N.vec4(.125, 0, 0, 0)); })();
+    computation = geometrySetup === 'custom-geometry' ? new GeometryStep(body, [64]) : body.compute(1);
+    computation.count = 1;
+    material.geometryNode = geometrySetup === 'custom-geometry' ? computation : N.Fn(({object}) => {
+      trace.push(['setup', object]); return computation;
+    })();
+    material.positionNode = N.positionLocal.add(N.storage(attribute, 'vec4', 1).toReadOnly().element(0).xyz);
+    material.applicationGain = .375; material.applicationVariant = 0;
+    material.colorNode = N.vec3(N.materialReference('applicationGain', 'float'));
+    material.customProgramCacheKey = function () {
+      trace.push('key'); return T.NodeMaterial.prototype.customProgramCacheKey.call(this) + ':' + this.applicationVariant;
+    };
+    renderer.compute = () => {};
+    t.after(() => { computation.dispose(); geometry.dispose(); material.dispose(); });
+  }
   const group = (normal = new T.Vector3(1, 0, 0), constant = .25, parent = scene) => {
     const value = new T.ClippingGroup(); value.clippingPlanes = [new T.Plane(normal, constant)]; parent.add(value); return value;
   };
@@ -55,7 +76,8 @@ function fixture(t, family = 'MeshStandard', registered = false) {
     object.normalMatrix.getNormalMatrix(object.modelViewMatrix); return {object, material: value};
   };
   const context = (item, projected) => ({...item, scene, camera, lights: lights.getLights(), sourceLightsNode: lights,
-    renderId: renderer.info.calls, frameId: renderer.info.calls, clippingContext: projected});
+    renderId: renderer.info.calls, frameId: renderer.info.calls, clippingContext: projected,
+    ...(geometrySetup ? {captureGeometry() {}} : {})});
   const compare = (item, projected) => {
     const source = objects.get(item.object, item.material, scene, camera, lights, renderContext, projected);
     const reference = source.getNodeBuilderState(), expected = trace.splice(0);
@@ -77,13 +99,15 @@ function fixture(t, family = 'MeshStandard', registered = false) {
     nodes.updateAfter(source); return uniforms;
   };
   return {renderer, programs, nodes, objects, scene, camera, material, geometry, clipping, trace,
-    lights, renderContext, group, add, context, compare, capture, referenceDraw};
+    lights, renderContext, group, add, context, compare, capture, referenceDraw, computation};
 }
 
 for (const family of ['MeshBasic', 'MeshToon', 'MeshLambert', 'MeshPhong', 'MeshStandard', 'MeshPhysical'])
-for (const registered of [false, true])
-test(`${registered ? 'registered' : 'inherited'} ${family} extensions retain per-group clipping construction`, t => {
-  const f = fixture(t, family, registered), left = f.group(), right = f.group(new T.Vector3(0, 1, 0), .625);
+for (const ownership of ['MeshBasic', 'MeshStandard', 'MeshPhysical'].includes(family) ?
+  ['inherited', 'registered', 'custom-geometry', 'lazy-geometry'] : ['inherited', 'registered'])
+test(`${ownership} ${family} extensions retain per-group clipping construction`, t => {
+  const f = fixture(t, family, ownership === 'registered', ownership.endsWith('-geometry') ? ownership : null);
+  const left = f.group(), right = f.group(new T.Vector3(0, 1, 0), .625);
   const a = f.add(left), b = f.add(left), c = f.add(right);
   const leftContext = f.clipping.getGroupContext(left), rightContext = f.clipping.getGroupContext(right);
   const first = f.compare(a, leftContext), shared = f.compare(b, leftContext), separate = f.compare(c, rightContext);
@@ -106,9 +130,10 @@ test(`${registered ? 'registered' : 'inherited'} ${family} extensions retain per
   assert.equal(moved.reference, separate.reference, 'the destination group keeps its existing source builder');
 });
 
-for (const registered of [false, true]) for (const samples of [1, 4])
-test(`clipped extensions retain nested union/intersection invalidation and coverage (${registered}, ${samples}x)`, t => {
-  const f = fixture(t, 'MeshStandard', registered), outer = f.group(), inner = f.group(new T.Vector3(0, 1, 0), .5, outer);
+for (const ownership of ['inherited', 'registered', 'custom-geometry', 'lazy-geometry']) for (const samples of [1, 4])
+test(`clipped extensions retain nested union/intersection invalidation and coverage (${ownership}, ${samples}x)`, t => {
+  const f = fixture(t, 'MeshStandard', ownership === 'registered', ownership.endsWith('-geometry') ? ownership : null);
+  const outer = f.group(), inner = f.group(new T.Vector3(0, 1, 0), .5, outer);
   f.renderer.currentSamples = samples; f.material.alphaToCoverage = true;
   inner.clipIntersection = true; const item = f.add(inner);
   const project = () => f.clipping.getGroupContext(outer).getGroupContext(inner);

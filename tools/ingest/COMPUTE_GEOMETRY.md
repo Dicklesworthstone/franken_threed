@@ -86,9 +86,27 @@ Construction follows the source render-object lifetime: a cold two-sided render
 can construct each side separately, while `compileAsync` builds after the
 material's `DoubleSide` state has been restored. Subsequent rendering preserves
 those constructed graphs. Compute updates keep their source FRAME or OBJECT
-frequency, and both passes borrow the existing generated storage allocation.
+frequency. Each pass borrows its source-selected generated storage allocation.
 The geometry-compute regressions compare source shader construction and callback
 traces, captured uniforms, vertex selection and submitted buffer identities.
+
+## Clipping and renderer contexts
+
+Geometry setup also composes with `ClippingGroup` and renderer `ContextNode`
+graphs. Nested union/intersection clipping keeps the source group identity,
+plane projection, cache invalidation and captured uniforms. Plane edits made
+inside a compute callback affect later projection; they do not overwrite the
+planes already selected for that draw.
+
+Renderer context hooks for output, AO/GI, UV/LOD and high-precision matrices
+retain the source root identity/version and construction lifetime. Context
+replacement can select a new graph while earlier queued work keeps its accepted
+uniforms and compute allocation. Material-specific `contextNode` and authored
+`lightsNode` remain outside this shared geometry setup profile.
+
+The context and clipping source suites include custom/lazy geometry cases plus
+native scene-pass captures that dispatch compute before drawing, preserve
+per-render context and plane values, and release the accepted captures.
 
 ## Grouped compute submission and callback ordering
 

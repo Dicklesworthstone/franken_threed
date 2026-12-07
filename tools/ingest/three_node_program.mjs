@@ -1784,8 +1784,8 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
           attribute.isStorageBufferAttribute && !geometrySetup && !ordinaryGeometryExtension && !primitiveExtension) ||
         !materialProfile && (context.scene?.environment || context.scene?.environmentNode || context.scene?.fog || context.scene?.fogNode) ||
         !extension && context.camera?.isArrayCamera || context.lightsNode || !materialProfile && (context.lights?.length || lights.length ||
-          context.lightingEnabled === false || renderer.lighting?.enabled === false) || !extension && rendererContextSignature !== null ||
-        !extension && (context.clippingContext?.unionPlanes?.length || context.clippingContext?.intersectionPlanes?.length) ||
+          context.lightingEnabled === false || renderer.lighting?.enabled === false) || !materialProfile && rendererContextSignature !== null ||
+        !materialProfile && (context.clippingContext?.unionPlanes?.length || context.clippingContext?.intersectionPlanes?.length) ||
         !extension && ((context.colorAttachmentCount ?? 1) !== 1 || renderer.getMRT?.() != null) ||
         renderer.getOutputRenderTarget?.()?.multiview) return null;
     if (sharedVertexExtension) for (const attribute of Object.values(object.geometry.attributes)) {

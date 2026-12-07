@@ -13,6 +13,22 @@ const unpack = (descriptor, packet) => descriptor.groups.flatMap((group, index) 
   group.uniforms.map(member => packet.uniforms[index].slice(member.offset, member.offset + member.byteLength)));
 const values = packet => packet.uniforms.flatMap(bytes => [...new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4)]);
 
+function geometryCompute(material, kind, trace = []) {
+  const attribute = new T.StorageBufferAttribute(new Float32Array(4), 4);
+  const values = N.storage(attribute, 'vec4', 1), step = N.uniform(.125).setName('contextGeometryStep');
+  class GeometryStep extends T.ComputeNode {
+    setup(builder) { if (builder.object) trace.push('geometry'); return super.setup(builder); }
+  }
+  const body = N.Fn(() => { values.element(0).assign(N.vec4(step, 0, 0, 0)); })();
+  const kernel = kind === 'custom-geometry' ? new GeometryStep(body, [64]) : body.compute(1);
+  kernel.count = 1;
+  material.geometryNode = kind === 'custom-geometry' ? kernel : N.Fn(() => { trace.push('geometry'); return kernel; })();
+  material.positionNode = N.positionLocal.add(N.storage(attribute, 'vec4', 1).toReadOnly().element(0).xyz);
+  const state = {attribute, kernel, step, initializations: 0};
+  kernel.onInit(() => { state.initializations++; });
+  return state;
+}
+
 function fixture(t, family = 'MeshStandard', ownership = 'inherited') {
   const trace = [];
   class Extension extends T[family + 'NodeMaterial'] {
@@ -43,12 +59,17 @@ function fixture(t, family = 'MeshStandard', ownership = 'inherited') {
   Object.defineProperty(renderer, 'highPrecision', Object.getOwnPropertyDescriptor(T.Renderer.prototype, 'highPrecision'));
   renderer.backend.createNodeBuilder = object => new T.WGSLNodeBuilder(object, renderer);
   if (ownership === 'registered') renderer.library.addMaterial(Extension, 'ContextApplication');
-  const material = new (ownership === 'registered' ? Application : ownership === 'custom-key' ? T[family + 'Material'] : Extension)();
-  if (ownership === 'custom-key') {
+  const geometrySetup = ownership.endsWith('-geometry');
+  const material = new (geometrySetup ? T[family + 'NodeMaterial'] : ownership === 'registered' ? Application : ownership === 'custom-key' ? T[family + 'Material'] : Extension)();
+  const computation = geometrySetup ? geometryCompute(material, ownership, trace) : null;
+  // These paired builder probes compare source construction and uniform
+  // lifetimes; the public scene-pass cases below submit the compute work.
+  if (computation) renderer.compute = () => {};
+  if (ownership === 'custom-key' || geometrySetup) {
     material.applicationVariant = 0;
     material.customProgramCacheKey = function () {
       trace.push('key'); this.userData.onKey?.();
-      return T.Material.prototype.customProgramCacheKey.call(this) + ':' + this.applicationVariant;
+      return (geometrySetup ? T.NodeMaterial.prototype : T.Material.prototype).customProgramCacheKey.call(this) + ':' + this.applicationVariant;
     };
   }
   const programs = createThreeNodePrograms({three: T, renderer});
@@ -67,7 +88,7 @@ function fixture(t, family = 'MeshStandard', ownership = 'inherited') {
   };
   const add = () => { const object = new T.Mesh(geometry, material); scene.add(object); matrices(); return {object, material}; };
   const context = item => ({...item, scene, camera, lights: [], sourceLightsNode: lights,
-    renderId: renderer.info.calls, frameId: renderer.info.calls});
+    renderId: renderer.info.calls, frameId: renderer.info.calls, ...(geometrySetup ? {captureGeometry() {}} : {})});
   const reference = item => {
     const source = objects.get(item.object, material, scene, camera, lights, renderContext, null);
     return {source, reference: source.getNodeBuilderState()};
@@ -93,12 +114,12 @@ function fixture(t, family = 'MeshStandard', ownership = 'inherited') {
     const packet = programs.captureDraw(selected.descriptor, context(item));
     assert.deepEqual(unpack(selected.descriptor, packet), referenceDraw(selected.source)); return packet;
   };
-  t.after(() => { programs.dispose(); objects.dispose(); geometry.dispose(); material.dispose(); });
+  t.after(() => { programs.dispose(); objects.dispose(); geometry.dispose(); material.dispose(); computation?.kernel.dispose(); });
   return {trace, renderer, material, programs, nodes, objects, scene, camera, lights, renderContext, matrices, add, context,
     reference, referenceDraw, compile, compare, capture};
 }
 
-for (const ownership of ['inherited', 'registered', 'custom-key'])
+for (const ownership of ['inherited', 'registered', 'custom-key', 'custom-geometry', 'lazy-geometry'])
 for (const family of ['MeshBasic', 'MeshStandard'])
 test(`${ownership} ${family} output contexts preserve source shared construction and live uniform histories`, t => {
   const f = fixture(t, family, ownership), a = f.add(), b = f.add();
@@ -162,8 +183,9 @@ test(`${Light.name} builtin shadow contexts preserve source selected-light compo
   assert.deepEqual(run(false), run(true));
 });
 
-for (const ownership of ['inherited', 'registered', 'custom-key'])
-for (const family of ['MeshBasic', 'MeshToon', 'MeshLambert', 'MeshPhong', 'MeshStandard', 'MeshPhysical'])
+for (const ownership of ['inherited', 'registered', 'custom-key', 'custom-geometry', 'lazy-geometry'])
+for (const family of ownership.endsWith('-geometry') ? ['MeshBasic', 'MeshStandard', 'MeshPhysical'] :
+  ['MeshBasic', 'MeshToon', 'MeshLambert', 'MeshPhong', 'MeshStandard', 'MeshPhysical'])
 test(`${ownership} ${family} materials compose source AO/GI contexts and shared live uniforms`, t => {
   const f = fixture(t, family, ownership), a = f.add(), b = f.add();
   const ao = N.uniform(.375).setName('contextOcclusion'), gi = N.uniform(new T.Vector3(.25, .5, .75)).setName('contextIrradiance');
@@ -193,7 +215,7 @@ test(`${ownership} ${family} materials compose source AO/GI contexts and shared 
   f.capture(a, replaced);
 });
 
-for (const ownership of ['inherited', 'registered', 'custom-key'])
+for (const ownership of ['inherited', 'registered', 'custom-key', 'custom-geometry', 'lazy-geometry'])
 test(`${ownership} renderer texture contexts retain nested precedence and unversioned shared hooks`, t => {
   const f = fixture(t, 'MeshBasic', ownership), a = f.add();
   const texture = new T.DataTexture(new Uint8Array(16).fill(255), 2, 2);
@@ -224,9 +246,9 @@ test(`${ownership} renderer texture contexts retain nested precedence and unvers
   assert.notEqual(f.compare(a).descriptor, rebuilt.descriptor);
 });
 
-for (const ownership of ['inherited', 'registered', 'custom-key'])
+for (const ownership of ['inherited', 'registered', 'custom-key', 'custom-geometry', 'lazy-geometry'])
 test(`${ownership} highPrecision contexts retain source matrix lifetimes at large coordinates`, t => {
-  const f = fixture(t, 'MeshPhong', ownership), item = f.add(), origin = 2 ** 28;
+  const f = fixture(t, ownership.endsWith('-geometry') ? 'MeshStandard' : 'MeshPhong', ownership), item = f.add(), origin = 2 ** 28;
   f.camera.position.set(origin + .25, -origin + .5, origin + 4);
   item.object.position.set(origin + .75, -origin + .125, origin - 1.5); f.matrices();
   f.renderer.highPrecision = true;
@@ -364,14 +386,36 @@ test(`extension type history preserves an ordinary same-family node material (${
     'a subclass or registered type cannot promote an unrelated native material to extension ownership');
 });
 
-for (const registered of [false, true])
-test(`public native scene passes queue custom material contexts and immutable uniform generations (${registered})`, async t => {
+for (const ownership of ['inherited', 'registered', 'custom-geometry', 'lazy-geometry'])
+test(`public native scene passes queue custom material contexts and immutable uniform generations (${ownership})`, async t => {
   const device = geometryDevice();
   Object.assign(device.limits, {maxTextureDimension2D: 8192, maxBindingsPerBindGroup: 1000});
   device.createTexture = descriptor => ({dimension: '2d', depthOrArrayLayers: 1, sampleCount: 1, ...descriptor,
     width: descriptor.size.width ?? descriptor.size[0], height: descriptor.size.height ?? descriptor.size[1],
     createView(options = {}) { return {texture: this, ...options}; }, destroy() { this.destroyed = true; }});
   device.createSampler = descriptor => ({...descriptor}); device.queue.writeTexture = () => {};
+  const computes = [], execution = [], createEncoder = device.createCommandEncoder, submit = device.queue.submit;
+  device.createComputePipeline = descriptor => ({...descriptor, getBindGroupLayout: index => ({index})});
+  device.createComputePipelineAsync = descriptor => Promise.resolve(device.createComputePipeline(descriptor));
+  device.createCommandEncoder = () => {
+    const encoder = createEncoder(), passes = [];
+    return {...encoder, beginComputePass() {
+      const pass = {draws: [], groups: new Map(), dispatches: []}; passes.push(pass);
+      return {setPipeline(pipeline) { pass.pipeline = pipeline; }, setBindGroup(index, group) { pass.groups.set(index, group); },
+        dispatchWorkgroups(...size) { pass.dispatches.push(size); }, end() {}};
+    }, finish() { return [...encoder.finish(), ...passes]; }};
+  };
+  device.queue.submit = commands => {
+    for (const passes of commands) for (const pass of passes) {
+      if (pass.dispatches) {
+        pass.buffers = [...pass.groups.values()].flatMap(group => group.entries).map(entry => entry.resource?.buffer).filter(Boolean);
+        pass.uniforms = pass.buffers.filter(buffer => buffer.usage & 64).flatMap(buffer => [...new Float32Array(buffer.data)]);
+        computes.push(pass); execution.push('compute');
+      }
+      for (const draw of pass.draws) if (/passContextAO|replacementPassAO/.test(draw.pipeline.fragment.module.code)) execution.push('draw');
+    }
+    submit(commands);
+  };
   let configuration;
   const canvas = {width: 32, height: 32, style: {}, getContext: () => ({
     configure(value) { configuration = value; }, unconfigure() {},
@@ -383,18 +427,30 @@ test(`public native scene passes queue custom material contexts and immutable un
     setupOutput(builder, output) { return super.setupOutput(builder, output); }
   }
   class Application extends T.MeshBasicMaterial { constructor() { super(); this.type = 'PassContextApplication'; } }
-  if (registered) renderer.library.addMaterial(Extension, 'PassContextApplication');
+  if (ownership === 'registered') renderer.library.addMaterial(Extension, 'PassContextApplication');
   const scene = new T.Scene(), outer = new T.Scene(), camera = new T.PerspectiveCamera(50, 1, .1, 30);
   camera.position.z = 4;
-  const material = new (registered ? Application : Extension)(), geometry = new T.PlaneGeometry();
+  const material = new (ownership.endsWith('-geometry') ? T.MeshBasicNodeMaterial : ownership === 'registered' ? Application : Extension)();
+  const computation = ownership.endsWith('-geometry') ? geometryCompute(material, ownership) : null;
+  const geometry = new T.PlaneGeometry();
   const object = new T.Mesh(geometry, material); scene.add(object);
+  let clipped = null;
+  if (computation) {
+    clipped = new T.ClippingGroup(); clipped.clippingPlanes = [new T.Plane(new T.Vector3(1, 0, 0), .25)];
+    scene.add(clipped); clipped.add(object);
+    const before = computation.kernel.updateBefore;
+    computation.kernel.updateBefore = function (frame) {
+      clipped.clippingPlanes[0].constant += .5;
+      return before.call(this, frame);
+    };
+  }
   const global = N.builtinAOContext(N.uniform(.125).setName('globalContextAO'));
   renderer.contextNode = global;
   const ao = N.uniform(.375).setName('passContextAO'), next = N.uniform(.5).setName('replacementPassAO');
   const pass = N.pass(scene, camera); pass.contextNode = N.builtinAOContext(ao);
   const output = new T.MeshBasicNodeMaterial(); output.colorNode = pass.getTextureNode();
   outer.add(new T.Mesh(geometry, output));
-  t.after(() => { renderer.dispose(); pass.dispose(); geometry.dispose(); material.dispose(); output.dispose(); });
+  t.after(() => { renderer.dispose(); pass.dispose(); geometry.dispose(); material.dispose(); output.dispose(); computation?.kernel.dispose(); });
   const captured = [], capture = renderer._captureNodeFrame;
   renderer._captureNodeFrame = function (request) {
     const value = capture.call(this, request);
@@ -402,12 +458,17 @@ test(`public native scene passes queue custom material contexts and immutable un
     return value;
   };
   await renderer.init();
-  const render = () => { renderer._advanceAnimationFrame(); renderer.render(outer, camera); assert.equal(renderer.contextNode, global); };
+  let frame = 0;
+  const render = () => {
+    frame++; if (computation) { computation.step.value = frame / 8; clipped.clippingPlanes[0].constant = frame / 16; }
+    renderer._advanceAnimationFrame(); renderer.render(outer, camera); assert.equal(renderer.contextNode, global);
+  };
   render(); ao.value = .875; render();
   pass.contextNode = N.builtinAOContext(next); render();
   pass.needsUpdate = true; render();
   const accepted = captured.map(draw => draw.nodeUniforms.map(bytes => bytes.slice()));
   ao.value = next.value = 99;
+  if (computation) { computation.step.value = 99; clipped.clippingPlanes[0].constant = 99; }
   while (renderer._drain) await renderer._drain;
   assert.equal(captured.length, 4);
   const draws = device.snapshots.flat().filter(draw => /passContextAO|replacementPassAO/.test(draw.pipeline.fragment.module.code));
@@ -428,5 +489,24 @@ test(`public native scene passes queue custom material contexts and immutable un
   }
   assert.match(draws[2].pipeline.fragment.module.code, /passContextAO/);
   assert.match(draws[3].pipeline.fragment.module.code, /replacementPassAO/);
+  if (computation) {
+    assert.equal(computation.initializations, 1, 'context invalidation retains the compute owner');
+    assert.equal(computes.length, 4);
+    assert.deepEqual(execution, ['compute', 'draw', 'compute', 'draw', 'compute', 'draw', 'compute', 'draw']);
+    for (const [index, pass] of computes.entries()) {
+      assert.match(pass.pipeline.compute.module.code, /contextGeometryStep/);
+      assert.ok(pass.uniforms.includes((index + 1) / 8)); assert.ok(!pass.uniforms.includes(99));
+      const buffer = pass.buffers.find(buffer => buffer.usage & 128);
+      assert.ok(draws[index].contents.has(buffer), 'computed geometry and its scene-pass draw share native storage');
+      const selected = captured[index], descriptor = selected.binding.nodeProgram;
+      const match = /@binding\(\s*(\d+)\s*\)\s*@group\(\s*(\d+)\s*\)\s*var<uniform>\s+NodeBuffer_\d+/.exec(descriptor.fragment);
+      assert.ok(match, 'generated geometry retains the source clipping uniform array');
+      const group = descriptor.groups[Number(match[2])], member = group.uniforms.find(value => value.binding === Number(match[1]));
+      const bytes = selected.nodeUniforms[group.index];
+      assert.deepEqual([...new Float32Array(bytes.buffer, bytes.byteOffset + member.offset, member.byteLength / 4)],
+        [-1, -0, 0, (index + 1) / 16], 'clipping projection precedes compute callbacks and retains accepted coefficients');
+    }
+    assert.ok(computation.attribute.array.every(value => value === 0));
+  }
   assert.equal(renderer._nodeCaptureBytes, 0);
 });
