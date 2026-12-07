@@ -2803,15 +2803,17 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     if (materialMapSignature(state.material, filtering) !== state.materialMapSignature)
       fail('CHANGED', 'Native material map slots, layout, normal mode or aliases changed; compile the graph again');
   }
-  function readTextures(state, liveReferences = false) {
-    checkMaterialMaps(state);
+  function readTextures(state, liveReferences = false, validate = true) {
     // Preparation reads source properties without executing updates. Draw
     // capture uses the values produced by the actual NodeFrame update order;
     // a later application callback may already have edited the public map.
     const references = liveReferences ? state.textureReferences : null;
-    const filtering = state.materialVersion === state.material.version ? state.textureFiltering : null;
-    if (textureSignature(state.textureNodes, references, filtering, state.textureMappings) !== state.textureSignature)
-      fail('CHANGED', 'Native node texture layout, UV channel or binding aliases changed; compile the graph again');
+    if (validate) {
+      checkMaterialMaps(state);
+      const filtering = state.materialVersion === state.material.version ? state.textureFiltering : null;
+      if (textureSignature(state.textureNodes, references, filtering, state.textureMappings) !== state.textureSignature)
+        fail('CHANGED', 'Native node texture layout, UV channel or binding aliases changed; compile the graph again');
+    }
     const textures = [];
     for (const [group, source] of state.bindings.entries()) for (const [binding, value] of source.bindings.entries())
       if (value.isSampledTexture || value.isSampler) {
@@ -3024,10 +3026,22 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     }
     acceptRendererContext(state);
   }
+  // A draw whose compile retained its source RenderObject this render (r186
+  // RenderObjects.get) keeps that object's keys: capture runs the per-draw
+  // lifecycle and reads, and only the effects of checkCapture, not its checks.
+  function retainedCapture(state, context) {
+    if (state.sharedAttributes.length) {
+      if (typeof context.captureGeometry !== 'function')
+        fail('ATTRIBUTE', 'Native public attribute inputs require the shared source geometry capture owner');
+      context.validateAttributeOwners?.(state.sharedAttributes);
+    }
+    updateThreeNodeClipping(state.builder.clippingContext, context, state.sharedBuilder?.sourceClipping);
+    return context.object ?? state.object;
+  }
   function before(descriptor, context = {}) {
     const state = stateOf(descriptor), record = bundleRecord(state, context), kind = bundleRefresh(record, context);
     if (kind === three.RenderObjectRefreshType.NONE) return;
-    if (kind === three.RenderObjectRefreshType.FULL) checkCapture(state, context);
+    if (kind === three.RenderObjectRefreshType.FULL) (context.retained === true ? retainedCapture : checkCapture)(state, context);
     return withFrame(state, context, () => runBefore(state));
   }
   function captureDraw(descriptor, context = {}) {
@@ -3063,26 +3077,32 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       else record.packet = packet;
       return packet;
     });
-    const object = checkCapture(state, context);
+    const retained = context.retained === true;
+    const object = retained ? retainedCapture(state, context) : checkCapture(state, context);
     return withFrame(state, context, () => {
       let bundleGeometry = null;
       try {
       if (!context.beforeDone) runBefore(state);
-      checkPipelineContext(state, object);
-      assertInstances(object, state.instanceSignature);
-      assertBatch(object, state.batchSignature);
-      assertSkinning(object, state.skinSignature);
-      assertMorphs(object, state.morphSignature);
-      checkFog(state, context);
-      checkEnvironment(state, context);
-      checkTransmission(state);
-      checkVolume(state);
-      checkSSS(state);
-      checkGeometry(state);
-      checkBackdrop(state);
+      if (!retained) {
+        checkPipelineContext(state, object);
+        assertInstances(object, state.instanceSignature);
+        assertBatch(object, state.batchSignature);
+        assertSkinning(object, state.skinSignature);
+        assertMorphs(object, state.morphSignature);
+        checkFog(state, context);
+        checkEnvironment(state, context);
+        checkTransmission(state);
+        checkVolume(state);
+        checkSSS(state);
+        checkGeometry(state);
+        checkBackdrop(state);
+      }
       selectGeometryAttributes(state);
-      checkAttributes(state, context);
-      checkWireframe(state);
+      if (retained) { if (state.sharedAttributes.length) context.validateAttributeOwners?.(state.sharedAttributes); }
+      else {
+        checkAttributes(state, context);
+        checkWireframe(state);
+      }
       // Match Renderer._renderObjectDirect: source geometry uploads occur after
       // updateBefore and before ordinary node updates and uniform uploads.
       const attributes = captureGeometry(state, frame.renderId, context.captureVertexAttribute);
@@ -3094,25 +3114,27 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       const indirect = context.captureIndirect?.() ?? null;
       updateNodes(state);
       acceptRendererContext(state);
-      assertInstances(object, state.instanceSignature);
-      assertBatch(object, state.batchSignature);
-      assertSkinning(object, state.skinSignature);
-      assertMorphs(object, state.morphSignature);
-      checkLights(state);
-      checkPMREM(state);
-      checkUniformBuffers(state, true);
-      checkAttributes(state, context);
-      checkPipelineContext(state, object);
-      checkFog(state, context);
-      checkEnvironment(state, context);
-      checkTransmission(state);
-      checkVolume(state);
-      checkSSS(state);
-      checkGeometry(state);
-      checkBackdrop(state);
-      checkClipping(state, context);
-      checkWireframe(state);
-      const textures = readTextures(state);
+      if (!retained) {
+        assertInstances(object, state.instanceSignature);
+        assertBatch(object, state.batchSignature);
+        assertSkinning(object, state.skinSignature);
+        assertMorphs(object, state.morphSignature);
+        checkLights(state);
+        checkPMREM(state);
+        checkUniformBuffers(state, true);
+        checkAttributes(state, context);
+        checkPipelineContext(state, object);
+        checkFog(state, context);
+        checkEnvironment(state, context);
+        checkTransmission(state);
+        checkVolume(state);
+        checkSSS(state);
+        checkGeometry(state);
+        checkBackdrop(state);
+        checkClipping(state, context);
+        checkWireframe(state);
+      }
+      const textures = readTextures(state, false, !retained);
       const storage = readStorage(state);
       const uniforms = state.bindings.map((group, index) => {
         const layout = descriptor.groups[index], packet = new Uint8Array(layout.byteLength);

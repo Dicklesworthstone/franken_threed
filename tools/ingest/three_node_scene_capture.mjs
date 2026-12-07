@@ -1123,7 +1123,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       }
       const updateContext = {...frameContext, scene: draw.bundleScene ?? root, object: draw.object, material: draw.material,
         ...(draw.binding.lights ? {lights: draw.binding.lights} : {}),
-        captureVertexAttribute, clippingContext: draw.binding.clippingContext,
+        captureVertexAttribute, clippingContext: draw.binding.clippingContext, retained: draw.binding.retained === true,
         captureIndirect: () => captureIndirectUpload(draw.object, draw.geometry),
         // The source observer selects FULL for animated skins and changed
         // morph weights. Unchanged ordinary object uniforms remain retained
