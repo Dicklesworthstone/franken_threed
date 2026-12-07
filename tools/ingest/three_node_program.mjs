@@ -1104,7 +1104,13 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     return value;
   }
   function textureSignature(nodes, references = null, filtering = null, mappings = null) {
-    const aliases = new Map(), checked = new Map();
+    const aliases = new Map(), checked = new Map(), samples = new Map();
+    // One texture can feed dozens of nodes (a PMREM atlas, a shadow depth map).
+    // Its sample metadata is an idempotent owner query; ask once per texture.
+    const primarySamples = texture => {
+      if (!samples.has(texture)) samples.set(texture, renderer.backend.utils.getTextureSampleData(texture).primarySamples);
+      return samples.get(texture);
+    };
     return JSON.stringify(nodes.map(node => {
       const texture = references ? textureValue(node, references) : node.value;
       if (!aliases.has(texture.uuid)) aliases.set(texture.uuid, aliases.size);
@@ -1139,7 +1145,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
         texture.is3DTexture === true, texture.isData3DTexture === true, node.isTexture3DNode === true,
         texture.is3DTexture === true || texture.isData3DTexture === true ? [texture.wrapS, texture.wrapT, texture.wrapR] : null,
         texture.isCubeTexture === true ? mappings?.get(node) ?? texture.mapping : null,
-        renderer.backend.utils.getTextureSampleData(texture).primarySamples,
+        primarySamples(texture),
         texture.isDepthTexture === true, texture.isDepthTexture === true ? texture.compareFunction : null,
         node.isSampleCompare?.() === true, texture.isDepthTexture === true && texture.compareFunction !== null
           ? renderer.hasCompatibility(three.Compatibility.TEXTURE_COMPARE) : null,
