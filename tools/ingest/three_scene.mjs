@@ -240,7 +240,12 @@ export async function createGpuThreeScene(device,scene,{
     get frameTextures(){return frameTextures;},
     get pendingTextures(){return pendingTextures;},
   });
-  const resourceFailed=()=>!!renderer?.failed||!!textureOwner?.failed||!!shadowOwner?.failed||!!pendingShadow?.failed||!!environmentOwner?.failed||!!pendingEnvironment?.failed||!!backgroundOwner?.failed||!!pendingBackground?.failed||[...geometries.values(),...programGpus(),...instances.values(),...deformations.values(),...pendingDeformations].some(g=>g.failed);
+  // live() runs once per prepared draw. Scan the residency collections in
+  // place: copying every collection into one array made each frame quadratic.
+  const anyFailed=collection=>{for(const g of collection)if(g.failed)return true;return false;};
+  const anyProgramFailed=()=>{for(const m of programGeometries.values())if(anyFailed(m.values()))return true;return false;};
+  const resourceFailed=()=>!!renderer?.failed||!!textureOwner?.failed||!!shadowOwner?.failed||!!pendingShadow?.failed||!!environmentOwner?.failed||!!pendingEnvironment?.failed||!!backgroundOwner?.failed||!!pendingBackground?.failed||
+    anyFailed(geometries.values())||anyProgramFailed()||anyFailed(instances.values())||anyFailed(deformations.values())||anyFailed(pendingDeformations);
   let programTargetSize=null;
   let entries=[],lookup=new Map(),renderer,disposed=false,terminal=null,busy=false,preparing=false,prepareVersion=0,sourceDraws=0,logicalDraws=0,drawCalls=0;
   // End the owner's wait without claiming to cancel already-issued GPU work.
@@ -251,13 +256,15 @@ export async function createGpuThreeScene(device,scene,{
   // Program geometries: source -> attribute-layout key -> residency.
   const programGeometries=new Map();
   const programGpus=()=>[...programGeometries.values()].flatMap(m=>[...m.values()]);
-  const geometryBytes=()=>[...geometries.values(),...programGpus()].reduce((n,g)=>n+g.bufferBytes,0);
-  const instanceBytes=()=>[...instances.values()].reduce((n,g)=>n+g.bufferBytes,0);
+  // Budgets are read once per prepared draw; sum in place, in the same order.
+  const sumBytes=(n,collection)=>{for(const g of collection)n+=g.bufferBytes;return n;};
+  const geometryBytes=()=>{let n=sumBytes(0,geometries.values());for(const m of programGeometries.values())n=sumBytes(n,m.values());return n;};
+  const instanceBytes=()=>sumBytes(0,instances.values());
   // Meshes sharing source geometry share immutable deformer inputs; count those once.
   // Meshes sharing source geometry share immutable deformer inputs through this
   // token (see createGpuThreeDeformation's cache option); count those bytes once.
   const deformationInputs={};
-  const deformationBytes=()=>(deformationInputs.bytes??0)+[...deformations.values(),...pendingDeformations].reduce((n,g)=>n+g.bufferBytes,0);
+  const deformationBytes=()=>(deformationInputs.bytes??0)+sumBytes(sumBytes(0,deformations.values()),pendingDeformations);
   function live(){
     if(disposed)fail('DISPOSED','Source scene bridge is disposed');if(terminal)throw terminal;
     if(resourceFailed()){
