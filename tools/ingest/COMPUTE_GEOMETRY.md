@@ -66,8 +66,8 @@ skinning.
 
 Queued draws retain their accepted morph weights and generated buffers. Weight
 changes do not reconstruct the geometry graph; source material keys and disposal
-control reconstruction. The existing restrictions on shadow receiving and
-transmission in the shared geometry-construction profile remain in place.
+control reconstruction. The existing restriction on shadow receiving in the
+shared geometry-construction profile remains in place.
 
 `three_renderer_geometry_compute.test.mjs` compares graphics and compute WGSL
 with the pinned source, exercises queued ordinary and per-instance weights, and
@@ -107,6 +107,24 @@ uniforms and compute allocation. Material-specific `contextNode` and authored
 The context and clipping source suites include custom/lazy geometry cases plus
 native scene-pass captures that dispatch compute before drawing, preserve
 per-render context and plane values, and release the accepted captures.
+
+## Physical transmission on generated geometry
+
+Physical transmission and dispersion can combine with custom or lazy geometry
+compute. Generated positions keep their compute allocation while the existing
+framebuffer-copy owner supplies the source scene-color snapshots and mipmaps.
+Queued draws retain each accepted target extent, material value and compute
+uniform even when application values change before submission.
+
+Precompiled two-sided glass keeps the source shader's construction side and
+framebuffer selection. Both later raster sides can therefore share the retained
+front snapshot, whereas a cold render constructs its back and front variants
+separately. Temporary raster-side changes do not invalidate the selected graph;
+material-version changes and transmission/dispersion graph checks still apply.
+The same correction covers ordinary Physical and Physical node materials.
+
+The transmission renderer tests compare exact source shaders, construction and
+copy counts, generated-buffer identities, queued bytes and capture cleanup.
 
 ## Grouped compute submission and callback ordering
 

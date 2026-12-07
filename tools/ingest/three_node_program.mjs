@@ -1311,9 +1311,9 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
   }
   const wideLineCoverage = material => materialPrototype(material) === three.Line2NodeMaterial?.prototype &&
     material.alphaToCoverage && renderer.currentSamples > 0;
-  function transmissionSignature(material) {
+  function transmissionSignature(material, side = material.side) {
     if (!physicalPrototypes.includes(materialPrototype(material))) return null;
-    return JSON.stringify([material.useTransmission, material.useDispersion, material.useTransmission ? material.side : null,
+    return JSON.stringify([material.useTransmission, material.useDispersion, material.useTransmission ? side : null,
       ...['transmissionNode', 'thicknessNode', 'attenuationDistanceNode', 'attenuationColorNode', 'dispersionNode']
         .map(key => sourceId(material[key]))]);
   }
@@ -1764,7 +1764,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
         // The instance UUID key keeps weights with their matrix/color owner.
         Object.keys(object.geometry.morphAttributes).length && (!materialProfile ||
           !instanceExtension && object.count > 1 && object.morphTexture != null) || !extension && object.receiveShadow ||
-        !materialProfile && prepared.transparent || prepared.wireframe && (!extension || namedGeometry) || !extension && prepared.useTransmission ||
+        !materialProfile && prepared.transparent || prepared.wireframe && (!extension || namedGeometry) || !materialProfile && prepared.useTransmission ||
         !extension && !geometrySetup && prepared.lights !== true || prepared.isShadowPassMaterial === true ||
         (geometrySetup ? ['lightsNode', 'contextNode'] : extension ? ['geometryNode', 'lightsNode', 'contextNode']
           : [...GRAPH_SLOTS, 'contextNode']).some(name => prepared[name] != null) ||
@@ -2956,7 +2956,13 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       fail('CHANGED', 'Native material or scene environment changed; compile the graph again');
   }
   function checkTransmission(state) {
-    if (transmissionSignature(prepareMaterial(state.material, state.preparedPrototype)) !== state.transmissionSignature)
+    const material = prepareMaterial(state.material, state.preparedPrototype);
+    // Source side passes retain their construction graph after compileAsync
+    // restores DoubleSide. Temporary raster sides must not invalidate that
+    // graph; material versions, transmission flags and node identities still do.
+    const side = state.sidePass === true && state.materialVersion === material.version
+      ? state.materialSide : material.side;
+    if (transmissionSignature(material, side) !== state.transmissionSignature)
       fail('CHANGED', 'Native transmission or dispersion graph changed; compile the physical draw variant again');
   }
   function checkVolume(state) {

@@ -4,8 +4,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {registerHooks} from 'node:module';
 import * as THREE from '../../upstream/three.js/build/three.webgpu.js';
+import SourceAttributeUtils from '../../upstream/three.js/src/renderers/webgpu/utils/WebGPUAttributeUtils.js';
+import SourceNodeManager from '../../upstream/three.js/src/renderers/common/nodes/NodeManager.js';
+import SourceRenderObjects from '../../upstream/three.js/src/renderers/common/RenderObjects.js';
+import SourceRenderer from '../../upstream/three.js/src/renderers/common/Renderer.js';
 import {createWebGPURendererClass} from './three_renderer.mjs';
 import {geometryDevice} from './fixtures/gpu_geometry_device.mjs';
+import {captureComputeStorage} from './gpu_compute_attributes.mjs';
 import {RectAreaLightTexturesLib} from './fixtures/three_rect_area_light.mjs';
 const N = THREE.TSL;
 const upstream = new URL('../../upstream/three.js/', import.meta.url);
@@ -31,10 +36,19 @@ async function fixture(t, options = {}) {
   };
   device.createSampler = descriptor => ({...descriptor}); device.queue.writeTexture = () => {};
   device.createRenderPipeline = descriptor => ({...descriptor, getBindGroupLayout: () => ({})});
+  device.createComputePipeline = descriptor => ({...descriptor, getBindGroupLayout: index => ({index})});
+  device.createComputePipelineAsync = descriptor => Promise.resolve(device.createComputePipeline(descriptor));
   const createEncoder = device.createCommandEncoder;
   device.createCommandEncoder = descriptor => {
     const encoder = createEncoder(), commands = [];
     return {...encoder,
+      beginComputePass(descriptor) {
+        const command = {compute: true, descriptor, draws: [], groups: new Map(), dispatches: []};
+        commands.push(command);
+        return {setPipeline(pipeline) { command.pipeline = pipeline; },
+          setBindGroup(index, group) { command.groups.set(index, group); },
+          dispatchWorkgroups(...size) { command.dispatches.push(size); }, end() {}};
+      },
       beginRenderPass(descriptor) {
         const pass = encoder.beginRenderPass(descriptor), record = device.passes.at(-1);
         commands.push(record);
@@ -50,7 +64,15 @@ async function fixture(t, options = {}) {
   };
   const submit = device.queue.submit;
   device.queue.submit = commands => {
-    for (const list of commands) for (const command of list) events.push(command);
+    for (const list of commands) for (const command of list) {
+      if (command.compute) {
+        command.buffers = [...command.groups.values()].flatMap(group => group.entries)
+          .map(entry => entry.resource?.buffer).filter(Boolean);
+        command.bytes = command.buffers.map(buffer => new Uint8Array(buffer.data).slice());
+        device.onCompute?.(command);
+      }
+      events.push(command);
+    }
     submit(commands);
   };
   let configuration;
@@ -78,6 +100,210 @@ const copies = events => events.filter(event => event.copy);
 const sampled = draw => [...draw.groups.values()].flatMap(({group}) => group.entries ?? [])
   .map(entry => entry.resource?.texture).filter(Boolean);
 const uniformValues = draw => [...draw.contents.values()].flatMap(bytes => [...new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4)]);
+
+function generatedTransmission(t, f, lazy) {
+  const material = new THREE.MeshPhysicalNodeMaterial({transmission: .75, thickness: .0625,
+    roughness: .25, dispersion: .5, side: THREE.DoubleSide});
+  material.colorNode = N.uniform(new THREE.Color(.1875, .3125, .4375)).setName('generatedTransmission');
+  material.positionNode = N.attribute('generatedPosition');
+  const object = f.mesh(material), count = object.geometry.attributes.position.count;
+  const attribute = new THREE.StorageBufferAttribute(count, 3), step = N.uniform(.125).setName('generatedShift');
+  const input = N.storage(object.geometry.attributes.position, 'vec3', count).toReadOnly();
+  const output = N.storage(attribute, 'vec3', count);
+  const state = {material, object, attribute, step, builds: 0, initializations: 0};
+  const install = geometry => { state.builds++; geometry.setAttribute('generatedPosition', attribute); };
+  class GeneratedStep extends THREE.ComputeNode {
+    setup(builder) {
+      if (builder.object) install(builder.geometry);
+      return super.setup(builder);
+    }
+  }
+  const body = N.Fn(() => {
+    output.element(N.instanceIndex).assign(input.element(N.instanceIndex).add(N.vec3(step, 0, 0)));
+  })();
+  const kernel = lazy ? body.compute(count) : new GeneratedStep(body, [64]);
+  kernel.count = count; kernel.name = 'transmission-geometry';
+  kernel.onInit(() => { state.initializations++; });
+  material.geometryNode = lazy ? N.Fn(({geometry}) => { install(geometry); return kernel; })() : kernel;
+  state.kernel = kernel;
+  t.after(() => { kernel.dispose(); object.geometry.dispose(); material.dispose(); });
+  return state;
+}
+
+function sourceTransmission(t, f, object) {
+  const {renderer, scene, camera} = f;
+  renderer.debug.onNodeBuilderCreated = null;
+  // r186 sorts shared uniforms by node creation ID. Initialize the lazy global
+  // camera accessor before either renderer constructs its own light uniforms.
+  const cameraBuilder = new THREE.WGSLNodeBuilder(null, renderer); cameraBuilder.camera = camera;
+  N.cameraPosition.getNodeType(cameraBuilder);
+  const nodes = new SourceNodeManager(renderer, {createNodeBuilder: object => new THREE.WGSLNodeBuilder(object, renderer)});
+  nodes.nodeFrame = renderer._nodes.nodeFrame;
+  const objects = new SourceRenderObjects(renderer, nodes, {}, {delete() {}}, {deleteForRender() {}}, {});
+  const lights = N.lights(scene.children.filter(child => child.isLight)), context = {id: 0};
+  const records = new WeakMap(), initialized = new WeakSet(), copied = [], dispatched = [];
+  const upload = new SourceAttributeUtils({device: f.device, get(attribute) {
+    let record = records.get(attribute); if (!record) records.set(attribute, record = {}); return record;
+  }});
+  renderer.copyFramebufferToTexture = texture => {
+    if (!renderer._isPreCompiling) copied.push({texture, width: texture.image.width, height: texture.image.height});
+  };
+  renderer.compute = node => {
+    const previous = nodes.nodeFrame.renderId; nodes.nodeFrame.renderId = ++renderer.info.calls;
+    try {
+      if (!initialized.has(node)) { initialized.add(node); node.onInitFunction?.call(node, {renderer}); }
+      nodes.updateBeforeForCompute(node); nodes.updateForCompute(node);
+      // The actual source upload pads vec3 storage before later side builders.
+      for (const group of nodes.getForCompute(node).bindings) for (const binding of group.bindings)
+        if (binding.isStorageBuffer) upload.createAttribute(binding.attribute, 160);
+      dispatched.push(node); nodes.updateAfterForCompute(node);
+    } finally { nodes.nodeFrame.renderId = previous; }
+  };
+  t.after(() => objects.dispose());
+  return {copied, dispatched, phase(compilation = false) {
+    scene.updateMatrixWorld(); camera.updateMatrixWorld();
+    nodes.updateFog(scene); nodes.updateEnvironment(scene);
+    if (compilation) nodes.nodeFrame.update();
+    else nodes.nodeFrame.renderId = ++renderer.info.calls;
+    const previous = [renderer._handleObjectFunction, renderer._compilationPromises, renderer._currentRenderContext,
+      renderer._currentRenderObjectFunction, renderer._renderObjects, renderer._isPreCompiling];
+    const queue = [], result = [];
+    const use = (object, material, scene, camera, lights, group, clipping, passId) => {
+      const owner = objects.get(object, material, scene, camera, lights, context, clipping, passId);
+      const state = owner.getNodeBuilderState();
+      renderer._isPreCompiling = compilation;
+      nodes.updateBefore(owner); owner.getAttributes(); nodes.updateForRender(owner);
+      const textures = owner.getBindings().flatMap(group => group.bindings)
+        .filter(binding => binding.isSampledTexture).map(binding => binding.textureNode.value);
+      nodes.updateAfter(owner); result.push({owner, state, textures});
+    };
+    renderer._currentRenderContext = context; renderer._compilationPromises = compilation ? queue : null;
+    renderer._handleObjectFunction = compilation ? SourceRenderer.prototype._createObjectPipeline : use;
+    renderer._currentRenderObjectFunction = SourceRenderer.prototype.renderObject;
+    renderer._renderObjects = SourceRenderer.prototype._renderObjects;
+    const item = {object, geometry: object.geometry, material: object.material, group: null, clippingContext: null};
+    try {
+      SourceRenderer.prototype._renderTransparents.call(renderer, [item], [item], camera, scene, lights);
+      for (const work of queue) use(work.object, work.material, work.scene, work.camera, work.lightsNode,
+        work.group, work.clippingContext, work.passId);
+      return result;
+    } finally {
+      [renderer._handleObjectFunction, renderer._compilationPromises, renderer._currentRenderContext,
+        renderer._currentRenderObjectFunction, renderer._renderObjects, renderer._isPreCompiling] = previous;
+    }
+  }};
+}
+
+for (const lazy of [false, true]) for (const precompile of [false, true])
+test(`${lazy ? 'lazy' : 'custom'} geometry transmission preserves source shaders, copies and queued storage, precompile=${precompile}`, async t => {
+  const f = await fixture(t), reference = await fixture(t), state = generatedTransmission(t, f, lazy);
+  const source = generatedTransmission(t, reference, lazy);
+  const {renderer, scene, camera} = f, {material, object, attribute, step} = state;
+  f.mesh(new THREE.MeshBasicMaterial({color: 0x804020}));
+  const expected = [], oracle = sourceTransmission(t, reference, source.object);
+  const first = new THREE.RenderTarget(16, 16, {type: THREE.HalfFloatType});
+  const second = new THREE.RenderTarget(8, 8, {type: THREE.HalfFloatType});
+  const sourceFirst = first.clone(), sourceSecond = second.clone();
+  t.after(() => { first.dispose(); second.dispose(); sourceFirst.dispose(); sourceSecond.dispose(); });
+  renderer.setRenderTarget(first); reference.renderer.setRenderTarget(sourceFirst);
+  if (precompile) {
+    oracle.phase(true); await renderer.compileAsync(scene, camera);
+    assert.equal(copies(f.events).length, 0, 'precompilation must not copy unfinished scene color');
+    assert.equal(oracle.copied.length, 0);
+  }
+  let dispatch = 0;
+  // The recording device does not execute WGSL. Give each dispatched storage
+  // generation a distinct value to check which allocation the real draws read.
+  f.device.onCompute = command => {
+    if (command.pipeline.compute.module.label !== 'transmission-geometry') return;
+    const buffer = captureComputeStorage(f.device, attribute).resolve().buffer;
+    assert.ok(command.buffers.includes(buffer), 'the kernel must bind its generated storage allocation');
+    new Float32Array(buffer.data).fill(++dispatch * .25);
+  };
+  reference.renderer._nodes.nodeFrame.update(); expected.push(...oracle.phase());
+  renderer._nodes.nodeFrame.update(); renderer.render(scene, camera);
+  material.thickness = .5625; material.dispersion = .75; step.value = .625;
+  material.colorNode.value.setRGB(.6875, .8125, .9375);
+  reference.renderer.setRenderTarget(sourceSecond); reference.renderer._nodes.nodeFrame.update(); expected.push(...oracle.phase());
+  renderer.setRenderTarget(second); renderer._nodes.nodeFrame.update(); renderer.render(scene, camera);
+  material.thickness = 99; step.value = 99; material.colorNode.value.setRGB(99, 99, 99);
+  renderer.setRenderTarget(null); await renderer.waitForGPU();
+  const computed = f.events.filter(event => event.compute && event.pipeline.compute.module.label === 'transmission-geometry');
+  const copied = copies(f.events), draws = f.device.snapshots.flat().filter(draw => code(draw).includes('generatedTransmission'));
+  assert.equal(computed.length, 2 + (precompile ? 1 : 0));
+  assert.equal(computed.length, oracle.dispatched.length);
+  assert.equal(state.initializations, source.initializations); assert.equal(state.initializations, 1);
+  assert.equal(state.builds, source.builds);
+  assert.equal(draws.length, 4); assert.equal(copied.length, oracle.copied.length);
+  assert.deepEqual(copied.map(copy => [copy.size.width, copy.size.height]), oracle.copied.map(copy => [copy.width, copy.height]));
+  const order = [];
+  for (const event of f.events) {
+    if (event.compute) order.push('compute');
+    else if (event.copy) order.push('copy');
+    else for (const draw of event.draws.filter(draw => draw.indexed))
+      order.push(code(draw).includes('generatedTransmission') ? draw.pipeline.primitive.frontFace : 'opaque');
+  }
+  const phase = ['compute', 'opaque', 'copy', 'cw', ...(precompile ? [] : ['copy']), 'ccw'];
+  assert.deepEqual(order, [...(precompile ? ['compute'] : []), ...phase, ...phase]);
+  const canonical = code => code.replace(/NodeBuffer_\d+/g, 'NodeBuffer');
+  for (const [index, draw] of draws.entries()) {
+    const {state: builder, textures} = expected[index];
+    const compute = builder.updateBeforeNodes.indexOf(source.kernel);
+    assert.ok(compute !== -1);
+    assert.ok(builder.updateBeforeNodes.some((node, index) => index > compute && node.isOutputTextureNode),
+      'source schedules generated vertices before its transmission framebuffer copy');
+    assert.equal(canonical(draw.pipeline.vertex.module.code), canonical(builder.vertexShader));
+    assert.equal(canonical(draw.pipeline.fragment.module.code), canonical(builder.fragmentShader));
+    const copy = oracle.copied.findIndex(copy => textures.includes(copy.texture));
+    assert.ok(copy >= 0); assert.ok(sampled(draw).includes(copied[copy].destination.texture));
+    const values = uniformValues(draw);
+    assert.ok(values.includes(index < 2 ? .0625 : .5625)); assert.ok(!values.includes(99));
+  }
+  const uniforms = command => command.bytes.flatMap(bytes => [...new Float32Array(bytes.buffer)]);
+  assert.ok(uniforms(computed.at(-2)).includes(.125)); assert.ok(uniforms(computed.at(-1)).includes(.625));
+  assert.ok(!uniforms(computed.at(-1)).includes(99));
+  const generated = captureComputeStorage(f.device, attribute).resolve().buffer;
+  assert.ok(draws.every(draw => [...draw.streams.values()].includes(generated)));
+  assert.deepEqual(draws.map(draw => new Float32Array(draw.contents.get(generated).buffer)[0]), [.25, .25, .5, .5]);
+  assert.ok(attribute.array.every(value => value === 0)); assert.equal(material.side, THREE.DoubleSide);
+  assert.equal(object.material, material); assert.equal(renderer._nodeCaptureBytes, 0);
+  assert.equal(renderer._materialCaptureValues, 0);
+  assert.equal(renderer._targets.capture(first).references, 0); assert.equal(renderer._targets.capture(second).references, 0);
+  assert.equal(renderer._getSampledTextureInputs().diagnostics.framebuffers.bindings, 0);
+});
+
+for (const Material of [THREE.MeshPhysicalMaterial, THREE.MeshPhysicalNodeMaterial])
+test(`precompiled ${Material.name} transmission retains source side graphs until material invalidation`, async t => {
+  const candidate = await fixture(t), reference = await fixture(t);
+  const materials = [candidate, reference].map(f => {
+    const material = new Material({transmission: .75, dispersion: .5, thickness: .375, side: THREE.DoubleSide});
+    material.colorNode = N.uniform(new THREE.Color(.25, .5, .75)).setName('precompiledTransmission');
+    const object = f.mesh(material); t.after(() => { object.geometry.dispose(); material.dispose(); });
+    return {material, object};
+  });
+  const oracle = sourceTransmission(t, reference, materials[1].object), compiled = oracle.phase(true);
+  assert.equal(compiled[0].state, compiled[1].state, 'source compilation constructs one restored DoubleSide graph');
+  await candidate.renderer.compileAsync(candidate.scene, candidate.camera);
+  assert.equal(copies(candidate.events).length, 0); assert.equal(oracle.copied.length, 0);
+  const expected = [];
+  for (const invalidate of [false, true]) {
+    if (invalidate) for (const {material} of materials) material.needsUpdate = true;
+    const selected = oracle.phase(); expected.push(...selected);
+    if (!invalidate) assert.ok(selected.every((use, index) => use.state === compiled[index].state),
+      'temporary BackSide and FrontSide draws retain their source precompiled graph');
+    candidate.renderer.render(candidate.scene, candidate.camera); await candidate.renderer.waitForGPU();
+  }
+  const draws = candidate.device.snapshots.flat().filter(draw => code(draw).includes('precompiledTransmission'));
+  assert.equal(draws.length, expected.length);
+  for (const [index, draw] of draws.entries()) {
+    assert.equal(draw.pipeline.vertex.module.code, expected[index].state.vertexShader);
+    assert.equal(draw.pipeline.fragment.module.code, expected[index].state.fragmentShader);
+  }
+  assert.equal(copies(candidate.events).length, oracle.copied.length);
+  assert.deepEqual(draws.map(draw => draw.pipeline.primitive.frontFace), ['cw', 'ccw', 'cw', 'ccw']);
+  assert.ok(materials.every(({material}) => material.side === THREE.DoubleSide));
+  assert.equal(candidate.renderer._nodeCaptureBytes, 0);
+});
 
 for (const sharedNode of [false, true]) test(`backdrops copy the preceding draw prefix and keep source transparent ordering, sharedNode=${sharedNode}`, async t => {
   const f = await fixture(t), {renderer, scene, camera} = f;

@@ -1019,12 +1019,12 @@ test(`${custom ? 'custom' : 'lazy'} geometry morph construction follows source t
   assert.equal(actual.initializations, 0); assert.equal(candidate.computes.length, 0);
 });
 
-test('shaded geometry compute keeps unsupported receiver and transmission construction outside its profile', async t => {
-  for (const feature of ['receiver', 'transmission']) {
+test('shaded geometry compute keeps unsupported material context and authored lights outside its profile', async t => {
+  for (const feature of ['material context', 'authored lights']) {
     const f = shadedGeometry(t, fixture(t, {background: false}), 'combined', T.MeshPhysicalNodeMaterial);
     const state = customGeneratedGeometry(f);
-    if (feature === 'receiver') f.object.receiveShadow = true;
-    else f.material.transmission = .5;
+    if (feature === 'material context') f.material.contextNode = N.builtinAOContext(N.float(.5));
+    else f.material.lightsNode = N.lights([]);
     await f.renderer.init();
     assert.throws(() => compileGeometry(f), {code: 'THREE_NODE_PROGRAM_STORAGE'}, feature);
     assert.equal(state.builds, 0); assert.equal(state.initializations, 0); assert.equal(f.computes.length, 0);
