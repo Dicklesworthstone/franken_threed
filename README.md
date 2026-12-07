@@ -2,7 +2,7 @@
 
 <div align="center">
 
-[![Status](https://img.shields.io/badge/status-plan--stage%20%C2%B7%20no%20implementation-orange)](#honest-status)
+[![Status](https://img.shields.io/badge/status-phase%200%2F1%20in%20progress%20%C2%B7%200%20speedup%20measured-yellow)](#honest-status)
 [![Upstream](https://img.shields.io/badge/three.js-r186%20pinned-000000)](#the-pin)
 [![Core](https://img.shields.io/badge/core-Rust%20%2F%20Wasm%20%2B%20WebGPU-b7410e)](#architecture)
 [![Async](https://img.shields.io/badge/async-asupersync%20only-0969da)](#asupersync-is-the-async-foundation)
@@ -30,7 +30,7 @@ Existing authoring knowledge stays useful. You keep writing Three.js.
 
 | Question | Answer |
 |---|---|
-| Is there a Cargo workspace? | **Yes** — workspace with `f3d-core` and `f3d-runtime` crates (`b43f846`, `4ab9611`, `8910299`) |
+| Is there a Cargo workspace? | **Partly** — 4 of 11 planned crates exist (`f3d-core`, `f3d-math`, `f3d-graph`, `f3d-runtime`; ~72k lines Rust), plus active work creating `f3d-scene` and `f3d-gpu`. Not yet wired into the production JS CLI output. |
 | Is the upstream oracle pinned? | **Yes** — Three.js r186 pinned at commit `148ef33ecb6d2502ff796d4554abd1549c95d519` with package reconciliation evidence (`5c2776d`, `7a0ad38`) |
 | Are test evidence conventions in place? | **Yes** — structured event schema and test evidence helper (`3772bbc`) |
 | Does Rust code execute in real browsers? | **Yes** — a real Rust program executes through the Asupersync browser host in HeadlessChrome 152 and Safari 26.5 with eight probes passing (timer wakeups, oneshot join, 1000 host turns, reentry rejection, 10k self-wakes, cooperative cancellation, region drain before close, fetch abort with server-observed disconnect) as of commits `8910299`, `7cd379e`, `8f1ca58` |
@@ -585,15 +585,18 @@ franken_threed/
 ├── COMPREHENSIVE_PLAN_FOR_THE_DESIGN_OF_FRANKENTHREED.md   # the technical constitution
 ├── AGENTS.md                                               # operating contract for AI coding agents
 ├── README.md
-├── LICENSE                                                 # MIT + OpenAI/Anthropic rider
-├── .gitignore
-├── .gitattributes
-└── .beads/                                                 # br issue graph: the plan as beads (see AGENTS.md)
+├── DEPENDENCY_ADMISSION.md                                 # pinned crate/tool admission ledger
+├── Cargo.toml / Cargo.lock / rust-toolchain.toml           # Rust workspace (nightly-2026-08-31)
+├── crates/                                                 # Rust execution core (f3d-core, f3d-math, f3d-graph, f3d-runtime, ...)
+├── tools/                                                  # JS ingestion CLI, compatibility facade, general-webgpu bridge (over 12k JS budget; being unified into Rust crates)
+├── tests/                                                  # unit, fixture, bridge, and WebGPU E2E suites
+├── scripts/                                                # line-count.sh, oracle-checkout.sh
+├── upstream/                                               # pinned Three.js r186 oracle metadata & checkout
+├── evidence/                                               # reconciliation & verification artifacts
+└── .beads/                                                 # br issue graph (run `br ready --json`)
 ```
 
-Everything else — the Cargo workspace, the pinned upstream checkout, the feature
-manifest, the conformance harness, the benchmark corpus — is future work. The
-work itself is tracked as beads: run `br ready --json` to see what is unblocked.
+Run `bash scripts/line-count.sh` for current per-crate Rust and JS/TS line counts against the Plan §17 budgets.
 
 ---
 
@@ -616,7 +619,7 @@ work itself is tracked as beads: run `br ready --json` to see what is unblocked.
 
 ## FAQ
 
-**Can I use this today?** No. There is no code.
+**Can I use this today?** Only experimentally for `general-webgpu` routing and standalone HTML packaging via `node tools/ingest/cli.mjs`; the Rust/Wasm `f3d` CLI binary, `Specialized WebGPU` acceleration, and H1–H8 performance gates are not complete yet, and zero speedup has been measured.
 
 **Is this a fork of Three.js?** No. It is a compiler and execution core that
 consumes an unmodified pinned Three.js, retains upstream components where exact

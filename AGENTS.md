@@ -14,10 +14,10 @@ MUST LISTEN TO ME. I AM IN CHARGE, NOT YOU.
 
 ## RULE 0.1 - VALUE DELIVERY OVER PROCESS: NO PROCESS PORN
 
-FrankenThreeD currently has **zero implementation**. There is a plan document
-and nothing else. Every hour spent on meta-infrastructure is an hour not spent
-on the Phase 0 foundation gate, which is the only thing that can tell us whether
-this project should exist at all.
+FrankenThreeD is in **early implementation (Phase 0/1)** with **zero kill gates
+closed and zero measured speedup**. Every hour spent on meta-infrastructure is
+an hour not spent closing the Phase 0/1 foundation, bridge, and first-product
+gates — the only things that can tell us whether this project should exist at all.
 
 **Process is never the product unless the user explicitly asks for process
 work.** Beads, plans, Agent Mail, audits, manifests, provenance, logging, CI,
@@ -1097,29 +1097,26 @@ Do not use broad scripted rewrites where a hand patch is safer.
 
 ## Current Repository State
 
-At the time this file was written, `/Users/jemanuel/projects/franken_threed`
-contained only:
+Updated after the 2026-12-07 reality check:
 
-- `COMPREHENSIVE_PLAN_FOR_THE_DESIGN_OF_FRANKENTHREED.md`
-- `AGENTS.md`
-- `README.md`
-- `LICENSE`, `.gitignore`, `.gitattributes`
-- `.beads/` — the `br` issue tracker (prefix `f3d`), holding the plan converted
-  into an execution graph: one epic per Section 19 work unit (F3D-01 … F3D-24,
-  with F3D-12/15/18/21/22 split into an early slice and a closure epic exactly
-  as Section 19 prescribes), child tasks under each, three standalone kill-gate
-  beads (Foundation, Bridge, Generalization; gates 3 and 5 live inside F3D-11
-  and F3D-24), and one deferred placeholder for the optional research tier.
-  Epic-level `blocks` edges encode the Section 19 closure ordering; child-level
-  edges encode actual start prerequisites. Start with `br ready --json`.
-
-There is **no Cargo workspace, no pinned Three.js checkout, no test harness, and
-no measurement**. When those are added, update this section or replace it with
-the actual workspace map.
-
-The plan document explicitly states that it does not create a repository,
-issues, commits, or releases, and that no FrankenThreeD performance result has
-been established.
+- **Plan & contracts:** `COMPREHENSIVE_PLAN_FOR_THE_DESIGN_OF_FRANKENTHREED.md`,
+  `AGENTS.md`, `README.md`, `DEPENDENCY_ADMISSION.md`, `rust-toolchain.toml`
+  (`nightly-2026-08-31`).
+- **Rust workspace (`crates/`):** `f3d-core`, `f3d-math`, `f3d-graph`,
+  `f3d-runtime` exist (with `f3d-scene`, `f3d-gpu`, `f3d-shader`, `f3d-assets`,
+  `f3d-compiler`, `f3d-cli`, `f3d-conformance` still being built out). Run
+  `bash scripts/line-count.sh` for live per-crate Rust vs JS/TS counts.
+- **JS ingestion, compatibility & general-webgpu bridge (`tools/`):** `tools/ingest/`,
+  `tools/compat/`, `tools/compat-facade/`, `tools/upstream/`. Currently far over
+  Plan §17.2's ~12k JS/TS budget; do not grow a second engine in JS — unify hot
+  paths into the Rust workspace crates.
+- **Tests & evidence (`tests/`, `evidence/`, `scripts/`):** unit, bridge
+  counterexample, and SwiftShader E2E suites plus `scripts/line-count.sh` and
+  `scripts/oracle-checkout.sh`.
+- **Issue tracker (`.beads/`):** `br` issue graph (`f3d-*`), including
+  reality-check triage, unification, GPU performance, and opt-in visual quality
+  epics. Start with `br ready --json` and `bv --robot-triage`.
+- **Honest status:** 0 of 5 kill gates closed; 0 hardware speedups measured.
 
 ---
 
