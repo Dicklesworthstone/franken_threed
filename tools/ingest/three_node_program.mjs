@@ -1764,7 +1764,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
         // The instance UUID key keeps weights with their matrix/color owner.
         Object.keys(object.geometry.morphAttributes).length && (!materialProfile ||
           !instanceExtension && object.count > 1 && object.morphTexture != null) || !extension && object.receiveShadow ||
-        !extension && prepared.transparent || prepared.wireframe && (!extension || namedGeometry) || !extension && prepared.useTransmission ||
+        !materialProfile && prepared.transparent || prepared.wireframe && (!extension || namedGeometry) || !extension && prepared.useTransmission ||
         !extension && !geometrySetup && prepared.lights !== true || prepared.isShadowPassMaterial === true ||
         (geometrySetup ? ['lightsNode', 'contextNode'] : extension ? ['geometryNode', 'lightsNode', 'contextNode']
           : [...GRAPH_SLOTS, 'contextNode']).some(name => prepared[name] != null) ||

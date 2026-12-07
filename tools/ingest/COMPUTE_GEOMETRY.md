@@ -75,6 +75,21 @@ checks target invalidation and disposal. Its recording device verifies command
 ordering and resource contents; it does not establish browser pixel parity or
 hardware performance.
 
+## Transparent generated geometry
+
+Lazy `geometryNode` functions and custom compute setup can also construct
+transparent Basic, Standard and Physical node materials. Two-sided materials
+keep the source back-face/front-face passes, independent draw bindings and
+queued opacity values. `forceSinglePass` retains its ordinary source behavior.
+
+Construction follows the source render-object lifetime: a cold two-sided render
+can construct each side separately, while `compileAsync` builds after the
+material's `DoubleSide` state has been restored. Subsequent rendering preserves
+those constructed graphs. Compute updates keep their source FRAME or OBJECT
+frequency, and both passes borrow the existing generated storage allocation.
+The geometry-compute regressions compare source shader construction and callback
+traces, captured uniforms, vertex selection and submitted buffer identities.
+
 ## Grouped compute submission and callback ordering
 
 `renderer.compute([first, second])` records one compute pass and submits it once,

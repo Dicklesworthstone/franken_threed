@@ -566,11 +566,28 @@ function sourceGeometryPrograms(t, f) {
   const objects = new SourceRenderObjects(f.renderer, nodes, {}, {delete() {}}, {deleteForRender() {}}, {});
   const lights = N.lights([]), context = {id: 0};
   t.after(() => objects.dispose());
-  return {nodes, use(object = f.object, selectAttributes = true) {
+  return {nodes, use(object = f.object, selectAttributes = true, passId = null) {
     lights.setLights(f.sourceLights ?? []);
     nodes.updateFog(f.scene); nodes.updateEnvironment(f.scene);
-    const owner = objects.get(object, object.material, f.scene, f.camera, lights, context, null);
+    const owner = objects.get(object, object.material, f.scene, f.camera, lights, context, null, passId);
     return {owner, state: owner.getNodeBuilderState(), attributes: selectAttributes ? owner.getAttributes() : null};
+  }, passes(run, compilation = false) {
+    const {renderer, object, scene, camera} = f;
+    const previous = [renderer._handleObjectFunction, renderer._compilationPromises, renderer._currentRenderContext];
+    const result = [], queue = [];
+    renderer._currentRenderContext = context;
+    renderer._compilationPromises = compilation ? queue : null;
+    renderer._handleObjectFunction = compilation ? SourceRenderer.prototype._createObjectPipeline :
+      (object, material, scene, camera, lights, group, clipping, passId) => result.push(run(object, passId));
+    try {
+      // compileAsync queues these work items while renderObject temporarily
+      // selects each side, then builds with the restored material side.
+      SourceRenderer.prototype.renderObject.call(renderer, object, scene, camera, object.geometry, object.material, null, lights);
+      if (compilation) for (const work of queue) result.push(run(work.object, work.passId));
+      return result;
+    } finally {
+      [renderer._handleObjectFunction, renderer._compilationPromises, renderer._currentRenderContext] = previous;
+    }
   }};
 }
 function compileGeometry(f, object = f.object) {
@@ -580,6 +597,154 @@ function compileGeometry(f, object = f.object) {
     {object, material: object.material, scene: f.scene, camera: f.camera, lights: f.sourceLights ?? [],
       frameId: f.renderer._nodes.nodeFrame.frameId, renderId: f.renderer.info.calls});
 }
+
+for (const custom of [false, true]) for (const precompile of [false, true]) for (const frequency of ['frame', 'object'])
+test(`${custom ? 'custom' : 'lazy'} transparent geometry keeps source side construction and ${frequency} callbacks with precompile=${precompile}`, async t => {
+  const reference = fixture(t, {background: false}), candidate = fixture(t, {background: false});
+  const states = [reference, candidate].map(f => {
+    const state = inheritedKernel(f, frequency); state.setups = []; state.trace = [];
+    Object.assign(f.material, {transparent: true, side: T.DoubleSide, opacity: .375});
+    if (custom) state.kernel.setup = function (builder) {
+      if (builder.object) state.setups.push(builder.material.side);
+      return T.ComputeNode.prototype.setup.call(this, builder);
+    };
+    else f.material.geometryNode = N.Fn(({material}) => { state.setups.push(material.side); return state.kernel; })();
+    state.observe = (stage, frame) => state.trace.push([stage, frame.object === null ? 'compute' : frame.material.side]);
+    return state;
+  });
+  const [expected, actual] = states;
+  await reference.renderer.init(); await candidate.renderer.init();
+  const source = sourceGeometryPrograms(t, reference), sourceDispatches = [], initialized = new WeakSet();
+  source.nodes.nodeFrame = reference.renderer._nodes.nodeFrame;
+  reference.renderer.compute = node => {
+    const frame = source.nodes.nodeFrame, previous = frame.renderId; frame.renderId = ++reference.renderer.info.calls;
+    try {
+      if (!initialized.has(node)) { initialized.add(node); node.onInitFunction?.call(node, {renderer: reference.renderer}); }
+      source.nodes.updateBeforeForCompute(node); source.nodes.updateForCompute(node);
+      sourceDispatches.push(node); source.nodes.updateAfterForCompute(node);
+    } finally { frame.renderId = previous; }
+  };
+  const sourcePhase = compilation => {
+    source.nodes.nodeFrame.renderId = ++reference.renderer.info.calls;
+    return source.passes((object, passId) => {
+      const current = source.use(object, true, passId);
+      source.nodes.updateBefore(current.owner); source.nodes.updateForRender(current.owner);
+      source.nodes.updateAfter(current.owner);
+      return current;
+    }, compilation);
+  };
+  let steps = 0;
+  candidate.device.onCompute = pass => new Float32Array(storage(pass)[0].data).fill(++steps * .125);
+  if (precompile) {
+    sourcePhase(true); await candidate.renderer.compileAsync(candidate.scene, candidate.camera);
+    assert.equal(draws(candidate).length, 0, 'precompilation preserves compute effects without submitting color draws');
+  }
+  const firstSource = sourcePhase(false);
+  candidate.renderer.render(candidate.scene, candidate.camera);
+  const firstPackets = packets(candidate).slice();
+  for (const [f, state] of [[reference, expected], [candidate, actual]]) {
+    f.material.opacity = .8125; state.nextStep = .625; f.renderer._nodes.nodeFrame.update();
+  }
+  const warmSource = sourcePhase(false);
+  candidate.renderer.render(candidate.scene, candidate.camera);
+  candidate.material.opacity = 99; actual.nextStep = 99;
+  await drain(candidate.renderer);
+  assert.deepEqual(actual.setups, expected.setups);
+  assert.deepEqual(expected.setups, precompile ? [T.DoubleSide] : [T.BackSide, T.FrontSide]);
+  assert.equal(firstSource[0].state === firstSource[1].state, precompile);
+  assert.notEqual(firstSource[0].owner, firstSource[1].owner, 'source pass keys retain separate render objects');
+  assert.equal(firstPackets.length, 2);
+  assert.notEqual(firstPackets[0].binding.nodeProgram, firstPackets[1].binding.nodeProgram, 'each side retains its own binding owner');
+  const canonical = code => code.replace(/NodeBuffer_\d+/g, 'NodeBuffer');
+  const accepted = packets(candidate), submitted = draws(candidate);
+  assert.equal(accepted.length, 4); assert.equal(submitted.length, 4);
+  for (let index = 0; index < 4; index++) {
+    const program = accepted[index].binding.nodeProgram, sourceState = (index < 2 ? firstSource : warmSource)[index % 2].state;
+    assert.equal(canonical(program.vertex), canonical(sourceState.vertexShader));
+    assert.equal(canonical(program.fragment), canonical(sourceState.fragmentShader));
+    assert.equal(program, firstPackets[index % 2].binding.nodeProgram, 'warm side passes retain source construction');
+    const uniforms = [...submitted[index].contents].filter(([buffer]) => buffer.usage & 64)
+      .flatMap(([, bytes]) => [...new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4)]);
+    assert.ok(uniforms.includes(index < 2 ? .375 : .8125), 'submitted opacity belongs to the accepted draw');
+    assert.ok(!uniforms.includes(99));
+  }
+  assert.deepEqual(submitted.map(draw => [draw.pipeline.primitive.frontFace, draw.pipeline.primitive.cullMode]),
+    [['cw', 'back'], ['ccw', 'back'], ['cw', 'back'], ['ccw', 'back']]);
+  assert.deepEqual(actual.trace, expected.trace, 'source side passes own callback order and update-frequency deduplication');
+  assert.equal(candidate.computes.length, sourceDispatches.length);
+  assert.equal(candidate.computes.length, frequency === 'frame' ? 2 : precompile ? 6 : 4);
+  assert.equal(actual.initializations, expected.initializations); assert.equal(actual.initializations, 1);
+  const compute = source.nodes.getForCompute(expected.kernel), gpu = storage(candidate.computes[0])[0];
+  assert.ok(candidate.computes.every(pass => storage(pass)[0] === gpu));
+  assert.ok(submitted.every(draw => draw.contents.has(gpu)), 'transparent graphics and compute share one resident storage allocation');
+  assert.equal(canonical(candidate.computes[0].pipeline.compute.module.code), canonical(compute.computeShader));
+  assert.ok(actual.attribute.array.every(value => value === 0), 'GPU writes do not mutate the public CPU attribute');
+  assert.equal(candidate.material.side, T.DoubleSide); assert.equal(reference.material.side, T.DoubleSide);
+  assert.equal(candidate.renderer._nodeCaptureBytes, 0);
+});
+
+for (const custom of [false, true]) for (const precompile of [false, true])
+test(`${custom ? 'custom' : 'lazy'} transparent generated vertices retain source storage selections with precompile=${precompile}`, async t => {
+  const reference = fixture(t, {background: false}), candidate = fixture(t, {background: false});
+  for (const f of [reference, candidate]) Object.assign(f.material, {transparent: true, side: T.DoubleSide, opacity: .5});
+  const setup = custom ? customGeneratedGeometry : jelly, expected = setup(reference), actual = setup(candidate);
+  await reference.renderer.init(); await candidate.renderer.init();
+  const source = sourceGeometryPrograms(t, reference), records = new WeakMap(), initialized = new WeakSet(), dispatches = [];
+  source.nodes.nodeFrame = reference.renderer._nodes.nodeFrame;
+  const upload = new SourceAttributeUtils({device: reference.device, get(attribute) {
+    let record = records.get(attribute); if (!record) records.set(attribute, record = {}); return record;
+  }});
+  reference.renderer.compute = node => {
+    const frame = source.nodes.nodeFrame, previous = frame.renderId; frame.renderId = ++reference.renderer.info.calls;
+    try {
+      if (!initialized.has(node)) { initialized.add(node); node.onInitFunction?.call(node, {renderer: reference.renderer}); }
+      source.nodes.updateBeforeForCompute(node); source.nodes.updateForCompute(node);
+      for (const group of source.nodes.getForCompute(node).bindings) for (const binding of group.bindings)
+        if (binding.isStorageBuffer) upload.createAttribute(binding.attribute, 160);
+      dispatches.push(node.name); source.nodes.updateAfterForCompute(node);
+    } finally { frame.renderId = previous; }
+  };
+  const sourcePhase = compilation => {
+    source.nodes.nodeFrame.renderId = ++reference.renderer.info.calls;
+    return source.passes((object, passId) => {
+      const current = source.use(object, false, passId); source.nodes.updateBefore(current.owner);
+      const attributes = current.owner.getAttributes();
+      source.nodes.updateForRender(current.owner); source.nodes.updateAfter(current.owner);
+      return {...current, selected: expected.attributes.findIndex(attribute => attributes.includes(attribute))};
+    }, compilation);
+  };
+  let steps = 0;
+  candidate.device.onCompute = pass => {
+    if (pass.pipeline.compute.module.label === 'geometry-step') new Float32Array(storage(pass)[0].data).fill(++steps * .125);
+  };
+  if (precompile) { sourcePhase(true); await candidate.renderer.compileAsync(candidate.scene, candidate.camera); }
+  const selected = [];
+  for (let turn = 0; turn < 2; turn++) {
+    if (turn) { reference.renderer._nodes.nodeFrame.update(); candidate.renderer._nodes.nodeFrame.update(); }
+    selected.push(...sourcePhase(false)); candidate.renderer.render(candidate.scene, candidate.camera);
+  }
+  for (const attribute of actual.attributes) attribute.array.fill(99);
+  await drain(candidate.renderer);
+  assert.equal(actual.builds, expected.builds); assert.equal(actual.initializations, expected.initializations);
+  assert.deepEqual(candidate.computes.map(pass => pass.pipeline.compute.module.label), dispatches);
+  const accepted = packets(candidate), submitted = draws(candidate);
+  assert.equal(accepted.length, 4); assert.equal(submitted.length, 4);
+  const canonical = code => code.replace(/NodeBuffer_\d+/g, 'NodeBuffer');
+  const computed = new Set(candidate.computes.filter(pass => pass.pipeline.compute.module.label === 'geometry-step').map(pass => storage(pass)[0]));
+  for (let index = 0; index < 4; index++) {
+    const packet = accepted[index], program = packet.binding.nodeProgram, draw = submitted[index], expectedUse = selected[index];
+    assert.ok(expectedUse.selected >= 0);
+    assert.equal(packet.binding.programGeometry.attributes.storagePosition.id, actual.attributes[expectedUse.selected].id);
+    assert.equal(canonical(program.vertex), canonical(expectedUse.state.vertexShader));
+    assert.equal(canonical(program.fragment), canonical(expectedUse.state.fragmentShader));
+    const location = program.attributes.find(attribute => attribute.name === 'storagePosition').location;
+    const gpu = draw.streams.get(draw.pipeline.vertex.buffers.findIndex(layout =>
+      layout.attributes.some(attribute => attribute.shaderLocation === location)));
+    assert.ok(computed.has(gpu), 'each side draws from the source-selected compute allocation');
+    assert.notEqual(new Float32Array(draw.contents.get(gpu).buffer)[0], 99, 'queued draws do not upload later CPU edits over generated vertices');
+  }
+  assert.equal(candidate.renderer._nodeCaptureBytes, 0);
+});
 
 function shadedGeometry(t, f, feature = 'combined', Material = T.MeshStandardNodeMaterial) {
   f.material = new Material({color: 0x804020}); f.object.material = f.material;
@@ -1338,7 +1503,7 @@ for (const method of ['setup', 'generate'])
 test(`render-triggered compute retains its ${method === 'setup' ? 'shared setup profile' : 'pinned generate'} boundary`, async t => {
   const f = fixture(t, {background: false}), state = inheritedKernel(f);
   state.kernel[method] = function (...args) { return T.ComputeNode.prototype[method].apply(this, args); };
-  if (method === 'setup') f.material.transparent = true;
+  if (method === 'setup') f.material.wireframe = true;
   await f.renderer.init();
   assert.throws(() => f.renderer.render(f.scene, f.camera), {code: 'THREE_NODE_PROGRAM_STORAGE'});
   assert.equal(f.computes.length, 0); assert.equal(draws(f).length, 0);
@@ -1777,7 +1942,7 @@ test('accepted geometry initialization survives a later draw callback failure', 
 });
 
 test('nonshared geometry graph replacement rejects stale descriptors before dispatch', async t => {
-  const f = fixture(t, {background: false}); f.material.transparent = true; jelly(f); await f.renderer.init();
+  const f = fixture(t, {background: false}); f.material.wireframe = true; jelly(f); await f.renderer.init();
   f.renderer.render(f.scene, f.camera); await drain(f.renderer);
   const before = packets(f)[0].binding.nodeProgram, count = f.computes.length;
   f.material.geometryNode = N.Fn(() => {})();
