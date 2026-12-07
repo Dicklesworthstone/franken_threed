@@ -1898,41 +1898,82 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
   // and PMREM identities and versions and the material's render state, reuses
   // its descriptor without recomputing signatures. Any change takes the
   // complete path, which records a fresh token.
-  const retainedDraws = new WeakMap();
+  const retainedDraws = new WeakMap(), staleDraws = new WeakSet();
   let retainedHit = false;
-  function retainedToken(material, object, context, entry) {
+  // Numeric material fields that select code rather than feed uniforms; other
+  // numbers participate only as zero/nonzero, as source version setters do.
+  const RETAINED_ENUMS = new Set(['side', 'shadowSide', 'blending', 'blendSrc', 'blendDst', 'blendEquation', 'blendSrcAlpha',
+    'blendDstAlpha', 'blendEquationAlpha', 'depthFunc', 'stencilFunc', 'stencilFail', 'stencilZFail', 'stencilZPass',
+    'normalMapType', 'combine', 'precision', 'colorWrite', 'stencilWrite']);
+  // Writes a draw's retained token, or compares one with a recorded token in
+  // place, without allocating a second token per draw.
+  class RetainedToken {
+    constructor(prior = null) { this.prior = prior; this.values = prior === null ? [] : null; this.at = 0; this.same = true; }
+    put(value) {
+      if (this.values !== null) this.values.push(value);
+      else if (this.same && !(this.at < this.prior.length && Object.is(this.prior[this.at++], value))) this.same = false;
+    }
+    get matches() { return this.same && this.at === this.prior.length; }
+  }
+  // Texture fields that select code, sampling layout or sampler state.
+  const putTexture = (token, texture) => {
+    token.put(texture ?? null);
+    if (texture?.isTexture !== true) return;
+    for (const value of [texture.version, texture.mapping, texture.channel, texture.format, texture.type,
+      texture.internalFormat, texture.colorSpace, texture.isRenderTargetTexture === true, texture.isPMREMTexture === true,
+      texture.wrapS, texture.wrapT, texture.wrapR, texture.magFilter, texture.minFilter, texture.anisotropy,
+      texture.compareFunction, texture.flipY, texture.generateMipmaps, texture.pmremVersion]) token.put(value);
+  };
+  function retainedToken(material, object, context, entry, token) {
     const geometry = object.geometry, contextNode = renderer.contextNode ?? null, scene = context.scene ?? null;
     const camera = context.camera ?? null, shadowMap = renderer.shadowMap;
-    const token = [material.version, material.side, material.transparent, material.blending, material.premultipliedAlpha,
+    for (const value of [material.version, material.side, material.transparent, material.blending, material.premultipliedAlpha,
       material.vertexColors, material.flatShading, material.wireframe, material.alphaTest > 0, material.alphaHash,
       material.alphaToCoverage, material.depthWrite, material.depthTest, material.lights, material.fog, material.envMap ?? null,
       geometry, geometry.index, geometry.isInstancedBufferGeometry === true, contextNode, contextNode?.version,
-      scene, scene?.environment ?? null, scene?.environmentNode ?? null, scene?.fog ?? null, scene?.fogNode ?? null,
+      scene, scene?.environmentNode ?? null, scene?.fog ?? null, scene?.fogNode ?? null,
+      renderer.library ?? null, renderer.library?.getLightNodeClass, renderer.library?.fromMaterial,
+      renderer.library?.getMaterialNodeClass, renderer._getSampledTextureInputs,
       camera?.isPerspectiveCamera === true, camera?.isArrayCamera === true ? camera.cameras.length : -1,
       context.colorAttachmentCount, context.lightingEnabled, context.lightsNode ?? null, context.sourceLightsNode ?? null,
       context.clippingContext ?? null, context.sidePass === true, context.compilation === true, context.sourceRenderContext ?? null,
       renderer.lighting?.enabled, shadowMap?.enabled, shadowMap?.type, renderer.getMRT?.() ?? null, renderer.currentSamples,
       renderer.toneMapping, renderer.outputColorSpace, renderer.logarithmicDepthBuffer, renderer.reversedDepthBuffer,
-      object.receiveShadow === true, object.instanceMatrix ?? null, object.instanceColor ?? null, object.morphTexture ?? null];
+      object.receiveShadow === true, object.instanceMatrix ?? null, object.instanceColor ?? null, object.morphTexture ?? null,
+      // checkPipelineContext's MRT and pipeline inputs (both null for ordinary targets).
+      inspectThreeMRT(three, renderer, material)?.key ?? null, inspectThreePipelineContext(three, renderer, material, object, effects)])
+      token.put(value);
+    putTexture(token, scene?.environment);
     for (const name in geometry.attributes) {
       const attribute = geometry.attributes[name];
-      token.push(name, attribute, attribute?.data ?? null);
+      token.put(name); token.put(attribute); token.put(attribute?.data ?? null);
     }
-    for (const light of context.lights ?? []) token.push(light, light?.castShadow === true);
-    for (const node of entry.textureNodes) {
-      const texture = textureValue(node, entry.textureReferences);
-      token.push(texture, texture?.version);
+    // Map and node slots, sprite/line/volume controls and render state. Any
+    // property change other than a uniform value re-keys, as capture would.
+    for (const key in material) {
+      const value = material[key];
+      if (value !== null && typeof value === 'object') { token.put(key); putTexture(token, value); }
+      else if (typeof value === 'number' && !RETAINED_ENUMS.has(key)) { token.put(key); token.put(value > 0); }
+      else if (typeof value !== 'function') { token.put(key); token.put(value); }
     }
-    for (const node of entry.pmremNodes) token.push(node.value, node.value?.version, node.value?.pmremVersion);
+    for (const light of context.lights ?? []) {
+      token.put(light); token.put(light?.castShadow === true); token.put(light?.colorNode ?? null);
+      token.put(light?.shadow ?? null); token.put(light?.iesMap ?? null); putTexture(token, light?.map);
+    }
+    // An authored LightsNode keeps its list privately; its entries select code.
+    for (const input of authoredLightsNode(material)?.getBuiltinLights?.() ?? []) token.put(input);
+    for (const node of entry.textureNodes) putTexture(token, textureValue(node, entry.textureReferences));
+    for (const node of entry.pmremNodes) putTexture(token, node.value);
     return token;
   }
-  function retainedEntry(material, object, context, chain) {
+  function retainedRecord(material, object, chain) {
     const record = retainedDraws.get(object)?.get(material)?.get(chain);
-    if (!record || !entries.has(record.entry) || cache.get(object)?.get(material)?.get(record.entry.passId) !== record.entry) return null;
-    const token = retainedToken(material, object, context, record.entry);
-    if (token.length !== record.token.length) return null;
-    for (let i = 0; i < token.length; i++) if (!Object.is(token[i], record.token[i])) return null;
-    return record.entry;
+    return record && entries.has(record.entry) && !staleDraws.has(record.entry.descriptor) &&
+      cache.get(object)?.get(material)?.get(record.entry.passId) === record.entry ? record : null;
+  }
+  function retainedEntry(material, object, context, chain) {
+    const record = retainedRecord(material, object, chain);
+    return record && retainedToken(material, object, context, record.entry, new RetainedToken(record.token)).matches ? record.entry : null;
   }
   function retainDraw(material, object, context, chain, descriptor) {
     const passes = cache.get(object)?.get(material), entry = passes?.get(passes.has(chain) ? chain : context.passId ?? null);
@@ -1943,9 +1984,10 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       chains?.delete(chain);
       return;
     }
+    staleDraws.delete(descriptor);
     if (!materials) retainedDraws.set(object, materials = new WeakMap());
     if (!chains) materials.set(material, chains = new Map());
-    chains.set(chain, {entry, token: retainedToken(material, object, context, entry)});
+    chains.set(chain, {entry, token: retainedToken(material, object, context, entry, new RetainedToken()).values});
   }
   function compile(material, object, context = {}) {
     retainedHit = false;
@@ -3102,7 +3144,15 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     if (bundleRefresh(bundleRecord(state, context), context) === three.RenderObjectRefreshType.NONE) return;
     return withFrame(state, context, () => { for (const node of state.builder.updateAfterNodes) frame.updateAfterNode(node); });
   }
-  const api = Object.freeze({inspectPipelineState: effects.inspectPipelineState, inspect, compile, preparePMREM, refresh, before, capture, captureDraw, after, retainFogResources,
+  // A capture check that rejects a draw sends it through the complete path at
+  // its next compile, exactly as before retention (rebuild or reject there).
+  const guarded = (descriptor, run) => {
+    try { return run(); } catch (error) { staleDraws.add(descriptor); throw error; }
+  };
+  const api = Object.freeze({inspectPipelineState: effects.inspectPipelineState, inspect, compile, preparePMREM, refresh,
+    before: (descriptor, context) => guarded(descriptor, () => before(descriptor, context)),
+    capture: (descriptor, context) => guarded(descriptor, () => capture(descriptor, context)),
+    captureDraw: (descriptor, context) => guarded(descriptor, () => captureDraw(descriptor, context)), after, retainFogResources,
     hasCompilationUpdates(descriptor) {
       const state = stateOf(descriptor);
       // Extension setup can create any ordinary source update phase. Public
@@ -3120,12 +3170,13 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       return captureGeometry(state, context.renderId ?? renderer.info.calls, context.captureVertexAttribute);
     },
     textures(descriptor) { return readTextures(stateOf(descriptor), true); },
-    /** Whether compile(material, object, context) would reuse a retained draw. */
+    /** Whether this draw has a retained source RenderObject. compile() still
+     * compares its token, and admits and re-keys the draw when it changed. */
     retained(material, object, context = {}) {
       if (hasThreeCustomProgramCacheKey(three, material) || materialExtension(material) || customGeometrySetup(material) ||
           lazyGeometrySetup(material) || sharedBasicEnvironmentMaterial(material)) return false;
       const chain = builderScope(context).chain;
-      return !customKeyCache.get(object)?.get(material)?.get(chain) && retainedEntry(material, object, context, chain) !== null;
+      return !customKeyCache.get(object)?.get(material)?.get(chain) && retainedRecord(material, object, chain) !== null;
     },
     /** Whether the last compile() reused a retained draw. */
     get retainedHit() { return retainedHit; },

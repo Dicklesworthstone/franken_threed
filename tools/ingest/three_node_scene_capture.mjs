@@ -1037,7 +1037,8 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     if (deferredCompilation) return;
     for (const binding of selectedBindings)
       if (!nativeLifecycle || !deferred.has(binding)) withBinding(binding, () => {
-        // Admission runs where the source would build or re-key its RenderObject.
+        // A retained source RenderObject is not admitted again; if its inputs
+        // changed, compile() re-keys it through the complete path, which admits it.
         if (programs.retained?.(binding.material, binding.object, context) !== true) programs.inspect(binding.material, binding.object, context);
       });
     const readyBindings = selectedBindings.filter(binding => !deferred.has(binding));

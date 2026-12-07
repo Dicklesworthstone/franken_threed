@@ -894,7 +894,10 @@ test('raw buffer structural changes and Fn-created uniform aliases invalidate be
   assert.throws(() => f.owner.capture(aliased, f.context), {code: 'THREE_NODE_PROGRAM_CHANGED'});
   const split = f.compile(); assert.notEqual(split, aliased); assert.equal(split.groups.flatMap(group => group.uniforms).length, 2);
   nodes.right.value = new Float32Array(8).fill(2); assert.equal(f.compile(), split, 'typed-array identity never aliases source BufferNodes');
-  shared = true; assert.notEqual(f.compile(), split);
+  // r186 retains a RenderObject until one of its key inputs changes; an
+  // unversioned alias edit is refused by the capture check, then rebuilt.
+  shared = true; assert.throws(() => f.owner.capture(split, f.context), {code: 'THREE_NODE_PROGRAM_CHANGED'});
+  assert.notEqual(f.compile(), split);
   f.material.fragmentNode = N.vec4(nodes.left.element(0).xyz, 1).mul(N.uniform(1).onObjectUpdate(() => { updates++; return 1; }));
   const initial = f.compile(); nodes.left.bufferCount = 1;
   assert.throws(() => f.owner.capture(initial, f.context), {code: 'THREE_NODE_PROGRAM_CHANGED'}); assert.equal(updates, 0);
