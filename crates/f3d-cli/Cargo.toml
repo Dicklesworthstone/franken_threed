@@ -16,6 +16,7 @@ name = "f3d"
 path = "src/main.rs"
 
 [dependencies]
+f3d-assets = { workspace = true, features = ["std"] }
 f3d-compiler = { workspace = true, features = ["std", "serde"] }
 f3d-conformance = { workspace = true, features = ["std", "serde"] }
 f3d-core = { workspace = true, features = ["std", "serde"] }

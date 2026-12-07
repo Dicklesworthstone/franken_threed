@@ -5,6 +5,7 @@
 
 extern crate alloc;
 
+use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -36,24 +37,37 @@ fn vertex_score(cache_pos: i32, active_tris: u32) -> f32 {
     c + VALENCE_BOOST_SCALE / sqrt_f32(active_tris as f32)
 }
 
-/// Deterministic `no_std` Newton-Raphson `sqrt` for non-negative `f32`.
+/// Deterministic `no_std`-compatible `sqrt` for non-negative `f32`.
 #[inline]
 fn sqrt_f32(x: f32) -> f32 {
-    if x <= 0.0 {
-        return 0.0;
+    if !x.is_finite() || x <= 0.0 {
+        return if x.is_infinite() && x > 0.0 {
+            f32::INFINITY
+        } else {
+            0.0
+        };
     }
-    // Initial guess from IEEE-754 exponent halving, followed by 4 Newton steps (full f32 precision).
-    let bits = x.to_bits();
-    let approx_bits = ((bits >> 1) + (0x3F80_0000 >> 1)) & 0x7FFF_FFFF;
-    let mut y = f32::from_bits(approx_bits);
-    for _ in 0..4 {
-        y = 0.5 * (y + x / y);
+    #[cfg(feature = "std")]
+    {
+        x.sqrt()
     }
-    y
+    #[cfg(not(feature = "std"))]
+    {
+        let bits = x.to_bits();
+        let approx_bits = ((bits >> 1) + (0x3F80_0000 >> 1)) & 0x7FFF_FFFF;
+        let mut y = f32::from_bits(approx_bits);
+        for _ in 0..6 {
+            y = 0.5 * (y + x / y);
+        }
+        y
+    }
 }
 
 #[inline]
 fn round_f32(x: f32) -> f32 {
+    if !x.is_finite() {
+        return 0.0;
+    }
     if x >= 0.0 {
         (x + 0.5) as i64 as f32
     } else {
@@ -68,29 +82,76 @@ pub fn compute_acmr(indices: &[u32], cache_size: usize) -> f32 {
     if tri_count == 0 || cache_size == 0 {
         return 0.0;
     }
-    let mut fifo = vec![u32::MAX; cache_size];
+    let mut fifo = vec![None::<u32>; cache_size];
     let mut head = 0usize;
     let mut misses = 0usize;
     for &v in &indices[..tri_count * 3] {
-        if !fifo.contains(&v) {
+        let entry = Some(v);
+        if !fifo.contains(&entry) {
             misses += 1;
-            fifo[head] = v;
+            fifo[head] = entry;
             head = (head + 1) % cache_size;
         }
     }
     misses as f32 / tri_count as f32
 }
 
+/// Compacts arbitrarily sparse or `u32::MAX`-containing index lists into dense `0..K`
+/// IDs so adjacency tables never OOM or overflow `usize` on `wasm32`.
+fn compact_sparse_indices(indices: &[u32], vertex_count_hint: usize) -> Option<(Vec<u32>, Vec<u32>)> {
+    let mut max_raw = 0u32;
+    let mut has_u32_max = false;
+    for &idx in indices {
+        if idx == u32::MAX {
+            has_u32_max = true;
+        }
+        if idx > max_raw {
+            max_raw = idx;
+        }
+    }
+    let dense_limit = indices.len().saturating_mul(4).max(65_536);
+    let max_usize = (max_raw as usize).max(vertex_count_hint);
+    if !has_u32_max && max_usize < dense_limit {
+        return None;
+    }
+    let mut map: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut dense_to_orig = Vec::new();
+    let mut compacted = Vec::with_capacity(indices.len());
+    for &raw in indices {
+        let dense = match map.get(&raw) {
+            Some(&id) => id,
+            None => {
+                let id = dense_to_orig.len() as u32;
+                map.insert(raw, id);
+                dense_to_orig.push(raw);
+                id
+            }
+        };
+        compacted.push(dense);
+    }
+    Some((compacted, dense_to_orig))
+}
+
 /// Forsyth (2006) linear-speed post-transform vertex cache optimizer.
 ///
 /// Reorders whole triangles while preserving the exact triangle multiset and
-/// exact per-triangle vertex winding order `(v0, v1, v2)`.
+/// exact per-triangle vertex winding order `(v0, v1, v2)`. Safely handles sparse
+/// vertex domains (including `u32::MAX`) without excessive allocation or `wasm32` overflow.
 pub fn optimize_vertex_cache_forsyth(indices: &[u32], vertex_count_hint: usize) -> Vec<u32> {
     let tri_count = indices.len() / 3;
     if tri_count <= 1 {
         return indices[..tri_count * 3].to_vec();
     }
+    let usable = &indices[..tri_count * 3];
+    if let Some((compacted, dense_to_orig)) = compact_sparse_indices(usable, vertex_count_hint) {
+        let opt_dense = optimize_vertex_cache_forsyth_dense(&compacted, dense_to_orig.len());
+        return opt_dense.into_iter().map(|d| dense_to_orig[d as usize]).collect();
+    }
+    optimize_vertex_cache_forsyth_dense(usable, vertex_count_hint)
+}
 
+fn optimize_vertex_cache_forsyth_dense(indices: &[u32], vertex_count_hint: usize) -> Vec<u32> {
+    let tri_count = indices.len() / 3;
     let mut max_vert = vertex_count_hint;
     for &idx in &indices[..tri_count * 3] {
         let needed = (idx as usize).saturating_add(1);
@@ -220,6 +281,12 @@ pub fn optimize_vertex_cache_forsyth(indices: &[u32], vertex_count_hint: usize) 
 /// Returns `(remapped_indices, old_to_new_order)` where `old_to_new_order[new_idx] = old_idx`
 /// lists the source vertex index to copy into each new vertex slot.
 pub fn remap_vertex_fetch(indices: &[u32], vertex_count_hint: usize) -> (Vec<u32>, Vec<u32>) {
+    if indices.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    if let Some((compacted, dense_to_orig)) = compact_sparse_indices(indices, vertex_count_hint) {
+        return (compacted, dense_to_orig);
+    }
     let mut max_vert = vertex_count_hint;
     for &idx in indices {
         let needed = (idx as usize).saturating_add(1);
@@ -228,7 +295,7 @@ pub fn remap_vertex_fetch(indices: &[u32], vertex_count_hint: usize) -> (Vec<u32
         }
     }
     let mut remap = vec![u32::MAX; max_vert];
-    let mut new_to_old = Vec::with_capacity(max_vert);
+    let mut new_to_old = Vec::with_capacity(max_vert.min(indices.len()));
     let mut remapped = Vec::with_capacity(indices.len());
 
     for &old in indices {
@@ -245,9 +312,17 @@ pub fn remap_vertex_fetch(indices: &[u32], vertex_count_hint: usize) -> (Vec<u32
 }
 
 /// Encodes a unit 3D normal into two signed 16-bit octahedral coordinates (`[-32767, 32767]`).
+///
+/// Non-finite or degenerate near-zero normals deterministically fall back to `[0, 0]` (`+Z`).
 pub fn encode_octahedral_normal_snorm16(n: [f32; 3]) -> [i16; 2] {
+    if !n[0].is_finite() || !n[1].is_finite() || !n[2].is_finite() {
+        return [0, 0];
+    }
     let sum = n[0].abs() + n[1].abs() + n[2].abs();
-    let inv = if sum > 0.0 { 1.0 / sum } else { 1.0 };
+    if !sum.is_finite() || sum <= 1e-20 {
+        return [0, 0];
+    }
+    let inv = 1.0 / sum;
     let mut ox = n[0] * inv;
     let mut oy = n[1] * inv;
     if n[2] < 0.0 {
@@ -376,5 +451,23 @@ mod tests {
             }
         }
         assert!(max_err < 0.0005, "max octahedral angular error {max_err} >= 0.0005 rad");
+    }
+
+    #[test]
+    fn sparse_u32_max_and_non_finite_normals_do_not_panic_or_oom() {
+        let sparse = [0u32, u32::MAX, 1_000_000, u32::MAX, 1_000_000, 500_000];
+        let acmr = compute_acmr(&sparse, 4);
+        assert!((acmr - 2.0).abs() < 1e-6, "4 unique vertices across 2 tris => ACMR 2.0, got {acmr}");
+
+        let opt = optimize_vertex_cache_forsyth(&sparse, 0);
+        assert_eq!(opt.len(), sparse.len());
+
+        let (remapped, order) = remap_vertex_fetch(&sparse, 0);
+        assert_eq!(remapped, vec![0, 1, 2, 1, 2, 3]);
+        assert_eq!(order, vec![0, u32::MAX, 1_000_000, 500_000]);
+
+        assert_eq!(encode_octahedral_normal_snorm16([f32::NAN, 0.0, 1.0]), [0, 0]);
+        assert_eq!(encode_octahedral_normal_snorm16([f32::INFINITY, 0.0, 0.0]), [0, 0]);
+        assert_eq!(encode_octahedral_normal_snorm16([0.0, 0.0, 0.0]), [0, 0]);
     }
 }

@@ -17,8 +17,8 @@ export const SSR_VISUAL_PRESET_POLICY = Object.freeze({
 export const SSR_UNIFORM_BYTES = 64;
 
 export function packSsrUniforms({
-  width,
-  height,
+  width = 1,
+  height = 1,
   tanHalfFovX = 1.0,
   tanHalfFovY = 1.0,
   near = 0.1,
@@ -29,7 +29,7 @@ export function packSsrUniforms({
   stridePx = 2.0,
   frameIndex = 0,
   edgeFade = 0.12,
-}) {
+} = {}) {
   const buf = new ArrayBuffer(SSR_UNIFORM_BYTES);
   const u32 = new Uint32Array(buf);
   const f32 = new Float32Array(buf);

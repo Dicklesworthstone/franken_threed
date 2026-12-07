@@ -35,7 +35,8 @@ export function halton(index, base) {
  * using a 1-based Halton(2, 3) sequence cycling cleanly over `cycle` frames.
  */
 export function haltonJitterPx(frameIndex, cycle = 16) {
-  const sample = (frameIndex % cycle) + 1;
+  const safeCycle = Math.max(1, cycle | 0);
+  const sample = ((((frameIndex | 0) % safeCycle) + safeCycle) % safeCycle) + 1;
   return [halton(sample, 2) - 0.5, halton(sample, 3) - 0.5];
 }
 
@@ -51,14 +52,14 @@ export function applyProjectionJitter(projMatrix16, jitterPxX, jitterPxY, width,
 }
 
 export function packTaaUniforms({
-  width,
-  height,
+  width = 1,
+  height = 1,
   frameIndex = 0,
   blendMin = 0.05,
   blendMax = 0.2,
   varianceGamma = 1.25,
   resetHistory = false,
-}) {
+} = {}) {
   const buf = new ArrayBuffer(TAA_UNIFORM_BYTES);
   const u32 = new Uint32Array(buf);
   const f32 = new Float32Array(buf);
@@ -73,7 +74,7 @@ export function packTaaUniforms({
   return buf;
 }
 
-export function packRcasUniforms({width, height, sharpness = 0.25}) {
+export function packRcasUniforms({width = 1, height = 1, sharpness = 0.25} = {}) {
   const buf = new ArrayBuffer(RCAS_UNIFORM_BYTES);
   const u32 = new Uint32Array(buf);
   const f32 = new Float32Array(buf);

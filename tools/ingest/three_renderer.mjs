@@ -62,6 +62,7 @@ import {assertThreeNativeTargetWrite, captureThreeShadowMaterialState} from './t
 import {createThreeNodeBackgrounds} from './three_node_background.mjs';
 import {createThreeSceneRaster} from './three_scene_raster.mjs';
 import {resolveVisualPreset, visualPresetProvenance} from './visual_preset.mjs';
+import {createGpuVisualQualityPipeline} from './gpu_visual_pipeline.mjs';
 import {formatF3dDiagnosticHud} from './gpu_geometry_opt.mjs';
 // r186 src/renderers/webgpu/utils/WebGPUConstants.js GPUFeatureName values.
 const R186_GPU_FEATURES = ['core-features-and-limits', 'depth-clip-control', 'depth32float-stencil8', 'texture-compression-bc',
@@ -444,6 +445,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
           nativeDrawCalls: 0,
           preparations: 0,
           visualPreset: visualPresetInfo,
+          visualPipeline: null,
           hud: () => formatF3dDiagnosticHud(this.info),
         },
         memoryMap: new WeakMap(),
@@ -687,6 +689,27 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       await wait(this._createSession(hdr, this._canvasSrgbView(this.outputColorSpace, hdr, outputProfile),
         this.getCanvasTarget(), this._bufferSize(), this.domElement, outputProfile));
       live();
+      if (!resolvedVisualPreset.isParity && typeof this._device?.createComputePipelineAsync === 'function') {
+        const vpPromise = createGpuVisualQualityPipeline(this._device, {
+          visualPreset: resolvedVisualPreset.name,
+          outputFormat: this._preferredFormat || 'rgba16float',
+        }).then(
+          vp => {
+            if (signal.aborted || this._disposed) {
+              vp.dispose();
+              return null;
+            }
+            return vp;
+          },
+          err => {
+            if (signal.aborted || this._disposed) return null;
+            throw err;
+          },
+        );
+        this._visualPipeline = await wait(vpPromise);
+        this.info.f3d.visualPipeline = this._visualPipeline;
+      }
+      live();
       this._initialized = true;
       // Source Animation.start() advances once during initialization and keeps
       // the node clock running even without a user animation callback.
@@ -695,6 +718,8 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       } catch (error) {
         // A failed session never transfers device ownership to a usable
         // renderer. Canvas children borrow that device and cannot retire it.
+        this._visualPipeline?.dispose?.(); this._visualPipeline = null;
+        this.info.f3d.visualPipeline = null;
         this._releaseDeviceEvents?.(); this._releaseDeviceEvents = null;
         try { this._canvases.dispose(); }
         finally { if (this._ownsDevice) { this._ownsDevice = false; this._device.destroy(); } }
@@ -2730,6 +2755,11 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       // Admission has already stopped; abort the shared lifetime only after
       // independently owned transfers, compute work and timing reads stop.
       dispose(() => this._disposeResources?.(dispose));
+      dispose(() => {
+        this._visualPipeline?.dispose?.();
+        this._visualPipeline = null;
+        this.info.f3d.visualPipeline = null;
+      });
       dispose(() => this._occlusionQueries?.dispose());
       dispose(() => this._timestamps.dispose());
       dispose(() => this._targetLifetime.abort(stopped));

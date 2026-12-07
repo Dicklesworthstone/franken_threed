@@ -8,7 +8,9 @@
 #![warn(missing_docs)]
 
 use std::fmt;
+use std::fs;
 
+use f3d_assets::parse_glb;
 use f3d_compiler::VisualPresetMode;
 use f3d_conformance::run_workspace_conformance_suite;
 use f3d_core::capability::DeviceLimits;
@@ -38,6 +40,8 @@ pub enum CliError {
     Usage(String),
     /// Requested shader specialization or validation failed.
     ShaderFailed(String),
+    /// Reading or validating a `.glb` asset container failed.
+    AssetFailed(String),
     /// Conformance suite reported one or more failing invariants.
     ConformanceFailed {
         /// Number of failed conformance checks.
@@ -52,6 +56,7 @@ impl fmt::Display for CliError {
         match self {
             Self::Usage(msg) => write!(f, "usage error: {msg}"),
             Self::ShaderFailed(msg) => write!(f, "shader verification failed: {msg}"),
+            Self::AssetFailed(msg) => write!(f, "asset inspection failed: {msg}"),
             Self::ConformanceFailed { failed, report_json } => {
                 write!(f, "{failed} conformance check(s) failed:\n{report_json}")
             }
@@ -79,10 +84,27 @@ struct VerifyShaderOutput {
     wgsl_bytes: usize,
 }
 
+#[derive(Serialize)]
+struct InspectGlbOutput {
+    path: String,
+    file_bytes: usize,
+    version: u32,
+    json_bytes: usize,
+    bin_bytes: usize,
+    has_bin_chunk: bool,
+}
+
 fn parse_feature_list(raw: &str) -> Result<MaterialFeatureFlags, CliError> {
+    let tokens: Vec<&str> = raw.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+    if tokens.is_empty() {
+        return Err(CliError::Usage(String::from(
+            "--features cannot be empty (use 'none' for unlit baseline)",
+        )));
+    }
     let mut flags = MaterialFeatureFlags::NONE;
-    for token in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+    for token in tokens {
         let bit = match token {
+            "none" => MaterialFeatureFlags::NONE,
             "lit" => MaterialFeatureFlags::LIT,
             "pbr" | "pbr-standard" => MaterialFeatureFlags::PBR_STANDARD,
             "pbr-physical" => MaterialFeatureFlags::PBR_PHYSICAL,
@@ -127,8 +149,18 @@ where
     };
 
     match cmd {
-        "--help" | "-h" | "help" => Ok(help_text()),
-        "--version" | "-V" => Ok(format!("f3d {}", env!("CARGO_PKG_VERSION"))),
+        "--help" | "-h" | "help" => {
+            if items.len() > 1 {
+                return Err(CliError::Usage(format!("unexpected argument '{}'", items[1])));
+            }
+            Ok(help_text())
+        }
+        "--version" | "-V" => {
+            if items.len() > 1 {
+                return Err(CliError::Usage(format!("unexpected argument '{}'", items[1])));
+            }
+            Ok(format!("f3d {}", env!("CARGO_PKG_VERSION")))
+        }
         "inspect" => {
             let mut preset = VisualPresetMode::Parity;
             let mut i = 1usize;
@@ -185,7 +217,30 @@ where
             serde_json::to_string_pretty(&out)
                 .map_err(|e| CliError::Usage(format!("serialization error: {e}")))
         }
+        "inspect-glb" => {
+            if items.len() != 2 {
+                return Err(CliError::Usage(String::from("usage: f3d inspect-glb <path.glb>")));
+            }
+            let path = &items[1];
+            let data = fs::read(path)
+                .map_err(|e| CliError::AssetFailed(format!("failed to read '{path}': {e}")))?;
+            let view = parse_glb(&data)
+                .map_err(|e| CliError::AssetFailed(format!("invalid GLB '{path}': {e}")))?;
+            let out = InspectGlbOutput {
+                path: path.clone(),
+                file_bytes: data.len(),
+                version: view.version,
+                json_bytes: view.json.len(),
+                bin_bytes: view.bin.map_or(0, <[u8]>::len),
+                has_bin_chunk: view.bin.is_some(),
+            };
+            serde_json::to_string_pretty(&out)
+                .map_err(|e| CliError::Usage(format!("serialization error: {e}")))
+        }
         "conformance" => {
+            if items.len() > 1 {
+                return Err(CliError::Usage(format!("unknown flag '{}'", items[1])));
+            }
             let report = run_workspace_conformance_suite();
             let json = serde_json::to_string_pretty(&report)
                 .map_err(|e| CliError::Usage(format!("serialization error: {e}")))?;
@@ -208,6 +263,7 @@ fn help_text() -> String {
          USAGE:\n\
            f3d inspect [--preset parity|studio|cinematic]\n\
            f3d verify-shader [--features lit,pbr,normal-map,tangent,instancing,...]\n\
+           f3d inspect-glb <path.glb>\n\
            f3d conformance\n",
     )
 }
@@ -246,5 +302,30 @@ mod tests {
         let conf = run_cli(["conformance"]).expect("workspace conformance passes");
         assert!(conf.contains("\"all_passed\": true"));
         assert!(conf.contains("\"failed\": 0"));
+
+        assert!(matches!(
+            run_cli(["conformance", "--bogus"]),
+            Err(CliError::Usage(_))
+        ));
+        assert!(matches!(
+            run_cli(["verify-shader", "--features", ""]),
+            Err(CliError::Usage(_))
+        ));
+        let unlit = run_cli(["verify-shader", "--features", "none"]).expect("explicit none ok");
+        assert!(unlit.contains("\"feature_bits\": 0"));
+    }
+
+    #[test]
+    fn cli_inspect_glb_validates_container_on_disk() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("f3d_cli_test_{}.glb", std::process::id()));
+        let bytes = f3d_assets::build_glb(r#"{"asset":{"version":"2.0"}}"#, Some(&[1, 2, 3, 4]));
+        fs::write(&path, &bytes).expect("write temp glb");
+
+        let out = run_cli(["inspect-glb", path.to_str().unwrap()]).expect("inspect-glb ok");
+        assert!(out.contains("\"version\": 2"));
+        assert!(out.contains("\"has_bin_chunk\": true"));
+        assert!(out.contains("\"bin_bytes\": 4"));
+        let _ = fs::remove_file(&path);
     }
 }

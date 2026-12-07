@@ -187,7 +187,7 @@ test('RustCoreWebGpuBridge enforces 3-frame staging ring & passes Red-A/Blue-B c
         const xformUpload = bridge.flushDirtyTransformsToStaging();
 
         // 1b. Non-4-byte-aligned uniform upload (10 bytes) must be padded cleanly for WebGPU writeBuffer!
-        const oddSlice = bridge.stageUniformBytes(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]), 0);
+        const oddSlice = bridge.stageUniformBytes(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]), 1);
 
         // 2. Red-A / Blue-B Counterexample in ONE GPU submit:
         //    Stage RED uniform -> stage BLUE uniform (disjoint 256B offset!) -> encode BOTH passes -> ONE submit!

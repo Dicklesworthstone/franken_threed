@@ -26,7 +26,7 @@ export function packAtmosphereUniforms({
   sunIntensity = 20.0,
   cameraAltitudeKm = 0.5,
   mieAnisotropy = 0.8,
-}) {
+} = {}) {
   const buf = new ArrayBuffer(ATMOSPHERE_UNIFORM_BYTES);
   const u32 = new Uint32Array(buf);
   const f32 = new Float32Array(buf);
@@ -59,7 +59,7 @@ export function packFroxelUniforms({
   sunDirection = [0.0, 0.5, -0.866],
   sunColor = [1.0, 0.92, 0.8],
   ambientColor = [0.15, 0.22, 0.35],
-}) {
+} = {}) {
   const buf = new ArrayBuffer(FROXEL_UNIFORM_BYTES);
   const u32 = new Uint32Array(buf);
   const f32 = new Float32Array(buf);

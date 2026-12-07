@@ -157,10 +157,12 @@ pub fn analyze_application_routes(
         });
     }
 
-    // ExactBackend never counts as new-renderer acceleration; non-parity presets
-    // can never claim parity speedups.
-    let allow_parity_benchmark_claim =
-        visual_preset.is_parity() && exact_backend_count == 0 && specialized_count > 0;
+    // ExactBackend and RetainedJs-only apps never count as new-renderer acceleration;
+    // non-parity visual presets can never claim parity speedups.
+    // Both SpecializedWebGpu and GeneralWebGpu may be benchmarked independently in Parity mode.
+    let allow_parity_benchmark_claim = visual_preset.is_parity()
+        && exact_backend_count == 0
+        && (specialized_count > 0 || general_webgpu_count > 0);
 
     RoutePlan {
         upstream_release: String::from(PINNED_UPSTREAM_RELEASE),

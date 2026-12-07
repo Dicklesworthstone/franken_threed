@@ -96,7 +96,7 @@ fn check_red_a_blue_b_queue_ordering() -> ConformanceCheckResult {
         )
         .map_err(|e| format!("{e:?}"))?;
         ring.finish_frame().map_err(|e| format!("{e}"))?;
-        ring.retire_completed_epoch(epoch);
+        ring.retire_completed_epoch(epoch).map_err(|e| format!("{e}"))?;
         Ok(format!(
             "disjoint offsets {} and {} across {} graph segments",
             slice_a.byte_offset,
@@ -414,5 +414,20 @@ mod tests {
         assert!(!report.release_ready);
         assert_eq!(report.blocking.total(), blocking_variants.len());
         assert_eq!(report.blocking_symbols.len(), blocking_variants.len());
+
+        // Duplicate symbols must block release_ready even when every entry is Verified!
+        let mut dup = FeatureManifest::new_pinned();
+        for _ in 0..2 {
+            dup.add_feature(FeatureEntry {
+                symbol: String::from("MeshStandardMaterial"),
+                category: String::from("material"),
+                route: FeatureRoute::SpecializedWebGpu,
+                status: FeatureStatus::Verified,
+                notes: None,
+            });
+        }
+        let dup_report = audit_feature_manifest(&dup);
+        assert!(!dup_report.release_ready);
+        assert_eq!(dup_report.duplicate_symbols, vec!["MeshStandardMaterial"]);
     }
 }

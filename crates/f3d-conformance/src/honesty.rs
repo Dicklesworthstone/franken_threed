@@ -3,6 +3,7 @@
 
 extern crate alloc;
 
+use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
@@ -75,7 +76,9 @@ pub struct ManifestAuditReport {
     pub blocking: BlockingBreakdown,
     /// Symbols currently in blocking states.
     pub blocking_symbols: Vec<String>,
-    /// Release gate outcome (`total_entries > 0 && blocking == 0 && upstream_pin_matches`).
+    /// Duplicate feature symbols detected in the manifest (must be empty for release).
+    pub duplicate_symbols: Vec<String>,
+    /// Release gate outcome (`total_entries > 0 && blocking == 0 && duplicate_symbols.is_empty() && upstream_pin_matches`).
     pub release_ready: bool,
 }
 
@@ -89,8 +92,13 @@ pub fn audit_feature_manifest(manifest: &FeatureManifest) -> ManifestAuditReport
     let mut host_blocked = 0usize;
     let mut blocking = BlockingBreakdown::default();
     let mut blocking_symbols = Vec::new();
+    let mut seen_symbols: BTreeSet<&str> = BTreeSet::new();
+    let mut duplicate_symbols = Vec::new();
 
     for entry in &manifest.features {
+        if !seen_symbols.insert(entry.symbol.as_str()) {
+            duplicate_symbols.push(entry.symbol.clone());
+        }
         match entry.status {
             FeatureStatus::Verified => match entry.route {
                 FeatureRoute::SpecializedWebGpu => verified_specialized_webgpu += 1,
@@ -133,7 +141,10 @@ pub fn audit_feature_manifest(manifest: &FeatureManifest) -> ManifestAuditReport
     let upstream_pin_matches = manifest.upstream_release == PINNED_UPSTREAM_RELEASE
         && manifest.upstream_commit == PINNED_UPSTREAM_COMMIT;
     let total_entries = manifest.features.len();
-    let release_ready = total_entries > 0 && blocking.total() == 0 && upstream_pin_matches;
+    let release_ready = total_entries > 0
+        && blocking.total() == 0
+        && duplicate_symbols.is_empty()
+        && upstream_pin_matches;
 
     ManifestAuditReport {
         upstream_release: manifest.upstream_release.clone(),
@@ -147,6 +158,7 @@ pub fn audit_feature_manifest(manifest: &FeatureManifest) -> ManifestAuditReport
         host_blocked,
         blocking,
         blocking_symbols,
+        duplicate_symbols,
         release_ready,
     }
 }
@@ -193,6 +205,8 @@ pub enum HonestyViolation {
         /// Total cell denominator.
         total: usize,
     },
+    /// Benchmark workload label was empty or whitespace-only.
+    EmptyWorkloadName,
     /// Speedup ratio or confidence interval was non-finite or malformed (`ci95_low > ci95_high`).
     MalformedConfidenceInterval,
 }
@@ -213,6 +227,7 @@ impl fmt::Display for HonestyViolation {
             Self::FailedCellsPresent { failed, total } => {
                 write!(f, "{failed}/{total} benchmark cells failed; speedup claim blocked")
             }
+            Self::EmptyWorkloadName => write!(f, "benchmark workload name cannot be empty"),
             Self::MalformedConfidenceInterval => {
                 write!(f, "bootstrap 95% CI is non-finite or inverted")
             }
@@ -222,6 +237,9 @@ impl fmt::Display for HonestyViolation {
 
 /// Validates a [`BenchmarkClaim`] against all AGENTS.md honesty gates.
 pub fn validate_benchmark_claim(claim: &BenchmarkClaim) -> Result<(), HonestyViolation> {
+    if claim.workload.trim().is_empty() {
+        return Err(HonestyViolation::EmptyWorkloadName);
+    }
     if !claim.visual_preset.is_parity() {
         return Err(HonestyViolation::NonParityVisualPreset(claim.visual_preset));
     }

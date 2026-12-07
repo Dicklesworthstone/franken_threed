@@ -16,7 +16,7 @@ pub mod mesh_opt;
 
 pub use glb::{
     AssetError, GLB_CHUNK_TYPE_BIN, GLB_CHUNK_TYPE_JSON, GLB_HEADER_BYTES, GLB_MAGIC,
-    GLB_VERSION_2, GlbView, build_glb, parse_glb, validate_accessor_range,
+    GLB_VERSION_2, GlbView, build_glb, parse_glb, try_build_glb, validate_accessor_range,
 };
 pub use mesh_opt::{
     compute_acmr, decode_octahedral_normal_snorm16, encode_octahedral_normal_snorm16,

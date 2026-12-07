@@ -8,6 +8,7 @@ import {
   createGpuAnimationBloom,
 } from "./animation_bloom.mjs";
 import { animationOutputSettings, createGpuAnimationOutput } from "./animation_output.mjs";
+import { createGpuVisualQualityPipeline } from "./gpu_visual_pipeline.mjs";
 import { resolveVisualPreset, visualPresetProvenance } from "./visual_preset.mjs";
 
 export class AnimationPostprocessError extends Error {
@@ -77,6 +78,7 @@ export async function createGpuAnimationPostprocessor(device, options = {}) {
     fail("FORMAT", "Managed depth is depth32float or null");
   let bloom,
     output,
+    visualPipeline = null,
     targets,
     disposed = false,
     terminal = null,
@@ -85,6 +87,8 @@ export async function createGpuAnimationPostprocessor(device, options = {}) {
     lastRender = null;
   let bloomWidth = 0,
     bloomHeight = 0,
+    visualWidth = 0,
+    visualHeight = 0,
     validation = Promise.resolve(),
     completion = Promise.resolve();
   let rejectStop;
@@ -95,11 +99,13 @@ export async function createGpuAnimationPostprocessor(device, options = {}) {
   const destroyTargets = (value) => {
     value?.color?.destroy();
     value?.depth?.destroy();
+    value?.visualOut?.destroy();
     value?.intermediate?.destroy();
   };
   function release() {
     destroyTargets(targets);
     targets = undefined;
+    visualPipeline?.dispose();
     bloom?.dispose();
     output?.dispose();
   }
@@ -135,6 +141,13 @@ export async function createGpuAnimationPostprocessor(device, options = {}) {
       maxBytes: maxBytes - 16,
       signal,
     });
+    if (preset && !preset.isParity && typeof device.createComputePipelineAsync === "function") {
+      visualPipeline = await createGpuVisualQualityPipeline(device, {
+        visualPreset: preset.name,
+        outputFormat: "rgba16float",
+      });
+      if (signal?.aborted) fail("ABORTED", "Postprocessor initialization aborted");
+    }
     live();
   } catch (error) {
     release();
@@ -197,8 +210,8 @@ export async function createGpuAnimationPostprocessor(device, options = {}) {
     keys(
       input,
       managed
-        ? ["target", "frame", "camera", "bloom", "output"]
-        : ["source", "target", "bloom", "output"],
+        ? ["target", "frame", "camera", "bloom", "output", "visual"]
+        : ["source", "depth", "target", "bloom", "output", "visual"],
     );
     const target = texture(input.target, "target", 16);
     if (
@@ -207,12 +220,13 @@ export async function createGpuAnimationPostprocessor(device, options = {}) {
     )
       fail("FORMAT", "Target format differs from output pipeline");
     const b = { ...object(input.bloom ?? {}, "frame bloom settings") },
-      o = { ...object(input.output ?? {}, "frame output settings") };
+      o = { ...object(input.output ?? {}, "frame output settings") },
+      visualSettings = input.visual === undefined ? null : { ...object(input.visual, "frame visual settings") };
     keys(b, BLOOM_KEYS);
     keys(o, OUTPUT_KEYS);
     const bloomSettings = animationBloomSettings(b, bloom.defaults),
       outputSettings = animationOutputSettings(o, output.defaults);
-    let source;
+    let source, depth = null;
     if (!managed) {
       source = texture(input.source, "source", 4);
       if (!["rgba16float", "rgba8unorm", "bgra8unorm"].includes(source.format))
@@ -223,51 +237,78 @@ export async function createGpuAnimationPostprocessor(device, options = {}) {
         source.height !== target.height
       )
         fail("TEXTURE", "Source and target must be distinct with matching extents");
+      if (input.depth !== undefined && input.depth !== null) {
+        depth = texture(input.depth, "depth", 4);
+        if (
+          !["depth32float", "depth24plus", "depth24plus-stencil8", "depth16unorm"].includes(
+            depth.format,
+          )
+        )
+          fail("FORMAT", "Depth texture must use a WebGPU depth format");
+        if (depth.width !== target.width || depth.height !== target.height)
+          fail("TEXTURE", "Depth and target must have matching extents");
+      }
     }
     const enabled = bloomSettings.strength > 0,
+      wantVisual = Boolean(visualPipeline),
       width = target.width,
       height = target.height;
-    const needsTargets = managed || enabled;
+    const needsTargets = managed || enabled || wantVisual;
     const resizeTargets =
       needsTargets &&
       (!targets ||
         targets.width !== width ||
         targets.height !== height ||
         (managed && !targets.color) ||
+        (wantVisual && !targets.visualOut) ||
         (enabled && !targets.intermediate));
     const resizeBloom = enabled && (bloomWidth !== width || bloomHeight !== height);
     const plan = resizeBloom
-      ? animationBloomPlan(width, height, { levels: bloom.levels, maxBytes })
+      ? animationBloomPlan(width, height, { levels: bloom.levels, mode: bloom.mode, maxBytes })
       : null;
+    const resizeVisual = wantVisual && (visualWidth !== width || visualHeight !== height);
+    const visualNewBytes = resizeVisual ? visualPipeline.estimateBufferBytes(width, height, true) : 0;
     // Preserve already-owned attachments at the same extent. Replacing them is
     // atomic with respect to synchronous allocation failures, not GPU execution.
     const sameSize = targets?.width === width && targets?.height === height;
     const wantColor = managed || (sameSize && Boolean(targets.color)),
+      wantVisualOut = wantVisual || (sameSize && Boolean(targets.visualOut)),
       wantIntermediate = enabled || (sameSize && Boolean(targets.intermediate));
     const newBytes = resizeTargets
-      ? width * height * ((wantColor ? 8 + (depthFormat ? 4 : 0) : 0) + (wantIntermediate ? 8 : 0))
+      ? width *
+        height *
+        ((wantColor ? 8 + (depthFormat ? 4 : 0) : 0) +
+          (wantVisualOut ? 8 : 0) +
+          (wantIntermediate ? 8 : 0))
       : 0;
-    const existing = (targets?.bytes ?? 0) + bloom.allocatedBytes + output.allocatedBytes;
-    if (existing + newBytes + (plan?.textureBytes ?? 0) > maxBytes)
+    const existing =
+      (targets?.bytes ?? 0) +
+      bloom.allocatedBytes +
+      output.allocatedBytes +
+      (visualPipeline?.getStats().bufferBytesAllocated ?? 0);
+    if (existing + newBytes + (plan?.textureBytes ?? 0) + visualNewBytes > maxBytes)
       fail("LIMIT", "Postprocessing payload/resize overlap exceeds maxBytes");
     if (version === Number.MAX_SAFE_INTEGER) fail("VERSION", "Submission counter exhausted");
     return {
       target,
       source,
+      depth,
       bloomSettings,
       outputSettings,
+      visualSettings,
       enabled,
       width,
       height,
       resizeTargets,
       wantColor,
+      wantVisualOut,
       wantIntermediate,
       newBytes,
     };
   }
   function allocate(prepared) {
     if (!prepared.resizeTargets) return;
-    const { width, height, newBytes, wantColor, wantIntermediate } = prepared;
+    const { width, height, newBytes, wantColor, wantVisualOut, wantIntermediate } = prepared;
     checked(() => {
       const next = { width, height, bytes: newBytes };
       try {
@@ -275,8 +316,16 @@ export async function createGpuAnimationPostprocessor(device, options = {}) {
           device.createTexture({ label, size: { width, height }, format, usage });
         if (wantColor) {
           next.color = make("rgba16float", 4 | 16, "Postprocess linear scene");
-          if (depthFormat) next.depth = make(depthFormat, 16, "Postprocess scene depth");
+          if (depthFormat) {
+            next.depth = make(
+              depthFormat,
+              visualPipeline ? 4 | 16 : 16,
+              "Postprocess scene depth",
+            );
+          }
         }
+        if (wantVisualOut)
+          next.visualOut = make("rgba16float", 4 | 16, "Postprocess visual quality output");
         if (wantIntermediate)
           next.intermediate = make("rgba16float", 4 | 16, "Postprocess bloom output");
       } catch (error) {
@@ -288,13 +337,35 @@ export async function createGpuAnimationPostprocessor(device, options = {}) {
     });
   }
   function submit(prepared, source, scene) {
+    let visualResult = null;
+    let submissions = 0;
+    if (visualPipeline) {
+      const depthTexture = scene ? (targets?.depth ?? null) : (prepared.depth?.value ?? null);
+      checked(() => {
+        const encoder = device.createCommandEncoder({ label: "Postprocess visual quality" });
+        visualResult = visualPipeline.executeTextureFrame(encoder, {
+          ...(prepared.visualSettings ?? {}),
+          colorTexture: source,
+          depthTexture,
+          targetTexture: targets.visualOut,
+          frameIndex: version,
+        });
+        device.queue.submit([encoder.finish()]);
+      });
+      visualWidth = prepared.width;
+      visualHeight = prepared.height;
+      source = targets.visualOut;
+      submissions += 1;
+    }
     if (prepared.enabled) {
       bloom.render({ source, target: targets.intermediate, ...prepared.bloomSettings });
       bloomWidth = prepared.width;
       bloomHeight = prepared.height;
       source = targets.intermediate;
+      submissions += 1;
     }
     output.render({ source, target: prepared.target.value, ...prepared.outputSettings });
+    submissions += 1;
     // Observe native failure even if the application does not explicitly await.
     // These are completion observers, not an additional frame loop or scheduler.
     completion = Promise.all([
@@ -310,10 +381,17 @@ export async function createGpuAnimationPostprocessor(device, options = {}) {
       version,
       width: prepared.width,
       height: prepared.height,
+      visual: visualResult
+        ? Object.freeze({
+            preset: preset.name,
+            passesDispatched: visualResult.passesDispatched,
+            jitterPx: Object.freeze(visualResult.jitterPx.slice()),
+          })
+        : null,
       bloom: prepared.enabled ? bloom.lastRender : null,
       output: Object.freeze(prepared.outputSettings),
       managedScene: Boolean(scene),
-      postprocessSubmissions: prepared.enabled ? 2 : 1,
+      postprocessSubmissions: submissions,
     });
   }
   function exclusive(operation) {
@@ -334,6 +412,11 @@ export async function createGpuAnimationPostprocessor(device, options = {}) {
     format: output.format,
     outputColorSpace: output.outputColorSpace,
     depthFormat,
+    visualPreset: preset ? visualPresetProvenance(preset) : null,
+    visualPasses: visualPipeline ? visualPipeline.activePasses : Object.freeze([]),
+    jitterForFrame(frameIndex = version) {
+      return visualPipeline ? visualPipeline.jitterForFrame(frameIndex) : [0, 0];
+    },
     get version() {
       return version;
     },
@@ -341,7 +424,12 @@ export async function createGpuAnimationPostprocessor(device, options = {}) {
       return lastRender;
     },
     get allocatedBytes() {
-      return (targets?.bytes ?? 0) + bloom.allocatedBytes + output.allocatedBytes;
+      return (
+        (targets?.bytes ?? 0) +
+        bloom.allocatedBytes +
+        output.allocatedBytes +
+        (visualPipeline?.getStats().bufferBytesAllocated ?? 0)
+      );
     },
     get disposed() {
       return disposed;

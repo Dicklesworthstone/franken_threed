@@ -251,15 +251,17 @@ export function packOctahedralNormals(normalsF32) {
 export function formatF3dDiagnosticHud(rendererInfo) {
   const f3d = rendererInfo?.f3d ?? {};
   const preset = f3d.visualPreset ?? { name: "parity", isParity: true };
+  const visualPasses = f3d.visualPipeline?.activePasses?.length ?? 0;
   return Object.freeze({
     namespace: "f3d",
     route: f3d.route ?? "unknown",
     visualPreset: preset.name,
     isParity: Boolean(preset.isParity),
+    visualPasses,
     nativeDrawCalls: f3d.nativeDrawCalls ?? 0,
     deferredRenders: f3d.deferredRenders ?? 0,
     presentedRenders: f3d.presentedRenders ?? 0,
     preparations: f3d.preparations ?? 0,
-    summaryLine: `[F3D ${f3d.route ?? "unknown"} | preset=${preset.name} | parity=${Boolean(preset.isParity)}] nativeDraws=${f3d.nativeDrawCalls ?? 0} presented=${f3d.presentedRenders ?? 0} deferred=${f3d.deferredRenders ?? 0}`,
+    summaryLine: `[F3D ${f3d.route ?? "unknown"} | preset=${preset.name} | parity=${Boolean(preset.isParity)} | visualPasses=${visualPasses}] nativeDraws=${f3d.nativeDrawCalls ?? 0} presented=${f3d.presentedRenders ?? 0} deferred=${f3d.deferredRenders ?? 0}`,
   });
 }

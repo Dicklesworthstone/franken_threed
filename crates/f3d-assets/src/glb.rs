@@ -61,10 +61,26 @@ pub enum AssetError {
         /// Observed chunk type identifier.
         found_type: u32,
     },
+    /// First GLB JSON chunk had zero byte length.
+    EmptyJsonChunk,
+    /// BIN chunk appeared after a non-BIN chunk (violates glTF 2.0 §4.4.1).
+    BinChunkNotSecond,
     /// Second GLB chunk had an unrecognized or duplicate type.
     DuplicateBinChunk,
     /// JSON chunk bytes were not valid UTF-8.
     InvalidJsonUtf8,
+    /// Encoded GLB total byte length exceeded 32-bit GLB header limit (`u32::MAX`).
+    ContainerTooLarge {
+        /// Required total byte length.
+        total_len: usize,
+    },
+    /// Accessor element byte width was zero.
+    ZeroElementSize,
+    /// Accessor component alignment was zero or not a power of two.
+    InvalidAlignment {
+        /// Observed alignment.
+        alignment: usize,
+    },
     /// Accessor or bufferView byte range exceeded backing buffer or overflowed.
     AccessorOutOfBounds {
         /// Required end offset in bytes.
@@ -109,8 +125,17 @@ impl fmt::Display for AssetError {
             Self::FirstChunkNotJson { found_type } => {
                 write!(f, "first GLB chunk must be JSON (0x{GLB_CHUNK_TYPE_JSON:08X}), found 0x{found_type:08X}")
             }
+            Self::EmptyJsonChunk => write!(f, "GLB JSON chunk cannot be empty"),
+            Self::BinChunkNotSecond => write!(f, "GLB BIN chunk must immediately follow JSON chunk"),
             Self::DuplicateBinChunk => write!(f, "GLB contains multiple BIN chunks"),
             Self::InvalidJsonUtf8 => write!(f, "GLB JSON chunk is not valid UTF-8"),
+            Self::ContainerTooLarge { total_len } => {
+                write!(f, "GLB container size {total_len} exceeds 32-bit GLB limit")
+            }
+            Self::ZeroElementSize => write!(f, "accessor element size must be > 0"),
+            Self::InvalidAlignment { alignment } => {
+                write!(f, "accessor alignment {alignment} must be a non-zero power of two")
+            }
             Self::AccessorOutOfBounds { required_end, buffer_len } => {
                 write!(f, "accessor requires {required_end} bytes, backing buffer has {buffer_len}")
             }
@@ -172,19 +197,22 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GlbView<'_>, AssetError> {
     }
 
     let mut cursor = GLB_HEADER_BYTES;
-    if cursor + GLB_CHUNK_HEADER_BYTES > bytes.len() {
+    if bytes.len().saturating_sub(cursor) < GLB_CHUNK_HEADER_BYTES {
         return Err(AssetError::Truncated {
-            expected_min: cursor + GLB_CHUNK_HEADER_BYTES,
+            expected_min: cursor.saturating_add(GLB_CHUNK_HEADER_BYTES),
             actual: bytes.len(),
         });
     }
 
-    // Chunk 0 MUST be JSON.
+    // Chunk 0 MUST be non-empty JSON.
     let json_len = read_u32_le(bytes, cursor)? as usize;
     let json_type = read_u32_le(bytes, cursor + 4)?;
     cursor += GLB_CHUNK_HEADER_BYTES;
     if json_type != GLB_CHUNK_TYPE_JSON {
         return Err(AssetError::FirstChunkNotJson { found_type: json_type });
+    }
+    if json_len == 0 {
+        return Err(AssetError::EmptyJsonChunk);
     }
     if json_len % 4 != 0 {
         return Err(AssetError::UnalignedChunkLength { chunk_length: json_len });
@@ -199,14 +227,19 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GlbView<'_>, AssetError> {
     })?;
     let json_raw = core::str::from_utf8(json_bytes).map_err(|_| AssetError::InvalidJsonUtf8)?;
     let json = json_raw.trim_end_matches(' ');
+    if json.is_empty() {
+        return Err(AssetError::EmptyJsonChunk);
+    }
     cursor = json_end;
 
-    // Optional subsequent chunks (at most one BIN chunk; unknown extension chunks skipped safely).
+    // Optional subsequent chunks: BIN (if present) MUST be chunk 1 per glTF 2.0 §4.4.1;
+    // unknown extension chunks after BIN (or when no BIN exists) are skipped safely.
     let mut bin: Option<&[u8]> = None;
+    let mut chunk_index: usize = 1;
     while cursor < bytes.len() {
-        if cursor + GLB_CHUNK_HEADER_BYTES > bytes.len() {
+        if bytes.len().saturating_sub(cursor) < GLB_CHUNK_HEADER_BYTES {
             return Err(AssetError::Truncated {
-                expected_min: cursor + GLB_CHUNK_HEADER_BYTES,
+                expected_min: cursor.saturating_add(GLB_CHUNK_HEADER_BYTES),
                 actual: bytes.len(),
             });
         }
@@ -228,37 +261,63 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GlbView<'_>, AssetError> {
             if bin.is_some() {
                 return Err(AssetError::DuplicateBinChunk);
             }
+            if chunk_index != 1 {
+                return Err(AssetError::BinChunkNotSecond);
+            }
             bin = Some(chunk_data);
         }
         cursor = chunk_end;
+        chunk_index = chunk_index.saturating_add(1);
     }
 
     Ok(GlbView { version, json, bin })
 }
 
-/// Encodes a spec-compliant glTF 2.0 `.glb` container with 4-byte aligned JSON (0x20)
-/// and optional BIN (0x00) chunks.
-pub fn build_glb(json: &str, bin: Option<&[u8]>) -> Vec<u8> {
+/// Checked glTF 2.0 `.glb` container encoder rejecting empty JSON or >4GiB overflow.
+pub fn try_build_glb(json: &str, bin: Option<&[u8]>) -> Result<Vec<u8>, AssetError> {
+    if json.trim().is_empty() {
+        return Err(AssetError::EmptyJsonChunk);
+    }
     let json_bytes = json.as_bytes();
     let json_pad = (4 - (json_bytes.len() % 4)) % 4;
-    let json_chunk_len = json_bytes.len() + json_pad;
+    let json_chunk_len = json_bytes
+        .len()
+        .checked_add(json_pad)
+        .ok_or(AssetError::ContainerTooLarge { total_len: usize::MAX })?;
+    let json_chunk_len_u32 = u32::try_from(json_chunk_len)
+        .map_err(|_| AssetError::ContainerTooLarge { total_len: json_chunk_len })?;
 
-    let (bin_total_bytes, bin_chunk_len, bin_pad) = match bin {
+    let (bin_total_bytes, bin_chunk_len_u32, bin_pad) = match bin {
         Some(b) => {
             let pad = (4 - (b.len() % 4)) % 4;
-            let clen = b.len() + pad;
-            (GLB_CHUNK_HEADER_BYTES + clen, clen, pad)
+            let clen = b
+                .len()
+                .checked_add(pad)
+                .ok_or(AssetError::ContainerTooLarge { total_len: usize::MAX })?;
+            let clen_u32 = u32::try_from(clen)
+                .map_err(|_| AssetError::ContainerTooLarge { total_len: clen })?;
+            let total = GLB_CHUNK_HEADER_BYTES
+                .checked_add(clen)
+                .ok_or(AssetError::ContainerTooLarge { total_len: usize::MAX })?;
+            (total, clen_u32, pad)
         }
-        None => (0, 0, 0),
+        None => (0, 0u32, 0),
     };
 
-    let total_len = GLB_HEADER_BYTES + GLB_CHUNK_HEADER_BYTES + json_chunk_len + bin_total_bytes;
+    let total_len = GLB_HEADER_BYTES
+        .checked_add(GLB_CHUNK_HEADER_BYTES)
+        .and_then(|v| v.checked_add(json_chunk_len))
+        .and_then(|v| v.checked_add(bin_total_bytes))
+        .ok_or(AssetError::ContainerTooLarge { total_len: usize::MAX })?;
+    let total_len_u32 = u32::try_from(total_len)
+        .map_err(|_| AssetError::ContainerTooLarge { total_len })?;
+
     let mut out = Vec::with_capacity(total_len);
     out.extend_from_slice(&GLB_MAGIC.to_le_bytes());
     out.extend_from_slice(&GLB_VERSION_2.to_le_bytes());
-    out.extend_from_slice(&(total_len as u32).to_le_bytes());
+    out.extend_from_slice(&total_len_u32.to_le_bytes());
 
-    out.extend_from_slice(&(json_chunk_len as u32).to_le_bytes());
+    out.extend_from_slice(&json_chunk_len_u32.to_le_bytes());
     out.extend_from_slice(&GLB_CHUNK_TYPE_JSON.to_le_bytes());
     out.extend_from_slice(json_bytes);
     for _ in 0..json_pad {
@@ -266,7 +325,7 @@ pub fn build_glb(json: &str, bin: Option<&[u8]>) -> Vec<u8> {
     }
 
     if let Some(b) = bin {
-        out.extend_from_slice(&(bin_chunk_len as u32).to_le_bytes());
+        out.extend_from_slice(&bin_chunk_len_u32.to_le_bytes());
         out.extend_from_slice(&GLB_CHUNK_TYPE_BIN.to_le_bytes());
         out.extend_from_slice(b);
         for _ in 0..bin_pad {
@@ -274,12 +333,21 @@ pub fn build_glb(json: &str, bin: Option<&[u8]>) -> Vec<u8> {
         }
     }
 
-    out
+    Ok(out)
+}
+
+/// Encodes a spec-compliant glTF 2.0 `.glb` container with 4-byte aligned JSON (0x20)
+/// and optional BIN (0x00) chunks.
+///
+/// Panics only if `json` is empty or total length exceeds `u32::MAX`; prefer
+/// [`try_build_glb`] for untrusted inputs.
+pub fn build_glb(json: &str, bin: Option<&[u8]>) -> Vec<u8> {
+    try_build_glb(json, bin).expect("build_glb requires non-empty JSON and <= 4GiB container size")
 }
 
 /// Validates a glTF 2.0 accessor byte range against a backing bufferView / BIN chunk.
 ///
-/// Enforces alignment to `component_align`, stride >= element size when strided,
+/// Enforces power-of-two `component_align`, `elem_bytes > 0`, stride >= element size when strided,
 /// overflow-safe span calculation, and strict bounds against `buffer_len`.
 pub fn validate_accessor_range(
     buffer_len: usize,
@@ -289,6 +357,14 @@ pub fn validate_accessor_range(
     elem_bytes: usize,
     component_align: usize,
 ) -> Result<usize, AssetError> {
+    if elem_bytes == 0 {
+        return Err(AssetError::ZeroElementSize);
+    }
+    if component_align == 0 || !component_align.is_power_of_two() {
+        return Err(AssetError::InvalidAlignment {
+            alignment: component_align,
+        });
+    }
     if component_align > 1 && byte_offset % component_align != 0 {
         return Err(AssetError::UnalignedAccessor {
             value: byte_offset,
@@ -402,5 +478,14 @@ mod tests {
             validate_accessor_range(128, 0, 32, 100, 12, 4),
             Err(AssetError::AccessorOutOfBounds { .. })
         ));
+        assert_eq!(
+            validate_accessor_range(128, 0, 0, 1, 0, 4),
+            Err(AssetError::ZeroElementSize)
+        );
+        assert_eq!(
+            validate_accessor_range(128, 0, 0, 1, 4, 3),
+            Err(AssetError::InvalidAlignment { alignment: 3 })
+        );
+        assert_eq!(try_build_glb("   ", None), Err(AssetError::EmptyJsonChunk));
     }
 }
