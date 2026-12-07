@@ -169,6 +169,31 @@ function replaceLightNums(s, p) {
     .replace(/NUM_POINT_LIGHT_SHADOWS/g, p.numPointLightShadows);
 }
 const replaceClippingPlaneNums = (s, p) => s.replace(/NUM_CLIPPING_PLANES/g, p.numClippingPlanes).replace(/UNION_CLIPPING_PLANES/g, p.numClippingPlanes - p.numClipIntersection);
+// Light- and clipping-count substitution and loop unrolling are pure functions
+// of the include-expanded source and the counts, and dominate program-source
+// assembly in a scene of many materials sharing a few light setups. Includes
+// are still expanded on every call, because they read the live ShaderChunk
+// table; an equal expanded source with equal counts reuses the substituted
+// text. Bounded by entries and by retained characters, least recently used out.
+const SUBSTITUTED_ENTRIES = 512, SUBSTITUTED_CHARS = 16 * 1024 * 1024;
+const substituted = new Map();
+let substitutedChars = 0;
+function substituteCounts(expanded, p) {
+  const key = [p.numSunLights, p.numDirLights, p.numSpotLights, p.numSpotLightMaps, p.numSpotLightShadows,
+    p.numSpotLightShadowsWithMaps, p.numRectAreaLights, p.numPointLights, p.numHemiLights, p.numSunLightShadows,
+    p.numDirLightShadows, p.numPointLightShadows, p.numClippingPlanes, p.numClipIntersection].join(',') + '\u0000' + expanded;
+  const hit = substituted.get(key);
+  if (hit !== undefined) { substituted.delete(key); substituted.set(key, hit); return hit; }
+  const out = unrollLoops(replaceClippingPlaneNums(replaceLightNums(expanded, p), p));
+  const chars = key.length + out.length;
+  if (chars > SUBSTITUTED_CHARS) return out;
+  substituted.set(key, out); substitutedChars += chars;
+  for (const [oldest, text] of substituted) {
+    if (substituted.size <= SUBSTITUTED_ENTRIES && substitutedChars <= SUBSTITUTED_CHARS) break;
+    substituted.delete(oldest); substitutedChars -= oldest.length + text.length;
+  }
+  return out;
+}
 function encodingFunction(T, name, colorSpace) {
   const m = new T.Matrix3();
   T.ColorManagement._getMatrix(m, T.ColorManagement.workingColorSpace, colorSpace);
@@ -289,9 +314,8 @@ export function webglProgramSources(T, p, {toneMappingChunk} = {}) {
       encodingFunction(T, 'linearToOutputTexel', p.outputColorSpace), luminanceFunction(T),
       p.useDepthPacking ? '#define DEPTH_PACKING ' + p.depthPacking : '', '\n'].filter(filterEmptyLine).join('\n');
   }
-  vertexShader = replaceClippingPlaneNums(replaceLightNums(resolveIncludes(T, vertexShader, toneMappingChunk), p), p);
-  fragmentShader = replaceClippingPlaneNums(replaceLightNums(resolveIncludes(T, fragmentShader, toneMappingChunk), p), p);
-  vertexShader = unrollLoops(vertexShader); fragmentShader = unrollLoops(fragmentShader);
+  vertexShader = substituteCounts(resolveIncludes(T, vertexShader, toneMappingChunk), p);
+  fragmentShader = substituteCounts(resolveIncludes(T, fragmentShader, toneMappingChunk), p);
   if (p.isRawShaderMaterial !== true) {
     versionString = '#version 300 es\n';
     prefixVertex = ['', '#define attribute in', '#define varying out', '#define texture2D texture'].join('\n') + '\n' + prefixVertex;
