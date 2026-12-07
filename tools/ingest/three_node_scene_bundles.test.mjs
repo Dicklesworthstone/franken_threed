@@ -285,7 +285,7 @@ test('failed bundle replacement retains the previous cache and unwinds new resou
   assert.equal(refs, 1); assert.equal(released, 1); assert.equal(selection.entry.draws.length, 1);
 });
 
-async function gpuFixture(t, {camera: selectedCamera} = {}) {
+async function gpuFixture(t, {camera: selectedCamera, classOptions} = {}) {
   const device = geometryDevice(); device.limits.maxTextureDimension2D = 8192;
   device.limits.maxBindingsPerBindGroup = 1000;
   device.createTexture = desc => ({dimension: '2d', depthOrArrayLayers: 1, sampleCount: 1, ...desc,
@@ -296,7 +296,7 @@ async function gpuFixture(t, {camera: selectedCamera} = {}) {
   const canvas = {width: 64, height: 64, style: {}, getContext: () => ({
     configure(value) { configured = value; }, unconfigure() {},
     getCurrentTexture: () => device.createTexture({size: [64, 64], format: configured.format, usage: 16})})};
-  const Renderer = createWebGPURendererClass(T), renderer = new Renderer({canvas, device});
+  const Renderer = createWebGPURendererClass(T, classOptions), renderer = new Renderer({canvas, device});
   renderer.outputColorSpace = T.LinearSRGBColorSpace;
   const scene = new T.Scene(), group = new T.BundleGroup(), camera = selectedCamera ?? new T.PerspectiveCamera(50, 1, .1, 100);
   camera.position.z = 5; scene.add(group);
@@ -462,4 +462,18 @@ test('4000 Toon bundle objects render through shared native pipelines across sta
   assert.equal(f.device.pipelines.filter(pipeline => pipeline.vertex.entryPoint === 'main').length, 2);
   assert.equal(f.renderer._nodeCaptureBytes, 0);
   t.diagnostic(JSON.stringify({objects: 4000, submittedDraws: 12000, nativePipelines: 2, shaderBytes, maxShaderBytes}));
+});
+
+test('renderer class node program budgets reach the native program owner', async t => {
+  for (const nodePrograms of [null, [], {maxShaderBytes: 0}, {maxShaderBytes: 1.5}, {maxShaderBytes: Infinity}, {shaderBytes: 1024}])
+    assert.throws(() => createWebGPURendererClass(T, {nodePrograms}), {code: 'F3D_RENDERER_OPTIONS'});
+  const roomy = await gpuFixture(t, {classOptions: {nodePrograms: {maxShaderBytes: 32 * 1024 * 1024}}});
+  roomy.group.add(new T.Mesh(new T.BoxGeometry(), new T.MeshToonNodeMaterial()));
+  roomy.renderer.render(roomy.scene, roomy.camera); await roomy.renderer.waitForGPU();
+  const {programs, shaderBytes, maxShaderBytes, maxPrograms} = roomy.renderer._nodeProgramSupport.diagnostics;
+  assert.deepEqual({programs, maxShaderBytes, maxPrograms}, {programs: 1, maxShaderBytes: 32 * 1024 * 1024, maxPrograms: 16384});
+  // One byte short of the same program's shader pair: the configured budget is the one enforced.
+  const tight = await gpuFixture(t, {classOptions: {nodePrograms: {maxShaderBytes: shaderBytes - 1}}});
+  tight.group.add(new T.Mesh(new T.BoxGeometry(), new T.MeshToonNodeMaterial()));
+  assert.throws(() => tight.renderer.render(tight.scene, tight.camera), /shader byte budget/);
 });

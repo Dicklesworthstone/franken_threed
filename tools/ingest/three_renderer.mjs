@@ -87,6 +87,8 @@ const PARAMETERS = new Set(['outputType', 'canvas', 'antialias', 'alpha', 'depth
 // yield: even LightProbeGrid's default 2x2x2 bake submits 84 render operations.
 // Keep a bounded FIFO; captured uniform/material bytes have separate limits.
 const MAX_PENDING = 1024;
+const NODE_PROGRAM_LIMITS = Object.freeze(['maxPrograms', 'maxNodes', 'maxShaderBytes', 'maxUniformBytes', 'maxAttributeBytes',
+  'maxBindGroups']);
 // Only the retained PMREM helper's own conversion/filter meshes use the
 // larger immutable pass profile. Ordinary application meshes keep their route.
 const PMREM_CAPTURES = new WeakMap();
@@ -164,7 +166,15 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       typeof THREE.Vector2 !== 'function') fail('SOURCE', 'Supply the pinned r186 three module namespace');
   if (!classOptions || typeof classOptions !== 'object' || Array.isArray(classOptions)) fail('OPTIONS', 'Expected class options');
   const {gpu: defaultGpu, maxDraws = 16384, maxBindings = 16384, scene: sceneLimits = {}, exactBackend = null,
-    maxTransferBytes = 128 * 1024 * 1024, maxTransfers = 64, maxPendingRenders = MAX_PENDING, targetTextureFlipY = false} = classOptions;
+    maxTransferBytes = 128 * 1024 * 1024, maxTransfers = 64, maxPendingRenders = MAX_PENDING, targetTextureFlipY = false,
+    nodePrograms = {}} = classOptions;
+  // Budgets of the native node program owner (see createThreeNodePrograms).
+  // Its program count follows maxBindings unless named here; an unnamed
+  // budget keeps that owner's default. Unknown names are refused, not ignored.
+  if (!nodePrograms || typeof nodePrograms !== 'object' || Array.isArray(nodePrograms) ||
+      Object.entries(nodePrograms).some(([name, value]) => !NODE_PROGRAM_LIMITS.includes(name) ||
+        !Number.isSafeInteger(value) || value < 1))
+    fail('OPTIONS', `Expected positive node program limits among ${NODE_PROGRAM_LIMITS.join(', ')}`);
   if (![maxTransferBytes, maxTransfers].every(n => Number.isSafeInteger(n) && n > 0))
     fail('OPTIONS', 'Expected positive renderer transfer byte and request limits');
   if (!Number.isSafeInteger(maxPendingRenders) || maxPendingRenders < 1)
@@ -553,7 +563,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
           object.traverseVisible(collect);
           if (scene !== object) scene.traverseVisible(collect);
           const target = this._renderTarget || this._outputRenderTarget;
-          const programs = this._nodeProgramSupport ??= createThreeNodePrograms({three: THREE, renderer: this, maxPrograms: maxBindings});
+          const programs = this._nodeProgramSupport ??= createThreeNodePrograms({maxPrograms: maxBindings, ...nodePrograms, three: THREE, renderer: this});
           const program = programs.compile(material, object, {scene, camera, lights,
             colorAttachmentCount: target?.textures.length ?? 1, lightingEnabled: this.lighting?.enabled !== false,
             // As in compileAsync, build the default transparent pass with the
@@ -1956,7 +1966,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
           renderObjectFunction: sceneLifecycle?.begun ? sceneLifecycle.renderObjectFunction : undefined,
           bundles: this._nodeBundles ??= createThreeNodeBundles(THREE, {maxEntries: maxDraws, fail}),
           bundleDepth, onBeginRender,
-          getPrograms: () => this._nodeProgramSupport ??= createThreeNodePrograms({three: THREE, renderer: this, maxPrograms: maxBindings}),
+          getPrograms: () => this._nodeProgramSupport ??= createThreeNodePrograms({maxPrograms: maxBindings, ...nodePrograms, three: THREE, renderer: this}),
           getTextures: () => this._getSampledTextureInputs(), getStorage: () => this._getStorageInputs(), destination: target,
           withFramebufferCopies: (record, run) => {
             const previous = this._nodeFramebufferCopyRecorder;
