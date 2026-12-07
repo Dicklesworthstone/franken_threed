@@ -1974,7 +1974,13 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
             try { return run(); } finally { this._nodeFramebufferCopyRecorder = previous; }
           },
           maxNodes: sceneLimits.maxNodes ?? 16384, maxDraws, uniforms: captureCameras,
-          maxUniformBytes: MAX_NODE_CAPTURE_BYTES - this._nodeCaptureBytes});
+          maxUniformBytes: (() => {
+            // Nested captures (a shadow map inside a camera's render) admit
+            // against what earlier unfinished captures left; say so plainly.
+            const remaining = MAX_NODE_CAPTURE_BYTES - this._nodeCaptureBytes;
+            if (remaining < 0) fail('LIMIT', 'Unfinished native captures already hold more than the capture byte budget');
+            return remaining;
+          })()});
         if (captured) this._occlusionContexts.set(captured, this._occlusionContext);
       } finally {
         this._nodeCaptureDepth--;

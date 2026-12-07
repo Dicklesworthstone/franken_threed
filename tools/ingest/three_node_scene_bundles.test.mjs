@@ -407,6 +407,17 @@ test('queued captures charge a resident mesh\'s vertex bytes once, to the captur
   assert.equal(f.renderer._nodeCaptureBytes, 0);
 });
 
+test('a capture after unfinished captures exhausted the byte budget fails with a plain LIMIT', async t => {
+  const f = await gpuFixture(t), material = new T.MeshBasicNodeMaterial(); material.colorNode = T.TSL.color(0xffffff);
+  f.scene.add(new T.Mesh(new T.PlaneGeometry(), material));
+  // As when a nested shadow capture is admitted after its enclosing camera's
+  // capture and others are still unfinished.
+  f.renderer._nodeCaptureBytes = 64 * 1024 * 1024 + 1;
+  assert.throws(() => f.renderer.render(f.scene, f.camera),
+    error => error.code?.endsWith('LIMIT') && /Unfinished native captures already hold/.test(error.message));
+  f.renderer._nodeCaptureBytes = 0;
+});
+
 test('a residency that needs the geometry budget displaces retained draws of other cameras', async t => {
   const native = () => { const material = new T.MeshBasicNodeMaterial(); material.colorNode = T.TSL.color(0xffffff); return material; };
   const aim = x => { const camera = new T.PerspectiveCamera(50, 1, .1, 100); camera.position.set(x, 0, 5); camera.lookAt(x, 0, 0); return camera; };
