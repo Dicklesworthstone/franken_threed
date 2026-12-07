@@ -136,6 +136,10 @@ test('RustCoreWebGpuBridge enforces 3-frame staging ring & passes Red-A/Blue-B c
             this.lastMeta = [slot, off, alen, list.length];
             return bytes;
           }
+          acknowledge_staging_upload(epoch, offset) {
+            if (epoch !== this.activeEpoch || offset !== this.lastMeta[1]) throw new Error('stale upload');
+          }
+          invalidate_scene_uploads() { this.nodes.forEach((_, id) => this.dirty.add(id)); }
           stage_uniform_slice(len) {
             this.calls++;
             return this._alloc(len);

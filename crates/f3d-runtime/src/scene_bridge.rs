@@ -11,10 +11,16 @@ use f3d_core::layout::DEFAULT_MIN_UNIFORM_BUFFER_OFFSET_ALIGNMENT;
 use f3d_core::ownership::{DataVersion, Epoch};
 use f3d_gpu::StagingRing;
 use f3d_math::{Quaternion, Sphere, Vector3};
-use f3d_scene::SceneState;
+use f3d_scene::{AffineDeltaRecord, SceneState};
 
 #[cfg(all(feature = "browser", target_arch = "wasm32"))]
 use wasm_bindgen::prelude::*;
+
+struct PendingStagingUpload {
+    epoch: u64,
+    byte_offset: u32,
+    deltas: Vec<AffineDeltaRecord>,
+}
 
 /// Unified single-instance Rust scene & 3-frame staging ring coordinator.
 pub struct SceneCoreBridge {
@@ -28,12 +34,17 @@ pub struct SceneCoreBridge {
     last_staging_offset: u64,
     last_staging_len: u64,
     last_dirty_slots: Vec<u32>,
+    pending_upload: Option<PendingStagingUpload>,
+    frame_transform_uploads: bool,
 }
 
 impl SceneCoreBridge {
     /// Creates a new bridge with `node_capacity` preallocated scene slots and a
     /// 3-frame persistent [`StagingRing`] of `staging_slot_bytes` bytes per frame.
     pub fn new(node_capacity: usize, staging_slot_bytes: u64) -> Result<Self, String> {
+        if node_capacity > u32::MAX as usize || staging_slot_bytes > u32::MAX as u64 {
+            return Err("scene or staging capacity exceeds the u32 host layout".to_string());
+        }
         let staging = StagingRing::new(3, staging_slot_bytes).map_err(|e| e.to_string())?;
         Ok(Self {
             scene: SceneState::with_capacity(node_capacity),
@@ -46,6 +57,8 @@ impl SceneCoreBridge {
             last_staging_offset: 0,
             last_staging_len: 0,
             last_dirty_slots: Vec::new(),
+            pending_upload: None,
+            frame_transform_uploads: false,
         })
     }
 
@@ -68,6 +81,8 @@ impl SceneCoreBridge {
         local_radius: f64,
     ) -> Result<u32, String> {
         self.total_wasm_calls += 1;
+        let idx = u32::try_from(self.handles.len())
+            .map_err(|_| "scene handle index capacity exceeded".to_string())?;
         let parent = if parent_idx < 0 {
             None
         } else {
@@ -90,7 +105,6 @@ impl SceneCoreBridge {
         self.scene
             .set_local_bound(handle, Sphere::new(Vector3::new(0.0, 0.0, 0.0), local_radius))
             .map_err(|e| e.to_string())?;
-        let idx = self.handles.len() as u32;
         self.handles.push(handle);
         Ok(idx)
     }
@@ -138,14 +152,22 @@ impl SceneCoreBridge {
         self.last_staging_offset = 0;
         self.last_staging_len = 0;
         self.last_dirty_slots.clear();
+        self.frame_transform_uploads = false;
         Ok(slot as u32)
     }
 
     /// Propagates dirty transforms in `f3d-scene`, packs all dirty 48-byte
-    /// `AffineRows` into ONE aligned disjoint `StagingRing` slice, acknowledges
-    /// GPU enqueue, and returns owned copy-out bytes for ONE `queue.writeBuffer`.
+    /// `AffineRows` into ONE aligned disjoint `StagingRing` slice and returns
+    /// owned copy-out bytes for ONE `queue.writeBuffer`. Repeated calls retry the
+    /// same immutable capture until the host acknowledges or discards it.
     pub fn propagate_and_pack_staging(&mut self) -> Result<Vec<u8>, String> {
         self.total_wasm_calls += 1;
+        if self.active_frame_slot.is_none() {
+            return Err("no active staging frame; call begin_frame() first".to_string());
+        }
+        if let Some(pending) = &self.pending_upload {
+            return Ok(SceneState::serialize_affine_deltas(&pending.deltas));
+        }
         let _stats = self.scene.propagate_transforms().map_err(|e| e.to_string())?;
         let deltas = self
             .scene
@@ -175,8 +197,57 @@ impl SceneCoreBridge {
         for d in &deltas {
             self.last_dirty_slots.push(d.slot);
         }
-        self.scene.acknowledge_gpu_upload(&deltas);
+        self.pending_upload = Some(PendingStagingUpload {
+            epoch: self.frame_epoch,
+            byte_offset: slice.byte_offset as u32,
+            deltas,
+        });
         Ok(bytes)
+    }
+
+    fn validate_pending_upload(&self, epoch: u64, byte_offset: u32) -> Result<(), String> {
+        let pending = self.pending_upload.as_ref()
+            .ok_or_else(|| "no pending transform upload".to_string())?;
+        if pending.epoch != epoch || pending.byte_offset != byte_offset {
+            return Err("stale transform upload acknowledgement".to_string());
+        }
+        Ok(())
+    }
+
+    /// Acknowledges only the captured transform versions after the host has
+    /// successfully staged their bytes. Cancel the frame if its destination
+    /// copies are abandoned before submission.
+    pub fn acknowledge_staging_upload(&mut self, epoch: u64, byte_offset: u32) -> Result<(), String> {
+        self.total_wasm_calls += 1;
+        self.validate_pending_upload(epoch, byte_offset)?;
+        if let Some(pending) = self.pending_upload.take() {
+            self.scene.acknowledge_gpu_upload(&pending.deltas);
+            self.frame_transform_uploads = true;
+        }
+        Ok(())
+    }
+
+    /// Abandons an unacknowledged capture without advancing GPU visibility. Its
+    /// range stays reserved for this frame; a later capture receives a new range.
+    pub fn discard_staging_upload(&mut self, epoch: u64, byte_offset: u32) -> Result<(), String> {
+        self.total_wasm_calls += 1;
+        self.validate_pending_upload(epoch, byte_offset)?;
+        self.pending_upload = None;
+        self.last_staging_offset = 0;
+        self.last_staging_len = 0;
+        self.last_dirty_slots.clear();
+        Ok(())
+    }
+
+    /// Requests a full transform snapshot for a new or invalidated persistent
+    /// GPU table. An outstanding capture must first be acknowledged or discarded.
+    pub fn invalidate_scene_uploads(&mut self) -> Result<(), String> {
+        self.total_wasm_calls += 1;
+        if self.pending_upload.is_some() {
+            return Err("cannot invalidate scene uploads while a capture is pending".to_string());
+        }
+        self.scene.invalidate_gpu_uploads();
+        Ok(())
     }
 
     /// Allocates a strictly disjoint 256-byte-aligned uniform upload slice inside
@@ -204,16 +275,40 @@ impl SceneCoreBridge {
     /// `[frame_slot, bytes_used_this_frame]`.
     pub fn finish_frame(&mut self) -> Result<[u32; 2], String> {
         self.total_wasm_calls += 1;
+        if self.pending_upload.is_some() {
+            return Err("cannot submit a frame with an unacknowledged transform upload".to_string());
+        }
         let (slot, used) = self.staging.finish_frame().map_err(|e| e.to_string())?;
         self.active_frame_slot = None;
+        self.frame_transform_uploads = false;
+        Ok([slot as u32, used as u32])
+    }
+
+    /// Abandons an unsubmitted frame after the host discards all of its command
+    /// buffers. Transform copies that were acknowledged in this frame must be
+    /// uploaded again; already submitted ring slots remain in flight.
+    pub fn cancel_frame(&mut self) -> Result<[u32; 2], String> {
+        self.total_wasm_calls += 1;
+        let (slot, used) = self.staging.cancel_frame().map_err(|e| e.to_string())?;
+        if self.frame_transform_uploads {
+            self.scene.invalidate_gpu_uploads();
+        }
+        self.active_frame_slot = None;
+        self.pending_upload = None;
+        self.frame_transform_uploads = false;
+        self.last_dirty_slots.clear();
+        self.last_staging_offset = 0;
+        self.last_staging_len = 0;
         Ok([slot as u32, used as u32])
     }
 
     /// Retires all staging slots whose submission epoch `<= completed_epoch`.
-    pub fn retire_completed_epoch(&mut self, completed_epoch: u64) -> u32 {
+    pub fn retire_completed_epoch(&mut self, completed_epoch: u64) -> Result<u32, String> {
         self.total_wasm_calls += 1;
         self.staging
-            .retire_completed_epoch(Epoch::new(completed_epoch)) as u32
+            .retire_completed_epoch(Epoch::new(completed_epoch))
+            .map(|retired| retired as u32)
+            .map_err(|e| e.to_string())
     }
 
     /// Returns the dense slot indices packed by the most recent `propagate_and_pack_staging`.
@@ -310,9 +405,9 @@ impl WasmSceneCoreBridge {
     }
 
     /// Begins staging frame `epoch` and returns the acquired ring slot (`0..3`).
-    pub fn begin_frame(&mut self, epoch: u32) -> Result<u32, JsValue> {
+    pub fn begin_frame(&mut self, epoch: u64) -> Result<u32, JsValue> {
         self.inner
-            .begin_frame(epoch as u64)
+            .begin_frame(epoch)
             .map_err(|e| JsValue::from_str(&e))
     }
 
@@ -323,10 +418,27 @@ impl WasmSceneCoreBridge {
             .map_err(|e| JsValue::from_str(&e))
     }
 
+    /// Accepts the captured upload after successful host staging and copy encoding.
+    pub fn acknowledge_staging_upload(&mut self, epoch: u64, byte_offset: u32) -> Result<(), JsValue> {
+        self.inner.acknowledge_staging_upload(epoch, byte_offset)
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
+    /// Discards an unacknowledged upload so its dirty transforms can be recaptured.
+    pub fn discard_staging_upload(&mut self, epoch: u64, byte_offset: u32) -> Result<(), JsValue> {
+        self.inner.discard_staging_upload(epoch, byte_offset)
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
+    /// Requests a complete upload when persistent transform residency changes.
+    pub fn invalidate_scene_uploads(&mut self) -> Result<(), JsValue> {
+        self.inner.invalidate_scene_uploads().map_err(|e| JsValue::from_str(&e))
+    }
+
     /// Allocates a strictly disjoint 256-byte-aligned uniform upload slice `[slot, offset, len]`.
-    pub fn stage_uniform_slice(&mut self, byte_len: u32, version: u32) -> Result<Vec<u32>, JsValue> {
+    pub fn stage_uniform_slice(&mut self, byte_len: u32, version: u64) -> Result<Vec<u32>, JsValue> {
         self.inner
-            .stage_uniform_slice(byte_len, version as u64)
+            .stage_uniform_slice(byte_len, version)
             .map(|a| a.to_vec())
             .map_err(|e| JsValue::from_str(&e))
     }
@@ -339,9 +451,16 @@ impl WasmSceneCoreBridge {
             .map_err(|e| JsValue::from_str(&e))
     }
 
+    /// Cancels an unsubmitted frame after its encoded uses have been discarded.
+    pub fn cancel_frame(&mut self) -> Result<Vec<u32>, JsValue> {
+        self.inner.cancel_frame().map(|a| a.to_vec())
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
     /// Retires all staging slots whose epoch `<= completed_epoch`.
-    pub fn retire_completed_epoch(&mut self, completed_epoch: u32) -> u32 {
-        self.inner.retire_completed_epoch(completed_epoch as u64)
+    pub fn retire_completed_epoch(&mut self, completed_epoch: u64) -> Result<u32, JsValue> {
+        self.inner.retire_completed_epoch(completed_epoch)
+            .map_err(|e| JsValue::from_str(&e))
     }
 
     /// Returns dense slot indices packed by the most recent `propagate_and_pack_staging`.
@@ -389,6 +508,7 @@ mod tests {
         let ty = f32::from_le_bytes(bytes1[child_off + 28..child_off + 32].try_into().unwrap());
         let tz = f32::from_le_bytes(bytes1[child_off + 44..child_off + 48].try_into().unwrap());
         assert!((tx - 10.0).abs() < 1e-5 && (ty - 5.0).abs() < 1e-5 && (tz - -2.0).abs() < 1e-5);
+        bridge.acknowledge_staging_upload(1, 0).unwrap();
         assert_eq!(bridge.finish_frame().unwrap(), [0, 144]);
 
         // Frame 2: move ONLY root -> ONLY root + child dirty (static_node untouched = 96 bytes!)
@@ -401,6 +521,7 @@ mod tests {
         assert_eq!(bridge.last_dirty_slots(), vec![0, 1]);
         let tx2 = f32::from_le_bytes(bytes2[48 + 12..48 + 16].try_into().unwrap());
         assert!((tx2 - 20.0).abs() < 1e-5);
+        bridge.acknowledge_staging_upload(2, 0).unwrap();
         bridge.finish_frame().unwrap();
     }
 
@@ -425,8 +546,116 @@ mod tests {
 
         // 4th frame before GPU retires epoch 1 MUST fail with RingFull backpressure
         assert!(bridge.begin_frame(4).is_err());
-        assert_eq!(bridge.retire_completed_epoch(1), 1);
+        assert_eq!(bridge.retire_completed_epoch(1).unwrap(), 1);
         assert_eq!(bridge.begin_frame(4).unwrap(), 0);
         bridge.finish_frame().unwrap();
+    }
+
+    fn translated_root(bridge: &mut SceneCoreBridge, x: f64) -> u32 {
+        bridge.add_node(-1, x, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0).unwrap()
+    }
+
+    #[test]
+    fn failed_upload_retries_the_same_capture_without_losing_later_mutations() {
+        let mut bridge = SceneCoreBridge::new(4, 4096).unwrap();
+        let node = translated_root(&mut bridge, 3.0);
+        assert!(bridge.propagate_and_pack_staging().is_err());
+        bridge.begin_frame(1).unwrap();
+        let first = bridge.propagate_and_pack_staging().unwrap();
+        let meta = bridge.last_staging_meta();
+        assert_eq!(meta, [0, 0, 48, 1]);
+        let handle = bridge.handles[node as usize];
+        let (cpu, gpu) = bridge.scene.versions(handle).unwrap();
+        assert!(cpu > gpu, "packing is not acknowledgement");
+        assert!(bridge.finish_frame().is_err());
+        assert!(bridge.begin_frame(2).is_err());
+        bridge.set_trs(node, 9.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0).unwrap();
+        assert_eq!(bridge.propagate_and_pack_staging().unwrap(), first);
+        assert_eq!(bridge.last_staging_meta(), meta);
+        assert!(bridge.acknowledge_staging_upload(2, 0).is_err());
+        assert!(bridge.acknowledge_staging_upload(1, 256).is_err());
+        bridge.acknowledge_staging_upload(1, 0).unwrap();
+        let later = bridge.propagate_and_pack_staging().unwrap();
+        assert_eq!(f32::from_le_bytes(later[12..16].try_into().unwrap()), 9.0);
+        assert_eq!(bridge.last_staging_meta(), [0, 256, 48, 1]);
+        assert!(bridge.acknowledge_staging_upload(1, 0).is_err());
+        bridge.acknowledge_staging_upload(1, 256).unwrap();
+        assert!(bridge.propagate_and_pack_staging().unwrap().is_empty());
+        assert_eq!(bridge.finish_frame().unwrap(), [0, 304]);
+    }
+
+    #[test]
+    fn discarded_upload_is_recaptured_in_a_disjoint_slice() {
+        let mut bridge = SceneCoreBridge::new(4, 4096).unwrap();
+        translated_root(&mut bridge, 2.0);
+        bridge.begin_frame(1).unwrap();
+        let first = bridge.propagate_and_pack_staging().unwrap();
+        assert!(bridge.discard_staging_upload(2, 0).is_err());
+        bridge.discard_staging_upload(1, 0).unwrap();
+        assert_eq!(bridge.propagate_and_pack_staging().unwrap(), first);
+        assert_eq!(bridge.last_staging_meta(), [0, 256, 48, 1]);
+        bridge.acknowledge_staging_upload(1, 256).unwrap();
+        bridge.finish_frame().unwrap();
+        bridge.begin_frame(2).unwrap();
+        assert!(bridge.propagate_and_pack_staging().unwrap().is_empty());
+    }
+
+    #[test]
+    fn cancelled_command_buffers_restore_transform_uploads_without_retiring_submitted_slots() {
+        let mut bridge = SceneCoreBridge::new(4, 4096).unwrap();
+        translated_root(&mut bridge, 2.0);
+        bridge.begin_frame(1).unwrap();
+        let initial = bridge.propagate_and_pack_staging().unwrap();
+        bridge.acknowledge_staging_upload(1, 0).unwrap();
+        bridge.finish_frame().unwrap();
+
+        bridge.begin_frame(2).unwrap();
+        bridge.set_trs(0, 7.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0).unwrap();
+        let update = bridge.propagate_and_pack_staging().unwrap();
+        assert_ne!(initial, update);
+        bridge.acknowledge_staging_upload(2, 0).unwrap();
+        assert_eq!(bridge.cancel_frame().unwrap(), [1, 48]);
+        assert_eq!(bridge.stats_words()[2], 1);
+        assert!(bridge.begin_frame(2).is_err());
+        bridge.begin_frame(3).unwrap();
+        assert_eq!(bridge.propagate_and_pack_staging().unwrap(), update);
+        bridge.cancel_frame().unwrap();
+        bridge.begin_frame(4).unwrap();
+        assert_eq!(bridge.propagate_and_pack_staging().unwrap(), update);
+        bridge.acknowledge_staging_upload(4, 0).unwrap();
+        bridge.finish_frame().unwrap();
+        assert_eq!(bridge.retire_completed_epoch(1).unwrap(), 1);
+        assert_eq!(bridge.stats_words()[2], 1);
+    }
+
+    #[test]
+    fn bridge_preserves_u64_epochs_and_rejects_truncated_host_layouts() {
+        assert!(SceneCoreBridge::new(1, u32::MAX as u64 + 1).is_err());
+        let mut bridge = SceneCoreBridge::new(1, 256).unwrap();
+        let epoch = u32::MAX as u64 + 10;
+        bridge.begin_frame(epoch).unwrap();
+        bridge.stage_uniform_slice(16, epoch).unwrap();
+        bridge.finish_frame().unwrap();
+        assert!(bridge.retire_completed_epoch(epoch + 1).is_err());
+        assert_eq!(bridge.retire_completed_epoch(epoch).unwrap(), 1);
+        bridge.begin_frame(u64::MAX).unwrap();
+        bridge.cancel_frame().unwrap();
+        assert!(bridge.begin_frame(1).is_err());
+    }
+
+    #[test]
+    fn invalidated_persistent_residency_reuploads_static_transforms() {
+        let mut bridge = SceneCoreBridge::new(4, 1024).unwrap();
+        translated_root(&mut bridge, 2.0);
+        translated_root(&mut bridge, 7.0);
+        bridge.begin_frame(1).unwrap();
+        let initial = bridge.propagate_and_pack_staging().unwrap();
+        assert!(bridge.invalidate_scene_uploads().is_err());
+        bridge.acknowledge_staging_upload(1, 0).unwrap();
+        bridge.finish_frame().unwrap();
+        bridge.invalidate_scene_uploads().unwrap();
+        bridge.begin_frame(2).unwrap();
+        assert_eq!(bridge.propagate_and_pack_staging().unwrap(), initial);
+        assert_eq!(bridge.last_dirty_slots(), vec![0, 1]);
     }
 }

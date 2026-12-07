@@ -1,0 +1,179 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {createRustCoreWebGpuBridge} from './rust_core_bridge.mjs';
+
+// Host protocol fixture, not an implementation/parity claim for Rust transforms.
+// The actual scene and staging algorithms have separate native Rust tests.
+function fixture(options = {}) {
+  const buffers = [], writes = [], completions = [], captures = [], acknowledgements = [], versions = [];
+  let core, failWrite = false, loseDevice;
+  class SceneCore {
+    constructor() { core = this; this.nodes = []; this.dirty = new Set(); this.cursor = 0; this.slot = -1; this.calls = 0; this.freed = 0; this.pending = null; }
+    add_node(parent, x, y, z) { const id = this.nodes.length; this.nodes.push({parent, xyz: [x, y, z]}); this.dirty.add(id); return id; }
+    set_trs(id, x, y, z) { this.nodes[id].xyz = [x, y, z]; this.dirty.add(id); }
+    begin_frame(epoch) { assert.equal(typeof epoch, 'bigint'); this.epoch = epoch; this.slot = Number((epoch - 1n) % 3n); this.cursor = 0; return this.slot; }
+    allocate(bytes) { const offset = Math.ceil(this.cursor / 256) * 256; this.cursor = offset + bytes; return offset; }
+    propagate_and_pack_staging() {
+      if (this.pending) return this.pending.bytes.slice();
+      const ids = [...this.dirty].sort((a, b) => a - b), bytes = new Uint8Array(ids.length * 48), rows = new Float32Array(bytes.buffer);
+      ids.forEach((id, i) => { const xyz = this.nodes[id].xyz; rows.set([1, 0, 0, xyz[0], 0, 1, 0, xyz[1], 0, 0, 1, xyz[2]], i * 12); });
+      const meta = [this.slot, bytes.length ? this.allocate(bytes.length) : 0, bytes.length, ids.length];
+      this.meta = meta; this.ids = ids;
+      if (bytes.length) { this.pending = {bytes, ids, meta}; this.dirty.clear(); captures.push(this.pending); }
+      return bytes.slice();
+    }
+    last_staging_meta() { return Uint32Array.from(this.meta); }
+    last_dirty_slots() { return Uint32Array.from(this.ids); }
+    acknowledge_staging_upload(epoch, offset) {
+      assert.equal(epoch, this.epoch); assert.equal(offset, this.pending.meta[1]); acknowledgements.push(offset); this.pending = null;
+    }
+    invalidate_scene_uploads() { assert.equal(this.pending, null); this.nodes.forEach((_, id) => this.dirty.add(id)); }
+    stage_uniform_slice(length, version) { assert.equal(typeof version, 'bigint'); versions.push(version); return [this.slot, this.allocate(length), length]; }
+    finish_frame() { assert.ok(!this.pending); return [this.slot, this.cursor]; }
+    cancel_frame() { this.pending = null; this.nodes.forEach((_, id) => this.dirty.add(id)); return [this.slot, this.cursor]; }
+    retire_completed_epoch(epoch) { assert.equal(typeof epoch, 'bigint'); this.calls++; return 1; }
+    stats_words() { return [this.nodes.length, this.ids?.length ?? 0, 0, this.calls, 0, 3]; }
+    free() { this.freed++; }
+  }
+  const device = {
+    limits: {maxBufferSize: 65536, maxStorageBufferBindingSize: 65536, minUniformBufferOffsetAlignment: 256},
+    lost: new Promise(resolve => { loseDevice = resolve; }),
+    createBuffer(descriptor) {
+      if (options.failAllocation === buffers.length + 1) throw new Error('allocation failed');
+      const buffer = {descriptor, bytes: new Uint8Array(descriptor.size), destroyed: 0, destroy() { this.destroyed++; }};
+      buffers.push(buffer); return buffer;
+    },
+    queue: {
+      writeBuffer(buffer, offset, bytes) { if (failWrite) { failWrite = false; throw new Error('write failed'); } buffer.bytes.set(bytes, offset); writes.push({buffer, offset, bytes: bytes.slice()}); },
+      submit(commands) { for (const command of commands) for (const operation of command) operation(); },
+      onSubmittedWorkDone() { return new Promise((resolve, reject) => completions.push({resolve, reject})); },
+    },
+  };
+  function encoder() {
+    const operations = [], copies = [], draws = [];
+    return {
+      copies, draws,
+      copyBufferToBuffer(source, sourceOffset, destination, destinationOffset, size) {
+        copies.push({source, sourceOffset, destination, destinationOffset, size});
+        operations.push(() => destination.bytes.set(source.bytes.slice(sourceOffset, sourceOffset + size), destinationOffset));
+      },
+      draw(table) { operations.push(() => draws.push(new Float32Array(table.buffer.bytes.slice(0, table.byteLength).buffer))); },
+      finish() { return operations; },
+    };
+  }
+  let bridge;
+  function create() { return bridge = createRustCoreWebGpuBridge({wasm: {WasmSceneCoreBridge: SceneCore}, device, nodeCapacity: 2, stagingSlotBytes: 4096, ...options.bridge}); }
+  if (!options.defer) create();
+  return {device, buffers, writes, captures, acknowledgements, versions, completions, encoder, create,
+    get bridge() { return bridge; }, get core() { return core; }, failNextWrite() { failWrite = true; }, loseDevice};
+}
+const rotation = [0, 0, 0, 1], scale = [1, 1, 1];
+const add = (f, xyz) => f.bridge.addNode(-1, xyz, rotation, scale);
+async function submit(f, encoder) { f.device.queue.submit([encoder.finish()]); const frame = f.bridge.finishFrame(); f.completions.at(-1).resolve(); await frame.completionPromise; return frame; }
+
+test('persistent Rust scene table keeps unchanged nodes across ring slots and sparse copies', async () => {
+  const f = fixture(); add(f, [10, 2, 3]); const b = add(f, [20, 4, 5]);
+  f.bridge.beginFrame(); const first = f.encoder(); let table = f.bridge.encodeTransformUpdates(first); first.draw(table);
+  await submit(f, first);
+  f.bridge.setTrs(b, [30, 6, 7], rotation, scale);
+  f.bridge.beginFrame(); const second = f.encoder(); table = f.bridge.encodeTransformUpdates(second); second.draw(table);
+  assert.equal(second.copies.length, 1); assert.equal(second.copies[0].destinationOffset, 48);
+  await submit(f, second);
+  assert.equal(second.draws[0][3], 10); assert.equal(second.draws[0][15], 30);
+  assert.deepEqual(f.writes.map(write => write.bytes.length), [96, 48]);
+  f.bridge.beginFrame(); const idle = f.encoder(); f.bridge.encodeTransformUpdates(idle); await submit(f, idle);
+  assert.equal(idle.copies.length, 0); assert.equal(f.writes.length, 2); f.bridge.dispose();
+});
+
+test('two transform states in one submission use ordered copies and disjoint staging slices', async () => {
+  const f = fixture(); const node = add(f, [1, 0, 0]); f.bridge.beginFrame(); const encoder = f.encoder();
+  const first = f.bridge.encodeTransformUpdates(encoder); encoder.draw(first);
+  f.bridge.setTrs(node, [9, 0, 0], rotation, scale);
+  const second = f.bridge.encodeTransformUpdates(encoder); encoder.draw(second);
+  assert.equal(first.buffer, second.buffer); assert.notEqual(first.upload.offset, second.upload.offset);
+  await submit(f, encoder); assert.deepEqual(encoder.draws.map(draw => draw[3]), [1, 9]); f.bridge.dispose();
+});
+
+test('lazy persistent residency reconstructs transforms already consumed by staging-only clients', async () => {
+  const f = fixture(); add(f, [6, 0, 0]); f.bridge.beginFrame(); f.bridge.flushDirtyTransformsToStaging(); await submit(f, f.encoder());
+  f.bridge.beginFrame(); const encoder = f.encoder(); const table = f.bridge.encodeTransformUpdates(encoder); encoder.draw(table);
+  await submit(f, encoder); assert.equal(encoder.draws[0][3], 6); assert.equal(table.upload.dirtyCount, 1); f.bridge.dispose();
+});
+
+test('scene table growth preserves earlier bindings and retires its old buffer after completion', async () => {
+  const f = fixture(); add(f, [4, 0, 0]); f.bridge.beginFrame(); const encoder = f.encoder();
+  const first = f.bridge.encodeTransformUpdates(encoder); encoder.draw(first);
+  add(f, [5, 0, 0]); add(f, [6, 0, 0]);
+  const grown = f.bridge.encodeTransformUpdates(encoder); encoder.draw(grown);
+  assert.notEqual(grown.buffer, first.buffer); assert.equal(first.buffer.destroyed, 0);
+  f.device.queue.submit([encoder.finish()]); const frame = f.bridge.finishFrame();
+  assert.equal(first.buffer.destroyed, 0); assert.equal(encoder.draws[0][3], 4);
+  assert.deepEqual([encoder.draws[1][3], encoder.draws[1][15], encoder.draws[1][27]], [4, 5, 6]);
+  f.completions[0].resolve(); await frame.completionPromise; assert.equal(first.buffer.destroyed, 1); f.bridge.dispose();
+});
+
+test('abandoned transform copies are restored after frame cancellation', async () => {
+  const f = fixture(); add(f, [8, 0, 0]); f.bridge.beginFrame(); f.bridge.encodeTransformUpdates(f.encoder());
+  f.bridge.cancelFrame(); f.bridge.beginFrame(); const next = f.encoder(); const table = f.bridge.encodeTransformUpdates(next); next.draw(table);
+  await submit(f, next); assert.equal(next.draws[0][3], 8); assert.equal(table.upload.dirtyCount, 1); f.bridge.dispose();
+});
+
+test('failed staging writes retain the original capture until successful retry', () => {
+  const f = fixture(); const node = add(f, [2, 0, 0]); f.bridge.beginFrame(); f.failNextWrite();
+  assert.throws(() => f.bridge.flushDirtyTransformsToStaging(), /write failed/);
+  assert.equal(f.acknowledgements.length, 0); assert.equal(f.captures.length, 1);
+  f.bridge.setTrs(node, [7, 0, 0], rotation, scale);
+  const old = f.bridge.flushDirtyTransformsToStaging();
+  assert.equal(f.captures.length, 1); assert.equal(new Float32Array(f.writes[0].bytes.buffer)[3], 2);
+  const current = f.bridge.flushDirtyTransformsToStaging();
+  assert.notEqual(old.offset, current.offset); assert.equal(new Float32Array(f.writes[1].bytes.buffer)[3], 7);
+  f.bridge.cancelFrame(); f.bridge.dispose();
+});
+
+test('first persistent encode can retry a failed upload without invalidating its pending Rust capture', async () => {
+  const f = fixture(); add(f, [12, 0, 0]); f.bridge.beginFrame(); const encoder = f.encoder(); f.failNextWrite();
+  assert.throws(() => f.bridge.encodeTransformUpdates(encoder), /write failed/);
+  const table = f.bridge.encodeTransformUpdates(encoder); encoder.draw(table);
+  assert.equal(f.captures.length, 1); await submit(f, encoder); assert.equal(encoder.draws[0][3], 12); f.bridge.dispose();
+});
+
+test('returned staging metadata cannot mutate the later persistent copy plan', () => {
+  const f = fixture(); add(f, [3, 0, 0]); f.bridge.beginFrame(); const capture = f.bridge.flushDirtyTransformsToStaging();
+  assert.throws(() => { capture.offset = 512; }, TypeError);
+  assert.throws(() => { capture.dirtySlots[0] = 9; }, TypeError); f.bridge.cancelFrame(); f.bridge.dispose();
+});
+
+test('uniforms preserve u64 versions, copy typed-array subviews and reject lossy inputs', () => {
+  const f = fixture(); f.bridge.beginFrame(); const values = new Float32Array([99, 1, 2, 3, 4, 99]);
+  const slice = f.bridge.stageUniformBytes(values.subarray(1, 5), 0x100000001n);
+  assert.equal(slice.offset % 256, 0); assert.deepEqual([...new Float32Array(f.writes[0].bytes.buffer)], [1, 2, 3, 4]);
+  assert.deepEqual(f.versions, [0x100000001n]);
+  for (const bad of [-1, 1.5, Number.MAX_SAFE_INTEGER + 1, 1n << 64n])
+    assert.throws(() => f.bridge.stageUniformBytes(values, bad), /RUST_CORE_VALUE/);
+  const partial = f.bridge.stageUniformBytes(Uint8Array.of(7, 8, 9));
+  assert.equal(partial.byteLength, 3); assert.equal(partial.alignedLength, 4);
+  assert.deepEqual([...f.writes.at(-1).bytes], [7, 8, 9, 0]);
+  assert.throws(() => f.bridge.beginFrame(), /RUST_CORE_ACTIVE_FRAME/);
+  assert.throws(() => f.bridge.setTrs(0x100000000, [0, 0, 0], rotation, scale), /RUST_CORE_VALUE/);
+  f.bridge.cancelFrame(); f.bridge.dispose();
+});
+
+test('partial construction failure releases both GPU buffers and the Wasm owner', () => {
+  const f = fixture({defer: true, failAllocation: 2}); assert.throws(f.create, /allocation failed/);
+  assert.equal(f.buffers[0].destroyed, 1); assert.equal(f.core.freed, 1);
+});
+
+test('device loss stops use and late completion never enters a freed Wasm owner', async () => {
+  const f = fixture(); add(f, [1, 0, 0]); f.bridge.beginFrame(); const encoder = f.encoder(); f.bridge.encodeTransformUpdates(encoder);
+  f.device.queue.submit([encoder.finish()]); const frame = f.bridge.finishFrame(); const calls = f.core.calls;
+  f.loseDevice({message: 'test loss'}); await Promise.resolve();
+  assert.throws(() => f.bridge.beginFrame(), /RUST_CORE_DEVICE_LOST/); assert.equal(f.core.freed, 1);
+  f.completions[0].resolve(); await frame.completionPromise; assert.equal(f.core.calls, calls);
+  assert.ok(f.buffers.every(buffer => buffer.destroyed === 1)); f.bridge.dispose(); assert.equal(f.core.freed, 1);
+});
+
+test('completion failure terminalizes the bridge without recycling in-flight storage', async () => {
+  const f = fixture(); f.bridge.beginFrame(); const frame = f.bridge.finishFrame(); f.completions[0].reject(new Error('queue failed'));
+  await assert.rejects(frame.completionPromise, /queue failed/); assert.throws(() => f.bridge.beginFrame(), /queue failed/);
+  assert.equal(f.core.freed, 1); assert.ok(f.buffers.every(buffer => buffer.destroyed === 1));
+});

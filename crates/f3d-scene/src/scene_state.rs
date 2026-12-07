@@ -565,6 +565,17 @@ impl SceneState {
         }
     }
 
+    /// Requests fresh uploads of every live transform after an acknowledged
+    /// staging batch is abandoned before its copies are submitted. CPU transform
+    /// values and versions remain authoritative and are not recomputed here.
+    pub fn invalidate_gpu_uploads(&mut self) {
+        for slot in 0..self.alive.len() {
+            if self.alive[slot] {
+                set_bit(&mut self.gpu_dirty, slot);
+            }
+        }
+    }
+
     /// Performs conservative frustum culling over all live, visible nodes using
     /// their refitted world bounding spheres.
     #[must_use]
