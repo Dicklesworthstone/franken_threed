@@ -211,6 +211,27 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
   for (const [name, value] of Object.entries({maxPrograms, maxNodes, maxShaderBytes, maxUniformBytes, maxAttributeBytes, maxBindGroups}))
     if (!Number.isSafeInteger(value) || value < 1) fail('LIMIT', `Invalid ${name}`);
   const frame = renderer._nodes.nodeFrame, cache = new WeakMap(), entries = new Set();
+  // The pinned NodeFrame.updateNode runs no update for a RENDER or FRAME node
+  // already stamped with the current renderId or frameId. Only Node's own
+  // accessors qualify, so deciding this runs no application code.
+  const nodeFrameUpdate = three.NodeFrame?.prototype.updateNode, nodeFrameMaps = three.NodeFrame?.prototype._getMaps;
+  const settledUpdate = node => {
+    if (nodeFrameUpdate === undefined || frame.updateNode !== nodeFrameUpdate || frame._getMaps !== nodeFrameMaps ||
+        node.getUpdateType !== three.Node.prototype.getUpdateType || node.updateReference !== three.Node.prototype.updateReference) return false;
+    const type = node.updateType, maps = type === 'render' || type === 'frame' ? frame.updateMap.get(node) : undefined;
+    return maps !== undefined && (type === 'render' ? maps.renderId === frame.renderId : maps.frameId === frame.frameId);
+  };
+  // Run the draw's update nodes, checking PMREM inputs after each one that can
+  // run code. A settled node changes nothing, so the previous check still holds.
+  const updateNodes = state => {
+    let checked = false;
+    for (const node of state.builder.updateNodes) {
+      const settled = checked && settledUpdate(node);
+      frame.updateNode(node);
+      if (!settled) checkPMREM(state);
+      checked = true;
+    }
+  };
   const effects = createThreeNodeEffects(three, renderer, {fail});
   const inspectRendererContext = (code = 'GRAPH', matrixValues = true) =>
     inspectThreeLightingContext(three, renderer.contextNode, code, matrixValues, renderer, effects.inspectPipelineState);
@@ -2904,7 +2925,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       // render object already refreshed without evaluating nodes or bindings.
       if (kind === three.RenderObjectRefreshType.SHARED) {
         if (!context.beforeDone) runBefore(state);
-        for (const node of state.builder.updateNodes) { frame.updateNode(node); checkPMREM(state); }
+        updateNodes(state);
         acceptRendererContext(state);
       }
       const previous = record.packet;
@@ -2958,10 +2979,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       bundleGeometry = context.captureGeometry?.(attributes?.geometry ??
         (state.generated ? generatedAttributes.geometry(state.attributeOwner) : state.geometry), attributes, descriptor.attributes);
       const indirect = context.captureIndirect?.() ?? null;
-      for (const node of state.builder.updateNodes) {
-        frame.updateNode(node);
-        checkPMREM(state);
-      }
+      updateNodes(state);
       acceptRendererContext(state);
       assertInstances(object, state.instanceSignature);
       assertBatch(object, state.batchSignature);
