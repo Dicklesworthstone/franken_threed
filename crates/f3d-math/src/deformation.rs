@@ -13,13 +13,35 @@ use crate::Matrix4;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DeformationError {
     /// A parallel attribute or output has the wrong number of components.
-    Length { field: &'static str, expected: usize, actual: usize },
+    Length {
+        /// Attribute or buffer field name.
+        field: &'static str,
+        /// Expected component count.
+        expected: usize,
+        /// Observed component count.
+        actual: usize,
+    },
     /// A position/direction attribute does not contain complete xyz triples.
-    IncompleteVertex { components: usize },
+    IncompleteVertex {
+        /// Observed component count not divisible by 3.
+        components: usize,
+    },
     /// An input or computed output contains a non-finite component.
-    NonFinite { field: &'static str, index: usize },
+    NonFinite {
+        /// Attribute or buffer field name.
+        field: &'static str,
+        /// Component index of the non-finite value.
+        index: usize,
+    },
     /// An active skin influence refers outside the supplied joint palette.
-    JointOutOfBounds { influence: usize, joint: u32, joint_count: usize },
+    JointOutOfBounds {
+        /// Influence slot index (`0..4`).
+        influence: usize,
+        /// Out-of-bounds joint palette index.
+        joint: u32,
+        /// Total available joints in the palette.
+        joint_count: usize,
+    },
     /// Four influences per vertex cannot be represented by this platform.
     SizeOverflow,
 }
