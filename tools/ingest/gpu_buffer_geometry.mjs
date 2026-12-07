@@ -54,6 +54,27 @@ export class BufferGeometryGpuError extends Error {
 }
 const fail = (code, message) => { throw new BufferGeometryGpuError('GEOMETRY_GPU_' + code, message); };
 const states = new WeakMap(), instanceStates = new WeakMap();
+const accounts = new WeakMap();
+/** A ledger an owner (a source scene) shares with the residencies it creates.
+ * Each residency charges every change of its bufferBytes and raises failed
+ * once when it stops, so the owner can read the sum of its residencies' bytes
+ * and learn that one failed without visiting them. holds() tells the owner
+ * whether a handle reports here. */
+export function createGpuResidencyAccount() {
+  const handles = new WeakSet();
+  let bytes = 0, failed = false;
+  const account = Object.freeze({
+    get bytes() { return bytes; },
+    get failed() { return failed; },
+    holds: handle => handles.has(handle),
+  });
+  accounts.set(account, {
+    adopt(handle) { handles.add(handle); },
+    charge(delta) { bytes += delta; },
+    fail() { failed = true; },
+  });
+  return account;
+}
 // Separate WebGL scene bridges cannot reconstruct one another's uploaded
 // bytes. PMREM's detached scene capture claims original attributes, while its
 // private copies use the existing GPU owner normally.
@@ -267,9 +288,11 @@ export function bufferGeometrySnapshot(handle, device) {
 
 function createResidency(device, geometry, {
   maxBytes = 64 * 1024 * 1024, maxInitialBytes = maxBytes, maxAttributes = 128, label = 'f3d-buffer-geometry',
-  sourceAttributeCallbacks = true, instanceHistory = null, sceneOwnedBuffers = false,
+  sourceAttributeCallbacks = true, instanceHistory = null, sceneOwnedBuffers = false, account = null,
 } = {}, describeSource = describe, sourceRange = range, registry = states) {
   integer(maxBytes, 1, Number.MAX_SAFE_INTEGER, 'byte budget');
+  const ledger = account === null ? null : accounts.get(account);
+  if (ledger === undefined) fail('OPTIONS', 'Expected a residency account from createGpuResidencyAccount');
   integer(maxInitialBytes, 0, maxBytes, 'initial allocation budget');
   integer(maxAttributes, 1, 65536, 'attribute budget');
   if (typeof sourceAttributeCallbacks !== 'boolean') fail('OPTIONS', 'Expected a boolean source attribute callback profile');
@@ -284,18 +307,20 @@ function createResidency(device, geometry, {
   const stopped = new Promise((_, reject) => { rejectStopped = reject; }); stopped.catch(() => {});
   const stats = {allocations: 0, uploads: 0, uploadedBytes: 0, updates: 0};
   const worldMatrix = new Float64Array([1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]);
+  // Every bufferBytes change goes through here so an account sees each delta.
+  function setAllocatedBytes(bytes) { ledger?.charge(bytes - allocatedBytes); allocatedBytes = bytes; }
   function destroyRecord(owner, record) {
     if (record.closed) return;
     record.closed = true; record.releasePrivate?.(); retiredRecords.delete(owner);
     if (!record.borrowed) {
-      record.buffer.destroy(); allocatedBytes -= record.shadow.byteLength;
+      record.buffer.destroy(); setAllocatedBytes(allocatedBytes - record.shadow.byteLength);
       if (sourceAttributeCallbacks) webglHistory(device, owner).residents--;
     }
   }
   function release() {
     for (const [owner, record] of records) destroyRecord(owner, record);
     for (const [owner, record] of retiredRecords) destroyRecord(owner, record);
-    records = new Map(); allocatedBytes = 0; current = null; generation++;
+    records = new Map(); setAllocatedBytes(0); current = null; generation++;
   }
   function retirePrivate(owner, record) {
     if (busy) fail('REENTRANT', 'Cannot retire private geometry during an upload');
@@ -309,7 +334,7 @@ function createResidency(device, geometry, {
   }
   function stop(error) {
     if (!terminal) {
-      terminal = error; releaseDeviceLoss?.(); releaseDeviceLoss = null;
+      terminal = error; ledger?.fail(); releaseDeviceLoss?.(); releaseDeviceLoss = null;
       release(); rejectStopped(terminal);
     }
     return terminal;
@@ -480,7 +505,7 @@ function createResidency(device, geometry, {
             conversion: entry.conversion, divisor, stride: entry.stride, version: -1, revision: 0};
           // Own the allocation even when an upload callback throws; retry the
           // initial upload without retaining an orphan native buffer.
-          records.set(owner, record); allocatedBytes += size; stats.allocations++;
+          records.set(owner, record); setAllocatedBytes(allocatedBytes + size); stats.allocations++;
           if (sourceAttributeCallbacks) webglHistory(device, owner).residents++;
           record.releasePrivate = instanceHistory?.onPrivateRetire?.(owner, () => retirePrivate(owner, record));
         }
@@ -588,6 +613,7 @@ function createResidency(device, geometry, {
     },
   });
   registry.set(handle, {device, geometry, live, current: () => current});
+  ledger?.adopt(handle);
   releaseDeviceLoss = subscribeGpuDeviceLoss(device.lost,
     info => { if (!disposed) stop(new BufferGeometryGpuError('GEOMETRY_GPU_LOST', info?.message || 'Device lost')); },
     error => { if (!disposed) stop(error); });

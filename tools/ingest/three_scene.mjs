@@ -27,7 +27,8 @@
  */
 import {createGpuAnimationRenderer} from './animation_render.mjs';
 import {createGpuBufferGeometry, bufferGeometrySnapshot, createGpuInstanceAttributes,
-  instanceAttributesSnapshot, inspectInstanceAttributes,createGpuProgramGeometry,programGeometrySnapshot} from './gpu_buffer_geometry.mjs';
+  instanceAttributesSnapshot, inspectInstanceAttributes,createGpuProgramGeometry,programGeometrySnapshot,
+  createGpuResidencyAccount} from './gpu_buffer_geometry.mjs';
 import {createGpuThreeTextures,createThreeTextureBindings} from './three_textures.mjs';
 import {hasThreeDeformation, inspectThreeDeformation, createGpuThreeDeformation,
   updateGpuThreeDeformations} from './three_deformation.mjs';
@@ -240,12 +241,20 @@ export async function createGpuThreeScene(device,scene,{
     get frameTextures(){return frameTextures;},
     get pendingTextures(){return pendingTextures;},
   });
-  // live() runs once per prepared draw. Scan the residency collections in
-  // place: copying every collection into one array made each frame quadratic.
+  // live() and the byte budgets run once per prepared draw. Geometry, program
+  // and instance residencies this scene creates report their byte changes and
+  // failure to these accounts; every removal from those collections disposes
+  // the residency (zero bytes), so an account equals a scan of its collections.
+  // A residency without this scene's account, or any failure, uses the scan.
+  const geometryAccount=createGpuResidencyAccount(),instanceAccount=createGpuResidencyAccount();
+  let scanResidency=false;
+  const held=(account,gpu)=>{if(!account.holds(gpu))scanResidency=true;return gpu;};
   const anyFailed=collection=>{for(const g of collection)if(g.failed)return true;return false;};
   const anyProgramFailed=()=>{for(const m of programGeometries.values())if(anyFailed(m.values()))return true;return false;};
+  const residencyFailed=()=>(scanResidency||geometryAccount.failed||instanceAccount.failed)&&
+    (anyFailed(geometries.values())||anyProgramFailed()||anyFailed(instances.values()));
   const resourceFailed=()=>!!renderer?.failed||!!textureOwner?.failed||!!shadowOwner?.failed||!!pendingShadow?.failed||!!environmentOwner?.failed||!!pendingEnvironment?.failed||!!backgroundOwner?.failed||!!pendingBackground?.failed||
-    anyFailed(geometries.values())||anyProgramFailed()||anyFailed(instances.values())||anyFailed(deformations.values())||anyFailed(pendingDeformations);
+    residencyFailed()||anyFailed(deformations.values())||anyFailed(pendingDeformations);
   let programTargetSize=null;
   let entries=[],lookup=new Map(),renderer,disposed=false,terminal=null,busy=false,preparing=false,prepareVersion=0,sourceDraws=0,logicalDraws=0,drawCalls=0;
   // End the owner's wait without claiming to cancel already-issued GPU work.
@@ -256,10 +265,12 @@ export async function createGpuThreeScene(device,scene,{
   // Program geometries: source -> attribute-layout key -> residency.
   const programGeometries=new Map();
   const programGpus=()=>[...programGeometries.values()].flatMap(m=>[...m.values()]);
-  // Budgets are read once per prepared draw; sum in place, in the same order.
   const sumBytes=(n,collection)=>{for(const g of collection)n+=g.bufferBytes;return n;};
-  const geometryBytes=()=>{let n=sumBytes(0,geometries.values());for(const m of programGeometries.values())n=sumBytes(n,m.values());return n;};
-  const instanceBytes=()=>sumBytes(0,instances.values());
+  const geometryBytes=()=>{
+    if(!scanResidency)return geometryAccount.bytes;
+    let n=sumBytes(0,geometries.values());for(const m of programGeometries.values())n=sumBytes(n,m.values());return n;
+  };
+  const instanceBytes=()=>scanResidency?sumBytes(0,instances.values()):instanceAccount.bytes;
   // Meshes sharing source geometry share immutable deformer inputs; count those once.
   // Meshes sharing source geometry share immutable deformer inputs through this
   // token (see createGpuThreeDeformation's cache option); count those bytes once.
@@ -1336,10 +1347,10 @@ export async function createGpuThreeScene(device,scene,{
           gpu=byKey.get(compiled.attributesKey);
           if(!gpu){
             gpu=(native?createGpuProgramGeometry:programSupport.createGeometry)(device,item.programSource,native?compiled.attributes:compiled.program.reflection.attributes,{...geometryOptions,maxBytes:maxGeometryBytes,
-              instanceHistory,sceneOwnedBuffers:true,
+              instanceHistory,sceneOwnedBuffers:true,account:geometryAccount,
               ...(native?{attributeTypes:'webgpu'}:{}),
               maxInitialBytes:Math.max(0,maxGeometryBytes-geometryBytes())});
-            byKey.set(compiled.attributesKey,gpu);
+            byKey.set(compiled.attributesKey,held(geometryAccount,gpu));
           }else gpu.update({maxAdditionalBytes:Math.max(0,maxGeometryBytes-geometryBytes())});
           signature=programSignature((native?programGeometrySnapshot:programSupport.geometrySnapshot)(gpu,device),native,item.desc.options.topology);
           let entry=lookup.get(item.key)?.get(item.material)?.find(e=>!e.mesh.disposed&&e.programGeometry===gpu&&e.signature===signature&&same(e.structural,item.desc.structural));
@@ -1378,7 +1389,7 @@ export async function createGpuThreeScene(device,scene,{
           gpu=geometries.get(item.geometry);
           if(!gpu){
             try{gpu=createGpuBufferGeometry(device,item.geometry,{...geometryOptions,maxBytes:maxGeometryBytes,sourceAttributeCallbacks,instanceHistory,sceneOwnedBuffers:true,
-              maxInitialBytes:Math.max(0,maxGeometryBytes-geometryBytes())});}
+              account:geometryAccount,maxInitialBytes:Math.max(0,maxGeometryBytes-geometryBytes())});}
             catch(error){
               // WebGL surface: a geometry layout the core cannot stream (e.g. an
               // extra lineDistance attribute) is drawn by its programs, which
@@ -1387,7 +1398,7 @@ export async function createGpuThreeScene(device,scene,{
               programGeometries_.add(item.geometry);
               fail('DEFORMATION_ROUTE','A geometry moved to its ShaderLib programs');
             }
-            geometries.set(item.geometry,gpu);added.push(item.geometry);
+            geometries.set(item.geometry,held(geometryAccount,gpu));added.push(item.geometry);
           }else gpu.update({maxAdditionalBytes:Math.max(0,maxGeometryBytes-geometryBytes())});
           signature=stripSignature(bufferGeometrySnapshot(gpu,device),item.desc.options.topology);
         }
@@ -1396,8 +1407,8 @@ export async function createGpuThreeScene(device,scene,{
           instanceGpu=instances.get(item.instanceSource);
           if(!instanceGpu){
             instanceGpu=createGpuInstanceAttributes(device,item.instanceSource,{maxBytes:maxInstanceBytes,sourceAttributeCallbacks,instanceHistory,
-              maxInitialBytes:Math.max(0,maxInstanceBytes-instanceBytes()),label:'f3d-source-instances'});
-            instances.set(item.instanceSource,instanceGpu);addedInstances.push(item.instanceSource);
+              account:instanceAccount,maxInitialBytes:Math.max(0,maxInstanceBytes-instanceBytes()),label:'f3d-source-instances'});
+            instances.set(item.instanceSource,held(instanceAccount,instanceGpu));addedInstances.push(item.instanceSource);
           }else instanceGpu.update({maxAdditionalBytes:Math.max(0,maxInstanceBytes-instanceBytes())});
         }
         let entry=lookup.get(item.key)?.get(item.material)?.find(e=>!e.mesh.disposed&&e.geometry===item.geometry&&
@@ -2101,8 +2112,8 @@ export async function createGpuThreeScene(device,scene,{
           let gpu=byKey.get(desc.program.attributesKey);
           if(!gpu){
             gpu=programSupport.createGeometry(device,source,reflection.attributes,{...geometryOptions,maxBytes:maxGeometryBytes,sceneOwnedBuffers:true,
-              maxInitialBytes:Math.max(0,maxGeometryBytes-geometryBytes())});
-            byKey.set(desc.program.attributesKey,gpu);
+              account:geometryAccount,maxInitialBytes:Math.max(0,maxGeometryBytes-geometryBytes())});
+            byKey.set(desc.program.attributesKey,held(geometryAccount,gpu));
           }else gpu.update({maxAdditionalBytes:Math.max(0,maxGeometryBytes-geometryBytes())});
           const signature=programSignature(programSupport.geometrySnapshot(gpu,device),false,topology);
           let entry=entries.find(record=>record.direct&&!record.mesh.disposed&&record.material===material&&record.programGeometry===gpu&&
