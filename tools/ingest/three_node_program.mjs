@@ -239,6 +239,17 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
   const families = nodeMaterialFamilies(three);
   const sourceMaterialPrototypes = new Set([three.Material.prototype, ...families.keys(),
     ...[...MATERIAL_CONVERSIONS.keys()].map(name => three[name]?.prototype).filter(Boolean)]);
+  // r186 NodeMaterial declares `set type(_value) { /* */ }`: copying a source
+  // material's type into a view calls it without any effect.
+  const typeSetter = Object.getOwnPropertyDescriptor(three.NodeMaterial.prototype, 'type')?.set;
+  const inertTypeSetter = typeof typeSetter === 'function' &&
+    /^set type\(\s*_value\s*\)\s*\{\s*(?:\/\*\s*\*\/)?\s*\}$/.test(Function.prototype.toString.call(typeSetter)) ? typeSetter : null;
+  const inertViewType = view => {
+    if (inertTypeSetter === null || Object.hasOwn(view, 'type')) return false;
+    for (let owner = Object.getPrototypeOf(view); owner !== null; owner = Object.getPrototypeOf(owner))
+      if (Object.hasOwn(owner, 'type')) return Object.getOwnPropertyDescriptor(owner, 'type').set === inertTypeSetter;
+    return false;
+  };
   const sourceMaterialAccessors = new Map();
   for (const prototype of sourceMaterialPrototypes)
     for (const [name, descriptor] of Object.entries(Object.getOwnPropertyDescriptors(prototype)))
@@ -332,6 +343,21 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     // Match NodeLibrary.fromMaterial's enumerable-property copy without making
     // a new material on every admission/cache lookup. Reset removed properties
     // to source defaults; otherwise deleting an authored slot would retain it.
+    // When the previous copy left every key as a plain writable own field of
+    // the view (or the inert source type setter), an unchanged key sequence
+    // needs only the stores that differ: storing an identical value into such
+    // a field, or calling that empty setter, is not observable.
+    if (record.plain && (!record.inertType || inertViewType(record.view))) {
+      const {list, view} = record;
+      let index = 0, same = true;
+      for (const key in material) {
+        if (list[index] !== key) { same = false; break; }
+        const value = material[key];
+        if (!(key === 'type' && record.inertType) && !Object.is(view[key], value)) view[key] = value;
+        index++;
+      }
+      if (same && index === list.length) { view.version = material.version; return view; }
+    }
     const keys = new Set();
     for (const key in material) { record.view[key] = material[key]; keys.add(key); }
     for (const key of record.keys) if (!keys.has(key)) {
@@ -342,6 +368,13 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     // this private view while copying. The original material owns invalidation.
     record.view.version = material.version;
     record.keys = keys;
+    record.list = [...keys];
+    record.inertType = keys.has('type') && inertViewType(record.view);
+    record.plain = record.list.every(key => {
+      if (key === 'type' && record.inertType) return true;
+      const descriptor = Object.getOwnPropertyDescriptor(record.view, key);
+      return descriptor !== undefined && Object.hasOwn(descriptor, 'value') && descriptor.writable === true;
+    });
     return record.view;
   }
   const rawUniformBuffer = node => node instanceof three.BufferNode && !node.isStorageBufferNode && !node.isArrayBufferNode;
