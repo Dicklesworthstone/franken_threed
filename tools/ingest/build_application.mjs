@@ -67,6 +67,7 @@ import { resolveClosedRendererGroups } from "./renderer_resource_groups.mjs";
 import { decideRendererRoute } from "../compat/route_decider.mjs";
 import { transformThreeGpuComputation } from "./gpu_computation_contracts.mjs";
 import { normalizeDocumentRoot, resolveDocumentUrl, documentRelativePath, isRootRelativeDocumentUrl } from "./document_urls.mjs";
+import { resolveVisualPreset, visualPresetProvenance } from "./visual_preset.mjs";
 
 /**
  * Recomputes Subresource Integrity (SRI) string for modified or bundled content,
@@ -1518,6 +1519,16 @@ export async function buildApplication(entryPath, outDir, options = {}) {
           webgl: Boolean(options.routeWebGLRenderer),
         }, moduleSources, documentRoot)
       : null;
+  let enabledLibraryKernels = null;
+  const includeAllLibKernels =
+    typeof options.specializeNumeric === "object" &&
+    options.specializeNumeric !== null &&
+    options.specializeNumeric.includeLibraryChunks === true;
+  if (options.specializeNumeric && !includeAllLibKernels) {
+    const graph = await getModuleGraph();
+    enabledLibraryKernels = inferReachableLibraryKernels(graph, resolvedEntryAbs, moduleSources, documentRoot);
+  }
+  const resolvedPreset = resolveVisualPreset(options.visualPreset ?? "parity");
   const bundleResult = await bundleWithRollup(resolvedEntryAbs, {
     target,
     _moduleSources: moduleSources,
@@ -1528,13 +1539,15 @@ export async function buildApplication(entryPath, outDir, options = {}) {
     retainedModuleUrls,
     retainedHtmlModules,
     specializeNumeric: options.specializeNumeric,
+    enabledLibraryKernels,
     _workerNumericUnits: workerNumericUnits,
     prepareStandaloneLoaders: options.prepareStandaloneLoaders,
     prepareStandaloneWorkers: options.prepareStandaloneWorkers,
     networkedImports: options.networkedImports,
     ...(rendererRoute?.routed ? { rendererRoute: { targets: rendererRoute.targets, exactSites: rendererRoute.exactSites,
       postprocessingTransforms: rendererRoute.postprocessingTransforms,
-      gpuComputationTransforms: rendererRoute.gpuComputationTransforms } } : {}),
+      gpuComputationTransforms: rendererRoute.gpuComputationTransforms,
+      visualPreset: resolvedPreset.name } } : {}),
   });
   if (rendererRoute?.routed && bundleResult.routedRendererModules.length === 0) {
     throw new Error("A renderer route was decided but no pinned three build import was substituted");
@@ -1594,6 +1607,46 @@ export async function buildApplication(entryPath, outDir, options = {}) {
     );
   }
 
+  let rustCoreReport = null;
+  if (options.specializeRustCore) {
+    const bridgeSrcPath = path.join(path.dirname(fileURLToPath(import.meta.url)), "rust_core_bridge.mjs");
+    const bridgeCode = fs.readFileSync(bridgeSrcPath, "utf8");
+    targetFiles.set("f3d_rust_core_bridge.mjs", bridgeCode);
+
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+    const pkgDir = path.resolve(options.rustWasmPkgDir ?? path.join(repoRoot, "out", "browser-probe"));
+    const wasmJsPath = path.join(pkgDir, "f3d_runtime.js");
+    const wasmBinPath = path.join(pkgDir, "f3d_runtime_bg.wasm");
+    const hasWasmPkg = fs.existsSync(wasmJsPath) && fs.existsSync(wasmBinPath);
+    if (!hasWasmPkg && options.requireRustWasm) {
+      throw new Error(
+        `RUST_CORE_WASM_MISSING: --specialize-rust-core requires built f3d_runtime.js and f3d_runtime_bg.wasm in ${pkgDir}`,
+      );
+    }
+    let wasmBytes = 0;
+    if (hasWasmPkg) {
+      const jsBuf = fs.readFileSync(wasmJsPath);
+      const binBuf = fs.readFileSync(wasmBinPath);
+      wasmBytes = binBuf.byteLength;
+      targetFiles.set("f3d_wasm/f3d_runtime.js", jsBuf);
+      targetFiles.set("f3d_wasm/f3d_runtime_bg.wasm", binBuf);
+    }
+    rustCoreReport = {
+      enabled: true,
+      wasmBundled: hasWasmPkg,
+      singleWasmInstance: true,
+      implementationOwner: hasWasmPkg ? "rust-wasm-f3d-runtime" : "host-bridge-awaiting-wasm",
+      bridgeEntry: "f3d_rust_core_bridge.mjs",
+      ...(hasWasmPkg
+        ? {
+            wasmEntry: "f3d_wasm/f3d_runtime.js",
+            wasmBinary: "f3d_wasm/f3d_runtime_bg.wasm",
+            wasmBytes,
+          }
+        : {}),
+    };
+  }
+
   // Safe collision check: fail safely without deleting or overwriting (including symlinks)
   for (const relPath of targetFiles.keys()) {
     const destPath = path.join(resolvedOutDir, relPath);
@@ -1644,6 +1697,10 @@ export async function buildApplication(entryPath, outDir, options = {}) {
     ...(bundleResult.numericSpecialization
       ? { numericSpecialization: bundleResult.numericSpecialization }
       : {}),
+    ...(options.visualPreset !== undefined
+      ? { visualPreset: visualPresetProvenance(resolvedPreset) }
+      : {}),
+    ...(rustCoreReport ? { rustCore: rustCoreReport } : {}),
     ...(rendererRoute
       ? {
           rendererRoute: {
@@ -1798,4 +1855,55 @@ export function readsGlContextState(graph, entryAbs, packageRootUrl, moduleSourc
     if (found) return true;
   }
   return false;
+}
+
+const MONOLITHIC_THREE_BUILD_RE = /\/(?:upstream\/three\.js|node_modules\/three)\/build\/three\.(?:core|module|webgpu|tsl)(?:\.min)?\.js(?:[?#]|$)/;
+const LIBRARY_KERNEL_TRIGGERS = [
+  ["marchingCubes", /\bMarchingCubes\b/],
+  ["geometryNormals", /\b(?:computeVertexNormals|normalizeNormals)\b/],
+  ["geometryTangents", /\bcomputeTangents\b/],
+  ["geometryBounds", /\b(?:computeBoundingBox|computeBoundingSphere)\b/],
+  ["geometryTransforms", /\b(?:applyMatrix4|applyQuaternion|BufferGeometryUtils|mergeGeometries)\b/],
+  ["instancedMatrixUpdates", /\b(?:InstancedMesh|setMatrixAt|instanceMatrix)\b/],
+  ["skeletonUpdates", /\b(?:Skeleton|SkinnedMesh|Bone|GLTFLoader|FBXLoader|ColladaLoader)\b/],
+  ["skinnedBounds", /\bSkinnedMesh\b/],
+  ["animationInterpolants", /\b(?:AnimationMixer|AnimationClip|KeyframeTrack|Interpolant|GLTFLoader|FBXLoader|USDZLoader)\b/],
+  ["propertyMixers", /\b(?:AnimationMixer|PropertyMixer|KeyframeTrack|GLTFLoader|FBXLoader)\b/],
+];
+
+/**
+ * Infer which pinned Three.js library Wasm kernel families are reachable from
+ * non-monolithic application and addon modules, avoiding compiling multi-megabyte
+ * unused geometry/skinning Wasm variants into small builds. All original JS
+ * methods in Three.js remain intact regardless of whether a Wasm variant is emitted.
+ */
+export function inferReachableLibraryKernels(graph, entryAbs, moduleSources, documentRoot) {
+  const enabled = new Set([
+    "matrixMultiplication",
+    "transformBatches",
+    "eulerUpdates",
+    "quaternionFlat",
+  ]);
+  const inline = new Map();
+  if (/\.html?$/.test(entryAbs)) {
+    const entryUrl = pathToFileURL(entryAbs).href;
+    for (const script of parseHtmlEntries(fs.readFileSync(entryAbs, "utf-8"), entryUrl, { documentRoot }).moduleScripts) {
+      if (script.inlineContent !== null) inline.set(script.id, script.inlineContent);
+    }
+  }
+  for (const id of Object.keys(graph.modules || {})) {
+    if (!id.startsWith("file:") || MONOLITHIC_THREE_BUILD_RE.test(id)) continue;
+    let source = "";
+    try {
+      source = moduleSources.read(id, { source: inline.get(id) }).code;
+    } catch {
+      continue;
+    }
+    for (const [kernelName, pattern] of LIBRARY_KERNEL_TRIGGERS) {
+      if (!enabled.has(kernelName) && pattern.test(source)) {
+        enabled.add(kernelName);
+      }
+    }
+  }
+  return enabled;
 }

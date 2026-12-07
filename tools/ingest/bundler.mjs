@@ -143,6 +143,9 @@ const compilerResourceSnapshots = new WeakSet();
  * @param {string} [options.documentUrl] - HTML document owning relative loader URLs
  * @returns {import('rollup').Plugin}
  */
+const INGEST_RUNTIME_PREFIX = new URL("./", import.meta.url).href;
+const COMPAT_RUNTIME_PREFIX = new URL("../compat/", import.meta.url).href;
+
 export function f3dRollupPlugin(options = {}) {
   const documentRoot = normalizeDocumentRoot(options.documentRoot);
   const moduleSources = moduleSourcesFor(options);
@@ -528,6 +531,21 @@ export function f3dRollupPlugin(options = {}) {
     transform(code, id) {
       if (!code || typeof code !== "string") return null;
 
+      // FrankenThreeD's own injected renderer/runtime modules (never user entries
+      // or test fixtures) do not contain authored document/loader/URL-asset calls
+      // to rewrite; skipping redundant Acorn AST reparsing avoids multi-second
+      // overhead on every routed application build.
+      if (
+        (id.startsWith(INGEST_RUNTIME_PREFIX) || id.startsWith(COMPAT_RUNTIME_PREFIX)) &&
+        !inlineModules.has(id) &&
+        !options.entryUrls?.has(id) &&
+        !id.includes(".test.") &&
+        !id.includes("_test_") &&
+        !resourceSnapshots?.has(id)
+      ) {
+        return null;
+      }
+
       const moduleDir = getModuleDir(id, mapBaseUrl);
       const referrerUrl = inlineModules.has(id) ? mapBaseUrl : id.startsWith("file://")
         ? id
@@ -865,7 +883,7 @@ const RENDERER_FACTORIES = {
  * @param {{ targets: Array<{ url: string, exportName: 'WebGPURenderer' | 'WebGLRenderer' }> }} options
  * @returns {import('rollup').Plugin}
  */
-export function rendererRoutePlugin({ targets, exactSites = [], postprocessingTransforms = [], gpuComputationTransforms = [] }) {
+export function rendererRoutePlugin({ targets, exactSites = [], postprocessingTransforms = [], gpuComputationTransforms = [], visualPreset = "parity" }) {
   const byUrl = new Map(targets.map((t) => [t.url, t.exportName]));
   if (byUrl.size === 0) throw new Error("rendererRoutePlugin requires target modules");
   for (const name of byUrl.values())
@@ -935,11 +953,12 @@ export function rendererRoutePlugin({ targets, exactSites = [], postprocessingTr
       if (!id.startsWith(ROUTED_RENDERER_PREFIX)) return null;
       const url = id.slice(ROUTED_RENDERER_PREFIX.length);
       const upstream = JSON.stringify(url), name = byUrl.get(url), factory = RENDERER_FACTORIES[name];
+      const presetArg = visualPreset && visualPreset !== "parity" ? `, visualPreset: ${JSON.stringify(visualPreset)}` : "";
       return (
         `export * from ${upstream};\n` +
         `import * as F3D_THREE from ${upstream};\n` +
         `import { ${factory}, createPMREMGeneratorClass } from ${JSON.stringify(THREE_RENDERER_URL)};\n` +
-        `export const ${name} = ${factory}(F3D_THREE, { exactBackend: F3D_THREE.${name} });\n` +
+        `export const ${name} = ${factory}(F3D_THREE, { exactBackend: F3D_THREE.${name}${presetArg} });\n` +
         // PMREM needs renderer internals; new-backend renderers get the
         // environment-capture substitute, any other renderer the upstream class.
         `export const PMREMGenerator = createPMREMGeneratorClass(F3D_THREE, { exactBackend: F3D_THREE.PMREMGenerator });\n`
@@ -979,6 +998,7 @@ export async function bundleWithRollup(entryPath, options = {}) {
     ? marchingCubesRollupPlugin({
         maxMemoryPages: specialization === true ? undefined : specialization.maxMemoryPages,
         maxIterations: specialization === true ? undefined : specialization.maxIterations,
+        ...(options.enabledLibraryKernels ? { enabledKernels: options.enabledLibraryKernels } : {}),
       })
     : null;
   const resourceSourceSnapshots = new Map();
@@ -1170,6 +1190,7 @@ export async function bundleWithRollup(entryPath, options = {}) {
         }),
         f3dRollupPlugin({
           target,
+          entryUrls: new Set(orderedEntryIds),
           _moduleSources: moduleSources,
           _resourceSourceSnapshots: resourceSourceSnapshots,
           _loaderDiscovery: options._loaderDiscovery,

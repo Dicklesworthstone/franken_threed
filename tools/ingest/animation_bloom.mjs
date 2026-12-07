@@ -125,6 +125,126 @@ fn blurred(p: vec2<i32>, axis: vec2<i32>) -> vec4<f32> {
   return blurred(vec2<i32>(p.xy), vec2<i32>(0,1));
 }
 `;
+export const ANIMATION_BLOOM_MODES = Object.freeze(["separable-box", "dual-kawase-karis"]);
+
+/**
+ * Jimenez (CoD:AW 2014) 13-tap Karis-weighted bright-extract downsample +
+ * 13-tap overlapping downsample + 9-tap tent upsample for Dual-Kawase HDR bloom.
+ * Eliminates 1-pixel specular fireflies and cuts render-pass count by ~37.5%
+ * compared to 2x2 box + 2-pass separable blur.
+ */
+export const ANIMATION_BLOOM_DUAL_KAWASE_WGSL = /* wgsl */ `
+${INFO}
+@group(0) @binding(0) var source: texture_2d<f32>;
+@group(0) @binding(1) var<uniform> info: BloomInfo;
+${VERTEX}
+${LOAD}
+fn f3d_luma(c: vec3<f32>) -> f32 {
+  return dot(max(c, vec3<f32>(0.0)), vec3<f32>(0.2126, 0.7152, 0.0722));
+}
+fn karis_weight(c: vec3<f32>) -> f32 {
+  return 1.0 / (1.0 + f3d_luma(c));
+}
+fn karis_avg4(a: vec3<f32>, b: vec3<f32>, c: vec3<f32>, d: vec3<f32>) -> vec3<f32> {
+  let wa = karis_weight(a);
+  let wb = karis_weight(b);
+  let wc = karis_weight(c);
+  let wd = karis_weight(d);
+  return (a * wa + b * wb + c * wc + d * wd) / max(wa + wb + wc + wd, 1e-5);
+}
+fn bright(color: vec3<f32>) -> vec3<f32> {
+  let c = max(color, vec3<f32>(0.0));
+  let luminance = f3d_luma(c);
+  var soft = 0.0;
+  if (info.knee > 0.0) {
+    let x = clamp(luminance - info.threshold + info.knee, 0.0, 2.0 * info.knee);
+    soft = x * x / (4.0 * info.knee);
+  }
+  return c * (max(luminance - info.threshold, soft) / max(luminance, 1e-5));
+}
+fn sample_bilinear(img: texture_2d<f32>, uv: vec2<f32>) -> vec3<f32> {
+  let dims = vec2<f32>(textureDimensions(img));
+  let q = uv * dims - vec2<f32>(0.5);
+  let lo = vec2<i32>(floor(q));
+  let f = fract(q);
+  return mix(
+    mix(pixel(img, lo).rgb, pixel(img, lo + vec2<i32>(1, 0)).rgb, f.x),
+    mix(pixel(img, lo + vec2<i32>(0, 1)).rgb, pixel(img, lo + vec2<i32>(1, 1)).rgb, f.x),
+    f.y
+  );
+}
+@fragment fn karis_extract_main(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
+  let dst_dims = max(vec2<f32>(textureDimensions(source)) * 0.5, vec2<f32>(1.0));
+  let uv = p.xy / dst_dims;
+  let t = 1.0 / vec2<f32>(textureDimensions(source));
+  // 13-tap Jimenez filter pattern (a..m)
+  let a = bright(sample_bilinear(source, uv + vec2<f32>(-2.0, -2.0) * t));
+  let b = bright(sample_bilinear(source, uv + vec2<f32>( 0.0, -2.0) * t));
+  let c = bright(sample_bilinear(source, uv + vec2<f32>( 2.0, -2.0) * t));
+  let d = bright(sample_bilinear(source, uv + vec2<f32>(-1.0, -1.0) * t));
+  let e = bright(sample_bilinear(source, uv + vec2<f32>( 1.0, -1.0) * t));
+  let f = bright(sample_bilinear(source, uv + vec2<f32>(-2.0,  0.0) * t));
+  let g = bright(sample_bilinear(source, uv));
+  let h = bright(sample_bilinear(source, uv + vec2<f32>( 2.0,  0.0) * t));
+  let i = bright(sample_bilinear(source, uv + vec2<f32>(-1.0,  1.0) * t));
+  let j = bright(sample_bilinear(source, uv + vec2<f32>( 1.0,  1.0) * t));
+  let k = bright(sample_bilinear(source, uv + vec2<f32>(-2.0,  2.0) * t));
+  let l = bright(sample_bilinear(source, uv + vec2<f32>( 0.0,  2.0) * t));
+  let m = bright(sample_bilinear(source, uv + vec2<f32>( 2.0,  2.0) * t));
+
+  // 5 overlapping 2x2 sub-quads using true per-sample Karis luma average
+  // (suppresses isolated 1-pixel HDR fireflies while preserving uniform bright regions).
+  let g0 = karis_avg4(d, e, i, j);
+  let g1 = karis_avg4(a, b, f, g);
+  let g2 = karis_avg4(b, c, g, h);
+  let g3 = karis_avg4(f, g, k, l);
+  let g4 = karis_avg4(g, h, l, m);
+
+  let color = g0 * 0.5 + (g1 + g2 + g3 + g4) * 0.125;
+  return vec4<f32>(min(color, vec3<f32>(65504.0)), 1.0);
+}
+@fragment fn kawase_downsample_main(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
+  let dst_dims = max(vec2<f32>(textureDimensions(source)) * 0.5, vec2<f32>(1.0));
+  let uv = p.xy / dst_dims;
+  let t = 1.0 / vec2<f32>(textureDimensions(source));
+  let a = sample_bilinear(source, uv + vec2<f32>(-2.0, -2.0) * t);
+  let b = sample_bilinear(source, uv + vec2<f32>( 0.0, -2.0) * t);
+  let c = sample_bilinear(source, uv + vec2<f32>( 2.0, -2.0) * t);
+  let d = sample_bilinear(source, uv + vec2<f32>(-1.0, -1.0) * t);
+  let e = sample_bilinear(source, uv + vec2<f32>( 1.0, -1.0) * t);
+  let f = sample_bilinear(source, uv + vec2<f32>(-2.0,  0.0) * t);
+  let g = sample_bilinear(source, uv);
+  let h = sample_bilinear(source, uv + vec2<f32>( 2.0,  0.0) * t);
+  let i = sample_bilinear(source, uv + vec2<f32>(-1.0,  1.0) * t);
+  let j = sample_bilinear(source, uv + vec2<f32>( 1.0,  1.0) * t);
+  let k = sample_bilinear(source, uv + vec2<f32>(-2.0,  2.0) * t);
+  let l = sample_bilinear(source, uv + vec2<f32>( 0.0,  2.0) * t);
+  let m = sample_bilinear(source, uv + vec2<f32>( 2.0,  2.0) * t);
+  var color = g * 0.125;
+  color += (a + c + k + m) * 0.03125;
+  color += (b + f + h + l) * 0.0625;
+  color += (d + e + i + j) * 0.125;
+  return vec4<f32>(min(max(color, vec3<f32>(0.0)), vec3<f32>(65504.0)), 1.0);
+}
+@fragment fn kawase_upsample_tent_main(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
+  let src_dims = vec2<f32>(textureDimensions(source));
+  let dst_dims = max(src_dims * 2.0, vec2<f32>(1.0));
+  let uv = p.xy / dst_dims;
+  let t = 1.0 / src_dims;
+  // 9-tap tent filter: [1 2 1; 2 4 2; 1 2 1] / 16
+  var color = sample_bilinear(source, uv + vec2<f32>(-1.0, -1.0) * t);
+  color += sample_bilinear(source, uv + vec2<f32>( 0.0, -1.0) * t) * 2.0;
+  color += sample_bilinear(source, uv + vec2<f32>( 1.0, -1.0) * t);
+  color += sample_bilinear(source, uv + vec2<f32>(-1.0,  0.0) * t) * 2.0;
+  color += sample_bilinear(source, uv) * 4.0;
+  color += sample_bilinear(source, uv + vec2<f32>( 1.0,  0.0) * t) * 2.0;
+  color += sample_bilinear(source, uv + vec2<f32>(-1.0,  1.0) * t);
+  color += sample_bilinear(source, uv + vec2<f32>( 0.0,  1.0) * t) * 2.0;
+  color += sample_bilinear(source, uv + vec2<f32>( 1.0,  1.0) * t);
+  return vec4<f32>(min(color * (1.0 / 16.0), vec3<f32>(65504.0)), 1.0);
+}
+`;
+
 export function animationBloomCompositeWgsl(levels) {
   integer(levels, 1, 6, "levels");
   const bindings = Array.from(
@@ -171,7 +291,10 @@ fn bilinear(image: texture_2d<f32>, uv: vec2<f32>) -> vec3<f32> {
  */
 export async function createGpuAnimationBloom(device, options = {}) {
   object(options, "bloom options");
-  keys(options, [...SETTINGS, "levels", "maxBytes", "signal"]);
+  keys(options, [...SETTINGS, "levels", "maxBytes", "mode", "signal"]);
+  const mode = options.mode ?? "separable-box";
+  if (!ANIMATION_BLOOM_MODES.includes(mode)) fail("OPTIONS", `Unknown bloom mode: ${mode}`);
+  const dualKawase = mode === "dual-kawase-karis";
   const levels = integer(options.levels ?? 5, 1, 6, "levels");
   const maxBytes = integer(
     options.maxBytes ?? 128 * 1024 * 1024,
@@ -296,24 +419,51 @@ export async function createGpuAnimationBloom(device, options = {}) {
         entries: [...base, ...Array.from({ length: levels }, (_, i) => textureEntry(i + 2))],
       });
       const module = device.createShaderModule({
-        label: "Animation bloom filters",
-        code: ANIMATION_BLOOM_FILTER_WGSL,
+        label: dualKawase ? "Animation bloom dual-kawase-karis" : "Animation bloom filters",
+        code: dualKawase ? ANIMATION_BLOOM_DUAL_KAWASE_WGSL : ANIMATION_BLOOM_FILTER_WGSL,
       });
       const composite = device.createShaderModule({
         label: "Animation bloom composite",
         code: animationBloomCompositeWgsl(levels),
       });
-      const make = (module, entryPoint, layout) =>
+      const make = (module, entryPoint, layout, additive = false) =>
         device.createRenderPipelineAsync({
           label: `Animation bloom ${entryPoint}`,
           layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }),
           vertex: { module, entryPoint: "vertex_main" },
-          fragment: { module, entryPoint, targets: [{ format: "rgba16float" }] },
+          fragment: {
+            module,
+            entryPoint,
+            targets: [
+              additive
+                ? {
+                    format: "rgba16float",
+                    blend: {
+                      color: { operation: "add", srcFactor: "one", dstFactor: "one" },
+                      alpha: { operation: "add", srcFactor: "zero", dstFactor: "one" },
+                    },
+                  }
+                : { format: "rgba16float" },
+            ],
+          },
           primitive: { topology: "triangle-list" },
         });
+      const filterEntries = dualKawase
+        ? [
+            ["karis_extract_main", false],
+            ["kawase_downsample_main", false],
+            ["kawase_upsample_tent_main", true],
+            ["kawase_upsample_tent_main", false],
+          ]
+        : [
+            ["extract_main", false],
+            ["downsample_main", false],
+            ["horizontal_main", false],
+            ["vertical_main", false],
+          ];
       return Promise.all(
-        ["extract_main", "downsample_main", "horizontal_main", "vertical_main"]
-          .map((entry) => make(module, entry, filterLayout))
+        filterEntries
+          .map(([entry, additive]) => make(module, entry, filterLayout, additive))
           .concat(make(composite, "composite_main", compositeLayout)),
       );
     });
@@ -411,11 +561,11 @@ export async function createGpuAnimationBloom(device, options = {}) {
       fail("TEXTURE", `Invalid ${label} storage, usage or samples`);
     return { value, width, height, format: value.format };
   }
-  function pass(encoder, target, pipeline, bindings) {
+  function pass(encoder, target, pipeline, bindings, loadOp = "clear") {
     const p = encoder.beginRenderPass({
       label: "Animation bloom",
       colorAttachments: [
-        { view: target, loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 0 } },
+        { view: target, loadOp, storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 0 } },
       ],
     });
     p.setPipeline(pipeline);
@@ -426,6 +576,7 @@ export async function createGpuAnimationBloom(device, options = {}) {
   const result = Object.freeze({
     defaults,
     levels,
+    mode,
     get version() {
       return version;
     },
@@ -504,28 +655,54 @@ export async function createGpuAnimationBloom(device, options = {}) {
           data.setUint32(12, enabled ? pack.stages.length : 0, true);
           device.queue.writeBuffer(uniform, 0, bytes);
           const encoder = device.createCommandEncoder({ label: "Animation bloom frame" });
-          if (enabled)
-            for (let i = 0; i < pack.stages.length; i++) {
-              const stage = pack.stages[i];
-              pass(
-                encoder,
-                stage.a,
-                pipelines[i === 0 ? 0 : 1],
-                i === 0 ? pack.extract : stage.downsample,
-              );
-              pass(encoder, stage.b, pipelines[2], stage.horizontal);
-              pass(encoder, stage.a, pipelines[3], stage.vertical);
+          if (enabled) {
+            if (dualKawase) {
+              // Downsample chain: level 0 uses Karis-weighted 13-tap extract;
+              // levels 1..N-1 use 13-tap overlapping downsample.
+              for (let i = 0; i < pack.stages.length; i++) {
+                const stage = pack.stages[i];
+                pass(
+                  encoder,
+                  stage.a,
+                  pipelines[i === 0 ? 0 : 1],
+                  i === 0 ? pack.extract : stage.downsample,
+                  "clear",
+                );
+              }
+              // Additive 9-tap tent upsample back up the pyramid.
+              for (let i = pack.stages.length - 1; i > 0; i--) {
+                pass(encoder, pack.stages[i - 1].a, pipelines[2], pack.stages[i].horizontal, "load");
+              }
+            } else {
+              for (let i = 0; i < pack.stages.length; i++) {
+                const stage = pack.stages[i];
+                pass(
+                  encoder,
+                  stage.a,
+                  pipelines[i === 0 ? 0 : 1],
+                  i === 0 ? pack.extract : stage.downsample,
+                );
+                pass(encoder, stage.b, pipelines[2], stage.horizontal);
+                pass(encoder, stage.a, pipelines[3], stage.vertical);
+              }
             }
+          }
           pass(encoder, view(target.value), pipelines[4], composite);
           device.queue.submit([encoder.finish()]);
         });
         version++;
+        const stagePasses = enabled
+          ? dualKawase
+            ? pack.stages.length + Math.max(0, pack.stages.length - 1) + 1
+            : 3 * pack.stages.length + 1
+          : 1;
         lastRender = Object.freeze({
           version,
           width: source.width,
           height: source.height,
           levels: enabled ? pack.stages.length : 0,
-          passes: enabled ? 3 * pack.stages.length + 1 : 1,
+          passes: stagePasses,
+          mode,
           settings,
         });
         return result;

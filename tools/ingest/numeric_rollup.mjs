@@ -14,6 +14,17 @@ import * as acorn from "acorn";
 import { numericApplicationSettings, specializeNumericModule } from "./numeric_specialization.mjs";
 
 const REPORT_FILE = "f3d-numeric-specialization.json";
+const INGEST_DIR_URL = new URL("./", import.meta.url).href;
+const COMPAT_DIR_URL = new URL("../compat/", import.meta.url).href;
+const PINNED_THREE_BUILD_RE = /\/(?:upstream\/three\.js|node_modules\/three)\/build\/three\.(?:core|module|webgpu|tsl)(?:\.min)?\.js(?:[?#]|$)/;
+
+function isCompilerOrLibraryModule(id) {
+  if (typeof id !== "string" || !id) return false;
+  if (id.startsWith("\0")) return true;
+  if (id.startsWith(INGEST_DIR_URL) || id.startsWith(COMPAT_DIR_URL)) return true;
+  return PINNED_THREE_BUILD_RE.test(id);
+}
+
 const hash = (source) => crypto.createHash("sha256").update(source).digest("hex");
 const relativeImport = (from, to) => {
   const relative = path.posix.relative(path.posix.dirname(from), to);
@@ -75,6 +86,7 @@ export function numericKernelRollupPlugin(options = {}) {
       finalReport = null;
     },
     renderChunk(code, chunk, output) {
+      const moduleIds = [...(chunk.moduleIds ?? Object.keys(chunk.modules ?? {}))];
       let result;
       if (output.format !== "es") {
         // Preserve the application's requested output contract. This pass does
@@ -94,9 +106,30 @@ export function numericKernelRollupPlugin(options = {}) {
             },
           },
         };
+      } else if (!settings.includeLibraryChunks && moduleIds.length > 0 && moduleIds.every(isCompilerOrLibraryModule)) {
+        // Skip generic speculative AST loop compilation on pure FrankenThreeD
+        // renderer-runtime and pinned monolithic Three.js library chunks.
+        // Proven Three.js library kernels run through marchingCubesRollupPlugin;
+        // opt-in `includeLibraryChunks: true` (--specialize-library-all) re-enables full scan.
+        result = {
+          changed: false,
+          report: {
+            version: 1,
+            sourceName: chunk.name,
+            route: "retained-js",
+            accelerated: false,
+            compiledKernels: 0,
+            rewrittenCalls: 0,
+            candidates: [],
+            refusal: {
+              code: "COMPILER_OR_LIBRARY_CHUNK",
+            },
+          },
+        };
       } else {
+        const { includeLibraryChunks: _ignored, ...moduleSettings } = settings;
         result = specializeNumericModule(code, {
-          ...settings,
+          ...moduleSettings,
           sourceName: chunk.name,
           runtimeModule: () => relativeImport(chunk.fileName, runtime(this)),
           sourcemap: !!output.sourcemap,
@@ -106,7 +139,7 @@ export function numericKernelRollupPlugin(options = {}) {
         ...result.report,
         coordinateSpace: "renderChunk-before-specialization-and-hash-substitution",
         inputSha256: hash(code),
-        moduleIds: [...(chunk.moduleIds ?? Object.keys(chunk.modules))],
+        moduleIds,
       });
       if (!result.changed) return null;
       const dispatchName = runtime(this);

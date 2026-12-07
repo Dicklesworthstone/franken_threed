@@ -398,6 +398,42 @@ function clearcoatNormalCode(derivative) {
     coat_normal = unit_vector(tangent * mapped.x + bitangent * mapped.y + normal * mapped.z);
   }`;
 }
+/**
+ * Kaplanyan & Hill (SIGGRAPH 2016 / Filament) screen-space geometric specular
+ * anti-aliasing: estimates normal curvature variance from screen-space
+ * derivatives and widens microfacet roughness2 conservatively to eliminate
+ * sparkling specular aliasing on glossy micro-geometry.
+ */
+export const KAPLANYAN_HILL_SPECULAR_AA_WGSL = /* wgsl */ `
+fn f3d_kaplanyan_hill_roughness(
+  perceptual_roughness: f32,
+  normal: vec3<f32>,
+  variance_scale: f32,
+  threshold: f32
+) -> f32 {
+  let dndu = dpdx(normal);
+  let dndv = dpdy(normal);
+  let variance = variance_scale * (dot(dndu, dndu) + dot(dndv, dndv));
+  let kernel_roughness2 = min(2.0 * variance, threshold);
+  let alpha = perceptual_roughness * perceptual_roughness;
+  let alpha2 = alpha * alpha;
+  let filtered_alpha2 = clamp(alpha2 + kernel_roughness2, 0.0, 1.0);
+  return sqrt(sqrt(filtered_alpha2));
+}
+`;
+
+/**
+ * Fdez-Agüera (JCGT 2019) multi-scattering GGX energy compensation factor for
+ * direct microfacet specular lobes, preventing energy loss on rough conductors
+ * and dielectrics (`roughness > 0.5`).
+ */
+export const MULTI_SCATTERING_GGX_WGSL = /* wgsl */ `
+fn f3d_multiscatter_ggx_comp(f0: vec3<f32>, dfg_ess: f32) -> vec3<f32> {
+  let ess = max(dfg_ess, 1e-4);
+  return f0 * (1.0 / ess - 1.0) + vec3<f32>(1.0);
+}
+`;
+
 function surfaceShader(
   mapMask,
   lit,
@@ -424,7 +460,12 @@ function surfaceShader(
   srgbOutput = false,
   alphaTextureComponent = "g",
   matcap = false,
+  visualQuality = null,
 ) {
+  const useKaplanyanAA = visualQuality?.specularAA === "kaplanyan-hill" && !phong && !toon && !matcap;
+  const specAAVariance = Number.isFinite(visualQuality?.specularAAVariance) ? visualQuality.specularAAVariance : 0.15;
+  const specAAThreshold = Number.isFinite(visualQuality?.specularAAThreshold) ? visualQuality.specularAAThreshold : 0.18;
+  const useMultiScatterDirect = visualQuality?.multiScattering === "multiple" && !phong && !toon && !matcap;
   // srgbOutput: encode in the shader (r186 sRGBTransferOETF) for a non-sRGB
   // attachment, so fixed-function blending sees encoded values, as WebGL does.
   const encode = value => srgbOutput ? `f3d_srgb_oetf(${value})` : value;
@@ -505,7 +546,7 @@ function surfaceShader(
     ? /* wgsl */ `
 struct Light { vector: vec4<f32>, radiance: vec4<f32>, direction: vec4<f32>, cone: vec4<f32> }
 struct Lighting { camera: vec4<f32>, light_params: vec4<f32>, lights: array<Light, 8>${threeLights ? ", view_x: vec4<f32>, view_y: vec4<f32>, view_z: vec4<f32>" : ""} }
-@group(${textured ? 2 : 1}) @binding(0) var<uniform> lighting: Lighting;${threeLights && !matcap ? animationDfgWgsl() : ""}
+@group(${textured ? 2 : 1}) @binding(0) var<uniform> lighting: Lighting;${(threeLights || useMultiScatterDirect) && !matcap ? animationDfgWgsl() : ""}${useKaplanyanAA ? "\n" + KAPLANYAN_HILL_SPECULAR_AA_WGSL : ""}${useMultiScatterDirect ? "\n" + MULTI_SCATTERING_GGX_WGSL : ""}
 ${shadowed ? projectedShadowWgsl(textured ? 2 : 1, threeLights) : ""}${environmentCode ? "\n" + environmentCode : ""}
 fn unit_vector(v: vec3<f32>) -> vec3<f32> {
   let scale = max(max(abs(v.x), abs(v.y)), abs(v.z));
@@ -516,7 +557,7 @@ fn unit_vector(v: vec3<f32>) -> vec3<f32> {
 ${matcap ? "" : `fn illuminate(base: vec3<f32>, position: vec3<f32>, normal: vec3<f32>, metallic: f32, roughness: f32, emission: vec3<f32>${ambientOcclusion ? ", occlusion: f32" : ""}${phong ? ", specular_strength: f32" : ""}${sourcePhysical ? ", specular_color: vec3<f32>, specular_f90: f32" : ""}${sourceCoat ? ", specular_lobe: bool, shadow_normal: vec3<f32>" : ""}) -> vec3<f32> {
   var view = unit_vector(lighting.camera.xyz - position);
   if (lighting.camera.w > 0.0) { view = lighting.camera.xyz; }
-  let nv = max(dot(normal, view), 0.0);${threeLights ? `
+  let nv = max(dot(normal, view), 0.0);${threeLights || useMultiScatterDirect ? `
   let dfg = f3d_dfg(roughness, clamp(dot(normal, view), 0.0, 1.0));
   let dfg_ess = dfg.x + dfg.y;` : ""}
   var result = emission;${environmentCode ? "\n  result += environment_lighting(base, normal, view, metallic, roughness, draw_info.options.z == 2.0" + (sourcePhysical ? ", specular_color, specular_f90" : "") + ")" + (ambientOcclusion ? " * occlusion" : "") + ";" : ""}
@@ -626,7 +667,7 @@ ${matcap ? "" : `fn illuminate(base: vec3<f32>, position: vec3<f32>, normal: vec
       let f0 = mix(vec3<f32>(0.04), base, metallic);
       let edge = 1.0 - vh;
       let fresnel = f0 + (vec3<f32>(1.0) - f0) * edge * edge * edge * edge * edge;
-      brdf = (vec3<f32>(1.0) - fresnel) * (1.0 - metallic) * base / 3.141592653589793 + fresnel * distribution * visibility;
+      ${useMultiScatterDirect ? "let ms_comp = f3d_multiscatter_ggx_comp(f0, dfg_ess);\n      brdf = (vec3<f32>(1.0) - fresnel) * (1.0 - metallic) * base / 3.141592653589793 + fresnel * distribution * visibility * ms_comp;" : "brdf = (vec3<f32>(1.0) - fresnel) * (1.0 - metallic) * base / 3.141592653589793 + fresnel * distribution * visibility;"}
     }`}`}
     ${
       shadowed
@@ -763,7 +804,8 @@ struct VertexOutput {
   let physical_dielectric = select(vec3<f32>(0.04), min(physical_ratio * physical_ratio * physical_color, vec3<f32>(1.0)) * physical_intensity, draw_info.physical_specular_params.z > 0.0);
   let physical_f90 = mix(physical_intensity, 1.0, metallic);
   ` : ""}
-  ${threeLights && !phong && !toon ? "let source_roughness" : "let roughness"} = draw_info.emission_roughness.w ${!phong && !toon && mapMask & 2 ? "* metallic_roughness_texel.g" : mapMask & (1 << 12) ? "* roughness_texel.g" : ""};${threeLights && !phong && !toon ? `
+  ${threeLights && !phong && !toon ? "let source_roughness" : useKaplanyanAA ? "let source_roughness" : "let roughness"} = draw_info.emission_roughness.w ${!phong && !toon && mapMask & 2 ? "* metallic_roughness_texel.g" : mapMask & (1 << 12) ? "* roughness_texel.g" : ""};${useKaplanyanAA ? `
+  let roughness = select(source_roughness, max(f3d_kaplanyan_hill_roughness(max(source_roughness, 0.045), normal, ${specAAVariance}, ${specAAThreshold}), 0.045), draw_info.options.z == 2.0);` : threeLights && !phong && !toon ? `
   // r186 getRoughness: max(roughness, 0.0525) + geometry roughness, clamped to
   // one. Geometry roughness uses world-space (not view-space) normal
   // derivatives here: equal footprint, but the per-axis maximum can differ.

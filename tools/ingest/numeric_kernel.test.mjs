@@ -163,12 +163,12 @@ test("rejects unclosed and effectful source before producing executable code", a
     "function f(x) { for (let i=0; i<x.length; i++) { x[i] = Math.sin(x[i]); } }",
     "function f(x) { for (let i=0; i<x.length; i++) { x[i] = external; } }",
     "function f(x) { for (let i=0; i<x.length; i++) { x[i] = x[i+1]; } }",
-    "function f(x) { for (let i=0; i<x.length; i++) { x[i] %= 2; } }",
+    "function f(x) { for (let i=0; i<x.length; i++) { x[i] = typeof x; } }",
     'function f(x) { for (let i=0; i<x.length; i++) { x[i] = "1" + x[i]; } }',
     "function f(x) { for (let i=0; i<x.length; i++) { const t=t+1; x[i]=t; } }",
     "function f(x) { for (let i=0; i<x.length; i++) { const t=later; const later=1; x[i]=t; } }",
     "function f(x) { for (let i=0; i<x.length; i++) { x[i]=this.value; } }",
-    "function f(x) { for (let i=0; i<x.length; i++) { x[i]++; } }",
+    "function f(x) { for (let i=0; i<x.length; i++) { delete x[i]; } }",
     "function f(x) { for (let i=0; i<x.length; i++) { while (i) x[i]=1; } }",
     "function f(x) { for (let i=0; i<x.length; i++) { x[i]=1; return; } }",
     "function f(x) { sideEffect(); for (let i=0; i<x.length; i++) x[i]=1; }",
@@ -208,4 +208,29 @@ test("validates ABI, source bounds and refusal source locations", () => {
       }),
     (error) => error.span.line === 1 && error.span.end > error.span.start,
   );
+});
+
+test("compiles typed-array UpdateExpression (x[i]++, --x[i]) and %= with exact ECMAScript semantics", () => {
+  const inc = function f(x) { for (let i = 0; i < x.length; i++) { x[i]++; } };
+  compare(inc, ["f64[]"], [new Float64Array([0, -1, 1.5, -0.0, NaN])]);
+  const remArtifact = compileNumericKernel("function f(x) { for (let i=0; i<x.length; i++) { x[i] %= 2; } }", {
+    parameterTypes: ["f64[]"],
+  });
+  assert.equal(WebAssembly.validate(remArtifact.wasm), true);
+  const remModule = new WebAssembly.Module(remArtifact.wasm);
+  const imports = WebAssembly.Module.imports(remModule);
+  assert.ok(imports.some((entry) => entry.name === "remainder"), "remainder operator uses explicit host import");
+  const importObj = {};
+  for (const { module: mod, name } of imports) {
+    importObj[mod] ??= {};
+    importObj[mod][name] = name === "remainder" ? (a, b) => a % b : Math[name];
+  }
+  const { memory, run } = new WebAssembly.Instance(remModule, importObj).exports;
+  const input = new Float64Array([5.5, -3.5, -0.0, NaN]);
+  new Float64Array(memory.buffer, 0, input.length).set(input);
+  run(0, input.length);
+  const out = new Float64Array(memory.buffer, 0, input.length);
+  for (let i = 0; i < input.length; i++) {
+    assert.ok(Object.is(out[i], input[i] % 2), `rem index ${i}: ${out[i]} vs ${input[i] % 2}`);
+  }
 });

@@ -608,9 +608,8 @@ test('unsupported source content surfaces as an explicit error instead of a sile
   await renderer.init();
   const f = sceneFixture();
   f.mesh.material = new T.MeshDepthMaterial();
-  renderer.render(f.scene, f.camera);
-  await flush(renderer).catch(() => {});
-  assert.throws(() => renderer.render(f.scene, f.camera), /Unsupported source material/);
+  assert.throws(() => renderer.render(f.scene, f.camera), {code: 'THREE_NODE_PROGRAM_MATERIAL'});
+  f.mesh.material = f.material;
   renderer.setRenderTarget(null);
   assert.throws(() => renderer.setRenderTarget(new T.RenderTarget(4, 4, {samples: 2})), {code: 'THREE_TARGET_UNSUPPORTED'});
   renderer.outputColorSpace = T.DisplayP3ColorSpace;
@@ -1316,10 +1315,16 @@ test('clear initialization and asynchronous stencil completion follow the source
 test('an asynchronous clear reports a preceding deferred failure before claiming success', async () => {
   const {renderer, device} = await create({stencil: true}); await renderer.init();
   try {
-    const f = sceneFixture(); f.mesh.material = new T.MeshDepthMaterial();
+    const f = sceneFixture();
+    const originalCreatePipelineAsync = device.createRenderPipelineAsync;
+    let failOnce = true;
+    device.createRenderPipelineAsync = desc => {
+      if (failOnce) { failOnce = false; return Promise.reject(new Error('Simulated deferred pipeline preparation failure')); }
+      return originalCreatePipelineAsync(desc);
+    };
     renderer.render(f.scene, f.camera); await flush(renderer).catch(() => {});
     const submissions = device.submissions.length;
-    await assert.rejects(renderer.clearStencilAsync(), /Unsupported source material/);
+    await assert.rejects(renderer.clearStencilAsync(), /Simulated deferred pipeline preparation failure/);
     assert.equal(device.submissions.length, submissions);
     renderer.setClearStencil(19); await renderer.clearStencilAsync();
     assert.equal(privatePasses(device).at(-1).desc.depthStencilAttachment.stencilClearValue, 19);

@@ -215,6 +215,7 @@ export function buildAnimation(
     throw new RangeError("maxBytes must be positive");
   const entry = path.resolve(entryPath),
     destination = path.resolve(outDir),
+    resolvedRoot = path.resolve(rootDir),
     root = fs.realpathSync(rootDir);
   try {
     fs.lstatSync(destination);
@@ -226,7 +227,8 @@ export function buildAnimation(
     dependencies = new Map();
   let inputBytes = 0;
   function read(file) {
-    if (!inside(root, file)) fail("GLTF_ANIMATION_ROOT", "Buffer escapes the application root");
+    if (!inside(root, file) && !inside(resolvedRoot, file))
+      fail("GLTF_ANIMATION_ROOT", "Buffer escapes the application root");
     const canonical = fs.realpathSync(file);
     if (!inside(root, canonical))
       fail("GLTF_ANIMATION_ROOT", "Buffer symlink escapes the application root");

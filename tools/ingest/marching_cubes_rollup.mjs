@@ -39,9 +39,10 @@ const SKIN_BOUNDS='\0f3d-skinned-bounds-adapter';
 export function marchingCubesRollupPlugin(options={}) {
   if (!options || typeof options!=='object' || Array.isArray(options)) throw new TypeError('Expected marching-cubes options');
   for (const key of Object.keys(options)) {
-    if (!['maxMemoryPages','maxIterations'].includes(key)) throw new TypeError(`Unknown marching-cubes option: ${key}`);
+    if (!['maxMemoryPages','maxIterations','enabledKernels'].includes(key)) throw new TypeError(`Unknown marching-cubes option: ${key}`);
   }
-  const {maxMemoryPages=2048,maxIterations=100000000}=options;
+  const {maxMemoryPages=2048,maxIterations=100000000,enabledKernels=null}=options;
+  const kernelEnabled = (name) => enabledKernels === null || enabledKernels.has(name);
   if (!Number.isInteger(maxMemoryPages) || maxMemoryPages<1 || maxMemoryPages>16384 ||
       !Number.isInteger(maxIterations) || maxIterations<1 || maxIterations>1000000000) {
     throw new RangeError('Invalid marching-cubes memory or iteration budget');
@@ -90,14 +91,14 @@ export function marchingCubesRollupPlugin(options={}) {
       if ([ADAPTER,RUNTIME,NORMALS,OBJECTS,MATRICES,TRANSFORMS,ATTRIBUTE_TRANSFORMS,EULER_UPDATES,INSTANCE_UPDATES,QUATERNIONS,BOUNDS,TANGENTS,INTERPOLANTS,PROPERTY_MIXER,SKELETON].includes(id) || typeof code!=='string') return null;
       // Cheap discovery only. Complete source hashes, never this spelling or
       // the application's filename, authorize the transformation below.
-      if (code.includes('class MarchingCubes')) {
+      if (kernelEnabled('marchingCubes') && code.includes('class MarchingCubes')) {
         const result=specializeMarchingCubesModule(code,{runtimeModule:ADAPTER,maxMemoryPages,maxIterations});
         reports.push({id,...result.report});
         if (result.changed) return {code:result.code,map:null};
       }
       const edits=[],headers=[];let tail='';
-      if (code.includes('class EventDispatcher') || code.includes('class Color') ||
-          code.includes('class Material') || code.includes('class ShaderMaterial') || code.includes('function createColorManagement')) {
+      if (kernelEnabled('marchingCubes') && (code.includes('class EventDispatcher') || code.includes('class Color') ||
+          code.includes('class Material') || code.includes('class ShaderMaterial') || code.includes('function createColorManagement'))) {
         const base=specializeMarchingCubesBase(code,{runtimeModule:ADAPTER});
         if (base.changed) {
           if (base.registeredClasses.includes('EventDispatcher')) registrations++;
@@ -107,84 +108,92 @@ export function marchingCubesRollupPlugin(options={}) {
       }
       const normalCandidate=code.includes('class BufferGeometry') || code.includes('class BufferAttribute') || code.includes('class Vector3');
       const finish=(sources={})=>withNormalClassIndex(code,()=>{
-        if(['SkinnedMesh','Mesh','Vector4','Sphere','Box3','Vector3','BufferAttribute','BufferGeometry'].some(name=>code.includes('class '+name))) {
+        if(kernelEnabled('skinnedBounds') && ['SkinnedMesh','Mesh','Vector4','Sphere','Box3','Vector3','BufferAttribute','BufferGeometry'].some(name=>code.includes('class '+name))) {
           const skinned=specializeSkinnedBounds(code,{...sources,runtimeModule:SKIN_BOUNDS,maxMemoryPages,maxIterations});
           if(skinned.report)skinBoundsReports.push({id,...skinned.report});
           if(skinned.changed){edits.push(...skinned.edits);headers.push(skinned.header);tail+=skinned.tail;}
         }
-        if(normalCandidate || code.includes('class InterleavedBuffer')) {
+        if(kernelEnabled('geometryNormals') && (normalCandidate || code.includes('class InterleavedBuffer'))) {
           const normals=specializeGeometryNormals(code,{...sources,runtimeModule:NORMALS,objectsModule:OBJECTS,maxMemoryPages,maxIterations});
           if(normals.report)normalReports.push({id,...normals.report});
           if(normals.changed){edits.push(...normals.edits);headers.push(normals.header);tail+=normals.tail;}
         }
-        if(normalCandidate || code.includes('class Vector2') || code.includes('class InterleavedBufferAttribute')) {
+        if(kernelEnabled('geometryTangents') && (normalCandidate || code.includes('class Vector2') || code.includes('class InterleavedBufferAttribute'))) {
           const tangents=specializeGeometryTangents(code,{...sources,runtimeModule:TANGENTS,maxMemoryPages,maxIterations});
           if(tangents.report)tangentReports.push({id,...tangents.report});
           if(tangents.changed){edits.push(...tangents.edits);headers.push(tangents.header);tail+=tangents.tail;}
         }
-        if(normalCandidate || code.includes('class Box3') || code.includes('class InterleavedBuffer')) {
+        if(kernelEnabled('geometryBounds') && (normalCandidate || code.includes('class Box3') || code.includes('class InterleavedBuffer'))) {
           const bounds=specializeGeometryBounds(code,{...sources,runtimeModule:BOUNDS,objectsModule:OBJECTS,maxMemoryPages,maxIterations});
           if(bounds.report)boundsReports.push({id,...bounds.report});
           if(bounds.changed){edits.push(...bounds.edits);headers.push(bounds.header);tail+=bounds.tail;}
         }
-        if(code.includes('class Matrix4')) {
+        if(kernelEnabled('matrixMultiplication') && code.includes('class Matrix4')) {
           const matrix=specializeMatrixMultiply(code,{runtimeModule:MATRICES,maxMemoryPages,maxIterations});
           if(matrix.report)matrixReports.push({id,...matrix.report});
           if(matrix.changed){edits.push(...matrix.edits);headers.push(matrix.header);tail+=matrix.tail;}
         }
-        if(code.includes('class Quaternion')) {
+        if(kernelEnabled('quaternionFlat') && code.includes('class Quaternion')) {
           const quaternion=specializeQuaternionFlat(code,{runtimeModule:QUATERNIONS,maxMemoryPages,maxIterations});
           if(quaternion.report)quaternionReports.push({id,...quaternion.report});
           if(quaternion.changed){edits.push(...quaternion.edits);headers.push(quaternion.header);tail+=quaternion.tail;}
         }
-        if(['LinearInterpolant','CubicInterpolant','BezierInterpolant','QuaternionLinearInterpolant','GLTFCubicSplineInterpolant'].some(name=>code.includes('class '+name))) {
+        if(kernelEnabled('animationInterpolants') && ['LinearInterpolant','CubicInterpolant','BezierInterpolant','QuaternionLinearInterpolant','GLTFCubicSplineInterpolant'].some(name=>code.includes('class '+name))) {
           const interpolants=specializeAnimationInterpolants(code,{...sources,runtimeModule:INTERPOLANTS,maxMemoryPages,maxIterations});
           if(interpolants.report)interpolantReports.push({id,...interpolants.report});
           if(interpolants.changed){edits.push(...interpolants.edits);headers.push(interpolants.header);tail+=interpolants.tail;}
         }
-        if(code.includes('class PropertyMixer')) {
+        if(kernelEnabled('propertyMixers') && code.includes('class PropertyMixer')) {
           const propertyMixer=specializePropertyMixer(code,{...sources,runtimeModule:PROPERTY_MIXER,maxMemoryPages,maxIterations});
           if(propertyMixer.report)propertyMixerReports.push({id,...propertyMixer.report});
           if(propertyMixer.changed){edits.push(...propertyMixer.edits);headers.push(propertyMixer.header);tail+=propertyMixer.tail;}
         }
-        if(code.includes('class Skeleton')||code.includes('class Object3D')) {
+        if(kernelEnabled('skeletonUpdates') && (code.includes('class Skeleton')||code.includes('class Object3D'))) {
           const skeleton=specializeSkeletonUpdate(code,{...sources,runtimeModule:SKELETON,maxMemoryPages,maxIterations});
           if(skeleton.report)skeletonReports.push({id,...skeleton.report});
           if(skeleton.changed){edits.push(...skeleton.edits);headers.push(skeleton.header);tail+=skeleton.tail;}
         }
-        if(['Object3D','Group','BundleGroup','Scene','Bone','Mesh','InstancedMesh','Matrix4','Vector3','Quaternion',
+        if(kernelEnabled('transformBatches') && ['Object3D','Group','BundleGroup','Scene','Bone','Mesh','InstancedMesh','Matrix4','Vector3','Quaternion',
           'Light','AmbientLight','DirectionalLight','HemisphereLight','LightProbe','PointLight','RectAreaLight','SpotLight',
           'Line','LineLoop','LineSegments','Points','Sprite','LOD'].some(name=>code.includes('class '+name))) {
           const batch=specializeTransformBatch(code,{...sources,runtimeModule:TRANSFORMS,maxMemoryPages,maxIterations});
           if(batch.report)transformReports.push({id,...batch.report});
           if(batch.changed){edits.push(...batch.edits);headers.push(batch.header);}
         }
-        if(['Object3D','Euler','Quaternion'].some(name=>code.includes('class '+name))) {
+        if(kernelEnabled('eulerUpdates') && ['Object3D','Euler','Quaternion'].some(name=>code.includes('class '+name))) {
           const euler=specializeEulerUpdateBase(code,{...sources,runtimeModule:EULER_UPDATES,maxMemoryPages,maxIterations});
           if(euler.report)eulerReports.push({id,...euler.report});
           if(euler.changed){edits.push(...euler.edits);headers.push(euler.header);}
         }
-        if(['InstancedMesh','Matrix4'].some(name=>code.includes('class '+name))) {
+        if(kernelEnabled('instancedMatrixUpdates') && ['InstancedMesh','Matrix4'].some(name=>code.includes('class '+name))) {
           const instance=specializeInstancedMatrixBase(code,{...sources,runtimeModule:INSTANCE_UPDATES,maxMemoryPages,maxIterations});
           if(instance.report)instanceReports.push({id,...instance.report});
           if(instance.changed){edits.push(...instance.edits);headers.push(instance.header);}
         }
-        if(normalCandidate || code.includes('class Matrix3') || code.includes('class InterleavedBuffer')) {
+        if(kernelEnabled('geometryTransforms') && (normalCandidate || code.includes('class Matrix3') || code.includes('class InterleavedBuffer'))) {
           const attributes=specializeGeometryTransforms(code,{...sources,runtimeModule:ATTRIBUTE_TRANSFORMS,objectsModule:OBJECTS,maxMemoryPages,maxIterations});
           if(attributes.report)attributeReports.push({id,...attributes.report});
           if(attributes.changed){edits.push(...attributes.edits);headers.push(attributes.header);tail+=attributes.tail;}
         }
-        const eulerLoops=specializeEulerUpdateLoops(code,{runtimeModule:EULER_UPDATES});
-        if(eulerLoops.report)eulerReports.push({id,...eulerLoops.report});
-        if(eulerLoops.changed){edits.push(...eulerLoops.edits);headers.push(eulerLoops.header);}
-        const instanceLoops=specializeInstancedMatrixLoops(code,{runtimeModule:INSTANCE_UPDATES});
-        if(instanceLoops.report)instanceReports.push({id,...instanceLoops.report});
-        if(instanceLoops.changed){edits.push(...instanceLoops.edits);headers.push(instanceLoops.header);}
-        const ballLoops=specializeMarchingCubesBallLoops(code,{runtimeModule:ADAPTER});
-        if(ballLoops.report)ballLoopReports.push({id,...ballLoops.report});
-        if(ballLoops.changed){edits.push(...ballLoops.edits);headers.push(ballLoops.header);}
-        const skeletonArrays=specializeSkeletonArrayWitnesses(code,{runtimeModule:SKELETON});
-        if(skeletonArrays.changed){edits.push(...skeletonArrays.edits);headers.push(skeletonArrays.header);}
+        if(kernelEnabled('eulerUpdates')) {
+          const eulerLoops=specializeEulerUpdateLoops(code,{runtimeModule:EULER_UPDATES});
+          if(eulerLoops.report)eulerReports.push({id,...eulerLoops.report});
+          if(eulerLoops.changed){edits.push(...eulerLoops.edits);headers.push(eulerLoops.header);}
+        }
+        if(kernelEnabled('instancedMatrixUpdates')) {
+          const instanceLoops=specializeInstancedMatrixLoops(code,{runtimeModule:INSTANCE_UPDATES});
+          if(instanceLoops.report)instanceReports.push({id,...instanceLoops.report});
+          if(instanceLoops.changed){edits.push(...instanceLoops.edits);headers.push(instanceLoops.header);}
+        }
+        if(kernelEnabled('marchingCubes')) {
+          const ballLoops=specializeMarchingCubesBallLoops(code,{runtimeModule:ADAPTER});
+          if(ballLoops.report)ballLoopReports.push({id,...ballLoops.report});
+          if(ballLoops.changed){edits.push(...ballLoops.edits);headers.push(ballLoops.header);}
+        }
+        if(kernelEnabled('skeletonUpdates')) {
+          const skeletonArrays=specializeSkeletonArrayWitnesses(code,{runtimeModule:SKELETON});
+          if(skeletonArrays.changed){edits.push(...skeletonArrays.edits);headers.push(skeletonArrays.header);}
+        }
         if(!headers.length)return null;
         let transformed=code;
         for(const edit of edits.sort((a,b)=>b.start-a.start))transformed=transformed.slice(0,edit.start)+edit.text+transformed.slice(edit.end);

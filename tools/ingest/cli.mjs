@@ -26,9 +26,12 @@ Options:
                        With --build-app, embeds discovered pinned Three.js loader resources
   --networked-imports   With --pack-html, keep live absolute URL imports and source import maps
   --specialize-numeric Discover and compile guarded numeric updates in --build-app
+  --specialize-library-all  Also scan compiler-runtime/pinned-Three chunks in --specialize-numeric
   --route-webgpu-renderer Route WebGPURenderer to the general new WebGPU backend in --build-app
                        when the whole-graph route decision admits every construction site
   --route-webgl-renderer  Route WebGLRenderer likewise when no GL escape or GL-state read exists
+  --visual-preset <name>  Opt-in visual profile: parity (default, r186 faithful), studio, or cinematic
+                       Non-parity presets are explicitly labeled and never count as parity benchmarks
   --build-animation <dir>  Export a glTF/GLB pose player to a fresh directory
   --animation-webgpu   Include opt-in GPU deformation with --build-animation
   --animation-three-scene  Include explicit r186 scene submission; requires --animation-webgpu
@@ -83,8 +86,12 @@ async function main() {
   let packHtmlFile = null;
   let networkedImports = false;
   let specializeNumeric = false;
+  let specializeLibraryAll = false;
+  let specializeRustCore = false;
+  let rustWasmPkgDir = null;
   let routeWebGPURenderer = false;
   let routeWebGLRenderer = false;
+  let visualPreset = "parity";
   let buildKernelDir = null;
   let buildAnimationDir = null;
   let animationWebGpu = false;
@@ -123,10 +130,30 @@ async function main() {
       networkedImports = true;
     } else if (arg === "--specialize-numeric") {
       specializeNumeric = true;
+    } else if (arg === "--specialize-library-all") {
+      specializeLibraryAll = true;
+    } else if (arg === "--specialize-rust-core") {
+      specializeRustCore = true;
+    } else if (arg === "--rust-wasm-pkg") {
+      if (i + 1 >= args.length || args[i + 1].startsWith("-")) {
+        console.error("Error: --rust-wasm-pkg requires a directory path containing f3d_runtime.js and f3d_runtime_bg.wasm.");
+        process.exit(1);
+      }
+      rustWasmPkgDir = args[++i];
     } else if (arg === "--route-webgpu-renderer") {
       routeWebGPURenderer = true;
     } else if (arg === "--route-webgl-renderer") {
       routeWebGLRenderer = true;
+    } else if (arg === "--visual-preset") {
+      if (i + 1 >= args.length || args[i + 1].startsWith("-")) {
+        console.error('Error: --visual-preset requires "parity", "studio", or "cinematic".');
+        process.exit(1);
+      }
+      visualPreset = args[++i];
+      if (!["parity", "studio", "cinematic"].includes(visualPreset)) {
+        console.error(`Error: Unknown --visual-preset "${visualPreset}". Expected parity, studio, or cinematic.`);
+        process.exit(1);
+      }
     } else if (arg === "--build-app" || arg === "--out-dir") {
       if (i + 1 >= args.length || args[i + 1].startsWith("-")) {
         console.error(`Error: ${arg} requires a directory path argument.`);
@@ -424,9 +451,14 @@ async function main() {
         packageRootUrl: packageRoot,
         documentRoot,
         transformModule,
-        specializeNumeric: specializeNumeric ? { maxMemoryPages } : false,
+        specializeNumeric: specializeNumeric
+          ? { maxMemoryPages, ...(specializeLibraryAll ? { includeLibraryChunks: true } : {}) }
+          : false,
+        specializeRustCore,
+        ...(rustWasmPkgDir ? { rustWasmPkgDir } : {}),
         routeWebGPURenderer,
         routeWebGLRenderer,
+        visualPreset,
         prepareStandaloneLoaders: Boolean(packHtmlFile),
         prepareStandaloneWorkers: Boolean(packHtmlFile),
         networkedImports,

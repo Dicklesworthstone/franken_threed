@@ -144,10 +144,75 @@ function matches(recorded, commands, length, lightGroup, start) {
   return true;
 }
 
-/** Bounded MRU schedules, compared structurally without hashing/serializing the
- * frame or allocating identity IDs. At most maxBundles * maxDraws logical draw
- * descriptions are retained. Native command memory is implementation-owned and
- * cannot honestly be charged as an exact byte count. No GPU buffer is owned.
+const INDEX_FORMAT_CODE = {uint16: 1, uint32: 2};
+function mixU32(h, v) {
+  return Math.imul((h ^ (v | 0)) >>> 0, 0x01000193) >>> 0;
+}
+function createObjectIdTable() {
+  const ids = new WeakMap();
+  let nextId = 1;
+  return obj => {
+    if (obj == null || (typeof obj !== 'object' && typeof obj !== 'function')) return 0;
+    let id = ids.get(obj);
+    if (id === undefined) { id = nextId++; ids.set(obj, id); }
+    return id;
+  };
+}
+function hashBundleKey(commands, length, lightGroup, start, idOf) {
+  let h = 0x811c9dc5;
+  h = mixU32(h, start);
+  h = mixU32(h, length);
+  for (let i = 0; i < length; i++) {
+    const b = commands[start + i], r = b.record;
+    h = mixU32(h, idOf(b.pipeline));
+    h = mixU32(h, b.first ?? 0);
+    h = mixU32(h, b.count ?? 0);
+    h = mixU32(h, b.instanceCount == null ? -1 : b.instanceCount);
+    h = mixU32(h, idOf(b.instanceBindGroup));
+    h = mixU32(h, idOf(b.indexBuffer));
+    h = mixU32(h, INDEX_FORMAT_CODE[b.indexFormat] ?? 0);
+    h = mixU32(h, idOf(r.surfaceBuffer));
+    h = mixU32(h, idOf(r.textureGroup));
+    h = mixU32(h, (r.lit ? 1 : 0) | (blended(r) ? 2 : 0) | (b.nodeIndirect?.skip ? 4 : 0));
+    h = mixU32(h, r.lit ? idOf(lightGroup) : 0);
+    h = mixU32(h, b.vertexBuffers.length);
+    for (let slot = 0; slot < b.vertexBuffers.length; slot++) h = mixU32(h, idOf(b.vertexBuffers[slot]));
+    h = mixU32(h, idOf(b.program?.group));
+    h = mixU32(h, b.program?.offset ?? -1);
+    h = mixU32(h, b.firstInstance ?? 0);
+    const pr = b.program?.pointRuns;
+    if (pr != null) {
+      h = mixU32(h, pr.length);
+      for (let k = 0; k < pr.length; k++) h = mixU32(h, pr[k]);
+    }
+    const ind = b.nodeIndirect;
+    if (ind != null) {
+      h = mixU32(h, idOf(ind.buffer));
+      const offs = ind.offsets;
+      if (offs != null) {
+        h = mixU32(h, offs.length);
+        for (let k = 0; k < offs.length; k++) h = mixU32(h, offs[k]);
+      }
+    }
+    const ng = b.nodeProgram?.groups;
+    if (ng != null) {
+      h = mixU32(h, ng.length);
+      for (let g = 0; g < ng.length; g++) {
+        h = mixU32(h, idOf(ng[g].group));
+        const offs = nodeOffsets(ng[g]);
+        h = mixU32(h, offs.length);
+        for (let k = 0; k < offs.length; k++) h = mixU32(h, offs[k]);
+      }
+    }
+  }
+  return h;
+}
+
+/** Bounded MRU schedules indexed by O(1) WeakMap-ID FNV-1a hash buckets with
+ * exact structural collision verification. At most maxBundles * maxDraws
+ * logical draw descriptions are retained. Native command memory is
+ * implementation-owned and cannot honestly be charged as an exact byte count.
+ * No GPU buffer is owned.
  *
  * clear() drops references before mesh/resource retirement; dispose() also
  * prohibits further execution. A device replacement needs a NEW cache/renderer.
@@ -165,9 +230,19 @@ export function createAnimationRenderBundleCache(device, {
   const descriptor = {label, colorFormats: colorFormats.slice(), sampleCount,
     ...(depthFormat === null ? {} : {depthStencilFormat: depthFormat}),
     depthReadOnly: false, stencilReadOnly: !hasAnimationStencil(depthFormat)};
-  let entries = [], disposed = false;
+  const idOf = createObjectIdTable();
+  const lru = new Set();
+  const buckets = new Map();
+  let disposed = false, cachedDraws = 0;
   let builds = 0, reuses = 0, executions = 0, evictions = 0, encodedDrawCalls = 0;
   const parameters = {bindGroup, stride, instancing, lightGroup: null};
+  function removeEntryFromBucket(entry) {
+    const bucket = buckets.get(entry.hash);
+    if (!bucket) return;
+    const idx = bucket.indexOf(entry);
+    if (idx >= 0) bucket.splice(idx, 1);
+    if (bucket.length === 0) buckets.delete(entry.hash);
+  }
   return Object.freeze({
     execute(pass, commands, length, lightGroup, start = 0, operations = null) {
       if (disposed) throw new Error('Render bundle cache is disposed');
@@ -177,17 +252,24 @@ export function createAnimationRenderBundleCache(device, {
       // Empty frames still run attachment load/store operations in the caller.
       // They do not allocate a bundle or disturb the pass's binding state.
       if (length === 0) return 0;
-      let index = -1;
-      for (let i = entries.length - 1; i >= 0; i--) {
-        if (entries[i].start === start && matches(entries[i].commands, commands, length, lightGroup, start)) { index = i; break; }
+      const hash = hashBundleKey(commands, length, lightGroup, start, idOf);
+      const bucket = buckets.get(hash);
+      let hit = null;
+      if (bucket) {
+        for (let i = bucket.length - 1; i >= 0; i--) {
+          const cand = bucket[i];
+          if (cand.start === start && matches(cand.commands, commands, length, lightGroup, start)) {
+            hit = cand;
+            break;
+          }
+        }
       }
-      if (index >= 0) {
-        const entry = entries[index];
-        if (operations) operations.backend.addBundle(operations.context, entry.bundle, pass);
-        else pass.executeBundles([entry.bundle]);
-        entries.splice(index, 1); entries.push(entry);
+      if (hit) {
+        if (operations) operations.backend.addBundle(operations.context, hit.bundle, pass);
+        else pass.executeBundles([hit.bundle]);
+        lru.delete(hit); lru.add(hit);
         reuses++; executions++;
-        return entry.drawCalls;
+        return hit.drawCalls;
       }
       parameters.lightGroup = lightGroup; parameters.start = start; parameters.operations = operations;
       let bundle, drawCalls;
@@ -202,20 +284,116 @@ export function createAnimationRenderBundleCache(device, {
       for (let i = start; i < start + length; i++) recorded.push(snapshot(commands[i], lightGroup));
       if (operations) operations.backend.addBundle(operations.context, bundle, pass);
       else pass.executeBundles([bundle]);
-      if (entries.length === maxBundles) { entries.shift(); evictions++; }
-      entries.push({commands: recorded, bundle, drawCalls, start});
+      if (lru.size === maxBundles) {
+        const oldest = lru.values().next().value;
+        lru.delete(oldest);
+        removeEntryFromBucket(oldest);
+        cachedDraws -= oldest.commands.length;
+        evictions++;
+      }
+      const entry = {hash, commands: recorded, bundle, drawCalls, start};
+      lru.add(entry);
+      if (bucket) bucket.push(entry);
+      else buckets.set(hash, [entry]);
+      cachedDraws += recorded.length;
       builds++; executions++; encodedDrawCalls += drawCalls;
       return drawCalls;
     },
-    clear() { entries = []; },
-    dispose() { disposed = true; entries = []; },
+    clear() { lru.clear(); buckets.clear(); cachedDraws = 0; },
+    dispose() { disposed = true; lru.clear(); buckets.clear(); cachedDraws = 0; },
     get diagnostics() {
       return Object.freeze({builds, reuses, executions, evictions, encodedDrawCalls,
-        cachedBundles: entries.length,
-        cachedDraws: entries.reduce((sum, entry) => sum + entry.commands.length, 0),
+        cachedBundles: lru.size,
+        cachedDraws,
         maxBundles, maxDraws});
     },
   });
+}
+
+/**
+ * Tile-Based Deferred Renderer (TBDR) attachment storeOp optimizer for Apple
+ * Silicon & mobile WebGPU GPUs: avoids flushing transient MSAA or depth buffers
+ * out of on-chip tile memory to DRAM when resolved or not read by later passes.
+ */
+export function tbdrAttachmentStoreOp({hasResolveTarget = false, isTransient = false, requiresReadback = false} = {}) {
+  return (hasResolveTarget || isTransient) && !requiresReadback ? 'discard' : 'store';
+}
+
+export function createTbdrColorAttachment({
+  view,
+  resolveTarget = null,
+  loadOp = 'clear',
+  clearValue = {r: 0, g: 0, b: 0, a: 1},
+  isTransient = false,
+  requiresReadback = false,
+}) {
+  const attachment = {
+    view,
+    loadOp,
+    storeOp: tbdrAttachmentStoreOp({hasResolveTarget: resolveTarget != null, isTransient, requiresReadback}),
+  };
+  if (loadOp === 'clear') attachment.clearValue = clearValue;
+  if (resolveTarget != null) attachment.resolveTarget = resolveTarget;
+  return attachment;
+}
+
+export function createTbdrDepthAttachment({
+  view,
+  loadOp = 'clear',
+  depthClearValue = 1.0,
+  isTransient = true,
+  requiresReadback = false,
+  hasStencil = false,
+  stencilLoadOp = 'clear',
+  stencilClearValue = 0,
+}) {
+  const storeOp = tbdrAttachmentStoreOp({isTransient, requiresReadback});
+  const attachment = {
+    view,
+    depthLoadOp: loadOp,
+    depthStoreOp: storeOp,
+  };
+  if (loadOp === 'clear') attachment.depthClearValue = depthClearValue;
+  if (hasStencil) {
+    attachment.stencilLoadOp = stencilLoadOp;
+    attachment.stencilStoreOp = storeOp;
+    if (stencilLoadOp === 'clear') attachment.stencilClearValue = stencilClearValue;
+  }
+  return attachment;
+}
+
+/**
+ * Creates a depth-only Early-Z prepass descriptor + companion main-pass depth
+ * state configuration (`depthWriteEnabled: false`, `depthCompare: 'equal'` or
+ * `'less-equal'` / `'greater-equal'` for reversed-Z) to eliminate fragment
+ * overdraw on complex PBR scenes.
+ */
+export function createEarlyZDepthPrepassConfig({depthView, reversedZ = false, hasStencil = false}) {
+  const clearDepth = reversedZ ? 0.0 : 1.0;
+  const prepassDescriptor = {
+    colorAttachments: [],
+    depthStencilAttachment: createTbdrDepthAttachment({
+      view: depthView,
+      loadOp: 'clear',
+      depthClearValue: clearDepth,
+      isTransient: false, // Must survive into main opaque shading pass
+      requiresReadback: true,
+      hasStencil,
+    }),
+  };
+  const mainOpaqueDepthState = Object.freeze({
+    depthWriteEnabled: false,
+    depthCompare: reversedZ ? 'greater-equal' : 'less-equal',
+  });
+  const mainPassDepthAttachment = createTbdrDepthAttachment({
+    view: depthView,
+    loadOp: 'load',
+    isTransient: true, // Can now be discarded on TBDR after opaque shading finishes
+    requiresReadback: false,
+    hasStencil,
+    stencilLoadOp: 'load',
+  });
+  return Object.freeze({prepassDescriptor, mainOpaqueDepthState, mainPassDepthAttachment});
 }
 
 function samePassState(a, b) {

@@ -140,16 +140,20 @@ export function numericApplicationSettings(options = {}) {
   if (!options || typeof options !== "object" || Array.isArray(options))
     throw new TypeError("Numeric specialization options must be an object");
   for (const key of Object.keys(options)) {
-    if (!["maxKernels", "maxMemoryPages", "maxIterations", "crossModule", "loopIslands"].includes(key))
+    if (!["maxKernels", "maxMemoryPages", "maxIterations", "crossModule", "loopIslands", "includeLibraryChunks"].includes(key))
       throw new TypeError(`Unknown numeric specialization option: ${key}`);
   }
+  if (options.includeLibraryChunks !== undefined && typeof options.includeLibraryChunks !== "boolean")
+    throw new TypeError("includeLibraryChunks must be a boolean");
   // Source-transform callers retain their conservative defaults. Application
   // builds explicitly opt in and connect native calls across their ESM graph.
   const settings = { ...options,
     crossModule: options.crossModule === undefined ? true : options.crossModule,
     loopIslands: options.loopIslands === undefined ? options.crossModule !== false : options.loopIslands,
+    includeLibraryChunks: options.includeLibraryChunks === true,
   };
-  specializeNumericModule("", settings);
+  const { includeLibraryChunks: _ignored, ...moduleSettings } = settings;
+  specializeNumericModule("", moduleSettings);
   return settings;
 }
 

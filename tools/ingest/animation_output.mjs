@@ -151,6 +151,75 @@ fn tone_map(input_color: vec3<f32>) -> vec3<f32> {
   return vec4<f32>(color,select(alpha,1.0,info.output_alpha==2u));
 }
 `;
+export const ANIMATION_DITHER_MODES = Object.freeze(["none", "blue-noise-triangular"]);
+
+/**
+ * Interleaved Gradient Noise shaped into a zero-mean triangular PDF
+ * (`[-0.5/255, +0.5/255]`) to eliminate 8-bit dark-gradient banding while
+ * preserving unbiased average luminance (Jimenez / Vlachos / Gjøl formulation).
+ */
+export const ANIMATION_OUTPUT_DITHER_WGSL = /* wgsl */ `
+fn f3d_ign(p: vec2<f32>) -> f32 {
+  return fract(52.9829189 * fract(dot(p, vec2<f32>(0.06711056, 0.00583715))));
+}
+fn f3d_blue_noise_triangular_dither(color: vec3<f32>, frag_xy: vec2<f32>) -> vec3<f32> {
+  let n0 = f3d_ign(frag_xy);
+  let n1 = f3d_ign(frag_xy + vec2<f32>(1.0, 0.0));
+  // Triangular PDF in [-0.5, +0.5] scaled to 1/255 quantization step.
+  let tri = (n0 - n1) * (0.5 / 255.0);
+  // Decorrelated per-channel offsets avoid luma-locked chroma speckle.
+  let tri_g = (f3d_ign(frag_xy + vec2<f32>(0.0, 1.0)) - n0) * (0.5 / 255.0);
+  let tri_b = (n1 - f3d_ign(frag_xy + vec2<f32>(1.0, 1.0))) * (0.5 / 255.0);
+  return clamp(color + vec3<f32>(tri, tri_g, tri_b), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+`;
+
+/** Builds the final output shader WGSL for inspection, compilation, or hardware GPU testing. */
+export function buildAnimationOutputWgsl({
+  format = "bgra8unorm",
+  outputColorSpace = "srgb",
+  outputColorMatrix = null,
+  sourceOutput = false,
+  dither = "none",
+} = {}) {
+  if (!ANIMATION_DITHER_MODES.includes(dither)) {
+    fail("OPTIONS", `Unknown dither mode: ${dither}`);
+  }
+  const base = sourceOutput === true
+    ? ANIMATION_OUTPUT_WGSL
+        .replace("var color=max(pixel.rgb,vec3<f32>(0.0));", "var color=pixel.rgb;")
+        .replace(
+          "return select(12.92*v,1.055*pow(max(v,vec3<f32>(0.0)),vec3<f32>(1.0/2.4))-0.055,v>vec3<f32>(0.0031308));",
+          "return mix(pow(v,vec3<f32>(0.41666))*vec3<f32>(1.055)-vec3<f32>(0.055),v*vec3<f32>(12.92),vec3<f32>(v<=vec3<f32>(0.0031308)));",
+        )
+        .replace("color*(0.983729*color+0.4329510)", "color*((color+0.4329510)*0.983729)")
+        .replace(
+          "15.5*x4*x2-40.14*x4*color+31.96*x4-6.868*x2*color+0.4298*x2+0.1191*color-0.00232",
+          "(15.5*(x4*x2)-40.14*(x4*color))+((31.96*x4-6.868*(x2*color))+(0.4298*x2+(0.1191*color-0.00232)))",
+        )
+        .replace("x-6.25*x*x", "x-6.25*(x*x)")
+        .replace("let d=0.24;", "let d=1.0-0.76;")
+        .replace("(peak+d-0.76)", "(peak+(d-0.76))")
+    : ANIMATION_OUTPUT_WGSL;
+  const quantizes8Bit = !format.endsWith("float");
+  const applyDither = dither === "blue-noise-triangular" && quantizes8Bit;
+  const transferChunk = [
+    outputColorSpace === "srgb" ? "color=linear_to_srgb(color);" : "",
+    applyDither ? "color=f3d_blue_noise_triangular_dither(color, position.xy);" : "",
+  ]
+    .filter(Boolean)
+    .join("\n  ");
+  return (applyDither ? ANIMATION_OUTPUT_DITHER_WGSL : "") +
+    base
+      .replace(
+        "output_alpha: u32 }",
+        outputColorMatrix ? "output_alpha: u32, output_matrix: mat3x3<f32> }" : "output_alpha: u32 }",
+      )
+      .replace("// OUTPUT_GAMUT", outputColorMatrix ? "color=info.output_matrix*color;" : "")
+      .replace("// OUTPUT_TRANSFER", transferChunk)
+      .replace("// ATTACHMENT_TRANSFER:", format.endsWith("-srgb") ? "color=srgb_to_linear(color); //" : "//");
+}
+
 /** Create one reusable output pipeline. render() consumes two GPUTextures, not
  * opaque views, so dimensions, usage, format, samples and feedback are checked
  * before writes. A canvas current texture is a valid destination. An -srgb view
@@ -178,13 +247,17 @@ export async function createGpuAnimationOutput(device, options = {}) {
         "inputAlpha",
         "outputAlpha",
         "sourceOutput",
+        "dither",
         "signal",
       ].includes(key)
     )
       fail("OPTIONS", `Unknown option: ${key}`);
   const format = options.format ?? "bgra8unorm",
     outputColorSpace = options.outputColorSpace ?? "srgb",
+    dither = options.dither ?? "none",
     signal = options.signal;
+  if (!ANIMATION_DITHER_MODES.includes(dither))
+    fail("OPTIONS", `Unknown dither mode: ${dither}`);
   const outputColorMatrix = animationOutputColorMatrix(options.outputColorMatrix);
   const parameterBytes = outputColorMatrix ? 64 : 16;
   if (options.sourceOutput !== undefined && typeof options.sourceOutput !== 'boolean')
@@ -305,29 +378,13 @@ export async function createGpuAnimationOutput(device, options = {}) {
     // The native renderer retains RenderOutputNode's signed RGB and exact
     // source transfer and tone-expression grouping. The explicit helper keeps its
     // original nonnegative-radiance profile unless that source mode is chosen.
-    const shader = options.sourceOutput === true ? ANIMATION_OUTPUT_WGSL
-      .replace('var color=max(pixel.rgb,vec3<f32>(0.0));', 'var color=pixel.rgb;')
-      .replace('return select(12.92*v,1.055*pow(max(v,vec3<f32>(0.0)),vec3<f32>(1.0/2.4))-0.055,v>vec3<f32>(0.0031308));',
-        'return mix(pow(v,vec3<f32>(0.41666))*vec3<f32>(1.055)-vec3<f32>(0.055),v*vec3<f32>(12.92),vec3<f32>(v<=vec3<f32>(0.0031308)));')
-      .replace('color*(0.983729*color+0.4329510)', 'color*((color+0.4329510)*0.983729)')
-      .replace('15.5*x4*x2-40.14*x4*color+31.96*x4-6.868*x2*color+0.4298*x2+0.1191*color-0.00232',
-        '(15.5*(x4*x2)-40.14*(x4*color))+((31.96*x4-6.868*(x2*color))+(0.4298*x2+(0.1191*color-0.00232)))')
-      .replace('x-6.25*x*x', 'x-6.25*(x*x)')
-      .replace('let d=0.24;', 'let d=1.0-0.76;')
-      .replace('(peak+d-0.76)', '(peak+(d-0.76))') : ANIMATION_OUTPUT_WGSL;
-    const code = shader.replace(
-      "output_alpha: u32 }",
-      outputColorMatrix ? "output_alpha: u32, output_matrix: mat3x3<f32> }" : "output_alpha: u32 }",
-    ).replace(
-      "// OUTPUT_GAMUT",
-      outputColorMatrix ? "color=info.output_matrix*color;" : "",
-    ).replace(
-      "// OUTPUT_TRANSFER",
-      outputColorSpace === "srgb" ? "color=linear_to_srgb(color);" : "",
-    ).replace(
-      "// ATTACHMENT_TRANSFER:",
-      format.endsWith("-srgb") ? "color=srgb_to_linear(color); //" : "//",
-    );
+    const code = buildAnimationOutputWgsl({
+      format,
+      outputColorSpace,
+      outputColorMatrix,
+      sourceOutput: options.sourceOutput === true,
+      dither,
+    });
     const compiled = checked(() => {
       const module = device.createShaderModule({ label: "Animation HDR output", code });
       layout = device.createBindGroupLayout({

@@ -61,6 +61,7 @@ import {createThreeOcclusionQueries} from './three_occlusion_queries.mjs';
 import {assertThreeNativeTargetWrite, captureThreeShadowMaterialState} from './three_node_shadows.mjs';
 import {createThreeNodeBackgrounds} from './three_node_background.mjs';
 import {createThreeSceneRaster} from './three_scene_raster.mjs';
+import {resolveVisualPreset, visualPresetProvenance} from './visual_preset.mjs';
 // r186 src/renderers/webgpu/utils/WebGPUConstants.js GPUFeatureName values.
 const R186_GPU_FEATURES = ['core-features-and-limits', 'depth-clip-control', 'depth32float-stencil8', 'texture-compression-bc',
   'texture-compression-bc-sliced-3d', 'texture-compression-etc2', 'texture-compression-astc', 'texture-compression-astc-sliced-3d',
@@ -167,7 +168,9 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
   if (!classOptions || typeof classOptions !== 'object' || Array.isArray(classOptions)) fail('OPTIONS', 'Expected class options');
   const {gpu: defaultGpu, maxDraws = 16384, maxBindings = 16384, scene: sceneLimits = {}, exactBackend = null,
     maxTransferBytes = 128 * 1024 * 1024, maxTransfers = 64, maxPendingRenders = MAX_PENDING, targetTextureFlipY = false,
-    nodePrograms = {}} = classOptions;
+    nodePrograms = {}, visualPreset = 'parity'} = classOptions;
+  const resolvedVisualPreset = resolveVisualPreset(visualPreset);
+  const visualPresetInfo = visualPresetProvenance(resolvedVisualPreset);
   // Budgets of the native node program owner (see createThreeNodePrograms).
   // Its program count follows maxBindings unless named here; an unnamed
   // budget keeps that owner's default. Unknown names are refused, not ignored.
@@ -431,7 +434,15 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
           'readbackBuffersSize', 'renderTargets', 'storageAttributes', 'storageAttributesSize', 'textures', 'texturesSize',
           'uniformBuffers', 'uniformBuffersSize', 'total'].map(key => [key, 0])),
         // F3D's own namespace: native submissions are not source draw counts.
-        f3d: {route: 'general-webgpu', deferredRenders: 0, presentedRenders: 0, offscreenRenders: 0, nativeDrawCalls: 0, preparations: 0},
+        f3d: {
+          route: 'general-webgpu',
+          deferredRenders: 0,
+          presentedRenders: 0,
+          offscreenRenders: 0,
+          nativeDrawCalls: 0,
+          preparations: 0,
+          visualPreset: visualPresetInfo,
+        },
         memoryMap: new WeakMap(),
         reset() {
           this.render.drawCalls = this.render.frameCalls = this.compute.frameCalls = 0;
@@ -1322,7 +1333,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       // private floating-point framebuffer immediately preceding this pass.
       if (outputProfile?.sourceCanvasOutput && frame.loadOp === 'load') frame.clearColor = [0, 0, 0, 0];
       if (target && !this._shaderEncodedOutput) {
-        frame.clearAttachmentsBeforeScissor = true;
+        if (!clearOnly) frame.clearAttachmentsBeforeScissor = true;
         const context = inspectThreeMRT(THREE, this);
         // The source background overrides the ordinary primary clear before
         // MRT defaults are selected. Capture it now, before queued preparation
