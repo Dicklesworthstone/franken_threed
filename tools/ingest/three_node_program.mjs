@@ -1870,6 +1870,12 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
         [material.useClearcoat, material.useSheen, material.useIridescence, material.useAnisotropy, material.useRetroreflection,
           material.useTransmission, material.useDispersion] : null]);
   }
+  // RenderObject.getMaterialCacheKey() for a cached per-object draw. Its render
+  // context and clipping parts are constant within one cached entry (keyOf keys
+  // both), so they are left out of this comparison.
+  function sourceMaterialKey(material, object) {
+    return threeNodeBuilderMaterialKey(three, renderer, object, material, 0, '');
+  }
   function retire(entry) {
     if (!entries.delete(entry)) return;
     const state = nodeStates.get(entry.descriptor);
@@ -2227,7 +2233,19 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     // previous texture. All graph, layout and sampler checks still participate.
     let morphKey = morphSignature === null ? null : previousState?.materialVersion === material.version
       ? previousState.morphConstructionKey : morphConstructionKey(material, object.geometry);
-    const version = retainedPrecision || morphSignature !== null && previousState && morphKey !== null && morphKey === previousState.morphConstructionKey
+    // An override material is written by the renderer itself: r186 copies each
+    // object's alphaTest, alphaMap, side and position/depth nodes onto it before
+    // the draw and never restores alphaTest, so its version moves on every
+    // cutout/opaque transition with no application change. For those moves
+    // follow RenderObjects.get(): compare the draw's initial material cache key
+    // with a fresh one and keep the program when they match. An application's
+    // own needsUpdate still rebuilds per-object draws, as before.
+    const overrideDraw = material.isShadowPassMaterial === true || context.scene?.overrideMaterial === material;
+    const sourceKeyRetained = overrideDraw && !retainedPrecision && morphSignature === null && !previous?.sharedBuilder &&
+      previousState?.sourceMaterialKey != null && previousState.materialVersion !== preparedMaterial.version &&
+      sourceMaterialKey(preparedMaterial, object) === previousState.sourceMaterialKey;
+    const version = retainedPrecision || sourceKeyRetained ||
+      morphSignature !== null && previousState && morphKey !== null && morphKey === previousState.morphConstructionKey
       ? previousState.materialVersion : preparedMaterial.version;
     const reuseKey = previous && previous.key !== key && (filtering || side !== preparedMaterial.side || version !== preparedMaterial.version || retainedPrecision)
       ? keyOf(preparedMaterial, object, context, lights, environment,
@@ -2250,6 +2268,10 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     if (morphSignature !== null && previousState?.materialVersion === material.version)
       morphKey = morphConstructionKey(material, object.geometry);
     if (entries.size - (previous ? 1 : 0) >= maxPrograms) fail('LIMIT', 'Native node program capacity exceeded');
+    // RenderObject takes its initialCacheKey before building, as here.
+    const constructionMaterialKey = !construction && morphSignature === null &&
+      (material.isShadowPassMaterial === true || context.scene?.overrideMaterial === material)
+      ? sourceMaterialKey(preparedMaterial, object) : null;
     // setup() itself may filter a PMREM source. An existing stale atlas must
     // reach the first draw's ordered preparation boundary through its cached
     // graph, rather than being rewritten while another graph is constructed.
@@ -2555,6 +2577,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       integerTextures: textureNodes.some(node => integerTextureType(node.value)),
       storageTextures: textureNodes.some(node => node.isStorageTextureNode),
       textureNodes, textureReferences, textureFiltering, textureMappings, materialVersion: material.version,
+      sourceMaterialKey: constructionMaterialKey,
       materialSide: preparedMaterial.side, sidePass: context.sidePass === true,
       textureSignature: signature, materialMapSignature: materialMapSignature(material),
       storageNodes, storageSignature: storageKey, uniformNodes, skinUniforms, uniformSignature: uniformKey,

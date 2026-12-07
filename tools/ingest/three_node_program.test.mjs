@@ -2851,3 +2851,38 @@ test('public matrix attributes reject unsupported layouts and replaced arrays be
   assert.throws(() => f.owner.captureDraw(descriptor, f.context), {code: 'THREE_NODE_PROGRAM_ATTRIBUTE'});
   assert.throws(f.compile, {code: 'THREE_NODE_PROGRAM_ATTRIBUTE'}); assert.equal(updates, 0);
 });
+for (const override of ['shadow', 'scene'])
+test(`a ${override} override whose alphaTest crosses zero and back between draws keeps each draw program`, t => {
+  // r186 copies each caster's alphaTest onto the shared override and does not
+  // restore it, so the override's version moves on every cutout/opaque
+  // transition. RenderObjects keeps each object's builder while its material
+  // cache key is unchanged; so must the native owner.
+  const f = rig(t), material = f.material;
+  if (override === 'shadow') material.isShadowPassMaterial = true; else f.scene.overrideMaterial = material;
+  const cutout = new THREE.Mesh(new THREE.PlaneGeometry(), material);
+  f.scene.add(cutout); cutout.updateMatrixWorld();
+  const cutoutContext = {...f.context, object: cutout};
+  const draw = (object, context, alphaTest) => { material.alphaTest = alphaTest; return f.owner.compile(material, object, context); };
+  const plain = draw(f.object, f.context, 0), clipped = draw(cutout, cutoutContext, .5);
+  assert.notEqual(plain, clipped);
+  assert.match(clipped.fragment, /discard/);
+  const versions = [];
+  for (let pass = 0; pass < 6; pass++) {
+    assert.equal(draw(f.object, f.context, 0), plain, `pass ${pass}: the opaque draw keeps its program`);
+    assert.equal(draw(cutout, cutoutContext, .5), clipped, `pass ${pass}: the cutout draw keeps its program`);
+    versions.push(material.version);
+  }
+  assert.ok(versions[5] - versions[0] >= 10, 'every pass moved the shared version');
+  assert.equal(f.owner.diagnostics.programs, 2);
+  // Real changes still rebuild: a different graph, and a property the source key reads.
+  material.colorNode = N.vec3(1, 0, 0); material.needsUpdate = true;
+  const regraphed = draw(f.object, f.context, 0);
+  assert.notEqual(regraphed, plain);
+  material.toneMapped = !material.toneMapped; material.needsUpdate = true;
+  assert.notEqual(draw(f.object, f.context, 0), regraphed, 'a keyed material property rebuilds');
+});
+test('an ordinary material still rebuilds on every needsUpdate, even when restored', t => {
+  const f = rig(t), d = f.compile();
+  f.material.transparent = true; f.material.transparent = false; f.material.needsUpdate = true;
+  assert.notEqual(f.compile(), d, 'application invalidations keep their rebuild');
+});
