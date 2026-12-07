@@ -1759,9 +1759,10 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
         Object.getPrototypeOf(object) !== three.Mesh.prototype && !instanceExtension && !skinExtension && !batchExtension && !primitiveExtension ||
         object.geometry.isInstancedBufferGeometry && !instancedGeometryExtension ||
         // Morph.js owns the target atlas, influence uniforms and captured
-        // per-instance weight texture. The source instance UUID key above
-        // keeps those bindings with their matrix/color owner across reuse.
-        Object.keys(object.geometry.morphAttributes).length && (!extension ||
+        // per-instance weight texture. Geometry setup keeps this same source
+        // morph owner; generated attributes must not replay its construction.
+        // The instance UUID key keeps weights with their matrix/color owner.
+        Object.keys(object.geometry.morphAttributes).length && (!materialProfile ||
           !instanceExtension && object.count > 1 && object.morphTexture != null) || !extension && object.receiveShadow ||
         !extension && prepared.transparent || prepared.wireframe && (!extension || namedGeometry) || !extension && prepared.useTransmission ||
         !extension && !geometrySetup && prepared.lights !== true || prepared.isShadowPassMaterial === true ||

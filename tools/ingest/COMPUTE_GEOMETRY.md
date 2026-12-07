@@ -54,6 +54,27 @@ Compute-authored indices, integer vertex fetch and repeated instance divisors
 must not be inferred from Float32 vertex-buffer support. Shader storage reads
 through authored node-material slots use the separate profile below.
 
+## Geometry computation with morph animation
+
+Lazy `geometryNode` functions and custom compute-node setup can compose with
+ordinary position/normal morph targets on meshes, skinned meshes and instanced
+meshes. The generated vertex streams retain the compute allocation while the
+pinned source morph implementation owns its target atlas, influence uniforms
+and per-instance weight texture. Use the source-deformed `positionLocal` in an
+authored position expression when that expression must preserve morphing and
+skinning.
+
+Queued draws retain their accepted morph weights and generated buffers. Weight
+changes do not reconstruct the geometry graph; source material keys and disposal
+control reconstruction. The existing restrictions on shadow receiving and
+transmission in the shared geometry-construction profile remain in place.
+
+`three_renderer_geometry_compute.test.mjs` compares graphics and compute WGSL
+with the pinned source, exercises queued ordinary and per-instance weights, and
+checks target invalidation and disposal. Its recording device verifies command
+ordering and resource contents; it does not establish browser pixel parity or
+hardware performance.
+
 ## Grouped compute submission and callback ordering
 
 `renderer.compute([first, second])` records one compute pass and submits it once,

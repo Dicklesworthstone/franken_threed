@@ -729,12 +729,136 @@ test(`${custom ? 'custom' : 'lazy'} lit geometry compute captures queued map, fo
   assert.equal(f.renderer._nodeCaptureBytes, 0);
 });
 
-test('shaded geometry compute keeps unsupported receiver, morph and transmission construction outside its profile', async t => {
-  for (const feature of ['receiver', 'morph', 'transmission']) {
+function morphGeometry(f, kind = 'Mesh') {
+  if (kind !== 'Mesh') deformingGeometryObject(f, kind);
+  const geometry = f.object.geometry;
+  geometry.morphAttributes.position = [.25, .75].map(offset => {
+    const attribute = geometry.attributes.position.clone();
+    for (let index = 0; index < attribute.count; index++) attribute.setZ(index, attribute.getZ(index) + offset);
+    return attribute;
+  });
+  geometry.morphAttributes.normal = [.125, .375].map(offset => {
+    const attribute = geometry.attributes.normal.clone();
+    for (let index = 0; index < attribute.count; index++) attribute.setY(index, attribute.getY(index) + offset);
+    return attribute;
+  });
+  geometry.morphTargetsRelative = kind === 'InstancedMesh';
+  f.object.updateMorphTargets(); f.object.morphTargetInfluences = [.125, .375];
+  if (kind === 'InstancedMesh') {
+    f.object.setMorphAt(0, {morphTargetInfluences: [.125, .375]});
+    f.object.setMorphAt(1, {morphTargetInfluences: [.25, .5]});
+    f.object.morphTexture.needsUpdate = true;
+    f.object.morphTargetInfluences = undefined;
+  }
+}
+
+for (const kind of ['Mesh', 'SkinnedMesh', 'InstancedMesh']) for (const custom of [false, true])
+test(`${custom ? 'custom' : 'lazy'} geometry compute composes with ${kind} morphs and queued weights`, async t => {
+  const reference = fixture(t, {background: false}), candidate = fixture(t, {background: false});
+  const setup = custom ? customGeneratedGeometry : jelly;
+  for (const f of [reference, candidate]) morphGeometry(f, kind);
+  const expected = setup(reference), actual = setup(candidate);
+  for (const f of [reference, candidate]) {
+    // Consume the source-deformed position: replacing it with the generated
+    // attribute alone would erase the morph/skinning effect under test.
+    f.material.positionNode = N.positionLocal.add(N.attribute('storagePosition').mul(.125));
+    t.after(() => f.object.morphTexture?.dispose());
+  }
+  await reference.renderer.init(); await candidate.renderer.init();
+  const source = sourceGeometryPrograms(t, reference), graphics = source.use().state;
+  const compute = source.nodes.getForCompute(expected.kernels[0]);
+  let steps = 0;
+  candidate.device.onCompute = pass => {
+    if (pass.pipeline.compute.module.label === 'geometry-step') new Float32Array(storage(pass)[0].data).fill(++steps * .25);
+  };
+  candidate.renderer.render(candidate.scene, candidate.camera); await drain(candidate.renderer);
+  const first = packets(candidate)[0], descriptor = first.binding.nodeProgram;
+  const canonical = code => code.replace(/NodeBuffer_\d+/g, 'NodeBuffer');
+  assert.equal(canonical(descriptor.vertex), canonical(graphics.vertexShader));
+  assert.equal(canonical(descriptor.fragment), canonical(graphics.fragmentShader));
+  assert.match(descriptor.vertex, /textureLoad/);
+  assert.equal(canonical(candidate.computes.find(pass => pass.pipeline.compute.module.label === 'geometry-step').pipeline.compute.module.code),
+    canonical(compute.computeShader));
+  const saved = first.nodeUniforms.map(bytes => bytes.slice());
+  if (kind === 'InstancedMesh') {
+    candidate.object.setMorphAt(0, {morphTargetInfluences: [.625, .125]});
+    candidate.object.setMorphAt(1, {morphTargetInfluences: [.75, .25]});
+    candidate.object.morphTexture.needsUpdate = true;
+  } else candidate.object.morphTargetInfluences = [.625, .125];
+  candidate.renderer._nodes.nodeFrame.update(); candidate.renderer.render(candidate.scene, candidate.camera);
+  candidate.object.morphTargetInfluences?.fill(99);
+  if (kind === 'InstancedMesh') candidate.object.morphTexture.image.data.fill(99);
+  await drain(candidate.renderer); await candidate.renderer.waitForGPU();
+  const second = packets(candidate)[1];
+  assert.equal(second.binding.nodeProgram, descriptor, 'live weights retain source geometry construction');
+  assert.equal(actual.builds, 1); assert.equal(actual.initializations, 1);
+  assert.deepEqual(first.nodeUniforms, saved, 'later weights cannot mutate accepted uniforms');
+  const values = packet => packet.nodeUniforms.flatMap(bytes => [...new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4)]);
+  assert.ok(!values(second).includes(99), 'deferred submission keeps the accepted source weights');
+  if (kind === 'InstancedMesh') {
+    const weights = candidate.uploads.filter(upload => upload.texture.width === 3 && upload.texture.height === 2);
+    assert.deepEqual(weights.map(upload => [...new Float32Array(upload.bytes.buffer)]),
+      [[1, .125, .375, 1, .25, .5], [1, .625, .125, 1, .75, .25]]);
+  } else {
+    assert.ok(values(first).includes(.375)); assert.ok(values(second).includes(.625));
+    assert.notDeepEqual(second.nodeUniforms, saved);
+  }
+  const gpu = storage(candidate.computes.find(pass => pass.pipeline.compute.module.label === 'geometry-step'))[0];
+  assert.ok(draws(candidate).every(draw => [...draw.streams.values()].includes(gpu)));
+  assert.deepEqual(draws(candidate).map(draw => new Float32Array(draw.contents.get(gpu).buffer)[0]), [.25, .5]);
+  assert.deepEqual(candidate.events, ['geometry-init', 'geometry-step', 'render', 'geometry-step', 'render']);
+  assert.equal(candidate.renderer._nodeCaptureBytes, 0);
+});
+
+for (const custom of [false, true])
+test(`${custom ? 'custom' : 'lazy'} geometry morph construction follows source target keys and disposal`, async t => {
+  const reference = fixture(t, {background: false}), candidate = fixture(t, {background: false});
+  for (const f of [reference, candidate]) morphGeometry(f);
+  const setup = custom ? customGeneratedGeometry : jelly, expected = setup(reference), actual = setup(candidate);
+  for (const f of [reference, candidate]) f.material.positionNode = N.positionLocal.add(N.attribute('storagePosition').mul(.125));
+  await reference.renderer.init(); await candidate.renderer.init();
+  const source = sourceGeometryPrograms(t, reference);
+  const compare = () => {
+    const state = source.use().state, descriptor = compileGeometry(candidate);
+    assert.equal(actual.builds, expected.builds, 'source construction boundaries govern geometry setup');
+    const canonical = code => code.replace(/NodeBuffer_\d+/g, 'NodeBuffer');
+    assert.equal(canonical(descriptor.vertex), canonical(state.vertexShader));
+    assert.equal(canonical(descriptor.fragment), canonical(state.fragmentShader));
+    return {state, descriptor};
+  };
+  const first = compare();
+  for (const f of [reference, candidate]) {
+    f.object.morphTargetInfluences = [.625, .125]; f.object.geometry.morphTargetsRelative = true;
+    f.renderer.info.calls++;
+  }
+  assert.equal(compare().state, first.state, 'weight and relative-mode changes keep source construction');
+  // The first invalidation sees the attribute added by geometry setup in the
+  // source material key. Compare that real reconstruction before testing a
+  // version-only update of the resulting stable layout.
+  for (const f of [reference, candidate]) { f.material.needsUpdate = true; f.renderer.info.calls++; }
+  const versioned = compare();
+  for (const f of [reference, candidate]) { f.material.needsUpdate = true; f.renderer.info.calls++; }
+  assert.equal(compare().state, versioned.state);
+  for (const f of [reference, candidate]) {
+    f.object.geometry.morphAttributes.position[0] = f.object.geometry.morphAttributes.position[0].clone();
+    f.renderer.info.calls++;
+  }
+  assert.equal(compare().state, versioned.state, 'target identity changes wait for source material invalidation');
+  for (const f of [reference, candidate]) { f.material.needsUpdate = true; f.renderer.info.calls++; }
+  const replaced = compare();
+  assert.notEqual(replaced.state, versioned.state); assert.notEqual(replaced.descriptor, versioned.descriptor);
+  for (const f of [reference, candidate]) { f.object.geometry.dispose(); f.renderer.info.calls++; }
+  assert.equal(compare().state, replaced.state, 'geometry residency disposal retains the source morph graph');
+  for (const f of [reference, candidate]) { f.material.dispose(); f.renderer.info.calls++; }
+  assert.notEqual(compare().state, replaced.state, 'material disposal releases the source construction');
+  assert.equal(actual.initializations, 0); assert.equal(candidate.computes.length, 0);
+});
+
+test('shaded geometry compute keeps unsupported receiver and transmission construction outside its profile', async t => {
+  for (const feature of ['receiver', 'transmission']) {
     const f = shadedGeometry(t, fixture(t, {background: false}), 'combined', T.MeshPhysicalNodeMaterial);
     const state = customGeneratedGeometry(f);
     if (feature === 'receiver') f.object.receiveShadow = true;
-    else if (feature === 'morph') { f.object.geometry.morphAttributes.position = [f.object.geometry.attributes.position.clone()]; f.object.updateMorphTargets(); }
     else f.material.transmission = .5;
     await f.renderer.init();
     assert.throws(() => compileGeometry(f), {code: 'THREE_NODE_PROGRAM_STORAGE'}, feature);
