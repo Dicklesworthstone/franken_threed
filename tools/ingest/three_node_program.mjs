@@ -2741,9 +2741,26 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     for (const key of ['frameId', 'time', 'deltaTime']) if (context[key] !== undefined) frame[key] = context[key];
     try { return run(); } finally { Object.assign(frame, previous); }
   }
+  // The PMREM inputs a full check accepted during this render: identity,
+  // version, mapping and orientation flags, and the generator's target size.
+  // Within a render, an unchanged entry needs no second source inspection.
+  const pmremInputs = new WeakMap();
+  const pmremInputKey = (nodes, renderId) => {
+    const key = [renderId];
+    for (const node of nodes) {
+      const value = node.value, target = node._generator?._pingPongRenderTarget ?? null;
+      key.push(value, value?.version, value?.mapping, value?.isRenderTargetTexture === true, value?.isPMREMTexture === true,
+        target, target?.width, target?.height);
+    }
+    return key;
+  };
   function checkPMREM(state, versions = true) {
-    if (pmremSignature(state.pmremNodes) !== state.pmremSignature)
-      fail('CHANGED', 'Native PMREM input identity or sampling orientation changed; compile the graph again');
+    const key = pmremInputKey(state.pmremNodes, frame.renderId), accepted = pmremInputs.get(state);
+    if (!accepted || accepted.length !== key.length || key.some((value, i) => !Object.is(value, accepted[i]))) {
+      if (pmremSignature(state.pmremNodes) !== state.pmremSignature)
+        fail('CHANGED', 'Native PMREM input identity or sampling orientation changed; compile the graph again');
+      pmremInputs.set(state, key);
+    }
     if (versions) {
       if (!state.sharedBuilder) assertEnvironmentVersion(state.environment);
       for (const node of state.pmremNodes) assertEnvironmentVersion(node.value);
