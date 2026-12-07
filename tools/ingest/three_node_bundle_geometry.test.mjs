@@ -34,6 +34,27 @@ test('bundle geometry shares unchanged generations across captures and freezes s
   a.release(); b.release(); c.release();
 });
 
+test('a capture reports only the bytes it uploaded, once; resident generations report nothing', t => {
+  const owner = histories(t), source = geometry();
+  const first = owner.capture(source, 1);
+  assert.equal(first.takeUploadedBytes(), 36);
+  assert.equal(first.takeUploadedBytes(), 0, 'a capture takes its upload once');
+  const resident = owner.capture(source, 2), kept = first.retain();
+  assert.equal(resident.takeUploadedBytes(), 0, 'an unchanged generation stays resident');
+  assert.equal(kept.takeUploadedBytes(), 0, 'a retained lease carries no upload');
+  source.attributes.position.array[0] = 3; source.attributes.position.needsUpdate = true;
+  const mutated = owner.capture(source, 3);
+  assert.equal(mutated.takeUploadedBytes(), 36, 'a mutated generation is a new upload');
+  // Two geometries sharing one attribute in one render upload it once.
+  const shared = new T.Float32BufferAttribute([0, 0, 0, 1, 0, 0, 0, 1, 0], 3);
+  const a = new T.BufferGeometry().setAttribute('position', shared), b = new T.BufferGeometry().setAttribute('position', shared);
+  const viewA = owner.capture(a, 4), viewB = owner.capture(b, 4);
+  assert.equal(viewA.takeUploadedBytes() + viewB.takeUploadedBytes(), 36);
+  // The history budget still charges each generation once, whoever holds it.
+  assert.equal(owner.diagnostics.allocatedBytes, 36 * 3);
+  for (const lease of [first, resident, kept, mutated, viewA, viewB]) lease.release();
+});
+
 test('source version increases, partial ranges and DynamicDrawUsage obey one upload per render', t => {
   const owner = histories(t), source = geometry(), attribute = source.attributes.position;
   attribute.addUpdateRange(0, 1);

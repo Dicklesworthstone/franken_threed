@@ -43,9 +43,13 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
       variants.delete(key); dropView(oldest);
     }
   }
-  function lease(view) {
-    view.refs++; let released = false;
+  // A capture that created generations owns their upload until its fence: the
+  // first capture to take this lease's uploaded bytes is charged for them once.
+  // Resident generations are already charged once, to this history's budget.
+  function lease(view, uploadedBytes = 0) {
+    view.refs++; let released = false, uploaded = uploadedBytes;
     return Object.freeze({geometry: view.geometry, bytes: view.bytes,
+      takeUploadedBytes() { const taken = uploaded; uploaded = 0; return taken; },
       // A retired program's wrapper can still name a view retained by a bundle.
       retain() { if (view.refs === 0) reject('RELEASED', 'Bundle geometry view has retired'); return lease(view); },
       refreshUploaded(sameResidency = false) {
@@ -181,6 +185,7 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
     if (geometry.index) selection.push({name: null, ...inspectIndex(geometry.index, captureIndexAttribute), promoted: null});
     const unique = new Map(selection.filter(source => !source.gpu).map(source => [source.owner, source]));
     let addedBytes = 0;
+    const created = new Set();
     for (const source of unique.values()) {
       const record = owners.get(source.owner);
       if (record?.generation && (record.type !== source.array.constructor || record.length !== source.array.length))
@@ -238,6 +243,7 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
         const residency = first ? {} : record.generation?.residency;
         if (record.generation) drop(record.generation);
         record.generation = {array, refs: 1, residency}; allocatedBytes += array.byteLength; record.version = source.owner.version;
+        created.add(record.generation);
         record.type = source.array.constructor; record.length = source.array.length;
       }
       record.renderId = renderId;
@@ -288,7 +294,9 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
     }
     const view = makeView(state, selected, range, vertexCount, geometry.isInstancedBufferGeometry === true, key);
     rememberView(view);
-    return lease(view);
+    let uploadedBytes = 0;
+    for (const generation of view.generations) if (created.has(generation)) uploadedBytes += generation.array.byteLength;
+    return lease(view, uploadedBytes);
   }
   function makeView(state, selected, range, vertexCount, instanced, key) {
     const privateOwners = new Map(), capturedAttributes = {}; let index = null;

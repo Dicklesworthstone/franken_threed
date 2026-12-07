@@ -731,7 +731,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
           // callbacks added later therefore see the same uploaded generations,
           // including when this fixed draw is still waiting for its pipeline.
           const lease = bundles.captureGeometry(source, null, renderId);
-          bundleGeometries.push(lease); charge(lease.bytes);
+          bundleGeometries.push(lease); charge(lease.takeUploadedBytes());
           view = Object.freeze({source, geometry: lease.geometry,
             groups: Object.freeze(source.groups.map(group => Object.freeze({...group})))});
           captured.set(source, view);
@@ -1067,7 +1067,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     if (owners.some(owner => fixedAttributeHistory.get(renderer)?.has(owner)))
       fail('CHANGED', 'Public node attributes cannot migrate an uncaptured fixed upload history');
   }};
-  const textureUses = [], storageUses = [], vertexStorageUses = [], bundleGeometries = [], chargedGeometry = new Set(), deferredHookBindings = [];
+  const textureUses = [], storageUses = [], vertexStorageUses = [], bundleGeometries = [], deferredHookBindings = [];
   const vertexUploads = new Map();
   const captureVertexAttribute = (attribute, view, index = false) => {
     // A cold source selection runs after updateBefore, which can promote an
@@ -1157,10 +1157,11 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
         // Each accepted render needs an independent lifetime for that view.
         draw.bundleGeometry = captured.refreshType !== undefined ? captured.bundleGeometry.retain() : captured.bundleGeometry;
         bundleGeometries.push(draw.bundleGeometry);
-        if (!chargedGeometry.has(draw.bundleGeometry.geometry)) {
-          chargedGeometry.add(draw.bundleGeometry.geometry); bytes += draw.bundleGeometry.bytes;
-          if (bytes > maxUniformBytes) fail('LIMIT', 'Native geometry exceeds the pending capture byte budget');
-        }
+        // Resident generations are charged once, to the geometry history that
+        // owns them. A capture is charged only for the bytes it uploaded, held
+        // until its fence; overlapping captures never count them again.
+        bytes += captured.bundleGeometry.takeUploadedBytes();
+        if (bytes > maxUniformBytes) fail('LIMIT', 'Native geometry exceeds the pending capture byte budget');
       }
       const capturedGeometry = draw.bundleGeometry?.geometry ?? captured.programGeometry;
       if (capturedGeometry) {
@@ -1625,7 +1626,8 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       if (!draw.nodeSharedGeometry) continue;
       const geometry = draw.bundleGeometry?.refreshUploaded(true);
       if (!geometry) continue;
-      bundleGeometries.push(geometry); bytes += geometry.bytes;
+      // Refreshed views reuse generations another draw already uploaded.
+      bundleGeometries.push(geometry); bytes += geometry.takeUploadedBytes();
       if (bytes > maxUniformBytes) fail('LIMIT', 'Native geometry exceeds the pending capture byte budget');
       const binding = Object.freeze({...draw.binding, programGeometry: geometry.geometry});
       compiledBindings.delete(draw.binding); compiledBindings.add(binding);

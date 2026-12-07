@@ -393,6 +393,20 @@ test('alternating cameras keep each other\'s native draws resident between passe
   assert.equal(f.renderer._nodeCaptureBytes, 0);
 });
 
+test('queued captures charge a resident mesh\'s vertex bytes once, to the capture that uploaded them', async t => {
+  const f = await gpuFixture(t), material = new T.MeshBasicNodeMaterial(); material.colorNode = T.TSL.color(0xffffff);
+  const geometry = new T.SphereGeometry(1, 96, 48); f.scene.add(new T.Mesh(geometry, material));
+  const positionBytes = geometry.attributes.position.array.byteLength;
+  f.renderer.render(f.scene, f.camera);
+  const first = f.renderer._nodeCaptureBytes;
+  f.renderer.render(f.scene, f.camera);
+  const second = f.renderer._nodeCaptureBytes - first;
+  assert.ok(first >= positionBytes, `the first capture holds its upload: ${first} B`);
+  assert.ok(second < positionBytes / 8, `the second capture does not charge the resident mesh again: ${second} B`);
+  await f.renderer.waitForGPU();
+  assert.equal(f.renderer._nodeCaptureBytes, 0);
+});
+
 test('a residency that needs the geometry budget displaces retained draws of other cameras', async t => {
   const native = () => { const material = new T.MeshBasicNodeMaterial(); material.colorNode = T.TSL.color(0xffffff); return material; };
   const aim = x => { const camera = new T.PerspectiveCamera(50, 1, .1, 100); camera.position.set(x, 0, 5); camera.lookAt(x, 0, 0); return camera; };
