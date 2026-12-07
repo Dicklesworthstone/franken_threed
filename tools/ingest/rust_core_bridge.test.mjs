@@ -136,6 +136,10 @@ test('RustCoreWebGpuBridge enforces 3-frame staging ring & passes Red-A/Blue-B c
             this.lastMeta = [slot, off, alen, list.length];
             return bytes;
           }
+          acknowledge_staging_upload(epoch, offset) {
+            if (epoch !== this.activeEpoch || offset !== this.lastMeta[1]) throw new Error('stale upload');
+          }
+          invalidate_scene_uploads() { this.nodes.forEach((_, id) => this.dirty.add(id)); }
           stage_uniform_slice(len) {
             this.calls++;
             return this._alloc(len);
@@ -175,9 +179,9 @@ test('RustCoreWebGpuBridge enforces 3-frame staging ring & passes Red-A/Blue-B c
         });
 
         // 1. Add 3 scene nodes and flush all 3 in ONE bulk staging write
-        const n0 = bridge.addNode(-1, 1, 2, 3, 0, 0, 0, 1, 1, 1, 1, 1);
-        const n1 = bridge.addNode(n0, 4, 5, 6, 0, 0, 0, 1, 1, 1, 1, 1);
-        const n2 = bridge.addNode(-1, -1, 0, 2, 0, 0, 0, 1, 1, 1, 1, 1);
+        const n0 = bridge.addNode(-1, [1, 2, 3], [0, 0, 0, 1], [1, 1, 1]);
+        const n1 = bridge.addNode(n0, [4, 5, 6], [0, 0, 0, 1], [1, 1, 1]);
+        const n2 = bridge.addNode(-1, [-1, 0, 2], [0, 0, 0, 1], [1, 1, 1]);
 
         const frame = bridge.beginFrame();
         const xformUpload = bridge.flushDirtyTransformsToStaging();

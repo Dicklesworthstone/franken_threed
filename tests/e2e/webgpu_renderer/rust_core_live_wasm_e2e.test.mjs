@@ -95,9 +95,9 @@ test('LIVE compiled f3d_runtime_bg.wasm executes f3d-scene + f3d-gpu 3-frame sta
         });
 
         // Build 3-node scene graph inside compiled Rust f3d-scene::SceneState
-        const root = bridge.addNode(-1, 10, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1.0);
-        const child = bridge.addNode(root, 0, 5, -2, 0, 0, 0, 1, 1, 1, 1, 0.5);
-        const untouched = bridge.addNode(-1, -4, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1.0);
+        const root = bridge.addNode(-1, [10, 0, 0], [0, 0, 0, 1], [1, 1, 1], 1.0);
+        const child = bridge.addNode(root, [0, 5, -2], [0, 0, 0, 1], [1, 1, 1], 0.5);
+        const untouched = bridge.addNode(-1, [-4, 0, 0], [0, 0, 0, 1], [1, 1, 1], 1.0);
 
         // Frame 1: all 3 nodes dirty -> ONE bulk writeBuffer (144 bytes) into staging slot 0
         bridge.beginFrame();
@@ -151,7 +151,7 @@ test('LIVE compiled f3d_runtime_bg.wasm executes f3d-scene + f3d-gpu 3-frame sta
 
         // Frame 2: mutate ONLY root -> Rust dirty-root bitset packs ONLY [root, child] (96 bytes), skipping untouched!
         bridge.beginFrame();
-        bridge.setTrs(root, 20, 0, 0, 0, 0, 0, 1, 1, 1, 1);
+        bridge.setTrs(root, [20, 0, 0], [0, 0, 0, 1], [1, 1, 1]);
         const f2Upload = bridge.flushDirtyTransformsToStaging();
         const readXform2 = device.createBuffer({ size: 96, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
         const enc2 = device.createCommandEncoder();

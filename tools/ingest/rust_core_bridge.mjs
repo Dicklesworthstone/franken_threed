@@ -1,24 +1,48 @@
 /**
- * Production Single-Instance Rust/Wasm + 3-Frame Staging Ring Host Bridge
+ * Rust/Wasm scene transforms and ordered WebGPU staging.
  * (`tools/ingest/rust_core_bridge.mjs`).
  *
  * Connects World A (`crates/f3d-runtime` linking `f3d-core`, `f3d-math`,
  * `f3d-scene`, `f3d-graph`, `f3d-gpu`, `asupersync` inside ONE Wasm instance)
  * to World B's WebGPU execution path:
- * - Zero duplicate Asupersync instances (explicit single-instance guard).
+ * - Uses the caller's initialized Wasm module; it never instantiates another runtime.
  * - All dirty transform propagation and 48B `AffineRows` packing run in Rust/Wasm;
  *   copy-out `Uint8Array` bytes are detached from linear memory before any JS
  *   host callback or `queue.writeBuffer` call (Plan §6.6 borrow-release rule).
- * - Issues ONE bulk `queue.writeBuffer` per frame for dirty scene transforms
+ * - Issues ONE bulk `queue.writeBuffer` per capture for dirty scene transforms
  *   into the active 3-frame persistent `GPUBuffer` staging ring slot.
  * - Enforces Red-A / Blue-B queue-ordering safety via strictly disjoint 256B-aligned
  *   staging ring slices before a single `device.queue.submit()`.
- * - Records honest `info.f3d` ownership telemetry (`route: 'specialized-webgpu'`,
- *   `implementationOwner: 'rust-wasm-f3d-runtime'`, `wasmCoreCalls`, `stagingBytesUploaded`).
+ * - Encodes sparse updates into a persistent 48-byte-per-node transform table.
+ *   Copies precede their consuming draws, including multiple states in one submit.
+ * - Reports this bridge's Rust ownership, not ownership of an entire renderer.
  */
 
 export const RUST_CORE_RING_SLOTS = 3;
 export const RUST_CORE_DEFAULT_STAGING_BYTES = 65536;
+export const RUST_CORE_TRANSFORM_BYTES = 48;
+
+function uint(value, name, maximum = 0xffffffff, minimum = 0) {
+  if (!Number.isSafeInteger(value) || value < minimum || value > maximum)
+    throw new RangeError(`RUST_CORE_VALUE: ${name} is outside its integer range`);
+  return value;
+}
+
+function epochValue(value) {
+  if (typeof value === 'number') value = BigInt(uint(value, 'epoch/version', Number.MAX_SAFE_INTEGER, 1));
+  if (typeof value !== 'bigint' || value < 1n || value > 0xffffffffffffffffn)
+    throw new RangeError('RUST_CORE_VALUE: epoch/version must be a positive u64');
+  return value;
+}
+
+function transformValues(t, r, s, radius = 0) {
+  for (const [value, length] of [[t, 3], [r, 4], [s, 3]]) {
+    if ((!Array.isArray(value) && !ArrayBuffer.isView(value)) || value.length !== length ||
+        Array.from(value).some(number => typeof number !== 'number' || !Number.isFinite(number)))
+      throw new TypeError('RUST_CORE_VALUE: TRS needs finite position[3], quaternion[4] and scale[3]');
+  }
+  if (!Number.isFinite(radius) || radius < 0) throw new RangeError('RUST_CORE_VALUE: radius must be finite and nonnegative');
+}
 
 /**
  * Creates a single-instance WebGPU scene & 3-frame staging ring executor backed
@@ -35,26 +59,37 @@ export function createRustCoreWebGpuBridge({
       'RUST_CORE_MISSING_WASM: initialized f3d_runtime wasm module exporting WasmSceneCoreBridge is required',
     );
   }
-  if (!device || typeof device.createBuffer !== 'function' || typeof device.queue?.writeBuffer !== 'function') {
+  if (!device || typeof device.createBuffer !== 'function' || typeof device.queue?.writeBuffer !== 'function' ||
+      typeof device.queue?.onSubmittedWorkDone !== 'function') {
     throw new TypeError('RUST_CORE_MISSING_DEVICE: valid WebGPU GPUDevice is required');
   }
 
-  const core = new wasm.WasmSceneCoreBridge(nodeCapacity >>> 0, stagingSlotBytes >>> 0);
+  uint(nodeCapacity, 'node capacity', 0xffffffff, 1);
+  uint(stagingSlotBytes, 'staging capacity', Math.min(0xffffffff, device.limits?.maxBufferSize ?? 0xffffffff), 256);
+  if (stagingSlotBytes % 4 || (device.limits?.minUniformBufferOffsetAlignment ?? 256) > 256)
+    throw new RangeError('RUST_CORE_VALUE: staging requires four-byte sizes and at most 256-byte uniform alignment');
+  const maxSceneBytes = Math.floor(Math.min(device.limits?.maxBufferSize ?? 0xffffffff,
+    device.limits?.maxStorageBufferBindingSize ?? 0xffffffff) / RUST_CORE_TRANSFORM_BYTES) * RUST_CORE_TRANSFORM_BYTES;
+  if (maxSceneBytes < RUST_CORE_TRANSFORM_BYTES) throw new RangeError('RUST_CORE_VALUE: device cannot bind one transform');
+  const core = new wasm.WasmSceneCoreBridge(nodeCapacity, stagingSlotBytes);
   const ringBuffers = [];
-  for (let i = 0; i < RUST_CORE_RING_SLOTS; i++) {
+  try { for (let i = 0; i < RUST_CORE_RING_SLOTS; i++) {
     ringBuffers.push(
       device.createBuffer({
         label: `f3d-rust-core-staging-slot-${i}`,
         size: stagingSlotBytes,
-        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
+        usage: 64 | 128 | 8 | 4,
       }),
     );
-  }
+  } } catch (error) { for (const buffer of ringBuffers) buffer.destroy(); core.free(); throw error; }
 
   let disposed = false;
-  let nextEpoch = 1;
+  let terminalError = null;
+  let nextEpoch = 1n;
   let activeSlot = -1;
-  let activeEpoch = 0;
+  let activeEpoch = 0n;
+  let nodeCount = 0, sceneBuffer = null, sceneCapacity = 0, sceneNeedsFullUpload = true;
+  let transformCopies = [], retiredBuffers = [];
   let framesSubmitted = 0;
   let stagingUploadsTotal = 0;
   let lastFrameUploads = 0;
@@ -62,25 +97,82 @@ export function createRustCoreWebGpuBridge({
   let lastFrameBytes = 0;
 
   function ensureLive() {
+    if (terminalError) throw terminalError;
     if (disposed) throw new Error('RUST_CORE_DISPOSED: RustCoreWebGpuBridge has been disposed');
+  }
+
+  function ensureFrame() {
+    ensureLive();
+    if (activeSlot < 0) throw new Error('RUST_CORE_NO_FRAME: call beginFrame() first');
+  }
+
+  function dispose() {
+    if (disposed) return;
+    disposed = true;
+    for (const buffer of [...ringBuffers, ...retiredBuffers]) buffer.destroy();
+    sceneBuffer?.destroy();
+    retiredBuffers = []; transformCopies = [];
+    core.free();
+  }
+
+  function stop(reason) {
+    if (disposed) return;
+    terminalError = reason instanceof Error ? reason : new Error(`RUST_CORE_DEVICE_LOST: ${reason?.message ?? 'WebGPU device lost'}`);
+    dispose();
+  }
+  device.lost?.then(stop, stop);
+
+  function flush() {
+    ensureFrame();
+    // wasm-bindgen returns owned bytes. Copy before any further Wasm/host call
+    // as well, so an injected adapter cannot retain a view across memory growth.
+    const packedBytes = Uint8Array.from(core.propagate_and_pack_staging());
+    const meta = core.last_staging_meta();
+    const dirtySlots = Object.freeze(Array.from(core.last_dirty_slots()));
+    const [slot, offset, alignedLength, dirtyCount] = meta;
+    if (slot !== activeSlot || dirtyCount !== dirtySlots.length || packedBytes.byteLength !== dirtyCount * RUST_CORE_TRANSFORM_BYTES ||
+        !Number.isSafeInteger(offset) || offset < 0 || offset % 4 || offset + packedBytes.byteLength > stagingSlotBytes ||
+        alignedLength < packedBytes.byteLength || dirtySlots.some((id, i) => !Number.isInteger(id) || id < 0 || id >= nodeCount || i > 0 && id <= dirtySlots[i - 1]))
+      throw new Error('RUST_CORE_ABI: invalid transform staging descriptor');
+    const upload = Object.freeze({slot, offset, alignedLength, byteLength: packedBytes.byteLength, dirtyCount, dirtySlots,
+      buffer: ringBuffers[slot]});
+    lastFrameDirtyCount = dirtyCount;
+    if (packedBytes.byteLength) {
+      // Failed writes leave the same immutable Rust capture pending for retry.
+      device.queue.writeBuffer(upload.buffer, offset, packedBytes);
+      core.acknowledge_staging_upload(activeEpoch, offset);
+      stagingUploadsTotal++; lastFrameUploads++; lastFrameBytes += packedBytes.byteLength;
+      transformCopies.push(upload);
+    }
+    return upload;
   }
 
   return Object.freeze({
     addNode(parentIdx, t, r, s, localRadius = 1.0) {
       ensureLive();
-      return core.add_node(
-        parentIdx ?? -1,
+      transformValues(t, r, s, localRadius);
+      parentIdx ??= -1;
+      uint(parentIdx, 'parent index', Math.min(nodeCount - 1, 0x7fffffff), -1);
+      if ((nodeCount + 1) * RUST_CORE_TRANSFORM_BYTES > maxSceneBytes)
+        throw new RangeError('RUST_CORE_LIMIT: scene transform table exceeds device limits');
+      const index = core.add_node(
+        parentIdx,
         t[0], t[1], t[2],
         r[0], r[1], r[2], r[3],
         s[0], s[1], s[2],
         localRadius,
       );
+      if (index !== nodeCount) throw new Error('RUST_CORE_ABI: unexpected dense scene node index');
+      nodeCount++;
+      return index;
     },
 
     setTrs(idx, t, r, s) {
       ensureLive();
+      uint(idx, 'node index', nodeCount - 1);
+      transformValues(t, r, s);
       core.set_trs(
-        idx >>> 0,
+        idx,
         t[0], t[1], t[2],
         r[0], r[1], r[2], r[3],
         s[0], s[1], s[2],
@@ -89,45 +181,62 @@ export function createRustCoreWebGpuBridge({
 
     beginFrame() {
       ensureLive();
-      const epoch = nextEpoch++;
+      if (activeSlot >= 0) throw new Error('RUST_CORE_ACTIVE_FRAME: finish or cancel the active frame first');
+      const epoch = epochValue(nextEpoch);
       activeSlot = core.begin_frame(epoch);
+      nextEpoch++;
       activeEpoch = epoch;
       lastFrameUploads = 0;
       lastFrameDirtyCount = 0;
       lastFrameBytes = 0;
+      transformCopies = [];
       return {epoch, slot: activeSlot, buffer: ringBuffers[activeSlot]};
     },
 
     /**
      * Runs Rust/Wasm `f3d-scene` dirty transform propagation + 48B `AffineRows`
-     * packing and performs AT MOST ONE `device.queue.writeBuffer` bulk upload
-     * for all dirty transforms in this frame.
+     * packing and performs at most one bulk write per capture. Multiple captures
+     * in a frame occupy disjoint storage. A failed host write can be retried.
      */
-    flushDirtyTransformsToStaging() {
-      ensureLive();
-      if (activeSlot < 0) throw new Error('RUST_CORE_NO_FRAME: call beginFrame() before flushing');
-      // Copy-out Uint8Array detached from Wasm linear memory before calling GPU host!
-      const packedBytes = core.propagate_and_pack_staging();
-      const meta = core.last_staging_meta(); // [slot, offset, alignedLen, dirtyCount]
-      const dirtySlots = Array.from(core.last_dirty_slots());
-      lastFrameDirtyCount = meta[3];
-      if (packedBytes.byteLength === 0) {
-        return {slot: activeSlot, offset: 0, byteLength: 0, dirtyCount: 0, dirtySlots, buffer: ringBuffers[activeSlot]};
+    flushDirtyTransformsToStaging: flush,
+
+    /** Call outside a render pass, immediately before draws consuming this
+     * table. Unchanged nodes survive ring rotation. A later capture encodes
+     * later copies, so two draws in one submission can observe different TRS. */
+    encodeTransformUpdates(encoder) {
+      ensureFrame();
+      if (typeof encoder?.copyBufferToBuffer !== 'function')
+        throw new TypeError('RUST_CORE_VALUE: a live command encoder is required');
+      if (sceneNeedsFullUpload) {
+        core.invalidate_scene_uploads();
+        transformCopies = []; sceneNeedsFullUpload = false;
       }
-      const offset = meta[1];
-      device.queue.writeBuffer(ringBuffers[activeSlot], offset, packedBytes);
-      stagingUploadsTotal += 1;
-      lastFrameUploads += 1;
-      lastFrameBytes += packedBytes.byteLength;
-      return {
-        slot: activeSlot,
-        offset,
-        byteLength: packedBytes.byteLength,
-        alignedLength: meta[2],
-        dirtyCount: meta[3],
-        dirtySlots,
-        buffer: ringBuffers[activeSlot],
-      };
+      const upload = flush();
+      if (!sceneBuffer || nodeCount > sceneCapacity) {
+        const capacity = Math.min(Math.floor(maxSceneBytes / RUST_CORE_TRANSFORM_BYTES),
+          Math.max(nodeCount, nodeCapacity, sceneCapacity * 2));
+        const buffer = device.createBuffer({label: 'f3d-rust-core-scene-transforms',
+          size: capacity * RUST_CORE_TRANSFORM_BYTES, usage: 128 | 4 | 8});
+        if (sceneBuffer) {
+          try { encoder.copyBufferToBuffer(sceneBuffer, 0, buffer, 0, sceneCapacity * RUST_CORE_TRANSFORM_BYTES); }
+          catch (error) { buffer.destroy(); throw error; }
+          retiredBuffers.push(sceneBuffer);
+        }
+        sceneBuffer = buffer; sceneCapacity = capacity;
+      }
+      for (const capture of transformCopies) {
+        // Consecutive sparse slots become one GPU copy; holes retain resident bytes.
+        for (let start = 0; start < capture.dirtySlots.length;) {
+          let end = start + 1;
+          while (end < capture.dirtySlots.length && capture.dirtySlots[end] === capture.dirtySlots[end - 1] + 1) end++;
+          encoder.copyBufferToBuffer(capture.buffer, capture.offset + start * RUST_CORE_TRANSFORM_BYTES,
+            sceneBuffer, capture.dirtySlots[start] * RUST_CORE_TRANSFORM_BYTES, (end - start) * RUST_CORE_TRANSFORM_BYTES);
+          start = end;
+        }
+      }
+      transformCopies = []; sceneNeedsFullUpload = false;
+      return {buffer: sceneBuffer, nodeCount, byteLength: nodeCount * RUST_CORE_TRANSFORM_BYTES,
+        stride: RUST_CORE_TRANSFORM_BYTES, upload};
     },
 
     /**
@@ -136,49 +245,65 @@ export function createRustCoreWebGpuBridge({
      * `queue.submit()` NEVER alias each other's uniform memory).
      */
     stageUniformBytes(bytes, version = activeEpoch) {
-      ensureLive();
-      if (activeSlot < 0) throw new Error('RUST_CORE_NO_FRAME: call beginFrame() before staging');
-      const raw = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-      const [slot, offset, alignedLen] = core.stage_uniform_slice(raw.byteLength, version >>> 0);
-      if (raw.byteLength > 0) {
-        // WebGPU queue.writeBuffer requires a 4-byte multiple upload size.
-        let upload = raw;
-        if ((raw.byteLength & 3) !== 0) {
-          const paddedLen = (raw.byteLength + 3) & ~3;
-          upload = new Uint8Array(paddedLen);
-          upload.set(raw);
-        }
-        device.queue.writeBuffer(ringBuffers[slot], offset, upload);
-        stagingUploadsTotal += 1;
-        lastFrameUploads += 1;
-        lastFrameBytes += upload.byteLength;
-      }
-      return {slot, offset, byteLength: raw.byteLength, alignedLength: alignedLen, buffer: ringBuffers[slot]};
+      ensureFrame();
+      if (!ArrayBuffer.isView(bytes) || bytes.byteLength === 0 ||
+          bytes.byteLength > (device.limits?.maxUniformBufferBindingSize ?? 65536))
+        throw new RangeError('RUST_CORE_VALUE: uniform bytes require a nonempty view within binding limits');
+      const rawLength = bytes.byteLength;
+      // Preserve partial payloads while meeting queue.writeBuffer's four-byte
+      // copy alignment; padding must never include bytes beyond the input view.
+      const u8 = new Uint8Array(Math.ceil(rawLength / 4) * 4);
+      u8.set(new Uint8Array(bytes.buffer, bytes.byteOffset, rawLength));
+      const [slot, offset, alignedLen] = core.stage_uniform_slice(u8.byteLength, epochValue(version));
+      if (slot !== activeSlot || !Number.isInteger(offset) || offset < 0 || offset % 256 || offset + u8.byteLength > stagingSlotBytes)
+        throw new Error('RUST_CORE_ABI: invalid uniform staging descriptor');
+      device.queue.writeBuffer(ringBuffers[slot], offset, u8);
+      stagingUploadsTotal += 1;
+      lastFrameUploads += 1;
+      lastFrameBytes += u8.byteLength;
+      return {slot, offset, byteLength: rawLength, alignedLength: alignedLen, buffer: ringBuffers[slot]};
     },
 
     /**
+     * Call only after queue.submit() has accepted the frame's command buffers.
      * Marks the active frame submitted and wires `device.queue.onSubmittedWorkDone()`
      * to retire this epoch cleanly in Rust `f3d-gpu::StagingRing`.
      */
     finishFrame() {
-      ensureLive();
-      if (activeSlot < 0) throw new Error('RUST_CORE_NO_FRAME: call beginFrame() before finishFrame()');
+      ensureFrame();
       const epoch = activeEpoch;
       const [slot, bytesUsed] = core.finish_frame();
       activeSlot = -1;
+      if (transformCopies.length) sceneNeedsFullUpload = true;
+      transformCopies = [];
       framesSubmitted += 1;
+      const retired = retiredBuffers; retiredBuffers = [];
       const completionPromise = device.queue.onSubmittedWorkDone().then(() => {
         if (!disposed) {
           core.retire_completed_epoch(epoch);
         }
+        for (const buffer of retired) buffer.destroy();
         return epoch;
+      }, error => {
+        for (const buffer of retired) buffer.destroy();
+        stop(error); throw error;
       });
+      completionPromise.catch(() => {});
       return {epoch, slot, bytesUsed, completionPromise};
     },
 
     retireCompletedEpoch(epoch) {
       ensureLive();
-      return core.retire_completed_epoch(epoch >>> 0);
+      return core.retire_completed_epoch(epochValue(epoch));
+    },
+
+    /** Abandon the frame and discard its command encoder. Accepted earlier
+     * submissions remain alive; the next frame uploads a complete scene table. */
+    cancelFrame() {
+      ensureFrame();
+      const [slot, bytesUsed] = core.cancel_frame();
+      activeSlot = -1; transformCopies = []; sceneNeedsFullUpload = true;
+      return {slot, bytesUsed};
     },
 
     getTelemetry() {
@@ -197,14 +322,10 @@ export function createRustCoreWebGpuBridge({
         stagingUploadsTotal,
         lastFrameUploads,
         lastFrameBytes,
+        sceneBufferBytes: sceneCapacity * RUST_CORE_TRANSFORM_BYTES,
       });
     },
 
-    dispose() {
-      if (disposed) return;
-      disposed = true;
-      for (const b of ringBuffers) b.destroy();
-      core.free();
-    },
+    dispose,
   });
 }
