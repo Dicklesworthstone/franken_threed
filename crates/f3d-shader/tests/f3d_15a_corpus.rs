@@ -552,7 +552,7 @@ void main() {
         "textureSampleGrad(",
         "textureLoad(",
         "textureDimensions(",
-        "textureSampleCompare(",
+        "textureSampleCompareLevel(",
         "f3d_textureProj",
     ] {
         assert!(wgsl.contains(expected), "missing `{expected}` in WGSL:\n{wgsl}");
@@ -1284,4 +1284,304 @@ void main() {
     let wgsl_zero = lowered_zero.wgsl.as_deref().expect("wgsl");
     assert!(wgsl_zero.contains("array<DirLight, 1>"));
     assert!(wgsl_zero.contains("min(frame.dir_light_count, 0u)"));
+}
+
+#[test]
+fn round2_fresh_eyes_preprocess_link_bvec_and_sampler_array_regressions() {
+    let limits = DeviceLimits::default_webgpu_limits();
+    let raw_opts = ProgramAssemblyOptions {
+        is_raw_shader: true,
+        ..ProgramAssemblyOptions::default()
+    };
+
+    // 1. `#if` short-circuit evaluation must not fail with div-by-zero in untaken branches.
+    let sc_src = "\
+#if 0 && (1 / 0)
+float bad_and = 1.0;
+#endif
+#if 1 || (1 / 0)
+float ok_or = 1.0;
+#endif
+#if defined(NO_SUCH_MACRO) && (8 / NO_SUCH_MACRO > 1)
+float bad_def = 1.0;
+#endif
+#if 0 ? (1 / 0) : (10 % 3 == 1)
+float ok_tern = 1.0;
+#endif
+";
+    let pre_sc = f3d_shader::preprocess_essl(
+        "sc_test",
+        sc_src,
+        &ChunkTable::new(),
+        &std::collections::BTreeMap::new(),
+    )
+    .expect("short-circuit #if must not divide by zero");
+    assert!(!pre_sc.source.contains("bad_and"));
+    assert!(!pre_sc.source.contains("bad_def"));
+    assert!(pre_sc.source.contains("ok_or"));
+    assert!(pre_sc.source.contains("ok_tern"));
+
+    // 2. Active division-by-zero in `#if` still fails cleanly.
+    let div0 = f3d_shader::preprocess_essl(
+        "div0",
+        "#if 1 && (1 / 0)\n#endif\n",
+        &ChunkTable::new(),
+        &std::collections::BTreeMap::new(),
+    )
+    .expect_err("active div-by-zero must fail");
+    assert!(div0.message.contains("division by zero"), "{div0}");
+
+    // 3. `extract_js_glsl_template` preserves UTF-8 and enforces whole-identifier export matching.
+    let js_src = "\
+export const vertexShader = /* glsl */`// wrong prefix\n`;
+export const vertex = /* glsl */`// note — π² ok\nvoid main() {}\n`;
+";
+    let extracted = extract_js_glsl_template(js_src, Some("vertex")).expect("extract vertex");
+    assert!(extracted.contains("— π²"), "UTF-8 corrupted: {extracted}");
+    assert!(!extracted.contains("wrong prefix"));
+
+    // 4. `apply_token_paste` preserves non-ASCII UTF-8 comments/text.
+    let pre_utf8 = f3d_shader::preprocess_essl(
+        "utf8_paste",
+        "#define JOIN(a, b) a ## _ ## b\nfloat JOIN(foo, bar) = 1.0; // π\n",
+        &ChunkTable::new(),
+        &std::collections::BTreeMap::new(),
+    )
+    .expect("utf8 paste");
+    assert!(pre_utf8.source.contains("foo_bar"));
+
+    // 5. `#pragma unroll_loop` handles no spaces around `=`, `<=`, `+=1`, and tabs.
+    let unroll_src = "\
+float acc = 0.0;
+#pragma unroll_loop_start
+for(int i=0; i<=2; i\t+= 1) {
+    acc += vals[i] + float(UNROLLED_LOOP_INDEX);
+}
+#pragma unroll_loop_end
+";
+    let pre_unroll = f3d_shader::preprocess_essl(
+        "unroll_compact",
+        unroll_src,
+        &ChunkTable::new(),
+        &std::collections::BTreeMap::new(),
+    )
+    .expect("compact unroll_loop");
+    assert!(pre_unroll.source.contains("vals[ 0 ] + float(0)"));
+    assert!(pre_unroll.source.contains("vals[ 2 ] + float(2)"));
+
+    // 6. Array varying `@location` slot sizing prevents collision (`vec4[2]` takes 0..=1, next gets 2).
+    let v_arr = "\
+attribute vec3 position;
+varying vec4 vShadow[2];
+varying vec3 vNorm;
+void main() {
+    vShadow[0] = vec4(position, 1.0);
+    vShadow[1] = vec4(position * 2.0, 1.0);
+    vNorm = position;
+    gl_Position = vec4(position, 1.0);
+}
+";
+    let f_arr = "\
+precision highp float;
+varying vec4 vShadow[2];
+varying vec3 vNorm;
+void main() {
+    gl_FragColor = vShadow[0] + vShadow[1] + vec4(vNorm, 1.0);
+}
+";
+    let compiled_arr = compile_essl_program_with_conventions(
+        "reg_array_varying_loc",
+        v_arr,
+        f_arr,
+        &ChunkTable::new(),
+        &raw_opts,
+        &CoordinateConventionOptions::webgl_source(),
+        &limits,
+    )
+    .expect("array varying + following varying must not collide on @location");
+    let sh_loc = compiled_arr.link.location_map.get("vShadow").copied().unwrap();
+    let nm_loc = compiled_arr.link.location_map.get("vNorm").copied().unwrap();
+    assert!(
+        nm_loc >= sh_loc + 2 || sh_loc >= nm_loc + 1,
+        "overlapping locations: vShadow={sh_loc}, vNorm={nm_loc}"
+    );
+
+    // 7. `cross_stage_link` rejects array-length mismatch and conflicting explicit locations.
+    let f_arr_bad = "precision highp float; varying vec4 vShadow[3]; void main(){ gl_FragColor = vShadow[0]; }";
+    let err_arr = compile_essl_program_with_conventions(
+        "reg_arr_mis",
+        v_arr,
+        f_arr_bad,
+        &ChunkTable::new(),
+        &raw_opts,
+        &CoordinateConventionOptions::neutral(),
+        &limits,
+    )
+    .expect_err("array length mismatch must fail link");
+    assert_eq!(err_arr.phase, "link");
+
+    let glsl3_opts = ProgramAssemblyOptions {
+        is_raw_shader: true,
+        glsl_version: GlslVersion::Glsl3,
+        ..ProgramAssemblyOptions::default()
+    };
+    let v_loc_mis = "#version 300 es\nlayout(location = 0) out vec2 vA;\nvoid main(){ vA = vec2(0.0); gl_Position = vec4(0.0); }";
+    let f_loc_mis = "#version 300 es\nprecision highp float;\nlayout(location = 2) in vec2 vA;\nout vec4 outC;\nvoid main(){ outC = vec4(vA, 0.0, 1.0); }";
+    let err_loc = compile_essl_program_with_conventions(
+        "reg_loc_mis",
+        v_loc_mis,
+        f_loc_mis,
+        &ChunkTable::new(),
+        &glsl3_opts,
+        &CoordinateConventionOptions::neutral(),
+        &limits,
+    )
+    .expect_err("conflicting explicit locations must fail link");
+    assert_eq!(err_loc.phase, "link");
+    assert!(err_loc.message.contains("explicit location mismatch"), "{err_loc}");
+
+    // 8. `uniform bvec3` & `uniform bool arr[2]` lower to `uvec3` / `uint[2]` and compile through Naga.
+    let f_bvec = "\
+precision highp float;
+uniform bvec3 mask;
+uniform bool switches[2];
+void main() {
+    float r = mask.x ? 1.0 : 0.0;
+    float g = switches[1] ? 1.0 : 0.0;
+    gl_FragColor = vec4(r, g, mask.z ? 1.0 : 0.0, 1.0);
+}
+";
+    let bvec = compile_essl_stage_with_conventions(
+        "reg_bvec",
+        "reg_bvec.frag",
+        f_bvec,
+        ShaderStage::Fragment,
+        &ChunkTable::new(),
+        &raw_opts,
+        &CoordinateConventionOptions::webgl_source(),
+        &limits,
+    )
+    .expect("bvec3 and bool[2] uniform lowering must compile through Naga");
+    assert!(bvec.normalized.glsl450.contains("uvec3 mask;"), "{}", bvec.normalized.glsl450);
+    assert!(bvec.normalized.glsl450.contains("uint switches[2];"), "{}", bvec.normalized.glsl450);
+    assert!(bvec.normalized.glsl450.contains("notEqual(f3d_u.mask, uvec3(0u))"), "{}", bvec.normalized.glsl450);
+    assert!(bvec.normalized.glsl450.contains("(f3d_u.switches[1]!=0u)"), "{}", bvec.normalized.glsl450);
+
+    // 9. Constant-indexed sampler array scalarization (incl. helper fn arg + FlipSampleV base name)
+    //    and honest rejection of dynamic / out-of-bounds indices.
+    let mut flip_arr_conv = CoordinateConventionOptions::webgl_source();
+    flip_arr_conv.texture_flip_y = TextureFlipYPolicy::FlipSampleV;
+    flip_arr_conv.flip_v_samplers.insert(String::from("uMaps"));
+    let f_sarr = "\
+precision highp float;
+uniform sampler2D uMaps[2];
+varying vec2 vUv;
+vec4 fetchHelper(sampler2D s, vec2 uv) { return texture2D(s, uv); }
+void main() {
+    gl_FragColor = fetchHelper(uMaps[0], vUv) + texture2D(uMaps[1], vUv);
+}
+";
+    let sarr = compile_essl_stage_with_conventions(
+        "reg_sampler_arr",
+        "reg_sampler_arr.frag",
+        f_sarr,
+        ShaderStage::Fragment,
+        &ChunkTable::new(),
+        &raw_opts,
+        &flip_arr_conv,
+        &limits,
+    )
+    .expect("constant-indexed sampler array must scalarize and compile through Naga");
+    assert_eq!(sarr.normalized.interface.samplers.len(), 2);
+    assert!(sarr.normalized.glsl450.contains("f3d_tex_uMaps_0"));
+    assert!(sarr.normalized.glsl450.contains("f3d_tex_uMaps_1"));
+    assert!(sarr.normalized.glsl450.contains("f3d_flip_v("));
+
+    let f_sarr_dyn = "precision highp float; uniform sampler2D uMaps[2]; uniform int idx; void main(){ gl_FragColor = texture2D(uMaps[idx], vec2(0.5)); }";
+    let err_dyn = compile_essl_stage_with_conventions(
+        "reg_sarr_dyn",
+        "reg_sarr_dyn.frag",
+        f_sarr_dyn,
+        ShaderStage::Fragment,
+        &ChunkTable::new(),
+        &raw_opts,
+        &CoordinateConventionOptions::neutral(),
+        &limits,
+    )
+    .expect_err("dynamic sampler array index must fail cleanly");
+    assert!(err_dyn.message.contains("constant integer literal index"), "{err_dyn}");
+
+    let f_sarr_oob = "precision highp float; uniform sampler2D uMaps[2]; void main(){ gl_FragColor = texture2D(uMaps[3], vec2(0.5)); }";
+    let err_oob = compile_essl_stage_with_conventions(
+        "reg_sarr_oob",
+        "reg_sarr_oob.frag",
+        f_sarr_oob,
+        ShaderStage::Fragment,
+        &ChunkTable::new(),
+        &raw_opts,
+        &CoordinateConventionOptions::neutral(),
+        &limits,
+    )
+    .expect_err("out-of-bounds sampler array index must fail cleanly");
+    assert!(err_oob.message.contains("out of bounds"), "{err_oob}");
+
+    // 10. `invariant layout(location = 0)` ordering and WGSL reversed `@binding(0) @group(0)`.
+    let v_inv = "#version 300 es\nin vec3 position;\ninvariant layout(location = 1) out vec3 vP;\nvoid main(){ vP = position; gl_Position = vec4(position, 1.0); }";
+    let inv = compile_essl_stage_with_conventions(
+        "reg_inv_layout",
+        "reg_inv_layout.vert",
+        v_inv,
+        ShaderStage::Vertex,
+        &ChunkTable::new(),
+        &glsl3_opts,
+        &CoordinateConventionOptions::neutral(),
+        &limits,
+    )
+    .expect("invariant before layout(location=1) must parse");
+    assert_eq!(inv.normalized.interface.outputs[0].assigned_location, 1);
+
+    let dup_rev = "@binding(0) @group(0) var<uniform> a: vec4<f32>;\n@group(0) @binding(0) var<uniform> b: vec4<f32>;\n@compute @workgroup_size(1) fn main() {}";
+    assert!(matches!(
+        validate_wgsl_module(dup_rev, &limits),
+        Err(f3d_shader::ShaderError::DuplicateBinding { group: 0, binding: 0 })
+    ));
+
+    // 11. `map_naga_error_to_diagnostic` prefers `Span { start: N }` over earlier `start: `.
+    let mut lm = f3d_shader::LineMap::default();
+    lm.push(SourceOrigin::new("chunk_a", 10), Vec::new());
+    lm.push(SourceOrigin::new("chunk_b", 20), Vec::new());
+    let diag = f3d_shader::essl::map_naga_error_to_diagnostic(
+        "parse",
+        "field start: 0 error at Span { start: 8, end: 10 }",
+        "line001\nline002\n",
+        &lm,
+    );
+    assert_eq!(diag.origin, Some(SourceOrigin::new("chunk_b", 20)));
+
+    // 12. Matrix vertex inputs (`mat3`/`mat4`) split into consecutive vecN @location columns
+    //     without rewriting shadowed function parameters.
+    let v_mat = "\
+attribute mat3 instBasis;
+attribute vec3 position;
+vec3 apply(mat3 instBasis, vec3 p) { return instBasis * p; }
+void main() {
+    gl_Position = vec4(apply(instBasis, position), 1.0);
+}
+";
+    let mat_stage = compile_essl_stage_with_conventions(
+        "reg_mat3_attr",
+        "reg_mat3_attr.vert",
+        v_mat,
+        ShaderStage::Vertex,
+        &ChunkTable::new(),
+        &raw_opts,
+        &CoordinateConventionOptions::webgl_source(),
+        &limits,
+    )
+    .expect("mat3 vertex attribute column splitting must compile through Naga");
+    assert!(mat_stage.normalized.glsl450.contains("layout(location = 0) in vec3 f3d_col_instBasis_0;"));
+    assert!(mat_stage.normalized.glsl450.contains("layout(location = 2) in vec3 f3d_col_instBasis_2;"));
+    assert!(mat_stage.normalized.glsl450.contains("layout(location = 3) in vec3 position;"));
+    assert!(mat_stage.normalized.glsl450.contains("return instBasis*p;"));
+    assert!(mat_stage.normalized.glsl450.contains("apply(mat3(f3d_col_instBasis_0, f3d_col_instBasis_1, f3d_col_instBasis_2), position)"));
 }

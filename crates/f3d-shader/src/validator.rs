@@ -143,6 +143,7 @@ pub fn validate_wgsl_module(
     let mut bindings: Vec<BindingSlot> = Vec::new();
     let mut workgroup_sizes: Vec<WorkgroupSize> = Vec::new();
     let mut pending_group: Option<u32> = None;
+    let mut pending_binding: Option<u32> = None;
 
     for line in stripped.lines() {
         if line.contains("@vertex") {
@@ -159,20 +160,23 @@ pub fn validate_wgsl_module(
             pending_group = Some(g);
         }
         if let Some(b) = parse_attr_u32(line, "@binding(") {
-            if let Some(g) = pending_group.take() {
-                let limit = limits.max_bind_groups.max(1);
-                if g >= limit {
-                    return Err(ShaderError::BindGroupLimitExceeded { group: g, limit });
-                }
-                let slot = BindingSlot { group: g, binding: b };
-                if bindings.contains(&slot) {
-                    return Err(ShaderError::DuplicateBinding {
-                        group: g,
-                        binding: b,
-                    });
-                }
-                bindings.push(slot);
+            pending_binding = Some(b);
+        }
+        if let (Some(g), Some(b)) = (pending_group, pending_binding) {
+            pending_group = None;
+            pending_binding = None;
+            let limit = limits.max_bind_groups.max(1);
+            if g >= limit {
+                return Err(ShaderError::BindGroupLimitExceeded { group: g, limit });
             }
+            let slot = BindingSlot { group: g, binding: b };
+            if bindings.contains(&slot) {
+                return Err(ShaderError::DuplicateBinding {
+                    group: g,
+                    binding: b,
+                });
+            }
+            bindings.push(slot);
         }
 
         if let Some(wg) = parse_workgroup_size(line) {

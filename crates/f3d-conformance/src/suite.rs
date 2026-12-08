@@ -22,7 +22,11 @@ use f3d_core::ownership::{DataVersion, Epoch};
 use f3d_gpu::StagingRing;
 use f3d_graph::{ResourceId, build_red_a_blue_b_render_plan};
 use f3d_scene::SceneState;
-use f3d_shader::{MaterialFeatureFlags, emit_specialized_pbr_wgsl};
+use f3d_shader::{
+    ChunkTable, CoordinateConventionOptions, MaterialFeatureFlags, ProgramAssemblyOptions,
+    ToonGraphSpec, ToonNodeKind, compile_essl_program_with_conventions, emit_specialized_pbr_wgsl,
+    lower_mesh_toon_node_graph,
+};
 
 use crate::honesty::{
     BenchmarkClaim, HonestyViolation, audit_feature_manifest, validate_benchmark_claim,
@@ -353,6 +357,101 @@ fn check_four_promises_and_honesty_gates() -> ConformanceCheckResult {
     }
 }
 
+fn check_essl_and_toon_lowering() -> ConformanceCheckResult {
+    let limits = DeviceLimits::default_webgpu_limits();
+    let ok = (|| -> Result<String, String> {
+        let mut chunks = ChunkTable::new();
+        chunks.insert(
+            String::from("scale_chunk"),
+            String::from("vec4 applyScale(vec4 v, float s) { return vec4(v.xyz * s, v.w); }\n"),
+        );
+        let vert = "\
+#include <scale_chunk>
+attribute vec3 position;
+attribute vec2 uv;
+uniform mat4 mvp;
+uniform float gain;
+varying vec2 vUv;
+void main() {
+    vUv = uv;
+    gl_Position = mvp * applyScale(vec4(position, 1.0), gain);
+}
+";
+        let frag = "\
+precision highp float;
+uniform sampler2D maps[2];
+uniform bvec2 flipMask;
+varying vec2 vUv;
+void main() {
+    vec2 u = vec2(flipMask.x ? 1.0 - vUv.x : vUv.x, vUv.y);
+    gl_FragColor = texture2D(maps[0], u) * 0.5 + texture2D(maps[1], u) * 0.5;
+}
+";
+        let opts = ProgramAssemblyOptions {
+            is_raw_shader: true,
+            ..ProgramAssemblyOptions::default()
+        };
+        let compiled = compile_essl_program_with_conventions(
+            "conformance_essl",
+            vert,
+            frag,
+            &chunks,
+            &opts,
+            &CoordinateConventionOptions::webgl_source(),
+            &limits,
+        )
+        .map_err(|e| format!("{e}"))?;
+        if compiled.link.matched_varyings.len() != 1
+            || compiled.fragment.normalized.interface.samplers.len() != 2
+            || !compiled
+                .vertex
+                .normalized
+                .glsl450
+                .contains("gl_Position.z=gl_Position.z*0.5+gl_Position.w*0.5;")
+        {
+            return Err(String::from("unexpected ESSL link/sampler/clip-Z normalization"));
+        }
+
+        let toon_ok = lower_mesh_toon_node_graph(&ToonGraphSpec::h1_instanced(true), &limits)
+            .map_err(|e| format!("{e:?}"))?;
+        if !toon_ok.fully_translated || toon_ok.wgsl.is_none() {
+            return Err(String::from("H1 instanced-color toon failed full lowering"));
+        }
+        let mut fallback_spec = ToonGraphSpec::h1_regular();
+        fallback_spec.nodes.push(ToonNodeKind::CustomOrUnsupported {
+            node_class: String::from("CustomCheckNode"),
+            reason: String::from("conformance fail-closed probe"),
+        });
+        let toon_fb =
+            lower_mesh_toon_node_graph(&fallback_spec, &limits).map_err(|e| format!("{e:?}"))?;
+        if toon_fb.fully_translated || toon_fb.wgsl.is_some() || toon_fb.fallback_count != 1 {
+            return Err(String::from("custom TSL node did not fail closed"));
+        }
+
+        Ok(format!(
+            "ESSL linked {} varying(s), scalarized {} sampler(s), H1 toon {} nodes + custom fallback closed",
+            compiled.link.matched_varyings.len(),
+            compiled.fragment.normalized.interface.samplers.len(),
+            toon_ok.translated_count,
+        ))
+    })();
+
+    match ok {
+        Ok(detail) => ConformanceCheckResult {
+            name: String::from("essl_and_toon_lowering"),
+            owner: String::from("f3d-shader"),
+            passed: true,
+            detail,
+        },
+        Err(detail) => ConformanceCheckResult {
+            name: String::from("essl_and_toon_lowering"),
+            owner: String::from("f3d-shader"),
+            passed: false,
+            detail,
+        },
+    }
+}
+
 /// Runs the executable cross-crate workspace conformance suite.
 #[must_use]
 pub fn run_workspace_conformance_suite() -> ConformanceSuiteReport {
@@ -360,6 +459,7 @@ pub fn run_workspace_conformance_suite() -> ConformanceSuiteReport {
         check_red_a_blue_b_queue_ordering(),
         check_assets_glb_and_mesh_opt(),
         check_compiler_and_shader_specialization(),
+        check_essl_and_toon_lowering(),
         check_four_promises_and_honesty_gates(),
     ];
     let total = checks.len();
@@ -386,7 +486,7 @@ mod tests {
         }
         assert!(report.all_passed);
         assert_eq!(report.failed, 0);
-        assert_eq!(report.total, 4);
+        assert_eq!(report.total, 5);
     }
 
     #[test]

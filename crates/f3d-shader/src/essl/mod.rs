@@ -219,15 +219,16 @@ pub fn map_naga_error_to_diagnostic(
 }
 
 fn extract_span_start(msg: &str) -> Option<usize> {
-    let marker = "start: ";
-    let idx = msg.find(marker)?;
-    let tail = &msg[idx + marker.len()..];
-    let digits: String = tail.chars().take_while(char::is_ascii_digit).collect();
-    if digits.is_empty() {
-        None
-    } else {
-        digits.parse().ok()
+    for marker in ["Span { start: ", "start: "] {
+        if let Some(idx) = msg.find(marker) {
+            let tail = &msg[idx + marker.len()..];
+            let digits: String = tail.chars().take_while(char::is_ascii_digit).collect();
+            if let Ok(parsed) = digits.parse() {
+                return Some(parsed);
+            }
+        }
     }
+    None
 }
 
 fn extract_line_number(msg: &str) -> Option<u32> {

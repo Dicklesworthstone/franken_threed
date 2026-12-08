@@ -159,13 +159,18 @@ fn load_shader_chunks_dir(dir: &Path) -> Result<ChunkTable, CliError> {
     let entries = fs::read_dir(dir).map_err(|e| {
         CliError::ShaderFailed(format!("failed to read --chunks-dir '{}': {e}", dir.display()))
     })?;
+    let mut paths = Vec::new();
     for entry in entries {
         let path = entry
             .map_err(|e| CliError::ShaderFailed(format!("failed reading chunk dir entry: {e}")))?
             .path();
-        if !path.is_file() {
-            continue;
+        if path.is_file() {
+            paths.push(path);
         }
+    }
+    // Sort deterministically so cross-filesystem ordering is identical (`.glsl` then `.glsl.js`).
+    paths.sort();
+    for path in paths {
         let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
@@ -190,17 +195,43 @@ fn load_shader_chunks_dir(dir: &Path) -> Result<ChunkTable, CliError> {
     Ok(table)
 }
 
-fn run_compile_essl(args: &[String]) -> Result<String, CliError> {
-    let (Some(vert_path), Some(frag_path)) = (args.first(), args.get(1)) else {
-        return Err(CliError::Usage(String::from(
-            "usage: f3d compile-essl <vert.glsl> <frag.glsl> [--name <label>] [--chunks-dir <dir>] [--convention webgl|webgpu|neutral] [--projection-adjusted] [--srgb] [--raw] [--glsl3] [--define K[=V]] [--dir-lights N] [--point-lights N] [--emit-wgsl]",
+fn parse_u32_flag(args: &[String], i: usize, flag: &str) -> Result<u32, CliError> {
+    let Some(val) = args.get(i + 1) else {
+        return Err(CliError::Usage(format!(
+            "{flag} requires a non-negative integer"
         )));
     };
-    let mut program_name = Path::new(vert_path)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("essl_program")
-        .to_string();
+    val.parse::<u32>()
+        .map_err(|_| CliError::Usage(format!("invalid {flag} '{val}'")))
+}
+
+fn run_compile_essl(args: &[String]) -> Result<String, CliError> {
+    const USAGE: &str = "usage: f3d compile-essl (<vert.glsl> <frag.glsl> | --shaderlib <lib.glsl.js>) [--name <label>] [--chunks-dir <dir>] [--convention webgl|webgpu|neutral] [--projection-adjusted] [--srgb] [--raw] [--glsl3] [--define K[=V]] [--dir-lights N] [--dir-light-shadows N] [--point-lights N] [--spot-lights N] [--hemi-lights N] [--clipping-planes N] [--emit-wgsl]";
+    let (source_pair, default_name, mut i) = if args.first().map(String::as_str) == Some("--shaderlib") {
+        let Some(lib_path) = args.get(1) else {
+            return Err(CliError::Usage(String::from(USAGE)));
+        };
+        let stem = Path::new(lib_path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.strip_suffix(".glsl.js"))
+            .or_else(|| Path::new(lib_path).file_stem().and_then(|s| s.to_str()))
+            .unwrap_or("shaderlib")
+            .to_string();
+        (Err(lib_path.clone()), stem, 2usize)
+    } else {
+        let (Some(vert_path), Some(frag_path)) = (args.first(), args.get(1)) else {
+            return Err(CliError::Usage(String::from(USAGE)));
+        };
+        let stem = Path::new(vert_path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("essl_program")
+            .to_string();
+        (Ok((vert_path.clone(), frag_path.clone())), stem, 2usize)
+    };
+
+    let mut program_name = default_name;
     let mut chunks_dir: Option<String> = None;
     let mut convention_name = String::from("webgl");
     let mut conventions = CoordinateConventionOptions::webgl_source();
@@ -208,7 +239,6 @@ fn run_compile_essl(args: &[String]) -> Result<String, CliError> {
     let mut opts = ProgramAssemblyOptions::default();
     let mut emit_wgsl = false;
 
-    let mut i = 2usize;
     while i < args.len() {
         match args[i].as_str() {
             "--name" => {
@@ -252,7 +282,6 @@ fn run_compile_essl(args: &[String]) -> Result<String, CliError> {
             }
             "--srgb" => {
                 opts.output_srgb = true;
-                opts.include_colorspace_helpers = true;
                 i += 1;
             }
             "--raw" => {
@@ -283,25 +312,30 @@ fn run_compile_essl(args: &[String]) -> Result<String, CliError> {
                 i += 2;
             }
             "--dir-lights" => {
-                let Some(val) = args.get(i + 1) else {
-                    return Err(CliError::Usage(String::from(
-                        "--dir-lights requires a non-negative integer",
-                    )));
-                };
-                opts.light_nums.num_dir_lights = val.parse::<u32>().map_err(|_| {
-                    CliError::Usage(format!("invalid --dir-lights '{val}'"))
-                })?;
+                opts.light_nums.num_dir_lights = parse_u32_flag(args, i, "--dir-lights")?;
+                i += 2;
+            }
+            "--dir-light-shadows" => {
+                opts.light_nums.num_dir_light_shadows =
+                    parse_u32_flag(args, i, "--dir-light-shadows")?;
                 i += 2;
             }
             "--point-lights" => {
-                let Some(val) = args.get(i + 1) else {
-                    return Err(CliError::Usage(String::from(
-                        "--point-lights requires a non-negative integer",
-                    )));
-                };
-                opts.light_nums.num_point_lights = val.parse::<u32>().map_err(|_| {
-                    CliError::Usage(format!("invalid --point-lights '{val}'"))
-                })?;
+                opts.light_nums.num_point_lights = parse_u32_flag(args, i, "--point-lights")?;
+                i += 2;
+            }
+            "--spot-lights" => {
+                opts.light_nums.num_spot_lights = parse_u32_flag(args, i, "--spot-lights")?;
+                i += 2;
+            }
+            "--hemi-lights" => {
+                opts.light_nums.num_hemi_lights = parse_u32_flag(args, i, "--hemi-lights")?;
+                i += 2;
+            }
+            "--clipping-planes" => {
+                let n = parse_u32_flag(args, i, "--clipping-planes")?;
+                opts.clipping_nums.num_clipping_planes = n;
+                opts.clipping_nums.union_clipping_planes = n;
                 i += 2;
             }
             "--emit-wgsl" => {
@@ -311,15 +345,40 @@ fn run_compile_essl(args: &[String]) -> Result<String, CliError> {
             other => return Err(CliError::Usage(format!("unknown flag '{other}'"))),
         }
     }
+    if opts.is_raw_shader && opts.output_srgb {
+        return Err(CliError::Usage(String::from(
+            "--srgb cannot be combined with --raw (raw shaders omit Three.js linearToOutputTexel prefix)",
+        )));
+    }
     conventions.projection_already_adjusted = projection_adjusted;
     if !opts.is_raw_shader {
         opts.include_colorspace_helpers = true;
     }
 
-    let vert_src = fs::read_to_string(vert_path)
-        .map_err(|e| CliError::ShaderFailed(format!("failed to read '{vert_path}': {e}")))?;
-    let frag_src = fs::read_to_string(frag_path)
-        .map_err(|e| CliError::ShaderFailed(format!("failed to read '{frag_path}': {e}")))?;
+    let (vert_src, frag_src) = match source_pair {
+        Ok((ref vert_path, ref frag_path)) => {
+            let v = fs::read_to_string(vert_path)
+                .map_err(|e| CliError::ShaderFailed(format!("failed to read '{vert_path}': {e}")))?;
+            let f = fs::read_to_string(frag_path)
+                .map_err(|e| CliError::ShaderFailed(format!("failed to read '{frag_path}': {e}")))?;
+            (v, f)
+        }
+        Err(ref lib_path) => {
+            let raw = fs::read_to_string(lib_path)
+                .map_err(|e| CliError::ShaderFailed(format!("failed to read '{lib_path}': {e}")))?;
+            let v = extract_js_glsl_template(&raw, Some("vertex")).ok_or_else(|| {
+                CliError::ShaderFailed(format!(
+                    "failed to extract `export const vertex` from '{lib_path}'"
+                ))
+            })?;
+            let f = extract_js_glsl_template(&raw, Some("fragment")).ok_or_else(|| {
+                CliError::ShaderFailed(format!(
+                    "failed to extract `export const fragment` from '{lib_path}'"
+                ))
+            })?;
+            (v, f)
+        }
+    };
     let chunks = match chunks_dir {
         Some(ref dir) => load_shader_chunks_dir(Path::new(dir))?,
         None => ChunkTable::new(),
@@ -711,7 +770,7 @@ fn help_text() -> String {
          USAGE:\n\
            f3d inspect [--preset parity|studio|cinematic]\n\
            f3d verify-shader [--features lit,pbr,normal-map,tangent,instancing,...]\n\
-           f3d compile-essl <vert.glsl> <frag.glsl> [--name <label>] [--chunks-dir <dir>] [--convention webgl|webgpu|neutral] [--projection-adjusted] [--srgb] [--raw] [--glsl3] [--define K[=V]] [--dir-lights N] [--point-lights N] [--emit-wgsl]\n\
+           f3d compile-essl (<vert.glsl> <frag.glsl> | --shaderlib <lib.glsl.js>) [--name <label>] [--chunks-dir <dir>] [--convention webgl|webgpu|neutral] [--projection-adjusted] [--srgb] [--raw] [--glsl3] [--define K[=V]] [--dir-lights N] [--dir-light-shadows N] [--point-lights N] [--spot-lights N] [--hemi-lights N] [--clipping-planes N] [--emit-wgsl]\n\
            f3d lower-toon [--variant regular|instanced|instanced-color|gradient-map] [--dir-lights 0..=4] [--linear] [--single-sided] [--custom-node <Class>] [--emit-wgsl]\n\
            f3d inspect-glb <path.glb>\n\
            f3d conformance\n\
@@ -943,6 +1002,38 @@ mod tests {
             matches!(&err, CliError::ShaderFailed(msg) if msg.contains("no_such_chunk_xyz")),
             "unexpected error: {err}"
         );
+        // Combining --raw and --srgb must fail closed rather than silently ignoring --srgb.
+        let conflict = run_cli([
+            "compile-essl",
+            vpath.to_str().unwrap(),
+            fpath.to_str().unwrap(),
+            "--raw",
+            "--srgb",
+        ])
+        .expect_err("--raw --srgb must be rejected");
+        assert!(matches!(conflict, CliError::Usage(_)));
+
+        // Direct --shaderlib mode compiles real pinned r186 meshphong.glsl.js with directional shadow map.
+        let phong_lib = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../upstream/three.js/src/renderers/shaders/ShaderLib/meshphong.glsl.js");
+        let phong_out = run_cli([
+            "compile-essl",
+            "--shaderlib",
+            phong_lib.to_str().unwrap(),
+            "--chunks-dir",
+            chunks_dir.to_str().unwrap(),
+            "--dir-lights",
+            "1",
+            "--dir-light-shadows",
+            "1",
+            "--define",
+            "USE_SHADOWMAP",
+            "--srgb",
+        ])
+        .expect("compile-essl --shaderlib meshphong + shadowmap");
+        assert!(phong_out.contains("\"program\": \"meshphong\""));
+        assert!(phong_out.contains("scalarize-sampler-array"));
+        assert!(phong_out.contains("directionalShadowMap[0]"));
         let _ = fs::remove_file(&vpath);
         let _ = fs::remove_file(&fpath);
     }

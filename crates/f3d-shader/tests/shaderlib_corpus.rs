@@ -107,18 +107,106 @@ fn translates_and_naga_validates_pinned_r186_shaderlib_corpus() {
         .defines
         .insert(String::from("ENVMAP_TYPE_CUBE"), String::new());
 
+    let mut physical_opts = base_opts();
+    physical_opts
+        .defines
+        .insert(String::from("STANDARD"), String::new());
+    physical_opts.light_nums.num_dir_lights = 1;
+
+    let mut physical_clearcoat_opts = physical_opts.clone();
+    physical_clearcoat_opts
+        .defines
+        .insert(String::from("USE_CLEARCOAT"), String::new());
+
+    let mut phong_shadow_opts = base_opts();
+    phong_shadow_opts.light_nums.num_dir_lights = 1;
+    phong_shadow_opts.light_nums.num_dir_light_shadows = 1;
+    phong_shadow_opts
+        .defines
+        .insert(String::from("USE_SHADOWMAP"), String::new());
+    phong_shadow_opts
+        .defines
+        .insert(String::from("SHADOWMAP_TYPE_PCF"), String::new());
+
+    let mut shadow_mat_opts = base_opts();
+    shadow_mat_opts.light_nums.num_dir_lights = 1;
+    shadow_mat_opts.light_nums.num_dir_light_shadows = 1;
+    shadow_mat_opts
+        .defines
+        .insert(String::from("USE_SHADOWMAP"), String::new());
+
+    // Three.js r186 default shadow map mode (`PCFShadowMap`).
+    let mut shadow_pcf_opts = shadow_mat_opts.clone();
+    shadow_pcf_opts
+        .defines
+        .insert(String::from("SHADOWMAP_TYPE_PCF"), String::new());
+
+    let mut phong_fog_opts = base_opts();
+    phong_fog_opts.light_nums.num_dir_lights = 1;
+    phong_fog_opts
+        .defines
+        .insert(String::from("USE_FOG"), String::new());
+    phong_fog_opts
+        .defines
+        .insert(String::from("FOG_EXP2"), String::new());
+
+    let mut basic_instanced_opts = base_opts();
+    basic_instanced_opts
+        .defines
+        .insert(String::from("USE_INSTANCING"), String::new());
+    basic_instanced_opts
+        .defines
+        .insert(String::from("USE_INSTANCING_COLOR"), String::new());
+
+    let mut lambert_clip_opts = base_opts();
+    lambert_clip_opts.light_nums.num_dir_lights = 1;
+    lambert_clip_opts.clipping_nums.num_clipping_planes = 2;
+    lambert_clip_opts.clipping_nums.union_clipping_planes = 2;
+
+    let mut vsm_opts = base_opts();
+    vsm_opts
+        .defines
+        .insert(String::from("VSM_SAMPLES"), String::from("8"));
+    vsm_opts
+        .defines
+        .insert(String::from("HORIZONTAL_PASS"), String::from("1"));
+
+    let mut phong_inst_shadow_opts = phong_shadow_opts.clone();
+    phong_inst_shadow_opts
+        .defines
+        .insert(String::from("USE_INSTANCING"), String::new());
+    phong_inst_shadow_opts
+        .defines
+        .insert(String::from("USE_INSTANCING_COLOR"), String::new());
+
+    // Covers ALL 18/18 pinned Three.js r186 `ShaderLib/*.glsl.js` programs plus key feature defines.
     let cases: Vec<(&str, &str, ProgramAssemblyOptions)> = vec![
         ("background", "background", base_opts()),
-        ("meshnormal", "meshnormal", base_opts()),
+        ("background_cube", "backgroundCube", bg_cube_opts),
+        ("cube", "cube", base_opts()),
+        ("depth_basic", "depth", depth_opts),
+        ("distance", "distance", base_opts()),
+        ("equirect", "equirect", base_opts()),
+        ("linedashed", "linedashed", base_opts()),
         ("meshbasic", "meshbasic", base_opts()),
         ("meshbasic_map", "meshbasic", basic_map_opts),
-        ("depth_basic", "depth", depth_opts),
-        ("points", "points", base_opts()),
-        ("distance", "distance", base_opts()),
+        ("meshbasic_instanced", "meshbasic", basic_instanced_opts),
         ("meshlambert_dir1", "meshlambert", lambert_dir_opts),
+        ("meshlambert_clip2", "meshlambert", lambert_clip_opts),
+        ("meshmatcap", "meshmatcap", base_opts()),
+        ("meshnormal", "meshnormal", base_opts()),
         ("meshphong_dir1", "meshphong", phong_dir_opts),
+        ("meshphong_fog_exp2", "meshphong", phong_fog_opts),
+        ("meshphong_shadow_dir1", "meshphong", phong_shadow_opts),
+        ("meshphong_instanced_shadow", "meshphong", phong_inst_shadow_opts),
+        ("meshphysical_standard_dir1", "meshphysical", physical_opts),
+        ("meshphysical_clearcoat", "meshphysical", physical_clearcoat_opts),
         ("meshtoon_dir1", "meshtoon", toon_dir_opts),
-        ("background_cube", "backgroundCube", bg_cube_opts),
+        ("points", "points", base_opts()),
+        ("shadow_dir1", "shadow", shadow_mat_opts),
+        ("shadow_pcf_dir1", "shadow", shadow_pcf_opts),
+        ("sprite", "sprite", base_opts()),
+        ("vsm_horiz", "vsm", vsm_opts),
     ];
 
     let dump_dir = std::env::var("F3D_DUMP_ESSL_CORPUS").ok().map(PathBuf::from);

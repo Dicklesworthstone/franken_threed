@@ -419,50 +419,67 @@ pub fn preprocess_essl(
     assemble_three_program_stage(root_name, source, ShaderStage::Vertex, chunks, &opts)
 }
 
+fn find_named_js_export(js_source: &str, name: &str) -> Option<usize> {
+    for prefix in ["export const ", "export let "] {
+        let pat = format!("{prefix}{name}");
+        let mut search_from = 0usize;
+        while let Some(rel) = js_source[search_from..].find(&pat) {
+            let abs = search_from + rel;
+            let after = abs + pat.len();
+            let boundary_ok = js_source[after..]
+                .chars()
+                .next()
+                .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'));
+            if boundary_ok {
+                return Some(abs);
+            }
+            search_from = after;
+        }
+    }
+    None
+}
+
 /// Extracts a GLSL string exported inside a pinned Three.js `ShaderChunk/*.glsl.js`
 /// (`export default /* glsl */\`...\`;`) or named export (`export const vertex = /* glsl */\`...\`;`).
 #[must_use]
 pub fn extract_js_glsl_template(js_source: &str, export_name: Option<&str>) -> Option<String> {
     let start_search = if let Some(name) = export_name {
-        let pat_const = format!("export const {name}");
-        let pat_let = format!("export let {name}");
-        js_source
-            .find(&pat_const)
-            .or_else(|| js_source.find(&pat_let))?
+        find_named_js_export(js_source, name)?
     } else {
         js_source.find("export default")?
     };
     let tail = &js_source[start_search..];
     let open = tail.find('`')?;
-    let bytes = tail.as_bytes();
     let mut i = open + 1;
     let mut out = String::new();
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'\\' && i + 1 < bytes.len() {
-            let next = bytes[i + 1];
-            match next {
-                b'`' => out.push('`'),
-                b'\\' => out.push('\\'),
-                b'$' => out.push('$'),
-                b'n' => out.push('\n'),
-                b't' => out.push('\t'),
-                b'r' => {}
-                other => {
-                    out.push('\\');
-                    out.push(char::from(other));
+    while i < tail.len() {
+        let ch = tail[i..].chars().next()?;
+        if ch == '\\' {
+            let next_idx = i + 1;
+            if let Some(next_ch) = tail[next_idx..].chars().next() {
+                match next_ch {
+                    '`' => out.push('`'),
+                    '\\' => out.push('\\'),
+                    '$' => out.push('$'),
+                    'n' => out.push('\n'),
+                    't' => out.push('\t'),
+                    'r' => {}
+                    other => {
+                        out.push('\\');
+                        out.push(other);
+                    }
                 }
+                i = next_idx + next_ch.len_utf8();
+                continue;
             }
-            i += 2;
-            continue;
         }
-        if b == b'`' {
+        if ch == '`' {
             return Some(out);
         }
-        if b != b'\r' {
-            out.push(char::from(b));
+        if ch != '\r' {
+            out.push(ch);
         }
-        i += 1;
+        i += ch.len_utf8();
     }
     None
 }
@@ -708,12 +725,12 @@ fn unroll_pragmas(
                     start_stack,
                 ));
             };
-            if end_val - start_val > MAX_UNROLL_ITERATIONS {
+            let iter_count = end_val.saturating_sub(start_val);
+            if iter_count > MAX_UNROLL_ITERATIONS {
                 return Err(EsslDiagnostic::new(
                     "preprocess",
                     format!(
-                        "#pragma unroll_loop iteration count ({}) exceeds limit ({MAX_UNROLL_ITERATIONS})",
-                        end_val - start_val
+                        "#pragma unroll_loop iteration count ({iter_count}) exceeds limit ({MAX_UNROLL_ITERATIONS})"
                     ),
                     Some(start_origin),
                     start_stack,
@@ -756,16 +773,30 @@ fn parse_unroll_for_loop(src: &str) -> Option<(String, i64, i64, String)> {
     if parts.len() != 3 {
         return None;
     }
-    let init_tokens: Vec<&str> = parts[0].split_whitespace().collect();
-    let eq_idx = init_tokens.iter().position(|t| *t == "=")?;
-    let loop_var = init_tokens.get(eq_idx.checked_sub(1)?)?.to_string();
-    let start_val: i64 = init_tokens.get(eq_idx + 1)?.parse().ok()?;
+    let (lhs_init, rhs_init) = parts[0].split_once('=')?;
+    let loop_var = lhs_init.split_whitespace().last()?.to_string();
+    if loop_var.is_empty() || !loop_var.chars().all(is_ident_cont) {
+        return None;
+    }
+    let start_val: i64 = rhs_init.trim().parse().ok()?;
     let cond = parts[1].trim();
-    let lt_idx = cond.find('<')?;
-    let end_str = cond[lt_idx + 1..].trim();
-    let end_val: i64 = end_str.parse().ok()?;
-    let step = parts[2].replace(' ', "");
-    if !step.ends_with("++") && !step.starts_with("++") {
+    let end_val: i64 = if let Some((c_lhs, c_rhs)) = cond.split_once("<=") {
+        if c_lhs.trim() != loop_var {
+            return None;
+        }
+        c_rhs.trim().parse::<i64>().ok()?.checked_add(1)?
+    } else {
+        let (c_lhs, c_rhs) = cond.split_once('<')?;
+        if c_lhs.trim() != loop_var {
+            return None;
+        }
+        c_rhs.trim().parse::<i64>().ok()?
+    };
+    let step: String = parts[2].chars().filter(|c| !c.is_whitespace()).collect();
+    if step != format!("{loop_var}++")
+        && step != format!("++{loop_var}")
+        && step != format!("{loop_var}+=1")
+    {
         return None;
     }
     Some((loop_var, start_val, end_val, inner.to_string()))
@@ -1293,8 +1324,11 @@ fn apply_token_paste(s: &str) -> String {
             }
             continue;
         }
-        out.push(char::from(bytes[i]));
-        i += 1;
+        let Some(ch) = s[i..].chars().next() else {
+            break;
+        };
+        out.push(ch);
+        i += ch.len_utf8();
     }
     out
 }
@@ -1315,7 +1349,7 @@ fn eval_if_expr(
         origin,
         stack,
     };
-    let val = parser.parse_ternary()?;
+    let val = parser.parse_ternary(true)?;
     if parser.pos < parser.tokens.len() {
         return Err(EsslDiagnostic::new(
             "preprocess",
@@ -1541,112 +1575,112 @@ impl ExprParser<'_> {
         )
     }
 
-    fn parse_ternary(&mut self) -> Result<i64, EsslDiagnostic> {
-        let cond = self.parse_or()?;
+    fn parse_ternary(&mut self, eval: bool) -> Result<i64, EsslDiagnostic> {
+        let cond = self.parse_or(eval)?;
         if matches!(self.peek(), Some(ExprTok::Question)) {
             self.pos += 1;
-            let then_v = self.parse_ternary()?;
+            let then_v = self.parse_ternary(eval && cond != 0)?;
             if !matches!(self.peek(), Some(ExprTok::Colon)) {
                 return Err(self.err("expected `:` in ternary #if expression"));
             }
             self.pos += 1;
-            let else_v = self.parse_ternary()?;
+            let else_v = self.parse_ternary(eval && cond == 0)?;
             Ok(if cond != 0 { then_v } else { else_v })
         } else {
             Ok(cond)
         }
     }
 
-    fn parse_or(&mut self) -> Result<i64, EsslDiagnostic> {
-        let mut lhs = self.parse_and()?;
+    fn parse_or(&mut self, eval: bool) -> Result<i64, EsslDiagnostic> {
+        let mut lhs = self.parse_and(eval)?;
         while matches!(self.peek(), Some(ExprTok::OrOr)) {
             self.pos += 1;
-            let rhs = self.parse_and()?;
+            let rhs = self.parse_and(eval && lhs == 0)?;
             lhs = i64::from(lhs != 0 || rhs != 0);
         }
         Ok(lhs)
     }
 
-    fn parse_and(&mut self) -> Result<i64, EsslDiagnostic> {
-        let mut lhs = self.parse_bitor()?;
+    fn parse_and(&mut self, eval: bool) -> Result<i64, EsslDiagnostic> {
+        let mut lhs = self.parse_bitor(eval)?;
         while matches!(self.peek(), Some(ExprTok::AndAnd)) {
             self.pos += 1;
-            let rhs = self.parse_bitor()?;
+            let rhs = self.parse_bitor(eval && lhs != 0)?;
             lhs = i64::from(lhs != 0 && rhs != 0);
         }
         Ok(lhs)
     }
 
-    fn parse_bitor(&mut self) -> Result<i64, EsslDiagnostic> {
-        let mut lhs = self.parse_bitxor()?;
+    fn parse_bitor(&mut self, eval: bool) -> Result<i64, EsslDiagnostic> {
+        let mut lhs = self.parse_bitxor(eval)?;
         while matches!(self.peek(), Some(ExprTok::Pipe)) {
             self.pos += 1;
-            lhs |= self.parse_bitxor()?;
+            lhs |= self.parse_bitxor(eval)?;
         }
         Ok(lhs)
     }
 
-    fn parse_bitxor(&mut self) -> Result<i64, EsslDiagnostic> {
-        let mut lhs = self.parse_bitand()?;
+    fn parse_bitxor(&mut self, eval: bool) -> Result<i64, EsslDiagnostic> {
+        let mut lhs = self.parse_bitand(eval)?;
         while matches!(self.peek(), Some(ExprTok::Caret)) {
             self.pos += 1;
-            lhs ^= self.parse_bitand()?;
+            lhs ^= self.parse_bitand(eval)?;
         }
         Ok(lhs)
     }
 
-    fn parse_bitand(&mut self) -> Result<i64, EsslDiagnostic> {
-        let mut lhs = self.parse_eq()?;
+    fn parse_bitand(&mut self, eval: bool) -> Result<i64, EsslDiagnostic> {
+        let mut lhs = self.parse_eq(eval)?;
         while matches!(self.peek(), Some(ExprTok::Amp)) {
             self.pos += 1;
-            lhs &= self.parse_eq()?;
+            lhs &= self.parse_eq(eval)?;
         }
         Ok(lhs)
     }
 
-    fn parse_eq(&mut self) -> Result<i64, EsslDiagnostic> {
-        let mut lhs = self.parse_rel()?;
+    fn parse_eq(&mut self, eval: bool) -> Result<i64, EsslDiagnostic> {
+        let mut lhs = self.parse_rel(eval)?;
         loop {
             match self.peek() {
                 Some(ExprTok::EqEq) => {
                     self.pos += 1;
-                    lhs = i64::from(lhs == self.parse_rel()?);
+                    lhs = i64::from(lhs == self.parse_rel(eval)?);
                 }
                 Some(ExprTok::BangEq) => {
                     self.pos += 1;
-                    lhs = i64::from(lhs != self.parse_rel()?);
+                    lhs = i64::from(lhs != self.parse_rel(eval)?);
                 }
                 _ => return Ok(lhs),
             }
         }
     }
 
-    fn parse_rel(&mut self) -> Result<i64, EsslDiagnostic> {
-        let mut lhs = self.parse_shift()?;
+    fn parse_rel(&mut self, eval: bool) -> Result<i64, EsslDiagnostic> {
+        let mut lhs = self.parse_shift(eval)?;
         loop {
             match self.peek() {
-                Some(ExprTok::Lt) => { self.pos += 1; lhs = i64::from(lhs < self.parse_shift()?); }
-                Some(ExprTok::LtEq) => { self.pos += 1; lhs = i64::from(lhs <= self.parse_shift()?); }
-                Some(ExprTok::Gt) => { self.pos += 1; lhs = i64::from(lhs > self.parse_shift()?); }
-                Some(ExprTok::GtEq) => { self.pos += 1; lhs = i64::from(lhs >= self.parse_shift()?); }
+                Some(ExprTok::Lt) => { self.pos += 1; lhs = i64::from(lhs < self.parse_shift(eval)?); }
+                Some(ExprTok::LtEq) => { self.pos += 1; lhs = i64::from(lhs <= self.parse_shift(eval)?); }
+                Some(ExprTok::Gt) => { self.pos += 1; lhs = i64::from(lhs > self.parse_shift(eval)?); }
+                Some(ExprTok::GtEq) => { self.pos += 1; lhs = i64::from(lhs >= self.parse_shift(eval)?); }
                 _ => return Ok(lhs),
             }
         }
     }
 
-    fn parse_shift(&mut self) -> Result<i64, EsslDiagnostic> {
-        let mut lhs = self.parse_add()?;
+    fn parse_shift(&mut self, eval: bool) -> Result<i64, EsslDiagnostic> {
+        let mut lhs = self.parse_add(eval)?;
         loop {
             match self.peek() {
                 Some(ExprTok::Shl) => {
                     self.pos += 1;
-                    let rhs = self.parse_add()?;
+                    let rhs = self.parse_add(eval)?;
                     let shift = u32::try_from(rhs.clamp(0, 63)).unwrap_or(0);
                     lhs = lhs.wrapping_shl(shift);
                 }
                 Some(ExprTok::Shr) => {
                     self.pos += 1;
-                    let rhs = self.parse_add()?;
+                    let rhs = self.parse_add(eval)?;
                     let shift = u32::try_from(rhs.clamp(0, 63)).unwrap_or(0);
                     lhs = lhs.wrapping_shr(shift);
                 }
@@ -1655,54 +1689,62 @@ impl ExprParser<'_> {
         }
     }
 
-    fn parse_add(&mut self) -> Result<i64, EsslDiagnostic> {
-        let mut lhs = self.parse_mul()?;
+    fn parse_add(&mut self, eval: bool) -> Result<i64, EsslDiagnostic> {
+        let mut lhs = self.parse_mul(eval)?;
         loop {
             match self.peek() {
-                Some(ExprTok::Plus) => { self.pos += 1; lhs = lhs.wrapping_add(self.parse_mul()?); }
-                Some(ExprTok::Minus) => { self.pos += 1; lhs = lhs.wrapping_sub(self.parse_mul()?); }
+                Some(ExprTok::Plus) => { self.pos += 1; lhs = lhs.wrapping_add(self.parse_mul(eval)?); }
+                Some(ExprTok::Minus) => { self.pos += 1; lhs = lhs.wrapping_sub(self.parse_mul(eval)?); }
                 _ => return Ok(lhs),
             }
         }
     }
 
-    fn parse_mul(&mut self) -> Result<i64, EsslDiagnostic> {
-        let mut lhs = self.parse_unary()?;
+    fn parse_mul(&mut self, eval: bool) -> Result<i64, EsslDiagnostic> {
+        let mut lhs = self.parse_unary(eval)?;
         loop {
             match self.peek() {
-                Some(ExprTok::Star) => { self.pos += 1; lhs = lhs.wrapping_mul(self.parse_unary()?); }
+                Some(ExprTok::Star) => { self.pos += 1; lhs = lhs.wrapping_mul(self.parse_unary(eval)?); }
                 Some(ExprTok::Slash) => {
                     self.pos += 1;
-                    let rhs = self.parse_unary()?;
+                    let rhs = self.parse_unary(eval)?;
                     if rhs == 0 {
-                        return Err(self.err("division by zero in #if expression"));
+                        if eval {
+                            return Err(self.err("division by zero in #if expression"));
+                        }
+                        lhs = 0;
+                    } else {
+                        lhs = lhs.wrapping_div(rhs);
                     }
-                    lhs = lhs.wrapping_div(rhs);
                 }
                 Some(ExprTok::Percent) => {
                     self.pos += 1;
-                    let rhs = self.parse_unary()?;
+                    let rhs = self.parse_unary(eval)?;
                     if rhs == 0 {
-                        return Err(self.err("modulo by zero in #if expression"));
+                        if eval {
+                            return Err(self.err("modulo by zero in #if expression"));
+                        }
+                        lhs = 0;
+                    } else {
+                        lhs = lhs.wrapping_rem(rhs);
                     }
-                    lhs = lhs.wrapping_rem(rhs);
                 }
                 _ => return Ok(lhs),
             }
         }
     }
 
-    fn parse_unary(&mut self) -> Result<i64, EsslDiagnostic> {
+    fn parse_unary(&mut self, eval: bool) -> Result<i64, EsslDiagnostic> {
         match self.peek() {
-            Some(ExprTok::Plus) => { self.pos += 1; self.parse_unary() }
-            Some(ExprTok::Minus) => { self.pos += 1; Ok(self.parse_unary()?.wrapping_neg()) }
-            Some(ExprTok::Bang) => { self.pos += 1; Ok(i64::from(self.parse_unary()? == 0)) }
-            Some(ExprTok::Tilde) => { self.pos += 1; Ok(!self.parse_unary()?) }
-            _ => self.parse_primary(),
+            Some(ExprTok::Plus) => { self.pos += 1; self.parse_unary(eval) }
+            Some(ExprTok::Minus) => { self.pos += 1; Ok(self.parse_unary(eval)?.wrapping_neg()) }
+            Some(ExprTok::Bang) => { self.pos += 1; Ok(i64::from(self.parse_unary(eval)? == 0)) }
+            Some(ExprTok::Tilde) => { self.pos += 1; Ok(!self.parse_unary(eval)?) }
+            _ => self.parse_primary(eval),
         }
     }
 
-    fn parse_primary(&mut self) -> Result<i64, EsslDiagnostic> {
+    fn parse_primary(&mut self, eval: bool) -> Result<i64, EsslDiagnostic> {
         match self.peek().cloned() {
             Some(ExprTok::Num(n)) => {
                 self.pos += 1;
@@ -1710,7 +1752,7 @@ impl ExprParser<'_> {
             }
             Some(ExprTok::LParen) => {
                 self.pos += 1;
-                let v = self.parse_ternary()?;
+                let v = self.parse_ternary(eval)?;
                 if !matches!(self.peek(), Some(ExprTok::RParen)) {
                     return Err(self.err("unmatched `(` in #if expression"));
                 }

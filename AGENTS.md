@@ -1102,19 +1102,29 @@ Updated 2026-12-08:
 - **Plan & contracts:** `COMPREHENSIVE_PLAN_FOR_THE_DESIGN_OF_FRANKENTHREED.md`,
   `AGENTS.md`, `README.md`, `DEPENDENCY_ADMISSION.md`, `UPGRADE_LOG.md`,
   `rust-toolchain.toml` (`nightly-2026-08-31`).
-- **Rust workspace (`crates/`):** All 11 crates exist and compile (`91,065`
-  workspace Rust lines + `1,409` charged Asupersync host lines = `92,474 /
-  245,000` ceiling; `152,526` headroom). **Epic `F3D-15a` (`7k8.1..7k8.5`) is
-  closed:** `f3d-shader` (`9,751 / 30,000` lines, `32.5%`, `F3D-15b`+`F3D-16`
-  forecast `22k–28k / 30k` in `crates/f3d-shader/CONTRACT.md`; `no_std + alloc`
+- **Rust workspace (`crates/`):** All 11 crates exist and compile (`92,321`
+  workspace Rust lines + `1,409` charged Asupersync host lines = `93,730 /
+  245,000` ceiling; `151,270` headroom). **Epic `F3D-15a` (`7k8.1..7k8.5`) is
+  closed:** `f3d-shader` (`10,816 / 30,000` lines, `36.1%`, `F3D-15b`+`F3D-16`
+  forecast `23k–29k / 30k` in `crates/f3d-shader/CONTRACT.md`; `no_std + alloc`
   and `serde,naga-glsl` verified) ships a token/AST ESSL 1.00/3.00 preprocessor,
-  semantic normalizer + explicit coordinate-system & interface conventions
-  (`essl/conventions.rs`), H1 `MeshToonNodeMaterial` TSL lowering
-  (`toon_node.rs`), cross-stage linker, mapped chunk/line diagnostics, and
-  `naga = "=31.0.1"` bridge (`19/19` Rust tests, `0` warnings; wired into
-  `f3d-cli` via `compile-essl` and `lower-toon`, `7/7` tests).
+  semantic normalizer (incl. array `@location` sizing, `bvecN`/indexed `bool[N]`
+  `std140` lowering, constant-indexed sampler-array scalarization for
+  `USE_SHADOWMAP`, matrix vertex-input column splitting for `USE_INSTANCING`) +
+  explicit coordinate-system & interface conventions (`essl/conventions.rs`), H1
+  `MeshToonNodeMaterial` TSL lowering (`toon_node.rs`), cross-stage linker,
+  mapped chunk/line diagnostics, and `naga = "=31.0.1"` bridge (nested uniform
+  struct `@align(16)` restoration + mip-0 `textureSampleCompareLevel` lowering;
+  `22/22` Rust tests, `0` warnings; wired into `f3d-cli` via `compile-essl`
+  incl. `--shaderlib` and `lower-toon`, `7/7` tests; wired into `f3d-conformance`
+  `5`-check suite, `9/9` tests).
   Verified live on **both Chrome 158 (Dawn Metal-3) and Safari 27.0.1 (WebKit
-  Metal)**: `12/12` `15a.1` `ShaderLib` compiles, `7/7` `15a.4` convention GPU
+  Metal)**: `26/27` expanded `ShaderLib` corpus programs (`27/27` vertex,
+  `53/54` modules, covering all `18/18` pinned r186 `ShaderLib/*.glsl.js` files
+  incl. `meshphong_shadow_dir1`, `meshphong_instanced_shadow`, `shadow_pcf_dir1`;
+  only `shadow_dir1` `SHADOWMAP_TYPE_BASIC` RGBA `textureSample` inside
+  non-uniform `if` remains for `F3D-15b.1` derivative hoisting), `12/12` `15a.1`
+  `ShaderLib` compiles, `7/7` `15a.4` convention GPU
   draws, `4/4` `15a.3` H1 toon compiles + `3/3` differential scenes vs
   `THREE.WebGPURenderer` (`maxDiff <= 1`, `0%`), and `15/15` `15a.2` H2 compiles
   + `18/18` differential `MarchingCubes` scenes vs `THREE.WebGLRenderer`
@@ -1133,7 +1143,7 @@ Updated 2026-12-08:
   Run `bash scripts/line-count.sh` for live counts.
 - **JS ingestion, compatibility & general-webgpu bridge (`tools/`):**
   `tools/ingest/`, `tools/compat/`, `tools/compat-facade/`, `tools/upstream/`,
-  `tools/harness/`. Production JS/TS is `120,542` lines (far over Plan §17.2's
+  `tools/harness/`. Production JS/TS is `120,551` lines (far over Plan §17.2's
   `~12,000` target); do not grow a second engine in JS — move hot paths into
   Rust workspace crates.
 - **Pinned r186 oracle, census & compatibility boundary (`upstream/`, `compatibility/`, `benchmarks/`):**

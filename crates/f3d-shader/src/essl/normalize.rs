@@ -416,12 +416,64 @@ fn sampler_to_texture_type(s: &str) -> Option<(&'static str, bool)> {
     }
 }
 
-fn location_slots_for_type(ty: &str) -> u32 {
+fn parse_const_array_len(suffix: Option<&str>) -> Option<u32> {
+    let mut rest = suffix?.trim();
+    if !rest.starts_with('[') {
+        return None;
+    }
+    let mut total = 1u32;
+    while !rest.is_empty() {
+        let after_lb = rest.strip_prefix('[')?;
+        let rb = after_lb.find(']')?;
+        let inner = after_lb[..rb].trim().trim_end_matches(['u', 'U']);
+        let n = inner.parse::<u32>().ok()?;
+        total = total.checked_mul(n)?;
+        rest = after_lb[rb + 1..].trim();
+    }
+    Some(total)
+}
+
+fn matrix_input_columns(ty: &str) -> Option<(u32, &'static str)> {
     match ty {
-        "mat4" | "mat4x4" | "mat4x3" | "mat4x2" => 4,
-        "mat3" | "mat3x3" | "mat3x4" | "mat3x2" => 3,
-        "mat2" | "mat2x2" | "mat2x3" | "mat2x4" => 2,
-        _ => 1,
+        "mat4" | "mat4x4" => Some((4, "vec4")),
+        "mat4x3" => Some((4, "vec3")),
+        "mat4x2" => Some((4, "vec2")),
+        "mat3" | "mat3x3" => Some((3, "vec3")),
+        "mat3x4" => Some((3, "vec4")),
+        "mat3x2" => Some((3, "vec2")),
+        "mat2" | "mat2x2" => Some((2, "vec2")),
+        "mat2x4" => Some((2, "vec4")),
+        "mat2x3" => Some((2, "vec3")),
+        _ => None,
+    }
+}
+
+fn location_slots_for_type(ty: &str) -> u32 {
+    matrix_input_columns(ty).map_or(1, |(cols, _)| cols)
+}
+
+fn location_slots_for_var(ty: &str, array_suffix: Option<&str>) -> u32 {
+    let base = location_slots_for_type(ty);
+    let len = parse_const_array_len(array_suffix).unwrap_or(1).max(1);
+    base.saturating_mul(len)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UniformBoolKind {
+    None,
+    Scalar,
+    Vec2,
+    Vec3,
+    Vec4,
+}
+
+fn bool_uniform_lowering(ty: &str) -> Option<(&'static str, UniformBoolKind)> {
+    match ty {
+        "bool" => Some(("uint", UniformBoolKind::Scalar)),
+        "bvec2" => Some(("uvec2", UniformBoolKind::Vec2)),
+        "bvec3" => Some(("uvec3", UniformBoolKind::Vec3)),
+        "bvec4" => Some(("uvec4", UniformBoolKind::Vec4)),
+        _ => None,
     }
 }
 
@@ -522,7 +574,8 @@ pub fn normalize_essl_stage_with_conventions(
 
     // Reserve binding 0 for F3dUniforms when bare uniforms exist; assign others sequentially.
     let mut next_binding: u32 = 1;
-    let mut raw_blocks: Vec<(UniformBlockVar, Vec<Tok>, u32)> = Vec::new();
+    let mut raw_blocks: Vec<(UniformBlockVar, Option<String>, Vec<Tok>, u32)> = Vec::new();
+    let mut sampler_arrays: BTreeMap<String, u32> = BTreeMap::new();
 
     let mut i = 0;
     while i < tokens.len() {
@@ -555,21 +608,29 @@ pub fn normalize_essl_stage_with_conventions(
             continue;
         }
 
-        // 2. Peek optional layout(...), interpolation/precision qualifiers, storage class.
+        // 2. Peek optional layout(...), interpolation/precision qualifiers (in any valid GLSL order),
+        //    followed by storage class.
         let mut cursor = i;
         let mut explicit_loc = None;
-        if let Some((loc, after_layout)) = parse_layout_location(&tokens, cursor) {
-            explicit_loc = loc;
-            cursor = after_layout;
-        }
         let mut interp = Vec::new();
-        while cursor < tokens.len()
-            && (is_interp_qual(&tokens[cursor].text) || is_precision_qual(&tokens[cursor].text))
-        {
+        while cursor < tokens.len() {
+            if let Some((loc, after_layout)) = parse_layout_location(&tokens, cursor) {
+                if loc.is_some() {
+                    explicit_loc = loc;
+                }
+                cursor = after_layout;
+                continue;
+            }
             if is_interp_qual(&tokens[cursor].text) {
                 interp.push(tokens[cursor].text.clone());
+                cursor += 1;
+                continue;
             }
-            cursor += 1;
+            if is_precision_qual(&tokens[cursor].text) {
+                cursor += 1;
+                continue;
+            }
+            break;
         }
 
         let storage = tokens.get(cursor).map(|t| t.text.as_str());
@@ -594,9 +655,20 @@ pub fn normalize_essl_stage_with_conventions(
                     return Err(EsslDiagnostic::new("normalize", format!("unclosed uniform block `{block_name}`"), Some(o), s));
                 };
                 let mut end = brace_end + 1;
+                let mut instance_array = None;
                 let instance_name = if tokens.get(end).is_some_and(|t| t.kind == TokKind::Ident) {
                     let n = tokens[end].text.clone();
                     end += 1;
+                    let arr_start = end;
+                    while tokens.get(end).is_some_and(|t| t.text == "[")
+                        && let Some(rb) = find_matching(&tokens, end, "[", "]")
+                    {
+                        end = rb + 1;
+                    }
+                    if end > arr_start {
+                        let suffix: String = tokens[arr_start..end].iter().map(|t| t.text.as_str()).collect();
+                        instance_array = Some(suffix);
+                    }
                     Some(n)
                 } else {
                     None
@@ -616,7 +688,7 @@ pub fn normalize_essl_stage_with_conventions(
                 };
                 let inner_toks = tokens[brace_start..=brace_end].to_vec();
                 uniform_blocks.push(blk.clone());
-                raw_blocks.push((blk, inner_toks, start_line));
+                raw_blocks.push((blk, instance_array, inner_toks, start_line));
                 i = end;
                 continue;
             }
@@ -638,7 +710,42 @@ pub fn normalize_essl_stage_with_conventions(
                         }
                         if storage_str == "uniform" {
                             if let Some((tex_ty, is_shadow)) = sampler_to_texture_type(&ty) {
-                                if !samplers.iter().any(|s| s.name == name) {
+                                if let Some(ref arr_suf) = array_suffix {
+                                    const MAX_SCALARIZED_SAMPLERS: u32 = 64;
+                                    let Some(arr_len) = parse_const_array_len(Some(arr_suf.as_str()))
+                                        .filter(|&n| n >= 1 && n <= MAX_SCALARIZED_SAMPLERS)
+                                    else {
+                                        let (o, s) = origin_of(pre, start_line);
+                                        return Err(EsslDiagnostic::new(
+                                            "normalize",
+                                            format!("sampler array `{name}{arr_suf}` requires a constant size in 1..={MAX_SCALARIZED_SAMPLERS} for WGSL core scalarization"),
+                                            Some(o),
+                                            s,
+                                        ));
+                                    };
+                                    if !sampler_arrays.contains_key(&name) {
+                                        sampler_arrays.insert(name.clone(), arr_len);
+                                        for k in 0..arr_len {
+                                            let elem_name = format!("{name}[{k}]");
+                                            let tb = next_binding;
+                                            let sb = next_binding + 1;
+                                            next_binding += 2;
+                                            samplers.push(SamplerBinding {
+                                                texture_ident: format!("f3d_tex_{name}_{k}"),
+                                                sampler_ident: format!("f3d_smp_{name}_{k}"),
+                                                name: elem_name,
+                                                sampler_type: ty.clone(),
+                                                texture_type: tex_ty.to_string(),
+                                                is_shadow,
+                                                is_integer: is_integer_sampler_type(&ty),
+                                                group: bind_group,
+                                                texture_binding: tb,
+                                                sampler_binding: sb,
+                                                origin: origin.clone(),
+                                            });
+                                        }
+                                    }
+                                } else if !samplers.iter().any(|s| s.name == name) {
                                     let tb = next_binding;
                                     let sb = next_binding + 1;
                                     next_binding += 2;
@@ -657,17 +764,14 @@ pub fn normalize_essl_stage_with_conventions(
                                     });
                                 }
                             } else if !uniforms.iter().any(|u| u.name == name) {
-                                let lowered_from_bool = ty == "bool";
+                                let lowered = bool_uniform_lowering(&ty);
                                 uniforms.push(UniformVar {
                                     name,
                                     glsl_type: ty.clone(),
-                                    std140_type: if lowered_from_bool {
-                                        String::from("uint")
-                                    } else {
-                                        ty.clone()
-                                    },
+                                    std140_type: lowered
+                                        .map_or_else(|| ty.clone(), |(std_ty, _)| String::from(std_ty)),
                                     array_suffix,
-                                    lowered_from_bool,
+                                    lowered_from_bool: lowered.is_some(),
                                     origin: origin.clone(),
                                 });
                             }
@@ -897,8 +1001,23 @@ pub fn normalize_essl_stage_with_conventions(
 
     // Only keep uniforms referenced in body (avoids dead standard prelude uniforms in WGSL)
     // unless `uniforms` would omit something needed; keep referenced bare uniforms and samplers.
+    let mut used_sampler_elems = BTreeSet::new();
+    if !sampler_arrays.is_empty() {
+        collect_sampler_array_uses(&body_items, &sampler_arrays, pre, &mut used_sampler_elems)?;
+        if !used_sampler_elems.is_empty() {
+            applied_transforms.push(TransformEvent::new(
+                "scalarize-sampler-array",
+                true,
+                used_sampler_elems.len(),
+                format!(
+                    "scalarized {} constant-indexed sampler array element(s) into individual (texture, sampler) bindings",
+                    used_sampler_elems.len()
+                ),
+            ));
+        }
+    }
     uniforms.retain(|u| referenced_idents.contains(&u.name));
-    samplers.retain(|s| referenced_idents.contains(&s.name));
+    samplers.retain(|s| referenced_idents.contains(&s.name) || used_sampler_elems.contains(&s.name));
 
     // Synthesize convention helper uniforms only when the stage actually references the builtin.
     let flip_frag_coord_y = stage == ShaderStage::Fragment
@@ -940,20 +1059,50 @@ pub fn normalize_essl_stage_with_conventions(
     }
     for (idx, b) in uniform_blocks.iter_mut().enumerate() {
         b.binding = tight_binding;
-        if let Some((rb, _, _)) = raw_blocks.get_mut(idx) {
+        if let Some((rb, _, _, _)) = raw_blocks.get_mut(idx) {
             rb.binding = tight_binding;
         }
         tight_binding += 1;
     }
 
-    let uniform_map: BTreeMap<String, bool> = uniforms
+    let uniform_map: BTreeMap<String, UniformBoolKind> = uniforms
         .iter()
-        .map(|u| (u.name.clone(), u.lowered_from_bool))
+        .map(|u| {
+            let kind = bool_uniform_lowering(&u.glsl_type)
+                .map_or(UniformBoolKind::None, |(_, k)| k);
+            (u.name.clone(), kind)
+        })
         .collect();
     let sampler_map: BTreeMap<String, SamplerBinding> = samplers
         .iter()
         .map(|s| (s.name.clone(), s.clone()))
         .collect();
+
+    // WGSL forbids matrix types (e.g. Three.js `attribute mat4 instanceMatrix`) on vertex
+    // `@location(N)` inputs (`NotIOShareableType`). Split each into consecutive `vecR` column
+    // inputs at `assigned_location + 0..cols` and reconstruct `mat*(col0, col1, ...)` on read.
+    let matrix_inputs: BTreeMap<String, (String, u32)> = if stage == ShaderStage::Vertex {
+        inputs
+            .iter()
+            .filter(|v| v.array_suffix.is_none())
+            .filter_map(|v| {
+                matrix_input_columns(&v.ty).map(|(cols, _)| (v.name.clone(), (v.ty.clone(), cols)))
+            })
+            .collect()
+    } else {
+        BTreeMap::new()
+    };
+    if !matrix_inputs.is_empty() {
+        applied_transforms.push(TransformEvent::new(
+            "split-matrix-vertex-input",
+            true,
+            matrix_inputs.len(),
+            format!(
+                "split {} matrix vertex attribute(s) into consecutive vecN @location column inputs for WGSL IO compatibility",
+                matrix_inputs.len()
+            ),
+        ));
+    }
 
     // Collect user-defined functions with combined `sampler*` parameters so headers and call
     // sites split `(sampler2D s, ...)` into `(texture2D f3d_ptex_s, sampler f3d_psmp_s, ...)`.
@@ -963,6 +1112,7 @@ pub fn normalize_essl_stage_with_conventions(
     let ctx = RewriteCtx {
         uniforms: &uniform_map,
         samplers: &sampler_map,
+        matrix_inputs: &matrix_inputs,
         sampler_param_fns: &sampler_param_fns,
         conventions,
         stage,
@@ -1181,28 +1331,70 @@ pub fn normalize_essl_stage_with_conventions(
         }
     }
 
-    // Emit stage inputs.
+    // Emit stage inputs. (WGSL forbids `@invariant` on `@location(N)` varyings; keep it in metadata.)
     for v in &inputs {
-        let interp_str = if v.interpolation.is_empty() {
+        let emitted_interp: Vec<&str> = v
+            .interpolation
+            .iter()
+            .map(String::as_str)
+            .filter(|q| *q != "invariant")
+            .collect();
+        if emitted_interp.len() < v.interpolation.len() {
+            warnings.push(format!(
+                "omitted GLSL `invariant` qualifier on @location input `{}` (WGSL restricts @invariant to @builtin(position))",
+                v.name
+            ));
+        }
+        let interp_str = if emitted_interp.is_empty() {
             String::new()
         } else {
-            format!("{} ", v.interpolation.join(" "))
+            format!("{} ", emitted_interp.join(" "))
         };
         let arr = v.array_suffix.as_deref().unwrap_or("");
-        push_syn(
-            &mut out_lines,
-            &mut out_map,
-            format!("layout(location = {}) {interp_str}in {} {}{arr};", v.assigned_location, v.ty, v.name),
-            v.origin.clone(),
-        );
+        if stage == ShaderStage::Vertex
+            && v.array_suffix.is_none()
+            && let Some((cols, col_ty)) = matrix_input_columns(&v.ty)
+        {
+            for c in 0..cols {
+                push_syn(
+                    &mut out_lines,
+                    &mut out_map,
+                    format!(
+                        "layout(location = {}) {interp_str}in {col_ty} f3d_col_{}_{c};",
+                        v.assigned_location.saturating_add(c),
+                        v.name
+                    ),
+                    v.origin.clone(),
+                );
+            }
+        } else {
+            push_syn(
+                &mut out_lines,
+                &mut out_map,
+                format!("layout(location = {}) {interp_str}in {} {}{arr};", v.assigned_location, v.ty, v.name),
+                v.origin.clone(),
+            );
+        }
     }
 
     // Emit stage outputs.
     for v in &outputs {
-        let interp_str = if v.interpolation.is_empty() {
+        let emitted_interp: Vec<&str> = v
+            .interpolation
+            .iter()
+            .map(String::as_str)
+            .filter(|q| *q != "invariant")
+            .collect();
+        if emitted_interp.len() < v.interpolation.len() {
+            warnings.push(format!(
+                "omitted GLSL `invariant` qualifier on @location output `{}` (WGSL restricts @invariant to @builtin(position))",
+                v.name
+            ));
+        }
+        let interp_str = if emitted_interp.is_empty() {
             String::new()
         } else {
-            format!("{} ", v.interpolation.join(" "))
+            format!("{} ", emitted_interp.join(" "))
         };
         let arr = v.array_suffix.as_deref().unwrap_or("");
         push_syn(
@@ -1273,13 +1465,12 @@ pub fn normalize_essl_stage_with_conventions(
     }
 
     // Emit authored uniform blocks with explicit set/binding.
-    for (blk, inner, start_line) in &raw_blocks {
+    for (blk, inst_arr, inner, start_line) in &raw_blocks {
         let (origin, stack) = origin_of(pre, *start_line);
         let body_text = render_tokens_preserving_precision_strip(inner);
-        let inst = blk
-            .instance_name
-            .as_deref()
-            .map_or_else(String::new, |n| format!(" {n}"));
+        let inst = blk.instance_name.as_deref().map_or_else(String::new, |n| {
+            format!(" {n}{}", inst_arr.as_deref().unwrap_or(""))
+        });
         out_lines.push(format!(
             "layout(set = {}, binding = {}, std140) uniform {} {body_text}{inst};",
             blk.group, blk.binding, blk.block_name
@@ -1334,26 +1525,26 @@ pub fn cross_stage_link(
     let mut loc_map = BTreeMap::new();
     let mut used_slots = BTreeSet::new();
 
-    // Reserve explicit locations first.
+    // Reserve explicit locations first (accounting for matrix and array slot widths).
     for vo in &vert.outputs {
         if let Some(loc) = vo.explicit_location {
-            for s in 0..location_slots_for_type(&vo.ty) {
-                used_slots.insert(loc + s);
+            for s in 0..location_slots_for_var(&vo.ty, vo.array_suffix.as_deref()) {
+                used_slots.insert(loc.saturating_add(s));
             }
             loc_map.insert(vo.name.clone(), loc);
         }
     }
-    let alloc_slot = |ty: &str, used: &mut BTreeSet<u32>| -> u32 {
-        let width = location_slots_for_type(ty);
+    let alloc_slot = |ty: &str, arr: Option<&str>, used: &mut BTreeSet<u32>| -> u32 {
+        let width = location_slots_for_var(ty, arr);
         let mut candidate = 0u32;
         loop {
-            if (0..width).all(|s| !used.contains(&(candidate + s))) {
+            if (0..width).all(|s| !used.contains(&candidate.saturating_add(s))) {
                 for s in 0..width {
-                    used.insert(candidate + s);
+                    used.insert(candidate.saturating_add(s));
                 }
                 return candidate;
             }
-            candidate += 1;
+            candidate = candidate.saturating_add(1);
         }
     };
 
@@ -1365,12 +1556,27 @@ pub fn cross_stage_link(
 
     for fi in &frag.inputs {
         if let Some(vo) = vert_map.get(fi.name.as_str()) {
-            if vo.ty != fi.ty {
+            if vo.ty != fi.ty || vo.array_suffix != fi.array_suffix {
+                let v_arr = vo.array_suffix.as_deref().unwrap_or("");
+                let f_arr = fi.array_suffix.as_deref().unwrap_or("");
                 return Err(EsslDiagnostic::new(
                     "link",
                     format!(
-                        "varying `{}` type mismatch: vertex emits `{}` ({}:{}), fragment reads `{}` ({}:{})",
+                        "varying `{}` type mismatch: vertex emits `{}{v_arr}` ({}:{}), fragment reads `{}{f_arr}` ({}:{})",
                         fi.name, vo.ty, vo.origin.chunk, vo.origin.line, fi.ty, fi.origin.chunk, fi.origin.line
+                    ),
+                    Some(fi.origin.clone()),
+                    Vec::new(),
+                ));
+            }
+            if let (Some(vl), Some(fl)) = (vo.explicit_location, fi.explicit_location)
+                && vl != fl
+            {
+                return Err(EsslDiagnostic::new(
+                    "link",
+                    format!(
+                        "varying `{}` explicit location mismatch: vertex uses location = {vl} ({}:{}), fragment uses location = {fl} ({}:{})",
+                        fi.name, vo.origin.chunk, vo.origin.line, fi.origin.chunk, fi.origin.line
                     ),
                     Some(fi.origin.clone()),
                     Vec::new(),
@@ -1379,13 +1585,13 @@ pub fn cross_stage_link(
             let loc = if let Some(&existing) = loc_map.get(&fi.name) {
                 existing
             } else if let Some(fl) = fi.explicit_location {
-                for s in 0..location_slots_for_type(&fi.ty) {
-                    used_slots.insert(fl + s);
+                for s in 0..location_slots_for_var(&fi.ty, fi.array_suffix.as_deref()) {
+                    used_slots.insert(fl.saturating_add(s));
                 }
                 loc_map.insert(fi.name.clone(), fl);
                 fl
             } else {
-                let l = alloc_slot(&fi.ty, &mut used_slots);
+                let l = alloc_slot(&fi.ty, fi.array_suffix.as_deref(), &mut used_slots);
                 loc_map.insert(fi.name.clone(), l);
                 l
             };
@@ -1408,7 +1614,7 @@ pub fn cross_stage_link(
     // Assign any unmatched vertex outputs too so vertex IR remains collision-free.
     for vo in &vert.outputs {
         if !loc_map.contains_key(&vo.name) {
-            let l = alloc_slot(&vo.ty, &mut used_slots);
+            let l = alloc_slot(&vo.ty, vo.array_suffix.as_deref(), &mut used_slots);
             loc_map.insert(vo.name.clone(), l);
         }
     }
@@ -1423,15 +1629,16 @@ pub fn cross_stage_link(
 fn assign_locations(vars: &mut [StageIoVar], overrides: Option<&BTreeMap<String, u32>>) {
     let mut used = BTreeSet::new();
     for v in vars.iter_mut() {
+        let width = location_slots_for_var(&v.ty, v.array_suffix.as_deref());
         if let Some(ov) = overrides.and_then(|m| m.get(&v.name).copied()) {
             v.assigned_location = ov;
-            for s in 0..location_slots_for_type(&v.ty) {
-                used.insert(ov + s);
+            for s in 0..width {
+                used.insert(ov.saturating_add(s));
             }
         } else if let Some(exp) = v.explicit_location {
             v.assigned_location = exp;
-            for s in 0..location_slots_for_type(&v.ty) {
-                used.insert(exp + s);
+            for s in 0..width {
+                used.insert(exp.saturating_add(s));
             }
         }
     }
@@ -1439,13 +1646,13 @@ fn assign_locations(vars: &mut [StageIoVar], overrides: Option<&BTreeMap<String,
         if overrides.is_some_and(|m| m.contains_key(&v.name)) || v.explicit_location.is_some() {
             continue;
         }
-        let width = location_slots_for_type(&v.ty);
+        let width = location_slots_for_var(&v.ty, v.array_suffix.as_deref());
         let mut candidate = 0u32;
-        while !(0..width).all(|s| !used.contains(&(candidate + s))) {
-            candidate += 1;
+        while !(0..width).all(|s| !used.contains(&candidate.saturating_add(s))) {
+            candidate = candidate.saturating_add(1);
         }
         for s in 0..width {
-            used.insert(candidate + s);
+            used.insert(candidate.saturating_add(s));
         }
         v.assigned_location = candidate;
     }
@@ -1615,8 +1822,9 @@ fn is_glsl_type_keyword(s: &str) -> bool {
 }
 
 struct RewriteCtx<'a> {
-    uniforms: &'a BTreeMap<String, bool>,
+    uniforms: &'a BTreeMap<String, UniformBoolKind>,
     samplers: &'a BTreeMap<String, SamplerBinding>,
+    matrix_inputs: &'a BTreeMap<String, (String, u32)>,
     sampler_param_fns: &'a BTreeMap<String, BTreeSet<usize>>,
     conventions: &'a CoordinateConventionOptions,
     stage: ShaderStage,
@@ -1725,10 +1933,100 @@ fn resolve_sampler<'a>(
     None
 }
 
+fn resolve_sampler_arg<'a>(
+    arg: &[Tok],
+    ctx: &'a RewriteCtx<'a>,
+    param_samplers: &'a BTreeMap<String, SamplerBinding>,
+    scopes: &[BTreeSet<String>],
+) -> Option<&'a SamplerBinding> {
+    if arg.len() == 1 && arg[0].kind == TokKind::Ident {
+        return resolve_sampler(&arg[0].text, ctx, param_samplers, scopes);
+    }
+    if arg.len() == 4
+        && arg[0].kind == TokKind::Ident
+        && arg[1].text == "["
+        && arg[3].text == "]"
+        && !scopes.iter().any(|s| s.contains(&arg[0].text))
+        && let Ok(idx) = arg[2].text.trim_end_matches(['u', 'U']).parse::<u32>()
+    {
+        return ctx.samplers.get(&format!("{}[{idx}]", arg[0].text));
+    }
+    None
+}
+
+fn collect_sampler_array_uses(
+    body_items: &[BodyItem],
+    sampler_arrays: &BTreeMap<String, u32>,
+    pre: &PreprocessedShader,
+    used: &mut BTreeSet<String>,
+) -> Result<(), EsslDiagnostic> {
+    for item in body_items {
+        if extract_fn_proto_name(&item.tokens).is_some()
+            || item.tokens.first().is_some_and(|t| t.text == "struct")
+        {
+            continue;
+        }
+        let (start_idx, params) = if extract_fn_def_name(&item.tokens).is_some()
+            && let Some(lp) = item.tokens.iter().position(|t| t.text == "(")
+            && let Some(rp) = find_matching(&item.tokens, lp, "(", ")")
+        {
+            (rp + 1, collect_function_param_names(&item.tokens))
+        } else {
+            (0, BTreeSet::new())
+        };
+        let toks = &item.tokens;
+        let mut i = start_idx;
+        while i < toks.len() {
+            if toks[i].kind == TokKind::Ident
+                && !(i > 0 && toks[i - 1].text == ".")
+                && !params.contains(&toks[i].text)
+                && let Some(&arr_len) = sampler_arrays.get(&toks[i].text)
+            {
+                if toks.get(i + 1).is_some_and(|t| t.text == "[")
+                    && let Some(idx_tok) = toks.get(i + 2)
+                    && let Ok(idx) = idx_tok.text.trim_end_matches(['u', 'U']).parse::<u32>()
+                    && toks.get(i + 3).is_some_and(|t| t.text == "]")
+                {
+                    if idx >= arr_len {
+                        let (o, s) = origin_of(pre, toks[i].line);
+                        return Err(EsslDiagnostic::new(
+                            "normalize",
+                            format!("sampler array `{}` index {idx} out of bounds (len {arr_len})", toks[i].text),
+                            Some(o),
+                            s,
+                        ));
+                    }
+                    used.insert(format!("{}[{idx}]", toks[i].text));
+                    i += 4;
+                    continue;
+                }
+                let (o, s) = origin_of(pre, toks[i].line);
+                return Err(EsslDiagnostic::new(
+                    "normalize",
+                    format!(
+                        "sampler array `{}` requires a constant integer literal index (e.g. {}[0]) for WGSL core compatibility (unroll via #pragma unroll_loop)",
+                        toks[i].text, toks[i].text
+                    ),
+                    Some(o),
+                    s,
+                ));
+            }
+            i += 1;
+        }
+    }
+    Ok(())
+}
+
 fn should_flip_sampler_v(sb: &SamplerBinding, conv: &CoordinateConventionOptions) -> bool {
     conv.texture_flip_y == TextureFlipYPolicy::FlipSampleV
         && sb.sampler_type == "sampler2D"
-        && (conv.flip_v_samplers.is_empty() || conv.flip_v_samplers.contains(&sb.name))
+        && (conv.flip_v_samplers.is_empty()
+            || conv.flip_v_samplers.contains(&sb.name)
+            || sb
+                .name
+                .split('[')
+                .next()
+                .is_some_and(|base| conv.flip_v_samplers.contains(base)))
 }
 
 fn extract_fn_def_name(tokens: &[Tok]) -> Option<String> {
@@ -2153,9 +2451,7 @@ fn rewrite_user_sampler_call(
             out.push(Tok { kind: TokKind::Punct, text: String::from(","), line: fn_tok.line });
         }
         if sampler_indices.contains(&aidx)
-            && arg.len() == 1
-            && arg[0].kind == TokKind::Ident
-            && let Some(sb) = resolve_sampler(&arg[0].text, ctx, param_samplers, scopes)
+            && let Some(sb) = resolve_sampler_arg(arg, ctx, param_samplers, scopes)
         {
             out.push(Tok { kind: TokKind::Ident, text: sb.texture_ident.clone(), line: arg[0].line });
             out.push(Tok { kind: TokKind::Punct, text: String::from(","), line: arg[0].line });
@@ -2273,9 +2569,7 @@ fn try_rewrite_expr_token(
     {
         let args = split_call_args(&tokens[i + 2..rp]);
         if let Some(first_arg) = args.first()
-            && first_arg.len() == 1
-            && first_arg[0].kind == TokKind::Ident
-            && let Some(sb) = resolve_sampler(&first_arg[0].text, ctx, param_samplers, scopes)
+            && let Some(sb) = resolve_sampler_arg(first_arg, ctx, param_samplers, scopes)
         {
             rewrite_texture_call(out, tok, upgraded_fn, sb, &args, tokens[rp].line, ctx, param_samplers, scopes, counters);
             return Some(rp + 1);
@@ -2325,9 +2619,40 @@ fn try_rewrite_expr_token(
     }
 
     if allow_ident_rewrite && !is_call_name && !scopes.iter().any(|s| s.contains(&tok.text)) {
-        if let Some(&was_bool) = ctx.uniforms.get(&tok.text) {
-            push_uniform_access(out, &tok.text, was_bool, tok.line);
+        if let Some((mat_ty, cols)) = ctx.matrix_inputs.get(&tok.text) {
+            out.push(Tok { kind: TokKind::Ident, text: mat_ty.clone(), line: tok.line });
+            out.push(Tok { kind: TokKind::Punct, text: String::from("("), line: tok.line });
+            for c in 0..*cols {
+                if c > 0 {
+                    out.push(Tok { kind: TokKind::Punct, text: String::from(","), line: tok.line });
+                }
+                out.push(Tok {
+                    kind: TokKind::Ident,
+                    text: format!("f3d_col_{}_{c}", tok.text),
+                    line: tok.line,
+                });
+            }
+            out.push(Tok { kind: TokKind::Punct, text: String::from(")"), line: tok.line });
             return Some(i + 1);
+        }
+        if let Some(&bool_kind) = ctx.uniforms.get(&tok.text) {
+            if bool_kind != UniformBoolKind::None
+                && tokens.get(i + 1).is_some_and(|t| t.text == "[")
+                && let Some(rb) = find_matching(tokens, i + 1, "[", "]")
+            {
+                let idx_toks = rewrite_expr_slice(&tokens[i + 2..rb], ctx, param_samplers, scopes, counters);
+                push_uniform_access(out, &tok.text, Some(&idx_toks), bool_kind, tok.line);
+                return Some(rb + 1);
+            }
+            push_uniform_access(out, &tok.text, None, bool_kind, tok.line);
+            return Some(i + 1);
+        }
+        if tokens.get(i + 1).is_some_and(|t| t.text == "[")
+            && let Some(slice) = tokens.get(i..i + 4)
+            && let Some(sb) = resolve_sampler_arg(slice, ctx, param_samplers, scopes)
+        {
+            push_combined_sampler_ctor(out, sb, tok.line);
+            return Some(i + 4);
         }
         if let Some(sb) = ctx.samplers.get(&tok.text) {
             push_combined_sampler_ctor(out, sb, tok.line);
@@ -2542,19 +2867,48 @@ fn rewrite_expr_slice(
     out
 }
 
-fn push_uniform_access(out: &mut Vec<Tok>, name: &str, was_bool: bool, line: u32) {
-    if was_bool {
-        out.push(Tok { kind: TokKind::Punct, text: String::from("("), line });
+fn push_uniform_access(
+    out: &mut Vec<Tok>,
+    name: &str,
+    index_toks: Option<&[Tok]>,
+    bool_kind: UniformBoolKind,
+    line: u32,
+) {
+    let push_member = |out: &mut Vec<Tok>| {
         out.push(Tok { kind: TokKind::Ident, text: String::from("f3d_u"), line });
         out.push(Tok { kind: TokKind::Punct, text: String::from("."), line });
         out.push(Tok { kind: TokKind::Ident, text: name.to_string(), line });
-        out.push(Tok { kind: TokKind::Punct, text: String::from("!="), line });
-        out.push(Tok { kind: TokKind::Number, text: String::from("0u"), line });
-        out.push(Tok { kind: TokKind::Punct, text: String::from(")"), line });
-    } else {
-        out.push(Tok { kind: TokKind::Ident, text: String::from("f3d_u"), line });
-        out.push(Tok { kind: TokKind::Punct, text: String::from("."), line });
-        out.push(Tok { kind: TokKind::Ident, text: name.to_string(), line });
+        if let Some(idx) = index_toks {
+            out.push(Tok { kind: TokKind::Punct, text: String::from("["), line });
+            out.extend_from_slice(idx);
+            out.push(Tok { kind: TokKind::Punct, text: String::from("]"), line });
+        }
+    };
+    match bool_kind {
+        UniformBoolKind::None => push_member(out),
+        UniformBoolKind::Scalar => {
+            out.push(Tok { kind: TokKind::Punct, text: String::from("("), line });
+            push_member(out);
+            out.push(Tok { kind: TokKind::Punct, text: String::from("!="), line });
+            out.push(Tok { kind: TokKind::Number, text: String::from("0u"), line });
+            out.push(Tok { kind: TokKind::Punct, text: String::from(")"), line });
+        }
+        UniformBoolKind::Vec2 | UniformBoolKind::Vec3 | UniformBoolKind::Vec4 => {
+            let uvec = match bool_kind {
+                UniformBoolKind::Vec2 => "uvec2",
+                UniformBoolKind::Vec3 => "uvec3",
+                _ => "uvec4",
+            };
+            out.push(Tok { kind: TokKind::Ident, text: String::from("notEqual"), line });
+            out.push(Tok { kind: TokKind::Punct, text: String::from("("), line });
+            push_member(out);
+            out.push(Tok { kind: TokKind::Punct, text: String::from(","), line });
+            out.push(Tok { kind: TokKind::Ident, text: String::from(uvec), line });
+            out.push(Tok { kind: TokKind::Punct, text: String::from("("), line });
+            out.push(Tok { kind: TokKind::Number, text: String::from("0u"), line });
+            out.push(Tok { kind: TokKind::Punct, text: String::from(")"), line });
+            out.push(Tok { kind: TokKind::Punct, text: String::from(")"), line });
+        }
     }
 }
 
