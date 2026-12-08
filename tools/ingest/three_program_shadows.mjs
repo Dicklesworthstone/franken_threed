@@ -174,7 +174,7 @@ export function createThreeProgramShadows({three: T, device, support, bindingOf,
   shadowState ??= createThreeProgramShadowState({three: T});
   const {maps, colorBindings} = shadowState;
   let disposed = false;
-  const geometries = new Map(), records = new Map(), lost = new Promise(() => {}), identityCamera = new T.Camera();
+  const geometries = new Map(), recordsByProgram = new Map(), lost = new Promise(() => {}), identityCamera = new T.Camera();
   const meshFail = (code, message) => { throw new ThreeProgramShadowError(code.replace(/^ANIMATION_RENDER_/, ''), message); };
   const meshes = createProgramMeshes({device, format: null, depthFormat: DEPTH_FORMAT, sampleCount: 1, maxDraws, label, fail: meshFail, scoped, lost});
   // ---- VSM blur (WebGLShadowMap's shadowMaterialVertical/Horizontal + VSMPass) --
@@ -193,10 +193,18 @@ export function createThreeProgramShadows({three: T, device, support, bindingOf,
   const ids = new WeakMap();
   let nextId = 0;
   const idOf = o => { let id = ids.get(o); if (id === undefined) ids.set(o, id = ++nextId); return id; };
-  // A record owns one geometry residency: the layout signature alone is shared by
-  // unrelated geometries, so the residency's identity is part of the key.
-  const recordKey = (compiled, gpu, geometry, glRaster, textures) =>
-    [compiled.key, idOf(gpu), geometry.signature, JSON.stringify(glRaster), ...textures.map(t => idOf(t.view) + ':' + idOf(t.sampler))].join('\u0001');
+  // A compiled descriptor can be evicted and recreated with the same shader source.
+  // Keep its full key once per program. Each record also owns its geometry residency.
+  const recordKey = (gpu, geometry, glRaster, textures) =>
+    [idOf(gpu), geometry.signature, JSON.stringify(glRaster), ...textures.map(t => idOf(t.view) + ':' + idOf(t.sampler))].join('\u0001');
+  function storeRecord(programKey, key, entry) {
+    let records = recordsByProgram.get(programKey);
+    if (!records) {
+      records = new Map();
+      recordsByProgram.set(programKey, records);
+    }
+    records.set(key, entry);
+  }
   const live = () => { if (disposed || shadowState.disposed) fail('DISPOSED', 'Program shadow owner is disposed'); };
   const normalizedType = settings => settings.type === T.PCFSoftShadowMap ? T.PCFShadowMap : settings.type;
   const reversedDepth = () => support.state().reversedDepthBuffer === true;
@@ -352,15 +360,15 @@ export function createThreeProgramShadows({three: T, device, support, bindingOf,
     });
     const raster = support.raster(material, {side: material.side});
     const glRaster = {...raster, frontFace: raster.frontFace === 'ccw' ? 'cw' : 'ccw', blend: null};
-    const key = 'vsm\u0001' + recordKey(compiled, gpu, geometry, glRaster, textures);
-    return {key, compiled, gpu, textures, glRaster, entry: records.get(key)};
+    const key = 'vsm\u0001' + recordKey(gpu, geometry, glRaster, textures);
+    return {key, compiled, gpu, textures, glRaster, entry: recordsByProgram.get(compiled.key)?.get(key)};
   }
   async function blurRecord(material) {
     const {key, compiled, gpu, textures, glRaster, entry} = blurLookup(material, true);
     if (entry) return entry;
     const options = {program: compiled.program, textures, raster: glRaster, topology: 'triangles'};
     const created = {record: await blurMeshes.add(gpu, options), textures, gpu, options};
-    records.set(key, created);
+    storeRecord(compiled.key, key, created);
     return created;
   }
   function blurRecordSync(material) {
@@ -513,8 +521,8 @@ export function createThreeProgramShadows({three: T, device, support, bindingOf,
     const topology = topologyOf(object, depthMaterial), raster = support.raster(depthMaterial, {side: depthMaterial.side, topology});
     // rows:'gl' mirrors clip Y: GL's counter-clockwise front faces are clockwise here.
     const glRaster = {...raster, frontFace: raster.frontFace === 'ccw' ? 'cw' : 'ccw', blend: null, writeMask: 0};
-    const key = recordKey(compiled, gpu, geometry, glRaster, textures) + '\u0001' + topology;
-    let entry = records.get(key);
+    const key = recordKey(gpu, geometry, glRaster, textures) + '\u0001' + topology;
+    let entry = recordsByProgram.get(compiled.key)?.get(key);
     if (entry) {
       // Accepted snapshots can use distinct source descriptors for the same
       // immutable GPU image. Keep the physical binding cache, but validate
@@ -525,7 +533,7 @@ export function createThreeProgramShadows({three: T, device, support, bindingOf,
     const options = {program: compiled.program, textures, raster: glRaster, topology, ...(strip ? {stripIndexFormat: strip} : {})};
     const record = await meshes.add(gpu, options);
     entry = {record, textures, gpu, options};
-    records.set(key, entry);
+    storeRecord(compiled.key, key, entry);
     return entry;
   }
 
@@ -718,7 +726,8 @@ export function createThreeProgramShadows({three: T, device, support, bindingOf,
     const uniforms = refresh(depthMaterial), textures = textureBindings(compiled.program.reflection, uniforms, object);
     const topology = topologyOf(object, depthMaterial), raster = support.raster(depthMaterial, {side: depthMaterial.side, topology});
     const glRaster = {...raster, frontFace: raster.frontFace === 'ccw' ? 'cw' : 'ccw', blend: null, writeMask: 0};
-    const entry = records.get(recordKey(compiled, gpu, geometry, glRaster, textures) + '\u0001' + topology);
+    const key = recordKey(gpu, geometry, glRaster, textures) + '\u0001' + topology;
+    const entry = recordsByProgram.get(compiled.key)?.get(key);
     if (!entry) fail('PREPARE', 'A shadow caster program or binding changed; call prepare()');
     entry.textures = textures;
     return entry;
@@ -774,7 +783,7 @@ export function createThreeProgramShadows({three: T, device, support, bindingOf,
       blurGeometries.clear(); blurMeshes.dispose(); fullScreenTri.dispose();
       shadowMaterialVertical.dispose(); shadowMaterialHorizontal.dispose();
       for (const byKey of geometries.values()) for (const gpu of byKey.values()) gpu.dispose();
-      geometries.clear(); records.clear(); meshes.dispose();
+      geometries.clear(); recordsByProgram.clear(); meshes.dispose();
       for (const material of materialListeners.values()) material.removeEventListener('dispose', onMaterialDispose);
       materialListeners.clear();
       for (const variants of Object.values(materialCache)) for (const material of Object.values(variants)) material.dispose();

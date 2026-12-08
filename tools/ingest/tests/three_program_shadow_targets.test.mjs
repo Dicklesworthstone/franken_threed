@@ -17,7 +17,8 @@ for(const kind of ['BasicShadowMap','PCFShadowMap','VSMShadowMap'])for(const lig
   const scene=new T.Scene(),camera=new T.PerspectiveCamera(50,1,.1,20);camera.position.z=4;camera.updateMatrixWorld();
   const object=new T.Mesh(new T.PlaneGeometry(),new T.MeshBasicMaterial());object.castShadow=true;object.frustumCulled=false;
   const light=new T[lightKind]();light.position.z=3;light.castShadow=true;light.shadow.mapSize.set(8,8);scene.add(object,light);scene.updateMatrixWorld();
-  const support=createThreeProgramSupport({three:T,state:()=>({toneMapping:T.NoToneMapping,outputColorSpace:T.LinearSRGBColorSpace})});
+  // VSM cycles through depth and blur programs, evicting their compiled descriptors between preparation and draw.
+  const support=createThreeProgramSupport({three:T,maxPrograms:1,state:()=>({toneMapping:T.NoToneMapping,outputColorSpace:T.LinearSRGBColorSpace})});
   const owner=createThreeProgramShadows({three:T,device:d,support,bindingOf:()=>assert.fail('unexpected source sampler')});
   const settings={enabled:true,autoUpdate:true,needsUpdate:false,type:T[kind]};
   try{
