@@ -814,6 +814,7 @@ export async function createGpuThreeScene(device,scene,{
   }
   const programShadows=()=>programShadowOwner??=(programSupport.createShadows?.(device,{bindingOf:t=>textureBinding(t),
     sourceOf:programSource,instanceHistory,sourceAttributeCallbacks,
+    createUniformPageAllocator:renderOptions.createUniformPageAllocator,
     clipping:programClippingControls,updateObject,captureBatch:captureProgramBatch})??
     fail('SHADOW','Program shadow maps need the program shadow owner'));
   // The renderer's shadowMap controls and the renderer object passed to shadow callbacks.
@@ -822,7 +823,8 @@ export async function createGpuThreeScene(device,scene,{
   const castingLights=camera=>programLightList(camera).filter(l=>l.castShadow);
   const shadowScene=()=>passMaterialFrame?.shadowFrame?.root??root;
   const shadowBoundary=error=>{if(error?.code==='THREE_PROGRAM_SHADOW_PREPARE')fail('PREPARE',error.message);throw error;};
-  const transmission=()=>transmissionOwner??=(programSupport.createTransmission?.(device,{scene:root,bindingOf:t=>t?textureBinding(t):placeholderBinding(),captureBatch:captureProgramBatch})??
+  const transmission=()=>transmissionOwner??=(programSupport.createTransmission?.(device,{scene:root,bindingOf:t=>t?textureBinding(t):placeholderBinding(),
+    createUniformPageAllocator:renderOptions.createUniformPageAllocator,captureBatch:captureProgramBatch})??
     fail('MATERIAL','Transmission needs the program transmission owner'));
   /** r186 transmissionRenderTarget[camera.id]: (camera.viewport || current viewport) x transmissionResolutionScale. */
   function transmissionSize(camera){

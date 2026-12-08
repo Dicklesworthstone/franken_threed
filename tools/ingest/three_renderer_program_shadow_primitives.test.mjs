@@ -6,7 +6,7 @@ import * as T from '../../upstream/three.js/build/three.module.js';
 import {createWebGLRendererClass} from './three_renderer.mjs';
 import {geometryDevice} from './fixtures/gpu_geometry_device.mjs';
 
-async function fixture(t, object, pointLight = false) {
+async function fixture(t, object, pointLight = false, classOptions = {}) {
   const device = geometryDevice(); device.textures = []; device.features = new Set(['float32-filterable']);
   Object.assign(device.limits, {maxTextureDimension2D: 8192, maxTextureArrayLayers: 256});
   device.createTexture = descriptor => {
@@ -23,7 +23,7 @@ async function fixture(t, object, pointLight = false) {
     configure(value) { configuration = value; }, unconfigure() {},
     getCurrentTexture() { return device.createTexture({size: [32, 24], format: configuration.format, usage: configuration.usage}); }
   })};
-  const Renderer = createWebGLRendererClass(T), renderer = new Renderer({canvas, device});
+  const Renderer = createWebGLRendererClass(T, classOptions), renderer = new Renderer({canvas, device});
   renderer.shadowMap.enabled = true; renderer.shadowMap.type = T.BasicShadowMap;
   const scene = new T.Scene(), camera = new T.PerspectiveCamera(50, 4 / 3, .1, 20);
   camera.position.z = 4; object.castShadow = true; object.frustumCulled = false;
@@ -110,4 +110,44 @@ test('indexed point color and shadow passes retain original IDs and requested po
   geometry.attributes.position.setX(1, -100); await f.render();
   assert.equal(positions(colorDraws().at(-1))[3], .75, 'unrequested CPU edits stay GPU-stale');
   assert.deepEqual(positions(initial), original, 'earlier submitted bytes remain independently observable');
+});
+
+test('shadow, VSM blur and transmission draws consume renderer-owned uniform allocations', async t => {
+  const planners = [];
+  const runtime = {WasmUniformPageAllocator: class {
+    constructor(alignment) {
+      this.alignment = Number(alignment); this.pages = []; this.freed = false; planners.push(this);
+    }
+    add_pages(capacities) { this.pages.push(...Array.from(capacities, size => ({size, used: this.alignment}))); }
+    allocate(size) {
+      assert.equal(this.freed, false);
+      for (const [pageIndex, page] of this.pages.entries()) {
+        const offset = Math.ceil(page.used / this.alignment) * this.alignment;
+        if (offset + size > page.size) continue;
+        page.used = offset + size; return Uint32Array.of(pageIndex, offset);
+      }
+      return new Uint32Array();
+    }
+    begin() { for (const page of this.pages) page.used = this.alignment; }
+    free() { assert.equal(this.freed, false); this.freed = true; }
+  }};
+  const object = new T.Mesh(new T.PlaneGeometry(), new T.MeshPhysicalMaterial({transmission: .5, thickness: .1}));
+  const f = await fixture(t, object, false, {maxDraws: 8, loadRustCore: async () => runtime});
+  f.renderer.shadowMap.type = T.VSMShadowMap;
+  const opaque = new T.Mesh(new T.PlaneGeometry(), new T.MeshBasicMaterial());
+  opaque.position.z = -1; opaque.frustumCulled = false; f.scene.add(opaque);
+  t.after(() => { opaque.geometry.dispose(); opaque.material.dispose(); });
+  await f.render();
+  const draws = f.device.snapshots.flat();
+  for (const label of ['f3d-program-shadows/program-uniforms', 'f3d-program-shadows/vsm/program-uniforms',
+    'f3d-program-transmission/program-uniforms']) {
+    const allocated = draws.flatMap(draw => [...draw.groups.values()].filter(({group}) =>
+      group.entries?.some(entry => entry.resource?.buffer?.label === label)));
+    assert.ok(allocated.length > 0, `${label} must submit an auxiliary draw`);
+    assert.ok(allocated.every(({offsets}) => offsets[0] >= f.device.limits.minUniformBufferOffsetAlignment),
+      `${label} must use the external planner's selected slice`);
+  }
+  assert.ok(planners.length >= 4, 'main, shadow, VSM and transmission pools keep separate planners');
+  await f.renderer.dispose();
+  assert.ok(planners.every(planner => planner.freed), 'renderer disposal releases every auxiliary planner once');
 });

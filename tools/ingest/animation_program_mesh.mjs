@@ -36,7 +36,7 @@ import {gpuProgramModule} from './gpu_program_modules.mjs';
 
 const VERTEX = 1, FRAGMENT = 2;
 
-export function createProgramMeshes({device, format, colorFormats = format === null ? [] : [format], depthFormat, sampleCount, maxDraws, label, fail, scoped, lost, maxIndexBytes = 64 * 1024 * 1024, maxPointDraws = 65536, maxUniformBytes = 64 * 1024 * 1024}) {
+export function createProgramMeshes({device, format, colorFormats = format === null ? [] : [format], depthFormat, sampleCount, maxDraws, label, fail, scoped, lost, maxIndexBytes = 64 * 1024 * 1024, maxPointDraws = 65536, maxUniformBytes = 64 * 1024 * 1024, createUniformPageAllocator}) {
   if (!Array.isArray(colorFormats) || (format === null ? colorFormats.length !== 0 : colorFormats[0] !== format))
     fail('ANIMATION_RENDER_OPTIONS', 'Program color attachments must match the renderer target');
   colorFormats = Object.freeze(colorFormats.slice());
@@ -47,7 +47,7 @@ export function createProgramMeshes({device, format, colorFormats = format === n
     fail('ANIMATION_RENDER_LIMIT', 'Invalid native point draw budget');
   let pointDraws = 0;
   const indices = createProgramIndexLowering(device, {label, fail, maxBytes: maxIndexBytes, maxEntries: maxDraws});
-  const uniforms = createProgramUniformArena(device, {maxDraws, label, fail, scoped, lost, maxBytes: maxUniformBytes});
+  const uniforms = createProgramUniformArena(device, {maxDraws, label, fail, scoped, lost, maxBytes: maxUniformBytes, createUniformPageAllocator});
   let constant = null, validation = Promise.resolve(), validationError = null;
   function add(gpu, {program, textures = [], raster, topology = 'triangles', stripIndexFormat}, immediate = false) {
     if (validationError) throw validationError;

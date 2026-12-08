@@ -1185,6 +1185,7 @@ export async function createGpuAnimationRenderer(
     label = "f3d-animation-draw",
     outputTransfer = "linear",
     visualQuality = null,
+    createUniformPageAllocator,
   } = {},
 ) {
   // 'srgb': shaders apply the sRGB OETF and write a non-sRGB 8-bit attachment,
@@ -1503,7 +1504,7 @@ export async function createGpuAnimationRenderer(
   const stopped = Promise.race([lost, new Promise((_, reject) => { rejectDisposed = reject; })]);
   stopped.catch(() => {});
   // Compiled source programs (ShaderMaterial) share this renderer's passes/order.
-  const programs = createProgramMeshes({device, format, colorFormats, depthFormat, sampleCount, maxDraws, label, fail, scoped, lost});
+  const programs = createProgramMeshes({device, format, colorFormats, depthFormat, sampleCount, maxDraws, label, fail, scoped, lost, createUniformPageAllocator});
   // Native Three node builders provide WGSL and bind-group layouts directly.
   // Keep their group order/uniform arenas separate from ESSL-reflected programs.
   let nodePrograms = null;
@@ -1607,7 +1608,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
     let record;
     try {
       nodePrograms ??= createThreeNodeProgramMeshes({device, format, colorFormats, depthFormat, sampleCount, maxDraws, label, fail, scoped, lost,
-        maxBindGroups: Math.min(4, device.limits.maxBindGroups)});
+        maxBindGroups: Math.min(4, device.limits.maxBindGroups), createUniformPageAllocator});
       record = await nodePrograms.add(gpu, options);
       live();
       const mesh = Object.freeze({

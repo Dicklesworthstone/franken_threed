@@ -21,7 +21,7 @@ import {gpuProgramModule} from './gpu_program_modules.mjs';
 import {subscribeGpuDeviceLoss} from './gpu_device_loss.mjs';
 
 export function createThreeNodeProgramMeshes({device, format, colorFormats = format === null ? [] : [format], depthFormat, sampleCount, maxDraws,
-  label, fail, scoped, lost = device.lost, maxUniformBytes = 64 * 1024 * 1024, maxBindGroups = 4}) {
+  label, fail, scoped, lost = device.lost, maxUniformBytes = 64 * 1024 * 1024, maxBindGroups = 4, createUniformPageAllocator}) {
   const limit = message => fail('ANIMATION_RENDER_LIMIT', message);
   if (!Number.isSafeInteger(maxDraws) || maxDraws < 1 || maxDraws > 65536 ||
       !Number.isSafeInteger(maxBindGroups) || maxBindGroups < 1 || maxBindGroups > (device.limits.maxBindGroups ?? 4) ||
@@ -60,7 +60,7 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
     let arena = arenas.get(index);
     if (!arena) {
       arena = createProgramUniformArena(device, {maxDraws, label: `${label}/node-group-${index}`,
-        fail, scoped, lost, maxBytes: perGroupBytes});
+        fail, scoped, lost, maxBytes: perGroupBytes, createUniformPageAllocator});
       arenas.set(index, arena);
     }
     return arena;

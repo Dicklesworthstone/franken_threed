@@ -62,6 +62,7 @@ import {assertThreeNativeTargetWrite, captureThreeShadowMaterialState} from './t
 import {createThreeNodeBackgrounds} from './three_node_background.mjs';
 import {createThreeSceneRaster} from './three_scene_raster.mjs';
 import {resolveVisualPreset, visualPresetProvenance} from './visual_preset.mjs';
+import {createRustUniformPageOwner} from './rust_uniform_pages.mjs';
 import {createGpuVisualQualityPipeline} from './gpu_visual_pipeline.mjs';
 import {formatF3dDiagnosticHud} from './gpu_geometry_opt.mjs';
 // r186 src/renderers/webgpu/utils/WebGPUConstants.js GPUFeatureName values.
@@ -170,7 +171,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
   if (!classOptions || typeof classOptions !== 'object' || Array.isArray(classOptions)) fail('OPTIONS', 'Expected class options');
   const {gpu: defaultGpu, maxDraws = 16384, maxBindings = 16384, scene: sceneLimits = {}, exactBackend = null,
     maxTransferBytes = 128 * 1024 * 1024, maxTransfers = 64, maxPendingRenders = MAX_PENDING, targetTextureFlipY = false,
-    nodePrograms = {}, visualPreset = 'parity'} = classOptions;
+    nodePrograms = {}, visualPreset = 'parity', loadRustCore = null} = classOptions;
   const resolvedVisualPreset = resolveVisualPreset(visualPreset);
   const visualPresetInfo = visualPresetProvenance(resolvedVisualPreset);
   // Budgets of the native node program owner (see createThreeNodePrograms).
@@ -185,6 +186,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
   if (!Number.isSafeInteger(maxPendingRenders) || maxPendingRenders < 1)
     fail('OPTIONS', 'Expected a positive pending renderer request limit');
   if (exactBackend !== null && typeof exactBackend !== 'function') fail('OPTIONS', 'exactBackend must be a renderer constructor');
+  if (loadRustCore !== null && typeof loadRustCore !== 'function') fail('OPTIONS', 'loadRustCore must initialize the shared Rust runtime');
   if (typeof targetTextureFlipY !== 'boolean') fail('OPTIONS', 'Expected a target sampling orientation');
   if (!Number.isSafeInteger(maxDraws) || maxDraws < 1 || !Number.isSafeInteger(maxBindings) || maxBindings < 1)
     fail('OPTIONS', 'Expected positive draw and binding capacities');
@@ -311,6 +313,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
                 owner._shaderEncodedOutput ? owner._framebufferBindings(sceneLimits.textures) : sceneLimits.textures,
                 owner._shaderEncodedOutput ? texture => owner._programFrame?.passTextureEntries?.get(texture) : null),
               renderer: {...attachments, instancing: true, renderBundles: true, maxDraws,
+                createUniformPageAllocator: owner._rustUniformOwner?.createUniformPageAllocator,
                 ...(resolvedVisualPreset.isParity ? {} : {visualQuality: resolvedVisualPreset.material}),
                 ...(destination !== owner || owner._hdr || !owner._shaderEncodedOutput ? {} : {outputTransfer: 'srgb'})},
               textureTransforms: true, alphaMaps: true,
@@ -541,6 +544,8 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       Object.defineProperties(this.info.f3d, {
         pendingTransfers: {enumerable: true, get: () => this._transfers.pendingRequests},
         pendingTransferBytes: {enumerable: true, get: () => this._transfers.allocatedBytes},
+        ...(loadRustCore ? {rustCore: {enumerable: true, get: () => this._rustUniformOwner?.getTelemetry() ??
+          Object.freeze({enabled: true, initialized: false, component: 'program-uniform-allocation'})}} : {}),
       });
       this._renderUid = 0;
       const timestamps = this._timestamps = createThreeTimestampQueries({getDevice: () => this._device,
@@ -677,6 +682,11 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
         live();
       }
       if (this.isWebGPURenderer) this._releaseDeviceEvents = observeRendererDevice(this, this._device);
+      if (loadRustCore) {
+        const wasm = await wait(loadRustCore());
+        live();
+        this._rustUniformOwner = createRustUniformPageOwner(wasm);
+      }
       // Synchronous WebGL PMREM captures can precede device acquisition. Bind
       // their accepted geometry histories before any renderer bridge uploads.
       this._passSnapshots.bindDevice(this._device);
@@ -722,7 +732,10 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
         this.info.f3d.visualPipeline = null;
         this._releaseDeviceEvents?.(); this._releaseDeviceEvents = null;
         try { this._canvases.dispose(); }
-        finally { if (this._ownsDevice) { this._ownsDevice = false; this._device.destroy(); } }
+        finally {
+          this._rustUniformOwner?.dispose(); this._rustUniformOwner = null;
+          if (this._ownsDevice) { this._ownsDevice = false; this._device.destroy(); }
+        }
         throw signal.aborted ? signal.reason : error;
       } finally { signal.removeEventListener('abort', abort); }
     }
@@ -789,6 +802,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
         if (target !== this._canvasTarget) dispose(() => target.dispose());
       dispose(() => this._targets.dispose());
       dispose(() => this._canvases.dispose());
+      dispose(() => this._rustUniformOwner?.dispose());
       this._wanted.clear();
       dispose(() => this._passSnapshots.dispose());
       dispose(() => this._passInstances.dispose());

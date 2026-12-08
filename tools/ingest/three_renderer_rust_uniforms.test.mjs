@@ -1,0 +1,178 @@
+/** Real facade/scene/program owners with a recording GPU. Set
+ * F3D_TEST_RUNTIME_PACKAGE to generated f3d_runtime.js/Wasm for the actual Rust
+ * ABI; the default fixture isolates the host connection without a Rust build. */
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import {pathToFileURL} from 'node:url';
+import * as N from '../../upstream/three.js/src/Three.WebGPU.js';
+import * as G from '../../upstream/three.js/build/three.module.js';
+import {createWebGPURendererClass, createWebGLRendererClass} from './three_renderer.mjs';
+import {createRustUniformPageOwner} from './rust_uniform_pages.mjs';
+import {geometryDevice} from './fixtures/gpu_geometry_device.mjs';
+
+function hostRuntime() {
+  return {WasmUniformPageAllocator: class {
+    constructor(alignment, maxBytes) {
+      assert.equal(typeof alignment, 'bigint'); assert.equal(typeof maxBytes, 'bigint');
+      this.alignment = Number(alignment); this.pages = []; this.freed = false;
+    }
+    add_pages(capacities) { assert.equal(this.freed, false); this.pages.push(...Array.from(capacities, size => ({size, used: 0}))); }
+    allocate(bytes) {
+      assert.equal(this.freed, false);
+      for (const [index, page] of this.pages.entries()) {
+        const offset = Math.ceil(page.used / this.alignment) * this.alignment;
+        if (offset + bytes > page.size) continue;
+        page.used = offset + bytes; return Uint32Array.of(index, offset);
+      }
+      return new Uint32Array();
+    }
+    begin() { assert.equal(this.freed, false); for (const page of this.pages) page.used = 0; }
+    free() { assert.equal(this.freed, false); this.freed = true; }
+  }};
+}
+
+let runtimePromise;
+function runtime() {
+  return runtimePromise ??= (async () => {
+    if (!process.env.F3D_TEST_RUNTIME_PACKAGE) return hostRuntime();
+    const root = path.resolve(process.env.F3D_TEST_RUNTIME_PACKAGE);
+    const wasm = await import(pathToFileURL(path.join(root, 'f3d_runtime.js')).href);
+    const instance = await wasm.default({module_or_path: fs.readFileSync(path.join(root, 'f3d_runtime_bg.wasm'))});
+    assert.ok(instance.memory instanceof WebAssembly.Memory, 'execute the compiled runtime, not a JS allocator fixture');
+    return wasm;
+  })();
+}
+const drain = async renderer => { while (renderer._drain) await renderer._drain; };
+const colors = [[.125, .375, .625], [.875, .625, .375], [.25, .5, .75]];
+
+function fixture(t, family, loadRustCore, extra = {}) {
+  const T = family === 'node' ? N : G, device = geometryDevice();
+  Object.assign(device.limits, {maxTextureDimension2D: 8192, maxTextureArrayLayers: 256, maxBindingsPerBindGroup: 1000});
+  device.createTexture = descriptor => ({dimension: '2d', depthOrArrayLayers: 1, sampleCount: 1, ...descriptor,
+    width: descriptor.size.width ?? descriptor.size[0], height: descriptor.size.height ?? descriptor.size[1],
+    createView(options = {}) { return {texture: this, ...options}; }, destroy() { this.destroyed = true; }});
+  device.createSampler = descriptor => ({...descriptor}); device.queue.writeTexture = () => {};
+  device.createRenderPipeline = descriptor => ({...descriptor, getBindGroupLayout: index => ({index})});
+  let configured;
+  const canvas = {width: 32, height: 24, style: {}, getContext: () => ({configure(value) { configured = value; }, unconfigure() {},
+    getCurrentTexture: () => device.createTexture({size: [32, 24], format: configured.format, usage: configured.usage})})};
+  const factory = family === 'node' ? createWebGPURendererClass : createWebGLRendererClass;
+  const Renderer = factory(T, {maxDraws: 8, maxBindings: 16, loadRustCore, ...extra}), renderer = new Renderer({canvas, device});
+  renderer.outputColorSpace = T.LinearSRGBColorSpace;
+  const tint = new T.Color(...colors[0]);
+  const material = family === 'node' ? new T.MeshBasicNodeMaterial() : new T.ShaderMaterial({
+    glslVersion: T.GLSL3, uniforms: {rustTint: {value: tint}},
+    vertexShader: 'void main() { gl_Position = vec4(position, 1.); }',
+    fragmentShader: 'precision highp float; uniform vec3 rustTint; out vec4 color; void main() { color = vec4(rustTint, 1.); }',
+  });
+  if (family === 'node') material.fragmentNode = N.TSL.vec4(N.TSL.uniform(tint).setName('rustTint'), 1);
+  const scene = new T.Scene(), camera = new T.PerspectiveCamera(50, 1, .1, 30); camera.position.z = 4;
+  const geometry = new T.PlaneGeometry(), objects = [new T.Mesh(geometry, material), new T.Mesh(geometry, material)];
+  for (const object of objects) { object.frustumCulled = false; scene.add(object); }
+  t.after(() => { renderer.dispose(); material.dispose(); geometry.dispose(); });
+  return {T, Renderer, renderer, device, canvas, material, scene, camera, tint, objects};
+}
+
+function tintDraws(device) {
+  return device.snapshots.flat().filter(draw => draw.streams.size && draw.pipeline.fragment?.module.code.includes('rustTint'));
+}
+function selectedTint(draw) {
+  const found = [];
+  for (const {group, offsets} of draw.groups.values()) {
+    let dynamic = 0;
+    for (const entry of group.entries) {
+      const resource = entry.resource, buffer = resource?.buffer;
+      if (!buffer || !(buffer.usage & 64)) continue;
+      const layout = group.layout.entries?.find(value => value.binding === entry.binding);
+      const offset = (resource.offset ?? 0) + (layout?.buffer?.hasDynamicOffset ? offsets[dynamic++] : 0);
+      const bytes = draw.contents.get(buffer), size = resource.size ?? bytes.byteLength - offset;
+      const values = new Float32Array(bytes.buffer, bytes.byteOffset + offset, size / 4);
+      for (const color of colors) for (let i = 0; i < values.length - 2; i++)
+        if (color.every((value, j) => value === values[i + j])) found.push(color);
+    }
+  }
+  assert.equal(found.length, 1, 'each logical draw selects one accepted uniform color'); return found[0];
+}
+
+for (const family of ['node', 'essl']) for (const warm of [false, true])
+test(`${family} ${warm ? 'precompiled' : 'cold'} draws consume the Rust uniform planner and preserve queued values`, async t => {
+  const wasm = await runtime(); let loads = 0;
+  const f = fixture(t, family, async () => { loads++; return wasm; });
+  // The WebGL-surface adapter already starts its async init in construction;
+  // the modern source surface requires the caller's explicit init boundary.
+  assert.equal(loads, family === 'node' ? 0 : 1); assert.equal(f.renderer.info.f3d.rustCore.initialized, false);
+  await f.renderer.init(); await f.renderer.init(); assert.equal(loads, 1);
+  if (warm) await f.renderer.compileAsync(f.scene, f.camera);
+  // Native callbacks run during acceptance, while cold WebGL callbacks retain
+  // their live preparation boundary. In either case each submitted draw must
+  // retain its own value after subsequent callbacks overwrite the same Color.
+  const sequence = [colors[0], colors[1], colors[1], colors[2]]; let callback = 0;
+  for (const object of f.objects) object.onBeforeRender = () => f.tint.setRGB(...sequence[callback++ % sequence.length]);
+  f.renderer.render(f.scene, f.camera);
+  f.renderer.render(f.scene, f.camera); f.tint.setRGB(9, 9, 9); await drain(f.renderer);
+  const draws = tintDraws(f.device); assert.equal(draws.length, 4);
+  assert.deepEqual(draws.map(selectedTint), [colors[0], colors[1], colors[1], colors[2]]);
+  const info = f.renderer.info.f3d.rustCore;
+  assert.equal(info.component, 'program-uniform-allocation'); assert.equal(info.implementationOwner, 'rust-wasm-f3d-runtime');
+  assert.ok(info.allocations >= 4); assert.ok(info.liveAllocators > 0);
+  const pages = f.device.buffers.filter(buffer => buffer.label?.includes('program-uniforms'));
+  f.renderer.render(f.scene, f.camera); await drain(f.renderer);
+  assert.deepEqual(f.device.buffers.filter(buffer => buffer.label?.includes('program-uniforms')), pages, 'warm draws retain GPU pages');
+  f.renderer.dispose(); assert.equal(f.renderer.info.f3d.rustCore.liveAllocators, 0);
+  assert.ok(pages.every(page => page.destroyed));
+});
+
+test('disposal while the runtime loads rejects init and never creates a late allocator', async t => {
+  let resolve, loads = 0;
+  const f = fixture(t, 'node', () => { loads++; return new Promise(value => { resolve = value; }); });
+  const initialized = f.renderer.init(); await Promise.resolve(); assert.equal(loads, 1);
+  f.renderer.dispose(); await assert.rejects(initialized, /disposed/i);
+  resolve(await runtime()); await Promise.resolve(); await Promise.resolve();
+  assert.equal(f.renderer.info.f3d.rustCore.initialized, false);
+  assert.equal(f.device.buffers.filter(buffer => buffer.label?.includes('program-uniforms')).length, 0);
+});
+
+test('missing runtime ABI fails initialization before a renderer can publish frames', async t => {
+  const f = fixture(t, 'node', async () => ({}));
+  await assert.rejects(f.renderer.init(), /RUST_CORE_WASM_ABI/);
+  assert.equal(f.renderer.info.f3d.rustCore.initialized, false);
+  assert.equal(f.device.submissions.length, 0);
+});
+
+test('GPU callbacks remain live while runtime initialization is pending', async t => {
+  let resolve;
+  const f = fixture(t, 'node', () => new Promise(value => { resolve = value; }));
+  const errors = [], losses = [];
+  f.renderer.onError = info => errors.push(info); f.renderer.onDeviceLost = info => losses.push(info);
+  const initialized = f.renderer.init();
+  assert.equal(typeof f.device.onuncapturederror, 'function');
+  const event = {error: new Error('GPU failure during Wasm loading')};
+  f.device.onuncapturederror(event); f.device.lose(); await Promise.resolve();
+  assert.equal(errors[0].originalEvent, event); assert.equal(losses[0].message, 'removed');
+  f.renderer.dispose(); await assert.rejects(initialized, /disposed/i);
+  assert.equal(f.device.onuncapturederror, null);
+  resolve(await runtime()); await Promise.resolve();
+  assert.equal(f.renderer.info.f3d.rustCore.initialized, false);
+});
+
+test('source-selected backend construction never initializes the Rust runtime', async () => {
+  let loads = 0;
+  class Exact { constructor(parameters) { this.parameters = parameters; } }
+  const Renderer = createWebGPURendererClass(N, {exactBackend: Exact, loadRustCore: async () => { loads++; return runtime(); }});
+  const parameters = {forceWebGL: true}, renderer = new Renderer(parameters);
+  assert.ok(renderer instanceof Exact); assert.equal(renderer.parameters, parameters); assert.equal(loads, 0);
+});
+
+test('independent arena owners share one runtime module and release only their own allocators', async () => {
+  const wasm = await runtime(), first = createRustUniformPageOwner(wasm), second = createRustUniformPageOwner(wasm);
+  const a = first.createUniformPageAllocator({alignment: 256, maxBytes: 4096});
+  const b = second.createUniformPageAllocator({alignment: 256, maxBytes: 4096});
+  a.addPages(Uint32Array.of(1024)); b.addPages(Uint32Array.of(1024));
+  assert.deepEqual(a.allocate(16), {pageIndex: 0, offset: 0}); first.dispose(); first.dispose(); a.dispose();
+  assert.throws(() => a.allocate(16), /RUST_CORE_DISPOSED/);
+  assert.deepEqual(b.allocate(16), {pageIndex: 0, offset: 0});
+  assert.deepEqual(b.allocate(16), {pageIndex: 0, offset: 256}); second.dispose();
+  assert.equal(first.getTelemetry().liveAllocators, 0); assert.equal(second.getTelemetry().liveAllocators, 0);
+});

@@ -73,14 +73,14 @@ function scoped(device, operation) {
 /** items given to prepare/render: {object, material, group, side, gpu, compile(), refresh(), pack(bytes, camera, size)}
  * where compile() returns the render-target program variant for (material, object, side),
  * gpu is the program geometry residency it reads, and bindingOf(texture) resolves samplers. */
-export function createThreeProgramTransmission({three: T, device, support, bindingOf, captureBatch = null, scene = null, label = 'f3d-program-transmission', maxDraws = 4096}) {
+export function createThreeProgramTransmission({three: T, device, support, bindingOf, captureBatch = null, scene = null, label = 'f3d-program-transmission', maxDraws = 4096, createUniformPageAllocator}) {
   const records = new Map(), lost = new Promise(() => {});
   // r186 closes over the construction attribute, independently of the current
   // destination and later public renderer property changes.
   const stencilAttachment = support.state?.().renderer?._webglConstructorStencil === true;
   const depthFormat = stencilAttachment ? 'depth24plus-stencil8' : 'depth24plus';
   const meshes = createProgramMeshes({device, format: COLOR_FORMAT, depthFormat, sampleCount: SAMPLES, maxDraws, label,
-    fail: (code, message) => { throw new ThreeProgramTransmissionError(code.replace(/^ANIMATION_RENDER_/, ''), message); }, scoped, lost});
+    fail: (code, message) => { throw new ThreeProgramTransmissionError(code.replace(/^ANIMATION_RENDER_/, ''), message); }, scoped, lost, createUniformPageAllocator});
   const sampler = device.createSampler({label, magFilter: 'linear', minFilter: 'linear', mipmapFilter: 'linear',
     addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge'});
   const shared = acquireTargets(support.state?.().renderer, scene);

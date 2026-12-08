@@ -161,7 +161,7 @@ export function createThreeProgramShadows({three: T, device, support, bindingOf,
   return o.geometry;
 }, clipping = () => null, updateObject = () => {}, captureBatch = null, instanceHistory = null, shadowState = null,
   sourceAttributeCallbacks = true, label = 'f3d-program-shadows',
-  maxDraws = 4096, maxGeometryBytes = 256 * 1024 * 1024}) {
+  maxDraws = 4096, maxGeometryBytes = 256 * 1024 * 1024, createUniformPageAllocator}) {
   const maxTextureSize = device.limits.maxTextureDimension2D ?? 8192;
   const depthMaterialBase = new T.MeshDepthMaterial(), distanceMaterialBase = new T.MeshDistanceMaterial();
   const materialCache = {}, materialListeners = new Map(), distanceLights = new WeakMap();
@@ -176,10 +176,10 @@ export function createThreeProgramShadows({three: T, device, support, bindingOf,
   let disposed = false;
   const geometries = new Map(), records = new Map(), lost = new Promise(() => {}), identityCamera = new T.Camera();
   const meshFail = (code, message) => { throw new ThreeProgramShadowError(code.replace(/^ANIMATION_RENDER_/, ''), message); };
-  const meshes = createProgramMeshes({device, format: null, depthFormat: DEPTH_FORMAT, sampleCount: 1, maxDraws, label, fail: meshFail, scoped, lost});
+  const meshes = createProgramMeshes({device, format: null, depthFormat: DEPTH_FORMAT, sampleCount: 1, maxDraws, label, fail: meshFail, scoped, lost, createUniformPageAllocator});
   // ---- VSM blur (WebGLShadowMap's shadowMaterialVertical/Horizontal + VSMPass) --
   const VSM_FORMAT = 'rg16float';
-  const blurMeshes = createProgramMeshes({device, format: VSM_FORMAT, depthFormat: DEPTH_FORMAT, sampleCount: 1, maxDraws: 64, label: `${label}/vsm`, fail: meshFail, scoped, lost});
+  const blurMeshes = createProgramMeshes({device, format: VSM_FORMAT, depthFormat: DEPTH_FORMAT, sampleCount: 1, maxDraws: 64, label: `${label}/vsm`, fail: meshFail, scoped, lost, createUniformPageAllocator});
   const shadowMaterialVertical = new T.ShaderMaterial({defines: {VSM_SAMPLES: 8},
     uniforms: {shadow_pass: {value: null}, resolution: {value: new T.Vector2()}, radius: {value: 4.0}}, vertexShader: VSM_VERTEX, fragmentShader: VSM_FRAGMENT});
   const shadowMaterialHorizontal = shadowMaterialVertical.clone();
