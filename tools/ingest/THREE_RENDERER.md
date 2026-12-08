@@ -16,7 +16,7 @@ node tools/ingest/cli.mjs path/to/index.html --build-app out --route-webgpu-rend
 
 ### Executing Rust uniform allocation
 
-Add `--specialize-rust-core --require-rust-wasm --rust-wasm-pkg path/to/pkg` to
+Add `--specialize-rust-core --rust-wasm-pkg path/to/pkg` to
 include a built `f3d_runtime.js` / `f3d_runtime_bg.wasm` package. Routed renderers
 share one lazy module initializer. Their existing initialization boundary awaits
 it and validates the allocator ABI before publishing the renderer. CPU-only and
@@ -26,9 +26,12 @@ the lazy Wasm asset reachable after relocation and standalone HTML packing.
 Direct factory users may provide `loadRustCore: async () => initializedModule`.
 The initialized module must export `WasmUniformPageAllocator`; the application
 owns sharing that module across its renderer factories. Each renderer owns and
-disposes its separate page planners. Rust chooses aligned slices for ESSL and
-native-node program uniforms, including shadow, VSM blur and transmission
-programs. GPU page identity, bind groups, byte snapshots, uploads and queue order
+disposes its separate page planners. Rust chooses aligned slices for ordinary
+fixed-material draws, ESSL and native-node program uniforms, including shadow,
+VSM blur and transmission programs. Fixed draws use those selected offsets for
+CPU staging, dynamic uniform bindings and storage instance indices. Automatic
+instancing merges only contiguous slots, and render-bundle keys include their
+offsets. GPU page identity, bind groups, byte snapshots, uploads and queue order
 retain their existing owners. Uniform pages are reused without waiting for GPU
 completion or rotating their identities.
 

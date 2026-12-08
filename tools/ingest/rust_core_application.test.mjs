@@ -150,7 +150,8 @@ test('routed Rust core initializes lazily once after relocation and standalone p
   assert.deepEqual(await execute(standalone), {...expected, fetches: ['data:']});
 });
 
-test('generated Rust allocator executes in a relocated emitted native application',
+for (const authored of [true, false])
+test(`generated Rust allocator executes ${authored ? 'authored' : 'fixed'} uniforms in a relocated emitted native application`,
   {skip: !process.env.F3D_TEST_RUNTIME_PACKAGE && 'Set F3D_TEST_RUNTIME_PACKAGE to the generated runtime package'}, async () => {
   const f = fixture(`import * as THREE from 'three/webgpu';
 const host=globalThis.__f3dRust;
@@ -158,7 +159,7 @@ const renderer=new THREE.WebGPURenderer({device:host.device});
 renderer.outputColorSpace=THREE.LinearSRGBColorSpace;
 const scene=new THREE.Scene();
 const material=new THREE.MeshBasicNodeMaterial();
-material.fragmentNode=THREE.TSL.vec4(THREE.TSL.uniform(new THREE.Color(.2,.4,.6)).setName('rustTint'),1);
+${authored ? "material.fragmentNode=THREE.TSL.vec4(THREE.TSL.uniform(new THREE.Color(.2,.4,.6)).setName('rustTint'),1);" : ''}
 scene.add(new THREE.Mesh(new THREE.PlaneGeometry(),material));
 const camera=new THREE.PerspectiveCamera(60,1,.1,10);camera.position.z=2;
 host.constructed();

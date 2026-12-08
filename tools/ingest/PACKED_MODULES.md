@@ -54,6 +54,9 @@ rest of the closed application graph. No source package directory is needed at
 runtime. The build report distinguishes `runtimeIntegrated: true` from merely
 copying an optional package (`implementationOwner: "packaged-wasm-not-executed"`).
 Its `singleWasmInstance` assertion is scoped to the generated routed renderers.
+Allocation covers ordinary fixed materials as well as authored ESSL/native-node
+programs and their auxiliary passes. Fixed draws use the Rust-selected offsets
+for dynamic bindings and storage instance indices, including cached bundles.
 GPU buffers, uniform bytes, command preparation and queue submission retain
 their existing JavaScript owners; this option does not establish renderer-wide
 Rust ownership or a measured speedup.

@@ -36,14 +36,14 @@ class ThreeBackendOperations {
     });
   }
 
-  _drawObject(commands, index, instances, {instancing} = {}) {
+  _drawObject(commands, index, instances, {instancing, stride} = {}) {
     // Unobserved H1 draws allocate no diagnostic objects. Timeline installs an
     // own wrapper on draw(); custom backend instrumentation takes the same path.
     if (this.draw === nativeDraw) return null;
     const command = commands[index], source = command.source;
     const parameters = Object.freeze({vertexCount: command.count, instanceCount: command.instanceCount ?? instances,
       firstVertex: command.first, firstInstance: command.nodeProgram || command.program ? command.firstInstance ?? 0 :
-        instancing && command.instanceCount == null ? index : 0});
+        instancing && command.instanceCount == null ? (command.uniformOffset ?? index * stride) / stride : 0});
     return {object: source.object, material: source.material, geometry: source.sourceGeometry ?? source.geometry,
       getDrawParameters: () => parameters,
       ...(instances > 1 ? {sourceDraws: commands.slice(index, index + instances).map(({source}) =>

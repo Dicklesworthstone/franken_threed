@@ -11,6 +11,7 @@
 import {hasAnimationStencil} from './animation_raster.mjs';
 const blended = record => record.alphaMode === 'BLEND' || record.blended === true;
 const nodeOffsets = binding => binding.offsets ?? (binding.offset === null ? [] : [binding.offset]);
+const fixedOffset = (command, index, stride) => command.uniformOffset ?? index * stride;
 function encodeAnimationNodeDraw(encoder, command) {
   encoder.setPipeline(command.pipeline);
   for (let group = 0; group < command.nodeProgram.groups.length; group++) {
@@ -61,25 +62,25 @@ export function encodeAnimationDrawCommand(encoder, command, {bindGroup, lightGr
     } else encoder.draw(count, command.instanceCount, first, command.firstInstance ?? 0);
     return 1;
   }
-  const native = command.instanceCount != null;
+  const native = command.instanceCount != null, offset = fixedOffset(command, index, stride);
   encoder.setPipeline(pipeline);
   encoder.setBindGroup(0, native ? command.instanceBindGroup : bindGroup,
-    instancing && !native ? [] : [index * stride]);
+    instancing && !native ? [] : [offset]);
   for (let slot = 0; slot < command.vertexBuffers.length; slot++) encoder.setVertexBuffer(slot, command.vertexBuffers[slot]);
   if (record.surfaceBuffer) encoder.setVertexBuffer(1, record.surfaceBuffer);
   if (record.textureGroup) encoder.setBindGroup(1, record.textureGroup);
   if (record.lit) encoder.setBindGroup(record.textureGroup ? 2 : 1, lightGroup);
   if (command.indexBuffer) {
     encoder.setIndexBuffer(command.indexBuffer, command.indexFormat);
-    encoder.drawIndexed(count, native ? command.instanceCount : instances, first, 0, instancing && !native ? index : 0);
-  } else encoder.draw(count, native ? command.instanceCount : instances, first, instancing && !native ? index : 0);
+    encoder.drawIndexed(count, native ? command.instanceCount : instances, first, 0, instancing && !native ? offset / stride : 0);
+  } else encoder.draw(count, native ? command.instanceCount : instances, first, instancing && !native ? offset / stride : 0);
   return 1;
 }
 
 /** Fully bind every draw/run, including after bundles clear pass state. Physical
- * instancing decisions and original arena indices are independent of inspection. */
+ * instancing decisions and selected arena offsets are independent of inspection. */
 export function encodeAnimationDraws(encoder, commands, length, parameters) {
-  const {instancing, start = 0, operations = null} = parameters;
+  const {instancing, stride, start = 0, operations = null} = parameters;
   let calls = 0;
   const end = start + length;
   for (let i = start; i < end;) {
@@ -89,7 +90,8 @@ export function encodeAnimationDraws(encoder, commands, length, parameters) {
         command.instanceCount === 0 || command.nodeIndirect?.skip)) { i++; continue; }
     let instances = 1;
     if (!command.nodeProgram && !command.program && instancing && command.instanceCount == null && !blended(command.record))
-      while (i + instances < end && compatible(command, commands[i + instances])) instances++;
+      while (i + instances < end && compatible(command, commands[i + instances]) &&
+          fixedOffset(commands[i + instances], i + instances, stride) === fixedOffset(command, i, stride) + instances * stride) instances++;
     calls += operations && command.source
       ? operations.backend.draw(operations.backend._drawObject(commands, i, instances, parameters), encoder, command, parameters, i, instances)
       : encodeAnimationDrawCommand(encoder, command, parameters, i, instances);
@@ -100,6 +102,7 @@ export function encodeAnimationDraws(encoder, commands, length, parameters) {
 function snapshot(command, lightGroup) {
   return {pipeline: command.pipeline, first: command.first, count: command.count,
     instanceCount: command.instanceCount, instanceBindGroup: command.instanceBindGroup,
+    uniformOffset: command.uniformOffset ?? null,
     vertexBuffers: command.vertexBuffers.slice(), indexBuffer: command.indexBuffer,
     indexFormat: command.indexFormat, surfaceBuffer: command.record.surfaceBuffer,
     textureGroup: command.record.textureGroup, lit: command.record.lit,
@@ -126,6 +129,7 @@ function matches(recorded, commands, length, lightGroup, start) {
     const a = recorded[i], b = commands[start + i], r = b.record;
     if (a.pipeline !== b.pipeline || a.first !== b.first || a.count !== b.count ||
         a.instanceCount !== b.instanceCount || a.instanceBindGroup !== b.instanceBindGroup ||
+        a.uniformOffset !== (b.uniformOffset ?? null) ||
         a.indexBuffer !== b.indexBuffer || a.indexFormat !== b.indexFormat ||
         a.surfaceBuffer !== r.surfaceBuffer || a.textureGroup !== r.textureGroup ||
         a.lit !== r.lit || a.lightGroup !== (r.lit ? lightGroup : null) ||
@@ -169,6 +173,7 @@ function hashBundleKey(commands, length, lightGroup, start, idOf) {
     h = mixU32(h, b.count ?? 0);
     h = mixU32(h, b.instanceCount == null ? -1 : b.instanceCount);
     h = mixU32(h, idOf(b.instanceBindGroup));
+    h = mixU32(h, b.uniformOffset ?? -1);
     h = mixU32(h, idOf(b.indexBuffer));
     h = mixU32(h, INDEX_FORMAT_CODE[b.indexFormat] ?? 0);
     h = mixU32(h, idOf(r.surfaceBuffer));

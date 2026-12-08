@@ -7,7 +7,7 @@ import {RendererInspector} from '../../upstream/three.js/examples/jsm/inspector/
 import {createWebGPURendererClass} from './three_renderer.mjs';
 import {geometryDevice} from './fixtures/gpu_geometry_device.mjs';
 
-function fixture(t, materialFactory = () => new T.MeshBasicNodeMaterial()) {
+function fixture(t, materialFactory = () => new T.MeshBasicNodeMaterial(), classOptions = {}) {
   const device = geometryDevice(); device.features = new Set();
   device.limits.maxTextureDimension2D = 8192;
   device.createTexture = descriptor => ({...descriptor, width: descriptor.size[0], height: descriptor.size[1],
@@ -31,7 +31,7 @@ function fixture(t, materialFactory = () => new T.MeshBasicNodeMaterial()) {
   let configuration;
   const canvas = {width: 32, height: 32, style: {}, getContext: () => ({configure(value) {configuration = value;},
     unconfigure() {}, getCurrentTexture: () => device.createTexture({size: [32, 32], format: configuration.format, usage: 16})})};
-  const Renderer = createWebGPURendererClass(T), renderer = new Renderer({canvas, device});
+  const Renderer = createWebGPURendererClass(T, classOptions), renderer = new Renderer({canvas, device});
   renderer.outputColorSpace = T.LinearSRGBColorSpace;
   const scene = new T.Scene(), camera = new T.PerspectiveCamera(50, 1, .1, 20); camera.position.z = 4;
   const geometry = new T.PlaneGeometry(), material = materialFactory(), mesh = new T.Mesh(geometry, material);
@@ -182,6 +182,31 @@ test('inspecting fixed materials preserves physical instancing and exposes every
   assert.equal(f.device.encodedDrawCalls, 1, 'warm execution reuses the original physical bundle');
   assert.equal(watched.events.filter(event => event.name === 'draw').length, 1);
   assert.equal(watched.events.filter(event => event.name === 'addBundle').length, 2);
+});
+
+test('fixed allocator storage indices match Inspector draw parameters and encoded bundles', async t => {
+  const runtime = {WasmUniformPageAllocator: class {
+    constructor(alignment) {this.alignment = Number(alignment);this.used = null;}
+    add_pages() {}
+    begin() {this.used = null;}
+    allocate(size) {
+      const stride = Math.ceil(size / this.alignment) * this.alignment;
+      const offset = this.used === null ? stride * 2 : Math.ceil(this.used / this.alignment) * this.alignment;
+      this.used = offset + size;return Uint32Array.of(0, offset);
+    }
+    free() {}
+  }};
+  const f = fixture(t, () => new T.MeshToonNodeMaterial(), {loadRustCore: async () => runtime, maxDraws: 8});
+  const second = new T.Mesh(f.geometry, f.material);second.position.x = .5;f.scene.add(second);
+  const watched = observe(f);
+  await f.renderer.renderAsync(f.scene, f.camera);
+  const draw = watched.events.find(event => event.name === 'draw'), encoded = f.device.snapshots.flat()[0];
+  assert.equal(draw.parameters.firstInstance, 2);assert.equal(encoded.args[4], 2);
+  assert.equal(draw.parameters.instanceCount, 2);assert.equal(encoded.args[1], 2);
+  assert.deepEqual(draw.target.sourceDraws.map(source => source.object), [f.mesh, second]);
+  await f.renderer.renderAsync(f.scene, f.camera);
+  assert.equal(watched.events.filter(event => event.name === 'draw').length, 1);
+  assert.equal(f.device.snapshots.at(-1)[0].args[4], 2);
 });
 
 test('nested distinct compute groups retain their own pass and captured Inspector context', async t => {

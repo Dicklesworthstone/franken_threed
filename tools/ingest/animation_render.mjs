@@ -1269,6 +1269,8 @@ export async function createGpuAnimationRenderer(
     fail("ANIMATION_RENDER_LIMIT", "Uniform alignment must be a power of two");
   const stride = Math.ceil(packetBytes / alignment) * alignment,
     arenaBytes = stride * maxDraws;
+  if (createUniformPageAllocator && arenaBytes > 0xfffffffc)
+    fail("ANIMATION_RENDER_LIMIT", "Draw arena exceeds the uniform allocator page capacity");
   limit("maxBufferSize", arenaBytes);
   limit("maxUniformBufferBindingSize", packetBytes);
   limit("maxDynamicUniformBuffersPerPipelineLayout", 1);
@@ -1302,7 +1304,7 @@ export async function createGpuAnimationRenderer(
     disposed = false,
     terminal = null,
     busy = false;
-  let drawCallCount = 0, bundleCache = null;
+  let drawCallCount = 0, bundleCache = null, fixedUniformAllocator = null;
   let releaseDeviceLoss = null;
   let version = 0,
     drawCount = 0,
@@ -1472,6 +1474,8 @@ export async function createGpuAnimationRenderer(
     bundleCache?.dispose();
     programs?.dispose();
     nodePrograms?.dispose();
+    const previousAllocator = fixedUniformAllocator; fixedUniformAllocator = null;
+    previousAllocator?.dispose();
     for (const buffer of buffers.keys()) forget(buffer);
     if (sharedBuffers)
       for (const bucket of sharedBuffers.values())
@@ -2823,7 +2827,8 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
       }
       programs.begin();
       nodePrograms?.begin();
-      let firstCoreDraw = -1, lastCoreDraw = -1;
+      fixedUniformAllocator?.begin();
+      let firstCoreOffset = -1, lastCoreOffset = -1;
       for (let i = 0; i < draws.length; i++) {
         const input = owned.has(draws[i]) ? { mesh: draws[i] } : draws[i];
         const programRecord = owned.get(input?.mesh);
@@ -2888,10 +2893,36 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
         const world = array(input.worldMatrix ?? gpu.worldMatrix, 16, "World matrix");
         if (world[3] !== 0 || world[7] !== 0 || world[11] !== 1 - 1 || world[15] !== 1)
           fail("ANIMATION_RENDER_VALUE", "World matrix must be affine");
-        const rgba = color(input.baseColor ?? record.rgba),
-          offset = (i * stride) / 4;
-        if (firstCoreDraw === -1) firstCoreDraw = i;
-        lastCoreDraw = i;
+        const rgba = color(input.baseColor ?? record.rgba);
+        let uniformOffset = i * stride;
+        if (createUniformPageAllocator) {
+          if (!fixedUniformAllocator) {
+            let candidate;
+            try {
+              candidate = createUniformPageAllocator({alignment, maxBytes: arenaBytes});
+              if (!candidate || ['addPages', 'allocate', 'begin', 'dispose'].some(name => typeof candidate[name] !== 'function'))
+                fail("ANIMATION_RENDER_OPTIONS", "Uniform page allocator has an invalid interface");
+              // This buffer completed GPU validation before renderer publication.
+              // Reserve complete slots so storage instance indices stay integral.
+              candidate.addPages(Uint32Array.of(arenaBytes));
+              candidate.begin();
+            } catch (error) {
+              if (typeof candidate?.dispose === 'function') candidate.dispose();
+              throw error;
+            }
+            fixedUniformAllocator = candidate;
+          }
+          const slice = fixedUniformAllocator.allocate(stride);
+          if (slice === null) fail("ANIMATION_RENDER_LIMIT", "Draw uniform allocator exhausted the frame capacity");
+          uniformOffset = slice?.offset;
+          if (slice?.pageIndex !== 0 || !Number.isSafeInteger(uniformOffset) || uniformOffset < 0 ||
+              uniformOffset % alignment || instancing && uniformOffset % stride ||
+              uniformOffset + stride > arenaBytes || lastCoreOffset !== -1 && uniformOffset < lastCoreOffset + stride)
+            fail("ANIMATION_RENDER_VALUE", "Uniform allocator returned an invalid draw slice");
+        }
+        const offset = uniformOffset / 4;
+        if (firstCoreOffset === -1) firstCoreOffset = uniformOffset;
+        lastCoreOffset = uniformOffset;
         for (let column = 0; column < 4; column++)
           for (let row = 0; row < 4; row++) {
             const value =
@@ -3026,6 +3057,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
           vertexBuffers: instances ? [...geometry.vertexBuffers, ...instances.vertexBuffers] : geometry?.vertexBuffers ?? [gpu.vertexBuffer],
           instanceCount: instances?.instanceCount ?? null,
           instanceBindGroup: instances ? (instancing ? instanceBindGroup : bindGroup) : null,
+          uniformOffset,
           indexBuffer: geometry ? geometry.indexBuffer : record.indexBuffer,
           indexFormat: geometry ? geometry.indexFormat : record.indexFormat,
           pipeline: pipelines.get(
@@ -3165,16 +3197,16 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
         else pass.end();
         queryPlan?.resolve(encoder);
         const command = encoder.finish();
-        // Node/ESSL programs upload their own arenas. Keep the core packets at
-        // their logical draw offsets for bindings/bundles, but omit unused ends
+        // Node/ESSL programs upload their own arenas. Core packets use the same
+        // selected offsets as their bindings/bundles, while omitting unused ends
         // (or the entire core upload for a frame containing only program draws).
-        if (firstCoreDraw !== -1)
+        if (firstCoreOffset !== -1)
           device.queue.writeBuffer(
             uniformBuffer,
-            firstCoreDraw * stride,
+            firstCoreOffset,
             staged,
-            (firstCoreDraw * stride) / 4,
-            ((lastCoreDraw - firstCoreDraw) * stride + packetBytes) / 4,
+            firstCoreOffset / 4,
+            (lastCoreOffset - firstCoreOffset + packetBytes) / 4,
           );
         // Reset disabled frames too: a prior fogged submission must not leak
         // into a later unfogged span. Queue writes precede their consuming submit.
@@ -3232,6 +3264,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
         command.indexBuffer = null;
         command.indexFormat = null;
         command.instanceBindGroup = null;
+        command.uniformOffset = null;
         command.program = null;
         command.nodeProgram = null;
         command.source = null;

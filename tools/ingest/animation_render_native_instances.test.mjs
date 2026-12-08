@@ -56,6 +56,28 @@ for(const renderBundles of [false,true])test(`mixed automatic/native draws keep 
   await r.whenIdle();r.dispose();instances.dispose();gpu.dispose();
 });
 
+for(const renderBundles of [false,true])test(`native instance streams retain source ordinals with external fixed slots (${renderBundles})`,async t=>{
+  const {d,gpu,instances}=fixture(3,true);let freed=0;
+  const r=await createGpuAnimationRenderer(d,{instancing:true,renderBundles,maxDraws:4,
+    createUniformPageAllocator:()=>{let offset=512;return {
+      addPages(capacities){assert.deepEqual([...capacities],[1024]);},
+      begin(){offset=512;},allocate(size){const selected=offset;offset+=size;return {pageIndex:0,offset:selected};},
+      dispose(){freed++;},
+    };}});
+  t.after(()=>{r.dispose();instances.dispose();gpu.dispose();});
+  const native=await r.addMesh(gpu,{instances});
+  for(const tint of [.25,.75])r.render(frame([{mesh:native,baseColor:[tint,1,1,1]},native]));
+  await r.whenIdle();
+  for(const [index,draws]of d.snapshots.entries()){
+    assert.deepEqual(draws.map(draw=>draw.args),[[3,3,0,0,0],[3,3,0,0,0]],'source matrix streams start at instance zero');
+    assert.deepEqual(draws.map(draw=>draw.groups.get(0).offsets),[[512],[768]]);
+    const buffer=draws[0].groups.get(0).group.entries[0].resource.buffer;
+    assert.equal(new Float32Array(draws[0].contents.get(buffer).buffer)[128+16],[.25,.75][index]);
+  }
+  if(renderBundles)assert.deepEqual([r.bundleDiagnostics.builds,r.bundleDiagnostics.reuses],[1,1]);
+  r.dispose();assert.equal(freed,1);
+});
+
 test('source byte versions and partial instance uploads survive queued old/new submissions and bundle reuse',async()=>{
   const {d,s,gpu,instances}=fixture(),r=await createGpuAnimationRenderer(d,{instancing:true,renderBundles:true});
   const m=await r.addMesh(gpu,{instances}),matrix=instanceAttributesSnapshot(instances,d).vertexBuffers[0];

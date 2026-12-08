@@ -48,7 +48,7 @@ const drain = async renderer => { while (renderer._drain) await renderer._drain;
 const colors = [[.125, .375, .625], [.875, .625, .375], [.25, .5, .75]];
 
 function fixture(t, family, loadRustCore, extra = {}) {
-  const T = family === 'node' ? N : G, device = geometryDevice();
+  const T = family === 'essl' ? G : N, device = geometryDevice();
   Object.assign(device.limits, {maxTextureDimension2D: 8192, maxTextureArrayLayers: 256, maxBindingsPerBindGroup: 1000});
   device.createTexture = descriptor => ({dimension: '2d', depthOrArrayLayers: 1, sampleCount: 1, ...descriptor,
     width: descriptor.size.width ?? descriptor.size[0], height: descriptor.size.height ?? descriptor.size[1],
@@ -58,16 +58,17 @@ function fixture(t, family, loadRustCore, extra = {}) {
   let configured;
   const canvas = {width: 32, height: 24, style: {}, getContext: () => ({configure(value) { configured = value; }, unconfigure() {},
     getCurrentTexture: () => device.createTexture({size: [32, 24], format: configured.format, usage: configured.usage})})};
-  const factory = family === 'node' ? createWebGPURendererClass : createWebGLRendererClass;
+  const factory = family === 'essl' ? createWebGLRendererClass : createWebGPURendererClass;
   const Renderer = factory(T, {maxDraws: 8, maxBindings: 16, loadRustCore, ...extra}), renderer = new Renderer({canvas, device});
   renderer.outputColorSpace = T.LinearSRGBColorSpace;
   const tint = new T.Color(...colors[0]);
-  const material = family === 'node' ? new T.MeshBasicNodeMaterial() : new T.ShaderMaterial({
+  const material = family !== 'essl' ? new T.MeshBasicNodeMaterial() : new T.ShaderMaterial({
     glslVersion: T.GLSL3, uniforms: {rustTint: {value: tint}},
     vertexShader: 'void main() { gl_Position = vec4(position, 1.); }',
     fragmentShader: 'precision highp float; uniform vec3 rustTint; out vec4 color; void main() { color = vec4(rustTint, 1.); }',
   });
   if (family === 'node') material.fragmentNode = N.TSL.vec4(N.TSL.uniform(tint).setName('rustTint'), 1);
+  if (family === 'fixed') material.color = tint;
   const scene = new T.Scene(), camera = new T.PerspectiveCamera(50, 1, .1, 30); camera.position.z = 4;
   const geometry = new T.PlaneGeometry(), objects = [new T.Mesh(geometry, material), new T.Mesh(geometry, material)];
   for (const object of objects) { object.frustumCulled = false; scene.add(object); }
@@ -122,6 +123,49 @@ test(`${family} ${warm ? 'precompiled' : 'cold'} draws consume the Rust uniform 
   assert.deepEqual(f.device.buffers.filter(buffer => buffer.label?.includes('program-uniforms')), pages, 'warm draws retain GPU pages');
   f.renderer.dispose(); assert.equal(f.renderer.info.f3d.rustCore.liveAllocators, 0);
   assert.ok(pages.every(page => page.destroyed));
+});
+
+function fixedPackets(device) {
+  return device.snapshots.flat().filter(draw => draw.streams.size && draw.pipeline.vertex.entryPoint === 'vertex_main')
+    .flatMap(draw => {
+      const {group, offsets} = draw.groups.get(0), resource = group.entries.find(entry => entry.binding === 0).resource;
+      const layout = group.layout.entries.find(entry => entry.binding === 0).buffer;
+      const storage = layout.type === 'read-only-storage', stride = layout.minBindingSize;
+      const bytes = draw.contents.get(resource.buffer), first = storage ? draw.args[draw.indexed ? 4 : 3] : 0;
+      return Array.from({length: storage ? draw.args[1] : 1}, (_, index) => {
+        const offset = (resource.offset ?? 0) + (storage ? (first + index) * stride : offsets[0] ?? 0);
+        const words = new Float32Array(bytes.buffer, bytes.byteOffset + offset, stride / 4);
+        return {draw, buffer: resource.buffer, color: [...words.slice(16, 19)]};
+      });
+    });
+}
+
+for (const kind of ['MeshBasicMaterial', 'MeshBasicNodeMaterial']) for (const warm of [false, true])
+test(`${kind} ${warm ? 'precompiled' : 'cold'} material draws execute Rust allocation and retain each frame`, async t => {
+  const wasm = await runtime(), f = fixture(t, 'fixed', async () => wasm);
+  if (kind === 'MeshBasicMaterial') {
+    const material = new N.MeshBasicMaterial(); material.color = f.tint;
+    for (const object of f.objects) object.material = material;
+    t.after(() => material.dispose());
+  }
+  await f.renderer.init();
+  if (warm) await f.renderer.compileAsync(f.scene, f.camera);
+  f.renderer.render(f.scene, f.camera);
+  f.tint.setRGB(...colors[1]);
+  f.renderer.render(f.scene, f.camera);
+  f.tint.setRGB(9, 9, 9); await drain(f.renderer);
+  const packets = fixedPackets(f.device);
+  assert.deepEqual(packets.map(packet => packet.color),
+    [colors[0], colors[0], colors[1], colors[1]]);
+  assert.equal(tintDraws(f.device).length, 0, 'ordinary materials keep the fixed shader owner');
+  const info = f.renderer.info.f3d.rustCore;
+  assert.ok(info.allocations >= 4, 'ordinary fixed packets must reach Rust');
+  assert.ok(info.liveAllocators > 0);
+  const buffers = new Set(packets.map(packet => packet.buffer)); assert.equal(buffers.size, 1);
+  f.renderer.render(f.scene, f.camera); await drain(f.renderer);
+  assert.ok(fixedPackets(f.device).every(packet => buffers.has(packet.buffer)), 'later frames retain the fixed arena buffer');
+  f.renderer.dispose(); assert.equal(f.renderer.info.f3d.rustCore.liveAllocators, 0);
+  assert.ok([...buffers].every(buffer => buffer.destroyed));
 });
 
 test('disposal while the runtime loads rejects init and never creates a late allocator', async t => {

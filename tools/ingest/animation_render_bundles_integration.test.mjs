@@ -31,6 +31,77 @@ async function setup(options={}) {
   return {device,source,gpu,renderer};
 }
 
+function selectedSlots(windows) {
+  const state={created:0,freed:0,requests:[],pages:[],begins:0};
+  state.factory=options=>{
+    state.created++;state.options=options;let frame=-1,draw=0;
+    return {
+      addPages(capacities){state.pages.push([...capacities]);},
+      begin(){frame++;draw=0;state.begins++;},
+      allocate(size){state.requests.push(size);const slot=windows[frame][draw++];
+        return slot===null?null:{pageIndex:0,offset:slot*size};},
+      dispose(){state.freed++;},
+    };
+  };
+  return state;
+}
+
+for(const instancing of [false,true])
+test(`external fixed slots drive staging, physical grouping and bundle reuse (instancing=${instancing})`,async t=>{
+  const slots=[[1,3,4],[1,3,4],[0,2,3],[1,3,4]],planner=selectedSlots(slots);
+  const {device:d,gpu,renderer:r}=await setup({instancing,maxDraws:8,textureTransforms:true,
+    createUniformPageAllocator:planner.factory});
+  t.after(()=>{r.dispose();gpu.dispose();});
+  const mesh=await r.addMesh(gpu),buffers=d.buffers.length;
+  assert.equal(planner.created,0,'validated GPU registration does not eagerly create a fixed planner');
+  for(let version=0;version<slots.length;version++)
+    r.render(frame(slots[version].map((_,index)=>({mesh,baseColor:[(version*3+index)/16,.5,1,1]}))));
+  await r.whenIdle();
+  const stride=planner.requests[0];assert.equal(stride,512,'expanded material packets reserve complete storage slots');
+  assert.deepEqual(planner.requests,Array(12).fill(stride));
+  assert.deepEqual(planner.pages,[[8*stride]]);assert.equal(planner.options.maxBytes,8*stride);
+  assert.equal(planner.created,1);assert.equal(planner.begins,4);assert.equal(d.buffers.length,buffers);
+  assert.deepEqual([r.bundleDiagnostics.builds,r.bundleDiagnostics.reuses],[2,2]);
+  for(let version=0;version<slots.length;version++){
+    const draws=d.snapshots[version],words=uniforms(draws[0]);
+    assert.equal(draws.length,instancing?2:3,'only contiguous selected slots can form one instance run');
+    if(instancing)assert.deepEqual(draws.map(draw=>[draw.args[1],draw.args[4]]),[[1,slots[version][0]],[2,slots[version][1]]]);
+    else assert.deepEqual(draws.map(draw=>draw.groups.get(0).offsets),slots[version].map(slot=>[slot*stride]));
+    for(let index=0;index<3;index++)
+      assert.equal(words[slots[version][index]*stride/4+16],(version*3+index)/16,'queued packets retain their selected bytes');
+  }
+  r.dispose();assert.equal(planner.freed,1);
+});
+
+test('rejected fixed slices and abandoned frames leave the next allocation window usable',async t=>{
+  const planner=selectedSlots([[1,1],[0,1],[null],[0]]);
+  const {device:d,gpu,renderer:r}=await setup({maxDraws:4,createUniformPageAllocator:planner.factory});
+  t.after(()=>{r.dispose();gpu.dispose();});
+  const mesh=await r.addMesh(gpu),writes=d.writes.length;
+  assert.throws(()=>r.render(frame([mesh,mesh])),{code:'ANIMATION_RENDER_VALUE'});
+  assert.equal(d.writes.length,writes);assert.equal(d.submissions.length,0);assert.equal(r.failed,false);
+  r.render(frame([{mesh,baseColor:[.25,0,0,1]},{mesh,baseColor:[.5,0,0,1]}]));
+  const previous=d.writes.length;
+  assert.throws(()=>r.render(frame([mesh])),{code:'ANIMATION_RENDER_LIMIT'});
+  assert.equal(d.writes.length,previous);assert.equal(d.submissions.length,1);
+  r.render(frame([{mesh,baseColor:[.75,0,0,1]}]));await r.whenIdle();
+  assert.equal(uniforms(d.snapshots[0][0])[16],.25);assert.equal(uniforms(d.snapshots[0][1])[64+16],.5);
+  assert.equal(uniforms(d.snapshots[1][0])[16],.75);
+  d.lose();await assert.rejects(r.whenIdle(),{code:'ANIMATION_RENDER_LOST'});
+  assert.equal(planner.freed,1);r.dispose();assert.equal(planner.freed,1);
+});
+
+test('fixed storage slots reject aligned offsets that cannot address a complete packet',async t=>{
+  const planner=selectedSlots([[.5],[0]]);
+  const {device:d,gpu,renderer:r}=await setup({instancing:true,textureTransforms:true,
+    createUniformPageAllocator:planner.factory});
+  t.after(()=>{r.dispose();gpu.dispose();});
+  const mesh=await r.addMesh(gpu),writes=d.writes.length;
+  assert.throws(()=>r.render(frame([mesh])),{code:'ANIMATION_RENDER_VALUE'});
+  assert.equal(d.writes.length,writes);assert.equal(d.submissions.length,0);
+  r.render(frame([mesh]));assert.equal(d.snapshots[0][0].args[4],0);await r.whenIdle();
+});
+
 for(const instancing of [false,true])
 test(`animated buffers, cameras and material factors stay live in reused bundles (instancing=${instancing})`,async()=>{
   const {device:d,source:g,gpu,renderer:r}=await setup({instancing});

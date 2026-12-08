@@ -32,6 +32,51 @@ async function setup(options={},s=source()) {
   return {d,r,source:s,ordinary,gpu,builtin,node};
 }
 
+for(const instancing of [false,true])
+test(`external fixed slots compact mixed program gaps without changing submission order (${instancing})`,async t=>{
+  const planners=[];
+  const createUniformPageAllocator=options=>{
+    const state={...options,capacity:0,offset:null,freed:false};planners.push(state);
+    return {
+      addPages(capacities){assert.equal(capacities.length,1);state.capacity=capacities[0];},
+      begin(){state.offset=null;},
+      allocate(size){const alignment=options.alignment;
+        const offset=state.offset===null?Math.ceil(size/alignment)*alignment:Math.ceil(state.offset/alignment)*alignment;
+        assert.ok(offset+size<=state.capacity);state.offset=offset+size;return {pageIndex:0,offset};},
+      dispose(){assert.equal(state.freed,false);state.freed=true;},
+    };
+  };
+  const {d,r,ordinary,gpu,builtin,node}=await setup({instancing,threeLights:true,renderBundles:true,createUniformPageAllocator});
+  t.after(()=>{r.dispose();gpu.dispose();ordinary.dispose();});
+  const legacy=await r.addMesh(gpu,{program:{vertex:'// ESSL vertex',fragment:'// ESSL fragment',
+    reflection:{textures:[],outputs:[{location:0}],uniformBufferSize:16}},raster:raster()});
+  const core=d.buffers.find(buffer=>buffer.label==='f3d-animation-draw'),stride=512;
+  assert.equal(core.size,8*stride);
+  r.render(frame([draw(node,1)]));
+  assert.equal(planners.some(planner=>planner.maxBytes===core.size),false,'program-only frames do not create a fixed planner');
+  for(const value of [.25,.75])r.render(frame([draw(node,value),{mesh:builtin,baseColor:[value,0,0,1]},
+    {mesh:legacy,programUniforms:bytes(4,value+20)},{mesh:builtin,baseColor:[0,value,0,1]},
+    {mesh:builtin,baseColor:[0,0,value,1]},draw(node,value+1)]));
+  await r.whenIdle();
+  for(let version=0;version<2;version++){
+    const draws=d.snapshots[version+1],value=[.25,.75][version];
+    assert.deepEqual(draws.map(draw=>draw.pipeline.vertex.entryPoint),instancing?
+      ['main','vertex_main','f3d_vertex','vertex_main','main']:
+      ['main','vertex_main','f3d_vertex','vertex_main','vertex_main','main']);
+    const fixed=draws.filter(draw=>draw.pipeline.vertex.entryPoint==='vertex_main');
+    if(instancing)assert.deepEqual(fixed.map(draw=>[draw.args[1],draw.args[4]]),[[1,1],[2,2]]);
+    else assert.deepEqual(fixed.map(draw=>draw.groups.get(0).offsets),[[stride],[2*stride],[3*stride]]);
+    const packet=new Float32Array(fixed[0].contents.get(core).buffer);
+    assert.equal(packet[stride/4+16],value);assert.equal(packet[2*stride/4+17],value);assert.equal(packet[3*stride/4+18],value);
+    assert.equal(words(draws[0],0)[0],value);assert.equal(words(draws.at(-1),0)[0],value+1);
+    assert.equal(words(draws.find(draw=>draw.pipeline.vertex.entryPoint==='f3d_vertex'),0)[0],value+20);
+  }
+  assert.deepEqual(d.writes.filter(write=>write.buffer===core).map(write=>[write.offset,write.input.length]),
+    [[stride,2*stride+288],[stride,2*stride+288]]);
+  assert.equal(r.bundleDiagnostics.reuses,1);
+  r.dispose();assert.ok(planners.every(planner=>planner.freed));
+});
+
 for(const instancing of [false,true]) for(const renderBundles of [false,true])
 test(`mixed builtin/native/ESSL draws preserve source order and current group bytes (${instancing}/${renderBundles})`,async()=>{
   const {d,r,ordinary,gpu,builtin,node}=await setup({instancing,renderBundles});
