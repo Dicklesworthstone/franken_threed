@@ -429,6 +429,7 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
   // privately; native sampling must not patch that public ownership pointer or
   // mistake uninitialized attachment descriptors for CPU upload sources.
   const ownedColorTargets = new WeakMap(), ownedColorSources = new WeakSet(), detachedColorTextures = new WeakSet();
+  const knownColorAttachments = new WeakSet();
   const allEntries = () => new Set([...entries.values(), ...historyEntries, ...preserved]);
   let disposed = false, allocatedBytes = 0, terminal = null;
   const live = () => { if (disposed) fail('DISPOSED', 'Render target owner is disposed'); if (terminal) throw terminal; };
@@ -713,7 +714,9 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
       dirty: true, copies: 0, colorSamples: new Map(), retiredSamples: new Set(), depthDirty: true, depthCopies: 0, depthSample: null, error: null, lifetime: new AbortController(), validation: Promise.resolve(), _wanted: new Map(), _dispatcher: null};
     entry.onDispose = event => sourceDisposed(entry, event);
     target.addEventListener('dispose', entry.onDispose);
-    for (const texture of shape.textures) texture.addEventListener('dispose', entry.onDispose);
+    for (const texture of shape.textures) {
+      knownColorAttachments.add(texture); texture.addEventListener('dispose', entry.onDispose);
+    }
     shape.depthTexture?.addEventListener('dispose', entry.onDispose);
     if (shape.sharedDepth) {
       entry.depthEntry = depthEntry;
@@ -804,7 +807,7 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
           ownedColorSources.add(texture.source);
         }
         if (!group.watched.has(texture)) {
-          group.watched.add(texture); texture.addEventListener('dispose', group.onDispose);
+          knownColorAttachments.add(texture); group.watched.add(texture); texture.addEventListener('dispose', group.onDispose);
         }
       }
     }
@@ -1462,10 +1465,15 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
     // replacement. Exact registered attachments always keep target ownership.
     isDetachedColorTexture(texture) {
       live();
-      const target = textureTarget(texture);
       if (texture?.isRenderTargetTexture !== true || texture.isDepthTexture || texture.isStorageTexture) return false;
-      const detached = target === null ? detachedColorTextures.has(texture) || ownedColorSources.has(texture.source)
-        : !target.textures?.includes(texture) && !Object.values(nativePasses.get(target)?._previousTextures ?? {}).includes(texture);
+      // A replaced attachment retains its target's lifetime. A clone with the same
+      // public renderTarget pointer owns an independent image.
+      if (knownColorAttachments.has(texture)) return false;
+      const target = textureTarget(texture);
+      if (target && (target.textures?.includes(texture) || Object.values(nativePasses.get(target)?._previousTextures ?? {}).includes(texture))) {
+        knownColorAttachments.add(texture); return false;
+      }
+      const detached = target !== null || detachedColorTextures.has(texture) || ownedColorSources.has(texture.source);
       if (detached) detachedColorTextures.add(texture);
       return detached;
     },
@@ -1568,7 +1576,8 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
               Math.max(entry.shape.width, entry.shape.height) > device.limits.maxTextureDimension2D))
           fail('DEVICE', 'Volume depth attachments exceed the device 2D texture limit');
         const group = entry.historyGroup;
-        if (source.depth && [...allEntries()].some(active => (active.busy || active.historyGroup?.frame) &&
+        // Distinct preserved generations may read the same public depth texture concurrently.
+        if (source.depth && [...allEntries()].some(active => (active.busy && !active.nativeReads || active.historyGroup?.frame) &&
             active.shape.depthAttachment && active.shape.depthTexture === texture))
           fail('FEEDBACK', 'A pass cannot sample a shared depth image attached for writing');
         if (group?.frame) {

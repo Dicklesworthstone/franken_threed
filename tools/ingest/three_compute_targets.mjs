@@ -14,13 +14,26 @@ export class ThreeComputeTargetError extends Error {
 }
 const fail = (code, message) => { throw new ThreeComputeTargetError(code, message); };
 const positive = n => Number.isSafeInteger(n) && n > 0;
+const samplerFields = ['addressModeU', 'addressModeV', 'addressModeW', 'magFilter', 'minFilter',
+  'mipmapFilter', 'lodMinClamp', 'lodMaxClamp', 'compare', 'maxAnisotropy'];
+
+function sameBinding(a, b) {
+  const x = a.source, y = b.source;
+  return a.sampler === b.sampler && x.entry === y.entry && x.device === y.device &&
+    x.depth === y.depth && x.colorIndex === y.colorIndex && x.viewDimension === y.viewDimension &&
+    x.sampleType === y.sampleType && x.sampleData.samples === y.sampleData.samples &&
+    x.sampleData.primarySamples === y.sampleData.primarySamples && x.sampleData.isMSAA === y.sampleData.isMSAA &&
+    samplerFields.every(key => x.sampler[key] === y.sampler[key]);
+}
 
 export function createThreeComputeTargets({targets, device, signal = null,
   maxBindings = 4096, maxSamplers = 256, maxPending = 1024} = {}) {
   if (!targets || !['captureNativeTexture', 'validateNativeTextures', 'withNativeTextures', 'assertCurrent'].every(key => typeof targets[key] === 'function') ||
       !device?.queue || ![maxBindings, maxSamplers, maxPending].every(positive))
     fail('OPTIONS', 'Expected the renderer target owner, GPUDevice and positive resource limits');
-  const records = new Map(), leases = new WeakSet(), samplers = new Map(), views = new WeakMap(), pending = new Set();
+  const records = new Set(), leases = new WeakSet(), shared = new WeakMap();
+  const samplers = new Map(), views = new WeakMap(), pending = new Set();
+  let leased = new WeakMap();
   const validations = new Set();
   let terminal = null, disposed = false, active = null, rejectStop, releaseDeviceLoss = null;
   const stopped = new Promise((_, reject) => { rejectStop = reject; }); stopped.catch(() => {});
@@ -30,7 +43,8 @@ export function createThreeComputeTargets({targets, device, signal = null,
     terminal = error && (typeof error === 'object' || typeof error === 'function')
       ? error : new ThreeComputeTargetError('ABORTED', String(error ?? 'Renderer lifetime ended'));
     releaseDeviceLoss?.(); releaseDeviceLoss = null;
-    for (const record of records.values()) record.releaseGeneration?.();
+    for (const record of records) { record.peers?.delete(record); record.releaseGeneration?.(); }
+    leased = new WeakMap();
     records.clear(); samplers.clear(); rejectStop(terminal);
     signal?.removeEventListener('abort', onAbort);
   }
@@ -66,12 +80,21 @@ export function createThreeComputeTargets({targets, device, signal = null,
   }
   function validate(snapshot) {
     live();
-    const record = records.get(snapshot);
+    const record = leased.get(snapshot);
     if (!record) fail('STALE', 'Compute target binding was released or belongs to another owner');
     targets.assertCurrent(record.source.entry);
     if (record.source.device !== device || record.source.entry.session && record.source.entry.session.device !== device)
       fail('DEVICE', 'The captured target belongs to another GPUDevice');
     return record;
+  }
+  function lease(record) {
+    const snapshot = Object.freeze({});
+    record.refs++; leases.add(snapshot); leased.set(snapshot, record); return snapshot;
+  }
+  function install(record, peers) {
+    record.refs = 0; record.peers = peers;
+    record.releaseGeneration = targets.retainGeneration?.(record.source.entry);
+    records.add(record); peers?.add(record); return lease(record);
   }
   function native(run) {
     try { return run(); } catch (error) { stop(error); throw error; }
@@ -93,12 +116,19 @@ export function createThreeComputeTargets({targets, device, signal = null,
     isDetachedColorTexture(texture) { live(); return targets.isDetachedColorTexture?.(texture) === true; },
     layoutOf(binding) { return describe(binding, false).layout; },
     sampleData(texture) { return describe({texture, isSampledTexture: true}, false).source.sampleData; },
-    captureBinding(binding) {
+    captureBinding(binding, {sharedBinding = false} = {}) {
       if (active) fail('REENTRY', 'Cannot capture target inputs during a borrowed dispatch');
       const record = describe(binding);
+      // The graphics/compute texture owner may retain the same immutable binding for many draws.
+      // Each use still has its own opaque lifetime; raw independent acquisitions keep their slot.
+      let peers;
+      if (sharedBinding) {
+        peers = shared.get(record.source.texture);
+        if (peers) for (const peer of peers) if (sameBinding(peer, record)) return lease(peer);
+      }
       if (records.size >= maxBindings) fail('BUDGET', 'Queued render-target bindings exceed maxBindings');
-      record.releaseGeneration = targets.retainGeneration?.(record.source.entry);
-      const snapshot = Object.freeze({}); records.set(snapshot, record); leases.add(snapshot); return snapshot;
+      if (sharedBinding && !peers) { peers = new Set(); shared.set(record.source.texture, peers); }
+      return install(record, peers);
     },
     captureCopy(texture) {
       live();
@@ -107,9 +137,7 @@ export function createThreeComputeTargets({targets, device, signal = null,
       if (!source.depth) fail('SOURCE', 'Raw depth copies require a target depth texture');
       if (source.device !== device) fail('DEVICE', 'Depth copies must use the renderer device');
       if (records.size >= maxBindings) fail('BUDGET', 'Queued target copies exceed maxBindings');
-      const record = {source, copy: true, sampler: false, layout: null,
-        releaseGeneration: targets.retainGeneration?.(source.entry)};
-      const snapshot = Object.freeze({}); records.set(snapshot, record); leases.add(snapshot); return snapshot;
+      return install({source, copy: true, sampler: false, layout: null});
     },
     copyShape(snapshot) {
       const record = validate(snapshot), {source} = record;
@@ -202,7 +230,12 @@ export function createThreeComputeTargets({targets, device, signal = null,
       return view;
     },
     release(snapshot) {
-      const record = records.get(snapshot); records.delete(snapshot); record?.releaseGeneration?.();
+      const record = leased.get(snapshot);
+      if (!record) return;
+      leased.delete(snapshot);
+      if (--record.refs === 0) {
+        record.peers?.delete(record); records.delete(record); record.releaseGeneration?.();
+      }
     },
     async validationSnapshot(snapshots) {
       live();

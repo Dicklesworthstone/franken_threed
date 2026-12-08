@@ -114,28 +114,48 @@ export async function rig({features = [], maxBytes, maxTargets, adapterOptions =
     };
     storages.push(storage); events.push(['targetAllocate', options]); return storage;
   }
+  function captureDispatch(shader, bindings, dimensions) {
+    const values = [];
+    for (const group of bindings) for (const {resource} of group.entries) if (resource.nativeTexture) {
+      assert.equal(resource.nativeTexture.borrowed, true, 'native target must stay borrowed through dispatch');
+      values.push(resource.nativeTexture.value);
+    }
+    return ['dispatch', shader, bindings, plain(dimensions), values];
+  }
+  function submitCommands(commands) {
+    events.push(...commands); device.queue.submit([]);
+    // Count the writable storage views in submitted commands, including grouped public compute.
+    for (const [, , groups] of commands) {
+      const writes = groups.flatMap(group => group.entries.filter(({resource}) => resource.writableStorage));
+      if (writes.length) events.push(['written', writes.length]);
+    }
+  }
   const gpu = {
     prepareSync(shader) { events.push(['prepare', shader]); return shader; },
     async prepare(shader) { events.push(['compile', shader]); return shader; },
-    dispatch(shader, bindings, dimensions) {
-      const values = [];
-      for (const group of bindings) for (const {resource} of group.entries) if (resource.nativeTexture) {
-        assert.equal(resource.nativeTexture.borrowed, true, 'native target must stay borrowed through dispatch');
-        values.push(resource.nativeTexture.value);
-      }
-      events.push(['dispatch', shader, bindings, plain(dimensions), values]); device.queue.submit([]);
+    dispatch(...args) { submitCommands([captureDispatch(...args)]); },
+    createDispatchGroup() {
+      const commands = [];
+      let open = false;
+      return {
+        begin() { assert.equal(open, false); open = true; },
+        dispatch(...args) { assert.equal(open, true); commands.push(captureDispatch(...args)); },
+        submit() { assert.equal(open, true); open = false; submitCommands(commands); },
+        abort() { open = false; commands.length = 0; },
+      };
     },
     upload(key, data) { const buffer = {data: new data.constructor(data)}; buffers.set(key, buffer); return buffer; },
     captureUpload(key, data, version) { return {key, data, version}; }, releaseUpload() {},
     getBuffer(key) { return buffers.get(key) ?? {}; }, release(key) { buffers.delete(key); },
     async read() { events.push(['read']); return new ArrayBuffer(4); },
-    async readCaptured() { return this.read(); },
+    async readCaptured(_attribute, _request, sourceCompletion) { await sourceCompletion?.(); return this.read(); },
     async validationSnapshot() {}, async whenIdle() {}, dispose() { events.push(['gpuDispose']); },
   };
   const storage = {
     captureBinding(binding) { return {storage: true, binding}; },
     layout() { return {storageTexture: {access: 'write-only', format: 'rgba8unorm', viewDimension: '2d'}}; },
     resolve() { return {storageView: true}; },
+    resolveForCompute(snapshot) { return {...this.resolve(snapshot), writableStorage: snapshot.binding.store === true}; },
     validateDispatch(snapshots) { assert.ok(snapshots.every(s => s.storage)); },
     written(snapshots) { events.push(['written', snapshots.length]); }, async whenIdle() {},
     bindingsFor(retained) { return retained; }, dispose() { events.push(['storageDispose']); },

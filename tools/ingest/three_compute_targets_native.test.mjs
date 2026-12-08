@@ -8,7 +8,7 @@ import vm from 'node:vm';
 import {THREE, depthTarget, sampled, sampler, plain} from './three_compute_targets_test_fixture.mjs';
 import {createThreeComputeTextures} from './three_compute_textures.mjs';
 
-async function rig(three = THREE) {
+async function rig(three = THREE, options = {}) {
   const textures = [], events = [], errors = [];
   const device = {limits: {maxTextureDimension2D: 8192, maxTextureArrayLayers: 256}, features: new Set(), lost: new Promise(() => {}),
     queue: {submit() { events.push('submit'); }, async onSubmittedWorkDone() { events.push('fence'); }},
@@ -37,19 +37,53 @@ async function rig(three = THREE) {
   }, {context});
   const modules = new Map([
     ['./gpu_target_readback.mjs', synthetic({readGpuTargetPixels: missing, readGpuTargetDepth: missing})],
-    ['./gpu_target_transfer.mjs', synthetic({inspectGpuTargetWrite: missing, gpuTargetWriteData: missing, inspectGpuTargetCopy: missing})],
+    ['./gpu_target_transfer.mjs', synthetic({inspectGpuTargetWrite: missing, gpuTargetWriteData: missing, inspectGpuTargetCopy: missing, gpuTargetCopyOverlaps: missing})],
     ['./gpu_depth_transfer.mjs', synthetic({inspectGpuDepthCopy: missing, submitGpuDepthCopy: missing})],
   ]);
-  for (const name of ['gpu_render_target', 'three_render_targets', 'three_compute_targets'])
+  for (const name of ['gpu_device_loss', 'gpu_render_target', 'three_depth_textures', 'three_render_targets', 'three_compute_targets'])
     modules.set(`./${name}.mjs`, new vm.SourceTextModule(await readFile(new URL(`./${name}.mjs`, import.meta.url), 'utf8'), {context}));
   const link = name => { assert.ok(modules.has(name), name); return modules.get(name); };
   for (const module of modules.values()) if (module.status === 'unlinked') await module.link(link);
   for (const module of modules.values()) if (module.status !== 'evaluated') await module.evaluate();
   const create = options => modules.get('./gpu_render_target.mjs').namespace.createGpuRenderTarget(device, options);
   const targets = modules.get('./three_render_targets.mjs').namespace.createThreeRenderTargets(three, {getDevice: () => device});
-  const adapter = modules.get('./three_compute_targets.mjs').namespace.createThreeComputeTargets({targets, device});
+  const adapter = modules.get('./three_compute_targets.mjs').namespace.createThreeComputeTargets({targets, device, ...options});
   return {create, targets, adapter, textures, events, errors, device, dispose() { adapter.dispose(); targets.dispose(); }};
 }
+
+test('repeated graphics target bindings retain one immutable state per generation and release each use independently', async t => {
+  const r = await rig(THREE, {maxBindings: 3}), target = depthTarget();
+  const inputs = createThreeComputeTextures({storage: {validateDispatch() {}},
+    poolFactory: () => assert.fail('Target reads must not use the CPU texture pool'), targetFactory: () => r.adapter});
+  t.after(() => { inputs.dispose(); r.dispose(); });
+  const read = () => inputs.captureBinding(sampled(target.texture));
+  const duplicates = Array.from({length: 4200}, read);
+  assert.equal(new Set(duplicates).size, duplicates.length);
+  assert.equal(r.adapter.diagnostics.bindings, 1);
+  const before = inputs.captureBinding(sampler(target.texture));
+  target.texture.wrapS = THREE.RepeatWrapping;
+  const after = inputs.captureBinding(sampler(target.texture));
+  assert.equal(r.adapter.diagnostics.bindings, 3);
+  assert.throws(() => inputs.captureBinding(sampled(target.depthTexture)), {code: 'THREE_COMPUTE_TARGET_BUDGET'});
+  for (const token of duplicates.slice(1)) { inputs.release(token); inputs.release(token); }
+  assert.throws(() => inputs.layout(duplicates[1]), {code: 'THREE_COMPUTE_TARGET_STALE'});
+  inputs.withDispatch([duplicates[0], before, after], () => {
+    assert.equal(inputs.resolve(duplicates[0]).texture, r.textures[0]);
+    assert.equal(inputs.resolve(before).descriptor.addressModeU, 'clamp-to-edge');
+    assert.equal(inputs.resolve(after).descriptor.addressModeU, 'repeat');
+    r.device.queue.submit([]);
+  });
+  inputs.release(before); inputs.release(after);
+  target.setSize(target.width + 1, target.height);
+  const fresh = read();
+  assert.equal(r.adapter.diagnostics.bindings, 2);
+  assert.throws(() => inputs.layout(duplicates[0]), {code: 'THREE_TARGET_STALE'});
+  inputs.release(duplicates[0]);
+  assert.equal(r.adapter.diagnostics.bindings, 1);
+  assert.equal(inputs.layout(fresh).texture.viewDimension, '2d');
+  inputs.release(fresh);
+  assert.equal(r.adapter.diagnostics.bindings, 0);
+});
 
 test('actual native owner exposes original color and depth together without replica allocations', async () => {
   const r = await rig(), target = depthTarget(THREE.UnsignedInt248Type, THREE.DepthStencilFormat);

@@ -590,7 +590,7 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
     live();
     if (isStorage(binding)) return storage.captureBinding(binding);
     if (resolving) fail('REENTRY', 'Cannot capture compute texture inputs from an upload callback');
-    if (isTarget(binding)) return targets().captureBinding(binding);
+    if (isTarget(binding)) return targets().captureBinding(binding, {sharedBinding: true});
     if (isFramebuffer(binding)) return framebuffers().captureBinding(binding);
     if (isDetachedDepth(binding)) return depths().captureBinding(binding);
     if (binding.isSampler && !binding.isSampledTexture && (copyDestinations.has(binding.texture) || binding.texture?.isExternalTexture)) {
