@@ -556,20 +556,23 @@ impl BoundedTurnScheduler {
                 break;
             };
 
-            let peek_cost = match lane {
-                PriorityLevel::UiCancel => self.ui_cancel.front().map_or(0.0, |c| c.cost_ms),
-                PriorityLevel::SceneCritical => {
-                    self.scene_critical.front().map_or(0.0, |c| c.cost_ms)
-                }
-                PriorityLevel::BackgroundAsset => {
-                    self.background_asset.front().map_or(0.0, |c| c.cost_ms)
-                }
+            let peek_chunk = match lane {
+                PriorityLevel::UiCancel => self.ui_cancel.front(),
+                PriorityLevel::SceneCritical => self.scene_critical.front(),
+                PriorityLevel::BackgroundAsset => self.background_asset.front(),
             };
-            let clamped_cost = if peek_cost.is_finite() && peek_cost >= 0.0 {
-                peek_cost
-            } else {
-                0.0
+            let Some(front) = peek_chunk else {
+                break;
             };
+            if !front.enqueued_at_ms.is_finite()
+                || !front.cost_ms.is_finite()
+                || front.cost_ms < 0.0
+            {
+                return Err(PolicyViolation::InvalidConfiguration(
+                    "chunk enqueued_at_ms must be finite and cost_ms must be finite and >= 0",
+                ));
+            }
+            let clamped_cost = front.cost_ms;
 
             // Yield before exceeding the host-turn pump budget (always admit at
             // least one item per turn so forward progress is guaranteed; if that
@@ -892,6 +895,31 @@ mod tests {
         assert!(matches!(
             sched2.run_turn(10.0),
             Err(PolicyViolation::CancelLatencyExceeded { .. })
+        ));
+
+        // Non-finite timestamps or negative/NaN chunk costs must fail loudly (never coerce to 0).
+        let mut sched3 = BoundedTurnScheduler::new(policy).unwrap();
+        sched3.enqueue(WorkChunk {
+            priority: PriorityLevel::UiCancel,
+            enqueued_at_ms: f64::NAN,
+            cost_ms: 0.2,
+            id: 3,
+        });
+        assert!(matches!(
+            sched3.run_turn(0.0),
+            Err(PolicyViolation::InvalidConfiguration(_))
+        ));
+
+        let mut sched4 = BoundedTurnScheduler::new(policy).unwrap();
+        sched4.enqueue(WorkChunk {
+            priority: PriorityLevel::BackgroundAsset,
+            enqueued_at_ms: 0.0,
+            cost_ms: -1.0,
+            id: 4,
+        });
+        assert!(matches!(
+            sched4.run_turn(0.0),
+            Err(PolicyViolation::InvalidConfiguration(_))
         ));
     }
 
