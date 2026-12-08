@@ -14,6 +14,7 @@ pub mod aliasing;
 pub mod indirect_cull;
 pub mod megabuffer;
 pub mod staging_ring;
+pub mod uniform_arena;
 
 pub use aliasing::{
     AliasingError, AliasingPlan, PhysicalTextureSlot, TextureDescriptor, TextureLifetimeKind,
@@ -25,3 +26,4 @@ pub use indirect_cull::{
 };
 pub use megabuffer::{MegabufferAllocation, MegabufferError, MegabufferPool, MegabufferStats};
 pub use staging_ring::{StagingRing, StagingRingError, StagingSlice};
+pub use uniform_arena::{UniformArenaError, UniformPageAllocator, UniformPageSlice};

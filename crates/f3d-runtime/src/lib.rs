@@ -18,6 +18,11 @@ pub mod regions;
 pub mod scene_bridge;
 pub mod simd_compose;
 pub mod skeleton;
+pub mod uniform_bridge;
+
+pub use uniform_bridge::UniformPageBridge;
+#[cfg(all(feature = "browser", target_arch = "wasm32"))]
+pub use uniform_bridge::WasmUniformPageAllocator;
 
 pub use regions::{
     AssetPrepRegion, BoundedTurnScheduler, PolicyViolation, PriorityLevel, PriorityPolicy,

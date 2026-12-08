@@ -24,7 +24,8 @@ function samePacket(page, offset, bytes) {
   return true;
 }
 
-export function createProgramUniformArena(device, {maxDraws, label, fail, scoped, lost = device.lost, maxBytes = 64 * 1024 * 1024}) {
+export function createProgramUniformArena(device, {maxDraws, label, fail, scoped, lost = device.lost, maxBytes = 64 * 1024 * 1024,
+  createUniformPageAllocator = null}) {
   const limit = message => fail('ANIMATION_RENDER_LIMIT', message);
   const alignment = device.limits.minUniformBufferOffsetAlignment ?? 256;
   const maximum = Math.floor(Math.min(device.limits.maxBufferSize ?? 268435456, maxBytes, 0xffffffff) / 4) * 4;
@@ -35,8 +36,10 @@ export function createProgramUniformArena(device, {maxDraws, label, fail, scoped
       alignment > 0x100000000 || !Number.isSafeInteger(maximum) || maximum < 4 ||
       !Number.isSafeInteger(bindingLimit) || bindingLimit < 4)
     limit('Invalid program uniform arena capacity or alignment');
+  if (createUniformPageAllocator !== null && typeof createUniformPageAllocator !== 'function')
+    fail('ANIMATION_RENDER_OPTIONS', 'Uniform page allocator must be a factory');
   const pages = [], resources = new Set(), bindings = new Map();
-  let lastShared = null;
+  let lastShared = null, allocator = null;
   let allocatedBytes = 0, draws = 0, stoppedError = null, serial = Promise.resolve(), rejectStopped;
   let registering = 0, validation = Promise.resolve(), releaseDeviceLoss = null;
   const stopped = new Promise((_, reject) => { rejectStopped = reject; }); stopped.catch(() => {});
@@ -54,6 +57,8 @@ export function createProgramUniformArena(device, {maxDraws, label, fail, scoped
     rejectStopped(reason);
     pages.length = 0; bindings.clear(); lastShared = null;
     for (const page of resources) destroy(page);
+    const previousAllocator = allocator; allocator = null;
+    previousAllocator?.dispose();
   }
   releaseDeviceLoss = subscribeGpuDeviceLoss(lost,
     info => stop(error('ANIMATION_RENDER_LOST', info?.message || 'WebGPU device lost')), stop);
@@ -120,6 +125,21 @@ export function createProgramUniformArena(device, {maxDraws, label, fail, scoped
   }
   function publish({issued, added, groups, key}) {
     live();
+    if (createUniformPageAllocator && added.length) {
+      // Publish only validated pages. Rust retains the existing cursors during
+      // growth; failed GPU preparation never changes its page index space.
+      let candidate = allocator;
+      try {
+        candidate ??= createUniformPageAllocator({alignment, maxBytes});
+        if (!candidate || ['addPages', 'allocate', 'begin', 'dispose'].some(name => typeof candidate[name] !== 'function'))
+          fail('ANIMATION_RENDER_OPTIONS', 'Uniform page allocator has an invalid interface');
+        candidate.addPages(Uint32Array.from(added, page => page.size));
+      } catch (error) {
+        if (candidate && candidate !== allocator) candidate.dispose?.();
+        throw error;
+      }
+      allocator = candidate;
+    }
     for (const {binding, page, group} of groups) binding.groups.set(page, group);
     pages.push(...added); bindings.set(key, issued.value); return issued.value;
   }
@@ -136,7 +156,13 @@ export function createProgramUniformArena(device, {maxDraws, label, fail, scoped
     if (bindings.has(size)) return bindings.get(size);
     if (registering) fail('ANIMATION_RENDER_REENTRANT', 'Immediate program registration cannot overlap asynchronous preparation');
     const allocation = allocate(size, false);
-    const binding = publish(allocation);
+    let binding;
+    try { binding = publish(allocation); }
+    catch (error) {
+      allocation.issued.errors.catch(() => {});
+      for (const page of allocation.added) destroy(page);
+      throw error;
+    }
     // A source draw is synchronous. WebGPU scopes still close before returning
     // to callbacks, and delayed failures terminalize this arena and its owner.
     validation = Promise.all([validation, allocation.issued.errors]).then(() => live());
@@ -172,27 +198,41 @@ export function createProgramUniformArena(device, {maxDraws, label, fail, scoped
         draws++;
         return {group: binding.packet ? null : binding.groups.get(page), offset, resource: {buffer: page.buffer, size: binding.size}};
       }
-      for (const page of pages) {
-        const offset = Math.ceil(page.used / alignment) * alignment, group = binding.packet ? null : binding.groups.get(page);
-        if ((!binding.packet && !group) || offset + binding.size > page.size) continue;
-        const end = offset + binding.size;
-        if (end > page.uploadedEnd || !samePacket(page, offset, bytes)) {
-          page.staged.set(bytes, offset);
-          // Extending the known prefix includes alignment padding. It can
-          // become shader-visible if a later draw uses a different block size.
-          page.dirtyStart = Math.min(page.dirtyStart, offset, page.uploadedEnd);
-          page.dirtyEnd = end;
+      let page = null, offset;
+      if (allocator) {
+        const slice = allocator.allocate(binding.size);
+        if (slice !== null) {
+          page = pages[slice.pageIndex]; offset = slice.offset;
+          if (!Number.isSafeInteger(slice.pageIndex) || !page || !Number.isSafeInteger(offset) ||
+              offset < page.used || offset % alignment || offset + binding.size > page.size ||
+              !binding.packet && !binding.groups.has(page))
+            fail('ANIMATION_RENDER_VALUE', 'Uniform allocator returned an invalid page slice');
         }
-        if (shared) lastShared = {binding, page, offset};
-        page.used = end; draws++;
-        // Borrowed buffer metadata lets native source layouts combine this
-        // arena slice with texture/sampler bindings without owning another arena.
-        return {group, offset, resource: {buffer: page.buffer, size: binding.size}};
+      } else {
+        for (const candidate of pages) {
+          offset = Math.ceil(candidate.used / alignment) * alignment;
+          if ((!binding.packet && !binding.groups.has(candidate)) || offset + binding.size > candidate.size) continue;
+          page = candidate; break;
+        }
       }
-      limit('Program uniform byte budget exhausted for this frame');
+      if (!page) limit('Program uniform byte budget exhausted for this frame');
+      const end = offset + binding.size;
+      if (end > page.uploadedEnd || !samePacket(page, offset, bytes)) {
+        page.staged.set(bytes, offset);
+        // Extending the known prefix includes alignment padding. It can
+        // become shader-visible if a later draw uses a different block size.
+        page.dirtyStart = Math.min(page.dirtyStart, offset, page.uploadedEnd);
+        page.dirtyEnd = end;
+      }
+      if (shared) lastShared = {binding, page, offset};
+      page.used = end; draws++;
+      // Borrowed buffer metadata lets native source layouts combine this
+      // arena slice with texture/sampler bindings without owning another arena.
+      return {group: binding.packet ? null : binding.groups.get(page), offset,
+        resource: {buffer: page.buffer, size: binding.size}};
     },
     begin() {
-      live(); draws = 0; lastShared = null;
+      live(); allocator?.begin(); draws = 0; lastShared = null;
       for (const page of pages) {
         // Validation/encoding can abandon a frame after stage but before
         // write. Its staged suffix is no longer proof of queued GPU contents.
