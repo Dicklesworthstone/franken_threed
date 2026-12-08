@@ -135,7 +135,7 @@ test('createGpuVisualQualityPipeline executes FULL 12-pass Cinematic + 9-pass St
           };
         }
 
-        // Execute Frame 0 & Frame 1 at 32x32 (odd-tested next at 33x33!)
+        // Execute Frame 0, Frame 1 (steady sun -> cached atmosphere LUTs), Frame 1b (moved sun -> sky LUT only), and Frame 2 (resize 33x33)
         const in32 = makeSceneInputs(32, 32);
         const enc0 = device.createCommandEncoder();
         const out0 = cinematic.executeFrame(enc0, { width: 32, height: 32, ...in32, frameIndex: 0 });
@@ -147,13 +147,56 @@ test('createGpuVisualQualityPipeline executes FULL 12-pass Cinematic + 9-pass St
         enc1.copyBufferToBuffer(out1.outputBuffer, 0, read1, 0, 32 * 32 * 16);
         device.queue.submit([enc1.finish()]);
 
+        // Frame 1b with rotated sunDirection -> re-dispatches sky-view LUT (1 pass) while keeping transmittance LUT cached!
+        const enc1b = device.createCommandEncoder();
+        const out1b = cinematic.executeFrame(enc1b, {
+          width: 32,
+          height: 32,
+          ...in32,
+          sunDirection: [0.6, 0.3, -0.74],
+          frameIndex: 2,
+        });
+        device.queue.submit([enc1b.finish()]);
+
         // Execute Frame 2 after NPOT resize to 33x33 -> MUST auto-reset TAA history (no black bleed!)
         const in33 = makeSceneInputs(33, 33);
         const enc2 = device.createCommandEncoder();
-        const out2 = cinematic.executeFrame(enc2, { width: 33, height: 33, ...in33, frameIndex: 2 });
+        const out2 = cinematic.executeFrame(enc2, { width: 33, height: 33, ...in33, frameIndex: 3 });
         const read2 = device.createBuffer({ size: 33 * 33 * 16, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
         enc2.copyBufferToBuffer(out2.outputBuffer, 0, read2, 0, 33 * 33 * 16);
         device.queue.submit([enc2.finish()]);
+
+        // Test enableSkyBackdrop: far-plane pixels (top row rawDepth=1.0) sample live Hillaire Rayleigh sky LUT (B > R)
+        const skyColor = new Float32Array(32 * 32 * 4);
+        const skyDepth = new Float32Array(32 * 32);
+        for (let y = 0; y < 32; y++) {
+          for (let x = 0; x < 32; x++) {
+            const i = y * 32 + x;
+            skyDepth[i] = y < 12 ? 1.0 : 0.96; // top 12 rows = far-plane sky, bottom = ground
+            skyColor[i * 4 + 0] = 0.0;
+            skyColor[i * 4 + 1] = 0.0;
+            skyColor[i * 4 + 2] = 0.0;
+            skyColor[i * 4 + 3] = 1.0;
+          }
+        }
+        const skyColBuf = device.createBuffer({ size: skyColor.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+        const skyDepBuf = device.createBuffer({ size: skyDepth.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+        device.queue.writeBuffer(skyColBuf, 0, skyColor);
+        device.queue.writeBuffer(skyDepBuf, 0, skyDepth);
+        const encSky = device.createCommandEncoder();
+        const outSky = cinematic.executeFrame(encSky, {
+          width: 32,
+          height: 32,
+          colorBuffer: skyColBuf,
+          rawDepthBuffer: skyDepBuf,
+          enableSkyBackdrop: true,
+          sunDirection: [0.0, 0.65, -0.76],
+          resetHistory: true,
+          frameIndex: 4,
+        });
+        const readSky = device.createBuffer({ size: 32 * 32 * 16, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+        encSky.copyBufferToBuffer(outSky.outputBuffer, 0, readSky, 0, 32 * 32 * 16);
+        device.queue.submit([encSky.finish()]);
 
         // Also run 1 Studio frame at 32x32
         const encS = device.createCommandEncoder();
@@ -164,9 +207,11 @@ test('createGpuVisualQualityPipeline executes FULL 12-pass Cinematic + 9-pass St
           device.queue.onSubmittedWorkDone(),
           read1.mapAsync(GPUMapMode.READ),
           read2.mapAsync(GPUMapMode.READ),
+          readSky.mapAsync(GPUMapMode.READ),
         ]);
         const f1 = new Float32Array(read1.getMappedRange());
         const f2 = new Float32Array(read2.getMappedRange());
+        const fSky = new Float32Array(readSky.getMappedRange());
 
         let finite1 = true, sum1 = 0;
         for (let i = 0; i < f1.length; i += 4) {
@@ -180,7 +225,9 @@ test('createGpuVisualQualityPipeline executes FULL 12-pass Cinematic + 9-pass St
         }
         const avg1 = sum1 / (32 * 32 * 3);
         const avg2 = sum2 / (33 * 33 * 3);
-        read1.unmap(); read2.unmap();
+        const zenithIdx = (2 * 32 + 16) * 4;
+        const zenithRgb = [fSky[zenithIdx], fSky[zenithIdx + 1], fSky[zenithIdx + 2]];
+        read1.unmap(); read2.unmap(); readSky.unmap();
 
         const studioStats = studio.getStats();
         const cinStats = cinematic.getStats();
@@ -194,7 +241,7 @@ test('createGpuVisualQualityPipeline executes FULL 12-pass Cinematic + 9-pass St
         for (const b of [
           in32.colorBuffer, in32.rawDepthBuffer, in32.normalRoughnessBuffer,
           in33.colorBuffer, in33.rawDepthBuffer, in33.normalRoughnessBuffer,
-          read1, read2,
+          skyColBuf, skyDepBuf, read1, read2, readSky,
         ]) b.destroy();
 
         return {
@@ -204,7 +251,11 @@ test('createGpuVisualQualityPipeline executes FULL 12-pass Cinematic + 9-pass St
           cinStats,
           postDisposeStats,
           out0Passes: out0.passesDispatched,
+          out1Passes: out1.passesDispatched,
+          out1bPasses: out1b.passesDispatched,
+          out2Passes: out2.passesDispatched,
           outSPasses: outS.passesDispatched,
+          zenithRgb,
           jitter0,
           finite1,
           finite2,
@@ -221,8 +272,15 @@ test('createGpuVisualQualityPipeline executes FULL 12-pass Cinematic + 9-pass St
     assert.equal(r.cinPasses.length, 12);
     assert.equal(r.outSPasses, 9);
     assert.equal(r.out0Passes, 12);
-    assert.equal(r.cinStats.framesExecuted, 3);
-    assert.equal(r.cinStats.passesDispatched, 36);
+    assert.equal(r.out1Passes, 10, 'steady-sun frame 1 must cache transmittance + sky-view LUTs (saving 2 passes)');
+    assert.equal(r.out1bPasses, 11, 'moved sun must re-run sky-view LUT only while keeping transmittance cached');
+    assert.equal(r.out2Passes, 12, 'resize must rebuild atmosphere LUTs cleanly');
+    assert.equal(r.cinStats.framesExecuted, 5);
+    assert.equal(r.cinStats.passesDispatched, 12 + 10 + 11 + 12 + 12);
+    assert.ok(
+      r.zenithRgb[2] > r.zenithRgb[0] && r.zenithRgb[2] > 0.05,
+      `enableSkyBackdrop must composite physical blue Rayleigh sky (B > R), got rgb=${JSON.stringify(r.zenithRgb)}`,
+    );
     assert.ok(r.cinStats.bufferBytesAllocated > 0);
     assert.equal(r.postDisposeStats.bufferBytesAllocated, 0);
     assert.equal(r.finite1, true);
@@ -467,7 +525,7 @@ test('createGpuAnimationPostprocessor executes FULL texture-to-texture Cinematic
     assert.equal(r.parityVisual, null);
     assert.equal(r.cinSubmissions, 3);
     assert.equal(r.cinVisualPreset, 'cinematic');
-    assert.equal(r.cinVisualPasses, 15); // 1 ingress + 12 cinematic compute + 1 depth->normal + 1 blit
+    assert.equal(r.cinVisualPasses, 13); // Frame 2 on steady sun: 15 - 2 cached atmosphere LUT passes = 13!
     assert.equal(r.cinBloomMode, 'dual-kawase-karis');
     assert.equal(r.cinProvenance.isParity, false);
     assert.equal(r.cinProvenance.allowParityBenchmarkClaim, false);

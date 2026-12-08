@@ -159,6 +159,95 @@ test('Hi-Z SSR enforces opt-in visual preset policy and accurately reflects a br
     // 3. Sky pixel (x=2, y=2, depth=FAR) MUST output exact zero!
     const skyIdx = (2 * W + 2) * 4;
     assert.deepEqual(pixels.slice(skyIdx, skyIdx + 4), [0, 0, 0, 0]);
+
+    // 4. Orthographic SSR: glossy tilted ortho mirror (normal=(0,0.707,0.707)) reflects overhead bright cyan ceiling!
+    const orthoColor = new Float32Array(W * H * 4);
+    const orthoDepth = new Float32Array(W * H);
+    const orthoNr = new Float32Array(W * H * 4);
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        const i = y * W + x;
+        if (y < 14) {
+          // Bright cyan ceiling slightly closer (z=4.85) so ortho reflection ray at z=5.0 has exact diff=+0.15 < thickness=0.5
+          orthoDepth[i] = 4.85;
+          orthoColor[i * 4 + 0] = 0.0; orthoColor[i * 4 + 1] = 6.0; orthoColor[i * 4 + 2] = 8.0; orthoColor[i * 4 + 3] = 1.0;
+          orthoNr[i * 4 + 0] = 0; orthoNr[i * 4 + 1] = -1; orthoNr[i * 4 + 2] = 0; orthoNr[i * 4 + 3] = 0.9;
+        } else {
+          // Glossy 45-degree mirror slab at z=5.0 facing (0, 0.707, 0.707): parallel +Z ortho view ray reflects straight +Y up into ceiling!
+          orthoDepth[i] = 5.0;
+          orthoColor[i * 4 + 0] = 0.05; orthoColor[i * 4 + 1] = 0.05; orthoColor[i * 4 + 2] = 0.05; orthoColor[i * 4 + 3] = 1.0;
+          orthoNr[i * 4 + 0] = 0; orthoNr[i * 4 + 1] = Math.SQRT1_2; orthoNr[i * 4 + 2] = Math.SQRT1_2; orthoNr[i * 4 + 3] = 0.01;
+        }
+      }
+    }
+    const orthoHiz = new Float32Array((W / 2) * (H / 2));
+    for (let y = 0; y < H / 2; y++) {
+      for (let x = 0; x < W / 2; x++) {
+        orthoHiz[y * (W / 2) + x] = y < 7 ? 4.85 : 5.0;
+      }
+    }
+    const orthoUniforms = Array.from(
+      new Uint8Array(
+        packSsrUniforms({
+          width: W, height: H, tanHalfFovX: 4.0, tanHalfFovY: 4.0,
+          near: 0.1, far: FAR, maxSteps: 64, thickness: 0.5, maxRoughness: 0.65, stridePx: 1.0,
+          orthographic: true,
+        }),
+      ),
+    );
+    const orthoRes = await session.runGpuScript(
+      `async ({ device }, p) => {
+        const pipe = await device.createComputePipelineAsync({
+          layout: 'auto',
+          compute: { module: device.createShaderModule({ code: p.wgsl }), entryPoint: 'main' },
+        });
+        const mk = (arr, usage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST) => {
+          const b = device.createBuffer({ size: arr.byteLength, usage });
+          device.queue.writeBuffer(b, 0, arr);
+          return b;
+        };
+        const uB = mk(new Uint8Array(p.uniforms), GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
+        const cB = mk(new Float32Array(p.color));
+        const dB = mk(new Float32Array(p.depth));
+        const hB = mk(new Float32Array(p.hiz));
+        const nB = mk(new Float32Array(p.nr));
+        const outB = device.createBuffer({ size: p.W * p.H * 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
+        const readB = device.createBuffer({ size: p.W * p.H * 16, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+        const bg = device.createBindGroup({
+          layout: pipe.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: uB } },
+            { binding: 1, resource: { buffer: cB } },
+            { binding: 2, resource: { buffer: dB } },
+            { binding: 3, resource: { buffer: hB } },
+            { binding: 4, resource: { buffer: nB } },
+            { binding: 5, resource: { buffer: outB } },
+          ],
+        });
+        const enc = device.createCommandEncoder();
+        const pass = enc.beginComputePass();
+        pass.setPipeline(pipe); pass.setBindGroup(0, bg); pass.dispatchWorkgroups(p.W / 8, p.H / 8, 1); pass.end();
+        enc.copyBufferToBuffer(outB, 0, readB, 0, p.W * p.H * 16);
+        device.queue.submit([enc.finish()]);
+        await readB.mapAsync(GPUMapMode.READ);
+        const out = Array.from(new Float32Array(readB.getMappedRange()));
+        readB.unmap();
+        for (const b of [uB, cB, dB, hB, nB, outB, readB]) b.destroy();
+        return out;
+      }`,
+      {W, H, wgsl: HIZ_SSR_COMPUTE_WGSL, uniforms: orthoUniforms, color: Array.from(orthoColor), depth: Array.from(orthoDepth), hiz: Array.from(orthoHiz), nr: Array.from(orthoNr)},
+    );
+    assert.equal(orthoRes.ok, true, JSON.stringify(orthoRes));
+    let cyanHits = 0;
+    for (let y = 16; y <= 24; y++) {
+      for (let x = 8; x <= 24; x++) {
+        const c = (y * W + x) * 4;
+        if (orthoRes.result[c + 3] > 0.5 && orthoRes.result[c + 1] > 3.0 && orthoRes.result[c + 2] > 4.0) {
+          cyanHits++;
+        }
+      }
+    }
+    assert.ok(cyanHits >= 20, `expected orthographic mirror to reflect cyan ceiling across >=20 pixels, got ${cyanHits}`);
   } finally {
     await session.close();
   }

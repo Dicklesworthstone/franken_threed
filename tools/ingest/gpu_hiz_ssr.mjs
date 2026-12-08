@@ -29,6 +29,7 @@ export function packSsrUniforms({
   stridePx = 2.0,
   frameIndex = 0,
   edgeFade = 0.12,
+  orthographic = false,
 } = {}) {
   const buf = new ArrayBuffer(SSR_UNIFORM_BYTES);
   const u32 = new Uint32Array(buf);
@@ -45,10 +46,10 @@ export function packSsrUniforms({
   f32[9] = maxRoughness;
   f32[10] = stridePx;
   f32[11] = edgeFade;
-  f32[12] = 0;
-  f32[13] = 0;
-  f32[14] = 0;
-  f32[15] = 0;
+  u32[12] = orthographic ? 1 : 0;
+  u32[13] = 0;
+  u32[14] = 0;
+  u32[15] = 0;
   return buf;
 }
 
@@ -77,10 +78,10 @@ struct SsrParams {
   max_roughness: f32,
   stride_px: f32,
   edge_fade: f32,
-  _pad0: f32,
-  _pad1: f32,
-  _pad2: f32,
-  _pad3: f32,
+  orthographic: u32,
+  _pad1: u32,
+  _pad2: u32,
+  _pad3: u32,
 }
 
 @group(0) @binding(0) var<uniform> params: SsrParams;
@@ -100,17 +101,19 @@ fn ign_noise(p: vec2<f32>, frame: u32) -> f32 {
 fn view_pos_from_uv_depth(uv: vec2<f32>, z_lin: f32) -> vec3<f32> {
   let ndc_x = uv.x * 2.0 - 1.0;
   let ndc_y = 1.0 - uv.y * 2.0;
+  let scale = select(z_lin, 1.0, params.orthographic != 0u);
   return vec3<f32>(
-    ndc_x * params.tan_half_fov_x * z_lin,
-    ndc_y * params.tan_half_fov_y * z_lin,
+    ndc_x * params.tan_half_fov_x * scale,
+    ndc_y * params.tan_half_fov_y * scale,
     -z_lin,
   );
 }
 
 fn project_view_to_uv_z(vp: vec3<f32>) -> vec3<f32> {
   let z_lin = max(-vp.z, 1e-4);
-  let ndc_x = vp.x / (z_lin * params.tan_half_fov_x);
-  let ndc_y = vp.y / (z_lin * params.tan_half_fov_y);
+  let scale = select(z_lin, 1.0, params.orthographic != 0u);
+  let ndc_x = vp.x / max(scale * params.tan_half_fov_x, 1e-5);
+  let ndc_y = vp.y / max(scale * params.tan_half_fov_y, 1e-5);
   let u = ndc_x * 0.5 + 0.5;
   let v = 0.5 - ndc_y * 0.5;
   return vec3<f32>(u, v, z_lin);
@@ -175,10 +178,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     return;
   }
 
+  let ortho = params.orthographic != 0u;
   let dim = vec2<f32>(f32(params.width), f32(params.height));
   let uv0 = (vec2<f32>(gid.xy) + vec2<f32>(0.5)) / dim;
   let pos_v = view_pos_from_uv_depth(uv0, z0);
-  let v_dir = normalize(-pos_v);
+  let v_dir = select(normalize(-pos_v), vec3<f32>(0.0, 0.0, 1.0), ortho);
   let n_v = normalize(nr.xyz);
 
   // Build tangent basis around view-space normal for VNDF microfacet sampling
@@ -235,7 +239,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (t > 1.0) { break; }
     let uv = mix(start_proj.xy, end_proj.xy, t);
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) { break; }
-    let ray_z = 1.0 / max(mix(start_inv_z, end_inv_z, t), 1e-6);
+    let ray_z = select(
+      1.0 / max(mix(start_inv_z, end_inv_z, t), 1e-6),
+      mix(start_proj.z, end_proj.z, t),
+      ortho,
+    );
 
     // Hi-Z coarse empty-space acceleration: if ray is strictly in front of 2x2 cell min depth, advance 2x
     let hiz_z = load_hiz_min(uv);
@@ -248,18 +256,26 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let scene_z = load_depth(uv);
     let diff = ray_z - scene_z;
     if (diff > 0.0 && diff < params.thickness && scene_z < params.far_plane * 0.999) {
-      // 4-step binary refinement between [prev_t, t] in perspective-exact (u, v, 1/z)
+      // 4-step binary refinement between [prev_t, t] (1/z for perspective, linear z for ortho)
       var lo = prev_t;
       var hi = t;
       for (var b: u32 = 0u; b < 4u; b = b + 1u) {
         let mid = 0.5 * (lo + hi);
         let muv = mix(start_proj.xy, end_proj.xy, mid);
-        let mz = 1.0 / max(mix(start_inv_z, end_inv_z, mid), 1e-6);
+        let mz = select(
+          1.0 / max(mix(start_inv_z, end_inv_z, mid), 1e-6),
+          mix(start_proj.z, end_proj.z, mid),
+          ortho,
+        );
         let sz = load_depth(muv);
         if (mz > sz) { hi = mid; } else { lo = mid; }
       }
       let fuv = mix(start_proj.xy, end_proj.xy, hi);
-      let fz = 1.0 / max(mix(start_inv_z, end_inv_z, hi), 1e-6);
+      let fz = select(
+        1.0 / max(mix(start_inv_z, end_inv_z, hi), 1e-6),
+        mix(start_proj.z, end_proj.z, hi),
+        ortho,
+      );
       let final_z = load_depth(fuv);
       let final_diff = fz - final_z;
       if (final_diff >= -0.02 && final_diff < params.thickness && final_z < params.far_plane * 0.999) {

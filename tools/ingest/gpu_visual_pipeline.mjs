@@ -55,7 +55,7 @@ import {
   packFroxelUniforms,
 } from './gpu_atmosphere_froxel.mjs';
 
-export const VISUAL_COMPOSITE_UNIFORM_BYTES = 64;
+export const VISUAL_COMPOSITE_UNIFORM_BYTES = 128;
 
 /**
  * GPUTexture -> Storage Buffer ingress compute shader.
@@ -231,28 +231,38 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 /**
  * Unified HDR visual-quality compositor blending denoised XeGTAO, screen-space
- * contact shadows, Hi-Z SSR reflections, and 3D froxel volumetric fog cleanly
- * prior to Compute TAA + RCAS sharpening.
+ * contact shadows, Hi-Z SSR reflections, 3D froxel volumetric fog, and optional
+ * physically-based Hillaire sky-view LUT backdrop prior to Compute TAA + RCAS.
  */
 export const VISUAL_QUALITY_COMPOSITE_WGSL = /* wgsl */ `
 struct VisualCompositeParams {
   width: u32,
   height: u32,
-  flags: u32,        // bit0=AO, bit1=contactShadow, bit2=SSR, bit3=froxelFog
+  flags: u32,        // bit0=AO, bit1=contactShadow, bit2=SSR, bit3=froxelFog, bit4=skyBackdrop
   froxel_x: u32,
   froxel_y: u32,
   froxel_z: u32,
+  sky_w: u32,
+  sky_h: u32,
   ao_strength: f32,
   contact_strength: f32,
   ssr_strength: f32,
   fog_strength: f32,
   fog_near: f32,
   fog_far: f32,
+  far_plane: f32,
+  sky_intensity: f32,
+  tan_half_fov_x: f32,
+  tan_half_fov_y: f32,
+  orthographic: u32,
   _pad0: u32,
-  _pad1: u32,
-  _pad2: u32,
-  _pad3: u32,
+  cam_right: vec4<f32>,
+  cam_up: vec4<f32>,
+  cam_fwd: vec4<f32>,
 }
+
+const COMP_PI: f32 = 3.141592653589793;
+const COMP_TWO_PI: f32 = 6.283185307179586;
 
 @group(0) @binding(0) var<uniform> cp: VisualCompositeParams;
 @group(0) @binding(1) var<storage, read> scene_color: array<vec4<f32>>;
@@ -262,6 +272,30 @@ struct VisualCompositeParams {
 @group(0) @binding(5) var<storage, read> ssr_buf: array<vec4<f32>>;
 @group(0) @binding(6) var<storage, read> froxel_vol: array<vec4<f32>>;
 @group(0) @binding(7) var<storage, read_write> composited_hdr: array<vec4<f32>>;
+@group(0) @binding(8) var<storage, read> sky_lut: array<vec4<f32>>;
+
+fn sample_sky_lut(rd: vec3<f32>) -> vec3<f32> {
+  let sw = cp.sky_w;
+  let sh = cp.sky_h;
+  if (sw == 0u || sh == 0u) { return vec3<f32>(0.0); }
+  let elevation = asin(clamp(rd.y, -1.0, 1.0));
+  let azimuth = atan2(rd.x, -rd.z);
+  let u = fract(azimuth / COMP_TWO_PI + 1.0);
+  let v = clamp(0.5 - elevation / COMP_PI, 0.0, 1.0);
+  let fx = u * f32(sw) - 0.5;
+  let fy = clamp(v * f32(sh) - 0.5, 0.0, max(f32(sh) - 1.0, 0.0));
+  let x0 = u32((i32(floor(fx)) % i32(sw) + i32(sw)) % i32(sw));
+  let x1 = (x0 + 1u) % sw;
+  let y0 = u32(floor(fy));
+  let y1 = min(y0 + 1u, sh - 1u);
+  let tx = fract(fx - floor(fx));
+  let ty = fract(fy);
+  let c00 = sky_lut[y0 * sw + x0].rgb;
+  let c10 = sky_lut[y0 * sw + x1].rgb;
+  let c01 = sky_lut[y1 * sw + x0].rgb;
+  let c11 = sky_lut[y1 * sw + x1].rgb;
+  return mix(mix(c00, c10, tx), mix(c01, c11, tx), ty);
+}
 
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -269,6 +303,28 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let idx = gid.y * cp.width + gid.x;
   let base = scene_color[idx];
   var rgb = max(base.rgb, vec3<f32>(0.0));
+  let z_lin = linear_depth[idx];
+  let is_far_sky = z_lin >= cp.far_plane * 0.995;
+  let sky_backdrop = (cp.flags & 16u) != 0u && is_far_sky && cp.sky_w > 0u && cp.sky_h > 0u;
+
+  if (sky_backdrop) {
+    let u = (f32(gid.x) + 0.5) / f32(cp.width);
+    let v = (f32(gid.y) + 0.5) / f32(cp.height);
+    let ndc_x = u * 2.0 - 1.0;
+    let ndc_y = 1.0 - v * 2.0;
+    let raw_rd = select(
+      cp.cam_right.xyz * (ndc_x * cp.tan_half_fov_x) +
+      cp.cam_up.xyz * (ndc_y * cp.tan_half_fov_y) +
+      cp.cam_fwd.xyz,
+      cp.cam_fwd.xyz,
+      cp.orthographic != 0u,
+    );
+    let rd_len = length(raw_rd);
+    let rd = select(vec3<f32>(0.0, 0.0, -1.0), raw_rd / rd_len, rd_len > 1e-5);
+    rgb = max(sample_sky_lut(rd), vec3<f32>(0.0)) * cp.sky_intensity;
+    composited_hdr[idx] = vec4<f32>(rgb, base.a);
+    return;
+  }
 
   if ((cp.flags & 1u) != 0u) {
     let vis = clamp(ao_denoised[idx].w, 0.0, 1.0);
@@ -286,7 +342,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   if ((cp.flags & 8u) != 0u && cp.froxel_x > 0u && cp.froxel_y > 0u && cp.froxel_z > 0u) {
     let u = (f32(gid.x) + 0.5) / f32(cp.width);
     let v = (f32(gid.y) + 0.5) / f32(cp.height);
-    let z = clamp(linear_depth[idx], cp.fog_near, cp.fog_far);
+    let z = clamp(z_lin, cp.fog_near, cp.fog_far);
     let ratio = max(cp.fog_far / max(cp.fog_near, 1e-4), 1.001);
     let z_norm = clamp(log(z / max(cp.fog_near, 1e-4)) / log(ratio), 0.0, 0.9999);
     let fx = min(u32(u * f32(cp.froxel_x)), cp.froxel_x - 1u);
@@ -309,15 +365,26 @@ export function packVisualCompositeUniforms({
   enableContactShadows = true,
   enableSsr = false,
   enableFroxelFog = false,
+  enableSkyBackdrop = false,
   froxelX = 16,
   froxelY = 9,
   froxelZ = 32,
+  skyWidth = 64,
+  skyHeight = 32,
   aoStrength = 0.65,
   contactStrength = 0.55,
   ssrStrength = 0.5,
   fogStrength = 0.75,
   fogNear = 0.5,
   fogFar = 120.0,
+  farPlane = 100.0,
+  skyIntensity = 1.0,
+  tanHalfFovX = 1.0,
+  tanHalfFovY = 1.0,
+  orthographic = false,
+  camRight = [1, 0, 0],
+  camUp = [0, 1, 0],
+  camFwd = [0, 0, -1],
 } = {}) {
   const buf = new ArrayBuffer(VISUAL_COMPOSITE_UNIFORM_BYTES);
   const u32 = new Uint32Array(buf);
@@ -326,19 +393,31 @@ export function packVisualCompositeUniforms({
     (enableAo ? 1 : 0) |
     (enableContactShadows ? 2 : 0) |
     (enableSsr ? 4 : 0) |
-    (enableFroxelFog ? 8 : 0);
+    (enableFroxelFog ? 8 : 0) |
+    (enableSkyBackdrop ? 16 : 0);
   u32[0] = width >>> 0;
   u32[1] = height >>> 0;
   u32[2] = flags >>> 0;
   u32[3] = froxelX >>> 0;
   u32[4] = froxelY >>> 0;
   u32[5] = froxelZ >>> 0;
-  f32[6] = aoStrength;
-  f32[7] = contactStrength;
-  f32[8] = ssrStrength;
-  f32[9] = fogStrength;
-  f32[10] = fogNear;
-  f32[11] = fogFar;
+  u32[6] = skyWidth >>> 0;
+  u32[7] = skyHeight >>> 0;
+  f32[8] = aoStrength;
+  f32[9] = contactStrength;
+  f32[10] = ssrStrength;
+  f32[11] = fogStrength;
+  f32[12] = fogNear;
+  f32[13] = fogFar;
+  f32[14] = farPlane;
+  f32[15] = skyIntensity;
+  f32[16] = tanHalfFovX;
+  f32[17] = tanHalfFovY;
+  u32[18] = orthographic ? 1 : 0;
+  u32[19] = 0;
+  f32[20] = camRight[0] ?? 1; f32[21] = camRight[1] ?? 0; f32[22] = camRight[2] ?? 0; f32[23] = 0;
+  f32[24] = camUp[0] ?? 0;    f32[25] = camUp[1] ?? 1;    f32[26] = camUp[2] ?? 0;    f32[27] = 0;
+  f32[28] = camFwd[0] ?? 0;   f32[29] = camFwd[1] ?? 0;   f32[30] = camFwd[2] ?? -1;  f32[31] = 0;
   return buf;
 }
 
@@ -458,10 +537,21 @@ export function extractVisualCameraAndLightParams(input, prevState = null) {
   const px = hasMw ? mw[12] : 0;
   const py = hasMw ? mw[13] : 0;
   const pz = hasMw ? mw[14] : 0;
-  const fwdLen = hasMw ? Math.hypot(mw[8], mw[9], mw[10]) || 1.0 : 1.0;
-  const fx = hasMw ? -mw[8] / fwdLen : 0;
-  const fy = hasMw ? -mw[9] / fwdLen : 0;
-  const fz = hasMw ? -mw[10] / fwdLen : -1;
+  const rawRightLen = hasMw ? Math.hypot(mw[0], mw[1], mw[2]) : 0;
+  const rawUpLen = hasMw ? Math.hypot(mw[4], mw[5], mw[6]) : 0;
+  const rawFwdLen = hasMw ? Math.hypot(mw[8], mw[9], mw[10]) : 0;
+  const validRight = Number.isFinite(rawRightLen) && rawRightLen > 1e-6;
+  const validUp = Number.isFinite(rawUpLen) && rawUpLen > 1e-6;
+  const validFwd = Number.isFinite(rawFwdLen) && rawFwdLen > 1e-6;
+  const rx = validRight ? mw[0] / rawRightLen : 1;
+  const ry = validRight ? mw[1] / rawRightLen : 0;
+  const rz = validRight ? mw[2] / rawRightLen : 0;
+  const ux = validUp ? mw[4] / rawUpLen : 0;
+  const uy = validUp ? mw[5] / rawUpLen : 1;
+  const uz = validUp ? mw[6] / rawUpLen : 0;
+  const fx = validFwd ? -mw[8] / rawFwdLen : 0;
+  const fy = validFwd ? -mw[9] / rawFwdLen : 0;
+  const fz = validFwd ? -mw[10] / rawFwdLen : -1;
 
   if (prevState && typeof prevState === 'object') {
     if (!prevState.initialized) {
@@ -507,6 +597,9 @@ export function extractVisualCameraAndLightParams(input, prevState = null) {
     orthoHalfHeight,
     sunDirection,
     lightViewDir,
+    camRight: [rx, ry, rz],
+    camUp: [ux, uy, uz],
+    camFwd: [fx, fy, fz],
     fogNear,
     fogFar,
     resetHistory,
@@ -886,6 +979,8 @@ export async function createGpuVisualQualityPipeline(
         rcasOut,
         zeroVelocity,
         defaultNormalRough,
+        transLutReady: false,
+        lastSkySunDir: null,
       };
     } catch (err) {
       // Atomic resize guarantee: destroy partial candidate buffers, leaving prior `res` intact!
@@ -980,6 +1075,11 @@ export async function createGpuVisualQualityPipeline(
       reversedZ = false,
       sunDirection = [0.0, 0.55, -0.835],
       lightViewDir = [0.4, 0.8, 0.45],
+      camRight = [1, 0, 0],
+      camUp = [0, 1, 0],
+      camFwd = [0, 0, -1],
+      enableSkyBackdrop = false,
+      skyIntensity = 1.0,
       aoStrength = 0.65,
       contactStrength = 0.55,
       ssrStrength = 0.55,
@@ -1130,6 +1230,7 @@ export async function createGpuVisualQualityPipeline(
           near,
           far,
           frameIndex,
+          orthographic,
           maxSteps: preset.ssr.maxSteps ?? 48,
           maxRoughness: preset.ssr.maxRoughness ?? 0.65,
         }),
@@ -1151,41 +1252,62 @@ export async function createGpuVisualQualityPipeline(
       passesThisFrame += 1;
     }
 
-    // 3. Cinematic Hillaire Sky Atmosphere LUTs + 3D Froxel Volumetric Fog
+    // 3. Cinematic Hillaire Sky Atmosphere LUTs (dirty-cached: Transmittance runs 1x, Sky-View only when sun moves) + 3D Froxel Fog
     if (pipelines.atmosphereTransmittance && pipelines.atmosphereSkyView) {
-      device.queue.writeBuffer(
-        r.uAtmo,
-        0,
-        packAtmosphereUniforms({
-          transWidth: r.transW,
-          transHeight: r.transH,
-          skyWidth: r.skyW,
-          skyHeight: r.skyH,
-          sunDirection,
-        }),
-      );
-      dispatchPass(
-        commandEncoder,
-        pipelines.atmosphereTransmittance,
-        [
-          {binding: 0, resource: {buffer: r.uAtmo}},
-          {binding: 1, resource: {buffer: r.transLut}},
-        ],
-        ceilDiv(r.transW, 8),
-        ceilDiv(r.transH, 8),
-      );
-      dispatchPass(
-        commandEncoder,
-        pipelines.atmosphereSkyView,
-        [
-          {binding: 0, resource: {buffer: r.uAtmo}},
-          {binding: 1, resource: {buffer: r.transLut}},
-          {binding: 2, resource: {buffer: r.skyLut}},
-        ],
-        ceilDiv(r.skyW, 8),
-        ceilDiv(r.skyH, 8),
-      );
-      passesThisFrame += 2;
+      const sLen = Math.hypot(sunDirection[0], sunDirection[1], sunDirection[2]) || 1.0;
+      const sx = sunDirection[0] / sLen;
+      const sy = sunDirection[1] / sLen;
+      const sz = sunDirection[2] / sLen;
+      const needTrans = !r.transLutReady;
+      const prevSun = r.lastSkySunDir;
+      const needSky =
+        needTrans ||
+        !prevSun ||
+        Math.abs(prevSun[0] - sx) > 1e-5 ||
+        Math.abs(prevSun[1] - sy) > 1e-5 ||
+        Math.abs(prevSun[2] - sz) > 1e-5;
+      if (needTrans || needSky) {
+        device.queue.writeBuffer(
+          r.uAtmo,
+          0,
+          packAtmosphereUniforms({
+            transWidth: r.transW,
+            transHeight: r.transH,
+            skyWidth: r.skyW,
+            skyHeight: r.skyH,
+            sunDirection: [sx, sy, sz],
+          }),
+        );
+      }
+      if (needTrans) {
+        dispatchPass(
+          commandEncoder,
+          pipelines.atmosphereTransmittance,
+          [
+            {binding: 0, resource: {buffer: r.uAtmo}},
+            {binding: 1, resource: {buffer: r.transLut}},
+          ],
+          ceilDiv(r.transW, 8),
+          ceilDiv(r.transH, 8),
+        );
+        r.transLutReady = true;
+        passesThisFrame += 1;
+      }
+      if (needSky) {
+        dispatchPass(
+          commandEncoder,
+          pipelines.atmosphereSkyView,
+          [
+            {binding: 0, resource: {buffer: r.uAtmo}},
+            {binding: 1, resource: {buffer: r.transLut}},
+            {binding: 2, resource: {buffer: r.skyLut}},
+          ],
+          ceilDiv(r.skyW, 8),
+          ceilDiv(r.skyH, 8),
+        );
+        r.lastSkySunDir = [sx, sy, sz];
+        passesThisFrame += 1;
+      }
     }
     if (hasDepth && pipelines.froxelFog) {
       device.queue.writeBuffer(
@@ -1198,7 +1320,8 @@ export async function createGpuVisualQualityPipeline(
           near: fogNear,
           far: fogFar,
           baseDensity: fogDensity,
-          sunDirection,
+          // FROXEL_SCATTER_MARCH_WGSL evaluates Henyey-Greenstein phase in view space
+          sunDirection: lightViewDir,
         }),
       );
       dispatchPass(
@@ -1215,6 +1338,8 @@ export async function createGpuVisualQualityPipeline(
     }
 
     // 4. Unified HDR Visual Composite
+    const compTanY = orthographic ? orthoHalfHeight : Math.tan(fovYRadians * 0.5);
+    const compTanX = orthographic ? orthoHalfWidth : compTanY * (width / height);
     device.queue.writeBuffer(
       r.uComposite,
       0,
@@ -1225,15 +1350,26 @@ export async function createGpuVisualQualityPipeline(
         enableContactShadows: hasDepth && Boolean(pipelines.contactShadows),
         enableSsr: hasDepth && Boolean(pipelines.hizSsr),
         enableFroxelFog: hasDepth && Boolean(pipelines.froxelFog),
+        enableSkyBackdrop: Boolean(enableSkyBackdrop) && hasDepth && Boolean(pipelines.atmosphereSkyView),
         froxelX: r.froxelX,
         froxelY: r.froxelY,
         froxelZ: r.froxelZ,
+        skyWidth: r.skyW,
+        skyHeight: r.skyH,
         aoStrength,
         contactStrength,
         ssrStrength,
         fogStrength,
         fogNear,
         fogFar,
+        farPlane: far,
+        skyIntensity,
+        tanHalfFovX: compTanX,
+        tanHalfFovY: compTanY,
+        orthographic,
+        camRight,
+        camUp,
+        camFwd,
       }),
     );
     dispatchPass(
@@ -1248,6 +1384,7 @@ export async function createGpuVisualQualityPipeline(
         {binding: 5, resource: {buffer: r.ssrOut}},
         {binding: 6, resource: {buffer: r.froxelVol}},
         {binding: 7, resource: {buffer: r.compositedHdr}},
+        {binding: 8, resource: {buffer: r.skyLut}},
       ],
       wgX,
       wgY,
