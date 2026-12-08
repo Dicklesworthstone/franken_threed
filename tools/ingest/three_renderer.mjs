@@ -763,6 +763,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
           ...(resolvedVisualPreset.isParity ? {} : {
             visualPreset: resolvedVisualPreset.name,
             ...(this._visualPipeline ? {visualPipeline: this._visualPipeline} : {}),
+            reversedDepthBuffer: this.reversedDepthBuffer === true,
             dither: resolvedVisualPreset.output.dither,
           }),
           sourceOutput: extended || outputProfile?.sourceOutput === true,

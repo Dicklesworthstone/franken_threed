@@ -104,8 +104,8 @@ struct DepthNormalParams {
   tan_half_fov_y: f32,
   default_roughness: f32,
   far_plane: f32,
-  _pad0: f32,
-  _pad1: f32,
+  orthographic: u32,
+  _pad1: u32,
 }
 
 @group(0) @binding(0) var<uniform> params: DepthNormalParams;
@@ -120,7 +120,8 @@ fn load_pos(ix: i32, iy: i32) -> vec3<f32> {
   let v = (f32(cy) + 0.5) / f32(params.height);
   let ndc_x = u * 2.0 - 1.0;
   let ndc_y = 1.0 - v * 2.0;
-  return vec3<f32>(ndc_x * params.tan_half_fov_x * z, ndc_y * params.tan_half_fov_y * z, -z);
+  let scale = select(z, 1.0, params.orthographic != 0u);
+  return vec3<f32>(ndc_x * params.tan_half_fov_x * scale, ndc_y * params.tan_half_fov_y * scale, -z);
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -339,6 +340,177 @@ export function packVisualCompositeUniforms({
   f32[10] = fogNear;
   f32[11] = fogFar;
   return buf;
+}
+
+/**
+ * Extracts physically accurate camera projection (`fovYRadians`, `near`, `far`,
+ * `orthographic`, `orthoHalfWidth`, `orthoHalfHeight`), primary directional-light
+ * directions (`sunDirection` world, `lightViewDir` view space), safe froxel fog
+ * range, and automatic TAA camera-cut `resetHistory` from a live Three.js
+ * `{ scene, camera }` render payload.
+ */
+export function extractVisualCameraAndLightParams(input, prevState = null) {
+  const camera = input && typeof input === 'object' ? (input.camera ?? null) : null;
+  const scene = input && typeof input === 'object' ? (input.scene ?? null) : null;
+
+  const pm = camera?.projectionMatrix?.elements;
+  const orthographic = Boolean(
+    camera?.isOrthographicCamera ||
+      (!camera?.isPerspectiveCamera && pm && pm.length >= 16 && pm[15] === 1 && pm[11] === 0),
+  );
+
+  const rawNear = Number(camera?.near);
+  const near = Number.isFinite(rawNear) && rawNear > 0 ? Math.max(rawNear, 1e-4) : 0.1;
+  const rawFar = Number(camera?.far);
+  const far = Number.isFinite(rawFar) && rawFar > near ? rawFar : Math.max(100.0, near + 1.0);
+
+  let fovYRadians = Math.PI / 3;
+  if (!orthographic && camera) {
+    if (typeof camera.getEffectiveFOV === 'function') {
+      const eff = Number(camera.getEffectiveFOV());
+      if (Number.isFinite(eff) && eff > 0 && eff < 180) {
+        fovYRadians = (eff * Math.PI) / 180;
+      }
+    } else if (Number.isFinite(Number(camera.fov)) && camera.fov > 0 && camera.fov < 180) {
+      const zoom = Number.isFinite(Number(camera.zoom)) && camera.zoom > 0 ? camera.zoom : 1.0;
+      fovYRadians = 2.0 * Math.atan(Math.tan((camera.fov * Math.PI) / 360) / zoom);
+    } else if (pm && pm.length >= 16 && Number.isFinite(pm[5]) && Math.abs(pm[5]) > 1e-5) {
+      fovYRadians = 2.0 * Math.atan(1.0 / Math.abs(pm[5]));
+    }
+  }
+  fovYRadians = Math.max(0.05, Math.min(Math.PI - 0.05, fovYRadians));
+
+  let orthoHalfWidth = 1.0;
+  let orthoHalfHeight = 1.0;
+  if (orthographic && camera) {
+    const zoom = Number.isFinite(Number(camera.zoom)) && camera.zoom > 0 ? camera.zoom : 1.0;
+    const wSpan = Number(camera.right) - Number(camera.left);
+    const hSpan = Number(camera.top) - Number(camera.bottom);
+    if (Number.isFinite(wSpan) && Math.abs(wSpan) > 1e-5) orthoHalfWidth = Math.abs(wSpan) / (2.0 * zoom);
+    if (Number.isFinite(hSpan) && Math.abs(hSpan) > 1e-5) orthoHalfHeight = Math.abs(hSpan) / (2.0 * zoom);
+  }
+
+  // Bounded iterative scan of scene for primary visible DirectionalLight
+  let sunDirection = [0.0, 0.55, -0.835];
+  let lightViewDir = [0.4, 0.8, 0.45];
+  if (scene && typeof scene === 'object') {
+    let bestLight = null;
+    let bestIntensity = -1;
+    const stack = [scene];
+    let visited = 0;
+    while (stack.length > 0 && visited < 256) {
+      const node = stack.pop();
+      visited += 1;
+      if (!node || typeof node !== 'object' || node.visible === false) continue;
+      if (node.isDirectionalLight) {
+        const inten = Number.isFinite(Number(node.intensity)) ? Number(node.intensity) : 1.0;
+        if (inten > bestIntensity) {
+          bestIntensity = inten;
+          bestLight = node;
+        }
+      }
+      const children = node.children;
+      if (Array.isArray(children)) {
+        for (let i = children.length - 1; i >= 0; i--) stack.push(children[i]);
+      }
+    }
+    if (bestLight) {
+      const finiteOr = (val, fallback) => {
+        const n = Number(val);
+        return Number.isFinite(n) ? n : fallback;
+      };
+      const lm = bestLight.matrixWorld?.elements;
+      const lx = lm && lm.length >= 16 && Number.isFinite(lm[12]) ? lm[12] : finiteOr(bestLight.position?.x, 0);
+      const ly = lm && lm.length >= 16 && Number.isFinite(lm[13]) ? lm[13] : finiteOr(bestLight.position?.y, 1);
+      const lz = lm && lm.length >= 16 && Number.isFinite(lm[14]) ? lm[14] : finiteOr(bestLight.position?.z, 0);
+      const tm = bestLight.target?.matrixWorld?.elements;
+      const tx = tm && tm.length >= 16 && Number.isFinite(tm[12]) ? tm[12] : finiteOr(bestLight.target?.position?.x, 0);
+      const ty = tm && tm.length >= 16 && Number.isFinite(tm[13]) ? tm[13] : finiteOr(bestLight.target?.position?.y, 0);
+      const tz = tm && tm.length >= 16 && Number.isFinite(tm[14]) ? tm[14] : finiteOr(bestLight.target?.position?.z, 0);
+      const wx = lx - tx;
+      const wy = ly - ty;
+      const wz = lz - tz;
+      const wLen = Math.hypot(wx, wy, wz);
+      if (wLen > 1e-5) {
+        const sx = wx / wLen;
+        const sy = wy / wLen;
+        const sz = wz / wLen;
+        sunDirection = [sx, sy, sz];
+        const mwi = camera?.matrixWorldInverse?.elements;
+        if (mwi && mwi.length >= 16) {
+          // Column-major upper-3x3 rotation into right-handed view space
+          const vx = mwi[0] * sx + mwi[4] * sy + mwi[8] * sz;
+          const vy = mwi[1] * sx + mwi[5] * sy + mwi[9] * sz;
+          const vz = mwi[2] * sx + mwi[6] * sy + mwi[10] * sz;
+          const vLen = Math.hypot(vx, vy, vz);
+          if (vLen > 1e-5) lightViewDir = [vx / vLen, vy / vLen, vz / vLen];
+        } else {
+          lightViewDir = sunDirection;
+        }
+      }
+    }
+  }
+
+  // Automatic TAA history reset on camera cut / teleport / projection change
+  let resetHistory = false;
+  const mw = camera?.matrixWorld?.elements;
+  const hasMw = Boolean(mw && mw.length >= 16 && Number.isFinite(mw[12]));
+  const px = hasMw ? mw[12] : 0;
+  const py = hasMw ? mw[13] : 0;
+  const pz = hasMw ? mw[14] : 0;
+  const fwdLen = hasMw ? Math.hypot(mw[8], mw[9], mw[10]) || 1.0 : 1.0;
+  const fx = hasMw ? -mw[8] / fwdLen : 0;
+  const fy = hasMw ? -mw[9] / fwdLen : 0;
+  const fz = hasMw ? -mw[10] / fwdLen : -1;
+
+  if (prevState && typeof prevState === 'object') {
+    if (!prevState.initialized) {
+      resetHistory = true;
+    } else if (
+      prevState.camera !== camera ||
+      prevState.orthographic !== orthographic ||
+      Math.abs(prevState.near - near) / Math.max(near, 1e-4) > 0.05 ||
+      Math.abs(prevState.far - far) / Math.max(far, 1e-4) > 0.05 ||
+      Math.abs(prevState.fovYRadians - fovYRadians) > 0.05
+    ) {
+      resetHistory = true;
+    } else if (hasMw && prevState.hasMw) {
+      const jumpSq = (px - prevState.px) ** 2 + (py - prevState.py) ** 2 + (pz - prevState.pz) ** 2;
+      const rotDot = fx * prevState.fx + fy * prevState.fy + fz * prevState.fz;
+      if (jumpSq > 25.0 || rotDot < 0.7) {
+        resetHistory = true;
+      }
+    }
+    prevState.initialized = true;
+    prevState.camera = camera;
+    prevState.orthographic = orthographic;
+    prevState.near = near;
+    prevState.far = far;
+    prevState.fovYRadians = fovYRadians;
+    prevState.hasMw = hasMw;
+    prevState.px = px;
+    prevState.py = py;
+    prevState.pz = pz;
+    prevState.fx = fx;
+    prevState.fy = fy;
+    prevState.fz = fz;
+  }
+
+  const fogNear = Math.max(near, Math.min(0.5, far * 0.25));
+  const fogFar = Math.max(fogNear * 1.1, Math.min(far, 120.0));
+  return {
+    fovYRadians,
+    near,
+    far,
+    orthographic,
+    orthoHalfWidth,
+    orthoHalfHeight,
+    sunDirection,
+    lightViewDir,
+    fogNear,
+    fogFar,
+    resetHistory,
+  };
 }
 
 const ceilDiv = (n, d) => Math.max(1, Math.ceil(n / d));
@@ -802,6 +974,9 @@ export async function createGpuVisualQualityPipeline(
       fovYRadians = Math.PI / 3,
       near = 0.1,
       far = 100.0,
+      orthographic = false,
+      orthoHalfWidth = 1.0,
+      orthoHalfHeight = 1.0,
       reversedZ = false,
       sunDirection = [0.0, 0.55, -0.835],
       lightViewDir = [0.4, 0.8, 0.45],
@@ -831,6 +1006,9 @@ export async function createGpuVisualQualityPipeline(
           near,
           far,
           reversedZ,
+          orthographic,
+          orthoHalfWidth,
+          orthoHalfHeight,
           frameIndex,
           lightViewDir,
         }),
@@ -891,8 +1069,8 @@ export async function createGpuVisualQualityPipeline(
 
     // 2. Studio / Cinematic Hi-Z SSR (with automatic depth-normal synthesis when no G-buffer supplied)
     if (hasDepth && pipelines.hizSsr) {
-      const tanHalfFovY = Math.tan(fovYRadians * 0.5);
-      const tanHalfFovX = tanHalfFovY * (width / height);
+      const tanHalfFovY = orthographic ? orthoHalfHeight : Math.tan(fovYRadians * 0.5);
+      const tanHalfFovX = orthographic ? orthoHalfWidth : tanHalfFovY * (width / height);
       let activeNormals = normalRoughnessBuffer ?? r.defaultNormalRough;
       if (!normalRoughnessBuffer && synthesizeDepthNormals && internalPipelines.depthNormals) {
         const dnBuf = new ArrayBuffer(32);
@@ -904,6 +1082,8 @@ export async function createGpuVisualQualityPipeline(
         f32[3] = tanHalfFovY;
         f32[4] = defaultRoughness;
         f32[5] = far;
+        u32[6] = orthographic ? 1 : 0;
+        u32[7] = 0;
         device.queue.writeBuffer(r.uDepthNormals, 0, dnBuf);
         dispatchPass(
           commandEncoder,

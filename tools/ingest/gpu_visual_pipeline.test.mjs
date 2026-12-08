@@ -5,7 +5,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import {buildApplication} from './build_application.mjs';
-import {createGpuVisualQualityPipeline} from './gpu_visual_pipeline.mjs';
+import {createGpuVisualQualityPipeline, extractVisualCameraAndLightParams} from './gpu_visual_pipeline.mjs';
 import {launchChromeWebGpuSession} from '../../tests/e2e/webgpu_renderer/chrome_gpu_verify.mjs';
 
 function serveDirCors(rootDir) {
@@ -669,10 +669,32 @@ test('createGpuHdrCanvasRenderer wires FULL live Cinematic visual pipeline + Dua
         const cinCanvas = await createGpuHdrCanvasRenderer(canvas, makeSceneFactory(device), {
           device,
           visualPreset: 'cinematic',
+          reversedDepthBuffer: false,
           renderTarget: { format: 'rgba16float', depthFormat: 'depth32float', sampleCount: 1 },
           target: { width: 32, height: 32 },
         });
-        cinCanvas.render(null);
+        const mockSceneInput = {
+          camera: {
+            isPerspectiveCamera: true,
+            fov: 45,
+            zoom: 1,
+            near: 0.5,
+            far: 500,
+            matrixWorld: { elements: [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,2,10,1] },
+            matrixWorldInverse: { elements: [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,-2,-10,1] },
+          },
+          scene: {
+            visible: true,
+            children: [{
+              visible: true,
+              isDirectionalLight: true,
+              intensity: 2.5,
+              position: { x: 6, y: 10, z: 4 },
+              target: { position: { x: 0, y: 0, z: 0 } },
+            }],
+          },
+        };
+        cinCanvas.render(mockSceneInput);
         await cinCanvas.whenIdle();
         const diag1 = cinCanvas.diagnostics.renderer;
 
@@ -681,9 +703,15 @@ test('createGpuHdrCanvasRenderer wires FULL live Cinematic visual pipeline + Dua
         await cinCanvas.prepare({ outputColorSpace: 'srgb', sourceOutput: false });
         const pipesAfterPrepare = renderPipeCalls;
 
-        // Resize to NPOT 33x33 and render again cleanly
+        // Resize to NPOT 33x33 with OrthographicCamera + render cleanly
         cinCanvas.resize(33, 33);
-        cinCanvas.render(null);
+        cinCanvas.render({
+          camera: {
+            isOrthographicCamera: true,
+            left: -5, right: 5, top: 5, bottom: -5, zoom: 1, near: 0.2, far: 80,
+          },
+          scene: mockSceneInput.scene,
+        });
         await cinCanvas.whenIdle();
         const diag2 = cinCanvas.diagnostics.renderer;
 
@@ -727,4 +755,55 @@ test('createGpuHdrCanvasRenderer wires FULL live Cinematic visual pipeline + Dua
     await session.close();
     await server.close();
   }
+});
+
+test('extractVisualCameraAndLightParams extracts exact Perspective/Ortho projection, view-space DirectionalLight, and TAA camera-cut resetHistory', () => {
+  const state = {initialized: false};
+  const camA = {
+    isPerspectiveCamera: true,
+    fov: 45,
+    zoom: 1,
+    near: 0.5,
+    far: 500,
+    // Camera rotated +90 deg around Y (looks down -X):
+    // col0=(0,0,-1), col1=(0,1,0), col2=(1,0,0), pos=(0,0,0)
+    // matrixWorldInverse = transpose of rotation: col0=(0,0,1), col1=(0,1,0), col2=(-1,0,0)
+    matrixWorld: {elements: [0, 0, -1, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1]},
+    matrixWorldInverse: {elements: [0, 0, 1, 0, 0, 1, 0, 0, -1, 0, 0, 0, 0, 0, 0, 1]},
+  };
+  const scene = {
+    visible: true,
+    children: [
+      {visible: false, isDirectionalLight: true, intensity: 99, position: {x: 0, y: -1, z: 0}},
+      {visible: true, isDirectionalLight: true, intensity: 3, position: {x: 1, y: 0, z: 0}, target: {position: {x: 0, y: 0, z: 0}}},
+    ],
+  };
+  const r0 = extractVisualCameraAndLightParams({camera: camA, scene}, state);
+  assert.equal(r0.orthographic, false);
+  assert.equal(r0.near, 0.5);
+  assert.equal(r0.far, 500);
+  assert.ok(Math.abs(r0.fovYRadians - Math.PI / 4) < 1e-6);
+  assert.equal(r0.resetHistory, true, 'first frame must reset TAA history');
+  assert.deepEqual(r0.sunDirection, [1, 0, 0]);
+  // World +X rotated by matrixWorldInverse -> view +Z (behind camera)
+  assert.ok(Math.abs(r0.lightViewDir[2] - 1) < 1e-6 && Math.abs(r0.lightViewDir[0]) < 1e-6);
+
+  // Small smooth motion -> NO TAA history reset
+  camA.matrixWorld.elements[12] = 0.2;
+  const r1 = extractVisualCameraAndLightParams({camera: camA, scene}, state);
+  assert.equal(r1.resetHistory, false, 'smooth camera motion must preserve TAA history');
+
+  // Camera teleport (> 5 units) -> MUST trigger TAA history reset
+  camA.matrixWorld.elements[12] = 25.0;
+  const r2 = extractVisualCameraAndLightParams({camera: camA, scene}, state);
+  assert.equal(r2.resetHistory, true, 'camera teleport must trigger TAA history reset');
+
+  // Switch to OrthographicCamera -> extracts orthoHalfWidth/Height and resets TAA history
+  const camOrtho = {isOrthographicCamera: true, left: -8, right: 8, top: 4, bottom: -4, zoom: 2, near: 0.25, far: 40};
+  const r3 = extractVisualCameraAndLightParams({camera: camOrtho, scene}, state);
+  assert.equal(r3.orthographic, true);
+  assert.equal(r3.orthoHalfWidth, 4);
+  assert.equal(r3.orthoHalfHeight, 2);
+  assert.equal(r3.resetHistory, true);
+  assert.ok(r3.fogFar <= 40 && r3.fogNear >= 0.25);
 });

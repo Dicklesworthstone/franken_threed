@@ -42,6 +42,8 @@ export function packXeGtaoUniforms({
   finalValuePower = 1.5,
   reversedZ = false,
   orthographic = false,
+  orthoHalfWidth = null,
+  orthoHalfHeight = null,
   frameIndex = 0,
   lightViewDir = [0.4, 0.8, 0.45],
   contactShadowLength = 0.35,
@@ -55,8 +57,12 @@ export function packXeGtaoUniforms({
   const u32 = new Uint32Array(buf);
 
   const aspect = width / height;
-  const tanHalfFovY = Math.tan(fovYRadians * 0.5);
-  const tanHalfFovX = tanHalfFovY * aspect;
+  const tanHalfFovY = orthographic && Number.isFinite(orthoHalfHeight) && orthoHalfHeight > 0
+    ? orthoHalfHeight
+    : Math.tan(fovYRadians * 0.5);
+  const tanHalfFovX = orthographic && Number.isFinite(orthoHalfWidth) && orthoHalfWidth > 0
+    ? orthoHalfWidth
+    : tanHalfFovY * aspect;
   const lx = lightViewDir[0] ?? 0.4;
   const ly = lightViewDir[1] ?? 0.8;
   const lz = lightViewDir[2] ?? 0.45;
@@ -220,8 +226,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     return;
   }
 
+  let ortho = (params.config.z & 2u) != 0u;
   let center_pos = f3d_view_pos_from_linear_z(vec2<f32>(coord), center_z, params);
-  let view_vec = normalize(-center_pos);
+  let view_vec = select(normalize(-center_pos), vec3<f32>(0.0, 0.0, 1.0), ortho);
   let normal = reconstruct_normal(coord, dims, center_pos);
 
   let slices = params.config.x;
@@ -230,9 +237,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let falloff_mul = -1.0 / max(world_radius * world_radius * params.tuning.y * params.tuning.y, 1e-5);
   let falloff_add = 1.0 / max(params.tuning.y * params.tuning.y, 1e-5);
 
-  // Project world radius to screen pixels.
+  // Project world radius to screen pixels (perspective divides by linear depth; ortho is depth-invariant).
   let proj_scale = 0.5 * params.viewport.y / max(params.proj.y, 1e-4);
-  let screen_radius = clamp((world_radius * proj_scale) / max(center_z, 1e-3), 2.0, 96.0);
+  let depth_div = select(max(center_z, 1e-3), 1.0, ortho);
+  let screen_radius = clamp((world_radius * proj_scale) / depth_div, 2.0, 96.0);
 
   let noise_slice = f3d_ign(vec2<f32>(coord), params.config.w);
   let noise_step = f3d_ign(vec2<f32>(coord) + vec2<f32>(17.0, 31.0), params.config.w);

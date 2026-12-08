@@ -8,7 +8,7 @@ import {createGpuCanvasRenderer} from './gpu_canvas_renderer.mjs';
 import {createGpuRenderTarget} from './gpu_render_target.mjs';
 import {createGpuAnimationBloom} from './animation_bloom.mjs';
 import {ANIMATION_DITHER_MODES, animationOutputSettings, animationOutputColorMatrix, createGpuAnimationOutput} from './animation_output.mjs';
-import {createGpuVisualQualityPipeline} from './gpu_visual_pipeline.mjs';
+import {createGpuVisualQualityPipeline, extractVisualCameraAndLightParams} from './gpu_visual_pipeline.mjs';
 import {resolveVisualPreset} from './visual_preset.mjs';
 
 export class GpuHdrCanvasError extends Error {
@@ -30,10 +30,13 @@ const DEFAULTS = Object.freeze({toneMapping: 'aces-filmic', exposure: 1, inputAl
 export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options = {}) {
   const all = capture(options, ['device', 'gpu', 'powerPreference', 'requiredFeatures', 'requiredLimits',
     'target', 'signal', 'renderTarget', 'output', 'outputColorSpace', 'outputColorMatrix', 'sourceOutput',
-    'dither', 'visualPreset', 'visualPipeline'], 'HDR canvas');
+    'dither', 'visualPreset', 'visualPipeline', 'reversedDepthBuffer'], 'HDR canvas');
   if (typeof createRenderer !== 'function') fail('FACTORY', 'Expected a linear-scene renderer factory');
   const {renderTarget = {}, output = {}, outputColorSpace, outputColorMatrix: selectedMatrix,
-    sourceOutput = false, visualPreset, visualPipeline: borrowedVisualPipeline = null, ...rest} = all;
+    sourceOutput = false, visualPreset, visualPipeline: borrowedVisualPipeline = null,
+    reversedDepthBuffer = false, ...rest} = all;
+  if (typeof reversedDepthBuffer !== 'boolean')
+    fail('OPTIONS', 'Expected boolean reversedDepthBuffer');
   const resolvedPreset = visualPreset !== undefined
     ? resolveVisualPreset(visualPreset)
     : borrowedVisualPipeline && !borrowedVisualPipeline.isParity
@@ -80,6 +83,7 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
     let activeVisualPipeline = null, ownsVisualPipeline = false, visualBloom = null;
     let visualOut = null, bloomOut = null, visualTargetW = 0, visualTargetH = 0;
     let visualFrameIndex = 0, lastVisualResult = null;
+    const visualCameraState = {initialized: false};
     const retiredVisualTextures = new Set();
     let outputProfile = {outputColorSpace: outputColorSpace ?? (target.srgbView === false ? 'linear' : 'srgb'),
       outputColorMatrix, sourceOutput, dither};
@@ -246,7 +250,10 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
                       ? handles.depth
                       : null;
                   const enc = device.createCommandEncoder({label: 'F3D HDR visual quality'});
+                  const camLight = extractVisualCameraAndLightParams(input, visualCameraState);
                   lastVisualResult = activeVisualPipeline.executeTextureFrame(enc, {
+                    ...camLight,
+                    reversedZ: reversedDepthBuffer,
                     colorTexture: presentSource,
                     depthTexture: depthTex,
                     targetTexture: visualOut,
