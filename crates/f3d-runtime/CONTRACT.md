@@ -48,3 +48,18 @@ refresh the previously recorded browser results; those require new browser runs.
 No acceleration, rendering, complete compatibility, or passed browser run is
 claimed by the presence of this code. Browser results require an actual Wasm
 build and execution in a named installed browser.
+
+## Region granularity and priority policy (Plan §11.3, Bead `58j.5`)
+
+`regions` defines the admitted coarse async lifecycle hierarchy: `SessionRegion`,
+`SceneRegion`, `AssetPrepRegion`, `ShaderPrepRegion`, and `WorkerJobRegion`.
+Never allocate one async task per object, triangle, uniform, or draw: per-frame
+numerical and render submission work runs synchronously in batched host-turn
+callbacks outside task machinery (Plan §4.9). Child regions cannot outlive their
+parent session or scene generation and publish only through generation-checked
+`PublicationToken`s. `PriorityPolicy` (`UiCancel > SceneCritical > BackgroundAsset`)
+enforces measured host-turn bounds (`max_pump_ms_per_turn = 4.0ms`,
+`max_consecutive_background_chunks = 4`, `max_cancel_latency_ms = 8.0ms`,
+`max_high_priority_before_bg_slot = 6`) as an engineering policy (not a claim of
+hard real-time browser scheduling guarantees), verified against starvation under
+repeated cancellation load in unit tests and `tests/e2e/foundation/starvation.mjs`.

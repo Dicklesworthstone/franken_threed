@@ -14,10 +14,18 @@ pub mod gpu_host;
 pub mod hierarchy;
 pub mod mesh;
 pub mod publication;
+pub mod regions;
 pub mod scene_bridge;
 pub mod simd_compose;
 pub mod skeleton;
 
+pub use regions::{
+    AssetPrepRegion, BoundedTurnScheduler, PolicyViolation, PriorityLevel, PriorityPolicy,
+    PublicationToken, RegionError, RegionKind, SceneRegion, SessionRegion, ShaderPrepRegion,
+    StarvationProbeSummary, TurnMetric, WorkChunk, WorkerJobRegion, run_starvation_stress,
+};
+#[cfg(all(feature = "browser", target_arch = "wasm32"))]
+pub use regions::f3d_run_region_starvation_probe;
 pub use scene_bridge::SceneCoreBridge;
 #[cfg(all(feature = "browser", target_arch = "wasm32"))]
 pub use scene_bridge::WasmSceneCoreBridge;
