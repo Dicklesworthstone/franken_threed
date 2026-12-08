@@ -16,6 +16,7 @@ export const TAA_VISUAL_PRESET_POLICY = Object.freeze({
 
 export const TAA_UNIFORM_BYTES = 32;
 export const RCAS_UNIFORM_BYTES = 16;
+export const CAMERA_VELOCITY_UNIFORM_BYTES = 96;
 
 /** Radical inverse in arbitrary prime base (2 or 3 for Halton subpixel jitter). */
 export function halton(index, base) {
@@ -43,13 +44,114 @@ export function haltonJitterPx(frameIndex, cycle = 16) {
 /**
  * Applies subpixel jitter `(jitterPxX, jitterPxY)` to a column-major 4x4
  * projection matrix without mutating the source array.
+ * Handles both Perspective (`out[8]`, `out[9]`) and Orthographic (`out[12]`, `out[13]`).
  */
 export function applyProjectionJitter(projMatrix16, jitterPxX, jitterPxY, width, height) {
   const out = new Float32Array(projMatrix16);
-  out[8] += (2.0 * jitterPxX) / Math.max(width, 1);
-  out[9] += (2.0 * jitterPxY) / Math.max(height, 1);
+  const dx = (2.0 * jitterPxX) / Math.max(width, 1);
+  const dy = (2.0 * jitterPxY) / Math.max(height, 1);
+  const isOrtho = Math.abs(out[11]) < 1e-6 && Math.abs(out[15] - 1.0) < 1e-4;
+  if (isOrtho) {
+    out[12] += dx;
+    out[13] += dy;
+  } else {
+    out[8] += dx;
+    out[9] += dy;
+  }
   return out;
 }
+
+export function packCameraVelocityUniforms({
+  width = 1,
+  height = 1,
+  tanHalfFovX = 1.0,
+  tanHalfFovY = 1.0,
+  farPlane = 100.0,
+  orthographic = false,
+  prevClipFromCurView,
+} = {}) {
+  const buf = new ArrayBuffer(CAMERA_VELOCITY_UNIFORM_BYTES);
+  const f32 = new Float32Array(buf);
+  const u32 = new Uint32Array(buf);
+  if (prevClipFromCurView && prevClipFromCurView.length >= 16) {
+    for (let i = 0; i < 16; i++) f32[i] = prevClipFromCurView[i];
+  } else {
+    f32[0] = 1; f32[5] = 1; f32[10] = 1; f32[15] = 1;
+  }
+  u32[16] = width >>> 0;
+  u32[17] = height >>> 0;
+  u32[18] = orthographic ? 1 : 0;
+  u32[19] = 0;
+  f32[20] = tanHalfFovX;
+  f32[21] = tanHalfFovY;
+  f32[22] = farPlane;
+  f32[23] = 0;
+  return buf;
+}
+
+/**
+ * Exact per-pixel camera-motion velocity pass (`velocity_uv = cur_uv - prev_uv`)
+ * reconstructed from linearized view-space depth and `prevViewProj * curMatrixWorld`.
+ * Handles Perspective, Orthographic, and infinite-distance sky rotation cleanly.
+ */
+export const CAMERA_VELOCITY_WGSL = /* wgsl */ `
+struct CameraVelocityParams {
+  prev_clip_from_cur_view: mat4x4<f32>,
+  width: u32,
+  height: u32,
+  orthographic: u32,
+  _pad0: u32,
+  tan_half_fov_x: f32,
+  tan_half_fov_y: f32,
+  far_plane: f32,
+  _pad1: f32,
+}
+
+@group(0) @binding(0) var<uniform> vp: CameraVelocityParams;
+@group(0) @binding(1) var<storage, read> linear_depth: array<f32>;
+@group(0) @binding(2) var<storage, read_write> velocity_uv: array<vec2<f32>>;
+
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  if (gid.x >= vp.width || gid.y >= vp.height) { return; }
+  let idx = gid.y * vp.width + gid.x;
+  let u = (f32(gid.x) + 0.5) / f32(vp.width);
+  let v = (f32(gid.y) + 0.5) / f32(vp.height);
+  let ndc_x = u * 2.0 - 1.0;
+  let ndc_y = 1.0 - v * 2.0;
+  let z_lin = linear_depth[idx];
+  let ortho = vp.orthographic != 0u;
+  let is_far = z_lin >= vp.far_plane * 0.995;
+
+  var prev_clip: vec4<f32>;
+  if (is_far) {
+    if (ortho) {
+      velocity_uv[idx] = vec2<f32>(0.0);
+      return;
+    }
+    // Infinite-distance sky reprojection: direction vector (w=0) applies pure rotation only.
+    let dir_v = vec4<f32>(ndc_x * vp.tan_half_fov_x, ndc_y * vp.tan_half_fov_y, -1.0, 0.0);
+    prev_clip = vp.prev_clip_from_cur_view * dir_v;
+  } else {
+    let scale = select(z_lin, 1.0, ortho);
+    let pos_v = vec4<f32>(
+      ndc_x * vp.tan_half_fov_x * scale,
+      ndc_y * vp.tan_half_fov_y * scale,
+      -z_lin,
+      1.0,
+    );
+    prev_clip = vp.prev_clip_from_cur_view * pos_v;
+  }
+
+  if (prev_clip.w <= 1e-5) {
+    velocity_uv[idx] = vec2<f32>(0.0);
+    return;
+  }
+  let prev_ndc = prev_clip.xy / prev_clip.w;
+  let prev_uv = vec2<f32>(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5);
+  velocity_uv[idx] = vec2<f32>(u, v) - prev_uv;
+}
+`;
 
 export function packTaaUniforms({
   width = 1,
@@ -115,14 +217,18 @@ fn clamp_coord(p: vec2<i32>) -> vec2<u32> {
   );
 }
 
+fn sanitize_hdr(rgb: vec3<f32>) -> vec3<f32> {
+  return clamp(rgb, vec3<f32>(0.0), vec3<f32>(65504.0));
+}
+
 fn load_curr(p: vec2<i32>) -> vec3<f32> {
   let c = clamp_coord(p);
-  return max(current_hdr[c.y * params.width + c.x].rgb, vec3<f32>(0.0));
+  return sanitize_hdr(current_hdr[c.y * params.width + c.x].rgb);
 }
 
 fn load_hist(p: vec2<i32>) -> vec3<f32> {
   let c = clamp_coord(p);
-  return max(history_hdr[c.y * params.width + c.x].rgb, vec3<f32>(0.0));
+  return sanitize_hdr(history_hdr[c.y * params.width + c.x].rgb);
 }
 
 fn sample_hist_bilinear(uv: vec2<f32>) -> vec3<f32> {
@@ -199,7 +305,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let idx = gid.y * params.width + gid.x;
   let ip = vec2<i32>(i32(gid.x), i32(gid.y));
   let curr_raw = current_hdr[idx];
-  let curr_rgb = max(curr_raw.rgb, vec3<f32>(0.0));
+  let curr_rgb = sanitize_hdr(curr_raw.rgb);
 
   if (params.reset_history != 0u || params.frame_index == 0u) {
     resolved_hdr[idx] = vec4<f32>(curr_rgb, curr_raw.a);
