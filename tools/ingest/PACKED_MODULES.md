@@ -28,6 +28,41 @@ may emit additional chunks; ordinary synchronous builds keep their existing
 bundling behavior. `bundler_async.test.mjs` exercises emitted files and packed
 module maps with the original source and output directories made unavailable.
 
+## Rust uniform allocation in routed applications
+
+Supply a `wasm-bindgen --target web` package built from `f3d-runtime` to enable
+Rust-owned program uniform page allocation in an admitted renderer route:
+
+```sh
+node tools/ingest/cli.mjs app/index.html --build-app dist \
+  --route-webgpu-renderer --specialize-rust-core --rust-wasm-pkg out/browser-probe \
+  --pack-html standalone.html
+```
+
+The package must contain `f3d_runtime.js`, `f3d_runtime_bg.wasm`, and the
+`WasmUniformPageAllocator` export. The generated application imports and
+initializes this module on its first native `renderer.init()`; subsequent
+routed renderers share that initialization promise. Importing Three.js,
+constructing a `WebGPURenderer`, CPU-only code, and exact-backend constructions
+do not initialize Wasm. The WebGL-surface adapter uses the asynchronous startup
+it already begins during construction. An incompatible package rejects the
+asynchronous initialization.
+
+The ordinary build includes the module and its binary as relocatable assets.
+Standalone packing embeds this lazy dependency and its Wasm bytes along with the
+rest of the closed application graph. No source package directory is needed at
+runtime. The build report distinguishes `runtimeIntegrated: true` from merely
+copying an optional package (`implementationOwner: "packaged-wasm-not-executed"`).
+Its `singleWasmInstance` assertion is scoped to the generated routed renderers.
+GPU buffers, uniform bytes, command preparation and queue submission retain
+their existing JavaScript owners; this option does not establish renderer-wide
+Rust ownership or a measured speedup.
+
+The JavaScript API accepts the same options as `specializeRustCore: true` and
+`rustWasmPkgDir`. Set `requireRustWasm: true` to reject a missing package while
+building; otherwise the report records `wasmBundled: false` and the existing
+JavaScript allocator remains active.
+
 ## Live Inspector extensions
 
 The r186 Inspector lets an application change an extension's URL at runtime.

@@ -1528,6 +1528,21 @@ export async function buildApplication(entryPath, outDir, options = {}) {
     const graph = await getModuleGraph();
     enabledLibraryKernels = inferReachableLibraryKernels(graph, resolvedEntryAbs, moduleSources, documentRoot);
   }
+  let rustWasmPackage = null;
+  if (options.specializeRustCore) {
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+    const pkgDir = path.resolve(options.rustWasmPkgDir ?? path.join(repoRoot, "out", "browser-probe"));
+    const jsPath = path.join(pkgDir, "f3d_runtime.js"), binaryPath = path.join(pkgDir, "f3d_runtime_bg.wasm");
+    if (fs.existsSync(jsPath) && fs.existsSync(binaryPath)) {
+      rustWasmPackage = {moduleUrl: pathToFileURL(jsPath).href,
+        js: fs.readFileSync(jsPath), binary: fs.readFileSync(binaryPath)};
+    } else if (options.requireRustWasm) {
+      throw new Error(
+        `RUST_CORE_WASM_MISSING: --specialize-rust-core requires built f3d_runtime.js and f3d_runtime_bg.wasm in ${pkgDir}`,
+      );
+    }
+  }
+  const integrateRustCore = Boolean(rendererRoute?.routed && rustWasmPackage);
   const resolvedPreset = resolveVisualPreset(options.visualPreset ?? "parity");
   const bundleResult = await bundleWithRollup(resolvedEntryAbs, {
     target,
@@ -1547,6 +1562,7 @@ export async function buildApplication(entryPath, outDir, options = {}) {
     ...(rendererRoute?.routed ? { rendererRoute: { targets: rendererRoute.targets, exactSites: rendererRoute.exactSites,
       postprocessingTransforms: rendererRoute.postprocessingTransforms,
       gpuComputationTransforms: rendererRoute.gpuComputationTransforms,
+      ...(integrateRustCore ? {rustCoreModuleUrl: rustWasmPackage.moduleUrl} : {}),
       visualPreset: resolvedPreset.name } } : {}),
   });
   if (rendererRoute?.routed && bundleResult.routedRendererModules.length === 0) {
@@ -1635,35 +1651,25 @@ export async function buildApplication(entryPath, outDir, options = {}) {
     const bridgeCode = fs.readFileSync(bridgeSrcPath, "utf8");
     targetFiles.set("f3d_rust_core_bridge.mjs", bridgeCode);
 
-    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
-    const pkgDir = path.resolve(options.rustWasmPkgDir ?? path.join(repoRoot, "out", "browser-probe"));
-    const wasmJsPath = path.join(pkgDir, "f3d_runtime.js");
-    const wasmBinPath = path.join(pkgDir, "f3d_runtime_bg.wasm");
-    const hasWasmPkg = fs.existsSync(wasmJsPath) && fs.existsSync(wasmBinPath);
-    if (!hasWasmPkg && options.requireRustWasm) {
-      throw new Error(
-        `RUST_CORE_WASM_MISSING: --specialize-rust-core requires built f3d_runtime.js and f3d_runtime_bg.wasm in ${pkgDir}`,
-      );
-    }
-    let wasmBytes = 0;
-    if (hasWasmPkg) {
-      const jsBuf = fs.readFileSync(wasmJsPath);
-      const binBuf = fs.readFileSync(wasmBinPath);
-      wasmBytes = binBuf.byteLength;
-      targetFiles.set("f3d_wasm/f3d_runtime.js", jsBuf);
-      targetFiles.set("f3d_wasm/f3d_runtime_bg.wasm", binBuf);
+    if (rustWasmPackage) {
+      targetFiles.set("f3d_wasm/f3d_runtime.js", rustWasmPackage.js);
+      targetFiles.set("f3d_wasm/f3d_runtime_bg.wasm", rustWasmPackage.binary);
     }
     rustCoreReport = {
       enabled: true,
-      wasmBundled: hasWasmPkg,
-      singleWasmInstance: true,
-      implementationOwner: hasWasmPkg ? "rust-wasm-f3d-runtime" : "host-bridge-awaiting-wasm",
+      wasmBundled: Boolean(rustWasmPackage),
+      runtimeIntegrated: integrateRustCore,
+      initialization: integrateRustCore ? "renderer-init" : "not-injected",
+      singleWasmInstance: integrateRustCore,
+      ...(integrateRustCore ? {instanceScope: "routed-renderers", component: "program-uniform-allocation"} : {}),
+      implementationOwner: integrateRustCore ? "rust-wasm-program-uniform-allocation"
+        : rustWasmPackage ? "packaged-wasm-not-executed" : "host-bridge-awaiting-wasm",
       bridgeEntry: "f3d_rust_core_bridge.mjs",
-      ...(hasWasmPkg
+      ...(rustWasmPackage
         ? {
             wasmEntry: "f3d_wasm/f3d_runtime.js",
             wasmBinary: "f3d_wasm/f3d_runtime_bg.wasm",
-            wasmBytes,
+            wasmBytes: rustWasmPackage.binary.byteLength,
           }
         : {}),
     };

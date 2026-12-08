@@ -536,7 +536,7 @@ export function f3dRollupPlugin(options = {}) {
       // to rewrite; skipping redundant Acorn AST reparsing avoids multi-second
       // overhead on every routed application build.
       if (
-        (id.startsWith(INGEST_RUNTIME_PREFIX) || id.startsWith(COMPAT_RUNTIME_PREFIX)) &&
+        (id === RUST_CORE_LOADER_ID || id.startsWith(INGEST_RUNTIME_PREFIX) || id.startsWith(COMPAT_RUNTIME_PREFIX)) &&
         !inlineModules.has(id) &&
         !options.entryUrls?.has(id) &&
         !id.includes(".test.") &&
@@ -863,6 +863,7 @@ export function f3dRollupPlugin(options = {}) {
  * }>}
  */
 const ROUTED_RENDERER_PREFIX = "\0f3d-renderer-route:";
+const RUST_CORE_LOADER_ID = "\0f3d-rust-core-loader";
 const THREE_RENDERER_URL = new URL("./three_renderer.mjs", import.meta.url).href;
 const RENDERER_FACTORIES = {
   WebGPURenderer: "createWebGPURendererClass",
@@ -883,7 +884,7 @@ const RENDERER_FACTORIES = {
  * @param {{ targets: Array<{ url: string, exportName: 'WebGPURenderer' | 'WebGLRenderer' }> }} options
  * @returns {import('rollup').Plugin}
  */
-export function rendererRoutePlugin({ targets, exactSites = [], postprocessingTransforms = [], gpuComputationTransforms = [], visualPreset = "parity" }) {
+export function rendererRoutePlugin({ targets, exactSites = [], postprocessingTransforms = [], gpuComputationTransforms = [], visualPreset = "parity", rustCoreModuleUrl = null }) {
   const byUrl = new Map(targets.map((t) => [t.url, t.exportName]));
   if (byUrl.size === 0) throw new Error("rendererRoutePlugin requires target modules");
   for (const name of byUrl.values())
@@ -934,6 +935,7 @@ export function rendererRoutePlugin({ targets, exactSites = [], postprocessingTr
       return {code, map: null};
     },
     async resolveId(source, importer, resolveOptions) {
+      if (rustCoreModuleUrl && source === RUST_CORE_LOADER_ID) return source;
       if (source.startsWith(ROUTED_RENDERER_PREFIX)) return source;
       // Resolve facade imports from the backing module's URL. Passing the
       // virtual ID to the ingestion resolver turns its NUL prefix into an
@@ -944,21 +946,41 @@ export function rendererRoutePlugin({ targets, exactSites = [], postprocessingTr
           ...resolveOptions, skipSelf: true,
         });
       }
+      if (importer === RUST_CORE_LOADER_ID) {
+        return this.resolve(source, rustCoreModuleUrl, { ...resolveOptions, skipSelf: true });
+      }
       const resolved = await this.resolve(source, importer, { ...resolveOptions, skipSelf: true });
       if (!resolved || resolved.external || !byUrl.has(resolved.id)) return null;
       routed.add(resolved.id);
       return ROUTED_RENDERER_PREFIX + resolved.id;
     },
     load(id) {
+      if (rustCoreModuleUrl && id === RUST_CORE_LOADER_ID) {
+        // One lazy edge and one initialization promise serve every routed
+        // renderer in this graph. Constructor/import evaluation stays sync;
+        // renderer.init() owns both initialization and ABI failures.
+        return `let pending;
+export function loadRustCore() {
+  return pending ??= import(${JSON.stringify(rustCoreModuleUrl)}).then(async module => {
+    if (typeof module.default !== 'function' || typeof module.WasmUniformPageAllocator !== 'function')
+      throw new Error('RUST_CORE_ABI: expected wasm-bindgen initializer and WasmUniformPageAllocator');
+    await module.default();
+    return module;
+  });
+}
+`;
+      }
       if (!id.startsWith(ROUTED_RENDERER_PREFIX)) return null;
       const url = id.slice(ROUTED_RENDERER_PREFIX.length);
       const upstream = JSON.stringify(url), name = byUrl.get(url), factory = RENDERER_FACTORIES[name];
       const presetArg = visualPreset && visualPreset !== "parity" ? `, visualPreset: ${JSON.stringify(visualPreset)}` : "";
+      const rustArg = rustCoreModuleUrl ? ", loadRustCore: F3D_LOAD_RUST_CORE" : "";
       return (
         `export * from ${upstream};\n` +
         `import * as F3D_THREE from ${upstream};\n` +
         `import { ${factory}, createPMREMGeneratorClass } from ${JSON.stringify(THREE_RENDERER_URL)};\n` +
-        `export const ${name} = ${factory}(F3D_THREE, { exactBackend: F3D_THREE.${name}${presetArg} });\n` +
+        (rustCoreModuleUrl ? `import { loadRustCore as F3D_LOAD_RUST_CORE } from ${JSON.stringify(RUST_CORE_LOADER_ID)};\n` : "") +
+        `export const ${name} = ${factory}(F3D_THREE, { exactBackend: F3D_THREE.${name}${presetArg}${rustArg} });\n` +
         // PMREM needs renderer internals; new-backend renderers get the
         // environment-capture substitute, any other renderer the upstream class.
         `export const PMREMGenerator = createPMREMGeneratorClass(F3D_THREE, { exactBackend: F3D_THREE.PMREMGenerator });\n`

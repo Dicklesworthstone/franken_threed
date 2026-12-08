@@ -4,13 +4,49 @@
 r186 `WebGPURenderer` public surface that ordinary applications use, executing
 admitted frames through the source scene bridge (`three_scene.mjs`) on an owned
 canvas. Route: **general-webgpu** — new WebGPU execution with retained JavaScript
-command preparation. Not a Rust/Wasm specialization and not an acceleration claim.
+command preparation. The default route retains JavaScript allocation; the optional
+Rust uniform planner below owns one specific component. Neither route implies a
+measured acceleration result.
 
 ## Building an application onto it
 
 ```sh
 node tools/ingest/cli.mjs path/to/index.html --build-app out --route-webgpu-renderer
 ```
+
+### Executing Rust uniform allocation
+
+Add `--specialize-rust-core --require-rust-wasm --rust-wasm-pkg path/to/pkg` to
+include a built `f3d_runtime.js` / `f3d_runtime_bg.wasm` package. Routed renderers
+share one lazy module initializer. Their existing initialization boundary awaits
+it and validates the allocator ABI before publishing the renderer. CPU-only and
+source-selected applications do not initialize the package. The build also keeps
+the lazy Wasm asset reachable after relocation and standalone HTML packing.
+
+Direct factory users may provide `loadRustCore: async () => initializedModule`.
+The initialized module must export `WasmUniformPageAllocator`; the application
+owns sharing that module across its renderer factories. Each renderer owns and
+disposes its separate page planners. Rust chooses aligned slices for ESSL and
+native-node program uniforms, including shadow, VSM blur and transmission
+programs. GPU page identity, bind groups, byte snapshots, uploads and queue order
+retain their existing owners. Uniform pages are reused without waiting for GPU
+completion or rotating their identities.
+
+`renderer.info.f3d.rustCore` reports initialization, the
+`program-uniform-allocation` component, live allocators and actual allocation
+calls. The build report distinguishes an integrated allocator from a package that
+is only copied. This does not move the whole renderer or its scene preparation
+into Rust, and does not establish browser pixel parity or speedup.
+
+The generated-binding execution check is:
+
+```sh
+F3D_TEST_RUNTIME_PACKAGE=path/to/pkg node --test --test-concurrency=1 tools/ingest/three_renderer_rust_uniforms.test.mjs
+```
+
+It runs real Wasm through the renderer's program owners with a recording GPU;
+omitting the environment variable uses a host ABI fixture. See
+`PACKED_MODULES.md` for the emitted-application and standalone tests.
 
 The build decides the route from the whole module graph with the existing route
 decider. It substitutes when at least one `WebGPURenderer` construction site routes

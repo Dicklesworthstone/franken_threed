@@ -70,8 +70,9 @@ test('LIVE compiled f3d_runtime_bg.wasm executes f3d-scene + f3d-gpu 3-frame sta
   });
   assert.equal(built.rustCore.enabled, true);
   assert.equal(built.rustCore.wasmBundled, true);
-  assert.equal(built.rustCore.singleWasmInstance, true);
-  assert.equal(built.rustCore.implementationOwner, 'rust-wasm-f3d-runtime');
+  assert.equal(built.rustCore.runtimeIntegrated, false);
+  assert.equal(built.rustCore.singleWasmInstance, false);
+  assert.equal(built.rustCore.implementationOwner, 'packaged-wasm-not-executed');
   assert.ok(built.rustCore.wasmBytes > 10_000, `expected real compiled wasm binary, got ${built.rustCore.wasmBytes} bytes`);
 
   const pkgServer = await serveDirectoryWithCors(outDir);
