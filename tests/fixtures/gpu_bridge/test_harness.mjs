@@ -196,8 +196,12 @@ server.listen(0, "127.0.0.1", () => {
     browserProcess = spawn("/usr/bin/open", ["-a", "Safari", targetUrl]);
   }
 
+  const timeoutMs = Math.max(1000, Number(process.env.F3D_BRIDGE_TIMEOUT_MS) || 30000);
   setTimeout(() => {
-    console.error("[bridge-test-harness] Timeout waiting for test completion (30s)");
+    console.error(`[bridge-test-harness] Timeout waiting for test completion (${Math.round(timeoutMs / 1000)}s)`);
+    if (browser === "safari") {
+      console.error("[bridge-test-harness] Hint: macOS Safari suspends hidden background tabs after ~15.5s (document.visibilityState === 'hidden'). Ensure Safari has a visible foreground window on an unlocked display.");
+    }
     shutdown(1);
-  }, 30000);
+  }, timeoutMs);
 });

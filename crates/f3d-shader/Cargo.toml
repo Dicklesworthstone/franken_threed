@@ -15,7 +15,11 @@ workspace = true
 default = ["std"]
 std = ["f3d-core/std"]
 serde = ["dep:serde", "f3d-core/serde"]
+# Optional GLSL -> Naga IR -> validated WGSL pipeline (build-time default in f3d-cli;
+# never pulled into f3d-runtime browser Wasm unless dynamic shaders require it).
+naga-glsl = ["std", "dep:naga"]
 
 [dependencies]
 f3d-core = { workspace = true }
+naga = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }

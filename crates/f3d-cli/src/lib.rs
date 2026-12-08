@@ -1,6 +1,7 @@
 //! `f3d-cli`: Native command-line orchestrator for FrankenThreeD.
 //!
-//! Supports `inspect`, `verify-shader`, and `conformance` subcommands emitting
+//! Supports `inspect`, `verify-shader`, `compile-essl`, `lower-toon`,
+//! `inspect-glb`, `conformance`, and `bench analyze` subcommands emitting
 //! deterministic JSON without external CLI parser bloat.
 //! Strictly `#![forbid(unsafe_code)]`.
 
@@ -9,13 +10,22 @@
 
 use std::fmt;
 use std::fs;
+use std::path::Path;
 
 use f3d_assets::parse_glb;
 use f3d_compiler::VisualPresetMode;
-use f3d_conformance::run_workspace_conformance_suite;
+use f3d_conformance::{
+    DEFAULT_BOOTSTRAP_SAMPLES, DEFAULT_BOOTSTRAP_SEED, PairedBenchDataset, analyze_paired_dataset,
+    render_markdown_report, run_workspace_conformance_suite,
+};
 use f3d_core::capability::DeviceLimits;
 use f3d_core::manifest::{PINNED_UPSTREAM_COMMIT, PINNED_UPSTREAM_RELEASE};
-use f3d_shader::{MaterialFeatureFlags, emit_specialized_pbr_wgsl};
+use f3d_shader::{
+    ChunkTable, CompiledStage, CoordinateConventionOptions, CrossStageLinkReport, GlslVersion,
+    MaterialFeatureFlags, NodeCoverageEntry, ProgramAssemblyOptions, StageInterface, ToonGraphSpec,
+    ToonNodeKind, TransformEvent, compile_essl_program_with_conventions, emit_specialized_pbr_wgsl,
+    extract_js_glsl_template, lower_mesh_toon_node_graph,
+};
 use serde::Serialize;
 
 /// All eleven planned workspace crates (Plan §17.1).
@@ -42,6 +52,8 @@ pub enum CliError {
     ShaderFailed(String),
     /// Reading or validating a `.glb` asset container failed.
     AssetFailed(String),
+    /// Benchmark analysis failed (I/O, parse, batch/config mismatch, or invalid thresholds).
+    BenchFailed(String),
     /// Conformance suite reported one or more failing invariants.
     ConformanceFailed {
         /// Number of failed conformance checks.
@@ -57,6 +69,7 @@ impl fmt::Display for CliError {
             Self::Usage(msg) => write!(f, "usage error: {msg}"),
             Self::ShaderFailed(msg) => write!(f, "shader verification failed: {msg}"),
             Self::AssetFailed(msg) => write!(f, "asset inspection failed: {msg}"),
+            Self::BenchFailed(msg) => write!(f, "benchmark analysis failed: {msg}"),
             Self::ConformanceFailed { failed, report_json } => {
                 write!(f, "{failed} conformance check(s) failed:\n{report_json}")
             }
@@ -92,6 +105,357 @@ struct InspectGlbOutput {
     json_bytes: usize,
     bin_bytes: usize,
     has_bin_chunk: bool,
+}
+
+#[derive(Serialize)]
+struct CompiledStageOutput {
+    wgsl_bytes: usize,
+    included_chunks: Vec<String>,
+    interface: StageInterface,
+    applied_transforms: Vec<TransformEvent>,
+    warnings: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wgsl: Option<String>,
+}
+
+impl CompiledStageOutput {
+    fn from_stage(stage: CompiledStage, emit_wgsl: bool) -> Self {
+        let wgsl_bytes = stage.wgsl.as_ref().map_or(0, String::len);
+        let wgsl = if emit_wgsl { stage.wgsl } else { None };
+        Self {
+            wgsl_bytes,
+            included_chunks: stage.preprocessed.included_chunks,
+            interface: stage.normalized.interface,
+            applied_transforms: stage.normalized.applied_transforms,
+            warnings: stage.event.warnings,
+            wgsl,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct CompileEsslOutput {
+    program: String,
+    convention: String,
+    vertex: CompiledStageOutput,
+    fragment: CompiledStageOutput,
+    link: CrossStageLinkReport,
+}
+
+#[derive(Serialize)]
+struct LowerToonOutput {
+    label: String,
+    fully_translated: bool,
+    translated_count: usize,
+    fallback_count: usize,
+    coverage: Vec<NodeCoverageEntry>,
+    wgsl_bytes: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wgsl: Option<String>,
+}
+
+fn load_shader_chunks_dir(dir: &Path) -> Result<ChunkTable, CliError> {
+    let mut table = ChunkTable::new();
+    let entries = fs::read_dir(dir).map_err(|e| {
+        CliError::ShaderFailed(format!("failed to read --chunks-dir '{}': {e}", dir.display()))
+    })?;
+    for entry in entries {
+        let path = entry
+            .map_err(|e| CliError::ShaderFailed(format!("failed reading chunk dir entry: {e}")))?
+            .path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if let Some(chunk_name) = fname.strip_suffix(".glsl.js") {
+            let raw = fs::read_to_string(&path).map_err(|e| {
+                CliError::ShaderFailed(format!("failed to read chunk '{}': {e}", path.display()))
+            })?;
+            let glsl = extract_js_glsl_template(&raw, None).ok_or_else(|| {
+                CliError::ShaderFailed(format!(
+                    "failed to extract GLSL template literal from chunk '{}'",
+                    path.display()
+                ))
+            })?;
+            table.insert(chunk_name.to_string(), glsl);
+        } else if let Some(chunk_name) = fname.strip_suffix(".glsl") {
+            let raw = fs::read_to_string(&path).map_err(|e| {
+                CliError::ShaderFailed(format!("failed to read chunk '{}': {e}", path.display()))
+            })?;
+            table.insert(chunk_name.to_string(), raw);
+        }
+    }
+    Ok(table)
+}
+
+fn run_compile_essl(args: &[String]) -> Result<String, CliError> {
+    let (Some(vert_path), Some(frag_path)) = (args.first(), args.get(1)) else {
+        return Err(CliError::Usage(String::from(
+            "usage: f3d compile-essl <vert.glsl> <frag.glsl> [--name <label>] [--chunks-dir <dir>] [--convention webgl|webgpu|neutral] [--projection-adjusted] [--srgb] [--raw] [--glsl3] [--define K[=V]] [--dir-lights N] [--point-lights N] [--emit-wgsl]",
+        )));
+    };
+    let mut program_name = Path::new(vert_path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("essl_program")
+        .to_string();
+    let mut chunks_dir: Option<String> = None;
+    let mut convention_name = String::from("webgl");
+    let mut conventions = CoordinateConventionOptions::webgl_source();
+    let mut projection_adjusted = false;
+    let mut opts = ProgramAssemblyOptions::default();
+    let mut emit_wgsl = false;
+
+    let mut i = 2usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--name" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err(CliError::Usage(String::from("--name requires a label")));
+                };
+                program_name = val.clone();
+                i += 2;
+            }
+            "--chunks-dir" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err(CliError::Usage(String::from(
+                        "--chunks-dir requires a directory path",
+                    )));
+                };
+                chunks_dir = Some(val.clone());
+                i += 2;
+            }
+            "--convention" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err(CliError::Usage(String::from(
+                        "--convention requires webgl|webgpu|neutral",
+                    )));
+                };
+                conventions = match val.as_str() {
+                    "webgl" => CoordinateConventionOptions::webgl_source(),
+                    "webgpu" => CoordinateConventionOptions::webgpu_source(),
+                    "neutral" => CoordinateConventionOptions::neutral(),
+                    other => {
+                        return Err(CliError::Usage(format!(
+                            "invalid --convention '{other}' (expected webgl|webgpu|neutral)"
+                        )));
+                    }
+                };
+                convention_name = val.clone();
+                i += 2;
+            }
+            "--projection-adjusted" => {
+                projection_adjusted = true;
+                i += 1;
+            }
+            "--srgb" => {
+                opts.output_srgb = true;
+                opts.include_colorspace_helpers = true;
+                i += 1;
+            }
+            "--raw" => {
+                opts.is_raw_shader = true;
+                i += 1;
+            }
+            "--glsl3" => {
+                opts.glsl_version = GlslVersion::Glsl3;
+                i += 1;
+            }
+            "--define" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err(CliError::Usage(String::from(
+                        "--define requires KEY or KEY=VALUE",
+                    )));
+                };
+                if let Some((k, v)) = val.split_once('=') {
+                    if k.trim().is_empty() {
+                        return Err(CliError::Usage(format!("invalid --define '{val}'")));
+                    }
+                    opts.defines.insert(k.trim().to_string(), v.to_string());
+                } else {
+                    if val.trim().is_empty() {
+                        return Err(CliError::Usage(String::from("--define key cannot be empty")));
+                    }
+                    opts.defines.insert(val.trim().to_string(), String::new());
+                }
+                i += 2;
+            }
+            "--dir-lights" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err(CliError::Usage(String::from(
+                        "--dir-lights requires a non-negative integer",
+                    )));
+                };
+                opts.light_nums.num_dir_lights = val.parse::<u32>().map_err(|_| {
+                    CliError::Usage(format!("invalid --dir-lights '{val}'"))
+                })?;
+                i += 2;
+            }
+            "--point-lights" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err(CliError::Usage(String::from(
+                        "--point-lights requires a non-negative integer",
+                    )));
+                };
+                opts.light_nums.num_point_lights = val.parse::<u32>().map_err(|_| {
+                    CliError::Usage(format!("invalid --point-lights '{val}'"))
+                })?;
+                i += 2;
+            }
+            "--emit-wgsl" => {
+                emit_wgsl = true;
+                i += 1;
+            }
+            other => return Err(CliError::Usage(format!("unknown flag '{other}'"))),
+        }
+    }
+    conventions.projection_already_adjusted = projection_adjusted;
+    if !opts.is_raw_shader {
+        opts.include_colorspace_helpers = true;
+    }
+
+    let vert_src = fs::read_to_string(vert_path)
+        .map_err(|e| CliError::ShaderFailed(format!("failed to read '{vert_path}': {e}")))?;
+    let frag_src = fs::read_to_string(frag_path)
+        .map_err(|e| CliError::ShaderFailed(format!("failed to read '{frag_path}': {e}")))?;
+    let chunks = match chunks_dir {
+        Some(ref dir) => load_shader_chunks_dir(Path::new(dir))?,
+        None => ChunkTable::new(),
+    };
+    let compiled = compile_essl_program_with_conventions(
+        &program_name,
+        &vert_src,
+        &frag_src,
+        &chunks,
+        &opts,
+        &conventions,
+        &DeviceLimits::default_webgpu_limits(),
+    )
+    .map_err(|err| CliError::ShaderFailed(format!("{err}")))?;
+
+    let payload = CompileEsslOutput {
+        program: program_name,
+        convention: convention_name,
+        vertex: CompiledStageOutput::from_stage(compiled.vertex, emit_wgsl),
+        fragment: CompiledStageOutput::from_stage(compiled.fragment, emit_wgsl),
+        link: compiled.link,
+    };
+    serde_json::to_string_pretty(&payload)
+        .map_err(|e| CliError::ShaderFailed(format!("serialization error: {e}")))
+}
+
+fn run_lower_toon(args: &[String]) -> Result<String, CliError> {
+    let mut variant = String::from("regular");
+    let mut dir_lights: Option<u32> = None;
+    let mut output_srgb = true;
+    let mut double_sided = true;
+    let mut custom_nodes: Vec<String> = Vec::new();
+    let mut emit_wgsl = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--variant" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err(CliError::Usage(String::from(
+                        "--variant requires regular|instanced|instanced-color|gradient-map",
+                    )));
+                };
+                variant = val.clone();
+                i += 2;
+            }
+            "--dir-lights" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err(CliError::Usage(String::from(
+                        "--dir-lights requires an integer 0..=4",
+                    )));
+                };
+                let n = val
+                    .parse::<u32>()
+                    .map_err(|_| CliError::Usage(format!("invalid --dir-lights '{val}'")))?;
+                if n > 4 {
+                    return Err(CliError::Usage(format!(
+                        "--dir-lights must be in 0..=4 (got {n})"
+                    )));
+                }
+                dir_lights = Some(n);
+                i += 2;
+            }
+            "--linear" => {
+                output_srgb = false;
+                i += 1;
+            }
+            "--single-sided" => {
+                double_sided = false;
+                i += 1;
+            }
+            "--custom-node" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err(CliError::Usage(String::from(
+                        "--custom-node requires a node class name",
+                    )));
+                };
+                if val.trim().is_empty() {
+                    return Err(CliError::Usage(String::from(
+                        "--custom-node cannot be empty",
+                    )));
+                }
+                custom_nodes.push(val.trim().to_string());
+                i += 2;
+            }
+            "--emit-wgsl" => {
+                emit_wgsl = true;
+                i += 1;
+            }
+            other => return Err(CliError::Usage(format!("unknown flag '{other}'"))),
+        }
+    }
+
+    let mut spec = match variant.as_str() {
+        "regular" => ToonGraphSpec::h1_regular(),
+        "instanced" => ToonGraphSpec::h1_instanced(false),
+        "instanced-color" => ToonGraphSpec::h1_instanced(true),
+        "gradient-map" => ToonGraphSpec::h1_with_gradient_map(),
+        other => {
+            return Err(CliError::Usage(format!(
+                "invalid --variant '{other}' (expected regular|instanced|instanced-color|gradient-map)"
+            )));
+        }
+    };
+    if let Some(n) = dir_lights {
+        spec.num_dir_lights = n;
+    }
+    spec.output_srgb = output_srgb;
+    spec.double_sided = double_sided;
+    if !output_srgb {
+        spec.nodes.retain(|n| !matches!(n, ToonNodeKind::LinearToSrgbOutput));
+    }
+    if !double_sided {
+        spec.nodes.retain(|n| !matches!(n, ToonNodeKind::DoubleSideNormalFlip));
+    }
+    for cls in custom_nodes {
+        spec.nodes.push(ToonNodeKind::CustomOrUnsupported {
+            node_class: cls,
+            reason: String::from("outside H1 static toon slice (routed to retained upstream WGSLNodeBuilder)"),
+        });
+    }
+
+    let lowered = lower_mesh_toon_node_graph(&spec, &DeviceLimits::default_webgpu_limits())
+        .map_err(|e| CliError::ShaderFailed(format!("{e:?}")))?;
+    let wgsl_bytes = lowered.wgsl.as_ref().map_or(0, String::len);
+    let payload = LowerToonOutput {
+        label: lowered.label,
+        fully_translated: lowered.fully_translated,
+        translated_count: lowered.translated_count,
+        fallback_count: lowered.fallback_count,
+        coverage: lowered.coverage,
+        wgsl_bytes,
+        wgsl: if emit_wgsl { lowered.wgsl } else { None },
+    };
+    serde_json::to_string_pretty(&payload)
+        .map_err(|e| CliError::ShaderFailed(format!("serialization error: {e}")))
 }
 
 fn parse_feature_list(raw: &str) -> Result<MaterialFeatureFlags, CliError> {
@@ -252,6 +616,90 @@ where
             }
             Ok(json)
         }
+        "compile-essl" => run_compile_essl(&items[1..]),
+        "lower-toon" => run_lower_toon(&items[1..]),
+        "bench" => {
+            if items.get(1).map(String::as_str) != Some("analyze") {
+                return Err(CliError::Usage(String::from(
+                    "usage: f3d bench analyze <dataset.json> --batch <label> [--format json|markdown] [--bootstrap N] [--seed U64]",
+                )));
+            }
+            let Some(path) = items.get(2) else {
+                return Err(CliError::Usage(String::from(
+                    "f3d bench analyze requires a dataset JSON path",
+                )));
+            };
+            let mut batch: Option<String> = None;
+            let mut format = String::from("json");
+            let mut bootstrap = DEFAULT_BOOTSTRAP_SAMPLES;
+            let mut seed = DEFAULT_BOOTSTRAP_SEED;
+            let mut i = 3usize;
+            while i < items.len() {
+                match items[i].as_str() {
+                    "--batch" => {
+                        let Some(val) = items.get(i + 1) else {
+                            return Err(CliError::Usage(String::from("--batch requires a label")));
+                        };
+                        batch = Some(val.clone());
+                        i += 2;
+                    }
+                    "--format" => {
+                        let Some(val) = items.get(i + 1) else {
+                            return Err(CliError::Usage(String::from(
+                                "--format requires json|markdown",
+                            )));
+                        };
+                        if val != "json" && val != "markdown" {
+                            return Err(CliError::Usage(format!(
+                                "invalid --format '{val}' (expected json|markdown)"
+                            )));
+                        }
+                        format = val.clone();
+                        i += 2;
+                    }
+                    "--bootstrap" => {
+                        let Some(val) = items.get(i + 1) else {
+                            return Err(CliError::Usage(String::from(
+                                "--bootstrap requires an integer >= 100",
+                            )));
+                        };
+                        bootstrap = val.parse::<usize>().map_err(|_| {
+                            CliError::Usage(format!("invalid --bootstrap '{val}'"))
+                        })?;
+                        i += 2;
+                    }
+                    "--seed" => {
+                        let Some(val) = items.get(i + 1) else {
+                            return Err(CliError::Usage(String::from(
+                                "--seed requires a u64 integer",
+                            )));
+                        };
+                        seed = val
+                            .parse::<u64>()
+                            .map_err(|_| CliError::Usage(format!("invalid --seed '{val}'")))?;
+                        i += 2;
+                    }
+                    other => return Err(CliError::Usage(format!("unknown flag '{other}'"))),
+                }
+            }
+            let Some(batch_label) = batch else {
+                return Err(CliError::Usage(String::from(
+                    "f3d bench analyze requires explicit --batch <label> (never mix tuning and scored batches)",
+                )));
+            };
+            let raw = fs::read_to_string(path)
+                .map_err(|e| CliError::BenchFailed(format!("failed to read '{path}': {e}")))?;
+            let dataset: PairedBenchDataset = serde_json::from_str(&raw)
+                .map_err(|e| CliError::BenchFailed(format!("invalid dataset JSON '{path}': {e}")))?;
+            let report = analyze_paired_dataset(&dataset, &batch_label, bootstrap, seed)
+                .map_err(|e| CliError::BenchFailed(format!("{e}")))?;
+            if format == "markdown" {
+                Ok(render_markdown_report(&report))
+            } else {
+                serde_json::to_string_pretty(&report)
+                    .map_err(|e| CliError::BenchFailed(format!("serialization error: {e}")))
+            }
+        }
         other => Err(CliError::Usage(format!("unknown command '{other}'"))),
     }
 }
@@ -263,8 +711,11 @@ fn help_text() -> String {
          USAGE:\n\
            f3d inspect [--preset parity|studio|cinematic]\n\
            f3d verify-shader [--features lit,pbr,normal-map,tangent,instancing,...]\n\
+           f3d compile-essl <vert.glsl> <frag.glsl> [--name <label>] [--chunks-dir <dir>] [--convention webgl|webgpu|neutral] [--projection-adjusted] [--srgb] [--raw] [--glsl3] [--define K[=V]] [--dir-lights N] [--point-lights N] [--emit-wgsl]\n\
+           f3d lower-toon [--variant regular|instanced|instanced-color|gradient-map] [--dir-lights 0..=4] [--linear] [--single-sided] [--custom-node <Class>] [--emit-wgsl]\n\
            f3d inspect-glb <path.glb>\n\
-           f3d conformance\n",
+           f3d conformance\n\
+           f3d bench analyze <dataset.json> --batch <label> [--format json|markdown] [--bootstrap N] [--seed U64]\n",
     )
 }
 
@@ -289,11 +740,16 @@ mod tests {
         let shader = run_cli([
             "verify-shader",
             "--features",
-            "lit,pbr,normal-map,tangent,vertex-colors,instancing,shadow-pcss",
+            "lit,pbr,normal-map,tangent,vertex-colors,instancing,specular-aa,uv1",
         ])
         .expect("shader verifies");
         assert!(shader.contains("F3D_INSTANCING"));
-        assert!(shader.contains("F3D_SHADOW_PCSS"));
+        assert!(shader.contains("F3D_SPECULAR_AA_KAPLANYAN"));
+
+        // Unimplemented template feature fails closed rather than silently dropping shading code.
+        let unsupported = run_cli(["verify-shader", "--features", "lit,shadow-pcss"])
+            .expect_err("unimplemented feature must fail closed");
+        assert!(matches!(unsupported, CliError::ShaderFailed(_)));
 
         let err = run_cli(["verify-shader", "--features", "nonexistent"])
             .expect_err("unknown feature rejected");
@@ -327,5 +783,202 @@ mod tests {
         assert!(out.contains("\"has_bin_chunk\": true"));
         assert!(out.contains("\"bin_bytes\": 4"));
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn cli_bench_analyze_outputs_json_and_markdown_and_guards_batch() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("f3d_bench_test_{}.json", std::process::id()));
+        let sample = r#"{
+            "batch_label": "diag-v1",
+            "stratum": "m5-macbook-chrome",
+            "required_cells": ["H2"],
+            "diagnostic": true,
+            "cells": [{
+                "cell_id": "H2",
+                "reference_config": {
+                    "width": 192, "height": 144, "dpr_x100": 100, "max_in_flight": 2,
+                    "upstream_commit": "148ef33ecb6d2502ff796d4554abd1549c95d519",
+                    "example_blob": "c969d0b5ca1e0aa57eed7f0a5fee7b1d01378a1c",
+                    "browser": "Chrome/158.0.8127.108", "visual_preset": "parity",
+                    "is_fallback_adapter": false, "route": "webgl2"
+                },
+                "candidate_config": {
+                    "width": 192, "height": 144, "dpr_x100": 100, "max_in_flight": 2,
+                    "upstream_commit": "148ef33ecb6d2502ff796d4554abd1549c95d519",
+                    "example_blob": "c969d0b5ca1e0aa57eed7f0a5fee7b1d01378a1c",
+                    "browser": "Chrome/158.0.8127.108", "visual_preset": "parity",
+                    "is_fallback_adapter": false, "route": "general-webgpu"
+                },
+                "blocks": [
+                    {"block_index": 0, "order": "ref-first", "warmup_frames": 2, "ref_completed_frames": 60, "ref_elapsed_ms": 200.0, "cand_completed_frames": 60, "cand_elapsed_ms": 80.0},
+                    {"block_index": 1, "order": "cand-first", "warmup_frames": 2, "ref_completed_frames": 60, "ref_elapsed_ms": 202.0, "cand_completed_frames": 60, "cand_elapsed_ms": 81.0}
+                ]
+            }]
+        }"#;
+        fs::write(&path, sample).expect("write temp bench json");
+        let p = path.to_str().unwrap();
+
+        assert!(matches!(run_cli(["bench", "analyze", p]), Err(CliError::Usage(_))));
+        assert!(matches!(
+            run_cli(["bench", "analyze", p, "--batch", "scored-v1"]),
+            Err(CliError::BenchFailed(_))
+        ));
+        let json = run_cli(["bench", "analyze", p, "--batch", "diag-v1", "--bootstrap", "500", "--seed", "7"])
+            .expect("json analysis ok");
+        let parsed: f3d_conformance::BenchAnalysisReport =
+            serde_json::from_str(&json).expect("valid report JSON");
+        assert_eq!(parsed.cells[0].verdict, f3d_conformance::CellVerdict::Pass);
+        assert_eq!(
+            parsed.verdict,
+            f3d_conformance::StratumVerdict::BelowTarget,
+            "tight ~2.5x batch below 3.0x target must report BELOW_TARGET"
+        );
+        assert!(json.contains("\"metric_event\""));
+        let md = run_cli(["bench", "analyze", p, "--batch", "diag-v1", "--format", "markdown", "--bootstrap", "500"])
+            .expect("markdown analysis ok");
+        assert!(md.contains("# Paired Benchmark Analysis") && md.contains("`BELOW_TARGET`"));
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn cli_bench_analyze_real_h2_metal3_evidence() {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../evidence/03.8/h2_metal3_diagnostic_input.json");
+        assert!(
+            fixture.exists(),
+            "missing H2 diagnostic fixture at {}",
+            fixture.display()
+        );
+        let p = fixture.to_str().unwrap();
+        let json = run_cli([
+            "bench",
+            "analyze",
+            p,
+            "--batch",
+            "diagnostic-h2-metal3-2026-12-08",
+            "--format",
+            "json",
+        ])
+        .expect("real H2 Metal-3 JSON analysis");
+        let parsed: f3d_conformance::BenchAnalysisReport =
+            serde_json::from_str(&json).expect("valid report JSON");
+        assert!(parsed.diagnostic);
+        assert_eq!(parsed.required_cell_count, 1);
+        assert_eq!(parsed.failed_cell_count, 0);
+        assert_eq!(parsed.verdict, f3d_conformance::StratumVerdict::BelowTarget);
+        let c = &parsed.cells[0];
+        assert_eq!(c.block_count, 5);
+        assert!(!c.order_balanced, "all-ref-first diagnostic blocks must report unbalanced order");
+        assert!(c.geomean_ratio.unwrap() > 0.9 && c.geomean_ratio.unwrap() < 1.1);
+        let md = run_cli([
+            "bench",
+            "analyze",
+            p,
+            "--batch",
+            "diagnostic-h2-metal3-2026-12-08",
+            "--format",
+            "markdown",
+        ])
+        .expect("real H2 Metal-3 markdown analysis");
+        assert!(md.contains("`H2`"));
+        println!("BEGIN_H2_JSON\n{json}\nEND_H2_JSON");
+        println!("BEGIN_H2_MD\n{md}\nEND_H2_MD");
+    }
+
+    #[test]
+    fn cli_compile_essl_translates_with_r186_chunks_and_maps_errors() {
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let vpath = dir.join(format!("f3d_essl_test_{pid}.vert.glsl"));
+        let fpath = dir.join(format!("f3d_essl_test_{pid}.frag.glsl"));
+        let chunks_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../upstream/three.js/src/renderers/shaders/ShaderChunk");
+        assert!(chunks_dir.is_dir(), "missing pinned ShaderChunk directory");
+
+        fs::write(
+            &vpath,
+            "#include <common>\nvarying vec2 vUv;\nvoid main() {\n  vUv = uv;\n  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);\n}\n",
+        )
+        .expect("write vert");
+        fs::write(
+            &fpath,
+            "uniform vec3 diffuse;\nuniform float opacity;\nvarying vec2 vUv;\nvoid main() {\n  gl_FragColor = linearToOutputTexel(vec4(diffuse * vec3(vUv, 1.0), opacity));\n}\n",
+        )
+        .expect("write frag");
+
+        let out = run_cli([
+            "compile-essl",
+            vpath.to_str().unwrap(),
+            fpath.to_str().unwrap(),
+            "--name",
+            "cli_smoke",
+            "--chunks-dir",
+            chunks_dir.to_str().unwrap(),
+            "--convention",
+            "webgl",
+            "--srgb",
+            "--emit-wgsl",
+        ])
+        .expect("compile-essl should succeed");
+        assert!(out.contains("\"program\": \"cli_smoke\""));
+        assert!(out.contains("\"convention\": \"webgl\""));
+        assert!(out.contains("\"common\""));
+        assert!(out.contains("clip-depth-z-remap"));
+        assert!(out.contains("@vertex"));
+        assert!(out.contains("@fragment"));
+
+        // Missing chunk fails with structured provenance error.
+        fs::write(&fpath, "#include <no_such_chunk_xyz>\nvoid main(){ gl_FragColor = vec4(1.0); }\n")
+            .expect("write bad frag");
+        let err = run_cli([
+            "compile-essl",
+            vpath.to_str().unwrap(),
+            fpath.to_str().unwrap(),
+            "--chunks-dir",
+            chunks_dir.to_str().unwrap(),
+        ])
+        .expect_err("unknown chunk must fail");
+        assert!(
+            matches!(&err, CliError::ShaderFailed(msg) if msg.contains("no_such_chunk_xyz")),
+            "unexpected error: {err}"
+        );
+        let _ = fs::remove_file(&vpath);
+        let _ = fs::remove_file(&fpath);
+    }
+
+    #[test]
+    fn cli_lower_toon_emits_wgsl_and_discloses_custom_node_fallback() {
+        let ok = run_cli([
+            "lower-toon",
+            "--variant",
+            "instanced-color",
+            "--dir-lights",
+            "2",
+            "--emit-wgsl",
+        ])
+        .expect("lower-toon instanced-color");
+        assert!(ok.contains("\"fully_translated\": true"));
+        assert!(ok.contains("\"fallback_count\": 0"));
+        assert!(ok.contains("array<DirLight, 2>"));
+        assert!(ok.contains("v_instance_color"));
+
+        let fallback = run_cli([
+            "lower-toon",
+            "--variant",
+            "regular",
+            "--custom-node",
+            "BumpMapNode",
+            "--emit-wgsl",
+        ])
+        .expect("fallback record");
+        assert!(fallback.contains("\"fully_translated\": false"));
+        assert!(fallback.contains("\"fallback_count\": 1"));
+        assert!(fallback.contains("\"wgsl_bytes\": 0"));
+        assert!(fallback.contains("BumpMapNode"));
+        assert!(!fallback.contains("\"wgsl\":"));
+
+        let bad = run_cli(["lower-toon", "--dir-lights", "9"]).expect_err("out of range");
+        assert!(matches!(bad, CliError::Usage(_)));
     }
 }

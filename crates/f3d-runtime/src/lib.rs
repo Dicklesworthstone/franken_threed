@@ -163,3 +163,22 @@ pub use deformation::{
     DeformedGeometry, DeformedMeshError, GeometryDeformation, MorphTargets,
 };
 pub use deformation::f3d_build_deformed_mesh_packet;
+
+/// Optional runtime GLSL -> validated WGSL entry point (Bead `7k8.5`, OFF by default).
+#[cfg(all(feature = "browser", feature = "runtime-shader-naga", target_arch = "wasm32"))]
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn f3d_translate_glsl_to_wgsl(source: &str, stage: &str) -> Result<String, wasm_bindgen::JsValue> {
+    let parsed_stage = match stage {
+        "vertex" => f3d_shader::ShaderStage::Vertex,
+        "fragment" => f3d_shader::ShaderStage::Fragment,
+        "compute" => f3d_shader::ShaderStage::Compute,
+        other => {
+            return Err(wasm_bindgen::JsValue::from_str(&format!(
+                "invalid shader stage '{other}' (expected vertex|fragment|compute)"
+            )));
+        }
+    };
+    f3d_shader::translate_glsl_to_wgsl(source, parsed_stage)
+        .map(|out| out.wgsl)
+        .map_err(|err| wasm_bindgen::JsValue::from_str(&err.to_string()))
+}

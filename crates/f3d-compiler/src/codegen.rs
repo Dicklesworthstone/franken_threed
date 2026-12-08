@@ -232,7 +232,7 @@ mod tests {
         let instanced_flags = MaterialFeatureFlags::LIT
             .union(MaterialFeatureFlags::PBR_STANDARD)
             .union(MaterialFeatureFlags::INSTANCING)
-            .union(MaterialFeatureFlags::SHADOW_PCSS);
+            .union(MaterialFeatureFlags::SPECULAR_AA_KAPLANYAN);
         let mats = vec![
             MaterialSpec { label: String::from("wall_a"), flags: base_flags },
             MaterialSpec { label: String::from("wall_b"), flags: base_flags },

@@ -120,18 +120,79 @@ pub fn specialize_wgsl_template(template: &str, active_defines: &[&str]) -> Resu
 /// WebGPU baseline maximum inter-stage shader variable locations.
 pub const DEFAULT_MAX_INTER_STAGE_LOCATIONS: u32 = 16;
 
+/// Feature bits **not** yet lowered by [`emit_specialized_pbr_wgsl`].
+/// Any flag listed here fails closed with [`ShaderError::UnsupportedFeature`]
+/// instead of silently emitting incomplete WGSL (`CONTRACT.md` Invariant #1).
+pub const UNSUPPORTED_PBR_TEMPLATE_FLAGS: &[(MaterialFeatureFlags, &str)] = &[
+    (MaterialFeatureFlags::PBR_PHYSICAL, "F3D_PBR_PHYSICAL"),
+    (MaterialFeatureFlags::CLEARCOAT, "F3D_CLEARCOAT"),
+    (MaterialFeatureFlags::AO_MAP, "F3D_AO_MAP"),
+    (MaterialFeatureFlags::EMISSIVE_MAP, "F3D_EMISSIVE_MAP"),
+    (MaterialFeatureFlags::SKINNING, "F3D_SKINNING"),
+    (MaterialFeatureFlags::MORPH_TARGETS, "F3D_MORPH_TARGETS"),
+    (MaterialFeatureFlags::SHADOW_RECEIVER, "F3D_SHADOW_RECEIVER"),
+    (MaterialFeatureFlags::SHADOW_PCSS, "F3D_SHADOW_PCSS"),
+    (MaterialFeatureFlags::IBL_ENV, "F3D_IBL_ENV"),
+    (MaterialFeatureFlags::FOG, "F3D_FOG"),
+    (MaterialFeatureFlags::CLUSTERED_FORWARD_PLUS, "F3D_CLUSTERED_FORWARD_PLUS"),
+];
+
 /// Emits a specialized, validated WGSL shader for the requested [`MaterialFeatureFlags`].
 ///
 /// Dead features (e.g., lighting/PBR/fog during `DEPTH_ONLY_PREPASS`, or
 /// unused specular AA / multi-scattering / motion vectors in `parity` builds)
-/// are completely pruned from the emitted WGSL.
+/// are completely pruned from the emitted WGSL. Unimplemented or unknown feature
+/// bits return [`ShaderError::UnsupportedFeature`] rather than being silently dropped.
 pub fn emit_specialized_pbr_wgsl(
     flags: MaterialFeatureFlags,
     limits: &DeviceLimits,
 ) -> Result<SpecializedShader, ShaderError> {
+    if flags.has_unknown_bits() {
+        return Err(ShaderError::UnsupportedFeature {
+            feature: "UNKNOWN_FEATURE_BIT",
+        });
+    }
+    let depth_only = flags.contains(MaterialFeatureFlags::DEPTH_ONLY_PREPASS);
+    if !depth_only {
+        for &(bit, name) in UNSUPPORTED_PBR_TEMPLATE_FLAGS {
+            if flags.contains(bit) {
+                return Err(ShaderError::UnsupportedFeature { feature: name });
+            }
+        }
+        if !flags.contains(MaterialFeatureFlags::LIT) {
+            for &(bit, name) in &[
+                (MaterialFeatureFlags::NORMAL_MAP, "F3D_NORMAL_MAP (requires F3D_LIT)"),
+                (
+                    MaterialFeatureFlags::SPECULAR_AA_KAPLANYAN,
+                    "F3D_SPECULAR_AA_KAPLANYAN (requires F3D_LIT)",
+                ),
+                (
+                    MaterialFeatureFlags::MULTI_SCATTERING_GGX,
+                    "F3D_MULTI_SCATTERING_GGX (requires F3D_LIT)",
+                ),
+            ] {
+                if flags.contains(bit) {
+                    return Err(ShaderError::UnsupportedFeature { feature: name });
+                }
+            }
+        }
+    } else {
+        for &(bit, name) in &[
+            (MaterialFeatureFlags::SKINNING, "F3D_SKINNING"),
+            (MaterialFeatureFlags::MORPH_TARGETS, "F3D_MORPH_TARGETS"),
+            (
+                MaterialFeatureFlags::ALPHA_TEST,
+                "F3D_ALPHA_TEST (depth-only prepass omits fragment discard)",
+            ),
+        ] {
+            if flags.contains(bit) {
+                return Err(ShaderError::UnsupportedFeature { feature: name });
+            }
+        }
+    }
+
     let mut packer = VaryingPacker::new(DEFAULT_MAX_INTER_STAGE_LOCATIONS);
 
-    let depth_only = flags.contains(MaterialFeatureFlags::DEPTH_ONLY_PREPASS);
     if !depth_only {
         packer.add("uv0", VaryingKind::Float2);
         if flags.contains(MaterialFeatureFlags::UV1) {
@@ -178,6 +239,10 @@ struct MaterialUniforms {
 @group(0) @binding(0) var<uniform> frame: FrameUniforms;
 #ifndef F3D_DEPTH_ONLY_PREPASS
 @group(0) @binding(1) var<uniform> material: MaterialUniforms;
+#ifdef F3D_NORMAL_MAP
+@group(0) @binding(2) var normal_map: texture_2d<f32>;
+@group(0) @binding(3) var normal_sampler: sampler;
+#endif
 #endif
 
 __VOUT_STRUCT__
@@ -195,6 +260,9 @@ struct VertexInput {
 #ifdef F3D_VERTEX_COLORS
   @location(4) color: vec4<f32>,
 #endif
+#ifdef F3D_UV1
+  @location(5) uv1: vec2<f32>,
+#endif
 #ifdef F3D_INSTANCING
   @builtin(instance_index) instance_index: u32,
 #endif
@@ -208,7 +276,7 @@ fn vs_main(input: VertexInput) -> VertexOutput {
   out.position = frame.view_proj * world;
 #ifndef F3D_DEPTH_ONLY_PREPASS
 #ifdef F3D_UV1
-  out.packed_uv0_uv1 = vec4<f32>(input.uv, input.uv);
+  out.packed_uv0_uv1 = vec4<f32>(input.uv, input.uv1);
 #else
   out.uv0 = input.uv;
 #endif
@@ -259,12 +327,42 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
   if (alpha < material.params.z) { discard; }
 #endif
 #ifdef F3D_LIT
-  let n = normalize(input.world_normal);
+  let geo_n = normalize(input.world_normal);
+#ifdef F3D_UV1
+  let base_uv = input.packed_uv0_uv1.xy;
+#else
+  let base_uv = input.uv0;
+#endif
+#ifdef F3D_NORMAL_MAP
+  let map_n = textureSample(normal_map, normal_sampler, base_uv).xyz * 2.0 - vec3<f32>(1.0);
+#ifdef F3D_TANGENT_ATTR
+  let t = normalize(input.world_tangent.xyz - geo_n * dot(geo_n, input.world_tangent.xyz));
+  let b = cross(geo_n, t) * input.world_tangent.w;
+  let n = normalize(t * map_n.x + b * map_n.y + geo_n * map_n.z);
+#else
+  let dp1 = dpdx(input.world_pos);
+  let dp2 = dpdy(input.world_pos);
+  let duv1 = dpdx(base_uv);
+  let duv2 = dpdy(base_uv);
+  let dp2perp = cross(dp2, geo_n);
+  let dp1perp = cross(geo_n, dp1);
+  let t_raw = dp2perp * duv1.x + dp1perp * duv2.x;
+  let b_raw = dp2perp * duv1.y + dp1perp * duv2.y;
+  let invmax = inverseSqrt(max(dot(t_raw, t_raw), dot(b_raw, b_raw)) + 1e-8);
+  let n = normalize(t_raw * (invmax * map_n.x) + b_raw * (invmax * map_n.y) + geo_n * map_n.z);
+#endif
+#else
+  let n = geo_n;
+#endif
   let v = normalize(frame.camera_pos.xyz - input.world_pos);
   let l = normalize(-frame.light_dir.xyz);
   let h = normalize(l + v);
   let nl = max(dot(n, l), 0.0);
   let nh = max(dot(n, h), 0.0);
+  let vh = max(dot(v, h), 0.0);
+  let metallic = clamp(material.params.x, 0.0, 1.0);
+  let f0 = mix(vec3<f32>(0.04), albedo, metallic);
+  let fresnel = f0 + (vec3<f32>(1.0) - f0) * pow(1.0 - vh, 5.0);
 #ifdef F3D_SPECULAR_AA_KAPLANYAN
   let rough = f3d_kaplanyan_roughness(max(material.params.y, 0.045), n, material.params.w);
 #else
@@ -273,11 +371,12 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
   let a2 = rough * rough * rough * rough;
   let denom = nh * nh * (a2 - 1.0) + 1.0;
   let spec = a2 / max(3.14159265 * denom * denom, 1e-5);
+  let diffuse = albedo * ((1.0 - metallic) * 0.31830988);
 #ifdef F3D_MULTI_SCATTERING_GGX
   let ms_boost = 1.0 + 0.35 * rough;
-  let color = (albedo * 0.31830988 + vec3<f32>(spec * 0.25 * ms_boost)) * frame.light_color.rgb * nl;
+  let color = (diffuse + fresnel * (spec * 0.25 * ms_boost)) * frame.light_color.rgb * nl;
 #else
-  let color = (albedo * 0.31830988 + vec3<f32>(spec * 0.25)) * frame.light_color.rgb * nl;
+  let color = (diffuse + fresnel * (spec * 0.25)) * frame.light_color.rgb * nl;
 #endif
   return vec4<f32>(color, alpha);
 #else

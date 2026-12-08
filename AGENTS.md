@@ -1097,26 +1097,67 @@ Do not use broad scripted rewrites where a hand patch is safer.
 
 ## Current Repository State
 
-Updated after the 2026-12-07 reality check:
+Updated 2026-12-08:
 
 - **Plan & contracts:** `COMPREHENSIVE_PLAN_FOR_THE_DESIGN_OF_FRANKENTHREED.md`,
-  `AGENTS.md`, `README.md`, `DEPENDENCY_ADMISSION.md`, `rust-toolchain.toml`
-  (`nightly-2026-08-31`).
-- **Rust workspace (`crates/`):** `f3d-core`, `f3d-math`, `f3d-graph`,
-  `f3d-runtime` exist (with `f3d-scene`, `f3d-gpu`, `f3d-shader`, `f3d-assets`,
-  `f3d-compiler`, `f3d-cli`, `f3d-conformance` still being built out). Run
-  `bash scripts/line-count.sh` for live per-crate Rust vs JS/TS counts.
-- **JS ingestion, compatibility & general-webgpu bridge (`tools/`):** `tools/ingest/`,
-  `tools/compat/`, `tools/compat-facade/`, `tools/upstream/`. Currently far over
-  Plan §17.2's ~12k JS/TS budget; do not grow a second engine in JS — unify hot
-  paths into the Rust workspace crates.
+  `AGENTS.md`, `README.md`, `DEPENDENCY_ADMISSION.md`, `UPGRADE_LOG.md`,
+  `rust-toolchain.toml` (`nightly-2026-08-31`).
+- **Rust workspace (`crates/`):** All 11 crates exist and compile (`91,065`
+  workspace Rust lines + `1,409` charged Asupersync host lines = `92,474 /
+  245,000` ceiling; `152,526` headroom). **Epic `F3D-15a` (`7k8.1..7k8.5`) is
+  closed:** `f3d-shader` (`9,751 / 30,000` lines, `32.5%`, `F3D-15b`+`F3D-16`
+  forecast `22k–28k / 30k` in `crates/f3d-shader/CONTRACT.md`; `no_std + alloc`
+  and `serde,naga-glsl` verified) ships a token/AST ESSL 1.00/3.00 preprocessor,
+  semantic normalizer + explicit coordinate-system & interface conventions
+  (`essl/conventions.rs`), H1 `MeshToonNodeMaterial` TSL lowering
+  (`toon_node.rs`), cross-stage linker, mapped chunk/line diagnostics, and
+  `naga = "=31.0.1"` bridge (`19/19` Rust tests, `0` warnings; wired into
+  `f3d-cli` via `compile-essl` and `lower-toon`, `7/7` tests).
+  Verified live on **both Chrome 158 (Dawn Metal-3) and Safari 27.0.1 (WebKit
+  Metal)**: `12/12` `15a.1` `ShaderLib` compiles, `7/7` `15a.4` convention GPU
+  draws, `4/4` `15a.3` H1 toon compiles + `3/3` differential scenes vs
+  `THREE.WebGPURenderer` (`maxDiff <= 1`, `0%`), and `15/15` `15a.2` H2 compiles
+  + `18/18` differential `MarchingCubes` scenes vs `THREE.WebGLRenderer`
+  (`maxDiff <= 1`, `0%`, incl. all 4 `ToonShader.js` variants & real `PMREMGenerator`
+  `336×256` `rgba16float` `shiny`). Note: `73` `.wgsl` files (`15,029` lines)
+  under `evidence/15a.*/wgsl/` are compiler-generated snapshots, not hand-authored
+  WGSL. `naga = "=31.0.1"` (`default-features = false`, `["glsl-in", "wgsl-out"]`)
+  is build-time default in `f3d-cli`, `0` B in default `f3d-runtime --features
+  browser`, and optional `runtime-shader-naga` adds `+921,451` B raw (`+313,786`
+  B gzip-9; `evidence/15a.5/naga_admission_record.json`). Stripped
+  release `out/browser-probe/f3d_runtime_bg.wasm` (`1.76 MB` raw / `594 KB` gzip)
+  links `asupersync = "=0.7.0"` + `wasm-bindgen = "=0.2.128"`, verified live on
+  both Chrome 158 and Safari 27.0.1. `f3d bench analyze` implements deterministic
+  paired block-bootstrap analysis (`crates/f3d-conformance/src/bench_stats.rs`,
+  strict `any_single` cell check + blank `cell_id` rejection verified on RCH).
+  Run `bash scripts/line-count.sh` for live counts.
+- **JS ingestion, compatibility & general-webgpu bridge (`tools/`):**
+  `tools/ingest/`, `tools/compat/`, `tools/compat-facade/`, `tools/upstream/`,
+  `tools/harness/`. Production JS/TS is `120,542` lines (far over Plan §17.2's
+  `~12,000` target); do not grow a second engine in JS — move hot paths into
+  Rust workspace crates.
+- **Pinned r186 oracle, census & compatibility boundary (`upstream/`, `compatibility/`, `benchmarks/`):**
+  Epics `F3D-01`, `F3D-04`, and `F3D-15a` closed (`compatibility/{three,upstream-tests,family-matrix,workflow-crosswalk}-r186.json`,
+  `benchmarks/{headline,fidelity}.toml`, `benchmarks/devices-v1.json`; `72/257`
+  beads closed). Census is inventory only — not a compatibility pass claim.
 - **Tests & evidence (`tests/`, `evidence/`, `scripts/`):** unit, bridge
-  counterexample, and SwiftShader E2E suites plus `scripts/line-count.sh` and
-  `scripts/oracle-checkout.sh`.
-- **Issue tracker (`.beads/`):** `br` issue graph (`f3d-*`), including
-  reality-check triage, unification, GPU performance, and opt-in visual quality
-  epics. Start with `br ready --json` and `bv --robot-triage`.
-- **Honest status:** 0 of 5 kill gates closed; 0 hardware speedups measured.
+  counterexample, Chrome 158 Metal-3 strict parity logs (`125/127` WebGPU,
+  `44/46` WebGL; `126/126` & `46/46` runnable within 2%; 3 minor strict-only
+  deltas in `cb7u` blocking reopened `e1jx`), H1/H2/H7/H8 2-credit offscreen
+  completion-lane validation on Chrome 158 & Safari 27.0.1 (`tmt.2` closed,
+  `evidence/03.2/offscreen_lane_{chrome,safari}.json`), diagnostic H2 paired
+  Metal-3 run (`evidence/03.2/h2_metal3_paired.json`, `evidence/03.8/h2_metal3_analysis.{json,md}`,
+  contended host), partial contended M5 4-variant Kill-Gate-2 bridge summary
+  (`evidence/03.5/m5_bridge_summary.json`, `tmt.5` still open), dual-browser
+  Chrome 158 + Safari 27.0.1 `asupersync 0.7.0` probes (`evidence/02.{2,3,5}/`),
+  capability records (`evidence/03.7/`), full Epic `F3D-04` artifacts
+  (`evidence/04.{2,3,4,5,6,7}/`), `naga` admission & browser probes
+  (`evidence/15a.5/`), alt-renderers (`evidence/21a.1/`), H1–H8 controls
+  (`evidence/21a.2/`), Inspector/devtools/Editor smoke (`evidence/21a.3/`), and
+  `scripts/{line-count,oracle-checkout}.sh`.
+- **Issue tracker (`.beads/`):** `br` issue graph (`f3d-*`). Start with
+  `br ready --json` and `bv --robot-triage`.
+- **Honest status:** 0 of 5 kill gates closed; no uncontended headline speedup claimed.
 
 ---
 

@@ -593,4 +593,12 @@ if (process.argv[1] && process.argv[1].endsWith("static_submission_generator.mjs
   console.log(
     `[static_submission_generator] Emitted ${packedMeta.lineCount} lines (${packedMeta.byteLength} bytes) to ${packedMeta.path}`,
   );
+  for (const firstDraw of [0, 1]) {
+    const prePath = path.join(targetDir, `static_submission_precondition${firstDraw}.js`);
+    const preCode = generateStaticSubmissionSource(1, 256, firstDraw);
+    fs.writeFileSync(prePath, preCode, "utf-8");
+    console.log(
+      `[static_submission_generator] Emitted ${Buffer.byteLength(preCode)} bytes to ${prePath}`,
+    );
+  }
 }

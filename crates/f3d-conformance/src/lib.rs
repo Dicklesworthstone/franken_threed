@@ -10,9 +10,18 @@
 
 extern crate alloc;
 
+#[cfg(feature = "std")]
+pub mod bench_stats;
 pub mod honesty;
 pub mod suite;
 
+#[cfg(feature = "std")]
+pub use bench_stats::{
+    BenchAnalysisReport, BenchStatsError, CellAnalysis, CellMetricEvent, CellRunInput, CellVerdict,
+    CompanionMetrics, DEFAULT_BOOTSTRAP_SAMPLES, DEFAULT_BOOTSTRAP_SEED, MAX_BOOTSTRAP_SAMPLES,
+    PairedBenchDataset, PairedBlockInput, RunConfig, StratumAggregate, StratumVerdict,
+    analyze_paired_dataset, render_markdown_report,
+};
 pub use honesty::{
     BenchmarkClaim, BlockingBreakdown, HonestyViolation, ManifestAuditReport,
     audit_feature_manifest, validate_benchmark_claim,

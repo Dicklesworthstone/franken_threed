@@ -66,10 +66,18 @@
     const results = {
       passed: false,
       wasm_backed: false,
+      visibility_state_start: document.visibilityState,
+      visibility_state_end: document.visibilityState,
+      had_hidden_visibility: document.visibilityState !== "visible",
       tests: {},
       capabilityRecord: null,
       errors: [],
     };
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState !== "visible") {
+        results.had_hidden_visibility = true;
+      }
+    });
 
     function logPass(name, detail = "") {
       results.tests[name] = { status: "PASS", detail };
@@ -1870,6 +1878,7 @@
         logPass("no_retained_renderer", "Zero retained renderer calls; work issued exclusively through new WebGPU bridge");
       }
 
+      results.visibility_state_end = document.visibilityState;
       results.passed = results.errors.length === 0 && results.wasm_backed;
       } catch (err) {
         logFail("suite_execution", err);

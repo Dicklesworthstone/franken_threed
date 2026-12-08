@@ -10,6 +10,7 @@ use crate::material_key::ShaderError;
 
 /// Shader stage entry-point category.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ShaderStage {
     /// `@vertex` stage.
     Vertex,
@@ -348,7 +349,47 @@ mod tests {
             .union(MaterialFeatureFlags::INSTANCING);
         let full = emit_specialized_pbr_wgsl(full_flags, &limits).unwrap();
         assert!(full.wgsl.contains("out.world_tangent = input.tangent;"));
+        assert!(full.wgsl.contains("textureSample(normal_map, normal_sampler"));
         assert!(full.wgsl.contains("out.vertex_color = input.color;"));
         assert!(full.wgsl.contains("out.instance_id = input.instance_index;"));
+
+        // UV1 reads distinct @location(5) uv1 attribute instead of aliasing input.uv.
+        let uv1 = emit_specialized_pbr_wgsl(MaterialFeatureFlags::UV1, &limits).unwrap();
+        assert!(uv1.wgsl.contains("@location(5) uv1: vec2<f32>"));
+        assert!(uv1.wgsl.contains("vec4<f32>(input.uv, input.uv1)"));
+
+        // CONTRACT.md Invariant #1: unimplemented, unknown, and incompatible feature flags fail closed.
+        for &(bit, name) in crate::specializer::UNSUPPORTED_PBR_TEMPLATE_FLAGS {
+            assert_eq!(
+                emit_specialized_pbr_wgsl(MaterialFeatureFlags::LIT.union(bit), &limits)
+                    .unwrap_err(),
+                ShaderError::UnsupportedFeature { feature: name },
+                "expected UnsupportedFeature for {name}"
+            );
+        }
+        assert_eq!(
+            emit_specialized_pbr_wgsl(MaterialFeatureFlags::from_bits(1u64 << 40), &limits)
+                .unwrap_err(),
+            ShaderError::UnsupportedFeature {
+                feature: "UNKNOWN_FEATURE_BIT"
+            }
+        );
+        assert!(matches!(
+            emit_specialized_pbr_wgsl(
+                MaterialFeatureFlags::DEPTH_ONLY_PREPASS.union(MaterialFeatureFlags::ALPHA_TEST),
+                &limits
+            ),
+            Err(ShaderError::UnsupportedFeature { .. })
+        ));
+        for lit_only in [
+            MaterialFeatureFlags::NORMAL_MAP,
+            MaterialFeatureFlags::SPECULAR_AA_KAPLANYAN,
+            MaterialFeatureFlags::MULTI_SCATTERING_GGX,
+        ] {
+            assert!(matches!(
+                emit_specialized_pbr_wgsl(lit_only, &limits),
+                Err(ShaderError::UnsupportedFeature { .. })
+            ));
+        }
     }
 }

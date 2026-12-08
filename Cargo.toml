@@ -54,7 +54,10 @@ style = { level = "warn", priority = -1 }
 # Small, pinned, audited allowlist (Plan §13.4, §17.1).
 # Serialization: build/diagnostic only, never per-frame hot path.
 serde = { version = "=1.0.229", default-features = false, features = ["alloc", "derive"] }
-serde_json = { version = "=1.0.151", default-features = false, features = ["alloc"] }
+serde_json = { version = "=1.0.157", default-features = false, features = ["alloc"] }
+# Build-time shader frontend/validator/WGSL emitter (Plan §9.5, §13.4; Bead 7k8.5).
+# Optional runtime feature only when closure analysis requires dynamic shader translation.
+naga = { version = "=31.0.1", default-features = false, features = ["glsl-in", "wgsl-out"] }
 
 # Internal workspace crates
 f3d-assets = { path = "crates/f3d-assets", default-features = false }

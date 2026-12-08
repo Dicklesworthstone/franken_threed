@@ -42,7 +42,7 @@ Events use actual performance.now() values and callback turn identifiers. Error 
 Device loss and physical M5/iPhone runs
 remain separate unmet foundation criteria.
 Runtime ownership is retained for the test page lifetime. The runtime links
-published Asupersync `=0.5.0`, with its registry checksum recorded in `Cargo.lock`.
+published Asupersync `=0.7.0`, with its registry checksum recorded in `Cargo.lock`.
 No developer checkout is required. Native and wasm32 compilation checks do not
 refresh the previously recorded browser results; those require new browser runs.
 No acceleration, rendering, complete compatibility, or passed browser run is

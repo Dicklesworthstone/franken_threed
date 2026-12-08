@@ -56,6 +56,12 @@ pub enum ShaderError {
         /// 1-based line number.
         line: usize,
     },
+    /// Requested material feature flag is not implemented by this shader template
+    /// (enforces `f3d-shader/CONTRACT.md` Invariant #1: zero silent feature loss).
+    UnsupportedFeature {
+        /// Canonical define name of the unsupported feature bit.
+        feature: &'static str,
+    },
 }
 
 impl fmt::Display for ShaderError {
@@ -87,6 +93,12 @@ impl fmt::Display for ShaderError {
             Self::NoEntryPoint => write!(f, "WGSL module declares no shader stage entry point"),
             Self::UnexpandedDirective { line } => {
                 write!(f, "unexpanded preprocessor directive at line {line}")
+            }
+            Self::UnsupportedFeature { feature } => {
+                write!(
+                    f,
+                    "shader feature '{feature}' is not implemented by emit_specialized_pbr_wgsl (refusing silent drop)"
+                )
             }
         }
     }
@@ -146,12 +158,21 @@ impl MaterialFeatureFlags {
     pub const MOTION_VECTORS: Self = Self(1 << 21);
     /// Secondary UV channel (`uv1`).
     pub const UV1: Self = Self(1 << 22);
+    /// Bitmask covering all 23 defined [`MaterialFeatureFlags`] bits (`0..=22`).
+    pub const ALL_KNOWN_MASK: u64 = (1u64 << 23) - 1;
 
     /// Constructs flags from raw bitmask.
     #[inline]
     #[must_use]
     pub const fn from_bits(bits: u64) -> Self {
         Self(bits)
+    }
+
+    /// Returns `true` if any reserved/undefined high bit (`>= 1 << 23`) is set.
+    #[inline]
+    #[must_use]
+    pub const fn has_unknown_bits(self) -> bool {
+        (self.0 & !Self::ALL_KNOWN_MASK) != 0
     }
 
     /// Raw canonical bitmask suitable for pipeline cache hashing.

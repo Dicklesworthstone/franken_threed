@@ -22,19 +22,23 @@ browser = [
     "dep:web-sys",
     "asupersync/wasm-browser-minimal",
 ]
+# Optional dynamic shader translation via Naga (Plan §9.5, Bead 7k8.5); OFF by default so
+# closed applications pay zero Wasm bytes unless reachable dynamic shaders require it.
+runtime-shader-naga = ["dep:f3d-shader", "f3d-shader/naga-glsl"]
 
 [dependencies]
 # Published browser host/pump implementation; keep the runtime in this Wasm instance.
-asupersync = { version = "=0.5.0", default-features = false }
+asupersync = { version = "=0.7.0", default-features = false }
 f3d-core = { workspace = true, features = ["std"] }
 f3d-gpu = { workspace = true, features = ["std"] }
 f3d-graph = { workspace = true, features = ["std"] }
 f3d-math = { workspace = true, features = ["std"] }
 f3d-scene = { workspace = true, features = ["std"] }
-wasm-bindgen = { version = "=0.2.126", optional = true }
-js-sys = { version = "=0.3.103", optional = true }
-wasm-bindgen-futures = { version = "=0.4.76", optional = true }
-web-sys = { version = "=0.3.103", optional = true, features = [
+f3d-shader = { workspace = true, optional = true }
+wasm-bindgen = { version = "=0.2.128", optional = true }
+js-sys = { version = "=0.3.105", optional = true }
+wasm-bindgen-futures = { version = "=0.4.78", optional = true }
+web-sys = { version = "=0.3.105", optional = true, features = [
     "AbortController",
     "AbortSignal",
     "ReadableStream",
