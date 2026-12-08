@@ -101,12 +101,40 @@ planes already selected for that draw.
 Renderer context hooks for output, AO/GI, UV/LOD and high-precision matrices
 retain the source root identity/version and construction lifetime. Context
 replacement can select a new graph while earlier queued work keeps its accepted
-uniforms and compute allocation. Material-specific `contextNode` and authored
-`lightsNode` remain outside this shared geometry setup profile.
+uniforms and compute allocation.
 
 The context and clipping source suites include custom/lazy geometry cases plus
 native scene-pass captures that dispatch compute before drawing, preserve
 per-render context and plane values, and release the accepted captures.
+
+## Material contexts and authored lighting
+
+Basic, Standard and Physical node materials with custom or lazy geometry setup
+can also use material-local `contextNode` hooks and explicit `lightsNode`
+graphs. Material contexts take precedence over renderer contexts, including
+nested UV/LOD selection, AO/GI and output transforms. Explicit lighting retains
+its source light and contributor identities, independent of scene membership,
+visibility/layers or the ordinary scene/material lighting enable flags.
+
+The source material cache controls reconstruction. Unversioned context or light
+replacement keeps a warm render object's previously selected graph. Material
+invalidation rechecks the source graph key; changing only a hook closure does
+not change that key even if the same context's version advances. Replace the
+context node, change an application cache key, or dispose the material when a
+different construction is required, following the pinned renderer's behavior.
+Live uniform values continue to update without rerunning geometry setup.
+
+AO/GI construction hooks can replace the explicit light graph before the source
+material selects it. The native owner validates the actual constructed lighting
+context. Later before/current node callbacks retain the current draw's chosen
+context and lights while their material edits affect subsequent construction.
+Queued compute and draws keep their accepted uniforms and share the same storage
+allocation; later CPU edits cannot rewrite those accepted packets.
+
+The context suite compares source shaders, builder reuse, disposal, uniform
+bytes and callback transitions. Geometry-renderer tests also cover cold and
+precompiled paths with actual recorded compute and graphics submissions. These
+checks do not establish rasterized pixel parity or a measured performance gain.
 
 ## Physical transmission on generated geometry
 

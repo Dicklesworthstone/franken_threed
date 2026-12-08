@@ -850,7 +850,9 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
   }
   function authoredLightsNode(material) {
     if (material.lightsNode == null || material.fragmentNode != null || !lightingMaterial(material)) return null;
-    const node = material.lightsNode;
+    return inspectAuthoredLightsNode(material.lightsNode);
+  }
+  function inspectAuthoredLightsNode(node) {
     if (!(node instanceof three.LightsNode) || Object.getPrototypeOf(node) !== three.LightsNode.prototype ||
         ['getScope', 'getLights', 'getBuiltinLights', 'setup', 'setupLightsNode', 'setupDirectLight', 'setupDirectRectAreaLight']
           .some(key => node[key] !== three.LightsNode.prototype[key]))
@@ -1766,7 +1768,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
           !instanceExtension && object.count > 1 && object.morphTexture != null) || !materialProfile && object.receiveShadow ||
         !materialProfile && prepared.transparent || prepared.wireframe && (!extension || namedGeometry) || !materialProfile && prepared.useTransmission ||
         !extension && !geometrySetup && prepared.lights !== true || prepared.isShadowPassMaterial === true ||
-        (geometrySetup ? ['lightsNode', 'contextNode'] : extension ? ['geometryNode', 'lightsNode', 'contextNode']
+        (geometrySetup ? [] : extension ? ['geometryNode', 'lightsNode', 'contextNode']
           : [...GRAPH_SLOTS, 'contextNode']).some(name => prepared[name] != null) ||
         !materialProfile && [...MATERIAL_MAPS].some(name => prepared[name] != null) ||
         Object.values(Object.getOwnPropertyDescriptors(material)).some(property => property.enumerable && !Object.hasOwn(property, 'value')) ||
@@ -2089,6 +2091,10 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       state.mrtSignature = inspectThreeMRT(three, renderer, prepared)?.key ?? null;
       state.rendererContextSignature = inspectRendererContext();
       state.rendererContextCache = inspectRendererContext('GRAPH', false);
+      if (state.sharedBuilder?.geometrySetup) {
+        state.pipelineSignature = inspectThreePipelineContext(three, renderer, material, object, effects);
+        state.lightSignature = lightingSignature(prepared, state.lights);
+      }
       state.clippingSignature = inspectThreeNodeClipping(three, context, maxNodes, fail);
       state.sharedClippingKey = construction.clippingKey;
       return record.entry.descriptor;
@@ -2131,12 +2137,14 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     const retainedBuilder = sourceKey && (sourceKey.entry?.sharedBuilder ?? sharedBuilders.get(sourceKey.key));
     const sourceMaterialProfile = !!extension || sourceKey?.materialProfile === true;
     const preparedMaterial = inspect(material, object, context, retainedBuilder?.preparedPrototype ?? null);
-    const lights = sourceLights(preparedMaterial, context, sourceMaterialProfile), environment = sourceEnvironment(preparedMaterial, context);
-    const lightKey = lightingSignature(preparedMaterial, lights);
+    let lights = sourceLights(preparedMaterial, context, sourceMaterialProfile);
+    const environment = sourceEnvironment(preparedMaterial, context);
+    let lightKey = lightingSignature(preparedMaterial, lights);
     const instances = inspectInstances(object), instanceSignature = instances?.signature ?? null;
     const batchSignature = inspectThreeNativeBatch(three, object, fail);
     const skinSignature = inspectSkinning(object);
-    const morphSignature = inspectMorphs(object), pipelineSignature = inspectThreePipelineContext(three, renderer, material, object, effects);
+    const morphSignature = inspectMorphs(object);
+    let pipelineSignature = inspectThreePipelineContext(three, renderer, material, object, effects);
     let rendererContextSignature = inspectRendererContext();
     let rendererContextCache = inspectRendererContext('GRAPH', false);
     const construction = sharedConstruction(material, preparedMaterial, object, context, lights, rendererContextSignature,
@@ -2191,6 +2199,14 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       // keeping capture's checks for later callback mutations.
       previousState.rendererContextSignature = rendererContextSignature;
       previousState.rendererContextCache = rendererContextCache;
+      if (construction.geometrySetup) {
+        // Material contexts and explicit lights belong to the source material
+        // key. A warm RenderObject keeps its constructed nodes until that key
+        // is checked; acknowledge live metadata without selecting new lights
+        // or replaying the retained geometry constructor.
+        previousState.pipelineSignature = pipelineSignature;
+        previousState.lightSignature = lightingSignature(preparedMaterial, previousState.lights);
+      }
       previousState.clippingSignature = clippingKey;
       previousState.sharedClippingKey = construction.clippingKey;
       return previous.descriptor;
@@ -2300,7 +2316,8 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     for (const entry of entries) for (const node of entry.pmremNodes) assertEnvironmentVersion(node.value);
     const builder = sharedBuilder?.builder ?? new three.WGSLNodeBuilder(object, renderer);
     const captureShadowGraphs = sharedBuilder?.captureShadowGraphs ?? captureThreeNativeShadowGraphs(three, builder);
-    const authored = authoredLightsNode(preparedMaterial);
+    let authored = sharedBuilder ? sharedBuilder.authoredLights : authoredLightsNode(preparedMaterial);
+    if (sharedBuilder?.geometrySetup) lights = sharedBuilder.lights;
     const environmentNode = sharedBuilder ? sharedBuilder.environmentNode : sourceMaterialProfile ? sceneEnvironmentNode(context.scene)
       : environmentGraph(preparedMaterial, context) || environmentNodeFor(environment);
     let graphicsNode = sharedBuilder?.graphicsNode;
@@ -2337,7 +2354,23 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
           !sharedConstruction(material, preparedMaterial, object, context, lights, rendererContextSignature, true, true)?.geometrySetup))
         fail('STORAGE', 'Custom geometry setup must retain its selected source geometry and deformation layout');
       graphicsNode = node => node.isComputeNode || !computeChildren.has(node) || graphicsNodes.has(node) || generatedNodes.has(node);
+      if (construction?.geometrySetup) {
+        // setupMaterialLightings invokes AO/GI hooks before selecting the
+        // material's LightsNode. Those hooks can replace that node. Inspect
+        // the lighting context actually built by the source, not the input
+        // observed before construction or a later pending material graph.
+        const contexts = [...builder.nodes].filter(node => Object.getPrototypeOf(node) === three.LightingContextNode.prototype &&
+          node.node instanceof three.LightsNode);
+        if (contexts.length === 1) {
+          const selected = contexts[0].node;
+          authored = selected === construction.lightsNode ? null : inspectAuthoredLightsNode(selected);
+          lights = selected.getBuiltinLights().flatMap(input => input instanceof three.Light ? [input]
+            : input.isAnalyticLightNode === true ? [input.light] : []).sort((a, b) => a.id - b.id);
+          lightSignature(lights);
+        }
+      }
       if (construction) sharedBuilder = {key: sharedKey, builder, captureShadowGraphs, environmentNode, graphicsNode,
+        authoredLights: authored, lights,
         preparedPrototype: materialPrototype(preparedMaterial), geometrySetup: construction.geometrySetup,
         materialProfile: construction.materialProfile, sourceClipping, references: 0};
     }
@@ -2361,7 +2394,9 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       fail('CHANGED', 'Native backdrop graphs changed during source construction');
     if (inspectThreeNodeClipping(three, context, maxNodes, fail) !== clippingKey)
       fail('CHANGED', 'Native clipping layout changed during source graph construction');
-    if (lightingSignature(currentPrepared, sourceLights(currentPrepared, context, sourceMaterialProfile)) !== lightKey)
+    if (construction?.geometrySetup)
+      lightKey = lightingSignature(currentPrepared, lights);
+    else if (lightingSignature(currentPrepared, sourceLights(currentPrepared, context, sourceMaterialProfile)) !== lightKey)
       fail('CHANGED', 'Native light selection or registration changed during source graph construction');
     // Initial source setup has generated its atlas. Later versions are
     // prepared at a source-ordered boundary outside draw resource capture.
@@ -2419,7 +2454,9 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     // resulting identity/version on the next RenderObject comparison.
     rendererContextSignature = acceptedRendererContext;
     rendererContextCache = inspectRendererContext('CHANGED', false);
-    if (inspectThreePipelineContext(three, renderer, material, object, effects) !== pipelineSignature)
+    const acceptedPipelineContext = inspectThreePipelineContext(three, renderer, material, object, effects);
+    if (construction?.geometrySetup) pipelineSignature = acceptedPipelineContext;
+    else if (acceptedPipelineContext !== pipelineSignature)
       fail('CHANGED', 'Native material context changed during source graph construction');
     if (bindings.length > Math.min(maxBindGroups, renderer._device?.limits?.maxBindGroups ?? 4))
       fail('LIMIT', 'Native node graph exceeds its bind group budget');
@@ -2961,6 +2998,13 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     // edits during a successful update affect the following draw, while this
     // draw keeps the selected graph and the remaining source update nodes.
     state.rendererContextSignature = signature; state.rendererContextCache = cache;
+    if (state.sharedBuilder.geometrySetup) {
+      // Material-local construction inputs follow the same selected draw
+      // boundary. Source callbacks may change the next material key without
+      // replacing this draw's already constructed context or analytic nodes.
+      state.pipelineSignature = inspectThreePipelineContext(three, renderer, state.material, state.object, effects);
+      state.lightSignature = lightingSignature(prepareMaterial(state.material, state.preparedPrototype), state.lights);
+    }
   }
   function checkFog(state, context) {
     // Shared source render-object invalidation owns material-profile fog selection.

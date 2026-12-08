@@ -1019,16 +1019,102 @@ test(`${custom ? 'custom' : 'lazy'} geometry morph construction follows source t
   assert.equal(actual.initializations, 0); assert.equal(candidate.computes.length, 0);
 });
 
-test('shaded geometry compute keeps unsupported material context and authored lights outside its profile', async t => {
+test('shaded geometry compute rejects malformed material contexts and overridden light setup before construction', async t => {
   for (const feature of ['material context', 'authored lights']) {
     const f = shadedGeometry(t, fixture(t, {background: false}), 'combined', T.MeshPhysicalNodeMaterial);
     const state = customGeneratedGeometry(f);
-    if (feature === 'material context') f.material.contextNode = N.builtinAOContext(N.float(.5));
-    else f.material.lightsNode = N.lights([]);
+    if (feature === 'material context') f.material.contextNode = N.context({getAO: 1});
+    else { f.material.lightsNode = N.lights([]); f.material.lightsNode.setup = () => { throw new Error('unexpected light setup'); }; }
     await f.renderer.init();
-    assert.throws(() => compileGeometry(f), {code: 'THREE_NODE_PROGRAM_STORAGE'}, feature);
+    assert.throws(() => compileGeometry(f), {code: feature === 'material context' ? 'THREE_NODE_PROGRAM_PASS' : 'THREE_NODE_PROGRAM_GRAPH'}, feature);
     assert.equal(state.builds, 0); assert.equal(state.initializations, 0); assert.equal(f.computes.length, 0);
   }
+});
+
+for (const custom of [false, true]) for (const precompile of [false, true])
+test(`${custom ? 'custom' : 'lazy'} authored lighting and material contexts preserve queued compute draws with precompile=${precompile}`, async t => {
+  const reference = shadedGeometry(t, fixture(t, {background: false}), 'none');
+  const candidate = shadedGeometry(t, fixture(t, {background: false}), 'none');
+  const states = [reference, candidate].map(f => {
+    const state = inheritedKernel(f, 'frame'); state.setups = 0; state.trace = [];
+    if (custom) state.kernel.setup = function (builder) {
+      if (builder.object) state.setups++;
+      return T.ComputeNode.prototype.setup.call(this, builder);
+    };
+    else f.material.geometryNode = N.Fn(() => { state.setups++; return state.kernel; })();
+    const ao = N.uniform(.375).setName('geometryMaterialOcclusion');
+    const gi = N.uniform(new T.Vector3(.1875, .3125, .5625)).setName('geometryMaterialIrradiance');
+    const gain = N.uniform(.625).setName('geometryMaterialOutput').onObjectUpdate(frame => {
+      assert.equal(frame.renderer, f.renderer); assert.equal(frame.material, f.material); assert.equal(frame.object, f.object);
+      state.trace.push(['output', gain.value]); return gain.value;
+    });
+    f.renderer.contextNode = N.builtinAOContext(N.uniform(.125).setName('ignoredGeometryRendererAO'));
+    f.material.contextNode = N.context({getAO: () => ao, getOutput: output => N.vec4(output.rgb.mul(gain), output.a)});
+    f.material.lightsNode = N.lights([new T.IrradianceNode(gi)]);
+    f.renderer.lighting.enabled = false; f.material.lights = false;
+    state.observe = (stage, frame) => state.trace.push([stage, frame.object === null ? 'compute' : 'draw']);
+    return Object.assign(state, {ao, gi, gain});
+  });
+  const [expected, actual] = states;
+  await reference.renderer.init(); await candidate.renderer.init();
+  const source = sourceGeometryPrograms(t, reference), initialized = new WeakSet(), sourceDispatches = [];
+  source.nodes.nodeFrame = reference.renderer._nodes.nodeFrame;
+  reference.renderer.compute = node => {
+    const frame = source.nodes.nodeFrame, previous = frame.renderId; frame.renderId = ++reference.renderer.info.calls;
+    try {
+      if (!initialized.has(node)) { initialized.add(node); node.onInitFunction?.call(node, {renderer: reference.renderer}); }
+      source.nodes.updateBeforeForCompute(node); source.nodes.updateForCompute(node);
+      sourceDispatches.push(node); source.nodes.updateAfterForCompute(node);
+    } finally { frame.renderId = previous; }
+  };
+  const sourcePhase = compilation => {
+    source.nodes.nodeFrame.renderId = ++reference.renderer.info.calls;
+    return source.passes(object => {
+      const selected = source.use(object);
+      source.nodes.updateBefore(selected.owner); source.nodes.updateForRender(selected.owner); source.nodes.updateAfter(selected.owner);
+      return selected;
+    }, compilation)[0];
+  };
+  let steps = 0;
+  candidate.device.onCompute = pass => new Float32Array(storage(pass)[0].data).fill(++steps * .25);
+  if (precompile) {
+    sourcePhase(true); await candidate.renderer.compileAsync(candidate.scene, candidate.camera);
+    assert.equal(draws(candidate).length, 0);
+  }
+  const firstSource = sourcePhase(false); candidate.renderer.render(candidate.scene, candidate.camera);
+  for (const [f, state] of [[reference, expected], [candidate, actual]]) {
+    state.ao.value = .8125; state.gi.value.set(.21875, .46875, .71875); state.gain.value = .875;
+    f.material.contextNode = N.builtinAOContext(N.uniform(.9375).setName('pendingGeometryAO'));
+    f.material.lightsNode = N.lights([new T.IrradianceNode(N.vec3(.9375))]);
+    state.nextStep = .5; f.renderer._nodes.nodeFrame.update();
+  }
+  const warmSource = sourcePhase(false); candidate.renderer.render(candidate.scene, candidate.camera);
+  actual.ao.value = actual.gain.value = actual.nextStep = 99; actual.gi.value.setScalar(99);
+  await drain(candidate.renderer); await candidate.renderer.waitForGPU();
+  const accepted = packets(candidate), submitted = draws(candidate), canonical = code => code.replace(/NodeBuffer_\d+/g, 'NodeBuffer');
+  assert.equal(accepted.length, 2); assert.equal(submitted.length, 2);
+  assert.equal(actual.setups, expected.setups); assert.equal(actual.setups, 1);
+  assert.equal(firstSource.state, warmSource.state);
+  assert.equal(accepted[0].binding.nodeProgram, accepted[1].binding.nodeProgram);
+  assert.deepEqual(actual.trace, expected.trace, 'source NodeFrame preserves compute and authored lighting update order');
+  assert.equal(candidate.computes.length, sourceDispatches.length); assert.equal(candidate.computes.length, 2);
+  assert.equal(actual.initializations, 1); assert.equal(actual.initializations, expected.initializations);
+  for (const [index, sourceState] of [firstSource.state, warmSource.state].entries()) {
+    const program = accepted[index].binding.nodeProgram;
+    assert.equal(canonical(program.vertex), canonical(sourceState.vertexShader));
+    assert.equal(canonical(program.fragment), canonical(sourceState.fragmentShader));
+    assert.doesNotMatch(program.fragment, /ignoredGeometryRendererAO/);
+    assert.doesNotMatch(program.fragment, /pendingGeometryAO/, 'unversioned replacements retain the selected source graph');
+    const uniforms = accepted[index].nodeUniforms.flatMap(bytes => [...new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4)]);
+    assert.ok(uniforms.includes(index ? .8125 : .375)); assert.ok(uniforms.includes(index ? .875 : .625));
+    assert.ok(uniforms.includes(index ? .21875 : .1875)); assert.ok(!uniforms.includes(99));
+  }
+  const compute = source.nodes.getForCompute(expected.kernel), gpu = storage(candidate.computes[0])[0];
+  assert.equal(canonical(candidate.computes[0].pipeline.compute.module.code), canonical(compute.computeShader));
+  assert.ok(candidate.computes.every(pass => storage(pass)[0] === gpu));
+  assert.deepEqual(submitted.map(draw => new Float32Array(draw.contents.get(gpu).buffer)[0]), [.25, .5]);
+  assert.ok(actual.attribute.array.every(value => value === 0));
+  assert.equal(candidate.renderer._nodeCaptureBytes, 0);
 });
 
 for (const kind of ['InstancedMesh', 'SkinnedMesh'])
