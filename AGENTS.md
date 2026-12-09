@@ -1102,28 +1102,32 @@ Updated 2026-12-08:
 - **Plan & contracts:** `COMPREHENSIVE_PLAN_FOR_THE_DESIGN_OF_FRANKENTHREED.md`,
   `AGENTS.md`, `README.md`, `DEPENDENCY_ADMISSION.md`, `UPGRADE_LOG.md`,
   `rust-toolchain.toml` (`nightly-2026-08-31`).
-- **Rust workspace (`crates/`):** All 11 crates exist and compile (`92,321`
-  workspace Rust lines + `1,409` charged Asupersync host lines = `93,730 /
-  245,000` ceiling; `151,270` headroom). **Epic `F3D-15a` (`7k8.1..7k8.5`) is
-  closed:** `f3d-shader` (`10,816 / 30,000` lines, `36.1%`, `F3D-15b`+`F3D-16`
-  forecast `23k–29k / 30k` in `crates/f3d-shader/CONTRACT.md`; `no_std + alloc`
-  and `serde,naga-glsl` verified) ships a token/AST ESSL 1.00/3.00 preprocessor,
-  semantic normalizer (incl. array `@location` sizing, `bvecN`/indexed `bool[N]`
-  `std140` lowering, constant-indexed sampler-array scalarization for
-  `USE_SHADOWMAP`, matrix vertex-input column splitting for `USE_INSTANCING`) +
-  explicit coordinate-system & interface conventions (`essl/conventions.rs`), H1
-  `MeshToonNodeMaterial` TSL lowering (`toon_node.rs`), cross-stage linker,
-  mapped chunk/line diagnostics, and `naga = "=31.0.1"` bridge (nested uniform
-  struct `@align(16)` restoration + mip-0 `textureSampleCompareLevel` lowering;
-  `22/22` Rust tests, `0` warnings; wired into `f3d-cli` via `compile-essl`
-  incl. `--shaderlib` and `lower-toon`, `7/7` tests; wired into `f3d-conformance`
-  `5`-check suite, `9/9` tests).
+- **Rust workspace (`crates/`):** All 11 crates exist and compile (`93,995`
+  workspace Rust lines + `1,409` charged Asupersync host lines = `95,404 /
+  245,000` ceiling; `149,596` headroom). **Epic `F3D-15a` (`7k8.1..7k8.5`) is
+  closed:** `f3d-shader` (`12,426 / 30,000` lines, `41.4%`, `F3D-15b`+`F3D-16`
+  forecast `24k–30k / 30k` in `crates/f3d-shader/CONTRACT.md`; `no_std + alloc`
+  and `serde,naga-glsl` verified) ships a token/AST ESSL 1.00/3.00 preprocessor
+  (incl. `USE_SKINNING` vertex prelude & comment/string-aware JS export parser),
+  semantic normalizer (incl. array `@location` sizing & explicit-slot collision
+  rejection, `bvecN` component / multi-dim `bool[M][N]` / `.length()` `std140`
+  lowering, scope/struct-shadow-aware constant-indexed 1D sampler-array
+  scalarization for `USE_SHADOWMAP`, matrix vertex-input column splitting for
+  `USE_INSTANCING`) + explicit coordinate-system & interface conventions
+  (`essl/conventions.rs`), H1 `MeshToonNodeMaterial` TSL lowering
+  (`toon_node.rs`), cross-stage linker, mapped chunk/line diagnostics, and
+  `naga = "=31.0.1"` bridge (nested uniform struct `@align(16)` restoration,
+  mip-0 `textureSampleCompareLevel` lowering, and sound fragment-stage
+  `if`-branch derivative hoisting → `dpdx`/`dpdy` + `textureSampleGrad` for pure
+  invariant coords; `24/24` Rust tests, `0` warnings; wired into `f3d-cli` via
+  `compile-essl` incl. position-independent `--shaderlib` & `lower-toon`,
+  `7/7` tests; wired into `f3d-conformance` `5`-check suite, `9/9` tests).
   Verified live on **both Chrome 158 (Dawn Metal-3) and Safari 27.0.1 (WebKit
-  Metal)**: `26/27` expanded `ShaderLib` corpus programs (`27/27` vertex,
-  `53/54` modules, covering all `18/18` pinned r186 `ShaderLib/*.glsl.js` files
-  incl. `meshphong_shadow_dir1`, `meshphong_instanced_shadow`, `shadow_pcf_dir1`;
-  only `shadow_dir1` `SHADOWMAP_TYPE_BASIC` RGBA `textureSample` inside
-  non-uniform `if` remains for `F3D-15b.1` derivative hoisting), `12/12` `15a.1`
+  Metal)**: **`33/33` expanded `ShaderLib` corpus programs (`66/66` modules,
+  `0` uncaptured errors)** covering all `18/18` pinned r186 `ShaderLib/*.glsl.js`
+  files incl. basic/PCF/VSM shadows, multi-light dir+spot+point+hemi shadows,
+  `USE_SKINNING`, tangent-space PBR maps, sheen/iridescence, clearcoat, and
+  instancing, plus `12/12` `15a.1`
   `ShaderLib` compiles, `7/7` `15a.4` convention GPU
   draws, `4/4` `15a.3` H1 toon compiles + `3/3` differential scenes vs
   `THREE.WebGPURenderer` (`maxDiff <= 1`, `0%`), and `15/15` `15a.2` H2 compiles

@@ -4,7 +4,7 @@
 //! Enabled natively at build time (`f3d-cli`) and gated behind `feature = "naga-glsl"`
 //! so deployed Wasm runtimes pay zero bytes unless reachable dynamic shaders require it.
 
-use alloc::collections::BTreeSet;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -77,6 +77,9 @@ pub fn translate_glsl_to_wgsl(
         })?;
 
     lower_depth_compare_to_level_zero(&mut module);
+    if stage == ShaderStage::Fragment {
+        hoist_if_image_sample_derivatives(&mut module);
+    }
 
     let mut validator = naga::valid::Validator::new(
         naga::valid::ValidationFlags::all(),
@@ -144,6 +147,878 @@ fn lower_depth_compare_to_level_zero(module: &mut naga::Module) {
     }
     for ep in &mut module.entry_points {
         rewrite_fn(&mut ep.function);
+    }
+}
+
+#[derive(Default)]
+struct MutatedVars {
+    locals: BTreeSet<usize>,
+    globals: BTreeSet<usize>,
+    args: BTreeSet<u32>,
+    all_non_uniform_globals: bool,
+}
+
+enum VarRoot {
+    Local(usize),
+    Global(usize),
+    Arg(u32),
+}
+
+fn pointer_root_var(
+    mut expr: naga::Handle<naga::Expression>,
+    expressions: &naga::Arena<naga::Expression>,
+) -> Option<VarRoot> {
+    loop {
+        match expressions[expr] {
+            naga::Expression::LocalVariable(lv) => return Some(VarRoot::Local(lv.index())),
+            naga::Expression::GlobalVariable(gv) => return Some(VarRoot::Global(gv.index())),
+            naga::Expression::FunctionArgument(idx) => return Some(VarRoot::Arg(idx)),
+            naga::Expression::Access { base, .. } | naga::Expression::AccessIndex { base, .. } => {
+                expr = base;
+            }
+            _ => return None,
+        }
+    }
+}
+
+impl MutatedVars {
+    fn mark(&mut self, root: VarRoot) {
+        match root {
+            VarRoot::Local(i) => {
+                self.locals.insert(i);
+            }
+            VarRoot::Global(i) => {
+                self.globals.insert(i);
+            }
+            VarRoot::Arg(i) => {
+                self.args.insert(i);
+            }
+        }
+    }
+}
+
+fn collect_mutated_vars_block(
+    block: &naga::Block,
+    expressions: &naga::Arena<naga::Expression>,
+    out: &mut MutatedVars,
+) {
+    for stmt in block.iter() {
+        match stmt {
+            naga::Statement::Block(inner) => collect_mutated_vars_block(inner, expressions, out),
+            naga::Statement::If { accept, reject, .. } => {
+                collect_mutated_vars_block(accept, expressions, out);
+                collect_mutated_vars_block(reject, expressions, out);
+            }
+            naga::Statement::Switch { cases, .. } => {
+                for c in cases {
+                    collect_mutated_vars_block(&c.body, expressions, out);
+                }
+            }
+            naga::Statement::Loop {
+                body, continuing, ..
+            } => {
+                collect_mutated_vars_block(body, expressions, out);
+                collect_mutated_vars_block(continuing, expressions, out);
+            }
+            naga::Statement::Store { pointer, .. } | naga::Statement::Atomic { pointer, .. } => {
+                if let Some(root) = pointer_root_var(*pointer, expressions) {
+                    out.mark(root);
+                }
+            }
+            naga::Statement::Call { arguments, .. } => {
+                // Conservatively assume any called function may write non-uniform globals and
+                // any variable/parameter passed by pointer (`out` / `inout`).
+                out.all_non_uniform_globals = true;
+                for &arg in arguments {
+                    if let Some(root) = pointer_root_var(arg, expressions) {
+                        out.mark(root);
+                    }
+                }
+            }
+            naga::Statement::Emit(_)
+            | naga::Statement::Break
+            | naga::Statement::Continue
+            | naga::Statement::Return { .. }
+            | naga::Statement::Kill
+            | naga::Statement::ControlBarrier(_)
+            | naga::Statement::MemoryBarrier(_)
+            | naga::Statement::ImageStore { .. } => {}
+            _ => {
+                out.all_non_uniform_globals = true;
+            }
+        }
+    }
+}
+
+fn is_grad_eligible_image(
+    image_expr: naga::Handle<naga::Expression>,
+    func: &naga::Function,
+    types: &naga::UniqueArena<naga::Type>,
+    globals: &naga::Arena<naga::GlobalVariable>,
+) -> bool {
+    let ty = match func.expressions[image_expr] {
+        naga::Expression::GlobalVariable(gv) => globals[gv].ty,
+        naga::Expression::FunctionArgument(idx) => {
+            let Some(arg) = func.arguments.get(idx as usize) else {
+                return false;
+            };
+            arg.ty
+        }
+        _ => return false,
+    };
+    matches!(
+        types[ty].inner,
+        naga::TypeInner::Image {
+            dim: naga::ImageDimension::D2 | naga::ImageDimension::D3 | naga::ImageDimension::Cube,
+            class: naga::ImageClass::Sampled {
+                kind: naga::ScalarKind::Float,
+                multi: false,
+            },
+            ..
+        }
+    )
+}
+
+fn is_pure_invariant_coord(
+    expr: naga::Handle<naga::Expression>,
+    expressions: &naga::Arena<naga::Expression>,
+    globals: &naga::Arena<naga::GlobalVariable>,
+    mutated: &MutatedVars,
+) -> bool {
+    match expressions[expr] {
+        naga::Expression::Literal(_)
+        | naga::Expression::Constant(_)
+        | naga::Expression::Override(_)
+        | naga::Expression::ZeroValue(_) => true,
+        naga::Expression::FunctionArgument(idx) => !mutated.args.contains(&idx),
+        naga::Expression::LocalVariable(lv) => !mutated.locals.contains(&lv.index()),
+        naga::Expression::GlobalVariable(gv) => {
+            globals[gv].space == naga::AddressSpace::Uniform
+                || (!mutated.all_non_uniform_globals && !mutated.globals.contains(&gv.index()))
+        }
+        naga::Expression::Load { pointer } => {
+            is_pure_invariant_coord(pointer, expressions, globals, mutated)
+        }
+        naga::Expression::AccessIndex { base, .. } => {
+            is_pure_invariant_coord(base, expressions, globals, mutated)
+        }
+        naga::Expression::Swizzle { vector, .. } => {
+            is_pure_invariant_coord(vector, expressions, globals, mutated)
+        }
+        naga::Expression::Splat { value, .. } => {
+            is_pure_invariant_coord(value, expressions, globals, mutated)
+        }
+        naga::Expression::Unary { expr: inner, .. }
+        | naga::Expression::As { expr: inner, .. }
+        | naga::Expression::Relational {
+            argument: inner, ..
+        } => is_pure_invariant_coord(inner, expressions, globals, mutated),
+        naga::Expression::Binary { op, left, right } => {
+            !matches!(
+                op,
+                naga::BinaryOperator::Divide | naga::BinaryOperator::Modulo
+            ) && is_pure_invariant_coord(left, expressions, globals, mutated)
+                && is_pure_invariant_coord(right, expressions, globals, mutated)
+        }
+        naga::Expression::Compose { ref components, .. } => components
+            .iter()
+            .all(|&c| is_pure_invariant_coord(c, expressions, globals, mutated)),
+        naga::Expression::Select {
+            condition,
+            accept,
+            reject,
+        } => {
+            is_pure_invariant_coord(condition, expressions, globals, mutated)
+                && is_pure_invariant_coord(accept, expressions, globals, mutated)
+                && is_pure_invariant_coord(reject, expressions, globals, mutated)
+        }
+        _ => false,
+    }
+}
+
+fn collect_hoistable_samples_block(
+    block: &naga::Block,
+    func: &naga::Function,
+    types: &naga::UniqueArena<naga::Type>,
+    globals: &naga::Arena<naga::GlobalVariable>,
+    mutated: &MutatedVars,
+    out: &mut Vec<(naga::Handle<naga::Expression>, naga::Handle<naga::Expression>)>,
+) {
+    for stmt in block.iter() {
+        match stmt {
+            naga::Statement::Emit(range) => {
+                for h in range.clone() {
+                    if let naga::Expression::ImageSample {
+                        image,
+                        gather: None,
+                        coordinate,
+                        level: naga::SampleLevel::Auto,
+                        depth_ref: None,
+                        clamp_to_edge: false,
+                        ..
+                    } = func.expressions[h]
+                        && is_grad_eligible_image(image, func, types, globals)
+                        && is_pure_invariant_coord(coordinate, &func.expressions, globals, mutated)
+                    {
+                        out.push((h, coordinate));
+                    }
+                }
+            }
+            naga::Statement::Block(inner) => {
+                collect_hoistable_samples_block(inner, func, types, globals, mutated, out);
+            }
+            naga::Statement::If { accept, reject, .. } => {
+                collect_hoistable_samples_block(accept, func, types, globals, mutated, out);
+                collect_hoistable_samples_block(reject, func, types, globals, mutated, out);
+            }
+            naga::Statement::Switch { cases, .. } => {
+                for c in cases {
+                    collect_hoistable_samples_block(&c.body, func, types, globals, mutated, out);
+                }
+            }
+            naga::Statement::Loop {
+                body, continuing, ..
+            } => {
+                collect_hoistable_samples_block(body, func, types, globals, mutated, out);
+                collect_hoistable_samples_block(continuing, func, types, globals, mutated, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn clone_pure_coord(
+    orig: naga::Handle<naga::Expression>,
+    expressions: &mut naga::Arena<naga::Expression>,
+    memo: &mut BTreeMap<usize, naga::Handle<naga::Expression>>,
+    emitted_bounds: &mut Option<(
+        naga::Handle<naga::Expression>,
+        naga::Handle<naga::Expression>,
+    )>,
+) -> naga::Handle<naga::Expression> {
+    if let Some(&cached) = memo.get(&orig.index()) {
+        return cached;
+    }
+    let span = expressions.get_span(orig);
+    let cloned = match expressions[orig].clone() {
+        naga::Expression::Literal(_)
+        | naga::Expression::Constant(_)
+        | naga::Expression::Override(_)
+        | naga::Expression::ZeroValue(_)
+        | naga::Expression::FunctionArgument(_)
+        | naga::Expression::LocalVariable(_)
+        | naga::Expression::GlobalVariable(_) => {
+            // Never inside `Statement::Emit`; reuse the pre-existing handle directly.
+            memo.insert(orig.index(), orig);
+            return orig;
+        }
+        naga::Expression::Load { pointer } => {
+            let p = clone_pure_coord(pointer, expressions, memo, emitted_bounds);
+            naga::Expression::Load { pointer: p }
+        }
+        naga::Expression::AccessIndex { base, index } => {
+            let b = clone_pure_coord(base, expressions, memo, emitted_bounds);
+            naga::Expression::AccessIndex { base: b, index }
+        }
+        naga::Expression::Swizzle {
+            size,
+            vector,
+            pattern,
+        } => {
+            let v = clone_pure_coord(vector, expressions, memo, emitted_bounds);
+            naga::Expression::Swizzle {
+                size,
+                vector: v,
+                pattern,
+            }
+        }
+        naga::Expression::Splat { size, value } => {
+            let v = clone_pure_coord(value, expressions, memo, emitted_bounds);
+            naga::Expression::Splat { size, value: v }
+        }
+        naga::Expression::Unary { op, expr } => {
+            let e = clone_pure_coord(expr, expressions, memo, emitted_bounds);
+            naga::Expression::Unary { op, expr: e }
+        }
+        naga::Expression::As { expr, target } => {
+            let e = clone_pure_coord(expr, expressions, memo, emitted_bounds);
+            naga::Expression::As { expr: e, target }
+        }
+        naga::Expression::Relational { fun, argument } => {
+            let a = clone_pure_coord(argument, expressions, memo, emitted_bounds);
+            naga::Expression::Relational { fun, argument: a }
+        }
+        naga::Expression::Binary { op, left, right } => {
+            let l = clone_pure_coord(left, expressions, memo, emitted_bounds);
+            let r = clone_pure_coord(right, expressions, memo, emitted_bounds);
+            naga::Expression::Binary {
+                op,
+                left: l,
+                right: r,
+            }
+        }
+        naga::Expression::Compose { ty, components } => {
+            let new_comps = components
+                .into_iter()
+                .map(|c| clone_pure_coord(c, expressions, memo, emitted_bounds))
+                .collect();
+            naga::Expression::Compose {
+                ty,
+                components: new_comps,
+            }
+        }
+        naga::Expression::Select {
+            condition,
+            accept,
+            reject,
+        } => {
+            let c = clone_pure_coord(condition, expressions, memo, emitted_bounds);
+            let a = clone_pure_coord(accept, expressions, memo, emitted_bounds);
+            let r = clone_pure_coord(reject, expressions, memo, emitted_bounds);
+            naga::Expression::Select {
+                condition: c,
+                accept: a,
+                reject: r,
+            }
+        }
+        other => other,
+    };
+    let h = expressions.append(cloned, span);
+    match emitted_bounds {
+        Some((_, last)) => *last = h,
+        None => *emitted_bounds = Some((h, h)),
+    }
+    memo.insert(orig.index(), h);
+    h
+}
+
+fn hoist_block_uniform_ifs(
+    block: naga::Block,
+    func: &mut naga::Function,
+    types: &naga::UniqueArena<naga::Type>,
+    globals: &naga::Arena<naga::GlobalVariable>,
+    hoisted_any: &mut bool,
+) -> naga::Block {
+    let mut out = naga::Block::with_capacity(block.len());
+    for (stmt, span) in block.span_into_iter() {
+        match stmt {
+            naga::Statement::Block(inner) => {
+                let rewritten = hoist_block_uniform_ifs(inner, func, types, globals, hoisted_any);
+                out.push(naga::Statement::Block(rewritten), span);
+            }
+            naga::Statement::If {
+                condition,
+                accept,
+                reject,
+            } => {
+                let mut mutated = MutatedVars::default();
+                collect_mutated_vars_block(&accept, &func.expressions, &mut mutated);
+                collect_mutated_vars_block(&reject, &func.expressions, &mut mutated);
+
+                let mut samples = Vec::new();
+                collect_hoistable_samples_block(
+                    &accept,
+                    func,
+                    types,
+                    globals,
+                    &mut mutated,
+                    &mut samples,
+                );
+                collect_hoistable_samples_block(
+                    &reject,
+                    func,
+                    types,
+                    globals,
+                    &mut mutated,
+                    &mut samples,
+                );
+
+                if !samples.is_empty() {
+                    let mut memo = BTreeMap::new();
+                    let mut deriv_memo: BTreeMap<
+                        usize,
+                        (
+                            naga::Handle<naga::Expression>,
+                            naga::Handle<naga::Expression>,
+                        ),
+                    > = BTreeMap::new();
+                    let mut bounds = None;
+                    let mut rewrites = Vec::with_capacity(samples.len());
+
+                    for (sample_h, coord_h) in samples {
+                        let (dx, dy) = if let Some(&pair) = deriv_memo.get(&coord_h.index()) {
+                            pair
+                        } else {
+                            let hoisted = clone_pure_coord(
+                                coord_h,
+                                &mut func.expressions,
+                                &mut memo,
+                                &mut bounds,
+                            );
+                            let c_span = func.expressions.get_span(coord_h);
+                            let dx = func.expressions.append(
+                                naga::Expression::Derivative {
+                                    axis: naga::DerivativeAxis::X,
+                                    ctrl: naga::DerivativeControl::None,
+                                    expr: hoisted,
+                                },
+                                c_span,
+                            );
+                            let dy = func.expressions.append(
+                                naga::Expression::Derivative {
+                                    axis: naga::DerivativeAxis::Y,
+                                    ctrl: naga::DerivativeControl::None,
+                                    expr: hoisted,
+                                },
+                                c_span,
+                            );
+                            match bounds {
+                                Some((_, ref mut last)) => *last = dy,
+                                None => bounds = Some((dx, dy)),
+                            }
+                            deriv_memo.insert(coord_h.index(), (dx, dy));
+                            (dx, dy)
+                        };
+                        rewrites.push((sample_h, dx, dy));
+                    }
+
+                    if let Some((first, last)) = bounds {
+                        out.push(
+                            naga::Statement::Emit(naga::Range::new_from_bounds(first, last)),
+                            span,
+                        );
+                        *hoisted_any = true;
+                    }
+                    for (sample_h, dx, dy) in rewrites {
+                        if let naga::Expression::ImageSample { ref mut level, .. } =
+                            func.expressions[sample_h]
+                        {
+                            *level = naga::SampleLevel::Gradient { x: dx, y: dy };
+                        }
+                    }
+                }
+
+                out.push(
+                    naga::Statement::If {
+                        condition,
+                        accept,
+                        reject,
+                    },
+                    span,
+                );
+            }
+            other => out.push(other, span),
+        }
+    }
+    out
+}
+
+fn is_unemitted_leaf_expr(expr: &naga::Expression) -> bool {
+    matches!(
+        expr,
+        naga::Expression::Literal(_)
+            | naga::Expression::Constant(_)
+            | naga::Expression::Override(_)
+            | naga::Expression::ZeroValue(_)
+            | naga::Expression::FunctionArgument(_)
+            | naga::Expression::GlobalVariable(_)
+            | naga::Expression::LocalVariable(_)
+            | naga::Expression::CallResult(_)
+            | naga::Expression::AtomicResult { .. }
+            | naga::Expression::WorkGroupUniformLoadResult { .. }
+            | naga::Expression::SubgroupBallotResult
+            | naga::Expression::SubgroupOperationResult { .. }
+            | naga::Expression::RayQueryProceedResult
+    )
+}
+
+fn block_has_exotic_stmt(block: &naga::Block) -> bool {
+    for stmt in block.iter() {
+        match stmt {
+            naga::Statement::Block(b) => {
+                if block_has_exotic_stmt(b) {
+                    return true;
+                }
+            }
+            naga::Statement::If { accept, reject, .. } => {
+                if block_has_exotic_stmt(accept) || block_has_exotic_stmt(reject) {
+                    return true;
+                }
+            }
+            naga::Statement::Switch { cases, .. } => {
+                if cases.iter().any(|c| block_has_exotic_stmt(&c.body)) {
+                    return true;
+                }
+            }
+            naga::Statement::Loop {
+                body, continuing, ..
+            } => {
+                if block_has_exotic_stmt(body) || block_has_exotic_stmt(continuing) {
+                    return true;
+                }
+            }
+            naga::Statement::Emit(_)
+            | naga::Statement::Break
+            | naga::Statement::Continue
+            | naga::Statement::Return { .. }
+            | naga::Statement::Kill
+            | naga::Statement::ControlBarrier(_)
+            | naga::Statement::MemoryBarrier(_)
+            | naga::Statement::Store { .. }
+            | naga::Statement::ImageStore { .. }
+            | naga::Statement::Atomic { .. }
+            | naga::Statement::ImageAtomic { .. }
+            | naga::Statement::WorkGroupUniformLoad { .. }
+            | naga::Statement::Call { .. } => {}
+            _ => return true,
+        }
+    }
+    false
+}
+
+fn collect_emits_preorder(
+    block: &mut naga::Block,
+    old_exprs: &naga::Arena<naga::Expression>,
+    new_exprs: &mut naga::Arena<naga::Expression>,
+    map: &mut [Option<naga::Handle<naga::Expression>>],
+) {
+    for stmt in block.iter_mut() {
+        match stmt {
+            naga::Statement::Emit(range) => {
+                let mut bounds: Option<(
+                    naga::Handle<naga::Expression>,
+                    naga::Handle<naga::Expression>,
+                )> = None;
+                for old_h in range.clone() {
+                    let new_h = if let Some(existing) = map[old_h.index()] {
+                        existing
+                    } else {
+                        let span = old_exprs.get_span(old_h);
+                        let h = new_exprs.append(old_exprs[old_h].clone(), span);
+                        map[old_h.index()] = Some(h);
+                        h
+                    };
+                    match bounds {
+                        Some((_, ref mut last)) => *last = new_h,
+                        None => bounds = Some((new_h, new_h)),
+                    }
+                }
+                if let Some((first, last)) = bounds {
+                    *range = naga::Range::new_from_bounds(first, last);
+                }
+            }
+            naga::Statement::Block(inner) => {
+                collect_emits_preorder(inner, old_exprs, new_exprs, map);
+            }
+            naga::Statement::If { accept, reject, .. } => {
+                collect_emits_preorder(accept, old_exprs, new_exprs, map);
+                collect_emits_preorder(reject, old_exprs, new_exprs, map);
+            }
+            naga::Statement::Switch { cases, .. } => {
+                for c in cases {
+                    collect_emits_preorder(&mut c.body, old_exprs, new_exprs, map);
+                }
+            }
+            naga::Statement::Loop {
+                body, continuing, ..
+            } => {
+                collect_emits_preorder(body, old_exprs, new_exprs, map);
+                collect_emits_preorder(continuing, old_exprs, new_exprs, map);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn remap_expr_handle(
+    h: &mut naga::Handle<naga::Expression>,
+    map: &[Option<naga::Handle<naga::Expression>>],
+) {
+    if let Some(new_h) = map[h.index()] {
+        *h = new_h;
+    }
+}
+
+fn remap_opt_handle(
+    opt: &mut Option<naga::Handle<naga::Expression>>,
+    map: &[Option<naga::Handle<naga::Expression>>],
+) {
+    if let Some(h) = opt {
+        remap_expr_handle(h, map);
+    }
+}
+
+fn remap_expr(expr: &mut naga::Expression, map: &[Option<naga::Handle<naga::Expression>>]) {
+    use naga::Expression as Ex;
+    match expr {
+        Ex::Literal(_)
+        | Ex::Constant(_)
+        | Ex::Override(_)
+        | Ex::ZeroValue(_)
+        | Ex::FunctionArgument(_)
+        | Ex::GlobalVariable(_)
+        | Ex::LocalVariable(_)
+        | Ex::CallResult(_)
+        | Ex::AtomicResult { .. }
+        | Ex::WorkGroupUniformLoadResult { .. }
+        | Ex::SubgroupBallotResult
+        | Ex::SubgroupOperationResult { .. }
+        | Ex::RayQueryProceedResult => {}
+        Ex::Compose { components, .. } => {
+            for c in components {
+                remap_expr_handle(c, map);
+            }
+        }
+        Ex::Access { base, index } => {
+            remap_expr_handle(base, map);
+            remap_expr_handle(index, map);
+        }
+        Ex::AccessIndex { base, .. } => remap_expr_handle(base, map),
+        Ex::Splat { value, .. } => remap_expr_handle(value, map),
+        Ex::Swizzle { vector, .. } => remap_expr_handle(vector, map),
+        Ex::Load { pointer } => remap_expr_handle(pointer, map),
+        Ex::ImageSample {
+            image,
+            sampler,
+            coordinate,
+            array_index,
+            offset,
+            level,
+            depth_ref,
+            ..
+        } => {
+            remap_expr_handle(image, map);
+            remap_expr_handle(sampler, map);
+            remap_expr_handle(coordinate, map);
+            remap_opt_handle(array_index, map);
+            remap_opt_handle(offset, map);
+            remap_opt_handle(depth_ref, map);
+            match level {
+                naga::SampleLevel::Auto | naga::SampleLevel::Zero => {}
+                naga::SampleLevel::Exact(e) | naga::SampleLevel::Bias(e) => {
+                    remap_expr_handle(e, map);
+                }
+                naga::SampleLevel::Gradient { x, y } => {
+                    remap_expr_handle(x, map);
+                    remap_expr_handle(y, map);
+                }
+            }
+        }
+        Ex::ImageLoad {
+            image,
+            coordinate,
+            array_index,
+            sample,
+            level,
+        } => {
+            remap_expr_handle(image, map);
+            remap_expr_handle(coordinate, map);
+            remap_opt_handle(array_index, map);
+            remap_opt_handle(sample, map);
+            remap_opt_handle(level, map);
+        }
+        Ex::ImageQuery { image, query } => {
+            remap_expr_handle(image, map);
+            if let naga::ImageQuery::Size { level } = query {
+                remap_opt_handle(level, map);
+            }
+        }
+        Ex::Unary { expr: e, .. }
+        | Ex::Derivative { expr: e, .. }
+        | Ex::Relational { argument: e, .. }
+        | Ex::As { expr: e, .. }
+        | Ex::Bitcast { expr: e, .. }
+        | Ex::ArrayLength(e)
+        | Ex::RayQueryGetIntersection { query: e, .. }
+        | Ex::RayQueryVertexPositions { query: e, .. }
+        | Ex::HitObjectQuery { hit_object: e, .. } => remap_expr_handle(e, map),
+        Ex::Binary { left, right, .. } => {
+            remap_expr_handle(left, map);
+            remap_expr_handle(right, map);
+        }
+        Ex::Select {
+            condition,
+            accept,
+            reject,
+        } => {
+            remap_expr_handle(condition, map);
+            remap_expr_handle(accept, map);
+            remap_expr_handle(reject, map);
+        }
+        Ex::Math {
+            arg,
+            arg1,
+            arg2,
+            arg3,
+            ..
+        } => {
+            remap_expr_handle(arg, map);
+            remap_opt_handle(arg1, map);
+            remap_opt_handle(arg2, map);
+            remap_opt_handle(arg3, map);
+        }
+        Ex::CooperativeLoad { data, .. } => {
+            remap_expr_handle(&mut data.pointer, map);
+            remap_expr_handle(&mut data.stride, map);
+        }
+        Ex::CooperativeMultiplyAdd { a, b, c } => {
+            remap_expr_handle(a, map);
+            remap_expr_handle(b, map);
+            remap_expr_handle(c, map);
+        }
+    }
+}
+
+fn remap_block_handles(block: &mut naga::Block, map: &[Option<naga::Handle<naga::Expression>>]) {
+    for stmt in block.iter_mut() {
+        match stmt {
+            naga::Statement::Block(inner) => remap_block_handles(inner, map),
+            naga::Statement::If {
+                condition,
+                accept,
+                reject,
+            } => {
+                remap_expr_handle(condition, map);
+                remap_block_handles(accept, map);
+                remap_block_handles(reject, map);
+            }
+            naga::Statement::Switch { selector, cases } => {
+                remap_expr_handle(selector, map);
+                for c in cases {
+                    remap_block_handles(&mut c.body, map);
+                }
+            }
+            naga::Statement::Loop {
+                body,
+                continuing,
+                break_if,
+            } => {
+                remap_block_handles(body, map);
+                remap_block_handles(continuing, map);
+                remap_opt_handle(break_if, map);
+            }
+            naga::Statement::Return { value } => remap_opt_handle(value, map),
+            naga::Statement::Store { pointer, value } => {
+                remap_expr_handle(pointer, map);
+                remap_expr_handle(value, map);
+            }
+            naga::Statement::ImageStore {
+                image,
+                coordinate,
+                array_index,
+                value,
+            } => {
+                remap_expr_handle(image, map);
+                remap_expr_handle(coordinate, map);
+                remap_opt_handle(array_index, map);
+                remap_expr_handle(value, map);
+            }
+            naga::Statement::Atomic {
+                pointer,
+                fun,
+                value,
+                result,
+            } => {
+                remap_expr_handle(pointer, map);
+                if let naga::AtomicFunction::Exchange { compare } = fun {
+                    remap_opt_handle(compare, map);
+                }
+                remap_expr_handle(value, map);
+                remap_opt_handle(result, map);
+            }
+            naga::Statement::ImageAtomic {
+                image,
+                coordinate,
+                array_index,
+                value,
+                ..
+            } => {
+                remap_expr_handle(image, map);
+                remap_expr_handle(coordinate, map);
+                remap_opt_handle(array_index, map);
+                remap_expr_handle(value, map);
+            }
+            naga::Statement::WorkGroupUniformLoad { pointer, result } => {
+                remap_expr_handle(pointer, map);
+                remap_expr_handle(result, map);
+            }
+            naga::Statement::Call {
+                arguments, result, ..
+            } => {
+                for arg in arguments {
+                    remap_expr_handle(arg, map);
+                }
+                remap_opt_handle(result, map);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Renumbers `func.expressions` in leaf-first + statement-`Emit` execution order so hoisted
+/// derivative expressions satisfy Naga's ascending-handle dependency invariant (`dep < subject`)
+/// while keeping every `Statement::Emit` range contiguous.
+fn reorder_function_expressions_by_emit(func: &mut naga::Function) {
+    let old_exprs = core::mem::take(&mut func.expressions);
+    let mut new_exprs = naga::Arena::new();
+    let mut map: Vec<Option<naga::Handle<naga::Expression>>> = alloc::vec![None; old_exprs.len()];
+
+    for (old_h, expr) in old_exprs.iter() {
+        if is_unemitted_leaf_expr(expr) {
+            let span = old_exprs.get_span(old_h);
+            let new_h = new_exprs.append(expr.clone(), span);
+            map[old_h.index()] = Some(new_h);
+        }
+    }
+    collect_emits_preorder(&mut func.body, &old_exprs, &mut new_exprs, &mut map);
+    for (old_h, expr) in old_exprs.iter() {
+        if map[old_h.index()].is_none() {
+            let span = old_exprs.get_span(old_h);
+            let new_h = new_exprs.append(expr.clone(), span);
+            map[old_h.index()] = Some(new_h);
+        }
+    }
+    for (_, expr) in new_exprs.iter_mut() {
+        remap_expr(expr, &map);
+    }
+    for (_, lv) in func.local_variables.iter_mut() {
+        remap_opt_handle(&mut lv.init, &map);
+    }
+    remap_block_handles(&mut func.body, &map);
+    let old_named = core::mem::take(&mut func.named_expressions);
+    for (mut h, name) in old_named {
+        remap_expr_handle(&mut h, &map);
+        func.named_expressions.insert(h, name);
+    }
+    func.expressions = new_exprs;
+}
+
+/// Soundly hoists `dpdx`/`dpdy` derivatives out of top-level fragment `if` branches for
+/// implicit-LOD float `textureSample` calls whose coordinate DAG is pure, division-free,
+/// dynamic-index-free, and invariant across the branch, rewriting them to `textureSampleGrad`.
+///
+/// Preserves exact mipmapping and anisotropic filtering (unlike a mip-0 hack). Samples whose
+/// coordinates depend on branch-mutated variables, divisions, dynamic indices, or calls are
+/// conservatively left untouched.
+fn hoist_if_image_sample_derivatives(module: &mut naga::Module) {
+    let types = &module.types;
+    let globals = &module.global_variables;
+    let hoist_fn = |func: &mut naga::Function| {
+        if block_has_exotic_stmt(&func.body) {
+            return;
+        }
+        let body = core::mem::replace(&mut func.body, naga::Block::from_vec(Vec::new()));
+        let mut hoisted_any = false;
+        func.body = hoist_block_uniform_ifs(body, func, types, globals, &mut hoisted_any);
+        if hoisted_any {
+            reorder_function_expressions_by_emit(func);
+        }
+    };
+    for (_, func) in module.functions.iter_mut() {
+        hoist_fn(func);
+    }
+    for ep in &mut module.entry_points {
+        hoist_fn(&mut ep.function);
     }
 }
 
@@ -435,6 +1310,81 @@ mod tests {
             out.wgsl.contains("textureSample("),
             "color textureSample must stay untouched:\n{}",
             out.wgsl
+        );
+    }
+
+    #[test]
+    fn hoists_pure_if_color_sample_derivatives_and_skips_unsafe_or_mutated_coords() {
+        let glsl_pure = r#"
+            #version 450
+            layout(set = 0, binding = 0) uniform texture2D uTex;
+            layout(set = 0, binding = 1) uniform sampler uSmp;
+            layout(location = 0) in vec2 vUv;
+            layout(location = 0) out vec4 fragColor;
+            void main() {
+                vec2 uv = vUv * 2.0 + vec2(0.1, 0.2);
+                vec4 col = vec4(0.0);
+                if (uv.x >= 0.0 && uv.x <= 1.0) {
+                    col = texture(sampler2D(uTex, uSmp), uv);
+                }
+                fragColor = col;
+            }
+        "#;
+        let out_pure = translate_glsl_to_wgsl(glsl_pure, ShaderStage::Fragment).expect("lowers");
+        assert!(
+            out_pure.wgsl.contains("textureSampleGrad("),
+            "expected hoisted textureSampleGrad, got:\n{}",
+            out_pure.wgsl
+        );
+        assert!(
+            !out_pure.wgsl.contains("textureSample("),
+            "implicit textureSample inside if should be rewritten:\n{}",
+            out_pure.wgsl
+        );
+        let dpdx_pos = out_pure.wgsl.find("dpdx(").expect("dpdx hoisted");
+        let if_pos = out_pure.wgsl.find("if ").expect("if present");
+        assert!(
+            dpdx_pos < if_pos,
+            "dpdx must execute before `if`:\n{}",
+            out_pure.wgsl
+        );
+
+        // Division-guarded, branch-mutated local, and branch-mutated `inout` parameter coords
+        // must stay conservatively untouched.
+        let glsl_unsafe = r#"
+            #version 450
+            layout(set = 0, binding = 0) uniform texture2D uTex;
+            layout(set = 0, binding = 1) uniform sampler uSmp;
+            layout(location = 0) in vec2 vUv;
+            layout(location = 0) out vec4 fragColor;
+            vec4 sampleInout(inout vec2 p) {
+                if (p.x > 0.25) {
+                    p = p * 0.5;
+                    return texture(sampler2D(uTex, uSmp), p);
+                }
+                return vec4(0.0);
+            }
+            void main() {
+                vec2 mutUv = vUv;
+                vec4 col = vec4(0.0);
+                if (vUv.x > 0.01) {
+                    col += texture(sampler2D(uTex, uSmp), vec2(1.0 / vUv.x, vUv.y));
+                }
+                if (vUv.y > 0.5) {
+                    mutUv = mutUv * 0.5;
+                    col += texture(sampler2D(uTex, uSmp), mutUv);
+                }
+                vec2 p = vUv;
+                col += sampleInout(p);
+                fragColor = col;
+            }
+        "#;
+        let out_unsafe =
+            translate_glsl_to_wgsl(glsl_unsafe, ShaderStage::Fragment).expect("naga validates");
+        assert!(
+            !out_unsafe.wgsl.contains("textureSampleGrad("),
+            "division/mutated coords must NOT be hoisted:\n{}",
+            out_unsafe.wgsl
         );
     }
 }

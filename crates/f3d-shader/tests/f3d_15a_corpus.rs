@@ -1585,3 +1585,216 @@ void main() {
     assert!(mat_stage.normalized.glsl450.contains("return instBasis*p;"));
     assert!(mat_stage.normalized.glsl450.contains("apply(mat3(f3d_col_instBasis_0, f3d_col_instBasis_1, f3d_col_instBasis_2), position)"));
 }
+
+#[test]
+fn round3_fresh_eyes_bool_subscripts_sampler_shadows_link_and_extract_regressions() {
+    let limits = DeviceLimits::default_webgpu_limits();
+    let raw_opts = ProgramAssemblyOptions {
+        is_raw_shader: true,
+        glsl_version: GlslVersion::Glsl3,
+        ..ProgramAssemblyOptions::default()
+    };
+
+    // 1. Non-array `bvec4[i]` component indexing -> scalar `(f3d_u.mask[i] != 0u)`, NOT
+    //    `notEqual(f3d_u.mask[i], uvec4(0u))`; multi-dim `bool[2][2]` consumes both indices;
+    //    `bvec2[2]` array element vs component index both compile cleanly through Naga.
+    let f_bools = "\
+uniform bvec4 mask;
+uniform bvec2 pairArr[2];
+uniform bool grid[2][2];
+in vec2 vUv;
+out vec4 outColor;
+void main() {
+    int c = vUv.x > 0.5 ? 2 : 0;
+    bool bit = mask[c];
+    bvec2 pair = pairArr[1];
+    bool pairBit = pairArr[0][1];
+    bool cell = grid[1][0];
+    int len = grid.length();
+    float v = (bit && pair.x && pairBit && cell && len == 2) ? 1.0 : 0.2;
+    outColor = vec4(v, 0.0, 0.0, 1.0);
+}
+";
+    let compiled_bools = compile_essl_stage_with_conventions(
+        "reg_bool_subscripts",
+        "reg_bool_subscripts.frag",
+        f_bools,
+        ShaderStage::Fragment,
+        &ChunkTable::new(),
+        &raw_opts,
+        &CoordinateConventionOptions::neutral(),
+        &limits,
+    )
+    .expect("bvec component indexing, multi-dim bool array, and .length() must Naga-validate");
+    let g = &compiled_bools.normalized.glsl450;
+    assert!(g.contains("(f3d_u.mask[c]!=0u)"), "expected scalar component test:\n{g}");
+    assert!(g.contains("notEqual(f3d_u.pairArr[1], uvec2(0u))"), "expected vec2 test:\n{g}");
+    assert!(g.contains("(f3d_u.pairArr[0][1]!=0u)"), "expected bvec array component test:\n{g}");
+    assert!(g.contains("(f3d_u.grid[1][0]!=0u)"), "expected 2D bool array test:\n{g}");
+    assert!(g.contains("f3d_u.grid.length()"), "expected bare unindexed array for .length():\n{g}");
+
+    // 2. Local variable shadowing (built-in & user struct types) of a sampler array, hex literal
+    //    index `maps[0x1]`, and initializer reading outer `maps[0]` before shadow takes effect.
+    let f_shadow_smp = "\
+struct Box { float v; };
+uniform sampler2D maps[2];
+in vec2 vUv;
+out vec4 outColor;
+void main() {
+    vec4 a = texture(maps[0x1], vUv);
+    {
+        float maps = texture(maps[0], vUv).r;
+        a.r += maps;
+    }
+    {
+        Box maps = Box(0.25);
+        a.g += maps.v;
+    }
+    outColor = a;
+}
+";
+    let smp_ok = compile_essl_stage_with_conventions(
+        "reg_smp_shadow",
+        "reg_smp_shadow.frag",
+        f_shadow_smp,
+        ShaderStage::Fragment,
+        &ChunkTable::new(),
+        &raw_opts,
+        &CoordinateConventionOptions::neutral(),
+        &limits,
+    )
+    .expect("shadowed sampler array locals and hex literal index must compile");
+    assert_eq!(smp_ok.normalized.interface.samplers.len(), 2);
+
+    // 3. Multi-dimensional sampler array fails closed with a clear diagnostic.
+    let f_2d_smp = "\
+uniform sampler2D maps[2][2];
+in vec2 vUv;
+out vec4 outColor;
+void main() { outColor = texture(maps[0][0], vUv); }
+";
+    let err_2d = compile_essl_stage_with_conventions(
+        "reg_smp_2d",
+        "reg_smp_2d.frag",
+        f_2d_smp,
+        ShaderStage::Fragment,
+        &ChunkTable::new(),
+        &raw_opts,
+        &CoordinateConventionOptions::neutral(),
+        &limits,
+    )
+    .expect_err("2D sampler array must be rejected");
+    assert!(err_2d.message.contains("multi-dimensional sampler array"), "{err_2d}");
+
+    // 4. Scalarized `foo[0]` never collides with standalone `foo_0`.
+    let f_col_smp = "\
+uniform sampler2D foo_0;
+uniform sampler2D foo[1];
+in vec2 vUv;
+out vec4 outColor;
+void main() { outColor = texture(foo_0, vUv) + texture(foo[0], vUv); }
+";
+    let col_ok = compile_essl_stage_with_conventions(
+        "reg_smp_ident_collision",
+        "reg_smp_ident_collision.frag",
+        f_col_smp,
+        ShaderStage::Fragment,
+        &ChunkTable::new(),
+        &raw_opts,
+        &CoordinateConventionOptions::neutral(),
+        &limits,
+    )
+    .expect("foo_0 and foo[0] must disambiguate texture/sampler idents");
+    assert_ne!(
+        col_ok.normalized.interface.samplers[0].texture_ident,
+        col_ok.normalized.interface.samplers[1].texture_ident
+    );
+
+    // 5. `cross_stage_link` reserves fragment-only explicit @location before auto-allocating,
+    //    and rejects overlapping explicit locations across distinct varyings.
+    let v_frag_loc = "\
+in vec3 position;
+out vec2 vAuto;
+out vec3 vPinned;
+void main() {
+    vAuto = position.xy;
+    vPinned = position;
+    gl_Position = vec4(position, 1.0);
+}
+";
+    let f_frag_loc = "\
+in vec2 vAuto;
+layout(location = 0) in vec3 vPinned;
+out vec4 outColor;
+void main() { outColor = vec4(vPinned + vec3(vAuto, 0.0), 1.0); }
+";
+    let linked = f3d_shader::compile_essl_program(
+        "reg_frag_explicit_loc",
+        v_frag_loc,
+        f_frag_loc,
+        &ChunkTable::new(),
+        &raw_opts,
+        &limits,
+    )
+    .expect("fragment-only explicit location 0 must not collide with earlier auto varying");
+    assert_eq!(linked.link.location_map.get("vPinned"), Some(&0));
+    assert_ne!(linked.link.location_map.get("vAuto"), Some(&0));
+
+    let v_overlap = "\
+in vec3 position;
+layout(location = 0) out vec4 vArr[2];
+layout(location = 1) out vec3 vBad;
+void main() {
+    vArr[0] = vec4(position, 1.0);
+    vArr[1] = vec4(1.0);
+    vBad = position;
+    gl_Position = vec4(position, 1.0);
+}
+";
+    let f_overlap = "\
+in vec4 vArr[2];
+in vec3 vBad;
+out vec4 outColor;
+void main() { outColor = vArr[0] + vArr[1] + vec4(vBad, 1.0); }
+";
+    let err_ov = f3d_shader::compile_essl_program(
+        "reg_explicit_overlap",
+        v_overlap,
+        f_overlap,
+        &ChunkTable::new(),
+        &raw_opts,
+        &limits,
+    )
+    .expect_err("overlapping explicit varying location slots must fail link");
+    assert_eq!(err_ov.phase, "link");
+    assert!(err_ov.message.contains("collision"), "{err_ov}");
+
+    // 6. `extract_js_glsl_template` ignores comments/strings and never crosses into next export.
+    let js_tricky = "\
+// export const vertex = `wrong_comment`;
+const s = \"export const vertex = `wrong_string`;\";
+export const vertex = 'not_a_template';
+export  var   fragment = /* glsl */`void main() {}`;
+";
+    assert_eq!(extract_js_glsl_template(js_tricky, Some("vertex")), None);
+    assert_eq!(
+        extract_js_glsl_template(js_tricky, Some("fragment")).as_deref(),
+        Some("void main() {}")
+    );
+
+    // 7. `STD140_WGSL_LAYOUT_TABLE` includes `bvec2..4`, and `compute_std140_layout` handles 2D arrays.
+    assert_eq!(lookup_std140_rule("bvec2").map(|r| (r.std140_align, r.std140_size)), Some((8, 8)));
+    assert_eq!(lookup_std140_rule("bvec3").map(|r| (r.std140_align, r.std140_size)), Some((16, 12)));
+    assert_eq!(lookup_std140_rule("bvec4").map(|r| (r.std140_align, r.std140_size)), Some((16, 16)));
+    let layout_2d = compute_std140_layout(&[UniformVar {
+        name: String::from("grid"),
+        glsl_type: String::from("vec4"),
+        std140_type: String::from("vec4"),
+        array_suffix: Some(String::from("[2][3]")),
+        lowered_from_bool: false,
+        origin: SourceOrigin::new("t", 1),
+    }]);
+    assert!(layout_2d.exact_primitives_only);
+    assert_eq!(layout_2d.fields[0].array_len, 6);
+    assert_eq!(layout_2d.total_bytes, 96);
+}

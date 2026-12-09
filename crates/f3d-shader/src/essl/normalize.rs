@@ -416,6 +416,18 @@ fn sampler_to_texture_type(s: &str) -> Option<(&'static str, bool)> {
     }
 }
 
+fn parse_const_u32_literal(raw: &str) -> Option<u32> {
+    let s = raw.trim().trim_end_matches(['u', 'U']);
+    if s.is_empty() || s.starts_with('+') || s.starts_with('-') {
+        return None;
+    }
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u32::from_str_radix(hex, 16).ok()
+    } else {
+        s.parse::<u32>().ok()
+    }
+}
+
 fn parse_const_array_len(suffix: Option<&str>) -> Option<u32> {
     let mut rest = suffix?.trim();
     if !rest.starts_with('[') {
@@ -425,12 +437,33 @@ fn parse_const_array_len(suffix: Option<&str>) -> Option<u32> {
     while !rest.is_empty() {
         let after_lb = rest.strip_prefix('[')?;
         let rb = after_lb.find(']')?;
-        let inner = after_lb[..rb].trim().trim_end_matches(['u', 'U']);
-        let n = inner.parse::<u32>().ok()?;
+        let n = parse_const_u32_literal(&after_lb[..rb])?;
         total = total.checked_mul(n)?;
         rest = after_lb[rb + 1..].trim();
     }
     Some(total)
+}
+
+fn count_array_dims(suffix: Option<&str>) -> usize {
+    let Some(s) = suffix else {
+        return 0;
+    };
+    s.bytes().filter(|&b| b == b'[').count()
+}
+
+fn unique_sampler_idents(samplers: &[SamplerBinding], base_suffix: &str) -> (String, String) {
+    let mut tex = format!("f3d_tex_{base_suffix}");
+    let mut smp = format!("f3d_smp_{base_suffix}");
+    let mut disambig = 1u32;
+    while samplers
+        .iter()
+        .any(|s| s.texture_ident == tex || s.sampler_ident == smp)
+    {
+        tex = format!("f3d_tex_{base_suffix}_d{disambig}");
+        smp = format!("f3d_smp_{base_suffix}_d{disambig}");
+        disambig = disambig.saturating_add(1);
+    }
+    (tex, smp)
 }
 
 fn matrix_input_columns(ty: &str) -> Option<(u32, &'static str)> {
@@ -465,6 +498,12 @@ enum UniformBoolKind {
     Vec2,
     Vec3,
     Vec4,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct UniformBoolInfo {
+    kind: UniformBoolKind,
+    array_dims: usize,
 }
 
 fn bool_uniform_lowering(ty: &str) -> Option<(&'static str, UniformBoolKind)> {
@@ -712,6 +751,15 @@ pub fn normalize_essl_stage_with_conventions(
                             if let Some((tex_ty, is_shadow)) = sampler_to_texture_type(&ty) {
                                 if let Some(ref arr_suf) = array_suffix {
                                     const MAX_SCALARIZED_SAMPLERS: u32 = 64;
+                                    if count_array_dims(Some(arr_suf.as_str())) != 1 {
+                                        let (o, s) = origin_of(pre, start_line);
+                                        return Err(EsslDiagnostic::new(
+                                            "normalize",
+                                            format!("multi-dimensional sampler array `{name}{arr_suf}` is not supported for WGSL core scalarization"),
+                                            Some(o),
+                                            s,
+                                        ));
+                                    }
                                     let Some(arr_len) = parse_const_array_len(Some(arr_suf.as_str()))
                                         .filter(|&n| n >= 1 && n <= MAX_SCALARIZED_SAMPLERS)
                                     else {
@@ -727,12 +775,14 @@ pub fn normalize_essl_stage_with_conventions(
                                         sampler_arrays.insert(name.clone(), arr_len);
                                         for k in 0..arr_len {
                                             let elem_name = format!("{name}[{k}]");
+                                            let (texture_ident, sampler_ident) =
+                                                unique_sampler_idents(&samplers, &format!("{name}_{k}"));
                                             let tb = next_binding;
                                             let sb = next_binding + 1;
                                             next_binding += 2;
                                             samplers.push(SamplerBinding {
-                                                texture_ident: format!("f3d_tex_{name}_{k}"),
-                                                sampler_ident: format!("f3d_smp_{name}_{k}"),
+                                                texture_ident,
+                                                sampler_ident,
                                                 name: elem_name,
                                                 sampler_type: ty.clone(),
                                                 texture_type: tex_ty.to_string(),
@@ -746,12 +796,14 @@ pub fn normalize_essl_stage_with_conventions(
                                         }
                                     }
                                 } else if !samplers.iter().any(|s| s.name == name) {
+                                    let (texture_ident, sampler_ident) =
+                                        unique_sampler_idents(&samplers, &name);
                                     let tb = next_binding;
                                     let sb = next_binding + 1;
                                     next_binding += 2;
                                     samplers.push(SamplerBinding {
-                                        texture_ident: format!("f3d_tex_{name}"),
-                                        sampler_ident: format!("f3d_smp_{name}"),
+                                        texture_ident,
+                                        sampler_ident,
                                         name,
                                         sampler_type: ty.clone(),
                                         texture_type: tex_ty.to_string(),
@@ -999,11 +1051,33 @@ pub fn normalize_essl_stage_with_conventions(
     assign_locations(&mut inputs, if stage == ShaderStage::Fragment { Some(location_overrides) } else { None });
     assign_locations(&mut outputs, if stage == ShaderStage::Vertex { Some(location_overrides) } else { None });
 
+    // Collect user-defined `struct <Name>` type names so local variable shadowing tracks
+    // both built-in GLSL types and struct-typed locals.
+    let struct_names: BTreeSet<String> = body_items
+        .iter()
+        .filter_map(|item| {
+            if item.tokens.first().is_some_and(|t| t.text == "struct")
+                && let Some(name_tok) = item.tokens.get(1)
+                && name_tok.kind == TokKind::Ident
+            {
+                Some(name_tok.text.clone())
+            } else {
+                None
+            }
+        })
+        .collect();
+
     // Only keep uniforms referenced in body (avoids dead standard prelude uniforms in WGSL)
     // unless `uniforms` would omit something needed; keep referenced bare uniforms and samplers.
     let mut used_sampler_elems = BTreeSet::new();
     if !sampler_arrays.is_empty() {
-        collect_sampler_array_uses(&body_items, &sampler_arrays, pre, &mut used_sampler_elems)?;
+        collect_sampler_array_uses(
+            &body_items,
+            &sampler_arrays,
+            &struct_names,
+            pre,
+            &mut used_sampler_elems,
+        )?;
         if !used_sampler_elems.is_empty() {
             applied_transforms.push(TransformEvent::new(
                 "scalarize-sampler-array",
@@ -1065,12 +1139,13 @@ pub fn normalize_essl_stage_with_conventions(
         tight_binding += 1;
     }
 
-    let uniform_map: BTreeMap<String, UniformBoolKind> = uniforms
+    let uniform_map: BTreeMap<String, UniformBoolInfo> = uniforms
         .iter()
         .map(|u| {
             let kind = bool_uniform_lowering(&u.glsl_type)
                 .map_or(UniformBoolKind::None, |(_, k)| k);
-            (u.name.clone(), kind)
+            let array_dims = count_array_dims(u.array_suffix.as_deref());
+            (u.name.clone(), UniformBoolInfo { kind, array_dims })
         })
         .collect();
     let sampler_map: BTreeMap<String, SamplerBinding> = samplers
@@ -1113,6 +1188,7 @@ pub fn normalize_essl_stage_with_conventions(
         uniforms: &uniform_map,
         samplers: &sampler_map,
         matrix_inputs: &matrix_inputs,
+        struct_names: &struct_names,
         sampler_param_fns: &sampler_param_fns,
         conventions,
         stage,
@@ -1525,28 +1601,42 @@ pub fn cross_stage_link(
     let mut loc_map = BTreeMap::new();
     let mut used_slots = BTreeSet::new();
 
-    // Reserve explicit locations first (accounting for matrix and array slot widths).
+    let mut slot_owners: BTreeMap<u32, String> = BTreeMap::new();
+    let reserve_explicit = |name: &str,
+                            loc: u32,
+                            width: u32,
+                            origin: &SourceOrigin,
+                            used: &mut BTreeSet<u32>,
+                            owners: &mut BTreeMap<u32, String>|
+     -> Result<(), EsslDiagnostic> {
+        for s in 0..width {
+            let slot = loc.saturating_add(s);
+            if let Some(prev) = owners.get(&slot)
+                && prev != name
+            {
+                return Err(EsslDiagnostic::new(
+                    "link",
+                    format!(
+                        "explicit varying @location({slot}) collision between `{prev}` and `{name}`"
+                    ),
+                    Some(origin.clone()),
+                    Vec::new(),
+                ));
+            }
+            used.insert(slot);
+            owners.insert(slot, name.to_string());
+        }
+        Ok(())
+    };
+
+    // Reserve explicit vertex locations first (accounting for matrix and array slot widths).
     for vo in &vert.outputs {
         if let Some(loc) = vo.explicit_location {
-            for s in 0..location_slots_for_var(&vo.ty, vo.array_suffix.as_deref()) {
-                used_slots.insert(loc.saturating_add(s));
-            }
+            let width = location_slots_for_var(&vo.ty, vo.array_suffix.as_deref());
+            reserve_explicit(&vo.name, loc, width, &vo.origin, &mut used_slots, &mut slot_owners)?;
             loc_map.insert(vo.name.clone(), loc);
         }
     }
-    let alloc_slot = |ty: &str, arr: Option<&str>, used: &mut BTreeSet<u32>| -> u32 {
-        let width = location_slots_for_var(ty, arr);
-        let mut candidate = 0u32;
-        loop {
-            if (0..width).all(|s| !used.contains(&candidate.saturating_add(s))) {
-                for s in 0..width {
-                    used.insert(candidate.saturating_add(s));
-                }
-                return candidate;
-            }
-            candidate = candidate.saturating_add(1);
-        }
-    };
 
     let vert_map: BTreeMap<&str, &StageIoVar> = vert
         .outputs
@@ -1554,6 +1644,9 @@ pub fn cross_stage_link(
         .map(|v| (v.name.as_str(), v))
         .collect();
 
+    // Also validate types/explicit mismatches and reserve fragment-only explicit locations
+    // BEFORE auto-allocating slots so an earlier unannotated varying never steals a later
+    // fragment input's explicit `@location(N)`.
     for fi in &frag.inputs {
         if let Some(vo) = vert_map.get(fi.name.as_str()) {
             if vo.ty != fi.ty || vo.array_suffix != fi.array_suffix {
@@ -1582,14 +1675,34 @@ pub fn cross_stage_link(
                     Vec::new(),
                 ));
             }
+            if !loc_map.contains_key(&fi.name)
+                && let Some(fl) = fi.explicit_location
+            {
+                let width = location_slots_for_var(&fi.ty, fi.array_suffix.as_deref());
+                reserve_explicit(&fi.name, fl, width, &fi.origin, &mut used_slots, &mut slot_owners)?;
+                loc_map.insert(fi.name.clone(), fl);
+            }
+        }
+    }
+
+    let alloc_slot = |ty: &str, arr: Option<&str>, used: &mut BTreeSet<u32>| -> u32 {
+        let width = location_slots_for_var(ty, arr);
+        let mut candidate = 0u32;
+        loop {
+            if (0..width).all(|s| !used.contains(&candidate.saturating_add(s))) {
+                for s in 0..width {
+                    used.insert(candidate.saturating_add(s));
+                }
+                return candidate;
+            }
+            candidate = candidate.saturating_add(1);
+        }
+    };
+
+    for fi in &frag.inputs {
+        if vert_map.contains_key(fi.name.as_str()) {
             let loc = if let Some(&existing) = loc_map.get(&fi.name) {
                 existing
-            } else if let Some(fl) = fi.explicit_location {
-                for s in 0..location_slots_for_var(&fi.ty, fi.array_suffix.as_deref()) {
-                    used_slots.insert(fl.saturating_add(s));
-                }
-                loc_map.insert(fi.name.clone(), fl);
-                fl
             } else {
                 let l = alloc_slot(&fi.ty, fi.array_suffix.as_deref(), &mut used_slots);
                 loc_map.insert(fi.name.clone(), l);
@@ -1822,9 +1935,10 @@ fn is_glsl_type_keyword(s: &str) -> bool {
 }
 
 struct RewriteCtx<'a> {
-    uniforms: &'a BTreeMap<String, UniformBoolKind>,
+    uniforms: &'a BTreeMap<String, UniformBoolInfo>,
     samplers: &'a BTreeMap<String, SamplerBinding>,
     matrix_inputs: &'a BTreeMap<String, (String, u32)>,
+    struct_names: &'a BTreeSet<String>,
     sampler_param_fns: &'a BTreeMap<String, BTreeSet<usize>>,
     conventions: &'a CoordinateConventionOptions,
     stage: ShaderStage,
@@ -1947,16 +2061,81 @@ fn resolve_sampler_arg<'a>(
         && arg[1].text == "["
         && arg[3].text == "]"
         && !scopes.iter().any(|s| s.contains(&arg[0].text))
-        && let Ok(idx) = arg[2].text.trim_end_matches(['u', 'U']).parse::<u32>()
+        && let Some(idx) = parse_const_u32_literal(&arg[2].text)
     {
         return ctx.samplers.get(&format!("{}[{idx}]", arg[0].text));
     }
     None
 }
 
+fn is_local_decl_type_start(
+    tokens: &[Tok],
+    i: usize,
+    struct_names: &BTreeSet<String>,
+) -> bool {
+    let tok = &tokens[i];
+    tok.kind == TokKind::Ident
+        && (is_glsl_type_keyword(&tok.text) || struct_names.contains(&tok.text))
+        && !(i > 0 && matches!(tokens[i - 1].text.as_str(), "." | "struct"))
+        && tokens.get(i + 1).is_some_and(|t| t.kind == TokKind::Ident)
+        && tokens
+            .get(i + 2)
+            .is_some_and(|t| matches!(t.text.as_str(), "=" | ";" | "," | "["))
+}
+
+fn scan_sampler_array_expr(
+    toks: &[Tok],
+    sampler_arrays: &BTreeMap<String, u32>,
+    scopes: &[BTreeSet<String>],
+    pre: &PreprocessedShader,
+    used: &mut BTreeSet<String>,
+) -> Result<(), EsslDiagnostic> {
+    let mut i = 0usize;
+    while i < toks.len() {
+        if toks[i].kind == TokKind::Ident
+            && !(i > 0 && toks[i - 1].text == ".")
+            && !toks.get(i + 1).is_some_and(|t| t.text == "(")
+            && !scopes.iter().any(|s| s.contains(&toks[i].text))
+            && let Some(&arr_len) = sampler_arrays.get(&toks[i].text)
+        {
+            if toks.get(i + 1).is_some_and(|t| t.text == "[")
+                && let Some(idx_tok) = toks.get(i + 2)
+                && let Some(idx) = parse_const_u32_literal(&idx_tok.text)
+                && toks.get(i + 3).is_some_and(|t| t.text == "]")
+            {
+                if idx >= arr_len {
+                    let (o, s) = origin_of(pre, toks[i].line);
+                    return Err(EsslDiagnostic::new(
+                        "normalize",
+                        format!("sampler array `{}` index {idx} out of bounds (len {arr_len})", toks[i].text),
+                        Some(o),
+                        s,
+                    ));
+                }
+                used.insert(format!("{}[{idx}]", toks[i].text));
+                i += 4;
+                continue;
+            }
+            let (o, s) = origin_of(pre, toks[i].line);
+            return Err(EsslDiagnostic::new(
+                "normalize",
+                format!(
+                    "sampler array `{}` requires a constant integer literal index (e.g. {}[0]) for WGSL core compatibility (unroll via #pragma unroll_loop)",
+                    toks[i].text, toks[i].text
+                ),
+                Some(o),
+                s,
+            ));
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
 fn collect_sampler_array_uses(
     body_items: &[BodyItem],
     sampler_arrays: &BTreeMap<String, u32>,
+    struct_names: &BTreeSet<String>,
     pre: &PreprocessedShader,
     used: &mut BTreeSet<String>,
 ) -> Result<(), EsslDiagnostic> {
@@ -1975,16 +2154,72 @@ fn collect_sampler_array_uses(
             (0, BTreeSet::new())
         };
         let toks = &item.tokens;
+        let mut scopes = vec![params];
+        let mut in_body = false;
         let mut i = start_idx;
         while i < toks.len() {
+            if toks[i].text == "{" {
+                in_body = true;
+                scopes.push(BTreeSet::new());
+                i += 1;
+                continue;
+            }
+            if toks[i].text == "}" {
+                if scopes.len() > 1 {
+                    scopes.pop();
+                }
+                i += 1;
+                continue;
+            }
+            if in_body && is_local_decl_type_start(toks, i, struct_names) {
+                let mut j = i + 1;
+                while let Some(name_tok) = toks.get(j) {
+                    if name_tok.kind != TokKind::Ident {
+                        break;
+                    }
+                    let var_name = name_tok.text.clone();
+                    j += 1;
+                    while toks.get(j).is_some_and(|t| t.text == "[")
+                        && let Some(rb) = find_matching(toks, j, "[", "]")
+                    {
+                        scan_sampler_array_expr(&toks[j + 1..rb], sampler_arrays, &scopes, pre, used)?;
+                        j = rb + 1;
+                    }
+                    if toks.get(j).is_some_and(|t| t.text == "=") {
+                        j += 1;
+                        let init_end = find_decl_init_end(toks, j);
+                        scan_sampler_array_expr(&toks[j..init_end], sampler_arrays, &scopes, pre, used)?;
+                        j = init_end;
+                    }
+                    if let Some(top) = scopes.last_mut() {
+                        top.insert(var_name);
+                    }
+                    if toks.get(j).is_some_and(|t| t.text == ",")
+                        && toks.get(j + 1).is_some_and(|t| t.kind == TokKind::Ident)
+                        && toks
+                            .get(j + 2)
+                            .is_some_and(|t| matches!(t.text.as_str(), "=" | ";" | "," | "["))
+                    {
+                        j += 1;
+                        continue;
+                    }
+                    if toks.get(j).is_some_and(|t| t.text == ";") {
+                        j += 1;
+                    }
+                    break;
+                }
+                i = j;
+                continue;
+            }
             if toks[i].kind == TokKind::Ident
                 && !(i > 0 && toks[i - 1].text == ".")
-                && !params.contains(&toks[i].text)
+                && !toks.get(i + 1).is_some_and(|t| t.text == "(")
+                && !scopes.iter().any(|s| s.contains(&toks[i].text))
                 && let Some(&arr_len) = sampler_arrays.get(&toks[i].text)
             {
                 if toks.get(i + 1).is_some_and(|t| t.text == "[")
                     && let Some(idx_tok) = toks.get(i + 2)
-                    && let Ok(idx) = idx_tok.text.trim_end_matches(['u', 'U']).parse::<u32>()
+                    && let Some(idx) = parse_const_u32_literal(&idx_tok.text)
                     && toks.get(i + 3).is_some_and(|t| t.text == "]")
                 {
                     if idx >= arr_len {
@@ -2635,17 +2870,39 @@ fn try_rewrite_expr_token(
             out.push(Tok { kind: TokKind::Punct, text: String::from(")"), line: tok.line });
             return Some(i + 1);
         }
-        if let Some(&bool_kind) = ctx.uniforms.get(&tok.text) {
-            if bool_kind != UniformBoolKind::None
-                && tokens.get(i + 1).is_some_and(|t| t.text == "[")
-                && let Some(rb) = find_matching(tokens, i + 1, "[", "]")
-            {
-                let idx_toks = rewrite_expr_slice(&tokens[i + 2..rb], ctx, param_samplers, scopes, counters);
-                push_uniform_access(out, &tok.text, Some(&idx_toks), bool_kind, tok.line);
-                return Some(rb + 1);
+        if let Some(&info) = ctx.uniforms.get(&tok.text) {
+            if info.kind == UniformBoolKind::None {
+                push_uniform_access(out, &tok.text, &[], UniformBoolKind::None, tok.line);
+                return Some(i + 1);
             }
-            push_uniform_access(out, &tok.text, None, bool_kind, tok.line);
-            return Some(i + 1);
+            let is_vec = !matches!(info.kind, UniformBoolKind::Scalar);
+            let max_subscripts = info.array_dims + usize::from(is_vec);
+            let mut subscripts: Vec<Vec<Tok>> = Vec::new();
+            let mut cursor = i + 1;
+            while subscripts.len() < max_subscripts
+                && tokens.get(cursor).is_some_and(|t| t.text == "[")
+                && let Some(rb) = find_matching(tokens, cursor, "[", "]")
+            {
+                subscripts.push(rewrite_expr_slice(
+                    &tokens[cursor + 1..rb],
+                    ctx,
+                    param_samplers,
+                    scopes,
+                    counters,
+                ));
+                cursor = rb + 1;
+            }
+            let effective_kind = if subscripts.len() < info.array_dims {
+                // Unindexed or partially-indexed bool/bvec array (e.g. `flags.length()`).
+                UniformBoolKind::None
+            } else if subscripts.len() > info.array_dims {
+                // Extra subscript indexes a component of `bvecN` -> scalar `bool`.
+                UniformBoolKind::Scalar
+            } else {
+                info.kind
+            };
+            push_uniform_access(out, &tok.text, &subscripts, effective_kind, tok.line);
+            return Some(cursor);
         }
         if tokens.get(i + 1).is_some_and(|t| t.text == "[")
             && let Some(slice) = tokens.get(i..i + 4)
@@ -2764,14 +3021,7 @@ fn rewrite_body_item(
         }
         // Track local variable declarations shadowing a uniform (`float opacity = opacity * 0.5;`).
         // Per GLSL ES 3.00 §4.2, each declarator enters scope AFTER its initializer is evaluated.
-        if in_body
-            && tok.kind == TokKind::Ident
-            && is_glsl_type_keyword(&tok.text)
-            && tokens.get(i + 1).is_some_and(|t| t.kind == TokKind::Ident)
-            && tokens
-                .get(i + 2)
-                .is_some_and(|t| matches!(t.text.as_str(), "=" | ";" | "," | "["))
-        {
+        if in_body && is_local_decl_type_start(tokens, i, ctx.struct_names) {
             out.push(tok.clone());
             let mut j = i + 1;
             while let Some(name_tok) = tokens.get(j) {
@@ -2870,7 +3120,7 @@ fn rewrite_expr_slice(
 fn push_uniform_access(
     out: &mut Vec<Tok>,
     name: &str,
-    index_toks: Option<&[Tok]>,
+    subscripts: &[Vec<Tok>],
     bool_kind: UniformBoolKind,
     line: u32,
 ) {
@@ -2878,7 +3128,7 @@ fn push_uniform_access(
         out.push(Tok { kind: TokKind::Ident, text: String::from("f3d_u"), line });
         out.push(Tok { kind: TokKind::Punct, text: String::from("."), line });
         out.push(Tok { kind: TokKind::Ident, text: name.to_string(), line });
-        if let Some(idx) = index_toks {
+        for idx in subscripts {
             out.push(Tok { kind: TokKind::Punct, text: String::from("["), line });
             out.extend_from_slice(idx);
             out.push(Tok { kind: TokKind::Punct, text: String::from("]"), line });

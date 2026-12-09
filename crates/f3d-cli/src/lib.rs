@@ -206,32 +206,11 @@ fn parse_u32_flag(args: &[String], i: usize, flag: &str) -> Result<u32, CliError
 }
 
 fn run_compile_essl(args: &[String]) -> Result<String, CliError> {
-    const USAGE: &str = "usage: f3d compile-essl (<vert.glsl> <frag.glsl> | --shaderlib <lib.glsl.js>) [--name <label>] [--chunks-dir <dir>] [--convention webgl|webgpu|neutral] [--projection-adjusted] [--srgb] [--raw] [--glsl3] [--define K[=V]] [--dir-lights N] [--dir-light-shadows N] [--point-lights N] [--spot-lights N] [--hemi-lights N] [--clipping-planes N] [--emit-wgsl]";
-    let (source_pair, default_name, mut i) = if args.first().map(String::as_str) == Some("--shaderlib") {
-        let Some(lib_path) = args.get(1) else {
-            return Err(CliError::Usage(String::from(USAGE)));
-        };
-        let stem = Path::new(lib_path)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .and_then(|s| s.strip_suffix(".glsl.js"))
-            .or_else(|| Path::new(lib_path).file_stem().and_then(|s| s.to_str()))
-            .unwrap_or("shaderlib")
-            .to_string();
-        (Err(lib_path.clone()), stem, 2usize)
-    } else {
-        let (Some(vert_path), Some(frag_path)) = (args.first(), args.get(1)) else {
-            return Err(CliError::Usage(String::from(USAGE)));
-        };
-        let stem = Path::new(vert_path)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("essl_program")
-            .to_string();
-        (Ok((vert_path.clone(), frag_path.clone())), stem, 2usize)
-    };
+    const USAGE: &str = "usage: f3d compile-essl (<vert.glsl> <frag.glsl> | --shaderlib <lib.glsl.js>) [--name <label>] [--chunks-dir <dir>] [--convention webgl|webgpu|neutral] [--projection-adjusted] [--srgb] [--raw] [--glsl3] [--define K[=V]] [--dir-lights N] [--dir-light-shadows N] [--point-lights N] [--point-light-shadows N] [--spot-lights N] [--spot-light-shadows N] [--hemi-lights N] [--clipping-planes N] [--emit-wgsl]";
 
-    let mut program_name = default_name;
+    let mut shaderlib_path: Option<String> = None;
+    let mut positionals: Vec<String> = Vec::new();
+    let mut program_name_override: Option<String> = None;
     let mut chunks_dir: Option<String> = None;
     let mut convention_name = String::from("webgl");
     let mut conventions = CoordinateConventionOptions::webgl_source();
@@ -239,13 +218,33 @@ fn run_compile_essl(args: &[String]) -> Result<String, CliError> {
     let mut opts = ProgramAssemblyOptions::default();
     let mut emit_wgsl = false;
 
+    let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
+            "--shaderlib" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err(CliError::Usage(String::from(
+                        "--shaderlib requires a path to a Three.js ShaderLib/*.glsl.js file",
+                    )));
+                };
+                if val.starts_with("--") {
+                    return Err(CliError::Usage(format!(
+                        "--shaderlib requires a file path, got flag '{val}'"
+                    )));
+                }
+                if shaderlib_path.is_some() {
+                    return Err(CliError::Usage(String::from(
+                        "--shaderlib may only be specified once",
+                    )));
+                }
+                shaderlib_path = Some(val.clone());
+                i += 2;
+            }
             "--name" => {
                 let Some(val) = args.get(i + 1) else {
                     return Err(CliError::Usage(String::from("--name requires a label")));
                 };
-                program_name = val.clone();
+                program_name_override = Some(val.clone());
                 i += 2;
             }
             "--chunks-dir" => {
@@ -324,8 +323,20 @@ fn run_compile_essl(args: &[String]) -> Result<String, CliError> {
                 opts.light_nums.num_point_lights = parse_u32_flag(args, i, "--point-lights")?;
                 i += 2;
             }
+            "--point-light-shadows" => {
+                opts.light_nums.num_point_light_shadows =
+                    parse_u32_flag(args, i, "--point-light-shadows")?;
+                i += 2;
+            }
             "--spot-lights" => {
                 opts.light_nums.num_spot_lights = parse_u32_flag(args, i, "--spot-lights")?;
+                i += 2;
+            }
+            "--spot-light-shadows" => {
+                let n = parse_u32_flag(args, i, "--spot-light-shadows")?;
+                opts.light_nums.num_spot_light_shadows = n;
+                opts.light_nums.num_spot_light_coords =
+                    opts.light_nums.num_spot_light_coords.max(n);
                 i += 2;
             }
             "--hemi-lights" => {
@@ -342,9 +353,42 @@ fn run_compile_essl(args: &[String]) -> Result<String, CliError> {
                 emit_wgsl = true;
                 i += 1;
             }
-            other => return Err(CliError::Usage(format!("unknown flag '{other}'"))),
+            other if other.starts_with("--") => {
+                return Err(CliError::Usage(format!("unknown flag '{other}'")));
+            }
+            positional => {
+                positionals.push(positional.to_string());
+                i += 1;
+            }
         }
     }
+    let (source_pair, default_name) = match (shaderlib_path, positionals.as_slice()) {
+        (Some(lib_path), []) => {
+            let stem = Path::new(&lib_path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .and_then(|s| s.strip_suffix(".glsl.js"))
+                .or_else(|| Path::new(&lib_path).file_stem().and_then(|s| s.to_str()))
+                .unwrap_or("shaderlib")
+                .to_string();
+            (Err(lib_path), stem)
+        }
+        (Some(_), _) => {
+            return Err(CliError::Usage(String::from(
+                "--shaderlib cannot be combined with positional <vert.glsl> <frag.glsl> paths",
+            )));
+        }
+        (None, [vert_path, frag_path]) => {
+            let stem = Path::new(vert_path)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("essl_program")
+                .to_string();
+            (Ok((vert_path.clone(), frag_path.clone())), stem)
+        }
+        (None, _) => return Err(CliError::Usage(String::from(USAGE))),
+    };
+    let program_name = program_name_override.unwrap_or(default_name);
     if opts.is_raw_shader && opts.output_srgb {
         return Err(CliError::Usage(String::from(
             "--srgb cannot be combined with --raw (raw shaders omit Three.js linearToOutputTexel prefix)",
@@ -770,7 +814,7 @@ fn help_text() -> String {
          USAGE:\n\
            f3d inspect [--preset parity|studio|cinematic]\n\
            f3d verify-shader [--features lit,pbr,normal-map,tangent,instancing,...]\n\
-           f3d compile-essl (<vert.glsl> <frag.glsl> | --shaderlib <lib.glsl.js>) [--name <label>] [--chunks-dir <dir>] [--convention webgl|webgpu|neutral] [--projection-adjusted] [--srgb] [--raw] [--glsl3] [--define K[=V]] [--dir-lights N] [--dir-light-shadows N] [--point-lights N] [--spot-lights N] [--hemi-lights N] [--clipping-planes N] [--emit-wgsl]\n\
+           f3d compile-essl (<vert.glsl> <frag.glsl> | --shaderlib <lib.glsl.js>) [--name <label>] [--chunks-dir <dir>] [--convention webgl|webgpu|neutral] [--projection-adjusted] [--srgb] [--raw] [--glsl3] [--define K[=V]] [--dir-lights N] [--dir-light-shadows N] [--point-lights N] [--point-light-shadows N] [--spot-lights N] [--spot-light-shadows N] [--hemi-lights N] [--clipping-planes N] [--emit-wgsl]\n\
            f3d lower-toon [--variant regular|instanced|instanced-color|gradient-map] [--dir-lights 0..=4] [--linear] [--single-sided] [--custom-node <Class>] [--emit-wgsl]\n\
            f3d inspect-glb <path.glb>\n\
            f3d conformance\n\
@@ -1013,27 +1057,47 @@ mod tests {
         .expect_err("--raw --srgb must be rejected");
         assert!(matches!(conflict, CliError::Usage(_)));
 
-        // Direct --shaderlib mode compiles real pinned r186 meshphong.glsl.js with directional shadow map.
+        // Direct --shaderlib mode works in any flag position (not only argv[0]).
         let phong_lib = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../upstream/three.js/src/renderers/shaders/ShaderLib/meshphong.glsl.js");
         let phong_out = run_cli([
             "compile-essl",
-            "--shaderlib",
-            phong_lib.to_str().unwrap(),
             "--chunks-dir",
             chunks_dir.to_str().unwrap(),
+            "--shaderlib",
+            phong_lib.to_str().unwrap(),
             "--dir-lights",
             "1",
             "--dir-light-shadows",
+            "1",
+            "--spot-lights",
+            "1",
+            "--spot-light-shadows",
             "1",
             "--define",
             "USE_SHADOWMAP",
             "--srgb",
         ])
-        .expect("compile-essl --shaderlib meshphong + shadowmap");
+        .expect("compile-essl --shaderlib meshphong + dir & spot shadowmaps");
         assert!(phong_out.contains("\"program\": \"meshphong\""));
         assert!(phong_out.contains("scalarize-sampler-array"));
         assert!(phong_out.contains("directionalShadowMap[0]"));
+        assert!(phong_out.contains("spotShadowMap[0]"));
+        // Reject mixing --shaderlib with positional paths and flag-like --shaderlib arg.
+        assert!(matches!(
+            run_cli([
+                "compile-essl",
+                vpath.to_str().unwrap(),
+                fpath.to_str().unwrap(),
+                "--shaderlib",
+                phong_lib.to_str().unwrap(),
+            ]),
+            Err(CliError::Usage(_))
+        ));
+        assert!(matches!(
+            run_cli(["compile-essl", "--shaderlib", "--srgb"]),
+            Err(CliError::Usage(_))
+        ));
         let _ = fs::remove_file(&vpath);
         let _ = fs::remove_file(&fpath);
     }

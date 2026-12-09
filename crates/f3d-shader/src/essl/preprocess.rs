@@ -277,6 +277,10 @@ pub fn build_three_prefix(stage: ShaderStage, opts: &ProgramAssemblyOptions) -> 
                 String::from("#ifdef USE_INSTANCING_COLOR"),
                 String::from("attribute vec3 instanceColor;"),
                 String::from("#endif"),
+                String::from("#ifdef USE_SKINNING"),
+                String::from("attribute vec4 skinIndex;"),
+                String::from("attribute vec4 skinWeight;"),
+                String::from("#endif"),
                 String::from("attribute vec3 position;"),
                 String::from("attribute vec3 normal;"),
                 String::from("attribute vec2 uv;"),
@@ -419,22 +423,111 @@ pub fn preprocess_essl(
     assemble_three_program_stage(root_name, source, ShaderStage::Vertex, chunks, &opts)
 }
 
-fn find_named_js_export(js_source: &str, name: &str) -> Option<usize> {
-    for prefix in ["export const ", "export let "] {
-        let pat = format!("{prefix}{name}");
-        let mut search_from = 0usize;
-        while let Some(rel) = js_source[search_from..].find(&pat) {
-            let abs = search_from + rel;
-            let after = abs + pat.len();
-            let boundary_ok = js_source[after..]
-                .chars()
-                .next()
-                .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'));
-            if boundary_ok {
-                return Some(abs);
-            }
-            search_from = after;
+fn skip_js_ws_and_comments(src: &str, mut i: usize) -> usize {
+    let bytes = src.as_bytes();
+    while i < bytes.len() {
+        let ch = match src[i..].chars().next() {
+            Some(c) => c,
+            None => break,
+        };
+        if ch.is_whitespace() {
+            i += ch.len_utf8();
+            continue;
         }
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = if i + 1 < bytes.len() { i + 2 } else { bytes.len() };
+            continue;
+        }
+        break;
+    }
+    i
+}
+
+fn read_js_ident(src: &str, i: usize) -> Option<(&str, usize)> {
+    let mut end = i;
+    for (rel, ch) in src[i..].char_indices() {
+        let ok = if rel == 0 {
+            ch.is_ascii_alphabetic() || ch == '_' || ch == '$'
+        } else {
+            ch.is_ascii_alphanumeric() || ch == '_' || ch == '$'
+        };
+        if !ok {
+            break;
+        }
+        end = i + rel + ch.len_utf8();
+    }
+    (end > i).then_some((&src[i..end], end))
+}
+
+fn find_js_export_rhs(js_source: &str, export_name: Option<&str>) -> Option<usize> {
+    let bytes = js_source.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        i = skip_js_ws_and_comments(js_source, i);
+        if i >= bytes.len() {
+            break;
+        }
+        // Skip quoted strings and template literals so `export const ...` inside text is ignored.
+        let b = bytes[i];
+        if b == b'\'' || b == b'"' || b == b'`' {
+            let quote = b;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i += 1;
+                    if let Some(c) = js_source[i..].chars().next() {
+                        i += c.len_utf8();
+                    }
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                if let Some(c) = js_source[i..].chars().next() {
+                    i += c.len_utf8();
+                }
+            }
+            continue;
+        }
+        if let Some((kw, after_kw)) = read_js_ident(js_source, i) {
+            if kw == "export" {
+                let p = skip_js_ws_and_comments(js_source, after_kw);
+                if let Some(target_name) = export_name {
+                    if let Some((decl_kw, after_decl)) = read_js_ident(js_source, p)
+                        && matches!(decl_kw, "const" | "let" | "var")
+                    {
+                        let p2 = skip_js_ws_and_comments(js_source, after_decl);
+                        if let Some((ident, after_ident)) = read_js_ident(js_source, p2)
+                            && ident == target_name
+                        {
+                            let p3 = skip_js_ws_and_comments(js_source, after_ident);
+                            if bytes.get(p3) == Some(&b'=') && bytes.get(p3 + 1) != Some(&b'=') {
+                                return Some(p3 + 1);
+                            }
+                        }
+                    }
+                } else if let Some((decl_kw, after_decl)) = read_js_ident(js_source, p)
+                    && decl_kw == "default"
+                {
+                    return Some(after_decl);
+                }
+            }
+            i = after_kw;
+            continue;
+        }
+        i += js_source[i..].chars().next()?.len_utf8();
     }
     None
 }
@@ -443,14 +536,13 @@ fn find_named_js_export(js_source: &str, name: &str) -> Option<usize> {
 /// (`export default /* glsl */\`...\`;`) or named export (`export const vertex = /* glsl */\`...\`;`).
 #[must_use]
 pub fn extract_js_glsl_template(js_source: &str, export_name: Option<&str>) -> Option<String> {
-    let start_search = if let Some(name) = export_name {
-        find_named_js_export(js_source, name)?
-    } else {
-        js_source.find("export default")?
-    };
-    let tail = &js_source[start_search..];
-    let open = tail.find('`')?;
-    let mut i = open + 1;
+    let rhs_start = find_js_export_rhs(js_source, export_name)?;
+    let open = skip_js_ws_and_comments(js_source, rhs_start);
+    if js_source.as_bytes().get(open) != Some(&b'`') {
+        return None;
+    }
+    let tail = &js_source[open..];
+    let mut i = 1;
     let mut out = String::new();
     while i < tail.len() {
         let ch = tail[i..].chars().next()?;

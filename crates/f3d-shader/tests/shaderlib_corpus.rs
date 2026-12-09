@@ -179,6 +179,88 @@ fn translates_and_naga_validates_pinned_r186_shaderlib_corpus() {
         .defines
         .insert(String::from("USE_INSTANCING_COLOR"), String::new());
 
+    // Basic (RGBA-packed sampler2D) and VSM shadow maps exercise fragment derivative hoisting.
+    let mut phong_shadow_basic_opts = base_opts();
+    phong_shadow_basic_opts.light_nums.num_dir_lights = 1;
+    phong_shadow_basic_opts.light_nums.num_dir_light_shadows = 1;
+    phong_shadow_basic_opts
+        .defines
+        .insert(String::from("USE_SHADOWMAP"), String::new());
+
+    let mut phong_shadow_vsm_opts = phong_shadow_basic_opts.clone();
+    phong_shadow_vsm_opts
+        .defines
+        .insert(String::from("SHADOWMAP_TYPE_VSM"), String::new());
+
+    // Combined dir + spot + point + hemi lights with all 3 shadow struct arrays (PCF).
+    let mut phong_multilight_shadow_opts = base_opts();
+    phong_multilight_shadow_opts.light_nums.num_dir_lights = 1;
+    phong_multilight_shadow_opts.light_nums.num_dir_light_shadows = 1;
+    phong_multilight_shadow_opts.light_nums.num_spot_lights = 1;
+    phong_multilight_shadow_opts.light_nums.num_spot_light_shadows = 1;
+    phong_multilight_shadow_opts.light_nums.num_spot_light_coords = 1;
+    phong_multilight_shadow_opts.light_nums.num_point_lights = 1;
+    phong_multilight_shadow_opts.light_nums.num_point_light_shadows = 1;
+    phong_multilight_shadow_opts.light_nums.num_hemi_lights = 1;
+    phong_multilight_shadow_opts
+        .defines
+        .insert(String::from("USE_SHADOWMAP"), String::new());
+    phong_multilight_shadow_opts
+        .defines
+        .insert(String::from("SHADOWMAP_TYPE_PCF"), String::new());
+
+    // Skeletal skinning (`boneTexture` vertex-stage textureSize + texelFetch).
+    let mut lambert_skinned_opts = lambert_dir_opts.clone();
+    lambert_skinned_opts
+        .defines
+        .insert(String::from("USE_SKINNING"), String::new());
+
+    // PBR `MeshPhysicalMaterial` with sheen + iridescence lobes.
+    let mut physical_sheen_irid_opts = physical_opts.clone();
+    physical_sheen_irid_opts
+        .defines
+        .insert(String::from("USE_SHEEN"), String::new());
+    physical_sheen_irid_opts
+        .defines
+        .insert(String::from("USE_IRIDESCENCE"), String::new());
+
+    // PBR `MeshStandardMaterial` with tangent-space normal map + albedo + roughness + metalness maps.
+    let mut physical_pbr_maps_opts = physical_opts.clone();
+    physical_pbr_maps_opts
+        .defines
+        .insert(String::from("USE_UV"), String::new());
+    for (flag, uv_macro, uniform_decl) in [
+        ("USE_MAP", "MAP_UV", "uniform mat3 mapTransform;"),
+        (
+            "USE_NORMALMAP",
+            "NORMALMAP_UV",
+            "uniform mat3 normalMapTransform;",
+        ),
+        (
+            "USE_ROUGHNESSMAP",
+            "ROUGHNESSMAP_UV",
+            "uniform mat3 roughnessMapTransform;",
+        ),
+        (
+            "USE_METALNESSMAP",
+            "METALNESSMAP_UV",
+            "uniform mat3 metalnessMapTransform;",
+        ),
+    ] {
+        physical_pbr_maps_opts
+            .defines
+            .insert(String::from(flag), String::new());
+        physical_pbr_maps_opts
+            .defines
+            .insert(String::from(uv_macro), String::from("vUv"));
+        physical_pbr_maps_opts
+            .extra_prefix_lines
+            .push(String::from(uniform_decl));
+    }
+    physical_pbr_maps_opts
+        .defines
+        .insert(String::from("USE_NORMALMAP_TANGENTSPACE"), String::new());
+
     // Covers ALL 18/18 pinned Three.js r186 `ShaderLib/*.glsl.js` programs plus key feature defines.
     let cases: Vec<(&str, &str, ProgramAssemblyOptions)> = vec![
         ("background", "background", base_opts()),
@@ -193,14 +275,20 @@ fn translates_and_naga_validates_pinned_r186_shaderlib_corpus() {
         ("meshbasic_instanced", "meshbasic", basic_instanced_opts),
         ("meshlambert_dir1", "meshlambert", lambert_dir_opts),
         ("meshlambert_clip2", "meshlambert", lambert_clip_opts),
+        ("meshlambert_skinned", "meshlambert", lambert_skinned_opts),
         ("meshmatcap", "meshmatcap", base_opts()),
         ("meshnormal", "meshnormal", base_opts()),
         ("meshphong_dir1", "meshphong", phong_dir_opts),
         ("meshphong_fog_exp2", "meshphong", phong_fog_opts),
         ("meshphong_shadow_dir1", "meshphong", phong_shadow_opts),
+        ("meshphong_shadow_basic_dir1", "meshphong", phong_shadow_basic_opts),
+        ("meshphong_shadow_vsm_dir1", "meshphong", phong_shadow_vsm_opts),
+        ("meshphong_multilight_shadows", "meshphong", phong_multilight_shadow_opts),
         ("meshphong_instanced_shadow", "meshphong", phong_inst_shadow_opts),
         ("meshphysical_standard_dir1", "meshphysical", physical_opts),
         ("meshphysical_clearcoat", "meshphysical", physical_clearcoat_opts),
+        ("meshphysical_sheen_iridescence", "meshphysical", physical_sheen_irid_opts),
+        ("meshphysical_pbr_maps", "meshphysical", physical_pbr_maps_opts),
         ("meshtoon_dir1", "meshtoon", toon_dir_opts),
         ("points", "points", base_opts()),
         ("shadow_dir1", "shadow", shadow_mat_opts),

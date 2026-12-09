@@ -469,6 +469,9 @@ pub const STD140_WGSL_LAYOUT_TABLE: &[Std140WgslRule] = &[
     Std140WgslRule { glsl_type: "int", wgsl_uniform_type: "i32", std140_align: 4, std140_size: 4, wgsl_align: 4, wgsl_size: 4, uniform_array_stride: 16, requires_padding_or_wrapper: true, note: "Scalar matches; int[N] requires 16-byte stride in WGSL uniform." },
     Std140WgslRule { glsl_type: "uint", wgsl_uniform_type: "u32", std140_align: 4, std140_size: 4, wgsl_align: 4, wgsl_size: 4, uniform_array_stride: 16, requires_padding_or_wrapper: true, note: "Scalar matches; uint[N] requires 16-byte stride in WGSL uniform." },
     Std140WgslRule { glsl_type: "bool", wgsl_uniform_type: "u32", std140_align: 4, std140_size: 4, wgsl_align: 4, wgsl_size: 4, uniform_array_stride: 16, requires_padding_or_wrapper: true, note: "WGSL forbids host-shareable bool in var<uniform>; lowered to u32 (`!= 0u`)." },
+    Std140WgslRule { glsl_type: "bvec2", wgsl_uniform_type: "vec2<u32>", std140_align: 8, std140_size: 8, wgsl_align: 8, wgsl_size: 8, uniform_array_stride: 16, requires_padding_or_wrapper: true, note: "WGSL forbids host-shareable vec2<bool> in var<uniform>; lowered to vec2<u32> (`notEqual(..., uvec2(0u))`)." },
+    Std140WgslRule { glsl_type: "bvec3", wgsl_uniform_type: "vec3<u32>", std140_align: 16, std140_size: 12, wgsl_align: 16, wgsl_size: 12, uniform_array_stride: 16, requires_padding_or_wrapper: true, note: "WGSL forbids host-shareable vec3<bool> in var<uniform>; lowered to vec3<u32> (`notEqual(..., uvec3(0u))`)." },
+    Std140WgslRule { glsl_type: "bvec4", wgsl_uniform_type: "vec4<u32>", std140_align: 16, std140_size: 16, wgsl_align: 16, wgsl_size: 16, uniform_array_stride: 16, requires_padding_or_wrapper: true, note: "WGSL forbids host-shareable vec4<bool> in var<uniform>; lowered to vec4<u32> (`notEqual(..., uvec4(0u))`)." },
     Std140WgslRule { glsl_type: "vec2", wgsl_uniform_type: "vec2<f32>", std140_align: 8, std140_size: 8, wgsl_align: 8, wgsl_size: 8, uniform_array_stride: 16, requires_padding_or_wrapper: true, note: "Matches standalone; vec2[N] requires 16-byte stride in both std140 and WGSL uniform." },
     Std140WgslRule { glsl_type: "ivec2", wgsl_uniform_type: "vec2<i32>", std140_align: 8, std140_size: 8, wgsl_align: 8, wgsl_size: 8, uniform_array_stride: 16, requires_padding_or_wrapper: true, note: "Matches standalone; array stride rounded to 16 bytes." },
     Std140WgslRule { glsl_type: "uvec2", wgsl_uniform_type: "vec2<u32>", std140_align: 8, std140_size: 8, wgsl_align: 8, wgsl_size: 8, uniform_array_stride: 16, requires_padding_or_wrapper: true, note: "Matches standalone; array stride rounded to 16 bytes." },
@@ -535,10 +538,24 @@ const fn round_up(value: u32, align: u32) -> u32 {
 }
 
 fn parse_array_len(suffix: Option<&str>) -> Option<u32> {
-    let s = suffix?;
-    let trimmed = s.trim();
-    let inner = trimmed.strip_prefix('[')?.strip_suffix(']')?.trim();
-    inner.parse::<u32>().ok()
+    let mut rest = suffix?.trim();
+    if !rest.starts_with('[') {
+        return None;
+    }
+    let mut total = 1u32;
+    while !rest.is_empty() {
+        let after_lb = rest.strip_prefix('[')?;
+        let rb = after_lb.find(']')?;
+        let inner = after_lb[..rb].trim().trim_end_matches(['u', 'U']);
+        let n = if let Some(hex) = inner.strip_prefix("0x").or_else(|| inner.strip_prefix("0X")) {
+            u32::from_str_radix(hex, 16).ok()?
+        } else {
+            inner.parse::<u32>().ok()?
+        };
+        total = total.checked_mul(n)?;
+        rest = after_lb[rb + 1..].trim();
+    }
+    Some(total)
 }
 
 /// Computes deterministic `std140` byte offsets for `F3dUniforms` primitive/matrix fields.
