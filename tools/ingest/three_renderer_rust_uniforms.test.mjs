@@ -118,13 +118,25 @@ test(`${family} ${warm ? 'precompiled' : 'cold'} draws consume the Rust uniform 
   for (const object of f.objects) object.onBeforeRender = () => f.tint.setRGB(...sequence[callback++ % sequence.length]);
   f.renderer.render(f.scene, f.camera);
   f.renderer.render(f.scene, f.camera); f.tint.setRGB(9, 9, 9); await drain(f.renderer);
-  const draws = tintDraws(f.device); assert.equal(draws.length, 4);
+  const draws = tintDraws(f.device); assert.equal(draws.length, 4); assert.equal(callback, 4);
   assert.deepEqual(draws.map(selectedTint), [colors[0], colors[1], colors[1], colors[2]]);
   const info = f.renderer.info.f3d.rustCore;
   assert.equal(info.component, 'program-uniform-allocation'); assert.equal(info.implementationOwner, 'rust-wasm-f3d-runtime');
   assert.ok(info.allocations >= 4); assert.ok(info.liveAllocators > 0);
   const pages = f.device.buffers.filter(buffer => buffer.label?.includes('program-uniforms'));
   f.renderer.render(f.scene, f.camera); await drain(f.renderer);
+  const reused = f.renderer.info.f3d.rustCore, nextDraws = tintDraws(f.device).slice(4);
+  assert.equal(reused.wasmCalls, info.wasmCalls, 'stable node/ESSL draws reuse the Rust plan without another ABI call');
+  assert.ok(reused.planReuses > info.planReuses);
+  assert.equal(callback, 6, 'allocation reuse must not omit or replay source callbacks');
+  assert.deepEqual(nextDraws.map(selectedTint), [colors[0], colors[1]], 'reused offsets capture the new callback values');
+  for (let i = 0; i < nextDraws.length; i++) {
+    assert.deepEqual([...nextDraws[i].groups.keys()], [...draws[i].groups.keys()]);
+    for (const [index, use] of nextDraws[i].groups) {
+      assert.equal(use.group, draws[i].groups.get(index).group, 'published bind groups retain identity');
+      assert.deepEqual(use.offsets, draws[i].groups.get(index).offsets, 'stable plans preserve recorded dynamic offsets');
+    }
+  }
   assert.deepEqual(f.device.buffers.filter(buffer => buffer.label?.includes('program-uniforms')), pages, 'warm draws retain GPU pages');
   f.renderer.dispose(); assert.equal(f.renderer.info.f3d.rustCore.liveAllocators, 0);
   assert.ok(pages.every(page => page.destroyed));
@@ -228,7 +240,7 @@ test('independent arena owners share one runtime module and release only their o
   assert.equal(first.getTelemetry().liveAllocators, 0); assert.equal(second.getTelemetry().liveAllocators, 0);
 });
 
-test('older runtime packages retain scalar fixed allocation when the run ABI is absent', async t => {
+test('older runtime packages reuse scalar fixed allocation plans when the run ABI is absent', async t => {
   const wasm = hostRuntime();
   Object.defineProperty(wasm.WasmUniformPageAllocator.prototype, 'allocate_run', {value: undefined});
   const f = fixture(t, 'fixed', async () => wasm);
@@ -239,7 +251,8 @@ test('older runtime packages retain scalar fixed allocation when the run ABI is 
   const second = f.renderer.info.f3d.rustCore;
   assert.equal(second.runReservations, 0);
   assert.equal(second.allocations, 4);
-  assert.equal(second.wasmCalls - first.wasmCalls, 3, 'scalar path resets once and allocates two draws');
+  assert.equal(second.wasmCalls, first.wasmCalls, 'scalar runtime results are reusable without the run ABI');
+  assert.equal(second.planReuses - first.planReuses, 2);
   assert.deepEqual(fixedPackets(f.device).map(packet => packet.color), [colors[0], colors[0], colors[1], colors[1]]);
   f.renderer.dispose(); assert.equal(f.renderer.info.f3d.rustCore.liveAllocators, 0);
 });
