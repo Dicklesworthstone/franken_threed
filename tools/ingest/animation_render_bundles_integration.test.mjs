@@ -102,6 +102,53 @@ test('fixed storage slots reject aligned offsets that cannot address a complete 
   r.render(frame([mesh]));assert.equal(d.snapshots[0][0].args[4],0);await r.whenIdle();
 });
 
+test('fixed run plans are validated before publication and rejected owners are released',async t=>{
+  for(const invalid of [null,{pageIndex:1},{offset:256},{offset:NaN},{stride:128},{count:3}]){
+    let reject=true,created=0,freed=0;
+    const factory=()=>{created++;return {
+      addPages(){},begin(){},allocate(){assert.fail('static plans must not allocate per draw');},
+      allocateRun(stride,count){return reject?(invalid===null?null:{pageIndex:0,offset:0,stride,count,...invalid}):
+        {pageIndex:0,offset:0,stride,count};},dispose(){freed++;},
+    };};
+    const {device:d,gpu,renderer:r}=await setup({instancing:true,createUniformPageAllocator:factory});
+    t.after(()=>{r.dispose();gpu.dispose();});
+    const mesh=await r.addMesh(gpu),writes=d.writes.length;
+    assert.throws(()=>r.render(frame([mesh])),{code:invalid===null?'ANIMATION_RENDER_LIMIT':'ANIMATION_RENDER_VALUE'});
+    assert.equal(d.writes.length,writes);assert.equal(d.submissions.length,0);assert.equal(freed,1);
+    reject=false;r.render(frame([{mesh,baseColor:[.25,0,0,1]}]));await r.whenIdle();
+    assert.equal(uniforms(d.snapshots[0][0])[16],.25);assert.equal(created,2);
+    r.dispose();assert.equal(freed,2);
+  }
+});
+
+test('a fixed run survives abandoned frames and changing draw counts without host reservations',async t=>{
+  const calls=[];let freed=0;
+  const factory=()=>({
+    addPages(capacities){calls.push(['pages',...capacities]);},begin(){calls.push(['begin']);},
+    allocate(){assert.fail('static plans must not allocate per draw');},
+    allocateRun(stride,count){calls.push(['run',stride,count]);return {pageIndex:0,offset:0,stride,count};},
+    dispose(){freed++;},
+  });
+  const {device:d,gpu,renderer:r}=await setup({instancing:true,createUniformPageAllocator:factory});
+  t.after(()=>{r.dispose();gpu.dispose();});
+  const mesh=await r.addMesh(gpu),writes=d.writes.length;
+  assert.throws(()=>r.render(frame([{mesh,baseColor:[1,0,0,1]},{mesh,worldMatrix:[]}])));
+  assert.equal(d.writes.length,writes);assert.equal(d.submissions.length,0);
+  const reserved=calls.slice();let reads=0;
+  const packet=value=>({mesh,get baseColor(){reads++;return [value,0,0,1];}});
+  for(const values of [[.25,.5],[],[.75],[.125,.25,.5,.75]])
+    r.render(frame(values.map(packet)));
+  await r.whenIdle();assert.equal(reads,7,'draw values are read only at their source-order stage');
+  assert.deepEqual(calls,reserved);assert.deepEqual(calls,[['pages',1024],['begin'],['run',256,4]]);
+  for(const [index,values] of [[0,[.25,.5]],[2,[.75]],[3,[.125,.25,.5,.75]]]){
+    const snapshot=d.snapshots[index][0],words=uniforms(snapshot);
+    assert.equal(snapshot.args[1],values.length);assert.equal(snapshot.args[4],0);
+    for(let slot=0;slot<values.length;slot++)assert.equal(words[slot*64+16],values[slot]);
+  }
+  d.lose();await assert.rejects(r.whenIdle(),{code:'ANIMATION_RENDER_LOST'});
+  assert.equal(freed,1);r.dispose();assert.equal(freed,1);
+});
+
 for(const instancing of [false,true])
 test(`animated buffers, cameras and material factors stay live in reused bundles (instancing=${instancing})`,async()=>{
   const {device:d,source:g,gpu,renderer:r}=await setup({instancing});

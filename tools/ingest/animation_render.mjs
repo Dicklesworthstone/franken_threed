@@ -1304,7 +1304,7 @@ export async function createGpuAnimationRenderer(
     disposed = false,
     terminal = null,
     busy = false;
-  let drawCallCount = 0, bundleCache = null, fixedUniformAllocator = null;
+  let drawCallCount = 0, bundleCache = null, fixedUniformAllocator = null, fixedUniformPlan = null;
   let releaseDeviceLoss = null;
   let version = 0,
     drawCount = 0,
@@ -1475,6 +1475,7 @@ export async function createGpuAnimationRenderer(
     programs?.dispose();
     nodePrograms?.dispose();
     const previousAllocator = fixedUniformAllocator; fixedUniformAllocator = null;
+    fixedUniformPlan = null;
     previousAllocator?.dispose();
     for (const buffer of buffers.keys()) forget(buffer);
     if (sharedBuffers)
@@ -2827,7 +2828,8 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
       }
       programs.begin();
       nodePrograms?.begin();
-      fixedUniformAllocator?.begin();
+      if (!fixedUniformPlan) fixedUniformAllocator?.begin();
+      let fixedDrawIndex = 0;
       let firstCoreOffset = -1, lastCoreOffset = -1;
       for (let i = 0; i < draws.length; i++) {
         const input = owned.has(draws[i]) ? { mesh: draws[i] } : draws[i];
@@ -2897,7 +2899,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
         let uniformOffset = i * stride;
         if (createUniformPageAllocator) {
           if (!fixedUniformAllocator) {
-            let candidate;
+            let candidate, plan = null;
             try {
               candidate = createUniformPageAllocator({alignment, maxBytes: arenaBytes});
               if (!candidate || ['addPages', 'allocate', 'begin', 'dispose'].some(name => typeof candidate[name] !== 'function'))
@@ -2906,16 +2908,39 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
               // Reserve complete slots so storage instance indices stay integral.
               candidate.addPages(Uint32Array.of(arenaBytes));
               candidate.begin();
+              if (typeof candidate.allocateRun === 'function') {
+                const run = candidate.allocateRun(stride, maxDraws);
+                if (run === null) fail("ANIMATION_RENDER_LIMIT", "Draw uniform allocator exhausted the fixed plan capacity");
+                const {pageIndex, offset, stride: step, count} = run ?? {};
+                if (pageIndex !== 0 || !Number.isSafeInteger(offset) || offset < 0 || offset % alignment ||
+                    step !== stride || count !== maxDraws || offset + count * step > arenaBytes ||
+                    instancing && offset % stride)
+                  fail("ANIMATION_RENDER_VALUE", "Uniform allocator returned an invalid fixed draw plan");
+                plan = Object.freeze({offset, stride: step, count});
+              }
             } catch (error) {
               if (typeof candidate?.dispose === 'function') candidate.dispose();
               throw error;
             }
             fixedUniformAllocator = candidate;
+            fixedUniformPlan = plan;
           }
-          const slice = fixedUniformAllocator.allocate(stride);
-          if (slice === null) fail("ANIMATION_RENDER_LIMIT", "Draw uniform allocator exhausted the frame capacity");
-          uniformOffset = slice?.offset;
-          if (slice?.pageIndex !== 0 || !Number.isSafeInteger(uniformOffset) || uniformOffset < 0 ||
+          let pageIndex;
+          if (fixedUniformPlan) {
+            // The immutable one-page layout is reused only after the preceding
+            // commands were submitted or discarded. Program draws do not consume
+            // these slots, and no source getter is read early to count them.
+            if (fixedDrawIndex >= fixedUniformPlan.count)
+              fail("ANIMATION_RENDER_LIMIT", "Fixed draw plan exhausted the frame capacity");
+            pageIndex = 0;
+            uniformOffset = fixedUniformPlan.offset + fixedDrawIndex * fixedUniformPlan.stride;
+          } else {
+            const slice = fixedUniformAllocator.allocate(stride);
+            if (slice === null) fail("ANIMATION_RENDER_LIMIT", "Draw uniform allocator exhausted the frame capacity");
+            pageIndex = slice?.pageIndex; uniformOffset = slice?.offset;
+          }
+          fixedDrawIndex++;
+          if (pageIndex !== 0 || !Number.isSafeInteger(uniformOffset) || uniformOffset < 0 ||
               uniformOffset % alignment || instancing && uniformOffset % stride ||
               uniformOffset + stride > arenaBytes || lastCoreOffset !== -1 && uniformOffset < lastCoreOffset + stride)
             fail("ANIMATION_RENDER_VALUE", "Uniform allocator returned an invalid draw slice");

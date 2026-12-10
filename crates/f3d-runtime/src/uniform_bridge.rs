@@ -33,6 +33,15 @@ impl UniformPageBridge {
         }).map_err(|e| e.to_string())
     }
 
+    /// Returns `[page_index, byte_offset, byte_stride, count]` for a complete
+    /// fixed-size run, or an empty vector when no page can hold the whole run.
+    pub fn allocate_run(&mut self, byte_stride: u32, count: u32) -> Result<Vec<u32>, String> {
+        self.inner.allocate_run(byte_stride, count).map(|run| match run {
+            Some(run) => vec![run.page_index, run.byte_offset, run.byte_stride, run.count],
+            None => Vec::new(),
+        }).map_err(|e| e.to_string())
+    }
+
     /// Resets cursors after the previous commands were submitted or discarded.
     pub fn begin(&mut self) { self.inner.begin(); }
 }
@@ -64,6 +73,11 @@ impl WasmUniformPageAllocator {
         self.inner.allocate(byte_length).map_err(|e| JsValue::from_str(&e))
     }
 
+    /// Reserves a compact run plan once, without a host call per fixed draw.
+    pub fn allocate_run(&mut self, byte_stride: u32, count: u32) -> Result<Vec<u32>, JsValue> {
+        self.inner.allocate_run(byte_stride, count).map_err(|e| JsValue::from_str(&e))
+    }
+
     /// Begins the next queue-ordered submission window.
     pub fn begin(&mut self) { self.inner.begin(); }
 }
@@ -92,5 +106,17 @@ mod tests {
         bridge.add_pages(&[256]).unwrap();
         assert!(bridge.allocate(3).is_err());
         assert_eq!(bridge.allocate(4).unwrap(), [0, 0]);
+    }
+
+    #[test]
+    fn fixed_run_abi_is_compact_and_exhaustion_keeps_the_plan_available() {
+        let mut bridge = UniformPageBridge::new(256, 4096).unwrap();
+        bridge.add_pages(&[4096]).unwrap();
+        assert!(bridge.allocate_run(256, 17).unwrap().is_empty());
+        assert!(bridge.allocate_run(20, 1).is_err());
+        assert_eq!(bridge.allocate_run(256, 16).unwrap(), [0, 0, 256, 16]);
+        assert!(bridge.allocate(4).unwrap().is_empty());
+        bridge.begin();
+        assert_eq!(bridge.allocate_run(256, 16).unwrap(), [0, 0, 256, 16]);
     }
 }

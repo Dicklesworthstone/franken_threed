@@ -5,7 +5,7 @@ export function createRustUniformPageOwner(wasm) {
   if (typeof wasm?.WasmUniformPageAllocator !== 'function')
     throw new TypeError('RUST_CORE_WASM_ABI: initialized runtime must export WasmUniformPageAllocator');
   const allocators = new Set();
-  let disposed = false, wasmCalls = 0, allocations = 0, allocatedBytes = 0, pageCount = 0;
+  let disposed = false, wasmCalls = 0, allocations = 0, allocatedBytes = 0, pageCount = 0, runReservations = 0;
   function live() { if (disposed) throw new Error('RUST_CORE_DISPOSED: uniform allocation owner is disposed'); }
   function createUniformPageAllocator({alignment, maxBytes}) {
     live();
@@ -29,6 +29,20 @@ export function createRustUniformPageOwner(wasm) {
         allocations++; allocatedBytes += byteLength;
         return {pageIndex: result[0], offset: result[1]};
       },
+      // Older generated runtime packages still use their scalar allocator.
+      // A run reserves slots once; telemetry counts reservations, not uploads
+      // or how many later frames reuse the same fixed plan.
+      ...(typeof core.allocate_run === 'function' ? {allocateRun(byteStride, count) {
+        if (!Number.isSafeInteger(byteStride) || byteStride < 4 || byteStride > 0xffffffff ||
+            byteStride % alignment || !Number.isSafeInteger(count) || count < 1 || count > 0xffffffff)
+          throw new RangeError('RUST_CORE_VALUE: uniform runs need aligned slot sizes and positive u32 counts');
+        const result = invoke('allocate_run', byteStride, count);
+        if (result.length === 0) return null;
+        if (result.length !== 4 || result[2] !== byteStride || result[3] !== count)
+          throw new Error('RUST_CORE_WASM_ABI: uniform run must contain its page, offset, stride and count');
+        allocations += count; allocatedBytes += byteStride * count; runReservations++;
+        return Object.freeze({pageIndex: result[0], offset: result[1], stride: result[2], count: result[3]});
+      }} : {}),
       begin() { invoke('begin'); },
       dispose() {
         if (released) return;
@@ -42,7 +56,7 @@ export function createRustUniformPageOwner(wasm) {
     getTelemetry() {
       return Object.freeze({enabled: true, initialized: true, disposed, component: 'program-uniform-allocation',
         implementationOwner: 'rust-wasm-f3d-runtime', liveAllocators: allocators.size,
-        wasmCalls, allocations, allocatedBytes, pageCount});
+        wasmCalls, allocations, allocatedBytes, pageCount, runReservations});
     },
     dispose() {
       if (disposed) return;

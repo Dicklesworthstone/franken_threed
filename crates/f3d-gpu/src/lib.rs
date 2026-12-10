@@ -26,4 +26,4 @@ pub use indirect_cull::{
 };
 pub use megabuffer::{MegabufferAllocation, MegabufferError, MegabufferPool, MegabufferStats};
 pub use staging_ring::{StagingRing, StagingRingError, StagingSlice};
-pub use uniform_arena::{UniformArenaError, UniformPageAllocator, UniformPageSlice};
+pub use uniform_arena::{UniformArenaError, UniformPageAllocator, UniformPageRun, UniformPageSlice};

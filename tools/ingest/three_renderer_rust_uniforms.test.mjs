@@ -28,6 +28,11 @@ function hostRuntime() {
       }
       return new Uint32Array();
     }
+    allocate_run(stride, count) {
+      assert.equal(stride % this.alignment, 0); assert.ok(count > 0);
+      const result = this.allocate(stride * count);
+      return result.length ? Uint32Array.of(result[0], result[1], stride, count) : result;
+    }
     begin() { assert.equal(this.freed, false); for (const page of this.pages) page.used = 0; }
     free() { assert.equal(this.freed, false); this.freed = true; }
   }};
@@ -159,10 +164,12 @@ test(`${kind} ${warm ? 'precompiled' : 'cold'} material draws execute Rust alloc
     [colors[0], colors[0], colors[1], colors[1]]);
   assert.equal(tintDraws(f.device).length, 0, 'ordinary materials keep the fixed shader owner');
   const info = f.renderer.info.f3d.rustCore;
-  assert.ok(info.allocations >= 4, 'ordinary fixed packets must reach Rust');
+  assert.equal(info.runReservations, 1, 'Rust plans the complete fixed arena once');
+  assert.equal(info.allocations, 8, 'telemetry counts reserved slots, not frame reuse');
   assert.ok(info.liveAllocators > 0);
   const buffers = new Set(packets.map(packet => packet.buffer)); assert.equal(buffers.size, 1);
   f.renderer.render(f.scene, f.camera); await drain(f.renderer);
+  assert.equal(f.renderer.info.f3d.rustCore.wasmCalls, info.wasmCalls, 'later fixed frames need no allocator calls');
   assert.ok(fixedPackets(f.device).every(packet => buffers.has(packet.buffer)), 'later frames retain the fixed arena buffer');
   f.renderer.dispose(); assert.equal(f.renderer.info.f3d.rustCore.liveAllocators, 0);
   assert.ok([...buffers].every(buffer => buffer.destroyed));
@@ -219,4 +226,20 @@ test('independent arena owners share one runtime module and release only their o
   assert.deepEqual(b.allocate(16), {pageIndex: 0, offset: 0});
   assert.deepEqual(b.allocate(16), {pageIndex: 0, offset: 256}); second.dispose();
   assert.equal(first.getTelemetry().liveAllocators, 0); assert.equal(second.getTelemetry().liveAllocators, 0);
+});
+
+test('older runtime packages retain scalar fixed allocation when the run ABI is absent', async t => {
+  const wasm = hostRuntime();
+  Object.defineProperty(wasm.WasmUniformPageAllocator.prototype, 'allocate_run', {value: undefined});
+  const f = fixture(t, 'fixed', async () => wasm);
+  await f.renderer.init();
+  f.renderer.render(f.scene, f.camera); await drain(f.renderer);
+  const first = f.renderer.info.f3d.rustCore;
+  f.tint.setRGB(...colors[1]); f.renderer.render(f.scene, f.camera); await drain(f.renderer);
+  const second = f.renderer.info.f3d.rustCore;
+  assert.equal(second.runReservations, 0);
+  assert.equal(second.allocations, 4);
+  assert.equal(second.wasmCalls - first.wasmCalls, 3, 'scalar path resets once and allocates two draws');
+  assert.deepEqual(fixedPackets(f.device).map(packet => packet.color), [colors[0], colors[0], colors[1], colors[1]]);
+  f.renderer.dispose(); assert.equal(f.renderer.info.f3d.rustCore.liveAllocators, 0);
 });
