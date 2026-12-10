@@ -270,7 +270,16 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
     try {
     // Use the existing immutable sampled history, including prior ordinary
     // draws. Texture admission precedes any attribute-range acknowledgement.
-    for (const texture of morphTextures) morphInputs.set(texture, captureTexture(texture));
+    for (const texture of morphTextures) {
+      if (texture.isDataTexture === true && texture.version === 0 &&
+          three.RedFormat !== undefined && three.FloatType !== undefined &&
+          texture.format === three.RedFormat && texture.type === three.FloatType) {
+        const empty = new three.DataTexture(new Float32Array(1), 1, 1, three.RedFormat, three.FloatType);
+        morphInputs.set(texture, {texture: empty, release() { empty.dispose(); }});
+      } else {
+        morphInputs.set(texture, captureTexture(texture));
+      }
+    }
     const accepted = new Map([...streams].map(attribute => [attribute, history.capture(attribute)]));
     // Preserve the source's public update and lazy texture creation effects at
     // acceptance. Private views recompute only from frozen bones during draws.

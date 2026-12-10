@@ -592,14 +592,20 @@ test('automatic LOD capture preserves the optional path and late hook identities
   const f = await fixture(t), lod = new T.LOD(); f.scene.remove(f.mesh); lod.addLevel(f.mesh, 0); f.scene.add(lod);
   f.renderer.render(f.scene, f.camera); await drain(f.renderer);
   assert.equal(instanceDraws(f.device).length, 1);
+  // Warm swap from LOD to direct mesh executes synchronously (matching upstream WebGLRenderer).
   f.scene.remove(lod); f.scene.add(f.mesh);
   f.renderer.render(f.scene, f.camera);
+  assert.equal(instanceDraws(f.device).length, 2);
+  // An unprepared scene defers through optional capture and preserves late hook identities.
+  const queuedScene = new T.Scene();
+  queuedScene.add(f.mesh);
+  f.renderer.render(queuedScene, f.camera);
   let calls = 0;
   f.mesh.onBeforeRender = function (_renderer, _scene, camera) { calls++; assert.equal(this, f.mesh); assert.equal(camera, f.camera); };
   await drain(f.renderer); assert.equal(calls, 1);
-  f.mesh.onBeforeRender = T.Object3D.prototype.onBeforeRender; f.scene.remove(f.mesh); lod.add(f.mesh); f.scene.add(lod);
+  f.mesh.onBeforeRender = T.Object3D.prototype.onBeforeRender; queuedScene.remove(f.mesh); lod.add(f.mesh); f.scene.add(lod);
   renderThreePassScene(f.renderer, f.scene, f.camera); await drain(f.renderer);
-  assert.equal(instanceDraws(f.device).length, 3);
+  assert.equal(instanceDraws(f.device).length, 4);
   assert.equal(f.renderer._passInstances.pendingBytes, 0); assert.equal(f.renderer._materialCaptureValues, 0);
 });
 
@@ -614,4 +620,23 @@ test('optional shared history capacity preserves ordinary uploads and refuses un
   assert.equal(history.bytes, 64);
   assert.throws(() => history.capture(b.instanceMatrix), {code: 'GEOMETRY_GPU_HISTORY'});
   first.dispose(); second.dispose(); history.dispose();
+});
+
+test('version-0 InstancedMesh morphTexture captures empty zero descriptor without THREE_TEXTURE_NOT_READY', async t => {
+  const f = await fixture(t);
+  const pos = f.mesh.geometry.attributes.position;
+  f.mesh.geometry.morphAttributes.position = [new T.BufferAttribute(new Float32Array(pos.count * 3), 3)];
+  f.mesh.geometry.morphTargetsRelative = true;
+  const dummy = new T.Mesh(f.mesh.geometry);
+  dummy.morphTargetInfluences[0] = 0.5;
+  f.mesh.setMorphAt(0, dummy);
+  assert.equal(f.mesh.morphTexture.version, 0);
+  t.after(() => f.mesh.morphTexture?.dispose());
+  f.renderer.render(f.scene, f.camera);
+  await drain(f.renderer);
+  assert.equal(f.mesh.morphTexture.version, 0, 'must not bump public texture version implicitly');
+  renderThreePassScene(f.renderer, f.scene, f.camera);
+  await drain(f.renderer);
+  assert.equal(f.renderer._passInstances.pendingBytes, 0);
+  assert.equal(f.renderer._materialCaptureValues, 0);
 });

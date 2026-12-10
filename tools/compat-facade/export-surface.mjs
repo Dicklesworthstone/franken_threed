@@ -92,6 +92,7 @@ export function extractModuleExportSurface(filePath, options = {}) {
         for (const spec of node.specifiers) {
           record.imports.set(spec.local.name, {
             source: node.source,
+            origin: spec.start,
             name:
               spec.type === "ImportNamespaceSpecifier"
                 ? NAMESPACE
@@ -141,9 +142,10 @@ export function extractModuleExportSurface(filePath, options = {}) {
     }
     for (const [name, binding] of record.exports) {
       const imported = binding.local && record.imports.get(binding.name);
-      // Namespace imports create local bindings, even when their values are identical.
-      if (imported && imported.name !== NAMESPACE) {
-        record.exports.set(name, indirect(imported.source, imported.name));
+      if (imported) {
+        // Track namespace import re-exports with distinct origins so star diamonds
+        // stay starOnly across ECMA-262 PR #3710 (Node 26+/V8) and older hosts.
+        record.exports.set(name, indirect(imported.source, imported.name, imported.origin));
       }
     }
     // Shallow records are deliberately not shared with recursive graph walks.

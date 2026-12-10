@@ -60,7 +60,7 @@ function installThree(directory) {
 }
 
 test('an installed r186 package routes bare browser imports and retains public class identities', async t => {
-  const dir = fs.mkdtempSync(path.join(tmpdir(), 'f3d-installed-route-'));
+  const dir = fs.mkdtempSync(path.join(fs.realpathSync(tmpdir()), 'f3d-installed-route-'));
   const root = installThree(dir), entry = path.join(dir, 'app.mjs');
   fs.writeFileSync(entry, `import {Scene as CoreScene, Vector2} from 'three';
     import {WebGPURenderer, Scene} from 'three/webgpu';

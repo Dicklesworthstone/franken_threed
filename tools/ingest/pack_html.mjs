@@ -259,6 +259,7 @@ export function packHtml(
   const documentBaseRoot = normalizeDocumentRoot(documentRoot);
   const entry = path.resolve(entryPath),
     destination = path.resolve(outputPath),
+    logicalRoot = path.resolve(rootDir),
     root = fs.realpathSync(rootDir);
   if (documentBaseRoot) documentRelativePath(entry, documentBaseRoot);
   try {
@@ -295,7 +296,7 @@ export function packHtml(
     const parsed = new URL(url);
     if (parsed.protocol !== "file:") fail("EXTERNAL_RESOURCE", `A local file is required: ${url}`);
     const file = fileURLToPath(parsed);
-    if (!within(root, file)) fail("ROOT_ESCAPE", `Resource escapes application root: ${url}`);
+    if (!within(logicalRoot, file) && !within(root, file)) fail("ROOT_ESCAPE", `Resource escapes application root: ${url}`);
     const real = fs.realpathSync(file);
     if (!within(root, real)) fail("ROOT_ESCAPE", `Resource escapes application root: ${url}`);
     if (!files.has(real)) {

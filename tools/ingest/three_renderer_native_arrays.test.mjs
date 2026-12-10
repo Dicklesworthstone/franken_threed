@@ -413,3 +413,16 @@ test(`${registered ? 'registered' : 'inherited'} ArrayCamera extensions retain s
   assert.ok(cameras.every(camera => camera === f.camera));
   assert.equal(f.renderer.info.render.drawCalls, 4); assert.equal(f.renderer._nodeCaptureBytes, 0);
 });
+
+test('internal isPostProcessingRenderTarget scales ArrayCamera child viewports by pixelRatio', async t => {
+  const f = fixture(t); f.mesh(); f.renderer.setPixelRatio(2);
+  f.camera.cameras[0].viewport.set(4, 6, 30, 20);
+  f.camera.cameras[1].viewport.set(40, 10, 20, 15);
+  await f.renderer.init();
+  const ppTarget = new T.RenderTarget(160, 120);
+  ppTarget.isPostProcessingRenderTarget = true;
+  t.after(() => ppTarget.dispose());
+  f.renderer.setRenderTarget(ppTarget);
+  f.renderer.render(f.scene, f.camera); await drain(f.renderer);
+  assert.deepEqual(viewports(f.device), [[8, 12, 60, 40, 0, 1], [80, 20, 40, 30, 0, 1]]);
+});

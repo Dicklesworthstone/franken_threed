@@ -77,7 +77,31 @@ const selectorArray = (array, limit) => {
  * uniforms stay live. Hooks that could change selection during projection keep
  * their existing live-source path instead of being moved ahead of source work.
  */
-function captureSelections(three, root, {camera, overrideMaterial, exclusions, allowInstances, allowDeformations, allowLod, allowEmpty, lodSource, maxNodes, maxMaterials, maxValues}) {
+function makeValueCopier(three, claim) {
+  const valuePrototypes = new Set(['Color', 'Vector2', 'Vector3', 'Vector4', 'Quaternion', 'Euler', 'Matrix3', 'Matrix4', 'Plane']
+    .map(name => three[name]?.prototype).filter(Boolean));
+  const copies = new WeakMap();
+  const copyValue = value => {
+    if (value === null || typeof value !== 'object') return value;
+    const prototype = Object.getPrototypeOf(value), array = Array.isArray(value);
+    // Textures, nodes, resources, userData and custom value classes keep identity.
+    if (array ? prototype !== Array.prototype : !valuePrototypes.has(prototype)) return value;
+    if (copies.has(value)) return copies.get(value);
+    const descriptors = Object.getOwnPropertyDescriptors(value);
+    // Do not invoke user accessors or change their receiver. Such custom values
+    // retain the existing live-value contract; ordinary numeric values copy.
+    if (Object.values(descriptors).some(d => !Object.hasOwn(d, 'value'))) return value;
+    claim(Object.keys(descriptors).length);
+    const result = array ? [] : Object.create(prototype);
+    copies.set(value, result);
+    for (const descriptor of Object.values(descriptors)) descriptor.value = copyValue(descriptor.value);
+    Object.defineProperties(result, descriptors);
+    return result;
+  };
+  return copyValue;
+}
+
+function captureSelections(three, root, {camera, overrideMaterial, exclusions, allowInstances, allowDeformations, allowLod, allowEmpty, lodSource, copyMaterialValues = false, maxNodes, maxMaterials, maxValues}) {
   const materials = new Map(), objects = new Map(), seen = new Set(), instances = new Set(), lods = new Set(), stack = [root];
   let values = 0;
   const claim = count => {
@@ -183,11 +207,22 @@ function captureSelections(three, root, {camera, overrideMaterial, exclusions, a
     data(material, 'onBeforeRender') === three.Material.prototype.onBeforeRender &&
     data(material, 'onBeforeCompile') === three.Material.prototype.onBeforeCompile &&
     data(material, 'customProgramCacheKey') === three.Material.prototype.customProgramCacheKey;
+  const copyValue = copyMaterialValues ? makeValueCopier(three, claim) : null;
   const captureMaterial = material => {
     if (material == null || materials.has(material)) return true;
     if (!ordinaryMaterial(material)) return false;
     if (materials.size >= maxMaterials) fail('LIMIT', 'Material snapshot identity capacity exceeded');
-    claim(1); materials.set(material, material);
+    if (copyValue && data(material, 'isShaderMaterial') !== true) {
+      const descriptors = Object.getOwnPropertyDescriptors(material);
+      claim(Object.keys(descriptors).length);
+      const state = Object.create(Object.getPrototypeOf(material));
+      materials.set(material, state);
+      for (const [key, descriptor] of Object.entries(descriptors))
+        if (key !== 'userData' && Object.hasOwn(descriptor, 'value')) descriptor.value = copyValue(descriptor.value);
+      Object.defineProperties(state, descriptors);
+    } else {
+      claim(1); materials.set(material, material);
+    }
     return true;
   };
   // ArrayCamera callbacks and custom camera children retain their established
@@ -307,35 +342,17 @@ function captureSelections(three, root, {camera, overrideMaterial, exclusions, a
 }
 
 export function captureThreeMaterialState(three, root, {overrideMaterial = null, nodeFrame = null,
-  selectionOnly = false, camera = null, exclusions = null, allowInstances = false, allowDeformations = false, allowLod = false, allowEmpty = false, lodSource = null, maxNodes = 16384, maxMaterials = 16384, maxValues = 1048576} = {}) {
+  selectionOnly = false, copyMaterialValues = false, camera = null, exclusions = null, allowInstances = false, allowDeformations = false, allowLod = false, allowEmpty = false, lodSource = null, maxNodes = 16384, maxMaterials = 16384, maxValues = 1048576} = {}) {
   if (![maxNodes, maxMaterials, maxValues].every(n => Number.isSafeInteger(n) && n >= 0) || !maxNodes || !maxMaterials)
     fail('LIMIT', 'Invalid material snapshot capacity');
-  if (selectionOnly) return captureSelections(three, root, {camera, overrideMaterial, exclusions, allowInstances, allowDeformations, allowLod, allowEmpty, lodSource, maxNodes, maxMaterials, maxValues});
-  const materials = new Map(), objects = new Map(), seen = new Set(), copies = new WeakMap(), stack = [root];
-  const valuePrototypes = new Set(['Color', 'Vector2', 'Vector3', 'Vector4', 'Quaternion', 'Euler', 'Matrix3', 'Matrix4', 'Plane']
-    .map(name => three[name]?.prototype).filter(Boolean));
+  if (selectionOnly) return captureSelections(three, root, {camera, overrideMaterial, exclusions, allowInstances, allowDeformations, allowLod, allowEmpty, lodSource, copyMaterialValues, maxNodes, maxMaterials, maxValues});
+  const materials = new Map(), objects = new Map(), seen = new Set(), stack = [root];
   let values = 0;
   const claim = count => {
     if (count > maxValues - values) fail('LIMIT', 'Pending material snapshot value capacity exceeded');
     values += count;
   };
-  const copyValue = value => {
-    if (value === null || typeof value !== 'object') return value;
-    const prototype = Object.getPrototypeOf(value), array = Array.isArray(value);
-    // Textures, nodes, resources, userData and custom value classes keep identity.
-    if (array ? prototype !== Array.prototype : !valuePrototypes.has(prototype)) return value;
-    if (copies.has(value)) return copies.get(value);
-    const descriptors = Object.getOwnPropertyDescriptors(value);
-    // Do not invoke user accessors or change their receiver. Such custom values
-    // retain the existing live-value contract; ordinary numeric values copy.
-    if (Object.values(descriptors).some(d => !Object.hasOwn(d, 'value'))) return value;
-    claim(Object.keys(descriptors).length);
-    const result = array ? [] : Object.create(prototype);
-    copies.set(value, result);
-    for (const descriptor of Object.values(descriptors)) descriptor.value = copyValue(descriptor.value);
-    Object.defineProperties(result, descriptors);
-    return result;
-  };
+  const copyValue = makeValueCopier(three, claim);
   const captureMaterial = material => {
     if (material === null || typeof material !== 'object' || materials.has(material)) return;
     if (materials.size >= maxMaterials) fail('LIMIT', 'Material snapshot identity capacity exceeded');

@@ -1366,8 +1366,8 @@ test("Dynamic Import Closure: Dynamic import() sites reachable from served H1 an
     assert.ok(settingsSite, "Must discover dynamic import() site in Settings.js");
     assert.equal(
       settingsSite.classification,
-      "nonliteral",
-      "Settings.js dynamic import must be honestly classified as nonliteral",
+      "finite_set",
+      "Settings.js dynamic import must resolve to the finite extension candidate set with runtime fallback",
     );
     assert.equal(
       settingsSite.unresolved,

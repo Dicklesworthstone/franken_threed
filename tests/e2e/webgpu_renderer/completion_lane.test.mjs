@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {setImmediate as nextTurn} from 'node:timers/promises';
-import {completeWebGL2, measureCompletedFrames} from './completion_lane.mjs';
+import {completeWebGL2, completeWebGPU, measureCompletedFrames} from './completion_lane.mjs';
 
 test('starts after drain, advances once per credit and stops after both final completions', async () => {
   const fences = [], updates = [], samples = [];
@@ -51,4 +51,48 @@ test('GL fences flush once, poll with zero timeout, yield on timeout and clean u
     assert.deepEqual(trace, end === 'lost' ? ['flush', 'poll', 'yield', 'delete'] : ['flush', 'poll', 'yield', 'poll', 'delete']);
   }
   await assert.rejects(completeWebGL2({fenceSync: () => null}), /create/);
+});
+
+test('trace mode records per-frame submit/ack/credits/api events and caps in-flight work at 2 under delayed acks', async () => {
+  const resolvers = [];
+  let inFlight = 0, maxInFlight = 0, clock = 100;
+  const run = measureCompletedFrames({
+    frames: 4,
+    trace: true,
+    api: 'webgpu',
+    now: () => clock,
+    update: () => { inFlight++; maxInFlight = Math.max(maxInFlight, inFlight); },
+    complete: () => new Promise(resolve => resolvers.push(() => { if (inFlight > 0) inFlight--; resolve(); })),
+  });
+  // Drain ack
+  resolvers.shift()(); await nextTurn();
+  assert.equal(inFlight, 2);
+  assert.equal(resolvers.length, 2);
+  // Delay acks: advance clock without resolving -> third frame MUST stay blocked
+  clock = 160; await nextTurn();
+  assert.equal(inFlight, 2);
+  assert.equal(maxInFlight, 2);
+  resolvers.shift()(); await nextTurn();
+  clock = 210; resolvers.shift()(); await nextTurn();
+  clock = 260; resolvers.shift()(); await nextTurn();
+  clock = 310; resolvers.shift()();
+  const out = await run;
+  assert.equal(out.completedFrames, 4);
+  assert.equal(out.maxObservedInFlight, 2);
+  assert.equal(out.api, 'webgpu');
+  assert.equal(out.events.length, 4);
+  for (let i = 0; i < 4; i++) {
+    assert.equal(out.events[i].frame, i);
+    assert.equal(out.events[i].api, 'webgpu');
+    assert.ok(out.events[i].ack_ts >= out.events[i].submit_ts);
+    assert.ok(out.events[i].credits >= 1 && out.events[i].credits <= 2);
+  }
+});
+
+test('completeWebGPU validates device queue and forwards onSubmittedWorkDone result/rejection', async () => {
+  await assert.rejects(completeWebGPU(null), /unavailable/);
+  let called = 0;
+  await completeWebGPU({queue: {onSubmittedWorkDone: async () => { called++; }}});
+  assert.equal(called, 1);
+  await assert.rejects(completeWebGPU({queue: {onSubmittedWorkDone: async () => { throw new Error('device lost'); }}}), /device lost/);
 });

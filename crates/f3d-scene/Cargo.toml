@@ -20,3 +20,7 @@ serde = ["dep:serde", "f3d-core/serde", "f3d-math/serde"]
 f3d-core = { workspace = true }
 f3d-math = { workspace = true }
 serde = { workspace = true, optional = true }
+
+[dev-dependencies]
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }

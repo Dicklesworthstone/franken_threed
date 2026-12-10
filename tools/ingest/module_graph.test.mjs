@@ -286,7 +286,7 @@ test("Positive: Ingest real H2 (webgl_marchingcubes.html) with 0 unresolved stat
   assert.equal(graph.entry_type, "html");
   assert.equal(graph.root_entries.length, 1);
   assert.equal(graph.summary.total_modules, 8);
-  assert.equal(graph.summary.total_static_imports, 10);
+  assert.equal(graph.summary.total_static_imports, 11);
   assert.equal(graph.summary.unresolved_dynamic_imports, 0);
 
   // Assert every static import is resolved
@@ -1188,7 +1188,7 @@ test("CLI: Execution produces valid JSON bundle file with identical graph struct
   const parsed = JSON.parse(fs.readFileSync(outFile, "utf-8"));
   assert.equal(parsed.schema_version, "1.0.0");
   assert.equal(parsed.summary.total_modules, 8);
-  assert.equal(parsed.summary.total_static_imports, 10);
+  assert.equal(parsed.summary.total_static_imports, 11);
 });
 
 // ---------------------------------------------------------------------------
@@ -1902,7 +1902,7 @@ export { Vector3 };
         `Error message must contain package.json path "${expectedPkgJsonPath}", got "${err.message}"`,
       );
       assert.ok(
-        err.message.includes('subpath "./math/Vector3.js" is not exported by package.json'),
+        err.message.includes('Subpath "./math/Vector3.js" is not exported'),
         `Error message must specify non-exported subpath, got "${err.message}"`,
       );
       return true;
@@ -1938,7 +1938,7 @@ export async function loadUnexported() {
     `Dynamic import error must carry package.json path "${expectedPkgJsonPath}", got "${dyn.error}"`,
   );
   assert.ok(
-    dyn.error.includes('subpath "./not_in_exports/some_module.js" is not exported by package.json'),
+    dyn.error.includes('Subpath "./not_in_exports/some_module.js" is not exported'),
     `Dynamic import error must identify unexported subpath, got "${dyn.error}"`,
   );
   assert.equal(graph.summary.unresolved_dynamic_imports, 1);
@@ -1984,7 +1984,7 @@ export async function loadSrc() {
   assert.equal(reDyn.unresolved, true);
   assert.ok(reDyn.error.includes(restrictedPkgJson));
   assert.ok(
-    reDyn.error.includes('subpath "./src/math/Vector3.js" is not exported by package.json'),
+    reDyn.error.includes('Subpath "./src/math/Vector3.js" is not exported'),
   );
 });
 
@@ -2526,10 +2526,18 @@ test("Regression: resolveExportTargetValue default always matches and nested no-
   );
   assert.equal(
     resolveExportTargetValue({
-      import: { browser: "./browser.js", electron: "./electron.js" },
+      import: { deno: "./deno.js", electron: "./electron.js" },
       default: "./fallback.js",
     }),
     "./fallback.js",
+  );
+  // Default ESM_CONDITIONS include "browser" for browser bundle resolution.
+  assert.equal(
+    resolveExportTargetValue({
+      import: { browser: "./browser.js", electron: "./electron.js" },
+      default: "./fallback.js",
+    }),
+    "./browser.js",
   );
   assert.equal(
     resolveExportTargetValue({

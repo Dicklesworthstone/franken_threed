@@ -9,10 +9,10 @@
     "npm": ">=10.0.0"
   },
   "dependencies": {
-    "@rollup/plugin-commonjs": "29.0.3",
-    "acorn": "8.14.0",
-    "acorn-walk": "8.3.4",
-    "magic-string": "0.30.21",
-    "rollup": "4.63.1"
+    "@rollup/plugin-commonjs": "29.1.0",
+    "acorn": "8.19.0",
+    "acorn-walk": "8.3.5",
+    "magic-string": "1.4.5",
+    "rollup": "4.70.0"
   }
 }

@@ -1,28 +1,62 @@
 /** Measure completed logical frames with two outstanding credits. A completion
- * may acknowledge later submissions too, but can only retire its own credit. */
-export async function measureCompletedFrames({frames, update, complete, now = () => performance.now()}) {
+ * may acknowledge later submissions too, but can only retire its own credit.
+ * When `trace: true`, also records per-frame `{frame, submit_ts, ack_ts, credits, api}`
+ * events, `maxObservedInFlight`, and `ackOverheadMs` (default false preserves compact output). */
+export async function measureCompletedFrames({frames, update, complete, now = () => performance.now(), trace = false, api = 'unknown'}) {
   if (!Number.isSafeInteger(frames) || frames < 1 || frames > 10000) {
     throw new RangeError('Expected 1 to 10000 logical frames');
   }
   const pending = [];
+  const events = trace ? [] : null;
   let credited = 0;
+  let maxObservedInFlight = 0;
   async function retire() {
-    const result = await pending.shift();
+    const entry = pending.shift();
+    const result = await entry.promise;
     if (!result.ok) throw result.error;
     credited++;
+    if (events) {
+      events.push({
+        frame: entry.frame,
+        submit_ts: entry.submitTs,
+        ack_ts: result.ackTs,
+        credits: 2 - pending.length,
+        api,
+      });
+    }
   }
   await complete(); // Exclude earlier application work.
   const start = now();
   for (let frame = 0; frame < frames; frame++) {
     if (pending.length === 2) await retire();
+    const submitTs = trace ? now() - start : 0;
     update(frame);
     // Observe rejections immediately even when an older credit is still pending.
-    pending.push(Promise.resolve(complete()).then(() => ({ok: true}), error => ({ok: false, error})));
+    const promise = Promise.resolve(complete()).then(
+      () => ({ok: true, ackTs: trace ? now() - start : 0}),
+      error => ({ok: false, error}),
+    );
+    pending.push({frame, submitTs, promise});
+    if (pending.length > maxObservedInFlight) maxObservedInFlight = pending.length;
   }
   while (pending.length) await retire();
   const elapsedMs = now() - start;
   if (!(elapsedMs > 0) || !Number.isFinite(elapsedMs)) throw new Error('Invalid measurement duration');
-  return {completedFrames: credited, elapsedMs, completedFramesPerSecond: credited * 1000 / elapsedMs};
+  const summary = {completedFrames: credited, elapsedMs, completedFramesPerSecond: credited * 1000 / elapsedMs};
+  if (trace) {
+    summary.api = api;
+    summary.maxObservedInFlight = maxObservedInFlight;
+    summary.events = events;
+  }
+  return summary;
+}
+
+/** Acknowledge a WebGPU queue high-water mark via `queue.onSubmittedWorkDone()`. */
+export function completeWebGPU(device) {
+  if (!device?.queue || typeof device.queue.onSubmittedWorkDone !== 'function') {
+    return Promise.reject(new Error('WebGPU device.queue.onSubmittedWorkDone is unavailable'));
+  }
+  return device.queue.onSubmittedWorkDone();
 }
 
 /** Release the sync on success, failed polling, or context loss. */

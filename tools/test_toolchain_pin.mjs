@@ -22,18 +22,18 @@ const toolsDir = __dirname;
 const repoRoot = path.resolve(toolsDir, "..");
 
 const EXPECTED_PINS = {
-  acorn: "8.14.0",
-  "acorn-walk": "8.3.4",
-  rollup: "4.63.1",
+  acorn: "8.19.0",
+  "acorn-walk": "8.3.5",
+  rollup: "4.70.0",
 };
 
 const EXPECTED_INTEGRITY = {
   "node_modules/acorn":
-    "sha512-cl669nCJTZBsL97OF4kUQm5g5hC2uihk0NxY3WENAC0TYdILVkAyHymAntgxGkl7K+t0cXIrH5siy5S4XkFycA==",
+    "sha512-oJlA3XiRm7Cyk6qFD2Jn8ak9B7jSy0qy00ADO3+8dpT0LSjFihQYv4C02LFCSYJV3Q37xYwwRy5m+IpIiUzqWw==",
   "node_modules/acorn-walk":
-    "sha512-ueEepnujpqee2o5aIYnvHU6C0A42MNdsIDeqy5BydrkuC5R1ZuUFnm27EeFJGoEHJQgn3uleRvmTXaJgfXbt4g==",
+    "sha512-HEHNfbars9v4pgpW6SO1KSPkfoS0xVOM/9UzkJltjlsHZmJasxg8aXkuZa7SMf8vKGIBhpUsPluQSqhJFCqebw==",
   "node_modules/rollup":
-    "sha512-3Df9jsstwhccuEfmAMi9l8XUh/GOkVObmFTU7CCVBysEbcOZLl84jCtaAZMcPiMz2EGKsATzQcU+Xr3n/wU6cg==",
+    "sha512-V1dVvJBzbdrXiSRLPhOYBEXsLRDFrRODkNsQSc7cK87XOAMStuDJySBaVmETdmzCHXvKaQ+8PeZ8fJ+bF3S4iw==",
 };
 
 function runTest(name, fn) {
@@ -118,9 +118,9 @@ runTest("AST grammar coverage contract specifies Three.js r186 AST requirements"
 
   const content = fs.readFileSync(docPath, "utf8");
   assert.ok(content.includes("acorn"), "Admission doc must document acorn");
-  assert.ok(content.includes("8.14.0"), "Admission doc must cite acorn 8.14.0");
+  assert.ok(content.includes("8.19.0"), "Admission doc must cite acorn 8.19.0");
   assert.ok(content.includes("rollup"), "Admission doc must document rollup");
-  assert.ok(content.includes("4.63.1"), "Admission doc must cite rollup 4.63.1");
+  assert.ok(content.includes("4.70.0"), "Admission doc must cite rollup 4.70.0");
   assert.ok(content.includes("Never in Deployed Wasm"), "Admission doc must declare Wasm boundary");
 });
 

@@ -109,7 +109,11 @@ export function optimizeVertexCacheForsyth(indices, vertexCount) {
   }
 
   const out = new OutCtor(triCount * 3);
-  const cache = [];
+  const cache = new Int32Array(CACHE_SIZE + 3);
+  let cacheLen = 0;
+  const dirtyList = new Int32Array(CACHE_SIZE + 6);
+  const dirtyStamp = new Uint32Array(maxVert);
+  let stamp = 0;
   let outCursor = 0;
   let scanCursor = 0;
   let bestTri = 0;
@@ -143,31 +147,55 @@ export function optimizeVertexCacheForsyth(indices, vertexCount) {
     out[outCursor++] = v1;
     out[outCursor++] = v2;
 
-    const triVerts = [v0, v1, v2];
     for (let k = 0; k < 3; k++) {
-      const v = triVerts[k];
+      const v = k === 0 ? v0 : k === 1 ? v1 : v2;
       if (activeTris[v] > 0) activeTris[v]--;
-      const existing = cache.indexOf(v);
-      if (existing !== -1) cache.splice(existing, 1);
-      cache.unshift(v);
+      let existing = -1;
+      for (let i = 0; i < cacheLen; i++) {
+        if (cache[i] === v) {
+          existing = i;
+          break;
+        }
+      }
+      if (existing !== -1) {
+        for (let i = existing; i > 0; i--) cache[i] = cache[i - 1];
+        cache[0] = v;
+      } else {
+        for (let i = cacheLen; i > 0; i--) cache[i] = cache[i - 1];
+        cache[0] = v;
+        cacheLen++;
+      }
     }
 
-    // Track vertices whose cache score changed (cache + evicted tail)
-    const dirtyVerts = new Set();
-    while (cache.length > CACHE_SIZE) {
-      const evicted = cache.pop();
-      cachePos[evicted] = -1;
-      dirtyVerts.add(evicted);
+    // Track vertices whose cache score changed (cache + evicted tail) without heap allocation
+    stamp++;
+    if (stamp === 0xffffffff) {
+      dirtyStamp.fill(0);
+      stamp = 1;
     }
-    for (let i = 0; i < cache.length; i++) {
-      cachePos[cache[i]] = i;
-      dirtyVerts.add(cache[i]);
+    let dirtyCount = 0;
+    while (cacheLen > CACHE_SIZE) {
+      const evicted = cache[--cacheLen];
+      cachePos[evicted] = -1;
+      if (dirtyStamp[evicted] !== stamp) {
+        dirtyStamp[evicted] = stamp;
+        dirtyList[dirtyCount++] = evicted;
+      }
+    }
+    for (let i = 0; i < cacheLen; i++) {
+      const cv = cache[i];
+      cachePos[cv] = i;
+      if (dirtyStamp[cv] !== stamp) {
+        dirtyStamp[cv] = stamp;
+        dirtyList[dirtyCount++] = cv;
+      }
     }
 
     // Update affected vertex scores and pick highest-scoring adjacent triangle
     bestTri = -1;
     bestScore = -1;
-    for (const v of dirtyVerts) {
+    for (let d = 0; d < dirtyCount; d++) {
+      const v = dirtyList[d];
       const oldScore = vScore[v];
       const newScore = vertexScore(cachePos[v], activeTris[v]);
       vScore[v] = newScore;

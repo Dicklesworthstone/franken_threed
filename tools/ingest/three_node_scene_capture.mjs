@@ -207,9 +207,13 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   // the complete-list default; each control is observed at its source phase.
   const listEnabled = key => renderLists === null || renderLists[key] === true;
   const phases = {opaque: false, transparent: false, output: false};
-  // Native PBR owns node/cube environments. Fixed companions and inactive
-  // lighting must not acquire the legacy panorama owner for these inputs.
-  const sceneEnvironmentNode = root?.environmentNode?.isNode === true || root?.environment?.isCubeTexture === true;
+  // Native PBR owns node, cube, and PMREM CubeUV environments. Fixed companions
+  // and inactive lighting must not acquire the legacy panorama owner for them.
+  const isNativeSceneEnv = root?.environmentNode?.isNode === true ||
+    root?.environment?.isCubeTexture === true ||
+    (three.CubeUVReflectionMapping !== undefined && root?.environment?.mapping === three.CubeUVReflectionMapping) ||
+    root?.environment?.isPMREMTexture === true;
+  const sceneEnvironmentNode = isNativeSceneEnv;
   // Keep the accepted source selection even when queued preparation observes a
   // later graph replacement. The fixed adapter must not apply scene.fog again.
   const sceneFogNode = !!root?.fogNode;
@@ -340,9 +344,9 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   // otherwise fixed material must reach that model when the pass supplies AO.
   const nativeContextMaterial = material => lightingContext !== null && material?.lights !== false &&
     (litMaterial(material) || material?.isMeshBasicMaterial === true || material?.isMeshBasicNodeMaterial === true);
-  // Authored scene nodes and cube environments use the source PBR graph.
+  // Authored scene nodes, cube, and PMREM CubeUV environments use the source PBR graph.
   // Material environments take precedence, while unused scene inputs stay inert.
-  const nativeEnvironmentMaterial = material => (root.environmentNode?.isNode === true || root.environment?.isCubeTexture === true) &&
+  const nativeEnvironmentMaterial = material => isNativeSceneEnv &&
     renderer?.lighting?.enabled !== false && material?.lights !== false && material?.fragmentNode == null &&
     !material?.envNode && !material?.envMap && ['MeshStandard', 'MeshPhysical'].some(name =>
       material?.[`is${name}Material`] === true || material?.[`is${name}NodeMaterial`] === true);

@@ -14,6 +14,8 @@ extern crate alloc;
 
 pub mod attribute_history;
 pub mod hierarchy;
+pub mod marching_cubes;
+pub mod marching_cubes_tables;
 pub mod scene_state;
 pub mod simd_compose;
 pub mod skeleton;
@@ -23,6 +25,10 @@ pub use attribute_history::{
     UploadFillSource,
 };
 pub use hierarchy::{HierarchyError, HierarchySolveStats, TransformHierarchy};
+pub use marching_cubes::{
+    AttributeDirtyFlags, DEFAULT_ISOLATION, DEFAULT_MAX_POLY_COUNT, DrawRange, MarchingCubesKernel,
+    MarchingCubesUpdateReport,
+};
 pub use scene_state::{
     AffineDeltaRecord, MotionAffineRecord, PropagationStats, SceneError, SceneState,
 };

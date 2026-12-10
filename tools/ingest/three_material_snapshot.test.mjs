@@ -281,3 +281,45 @@ test('WebGL selector capture enforces pending-value, identity and graph budgets'
   assert.throws(() => captureThreeMaterialState(THREE, scene, {selectionOnly: true}),
     {code: 'THREE_MATERIAL_SNAPSHOT_GRAPH'});
 });
+
+test('WebGL selector capture with copyMaterialValues snapshots Red-A/Blue-B, preserves accessors and leaves ShaderMaterial identity', () => {
+  const basic = new THREE.MeshBasicMaterial({color: 0xff0000, opacity: 0.25});
+  const physical = new THREE.MeshPhysicalMaterial({ior: 1.5, color: 0x112233});
+  const shader = new THREE.ShaderMaterial({uniforms: {uTint: {value: new THREE.Color(0xff0000)}}});
+  const scene = sceneWith(basic, physical, shader);
+
+  const snapA = captureThreeMaterialState(THREE, scene, {selectionOnly: true, copyMaterialValues: true});
+  basic.color.setHex(0x0000ff);
+  basic.opacity = 1.0;
+  physical.ior = 2.0;
+  physical.color.setHex(0x445566);
+  const snapB = captureThreeMaterialState(THREE, scene, {selectionOnly: true, copyMaterialValues: true});
+
+  assert.notEqual(snapA.materials.get(basic), basic);
+  assert.equal(snapA.materials.get(basic).color.getHex(), 0xff0000);
+  assert.equal(snapA.materials.get(basic).opacity, 0.25);
+  assert.equal(snapB.materials.get(basic).color.getHex(), 0x0000ff);
+  assert.equal(snapB.materials.get(basic).opacity, 1.0);
+  assert.equal(Object.getPrototypeOf(snapA.materials.get(basic)), Object.getPrototypeOf(basic));
+
+  // MeshPhysicalMaterial.reflectivity is a prototype getter derived from `this.ior`.
+  const physA = snapA.materials.get(physical);
+  const physB = snapB.materials.get(physical);
+  assert.equal(physA.ior, 1.5);
+  assert.equal(physB.ior, 2.0);
+  assert.notEqual(physA.reflectivity, physB.reflectivity);
+  assert.ok(Math.abs(physA.reflectivity - 0.5) < 1e-6);
+
+  // ShaderMaterial keeps original key identity in selectionOnly mode (uniforms captured separately).
+  assert.equal(snapA.materials.get(shader), shader);
+  assert.equal(snapA.materials.get(shader).isShaderMaterial, true);
+  assert.ok(snapA.values > 10, `expected copied descriptors counted in snapA.values, got ${snapA.values}`);
+  // Override material values are also copied independently.
+  const override = new THREE.MeshBasicMaterial({color: 0x00ff00});
+  const snapOv = captureThreeMaterialState(THREE, scene, {selectionOnly: true, copyMaterialValues: true, overrideMaterial: override});
+  override.color.setHex(0xff00ff);
+  assert.equal(snapOv.materials.get(override).color.getHex(), 0x00ff00);
+  // Budget still fails closed when maxValues cannot cover copied descriptors.
+  assert.throws(() => captureThreeMaterialState(THREE, scene, {selectionOnly: true, copyMaterialValues: true, maxValues: 10}),
+    {code: 'THREE_MATERIAL_SNAPSHOT_LIMIT'});
+});

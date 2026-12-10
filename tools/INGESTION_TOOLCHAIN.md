@@ -25,9 +25,9 @@ All packages are pinned to exact versions with lockfileVersion 3 integrity hashe
 
 | Package | Pinned Version | License | Category | Integrity (sha512) | Security Audit |
 |---|---|---|---|---|---|
-| `acorn` | `8.14.0` | MIT | Ingestion AST Parser | `cl669nCJTZBsL97OF4kUQm5g5hC2uihk0NxY3WENAC0TYdILVkAyHymAntgxGkl7K+t0cXIrH5siy5S4XkFycA==` | 0 vulnerabilities (`npm audit` observed 2026-09-09) |
-| `acorn-walk` | `8.3.4` | MIT | AST Walker Companion | `ueEepnujpqee2o5aIYnvHU6C0A42MNdsIDeqy5BydrkuC5R1ZuUFnm27EeFJGoEHJQgn3uleRvmTXaJgfXbt4g==` | 0 vulnerabilities (`npm audit` observed 2026-09-09) |
-| `rollup` | `4.63.1` | MIT | Module Bundler / Closure | `3Df9jsstwhccuEfmAMi9l8XUh/GOkVObmFTU7CCVBysEbcOZLl84jCtaAZMcPiMz2EGKsATzQcU+Xr3n/wU6cg==` | 0 vulnerabilities (`npm audit` observed 2026-09-09; GHSA-mw96-cpmx-2vgc patched) |
+| `acorn` | `8.19.0` | MIT | Ingestion AST Parser | `oJlA3XiRm7Cyk6qFD2Jn8ak9B7jSy0qy00ADO3+8dpT0LSjFihQYv4C02LFCSYJV3Q37xYwwRy5m+IpIiUzqWw==` | 0 vulnerabilities (`npm audit` observed 2026-12-07) |
+| `acorn-walk` | `8.3.5` | MIT | AST Walker Companion | `HEHNfbars9v4pgpW6SO1KSPkfoS0xVOM/9UzkJltjlsHZmJasxg8aXkuZa7SMf8vKGIBhpUsPluQSqhJFCqebw==` | 0 vulnerabilities (`npm audit` observed 2026-12-07) |
+| `rollup` | `4.70.0` | MIT | Module Bundler / Closure | `V1dVvJBzbdrXiSRLPhOYBEXsLRDFrRODkNsQSc7cK87XOAMStuDJySBaVmETdmzCHXvKaQ+8PeZ8fJ+bF3S4iw==` | 0 vulnerabilities (`npm audit` observed 2026-12-07; GHSA-mw96-cpmx-2vgc patched) |
 | `@types/estree` | `1.0.9` | MIT | ESTree AST Type Definitions | `GhdPgy1el4/ImP05X05Uw4cw2/M93BCUmnEvWZNStlCzEKME4Fkk+YpoA5OiHNQmoS7Cafb8Xa3Pya8m1Qrzeg==` | 0 vulnerabilities (`npm audit` observed 2026-09-09) |
 
 ---

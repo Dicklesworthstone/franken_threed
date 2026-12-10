@@ -20,11 +20,14 @@ export function createAdmissionError(code,detail=''){const error=new Error(code+
 const dependencyUrl = "data:text/javascript;base64," + Buffer.from(dependency).toString("base64");
 let source = await readFile(new URL("./deformed_mesh_adapter.mjs", import.meta.url), "utf8");
 for (const specifier of ["../../upstream/three.js/build/three.module.js", "./mesh_adapter.mjs"]) {
-  assert.ok(source.includes(`'${specifier}'`));
-  source = source.replace(`'${specifier}'`, `'${dependencyUrl}'`);
+  const quote = source.includes(`'${specifier}'`) ? "'" : '"';
+  assert.ok(source.includes(`${quote}${specifier}${quote}`));
+  source = source.replace(`${quote}${specifier}${quote}`, JSON.stringify(dependencyUrl));
 }
+const defQuote = source.includes("'./deformation_inputs.mjs'") ? "'" : '"';
+assert.ok(source.includes(`${defQuote}./deformation_inputs.mjs${defQuote}`));
 source = source.replace(
-  "'./deformation_inputs.mjs'",
+  `${defQuote}./deformation_inputs.mjs${defQuote}`,
   JSON.stringify(new URL("./deformation_inputs.mjs", import.meta.url).href),
 );
 const { prepareDeformedMeshBatchPacket: prepare, renderDeformedMeshBatch: render } = await import(
