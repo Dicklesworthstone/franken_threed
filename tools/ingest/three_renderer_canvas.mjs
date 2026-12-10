@@ -112,9 +112,9 @@ export function createThreeRendererCanvases(THREE, renderer, canvas, fail) {
       if (session && !renderer._preparing && !renderer._drain) session.resize(width, height);
       else { target.domElement.width = width; target.domElement.height = height; }
     },
-    async whenIdle() {
+    async whenIdle(fence) {
       save();
-      await Promise.all([...entries.values()].map(entry => entry._session?.whenIdle()));
+      await Promise.all([...entries.values()].map(entry => entry._session?.whenIdle(fence)));
     },
     dispose() {
       save();

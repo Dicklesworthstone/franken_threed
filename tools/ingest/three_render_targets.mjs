@@ -1786,10 +1786,10 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
         if (group) for (const member of group.entries) { if (!member.alive) release(member); else collect(member); }
       }
     },
-    async whenIdle() {
+    async whenIdle(fence) {
       live();
       try { await Promise.all([...allEntries()].flatMap(entry =>
-        entry.retirement ? [entry.retirement] : [entry.validation, entry.storage?.whenIdle(), entry._dispatcher?.whenIdle()]).concat([...retiring])); }
+        entry.retirement ? [entry.retirement] : [entry.validation, entry.storage?.whenIdle(fence), entry._dispatcher?.whenIdle(fence)]).concat([...retiring])); }
       catch (error) { throw terminal ?? error; }
       live();
     },

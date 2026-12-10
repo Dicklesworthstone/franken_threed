@@ -143,10 +143,10 @@ export async function createGpuCanvasRenderer(canvas, createRenderer, options = 
       catch (error) { if (target?.failed || renderer?.failed) stop(error); throw error; }
       finally { preparing = false; }
     },
-    async whenIdle() {
+    async whenIdle(fence) {
       live();
       if (busy || preparing) fail('REENTRANT', 'Await preparation before waiting for idle');
-      try { await wait(Promise.all([target.whenIdle(), renderer.whenIdle()])); live(); return api; }
+      try { await wait(Promise.all([target.whenIdle(fence), renderer.whenIdle(fence)])); live(); return api; }
       catch (error) { stop(error); throw error; }
     },
     dispose() {

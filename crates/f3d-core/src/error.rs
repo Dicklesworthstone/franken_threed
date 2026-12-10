@@ -49,6 +49,15 @@ pub enum F3dError {
         /// Precise source location triggering refusal.
         span: Option<SourceSpan>,
     },
+    /// Binary Wasm/JS ABI packet decoding or boundary validation error.
+    Abi {
+        /// Byte offset inside the wire packet where the violation was detected.
+        offset: usize,
+        /// Command opcode being decoded, if applicable.
+        opcode: Option<u16>,
+        /// Concrete validation failure description.
+        reason: String,
+    },
 }
 
 impl fmt::Display for F3dError {
@@ -83,6 +92,14 @@ impl fmt::Display for F3dError {
             Self::SpecializationRefusal { reason, span } => match span {
                 Some(s) => write!(f, "specialization refused at {s}: {reason}"),
                 None => write!(f, "specialization refused: {reason}"),
+            },
+            Self::Abi {
+                offset,
+                opcode,
+                reason,
+            } => match opcode {
+                Some(op) => write!(f, "ABI error at byte {offset} (opcode {op}): {reason}"),
+                None => write!(f, "ABI error at byte {offset}: {reason}"),
             },
         }
     }

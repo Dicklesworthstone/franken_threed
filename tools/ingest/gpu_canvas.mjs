@@ -345,12 +345,14 @@ export function createGpuCanvasTarget(device, canvas, options = {}) {
     get suspended() { return !width || !height; },
     get disposed() { return disposed; }, get failed() { return terminal !== null; },
     get diagnostics() { return Object.freeze({version, frames, attachmentBytes: bytes(), retiredTargets: retired.size}); },
-    async whenIdle() {
+    async whenIdle(fence) {
       live();
       if (busy) fail('REENTRANT', 'Cannot wait during a frame or resize');
       try {
-        await waitForGpuWork(Promise.all([validation, ...[...retired].map(t => t.done),
-          current?.used ? device.queue.onSubmittedWorkDone() : undefined]), stopped);
+        const done = current?.used
+          ? (fence?.device === device ? fence.done : device.queue.onSubmittedWorkDone())
+          : undefined;
+        await waitForGpuWork(Promise.all([validation, ...[...retired].map(t => t.done), done]), stopped);
         live(); return target;
       } catch (error) { stop(error); throw error; }
     },

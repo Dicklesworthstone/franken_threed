@@ -72,3 +72,35 @@ fn test_toolchain_file_pinned() {
         "rust-toolchain.toml must include wasm32-unknown-unknown target"
     );
 }
+
+#[test]
+fn test_dependency_direction_forbids_browser_bindings_in_core_numeric_compiler_crates() {
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("crates/")
+        .parent()
+        .expect("workspace root");
+
+    let forbidden_crates = ["wasm-bindgen", "web-sys", "js-sys"];
+    let host_free_members = [
+        "f3d-core",
+        "f3d-math",
+        "f3d-scene",
+        "f3d-assets",
+        "f3d-shader",
+        "f3d-graph",
+        "f3d-compiler",
+    ];
+
+    for member in host_free_members {
+        let manifest_path = workspace_root.join("crates").join(member).join("Cargo.toml");
+        let content = fs::read_to_string(&manifest_path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", manifest_path.display()));
+        for forbidden in forbidden_crates {
+            assert!(
+                !content.contains(forbidden),
+                "Dependency direction violation (Plan §17.3 / Bead vqa.4): {member} must not depend on browser binding crate '{forbidden}'"
+            );
+        }
+    }
+}

@@ -19,7 +19,10 @@ pub mod ownership;
 #[cfg(feature = "test-support")]
 pub mod test_evidence;
 
-pub use capability::{AdapterInfo, CapabilityRecord, DeviceLimits};
+pub use capability::{
+    AdapterInfo, CAPABILITY_RECORD_JSON_SCHEMA, CAPABILITY_RECORD_SCHEMA_VERSION,
+    CapabilityRecord, DeviceLimits, capability_record_json_schema,
+};
 pub use error::{F3dError, HandleError, SourceSpan};
 pub use handle::{
     Arena, AttributeDomain, BundleDomain, DeviceGeneration, Domain, GeometryDomain, GpuHandle,
@@ -46,8 +49,9 @@ pub use layout::{
     validate_write_buffer_alignment,
 };
 pub use manifest::{
-    FeatureEntry, FeatureManifest, FeatureRoute, FeatureStatus, PINNED_UPSTREAM_COMMIT,
-    PINNED_UPSTREAM_RELEASE,
+    FEATURE_MANIFEST_JSON_SCHEMA, FEATURE_MANIFEST_SCHEMA_VERSION, FeatureEntry, FeatureManifest,
+    FeatureRoute, FeatureStatus, PINNED_UPSTREAM_COMMIT, PINNED_UPSTREAM_RELEASE,
+    feature_manifest_json_schema,
 };
 pub use ownership::{
     Author, BorrowScope, BorrowState, BorrowToken, CopyAccounting, DataVersion, Epoch, OwnerMode,

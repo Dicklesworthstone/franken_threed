@@ -63,3 +63,48 @@ enforces measured host-turn bounds (`max_pump_ms_per_turn = 4.0ms`,
 `max_high_priority_before_bg_slot = 6`) as an engineering policy (not a claim of
 hard real-time browser scheduling guarantees), verified against starvation under
 repeated cancellation load in unit tests and `tests/e2e/foundation/starvation.mjs`.
+
+## Binary Packet ABI (`F3DP` v1, Plan §6.4, §6.8, Bead `vqa.3`)
+
+16-byte little-endian header: `magic = "F3DP"` (`0..4`), `version: u16 = 1` (`4..6`), `flags: u16 = 0` (`6..8`), `command_count: u32` (`8..12`), `data_payload_len: u32` (`12..16`), followed by `command_count` command records and `data_payload_len` trailing payload bytes. Every offset, length, and variable-length count is bounds-checked before forming any view or submitting work (`decode_and_validate_packet_wire` in Rust and `bridge_runtime.js` on the host; errors convert to `F3dError::Abi { offset, opcode, reason }`). `Epoch(u64)` and `Handle<D>` cross the ABI as explicit `(u32, u32)` word pairs (`epoch_hi`/`epoch_lo`, `index`/`generation`) — never through a JavaScript `Number`.
+
+| Opcode | Command | Record Body Bytes (after 2B opcode) | Validation Rules |
+|---:|---|---:|---|
+| 1 | `CreateBuffer` | 12 | `buffer_id`, `size`, `usage` |
+| 2 | `WriteBuffer` | 16 | `[data_offset..+data_len]` inside `data_payload_len` |
+| 3 | `CreatePipeline` | 32 | `[code_offset..+code_len]` inside `data_payload_len` |
+| 4 | `RenderPass` | 44 | packed target/load/store/pass flags |
+| 5 | `CopyTextureToBuffer` | 24 | `epoch_hi`, `epoch_lo` (two `u32` words) |
+| 6 | `CreateTexture` | 20 | `texture_id`, `width`, `height`, `format`, `usage` |
+| 7 | `RecordBundle` | 28 | bundle/pipeline/vb/uniform/format |
+| 8 | `ExecuteBundles` | `4 + 4*count` | checked `count * 4` inside command region |
+| 9 | `SetViewport` | 24 | 6 × `f32` |
+| 10 | `SetScissorRect` | 16 | 4 × `u32` |
+| 11 | `SetDrawParameters` | 12 | 3 × `u32` |
+| 12 | `CreatePipelineDepth` | 44 | WGSL payload range inside `data_payload_len` |
+| 13 | `RenderPassDepth` | 56 | color + packed depth ops + clear |
+| 14 | `CreatePipelineCull` | 40 | WGSL payload range inside `data_payload_len` |
+| 15 | `CreatePipelineDepthCull` | 52 | WGSL payload range inside `data_payload_len` |
+| 16 | `CreatePipelineDepthCullColor` | 56 | WGSL payload range inside `data_payload_len` |
+| 17 | `WriteTexture` | 24 | `bytes_per_row * height == data_len`, payload in bounds |
+| 18 | `CreatePipelineTextured` | 44 | WGSL payload range inside `data_payload_len` |
+| 19 | `RecordBundleBatch` | 36 | dynamic-offset span checked against overflow |
+| 20 | `CopyBufferToBuffer` | 40 | `src != dst`, 4-byte aligned offsets & size, checked sums |
+| 21 | `CreateComputePipeline` | `30 + 16*bindings` | WGSL & entry-point payload ranges in bounds |
+| 22 | `DispatchCompute` | `22 + 48*bindings` | checked `bindings * 48` inside command region |
+| 23 | `CreateTextureMultisampled` | 24 | `sample_count` ∈ `{1, 4}` |
+| 24 | `CreatePipelineMultisampled` | 36 | WGSL payload range inside `data_payload_len` |
+| 25 | `RenderPassResolve` | 48 | distinct offscreen source/resolve target |
+| 26 | `CreatePipelineDepthMultisampled` | 60 | WGSL payload range inside `data_payload_len` |
+| 27 | `RenderPassDepthResolve` | 60 | distinct offscreen color/depth/resolve target |
+| 28 | `CopyTextureToBufferLayout` | 28 | `bytes_per_row` 256B-aligned and `>= width * 4` |
+| 29 | `CopyBufferToTexture` | 20 | `bytes_per_row` 256B-aligned and `>= width * 4` |
+| 30 | `CopyTextureToTexture` | 36 | checked array-layer bounds |
+| 31 | `SetIndexedDrawParameters` | 40 | valid index format (`0`/`1`), element-aligned offset |
+| 32 | `ReleaseResource` | 8 | `kind: u32`, `resource_id: u32` |
+| 33 | `DispatchComputeIndirect` | `22 + 48*bindings` | non-zero `pipeline_id`, 4B-aligned indirect offset |
+| 34 | `SetIndirectDrawParameters` | 12 | non-zero buffer, 4B-aligned indirect offset (16B record) |
+| 35 | `SetIndexedIndirectDrawParameters` | 36 | validated index slice + 4B-aligned indirect offset (20B record) |
+| 36 | `CreatePipelineMrt` | `56 + 8*targets` | `targets > 0`, WGSL payload range in bounds |
+| 37 | `RenderPassMrt` | `40 + 28*colors` | `colors > 0`, checked `colors * 28` |
+| 38 | `RecordBundleMrt` | `36 + 4*targets` | `targets > 0`, checked `targets * 4` |

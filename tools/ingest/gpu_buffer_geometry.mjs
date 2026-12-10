@@ -623,9 +623,10 @@ function createResidency(device, geometry, {
     get disposed() { return disposed; },
     get failed() { return terminal !== null; },
     worldMatrix,
-    async whenIdle() {
+    async whenIdle(fence) {
       live(); const uploaded = pending;
-      try { await waitForGpuWork(Promise.all([uploaded, device.queue.onSubmittedWorkDone(), ...(current?.shared ?? []).map(borrowed => borrowed.whenIdle())]), stopped); }
+      const done = fence?.device === device ? fence.done : device.queue.onSubmittedWorkDone();
+      try { await waitForGpuWork(Promise.all([uploaded, done, ...(current?.shared ?? []).map(borrowed => borrowed.whenIdle(fence))]), stopped); }
       catch (error) { if (!disposed && !terminal) stop(error); throw error; }
       live();
     },

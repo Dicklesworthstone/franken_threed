@@ -1651,7 +1651,9 @@
           if (res.maxInFlight > 2) {
             throw new Error(`[debug repeated-frame] ${res.name} exceeded max in-flight 2: ${res.maxInFlight}`);
           }
-          const expectedBindGroups = res.name.startsWith("bulk") ? repeatedFrames.length : 0;
+          // All bridge variants (including bulk after WeakMap<GPUBuffer, GPUBindGroup> caching)
+          // must reuse cached bind groups inside the steady-state frame loop.
+          const expectedBindGroups = 0;
           if (res.bindGroupCreations !== expectedBindGroups) {
             throw new Error(`${res.name}: expected ${expectedBindGroups} bind-group creations, got ${res.bindGroupCreations}`);
           }

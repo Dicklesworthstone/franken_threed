@@ -3173,11 +3173,13 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
       if (usesLighting && ambient) dependencies.add(ambient.map);
       let work;
       try {
+        const queueDone = device.queue.onSubmittedWorkDone();
+        const fence = {device, done: queueDone};
         work = [
           completion,
           submitted.errors,
-          device.queue.onSubmittedWorkDone(),
-          ...[...dependencies].map((gpu) => gpu.whenIdle()),
+          queueDone,
+          ...[...dependencies].map((gpu) => gpu.whenIdle(fence)),
         ];
       } catch (error) {
         submitted.errors.catch(() => {});

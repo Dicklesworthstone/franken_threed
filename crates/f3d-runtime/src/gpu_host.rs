@@ -2445,6 +2445,452 @@ impl GpuSubmissionPacket {
     }
 }
 
+/// Structured wire-decoding error produced when validating a binary `F3DP` packet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PacketDecodeError {
+    /// Byte offset in the input slice where validation failed.
+    pub offset: usize,
+    /// Command opcode being decoded, if the error occurred inside a command record.
+    pub opcode: Option<u16>,
+    /// Concrete failure description.
+    pub reason: String,
+}
+
+impl std::fmt::Display for PacketDecodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.opcode {
+            Some(op) => write!(
+                f,
+                "F3DP decode error at byte {} (opcode {op}): {}",
+                self.offset, self.reason
+            ),
+            None => write!(f, "F3DP decode error at byte {}: {}", self.offset, self.reason),
+        }
+    }
+}
+
+impl std::error::Error for PacketDecodeError {}
+
+impl From<PacketDecodeError> for f3d_core::F3dError {
+    fn from(err: PacketDecodeError) -> Self {
+        f3d_core::F3dError::Abi {
+            offset: err.offset,
+            opcode: err.opcode,
+            reason: err.reason,
+        }
+    }
+}
+
+/// Validated metadata summary returned by [`decode_and_validate_packet_wire`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodedPacketSummary {
+    /// Protocol version parsed from header bytes `4..6`.
+    pub version: u16,
+    /// Header flags parsed from bytes `6..8`.
+    pub flags: u16,
+    /// Validated command count from bytes `8..12`.
+    pub command_count: u32,
+    /// Validated trailing data payload byte length from bytes `12..16`.
+    pub data_payload_len: u32,
+    /// Exact byte size of the command-record section (between header and data payload).
+    pub command_bytes: usize,
+    /// Decoded opcode sequence in wire order.
+    pub opcodes: Vec<u16>,
+}
+
+/// Bounds-checked binary `F3DP` packet validator mirroring `GpuSubmissionPacket::encode_bounded`
+/// and `bridge_runtime.js` (Plan §6.4, §6.8, §14.7; Bead `vqa.3`).
+///
+/// Never panics or performs out-of-bounds reads on arbitrary or adversarial byte slices.
+/// Every offset, length, variable-length count, and payload slice is validated before any
+/// view could be formed or work submitted.
+pub fn decode_and_validate_packet_wire(bytes: &[u8]) -> Result<DecodedPacketSummary, PacketDecodeError> {
+    let err = |offset: usize, opcode: Option<u16>, reason: &str| PacketDecodeError {
+        offset,
+        opcode,
+        reason: reason.to_string(),
+    };
+
+    if bytes.len() < 16 {
+        return Err(err(0, None, "packet shorter than 16-byte F3DP header"));
+    }
+    if bytes[0..4] != PACKET_MAGIC {
+        return Err(err(0, None, "invalid packet magic (expected 'F3DP')"));
+    }
+    let version = u16::from_le_bytes([bytes[4], bytes[5]]);
+    if version != PACKET_VERSION {
+        return Err(err(4, None, "unsupported packet protocol version"));
+    }
+    let flags = u16::from_le_bytes([bytes[6], bytes[7]]);
+    if flags != 0 {
+        return Err(err(6, None, "non-zero reserved header flags"));
+    }
+    let command_count = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    let data_payload_len = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+    let data_len_usize = data_payload_len as usize;
+
+    let cmd_region_end = bytes
+        .len()
+        .checked_sub(data_len_usize)
+        .filter(|&end| end >= 16)
+        .ok_or_else(|| err(12, None, "data_payload_len exceeds packet body"))?;
+
+    // Every command consumes at least 2 bytes (its u16 opcode). Reject impossible counts before allocating.
+    let max_possible_cmds = (cmd_region_end - 16) / 2;
+    if (command_count as usize) > max_possible_cmds {
+        return Err(err(8, None, "command_count exceeds remaining command bytes"));
+    }
+
+    let read_u16 = |pos: usize, limit: usize, op: Option<u16>| -> Result<u16, PacketDecodeError> {
+        let end = pos
+            .checked_add(2)
+            .filter(|&e| e <= limit)
+            .ok_or_else(|| err(pos, op, "truncated u16 field"))?;
+        Ok(u16::from_le_bytes([bytes[pos], bytes[pos + 1]]))
+    };
+    let read_u32 = |pos: usize, limit: usize, op: Option<u16>| -> Result<u32, PacketDecodeError> {
+        let end = pos
+            .checked_add(4)
+            .filter(|&e| e <= limit)
+            .ok_or_else(|| err(pos, op, "truncated u32 field"))?;
+        Ok(u32::from_le_bytes([
+            bytes[pos],
+            bytes[pos + 1],
+            bytes[pos + 2],
+            bytes[pos + 3],
+        ]))
+    };
+    let read_u64 = |pos: usize, limit: usize, op: Option<u16>| -> Result<u64, PacketDecodeError> {
+        let end = pos
+            .checked_add(8)
+            .filter(|&e| e <= limit)
+            .ok_or_else(|| err(pos, op, "truncated u64 field"))?;
+        let mut arr = [0u8; 8];
+        arr.copy_from_slice(&bytes[pos..end]);
+        Ok(u64::from_le_bytes(arr))
+    };
+    let check_payload_range = |pos: usize, op: u16, p_off: u32, p_len: u32| -> Result<(), PacketDecodeError> {
+        let end = (p_off as usize)
+            .checked_add(p_len as usize)
+            .ok_or_else(|| err(pos, Some(op), "payload offset + length overflow"))?;
+        if end > data_len_usize {
+            return Err(err(pos, Some(op), "payload range exceeds data_payload_len"));
+        }
+        Ok(())
+    };
+    let advance = |cursor: usize, delta: usize, op: u16| -> Result<usize, PacketDecodeError> {
+        let next = cursor
+            .checked_add(delta)
+            .filter(|&e| e <= cmd_region_end)
+            .ok_or_else(|| err(cursor, Some(op), "command record truncated past command region"))?;
+        Ok(next)
+    };
+
+    let mut cursor: usize = 16;
+    let mut opcodes = Vec::with_capacity(command_count as usize);
+
+    for _ in 0..command_count {
+        let cmd_start = cursor;
+        let opcode = read_u16(cursor, cmd_region_end, None)?;
+        cursor += 2;
+
+        match opcode {
+            OPCODE_CREATE_BUFFER => {
+                cursor = advance(cursor, 12, opcode)?;
+            }
+            OPCODE_WRITE_BUFFER => {
+                let next = advance(cursor, 16, opcode)?;
+                let data_offset = read_u32(cursor + 8, next, Some(opcode))?;
+                let data_len = read_u32(cursor + 12, next, Some(opcode))?;
+                check_payload_range(cmd_start, opcode, data_offset, data_len)?;
+                cursor = next;
+            }
+            OPCODE_CREATE_PIPELINE
+            | OPCODE_CREATE_PIPELINE_MULTISAMPLED
+            | OPCODE_CREATE_PIPELINE_DEPTH
+            | OPCODE_CREATE_PIPELINE_CULL
+            | OPCODE_CREATE_PIPELINE_DEPTH_CULL
+            | OPCODE_CREATE_PIPELINE_DEPTH_CULL_COLOR
+            | OPCODE_CREATE_PIPELINE_DEPTH_MULTISAMPLED
+            | OPCODE_CREATE_PIPELINE_TEXTURED => {
+                let fixed_bytes = match opcode {
+                    OPCODE_CREATE_PIPELINE => 32,
+                    OPCODE_CREATE_PIPELINE_MULTISAMPLED => 36,
+                    OPCODE_CREATE_PIPELINE_CULL => 40,
+                    OPCODE_CREATE_PIPELINE_DEPTH | OPCODE_CREATE_PIPELINE_TEXTURED => 44,
+                    OPCODE_CREATE_PIPELINE_DEPTH_CULL => 52,
+                    OPCODE_CREATE_PIPELINE_DEPTH_CULL_COLOR => 56,
+                    OPCODE_CREATE_PIPELINE_DEPTH_MULTISAMPLED => 60,
+                    _ => unreachable!(),
+                };
+                let next = advance(cursor, fixed_bytes, opcode)?;
+                let code_offset = read_u32(cursor + 4, next, Some(opcode))?;
+                let code_len = read_u32(cursor + 8, next, Some(opcode))?;
+                check_payload_range(cmd_start, opcode, code_offset, code_len)?;
+                cursor = next;
+            }
+            OPCODE_RENDER_PASS => {
+                cursor = advance(cursor, 44, opcode)?;
+            }
+            OPCODE_RENDER_PASS_RESOLVE => {
+                cursor = advance(cursor, 48, opcode)?;
+            }
+            OPCODE_RENDER_PASS_DEPTH => {
+                cursor = advance(cursor, 56, opcode)?;
+            }
+            OPCODE_RENDER_PASS_DEPTH_RESOLVE => {
+                cursor = advance(cursor, 60, opcode)?;
+            }
+            OPCODE_COPY_TEXTURE_TO_BUFFER => {
+                cursor = advance(cursor, 24, opcode)?;
+            }
+            OPCODE_COPY_TEXTURE_TO_BUFFER_LAYOUT => {
+                let next = advance(cursor, 28, opcode)?;
+                let width = read_u32(cursor + 8, next, Some(opcode))?;
+                let height = read_u32(cursor + 12, next, Some(opcode))?;
+                let bytes_per_row = read_u32(cursor + 24, next, Some(opcode))?;
+                validate_texture_buffer_layout(width, height, bytes_per_row)
+                    .map_err(|msg| err(cmd_start, Some(opcode), &msg))?;
+                cursor = next;
+            }
+            OPCODE_COPY_BUFFER_TO_TEXTURE => {
+                let next = advance(cursor, 20, opcode)?;
+                let width = read_u32(cursor + 8, next, Some(opcode))?;
+                let height = read_u32(cursor + 12, next, Some(opcode))?;
+                let bytes_per_row = read_u32(cursor + 16, next, Some(opcode))?;
+                validate_texture_buffer_layout(width, height, bytes_per_row)
+                    .map_err(|msg| err(cmd_start, Some(opcode), &msg))?;
+                cursor = next;
+            }
+            OPCODE_COPY_TEXTURE_TO_TEXTURE => {
+                let next = advance(cursor, 36, opcode)?;
+                let src_layer = read_u32(cursor + 8, next, Some(opcode))?;
+                let dst_layer = read_u32(cursor + 20, next, Some(opcode))?;
+                let depth_layers = read_u32(cursor + 32, next, Some(opcode))?;
+                validate_texture_copy_layers(src_layer, dst_layer, depth_layers)
+                    .map_err(|msg| err(cmd_start, Some(opcode), &msg))?;
+                cursor = next;
+            }
+            OPCODE_CREATE_TEXTURE => {
+                cursor = advance(cursor, 20, opcode)?;
+            }
+            OPCODE_CREATE_TEXTURE_MULTISAMPLED => {
+                let next = advance(cursor, 24, opcode)?;
+                let sample_count = read_u32(cursor + 20, next, Some(opcode))?;
+                if sample_count != 1 && sample_count != 4 {
+                    return Err(err(cmd_start, Some(opcode), "invalid multisample texture sample_count"));
+                }
+                cursor = next;
+            }
+            OPCODE_RECORD_BUNDLE => {
+                cursor = advance(cursor, 28, opcode)?;
+            }
+            OPCODE_RECORD_BUNDLE_BATCH => {
+                cursor = advance(cursor, 36, opcode)?;
+            }
+            OPCODE_EXECUTE_BUNDLES => {
+                let count = read_u32(cursor, cmd_region_end, Some(opcode))?;
+                cursor = advance(cursor, 4, opcode)?;
+                let ids_bytes = (count as usize)
+                    .checked_mul(4)
+                    .ok_or_else(|| err(cmd_start, Some(opcode), "bundle count byte-size overflow"))?;
+                cursor = advance(cursor, ids_bytes, opcode)?;
+            }
+            OPCODE_SET_VIEWPORT => {
+                cursor = advance(cursor, 24, opcode)?;
+            }
+            OPCODE_SET_SCISSOR_RECT => {
+                cursor = advance(cursor, 16, opcode)?;
+            }
+            OPCODE_SET_DRAW_PARAMETERS => {
+                cursor = advance(cursor, 12, opcode)?;
+            }
+            OPCODE_SET_INDEXED_DRAW_PARAMETERS => {
+                let next = advance(cursor, 40, opcode)?;
+                let index_buffer_id = read_u32(cursor, next, Some(opcode))?;
+                let index_format_code = read_u32(cursor + 4, next, Some(opcode))?;
+                let index_format = match index_format_code {
+                    0 => IndexFormat::Uint16,
+                    1 => IndexFormat::Uint32,
+                    _ => return Err(err(cmd_start, Some(opcode), "invalid index format code")),
+                };
+                let index_offset = read_u64(cursor + 8, next, Some(opcode))?;
+                let index_size = read_u64(cursor + 16, next, Some(opcode))?;
+                validate_index_buffer_range(index_buffer_id, index_format, index_offset, index_size)
+                    .map_err(|msg| err(cmd_start, Some(opcode), &msg))?;
+                cursor = next;
+            }
+            OPCODE_SET_INDIRECT_DRAW_PARAMETERS => {
+                let next = advance(cursor, 12, opcode)?;
+                let indirect_buffer_id = read_u32(cursor, next, Some(opcode))?;
+                let indirect_offset = read_u64(cursor + 4, next, Some(opcode))?;
+                validate_indirect_buffer_range(indirect_buffer_id, indirect_offset, 16)
+                    .map_err(|msg| err(cmd_start, Some(opcode), &msg))?;
+                cursor = next;
+            }
+            OPCODE_SET_INDEXED_INDIRECT_DRAW_PARAMETERS => {
+                let next = advance(cursor, 36, opcode)?;
+                let index_buffer_id = read_u32(cursor, next, Some(opcode))?;
+                let index_format_code = read_u32(cursor + 4, next, Some(opcode))?;
+                let index_format = match index_format_code {
+                    0 => IndexFormat::Uint16,
+                    1 => IndexFormat::Uint32,
+                    _ => return Err(err(cmd_start, Some(opcode), "invalid index format code")),
+                };
+                let index_offset = read_u64(cursor + 8, next, Some(opcode))?;
+                let index_size = read_u64(cursor + 16, next, Some(opcode))?;
+                let indirect_buffer_id = read_u32(cursor + 24, next, Some(opcode))?;
+                let indirect_offset = read_u64(cursor + 28, next, Some(opcode))?;
+                validate_index_buffer_range(index_buffer_id, index_format, index_offset, index_size)
+                    .map_err(|msg| err(cmd_start, Some(opcode), &msg))?;
+                validate_indirect_buffer_range(indirect_buffer_id, indirect_offset, 20)
+                    .map_err(|msg| err(cmd_start, Some(opcode), &msg))?;
+                cursor = next;
+            }
+            OPCODE_WRITE_TEXTURE => {
+                let next = advance(cursor, 24, opcode)?;
+                let height = read_u32(cursor + 8, next, Some(opcode))?;
+                let bytes_per_row = read_u32(cursor + 12, next, Some(opcode))?;
+                let data_offset = read_u32(cursor + 16, next, Some(opcode))?;
+                let data_len = read_u32(cursor + 20, next, Some(opcode))?;
+                let expected = (bytes_per_row as usize)
+                    .checked_mul(height as usize)
+                    .ok_or_else(|| err(cmd_start, Some(opcode), "WriteTexture size overflow"))?;
+                if data_len as usize != expected {
+                    return Err(err(
+                        cmd_start,
+                        Some(opcode),
+                        "WriteTexture data_len does not equal bytes_per_row * height",
+                    ));
+                }
+                check_payload_range(cmd_start, opcode, data_offset, data_len)?;
+                cursor = next;
+            }
+            OPCODE_COPY_BUFFER_TO_BUFFER => {
+                let next = advance(cursor, 40, opcode)?;
+                let src_id = read_u32(cursor, next, Some(opcode))?;
+                let src_off = read_u64(cursor + 4, next, Some(opcode))?;
+                let dst_id = read_u32(cursor + 12, next, Some(opcode))?;
+                let dst_off = read_u64(cursor + 16, next, Some(opcode))?;
+                let size = read_u64(cursor + 24, next, Some(opcode))?;
+                if src_id == dst_id {
+                    return Err(err(cmd_start, Some(opcode), "CopyBufferToBuffer source == destination"));
+                }
+                if src_off % 4 != 0 || dst_off % 4 != 0 || size % 4 != 0 {
+                    return Err(err(
+                        cmd_start,
+                        Some(opcode),
+                        "CopyBufferToBuffer offsets and size must be 4-byte aligned",
+                    ));
+                }
+                if src_off.checked_add(size).is_none() || dst_off.checked_add(size).is_none() {
+                    return Err(err(cmd_start, Some(opcode), "CopyBufferToBuffer range overflow"));
+                }
+                cursor = next;
+            }
+            OPCODE_CREATE_COMPUTE_PIPELINE => {
+                let hdr_end = advance(cursor, 30, opcode)?;
+                let code_offset = read_u32(cursor + 6, hdr_end, Some(opcode))?;
+                let code_len = read_u32(cursor + 10, hdr_end, Some(opcode))?;
+                let ep_offset = read_u32(cursor + 14, hdr_end, Some(opcode))?;
+                let ep_len = read_u32(cursor + 18, hdr_end, Some(opcode))?;
+                let binding_count = read_u32(cursor + 22, hdr_end, Some(opcode))?;
+                check_payload_range(cmd_start, opcode, code_offset, code_len)?;
+                check_payload_range(cmd_start, opcode, ep_offset, ep_len)?;
+                let bindings_bytes = (binding_count as usize)
+                    .checked_mul(16)
+                    .ok_or_else(|| err(cmd_start, Some(opcode), "compute layout binding count overflow"))?;
+                cursor = advance(hdr_end, bindings_bytes, opcode)?;
+            }
+            OPCODE_DISPATCH_COMPUTE => {
+                let hdr_end = advance(cursor, 22, opcode)?;
+                let binding_count = read_u32(cursor + 18, hdr_end, Some(opcode))?;
+                let bindings_bytes = (binding_count as usize)
+                    .checked_mul(48)
+                    .ok_or_else(|| err(cmd_start, Some(opcode), "compute dispatch binding count overflow"))?;
+                cursor = advance(hdr_end, bindings_bytes, opcode)?;
+            }
+            OPCODE_DISPATCH_COMPUTE_INDIRECT => {
+                let hdr_end = advance(cursor, 22, opcode)?;
+                let pipeline_id = read_u32(cursor + 2, hdr_end, Some(opcode))?;
+                let indirect_buffer_id = read_u32(cursor + 6, hdr_end, Some(opcode))?;
+                let indirect_offset = read_u64(cursor + 10, hdr_end, Some(opcode))?;
+                let binding_count = read_u32(cursor + 18, hdr_end, Some(opcode))?;
+                if pipeline_id == 0 {
+                    return Err(err(cmd_start, Some(opcode), "indirect dispatch pipeline_id must be non-zero"));
+                }
+                validate_indirect_buffer_range(indirect_buffer_id, indirect_offset, 12)
+                    .map_err(|msg| err(cmd_start, Some(opcode), &msg))?;
+                let bindings_bytes = (binding_count as usize)
+                    .checked_mul(48)
+                    .ok_or_else(|| err(cmd_start, Some(opcode), "indirect dispatch binding count overflow"))?;
+                cursor = advance(hdr_end, bindings_bytes, opcode)?;
+            }
+            OPCODE_RELEASE_RESOURCE => {
+                cursor = advance(cursor, 8, opcode)?;
+            }
+            OPCODE_CREATE_PIPELINE_MRT => {
+                let hdr_end = advance(cursor, 56, opcode)?;
+                let code_offset = read_u32(cursor + 4, hdr_end, Some(opcode))?;
+                let code_len = read_u32(cursor + 8, hdr_end, Some(opcode))?;
+                let target_count = read_u32(cursor + 12, hdr_end, Some(opcode))?;
+                if target_count == 0 {
+                    return Err(err(cmd_start, Some(opcode), "MRT pipeline target count must be non-zero"));
+                }
+                check_payload_range(cmd_start, opcode, code_offset, code_len)?;
+                let targets_bytes = (target_count as usize)
+                    .checked_mul(8)
+                    .ok_or_else(|| err(cmd_start, Some(opcode), "MRT pipeline target count overflow"))?;
+                cursor = advance(hdr_end, targets_bytes, opcode)?;
+            }
+            OPCODE_RENDER_PASS_MRT => {
+                let hdr_end = advance(cursor, 40, opcode)?;
+                let color_count = read_u32(cursor + 4, hdr_end, Some(opcode))?;
+                if color_count == 0 {
+                    return Err(err(cmd_start, Some(opcode), "MRT render pass color count must be non-zero"));
+                }
+                let colors_bytes = (color_count as usize)
+                    .checked_mul(28)
+                    .ok_or_else(|| err(cmd_start, Some(opcode), "MRT render pass color count overflow"))?;
+                cursor = advance(hdr_end, colors_bytes, opcode)?;
+            }
+            OPCODE_RECORD_BUNDLE_MRT => {
+                let hdr_end = advance(cursor, 36, opcode)?;
+                let target_count = read_u32(cursor + 24, hdr_end, Some(opcode))?;
+                if target_count == 0 {
+                    return Err(err(cmd_start, Some(opcode), "MRT bundle target count must be non-zero"));
+                }
+                let targets_bytes = (target_count as usize)
+                    .checked_mul(4)
+                    .ok_or_else(|| err(cmd_start, Some(opcode), "MRT bundle target count overflow"))?;
+                cursor = advance(hdr_end, targets_bytes, opcode)?;
+            }
+            _ => {
+                return Err(err(cmd_start, Some(opcode), "unknown F3DP command opcode"));
+            }
+        }
+
+        opcodes.push(opcode);
+    }
+
+    if cursor != cmd_region_end {
+        return Err(err(
+            cursor,
+            None,
+            "trailing unconsumed bytes between command records and data payload",
+        ));
+    }
+
+    Ok(DecodedPacketSummary {
+        version,
+        flags,
+        command_count,
+        data_payload_len,
+        command_bytes: cmd_region_end - 16,
+        opcodes,
+    })
+}
+
 /// Structured error during lowering of an execution plan to GPU commands.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PlanLoweringError {

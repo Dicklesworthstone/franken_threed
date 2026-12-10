@@ -1124,10 +1124,11 @@ export function createGpuRenderTarget(device, options = {}) {
     },
     readPixels(options = {}, colorSlots = null) { return read(readGpuTargetPixels, options, colorSlots); },
     readDepthPixels(options = {}) { return read(readGpuTargetDepth, options); },
-    async whenIdle() {
+    async whenIdle(fence) {
       exclusive();
       try {
-        await waitForGpuWork(Promise.all([dependencyValidation(), retirement, device.queue.onSubmittedWorkDone()]), stopped);
+        const done = fence?.device === device ? fence.done : device.queue.onSubmittedWorkDone();
+        await waitForGpuWork(Promise.all([dependencyValidation(), retirement, done]), stopped);
         live(); return api;
       } catch (error) { stop(error); throw error; }
     },

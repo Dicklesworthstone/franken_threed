@@ -368,7 +368,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
             previous?.bridge.dispose();
           }
         },
-        async whenIdle() { await Promise.all([...entries.values()].map(e => e.bridge.whenIdle())); },
+        async whenIdle(fence) { await Promise.all([...entries.values()].map(e => e.bridge.whenIdle(fence))); },
         dispose() {
           if (disposed) return;
           disposed = true;
@@ -2715,8 +2715,16 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
         // synchronously at call time so pipelined frames (maxInFlight >= 2)
         // never leak later submissions into an earlier waitForGPU() credit,
         // while still turning synchronous owner throws into observed rejections.
+        // Share one lazy queue fence across independent owners on the same device
+        // so draining multiple canvases/geometries/textures/targets issues at most
+        // one onSubmittedWorkDone() IPC per waitForGPU() call.
+        const waitDevice = this._device;
+        let sharedDone;
+        const waitFence = typeof waitDevice?.queue?.onSubmittedWorkDone === 'function'
+          ? {device: waitDevice, get done() { return (sharedDone ??= waitDevice.queue.onSubmittedWorkDone()); }}
+          : null;
         const waits = [this._canvases, this._transfers, this._targets, this._occlusionQueries].map(owner => {
-          try { return Promise.resolve(owner?.whenIdle()); }
+          try { return Promise.resolve(owner?.whenIdle(waitFence)); }
           catch (error) { return Promise.reject(error); }
         });
         ownersStarted = true;

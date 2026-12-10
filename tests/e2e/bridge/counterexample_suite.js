@@ -2624,3 +2624,178 @@ export async function testNegativeBrokenNestedCanvasPass(
       "Missing Wasm export rejected; a real canvas load-to-clear packet mutation rendered and failed the same independent image assertion.",
   };
 }
+
+/**
+ * 13. Separate Native-Context Ownership Counterexample (Plan §6.9, §11.7; Bead vqa.7)
+ *
+ * Verifies that exact-backend WebGL2 resources (WebGLTexture) and new-backend WebGPU
+ * resources (GPUTexture) live in strictly separated ownership groups, cannot be
+ * interchanged across realms, and require an explicit pixel copy to transfer data.
+ */
+function createNativeContextRealmTracker(enforceGuard = true) {
+  const exactGlResources = new Map();
+  const newBackendResources = new Map();
+
+  function registerExactGlTexture(id, resource) {
+    if (enforceGuard && (!(typeof WebGLTexture !== "undefined" && resource instanceof WebGLTexture) || newBackendResources.has(id))) {
+      throw new Error(`native_context_ownership_violation: resource ${id} is not an exact-GL WebGLTexture or collides with new-backend group`);
+    }
+    exactGlResources.set(id, resource);
+  }
+
+  function registerNewBackendTexture(id, resource) {
+    if (enforceGuard && (!(typeof GPUTexture !== "undefined" && resource instanceof GPUTexture) || exactGlResources.has(id))) {
+      throw new Error(`native_context_ownership_violation: resource ${id} is not a new-backend GPUTexture or collides with exact-GL group`);
+    }
+    newBackendResources.set(id, resource);
+  }
+
+  function assertUseInRealm(realm, id) {
+    if (realm === "exact-backend") {
+      if (enforceGuard && !exactGlResources.has(id)) {
+        throw new Error(`native_context_ownership_violation: cross-realm use of ${id} in exact-backend denied (explicit copy required)`);
+      }
+      return exactGlResources.get(id) ?? newBackendResources.get(id);
+    }
+    if (realm === "new-backend") {
+      if (enforceGuard && !newBackendResources.has(id)) {
+        throw new Error(`native_context_ownership_violation: cross-realm use of ${id} in new-backend denied (explicit copy required)`);
+      }
+      return newBackendResources.get(id) ?? exactGlResources.get(id);
+    }
+    throw new Error(`Unknown native realm: ${realm}`);
+  }
+
+  return { exactGlResources, newBackendResources, registerExactGlTexture, registerNewBackendTexture, assertUseInRealm };
+}
+
+export async function testSeparateNativeContextOwnership(host) {
+  if (!host?.device) {
+    throw new Error("testSeparateNativeContextOwnership requires an initialized WebGPU bridge host");
+  }
+  const glCanvas = document.createElement("canvas");
+  glCanvas.width = 4;
+  glCanvas.height = 4;
+  const gl = glCanvas.getContext("webgl2");
+  if (!gl) {
+    throw new Error("WebGL2 context unavailable for exact-backend native-context ownership counterexample");
+  }
+
+  const glTex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, glTex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 4, 4, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4 * 4 * 4).fill(200));
+
+  const gpuTex = host.device.createTexture({
+    size: [4, 4, 1],
+    format: "rgba8unorm",
+    usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST,
+  });
+
+  try {
+    if (!(glTex instanceof WebGLTexture) || (typeof GPUTexture !== "undefined" && glTex instanceof GPUTexture)) {
+      throw new Error("Exact-GL handle is not a genuine distinct WebGLTexture");
+    }
+    if (!(gpuTex instanceof GPUTexture) || glTex === gpuTex) {
+      throw new Error("New-backend handle is not a genuine distinct GPUTexture");
+    }
+
+    const tracker = createNativeContextRealmTracker(true);
+    tracker.registerExactGlTexture("gl_tex_1", glTex);
+    tracker.registerNewBackendTexture("gpu_tex_1", gpuTex);
+
+    // Cross-realm registration & lookup must be rejected by the realm tracker.
+    let crossRegGlToGpuRejected = false;
+    try {
+      tracker.registerNewBackendTexture("bad_gl_in_gpu", glTex);
+    } catch (e) {
+      crossRegGlToGpuRejected = String(e.message).includes("native_context_ownership_violation");
+    }
+    let crossUseGpuInGlRejected = false;
+    try {
+      tracker.assertUseInRealm("exact-backend", "gpu_tex_1");
+    } catch (e) {
+      crossUseGpuInGlRejected = String(e.message).includes("native_context_ownership_violation");
+    }
+    if (!crossRegGlToGpuRejected || !crossUseGpuInGlRejected) {
+      throw new Error("Realm tracker failed to reject cross-realm native handle registration/use");
+    }
+
+    // Native browser API enforcement: WebGL2 rejects GPUTexture and WebGPU rejects WebGLTexture.
+    let nativeGlRejectedGpuTex = false;
+    try {
+      gl.bindTexture(gl.TEXTURE_2D, gpuTex);
+    } catch (e) {
+      nativeGlRejectedGpuTex = e instanceof TypeError;
+    }
+    let nativeGpuRejectedGlTex = false;
+    try {
+      const bgl = host.device.createBindGroupLayout({
+        entries: [{ binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: {} }],
+      });
+      host.device.createBindGroup({
+        layout: bgl,
+        entries: [{ binding: 0, resource: glTex }],
+      });
+    } catch (e) {
+      nativeGpuRejectedGlTex = e instanceof TypeError;
+    }
+    if (!nativeGlRejectedGpuTex || !nativeGpuRejectedGlTex) {
+      throw new Error(
+        `Native browser API cross-realm rejection failed (glRejected=${nativeGlRejectedGpuTex}, gpuRejected=${nativeGpuRejectedGlTex})`,
+      );
+    }
+
+    return {
+      owner: "exact-backend + new-backend",
+      glTexValid: true,
+      gpuTexValid: true,
+      detail:
+        "Exact-GL WebGLTexture and new-backend GPUTexture isolated in separate ownership groups; cross-realm registration, tracker lookup, WebGL2 bindTexture(GPUTexture), and WebGPU createBindGroup(WebGLTexture) all strictly rejected.",
+    };
+  } finally {
+    gl.deleteTexture(glTex);
+    gl.getExtension("WEBGL_lose_context")?.loseContext();
+    gpuTex.destroy();
+  }
+}
+
+export async function testNegativeBrokenNativeContextCrossUse(host) {
+  const glCanvas = document.createElement("canvas");
+  glCanvas.width = 4;
+  glCanvas.height = 4;
+  const gl = glCanvas.getContext("webgl2");
+  if (!gl) {
+    throw new Error("WebGL2 context unavailable for negative native-context control");
+  }
+  const glTex = gl.createTexture();
+  const gpuTex = host.device.createTexture({
+    size: [4, 4, 1],
+    format: "rgba8unorm",
+    usage: GPUTextureUsage.TEXTURE_BINDING,
+  });
+
+  try {
+    // Broken implementation disables ownership guard and hands a GPUTexture to exact-backend WebGL2.
+    const brokenTracker = createNativeContextRealmTracker(false);
+    brokenTracker.registerNewBackendTexture("gpu_tex_1", gpuTex);
+    const leakedHandle = brokenTracker.assertUseInRealm("exact-backend", "gpu_tex_1");
+    let failedAsExpected = false;
+    try {
+      if (!(leakedHandle instanceof WebGLTexture)) {
+        gl.bindTexture(gl.TEXTURE_2D, leakedHandle);
+      }
+    } catch (e) {
+      failedAsExpected = e instanceof TypeError;
+    }
+    if (!failedAsExpected) {
+      throw new Error("Negative Control Failed: broken unguarded cross-realm use did not fail!");
+    }
+    return {
+      behavior: "unguarded_cross_realm_texture_rejected_by_native_api",
+    };
+  } finally {
+    gl.deleteTexture(glTex);
+    gl.getExtension("WEBGL_lose_context")?.loseContext();
+    gpuTex.destroy();
+  }
+}

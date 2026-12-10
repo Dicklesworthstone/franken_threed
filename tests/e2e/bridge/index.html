@@ -84,10 +84,12 @@
       testNegativeBrokenMalformedPacket,
       testNegativeBrokenNestedCanvasPass,
       testNegativeBrokenNestedPass,
+      testNegativeBrokenNativeContextCrossUse,
       testNegativeBrokenRedABlueBQueueHazard,
       testNegativeMissingWasmRejection,
       testNestedCanvasPassProtocol,
       testNestedPassProtocol,
+      testSeparateNativeContextOwnership,
       testRedABlueBQueueWriteSnapshot,
       testStaleEpochReadbackPublicationGate,
       testSynchronousErrorScopeDiscipline,
@@ -395,6 +397,17 @@
               return `${res.detail} Broken control rejected (${broken.behavior}).`;
             },
           },
+          {
+            id: "separate_native_context_ownership",
+            title: "13. Separate Native-Context Ownership (WebGL2 vs WebGPU)",
+            ownership: "AUTHORITATIVE (05.7)",
+            desc: "Exact-backend WebGLTexture and new-backend GPUTexture stay in distinct ownership realms; cross-realm registration and native API interchange are strictly rejected.",
+            run: async () => {
+              const res = await testSeparateNativeContextOwnership(host);
+              const broken = await testNegativeBrokenNativeContextCrossUse(host);
+              return `${res.detail} Broken control rejected (${broken.behavior}).`;
+            },
+          },
         ];
 
         let allPassed = true;
@@ -433,6 +446,7 @@
             "affine_rows_gpu_layout_validation",
             "nested_pass_protocol",
             "nested_canvas_pass_protocol",
+            "separate_native_context_ownership",
           ],
           smokeChecksOwnedBy05_6: ["malformed_packet_bounds", "error_scope_synchronous_submit"],
           pendingCapabilities: pendingCapabilities.map(p => p.capability),
@@ -442,7 +456,7 @@
 
         if (allPassed) {
           statusBox.className = "status-box pass";
-          statusBox.innerHTML = `<strong>ALL 12 ACTIVE BRIDGE SUITES PASSED VERIFICATION</strong><br>` +
+          statusBox.innerHTML = `<strong>ALL 13 ACTIVE BRIDGE SUITES PASSED VERIFICATION</strong><br>` +
             `<span style="color:#7ee787;">• <strong>10 Authoritative Suites (05.7):</strong> First-Frame Pixel Equivalence (dual control vs oracle + real GPU broken transform rejection), Red-A/Blue-B Queue Snapshot (PerUseByteBuffer vs real GPU hazard rejection), Missing-Wasm Rejection Control, Stale-Epoch Readback Publication Gate (real Rust Wasm export), Bundle-Then-Direct-Draw State Reset (Rust bundle packet vs direct-JS oracle + omitted rebind rejection), Generational Handle ABA Publication Gate (Rust slot table vs stale ABA handle rejection), Linear Memory Borrow Guards (BorrowScope token validation vs in-borrow growth rejection), AffineRows GPU Wire Layout Validation (AffineRows::from_column_major validator vs non-affine GPU upload refusal), Nested Pass Protocol (FrameSession lower_plan three-pass packet vs direct-JS oracle + loadOp clear rejection), Nested Canvas Pass Protocol (14-command packet with canvas prefix/resume + offscreen target 11 readback vs direct-JS oracle + validation error free execution).</span><br>` +
             `<span style="color:#8b949e;">• <strong>2 Duplicated Smoke Checks:</strong> Malformed Packet Bounds and Synchronous Error-Scope Discipline (retained locally; authoritatively owned by 05.6 gpu_bridge_test.html).</span><br>` +
             `<span style="color:#3fb950;">• <strong>Pending Kill-Gate Ledger: ZERO PENDING ITEMS</strong> (all 12 bridge capabilities authoritatively verified against real Rust/Wasm product exports).</span>`;

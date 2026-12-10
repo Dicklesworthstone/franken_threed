@@ -364,14 +364,14 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
         await wait(Promise.all([sceneReady, offscreen.validation]));
         live(); return api;
       },
-      async whenIdle() {
+      async whenIdle(fence) {
         live(); if (busy || preparing) fail('REENTRANT', 'Cannot await HDR idle during another operation');
         try {
           await wait(Promise.all([
-            renderer.whenIdle(),
-            finalOutput.whenIdle(),
-            offscreen.whenIdle(),
-            ...(visualBloom ? [visualBloom.whenIdle()] : []),
+            renderer.whenIdle(fence),
+            finalOutput.whenIdle(fence),
+            offscreen.whenIdle(fence),
+            ...(visualBloom ? [visualBloom.whenIdle(fence)] : []),
           ]));
           live(); return api;
         }

@@ -1,0 +1,330 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>FrankenThreeD Safe Host Transport &amp; Linear Memory Growth E2E (F3D-05.4)</title>
+</head>
+<body>
+  <pre id="status">Running safe host transport growth E2E...</pre>
+  <script type="module">
+    import { borrowPacketView, currentPacketView } from "/tests/fixtures/gpu_bridge/borrowed_view.js";
+    import {
+      TransportCopyLedger,
+      copyFromWasmMemory,
+      isDetached,
+      validateMemoryView,
+    } from "/tests/fixtures/gpu_bridge/memory_transport.js";
+
+    const statusEl = document.getElementById("status");
+    const log = (msg) => {
+      statusEl.textContent += "\n" + msg;
+    };
+
+    function bytesEqual(a, b) {
+      if (!a || !b || a.byteLength !== b.byteLength) return false;
+      for (let i = 0; i < a.byteLength; i++) {
+        if (a[i] !== b[i]) return false;
+      }
+      return true;
+    }
+
+    /**
+     * Enforced host borrow-scope wrapper (Plan §6.6, §13.1, Bead vqa.4).
+     * Forbids re-entry, callback dispatch, and WebAssembly.Memory growth while active.
+     */
+    function createBorrowGuard(wasmModule, wasmMemory) {
+      let active = false;
+      const accounting = {
+        bytes_view: 0,
+        bytes_copied_write_buffer: 0,
+        bytes_copied_staging: 0,
+      };
+      const growthEvents = [];
+
+      function assertNotBorrowed(reason) {
+        if (active) {
+          throw new Error(`borrow_scope_violation: ${reason} forbidden while Rust borrow is live`);
+        }
+      }
+
+      function withBorrow(fn) {
+        if (active) {
+          throw new Error("borrow_scope_violation: nested re-entry into withBorrow is forbidden");
+        }
+        const token = wasmModule.f3d_borrow_enter();
+        if (typeof token !== "bigint" || token === 0n) {
+          throw new Error(`borrow_scope_violation: Rust f3d_borrow_enter refused entry (token=${token})`);
+        }
+        const beforeBuf = wasmMemory.buffer;
+        const beforePages = Math.floor(beforeBuf.byteLength / 65536);
+        active = true;
+        try {
+          const result = fn({
+            borrowView(ptr, len) {
+              const view = borrowPacketView(wasmMemory, ptr, len);
+              accounting.bytes_view += view.byteLength;
+              return view;
+            },
+            dispatchCallback(cb) {
+              assertNotBorrowed("application callback dispatch");
+              return cb();
+            },
+            recordWriteBufferCopy(bytes) {
+              accounting.bytes_copied_write_buffer += bytes;
+            },
+          });
+          if (wasmMemory.buffer !== beforeBuf || isDetached(beforeBuf)) {
+            const afterPages = Math.floor(wasmMemory.buffer.byteLength / 65536);
+            throw new Error(
+              `borrow_scope_violation: WebAssembly.Memory grew during live borrow (${beforePages} -> ${afterPages} pages)`
+            );
+          }
+          return result;
+        } finally {
+          active = false;
+          const exited = wasmModule.f3d_borrow_exit(token);
+          if (exited !== true) {
+            throw new Error("borrow_scope_violation: f3d_borrow_exit failed for active token");
+          }
+        }
+      }
+
+      function growMemoryOutsideBorrow(deltaPages) {
+        assertNotBorrowed("memory.grow");
+        if (!wasmModule.f3d_try_grow_memory(deltaPages)) {
+          throw new Error("borrow_scope_violation: Rust BorrowScope rejected growth while idle");
+        }
+        const oldPages = Math.floor(wasmMemory.buffer.byteLength / 65536);
+        wasmMemory.grow(deltaPages);
+        const newPages = Math.floor(wasmMemory.buffer.byteLength / 65536);
+        return { old_pages: oldPages, new_pages: newPages, views_rebuilt: 0 };
+      }
+
+      return {
+        accounting,
+        growthEvents,
+        withBorrow,
+        growMemoryOutsideBorrow,
+        assertNotBorrowed,
+      };
+    }
+
+    async function run() {
+      const report = {
+        bead: "f3d-05-ids-layouts-epochs-transport-vqa.4",
+        userAgent: navigator.userAgent,
+        passed: false,
+        checks: {},
+        growth_events: [],
+        copy_accounting: null,
+        errors: [],
+      };
+
+      try {
+        const wasmModule = await import("/pkg/f3d_runtime.js");
+        const initResult = await wasmModule.default();
+        const wasmMemory = initResult?.memory || wasmModule.memory;
+        if (!(wasmMemory instanceof WebAssembly.Memory)) {
+          throw new Error("Failed to obtain live WebAssembly.Memory from /pkg/f3d_runtime.js");
+        }
+
+        const guard = createBorrowGuard(wasmModule, wasmMemory);
+        const ledger = new TransportCopyLedger();
+
+        // Populate the Rust static borrowed packet slot with 16 AffineRows draws (deterministic F3DP packet).
+        const drawCount = 16;
+        const affineRows = new Float32Array(drawCount * 12);
+        for (let i = 0; i < drawCount; i++) {
+          const base = i * 12;
+          affineRows[base + 0] = 1.0;
+          affineRows[base + 3] = i * 0.125;
+          affineRows[base + 5] = 1.0;
+          affineRows[base + 10] = 1.0;
+        }
+        const packetDesc = wasmModule.f3d_build_affine_rows_batch_frame_packet_borrowed(
+          affineRows,
+          64,
+          64,
+          drawCount,
+        );
+        const ptr = wasmModule.f3d_borrowed_frame_packet_ptr();
+        const len = wasmModule.f3d_borrowed_frame_packet_len();
+        const retPtr = typeof packetDesc === "number" ? ptr : Number(packetDesc?.[0]);
+        const retLen = typeof packetDesc === "number" ? packetDesc : Number(packetDesc?.[1]);
+        if (len <= 0 || retPtr !== ptr || retLen !== len) {
+          throw new Error(
+            `Unexpected borrowed packet descriptor: getters=(${ptr}, ${len}) vs returned=(${retPtr}, ${retLen})`
+          );
+        }
+
+        // Check 1: Owned copy & exact staging copy accounting before growth.
+        const ownedBeforeGrowth = copyFromWasmMemory(wasmMemory, ptr, len, ledger);
+        guard.accounting.bytes_copied_staging += ownedBeforeGrowth.byteLength;
+        if (ledger.copiedBytes !== len || ledger.copyCount !== 1) {
+          throw new Error(`TransportCopyLedger mismatch: ${JSON.stringify(ledger.getMetrics())}`);
+        }
+        report.checks.pre_growth_owned_copy = {
+          status: "PASS",
+          ptr,
+          len,
+          copied_bytes: ledger.copiedBytes,
+        };
+
+        // Check 2: Valid borrowed view + simulated synchronous writeBuffer copy accounting.
+        let cachedView = null;
+        guard.withBorrow(({ borrowView, recordWriteBufferCopy }) => {
+          cachedView = borrowView(ptr, len);
+          if (!bytesEqual(cachedView, ownedBeforeGrowth)) {
+            throw new Error("Borrowed view bytes differ from owned copy");
+          }
+          // Re-entry while active must throw.
+          let reentryBlocked = false;
+          try {
+            guard.withBorrow(() => {});
+          } catch (err) {
+            reentryBlocked = String(err.message).includes("nested re-entry");
+          }
+          if (!reentryBlocked) {
+            throw new Error("Nested withBorrow re-entry was NOT blocked");
+          }
+          // Rust-side re-entry must also return 0n.
+          const rustReentryToken = wasmModule.f3d_borrow_enter();
+          if (rustReentryToken !== 0n) {
+            wasmModule.f3d_borrow_exit(rustReentryToken);
+            throw new Error(`Rust f3d_borrow_enter permitted nested borrow: ${rustReentryToken}`);
+          }
+          // Rust-side growth gate must refuse while borrowed.
+          if (wasmModule.f3d_try_grow_memory(1) !== false) {
+            throw new Error("Rust f3d_try_grow_memory allowed growth while borrowed");
+          }
+          // Simulate synchronous GPUQueue.writeBuffer copy of the AffineRows slice (drawCount * 48 bytes).
+          recordWriteBufferCopy(drawCount * 48);
+        });
+        report.checks.borrow_scope_reentry_and_view = {
+          status: "PASS",
+          bytes_view: len,
+          bytes_copied_write_buffer: drawCount * 48,
+        };
+
+        // Check 3: Application callback dispatch inside a live borrow must be detected & rejected.
+        let callbackBlocked = false;
+        guard.withBorrow(({ dispatchCallback }) => {
+          try {
+            dispatchCallback(() => "user-callback");
+          } catch (err) {
+            callbackBlocked = String(err.message).includes("application callback dispatch");
+          }
+        });
+        if (!callbackBlocked) {
+          throw new Error("Callback dispatch inside live borrow scope was NOT rejected");
+        }
+        report.checks.callback_during_borrow_rejected = {
+          status: "PASS",
+        };
+
+        // Check 4: Real WebAssembly.Memory.grow(1) INSIDE a live borrow MUST be detected!
+        let inBorrowGrowthDetected = false;
+        const pagesBeforeForbidden = Math.floor(wasmMemory.buffer.byteLength / 65536);
+        try {
+          guard.withBorrow(({ borrowView }) => {
+            const liveView = borrowView(ptr, len);
+            if (isDetached(liveView)) {
+              throw new Error("Unexpectedly detached before grow");
+            }
+            // Deliberately force real linear-memory growth inside borrow scope!
+            wasmMemory.grow(1);
+          });
+        } catch (err) {
+          inBorrowGrowthDetected = String(err.message).includes("grew during live borrow");
+        }
+        const pagesAfterForbidden = Math.floor(wasmMemory.buffer.byteLength / 65536);
+        if (!inBorrowGrowthDetected) {
+          throw new Error("Real memory.grow() inside live borrow scope was NOT detected");
+        }
+        // Prior cachedView must now be detected as detached/stale!
+        let staleViewRejected = false;
+        try {
+          validateMemoryView(cachedView, wasmMemory);
+        } catch {
+          staleViewRejected = true;
+        }
+        if (!staleViewRejected || !isDetached(cachedView)) {
+          throw new Error("Pre-growth cachedView was not flagged as detached after memory.grow()");
+        }
+        // Owned copy taken before growth MUST still be intact and non-detached!
+        if (isDetached(ownedBeforeGrowth)) {
+          throw new Error("Owned pre-growth copy unexpectedly detached");
+        }
+        report.checks.growth_inside_borrow_detected = {
+          status: "PASS",
+          old_pages: pagesBeforeForbidden,
+          new_pages: pagesAfterForbidden,
+          stale_view_rejected: staleViewRejected,
+        };
+
+        // Check 5: Real WebAssembly.Memory.grow(1) OUTSIDE a borrow scope + view rebuild + exact byte integrity.
+        const growthEvent = guard.growMemoryOutsideBorrow(1);
+        let rebuiltView = null;
+        guard.withBorrow(() => {
+          rebuiltView = currentPacketView(cachedView, wasmMemory, ptr, len);
+          if (rebuiltView === cachedView) {
+            throw new Error("currentPacketView failed to rebuild stale pre-growth view");
+          }
+          validateMemoryView(rebuiltView, wasmMemory);
+          if (!bytesEqual(rebuiltView, ownedBeforeGrowth)) {
+            throw new Error("Rebuilt post-growth view bytes do not match pre-growth ground truth");
+          }
+          growthEvent.views_rebuilt = 1;
+          guard.accounting.bytes_view += rebuiltView.byteLength;
+          // Reuse check: second call without growth must return the exact same rebuilt view object.
+          const reusedView = currentPacketView(rebuiltView, wasmMemory, ptr, len);
+          if (reusedView !== rebuiltView) {
+            throw new Error("currentPacketView unnecessarily rebuilt a valid current view");
+          }
+        });
+        report.growth_events.push(growthEvent);
+        report.checks.growth_outside_borrow_rebuilds_view = {
+          status: "PASS",
+          ...growthEvent,
+          bytes_verified: len,
+        };
+
+        // Check 6: Verify exact copy accounting matches scripted operations.
+        const expectedAccounting = {
+          bytes_view: len * 3, // Check 2 view + Check 4 view + Check 5 rebuilt view
+          bytes_copied_write_buffer: drawCount * 48,
+          bytes_copied_staging: len,
+        };
+        if (
+          guard.accounting.bytes_view !== expectedAccounting.bytes_view ||
+          guard.accounting.bytes_copied_write_buffer !== expectedAccounting.bytes_copied_write_buffer ||
+          guard.accounting.bytes_copied_staging !== expectedAccounting.bytes_copied_staging
+        ) {
+          throw new Error(
+            `Copy accounting mismatch: got ${JSON.stringify(guard.accounting)}, expected ${JSON.stringify(expectedAccounting)}`
+          );
+        }
+        report.copy_accounting = guard.accounting;
+        report.checks.copy_accounting_exact = {
+          status: "PASS",
+          ...guard.accounting,
+        };
+
+        report.passed = true;
+        log("ALL SAFE HOST TRANSPORT GROWTH CHECKS PASSED");
+      } catch (err) {
+        report.errors.push(err?.stack || err?.message || String(err));
+        log("FAILED: " + (err?.message || String(err)));
+      }
+
+      await fetch("/report", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(report),
+      });
+    }
+
+    run();
+  </script>
+</body>
+</html>

@@ -101,6 +101,10 @@ pub fn audit_feature_manifest(manifest: &FeatureManifest) -> ManifestAuditReport
         }
         match entry.status {
             FeatureStatus::Verified => match entry.route {
+                FeatureRoute::Unresolved => {
+                    blocking.unclassified += 1;
+                    blocking_symbols.push(entry.symbol.clone());
+                }
                 FeatureRoute::SpecializedWebGpu => verified_specialized_webgpu += 1,
                 FeatureRoute::GeneralWebGpu => verified_general_webgpu += 1,
                 FeatureRoute::RetainedJs => verified_retained_js += 1,
@@ -243,7 +247,10 @@ pub fn validate_benchmark_claim(claim: &BenchmarkClaim) -> Result<(), HonestyVio
     if !claim.visual_preset.is_parity() {
         return Err(HonestyViolation::NonParityVisualPreset(claim.visual_preset));
     }
-    if matches!(claim.route, FeatureRoute::ExactBackend | FeatureRoute::RetainedJs) {
+    if matches!(
+        claim.route,
+        FeatureRoute::ExactBackend | FeatureRoute::RetainedJs | FeatureRoute::Unresolved
+    ) {
         return Err(HonestyViolation::RouteCannotClaimAcceleration(claim.route));
     }
     if !claim.hardware_verified {

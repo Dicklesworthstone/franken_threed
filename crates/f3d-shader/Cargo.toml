@@ -23,3 +23,6 @@ naga-glsl = ["std", "dep:naga"]
 f3d-core = { workspace = true }
 naga = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
+
+[dev-dependencies]
+naga = { workspace = true, features = ["wgsl-in"] }

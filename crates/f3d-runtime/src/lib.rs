@@ -95,6 +95,7 @@ pub use gpu_host::{
     build_multisample_submission, f3d_build_multisample_packet,
     build_render_then_copy_submission,
     clear_borrowed_frame_packet,
+    decode_and_validate_packet_wire, DecodedPacketSummary, PacketDecodeError,
     f3d_borrowed_frame_packet_len, f3d_borrowed_frame_packet_ptr,
     f3d_build_affine_rows_batch_frame_packet,
     f3d_build_affine_rows_batch_packet,

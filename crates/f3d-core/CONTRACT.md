@@ -34,9 +34,9 @@ public crate APIs <- conformance
 | `GpuHandle<D>` | Pairs a `Handle<D>` with `DeviceGeneration` to invalidate GPU handles upon device loss or context re-acquisition. |
 | `Arena<D, T>` | Generational slot storage with ABA collision prevention, explicit lifecycle transitions (`CpuExistent` → `GpuAllocated` → `Initialized` → `Submitted` → `Retired`), and counter-wrap retirement. |
 | `LifecycleState` | Explicit state tracking for CPU vs GPU resource residency. |
-| `CapabilityRecord` | Structured hardware, browser, and WebGPU limits/features snapshot. Unknown values are explicitly `Unknown`. |
-| `FeatureManifest` | Single feature compatibility registry tracking Three.js r186 features and assigned execution routes. |
-| `FeatureRoute` | Route classification: `SpecializedWebGpu`, `GeneralWebGpu`, `RetainedJs`, `ExactBackend`. |
+| `CapabilityRecord` | Structured hardware, browser, and WebGPU limits/features snapshot with exported JSON Schema (`capability_record_json_schema()`) and probe ingestion (`from_probe_json`). Unknown values are explicitly `"unknown"`. |
+| `FeatureManifest` | Single feature compatibility registry with exported JSON Schema (`feature_manifest_json_schema()`) and census ingestion (`from_census_json`) tracking Three.js r186 features and assigned execution routes. |
+| `FeatureRoute` | Route classification: `Unresolved`, `SpecializedWebGpu`, `GeneralWebGpu`, `RetainedJs`, `ExactBackend`. |
 | `FeatureStatus` | Verification status enum enforcing the blocking state rules. |
 | `F3dError` | Non-printing structured error model preserving source spans and diagnostic codes. |
 
@@ -233,7 +233,7 @@ Every GPU wire structure in `f3d-core` adheres to a strictly tested byte offset 
 ## 10. Conformance Tests
 
 - Unit tests in `src/lib.rs` verify handle packing, unpacking, generation mismatch rejection, arena lifecycle transitions, GPU handle device validation, and manifest blocking logic.
-- Integration tests in `tests/` test serde roundtrip, layout packing, alignment rules, ownership state transitions, immutable per-use versions, and workspace lints.
+- Integration tests in `tests/` test serde roundtrip, exported JSON Schemas against real `evidence/03.7/*_capabilities.json` and `compatibility/three-r186.json` (`3,647` records), layout packing, alignment rules, ownership state transitions, immutable per-use versions, and workspace lints. Cross-crate Naga validation in `crates/f3d-shader/tests/layout_naga_validation.rs` asserts Naga's computed WGSL struct spans and member offsets match `LAYOUT_TABLE` byte-for-byte.
 - **Deterministic Property Tests (`tests/handle_tests.rs`, `tests/ownership_tests.rs`)**:
   - Seeded via Knuth/MMIX 64-bit LCG (`TestLcg`) printing seed and iteration on any assertion failure.
   - **Handle packing roundtrip & zero-generation rejection** (`property_test_handle_pack_unpack_and_words_roundtrip`, `property_test_handle_zero_generation_rejection`): 10,000 iterations verifying bijective `(u32, u32)` words and `u64` bitpack roundtrips across full boundary pairs (`0`, `1`, `u32::MAX`), asserting `Handle::from_raw`, `from_words`, and `unpack_u64` strictly reject generation 0.
