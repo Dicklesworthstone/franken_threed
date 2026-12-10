@@ -198,8 +198,16 @@ function input(record,owner,children,force,methodName,start,end,partial,previous
   if(!tree || tree.entries.length<2)return null;
   const entries=tree.entries,count=entries.length;
   if(partial){
-    state.length=count*record.stride;
-    state=new F64(state);
+    const total=count*record.stride;
+    workspace=record.kernel?.reserveF64(total,16);
+    if(workspace){
+      const dst=workspace.views[0];
+      for(let i=0;i<total;i++)dst[i]=state[i];
+      state=dst;
+    }else{
+      state.length=total;
+      state=new F64(state);
+    }
   }else{
     workspace=record.kernel?.reserveF64(count*record.stride,16);
     match.unchanged=!!workspace && workspace===previous;
@@ -255,7 +263,7 @@ function transaction(owner,children,force,token,methodName,start,end,partial){
     const initialized=record.attempted;
     runtime=kernel(record);if(!runtime)return fallback(record.failure);
     // No source snapshots survive potentially reentrant native initialization.
-    if(!matrixNumericPlatformIntact())return fallback('TRANSFORM_BATCH_PLATFORM');
+    if(!initialized && !matrixNumericPlatformIntact())return fallback('TRANSFORM_BATCH_PLATFORM');
     if(!initialized && !(prepared=input(record,owner,children,force,methodName,start,end,partial,null)))return fallback('TRANSFORM_BATCH_GUARD');
     if(!prepared.reused){
       if(prepared.workspace)prepared.workspace.run(prepared.count,prepared.force);

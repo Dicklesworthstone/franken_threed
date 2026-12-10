@@ -45,3 +45,92 @@ test('derivations past the retained bound stay correct', () => {
       sources(make(), {dir, point, spot, hemi});
   assert.equal(sources(new T.MeshPhongMaterial(), {dir: 1, point: 1}), reference);
 });
+
+test('resolveIncludes cache skips getter-backed ShaderChunk entries and separates null-byte keys', t => {
+  const mat = new T.ShaderMaterial({
+    vertexShader: 'void main() { gl_Position = vec4(0.0); }',
+    fragmentShader: '#include <f3d_dyn_getter_test>\nvoid main() { gl_FragColor = vec4(1.0); }',
+  });
+  let reads = 0;
+  Object.defineProperty(T.ShaderChunk, 'f3d_dyn_getter_test', {
+    configurable: true,
+    enumerable: true,
+    get() { return `// read_${++reads}`; },
+  });
+  t.after(() => { delete T.ShaderChunk.f3d_dyn_getter_test; });
+  const a = sources(mat, {});
+  const b = sources(mat, {});
+  assert.match(a, /\/\/ read_1/);
+  assert.match(b, /\/\/ read_2/);
+  assert.equal(reads, 2);
+
+  // Replacing a cached own string with a getter must not invoke the getter twice on invalidation.
+  Object.defineProperty(T.ShaderChunk, 'f3d_dyn_getter_test', {
+    configurable: true, enumerable: true, writable: true, value: '// static_v1',
+  });
+  assert.match(sources(mat, {}), /\/\/ static_v1/);
+  let readsAfterSwap = 0;
+  Object.defineProperty(T.ShaderChunk, 'f3d_dyn_getter_test', {
+    configurable: true, enumerable: true,
+    get() { return `// swapped_${++readsAfterSwap}`; },
+  });
+  assert.match(sources(mat, {}), /\/\/ swapped_1/);
+  assert.equal(readsAfterSwap, 1);
+});
+
+test('webglProgramSources parameter cache invalidates on prefix ShaderChunk and ColorManagement edits', t => {
+  const mat = new T.MeshPhongMaterial();
+  const ctx = {lights: lights({dir: 1}), clipping: {numPlanes: 0, numIntersection: 0}, shadowMapEnabled: false,
+    toneMapping: T.ACESFilmicToneMapping, outputColorSpace: T.SRGBColorSpace};
+  const first = threeProgramSources(T, mat, object, ctx);
+  const second = threeProgramSources(T, mat, object, ctx);
+  assert.equal(second.key, first.key);
+  assert.equal(second.vertex, first.vertex);
+  assert.equal(second.fragment, first.fragment);
+
+  const origTone = T.ShaderChunk.tonemapping_pars_fragment;
+  const origCs = T.ShaderChunk.colorspace_pars_fragment;
+  const origSpaces = T.ColorManagement.spaces;
+  const origWs = T.ColorManagement.workingColorSpace;
+  t.after(() => {
+    T.ShaderChunk.tonemapping_pars_fragment = origTone;
+    T.ShaderChunk.colorspace_pars_fragment = origCs;
+    T.ColorManagement.workingColorSpace = origWs;
+    delete origSpaces['f3d-test-wide'];
+  });
+
+  T.ShaderChunk.tonemapping_pars_fragment = origTone + '\n// custom_tone_marker\n';
+  const afterTone = threeProgramSources(T, mat, object, ctx);
+  assert.notEqual(afterTone.fragment, first.fragment);
+  assert.match(afterTone.fragment, /custom_tone_marker/);
+  T.ShaderChunk.tonemapping_pars_fragment = origTone;
+
+  T.ShaderChunk.colorspace_pars_fragment = origCs + '\n// custom_cs_marker\n';
+  const afterCs = threeProgramSources(T, mat, object, ctx);
+  assert.notEqual(afterCs.fragment, first.fragment);
+  assert.match(afterCs.fragment, /custom_cs_marker/);
+  T.ShaderChunk.colorspace_pars_fragment = origCs;
+
+  const origOut = ctx.outputColorSpace;
+  const afterCsOut = threeProgramSources(T, mat, object, {...ctx, outputColorSpace: T.LinearSRGBColorSpace});
+  assert.notEqual(afterCsOut.fragment, first.fragment);
+  assert.match(afterCsOut.fragment, /LinearTransferOETF/);
+  assert.equal(threeProgramSources(T, mat, object, {...ctx, outputColorSpace: origOut}).key, first.key);
+
+  T.ColorManagement.define({
+    'f3d-test-wide': {
+      primaries: [0.68, 0.32, 0.265, 0.69, 0.15, 0.06],
+      whitePoint: [0.3127, 0.329],
+      transfer: T.LinearTransfer,
+      toXYZ: new T.Matrix3().set(0.4865709, 0.2656677, 0.1982173, 0.2289746, 0.6917385, 0.0792869, 0.0, 0.0451134, 1.0439444),
+      fromXYZ: new T.Matrix3().set(2.4934969, -0.9313836, -0.4027108, -0.829489, 1.7626641, 0.0236247, 0.0358458, -0.0761724, 0.9568845),
+      luminanceCoefficients: [0.229, 0.6917, 0.0793],
+    },
+  });
+  T.ColorManagement.workingColorSpace = 'f3d-test-wide';
+  const afterWs = threeProgramSources(T, mat, object, ctx);
+  assert.notEqual(afterWs.fragment, first.fragment);
+  assert.match(afterWs.fragment, /0\.2290, 0\.6917, 0\.0793/);
+  T.ColorManagement.workingColorSpace = origWs;
+  assert.equal(threeProgramSources(T, mat, object, ctx).key, first.key);
+});

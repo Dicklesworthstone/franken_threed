@@ -962,7 +962,10 @@ export async function createGpuThreeScene(device,scene,{
       const raster=programSupport.raster(m,{side,topology});
       const options={program:compiled.program,textures:bindings,raster,topology,
         ...(topology==='line-strip'&&programSource(object).index?{stripIndexFormat:programSource(object).index.array instanceof Uint16Array?'uint16':'uint32'}:{})};
-      const structural=[epoch,'program',compiled.key,topology,side,JSON.stringify(raster),...textureKey];
+      const rasterKey=!raster.blend&&!raster.blendConstant&&!raster.stencil
+        ?`${raster.writeMask}|${raster.depthCompare}|${raster.depthWriteEnabled?1:0}|${raster.cullMode}|${raster.frontFace}|${raster.depthBias}|${raster.depthBiasSlopeScale}|${raster.alphaToCoverage?1:0}`
+        :JSON.stringify(raster);
+      const structural=[epoch,'program',compiled.key,topology,side,rasterKey,...textureKey];
       return {options,values:{},structural,clipped:null,program:compiled,programTextures:sourceTextures,programSide:side,programEnv:{envMap,envMapRotation},compileOptions,refreshOptions,retained};
     });
   }

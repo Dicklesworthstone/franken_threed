@@ -118,8 +118,89 @@ pub fn translate_glsl_to_wgsl(
     })
 }
 
+/// Collects all helper function indices reachable from inside a potentially non-uniform
+/// control-flow construct (`If`, `Switch`, `Loop`) in any fragment entry point, closed
+/// transitively over helper-to-helper calls.
+///
+/// WGSL forbids both implicit-LOD `textureSample` and explicit `dpdx`/`dpdy` derivatives
+/// anywhere inside a helper function that may be called from non-uniform control flow
+/// (such as Three.js `getShadow`/`getPointShadow` called inside `if (directLight.visible && receiveShadow)`).
+fn collect_non_uniform_callees(module: &naga::Module) -> BTreeSet<usize> {
+    fn walk_block(
+        block: &naga::Block,
+        in_non_uniform: bool,
+        uniform_out: &mut BTreeSet<usize>,
+        non_uniform_out: &mut BTreeSet<usize>,
+    ) {
+        for stmt in block.iter() {
+            match stmt {
+                naga::Statement::Block(inner) => {
+                    walk_block(inner, in_non_uniform, uniform_out, non_uniform_out);
+                }
+                naga::Statement::If { accept, reject, .. } => {
+                    walk_block(accept, true, uniform_out, non_uniform_out);
+                    walk_block(reject, true, uniform_out, non_uniform_out);
+                }
+                naga::Statement::Switch { cases, .. } => {
+                    for case in cases {
+                        walk_block(&case.body, true, uniform_out, non_uniform_out);
+                    }
+                }
+                naga::Statement::Loop {
+                    body, continuing, ..
+                } => {
+                    walk_block(body, true, uniform_out, non_uniform_out);
+                    walk_block(continuing, true, uniform_out, non_uniform_out);
+                }
+                naga::Statement::Call { function, .. } => {
+                    if in_non_uniform {
+                        non_uniform_out.insert(function.index());
+                    } else {
+                        uniform_out.insert(function.index());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut uniform = BTreeSet::new();
+    let mut non_uniform = BTreeSet::new();
+    for ep in &module.entry_points {
+        if ep.stage == naga::ShaderStage::Fragment {
+            walk_block(&ep.function.body, false, &mut uniform, &mut non_uniform);
+        }
+    }
+    let mut expanded_uniform = BTreeSet::new();
+    let mut expanded_non_uniform = BTreeSet::new();
+    loop {
+        let next_u: Vec<usize> = uniform.difference(&expanded_uniform).copied().collect();
+        let next_nu: Vec<usize> = non_uniform
+            .difference(&expanded_non_uniform)
+            .copied()
+            .collect();
+        if next_u.is_empty() && next_nu.is_empty() {
+            break;
+        }
+        for idx in next_u {
+            expanded_uniform.insert(idx);
+            if let Some((_, func)) = module.functions.iter().find(|(h, _)| h.index() == idx) {
+                walk_block(&func.body, false, &mut uniform, &mut non_uniform);
+            }
+        }
+        for idx in next_nu {
+            expanded_non_uniform.insert(idx);
+            if let Some((_, func)) = module.functions.iter().find(|(h, _)| h.index() == idx) {
+                walk_block(&func.body, true, &mut uniform, &mut non_uniform);
+            }
+        }
+    }
+    non_uniform
+}
+
 /// Lowers implicit-LOD image samples (`SampleLevel::Auto`) to mip-0 (`SampleLevel::Zero`)
-/// in the two cases where WGSL requires explicit LOD while ESSL defines mip-0 sampling:
+/// in the cases where WGSL requires explicit LOD while ESSL defines mip-0 sampling or
+/// forbids implicit derivatives:
 ///
 /// 1. **Depth comparison samplers (`depth_ref: Some(_)`):** Three.js shadow maps are single-mip
 ///    depth textures (`generateMipmaps = false`) sampled inside `if (inFrustum)` (non-uniform
@@ -127,11 +208,23 @@ pub fn translate_glsl_to_wgsl(
 /// 2. **Vertex and compute stages (`stage != ShaderStage::Fragment`):** GLSL ES 3.00 §8.9 defines
 ///    vertex/compute `texture(s, uv)` as mip level 0 (no 2×2 screen derivatives), whereas WGSL
 ///    forbids implicit-LOD `textureSample` outside `@fragment` (fixes e.g. `USE_DISPLACEMENTMAP`).
+/// 3. **Fragment helper functions called from non-uniform control flow (`non_uniform_callees`):**
+///    Interprocedural WGSL uniformity forbids both `textureSample` and hoisted `dpdx`/`dpdy`
+///    inside helpers called under non-uniform branches (e.g. `BasicShadowMap` `getShadow` /
+///    `getPointShadow` called under `if (directLight.visible && receiveShadow)`). Lowering to
+///    `SampleLevel::Zero` (`textureSampleLevel(..., 0.0)`) is exact on single-mip shadow maps
+///    and valid WGSL on both Dawn and WebKit.
 ///
-/// Fragment color `textureSample` calls (`depth_ref: None`) are deliberately left untouched here.
+/// Top-level fragment color `textureSample` calls and uniformly-called helpers are deliberately
+/// left untouched here (preserving exact `textureSampleGrad` mip/anisotropy hoisting).
 fn lower_implicit_lod_samples_where_required(module: &mut naga::Module, stage: ShaderStage) {
     let non_fragment = stage != ShaderStage::Fragment;
-    let rewrite_fn = |func: &mut naga::Function| {
+    let non_uniform_callees = if non_fragment {
+        BTreeSet::new()
+    } else {
+        collect_non_uniform_callees(module)
+    };
+    let rewrite_fn = |func: &mut naga::Function, force_mip0: bool| {
         for (_, expr) in func.expressions.iter_mut() {
             if let naga::Expression::ImageSample {
                 gather: None,
@@ -140,18 +233,19 @@ fn lower_implicit_lod_samples_where_required(module: &mut naga::Module, stage: S
                 clamp_to_edge: false,
                 ..
             } = expr
-                && (depth_ref.is_some() || non_fragment)
+                && (depth_ref.is_some() || non_fragment || force_mip0)
                 && matches!(*level, naga::SampleLevel::Auto)
             {
                 *level = naga::SampleLevel::Zero;
             }
         }
     };
-    for (_, func) in module.functions.iter_mut() {
-        rewrite_fn(func);
+    for (fh, func) in module.functions.iter_mut() {
+        let force_mip0 = non_uniform_callees.contains(&fh.index());
+        rewrite_fn(func, force_mip0);
     }
     for ep in &mut module.entry_points {
-        rewrite_fn(&mut ep.function);
+        rewrite_fn(&mut ep.function, false);
     }
 }
 
@@ -1134,6 +1228,7 @@ fn reorder_function_expressions_by_emit(func: &mut naga::Function) {
 /// `if` and `else` mutations independently, and leaves mutated or division-guarded coordinates
 /// conservatively untouched.
 fn hoist_if_image_sample_derivatives(module: &mut naga::Module) {
+    let non_uniform_callees = collect_non_uniform_callees(module);
     let types = &module.types;
     let globals = &module.global_variables;
     let hoist_fn = |func: &mut naga::Function| {
@@ -1155,8 +1250,10 @@ fn hoist_if_image_sample_derivatives(module: &mut naga::Module) {
             reorder_function_expressions_by_emit(func);
         }
     };
-    for (_, func) in module.functions.iter_mut() {
-        hoist_fn(func);
+    for (fh, func) in module.functions.iter_mut() {
+        if !non_uniform_callees.contains(&fh.index()) {
+            hoist_fn(func);
+        }
     }
     for ep in &mut module.entry_points {
         hoist_fn(&mut ep.function);
@@ -1576,6 +1673,41 @@ mod tests {
             out_split.wgsl.contains("textureSampleGrad("),
             "else-only mutation should allow accept branch hoisting:\n{}",
             out_split.wgsl
+        );
+    }
+
+    #[test]
+    fn lowers_non_uniform_callee_samples_to_mip0_without_dpdx_inside_helper() {
+        let glsl = r#"
+            #version 450
+            layout(set = 0, binding = 0) uniform texture2D uShadowTex;
+            layout(set = 0, binding = 1) uniform sampler uShadowSmp;
+            layout(location = 0) in vec2 vUv;
+            layout(location = 0) out vec4 fragColor;
+            float sampleShadowHelper(vec2 uv) {
+                if (uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0) {
+                    return texture(sampler2D(uShadowTex, uShadowSmp), uv).r;
+                }
+                return 1.0;
+            }
+            void main() {
+                float s = 1.0;
+                if (vUv.x > 0.25) {
+                    s = sampleShadowHelper(vUv);
+                }
+                fragColor = vec4(s, s, s, 1.0);
+            }
+        "#;
+        let out = translate_glsl_to_wgsl(glsl, ShaderStage::Fragment).expect("naga validates");
+        assert!(
+            out.wgsl.contains("textureSampleLevel("),
+            "non-uniformly-called helper must lower implicit-LOD sample to textureSampleLevel:\n{}",
+            out.wgsl
+        );
+        assert!(
+            !out.wgsl.contains("dpdx(") && !out.wgsl.contains("dpdy("),
+            "non-uniformly-called helper must not emit dpdx/dpdy:\n{}",
+            out.wgsl
         );
     }
 }

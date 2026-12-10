@@ -1063,10 +1063,19 @@ function phongShininess(value) {
 function keys(object, allowed, label) {
   if (!object || typeof object !== "object" || Array.isArray(object))
     fail("ANIMATION_RENDER_OPTIONS", `Invalid ${label}`);
+  const isSet = allowed instanceof Set;
   for (const key of Object.keys(object))
-    if (!allowed.includes(key))
+    if (isSet ? !allowed.has(key) : !allowed.includes(key))
       fail("ANIMATION_RENDER_OPTIONS", `Unsupported ${label} field: ${key}`);
 }
+const RENDER_FRAME_KEYS = new Set([
+  "colorView", "colorViews", "depthSlice", "depthView", "resolveTarget", "resolveTargets",
+  "viewProjection", "draws", "loadOp", "storeOp", "depthLoadOp", "depthStoreOp",
+  "clearColor", "clearColors", "clearDepth",
+  "stencilLoadOp", "stencilStoreOp", "clearStencil", "clearStencilMask",
+  "clearAttachmentsBeforeScissor", "viewport", "scissor", "lighting", "shadow",
+  "environment", "fog", "renderBundles", "clippingPlanes", "occlusion", "timestamp", "operations",
+]);
 /** A private 16-byte clearcoat material snapshot. No GPU work or source ownership.
  * Scalar normal scales remain supported; a pair controls tangent X/Y separately.
  * The renderer supplies its error factory so existing public error codes survive.
@@ -2643,40 +2652,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
     if (busy) fail("ANIMATION_RENDER_REENTRANT", "Render submission cannot be reentered");
     busy = true;
     try {
-      keys(
-        frame,
-        [
-          "colorView",
-          "colorViews",
-          "depthSlice",
-          "depthView",
-          "resolveTarget",
-          "resolveTargets",
-          "viewProjection",
-          "draws",
-          "loadOp",
-          "storeOp",
-          "depthLoadOp",
-          "depthStoreOp",
-          "clearColor",
-          "clearColors",
-          "clearDepth",
-          "stencilLoadOp", "stencilStoreOp", "clearStencil", "clearStencilMask",
-          "clearAttachmentsBeforeScissor",
-          "viewport",
-          "scissor",
-          "lighting",
-          "shadow",
-          "environment",
-          "fog",
-          "renderBundles",
-          "clippingPlanes",
-          "occlusion",
-          "timestamp",
-          "operations",
-        ],
-        "frame",
-      );
+      keys(frame, RENDER_FRAME_KEYS, "frame");
       const globalPlanes = snapshotAnimationClipping(frame.clippingPlanes, maxClippingPlanes);
       if (!clipping && globalPlanes.length)
         fail("ANIMATION_RENDER_OPTIONS", "Enable clipping before supplying planes");

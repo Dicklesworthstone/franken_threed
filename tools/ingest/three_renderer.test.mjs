@@ -1330,3 +1330,36 @@ test('an asynchronous clear reports a preceding deferred failure before claiming
     assert.equal(privatePasses(device).at(-1).desc.depthStencilAttachment.stencilClearValue, 19);
   } finally { renderer.dispose(); }
 });
+
+test('waitForGPU captures owner high-water marks synchronously so pipelined frames do not stall earlier credits', async () => {
+  const {renderer} = await create();
+  await renderer.init();
+  try {
+    const f0 = deferred(), f1 = deferred();
+    let current = f0.promise;
+    let calls = 0;
+    const origTargets = renderer._targets;
+    renderer._targets = {whenIdle() { calls++; return current; }};
+    try {
+      const wait0 = renderer.waitForGPU();
+      assert.equal(calls, 1, 'owner.whenIdle() is captured synchronously at waitForGPU() entry');
+      // Simulate Frame 1 updating completion synchronously before any microtask runs.
+      current = f1.promise;
+      const wait1 = renderer.waitForGPU();
+      assert.equal(calls, 2);
+      let resolved0 = false, resolved1 = false;
+      wait0.then(() => { resolved0 = true; });
+      wait1.then(() => { resolved1 = true; });
+      f0.resolve();
+      await hostTurn();
+      assert.equal(resolved0, true, 'Frame 0 credit resolves without waiting for Frame 1');
+      assert.equal(resolved1, false, 'Frame 1 credit remains pending until Frame 1 settles');
+      f1.resolve();
+      await wait1;
+      assert.equal(resolved1, true);
+      // Synchronous throw from owner.whenIdle() still becomes an observed rejection.
+      renderer._targets = {whenIdle() { throw new Error('sync owner failure'); }};
+      await assert.rejects(() => renderer.waitForGPU(), /sync owner failure/);
+    } finally { renderer._targets = origTargets; }
+  } finally { renderer.dispose(); }
+});

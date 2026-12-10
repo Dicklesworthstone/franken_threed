@@ -131,27 +131,96 @@ export function webglParameters(T, material, object, ctx) {
 // ---- WebGLProgram source assembly -------------------------------------------
 const PRECISION_TYPES = ['float', 'int', 'sampler2D', 'samplerCube', 'sampler3D', 'sampler2DArray', 'sampler2DShadow', 'samplerCubeShadow',
   'sampler2DArrayShadow', 'isampler2D', 'isampler3D', 'isamplerCube', 'isampler2DArray', 'usampler2D', 'usampler3D', 'usamplerCube', 'usampler2DArray'];
+const precisionCache = new Map();
 function generatePrecision(p) {
-  let s = PRECISION_TYPES.map(t => `precision ${p.precision} ${t};`).join('\n\t') + '\n\t';
+  let s = precisionCache.get(p.precision);
+  if (s !== undefined) return s;
   s = PRECISION_TYPES.map((t, i) => (i === 0 ? '' : '\t') + `precision ${p.precision} ${t};`).join('\n') + '\n\t';
   if (p.precision === 'highp') s += '\n#define HIGH_PRECISION';
   else if (p.precision === 'mediump') s += '\n#define MEDIUM_PRECISION';
   else if (p.precision === 'lowp') s += '\n#define LOW_PRECISION';
+  if (precisionCache.size < 16) precisionCache.set(p.precision, s);
   return s;
 }
 function generateDefines(defines) {
+  if (!defines) return '';
   const chunks = [];
   for (const name in defines) { const value = defines[name]; if (value !== false) chunks.push('#define ' + name + ' ' + value); }
   return chunks.join('\n');
 }
 const filterEmptyLine = s => s !== '';
 const includePattern = /^[ \t]*#include +<([\w\d./]+)>/gm;
-function resolveIncludes(T, string, toneMappingChunk) {
+const INCLUDE_CACHE_ENTRIES = 256, INCLUDE_CACHE_CHARS = 8 * 1024 * 1024;
+const includeCaches = new WeakMap();
+function ownStringChunk(table, key) {
+  const desc = Object.getOwnPropertyDescriptor(table, key);
+  return desc && Object.hasOwn(desc, 'value') && typeof desc.value === 'string' ? desc.value : undefined;
+}
+function resolveIncludesUncached(table, string, toneMappingChunk, state) {
   return string.replace(includePattern, (match, include) => {
-    const s = include === 'tonemapping_pars_fragment' && toneMappingChunk !== undefined ? toneMappingChunk : T.ShaderChunk[include];
+    const overridden = include === 'tonemapping_pars_fragment' && toneMappingChunk !== undefined;
+    let s;
+    if (overridden) {
+      s = toneMappingChunk;
+    } else if (state) {
+      const own = ownStringChunk(table, include);
+      if (own !== undefined) {
+        s = own;
+        state.deps.set(include, own);
+      } else {
+        state.cacheable = false;
+        s = table[include];
+      }
+    } else {
+      s = table[include];
+    }
     if (s === undefined) fail('SOURCE', `Can not resolve #include <${include}>`);
-    return resolveIncludes(T, s, toneMappingChunk);
+    return resolveIncludesUncached(table, s, toneMappingChunk, state);
   });
+}
+function resolveIncludesTracked(T, string, toneMappingChunk) {
+  const table = T.ShaderChunk;
+  if (!table || typeof table !== 'object') {
+    return {out: resolveIncludesUncached(table, string, toneMappingChunk, null), deps: null};
+  }
+  let bucket = includeCaches.get(table);
+  if (!bucket) includeCaches.set(table, bucket = {map: new Map(), chars: 0});
+  const cache = bucket.map;
+  const key = toneMappingChunk === undefined
+    ? '0:' + string
+    : '1:' + String(toneMappingChunk.length) + ':' + toneMappingChunk + ':' + string;
+  const hit = cache.get(key);
+  if (hit !== undefined) {
+    let valid = true;
+    const deps = hit.deps;
+    for (let i = 0; i < deps.length; i += 2) {
+      if (ownStringChunk(table, deps[i]) !== deps[i + 1]) { valid = false; break; }
+    }
+    if (valid) {
+      cache.delete(key); cache.set(key, hit);
+      return {out: hit.out, deps};
+    }
+    cache.delete(key);
+    bucket.chars -= hit.cost;
+  }
+  const state = {deps: new Map(), cacheable: true};
+  const out = resolveIncludesUncached(table, string, toneMappingChunk, state);
+  let deps = null;
+  if (state.cacheable) {
+    deps = [];
+    for (const [k, v] of state.deps) deps.push(k, v);
+    const cost = key.length + out.length;
+    if (cost <= INCLUDE_CACHE_CHARS) {
+      cache.set(key, {deps, out, cost});
+      bucket.chars += cost;
+      while (cache.size > INCLUDE_CACHE_ENTRIES || bucket.chars > INCLUDE_CACHE_CHARS) {
+        const oldestKey = cache.keys().next().value;
+        bucket.chars -= cache.get(oldestKey).cost;
+        cache.delete(oldestKey);
+      }
+    }
+  }
+  return {out, deps};
 }
 const unrollLoopPattern = /#pragma unroll_loop_start\s+for\s*\(\s*int\s+i\s*=\s*(\d+)\s*;\s*i\s*<\s*(\d+)\s*;\s*i\s*\+\+\s*\)\s*{([\s\S]+?)}\s+#pragma unroll_loop_end/g;
 const unrollLoops = s => s.replace(unrollLoopPattern, (m, start, end, snippet) => {
@@ -171,10 +240,10 @@ function replaceLightNums(s, p) {
 const replaceClippingPlaneNums = (s, p) => s.replace(/NUM_CLIPPING_PLANES/g, p.numClippingPlanes).replace(/UNION_CLIPPING_PLANES/g, p.numClippingPlanes - p.numClipIntersection);
 // Light- and clipping-count substitution and loop unrolling are pure functions
 // of the include-expanded source and the counts, and dominate program-source
-// assembly in a scene of many materials sharing a few light setups. Includes
-// are still expanded on every call, because they read the live ShaderChunk
-// table; an equal expanded source with equal counts reuses the substituted
-// text. Bounded by entries and by retained characters, least recently used out.
+// assembly in a scene of many materials sharing a few light setups. Include
+// expansion validates own string data properties on the live ShaderChunk table
+// (skipping caching for getters/inherited entries); an equal expanded source
+// with equal counts reuses the substituted text. Bounded by entries and chars.
 const SUBSTITUTED_ENTRIES = 512, SUBSTITUTED_CHARS = 16 * 1024 * 1024;
 const substituted = new Map();
 let substitutedChars = 0;
@@ -219,10 +288,95 @@ function cubeUVSize(p) {
   return {texelWidth: 1.0 / (3 * Math.max(Math.pow(2, maxMip), 7 * 16)), texelHeight: 1.0 / imageHeight, maxMip};
 }
 
+const PROGRAM_SOURCE_ENTRIES = 256, PROGRAM_SOURCE_CHARS = 16 * 1024 * 1024;
+const programSourceCaches = new WeakMap();
+
+function programSourceMetaKey(T, p, customDefines, toneMappingChunk) {
+  const b0 = (p.isRawShaderMaterial ? 1 : 0) | (p.extensionClipCullDistance ? 2 : 0) | (p.batching ? 4 : 0) |
+    (p.batchingColor ? 8 : 0) | (p.instancing ? 16 : 0) | (p.instancingColor ? 32 : 0) | (p.instancingMorph ? 64 : 0) |
+    (p.useFog ? 128 : 0) | (p.fog ? 256 : 0) | (p.fogExp2 ? 512 : 0) | (p.alphaToCoverage ? 1024 : 0) |
+    (p.map ? 2048 : 0) | (p.matcap ? 4096 : 0) | (p.envMap ? 8192 : 0) | (p.lightMap ? 16384 : 0) |
+    (p.aoMap ? 32768 : 0) | (p.bumpMap ? 65536 : 0) | (p.normalMap ? 131072 : 0) | (p.normalMapObjectSpace ? 262144 : 0) |
+    (p.normalMapTangentSpace ? 524288 : 0) | (p.packedNormalMap ? 1048576 : 0) | (p.displacementMap ? 2097152 : 0) |
+    (p.emissiveMap ? 4194304 : 0) | (p.anisotropy ? 8388608 : 0) | (p.anisotropyMap ? 16777216 : 0) |
+    (p.clearcoat ? 33554432 : 0) | (p.clearcoatMap ? 67108864 : 0) | (p.clearcoatRoughnessMap ? 134217728 : 0) |
+    (p.clearcoatNormalMap ? 268435456 : 0) | (p.dispersion ? 536870912 : 0);
+  const b1 = (p.retroreflection ? 1 : 0) | (p.iridescence ? 2 : 0) | (p.iridescenceMap ? 4 : 0) |
+    (p.iridescenceThicknessMap ? 8 : 0) | (p.specularMap ? 16 : 0) | (p.specularColorMap ? 32 : 0) |
+    (p.specularIntensityMap ? 64 : 0) | (p.roughnessMap ? 128 : 0) | (p.metalnessMap ? 256 : 0) |
+    (p.alphaMap ? 512 : 0) | (p.alphaTest ? 1024 : 0) | (p.alphaHash ? 2048 : 0) | (p.sheen ? 4096 : 0) |
+    (p.sheenColorMap ? 8192 : 0) | (p.sheenRoughnessMap ? 16384 : 0) | (p.transmission ? 32768 : 0) |
+    (p.transmissionMap ? 65536 : 0) | (p.thicknessMap ? 131072 : 0) | (p.gradientMap ? 262144 : 0) |
+    (p.vertexTangents ? 524288 : 0) | (p.flatShading ? 1048576 : 0) | (p.vertexNormals ? 2097152 : 0) |
+    (p.vertexColors ? 4194304 : 0) | (p.vertexAlphas ? 8388608 : 0) | (p.vertexUv1s ? 16777216 : 0) |
+    (p.vertexUv2s ? 33554432 : 0) | (p.vertexUv3s ? 67108864 : 0) | (p.pointsUvs ? 134217728 : 0) |
+    (p.skinning ? 268435456 : 0) | (p.morphTargets ? 536870912 : 0);
+  const b2 = (p.morphNormals ? 1 : 0) | (p.morphColors ? 2 : 0) | (p.doubleSided ? 4 : 0) |
+    (p.flipSided ? 8 : 0) | (p.shadowMapEnabled ? 16 : 0) | (p.sizeAttenuation ? 32 : 0) |
+    (p.logarithmicDepthBuffer ? 64 : 0) | (p.reversedDepthBuffer ? 128 : 0) | (p.premultipliedAlpha ? 256 : 0) |
+    (p.decodeVideoTexture ? 512 : 0) | (p.decodeVideoTextureEmissive ? 1024 : 0) | (p.dithering ? 2048 : 0) |
+    (p.opaque ? 4096 : 0) | (p.useDepthPacking ? 8192 : 0) | (toneMappingChunk !== undefined ? 16384 : 0);
+  const cm = T.ColorManagement;
+  return `${b0}|${b1}|${b2}|${p.precision ?? ''}|${p.shaderType ?? ''}|${p.shaderName ?? ''}|${p.glslVersion ?? ''}|` +
+    `${p.shadowMapType ?? ''}|${p.envMapMode ?? ''}|${p.combine ?? ''}|${p.envMapCubeUVHeight ?? ''}|` +
+    `${p.toneMapping ?? ''}|${p.outputColorSpace ?? ''}|${cm?.workingColorSpace ?? ''}|${cm?.enabled ? 1 : 0}|` +
+    `${p.depthPacking ?? ''}|${p.morphTargetsCount ?? 0}|${p.morphTextureStride ?? 0}|` +
+    `${p.numSunLights ?? 0},${p.numDirLights ?? 0},${p.numSpotLights ?? 0},${p.numSpotLightMaps ?? 0},` +
+    `${p.numSpotLightShadows ?? 0},${p.numSpotLightShadowsWithMaps ?? 0},${p.numRectAreaLights ?? 0},` +
+    `${p.numPointLights ?? 0},${p.numHemiLights ?? 0},${p.numSunLightShadows ?? 0},${p.numDirLightShadows ?? 0},` +
+    `${p.numPointLightShadows ?? 0},${p.numLightProbes ?? 0},${p.numLightProbeGrids ?? 0},` +
+    `${p.numClippingPlanes ?? 0},${p.numClipIntersection ?? 0}|` +
+    `${p.mapUv || ''},${p.alphaMapUv || ''},${p.lightMapUv || ''},${p.aoMapUv || ''},${p.emissiveMapUv || ''},` +
+    `${p.bumpMapUv || ''},${p.normalMapUv || ''},${p.displacementMapUv || ''},${p.metalnessMapUv || ''},` +
+    `${p.roughnessMapUv || ''},${p.anisotropyMapUv || ''},${p.clearcoatMapUv || ''},${p.clearcoatNormalMapUv || ''},` +
+    `${p.clearcoatRoughnessMapUv || ''},${p.iridescenceMapUv || ''},${p.iridescenceThicknessMapUv || ''},` +
+    `${p.sheenColorMapUv || ''},${p.sheenRoughnessMapUv || ''},${p.specularMapUv || ''},${p.specularColorMapUv || ''},` +
+    `${p.specularIntensityMapUv || ''},${p.transmissionMapUv || ''},${p.thicknessMapUv || ''}\u0000` +
+    `${customDefines}\u0000${toneMappingChunk ?? ''}`;
+}
+
 /** The exact (vertex, fragment) GLSL WebGLProgram builds for these parameters.
  * A queued callback-free custom tone draw may retain that one chunk locally;
  * every other source remains live, without replacing application globals. */
 export function webglProgramSources(T, p, {toneMappingChunk} = {}) {
+  const customDefines = generateDefines(p.defines);
+  const table = T.ShaderChunk;
+  const cm = T.ColorManagement;
+  const rawVertex = p.vertexShader, rawFragment = p.fragmentShader;
+  const cacheableTable = !!table && typeof table === 'object' && !!cm && typeof rawVertex === 'string' && typeof rawFragment === 'string';
+  let bucket = null, byFrag = null, byMeta = null, metaKey = '';
+  if (cacheableTable) {
+    bucket = programSourceCaches.get(table);
+    if (!bucket) programSourceCaches.set(table, bucket = {byVertex: new Map(), lru: new Map(), chars: 0});
+    metaKey = programSourceMetaKey(T, p, customDefines, toneMappingChunk);
+    byFrag = bucket.byVertex.get(rawVertex);
+    byMeta = byFrag?.get(rawFragment);
+    const hit = byMeta?.get(metaKey);
+    if (hit !== undefined) {
+      let valid = cm._getMatrix === hit.getMatrix && cm.getTransfer === hit.getTransfer &&
+        cm.getLuminanceCoefficients === hit.getLum &&
+        cm.spaces?.[cm.workingColorSpace] === hit.workSpace &&
+        cm.spaces?.[p.outputColorSpace] === hit.outSpace &&
+        cm.spaces?.[cm.workingColorSpace]?.primaries === hit.workPrimaries &&
+        cm.spaces?.[p.outputColorSpace]?.transfer === hit.outTransfer &&
+        cm.spaces?.[p.outputColorSpace]?.primaries === hit.outPrimaries;
+      if (valid) {
+        const deps = hit.deps;
+        for (let i = 0; i < deps.length; i += 2) {
+          if (ownStringChunk(table, deps[i]) !== deps[i + 1]) { valid = false; break; }
+        }
+      }
+      if (valid) {
+        bucket.lru.delete(hit);
+        bucket.lru.set(hit, true);
+        return hit.result;
+      }
+      byMeta.delete(metaKey);
+      if (byMeta.size === 0) { byFrag.delete(rawFragment); if (byFrag.size === 0) bucket.byVertex.delete(rawVertex); }
+      bucket.lru.delete(hit);
+      bucket.chars -= hit.cost;
+    }
+  }
   const shadowMapTypeDefine = {[T.PCFShadowMap]: 'SHADOWMAP_TYPE_PCF', [T.VSMShadowMap]: 'SHADOWMAP_TYPE_VSM'}[p.shadowMapType] || 'SHADOWMAP_TYPE_BASIC';
   const envMapTypeDefine = p.envMap === false ? 'ENVMAP_TYPE_CUBE' : ({[T.CubeReflectionMapping]: 'ENVMAP_TYPE_CUBE', [T.CubeRefractionMapping]: 'ENVMAP_TYPE_CUBE',
     [T.CubeUVReflectionMapping]: 'ENVMAP_TYPE_CUBE_UV'}[p.envMapMode] || 'ENVMAP_TYPE_CUBE');
@@ -230,10 +384,11 @@ export function webglProgramSources(T, p, {toneMappingChunk} = {}) {
   const envMapBlendingDefine = p.envMap === false ? 'ENVMAP_BLENDING_NONE' : ({[T.MultiplyOperation]: 'ENVMAP_BLENDING_MULTIPLY',
     [T.MixOperation]: 'ENVMAP_BLENDING_MIX', [T.AddOperation]: 'ENVMAP_BLENDING_ADD'}[p.combine] || 'ENVMAP_BLENDING_NONE');
   const envMapCubeUVSize = cubeUVSize(p);
-  const customDefines = generateDefines(p.defines);
-  let vertexShader = p.vertexShader, fragmentShader = p.fragmentShader;
+  let vertexShader = rawVertex, fragmentShader = rawFragment;
   let prefixVertex, prefixFragment;
   let versionString = p.glslVersion ? '#version ' + p.glslVersion + '\n' : '';
+  const extraDeps = [];
+  let extraDepsCacheable = cacheableTable;
   if (p.isRawShaderMaterial) {
     prefixVertex = ['#define SHADER_TYPE ' + p.shaderType, '#define SHADER_NAME ' + p.shaderName, customDefines].filter(filterEmptyLine).join('\n');
     if (prefixVertex.length > 0) prefixVertex += '\n';
@@ -242,6 +397,20 @@ export function webglProgramSources(T, p, {toneMappingChunk} = {}) {
   } else {
     const d = (flag, name) => flag ? '#define ' + name : '';
     const uv = (value, name) => value ? `#define ${name} ${value}` : '';
+    let toneChunkStr = '';
+    if (p.toneMapping !== T.NoToneMapping) {
+      if (toneMappingChunk !== undefined) {
+        toneChunkStr = toneMappingChunk;
+      } else {
+        const own = cacheableTable ? ownStringChunk(table, 'tonemapping_pars_fragment') : undefined;
+        if (own !== undefined) { extraDeps.push('tonemapping_pars_fragment', own); toneChunkStr = own; }
+        else { extraDepsCacheable = false; toneChunkStr = table['tonemapping_pars_fragment']; }
+      }
+    }
+    let colorspaceChunkStr;
+    const ownCs = cacheableTable ? ownStringChunk(table, 'colorspace_pars_fragment') : undefined;
+    if (ownCs !== undefined) { extraDeps.push('colorspace_pars_fragment', ownCs); colorspaceChunkStr = ownCs; }
+    else { extraDepsCacheable = false; colorspaceChunkStr = table['colorspace_pars_fragment']; }
     prefixVertex = [generatePrecision(p), '#define SHADER_TYPE ' + p.shaderType, '#define SHADER_NAME ' + p.shaderName, customDefines,
       d(p.extensionClipCullDistance, 'USE_CLIP_DISTANCE'), d(p.batching, 'USE_BATCHING'), d(p.batchingColor, 'USE_BATCHING_COLOR'),
       d(p.instancing, 'USE_INSTANCING'), d(p.instancingColor, 'USE_INSTANCING_COLOR'), d(p.instancingMorph, 'USE_INSTANCING_MORPH'),
@@ -308,14 +477,16 @@ export function webglProgramSources(T, p, {toneMappingChunk} = {}) {
       d(p.logarithmicDepthBuffer, 'USE_LOGARITHMIC_DEPTH_BUFFER'), d(p.reversedDepthBuffer, 'USE_REVERSED_DEPTH_BUFFER'),
       'uniform mat4 viewMatrix;', 'uniform vec3 cameraPosition;', 'uniform bool isOrthographic;',
       p.toneMapping !== T.NoToneMapping ? '#define TONE_MAPPING' : '',
-      p.toneMapping !== T.NoToneMapping ? toneMappingChunk ?? T.ShaderChunk['tonemapping_pars_fragment'] : '',
+      toneChunkStr,
       p.toneMapping !== T.NoToneMapping ? toneMappingFunction(T, p.toneMapping) : '',
-      d(p.dithering, 'DITHERING'), d(p.opaque, 'OPAQUE'), T.ShaderChunk['colorspace_pars_fragment'],
+      d(p.dithering, 'DITHERING'), d(p.opaque, 'OPAQUE'), colorspaceChunkStr,
       encodingFunction(T, 'linearToOutputTexel', p.outputColorSpace), luminanceFunction(T),
       p.useDepthPacking ? '#define DEPTH_PACKING ' + p.depthPacking : '', '\n'].filter(filterEmptyLine).join('\n');
   }
-  vertexShader = substituteCounts(resolveIncludes(T, vertexShader, toneMappingChunk), p);
-  fragmentShader = substituteCounts(resolveIncludes(T, fragmentShader, toneMappingChunk), p);
+  const vRes = resolveIncludesTracked(T, vertexShader, toneMappingChunk);
+  const fRes = resolveIncludesTracked(T, fragmentShader, toneMappingChunk);
+  vertexShader = substituteCounts(vRes.out, p);
+  fragmentShader = substituteCounts(fRes.out, p);
   if (p.isRawShaderMaterial !== true) {
     versionString = '#version 300 es\n';
     prefixVertex = ['', '#define attribute in', '#define varying out', '#define texture2D texture'].join('\n') + '\n' + prefixVertex;
@@ -326,7 +497,44 @@ export function webglProgramSources(T, p, {toneMappingChunk} = {}) {
       '#define textureCubeGradEXT textureGrad'].join('\n') + '\n' + prefixFragment;
   }
   const vertex = versionString + prefixVertex + vertexShader, fragment = versionString + prefixFragment + fragmentShader;
-  return {vertex, fragment, key: vertex + '\u0000' + fragment};
+  const result = {vertex, fragment, key: vertex + '\u0000' + fragment};
+  if (extraDepsCacheable && vRes.deps !== null && fRes.deps !== null) {
+    const depMap = new Map();
+    for (let i = 0; i < extraDeps.length; i += 2) depMap.set(extraDeps[i], extraDeps[i + 1]);
+    for (let i = 0; i < vRes.deps.length; i += 2) depMap.set(vRes.deps[i], vRes.deps[i + 1]);
+    for (let i = 0; i < fRes.deps.length; i += 2) depMap.set(fRes.deps[i], fRes.deps[i + 1]);
+    const deps = [];
+    for (const [k, v] of depMap) deps.push(k, v);
+    const cost = result.key.length * 2 + metaKey.length;
+    if (cost <= PROGRAM_SOURCE_CHARS) {
+      if (!byFrag) bucket.byVertex.set(rawVertex, byFrag = new Map());
+      if (!byMeta) byFrag.set(rawFragment, byMeta = new Map());
+      const entry = {
+        rawVertex, rawFragment, metaKey, deps, result, cost,
+        getMatrix: cm._getMatrix, getTransfer: cm.getTransfer, getLum: cm.getLuminanceCoefficients,
+        workSpace: cm.spaces?.[cm.workingColorSpace], outSpace: cm.spaces?.[p.outputColorSpace],
+        workPrimaries: cm.spaces?.[cm.workingColorSpace]?.primaries,
+        outTransfer: cm.spaces?.[p.outputColorSpace]?.transfer,
+        outPrimaries: cm.spaces?.[p.outputColorSpace]?.primaries,
+      };
+      byMeta.set(metaKey, entry);
+      bucket.lru.set(entry, true);
+      bucket.chars += cost;
+      while (bucket.lru.size > PROGRAM_SOURCE_ENTRIES || bucket.chars > PROGRAM_SOURCE_CHARS) {
+        const oldest = bucket.lru.keys().next().value;
+        bucket.lru.delete(oldest);
+        const fMap = bucket.byVertex.get(oldest.rawVertex);
+        const mMap = fMap?.get(oldest.rawFragment);
+        mMap?.delete(oldest.metaKey);
+        if (mMap && mMap.size === 0) {
+          fMap.delete(oldest.rawFragment);
+          if (fMap.size === 0) bucket.byVertex.delete(oldest.rawVertex);
+        }
+        bucket.chars -= oldest.cost;
+      }
+    }
+  }
+  return result;
 }
 
 // ---- WebGLLights -----------------------------------------------------------

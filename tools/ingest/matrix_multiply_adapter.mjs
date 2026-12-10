@@ -13,18 +13,21 @@ const owners=new WeakSet(),arrays=new WeakSet(),dispatches=new WeakMap(),statist
 // destination proofs or observe work absent from the original matrix method.
 const wasm=data(host,'WebAssembly'),platform=[],surfaces=[];
 const remember=(object,key)=>platform.push([object,key,descriptor(object,key)]);
-const surface=object=>{const keys=ownKeys(object);surfaces.push([object,prototype(object),keys]);
-  for(let i=0;i<keys.length;i++)remember(object,keys[i]);};
+const surface=(object,checkedKeys)=>{const keys=ownKeys(object);surfaces.push([object,prototype(object),keys]);
+  const list=checkedKeys??keys;
+  for(let i=0;i<list.length;i++)remember(object,list[i]);};
 for(const name of ['globalThis','WebAssembly','Array','Object','Number','JSON','Map','Set','TextDecoder','ArrayBuffer','Error'])remember(host,name);
 for(const [object,keys]of [
   [Array,['isArray',Symbol.species]],[Object,['freeze']],[Number,['isInteger','isSafeInteger']],
   [JSON,['parse']],[Map.prototype,['get','set','has',Symbol.iterator]],
   [Set.prototype,['has','add',Symbol.iterator]],
 ])for(const key of keys)remember(object,key);
-surface(Object.prototype);surface(Array.prototype);surface(U8.prototype);surface(F64.prototype);
+surface(Object.prototype,['constructor','hasOwnProperty','toString','valueOf']);
+surface(Array.prototype,['constructor','length','map','every','some','forEach','push','pop','sort','slice','reduce','includes','at','flatMap',Symbol.iterator]);
+surface(U8.prototype);surface(F64.prototype);
 // Budget failures construct NumericKernelGuardError and use instanceof. Keep
 // their inherited name/code setters and Symbol.hasInstance route callback-free.
-surface(Error);surface(Error.prototype);surface(Function.prototype);
+surface(Error);surface(Error.prototype);surface(Function.prototype,['constructor','apply','call','bind',Symbol.hasInstance]);
 for(const iterator of [[][Symbol.iterator](),new Map()[Symbol.iterator](),new Set()[Symbol.iterator]()])
   remember(prototype(iterator),'next');
 remember(ArrayBuffer.prototype,'byteLength');
@@ -68,23 +71,22 @@ export function createMatrixMultiplyDispatch(base64) {
   apply(mapSet,dispatches,[token,{base64,attempted:false,kernel:null}]);
   return token;
 }
-function snapshot(matrix,writable) {
+function snapshot(matrix,writable,staged) {
   if(!apply(setHas,owners,[matrix]))return null;
   const array=data(matrix,'elements');
   if(!apply(setHas,arrays,[array]))return null;
-  const staged=new F64(16);
   for(let i=0;i<16;i++) {
     const d=own(array,i);
     if(!d || typeof d.value!=='number' || (writable && !d.writable))return null;
-    staged[i]=d.value;
+    if(staged)staged[i]=d.value;
   }
-  return {array,staged};
+  return array;
 }
-function inputs(owner,left,right) {
+function inputs(owner,left,right,viewA,viewB) {
   // Descriptor-only checks on witnessed ordinary allocations invoke no user
   // getters or proxy traps. Unknown objects resume the complete source method.
-  const a=snapshot(left,false),b=snapshot(right,false),target=snapshot(owner,true);
-  return a && b && target?{a,b,target}:null;
+  const a=snapshot(left,false,viewA),b=snapshot(right,false,viewB),target=snapshot(owner,true,null);
+  return a && b && target?target:null;
 }
 function kernel(record) {
   if(!record.attempted) {
@@ -92,11 +94,12 @@ function kernel(record) {
     try {
       const binary=apply(decode,host,[record.base64]),bytes=new U8(binary.length);
       for(let i=0;i<binary.length;i++)bytes[i]=apply(charCode,binary,[i]);
-      record.kernel=instantiateNumericKernel(bytes);
-    }catch{record.failure='MATRIX_MULTIPLY_INITIALIZATION';}
+      record.kernel=instantiateNumericKernel(bytes,{residentF64:true});
+      record.workspace=record.kernel.reserveF64(16,16,16);
+    }catch{record.failure='MATRIX_MULTIPLY_INITIALIZATION';record.kernel=null;record.workspace=null;}
     record.base64=null;
   }
-  return record.kernel;
+  return record.workspace;
 }
 export function tryMatrixMultiply(owner,token,left,right) {
   if(!apply(setHas,owners,[owner]))return false;
@@ -105,21 +108,28 @@ export function tryMatrixMultiply(owner,token,left,right) {
   const fallback=reason=>{stats.fallbackCalls++;stats.lastFailure=reason;return false;};
   const record=apply(mapGet,dispatches,[token]);
   if(!record || !platformIntact())return fallback('MATRIX_MULTIPLY_PLATFORM');
-  let input=inputs(owner,left,right);
-  if(!input)return fallback('MATRIX_MULTIPLY_GUARD');
-  const runtime=kernel(record);
-  if(!runtime)return fallback(record.failure);
-  // Initialization can encounter host policy hooks. Discard every prior
-  // snapshot before executing; no callbacks occur while numeric data is borrowed.
-  if(!platformIntact() || !(input=inputs(owner,left,right)))return fallback('MATRIX_MULTIPLY_GUARD');
-  try {runtime.run(input.a.staged,input.b.staged,input.target.staged);}
-  catch{return fallback(runtime.diagnostics.lastGuardFailure??'MATRIX_MULTIPLY_EXECUTION');}
+  const initialized=record.attempted;
+  let workspace=initialized?record.workspace:null;
+  let targetArray=inputs(owner,left,right,workspace?.views[0],workspace?.views[1]);
+  if(!targetArray)return fallback('MATRIX_MULTIPLY_GUARD');
+  if(!initialized) {
+    workspace=kernel(record);
+    if(!workspace)return fallback(record.failure);
+    // Initialization can encounter host policy hooks. Discard every prior
+    // snapshot before executing; no callbacks occur while numeric data is borrowed.
+    if(!platformIntact() || !(targetArray=inputs(owner,left,right,workspace.views[0],workspace.views[1])))return fallback('MATRIX_MULTIPLY_GUARD');
+  } else if(!workspace) {
+    return fallback(record.failure);
+  }
+  try {workspace.run();}
+  catch{return fallback(record.kernel?.diagnostics.lastGuardFailure??'MATRIX_MULTIPLY_EXECUTION');}
   // The source reads all operands before writing, so identical matrices and
   // shared witnessed element arrays preserve multiply/premultiply aliasing.
   // Every destination is already a writable own data property: publication
   // cannot call user code or fall back after any visible write.
+  const out=workspace.views[2];
   for(let row=0;row<4;row++)for(let column=0;column<4;column++) {
-    const index=row+column*4;input.target.array[index]=input.target.staged[index];
+    const index=row+column*4;targetArray[index]=out[index];
   }
   stats.wasmCalls++;stats.lastFailure=null;return true;
 }

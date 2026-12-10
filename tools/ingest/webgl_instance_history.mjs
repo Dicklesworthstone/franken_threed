@@ -1,3 +1,65 @@
+// Tiny 4x-unrolled Wasm simd128 zero-byte verifier over a reusable 256 KiB
+// L2-resident scratch window. Lazily compiled with safe fallback to JS int32
+// when WebAssembly SIMD is unavailable or disallowed.
+let simdZeroVerifier;
+function getSimdZeroVerifier() {
+  if (simdZeroVerifier !== undefined) return simdZeroVerifier;
+  simdZeroVerifier = null;
+  try {
+    const body = [
+      0x01, 0x01, 0x7b,
+      0x03, 0x40,
+      0x20, 0x00, 0x20, 0x01, 0x49,
+      0x04, 0x40,
+      0x20, 0x02,
+      0x20, 0x00, 0xfd, 0x00, 0x02, 0x00,
+      0x20, 0x00, 0xfd, 0x00, 0x02, 0x10,
+      0xfd, 0x50,
+      0x20, 0x00, 0xfd, 0x00, 0x02, 0x20,
+      0x20, 0x00, 0xfd, 0x00, 0x02, 0x30,
+      0xfd, 0x50, 0xfd, 0x50, 0xfd, 0x50,
+      0x21, 0x02,
+      0x20, 0x00, 0x41, 0xc0, 0x00, 0x6a, 0x21, 0x00,
+      0x0c, 0x01,
+      0x0b, 0x0b,
+      0x20, 0x02, 0xfd, 0x53,
+      0x0b,
+    ];
+    const codeSec = [0x01, body.length, ...body];
+    const bytes = new Uint8Array([
+      0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+      0x01, 0x07, 0x01, 0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f,
+      0x02, 0x08, 0x01, 0x01, 0x65, 0x01, 0x6d, 0x02, 0x00, 0x04,
+      0x03, 0x02, 0x01, 0x00,
+      0x07, 0x05, 0x01, 0x01, 0x66, 0x00, 0x00,
+      0x0a, codeSec.length, ...codeSec,
+    ]);
+    const memory = new WebAssembly.Memory({initial: 4});
+    const anyNonZero = new WebAssembly.Instance(new WebAssembly.Module(bytes), {e: {m: memory}}).exports.f;
+    const scratch = new Uint8Array(memory.buffer);
+    const CHUNK = scratch.byteLength;
+    simdZeroVerifier = (buffer, byteOffset, byteLength) => {
+      let off = byteOffset;
+      const limit = byteOffset + byteLength;
+      while (off < limit) {
+        const n = Math.min(CHUNK, limit - off);
+        const n64 = n & ~63;
+        if (n64 > 0) {
+          scratch.set(new Uint8Array(buffer, off, n64), 0);
+          if (anyNonZero(0, n64) !== 0) return false;
+          off += n64;
+        } else {
+          const tail = new Uint8Array(buffer, off, n);
+          for (let i = 0; i < n; i++) if (tail[i] !== 0) return false;
+          break;
+        }
+      }
+      return true;
+    };
+  } catch { simdZeroVerifier = null; }
+  return simdZeroVerifier;
+}
+
 /** One WebGL upload history per public renderer, shared by its scene
  * bridges and queued pass captures. A new destination must not turn an
  * unversioned CPU edit into an upload. Private pass streams never rejoin this
@@ -17,6 +79,30 @@ export function createWebGLInstanceHistory({maxBytes = 128 * 1024 * 1024, maxAtt
     new Uint8Array(array.buffer).set(new Uint8Array(source.buffer, source.byteOffset, source.byteLength));
     return array;
   };
+  function validateOne(attribute) {
+    if (untrackedAttributes.has(attribute)) fail('This instance stream retains an independent live upload history');
+    const array = attribute.array, previous = histories.get(attribute);
+    if (array == null && previous && Number.isSafeInteger(attribute.version) && attribute.version >= 0 && previous.version >= attribute.version) return;
+    if (!(geometry ? types.has(array?.constructor) : array instanceof Float32Array) || !(array.buffer instanceof ArrayBuffer) || array.buffer.resizable ||
+        !Number.isSafeInteger(attribute.version) || attribute.version < 0) fail('Expected fixed attribute storage and an upload version');
+    if (array.buffer.detached === true) fail('Detached instance storage');
+    else if (array.buffer.detached === undefined) {
+      try { new Uint8Array(array.buffer, 0, 0); } catch { fail('Detached instance storage'); }
+    }
+    if (previous && (previous.array.constructor !== array.constructor || previous.array.length !== array.length))
+      fail('Replace an attribute when resizing or changing its storage type');
+    if (!previous) {
+      if (bytes + array.byteLength > maxBytes || histories.size + 1 > maxAttributes) fail('Shared instance upload history capacity exceeded');
+    } else if (attribute.version > previous.version) {
+      if (!Array.isArray(attribute.updateRanges) || typeof attribute.clearUpdateRanges !== 'function') fail('Expected ordinary instance update ranges');
+      const ranges = attribute.updateRanges;
+      for (let i = 0; i < ranges.length; i++) {
+        const range = ranges[i];
+        if (!Number.isSafeInteger(range.start) || !Number.isSafeInteger(range.count) ||
+            range.start < 0 || range.count < 0 || range.start + range.count > array.length) fail('Invalid instance update range');
+      }
+    }
+  }
   function validate(attributes) {
     let additions = 0, count = 0;
     for (const attribute of new Set(attributes)) {
@@ -25,7 +111,10 @@ export function createWebGLInstanceHistory({maxBytes = 128 * 1024 * 1024, maxAtt
       if (array == null && previous && Number.isSafeInteger(attribute.version) && attribute.version >= 0 && previous.version >= attribute.version) continue;
       if (!(geometry ? types.has(array?.constructor) : array instanceof Float32Array) || !(array.buffer instanceof ArrayBuffer) || array.buffer.resizable ||
           !Number.isSafeInteger(attribute.version) || attribute.version < 0) fail('Expected fixed attribute storage and an upload version');
-      try { new Uint8Array(array.buffer, 0, 0); } catch { fail('Detached instance storage'); }
+      if (array.buffer.detached === true) fail('Detached instance storage');
+      else if (array.buffer.detached === undefined) {
+        try { new Uint8Array(array.buffer, 0, 0); } catch { fail('Detached instance storage'); }
+      }
       if (previous && (previous.array.constructor !== array.constructor || previous.array.length !== array.length))
         fail('Replace an attribute when resizing or changing its storage type');
       if (!previous) { additions += array.byteLength; count++; }
@@ -40,17 +129,55 @@ export function createWebGLInstanceHistory({maxBytes = 128 * 1024 * 1024, maxAtt
   // Only a scene-owned, raw Float32 destination supplies writeSpan. Its sinks
   // consume synchronously and its caller receives revision metadata. Once a
   // public upload or queued capture sees an image, keep that image immutable.
-  const retained = new WeakSet(), writing = new WeakSet();
+  const retained = new WeakSet(), writing = new WeakSet(), zeroTailFrom = new WeakMap();
+  const MAX_SCRATCH_WORDS = 4 * 1024 * 1024;
+  let scratchWords = null, scratchBusy = false;
+  function acquireScratchWords(len) {
+    if (scratchBusy || len > MAX_SCRATCH_WORDS) return null;
+    if (!scratchWords || scratchWords.length < len) {
+      let cap = scratchWords ? scratchWords.length : 16384;
+      while (cap < len) cap *= 2;
+      if (cap > MAX_SCRATCH_WORDS) cap = len;
+      scratchWords = new Uint32Array(cap);
+    }
+    return scratchWords;
+  }
+  function computeZeroTailFrom(words, limit = words.length) {
+    let e = limit;
+    while (e >= 8 && (words[e - 1] | words[e - 2] | words[e - 3] | words[e - 4] |
+      words[e - 5] | words[e - 6] | words[e - 7] | words[e - 8]) === 0) e -= 8;
+    while (e > 0 && words[e - 1] === 0) e--;
+    return e;
+  }
   function result(state, writeSpan) {
     if (writeSpan) return {version: state.version, revision: state.revision};
     retained.add(state.array);
     return state;
   }
   function updateFloat32(source, image, writeSpan) {
-    const next = new Uint32Array(source.buffer, source.byteOffset, source.length);
-    const prior = new Uint32Array(image.buffer, image.byteOffset, image.length);
+    const next = new Int32Array(source.buffer, source.byteOffset, source.length);
+    const prior = new Int32Array(image.buffer, image.byteOffset, image.length);
+    let priorZero = zeroTailFrom.get(image);
+    if (priorZero === undefined) {
+      priorZero = computeZeroTailFrom(prior);
+      zeroTailFrom.set(image, priorZero);
+    }
     let start = 0, end = next.length;
+    if (priorZero + 1024 <= end) {
+      const verifyZero = getSimdZeroVerifier();
+      if (verifyZero && verifyZero(source.buffer, source.byteOffset + priorZero * 4, (end - priorZero) * 4)) {
+        end = priorZero;
+      }
+    }
+    while (end >= start + 8 && ((next[end - 1] ^ prior[end - 1]) | (next[end - 2] ^ prior[end - 2]) |
+      (next[end - 3] ^ prior[end - 3]) | (next[end - 4] ^ prior[end - 4]) |
+      (next[end - 5] ^ prior[end - 5]) | (next[end - 6] ^ prior[end - 6]) |
+      (next[end - 7] ^ prior[end - 7]) | (next[end - 8] ^ prior[end - 8])) === 0) end -= 8;
     while (end > start && next[end - 1] === prior[end - 1]) end--;
+    while (start + 8 <= end && ((next[start] ^ prior[start]) | (next[start + 1] ^ prior[start + 1]) |
+      (next[start + 2] ^ prior[start + 2]) | (next[start + 3] ^ prior[start + 3]) |
+      (next[start + 4] ^ prior[start + 4]) | (next[start + 5] ^ prior[start + 5]) |
+      (next[start + 6] ^ prior[start + 6]) | (next[start + 7] ^ prior[start + 7])) === 0) start += 8;
     while (start < end && next[start] === prior[start]) start++;
     if (start === end) return image;
     if (end - start > next.length / 2) {
@@ -60,16 +187,35 @@ export function createWebGLInstanceHistory({maxBytes = 128 * 1024 * 1024, maxAtt
     }
     // Snapshot before a device call can reenter or edit the source. Keep the
     // preceding accepted image intact until the destination accepts the write.
-    const changed = next.slice(start, end);
+    // Reuse a bounded private scratch buffer when not reentering so hot dynamic
+    // geometries (e.g. MarchingCubes) avoid allocating ~230 KiB/frame of garbage.
+    const spanLen = end - start;
+    const srcSpan = new Uint32Array(source.buffer, source.byteOffset + start * 4, spanLen);
+    const scratch = acquireScratchWords(spanLen);
+    let changed;
+    if (scratch) {
+      scratch.set(srcSpan, 0);
+      changed = scratch.subarray(0, spanLen);
+      scratchBusy = true;
+    } else {
+      changed = srcSpan.slice();
+    }
     writing.add(image);
-    try { writeSpan(start, changed); }
-    finally { writing.delete(image); }
-    const accepted = retained.has(image) ? copy(image) : image;
-    new Uint32Array(accepted.buffer, accepted.byteOffset, accepted.length).set(changed, start);
+    let accepted;
+    try {
+      writeSpan(start, changed);
+      accepted = retained.has(image) ? copy(image) : image;
+      new Uint32Array(accepted.buffer, accepted.byteOffset, accepted.length).set(changed, start);
+    } finally {
+      writing.delete(image);
+      if (scratch) scratchBusy = false;
+    }
+    const acceptedWords = new Int32Array(accepted.buffer, accepted.byteOffset, accepted.length);
+    zeroTailFrom.set(accepted, computeZeroTailFrom(acceptedWords, end > priorZero ? end : priorZero));
     return accepted;
   }
   function upload(attribute, sink, callback, residentRevision = -1, writeSpan) {
-    validate([attribute]);
+    validateOne(attribute);
     let previous = histories.get(attribute);
     if (previous && previous.version >= attribute.version) {
       const accepted = result(previous, writeSpan);
@@ -164,7 +310,7 @@ export function createWebGLInstanceHistory({maxBytes = 128 * 1024 * 1024, maxAtt
       };
     },
     forget(attribute) { untrackedAttributes.delete(attribute); const old = histories.get(attribute); if (old) { bytes -= old.array.byteLength; histories.delete(attribute); } },
-    dispose() { histories.clear(); bytes = 0; },
+    dispose() { histories.clear(); bytes = 0; scratchWords = null; },
     get bytes() { return bytes; },
   };
 }

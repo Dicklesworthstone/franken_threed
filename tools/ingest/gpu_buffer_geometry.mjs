@@ -414,13 +414,22 @@ function createResidency(device, geometry, {
     // Only the scene bridge owns these buffers exclusively. Public residency
     // handles can lend their buffer to another GPU writer. A full upload there
     // must overwrite it even when the CPU bytes match our previous shadow.
-    if (sceneOwnedBuffers && fullUpload && record.version >= 0 &&
+    if (sceneOwnedBuffers && fullUpload && !record.shadowStale && record.version >= 0 &&
         array instanceof Float32Array && array.byteLength >= 64 * 1024) {
-      const next = new Uint32Array(array.buffer, array.byteOffset, array.length);
-      const previous = new Uint32Array(record.shadow.buffer, 0, array.length);
-      // Compare representations to preserve signed zeros and NaN payloads.
+      const next = new Int32Array(array.buffer, array.byteOffset, array.length);
+      const previous = new Int32Array(record.shadow.buffer, 0, array.length);
+      // Compare exact 32-bit representations (preserving signed zeros and NaN
+      // payloads) in unrolled int32 chunks to avoid scalar Uint32 boxing.
       // Only trim the edges, leaving at most one write per full upload.
+      while (end >= start + 8 && ((next[end - 1] ^ previous[end - 1]) | (next[end - 2] ^ previous[end - 2]) |
+        (next[end - 3] ^ previous[end - 3]) | (next[end - 4] ^ previous[end - 4]) |
+        (next[end - 5] ^ previous[end - 5]) | (next[end - 6] ^ previous[end - 6]) |
+        (next[end - 7] ^ previous[end - 7]) | (next[end - 8] ^ previous[end - 8])) === 0) end -= 8;
       while (start < end && next[end - 1] === previous[end - 1]) end--;
+      while (start + 8 <= end && ((next[start] ^ previous[start]) | (next[start + 1] ^ previous[start + 1]) |
+        (next[start + 2] ^ previous[start + 2]) | (next[start + 3] ^ previous[start + 3]) |
+        (next[start + 4] ^ previous[start + 4]) | (next[start + 5] ^ previous[start + 5]) |
+        (next[start + 6] ^ previous[start + 6]) | (next[start + 7] ^ previous[start + 7])) === 0) start += 8;
       while (start < end && next[start] === previous[start]) start++;
     }
     const from = start * array.BYTES_PER_ELEMENT, to = end * array.BYTES_PER_ELEMENT;
@@ -428,9 +437,16 @@ function createResidency(device, geometry, {
   }
   function writeBytes(record, from, bytes) {
     record.shadow.set(bytes, from);
+    if (from === 0 && bytes.byteLength >= record.logicalBytes) record.shadowStale = false;
     const offset = Math.floor(from / 4) * 4, limit = align4(from + bytes.byteLength);
     native(() => device.queue.writeBuffer(record.buffer, offset, record.shadow, offset, limit - offset));
     record.revision++; stats.uploads++; stats.uploadedBytes += limit-offset;
+  }
+  function writeAlignedWords(record, start, words) {
+    record.shadowStale = true;
+    const bytes = new Uint8Array(words.buffer, words.byteOffset, words.byteLength);
+    native(() => device.queue.writeBuffer(record.buffer, start * 4, bytes, 0, bytes.byteLength));
+    record.revision++; stats.uploads++; stats.uploadedBytes += bytes.byteLength;
   }
   function update({maxAdditionalBytes = maxBytes} = {}) {
     live(); if (busy) fail('REENTRANT', 'Cannot update geometry from an upload callback');
@@ -522,7 +538,7 @@ function createResidency(device, geometry, {
         if (sourceAttributeCallbacks && instanceHistory?.eligible(entry)) {
           const writeSpan = sceneOwnedBuffers && !record.conversion && record.divisor === 1 &&
             array instanceof Float32Array && array.byteLength >= 64 * 1024
-            ? (start, words) => writeBytes(record, start * 4, new Uint8Array(words.buffer, words.byteOffset, words.byteLength))
+            ? (start, words) => writeAlignedWords(record, start, words)
             : undefined;
           const state = instanceHistory.upload(owner, (accepted, ranges) => {
             if (!ranges) {

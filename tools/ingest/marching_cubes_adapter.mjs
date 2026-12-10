@@ -204,13 +204,17 @@ export function tryMarchingCubesUpdate(receiver,object,token,edgePositions,edgeN
   if (receiver!==object || !objects.has(object)) return fallback('MARCHING_CUBES_RECEIVER');
   const record=dispatches.get(token);
   if (!record) return fallback('MARCHING_CUBES_UNREGISTERED');
-  if (!snapshot(object)) return fallback('MARCHING_CUBES_OBJECT_GUARD');
+  let input=snapshot(object);
+  if (!input) return fallback('MARCHING_CUBES_OBJECT_GUARD');
   if (!platformIntact()) return fallback('MARCHING_CUBES_PLATFORM');
+  const initialized=record.attempted;
   const kernel=kernelFor(record);
   if (!kernel) return fallback(record.initializationFailure);
   // Initialization can encounter host policy hooks. Re-read admitted data.
-  const input=snapshot(object);
-  if (!input) return fallback('MARCHING_CUBES_OBJECT_GUARD');
+  if (!initialized) {
+    input=snapshot(object);
+    if (!input) return fallback('MARCHING_CUBES_OBJECT_GUARD');
+  }
   const v=input.values;
   let count,edges,compact;
   try {
@@ -396,7 +400,7 @@ export function tryMarchingCubesBallLoop(token,object,values,palette) {
     input=ballInput(owner,object,palette,planes,planeCount);if(!input)return fallback('MARCHING_CUBES_BALL_GUARD');
     const initialized=record.attempted;
     kernel=kernelFor(record);if(!kernel)return fallback(record.initializationFailure);
-    if(!ballPlatform(recipe))return fallback('MARCHING_CUBES_BALL_PLATFORM');
+    if(!initialized&&!ballPlatform(recipe))return fallback('MARCHING_CUBES_BALL_PLATFORM');
     if(!initialized&&!(input=ballInput(owner,object,palette,planes,planeCount)))return fallback('MARCHING_CUBES_BALL_GUARD');
     const balls=new F64(count*8);
     if(!recipe.prepare(balls,values,input.colors,input.colorCount))return fallback('MARCHING_CUBES_BALL_PREPARATION');
@@ -486,13 +490,17 @@ export function tryMarchingCubesField(receiver,object,token,name,locals,color) {
   if(name==='reset'&&tryResetInPlace(object,record.resetIterationLimit)){
     stats.inPlaceCalls=(stats.inPlaceCalls??0)+1;stats.lastFailure=null;return true;
   }
-  if (!fieldInput(record,object,locals,color)) return fallback('MARCHING_CUBES_FIELD_GUARD');
+  let values=fieldInput(record,object,locals,color);
+  if (!values) return fallback('MARCHING_CUBES_FIELD_GUARD');
   if (!platformIntact()) return fallback('MARCHING_CUBES_PLATFORM');
+  const initialized=record.attempted;
   const kernel=kernelFor(record);
   if (!kernel) return fallback(record.initializationFailure);
-  if (!platformIntact()) return fallback('MARCHING_CUBES_PLATFORM');
-  const values=fieldInput(record,object,locals,color);
-  if (!values) return fallback('MARCHING_CUBES_FIELD_GUARD');
+  if (!initialized) {
+    if (!platformIntact()) return fallback('MARCHING_CUBES_PLATFORM');
+    values=fieldInput(record,object,locals,color);
+    if (!values) return fallback('MARCHING_CUBES_FIELD_GUARD');
+  }
   try {kernel.run(...values);}
   catch {return fallback(kernel.diagnostics.lastGuardFailure??'MARCHING_CUBES_EXECUTION');}
   // Native output publication has completed. There is no source replay below.

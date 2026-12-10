@@ -233,3 +233,91 @@ test('disposing a private wireframe view preserves replaced attributes still sha
   assert.equal(new Float32Array(second.vertexBuffer.data)[0], .25);
   first.dispose(); second.dispose(); captures.dispose(); history.dispose(); b.dispose();
 });
+
+test('resident Float32 zero-tail verifier preserves -0.0, subnormals, NaN payloads, and tail growth/shrinkage', () => {
+  const history = createWebGLInstanceHistory({geometry: true});
+  const len = 80000; // 320 KiB (> 256 KiB SIMD scratch window + non-64B-aligned tail)
+  const arr = new Float32Array(len);
+  const words = new Uint32Array(arr.buffer);
+  arr[0] = 1.5; arr[100] = 2.5;
+  const attr = new T.BufferAttribute(arr, 1);
+  attr.needsUpdate = true;
+  const gpu = new Uint32Array(len);
+  const spans = [];
+  const sink = accepted => gpu.set(new Uint32Array(accepted.buffer, accepted.byteOffset, accepted.length));
+  const writeSpan = (start, changed) => { spans.push([start, changed.length]); gpu.set(changed, start); };
+  let rev = history.upload(attr, sink, null, -1, writeSpan).revision;
+  assert.deepEqual(gpu, words);
+
+  // Prefix-only edit within active zero-tail bound.
+  arr[50] = -3.25; attr.needsUpdate = true; spans.length = 0;
+  rev = history.upload(attr, sink, null, rev, writeSpan).revision;
+  assert.deepEqual(spans, [[50, 1]]);
+  assert.deepEqual(gpu, words);
+
+  // -0.0 in the far zero tail (past 256 KiB chunk boundary) must not be trimmed as +0.0.
+  arr[len - 1] = -0.0; attr.needsUpdate = true; spans.length = 0;
+  rev = history.upload(attr, sink, null, rev, writeSpan).revision;
+  assert.equal(gpu[len - 1], 0x80000000);
+  assert.deepEqual(spans, [[len - 1, 1]]);
+
+  // Reset far tail to +0.0, shrinking zero-tail bound cleanly.
+  arr[len - 1] = 0.0; attr.needsUpdate = true; spans.length = 0;
+  rev = history.upload(attr, sink, null, rev, writeSpan).revision;
+  assert.equal(gpu[len - 1], 0);
+
+  // Subnormal inside chunk 1, every 16-byte lane of a 64-byte block, and chunk 2 + quiet NaN payloads.
+  for (const idx of [101, 105, 109, 113, 1200, 65535, 65536, 70001, len - 2]) {
+    words[idx] = 1; attr.needsUpdate = true;
+    rev = history.upload(attr, sink, null, rev, writeSpan).revision;
+    assert.equal(gpu[idx], 1, `failed to detect subnormal at index ${idx}`);
+    words[idx] = 0; attr.needsUpdate = true;
+    rev = history.upload(attr, sink, null, rev, writeSpan).revision;
+    assert.equal(gpu[idx], 0, `failed to clear index ${idx}`);
+  }
+  words[70001] = 0x7fc00123; attr.needsUpdate = true;
+  rev = history.upload(attr, sink, null, rev, writeSpan).revision;
+  assert.equal(gpu[70001], 0x7fc00123);
+  words[70001] = 0x7fc00456; attr.needsUpdate = true;
+  rev = history.upload(attr, sink, null, rev, writeSpan).revision;
+  assert.equal(gpu[70001], 0x7fc00456);
+
+  // Nonzero byteOffset subarray past 256 KiB SIMD scratch window with large zero-tail shrink.
+  const backing = new ArrayBuffer((len + 37) * 4);
+  const sub = new Float32Array(backing, 37 * 4, len);
+  const subWords = new Uint32Array(backing, 37 * 4, len);
+  sub[0] = 4.0;
+  sub[len - 1] = 9.0;
+  const subAttr = new T.BufferAttribute(sub, 1);
+  subAttr.needsUpdate = true;
+  const subGpu = new Uint32Array(len);
+  const subSink = accepted => subGpu.set(new Uint32Array(accepted.buffer, accepted.byteOffset, accepted.length));
+  const subWrite = (start, changed) => subGpu.set(changed, start);
+  let subRev = history.upload(subAttr, subSink, null, -1, subWrite).revision;
+  assert.equal(subGpu[len - 1], subWords[len - 1]);
+  sub[len - 1] = 0.0; subAttr.needsUpdate = true;
+  subRev = history.upload(subAttr, subSink, null, subRev, subWrite).revision;
+  assert.equal(subGpu[len - 1], 0);
+  subWords[65540] = 1; subAttr.needsUpdate = true;
+  subRev = history.upload(subAttr, subSink, null, subRev, subWrite).revision;
+  assert.equal(subGpu[65540], 1);
+
+  // Reentrant writeSpan uploading a second large Float32 attribute must not overwrite the outer scratch span.
+  const arrA = new Float32Array(20000), arrB = new Float32Array(20000);
+  arrA[0] = 1; arrB[0] = 2;
+  const attrA = new T.BufferAttribute(arrA, 1), attrB = new T.BufferAttribute(arrB, 1);
+  attrA.needsUpdate = true; attrB.needsUpdate = true;
+  const gpuA = new Uint32Array(20000), gpuB = new Uint32Array(20000);
+  let revB = history.upload(attrB, a => gpuB.set(new Uint32Array(a.buffer, a.byteOffset, a.length)), null, -1, (s, w) => gpuB.set(w, s)).revision;
+  let revA = history.upload(attrA, a => gpuA.set(new Uint32Array(a.buffer, a.byteOffset, a.length)), null, -1, (s, w) => gpuA.set(w, s)).revision;
+  arrA[10] = 7.5; attrA.needsUpdate = true;
+  arrB[10] = -9.25; attrB.needsUpdate = true;
+  revA = history.upload(attrA, a => gpuA.set(new Uint32Array(a.buffer, a.byteOffset, a.length)), null, revA, (s, w) => {
+    revB = history.upload(attrB, a => gpuB.set(new Uint32Array(a.buffer, a.byteOffset, a.length)), null, revB, (sb, wb) => gpuB.set(wb, sb)).revision;
+    gpuA.set(w, s);
+  }).revision;
+  assert.equal(new Float32Array(gpuA.buffer)[10], 7.5);
+  assert.equal(new Float32Array(gpuB.buffer)[10], -9.25);
+
+  history.dispose();
+});

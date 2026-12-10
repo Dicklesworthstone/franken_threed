@@ -53,7 +53,14 @@ export function threeProgramSources(T, material, object, ctx = {}) {
   // WebGLRenderer.getProgram: material.onBeforeCompile(parameters, renderer) may
   // rewrite the shader sources and add uniforms before the program is built.
   const sourceOptions = {toneMappingChunk: ctx.toneMappingChunk};
-  if (ctx.beforeCompile) ctx.beforeCompile(parameters, sourceOptions);
+  if (ctx.beforeCompile) {
+    const initialSources = webglProgramSources(T, parameters, sourceOptions);
+    const origVertex = parameters.vertexShader, origFragment = parameters.fragmentShader;
+    const hookHit = ctx.beforeCompile(parameters, sourceOptions, initialSources);
+    if (hookHit === true && parameters.vertexShader === origVertex && parameters.fragmentShader === origFragment) {
+      return {...initialSources, parameters};
+    }
+  }
   return {...webglProgramSources(T, parameters, sourceOptions), parameters};
 }
 const EMPTY_LIGHTS = Object.freeze({ambient: [0, 0, 0], probe: [], sun: [], sunShadowMap: [], directional: [], directionalShadowMap: [], point: [],
@@ -78,13 +85,27 @@ export function threeClippingState(T, controls, material, camera, {shadows = fal
 /** Whether WebGLRenderer binds the clipping uniform for this material. */
 export const bindsClippingPlanes = m => (!m.isShaderMaterial && !m.isRawShaderMaterial) || m.clipping === true;
 
+const rasterTables = new WeakMap();
+function getRasterTables(T) {
+  let tables = rasterTables.get(T);
+  if (tables) return tables;
+  tables = {
+    factor: new Map([[T.ZeroFactor, 'zero'], [T.OneFactor, 'one'], [T.SrcColorFactor, 'src'], [T.OneMinusSrcColorFactor, 'one-minus-src'],
+      [T.SrcAlphaFactor, 'src-alpha'], [T.OneMinusSrcAlphaFactor, 'one-minus-src-alpha'], [T.DstAlphaFactor, 'dst-alpha'], [T.OneMinusDstAlphaFactor, 'one-minus-dst-alpha'],
+      [T.DstColorFactor, 'dst'], [T.OneMinusDstColorFactor, 'one-minus-dst'], [T.SrcAlphaSaturateFactor, 'src-alpha-saturated'],
+      [T.ConstantColorFactor, 'constant'], [T.OneMinusConstantColorFactor, 'one-minus-constant'], [T.ConstantAlphaFactor, 'constant'], [T.OneMinusConstantAlphaFactor, 'one-minus-constant']]),
+    equation: new Map([[T.AddEquation, 'add'], [T.SubtractEquation, 'subtract'], [T.ReverseSubtractEquation, 'reverse-subtract'], [T.MinEquation, 'min'], [T.MaxEquation, 'max']]),
+    depth: {[T.NeverDepth]: 'never', [T.AlwaysDepth]: 'always', [T.LessDepth]: 'less', [T.LessEqualDepth]: 'less-equal',
+      [T.EqualDepth]: 'equal', [T.GreaterEqualDepth]: 'greater-equal', [T.GreaterDepth]: 'greater', [T.NotEqualDepth]: 'not-equal'},
+  };
+  rasterTables.set(T, tables);
+  return tables;
+}
+const REVERSED_DEPTH_COMPARE = {never: 'always', always: 'never', less: 'greater', 'less-equal': 'greater-equal',
+  equal: 'not-equal', 'greater-equal': 'less-equal', greater: 'less', 'not-equal': 'equal'};
 /** WebGLState.setMaterial raster state as WebGPU pipeline fragments. */
 export function threeProgramRaster(T, m, {frontFaceCW = false, topology = 'triangles', side = m.side, reversedDepthBuffer = false} = {}) {
-  const factor = new Map([[T.ZeroFactor, 'zero'], [T.OneFactor, 'one'], [T.SrcColorFactor, 'src'], [T.OneMinusSrcColorFactor, 'one-minus-src'],
-    [T.SrcAlphaFactor, 'src-alpha'], [T.OneMinusSrcAlphaFactor, 'one-minus-src-alpha'], [T.DstAlphaFactor, 'dst-alpha'], [T.OneMinusDstAlphaFactor, 'one-minus-dst-alpha'],
-    [T.DstColorFactor, 'dst'], [T.OneMinusDstColorFactor, 'one-minus-dst'], [T.SrcAlphaSaturateFactor, 'src-alpha-saturated'],
-    [T.ConstantColorFactor, 'constant'], [T.OneMinusConstantColorFactor, 'one-minus-constant'], [T.ConstantAlphaFactor, 'constant'], [T.OneMinusConstantAlphaFactor, 'one-minus-constant']]);
-  const equation = new Map([[T.AddEquation, 'add'], [T.SubtractEquation, 'subtract'], [T.ReverseSubtractEquation, 'reverse-subtract'], [T.MinEquation, 'min'], [T.MaxEquation, 'max']]);
+  const {factor, equation, depth: DEPTH} = getRasterTables(T);
   const set = (src, dst, srcA, dstA) => ({color: {operation: 'add', srcFactor: src, dstFactor: dst}, alpha: {operation: 'add', srcFactor: srcA, dstFactor: dstA}});
   let blend = null, blendConstant = null;
   if (!(m.blending === T.NormalBlending && m.transparent === false) && m.blending !== T.NoBlending) {
@@ -107,13 +128,9 @@ export function threeProgramRaster(T, m, {frontFaceCW = false, topology = 'trian
       else if (colorOnly) blendConstant = [m.blendColor.r, m.blendColor.g, m.blendColor.b, m.blendAlpha];
     } else fail('MATERIAL', `Blending ${m.blending} with premultipliedAlpha=${pre} is a WebGLState error, not admitted`);
   }
-  const DEPTH = {[T.NeverDepth]: 'never', [T.AlwaysDepth]: 'always', [T.LessDepth]: 'less', [T.LessEqualDepth]: 'less-equal',
-    [T.EqualDepth]: 'equal', [T.GreaterEqualDepth]: 'greater-equal', [T.GreaterDepth]: 'greater', [T.NotEqualDepth]: 'not-equal'};
-  if (!DEPTH[m.depthFunc]) fail('MATERIAL', 'Unsupported depth function');
   const depth = DEPTH[m.depthFunc];
-  const depthCompare = reversedDepthBuffer
-    ? ({never: 'always', always: 'never', less: 'greater', 'less-equal': 'greater-equal',
-      equal: 'not-equal', 'greater-equal': 'less-equal', greater: 'less', 'not-equal': 'equal'}[depth]) : depth;
+  if (!depth) fail('MATERIAL', 'Unsupported depth function');
+  const depthCompare = reversedDepthBuffer ? REVERSED_DEPTH_COMPARE[depth] : depth;
   let flip = side === T.BackSide;
   if (frontFaceCW) flip = !flip;
   const triangles = topology === 'triangles';
@@ -362,14 +379,17 @@ export function createThreeProgramSupport({three: T, state, maxPrograms = 256, m
     try { return callback(renderer); }
     finally { renderer._programCompileCallbackDepth = depth; }
   }
-  function beforeCompile(material, parameters, sourceOptions) {
-    const key = webglProgramSources(T, parameters, sourceOptions).key + shaderCallback(() => '\u0000' + material.customProgramCacheKey());
-    let byKey = hookResults.get(material);
-    if (!byKey) {
-      hookResults.set(material, byKey = new Map());
+  function beforeCompile(material, parameters, sourceOptions, initialSources) {
+    const baseKey = (initialSources ?? webglProgramSources(T, parameters, sourceOptions)).key;
+    const customKey = shaderCallback(() => String(material.customProgramCacheKey()));
+    let byBase = hookResults.get(material);
+    if (!byBase) {
+      hookResults.set(material, byBase = new Map());
       material.addEventListener('dispose', onMaterialDispose);
     }
-    let result = byKey.get(key), publish = null;
+    let byCustom = byBase.get(baseKey);
+    let result = byCustom?.get(customKey), publish = null;
+    const hit = result !== undefined;
     if (!result) {
       // A cold queued render chooses its accepted source dictionary. Publish
       // the original only after successful compilation; later queued requests
@@ -380,32 +400,59 @@ export function createThreeProgramSupport({three: T, state, maxPrograms = 256, m
       // Source getProgram publishes only after acquireProgram has assembled
       // the shader. A failed include, translation or callback must not replace
       // the last usable dictionary or prevent a later retry of this variant.
-      publish = () => { byKey.set(key, result); clones.set(material, parameters.uniforms); };
+      publish = () => {
+        if (!byCustom) byBase.set(baseKey, byCustom = new Map());
+        byCustom.set(customKey, result);
+        clones.set(material, parameters.uniforms);
+      };
     }
     // Selecting a cached variant leaves the latest dictionary installed. The
     // source assigns materialProperties.uniforms only for a new program.
     parameters.vertexShader = result.vertexShader; parameters.fragmentShader = result.fragmentShader;
-    return publish;
+    return {publish, hit};
   }
+  const compiledBySourceKey = new Map();
   function compile(material, object, {fog = null, side = material.side, envMap = null, shadows = false, renderTarget = false, clipping = null} = {}) {
     const s = state();
     let publishHook;
     const sources = threeProgramSources(T, material, object, {fog, side, envMap, lights: lights.state, clipping,
-      beforeCompile: (p, sourceOptions) => { publishHook = beforeCompile(material, p, sourceOptions); },
+      beforeCompile: (p, sourceOptions, initialSources) => {
+        const res = beforeCompile(material, p, sourceOptions, initialSources);
+        publishHook = res.publish;
+        return res.hit;
+      },
       toneMapping: renderTarget ? T.NoToneMapping : s.toneMapping, outputColorSpace: renderTarget ? T.LinearSRGBColorSpace : s.outputColorSpace,
       toneMappingChunk: renderTarget ? undefined : s.toneMappingChunk,
       shadowMapEnabled: shadows, shadowMapType: s.shadowMapType ?? T.PCFShadowMap,
       logarithmicDepthBuffer: s.logarithmicDepthBuffer === true, reversedDepthBuffer: s.reversedDepthBuffer === true});
     // GL rasterizes Points as gl_PointSize squares: compile the point-sprite form.
     const points = object.isPoints === true, clipDepth = s.reversedDepthBuffer === true ? 'webgpu' : 'gl';
-    const key = sources.key + (points ? '\u0000points' : '') + (renderTarget ? '\u0000gl-rows' : '') + '\u0000' + clipDepth;
-    let entry = compiled.get(key);
+    const modeSuffix = (points ? '\u0000points' : '') + (renderTarget ? '\u0000gl-rows' : '') + '\u0000' + clipDepth;
+    let byMode = compiledBySourceKey.get(sources.key);
+    let entry = byMode?.get(modeSuffix);
+    if (entry !== undefined && compiled.get(entry.key) === entry) {
+      publishHook?.();
+      return entry;
+    }
+    const key = sources.key + modeSuffix;
+    entry = compiled.get(key);
     if (!entry) {
       const program = compileEsslProgram(sources.vertex, sources.fragment, {points, maxPointSize, clipDepth, rows: renderTarget ? 'gl' : 'webgpu'});
-      entry = {key, program, attributesKey: JSON.stringify(program.reflection.attributes)};
-      if (compiled.size >= maxPrograms) compiled.delete(compiled.keys().next().value);
+      entry = {key, program, attributesKey: JSON.stringify(program.reflection.attributes), sourceKey: sources.key, modeSuffix};
+      if (compiled.size >= maxPrograms) {
+        const oldestKey = compiled.keys().next().value;
+        const oldest = compiled.get(oldestKey);
+        compiled.delete(oldestKey);
+        if (oldest?.sourceKey !== undefined) {
+          const m = compiledBySourceKey.get(oldest.sourceKey);
+          m?.delete(oldest.modeSuffix);
+          if (m && m.size === 0) compiledBySourceKey.delete(oldest.sourceKey);
+        }
+      }
       compiled.set(key, entry);
     }
+    if (!byMode) compiledBySourceKey.set(sources.key, byMode = new Map());
+    byMode.set(modeSuffix, entry);
     publishHook?.();
     return entry;
   }

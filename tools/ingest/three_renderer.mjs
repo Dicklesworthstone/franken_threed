@@ -2711,12 +2711,14 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
         while (this._drain) await this._drain;
         if (this._preparing) await this._preparing;
         // The queue high-water marks and validation/mapping results belong to
-        // independent owners. Observe all of them before waiting: a stalled
-        // canvas fence must not hide an already known target or query failure.
-        // Scheduling each call also turns synchronous owner failures into
-        // observed rejections without preventing the remaining drains.
-        const waits = [this._canvases, this._transfers, this._targets, this._occlusionQueries]
-          .map(owner => Promise.resolve().then(() => owner?.whenIdle()));
+        // independent owners. Capture each owner's current high-water mark
+        // synchronously at call time so pipelined frames (maxInFlight >= 2)
+        // never leak later submissions into an earlier waitForGPU() credit,
+        // while still turning synchronous owner throws into observed rejections.
+        const waits = [this._canvases, this._transfers, this._targets, this._occlusionQueries].map(owner => {
+          try { return Promise.resolve(owner?.whenIdle()); }
+          catch (error) { return Promise.reject(error); }
+        });
         ownersStarted = true;
         const retired = Promise.allSettled(waits).then(release);
         await Promise.all(waits);

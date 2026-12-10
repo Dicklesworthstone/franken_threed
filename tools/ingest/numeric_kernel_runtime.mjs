@@ -455,7 +455,16 @@ export function tryZeroNumericF32Ranges(ranges) {
   for (let i = 0; i < ranges.length; i++) {
     const {view, count, stride} = ranges[i];
     if (stride === 1) zeroFill(view, 0, 0, count);
-    else for (let k = 0; k < count; k++) view[k * stride] = 0;
+    else if (stride === 3) {
+      const limit = count * 3;
+      let p = 0;
+      const unrolled = limit - 21;
+      for (; p < unrolled; p += 24) {
+        view[p] = 0; view[p + 3] = 0; view[p + 6] = 0; view[p + 9] = 0;
+        view[p + 12] = 0; view[p + 15] = 0; view[p + 18] = 0; view[p + 21] = 0;
+      }
+      for (; p < limit; p += 3) view[p] = 0;
+    } else for (let k = 0; k < count; k++) view[k * stride] = 0;
   }
   return true;
 }
