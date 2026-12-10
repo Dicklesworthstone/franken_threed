@@ -720,9 +720,50 @@ export class WebGpuBridgeHost {
           vertexBufferId: null,
           boundPipelineId: null,
         };
-        // Per-executePacket bind-group cache keyed by pipelineRecord -> (GPUBuffer | null) -> GPUBindGroup.
-        // Descriptors use buffer offset 0 with dynamicOffset supplied at setBindGroup time.
-        const packetBindGroups = new Map();
+        // Bind-group caching lives on pipelineRecord (_bindGroupCache WeakMap keyed by
+        // live GPUBuffer identity, plus _nullUniformBindGroup for uniform-free pipelines)
+        // so steady-state executePacket() calls do not re-create GPUBindGroups every frame.
+        const getOrCreatePipelineBindGroup = (pipelineRecord, uniformBuf, hasUniform, isTextured) => {
+          if (hasUniform) {
+            let cache = pipelineRecord._bindGroupCache;
+            if (!cache) {
+              cache = new WeakMap();
+              pipelineRecord._bindGroupCache = cache;
+            }
+            let bg = cache.get(uniformBuf);
+            if (!bg) {
+              const entries = [{
+                binding: 0,
+                resource: { buffer: uniformBuf, offset: 0, size: pipelineRecord.uniformSize || 48 },
+              }];
+              if (isTextured) {
+                pipelineRecord.textureView = pipelineRecord.textureView || pipelineRecord.texture.createView();
+                entries.push(
+                  { binding: 1, resource: pipelineRecord.textureView },
+                  { binding: 2, resource: pipelineRecord.sampler },
+                );
+              }
+              bg = this.device.createBindGroup({ layout: pipelineRecord.bindGroupLayout, entries });
+              cache.set(uniformBuf, bg);
+            }
+            return bg;
+          }
+          if (!pipelineRecord._nullUniformBindGroup) {
+            const entries = [];
+            if (isTextured) {
+              pipelineRecord.textureView = pipelineRecord.textureView || pipelineRecord.texture.createView();
+              entries.push(
+                { binding: 1, resource: pipelineRecord.textureView },
+                { binding: 2, resource: pipelineRecord.sampler },
+              );
+            }
+            pipelineRecord._nullUniformBindGroup = this.device.createBindGroup({
+              layout: pipelineRecord.bindGroupLayout,
+              entries,
+            });
+          }
+          return pipelineRecord._nullUniformBindGroup;
+        };
 
         const indirectDrawParameters = (bufferId, offsetBig, argumentBytes, name) => {
           if (offsetBig + BigInt(argumentBytes) > BigInt(Number.MAX_SAFE_INTEGER)) {
@@ -818,44 +859,7 @@ export class WebGpuBridgeHost {
                 }
               }
 
-              let pipelineBindGroups = packetBindGroups.get(pipelineRecord);
-              if (!pipelineBindGroups) {
-                pipelineBindGroups = new Map();
-                packetBindGroups.set(pipelineRecord, pipelineBindGroups);
-              }
-
-              let bindGroup = pipelineBindGroups.get(uniformBuf);
-              if (!bindGroup) {
-                const bindGroupEntries = [];
-                if (hasUniform) {
-                  bindGroupEntries.push({
-                    binding: 0,
-                    resource: {
-                      buffer: uniformBuf,
-                      offset: 0,
-                      size: pipelineRecord.uniformSize || 48,
-                    },
-                  });
-                }
-                if (isTextured) {
-                  bindGroupEntries.push(
-                    {
-                      binding: 1,
-                      resource:
-                        pipelineRecord.textureView || pipelineRecord.texture.createView(),
-                    },
-                    {
-                      binding: 2,
-                      resource: pipelineRecord.sampler,
-                    },
-                  );
-                }
-                bindGroup = this.device.createBindGroup({
-                  layout: pipelineRecord.bindGroupLayout,
-                  entries: bindGroupEntries,
-                });
-                pipelineBindGroups.set(uniformBuf, bindGroup);
-              }
+              const bindGroup = getOrCreatePipelineBindGroup(pipelineRecord, uniformBuf, hasUniform, isTextured);
 
               if (hasUniform) {
                 currentPassEncoder.setBindGroup(0, bindGroup, [dynamicOffset]);
@@ -2525,33 +2529,7 @@ export class WebGpuBridgeHost {
               if (isTextured) resources.push(usePrepared(pipelineRecord.texture, false));
               let bindGroup = null;
               if (hasUniform || isTextured) {
-                const bindGroupEntries = [];
-                if (hasUniform) {
-                  bindGroupEntries.push({
-                    binding: 0,
-                    resource: {
-                      buffer: uniformBuf,
-                      offset: 0,
-                      size: pipelineRecord.uniformSize || 48,
-                    },
-                  });
-                }
-                if (isTextured) {
-                  bindGroupEntries.push(
-                    {
-                      binding: 1,
-                      resource: pipelineRecord.textureView || pipelineRecord.texture.createView(),
-                    },
-                    {
-                      binding: 2,
-                      resource: pipelineRecord.sampler,
-                    },
-                  );
-                }
-                bindGroup = this.device.createBindGroup({
-                  layout: pipelineRecord.bindGroupLayout,
-                  entries: bindGroupEntries,
-                });
+                bindGroup = getOrCreatePipelineBindGroup(pipelineRecord, uniformBuf, hasUniform, isTextured);
                 if (hasUniform) {
                   if (drawCount > 0) bundleEncoder.setBindGroup(0, bindGroup, [dynamicOffset]);
                 } else {

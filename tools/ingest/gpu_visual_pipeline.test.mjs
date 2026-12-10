@@ -866,6 +866,17 @@ test('createGpuHdrCanvasRenderer wires FULL live Cinematic visual pipeline + Dua
         await msaaCin.whenIdle();
         const msaaDiag = msaaCin.diagnostics.renderer;
         msaaCin.dispose();
+
+        // Also test 4x MSAA on the default texture-native Cinematic pipeline (SSGI + 4-mip SPD Hi-Z + SSR + Auto-Exposure)!
+        const msaaTexCin = await createGpuHdrCanvasRenderer(msaaCanvas, msaaSceneFactory, {
+          device,
+          visualPreset: 'cinematic',
+          renderTarget: { format: 'rgba16float', depthFormat: 'depth24plus', sampleCount: 4 },
+        });
+        msaaTexCin.render(mockSceneInput);
+        await msaaTexCin.whenIdle();
+        const msaaTexDiag = msaaTexCin.diagnostics.renderer;
+        msaaTexCin.dispose();
         msaaCanvas.remove();
 
         device.createRenderPipelineAsync = origCreateRp;
@@ -879,9 +890,14 @@ test('createGpuHdrCanvasRenderer wires FULL live Cinematic visual pipeline + Dua
           valErr: valErr ? valErr.message : null,
           oomErr: oomErr ? oomErr.message : null,
           visualPreset: diag1.visualPreset,
+          visualPipelineKind1: diag1.visualPipelineKind,
+          visualPipelineKindMsaaSky: msaaDiag.visualPipelineKind,
+          visualPipelineKindMsaaTex: msaaTexDiag.visualPipelineKind,
+          autoExposureEnabled: diag1.autoExposureEnabled,
           visualPasses1: diag1.visualPasses,
           visualPasses2: diag2.visualPasses,
           msaaVisualPasses: msaaDiag.visualPasses,
+          msaaTexVisualPasses: msaaTexDiag.visualPasses,
           msaaReceivedJitters: msaaDiag.scene?.receivedJitters ?? [],
           visualBloomMode: diag1.visualBloomMode,
           defaultToneMapping: diag1.defaults.toneMapping,
@@ -897,9 +913,14 @@ test('createGpuHdrCanvasRenderer wires FULL live Cinematic visual pipeline + Dua
     assert.equal(r.valErr, null, `WebGPU validation error: ${r.valErr}`);
     assert.equal(r.oomErr, null, `WebGPU OOM error: ${r.oomErr}`);
     assert.equal(r.visualPreset, 'cinematic');
-    assert.equal(r.visualPasses1, 15, `expected 15 live visual GPU passes on canvas, got ${r.visualPasses1}`);
-    assert.equal(r.visualPasses2, 15, `expected 15 live visual GPU passes after 33x33 resize, got ${r.visualPasses2}`);
-    assert.equal(r.msaaVisualPasses, 15, `4x MSAA Cinematic canvas must run ALL 15 depth-enabled visual passes via texture_depth_multisampled_2d, got ${r.msaaVisualPasses}`);
+    assert.equal(r.visualPipelineKind1, 'texture-native');
+    assert.equal(r.visualPipelineKindMsaaTex, 'texture-native');
+    assert.equal(r.visualPipelineKindMsaaSky, 'buffer-legacy');
+    assert.equal(r.autoExposureEnabled, true);
+    assert.equal(r.visualPasses1, 13, `expected 13 live texture-native visual GPU passes on canvas, got ${r.visualPasses1}`);
+    assert.equal(r.visualPasses2, 13, `expected 13 live texture-native visual GPU passes after 33x33 resize, got ${r.visualPasses2}`);
+    assert.equal(r.msaaTexVisualPasses, 13, `4x MSAA texture-native Cinematic canvas must run ALL 13 passes via texture_depth_multisampled_2d, got ${r.msaaTexVisualPasses}`);
+    assert.equal(r.msaaVisualPasses, 15, `4x MSAA Cinematic skyBackdrop canvas must run ALL 15 depth-enabled atmosphere/froxel passes, got ${r.msaaVisualPasses}`);
     assert.equal(r.msaaReceivedJitters.length, 1);
     assert.ok(
       Array.isArray(r.msaaReceivedJitters[0]) &&

@@ -1,0 +1,19 @@
+{
+  "schema_version": "1.0.0",
+  "case_id": "H8",
+  "name": "webgpu_compute_particles_fluid",
+  "r0_entry": "upstream/three.js/examples/webgpu_compute_particles_fluid.html",
+  "r0_blob_sha1": "e8f3396835ddb720626bc348fc4a9bbd79c2c3a0",
+  "r1_entry": null,
+  "r1_status": "identical-to-r0-already-optimized",
+  "r1_reason": "H8 upstream R0 already invokes renderer.compileComputeAsync([...]) and renderer.compileAsync(scene, camera), uses IndirectStorageBufferAttribute compute dispatches, BufferGeometryUtils.mergeGeometries for the instanced particle mesh, and frustumCulled = false. No additional permitted R1 recipe transformation applies without altering simulation semantics.",
+  "r2_status": "same-as-r0-already-webgpu",
+  "r2_reason": "H8 upstream R0 already targets THREE.WebGPURenderer + TSL MLS-MPM compute natively.",
+  "applied_transforms": [],
+  "observation_contract_checklist": {
+    "preserves_pixels": true,
+    "preserves_particle_count_control": true,
+    "preserves_orbit_controls_and_inspector": true,
+    "preserves_mls_mpm_kernels": true
+  }
+}

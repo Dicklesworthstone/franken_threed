@@ -1,0 +1,127 @@
+{
+  "schema_version": "1.1.0",
+  "notice": "Device matrix v1 (Plan §12.1, §12.5, §16.4, §16.5; Bead F3D-03.7). All four required hardware strata are explicitly tracked; unavailable strata are recorded as explicit outstanding obligations and NEVER silently dropped. Linux discrete-GPU lanes are separate from Windows and never merged. No fictional Safari-on-Windows stratum exists. Remote build workers (RCH) compile only and never produce GPU benchmark timings.",
+  "reserved_device_protocol": {
+    "lock_file": ".f3d-bench-device.lock",
+    "script": "tools/harness/reserved_device_check.mjs",
+    "pre_run_checklist": [
+      "Acquire exclusive .f3d-bench-device.lock via tools/harness/reserved_device_check.mjs; ensure no concurrent agent builds or GPU workloads run on the benchmark host.",
+      "Verify load_avg_1m is calm (scored runs require --require-uncontended; elevated load marks output diagnostic-only and exits non-zero under --require-uncontended).",
+      "Confirm webgpu.is_fallback_adapter === false via tools/harness/probe_capabilities_cdp.mjs --require-hardware.",
+      "Pin browser build, OS version, viewport, DPR, power mode (AC/high-power for desktop), and cache state.",
+      "Capture fresh uptime/load, open GPU process snapshot, and CapabilityRecord JSON alongside every scored run."
+    ]
+  },
+  "mobile_thermal_protocol": {
+    "script": "tools/harness/thermal_sustained.mjs",
+    "sustained_duration_seconds": 1200,
+    "cooldown_between_paired_runs_seconds": 600,
+    "reporting_rule": "Sample periodic throughput continuously over the full 20-minute session with enforced 10-minute cooldown between paired runs; report initial burst and final steady-state segment separately. Record OS thermal state where exposed, else null with reason."
+  },
+  "strata": [
+    {
+      "id": "macos-apple-m5-ultra-chrome",
+      "stratum_group": "m5-mac",
+      "status": "probed-contended-diagnostic",
+      "required": true,
+      "physical_device": "Apple M5 Ultra (275 GB unified RAM, arm64)",
+      "os": "macOS 27.0.1 (build 26A434)",
+      "browser_pin": "Chrome/158.0.8127.108 (also HeadlessChrome/159.0.0.0 verified)",
+      "connection": "local Chrome DevTools Protocol (--headless=new, loopback HTTP)",
+      "capability_record": "evidence/03.7/chrome_metal3_capabilities.json",
+      "is_fallback_adapter": false,
+      "notes": "Live-probed on real Apple Metal-3 hardware (27 WebGPU adapter features, 14 WGSL language features, bgra8unorm). Host load is elevated during multi-agent sessions, so runs on this workstation remain diagnostic-only until executed under an uncontended reserved-device lock."
+    },
+    {
+      "id": "macos-apple-m5-ultra-safari",
+      "stratum_group": "m5-mac",
+      "status": "probed-contended-diagnostic",
+      "required": true,
+      "physical_device": "Apple M5 Ultra (275 GB unified RAM, arm64)",
+      "os": "macOS 27.0.1 (build 26A434)",
+      "browser_pin": "Safari/27.0.1 (WebKit/605.1.15)",
+      "connection": "local Safari loopback HTTP / foreground visible window",
+      "capability_record": "evidence/03.7/safari_metal_capabilities.json",
+      "is_fallback_adapter": false,
+      "notes": "Live-probed on real Apple Metal hardware (21 WebGPU adapter features, is_fallback_adapter=false). Requires visible foreground Safari window for sustained runs to avoid macOS ~15.5s hidden-tab WebKit Process Suppression."
+    },
+    {
+      "id": "ios-iphone-17-pro-max-safari",
+      "stratum_group": "iphone-17-pro-max",
+      "status": "missing-physical-device-attachment",
+      "required": true,
+      "physical_device": "iPhone 17 Pro Max (physical iOS device — iOS Simulator is NOT hardware evidence)",
+      "os": null,
+      "browser_pin": null,
+      "connection": "USB / Safari Web Inspector",
+      "capability_record": null,
+      "is_fallback_adapter": null,
+      "outstanding_obligation": "Attach physical iPhone 17 Pro Max on pinned iOS/Safari build, capture CapabilityRecord, and run sustained 20-minute thermal protocol before closing mobile kill gates."
+    },
+    {
+      "id": "ios-iphone-17-pro-max-chrome",
+      "stratum_group": "iphone-17-pro-max",
+      "status": "missing-physical-device-attachment",
+      "required": true,
+      "physical_device": "iPhone 17 Pro Max (Chrome on iOS — checked separately for actual WebKit engine & exposed capabilities)",
+      "os": null,
+      "browser_pin": null,
+      "connection": "USB / on-device loopback or Web Inspector",
+      "capability_record": null,
+      "is_fallback_adapter": null,
+      "outstanding_obligation": "Probe Chrome on physical iPhone 17 Pro Max separately from Safari to record its actual engine and WebGPU/WebGL2 capabilities."
+    },
+    {
+      "id": "windows-nvidia-discrete-chrome",
+      "stratum_group": "nvidia-discrete",
+      "status": "missing-stratum",
+      "required": true,
+      "physical_device": "Windows discrete NVIDIA GPU (D3D12/Vulkan physical host — not a software VM)",
+      "os": null,
+      "browser_pin": null,
+      "connection": "remote physical Windows benchmark host",
+      "capability_record": null,
+      "is_fallback_adapter": null,
+      "outstanding_obligation": "Provision physical Windows NVIDIA discrete-GPU host with pinned Chrome build; required for Kill Gate 4 generalization."
+    },
+    {
+      "id": "linux-nvidia-discrete-chrome",
+      "stratum_group": "nvidia-discrete",
+      "status": "missing-stratum",
+      "required": false,
+      "physical_device": "Linux discrete NVIDIA GPU (Vulkan — separate lane, never merged with Windows)",
+      "os": null,
+      "browser_pin": null,
+      "connection": "remote physical Linux benchmark host",
+      "capability_record": null,
+      "is_fallback_adapter": null,
+      "notes": "Separately recorded Linux lane; SwiftShader/Lavapipe remain correctness-only regression oracles."
+    },
+    {
+      "id": "windows-amd-discrete-chrome",
+      "stratum_group": "amd-discrete",
+      "status": "missing-stratum",
+      "required": true,
+      "physical_device": "Windows discrete AMD GPU (D3D12/Vulkan physical host — not a software VM)",
+      "os": null,
+      "browser_pin": null,
+      "connection": "remote physical Windows benchmark host",
+      "capability_record": null,
+      "is_fallback_adapter": null,
+      "outstanding_obligation": "Provision physical Windows AMD discrete-GPU host with pinned Chrome build; required for full four-stratum matrix closure."
+    },
+    {
+      "id": "linux-amd-discrete-chrome",
+      "stratum_group": "amd-discrete",
+      "status": "missing-stratum",
+      "required": false,
+      "physical_device": "Linux discrete AMD GPU (Vulkan — separate lane, never merged with Windows)",
+      "os": null,
+      "browser_pin": null,
+      "connection": "remote physical Linux benchmark host",
+      "capability_record": null,
+      "is_fallback_adapter": null,
+      "notes": "Separately recorded Linux lane; never merged with Windows AMD results."
+    }
+  ]
+}

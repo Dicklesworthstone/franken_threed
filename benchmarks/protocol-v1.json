@@ -1,0 +1,225 @@
+{
+  "schema": "f3d-performance-protocol-v1",
+  "protocol_version": "1.0.0",
+  "frozen_before_candidate": true,
+  "bead": "f3d-03-reference-profiles-and-bridge-tmt.6",
+  "plan_authority": ["§14.6", "§15.6", "§16.4", "§16.5", "§16.6", "§17.4"],
+  "corpus_manifest": "benchmarks/headline.toml",
+  "fidelity_manifest": "benchmarks/fidelity.toml",
+  "device_matrix": "benchmarks/devices-v1.json",
+  "reference_selection": "benchmarks/references/selection-v1.json",
+  "upstream_release": "r186",
+  "upstream_source_commit": "148ef33ecb6d2502ff796d4554abd1549c95d519",
+  "required_visual_preset": "parity",
+  "throughput_gates": {
+    "cell_floor_multiplier": 2.0,
+    "stratum_geomean_target": 3.0,
+    "confidence_level": 0.95,
+    "cell_paired_ci95_lower_min": 2.0,
+    "stratum_geomean_ci95_lower_gt": 2.0,
+    "required_headline_cells": ["H1", "H2", "H3", "H4", "H5", "H6", "H7", "H8"],
+    "h7_h8_required": true,
+    "aggregation": "equal-weight-log-space-geomean",
+    "cell_weights": {
+      "H1": 0.125,
+      "H2": 0.125,
+      "H3": 0.125,
+      "H4": 0.125,
+      "H5": 0.125,
+      "H6": 0.125,
+      "H7": 0.125,
+      "H8": 0.125
+    },
+    "failed_cell_policy": "keep-in-denominator-and-fail-gate",
+    "control_max_sustained_regression_fraction": 0.05,
+    "control_quality_reduction_forbidden": true
+  },
+  "sampling_and_bootstrap": {
+    "paired_blocks_per_cell": 8,
+    "alternation_order": ["ref-first", "cand-first"],
+    "warmup_frames_discarded": 60,
+    "measured_frames_per_half_block": 240,
+    "max_in_flight_frames": 2,
+    "bootstrap_unit": "paired-block",
+    "bootstrap_resamples": 4000,
+    "bootstrap_seed_u64": 5058461982677811540,
+    "stopping_rule": "fixed-n-no-peeking-no-optional-stopping",
+    "retest_rule": "only-on-documented-hardware-infra-failure-rerun-complete-pair-and-retain-failed-record"
+  },
+  "infrastructure_failure_policy": {
+    "invalidating_events": [
+      "webgpu-device-lost",
+      "webgpu-async-validation-error",
+      "rejected-queue-completion-ack",
+      "fallback-software-adapter-detected",
+      "reserved-device-lock-violation-or-host-contention"
+    ],
+    "unfavorable_valid_run_is_not_infra_failure": true,
+    "candidate_crash_timeout_or_fidelity_fail_is_failed_cell": true,
+    "retention_rule": "retain-invalidated-session-with-reason-never-delete"
+  },
+  "equivalence_tolerances": {
+    "preserve_upstream_e2e_thresholds": true,
+    "same_backend_max_channel_delta": 4,
+    "same_backend_max_pixels_over_tol_fraction": 0.001,
+    "cross_backend_max_channel_delta": 8,
+    "cross_backend_max_pixels_over_tol_fraction": 0.001,
+    "baseline_repeatability_anchor": "evidence/03.3/reference_calibration_chrome.json",
+    "state_and_control_checks_required": true,
+    "golden_regeneration_from_candidate_forbidden": true
+  },
+  "tail_and_responsiveness_budgets_per_stratum": {
+    "ios-iphone-17-pro-max-safari": {
+      "target_frame_ms": 16.67,
+      "p95_frame_time_ms_max": 16.67,
+      "p99_frame_time_ms_max": 22.0,
+      "missed_deadline_fraction_max": 0.01,
+      "input_to_frame_response_p95_ms_max": 33.34
+    },
+    "macos-apple-m5-ultra-safari": {
+      "target_frame_ms": 16.67,
+      "p95_frame_time_ms_max": 12.0,
+      "p99_frame_time_ms_max": 16.67,
+      "missed_deadline_fraction_max": 0.005,
+      "input_to_frame_response_p95_ms_max": 25.0
+    },
+    "macos-apple-m5-ultra-chrome": {
+      "target_frame_ms": 16.67,
+      "p95_frame_time_ms_max": 12.0,
+      "p99_frame_time_ms_max": 16.67,
+      "missed_deadline_fraction_max": 0.005,
+      "input_to_frame_response_p95_ms_max": 25.0
+    },
+    "windows-nvidia-discrete-chrome": {
+      "target_frame_ms": 16.67,
+      "p95_frame_time_ms_max": 12.0,
+      "p99_frame_time_ms_max": 16.67,
+      "missed_deadline_fraction_max": 0.005,
+      "input_to_frame_response_p95_ms_max": 25.0
+    },
+    "windows-amd-discrete-chrome": {
+      "target_frame_ms": 16.67,
+      "p95_frame_time_ms_max": 12.0,
+      "p99_frame_time_ms_max": 16.67,
+      "missed_deadline_fraction_max": 0.005,
+      "input_to_frame_response_p95_ms_max": 25.0
+    }
+  },
+  "startup_budgets_ms": {
+    "derived_from": [
+      "evidence/01.6/chrome_metal3_corpus_profile.json",
+      "evidence/03.3/reference_calibration_chrome.json",
+      "evidence/03.4/reference_profile_decomp_m5_chrome.json"
+    ],
+    "small_closed_scene_C2": {
+      "cold_time_to_first_interactive_frame_ms_max": 1200,
+      "warm_time_to_first_interactive_frame_ms_max": 450,
+      "max_regression_vs_reference_ratio": 1.15
+    },
+    "headline_applications_H1_H8": {
+      "cold_time_to_first_interactive_frame_ms_max": 4500,
+      "warm_time_to_first_interactive_frame_ms_max": 1800,
+      "max_regression_vs_reference_ratio": 1.25
+    }
+  },
+  "sustained_thermal_segment": {
+    "sustained_duration_seconds": 1200,
+    "cooldown_seconds": 600,
+    "final_steady_segment_window_seconds": 300,
+    "report_initial_and_final_segments_separately": true,
+    "power_and_charging_policy_required": true,
+    "phone_floors_must_hold_in_final_steady_segment": true,
+    "energy_per_frame_policy": "report-only-with-supported-hardware-instrument"
+  },
+  "artifact_size_and_memory_budgets": {
+    "status": "pending-protocol-v1.1-from-10.2",
+    "scored_run_allowed_while_unset": false,
+    "addendum_source_bead": "f3d-10-build-pipeline-and-portable-html-72e.2",
+    "freeze_before_bead": "f3d-11-first-product-gate-ui0.4",
+    "cache_boundedness_required": true,
+    "zero_oom_required": true,
+    "classes": {
+      "small_closed_scene": {
+        "deployed_bytes_gzip_max": null,
+        "peak_js_wasm_heap_bytes_max": null,
+        "peak_gpu_bytes_max": null
+      },
+      "headline_artifact": {
+        "deployed_bytes_gzip_max": null,
+        "peak_js_wasm_heap_bytes_max": null,
+        "peak_gpu_bytes_max": null
+      },
+      "runtime_extensible_app": {
+        "deployed_bytes_gzip_max": null,
+        "peak_js_wasm_heap_bytes_max": null,
+        "peak_gpu_bytes_max": null
+      }
+    }
+  },
+  "section_16_6_gate_rows": {
+    "equivalence_first": {
+      "type": "procedural",
+      "rule": "Every candidate cell must pass visual, state, and control equivalence against pinned R0 before throughput is scored."
+    },
+    "eligibility_no_denominator_shrink": {
+      "type": "procedural",
+      "rule": "All reference-valid H1-H8 cells are mandatory; crashes, timeouts, unsupported paths, or fidelity failures remain FAILED_CELL in the denominator."
+    },
+    "cell_floor_2x": {
+      "type": "numeric",
+      "value": 2.0,
+      "rule": "Median paired completed-frame throughput ratio >= 2.0x in every required cell."
+    },
+    "stratum_geomean_3x": {
+      "type": "numeric",
+      "value": 3.0,
+      "rule": "Equal-weight log-space geometric mean >= 3.0x per primary stratum."
+    },
+    "paired_95_lower_bounds": {
+      "type": "numeric",
+      "cell_lower_min": 2.0,
+      "geomean_lower_gt": 2.0,
+      "rule": "Paired block-bootstrap 95% CI lower bound >= 2.0x per cell and > 2.0x for stratum geomean."
+    },
+    "h7_h8_required": {
+      "type": "procedural",
+      "rule": "Modern WebGPU compute/skinning workloads H7 and H8 remain required headline cells."
+    },
+    "frozen_tail_budgets": {
+      "type": "numeric",
+      "rule": "Per-stratum p95/p99 frame-time, missed-deadline, and input-response budgets in tail_and_responsiveness_budgets_per_stratum."
+    },
+    "control_regression_5pct": {
+      "type": "numeric",
+      "value": 0.05,
+      "rule": "Valid controls C1/C2 sustain <= 5% throughput regression with zero quality reduction."
+    },
+    "startup_memory_budgets": {
+      "type": "numeric-plus-v1.1-addendum",
+      "rule": "Cold/warm startup budgets frozen in startup_budgets_ms; deployed-byte & peak-memory budgets frozen in protocol-v1.1 from 10.2 before any scored run; bounded caches and zero OOM required."
+    },
+    "sustained_thermal_phone_floors": {
+      "type": "numeric",
+      "sustained_seconds": 1200,
+      "cooldown_seconds": 600,
+      "rule": "Phone cell floors hold in the final 300s steady-state segment of the 20-minute sustained thermal run."
+    },
+    "portable_standalone_passes": {
+      "type": "procedural",
+      "rule": "Portable self-contained HTML artifact passes equivalence and scored gates independently where the dependency graph closes."
+    },
+    "scored_gpu_new_renderer": {
+      "type": "procedural",
+      "rule": "Every accelerated scored cell asserts designated GPU rendering work executed on the new FrankenThreeD WebGPU backend, never an exact-backend fallback."
+    },
+    "functional_closure_independent": {
+      "type": "procedural",
+      "rule": "Three.js r186 functional closure and feature-manifest gates are evaluated independently of the headline corpus."
+    },
+    "rust_245k_ceiling": {
+      "type": "numeric",
+      "value": 245000,
+      "rule": "Total first-party Rust + charged Asupersync foundation lines remain <= 245,000 ceiling."
+    }
+  }
+}

@@ -63,6 +63,7 @@ import {createThreeNodeBackgrounds} from './three_node_background.mjs';
 import {createThreeSceneRaster} from './three_scene_raster.mjs';
 import {resolveVisualPreset, visualPresetProvenance} from './visual_preset.mjs';
 import {createGpuVisualQualityPipeline} from './gpu_visual_pipeline.mjs';
+import {createGpuTextureVisualPipeline} from './gpu_texture_visual_pipeline.mjs';
 import {formatF3dDiagnosticHud} from './gpu_geometry_opt.mjs';
 // r186 src/renderers/webgpu/utils/WebGPUConstants.js GPUFeatureName values.
 const R186_GPU_FEATURES = ['core-features-and-limits', 'depth-clip-control', 'depth32float-stencil8', 'texture-compression-bc',
@@ -712,10 +713,17 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
         !this._shaderEncodedOutput && this.needsFrameBufferTarget);
       const hdr = !outputProfile.sourceCanvasOutput && this._wantsHdr(this._toneMapping());
       if (!resolvedVisualPreset.isParity && typeof this._device?.createComputePipelineAsync === 'function') {
-        const vpPromise = createGpuVisualQualityPipeline(this._device, {
-          visualPreset: resolvedVisualPreset.name,
-          outputFormat: 'rgba16float',
-        }).then(
+        const vpPromise = (skyBackdrop
+          ? createGpuVisualQualityPipeline(this._device, {
+              visualPreset: resolvedVisualPreset.name,
+              outputFormat: 'rgba16float',
+            })
+          : createGpuTextureVisualPipeline(this._device, {
+              visualPreset: resolvedVisualPreset.name,
+              outputFormat: 'rgba16float',
+              enableAutoExposure: false,
+            })
+        ).then(
           vp => {
             if (signal.aborted || this._disposed) {
               vp.dispose();

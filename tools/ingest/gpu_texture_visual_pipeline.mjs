@@ -756,6 +756,7 @@ fn fo_tonemap(input_color: vec3<f32>, exposure: f32) -> vec3<f32> {
 export async function createGpuTextureVisualPipeline(device, {
   visualPreset = 'studio',
   outputFormat = 'rgba8unorm',
+  enableAutoExposure = true,
   ssgiPassBuilder = null,
 } = {}) {
   const preset = resolveVisualPreset(visualPreset);
@@ -797,7 +798,7 @@ export async function createGpuTextureVisualPipeline(device, {
     compileCompute('motion-merge', MOTION_MERGE_TEX_WGSL),
     compileCompute('tsr-taa', TEX_TSR_TAA_RESOLVE_WGSL),
     compileCompute('motion-blur', OBJECT_MOTION_BLUR_TEX_WGSL),
-    preset.exposure?.auto ? createGpuAutoExposure(device, preset.exposure) : Promise.resolve(null),
+    enableAutoExposure && preset.exposure?.auto ? createGpuAutoExposure(device, preset.exposure) : Promise.resolve(null),
     typeof ssgiPassBuilder === 'function'
       ? ssgiPassBuilder(device, preset)
       : preset.ao?.ssgi
@@ -837,6 +838,7 @@ export async function createGpuTextureVisualPipeline(device, {
   let totalPasses = 0;
   let fallbackTex1x1 = null;
   let fallbackDepth1x1 = null;
+  const retiredSets = new Set();
 
   function mkTex(label, w, h, format, extraUsage = 0) {
     return device.createTexture({
@@ -907,8 +909,17 @@ export async function createGpuTextureVisualPipeline(device, {
     const old = res;
     res = next;
     if (old) {
-      for (const t of old.ownedTextures) t.destroy?.();
-      for (const b of old.ownedBuffers) b.destroy?.();
+      retiredSets.add(old);
+      const cleanup = () => {
+        if (!retiredSets.delete(old)) return;
+        for (const t of old.ownedTextures) t.destroy?.();
+        for (const b of old.ownedBuffers) b.destroy?.();
+      };
+      if (typeof device.queue.onSubmittedWorkDone === 'function') {
+        device.queue.onSubmittedWorkDone().finally(cleanup).catch(() => {});
+      } else {
+        cleanup();
+      }
     }
     historyFlip = 0;
     return {r: res, didResize: true};
@@ -1009,6 +1020,7 @@ export async function createGpuTextureVisualPipeline(device, {
         rcasSharpness = preset.taa.rcasSharpness ?? 0.25,
         applySrgb = true,
         applyDither = true,
+        hdrPassThrough = false,
         enableMotionBlur = false,
         motionBlurShutter = 0.35,
         timestamp,
@@ -1255,7 +1267,7 @@ export async function createGpuTextureVisualPipeline(device, {
 
       // 9. Optional GPU Compute Auto-Exposure (reads presentHdrTex directly with zero readback!)
       let expStateBuf = dummyAutoExpBuf;
-      if (autoExposure && !autoExposure.disposed) {
+      if (!hdrPassThrough && autoExposure && !autoExposure.disposed) {
         autoExposure.dispatchTexture(commandEncoder, presentHdrTex, {
           width: outW,
           height: outH,
@@ -1268,6 +1280,8 @@ export async function createGpuTextureVisualPipeline(device, {
       }
 
       // 10. Fused Final Presentation Pass (RCAS + Bloom + Auto-Exposure + AgX + Display-P3 + sRGB + Blue-Noise Dither)
+      // When hdrPassThrough=true (feeding downstream Dual-Kawase Bloom & animation_output.mjs in gpu_hdr_canvas.mjs),
+      // emit unclamped RCAS-sharpened linear HDR with toneMappingMode=0, exposure=1.0, no sRGB/P3/dither.
       const fmt = targetTexture.format || outputFormat;
       const fusedPipe = fusedPipelines.get(fmt);
       if (!fusedPipe) {
@@ -1276,15 +1290,15 @@ export async function createGpuTextureVisualPipeline(device, {
       device.queue.writeBuffer(r.uFusedOut, 0, packFusedOutputUniforms({
         width: outW,
         height: outH,
-        exposure,
-        toneMappingMode,
+        exposure: hdrPassThrough ? 1.0 : exposure,
+        toneMappingMode: hdrPassThrough ? 0 : toneMappingMode,
         rcasSharpness,
-        bloomStrength: bloomTexture ? bloomStrength : 0.0,
-        useAutoExposure: Boolean(autoExposure && !autoExposure.disposed),
-        useDisplayP3: Boolean(preset.output.outputColorMatrix),
-        applySrgb: applySrgb && !fmt.endsWith('float'),
-        applyDither: applyDither && !fmt.endsWith('float'),
-        colorMatrix: preset.output.outputColorMatrix,
+        bloomStrength: !hdrPassThrough && bloomTexture ? bloomStrength : 0.0,
+        useAutoExposure: !hdrPassThrough && Boolean(autoExposure && !autoExposure.disposed),
+        useDisplayP3: !hdrPassThrough && Boolean(preset.output.outputColorMatrix),
+        applySrgb: !hdrPassThrough && applySrgb && !fmt.endsWith('float'),
+        applyDither: !hdrPassThrough && applyDither && !fmt.endsWith('float'),
+        colorMatrix: hdrPassThrough ? null : preset.output.outputColorMatrix,
       }));
       const fusedBg = device.createBindGroup({
         layout: fusedPipe.getBindGroupLayout(0),
@@ -1331,6 +1345,11 @@ export async function createGpuTextureVisualPipeline(device, {
     dispose() {
       if (disposed) return;
       disposed = true;
+      for (const old of retiredSets) {
+        for (const t of old.ownedTextures) t.destroy?.();
+        for (const b of old.ownedBuffers) b.destroy?.();
+      }
+      retiredSets.clear();
       if (res) {
         for (const t of res.ownedTextures) t.destroy?.();
         for (const b of res.ownedBuffers) b.destroy?.();

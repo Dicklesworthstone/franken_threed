@@ -1,0 +1,33 @@
+{
+  "schema_version": "1.0.0",
+  "case_id": "H7",
+  "name": "webgpu_skinning_instancing_individual",
+  "r0_entry": "upstream/three.js/examples/webgpu_skinning_instancing_individual.html",
+  "r0_blob_sha1": "af63074063dfdb506fbd41a1d88c48dce53cfc0b",
+  "r1_entry": "benchmarks/references/H7/r1.html",
+  "r1_status": "authored",
+  "r2_status": "same-as-r0-already-webgpu",
+  "r2_reason": "H7 upstream R0 already targets THREE.WebGPURenderer + TSL compute skinning natively.",
+  "applied_transforms": [
+    {
+      "id": "hoist-frame-allocations",
+      "rationale": "Reuse prebuilt proportionBones.all array instead of spreading [head, belly, chest, ...arms, ...legs] 30 times per frame inside applyProportions()."
+    }
+  ],
+  "explicitly_not_applied": [
+    {
+      "id": "compile-warmup",
+      "reason": "Deferring setAnimationLoop() behind async GLTFLoader parse shifts early-frame animation phase vs R0 (verified by equivalence failure in evidence/03.3 when tested); kept out of R1 to preserve exact deterministic equivalence."
+    },
+    {
+      "id": "bundle-group",
+      "reason": "Scene renders a single instanced skinned mesh plus ground plane; compute skinning and per-instance bone matrix uploads dominate."
+    }
+  ],
+  "observation_contract_checklist": {
+    "preserves_pixels": true,
+    "preserves_instance_count_and_skeletons": true,
+    "preserves_orbit_controls_and_inspector": true,
+    "preserves_shadows_and_pmrem": true
+  }
+}

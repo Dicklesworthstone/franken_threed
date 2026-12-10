@@ -9,6 +9,7 @@ import {createGpuRenderTarget} from './gpu_render_target.mjs';
 import {createGpuAnimationBloom} from './animation_bloom.mjs';
 import {ANIMATION_DITHER_MODES, animationOutputSettings, animationOutputColorMatrix, createGpuAnimationOutput} from './animation_output.mjs';
 import {createGpuVisualQualityPipeline, extractVisualCameraAndLightParams} from './gpu_visual_pipeline.mjs';
+import {createGpuTextureVisualPipeline} from './gpu_texture_visual_pipeline.mjs';
 import {createGpuAutoExposure} from './gpu_auto_exposure.mjs';
 import {resolveVisualPreset} from './visual_preset.mjs';
 
@@ -203,8 +204,10 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
         outputBytes: finalOutput?.allocatedBytes ?? 0,
         ...(activePreset ? {
           visualPreset: activePreset.name,
+          visualPipelineKind: activeVisualPipeline?.zeroStorageIngress ? 'texture-native' : 'buffer-legacy',
           visualPasses: lastVisualResult?.passesDispatched ?? 0,
           visualBloomMode: visualBloom?.mode ?? null,
+          autoExposureEnabled: Boolean(autoExposure && !autoExposure.disposed),
         } : {}),
         defaults}); },
       render(input, frame, texture) {
@@ -274,6 +277,7 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
                     ...camLight,
                     reversedZ: reversedDepthBuffer,
                     enableSkyBackdrop: skyBackdrop,
+                    ...(activeVisualPipeline.zeroStorageIngress ? {hdrPassThrough: true} : {}),
                     colorTexture: presentSource,
                     depthTexture: depthTex,
                     targetTexture: visualOut,
@@ -411,10 +415,17 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
           activeVisualPipeline = borrowedVisualPipeline;
           ownsVisualPipeline = false;
         } else if (typeof device.createComputePipelineAsync === 'function') {
-          const vpReady = createGpuVisualQualityPipeline(device, {
-            visualPreset: activePreset.name,
-            outputFormat: 'rgba16float',
-          }).then(
+          const vpReady = (skyBackdrop
+            ? createGpuVisualQualityPipeline(device, {
+                visualPreset: activePreset.name,
+                outputFormat: 'rgba16float',
+              })
+            : createGpuTextureVisualPipeline(device, {
+                visualPreset: activePreset.name,
+                outputFormat: 'rgba16float',
+                enableAutoExposure: false,
+              })
+          ).then(
             vp => {
               if (closed()) { vp.dispose(); throw terminal; }
               activeVisualPipeline = vp;

@@ -1,0 +1,202 @@
+# FrankenThreeD Frozen Headline Benchmark Corpus Manifest v1
+# Authority: Plan §15.1–§15.6, §16.6; Bead f3d-01-upstream-pin-and-census-gl8.6
+# IMMUTABILITY RULE: Any corpus revision MUST increment `version` and retain all prior results.
+# Preregistered BEFORE any candidate full-app performance is measured. No cherry-picking.
+
+version = 1
+schema = "f3d-benchmark-corpus-v1"
+protocol = "benchmarks/protocol-v1.json"
+upstream_release = "r186"
+upstream_source_commit = "148ef33ecb6d2502ff796d4554abd1549c95d519"
+upstream_tag_object_hash = "819fadd6b663b74d828c6af72a543024f74d3877"
+required_visual_preset = "parity"
+aggregation = "equal-weight-log-space-geomean"
+cell_floor_multiplier = 2.0
+stratum_geomean_target = 3.0
+confidence_level = 0.95
+failed_cell_policy = "keep-in-denominator-and-fail-gate"
+primary_strata = ["iphone-17-pro-max-safari", "m5-macbook-safari", "m5-macbook-chrome", "windows-nvidia-chrome", "windows-amd-chrome"]
+
+[[cases]]
+id = "H1"
+name = "webgpu_performance_renderbundle"
+entry = "upstream/three.js/examples/webgpu_performance_renderbundle.html"
+blob_sha1 = "b1257ed85305bc810e2b64f1a4390671b5fedc6a"
+bytes = 7983
+weight = 0.125
+required = true
+default_backend = "webgpu"
+backend_modes = ["webgpu", "webgl-fallback-via-url-param"]
+scored_mode = "webgpu-dynamic"
+default_params = "count=4000, static=true (upstream default)"
+stress_params = "count=4000, dynamic=true; count=8000, dynamic=true"
+observation_contract = "pixels + object transforms + OrbitControls camera + backend reload state + GUI controls"
+hypothesized_bottleneck = "CPU per-object updates/traversal vs BundleGroup static/dynamic submission"
+has_import_map = true
+uses_location_reload = true
+uses_import_meta_url = false
+imports = ["three/addons/controls/OrbitControls.js", "three/addons/inspector/Inspector.js", "three/webgpu"]
+asset_literals = []
+query_params = ["backend", "count", "renderBundle"]
+gui_controls = ["dynamic", "renderBundle", "webgpu"]
+
+[[cases]]
+id = "H2"
+name = "webgl_marchingcubes"
+entry = "upstream/three.js/examples/webgl_marchingcubes.html"
+blob_sha1 = "c969d0b5ca1e0aa57eed7f0a5fee7b1d01378a1c"
+bytes = 9534
+weight = 0.125
+required = true
+default_backend = "webgl"
+backend_modes = ["webgl"]
+scored_mode = "new-webgpu-parity"
+default_params = "resolution=28, numBlobs=10, material=shiny"
+stress_params = "resolution=40, numBlobs=16; all material/control branches swept in equivalence lane"
+observation_contract = "pixels + vertex/normal/color/uv attributes + post-update read/export + OrbitControls + all material variants"
+hypothesized_bottleneck = "CPU procedural marching-cubes field/polygonization + dynamic attribute upload + 4 legacy ShaderMaterial variants"
+has_import_map = true
+uses_location_reload = false
+uses_import_meta_url = false
+imports = ["three", "three/addons/controls/OrbitControls.js", "three/addons/libs/lil-gui.module.min.js", "three/addons/libs/stats.module.js", "three/addons/objects/MarchingCubes.js", "three/addons/shaders/ToonShader.js"]
+asset_literals = [".jpg", "textures/cube/SwedishRoyalCastle/", "textures/uv_grid_opengl.jpg"]
+query_params = []
+gui_controls = ["floor", "isolation", "numBlobs", "resolution", "speed", "wallx", "wallz"]
+
+[[cases]]
+id = "H3"
+name = "webgl_animation_multiple"
+entry = "upstream/three.js/examples/webgl_animation_multiple.html"
+blob_sha1 = "f970e632df42b95de02f19a7cdff516ee2cd8335"
+bytes = 6668
+weight = 0.125
+required = true
+default_backend = "webgl"
+backend_modes = ["webgl"]
+scored_mode = "new-webgpu-parity"
+default_params = "upstream default cloned Soldier models"
+stress_params = "shared harness instance multiplier applied identically to reference & candidate"
+observation_contract = "pixels + AnimationMixer time/weights + bone world matrices"
+hypothesized_bottleneck = "Multiple AnimationMixer evaluations, skeleton hierarchies, shadow + skinned draws"
+has_import_map = true
+uses_location_reload = false
+uses_import_meta_url = false
+imports = ["three", "three/addons/libs/lil-gui.module.min.js", "three/addons/lights/SunLight.js", "three/addons/loaders/GLTFLoader.js", "three/addons/utils/SkeletonUtils.js"]
+asset_literals = ["models/gltf/Soldier.glb"]
+query_params = []
+gui_controls = ["sharedSkeleton"]
+
+[[cases]]
+id = "H4"
+name = "webgl_shadowmap_performance"
+entry = "upstream/three.js/examples/webgl_shadowmap_performance.html"
+blob_sha1 = "047bd72a4d67caebced3741b1525955894f89540"
+bytes = 7829
+weight = 0.125
+required = true
+default_backend = "webgl"
+backend_modes = ["webgl"]
+scored_mode = "new-webgpu-parity"
+default_params = "upstream default shadow map & morphing objects"
+stress_params = "upstream default + deterministic scripted FirstPersonControls flythrough"
+observation_contract = "pixels + shadow map depth parity + morph state + camera"
+hypothesized_bottleneck = "Repeated scene + directional shadow-map pass traversal and draw submission across many objects"
+has_import_map = true
+uses_location_reload = false
+uses_import_meta_url = false
+imports = ["three", "three/addons/controls/FirstPersonControls.js", "three/addons/geometries/TextGeometry.js", "three/addons/libs/stats.module.js", "three/addons/lights/SunLight.js", "three/addons/loaders/FontLoader.js", "three/addons/loaders/GLTFLoader.js"]
+asset_literals = ["fonts/helvetiker_bold.typeface.json", "models/gltf/Horse.glb"]
+query_params = []
+gui_controls = []
+
+[[cases]]
+id = "H5"
+name = "webgl_instancing_dynamic"
+entry = "upstream/three.js/examples/webgl_instancing_dynamic.html"
+blob_sha1 = "da69990c3cd2252195253ab640c9bb0b789157d5"
+bytes = 5917
+weight = 0.125
+required = true
+default_backend = "webgl"
+backend_modes = ["webgl"]
+scored_mode = "new-webgpu-parity"
+default_params = "amount=10 (1,000 instances)"
+stress_params = "amount=20 (8,000 instances), amount=30 (27,000 instances)"
+observation_contract = "pixels + instanceMatrix float values + count GUI control"
+hypothesized_bottleneck = "Dynamic per-frame CPU matrix compose for instanced mesh + instanceMatrix upload"
+has_import_map = true
+uses_location_reload = false
+uses_import_meta_url = false
+imports = ["three", "three/addons/environments/RoomEnvironment.js", "three/addons/libs/tween.module.js"]
+asset_literals = ["textures/edge3.jpg"]
+query_params = []
+gui_controls = []
+
+[[cases]]
+id = "H6"
+name = "webgl_postprocessing_advanced"
+entry = "upstream/three.js/examples/webgl_postprocessing_advanced.html"
+blob_sha1 = "6a9b505da1e7102935e7c62294da28dfb52d55bb"
+bytes = 11144
+weight = 0.125
+required = true
+default_backend = "webgl"
+backend_modes = ["webgl"]
+scored_mode = "new-webgpu-parity"
+default_params = "upstream default composer passes & masks"
+stress_params = "upstream default at fixed viewport 1280x720 (desktop) / pinned device scale (mobile)"
+observation_contract = "pixels + intermediate quantization boundaries + camera animation state"
+hypothesized_bottleneck = "Multi-pass EffectComposer render targets, pass ordering, quantization boundaries"
+has_import_map = true
+uses_location_reload = false
+uses_import_meta_url = false
+imports = ["three", "three/addons/libs/stats.module.js", "three/addons/loaders/GLTFLoader.js", "three/addons/postprocessing/BloomPass.js", "three/addons/postprocessing/DotScreenPass.js", "three/addons/postprocessing/EffectComposer.js", "three/addons/postprocessing/FilmPass.js", "three/addons/postprocessing/MaskPass.js", "three/addons/postprocessing/RenderPass.js", "three/addons/postprocessing/ShaderPass.js", "three/addons/postprocessing/TexturePass.js", "three/addons/shaders/BleachBypassShader.js", "three/addons/shaders/ColorifyShader.js", "three/addons/shaders/GammaCorrectionShader.js", "three/addons/shaders/HorizontalBlurShader.js", "three/addons/shaders/SepiaShader.js", "three/addons/shaders/VerticalBlurShader.js", "three/addons/shaders/VignetteShader.js"]
+asset_literals = ["models/gltf/LeePerrySmith/Infinite-Level_02_Tangent_SmoothUV.jpg", "models/gltf/LeePerrySmith/LeePerrySmith.glb", "models/gltf/LeePerrySmith/Map-COL.jpg", "textures/cube/SwedishRoyalCastle/pz.jpg"]
+query_params = []
+gui_controls = []
+
+[[cases]]
+id = "H7"
+name = "webgpu_skinning_instancing_individual"
+entry = "upstream/three.js/examples/webgpu_skinning_instancing_individual.html"
+blob_sha1 = "af63074063dfdb506fbd41a1d88c48dce53cfc0b"
+bytes = 15645
+weight = 0.125
+required = true
+default_backend = "webgpu"
+backend_modes = ["webgpu"]
+scored_mode = "new-webgpu-parity"
+default_params = "upstream default instanced skinned crowd"
+stress_params = "upstream default + deterministic camera path"
+observation_contract = "pixels + per-instance animation time/bone buffers + GPU validation clean"
+hypothesized_bottleneck = "Modern baseline: already uses WebGPU compute skinning & per-instance animation buffers (hard target)"
+has_import_map = true
+uses_location_reload = false
+uses_import_meta_url = false
+imports = ["three/addons/capabilities/WebGPU.js", "three/addons/controls/OrbitControls.js", "three/addons/environments/RoomEnvironment.js", "three/addons/inspector/Inspector.js", "three/addons/lights/SunLight.js", "three/addons/lights/SunLightNode.js", "three/addons/loaders/GLTFLoader.js", "three/tsl", "three/webgpu"]
+asset_literals = ["models/gltf/Michelle.glb"]
+query_params = []
+gui_controls = []
+
+[[cases]]
+id = "H8"
+name = "webgpu_compute_particles_fluid"
+entry = "upstream/three.js/examples/webgpu_compute_particles_fluid.html"
+blob_sha1 = "e8f3396835ddb720626bc348fc4a9bbd79c2c3a0"
+bytes = 23538
+weight = 0.125
+required = true
+default_backend = "webgpu"
+backend_modes = ["webgpu"]
+scored_mode = "new-webgpu-parity"
+default_params = "upstream default particle count & solver settings"
+stress_params = "documented particle-count GUI control applied identically to reference & candidate"
+observation_contract = "pixels + particle count/GUI controls + conservation & NaN-free invariants"
+hypothesized_bottleneck = "Modern baseline: MLS-MPM multi-kernel GPU compute with atomics & indirect dispatch (hardest GPU-bound target)"
+has_import_map = true
+uses_location_reload = false
+uses_import_meta_url = false
+imports = ["three/addons/capabilities/WebGPU.js", "three/addons/controls/OrbitControls.js", "three/addons/inspector/Inspector.js", "three/addons/loaders/UltraHDRLoader.js", "three/addons/utils/BufferGeometryUtils.js", "three/tsl", "three/webgpu"]
+asset_literals = ["royal_esplanade_2k.hdr.jpg", "textures/equirectangular/"]
+query_params = []
+gui_controls = ["particleCount"]

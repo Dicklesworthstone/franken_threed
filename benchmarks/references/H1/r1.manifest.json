@@ -1,0 +1,34 @@
+{
+  "schema_version": "1.0.0",
+  "case_id": "H1",
+  "name": "webgpu_performance_renderbundle",
+  "r0_entry": "upstream/three.js/examples/webgpu_performance_renderbundle.html",
+  "r0_blob_sha1": "b1257ed85305bc810e2b64f1a4390671b5fedc6a",
+  "r1_entry": "benchmarks/references/H1/r1.html",
+  "r1_status": "authored",
+  "r2_status": "same-as-r0-already-webgpu",
+  "r2_reason": "H1 upstream R0 already targets THREE.WebGPURenderer + MeshToonNodeMaterial + BundleGroup natively.",
+  "applied_transforms": [
+    {
+      "id": "compile-warmup",
+      "rationale": "Await renderer.init() and renderer.compileAsync(scene, camera) before entering renderer.setAnimationLoop(animate) to eliminate cold first-frame pipeline compilation jitter."
+    }
+  ],
+  "explicitly_not_applied": [
+    {
+      "id": "bundle-group",
+      "reason": "H1 already exposes BundleGroup as a user control (renderBundle=true|false); R1 must not double-apply it."
+    },
+    {
+      "id": "instanced-or-batched-mesh",
+      "reason": "animateMeshes() mutates group.children[i].rotation on all 4,000 individual Mesh objects with distinct MeshToonNodeMaterial colors; collapsing children would break the observation contract."
+    }
+  ],
+  "observation_contract_checklist": {
+    "preserves_pixels": true,
+    "preserves_object_identities": true,
+    "preserves_gui_controls": ["dynamic", "renderBundle", "webgpu"],
+    "preserves_query_params": ["backend", "count", "renderBundle"],
+    "preserves_orbit_controls_and_inspector": true
+  }
+}

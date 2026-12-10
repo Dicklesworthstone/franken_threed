@@ -1,0 +1,268 @@
+{
+  "schema_version": "1.0.0",
+  "recorded_at": "2026-12-10T05:01:41.477Z",
+  "bead": "f3d-03-reference-profiles-and-bridge-tmt.3",
+  "stratum": "macos-apple-m5-ultra-chrome",
+  "provisional_contended": true,
+  "scored_eligible": false,
+  "host_load_avg_1m": 209.6,
+  "protocol": "benchmarks/calibration-v1.md",
+  "recipe": "benchmarks/r1-recipe-v1.md",
+  "note": "Executed on contended multi-agent host (provisional selection); re-run under uncontended reserved-device lock on each physical stratum before Kill Gate 3.",
+  "cases": {
+    "H1": {
+      "name": "webgpu_performance_renderbundle",
+      "r1_status": "authored",
+      "r2_status": "same-as-r0-already-webgpu",
+      "r2_reason": "H1 upstream R0 already targets THREE.WebGPURenderer + MeshToonNodeMaterial + BundleGroup natively.",
+      "selected_reference": "R0",
+      "selection_reason": "95% CIs overlap (R1 [61.65, 63.57] vs R0 [61.88, 62.38]); tie-breaking to simpler configuration R0 per calibration-v1.md.",
+      "published_configurations": [
+        {
+          "tier": "R0",
+          "entry": "upstream/three.js/examples/webgpu_performance_renderbundle.html",
+          "sha1": "b1257ed85305bc810e2b64f1a4390671b5fedc6a",
+          "eligible": true,
+          "median_fps": 62.27,
+          "ci_low": 61.88,
+          "ci_high": 62.38,
+          "block_fps": [
+            62.27,
+            61.88,
+            62.38
+          ],
+          "errors": []
+        },
+        {
+          "tier": "R1",
+          "entry": "benchmarks/references/H1/r1.html",
+          "sha1": "ff61569656ffc96ebfd25d54db6f07bce703ade6",
+          "applied_transforms": [
+            "compile-warmup"
+          ],
+          "equivalence_vs_r0": {
+            "ok": true,
+            "width": 640,
+            "height": 480,
+            "pixels": 307200,
+            "nonZero": 307135,
+            "maxChannelDiff": 12,
+            "pixelsOverTol": 8,
+            "fractionOverTol": 0.000026,
+            "meanChannelDiff": 0.0009
+          },
+          "eligible": true,
+          "median_fps": 62.31,
+          "ci_low": 61.65,
+          "ci_high": 63.57,
+          "block_fps": [
+            61.65,
+            63.57,
+            62.31
+          ],
+          "errors": []
+        }
+      ]
+    },
+    "H2": {
+      "name": "webgl_marchingcubes",
+      "r1_status": "authored",
+      "r2_status": "missing-reference",
+      "r2_reason": "H2 exposes 4 legacy GLSL THREE.ShaderMaterial variants (ToonShader1, ToonShader2, ToonShaderHatching, ToonShaderDotted) plus dynamic material switching across 13 materials. Three.js r186 WebGPURenderer does not execute raw GLSL ShaderMaterial without rewriting those 4 shaders into custom TSL node graphs, which has no upstream r186 equivalent.",
+      "selected_reference": "R0",
+      "selection_reason": "95% CIs overlap (R0 [61.12, 63.33] vs R1 [61.07, 61.37]); tie-breaking to simpler configuration R0 per calibration-v1.md.",
+      "published_configurations": [
+        {
+          "tier": "R0",
+          "entry": "upstream/three.js/examples/webgl_marchingcubes.html",
+          "sha1": "c969d0b5ca1e0aa57eed7f0a5fee7b1d01378a1c",
+          "eligible": true,
+          "median_fps": 61.48,
+          "ci_low": 61.12,
+          "ci_high": 63.33,
+          "block_fps": [
+            63.33,
+            61.48,
+            61.12
+          ],
+          "errors": []
+        },
+        {
+          "tier": "R1",
+          "entry": "benchmarks/references/H2/r1.html",
+          "sha1": "cf22f4163db1021f9f2a8ce318d07072c5602713",
+          "applied_transforms": [
+            "compile-warmup",
+            "hoist-frame-allocations",
+            "frustum-culled-tuning"
+          ],
+          "equivalence_vs_r0": {
+            "ok": true,
+            "width": 640,
+            "height": 480,
+            "pixels": 307200,
+            "nonZero": 307170,
+            "maxChannelDiff": 0,
+            "pixelsOverTol": 0,
+            "fractionOverTol": 0,
+            "meanChannelDiff": 0
+          },
+          "eligible": true,
+          "median_fps": 61.16,
+          "ci_low": 61.07,
+          "ci_high": 61.37,
+          "block_fps": [
+            61.07,
+            61.37,
+            61.16
+          ],
+          "errors": []
+        }
+      ]
+    },
+    "H7": {
+      "name": "webgpu_skinning_instancing_individual",
+      "r1_status": "authored",
+      "r2_status": "same-as-r0-already-webgpu",
+      "r2_reason": "H7 upstream R0 already targets THREE.WebGPURenderer + TSL compute skinning natively.",
+      "selected_reference": "R0",
+      "selection_reason": "95% CIs overlap (R1 [61.9, 64] vs R0 [62, 62.46]); tie-breaking to simpler configuration R0 per calibration-v1.md.",
+      "published_configurations": [
+        {
+          "tier": "R0",
+          "entry": "upstream/three.js/examples/webgpu_skinning_instancing_individual.html",
+          "sha1": "af63074063dfdb506fbd41a1d88c48dce53cfc0b",
+          "eligible": true,
+          "median_fps": 62,
+          "ci_low": 62,
+          "ci_high": 62.46,
+          "block_fps": [
+            62,
+            62,
+            62.46
+          ],
+          "errors": []
+        },
+        {
+          "tier": "R1",
+          "entry": "benchmarks/references/H7/r1.html",
+          "sha1": "ffd1e186db16d7ebfd49fec8d96d0c4c389c818e",
+          "applied_transforms": [
+            "hoist-frame-allocations"
+          ],
+          "equivalence_vs_r0": {
+            "ok": true,
+            "width": 640,
+            "height": 480,
+            "pixels": 307200,
+            "nonZero": 307200,
+            "maxChannelDiff": 0,
+            "pixelsOverTol": 0,
+            "fractionOverTol": 0,
+            "meanChannelDiff": 0
+          },
+          "eligible": true,
+          "median_fps": 62.27,
+          "ci_low": 61.9,
+          "ci_high": 64,
+          "block_fps": [
+            64,
+            62.27,
+            61.9
+          ],
+          "errors": []
+        }
+      ]
+    },
+    "H8": {
+      "name": "webgpu_compute_particles_fluid",
+      "r1_status": "identical-to-r0-already-optimized",
+      "r2_status": "same-as-r0-already-webgpu",
+      "r2_reason": "H8 upstream R0 already targets THREE.WebGPURenderer + TSL MLS-MPM compute natively.",
+      "selected_reference": "R0",
+      "selection_reason": "Sole eligible configuration (R0, median 62.09 fps).",
+      "published_configurations": [
+        {
+          "tier": "R0",
+          "entry": "upstream/three.js/examples/webgpu_compute_particles_fluid.html",
+          "sha1": "e8f3396835ddb720626bc348fc4a9bbd79c2c3a0",
+          "eligible": true,
+          "median_fps": 62.09,
+          "ci_low": 61.61,
+          "ci_high": 63.63,
+          "block_fps": [
+            63.63,
+            61.61,
+            62.09
+          ],
+          "errors": []
+        }
+      ]
+    }
+  },
+  "variant_events": [
+    {
+      "case": "H1",
+      "variant": "R0",
+      "stratum": "macos-apple-m5-ultra-chrome",
+      "throughput": 62.27,
+      "ci_low": 61.88,
+      "ci_high": 62.38,
+      "equivalence": "pass"
+    },
+    {
+      "case": "H1",
+      "variant": "R1",
+      "stratum": "macos-apple-m5-ultra-chrome",
+      "throughput": 62.31,
+      "ci_low": 61.65,
+      "ci_high": 63.57,
+      "equivalence": "pass"
+    },
+    {
+      "case": "H2",
+      "variant": "R0",
+      "stratum": "macos-apple-m5-ultra-chrome",
+      "throughput": 61.48,
+      "ci_low": 61.12,
+      "ci_high": 63.33,
+      "equivalence": "pass"
+    },
+    {
+      "case": "H2",
+      "variant": "R1",
+      "stratum": "macos-apple-m5-ultra-chrome",
+      "throughput": 61.16,
+      "ci_low": 61.07,
+      "ci_high": 61.37,
+      "equivalence": "pass"
+    },
+    {
+      "case": "H7",
+      "variant": "R0",
+      "stratum": "macos-apple-m5-ultra-chrome",
+      "throughput": 62,
+      "ci_low": 62,
+      "ci_high": 62.46,
+      "equivalence": "pass"
+    },
+    {
+      "case": "H7",
+      "variant": "R1",
+      "stratum": "macos-apple-m5-ultra-chrome",
+      "throughput": 62.27,
+      "ci_low": 61.9,
+      "ci_high": 64,
+      "equivalence": "pass"
+    },
+    {
+      "case": "H8",
+      "variant": "R0",
+      "stratum": "macos-apple-m5-ultra-chrome",
+      "throughput": 62.09,
+      "ci_low": 61.61,
+      "ci_high": 63.63,
+      "equivalence": "pass"
+    }
+  ]
+}

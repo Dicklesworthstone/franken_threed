@@ -748,7 +748,7 @@ where
         "bench" => {
             if items.get(1).map(String::as_str) != Some("analyze") {
                 return Err(CliError::Usage(String::from(
-                    "usage: f3d bench analyze <dataset.json> --batch <label> [--format json|markdown] [--bootstrap N] [--seed U64]",
+                    "usage: f3d bench analyze <dataset.json> --batch <label> [--protocol <protocol.json>] [--format json|markdown] [--bootstrap N] [--seed U64]",
                 )));
             }
             let Some(path) = items.get(2) else {
@@ -757,6 +757,7 @@ where
                 )));
             };
             let mut batch: Option<String> = None;
+            let mut protocol_path: Option<String> = None;
             let mut format = String::from("json");
             let mut bootstrap = DEFAULT_BOOTSTRAP_SAMPLES;
             let mut seed = DEFAULT_BOOTSTRAP_SEED;
@@ -768,6 +769,15 @@ where
                             return Err(CliError::Usage(String::from("--batch requires a label")));
                         };
                         batch = Some(val.clone());
+                        i += 2;
+                    }
+                    "--protocol" => {
+                        let Some(val) = items.get(i + 1) else {
+                            return Err(CliError::Usage(String::from(
+                                "--protocol requires a JSON path",
+                            )));
+                        };
+                        protocol_path = Some(val.clone());
                         i += 2;
                     }
                     "--format" => {
@@ -814,6 +824,9 @@ where
                     "f3d bench analyze requires explicit --batch <label> (never mix tuning and scored batches)",
                 )));
             };
+            if let Some(proto_path) = protocol_path {
+                validate_protocol_for_batch(&proto_path, &batch_label)?;
+            }
             let raw = fs::read_to_string(path)
                 .map_err(|e| CliError::BenchFailed(format!("failed to read '{path}': {e}")))?;
             let dataset: PairedBenchDataset = serde_json::from_str(&raw)
@@ -831,6 +844,54 @@ where
     }
 }
 
+/// Validates a frozen `protocol-v1.json` file against the requested `--batch` label.
+/// Per Plan §16.6 / Bead F3D-03.6, `f3d bench` refuses any scored batch against a protocol
+/// with unset (`null`) deployed-byte or peak-memory budgets; dry-run reference checks
+/// (`dry-run*`) are permitted so reference-vs-reference validation can execute before 10.2.
+fn validate_protocol_for_batch(proto_path: &str, batch_label: &str) -> Result<(), CliError> {
+    let raw = fs::read_to_string(proto_path).map_err(|e| {
+        CliError::BenchFailed(format!("failed to read --protocol '{proto_path}': {e}"))
+    })?;
+    let val: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
+        CliError::BenchFailed(format!("invalid --protocol JSON '{proto_path}': {e}"))
+    })?;
+    if val.get("schema").and_then(serde_json::Value::as_str) != Some("f3d-performance-protocol-v1") {
+        return Err(CliError::BenchFailed(format!(
+            "protocol '{proto_path}' must declare schema 'f3d-performance-protocol-v1'"
+        )));
+    }
+    let is_dry_run = batch_label.starts_with("dry-run");
+    if !is_dry_run {
+        let mem = val.get("artifact_size_and_memory_budgets");
+        let classes = mem
+            .and_then(|m| m.get("classes"))
+            .and_then(serde_json::Value::as_object);
+        let mut unset = Vec::new();
+        if let Some(map) = classes {
+            for (cls, spec) in map {
+                if let Some(fields) = spec.as_object() {
+                    for (k, v) in fields {
+                        if v.is_null() {
+                            unset.push(format!("{cls}.{k}"));
+                        }
+                    }
+                }
+            }
+        }
+        let explicitly_blocked = mem
+            .and_then(|m| m.get("scored_run_allowed_while_unset"))
+            .and_then(serde_json::Value::as_bool)
+            == Some(false);
+        if !unset.is_empty() || explicitly_blocked {
+            return Err(CliError::BenchFailed(format!(
+                "refusing scored batch '{batch_label}' against protocol '{proto_path}': unset artifact budgets [{}] (freeze protocol-v1.1 from 10.2 before scored runs)",
+                unset.join(", ")
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn help_text() -> String {
     String::from(
         "f3d - FrankenThreeD CLI\n\
@@ -842,7 +903,7 @@ fn help_text() -> String {
            f3d lower-toon [--variant regular|instanced|instanced-color|gradient-map] [--dir-lights 0..=4] [--linear] [--single-sided] [--custom-node <Class>] [--emit-wgsl]\n\
            f3d inspect-glb <path.glb>\n\
            f3d conformance\n\
-           f3d bench analyze <dataset.json> --batch <label> [--format json|markdown] [--bootstrap N] [--seed U64]\n",
+           f3d bench analyze <dataset.json> --batch <label> [--protocol <protocol.json>] [--format json|markdown] [--bootstrap N] [--seed U64]\n",
     )
 }
 
@@ -1163,5 +1224,151 @@ mod tests {
 
         let bad = run_cli(["lower-toon", "--dir-lights", "9"]).expect_err("out of range");
         assert!(matches!(bad, CliError::Usage(_)));
+    }
+
+    #[test]
+    fn cli_bench_refuses_scored_batch_with_unset_protocol_budgets() {
+        let proto = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../benchmarks/protocol-v1.json");
+        let ds_path = std::env::temp_dir().join("f3d_cli_protocol_dry_run.json");
+        let dataset = serde_json::json!({
+            "schema_version": 1,
+            "batch_label": "scored-2026",
+            "stratum": "macos-apple-m5-ultra-chrome",
+            "required_cells": ["H1"],
+            "cells": [{
+                "cell_id": "H1",
+                "workload": "webgpu_performance_renderbundle",
+                "is_control": false,
+                "reference_config": {
+                    "width": 640, "height": 480, "dpr_x100": 100, "max_in_flight": 2,
+                    "upstream_commit": PINNED_UPSTREAM_COMMIT,
+                    "example_blob": "b1257ed85305bc810e2b64f1a4390671b5fedc6a",
+                    "browser": "chrome-159", "visual_preset": "parity",
+                    "is_fallback_adapter": false, "route": "r0"
+                },
+                "candidate_config": {
+                    "width": 640, "height": 480, "dpr_x100": 100, "max_in_flight": 2,
+                    "upstream_commit": PINNED_UPSTREAM_COMMIT,
+                    "example_blob": "b1257ed85305bc810e2b64f1a4390671b5fedc6a",
+                    "browser": "chrome-159", "visual_preset": "parity",
+                    "is_fallback_adapter": false, "route": "cand"
+                },
+                "blocks": [
+                    {"block_index": 0, "order": "ref-first", "warmup_frames": 60, "ref_completed_frames": 240, "ref_elapsed_ms": 4000.0, "cand_completed_frames": 240, "cand_elapsed_ms": 4000.0, "cand_failed": false},
+                    {"block_index": 1, "order": "cand-first", "warmup_frames": 60, "ref_completed_frames": 240, "ref_elapsed_ms": 4000.0, "cand_completed_frames": 240, "cand_elapsed_ms": 4000.0, "cand_failed": false}
+                ]
+            }]
+        });
+        fs::write(&ds_path, serde_json::to_string(&dataset).unwrap()).unwrap();
+        let err = run_cli([
+            "bench",
+            "analyze",
+            ds_path.to_str().unwrap(),
+            "--batch",
+            "scored-2026",
+            "--protocol",
+            proto.to_str().unwrap(),
+        ])
+        .expect_err("scored batch against unset v1.1 budgets must be refused");
+        assert!(
+            matches!(&err, CliError::BenchFailed(msg) if msg.contains("refusing scored batch") && msg.contains("unset artifact budgets")),
+            "unexpected error: {err}"
+        );
+        let _ = fs::remove_file(&ds_path);
+    }
+
+    #[test]
+    fn cli_bench_ref_vs_ref_dry_run_intervals_contain_one() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let proto = root.join("benchmarks/protocol-v1.json");
+        let sel_path = root.join("benchmarks/references/selection-v1.json");
+        let sel: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&sel_path).unwrap()).unwrap();
+        let mut required_cells = Vec::new();
+        let mut cells = Vec::new();
+        for (id, entry) in sel["cases"].as_object().unwrap() {
+            required_cells.push(id.clone());
+            let r0 = entry["published_configurations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["tier"] == "R0")
+                .unwrap();
+            let fps: Vec<f64> = r0["block_fps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_f64().unwrap())
+                .collect();
+            let mut blocks = Vec::new();
+            for i in 0..6usize {
+                let f_ref = fps[i % fps.len()];
+                let f_cand = fps[(i + 1) % fps.len()];
+                blocks.push(serde_json::json!({
+                    "block_index": i,
+                    "order": if i % 2 == 0 { "ref-first" } else { "cand-first" },
+                    "warmup_frames": 60,
+                    "ref_completed_frames": 240,
+                    "ref_elapsed_ms": 240_000.0 / f_ref,
+                    "cand_completed_frames": 240,
+                    "cand_elapsed_ms": 240_000.0 / f_cand,
+                    "cand_failed": false
+                }));
+            }
+            let cfg = serde_json::json!({
+                "width": 640, "height": 480, "dpr_x100": 100, "max_in_flight": 2,
+                "upstream_commit": PINNED_UPSTREAM_COMMIT,
+                "example_blob": r0["sha1"].as_str().unwrap(),
+                "browser": "chrome-159-m5-ultra", "visual_preset": "parity",
+                "is_fallback_adapter": false, "route": "reference-r0"
+            });
+            cells.push(serde_json::json!({
+                "cell_id": id,
+                "workload": entry["name"].as_str().unwrap(),
+                "is_control": false,
+                "reference_config": cfg,
+                "candidate_config": cfg,
+                "blocks": blocks
+            }));
+        }
+        let ds_path = std::env::temp_dir().join("f3d_cli_ref_vs_ref_dry_run.json");
+        let ds = serde_json::json!({
+            "schema_version": 1,
+            "batch_label": "dry-run-ref-vs-ref",
+            "stratum": "macos-apple-m5-ultra-chrome",
+            "required_cells": required_cells,
+            "cells": cells
+        });
+        fs::write(&ds_path, serde_json::to_string(&ds).unwrap()).unwrap();
+        let out = run_cli([
+            "bench",
+            "analyze",
+            ds_path.to_str().unwrap(),
+            "--batch",
+            "dry-run-ref-vs-ref",
+            "--protocol",
+            proto.to_str().unwrap(),
+        ])
+        .expect("dry-run ref-vs-ref must succeed");
+        let _ = fs::remove_file(&ds_path);
+        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let gm = &parsed["stratum_geomean"];
+        let gm_lo = gm["ci_low"].as_f64().unwrap();
+        let gm_hi = gm["ci_high"].as_f64().unwrap();
+        assert!(
+            gm_lo <= 1.0 && gm_hi >= 1.0,
+            "stratum geomean 95% CI [{gm_lo}, {gm_hi}] must contain 1.0"
+        );
+        for cell in parsed["cells"].as_array().unwrap() {
+            let lo = cell["ci_low"].as_f64().unwrap();
+            let hi = cell["ci_high"].as_f64().unwrap();
+            assert!(
+                lo <= 1.0 && hi >= 1.0,
+                "cell {} 95% CI [{lo}, {hi}] must contain 1.0",
+                cell["cell_id"]
+            );
+        }
+        println!("F3D_DRY_RUN_JSON_BEGIN\n{out}\nF3D_DRY_RUN_JSON_END");
     }
 }

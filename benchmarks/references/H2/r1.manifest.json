@@ -1,0 +1,38 @@
+{
+  "schema_version": "1.0.0",
+  "case_id": "H2",
+  "name": "webgl_marchingcubes",
+  "r0_entry": "upstream/three.js/examples/webgl_marchingcubes.html",
+  "r0_blob_sha1": "c969d0b5ca1e0aa57eed7f0a5fee7b1d01378a1c",
+  "r1_entry": "benchmarks/references/H2/r1.html",
+  "r1_status": "authored",
+  "r2_status": "missing-reference",
+  "r2_reason": "H2 exposes 4 legacy GLSL THREE.ShaderMaterial variants (ToonShader1, ToonShader2, ToonShaderHatching, ToonShaderDotted) plus dynamic material switching across 13 materials. Three.js r186 WebGPURenderer does not execute raw GLSL ShaderMaterial without rewriting those 4 shaders into custom TSL node graphs, which has no upstream r186 equivalent.",
+  "applied_transforms": [
+    {
+      "id": "compile-warmup",
+      "rationale": "Call renderer.compile(scene, camera) once in init() before starting the animation loop."
+    },
+    {
+      "id": "hoist-frame-allocations",
+      "rationale": "Hoist the immutable 7-element rainbow THREE.Color array out of per-frame updateCubes() to module scope to eliminate 7 Color allocations per frame without altering numerical output."
+    },
+    {
+      "id": "frustum-culled-tuning",
+      "rationale": "Set effect.frustumCulled = false because the single centered MarchingCubes mesh stays in view across the OrbitControls camera sweep, avoiding redundant per-frame sphere checks."
+    }
+  ],
+  "explicitly_not_applied": [
+    {
+      "id": "static-geometry-merge",
+      "reason": "MarchingCubes rebuilds dynamic position/normal/uv/color attributes every frame."
+    }
+  ],
+  "observation_contract_checklist": {
+    "preserves_pixels": true,
+    "preserves_geometry_attributes": ["position", "normal", "uv", "color"],
+    "preserves_all_13_materials": true,
+    "preserves_gui_controls": ["floor", "isolation", "numBlobs", "resolution", "speed", "wallx", "wallz"],
+    "preserves_orbit_controls": true
+  }
+}
