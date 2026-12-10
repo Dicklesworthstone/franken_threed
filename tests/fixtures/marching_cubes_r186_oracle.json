@@ -1,0 +1,486 @@
+{
+  "upstream_release": "r186",
+  "upstream_commit": "148ef33ecb6d2502ff796d4554abd1549c95d519",
+  "source_file": "upstream/three.js/examples/jsm/objects/MarchingCubes.js",
+  "node_version": "v26.8.1",
+  "scenarios": [
+    {
+      "label": "h2_res28_uv_color_walls",
+      "resolution": 28,
+      "enable_uvs": true,
+      "enable_colors": true,
+      "flat_shading": false,
+      "isolation": 80,
+      "max_poly_count": 100000,
+      "count": 13509,
+      "draw_range_start": 0,
+      "draw_range_count": 13509,
+      "field_fnv1a64": "6c9401ed0d897695",
+      "palette_fnv1a64": "648d0137fc92576e",
+      "position_fnv1a64": "17fd6a148ee91163",
+      "normal_fnv1a64": "f6050748eb74b3cf",
+      "uv_fnv1a64": "9554c94823c8ef5a",
+      "color_fnv1a64": "67797d509846fc86",
+      "position_samples": [
+        {
+          "index": 0,
+          "bits_hex": "be924925",
+          "value": -0.2857142984867096
+        },
+        {
+          "index": 1,
+          "bits_hex": "bf000000",
+          "value": -0.5
+        },
+        {
+          "index": 2,
+          "bits_hex": "bf272a85",
+          "value": -0.6529925465583801
+        },
+        {
+          "index": 3,
+          "bits_hex": "beb3c5a2",
+          "value": -0.35111719369888306
+        },
+        {
+          "index": 13509,
+          "bits_hex": "3eb6db6e",
+          "value": 0.3571428656578064
+        },
+        {
+          "index": 20263,
+          "bits_hex": "bf124925",
+          "value": -0.5714285969734192
+        },
+        {
+          "index": 27018,
+          "bits_hex": "bf33f8d2",
+          "value": -0.7030154466629028
+        },
+        {
+          "index": 40526,
+          "bits_hex": "3f5b6db7",
+          "value": 0.8571428656578064
+        }
+      ],
+      "normal_samples": [
+        {
+          "index": 0,
+          "bits_hex": "410a5bb1",
+          "value": 8.647385597229004
+        },
+        {
+          "index": 1,
+          "bits_hex": "419800cd",
+          "value": 19.000391006469727
+        },
+        {
+          "index": 2,
+          "bits_hex": "4269b788",
+          "value": 58.429229736328125
+        },
+        {
+          "index": 3,
+          "bits_hex": "41359498",
+          "value": 11.348777770996094
+        },
+        {
+          "index": 13509,
+          "bits_hex": "bd628548",
+          "value": -0.05530288815498352
+        },
+        {
+          "index": 20263,
+          "bits_hex": "41f085b0",
+          "value": 30.065277099609375
+        },
+        {
+          "index": 27018,
+          "bits_hex": "42caac86",
+          "value": 101.33695983886719
+        },
+        {
+          "index": 40526,
+          "bits_hex": "00000000",
+          "value": 0
+        }
+      ],
+      "uv_samples": [
+        {
+          "index": 0,
+          "bits_hex": "be924925",
+          "value": -0.2857142984867096
+        },
+        {
+          "index": 1,
+          "bits_hex": "bf272a85",
+          "value": -0.6529925465583801
+        },
+        {
+          "index": 2,
+          "bits_hex": "beb3c5a2",
+          "value": -0.35111719369888306
+        },
+        {
+          "index": 3,
+          "bits_hex": "bf249249",
+          "value": -0.6428571343421936
+        },
+        {
+          "index": 9006,
+          "bits_hex": "3eb6db6e",
+          "value": 0.3571428656578064
+        },
+        {
+          "index": 13509,
+          "bits_hex": "ba067281",
+          "value": -0.0005128756747581065
+        },
+        {
+          "index": 18012,
+          "bits_hex": "bf33f8d2",
+          "value": -0.7030154466629028
+        },
+        {
+          "index": 27017,
+          "bits_hex": "3f5b6db7",
+          "value": 0.8571428656578064
+        }
+      ],
+      "color_samples": [
+        {
+          "index": 0,
+          "bits_hex": "3a0f1cd6",
+          "value": 0.0005459313979372382
+        },
+        {
+          "index": 1,
+          "bits_hex": "3a0f1cd6",
+          "value": 0.0005459313979372382
+        },
+        {
+          "index": 2,
+          "bits_hex": "00000000",
+          "value": 0
+        },
+        {
+          "index": 3,
+          "bits_hex": "3bdbc127",
+          "value": 0.006706375163048506
+        },
+        {
+          "index": 13509,
+          "bits_hex": "3aabe6e5",
+          "value": 0.0013115076581016183
+        },
+        {
+          "index": 20263,
+          "bits_hex": "3e984849",
+          "value": 0.2974264919757843
+        },
+        {
+          "index": 27018,
+          "bits_hex": "00000000",
+          "value": 0
+        },
+        {
+          "index": 40526,
+          "bits_hex": "00000000",
+          "value": 0
+        }
+      ]
+    },
+    {
+      "label": "res40_flat_blur_negball_setcell",
+      "resolution": 40,
+      "enable_uvs": false,
+      "enable_colors": true,
+      "flat_shading": true,
+      "isolation": 64,
+      "max_poly_count": 120000,
+      "count": 3552,
+      "draw_range_start": 0,
+      "draw_range_count": 3552,
+      "field_fnv1a64": "a51684bcd7957649",
+      "palette_fnv1a64": "9326d7ddf7431612",
+      "position_fnv1a64": "e1dc6d959fb70972",
+      "normal_fnv1a64": "96c630a8b86cd0d0",
+      "uv_fnv1a64": null,
+      "color_fnv1a64": "f5e37dc3f241076d",
+      "position_samples": [
+        {
+          "index": 0,
+          "bits_hex": "be19999a",
+          "value": -0.15000000596046448
+        },
+        {
+          "index": 1,
+          "bits_hex": "bdcccccd",
+          "value": -0.10000000149011612
+        },
+        {
+          "index": 2,
+          "bits_hex": "be51469e",
+          "value": -0.20437094569206238
+        },
+        {
+          "index": 3,
+          "bits_hex": "be19999a",
+          "value": -0.15000000596046448
+        },
+        {
+          "index": 3552,
+          "bits_hex": "3dcccccd",
+          "value": 0.10000000149011612
+        },
+        {
+          "index": 5328,
+          "bits_hex": "bd5da79b",
+          "value": -0.054114919155836105
+        },
+        {
+          "index": 7104,
+          "bits_hex": "be8f4445",
+          "value": -0.27981773018836975
+        },
+        {
+          "index": 10655,
+          "bits_hex": "3e9cb1ed",
+          "value": 0.30604496598243713
+        }
+      ],
+      "normal_samples": [
+        {
+          "index": 0,
+          "bits_hex": "c1569d3e",
+          "value": -13.413389205932617
+        },
+        {
+          "index": 1,
+          "bits_hex": "c1972290",
+          "value": -18.891876220703125
+        },
+        {
+          "index": 2,
+          "bits_hex": "c282a712",
+          "value": -65.32630920410156
+        },
+        {
+          "index": 3,
+          "bits_hex": "c1569d3e",
+          "value": -13.413389205932617
+        },
+        {
+          "index": 3552,
+          "bits_hex": "42316384",
+          "value": 44.34718322753906
+        },
+        {
+          "index": 5328,
+          "bits_hex": "41d4c881",
+          "value": 26.597902297973633
+        },
+        {
+          "index": 7104,
+          "bits_hex": "c256bf90",
+          "value": -53.68707275390625
+        },
+        {
+          "index": 10655,
+          "bits_hex": "4294f9b8",
+          "value": 74.48773193359375
+        }
+      ],
+      "uv_samples": [],
+      "color_samples": [
+        {
+          "index": 0,
+          "bits_hex": "3e28f254",
+          "value": 0.16498690843582153
+        },
+        {
+          "index": 1,
+          "bits_hex": "3f093d85",
+          "value": 0.5360949635505676
+        },
+        {
+          "index": 2,
+          "bits_hex": "3e97a6fa",
+          "value": 0.2961958050727844
+        },
+        {
+          "index": 3,
+          "bits_hex": "3e2f74d9",
+          "value": 0.17134417593479156
+        },
+        {
+          "index": 3552,
+          "bits_hex": "3eabff67",
+          "value": 0.3359329402446747
+        },
+        {
+          "index": 5328,
+          "bits_hex": "3e6e2e7f",
+          "value": 0.23259924352169037
+        },
+        {
+          "index": 7104,
+          "bits_hex": "3e054f3e",
+          "value": 0.1301850974559784
+        },
+        {
+          "index": 10655,
+          "bits_hex": "3ecca8ef",
+          "value": 0.39972636103630066
+        }
+      ],
+      "cell_before_blur_bits": "43164000",
+      "cell_after_blur_bits": "43803ab4"
+    },
+    {
+      "label": "res56_uv_reset_second_frame",
+      "resolution": 56,
+      "enable_uvs": true,
+      "enable_colors": false,
+      "flat_shading": false,
+      "isolation": 95,
+      "max_poly_count": 60000,
+      "count": 22542,
+      "draw_range_start": 0,
+      "draw_range_count": 22542,
+      "field_fnv1a64": "9f49c9f0e2f314f6",
+      "palette_fnv1a64": "a7bc9cf1d6b2988b",
+      "position_fnv1a64": "c026fca1c0a6b196",
+      "normal_fnv1a64": "39e26d88789e6d87",
+      "uv_fnv1a64": "e236ec9218479422",
+      "color_fnv1a64": null,
+      "position_samples": [
+        {
+          "index": 0,
+          "bits_hex": "bf6db6db",
+          "value": -0.9285714030265808
+        },
+        {
+          "index": 1,
+          "bits_hex": "bf3d7155",
+          "value": -0.7400105595588684
+        },
+        {
+          "index": 2,
+          "bits_hex": "bf76db6e",
+          "value": -0.9642857313156128
+        },
+        {
+          "index": 3,
+          "bits_hex": "bf76db6e",
+          "value": -0.9642857313156128
+        },
+        {
+          "index": 22542,
+          "bits_hex": "3df648cd",
+          "value": 0.12025604397058487
+        },
+        {
+          "index": 33813,
+          "bits_hex": "bd924925",
+          "value": -0.0714285746216774
+        },
+        {
+          "index": 45084,
+          "bits_hex": "bec92492",
+          "value": -0.3928571343421936
+        },
+        {
+          "index": 67625,
+          "bits_hex": "3f6db6db",
+          "value": 0.9285714030265808
+        }
+      ],
+      "normal_samples": [
+        {
+          "index": 0,
+          "bits_hex": "00000000",
+          "value": 0
+        },
+        {
+          "index": 1,
+          "bits_hex": "427562f0",
+          "value": 61.34661865234375
+        },
+        {
+          "index": 2,
+          "bits_hex": "00000000",
+          "value": 0
+        },
+        {
+          "index": 3,
+          "bits_hex": "00000000",
+          "value": 0
+        },
+        {
+          "index": 22542,
+          "bits_hex": "c23b6abc",
+          "value": -46.85423278808594
+        },
+        {
+          "index": 33813,
+          "bits_hex": "425a8841",
+          "value": 54.633060455322266
+        },
+        {
+          "index": 45084,
+          "bits_hex": "00000000",
+          "value": 0
+        },
+        {
+          "index": 67625,
+          "bits_hex": "00000000",
+          "value": 0
+        }
+      ],
+      "uv_samples": [
+        {
+          "index": 0,
+          "bits_hex": "bf6db6db",
+          "value": -0.9285714030265808
+        },
+        {
+          "index": 1,
+          "bits_hex": "bf76db6e",
+          "value": -0.9642857313156128
+        },
+        {
+          "index": 2,
+          "bits_hex": "bf76db6e",
+          "value": -0.9642857313156128
+        },
+        {
+          "index": 3,
+          "bits_hex": "bf76db6e",
+          "value": -0.9642857313156128
+        },
+        {
+          "index": 15028,
+          "bits_hex": "3df648cd",
+          "value": 0.12025604397058487
+        },
+        {
+          "index": 22542,
+          "bits_hex": "bd924925",
+          "value": -0.0714285746216774
+        },
+        {
+          "index": 30056,
+          "bits_hex": "bec92492",
+          "value": -0.3928571343421936
+        },
+        {
+          "index": 45083,
+          "bits_hex": "3f6db6db",
+          "value": 0.9285714030265808
+        }
+      ],
+      "color_samples": []
+    }
+  ]
+}

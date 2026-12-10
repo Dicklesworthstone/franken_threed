@@ -12,8 +12,9 @@ description = "Pure-Rust WebGPU megabuffer allocator, persistent staging ring, i
 workspace = true
 
 [features]
-default = ["std"]
+default = ["std", "telemetry"]
 std = ["f3d-core/std", "f3d-graph/std"]
+telemetry = []
 serde = ["dep:serde", "f3d-core/serde", "f3d-graph/serde"]
 
 [dependencies]

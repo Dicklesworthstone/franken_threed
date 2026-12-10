@@ -14,6 +14,7 @@ extern crate alloc;
 pub mod bench_stats;
 pub mod honesty;
 pub mod suite;
+pub mod verify;
 
 #[cfg(feature = "std")]
 pub use bench_stats::{
@@ -27,3 +28,11 @@ pub use honesty::{
     audit_feature_manifest, validate_benchmark_claim,
 };
 pub use suite::{ConformanceCheckResult, ConformanceSuiteReport, run_workspace_conformance_suite};
+pub use verify::{
+    CausalEvent, DiffBounds, ExcludedRegion, FirstDivergence, ImplementationOwner, LifecycleStep,
+    PROTOCOL_V1_MAX_CHANNEL_DIFF, PROTOCOL_V1_MAX_EDGE_MISMATCH_FRACTION,
+    PROTOCOL_V1_MAX_EXCEEDING_FRACTION, PROTOCOL_V1_MAX_MEAN_ABS_DIFF, PixelMismatch, RgbaFrame,
+    TraceDiffReport, TraceDivergence, VerifyCheckpointEvent, VerifyCheckpointInput, VerifyDataset,
+    VerifyError, VerifyLane, VerifyOptions, VerifySummary, VerifyTolerances, VisualDiffMetrics,
+    compare_causal_traces, compare_rgba_frames, render_verify_text, run_equivalence_verification,
+};

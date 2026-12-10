@@ -18,8 +18,9 @@ use f3d_compiler::{
     read_ingested_bundle_json,
 };
 use f3d_conformance::{
-    DEFAULT_BOOTSTRAP_SAMPLES, DEFAULT_BOOTSTRAP_SEED, PairedBenchDataset, analyze_paired_dataset,
-    render_markdown_report, run_workspace_conformance_suite,
+    DEFAULT_BOOTSTRAP_SAMPLES, DEFAULT_BOOTSTRAP_SEED, PairedBenchDataset, VerifyDataset,
+    VerifyLane, VerifyOptions, analyze_paired_dataset, render_markdown_report, render_verify_text,
+    run_equivalence_verification, run_workspace_conformance_suite,
 };
 use f3d_core::capability::DeviceLimits;
 use f3d_core::manifest::{PINNED_UPSTREAM_COMMIT, PINNED_UPSTREAM_RELEASE};
@@ -59,6 +60,13 @@ pub enum CliError {
     BenchFailed(String),
     /// Compiler module-graph ingestion or inspection failed.
     CompilerFailed(String),
+    /// Equivalence verification failed (I/O, invalid dataset/tolerance, or checkpoint divergence).
+    VerifyFailed {
+        /// Number of failing checkpoints (0 for I/O or tolerance-policy refusal).
+        failed: usize,
+        /// Structured diagnostic or JSON/JSONL/text report.
+        report: String,
+    },
     /// Conformance suite reported one or more failing invariants.
     ConformanceFailed {
         /// Number of failed conformance checks.
@@ -76,6 +84,16 @@ impl fmt::Display for CliError {
             Self::AssetFailed(msg) => write!(f, "asset inspection failed: {msg}"),
             Self::BenchFailed(msg) => write!(f, "benchmark analysis failed: {msg}"),
             Self::CompilerFailed(msg) => write!(f, "compiler graph inspection failed: {msg}"),
+            Self::VerifyFailed { failed, report } => {
+                if *failed == 0 {
+                    write!(f, "equivalence verification failed: {report}")
+                } else {
+                    write!(
+                        f,
+                        "{failed} verification checkpoint(s) diverged:\n{report}"
+                    )
+                }
+            }
             Self::ConformanceFailed { failed, report_json } => {
                 write!(f, "{failed} conformance check(s) failed:\n{report_json}")
             }
@@ -244,6 +262,181 @@ fn run_explain(args: &[String]) -> Result<String, CliError> {
     let report: BuildReport = serde_json::from_str(&raw)
         .map_err(|e| CliError::CompilerFailed(format!("invalid BuildReport JSON '{path}': {e}")))?;
     Ok(report.render_text())
+}
+
+fn run_verify(args: &[String]) -> Result<String, CliError> {
+    const USAGE: &str = "usage: f3d verify <dataset.json> [--lane functional|forced-new-backend|exact] [--format json|jsonl|text] [--out-dir <dir>] [--max-channel-diff N] [--max-exceeding-fraction F] [--max-mean-abs-diff F] [--max-edge-mismatch F] [--unscored]";
+
+    let mut dataset_path: Option<String> = None;
+    let mut format = String::from("json");
+    let mut out_dir: Option<String> = None;
+    let mut opts = VerifyOptions::default();
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--lane" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err(CliError::Usage(String::from(
+                        "--lane requires functional|forced-new-backend|exact",
+                    )));
+                };
+                opts.lane = VerifyLane::parse(val).ok_or_else(|| {
+                    CliError::Usage(format!(
+                        "invalid --lane '{val}' (expected functional|forced-new-backend|exact)"
+                    ))
+                })?;
+                i += 2;
+            }
+            "--format" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err(CliError::Usage(String::from(
+                        "--format requires json|jsonl|text",
+                    )));
+                };
+                if val != "json" && val != "jsonl" && val != "text" {
+                    return Err(CliError::Usage(format!(
+                        "invalid --format '{val}' (expected json|jsonl|text)"
+                    )));
+                }
+                format = val.clone();
+                i += 2;
+            }
+            "--out-dir" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err(CliError::Usage(String::from(
+                        "--out-dir requires a directory path",
+                    )));
+                };
+                out_dir = Some(val.clone());
+                i += 2;
+            }
+            "--max-channel-diff" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err(CliError::Usage(String::from(
+                        "--max-channel-diff requires an integer 0..=255",
+                    )));
+                };
+                opts.tolerances.max_channel_diff = val.parse::<u8>().map_err(|_| {
+                    CliError::Usage(format!("invalid --max-channel-diff '{val}'"))
+                })?;
+                i += 2;
+            }
+            "--max-exceeding-fraction" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err(CliError::Usage(String::from(
+                        "--max-exceeding-fraction requires a float in [0.0, 1.0]",
+                    )));
+                };
+                opts.tolerances.max_exceeding_pixel_fraction =
+                    val.parse::<f64>().map_err(|_| {
+                        CliError::Usage(format!("invalid --max-exceeding-fraction '{val}'"))
+                    })?;
+                i += 2;
+            }
+            "--max-mean-abs-diff" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err(CliError::Usage(String::from(
+                        "--max-mean-abs-diff requires a non-negative float",
+                    )));
+                };
+                opts.tolerances.max_mean_abs_diff = val.parse::<f64>().map_err(|_| {
+                    CliError::Usage(format!("invalid --max-mean-abs-diff '{val}'"))
+                })?;
+                i += 2;
+            }
+            "--max-edge-mismatch" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err(CliError::Usage(String::from(
+                        "--max-edge-mismatch requires a float in [0.0, 1.0]",
+                    )));
+                };
+                opts.tolerances.max_edge_mismatch_fraction = val.parse::<f64>().map_err(|_| {
+                    CliError::Usage(format!("invalid --max-edge-mismatch '{val}'"))
+                })?;
+                i += 2;
+            }
+            "--unscored" => {
+                opts.unscored = true;
+                i += 1;
+            }
+            other if other.starts_with('-') => {
+                return Err(CliError::Usage(format!("unknown flag '{other}'")));
+            }
+            path => {
+                if dataset_path.is_some() {
+                    return Err(CliError::Usage(String::from(USAGE)));
+                }
+                dataset_path = Some(path.to_string());
+                i += 1;
+            }
+        }
+    }
+
+    let Some(path) = dataset_path else {
+        return Err(CliError::Usage(String::from(USAGE)));
+    };
+    let raw = fs::read_to_string(&path).map_err(|e| CliError::VerifyFailed {
+        failed: 0,
+        report: format!("failed to read '{path}': {e}"),
+    })?;
+    let dataset: VerifyDataset =
+        serde_json::from_str(&raw).map_err(|e| CliError::VerifyFailed {
+            failed: 0,
+            report: format!("invalid VerifyDataset JSON '{path}': {e}"),
+        })?;
+    let summary = run_equivalence_verification(&dataset, &opts).map_err(|e| {
+        CliError::VerifyFailed {
+            failed: 0,
+            report: format!("{e}"),
+        }
+    })?;
+
+    let mut jsonl = String::new();
+    for ev in &summary.events {
+        let line = serde_json::to_string(ev).map_err(|e| CliError::VerifyFailed {
+            failed: 0,
+            report: format!("JSONL serialization error: {e}"),
+        })?;
+        jsonl.push_str(&line);
+        jsonl.push('\n');
+    }
+    let summary_json = serde_json::to_string_pretty(&summary).map_err(|e| CliError::VerifyFailed {
+        failed: 0,
+        report: format!("summary serialization error: {e}"),
+    })?;
+
+    if let Some(dir) = out_dir {
+        let dir_path = Path::new(&dir);
+        fs::create_dir_all(dir_path).map_err(|e| CliError::VerifyFailed {
+            failed: 0,
+            report: format!("failed to create --out-dir '{dir}': {e}"),
+        })?;
+        fs::write(dir_path.join("events.jsonl"), &jsonl).map_err(|e| CliError::VerifyFailed {
+            failed: 0,
+            report: format!("failed to write events.jsonl in '{dir}': {e}"),
+        })?;
+        fs::write(dir_path.join("summary.json"), &summary_json).map_err(|e| {
+            CliError::VerifyFailed {
+                failed: 0,
+                report: format!("failed to write summary.json in '{dir}': {e}"),
+            }
+        })?;
+    }
+
+    let rendered = match format.as_str() {
+        "jsonl" => jsonl,
+        "text" => render_verify_text(&summary),
+        _ => summary_json,
+    };
+
+    if !summary.all_passed {
+        return Err(CliError::VerifyFailed {
+            failed: summary.failed_checkpoints,
+            report: rendered,
+        });
+    }
+    Ok(rendered)
 }
 
 fn load_shader_chunks_dir(dir: &Path) -> Result<ChunkTable, CliError> {
@@ -839,6 +1032,7 @@ where
         "lower-toon" => run_lower_toon(&items[1..]),
         "inspect-graph" => run_inspect_graph(&items[1..]),
         "explain" => run_explain(&items[1..]),
+        "verify" => run_verify(&items[1..]),
         "bench" => {
             if items.get(1).map(String::as_str) != Some("analyze") {
                 return Err(CliError::Usage(String::from(
@@ -1523,5 +1717,153 @@ mod tests {
             run_cli(["inspect-graph", h2.to_str().unwrap(), "--format", "xml"]),
             Err(CliError::Usage(_))
         ));
+    }
+
+    #[test]
+    fn cli_verify_enforces_visual_causal_lifecycle_lane_and_unscored_rules() {
+        let make_frame = |w: u32, h: u32, r: u8, g: u8, b: u8| -> serde_json::Value {
+            let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+            for _ in 0..(w * h) {
+                rgba.extend_from_slice(&[r, g, b, 255]);
+            }
+            serde_json::json!({ "width": w, "height": h, "rgba": rgba })
+        };
+
+        // 16x16 frame with a 4x4 HUD region at (0,0) excluded; HUD differs completely,
+        // non-HUD differs by 2 (within Protocol v1 max_channel_diff=4).
+        let exp = make_frame(16, 16, 100, 120, 140);
+        let mut obs_rgba = vec![0u8; 16 * 16 * 4];
+        for y in 0..16u32 {
+            for x in 0..16u32 {
+                let idx = ((y * 16 + x) * 4) as usize;
+                if x < 4 && y < 4 {
+                    obs_rgba[idx..idx + 4].copy_from_slice(&[255, 0, 255, 255]);
+                } else {
+                    obs_rgba[idx..idx + 4].copy_from_slice(&[102, 120, 139, 255]);
+                }
+            }
+        }
+        let obs = serde_json::json!({ "width": 16, "height": 16, "rgba": obs_rgba });
+
+        let ds = serde_json::json!({
+            "case_id": "h2-marching-cubes-synthetic",
+            "original_ref": "./examples/h2/index.html",
+            "candidate_ref": "./dist/h2.html",
+            "harness_seed": 42,
+            "host_capability": "chrome-159-dawn-metal3",
+            "checkpoints": [{
+                "checkpoint_id": "cp-frame-60",
+                "logical_time_ms": 1000,
+                "execution_route": "SpecializedWebGpu",
+                "implementation_owner": "NewRust",
+                "expected_frame": exp,
+                "observed_frame": obs,
+                "excluded_regions": [{ "x": 0, "y": 0, "width": 4, "height": 4, "reason": "FPS diagnostic HUD" }],
+                "expected_trace": [
+                    { "id": "e1", "kind": "control.change", "causal_parents": [], "state_key": "resolution", "state_value": "28" },
+                    { "id": "e2", "kind": "render.commit", "causal_parents": ["e1"], "state_key": "drawRange.count", "state_value": "13509" }
+                ],
+                "observed_trace": [
+                    { "id": "e1", "kind": "control.change", "causal_parents": [], "state_key": "resolution", "state_value": "28" },
+                    { "id": "e2", "kind": "render.commit", "causal_parents": ["e1"], "state_key": "drawRange.count", "state_value": "13509" }
+                ],
+                "lifecycle_steps": [
+                    { "step_name": "resize", "executed": true, "passed": true, "detail": "ok" },
+                    { "step_name": "dispose", "executed": true, "passed": true, "detail": "0 leaks" }
+                ]
+            }]
+        });
+
+        let tmp_dir = std::env::temp_dir().join(format!("f3d_verify_cli_test_{}", std::process::id()));
+        let ds_path = tmp_dir.join("dataset_pass.json");
+        let out_dir = tmp_dir.join("out");
+        fs::create_dir_all(&tmp_dir).unwrap();
+        fs::write(&ds_path, serde_json::to_string(&ds).unwrap()).unwrap();
+
+        let pass_out = run_cli([
+            "verify",
+            ds_path.to_str().unwrap(),
+            "--lane",
+            "forced-new-backend",
+            "--out-dir",
+            out_dir.to_str().unwrap(),
+        ])
+        .expect("matching H2 checkpoint must pass forced-new-backend");
+        let parsed: serde_json::Value = serde_json::from_str(&pass_out).unwrap();
+        assert_eq!(parsed["all_passed"], true);
+        assert_eq!(parsed["unscored"], false);
+        assert_eq!(parsed["events"][0]["visual"]["excluded_pixels"], 16);
+        assert!(out_dir.join("events.jsonl").exists());
+        assert!(out_dir.join("summary.json").exists());
+
+        // Loosening tolerance without --unscored MUST be refused.
+        let refused = run_cli([
+            "verify",
+            ds_path.to_str().unwrap(),
+            "--max-channel-diff",
+            "12",
+        ]);
+        assert!(
+            matches!(refused, Err(CliError::VerifyFailed { failed: 0, ref report }) if report.contains("--unscored")),
+            "expected unlabeled tolerance refusal, got {refused:?}"
+        );
+
+        // Loosening tolerance WITH --unscored succeeds and stamps unscored=true.
+        let unscored_out = run_cli([
+            "verify",
+            ds_path.to_str().unwrap(),
+            "--max-channel-diff",
+            "12",
+            "--unscored",
+            "--format",
+            "jsonl",
+        ])
+        .expect("explicit --unscored tolerance override must run");
+        let first_line: serde_json::Value =
+            serde_json::from_str(unscored_out.lines().next().unwrap()).unwrap();
+        assert_eq!(first_line["unscored"], true);
+
+        // Perturbed pixel region (delta=40 at (8,8)) MUST fail non-zero with coordinates.
+        let mut ds_pix = ds.clone();
+        let arr = ds_pix["checkpoints"][0]["observed_frame"]["rgba"]
+            .as_array_mut()
+            .unwrap();
+        let p_idx = ((8 * 16 + 8) * 4) as usize;
+        arr[p_idx] = serde_json::json!(180);
+        let pix_path = tmp_dir.join("dataset_pixel_fail.json");
+        fs::write(&pix_path, serde_json::to_string(&ds_pix).unwrap()).unwrap();
+        let pix_err = run_cli(["verify", pix_path.to_str().unwrap(), "--format", "text"]);
+        assert!(
+            matches!(pix_err, Err(CliError::VerifyFailed { failed: 1, ref report }) if report.contains("(8, 8)") && report.contains("[visual]")),
+            "expected visual failure at (8, 8), got {pix_err:?}"
+        );
+
+        // Reordered causal event (e2 before parent e1) MUST fail with causal_order_violation.
+        let mut ds_trace = ds.clone();
+        ds_trace["checkpoints"][0]["observed_trace"] = serde_json::json!([
+            { "id": "e2", "kind": "render.commit", "causal_parents": ["e1"], "state_key": "drawRange.count", "state_value": "13509" },
+            { "id": "e1", "kind": "control.change", "causal_parents": [], "state_key": "resolution", "state_value": "28" }
+        ]);
+        let trace_path = tmp_dir.join("dataset_trace_fail.json");
+        fs::write(&trace_path, serde_json::to_string(&ds_trace).unwrap()).unwrap();
+        let trace_err = run_cli(["verify", trace_path.to_str().unwrap(), "--format", "text"]);
+        assert!(
+            matches!(trace_err, Err(CliError::VerifyFailed { failed: 1, ref report }) if report.contains("causal_order_violation")),
+            "expected causal order failure, got {trace_err:?}"
+        );
+
+        // Skipped lifecycle step MUST fail with dispose:skipped.
+        let mut ds_life = ds.clone();
+        ds_life["checkpoints"][0]["lifecycle_steps"][1]["executed"] = serde_json::json!(false);
+        let life_path = tmp_dir.join("dataset_life_fail.json");
+        fs::write(&life_path, serde_json::to_string(&ds_life).unwrap()).unwrap();
+        let life_err = run_cli(["verify", life_path.to_str().unwrap(), "--format", "text"]);
+        assert!(
+            matches!(life_err, Err(CliError::VerifyFailed { failed: 1, ref report }) if report.contains("dispose:skipped")),
+            "expected skipped lifecycle failure, got {life_err:?}"
+        );
+
+        // Clean up temp test files only inside std::env::temp_dir().
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

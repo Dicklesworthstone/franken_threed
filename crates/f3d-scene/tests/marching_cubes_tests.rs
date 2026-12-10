@@ -1,0 +1,318 @@
+//! Differential bit-exactness and contract tests for `f3d_scene::MarchingCubesKernel`
+//! against pinned Three.js r186 (`148ef33ecb6d2502ff796d4554abd1549c95d519`)
+//! `examples/jsm/objects/MarchingCubes.js` (`F3D-09.1` / `fb3.1`).
+
+use f3d_math::{Sphere, Vector3};
+use f3d_scene::{AttributeDirtyFlags, DrawRange, MarchingCubesKernel};
+use serde::Deserialize;
+
+#[derive(Deserialize)]
+struct SampleBit {
+    index: usize,
+    bits_hex: String,
+}
+
+#[derive(Deserialize)]
+struct OracleScenario {
+    label: String,
+    resolution: usize,
+    enable_uvs: bool,
+    enable_colors: bool,
+    flat_shading: bool,
+    isolation: f64,
+    max_poly_count: usize,
+    count: usize,
+    draw_range_start: usize,
+    draw_range_count: usize,
+    field_fnv1a64: String,
+    palette_fnv1a64: String,
+    position_fnv1a64: String,
+    normal_fnv1a64: String,
+    uv_fnv1a64: Option<String>,
+    color_fnv1a64: Option<String>,
+    position_samples: Vec<SampleBit>,
+    normal_samples: Vec<SampleBit>,
+    uv_samples: Vec<SampleBit>,
+    color_samples: Vec<SampleBit>,
+    cell_before_blur_bits: Option<String>,
+    cell_after_blur_bits: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct OracleFile {
+    upstream_release: String,
+    upstream_commit: String,
+    scenarios: Vec<OracleScenario>,
+}
+
+fn fnv1a64_f32(slice: &[f32]) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &v in slice {
+        for b in v.to_le_bytes() {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    format!("{hash:016x}")
+}
+
+fn assert_samples_exact(kind: &str, label: &str, data: &[f32], samples: &[SampleBit]) {
+    for s in samples {
+        let got_hex = format!("{:08x}", data[s.index].to_bits());
+        assert_eq!(
+            got_hex, s.bits_hex,
+            "[{label}] {kind}[{}] bit mismatch (got {} = {}, expected 0x{})",
+            s.index, got_hex, data[s.index], s.bits_hex
+        );
+    }
+}
+
+fn assert_matches_oracle(mc: &MarchingCubesKernel, oracle: &OracleScenario) {
+    assert_eq!(mc.resolution, oracle.resolution, "[{}]", oracle.label);
+    assert_eq!(mc.count(), oracle.count, "[{}] count", oracle.label);
+    assert_eq!(
+        mc.draw_range(),
+        DrawRange {
+            start: oracle.draw_range_start,
+            count: oracle.draw_range_count,
+        },
+        "[{}] draw_range",
+        oracle.label
+    );
+    assert_eq!(
+        mc.dirty_flags(),
+        AttributeDirtyFlags {
+            position: true,
+            normal: true,
+            uv: oracle.enable_uvs,
+            color: oracle.enable_colors,
+        },
+        "[{}] dirty_flags",
+        oracle.label
+    );
+    assert_eq!(
+        mc.bounding_sphere(),
+        Sphere::new(Vector3::new(0.0, 0.0, 0.0), 1.0)
+    );
+
+    assert_eq!(
+        fnv1a64_f32(mc.field()),
+        oracle.field_fnv1a64,
+        "[{}] field FNV-1a64 mismatch",
+        oracle.label
+    );
+    assert_eq!(
+        fnv1a64_f32(mc.palette()),
+        oracle.palette_fnv1a64,
+        "[{}] palette FNV-1a64 mismatch",
+        oracle.label
+    );
+    assert_samples_exact("position", &oracle.label, mc.active_positions(), &oracle.position_samples);
+    assert_samples_exact("normal", &oracle.label, mc.active_normals(), &oracle.normal_samples);
+    assert_eq!(
+        fnv1a64_f32(mc.active_positions()),
+        oracle.position_fnv1a64,
+        "[{}] positionArray FNV-1a64 mismatch",
+        oracle.label
+    );
+    assert_eq!(
+        fnv1a64_f32(mc.active_normals()),
+        oracle.normal_fnv1a64,
+        "[{}] normalArray FNV-1a64 mismatch",
+        oracle.label
+    );
+
+    if let Some(ref exp_uv) = oracle.uv_fnv1a64 {
+        assert_samples_exact("uv", &oracle.label, mc.active_uvs(), &oracle.uv_samples);
+        assert_eq!(
+            fnv1a64_f32(mc.active_uvs()),
+            *exp_uv,
+            "[{}] uvArray FNV-1a64 mismatch",
+            oracle.label
+        );
+    } else {
+        assert!(mc.uv_array().is_empty());
+    }
+
+    if let Some(ref exp_col) = oracle.color_fnv1a64 {
+        assert_samples_exact("color", &oracle.label, mc.active_colors(), &oracle.color_samples);
+        assert_eq!(
+            fnv1a64_f32(mc.active_colors()),
+            *exp_col,
+            "[{}] colorArray FNV-1a64 mismatch",
+            oracle.label
+        );
+    } else {
+        assert!(mc.color_array().is_empty());
+    }
+}
+
+fn load_oracle() -> OracleFile {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/marching_cubes_r186_oracle.json"
+    );
+    let raw = std::fs::read_to_string(path).expect("oracle json must exist");
+    let parsed: OracleFile = serde_json::from_str(&raw).expect("valid oracle json");
+    assert_eq!(parsed.upstream_release, "r186");
+    assert_eq!(
+        parsed.upstream_commit,
+        "148ef33ecb6d2502ff796d4554abd1549c95d519"
+    );
+    parsed
+}
+
+#[test]
+fn bit_exact_differential_scenario_1_h2_res28_uv_color_walls() {
+    let oracle_file = load_oracle();
+    let oracle = &oracle_file.scenarios[0];
+    assert_eq!(oracle.label, "h2_res28_uv_color_walls");
+
+    let mut mc = MarchingCubesKernel::new(
+        oracle.resolution,
+        oracle.enable_uvs,
+        oracle.enable_colors,
+        oracle.max_poly_count,
+    );
+    mc.isolation = oracle.isolation;
+    mc.reset();
+
+    let numblobs = 10usize;
+    let time = 1.25_f64;
+    let subtract = 12.0_f64;
+    let strength = 1.2 / (((numblobs as f64).sqrt() - 1.0) / 4.0 + 1.0);
+    let rainbow: [[f64; 3]; 6] = [
+        [1.0, 0.0, 0.0],
+        [1.0, 0.5, 0.0],
+        [1.0, 1.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [0.5, 0.0, 1.0],
+    ];
+
+    for i in 0..numblobs {
+        let i_f = i as f64;
+        let ballx = (i_f + 1.26 * time * (1.03 + 0.5 * (0.21 * i_f).cos())).sin() * 0.27 + 0.5;
+        let bally = (i_f + 1.12 * time * (1.22 + 0.1424 * i_f).cos())
+            .cos()
+            .abs()
+            * 0.77;
+        let ballz = (i_f + 1.32 * time * 0.1 * (0.92 + 0.53 * i_f).sin()).cos() * 0.27 + 0.5;
+        let color = if i % 3 == 0 {
+            None
+        } else {
+            Some(rainbow[i % rainbow.len()])
+        };
+        mc.add_ball(ballx, bally, ballz, strength, subtract, color);
+    }
+    mc.add_plane_y(2.0, 12.0);
+    mc.add_plane_x(2.0, 12.0);
+    mc.add_plane_z(2.0, 12.0);
+
+    let report = mc.update(oracle.flat_shading);
+    assert!(!report.buffer_overflowed);
+    assert_matches_oracle(&mc, oracle);
+}
+
+#[test]
+fn bit_exact_differential_scenario_2_res40_flat_blur_negball_setcell() {
+    let oracle_file = load_oracle();
+    let oracle = &oracle_file.scenarios[1];
+    assert_eq!(oracle.label, "res40_flat_blur_negball_setcell");
+
+    let mut mc = MarchingCubesKernel::new(
+        oracle.resolution,
+        oracle.enable_uvs,
+        oracle.enable_colors,
+        oracle.max_poly_count,
+    );
+    mc.isolation = oracle.isolation;
+    mc.reset();
+
+    mc.add_ball(0.45, 0.5, 0.5, 0.9, 12.0, Some([0.2, 0.8, 0.4]));
+    mc.add_ball(0.58, 0.52, 0.48, -0.35, 10.0, Some([0.9, 0.1, 0.2]));
+    mc.add_ball(0.5, 0.35, 0.55, 0.7, 11.0, None);
+    mc.set_cell(20, 20, 20, 150.25);
+
+    let cell_before = mc.get_cell(20, 20, 20).expect("in-bounds cell");
+    assert_eq!(
+        format!("{:08x}", cell_before.to_bits()),
+        oracle.cell_before_blur_bits.as_deref().unwrap()
+    );
+
+    mc.blur(1.0);
+    let cell_after = mc.get_cell(20, 20, 20).expect("in-bounds cell");
+    assert_eq!(
+        format!("{:08x}", cell_after.to_bits()),
+        oracle.cell_after_blur_bits.as_deref().unwrap()
+    );
+
+    let report = mc.update(oracle.flat_shading);
+    assert!(!report.buffer_overflowed);
+    assert_matches_oracle(&mc, oracle);
+}
+
+#[test]
+fn bit_exact_differential_scenario_3_res56_uv_reset_second_frame() {
+    let oracle_file = load_oracle();
+    let oracle = &oracle_file.scenarios[2];
+    assert_eq!(oracle.label, "res56_uv_reset_second_frame");
+
+    let mut mc = MarchingCubesKernel::new(
+        oracle.resolution,
+        oracle.enable_uvs,
+        oracle.enable_colors,
+        oracle.max_poly_count,
+    );
+    mc.isolation = oracle.isolation;
+    mc.reset();
+    mc.add_ball(0.5, 0.5, 0.5, 1.1, 12.0, None);
+    mc.update(oracle.flat_shading);
+
+    // Frame 2 after reset()
+    mc.reset();
+    mc.add_ball(0.38, 0.48, 0.52, 0.85, 12.0, None);
+    mc.add_ball(0.62, 0.52, 0.46, 0.85, 12.0, None);
+    mc.add_plane_y(1.8, 12.0);
+    let report = mc.update(oracle.flat_shading);
+    assert!(!report.buffer_overflowed);
+    assert_matches_oracle(&mc, oracle);
+}
+
+#[test]
+fn copy_outputs_preserves_host_buffer_identity_and_handles_overflow_safely() {
+    let mut mc = MarchingCubesKernel::new(20, true, true, 16);
+    mc.reset();
+    mc.add_ball(0.5, 0.5, 0.5, 1.0, 12.0, Some([0.3, 0.6, 0.9]));
+    let report = mc.update(false);
+
+    // 20^3 blob emits far more than 16 triangles -> overflow flag set, zero panic.
+    assert!(report.buffer_overflowed);
+    assert!(report.vertex_count > 16 * 3);
+    assert_eq!(mc.active_positions().len(), 16 * 9);
+    assert_eq!(mc.active_uvs().len(), 16 * 6);
+
+    // Copy into fixed caller-owned host slices (preserving host TypedArray identity).
+    let mut host_pos = vec![0.0_f32; 16 * 9];
+    let mut host_norm = vec![0.0_f32; 16 * 9];
+    let mut host_uv = vec![0.0_f32; 16 * 6];
+    let mut host_col = vec![0.0_f32; 16 * 9];
+    let pos_ptr = host_pos.as_ptr();
+
+    let copied_verts = mc.copy_outputs_to_host(
+        &mut host_pos,
+        &mut host_norm,
+        Some(&mut host_uv),
+        Some(&mut host_col),
+    );
+    assert_eq!(copied_verts, 16 * 3);
+    assert_eq!(host_pos.as_ptr(), pos_ptr);
+    assert_eq!(host_pos.as_slice(), mc.active_positions());
+    assert_eq!(host_norm.as_slice(), mc.active_normals());
+    assert_eq!(host_uv.as_slice(), mc.active_uvs());
+    assert_eq!(host_col.as_slice(), mc.active_colors());
+
+    // Out-of-bounds set_cell / get_cell do not panic.
+    mc.set_cell(999, 999, 999, 42.0);
+    assert_eq!(mc.get_cell(999, 999, 999), None);
+}

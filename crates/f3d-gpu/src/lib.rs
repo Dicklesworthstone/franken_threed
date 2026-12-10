@@ -20,6 +20,7 @@ pub mod indirect_cull;
 pub mod megabuffer;
 pub mod resources;
 pub mod staging_ring;
+pub mod telemetry;
 
 pub use aliasing::{
     AliasingError, AliasingPlan, PhysicalTextureSlot, TextureDescriptor, TextureLifetimeKind,
@@ -46,3 +47,8 @@ pub use resources::{
     ResourceId, ResourceLifecycleState, ThreePoolMemoryBudgets,
 };
 pub use staging_ring::{StagingRing, StagingRingError, StagingSlice};
+pub use telemetry::{
+    F3D_HOST_TELEMETRY_GLOBAL, F3D_TELEMETRY_NAMESPACE, F3dActualGpuCounters, FrameTelemetryEntry,
+    GpuTimestampCapability, GpuTimestampUnavailableReason, GpuTimingSample, SourceLogicalInfo,
+    TelemetryMeasurementKind, TelemetryRing, TelemetrySamplingMode,
+};
