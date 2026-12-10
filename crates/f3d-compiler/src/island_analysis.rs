@@ -671,8 +671,15 @@ pub fn analyze_islands(ir: &mut SemanticIr) -> IslandAnalysisReport {
             }
         }
 
-        // Inspect function-level effects.
-        for &eff_id in &func_effects {
+        // Inspect function-level effects (both `func.effects` and any `ir.effects` entries
+        // referencing this function directly so spans are never dropped).
+        let mut all_func_effects = func_effects;
+        for (eid, eff) in ir.effects.iter() {
+            if eff.function == Some(fid) && !all_func_effects.contains(&eid) {
+                all_func_effects.push(eid);
+            }
+        }
+        for &eff_id in &all_func_effects {
             if let Some(eff) = ir.effects.get(eff_id) {
                 match &eff.kind {
                     EffectKind::PureNumeric => {

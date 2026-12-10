@@ -49,6 +49,19 @@ f3d-core, f3d-scene, f3d-shader, f3d-graph <- f3d-compiler <- f3d-cli, f3d-confo
   `RoutePlan`, `analyze_application_routes`, plus construction-site analysis
   `SiteRouteClass::{NewBackendEligible, ExactRequired}`, `SiteRouteReason`,
   `RendererSiteDecision`, `classify_renderer_sites`.
+- **`guards`**: `GuardKind`, `GuardCheck` (`non_trapping: true`), `MaterializationBoundary`,
+  `MaterializationPlan`, `DeoptPlan`, calibrated `CostModelConstants` (from `evidence/03.4/` &
+  `evidence/03.5/`), `CostModelDecision` (`structural_estimate_only: true`), `DualEmissionPlan`,
+  `synthesize_guard_plan`, and executable `GuardRuntimeState` proving zero double-execution.
+- **`sync_contract`**: `SyncViolationKind`, `SyncViolation`, `CommitStrategy`
+  (`ScratchThenBulkCommit` vs `PerElementSourceOrderCommit`), `CancellationLatencyBound`,
+  `verify_synchronous_island`, and `execute_with_commit_strategy`.
+- **`kernel_emit`**: `GeneratedSourceMapEntry`, `GeneratedCodeSummary`, `EmittedKernelBundle`,
+  and `emit_application_kernels` emitting `#![forbid(unsafe_code)]` build-cache Rust kernels +
+  static `eval`-free JS host glue with source maps.
+- **`report`**: `BUILD_REPORT_SCHEMA_VERSION = "1.0.0"`, `BarrierCategory`, `BarrierReportEntry`,
+  `BuildReport`, `build_compiler_report`, and deterministic `BuildReport::render_text()` backing
+  `f3d inspect-graph` and `f3d explain`.
 - **`codegen`**: `MaterialSpec`, `CompiledPipeline`, `CompiledAppArtifact`,
   `CompilerError`, `compile_specialized_app`.
 
@@ -135,6 +148,14 @@ guarantee deterministic completion.
   worklist fixpoint + iteration-cap verification, H1/H2 + adversarial island
   admission tests, all-8-source partial-eval taint/counter/branch tests, and
   irreversible construction-site route/escape classification tests.
+- `crates/f3d-compiler/tests/compiler_12a_pipeline_tests.rs`: guard synthesis,
+  zero double-execution & zero getter/Proxy trap checks, calibrated cost-model
+  tiny-island JS retention vs H1 admission, safe Rust/JS kernel codegen + source
+  maps, synchronous run-to-completion lint + exception partial effects, and
+  versioned `BuildReport` JSON/text snapshots incl. Plan §3.5 escape copy bytes.
+- `tests/e2e/compiler/guards_and_sync.test.mjs`: real V8 `queueMicrotask`
+  synchronous-yield interleaving counterexample, real `Proxy` non-trapping
+  guard verification, and real throw partial-effect preservation.
 - `crates/f3d-core/tests/workspace_lints.rs`: enforces dependency direction and
   absence of browser-binding dependencies.
 

@@ -14,8 +14,8 @@ use std::path::Path;
 
 use f3d_assets::parse_glb;
 use f3d_compiler::{
-    FixpointStatus, IrSummary, IslandAnalysisReport, PartialEvalReport, PassTraceEntry,
-    RendererSiteDecision, VisualPresetMode, WorklistOptimizer, read_ingested_bundle_json,
+    BuildReport, CostModelConstants, VisualPresetMode, WorklistOptimizer, build_compiler_report,
+    read_ingested_bundle_json,
 };
 use f3d_conformance::{
     DEFAULT_BOOTSTRAP_SAMPLES, DEFAULT_BOOTSTRAP_SEED, PairedBenchDataset, analyze_paired_dataset,
@@ -160,21 +160,11 @@ struct LowerToonOutput {
     wgsl: Option<String>,
 }
 
-#[derive(Serialize)]
-struct InspectGraphOutput {
-    summary: IrSummary,
-    fixpoint: FixpointStatus,
-    pass_trace: Vec<PassTraceEntry>,
-    islands: IslandAnalysisReport,
-    partial_eval: PartialEvalReport,
-    site_routes: Vec<RendererSiteDecision>,
-    synthesized_guards: Vec<String>,
-    codegen_ready_islands: Vec<String>,
-}
-
 fn run_inspect_graph(args: &[String]) -> Result<String, CliError> {
     let mut bundle_path: Option<String> = None;
     let mut format = String::from("json");
+    let mut preset = VisualPresetMode::Parity;
+    let mut include_codegen = false;
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
@@ -192,13 +182,30 @@ fn run_inspect_graph(args: &[String]) -> Result<String, CliError> {
                 format = val.clone();
                 i += 2;
             }
+            "--preset" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err(CliError::Usage(String::from(
+                        "--preset requires parity|studio|cinematic",
+                    )));
+                };
+                preset = VisualPresetMode::parse(val).ok_or_else(|| {
+                    CliError::Usage(format!(
+                        "invalid preset '{val}' (expected parity|studio|cinematic)"
+                    ))
+                })?;
+                i += 2;
+            }
+            "--codegen" => {
+                include_codegen = true;
+                i += 1;
+            }
             other if other.starts_with('-') => {
                 return Err(CliError::Usage(format!("unknown flag '{other}'")));
             }
             path => {
                 if bundle_path.is_some() {
                     return Err(CliError::Usage(String::from(
-                        "usage: f3d inspect-graph <bundle.json> [--format json|text]",
+                        "usage: f3d inspect-graph <bundle.json> [--preset parity|studio|cinematic] [--codegen] [--format json|text]",
                     )));
                 }
                 bundle_path = Some(path.to_string());
@@ -208,7 +215,7 @@ fn run_inspect_graph(args: &[String]) -> Result<String, CliError> {
     }
     let Some(path) = bundle_path else {
         return Err(CliError::Usage(String::from(
-            "usage: f3d inspect-graph <bundle.json> [--format json|text]",
+            "usage: f3d inspect-graph <bundle.json> [--preset parity|studio|cinematic] [--codegen] [--format json|text]",
         )));
     };
     let raw = fs::read_to_string(&path)
@@ -216,36 +223,27 @@ fn run_inspect_graph(args: &[String]) -> Result<String, CliError> {
     let ir = read_ingested_bundle_json(&raw)
         .map_err(|e| CliError::CompilerFailed(format!("invalid bundle '{path}': {e}")))?;
     let outcome = WorklistOptimizer::default().run(ir);
+    let constants = CostModelConstants::m5_diagnostic_calibrated();
+    let report = build_compiler_report(&outcome, preset, &constants, include_codegen, ".");
     if format == "text" {
-        let mut text = outcome.ir.render_deterministic_dump();
-        text.push_str(&format!(
-            "worklist: status={:?} passes_logged={} admitted_islands={} refused_islands={} site_routes={}\n",
-            outcome.status,
-            outcome.trace.len(),
-            outcome.islands.admitted_count,
-            outcome.islands.refused_count,
-            outcome.site_routes.len()
-        ));
-        for site in &outcome.site_routes {
-            text.push_str(&format!(
-                "  route[{}]: {} -> {:?} ({:?}) reasons={:?}\n",
-                site.site.0, site.constructor_name, site.classification, site.route, site.reasons
-            ));
-        }
-        return Ok(text);
+        return Ok(report.render_text());
     }
-    let payload = InspectGraphOutput {
-        summary: outcome.ir.summary(),
-        fixpoint: outcome.status,
-        pass_trace: outcome.trace,
-        islands: outcome.islands,
-        partial_eval: outcome.partial_eval,
-        site_routes: outcome.site_routes,
-        synthesized_guards: outcome.synthesized_guards,
-        codegen_ready_islands: outcome.codegen_ready_islands,
-    };
-    serde_json::to_string_pretty(&payload)
+    serde_json::to_string_pretty(&report)
         .map_err(|e| CliError::CompilerFailed(format!("serialization error: {e}")))
+}
+
+fn run_explain(args: &[String]) -> Result<String, CliError> {
+    if args.len() != 1 || args[0].starts_with('-') {
+        return Err(CliError::Usage(String::from(
+            "usage: f3d explain <report.f3d-report.json>",
+        )));
+    }
+    let path = &args[0];
+    let raw = fs::read_to_string(path)
+        .map_err(|e| CliError::CompilerFailed(format!("failed to read '{path}': {e}")))?;
+    let report: BuildReport = serde_json::from_str(&raw)
+        .map_err(|e| CliError::CompilerFailed(format!("invalid BuildReport JSON '{path}': {e}")))?;
+    Ok(report.render_text())
 }
 
 fn load_shader_chunks_dir(dir: &Path) -> Result<ChunkTable, CliError> {
@@ -840,6 +838,7 @@ where
         "compile-essl" => run_compile_essl(&items[1..]),
         "lower-toon" => run_lower_toon(&items[1..]),
         "inspect-graph" => run_inspect_graph(&items[1..]),
+        "explain" => run_explain(&items[1..]),
         "bench" => {
             if items.get(1).map(String::as_str) != Some("analyze") {
                 return Err(CliError::Usage(String::from(
@@ -997,7 +996,8 @@ fn help_text() -> String {
            f3d compile-essl (<vert.glsl> <frag.glsl> | --shaderlib <lib.glsl.js>) [--name <label>] [--chunks-dir <dir>] [--convention webgl|webgpu|neutral] [--projection-adjusted] [--srgb] [--raw] [--glsl3] [--define K[=V]] [--sun-lights N] [--sun-light-shadows N] [--dir-lights N] [--dir-light-shadows N] [--point-lights N] [--point-light-shadows N] [--spot-lights N] [--spot-light-shadows N] [--rect-area-lights N] [--hemi-lights N] [--clipping-planes N] [--emit-wgsl]\n\
            f3d lower-toon [--variant regular|instanced|instanced-color|gradient-map] [--dir-lights 0..=4] [--linear] [--single-sided] [--custom-node <Class>] [--emit-wgsl]\n\
            f3d inspect-glb <path.glb>\n\
-           f3d inspect-graph <bundle.json> [--format json|text]\n\
+           f3d inspect-graph <bundle.json> [--preset parity|studio|cinematic] [--codegen] [--format json|text]\n\
+           f3d explain <report.f3d-report.json>\n\
            f3d conformance\n\
            f3d bench analyze <dataset.json> --batch <label> [--protocol <protocol.json>] [--format json|markdown] [--bootstrap N] [--seed U64]\n",
     )
@@ -1469,7 +1469,7 @@ mod tests {
     }
 
     #[test]
-    fn cli_inspect_graph_analyzes_real_h1_and_h2_04_1_bundles() {
+    fn cli_inspect_graph_and_explain_analyze_real_h1_and_h2_04_1_bundles() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let h1 = root.join("tests/fixtures/compiler/h1_bundle_04_1.json");
         let h2 = root.join("tests/fixtures/compiler/h2_bundle_04_1.json");
@@ -1477,28 +1477,46 @@ mod tests {
         let h1_json =
             run_cli(["inspect-graph", h1.to_str().unwrap()]).expect("inspect-graph H1 JSON");
         let h1_val: serde_json::Value = serde_json::from_str(&h1_json).expect("valid H1 JSON");
-        assert_eq!(h1_val["summary"]["module_count"], 44);
-        assert_eq!(h1_val["site_routes"][0]["classification"], "ExactRequired");
-        assert_eq!(h1_val["site_routes"][0]["route"], "ExactBackend");
+        assert_eq!(h1_val["header"]["ir_summary"]["module_count"], 44);
+        assert_eq!(h1_val["header"]["analysis_only"], true);
+        assert_eq!(h1_val["ownership"]["renderer_sites"][0]["classification"], "ExactRequired");
+        assert_eq!(h1_val["ownership"]["renderer_sites"][0]["route"], "ExactBackend");
+        assert!(h1_val["measurements"].is_null(), "measurements must stay null without bench");
+        assert_eq!(h1_val["estimates"]["structural_estimate_only"], true);
 
-        let h2_json =
-            run_cli(["inspect-graph", h2.to_str().unwrap()]).expect("inspect-graph H2 JSON");
+        let h2_json = run_cli(["inspect-graph", h2.to_str().unwrap(), "--codegen"])
+            .expect("inspect-graph H2 JSON with codegen");
         let h2_val: serde_json::Value = serde_json::from_str(&h2_json).expect("valid H2 JSON");
-        assert_eq!(h2_val["summary"]["module_count"], 8);
-        assert_eq!(h2_val["islands"]["admitted_count"], 1);
+        assert_eq!(h2_val["header"]["ir_summary"]["module_count"], 8);
+        assert_eq!(h2_val["ownership"]["specialized_webgpu_islands"], 1);
         assert_eq!(
-            h2_val["site_routes"][0]["classification"],
+            h2_val["ownership"]["renderer_sites"][0]["classification"],
             "NewBackendEligible"
         );
-        assert_eq!(h2_val["site_routes"][0]["route"], "GeneralWebGpu");
+        assert_eq!(h2_val["ownership"]["renderer_sites"][0]["route"], "GeneralWebGpu");
+        assert_eq!(h2_val["generated_code"]["contains_unsafe"], false);
+        assert_eq!(h2_val["generated_code"]["contains_eval_or_new_function"], false);
+
+        // Write report to temp file and render through `f3d explain`.
+        let rep_path = std::env::temp_dir().join(format!("f3d_report_test_{}.json", std::process::id()));
+        fs::write(&rep_path, &h2_json).expect("write temp report");
+        let explained = run_cli(["explain", rep_path.to_str().unwrap()]).expect("f3d explain ok");
+        let _ = fs::remove_file(&rep_path);
+        assert!(explained.contains("FrankenThreeD Build Report v1.0.0"));
+        assert!(explained.contains("NewBackendEligible"));
+        assert!(explained.contains("NO MEASURED BENCHMARK ATTACHED"));
 
         let h2_text = run_cli(["inspect-graph", h2.to_str().unwrap(), "--format", "text"])
             .expect("inspect-graph H2 text");
-        assert!(h2_text.contains("F3D SemanticIR v1.0.0"));
+        assert!(h2_text.contains("analysis-only / f3d inspect"));
         assert!(h2_text.contains("NewBackendEligible"));
 
         assert!(matches!(
             run_cli(["inspect-graph"]),
+            Err(CliError::Usage(_))
+        ));
+        assert!(matches!(
+            run_cli(["explain"]),
             Err(CliError::Usage(_))
         ));
         assert!(matches!(

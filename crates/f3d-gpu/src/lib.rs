@@ -1,5 +1,8 @@
-//! `f3d-gpu`: Pure-Rust WebGPU resource allocators, persistent staging rings,
-//! GPU-driven indirect draw/cull bucket planning, and transient texture aliasing.
+//! `f3d-gpu`: Pure-Rust WebGPU resource lifecycle registry, persistent staging rings,
+//! unified geometry megabuffer sub-allocator, GPU-driven indirect draw/cull bucket
+//! planning, transient texture aliasing, and first-backend fault-injection lifecycle
+//! contracts (queued-effect commit boundaries, LIFO error scopes, device-loss recovery,
+//! and submission-epoch credit window).
 //!
 //! Position in dependency direction: `f3d-core`, `f3d-graph` <- `f3d-gpu`.
 //! Strictly `#![forbid(unsafe_code)]`, `no_std + alloc`, zero browser/driver FFI.
@@ -11,17 +14,28 @@
 extern crate alloc;
 
 pub mod aliasing;
+pub mod fault_lifecycle;
 pub mod indirect_cull;
 pub mod megabuffer;
+pub mod resources;
 pub mod staging_ring;
 
 pub use aliasing::{
     AliasingError, AliasingPlan, PhysicalTextureSlot, TextureDescriptor, TextureLifetimeKind,
     alias_transient_textures,
 };
+pub use fault_lifecycle::{
+    CancelBoundary, CreditWindowError, DeviceErrorEvent, EpochAckSummary, ErrorScopeFilter,
+    ErrorScopeSerializer, GpuJob, GpuJobOutcome, GpuJobState, LossRecoveryClass, StateClassEntry,
+    SubmissionEpochTracker, TransferDestinationKind, canonical_device_loss_state_table,
+};
 pub use indirect_cull::{
     AlphaMode, BucketSummary, CullBucketKey, CullFlag, CullPlan, FrontFaceWinding, GpuCullObject,
     IndirectBucketPlanner, IndirectDrawSubmission,
 };
 pub use megabuffer::{MegabufferAllocation, MegabufferError, MegabufferPool, MegabufferStats};
+pub use resources::{
+    GpuResourceKind, GpuResourceRegistry, PipelineVariantCache, ResourceError, ResourceEvent,
+    ResourceId, ResourceLifecycleState, ThreePoolMemoryBudgets,
+};
 pub use staging_ring::{StagingRing, StagingRingError, StagingSlice};
