@@ -1,0 +1,216 @@
+//! Thin runtime/Wasm facade over `f3d-scene::marching_cubes` and
+//! `f3d-scene::marching_cubes_upload` (`F3D-09.1` & `F3D-09.2`).
+//!
+//! Exposes `F3dMarchingCubes` to browser Wasm (`#[cfg(all(feature = "browser", target_arch = "wasm32"))]`)
+//! with bulk metaball submission (`addBallBatch`) and in-place JS `Float32Array` output copy
+//! (`copyActivePositions` / `copyActiveNormals` / `copyActiveUvs` / `copyActiveColors`) so
+//! JavaScript-owned attribute array identities remain strictly preserved (`===`) across frames.
+#![forbid(unsafe_code)]
+
+pub use f3d_scene::marching_cubes::{
+    AttributeDirtyFlags, DEFAULT_ISOLATION, DEFAULT_MAX_POLY_COUNT, DrawRange, MarchingCubesKernel,
+    MarchingCubesUpdateReport,
+};
+pub use f3d_scene::marching_cubes_upload::{
+    MarchingCubesUploadFrame, MarchingCubesUploadPlanner, MarchingCubesUploadPolicy,
+};
+
+#[cfg(all(feature = "browser", target_arch = "wasm32"))]
+mod browser {
+    use super::MarchingCubesKernel;
+    use wasm_bindgen::prelude::*;
+
+    /// Stateful Wasm boundary for bit-exact pinned Three.js r186 `MarchingCubes`.
+    #[wasm_bindgen(js_name = F3dMarchingCubes)]
+    pub struct WasmMarchingCubes {
+        inner: MarchingCubesKernel,
+        residency_generation: u32,
+    }
+
+    #[wasm_bindgen(js_class = F3dMarchingCubes)]
+    impl WasmMarchingCubes {
+        /// Constructs a `MarchingCubes` kernel matching r186 constructor parameters.
+        #[wasm_bindgen(constructor)]
+        pub fn new(
+            resolution: u32,
+            enable_uvs: bool,
+            enable_colors: bool,
+            max_poly_count: u32,
+        ) -> Self {
+            Self {
+                inner: MarchingCubesKernel::new(
+                    resolution as usize,
+                    enable_uvs,
+                    enable_colors,
+                    max_poly_count as usize,
+                ),
+                residency_generation: 1,
+            }
+        }
+
+        /// Reinitializes grid storage for a new resolution and bumps residency generation.
+        pub fn init(&mut self, resolution: u32) {
+            self.inner.init(resolution as usize);
+            self.residency_generation = self.residency_generation.saturating_add(1);
+        }
+
+        /// Resets field, palette, and normal cache to zero.
+        pub fn reset(&mut self) {
+            self.inner.reset();
+        }
+
+        /// Current isosurface isolation threshold (default `80.0`).
+        #[wasm_bindgen(getter)]
+        pub fn isolation(&self) -> f64 {
+            self.inner.isolation
+        }
+
+        /// Sets the isosurface isolation threshold.
+        #[wasm_bindgen(setter)]
+        pub fn set_isolation(&mut self, value: f64) {
+            self.inner.isolation = value;
+        }
+
+        /// Current GPU residency generation (constant in steady state; increments on `init`).
+        #[wasm_bindgen(getter, js_name = residencyGeneration)]
+        pub fn residency_generation(&self) -> u32 {
+            self.residency_generation
+        }
+
+        /// Active vertex count from the last `update()` call.
+        #[wasm_bindgen(getter)]
+        pub fn count(&self) -> u32 {
+            self.inner.count() as u32
+        }
+
+        /// True if the last `update()` exceeded `maxPolyCount` triangles.
+        #[wasm_bindgen(getter, js_name = bufferOverflowed)]
+        pub fn buffer_overflowed(&self) -> bool {
+            self.inner.buffer_overflowed()
+        }
+
+        /// Adds one metaball matching r186 `addBall(...)`.
+        #[wasm_bindgen(js_name = addBall)]
+        #[allow(clippy::too_many_arguments)]
+        pub fn add_ball(
+            &mut self,
+            ballx: f64,
+            bally: f64,
+            ballz: f64,
+            strength: f64,
+            subtract: f64,
+            has_color: bool,
+            r: f64,
+            g: f64,
+            b: f64,
+        ) {
+            let color = has_color.then_some([r, g, b]);
+            self.inner
+                .add_ball(ballx, bally, ballz, strength, subtract, color);
+        }
+
+        /// Adds a batch of metaballs in ONE Wasm boundary crossing.
+        ///
+        /// `packed` is a flat sequence of 9-element tuples:
+        /// `[ballx, bally, ballz, strength, subtract, has_color (0.0 or 1.0), r, g, b]`.
+        #[wasm_bindgen(js_name = addBallBatch)]
+        pub fn add_ball_batch(&mut self, packed: &[f64]) -> Result<u32, JsValue> {
+            if !packed.len().is_multiple_of(9) {
+                return Err(JsValue::from_str(
+                    "addBallBatch expects packed length divisible by 9",
+                ));
+            }
+            let mut count = 0u32;
+            for chunk in packed.chunks_exact(9) {
+                let color = (chunk[5] != 0.0).then_some([chunk[6], chunk[7], chunk[8]]);
+                self.inner
+                    .add_ball(chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], color);
+                count = count.saturating_add(1);
+            }
+            Ok(count)
+        }
+
+        /// Adds a plane along the X axis.
+        #[wasm_bindgen(js_name = addPlaneX)]
+        pub fn add_plane_x(&mut self, strength: f64, subtract: f64) {
+            self.inner.add_plane_x(strength, subtract);
+        }
+
+        /// Adds a plane along the Y axis.
+        #[wasm_bindgen(js_name = addPlaneY)]
+        pub fn add_plane_y(&mut self, strength: f64, subtract: f64) {
+            self.inner.add_plane_y(strength, subtract);
+        }
+
+        /// Adds a plane along the Z axis.
+        #[wasm_bindgen(js_name = addPlaneZ)]
+        pub fn add_plane_z(&mut self, strength: f64, subtract: f64) {
+            self.inner.add_plane_z(strength, subtract);
+        }
+
+        /// Sets one scalar field cell `(x, y, z)`.
+        #[wasm_bindgen(js_name = setCell)]
+        pub fn set_cell(&mut self, x: u32, y: u32, z: u32, value: f64) {
+            self.inner
+                .set_cell(x as usize, y as usize, z as usize, value);
+        }
+
+        /// Reads one scalar field cell `(x, y, z)` (`NaN` if out of bounds).
+        #[wasm_bindgen(js_name = getCell)]
+        pub fn get_cell(&self, x: u32, y: u32, z: u32) -> f64 {
+            self.inner
+                .get_cell(x as usize, y as usize, z as usize)
+                .map_or(f64::NAN, f64::from)
+        }
+
+        /// Applies the 8-diagonal-neighbor blur filter.
+        pub fn blur(&mut self, intensity: f64) {
+            self.inner.blur(intensity);
+        }
+
+        /// Polygonizes the scalar field and returns emitted vertex count (`drawRange.count`).
+        pub fn update(&mut self, flat_shading: bool) -> u32 {
+            self.inner.update(flat_shading).vertex_count as u32
+        }
+
+        /// Copies active position floats in place into a caller-owned JS `Float32Array`,
+        /// preserving TypedArray buffer identity (`===`). Returns float elements copied.
+        #[wasm_bindgen(js_name = copyActivePositions)]
+        pub fn copy_active_positions(&self, dst: &mut [f32]) -> u32 {
+            let src = self.inner.active_positions();
+            let n = src.len().min(dst.len());
+            dst[..n].copy_from_slice(&src[..n]);
+            n as u32
+        }
+
+        /// Copies active normal floats in place into a caller-owned JS `Float32Array`.
+        #[wasm_bindgen(js_name = copyActiveNormals)]
+        pub fn copy_active_normals(&self, dst: &mut [f32]) -> u32 {
+            let src = self.inner.active_normals();
+            let n = src.len().min(dst.len());
+            dst[..n].copy_from_slice(&src[..n]);
+            n as u32
+        }
+
+        /// Copies active UV floats in place into a caller-owned JS `Float32Array`.
+        #[wasm_bindgen(js_name = copyActiveUvs)]
+        pub fn copy_active_uvs(&self, dst: &mut [f32]) -> u32 {
+            let src = self.inner.active_uvs();
+            let n = src.len().min(dst.len());
+            dst[..n].copy_from_slice(&src[..n]);
+            n as u32
+        }
+
+        /// Copies active color floats in place into a caller-owned JS `Float32Array`.
+        #[wasm_bindgen(js_name = copyActiveColors)]
+        pub fn copy_active_colors(&self, dst: &mut [f32]) -> u32 {
+            let src = self.inner.active_colors();
+            let n = src.len().min(dst.len());
+            dst[..n].copy_from_slice(&src[..n]);
+            n as u32
+        }
+    }
+}
+
+#[cfg(all(feature = "browser", target_arch = "wasm32"))]
+pub use browser::WasmMarchingCubes;

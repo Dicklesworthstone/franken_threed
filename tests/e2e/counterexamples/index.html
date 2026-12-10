@@ -1,0 +1,547 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>FrankenThreeD F3D-08.7 Extended Red-A/Blue-B WebGPU Counterexamples</title>
+</head>
+<body>
+<pre id="status">Running F3D-08.7 extended Red-A/Blue-B WebGPU counterexamples...</pre>
+<script type="module">
+const statusEl = document.getElementById("status");
+
+const COMPUTE_WGSL = /* wgsl */ `
+struct Params {
+  value: vec4<f32>,
+}
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read_write> outBuf: array<f32>;
+
+@compute @workgroup_size(1)
+fn main() {
+  outBuf[0] = params.value.x;
+  outBuf[1] = params.value.y;
+  outBuf[2] = params.value.z;
+  outBuf[3] = params.value.w;
+}
+`;
+
+const RENDER_WGSL = /* wgsl */ `
+struct DrawUniforms {
+  color: vec4<f32>,
+  camOffset: vec4<f32>,
+}
+@group(0) @binding(0) var<uniform> u: DrawUniforms;
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+  var pos = array<vec2<f32>, 3>(
+    vec2<f32>(-1.0, -1.0),
+    vec2<f32>( 3.0, -1.0),
+    vec2<f32>(-1.0,  3.0),
+  );
+  let p = pos[vid] + u.camOffset.xy;
+  return vec4<f32>(p, 0.0, 1.0);
+}
+
+@fragment
+fn fs_main() -> @location(0) vec4<f32> {
+  return u.color;
+}
+`;
+
+function bytesRGBA(r, g, b, a) {
+  return [r, g, b, a];
+}
+
+function rgbaEq(actual, expected) {
+  return (
+    actual.length === 4 &&
+    Math.abs(actual[0] - expected[0]) <= 1 &&
+    Math.abs(actual[1] - expected[1]) <= 1 &&
+    Math.abs(actual[2] - expected[2]) <= 1 &&
+    Math.abs(actual[3] - expected[3]) <= 1
+  );
+}
+
+async function readbackBufferF32(device, srcBuffer, count) {
+  const byteSize = count * 4;
+  const staging = device.createBuffer({
+    size: byteSize,
+    usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+  });
+  const enc = device.createCommandEncoder();
+  enc.copyBufferToBuffer(srcBuffer, 0, staging, 0, byteSize);
+  device.queue.submit([enc.finish()]);
+  await staging.mapAsync(GPUMapMode.READ);
+  const copy = Array.from(new Float32Array(staging.getMappedRange().slice(0)));
+  staging.unmap();
+  staging.destroy();
+  return copy;
+}
+
+async function readbackTexturePixel0(device, texture) {
+  const staging = device.createBuffer({
+    size: 256,
+    usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+  });
+  const enc = device.createCommandEncoder();
+  enc.copyTextureToBuffer(
+    { texture, origin: { x: 0, y: 0, z: 0 } },
+    { buffer: staging, bytesPerRow: 256, rowsPerImage: 1 },
+    { width: 1, height: 1, depthOrArrayLayers: 1 }
+  );
+  device.queue.submit([enc.finish()]);
+  await staging.mapAsync(GPUMapMode.READ);
+  const u8 = new Uint8Array(staging.getMappedRange().slice(0, 4));
+  staging.unmap();
+  staging.destroy();
+  return Array.from(u8);
+}
+
+function makeTarget(device) {
+  return device.createTexture({
+    size: [4, 4, 1],
+    format: "rgba8unorm",
+    usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+  });
+}
+
+// ---------------------------------------------------------------------------
+// 1. queue-compute: Two compute dispatches sharing logical uniform block in ONE submit
+// ---------------------------------------------------------------------------
+async function runQueueCompute(device, wrongImpl) {
+  const mod = device.createShaderModule({ code: COMPUTE_WGSL });
+  const bgl = device.createBindGroupLayout({
+    entries: [
+      {
+        binding: 0,
+        visibility: GPUShaderStage.COMPUTE,
+        buffer: { type: "uniform", hasDynamicOffset: !wrongImpl },
+      },
+      {
+        binding: 1,
+        visibility: GPUShaderStage.COMPUTE,
+        buffer: { type: "storage" },
+      },
+    ],
+  });
+  const pipeline = device.createComputePipeline({
+    layout: device.createPipelineLayout({ bindGroupLayouts: [bgl] }),
+    compute: { module: mod, entryPoint: "main" },
+  });
+
+  const outA = device.createBuffer({
+    size: 16,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
+  });
+  const outB = device.createBuffer({
+    size: 16,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
+  });
+
+  const uniformBuf = device.createBuffer({
+    size: wrongImpl ? 256 : 512,
+    usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+  });
+  const bgA = device.createBindGroup({
+    layout: bgl,
+    entries: [
+      { binding: 0, resource: { buffer: uniformBuf, offset: 0, size: 16 } },
+      { binding: 1, resource: { buffer: outA } },
+    ],
+  });
+  const bgB = device.createBindGroup({
+    layout: bgl,
+    entries: [
+      { binding: 0, resource: { buffer: uniformBuf, offset: 0, size: 16 } },
+      { binding: 1, resource: { buffer: outB } },
+    ],
+  });
+
+  const enc = device.createCommandEncoder();
+
+  // Dispatch A with per-use version 1: [11, 22, 33, 44]
+  const valsA = new Float32Array([11, 22, 33, 44]);
+  device.queue.writeBuffer(uniformBuf, 0, valsA);
+  {
+    const pass = enc.beginComputePass();
+    pass.setPipeline(pipeline);
+    if (wrongImpl) {
+      pass.setBindGroup(0, bgA);
+    } else {
+      pass.setBindGroup(0, bgA, [0]);
+    }
+    pass.dispatchWorkgroups(1);
+    pass.end();
+  }
+
+  // Dispatch B with per-use version 2: [99, 88, 77, 66]
+  const valsB = new Float32Array([99, 88, 77, 66]);
+  device.queue.writeBuffer(uniformBuf, wrongImpl ? 0 : 256, valsB);
+  {
+    const pass = enc.beginComputePass();
+    pass.setPipeline(pipeline);
+    if (wrongImpl) {
+      pass.setBindGroup(0, bgB);
+    } else {
+      pass.setBindGroup(0, bgB, [256]);
+    }
+    pass.dispatchWorkgroups(1);
+    pass.end();
+  }
+
+  // ONE single queue.submit() for both dispatches
+  device.queue.submit([enc.finish()]);
+  const readA = await readbackBufferF32(device, outA, 4);
+  const readB = await readbackBufferF32(device, outB, 4);
+
+  outA.destroy();
+  outB.destroy();
+  uniformBuf.destroy();
+
+  const expectedCorrect = readA[0] === 11 && readB[0] === 99;
+  const wrongCaught = readA[0] === 99 && readB[0] === 99;
+  return {
+    name: wrongImpl ? "queue-compute--wrong-impl" : "queue-compute",
+    wrongImpl,
+    passed: wrongImpl ? wrongCaught : expectedCorrect,
+    observed: { dispatchA: readA, dispatchB: readB },
+    expected: wrongImpl ? { dispatchA_clobbered_to: 99 } : { dispatchA: 11, dispatchB: 99 },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 2. queue-multicam: Camera A (Red) -> Target A, mutate shared material -> Camera B (Blue) -> Target B in ONE submit
+// ---------------------------------------------------------------------------
+async function runQueueMultiCam(device, wrongImpl) {
+  const mod = device.createShaderModule({ code: RENDER_WGSL });
+  const bgl = device.createBindGroupLayout({
+    entries: [
+      {
+        binding: 0,
+        visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
+        buffer: { type: "uniform", hasDynamicOffset: !wrongImpl },
+      },
+    ],
+  });
+  const pipeline = device.createRenderPipeline({
+    layout: device.createPipelineLayout({ bindGroupLayouts: [bgl] }),
+    vertex: { module: mod, entryPoint: "vs_main" },
+    fragment: { module: mod, entryPoint: "fs_main", targets: [{ format: "rgba8unorm" }] },
+    primitive: { topology: "triangle-list" },
+  });
+
+  const targetA = makeTarget(device);
+  const targetB = makeTarget(device);
+  const uniformBuf = device.createBuffer({
+    size: wrongImpl ? 256 : 512,
+    usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+  });
+  const bg = device.createBindGroup({
+    layout: bgl,
+    entries: [{ binding: 0, resource: { buffer: uniformBuf, offset: 0, size: 32 } }],
+  });
+
+  const enc = device.createCommandEncoder();
+
+  // Camera A renders Red to Target A
+  device.queue.writeBuffer(uniformBuf, 0, new Float32Array([1, 0, 0, 1, 0, 0, 0, 0]));
+  {
+    const pass = enc.beginRenderPass({
+      colorAttachments: [
+        { view: targetA.createView(), loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 1 } },
+      ],
+    });
+    pass.setPipeline(pipeline);
+    if (wrongImpl) pass.setBindGroup(0, bg);
+    else pass.setBindGroup(0, bg, [0]);
+    pass.draw(3);
+    pass.end();
+  }
+
+  // Mutate shared material to Blue, Camera B renders to Target B
+  device.queue.writeBuffer(uniformBuf, wrongImpl ? 0 : 256, new Float32Array([0, 0, 1, 1, 0, 0, 0, 0]));
+  {
+    const pass = enc.beginRenderPass({
+      colorAttachments: [
+        { view: targetB.createView(), loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 1 } },
+      ],
+    });
+    pass.setPipeline(pipeline);
+    if (wrongImpl) pass.setBindGroup(0, bg);
+    else pass.setBindGroup(0, bg, [256]);
+    pass.draw(3);
+    pass.end();
+  }
+
+  device.queue.submit([enc.finish()]);
+  const pxA = await readbackTexturePixel0(device, targetA);
+  const pxB = await readbackTexturePixel0(device, targetB);
+
+  targetA.destroy();
+  targetB.destroy();
+  uniformBuf.destroy();
+
+  const red = bytesRGBA(255, 0, 0, 255);
+  const blue = bytesRGBA(0, 0, 255, 255);
+  return {
+    name: wrongImpl ? "queue-multicam--wrong-impl" : "queue-multicam",
+    wrongImpl,
+    passed: wrongImpl ? (rgbaEq(pxA, blue) && rgbaEq(pxB, blue)) : (rgbaEq(pxA, red) && rgbaEq(pxB, blue)),
+    observed: { targetA: pxA, targetB: pxB },
+    expected: wrongImpl ? { targetA_clobbered: blue, targetB: blue } : { targetA: red, targetB: blue },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 3. queue-nested-callback: onBeforeRender triggers nested render(otherScene, targetB)
+//    without corrupting outer draw's uniform or target
+// ---------------------------------------------------------------------------
+async function runQueueNestedCallback(device, wrongImpl) {
+  const mod = device.createShaderModule({ code: RENDER_WGSL });
+  const bgl = device.createBindGroupLayout({
+    entries: [
+      {
+        binding: 0,
+        visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
+        buffer: { type: "uniform", hasDynamicOffset: !wrongImpl },
+      },
+    ],
+  });
+  const pipeline = device.createRenderPipeline({
+    layout: device.createPipelineLayout({ bindGroupLayouts: [bgl] }),
+    vertex: { module: mod, entryPoint: "vs_main" },
+    fragment: { module: mod, entryPoint: "fs_main", targets: [{ format: "rgba8unorm" }] },
+    primitive: { topology: "triangle-list" },
+  });
+
+  const outerTarget = makeTarget(device);
+  const innerTarget = makeTarget(device);
+  const uniformBuf = device.createBuffer({
+    size: wrongImpl ? 256 : 512,
+    usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+  });
+  const bg = device.createBindGroup({
+    layout: bgl,
+    entries: [{ binding: 0, resource: { buffer: uniformBuf, offset: 0, size: 32 } }],
+  });
+
+  const enc = device.createCommandEncoder();
+  const sharedMaterial = { color: [1, 0, 0, 1] }; // Red initially for outer draw
+
+  // Outer render captures outer uniform slice 0 (Red) BEFORE invoking onBeforeRender
+  const outerSliceOffset = 0;
+  device.queue.writeBuffer(
+    uniformBuf,
+    outerSliceOffset,
+    new Float32Array([...sharedMaterial.color, 0, 0, 0, 0])
+  );
+
+  // Simulated object.onBeforeRender() triggers nested renderer.render(innerScene, innerCam, innerTarget)
+  // mutating shared material to Green!
+  const onBeforeRender = () => {
+    sharedMaterial.color = [0, 1, 0, 1]; // Green
+    const innerOffset = wrongImpl ? 0 : 256;
+    device.queue.writeBuffer(
+      uniformBuf,
+      innerOffset,
+      new Float32Array([...sharedMaterial.color, 0, 0, 0, 0])
+    );
+    const innerPass = enc.beginRenderPass({
+      colorAttachments: [
+        { view: innerTarget.createView(), loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 1 } },
+      ],
+    });
+    innerPass.setPipeline(pipeline);
+    if (wrongImpl) innerPass.setBindGroup(0, bg);
+    else innerPass.setBindGroup(0, bg, [innerOffset]);
+    innerPass.draw(3);
+    innerPass.end();
+  };
+
+  onBeforeRender();
+
+  // Outer render resumes and encodes outer pass using its captured per-use slice 0!
+  {
+    const outerPass = enc.beginRenderPass({
+      colorAttachments: [
+        { view: outerTarget.createView(), loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 1 } },
+      ],
+    });
+    outerPass.setPipeline(pipeline);
+    if (wrongImpl) outerPass.setBindGroup(0, bg);
+    else outerPass.setBindGroup(0, bg, [outerSliceOffset]);
+    outerPass.draw(3);
+    outerPass.end();
+  }
+
+  device.queue.submit([enc.finish()]);
+  const pxOuter = await readbackTexturePixel0(device, outerTarget);
+  const pxInner = await readbackTexturePixel0(device, innerTarget);
+
+  outerTarget.destroy();
+  innerTarget.destroy();
+  uniformBuf.destroy();
+
+  const red = bytesRGBA(255, 0, 0, 255);
+  const green = bytesRGBA(0, 255, 0, 255);
+  return {
+    name: wrongImpl ? "queue-nested-callback--wrong-impl" : "queue-nested-callback",
+    wrongImpl,
+    passed: wrongImpl ? (rgbaEq(pxOuter, green) && rgbaEq(pxInner, green)) : (rgbaEq(pxOuter, red) && rgbaEq(pxInner, green)),
+    observed: { outerTarget: pxOuter, innerTarget: pxInner },
+    expected: wrongImpl ? { outerTarget_clobbered: green, innerTarget: green } : { outerTarget: red, innerTarget: green },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 4. queue-two-frames: Two logical frames in flight (credit window = 2) with per-frame uniform mutation
+// ---------------------------------------------------------------------------
+async function runQueueTwoFramesInFlight(device, wrongImpl) {
+  const mod = device.createShaderModule({ code: RENDER_WGSL });
+  const bgl = device.createBindGroupLayout({
+    entries: [
+      {
+        binding: 0,
+        visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
+        buffer: { type: "uniform", hasDynamicOffset: !wrongImpl },
+      },
+    ],
+  });
+  const pipeline = device.createRenderPipeline({
+    layout: device.createPipelineLayout({ bindGroupLayouts: [bgl] }),
+    vertex: { module: mod, entryPoint: "vs_main" },
+    fragment: { module: mod, entryPoint: "fs_main", targets: [{ format: "rgba8unorm" }] },
+    primitive: { topology: "triangle-list" },
+  });
+
+  const frameNTex = makeTarget(device);
+  const frameN1Tex = makeTarget(device);
+  const ringBuf = device.createBuffer({
+    size: wrongImpl ? 256 : 512,
+    usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+  });
+  const bg = device.createBindGroup({
+    layout: bgl,
+    entries: [{ binding: 0, resource: { buffer: ringBuf, offset: 0, size: 32 } }],
+  });
+
+  // Encode Frame N (Red) using ring slot 0, and Frame N+1 (Blue) using ring slot 1
+  // BEFORE Frame N finishes executing on the GPU (credit window = 2, zero CPU-GPU stall).
+  const encN = device.createCommandEncoder();
+  device.queue.writeBuffer(ringBuf, 0, new Float32Array([1, 0, 0, 1, 0, 0, 0, 0]));
+  {
+    const p = encN.beginRenderPass({
+      colorAttachments: [
+        { view: frameNTex.createView(), loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 1 } },
+      ],
+    });
+    p.setPipeline(pipeline);
+    if (wrongImpl) p.setBindGroup(0, bg);
+    else p.setBindGroup(0, bg, [0]);
+    p.draw(3);
+    p.end();
+  }
+  const cmdN = encN.finish();
+
+  // Frame N+1 begins immediately while Frame N is queued/in-flight:
+  const encN1 = device.createCommandEncoder();
+  device.queue.writeBuffer(ringBuf, wrongImpl ? 0 : 256, new Float32Array([0, 0, 1, 1, 0, 0, 0, 0]));
+  {
+    const p = encN1.beginRenderPass({
+      colorAttachments: [
+        { view: frameN1Tex.createView(), loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 1 } },
+      ],
+    });
+    p.setPipeline(pipeline);
+    if (wrongImpl) p.setBindGroup(0, bg);
+    else p.setBindGroup(0, bg, [256]);
+    p.draw(3);
+    p.end();
+  }
+  const cmdN1 = encN1.finish();
+
+  // Submit both frames in flight (no wait between Frame N and Frame N+1)
+  device.queue.submit([cmdN, cmdN1]);
+  const pxN = await readbackTexturePixel0(device, frameNTex);
+  const pxN1 = await readbackTexturePixel0(device, frameN1Tex);
+
+  frameNTex.destroy();
+  frameN1Tex.destroy();
+  ringBuf.destroy();
+
+  const red = bytesRGBA(255, 0, 0, 255);
+  const blue = bytesRGBA(0, 0, 255, 255);
+  return {
+    name: wrongImpl ? "queue-two-frames--wrong-impl" : "queue-two-frames",
+    wrongImpl,
+    passed: wrongImpl ? (rgbaEq(pxN, blue) && rgbaEq(pxN1, blue)) : (rgbaEq(pxN, red) && rgbaEq(pxN1, blue)),
+    observed: { frameN: pxN, frameN1: pxN1 },
+    expected: wrongImpl ? { frameN_clobbered: blue, frameN1: blue } : { frameN: red, frameN1: blue },
+  };
+}
+
+async function main() {
+  const report = {
+    suite: "f3d-08.7-extended-red-a-blue-b",
+    userAgent: navigator.userAgent,
+    webgpuAvailable: Boolean(navigator.gpu),
+    adapterInfo: null,
+    checks: [],
+    passed: false,
+  };
+
+  try {
+    if (!navigator.gpu) throw new Error("navigator.gpu unavailable");
+    const adapter = await navigator.gpu.requestAdapter();
+    if (!adapter) throw new Error("requestAdapter returned null");
+    report.adapterInfo = adapter.info
+      ? {
+          vendor: adapter.info.vendor || "",
+          architecture: adapter.info.architecture || "",
+          device: adapter.info.device || "",
+          description: adapter.info.description || "",
+          isFallbackAdapter: Boolean(adapter.isFallbackAdapter),
+        }
+      : { isFallbackAdapter: Boolean(adapter.isFallbackAdapter) };
+
+    const device = await adapter.requestDevice();
+    let uncapturedErrors = 0;
+    device.addEventListener("uncapturederror", () => {
+      uncapturedErrors++;
+    });
+
+    // Run all 4 legal paths + all 4 --wrong-impl mutation detectors (8 live GPU checks)
+    report.checks.push(await runQueueCompute(device, false));
+    report.checks.push(await runQueueCompute(device, true));
+    report.checks.push(await runQueueMultiCam(device, false));
+    report.checks.push(await runQueueMultiCam(device, true));
+    report.checks.push(await runQueueNestedCallback(device, false));
+    report.checks.push(await runQueueNestedCallback(device, true));
+    report.checks.push(await runQueueTwoFramesInFlight(device, false));
+    report.checks.push(await runQueueTwoFramesInFlight(device, true));
+
+    report.uncapturedErrors = uncapturedErrors;
+    report.passed =
+      uncapturedErrors === 0 &&
+      report.checks.length === 8 &&
+      report.checks.every((c) => c.passed);
+
+    device.destroy();
+  } catch (err) {
+    report.error = String(err && err.stack ? err.stack : err);
+    report.passed = false;
+  }
+
+  statusEl.textContent = JSON.stringify(report, null, 2);
+  await fetch("/report", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(report),
+  });
+}
+
+main();
+</script>
+</body>
+</html>

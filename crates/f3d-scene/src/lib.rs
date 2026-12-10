@@ -13,9 +13,11 @@
 extern crate alloc;
 
 pub mod attribute_history;
+pub mod bvh;
 pub mod hierarchy;
 pub mod marching_cubes;
 pub mod marching_cubes_tables;
+pub mod marching_cubes_upload;
 pub mod scene_state;
 pub mod simd_compose;
 pub mod skeleton;
@@ -24,10 +26,17 @@ pub use attribute_history::{
     AttributeHistory, ByteRange, PlannedUploadSlice, ReplicaGpuHistory, ReplicaUploadResult,
     UploadFillSource,
 };
+pub use bvh::{
+    BvhMetrics, BvhObjectEntry, BvhObjectKind, BvhRebuildReason, DEFAULT_REBUILD_SAH_RATIO,
+    RaycastHit, SceneBvh, TriangleBvh, TriangleHit, TrianglePrim, sort_raycast_hits_r186,
+};
 pub use hierarchy::{HierarchyError, HierarchySolveStats, TransformHierarchy};
 pub use marching_cubes::{
     AttributeDirtyFlags, DEFAULT_ISOLATION, DEFAULT_MAX_POLY_COUNT, DrawRange, MarchingCubesKernel,
     MarchingCubesUpdateReport,
+};
+pub use marching_cubes_upload::{
+    MarchingCubesUploadFrame, MarchingCubesUploadPlanner, MarchingCubesUploadPolicy,
 };
 pub use scene_state::{
     AffineDeltaRecord, MotionAffineRecord, PropagationStats, SceneError, SceneState,

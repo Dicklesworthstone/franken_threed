@@ -12,6 +12,7 @@ pub mod deformation_batch;
 pub mod frame;
 pub mod gpu_host;
 pub mod hierarchy;
+pub mod marching_cubes;
 pub mod mesh;
 pub mod publication;
 pub mod regions;
@@ -37,6 +38,13 @@ pub use deformation_batch::f3d_deform_position_batch;
 pub use hierarchy::{HierarchyError, HierarchySolveStats, TransformHierarchy};
 #[cfg(all(feature = "browser", target_arch = "wasm32"))]
 pub use hierarchy::WasmTransformHierarchy;
+pub use marching_cubes::{
+    AttributeDirtyFlags, DEFAULT_ISOLATION, DEFAULT_MAX_POLY_COUNT, DrawRange, MarchingCubesKernel,
+    MarchingCubesUpdateReport, MarchingCubesUploadFrame, MarchingCubesUploadPlanner,
+    MarchingCubesUploadPolicy,
+};
+#[cfg(all(feature = "browser", target_arch = "wasm32"))]
+pub use marching_cubes::WasmMarchingCubes;
 pub use skeleton::{
     batch_skeleton_palette_f32, build_hierarchy_mesh_submission,
     deform_hierarchy_geometry, skeleton_palette_from_hierarchy,
