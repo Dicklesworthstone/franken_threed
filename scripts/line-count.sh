@@ -178,7 +178,11 @@ doc_lines = 0
 evidence_dir = os.path.join(repo_root, "evidence")
 skip_dirs = {".git", "target", "node_modules", "generated", "upstream", ".beads"}
 for root, dirs, files in os.walk(repo_root):
-    dirs[:] = [d for d in dirs if d not in skip_dirs]
+    dirs[:] = [
+        d
+        for d in dirs
+        if d not in skip_dirs and not d.startswith((".rch-target", "${RCH_TARGET_BASE"))
+    ]
     for fname in files:
         fpath = os.path.join(root, fname)
         if fname.endswith(".wgsl"):
