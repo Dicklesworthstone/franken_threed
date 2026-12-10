@@ -2107,7 +2107,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
           matricesUpdated: sceneLifecycle?.begun === true, sceneHooks: sceneLifecycle?.hooked === true,
           clippingView: sceneLifecycle?.clippingView, renderRoot: scene, extraLights: sceneLifecycle?.extraLights,
           renderObjectFunction: sceneLifecycle?.begun ? sceneLifecycle.renderObjectFunction : undefined,
-          bundles: this._nodeBundles ??= createThreeNodeBundles(THREE, {maxEntries: maxDraws, fail}),
+          bundles: this._nodeBundles ??= createThreeNodeBundles(THREE, {maxEntries: maxDraws, maxBytes: sceneLimits.maxGeometryBytes, fail}),
           bundleDepth, onBeginRender,
           getPrograms: () => this._nodeProgramSupport ??= createThreeNodePrograms({maxPrograms: maxBindings, ...nodePrograms, three: THREE, renderer: this}),
           getTextures: () => this._getSampledTextureInputs(), getStorage: () => this._getStorageInputs(), destination: target,
@@ -2906,7 +2906,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
     }
   }
   const nativeInit = WebGPURenderer.prototype.init;
-  const Routed = withThreeCompute(WebGPURenderer, THREE);
+  const Routed = withThreeCompute(WebGPURenderer, THREE, sceneLimits.texture);
   if (exactBackend) {
     SOURCE_RENDERER_CONSTRUCTORS.set(Routed, exactBackend);
     Object.defineProperty(Routed, Symbol.hasInstance, {value(value) {

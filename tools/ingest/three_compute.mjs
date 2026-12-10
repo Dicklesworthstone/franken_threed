@@ -748,7 +748,7 @@ function createThreeCompute(renderer, three) {
 /** All GPU work joins the renderer FIFO. Source updates and upload snapshots
  * are taken at the initialized call, not replayed when preparation finishes.
  * Before init(), source preparation follows upstream's asynchronous boundary. */
-export function withThreeCompute(Base, THREE) {
+export function withThreeCompute(Base, THREE, textureLimits) {
   Base = withStorageTextureCopies(Base);
   const owners = new WeakMap(), computeCompletions = new WeakMap();
   const owner = renderer => {
@@ -889,6 +889,8 @@ export function withThreeCompute(Base, THREE) {
       if (!this._device) fail('DEVICE', 'Initialize the renderer before capturing sampled texture inputs');
       return this._sampledTextureInputs ??= createThreeComputeTextures({storage: this._storageTextures,
         poolFactory: ({imageSnapshots, mediaSnapshots, nativeTargetDescriptors}) => createGpuThreeTextures(this._device, {three: THREE, imageSnapshots, mediaSnapshots, nativeTargetDescriptors,
+          // Scene limits also bound this separate sampled residency. CPU snapshots keep their own budget.
+          maxTextureBytes: textureLimits?.maxTextureBytes, maxTextures: textureLimits?.maxTextures, maxPixels: textureLimits?.maxPixels,
           nativeCube: this._shaderEncodedOutput !== true, nativeMedia: this._shaderEncodedOutput !== true}),
         targetFactory: () => createThreeComputeTargets({targets: this._targets, device: this._device,
           signal: this._targetLifetime.signal}),

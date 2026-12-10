@@ -557,3 +557,53 @@ test('renderer class node program budgets reach the native program owner', async
   tight.group.add(new T.Mesh(new T.BoxGeometry(), new T.MeshToonNodeMaterial()));
   assert.throws(() => tight.renderer.render(tight.scene, tight.camera), /shader byte budget/);
 });
+
+test('explicit scene texture limits reach native sampled residency and leave capture limits separate', async t => {
+  const MiB = 1024 * 1024;
+  // Native r186 allocates full GPU storage with no uploaded CPU pixels for a non-ready source.
+  const allocate = (width, height) => {
+    const map = new T.DataTexture(null, width, height);
+    map.source.dataReady = false; map.needsUpdate = true;
+    return map;
+  };
+  for (const [texture, admitsExtra] of [[undefined, false], [{maxTextures: 8}, false], [{maxTextureBytes: 128 * MiB + 4}, true]]) {
+    const {renderer} = await gpuFixture(t, {classOptions: {scene: {texture}}});
+    renderer.initTexture(allocate(4096, 4096)); renderer.initTexture(allocate(4096, 4096));
+    if (admitsExtra) renderer.initTexture(allocate(1, 1));
+    assert.throws(() => renderer.initTexture(allocate(1, 1)), /Aggregate texture residency budget exceeded/);
+  }
+  const {renderer} = await gpuFixture(t, {classOptions: {scene: {texture: {maxTextures: 1, maxPixels: 4}}}});
+  const owner = renderer._getSampledTextureInputs();
+  const lease = map => owner.captureBinding({texture: map, isSampledTexture: true});
+  const a = lease(allocate(2, 2)), b = lease(allocate(2, 2));
+  try {
+    assert.equal(owner.diagnostics.versions, 2, 'capturing versions has its own count budget');
+    owner.resolve(a);
+    assert.throws(() => owner.resolve(b), /Aggregate texture residency budget exceeded/);
+    assert.throws(() => renderer.initTexture(allocate(3, 2)), /pixel budget/);
+  } finally {owner.release(a); owner.release(b);}
+});
+
+test('explicit scene geometry bytes bound native bundle histories independently of the draw bridge', async t => {
+  for (const maxGeometryBytes of [undefined, 4096, 1]) {
+    const f = await gpuFixture(t, {classOptions: {scene: {maxGeometryBytes}}});
+    f.group.add(new T.Mesh(new T.PlaneGeometry(), new T.MeshBasicNodeMaterial()));
+    if (maxGeometryBytes === 1) {
+      assert.throws(() => f.renderer.render(f.scene, f.camera),
+        error => error.code === 'F3D_RENDERER_LIMIT' && /Bundle geometry histories exceed their byte budget/.test(error.message));
+      assert.equal(gpuDraws(f.device).length, 0);
+    } else {
+      f.renderer.render(f.scene, f.camera); await f.renderer.waitForGPU();
+      assert.equal(gpuDraws(f.device).length, 1);
+    }
+  }
+  // A sparse draw range still retains its full attribute upload. The default
+  // bundle owner refuses the first whole position vertex beyond 64 MiB.
+  const f = await gpuFixture(t), geometry = new T.BufferGeometry();
+  const vertices = Math.floor(64 * 1024 * 1024 / 12) + 1;
+  geometry.setAttribute('position', new T.BufferAttribute(new Float32Array(vertices * 3), 3));
+  geometry.setDrawRange(0, 3); geometry.boundingSphere = new T.Sphere(new T.Vector3(), 1);
+  const mesh = new T.Mesh(geometry, new T.MeshBasicNodeMaterial());
+  mesh.frustumCulled = false; f.group.add(mesh);
+  assert.throws(() => f.renderer.render(f.scene, f.camera), /Bundle geometry histories exceed their byte budget/);
+});
