@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import {fileURLToPath} from 'node:url';
+import {fileURLToPath,pathToFileURL} from 'node:url';
 import {before,test} from 'node:test';
 import {rollup} from 'rollup';
 import {marchingCubesRollupPlugin} from './marching_cubes_rollup.mjs';
@@ -12,7 +12,7 @@ import * as reference from '../../upstream/three.js/build/three.core.js';
 import {BundleGroup as ReferenceBundleGroup} from '../../upstream/three.js/build/three.webgpu.js';
 
 const upstream=fileURLToPath(new URL('../../upstream/three.js/',import.meta.url));
-async function fixture(options={},withBundleGroup=false) {
+async function fixture({testIdentity,...options}={},withBundleGroup=false) {
   const entry='\0transform-batch-fixture',plugin=marchingCubesRollupPlugin(options);
   const reports=[];
   // Include the real non-derived allocation witness with these two transforms.
@@ -33,13 +33,14 @@ async function fixture(options={},withBundleGroup=false) {
   const source='export {Object3D,Group,Scene,Bone,Mesh,InstancedMesh,Matrix4,Euler,Vector3,Quaternion,BufferGeometry,MeshBasicMaterial,Camera,SkinnedMesh,Light,AmbientLight,DirectionalLight,HemisphereLight,LightProbe,PointLight,RectAreaLight,SpotLight,Line,LineLoop,LineSegments,Points,Sprite,LOD} from '+
     JSON.stringify(path.join(upstream,'build/three.core.js'))+';'+
     (withBundleGroup?'export {BundleGroup} from '+JSON.stringify(path.join(upstream,'build/three.webgpu.js'))+';':'')+
-    'export {transformBatchDiagnostics as diagnostics} from '+JSON.stringify('\0f3d-transform-batch-adapter')+';'+
+    'export {transformBatchDiagnostics as diagnostics,installRustTransformBatch} from '+JSON.stringify('\0f3d-transform-batch-adapter')+';'+
     'export {matrixMultiplyDiagnostics as matrixDiagnostics} from '+JSON.stringify('\0f3d-matrix-multiply-adapter')+';';
   const bundle=await rollup({input:entry,plugins:[{name:'transform-fixture',
     resolveId(id){return id===entry?id:null;},load(id){return id===entry?source:null;}},plugin]});
   try{
     const result=await bundle.generate({format:'es'});
-    return {api:await import('data:text/javascript;base64,'+Buffer.from(result.output[0].code).toString('base64')),
+    return {api:await import('data:text/javascript;base64,'+Buffer.from(result.output[0].code).toString('base64')+
+      (testIdentity?'#'+testIdentity:'')),
       report:{compiledModules:reports.length,modules:reports,accelerationClaim:false}};
   }finally{await bundle.close();}
 }
@@ -76,6 +77,171 @@ function subtree(api){
   });
   return root;
 }
+
+// Host ABI fixture only: reconstruct the packed inputs as unmodified source
+// objects so adapter tests do not duplicate the matrix arithmetic under test.
+// The optional generated-runtime test below executes the actual Rust export.
+function referenceTransaction(state,parent,force){
+  const output=new Float64Array(state),owner=new reference.Object3D(),nodes=[];
+  owner.matrixAutoUpdate=false;owner.matrixWorldAutoUpdate=false;owner.matrixWorld.fromArray(parent);
+  for(let offset=0;offset<state.length;offset+=51){
+    const node=new reference.Object3D(),p=state[offset+45];
+    node.matrixAutoUpdate=state[offset]===1;node.matrixWorldAutoUpdate=state[offset+1]===1;
+    node.matrixWorldNeedsUpdate=state[offset+2]===1;
+    node.position.fromArray(state,offset+3);node.quaternion.fromArray(state,offset+6);node.scale.fromArray(state,offset+10);
+    node.matrix.fromArray(state,offset+13);node.matrixWorld.fromArray(state,offset+29);
+    if(state[offset+47])node.pivot=new reference.Vector3().fromArray(state,offset+48);
+    (p<0?owner:nodes[p]).add(node);nodes.push(node);
+    output[offset+46]=node.matrixAutoUpdate||node.matrixWorldNeedsUpdate||(p<0?force:output[p*51+46])?1:0;
+  }
+  owner.updateMatrixWorld(force);
+  for(const [i,node]of nodes.entries()){
+    const offset=i*51;
+    output[offset+2]=node.matrixWorldNeedsUpdate?1:0;
+    output.set(node.matrix.elements,offset+13);output.set(node.matrixWorld.elements,offset+29);
+  }
+  return output;
+}
+
+test('shared Rust registration adopts warm source batches and preserves cache repair and object identity',async()=>{
+  const {api}=await fixture({testIdentity:'rust-adoption'}),actual=subtree(api),expected=subtree(reference),calls=[];
+  const advance=()=>{actual.updateMatrixWorld();expected.updateMatrixWorld();same(actual,expected);};
+  advance();advance();assert.equal(api.diagnostics(actual).wasmCalls,1);
+  assert.equal(api.installRustTransformBatch({}),false);
+  const runtime={f3d_update_transform_batch(state,parent,force){
+    assert.ok(state instanceof Float64Array);assert.ok(parent instanceof Float64Array);
+    assert.equal(typeof force,'boolean');calls.push(state.length/51);
+    return referenceTransaction(state,parent,force);
+  }};
+  assert.equal(api.installRustTransformBatch(runtime),true);
+  assert.equal(api.installRustTransformBatch(runtime),true);
+  assert.throws(()=>api.installRustTransformBatch({f3d_update_transform_batch(){}}),/one application runtime/);
+  const matrices=[];actual.traverse(node=>matrices.push([node,node.matrix,node.matrix.elements,node.matrixWorld,node.matrixWorld.elements]));
+  advance();advance();assert.deepEqual(calls,[6]);
+  for(const root of [actual,expected])root.children[0].matrixWorld.elements[7]=93;
+  advance();assert.deepEqual(calls,[6]);assert.equal(api.diagnostics(actual).repairedMatrixCells,1);
+  for(const root of [actual,expected])root.children[1].position.x+=2;
+  advance();assert.deepEqual(calls,[6,6]);
+  const stats=api.diagnostics(actual);
+  assert.equal(stats.rustWasmCalls,2);assert.equal(stats.rustObjects,12);
+  assert.equal(stats.implementationOwner,'rust-wasm-f3d-scene');
+  for(const [node,matrix,local,world,elements]of matrices){
+    assert.equal(node.matrix,matrix);assert.equal(matrix.elements,local);
+    assert.equal(node.matrixWorld,world);assert.equal(world.elements,elements);
+  }
+});
+
+test('Rust ABI batches retain manual world boundaries, pivots and both public entry points',async()=>{
+  const {api}=await fixture({testIdentity:'rust-manual'});
+  api.installRustTransformBatch({f3d_update_transform_batch:referenceTransaction});
+  for(const method of ['updateMatrixWorld','updateWorldMatrix'])for(let seed=0;seed<8;seed++)for(const force of [false,true]){
+    const actual=subtree(api),expected=subtree(reference);
+    for(const [root,types]of [[actual,api],[expected,reference]]){
+      configureManual(root);let index=0;
+      root.traverse(node=>{
+        if(node===root)return;
+        const i=index++,flags=(seed+i*5)%8;
+        node.matrixAutoUpdate=!!(flags&1);node.matrixWorldAutoUpdate=!!(flags&2);node.matrixWorldNeedsUpdate=!!(flags&4);
+        node.quaternion.set(i/7,-i/11,1,2);node.pivot=new types.Vector3(i/3,1e16,-0);
+        fill(node.matrix,seed+i);fill(node.matrixWorld,seed+i+11);
+      });
+      if(method==='updateMatrixWorld')root.updateMatrixWorld(force);else root.updateWorldMatrix(false,true,force);
+    }
+    same(actual,expected);assert.equal(api.diagnostics(actual).rustWasmCalls,1);
+  }
+});
+
+test('Rust transactions publish before callbacks and repack following spans after mutations',async()=>{
+  const {api}=await fixture({testIdentity:'rust-spans'}),counts=[],traces=[[],[]];
+  api.installRustTransformBatch({f3d_update_transform_batch(state,parent,force){
+    counts.push(state.length/51);return referenceTransaction(state,parent,force);
+  }});
+  const actual=group(api,7),expected=group(reference,7);
+  for(const [index,root]of [actual,expected].entries()){
+    const child=root.children[2],update=child.updateMatrixWorld;
+    child.updateMatrixWorld=function(...args){
+      traces[index].push([...root.children[0].matrixWorld.elements]);
+      root.children[5].position.x+=13;
+      return update.apply(this,args);
+    };
+    root.updateMatrixWorld();
+  }
+  same(actual,expected);assert.deepEqual(traces[0],traces[1]);
+  assert.deepEqual(counts,[2,4]);assert.equal(api.diagnostics(actual).rustObjects,6);
+});
+
+test('Rust transaction failures discard output and retain original synchronous updates',async()=>{
+  for(const failure of ['trap','shape','type']){
+    const {api}=await fixture({testIdentity:'rust-failure-'+failure}),actual=subtree(api),expected=subtree(reference);
+    api.installRustTransformBatch({f3d_update_transform_batch(state){
+      state[29]=123456;
+      if(failure==='trap')throw new Error('fixture trap');
+      if(failure==='shape')return new Float64Array(state.length-1);
+      return Array.from(state);
+    }});
+    actual.updateMatrixWorld();expected.updateMatrixWorld();same(actual,expected);
+    assert.equal(api.diagnostics(actual).wasmCalls,0);
+    assert.equal(api.diagnostics(actual).lastFailure,'TRANSFORM_BATCH_EXECUTION');
+  }
+  const {api}=await fixture({testIdentity:'rust-budget',maxIterations:1}),actual=subtree(api),expected=subtree(reference);
+  let calls=0;api.installRustTransformBatch({f3d_update_transform_batch(){calls++;throw new Error('must not enter');}});
+  actual.updateMatrixWorld();expected.updateMatrixWorld();same(actual,expected);assert.equal(calls,0);
+});
+
+test('late typed-array copy hooks retain source updates before entering the shared Rust ABI',async()=>{
+  const {api}=await fixture({testIdentity:'rust-platform-hooks'});
+  let entries=0;
+  api.installRustTransformBatch({f3d_update_transform_batch(state,parent,force){
+    entries++;return referenceTransaction(state,parent,force);
+  }});
+  const warm=group(api);warm.updateMatrixWorld();
+  assert.equal(api.diagnostics(warm).rustWasmCalls,1);assert.equal(entries,1);
+  const typedPrototype=Object.getPrototypeOf(Float64Array.prototype);
+  const hooks=[
+    [globalThis,'Float64Array'],[globalThis,'Uint8Array'],
+    [Float64Array,Symbol.hasInstance],[Uint8Array,Symbol.hasInstance],
+    [Float64Array,Symbol.species],[Uint8Array,Symbol.species],
+    [Object.getPrototypeOf(Float64Array),Symbol.species],
+    ...['set','subarray','slice','buffer','byteLength','byteOffset','length'].map(key=>[typedPrototype,key]),
+    ...['byteLength','detached','resizable'].map(key=>[ArrayBuffer.prototype,key]),
+  ];
+  for(const method of ['updateMatrixWorld','updateWorldMatrix'])for(const [target,key]of hooks){
+    const actual=group(api),expected=group(reference),saved=Object.getOwnPropertyDescriptor(target,key);
+    for(const root of [actual,expected]){
+      root.children[1].matrixAutoUpdate=false;root.children[1].matrixWorldNeedsUpdate=true;
+      fill(root.children[1].matrix,7);
+    }
+    let callbacks=0;
+    try{
+      Object.defineProperty(target,key,{configurable:true,get(){callbacks++;throw new Error('unexpected copy hook');}});
+      if(method==='updateMatrixWorld')actual.updateMatrixWorld(true);else actual.updateWorldMatrix(false,true,true);
+    }finally{if(saved)Object.defineProperty(target,key,saved);else delete target[key];}
+    if(method==='updateMatrixWorld')expected.updateMatrixWorld(true);else expected.updateWorldMatrix(false,true,true);
+    same(actual,expected);assert.equal(callbacks,0,String(key));assert.equal(entries,1,String(key));
+    assert.deepEqual(api.diagnostics(actual),{
+      wasmCalls:0,objects:0,fallbackCalls:1,lastFailure:'TRANSFORM_BATCH_PLATFORM'});
+  }
+});
+
+test('generated shared Rust transform export matches pinned source with synchronous materialization',
+  {skip:!process.env.F3D_TEST_RUNTIME_PACKAGE && 'Set F3D_TEST_RUNTIME_PACKAGE to the generated runtime package'},async()=>{
+  const root=path.resolve(process.env.F3D_TEST_RUNTIME_PACKAGE);
+  const wasm=await import(pathToFileURL(path.join(root,'f3d_runtime.js')).href);
+  const instance=await wasm.default({module_or_path:fs.readFileSync(path.join(root,'f3d_runtime_bg.wasm'))});
+  assert.ok(instance.memory instanceof WebAssembly.Memory);
+  const {api}=await fixture({testIdentity:'compiled-rust'});
+  assert.equal(api.installRustTransformBatch(wasm),true);
+  for(const value of [-0,0,1e16,NaN,Infinity,-Infinity]){
+    const actual=subtree(api),expected=subtree(reference);
+    for(const [scene,types]of [[actual,api],[expected,reference]]){
+      scene.children[0].pivot=new types.Vector3(value,1,-0);
+      scene.children[0].quaternion.set(1,1,0,0);scene.children[0].scale.set(-1,.5,0);
+      scene.children[1].matrixAutoUpdate=false;fill(scene.children[1].matrix,7);
+      scene.updateWorldMatrix(false,true,true);
+    }
+    same(actual,expected);assert.equal(api.diagnostics(actual).rustWasmCalls,1);
+  }
+});
 
 test('built-core pin remains exact and source modules require their Matrix4 input',()=>{
   const source=fs.readFileSync(path.join(upstream,'build/three.core.js'),'utf8');

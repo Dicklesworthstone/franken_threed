@@ -1662,6 +1662,11 @@ export async function buildApplication(entryPath, outDir, options = {}) {
       initialization: integrateRustCore ? "renderer-init" : "not-injected",
       singleWasmInstance: integrateRustCore,
       ...(integrateRustCore ? {instanceScope: "routed-renderers", component: "program-uniform-allocation"} : {}),
+      ...(integrateRustCore && options.specializeNumeric &&
+        (!enabledLibraryKernels || enabledLibraryKernels.has("transformBatches")) ? {transformBatches: {
+          initialization: "renderer-init", implementationOwner: "rust-wasm-f3d-scene-when-export-present",
+          fallback: "source-derived-wasm-or-retained-js", accelerationClaim: false,
+        }} : {}),
       implementationOwner: integrateRustCore ? "rust-wasm-program-uniform-allocation"
         : rustWasmPackage ? "packaged-wasm-not-executed" : "host-bridge-awaiting-wasm",
       bridgeEntry: "f3d_rust_core_bridge.mjs",

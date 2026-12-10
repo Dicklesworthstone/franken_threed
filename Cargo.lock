@@ -459,11 +459,67 @@ dependencies = [
 ]
 
 [[package]]
+name = "f3d-assets"
+version = "0.1.0"
+dependencies = [
+ "f3d-core",
+ "serde",
+]
+
+[[package]]
+name = "f3d-cli"
+version = "0.1.0"
+dependencies = [
+ "f3d-assets",
+ "f3d-compiler",
+ "f3d-conformance",
+ "f3d-core",
+ "f3d-shader",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "f3d-compiler"
+version = "0.1.0"
+dependencies = [
+ "f3d-core",
+ "f3d-graph",
+ "f3d-scene",
+ "f3d-shader",
+ "serde",
+]
+
+[[package]]
+name = "f3d-conformance"
+version = "0.1.0"
+dependencies = [
+ "f3d-assets",
+ "f3d-compiler",
+ "f3d-core",
+ "f3d-gpu",
+ "f3d-graph",
+ "f3d-math",
+ "f3d-scene",
+ "f3d-shader",
+ "serde",
+]
+
+[[package]]
 name = "f3d-core"
 version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "f3d-gpu"
+version = "0.1.0"
+dependencies = [
+ "f3d-core",
+ "f3d-graph",
+ "serde",
 ]
 
 [[package]]
@@ -489,12 +545,31 @@ version = "0.1.0"
 dependencies = [
  "asupersync",
  "f3d-core",
+ "f3d-gpu",
  "f3d-graph",
  "f3d-math",
+ "f3d-scene",
  "js-sys",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
+]
+
+[[package]]
+name = "f3d-scene"
+version = "0.1.0"
+dependencies = [
+ "f3d-core",
+ "f3d-math",
+ "serde",
+]
+
+[[package]]
+name = "f3d-shader"
+version = "0.1.0"
+dependencies = [
+ "f3d-core",
+ "serde",
 ]
 
 [[package]]

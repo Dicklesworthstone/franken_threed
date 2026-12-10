@@ -18,8 +18,12 @@ pub mod regions;
 pub mod scene_bridge;
 pub mod simd_compose;
 pub mod skeleton;
+pub mod transform_batch;
 pub mod uniform_bridge;
 
+pub use transform_batch::{TransformBatchError, update_transform_batch, update_transform_batch_owned};
+#[cfg(all(feature = "browser", target_arch = "wasm32"))]
+pub use transform_batch::f3d_update_transform_batch;
 pub use uniform_bridge::UniformPageBridge;
 #[cfg(all(feature = "browser", target_arch = "wasm32"))]
 pub use uniform_bridge::WasmUniformPageAllocator;

@@ -75,7 +75,7 @@ test('multiply and premultiply preserve f64 operator order including nonfinite v
 });
 
 test('retained Object3D hierarchy updates execute native matrix or subtree kernels and expose current world matrices',()=>{
-  for(const {api,core}of fixtures) {
+  for(const {api}of fixtures) {
     const scene=new api.Object3D(),parent=new api.Object3D(),child=new api.Object3D();
     const refScene=new reference.Object3D(),refParent=new reference.Object3D(),refChild=new reference.Object3D();
     scene.add(parent);parent.add(child);refScene.add(refParent);refParent.add(refChild);
@@ -85,10 +85,10 @@ test('retained Object3D hierarchy updates execute native matrix or subtree kerne
       scene.updateMatrixWorld(true);refScene.updateMatrixWorld(true);
       assert.deepEqual(child.matrixWorld.elements,refChild.matrixWorld.elements);
     }
-    assert.equal(api.diagnostics(parent.matrixWorld).wasmCalls,core?0:24);
-    assert.equal(api.diagnostics(child.matrixWorld).wasmCalls,core?0:24);
-    assert.equal(api.transformDiagnostics(scene).wasmCalls,core?24:0);
-    if(core)assert.equal(api.transformDiagnostics(scene).objects,48);
+    assert.equal(api.diagnostics(parent.matrixWorld).wasmCalls,0);
+    assert.equal(api.diagnostics(child.matrixWorld).wasmCalls,0);
+    assert.equal(api.transformDiagnostics(scene).wasmCalls,24);
+    assert.equal(api.transformDiagnostics(scene).objects,48);
   }
 });
 

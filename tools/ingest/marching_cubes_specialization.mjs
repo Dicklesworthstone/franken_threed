@@ -118,10 +118,12 @@ export function specializeMarchingCubesModule(source,{
  * The pinned core build is recognized too, so normal `three` package imports work.
  */
 export function specializeMarchingCubesBase(source,{
-  runtimeModule='./marching_cubes_adapter.mjs',expectedBlob=EVENT_DISPATCHER_SOURCE_BLOB,
+  allocationOnly=false,
+  runtimeModule=allocationOnly?'./numeric_objects.mjs':'./marching_cubes_adapter.mjs',
+  expectedBlob=EVENT_DISPATCHER_SOURCE_BLOB,
 }={}) {
   if (typeof source!=='string' || typeof runtimeModule!=='string' || !runtimeModule ||
-      typeof expectedBlob!=='string' || !/^[a-f0-9]{40}$/.test(expectedBlob)) throw new TypeError('Invalid base source options');
+      typeof allocationOnly!=='boolean' || typeof expectedBlob!=='string' || !/^[a-f0-9]{40}$/.test(expectedBlob)) throw new TypeError('Invalid base source options');
   const hash=sourceBlob(source),defaultPin=expectedBlob===EVENT_DISPATCHER_SOURCE_BLOB;
   const core=defaultPin && createHash('sha256').update(source).digest('hex')===CORE_BUILD_SHA256;
   const colorSource=defaultPin && hash===COLOR_SOURCE_BLOB;
@@ -129,6 +131,9 @@ export function specializeMarchingCubesBase(source,{
   const materialSource=defaultPin && hash===MATERIAL_SOURCE_BLOB;
   const shaderSource=defaultPin && hash===SHADER_MATERIAL_SOURCE_BLOB;
   if (hash!==expectedBlob && !core && !colorSource && !managementSource && !materialSource && !shaderSource) return {changed:false,code:source};
+  // Ordinary transform/Euler batches need the fresh EventDispatcher identity
+  // even when no MarchingCubes kernel or material/color support is reachable.
+  if (allocationOnly && hash!==expectedBlob && !core) return {changed:false,code:source};
   const ast=parse(source),register=fresh(source,'register'),registerPrototype=fresh(source,'material_prototype');
   const registerBallColor=fresh(source,'ball_color'),registerManagement=fresh(source,'color_management');
   const edits=[],registeredClasses=[],registeredPrototypes=[];
@@ -138,7 +143,7 @@ export function specializeMarchingCubesBase(source,{
     edits.push({at:base.body.start+1,text:`\nconstructor() { ${register}(this); }\n`});
     registeredClasses.push('EventDispatcher');
   }
-  if (core || colorSource) {
+  if (!allocationOnly && (core || colorSource)) {
     const color=ast.body.find(node=>node.type==='ClassDeclaration' && node.id?.name==='Color');
     if (!color || color.superClass) throw new TypeError('Expected verified base Color');
     const ctor=constructor(ast,'Color');
@@ -148,14 +153,14 @@ export function specializeMarchingCubesBase(source,{
     registeredClasses.push('Color');
     edits.push({at:color.end,text:`\n${registerBallColor}(Color,()=>ColorManagement);\n`});
   }
-  if(core || managementSource) {
+  if(!allocationOnly && (core || managementSource)) {
     const factory=ast.body.find(node=>node.type==='FunctionDeclaration' && node.id?.name==='createColorManagement');
     const literal=factory?.body.body.find(node=>node.type==='VariableDeclaration' &&
       node.declarations[0]?.id.name==='ColorManagement')?.declarations[0].init;
     if(literal?.type!=='ObjectExpression')throw new TypeError('Missing verified ColorManagement allocation');
     edits.push({at:literal.start,text:`${registerManagement}(`},{at:literal.end,text:')'});
   }
-  const prototypeClasses=core?['EventDispatcher','Material','ShaderMaterial']:
+  const prototypeClasses=allocationOnly?[]:core?['EventDispatcher','Material','ShaderMaterial']:
     materialSource?['Material']:shaderSource?['ShaderMaterial']:
       defaultPin && hash===EVENT_DISPATCHER_SOURCE_BLOB?['EventDispatcher']:[];
   for(const name of prototypeClasses) {
@@ -170,10 +175,10 @@ export function specializeMarchingCubesBase(source,{
   let code=source;
   for (const edit of edits.sort((a,b)=>b.at-a.at)) code=code.slice(0,edit.at)+edit.text+code.slice(edit.at);
   const imports=[];
-  if(registeredClasses.length)imports.push(`registerMarchingCubesObject as ${register}`);
+  if(registeredClasses.length)imports.push(`${allocationOnly?'registerNumericObject':'registerMarchingCubesObject'} as ${register}`);
   if(registeredPrototypes.length)imports.push(`registerMarchingCubesMaterialPrototype as ${registerPrototype}`);
-  if(core || colorSource)imports.push(`registerMarchingCubesBallColorClass as ${registerBallColor}`);
-  if(core || managementSource)imports.push(`registerMarchingCubesBallManagement as ${registerManagement}`);
+  if(!allocationOnly && (core || colorSource))imports.push(`registerMarchingCubesBallColorClass as ${registerBallColor}`);
+  if(!allocationOnly && (core || managementSource))imports.push(`registerMarchingCubesBallManagement as ${registerManagement}`);
   const header=`import { ${imports.join(', ')} } from ${JSON.stringify(runtimeModule)};\n`;
   return {changed:true,registeredClasses,registeredPrototypes,code:header+code,header,
     edits:edits.map(edit=>({start:edit.at,end:edit.at,text:edit.text}))};

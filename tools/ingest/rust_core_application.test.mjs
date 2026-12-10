@@ -11,12 +11,14 @@ import {packHtml} from './pack_html.mjs';
 
 const upstream = path.resolve(process.env.F3D_THREE_ROOT ?? 'upstream/three.js');
 const deviceFixture = new URL('./fixtures/gpu_geometry_device.mjs', import.meta.url).href;
+const referenceCore = pathToFileURL(path.join(upstream, 'build/three.core.js')).href;
 const dataUrl = (code, mime = 'text/javascript') => `data:${mime};base64,${Buffer.from(code).toString('base64')}`;
 const runner = new URL(dataUrl(`
 import fs from 'node:fs';
 import {parentPort,workerData} from 'node:worker_threads';
 import {registerHooks} from 'node:module';
 import {geometryDevice} from ${JSON.stringify(deviceFixture)};
+import * as reference from ${JSON.stringify(referenceCore)};
 registerHooks({resolve(specifier,context,next){return next(workerData.imports?.[specifier] ?? specifier,context);}});
 const device=geometryDevice();device.features=new Set();device.limits.maxTextureDimension2D=8192;
 device.createSampler=x=>x;
@@ -31,7 +33,31 @@ Object.defineProperty(globalThis,'navigator',{configurable:true,value:{gpu:{requ
 let release,constructed;
 const atConstructor=new Promise(resolve=>{constructed=resolve;});
 const host=globalThis.__f3dRust={device,events:[],evaluations:0,initializations:0,fetches:[],
-  gate:new Promise(resolve=>{release=resolve;}),constructed};
+  gate:new Promise(resolve=>{release=resolve;}),constructed,
+  reference,transformCalls:0,transformReturns:0,transformRows:[],runtimeReady:false};
+// Host ABI fixture only. Unmodified pinned source computes the reference rows;
+// this hook is not evidence that the Rust implementation executed.
+host.referenceTransform=(state,parent,force)=>{
+  const output=new Float64Array(state),owner=new reference.Object3D(),nodes=[];
+  owner.matrixAutoUpdate=false;owner.matrixWorldAutoUpdate=false;owner.matrixWorld.fromArray(parent);
+  for(let offset=0;offset<state.length;offset+=51){
+    const node=new reference.Object3D(),p=state[offset+45];
+    node.matrixAutoUpdate=state[offset]===1;node.matrixWorldAutoUpdate=state[offset+1]===1;
+    node.matrixWorldNeedsUpdate=state[offset+2]===1;
+    node.position.fromArray(state,offset+3);node.quaternion.fromArray(state,offset+6);node.scale.fromArray(state,offset+10);
+    node.matrix.fromArray(state,offset+13);node.matrixWorld.fromArray(state,offset+29);
+    if(state[offset+47])node.pivot=new reference.Vector3().fromArray(state,offset+48);
+    (p<0?owner:nodes[p]).add(node);nodes.push(node);
+    output[offset+46]=node.matrixAutoUpdate||node.matrixWorldNeedsUpdate||(p<0?force:output[p*51+46])?1:0;
+  }
+  owner.updateMatrixWorld(force);
+  for(const [i,node]of nodes.entries()){
+    const offset=i*51;
+    output[offset+2]=node.matrixWorldNeedsUpdate?1:0;
+    output.set(node.matrix.elements,offset+13);output.set(node.matrixWorld.elements,offset+29);
+  }
+  return output;
+};
 const nativeFetch=globalThis.fetch;
 globalThis.fetch=async input=>{
   const url=new URL(input);host.fetches.push(url.protocol);
@@ -65,7 +91,7 @@ async function execute(entry) {
   } finally {clearTimeout(timer); await thread.terminate();}
 }
 
-function fixture(source, {allocator = true, runtimePackage = null} = {}) {
+function fixture(source, {allocator = true, runtimePackage = null, transformBatch = false} = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'f3d-rust-application-'));
   const sourceDir = path.join(root, 'source'), pkg = path.join(root, 'pkg'), out = path.join(root, 'out');
   fs.mkdirSync(sourceDir); fs.mkdirSync(pkg);
@@ -74,24 +100,53 @@ function fixture(source, {allocator = true, runtimePackage = null} = {}) {
   const three = pathToFileURL(path.join(upstream, 'build/three.webgpu.js')).href;
   fs.writeFileSync(path.join(sourceDir, 'index.html'),
     `<script type="importmap">${JSON.stringify({imports: {'three/webgpu': three}})}</script><script type="module" src="./main.mjs"></script>`);
-  if (runtimePackage) fs.cpSync(path.resolve(runtimePackage), pkg, {recursive: true});
+  if (runtimePackage) {
+    fs.cpSync(path.resolve(runtimePackage), pkg, {recursive: true});
+    if (transformBatch) {
+      // Count calls around the real generated export without replacing its
+      // implementation. Only the environment-gated test uses this package.
+      const filename = path.join(pkg, 'f3d_runtime.js'), code = fs.readFileSync(filename, 'utf8');
+      const exported = parse(code, {ecmaVersion: 'latest', sourceType: 'module'}).body.find(node =>
+        node.type === 'ExportNamedDeclaration' && node.declaration?.type === 'FunctionDeclaration' &&
+        node.declaration.id.name === 'f3d_update_transform_batch');
+      assert.ok(exported, 'compiled runtime must export f3d_update_transform_batch');
+      const name = exported.declaration.id;
+      fs.writeFileSync(filename, code.slice(0, exported.start) + code.slice(exported.declaration.start, name.start) +
+        'compiledTransformBatch' + code.slice(name.end) + `
+export function f3d_update_transform_batch(state,parent,force){
+  const host=globalThis.__f3dRust;host.transformCalls++;host.transformRows.push(state.length/51);
+  const output=compiledTransformBatch(state,parent,force);
+  if(!(output instanceof Float64Array)||output.length!==state.length)throw new Error('INVALID_COMPILED_TRANSFORM_RESULT');
+  host.transformReturns++;return output;
+}
+`);
+    }
+  }
   else {
     fs.writeFileSync(path.join(pkg, 'f3d_runtime.js'), `
     globalThis.__f3dRust.evaluations++;
     ${allocator ? 'export class WasmUniformPageAllocator {}' : ''}
+    ${transformBatch ? `export function f3d_update_transform_batch(state,parent,force){
+      const host=globalThis.__f3dRust;
+      if(!host.runtimeReady)throw new Error('TRANSFORM_BEFORE_RUNTIME_INIT');
+      host.transformCalls++;host.transformRows.push(state.length/51);
+      const output=host.referenceTransform(state,parent,force);
+      host.transformReturns++;return output;
+    }` : ''}
     export default async function init(){
       globalThis.__f3dRust.initializations++;
       const response=await fetch(new URL('./f3d_runtime_bg.wasm',import.meta.url));
       await WebAssembly.compile(await response.arrayBuffer());
+      globalThis.__f3dRust.runtimeReady=true;
     }
   `);
     fs.writeFileSync(path.join(pkg, 'f3d_runtime_bg.wasm'), Buffer.from([0,97,115,109,1,0,0,0]));
   }
   return {root, sourceDir, pkg, out, entry: path.join(sourceDir, 'index.html')};
 }
-const build = f => buildApplication(f.entry, f.out, {routeWebGPURenderer: true,
+const build = (f, options = {}) => buildApplication(f.entry, f.out, {routeWebGPURenderer: true,
   specializeRustCore: true, rustWasmPkgDir: f.pkg, requireRustWasm: true,
-  packageRootUrl: pathToFileURL(upstream + path.sep).href});
+  packageRootUrl: pathToFileURL(upstream + path.sep).href, ...options});
 
 function packedEntry(filename) {
   const html = fs.readFileSync(filename, 'utf8');
@@ -148,6 +203,108 @@ test('routed Rust core initializes lazily once after relocation and standalone p
     {...expected, fetches: ['file:']});
   fs.renameSync(relocated, path.join(f.root, 'output-unavailable'));
   assert.deepEqual(await execute(standalone), {...expected, fetches: ['data:']});
+});
+
+const TRANSFORM_PROGRAM = `import {Group,Object3D,Vector3,WebGPURenderer} from 'three/webgpu';
+const host=globalThis.__f3dRust;
+const classes={Group,Object3D,Vector3};
+function tree(api){
+  const root=new api.Group(),branch=new api.Group();root.position.set(2,-1,4);root.add(branch);
+  branch.position.set(1,3,-2);branch.quaternion.set(.2,-.1,.3,.9);branch.scale.set(-2,.5,3);
+  branch.pivot=new api.Vector3(.5,-.25,1);
+  for(let i=0;i<4;i++){
+    const child=new api.Object3D();child.position.set(i/3,2,-1);child.rotation.set(i/7,-.3,.2);
+    child.scale.set(1+i/5,2,.5);branch.add(child);
+  }
+  const manual=branch.children[1];manual.matrixAutoUpdate=false;
+  manual.matrix.makeTranslation(5,-4,3);manual.matrixWorldNeedsUpdate=true;
+  return {root,branch};
+}
+function snapshot(root){const result=[];root.traverse(node=>result.push([
+  node.matrix.elements.slice(),node.matrixWorld.elements.slice(),node.matrixWorldNeedsUpdate]));return result;}
+const actual=tree(classes),reference=tree(host.reference),snapshots=[],calls=[];
+const local=actual.branch.children[0].matrix.elements,world=actual.branch.children[0].matrixWorld.elements;
+const capture=(a=actual,b=reference)=>snapshots.push({actual:snapshot(a.root),reference:snapshot(b.root)});
+// Warm the generated source dispatch before the lazily loaded runtime exists.
+actual.root.updateMatrixWorld();reference.root.updateMatrixWorld();capture();calls.push(host.transformCalls);
+const first=new WebGPURenderer({device:host.device});
+const second=new WebGPURenderer({device:host.device});
+host.constructed();await host.gate;
+const firstReady=first.init(),secondReady=second.init();
+await firstReady;await secondReady;calls.push(host.transformCalls);
+actual.branch.children[0].position.x+=3;reference.branch.children[0].position.x+=3;
+actual.root.updateMatrixWorld();reference.root.updateMatrixWorld();capture();calls.push(host.transformCalls);
+const fresh=tree(classes),freshReference=tree(host.reference);
+fresh.root.updateWorldMatrix(false,true,true);freshReference.root.updateWorldMatrix(false,true,true);
+capture(fresh,freshReference);calls.push(host.transformCalls);
+first.dispose();
+actual.branch.pivot.z+=2;reference.branch.pivot.z+=2;
+actual.root.updateWorldMatrix(true,true);reference.root.updateWorldMatrix(true,true);capture();calls.push(host.transformCalls);
+export const observed={calls,returns:host.transformReturns,rows:host.transformRows,snapshots,
+  identityPreserved:actual.branch.children[0].matrix.elements===local&&actual.branch.children[0].matrixWorld.elements===world,
+  firstDisposed:first.info.f3d.rustCore.disposed,secondInitialized:second.info.f3d.rustCore.initialized};
+second.dispose();
+`;
+
+function assertTransforms(actual, {rust, compiled = false, protocol}) {
+  assert.equal(actual.ok, true, actual.message);
+  assert.deepEqual(actual.before.fetches, [], 'warming transforms and constructing renderers do not load the runtime');
+  assert.deepEqual(actual.fetches, [protocol], 'concurrent renderer initialization loads one runtime asset');
+  if (!compiled) {
+    assert.deepEqual(actual.before, {evaluations: 0, initializations: 0, fetches: []});
+    assert.equal(actual.evaluations, 1);
+    assert.equal(actual.initializations, 1);
+  }
+  assert.deepEqual(actual.observed.calls, rust ? [0, 0, 1, 2, 3] : [0, 0, 0, 0, 0]);
+  assert.equal(actual.observed.returns, rust ? 3 : 0, 'successful ABI returns cannot be replaced by trapped-call fallback');
+  assert.deepEqual(actual.observed.rows, rust ? [5, 5, 5] : []);
+  assert.equal(actual.observed.identityPreserved, true);
+  assert.equal(actual.observed.firstDisposed, true);
+  assert.equal(actual.observed.secondInitialized, true);
+  for (const snapshot of actual.observed.snapshots) assert.deepEqual(snapshot.actual, snapshot.reference);
+  assert.notDeepEqual(actual.observed.snapshots[0].actual, actual.observed.snapshots[1].actual,
+    'the warm dispatch must publish changed matrix values after initialization');
+  assert.notDeepEqual(actual.observed.snapshots[1].actual, actual.observed.snapshots[3].actual,
+    'disposing one renderer must not disable the shared transform runtime');
+}
+
+for (const [name, transformBatch, specializeNumeric] of [
+  ['optional transform export', true, true],
+  ['older runtime without transform export', false, true],
+  ['transform export with numeric specialization disabled', true, false],
+]) test(`emitted applications preserve lazy shared transform ownership with ${name} after relocation and packing (host ABI fixture)`, async () => {
+  const f = fixture(TRANSFORM_PROGRAM, {transformBatch}), result = await build(f, {specializeNumeric});
+  assert.equal(result.rendererRoute.routed, true, JSON.stringify(result.rendererRoute));
+  assert.equal(result.rustCore.runtimeIntegrated, true);
+  if (specializeNumeric) assert.deepEqual(result.rustCore.transformBatches, {
+    initialization: 'renderer-init', implementationOwner: 'rust-wasm-f3d-scene-when-export-present',
+    fallback: 'source-derived-wasm-or-retained-js', accelerationClaim: false,
+  });
+  else assert.equal(result.rustCore.transformBatches, undefined);
+  const packed = path.join(f.root, 'standalone.html');
+  packHtml(path.join(f.out, 'index.html'), packed);
+  const standalone = packedEntry(packed);
+  fs.renameSync(f.sourceDir, path.join(f.root, 'source-unavailable'));
+  fs.renameSync(f.pkg, path.join(f.root, 'package-unavailable'));
+  const relocated = path.join(f.root, 'relocated');fs.renameSync(f.out, relocated);
+  const rust = transformBatch && specializeNumeric;
+  assertTransforms(await execute({url: pathToFileURL(path.join(relocated, result.entryFiles[0])).href, gated: true}),
+    {rust, protocol: 'file:'});
+  fs.renameSync(relocated, path.join(f.root, 'output-unavailable'));
+  assertTransforms(await execute(standalone), {rust, protocol: 'data:'});
+});
+
+test('generated Rust transform export executes warm and fresh scene batches in a relocated emitted application',
+  {skip: !process.env.F3D_TEST_RUNTIME_PACKAGE && 'Set F3D_TEST_RUNTIME_PACKAGE to the generated runtime package'}, async () => {
+  const f = fixture(TRANSFORM_PROGRAM, {runtimePackage: process.env.F3D_TEST_RUNTIME_PACKAGE, transformBatch: true});
+  const result = await build(f, {specializeNumeric: true});
+  assert.equal(result.rustCore.runtimeIntegrated, true);
+  assert.ok(result.rustCore.wasmBytes > 10000, 'use the compiled runtime package');
+  fs.renameSync(f.sourceDir, path.join(f.root, 'source-unavailable'));
+  fs.renameSync(f.pkg, path.join(f.root, 'package-unavailable'));
+  const relocated = path.join(f.root, 'relocated');fs.renameSync(f.out, relocated);
+  assertTransforms(await execute({url: pathToFileURL(path.join(relocated, result.entryFiles[0])).href, gated: true}),
+    {rust: true, compiled: true, protocol: 'file:'});
 });
 
 for (const authored of [true, false])

@@ -97,9 +97,11 @@ export function marchingCubesRollupPlugin(options={}) {
         if (result.changed) return {code:result.code,map:null};
       }
       const edits=[],headers=[];let tail='';
-      if (kernelEnabled('marchingCubes') && (code.includes('class EventDispatcher') || code.includes('class Color') ||
-          code.includes('class Material') || code.includes('class ShaderMaterial') || code.includes('function createColorManagement'))) {
-        const base=specializeMarchingCubesBase(code,{runtimeModule:ADAPTER});
+      const marchingBase=kernelEnabled('marchingCubes');
+      const objectWitness=kernelEnabled('transformBatches') || kernelEnabled('eulerUpdates');
+      if ((marchingBase || objectWitness) && (code.includes('class EventDispatcher') || marchingBase &&
+          (code.includes('class Color') || code.includes('class Material') || code.includes('class ShaderMaterial') || code.includes('function createColorManagement')))) {
+        const base=specializeMarchingCubesBase(code,{runtimeModule:marchingBase?ADAPTER:OBJECTS,allocationOnly:!marchingBase});
         if (base.changed) {
           if (base.registeredClasses.includes('EventDispatcher')) registrations++;
           if (base.registeredClasses.includes('Color')) colorRegistrations++;

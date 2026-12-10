@@ -52,7 +52,8 @@ async function fixture(options={},changedMatrix=false,withCore=false,production=
     resolveId(id){return id===entry?id:null;},load(id){return id===entry?source:null;}},plugin]});
   try {
     const result=await bundle.generate({format:'es'});
-    return {api:await import('data:text/javascript;base64,'+Buffer.from(result.output[0].code).toString('base64')),reports};
+    return {api:await import('data:text/javascript;base64,'+Buffer.from(result.output[0].code).toString('base64')),
+      reports,libraryReport:plugin.api.getReport()};
   } finally {await bundle.close();}
 }
 let native,limited,modified;
@@ -274,4 +275,30 @@ test('production source imports admit pinned inherited classes in mixed scenes',
     assert.equal(api.diagnostics(actual).fallbackCalls,0,method);
     assert.equal(api.diagnostics(actual).objects,kinds.length+2,method);
   }
+});
+
+test('pruned production transform kernels retain allocation proofs without MarchingCubes support',async()=>{
+  const enabledKernels=new Set(['matrixMultiplication','transformBatches','eulerUpdates']);
+  const {api,libraryReport}=await fixture({enabledKernels},false,false,true);
+  assert.equal(libraryReport.compiledAddons,0);assert.equal(libraryReport.registeredColorModules,0);
+  assert.equal(libraryReport.registeredBaseModules,1);
+  for(const method of ['updateMatrixWorld','updateWorldMatrix']){
+    const actual=tree(api),expected=tree(reference);
+    update(actual,method);update(expected,method);same(actual,expected);
+    assert.equal(api.diagnostics(actual).wasmCalls,1);
+    assert.equal(api.diagnostics(actual).objects,5);
+    const traces=[[],[]],a=foreignObject(api,traces[0]),b=foreignObject(reference,traces[1]);
+    actual.add(a);expected.add(b);traces[0].length=0;traces[1].length=0;
+    update(actual,method);update(expected,method);
+    assert.deepEqual(traces[0],traces[1]);same(actual,expected);
+    assert.ok(traces[0].length>0);
+  }
+  const core=fs.readFileSync(path.join(upstream,'build/three.core.js'),'utf8');
+  const proof=specializeMarchingCubesBase(core,{runtimeModule:'objects',allocationOnly:true});
+  assert.deepEqual(proof.registeredClasses,['EventDispatcher']);assert.deepEqual(proof.registeredPrototypes,[]);
+  assert.match(proof.header,/registerNumericObject/);assert.doesNotMatch(proof.header,/MarchingCubes|Color/);
+  assert.match(specializeMarchingCubesBase(core,{allocationOnly:true}).header,/numeric_objects\.mjs/);
+  assert.equal(specializeMarchingCubesBase(core+'\n',{allocationOnly:true}).changed,false);
+  assert.equal(specializeMarchingCubesBase(fs.readFileSync(path.join(upstream,'src/math/Color.js'),'utf8'),
+    {allocationOnly:true}).changed,false);
 });

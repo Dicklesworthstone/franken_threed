@@ -35,6 +35,12 @@ offsets. GPU page identity, bind groups, byte snapshots, uploads and queue order
 retain their existing owners. Uniform pages are reused without waiting for GPU
 completion or rotating their identities.
 
+Current packages reserve the fixed-material arena in one `allocate_run` call.
+Its four-word plan describes the page, start, stride and capacity; subsequent
+draws and frames reuse it without per-draw Wasm allocation. Native-node and ESSL
+draws keep their separate planners. Packages without `allocate_run` retain the
+scalar allocator path.
+
 `renderer.info.f3d.rustCore` reports initialization, the
 `program-uniform-allocation` component, live allocators and actual allocation
 calls. The build report distinguishes an integrated allocator from a package that
@@ -50,6 +56,31 @@ F3D_TEST_RUNTIME_PACKAGE=path/to/pkg node --test --test-concurrency=1 tools/inge
 It runs real Wasm through the renderer's program owners with a recording GPU;
 omitting the environment variable uses a host ABI fixture. See
 `PACKED_MODULES.md` for the emitted-application and standalone tests.
+
+### Executing guarded Rust transform batches
+
+Combine the Rust package flags with `--specialize-numeric` to connect admitted
+transform batches to the same initialized runtime. A package exporting
+`f3d_update_transform_batch` executes the numeric portion of pinned
+`Object3D.updateMatrixWorld` and `updateWorldMatrix` descendant updates in
+`f3d-scene`. Existing source fingerprints, identity and alias guards, manual
+matrix flags, callback boundaries and synchronous public matrix publication
+remain enforced by the compiler's adapter. Each callback-free batch crosses the
+boundary once using owned `f64` inputs and output. An unchanged automatic batch
+can reuse its previous result without another call.
+
+Registration happens after the shared renderer initializer completes. CPU-only
+applications, pre-initialization updates and older packages without this export
+retain the source-derived numeric Wasm or original JavaScript path. The build
+report labels this optional connection separately from uniform allocation;
+`transformBatchDiagnostics` records `rustWasmCalls`, `rustObjects` and the
+`rust-wasm-f3d-scene` owner only after successful execution. A failed transaction
+publishes no partial matrices and runs the original synchronous update.
+
+Run `tools/ingest/transform_batch.test.mjs` with `F3D_TEST_RUNTIME_PACKAGE` set to
+exercise the generated export. The default host ABI cases verify adapter behavior
+against unmodified Three.js objects; they do not establish actual Rust execution.
+This component does not establish full scene ownership, pixel parity or speedup.
 
 The build decides the route from the whole module graph with the existing route
 decider. It substitutes when at least one `WebGPURenderer` construction site routes

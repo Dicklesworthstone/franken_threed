@@ -159,7 +159,7 @@ export function specializeTransformBatch(source,{runtimeModule,matrixSource,maxM
   const attempt=fresh(source,'try_batch'),span=fresh(source,'try_span');
   const enabled=fresh(source,'spans_enabled'),consumed=fresh(source,'consumed');
   const initialize=token+'='+create+'('+JSON.stringify(Buffer.from(artifact.wasm).toString('base64'))+','+
-    TRANSFORM_BATCH_STRIDE+','+maxMemoryPages+(role==='Object3D'?',Matrix4':'')+');\n';
+    TRANSFORM_BATCH_STRIDE+','+maxMemoryPages+','+(role==='Object3D'?'Matrix4':'undefined')+','+maxIterations+');\n';
   for(const name of role==='core'?nodeClasses:['Object3D']) {
     const cls=classes.get(name);
     edits.push({start:cls.end,end:cls.end,text:'\n'+(role==='Object3D'?initialize:'')+

@@ -15,20 +15,23 @@ const wasm=data(host,'WebAssembly'),platform=[],surfaces=[];
 const remember=(object,key)=>platform.push([object,key,descriptor(object,key)]);
 const surface=object=>{const keys=ownKeys(object);surfaces.push([object,prototype(object),keys]);
   for(let i=0;i<keys.length;i++)remember(object,keys[i]);};
-for(const name of ['globalThis','WebAssembly','Array','Object','Number','JSON','Map','Set','TextDecoder','ArrayBuffer','Error'])remember(host,name);
+for(const name of ['globalThis','WebAssembly','Array','Object','Number','JSON','Map','Set','TextDecoder','ArrayBuffer','Float64Array','Uint8Array','Error'])remember(host,name);
 for(const [object,keys]of [
   [Array,['isArray',Symbol.species]],[Object,['freeze']],[Number,['isInteger','isSafeInteger']],
   [JSON,['parse']],[Map.prototype,['get','set','has',Symbol.iterator]],
   [Set.prototype,['has','add',Symbol.iterator]],
 ])for(const key of keys)remember(object,key);
 surface(Object.prototype);surface(Array.prototype);surface(U8.prototype);surface(F64.prototype);
+// The shared Rust ABI copies through generated typed-array helpers. Their
+// constructors, species, copy methods and buffer getters must stay callback-free
+// from the initial source snapshot through publication of the owned result.
+surface(F64);surface(U8);surface(prototype(F64));surface(prototype(F64.prototype));
+surface(ArrayBuffer.prototype);
 // Budget failures construct NumericKernelGuardError and use instanceof. Keep
 // their inherited name/code setters and Symbol.hasInstance route callback-free.
 surface(Error);surface(Error.prototype);surface(Function.prototype);
 for(const iterator of [[][Symbol.iterator](),new Map()[Symbol.iterator](),new Set()[Symbol.iterator]()])
   remember(prototype(iterator),'next');
-remember(ArrayBuffer.prototype,'byteLength');
-remember(prototype(F64.prototype),'length');
 for(const name of ['Array','Object','Number','Map','Set','TextDecoder','ArrayBuffer']) {
   const constructor=data(host,name);if(constructor)remember(constructor,'prototype');
 }
