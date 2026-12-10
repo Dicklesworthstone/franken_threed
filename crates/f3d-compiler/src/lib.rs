@@ -14,6 +14,7 @@
 
 extern crate alloc;
 
+pub mod barriers;
 pub mod bundle_reader;
 pub mod codegen;
 pub mod guards;
@@ -26,6 +27,10 @@ pub mod route;
 pub mod sync_contract;
 pub mod worklist;
 
+pub use barriers::{
+    BarrierPlanSummary, CompoundOp, DirtyBatchBitset, EmittedWriteRewrite, WriteSiteKind,
+    WriteSiteSpec, plan_write_barriers, rewrite_write_site,
+};
 pub use bundle_reader::{BundleReadError, INGEST_BUNDLE_SCHEMA_VERSION};
 #[cfg(feature = "serde")]
 pub use bundle_reader::{read_ingested_bundle_json, read_ingested_bundle_value};

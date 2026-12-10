@@ -10,10 +10,13 @@
 use f3d_core::handle::DeviceGeneration;
 use f3d_core::ownership::Epoch;
 use f3d_gpu::{
-    CancelBoundary, CreditWindowError, ErrorScopeFilter, ErrorScopeSerializer, GpuJob,
-    GpuJobState, GpuResourceKind, GpuResourceRegistry, LossRecoveryClass, PipelineVariantCache,
+    BindingStrategy, BundleLookupOutcome, CancelBoundary, CreditWindowError, DrawBucketKey,
+    DrawItemSpec, ErrorScopeFilter, ErrorScopeSerializer, GpuJob, GpuJobState, GpuResourceKind,
+    GpuResourceRegistry, InstancingDecision, InstancingRefusalReason, LossRecoveryClass,
+    OrderingClass, PipelineVariantCache, RenderBundleCache, RenderBundleKey, RenderPassStateCache,
     ResourceError, ResourceLifecycleState, SubmissionEpochTracker, ThreePoolMemoryBudgets,
     TransferDestinationKind, canonical_device_loss_state_table,
+    check_automatic_instancing_legality, organize_draw_buckets, plan_cost_guided_upload_ranges,
 };
 
 // ============================================================================
@@ -344,4 +347,190 @@ fn t22a_5_two_frame_credit_window_high_water_mark_and_terminal_failure_cleanup()
     assert_eq!(tracker.completed_frames(), 2);
     assert_eq!(tracker.failed_frames(), 1);
     assert_eq!(tracker.available_credits(), 2);
+}
+
+// ============================================================================
+// F3D-08.1, 08.2, 08.4: Buckets, upload merging, instancing legality, bundle cache & state reset
+// ============================================================================
+
+#[test]
+fn t08_1_and_2_buckets_cost_guided_range_merging_and_instancing_legality() {
+    let opaque_key = DrawBucketKey {
+        ordering_class: OrderingClass::Opaque { render_order: 0 },
+        pipeline_hash: 100,
+        vertex_layout_hash: 200,
+        binding_strategy: BindingStrategy::StorageTable,
+    };
+    let transp_key = DrawBucketKey {
+        ordering_class: OrderingClass::TransparentBackToFront { render_order: 0 },
+        pipeline_hash: 101,
+        vertex_layout_hash: 200,
+        binding_strategy: BindingStrategy::PerDrawBindGroup,
+    };
+
+    let d1 = DrawItemSpec {
+        object_id: 10,
+        geometry_id: 1,
+        material_id: 1,
+        bucket_key: opaque_key,
+        winding_sign: 1,
+        has_render_callback: false,
+        shader_reads_instance_id: false,
+        source_order: 2,
+    };
+    let d2 = DrawItemSpec {
+        object_id: 11,
+        geometry_id: 1,
+        material_id: 1,
+        bucket_key: opaque_key,
+        winding_sign: 1,
+        has_render_callback: false,
+        shader_reads_instance_id: false,
+        source_order: 0,
+    };
+    let d_transp = DrawItemSpec {
+        object_id: 12,
+        geometry_id: 1,
+        material_id: 2,
+        bucket_key: transp_key,
+        winding_sign: 1,
+        has_render_callback: false,
+        shader_reads_instance_id: false,
+        source_order: 1,
+    };
+
+    let buckets = organize_draw_buckets(&[d_transp, d1, d2]);
+    assert_eq!(buckets.len(), 2);
+    assert_eq!(buckets[0].key, opaque_key, "opaque bucket precedes transparent");
+    assert_eq!(
+        buckets[0].items.iter().map(|i| i.object_id).collect::<Vec<_>>(),
+        vec![11, 10],
+        "source_order preserved inside bucket"
+    );
+
+    // Legal automatic instancing on matching opaque meshes without callbacks or mixed winding.
+    assert_eq!(
+        check_automatic_instancing_legality(&buckets[0].items),
+        InstancingDecision::Grouped {
+            geometry_id: 1,
+            material_id: 1,
+            winding_sign: 1,
+            preserved_object_ids: vec![11, 10],
+        }
+    );
+
+    // Refuses mixed winding determinant (-1 mirrored scale), render callbacks, gl_InstanceID, transparent!
+    let mut mirrored = d2;
+    mirrored.winding_sign = -1;
+    assert!(matches!(
+        check_automatic_instancing_legality(&[d1, mirrored]),
+        InstancingDecision::Refused {
+            reason: InstancingRefusalReason::MixedWindingDeterminant,
+            ..
+        }
+    ));
+    let mut with_cb = d2;
+    with_cb.has_render_callback = true;
+    assert!(matches!(
+        check_automatic_instancing_legality(&[d1, with_cb]),
+        InstancingDecision::Refused {
+            reason: InstancingRefusalReason::PerObjectRenderCallback,
+            ..
+        }
+    ));
+    let mut reads_id = d2;
+    reads_id.shader_reads_instance_id = true;
+    assert!(matches!(
+        check_automatic_instancing_legality(&[d1, reads_id]),
+        InstancingDecision::Refused {
+            reason: InstancingRefusalReason::ShaderReadsInstanceId,
+            ..
+        }
+    ));
+
+    // Cost-guided upload range merging: stride 48 B, call overhead 200 ns, copy 1 ns/byte.
+    // Slots [0, 2] have 48 B gap (48 ns <= 200 ns) -> MERGE; slot 20 has 816 B gap (> 200 ns) -> SPLIT!
+    let ranges = plan_cost_guided_upload_ranges(&[20, 2, 0], 48, 200.0, 1.0);
+    assert_eq!(ranges.len(), 2);
+    assert_eq!(ranges[0].byte_offset, 0);
+    assert_eq!(ranges[0].byte_len, 144);
+    assert_eq!(ranges[0].dirty_item_count, 2);
+    assert_eq!(ranges[1].byte_offset, 20 * 48);
+    assert_eq!(ranges[1].byte_len, 48);
+}
+
+#[test]
+fn t08_4_render_bundle_cache_frame_ring_and_empty_bundle_pass_state_reset() {
+    let mut cache = RenderBundleCache::new();
+    let base_key = RenderBundleKey {
+        device_generation: DeviceGeneration::INITIAL,
+        ring_slot: 0,
+        pipeline_hash: 42,
+        color_formats: vec![1],
+        depth_stencil_format: Some(2),
+        sample_count: 1,
+        bound_resource_ids: vec![10, 20],
+        dynamic_offsets: vec![0],
+        geometry_range: (0, 360),
+        draw_count: 4000,
+        external_texture_frame_token: None,
+    };
+
+    // Initial build -> Rebuilt; static reuse (buffer contents mutated in place) -> Reused!
+    let r1 = cache.lookup_or_rebuild(7, base_key.clone(), true);
+    let b0 = match r1 {
+        BundleLookupOutcome::Rebuilt { bundle_id, .. } => bundle_id,
+        other => panic!("expected initial rebuild, got {other:?}"),
+    };
+    assert_eq!(
+        cache.lookup_or_rebuild(7, base_key.clone(), true),
+        BundleLookupOutcome::Reused { bundle_id: b0 }
+    );
+
+    // Frame-ring slot 1 gets its own independent cached variant without evicting slot 0!
+    let mut slot1 = base_key.clone();
+    slot1.ring_slot = 1;
+    slot1.dynamic_offsets = vec![256];
+    let r_slot1 = cache.lookup_or_rebuild(7, slot1.clone(), true);
+    assert!(matches!(r_slot1, BundleLookupOutcome::Rebuilt { .. }));
+    assert_eq!(
+        cache.lookup_or_rebuild(7, base_key.clone(), true),
+        BundleLookupOutcome::Reused { bundle_id: b0 },
+        "slot 0 variant stays cached while slot 1 is used"
+    );
+
+    // Changing recorded draw_count or dynamic offset on slot 0 MUST rebuild!
+    let mut mutated_count = base_key.clone();
+    mutated_count.draw_count = 4001;
+    assert!(matches!(
+        cache.lookup_or_rebuild(7, mutated_count, true),
+        BundleLookupOutcome::Rebuilt { ref reason, .. } if reason == "draw_count_changed"
+    ));
+
+    // External video texture forces exclusion (§8.5).
+    let mut video_key = base_key.clone();
+    video_key.external_texture_frame_token = Some(99);
+    assert!(matches!(
+        cache.lookup_or_rebuild(7, video_key, true),
+        BundleLookupOutcome::Excluded { .. }
+    ));
+
+    // AGENTS.md Core Invariant #2: executeBundles resets ALL cached render-pass state,
+    // EVEN FOR AN EMPTY BUNDLE SEQUENCE (bundle_count == 0)!
+    let mut pass_state = RenderPassStateCache::new();
+    assert!(pass_state.bind_pipeline(42));
+    assert!(!pass_state.bind_pipeline(42), "warm cache skips redundant setPipeline");
+    assert!(pass_state.bind_group(0, 100, &[0]));
+    assert!(!pass_state.bind_group(0, 100, &[0]));
+    assert!(pass_state.bind_vertex_buffer(0, 500));
+    assert!(pass_state.bind_index_buffer(600));
+
+    // Execute EMPTY bundle sequence!
+    pass_state.on_execute_bundles(0);
+    assert_eq!(pass_state.state_resets(), 1);
+    // Every subsequent direct draw MUST re-emit pipeline, bind group, vertex & index buffers!
+    assert!(pass_state.bind_pipeline(42), "pipeline cache MUST be cold after empty executeBundles");
+    assert!(pass_state.bind_group(0, 100, &[0]), "bind group cache MUST be cold after empty executeBundles");
+    assert!(pass_state.bind_vertex_buffer(0, 500));
+    assert!(pass_state.bind_index_buffer(600));
 }

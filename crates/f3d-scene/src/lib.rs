@@ -12,11 +12,16 @@
 
 extern crate alloc;
 
+pub mod attribute_history;
 pub mod hierarchy;
 pub mod scene_state;
 pub mod simd_compose;
 pub mod skeleton;
 
+pub use attribute_history::{
+    AttributeHistory, ByteRange, PlannedUploadSlice, ReplicaGpuHistory, ReplicaUploadResult,
+    UploadFillSource,
+};
 pub use hierarchy::{HierarchyError, HierarchySolveStats, TransformHierarchy};
 pub use scene_state::{
     AffineDeltaRecord, MotionAffineRecord, PropagationStats, SceneError, SceneState,

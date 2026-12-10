@@ -40,6 +40,14 @@ commands.
     submission epochs, 2-frame bench credit window, high-water-mark
     `onSubmittedWorkDone` retirement, terminal failure cleanup counting 0
     completed frames).
+- **`buckets_and_bundles` (`F3D-08.1/08.2/08.4`)**: `OrderingClass`,
+  `BindingStrategy`, `DrawBucketKey`, `DrawItemSpec`, `DrawBucket`,
+  `organize_draw_buckets`, `plan_cost_guided_upload_ranges`,
+  `InstancingRefusalReason`, `InstancingDecision`,
+  `check_automatic_instancing_legality`, `RenderBundleKey`,
+  `BundleLookupOutcome`, `RenderBundleCache` (frame-ring variants, external
+  video-texture exclusion), and `RenderPassStateCache` (unconditionally clears
+  pass state after `executeBundles`, including empty `[]`).
 - **`staging_ring`**: Bounded 2..=4 frame `StagingRing`, `StagingSlice`,
   `StagingRingError`.
 - **`megabuffer`**: Unified geometry `MegabufferPool`, `MegabufferAllocation`,

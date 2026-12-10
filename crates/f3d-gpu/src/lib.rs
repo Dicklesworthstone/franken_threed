@@ -14,6 +14,7 @@
 extern crate alloc;
 
 pub mod aliasing;
+pub mod buckets_and_bundles;
 pub mod fault_lifecycle;
 pub mod indirect_cull;
 pub mod megabuffer;
@@ -23,6 +24,12 @@ pub mod staging_ring;
 pub use aliasing::{
     AliasingError, AliasingPlan, PhysicalTextureSlot, TextureDescriptor, TextureLifetimeKind,
     alias_transient_textures,
+};
+pub use buckets_and_bundles::{
+    BindingStrategy, BundleLookupOutcome, DrawBucket, DrawBucketKey, DrawItemSpec,
+    InstancingDecision, InstancingRefusalReason, MergedUploadRange, OrderingClass,
+    RenderBundleCache, RenderBundleKey, RenderPassStateCache, check_automatic_instancing_legality,
+    organize_draw_buckets, plan_cost_guided_upload_ranges,
 };
 pub use fault_lifecycle::{
     CancelBoundary, CreditWindowError, DeviceErrorEvent, EpochAckSummary, ErrorScopeFilter,

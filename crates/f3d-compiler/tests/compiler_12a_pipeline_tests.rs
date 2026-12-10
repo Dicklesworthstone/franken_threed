@@ -8,13 +8,14 @@ use std::fs;
 use std::path::Path;
 
 use f3d_compiler::{
-    BUILD_REPORT_SCHEMA_VERSION, BarrierCategory, CommitStrategy, CostModelConstants,
-    CostModelInputs, EffectKind, ExprKind, GuardRuntimeState, IrEffect, IrExpr, IrFunction,
-    IrModule, IrObject, IrObservation, IrProperty, IrStmt, IrValue, NumericOp, NumericType,
-    ObjectShape, ObservationKind, RuntimeAssumptionSnapshot, SemanticIr, StmtKind,
-    SyncViolationKind, VisualPresetMode, WorklistOptimizer, build_compiler_report,
-    emit_application_kernels, evaluate_island_cost, execute_with_commit_strategy, file_span,
-    read_ingested_bundle_json, synthesize_guard_plan, verify_synchronous_island,
+    BUILD_REPORT_SCHEMA_VERSION, BarrierCategory, CommitStrategy, CompoundOp, CostModelConstants,
+    CostModelInputs, DirtyBatchBitset, EffectKind, ExprKind, GuardRuntimeState, IrEffect, IrExpr,
+    IrFunction, IrModule, IrObject, IrObservation, IrProperty, IrStmt, IrValue, NumericOp,
+    NumericType, ObjectShape, ObservationKind, RuntimeAssumptionSnapshot, SemanticIr, StmtKind,
+    SyncViolationKind, VisualPresetMode, WorklistOptimizer, WriteSiteKind, WriteSiteSpec,
+    build_compiler_report, emit_application_kernels, evaluate_island_cost,
+    execute_with_commit_strategy, file_span, plan_write_barriers, read_ingested_bundle_json,
+    synthesize_guard_plan, verify_synchronous_island,
 };
 use f3d_core::ownership::OwnerMode;
 
@@ -540,4 +541,94 @@ fn t12a9_build_report_on_real_h1_h2_and_plan_3_5_escape_copy_fixture() {
             .render_text()
             .contains("[conservative_copy_bytes=4096]")
     );
+}
+
+// ============================================================================
+// 12a.3 (63y.3): Source-level write barriers (no Proxies) + DirtyBatchBitset + escaped scan/copy
+// ============================================================================
+
+#[test]
+fn t12a3_write_barriers_preserve_eval_order_avoid_proxies_and_report_escaped_scan_copy() {
+    let sites = vec![
+        WriteSiteSpec {
+            object_id: 0,
+            field_id: 0,
+            receiver_expr: String::from("mesh.position"),
+            receiver_has_side_effects: false,
+            member: String::from("x"),
+            rhs_expr: String::from("1.5"),
+            kind: WriteSiteKind::SimplePropertyWrite,
+            region_bytes: 0,
+            span: file_span("h1.js", 10, 4),
+        },
+        WriteSiteSpec {
+            object_id: 0,
+            field_id: 1,
+            receiver_expr: String::from("getObj().position"),
+            receiver_has_side_effects: true,
+            member: String::from("y"),
+            rhs_expr: String::from("f()"),
+            kind: WriteSiteKind::CompoundAssignment {
+                op: CompoundOp::AddAssign,
+            },
+            region_bytes: 0,
+            span: file_span("h1.js", 11, 4),
+        },
+        WriteSiteSpec {
+            object_id: 1,
+            field_id: 3,
+            receiver_expr: String::from("mesh.rotation"),
+            receiver_has_side_effects: false,
+            member: String::from("x"),
+            rhs_expr: String::from("t * 0.1"),
+            kind: WriteSiteKind::EulerQuaternionSetter,
+            region_bytes: 0,
+            span: file_span("h1.js", 12, 4),
+        },
+        WriteSiteSpec {
+            object_id: 2,
+            field_id: 0,
+            receiver_expr: String::from("escapedArray"),
+            receiver_has_side_effects: false,
+            member: String::from("0"),
+            rhs_expr: String::from("9.0"),
+            kind: WriteSiteKind::EscapedAliasWrite,
+            region_bytes: 2048,
+            span: file_span("h1.js", 20, 4),
+        },
+    ];
+
+    let plan = plan_write_barriers(&sites);
+    assert_eq!(plan.covered_barrier_sites, 3);
+    assert_eq!(plan.escaped_scan_copy_sites, 1);
+    assert_eq!(plan.total_scan_copy_bytes, 2048);
+    assert!(plan.rewrites.iter().all(|r| !r.uses_proxy_or_accessor));
+
+    // Simple write: no unnecessary temp, barrier strictly AFTER write.
+    assert!(!plan.rewrites[0].uses_receiver_temporary);
+    assert!(plan.rewrites[0].barrier_after_write);
+    assert_eq!(
+        plan.rewrites[0].rewritten_js,
+        "mesh.position.x = 1.5; __f3d_mark_dirty(0, 0);"
+    );
+
+    // Side-effecting receiver: uses single temp `__f3d_r`, compound `+=`, barrier AFTER write.
+    assert!(plan.rewrites[1].uses_receiver_temporary);
+    assert!(plan.rewrites[1].rewritten_js.contains("const __f3d_r = getObj().position;"));
+    assert!(plan.rewrites[1].rewritten_js.contains("__f3d_r.y += f(); __f3d_mark_dirty(0, 1);"));
+
+    // Escaped alias routed to scan/copy with exact byte count.
+    assert!(plan.rewrites[3].routed_to_scan_copy);
+    assert_eq!(plan.rewrites[3].scan_copy_bytes, 2048);
+
+    // DirtyBatchBitset deduplicates writes and drains in deterministic order.
+    let mut batch = DirtyBatchBitset::new(16, 6);
+    assert!(batch.mark_dirty(3, 2));
+    assert!(!batch.mark_dirty(3, 2), "duplicate write coalesces");
+    assert!(batch.mark_dirty(0, 5));
+    assert!(batch.mark_dirty(1, 0));
+    assert_eq!(batch.dirty_count(), 3);
+    assert!(batch.is_dirty(3, 2));
+    assert_eq!(batch.drain_dirty(), vec![(0, 5), (1, 0), (3, 2)]);
+    assert_eq!(batch.dirty_count(), 0);
 }

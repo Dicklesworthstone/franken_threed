@@ -324,7 +324,99 @@ async function runSuite() {
     record("07.1_22a.3_device_loss_generation_invalidation_and_fresh_device_recovery", false, { error: String(err) });
   }
 
-  report.passed = checks.length === 5 && checks.every((c) => c.passed);
+  // --------------------------------------------------------------------------
+  // Check 6 (08.4 / AGENTS.md Core Invariant #2): executeBundles([]) empty sequence
+  // clears render-pass state — broken un-invalidated control triggers real GPUValidationError,
+  // while cache-reset candidate rebinds pipeline & draws exact blue [0, 0, 255, 255]!
+  // --------------------------------------------------------------------------
+  try {
+    const adapter3 = await navigator.gpu.requestAdapter();
+    const device3 = await adapter3.requestDevice();
+    const blueModule = device3.createShaderModule({
+      code: `
+        @vertex fn vs_main(@builtin(vertex_index) idx: u32) -> @builtin(position) vec4<f32> {
+          var pos = array<vec2<f32>, 3>(vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
+          return vec4<f32>(pos[idx], 0.0, 1.0);
+        }
+        @fragment fn fs_main() -> @location(0) vec4<f32> {
+          return vec4<f32>(0.0, 0.0, 1.0, 1.0);
+        }
+      `,
+    });
+    const bluePipe = device3.createRenderPipeline({
+      layout: "auto",
+      vertex: { module: blueModule, entryPoint: "vs_main" },
+      fragment: {
+        module: blueModule,
+        entryPoint: "fs_main",
+        targets: [{ format: "rgba8unorm" }],
+      },
+    });
+    const tex = device3.createTexture({
+      size: [1, 1, 1],
+      format: "rgba8unorm",
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+    });
+
+    // Broken negative control: setPipeline -> executeBundles([]) -> draw(3) WITHOUT rebinding!
+    device3.pushErrorScope("validation");
+    {
+      const enc = device3.createCommandEncoder();
+      const pass = enc.beginRenderPass({
+        colorAttachments: [{ view: tex.createView(), loadOp: "clear", clearValue: { r: 1, g: 0, b: 0, a: 1 }, storeOp: "store" }],
+      });
+      pass.setPipeline(bluePipe);
+      pass.executeBundles([]); // WebGPU clears render-pass pipeline state even for []!
+      pass.draw(3); // Broken control assumes pipeline is still bound!
+      pass.end();
+      device3.queue.submit([enc.finish()]);
+    }
+    const brokenErr = await device3.popErrorScope();
+
+    // Positive candidate: invalidate cached state after executeBundles([]) -> rebind -> draw(3)!
+    const outBuf = device3.createBuffer({
+      size: 256,
+      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+    });
+    device3.pushErrorScope("validation");
+    {
+      const enc = device3.createCommandEncoder();
+      const pass = enc.beginRenderPass({
+        colorAttachments: [{ view: tex.createView(), loadOp: "clear", clearValue: { r: 1, g: 0, b: 0, a: 1 }, storeOp: "store" }],
+      });
+      let cachedPipe = null;
+      const bindPipe = (p) => { if (cachedPipe !== p) { pass.setPipeline(p); cachedPipe = p; } };
+      bindPipe(bluePipe);
+      pass.executeBundles([]);
+      cachedPipe = null; // Mandatory cache invalidation!
+      bindPipe(bluePipe);
+      pass.draw(3);
+      pass.end();
+      enc.copyTextureToBuffer({ texture: tex }, { buffer: outBuf, bytesPerRow: 256 }, [1, 1, 1]);
+      device3.queue.submit([enc.finish()]);
+    }
+    const candErr = await device3.popErrorScope();
+    await outBuf.mapAsync(GPUMapMode.READ);
+    const bluePx = Array.from(new Uint8Array(outBuf.getMappedRange()).slice(0, 4));
+    outBuf.unmap();
+    outBuf.destroy();
+    tex.destroy();
+    device3.destroy();
+
+    const blueOk = bluePx[0] === 0 && bluePx[1] === 0 && bluePx[2] === 255 && bluePx[3] === 255;
+    record("08.4_empty_execute_bundles_resets_pass_state_dual_control",
+      Boolean(brokenErr) && !candErr && blueOk,
+      {
+        brokenControlCaughtValidationError: brokenErr ? brokenErr.message : null,
+        candidateValidationError: candErr ? candErr.message : null,
+        candidatePixelRgba: bluePx,
+      }
+    );
+  } catch (err) {
+    record("08.4_empty_execute_bundles_resets_pass_state_dual_control", false, { error: String(err) });
+  }
+
+  report.passed = checks.length === 6 && checks.every((c) => c.passed);
   await fetch("/report", { method: "POST", body: JSON.stringify(report) });
 }
 

@@ -29,6 +29,11 @@ f3d-core, f3d-scene, f3d-shader, f3d-graph <- f3d-compiler <- f3d-cli, f3d-confo
   `Int32Coerced`, `Uint32Coerced`, `F32Stored`, `Boolean`, `Unknown`);
   restricted `ExprKind`/`StmtKind` with explicit `Opaque` fallback; `SemanticIr`,
   `IrSummary`, `render_deterministic_dump()`.
+- **`barriers`** (`F3D-12a.3`): `WriteSiteKind`, `CompoundOp`, `WriteSiteSpec`,
+  `EmittedWriteRewrite`, `DirtyBatchBitset`, `BarrierPlanSummary`,
+  `rewrite_write_site`, `plan_write_barriers` (static post-write barriers with
+  zero `Proxy` objects, receiver temporaries only on side effects, and escaped
+  alias scan/copy byte accounting).
 - **`bundle_reader`**: `INGEST_BUNDLE_SCHEMA_VERSION = "1.0.0"`,
   `BundleReadError`, `read_ingested_bundle_json`, `read_ingested_bundle_value`.
   Validates schema version strictly, rejects malformed JSON without panicking,
