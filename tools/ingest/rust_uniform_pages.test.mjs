@@ -171,6 +171,9 @@ test('scalar-only generated packages also replay plans while preserving their op
   const expected = allocateAll(f.allocator, [16, 300]), calls = f.core.calls.length;
   f.allocator.begin(); assert.deepEqual(allocateAll(f.allocator, [16, 300]), expected);
   assert.equal(f.core.calls.length, calls);
+  f.allocator.begin(); assert.deepEqual(pair(f.allocator.allocate(16)), [0, 0]);
+  assert.deepEqual(pair(f.allocator.allocate(512)), [0, 256]);
+  assert.ok(f.core.calls.every(call => call[0] !== 'allocate_run'));
 });
 
 test('each allocator has independent plan state and disposal blocks cached access', t => {
@@ -198,4 +201,58 @@ test('a changed ABI replay result rejects reconstruction before returning an ove
   assert.throws(() => f.allocator.allocate(512), /RUST_CORE_WASM_ABI/);
   assert.deepEqual(pair(prefix), [0, 0]);
   assert.throws(() => f.allocator.allocate(16), /RUST_CORE_WASM_ABI/);
+});
+
+test('a long same-stride accepted prefix reconstructs through two allocation ABI calls', t => {
+  const f = fixture(t, {alignment: 64, capacities: [16384], maxBytes: 32768});
+  const prefix = Array(128).fill(16);
+  allocateAll(f.allocator, [...prefix, 16]); f.allocator.begin();
+  const accepted = allocateAll(f.allocator, prefix), calls = f.core.calls.length;
+  const before = f.owner.getTelemetry();
+  assert.deepEqual(pair(f.allocator.allocate(64)), [0, 8192]);
+  assert.deepEqual(f.core.calls.slice(calls), [
+    ['begin'], ['allocate_run', 64, 127], ['allocate', 16], ['allocate', 64],
+  ]);
+  assert.deepEqual(accepted, prefix.map((_, index) => [0, index * 64]));
+  const after = f.owner.getTelemetry();
+  assert.equal(after.planBatchReplays - before.planBatchReplays, 1);
+  assert.equal(after.allocations - before.allocations, 1);
+  assert.equal(after.runReservations, before.runReservations, 'internal restoration is not a caller run reservation');
+});
+
+test('bulk prefix restoration respects page boundaries, unequal payloads and tight final tails', t => {
+  const capacities = [132, 132, 260], prefix = [4, 60, 4, 12, 52, 4, 4, 56, 4];
+  const f = fixture(t, {alignment: 64, capacities, maxBytes: 1024});
+  allocateAll(f.allocator, [...prefix, 4]); f.allocator.begin();
+  const accepted = allocateAll(f.allocator, prefix), calls = f.core.calls.length;
+  const changed = [pair(f.allocator.allocate(64)), pair(f.allocator.allocate(4))];
+  const reference = runtime(), scalar = new reference.wasm.WasmUniformPageAllocator(64n, 1024n);
+  scalar.add_pages(Uint32Array.from(capacities));
+  const expected = [...prefix, 64, 4].map(size => Array.from(scalar.allocate(size)));
+  assert.deepEqual([...accepted, ...changed], expected);
+  assert.deepEqual(changed, [[2, 192], [2, 256]]);
+  const replay = f.core.calls.slice(calls);
+  assert.deepEqual(replay.filter(call => call[0] === 'allocate_run'), Array.from({length: 3}, () => ['allocate_run', 64, 2]));
+  assert.equal(replay.length, 9, 'one reset, two prefix calls per page, and two changed-tail allocations');
+  assert.equal(f.owner.getTelemetry().planBatchReplays, 3);
+
+  // A smaller changed request must still backfill a hole in an earlier page.
+  const hole = fixture(t, {alignment: 16, capacities: [36, 128]});
+  allocateAll(hole.allocator, [28, 20, 28, 24, 8]); hole.allocator.begin();
+  assert.deepEqual(allocateAll(hole.allocator, [28, 20, 28, 24, 4]),
+    [[0, 0], [1, 0], [1, 32], [1, 64], [0, 32]]);
+  assert.equal(hole.owner.getTelemetry().planBatchReplays, 1);
+});
+
+test('an inconsistent bulk descriptor stops reconstruction before its scalar tail or changed request', t => {
+  const f = fixture(t, {alignment: 64, capacities: [1024]});
+  allocateAll(f.allocator, [16, 16, 16, 16]); f.allocator.begin();
+  allocateAll(f.allocator, [16, 16, 16]);
+  const calls = f.core.calls.length;
+  f.core.corrupt = result => [result[0], result[1], result[2] + 64, result[3]];
+  assert.throws(() => f.allocator.allocate(512), /RUST_CORE_WASM_ABI/);
+  assert.deepEqual(f.core.calls.slice(calls), [['begin'], ['allocate_run', 64, 2]]);
+  assert.equal(f.owner.getTelemetry().planBatchReplays, 0);
+  assert.throws(() => f.allocator.allocate(16), /RUST_CORE_WASM_ABI/);
+  assert.equal(f.core.calls.length, calls + 2);
 });

@@ -8,7 +8,7 @@ export function createRustUniformPageOwner(wasm) {
     throw new TypeError('RUST_CORE_WASM_ABI: initialized runtime must export WasmUniformPageAllocator');
   const allocators = new Set();
   let disposed = false, wasmCalls = 0, allocations = 0, allocatedBytes = 0, pageCount = 0, runReservations = 0;
-  let planReuses = 0, planRebuilds = 0;
+  let planReuses = 0, planRebuilds = 0, planBatchReplays = 0;
   function live() { if (disposed) throw new Error('RUST_CORE_DISPOSED: uniform allocation owner is disposed'); }
   function createUniformPageAllocator({alignment, maxBytes}) {
     live();
@@ -42,7 +42,31 @@ export function createRustUniformPageOwner(wasm) {
         try {
           invoke('begin');
           for (let i = 0; i < cursor; i++) {
-            const accepted = plan[i], result = invoke(accepted.method, ...accepted.args);
+            let accepted = plan[i];
+            if (accepted.method === 'allocate' && typeof core.allocate_run === 'function') {
+              const stride = Math.ceil(accepted.args[0] / alignment) * alignment;
+              const [page, offset] = accepted.result;
+              let end = i + 1;
+              while (end < cursor) {
+                const next = plan[end];
+                if (next.method !== 'allocate' || Math.ceil(next.args[0] / alignment) * alignment !== stride ||
+                    next.result[0] !== page || next.result[1] !== offset + (end - i) * stride) break;
+                end++;
+              }
+              if (end - i >= 3) {
+                // The cached final slice proves this run fits the same page.
+                // Earlier pages could not fit its first payload, so they cannot
+                // fit the larger run either. Keep the final scalar allocation:
+                // reserving its padding would consume valid trailing capacity.
+                const count = end - i - 1, run = invoke('allocate_run', stride, count);
+                if (!run || run.length !== 4 || run[0] !== page || run[1] !== offset ||
+                    run[2] !== stride || run[3] !== count)
+                  throw new Error('Rust changed an already accepted uniform run');
+                planBatchReplays++;
+                i = end - 1; accepted = plan[i];
+              }
+            }
+            const result = invoke(accepted.method, ...accepted.args);
             if (!result || result.length !== accepted.result.length ||
                 accepted.result.some((value, index) => value !== result[index]))
               throw new Error('Rust changed an already accepted uniform slice');
@@ -116,7 +140,7 @@ export function createRustUniformPageOwner(wasm) {
     getTelemetry() {
       return Object.freeze({enabled: true, initialized: true, disposed, component: 'program-uniform-allocation',
         implementationOwner: 'rust-wasm-f3d-runtime', liveAllocators: allocators.size,
-        wasmCalls, allocations, allocatedBytes, pageCount, runReservations, planReuses, planRebuilds});
+        wasmCalls, allocations, allocatedBytes, pageCount, runReservations, planReuses, planRebuilds, planBatchReplays});
     },
     dispose() {
       if (disposed) return;
