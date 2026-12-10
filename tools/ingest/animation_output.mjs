@@ -181,11 +181,15 @@ export function buildAnimationOutputWgsl({
   outputColorMatrix = null,
   sourceOutput = false,
   dither = "none",
+  autoExposure = false,
 } = {}) {
   if (!ANIMATION_DITHER_MODES.includes(dither)) {
     fail("OPTIONS", `Unknown dither mode: ${dither}`);
   }
-  const base = sourceOutput === true
+  if (typeof autoExposure !== "boolean") {
+    fail("OPTIONS", "autoExposure must be boolean");
+  }
+  const base0 = sourceOutput === true
     ? ANIMATION_OUTPUT_WGSL
         .replace("var color=max(pixel.rgb,vec3<f32>(0.0));", "var color=pixel.rgb;")
         .replace(
@@ -201,6 +205,17 @@ export function buildAnimationOutputWgsl({
         .replace("let d=0.24;", "let d=1.0-0.76;")
         .replace("(peak+d-0.76)", "(peak+(d-0.76))")
     : ANIMATION_OUTPUT_WGSL;
+  const base = autoExposure
+    ? base0
+        .replace(
+          "@group(0) @binding(1) var<uniform> info: OutputInfo;",
+          "@group(0) @binding(1) var<uniform> info: OutputInfo;\n@group(0) @binding(2) var<storage, read> auto_exposure: vec4<f32>;",
+        )
+        .replace(
+          "var color = input_color * info.exposure;",
+          "var color = input_color * (info.exposure * clamp(auto_exposure.x, 0.0625, 16.0));",
+        )
+    : base0;
   const quantizes8Bit = !format.endsWith("float");
   const applyDither = dither === "blue-noise-triangular" && quantizes8Bit;
   const transferChunk = [
@@ -248,6 +263,7 @@ export async function createGpuAnimationOutput(device, options = {}) {
         "outputAlpha",
         "sourceOutput",
         "dither",
+        "autoExposure",
         "signal",
       ].includes(key)
     )
@@ -255,7 +271,10 @@ export async function createGpuAnimationOutput(device, options = {}) {
   const format = options.format ?? "bgra8unorm",
     outputColorSpace = options.outputColorSpace ?? "srgb",
     dither = options.dither ?? "none",
+    autoExposure = options.autoExposure === true,
     signal = options.signal;
+  if (options.autoExposure !== undefined && typeof options.autoExposure !== "boolean")
+    fail("OPTIONS", "autoExposure must be boolean");
   if (!ANIMATION_DITHER_MODES.includes(dither))
     fail("OPTIONS", `Unknown dither mode: ${dither}`);
   const outputColorMatrix = animationOutputColorMatrix(options.outputColorMatrix);
@@ -308,6 +327,7 @@ export async function createGpuAnimationOutput(device, options = {}) {
     pipeline,
     layout,
     boundSource,
+    boundAutoExposure,
     boundGroup,
     version = 0,
     releaseDeviceLoss = null;
@@ -323,6 +343,7 @@ export async function createGpuAnimationOutput(device, options = {}) {
     uniform?.destroy();
     uniform = undefined;
     boundSource = undefined;
+    boundAutoExposure = undefined;
     boundGroup = undefined;
     pipeline = undefined;
     layout = undefined;
@@ -384,6 +405,7 @@ export async function createGpuAnimationOutput(device, options = {}) {
       outputColorMatrix,
       sourceOutput: options.sourceOutput === true,
       dither,
+      autoExposure,
     });
     const compiled = checked(() => {
       const module = device.createShaderModule({ label: "Animation HDR output", code });
@@ -395,6 +417,9 @@ export async function createGpuAnimationOutput(device, options = {}) {
             texture: { sampleType: "unfilterable-float", viewDimension: "2d" },
           },
           { binding: 1, visibility: 2, buffer: { type: "uniform", minBindingSize: parameterBytes } },
+          ...(autoExposure
+            ? [{ binding: 2, visibility: 2, buffer: { type: "read-only-storage", minBindingSize: 16 } }]
+            : []),
         ],
       });
       return device.createRenderPipelineAsync({
@@ -470,11 +495,13 @@ export async function createGpuAnimationOutput(device, options = {}) {
         object(frame, "output frame");
         for (const key of Object.keys(frame))
           if (
-            !["source", "target", "toneMapping", "exposure", "inputAlpha", "outputAlpha", "timestamp"].includes(
+            !["source", "target", "toneMapping", "exposure", "inputAlpha", "outputAlpha", "timestamp", "autoExposureBuffer"].includes(
               key,
             )
           )
             fail("OPTIONS", `Unknown frame option: ${key}`);
+        if (autoExposure && (!frame.autoExposureBuffer || typeof frame.autoExposureBuffer !== "object"))
+          fail("OPTIONS", "Auto-exposure pipeline requires frame.autoExposureBuffer");
         const source = texture(frame.source, "source", 4),
           target = texture(frame.target, "target", 16),
           selected = animationOutputSettings(frame, defaults);
@@ -502,7 +529,7 @@ export async function createGpuAnimationOutput(device, options = {}) {
         let syncError;
         const next = checked(() => {
           try {
-            if (boundSource !== source.texture) {
+            if (boundSource !== source.texture || (autoExposure && boundAutoExposure !== frame.autoExposureBuffer)) {
               const view = source.texture.createView({
                 dimension: "2d",
                 baseMipLevel: 0,
@@ -515,9 +542,13 @@ export async function createGpuAnimationOutput(device, options = {}) {
                 entries: [
                   { binding: 0, resource: view },
                   { binding: 1, resource: { buffer: uniform, size: parameterBytes } },
+                  ...(autoExposure
+                    ? [{ binding: 2, resource: { buffer: frame.autoExposureBuffer, size: 16 } }]
+                    : []),
                 ],
               });
               boundSource = source.texture;
+              boundAutoExposure = autoExposure ? frame.autoExposureBuffer : undefined;
             }
             const view = target.texture.createView({
               format,

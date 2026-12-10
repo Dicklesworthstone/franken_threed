@@ -5,6 +5,8 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import {buildApplication} from './build_application.mjs';
+import {rendererRoutePlugin} from './bundler.mjs';
+import {packXeGtaoUniforms} from './gpu_xegtao.mjs';
 import {createGpuVisualQualityPipeline, extractVisualCameraAndLightParams} from './gpu_visual_pipeline.mjs';
 import {launchChromeWebGpuSession} from '../../tests/e2e/webgpu_renderer/chrome_gpu_verify.mjs';
 
@@ -49,9 +51,13 @@ test('buildApplication bundles f3d_visual/* ONLY for opt-in studio/cinematic pre
   assert.equal(parityRes.visualPreset.isParity, true);
   assert.equal(parityRes.emittedFiles.some(f => f.startsWith('f3d_visual/')), false);
 
-  const cinRes = await buildApplication(entry, path.join(tmp, 'out_cinematic'), {visualPreset: 'cinematic'});
+  const cinRes = await buildApplication(entry, path.join(tmp, 'out_cinematic'), {
+    visualPreset: 'cinematic',
+    skyBackdrop: true,
+  });
   assert.equal(cinRes.visualPreset.isParity, false);
   assert.equal(cinRes.visualPreset.allowParityBenchmarkClaim, false);
+  assert.equal(cinRes.visualPreset.skyBackdrop, true);
   assert.ok(cinRes.emittedFiles.includes('f3d_visual/visual_preset.mjs'));
   assert.ok(cinRes.emittedFiles.includes('f3d_visual/gpu_visual_pipeline.mjs'));
   assert.ok(cinRes.emittedFiles.includes('f3d_visual/gpu_xegtao.mjs'));
@@ -59,6 +65,25 @@ test('buildApplication bundles f3d_visual/* ONLY for opt-in studio/cinematic pre
   assert.ok(cinRes.emittedFiles.includes('f3d_visual/gpu_hiz_ssr.mjs'));
   assert.ok(cinRes.emittedFiles.includes('f3d_visual/gpu_atmosphere_froxel.mjs'));
   assert.ok(cinRes.emittedFiles.includes('f3d_visual/animation_postprocess.mjs'));
+
+  // skyBackdrop requires a preset with atmosphere enabled (rejects parity and studio loudly)
+  await assert.rejects(
+    () => buildApplication(entry, path.join(tmp, 'out_bad_sky_parity'), {visualPreset: 'parity', skyBackdrop: true}),
+    /F3D_SKY_BACKDROP_PRESET/,
+  );
+  await assert.rejects(
+    () => buildApplication(entry, path.join(tmp, 'out_bad_sky_studio'), {visualPreset: 'studio', skyBackdrop: true}),
+    /F3D_SKY_BACKDROP_PRESET/,
+  );
+
+  // rendererRoutePlugin emits visualPreset + skyBackdrop into routed WebGPURenderer facade
+  const plugin = rendererRoutePlugin({
+    targets: [{url: 'file:///three.webgpu.js', exportName: 'WebGPURenderer'}],
+    visualPreset: 'cinematic',
+    skyBackdrop: true,
+  });
+  const loaded = plugin.load('\0f3d-renderer-route:file:///three.webgpu.js');
+  assert.ok(loaded.includes('visualPreset: "cinematic", skyBackdrop: true'), `unexpected facade code: ${loaded}`);
 });
 
 test('createGpuVisualQualityPipeline executes FULL 12-pass Cinematic + 9-pass Studio pipelines end-to-end with resize & TAA history reset on real Apple Metal-3 GPU', async () => {
@@ -773,6 +798,76 @@ test('createGpuHdrCanvasRenderer wires FULL live Cinematic visual pipeline + Dua
         await cinCanvas.whenIdle();
         const diag2 = cinCanvas.diagnostics.renderer;
 
+        // Also test 4x MSAA Cinematic canvas (antialias: true -> sampleCount: 4 -> texture_depth_multisampled_2d!)
+        const msaaCanvas = document.createElement('canvas');
+        msaaCanvas.width = 32;
+        msaaCanvas.height = 32;
+        document.body.appendChild(msaaCanvas);
+        const msaaSceneFactory = async (d, opts) => {
+          const mod = d.createShaderModule({
+            label: 'f3d-hdr-canvas-msaa-scene',
+            code: \`
+              @vertex fn vs(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+                var pts = array<vec3<f32>, 3>(vec3<f32>(-0.8, -0.8, 0.5), vec3<f32>(0.8, -0.8, 0.5), vec3<f32>(0.0, 0.8, 0.5));
+                return vec4<f32>(pts[vid], 1.0);
+              }
+              @fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(1.5, 0.9, 0.4, 1.0); }
+            \`,
+          });
+          const pipe = await d.createRenderPipelineAsync({
+            layout: 'auto',
+            vertex: { module: mod, entryPoint: 'vs' },
+            fragment: { module: mod, entryPoint: 'fs', targets: [{ format: opts.format }] },
+            depthStencil: opts.depthFormat
+              ? { format: opts.depthFormat, depthWriteEnabled: true, depthCompare: 'less' }
+              : undefined,
+            multisample: { count: opts.sampleCount ?? 1 },
+            primitive: { topology: 'triangle-list' },
+          });
+          const receivedJitters = [];
+          return {
+            render(_input, frame, _fb, _db, taaJitter) {
+              receivedJitters.push(taaJitter ?? null);
+              const enc = d.createCommandEncoder();
+              const rp = enc.beginRenderPass({
+                colorAttachments: [{
+                  view: frame.colorView,
+                  ...(frame.resolveTarget ? { resolveTarget: frame.resolveTarget } : {}),
+                  loadOp: 'clear',
+                  storeOp: 'store',
+                  clearValue: { r: 0.02, g: 0.03, b: 0.05, a: 1 },
+                }],
+                ...(frame.depthView ? {
+                  depthStencilAttachment: {
+                    view: frame.depthView,
+                    depthLoadOp: 'clear',
+                    depthStoreOp: 'store',
+                    depthClearValue: 1.0,
+                  },
+                } : {}),
+              });
+              rp.setPipeline(pipe);
+              rp.draw(3);
+              rp.end();
+              d.queue.submit([enc.finish()]);
+            },
+            async whenIdle() { await d.queue.onSubmittedWorkDone(); },
+            dispose() {},
+            get diagnostics() { return { receivedJitters }; },
+          };
+        };
+        const msaaCin = await createGpuHdrCanvasRenderer(msaaCanvas, msaaSceneFactory, {
+          device,
+          visualPreset: 'cinematic',
+          skyBackdrop: true,
+          renderTarget: { format: 'rgba16float', depthFormat: 'depth24plus', sampleCount: 4 },
+        });
+        msaaCin.render(mockSceneInput);
+        await msaaCin.whenIdle();
+        const msaaDiag = msaaCin.diagnostics.renderer;
+        msaaCin.dispose();
+        msaaCanvas.remove();
+
         device.createRenderPipelineAsync = origCreateRp;
         cinCanvas.dispose();
         canvas.remove();
@@ -786,6 +881,8 @@ test('createGpuHdrCanvasRenderer wires FULL live Cinematic visual pipeline + Dua
           visualPreset: diag1.visualPreset,
           visualPasses1: diag1.visualPasses,
           visualPasses2: diag2.visualPasses,
+          msaaVisualPasses: msaaDiag.visualPasses,
+          msaaReceivedJitters: msaaDiag.scene?.receivedJitters ?? [],
           visualBloomMode: diag1.visualBloomMode,
           defaultToneMapping: diag1.defaults.toneMapping,
           pipesBeforePrepare,
@@ -802,6 +899,15 @@ test('createGpuHdrCanvasRenderer wires FULL live Cinematic visual pipeline + Dua
     assert.equal(r.visualPreset, 'cinematic');
     assert.equal(r.visualPasses1, 15, `expected 15 live visual GPU passes on canvas, got ${r.visualPasses1}`);
     assert.equal(r.visualPasses2, 15, `expected 15 live visual GPU passes after 33x33 resize, got ${r.visualPasses2}`);
+    assert.equal(r.msaaVisualPasses, 15, `4x MSAA Cinematic canvas must run ALL 15 depth-enabled visual passes via texture_depth_multisampled_2d, got ${r.msaaVisualPasses}`);
+    assert.equal(r.msaaReceivedJitters.length, 1);
+    assert.ok(
+      Array.isArray(r.msaaReceivedJitters[0]) &&
+        r.msaaReceivedJitters[0].length === 4 &&
+        r.msaaReceivedJitters[0][2] === 32 &&
+        r.msaaReceivedJitters[0][3] === 32,
+      `Cinematic HDR canvas must pass live Halton TAA jitter [jx, jy, w, h] into scene renderer, got ${JSON.stringify(r.msaaReceivedJitters)}`,
+    );
     assert.equal(r.visualBloomMode, 'dual-kawase-karis');
     assert.equal(r.defaultToneMapping, 'agx');
     assert.equal(
@@ -864,4 +970,61 @@ test('extractVisualCameraAndLightParams extracts exact Perspective/Ortho project
   assert.equal(r3.orthoHalfHeight, 2);
   assert.equal(r3.resetHistory, true);
   assert.ok(r3.fogFar <= 40 && r3.fogNear >= 0.25);
+
+  // Smooth camera motion with projectionMatrix + matrixWorldInverse produces exact prevClipFromCurView; static returns null
+  const camMove = {
+    isPerspectiveCamera: true,
+    fov: 60, zoom: 1, near: 0.1, far: 100,
+    projectionMatrix: {elements: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, -1, -1, 0, 0, -0.2, 0]},
+    matrixWorld: {elements: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]},
+    matrixWorldInverse: {elements: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]},
+  };
+  const mState = {initialized: false};
+  const m0 = extractVisualCameraAndLightParams({camera: camMove}, mState);
+  assert.equal(m0.prevClipFromCurView, null, 'first frame resets history and has no prevClipFromCurView');
+  const mStatic = extractVisualCameraAndLightParams({camera: camMove}, mState);
+  assert.equal(mStatic.prevClipFromCurView, null, 'static camera skips cameraVelocity pass');
+  camMove.matrixWorld.elements[12] = 0.5;
+  camMove.matrixWorldInverse.elements[12] = -0.5;
+  const mPan = extractVisualCameraAndLightParams({camera: camMove}, mState);
+  assert.equal(mPan.resetHistory, false);
+  assert.ok(mPan.prevClipFromCurView instanceof Float32Array && mPan.prevClipFromCurView.length === 16);
+  assert.ok(Math.abs(mPan.prevClipFromCurView[12] - 0.5) < 1e-6);
+
+  // Asymmetric orthographic camera extracts exact projScaleX/Y and projOffsetX/Y without mutating projectionMatrix
+  const asymOrtho = {
+    isOrthographicCamera: true,
+    left: 0, right: 10, top: 10, bottom: 0, zoom: 1, near: 0.1, far: 100,
+    projectionMatrix: {elements: [0.2, 0, 0, 0, 0, 0.2, 0, 0, 0, 0, -0.01, 0, -1, -1, 0, 1]},
+    // Rotated +90 deg around Y with NO DirectionalLight in scene -> default sunDirection rotates into view space!
+    matrixWorldInverse: {elements: [0, 0, 1, 0, 0, 1, 0, 0, -1, 0, 0, 0, 0, 0, 0, 1]},
+  };
+  const rAsym = extractVisualCameraAndLightParams({camera: asymOrtho}, {initialized: false});
+  assert.ok(Math.abs(rAsym.projScaleX - 5.0) < 1e-6);
+  assert.ok(Math.abs(rAsym.projOffsetX - 5.0) < 1e-6);
+  assert.ok(Math.abs(rAsym.projOffsetY - 5.0) < 1e-6);
+  // Default world sunDirection (0, 0.55, -0.835) rotated by +90 deg Y inverse -> vx = -0.835 * (-1) = +0.835!
+  assert.ok(rAsym.lightViewDir[0] > 0.8 && Math.abs(rAsym.lightViewDir[2]) < 1e-5, `expected default sun rotated into view space, got ${JSON.stringify(rAsym.lightViewDir)}`);
+
+  // Matrix-only OrthographicCamera (no left/right/top/bottom props) extracts orthoHalfWidth/Height from projectionMatrix!
+  const matOnlyOrtho = {
+    projectionMatrix: {elements: [0.25, 0, 0, 0, 0, 0.5, 0, 0, 0, 0, -0.02, 0, 0, 0, 0, 1]},
+  };
+  const rMatOrtho = extractVisualCameraAndLightParams({camera: matOnlyOrtho}, {initialized: false});
+  assert.equal(rMatOrtho.orthographic, true);
+  assert.ok(Math.abs(rMatOrtho.orthoHalfWidth - 4.0) < 1e-6);
+  assert.ok(Math.abs(rMatOrtho.orthoHalfHeight - 2.0) < 1e-6);
+
+  // packXeGtaoUniforms honors explicit tanHalfFovX/tanHalfFovY override when camera aspect differs from canvas
+  const uGtao = new Float32Array(packXeGtaoUniforms({width: 64, height: 64, tanHalfFovX: 1.75, tanHalfFovY: 0.75}));
+  assert.ok(Math.abs(uGtao[4] - 1.75) < 1e-6);
+  assert.ok(Math.abs(uGtao[5] - 0.75) < 1e-6);
+});
+
+test('parity visual pipeline estimateBufferBytes returns 0 cleanly without ReferenceError', async () => {
+  const parity = await createGpuVisualQualityPipeline(null, {visualPreset: 'parity'});
+  assert.equal(parity.isParity, true);
+  assert.equal(parity.estimateBufferBytes(1920, 1080), 0);
+  assert.equal(parity.getStats().bufferBytesAllocated, 0);
+  parity.dispose();
 });

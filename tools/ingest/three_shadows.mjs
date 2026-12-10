@@ -5,6 +5,149 @@
  */
 import {createGpuAnimationShadowMap} from './animation_shadow.mjs';
 
+// Snap orthographic directional/cascade light clip matrix origin to integer shadow-map texels
+// (kept dependency-free so three_shadows.mjs retains its minimal package closure).
+function snapOrthoShadowClip(elements, width, height) {
+  const out = Float64Array.from(elements);
+  const w = Math.abs(out[15]) > 1e-12 ? out[15] : 1.0;
+  const halfW = width * 0.5;
+  const halfH = height * 0.5;
+  const tx = (out[12] / w) * halfW;
+  const ty = (out[13] / w) * halfH;
+  out[12] += ((Math.round(tx) - tx) / halfW) * w;
+  out[13] += ((Math.round(ty) - ty) / halfH) * w;
+  return out;
+}
+
+/**
+ * Practical Split Scheme (PSSM, Zhang et al. 2006) 3-Cascade Auto-Fitter.
+ * Fits N (1..3) texel-snapped orthographic shadow cascades tightly around the
+ * viewing camera's frustum slices using rotation-invariant bounding spheres so
+ * panning or rotating the camera produces ZERO shadow swimming/shimmer.
+ * Packs cascades into a 2x2 shadow atlas (`[0,0]`, `[0.5,0]`, `[0,0.5]`).
+ */
+export function computeAutoCsmCascades(light, viewCamera, {
+  cascades = 3,
+  lambda = 0.72,
+  mapWidth = 2048,
+  mapHeight = 2048,
+  maxDistance = 120,
+  texelSnap = true,
+  three,
+} = {}) {
+  if (!Number.isSafeInteger(cascades) || cascades < 1 || cascades > 3) {
+    fail('OPTIONS', 'Auto-CSM supports 1 to 3 cascades');
+  }
+  const near = Math.max(viewCamera?.near ?? 0.1, 1e-3);
+  const far = Math.min(Math.max(viewCamera?.far ?? 100, near + 0.1), Math.max(maxDistance, near + 1.0));
+  const lam = Math.max(0.0, Math.min(1.0, lambda));
+
+  // 1. PSSM split distances in positive view-space depth [near .. far]
+  const splits = [near];
+  for (let i = 1; i <= cascades; i++) {
+    const p = i / cascades;
+    const logSplit = near * Math.pow(far / near, p);
+    const uniSplit = near + (far - near) * p;
+    splits.push(lam * logSplit + (1.0 - lam) * uniSplit);
+  }
+
+  // 2. Build orthonormal light basis from light position -> target
+  const lp = light?.position ?? {x: 10, y: 20, z: 10};
+  const lt = light?.target?.position ?? {x: 0, y: 0, z: 0};
+  const dx = lt.x - lp.x, dy = lt.y - lp.y, dz = lt.z - lp.z;
+  const dLen = Math.hypot(dx, dy, dz) || 1;
+  const fwd = [dx / dLen, dy / dLen, dz / dLen]; // light ray direction
+  const upRef = Math.abs(fwd[1]) > 0.98 ? [0, 0, 1] : [0, 1, 0];
+  // right = normalize(cross(fwd, upRef))
+  let rx = fwd[1] * upRef[2] - fwd[2] * upRef[1];
+  let ry = fwd[2] * upRef[0] - fwd[0] * upRef[2];
+  let rz = fwd[0] * upRef[1] - fwd[1] * upRef[0];
+  const rLen = Math.hypot(rx, ry, rz) || 1;
+  rx /= rLen; ry /= rLen; rz /= rLen;
+  // up = cross(right, fwd)
+  const ux = ry * fwd[2] - rz * fwd[1];
+  const uy = rz * fwd[0] - rx * fwd[2];
+  const uz = rx * fwd[1] - ry * fwd[0];
+
+  // Camera world basis & frustum tangents
+  const cw = viewCamera?.matrixWorld?.elements ?? [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1];
+  const camPos = [cw[12], cw[13], cw[14]];
+  const camRight = [cw[0], cw[1], cw[2]];
+  const camUp = [cw[4], cw[5], cw[6]];
+  const camFwd = [-cw[8], -cw[9], -cw[10]];
+  const fovRad = ((viewCamera?.fov ?? 60) * Math.PI) / 180;
+  const aspect = viewCamera?.aspect ?? 1.0;
+  const tanY = Math.tan(fovRad * 0.5);
+  const tanX = tanY * aspect;
+
+  const tileW = cascades > 1 ? Math.max(1, mapWidth >> 1) : mapWidth;
+  const tileH = cascades > 1 ? Math.max(1, mapHeight >> 1) : mapHeight;
+  const atlasCoords = [[0, 0], [1, 0], [0, 1]];
+
+  const out = [];
+  for (let c = 0; c < cascades; c++) {
+    const zNear = splits[c];
+    const zFar = splits[c + 1];
+    const corners = [];
+    for (const z of [zNear, zFar]) {
+      const hx = z * tanX;
+      const hy = z * tanY;
+      for (const sx of [-1, 1]) {
+        for (const sy of [-1, 1]) {
+          corners.push([
+            camPos[0] + camFwd[0] * z + camRight[0] * (sx * hx) + camUp[0] * (sy * hy),
+            camPos[1] + camFwd[1] * z + camRight[1] * (sx * hx) + camUp[1] * (sy * hy),
+            camPos[2] + camFwd[2] * z + camRight[2] * (sx * hx) + camUp[2] * (sy * hy),
+          ]);
+        }
+      }
+    }
+    // Slice centroid + rotation-invariant bounding sphere radius (prevents texel scaling jitter!)
+    let cx = 0, cy = 0, cz = 0;
+    for (const p of corners) { cx += p[0]; cy += p[1]; cz += p[2]; }
+    cx /= 8; cy /= 8; cz /= 8;
+    let radius = 0.01;
+    for (const p of corners) {
+      radius = Math.max(radius, Math.hypot(p[0] - cx, p[1] - cy, p[2] - cz));
+    }
+    // Quantize radius to 1/16 unit to avoid sub-pixel breathing
+    radius = Math.ceil(radius * 16) / 16;
+
+    // Light view position backed off along -fwd so tall casters behind the slice still cast shadows
+    const zPullback = Math.max(radius * 3.0, 40.0);
+    const ex = cx - fwd[0] * zPullback;
+    const ey = cy - fwd[1] * zPullback;
+    const ez = cz - fwd[2] * zPullback;
+    const zDepth = zPullback + radius * 2.0;
+
+    // Column-major WebGPU [0, 1] orthographic viewProjection = Ortho(-R, R, -R, R, 0, zDepth) * LookAt
+    const invR = 1.0 / radius;
+    const invZ = 1.0 / zDepth;
+    const tx = -(rx * ex + ry * ey + rz * ez);
+    const ty = -(ux * ex + uy * ey + uz * ez);
+    const tz = -(fwd[0] * ex + fwd[1] * ey + fwd[2] * ez);
+    const rawVp = [
+      rx * invR, ux * invR, fwd[0] * invZ, 0,
+      ry * invR, uy * invR, fwd[1] * invZ, 0,
+      rz * invR, uz * invR, fwd[2] * invZ, 0,
+      tx * invR, ty * invR, tz * invZ, 1,
+    ];
+    const snapped = texelSnap ? snapOrthoShadowClip(rawVp, tileW, tileH) : rawVp;
+    const [ax, ay] = atlasCoords[c];
+    const vpRect = [ax * tileW, ay * tileH, tileW, tileH];
+    const tileUv = [vpRect[0] / mapWidth, vpRect[1] / mapHeight, tileW / mapWidth, tileH / mapHeight];
+    const fadeStart = zFar - 0.1 * (zFar - zNear);
+    out.push(Object.freeze({
+      index: c,
+      viewProjection: Object.freeze(Array.from(snapped)),
+      viewport: Object.freeze(vpRect),
+      tile: Object.freeze(tileUv),
+      cascade: Object.freeze([zNear, zFar, fadeStart, radius]),
+    }));
+  }
+  return Object.freeze(out);
+}
+
 export class ThreeShadowError extends Error {
   constructor(code, message) {
     super(`THREE_SHADOW_${code}: ${message}`);
@@ -95,18 +238,42 @@ function inspectSunShadow(light, three) {
  * autoUpdate:false deliberately retains the last published map until needsUpdate.
  */
 export async function createGpuThreeShadow(device, light, {three, maxBytes = 64 * 1024 * 1024,
-  maxDraws = 1024, maxMeshes = 1024, label = 'f3d-three-shadow', signal, clipping = false, maxClippingPlanes = 8, textureTransforms = false, alphaMaps = false, alphaTextureComponent = 'g'} = {}) {
+  maxDraws = 1024, maxMeshes = 1024, label = 'f3d-three-shadow', signal, clipping = false, maxClippingPlanes = 8, textureTransforms = false, alphaMaps = false, alphaTextureComponent = 'g', filter = 'vogel5', texelSnap = false, staticCache = false} = {}) {
   if(typeof clipping!=='boolean'||!Number.isSafeInteger(maxClippingPlanes)||maxClippingPlanes<1||maxClippingPlanes>64)
     fail('OPTIONS','Invalid clipping profile');
   if(typeof textureTransforms!=='boolean') fail('OPTIONS','textureTransforms must be boolean');
   if(typeof alphaMaps!=='boolean') fail('OPTIONS','alphaMaps must be boolean');
+  if(!['pcf3x3','vogel5','pcss'].includes(filter)) fail('OPTIONS',`Unsupported shadow filter: ${filter}`);
+  if(typeof texelSnap!=='boolean') fail('OPTIONS','texelSnap must be boolean');
+  if(typeof staticCache!=='boolean') fail('OPTIONS','staticCache must be boolean');
   const shape = inspectThreeShadow(light, three);
   positive(maxBytes, 'shadow budget'); positive(maxDraws, 'caster draw capacity'); positive(maxMeshes, 'caster binding capacity');
   if (typeof label !== 'string') fail('OPTIONS', 'Expected a shadow label');
   if (signal !== undefined && (!signal || typeof signal.aborted !== 'boolean' ||
       typeof signal.addEventListener !== 'function' || typeof signal.removeEventListener !== 'function')) fail('OPTIONS', 'Expected AbortSignal');
   if (signal?.aborted) fail('ABORTED', 'Source shadow construction was aborted');
-  let map = null, disposed = false, terminal = null, busy = false, snapshot = null, renderedFrame = null, rendered = 0, rejectStopped;
+  let map = null, disposed = false, terminal = null, busy = false, snapshot = null, renderedFrame = null, rendered = 0, cachedHits = 0, lastStaticSig = null, rejectStopped;
+  function buildStaticShadowSignature(frame, draws) {
+    const parts = [];
+    if (frame.cascades) {
+      for (const c of frame.cascades) {
+        for (let i = 0; i < 16; i++) parts.push(Math.fround(c.viewProjection[i]));
+      }
+    } else if (frame.viewProjection) {
+      for (let i = 0; i < 16; i++) parts.push(Math.fround(frame.viewProjection[i]));
+    }
+    parts.push(draws.length);
+    for (let i = 0; i < draws.length; i++) {
+      const d = draws[i];
+      parts.push(d.mesh);
+      const m = d.worldMatrix ?? d.modelMatrix ?? d.matrix;
+      if (m && m.length >= 16) {
+        for (let k = 0; k < 16; k++) parts.push(Math.fround(m[k]));
+      }
+      parts.push(d.instanceCount ?? 1, d.alphaCutoff ?? -1);
+    }
+    return parts;
+  }
   const stopped = new Promise((_, reject) => { rejectStopped = reject; }); stopped.catch(() => {});
   const clip = new three.Matrix4(), frames = new WeakSet();
   function release() { signal?.removeEventListener('abort', onAbort); map?.dispose(); map = null; snapshot = null; }
@@ -135,7 +302,7 @@ export async function createGpuThreeShadow(device, light, {three, maxBytes = 64 
   const owner = Object.freeze({source: light, signature: shape.signature,
     get allocatedBytes() { return map?.allocatedBytes ?? 0; },
     get disposed() { return disposed; }, get failed() { return terminal !== null || !!map?.failed; },
-    get version() { return snapshot?.version ?? 0; }, get renderCount() { return rendered; },
+    get version() { return snapshot?.version ?? 0; }, get renderCount() { return rendered; }, get cachedHitCount() { return cachedHits; },
     matches() { live(); return same(shape.signature, inspectThreeShadow(light, three).signature); }, check,
     async addMesh(gpu, material) {
       check();
@@ -161,10 +328,13 @@ export async function createGpuThreeShadow(device, light, {three, maxBytes = 64 
           clip.multiplyMatrices(c.projectionMatrix, c.matrixWorldInverse);
           if (c.coordinateSystem === three.WebGLCoordinateSystem)
             for (let k = 0; k < 4; k++) clip.elements[k * 4 + 2] = 0.5 * (clip.elements[k * 4 + 2] + clip.elements[k * 4 + 3]);
+          const cascadeElems = texelSnap && c.isOrthographicCamera
+            ? snapOrthoShadowClip(clip.elements, tileWidth, tileHeight)
+            : clip.elements;
           // Top-left pixel rect of the tile, exactly as SunShadowNode.renderShadow.
           const rect = [tileWidth * v.x, shape.height - tileHeight * (v.y + v.w), tileWidth * v.z, tileHeight * v.w];
           const d = shadow._cascadeData[i];
-          return Object.freeze({viewProjection: Object.freeze(Array.from(clip.elements, x => finite(x, 'cascade clip matrix'))),
+          return Object.freeze({viewProjection: Object.freeze(Array.from(cascadeElems, x => finite(x, 'cascade clip matrix'))),
             viewport: Object.freeze(rect),
             tile: Object.freeze([rect[0] / shape.width, rect[1] / shape.height, rect[2] / shape.width, rect[3] / shape.height]),
             cascade: Object.freeze([d.x, d.y, d.z, d.w])});
@@ -179,7 +349,10 @@ export async function createGpuThreeShadow(device, light, {three, maxBytes = 64 
         clip.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
         if (camera.coordinateSystem === three.WebGLCoordinateSystem)
           for (let c = 0; c < 4; c++) clip.elements[c * 4 + 2] = 0.5 * (clip.elements[c * 4 + 2] + clip.elements[c * 4 + 3]);
-        viewProjection = Object.freeze(Array.from(clip.elements, v => finite(v, 'light clip matrix')));
+        const shadowElems = texelSnap && camera.isOrthographicCamera
+          ? snapOrthoShadowClip(clip.elements, shape.width, shape.height)
+          : clip.elements;
+        viewProjection = Object.freeze(Array.from(shadowElems, v => finite(v, 'light clip matrix')));
         frustum = shadow.getFrustum();
         if (!(frustum instanceof three.Frustum)) fail('CAMERA', 'Expected the native light frustum');
       }
@@ -195,11 +368,18 @@ export async function createGpuThreeShadow(device, light, {three, maxBytes = 64 
       busy = true;
       try {
         if (frame.update) {
-          if (frame.cascades) map.render({cascades: frame.cascades.map(c => ({viewProjection: c.viewProjection, viewport: c.viewport})), draws});
-          else map.render({viewProjection: frame.viewProjection, draws});
-          const next = map.sample(device); live();
-          snapshot = next; rendered++;
-          shape.shadow.needsUpdate = false;
+          const canReuseStatic = staticCache && snapshot !== null && !shape.shadow.needsUpdate;
+          const sig = staticCache ? buildStaticShadowSignature(frame, draws) : null;
+          if (canReuseStatic && lastStaticSig && same(lastStaticSig, sig)) {
+            cachedHits++;
+          } else {
+            if (frame.cascades) map.render({cascades: frame.cascades.map(c => ({viewProjection: c.viewProjection, viewport: c.viewport})), draws});
+            else map.render({viewProjection: frame.viewProjection, draws});
+            const next = map.sample(device); live();
+            snapshot = next; rendered++;
+            lastStaticSig = sig;
+            shape.shadow.needsUpdate = false;
+          }
         } else if (draws.length) fail('FRAME', 'A frozen shadow frame does not accept new caster draws');
         frames.delete(frame); renderedFrame = frame; live(); return owner;
       } finally { busy = false; if (terminal || disposed) release(); }
@@ -217,7 +397,7 @@ export async function createGpuThreeShadow(device, light, {three, maxBytes = 64 
       if (frame !== renderedFrame || !snapshot) fail('FRAME', 'Submit this captured frame before receiving its map');
       if (!Number.isInteger(lightIndex) || lightIndex < 0 || lightIndex > 7) fail('LIGHT', 'Invalid shadow light index');
       return {map: owner, lightIndex, bias: frame.bias, normalBias: frame.normalBias, strength: frame.strength,
-        filter: 'vogel5', radius: frame.radius,
+        filter, radius: frame.radius,
         ...(frame.cascades ? {cascades: frame.cascades.map(c => ({viewProjection: c.viewProjection, tile: c.tile, cascade: c.cascade}))} : {})};
     },
     async whenIdle() {

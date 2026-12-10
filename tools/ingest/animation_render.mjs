@@ -429,7 +429,7 @@ fn f3d_kaplanyan_hill_roughness(
  */
 export const MULTI_SCATTERING_GGX_WGSL = /* wgsl */ `
 fn f3d_multiscatter_ggx_comp(f0: vec3<f32>, dfg_ess: f32) -> vec3<f32> {
-  let ess = max(dfg_ess, 1e-4);
+  let ess = clamp(dfg_ess, 0.05, 1.0);
   return f0 * (1.0 / ess - 1.0) + vec3<f32>(1.0);
 }
 `;

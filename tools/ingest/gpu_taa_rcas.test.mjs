@@ -4,10 +4,12 @@ import {
   TAA_VISUAL_PRESET_POLICY,
   TAA_RESOLVE_WGSL,
   RCAS_SHARPEN_WGSL,
+  CAMERA_VELOCITY_WGSL,
   haltonJitterPx,
   applyProjectionJitter,
   packTaaUniforms,
   packRcasUniforms,
+  packCameraVelocityUniforms,
 } from './gpu_taa_rcas.mjs';
 import {launchChromeWebGpuSession} from '../../tests/e2e/webgpu_renderer/chrome_gpu_verify.mjs';
 
@@ -24,11 +26,22 @@ test('TAA/RCAS honors opt-in policy and Halton(2,3) projection jitter stays with
   }
   assert.equal(seen.size, 16, '16-frame Halton cycle must produce 16 unique subpixel offsets');
 
-  const identity = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
-  const jittered = applyProjectionJitter(identity, 0.25, -0.25, 100, 50);
-  assert.equal(identity[8], 0, 'must not mutate input projection matrix');
-  assert.ok(Math.abs(jittered[8] - 0.005) < 1e-6);
-  assert.ok(Math.abs(jittered[9] - -0.01) < 1e-6);
+  // Perspective projection (m[11]=-1, m[15]=0) jitters column 2 (out[8], out[9]) without mutating input
+  const persp = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, -1, -1, 0, 0, -0.2, 0]);
+  const jitteredPersp = applyProjectionJitter(persp, 0.25, -0.25, 100, 50);
+  assert.equal(persp[8], 0, 'must not mutate input perspective matrix');
+  assert.ok(Math.abs(jitteredPersp[8] - 0.005) < 1e-6);
+  assert.ok(Math.abs(jitteredPersp[9] - -0.01) < 1e-6);
+  assert.equal(jitteredPersp[12], 0);
+
+  // Orthographic projection (m[11]=0, m[15]=1) jitters column 3 (out[12], out[13]) so Z is never sheared!
+  const ortho = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, -0.02, 0, 0, 0, 0, 1]);
+  const jitteredOrtho = applyProjectionJitter(ortho, 0.25, -0.25, 100, 50);
+  assert.equal(ortho[12], 0, 'must not mutate input ortho matrix');
+  assert.equal(jitteredOrtho[8], 0, 'ortho jitter must not shear Z via out[8]');
+  assert.equal(jitteredOrtho[9], 0, 'ortho jitter must not shear Z via out[9]');
+  assert.ok(Math.abs(jitteredOrtho[12] - 0.005) < 1e-6);
+  assert.ok(Math.abs(jitteredOrtho[13] - -0.01) < 1e-6);
 });
 
 test('Compute TAA (YCoCg anti-ghosting + Catmull-Rom) and RCAS sharpening pass on real Apple Metal-3 GPU', async () => {
@@ -37,6 +50,7 @@ test('Compute TAA (YCoCg anti-ghosting + Catmull-Rom) and RCAS sharpening pass o
     const val = await session.verifyWgslModules([
       {name: 'taa_resolve', code: TAA_RESOLVE_WGSL, computeEntryPoints: ['main']},
       {name: 'rcas_sharpen', code: RCAS_SHARPEN_WGSL, computeEntryPoints: ['main']},
+      {name: 'camera_velocity', code: CAMERA_VELOCITY_WGSL, computeEntryPoints: ['main']},
     ]);
     assert.equal(val.ok, true, JSON.stringify(val));
     for (const m of val.result) {
@@ -169,6 +183,107 @@ test('Compute TAA (YCoCg anti-ghosting + Catmull-Rom) and RCAS sharpening pass o
     assert.ok(sharpStep > origStep + 0.02, `RCAS should sharpen edge step beyond ${origStep}, got ${sharpStep} (px7=${px7}, px8=${px8})`);
     assert.ok(px7 >= 0.2 && px7 <= 0.65, `RCAS ringing at px7=${px7}`);
     assert.ok(px8 >= 0.35 && px8 <= 0.8, `RCAS ringing at px8=${px8}`);
+
+    // 4. Exact GPU camera-motion velocity pass: camera translates +2.0 along +X (curView -> prevView shifts x by +2.0)
+    // At z=10 with tanHalfFovX=1.0, prev_ndc_x = (pos_v.x + 2.0) / 10 = ndc_x + 0.2 => prev_u = u + 0.1 => vel.x = u - prev_u = -0.1!
+    const prevClipFromCurView = new Float32Array([
+      1, 0, 0, 0,
+      0, 1, 0, 0,
+      0, 0, -1, -1,
+      2, 0, 0, 0,
+    ]);
+    const depthArr = new Float32Array(W * H).fill(10.0);
+    depthArr[0] = 100.0; // far sky pixel (translation-invariant -> vel = 0)
+    const camVelUniforms = Array.from(new Uint8Array(packCameraVelocityUniforms({
+      width: W, height: H, tanHalfFovX: 1.0, tanHalfFovY: 1.0, farPlane: 100.0, orthographic: false, prevClipFromCurView,
+    })));
+    const velRes = await session.runGpuScript(
+      `async ({ device }, p) => {
+        const pipe = await device.createComputePipelineAsync({
+          layout: 'auto',
+          compute: { module: device.createShaderModule({ code: p.wgsl }), entryPoint: 'main' },
+        });
+        const uB = device.createBuffer({ size: p.u.length, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+        const dB = device.createBuffer({ size: p.d.length * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+        const vB = device.createBuffer({ size: p.W * p.H * 8, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
+        const rB = device.createBuffer({ size: p.W * p.H * 8, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+        device.queue.writeBuffer(uB, 0, new Uint8Array(p.u));
+        device.queue.writeBuffer(dB, 0, new Float32Array(p.d));
+        const bg = device.createBindGroup({
+          layout: pipe.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: uB } },
+            { binding: 1, resource: { buffer: dB } },
+            { binding: 2, resource: { buffer: vB } },
+          ],
+        });
+        const enc = device.createCommandEncoder();
+        const pass = enc.beginComputePass();
+        pass.setPipeline(pipe); pass.setBindGroup(0, bg); pass.dispatchWorkgroups(p.W / 8, p.H / 8, 1); pass.end();
+        enc.copyBufferToBuffer(vB, 0, rB, 0, p.W * p.H * 8);
+        device.queue.submit([enc.finish()]);
+        await rB.mapAsync(GPUMapMode.READ);
+        const out = Array.from(new Float32Array(rB.getMappedRange()));
+        rB.unmap();
+        for (const b of [uB, dB, vB, rB]) b.destroy();
+        return out;
+      }`,
+      {W, H, wgsl: CAMERA_VELOCITY_WGSL, u: camVelUniforms, d: Array.from(depthArr)},
+    );
+    assert.equal(velRes.ok, true, JSON.stringify(velRes));
+    const centerVelIdx = (8 * W + 8) * 2;
+    assert.ok(Math.abs(velRes.result[centerVelIdx] - -0.1) < 1e-4, `expected vel.x=-0.1, got ${velRes.result[centerVelIdx]}`);
+    assert.ok(Math.abs(velRes.result[centerVelIdx + 1]) < 1e-4, `expected vel.y=0, got ${velRes.result[centerVelIdx + 1]}`);
+    assert.ok(Math.abs(velRes.result[0]) < 1e-4 && Math.abs(velRes.result[1]) < 1e-4, `pure translation must produce 0 sky velocity, got (${velRes.result[0]}, ${velRes.result[1]})`);
+
+    // 5. Asymmetric Orthographic camera (left=0, right=10, bottom=0, top=10 -> P[0]=0.2, P[12]=-1, offsetX=+5, offsetY=+5)
+    // Static asymmetric ortho MUST yield exact 0.0 velocity (previously bogus -0.5 without projOffsetX/Y!)
+    const asymOrthoPrevClip = new Float32Array([
+      0.2, 0, 0, 0,
+      0, 0.2, 0, 0,
+      0, 0, -0.01, 0,
+      -1.0, -1.0, 0, 1,
+    ]);
+    const asymUniforms = Array.from(new Uint8Array(packCameraVelocityUniforms({
+      width: W, height: H, tanHalfFovX: 5.0, tanHalfFovY: 5.0, projOffsetX: 5.0, projOffsetY: 5.0,
+      farPlane: 100.0, orthographic: true, prevClipFromCurView: asymOrthoPrevClip,
+    })));
+    const asymRes = await session.runGpuScript(
+      `async ({ device }, p) => {
+        const pipe = await device.createComputePipelineAsync({
+          layout: 'auto',
+          compute: { module: device.createShaderModule({ code: p.wgsl }), entryPoint: 'main' },
+        });
+        const uB = device.createBuffer({ size: p.u.length, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+        const dB = device.createBuffer({ size: p.d.length * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+        const vB = device.createBuffer({ size: p.W * p.H * 8, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
+        const rB = device.createBuffer({ size: p.W * p.H * 8, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+        device.queue.writeBuffer(uB, 0, new Uint8Array(p.u));
+        device.queue.writeBuffer(dB, 0, new Float32Array(p.d));
+        const bg = device.createBindGroup({
+          layout: pipe.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: uB } },
+            { binding: 1, resource: { buffer: dB } },
+            { binding: 2, resource: { buffer: vB } },
+          ],
+        });
+        const enc = device.createCommandEncoder();
+        const pass = enc.beginComputePass();
+        pass.setPipeline(pipe); pass.setBindGroup(0, bg); pass.dispatchWorkgroups(p.W / 8, p.H / 8, 1); pass.end();
+        enc.copyBufferToBuffer(vB, 0, rB, 0, p.W * p.H * 8);
+        device.queue.submit([enc.finish()]);
+        await rB.mapAsync(GPUMapMode.READ);
+        const out = Array.from(new Float32Array(rB.getMappedRange()));
+        rB.unmap();
+        for (const b of [uB, dB, vB, rB]) b.destroy();
+        return out;
+      }`,
+      {W, H, wgsl: CAMERA_VELOCITY_WGSL, u: asymUniforms, d: Array.from(depthArr)},
+    );
+    assert.equal(asymRes.ok, true, JSON.stringify(asymRes));
+    assert.ok(Math.abs(asymRes.result[centerVelIdx]) < 1e-4, `asymmetric ortho static vel.x must be 0, got ${asymRes.result[centerVelIdx]}`);
+    assert.ok(Math.abs(asymRes.result[centerVelIdx + 1]) < 1e-4, `asymmetric ortho static vel.y must be 0, got ${asymRes.result[centerVelIdx + 1]}`);
   } finally {
     await session.close();
   }

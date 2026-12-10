@@ -289,8 +289,8 @@ mod tests {
             .union(MaterialFeatureFlags::MULTI_SCATTERING_GGX)
             .union(MaterialFeatureFlags::UV1);
         let studio = emit_specialized_pbr_wgsl(studio_flags, &limits).unwrap();
-        assert!(studio.wgsl.contains("f3d_kaplanyan_roughness"));
-        assert!(studio.wgsl.contains("ms_boost"));
+        assert!(studio.wgsl.contains("f3d_kaplanyan_hill_roughness"));
+        assert!(studio.wgsl.contains("f3d_multiscatter_ggx_comp"));
         assert!(studio.wgsl.contains("packed_uv0_uv1"));
         assert_eq!(
             studio.validation.stages,
@@ -300,8 +300,8 @@ mod tests {
         // Parity PBR strips opt-in Specular AA & Multi-Scattering cleanly.
         let parity_flags = MaterialFeatureFlags::LIT.union(MaterialFeatureFlags::PBR_STANDARD);
         let parity = emit_specialized_pbr_wgsl(parity_flags, &limits).unwrap();
-        assert!(!parity.wgsl.contains("f3d_kaplanyan_roughness"));
-        assert!(!parity.wgsl.contains("ms_boost"));
+        assert!(!parity.wgsl.contains("f3d_kaplanyan_hill_roughness"));
+        assert!(!parity.wgsl.contains("f3d_multiscatter_ggx_comp"));
         assert_ne!(studio.content_hash, parity.content_hash);
     }
 

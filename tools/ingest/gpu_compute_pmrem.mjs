@@ -13,7 +13,11 @@
  *    dispatch for 2D/cubemap textures with minimal DRAM traffic.
  */
 
+import {createGpuAnimationEnvironment} from './animation_environment.mjs';
+
 export const COMPUTE_PMREM_UNIFORM_BYTES = 32;
+export const PROCEDURAL_IBL_MODES = Object.freeze(['studio-softbox', 'sky-dome']);
+export const PROCEDURAL_IBL_UNIFORM_BYTES = 32;
 
 export function packPmremUniforms({
   srcSize,
@@ -241,3 +245,237 @@ fn main(
   }
 }
 `;
+
+export function packProceduralIblUniforms({
+  mode = 'studio-softbox',
+  width = 256,
+  height = 128,
+  sunDirection = [0.42, 0.58, 0.70],
+  exposure = 1.0,
+} = {}) {
+  const modeId = mode === 'sky-dome' ? 1 : mode === 'studio-softbox' ? 0 : -1;
+  if (modeId < 0) {
+    throw new RangeError(`Unknown procedural IBL mode "${mode}". Expected one of: ${PROCEDURAL_IBL_MODES.join(', ')}`);
+  }
+  const buf = new ArrayBuffer(PROCEDURAL_IBL_UNIFORM_BYTES);
+  const f32 = new Float32Array(buf);
+  const u32 = new Uint32Array(buf);
+  const sx = Number.isFinite(sunDirection[0]) ? sunDirection[0] : 0.42;
+  const sy = Number.isFinite(sunDirection[1]) ? sunDirection[1] : 0.58;
+  const sz = Number.isFinite(sunDirection[2]) ? sunDirection[2] : 0.70;
+  const sLen = Math.hypot(sx, sy, sz) || 1.0;
+  u32[0] = modeId >>> 0;
+  u32[1] = Math.max(2, width >>> 0);
+  u32[2] = Math.max(1, height >>> 0);
+  f32[3] = Math.max(0.0, Number.isFinite(exposure) ? exposure : 1.0);
+  f32[4] = sx / sLen;
+  f32[5] = sy / sLen;
+  f32[6] = sz / sLen;
+  f32[7] = 0.0;
+  return buf;
+}
+
+/**
+ * Procedural HDR Studio Softbox Room (mode=0) & Physically-Inspired Rayleigh/Mie
+ * Sky Dome (mode=1) equirectangular panorama synthesizer.
+ * Matches `animation_environment.mjs` panorama convention:
+ *   phi = (u - 0.5) * 2*PI, theta = v * PI, d = (sin(theta)*cos(phi), cos(theta), sin(theta)*sin(phi)).
+ */
+export const PROCEDURAL_IBL_PANORAMA_WGSL = /* wgsl */ `
+struct ProceduralIblParams {
+  mode: u32,
+  width: u32,
+  height: u32,
+  exposure: f32,
+  sun_dir: vec4<f32>,
+}
+
+@group(0) @binding(0) var<uniform> params: ProceduralIblParams;
+
+const IBL_PI: f32 = 3.141592653589793;
+
+fn softbox_panel(dir: vec3<f32>, center: vec3<f32>, right: vec3<f32>, up: vec3<f32>, half_ext: vec2<f32>, softness: f32) -> f32 {
+  let d = dot(dir, center);
+  if (d <= 0.05) { return 0.0; }
+  let proj = dir / d - center;
+  let px = abs(dot(proj, right)) / max(half_ext.x, 1e-4);
+  let py = abs(dot(proj, up)) / max(half_ext.y, 1e-4);
+  let edge = max(px, py);
+  return 1.0 - smoothstep(1.0 - softness, 1.0 + softness, edge);
+}
+
+fn eval_studio_softbox(dir: vec3<f32>) -> vec3<f32> {
+  // Subtle charcoal studio cyclorama with smooth horizon gradient for crisp metallic contrast
+  let up_t = clamp(dir.y * 0.5 + 0.5, 0.0, 1.0);
+  let wall_base = mix(vec3<f32>(0.09, 0.095, 0.11), vec3<f32>(0.18, 0.19, 0.22), smoothstep(0.35, 0.72, up_t));
+  let floor_bounce = mix(vec3<f32>(0.16, 0.15, 0.14), vec3<f32>(0.08, 0.08, 0.085), clamp(-dir.y * 1.4, 0.0, 1.0));
+  var radiance = select(floor_bounce, wall_base, dir.y >= 0.0);
+
+  // 1. Primary warm overhead softbox key light (slightly forward-right)
+  let key_n = normalize(vec3<f32>(0.22, 0.92, 0.32));
+  let key_r = normalize(cross(vec3<f32>(0.0, 0.0, 1.0), key_n));
+  let key_u = cross(key_n, key_r);
+  let key_mask = softbox_panel(dir, key_n, key_r, key_u, vec2<f32>(0.62, 0.42), 0.22);
+  radiance += vec3<f32>(1.0, 0.96, 0.90) * (5.8 * key_mask);
+
+  // 2. Cool cyan-white rim/fill vertical strip on -X/+Z
+  let rim_n = normalize(vec3<f32>(-0.82, 0.34, 0.46));
+  let rim_r = normalize(cross(vec3<f32>(0.0, 1.0, 0.0), rim_n));
+  let rim_u = cross(rim_n, rim_r);
+  let rim_mask = softbox_panel(dir, rim_n, rim_r, rim_u, vec2<f32>(0.28, 0.65), 0.24);
+  radiance += vec3<f32>(0.76, 0.88, 1.0) * (3.6 * rim_mask);
+
+  // 3. Warm amber accent kicker on +X/-Z
+  let kick_n = normalize(vec3<f32>(0.78, 0.28, -0.56));
+  let kick_r = normalize(cross(vec3<f32>(0.0, 1.0, 0.0), kick_n));
+  let kick_u = cross(kick_n, kick_r);
+  let kick_mask = softbox_panel(dir, kick_n, kick_r, kick_u, vec2<f32>(0.34, 0.48), 0.28);
+  radiance += vec3<f32>(1.0, 0.84, 0.66) * (2.5 * kick_mask);
+
+  // 4. Broad soft rear bounce strip so grazing reflections stay continuous
+  let back_n = normalize(vec3<f32>(-0.15, 0.25, -0.95));
+  let back_r = normalize(cross(vec3<f32>(0.0, 1.0, 0.0), back_n));
+  let back_u = cross(back_n, back_r);
+  let back_mask = softbox_panel(dir, back_n, back_r, back_u, vec2<f32>(0.85, 0.22), 0.35);
+  radiance += vec3<f32>(0.85, 0.89, 0.95) * (1.15 * back_mask);
+
+  return radiance;
+}
+
+fn eval_sky_dome(dir: vec3<f32>, sun_dir: vec3<f32>) -> vec3<f32> {
+  let y = dir.y;
+  let horizon_t = pow(1.0 - clamp(max(y, 0.0), 0.0, 1.0), 3.4);
+  let zenith_col = vec3<f32>(0.15, 0.40, 0.90);
+  let horizon_col = vec3<f32>(0.84, 0.90, 0.98);
+  let sun_elev = clamp(sun_dir.y, -0.2, 1.0);
+  let warm_horizon = mix(vec3<f32>(1.0, 0.62, 0.36), horizon_col, smoothstep(0.05, 0.45, sun_elev));
+  var sky = mix(zenith_col, warm_horizon, horizon_t) * 1.15;
+
+  // Mie forward scattering aureole + HDR solar disk
+  let cos_sun = dot(dir, sun_dir);
+  let mie_halo = pow(max(cos_sun, 0.0), 12.0) * 0.65 + pow(max(cos_sun, 0.0), 96.0) * 2.4;
+  let sun_disk = smoothstep(0.9972, 0.9994, cos_sun) * 16.0;
+  let sun_tint = mix(vec3<f32>(1.0, 0.72, 0.42), vec3<f32>(1.0, 0.95, 0.86), smoothstep(0.05, 0.45, sun_elev));
+  sky += sun_tint * (mie_halo + sun_disk);
+
+  // Physically plausible ground bounce hemisphere for metallic reflections
+  let ground = mix(vec3<f32>(0.24, 0.22, 0.19), vec3<f32>(0.09, 0.085, 0.08), clamp(-y * 1.6, 0.0, 1.0));
+  return mix(ground, sky, smoothstep(-0.04, 0.04, y));
+}
+
+@vertex fn vs_main(@builtin(vertex_index) idx: u32) -> @builtin(position) vec4<f32> {
+  let p = vec2<f32>(f32((idx << 1u) & 2u), f32(idx & 2u));
+  return vec4<f32>(p * 2.0 - vec2<f32>(1.0), 0.0, 1.0);
+}
+
+@fragment fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+  let u = pos.x / max(f32(params.width), 1.0);
+  let v = pos.y / max(f32(params.height), 1.0);
+  let phi = (u - 0.5) * (2.0 * IBL_PI);
+  let theta = clamp(v, 0.0, 1.0) * IBL_PI;
+  let sin_t = sin(theta);
+  let dir = normalize(vec3<f32>(sin_t * cos(phi), cos(theta), sin_t * sin(phi)));
+  let rgb = select(eval_studio_softbox(dir), eval_sky_dome(dir, normalize(params.sun_dir.xyz)), params.mode != 0u);
+  return vec4<f32>(max(rgb * params.exposure, vec3<f32>(0.0)), 1.0);
+}
+`;
+
+/**
+ * Synthesizes and caches a GPU-resident `f3d-animation-environment-v1` PMREM IBL
+ * environment (diffuse irradiance cube + GGX prefiltered specular cube + DFG LUT)
+ * from a procedural studio softbox room or Rayleigh/Mie sky dome.
+ * Strictly opt-in under `studio`/`cinematic` when `scene.environment == null`.
+ */
+export async function createGpuProceduralIblEnvironment(device, {
+  mode = 'studio-softbox',
+  width = 256,
+  height = 128,
+  size = 64,
+  diffuseSize = 16,
+  lutSize = 64,
+  samples = 128,
+  sunDirection = [0.42, 0.58, 0.70],
+  exposure = 1.0,
+  signal,
+} = {}) {
+  if (!PROCEDURAL_IBL_MODES.includes(mode)) {
+    throw new RangeError(`Unknown procedural IBL mode "${mode}"`);
+  }
+  const uniformBytes = packProceduralIblUniforms({mode, width, height, sunDirection, exposure});
+  const uniformBuffer = device.createBuffer({
+    label: `f3d-proc-ibl-u-${mode}`,
+    size: PROCEDURAL_IBL_UNIFORM_BYTES,
+    usage: 64 | 8, // UNIFORM | COPY_DST
+  });
+  const panoTex = device.createTexture({
+    label: `f3d-proc-ibl-pano-${mode}`,
+    size: [width, height, 1],
+    dimension: '2d',
+    mipLevelCount: 1,
+    sampleCount: 1,
+    format: 'rgba16float',
+    usage: 16 | 4, // RENDER_ATTACHMENT | TEXTURE_BINDING
+  });
+  let envMap = null;
+  let disposed = false;
+  try {
+    device.queue.writeBuffer(uniformBuffer, 0, uniformBytes);
+    const shaderModule = device.createShaderModule({
+      label: `f3d-proc-ibl-shader-${mode}`,
+      code: PROCEDURAL_IBL_PANORAMA_WGSL,
+    });
+    const bgl = device.createBindGroupLayout({
+      entries: [{binding: 0, visibility: 2, buffer: {type: 'uniform'}}],
+    });
+    const pipeline = await device.createRenderPipelineAsync({
+      layout: device.createPipelineLayout({bindGroupLayouts: [bgl]}),
+      vertex: {module: shaderModule, entryPoint: 'vs_main'},
+      fragment: {module: shaderModule, entryPoint: 'fs_main', targets: [{format: 'rgba16float'}]},
+      primitive: {topology: 'triangle-list'},
+    });
+    const bg = device.createBindGroup({
+      layout: bgl,
+      entries: [{binding: 0, resource: {buffer: uniformBuffer}}],
+    });
+    const enc = device.createCommandEncoder({label: `f3d-proc-ibl-enc-${mode}`});
+    const pass = enc.beginRenderPass({
+      colorAttachments: [{
+        view: panoTex.createView(),
+        loadOp: 'clear',
+        storeOp: 'store',
+        clearValue: {r: 0, g: 0, b: 0, a: 1},
+      }],
+    });
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, bg);
+    pass.draw(3);
+    pass.end();
+    device.queue.submit([enc.finish()]);
+    envMap = await createGpuAnimationEnvironment(device, panoTex, {
+      size,
+      diffuseSize,
+      lutSize,
+      samples,
+      signal,
+    });
+  } finally {
+    uniformBuffer.destroy?.();
+    panoTex.destroy?.();
+  }
+  const owner = Object.freeze({
+    isProceduralIbl: true,
+    mode,
+    get allocatedBytes() { return envMap?.textureBytes ?? 0; },
+    get failed() { return !!envMap?.failed; },
+    get disposed() { return disposed || !!envMap?.disposed; },
+    sample(borrowedDevice) { return envMap.sample(borrowedDevice); },
+    async whenIdle() { await envMap.whenIdle(); return owner; },
+    dispose() {
+      if (!disposed) {
+        disposed = true;
+        envMap?.dispose?.();
+      }
+    },
+  });
+  return owner;
+}

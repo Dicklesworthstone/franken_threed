@@ -178,9 +178,13 @@ export async function createGpuThreeScene(device,scene,{
   // Disabled packages do not import the optional native fog dependency graph.
   const fogApi=fogEnabled?await import('./three_fog.mjs'):null;
   if(shadow!==null&&(!shadow||typeof shadow!=='object'||Array.isArray(shadow)))fail('OPTIONS','Expected shadow options or null');
-  for(const key of Object.keys(shadow??{}))if(!['maxBytes','blend'].includes(key))fail('OPTIONS',`Unsupported source shadow option: ${key}`);
+  for(const key of Object.keys(shadow??{}))if(!['maxBytes','blend','filter','texelSnap','staticCache'].includes(key))fail('OPTIONS',`Unsupported source shadow option: ${key}`);
   const shadowEnabled=shadow!==null,shadowBlend=shadow?.blend??'reject',maxShadowBytes=shadow?.maxBytes??64*1024*1024;
+  const shadowFilter=shadow?.filter??'vogel5',shadowTexelSnap=shadow?.texelSnap??false,shadowStaticCache=shadow?.staticCache??false;
   if(!['reject','skip'].includes(shadowBlend))fail('OPTIONS','Shadow blend policy must be reject or skip');
+  if(!['pcf3x3','vogel5','pcss'].includes(shadowFilter))fail('OPTIONS',`Unsupported source shadow filter: ${shadowFilter}`);
+  if(typeof shadowTexelSnap!=='boolean')fail('OPTIONS','Shadow texelSnap must be boolean');
+  if(typeof shadowStaticCache!=='boolean')fail('OPTIONS','Shadow staticCache must be boolean');
   integer(maxShadowBytes,1,Number.MAX_SAFE_INTEGER,'shadow budget');
   if(shadowEnabled&&renderOptions.shadows===false)fail('OPTIONS','Source shadows require receiver pipelines');
   // Keep ordinary source-scene packages independent of this optional module.
@@ -188,13 +192,19 @@ export async function createGpuThreeScene(device,scene,{
   let shadowOwner=null,pendingShadow=null,casters=new Map(),shadowStats=null;
   if(environment!==null&&(!environment||typeof environment!=='object'||Array.isArray(environment)))fail('OPTIONS','Expected environment options or null');
   const environmentOptions=Object.freeze({...environment});
-  for(const key of Object.keys(environmentOptions))if(!['maxBytes','maxPixels','size','diffuseSize','lutSize','samples','maxSampleWork'].includes(key))
+  for(const key of Object.keys(environmentOptions))if(!['maxBytes','maxPixels','size','diffuseSize','lutSize','samples','maxSampleWork','autoIbl','autoIblIntensity','scattering'].includes(key))
     fail('OPTIONS',`Unsupported source environment option: ${key}`);
   const environmentEnabled=environment!==null,maxEnvironmentBytes=environmentOptions.maxBytes??128*1024*1024;
+  const autoIblMode=environmentOptions.autoIbl??'none';
+  if(!['none','studio-softbox','sky-dome'].includes(autoIblMode))fail('OPTIONS',`Unsupported autoIbl mode: ${autoIblMode}`);
+  const autoIblIntensity=environmentOptions.autoIblIntensity??1.0;
+  if(typeof autoIblIntensity!=='number'||!Number.isFinite(autoIblIntensity)||autoIblIntensity<0)fail('OPTIONS','Invalid autoIblIntensity');
+  const envScattering=environmentOptions.scattering??'single';
+  if(!['single','multiple'].includes(envScattering))fail('OPTIONS',`Unsupported environment scattering: ${envScattering}`);
   integer(maxEnvironmentBytes,1,Number.MAX_SAFE_INTEGER,'environment budget');
   if(environmentEnabled&&renderOptions.environment===false)fail('OPTIONS','Source environments require IBL pipelines');
   const environmentApi=environmentEnabled?await import('./three_environment.mjs'):null;
-  let environmentOwner=null,pendingEnvironment=null;
+  let environmentOwner=null,pendingEnvironment=null,autoIblOwner=null,pendingAutoIbl=null;
   if(background!==null&&(!background||typeof background!=='object'||Array.isArray(background)))fail('OPTIONS','Expected background options or null');
   const backgroundOptions=Object.freeze({...background});
   for(const key of Object.keys(backgroundOptions))if(!['maxBytes','maxPixels','label'].includes(key))fail('OPTIONS',`Unsupported source background option: ${key}`);
@@ -254,7 +264,7 @@ export async function createGpuThreeScene(device,scene,{
   const anyProgramFailed=()=>{for(const m of programGeometries.values())if(anyFailed(m.values()))return true;return false;};
   const residencyFailed=()=>(scanResidency||geometryAccount.failed||instanceAccount.failed)&&
     (anyFailed(geometries.values())||anyProgramFailed()||anyFailed(instances.values()));
-  const resourceFailed=()=>!!renderer?.failed||!!textureOwner?.failed||!!shadowOwner?.failed||!!pendingShadow?.failed||!!environmentOwner?.failed||!!pendingEnvironment?.failed||!!backgroundOwner?.failed||!!pendingBackground?.failed||
+  const resourceFailed=()=>!!renderer?.failed||!!textureOwner?.failed||!!shadowOwner?.failed||!!pendingShadow?.failed||!!environmentOwner?.failed||!!pendingEnvironment?.failed||!!autoIblOwner?.failed||!!pendingAutoIbl?.failed||!!backgroundOwner?.failed||!!pendingBackground?.failed||
     residencyFailed()||anyFailed(deformations.values())||anyFailed(pendingDeformations);
   let programTargetSize=null;
   // Native node draws the last preparation left out, kept for later passes: entry -> preparations since drawn.
@@ -290,6 +300,7 @@ export async function createGpuThreeScene(device,scene,{
     deformationLifetime.abort();
     backgroundOwner?.dispose();pendingBackground?.dispose();backgroundOwner=null;pendingBackground=null;
     environmentOwner?.dispose();pendingEnvironment?.dispose();environmentOwner=null;pendingEnvironment=null;
+    autoIblOwner?.dispose();pendingAutoIbl?.dispose();autoIblOwner=null;pendingAutoIbl=null;
     pmremOwner?.dispose();pmremOwner=null;programShadowOwner?.dispose();programShadowOwner=null;transmissionOwner?.dispose();transmissionOwner=null;shadowOwner?.dispose();pendingShadow?.dispose();shadowOwner=null;pendingShadow=null;casters.clear();
     for(const entry of [...entries,...retired.keys()])entry.mesh.dispose();entries=[];retired.clear();lookup.clear();
     for(const gpu of [...deformations.values(),...pendingDeformations])gpu.dispose();deformations.clear();pendingDeformations.clear();
@@ -988,6 +999,29 @@ export async function createGpuThreeScene(device,scene,{
       // Program shadow maps are only read by programs: every receiver draws one.
       if(programLightMode&&programSupport.needsLights(m))return programDescription(m,topology,object);
       if(programEnvironmentOwned()&&(m.isMeshStandardMaterial||m.isMeshLambertMaterial||m.isMeshPhongMaterial))return programDescription(m,topology,object);
+      // WebGL ShaderLib applies fog_fragment AFTER colorspace_fragment (blending in sRGB on
+      // sRGB canvas output), whereas the core path blends fog in linear working space.
+      if(sourceFog()!==null&&m.fog===true&&three.SRGBColorSpace!==undefined&&programSupport.state?.().outputColorSpace===three.SRGBColorSpace)return programDescription(m,topology,object);
+      // Avoid throwing & capturing ThreeSceneError stacks every frame for ordinary
+      // ShaderLib maps rejected by coreDescription, while still falling through to
+      // coreDescription whenever an accessor or custom material hook must fail.
+      {
+        const ms=materialState(m);
+        if(ms&&models.has(Object.getPrototypeOf(ms))&&
+          ['lightMap','bumpMap','displacementMap','envMap'].some(k=>{const d=Object.getOwnPropertyDescriptor(ms,k);return d&&Object.hasOwn(d,'value')&&Boolean(d.value);})){
+          const isPhys=Object.getOwnPropertyDescriptor(ms,'isMeshPhysicalMaterial')?.value===true;
+          let hasDisallowedAccessor=false;
+          for(const k of Object.getOwnPropertyNames(ms)){
+            const d=Object.getOwnPropertyDescriptor(ms,k);
+            if(d&&!Object.hasOwn(d,'value')&&!(k==='reflectivity'&&isPhys)){hasDisallowedAccessor=true;break;}
+          }
+          if(!hasDisallowedAccessor&&
+            ms.onBeforeRender===three.Material.prototype.onBeforeRender&&
+            ms.onBeforeCompile===three.Material.prototype.onBeforeCompile&&
+            ms.customProgramCacheKey===(ms.isNodeMaterial?three.NodeMaterial:three.Material).prototype.customProgramCacheKey)
+            return programDescription(m,topology,object);
+        }
+      }
       try{return coreDescription(m,clippingFrame,topology);}
       catch(error){
         if(error?.code!=='THREE_SCENE_MATERIAL'&&error?.code!=='THREE_SCENE_TEXTURE')throw error;
@@ -1492,6 +1526,7 @@ export async function createGpuThreeScene(device,scene,{
           const available=maxShadowBytes-(shadowOwner?.allocatedBytes??0);
           if(available<1)fail('LIMIT','Shadow replacement exceeds the old-plus-new GPU budget');
           nextShadow=await shadowApi.createGpuThreeShadow(device,selected,{three,maxBytes:available,clipping:clippingEnabled,maxClippingPlanes,textureTransforms,alphaMaps,alphaTextureComponent:programRoute()?'g':'r',
+            ...(shadowFilter!=='vogel5'?{filter:shadowFilter}:{}),...(shadowTexelSnap?{texelSnap:true}:{}),...(shadowStaticCache?{staticCache:true}:{}),
             maxDraws:renderOptions.maxDraws??1024,maxMeshes:2*maxBindings,signal:deformationLifetime.signal});
           pendingShadow=nextShadow;live();
         }
@@ -1525,7 +1560,22 @@ export async function createGpuThreeScene(device,scene,{
       // Filter only at an explicit preparation boundary. Keep the old map
       // usable until the replacement and every preceding draw have completed.
       if(environmentEnabled){
-        if(!selectedEnvironment)nextEnvironment=null;
+        if(!selectedEnvironment){
+          nextEnvironment=null;
+          if(autoIblMode!=='none'&&(!autoIblOwner||autoIblOwner.disposed||autoIblOwner.mode!==autoIblMode)){
+            const {createGpuProceduralIblEnvironment}=await import('./gpu_compute_pmrem.mjs');
+            const construction=createGpuProceduralIblEnvironment(device,{
+              mode:autoIblMode,
+              signal:deformationLifetime.signal,
+            }).then(value=>{
+              if(disposed||terminal){value.dispose();throw terminal??new ThreeSceneError('DISPOSED','Source scene is disposed');}
+              pendingAutoIbl=value;return value;
+            });
+            const built=await Promise.race([construction,stopped]);live();
+            if(autoIblOwner&&autoIblOwner!==built)autoIblOwner.dispose();
+            autoIblOwner=built;pendingAutoIbl=null;
+          }
+        }
         else if(!environmentOwner||environmentOwner.source!==selectedEnvironment||!environmentOwner.matches()){
           const available=maxEnvironmentBytes-(environmentOwner?.allocatedBytes??0);
           if(available<1)fail('LIMIT','Environment replacement exceeds the old-plus-new GPU budget');
@@ -1626,6 +1676,7 @@ export async function createGpuThreeScene(device,scene,{
     }catch(error){
       if(nextBackground!==backgroundOwner)nextBackground?.dispose();pendingBackground=null;
       if(nextEnvironment!==environmentOwner)nextEnvironment?.dispose();pendingEnvironment=null;
+      if(pendingAutoIbl&&pendingAutoIbl!==autoIblOwner)pendingAutoIbl.dispose();pendingAutoIbl=null;
       for(const caster of createdCasters)caster.dispose();
       if(nextShadow!==shadowOwner)nextShadow?.dispose();pendingShadow=null;
       for(const entry of created)entry.mesh.dispose();
@@ -1641,7 +1692,7 @@ export async function createGpuThreeScene(device,scene,{
       fail('CAMERA','Supply a perspective or orthographic source camera; reversed depth requires a complete native draw capture');
     if(![three.WebGLCoordinateSystem,three.WebGPUCoordinateSystem].includes(camera.coordinateSystem))fail('CAMERA','Unknown source clip convention');
   }
-  function cameraFrame(camera,matricesUpdated=false){
+  function cameraFrame(camera,matricesUpdated=false,taaJitter=null){
     checkCamera(camera);
     if(!matricesUpdated){
       if(root.matrixWorldAutoUpdate===true)root.updateMatrixWorld();
@@ -1651,6 +1702,10 @@ export async function createGpuThreeScene(device,scene,{
     frustum.setFromProjectionMatrix(vp,camera.coordinateSystem,camera.reversedDepth);clip.copy(vp);
     if(camera.coordinateSystem===three.WebGLCoordinateSystem&&!programReversedDepth())
       for(let c=0;c<4;c++)clip.elements[c*4+2]=0.5*(vp.elements[c*4+2]+vp.elements[c*4+3]);
+    if(taaJitter&&!camera.isArrayCamera){
+      const dx=(2*taaJitter[0])/taaJitter[2],dy=(-2*taaJitter[1])/taaJitter[3];
+      for(let c=0;c<4;c++){const w=clip.elements[c*4+3];clip.elements[c*4]+=dx*w;clip.elements[c*4+1]+=dy*w;}
+    }
     return camera.isOrthographicCamera?{viewDirection:[camera.matrixWorld.elements[8],camera.matrixWorld.elements[9],camera.matrixWorld.elements[10]]}:
       {cameraPosition:position(camera)};
   }
@@ -1708,8 +1763,9 @@ export async function createGpuThreeScene(device,scene,{
     const finishGeometrySubmission=instanceHistory?.beginPrivateSubmission?.();
     try{
       if(!frame||typeof frame!=='object')fail('FRAME','Supply borrowed render attachments');
-      if(!options||typeof options!=='object'||Array.isArray(options)||Object.keys(options).some(k=>!['overrideMaterial','matricesUpdated','nodeFrame','backgroundState','materialFrame','sortState','framebuffer','depthbuffer','onDrawCallbacks'].includes(k))||
-          options.onDrawCallbacks!==undefined&&typeof options.onDrawCallbacks!=='function')
+      if(!options||typeof options!=='object'||Array.isArray(options)||Object.keys(options).some(k=>!['overrideMaterial','matricesUpdated','nodeFrame','backgroundState','materialFrame','sortState','framebuffer','depthbuffer','onDrawCallbacks','taaJitter'].includes(k))||
+          options.onDrawCallbacks!==undefined&&typeof options.onDrawCallbacks!=='function'||
+          options.taaJitter!==undefined&&options.taaJitter!==null&&(!Array.isArray(options.taaJitter)||options.taaJitter.length!==4||options.taaJitter.some(n=>typeof n!=='number'||!Number.isFinite(n))||options.taaJitter[2]<=0||options.taaJitter[3]<=0))
         fail('OPTIONS','Expected draw options with optional overrideMaterial, native node frame, background state and matrix-update flag');
       passOverride=Object.hasOwn(options,'overrideMaterial')?options.overrideMaterial:scene.overrideMaterial;
       passNodeFrame=options.nodeFrame??null;
@@ -1751,13 +1807,18 @@ export async function createGpuThreeScene(device,scene,{
       if(environmentEnabled){
         if(coreEnvironment()!==(environmentOwner?.source??null))fail('PREPARE','Call prepare() after changing the source environment');
         environmentOwner?.check();
-        environmentFrame=environmentApi.threeEnvironmentDescriptor(environmentOwner,scene,three);
+        const sourceDesc=environmentApi.threeEnvironmentDescriptor(environmentOwner,scene,three);
+        if(sourceDesc){
+          environmentFrame=envScattering==='multiple'?{...sourceDesc,scattering:'multiple'}:sourceDesc;
+        }else if(autoIblOwner&&!autoIblOwner.disposed){
+          environmentFrame={map:autoIblOwner,intensity:autoIblIntensity,rotation:[1,0,0,0,1,0,0,0,1],scattering:envScattering};
+        }
       }
       if(backgroundEnabled){
         if(sourceBackground()!==(backgroundOwner?.source??null))fail('PREPARE','Call prepare() after changing the source background');
         backgroundOwner?.check();
       }
-      const lighting=cameraFrame(camera,options.matricesUpdated===true);lighting.lights=[];
+      const lighting=cameraFrame(camera,options.matricesUpdated===true,options.taaJitter??null);lighting.lights=[];
       const arrayViews=arrayCameraViews(camera,arrayProfile,frame);
       const programArray=programRoute()&&arrayViews!==null;
       const batchHistory=programRoute()?{used:new Map(),latest:new Map(),updates:new Map(),objects:new Set()}:null;
@@ -2094,7 +2155,9 @@ export async function createGpuThreeScene(device,scene,{
           prepared.shadow=null;
           if(shadowFrame){
             if(!shadowSubmitted){shadowOwner.render(shadowFrame,shadowDraws);shadowSubmitted=true;live();}
-            prepared.shadow=shadowOwner.descriptor(shadowFrame,lightIndex);
+            const shadowDesc=shadowOwner.descriptor(shadowFrame,lightIndex);
+            const glShadowHeight=programRoute()?(programTargetSize?.[1]??programViewportSize?.[1]??0):0;
+            prepared.shadow=glShadowHeight>0?{...shadowDesc,glFragHeight:glShadowHeight}:shadowDesc;
           }
         }
         return prepared;
@@ -2558,11 +2621,11 @@ export async function createGpuThreeScene(device,scene,{
       textures:textureOwner?.diagnostics??null,
       batchHistoryBytes,
       shadowBytes:(shadowOwner?.allocatedBytes??0)+(pendingShadow?.allocatedBytes??0),shadowStats,
-      environmentBytes:(environmentOwner?.allocatedBytes??0)+(pendingEnvironment?.allocatedBytes??0),
+      environmentBytes:(environmentOwner?.allocatedBytes??0)+(pendingEnvironment?.allocatedBytes??0)+(autoIblOwner?.allocatedBytes??0)+(pendingAutoIbl?.allocatedBytes??0),
       backgroundBytes:(backgroundOwner?.allocatedBytes??0)+(pendingBackground?.allocatedBytes??0),backgroundPasses,
       colorPasses:backgroundEnabled?backgroundColorPasses:shadowEnabled||environmentEnabled||fogEnabled?(renderer?.colorPassCount??0):null,
       bundles:renderer?.bundleDiagnostics??null});},
-    async whenIdle(){live();try{await Promise.race([Promise.all([renderer.whenIdle(),programShadowOwner?.whenIdle(),transmissionOwner?.whenIdle(),textureOwner?.whenIdle(),batchHistoryValidation,shadowOwner?.whenIdle(),pendingShadow?.whenIdle(),environmentOwner?.whenIdle(),pendingEnvironment?.whenIdle(),backgroundOwner?.whenIdle(),pendingBackground?.whenIdle(),...[...geometries.values(),...programGpus(),...instances.values(),...deformations.values(),...pendingDeformations].map(g=>g.whenIdle())]),stopped]);live();return bridge;}catch(error){return failed(error);}},
+    async whenIdle(){live();try{await Promise.race([Promise.all([renderer.whenIdle(),programShadowOwner?.whenIdle(),transmissionOwner?.whenIdle(),textureOwner?.whenIdle(),batchHistoryValidation,shadowOwner?.whenIdle(),pendingShadow?.whenIdle(),environmentOwner?.whenIdle(),pendingEnvironment?.whenIdle(),autoIblOwner?.whenIdle(),pendingAutoIbl?.whenIdle(),backgroundOwner?.whenIdle(),pendingBackground?.whenIdle(),...[...geometries.values(),...programGpus(),...instances.values(),...deformations.values(),...pendingDeformations].map(g=>g.whenIdle())]),stopped]);live();return bridge;}catch(error){return failed(error);}},
     dispose(){if(busy&&!preparing)fail('REENTRANT','Cannot dispose during source submission');if(!disposed){disposed=true;rejectStopped(new ThreeSceneError('DISPOSED','Source scene bridge is disposed'));release();}},
   });
   try{

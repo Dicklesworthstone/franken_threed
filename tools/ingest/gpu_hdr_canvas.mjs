@@ -9,6 +9,7 @@ import {createGpuRenderTarget} from './gpu_render_target.mjs';
 import {createGpuAnimationBloom} from './animation_bloom.mjs';
 import {ANIMATION_DITHER_MODES, animationOutputSettings, animationOutputColorMatrix, createGpuAnimationOutput} from './animation_output.mjs';
 import {createGpuVisualQualityPipeline, extractVisualCameraAndLightParams} from './gpu_visual_pipeline.mjs';
+import {createGpuAutoExposure} from './gpu_auto_exposure.mjs';
 import {resolveVisualPreset} from './visual_preset.mjs';
 
 export class GpuHdrCanvasError extends Error {
@@ -30,13 +31,15 @@ const DEFAULTS = Object.freeze({toneMapping: 'aces-filmic', exposure: 1, inputAl
 export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options = {}) {
   const all = capture(options, ['device', 'gpu', 'powerPreference', 'requiredFeatures', 'requiredLimits',
     'target', 'signal', 'renderTarget', 'output', 'outputColorSpace', 'outputColorMatrix', 'sourceOutput',
-    'dither', 'visualPreset', 'visualPipeline', 'reversedDepthBuffer'], 'HDR canvas');
+    'dither', 'visualPreset', 'visualPipeline', 'reversedDepthBuffer', 'skyBackdrop'], 'HDR canvas');
   if (typeof createRenderer !== 'function') fail('FACTORY', 'Expected a linear-scene renderer factory');
   const {renderTarget = {}, output = {}, outputColorSpace, outputColorMatrix: selectedMatrix,
     sourceOutput = false, visualPreset, visualPipeline: borrowedVisualPipeline = null,
-    reversedDepthBuffer = false, ...rest} = all;
+    reversedDepthBuffer = false, skyBackdrop = false, ...rest} = all;
   if (typeof reversedDepthBuffer !== 'boolean')
     fail('OPTIONS', 'Expected boolean reversedDepthBuffer');
+  if (typeof skyBackdrop !== 'boolean')
+    fail('OPTIONS', 'Expected boolean skyBackdrop');
   const resolvedPreset = visualPreset !== undefined
     ? resolveVisualPreset(visualPreset)
     : borrowedVisualPipeline && !borrowedVisualPipeline.isParity
@@ -80,7 +83,7 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
   session.lazyAttachments = true;
   return createGpuCanvasRenderer(canvas, async (device, presentation, {signal}) => {
     let offscreen = null, finalOutput = null, renderer = null;
-    let activeVisualPipeline = null, ownsVisualPipeline = false, visualBloom = null;
+    let activeVisualPipeline = null, ownsVisualPipeline = false, visualBloom = null, autoExposure = null;
     let visualOut = null, bloomOut = null, visualTargetW = 0, visualTargetH = 0;
     let visualFrameIndex = 0, lastVisualResult = null;
     const visualCameraState = {initialized: false};
@@ -148,15 +151,17 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
     }
     function release() {
       signal.removeEventListener('abort', aborted);
-      const a = renderer, b = finalOutput, c = offscreen, d = visualBloom;
+      const a = renderer, b = finalOutput, c = offscreen, d = visualBloom, e = autoExposure;
       const vp = ownsVisualPipeline ? activeVisualPipeline : null;
-      renderer = finalOutput = offscreen = visualBloom = activeVisualPipeline = null;
+      renderer = finalOutput = offscreen = visualBloom = autoExposure = activeVisualPipeline = null;
       ownsVisualPipeline = false;
       destroyVisualTargetsNow();
       try { a?.dispose?.(); } finally {
-        try { d?.dispose?.(); } finally {
-          try { vp?.dispose?.(); } finally {
-            try { b?.dispose(); } finally { c?.dispose(); }
+        try { e?.dispose?.(); } finally {
+          try { d?.dispose?.(); } finally {
+            try { vp?.dispose?.(); } finally {
+              try { b?.dispose(); } finally { c?.dispose(); }
+            }
           }
         }
       }
@@ -184,7 +189,8 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
       // its transform changes; creating a plain view needs no new viewFormat.
       const format = profile.sourceOutput || profile.outputColorSpace === 'linear'
         ? presentation.format.replace(/-srgb$/, '') : presentation.format;
-      return createGpuAnimationOutput(device, {...defaultsFor(profile.sourceOutput), format, ...profile, signal}).then(value => {
+      const useAutoExp = Boolean(autoExposure && !autoExposure.disposed);
+      return createGpuAnimationOutput(device, {...defaultsFor(profile.sourceOutput), format, ...profile, ...(useAutoExp ? {autoExposure: true} : {}), signal}).then(value => {
         if (closed()) { value.dispose(); throw terminal; }
         return value;
       });
@@ -227,7 +233,20 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
           live();
           offscreen.resize(canvas.width, canvas.height);
           offscreen.withFrame((attachments, source, handles) => {
-            const result = renderer.render(input, {...sceneFrame, ...attachments}, source, handles.depth);
+            let taaJitter = null;
+            if (activeVisualPipeline) {
+              const [jx, jy] = activeVisualPipeline.jitterForFrame(visualFrameIndex);
+              if (jx !== 0 || jy !== 0) {
+                const vp = sceneFrame.viewport;
+                const hasVp = (Array.isArray(vp) || ArrayBuffer.isView(vp)) && vp.length >= 4 && vp[2] > 0 && vp[3] > 0;
+                const jW = hasVp ? vp[2] : source.width;
+                const jH = hasVp ? vp[3] : source.height;
+                taaJitter = [jx, jy, jW, jH];
+              }
+            }
+            const result = taaJitter
+              ? renderer.render(input, {...sceneFrame, ...attachments}, source, handles.depth, taaJitter)
+              : renderer.render(input, {...sceneFrame, ...attachments}, source, handles.depth);
             if (result && typeof result.then === 'function') {
               Promise.resolve(result).catch(() => {});
               fail('ASYNC_RENDER', 'Scene rendering must submit synchronously');
@@ -244,7 +263,7 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
                 if (activeVisualPipeline) {
                   const depthTex =
                     handles.depth &&
-                    handles.depth.sampleCount === 1 &&
+                    (handles.depth.sampleCount === 1 || handles.depth.sampleCount === 4) &&
                     Number.isInteger(handles.depth.usage) &&
                     (handles.depth.usage & 4) === 4
                       ? handles.depth
@@ -254,6 +273,7 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
                   lastVisualResult = activeVisualPipeline.executeTextureFrame(enc, {
                     ...camLight,
                     reversedZ: reversedDepthBuffer,
+                    enableSkyBackdrop: skyBackdrop,
                     colorTexture: presentSource,
                     depthTexture: depthTex,
                     targetTexture: visualOut,
@@ -267,7 +287,18 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
                   presentSource = bloomOut;
                 }
               }
-              finalOutput.render({source: presentSource, target, ...selected, timestamp: frame.timestamp});
+              if (autoExposure && !autoExposure.disposed) {
+                const expEnc = device.createCommandEncoder({label: 'F3D HDR auto-exposure'});
+                autoExposure.dispatchTexture(expEnc, presentSource, {timestamp: frame.timestamp});
+                device.queue.submit([expEnc.finish()]);
+              }
+              finalOutput.render({
+                source: presentSource,
+                target,
+                ...selected,
+                ...(autoExposure && !autoExposure.disposed ? {autoExposureBuffer: autoExposure.stateBuffer} : {}),
+                timestamp: frame.timestamp,
+              });
             }
           });
           live(); return api;
@@ -351,13 +382,25 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
     signal.addEventListener('abort', aborted, {once: true});
     try {
       if (signal.aborted) aborted(); live();
-      const wantSampleDepth = Boolean(activePreset) && hdr.sampleCount === 1 && hdr.depthFormat !== null;
+      const wantSampleDepth = Boolean(activePreset) && (hdr.sampleCount === 1 || hdr.sampleCount === 4) && hdr.depthFormat !== null;
       offscreen = createGpuRenderTarget(device, {
         ...hdr,
         ...(wantSampleDepth ? {sampleDepth: true} : {}),
         width: canvas.width,
         height: canvas.height,
       });
+      if (activePreset && activePreset.exposure?.auto && typeof device.createComputePipelineAsync === 'function') {
+        const expReady = createGpuAutoExposure(device, activePreset.exposure).then(
+          ae => {
+            if (closed()) { ae.dispose(); throw terminal; }
+            autoExposure = ae;
+            return ae;
+          },
+          err => { if (closed()) throw terminal; throw err; },
+        );
+        await wait(expReady);
+        live();
+      }
       const outputReady = createOutput(outputProfile).then(value => {
         finalOutput = value; return value;
       });

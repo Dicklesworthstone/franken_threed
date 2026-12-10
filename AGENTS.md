@@ -1102,12 +1102,16 @@ Updated 2026-12-09:
 - **Plan & contracts:** `COMPREHENSIVE_PLAN_FOR_THE_DESIGN_OF_FRANKENTHREED.md`,
   `AGENTS.md`, `README.md`, `DEPENDENCY_ADMISSION.md`, `UPGRADE_LOG.md`,
   `rust-toolchain.toml` (`nightly-2026-08-31`).
-- **Rust workspace (`crates/`):** All 11 crates exist and compile (`94,579`
-  workspace Rust lines + `1,409` charged Asupersync host lines = `95,988 /
-  245,000` ceiling; `149,012` headroom). **Epic `F3D-15a` (`7k8.1..7k8.5`) is
-  closed:** `f3d-shader` (`12,982 / 30,000` lines, `43.3%`, `F3D-15b`+`F3D-16`
-  forecast `24k–30k / 30k` in `crates/f3d-shader/CONTRACT.md`; `no_std + alloc`
-  and `serde,naga-glsl` verified) ships a token/AST ESSL 1.00/3.00 preprocessor
+- **Rust workspace (`crates/`):** All 11 crates exist and compile (`94,945`
+  workspace Rust lines + `1,409` charged Asupersync host lines = `96,354 /
+  245,000` ceiling; `148,646` headroom). **Epics `F3D-15a` (`7k8.1..7k8.5`) &
+  opt-in non-parity `F3D-VQ` (`zx1o.1..zx1o.9`) are closed:** `f3d-scene`
+  (`2,070` lines, `15/15` tests) adds `prev_world_matrices` motion history and
+  static/dynamic shadow dirty tracking; `f3d-shader` (`13,115 / 30,000` lines,
+  `43.7%`, `F3D-15b`+`F3D-16` forecast `24k–30k / 30k` in `crates/f3d-shader/CONTRACT.md`;
+  `no_std + alloc` and `serde,naga-glsl` verified) ships exact Fdez-Agüera/Turquin
+  multi-scattering GGX + Kaplanyan-Hill Specular AA (`specializer.rs`) plus a
+  token/AST ESSL 1.00/3.00 preprocessor
   (incl. full r186 vertex preludes `USE_SKINNING`/`USE_INSTANCING_MORPH`/`USE_UV2`/`USE_UV3`
   & comment/string-aware JS export parser), semantic normalizer (incl. array
   `@location` sizing & explicit-slot collision rejection, `<16B` scalar/`vec2`
@@ -1123,7 +1127,7 @@ Updated 2026-12-09:
   mip-0 `textureSampleCompareLevel` & vertex/compute `textureSampleLevel`
   lowering, and sound fragment-stage `if`-branch derivative hoisting →
   `dpdx`/`dpdy` + `textureSampleGrad` with pre-`if` SSA reuse & independent
-  `if`/`else` mutation tracking; `24/24` Rust tests, `0` warnings; wired into
+  `if`/`else` mutation tracking; `26/26` Rust tests, `0` warnings; wired into
   `f3d-cli` via `compile-essl` incl. position-independent `--shaderlib` &
   `--sun-lights`/`--rect-area-lights`/`--` & `lower-toon`, `1,186` lines, `7/7`
   tests; wired into `f3d-conformance` `5`-check suite, `9/9` tests). Naga
@@ -1154,12 +1158,13 @@ Updated 2026-12-09:
   Run `bash scripts/line-count.sh` for live counts.
 - **JS ingestion, compatibility & general-webgpu bridge (`tools/`):**
   `tools/ingest/`, `tools/compat/`, `tools/compat-facade/`, `tools/upstream/`,
-  `tools/harness/`. Production JS/TS is `120,551` lines (far over Plan §17.2's
+  `tools/harness/`. Production JS/TS is `124,415` lines (far over Plan §17.2's
   `~12,000` target); do not grow a second engine in JS — move hot paths into
   Rust workspace crates.
 - **Pinned r186 oracle, census & compatibility boundary (`upstream/`, `compatibility/`, `benchmarks/`):**
-  Epics `F3D-01`, `F3D-04`, and `F3D-15a` closed (`compatibility/{three,upstream-tests,family-matrix,workflow-crosswalk}-r186.json`,
-  `benchmarks/{headline,fidelity}.toml`, `benchmarks/devices-v1.json`; `72/257`
+  Epics `F3D-01`, `F3D-04`, `F3D-15a`, and opt-in non-parity `F3D-VQ` (`zx1o`)
+  closed (`compatibility/{three,upstream-tests,family-matrix,workflow-crosswalk}-r186.json`,
+  `benchmarks/{headline,fidelity}.toml`, `benchmarks/devices-v1.json`; `82/267`
   beads closed). Census is inventory only — not a compatibility pass claim.
 - **Tests & evidence (`tests/`, `evidence/`, `scripts/`):** unit, bridge
   counterexample, Chrome 158 Metal-3 strict parity logs (`125/127` WebGPU,
@@ -1173,8 +1178,11 @@ Updated 2026-12-09:
   Chrome 158 + Safari 27.0.1 `asupersync 0.7.0` probes (`evidence/02.{2,3,5}/`),
   capability records (`evidence/03.7/`), full Epic `F3D-04` artifacts
   (`evidence/04.{2,3,4,5,6,7}/`), `naga` admission & browser probes
-  (`evidence/15a.5/`), alt-renderers (`evidence/21a.1/`), H1–H8 controls
-  (`evidence/21a.2/`), Inspector/devtools/Editor smoke (`evidence/21a.3/`), and
+  (`evidence/15a.5/`), opt-in non-parity `F3D-VQ` dual-browser Chrome + Safari
+  `7/7` GPU showcase (`evidence/visual_quality/visual_quality_showcase_{chrome,safari}.json`,
+  `isParity=false, allowParityBenchmarkClaim=false`), alt-renderers
+  (`evidence/21a.1/`), H1–H8 controls (`evidence/21a.2/`),
+  Inspector/devtools/Editor smoke (`evidence/21a.3/`), and
   `scripts/{line-count,oracle-checkout}.sh`.
 - **Issue tracker (`.beads/`):** `br` issue graph (`f3d-*`). Start with
   `br ready --json` and `bv --robot-triage`.

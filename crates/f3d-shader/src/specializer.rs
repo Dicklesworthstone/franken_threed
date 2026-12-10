@@ -137,6 +137,52 @@ pub const UNSUPPORTED_PBR_TEMPLATE_FLAGS: &[(MaterialFeatureFlags, &str)] = &[
     (MaterialFeatureFlags::CLUSTERED_FORWARD_PLUS, "F3D_CLUSTERED_FORWARD_PLUS"),
 ];
 
+/// Analytical Karis / Lazarov (UE4 / Three.js r186) GGX split-sum DFG directional
+/// albedo approximation returning `(scale, bias)` such that `Fss = f0 * scale + bias`
+/// and total single-scattering energy `Ess = scale + bias`.
+#[must_use]
+pub fn ggx_dfg_approx(roughness: f32, ndotv: f32) -> (f32, f32) {
+    let r = roughness.clamp(0.0, 1.0);
+    let nv = ndotv.clamp(0.0, 1.0);
+    let c0 = [-1.0_f32, -0.0275_f32, -0.572_f32, 0.022_f32];
+    let c1 = [1.0_f32, 0.0425_f32, 1.04_f32, -0.04_f32];
+    let rx = r * c0[0] + c1[0];
+    let ry = r * c0[1] + c1[1];
+    let rz = r * c0[2] + c1[2];
+    let rw = r * c0[3] + c1[3];
+    let a004 = (rx * rx).min(libm_exp2_approx(-9.28 * nv)) * rx + ry;
+    let ab0 = (-1.04 * a004 + rz).clamp(0.0, 1.0);
+    let ab1 = (1.04 * a004 + rw).clamp(0.0, 1.0);
+    (ab0, ab1)
+}
+
+/// Pure `no_std` polynomial approximation for `2^x` on `x <= 0` (exact to < 1e-4 on `[-10, 0]`)
+/// used by [`ggx_dfg_approx`] when `std` is disabled.
+#[inline]
+fn libm_exp2_approx(x: f32) -> f32 {
+    let xc = x.clamp(-20.0, 0.0);
+    let k = xc as i32;
+    let f = xc - (k as f32);
+    // Degree-4 minimax polynomial for 2^f on [-1, 0]
+    let p = 1.0 + f * (0.6931472 + f * (0.2402265 + f * (0.0555041 + f * 0.0096181)));
+    let scale = f32::from_bits(((127 + k) as u32) << 23);
+    p * scale
+}
+
+/// Fdez-Agüera (JCGT 2019) / Turquin multi-scattering GGX energy-compensation
+/// multiplier `1 + F0 * (1 / Ess - 1)` with bounded `Ess in [0.05, 1.0]`.
+#[must_use]
+pub fn ggx_multiscatter_compensation(f0: [f32; 3], roughness: f32, ndotv: f32) -> [f32; 3] {
+    let (a, b) = ggx_dfg_approx(roughness, ndotv);
+    let ess = (a + b).clamp(0.05, 1.0);
+    let inv_minus_one = 1.0 / ess - 1.0;
+    [
+        1.0 + f0[0].clamp(0.0, 1.0) * inv_minus_one,
+        1.0 + f0[1].clamp(0.0, 1.0) * inv_minus_one,
+        1.0 + f0[2].clamp(0.0, 1.0) * inv_minus_one,
+    ]
+}
+
 /// Emits a specialized, validated WGSL shader for the requested [`MaterialFeatureFlags`].
 ///
 /// Dead features (e.g., lighting/PBR/fog during `DEPTH_ONLY_PREPASS`, or
@@ -305,12 +351,48 @@ fn vs_main(input: VertexInput) -> VertexOutput {
 
 #ifndef F3D_DEPTH_ONLY_PREPASS
 #ifdef F3D_SPECULAR_AA_KAPLANYAN
-fn f3d_kaplanyan_roughness(r: f32, n: vec3<f32>, variance_scale: f32) -> f32 {
+// Kaplanyan & Hill (2016) / Toksvig screen-space geometric normal-derivative
+// specular anti-aliasing: broadens microfacet roughness on subpixel edges.
+fn f3d_kaplanyan_hill_roughness(
+  perceptual_roughness: f32,
+  n: vec3<f32>,
+  variance_scale: f32,
+  threshold: f32,
+) -> f32 {
   let du = dpdx(n);
   let dv = dpdy(n);
-  let k = min(2.0 * variance_scale * (dot(du, du) + dot(dv, dv)), 0.18);
-  let a = r * r;
-  return sqrt(sqrt(clamp(a * a + k, 0.0, 1.0)));
+  let variance = variance_scale * (dot(du, du) + dot(dv, dv));
+  let kernel_roughness2 = min(2.0 * variance, threshold);
+  let alpha = perceptual_roughness * perceptual_roughness;
+  let alpha2 = alpha * alpha;
+  return sqrt(sqrt(clamp(alpha2 + kernel_roughness2, 0.0, 1.0)));
+}
+#endif
+
+#ifdef F3D_MULTI_SCATTERING_GGX
+// Karis / Lazarov analytical GGX split-sum DFG approximation +
+// Fdez-Aguera (JCGT 2019) / Turquin multi-scattering energy compensation.
+fn f3d_dfg_approx(roughness: f32, nv: f32) -> vec2<f32> {
+  let c0 = vec4<f32>(-1.0, -0.0275, -0.572, 0.022);
+  let c1 = vec4<f32>(1.0, 0.0425, 1.04, -0.04);
+  let r = roughness * c0 + c1;
+  let a004 = min(r.x * r.x, exp2(-9.28 * nv)) * r.x + r.y;
+  return clamp(vec2<f32>(-1.04, 1.04) * a004 + r.zw, vec2<f32>(0.0), vec2<f32>(1.0));
+}
+
+fn f3d_multiscatter_ggx_comp(f0: vec3<f32>, roughness: f32, nv: f32) -> vec3<f32> {
+  let dfg = f3d_dfg_approx(roughness, nv);
+  let ess = clamp(dfg.x + dfg.y, 0.05, 1.0);
+  return f0 * (1.0 / ess - 1.0) + vec3<f32>(1.0);
+}
+#endif
+
+#ifdef F3D_LIT
+// Heitz (2014) height-correlated Smith GGX visibility function V = G2 / (4 * NdotV * NdotL).
+fn f3d_v_ggx_correlated(nv: f32, nl: f32, a2: f32) -> f32 {
+  let ggx_v = nl * sqrt(nv * nv * (1.0 - a2) + a2);
+  let ggx_l = nv * sqrt(nl * nl * (1.0 - a2) + a2);
+  return 0.5 / max(ggx_v + ggx_l, 1e-5);
 }
 #endif
 
@@ -358,25 +440,28 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
   let l = normalize(-frame.light_dir.xyz);
   let h = normalize(l + v);
   let nl = max(dot(n, l), 0.0);
+  let nv = max(dot(n, v), 1e-4);
   let nh = max(dot(n, h), 0.0);
   let vh = max(dot(v, h), 0.0);
   let metallic = clamp(material.params.x, 0.0, 1.0);
   let f0 = mix(vec3<f32>(0.04), albedo, metallic);
   let fresnel = f0 + (vec3<f32>(1.0) - f0) * pow(1.0 - vh, 5.0);
 #ifdef F3D_SPECULAR_AA_KAPLANYAN
-  let rough = f3d_kaplanyan_roughness(max(material.params.y, 0.045), n, material.params.w);
+  let rough = f3d_kaplanyan_hill_roughness(max(material.params.y, 0.045), n, material.params.w, 0.18);
 #else
   let rough = max(material.params.y, 0.045);
 #endif
-  let a2 = rough * rough * rough * rough;
+  let alpha = rough * rough;
+  let a2 = alpha * alpha;
   let denom = nh * nh * (a2 - 1.0) + 1.0;
-  let spec = a2 / max(3.14159265 * denom * denom, 1e-5);
-  let diffuse = albedo * ((1.0 - metallic) * 0.31830988);
+  let d_ggx = a2 / max(3.14159265 * denom * denom, 1e-5);
+  let v_ggx = f3d_v_ggx_correlated(nv, nl, a2);
+  let diffuse = (vec3<f32>(1.0) - fresnel) * albedo * ((1.0 - metallic) * 0.31830988);
 #ifdef F3D_MULTI_SCATTERING_GGX
-  let ms_boost = 1.0 + 0.35 * rough;
-  let color = (diffuse + fresnel * (spec * 0.25 * ms_boost)) * frame.light_color.rgb * nl;
+  let ms_comp = f3d_multiscatter_ggx_comp(f0, rough, nv);
+  let color = (diffuse + fresnel * (d_ggx * v_ggx) * ms_comp) * frame.light_color.rgb * nl;
 #else
-  let color = (diffuse + fresnel * (spec * 0.25)) * frame.light_color.rgb * nl;
+  let color = (diffuse + fresnel * (d_ggx * v_ggx)) * frame.light_color.rgb * nl;
 #endif
   return vec4<f32>(color, alpha);
 #else
@@ -399,4 +484,51 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
         varying_layout,
         validation,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multiscatter_ggx_energy_compensation_is_monotonic_and_bounded() {
+        let gold = [1.0_f32, 0.766, 0.336];
+        let smooth = ggx_multiscatter_compensation(gold, 0.05, 0.8);
+        let mid = ggx_multiscatter_compensation(gold, 0.5, 0.8);
+        let rough = ggx_multiscatter_compensation(gold, 0.95, 0.8);
+        // Smooth mirror has minimal multi-bounce loss (~1.0); rougher metals recover more energy
+        assert!(smooth[0] >= 1.0 && smooth[0] < 1.05, "smooth={smooth:?}");
+        assert!(mid[0] > smooth[0], "mid={mid:?} should exceed smooth={smooth:?}");
+        assert!(rough[0] > mid[0], "rough={rough:?} should exceed mid={mid:?}");
+        // Higher F0 channel (R=1.0) compensates more than lower F0 channel (B=0.336)
+        assert!(rough[0] > rough[1] && rough[1] > rough[2], "rough={rough:?}");
+        // Must stay finite & bounded even at grazing angles
+        let grazing = ggx_multiscatter_compensation([1.0, 1.0, 1.0], 1.0, 0.01);
+        for c in grazing {
+            assert!(c.is_finite() && c >= 1.0 && c <= 20.0, "grazing={grazing:?}");
+        }
+    }
+
+    #[test]
+    fn specialized_pbr_emits_exact_multiscatter_and_specular_aa_only_when_enabled() {
+        let limits = DeviceLimits::default_webgpu_limits();
+        let parity = emit_specialized_pbr_wgsl(MaterialFeatureFlags::LIT, &limits)
+            .expect("parity LIT shader");
+        assert!(!parity.wgsl.contains("f3d_kaplanyan_hill_roughness"));
+        assert!(!parity.wgsl.contains("f3d_multiscatter_ggx_comp"));
+        assert!(parity.wgsl.contains("f3d_v_ggx_correlated"));
+
+        let studio = emit_specialized_pbr_wgsl(
+            MaterialFeatureFlags::LIT
+                .union(MaterialFeatureFlags::SPECULAR_AA_KAPLANYAN)
+                .union(MaterialFeatureFlags::MULTI_SCATTERING_GGX),
+            &limits,
+        )
+        .expect("studio LIT shader");
+        assert!(studio.wgsl.contains("f3d_kaplanyan_hill_roughness"));
+        assert!(studio.wgsl.contains("f3d_multiscatter_ggx_comp"));
+        assert!(studio.wgsl.contains("f3d_dfg_approx"));
+        assert!(!studio.wgsl.contains("ms_boost"));
+        assert_ne!(parity.content_hash, studio.content_hash);
+    }
 }

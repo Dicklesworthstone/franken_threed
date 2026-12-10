@@ -3,8 +3,15 @@ import assert from 'node:assert/strict';
 import {
   COMPUTE_PMREM_PREFILTER_WGSL,
   COMPUTE_SPD_RGBA_MIPMAP_WGSL,
+  PROCEDURAL_IBL_PANORAMA_WGSL,
+  PROCEDURAL_IBL_MODES,
   packPmremUniforms,
+  packProceduralIblUniforms,
+  createGpuProceduralIblEnvironment,
 } from './gpu_compute_pmrem.mjs';
+import {inspectThreeTexture} from './three_textures.mjs';
+import {resolveVisualPreset} from './visual_preset.mjs';
+import * as THREE from '../../upstream/three.js/build/three.module.js';
 import {launchChromeWebGpuSession} from '../../tests/e2e/webgpu_renderer/chrome_gpu_verify.mjs';
 
 test('Compute PMREM prefilter conserves energy and widens GGX specular lobe + SPD RGBA mipmaps are exact on real Apple Metal-3 GPU', async () => {
@@ -177,6 +184,105 @@ test('Compute PMREM prefilter conserves energy and widens GGX specular lobe + SP
     // 3. SPD 3-mip RGBA accuracy: 2x2 mip3 top-left = (4, 0, 0, 1), bottom-right = (0, 2, 0, 1)
     assert.deepEqual(mip3.slice(0, 4), [4, 0, 0, 1]);
     assert.deepEqual(mip3.slice(12, 16), [0, 2, 0, 1]);
+  } finally {
+    await session.close();
+  }
+});
+
+test('Auto Procedural Studio Softbox & Sky Dome IBL compile and synthesize valid HDR PMREM environments on real Apple Metal-3 GPU + Auto-Anisotropy respects parity', async () => {
+  assert.deepEqual(PROCEDURAL_IBL_MODES, ['studio-softbox', 'sky-dome']);
+  assert.equal(resolveVisualPreset('parity').environment.autoIbl, 'none');
+  assert.equal(resolveVisualPreset('parity').textures.minAnisotropy, 1);
+  assert.equal(resolveVisualPreset('studio').environment.autoIbl, 'studio-softbox');
+  assert.equal(resolveVisualPreset('studio').environment.scattering, 'multiple');
+  assert.equal(resolveVisualPreset('studio').textures.minAnisotropy, 8);
+  assert.equal(resolveVisualPreset('cinematic').environment.autoIbl, 'sky-dome');
+  assert.equal(resolveVisualPreset('cinematic').textures.minAnisotropy, 16);
+
+  // Verify auto-anisotropy upgrades default anisotropy=1 linear-mipmapped textures ONLY when minAnisotropy > 1
+  const tex = new THREE.DataTexture(new Uint8Array(4 * 4 * 4).fill(200), 4, 4);
+  tex.minFilter = THREE.LinearMipmapLinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  tex.generateMipmaps = true;
+  tex.needsUpdate = true;
+  const parityDesc = inspectThreeTexture(tex, THREE, {minAnisotropy: 1});
+  const studioDesc = inspectThreeTexture(tex, THREE, {minAnisotropy: 8});
+  const cinDesc = inspectThreeTexture(tex, THREE, {minAnisotropy: 16});
+  assert.equal(parityDesc.sampler.maxAnisotropy, 1);
+  assert.equal(studioDesc.sampler.maxAnisotropy, 8);
+  assert.equal(cinDesc.sampler.maxAnisotropy, 16);
+  // Nearest-filtered texture must stay maxAnisotropy=1 even under cinematic
+  tex.minFilter = THREE.NearestFilter;
+  tex.magFilter = THREE.NearestFilter;
+  assert.equal(inspectThreeTexture(tex, THREE, {minAnisotropy: 16}).sampler.maxAnisotropy, 1);
+
+  // Live Apple Metal-3 GPU verification of PROCEDURAL_IBL_PANORAMA_WGSL (studio-softbox + sky-dome)
+  const session = await launchChromeWebGpuSession();
+  try {
+    const val = await session.verifyWgslModules([
+      {name: 'procedural_ibl_panorama', code: PROCEDURAL_IBL_PANORAMA_WGSL, vertexEntryPoints: ['vs_main'], fragmentEntryPoints: ['fs_main']},
+    ]);
+    assert.equal(val.ok, true, JSON.stringify(val));
+    assert.equal(val.result[0].ok, true, JSON.stringify(val.result));
+
+    const uStudio = Array.from(new Uint8Array(packProceduralIblUniforms({mode: 'studio-softbox', width: 64, height: 32})));
+    const uSky = Array.from(new Uint8Array(packProceduralIblUniforms({mode: 'sky-dome', width: 64, height: 32, sunDirection: [0.0, 0.7, 0.714]})));
+
+    const gpuRes = await session.runGpuScript(
+      `async ({ device }, p) => {
+        const mod = device.createShaderModule({ code: p.wgsl });
+        const bgl = device.createBindGroupLayout({ entries: [{ binding: 0, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } }] });
+        const pipe = await device.createRenderPipelineAsync({
+          layout: device.createPipelineLayout({ bindGroupLayouts: [bgl] }),
+          vertex: { module: mod, entryPoint: 'vs_main' },
+          fragment: { module: mod, entryPoint: 'fs_main', targets: [{ format: 'rgba32float' }] },
+          primitive: { topology: 'triangle-list' },
+        });
+        async function renderMode(uBytes) {
+          const uBuf = device.createBuffer({ size: uBytes.length, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+          device.queue.writeBuffer(uBuf, 0, new Uint8Array(uBytes));
+          const tex = device.createTexture({ size: [64, 32, 1], format: 'rgba32float', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
+          const read = device.createBuffer({ size: 64 * 32 * 16, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+          const bg = device.createBindGroup({ layout: bgl, entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+          const enc = device.createCommandEncoder();
+          const pass = enc.beginRenderPass({ colorAttachments: [{ view: tex.createView(), loadOp: 'clear', storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 1 } }] });
+          pass.setPipeline(pipe);
+          pass.setBindGroup(0, bg);
+          pass.draw(3);
+          pass.end();
+          enc.copyTextureToBuffer({ texture: tex }, { buffer: read, bytesPerRow: 64 * 16 }, [64, 32, 1]);
+          device.queue.submit([enc.finish()]);
+          await read.mapAsync(GPUMapMode.READ);
+          const pixels = Array.from(new Float32Array(read.getMappedRange()));
+          read.unmap();
+          uBuf.destroy(); tex.destroy(); read.destroy();
+          return pixels;
+        }
+        const studio = await renderMode(p.uStudio);
+        const sky = await renderMode(p.uSky);
+        return { studio, sky };
+      }`,
+      {wgsl: PROCEDURAL_IBL_PANORAMA_WGSL, uStudio, uSky},
+    );
+    assert.equal(gpuRes.ok, true, JSON.stringify(gpuRes));
+    const {studio, sky} = gpuRes.result;
+    let studioMax = 0, studioSum = 0, skyTopBlue = 0, skyTopRed = 0, skyGroundSum = 0;
+    for (let y = 0; y < 32; y++) {
+      for (let x = 0; x < 64; x++) {
+        const i = (y * 64 + x) * 4;
+        const sr = studio[i], sg = studio[i + 1], sb = studio[i + 2];
+        assert.ok(Number.isFinite(sr) && sr >= 0 && Number.isFinite(sg) && sg >= 0 && Number.isFinite(sb) && sb >= 0);
+        studioMax = Math.max(studioMax, sr, sg, sb);
+        studioSum += (sr + sg + sb) / 3;
+        if (y < 6) { skyTopRed += sky[i]; skyTopBlue += sky[i + 2]; }
+        if (y > 24) { skyGroundSum += (sky[i] + sky[i + 1] + sky[i + 2]) / 3; }
+      }
+    }
+    assert.ok(studioMax > 3.0, `studio softbox must have HDR key light > 3.0, got ${studioMax}`);
+    assert.ok(studioSum / (64 * 32) > 0.25, `studio mean irradiance too dark: ${studioSum / (64 * 32)}`);
+    assert.ok(skyTopBlue > skyTopRed * 1.4, `sky zenith must be Rayleigh blue (B=${skyTopBlue} > R=${skyTopRed})`);
+    assert.ok(skyGroundSum / (64 * 7) > 0.05, `sky dome ground hemisphere must provide subtle bounce`);
+    assert.equal(typeof createGpuProceduralIblEnvironment, 'function');
   } finally {
     await session.close();
   }

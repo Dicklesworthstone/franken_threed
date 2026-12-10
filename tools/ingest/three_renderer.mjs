@@ -170,7 +170,8 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
   if (!classOptions || typeof classOptions !== 'object' || Array.isArray(classOptions)) fail('OPTIONS', 'Expected class options');
   const {gpu: defaultGpu, maxDraws = 16384, maxBindings = 16384, scene: sceneLimits = {}, exactBackend = null,
     maxTransferBytes = 128 * 1024 * 1024, maxTransfers = 64, maxPendingRenders = MAX_PENDING, targetTextureFlipY = false,
-    nodePrograms = {}, visualPreset = 'parity'} = classOptions;
+    nodePrograms = {}, visualPreset = 'parity', skyBackdrop = false} = classOptions;
+  if (typeof skyBackdrop !== 'boolean') fail('OPTIONS', 'Expected boolean skyBackdrop');
   const resolvedVisualPreset = resolveVisualPreset(visualPreset);
   const visualPresetInfo = visualPresetProvenance(resolvedVisualPreset);
   // Budgets of the native node program owner (see createThreeNodePrograms).
@@ -227,7 +228,8 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
     if (backgroundState?.nativeSceneProfile) return backgroundState.nativeSceneProfile.key;
     const selected = backgroundState ? backgroundState.background : scene.background;
     const background = isScene && selected !== null && selected !== undefined && !selected.isColor;
-    return `${isScene && scene.fog ? 1 : 0}${isScene && scene.environment ? 1 : 0}${background ? 1 : 0}${(backgroundState?.shadowMapEnabled ?? renderer.shadowMap.enabled) ? 1 : 0}${renderer._needsGlobalClipping?.() ? 1 : 0}`;
+    const hasEnv = isScene && (scene.environment || (!resolvedVisualPreset.isParity && resolvedVisualPreset.environment.autoIbl !== 'none'));
+    return `${isScene && scene.fog ? 1 : 0}${hasEnv ? 1 : 0}${background ? 1 : 0}${(backgroundState?.shadowMapEnabled ?? renderer.shadowMap.enabled) ? 1 : 0}${renderer._needsGlobalClipping?.() ? 1 : 0}`;
   }
   /** Preparation-time traversal for options that depend on materials. */
   function needsClipping(scene, overrideMaterial = scene.isScene === true ? scene.overrideMaterial : null, nodeFrame = null, materialFrame = null) {
@@ -265,10 +267,11 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
         },
         entry(scene) { return entries.get(scene) ?? null; },
         retire(scene) { const entry = entries.get(scene); if (entry) { entries.delete(scene); entry.bridge.dispose(); } },
-        render({scene, camera, overrideMaterial, matricesUpdated, nodeFrame, backgroundState, materialFrame, sortState, onDrawCallbacks}, frame, framebuffer, depthbuffer) {
+        render({scene, camera, overrideMaterial, matricesUpdated, nodeFrame, backgroundState, materialFrame, sortState, onDrawCallbacks}, frame, framebuffer, depthbuffer, taaJitter = null) {
           const entry = entries.get(scene);
           if (!entry) fail('PREPARE', 'Scene has not been prepared');
-          entry.bridge.render(camera, frame, {overrideMaterial, matricesUpdated, nodeFrame, backgroundState, materialFrame, sortState, framebuffer, depthbuffer, onDrawCallbacks});
+          entry.bridge.render(camera, frame, {overrideMaterial, matricesUpdated, nodeFrame, backgroundState, materialFrame, sortState, framebuffer, depthbuffer, onDrawCallbacks,
+            ...(taaJitter ? {taaJitter} : {})});
           entry.lastDiagnostics = entry.bridge.diagnostics;
           return entry;
         },
@@ -302,7 +305,8 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
               maxDeformedMeshes: Math.min(maxBindings, 4096), maxInstanceMeshes: Math.min(maxBindings, 4096),
               // Source renderers have no texture budget: bound residency by a
               // device-scale default (1 GiB) rather than the bridge's 128 MiB.
-              texture: {maxTextureBytes: 1024 * 1024 * 1024},
+              texture: {maxTextureBytes: 1024 * 1024 * 1024,
+                ...(resolvedVisualPreset.isParity ? {} : {minAnisotropy: resolvedVisualPreset.textures.minAnisotropy})},
               ...sceneLimits, three: THREE, signal, maxBindings, overrideMaterial, nodeFrame: passOptions?.nodeFrame ?? null,
               backgroundState: passOptions?.backgroundState, materialFrame: passOptions?.materialFrame,
               sourceAttributeCallbacks: owner._shaderEncodedOutput === true,
@@ -332,9 +336,25 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
                   // renderer's pixel ratio and logical height, even offscreen.
                   ...(destination === owner ? {} : {toneMapping: NoToneMapping, outputColorSpace: THREE.LinearSRGBColorSpace})})}) : null,
               fog: passOptions?.backgroundState?.nativeSceneProfile ? null : sourceScene && scene.fog ? {} : null,
-              environment: passOptions?.backgroundState?.nativeSceneProfile ? null : sourceScene && scene.environment ? {} : null,
+              environment: passOptions?.backgroundState?.nativeSceneProfile
+                ? null
+                : sourceScene && (scene.environment || (!resolvedVisualPreset.isParity && resolvedVisualPreset.environment.autoIbl !== 'none'))
+                  ? (resolvedVisualPreset.isParity
+                    ? {}
+                    : {
+                        autoIbl: resolvedVisualPreset.environment.autoIbl,
+                        autoIblIntensity: resolvedVisualPreset.environment.autoIblIntensity,
+                        scattering: resolvedVisualPreset.environment.scattering,
+                      })
+                  : null,
               background: background ? {} : null,
-              shadow: (passOptions?.backgroundState?.nativeSceneProfile?.shadows ?? passOptions?.backgroundState?.shadowMapEnabled ?? owner.shadowMap.enabled) ? {} : null,
+              shadow: (passOptions?.backgroundState?.nativeSceneProfile?.shadows ?? passOptions?.backgroundState?.shadowMapEnabled ?? owner.shadowMap.enabled)
+                ? (resolvedVisualPreset.isParity ? {} : {
+                    filter: resolvedVisualPreset.shadows.filter,
+                    texelSnap: resolvedVisualPreset.shadows.texelSnapCascades,
+                    staticCache: resolvedVisualPreset.shadows.staticCache,
+                  })
+                : null,
               clipping: clipping || previous?.clipping ? owner._clippingControls ?? clippingControls : null,
             }); } catch (error) {
               // The scene gained/lost fog, environment or background while the
@@ -680,7 +700,12 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       // Synchronous WebGL PMREM captures can precede device acquisition. Bind
       // their accepted geometry histories before any renderer bridge uploads.
       this._passSnapshots.bindDevice(this._device);
-      this._preferredFormat = p.outputType === THREE.HalfFloatType ? 'rgba16float' :
+      const autoExtendedHdr = !resolvedVisualPreset.isParity &&
+        resolvedVisualPreset.output.preferExtendedHdr === true &&
+        p.outputType === undefined &&
+        typeof globalThis.matchMedia === 'function' &&
+        globalThis.matchMedia('(dynamic-range: high)').matches === true;
+      this._preferredFormat = p.outputType === THREE.HalfFloatType || autoExtendedHdr ? 'rgba16float' :
         p.outputType === THREE.UnsignedByteType ? 'bgra8unorm' :
         (defaultGpu ?? globalThis.navigator?.gpu)?.getPreferredCanvasFormat?.();
       const outputProfile = this._captureOutputProfile(this.outputColorSpace,
@@ -762,8 +787,9 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
           ...(outputProfile?.matrix ? {outputColorMatrix: outputProfile.matrix} : {}),
           ...(resolvedVisualPreset.isParity ? {} : {
             visualPreset: resolvedVisualPreset.name,
-            ...(this._visualPipeline ? {visualPipeline: this._visualPipeline} : {}),
+            ...(this._visualPipeline && !this._visualPipeline.disposed ? {visualPipeline: this._visualPipeline} : {}),
             reversedDepthBuffer: this.reversedDepthBuffer === true,
+            skyBackdrop: skyBackdrop === true,
             dither: resolvedVisualPreset.output.dither,
           }),
           sourceOutput: extended || outputProfile?.sourceOutput === true,
@@ -1005,6 +1031,9 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       // Required snapshots separately refuse those histories.
       if (Object.getOwnPropertyDescriptor(texture, 'onUpdate')?.value !== null ||
           hasThreeWebGLTextureResidency(this._device, texture)) return texture;
+      // r186 InstancedMesh.setMorphAt creates a version-0 DataTexture without setting
+      // needsUpdate; WebGLTextures.setTexture2D leaves it unbound (zeros) until version > 0.
+      if (!PMREM_SOURCES.get(this)?.has(texture.source) && texture.isDataTexture === true && texture.version === 0) return texture;
       let sources = PMREM_SOURCES.get(this);
       if (!sources) PMREM_SOURCES.set(this, sources = new WeakSet());
       sources.add(texture.source);
@@ -1518,8 +1547,9 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
         if (!Array.isArray(camera.cameras) || camera.cameras.length > 256 || camera.isMultiViewCamera)
           fail('UNSUPPORTED', 'Expected an ordinary ArrayCamera with at most 256 views');
         // WebGL child viewports already use physical bottom-left pixels. Native
-        // WebGPU canvas views instead use logical units and a top-left origin.
-        frame.arrayCamera = {pixelRatio: this._shaderEncodedOutput || target ? 1 : this._pixelRatio,
+        // WebGPU canvas views (and internal post-processing frameBufferTargets,
+        // matching WebGPUBackend.js:2261) use logical units scaled by pixelRatio.
+        frame.arrayCamera = {pixelRatio: this._shaderEncodedOutput || (target && target.isPostProcessingRenderTarget !== true) ? 1 : this._pixelRatio,
           clipSpace: this._shaderEncodedOutput ? 'webgl' : 'webgpu',
           targetSize: target ? [Math.max(1, Math.floor(target.width / 2 ** mipLevel)), Math.max(1, Math.floor(target.height / 2 ** mipLevel))] : this._bufferSize()};
       }
@@ -1585,15 +1615,36 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
         camera = camera.isArrayCamera ? captureThreeArrayCamera(THREE, camera) : captureThreeCamera(THREE, camera);
         matricesUpdated = true;
       }
+      const toneMappingMode = this._toneMapping();
+      const wantsHdrOutput = !sourceCanvasOutput && this._wantsHdr(toneMappingMode);
+      const requestHdr = !target && wantsHdrOutput;
+      const requestSrgbView = target ? false : this._canvasSrgbView(outputProfile?.space ?? this.outputColorSpace,
+        wantsHdrOutput, outputProfile);
+      let deferWebglCapture = false;
+      if (this._shaderEncodedOutput && !clearOnly && !snapshot && !pmremDraw && !pmremScene &&
+          !requiredMaterialFrame && !requiredShadows && !passCameraRequired && captureCameras &&
+          !this._drain && !this._preparing && !this._pending.length && !destination.shape?.webglCube &&
+          !(this.toneMapping === THREE.CustomToneMapping && !target) &&
+          !(this.sortObjects && (this._opaqueSort || this._transparentSort))) {
+        if (destination !== this || (
+            this._canvases.matches(canvasTarget, ...canvasSize, canvas) &&
+            requestHdr === this._hdr && (requestHdr || requestSrgbView === this._srgbView) &&
+            sourceCanvasOutput === this._sourceCanvasOutput &&
+            (outputProfile?.key ?? null) === this._outputProfileKey)) {
+          const readyImmediateEntry = destination._dispatcher?.entry(scene);
+          deferWebglCapture = Boolean(readyImmediateEntry && readyImmediateEntry.key === key &&
+            (readyImmediateEntry.clipping || !overrideMaterial?.clippingPlanes?.length));
+        }
+      }
       let materialFrame = null;
       if (native && !nodeCaptureDeferred) {
         try { materialFrame = this._captureMaterialFrame({scene, nodeFrame, overrideMaterial}); }
         catch (error) { this._releaseRequest({nodeFrame}); throw error; }
-      } else if (this._shaderEncodedOutput && !clearOnly && !snapshot && (!this.shadowMap.enabled || requiredMaterialFrame)) {
+      } else if (this._shaderEncodedOutput && !clearOnly && !snapshot && !deferWebglCapture && (!this.shadowMap.enabled || requiredMaterialFrame)) {
         // Keep accepted selectors before asynchronous preparation. Ordinary
         // shader data is captured separately below, preserving source program
         // identities and hooked projection/shadow work's observation boundaries.
-        materialFrame = requiredMaterialFrame ?? this._captureMaterialFrame({scene, camera, overrideMaterial, selectionOnly: true});
+        materialFrame = requiredMaterialFrame ?? this._captureMaterialFrame({scene, camera, overrideMaterial, selectionOnly: true, copyMaterialValues: true});
         if (requiredMaterialFrame) this._materialCaptureValues += materialFrame.values;
       }
       // Captures already own source resource leases. Publish each additional
@@ -1605,7 +1656,42 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
           if (!request.overrideSnapshot) fail('UNSUPPORTED', 'Pinned pass shader overrides require ordinary callback-free material values');
         }
         let webglSourceCamera = null;
-        if (this._shaderEncodedOutput && captureCameras && !snapshot && materialFrame?.cameraSafe?.() &&
+        if (deferWebglCapture) {
+          // Steady-state synchronous WebGL renders consume source matrices,
+          // cameras and upload histories immediately inside _submit() before
+          // render() returns. Defer deep object/geometry snapshotting unless
+          // this request actually has to queue behind async preparation.
+          const liveCamera = camera;
+          const liveSortObjects = this.sortObjects;
+          const liveShadowEnabled = this.shadowMap.enabled;
+          request._captureWebglForDefer = () => {
+            if (!liveShadowEnabled) {
+              request.materialFrame = this._captureMaterialFrame({scene, camera: liveCamera, overrideMaterial, selectionOnly: true, copyMaterialValues: true});
+            }
+            const mf = request.materialFrame;
+            if (mf?.cameraSafe?.()) {
+              if (scene.matrixWorldAutoUpdate === true) scene.updateMatrixWorld();
+              if (liveCamera.parent === null && liveCamera.matrixWorldAutoUpdate === true) liveCamera.updateMatrixWorld();
+              request.webglSourceCamera = liveCamera;
+              const camSnap = captureThreeCamera(THREE, liveCamera);
+              request.camera = camSnap;
+              request.programFrame.cameraSource ??= liveCamera;
+              request.programFrame.cameraSnapshot = camSnap;
+              mf.instanceFrame = this._passInstances.capture(scene, camSnap, mf, {
+                maxValues: Math.max(0, MAX_MATERIAL_CAPTURE_VALUES - this._materialCaptureValues), sortObjects: liveSortObjects, required: false,
+                captureTexture: texture => this._capturePMREMTexture(texture, null, 'Instance morph')});
+              if (mf.instanceFrame) {
+                mf.values += mf.instanceFrame.values;
+                this._materialCaptureValues += mf.instanceFrame.values;
+              }
+              if (!shadowOnly) {
+                request.uniformSnapshots = this._programUniformSnapshots.capture(mf.materials.keys(),
+                  material => destination._programSupport?.uniformsSourceFor(material));
+                request.programFrame.uniformSnapshots = request.uniformSnapshots;
+              }
+            }
+          };
+        } else if (this._shaderEncodedOutput && captureCameras && !snapshot && materialFrame?.cameraSafe?.() &&
             !(this.sortObjects && (this._opaqueSort || this._transparentSort))) {
           // Keep one camera value per accepted draw, including SSAA's distinct
           // projections. Callback-free rigid draws also retain their accepted
@@ -1636,7 +1722,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
             matricesUpdated = true;
           }
         }
-        if (!shadowOnly && webglSourceCamera && materialFrame?.cameraSafe()) {
+        if (!deferWebglCapture && !shadowOnly && webglSourceCamera && materialFrame?.cameraSafe()) {
           request.uniformSnapshots = this._programUniformSnapshots.capture(materialFrame.materials.keys(),
             material => destination._programSupport?.uniformsSourceFor(material));
         }
@@ -1653,9 +1739,8 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
             (destination.historyGroup || !destination.shape.cube && !destination.shape.array && !destination.shape.volume))
             ? target.textures.flatMap((texture, index) => texture.generateMipmaps ? [index] : []) : null,
           linearClearColor: this.alpha ? [c.r * a, c.g * a, c.b * a, a] : [c.r, c.g, c.b, 1],
-          hdr: !target && !sourceCanvasOutput && this._wantsHdr(this._toneMapping()),
-          srgbView: target ? false : this._canvasSrgbView(outputProfile?.space ?? this.outputColorSpace,
-            !sourceCanvasOutput && this._wantsHdr(this._toneMapping()), outputProfile), outputProfile, key,
+          hdr: requestHdr,
+          srgbView: requestSrgbView, outputProfile, key,
           programFrame: {toneMapping: this.toneMapping, toneMappingExposure: this.toneMappingExposure,
             uniformSnapshots: request.uniformSnapshots,
             passTextureEntries: snapshot?.targetEntries ?? request.overrideSnapshot?.targetEntries,
@@ -2049,14 +2134,15 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       if (captured) this._nodeCaptureBytes += captured.bytes;
       return captured;
     }
-    _captureMaterialFrame({scene, camera, nodeFrame, overrideMaterial, selectionOnly = false}) {
-      const captured = captureThreeMaterialState(THREE, scene, {nodeFrame, overrideMaterial, camera, selectionOnly, allowInstances: selectionOnly,
+    _captureMaterialFrame({scene, camera, nodeFrame, overrideMaterial, selectionOnly = false, copyMaterialValues = false}) {
+      const captured = captureThreeMaterialState(THREE, scene, {nodeFrame, overrideMaterial, camera, selectionOnly, copyMaterialValues, allowInstances: selectionOnly,
         maxNodes: sceneLimits.maxNodes ?? 16384, maxMaterials: maxBindings,
         maxValues: MAX_MATERIAL_CAPTURE_VALUES - this._materialCaptureValues});
       if (captured) this._materialCaptureValues += captured.values;
       return captured;
     }
     _releaseRequest(request) {
+      request._captureWebglForDefer = null;
       finishThreePassState(request.programFrame?.passState, {render: false});
       request.releaseFramebuffer?.(); request.releaseFramebuffer = null;
       if (request.programTextures) {
@@ -2254,7 +2340,14 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
     }
     _defer(request) {
       request.deferred = true; this.info.f3d.deferredRenders++;
-      try { this._enqueue(request); } catch (error) { this._releaseRequest(request); throw error; }
+      try {
+        if (request._captureWebglForDefer) {
+          const capture = request._captureWebglForDefer;
+          request._captureWebglForDefer = null;
+          capture();
+        }
+        this._enqueue(request);
+      } catch (error) { this._releaseRequest(request); throw error; }
     }
     _enqueue(request) {
       // A later clear is NOT a license to discard an earlier target write,

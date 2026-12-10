@@ -72,10 +72,27 @@ pub struct AffineDeltaRecord {
     pub affine: AffineRows,
 }
 
+/// Current + previous 48-byte affine transforms for a slot that moved since
+/// the last [`SceneState::snapshot_previous_transforms`] boundary, driving
+/// per-object screen-space motion vectors (TAA / SSGI / motion blur).
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct MotionAffineRecord {
+    /// Stable dense slot index in the scene storage buffer.
+    pub slot: u32,
+    /// Monotonic CPU content version for this slot.
+    pub version: DataVersion,
+    /// Current-frame 48-byte GPU affine transform record.
+    pub current: AffineRows,
+    /// Previous-frame 48-byte GPU affine transform record.
+    pub previous: AffineRows,
+}
+
 /// Packed Structure-of-Arrays (SoA) scene graph with bitset dirty tracking.
 ///
 /// Separates CPU transform mutations (`local_dirty`, `world_dirty`, per-slot
-/// [`DataVersion`]) from GPU upload visibility (`gpu_dirty`, `gpu_visible_versions`).
+/// [`DataVersion`]) from GPU upload visibility (`gpu_dirty`, `gpu_visible_versions`),
+/// and tracks previous-frame world transforms plus static/dynamic shadow dirty state.
 pub struct SceneState {
     handles: Arena<ObjectDomain, u32>,
     alive: Vec<bool>,
@@ -89,6 +106,8 @@ pub struct SceneState {
     // Cached matrices & bounds
     local_matrices: Vec<Matrix4>,
     world_matrices: Vec<Matrix4>,
+    prev_world_matrices: Vec<Matrix4>,
+    has_prev_snapshot: Vec<bool>,
     local_bounds: Vec<Sphere>,
     world_bounds: Vec<Sphere>,
 
@@ -101,6 +120,9 @@ pub struct SceneState {
     local_dirty: Vec<u64>,
     world_dirty: Vec<u64>,
     gpu_dirty: Vec<u64>,
+    moved_since_snapshot: Vec<u64>,
+    static_nodes: Vec<u64>,
+    static_shadow_dirty: bool,
 
     // Separate CPU vs GPU-visible versions (Core Invariant #3)
     cpu_versions: Vec<DataVersion>,
@@ -131,6 +153,8 @@ impl SceneState {
             scales: Vec::new(),
             local_matrices: Vec::new(),
             world_matrices: Vec::new(),
+            prev_world_matrices: Vec::new(),
+            has_prev_snapshot: Vec::new(),
             local_bounds: Vec::new(),
             world_bounds: Vec::new(),
             parents: Vec::new(),
@@ -139,6 +163,9 @@ impl SceneState {
             local_dirty: Vec::new(),
             world_dirty: Vec::new(),
             gpu_dirty: Vec::new(),
+            moved_since_snapshot: Vec::new(),
+            static_nodes: Vec::new(),
+            static_shadow_dirty: true,
             cpu_versions: Vec::new(),
             gpu_visible_versions: Vec::new(),
             topo_order: Vec::new(),
@@ -160,6 +187,8 @@ impl SceneState {
             scales: Vec::with_capacity(capacity),
             local_matrices: Vec::with_capacity(capacity),
             world_matrices: Vec::with_capacity(capacity),
+            prev_world_matrices: Vec::with_capacity(capacity),
+            has_prev_snapshot: Vec::with_capacity(capacity),
             local_bounds: Vec::with_capacity(capacity),
             world_bounds: Vec::with_capacity(capacity),
             parents: Vec::with_capacity(capacity),
@@ -168,6 +197,9 @@ impl SceneState {
             local_dirty: Vec::with_capacity(words),
             world_dirty: Vec::with_capacity(words),
             gpu_dirty: Vec::with_capacity(words),
+            moved_since_snapshot: Vec::with_capacity(words),
+            static_nodes: Vec::with_capacity(words),
+            static_shadow_dirty: true,
             cpu_versions: Vec::with_capacity(capacity),
             gpu_visible_versions: Vec::with_capacity(capacity),
             topo_order: Vec::with_capacity(capacity),
@@ -208,6 +240,8 @@ impl SceneState {
             self.scales[idx] = VEC3_ONE;
             self.local_matrices[idx] = Matrix4::identity();
             self.world_matrices[idx] = Matrix4::identity();
+            self.prev_world_matrices[idx] = Matrix4::identity();
+            self.has_prev_snapshot[idx] = false;
             self.local_bounds[idx] = Sphere::new(VEC3_ZERO, 0.0);
             self.world_bounds[idx] = Sphere::new(VEC3_ZERO, 0.0);
             self.parents[idx] = parent_slot;
@@ -215,6 +249,8 @@ impl SceneState {
             self.world_visible[idx] = true;
             self.cpu_versions[idx] = DataVersion::INITIAL;
             self.gpu_visible_versions[idx] = DataVersion::INITIAL;
+            clear_bit(&mut self.moved_since_snapshot, idx);
+            clear_bit(&mut self.static_nodes, idx);
             reused
         } else {
             let idx = self.alive.len();
@@ -227,6 +263,8 @@ impl SceneState {
             self.scales.push(VEC3_ONE);
             self.local_matrices.push(Matrix4::identity());
             self.world_matrices.push(Matrix4::identity());
+            self.prev_world_matrices.push(Matrix4::identity());
+            self.has_prev_snapshot.push(false);
             self.local_bounds.push(Sphere::new(VEC3_ZERO, 0.0));
             self.world_bounds.push(Sphere::new(VEC3_ZERO, 0.0));
             self.parents.push(parent_slot);
@@ -239,6 +277,8 @@ impl SceneState {
                 self.local_dirty.resize(required_words, 0);
                 self.world_dirty.resize(required_words, 0);
                 self.gpu_dirty.resize(required_words, 0);
+                self.moved_since_snapshot.resize(required_words, 0);
+                self.static_nodes.resize(required_words, 0);
             }
             idx as u32
         };
@@ -256,11 +296,18 @@ impl SceneState {
     pub fn remove_node(&mut self, handle: Handle<ObjectDomain>) -> Result<(), SceneError> {
         let slot = self.handles.remove(handle).map_err(|_| SceneError::InvalidHandle)?;
         let idx = slot as usize;
+        let was_static = test_bit(&self.static_nodes, idx);
         self.alive[idx] = false;
+        self.has_prev_snapshot[idx] = false;
         self.parents[idx] = None;
         clear_bit(&mut self.local_dirty, idx);
         clear_bit(&mut self.world_dirty, idx);
         clear_bit(&mut self.gpu_dirty, idx);
+        clear_bit(&mut self.moved_since_snapshot, idx);
+        clear_bit(&mut self.static_nodes, idx);
+        if was_static {
+            self.static_shadow_dirty = true;
+        }
         self.free_slots.push(slot);
         self.live_count -= 1;
 
@@ -368,6 +415,85 @@ impl SceneState {
     pub fn world_matrix(&self, handle: Handle<ObjectDomain>) -> Result<&Matrix4, SceneError> {
         let slot = self.slot_of(handle)? as usize;
         Ok(&self.world_matrices[slot])
+    }
+
+    /// Reads the previous-frame world matrix captured at the last
+    /// [`SceneState::snapshot_previous_transforms`] boundary (or the node's
+    /// initial propagated world matrix on its first frame so spawns produce
+    /// zero artificial motion vectors).
+    pub fn prev_world_matrix(&self, handle: Handle<ObjectDomain>) -> Result<&Matrix4, SceneError> {
+        let slot = self.slot_of(handle)? as usize;
+        Ok(&self.prev_world_matrices[slot])
+    }
+
+    /// Returns `true` if `handle`'s world matrix changed since the last
+    /// [`SceneState::snapshot_previous_transforms`] call.
+    pub fn has_moved_since_snapshot(&self, handle: Handle<ObjectDomain>) -> Result<bool, SceneError> {
+        let slot = self.slot_of(handle)? as usize;
+        Ok(test_bit(&self.moved_since_snapshot, slot))
+    }
+
+    /// Snapshots current world matrices into `prev_world_matrices` at a frame
+    /// boundary and clears `moved_since_snapshot`.
+    pub fn snapshot_previous_transforms(&mut self) {
+        for slot in 0..self.alive.len() {
+            if !self.alive[slot] {
+                continue;
+            }
+            if !self.has_prev_snapshot[slot] || test_bit(&self.moved_since_snapshot, slot) {
+                self.prev_world_matrices[slot] = self.world_matrices[slot];
+                self.has_prev_snapshot[slot] = true;
+            }
+        }
+        for w in &mut self.moved_since_snapshot {
+            *w = 0;
+        }
+    }
+
+    /// Tags a node as static (eligible for cached static shadow cascades) or dynamic.
+    /// Changing a node's static classification invalidates cached static shadows.
+    pub fn set_static(&mut self, handle: Handle<ObjectDomain>, is_static: bool) -> Result<(), SceneError> {
+        let slot = self.slot_of(handle)? as usize;
+        let currently = test_bit(&self.static_nodes, slot);
+        if currently != is_static {
+            if is_static {
+                set_bit(&mut self.static_nodes, slot);
+            } else {
+                clear_bit(&mut self.static_nodes, slot);
+            }
+            self.static_shadow_dirty = true;
+        }
+        Ok(())
+    }
+
+    /// Returns `true` if `handle` is classified as a static node.
+    pub fn is_static(&self, handle: Handle<ObjectDomain>) -> Result<bool, SceneError> {
+        let slot = self.slot_of(handle)? as usize;
+        Ok(test_bit(&self.static_nodes, slot))
+    }
+
+    /// Returns `true` if any static shadow caster was inserted, removed, toggled,
+    /// reparented, hidden/shown, or moved since [`SceneState::clear_static_shadow_dirty`].
+    #[must_use]
+    pub const fn any_static_shadow_dirty(&self) -> bool {
+        self.static_shadow_dirty
+    }
+
+    /// Marks cached static shadow cascades as up-to-date.
+    pub fn clear_static_shadow_dirty(&mut self) {
+        self.static_shadow_dirty = false;
+    }
+
+    /// Returns `true` if any dynamic (non-static) node moved since the last
+    /// [`SceneState::snapshot_previous_transforms`] boundary.
+    #[must_use]
+    pub fn any_dynamic_moved(&self) -> bool {
+        for (moved_w, static_w) in self.moved_since_snapshot.iter().zip(self.static_nodes.iter()) {
+            if (*moved_w & !*static_w) != 0 {
+                return true;
+            }
+        }
+        false
     }
 
     /// Reads the cached world bounding sphere for `handle`.
@@ -495,6 +621,18 @@ impl SceneState {
                 self.world_visible[slot] = world_vis;
                 self.world_bounds[slot] = transform_bounding_sphere(&self.local_bounds[slot], &world_mat);
 
+                if !self.has_prev_snapshot[slot] {
+                    // First propagation for a freshly spawned node: match prev == curr
+                    // so spawning does not create a spurious first-frame velocity jump.
+                    self.prev_world_matrices[slot] = world_mat;
+                    self.has_prev_snapshot[slot] = true;
+                } else {
+                    set_bit(&mut self.moved_since_snapshot, slot);
+                }
+                if test_bit(&self.static_nodes, slot) {
+                    self.static_shadow_dirty = true;
+                }
+
                 clear_bit(&mut self.world_dirty, slot);
                 set_bit(&mut propagated_dirty, slot);
                 set_bit(&mut self.gpu_dirty, slot);
@@ -537,6 +675,42 @@ impl SceneState {
             }
         }
         Ok(deltas)
+    }
+
+    /// Collects `(current, previous)` 48-byte [`AffineRows`] pairs for every live
+    /// slot whose world transform changed since [`SceneState::snapshot_previous_transforms`].
+    pub fn collect_moved_affine_pairs(&self) -> Result<Vec<MotionAffineRecord>, SceneError> {
+        let mut records = Vec::new();
+        for (word_idx, &word_val) in self.moved_since_snapshot.iter().enumerate() {
+            let mut word = word_val;
+            while word != 0 {
+                let bit = word.trailing_zeros() as usize;
+                let slot = word_idx * 64 + bit;
+                if slot < self.alive.len() && self.alive[slot] {
+                    let current = self.world_matrices[slot].to_affine_rows().map_err(|layout| {
+                        SceneError::NonAffineTransform {
+                            slot: slot as u32,
+                            layout,
+                        }
+                    })?;
+                    let previous =
+                        self.prev_world_matrices[slot].to_affine_rows().map_err(|layout| {
+                            SceneError::NonAffineTransform {
+                                slot: slot as u32,
+                                layout,
+                            }
+                        })?;
+                    records.push(MotionAffineRecord {
+                        slot: slot as u32,
+                        version: self.cpu_versions[slot],
+                        current,
+                        previous,
+                    });
+                }
+                word &= word - 1;
+            }
+        }
+        Ok(records)
     }
 
     /// Serializes a slice of [`AffineDeltaRecord`] entries into tightly packed
@@ -756,5 +930,62 @@ mod tests {
         scene.propagate_transforms().unwrap();
         assert!(!scene.is_world_visible(root).unwrap());
         assert!(!scene.is_world_visible(child).unwrap());
+    }
+
+    #[test]
+    fn motion_history_snapshots_and_static_dynamic_shadow_dirty_tracking() {
+        let mut scene = SceneState::new();
+        let floor = scene.insert_node(None).unwrap();
+        let mover = scene.insert_node(None).unwrap();
+
+        scene.set_static(floor, true).unwrap();
+        assert!(scene.is_static(floor).unwrap());
+        assert!(!scene.is_static(mover).unwrap());
+        assert!(scene.any_static_shadow_dirty());
+
+        // First propagation: freshly spawned nodes must have prev == curr (no velocity spike)
+        scene.set_position(floor, Vector3::new(0.0, -1.0, 0.0)).unwrap();
+        scene.set_position(mover, Vector3::new(1.0, 2.0, 3.0)).unwrap();
+        scene.propagate_transforms().unwrap();
+        assert_eq!(scene.prev_world_matrix(mover).unwrap(), scene.world_matrix(mover).unwrap());
+        assert!(!scene.has_moved_since_snapshot(mover).unwrap());
+        assert!(scene.collect_moved_affine_pairs().unwrap().is_empty());
+
+        // Static shadow rendered & cleared
+        scene.clear_static_shadow_dirty();
+        assert!(!scene.any_static_shadow_dirty());
+
+        // Frame 2: only dynamic mover translates -> static shadow cache stays CLEAN!
+        scene.snapshot_previous_transforms();
+        scene.set_position(mover, Vector3::new(4.0, 2.0, 3.0)).unwrap();
+        scene.propagate_transforms().unwrap();
+        assert!(!scene.any_static_shadow_dirty());
+        assert!(scene.any_dynamic_moved());
+        assert!(scene.has_moved_since_snapshot(mover).unwrap());
+        assert!(!scene.has_moved_since_snapshot(floor).unwrap());
+        assert!((scene.prev_world_matrix(mover).unwrap().elements[12] - 1.0).abs() < 1e-12);
+        assert!((scene.world_matrix(mover).unwrap().elements[12] - 4.0).abs() < 1e-12);
+        let pairs = scene.collect_moved_affine_pairs().unwrap();
+        assert_eq!(pairs.len(), 1);
+        assert_eq!(pairs[0].slot, scene.slot_of(mover).unwrap());
+
+        // Frame 3: snapshot clears moved set when nothing moves
+        scene.snapshot_previous_transforms();
+        assert!(!scene.any_dynamic_moved());
+        assert!(scene.collect_moved_affine_pairs().unwrap().is_empty());
+        assert!((scene.prev_world_matrix(mover).unwrap().elements[12] - 4.0).abs() < 1e-12);
+
+        // Mutating static floor invalidates static shadow cache immediately
+        scene.set_position(floor, Vector3::new(0.0, -2.0, 0.0)).unwrap();
+        scene.propagate_transforms().unwrap();
+        assert!(scene.any_static_shadow_dirty());
+
+        // Removing static node also invalidates static shadow cache and slot reuse resets flags
+        scene.clear_static_shadow_dirty();
+        scene.remove_node(floor).unwrap();
+        assert!(scene.any_static_shadow_dirty());
+        let recycled = scene.insert_node(None).unwrap();
+        assert!(!scene.is_static(recycled).unwrap());
+        assert!(!scene.has_moved_since_snapshot(recycled).unwrap());
     }
 }

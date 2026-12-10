@@ -85,13 +85,14 @@ export function inspectThreeTexture(texture, three, limits={}) {
 }
 function textureInspector(T,{
   maxTextureBytes=128*1024*1024,maxPixels=16*1024*1024,maxDimension=32768,maxDimension3D=32768,maxLayers=2048,float32Filterable=false,features=new Set(),
-  imageSnapshots=null,mediaSnapshots=null,nativeTargetDescriptors=null,nativeCube=false,nativeMedia=false,
+  imageSnapshots=null,mediaSnapshots=null,nativeTargetDescriptors=null,nativeCube=false,nativeMedia=false,minAnisotropy=1,
 }={}) {
   if(T?.REVISION!=='186'||typeof T.Texture!=='function')fail('SOURCE','Supply the pinned r186 module');
   integer(maxTextureBytes,1,Number.MAX_SAFE_INTEGER,'texture budget');
   integer(maxPixels,1,Number.MAX_SAFE_INTEGER,'pixel capacity');integer(maxDimension,1,32768,'texture dimension');
   integer(maxDimension3D,1,32768,'3D texture dimension');
   integer(maxLayers,1,Number.MAX_SAFE_INTEGER,'texture layers');
+  integer(minAnisotropy,1,16,'minimum anisotropy');
   if(!features||typeof features.has!=='function')fail('OPTIONS','Expected a device feature set');
   if(typeof nativeCube!=='boolean')fail('OPTIONS','Expected a native cube upload profile');
   const wraps=new Map([[T.ClampToEdgeWrapping,'clamp-to-edge'],[T.RepeatWrapping,'repeat'],[T.MirroredRepeatWrapping,'mirror-repeat']]);
@@ -196,7 +197,7 @@ function textureInspector(T,{
       fail('SAMPLER','Anisotropic nearest minification requires an explicit sampler profile');
     const sampler={addressModeU:wraps.get(t.wrapS),addressModeV:wraps.get(t.wrapT),magFilter:mag[0],minFilter:filter[0],
       mipmapFilter:filter[1],lodMinClamp:0,lodMaxClamp:nativeMedia?32:filter[2]?levels-1:0,
-      maxAnisotropy:mag[0]==='linear'&&t.minFilter===T.LinearMipmapLinearFilter?anisotropy:1,
+      maxAnisotropy:mag[0]==='linear'&&t.minFilter===T.LinearMipmapLinearFilter?Math.max(anisotropy,minAnisotropy):1,
       ...(array?{addressModeW:wraps.get(t.wrapR)}:{})};
     let bytes=0;const uploads=[];
     for(const [layer,mips] of chains.entries())for(const [level,mip] of mips.entries()){
@@ -296,7 +297,7 @@ function textureInspector(T,{
       fail('SAMPLER','Linear external float32 sampling requires float32-filterable');
     const sampler={addressModeU:wraps.get(t.wrapS),addressModeV:wraps.get(t.wrapT),
       magFilter:mag[0],minFilter:filter[0],mipmapFilter:filter[1],lodMinClamp:0,lodMaxClamp:32,
-      maxAnisotropy:mag[0]==='linear'&&t.minFilter===T.LinearMipmapLinearFilter?anisotropy:1};
+      maxAnisotropy:mag[0]==='linear'&&t.minFilter===T.LinearMipmapLinearFilter&&filterable?Math.max(anisotropy,minAnisotropy):1};
     const comparisonSampler=depth&&t.compareFunction!==null?{...sampler,compare:comparisons.get(t.compareFunction)}:null;
     // Pinned updateSampler forces ordinary depth reads to nearest, even when
     // the same texture also has linearly filtered comparison bindings.
@@ -399,7 +400,7 @@ function textureInspector(T,{
     // The WebGL profile cannot change anisotropic nearest minification.
     if(!nativeMedia&&anisotropy>1&&mag[0]==='linear'&&t.minFilter===T.NearestMipmapLinearFilter)
       fail('SAMPLER','Anisotropic nearest minification requires an explicit sampler profile');
-    const maxAnisotropy=mag[0]==='linear'&&t.minFilter===T.LinearMipmapLinearFilter?anisotropy:1;
+    const maxAnisotropy=mag[0]==='linear'&&t.minFilter===T.LinearMipmapLinearFilter?Math.max(anisotropy,minAnisotropy):1;
     const data=layered||(cube?!nativeAllocation&&t.image[0]?.isDataTexture===true:t.isDataTexture===true);
     if(!nativeAllocation&&(integral||norm||bpc!==1)&&(!data||video))fail('FORMAT','Integer, signed normalized, half-float and float storage require data textures');
     if(integral&&(mag[0]!=='nearest'||filter[0]!=='nearest'||filter[1]!=='nearest'||anisotropy!==1))
@@ -541,7 +542,8 @@ function textureInspector(T,{
     const viewFormat=cubeDefault?'rgba8unorm':srgbColor&&srgbView?'rgba8unorm-srgb':baseFormat,
       format=nativeAllocation==='default'?viewFormat:baseFormat;
     const sampler={addressModeU:wraps.get(t.wrapS),addressModeV:wraps.get(t.wrapT),magFilter:mag[0],minFilter:filter[0],
-      mipmapFilter:filter[1],lodMinClamp:0,lodMaxClamp:nativeMedia?32:filter[2]?levels-1:0,maxAnisotropy,...(layered?{addressModeW:wraps.get(wrapR)}:{})};
+      mipmapFilter:filter[1],lodMinClamp:0,lodMaxClamp:nativeMedia?32:filter[2]?levels-1:0,
+      maxAnisotropy:filterable?maxAnisotropy:(mag[0]==='linear'&&t.minFilter===T.LinearMipmapLinearFilter?anisotropy:1),...(layered?{addressModeW:wraps.get(wrapR)}:{})};
     const viewDimension=volume?'3d':array?'2d-array':cube?'cube':'2d';
     // Typed native uploads ignore alpha premultiplication. Ignored source
     // metadata must not change the upload bytes or split compatible residency.
@@ -557,13 +559,14 @@ function textureInspector(T,{
 
 export function createGpuThreeTextures(device,{
   three:T,maxTextureBytes=128*1024*1024,maxTextures=256,maxPixels=16*1024*1024,label='f3d-three-textures',
-  imageSnapshots=null,mediaSnapshots=null,nativeTargetDescriptors=null,nativeCube=false,nativeMedia=false,webglVersioning=false,
+  imageSnapshots=null,mediaSnapshots=null,nativeTargetDescriptors=null,nativeCube=false,nativeMedia=false,webglVersioning=false,minAnisotropy=1,
 }={}) {
   if(T?.REVISION!=='186'||typeof T.Texture!=='function')fail('SOURCE','Supply the pinned r186 module');
   integer(maxTextureBytes,1,Number.MAX_SAFE_INTEGER,'texture budget');integer(maxTextures,1,65536,'texture capacity');
   integer(maxPixels,1,Number.MAX_SAFE_INTEGER,'pixel capacity');if(typeof label!=='string')fail('VALUE','Expected a label');
   if(typeof webglVersioning!=='boolean')fail('OPTIONS','Expected a boolean WebGL upload profile');
-  const describe=textureInspector(T,{maxTextureBytes,maxPixels,imageSnapshots,mediaSnapshots,nativeTargetDescriptors,nativeCube,nativeMedia,features:device?.features??new Set(),float32Filterable:device?.features?.has?.('float32-filterable')===true,
+  integer(minAnisotropy,1,16,'minimum anisotropy');
+  const describe=textureInspector(T,{maxTextureBytes,maxPixels,imageSnapshots,mediaSnapshots,nativeTargetDescriptors,nativeCube,nativeMedia,minAnisotropy,features:device?.features??new Set(),float32Filterable:device?.features?.has?.('float32-filterable')===true,
     maxDimension:device?.limits?.maxTextureDimension2D??32768,maxDimension3D:device?.limits?.maxTextureDimension3D??1,maxLayers:device?.limits?.maxTextureArrayLayers??1});
   const records=new Map(),sources=new Map(),pipelines=new Map(),samplers=new Map();
   let textureBytes=0,disposed=false,terminal=null,busy=false,pending=Promise.resolve(),mipSampler=null,rejectStop,releaseDeviceLoss=null;

@@ -4,6 +4,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import fs from 'node:fs/promises';
+import {SHADOW_UNIFORM_BYTES, packProjectedShadow} from './animation_shadow_receiver.mjs';
 const key = '__f3d_source_shadow_tests__';
 const data = text => 'data:text/javascript,' + encodeURIComponent(text);
 const stub = data(`export const createGpuAnimationShadowMap=(...a)=>globalThis.${key}(...a);`);
@@ -53,8 +54,10 @@ const count=(h,name)=>h.calls.filter(c=>c[0]===name).length;
 test('native projected source metadata and core allocation options are explicit',async()=>{
   const h=setup();assert.deepEqual(inspectThreeShadow(h.light,THREE).signature,[h.light,h.light.shadow,h.light.shadow.camera,32,16]);
   const o=await create(h,{maxBytes:8192,maxDraws:8,maxMeshes:4});
-  assert.deepEqual(h.calls[0][1],{width:32,height:16,maxBytes:8192,maxDraws:8,maxMeshes:4,label:'f3d-three-shadow',filter:'linear'});
+  assert.deepEqual(h.calls[0][1],{width:32,height:16,maxBytes:8192,maxDraws:8,maxMeshes:4,label:'f3d-three-shadow',filter:'linear',alphaTextureComponent:'g'});
   assert.equal(o.allocatedBytes,4096);o.dispose();assert.equal(o.allocatedBytes,0);
+  const hRed=setup();const oRed=await create(hRed,{alphaTextureComponent:'r'});
+  assert.equal(hRed.calls[0][1].alphaTextureComponent,'r');oRed.dispose();
 });
 test('WebGL light depth remaps to zero-to-one while existing WebGPU projections do not',async()=>{
   for(const coordinateSystem of [2000,2001]){
@@ -170,4 +173,63 @@ test('first-span host rejection remains retryable and ownership methods delegate
   const {renderer,wrapped}=colorRecorder(),render=renderer.render;renderer.render=()=>{throw Error('host validation');};
   assert.throws(()=>wrapped.render(colorFrame([])),/host validation/);assert.equal(wrapped.failed,false);renderer.render=render;
   assert.deepEqual(await wrapped.addMesh(1,2),{g:1,o:2});await wrapped.whenIdle();wrapped.dispose();assert.equal(renderer.disposed,true);
+});
+
+test('opt-in PCSS filter and directional texel snapping keep parity default unchanged while snapping ortho shadow origin to integer texels',async()=>{
+  const h=setup();
+  h.light.shadow.camera.coordinateSystem=THREE.WebGPUCoordinateSystem;
+  h.light.shadow.camera.matrixWorldInverse.elements=[1,0,0,0,0,1,0,0,0,0,1,0,0.1234,-0.2789,0,1];
+  const pcss=await create(h,{filter:'pcss',texelSnap:true});
+  const frame=pcss.capture();
+  pcss.render(frame,[]);
+  const desc=pcss.descriptor(frame,0);
+  assert.equal(desc.filter,'pcss');
+  // World origin projected into 32x16 shadow map texels MUST land on exact integer texels!
+  const texelX=frame.viewProjection[12]*16;
+  const texelY=frame.viewProjection[13]*8;
+  assert.ok(Math.abs(texelX-Math.round(texelX))<1e-5,`expected snapped texelX, got ${texelX}`);
+  assert.ok(Math.abs(texelY-Math.round(texelY))<1e-5,`expected snapped texelY, got ${texelY}`);
+  pcss.dispose();
+
+  // Default parity keeps filter='vogel5' and unsnapped matrix
+  const hPar=setup();
+  hPar.light.shadow.camera.coordinateSystem=THREE.WebGPUCoordinateSystem;
+  hPar.light.shadow.camera.matrixWorldInverse.elements=[1,0,0,0,0,1,0,0,0,0,1,0,0.1234,-0.2789,0,1];
+  const par=await create(hPar);
+  const pf=par.capture();par.render(pf,[]);
+  assert.equal(par.descriptor(pf,0).filter,'vogel5');
+  assert.ok(Math.abs(pf.viewProjection[12]-0.1234)<1e-6);
+  par.dispose();
+
+  // Perspective SpotLight with texelSnap:true must NOT apply orthographic snap to clip.elements[12..13]
+  const hSpot=setup(new SpotLight());
+  hSpot.light.shadow.camera.coordinateSystem=THREE.WebGPUCoordinateSystem;
+  hSpot.light.shadow.camera.projectionMatrix.elements=[1,0,0,0,0,1,0,0,0,0,-1,-1,0,0,-0.2,0];
+  hSpot.light.shadow.camera.matrixWorldInverse.elements=[1,0,0,0,0,1,0,0,0,0,1,0,0.1234,-0.2789,0,1];
+  const spotUn=await create(hSpot,{texelSnap:false});
+  const spotSn=await create(hSpot,{filter:'pcss',texelSnap:true});
+  assert.deepEqual(spotSn.capture().viewProjection,spotUn.capture().viewProjection);
+  spotUn.dispose();spotSn.dispose();
+});
+
+test('packProjectedShadow encodes bottom-left glFragHeight for WebGL Vogel/IGN parity and rejects invalid heights', () => {
+  const snap = Object.freeze({view: {}, sampler: {}, version: 1, width: 512, height: 512,
+    viewProjection: Object.freeze([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1])});
+  const map = {sample: () => snap, whenIdle: () => Promise.resolve()};
+  const device = {limits: {maxTextureDimension2D: 8192}};
+  const lighting = new Float32Array(64);
+  lighting[4] = 1; lighting[8 + 7] = 0;
+  const fail = (code, msg) => { throw Object.assign(new Error(msg), {code}); };
+  assert.equal(SHADOW_UNIFORM_BYTES, 96);
+  const outGpu = new Float32Array(SHADOW_UNIFORM_BYTES / 4);
+  packProjectedShadow(device, {map, lightIndex: 0, filter: 'vogel5', radius: 4}, lighting, outGpu, fail);
+  assert.equal(outGpu[21], 0);
+  const outGl = new Float32Array(SHADOW_UNIFORM_BYTES / 4);
+  packProjectedShadow(device, {map, lightIndex: 0, filter: 'vogel5', radius: 4, glFragHeight: 240}, lighting, outGl, fail);
+  assert.equal(outGl[21], 240);
+  const outPcf = new Float32Array(SHADOW_UNIFORM_BYTES / 4);
+  packProjectedShadow(device, {map, lightIndex: 0, filter: 'pcf3x3', radius: 1, glFragHeight: 240}, lighting, outPcf, fail);
+  assert.equal(outPcf[21], 1 / 512);
+  assert.throws(() => packProjectedShadow(device, {map, lightIndex: 0, glFragHeight: -1}, lighting, outGl, fail), {code: 'ANIMATION_RENDER_SHADOW'});
+  assert.throws(() => packProjectedShadow(device, {map, lightIndex: 0, glFragHeight: Number.NaN}, lighting, outGl, fail), {code: 'ANIMATION_RENDER_SHADOW'});
 });

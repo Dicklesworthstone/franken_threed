@@ -18,7 +18,9 @@ pub mod simd_compose;
 pub mod skeleton;
 
 pub use hierarchy::{HierarchyError, HierarchySolveStats, TransformHierarchy};
-pub use scene_state::{AffineDeltaRecord, PropagationStats, SceneError, SceneState};
+pub use scene_state::{
+    AffineDeltaRecord, MotionAffineRecord, PropagationStats, SceneError, SceneState,
+};
 pub use simd_compose::{
     ComposeMode, SimdComposeError, batch_compose_f64_scalar, batch_compose_f64_simd,
 };

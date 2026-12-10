@@ -1529,6 +1529,15 @@ export async function buildApplication(entryPath, outDir, options = {}) {
     enabledLibraryKernels = inferReachableLibraryKernels(graph, resolvedEntryAbs, moduleSources, documentRoot);
   }
   const resolvedPreset = resolveVisualPreset(options.visualPreset ?? "parity");
+  if (options.skyBackdrop !== undefined && typeof options.skyBackdrop !== "boolean") {
+    throw new TypeError("F3D_SKY_BACKDROP_INVALID: options.skyBackdrop must be a boolean");
+  }
+  const skyBackdrop = options.skyBackdrop === true;
+  if (skyBackdrop && !resolvedPreset.atmosphere.enabled) {
+    throw new RangeError(
+      `F3D_SKY_BACKDROP_PRESET: skyBackdrop requires a visual preset with atmosphere enabled (e.g. "cinematic"), got "${resolvedPreset.name}"`,
+    );
+  }
   const bundleResult = await bundleWithRollup(resolvedEntryAbs, {
     target,
     _moduleSources: moduleSources,
@@ -1547,7 +1556,8 @@ export async function buildApplication(entryPath, outDir, options = {}) {
     ...(rendererRoute?.routed ? { rendererRoute: { targets: rendererRoute.targets, exactSites: rendererRoute.exactSites,
       postprocessingTransforms: rendererRoute.postprocessingTransforms,
       gpuComputationTransforms: rendererRoute.gpuComputationTransforms,
-      visualPreset: resolvedPreset.name } } : {}),
+      visualPreset: resolvedPreset.name,
+      ...(skyBackdrop ? { skyBackdrop: true } : {}) } } : {}),
   });
   if (rendererRoute?.routed && bundleResult.routedRendererModules.length === 0) {
     throw new Error("A renderer route was decided but no pinned three build import was substituted");
@@ -1616,6 +1626,11 @@ export async function buildApplication(entryPath, outDir, options = {}) {
       "gpu_taa_rcas.mjs",
       "gpu_hiz_ssr.mjs",
       "gpu_atmosphere_froxel.mjs",
+      "animation_environment.mjs",
+      "gpu_compute_pmrem.mjs",
+      "gpu_auto_exposure.mjs",
+      "gpu_gbuffer.mjs",
+      "gpu_texture_visual_pipeline.mjs",
       "gpu_visual_pipeline.mjs",
       "animation_bloom.mjs",
       "animation_output.mjs",
@@ -1719,8 +1734,8 @@ export async function buildApplication(entryPath, outDir, options = {}) {
     ...(bundleResult.numericSpecialization
       ? { numericSpecialization: bundleResult.numericSpecialization }
       : {}),
-    ...(options.visualPreset !== undefined
-      ? { visualPreset: visualPresetProvenance(resolvedPreset) }
+    ...(options.visualPreset !== undefined || skyBackdrop
+      ? { visualPreset: { ...visualPresetProvenance(resolvedPreset), ...(skyBackdrop ? { skyBackdrop: true } : {}) } }
       : {}),
     ...(rustCoreReport ? { rustCore: rustCoreReport } : {}),
     ...(rendererRoute

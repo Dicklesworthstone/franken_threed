@@ -3,6 +3,7 @@
  * CLI interface for FrankenThreeD module ingestion (f3d-04).
  */
 
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -32,6 +33,7 @@ Options:
   --route-webgl-renderer  Route WebGLRenderer likewise when no GL escape or GL-state read exists
   --visual-preset <name>  Opt-in visual profile: parity (default, r186 faithful), studio, or cinematic
                        Non-parity presets are explicitly labeled and never count as parity benchmarks
+  --sky-backdrop        Enable Hillaire physical sky dome backdrop on far-plane pixels (requires --visual-preset cinematic)
   --build-animation <dir>  Export a glTF/GLB pose player to a fresh directory
   --animation-webgpu   Include opt-in GPU deformation with --build-animation
   --animation-three-scene  Include explicit r186 scene submission; requires --animation-webgpu
@@ -39,6 +41,7 @@ Options:
   --parameter-types <csv>  Kernel parameter ABI, for example 'f64[],f64[],f64'
   --max-memory-pages <n>   Kernel memory ceiling in 64 KiB pages (default: 1024)
   --output <path>       Output JSON file path (default: stdout)
+  --include-chunk-source  Include raw chunk .code/.map strings inside --build-app --output JSON
   --package-root <url>  Base URL or directory for Three.js package fallback
   --document-root <dir>  Local directory served as the browser origin root for /assets URLs
                        Preserves HTML paths within this root in --build-app output
@@ -78,6 +81,7 @@ async function main() {
   }
   let entry = null;
   let output = null;
+  let includeChunkSource = false;
   let packageRoot = null;
   let documentRoot = null;
   let target = 'browser';
@@ -92,6 +96,7 @@ async function main() {
   let routeWebGPURenderer = false;
   let routeWebGLRenderer = false;
   let visualPreset = "parity";
+  let skyBackdrop = false;
   let buildKernelDir = null;
   let buildAnimationDir = null;
   let animationWebGpu = false;
@@ -154,6 +159,8 @@ async function main() {
         console.error(`Error: Unknown --visual-preset "${visualPreset}". Expected parity, studio, or cinematic.`);
         process.exit(1);
       }
+    } else if (arg === "--sky-backdrop") {
+      skyBackdrop = true;
     } else if (arg === "--build-app" || arg === "--out-dir") {
       if (i + 1 >= args.length || args[i + 1].startsWith("-")) {
         console.error(`Error: ${arg} requires a directory path argument.`);
@@ -186,6 +193,8 @@ async function main() {
         process.exit(1);
       }
       output = args[++i];
+    } else if (arg === "--include-chunk-source") {
+      includeChunkSource = true;
     } else if (arg === "--package-root") {
       if (i + 1 >= args.length || args[i + 1].startsWith("-")) {
         console.error("Error: --package-root requires an argument.");
@@ -260,6 +269,14 @@ async function main() {
 
   if ((routeWebGPURenderer || routeWebGLRenderer) && !buildAppDir) {
     console.error("Error: --route-webgpu-renderer/--route-webgl-renderer require --build-app.");
+    process.exit(1);
+  }
+  if (visualPreset !== "parity" && !buildAppDir) {
+    console.error("Error: --visual-preset requires --build-app.");
+    process.exit(1);
+  }
+  if (skyBackdrop && (!buildAppDir || visualPreset !== "cinematic")) {
+    console.error("Error: --sky-backdrop requires --build-app and --visual-preset cinematic.");
     process.exit(1);
   }
   if (specializeNumeric && (!buildAppDir || buildKernelDir)) {
@@ -459,6 +476,7 @@ async function main() {
         routeWebGPURenderer,
         routeWebGLRenderer,
         visualPreset,
+        ...(skyBackdrop ? { skyBackdrop: true } : {}),
         prepareStandaloneLoaders: Boolean(packHtmlFile),
         prepareStandaloneWorkers: Boolean(packHtmlFile),
         networkedImports,
@@ -509,7 +527,28 @@ async function main() {
             process.exit(1);
           }
         }
-        writeOutputFile(resolvedOutput, JSON.stringify(appResult, null, 2), output);
+        const manifestPayload =
+          includeChunkSource || !Array.isArray(appResult.chunks)
+            ? appResult
+            : {
+                ...appResult,
+                chunks: appResult.chunks.map((chunk) => {
+                  if (typeof chunk?.code !== "string" && chunk?.map === undefined) return chunk;
+                  const codeStr = typeof chunk?.code === "string" ? chunk.code : "";
+                  const { code: _code, map: _map, ...rest } = chunk;
+                  return {
+                    ...rest,
+                    ...(typeof chunk.code === "string"
+                      ? {
+                          bytes: Buffer.byteLength(codeStr, "utf8"),
+                          sha256: createHash("sha256").update(codeStr, "utf8").digest("hex"),
+                        }
+                      : {}),
+                    sourceOmitted: true,
+                  };
+                }),
+              };
+        writeOutputFile(resolvedOutput, JSON.stringify(manifestPayload, null, 2), output);
         console.log(`Application build manifest written to: ${output}`);
       }
       return;

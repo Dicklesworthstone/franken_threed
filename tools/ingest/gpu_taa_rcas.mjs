@@ -66,6 +66,8 @@ export function packCameraVelocityUniforms({
   height = 1,
   tanHalfFovX = 1.0,
   tanHalfFovY = 1.0,
+  projOffsetX = 0.0,
+  projOffsetY = 0.0,
   farPlane = 100.0,
   orthographic = false,
   prevClipFromCurView,
@@ -81,18 +83,19 @@ export function packCameraVelocityUniforms({
   u32[16] = width >>> 0;
   u32[17] = height >>> 0;
   u32[18] = orthographic ? 1 : 0;
-  u32[19] = 0;
+  f32[19] = projOffsetX;
   f32[20] = tanHalfFovX;
   f32[21] = tanHalfFovY;
   f32[22] = farPlane;
-  f32[23] = 0;
+  f32[23] = projOffsetY;
   return buf;
 }
 
 /**
  * Exact per-pixel camera-motion velocity pass (`velocity_uv = cur_uv - prev_uv`)
  * reconstructed from linearized view-space depth and `prevViewProj * curMatrixWorld`.
- * Handles Perspective, Orthographic, and infinite-distance sky rotation cleanly.
+ * Handles Perspective, Orthographic, asymmetric frustums / `setViewOffset`,
+ * and infinite-distance sky rotation cleanly.
  */
 export const CAMERA_VELOCITY_WGSL = /* wgsl */ `
 struct CameraVelocityParams {
@@ -100,11 +103,11 @@ struct CameraVelocityParams {
   width: u32,
   height: u32,
   orthographic: u32,
-  _pad0: u32,
+  proj_offset_x: f32,
   tan_half_fov_x: f32,
   tan_half_fov_y: f32,
   far_plane: f32,
-  _pad1: f32,
+  proj_offset_y: f32,
 }
 
 @group(0) @binding(0) var<uniform> vp: CameraVelocityParams;
@@ -130,13 +133,18 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       return;
     }
     // Infinite-distance sky reprojection: direction vector (w=0) applies pure rotation only.
-    let dir_v = vec4<f32>(ndc_x * vp.tan_half_fov_x, ndc_y * vp.tan_half_fov_y, -1.0, 0.0);
+    let dir_v = vec4<f32>(
+      ndc_x * vp.tan_half_fov_x + vp.proj_offset_x,
+      ndc_y * vp.tan_half_fov_y + vp.proj_offset_y,
+      -1.0,
+      0.0,
+    );
     prev_clip = vp.prev_clip_from_cur_view * dir_v;
   } else {
     let scale = select(z_lin, 1.0, ortho);
     let pos_v = vec4<f32>(
-      ndc_x * vp.tan_half_fov_x * scale,
-      ndc_y * vp.tan_half_fov_y * scale,
+      (ndc_x * vp.tan_half_fov_x + vp.proj_offset_x) * scale,
+      (ndc_y * vp.tan_half_fov_y + vp.proj_offset_y) * scale,
       -z_lin,
       1.0,
     );
@@ -144,7 +152,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
 
   if (prev_clip.w <= 1e-5) {
-    velocity_uv[idx] = vec2<f32>(0.0);
+    // Disoccluded point behind previous camera: force out-of-bounds UV so TAA rejects stale history.
+    velocity_uv[idx] = vec2<f32>(2.0, 2.0);
     return;
   }
   let prev_ndc = prev_clip.xy / prev_clip.w;

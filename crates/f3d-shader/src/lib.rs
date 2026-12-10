@@ -41,7 +41,8 @@ pub use material_key::{
 #[cfg(feature = "naga-glsl")]
 pub use naga_bridge::{NagaTranslateError, TranslatedWgsl, translate_glsl_to_wgsl};
 pub use specializer::{
-    SpecializedShader, emit_specialized_pbr_wgsl, fnv1a_64, specialize_wgsl_template,
+    SpecializedShader, emit_specialized_pbr_wgsl, fnv1a_64, ggx_dfg_approx,
+    ggx_multiscatter_compensation, specialize_wgsl_template,
 };
 pub use toon_node::{
     NodeCoverageEntry, NodeLowerStatus, ToonGraphSpec, ToonLoweredProgram, ToonNodeKind, TypedIrOp,
