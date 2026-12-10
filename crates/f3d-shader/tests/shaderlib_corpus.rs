@@ -261,6 +261,120 @@ fn translates_and_naga_validates_pinned_r186_shaderlib_corpus() {
         .defines
         .insert(String::from("USE_NORMALMAP_TANGENTSPACE"), String::new());
 
+    // PMREM cube-UV environment map on PBR `MeshStandardMaterial` (`ENVMAP_TYPE_CUBE_UV`).
+    let mut physical_pmrem_opts = physical_opts.clone();
+    physical_pmrem_opts
+        .defines
+        .insert(String::from("USE_ENVMAP"), String::new());
+    physical_pmrem_opts
+        .defines
+        .insert(String::from("ENVMAP_TYPE_CUBE_UV"), String::new());
+    physical_pmrem_opts
+        .defines
+        .insert(String::from("ENVMAP_MODE_REFLECTION"), String::new());
+    physical_pmrem_opts
+        .defines
+        .insert(String::from("CUBEUV_TEXEL_WIDTH"), String::from("0.0013020833"));
+    physical_pmrem_opts
+        .defines
+        .insert(String::from("CUBEUV_TEXEL_HEIGHT"), String::from("0.0009765625"));
+    physical_pmrem_opts
+        .defines
+        .insert(String::from("CUBEUV_MAX_MIP"), String::from("8.0"));
+
+    // PBR `MeshPhysicalMaterial` with glass transmission + chromatic dispersion.
+    let mut physical_transmission_opts = physical_opts.clone();
+    physical_transmission_opts
+        .defines
+        .insert(String::from("IOR"), String::new());
+    physical_transmission_opts
+        .defines
+        .insert(String::from("USE_TRANSMISSION"), String::new());
+    physical_transmission_opts
+        .defines
+        .insert(String::from("USE_DISPERSION"), String::new());
+
+    // glTF morph targets (`uniform float morphTargetInfluences[4]` -> 16B `vec4` WGSL stride +
+    // `sampler2DArray morphTargetsTexture` vertex `texelFetch`).
+    let mut lambert_morph_opts = lambert_dir_opts.clone();
+    lambert_morph_opts
+        .defines
+        .insert(String::from("USE_MORPHTARGETS"), String::new());
+    lambert_morph_opts
+        .defines
+        .insert(String::from("USE_MORPHNORMALS"), String::new());
+    lambert_morph_opts
+        .defines
+        .insert(String::from("MORPHTARGETS_COUNT"), String::from("4"));
+    lambert_morph_opts
+        .defines
+        .insert(String::from("MORPHTARGETS_TEXTURE_STRIDE"), String::from("2"));
+
+    // `BatchedMesh` (`usampler2D batchingIdTexture`, `_gl_DrawID`, `USE_BATCHING_COLOR`).
+    let mut lambert_batched_opts = lambert_dir_opts.clone();
+    lambert_batched_opts
+        .defines
+        .insert(String::from("USE_BATCHING"), String::new());
+    lambert_batched_opts
+        .defines
+        .insert(String::from("USE_BATCHING_COLOR"), String::new());
+
+    // Vertex-stage `displacementMap` (`texture2D` in vertex) + fragment `bumpMap` (`dFdx`/`dFdy`).
+    let mut phong_disp_bump_opts = phong_dir_opts.clone();
+    phong_disp_bump_opts
+        .defines
+        .insert(String::from("USE_UV"), String::new());
+    for (flag, uv_macro, uniform_decl) in [
+        (
+            "USE_DISPLACEMENTMAP",
+            "DISPLACEMENTMAP_UV",
+            "uniform mat3 displacementMapTransform;",
+        ),
+        ("USE_BUMPMAP", "BUMPMAP_UV", "uniform mat3 bumpMapTransform;"),
+    ] {
+        phong_disp_bump_opts
+            .defines
+            .insert(String::from(flag), String::new());
+        phong_disp_bump_opts
+            .defines
+            .insert(String::from(uv_macro), String::from("vUv"));
+        phong_disp_bump_opts
+            .extra_prefix_lines
+            .push(String::from(uniform_decl));
+    }
+
+    // `RectAreaLight` + Three.js r186 cascaded `SunLight` PCF shadows.
+    let mut physical_rectarea_sun_opts = base_opts();
+    physical_rectarea_sun_opts
+        .defines
+        .insert(String::from("STANDARD"), String::new());
+    physical_rectarea_sun_opts.light_nums.num_rect_area_lights = 1;
+    physical_rectarea_sun_opts.light_nums.num_sun_lights = 1;
+    physical_rectarea_sun_opts.light_nums.num_sun_light_shadows = 1;
+    physical_rectarea_sun_opts
+        .defines
+        .insert(String::from("USE_SHADOWMAP"), String::new());
+    physical_rectarea_sun_opts
+        .defines
+        .insert(String::from("SHADOWMAP_TYPE_PCF"), String::new());
+
+    // Basic (non-depth RGBA `sampler2D` + `samplerCube`) spot + point shadows.
+    let mut phong_point_spot_basic_opts = base_opts();
+    phong_point_spot_basic_opts.light_nums.num_spot_lights = 1;
+    phong_point_spot_basic_opts.light_nums.num_spot_light_shadows = 1;
+    phong_point_spot_basic_opts.light_nums.num_spot_light_coords = 1;
+    phong_point_spot_basic_opts.light_nums.num_point_lights = 1;
+    phong_point_spot_basic_opts.light_nums.num_point_light_shadows = 1;
+    phong_point_spot_basic_opts
+        .defines
+        .insert(String::from("USE_SHADOWMAP"), String::new());
+
+    // Logarithmic depth buffer (`gl_FragDepth` + `vIsPerspective`).
+    let mut basic_logdepth_opts = base_opts();
+    basic_logdepth_opts
+        .defines
+        .insert(String::from("USE_LOGARITHMIC_DEPTH_BUFFER"), String::new());
+
     // Covers ALL 18/18 pinned Three.js r186 `ShaderLib/*.glsl.js` programs plus key feature defines.
     let cases: Vec<(&str, &str, ProgramAssemblyOptions)> = vec![
         ("background", "background", base_opts()),
@@ -273,22 +387,30 @@ fn translates_and_naga_validates_pinned_r186_shaderlib_corpus() {
         ("meshbasic", "meshbasic", base_opts()),
         ("meshbasic_map", "meshbasic", basic_map_opts),
         ("meshbasic_instanced", "meshbasic", basic_instanced_opts),
+        ("meshbasic_logdepthbuf", "meshbasic", basic_logdepth_opts),
         ("meshlambert_dir1", "meshlambert", lambert_dir_opts),
         ("meshlambert_clip2", "meshlambert", lambert_clip_opts),
         ("meshlambert_skinned", "meshlambert", lambert_skinned_opts),
+        ("meshlambert_morphtargets", "meshlambert", lambert_morph_opts),
+        ("meshlambert_batched", "meshlambert", lambert_batched_opts),
         ("meshmatcap", "meshmatcap", base_opts()),
         ("meshnormal", "meshnormal", base_opts()),
         ("meshphong_dir1", "meshphong", phong_dir_opts),
         ("meshphong_fog_exp2", "meshphong", phong_fog_opts),
+        ("meshphong_displacement_bump", "meshphong", phong_disp_bump_opts),
         ("meshphong_shadow_dir1", "meshphong", phong_shadow_opts),
         ("meshphong_shadow_basic_dir1", "meshphong", phong_shadow_basic_opts),
         ("meshphong_shadow_vsm_dir1", "meshphong", phong_shadow_vsm_opts),
+        ("meshphong_point_spot_basic_shadow", "meshphong", phong_point_spot_basic_opts),
         ("meshphong_multilight_shadows", "meshphong", phong_multilight_shadow_opts),
         ("meshphong_instanced_shadow", "meshphong", phong_inst_shadow_opts),
         ("meshphysical_standard_dir1", "meshphysical", physical_opts),
         ("meshphysical_clearcoat", "meshphysical", physical_clearcoat_opts),
         ("meshphysical_sheen_iridescence", "meshphysical", physical_sheen_irid_opts),
         ("meshphysical_pbr_maps", "meshphysical", physical_pbr_maps_opts),
+        ("meshphysical_pmrem_envmap", "meshphysical", physical_pmrem_opts),
+        ("meshphysical_transmission", "meshphysical", physical_transmission_opts),
+        ("meshphysical_rectarea_sun", "meshphysical", physical_rectarea_sun_opts),
         ("meshtoon_dir1", "meshtoon", toon_dir_opts),
         ("points", "points", base_opts()),
         ("shadow_dir1", "shadow", shadow_mat_opts),

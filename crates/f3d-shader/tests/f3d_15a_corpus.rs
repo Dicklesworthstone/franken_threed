@@ -1463,9 +1463,9 @@ void main() {
     )
     .expect("bvec3 and bool[2] uniform lowering must compile through Naga");
     assert!(bvec.normalized.glsl450.contains("uvec3 mask;"), "{}", bvec.normalized.glsl450);
-    assert!(bvec.normalized.glsl450.contains("uint switches[2];"), "{}", bvec.normalized.glsl450);
+    assert!(bvec.normalized.glsl450.contains("uvec4 switches[2];"), "{}", bvec.normalized.glsl450);
     assert!(bvec.normalized.glsl450.contains("notEqual(f3d_u.mask, uvec3(0u))"), "{}", bvec.normalized.glsl450);
-    assert!(bvec.normalized.glsl450.contains("(f3d_u.switches[1]!=0u)"), "{}", bvec.normalized.glsl450);
+    assert!(bvec.normalized.glsl450.contains("(f3d_u.switches[1].x!=0u)"), "{}", bvec.normalized.glsl450);
 
     // 9. Constant-indexed sampler array scalarization (incl. helper fn arg + FlipSampleV base name)
     //    and honest rejection of dynamic / out-of-bounds indices.
@@ -1628,10 +1628,101 @@ void main() {
     .expect("bvec component indexing, multi-dim bool array, and .length() must Naga-validate");
     let g = &compiled_bools.normalized.glsl450;
     assert!(g.contains("(f3d_u.mask[c]!=0u)"), "expected scalar component test:\n{g}");
-    assert!(g.contains("notEqual(f3d_u.pairArr[1], uvec2(0u))"), "expected vec2 test:\n{g}");
+    assert!(g.contains("notEqual(f3d_u.pairArr[1].xy, uvec2(0u))"), "expected 16B-padded vec2 test:\n{g}");
     assert!(g.contains("(f3d_u.pairArr[0][1]!=0u)"), "expected bvec array component test:\n{g}");
-    assert!(g.contains("(f3d_u.grid[1][0]!=0u)"), "expected 2D bool array test:\n{g}");
+    assert!(g.contains("(f3d_u.grid[1][0].x!=0u)"), "expected 16B-padded 2D bool array test:\n{g}");
     assert!(g.contains("f3d_u.grid.length()"), "expected bare unindexed array for .length():\n{g}");
+    assert!(
+        compiled_bools
+            .normalized
+            .applied_transforms
+            .iter()
+            .any(|t| t.kind == "pad-uniform-array-stride-16")
+    );
+
+    // 1b. Sub-16B scalar (`float[4]`) and `vec2[2]` uniform arrays pack into 16B `vec4` slots
+    //     for WGSL 1.0 Safari parity (matching GLSL `std140` 16B element stride) without altering
+    //     `.length()`, `.y` swizzles, or dynamic `[i][c]` component reads.
+    let f_pad_arr = "\
+uniform float weights[4];
+uniform vec2 offsets[2];
+in vec2 vUv;
+out vec4 outColor;
+void main() {
+    int c = vUv.x > 0.5 ? 1 : 0;
+    float w = weights[2] + float(weights.length());
+    vec2 o = offsets[1];
+    float oc = offsets[0][c] + offsets[0].y;
+    outColor = vec4(w, o.x, o.y, oc);
+}
+";
+    let pad_ok = compile_essl_stage_with_conventions(
+        "reg_pad_arr16",
+        "reg_pad_arr16.frag",
+        f_pad_arr,
+        ShaderStage::Fragment,
+        &ChunkTable::new(),
+        &raw_opts,
+        &CoordinateConventionOptions::neutral(),
+        &limits,
+    )
+    .expect("padded float/vec2 uniform arrays must compile cleanly");
+    let pw = pad_ok.wgsl.as_deref().unwrap();
+    assert!(pw.contains("weights: array<vec4<f32>, 4>"), "{pw}");
+    assert!(pw.contains("offsets: array<vec4<f32>, 2>"), "{pw}");
+    assert_eq!(pad_ok.normalized.interface.uniform_layout.total_bytes, (4 + 2) * 16);
+
+    // 1c. GLSL octal integer literals (`010` == 8, not decimal 10) in sampler array indices.
+    let f_octal = "\
+uniform sampler2D bank[9];
+in vec2 vUv;
+out vec4 outColor;
+void main() { outColor = texture(bank[010], vUv); }
+";
+    let oct_ok = compile_essl_stage_with_conventions(
+        "reg_octal_idx",
+        "reg_octal_idx.frag",
+        f_octal,
+        ShaderStage::Fragment,
+        &ChunkTable::new(),
+        &raw_opts,
+        &CoordinateConventionOptions::neutral(),
+        &limits,
+    )
+    .expect("octal literal bank[010] == bank[8] must be in bounds for len 9");
+    assert_eq!(oct_ok.normalized.interface.samplers[0].name, "bank[8]");
+
+    // 1d. WGSL-unsupported `isinf` / `isnan` (scalar + vector) lower via IEEE-754 `bitcast<u32>`.
+    let f_infnan = "\
+uniform float dist;
+uniform vec3 dir;
+out vec4 outColor;
+void main() {
+    bool infS = isinf(dist);
+    bvec3 nanV = isnan(dir);
+    outColor = vec4(infS ? 1.0 : 0.0, any(nanV) ? 1.0 : 0.0, 0.0, 1.0);
+}
+";
+    let inf_ok = compile_essl_stage_with_conventions(
+        "reg_isinf_isnan",
+        "reg_isinf_isnan.frag",
+        f_infnan,
+        ShaderStage::Fragment,
+        &ChunkTable::new(),
+        &raw_opts,
+        &CoordinateConventionOptions::neutral(),
+        &limits,
+    )
+    .expect("isinf/isnan polyfills must compile through Naga to WGSL");
+    let iw = inf_ok.wgsl.as_deref().unwrap();
+    assert!(iw.contains("bitcast<u32>") && iw.contains("bitcast<vec3<u32>>"), "{iw}");
+    assert!(
+        inf_ok
+            .normalized
+            .applied_transforms
+            .iter()
+            .any(|t| t.kind == "polyfill-isinf-isnan")
+    );
 
     // 2. Local variable shadowing (built-in & user struct types) of a sampler array, hex literal
     //    index `maps[0x1]`, and initializer reading outer `maps[0]` before shadow takes effect.

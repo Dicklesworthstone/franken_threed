@@ -423,6 +423,9 @@ fn parse_const_u32_literal(raw: &str) -> Option<u32> {
     }
     if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
         u32::from_str_radix(hex, 16).ok()
+    } else if s.len() > 1 && s.starts_with('0') {
+        // GLSL ES 3.00 §4.1.3 octal integer literal (`010` == 8).
+        u32::from_str_radix(&s[1..], 8).ok()
     } else {
         s.parse::<u32>().ok()
     }
@@ -501,9 +504,25 @@ enum UniformBoolKind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct UniformBoolInfo {
+struct UniformAccessInfo {
     kind: UniformBoolKind,
     array_dims: usize,
+    /// When a `< 16`-byte scalar or `vec2` uniform array is packed into a 16-byte `*vec4`
+    /// slot for WGSL 1.0 uniform-buffer stride legality (matching `std140` 16B element stride),
+    /// holds `"x"` (scalar) or `"xy"` (2-component vector).
+    pad_swizzle: Option<&'static str>,
+}
+
+fn uniform_array_stride16_pad(base_std140_ty: &str) -> Option<(&'static str, &'static str)> {
+    match base_std140_ty {
+        "float" => Some(("vec4", "x")),
+        "int" => Some(("ivec4", "x")),
+        "uint" => Some(("uvec4", "x")),
+        "vec2" => Some(("vec4", "xy")),
+        "ivec2" => Some(("ivec4", "xy")),
+        "uvec2" => Some(("uvec4", "xy")),
+        _ => None,
+    }
 }
 
 fn bool_uniform_lowering(ty: &str) -> Option<(&'static str, UniformBoolKind)> {
@@ -817,11 +836,18 @@ pub fn normalize_essl_stage_with_conventions(
                                 }
                             } else if !uniforms.iter().any(|u| u.name == name) {
                                 let lowered = bool_uniform_lowering(&ty);
+                                let base_std = lowered.map_or(ty.as_str(), |(std_ty, _)| std_ty);
+                                let std140_type = if array_suffix.is_some()
+                                    && let Some((padded_ty, _)) = uniform_array_stride16_pad(base_std)
+                                {
+                                    String::from(padded_ty)
+                                } else {
+                                    String::from(base_std)
+                                };
                                 uniforms.push(UniformVar {
                                     name,
                                     glsl_type: ty.clone(),
-                                    std140_type: lowered
-                                        .map_or_else(|| ty.clone(), |(std_ty, _)| String::from(std_ty)),
+                                    std140_type,
                                     array_suffix,
                                     lowered_from_bool: lowered.is_some(),
                                     origin: origin.clone(),
@@ -1139,15 +1165,42 @@ pub fn normalize_essl_stage_with_conventions(
         tight_binding += 1;
     }
 
-    let uniform_map: BTreeMap<String, UniformBoolInfo> = uniforms
+    let mut padded_uniform_arrays = 0usize;
+    let uniform_map: BTreeMap<String, UniformAccessInfo> = uniforms
         .iter()
         .map(|u| {
-            let kind = bool_uniform_lowering(&u.glsl_type)
-                .map_or(UniformBoolKind::None, |(_, k)| k);
+            let lowered = bool_uniform_lowering(&u.glsl_type);
+            let kind = lowered.map_or(UniformBoolKind::None, |(_, k)| k);
+            let base_std = lowered.map_or(u.glsl_type.as_str(), |(std_ty, _)| std_ty);
             let array_dims = count_array_dims(u.array_suffix.as_deref());
-            (u.name.clone(), UniformBoolInfo { kind, array_dims })
+            let pad_swizzle = if array_dims > 0 {
+                uniform_array_stride16_pad(base_std).map(|(_, sw)| sw)
+            } else {
+                None
+            };
+            if pad_swizzle.is_some() {
+                padded_uniform_arrays += 1;
+            }
+            (
+                u.name.clone(),
+                UniformAccessInfo {
+                    kind,
+                    array_dims,
+                    pad_swizzle,
+                },
+            )
         })
         .collect();
+    if padded_uniform_arrays > 0 {
+        applied_transforms.push(TransformEvent::new(
+            "pad-uniform-array-stride-16",
+            true,
+            padded_uniform_arrays,
+            format!(
+                "packed {padded_uniform_arrays} sub-16B scalar/vec2 uniform array(s) into 16-byte *vec4 slots for WGSL 1.0 std140 stride legality"
+            ),
+        ));
+    }
     let sampler_map: BTreeMap<String, SamplerBinding> = samplers
         .iter()
         .map(|s| (s.name.clone(), s.clone()))
@@ -1297,6 +1350,15 @@ pub fn normalize_essl_stage_with_conventions(
             "flipped 2D texture sample V via f3d_flip_v(uv) = vec2(uv.x, 1.0 - uv.y)",
         ));
     }
+    let total_isinf_isnan = counters.isinf_sites + counters.isnan_sites;
+    if total_isinf_isnan > 0 {
+        applied_transforms.push(TransformEvent::new(
+            "polyfill-isinf-isnan",
+            true,
+            total_isinf_isnan,
+            "polyfilled WGSL-unsupported isinf/isnan via IEEE-754 floatBitsToUint bitcast checks",
+        ));
+    }
     let total_texture_proj_sites = counters.texture_proj_sites + counters.texture_proj_flipv_sites;
     if total_texture_proj_sites > 0 {
         applied_transforms.push(TransformEvent::new(
@@ -1365,6 +1427,39 @@ pub fn normalize_essl_stage_with_conventions(
             String::from("vec2 f3d_flip_v(vec2 uv) { return vec2(uv.x, 1.0 - uv.y); }"),
             SourceOrigin::new("<polyfill_flip_v>", 1),
         );
+    }
+
+    // WGSL 1.0 omits `isInf`/`isNan` (Naga 31 rejects `RelationalFunction::IsInf`/`IsNan` on WGSL emit).
+    // Emit exact IEEE-754 `floatBitsToUint` bitcast overloads (immune to GPU fast-math) when called.
+    if counters.isinf_sites > 0 {
+        for helper in [
+            "bool f3d_isinf(float x) { return (floatBitsToUint(x) & 0x7fffffffu) == 0x7f800000u; }",
+            "bvec2 f3d_isinf(vec2 x) { return equal(floatBitsToUint(x) & uvec2(0x7fffffffu), uvec2(0x7f800000u)); }",
+            "bvec3 f3d_isinf(vec3 x) { return equal(floatBitsToUint(x) & uvec3(0x7fffffffu), uvec3(0x7f800000u)); }",
+            "bvec4 f3d_isinf(vec4 x) { return equal(floatBitsToUint(x) & uvec4(0x7fffffffu), uvec4(0x7f800000u)); }",
+        ] {
+            push_syn(
+                &mut out_lines,
+                &mut out_map,
+                String::from(helper),
+                SourceOrigin::new("<polyfill_isinf>", 1),
+            );
+        }
+    }
+    if counters.isnan_sites > 0 {
+        for helper in [
+            "bool f3d_isnan(float x) { return (floatBitsToUint(x) & 0x7fffffffu) > 0x7f800000u; }",
+            "bvec2 f3d_isnan(vec2 x) { return greaterThan(floatBitsToUint(x) & uvec2(0x7fffffffu), uvec2(0x7f800000u)); }",
+            "bvec3 f3d_isnan(vec3 x) { return greaterThan(floatBitsToUint(x) & uvec3(0x7fffffffu), uvec3(0x7f800000u)); }",
+            "bvec4 f3d_isnan(vec4 x) { return greaterThan(floatBitsToUint(x) & uvec4(0x7fffffffu), uvec4(0x7f800000u)); }",
+        ] {
+            push_syn(
+                &mut out_lines,
+                &mut out_map,
+                String::from(helper),
+                SourceOrigin::new("<polyfill_isnan>", 1),
+            );
+        }
     }
 
     // Explicit perspective-divide overloads for `textureProj` / `texture2DProj` (WGSL lacks builtin).
@@ -1935,7 +2030,7 @@ fn is_glsl_type_keyword(s: &str) -> bool {
 }
 
 struct RewriteCtx<'a> {
-    uniforms: &'a BTreeMap<String, UniformBoolInfo>,
+    uniforms: &'a BTreeMap<String, UniformAccessInfo>,
     samplers: &'a BTreeMap<String, SamplerBinding>,
     matrix_inputs: &'a BTreeMap<String, (String, u32)>,
     struct_names: &'a BTreeSet<String>,
@@ -1958,6 +2053,8 @@ struct RewriteCounters {
     texture_proj_sites: usize,
     texture_proj_flipv_sites: usize,
     sampler_param_splits: usize,
+    isinf_sites: usize,
+    isnan_sites: usize,
 }
 
 /// Scans top-level function definitions and prototypes for combined `sampler*` parameters,
@@ -2777,7 +2874,7 @@ fn try_rewrite_expr_token(
         && tok.text == "gl_FragData"
         && tokens.get(i + 1).is_some_and(|t| t.text == "[")
         && let Some(idx_tok) = tokens.get(i + 2)
-        && let Ok(slot) = idx_tok.text.trim_end_matches(['u', 'U']).parse::<u32>()
+        && let Some(slot) = parse_const_u32_literal(&idx_tok.text)
         && tokens.get(i + 3).is_some_and(|t| t.text == "]")
     {
         out.push(Tok { kind: TokKind::Ident, text: format!("pc_fragData_{slot}"), line: tok.line });
@@ -2785,6 +2882,27 @@ fn try_rewrite_expr_token(
     }
 
     let is_call_name = tokens.get(i + 1).is_some_and(|t| t.text == "(");
+
+    // Polyfill WGSL-unsupported `isinf(x)` / `isnan(x)` via IEEE-754 `floatBitsToUint` helpers.
+    if allow_ident_rewrite
+        && is_call_name
+        && matches!(tok.text.as_str(), "isinf" | "isnan")
+        && !scopes.iter().any(|s| s.contains(&tok.text))
+        && let Some(rp) = find_matching(tokens, i + 1, "(", ")")
+    {
+        let helper = if tok.text == "isinf" {
+            counters.isinf_sites += 1;
+            "f3d_isinf"
+        } else {
+            counters.isnan_sites += 1;
+            "f3d_isnan"
+        };
+        out.push(Tok { kind: TokKind::Ident, text: String::from(helper), line: tok.line });
+        out.push(Tok { kind: TokKind::Punct, text: String::from("("), line: tok.line });
+        out.extend(rewrite_expr_slice(&tokens[i + 2..rp], ctx, param_samplers, scopes, counters));
+        out.push(Tok { kind: TokKind::Punct, text: String::from(")"), line: tokens[rp].line });
+        return Some(rp + 1);
+    }
 
     // Calls to user helper functions whose combined sampler* parameters were split.
     if allow_ident_rewrite
@@ -2871,11 +2989,14 @@ fn try_rewrite_expr_token(
             return Some(i + 1);
         }
         if let Some(&info) = ctx.uniforms.get(&tok.text) {
-            if info.kind == UniformBoolKind::None {
-                push_uniform_access(out, &tok.text, &[], UniformBoolKind::None, tok.line);
+            if info.kind == UniformBoolKind::None && info.pad_swizzle.is_none() {
+                push_uniform_access(out, &tok.text, &[], None, UniformBoolKind::None, tok.line);
                 return Some(i + 1);
             }
-            let is_vec = !matches!(info.kind, UniformBoolKind::Scalar);
+            let is_vec = matches!(
+                info.kind,
+                UniformBoolKind::Vec2 | UniformBoolKind::Vec3 | UniformBoolKind::Vec4
+            ) || info.pad_swizzle == Some("xy");
             let max_subscripts = info.array_dims + usize::from(is_vec);
             let mut subscripts: Vec<Vec<Tok>> = Vec::new();
             let mut cursor = i + 1;
@@ -2892,16 +3013,28 @@ fn try_rewrite_expr_token(
                 ));
                 cursor = rb + 1;
             }
-            let effective_kind = if subscripts.len() < info.array_dims {
-                // Unindexed or partially-indexed bool/bvec array (e.g. `flags.length()`).
-                UniformBoolKind::None
+            let (effective_swizzle, effective_kind) = if subscripts.len() < info.array_dims {
+                // Unindexed or partially-indexed array (e.g. `flags.length()`, `w.length()`).
+                (None, UniformBoolKind::None)
             } else if subscripts.len() > info.array_dims {
-                // Extra subscript indexes a component of `bvecN` -> scalar `bool`.
-                UniformBoolKind::Scalar
+                // Extra subscript indexes a component of a vector element directly on `*vec4[i][c]`.
+                let k = if info.kind == UniformBoolKind::None {
+                    UniformBoolKind::None
+                } else {
+                    UniformBoolKind::Scalar
+                };
+                (None, k)
             } else {
-                info.kind
+                (info.pad_swizzle, info.kind)
             };
-            push_uniform_access(out, &tok.text, &subscripts, effective_kind, tok.line);
+            push_uniform_access(
+                out,
+                &tok.text,
+                &subscripts,
+                effective_swizzle,
+                effective_kind,
+                tok.line,
+            );
             return Some(cursor);
         }
         if tokens.get(i + 1).is_some_and(|t| t.text == "[")
@@ -3121,6 +3254,7 @@ fn push_uniform_access(
     out: &mut Vec<Tok>,
     name: &str,
     subscripts: &[Vec<Tok>],
+    pad_swizzle: Option<&str>,
     bool_kind: UniformBoolKind,
     line: u32,
 ) {
@@ -3132,6 +3266,10 @@ fn push_uniform_access(
             out.push(Tok { kind: TokKind::Punct, text: String::from("["), line });
             out.extend_from_slice(idx);
             out.push(Tok { kind: TokKind::Punct, text: String::from("]"), line });
+        }
+        if let Some(sw) = pad_swizzle {
+            out.push(Tok { kind: TokKind::Punct, text: String::from("."), line });
+            out.push(Tok { kind: TokKind::Ident, text: sw.to_string(), line });
         }
     };
     match bool_kind {

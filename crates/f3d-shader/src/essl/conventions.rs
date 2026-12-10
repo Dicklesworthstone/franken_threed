@@ -547,8 +547,13 @@ fn parse_array_len(suffix: Option<&str>) -> Option<u32> {
         let after_lb = rest.strip_prefix('[')?;
         let rb = after_lb.find(']')?;
         let inner = after_lb[..rb].trim().trim_end_matches(['u', 'U']);
+        if inner.is_empty() || inner.starts_with('+') || inner.starts_with('-') {
+            return None;
+        }
         let n = if let Some(hex) = inner.strip_prefix("0x").or_else(|| inner.strip_prefix("0X")) {
             u32::from_str_radix(hex, 16).ok()?
+        } else if inner.len() > 1 && inner.starts_with('0') {
+            u32::from_str_radix(&inner[1..], 8).ok()?
         } else {
             inner.parse::<u32>().ok()?
         };

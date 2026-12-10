@@ -206,7 +206,7 @@ fn parse_u32_flag(args: &[String], i: usize, flag: &str) -> Result<u32, CliError
 }
 
 fn run_compile_essl(args: &[String]) -> Result<String, CliError> {
-    const USAGE: &str = "usage: f3d compile-essl (<vert.glsl> <frag.glsl> | --shaderlib <lib.glsl.js>) [--name <label>] [--chunks-dir <dir>] [--convention webgl|webgpu|neutral] [--projection-adjusted] [--srgb] [--raw] [--glsl3] [--define K[=V]] [--dir-lights N] [--dir-light-shadows N] [--point-lights N] [--point-light-shadows N] [--spot-lights N] [--spot-light-shadows N] [--hemi-lights N] [--clipping-planes N] [--emit-wgsl]";
+    const USAGE: &str = "usage: f3d compile-essl (<vert.glsl> <frag.glsl> | --shaderlib <lib.glsl.js>) [--name <label>] [--chunks-dir <dir>] [--convention webgl|webgpu|neutral] [--projection-adjusted] [--srgb] [--raw] [--glsl3] [--define K[=V]] [--sun-lights N] [--sun-light-shadows N] [--dir-lights N] [--dir-light-shadows N] [--point-lights N] [--point-light-shadows N] [--spot-lights N] [--spot-light-shadows N] [--rect-area-lights N] [--hemi-lights N] [--clipping-planes N] [--emit-wgsl]";
 
     let mut shaderlib_path: Option<String> = None;
     let mut positionals: Vec<String> = Vec::new();
@@ -219,8 +219,18 @@ fn run_compile_essl(args: &[String]) -> Result<String, CliError> {
     let mut emit_wgsl = false;
 
     let mut i = 0usize;
+    let mut after_double_dash = false;
     while i < args.len() {
+        if after_double_dash {
+            positionals.push(args[i].clone());
+            i += 1;
+            continue;
+        }
         match args[i].as_str() {
+            "--" => {
+                after_double_dash = true;
+                i += 1;
+            }
             "--shaderlib" => {
                 let Some(val) = args.get(i + 1) else {
                     return Err(CliError::Usage(String::from(
@@ -310,6 +320,15 @@ fn run_compile_essl(args: &[String]) -> Result<String, CliError> {
                 }
                 i += 2;
             }
+            "--sun-lights" => {
+                opts.light_nums.num_sun_lights = parse_u32_flag(args, i, "--sun-lights")?;
+                i += 2;
+            }
+            "--sun-light-shadows" => {
+                opts.light_nums.num_sun_light_shadows =
+                    parse_u32_flag(args, i, "--sun-light-shadows")?;
+                i += 2;
+            }
             "--dir-lights" => {
                 opts.light_nums.num_dir_lights = parse_u32_flag(args, i, "--dir-lights")?;
                 i += 2;
@@ -339,6 +358,11 @@ fn run_compile_essl(args: &[String]) -> Result<String, CliError> {
                     opts.light_nums.num_spot_light_coords.max(n);
                 i += 2;
             }
+            "--rect-area-lights" => {
+                opts.light_nums.num_rect_area_lights =
+                    parse_u32_flag(args, i, "--rect-area-lights")?;
+                i += 2;
+            }
             "--hemi-lights" => {
                 opts.light_nums.num_hemi_lights = parse_u32_flag(args, i, "--hemi-lights")?;
                 i += 2;
@@ -353,7 +377,7 @@ fn run_compile_essl(args: &[String]) -> Result<String, CliError> {
                 emit_wgsl = true;
                 i += 1;
             }
-            other if other.starts_with("--") => {
+            other if other.starts_with('-') && other.len() > 1 => {
                 return Err(CliError::Usage(format!("unknown flag '{other}'")));
             }
             positional => {
@@ -814,7 +838,7 @@ fn help_text() -> String {
          USAGE:\n\
            f3d inspect [--preset parity|studio|cinematic]\n\
            f3d verify-shader [--features lit,pbr,normal-map,tangent,instancing,...]\n\
-           f3d compile-essl (<vert.glsl> <frag.glsl> | --shaderlib <lib.glsl.js>) [--name <label>] [--chunks-dir <dir>] [--convention webgl|webgpu|neutral] [--projection-adjusted] [--srgb] [--raw] [--glsl3] [--define K[=V]] [--dir-lights N] [--dir-light-shadows N] [--point-lights N] [--point-light-shadows N] [--spot-lights N] [--spot-light-shadows N] [--hemi-lights N] [--clipping-planes N] [--emit-wgsl]\n\
+           f3d compile-essl (<vert.glsl> <frag.glsl> | --shaderlib <lib.glsl.js>) [--name <label>] [--chunks-dir <dir>] [--convention webgl|webgpu|neutral] [--projection-adjusted] [--srgb] [--raw] [--glsl3] [--define K[=V]] [--sun-lights N] [--sun-light-shadows N] [--dir-lights N] [--dir-light-shadows N] [--point-lights N] [--point-light-shadows N] [--spot-lights N] [--spot-light-shadows N] [--rect-area-lights N] [--hemi-lights N] [--clipping-planes N] [--emit-wgsl]\n\
            f3d lower-toon [--variant regular|instanced|instanced-color|gradient-map] [--dir-lights 0..=4] [--linear] [--single-sided] [--custom-node <Class>] [--emit-wgsl]\n\
            f3d inspect-glb <path.glb>\n\
            f3d conformance\n\
@@ -1096,6 +1120,10 @@ mod tests {
         ));
         assert!(matches!(
             run_cli(["compile-essl", "--shaderlib", "--srgb"]),
+            Err(CliError::Usage(_))
+        ));
+        assert!(matches!(
+            run_cli(["compile-essl", "-z", vpath.to_str().unwrap()]),
             Err(CliError::Usage(_))
         ));
         let _ = fs::remove_file(&vpath);
