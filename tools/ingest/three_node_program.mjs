@@ -92,7 +92,7 @@ function inspectLegacyCompileHook(material) {
       primitive && (!Object.hasOwn(primitive, 'value') || primitive.value != null))
     fail('HOOK', 'Custom material hook stringification requires the source program cache-key lifecycle');
 }
-const SLOTS = new Set(['colorNode', 'positionNode', 'vertexNode', 'fragmentNode', 'opacityNode', 'alphaTestNode', 'outputNode', 'mrtNode', 'aoNode', 'depthNode', 'lightsNode', 'geometryNode',
+const SLOTS = new Set(['colorNode', 'positionNode', 'vertexNode', 'fragmentNode', 'opacityNode', 'alphaTestNode', 'maskNode', 'outputNode', 'mrtNode', 'aoNode', 'depthNode', 'lightsNode', 'geometryNode',
   'backdropNode', 'backdropAlphaNode']);
 const SPRITE_SLOTS = new Set(['rotationNode', 'scaleNode']);
 const POINT_SLOTS = new Set(['sizeNode']);
