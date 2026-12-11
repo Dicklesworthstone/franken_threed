@@ -16,6 +16,7 @@
 //!
 //! Strictly `#![forbid(unsafe_code)]` and `no_std + alloc` compatible.
 
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 use crate::attribute_history::{AttributeHistory, ReplicaUploadResult};
@@ -79,7 +80,7 @@ pub struct MarchingCubesUploadPlanner {
     uv_history: Option<AttributeHistory>,
     color_history: Option<AttributeHistory>,
     residency_generation: u64,
-    last_uploaded_generation: u64,
+    replica_generations: BTreeMap<u32, u64>,
     gpu_allocations_total: u64,
     retain_shadow: bool,
 }
@@ -134,7 +135,7 @@ impl MarchingCubesUploadPlanner {
             uv_history,
             color_history,
             residency_generation: gen_id,
-            last_uploaded_generation: 0,
+            replica_generations: BTreeMap::new(),
             gpu_allocations_total: 0,
             retain_shadow,
         }
@@ -234,33 +235,41 @@ impl MarchingCubesUploadPlanner {
 
         self.position_history.clear_update_ranges();
         self.normal_history.clear_update_ranges();
-        if policy == MarchingCubesUploadPolicy::SourceActiveDrawRange {
-            self.position_history
-                .add_update_range(0, pos_active_bytes.len());
-            self.normal_history
-                .add_update_range(0, norm_active_bytes.len());
+        let skip_empty_active = policy == MarchingCubesUploadPolicy::SourceActiveDrawRange
+            && report.vertex_count == 0;
+        if !skip_empty_active {
+            if policy == MarchingCubesUploadPolicy::SourceActiveDrawRange {
+                self.position_history
+                    .add_update_range(0, pos_active_bytes.len());
+                self.normal_history
+                    .add_update_range(0, norm_active_bytes.len());
+            }
+            self.position_history.request_upload();
+            self.normal_history.request_upload();
         }
-        self.position_history.request_upload();
-        self.normal_history.request_upload();
 
         if let Some(ref mut uv_hist) = self.uv_history {
             let uv_active_bytes = f32_slice_to_le_bytes(self.kernel.active_uvs());
             uv_hist.mutate_cpu_bytes(0, &uv_active_bytes);
             uv_hist.clear_update_ranges();
-            if policy == MarchingCubesUploadPolicy::SourceActiveDrawRange {
-                uv_hist.add_update_range(0, uv_active_bytes.len());
+            if !skip_empty_active {
+                if policy == MarchingCubesUploadPolicy::SourceActiveDrawRange {
+                    uv_hist.add_update_range(0, uv_active_bytes.len());
+                }
+                uv_hist.request_upload();
             }
-            uv_hist.request_upload();
         }
 
         if let Some(ref mut col_hist) = self.color_history {
             let col_active_bytes = f32_slice_to_le_bytes(self.kernel.active_colors());
             col_hist.mutate_cpu_bytes(0, &col_active_bytes);
             col_hist.clear_update_ranges();
-            if policy == MarchingCubesUploadPolicy::SourceActiveDrawRange {
-                col_hist.add_update_range(0, col_active_bytes.len());
+            if !skip_empty_active {
+                if policy == MarchingCubesUploadPolicy::SourceActiveDrawRange {
+                    col_hist.add_update_range(0, col_active_bytes.len());
+                }
+                col_hist.request_upload();
             }
-            col_hist.request_upload();
         }
 
         report
@@ -281,9 +290,14 @@ impl MarchingCubesUploadPlanner {
             active_attr_count += 1;
         }
 
-        let gpu_allocations_this_frame = if self.last_uploaded_generation != self.residency_generation
-        {
-            self.last_uploaded_generation = self.residency_generation;
+        let replica_seen_gen = self
+            .replica_generations
+            .get(&replica_id)
+            .copied()
+            .unwrap_or(0);
+        let gpu_allocations_this_frame = if replica_seen_gen != self.residency_generation {
+            self.replica_generations
+                .insert(replica_id, self.residency_generation);
             self.gpu_allocations_total = self
                 .gpu_allocations_total
                 .saturating_add(u64::from(active_attr_count));

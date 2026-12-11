@@ -97,6 +97,8 @@ pub enum BvhRebuildReason {
     SahDegradationExceeded,
     /// Previously empty/degenerate tree gained non-zero bounds.
     DegenerateInitialCost,
+    /// Refit encountered non-finite or empty bounds requiring full re-classification/rebuild.
+    InvalidRefitBounds,
 }
 
 /// Structural metrics reported by [`SceneBvh`] build and refit operations (`evidence/06.5/`).
@@ -188,12 +190,12 @@ fn axis_val(v: Vector3, axis: usize) -> f64 {
 ///
 /// Exact edge handling for zero-direction components (IEEE-754 `1.0 / 0.0 = +-inf`).
 #[inline]
-fn ray_intersects_aabb_interval(ray: &Ray, b: &Box3, near: f64, far: f64) -> Option<(f64, f64)> {
-    if b.is_empty() {
+fn ray_intersects_aabb_interval(ray: &Ray, b: &Box3, t_near: f64, t_far: f64) -> Option<(f64, f64)> {
+    if b.is_empty() || t_near > t_far || t_near.is_nan() || t_far.is_nan() {
         return None;
     }
-    let mut tmin = near;
-    let mut tmax = far;
+    let mut tmin = t_near;
+    let mut tmax = t_far;
 
     let orig = [ray.origin.x, ray.origin.y, ray.origin.z];
     let dir = [ray.direction.x, ray.direction.y, ray.direction.z];
@@ -224,10 +226,38 @@ fn ray_intersects_aabb_interval(ray: &Ray, b: &Box3, near: f64, far: f64) -> Opt
         }
     }
 
-    if tmax < near || tmin > far {
+    if tmax < t_near || tmin > t_far {
         return None;
     }
     Some((tmin, tmax))
+}
+
+#[inline]
+fn finite_non_empty_box(b: &Box3) -> bool {
+    !b.is_empty()
+        && b.min.x.is_finite()
+        && b.min.y.is_finite()
+        && b.min.z.is_finite()
+        && b.max.x.is_finite()
+        && b.max.y.is_finite()
+        && b.max.z.is_finite()
+}
+
+/// Converts Euclidean `[near, far]` distances along `ray` into parametric `[t_near, t_far]`.
+/// Returns `None` if `ray.direction` has zero/non-finite length or `near > far`.
+#[inline]
+fn ray_parametric_interval(ray: &Ray, near: f64, far: f64) -> Option<(f64, f64)> {
+    let dir_len = ray.direction.length();
+    if dir_len <= 0.0 || !dir_len.is_finite() || near > far || near.is_nan() || far.is_nan() {
+        return None;
+    }
+    let t_near = (near / dir_len).max(0.0);
+    let t_far = if far.is_infinite() {
+        f64::INFINITY
+    } else {
+        far / dir_len
+    };
+    Some((t_near, t_far))
 }
 
 /// Builds a binned-SAH BVH over `prim_bounds`, returning `(nodes, reordered_prim_indices, max_depth)`.
@@ -440,6 +470,7 @@ pub struct SceneBvh {
     prim_indices: Vec<usize>,
     max_depth: usize,
     initial_sah_cost: f64,
+    invalid_refit_bounds: bool,
 }
 
 impl SceneBvh {
@@ -468,6 +499,7 @@ impl SceneBvh {
             prim_indices,
             max_depth,
             initial_sah_cost,
+            invalid_refit_bounds: false,
         }
     }
 
@@ -475,7 +507,9 @@ impl SceneBvh {
     #[must_use]
     pub fn metrics(&self, rebuild_ratio: f64) -> BvhMetrics {
         let sah_cost = compute_sah_cost(&self.nodes);
-        let (rebuild_recommended, rebuild_reason) = if self.nodes.is_empty() {
+        let (rebuild_recommended, rebuild_reason) = if self.invalid_refit_bounds {
+            (true, BvhRebuildReason::InvalidRefitBounds)
+        } else if self.nodes.is_empty() {
             (false, BvhRebuildReason::None)
         } else if self.initial_sah_cost <= 1e-9 && sah_cost > 1e-9 {
             (true, BvhRebuildReason::DegenerateInitialCost)
@@ -499,14 +533,19 @@ impl SceneBvh {
 
     /// Refits world bounds bottom-up in `O(N)` for transform-only updates (`object_id -> new_bounds`).
     ///
-    /// Returns updated [`BvhMetrics`] including whether SAH quality degradation recommends a full rebuild.
+    /// Rejects non-finite/empty refit bounds without poisoning ancestor AABBs and flags
+    /// [`BvhRebuildReason::InvalidRefitBounds`] so callers trigger a full rebuild.
     pub fn refit<F>(&mut self, mut get_updated_bounds: F, rebuild_ratio: f64) -> BvhMetrics
     where
         F: FnMut(u32) -> Option<Box3>,
     {
         for entry in &mut self.indexed {
             if let Some(new_bounds) = get_updated_bounds(entry.object_id) {
-                entry.world_bounds = new_bounds;
+                if finite_non_empty_box(&new_bounds) {
+                    entry.world_bounds = new_bounds;
+                } else {
+                    self.invalid_refit_bounds = true;
+                }
             }
         }
         // Bottom-up refit: post-order reverse scan works because build_binned_sah emits parents before children.
@@ -550,11 +589,13 @@ impl SceneBvh {
             }
         }
 
-        if !self.nodes.is_empty() {
+        if !self.nodes.is_empty()
+            && let Some((t_near, t_far)) = ray_parametric_interval(ray, near, far)
+        {
             let mut stack = vec![0u32];
             while let Some(ni) = stack.pop() {
                 let node = &self.nodes[ni as usize];
-                if ray_intersects_aabb_interval(ray, &node.bounds, near, far).is_none() {
+                if ray_intersects_aabb_interval(ray, &node.bounds, t_near, t_far).is_none() {
                     continue;
                 }
                 if node.prim_count > 0 {
@@ -564,7 +605,7 @@ impl SceneBvh {
                         let obj = &self.indexed[pi];
                         if obj.visible
                             && (obj.layers_mask & layers_mask) != 0
-                            && ray_intersects_aabb_interval(ray, &obj.world_bounds, near, far)
+                            && ray_intersects_aabb_interval(ray, &obj.world_bounds, t_near, t_far)
                                 .is_some()
                         {
                             hits.push((obj.source_order, obj.object_id));
@@ -651,9 +692,27 @@ pub struct TrianglePrim {
 }
 
 impl TrianglePrim {
+    /// Returns true iff all 9 triangle coordinates are finite.
+    #[inline]
+    #[must_use]
+    pub fn has_finite_vertices(&self) -> bool {
+        self.a.x.is_finite()
+            && self.a.y.is_finite()
+            && self.a.z.is_finite()
+            && self.b.x.is_finite()
+            && self.b.y.is_finite()
+            && self.b.z.is_finite()
+            && self.c.x.is_finite()
+            && self.c.y.is_finite()
+            && self.c.z.is_finite()
+    }
+
     /// Computes the tight AABB enclosing this triangle.
     #[must_use]
     pub fn bounds(&self) -> Box3 {
+        if !self.has_finite_vertices() {
+            return Box3::empty();
+        }
         Box3::new(
             Vector3::new(
                 self.a.x.min(self.b.x).min(self.c.x),
@@ -692,9 +751,15 @@ pub struct TriangleBvh {
 }
 
 impl TriangleBvh {
-    /// Builds a binned-SAH [`TriangleBvh`] over `prims`.
+    /// Builds a binned-SAH [`TriangleBvh`] over finite `prims` (dropping non-finite degenerate
+    /// triangles so `NaN`/`inf` vertices can never poison node AABBs while preserving exact
+    /// `canonical_face_index` on every finite triangle).
     #[must_use]
     pub fn build(prims: Vec<TrianglePrim>) -> Self {
+        let prims: Vec<TrianglePrim> = prims
+            .into_iter()
+            .filter(TrianglePrim::has_finite_vertices)
+            .collect();
         let prim_bounds: Vec<Box3> = prims.iter().map(TrianglePrim::bounds).collect();
         let (nodes, prim_indices, max_depth) = build_binned_sah(&prim_bounds);
         Self {
@@ -732,11 +797,14 @@ impl TriangleBvh {
         if self.nodes.is_empty() {
             return hits;
         }
+        let Some((t_near, t_far)) = ray_parametric_interval(ray, near, far) else {
+            return hits;
+        };
 
         let mut stack = vec![0u32];
         while let Some(ni) = stack.pop() {
             let node = &self.nodes[ni as usize];
-            if ray_intersects_aabb_interval(ray, &node.bounds, near, far).is_none() {
+            if ray_intersects_aabb_interval(ray, &node.bounds, t_near, t_far).is_none() {
                 continue;
             }
             if node.prim_count > 0 {

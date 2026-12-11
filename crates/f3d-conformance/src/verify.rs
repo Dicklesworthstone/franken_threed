@@ -576,6 +576,14 @@ pub fn compare_causal_traces(
 
     let mut exp_map: BTreeMap<&str, &CausalEvent> = BTreeMap::new();
     for ev in expected {
+        if ev.id.trim().is_empty() {
+            divergences.push(TraceDivergence {
+                kind: String::from("invalid_event_id"),
+                event_id: ev.id.clone(),
+                detail: String::from("expected trace contains an event with an empty id"),
+            });
+            continue;
+        }
         if exp_map.insert(ev.id.as_str(), ev).is_some() {
             divergences.push(TraceDivergence {
                 kind: String::from("duplicate_event"),
@@ -588,6 +596,14 @@ pub fn compare_causal_traces(
     let mut obs_pos: BTreeMap<&str, usize> = BTreeMap::new();
     let mut obs_map: BTreeMap<&str, &CausalEvent> = BTreeMap::new();
     for (idx, ev) in observed.iter().enumerate() {
+        if ev.id.trim().is_empty() {
+            divergences.push(TraceDivergence {
+                kind: String::from("invalid_event_id"),
+                event_id: ev.id.clone(),
+                detail: String::from("observed trace contains an event with an empty id"),
+            });
+            continue;
+        }
         if obs_map.insert(ev.id.as_str(), ev).is_some() {
             divergences.push(TraceDivergence {
                 kind: String::from("duplicate_event"),
@@ -601,6 +617,9 @@ pub fn compare_causal_traces(
 
     // Missing events, state mismatches, and causal-order edges from expected trace.
     for ev in expected {
+        if ev.id.trim().is_empty() {
+            continue;
+        }
         match obs_map.get(ev.id.as_str()) {
             None => {
                 divergences.push(TraceDivergence {
@@ -667,6 +686,9 @@ pub fn compare_causal_traces(
     // Unexpected extra events in candidate trace.
     let exp_ids: BTreeSet<&str> = exp_map.keys().copied().collect();
     for ev in observed {
+        if ev.id.trim().is_empty() {
+            continue;
+        }
         if !exp_ids.contains(ev.id.as_str()) {
             divergences.push(TraceDivergence {
                 kind: String::from("unexpected_event"),

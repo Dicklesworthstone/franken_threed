@@ -1,0 +1,889 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>FrankenThreeD F3D-07.8 Camera, Projection & Output Conventions</title>
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "/upstream/three.js/build/three.module.js"
+    }
+  }
+  </script>
+</head>
+<body>
+<pre id="status">Running F3D-07.8 camera, projection, depth, cube-face, viewport/scissor & output conventions...</pre>
+<canvas id="wgpu-canvas" width="64" height="64"></canvas>
+<canvas id="alpha-premul-canvas" width="16" height="16"></canvas>
+<canvas id="alpha-opaque-canvas" width="16" height="16"></canvas>
+<script type="module">
+import * as THREE from "three";
+
+const statusEl = document.getElementById("status");
+
+// Private WebGL [-1, 1] -> WebGPU [0, 1] clip-Z matrix (NEVER written back to camera.projectionMatrix!)
+const CLIP_Z_GL_TO_WGPU = new THREE.Matrix4().set(
+  1, 0, 0, 0,
+  0, 1, 0, 0,
+  0, 0, 0.5, 0.5,
+  0, 0, 0, 1
+);
+
+function derivePrivateWebGpuProjection(camera) {
+  // Source-convention rule (F3D-07.8 / 15a.4):
+  // - WebGLCoordinateSystem: apply private clip-Z remap ONCE (leaves public projectionMatrix untouched).
+  // - WebGPUCoordinateSystem: apply ZERO remaps (already [0, 1] clip Z).
+  if (camera.coordinateSystem === THREE.WebGLCoordinateSystem) {
+    return {
+      matrix: new THREE.Matrix4().multiplyMatrices(CLIP_Z_GL_TO_WGPU, camera.projectionMatrix),
+      remapCount: 1,
+    };
+  }
+  return {
+    matrix: camera.projectionMatrix.clone(),
+    remapCount: 0,
+  };
+}
+
+function makeReversedPerspectiveWebGpu(fovDeg, aspect, near, far) {
+  // Reversed-Z [1..0] infinite/finite perspective for WebGPU (near -> 1.0, far -> 0.0)
+  const f = 1.0 / Math.tan((fovDeg * Math.PI) / 360.0);
+  const m = new THREE.Matrix4();
+  const invRange = 1.0 / (far - near);
+  // Column-major elements: z_clip = near * (far / (far - near)) + (-z_eye) * (-near / (far - near))
+  // With z_eye = -near => z_clip = near, w = near => z_ndc = 1.0
+  // With z_eye = -far  => z_clip = 0,    w = far  => z_ndc = 0.0
+  m.set(
+    f / aspect, 0, 0, 0,
+    0, f, 0, 0,
+    0, 0, near * invRange, near * far * invRange,
+    0, 0, -1, 0
+  );
+  return m;
+}
+
+async function readbackTextureRGBA(device, texture, width, height, format) {
+  const bytesPerRow = Math.ceil((width * 4) / 256) * 256;
+  const staging = device.createBuffer({
+    size: bytesPerRow * height,
+    usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+  });
+  const enc = device.createCommandEncoder();
+  enc.copyTextureToBuffer(
+    { texture },
+    { buffer: staging, bytesPerRow, rowsPerImage: height },
+    { width, height, depthOrArrayLayers: 1 }
+  );
+  device.queue.submit([enc.finish()]);
+  await staging.mapAsync(GPUMapMode.READ);
+  const raw = new Uint8Array(staging.getMappedRange().slice(0));
+  staging.unmap();
+  staging.destroy();
+
+  const rgba = new Uint8Array(width * height * 4);
+  const isBgra = format === "bgra8unorm" || format === "bgra8unorm-srgb";
+  for (let y = 0; y < height; y++) {
+    const rowOff = y * bytesPerRow;
+    const dstOff = y * width * 4;
+    for (let x = 0; x < width; x++) {
+      const s = rowOff + x * 4;
+      const d = dstOff + x * 4;
+      if (isBgra) {
+        rgba[d + 0] = raw[s + 2];
+        rgba[d + 1] = raw[s + 1];
+        rgba[d + 2] = raw[s + 0];
+        rgba[d + 3] = raw[s + 3];
+      } else {
+        rgba[d + 0] = raw[s + 0];
+        rgba[d + 1] = raw[s + 1];
+        rgba[d + 2] = raw[s + 2];
+        rgba[d + 3] = raw[s + 3];
+      }
+    }
+  }
+  return rgba;
+}
+
+function maxPixelError(a, b) {
+  let maxErr = 0;
+  for (let i = 0; i < a.length; i++) {
+    const d = Math.abs(a[i] - b[i]);
+    if (d > maxErr) maxErr = d;
+  }
+  return maxErr;
+}
+
+const CHECKER_WGSL = /* wgsl */ `
+struct Uniforms {
+  mvp: mat4x4<f32>,
+  apply_srgb: u32,
+  _p0: u32,
+  _p1: u32,
+  _p2: u32,
+}
+@group(0) @binding(0) var<uniform> u: Uniforms;
+
+struct VsOut {
+  @builtin(position) pos: vec4<f32>,
+  @location(0) uv: vec2<f32>,
+}
+
+@vertex
+fn vs_main(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>) -> VsOut {
+  var out: VsOut;
+  out.pos = u.mvp * vec4<f32>(pos, 1.0);
+  out.uv = uv;
+  return out;
+}
+
+fn linear_to_srgb_ch(c: f32) -> f32 {
+  let cl = clamp(c, 0.0, 1.0);
+  if (cl <= 0.0031308) {
+    return cl * 12.92;
+  }
+  return 1.055 * pow(cl, 1.0 / 2.4) - 0.055;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+  let cx = u32(floor(in.uv.x * 4.0));
+  let cy = u32(floor(in.uv.y * 4.0));
+  let even = ((cx + cy) & 1u) == 0u;
+  // Linear RGB values: distinct enough to test linear-vs-sRGB output conversion cleanly
+  let lin = select(vec3<f32>(0.04, 0.18, 0.55), vec3<f32>(0.50, 0.20, 0.05), even);
+  if (u.apply_srgb != 0u) {
+    return vec4<f32>(
+      linear_to_srgb_ch(lin.r),
+      linear_to_srgb_ch(lin.g),
+      linear_to_srgb_ch(lin.b),
+      1.0
+    );
+  }
+  return vec4<f32>(lin, 1.0);
+}
+`;
+
+// 1 & 2: Public projectionMatrix invariance + Same camera to RenderTarget & Canvas + sRGB vs linear conversion
+async function testProjectionAndCanvasVsRt(device) {
+  const width = 64;
+  const height = 64;
+
+  // Quad centered at z = -4.0 spanning [-2, 2] x [-2, 2]
+  const quadVerts = new Float32Array([
+    -2, -2, -4, 0, 0,
+     2, -2, -4, 1, 0,
+     2,  2, -4, 1, 1,
+    -2,  2, -4, 0, 1,
+  ]);
+  const quadIdx = new Uint16Array([0, 1, 2, 0, 2, 3]);
+  const vBuf = device.createBuffer({ size: quadVerts.byteLength, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
+  const iBuf = device.createBuffer({ size: quadIdx.byteLength, usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST });
+  device.queue.writeBuffer(vBuf, 0, quadVerts);
+  device.queue.writeBuffer(iBuf, 0, quadIdx);
+
+  const camWebGl = new THREE.PerspectiveCamera(60, 1.0, 0.5, 100.0);
+  camWebGl.coordinateSystem = THREE.WebGLCoordinateSystem;
+  camWebGl.updateProjectionMatrix();
+  camWebGl.updateMatrixWorld(true);
+  const pubWebGlBefore = camWebGl.projectionMatrix.elements.slice();
+
+  const camWebGpu = new THREE.PerspectiveCamera(60, 1.0, 0.5, 100.0);
+  camWebGpu.coordinateSystem = THREE.WebGPUCoordinateSystem;
+  camWebGpu.updateProjectionMatrix();
+  camWebGpu.updateMatrixWorld(true);
+  const pubWebGpuBefore = camWebGpu.projectionMatrix.elements.slice();
+
+  const privGl = derivePrivateWebGpuProjection(camWebGl);
+  const privGpu = derivePrivateWebGpuProjection(camWebGpu);
+
+  const mod = device.createShaderModule({ code: CHECKER_WGSL });
+  const makePipe = (format) =>
+    device.createRenderPipeline({
+      layout: "auto",
+      vertex: {
+        module: mod,
+        entryPoint: "vs_main",
+        buffers: [
+          {
+            arrayStride: 20,
+            attributes: [
+              { shaderLocation: 0, offset: 0, format: "float32x3" },
+              { shaderLocation: 1, offset: 12, format: "float32x2" },
+            ],
+          },
+        ],
+      },
+      fragment: { module: mod, entryPoint: "fs_main", targets: [{ format }] },
+      primitive: { topology: "triangle-list" },
+    });
+
+  const rtFormat = "rgba8unorm";
+  const rtPipe = makePipe(rtFormat);
+  const renderToTarget = async (projMat, applySrgb) => {
+    const tex = device.createTexture({
+      size: [width, height, 1],
+      format: rtFormat,
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+    });
+    const uBuf = device.createBuffer({ size: 80, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    const data = new ArrayBuffer(80);
+    new Float32Array(data, 0, 16).set(projMat.elements);
+    new Uint32Array(data, 64, 4).set([applySrgb ? 1 : 0, 0, 0, 0]);
+    device.queue.writeBuffer(uBuf, 0, data);
+
+    const bg = device.createBindGroup({
+      layout: rtPipe.getBindGroupLayout(0),
+      entries: [{ binding: 0, resource: { buffer: uBuf } }],
+    });
+    const enc = device.createCommandEncoder();
+    const pass = enc.beginRenderPass({
+      colorAttachments: [
+        { view: tex.createView(), loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 1 } },
+      ],
+    });
+    pass.setPipeline(rtPipe);
+    pass.setBindGroup(0, bg);
+    pass.setVertexBuffer(0, vBuf);
+    pass.setIndexBuffer(iBuf, "uint16");
+    pass.drawIndexed(6);
+    pass.end();
+    device.queue.submit([enc.finish()]);
+    const rgba = await readbackTextureRGBA(device, tex, width, height, rtFormat);
+    tex.destroy();
+    uBuf.destroy();
+    return rgba;
+  };
+
+  const rtFromGlCamSrgb = await renderToTarget(privGl.matrix, true);
+  const rtFromGpuCamSrgb = await renderToTarget(privGpu.matrix, true);
+  const rtFromGlCamLinear = await renderToTarget(privGl.matrix, false);
+
+  // Render exact same camera to live WebGPU <canvas> with COPY_SRC readback!
+  const canvas = document.getElementById("wgpu-canvas");
+  const ctx = canvas.getContext("webgpu");
+  const canvasFormat = navigator.gpu.getPreferredCanvasFormat();
+  ctx.configure({
+    device,
+    format: canvasFormat,
+    usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+    alphaMode: "opaque",
+  });
+  const canvasPipe = makePipe(canvasFormat);
+  const canvasTex = ctx.getCurrentTexture();
+  {
+    const uBuf = device.createBuffer({ size: 80, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    const data = new ArrayBuffer(80);
+    new Float32Array(data, 0, 16).set(privGl.matrix.elements);
+    new Uint32Array(data, 64, 4).set([1, 0, 0, 0]); // sRGB output encoding for canvas
+    device.queue.writeBuffer(uBuf, 0, data);
+    const bg = device.createBindGroup({
+      layout: canvasPipe.getBindGroupLayout(0),
+      entries: [{ binding: 0, resource: { buffer: uBuf } }],
+    });
+    const enc = device.createCommandEncoder();
+    const pass = enc.beginRenderPass({
+      colorAttachments: [
+        { view: canvasTex.createView(), loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 1 } },
+      ],
+    });
+    pass.setPipeline(canvasPipe);
+    pass.setBindGroup(0, bg);
+    pass.setVertexBuffer(0, vBuf);
+    pass.setIndexBuffer(iBuf, "uint16");
+    pass.drawIndexed(6);
+    pass.end();
+    device.queue.submit([enc.finish()]);
+    uBuf.destroy();
+  }
+  const canvasRgba = await readbackTextureRGBA(device, canvasTex, width, height, canvasFormat);
+
+  vBuf.destroy();
+  iBuf.destroy();
+
+  // Assert public projectionMatrix NEVER overwritten!
+  const pubWebGlAfter = camWebGl.projectionMatrix.elements;
+  const pubWebGpuAfter = camWebGpu.projectionMatrix.elements;
+  const webglProjUnchanged = pubWebGlBefore.every((v, idx) => Object.is(v, pubWebGlAfter[idx]));
+  const webgpuProjUnchanged = pubWebGpuBefore.every((v, idx) => Object.is(v, pubWebGpuAfter[idx]));
+  const glVsGpuErr = maxPixelError(rtFromGlCamSrgb, rtFromGpuCamSrgb);
+  const canvasVsRtErr = maxPixelError(canvasRgba, rtFromGlCamSrgb);
+  const linearVsSrgbDiff = maxPixelError(rtFromGlCamLinear, rtFromGlCamSrgb);
+
+  return [
+    {
+      case: "projection_invariance_single_remap_rule",
+      target: "rt",
+      face: null,
+      max_err: glVsGpuErr,
+      webgl_remap_count: privGl.remapCount,
+      webgpu_remap_count: privGpu.remapCount,
+      webgl_public_proj_unchanged: webglProjUnchanged,
+      webgpu_public_proj_unchanged: webgpuProjUnchanged,
+      passed:
+        webglProjUnchanged &&
+        webgpuProjUnchanged &&
+        privGl.remapCount === 1 &&
+        privGpu.remapCount === 0 &&
+        glVsGpuErr === 0,
+    },
+    {
+      case: "same_camera_canvas_vs_rt_and_output_conversion",
+      target: "canvas",
+      face: null,
+      max_err: canvasVsRtErr,
+      canvas_format: canvasFormat,
+      linear_vs_srgb_distinct_diff: linearVsSrgbDiff,
+      passed: canvasVsRtErr <= 1 && linearVsSrgbDiff >= 40,
+    },
+  ];
+}
+
+// 3: Reversed depth & Logarithmic depth at extreme far/near ratio (0.1 .. 1e6)
+async function testDepthModes(device) {
+  const width = 16;
+  const height = 16;
+
+  // Back red plane at z = -50000, front green/cyan plane at z = -49990
+  const makePlaneVerts = (z) =>
+    new Float32Array([
+      -100000, -100000, z,
+       100000, -100000, z,
+       100000,  100000, z,
+      -100000, -100000, z,
+       100000,  100000, z,
+      -100000,  100000, z,
+    ]);
+  const backBuf = device.createBuffer({ size: 72, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
+  const frontBuf = device.createBuffer({ size: 72, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
+  device.queue.writeBuffer(backBuf, 0, makePlaneVerts(-50000.0));
+  device.queue.writeBuffer(frontBuf, 0, makePlaneVerts(-49990.0));
+
+  const depthTex = device.createTexture({
+    size: [width, height, 1],
+    format: "depth32float",
+    usage: GPUTextureUsage.RENDER_ATTACHMENT,
+  });
+  const colorTex = device.createTexture({
+    size: [width, height, 1],
+    format: "rgba8unorm",
+    usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+  });
+
+  // 3a. Reversed depth (near -> 1.0, far -> 0.0, depthCompare = "greater", clear = 0.0)
+  const REV_WGSL = /* wgsl */ `
+struct U { proj: mat4x4<f32>, color: vec4<f32> }
+@group(0) @binding(0) var<uniform> u: U;
+@vertex fn vs(@location(0) p: vec3<f32>) -> @builtin(position) vec4<f32> {
+  return u.proj * vec4<f32>(p, 1.0);
+}
+@fragment fn fs() -> @location(0) vec4<f32> { return u.color; }
+`;
+  const revMod = device.createShaderModule({ code: REV_WGSL });
+  const revPipe = device.createRenderPipeline({
+    layout: "auto",
+    vertex: {
+      module: revMod,
+      entryPoint: "vs",
+      buffers: [{ arrayStride: 12, attributes: [{ shaderLocation: 0, offset: 0, format: "float32x3" }] }],
+    },
+    fragment: { module: revMod, entryPoint: "fs", targets: [{ format: "rgba8unorm" }] },
+    depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "greater" },
+  });
+  const revProj = makeReversedPerspectiveWebGpu(60, 1.0, 0.1, 1e6);
+  const makeDrawU = (proj, color) => {
+    const b = device.createBuffer({ size: 80, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    const f = new Float32Array(20);
+    f.set(proj.elements, 0);
+    f.set(color, 16);
+    device.queue.writeBuffer(b, 0, f);
+    return b;
+  };
+  const uBackRev = makeDrawU(revProj, [1, 0, 0, 1]);
+  const uFrontRev = makeDrawU(revProj, [0, 1, 0, 1]);
+  {
+    // Draw FRONT first, then BACK second -> with reversed-depth greater test, FRONT green MUST survive!
+    const bgFront = device.createBindGroup({ layout: revPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uFrontRev } }] });
+    const bgBack = device.createBindGroup({ layout: revPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBackRev } }] });
+    const enc = device.createCommandEncoder();
+    const pass = enc.beginRenderPass({
+      colorAttachments: [{ view: colorTex.createView(), loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 1 } }],
+      depthStencilAttachment: { view: depthTex.createView(), depthClearValue: 0.0, depthLoadOp: "clear", depthStoreOp: "store" },
+    });
+    pass.setPipeline(revPipe);
+    pass.setBindGroup(0, bgFront);
+    pass.setVertexBuffer(0, frontBuf);
+    pass.draw(6);
+    pass.setBindGroup(0, bgBack);
+    pass.setVertexBuffer(0, backBuf);
+    pass.draw(6);
+    pass.end();
+    device.queue.submit([enc.finish()]);
+  }
+  const revRgba = await readbackTextureRGBA(device, colorTex, width, height, "rgba8unorm");
+  const revCenter = Array.from(revRgba.subarray((8 * width + 8) * 4, (8 * width + 8) * 4 + 4));
+
+  // 3b. Logarithmic depth (pinned r186 formula: log2(1.0 + gl_Position.w) * logDepthBufFC * 0.5)
+  const LOG_WGSL = /* wgsl */ `
+struct U { proj: mat4x4<f32>, color: vec4<f32>, params: vec4<f32> }
+@group(0) @binding(0) var<uniform> u: U;
+struct VsOut {
+  @builtin(position) pos: vec4<f32>,
+  @location(0) frag_depth: f32,
+}
+@vertex fn vs(@location(0) p: vec3<f32>) -> VsOut {
+  var o: VsOut;
+  o.pos = u.proj * vec4<f32>(p, 1.0);
+  o.frag_depth = 1.0 + o.pos.w;
+  return o;
+}
+struct FsOut {
+  @location(0) color: vec4<f32>,
+  @builtin(frag_depth) depth: f32,
+}
+@fragment fn fs(in: VsOut) -> FsOut {
+  var o: FsOut;
+  o.color = u.color;
+  o.depth = log2(in.frag_depth) * u.params.x * 0.5;
+  return o;
+}
+`;
+  const logMod = device.createShaderModule({ code: LOG_WGSL });
+  const logPipe = device.createRenderPipeline({
+    layout: "auto",
+    vertex: {
+      module: logMod,
+      entryPoint: "vs",
+      buffers: [{ arrayStride: 12, attributes: [{ shaderLocation: 0, offset: 0, format: "float32x3" }] }],
+    },
+    fragment: { module: logMod, entryPoint: "fs", targets: [{ format: "rgba8unorm" }] },
+    depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "less" },
+  });
+  const camLog = new THREE.PerspectiveCamera(60, 1.0, 0.1, 1e6);
+  camLog.coordinateSystem = THREE.WebGPUCoordinateSystem;
+  camLog.updateProjectionMatrix();
+  const logDepthBufFC = 2.0 / Math.log2(camLog.far + 1.0);
+  const makeLogU = (color) => {
+    const b = device.createBuffer({ size: 96, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    const f = new Float32Array(24);
+    f.set(camLog.projectionMatrix.elements, 0);
+    f.set(color, 16);
+    f[20] = logDepthBufFC;
+    device.queue.writeBuffer(b, 0, f);
+    return b;
+  };
+  const uFrontLog = makeLogU([0, 1, 1, 1]);
+  const uBackLog = makeLogU([1, 0, 0, 1]);
+  {
+    const bgFront = device.createBindGroup({ layout: logPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uFrontLog } }] });
+    const bgBack = device.createBindGroup({ layout: logPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBackLog } }] });
+    const enc = device.createCommandEncoder();
+    const pass = enc.beginRenderPass({
+      colorAttachments: [{ view: colorTex.createView(), loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 1 } }],
+      depthStencilAttachment: { view: depthTex.createView(), depthClearValue: 1.0, depthLoadOp: "clear", depthStoreOp: "store" },
+    });
+    pass.setPipeline(logPipe);
+    pass.setBindGroup(0, bgFront);
+    pass.setVertexBuffer(0, frontBuf);
+    pass.draw(6);
+    pass.setBindGroup(0, bgBack);
+    pass.setVertexBuffer(0, backBuf);
+    pass.draw(6);
+    pass.end();
+    device.queue.submit([enc.finish()]);
+  }
+  const logRgba = await readbackTextureRGBA(device, colorTex, width, height, "rgba8unorm");
+  const logCenter = Array.from(logRgba.subarray((8 * width + 8) * 4, (8 * width + 8) * 4 + 4));
+
+  backBuf.destroy();
+  frontBuf.destroy();
+  depthTex.destroy();
+  colorTex.destroy();
+  uBackRev.destroy();
+  uFrontRev.destroy();
+  uFrontLog.destroy();
+  uBackLog.destroy();
+
+  const revErr = maxPixelError(revCenter, [0, 255, 0, 255]);
+  const logErr = maxPixelError(logCenter, [0, 255, 255, 255]);
+  return [
+    { case: "reversed_depth_buffer", target: "rt", face: null, max_err: revErr, observed: revCenter, passed: revErr === 0 },
+    { case: "logarithmic_depth_buffer", target: "rt", face: null, max_err: logErr, observed: logCenter, passed: logErr === 0 },
+  ];
+}
+
+// 4: Viewport & Scissor origin convention (Three.js bottom-left -> WebGPU top-left)
+async function testViewportScissorOrigin(device) {
+  const width = 32;
+  const height = 32;
+  const SOLID_WGSL = /* wgsl */ `
+@group(0) @binding(0) var<uniform> color: vec4<f32>;
+@vertex fn vs(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+  var p = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+  return vec4<f32>(p[vid], 0.0, 1.0);
+}
+@fragment fn fs() -> @location(0) vec4<f32> { return color; }
+`;
+  const mod = device.createShaderModule({ code: SOLID_WGSL });
+  const pipe = device.createRenderPipeline({
+    layout: "auto",
+    vertex: { module: mod, entryPoint: "vs" },
+    fragment: { module: mod, entryPoint: "fs", targets: [{ format: "rgba8unorm" }] },
+  });
+  const target = device.createTexture({
+    size: [width, height, 1],
+    format: "rgba8unorm",
+    usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+  });
+
+  // Three.js bottom-left (x, y, w, h) quadrants:
+  const quads = [
+    { name: "bottom-left", gl: [0, 0, 16, 16], color: [1, 0, 0, 1], expectPx: [255, 0, 0, 255], sample: [8, 24] },
+    { name: "bottom-right", gl: [16, 0, 16, 16], color: [0, 1, 0, 1], expectPx: [0, 255, 0, 255], sample: [24, 24] },
+    { name: "top-left", gl: [0, 16, 16, 16], color: [0, 0, 1, 1], expectPx: [0, 0, 255, 255], sample: [8, 8] },
+    { name: "top-right", gl: [16, 16, 16, 16], color: [1, 1, 0, 1], expectPx: [255, 255, 0, 255], sample: [24, 8] },
+  ];
+  const uBufs = quads.map((q) => {
+    const b = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    device.queue.writeBuffer(b, 0, new Float32Array(q.color));
+    return b;
+  });
+
+  const enc = device.createCommandEncoder();
+  const pass = enc.beginRenderPass({
+    colorAttachments: [{ view: target.createView(), loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 1 } }],
+  });
+  pass.setPipeline(pipe);
+  for (let i = 0; i < quads.length; i++) {
+    const [gx, gy, gw, gh] = quads[i].gl;
+    // Canonical Three.js bottom-left -> WebGPU top-left translation:
+    const wgpuY = height - gy - gh;
+    pass.setViewport(gx, wgpuY, gw, gh, 0, 1);
+    pass.setScissorRect(gx, wgpuY, gw, gh);
+    const bg = device.createBindGroup({
+      layout: pipe.getBindGroupLayout(0),
+      entries: [{ binding: 0, resource: { buffer: uBufs[i] } }],
+    });
+    pass.setBindGroup(0, bg);
+    pass.draw(3);
+  }
+  pass.end();
+  device.queue.submit([enc.finish()]);
+
+  const rgba = await readbackTextureRGBA(device, target, width, height, "rgba8unorm");
+  let maxErr = 0;
+  for (const q of quads) {
+    const off = (q.sample[1] * width + q.sample[0]) * 4;
+    const got = [rgba[off], rgba[off + 1], rgba[off + 2], rgba[off + 3]];
+    const err = maxPixelError(got, q.expectPx);
+    if (err > maxErr) maxErr = err;
+  }
+
+  target.destroy();
+  for (const b of uBufs) b.destroy();
+
+  return {
+    case: "viewport_scissor_bottom_left_to_top_left",
+    target: "rt",
+    face: null,
+    max_err: maxErr,
+    passed: maxErr === 0,
+  };
+}
+
+// 5: CubeCamera 6-face orientation capture & cube-sampling verification against pinned r186 CubeCamera
+async function testCubeCameraFaces(device) {
+  const faceSize = 16;
+  const dummyRt = { texture: { generateMipmaps: false } };
+  const cubeCam = new THREE.CubeCamera(0.1, 100.0, dummyRt);
+  cubeCam.coordinateSystem = THREE.WebGPUCoordinateSystem;
+  cubeCam.updateCoordinateSystem();
+  cubeCam.updateMatrixWorld(true);
+
+  // 6 world-space enclosing room faces at +-5 along each axis, each with a distinct pure color:
+  const worldFaces = [
+    { name: "+X", dir: [1, 0, 0], color: [1, 0, 0, 1], expectPx: [255, 0, 0, 255], verts: [5,-5,-5, 5,-5,5, 5,5,5, 5,-5,-5, 5,5,5, 5,5,-5] },
+    { name: "-X", dir: [-1, 0, 0], color: [0, 1, 1, 1], expectPx: [0, 255, 255, 255], verts: [-5,-5,5, -5,-5,-5, -5,5,-5, -5,-5,5, -5,5,-5, -5,5,5] },
+    { name: "+Y", dir: [0, 1, 0], color: [0, 1, 0, 1], expectPx: [0, 255, 0, 255], verts: [-5,5,-5, 5,5,-5, 5,5,5, -5,5,-5, 5,5,5, -5,5,5] },
+    { name: "-Y", dir: [0, -1, 0], color: [1, 0, 1, 1], expectPx: [255, 0, 255, 255], verts: [-5,-5,5, 5,-5,5, 5,-5,-5, -5,-5,5, 5,-5,-5, -5,-5,-5] },
+    { name: "+Z", dir: [0, 0, 1], color: [0, 0, 1, 1], expectPx: [0, 0, 255, 255], verts: [5,-5,5, -5,-5,5, -5,5,5, 5,-5,5, -5,5,5, 5,5,5] },
+    { name: "-Z", dir: [0, 0, -1], color: [1, 1, 0, 1], expectPx: [255, 255, 0, 255], verts: [-5,-5,-5, 5,-5,-5, 5,5,-5, -5,-5,-5, 5,5,-5, -5,5,-5] },
+  ];
+
+  // Pack all 36 vertices (pos3 + color4 = 7 f32 per vertex)
+  const roomData = new Float32Array(36 * 7);
+  let ptr = 0;
+  for (const wf of worldFaces) {
+    for (let v = 0; v < 6; v++) {
+      roomData[ptr++] = wf.verts[v * 3 + 0];
+      roomData[ptr++] = wf.verts[v * 3 + 1];
+      roomData[ptr++] = wf.verts[v * 3 + 2];
+      roomData[ptr++] = wf.color[0];
+      roomData[ptr++] = wf.color[1];
+      roomData[ptr++] = wf.color[2];
+      roomData[ptr++] = wf.color[3];
+    }
+  }
+  const roomBuf = device.createBuffer({ size: roomData.byteLength, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
+  device.queue.writeBuffer(roomBuf, 0, roomData);
+
+  const ROOM_WGSL = /* wgsl */ `
+@group(0) @binding(0) var<uniform> vp: mat4x4<f32>;
+struct Out { @builtin(position) pos: vec4<f32>, @location(0) col: vec4<f32> }
+@vertex fn vs(@location(0) p: vec3<f32>, @location(1) c: vec4<f32>) -> Out {
+  return Out(vp * vec4<f32>(p, 1.0), c);
+}
+@fragment fn fs(in: Out) -> @location(0) vec4<f32> { return in.col; }
+`;
+  const roomMod = device.createShaderModule({ code: ROOM_WGSL });
+  const roomPipe = device.createRenderPipeline({
+    layout: "auto",
+    vertex: {
+      module: roomMod,
+      entryPoint: "vs",
+      buffers: [
+        {
+          arrayStride: 28,
+          attributes: [
+            { shaderLocation: 0, offset: 0, format: "float32x3" },
+            { shaderLocation: 1, offset: 12, format: "float32x4" },
+          ],
+        },
+      ],
+    },
+    fragment: { module: roomMod, entryPoint: "fs", targets: [{ format: "rgba8unorm" }] },
+    primitive: { topology: "triangle-list", cullMode: "none" },
+  });
+
+  const cubeTex = device.createTexture({
+    size: [faceSize, faceSize, 6],
+    format: "rgba8unorm",
+    usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC,
+  });
+
+  // Render all 6 faces using pinned r186 CubeCamera child cameras (exact WebGPUCoordinateSystem cameras!)
+  const camUBufs = [];
+  const enc = device.createCommandEncoder();
+  for (let face = 0; face < 6; face++) {
+    const cam = cubeCam.children[face];
+    cam.coordinateSystem = THREE.WebGPUCoordinateSystem;
+    cam.updateProjectionMatrix();
+    cam.updateMatrixWorld(true);
+    cam.matrixWorldInverse.copy(cam.matrixWorld).invert();
+    const vp = new THREE.Matrix4().multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse);
+    const uBuf = device.createBuffer({ size: 64, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    device.queue.writeBuffer(uBuf, 0, new Float32Array(vp.elements));
+    camUBufs.push(uBuf);
+
+    const bg = device.createBindGroup({
+      layout: roomPipe.getBindGroupLayout(0),
+      entries: [{ binding: 0, resource: { buffer: uBuf } }],
+    });
+    const view = cubeTex.createView({ dimension: "2d", baseArrayLayer: face, arrayLayerCount: 1 });
+    const pass = enc.beginRenderPass({
+      colorAttachments: [{ view, loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 1 } }],
+    });
+    pass.setPipeline(roomPipe);
+    pass.setBindGroup(0, bg);
+    pass.setVertexBuffer(0, roomBuf);
+    pass.draw(36);
+    pass.end();
+  }
+  device.queue.submit([enc.finish()]);
+
+  // Now sample the captured texture_cube<f32> using pinned Three.js WebGPU cube-sampling convention
+  // (WebGPU cube coords negate X when sampling a right-handed Three.js env direction; see Three.js CubeTextureNode)
+  const SAMPLE_WGSL = /* wgsl */ `
+@group(0) @binding(0) var samp: sampler;
+@group(0) @binding(1) var cube_tex: texture_cube<f32>;
+@group(0) @binding(2) var<uniform> sample_dir: vec4<f32>;
+@vertex fn vs(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+  var p = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+  return vec4<f32>(p[vid], 0.0, 1.0);
+}
+@fragment fn fs() -> @location(0) vec4<f32> {
+  // Three.js WebGPU CubeTexture sampling flips X relative to world direction:
+  let dir = vec3<f32>(-sample_dir.x, sample_dir.y, sample_dir.z);
+  return textureSample(cube_tex, samp, dir);
+}
+`;
+  const sampMod = device.createShaderModule({ code: SAMPLE_WGSL });
+  const sampPipe = device.createRenderPipeline({
+    layout: "auto",
+    vertex: { module: sampMod, entryPoint: "vs" },
+    fragment: { module: sampMod, entryPoint: "fs", targets: [{ format: "rgba8unorm" }] },
+  });
+  const sampler = device.createSampler({ magFilter: "nearest", minFilter: "nearest" });
+  const cubeView = cubeTex.createView({ dimension: "cube" });
+  const probeTex = device.createTexture({
+    size: [4, 4, 1],
+    format: "rgba8unorm",
+    usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+  });
+
+  const faceResults = [];
+  for (const wf of worldFaces) {
+    const dirBuf = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    device.queue.writeBuffer(dirBuf, 0, new Float32Array([...wf.dir, 0]));
+    const bg = device.createBindGroup({
+      layout: sampPipe.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: sampler },
+        { binding: 1, resource: cubeView },
+        { binding: 2, resource: { buffer: dirBuf } },
+      ],
+    });
+    const enc2 = device.createCommandEncoder();
+    const pass = enc2.beginRenderPass({
+      colorAttachments: [{ view: probeTex.createView(), loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 1 } }],
+    });
+    pass.setPipeline(sampPipe);
+    pass.setBindGroup(0, bg);
+    pass.draw(3);
+    pass.end();
+    device.queue.submit([enc2.finish()]);
+    const px = await readbackTextureRGBA(device, probeTex, 4, 4, "rgba8unorm");
+    const got = [px[0], px[1], px[2], px[3]];
+    const err = maxPixelError(got, wf.expectPx);
+    dirBuf.destroy();
+    faceResults.push({
+      case: "cube_camera_face_orientation",
+      target: "rt",
+      face: wf.name,
+      max_err: err,
+      observed: got,
+      expected: wf.expectPx,
+      passed: err === 0,
+    });
+  }
+
+  roomBuf.destroy();
+  cubeTex.destroy();
+  probeTex.destroy();
+  for (const b of camUBufs) b.destroy();
+  return faceResults;
+}
+
+// 6: Alpha mode premultiplied vs opaque output
+async function testAlphaModes(device) {
+  const format = navigator.gpu.getPreferredCanvasFormat();
+  const WGSL = /* wgsl */ `
+@group(0) @binding(0) var<uniform> rgba: vec4<f32>;
+@vertex fn vs(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+  var p = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+  return vec4<f32>(p[vid], 0.0, 1.0);
+}
+@fragment fn fs() -> @location(0) vec4<f32> { return rgba; }
+`;
+  const mod = device.createShaderModule({ code: WGSL });
+  const pipe = device.createRenderPipeline({
+    layout: "auto",
+    vertex: { module: mod, entryPoint: "vs" },
+    fragment: { module: mod, entryPoint: "fs", targets: [{ format }] },
+  });
+
+  const runCanvasAlpha = async (canvasId, alphaMode, outColor, expectPx) => {
+    const canvas = document.getElementById(canvasId);
+    const ctx = canvas.getContext("webgpu");
+    ctx.configure({
+      device,
+      format,
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+      alphaMode,
+    });
+    const tex = ctx.getCurrentTexture();
+    const uBuf = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    device.queue.writeBuffer(uBuf, 0, new Float32Array(outColor));
+    const bg = device.createBindGroup({
+      layout: pipe.getBindGroupLayout(0),
+      entries: [{ binding: 0, resource: { buffer: uBuf } }],
+    });
+    const enc = device.createCommandEncoder();
+    const pass = enc.beginRenderPass({
+      colorAttachments: [{ view: tex.createView(), loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 0 } }],
+    });
+    pass.setPipeline(pipe);
+    pass.setBindGroup(0, bg);
+    pass.draw(3);
+    pass.end();
+    device.queue.submit([enc.finish()]);
+    const rgba = await readbackTextureRGBA(device, tex, 16, 16, format);
+    uBuf.destroy();
+    const got = [rgba[0], rgba[1], rgba[2], rgba[3]];
+    const err = maxPixelError(got, expectPx);
+    return {
+      case: `alpha_mode_${alphaMode}`,
+      target: "canvas",
+      face: null,
+      max_err: err,
+      observed: got,
+      expected: expectPx,
+      passed: err <= 1,
+    };
+  };
+
+  // Premultiplied [1.0 * 0.5, 0, 0, 0.5] -> [128, 0, 0, 128]; Opaque [1.0, 0, 0, 1.0] -> [255, 0, 0, 255]
+  return [
+    await runCanvasAlpha("alpha-premul-canvas", "premultiplied", [0.5, 0.0, 0.0, 0.5], [128, 0, 0, 128]),
+    await runCanvasAlpha("alpha-opaque-canvas", "opaque", [1.0, 0.0, 0.0, 1.0], [255, 0, 0, 255]),
+  ];
+}
+
+async function main() {
+  const report = {
+    suite: "f3d-07.8-camera-projection-output-conventions",
+    upstream_release: "r186",
+    upstream_commit: "148ef33ecb6d2502ff796d4554abd1549c95d519",
+    userAgent: navigator.userAgent,
+    webgpuAvailable: Boolean(navigator.gpu),
+    adapterInfo: null,
+    cases: [],
+    uncapturedErrors: 0,
+    passed: false,
+  };
+
+  try {
+    if (!navigator.gpu) throw new Error("navigator.gpu unavailable");
+    const adapter = await navigator.gpu.requestAdapter();
+    if (!adapter) throw new Error("requestAdapter returned null");
+    report.adapterInfo = adapter.info
+      ? {
+          vendor: adapter.info.vendor || "",
+          architecture: adapter.info.architecture || "",
+          device: adapter.info.device || "",
+          description: adapter.info.description || "",
+        }
+      : {};
+    const device = await adapter.requestDevice();
+    device.addEventListener("uncapturederror", () => {
+      report.uncapturedErrors++;
+    });
+
+    report.cases.push(...(await testProjectionAndCanvasVsRt(device)));
+    report.cases.push(...(await testDepthModes(device)));
+    report.cases.push(await testViewportScissorOrigin(device));
+    report.cases.push(...(await testCubeCameraFaces(device)));
+    report.cases.push(...(await testAlphaModes(device)));
+
+    report.passed =
+      report.uncapturedErrors === 0 &&
+      report.cases.length === 13 &&
+      report.cases.every((c) => c.passed);
+
+    device.destroy();
+  } catch (err) {
+    report.error = String(err && err.stack ? err.stack : err);
+    report.passed = false;
+  }
+
+  statusEl.textContent = JSON.stringify(report, null, 2);
+  await fetch("/report", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(report),
+  });
+}
+
+main();
+</script>
+</body>
+</html>

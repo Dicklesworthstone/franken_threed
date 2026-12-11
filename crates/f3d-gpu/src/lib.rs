@@ -39,7 +39,8 @@ pub use fault_lifecycle::{
 };
 pub use indirect_cull::{
     AlphaMode, BucketSummary, CullBucketKey, CullFlag, CullPlan, FrontFaceWinding, GpuCullObject,
-    IndirectBucketPlanner, IndirectDrawSubmission,
+    IndirectBucketPlanner, IndirectDrawSubmission, IndirectFirstInstancePath, IndirectPlanCost,
+    TextureArrayGroup, TextureSlotSpec, group_compatible_texture_slots,
 };
 pub use megabuffer::{MegabufferAllocation, MegabufferError, MegabufferPool, MegabufferStats};
 pub use resources::{

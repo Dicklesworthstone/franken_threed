@@ -39,7 +39,8 @@ fn telemetry_separates_logical_info_from_actual_gpu_work_and_validates_exact_cou
     ring.record_pipeline_creation();
     ring.observe_staging_bytes(8192);
     ring.observe_staging_bytes(2048); // peak stays 8192
-    ring.record_gpu_timestamp_ns(300_000);
+    ring.record_gpu_timestamp_ns(120_000);
+    ring.record_gpu_timestamp_ns(180_000);
 
     let committed = ring.finish_frame();
     if TelemetryRing::<4>::is_compiled_in() {
@@ -74,6 +75,7 @@ fn telemetry_separates_logical_info_from_actual_gpu_work_and_validates_exact_cou
             entry.actual_gpu.gpu_timing,
             GpuTimingSample::Measured {
                 pass_duration_ns: 300_000,
+                measured_passes: 2,
                 quantization_us: Some(100),
             }
         );

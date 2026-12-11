@@ -12,7 +12,10 @@ use std::fmt;
 use std::fs;
 use std::path::Path;
 
-use f3d_assets::parse_glb;
+use f3d_assets::{
+    AssetManifest, AssetRecord, ClosureLimits, ClosureUsageStats, ExternalIndexLock, PathPolicy,
+    UrlReferenceSite, parse_glb, validate_strict_closure,
+};
 use f3d_compiler::{
     BuildReport, CostModelConstants, VisualPresetMode, WorklistOptimizer, build_compiler_report,
     read_ingested_bundle_json,
@@ -30,7 +33,7 @@ use f3d_shader::{
     ToonNodeKind, TransformEvent, compile_essl_program_with_conventions, emit_specialized_pbr_wgsl,
     extract_js_glsl_template, lower_mesh_toon_node_graph,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// All eleven planned workspace crates (Plan §17.1).
 pub const PLANNED_WORKSPACE_CRATES: [&str; 11] = [
@@ -248,6 +251,103 @@ fn run_inspect_graph(args: &[String]) -> Result<String, CliError> {
     }
     serde_json::to_string_pretty(&report)
         .map_err(|e| CliError::CompilerFailed(format!("serialization error: {e}")))
+}
+
+#[derive(Deserialize)]
+struct CheckClosureInput {
+    #[serde(default)]
+    manifest_records: Vec<AssetRecord>,
+    #[serde(default)]
+    url_references: Vec<UrlReferenceSite>,
+    #[serde(default)]
+    external_index_locks: Vec<ExternalIndexLock>,
+    #[serde(default)]
+    limits: ClosureLimits,
+    #[serde(default)]
+    usage: ClosureUsageStats,
+    allowed_roots: Vec<String>,
+    #[serde(default)]
+    file_paths: Vec<String>,
+}
+
+fn run_check_closure(args: &[String]) -> Result<String, CliError> {
+    const USAGE: &str = "usage: f3d check-closure <closure.json> [--format json|text]";
+    let mut input_path: Option<String> = None;
+    let mut format = String::from("json");
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--format" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err(CliError::Usage(String::from("--format requires json|text")));
+                };
+                if val != "json" && val != "text" {
+                    return Err(CliError::Usage(format!(
+                        "invalid --format '{val}' (expected json|text)"
+                    )));
+                }
+                format = val.clone();
+                i += 2;
+            }
+            other if other.starts_with('-') => {
+                return Err(CliError::Usage(format!("unknown flag '{other}'")));
+            }
+            path => {
+                if input_path.is_some() {
+                    return Err(CliError::Usage(String::from(USAGE)));
+                }
+                input_path = Some(path.to_string());
+                i += 1;
+            }
+        }
+    }
+    let Some(path) = input_path else {
+        return Err(CliError::Usage(String::from(USAGE)));
+    };
+    let raw = fs::read_to_string(&path)
+        .map_err(|e| CliError::AssetFailed(format!("failed to read '{path}': {e}")))?;
+    let spec: CheckClosureInput = serde_json::from_str(&raw)
+        .map_err(|e| CliError::AssetFailed(format!("invalid closure JSON '{path}': {e}")))?;
+
+    let mut manifest = AssetManifest::new();
+    for rec in spec.manifest_records {
+        manifest
+            .insert(rec)
+            .map_err(|e| CliError::AssetFailed(format!("invalid manifest record: {e}")))?;
+    }
+    let policy = PathPolicy {
+        allowed_roots: spec.allowed_roots,
+    };
+    let report = validate_strict_closure(
+        &manifest,
+        &spec.url_references,
+        &spec.external_index_locks,
+        &spec.limits,
+        &spec.usage,
+        &policy,
+        &spec.file_paths,
+    );
+
+    let rendered = if format == "text" {
+        let mut out = format!(
+            "closure={} audited_refs={} violations={}\n",
+            if report.closed { "CLOSED" } else { "OPEN" },
+            report.audited_references,
+            report.violations.len()
+        );
+        for v in &report.violations {
+            out.push_str(&format!("  - [{}] {} (hint: {})\n", v.kind, v.detail, v.hint));
+        }
+        out
+    } else {
+        serde_json::to_string_pretty(&report)
+            .map_err(|e| CliError::AssetFailed(format!("serialization error: {e}")))?
+    };
+
+    if !report.closed {
+        return Err(CliError::AssetFailed(rendered));
+    }
+    Ok(rendered)
 }
 
 fn run_explain(args: &[String]) -> Result<String, CliError> {
@@ -1031,6 +1131,7 @@ where
         "compile-essl" => run_compile_essl(&items[1..]),
         "lower-toon" => run_lower_toon(&items[1..]),
         "inspect-graph" => run_inspect_graph(&items[1..]),
+        "check-closure" => run_check_closure(&items[1..]),
         "explain" => run_explain(&items[1..]),
         "verify" => run_verify(&items[1..]),
         "bench" => {
@@ -1190,8 +1291,10 @@ fn help_text() -> String {
            f3d compile-essl (<vert.glsl> <frag.glsl> | --shaderlib <lib.glsl.js>) [--name <label>] [--chunks-dir <dir>] [--convention webgl|webgpu|neutral] [--projection-adjusted] [--srgb] [--raw] [--glsl3] [--define K[=V]] [--sun-lights N] [--sun-light-shadows N] [--dir-lights N] [--dir-light-shadows N] [--point-lights N] [--point-light-shadows N] [--spot-lights N] [--spot-light-shadows N] [--rect-area-lights N] [--hemi-lights N] [--clipping-planes N] [--emit-wgsl]\n\
            f3d lower-toon [--variant regular|instanced|instanced-color|gradient-map] [--dir-lights 0..=4] [--linear] [--single-sided] [--custom-node <Class>] [--emit-wgsl]\n\
            f3d inspect-glb <path.glb>\n\
+           f3d check-closure <closure.json> [--format json|text]\n\
            f3d inspect-graph <bundle.json> [--preset parity|studio|cinematic] [--codegen] [--format json|text]\n\
            f3d explain <report.f3d-report.json>\n\
+           f3d verify <dataset.json> [--lane functional|forced-new-backend|exact] [--format json|jsonl|text] [--out-dir <dir>] [--unscored]\n\
            f3d conformance\n\
            f3d bench analyze <dataset.json> --batch <label> [--protocol <protocol.json>] [--format json|markdown] [--bootstrap N] [--seed U64]\n",
     )
@@ -1864,6 +1967,50 @@ mod tests {
         );
 
         // Clean up temp test files only inside std::env::temp_dir().
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn cli_check_closure_validates_closed_and_refuses_open_packages() {
+        let tmp_dir = std::env::temp_dir().join(format!("f3d_cli_closure_{}", std::process::id()));
+        let _ = fs::create_dir_all(&tmp_dir);
+
+        let closed_json = serde_json::json!({
+            "manifest_records": [{
+                "logical_uri": "models/sponza/Sponza.gltf",
+                "content_hash": "1111222233334444",
+                "media_type": "model/gltf+json",
+                "bytes_len": 1024,
+                "license": "MIT",
+                "provenance": "local://models/sponza/Sponza.gltf",
+                "deps": [],
+                "reachable_via": [{ "file": "app/main.js", "line": 4, "column": 1 }]
+            }],
+            "url_references": [{
+                "span": { "file": "app/main.js", "line": 4, "column": 1 },
+                "class": { "Literal": "models/sponza/Sponza.gltf?v=1" },
+                "is_dynamic_import": false
+            }],
+            "external_index_locks": [],
+            "allowed_roots": ["/dp/app"],
+            "file_paths": ["/dp/app/models/sponza/Sponza.gltf"]
+        });
+        let closed_path = tmp_dir.join("closed.json");
+        fs::write(&closed_path, serde_json::to_string(&closed_json).unwrap()).unwrap();
+        let ok = run_cli(["check-closure", closed_path.to_str().unwrap(), "--format", "text"])
+            .expect("closed package must pass");
+        assert!(ok.contains("closure=CLOSED"));
+
+        let mut open_json = closed_json;
+        open_json["file_paths"] = serde_json::json!(["/dp/app/../../etc/passwd"]);
+        let open_path = tmp_dir.join("open.json");
+        fs::write(&open_path, serde_json::to_string(&open_json).unwrap()).unwrap();
+        let err = run_cli(["check-closure", open_path.to_str().unwrap(), "--format", "text"]);
+        assert!(
+            matches!(err, Err(CliError::AssetFailed(ref msg)) if msg.contains("path_traversal")),
+            "expected path_traversal failure, got {err:?}"
+        );
+
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

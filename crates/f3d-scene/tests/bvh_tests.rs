@@ -334,3 +334,62 @@ fn refit_updates_bounds_and_triggers_sah_degradation_rebuild_heuristic() {
         vec![3, 1, 2]
     );
 }
+
+#[test]
+fn non_unit_ray_interval_and_invalid_refit_or_nan_triangle_bounds_stay_sound() {
+    // Box sits at z in [-6, -4], Euclidean distance from origin (0,0,0) is [4, 6].
+    // With non-unit ray direction (0, 0, -2.5), parametric t is [1.6, 2.4] while Euclidean is [4.0, 6.0].
+    let entries = vec![BvhObjectEntry {
+        object_id: 77,
+        source_order: 0,
+        kind: BvhObjectKind::RecognizedMesh,
+        layers_mask: 1,
+        frustum_culled: true,
+        visible: true,
+        world_bounds: Box3::new(Vector3::new(-1.0, -1.0, -6.0), Vector3::new(1.0, 1.0, -4.0)),
+    }];
+    let mut scene_bvh = SceneBvh::build(&entries);
+    let non_unit_ray = Ray::new(Vector3::new(0.0, 0.0, 0.0), Vector3::new(0.0, 0.0, -2.5));
+    assert_eq!(
+        scene_bvh.query_ray_candidates(&non_unit_ray, 1, 3.5, 6.5),
+        vec![77]
+    );
+    assert!(scene_bvh.query_ray_candidates(&non_unit_ray, 1, 0.1, 3.0).is_empty());
+
+    // Zero-length ray must not panic or match indexed boxes:
+    let zero_ray = Ray::new(Vector3::new(0.0, 0.0, 0.0), Vector3::new(0.0, 0.0, 0.0));
+    assert!(scene_bvh.query_ray_candidates(&zero_ray, 1, 0.0, 100.0).is_empty());
+
+    // TriangleBvh with non-unit ray + a NaN-vertex degenerate triangle mixed in:
+    let tri_bvh = TriangleBvh::build(vec![
+        TrianglePrim {
+            canonical_face_index: 99,
+            a: Vector3::new(f64::NAN, 0.0, -5.0),
+            b: Vector3::new(1.0, 0.0, -5.0),
+            c: Vector3::new(0.0, 1.0, -5.0),
+        },
+        TrianglePrim {
+            canonical_face_index: 12,
+            a: Vector3::new(-2.0, -2.0, -5.0),
+            b: Vector3::new(2.0, -2.0, -5.0),
+            c: Vector3::new(0.0, 2.0, -5.0),
+        },
+    ]);
+    let tri_hits = tri_bvh.intersect_ray(&non_unit_ray, 4.5, 5.5, false);
+    assert_eq!(tri_hits.len(), 1);
+    assert_eq!(tri_hits[0].canonical_face_index, 12);
+    assert!((tri_hits[0].distance - 5.0).abs() < 1e-12);
+
+    // Invalid (NaN/empty) refit bounds must NEVER poison ancestor AABBs and must recommend InvalidRefitBounds:
+    let bad_refit = scene_bvh.refit(
+        |_| Some(Box3::new(Vector3::new(f64::NAN, 0.0, 0.0), Vector3::new(1.0, 1.0, 1.0))),
+        DEFAULT_REBUILD_SAH_RATIO,
+    );
+    assert!(bad_refit.rebuild_recommended);
+    assert_eq!(bad_refit.rebuild_reason, BvhRebuildReason::InvalidRefitBounds);
+    // Existing valid indexed box still hits cleanly (not poisoned by NaN):
+    assert_eq!(
+        scene_bvh.query_ray_candidates(&non_unit_ray, 1, 3.5, 6.5),
+        vec![77]
+    );
+}

@@ -160,6 +160,11 @@ impl AssetManifest {
         }
         let (clean_path, _, _) = split_uri_parts(&record.logical_uri);
         let normalized = normalize_logical_path(clean_path)?;
+        if normalized.is_empty() {
+            return Err(ManifestError::InvalidRecord(String::from(
+                "logical_uri normalizes to an empty path",
+            )));
+        }
         record.logical_uri = normalized.clone();
 
         if let Some(existing) = self.records.get(&normalized) {
@@ -309,7 +314,8 @@ impl<'a> VirtualResourceResolver<'a> {
     }
 
     /// Resolves a sub-resource (e.g. texture referenced inside a `.gltf` or `.mtl`),
-    /// honoring `setResourcePath` when set, otherwise falling back to `parent_logical_uri`'s directory.
+    /// honoring `setResourcePath` when set, otherwise falling back to `parent_logical_uri`'s directory,
+    /// then passing the resolved logical path through `LoadingManager.setURLModifier` (matching r186).
     pub fn resolve_subresource<F>(
         &self,
         parent_logical_uri: &str,
@@ -323,11 +329,12 @@ impl<'a> VirtualResourceResolver<'a> {
             Some(rp) if !rp.is_empty() => join_base_dir(&self.document_base, rp),
             _ => directory_of(parent_logical_uri),
         };
+        let combined = join_loader_prefix(&base, raw_sub_url);
         let modified = match url_modifier {
-            Some(f) => f(raw_sub_url),
-            None => raw_sub_url.to_string(),
+            Some(f) => f(&combined),
+            None => combined,
         };
-        self.resolve_against_base(&base, &modified, raw_sub_url)
+        self.resolve_against_base("", &modified, raw_sub_url)
     }
 
     /// Mirrors `new URL(specifier, import.meta.url)` relative to `importing_module_uri`.

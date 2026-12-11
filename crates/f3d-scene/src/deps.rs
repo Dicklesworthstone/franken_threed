@@ -213,6 +213,8 @@ pub enum StructuralEvent {
 pub struct DirtyBitset {
     words: Vec<u64>,
     dirty_count: usize,
+    min_dirty_word: usize,
+    max_dirty_word: usize,
     any_dirty_words_scanned: usize,
 }
 
@@ -224,6 +226,8 @@ impl DirtyBitset {
         Self {
             words: vec![0u64; word_count],
             dirty_count: 0,
+            min_dirty_word: usize::MAX,
+            max_dirty_word: 0,
             any_dirty_words_scanned: 0,
         }
     }
@@ -246,6 +250,17 @@ impl DirtyBitset {
         let bit = 1u64 << (index & 63);
         if (self.words[word_idx] & bit) == 0 {
             self.words[word_idx] |= bit;
+            if self.dirty_count == 0 {
+                self.min_dirty_word = word_idx;
+                self.max_dirty_word = word_idx;
+            } else {
+                if word_idx < self.min_dirty_word {
+                    self.min_dirty_word = word_idx;
+                }
+                if word_idx > self.max_dirty_word {
+                    self.max_dirty_word = word_idx;
+                }
+            }
             self.dirty_count += 1;
         }
     }
@@ -282,13 +297,15 @@ impl DirtyBitset {
             return 0;
         }
         let mut drained = 0usize;
-        for (wi, word) in self.words.iter_mut().enumerate() {
-            let mut w = *word;
+        let lo = self.min_dirty_word.min(self.words.len());
+        let hi = self.max_dirty_word.min(self.words.len().saturating_sub(1));
+        for wi in lo..=hi {
+            let mut w = self.words[wi];
             if w == 0 {
                 continue;
             }
             self.any_dirty_words_scanned += 1;
-            *word = 0;
+            self.words[wi] = 0;
             let base = wi << 6;
             while w != 0 {
                 let tz = w.trailing_zeros() as usize;
@@ -298,6 +315,8 @@ impl DirtyBitset {
             }
         }
         self.dirty_count = 0;
+        self.min_dirty_word = usize::MAX;
+        self.max_dirty_word = 0;
         drained
     }
 
@@ -446,7 +465,8 @@ impl SemanticDependencyGraph {
     }
 
     /// Records a structural event (insert, remove, reparent, resource layout change)
-    /// and bumps only the affected dependency categories.
+    /// and bumps only the affected dependency categories — removing/inserting/reparenting
+    /// a mesh NEVER falsely invalidates `RenderTargetTopology` or `ShaderPipelines`.
     pub fn record_structural_event(&mut self, event: StructuralEvent) {
         self.structural_events.push(event);
         match event {
@@ -464,7 +484,8 @@ impl SemanticDependencyGraph {
                 self.mark_dirty(idx, DependencyKind::WorldTransform);
             }
             StructuralEvent::Remove { entity } => {
-                self.mark_dirty(entity as usize, DependencyKind::RenderTargetTopology);
+                self.mark_dirty(entity as usize, DependencyKind::GeometryBounds);
+                self.mark_dirty(entity as usize, DependencyKind::ShadowInputs);
             }
             StructuralEvent::ResourceLayoutChange { entity } => {
                 self.mark_dirty(entity as usize, DependencyKind::MaterialProgramIdentity);
@@ -493,6 +514,17 @@ impl SemanticDependencyGraph {
     ///
     /// On a quiet frame across 10,000+ entities, touches **0** entities and **0** bitset words!
     pub fn end_frame_and_drain(&mut self) -> DependencyFrameStats {
+        let mut structural_invalidates_buckets = false;
+        for ev in &self.structural_events {
+            if matches!(
+                ev,
+                StructuralEvent::Insert { .. }
+                    | StructuralEvent::Remove { .. }
+                    | StructuralEvent::Reparent { .. }
+            ) {
+                structural_invalidates_buckets = true;
+            }
+        }
         let mut stats = DependencyFrameStats {
             structural_event_count: self.structural_events.len(),
             ..DependencyFrameStats::default()
@@ -512,7 +544,11 @@ impl SemanticDependencyGraph {
             }
         }
 
-        let mut invalidated_targets: u8 = 0;
+        let mut invalidated_targets: u8 = if structural_invalidates_buckets {
+            DerivedTarget::DrawBuckets.mask()
+        } else {
+            0
+        };
         for target in [
             DerivedTarget::WorldMatrices,
             DerivedTarget::WorldBounds,

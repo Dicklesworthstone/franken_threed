@@ -9,7 +9,9 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::manifest::{AssetManifest, AssetSourceSpan, normalize_logical_path};
+use crate::manifest::{
+    AssetManifest, AssetSourceSpan, normalize_logical_path, split_uri_parts,
+};
 
 /// Classification of a URL or dynamic-import expression discovered during analysis.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -142,26 +144,36 @@ impl CaptureNetworkPolicy {
                 "credentials/cookies forbidden during sandboxed capture for '{url}'"
             ));
         }
+        if url.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+            return CaptureRequestDisposition::Blocked(format!(
+                "whitespace or control characters forbidden in capture URL '{url}'"
+            ));
+        }
 
-        let Some((scheme, rest)) = url.split_once("://") else {
+        let Some((raw_scheme, rest)) = url.split_once("://") else {
             return CaptureRequestDisposition::Blocked(format!(
                 "missing or non-network scheme in '{url}'"
             ));
         };
+        let scheme = raw_scheme.to_ascii_lowercase();
         if scheme != "http" && scheme != "https" {
             return CaptureRequestDisposition::Blocked(format!(
-                "disallowed scheme '{scheme}' in '{url}'"
+                "disallowed scheme '{raw_scheme}' in '{url}'"
             ));
         }
 
-        let authority = rest.split('/').next().unwrap_or("");
-        if authority.contains('@') {
+        // Authority terminates at '/', '?', or '#' per RFC 3986 (prevents `http://127.0.0.1?x=` bypass).
+        let authority_end = rest
+            .find(['/', '?', '#'])
+            .unwrap_or(rest.len());
+        let authority = &rest[..authority_end];
+        if authority.is_empty() || authority.contains('@') || authority.contains('\\') {
             return CaptureRequestDisposition::Blocked(format!(
-                "embedded userinfo credentials forbidden in '{url}'"
+                "empty, backslash-smuggled, or userinfo-bearing authority forbidden in '{url}'"
             ));
         }
         let host = strip_port(authority);
-        let origin = format!("{scheme}://{authority}");
+        let origin = format!("{scheme}://{}", authority.to_ascii_lowercase());
 
         if self.block_private_networks && is_private_or_metadata_host(host) {
             return CaptureRequestDisposition::Blocked(format!(
@@ -169,7 +181,11 @@ impl CaptureNetworkPolicy {
             ));
         }
 
-        if !self.allowed_origins.contains(&origin) {
+        let allowed = self
+            .allowed_origins
+            .iter()
+            .any(|o| o.to_ascii_lowercase() == origin);
+        if !allowed {
             return CaptureRequestDisposition::Blocked(format!(
                 "origin '{origin}' is outside declared project/asset allowlist"
             ));
@@ -206,6 +222,9 @@ impl PathPolicy {
         };
 
         for root in &self.allowed_roots {
+            if root.trim().is_empty() {
+                continue;
+            }
             let root_norm = normalize_logical_path(root)
                 .map_err(|_| format!("invalid allowed root '{root}'"))?;
             let root_canon = if root.starts_with('/') {
@@ -213,7 +232,11 @@ impl PathPolicy {
             } else {
                 root_norm
             };
-            if canonical == root_canon
+            if root_canon == "/" {
+                if canonical.starts_with('/') {
+                    return Ok(canonical);
+                }
+            } else if canonical == root_canon
                 || (canonical.starts_with(&root_canon)
                     && canonical.as_bytes().get(root_canon.len()) == Some(&b'/'))
             {
@@ -325,16 +348,31 @@ pub fn validate_strict_closure(
             });
         }
         for entry in &lock.locked_entries {
-            if manifest.get(entry).is_none() {
-                violations.push(ClosureViolation {
-                    kind: String::from("missing_manifest_asset"),
-                    span: None,
-                    detail: format!(
-                        "locked external index '{}' references entry '{}' missing from AssetManifest",
-                        lock.index_url, entry
-                    ),
-                    hint: String::from("embed all locked external index entries into AssetManifest"),
-                });
+            let (entry_path, _, _) = split_uri_parts(entry);
+            match normalize_logical_path(entry_path) {
+                Ok(norm) if manifest.get(&norm).is_some() => {}
+                Ok(norm) => {
+                    violations.push(ClosureViolation {
+                        kind: String::from("missing_manifest_asset"),
+                        span: None,
+                        detail: format!(
+                            "locked external index '{}' references entry '{}' (normalized '{norm}') missing from AssetManifest",
+                            lock.index_url, entry
+                        ),
+                        hint: String::from("embed all locked external index entries into AssetManifest"),
+                    });
+                }
+                Err(_) => {
+                    violations.push(ClosureViolation {
+                        kind: String::from("path_traversal"),
+                        span: None,
+                        detail: format!(
+                            "locked external index '{}' contains path-escaping entry '{}'",
+                            lock.index_url, entry
+                        ),
+                        hint: String::from("keep locked index entry paths inside logical project root"),
+                    });
+                }
             }
         }
     }
@@ -412,7 +450,8 @@ fn check_manifest_contains(
     span: &AssetSourceSpan,
     violations: &mut Vec<ClosureViolation>,
 ) {
-    match normalize_logical_path(raw_uri) {
+    let (path_only, _, _) = split_uri_parts(raw_uri);
+    match normalize_logical_path(path_only) {
         Ok(norm) => {
             if manifest.get(&norm).is_none() {
                 violations.push(ClosureViolation {
@@ -466,39 +505,195 @@ fn strip_port(authority: &str) -> &str {
 }
 
 fn is_private_or_metadata_host(host: &str) -> bool {
-    let lower = host.to_ascii_lowercase();
-    if lower == "localhost"
+    let trimmed = host.trim_end_matches('.');
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.is_empty()
+        || lower == "localhost"
         || lower.ends_with(".localhost")
         || lower.ends_with(".local")
-        || lower == "[::1]"
-        || lower == "::1"
         || lower == "0.0.0.0"
-        || lower.starts_with("[fe80:")
-        || lower.starts_with("[fc")
-        || lower.starts_with("[fd")
     {
         return true;
     }
 
-    // Parse dotted-quad IPv4 strictly without std::net (no_std compatible).
-    let mut octets = [0u8; 4];
-    let mut count = 0usize;
-    for part in lower.split('.') {
-        if count >= 4 {
-            return false;
-        }
-        let Ok(v) = part.parse::<u8>() else {
-            return false;
-        };
-        octets[count] = v;
-        count += 1;
-    }
-    if count != 4 {
-        return false;
+    if lower.starts_with('[') || lower.contains(':') {
+        return is_private_ipv6(&lower);
     }
 
+    // Reject single-integer decimal/hex/octal IPv4 obfuscations (e.g. 2130706433, 0x7f000001).
+    if let Some(ip_u32) = parse_single_u32_ipv4(&lower) {
+        let octets = ip_u32.to_be_bytes();
+        return is_private_ipv4_octets(octets);
+    }
+
+    // Parse dotted IPv4 (including 2/3-part shorthand and 0x/0-octal forms) conservatively.
+    let parts: Vec<&str> = lower.split('.').collect();
+    if (2..=4).contains(&parts.len()) && parts.iter().all(|p| parse_ipv4_part(p).is_some()) {
+        if parts.len() == 4 {
+            let mut octets = [0u8; 4];
+            for (i, p) in parts.iter().enumerate() {
+                let Some(v) = parse_ipv4_part(p) else {
+                    return false;
+                };
+                if v > 255 {
+                    return true;
+                }
+                octets[i] = v as u8;
+            }
+            return is_private_ipv4_octets(octets);
+        }
+        // Short-form numeric IPv4 (e.g. `127.1`, `10.0.1`) is non-standard and routinely
+        // used to bypass allowlists; resolve its first octet and block private/all ambiguous forms.
+        if let Some(first) = parse_ipv4_part(parts[0])
+            && (first <= 255
+                && is_private_ipv4_octets([first as u8, 0, 0, 0])
+                || first == 169
+                || first == 172
+                || first == 192
+                || first == 100)
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn parse_ipv4_part(part: &str) -> Option<u32> {
+    if part.is_empty() {
+        return None;
+    }
+    if let Some(hex) = part.strip_prefix("0x") {
+        u32::from_str_radix(hex, 16).ok()
+    } else if part.len() > 1 && part.starts_with('0') {
+        u32::from_str_radix(part, 8).ok()
+    } else {
+        part.parse::<u32>().ok()
+    }
+}
+
+fn parse_single_u32_ipv4(host: &str) -> Option<u32> {
+    if host.contains('.') || host.contains(':') {
+        return None;
+    }
+    parse_ipv4_part(host)
+}
+
+fn is_private_ipv6(host_lower: &str) -> bool {
+    let inner = host_lower
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host_lower);
+    // Strip optional zone ID (e.g. `fe80::1%en0`) before parsing; zone IDs only exist on link-local/private scopes.
+    let (addr, has_zone) = match inner.split_once('%') {
+        Some((a, _)) => (a, true),
+        None => (inner, false),
+    };
+    if has_zone {
+        return true;
+    }
+    let Some(h) = parse_ipv6_hextets(addr) else {
+        // Conservatively block malformed IPv6 / colon-bearing host literals.
+        return true;
+    };
+    // Unspecified `::` and loopback `::1`
+    if h[0..7] == [0; 7] && (h[7] == 0 || h[7] == 1) {
+        return true;
+    }
+    // Unique Local Address `fc00::/7`
+    if (h[0] & 0xfe00) == 0xfc00 {
+        return true;
+    }
+    // Link-Local `fe80::/10`
+    if (h[0] & 0xffc0) == 0xfe80 {
+        return true;
+    }
+    // IPv4-mapped `::ffff:0:0/96`, IPv4-compatible `::/96`, or NAT64 `64:ff9b::/96`
+    let embedded_v4 = (h[0..5] == [0; 5] && h[5] == 0xffff)
+        || h[0..6] == [0; 6]
+        || (h[0] == 0x0064 && h[1] == 0xff9b && h[2..6] == [0; 4]);
+    if embedded_v4 {
+        let octets = [
+            (h[6] >> 8) as u8,
+            (h[6] & 0xff) as u8,
+            (h[7] >> 8) as u8,
+            (h[7] & 0xff) as u8,
+        ];
+        return is_private_ipv4_octets(octets);
+    }
+    false
+}
+
+fn parse_ipv6_hextets(addr: &str) -> Option<[u16; 8]> {
+    if addr.is_empty() {
+        return None;
+    }
+    let mut halves = addr.split("::");
+    let left_str = halves.next()?;
+    let right_str = halves.next();
+    if halves.next().is_some() {
+        return None;
+    }
+
+    let parse_side = |s: &str, allow_v4_tail: bool| -> Option<Vec<u16>> {
+        if s.is_empty() {
+            return Some(Vec::new());
+        }
+        let mut out = Vec::new();
+        let parts: Vec<&str> = s.split(':').collect();
+        for (idx, p) in parts.iter().enumerate() {
+            if p.is_empty() {
+                return None;
+            }
+            if allow_v4_tail && idx + 1 == parts.len() && p.contains('.') {
+                let v4: Vec<&str> = p.split('.').collect();
+                if v4.len() != 4 {
+                    return None;
+                }
+                let mut o = [0u8; 4];
+                for (i, seg) in v4.iter().enumerate() {
+                    let v = seg.parse::<u8>().ok()?;
+                    o[i] = v;
+                }
+                out.push(u16::from_be_bytes([o[0], o[1]]));
+                out.push(u16::from_be_bytes([o[2], o[3]]));
+            } else {
+                if p.len() > 4 {
+                    return None;
+                }
+                out.push(u16::from_str_radix(p, 16).ok()?);
+            }
+        }
+        Some(out)
+    };
+
+    let mut out = [0u16; 8];
+    match right_str {
+        None => {
+            let parts = parse_side(left_str, true)?;
+            if parts.len() != 8 {
+                return None;
+            }
+            out.copy_from_slice(&parts);
+        }
+        Some(right) => {
+            let left_parts = parse_side(left_str, false)?;
+            let right_parts = parse_side(right, true)?;
+            if left_parts.len() + right_parts.len() >= 8 {
+                return None;
+            }
+            out[..left_parts.len()].copy_from_slice(&left_parts);
+            let right_start = 8 - right_parts.len();
+            out[right_start..].copy_from_slice(&right_parts);
+        }
+    }
+    Some(out)
+}
+
+fn is_private_ipv4_octets(octets: [u8; 4]) -> bool {
     // 127.0.0.0/8 loopback, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16,
-    // 169.254.0.0/16 link-local / cloud metadata (169.254.169.254), 100.64.0.0/10 CGNAT/Tailscale, 0.0.0.0/8
+    // 169.254.0.0/16 link-local / cloud metadata (169.254.169.254),
+    // 100.64.0.0/10 CGNAT/Tailscale, 0.0.0.0/8
     matches!(
         octets,
         [0, ..]

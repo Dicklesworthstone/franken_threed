@@ -242,12 +242,31 @@ fn t10_4_strict_closure_catches_dynamic_imports_mutable_index_limits_traversal_a
     ));
     for private_url in [
         "http://127.0.0.1:8080/secret",
+        "http://127.0.0.1?x=1",
+        "http://169.254.169.254#meta",
+        "HTTP://localhost./api",
         "http://localhost:3000/api",
         "http://10.0.0.5/internal",
         "http://192.168.1.1/admin",
         "http://172.20.0.1/metrics",
         "http://169.254.169.254/latest/meta-data/",
         "http://100.74.254.33/tailnet",
+        "http://[::1]/loopback",
+        "http://[::]/unspec",
+        "http://[00:0:0:0:0:0:0:1]/expanded-loopback",
+        "http://[fe90::1]/link-local-range",
+        "http://[fd12::1]/ula",
+        "http://[::ffff:127.0.0.1]/mapped-loopback",
+        "http://[::ffff:7f00:1]/mapped-hex",
+        "http://[64:ff9b::169.254.169.254]/nat64-meta",
+        "http://[fe80::1%en0]/zone",
+        "http://2130706433/decimal-loopback",
+        "http://0x7f000001/hex-loopback",
+        "http://0177.0.0.1/octal-loopback",
+        "http://127.1/short-loopback",
+        "https://cdn.example.org\\evil",
+        " https://cdn.example.org/leading-space",
+        "https://cdn.example.org/a\r\nb",
         "https://evil.attacker.invalid/exfil",
     ] {
         assert!(
@@ -258,4 +277,112 @@ fn t10_4_strict_closure_catches_dynamic_imports_mutable_index_limits_traversal_a
             "expected '{private_url}' to be blocked during sandboxed capture"
         );
     }
+
+    // Valid uppercase scheme/host matching allowlist MUST still be allowed:
+    assert_eq!(
+        cap.evaluate_request("HTTPS://CDN.EXAMPLE.ORG/models/Sponza.gltf", false),
+        CaptureRequestDisposition::Allowed
+    );
+}
+
+#[test]
+fn t10_audit_regressions_empty_paths_modifier_order_queries_and_lock_normalization() {
+    let mut manifest = AssetManifest::new();
+    // Empty/degenerate normalized logical URIs MUST be refused:
+    for bad in ["/", "./", "?v=1", "#frag"] {
+        assert!(
+            matches!(
+                manifest.insert(sample_record(bad, "aaaa", "text/plain", 1)),
+                Err(ManifestError::InvalidRecord(_))
+            ),
+            "expected '{bad}' to be rejected"
+        );
+    }
+
+    manifest
+        .insert(sample_record(
+            "models/sponza/Sponza.gltf",
+            "1111222233334444",
+            "model/gltf+json",
+            1024,
+        ))
+        .unwrap();
+    manifest
+        .insert(sample_record(
+            "shared/textures/brick.ktx2",
+            "deadbeef00112233",
+            "image/ktx2",
+            4096,
+        ))
+        .unwrap();
+
+    // VirtualResourceResolver::resolve_subresource must pass base-joined path into url_modifier (r186 order):
+    let resolver =
+        VirtualResourceResolver::new(&manifest, ResolverMode::EmbeddedStandalone, "index.html");
+    let mut observed_modifier_input = String::new();
+    let rewritten = resolver
+        .resolve_subresource(
+            "models/sponza/Sponza.gltf",
+            "textures/brick.ktx2?mip=0",
+            Some(|combined: &str| {
+                observed_modifier_input = combined.to_string();
+                combined.replace("models/sponza/textures/", "shared/textures/")
+            }),
+        )
+        .unwrap();
+    assert_eq!(
+        observed_modifier_input,
+        "models/sponza/textures/brick.ktx2?mip=0"
+    );
+    assert_eq!(rewritten.logical_uri, "shared/textures/brick.ktx2");
+    assert_eq!(rewritten.query.as_deref(), Some("mip=0"));
+
+    // Closure validation strips ?query#fragment on literal refs and normalizes/validates locked_entries:
+    let policy = PathPolicy {
+        allowed_roots: vec!["   ".into(), "/dp/project".into()],
+    };
+    let refs_with_query = vec![UrlReferenceSite {
+        span: AssetSourceSpan {
+            file: "src/app.js".into(),
+            line: 5,
+            column: 1,
+        },
+        class: UrlExprClass::Literal("models/sponza/Sponza.gltf?v=2#root".into()),
+        is_dynamic_import: false,
+    }];
+    let normalized_lock = vec![ExternalIndexLock {
+        index_url: "https://cdn.example.org/index.json".into(),
+        pinned_index_hash: "sha256:123456".into(),
+        locked_entries: vec!["./models/sponza/Sponza.gltf?v=2".into()],
+        leaves_mutable_branch_url: false,
+    }];
+    let ok = validate_strict_closure(
+        &manifest,
+        &refs_with_query,
+        &normalized_lock,
+        &ClosureLimits::default(),
+        &ClosureUsageStats::default(),
+        &policy,
+        &["/dp/project/models/sponza/Sponza.gltf".into()],
+    );
+    assert!(ok.closed, "query-bearing literal & normalized lock must pass: {ok:?}");
+
+    // Path-escaping locked_entries entry MUST be caught as path_traversal:
+    let escaping_lock = vec![ExternalIndexLock {
+        index_url: "https://cdn.example.org/index.json".into(),
+        pinned_index_hash: "sha256:123456".into(),
+        locked_entries: vec!["../../etc/passwd".into()],
+        leaves_mutable_branch_url: false,
+    }];
+    let bad = validate_strict_closure(
+        &manifest,
+        &refs_with_query,
+        &escaping_lock,
+        &ClosureLimits::default(),
+        &ClosureUsageStats::default(),
+        &policy,
+        &[],
+    );
+    assert!(!bad.closed);
+    assert!(bad.violations.iter().any(|v| v.kind == "path_traversal"));
 }

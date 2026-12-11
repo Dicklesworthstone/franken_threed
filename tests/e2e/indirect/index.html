@@ -1,0 +1,538 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>FrankenThreeD F3D-08.6 Portable Indirect Draw Capability Paths</title>
+</head>
+<body>
+<pre id="status">Running F3D-08.6 portable indirect draw capability-path verification...</pre>
+<script type="module">
+const statusEl = document.getElementById("status");
+
+// Exact 64-byte GpuCullObject ABI matching crates/f3d-gpu/src/indirect_cull.rs
+const CULL_OBJECT_STRIDE_U32 = 16; // 64 bytes
+const INDIRECT_ARG_STRIDE_U32 = 5; // 20 bytes
+
+function makeComputeCullWgsl(useNativeFirstInstance) {
+  const firstInstanceExpr = useNativeFirstInstance ? "obj.object_slot" : "0u";
+  return /* wgsl */ `
+struct GpuCullObject {
+  bound_sphere: vec4<f32>,
+  index_count: u32,
+  first_index: u32,
+  base_vertex: i32,
+  bucket_id: u32,
+  object_slot: u32,
+  material_id: u32,
+  flags: u32,
+  lod_threshold: f32,
+  aabb_extent: vec4<f32>,
+}
+
+struct DrawIndexedIndirectArgs {
+  index_count: u32,
+  instance_count: u32,
+  first_index: u32,
+  base_vertex: i32,
+  first_instance: u32,
+}
+
+struct CullStats {
+  active_slots: atomic<u32>,
+  zero_instance_slots: atomic<u32>,
+}
+
+@group(0) @binding(0) var<storage, read> cull_objects: array<GpuCullObject>;
+@group(0) @binding(1) var<storage, read_write> indirect_args: array<DrawIndexedIndirectArgs>;
+@group(0) @binding(2) var<storage, read_write> stats: CullStats;
+
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let idx = gid.x;
+  let obj = cull_objects[idx];
+  let visible_flag = (obj.flags & 1u) != 0u;
+  // Simple frustum X/Y clip test against [-1, 1] NDC bounds
+  let in_frustum =
+    abs(obj.bound_sphere.x) - obj.bound_sphere.w <= 1.0 &&
+    abs(obj.bound_sphere.y) - obj.bound_sphere.w <= 1.0;
+
+  var inst_count = 0u;
+  if (visible_flag && in_frustum) {
+    inst_count = u32(obj.aabb_extent.w);
+    atomicAdd(&stats.active_slots, 1u);
+  } else {
+    atomicAdd(&stats.zero_instance_slots, 1u);
+  }
+
+  indirect_args[idx].index_count = obj.index_count;
+  indirect_args[idx].instance_count = inst_count;
+  indirect_args[idx].first_index = obj.first_index;
+  indirect_args[idx].base_vertex = obj.base_vertex;
+  indirect_args[idx].first_instance = ${firstInstanceExpr};
+}
+`;
+}
+
+function makeRenderWgsl(useNativeFirstInstance) {
+  const bucketBinding = useNativeFirstInstance
+    ? ""
+    : `
+struct BucketBase {
+  object_slot_base: u32,
+  _pad0: u32,
+  _pad1: u32,
+  _pad2: u32,
+}
+@group(0) @binding(1) var<uniform> bucket_base: BucketBase;
+`;
+  const objIdxExpr = useNativeFirstInstance
+    ? "instance_index"
+    : "bucket_base.object_slot_base + instance_index";
+
+  return /* wgsl */ `
+struct ObjectData {
+  offset_scale: vec4<f32>, // xy = center NDC, zw = half-size NDC
+  color: vec4<f32>,
+}
+
+@group(0) @binding(0) var<storage, read> objects: array<ObjectData>;
+${bucketBinding}
+
+struct VsOut {
+  @builtin(position) pos: vec4<f32>,
+  @location(0) color: vec4<f32>,
+}
+
+@vertex
+fn vs_main(
+  @location(0) local_pos: vec2<f32>,
+  @builtin(instance_index) instance_index: u32
+) -> VsOut {
+  let obj = objects[${objIdxExpr}];
+  let ndc = obj.offset_scale.xy + local_pos * obj.offset_scale.zw;
+  var out: VsOut;
+  out.pos = vec4<f32>(ndc, 0.0, 1.0);
+  out.color = obj.color;
+  return out;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+  return in.color;
+}
+`;
+}
+
+function buildSceneData() {
+  // 6 objects across 2 buckets:
+  // Slots 0..3 visible in 4 quadrants (note object_slot = 1..4, non-zero to prove firstInstance/bucketBase!)
+  // Slot 4 hidden via flags=0 (zero-instance slot #1)
+  // Slot 5 outside frustum at x=5.0 (zero-instance slot #2)
+  const objectTable = [
+    // Slot 0 unused sentinel (magenta) so any accidental zero-index bug lights up bright magenta!
+    { offset: [0.0, 0.0], scale: [1.0, 1.0], color: [1.0, 0.0, 1.0, 1.0] },
+    // Slot 1: Top-Left Red
+    { offset: [-0.5, 0.5], scale: [0.4, 0.4], color: [1.0, 0.0, 0.0, 1.0] },
+    // Slot 2: Top-Right Green
+    { offset: [0.5, 0.5], scale: [0.4, 0.4], color: [0.0, 1.0, 0.0, 1.0] },
+    // Slot 3: Bottom-Left Blue
+    { offset: [-0.5, -0.5], scale: [0.4, 0.4], color: [0.0, 0.0, 1.0, 1.0] },
+    // Slot 4: Bottom-Right Yellow
+    { offset: [0.5, -0.5], scale: [0.4, 0.4], color: [1.0, 1.0, 0.0, 1.0] },
+    // Slot 5: Hidden flag (cyan sentinel if erroneously drawn)
+    { offset: [0.0, 0.0], scale: [0.9, 0.9], color: [0.0, 1.0, 1.0, 1.0] },
+    // Slot 6: Out-of-frustum (white sentinel if erroneously drawn)
+    { offset: [5.0, 0.0], scale: [0.2, 0.2], color: [1.0, 1.0, 1.0, 1.0] },
+  ];
+
+  const submissions = [
+    { objectSlot: 1, center: [-0.5, 0.5], radius: 0.4, flags: 1, bucket: 0 },
+    { objectSlot: 2, center: [0.5, 0.5], radius: 0.4, flags: 1, bucket: 0 },
+    { objectSlot: 3, center: [-0.5, -0.5], radius: 0.4, flags: 1, bucket: 0 },
+    { objectSlot: 4, center: [0.5, -0.5], radius: 0.4, flags: 1, bucket: 0 },
+    { objectSlot: 5, center: [0.0, 0.0], radius: 0.4, flags: 0, bucket: 0 }, // hidden
+    { objectSlot: 6, center: [5.0, 0.0], radius: 0.2, flags: 1, bucket: 0 }, // frustum-culled
+  ];
+
+  return { objectTable, submissions };
+}
+
+function packCullObjects(submissions) {
+  const buf = new ArrayBuffer(submissions.length * CULL_OBJECT_STRIDE_U32 * 4);
+  const f32 = new Float32Array(buf);
+  const u32 = new Uint32Array(buf);
+  const i32 = new Int32Array(buf);
+  for (let i = 0; i < submissions.length; i++) {
+    const s = submissions[i];
+    const base = i * CULL_OBJECT_STRIDE_U32;
+    f32[base + 0] = s.center[0];
+    f32[base + 1] = s.center[1];
+    f32[base + 2] = 0.0;
+    f32[base + 3] = s.radius;
+    u32[base + 4] = 6; // index_count (quad = 2 tris)
+    u32[base + 5] = 0; // first_index
+    i32[base + 6] = 0; // base_vertex
+    u32[base + 7] = s.bucket;
+    u32[base + 8] = s.objectSlot;
+    u32[base + 9] = 0; // material_id
+    u32[base + 10] = s.flags;
+    f32[base + 11] = 0.0; // lod_threshold
+    f32[base + 12] = s.radius;
+    f32[base + 13] = s.radius;
+    f32[base + 14] = 0.1;
+    f32[base + 15] = 1.0; // instance_count
+  }
+  return new Uint8Array(buf);
+}
+
+function packObjectTable(objectTable) {
+  const f32 = new Float32Array(objectTable.length * 8);
+  for (let i = 0; i < objectTable.length; i++) {
+    const o = objectTable[i];
+    f32[i * 8 + 0] = o.offset[0];
+    f32[i * 8 + 1] = o.offset[1];
+    f32[i * 8 + 2] = o.scale[0];
+    f32[i * 8 + 3] = o.scale[1];
+    f32[i * 8 + 4] = o.color[0];
+    f32[i * 8 + 5] = o.color[1];
+    f32[i * 8 + 6] = o.color[2];
+    f32[i * 8 + 7] = o.color[3];
+  }
+  return f32;
+}
+
+async function readbackBufferU32(device, src, count) {
+  const bytes = count * 4;
+  const staging = device.createBuffer({
+    size: bytes,
+    usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+  });
+  const enc = device.createCommandEncoder();
+  enc.copyBufferToBuffer(src, 0, staging, 0, bytes);
+  device.queue.submit([enc.finish()]);
+  await staging.mapAsync(GPUMapMode.READ);
+  const out = Array.from(new Uint32Array(staging.getMappedRange().slice(0)));
+  staging.unmap();
+  staging.destroy();
+  return out;
+}
+
+async function readbackTextureRGBA(device, texture, width, height) {
+  const bytesPerRow = Math.ceil((width * 4) / 256) * 256;
+  const staging = device.createBuffer({
+    size: bytesPerRow * height,
+    usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+  });
+  const enc = device.createCommandEncoder();
+  enc.copyTextureToBuffer(
+    { texture },
+    { buffer: staging, bytesPerRow, rowsPerImage: height },
+    { width, height, depthOrArrayLayers: 1 }
+  );
+  device.queue.submit([enc.finish()]);
+  await staging.mapAsync(GPUMapMode.READ);
+  const raw = new Uint8Array(staging.getMappedRange().slice(0));
+  staging.unmap();
+  staging.destroy();
+
+  const rgba = new Uint8Array(width * height * 4);
+  for (let y = 0; y < height; y++) {
+    rgba.set(raw.subarray(y * bytesPerRow, y * bytesPerRow + width * 4), y * width * 4);
+  }
+  return rgba;
+}
+
+async function runIndirectPath(useNativeFirstInstance) {
+  const adapter = await navigator.gpu.requestAdapter();
+  if (!adapter) throw new Error("requestAdapter returned null");
+  const requiredFeatures = useNativeFirstInstance ? ["indirect-first-instance"] : [];
+  const device = await adapter.requestDevice({ requiredFeatures });
+  let uncapturedErrors = 0;
+  device.addEventListener("uncapturederror", () => {
+    uncapturedErrors++;
+  });
+
+  const width = 64;
+  const height = 64;
+  const { objectTable, submissions } = buildSceneData();
+  const slotCount = submissions.length;
+
+  const cullObjectsBytes = packCullObjects(submissions);
+  const cullObjectsBuf = device.createBuffer({
+    size: cullObjectsBytes.byteLength,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+  });
+  device.queue.writeBuffer(cullObjectsBuf, 0, cullObjectsBytes);
+
+  const indirectBuf = device.createBuffer({
+    size: slotCount * INDIRECT_ARG_STRIDE_U32 * 4,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_SRC,
+  });
+
+  const statsBuf = device.createBuffer({
+    size: 8,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+  });
+  device.queue.writeBuffer(statsBuf, 0, new Uint32Array([0, 0]));
+
+  const objectF32 = packObjectTable(objectTable);
+  const objectBuf = device.createBuffer({
+    size: objectF32.byteLength,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+  });
+  device.queue.writeBuffer(objectBuf, 0, objectF32);
+
+  // Unit quad vertices + indices
+  const verts = new Float32Array([-1, -1, 1, -1, 1, 1, -1, 1]);
+  const indices = new Uint16Array([0, 1, 2, 0, 2, 3]);
+  const vBuf = device.createBuffer({ size: verts.byteLength, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
+  const iBuf = device.createBuffer({ size: indices.byteLength, usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST });
+  device.queue.writeBuffer(vBuf, 0, verts);
+  device.queue.writeBuffer(iBuf, 0, indices);
+
+  // Bucket-base dynamic uniform buffer (256-byte aligned slots) for fallback path
+  let bucketBaseBuf = null;
+  if (!useNativeFirstInstance) {
+    const stride = 256;
+    const baseData = new Uint32Array((slotCount * stride) / 4);
+    for (let i = 0; i < slotCount; i++) {
+      baseData[(i * stride) / 4] = submissions[i].objectSlot;
+    }
+    bucketBaseBuf = device.createBuffer({
+      size: baseData.byteLength,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+    device.queue.writeBuffer(bucketBaseBuf, 0, baseData);
+  }
+
+  // Compute cull pipeline
+  const computeMod = device.createShaderModule({ code: makeComputeCullWgsl(useNativeFirstInstance) });
+  const computePipeline = device.createComputePipeline({
+    layout: "auto",
+    compute: { module: computeMod, entryPoint: "main" },
+  });
+  const computeBg = device.createBindGroup({
+    layout: computePipeline.getBindGroupLayout(0),
+    entries: [
+      { binding: 0, resource: { buffer: cullObjectsBuf } },
+      { binding: 1, resource: { buffer: indirectBuf } },
+      { binding: 2, resource: { buffer: statsBuf } },
+    ],
+  });
+
+  // Render pipeline
+  const renderMod = device.createShaderModule({ code: makeRenderWgsl(useNativeFirstInstance) });
+  const renderBglEntries = [
+    { binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
+  ];
+  if (!useNativeFirstInstance) {
+    renderBglEntries.push({
+      binding: 1,
+      visibility: GPUShaderStage.VERTEX,
+      buffer: { type: "uniform", hasDynamicOffset: true },
+    });
+  }
+  const renderBgl = device.createBindGroupLayout({ entries: renderBglEntries });
+  const renderPipeline = device.createRenderPipeline({
+    layout: device.createPipelineLayout({ bindGroupLayouts: [renderBgl] }),
+    vertex: {
+      module: renderMod,
+      entryPoint: "vs_main",
+      buffers: [
+        {
+          arrayStride: 8,
+          attributes: [{ shaderLocation: 0, offset: 0, format: "float32x2" }],
+        },
+      ],
+    },
+    fragment: {
+      module: renderMod,
+      entryPoint: "fs_main",
+      targets: [{ format: "rgba8unorm" }],
+    },
+    primitive: { topology: "triangle-list" },
+  });
+  const renderBgEntries = [{ binding: 0, resource: { buffer: objectBuf } }];
+  if (!useNativeFirstInstance) {
+    renderBgEntries.push({
+      binding: 1,
+      resource: { buffer: bucketBaseBuf, offset: 0, size: 16 },
+    });
+  }
+  const renderBg = device.createBindGroup({ layout: renderBgl, entries: renderBgEntries });
+
+  const target = device.createTexture({
+    size: [width, height, 1],
+    format: "rgba8unorm",
+    usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+  });
+
+  const enc = device.createCommandEncoder();
+  {
+    const cpass = enc.beginComputePass();
+    cpass.setPipeline(computePipeline);
+    cpass.setBindGroup(0, computeBg);
+    cpass.dispatchWorkgroups(slotCount);
+    cpass.end();
+  }
+  {
+    const rpass = enc.beginRenderPass({
+      colorAttachments: [
+        { view: target.createView(), loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 1 } },
+      ],
+    });
+    rpass.setPipeline(renderPipeline);
+    rpass.setVertexBuffer(0, vBuf);
+    rpass.setIndexBuffer(iBuf, "uint16");
+    if (useNativeFirstInstance) {
+      rpass.setBindGroup(0, renderBg);
+      for (let slot = 0; slot < slotCount; slot++) {
+        rpass.drawIndexedIndirect(indirectBuf, slot * 20);
+      }
+    } else {
+      for (let slot = 0; slot < slotCount; slot++) {
+        rpass.setBindGroup(0, renderBg, [slot * 256]);
+        rpass.drawIndexedIndirect(indirectBuf, slot * 20);
+      }
+    }
+    rpass.end();
+  }
+  device.queue.submit([enc.finish()]);
+
+  const stats = await readbackBufferU32(device, statsBuf, 2);
+  const indirectWords = await readbackBufferU32(device, indirectBuf, slotCount * INDIRECT_ARG_STRIDE_U32);
+  const rgba = await readbackTextureRGBA(device, target, width, height);
+
+  const samplePx = (x, y) => {
+    const i = (y * width + x) * 4;
+    return [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]];
+  };
+
+  // Verify indirect buffer zero-instance slots and firstInstance contract directly:
+  const firstInstances = [];
+  const instanceCounts = [];
+  for (let s = 0; s < slotCount; s++) {
+    instanceCounts.push(indirectWords[s * 5 + 1]);
+    firstInstances.push(indirectWords[s * 5 + 4]);
+  }
+  const zeroInstanceSlots = instanceCounts.filter((c) => c === 0).length;
+  const activeSlots = instanceCounts.filter((c) => c > 0).length;
+
+  const firstInstanceContractOk = useNativeFirstInstance
+    ? firstInstances.every((v, idx) => v === submissions[idx].objectSlot)
+    : firstInstances.every((v) => v === 0);
+
+  // Sample 4 quadrants + center background (should be black, NOT hidden cyan or sentinel magenta!)
+  const tl = samplePx(16, 16); // Red
+  const tr = samplePx(48, 16); // Green
+  const bl = samplePx(16, 48); // Blue
+  const br = samplePx(48, 48); // Yellow
+  const center = samplePx(32, 32); // Black background (hidden slot 5 was culled!)
+
+  const pxEq = (a, b) => a[0] === b[0] && a[1] === b[1] && a[2] === b[2] && a[3] === b[3];
+  const colorsOk =
+    pxEq(tl, [255, 0, 0, 255]) &&
+    pxEq(tr, [0, 255, 0, 255]) &&
+    pxEq(bl, [0, 0, 255, 255]) &&
+    pxEq(br, [255, 255, 0, 255]) &&
+    pxEq(center, [0, 0, 0, 255]);
+
+  target.destroy();
+  cullObjectsBuf.destroy();
+  indirectBuf.destroy();
+  statsBuf.destroy();
+  objectBuf.destroy();
+  vBuf.destroy();
+  iBuf.destroy();
+  if (bucketBaseBuf) bucketBaseBuf.destroy();
+  device.destroy();
+
+  return {
+    bucket: 0,
+    path: useNativeFirstInstance ? "native-indirect-first-instance" : "bucket-base-fallback",
+    slots: slotCount,
+    active_slots: activeSlots,
+    zero_instance_slots: zeroInstanceSlots,
+    stats_counter: { active: stats[0], zero_instance: stats[1] },
+    first_instances: firstInstances,
+    first_instance_contract_ok: firstInstanceContractOk,
+    colors_ok: colorsOk,
+    samples: { tl, tr, bl, br, center },
+    uncaptured_errors: uncapturedErrors,
+    passed:
+      uncapturedErrors === 0 &&
+      firstInstanceContractOk &&
+      colorsOk &&
+      activeSlots === 4 &&
+      zeroInstanceSlots === 2 &&
+      stats[0] === 4 &&
+      stats[1] === 2,
+    rgba,
+  };
+}
+
+async function main() {
+  const report = {
+    suite: "f3d-08.6-portable-indirect-capability-paths",
+    userAgent: navigator.userAgent,
+    webgpuAvailable: Boolean(navigator.gpu),
+    adapterInfo: null,
+    nativeFeatureSupported: false,
+    buckets: [],
+    crossPathMaxPixelDiff: null,
+    passed: false,
+  };
+
+  try {
+    if (!navigator.gpu) throw new Error("navigator.gpu unavailable");
+    const adapter = await navigator.gpu.requestAdapter();
+    if (!adapter) throw new Error("requestAdapter returned null");
+    report.adapterInfo = adapter.info
+      ? {
+          vendor: adapter.info.vendor || "",
+          architecture: adapter.info.architecture || "",
+          device: adapter.info.device || "",
+          description: adapter.info.description || "",
+        }
+      : {};
+    report.nativeFeatureSupported = adapter.features.has("indirect-first-instance");
+
+    const fallbackRes = await runIndirectPath(false);
+    const fallbackRgba = fallbackRes.rgba;
+    delete fallbackRes.rgba;
+    report.buckets.push(fallbackRes);
+
+    let crossPathOk = true;
+    if (report.nativeFeatureSupported) {
+      const nativeRes = await runIndirectPath(true);
+      const nativeRgba = nativeRes.rgba;
+      delete nativeRes.rgba;
+      let maxDiff = 0;
+      for (let i = 0; i < fallbackRgba.length; i++) {
+        const d = Math.abs(fallbackRgba[i] - nativeRgba[i]);
+        if (d > maxDiff) maxDiff = d;
+      }
+      report.crossPathMaxPixelDiff = maxDiff;
+      nativeRes.cross_path_max_pixel_diff = maxDiff;
+      report.buckets.push(nativeRes);
+      crossPathOk = nativeRes.passed && maxDiff === 0;
+    }
+
+    report.passed = fallbackRes.passed && crossPathOk;
+  } catch (err) {
+    report.error = String(err && err.stack ? err.stack : err);
+    report.passed = false;
+  }
+
+  statusEl.textContent = JSON.stringify(report, null, 2);
+  await fetch("/report", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(report),
+  });
+}
+
+main();
+</script>
+</body>
+</html>

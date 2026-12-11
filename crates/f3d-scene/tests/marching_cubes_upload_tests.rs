@@ -124,3 +124,32 @@ fn unrequested_cpu_edits_are_never_uploaded_early() {
         shadow_before.as_slice()
     );
 }
+
+#[test]
+fn per_replica_allocations_and_zero_vertex_active_range_avoid_full_upload_fallback() {
+    const REPLICA_EXACT_GL: u32 = 2;
+    let mut planner = MarchingCubesUploadPlanner::new(16, true, true, 500, true);
+    planner.kernel_mut().reset();
+    planner.kernel_mut().add_ball(0.5, 0.5, 0.5, 1.0, 12.0, None);
+    planner.update_and_mark_requests(false, MarchingCubesUploadPolicy::UpstreamFullBuffer);
+
+    let r1 = planner.plan_replica_uploads(REPLICA_WEBGPU, 256);
+    assert_eq!(r1.gpu_allocations_this_frame, 4);
+    assert_eq!(r1.gpu_allocations_total, 4);
+
+    // Second independent replica MUST also account for its own 4 initial GPU allocations:
+    let r2 = planner.plan_replica_uploads(REPLICA_EXACT_GL, 256);
+    assert_eq!(r2.gpu_allocations_this_frame, 4);
+    assert_eq!(r2.gpu_allocations_total, 8);
+
+    // Empty scalar field (vertex_count == 0) under SourceActiveDrawRange MUST upload 0 bytes
+    // (NOT fall back to uploading the full preallocated buffer!).
+    planner.kernel_mut().reset();
+    let empty_rep =
+        planner.update_and_mark_requests(false, MarchingCubesUploadPolicy::SourceActiveDrawRange);
+    assert_eq!(empty_rep.vertex_count, 0);
+    let empty_plan = planner.plan_replica_uploads(REPLICA_WEBGPU, 256);
+    assert_eq!(empty_plan.gpu_allocations_this_frame, 0);
+    assert_eq!(empty_plan.total_upload_calls, 0);
+    assert_eq!(empty_plan.total_upload_bytes, 0);
+}

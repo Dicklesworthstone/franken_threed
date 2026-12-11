@@ -78,10 +78,12 @@ impl GpuTimestampCapability {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum GpuTimingSample {
-    /// Measured GPU pass duration in nanoseconds alongside device quantization metadata.
+    /// Measured GPU pass duration accumulated across passes in nanoseconds alongside quantization metadata.
     Measured {
-        /// Total GPU pass time in nanoseconds from `timestampWrites`.
+        /// Cumulative GPU pass time in nanoseconds from `timestampWrites` in this frame.
         pass_duration_ns: u64,
+        /// Number of passes contributing measured timestamps to this frame.
+        measured_passes: u32,
         /// Quantization granularity in microseconds reported by the device capability record.
         quantization_us: Option<u32>,
     },
@@ -427,18 +429,31 @@ impl<const N: usize> TelemetryRing<N> {
         let _ = bytes;
     }
 
-    /// Records a measured WebGPU timestamp-query pass duration when supported.
+    /// Accumulates a measured WebGPU timestamp-query pass duration when supported.
     ///
-    /// If `timestamp_query_enabled` is false on the device capability record,
-    /// the duration is refused and timing stays `Unavailable { FeatureNotEnabled }`.
+    /// Multiple passes within one frame accumulate via `saturating_add` and increment
+    /// `measured_passes`. If `timestamp_query_enabled` is false on the device capability
+    /// record, the duration is refused and timing stays `Unavailable { FeatureNotEnabled }`.
     #[inline]
     pub fn record_gpu_timestamp_ns(&mut self, pass_duration_ns: u64) {
         #[cfg(feature = "telemetry")]
         if let Some(ref mut f) = self.active_frame {
             if self.gpu_timestamp_cap.timestamp_query_enabled {
-                f.actual_gpu.gpu_timing = GpuTimingSample::Measured {
-                    pass_duration_ns,
-                    quantization_us: self.gpu_timestamp_cap.quantization_us,
+                f.actual_gpu.gpu_timing = match f.actual_gpu.gpu_timing {
+                    GpuTimingSample::Measured {
+                        pass_duration_ns: prev_ns,
+                        measured_passes,
+                        quantization_us,
+                    } => GpuTimingSample::Measured {
+                        pass_duration_ns: prev_ns.saturating_add(pass_duration_ns),
+                        measured_passes: measured_passes.saturating_add(1),
+                        quantization_us,
+                    },
+                    GpuTimingSample::Unavailable { .. } => GpuTimingSample::Measured {
+                        pass_duration_ns,
+                        measured_passes: 1,
+                        quantization_us: self.gpu_timestamp_cap.quantization_us,
+                    },
                 };
             } else {
                 f.actual_gpu.gpu_timing = GpuTimingSample::Unavailable {

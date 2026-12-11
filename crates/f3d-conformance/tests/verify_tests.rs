@@ -60,6 +60,21 @@ fn causal_trace_allows_independent_commutation_but_rejects_causal_inversion() {
     assert!(!bad.passed);
     assert_eq!(bad.divergences[0].kind, "causal_order_violation");
     assert_eq!(bad.divergences[0].event_id, "c");
+
+    // Empty event ID MUST be rejected cleanly:
+    let empty_id = vec![CausalEvent {
+        id: "   ".into(),
+        kind: "control.change".into(),
+        causal_parents: vec![],
+        state_key: "k".into(),
+        state_value: "v".into(),
+    }];
+    let empty_res = compare_causal_traces(&empty_id, &empty_id);
+    assert!(!empty_res.passed);
+    assert!(empty_res
+        .divergences
+        .iter()
+        .all(|d| d.kind == "invalid_event_id"));
 }
 
 #[test]

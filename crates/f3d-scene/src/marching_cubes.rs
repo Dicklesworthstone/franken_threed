@@ -556,7 +556,7 @@ impl MarchingCubesKernel {
             uv: self.enable_uvs,
             color: self.enable_colors,
         };
-        self.buffer_overflowed = (self.count as f64) / 3.0 > (self.max_poly_count as f64);
+        self.buffer_overflowed = self.count / 3 > self.max_poly_count;
 
         MarchingCubesUpdateReport {
             vertex_count: self.count,

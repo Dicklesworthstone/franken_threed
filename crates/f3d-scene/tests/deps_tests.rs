@@ -68,6 +68,17 @@ fn t06_3_three_plan_non_invalidation_examples_and_precomputed_closures() {
     let f4 = g.end_frame_and_drain();
     assert_eq!(f4.structural_event_count, 1);
     assert_ne!(f4.invalidated_targets_mask & DerivedTarget::ShaderPipelines.mask(), 0);
+
+    // Structural Remove MUST invalidate DrawBuckets + WorldBounds + ShadowPasses,
+    // and MUST NOT falsely recompile ShaderPipelines!
+    g.record_structural_event(StructuralEvent::Remove { entity: 0 });
+    assert!(!shader_pipe_rec.derive_if_stale(g.entity_versions(0).unwrap(), || {}));
+    let f5 = g.end_frame_and_drain();
+    assert_eq!(f5.structural_event_count, 1);
+    assert_ne!(f5.invalidated_targets_mask & DerivedTarget::DrawBuckets.mask(), 0);
+    assert_ne!(f5.invalidated_targets_mask & DerivedTarget::WorldBounds.mask(), 0);
+    assert_ne!(f5.invalidated_targets_mask & DerivedTarget::ShadowPasses.mask(), 0);
+    assert_eq!(f5.invalidated_targets_mask & DerivedTarget::ShaderPipelines.mask(), 0);
 }
 
 #[test]
