@@ -13,12 +13,18 @@
 extern crate alloc;
 
 pub mod hierarchy;
+// The browser runtime enables std; this kernel needs its exact sqrt/floor
+// primitives rather than introducing approximations into no_std builds.
+#[cfg(feature = "std")]
+pub mod marching_cubes;
 pub mod scene_state;
 pub mod simd_compose;
 pub mod skeleton;
 pub mod transform_batch;
 
 pub use hierarchy::{HierarchyError, HierarchySolveStats, TransformHierarchy};
+#[cfg(feature = "std")]
+pub use marching_cubes::{MarchingCubesError, marching_cubes_field};
 pub use scene_state::{AffineDeltaRecord, PropagationStats, SceneError, SceneState};
 pub use simd_compose::{
     ComposeMode, SimdComposeError, batch_compose_f64_scalar, batch_compose_f64_simd,

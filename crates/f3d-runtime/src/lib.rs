@@ -12,6 +12,7 @@ pub mod deformation_batch;
 pub mod frame;
 pub mod gpu_host;
 pub mod hierarchy;
+pub mod marching_cubes;
 pub mod mesh;
 pub mod publication;
 pub mod regions;
@@ -21,6 +22,9 @@ pub mod skeleton;
 pub mod transform_batch;
 pub mod uniform_bridge;
 
+pub use marching_cubes::{MarchingCubesError, marching_cubes_field};
+#[cfg(all(feature = "browser", target_arch = "wasm32"))]
+pub use marching_cubes::f3d_marching_cubes_field;
 pub use transform_batch::{TransformBatchError, update_transform_batch, update_transform_batch_owned};
 #[cfg(all(feature = "browser", target_arch = "wasm32"))]
 pub use transform_batch::f3d_update_transform_batch;
