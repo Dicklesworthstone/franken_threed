@@ -1133,7 +1133,11 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     // metadata never allocates, converts or substitutes the caller's image.
     const sampleType = compressed || external ? sourceLayout.texture.sampleType : integerType ?? (depth ? 'depth' : normalized16 || texture.type === three.FloatType && !renderer.hasFeature('float32-filterable')
       ? 'unfilterable-float' : 'float');
+    // The pinned builder lowers non-cube FloatType samples to textureLoad
+    // when filtering is unavailable. Public linear controls still select its
+    // explicit-level 2D filtering helper; they do not imply a GPU sampler.
     if (sampleType === 'unfilterable-float' && !normalized16 &&
+        (texture.type !== three.FloatType || viewDimension === 'cube') &&
         (texture.magFilter !== three.NearestFilter ||
          ![three.NearestFilter, three.NearestMipmapNearestFilter].includes(texture.minFilter)))
       fail('TEXTURE', 'Native float32 texture filtering requires the float32-filterable feature; nearest texel reads remain available');
@@ -1534,6 +1538,16 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
               node.value.minFilter === filter || node.value.magFilter === filter)))
           fail('TEXTURE', 'Normalized 16-bit graphics inputs require source texel loads without cube sampling, bias, gradients, gather or filtered 3D levels');
         const layout = inspectTexture(node.value);
+        // Default FloatType samples use source loads. Bias/gradient/gather
+        // still require a sampler, and r186's explicit filtering helper has
+        // no volume overload. Do not turn these into invalid GPU bindings.
+        if (layout.sampleType === 'unfilterable-float' && node.value.type === three.FloatType &&
+            node.value.isDepthTexture !== true &&
+            [three.LinearFilter, three.LinearMipmapNearestFilter, three.NearestMipmapLinearFilter,
+              three.LinearMipmapLinearFilter].some(filter => node.value.minFilter === filter || node.value.magFilter === filter) &&
+            (node.isCubeTextureNode || node.biasNode != null || node.gradNode != null || node.gatherNode != null ||
+              node.isTexture3DNode && node.sampler !== false && node.levelNode != null))
+          fail('TEXTURE', 'Native unfilterable float32 graphics inputs require source texel loads without cube sampling, bias, gradients, gather or filtered 3D levels');
         if (layout.multisampled && (node.isSampleCompare?.() === true || node.biasNode != null ||
             node.gradNode != null || node.gatherNode != null || node.sampler !== false && node.levelNode != null &&
             (node.value.minFilter === three.LinearFilter || node.value.magFilter === three.LinearFilter)))

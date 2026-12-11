@@ -235,6 +235,12 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
         if (!shape.comparisonSampler) fail('SAMPLER', 'External depth comparison requires a source compare function');
         return {sampler: {type: 'comparison'}};
       }
+      // Sampler-free native FloatType graphs may retain linear controls.
+      // If a graph actually requests that sampler, it must still match its
+      // non-filtering layout; never bind the unused linear sampler by accident.
+      if (shape.sampleType === 'unfilterable-float' &&
+          ['magFilter', 'minFilter', 'mipmapFilter'].some(key => shape.sampler[key] === 'linear'))
+        fail('SAMPLER', 'Unfilterable float textures require sampler-free source loads or a nearest sampler');
       return {sampler: {type: shape.sampleType === 'float' ? 'filtering' : 'non-filtering'}};
     }
     return {texture: {sampleType: shape.sampleType, viewDimension: shape.viewDimension, multisampled: false}};
@@ -615,7 +621,8 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
         return lease;
       } catch (error) { releaseLease(lease); throw error; }
     }
-    const shape = describe(binding, {copyDestination}), original = binding.texture;
+    const shape = describe(binding, {copyDestination}), layout = inputLayout(binding, shape);
+    const original = binding.texture;
     let record = current.get(original);
     const privateDestination = copyDestination || copyDestinations.has(original) || shape.nativeAllocation === 'target';
     const unchanged = record && record.key === shape.key && (privateDestination || record.source === original.source ||
@@ -664,7 +671,7 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
       record = replacement;
     }
     record.refs++;
-    const lease = {record, layout: inputLayout(binding, shape), sampler: binding.isSampler && !binding.isSampledTexture, released: false};
+    const lease = {record, layout, sampler: binding.isSampler && !binding.isSampledTexture, released: false};
     if (lease.sampler && binding.samplerIdentity) {
       // A sampler can predate the first write into this texture. Remember its
       // accepted identity now so that detaching GPU storage cannot retune an

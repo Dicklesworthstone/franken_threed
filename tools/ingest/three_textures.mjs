@@ -414,12 +414,12 @@ function textureInspector(T,{
     // generateMipmap on half-float/float storage: render-pass box filtering, as for
     // bytes; float32 needs float32-filterable (WebGL: OES_texture_float_linear).
     if(!integral&&!packed&&bpc===4&&generate&&!float32Filterable)fail('MIPS','Generated float32 mipmaps need the float32-filterable device feature');
-    // Float32 linear filtering needs the device's float32-filterable feature (WebGL
-    // OES_texture_float_linear); never silently degrade to nearest.
     const filterable=!integral&&!norm16&&(!!packed||bpc!==4||float32Filterable);
-    // The native node builder implements normalized-16 filtering with loads;
-    // its public controls do not require a hardware filtering sampler.
-    if(!filterable&&!(norm16&&nativeMedia)&&(mag[0]==='linear'||filter[0]==='linear'||filter[1]==='linear'))
+    // Native non-cube FloatType and normalized-16 graphs use the pinned
+    // builder's sampler-free loads, including its explicit-level 2D filter.
+    // Keep the public sampler controls and raw storage; the WebGL profile
+    // and cube sampling still require actual hardware filtering support.
+    if(!filterable&&!(nativeMedia&&(norm16||!cube&&t.type===T.FloatType))&&(mag[0]==='linear'||filter[0]==='linear'||filter[1]==='linear'))
       fail('SAMPLER','Linear filtering of float32 textures needs the float32-filterable device feature');
     const capturedImages=new WeakSet(),pendingImages=new WeakSet();let imagesPending=false;
     const unwrap=image=>{
