@@ -12,6 +12,7 @@ import {packHtml} from './pack_html.mjs';
 const upstream = path.resolve(process.env.F3D_THREE_ROOT ?? 'upstream/three.js');
 const deviceFixture = new URL('./fixtures/gpu_geometry_device.mjs', import.meta.url).href;
 const referenceCore = pathToFileURL(path.join(upstream, 'build/three.core.js')).href;
+const referenceMarchingCubes = pathToFileURL(path.join(upstream, 'examples/jsm/objects/MarchingCubes.js')).href;
 const dataUrl = (code, mime = 'text/javascript') => `data:${mime};base64,${Buffer.from(code).toString('base64')}`;
 const runner = new URL(dataUrl(`
 import fs from 'node:fs';
@@ -19,6 +20,7 @@ import {parentPort,workerData} from 'node:worker_threads';
 import {registerHooks} from 'node:module';
 import {geometryDevice} from ${JSON.stringify(deviceFixture)};
 import * as reference from ${JSON.stringify(referenceCore)};
+import {MarchingCubes} from ${JSON.stringify(referenceMarchingCubes)};
 registerHooks({resolve(specifier,context,next){return next(workerData.imports?.[specifier] ?? specifier,context);}});
 const device=geometryDevice();device.features=new Set();device.limits.maxTextureDimension2D=8192;
 device.createSampler=x=>x;
@@ -34,7 +36,18 @@ let release,constructed;
 const atConstructor=new Promise(resolve=>{constructed=resolve;});
 const host=globalThis.__f3dRust={device,events:[],evaluations:0,initializations:0,fetches:[],
   gate:new Promise(resolve=>{release=resolve;}),constructed,
-  reference,transformCalls:0,transformReturns:0,transformRows:[],runtimeReady:false};
+  reference,MarchingCubes,transformCalls:0,transformReturns:0,transformRows:[],fieldCalls:0,fieldReturns:0,runtimeReady:false};
+host.referenceField=(field,palette,size,balls,planes,fieldBase,paletteBase)=>{
+  const effect=new MarchingCubes(size,new reference.MeshBasicMaterial(),false,false,1);
+  effect.field.set(field,fieldBase);effect.palette.set(palette,paletteBase);
+  for(let i=0;i<balls.length;i+=8)effect.addBall(balls[i],balls[i+1],balls[i+2],balls[i+3],balls[i+4],
+    new reference.Color(balls[i+5],balls[i+6],balls[i+7]));
+  for(let i=0;i<planes.length;i+=3)effect[['addPlaneX','addPlaneY','addPlaneZ'][planes[i]]](planes[i+1],planes[i+2]);
+  const result=new Float32Array(field.length+palette.length);
+  result.set(effect.field.subarray(fieldBase,fieldBase+field.length));
+  result.set(effect.palette.subarray(paletteBase,paletteBase+palette.length),field.length);
+  return result;
+};
 // Host ABI fixture only. Unmodified pinned source computes the reference rows;
 // this hook is not evidence that the Rust implementation executed.
 host.referenceTransform=(state,parent,force)=>{
@@ -91,7 +104,7 @@ async function execute(entry) {
   } finally {clearTimeout(timer); await thread.terminate();}
 }
 
-function fixture(source, {allocator = true, runtimePackage = null, transformBatch = false} = {}) {
+function fixture(source, {allocator = true, runtimePackage = null, transformBatch = false, marchingCubesField = false} = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'f3d-rust-application-'));
   const sourceDir = path.join(root, 'source'), pkg = path.join(root, 'pkg'), out = path.join(root, 'out');
   fs.mkdirSync(sourceDir); fs.mkdirSync(pkg);
@@ -99,7 +112,8 @@ function fixture(source, {allocator = true, runtimePackage = null, transformBatc
   fs.writeFileSync(path.join(sourceDir, 'main.mjs'), source);
   const three = pathToFileURL(path.join(upstream, 'build/three.webgpu.js')).href;
   fs.writeFileSync(path.join(sourceDir, 'index.html'),
-    `<script type="importmap">${JSON.stringify({imports: {'three/webgpu': three}})}</script><script type="module" src="./main.mjs"></script>`);
+    `<script type="importmap">${JSON.stringify({imports: {'three':three,'three/webgpu': three,
+      'three/addons/':pathToFileURL(path.join(upstream,'examples/jsm')+path.sep).href}})}</script><script type="module" src="./main.mjs"></script>`);
   if (runtimePackage) {
     fs.cpSync(path.resolve(runtimePackage), pkg, {recursive: true});
     if (transformBatch) {
@@ -132,6 +146,12 @@ export function f3d_update_transform_batch(state,parent,force){
       host.transformCalls++;host.transformRows.push(state.length/51);
       const output=host.referenceTransform(state,parent,force);
       host.transformReturns++;return output;
+    }` : ''}
+    ${marchingCubesField ? `export function f3d_marching_cubes_field(...args){
+      const host=globalThis.__f3dRust;
+      if(!host.runtimeReady)throw new Error('FIELD_BEFORE_RUNTIME_INIT');
+      host.fieldCalls++;
+      const output=host.referenceField(...args);host.fieldReturns++;return output;
     }` : ''}
     export default async function init(){
       globalThis.__f3dRust.initializations++;
@@ -305,6 +325,73 @@ test('generated Rust transform export executes warm and fresh scene batches in a
   const relocated = path.join(f.root, 'relocated');fs.renameSync(f.out, relocated);
   assertTransforms(await execute({url: pathToFileURL(path.join(relocated, result.entryFiles[0])).href, gated: true}),
     {rust: true, compiled: true, protocol: 'file:'});
+});
+
+const FIELD_PROGRAM=`import {MeshBasicMaterial,WebGPURenderer} from 'three/webgpu';
+import {MarchingCubes} from 'three/addons/objects/MarchingCubes.js';
+const host=globalThis.__f3dRust,calls=[],matches=[];
+const effect=new MarchingCubes(10,new MeshBasicMaterial(),true,true,4000);
+const reference=new host.MarchingCubes(10,new host.reference.MeshBasicMaterial(),true,true,4000);
+function update(owner,time,count,floor,wall){
+  owner.reset();
+  for(let i=0;i<count;i++){owner.addBall(.5+Math.sin(i+time)*.2,.5,.5,.8,12);}
+  if(floor)owner.addPlaneY(2,12);
+  if(wall)owner.addPlaneZ(1,8);
+  owner.update();
+}
+function capture(time,count,floor,wall){
+  update(effect,time,count,floor,wall);update(reference,time,count,floor,wall);
+  let same=effect.count===reference.count;
+  for(const name of ['field','palette','positionArray','normalArray','uvArray','colorArray']){
+    const a=effect[name],b=reference[name];
+    for(let i=0;i<a.length;i++)if(!Object.is(a[i],b[i]))same=false;
+  }
+  matches.push(same);calls.push(host.fieldCalls);
+}
+capture(.1,5,true,false);
+const first=new WebGPURenderer({device:host.device}),second=new WebGPURenderer({device:host.device});
+host.constructed();await host.gate;
+const firstReady=first.init(),secondReady=second.init();
+await firstReady;await secondReady;calls.push(host.fieldCalls);
+const field=effect.field,palette=effect.palette;
+capture(.3,7,false,true);
+const identities=effect.field===field&&effect.palette===palette;
+effect.init(12);reference.init(12);capture(.6,9,true,true);
+first.dispose();capture(.9,11,false,false);
+export const observed={calls,matches,identities,returns:host.fieldReturns};
+second.dispose();
+`;
+
+for(const [name,marchingCubesField,specializeNumeric]of[
+  ['optional field export',true,true],['older runtime without field export',false,true],
+  ['numeric specialization disabled',true,false],
+])test(`emitted H2 field updates adopt one lazy runtime with ${name} after relocation and packing (host ABI fixture)`,async()=>{
+  const f=fixture(FIELD_PROGRAM,{marchingCubesField}),result=await build(f,{specializeNumeric});
+  assert.equal(result.rendererRoute.routed,true,JSON.stringify(result.rendererRoute));
+  assert.equal(result.rustCore.runtimeIntegrated,true);
+  if(specializeNumeric)assert.equal(result.numericSpecialization.libraryKernels.marchingCubes.compiledBallLoops,1);
+  if(specializeNumeric)assert.deepEqual(result.rustCore.marchingCubesFields,{
+    initialization:'renderer-init',implementationOwner:'rust-wasm-f3d-scene-when-export-present',
+    operation:'ordered-ball-and-plane-field-transaction',fallback:'source-derived-wasm-or-retained-js',accelerationClaim:false,
+  });
+  else assert.equal(result.rustCore.marchingCubesFields,undefined);
+  const packed=path.join(f.root,'standalone.html');packHtml(path.join(f.out,'index.html'),packed);
+  const standalone=packedEntry(packed);
+  fs.renameSync(f.sourceDir,path.join(f.root,'source-unavailable'));
+  fs.renameSync(f.pkg,path.join(f.root,'package-unavailable'));
+  const relocated=path.join(f.root,'relocated');fs.renameSync(f.out,relocated);
+  const rust=marchingCubesField&&specializeNumeric;
+  for(const entry of [{url:pathToFileURL(path.join(relocated,result.entryFiles[0])).href,gated:true},standalone]){
+    const result=await execute(entry);
+    assert.equal(result.ok,true,result.message);
+    assert.deepEqual(result.before,{evaluations:0,initializations:0,fetches:[]});
+    assert.equal(result.evaluations,1);assert.equal(result.initializations,1);
+    assert.equal(result.fetches.length,1);
+    assert.deepEqual(result.observed.calls,rust?[0,0,1,2,3]:[0,0,0,0,0]);
+    assert.equal(result.observed.returns,rust?3:0);
+    assert.deepEqual(result.observed.matches,[true,true,true,true]);
+    assert.equal(result.observed.identities,true);
+  }
 });
 
 for (const authored of [true, false])

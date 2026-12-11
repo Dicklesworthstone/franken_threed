@@ -11,6 +11,7 @@
  */
 import {instantiateNumericKernel,isolatedNumericF32View,numericF32Window,numericArrayIterationIntact,tryZeroNumericF32Ranges} from './numeric_kernel_runtime.mjs';
 import {registerNumericObject,isNumericObject} from './numeric_objects.mjs';
+import {matrixNumericPlatformIntact} from './matrix_multiply_adapter.mjs';
 const apply=Reflect.apply, descriptor=Object.getOwnPropertyDescriptor, hasOwn=Object.hasOwn;
 const prototype=Object.getPrototypeOf,setHas=WeakSet.prototype.has,setAdd=WeakSet.prototype.add;
 const materialPrototypes=new WeakSet();
@@ -43,6 +44,9 @@ function platformIntact() {
 const objects={has:isNumericObject},dispatches=new WeakMap(),updates=new WeakMap(),fieldUpdates=new WeakMap();
 const ballOwners=new WeakMap(),ballColors=new WeakMap(),ballManagements=new WeakMap(),ballRecipes=new WeakMap(),ballArrays=new WeakSet(),ballUpdates=new WeakMap();
 const F64=Float64Array,functionPrototype=Function.prototype,objectPrototype=Object.prototype;
+const typedPrototype=prototype(F32.prototype),typedLength=descriptor(typedPrototype,'length').get;
+const typedSet=typedPrototype.set;
+let rustMarchingCubesField=null;
 const functionSource=Function.prototype.toString,instanceCheck=data(functionPrototype,Symbol.hasInstance);
 const mathObject=data(globalThis,'Math'),ballMath=new Map();
 for(const name of ['abs','acos','asin','atan','atan2','ceil','cos','exp','floor','log','max','min','pow','round','sign','sin','sqrt','tan','trunc']) {
@@ -253,9 +257,20 @@ export function registerMarchingCubesBallColorClass(Class,resolveManagement) {
   const proto=data(Class,'prototype');
   ballColors.set(Class,{Class,proto,resolveManagement,set:data(proto,'set'),setRGB:data(proto,'setRGB')});
 }
-export function attachMarchingCubesBallBatch(token,base64,resolveMath) {
+export function attachMarchingCubesBallBatch(token,base64,resolveMath,maxMemoryPages=2048,maxIterations=100000000) {
   const record=dispatches.get(token);
-  if(record)record.balls={base64,resolveMath,attempted:false,kernel:null,initializationFailure:null};
+  if(record)record.balls={base64,resolveMath,byteBudget:maxMemoryPages*65536,maxIterations,
+    attempted:false,kernel:null,initializationFailure:null};
+}
+/** Compiler-private connection to the already initialized application runtime.
+ * Importing CPU-only applications does not start or duplicate that runtime. */
+export function installRustMarchingCubesField(wasm) {
+  const entry=wasm?.f3d_marching_cubes_field;
+  if(typeof entry!=='function')return false;
+  if(rustMarchingCubesField && rustMarchingCubesField!==entry)
+    throw new Error('MARCHING_CUBES_RUNTIME: one application runtime must own field execution');
+  rustMarchingCubesField=entry;
+  return true;
 }
 /** Invoked at allocation of the verified function, BEFORE assignment to the
  * public property. A prototype setter cannot nominate its own replacement. */
@@ -362,6 +377,38 @@ function ballWindows(input, balls, count, planes, planeCount) {
     fieldBase,paletteBase
   };
 }
+function runRustBallField(record,input,windows,balls,planes) {
+  const {field,palette,fieldBase,paletteBase}=windows;
+  // These private subviews have already passed native-slot checks for fixed,
+  // unshared, non-subclass storage. Preserve the existing independent-window
+  // contract, including disjoint windows in the same backing allocation.
+  if(field.buffer===palette.buffer && field.byteOffset<palette.byteOffset+palette.byteLength &&
+    palette.byteOffset<field.byteOffset+field.byteLength)throw new Error('MARCHING_CUBES_FIELD_ALIAS');
+  const elements=field.length+palette.length;
+  // Owned Vec inputs plus concatenated output can coexist during allocation.
+  // Charge that transient transport, not just the final output byte length.
+  const bytes=elements*8+balls.byteLength+planes.byteLength+256;
+  if(!isInteger(record.byteBudget)||bytes>record.byteBudget ||
+    !isInteger(record.maxIterations)||record.maxIterations<1||record.maxIterations>1000000000)
+    throw new Error('MARCHING_CUBES_FIELD_BUDGET');
+  const result=apply(rustMarchingCubesField,undefined,[field,palette,input.size,balls,planes,
+    fieldBase,paletteBase,record.maxIterations]);
+  // wasm-bindgen returns owned storage. Check both destinations before the
+  // first public write; malformed output or a thrown Rust error replays source.
+  if(apply(typedLength,result,[])!==elements ||
+    !isolatedNumericF32View(result,elements,[input.field,input.palette,balls,planes]))
+    throw new Error('MARCHING_CUBES_FIELD_OUTPUT');
+  const output=numericF32Window(result,0,elements);
+  const source=new U8(output.buffer,output.byteOffset,output.byteLength);
+  const fieldBytes=new U8(field.buffer,field.byteOffset,field.byteLength);
+  const paletteBytes=new U8(palette.buffer,palette.byteOffset,palette.byteLength);
+  const fieldSource=new U8(source.buffer,source.byteOffset,fieldBytes.length);
+  const paletteSource=new U8(source.buffer,source.byteOffset+fieldBytes.length,paletteBytes.length);
+  // Byte copies preserve untouched NaN payloads and signed zero inside the
+  // copied slabs. No setter, iterator, species or application callback runs.
+  apply(typedSet,fieldBytes,[fieldSource]);
+  apply(typedSet,paletteBytes,[paletteSource]);
+}
 /** Every preparation expression is compiler-checked scalar arithmetic over
  * numeric lexical captures and intact native Math. No field read, callback,
  * getter or application helper can observe the deferred per-ball writes. */
@@ -369,7 +416,7 @@ export function tryMarchingCubesBallLoop(token,object,values,palette) {
   const recipe=ballRecipes.get(token),owner=ballOwners.get(object);
   if(!recipe||!owner?.record?.balls)return false;
   let stats=ballUpdates.get(object);
-  if(!stats){stats={wasmCalls:0,balls:0,planes:0,fallbackCalls:0,lastFailure:null};ballUpdates.set(object,stats);}
+  if(!stats){stats={wasmCalls:0,balls:0,planes:0,rustWasmCalls:0,rustBalls:0,rustPlanes:0,fallbackCalls:0,lastFailure:null};ballUpdates.set(object,stats);}
   const fallback=reason=>{stats.fallbackCalls++;stats.lastFailure=reason;return false;};
   const flagStart=recipe.scalarCount+(recipe.condition?1:0);
   if(values.length!==flagStart+recipe.planes.length)return fallback('MARCHING_CUBES_BALL_CAPTURE');
@@ -384,9 +431,10 @@ export function tryMarchingCubesBallLoop(token,object,values,palette) {
     if(flag)planeCount++;
   }
   if(count===0)return planeCount?fallback('MARCHING_CUBES_EMPTY_BALL_LOOP'):true;
-  const record=owner.record.balls;let kernel,input;
+  const record=owner.record.balls,rust=rustMarchingCubesField!==null;let kernel,input;
   try {
     if(!ballPlatform(recipe))return fallback('MARCHING_CUBES_BALL_PLATFORM');
+    if(rust&&!matrixNumericPlatformIntact())return fallback('MARCHING_CUBES_BALL_PLATFORM');
     const planes=new F64(planeCount*3);
     let p=0;
     for(let i=0;i<recipe.planes.length;i++)if(values[flagStart+i]){
@@ -394,20 +442,25 @@ export function tryMarchingCubesBallLoop(token,object,values,palette) {
       planes[p++]=plane[0];planes[p++]=plane[1];planes[p++]=plane[2];
     }
     input=ballInput(owner,object,palette,planes,planeCount);if(!input)return fallback('MARCHING_CUBES_BALL_GUARD');
-    const initialized=record.attempted;
-    kernel=kernelFor(record);if(!kernel)return fallback(record.initializationFailure);
-    if(!ballPlatform(recipe))return fallback('MARCHING_CUBES_BALL_PLATFORM');
-    if(!initialized&&!(input=ballInput(owner,object,palette,planes,planeCount)))return fallback('MARCHING_CUBES_BALL_GUARD');
+    if(!rust) {
+      const initialized=record.attempted;
+      kernel=kernelFor(record);if(!kernel)return fallback(record.initializationFailure);
+      if(!ballPlatform(recipe))return fallback('MARCHING_CUBES_BALL_PLATFORM');
+      if(!initialized&&!(input=ballInput(owner,object,palette,planes,planeCount)))return fallback('MARCHING_CUBES_BALL_GUARD');
+    }
     const balls=new F64(count*8);
     if(!recipe.prepare(balls,values,input.colors,input.colorCount))return fallback('MARCHING_CUBES_BALL_PREPARATION');
     const windows=ballWindows(input,balls,count,planes,planeCount);
-    kernel.run(windows.field,windows.palette,input.size,input.size2,balls,count,planes,windows.fieldBase,windows.paletteBase);
+    if(rust)runRustBallField(record,input,windows,balls,planes);
+    else kernel.run(windows.field,windows.palette,input.size,input.size2,balls,count,planes,windows.fieldBase,windows.paletteBase);
   }catch{return fallback(kernel?.diagnostics.lastGuardFailure??'MARCHING_CUBES_BALL_EXECUTION');}
   // Publication is complete; no fallback or source callbacks occur below.
-  stats.wasmCalls++;stats.balls+=count;stats.planes+=planeCount;stats.lastFailure=null;return true;
+  stats.wasmCalls++;stats.balls+=count;stats.planes+=planeCount;stats.lastFailure=null;
+  if(rust){stats.rustWasmCalls++;stats.rustBalls+=count;stats.rustPlanes+=planeCount;}
+  stats.implementationOwner=rust?'rust-wasm-f3d-scene':'source-derived-wasm';return true;
 }
 function ballDiagnostics(object) {
-  return Object.freeze({...ballUpdates.get(object)??{wasmCalls:0,balls:0,planes:0,fallbackCalls:0,lastFailure:null},
+  return Object.freeze({...ballUpdates.get(object)??{wasmCalls:0,balls:0,planes:0,rustWasmCalls:0,rustBalls:0,rustPlanes:0,fallbackCalls:0,lastFailure:null},
     kernel:ballOwners.get(object)?.record?.balls?.kernel?.diagnostics??null});
 }
 

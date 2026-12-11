@@ -82,6 +82,32 @@ exercise the generated export. The default host ABI cases verify adapter behavio
 against unmodified Three.js objects; they do not establish actual Rust execution.
 This component does not establish full scene ownership, pixel parity or speedup.
 
+### Executing Rust MarchingCubes field updates
+
+The same package and numeric-specialization flags connect admitted MarchingCubes
+ball loops to `f3d_marching_cubes_field` when that export is present. One owned
+Rust transaction evaluates the complete ordered ball sequence and its following
+guarded floor/wall updates. The existing source proof still owns color conversion,
+method identity, callback exclusion and the affected grid windows. Each numerical
+addition narrows at the original Float32 store; public field/palette arrays keep
+their identities, offsets, untouched bytes and synchronous visibility.
+
+The runtime checks grid dimensions, record shapes, cell bounds and the source
+loop budget. The host checks transport memory, independent writable windows and
+the complete owned return before publishing either output. A failed transaction
+or a NaN store retains original source execution, preserving observable NaN
+payloads. Pre-initialization updates and packages lacking the
+export keep the source-derived numeric Wasm path. Polygonization, geometry
+publication and upload versions retain their existing owners.
+
+The build report exposes `rustCore.marchingCubesFields`; the private
+`marchingCubesDiagnostics(...).ballLoops` counters distinguish successful
+`rustWasmCalls`, `rustBalls` and `rustPlanes`. The H2 ball-loop application suite
+checks all material selectors, wall combinations and current OBJ exports. Set
+`F3D_TEST_RUNTIME_PACKAGE` to a generated package to exercise the real export;
+the default package fixture tests the host contract. This connection establishes
+the implementation route, without a browser parity or hardware speedup claim.
+
 The build decides the route from the whole module graph with the existing route
 decider. It substitutes when at least one `WebGPURenderer` construction site routes
 to general-webgpu and the remaining sites either share that route or have proved

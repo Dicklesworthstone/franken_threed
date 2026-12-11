@@ -11,6 +11,8 @@ import * as acorn from 'acorn';
 import {rollup} from 'rollup';
 import {marchingCubesRollupPlugin} from './marching_cubes_rollup.mjs';
 import {buildApplication} from './build_application.mjs';
+import {compileMarchingCubesBallBatch} from './marching_cubes_fields.mjs';
+import {instantiateNumericKernel} from './numeric_kernel_runtime.mjs';
 import {OBJExporter} from '../../upstream/three.js/examples/jsm/exporters/OBJExporter.js';
 
 const upstream = fileURLToPath(new URL('../../upstream/three.js/', import.meta.url));
@@ -27,7 +29,7 @@ async function applicationSource(diagnostics) {
 import {MarchingCubes} from 'three/addons/objects/MarchingCubes.js';
 export {Color, ColorManagement} from 'three';
 import {ToonShader1,ToonShader2,ToonShaderHatching,ToonShaderDotted} from 'three/addons/shaders/ToonShader.js';
-${diagnostics ? `export {marchingCubesDiagnostics as diagnostics} from ${JSON.stringify('\0f3d-marching-cubes-adapter')};` : ''}
+${diagnostics ? `export {marchingCubesDiagnostics as diagnostics,installRustMarchingCubesField as installRustField} from ${JSON.stringify('\0f3d-marching-cubes-adapter')};` : ''}
 // Only asset loading is replaced. The functions below are copied verbatim
 // from the pinned application, including all ball formulas and color branches.
 const THREE = {
@@ -302,7 +304,9 @@ test('the complete application build wires the ball batch through generic numeri
   const entry = path.join(root, 'application.mjs');
   await fs.writeFile(entry, await applicationSource(true), {flag: 'wx'});
   const build = await buildApplication(entry, path.join(root, 'application-output'), {
-    packageRootUrl: pathToFileURL(upstream).href, specializeNumeric: {maxMemoryPages:9},
+    // The fixture deliberately exports a compiler-private virtual diagnostic
+    // module, which is not an ordinary application import for graph discovery.
+    packageRootUrl: pathToFileURL(upstream).href, specializeNumeric: {maxMemoryPages:9,includeLibraryChunks:true},
   });
   const metadata = path.join(build.outDir, 'package.json');
   try { await fs.writeFile(metadata, '{"type":"module"}', {flag: 'wx'}); }
@@ -331,4 +335,113 @@ test('the complete application build wires the ball batch through generic numeri
   assert.equal(module.diagnostics(local.effect).ballLoops.wasmCalls,1);
   assert.equal(module.diagnostics(local.effect).ballLoops.fallbackCalls,0);
   assert.equal(module.diagnostics(local.effect).wasmCalls,1,'polygonization also fits the nine-page heap');
+  let entries=0;
+  module.installRustField({f3d_marching_cubes_field(){entries++;throw new Error('transport should have been refused');}});
+  module.update(local,0,1);expected.update(reference,0,1);equal(local.effect,reference.effect);
+  assert.equal(entries,0,'owned Rust input and output transport both count against the nine-page budget');
+  assert.equal(module.diagnostics(local.effect).ballLoops.rustWasmCalls,0);
+  assert.equal(module.diagnostics(local.effect).ballLoops.fallbackCalls,1);
+});
+
+test('shared Rust field dispatch preserves the original H2 controls and synchronous state',async t=>{
+  // This fixture exercises the generated binding contract. The opt-in package
+  // runs the actual Rust export; the default uses the existing source-derived
+  // executable and does not claim Rust or browser rendering evidence.
+  let executeField;
+  if(process.env.F3D_TEST_RUNTIME_PACKAGE){
+    const pkg=path.resolve(process.env.F3D_TEST_RUNTIME_PACKAGE);
+    const wasm=await import(pathToFileURL(path.join(pkg,'f3d_runtime.js')));
+    await wasm.default({module_or_path:await fs.readFile(path.join(pkg,'f3d_runtime_bg.wasm'))});
+    assert.equal(typeof wasm.f3d_marching_cubes_field,'function');
+    executeField=wasm.f3d_marching_cubes_field;
+  }else{
+    const source=await fs.readFile(path.join(upstream,'examples/jsm/objects/MarchingCubes.js'),'utf8');
+    const runtimes=new Map();
+    executeField=(field,palette,size,balls,planes,fieldBase,paletteBase,maxIterations)=>{
+      let runtime=runtimes.get(maxIterations);
+      if(!runtime){runtime=instantiateNumericKernel(compileMarchingCubesBallBatch(source,{windowed:true,maxIterations}).wasm,
+        {resolveMath:()=>Math});runtimes.set(maxIterations,runtime);}
+      const f=new Float32Array(field),p=new Float32Array(palette);
+      runtime.run(f,p,size,size*size,balls,balls.length/8,planes,fieldBase,paletteBase);
+      const result=new Float32Array(f.length+p.length);result.set(f);result.set(p,f.length);return result;
+    };
+  }
+  let calls=0,mode='normal',last;
+  const entry=(...args)=>{
+    calls++;last=args;
+    const result=executeField(...args);
+    if(mode==='throw')throw new Error('failed after private field computation');
+    if(mode==='short')return result.subarray(1);
+    if(mode==='shared')return new Float32Array(new SharedArrayBuffer(result.byteLength));
+    return result;
+  };
+  const [warm,warmReference]=pair(12);
+  actual.select(warm,'shiny');expected.select(warmReference,'shiny');
+  update(warm,warmReference,.1,5,true);
+  assert.equal(actual.installRustField({}),false);
+  assert.equal(actual.installRustField({f3d_marching_cubes_field:entry}),true);
+  assert.equal(actual.installRustField({f3d_marching_cubes_field:entry}),true);
+  assert.throws(()=>actual.installRustField({f3d_marching_cubes_field(){}}),/one application runtime/);
+  update(warm,warmReference,.2,7,true,false,true);
+  assert.equal(last[7],100000000,'source loop limit crosses the Rust ABI explicitly');
+  assert.equal(actual.diagnostics(warm.effect).ballLoops.rustWasmCalls,1,'warm generated dispatch adopts the shared runtime');
+
+  await t.test('all material selectors, all wall masks and current OBJ export',()=>{
+    const [a,b]=pair(12),field=a.effect.field,palette=a.effect.palette;
+    let expectedCalls=0,expectedPlanes=0;
+    for(const material of Object.keys(a.materials)){
+      actual.select(a,material);expected.select(b,material);
+      update(a,b,.375,50,true,true,true);expectedCalls++;expectedPlanes+=3;
+    }
+    for(let mask=0;mask<8;mask++){
+      const flags=[1,2,4].map(bit=>Boolean(mask&bit));
+      update(a,b,.625,7,...flags);expectedCalls++;expectedPlanes+=flags.filter(Boolean).length;
+    }
+    const stats=actual.diagnostics(a.effect).ballLoops;
+    assert.equal(stats.rustWasmCalls,expectedCalls);assert.equal(stats.rustPlanes,expectedPlanes);
+    assert.equal(stats.fallbackCalls,0);assert.equal(stats.implementationOwner,'rust-wasm-f3d-scene');
+    assert.equal(a.effect.field,field);assert.equal(a.effect.palette,palette);
+    assert.equal(new OBJExporter().parse(a.effect),new OBJExporter().parse(b.effect));
+  });
+  await t.test('windowed transport preserves public offsets, tails and untouched NaN payloads',()=>{
+    const [a,b]=pair(40);
+    for(const {effect}of[a,b]){
+      effect.reset=()=>{};
+      for(const name of ['field','palette']){
+        const storage=new Float32Array(effect[name].length+19);storage.fill(.125);
+        effect[name]=new Float32Array(storage.buffer,16,effect[name].length+10);
+        const bits=new Uint32Array(effect[name].buffer,effect[name].byteOffset,effect[name].length);
+        bits[(name==='palette'?3:1)*18*40*40]=0x7fc01234;
+        bits[bits.length-1]=0x80000000;
+      }
+    }
+    update(a,b,0,1);
+    assert.equal(last[5],18*40*40);assert.equal(last[6],3*18*40*40);
+    for(const name of ['field','palette'])assert.deepEqual(new Uint32Array(a.effect[name].buffer),new Uint32Array(b.effect[name].buffer));
+    assert.equal(actual.diagnostics(a.effect).ballLoops.rustWasmCalls,1);
+  });
+  await t.test('failed and malformed owned returns publish nothing before complete source replay',()=>{
+    for(const failure of ['throw','short','shared']){
+      const [a,b]=pair(12);mode=failure;
+      try{update(a,b,.25,11,true,true,true);}finally{mode='normal';}
+      const stats=actual.diagnostics(a.effect).ballLoops;
+      assert.equal(stats.rustWasmCalls,0,failure);assert.equal(stats.fallbackCalls,1,failure);
+      update(a,b,.5,11,true);assert.equal(actual.diagnostics(a.effect).ballLoops.rustWasmCalls,1);
+    }
+  });
+  await t.test('overlapping windows and late typed-array hooks refuse before the Rust boundary',()=>{
+    const [a,b]=pair(12);
+    for(const {effect}of[a,b])effect.field=new Float32Array(effect.palette.buffer,4,effect.field.length);
+    let before=calls;update(a,b,.375,7,true,true,true);assert.equal(calls,before);
+    for(const [object,key]of [[Float32Array.prototype,'set'],[Float32Array,Symbol.species],
+      [Object.getPrototypeOf(Float32Array.prototype),'buffer'],[globalThis,'Float32Array'],[WebAssembly.Table.prototype,'get']]){
+      const [a,b]=pair(8),original=Object.getOwnPropertyDescriptor(object,key);let hooks=0;
+      before=calls;
+      try{
+        Object.defineProperty(object,key,{configurable:true,get(){hooks++;return original?.value;}});
+        actual.update(a,.25,5,true);expected.update(b,.25,5,true);
+      }finally{if(original)Object.defineProperty(object,key,original);else delete object[key];}
+      assert.equal(calls,before,String(key));assert.equal(hooks,0,String(key));equal(a.effect,b.effect);
+    }
+  });
 });

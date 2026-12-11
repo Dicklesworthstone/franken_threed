@@ -884,7 +884,7 @@ const RENDERER_FACTORIES = {
  * @param {{ targets: Array<{ url: string, exportName: 'WebGPURenderer' | 'WebGLRenderer' }> }} options
  * @returns {import('rollup').Plugin}
  */
-export function rendererRoutePlugin({ targets, exactSites = [], postprocessingTransforms = [], gpuComputationTransforms = [], visualPreset = "parity", rustCoreModuleUrl = null, rustTransformBatches = false }) {
+export function rendererRoutePlugin({ targets, exactSites = [], postprocessingTransforms = [], gpuComputationTransforms = [], visualPreset = "parity", rustCoreModuleUrl = null, rustTransformBatches = false, rustMarchingCubesFields = false }) {
   const byUrl = new Map(targets.map((t) => [t.url, t.exportName]));
   if (byUrl.size === 0) throw new Error("rendererRoutePlugin requires target modules");
   for (const name of byUrl.values())
@@ -959,13 +959,14 @@ export function rendererRoutePlugin({ targets, exactSites = [], postprocessingTr
         // One lazy edge and one initialization promise serve every routed
         // renderer in this graph. Constructor/import evaluation stays sync;
         // renderer.init() owns both initialization and ABI failures.
-        return `${rustTransformBatches ? 'import {installRustTransformBatch} from "\\u0000f3d-transform-batch-adapter";\n' : ''}let pending;
+        return `${rustTransformBatches ? 'import {installRustTransformBatch} from "\\u0000f3d-transform-batch-adapter";\n' : ''}${rustMarchingCubesFields ? 'import {installRustMarchingCubesField} from "\\u0000f3d-marching-cubes-adapter";\n' : ''}let pending;
 export function loadRustCore() {
   return pending ??= import(${JSON.stringify(rustCoreModuleUrl)}).then(async module => {
     if (typeof module.default !== 'function' || typeof module.WasmUniformPageAllocator !== 'function')
       throw new Error('RUST_CORE_ABI: expected wasm-bindgen initializer and WasmUniformPageAllocator');
     await module.default();
     ${rustTransformBatches ? 'installRustTransformBatch(module);' : ''}
+    ${rustMarchingCubesFields ? 'installRustMarchingCubesField(module);' : ''}
     return module;
   });
 }
@@ -1135,6 +1136,7 @@ export async function bundleWithRollup(entryPath, options = {}) {
 
   const routePlugin = options.rendererRoute ? rendererRoutePlugin({...options.rendererRoute,
     rustTransformBatches: Boolean(marchingPlugin && (!options.enabledLibraryKernels || options.enabledLibraryKernels.has('transformBatches'))),
+    rustMarchingCubesFields: Boolean(marchingPlugin && (!options.enabledLibraryKernels || options.enabledLibraryKernels.has('marchingCubes'))),
   }) : null;
   const publicPeers = new Map();
   if (options.networkedImports && isHtml) {

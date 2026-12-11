@@ -6,7 +6,7 @@ const prototype=Object.getPrototypeOf,ownKeys=Reflect.ownKeys,freeze=Object.free
 const setHas=WeakSet.prototype.has,setAdd=WeakSet.prototype.add,mapGet=WeakMap.prototype.get,mapSet=WeakMap.prototype.set;
 const own=(object,key)=>{const d=descriptor(object,key);return d && hasOwn(d,'value')?d:null;};
 const data=(object,key)=>object && own(object,key)?.value;
-const F64=Float64Array,U8=Uint8Array,decode=host.atob,charCode=String.prototype.charCodeAt;
+const F64=Float64Array,F32=Float32Array,U8=Uint8Array,decode=host.atob,charCode=String.prototype.charCodeAt;
 const owners=new WeakSet(),arrays=new WeakSet(),dispatches=new WeakMap(),statistics=new WeakMap();
 // The generic packing runtime uses ordinary collection methods and iterators.
 // Refuse late replacements BEFORE entering it: callbacks there could invalidate
@@ -15,17 +15,17 @@ const wasm=data(host,'WebAssembly'),platform=[],surfaces=[];
 const remember=(object,key)=>platform.push([object,key,descriptor(object,key)]);
 const surface=object=>{const keys=ownKeys(object);surfaces.push([object,prototype(object),keys]);
   for(let i=0;i<keys.length;i++)remember(object,keys[i]);};
-for(const name of ['globalThis','WebAssembly','Array','Object','Number','JSON','Map','Set','TextDecoder','ArrayBuffer','Float64Array','Uint8Array','Error'])remember(host,name);
+for(const name of ['globalThis','WebAssembly','Array','Object','Number','JSON','Map','Set','TextDecoder','ArrayBuffer','Float64Array','Float32Array','Uint8Array','Error'])remember(host,name);
 for(const [object,keys]of [
   [Array,['isArray',Symbol.species]],[Object,['freeze']],[Number,['isInteger','isSafeInteger']],
   [JSON,['parse']],[Map.prototype,['get','set','has',Symbol.iterator]],
   [Set.prototype,['has','add',Symbol.iterator]],
 ])for(const key of keys)remember(object,key);
-surface(Object.prototype);surface(Array.prototype);surface(U8.prototype);surface(F64.prototype);
+surface(Object.prototype);surface(Array.prototype);surface(U8.prototype);surface(F64.prototype);surface(F32.prototype);
 // The shared Rust ABI copies through generated typed-array helpers. Their
 // constructors, species, copy methods and buffer getters must stay callback-free
 // from the initial source snapshot through publication of the owned result.
-surface(F64);surface(U8);surface(prototype(F64));surface(prototype(F64.prototype));
+surface(F64);surface(F32);surface(U8);surface(prototype(F64));surface(prototype(F64.prototype));
 surface(ArrayBuffer.prototype);
 // Budget failures construct NumericKernelGuardError and use instanceof. Keep
 // their inherited name/code setters and Symbol.hasInstance route callback-free.
@@ -37,12 +37,16 @@ for(const name of ['Array','Object','Number','Map','Set','TextDecoder','ArrayBuf
 }
 const decoder=data(host,'TextDecoder'),decoderPrototype=data(decoder,'prototype');
 if(decoderPrototype)remember(decoderPrototype,'decode');
-if(wasm)for(const name of ['Module','Instance','Memory'])remember(wasm,name);
+if(wasm)for(const name of ['Module','Instance','Memory','Table'])remember(wasm,name);
 const moduleType=data(wasm,'Module'),instanceType=data(wasm,'Instance'),memoryType=data(wasm,'Memory');
 const instancePrototype=data(instanceType,'prototype'),memoryPrototype=data(memoryType,'prototype');
 if(moduleType)for(const name of ['customSections','imports','exports'])remember(moduleType,name);
 if(instanceType){remember(instanceType,'prototype');remember(instancePrototype,'exports');}
 if(memoryType){remember(memoryType,'prototype');remember(memoryPrototype,'grow');remember(memoryPrototype,'buffer');}
+// Result<_, JsValue> error handling retrieves its exception from the private
+// wasm-bindgen externref table. That lookup must not invoke a replaced get().
+const tableType=data(wasm,'Table');
+if(tableType){surface(tableType);surface(data(tableType,'prototype'));}
 function platformIntact() {
   if(!wasm)return false;
   // Indexed traversal itself must not consult a potentially replaced iterator.

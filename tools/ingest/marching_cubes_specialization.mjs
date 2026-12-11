@@ -98,7 +98,7 @@ export function specializeMarchingCubesModule(source,{
       ...(field.name==='reset'?{resetIterationLimit:field.manifest.maxIterations}:{}),
       base64:Buffer.from(field.wasm).toString('base64')}));
     registration+=`${attach}(${token},${JSON.stringify(specifications)},()=>Math);\n`;
-    registration+=`${attachBalls}(${token},${JSON.stringify(Buffer.from(balls.wasm).toString('base64'))},()=>Math);\n`;
+    registration+=`${attachBalls}(${token},${JSON.stringify(Buffer.from(balls.wasm).toString('base64'))},()=>Math,${maxMemoryPages},${maxIterations});\n`;
   }
   return {changed:true,code:header+transformed+registration,wasm:artifact.wasm,report:{...report,
     route:'retained-addon-with-guarded-wasm-polygonizer',wasmBytes:artifact.wasm.length,
