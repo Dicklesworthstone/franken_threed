@@ -1,0 +1,351 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>F3D-08.4 Render Bundles Structural Key, executeBundles Reset &amp; Rebuild Cost</title>
+</head>
+<body>
+  <script type="module">
+    const report = {
+      suite: "F3D-08.4-render-bundles",
+      userAgent: navigator.userAgent,
+      passed: false,
+      cases: [],
+      bundleEvents: [],
+      uncapturedErrors: 0,
+    };
+
+    const WGSL = `
+      struct Uniforms { color: vec4<f32>, xRange: vec4<f32> };
+      @group(0) @binding(0) var<uniform> u: Uniforms;
+      @vertex fn vs(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
+        var pts = array<vec2<f32>, 6>(
+          vec2<f32>(u.xRange.x, -1.0), vec2<f32>(u.xRange.y, -1.0), vec2<f32>(u.xRange.x,  1.0),
+          vec2<f32>(u.xRange.y, -1.0), vec2<f32>(u.xRange.y,  1.0), vec2<f32>(u.xRange.x,  1.0)
+        );
+        return vec4<f32>(pts[vi], 0.0, 1.0);
+      }
+      @fragment fn fs() -> @location(0) vec4<f32> {
+        return u.color;
+      }
+    `;
+
+    async function readbackRgba(device, tex, w, h) {
+      const bpr = Math.ceil((w * 4) / 256) * 256;
+      const rb = device.createBuffer({
+        size: bpr * h,
+        usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+      });
+      const enc = device.createCommandEncoder();
+      enc.copyTextureToBuffer({ texture: tex }, { buffer: rb, bytesPerRow: bpr }, [w, h]);
+      device.queue.submit([enc.finish()]);
+      await device.queue.onSubmittedWorkDone();
+      await rb.mapAsync(GPUMapMode.READ);
+      const raw = new Uint8Array(rb.getMappedRange());
+      const out = new Uint8Array(w * h * 4);
+      for (let y = 0; y < h; y++) {
+        out.set(raw.subarray(y * bpr, y * bpr + w * 4), y * w * 4);
+      }
+      rb.unmap();
+      rb.destroy();
+      return out;
+    }
+
+    function pxAt(buf, w, x, y) {
+      const o = (y * w + x) * 4;
+      return [buf[o], buf[o + 1], buf[o + 2], buf[o + 3]];
+    }
+
+    async function run() {
+      const adapter = await navigator.gpu.requestAdapter();
+      const device = await adapter.requestDevice();
+      device.addEventListener("uncapturederror", () => { report.uncapturedErrors++; });
+
+      const format = "rgba8unorm";
+      const mod = device.createShaderModule({ code: WGSL });
+      const bgl = device.createBindGroupLayout({
+        entries: [{ binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } }],
+      });
+      const pipeLayout = device.createPipelineLayout({ bindGroupLayouts: [bgl] });
+      const pipeline = device.createRenderPipeline({
+        layout: pipeLayout,
+        vertex: { module: mod, entryPoint: "vs" },
+        fragment: { module: mod, entryPoint: "fs", targets: [{ format }] },
+      });
+      // Distinct second pipeline for bundle-then-direct-draw state-invalidation verification
+      const pipeline2 = device.createRenderPipeline({
+        layout: pipeLayout,
+        vertex: { module: mod, entryPoint: "vs" },
+        fragment: { module: mod, entryPoint: "fs", targets: [{ format }] },
+      });
+
+      const makeUniform = (r, g, b, x0, x1) => {
+        const buf = device.createBuffer({
+          size: 32,
+          usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+        });
+        device.queue.writeBuffer(buf, 0, new Float32Array([r, g, b, 1, x0, x1, 0, 0]));
+        const bg = device.createBindGroup({
+          layout: bgl,
+          entries: [{ binding: 0, resource: { buffer: buf } }],
+        });
+        return { buf, bg };
+      };
+
+      const tex = device.createTexture({
+        size: [16, 8],
+        format,
+        usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+      });
+
+      // Structural bundle cache mirroring crates/f3d-gpu/src/buckets_and_bundles.rs
+      const bundleCache = new Map();
+      let builds = 0;
+      let reuses = 0;
+      let invalidations = 0;
+
+      function getOrBuildBundle(bundleName, structKey, recordFn) {
+        const existing = bundleCache.get(bundleName);
+        if (existing && existing.key === structKey) {
+          reuses++;
+          report.bundleEvents.push({ bundle: bundleName, event: "reuse", reason: "structural_key_match", record_ms: 0 });
+          return existing.bundle;
+        }
+        if (existing) {
+          invalidations++;
+          report.bundleEvents.push({ bundle: bundleName, event: "invalidate", reason: "structural_key_changed", record_ms: 0 });
+        }
+        const t0 = performance.now();
+        const be = device.createRenderBundleEncoder({ colorFormats: [format] });
+        recordFn(be);
+        const bundle = be.finish();
+        const recordMs = performance.now() - t0;
+        builds++;
+        bundleCache.set(bundleName, { key: structKey, bundle });
+        report.bundleEvents.push({ bundle: bundleName, event: "build", reason: existing ? "structural_rebuild" : "cold_build", record_ms: recordMs });
+        return bundle;
+      }
+
+      // -----------------------------------------------------------------
+      // Case 1: Mutating data in ALREADY BOUND uniform buffer reuses bundle
+      // (zero rebuilds) and renders updated color!
+      // -----------------------------------------------------------------
+      const uA = makeUniform(1, 0, 0, -1, 1);
+      const keyA = "gen1|pipe1|rgba8|msaa1|bgA|verts6";
+      const b1 = getOrBuildBundle("main", keyA, (be) => {
+        be.setPipeline(pipeline);
+        be.setBindGroup(0, uA.bg);
+        be.draw(6);
+      });
+      {
+        const enc = device.createCommandEncoder();
+        const pass = enc.beginRenderPass({ colorAttachments: [{ view: tex.createView(), loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 1 } }] });
+        pass.executeBundles([b1]);
+        pass.end();
+        device.queue.submit([enc.finish()]);
+      }
+      const pxFrame1 = pxAt(await readbackRgba(device, tex, 16, 8), 16, 8, 4);
+
+      // Update buffer DATA in place (red -> green) with SAME structural key -> MUST REUSE bundle!
+      device.queue.writeBuffer(uA.buf, 0, new Float32Array([0, 1, 0, 1, -1, 1, 0, 0]));
+      const b1Reused = getOrBuildBundle("main", keyA, () => { throw new Error("must reuse!"); });
+      {
+        const enc = device.createCommandEncoder();
+        const pass = enc.beginRenderPass({ colorAttachments: [{ view: tex.createView(), loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 1 } }] });
+        pass.executeBundles([b1Reused]);
+        pass.end();
+        device.queue.submit([enc.finish()]);
+      }
+      const pxFrame2 = pxAt(await readbackRgba(device, tex, 16, 8), 16, 8, 4);
+      report.cases.push({
+        case: "data_update_in_bound_buffer_reuses_bundle",
+        pxFrame1,
+        pxFrame2,
+        builds,
+        reuses,
+        passed:
+          pxFrame1[0] === 255 && pxFrame1[1] === 0 &&
+          pxFrame2[1] === 255 && pxFrame2[0] === 0 &&
+          builds === 1 && reuses === 1 && b1Reused === b1,
+      });
+
+      // -----------------------------------------------------------------
+      // Case 2: Changing recorded binding identity MUST invalidate & rebuild
+      // -----------------------------------------------------------------
+      const uLeftBlue = makeUniform(0, 0, 1, -1, 0);
+      const keyLeftBlue = "gen1|pipe1|rgba8|msaa1|bgLeftBlue|verts6";
+      const b2 = getOrBuildBundle("main", keyLeftBlue, (be) => {
+        be.setPipeline(pipeline);
+        be.setBindGroup(0, uLeftBlue.bg);
+        be.draw(6);
+      });
+      {
+        const enc = device.createCommandEncoder();
+        const pass = enc.beginRenderPass({ colorAttachments: [{ view: tex.createView(), loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 1 } }] });
+        pass.executeBundles([b2]);
+        pass.end();
+        device.queue.submit([enc.finish()]);
+      }
+      const buf2 = await readbackRgba(device, tex, 16, 8);
+      const pxL2 = pxAt(buf2, 16, 3, 4);
+      const pxR2 = pxAt(buf2, 16, 12, 4);
+      report.cases.push({
+        case: "binding_identity_change_invalidates_and_rebuilds_bundle",
+        pxL2,
+        pxR2,
+        invalidations,
+        builds,
+        passed:
+          pxL2[2] === 255 && pxL2[0] === 0 &&
+          pxR2[0] === 0 && pxR2[2] === 0 &&
+          invalidations === 1 && builds === 2,
+      });
+
+      // -----------------------------------------------------------------
+      // Case 3: executeBundles([b2]) followed by direct draw with distinct
+      // pipeline & bindGroup after mandatory pass-state cache invalidation
+      // -----------------------------------------------------------------
+      const uRightYellow = makeUniform(1, 1, 0, 0, 1);
+      {
+        // Track cached pass state and explicitly invalidate on executeBundles:
+        let cachedPipe = null;
+        let cachedBg = null;
+        const enc = device.createCommandEncoder();
+        const pass = enc.beginRenderPass({ colorAttachments: [{ view: tex.createView(), loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 1 } }] });
+        pass.setPipeline(pipeline); cachedPipe = pipeline;
+        pass.setBindGroup(0, uLeftBlue.bg); cachedBg = uLeftBlue.bg;
+        pass.executeBundles([b2]);
+        // MANDATORY WebGPU spec invalidation:
+        cachedPipe = null;
+        cachedBg = null;
+        if (cachedPipe !== pipeline2) { pass.setPipeline(pipeline2); cachedPipe = pipeline2; }
+        if (cachedBg !== uRightYellow.bg) { pass.setBindGroup(0, uRightYellow.bg); cachedBg = uRightYellow.bg; }
+        pass.draw(6);
+        pass.end();
+        device.queue.submit([enc.finish()]);
+      }
+      const buf3 = await readbackRgba(device, tex, 16, 8);
+      const pxL3 = pxAt(buf3, 16, 3, 4);
+      const pxR3 = pxAt(buf3, 16, 12, 4);
+      report.cases.push({
+        case: "execute_bundles_non_empty_then_direct_draw_distinct_bindings",
+        pxL3,
+        pxR3,
+        passed:
+          pxL3[0] === 0 && pxL3[1] === 0 && pxL3[2] === 255 &&
+          pxR3[0] === 255 && pxR3[1] === 255 && pxR3[2] === 0,
+      });
+
+      // -----------------------------------------------------------------
+      // Case 4: EMPTY executeBundles([]) ALSO clears render-pass state!
+      // Verify rebinding after empty executeBundles([]) succeeds with 0 GPU errors.
+      // -----------------------------------------------------------------
+      {
+        let cachedPipe = null;
+        let cachedBg = null;
+        const enc = device.createCommandEncoder();
+        const pass = enc.beginRenderPass({ colorAttachments: [{ view: tex.createView(), loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 1 } }] });
+        pass.setPipeline(pipeline); cachedPipe = pipeline;
+        pass.setBindGroup(0, uLeftBlue.bg); cachedBg = uLeftBlue.bg;
+        pass.executeBundles([]); // EMPTY sequence MUST reset pass state cache!
+        cachedPipe = null;
+        cachedBg = null;
+        if (cachedPipe !== pipeline) { pass.setPipeline(pipeline); cachedPipe = pipeline; }
+        if (cachedBg !== uLeftBlue.bg) { pass.setBindGroup(0, uLeftBlue.bg); cachedBg = uLeftBlue.bg; }
+        pass.draw(6);
+        pass.end();
+        device.queue.submit([enc.finish()]);
+      }
+      const buf4 = await readbackRgba(device, tex, 16, 8);
+      const pxL4 = pxAt(buf4, 16, 3, 4);
+      report.cases.push({
+        case: "execute_bundles_empty_list_state_invalidation",
+        pxL4,
+        passed: pxL4[0] === 0 && pxL4[1] === 0 && pxL4[2] === 255,
+      });
+
+      // -----------------------------------------------------------------
+      // Case 5: Frame-ring 2-slot bundle variants vs direct encoding
+      // (H1 bundle=on vs bundle=off pixel parity + real per-device record_ms)
+      // -----------------------------------------------------------------
+      const ringSlots = [makeUniform(0.4, 0.6, 0.8, -1, 1), makeUniform(0.8, 0.4, 0.2, -1, 1)];
+      const N_DRAWS = 200;
+      const ringBundles = ringSlots.map((slot, idx) =>
+        getOrBuildBundle(`ring_slot_${idx}`, `gen1|slot${idx}|draws${N_DRAWS}`, (be) => {
+          be.setPipeline(pipeline);
+          be.setBindGroup(0, slot.bg);
+          for (let d = 0; d < N_DRAWS; d++) be.draw(6);
+        })
+      );
+
+      const tBundle0 = performance.now();
+      for (let f = 0; f < 10; f++) {
+        const slotIdx = f & 1;
+        const b = getOrBuildBundle(`ring_slot_${slotIdx}`, `gen1|slot${slotIdx}|draws${N_DRAWS}`, () => {
+          throw new Error("ring bundle must reuse!");
+        });
+        const enc = device.createCommandEncoder();
+        const pass = enc.beginRenderPass({ colorAttachments: [{ view: tex.createView(), loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 1 } }] });
+        pass.executeBundles([b]);
+        pass.end();
+        device.queue.submit([enc.finish()]);
+      }
+      const bundleReplayMs = performance.now() - tBundle0;
+      const bufBundleOn = await readbackRgba(device, tex, 16, 8);
+
+      const tDirect0 = performance.now();
+      for (let f = 0; f < 10; f++) {
+        const slot = ringSlots[f & 1];
+        const enc = device.createCommandEncoder();
+        const pass = enc.beginRenderPass({ colorAttachments: [{ view: tex.createView(), loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 1 } }] });
+        pass.setPipeline(pipeline);
+        pass.setBindGroup(0, slot.bg);
+        for (let d = 0; d < N_DRAWS; d++) pass.draw(6);
+        pass.end();
+        device.queue.submit([enc.finish()]);
+      }
+      const directEncodeMs = performance.now() - tDirect0;
+      const bufBundleOff = await readbackRgba(device, tex, 16, 8);
+
+      let maxPixelDiff = 0;
+      for (let i = 0; i < bufBundleOn.length; i++) {
+        maxPixelDiff = Math.max(maxPixelDiff, Math.abs(bufBundleOn[i] - bufBundleOff[i]));
+      }
+
+      report.cases.push({
+        case: "frame_ring_2slot_bundle_toggle_parity_and_cost",
+        drawsPerFrame: N_DRAWS,
+        frames: 10,
+        ringSlotCount: ringBundles.length,
+        totalReuses: reuses,
+        bundleReplayEncodeMs: Number(bundleReplayMs.toFixed(3)),
+        directEncodeMs: Number(directEncodeMs.toFixed(3)),
+        maxPixelDiff,
+        passed: maxPixelDiff === 0 && reuses >= 11,
+      });
+
+      tex.destroy();
+      uA.buf.destroy();
+      uLeftBlue.buf.destroy();
+      uRightYellow.buf.destroy();
+      for (const s of ringSlots) s.buf.destroy();
+      device.destroy();
+
+      report.passed = report.cases.every((c) => c.passed) && report.uncapturedErrors === 0;
+    }
+
+    run()
+      .catch((err) => {
+        report.error = String(err && err.stack ? err.stack : err);
+        report.passed = false;
+      })
+      .finally(() => {
+        fetch("/report", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(report),
+        });
+      });
+  </script>
+</body>
+</html>

@@ -171,11 +171,16 @@ fn t10_7_async_callback_order_and_dedupe_instance_isolation() {
     ];
     assert_eq!(verify_dedupe_isolation(&loads_ok).unwrap(), 1);
 
-    let mut loads_shared_mat = loads_ok;
+    let mut loads_shared_mat = loads_ok.clone();
     loads_shared_mat[1].material_id = 10;
     let err = verify_dedupe_isolation(&loads_shared_mat).unwrap_err();
     assert_eq!(err.len(), 1);
     assert!(err[0].contains("material_id=10"));
+
+    // Empty backing digest MUST be rejected:
+    let mut loads_empty_digest = loads_ok;
+    loads_empty_digest[0].backing_digest_hex = "   ".into();
+    assert!(verify_dedupe_isolation(&loads_empty_digest).is_err());
 }
 
 #[test]

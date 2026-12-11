@@ -141,11 +141,11 @@
       const loader = new GLTFLoader();
 
       // ---------------------------------------------------------------
-      // Case 1: Preprocessed GLB consolidation vs runtime-parsed glTF
-      // deep semantic equality (positions, normals, indices, material, extras)
+      // Case 1: Preprocessed GLB consolidation vs multi-file HTTP glTF
+      // (/fixtures/hero.gltf + external hero.bin) deep semantic equality
       // ---------------------------------------------------------------
       const [rtGltf, preGltf] = await Promise.all([
-        parseWithLoader(loader, externalGltfJson),
+        loader.loadAsync("/fixtures/hero.gltf"),
         parseWithLoader(loader, glb.slice(0)),
       ]);
 
@@ -244,14 +244,18 @@
         const meshA = loadA.scene.getObjectByName("HeroTriangle");
         const meshB = loadB.scene.getObjectByName("HeroTriangle");
 
-        // Mutate instance A aggressively:
+        // Mutate instance A aggressively (transform, material, userData, AND geometry position buffer!):
         meshA.position.set(99, 88, 77);
         meshA.material.color.setRGB(1, 0, 0);
         meshA.userData.mutated = true;
+        meshA.geometry.attributes.position.array[0] = 999.0;
 
         const isolated =
           loadA.scene !== loadB.scene &&
           meshA !== meshB &&
+          meshA.geometry !== meshB.geometry &&
+          meshA.geometry.attributes.position.array !== meshB.geometry.attributes.position.array &&
+          meshB.geometry.attributes.position.array[0] === 0.0 &&
           meshA.material !== meshB.material &&
           meshB.position.x === 1 &&
           meshB.position.y === 2 &&

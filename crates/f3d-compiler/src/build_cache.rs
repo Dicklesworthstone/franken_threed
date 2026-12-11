@@ -12,7 +12,7 @@
 //!   updates, toolchain/feature changes, shader-option changes, or admission changes.
 //! - Verifies deterministic rebuilds by comparing two independent artifact manifests.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -128,19 +128,47 @@ struct UnitKeyFingerprint {
     asset_manifest_hash: String,
 }
 
+/// Default maximum cached unit entries retained in `BuildUnitCache`.
+pub const DEFAULT_BUILD_CACHE_MAX_ENTRIES: usize = 4096;
+
 /// Bounded in-process content-addressed build cache (`F3D-10.6`).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct BuildUnitCache {
+    max_entries: usize,
     entries: BTreeMap<String, CachedBuildUnit>,
-    last_by_unit: BTreeMap<String, UnitKeyFingerprint>,
+    insertion_order: VecDeque<String>,
+    last_by_unit: BTreeMap<(BuildUnitKind, String), UnitKeyFingerprint>,
+}
+
+impl Default for BuildUnitCache {
+    fn default() -> Self {
+        Self::with_capacity(DEFAULT_BUILD_CACHE_MAX_ENTRIES)
+    }
 }
 
 impl BuildUnitCache {
-    /// Creates an empty content-addressed build cache.
+    /// Creates an empty content-addressed build cache with `DEFAULT_BUILD_CACHE_MAX_ENTRIES`.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates an empty bounded content-addressed build cache retaining at most `max_entries`.
+    #[must_use]
+    pub fn with_capacity(max_entries: usize) -> Self {
+        Self {
+            max_entries: max_entries.max(1),
+            entries: BTreeMap::new(),
+            insertion_order: VecDeque::new(),
+            last_by_unit: BTreeMap::new(),
+        }
+    }
+
+    /// Returns the configured maximum entry capacity.
+    #[must_use]
+    pub const fn max_entries(&self) -> usize {
+        self.max_entries
     }
 
     /// Returns the total number of distinct cached unit entries.
@@ -156,7 +184,8 @@ impl BuildUnitCache {
     }
 
     /// Looks up `unit` under `inputs`; on cache miss invokes `build_bytes` to produce
-    /// the deterministic artifact bytes, inserts the result, and logs the exact miss reason.
+    /// the deterministic artifact bytes, inserts the result (evicting oldest if full),
+    /// and logs the exact miss reason.
     pub fn get_or_build<F>(
         &mut self,
         inputs: &SemanticBuildInputs,
@@ -168,9 +197,10 @@ impl BuildUnitCache {
     {
         let key = derive_unit_cache_key(inputs, unit);
         let fp = snapshot_fingerprint(inputs, unit, &key);
+        let unit_key = (unit.kind, unit.unit_id.clone());
 
         if let Some(existing) = self.entries.get(&key).cloned() {
-            self.last_by_unit.insert(unit.unit_id.clone(), fp);
+            self.last_by_unit.insert(unit_key, fp);
             let ev = CacheEvent {
                 unit_id: unit.unit_id.clone(),
                 kind: unit.kind,
@@ -181,8 +211,9 @@ impl BuildUnitCache {
             return (existing, ev);
         }
 
-        let reason = match self.last_by_unit.get(&unit.unit_id) {
+        let reason = match self.last_by_unit.get(&unit_key) {
             None => String::from("cold_miss"),
+            Some(prev) if prev.key == key => String::from("evicted_capacity_miss"),
             Some(prev) => classify_miss_reason(unit.kind, prev, &fp),
         };
 
@@ -195,8 +226,17 @@ impl BuildUnitCache {
             output_digest,
             output_bytes: bytes.len(),
         };
+        let cap = self.max_entries.max(1);
+        while self.entries.len() >= cap {
+            if let Some(oldest_key) = self.insertion_order.pop_front() {
+                self.entries.remove(&oldest_key);
+            } else {
+                break;
+            }
+        }
         self.entries.insert(key.clone(), built.clone());
-        self.last_by_unit.insert(unit.unit_id.clone(), fp);
+        self.insertion_order.push_back(key.clone());
+        self.last_by_unit.insert(unit_key, fp);
 
         let ev = CacheEvent {
             unit_id: unit.unit_id.clone(),
@@ -248,7 +288,8 @@ pub fn derive_unit_cache_key(inputs: &SemanticBuildInputs, unit: &BuildUnitSpec)
             h.field(b"admission_profile", inputs.admission_profile.as_bytes());
         }
         BuildUnitKind::PreprocessedAsset => {
-            // Asset preprocessing depends on compiler/upstream/ABI + asset unit content hash.
+            // Asset preprocessing binds compiler/upstream/ABI/admission_profile + asset content hash.
+            h.field(b"admission_profile", inputs.admission_profile.as_bytes());
         }
         BuildUnitKind::ApplicationEnvelope => {
             h.field(b"toolchain", inputs.toolchain.as_bytes());
@@ -336,7 +377,7 @@ pub fn verify_deterministic_rebuild(
     }
 
     DeterminismCheckReport {
-        deterministic: mismatches.is_empty(),
+        deterministic: !all_paths.is_empty() && mismatches.is_empty(),
         total_artifacts: all_paths.len(),
         mismatches,
         manifest_a: run_a.clone(),
@@ -424,13 +465,7 @@ fn classify_miss_reason(
     {
         reasons.push("shader_options_changed");
     }
-    if matches!(
-        kind,
-        BuildUnitKind::IslandKernel
-            | BuildUnitKind::MaterialVariantWgsl
-            | BuildUnitKind::ApplicationEnvelope
-    ) && prev.admission_profile != curr.admission_profile
-    {
+    if prev.admission_profile != curr.admission_profile {
         reasons.push("admission_profile_changed");
     }
     if matches!(kind, BuildUnitKind::ApplicationEnvelope) {

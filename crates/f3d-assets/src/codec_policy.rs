@@ -360,6 +360,13 @@ pub fn verify_dedupe_isolation(loads: &[DeduplicatedLoadInstance]) -> Result<usi
     let mut backing_groups: BTreeMap<&str, usize> = BTreeMap::new();
 
     for (idx, inst) in loads.iter().enumerate() {
+        if inst.backing_digest_hex.trim().is_empty() {
+            violations.push(format!(
+                "load #{idx} ('{}') has empty backing_digest_hex",
+                inst.logical_uri
+            ));
+            continue;
+        }
         *backing_groups.entry(inst.backing_digest_hex.as_str()).or_insert(0) += 1;
         if !seen_objects.insert(inst.scene_object_id) {
             violations.push(format!(
@@ -548,6 +555,9 @@ pub fn compute_runtime_codec_closure(input: &CodecClosureInput) -> CodecClosureR
     let reachable_set: BTreeSet<ReachableLoaderKind> =
         input.reachable_loaders.iter().copied().collect();
 
+    let static_set: BTreeSet<ReachableLoaderKind> =
+        input.static_asset_codecs.iter().copied().collect();
+
     let mut included_codecs = Vec::new();
     let mut included_runtime_items = Vec::new();
     let mut omitted_static_only_codecs = Vec::new();
@@ -557,6 +567,7 @@ pub fn compute_runtime_codec_closure(input: &CodecClosureInput) -> CodecClosureR
     for loader in all_candidates {
         let id = String::from(loader.runtime_item_id());
         let is_reachable = reachable_set.contains(&loader);
+        let is_static_used = static_set.contains(&loader);
         let is_transcoded_texture =
             matches!(loader, ReachableLoaderKind::Ktx2 | ReachableLoaderKind::Basis);
 
@@ -565,14 +576,22 @@ pub fn compute_runtime_codec_closure(input: &CodecClosureInput) -> CodecClosureR
                 "mandatory runtime decoder: reachable loader {:?} can receive unseen inputs via {:?}",
                 loader, input.external_input_sources
             ))
-        } else if is_transcoded_texture && !input.known_closed_capability_profile {
+        } else if is_transcoded_texture
+            && (is_static_used || is_reachable)
+            && !input.known_closed_capability_profile
+        {
             Some(format!(
                 "mandatory runtime transcoder: target GPU capability profile is open/unknown for {:?}",
                 loader
             ))
-        } else if !predecoded_set.contains(&loader) {
+        } else if is_static_used && !predecoded_set.contains(&loader) {
             Some(format!(
                 "mandatory runtime decoder: static assets using {:?} were not legally predecoded",
+                loader
+            ))
+        } else if is_reachable && !is_static_used && !predecoded_set.contains(&loader) {
+            Some(format!(
+                "mandatory runtime decoder: reachable loader {:?} has no static predecode proof",
                 loader
             ))
         } else {

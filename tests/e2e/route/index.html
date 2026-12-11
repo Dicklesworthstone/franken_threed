@@ -94,6 +94,7 @@
     const RealWebGL2 = globalThis.WebGL2RenderingContext;
     const RealWebGL1 = globalThis.WebGLRenderingContext;
     const origGetParam2 = RealWebGL2 ? RealWebGL2.prototype.getParameter : null;
+    const origGetParam1 = RealWebGL1 ? RealWebGL1.prototype.getParameter : null;
 
     function expectNativeGL(ctx, logicalContext) {
       const isNative2 = RealWebGL2 && ctx instanceof RealWebGL2;
@@ -102,8 +103,8 @@
         throw new Error(`expectNativeGL('${logicalContext}') failed: not an authentic host WebGL context`);
       }
       const version = isNative2
-        ? origGetParam2.call(ctx, ctx.VERSION)
-        : ctx.getParameter(ctx.VERSION);
+        ? origGetParam2.call(ctx, RealWebGL2.VERSION)
+        : origGetParam1.call(ctx, RealWebGL1.VERSION);
       if (typeof version !== "string" || !version.toLowerCase().includes("webgl")) {
         throw new Error(`expectNativeGL('${logicalContext}') failed: invalid GL VERSION '${version}'`);
       }
@@ -134,17 +135,25 @@
         return origSubmit(cmdBufs);
       };
 
-      // Instrument WebGL2 draw submission entry points strictly for test attribution counting
-      const origDrawElements = RealWebGL2.prototype.drawElements;
-      const origDrawArrays = RealWebGL2.prototype.drawArrays;
-      RealWebGL2.prototype.drawElements = function wrappedDrawElements(...args) {
-        activeTracker.record(activeGlRoute, "webgl2.drawElements", activeGlRoute === "exact-backend");
-        return origDrawElements.apply(this, args);
-      };
-      RealWebGL2.prototype.drawArrays = function wrappedDrawArrays(...args) {
-        activeTracker.record(activeGlRoute, "webgl2.drawArrays", activeGlRoute === "exact-backend");
-        return origDrawArrays.apply(this, args);
-      };
+      // Instrument ALL WebGL2 draw submission entry points strictly for test attribution counting
+      const drawHooks = [
+        "drawElements",
+        "drawArrays",
+        "drawElementsInstanced",
+        "drawArraysInstanced",
+        "drawRangeElements",
+      ];
+      const origDraws = new Map();
+      for (const name of drawHooks) {
+        if (RealWebGL2 && typeof RealWebGL2.prototype[name] === "function") {
+          const orig = RealWebGL2.prototype[name];
+          origDraws.set(name, orig);
+          RealWebGL2.prototype[name] = function wrappedWebGLDraw(...args) {
+            activeTracker.record(activeGlRoute, `webgl2.${name}`, activeGlRoute === "exact-backend");
+            return orig.apply(this, args);
+          };
+        }
+      }
 
       try {
         // ---------------------------------------------------------------
@@ -244,7 +253,7 @@
           }
 
           const hasCallPath =
-            offendingStack.includes("wrappedDrawElements") ||
+            offendingStack.includes("wrappedWebGLDraw") ||
             offendingStack.includes("drawElements") ||
             offendingStack.includes("render");
           report.cases.push({
@@ -278,6 +287,14 @@
             fakeRejected = true;
           }
 
+          // Prototype-forged fake (passes `instanceof WebGL2RenderingContext`, MUST fail native brand check!)
+          let forgedProtoRejected = false;
+          try {
+            expectNativeGL(Object.create(RealWebGL2.prototype), "forged_proto_gl_handle");
+          } catch {
+            forgedProtoRejected = true;
+          }
+
           report.cases.push({
             case: "exact_lane_expect_native_gl_and_reject_fake",
             lane: "exact",
@@ -285,18 +302,21 @@
             counts: { ...activeTracker.state.counts },
             nativeInfo,
             fakeRejected,
+            forgedProtoRejected,
             passed:
               activeTracker.state.counts.exact_backend >= 1 &&
               activeTracker.state.counts.retained === 0 &&
               nativeInfo.constructorName === "WebGL2RenderingContext" &&
-              fakeRejected,
+              fakeRejected &&
+              forgedProtoRejected,
           });
 
           renderer.dispose();
         }
       } finally {
-        RealWebGL2.prototype.drawElements = origDrawElements;
-        RealWebGL2.prototype.drawArrays = origDrawArrays;
+        for (const [name, orig] of origDraws.entries()) {
+          RealWebGL2.prototype[name] = orig;
+        }
       }
 
       report.passed = report.cases.every((c) => c.passed) && report.uncapturedErrors === 0;

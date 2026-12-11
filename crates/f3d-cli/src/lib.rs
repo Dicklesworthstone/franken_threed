@@ -20,10 +20,10 @@ use f3d_assets::{
     validate_strict_closure,
 };
 use f3d_compiler::{
-    BuildArtifactManifest, BuildReport, BuildUnitCache, BuildUnitKind, BuildUnitSpec, CacheEvent,
-    CacheHitStatus, CostModelConstants, SemanticBuildInputs, VisualPresetMode, WorklistOptimizer,
-    build_compiler_report, hash_bytes_hex128, read_ingested_bundle_json,
-    verify_deterministic_rebuild,
+    ArtifactDigestMismatch, BuildArtifactManifest, BuildReport, BuildUnitCache, BuildUnitKind,
+    BuildUnitSpec, CacheEvent, CacheHitStatus, CostModelConstants, SemanticBuildInputs,
+    VisualPresetMode, WorklistOptimizer, build_compiler_report, hash_bytes_hex128,
+    read_ingested_bundle_json, verify_deterministic_rebuild,
 };
 use f3d_conformance::{
     DEFAULT_BOOTSTRAP_SAMPLES, DEFAULT_BOOTSTRAP_SEED, PairedBenchDataset, UpstreamManifestFile,
@@ -612,6 +612,7 @@ struct CacheStageTiming {
 struct VerifyCacheOutput {
     deterministic_rebuild_passed: bool,
     total_checked_artifacts: usize,
+    determinism_mismatches: Vec<ArtifactDigestMismatch>,
     color_edit_islands_reused: bool,
     abi_bump_invalidated_all: bool,
     passed: bool,
@@ -809,6 +810,8 @@ fn run_verify_cache(args: &[String]) -> Result<String, CliError> {
     let abi_bump_invalidated_all = s_abi.hits == 0 && s_abi.misses == 4;
 
     let passed = det.deterministic
+        && s_cold.hits == 0
+        && s_cold.misses == 4
         && color_edit_islands_reused
         && s_update.hits == 3
         && s_update.misses == 1
@@ -816,6 +819,7 @@ fn run_verify_cache(args: &[String]) -> Result<String, CliError> {
     let payload = VerifyCacheOutput {
         deterministic_rebuild_passed: det.deterministic,
         total_checked_artifacts: det.total_artifacts,
+        determinism_mismatches: det.mismatches,
         color_edit_islands_reused,
         abi_bump_invalidated_all,
         passed,

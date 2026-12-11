@@ -193,10 +193,27 @@ fn t10_6_color_only_edit_hits_islands_and_assets_while_abi_bump_invalidates_all(
         assert_eq!(ev.status, CacheHitStatus::Miss, "ABI bump must miss {}", u.unit_id);
         assert!(ev.reason.contains("abi_layout_version_changed"));
     }
+    // Bounded capacity eviction MUST cap entries and report evicted_capacity_miss on re-request:
+    let mut small = BuildUnitCache::with_capacity(2);
+    assert_eq!(small.max_entries(), 2);
+    let (_, _) = small.get_or_build(&abi_bumped, &island_mc_v2, || b"a".to_vec());
+    let (_, _) = small.get_or_build(&abi_bumped, &island_orbit, || b"b".to_vec());
+    let (_, _) = small.get_or_build(&abi_bumped, &mat_toon_blue, || b"c".to_vec());
+    assert_eq!(small.len(), 2);
+    let (_, ev_evicted) = small.get_or_build(&abi_bumped, &island_mc_v2, || b"a".to_vec());
+    assert_eq!(ev_evicted.status, CacheHitStatus::Miss);
+    assert_eq!(ev_evicted.reason, "evicted_capacity_miss");
 }
 
 #[test]
 fn t10_6_deterministic_rebuild_verifier_accepts_identical_and_flags_drift() {
+    // Empty manifests (0 artifacts) MUST NOT pass as deterministic:
+    let empty_a = BuildArtifactManifest {
+        build_label: "empty-a".into(),
+        artifact_digests: BTreeMap::new(),
+        stripped_nondeterministic_inputs: vec![],
+    };
+    assert!(!verify_deterministic_rebuild(&empty_a, &empty_a).deterministic);
     let mut digests_a = BTreeMap::new();
     digests_a.insert("dist/h1.html".into(), hash_bytes_hex128(b"out", b"<html>deterministic</html>"));
     digests_a.insert("dist/toon.wgsl".into(), hash_bytes_hex128(b"out", b"@fragment fn fs() {}"));

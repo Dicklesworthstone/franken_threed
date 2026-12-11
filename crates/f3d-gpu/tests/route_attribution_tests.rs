@@ -81,6 +81,30 @@ fn t07_6_functional_lane_counts_retained_honestly_and_expect_native_gl_rejects_f
     let err = func.expect_route_new_backend("h2:main").unwrap_err();
     assert!(err.call_stack.contains("gl.drawElements"));
 
+    // Exact lane MUST refuse NewBackend submissions AND expectRoute('new-backend') MUST fail in Exact lane:
+    let mut exact = RouteAttributionTracker::new(ExecutionLane::Exact, 8);
+    exact
+        .record_submission(SubmissionAttribution {
+            frame_index: 0,
+            route: SubmissionRoute::ExactBackend,
+            logical_context: "h1:exact_webgl".into(),
+            call_stack: "at WebGLRenderer.render".into(),
+            declared_exact_gl_contract: true,
+        })
+        .unwrap();
+    assert!(exact.expect_route_new_backend("h1:exact_webgl").is_err());
+    assert!(
+        exact
+            .record_submission(SubmissionAttribution {
+                frame_index: 1,
+                route: SubmissionRoute::NewBackend,
+                logical_context: "h1:wrong_route_in_exact".into(),
+                call_stack: "at f3dSubmit".into(),
+                declared_exact_gl_contract: false,
+            })
+            .is_err()
+    );
+
     // Lane 3 (exact) + expectNativeGL:
     let authentic = NativeGlContextProof {
         logical_context: "h1:exact_webgl".into(),

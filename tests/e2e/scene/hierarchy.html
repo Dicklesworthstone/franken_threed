@@ -1,0 +1,361 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>F3D-06.2 Live Wasm F3dTransformHierarchy vs Pinned Three.js r186</title>
+</head>
+<body>
+  <script type="module">
+    import * as THREE from "/upstream/three.js/build/three.module.js";
+    import initWasm, { F3dTransformHierarchy } from "/out/browser-probe/f3d_runtime.js";
+
+    const report = {
+      suite: "F3D-06.2-wasm-transform-hierarchy",
+      userAgent: navigator.userAgent,
+      passed: false,
+      cases: [],
+      metrics: [],
+    };
+
+    // Deterministic Mulberry32 PRNG for reproducible adversarial hierarchy tests
+    function makeRng(seed) {
+      let s = seed >>> 0;
+      return () => {
+        s = (s + 0x6d2b79f5) >>> 0;
+        let t = Math.imul(s ^ (s >>> 15), 1 | s);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+    }
+
+    function compareWorlds(objects, wasmWorlds) {
+      let maxAbsDiff = 0;
+      let bitExactCount = 0;
+      let firstMismatch = null;
+      const dvExpected = new DataView(new ArrayBuffer(8));
+      const dvActual = new DataView(new ArrayBuffer(8));
+      for (let i = 0; i < objects.length; i++) {
+        const expected = objects[i].matrixWorld.elements;
+        for (let k = 0; k < 16; k++) {
+          const e = expected[k];
+          const a = wasmWorlds[i * 16 + k];
+          const d = Math.abs(e - a);
+          if (d > maxAbsDiff) maxAbsDiff = d;
+          dvExpected.setFloat64(0, e === 0 ? 0 : e, true);
+          dvActual.setFloat64(0, a === 0 ? 0 : a, true);
+          if (dvExpected.getBigUint64(0, true) === dvActual.getBigUint64(0, true)) {
+            bitExactCount++;
+          } else if (!firstMismatch && d > 1e-12) {
+            firstMismatch = {
+              node: i,
+              name: objects[i].name,
+              element: k,
+              expected: e,
+              actual: a,
+              absDiff: d,
+            };
+          }
+        }
+      }
+      return {
+        maxAbsDiff,
+        totalElements: objects.length * 16,
+        bitExactCount,
+        allBitExact: bitExactCount === objects.length * 16,
+        firstMismatch,
+      };
+    }
+
+    function buildTree(count, rng) {
+      const objects = [];
+      const parents = new Int32Array(count);
+      const locals = new Float64Array(count * 16);
+      const root = new THREE.Object3D();
+      root.name = "node_0";
+      objects.push(root);
+      parents[0] = -1;
+
+      for (let i = 1; i < count; i++) {
+        const obj = new THREE.Object3D();
+        obj.name = `node_${i}`;
+        // Balanced binary/ternary + deeper chain mix for H1/H3-shaped graphs
+        const parentIdx = i < 64 ? ((i - 1) >> 1) : (i % 7 === 0 ? i - 1 : Math.floor(rng() * i));
+        objects[parentIdx].add(obj);
+        objects.push(obj);
+        parents[i] = parentIdx;
+      }
+
+      // Populate transforms including negative scales, non-uniform shear-inducing parents,
+      // and singular zero-scale subtrees
+      for (let i = 0; i < count; i++) {
+        const o = objects[i];
+        o.position.set((rng() - 0.5) * 20, (rng() - 0.5) * 20, (rng() - 0.5) * 20);
+        o.rotation.set((rng() - 0.5) * Math.PI, (rng() - 0.5) * Math.PI, (rng() - 0.5) * Math.PI);
+        if (i % 19 === 3) {
+          // Negative non-uniform scale -> orientation flip + hierarchical shear on rotated children!
+          o.scale.set(-1.5, 2.25, -0.75);
+        } else if (i % 37 === 5) {
+          // Singular zero-scale branch (axis collapse)
+          o.scale.set(0.0, 1.5, 1.0);
+        } else if (i % 53 === 7) {
+          // Completely singular zero matrix
+          o.scale.set(0.0, 0.0, 0.0);
+        } else {
+          o.scale.set(0.5 + rng() * 2.0, 0.5 + rng() * 2.0, 0.5 + rng() * 2.0);
+        }
+        o.updateMatrix();
+        for (let k = 0; k < 16; k++) {
+          locals[i * 16 + k] = o.matrix.elements[k];
+        }
+      }
+      return { objects, parents, locals };
+    }
+
+    async function run() {
+      await initWasm({ module_or_path: "/out/browser-probe/f3d_runtime_bg.wasm" });
+
+      // -------------------------------------------------------------------
+      // Case 1: 1,024-node H1/H3 hierarchy with negative scales, hierarchical
+      // shear, and singular zero scales -> f64 bit-exact parity vs pinned r186
+      // -------------------------------------------------------------------
+      const rng = makeRng(0xF3D062);
+      const N = 1024;
+      const { objects, parents, locals } = buildTree(N, rng);
+      objects[0].updateMatrixWorld(true);
+
+      const wasmTree = new F3dTransformHierarchy(
+        parents,
+        locals,
+        new Float64Array(0),
+        new Uint8Array(0)
+      );
+      const rev1 = wasmTree.solve();
+      const stats1 = Array.from(wasmTree.solveStats());
+      const worlds1 = wasmTree.worldMatrices(rev1);
+      const cmp1 = compareWorlds(objects, worlds1);
+      report.metrics.push({
+        checkpoint: "initial_1024_solve",
+        total_nodes: N,
+        nodes_visited: stats1[0],
+        multiplied: stats1[1],
+        copied_roots: stats1[2],
+        preserved_worlds: stats1[3],
+        changed: stats1[4],
+        maxAbsDiff: cmp1.maxAbsDiff,
+        allBitExact: cmp1.allBitExact,
+      });
+      report.cases.push({
+        case: "initial_1024_negative_shear_singular_f64_parity",
+        maxAbsDiff: cmp1.maxAbsDiff,
+        allBitExact: cmp1.allBitExact,
+        stats: stats1,
+        firstMismatch: cmp1.firstMismatch,
+        passed: cmp1.maxAbsDiff === 0 && cmp1.allBitExact && stats1[0] === N,
+      });
+
+      // -------------------------------------------------------------------
+      // Case 2: Incremental dirty-subtree edit touches ONLY affected subtree!
+      // Pick node 7 (binary subtree root) and count exact descendants.
+      // -------------------------------------------------------------------
+      const subtreeRoot = 7;
+      const expectedSubtree = new Set();
+      function collectSubtree(idx) {
+        expectedSubtree.add(idx);
+        for (let c = 0; c < N; c++) {
+          if (parents[c] === idx) collectSubtree(c);
+        }
+      }
+      collectSubtree(subtreeRoot);
+
+      objects[subtreeRoot].position.x += 12.5;
+      objects[subtreeRoot].rotation.z += 0.7;
+      objects[subtreeRoot].scale.set(-2.0, 0.5, 3.0);
+      objects[subtreeRoot].updateMatrix();
+      objects[0].updateMatrixWorld(true);
+
+      const editedMat = new Float64Array(objects[subtreeRoot].matrix.elements);
+      wasmTree.setLocalMatrices(new Uint32Array([subtreeRoot]), editedMat);
+      const rev2 = wasmTree.solve();
+      const stats2 = Array.from(wasmTree.solveStats());
+      const changed2 = Array.from(wasmTree.changedIndices(rev2));
+      const worlds2 = wasmTree.worldMatrices(rev2);
+      const cmp2 = compareWorlds(objects, worlds2);
+
+      const visitedMatchesSubtree = stats2[0] === expectedSubtree.size && stats2[0] < N;
+      const changedSubsetOfSubtree = changed2.every((idx) => expectedSubtree.has(idx));
+      report.metrics.push({
+        checkpoint: "dirty_subtree_incremental_solve",
+        dirty_roots: 1,
+        subtree_size: expectedSubtree.size,
+        total_nodes: N,
+        nodes_visited: stats2[0],
+        changed: stats2[4],
+        maxAbsDiff: cmp2.maxAbsDiff,
+      });
+      report.cases.push({
+        case: "dirty_subtree_touches_only_affected_interval",
+        subtreeSize: expectedSubtree.size,
+        nodesVisited: stats2[0],
+        changedCount: changed2.length,
+        maxAbsDiff: cmp2.maxAbsDiff,
+        allBitExact: cmp2.allBitExact,
+        passed:
+          visitedMatchesSubtree &&
+          changedSubsetOfSubtree &&
+          changed2.length > 0 &&
+          cmp2.maxAbsDiff === 0 &&
+          cmp2.allBitExact,
+      });
+
+      // -------------------------------------------------------------------
+      // Case 3: Quiet frame after solve visits ZERO nodes!
+      // -------------------------------------------------------------------
+      const revQuiet = wasmTree.solve();
+      const statsQuiet = Array.from(wasmTree.solveStats());
+      report.cases.push({
+        case: "quiet_frame_visits_zero_nodes",
+        stats: statsQuiet,
+        passed: statsQuiet[0] === 0 && statsQuiet[1] === 0 && statsQuiet[4] === 0 && revQuiet === rev2,
+      });
+
+      // -------------------------------------------------------------------
+      // Case 4: Manual matrixWorldAutoUpdate = false + explicit world matrix
+      // preserved while descendants inherit it cleanly!
+      // -------------------------------------------------------------------
+      const manualNode = 3;
+      objects[manualNode].matrixWorldAutoUpdate = false;
+      const customWorld = new THREE.Matrix4().compose(
+        new THREE.Vector3(100, -50, 25),
+        new THREE.Quaternion().setFromEuler(new THREE.Euler(0.3, -0.4, 0.5)),
+        new THREE.Vector3(2.0, -1.0, 0.5)
+      );
+      objects[manualNode].matrixWorld.copy(customWorld);
+      // Force children of manualNode to inherit customWorld without overwriting manualNode itself!
+      objects[0].updateMatrixWorld(false);
+      // Also update children of manualNode explicitly like r186 does when parent matrixWorld changes:
+      for (const ch of objects[manualNode].children) {
+        ch.updateMatrixWorld(true);
+      }
+
+      wasmTree.setWorldAuto(new Uint32Array([manualNode]), new Uint8Array([0]));
+      wasmTree.setWorldMatrices(new Uint32Array([manualNode]), new Float64Array(customWorld.elements));
+      const rev4 = wasmTree.solve();
+      const stats4 = Array.from(wasmTree.solveStats());
+      const worlds4 = wasmTree.worldMatrices(rev4);
+      const cmp4 = compareWorlds(objects, worlds4);
+      report.cases.push({
+        case: "manual_world_auto_false_preserves_external_world_and_propagates_to_children",
+        stats: stats4,
+        maxAbsDiff: cmp4.maxAbsDiff,
+        allBitExact: cmp4.allBitExact,
+        firstMismatch: cmp4.firstMismatch,
+        passed: cmp4.maxAbsDiff === 0 && cmp4.allBitExact && stats4[3] >= 1,
+      });
+
+      // Re-enable world_auto on manualNode before reparent stress
+      objects[manualNode].matrixWorldAutoUpdate = true;
+      wasmTree.setWorldAuto(new Uint32Array([manualNode]), new Uint8Array([1]));
+      objects[0].updateMatrixWorld(true);
+      wasmTree.solve();
+
+      // -------------------------------------------------------------------
+      // Case 5: Validated reparenting + 50-step randomized adversarial sequence
+      // on a 64-node tree with TRS edits, negative/zero scales, and reparents!
+      // -------------------------------------------------------------------
+      const S = 64;
+      const rngAdv = makeRng(0xBAD5EED);
+      const adv = buildTree(S, rngAdv);
+      adv.objects[0].updateMatrixWorld(true);
+      const advWasm = new F3dTransformHierarchy(
+        adv.parents,
+        adv.locals,
+        new Float64Array(0),
+        new Uint8Array(0)
+      );
+      advWasm.solve();
+
+      let advMaxDiff = 0;
+      let advBitExactSteps = 0;
+      let advFirstMismatch = null;
+      const curParents = new Int32Array(adv.parents);
+
+      function isAncestor(candAnc, node) {
+        let p = node;
+        while (p !== -1) {
+          if (p === candAnc) return true;
+          p = curParents[p];
+        }
+        return false;
+      }
+
+      for (let step = 0; step < 50; step++) {
+        if (step % 5 === 0) {
+          // Validated reparent of a non-root node to a non-descendant parent
+          const child = 1 + Math.floor(rngAdv() * (S - 1));
+          let newParent = Math.floor(rngAdv() * S);
+          if (isAncestor(child, newParent)) newParent = 0;
+          adv.objects[newParent].add(adv.objects[child]);
+          curParents[child] = newParent;
+          advWasm.reparent(curParents);
+        } else {
+          // Mutate 1..3 nodes' local TRS (incl. negative & singular scales)
+          const k = 1 + Math.floor(rngAdv() * 3);
+          const idxs = [];
+          const mats = [];
+          for (let j = 0; j < k; j++) {
+            const idx = Math.floor(rngAdv() * S);
+            if (idxs.includes(idx)) continue;
+            const o = adv.objects[idx];
+            o.position.set((rngAdv() - 0.5) * 10, (rngAdv() - 0.5) * 10, (rngAdv() - 0.5) * 10);
+            o.rotation.set(rngAdv() * 6.28, rngAdv() * 6.28, rngAdv() * 6.28);
+            const r = rngAdv();
+            if (r < 0.2) o.scale.set(-1, -2, 0.5);
+            else if (r < 0.3) o.scale.set(0, 1, 0);
+            else o.scale.set(0.25 + rngAdv() * 3, 0.25 + rngAdv() * 3, 0.25 + rngAdv() * 3);
+            o.updateMatrix();
+            idxs.push(idx);
+            mats.push(...o.matrix.elements);
+          }
+          advWasm.setLocalMatrices(new Uint32Array(idxs), new Float64Array(mats));
+        }
+
+        adv.objects[0].updateMatrixWorld(true);
+        const revS = advWasm.solve();
+        const cmpS = compareWorlds(adv.objects, advWasm.worldMatrices(revS));
+        advMaxDiff = Math.max(advMaxDiff, cmpS.maxAbsDiff);
+        if (cmpS.allBitExact) advBitExactSteps++;
+        if (!advFirstMismatch && cmpS.firstMismatch) {
+          advFirstMismatch = { step, ...cmpS.firstMismatch };
+        }
+      }
+
+      report.cases.push({
+        case: "adversarial_50step_reparent_and_trs_parity_vs_r186",
+        nodes: S,
+        steps: 50,
+        bitExactSteps: advBitExactSteps,
+        maxAbsDiff: advMaxDiff,
+        firstMismatch: advFirstMismatch,
+        passed: advMaxDiff === 0 && advBitExactSteps === 50,
+      });
+
+      wasmTree.free();
+      advWasm.free();
+      report.passed = report.cases.every((c) => c.passed);
+    }
+
+    run()
+      .catch((err) => {
+        report.error = String(err && err.stack ? err.stack : err);
+        report.passed = false;
+      })
+      .finally(() => {
+        fetch("/report", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(report),
+        });
+      });
+  </script>
+</body>
+</html>

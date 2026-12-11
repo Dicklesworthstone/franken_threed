@@ -8,11 +8,12 @@
 use std::collections::BTreeMap;
 
 use f3d_assets::{
-    ClosureViolation, DeploymentMode, EmbeddedBinaryAsset, PackError, StandalonePackInput,
-    StrictClosureReport, compute_standalone_csp, decode_base64, decode_base64_chunked,
-    emit_standalone_html, encode_base64, encode_base64_chunked, encode_script_safe_json_string,
-    escape_html_attr, escape_html_text, select_deployment_mode, validate_emitted_html_scripts,
-    verify_isolation_headers,
+    ClosureViolation, DeploymentMode, EmbeddedBinaryAsset, PackError, PackagingRequest,
+    StandalonePackInput, StrictClosureReport, compute_standalone_csp, decode_base64,
+    decode_base64_chunked, emit_standalone_html, encode_base64, encode_base64_chunked,
+    encode_script_safe_json_string, escape_html_attr, escape_html_text, evaluate_packaging_request,
+    select_deployment_mode, validate_emitted_html_scripts, verify_isolation_headers,
+    verify_standalone_notices,
 };
 
 fn closed_report() -> StrictClosureReport {
@@ -108,6 +109,7 @@ fn t10_2_emit_standalone_html_survives_hostile_shader_publishes_csp_and_memory_a
     assert_eq!(css_cat.encoded_bytes, css_cat.raw_bytes + 1);
     // Transient chunk memory is clamped to actual max payload (8 bytes raw + 12 Base64 = 20 B, not 153 KiB):
     assert_eq!(out.memory.max_chunk_transient_bytes, 8 + 12);
+    assert!(out.html.contains("<link rel=\"icon\" href=\"data:,\">"));
     assert!(out.html.contains("Content-Security-Policy"));
     assert!(out.csp.header_value.contains("'wasm-unsafe-eval'"));
     assert!(out.csp.header_value.contains("connect-src 'none'"));
@@ -196,4 +198,73 @@ fn t10_3_deployment_selector_and_isolation_header_verifier() {
     let missing = verify_isolation_headers(&[("Content-Type".into(), "text/html".into())])
         .expect_err("missing COOP/COEP must fail");
     assert_eq!(missing.len(), 2);
+}
+
+#[test]
+fn t10_5_packaging_interceptor_allows_only_hash_verified_frozen_document_and_checks_notices() {
+    let frozen_hash = "sha256:0123456789abcdef";
+
+    // Intentional H1 query-string navigation to the frozen HTML with matching hash is ALLOWED:
+    let nav_ok = evaluate_packaging_request(
+        &PackagingRequest {
+            request_path: "/h1.standalone.html".into(),
+            query: "backend=webgl&count=4000&bundle=0".into(),
+            is_document_navigation: true,
+            served_document_hash: Some(frozen_hash.into()),
+        },
+        "/h1.standalone.html",
+        frozen_hash,
+    );
+    assert!(nav_ok.allowed);
+    assert_eq!(nav_ok.hash_match, Some(true));
+    assert_eq!(nav_ok.url, "/h1.standalone.html?backend=webgl&count=4000&bundle=0");
+
+    // Any subresource fetch/Wasm/asset request after load MUST BE DENIED:
+    let sub_denied = evaluate_packaging_request(
+        &PackagingRequest {
+            request_path: "/textures/env.png".into(),
+            query: String::new(),
+            is_document_navigation: false,
+            served_document_hash: None,
+        },
+        "/h1.standalone.html",
+        frozen_hash,
+    );
+    assert!(!sub_denied.allowed);
+    assert_eq!(sub_denied.hash_match, None);
+
+    // Navigation to frozen document with tampered bytes MUST BE DENIED:
+    let tampered = evaluate_packaging_request(
+        &PackagingRequest {
+            request_path: "/h1.standalone.html".into(),
+            query: "backend=webgl".into(),
+            is_document_navigation: true,
+            served_document_hash: Some("sha256:tampered".into()),
+        },
+        "/h1.standalone.html",
+        frozen_hash,
+    );
+    assert!(!tampered.allowed);
+    assert_eq!(tampered.hash_match, Some(false));
+
+    // Navigation to any other HTML path MUST BE DENIED:
+    let other_doc = evaluate_packaging_request(
+        &PackagingRequest {
+            request_path: "/other.html".into(),
+            query: String::new(),
+            is_document_navigation: true,
+            served_document_hash: Some(frozen_hash.into()),
+        },
+        "/h1.standalone.html",
+        frozen_hash,
+    );
+    assert!(!other_doc.allowed);
+
+    // Embedded license notices check:
+    let notices = vec![
+        "Three.js r186 MIT License (148ef33e)".into(),
+        "FrankenThreeD Runtime Notice".into(),
+    ];
+    assert!(verify_standalone_notices(&notices, &["Three.js r186", "MIT"]).is_ok());
+    assert!(verify_standalone_notices(&notices, &["Draco Apache-2.0"]).is_err());
 }

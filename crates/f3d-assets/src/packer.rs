@@ -596,6 +596,9 @@ pub fn emit_standalone_html(
         ));
     }
     html.push_str(&format!("<title>{}</title>\n", escape_html_text(&input.title)));
+    // Prevent browsers (notably Safari) from issuing an implicit `/favicon.ico` subresource
+    // fetch that violates standalone `default-src 'none'; img-src data:` CSP policies:
+    html.push_str("<link rel=\"icon\" href=\"data:,\">\n");
     let safe_css = if has_css {
         escape_style_close_tag(&input.css)
     } else {
@@ -981,5 +984,113 @@ pub fn verify_isolation_headers(headers: &[(String, String)]) -> Result<(), Vec<
         Ok(())
     } else {
         Err(errors)
+    }
+}
+
+/// Request metadata audited by the `F3D-10.5` standalone packaging verification harness.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct PackagingRequest {
+    /// Request URL path (excluding query string), e.g. `/` or `/artifact.html`.
+    pub request_path: String,
+    /// Optional query string (e.g. `backend=webgl&count=100&bundle=0`).
+    pub query: String,
+    /// `true` for a top-level document navigation request (`sec-fetch-mode: navigate`);
+    /// `false` for any subresource, script, Wasm, image, font, or `fetch()` request.
+    pub is_document_navigation: bool,
+    /// Digest of the bytes about to be served (checked against frozen artifact hash on navigation).
+    pub served_document_hash: Option<String>,
+}
+
+/// Recorded disposition for one intercepted request in the `F3D-10.5` harness.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct PackagingRequestDisposition {
+    /// Full path + optional query audited.
+    pub url: String,
+    /// `true` iff the request is allowed under the strict standalone deny-all rule.
+    pub allowed: bool,
+    /// Deterministic rationale.
+    pub reason: String,
+    /// `Some(true)` on hash-verified frozen document navigation, `Some(false)` on hash mismatch,
+    /// `None` for non-document requests.
+    pub hash_match: Option<bool>,
+}
+
+/// Evaluates an intercepted HTTP request under Plan §10.6 / `F3D-10.5` standalone verification rules:
+/// - Denies ALL subresource, code, asset, worker, and `fetch()` requests unconditionally.
+/// - Allows ONLY top-level document navigation to `frozen_document_path` (preserving arbitrary
+///   query parameters like H1's `?backend=webgl&count=4000&bundle=0`) AND ONLY when
+///   `served_document_hash` exactly matches `frozen_document_hash`.
+#[must_use]
+pub fn evaluate_packaging_request(
+    req: &PackagingRequest,
+    frozen_document_path: &str,
+    frozen_document_hash: &str,
+) -> PackagingRequestDisposition {
+    let url = if req.query.is_empty() {
+        req.request_path.clone()
+    } else {
+        format!("{}?{}", req.request_path, req.query)
+    };
+
+    if !req.is_document_navigation {
+        return PackagingRequestDisposition {
+            url,
+            allowed: false,
+            reason: String::from("denied_subresource_request_after_document_load"),
+            hash_match: None,
+        };
+    }
+
+    if req.request_path != frozen_document_path {
+        return PackagingRequestDisposition {
+            url,
+            allowed: false,
+            reason: format!(
+                "denied_navigation_to_non_frozen_document (expected '{frozen_document_path}')"
+            ),
+            hash_match: Some(false),
+        };
+    }
+
+    let matched = req.served_document_hash.as_deref() == Some(frozen_document_hash);
+    if !matched {
+        return PackagingRequestDisposition {
+            url,
+            allowed: false,
+            reason: String::from("denied_frozen_document_hash_mismatch"),
+            hash_match: Some(false),
+        };
+    }
+
+    PackagingRequestDisposition {
+        url,
+        allowed: true,
+        reason: String::from("allowed_frozen_document_navigation_hash_verified"),
+        hash_match: Some(true),
+    }
+}
+
+/// Verifies that every required license/attribution notice (e.g. Three.js r186 MIT,
+/// third-party codecs) is present inside the packed notices list (`F3D-10.5`).
+pub fn verify_standalone_notices(
+    packed_notices: &[String],
+    required_substrings: &[&str],
+) -> Result<(), Vec<String>> {
+    let mut missing = Vec::new();
+    for &req in required_substrings {
+        let req_lc = req.to_ascii_lowercase();
+        let found = packed_notices
+            .iter()
+            .any(|n| n.to_ascii_lowercase().contains(&req_lc));
+        if !found {
+            missing.push(format!("missing required embedded license notice matching '{req}'"));
+        }
+    }
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(missing)
     }
 }

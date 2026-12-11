@@ -34,8 +34,9 @@ pub use barriers::{
 };
 pub use build_cache::{
     ArtifactDigestMismatch, BuildArtifactManifest, BuildUnitCache, BuildUnitKind, BuildUnitSpec,
-    CacheEvent, CacheHitStatus, CachedBuildUnit, DeterminismCheckReport, SemanticBuildInputs,
-    derive_unit_cache_key, hash_bytes_hex128, verify_deterministic_rebuild,
+    CacheEvent, CacheHitStatus, CachedBuildUnit, DEFAULT_BUILD_CACHE_MAX_ENTRIES,
+    DeterminismCheckReport, SemanticBuildInputs, derive_unit_cache_key, hash_bytes_hex128,
+    verify_deterministic_rebuild,
 };
 pub use bundle_reader::{BundleReadError, INGEST_BUNDLE_SCHEMA_VERSION};
 #[cfg(feature = "serde")]

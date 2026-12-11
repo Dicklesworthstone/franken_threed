@@ -225,13 +225,16 @@ impl RouteAttributionTracker {
             }
         }
 
-        if self.lane == ExecutionLane::Exact && entry.route == SubmissionRoute::RetainedRenderer {
+        if self.lane == ExecutionLane::Exact && entry.route != SubmissionRoute::ExactBackend {
             let v = AttributionViolation {
                 lane: self.lane,
                 offending_route: entry.route,
                 logical_context: entry.logical_context,
                 call_stack: entry.call_stack,
-                detail: String::from("exact lane refused non-exact retained submission"),
+                detail: format!(
+                    "exact lane refused non-exact submission route {:?}",
+                    entry.route
+                ),
             };
             if self.first_violation.is_none() {
                 self.first_violation = Some(v.clone());
@@ -268,6 +271,35 @@ impl RouteAttributionTracker {
                 detail: format!(
                     "expectRoute('new-backend') failed: {} retained renderer submission(s) observed",
                     self.counts.retained
+                ),
+            });
+        }
+        if self.lane == ExecutionLane::Exact {
+            return Err(AttributionViolation {
+                lane: self.lane,
+                offending_route: SubmissionRoute::ExactBackend,
+                logical_context: String::from(logical_context),
+                call_stack: String::from("<expectRoute('new-backend') called inside exact lane>"),
+                detail: String::from(
+                    "expectRoute('new-backend') cannot pass in exact-backend lane",
+                ),
+            });
+        }
+        if self.counts.exact_backend > 0 {
+            let stack = self
+                .history
+                .iter()
+                .find(|h| h.route == SubmissionRoute::ExactBackend)
+                .map(|h| h.call_stack.clone())
+                .unwrap_or_else(|| String::from("<stack evicted from ring>"));
+            return Err(AttributionViolation {
+                lane: self.lane,
+                offending_route: SubmissionRoute::ExactBackend,
+                logical_context: String::from(logical_context),
+                call_stack: stack,
+                detail: format!(
+                    "expectRoute('new-backend') failed: {} exact-backend submission(s) observed",
+                    self.counts.exact_backend
                 ),
             });
         }

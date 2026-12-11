@@ -44,10 +44,11 @@ pub use mesh_opt::{
 };
 pub use packer::{
     ArtifactCategoryBytes, CspPolicy, DEFAULT_BASE64_CHUNK_BYTES, DeploymentDecision,
-    DeploymentMode, EmbeddedBinaryAsset, IsolationHeaderManifest, PackError, REQUIRED_COEP_HEADER,
-    REQUIRED_COOP_HEADER, StandalonePackInput, StandalonePackOutput, StartupMemoryAccounting,
-    compute_standalone_csp, decode_base64, decode_base64_chunked, emit_standalone_html,
-    encode_base64, encode_base64_chunked, encode_script_safe_json_string, escape_html_attr,
-    escape_html_text, select_deployment_mode, validate_emitted_html_scripts,
-    validate_inline_script_source, verify_isolation_headers,
+    DeploymentMode, EmbeddedBinaryAsset, IsolationHeaderManifest, PackError, PackagingRequest,
+    PackagingRequestDisposition, REQUIRED_COEP_HEADER, REQUIRED_COOP_HEADER, StandalonePackInput,
+    StandalonePackOutput, StartupMemoryAccounting, compute_standalone_csp, decode_base64,
+    decode_base64_chunked, emit_standalone_html, encode_base64, encode_base64_chunked,
+    encode_script_safe_json_string, escape_html_attr, escape_html_text, evaluate_packaging_request,
+    select_deployment_mode, validate_emitted_html_scripts, validate_inline_script_source,
+    verify_isolation_headers, verify_standalone_notices,
 };
