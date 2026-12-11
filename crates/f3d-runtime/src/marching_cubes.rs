@@ -173,40 +173,49 @@ mod browser {
             self.inner.update(flat_shading).vertex_count as u32
         }
 
-        /// Copies active position floats in place into a caller-owned JS `Float32Array`,
-        /// preserving TypedArray buffer identity (`===`). Returns float elements copied.
+        /// Copies ONLY the active emitted position floats directly into a caller-owned
+        /// JS `Float32Array` via `js_sys::Float32Array::copy_from` — zero inbound JS->Wasm
+        /// copy, zero temporary Wasm allocation, preserving TypedArray buffer identity (`===`).
         #[wasm_bindgen(js_name = copyActivePositions)]
-        pub fn copy_active_positions(&self, dst: &mut [f32]) -> u32 {
+        pub fn copy_active_positions(&self, dst: &js_sys::Float32Array) -> u32 {
             let src = self.inner.active_positions();
-            let n = src.len().min(dst.len());
-            dst[..n].copy_from_slice(&src[..n]);
+            let n = src.len().min(dst.length() as usize);
+            if n > 0 {
+                dst.subarray(0, n as u32).copy_from(&src[..n]);
+            }
             n as u32
         }
 
-        /// Copies active normal floats in place into a caller-owned JS `Float32Array`.
+        /// Copies ONLY the active emitted normal floats directly into a caller-owned JS `Float32Array`.
         #[wasm_bindgen(js_name = copyActiveNormals)]
-        pub fn copy_active_normals(&self, dst: &mut [f32]) -> u32 {
+        pub fn copy_active_normals(&self, dst: &js_sys::Float32Array) -> u32 {
             let src = self.inner.active_normals();
-            let n = src.len().min(dst.len());
-            dst[..n].copy_from_slice(&src[..n]);
+            let n = src.len().min(dst.length() as usize);
+            if n > 0 {
+                dst.subarray(0, n as u32).copy_from(&src[..n]);
+            }
             n as u32
         }
 
-        /// Copies active UV floats in place into a caller-owned JS `Float32Array`.
+        /// Copies ONLY the active emitted UV floats directly into a caller-owned JS `Float32Array`.
         #[wasm_bindgen(js_name = copyActiveUvs)]
-        pub fn copy_active_uvs(&self, dst: &mut [f32]) -> u32 {
+        pub fn copy_active_uvs(&self, dst: &js_sys::Float32Array) -> u32 {
             let src = self.inner.active_uvs();
-            let n = src.len().min(dst.len());
-            dst[..n].copy_from_slice(&src[..n]);
+            let n = src.len().min(dst.length() as usize);
+            if n > 0 {
+                dst.subarray(0, n as u32).copy_from(&src[..n]);
+            }
             n as u32
         }
 
-        /// Copies active color floats in place into a caller-owned JS `Float32Array`.
+        /// Copies ONLY the active emitted color floats directly into a caller-owned JS `Float32Array`.
         #[wasm_bindgen(js_name = copyActiveColors)]
-        pub fn copy_active_colors(&self, dst: &mut [f32]) -> u32 {
+        pub fn copy_active_colors(&self, dst: &js_sys::Float32Array) -> u32 {
             let src = self.inner.active_colors();
-            let n = src.len().min(dst.len());
-            dst[..n].copy_from_slice(&src[..n]);
+            let n = src.len().min(dst.length() as usize);
+            if n > 0 {
+                dst.subarray(0, n as u32).copy_from(&src[..n]);
+            }
             n as u32
         }
     }

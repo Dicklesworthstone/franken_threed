@@ -14,6 +14,7 @@ extern crate alloc;
 
 pub mod attribute_history;
 pub mod bvh;
+pub mod deps;
 pub mod hierarchy;
 pub mod marching_cubes;
 pub mod marching_cubes_tables;
@@ -29,6 +30,10 @@ pub use attribute_history::{
 pub use bvh::{
     BvhMetrics, BvhObjectEntry, BvhObjectKind, BvhRebuildReason, DEFAULT_REBUILD_SAH_RATIO,
     RaycastHit, SceneBvh, TriangleBvh, TriangleHit, TrianglePrim, sort_raycast_hits_r186,
+};
+pub use deps::{
+    ConsumedVersions, DependencyFrameStats, DependencyKind, DerivedTarget, DirtyBitset,
+    PrecomputedUpdateClass, SemanticDependencyGraph, StructuralEvent,
 };
 pub use hierarchy::{HierarchyError, HierarchySolveStats, TransformHierarchy};
 pub use marching_cubes::{

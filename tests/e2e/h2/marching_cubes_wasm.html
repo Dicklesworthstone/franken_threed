@@ -1,0 +1,376 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>FrankenThreeD F3D-09.1 Live Browser Wasm MarchingCubes Differential Proof</title>
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "/upstream/three.js/build/three.module.js"
+    }
+  }
+  </script>
+</head>
+<body>
+<pre id="status">Running F3D-09.1 live browser Wasm MarchingCubes bit-exact differential proof...</pre>
+<script type="module">
+import * as THREE from "three";
+import { MarchingCubes } from "/upstream/three.js/examples/jsm/objects/MarchingCubes.js";
+import initWasm, { F3dMarchingCubes } from "/out/browser-probe/f3d_runtime.js";
+
+const statusEl = document.getElementById("status");
+
+function fnv1a64Float32(arr, len) {
+  const bytes = new Uint8Array(arr.buffer, arr.byteOffset, len * 4);
+  let hash = 0xcbf29ce484222325n;
+  const prime = 0x100000001b3n;
+  const mask = 0xffffffffffffffffn;
+  for (let i = 0; i < bytes.length; i++) {
+    hash ^= BigInt(bytes[i]);
+    hash = (hash * prime) & mask;
+  }
+  return hash.toString(16).padStart(16, "0");
+}
+
+function runScenario1(useBatch) {
+  const res = 28;
+  const maxPoly = 100000;
+  const mat = new THREE.MeshPhongMaterial({ flatShading: false });
+  const refMc = new MarchingCubes(res, mat, true, true, maxPoly);
+  refMc.isolation = 80;
+  refMc.reset();
+
+  const wasmMc = new F3dMarchingCubes(res, true, true, maxPoly);
+  wasmMc.isolation = 80;
+  wasmMc.reset();
+
+  const numblobs = 10;
+  const time = 1.25;
+  const subtract = 12;
+  const strength = 1.2 / ((Math.sqrt(numblobs) - 1) / 4 + 1);
+  const rainbow = [
+    new THREE.Color(1, 0, 0),
+    new THREE.Color(1, 0.5, 0),
+    new THREE.Color(1, 1, 0),
+    new THREE.Color(0, 1, 0),
+    new THREE.Color(0, 0, 1),
+    new THREE.Color(0.5, 0, 1),
+  ];
+
+  const packed = new Float64Array(numblobs * 9);
+  for (let i = 0; i < numblobs; i++) {
+    const ballx = Math.sin(i + 1.26 * time * (1.03 + 0.5 * Math.cos(0.21 * i))) * 0.27 + 0.5;
+    const bally = Math.abs(Math.cos(i + 1.12 * time * Math.cos(1.22 + 0.1424 * i))) * 0.77;
+    const ballz = Math.cos(i + 1.32 * time * 0.1 * Math.sin(0.92 + 0.53 * i)) * 0.27 + 0.5;
+    const c = i % 3 === 0 ? undefined : rainbow[i % rainbow.length];
+    refMc.addBall(ballx, bally, ballz, strength, subtract, c);
+    if (useBatch) {
+      const b = i * 9;
+      packed[b + 0] = ballx;
+      packed[b + 1] = bally;
+      packed[b + 2] = ballz;
+      packed[b + 3] = strength;
+      packed[b + 4] = subtract;
+      packed[b + 5] = c ? 1 : 0;
+      packed[b + 6] = c ? c.r : 0;
+      packed[b + 7] = c ? c.g : 0;
+      packed[b + 8] = c ? c.b : 0;
+    } else {
+      wasmMc.addBall(ballx, bally, ballz, strength, subtract, Boolean(c), c ? c.r : 0, c ? c.g : 0, c ? c.b : 0);
+    }
+  }
+  if (useBatch) {
+    wasmMc.addBallBatch(packed);
+  }
+  refMc.addPlaneY(2, 12);
+  refMc.addPlaneX(2, 12);
+  refMc.addPlaneZ(2, 12);
+  refMc.update();
+
+  wasmMc.addPlaneY(2, 12);
+  wasmMc.addPlaneX(2, 12);
+  wasmMc.addPlaneZ(2, 12);
+  const wasmCount = wasmMc.update(false);
+
+  // Copy into JS-owned preallocated Float32Arrays (preserving TypedArray identity ===!)
+  const hostPos = new Float32Array(maxPoly * 9);
+  const hostNorm = new Float32Array(maxPoly * 9);
+  const hostUv = new Float32Array(maxPoly * 6);
+  const hostCol = new Float32Array(maxPoly * 9);
+  const posRef = hostPos;
+  const normRef = hostNorm;
+  const uvRef = hostUv;
+  const colRef = hostCol;
+
+  wasmMc.copyActivePositions(hostPos);
+  wasmMc.copyActiveNormals(hostNorm);
+  wasmMc.copyActiveUvs(hostUv);
+  wasmMc.copyActiveColors(hostCol);
+
+  const identityPreserved =
+    hostPos === posRef && hostNorm === normRef && hostUv === uvRef && hostCol === colRef;
+
+  const refPosHash = fnv1a64Float32(refMc.positionArray, refMc.count * 3);
+  const wasmPosHash = fnv1a64Float32(hostPos, wasmCount * 3);
+  const refNormHash = fnv1a64Float32(refMc.normalArray, refMc.count * 3);
+  const wasmNormHash = fnv1a64Float32(hostNorm, wasmCount * 3);
+  const refUvHash = fnv1a64Float32(refMc.uvArray, refMc.count * 2);
+  const wasmUvHash = fnv1a64Float32(hostUv, wasmCount * 2);
+  const refColHash = fnv1a64Float32(refMc.colorArray, refMc.count * 3);
+  const wasmColHash = fnv1a64Float32(hostCol, wasmCount * 3);
+
+  wasmMc.free();
+
+  const passed =
+    identityPreserved &&
+    wasmCount === refMc.count &&
+    wasmPosHash === refPosHash &&
+    wasmNormHash === refNormHash &&
+    wasmUvHash === refUvHash &&
+    wasmColHash === refColHash;
+
+  return {
+    name: useBatch ? "h2_res28_uv_color_walls_batched" : "h2_res28_uv_color_walls_scalar",
+    passed,
+    identityPreserved,
+    refCount: refMc.count,
+    wasmCount,
+    bitExactPos: wasmPosHash === refPosHash,
+    bitExactNorm: wasmNormHash === refNormHash,
+    bitExactUv: wasmUvHash === refUvHash,
+    bitExactCol: wasmColHash === refColHash,
+    posHash: wasmPosHash,
+  };
+}
+
+function runScenario2FlatBlurSetCell() {
+  const res = 40;
+  const maxPoly = 120000;
+  const mat = new THREE.MeshStandardMaterial({ flatShading: true });
+  const refMc = new MarchingCubes(res, mat, false, true, maxPoly);
+  refMc.isolation = 64;
+  refMc.reset();
+
+  const wasmMc = new F3dMarchingCubes(res, false, true, maxPoly);
+  wasmMc.isolation = 64;
+  wasmMc.reset();
+
+  refMc.addBall(0.45, 0.5, 0.5, 0.9, 12, new THREE.Color(0.2, 0.8, 0.4));
+  refMc.addBall(0.58, 0.52, 0.48, -0.35, 10, new THREE.Color(0.9, 0.1, 0.2));
+  refMc.addBall(0.5, 0.35, 0.55, 0.7, 11);
+  refMc.setCell(20, 20, 20, 150.25);
+  const refBefore = refMc.getCell(20, 20, 20);
+  refMc.blur(1);
+  const refAfter = refMc.getCell(20, 20, 20);
+  refMc.update();
+
+  wasmMc.addBall(0.45, 0.5, 0.5, 0.9, 12, true, 0.2, 0.8, 0.4);
+  wasmMc.addBall(0.58, 0.52, 0.48, -0.35, 10, true, 0.9, 0.1, 0.2);
+  wasmMc.addBall(0.5, 0.35, 0.55, 0.7, 11, false, 0, 0, 0);
+  wasmMc.setCell(20, 20, 20, 150.25);
+  const wasmBefore = wasmMc.getCell(20, 20, 20);
+  wasmMc.blur(1);
+  const wasmAfter = wasmMc.getCell(20, 20, 20);
+  const wasmCount = wasmMc.update(true);
+
+  const hostPos = new Float32Array(maxPoly * 9);
+  const hostNorm = new Float32Array(maxPoly * 9);
+  const hostCol = new Float32Array(maxPoly * 9);
+  wasmMc.copyActivePositions(hostPos);
+  wasmMc.copyActiveNormals(hostNorm);
+  wasmMc.copyActiveColors(hostCol);
+
+  const posEq = fnv1a64Float32(hostPos, wasmCount * 3) === fnv1a64Float32(refMc.positionArray, refMc.count * 3);
+  const normEq = fnv1a64Float32(hostNorm, wasmCount * 3) === fnv1a64Float32(refMc.normalArray, refMc.count * 3);
+  const colEq = fnv1a64Float32(hostCol, wasmCount * 3) === fnv1a64Float32(refMc.colorArray, refMc.count * 3);
+  const cellEq = wasmBefore === refBefore && wasmAfter === refAfter;
+  wasmMc.free();
+
+  return {
+    name: "res40_flat_blur_negball_setcell",
+    passed: wasmCount === refMc.count && posEq && normEq && colEq && cellEq,
+    refCount: refMc.count,
+    wasmCount,
+    bitExactPos: posEq,
+    bitExactNorm: normEq,
+    bitExactCol: colEq,
+    cellEq,
+  };
+}
+
+function runScenario3MultiFrameReinit() {
+  const maxPoly = 60000;
+  const mat = new THREE.MeshPhongMaterial({ flatShading: false });
+  const refMc = new MarchingCubes(56, mat, true, false, maxPoly);
+  refMc.isolation = 95;
+  refMc.reset();
+  refMc.addBall(0.5, 0.5, 0.5, 1.1, 12);
+  refMc.update();
+  refMc.reset();
+  refMc.addBall(0.38, 0.48, 0.52, 0.85, 12);
+  refMc.addBall(0.62, 0.52, 0.46, 0.85, 12);
+  refMc.addPlaneY(1.8, 12);
+  refMc.update();
+
+  const wasmMc = new F3dMarchingCubes(28, true, false, maxPoly);
+  const gen1 = wasmMc.residencyGeneration;
+  // Reinit to 56 -> residencyGeneration MUST increment!
+  wasmMc.init(56);
+  const gen2 = wasmMc.residencyGeneration;
+  wasmMc.isolation = 95;
+  wasmMc.reset();
+  wasmMc.addBall(0.5, 0.5, 0.5, 1.1, 12, false, 0, 0, 0);
+  wasmMc.update(false);
+  wasmMc.reset();
+  wasmMc.addBall(0.38, 0.48, 0.52, 0.85, 12, false, 0, 0, 0);
+  wasmMc.addBall(0.62, 0.52, 0.46, 0.85, 12, false, 0, 0, 0);
+  wasmMc.addPlaneY(1.8, 12);
+  const wasmCount = wasmMc.update(false);
+  const gen3 = wasmMc.residencyGeneration;
+
+  const hostPos = new Float32Array(maxPoly * 9);
+  const hostNorm = new Float32Array(maxPoly * 9);
+  const hostUv = new Float32Array(maxPoly * 6);
+  wasmMc.copyActivePositions(hostPos);
+  wasmMc.copyActiveNormals(hostNorm);
+  wasmMc.copyActiveUvs(hostUv);
+
+  const posEq = fnv1a64Float32(hostPos, wasmCount * 3) === fnv1a64Float32(refMc.positionArray, refMc.count * 3);
+  const normEq = fnv1a64Float32(hostNorm, wasmCount * 3) === fnv1a64Float32(refMc.normalArray, refMc.count * 3);
+  const uvEq = fnv1a64Float32(hostUv, wasmCount * 2) === fnv1a64Float32(refMc.uvArray, refMc.count * 2);
+  const residencyOk = gen1 === 1 && gen2 === 2 && gen3 === 2;
+  wasmMc.free();
+
+  return {
+    name: "res56_uv_reinit_reset_second_frame",
+    passed: wasmCount === refMc.count && posEq && normEq && uvEq && residencyOk,
+    refCount: refMc.count,
+    wasmCount,
+    bitExactPos: posEq,
+    bitExactNorm: normEq,
+    bitExactUv: uvEq,
+    residencyOk,
+  };
+}
+
+function runDiagnosticTimingOnly() {
+  // Diagnostic-only kernel timing (NOT a scored Kill Gate benchmark).
+  const res = 28;
+  const maxPoly = 100000;
+  const frames = 20;
+  const numblobs = 10;
+  const subtract = 12;
+  const strength = 1.2 / ((Math.sqrt(numblobs) - 1) / 4 + 1);
+  const mat = new THREE.MeshPhongMaterial({ flatShading: false });
+  const refMc = new MarchingCubes(res, mat, true, true, maxPoly);
+  const wasmMc = new F3dMarchingCubes(res, true, true, maxPoly);
+  const packed = new Float64Array(numblobs * 9);
+  const hostPos = new Float32Array(maxPoly * 9);
+  const hostNorm = new Float32Array(maxPoly * 9);
+  const hostUv = new Float32Array(maxPoly * 6);
+  const hostCol = new Float32Array(maxPoly * 9);
+
+  // Warmup 3 frames
+  for (let w = 0; w < 3; w++) {
+    refMc.reset();
+    wasmMc.reset();
+    refMc.addBall(0.5, 0.5, 0.5, strength, subtract);
+    wasmMc.addBall(0.5, 0.5, 0.5, strength, subtract, false, 0, 0, 0);
+    refMc.update();
+    wasmMc.update(false);
+  }
+
+  const t0 = performance.now();
+  let refVerts = 0;
+  for (let f = 0; f < frames; f++) {
+    const time = 0.5 + f * 0.05;
+    refMc.reset();
+    for (let i = 0; i < numblobs; i++) {
+      const bx = Math.sin(i + 1.26 * time * (1.03 + 0.5 * Math.cos(0.21 * i))) * 0.27 + 0.5;
+      const by = Math.abs(Math.cos(i + 1.12 * time * Math.cos(1.22 + 0.1424 * i))) * 0.77;
+      const bz = Math.cos(i + 1.32 * time * 0.1 * Math.sin(0.92 + 0.53 * i)) * 0.27 + 0.5;
+      refMc.addBall(bx, by, bz, strength, subtract);
+    }
+    refMc.addPlaneY(2, 12);
+    refMc.update();
+    refVerts += refMc.count;
+  }
+  const refMs = performance.now() - t0;
+
+  const t1 = performance.now();
+  let wasmVerts = 0;
+  for (let f = 0; f < frames; f++) {
+    const time = 0.5 + f * 0.05;
+    wasmMc.reset();
+    for (let i = 0; i < numblobs; i++) {
+      const b = i * 9;
+      packed[b + 0] = Math.sin(i + 1.26 * time * (1.03 + 0.5 * Math.cos(0.21 * i))) * 0.27 + 0.5;
+      packed[b + 1] = Math.abs(Math.cos(i + 1.12 * time * Math.cos(1.22 + 0.1424 * i))) * 0.77;
+      packed[b + 2] = Math.cos(i + 1.32 * time * 0.1 * Math.sin(0.92 + 0.53 * i)) * 0.27 + 0.5;
+      packed[b + 3] = strength;
+      packed[b + 4] = subtract;
+      packed[b + 5] = 0;
+      packed[b + 6] = 0;
+      packed[b + 7] = 0;
+      packed[b + 8] = 0;
+    }
+    wasmMc.addBallBatch(packed);
+    wasmMc.addPlaneY(2, 12);
+    const cnt = wasmMc.update(false);
+    wasmMc.copyActivePositions(hostPos);
+    wasmMc.copyActiveNormals(hostNorm);
+    wasmMc.copyActiveUvs(hostUv);
+    wasmMc.copyActiveColors(hostCol);
+    wasmVerts += cnt;
+  }
+  const wasmMs = performance.now() - t1;
+  wasmMc.free();
+
+  return {
+    diagnostic_only: true,
+    not_a_scored_benchmark: true,
+    frames,
+    resolution: res,
+    ref_total_verts: refVerts,
+    wasm_total_verts: wasmVerts,
+    verts_identical: refVerts === wasmVerts,
+    ref_js_ms_total: Number(refMs.toFixed(3)),
+    wasm_plus_copy_ms_total: Number(wasmMs.toFixed(3)),
+  };
+}
+
+async function main() {
+  const report = {
+    suite: "f3d-09.1-live-browser-wasm-marching-cubes",
+    userAgent: navigator.userAgent,
+    checks: [],
+    diagnostic: null,
+    passed: false,
+  };
+  try {
+    await initWasm();
+    report.checks.push(runScenario1(false));
+    report.checks.push(runScenario1(true));
+    report.checks.push(runScenario2FlatBlurSetCell());
+    report.checks.push(runScenario3MultiFrameReinit());
+    report.diagnostic = runDiagnosticTimingOnly();
+    report.passed =
+      report.checks.length === 4 &&
+      report.checks.every((c) => c.passed) &&
+      report.diagnostic.verts_identical;
+  } catch (err) {
+    report.error = String(err && err.stack ? err.stack : err);
+    report.passed = false;
+  }
+  statusEl.textContent = JSON.stringify(report, null, 2);
+  await fetch("/report", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(report),
+  });
+}
+
+main();
+</script>
+</body>
+</html>

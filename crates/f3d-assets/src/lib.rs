@@ -11,12 +11,23 @@
 
 extern crate alloc;
 
+pub mod closure;
 pub mod glb;
+pub mod manifest;
 pub mod mesh_opt;
 
+pub use closure::{
+    CaptureNetworkPolicy, CaptureRequestDisposition, ClosureLimits, ClosureUsageStats,
+    ClosureViolation, ExternalIndexLock, PathPolicy, StrictClosureReport, UrlExprClass,
+    UrlReferenceSite, validate_strict_closure,
+};
 pub use glb::{
     AssetError, GLB_CHUNK_TYPE_BIN, GLB_CHUNK_TYPE_JSON, GLB_HEADER_BYTES, GLB_MAGIC,
     GLB_VERSION_2, GlbView, build_glb, parse_glb, try_build_glb, validate_accessor_range,
+};
+pub use manifest::{
+    AssetManifest, AssetRecord, AssetSourceSpan, ManifestError, ResolvedAsset, ResolverMode,
+    VirtualResourceResolver, normalize_logical_path,
 };
 pub use mesh_opt::{
     compute_acmr, decode_octahedral_normal_snorm16, encode_octahedral_normal_snorm16,
