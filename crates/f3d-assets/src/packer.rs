@@ -596,9 +596,13 @@ pub fn emit_standalone_html(
         ));
     }
     html.push_str(&format!("<title>{}</title>\n", escape_html_text(&input.title)));
+    let safe_css = if has_css {
+        escape_style_close_tag(&input.css)
+    } else {
+        String::new()
+    };
     if has_css {
         // Case-insensitively neutralize any `</style` breakout inside inline CSS:
-        let safe_css = escape_style_close_tag(&input.css);
         html.push_str("<style>");
         html.push_str(&safe_css);
         html.push_str("</style>\n");
@@ -614,7 +618,8 @@ pub fn emit_standalone_html(
     html.push_str(&wasm_chunks_js);
     html.push_str(";\nconst F3D_PACK_ASSETS = ");
     html.push_str(&assets_js);
-    html.push_str(";\nfunction f3dDecodeChunkedBase64(chunks, totalRawBytes) {\n");
+    html.push_str(";\nlet f3dDecodedWasm = null;\n");
+    html.push_str("function f3dDecodeChunkedBase64(chunks, totalRawBytes) {\n");
     html.push_str("  const out = new Uint8Array(totalRawBytes);\n");
     html.push_str("  let offset = 0;\n");
     html.push_str("  for (let i = 0; i < chunks.length; i++) {\n");
@@ -627,11 +632,15 @@ pub fn emit_standalone_html(
     html.push_str("globalThis.__f3dPack = {\n");
     html.push_str("  shaders: F3D_PACK_SHADERS,\n");
     html.push_str("  notices: F3D_PACK_NOTICES,\n");
-    html.push_str("  decodeWasm: () => f3dDecodeChunkedBase64(F3D_PACK_WASM_CHUNKS, F3D_PACK_WASM_RAW_BYTES),\n");
+    html.push_str("  decodeWasm: () => {\n");
+    html.push_str("    if (!f3dDecodedWasm) f3dDecodedWasm = f3dDecodeChunkedBase64(F3D_PACK_WASM_CHUNKS, F3D_PACK_WASM_RAW_BYTES);\n");
+    html.push_str("    return f3dDecodedWasm;\n");
+    html.push_str("  },\n");
     html.push_str("  decodeAsset: (uri) => {\n");
-    html.push_str("    const rec = F3D_PACK_ASSETS[uri];\n");
+    html.push_str("    const rec = Object.prototype.hasOwnProperty.call(F3D_PACK_ASSETS, uri) ? F3D_PACK_ASSETS[uri] : undefined;\n");
     html.push_str("    if (!rec) throw new Error('Missing embedded asset: ' + uri);\n");
-    html.push_str("    return { mediaType: rec.mediaType, bytes: f3dDecodeChunkedBase64(rec.chunks, rec.rawBytes) };\n");
+    html.push_str("    if (!rec._decoded) rec._decoded = f3dDecodeChunkedBase64(rec.chunks, rec.rawBytes);\n");
+    html.push_str("    return { mediaType: rec.mediaType, bytes: rec._decoded };\n");
     html.push_str("  },\n");
     html.push_str("  streamingWasmAvailable: false,\n");
     html.push_str("};\n");
@@ -641,18 +650,29 @@ pub fn emit_standalone_html(
     }
     html.push_str("</script>\n</body>\n</html>\n");
 
-    // Mandatory HTML5 script-boundary reparse validation!
+    // Mandatory HTML5 script & style boundary reparse validation!
     let verified_script_elements = validate_emitted_html_scripts(&html, 1)?;
+    validate_emitted_html_style_count(&html, usize::from(has_css))?;
 
     let download_bytes = html.len();
-    let max_chunk_transient_bytes = chunk_size + chunk_size.div_ceil(3) * 4;
+    let aligned_chunk = (chunk_size / 3) * 3;
+    let max_binary_len = input
+        .assets
+        .iter()
+        .map(|a| a.bytes.len())
+        .fold(input.wasm_bytes.len(), usize::max);
+    let max_chunk_raw = max_binary_len.min(aligned_chunk);
+    let max_chunk_transient_bytes = if max_chunk_raw == 0 {
+        0
+    } else {
+        max_chunk_raw.saturating_add(max_chunk_raw.div_ceil(3) * 4)
+    };
     let estimated_peak_startup_bytes = download_bytes
         .saturating_add(input.wasm_bytes.len())
         .saturating_add(asset_raw_total)
         .saturating_add(max_chunk_transient_bytes);
 
-    let known_encoded = input
-        .css
+    let known_encoded = safe_css
         .len()
         .saturating_add(wgsl_js.len())
         .saturating_add(wasm_encoded_bytes)
@@ -670,7 +690,7 @@ pub fn emit_standalone_html(
         ArtifactCategoryBytes {
             category: String::from("css"),
             raw_bytes: input.css.len(),
-            encoded_bytes: input.css.len(),
+            encoded_bytes: safe_css.len(),
         },
         ArtifactCategoryBytes {
             category: String::from("wgsl"),
@@ -715,6 +735,62 @@ pub fn emit_standalone_html(
         memory,
         verified_script_elements,
     })
+}
+
+fn validate_emitted_html_style_count(
+    html: &str,
+    expected_style_count: usize,
+) -> Result<(), PackError> {
+    let lower = html.to_ascii_lowercase();
+    let lb = lower.as_bytes();
+    let mut i = 0usize;
+    let mut in_script = false;
+    let mut open_count = 0usize;
+    let mut close_count = 0usize;
+    while i < lb.len() {
+        if lb[i] == b'<' {
+            if !in_script
+                && lb[i..].starts_with(b"<script")
+                && matches!(lb.get(i + 7), Some(b'>' | b' ' | b'\t' | b'\n' | b'\r'))
+            {
+                if let Some(gt) = lb[i + 7..].iter().position(|&b| b == b'>') {
+                    in_script = true;
+                    i = i + 7 + gt + 1;
+                    continue;
+                }
+            } else if in_script
+                && lb[i..].starts_with(b"</script")
+                && matches!(lb.get(i + 8), Some(b'>' | b' ' | b'\t' | b'\n' | b'\r' | b'/'))
+            {
+                if let Some(gt) = lb[i + 8..].iter().position(|&b| b == b'>') {
+                    in_script = false;
+                    i = i + 8 + gt + 1;
+                    continue;
+                }
+            } else if !in_script
+                && lb[i..].starts_with(b"<style")
+                && matches!(lb.get(i + 6), Some(b'>' | b' ' | b'\t' | b'\n' | b'\r'))
+            {
+                open_count += 1;
+                i += 6;
+                continue;
+            } else if !in_script
+                && lb[i..].starts_with(b"</style")
+                && matches!(lb.get(i + 7), Some(b'>' | b' ' | b'\t' | b'\n' | b'\r' | b'/'))
+            {
+                close_count += 1;
+                i += 7;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if open_count != expected_style_count || close_count != expected_style_count {
+        return Err(PackError::ReparseValidationFailed(format!(
+            "expected {expected_style_count} balanced <style> elements, found open={open_count} close={close_count}"
+        )));
+    }
+    Ok(())
 }
 
 fn escape_style_close_tag(css: &str) -> String {

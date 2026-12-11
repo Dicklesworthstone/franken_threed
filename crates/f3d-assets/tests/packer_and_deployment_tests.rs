@@ -87,7 +87,7 @@ fn t10_2_emit_standalone_html_survives_hostile_shader_publishes_csp_and_memory_a
             media_type: "application/octet-stream".into(),
             bytes: vec![1, 2, 3, 4, 5, 6, 7],
         }],
-        bootstrap_js: "globalThis.__booted = true;".into(),
+        bootstrap_js: "const cssSnippet = '<style>body{}</style>'; globalThis.__booted = cssSnippet.length > 0;".into(),
         notices: vec!["Three.js r186 MIT License".into()],
         chunk_raw_bytes: 9,
         emit_csp_meta: true,
@@ -98,6 +98,16 @@ fn t10_2_emit_standalone_html_survives_hostile_shader_publishes_csp_and_memory_a
     let out = emit_standalone_html(&input, &closed_report()).expect("closed pack succeeds");
     assert_eq!(out.verified_script_elements, 1);
     assert!(!out.html.to_ascii_lowercase().contains("/* </style>"));
+    // Repeated decodeWasm / decodeAsset calls MUST cache decoded bytes instead of re-decoding nulled chunks,
+    // and decodeAsset MUST guard against Object.prototype lookups (e.g. 'toString'):
+    assert!(out.html.contains("if (!f3dDecodedWasm)"));
+    assert!(out.html.contains("if (!rec._decoded)"));
+    assert!(out.html.contains("Object.prototype.hasOwnProperty.call(F3D_PACK_ASSETS, uri)"));
+    // Escaped CSS encoded_bytes reflects the added escape backslash accurately:
+    let css_cat = out.composition.iter().find(|c| c.category == "css").unwrap();
+    assert_eq!(css_cat.encoded_bytes, css_cat.raw_bytes + 1);
+    // Transient chunk memory is clamped to actual max payload (8 bytes raw + 12 Base64 = 20 B, not 153 KiB):
+    assert_eq!(out.memory.max_chunk_transient_bytes, 8 + 12);
     assert!(out.html.contains("Content-Security-Policy"));
     assert!(out.csp.header_value.contains("'wasm-unsafe-eval'"));
     assert!(out.csp.header_value.contains("connect-src 'none'"));

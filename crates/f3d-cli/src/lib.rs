@@ -8,9 +8,11 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::path::Path;
+use std::time::Instant;
 
 use f3d_assets::{
     AssetManifest, AssetRecord, ClosureLimits, ClosureUsageStats, ExternalIndexLock, PathPolicy,
@@ -18,8 +20,10 @@ use f3d_assets::{
     validate_strict_closure,
 };
 use f3d_compiler::{
-    BuildReport, CostModelConstants, VisualPresetMode, WorklistOptimizer, build_compiler_report,
-    read_ingested_bundle_json,
+    BuildArtifactManifest, BuildReport, BuildUnitCache, BuildUnitKind, BuildUnitSpec, CacheEvent,
+    CacheHitStatus, CostModelConstants, SemanticBuildInputs, VisualPresetMode, WorklistOptimizer,
+    build_compiler_report, hash_bytes_hex128, read_ingested_bundle_json,
+    verify_deterministic_rebuild,
 };
 use f3d_conformance::{
     DEFAULT_BOOTSTRAP_SAMPLES, DEFAULT_BOOTSTRAP_SEED, PairedBenchDataset, UpstreamManifestFile,
@@ -360,9 +364,10 @@ fn run_check_closure(args: &[String]) -> Result<String, CliError> {
 }
 
 fn run_pack_standalone(args: &[String]) -> Result<String, CliError> {
-    const USAGE: &str = "usage: f3d pack-standalone <pack.json> --out <out.html> [--report <report.json>]";
+    const USAGE: &str = "usage: f3d pack-standalone <pack.json> --out <out.html> [--closure <closure.json>] [--report <report.json>]";
     let mut input_path: Option<String> = None;
     let mut out_path: Option<String> = None;
+    let mut closure_path: Option<String> = None;
     let mut report_path: Option<String> = None;
     let mut i = 0usize;
     while i < args.len() {
@@ -372,6 +377,13 @@ fn run_pack_standalone(args: &[String]) -> Result<String, CliError> {
                     return Err(CliError::Usage(String::from("--out requires a file path")));
                 };
                 out_path = Some(val.clone());
+                i += 2;
+            }
+            "--closure" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err(CliError::Usage(String::from("--closure requires a closure JSON path")));
+                };
+                closure_path = Some(val.clone());
                 i += 2;
             }
             "--report" => {
@@ -400,11 +412,40 @@ fn run_pack_standalone(args: &[String]) -> Result<String, CliError> {
         .map_err(|e| CliError::AssetFailed(format!("failed to read '{in_p}': {e}")))?;
     let spec: StandalonePackInput = serde_json::from_str(&raw)
         .map_err(|e| CliError::AssetFailed(format!("invalid standalone pack JSON '{in_p}': {e}")))?;
-    let closed = StrictClosureReport {
-        closed: true,
-        audited_references: spec.assets.len() + spec.wgsl_shaders.len(),
-        audited_external_indexes: 0,
-        violations: Vec::new(),
+    let (closure_checked, closed) = if let Some(ref cp) = closure_path {
+        let craw = fs::read_to_string(cp)
+            .map_err(|e| CliError::AssetFailed(format!("failed to read closure '{cp}': {e}")))?;
+        let cspec: CheckClosureInput = serde_json::from_str(&craw)
+            .map_err(|e| CliError::AssetFailed(format!("invalid closure JSON '{cp}': {e}")))?;
+        let mut manifest = AssetManifest::new();
+        for rec in cspec.manifest_records {
+            manifest
+                .insert(rec)
+                .map_err(|e| CliError::AssetFailed(format!("invalid manifest record: {e}")))?;
+        }
+        let policy = PathPolicy {
+            allowed_roots: cspec.allowed_roots,
+        };
+        let rep = validate_strict_closure(
+            &manifest,
+            &cspec.url_references,
+            &cspec.external_index_locks,
+            &cspec.limits,
+            &cspec.usage,
+            &policy,
+            &cspec.file_paths,
+        );
+        (true, rep)
+    } else {
+        (
+            false,
+            StrictClosureReport {
+                closed: true,
+                audited_references: spec.assets.len() + spec.wgsl_shaders.len(),
+                audited_external_indexes: 0,
+                violations: Vec::new(),
+            },
+        )
     };
     let packed = emit_standalone_html(&spec, &closed)
         .map_err(|e| CliError::AssetFailed(format!("{e}")))?;
@@ -421,6 +462,7 @@ fn run_pack_standalone(args: &[String]) -> Result<String, CliError> {
     #[derive(Serialize)]
     struct PackSummary<'a> {
         out_html: &'a str,
+        closure_checked: bool,
         verified_script_elements: usize,
         csp: &'a f3d_assets::CspPolicy,
         composition: &'a [f3d_assets::ArtifactCategoryBytes],
@@ -428,6 +470,7 @@ fn run_pack_standalone(args: &[String]) -> Result<String, CliError> {
     }
     let summary = PackSummary {
         out_html: &out_p,
+        closure_checked,
         verified_script_elements: packed.verified_script_elements,
         csp: &packed.csp,
         composition: &packed.composition,
@@ -554,6 +597,265 @@ fn run_verify_upstream(args: &[String]) -> Result<String, CliError> {
         });
     }
     Ok(rendered)
+}
+
+#[derive(Serialize)]
+struct CacheStageTiming {
+    stage: &'static str,
+    ms: f64,
+    hits: usize,
+    misses: usize,
+    events: Vec<CacheEvent>,
+}
+
+#[derive(Serialize)]
+struct VerifyCacheOutput {
+    deterministic_rebuild_passed: bool,
+    total_checked_artifacts: usize,
+    color_edit_islands_reused: bool,
+    abi_bump_invalidated_all: bool,
+    passed: bool,
+    stages: Vec<CacheStageTiming>,
+}
+
+fn run_verify_cache(args: &[String]) -> Result<String, CliError> {
+    const USAGE: &str = "usage: f3d verify-cache [--out <evidence.json>] [--format json|text]";
+    let mut out_path: Option<String> = None;
+    let mut format = String::from("json");
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err(CliError::Usage(String::from("--out requires a file path")));
+                };
+                out_path = Some(val.clone());
+                i += 2;
+            }
+            "--format" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err(CliError::Usage(String::from("--format requires json|text")));
+                };
+                if val != "json" && val != "text" {
+                    return Err(CliError::Usage(format!(
+                        "invalid --format '{val}' (expected json|text)"
+                    )));
+                }
+                format = val.clone();
+                i += 2;
+            }
+            other => return Err(CliError::Usage(format!("unknown flag '{other}' ({USAGE})"))),
+        }
+    }
+
+    let closed = StrictClosureReport {
+        closed: true,
+        audited_references: 2,
+        audited_external_indexes: 0,
+        violations: Vec::new(),
+    };
+    let mut shaders = BTreeMap::new();
+    shaders.insert(
+        String::from("toon_dotted.wgsl"),
+        String::from("@fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(0.2,0.8,0.4,1.0); }"),
+    );
+    let pack_spec = StandalonePackInput {
+        title: String::from("H1 Cache & Determinism Probe"),
+        css: String::from("body{margin:0}"),
+        wgsl_shaders: shaders,
+        wasm_bytes: vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00],
+        assets: Vec::new(),
+        bootstrap_js: String::from("globalThis.__f3dCacheProbe = true;"),
+        notices: vec![String::from("Three.js r186 MIT")],
+        chunk_raw_bytes: 64 * 1024,
+        emit_csp_meta: true,
+        uses_data_url_modules: false,
+        uses_blob_workers: false,
+    };
+
+    // 1. Two independent standalone builds from identical semantic inputs -> bit-identical digests
+    let build_a = emit_standalone_html(&pack_spec, &closed)
+        .map_err(|e| CliError::CompilerFailed(format!("deterministic build A failed: {e}")))?;
+    let build_b = emit_standalone_html(&pack_spec, &closed)
+        .map_err(|e| CliError::CompilerFailed(format!("deterministic build B failed: {e}")))?;
+    let mut dig_a = BTreeMap::new();
+    dig_a.insert(
+        String::from("dist/h1.standalone.html"),
+        hash_bytes_hex128(b"f3d.standalone.v1", build_a.html.as_bytes()),
+    );
+    let mut dig_b = BTreeMap::new();
+    dig_b.insert(
+        String::from("dist/h1.standalone.html"),
+        hash_bytes_hex128(b"f3d.standalone.v1", build_b.html.as_bytes()),
+    );
+    let det = verify_deterministic_rebuild(
+        &BuildArtifactManifest {
+            build_label: String::from("run-a"),
+            artifact_digests: dig_a,
+            stripped_nondeterministic_inputs: vec![String::from("wall_clock_timestamp")],
+        },
+        &BuildArtifactManifest {
+            build_label: String::from("run-b"),
+            artifact_digests: dig_b,
+            stripped_nondeterministic_inputs: vec![String::from("wall_clock_timestamp")],
+        },
+    );
+
+    // 2. Scripted incremental edit sequence: cold -> material color edit -> update-fn edit -> ABI bump
+    let mut shader_options = BTreeMap::new();
+    shader_options.insert(String::from("tone_mapping"), String::from("aces"));
+    let base_inputs = SemanticBuildInputs {
+        compiler_revision: format!("f3d-cli-{}", env!("CARGO_PKG_VERSION")),
+        upstream_commit: String::from(PINNED_UPSTREAM_COMMIT),
+        toolchain: String::from("nightly-2026-08-31"),
+        target_features: vec![String::from("simd128")],
+        abi_layout_version: String::from("abi-v1.0"),
+        shader_options,
+        admission_profile: String::from("forced-new-backend"),
+        module_graph_hash: hash_bytes_hex128(b"mg", b"h1-v1"),
+        asset_manifest_hash: hash_bytes_hex128(b"am", b"h1-assets-v1"),
+    };
+
+    let island_mc = BuildUnitSpec {
+        kind: BuildUnitKind::IslandKernel,
+        unit_id: String::from("island:marching_cubes"),
+        unit_content_hash: hash_bytes_hex128(b"ir", b"mc_v1"),
+    };
+    let island_orbit = BuildUnitSpec {
+        kind: BuildUnitKind::IslandKernel,
+        unit_id: String::from("island:camera_orbit"),
+        unit_content_hash: hash_bytes_hex128(b"ir", b"orbit_v1"),
+    };
+    let mat_toon = BuildUnitSpec {
+        kind: BuildUnitKind::MaterialVariantWgsl,
+        unit_id: String::from("material:toon_dotted"),
+        unit_content_hash: hash_bytes_hex128(b"mat", b"color=#ff2244"),
+    };
+    let asset_hdr = BuildUnitSpec {
+        kind: BuildUnitKind::PreprocessedAsset,
+        unit_id: String::from("asset:env/studio.exr"),
+        unit_content_hash: hash_bytes_hex128(b"asset", b"exr-v1"),
+    };
+
+    let mut cache = BuildUnitCache::new();
+    let run_stage = |cache: &mut BuildUnitCache,
+                     stage: &'static str,
+                     inp: &SemanticBuildInputs,
+                     units: &[&BuildUnitSpec]|
+     -> CacheStageTiming {
+        let t0 = Instant::now();
+        let mut events = Vec::with_capacity(units.len());
+        let mut hits = 0usize;
+        let mut misses = 0usize;
+        for u in units {
+            let (_, ev) = cache.get_or_build(inp, u, || u.unit_content_hash.as_bytes().to_vec());
+            match ev.status {
+                CacheHitStatus::Hit => hits += 1,
+                CacheHitStatus::Miss => misses += 1,
+            }
+            events.push(ev);
+        }
+        CacheStageTiming {
+            stage,
+            ms: t0.elapsed().as_secs_f64() * 1000.0,
+            hits,
+            misses,
+            events,
+        }
+    };
+
+    let s_cold = run_stage(
+        &mut cache,
+        "cold_build",
+        &base_inputs,
+        &[&island_mc, &island_orbit, &mat_toon, &asset_hdr],
+    );
+
+    let mut color_inputs = base_inputs.clone();
+    color_inputs.module_graph_hash = hash_bytes_hex128(b"mg", b"h1-color-edit");
+    let mat_toon_blue = BuildUnitSpec {
+        kind: BuildUnitKind::MaterialVariantWgsl,
+        unit_id: String::from("material:toon_dotted"),
+        unit_content_hash: hash_bytes_hex128(b"mat", b"color=#22aaff"),
+    };
+    let s_color = run_stage(
+        &mut cache,
+        "material_color_only_edit",
+        &color_inputs,
+        &[&island_mc, &island_orbit, &mat_toon_blue, &asset_hdr],
+    );
+    let color_edit_islands_reused = s_color.hits == 3 && s_color.misses == 1;
+
+    let island_mc_v2 = BuildUnitSpec {
+        kind: BuildUnitKind::IslandKernel,
+        unit_id: String::from("island:marching_cubes"),
+        unit_content_hash: hash_bytes_hex128(b"ir", b"mc_v2"),
+    };
+    let s_update = run_stage(
+        &mut cache,
+        "update_fn_edit",
+        &color_inputs,
+        &[&island_mc_v2, &island_orbit, &mat_toon_blue, &asset_hdr],
+    );
+
+    let mut abi_inputs = color_inputs;
+    abi_inputs.abi_layout_version = String::from("abi-v2.0");
+    let s_abi = run_stage(
+        &mut cache,
+        "abi_layout_version_bump",
+        &abi_inputs,
+        &[&island_mc_v2, &island_orbit, &mat_toon_blue, &asset_hdr],
+    );
+    let abi_bump_invalidated_all = s_abi.hits == 0 && s_abi.misses == 4;
+
+    let passed = det.deterministic
+        && color_edit_islands_reused
+        && s_update.hits == 3
+        && s_update.misses == 1
+        && abi_bump_invalidated_all;
+    let payload = VerifyCacheOutput {
+        deterministic_rebuild_passed: det.deterministic,
+        total_checked_artifacts: det.total_artifacts,
+        color_edit_islands_reused,
+        abi_bump_invalidated_all,
+        passed,
+        stages: vec![s_cold, s_color, s_update, s_abi],
+    };
+
+    let json = serde_json::to_string_pretty(&payload)
+        .map_err(|e| CliError::CompilerFailed(format!("serialization error: {e}")))?;
+    if let Some(op) = out_path {
+        if let Some(parent) = Path::new(&op).parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|e| {
+                CliError::CompilerFailed(format!("failed to create dir '{}': {e}", parent.display()))
+            })?;
+        }
+        fs::write(&op, format!("{json}\n")).map_err(|e| {
+            CliError::CompilerFailed(format!("failed to write cache evidence '{op}': {e}"))
+        })?;
+    }
+
+    if !passed {
+        return Err(CliError::CompilerFailed(json));
+    }
+    if format == "text" {
+        let mut lines = vec![format!(
+            "f3d verify-cache: verdict=PASS deterministic={} color_edit_islands_reused={} abi_bump_invalidated_all={}",
+            payload.deterministic_rebuild_passed,
+            payload.color_edit_islands_reused,
+            payload.abi_bump_invalidated_all
+        )];
+        for s in &payload.stages {
+            lines.push(format!(
+                "  stage={} hits={} misses={} ms={:.3}",
+                s.stage, s.hits, s.misses, s.ms
+            ));
+        }
+        return Ok(lines.join("\n"));
+    }
+    Ok(json)
 }
 
 fn run_explain(args: &[String]) -> Result<String, CliError> {
@@ -1342,6 +1644,7 @@ where
         "explain" => run_explain(&items[1..]),
         "verify" => run_verify(&items[1..]),
         "verify-upstream" => run_verify_upstream(&items[1..]),
+        "verify-cache" => run_verify_cache(&items[1..]),
         "bench" => {
             if items.get(1).map(String::as_str) != Some("analyze") {
                 return Err(CliError::Usage(String::from(
@@ -1500,11 +1803,12 @@ fn help_text() -> String {
            f3d lower-toon [--variant regular|instanced|instanced-color|gradient-map] [--dir-lights 0..=4] [--linear] [--single-sided] [--custom-node <Class>] [--emit-wgsl]\n\
            f3d inspect-glb <path.glb>\n\
            f3d check-closure <closure.json> [--format json|text]\n\
-           f3d pack-standalone <pack.json> --out <out.html> [--report <report.json>]\n\
+           f3d pack-standalone <pack.json> --out <out.html> [--closure <closure.json>] [--report <report.json>]\n\
            f3d inspect-graph <bundle.json> [--preset parity|studio|cinematic] [--codegen] [--format json|text]\n\
            f3d explain <report.f3d-report.json>\n\
            f3d verify <dataset.json> [--lane functional|forced-new-backend|exact] [--format json|jsonl|text] [--out-dir <dir>] [--unscored]\n\
            f3d verify-upstream --manifest <manifest.json> [--inputs <inputs.json>] [--format json|text] [--out <report.json>]\n\
+           f3d verify-cache [--out <evidence.json>] [--format json|text]\n\
            f3d conformance\n\
            f3d bench analyze <dataset.json> --batch <label> [--protocol <protocol.json>] [--format json|markdown] [--bootstrap N] [--seed U64]\n",
     )
@@ -2265,6 +2569,36 @@ mod tests {
         let emitted = fs::read_to_string(&pack_out).unwrap();
         assert!(emitted.contains("\\u003c/script\\u003e"));
 
+        // Passing an open --closure MUST refuse standalone packing before writing output:
+        let open_closure_path = tmp_dir.join("open_closure.json");
+        fs::write(
+            &open_closure_path,
+            serde_json::to_string(&serde_json::json!({
+                "manifest_records": [],
+                "url_references": [{
+                    "span": { "file": "main.js", "line": 1, "column": 1 },
+                    "class": { "Unresolvable": { "expr": "import(dynUrl)" } },
+                    "is_dynamic_import": true
+                }],
+                "external_index_locks": [],
+                "allowed_roots": ["/dp/app"],
+                "file_paths": []
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let refused_out = tmp_dir.join("should_not_exist.html");
+        let open_pack_err = run_cli([
+            "pack-standalone",
+            pack_in.to_str().unwrap(),
+            "--closure",
+            open_closure_path.to_str().unwrap(),
+            "--out",
+            refused_out.to_str().unwrap(),
+        ]);
+        assert!(matches!(open_pack_err, Err(CliError::AssetFailed(_))));
+        assert!(!refused_out.exists());
+
         // 2. f3d verify-upstream on a clean manifest passes, and on blocking records exits non-zero without merged %
         let clean_manifest = serde_json::json!({
             "schema_version": "1.0.0",
@@ -2329,6 +2663,36 @@ mod tests {
             assert_eq!(written["passed"], false);
         }
 
+        // 4. f3d verify-cache proves deterministic standalone rebuilds + scripted incremental cache isolation:
+        let cache_out = tmp_dir.join("incremental_cache.json");
+        let cache_txt = run_cli([
+            "verify-cache",
+            "--format",
+            "text",
+            "--out",
+            cache_out.to_str().unwrap(),
+        ])
+        .expect("verify-cache passes");
+        assert!(cache_txt.contains("verdict=PASS"));
+        assert!(cache_txt.contains("stage=material_color_only_edit hits=3 misses=1"));
+        assert!(cache_txt.contains("stage=abi_layout_version_bump hits=0 misses=4"));
+        let cache_json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&cache_out).unwrap()).unwrap();
+        assert_eq!(cache_json["deterministic_rebuild_passed"], true);
+        assert_eq!(cache_json["color_edit_islands_reused"], true);
+        assert_eq!(cache_json["abi_bump_invalidated_all"], true);
+
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn cli_verify_cache_json_report() {
+        let json = run_cli(["verify-cache", "--format", "json"]).expect("verify-cache json");
+        let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid json");
+        assert_eq!(parsed["passed"], true);
+        assert_eq!(parsed["deterministic_rebuild_passed"], true);
+        assert_eq!(parsed["color_edit_islands_reused"], true);
+        assert_eq!(parsed["abi_bump_invalidated_all"], true);
+        println!("__F3D_VERIFY_CACHE_JSON_BEGIN__\n{json}\n__F3D_VERIFY_CACHE_JSON_END__");
     }
 }

@@ -19,6 +19,7 @@ pub mod fault_lifecycle;
 pub mod indirect_cull;
 pub mod megabuffer;
 pub mod resources;
+pub mod route_attribution;
 pub mod staging_ring;
 pub mod telemetry;
 
@@ -46,6 +47,10 @@ pub use megabuffer::{MegabufferAllocation, MegabufferError, MegabufferPool, Mega
 pub use resources::{
     GpuResourceKind, GpuResourceRegistry, PipelineVariantCache, ResourceError, ResourceEvent,
     ResourceId, ResourceLifecycleState, ThreePoolMemoryBudgets,
+};
+pub use route_attribution::{
+    AttributionViolation, ExecutionLane, F3D_ROUTE_LANE_GLOBAL, NativeGlContextProof,
+    RouteAttributionTracker, RouteCounts, SubmissionAttribution, SubmissionRoute, expect_native_gl,
 };
 pub use staging_ring::{StagingRing, StagingRingError, StagingSlice};
 pub use telemetry::{

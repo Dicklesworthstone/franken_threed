@@ -200,9 +200,35 @@ fn t18a_5_all_seven_verifier_rules_catch_violations_and_output_never_merges_perc
     assert!(r7.violations_by_rule.contains_key("known_functional_regression"));
 
     // Tampered manifest claiming new_webgpu_status=verified with retained_js owner MUST fail:
-    let mut m_tampered = clean;
+    let mut m_tampered = clean.clone();
     m_tampered.records[0].owner_route = "retained_js".into();
     let r_tampered = verify_upstream_manifest(&m_tampered, &UpstreamVerifyInputs::default());
     assert!(!r_tampered.passed);
     assert!(r_tampered.violations_by_rule.contains_key("retained_claimed_as_new_backend"));
+
+    // New-WebGPU regression on a functionally-verified record MUST STILL fail verification:
+    let mut m_gpu_reg = clean.clone();
+    m_gpu_reg.records[0].new_webgpu_status = "known_regression".into();
+    let r_gpu_reg = verify_upstream_manifest(&m_gpu_reg, &UpstreamVerifyInputs::default());
+    assert!(!r_gpu_reg.passed);
+    assert!(r_gpu_reg.violations_by_rule.contains_key("known_functional_regression"));
+
+    // Verified claim with zero test_refs MUST fail AND MUST NOT inflate exact/host/new-backend coverage:
+    let mut m_no_refs = clean.clone();
+    for rec in &mut m_no_refs.records {
+        rec.test_refs.clear();
+    }
+    let r_no_refs = verify_upstream_manifest(&m_no_refs, &UpstreamVerifyInputs::default());
+    assert!(!r_no_refs.passed);
+    assert!(r_no_refs.violations_by_rule.contains_key("blocking_status"));
+    assert_eq!(r_no_refs.coverage.new_backend_rendering_coverage.covered, 0);
+    assert_eq!(r_no_refs.coverage.exact_component_integration.covered, 0);
+    assert_eq!(r_no_refs.coverage.capable_host_validation.covered, 0);
+
+    // Duplicate record IDs MUST be caught:
+    let mut m_dup = clean;
+    m_dup.records.push(m_dup.records[0].clone());
+    let r_dup = verify_upstream_manifest(&m_dup, &UpstreamVerifyInputs::default());
+    assert!(!r_dup.passed);
+    assert!(r_dup.violations_by_rule.contains_key("unmatched_source_or_export_path"));
 }

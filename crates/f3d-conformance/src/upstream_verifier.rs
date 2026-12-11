@@ -288,15 +288,27 @@ pub fn apply_lane_evidence(
         }
 
         if ev.candidate_refused_valid_source {
-            let prev = rec.functional_status.clone();
-            rec.functional_status = String::from("candidate_refusal_on_valid_source");
+            let (field, prev) = if ev.lane == "forced-new-backend" {
+                let prev = rec.new_webgpu_status.clone();
+                rec.new_webgpu_status = String::from("candidate_refusal_on_valid_source");
+                ("new_webgpu_status", prev)
+            } else {
+                let prev = rec.functional_status.clone();
+                rec.functional_status = String::from("candidate_refusal_on_valid_source");
+                ("functional_status", prev)
+            };
             transitions.push(StatusTransition {
                 record_id: rec.id.clone(),
-                field: String::from("functional_status"),
+                field: String::from(field),
                 from: prev,
-                to: rec.functional_status.clone(),
+                to: String::from("candidate_refusal_on_valid_source"),
                 evidence_ref: ev.evidence_ref.clone(),
             });
+            continue;
+        }
+
+        // Shared upstream+candidate skip neither proves pass nor proves regression; leave status intact.
+        if ev.candidate_skipped && ev.upstream_skipped {
             continue;
         }
 
@@ -427,6 +439,18 @@ pub fn verify_upstream_manifest(
         .map(String::as_str)
         .collect();
 
+    // Duplicate record ID guard
+    let mut seen_ids: BTreeSet<&str> = BTreeSet::new();
+    for rec in &manifest.records {
+        if !seen_ids.insert(rec.id.as_str()) {
+            push_v(
+                "unmatched_source_or_export_path",
+                rec.id.clone(),
+                format!("duplicate manifest record id '{}'", rec.id),
+            );
+        }
+    }
+
     // Disaggregated tracking accumulators (5 strictly separate denominators)
     let mut import_covered = 0usize;
     let mut family_all_verified: BTreeMap<&str, bool> = BTreeMap::new();
@@ -513,15 +537,56 @@ pub fn verify_upstream_manifest(
         }
 
         // Disaggregated #3 (new WebGPU backend) vs #4 (exact native backend)
+        let has_evidence = !rec.test_refs.is_empty();
         if rec.intrinsic_native_backend {
             exact_total += 1;
-            if rec.functional_status == "verified" && rec.owner_route == "exact_backend" {
+            if rec.functional_status == "verified" && has_evidence && rec.owner_route == "exact_backend" {
                 exact_covered += 1;
             }
         } else {
             new_backend_total += 1;
-            if rec.new_webgpu_status == "verified" {
-                if rec.owner_route == "specialized_webgpu" || rec.owner_route == "general_webgpu" {
+            if rec.new_webgpu_status == "stub" || rec.new_webgpu_status == "no_op_substitute" {
+                push_v(
+                    "placeholder_or_noop_substitution",
+                    rec.id.clone(),
+                    format!(
+                        "record '{}' has blocking new_webgpu_status '{}'",
+                        rec.id, rec.new_webgpu_status
+                    ),
+                );
+                *fam_entry = false;
+            } else if rec.new_webgpu_status == "candidate_refusal_on_valid_source" {
+                push_v(
+                    "candidate_refusal_on_valid_source",
+                    rec.id.clone(),
+                    format!(
+                        "record '{}' refused valid upstream source on new WebGPU backend",
+                        rec.id
+                    ),
+                );
+                *fam_entry = false;
+            } else if rec.new_webgpu_status == "known_regression" {
+                push_v(
+                    "known_functional_regression",
+                    rec.id.clone(),
+                    format!(
+                        "record '{}' regressed on new WebGPU backend ('known_regression')",
+                        rec.id
+                    ),
+                );
+                *fam_entry = false;
+            } else if rec.new_webgpu_status == "verified" {
+                if !has_evidence {
+                    push_v(
+                        "blocking_status",
+                        rec.id.clone(),
+                        format!(
+                            "record '{}' claims new_webgpu_status='verified' with zero test_refs",
+                            rec.id
+                        ),
+                    );
+                    *fam_entry = false;
+                } else if rec.owner_route == "specialized_webgpu" || rec.owner_route == "general_webgpu" {
                     new_backend_covered += 1;
                 } else {
                     push_v(
@@ -532,6 +597,7 @@ pub fn verify_upstream_manifest(
                             rec.owner_route
                         ),
                     );
+                    *fam_entry = false;
                 }
             }
         }
@@ -539,7 +605,7 @@ pub fn verify_upstream_manifest(
         // Disaggregated #5 (capable-host validation)
         if !rec.host_prerequisites.is_empty() {
             host_total += 1;
-            if rec.functional_status == "verified" {
+            if rec.functional_status == "verified" && has_evidence {
                 host_covered += 1;
             }
         }

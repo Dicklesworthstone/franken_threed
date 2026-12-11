@@ -12,6 +12,7 @@
 extern crate alloc;
 
 pub mod closure;
+pub mod codec_policy;
 pub mod glb;
 pub mod manifest;
 pub mod mesh_opt;
@@ -21,6 +22,13 @@ pub use closure::{
     CaptureNetworkPolicy, CaptureRequestDisposition, ClosureLimits, ClosureUsageStats,
     ClosureViolation, ExternalIndexLock, PathPolicy, StrictClosureReport, UrlExprClass,
     UrlReferenceSite, validate_strict_closure,
+};
+pub use codec_policy::{
+    AssetPreprocessDecision, AssetPreprocessPass, AssetPreprocessRequest, AsyncLoaderTrace,
+    AsyncLoaderVerdict, CodecClosureInput, CodecClosureReport, DeduplicatedLoadInstance,
+    ExternalInputSource, LoaderCallbackEvent, LoaderEventKind, ReachableLoaderKind,
+    RuntimeCodecArtifact, TextureVariantPreservation, compute_runtime_codec_closure,
+    decide_asset_preprocessing, verify_async_loader_contract, verify_dedupe_isolation,
 };
 pub use glb::{
     AssetError, GLB_CHUNK_TYPE_BIN, GLB_CHUNK_TYPE_JSON, GLB_HEADER_BYTES, GLB_MAGIC,

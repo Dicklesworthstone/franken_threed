@@ -15,6 +15,7 @@
 extern crate alloc;
 
 pub mod barriers;
+pub mod build_cache;
 pub mod bundle_reader;
 pub mod codegen;
 pub mod guards;
@@ -30,6 +31,11 @@ pub mod worklist;
 pub use barriers::{
     BarrierPlanSummary, CompoundOp, DirtyBatchBitset, EmittedWriteRewrite, WriteSiteKind,
     WriteSiteSpec, plan_write_barriers, rewrite_write_site,
+};
+pub use build_cache::{
+    ArtifactDigestMismatch, BuildArtifactManifest, BuildUnitCache, BuildUnitKind, BuildUnitSpec,
+    CacheEvent, CacheHitStatus, CachedBuildUnit, DeterminismCheckReport, SemanticBuildInputs,
+    derive_unit_cache_key, hash_bytes_hex128, verify_deterministic_rebuild,
 };
 pub use bundle_reader::{BundleReadError, INGEST_BUNDLE_SCHEMA_VERSION};
 #[cfg(feature = "serde")]

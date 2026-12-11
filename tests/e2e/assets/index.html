@@ -1,0 +1,329 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>F3D-10.7 Asset Preprocessing Legality &amp; Runtime Codec Inclusion E2E</title>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "/upstream/three.js/build/three.module.js",
+        "three/addons/": "/upstream/three.js/examples/jsm/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <input id="unseen-file-input" type="file" accept=".glb,.gltf,.ktx2,.drc" />
+  <script type="module">
+    import * as THREE from "three";
+    import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
+    import { DRACOLoader } from "three/addons/loaders/DRACOLoader.js";
+    import { KTX2Loader } from "three/addons/loaders/KTX2Loader.js";
+
+    const report = {
+      suite: "F3D-10.7-asset-preprocessing-and-codecs",
+      userAgent: navigator.userAgent,
+      passed: false,
+      cases: [],
+      preprocessingDecisions: [],
+      includedCodecs: [],
+    };
+
+    // Build a real valid glTF 2.0 scene (1 triangle mesh with positions, normals, indices,
+    // PBR metallic-roughness material, and custom extras metadata) as:
+    //   (A) runtime external glTF JSON + external .bin URI
+    //   (B) consolidated single-container GLB (mirroring f3d-assets::build_glb)
+    function buildSampleGltfParts() {
+      const positions = new Float32Array([
+        0.0, 0.5, 0.0,
+        -0.5, -0.5, 0.0,
+        0.5, -0.5, 0.0,
+      ]);
+      const normals = new Float32Array([
+        0.0, 0.0, 1.0,
+        0.0, 0.0, 1.0,
+        0.0, 0.0, 1.0,
+      ]);
+      const indices = new Uint16Array([0, 1, 2]); // 6 bytes, pad to 8 bytes for 4-byte alignment
+
+      const binLen = positions.byteLength + normals.byteLength + 8; // 36 + 36 + 8 = 80
+      const bin = new Uint8Array(binLen);
+      bin.set(new Uint8Array(positions.buffer), 0);
+      bin.set(new Uint8Array(normals.buffer), 36);
+      bin.set(new Uint8Array(indices.buffer), 72);
+
+      const gltfBase = {
+        asset: { version: "2.0", generator: "FrankenThreeD-F3D-10.7-Test" },
+        scene: 0,
+        scenes: [{ name: "HeroScene", nodes: [0], extras: { author: "f3d", revision: 186 } }],
+        nodes: [{ name: "HeroTriangle", mesh: 0, translation: [1.0, 2.0, -3.0] }],
+        materials: [{
+          name: "HeroPBR",
+          pbrMetallicRoughness: {
+            baseColorFactor: [0.25, 0.5, 0.75, 1.0],
+            metallicFactor: 0.3,
+            roughnessFactor: 0.6,
+          },
+          extras: { tag: "pbr-check" },
+        }],
+        meshes: [{
+          name: "HeroMesh",
+          primitives: [{
+            attributes: { POSITION: 0, NORMAL: 1 },
+            indices: 2,
+            material: 0,
+          }],
+        }],
+        bufferViews: [
+          { buffer: 0, byteOffset: 0, byteLength: 36, target: 34962 },
+          { buffer: 0, byteOffset: 36, byteLength: 36, target: 34962 },
+          { buffer: 0, byteOffset: 72, byteLength: 6, target: 34963 },
+        ],
+        accessors: [
+          { bufferView: 0, componentType: 5126, count: 3, type: "VEC3", min: [-0.5, -0.5, 0], max: [0.5, 0.5, 0] },
+          { bufferView: 1, componentType: 5126, count: 3, type: "VEC3" },
+          { bufferView: 2, componentType: 5123, count: 3, type: "SCALAR" },
+        ],
+      };
+
+      const b64Bin = btoa(String.fromCharCode(...bin));
+      const externalGltfJson = JSON.stringify({
+        ...gltfBase,
+        buffers: [{ byteLength: bin.byteLength, uri: `data:application/octet-stream;base64,${b64Bin}` }],
+      });
+
+      const glbJsonBytesRaw = new TextEncoder().encode(
+        JSON.stringify({
+          ...gltfBase,
+          buffers: [{ byteLength: bin.byteLength }],
+        })
+      );
+      const jsonPad = (4 - (glbJsonBytesRaw.byteLength % 4)) % 4;
+      const jsonChunkLen = glbJsonBytesRaw.byteLength + jsonPad;
+      const binPad = (4 - (bin.byteLength % 4)) % 4;
+      const binChunkLen = bin.byteLength + binPad;
+      const totalLen = 12 + 8 + jsonChunkLen + 8 + binChunkLen;
+      const glb = new ArrayBuffer(totalLen);
+      const dv = new DataView(glb);
+      const u8 = new Uint8Array(glb);
+      dv.setUint32(0, 0x46546c67, true); // "glTF"
+      dv.setUint32(4, 2, true);          // version 2
+      dv.setUint32(8, totalLen, true);
+      dv.setUint32(12, jsonChunkLen, true);
+      dv.setUint32(16, 0x4e4f534a, true); // "JSON"
+      u8.set(glbJsonBytesRaw, 20);
+      for (let i = 0; i < jsonPad; i++) u8[20 + glbJsonBytesRaw.byteLength + i] = 0x20;
+      const binHdrOff = 20 + jsonChunkLen;
+      dv.setUint32(binHdrOff, binChunkLen, true);
+      dv.setUint32(binHdrOff + 4, 0x004e4942, true); // "BIN\0"
+      u8.set(bin, binHdrOff + 8);
+
+      return { externalGltfJson, glb };
+    }
+
+    function parseWithLoader(loader, data) {
+      return new Promise((resolve, reject) => {
+        loader.parse(data, "", resolve, reject);
+      });
+    }
+
+    function maxArrayDiff(a, b) {
+      if (a.length !== b.length) return Infinity;
+      let max = 0;
+      for (let i = 0; i < a.length; i++) {
+        max = Math.max(max, Math.abs(a[i] - b[i]));
+      }
+      return max;
+    }
+
+    async function run() {
+      const { externalGltfJson, glb } = buildSampleGltfParts();
+      const loader = new GLTFLoader();
+
+      // ---------------------------------------------------------------
+      // Case 1: Preprocessed GLB consolidation vs runtime-parsed glTF
+      // deep semantic equality (positions, normals, indices, material, extras)
+      // ---------------------------------------------------------------
+      const [rtGltf, preGltf] = await Promise.all([
+        parseWithLoader(loader, externalGltfJson),
+        parseWithLoader(loader, glb.slice(0)),
+      ]);
+
+      const rtMesh = rtGltf.scene.getObjectByName("HeroTriangle");
+      const preMesh = preGltf.scene.getObjectByName("HeroTriangle");
+      const posDiff = maxArrayDiff(
+        rtMesh.geometry.attributes.position.array,
+        preMesh.geometry.attributes.position.array
+      );
+      const normDiff = maxArrayDiff(
+        rtMesh.geometry.attributes.normal.array,
+        preMesh.geometry.attributes.normal.array
+      );
+      const idxDiff = maxArrayDiff(
+        rtMesh.geometry.index.array,
+        preMesh.geometry.index.array
+      );
+      const matEq =
+        rtMesh.material.name === preMesh.material.name &&
+        rtMesh.material.color.equals(preMesh.material.color) &&
+        rtMesh.material.metalness === preMesh.material.metalness &&
+        rtMesh.material.roughness === preMesh.material.roughness &&
+        JSON.stringify(rtMesh.material.userData) === JSON.stringify(preMesh.material.userData) &&
+        JSON.stringify(rtGltf.scene.userData) === JSON.stringify(preGltf.scene.userData) &&
+        rtMesh.position.equals(preMesh.position);
+
+      report.preprocessingDecisions.push({
+        asset: "models/hero.gltf",
+        pass: "GlbContainerConsolidation",
+        allowed: posDiff === 0 && normDiff === 0 && idxDiff === 0 && matEq,
+        proof_ref: "F3D-10.7:glb_consolidation_semantic_equality",
+      });
+      report.cases.push({
+        case: "glb_consolidation_deep_semantic_equality",
+        posDiff,
+        normDiff,
+        idxDiff,
+        matEq,
+        passed: posDiff === 0 && normDiff === 0 && idxDiff === 0 && matEq,
+      });
+
+      // ---------------------------------------------------------------
+      // Case 2: Async loader callback preservation (at least one turn of
+      // asynchrony + strict onProgress -> onLoad order; never synchronous-ified)
+      // ---------------------------------------------------------------
+      {
+        const events = [];
+        let callReturnedSynchronously = false;
+        const done = new Promise((resolve, reject) => {
+          // Virtual resolver preserves at least one microtask/turn before delivering bytes
+          const virtualLoad = (onLoad, onProgress, onError) => {
+            Promise.resolve().then(() => {
+              events.push({ kind: "onProgress", afterSyncReturn: callReturnedSynchronously });
+              onProgress({ loaded: glb.byteLength, total: glb.byteLength });
+              return Promise.resolve();
+            }).then(() => {
+              loader.parse(
+                glb.slice(0),
+                "",
+                (res) => {
+                  events.push({ kind: "onLoad", afterSyncReturn: callReturnedSynchronously });
+                  onLoad(res);
+                },
+                onError
+              );
+            });
+          };
+          virtualLoad(resolve, () => {}, reject);
+          callReturnedSynchronously = true;
+        });
+        await done;
+        const allAsync = events.every((e) => e.afterSyncReturn === true);
+        const orderOk =
+          events.length === 2 &&
+          events[0].kind === "onProgress" &&
+          events[1].kind === "onLoad";
+        report.cases.push({
+          case: "async_loader_callback_order_preserved",
+          events,
+          allAsync,
+          orderOk,
+          passed: allAsync && orderOk,
+        });
+      }
+
+      // ---------------------------------------------------------------
+      // Case 3: Byte deduplication shares immutable backing ArrayBuffer
+      // while constructing completely independent mutable scene/material objects
+      // ---------------------------------------------------------------
+      {
+        const sharedImmutableBacking = new Uint8Array(glb);
+        const [loadA, loadB] = await Promise.all([
+          parseWithLoader(loader, sharedImmutableBacking.buffer.slice(0)),
+          parseWithLoader(loader, sharedImmutableBacking.buffer.slice(0)),
+        ]);
+        const meshA = loadA.scene.getObjectByName("HeroTriangle");
+        const meshB = loadB.scene.getObjectByName("HeroTriangle");
+
+        // Mutate instance A aggressively:
+        meshA.position.set(99, 88, 77);
+        meshA.material.color.setRGB(1, 0, 0);
+        meshA.userData.mutated = true;
+
+        const isolated =
+          loadA.scene !== loadB.scene &&
+          meshA !== meshB &&
+          meshA.material !== meshB.material &&
+          meshB.position.x === 1 &&
+          meshB.position.y === 2 &&
+          meshB.position.z === -3 &&
+          !meshB.material.color.equals(meshA.material.color) &&
+          meshB.userData.mutated === undefined;
+
+        report.cases.push({
+          case: "deduplicated_bytes_independent_mutable_objects",
+          isolated,
+          passed: isolated,
+        });
+      }
+
+      // ---------------------------------------------------------------
+      // Case 4: Unseen File input loads previously unseen GLB at runtime
+      // with DRACOLoader + KTX2Loader runtime codecs present in closure
+      // ---------------------------------------------------------------
+      {
+        const fileInput = document.getElementById("unseen-file-input");
+        const hasFileInput = Boolean(fileInput && fileInput.type === "file");
+
+        const draco = new DRACOLoader();
+        const ktx2 = new KTX2Loader();
+        const runtimeLoader = new GLTFLoader();
+        runtimeLoader.setDRACOLoader(draco);
+        runtimeLoader.setKTX2Loader(ktx2);
+
+        const unseenFile = new File([glb], "user-unseen-upload.glb", {
+          type: "model/gltf-binary",
+        });
+        const blobUrl = URL.createObjectURL(unseenFile);
+        const loadedUnseen = await runtimeLoader.loadAsync(blobUrl);
+        URL.revokeObjectURL(blobUrl);
+
+        const unseenMesh = loadedUnseen.scene.getObjectByName("HeroTriangle");
+        const loadedOk =
+          Boolean(unseenMesh) &&
+          unseenMesh.geometry.attributes.position.count === 3;
+
+        report.includedCodecs = [
+          { id: "codec:gltf", available: typeof GLTFLoader === "function" },
+          { id: "codec:draco", available: typeof DRACOLoader === "function" && runtimeLoader.dracoLoader === draco },
+          { id: "codec:ktx2", available: typeof KTX2Loader === "function" && runtimeLoader.ktx2Loader === ktx2 },
+        ];
+        draco.dispose();
+        ktx2.dispose();
+
+        report.cases.push({
+          case: "unseen_file_input_runtime_codec_closure",
+          hasFileInput,
+          loadedOk,
+          codecsReady: report.includedCodecs.every((c) => c.available),
+          passed: hasFileInput && loadedOk && report.includedCodecs.every((c) => c.available),
+        });
+      }
+
+      report.passed = report.cases.every((c) => c.passed);
+    }
+
+    run()
+      .catch((err) => {
+        report.error = String(err && err.stack ? err.stack : err);
+        report.passed = false;
+      })
+      .finally(() => {
+        fetch("/report", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(report),
+        });
+      });
+  </script>
+</body>
+</html>

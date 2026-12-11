@@ -1,0 +1,319 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>F3D-07.6 Forced New-Backend Call-Path &amp; Ownership Attribution</title>
+  <script>
+    // Injected by harness BEFORE module evaluation (Plan §14.1 / F3D-07.6):
+    // Browser code cannot read process.env; the harness sets this global instead.
+    globalThis.__F3D_ROUTE_LANE = "forced-new-backend";
+  </script>
+</head>
+<body>
+  <canvas id="gpu-canvas" width="64" height="64"></canvas>
+  <canvas id="gl-canvas" width="64" height="64"></canvas>
+  <script type="module">
+    import * as THREE from "/upstream/three.js/build/three.module.js";
+
+    const report = {
+      suite: "F3D-07.6-route-attribution",
+      userAgent: navigator.userAgent,
+      injectedLaneBeforeEval: globalThis.__F3D_ROUTE_LANE,
+      passed: false,
+      cases: [],
+      uncapturedErrors: 0,
+    };
+
+    // Bounded route attribution tracker mirroring crates/f3d-gpu/src/route_attribution.rs
+    function createTracker(lane) {
+      const state = {
+        lane,
+        counts: { new_backend: 0, exact_backend: 0, retained: 0 },
+        events: [],
+        firstViolation: null,
+      };
+      return {
+        state,
+        record(route, logicalContext, declaredExact = false) {
+          const stack = (new Error("f3d-route-attribution")).stack || "<no stack>";
+          if (route === "new-backend") state.counts.new_backend++;
+          else if (route === "exact-backend") state.counts.exact_backend++;
+          else state.counts.retained++;
+
+          if (state.events.length >= 64) state.events.shift();
+          state.events.push({ route, logicalContext, stack });
+
+          if (state.lane === "forced-new-backend" && route === "retained-renderer") {
+            const v = {
+              lane: state.lane,
+              route,
+              logicalContext,
+              stack,
+              detail: "forced-new-backend lane refused retained renderer submission",
+            };
+            if (!state.firstViolation) state.firstViolation = v;
+            throw Object.assign(new Error(v.detail), { attribution: v });
+          }
+          if (state.lane === "forced-new-backend" && route === "exact-backend" && !declaredExact) {
+            const v = {
+              lane: state.lane,
+              route,
+              logicalContext,
+              stack,
+              detail: "forced-new-backend lane refused undeclared exact-backend submission",
+            };
+            if (!state.firstViolation) state.firstViolation = v;
+            throw Object.assign(new Error(v.detail), { attribution: v });
+          }
+        },
+        expectRoute(expected, logicalContext) {
+          if (expected === "new-backend") {
+            if (state.firstViolation) {
+              throw Object.assign(new Error(state.firstViolation.detail), {
+                attribution: state.firstViolation,
+              });
+            }
+            if (state.counts.retained > 0) {
+              const ev = state.events.find((e) => e.route === "retained-renderer");
+              throw Object.assign(
+                new Error(`expectRoute('new-backend') failed: ${state.counts.retained} retained draw(s)`),
+                { attribution: ev }
+              );
+            }
+            if (state.counts.new_backend === 0) {
+              throw new Error(`expectRoute('new-backend') failed on ${logicalContext}: zero new-backend submits`);
+            }
+            return { ...state.counts };
+          }
+          throw new Error(`Unsupported expectRoute target: ${expected}`);
+        },
+      };
+    }
+
+    // Authentic realm intrinsics captured once before any test code runs
+    const RealWebGL2 = globalThis.WebGL2RenderingContext;
+    const RealWebGL1 = globalThis.WebGLRenderingContext;
+    const origGetParam2 = RealWebGL2 ? RealWebGL2.prototype.getParameter : null;
+
+    function expectNativeGL(ctx, logicalContext) {
+      const isNative2 = RealWebGL2 && ctx instanceof RealWebGL2;
+      const isNative1 = RealWebGL1 && ctx instanceof RealWebGL1;
+      if (!isNative2 && !isNative1) {
+        throw new Error(`expectNativeGL('${logicalContext}') failed: not an authentic host WebGL context`);
+      }
+      const version = isNative2
+        ? origGetParam2.call(ctx, ctx.VERSION)
+        : ctx.getParameter(ctx.VERSION);
+      if (typeof version !== "string" || !version.toLowerCase().includes("webgl")) {
+        throw new Error(`expectNativeGL('${logicalContext}') failed: invalid GL VERSION '${version}'`);
+      }
+      return {
+        constructorName: ctx.constructor ? ctx.constructor.name : "unknown",
+        version,
+      };
+    }
+
+    async function run() {
+      if (!navigator.gpu) {
+        throw new Error("navigator.gpu unavailable");
+      }
+      const adapter = await navigator.gpu.requestAdapter();
+      if (!adapter) throw new Error("No WebGPU adapter");
+      const device = await adapter.requestDevice();
+      device.addEventListener("uncapturederror", () => {
+        report.uncapturedErrors++;
+      });
+
+      // Active tracker pointer used by instrumented queue.submit / gl.draw* wrappers
+      let activeTracker = createTracker(globalThis.__F3D_ROUTE_LANE);
+      let activeGlRoute = "retained-renderer";
+
+      const origSubmit = device.queue.submit.bind(device.queue);
+      device.queue.submit = function wrappedSubmit(cmdBufs) {
+        activeTracker.record("new-backend", "f3d_webgpu_queue.submit");
+        return origSubmit(cmdBufs);
+      };
+
+      // Instrument WebGL2 draw submission entry points strictly for test attribution counting
+      const origDrawElements = RealWebGL2.prototype.drawElements;
+      const origDrawArrays = RealWebGL2.prototype.drawArrays;
+      RealWebGL2.prototype.drawElements = function wrappedDrawElements(...args) {
+        activeTracker.record(activeGlRoute, "webgl2.drawElements", activeGlRoute === "exact-backend");
+        return origDrawElements.apply(this, args);
+      };
+      RealWebGL2.prototype.drawArrays = function wrappedDrawArrays(...args) {
+        activeTracker.record(activeGlRoute, "webgl2.drawArrays", activeGlRoute === "exact-backend");
+        return origDrawArrays.apply(this, args);
+      };
+
+      try {
+        // ---------------------------------------------------------------
+        // Case 1: Forced-new-backend lane executes real WebGPU render pass
+        // with ZERO retained renderer submissions and verified pixels.
+        // ---------------------------------------------------------------
+        {
+          const tex = device.createTexture({
+            size: [4, 4],
+            format: "rgba8unorm",
+            usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+          });
+          const shader = device.createShaderModule({
+            code: `
+              @vertex fn vs(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
+                var pos = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+                return vec4<f32>(pos[vi], 0.0, 1.0);
+              }
+              @fragment fn fs() -> @location(0) vec4<f32> {
+                return vec4<f32>(0.2, 0.8, 0.4, 1.0);
+              }
+            `,
+          });
+          const pipeline = device.createRenderPipeline({
+            layout: "auto",
+            vertex: { module: shader, entryPoint: "vs" },
+            fragment: { module: shader, entryPoint: "fs", targets: [{ format: "rgba8unorm" }] },
+          });
+          const readback = device.createBuffer({
+            size: 256 * 4,
+            usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+          });
+          const enc = device.createCommandEncoder();
+          const pass = enc.beginRenderPass({
+            colorAttachments: [{
+              view: tex.createView(),
+              loadOp: "clear",
+              storeOp: "store",
+              clearValue: { r: 0, g: 0, b: 0, a: 1 },
+            }],
+          });
+          pass.setPipeline(pipeline);
+          pass.draw(3);
+          pass.end();
+          enc.copyTextureToBuffer({ texture: tex }, { buffer: readback, bytesPerRow: 256 }, [4, 4]);
+          device.queue.submit([enc.finish()]);
+          await device.queue.onSubmittedWorkDone();
+          await readback.mapAsync(GPUMapMode.READ);
+          const px = Array.from(new Uint8Array(readback.getMappedRange()).slice(0, 4));
+          readback.unmap();
+          tex.destroy();
+          readback.destroy();
+
+          const counts = activeTracker.expectRoute("new-backend", "h1_forced_toon_pass");
+          const pixelOk = Math.abs(px[0] - 51) <= 1 && Math.abs(px[1] - 204) <= 1 && Math.abs(px[2] - 102) <= 1 && px[3] === 255;
+          report.cases.push({
+            case: "forced_lane_new_backend_zero_retained",
+            lane: "forced-new-backend",
+            ownerTag: "specialized_webgpu",
+            counts,
+            pixel: px,
+            passed: pixelOk && counts.new_backend === 1 && counts.retained === 0,
+          });
+        }
+
+        // ---------------------------------------------------------------
+        // Case 2: Deliberate retained Three.js r186 WebGLRenderer draw in
+        // forced-new-backend lane MUST FAIL with captured offending stack!
+        // ---------------------------------------------------------------
+        {
+          const glCanvas = document.getElementById("gl-canvas");
+          const renderer = new THREE.WebGLRenderer({ canvas: glCanvas, antialias: false });
+          renderer.setSize(64, 64, false);
+          const scene = new THREE.Scene();
+          const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 10);
+          camera.position.z = 2;
+          const mesh = new THREE.Mesh(
+            new THREE.PlaneGeometry(2, 2),
+            new THREE.MeshBasicMaterial({ color: 0xff0000 })
+          );
+          scene.add(mesh);
+
+          activeGlRoute = "retained-renderer";
+          let caughtError = null;
+          let offendingStack = "";
+          try {
+            renderer.render(scene, camera);
+          } catch (err) {
+            caughtError = err.message;
+            offendingStack = err.attribution ? err.attribution.stack : (err.stack || "");
+          }
+          let expectRouteAlsoFailed = false;
+          try {
+            activeTracker.expectRoute("new-backend", "h1_retained_leak");
+          } catch {
+            expectRouteAlsoFailed = true;
+          }
+
+          const hasCallPath =
+            offendingStack.includes("wrappedDrawElements") ||
+            offendingStack.includes("drawElements") ||
+            offendingStack.includes("render");
+          report.cases.push({
+            case: "forced_lane_retained_leak_refused_with_stack",
+            lane: "forced-new-backend",
+            ownerTag: "retained_js",
+            counts: { ...activeTracker.state.counts },
+            caughtError,
+            hasCallPath,
+            expectRouteAlsoFailed,
+            stackPreview: offendingStack.split("\n").slice(0, 5),
+            passed: Boolean(caughtError) && expectRouteAlsoFailed && hasCallPath && activeTracker.state.counts.retained === 1,
+          });
+
+          // ---------------------------------------------------------------
+          // Case 3: Exact lane verifies authentic native WebGL2 context via
+          // expectNativeGL(ctx) AND refuses a fabricated fake GL object!
+          // ---------------------------------------------------------------
+          activeTracker = createTracker("exact");
+          activeGlRoute = "exact-backend";
+          renderer.render(scene, camera);
+          const nativeInfo = expectNativeGL(renderer.getContext(), "h1_exact_webgl");
+
+          let fakeRejected = false;
+          try {
+            expectNativeGL(
+              { VERSION: 0x1f02, getParameter: () => "WebGL 2.0 FakeProxy" },
+              "fabricated_gl_handle"
+            );
+          } catch {
+            fakeRejected = true;
+          }
+
+          report.cases.push({
+            case: "exact_lane_expect_native_gl_and_reject_fake",
+            lane: "exact",
+            ownerTag: "exact_backend",
+            counts: { ...activeTracker.state.counts },
+            nativeInfo,
+            fakeRejected,
+            passed:
+              activeTracker.state.counts.exact_backend >= 1 &&
+              activeTracker.state.counts.retained === 0 &&
+              nativeInfo.constructorName === "WebGL2RenderingContext" &&
+              fakeRejected,
+          });
+
+          renderer.dispose();
+        }
+      } finally {
+        RealWebGL2.prototype.drawElements = origDrawElements;
+        RealWebGL2.prototype.drawArrays = origDrawArrays;
+      }
+
+      report.passed = report.cases.every((c) => c.passed) && report.uncapturedErrors === 0;
+    }
+
+    run()
+      .catch((err) => {
+        report.error = String(err && err.stack ? err.stack : err);
+        report.passed = false;
+      })
+      .finally(() => {
+        fetch("/report", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(report),
+        });
+      });
+  </script>
+</body>
+</html>
