@@ -1,4 +1,4 @@
-// Registered native output spaces against unchanged r186 source. Read actual
+// Registered native working/output spaces against unchanged r186 source. Read actual
 // canvas storage before browser compositing; no display-gamut/performance claim.
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
@@ -62,6 +62,7 @@ async function capture(mode) {
       T.ColorManagement.define({
         [C.DisplayP3ColorSpace]: C.DisplayP3ColorSpaceImpl,
         [C.LinearDisplayP3ColorSpace]: C.LinearDisplayP3ColorSpaceImpl,
+        [C.LinearRec2020ColorSpace]: C.LinearRec2020ColorSpaceImpl,
         [C.ExtendedSRGBColorSpace]: C.ExtendedSRGBColorSpaceImpl,
       });
       const Renderer = mode === 'source' ? T.WebGPURenderer
@@ -94,11 +95,27 @@ async function capture(mode) {
           C.ExtendedSRGBColorSpace], fixed: true, history: true},
         {name: 'queued_spaces', spaces: [C.DisplayP3ColorSpace, C.LinearDisplayP3ColorSpace,
           C.ExtendedSRGBColorSpace, T.SRGBColorSpace, C.DisplayP3ColorSpace]},
+        {name: 'working_p3_srgb', working: C.LinearDisplayP3ColorSpace, spaces: [T.SRGBColorSpace]},
+        {name: 'working_p3_linear_srgb', working: C.LinearDisplayP3ColorSpace, spaces: [T.LinearSRGBColorSpace]},
+        {name: 'working_p3_same', working: C.LinearDisplayP3ColorSpace, spaces: [C.LinearDisplayP3ColorSpace], signed: true},
+        {name: 'working_p3_clear', working: C.LinearDisplayP3ColorSpace, spaces: [T.SRGBColorSpace], clear: true},
+        {name: 'working_p3_tone_alpha', working: C.LinearDisplayP3ColorSpace, spaces: [T.SRGBColorSpace],
+          tone: T.ReinhardToneMapping, alpha: .375},
+        {name: 'working_p3_fixed_basic', working: C.LinearDisplayP3ColorSpace, spaces: [T.SRGBColorSpace], fixed: true},
+        {name: 'working_p3_fixed_normal', working: C.LinearDisplayP3ColorSpace, spaces: [T.SRGBColorSpace], fixed: true, normal: true},
+        {name: 'working_rec2020_p3', working: C.LinearRec2020ColorSpace, spaces: [C.DisplayP3ColorSpace]},
+        {name: 'working_queued_direct', working: C.LinearDisplayP3ColorSpace,
+          workingSpaces: [C.LinearDisplayP3ColorSpace, T.LinearSRGBColorSpace, T.LinearSRGBColorSpace],
+          spaces: [T.SRGBColorSpace, T.LinearSRGBColorSpace, T.SRGBColorSpace]},
+        {name: 'working_queued_key_revisit', working: C.LinearDisplayP3ColorSpace,
+          workingSpaces: [C.LinearDisplayP3ColorSpace, T.LinearSRGBColorSpace, T.LinearSRGBColorSpace],
+          spaces: [T.SRGBColorSpace, C.DisplayP3ColorSpace, T.SRGBColorSpace]},
       ];
       try {
         for (const profile of cases) {
           pending = null; frames = []; recording = false;
           T.ColorManagement.enabled = profile.disabled !== true;
+          T.ColorManagement.workingColorSpace = profile.working ?? T.LinearSRGBColorSpace;
           const canvas = document.createElement('canvas'); document.body.appendChild(canvas);
           const context = canvas.getContext('webgpu'), acquire = context.getCurrentTexture.bind(context), configs = [];
           const configure = context.configure.bind(context);
@@ -115,11 +132,13 @@ async function capture(mode) {
           const renderer = new Renderer({canvas, device, outputType: profile.byte ? T.UnsignedByteType : T.HalfFloatType,
             antialias: profile.antialias ?? false, alpha: true, depth: false});
           const alpha = profile.alpha ?? 1;
-          const material = profile.fixed ? new T.MeshBasicMaterial({color: new T.Color(.0625, 1.25, .5)}) : new T.NodeMaterial();
+          const material = profile.normal ? new T.MeshNormalMaterial()
+            : profile.fixed ? new T.MeshBasicMaterial({color: new T.Color(.0625, 1.25, .5)}) : new T.NodeMaterial();
           material.depthTest = material.depthWrite = false; material.blending = T.NoBlending;
           if (!profile.fixed) material.fragmentNode = N.vec4(N.screenUV.x.mul(8).sub(profile.signed ? 2 : 0),
             N.screenUV.y.mul(2), N.float(.125), alpha);
           const mesh = profile.fixed ? new T.Mesh(new T.PlaneGeometry(2, 2), material) : new T.QuadMesh(material);
+          if (profile.normal) mesh.rotation.set(.25, .4, 0);
           const camera = profile.fixed ? new T.OrthographicCamera(-1, 1, 1, -1, .1, 10) : mesh.camera;
           if (profile.fixed) camera.position.z = 2;
           device.pushErrorScope('validation');
@@ -129,6 +148,7 @@ async function capture(mode) {
             await renderer.init(); renderer.setSize(width, height, false);
             recording = true;
             for (const [step, space] of profile.spaces.entries()) {
+              if (profile.workingSpaces) T.ColorManagement.workingColorSpace = profile.workingSpaces[step];
               renderer.outputColorSpace = space;
               if (profile.history) {
                 // Disjoint geometry avoids changing the final output viewport:
@@ -168,7 +188,10 @@ async function capture(mode) {
           }
         }
         return {results, errors};
-      } finally { T.ColorManagement.enabled = true; device.queue.submit = submit; device.destroy(); }
+      } finally {
+        T.ColorManagement.enabled = true; T.ColorManagement.workingColorSpace = T.LinearSRGBColorSpace;
+        device.queue.submit = submit; device.destroy();
+      }
     }, mode);
     assert.deepEqual(browserErrors, [], `${mode} browser errors`);
     assert.deepEqual(result.errors, [], `${mode} GPU errors`);
@@ -185,11 +208,11 @@ try {
     assert.deepEqual(actual.formats, expected.formats);
     for (const config of [...expected.configs, ...actual.configs]) assert.equal(config.colorSpace, 'srgb', 'pinned native canvas primaries');
     assert.ok(new Set(expected.pixels[0]).size > 2, `${expected.name} has actual colored pixels`);
-    if (['p3_linear_signed', 'p3_linear_clear', 'p3_disabled'].includes(expected.name))
+    if (['p3_linear_signed', 'p3_linear_clear', 'p3_disabled', 'working_p3_same', 'working_p3_clear'].includes(expected.name))
       assert.ok(expected.range[0] < 0, `${expected.name} retains signed source color`);
-    if (['extended_hdr', 'p3_linear_signed', 'p3_disabled'].includes(expected.name))
+    if (['extended_hdr', 'p3_linear_signed', 'p3_disabled', 'working_p3_same'].includes(expected.name))
       assert.ok(expected.range[1] > 1, `${expected.name} retains the source HDR range`);
-    if (expected.name === 'p3_tone_alpha')
+    if (['p3_tone_alpha', 'working_p3_tone_alpha'].includes(expected.name))
       assert.ok(expected.pixels[0].every((value, index) => index % 4 !== 3 || value === 0x3600), 'source alpha stays 0.375');
     if (expected.name === 'queued_spaces') {
       assert.notDeepEqual(expected.pixels[0], expected.pixels[1], 'P3 transfer changes the actual pixels');
@@ -201,6 +224,10 @@ try {
       assert.equal(alpha(0, 4), 0x3c00); assert.equal(alpha(0, 12), 0);
       assert.equal(alpha(2, 4), 0x3c00); assert.equal(alpha(2, 12), 0x3c00, 'both source halves survive the empty output');
     }
+    if (expected.name === 'working_queued_key_revisit')
+      assert.notDeepEqual(expected.pixels[0], expected.pixels[2], 'revisiting an output key reconstructs its current working conversion');
+    if (expected.name === 'working_queued_direct')
+      assert.deepEqual(expected.pixels[0], expected.pixels[2], 'direct rendering does not replace the cached source output graph');
     for (const [frame, pixels] of expected.pixels.entries()) {
       const mismatch = pixels.findIndex((value, i) => value !== actual.pixels[frame][i]);
       assert.equal(mismatch, -1, `${expected.name}/${frame} component ${mismatch}: ${pixels[mismatch]} != ${actual.pixels[frame][mismatch]}`);

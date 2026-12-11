@@ -4,8 +4,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as T from '../../upstream/three.js/build/three.webgpu.js';
-import {DisplayP3ColorSpace, LinearDisplayP3ColorSpace, ExtendedSRGBColorSpace,
-  DisplayP3ColorSpaceImpl, LinearDisplayP3ColorSpaceImpl, ExtendedSRGBColorSpaceImpl} from '../../upstream/three.js/examples/jsm/math/ColorSpaces.js';
+import {DisplayP3ColorSpace, LinearDisplayP3ColorSpace, LinearRec2020ColorSpace, ExtendedSRGBColorSpace,
+  DisplayP3ColorSpaceImpl, LinearDisplayP3ColorSpaceImpl, LinearRec2020ColorSpaceImpl, ExtendedSRGBColorSpaceImpl} from '../../upstream/three.js/examples/jsm/math/ColorSpaces.js';
 import {createWebGPURendererClass} from './three_renderer.mjs';
 import {geometryDevice} from './fixtures/gpu_geometry_device.mjs';
 
@@ -64,7 +64,8 @@ const presented = device => device.passes.filter(pass => pass.desc.colorAttachme
 const drain = async renderer => { while (renderer._drain) await renderer._drain; };
 function registerOutputSpaces(t) {
   const entries = {[DisplayP3ColorSpace]: DisplayP3ColorSpaceImpl,
-    [LinearDisplayP3ColorSpace]: LinearDisplayP3ColorSpaceImpl, [ExtendedSRGBColorSpace]: ExtendedSRGBColorSpaceImpl};
+    [LinearDisplayP3ColorSpace]: LinearDisplayP3ColorSpaceImpl, [LinearRec2020ColorSpace]: LinearRec2020ColorSpaceImpl,
+    [ExtendedSRGBColorSpace]: ExtendedSRGBColorSpaceImpl};
   const old = new Map(Object.keys(entries).map(key => [key, T.ColorManagement.spaces[key]]));
   const enabled = T.ColorManagement.enabled, working = T.ColorManagement.workingColorSpace;
   T.ColorManagement.define(entries);
@@ -253,13 +254,105 @@ test('registered transforms remain independent for queued Inspector canvases and
   assert.equal(f.main.counts.configure, 1); assert.equal(f.preview.counts.configure, 1);
 });
 
-test('unregistered output and non-linear working spaces fail before native canvas allocation', async t => {
+for (const [working, output, matrix, transfer] of [
+  [LinearDisplayP3ColorSpace, T.SRGBColorSpace, true, true],
+  [LinearDisplayP3ColorSpace, T.LinearSRGBColorSpace, true, false],
+  [LinearDisplayP3ColorSpace, DisplayP3ColorSpace, false, true],
+  [LinearRec2020ColorSpace, DisplayP3ColorSpace, true, true],
+]) test(`native ${working} working color reaches ${output} through the source output graph`, async t => {
+  registerOutputSpaces(t); T.ColorManagement.workingColorSpace = working;
+  const f = fixture(t, {alpha: true, antialias: true}), r = f.renderer; r.outputColorSpace = output;
+  r.toneMapping = T.ReinhardToneMapping; r.toneMappingExposure = 1.25;
+  r.setClearColor(new T.Color(-.25, 2, .5), .5);
+  await r.init(); f.quad.render(r); await r.waitForGPU();
+  const draws = outputDraws(f.device); assert.equal(draws.length, 1);
+  const packet = outputPacket(draws[0]); assertSourceAlpha(packet.code);
+  const expectedMatrix = matrix ? T.ColorManagement._getMatrix(new T.Matrix3(), working, output).elements.map(Math.fround) : null;
+  assert.deepEqual(packet.matrix, expectedMatrix); assert.equal(packet.transfer, transfer); assert.equal(packet.exposure, 1.25);
+  const internal = r._frameBufferTargets.get(f.mainTarget);
+  assert.equal(internal.texture.colorSpace, working); assert.equal(internal.samples, 4);
+  const scenePass = f.device.passes.find(pass => pass.draws.length && !pass.desc.colorAttachments[0].view.texture.canvasName);
+  assert.deepEqual(scenePass.desc.colorAttachments[0].clearValue, {r: -.125, g: 1, b: .25, a: .5});
+  assert.equal(draws[0].pipeline.fragment.targets[0].format, 'bgra8unorm');
+  assert.equal(draws[0].pipeline.multisample.count, 1);
+  assert.equal(f.main.configuration.colorSpace, 'srgb'); assert.deepEqual(f.main.configuration.viewFormats, []);
+  assert.equal(r._hdr, false); assert.equal(r._nodeCaptureBytes, 0);
+});
+
+for (const antialias of [false, true])
+test(`native matching P3 working output keeps direct ${antialias ? 4 : 1}-sample canvas draws and clears`, async t => {
+  registerOutputSpaces(t); T.ColorManagement.workingColorSpace = LinearDisplayP3ColorSpace;
+  const f = fixture(t, {antialias, outputType: T.HalfFloatType}), r = f.renderer;
+  r.outputColorSpace = LinearDisplayP3ColorSpace;
+  assert.equal(r.currentColorSpace, LinearDisplayP3ColorSpace); assert.equal(r.needsFrameBufferTarget, false);
+  r.setClearColor(new T.Color(-.25, 2, .5));
+  await r.init(); f.quad.render(r); await assert.doesNotReject(r.waitForGPU(), 'direct P3 canvas rendering');
+  const draws = f.device.snapshots.flat(); assert.equal(draws.length, 1);
+  assert.doesNotMatch(draws[0].pipeline.fragment.module.code, /sRGBTransferOETF|sRGBTransferEOTF/);
+  assert.equal(draws[0].pipeline.multisample.count, antialias ? 4 : 1);
+  assert.equal(r._frameBufferTargets?.size ?? 0, 0); assert.equal(r._hdr, false);
+  const pass = f.device.passes.find(value => value.draws.length);
+  assert.deepEqual(pass.desc.colorAttachments[0].clearValue, {r: -.25, g: 2, b: .5, a: 1});
+  r.setClearColor(new T.Color(2, -.5, .25)); r.clear(); await assert.doesNotReject(r.waitForGPU(), 'direct P3 canvas clearing');
+  assert.deepEqual(f.device.passes.at(-1).desc.colorAttachments[0].clearValue, {r: 2, g: -.5, b: .25, a: 1});
+  assert.equal(f.device.snapshots.flat().length, 1, 'matching working/output spaces need no conversion draw');
+  assert.equal(r._frameBufferTargets?.size ?? 0, 0); assert.equal(r._nodeCaptureBytes, 0);
+});
+
+test('queued direct and converted P3 canvas requests retain their working-space selection', async t => {
+  registerOutputSpaces(t); T.ColorManagement.workingColorSpace = LinearDisplayP3ColorSpace;
+  const f = fixture(t, {outputType: T.HalfFloatType}), r = f.renderer;
+  r.outputColorSpace = LinearDisplayP3ColorSpace; await r.init(); f.quad.render(r);
+  const direct = r._pending[0]; assert.equal(direct.outputProfile.workingColorSpace, LinearDisplayP3ColorSpace);
+  r.outputColorSpace = T.SRGBColorSpace; r.toneMapping = T.ReinhardToneMapping; r.toneMappingExposure = .75;
+  f.quad.render(r);
+  T.ColorManagement.workingColorSpace = T.LinearSRGBColorSpace;
+  r.outputColorSpace = DisplayP3ColorSpace; r.toneMappingExposure = 1.5; f.quad.render(r);
+  r.outputColorSpace = T.LinearSRGBColorSpace; r.toneMapping = T.NoToneMapping;
+  await r.waitForGPU();
+  const draws = outputDraws(f.device); assert.equal(draws.length, 3);
+  assert.doesNotMatch(draws[0].pipeline.fragment.module.code, /sRGBTransferOETF|sRGBTransferEOTF/);
+  const packets = draws.slice(1).map(outputPacket);
+  assert.deepEqual(packets.map(packet => packet.matrix), [
+    T.ColorManagement._getMatrix(new T.Matrix3(), LinearDisplayP3ColorSpace, T.SRGBColorSpace).elements.map(Math.fround),
+    T.ColorManagement._getMatrix(new T.Matrix3(), T.LinearSRGBColorSpace, DisplayP3ColorSpace).elements.map(Math.fround),
+  ]);
+  assert.deepEqual(packets.map(packet => packet.exposure), [.75, 1.5]);
+  assert.deepEqual(packets.map(packet => packet.transfer), [true, true]);
+  assert.equal(sampledSource(draws[1]), sampledSource(draws[2]));
+  assert.equal(r._frameBufferTargets.get(f.mainTarget).texture.colorSpace, LinearDisplayP3ColorSpace);
+  assert.equal(T.ColorManagement.workingColorSpace, T.LinearSRGBColorSpace);
+  assert.equal(r._nodeCaptureBytes, 0);
+});
+
+test('working-space edits retain the pinned output graph until its transform key changes', async t => {
+  registerOutputSpaces(t); T.ColorManagement.workingColorSpace = LinearDisplayP3ColorSpace;
+  const f = fixture(t), r = f.renderer; r.outputColorSpace = T.SRGBColorSpace;
+  await r.init(); f.quad.render(r);
+  T.ColorManagement.workingColorSpace = T.LinearSRGBColorSpace; f.quad.render(r);
+  r.toneMapping = T.ReinhardToneMapping; f.quad.render(r);
+  r.toneMapping = T.NoToneMapping; f.quad.render(r); await r.waitForGPU();
+  const output = outputDraws(f.device), packets = output.map(outputPacket); assert.equal(packets.length, 4);
+  assert.equal(output[0].pipeline, output[1].pipeline);
+  assert.deepEqual(packets.slice(0, 2).map(packet => packet.matrix), Array(2).fill(
+    T.ColorManagement._getMatrix(new T.Matrix3(), LinearDisplayP3ColorSpace, T.SRGBColorSpace).elements.map(Math.fround)));
+  assert.equal(packets[2].matrix, null); assert.equal(packets[3].matrix, null);
+  assert.deepEqual(packets.map(packet => packet.transfer), [true, true, true, true]);
+  assert.equal(r._frameBufferTargets.get(f.mainTarget).texture.colorSpace, LinearDisplayP3ColorSpace);
+  assert.equal(r._outputQuads.get(r._frameBufferTargets.get(f.mainTarget)).records.size, 1);
+  assert.equal(f.main.counts.configure, 1); assert.equal(r._nodeCaptureBytes, 0);
+});
+
+test('unregistered output and unregistered or non-linear working spaces fail before native canvas allocation', async t => {
   registerOutputSpaces(t);
   const missing = fixture(t); missing.renderer.outputColorSpace = 'not-registered';
   await assert.rejects(missing.renderer.init(), /not registered/); assert.equal(missing.main.counts.configure, 0);
+  const unknownWorking = fixture(t); T.ColorManagement.workingColorSpace = 'not-registered';
+  await assert.rejects(unknownWorking.renderer.init(), /working color space is not registered/);
+  assert.equal(unknownWorking.main.counts.configure, 0);
   const working = fixture(t); working.renderer.outputColorSpace = DisplayP3ColorSpace;
-  T.ColorManagement.workingColorSpace = LinearDisplayP3ColorSpace;
-  await assert.rejects(working.renderer.init(), /linear-sRGB working color space/); assert.equal(working.main.counts.configure, 0);
+  T.ColorManagement.workingColorSpace = DisplayP3ColorSpace;
+  await assert.rejects(working.renderer.init(), /requires a linear working color space/); assert.equal(working.main.counts.configure, 0);
 });
 
 for (const antialias of [false, true])

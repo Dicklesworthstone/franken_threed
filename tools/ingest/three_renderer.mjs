@@ -632,8 +632,10 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
     get coordinateSystem() { return THREE.WebGPUCoordinateSystem; }
     get isOutputTarget() { return this._renderTarget === null || this._renderTarget === this._outputRenderTarget; }
     get currentToneMapping() { return this.isOutputTarget ? this.toneMapping : NoToneMapping; }
-    get currentColorSpace() { return this.isOutputTarget ? this.outputColorSpace : THREE.LinearSRGBColorSpace; }
-    get needsFrameBufferTarget() { return this.currentToneMapping !== NoToneMapping || this.currentColorSpace !== THREE.LinearSRGBColorSpace; }
+    _workingColorSpace() { return this._shaderEncodedOutput ? THREE.LinearSRGBColorSpace :
+      THREE.ColorManagement?.workingColorSpace ?? THREE.LinearSRGBColorSpace; }
+    get currentColorSpace() { return this.isOutputTarget ? this.outputColorSpace : this._workingColorSpace(); }
+    get needsFrameBufferTarget() { return this.currentToneMapping !== NoToneMapping || this.currentColorSpace !== this._workingColorSpace(); }
     get currentSamples() { return this._renderTarget ? this._renderTarget.samples : this.needsFrameBufferTarget ? 0 : this.samples; }
     get backend() { this._backend.device = this._device; return this._backend; }
 
@@ -824,8 +826,8 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
      * output) tone-maps inside each material's program instead, unless a scene
      * needed a draw the program route cannot take (sticky fallback). Custom
      * operators require their source program and cannot use that fallback. */
-    _wantsHdr(tone, space = this.outputColorSpace) { return !this._shaderEncodedOutput && tone !== 'source' &&
-      (!resolvedVisualPreset.isParity || tone !== 'none' || space !== THREE.LinearSRGBColorSpace) ||
+    _wantsHdr(tone, space = this.outputColorSpace, workingColorSpace = this._workingColorSpace()) { return !this._shaderEncodedOutput && tone !== 'source' &&
+      (!resolvedVisualPreset.isParity || tone !== 'none' || space !== workingColorSpace) ||
       tone !== 'none' && tone !== 'custom' && this._hdrFallback === true; }
     _outputBufferFormat() {
       return this._outputBufferType === THREE.UnsignedByteType ? 'rgba8unorm' :
@@ -841,9 +843,13 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
           transfer: space === THREE.LinearSRGBColorSpace ? 'linear' : 'srgb', matrix: null, sourceOutput: false,
           key: JSON.stringify([space, canvasKey])});
       }
-      const management = THREE.ColorManagement;
-      if (management && management.workingColorSpace !== THREE.LinearSRGBColorSpace)
-        fail('UNSUPPORTED', 'Native output conversion requires the linear-sRGB working color space');
+      const management = THREE.ColorManagement, workingColorSpace = this._workingColorSpace();
+      if (management) {
+        if (typeof workingColorSpace !== 'string' || !management.spaces[workingColorSpace])
+          fail('UNSUPPORTED', `Native working color space is not registered: ${workingColorSpace}`);
+        if (management.getTransfer(workingColorSpace) !== THREE.LinearTransfer)
+          fail('UNSUPPORTED', 'Native rendering requires a linear working color space');
+      }
       let transfer = space === SRGBColorSpace ? 'srgb' : 'linear', matrix = null;
       const standard = space === SRGBColorSpace || space === THREE.LinearSRGBColorSpace;
       // RenderOutputNode delegates to ColorSpaceNode, which skips both the
@@ -857,18 +863,18 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
         if (sourceTransfer !== THREE.LinearTransfer && sourceTransfer !== THREE.SRGBTransfer)
           fail('UNSUPPORTED', 'Native output color spaces require the source linear or sRGB transfer');
         transfer = sourceTransfer === THREE.SRGBTransfer ? 'srgb' : 'linear';
-        if (management.getPrimaries(THREE.LinearSRGBColorSpace) !== management.getPrimaries(space)) {
+        if (management.getPrimaries(workingColorSpace) !== management.getPrimaries(space)) {
           // Preserve the pinned node's matrix construction and column ordering,
           // rather than substituting a separately derived color-science matrix.
-          const elements = management._getMatrix(new THREE.Matrix3(), THREE.LinearSRGBColorSpace, space).elements;
+          const elements = management._getMatrix(new THREE.Matrix3(), workingColorSpace, space).elements;
           if (elements.length !== 9 || elements.some(value => typeof value !== 'number' || !Number.isFinite(Math.fround(value))))
             fail('UNSUPPORTED', 'Native output conversion requires a finite 3x3 color matrix');
           matrix = Object.freeze(Array.from(elements));
         }
       } else if (!standard) fail('UNSUPPORTED', `Native output color space is not registered: ${space}`);
       const sourceOutput = !standard || !enabled || matrix !== null;
-      return Object.freeze({space, transfer, matrix, sourceOutput, sourceCanvasOutput,
-        key: JSON.stringify([space, transfer, matrix, sourceOutput, sourceCanvasOutput])});
+      return Object.freeze({space, workingColorSpace, transfer, matrix, sourceOutput, sourceCanvasOutput,
+        key: JSON.stringify([space, workingColorSpace, transfer, matrix, sourceOutput, sourceCanvasOutput])});
     }
     // Source RenderPipeline writes its output transform in the graph and sets
     // working-linear output to suppress a second transfer. Each queued frame
@@ -1305,10 +1311,12 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
         fail('UNSUPPORTED', 'Registered native tone mapping requires an output render target or a RenderPipeline output graph');
       // Switching between direct and tone-mapped output rebuilds the canvas
       // session (same device) at the next preparation boundary.
-      if (!target) this._rebuild = this._wantsHdr(tone) !== this._hdr ||
-        !this._hdr && this._canvasSrgbView(this.outputColorSpace, this._wantsHdr(tone), outputProfile) !== this._srgbView ||
+      const outputSpace = outputProfile?.space ?? this.outputColorSpace;
+      const wantsHdr = this._wantsHdr(tone, outputSpace, outputProfile?.workingColorSpace);
+      if (!target) this._rebuild = wantsHdr !== this._hdr ||
+        !this._hdr && this._canvasSrgbView(outputSpace, wantsHdr, outputProfile) !== this._srgbView ||
         (outputProfile?.key ?? null) !== this._outputProfileKey;
-      const hdr = !target && !outputProfile?.sourceCanvasOutput && this._wantsHdr(tone);
+      const hdr = !target && !outputProfile?.sourceCanvasOutput && wantsHdr;
       const clear = this.autoClear === true;
       const color = this._clearColor, a = this._clearAlpha;
       // Source Background semantics: the renderer clear color is premultiplied
@@ -1588,7 +1596,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       const nodeFrame = native && !nodeCaptureDeferred
         ? this._captureNodeFrame({scene, camera, destination, overrideMaterial, captureCameras, mrt, renderId, sourceTarget, mipLevel, face, sortState, sceneLifecycle, canvasTarget, sourceCanvasOutput, onBeginRender: request.onBeginRender}) : null;
       if (nodeFrame) matricesUpdated = true;
-      if (nodeFrame?.sceneHierarchy) backgroundState = Object.freeze({...backgroundState,
+      if (nodeFrame?.sceneHierarchy) backgroundState = Object.freeze({background: null, ...backgroundState,
         nativeSceneProfile: Object.freeze({key, shadows: this.shadowMap.enabled})});
       // Native callbacks retain the original camera in _captureNodeFrame.
       // Fixed draws can wait on pipeline/texture preparation; capture their
@@ -1830,11 +1838,12 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
         this._outputQuads.set(target, cache);
       }
       const transform = `${this.toneMapping},${this.currentColorSpace}`;
-      cache.sourceTransforms ||= this._toneMapping() === 'source';
+      cache.sourceTransforms ||= this._toneMapping() === 'source' || this._workingColorSpace() !== THREE.LinearSRGBColorSpace;
       if (cache.sourceTransforms && cache.transform !== transform) {
         // NodeManager's output key selects one current graph. Switching away
-        // and back reconstructs a registered function, including its effects
-        // and current library entry. Accepted older graphs keep their leases.
+        // and back reconstructs registered functions and working-to-output
+        // color conversions. An unchanged key keeps its first construction,
+        // even if the global working space changes. Older graphs keep leases.
         cache.epoch++;
         for (const record of cache.records) { record.retired = true; record.release(); }
       }
@@ -2436,7 +2445,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
             request.key = sceneKey(this, request.scene, request.backgroundState);
             destination._wanted.set(request.scene, request.key);
             request.nodeFrame = this._captureNodeFrame(request);
-            if (request.nodeFrame?.sceneHierarchy) request.backgroundState = Object.freeze({...request.backgroundState,
+            if (request.nodeFrame?.sceneHierarchy) request.backgroundState = Object.freeze({background: null, ...request.backgroundState,
               nativeSceneProfile: Object.freeze({key: request.key, shadows: this.shadowMap.enabled})});
             request.matricesUpdated ||= !!request.nodeFrame || request.sceneLifecycle?.begun === true;
             if (request.captureCameras) {
@@ -2541,7 +2550,10 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
             const sourceCanvasOutput = request?.sourceCanvasOutput === true;
             const tone = sourceCanvasOutput ? 'none' : this._toneMapping(request?.programFrame.toneMapping ?? this.toneMapping);
             const selectOutput = () => {
-              const hdr = !sourceCanvasOutput && this._wantsHdr(tone, request?.programFrame.outputColorSpace ?? this.outputColorSpace);
+              // A later global working-space edit cannot reinterpret an
+              // accepted direct output as a new whole-image conversion pass.
+              const hdr = !sourceCanvasOutput && this._wantsHdr(tone,
+                request?.programFrame.outputColorSpace ?? this.outputColorSpace, request?.outputProfile?.workingColorSpace);
               if (request) {
                 request.hdr = hdr;
                 // A preceding queued request may have activated sticky HDR

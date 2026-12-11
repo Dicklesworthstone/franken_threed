@@ -4,6 +4,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as T from '../../upstream/three.js/build/three.webgpu.js';
+import {LinearDisplayP3ColorSpace, LinearDisplayP3ColorSpaceImpl} from '../../upstream/three.js/examples/jsm/math/ColorSpaces.js';
 import {createWebGPURendererClass} from './three_renderer.mjs';
 import {geometryDevice} from './fixtures/gpu_geometry_device.mjs';
 
@@ -58,6 +59,29 @@ function registeredToneMapping(renderer, mapping, name = 'registeredToneMapping'
   }).setLayout({name, type: 'vec3', inputs: [{name: 'color', type: 'vec3'}, {name: 'exposure', type: 'float'}]});
   renderer.library.addToneMapping(fn, mapping);
   return fn;
+}
+
+function useDisplayP3WorkingSpace(t) {
+  const management = T.ColorManagement, previous = management.spaces[LinearDisplayP3ColorSpace];
+  const working = management.workingColorSpace, enabled = management.enabled;
+  management.define({[LinearDisplayP3ColorSpace]: LinearDisplayP3ColorSpaceImpl});
+  management.workingColorSpace = LinearDisplayP3ColorSpace; management.enabled = true;
+  t.after(() => {
+    management.workingColorSpace = working; management.enabled = enabled;
+    if (previous === undefined) delete management.spaces[LinearDisplayP3ColorSpace];
+    else management.spaces[LinearDisplayP3ColorSpace] = previous;
+  });
+}
+
+function sourceOutputBuilder(t, renderer, texture) {
+  // The pinned NodeManager.getOutputNode constructs this graph independently
+  // of the candidate's output-quad cache. Build it at the accepted call state.
+  const material = new T.NodeMaterial(), quad = new T.QuadMesh(material);
+  material.fragmentNode = T.TSL.texture(texture, T.TSL.screenUV).renderOutput(renderer.toneMapping, renderer.currentColorSpace);
+  t.after(() => material.dispose());
+  const builder = new T.WGSLNodeBuilder(quad, renderer);
+  builder.scene = quad; builder.camera = quad.camera; builder.build();
+  return builder;
 }
 
 for (const mapping of [T.CustomToneMapping, 42])
@@ -458,6 +482,80 @@ test('working-linear default output renders directly to its physical target with
   assert.equal(pass.desc.colorAttachments[0].view.texture.width, 16);
   assert.equal(pass.desc.colorAttachments[0].view.texture.height, 12);
   assert.equal(f.renderer._outputQuads.size, 0);
+});
+
+test('linear Display-P3 working output matches source direct and ordinary target selection without a transfer', async t => {
+  useDisplayP3WorkingSpace(t);
+  const f = fixture(t), explicit = new T.RenderTarget(5, 3); t.after(() => explicit.dispose());
+  const currentSpace = Object.getOwnPropertyDescriptor(T.Renderer.prototype, 'currentColorSpace').get;
+  const needsTarget = Object.getOwnPropertyDescriptor(T.Renderer.prototype, 'needsFrameBufferTarget').get;
+  f.renderer.outputColorSpace = LinearDisplayP3ColorSpace; f.renderer.setOutputRenderTarget(f.target);
+  assert.equal(f.renderer.currentColorSpace, currentSpace.call(f.renderer));
+  assert.equal(f.renderer.needsFrameBufferTarget, needsTarget.call(f.renderer));
+  assert.equal(f.renderer.needsFrameBufferTarget, false);
+  await f.renderer.renderAsync(f.scene, f.camera);
+  assert.equal(f.renderer.getRenderTarget(), null);
+  f.renderer.outputColorSpace = T.SRGBColorSpace; f.renderer.setRenderTarget(explicit);
+  assert.equal(f.renderer.currentColorSpace, currentSpace.call(f.renderer));
+  assert.equal(f.renderer.currentColorSpace, LinearDisplayP3ColorSpace);
+  assert.equal(f.renderer.needsFrameBufferTarget, needsTarget.call(f.renderer));
+  assert.equal(f.renderer.needsFrameBufferTarget, false);
+  await f.renderer.renderAsync(f.scene, f.camera);
+  const draws = nativeDraws(f.device), passes = drawPasses(f.device);
+  assert.equal(draws.length, 2);
+  assert.deepEqual(passes.map(pass => pass.desc.colorAttachments[0].view.texture.width), [16, 5]);
+  for (const draw of draws) assert.doesNotMatch(code(draw), /sRGBTransfer(?:EOTF|OETF)/);
+  assert.equal(f.renderer._outputQuads.size, 0); assert.equal(f.acquired(), 0);
+  assert.equal(f.renderer.getRenderTarget(), explicit); assert.equal(f.renderer._nodeCaptureBytes, 0);
+});
+
+test('linear Display-P3 working intermediate and sRGB output retain the pinned source WGSL', async t => {
+  useDisplayP3WorkingSpace(t);
+  const f = fixture(t); f.renderer.setOutputRenderTarget(f.target);
+  await f.renderer.init(); f.renderer.render(f.scene, f.camera);
+  const internal = f.renderer._frameBufferTargets.get(f.target);
+  assert.equal(internal.texture.colorSpace, LinearDisplayP3ColorSpace);
+  const source = sourceOutputBuilder(t, f.renderer, internal.texture);
+  await drain(f.renderer);
+  const draws = nativeDraws(f.device), passes = drawPasses(f.device);
+  assert.equal(draws.length, 2); assert.equal(passes.length, 2);
+  assert.equal(draws[1].pipeline.vertex.module.code, source.vertexShader);
+  assert.equal(code(draws[1]), source.fragmentShader);
+  assert.match(code(draws[1]), /mat3x3<f32>\(/);
+  assert.match(code(draws[1]), /sRGBTransferOETF/);
+  assert.doesNotMatch(code(draws[1]), /sRGBTransferEOTF/);
+  assert.deepEqual(passes.map(pass => pass.desc.colorAttachments[0].view.texture.format), ['rgba16float', 'rgba8unorm']);
+  assert.equal(f.renderer.getRenderTarget(), f.target); assert.equal(f.acquired(), 0);
+  assert.equal(f.renderer._nodeCaptureBytes, 0);
+});
+
+test('queued working-space output changes retain the source intermediate tag and accepted conversion graphs', async t => {
+  useDisplayP3WorkingSpace(t);
+  const f = fixture(t); f.renderer.setOutputRenderTarget(f.target);
+  await f.renderer.init(); f.renderer.render(f.scene, f.camera);
+  const internal = f.renderer._frameBufferTargets.get(f.target);
+  const first = sourceOutputBuilder(t, f.renderer, internal.texture);
+  T.ColorManagement.workingColorSpace = T.LinearSRGBColorSpace;
+  f.renderer.outputColorSpace = LinearDisplayP3ColorSpace;
+  f.renderer.render(f.scene, f.camera);
+  assert.equal(f.renderer._frameBufferTargets.get(f.target), internal);
+  // Source tags the private image at creation, even when a later output graph
+  // samples it under another working space. Both conversions belong to TSL.
+  assert.equal(internal.texture.colorSpace, LinearDisplayP3ColorSpace);
+  const second = sourceOutputBuilder(t, f.renderer, internal.texture);
+  assert.equal(f.renderer._pending.length, 4, 'both accepted scene/output pairs are still awaiting preparation');
+  T.ColorManagement.workingColorSpace = LinearDisplayP3ColorSpace;
+  f.renderer.outputColorSpace = T.LinearSRGBColorSpace;
+  await drain(f.renderer);
+  const draws = nativeDraws(f.device), passes = drawPasses(f.device);
+  assert.equal(draws.length, 4);
+  assert.equal(code(draws[1]), first.fragmentShader); assert.equal(code(draws[3]), second.fragmentShader);
+  assert.match(code(draws[1]), /sRGBTransferOETF/); assert.doesNotMatch(code(draws[3]), /sRGBTransferOETF/);
+  assert.equal(passes[0].desc.colorAttachments[0].view.texture, passes[2].desc.colorAttachments[0].view.texture);
+  assert.equal(passes[1].desc.colorAttachments[0].view.texture, passes[3].desc.colorAttachments[0].view.texture);
+  assert.equal(T.ColorManagement.workingColorSpace, LinearDisplayP3ColorSpace);
+  assert.equal(f.renderer.outputColorSpace, T.LinearSRGBColorSpace);
+  assert.equal(f.acquired(), 0); assert.equal(f.renderer._nodeCaptureBytes, 0);
 });
 
 test('sRGB default output runs a linear scene then the retained output graph into the selected target', async t => {
