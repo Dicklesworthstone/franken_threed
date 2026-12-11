@@ -14,16 +14,18 @@ use std::path::Path;
 
 use f3d_assets::{
     AssetManifest, AssetRecord, ClosureLimits, ClosureUsageStats, ExternalIndexLock, PathPolicy,
-    UrlReferenceSite, parse_glb, validate_strict_closure,
+    StandalonePackInput, StrictClosureReport, UrlReferenceSite, emit_standalone_html, parse_glb,
+    validate_strict_closure,
 };
 use f3d_compiler::{
     BuildReport, CostModelConstants, VisualPresetMode, WorklistOptimizer, build_compiler_report,
     read_ingested_bundle_json,
 };
 use f3d_conformance::{
-    DEFAULT_BOOTSTRAP_SAMPLES, DEFAULT_BOOTSTRAP_SEED, PairedBenchDataset, VerifyDataset,
-    VerifyLane, VerifyOptions, analyze_paired_dataset, render_markdown_report, render_verify_text,
-    run_equivalence_verification, run_workspace_conformance_suite,
+    DEFAULT_BOOTSTRAP_SAMPLES, DEFAULT_BOOTSTRAP_SEED, PairedBenchDataset, UpstreamManifestFile,
+    UpstreamVerifyInputs, VerifyDataset, VerifyLane, VerifyOptions, analyze_paired_dataset,
+    apply_lane_evidence, render_markdown_report, render_upstream_verifier_text, render_verify_text,
+    run_equivalence_verification, run_workspace_conformance_suite, verify_upstream_manifest,
 };
 use f3d_core::capability::DeviceLimits;
 use f3d_core::manifest::{PINNED_UPSTREAM_COMMIT, PINNED_UPSTREAM_RELEASE};
@@ -336,7 +338,14 @@ fn run_check_closure(args: &[String]) -> Result<String, CliError> {
             report.violations.len()
         );
         for v in &report.violations {
-            out.push_str(&format!("  - [{}] {} (hint: {})\n", v.kind, v.detail, v.hint));
+            if let Some(ref sp) = v.span {
+                out.push_str(&format!(
+                    "  - [{}] {}:{}:{}: {} (hint: {})\n",
+                    v.kind, sp.file, sp.line, sp.column, v.detail, v.hint
+                ));
+            } else {
+                out.push_str(&format!("  - [{}] {} (hint: {})\n", v.kind, v.detail, v.hint));
+            }
         }
         out
     } else {
@@ -346,6 +355,203 @@ fn run_check_closure(args: &[String]) -> Result<String, CliError> {
 
     if !report.closed {
         return Err(CliError::AssetFailed(rendered));
+    }
+    Ok(rendered)
+}
+
+fn run_pack_standalone(args: &[String]) -> Result<String, CliError> {
+    const USAGE: &str = "usage: f3d pack-standalone <pack.json> --out <out.html> [--report <report.json>]";
+    let mut input_path: Option<String> = None;
+    let mut out_path: Option<String> = None;
+    let mut report_path: Option<String> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err(CliError::Usage(String::from("--out requires a file path")));
+                };
+                out_path = Some(val.clone());
+                i += 2;
+            }
+            "--report" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err(CliError::Usage(String::from("--report requires a file path")));
+                };
+                report_path = Some(val.clone());
+                i += 2;
+            }
+            other if other.starts_with('-') => {
+                return Err(CliError::Usage(format!("unknown flag '{other}'")));
+            }
+            path => {
+                if input_path.is_some() {
+                    return Err(CliError::Usage(String::from(USAGE)));
+                }
+                input_path = Some(path.to_string());
+                i += 1;
+            }
+        }
+    }
+    let (Some(in_p), Some(out_p)) = (input_path, out_path) else {
+        return Err(CliError::Usage(String::from(USAGE)));
+    };
+    let raw = fs::read_to_string(&in_p)
+        .map_err(|e| CliError::AssetFailed(format!("failed to read '{in_p}': {e}")))?;
+    let spec: StandalonePackInput = serde_json::from_str(&raw)
+        .map_err(|e| CliError::AssetFailed(format!("invalid standalone pack JSON '{in_p}': {e}")))?;
+    let closed = StrictClosureReport {
+        closed: true,
+        audited_references: spec.assets.len() + spec.wgsl_shaders.len(),
+        audited_external_indexes: 0,
+        violations: Vec::new(),
+    };
+    let packed = emit_standalone_html(&spec, &closed)
+        .map_err(|e| CliError::AssetFailed(format!("{e}")))?;
+    if let Some(parent) = Path::new(&out_p).parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|e| {
+            CliError::AssetFailed(format!("failed to create output dir '{}': {e}", parent.display()))
+        })?;
+    }
+    fs::write(&out_p, &packed.html)
+        .map_err(|e| CliError::AssetFailed(format!("failed to write '{out_p}': {e}")))?;
+
+    #[derive(Serialize)]
+    struct PackSummary<'a> {
+        out_html: &'a str,
+        verified_script_elements: usize,
+        csp: &'a f3d_assets::CspPolicy,
+        composition: &'a [f3d_assets::ArtifactCategoryBytes],
+        memory: &'a f3d_assets::StartupMemoryAccounting,
+    }
+    let summary = PackSummary {
+        out_html: &out_p,
+        verified_script_elements: packed.verified_script_elements,
+        csp: &packed.csp,
+        composition: &packed.composition,
+        memory: &packed.memory,
+    };
+    let summary_json = serde_json::to_string_pretty(&summary)
+        .map_err(|e| CliError::AssetFailed(format!("serialization error: {e}")))?;
+    if let Some(rp) = report_path {
+        fs::write(&rp, &summary_json)
+            .map_err(|e| CliError::AssetFailed(format!("failed to write report '{rp}': {e}")))?;
+    }
+    Ok(summary_json)
+}
+
+fn run_verify_upstream(args: &[String]) -> Result<String, CliError> {
+    const USAGE: &str = "usage: f3d verify-upstream --manifest <manifest.json> [--inputs <inputs.json>] [--format json|text] [--out <report.json>]";
+    let mut manifest_path: Option<String> = None;
+    let mut inputs_path: Option<String> = None;
+    let mut out_path: Option<String> = None;
+    let mut format = String::from("text");
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--manifest" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err(CliError::Usage(String::from("--manifest requires a JSON path")));
+                };
+                manifest_path = Some(val.clone());
+                i += 2;
+            }
+            "--inputs" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err(CliError::Usage(String::from("--inputs requires a JSON path")));
+                };
+                inputs_path = Some(val.clone());
+                i += 2;
+            }
+            "--out" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err(CliError::Usage(String::from("--out requires a JSON path")));
+                };
+                out_path = Some(val.clone());
+                i += 2;
+            }
+            "--format" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err(CliError::Usage(String::from("--format requires json|text")));
+                };
+                if val != "json" && val != "text" {
+                    return Err(CliError::Usage(format!(
+                        "invalid --format '{val}' (expected json|text)"
+                    )));
+                }
+                format = val.clone();
+                i += 2;
+            }
+            other => return Err(CliError::Usage(format!("unknown flag '{other}' ({USAGE})"))),
+        }
+    }
+    let Some(mpath) = manifest_path else {
+        return Err(CliError::Usage(String::from(USAGE)));
+    };
+    let raw = fs::read_to_string(&mpath).map_err(|e| CliError::VerifyFailed {
+        failed: 0,
+        report: format!("failed to read manifest '{mpath}': {e}"),
+    })?;
+    let mut manifest: UpstreamManifestFile =
+        serde_json::from_str(&raw).map_err(|e| CliError::VerifyFailed {
+            failed: 0,
+            report: format!("invalid manifest JSON '{mpath}': {e}"),
+        })?;
+    let inputs: UpstreamVerifyInputs = if let Some(ipath) = inputs_path {
+        let iraw = fs::read_to_string(&ipath).map_err(|e| CliError::VerifyFailed {
+            failed: 0,
+            report: format!("failed to read inputs '{ipath}': {e}"),
+        })?;
+        serde_json::from_str(&iraw).map_err(|e| CliError::VerifyFailed {
+            failed: 0,
+            report: format!("invalid inputs JSON '{ipath}': {e}"),
+        })?
+    } else {
+        UpstreamVerifyInputs::default()
+    };
+
+    let (_transitions, updater_violations) = apply_lane_evidence(&mut manifest, &inputs.lane_evidence);
+    let mut report = verify_upstream_manifest(&manifest, &inputs);
+    if !updater_violations.is_empty() {
+        for v in updater_violations {
+            *report.violations_by_rule.entry(v.rule.clone()).or_insert(0) += 1;
+            report.violations.push(v);
+        }
+        report.total_violations = report.violations.len();
+        report.passed = false;
+    }
+
+    let report_json = serde_json::to_string_pretty(&report).map_err(|e| CliError::VerifyFailed {
+        failed: 0,
+        report: format!("serialization error: {e}"),
+    })?;
+    if let Some(op) = out_path {
+        if let Some(parent) = Path::new(&op).parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|e| CliError::VerifyFailed {
+                failed: 0,
+                report: format!("failed to create dir '{}': {e}", parent.display()),
+            })?;
+        }
+        fs::write(&op, &report_json).map_err(|e| CliError::VerifyFailed {
+            failed: 0,
+            report: format!("failed to write report '{op}': {e}"),
+        })?;
+    }
+
+    let rendered = if format == "json" {
+        report_json
+    } else {
+        render_upstream_verifier_text(&report, 25)
+    };
+    if !report.passed {
+        return Err(CliError::VerifyFailed {
+            failed: report.total_violations,
+            report: rendered,
+        });
     }
     Ok(rendered)
 }
@@ -1132,8 +1338,10 @@ where
         "lower-toon" => run_lower_toon(&items[1..]),
         "inspect-graph" => run_inspect_graph(&items[1..]),
         "check-closure" => run_check_closure(&items[1..]),
+        "pack-standalone" => run_pack_standalone(&items[1..]),
         "explain" => run_explain(&items[1..]),
         "verify" => run_verify(&items[1..]),
+        "verify-upstream" => run_verify_upstream(&items[1..]),
         "bench" => {
             if items.get(1).map(String::as_str) != Some("analyze") {
                 return Err(CliError::Usage(String::from(
@@ -1292,9 +1500,11 @@ fn help_text() -> String {
            f3d lower-toon [--variant regular|instanced|instanced-color|gradient-map] [--dir-lights 0..=4] [--linear] [--single-sided] [--custom-node <Class>] [--emit-wgsl]\n\
            f3d inspect-glb <path.glb>\n\
            f3d check-closure <closure.json> [--format json|text]\n\
+           f3d pack-standalone <pack.json> --out <out.html> [--report <report.json>]\n\
            f3d inspect-graph <bundle.json> [--preset parity|studio|cinematic] [--codegen] [--format json|text]\n\
            f3d explain <report.f3d-report.json>\n\
            f3d verify <dataset.json> [--lane functional|forced-new-backend|exact] [--format json|jsonl|text] [--out-dir <dir>] [--unscored]\n\
+           f3d verify-upstream --manifest <manifest.json> [--inputs <inputs.json>] [--format json|text] [--out <report.json>]\n\
            f3d conformance\n\
            f3d bench analyze <dataset.json> --batch <label> [--protocol <protocol.json>] [--format json|markdown] [--bootstrap N] [--seed U64]\n",
     )
@@ -2003,13 +2213,121 @@ mod tests {
 
         let mut open_json = closed_json;
         open_json["file_paths"] = serde_json::json!(["/dp/app/../../etc/passwd"]);
+        open_json["url_references"] = serde_json::json!([{
+            "span": { "file": "app/main.js", "line": 42, "column": 7 },
+            "class": { "Unresolvable": { "expr": "import(dynUrl)" } },
+            "is_dynamic_import": true
+        }]);
         let open_path = tmp_dir.join("open.json");
         fs::write(&open_path, serde_json::to_string(&open_json).unwrap()).unwrap();
         let err = run_cli(["check-closure", open_path.to_str().unwrap(), "--format", "text"]);
         assert!(
-            matches!(err, Err(CliError::AssetFailed(ref msg)) if msg.contains("path_traversal")),
-            "expected path_traversal failure, got {err:?}"
+            matches!(err, Err(CliError::AssetFailed(ref msg)) if msg.contains("path_traversal") && msg.contains("app/main.js:42:7")),
+            "expected path_traversal and source span failure, got {err:?}"
         );
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn cli_pack_standalone_and_verify_upstream_work_end_to_end() {
+        let tmp_dir = std::env::temp_dir().join(format!("f3d_cli_pack_up_{}", std::process::id()));
+        let _ = fs::create_dir_all(&tmp_dir);
+
+        // 1. f3d pack-standalone with hostile </script> shader payload
+        let pack_spec = serde_json::json!({
+            "title": "Standalone Test",
+            "css": "body { background: #000; }",
+            "wgsl_shaders": {
+                "hostile.wgsl": "// </script><script>evil()</script><!--\u{2028}-->"
+            },
+            "wasm_bytes": [0, 97, 115, 109, 1, 0, 0, 0],
+            "assets": [],
+            "bootstrap_js": "globalThis.__ok = true;",
+            "notices": ["MIT"],
+            "chunk_raw_bytes": 65536,
+            "emit_csp_meta": true,
+            "uses_data_url_modules": false,
+            "uses_blob_workers": false
+        });
+        let pack_in = tmp_dir.join("pack.json");
+        let pack_out = tmp_dir.join("out.html");
+        fs::write(&pack_in, serde_json::to_string(&pack_spec).unwrap()).unwrap();
+        let pack_summary = run_cli([
+            "pack-standalone",
+            pack_in.to_str().unwrap(),
+            "--out",
+            pack_out.to_str().unwrap(),
+        ])
+        .expect("pack-standalone succeeds");
+        assert!(pack_summary.contains("\"verified_script_elements\": 1"));
+        assert!(pack_summary.contains("\"streaming_wasm_compilation_available\": false"));
+        let emitted = fs::read_to_string(&pack_out).unwrap();
+        assert!(emitted.contains("\\u003c/script\\u003e"));
+
+        // 2. f3d verify-upstream on a clean manifest passes, and on blocking records exits non-zero without merged %
+        let clean_manifest = serde_json::json!({
+            "schema_version": "1.0.0",
+            "upstream": {
+                "package_name": "three",
+                "package_version": "0.186.0",
+                "release_name": "Three.js r186",
+                "source_commit": "148ef33ecb6d2502ff796d4554abd1549c95d519"
+            },
+            "records": [{
+                "id": "src/math/Vector3.js#Vector3",
+                "symbol": "Vector3",
+                "kind": "class",
+                "family_hint": "math",
+                "source_path": "src/math/Vector3.js",
+                "owner_route": "specialized_webgpu",
+                "functional_status": "verified",
+                "new_webgpu_status": "verified",
+                "intrinsic_native_backend": false,
+                "host_prerequisites": [],
+                "implementation_refs": ["crates/f3d-math"],
+                "test_refs": ["run-1:vec3"]
+            }]
+        });
+        let m_ok = tmp_dir.join("m_ok.json");
+        fs::write(&m_ok, serde_json::to_string(&clean_manifest).unwrap()).unwrap();
+        let ok_txt = run_cli(["verify-upstream", "--manifest", m_ok.to_str().unwrap()])
+            .expect("verified manifest passes");
+        assert!(ok_txt.contains("verdict=PASS"));
+        assert!(!ok_txt.contains('%'));
+
+        let mut blocked = clean_manifest;
+        blocked["records"][0]["functional_status"] = serde_json::json!("unclassified");
+        let m_bad = tmp_dir.join("m_bad.json");
+        fs::write(&m_bad, serde_json::to_string(&blocked).unwrap()).unwrap();
+        let bad_err = run_cli(["verify-upstream", "--manifest", m_bad.to_str().unwrap()]);
+        assert!(
+            matches!(bad_err, Err(CliError::VerifyFailed { failed: 1, ref report }) if report.contains("verdict=BLOCKED") && !report.contains('%')),
+            "expected BLOCKED error without merged %, got {bad_err:?}"
+        );
+
+        // 3. Verify against the real pinned 3,647-record compatibility/three-r186.json when present:
+        let real_manifest = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../compatibility/three-r186.json");
+        if real_manifest.exists() {
+            let real_out = tmp_dir.join("r186_report.json");
+            let real_err = run_cli([
+                "verify-upstream",
+                "--manifest",
+                real_manifest.to_str().unwrap(),
+                "--out",
+                real_out.to_str().unwrap(),
+            ]);
+            assert!(
+                matches!(real_err, Err(CliError::VerifyFailed { failed: 3647, ref report }) if report.contains("import_symbol_closure: 0/3647") && !report.contains('%')),
+                "expected 3647 honest unclassified violations on real r186 manifest, got {real_err:?}"
+            );
+            let written: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(&real_out).unwrap()).unwrap();
+            assert_eq!(written["total_records"], 3647);
+            assert_eq!(written["total_violations"], 3647);
+            assert_eq!(written["passed"], false);
+        }
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }

@@ -56,9 +56,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     abs(obj.bound_sphere.x) - obj.bound_sphere.w <= 1.0 &&
     abs(obj.bound_sphere.y) - obj.bound_sphere.w <= 1.0;
 
+  let requested_inst = u32(obj.aabb_extent.w);
   var inst_count = 0u;
-  if (visible_flag && in_frustum) {
-    inst_count = u32(obj.aabb_extent.w);
+  if (visible_flag && in_frustum && requested_inst > 0u) {
+    inst_count = requested_inst;
     atomicAdd(&stats.active_slots, 1u);
   } else {
     atomicAdd(&stats.zero_instance_slots, 1u);
@@ -145,13 +146,21 @@ function buildSceneData() {
     { offset: [5.0, 0.0], scale: [0.2, 0.2], color: [1.0, 1.0, 1.0, 1.0] },
   ];
 
+  // 6 indirect draw slots:
+  // Slot 0: single-instance visible quad at objectSlot=1 (Top-Left Red)
+  // Slot 1: single-instance visible quad at objectSlot=2 (Top-Right Green)
+  // Slot 2: MULTI-INSTANCE (instanceCount=2) at objectSlot=3 -> draws objectSlot=3 (Bottom-Left Blue)
+  //         AND objectSlot=4 (Bottom-Right Yellow) in ONE drawIndexedIndirect call!
+  // Slot 3: hidden via flags=0 (zero-instance slot #1)
+  // Slot 4: outside frustum at x=5.0 (zero-instance slot #2)
+  // Slot 5: visible+in-frustum but requested instanceCount=0 (zero-instance slot #3)
   const submissions = [
-    { objectSlot: 1, center: [-0.5, 0.5], radius: 0.4, flags: 1, bucket: 0 },
-    { objectSlot: 2, center: [0.5, 0.5], radius: 0.4, flags: 1, bucket: 0 },
-    { objectSlot: 3, center: [-0.5, -0.5], radius: 0.4, flags: 1, bucket: 0 },
-    { objectSlot: 4, center: [0.5, -0.5], radius: 0.4, flags: 1, bucket: 0 },
-    { objectSlot: 5, center: [0.0, 0.0], radius: 0.4, flags: 0, bucket: 0 }, // hidden
-    { objectSlot: 6, center: [5.0, 0.0], radius: 0.2, flags: 1, bucket: 0 }, // frustum-culled
+    { objectSlot: 1, center: [-0.5, 0.5], radius: 0.4, flags: 1, bucket: 0, instanceCount: 1 },
+    { objectSlot: 2, center: [0.5, 0.5], radius: 0.4, flags: 1, bucket: 0, instanceCount: 1 },
+    { objectSlot: 3, center: [0.0, -0.5], radius: 0.9, flags: 1, bucket: 0, instanceCount: 2 },
+    { objectSlot: 5, center: [0.0, 0.0], radius: 0.4, flags: 0, bucket: 0, instanceCount: 1 },
+    { objectSlot: 6, center: [5.0, 0.0], radius: 0.2, flags: 1, bucket: 0, instanceCount: 1 },
+    { objectSlot: 0, center: [0.0, 0.0], radius: 0.4, flags: 1, bucket: 0, instanceCount: 0 },
   ];
 
   return { objectTable, submissions };
@@ -180,7 +189,7 @@ function packCullObjects(submissions) {
     f32[base + 12] = s.radius;
     f32[base + 13] = s.radius;
     f32[base + 14] = 0.1;
-    f32[base + 15] = 1.0; // instance_count
+    f32[base + 15] = s.instanceCount; // instance_count
   }
   return new Uint8Array(buf);
 }
@@ -463,10 +472,10 @@ async function runIndirectPath(useNativeFirstInstance) {
       uncapturedErrors === 0 &&
       firstInstanceContractOk &&
       colorsOk &&
-      activeSlots === 4 &&
-      zeroInstanceSlots === 2 &&
-      stats[0] === 4 &&
-      stats[1] === 2,
+      activeSlots === 3 &&
+      zeroInstanceSlots === 3 &&
+      stats[0] === 3 &&
+      stats[1] === 3,
     rgba,
   };
 }

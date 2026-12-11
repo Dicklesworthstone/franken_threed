@@ -172,7 +172,11 @@ impl CaptureNetworkPolicy {
                 "empty, backslash-smuggled, or userinfo-bearing authority forbidden in '{url}'"
             ));
         }
-        let host = strip_port(authority);
+        let Some(host) = parse_host_from_authority(authority) else {
+            return CaptureRequestDisposition::Blocked(format!(
+                "malformed authority/port in capture URL '{url}'"
+            ));
+        };
         let origin = format!("{scheme}://{}", authority.to_ascii_lowercase());
 
         if self.block_private_networks && is_private_or_metadata_host(host) {
@@ -496,12 +500,35 @@ fn contains_mutable_branch_ref(url: &str) -> bool {
         || url.contains("@master")
 }
 
-fn strip_port(authority: &str) -> &str {
-    if let Some(bracket_end) = authority.find(']') {
-        &authority[..=bracket_end]
-    } else {
-        authority.split(':').next().unwrap_or(authority)
+fn parse_host_from_authority(authority: &str) -> Option<&str> {
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let close_rel = after_open.find(']')?;
+        let close_idx = 1 + close_rel;
+        let host = &authority[..=close_idx];
+        let rest = &authority[close_idx + 1..];
+        if rest.is_empty() {
+            return Some(host);
+        }
+        let port = rest.strip_prefix(':')?;
+        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) || port.parse::<u16>().is_err() {
+            return None;
+        }
+        return Some(host);
     }
+    if authority.contains(']') {
+        return None;
+    }
+    if let Some((host, port)) = authority.split_once(':') {
+        if host.is_empty()
+            || port.is_empty()
+            || !port.bytes().all(|b| b.is_ascii_digit())
+            || port.parse::<u16>().is_err()
+        {
+            return None;
+        }
+        return Some(host);
+    }
+    Some(authority)
 }
 
 fn is_private_or_metadata_host(host: &str) -> bool {
@@ -560,10 +587,13 @@ fn is_private_or_metadata_host(host: &str) -> bool {
 }
 
 fn parse_ipv4_part(part: &str) -> Option<u32> {
-    if part.is_empty() {
+    if part.is_empty() || part.starts_with('+') {
         return None;
     }
     if let Some(hex) = part.strip_prefix("0x") {
+        if hex.is_empty() || hex.starts_with('+') {
+            return None;
+        }
         u32::from_str_radix(hex, 16).ok()
     } else if part.len() > 1 && part.starts_with('0') {
         u32::from_str_radix(part, 8).ok()
@@ -604,8 +634,8 @@ fn is_private_ipv6(host_lower: &str) -> bool {
     if (h[0] & 0xfe00) == 0xfc00 {
         return true;
     }
-    // Link-Local `fe80::/10`
-    if (h[0] & 0xffc0) == 0xfe80 {
+    // Link-Local `fe80::/10` and Multicast `ff00::/8`
+    if (h[0] & 0xffc0) == 0xfe80 || (h[0] & 0xff00) == 0xff00 {
         return true;
     }
     // IPv4-mapped `::ffff:0:0/96`, IPv4-compatible `::/96`, or NAT64 `64:ff9b::/96`

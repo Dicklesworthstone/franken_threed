@@ -14,6 +14,7 @@ extern crate alloc;
 pub mod bench_stats;
 pub mod honesty;
 pub mod suite;
+pub mod upstream_verifier;
 pub mod verify;
 
 #[cfg(feature = "std")]
@@ -28,6 +29,12 @@ pub use honesty::{
     audit_feature_manifest, validate_benchmark_claim,
 };
 pub use suite::{ConformanceCheckResult, ConformanceSuiteReport, run_workspace_conformance_suite};
+pub use upstream_verifier::{
+    BLOCKING_STATUSES, CoverageFraction, DisaggregatedCoverageCounts, LaneEvidenceEntry,
+    StatusTransition, UpstreamManifestFile, UpstreamManifestRecord, UpstreamPinMetadata,
+    UpstreamRuleViolation, UpstreamVerifyInputs, UpstreamVerifyReport, apply_lane_evidence,
+    is_blocking_status, render_upstream_verifier_text, verify_upstream_manifest,
+};
 pub use verify::{
     CausalEvent, DiffBounds, ExcludedRegion, FirstDivergence, ImplementationOwner, LifecycleStep,
     PROTOCOL_V1_MAX_CHANNEL_DIFF, PROTOCOL_V1_MAX_EDGE_MISMATCH_FRACTION,
