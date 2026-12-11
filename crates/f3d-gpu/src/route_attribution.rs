@@ -48,7 +48,7 @@ impl SubmissionRoute {
 }
 
 /// Production-route verification lane (Plan §14.1 / AGENTS.md "Three production-route lanes").
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub enum ExecutionLane {
     /// Lane 1: Full compositional compatibility (new backend + retained + exact allowed).

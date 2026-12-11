@@ -34,9 +34,12 @@ pub use buckets_and_bundles::{
     organize_draw_buckets, plan_cost_guided_upload_ranges,
 };
 pub use fault_lifecycle::{
-    CancelBoundary, CreditWindowError, DeviceErrorEvent, EpochAckSummary, ErrorScopeFilter,
-    ErrorScopeSerializer, GpuJob, GpuJobOutcome, GpuJobState, LossRecoveryClass, StateClassEntry,
-    SubmissionEpochTracker, TransferDestinationKind, canonical_device_loss_state_table,
+    ALL_LIFECYCLE_ACTIONS, ALL_LIFECYCLE_BOUNDARIES, CancelBoundary, CreditWindowError,
+    DeviceErrorEvent, EpochAckSummary, ErrorScopeFilter, ErrorScopeSerializer, GpuJob,
+    GpuJobOutcome, GpuJobState, LifecycleBoundary, LifecycleFaultAction, LifecycleScenario,
+    LifecycleScenarioOutcome, LossRecoveryClass, StateClassEntry, SubmissionEpochTracker,
+    TransferDestinationKind, canonical_device_loss_state_table, generate_lifecycle_matrix,
+    verify_lifecycle_matrix_outcomes,
 };
 pub use indirect_cull::{
     AlphaMode, BucketSummary, CullBucketKey, CullFlag, CullPlan, FrontFaceWinding, GpuCullObject,

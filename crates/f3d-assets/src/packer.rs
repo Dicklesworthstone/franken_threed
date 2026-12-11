@@ -1054,6 +1054,15 @@ pub fn evaluate_packaging_request(
         };
     }
 
+    if frozen_document_hash.trim().is_empty() {
+        return PackagingRequestDisposition {
+            url,
+            allowed: false,
+            reason: String::from("denied_empty_frozen_document_hash"),
+            hash_match: Some(false),
+        };
+    }
+
     let matched = req.served_document_hash.as_deref() == Some(frozen_document_hash);
     if !matched {
         return PackagingRequestDisposition {
@@ -1080,7 +1089,11 @@ pub fn verify_standalone_notices(
 ) -> Result<(), Vec<String>> {
     let mut missing = Vec::new();
     for &req in required_substrings {
-        let req_lc = req.to_ascii_lowercase();
+        let req_lc = req.trim().to_ascii_lowercase();
+        if req_lc.is_empty() {
+            missing.push(String::from("empty required license notice pattern is invalid"));
+            continue;
+        }
         let found = packed_notices
             .iter()
             .any(|n| n.to_ascii_lowercase().contains(&req_lc));

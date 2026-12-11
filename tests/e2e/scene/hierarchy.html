@@ -39,6 +39,13 @@
         for (let k = 0; k < 16; k++) {
           const e = expected[k];
           const a = wasmWorlds[i * 16 + k];
+          if (!Number.isFinite(e) || !Number.isFinite(a)) {
+            maxAbsDiff = Infinity;
+            if (!firstMismatch) {
+              firstMismatch = { node: i, name: objects[i].name, element: k, expected: e, actual: a, absDiff: Infinity };
+            }
+            continue;
+          }
           const d = Math.abs(e - a);
           if (d > maxAbsDiff) maxAbsDiff = d;
           dvExpected.setFloat64(0, e === 0 ? 0 : e, true);
@@ -252,11 +259,19 @@
         passed: cmp4.maxAbsDiff === 0 && cmp4.allBitExact && stats4[3] >= 1,
       });
 
-      // Re-enable world_auto on manualNode before reparent stress
+      // Re-enable world_auto on manualNode and assert exact recomputation parity!
       objects[manualNode].matrixWorldAutoUpdate = true;
       wasmTree.setWorldAuto(new Uint32Array([manualNode]), new Uint8Array([1]));
       objects[0].updateMatrixWorld(true);
-      wasmTree.solve();
+      const revReenable = wasmTree.solve();
+      const cmpReenable = compareWorlds(objects, wasmTree.worldMatrices(revReenable));
+      report.cases.push({
+        case: "reenable_world_auto_true_restores_exact_parent_propagation",
+        maxAbsDiff: cmpReenable.maxAbsDiff,
+        allBitExact: cmpReenable.allBitExact,
+        firstMismatch: cmpReenable.firstMismatch,
+        passed: cmpReenable.maxAbsDiff === 0 && cmpReenable.allBitExact,
+      });
 
       // -------------------------------------------------------------------
       // Case 5: Validated reparenting + 50-step randomized adversarial sequence

@@ -10,13 +10,15 @@
 use f3d_core::handle::DeviceGeneration;
 use f3d_core::ownership::Epoch;
 use f3d_gpu::{
-    BindingStrategy, BundleLookupOutcome, CancelBoundary, CreditWindowError, DrawBucketKey,
-    DrawItemSpec, ErrorScopeFilter, ErrorScopeSerializer, GpuJob, GpuJobState, GpuResourceKind,
-    GpuResourceRegistry, InstancingDecision, InstancingRefusalReason, LossRecoveryClass,
+    ALL_LIFECYCLE_ACTIONS, ALL_LIFECYCLE_BOUNDARIES, BindingStrategy, BundleLookupOutcome,
+    CancelBoundary, CreditWindowError, DrawBucketKey, DrawItemSpec, ErrorScopeFilter,
+    ErrorScopeSerializer, GpuJob, GpuJobState, GpuResourceKind, GpuResourceRegistry,
+    InstancingDecision, InstancingRefusalReason, LifecycleScenarioOutcome, LossRecoveryClass,
     OrderingClass, PipelineVariantCache, RenderBundleCache, RenderBundleKey, RenderPassStateCache,
     ResourceError, ResourceLifecycleState, SubmissionEpochTracker, ThreePoolMemoryBudgets,
     TransferDestinationKind, canonical_device_loss_state_table,
-    check_automatic_instancing_legality, organize_draw_buckets, plan_cost_guided_upload_ranges,
+    check_automatic_instancing_legality, generate_lifecycle_matrix, organize_draw_buckets,
+    plan_cost_guided_upload_ranges, verify_lifecycle_matrix_outcomes,
 };
 
 // ============================================================================
@@ -533,4 +535,44 @@ fn t08_4_render_bundle_cache_frame_ring_and_empty_bundle_pass_state_reset() {
     assert!(pass_state.bind_group(0, 100, &[0]), "bind group cache MUST be cold after empty executeBundles");
     assert!(pass_state.bind_vertex_buffer(0, 500));
     assert!(pass_state.bind_index_buffer(600));
+}
+
+#[test]
+fn t22a_4_lifecycle_cancellation_matrix_covers_all_boundaries_and_rejects_leaks_or_stale_pub() {
+    let scenarios = generate_lifecycle_matrix();
+    assert_eq!(
+        scenarios.len(),
+        ALL_LIFECYCLE_BOUNDARIES.len() * ALL_LIFECYCLE_ACTIONS.len()
+    );
+    for &b in &ALL_LIFECYCLE_BOUNDARIES {
+        for &a in &ALL_LIFECYCLE_ACTIONS {
+            assert!(
+                scenarios.iter().any(|s| s.boundary == b && s.action == a),
+                "missing scenario ({b:?}, {a:?})"
+            );
+        }
+    }
+
+    let clean_outcomes: Vec<LifecycleScenarioOutcome> = scenarios
+        .iter()
+        .map(|s| LifecycleScenarioOutcome {
+            id: s.id.clone(),
+            boundary: s.boundary,
+            action: s.action,
+            terminal_state: s.expected_terminal_state.into(),
+            leaked_resources: 0,
+            stale_publications: 0,
+            claimed_false_rollback: false,
+            region_drained: true,
+        })
+        .collect();
+    assert!(verify_lifecycle_matrix_outcomes(&clean_outcomes).is_ok());
+
+    let mut bad = clean_outcomes;
+    bad[0].leaked_resources = 1;
+    bad[1].stale_publications = 1;
+    bad[2].claimed_false_rollback = true;
+    bad[3].region_drained = false;
+    let errs = verify_lifecycle_matrix_outcomes(&bad).unwrap_err();
+    assert_eq!(errs.len(), 4);
 }

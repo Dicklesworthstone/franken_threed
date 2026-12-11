@@ -260,6 +260,20 @@ fn t10_5_packaging_interceptor_allows_only_hash_verified_frozen_document_and_che
     );
     assert!(!other_doc.allowed);
 
+    // Empty frozen hash MUST NEVER match even if served hash is also empty:
+    let empty_hash = evaluate_packaging_request(
+        &PackagingRequest {
+            request_path: "/h1.standalone.html".into(),
+            query: String::new(),
+            is_document_navigation: true,
+            served_document_hash: Some(String::new()),
+        },
+        "/h1.standalone.html",
+        "",
+    );
+    assert!(!empty_hash.allowed);
+    assert_eq!(empty_hash.hash_match, Some(false));
+
     // Embedded license notices check:
     let notices = vec![
         "Three.js r186 MIT License (148ef33e)".into(),
@@ -267,4 +281,5 @@ fn t10_5_packaging_interceptor_allows_only_hash_verified_frozen_document_and_che
     ];
     assert!(verify_standalone_notices(&notices, &["Three.js r186", "MIT"]).is_ok());
     assert!(verify_standalone_notices(&notices, &["Draco Apache-2.0"]).is_err());
+    assert!(verify_standalone_notices(&notices, &["   "]).is_err());
 }

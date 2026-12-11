@@ -217,6 +217,7 @@ const FROZEN_HTML = `<!doctype html>
       const RealWebGL2 = globalThis.WebGL2RenderingContext;
       const origGetParam2 = RealWebGL2 ? RealWebGL2.prototype.getParameter : null;
       const gl = canvas.getContext("webgl2");
+      if (!gl) throw new Error("canvas.getContext('webgl2') returned null after H1 WebGL navigation");
       const isAuthenticWebGL2 = Boolean(RealWebGL2 && gl instanceof RealWebGL2);
       const version = isAuthenticWebGL2 ? origGetParam2.call(gl, RealWebGL2.VERSION) : "";
 

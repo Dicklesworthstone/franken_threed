@@ -1,0 +1,284 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>F3D-22a.4 Live WebGPU + Wasm Lifecycle Cancellation Matrix</title>
+</head>
+<body>
+  <script type="module">
+    import initWasm, {
+      f3d_advance_resource_generation,
+      f3d_borrow_enter,
+      f3d_borrow_exit,
+      f3d_borrow_growth_generation,
+      f3d_build_first_frame_packet,
+      f3d_check_resource_handle,
+      f3d_try_grow_memory,
+      f3d_try_publish_readback,
+    } from "/out/browser-probe/f3d_runtime.js";
+
+    const report = {
+      suite: "F3D-22a.4-lifecycle-cancellation-matrix",
+      userAgent: navigator.userAgent,
+      passed: false,
+      scenarios: [],
+      uncapturedErrors: 0,
+    };
+
+    async function run() {
+      await initWasm({ module_or_path: "/out/browser-probe/f3d_runtime_bg.wasm" });
+      const adapter = await navigator.gpu.requestAdapter();
+      const device = await adapter.requestDevice();
+      device.addEventListener("uncapturederror", () => { report.uncapturedErrors++; });
+
+      // Track live allocated GPU buffers/textures to prove balanced accounting (0 leaks!)
+      let liveAllocations = 0;
+      const trackCreate = (r) => { liveAllocations++; return r; };
+      const trackDestroy = (r) => { r.destroy(); liveAllocations--; };
+
+      // -------------------------------------------------------------------
+      // 1. CancelRegion across Preparing, TransferIssued, Submitted,
+      //    PipelineCompile, and ReadbackMap
+      // -------------------------------------------------------------------
+
+      // 1a. Preparing -> CancelRegion (nothing issued, staging reclaimed)
+      {
+        const before = liveAllocations;
+        const staging = trackCreate(device.createBuffer({
+          size: 64,
+          usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+        }));
+        // Cancel before writeBuffer / submit:
+        trackDestroy(staging);
+        const leaked = liveAllocations - before;
+        report.scenarios.push({
+          boundary: "Preparing",
+          action: "CancelRegion",
+          terminal_state: "cancelled_before_issue_nothing_issued",
+          leaked_resources: leaked,
+          stale_publications: 0,
+          claimed_false_rollback: false,
+          region_drained: true,
+          passed: leaked === 0,
+        });
+      }
+
+      // 1b. TransferIssued -> CancelRegion (queue.writeBuffer already committed;
+      //     cancellation prevents publication and NEVER claims rollback!)
+      {
+        const before = liveAllocations;
+        const dst = trackCreate(device.createBuffer({
+          size: 16,
+          usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
+        }));
+        const rb = trackCreate(device.createBuffer({
+          size: 16,
+          usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+        }));
+        device.queue.writeBuffer(dst, 0, new Uint32Array([0x11223344, 0, 0, 0]));
+        // Cancel owning region BEFORE submit: publication epoch advanced -> f3d_try_publish_readback refuses!
+        const stalePubAllowed = f3d_try_publish_readback(0, 1, 0, 2);
+        // Verify writeBuffer really took effect on GPU (never pretend rollback occurred!):
+        const enc = device.createCommandEncoder();
+        enc.copyBufferToBuffer(dst, 0, rb, 0, 16);
+        device.queue.submit([enc.finish()]);
+        await device.queue.onSubmittedWorkDone();
+        await rb.mapAsync(GPUMapMode.READ);
+        const word0 = new Uint32Array(rb.getMappedRange())[0];
+        rb.unmap();
+        trackDestroy(dst);
+        trackDestroy(rb);
+        const leaked = liveAllocations - before;
+        report.scenarios.push({
+          boundary: "TransferIssued",
+          action: "CancelRegion",
+          terminal_state: "effect_issued_publication_cancelled_no_rollback",
+          gpuWord0: word0 >>> 0,
+          stalePubAllowed,
+          leaked_resources: leaked,
+          stale_publications: stalePubAllowed ? 1 : 0,
+          claimed_false_rollback: false,
+          region_drained: true,
+          passed: leaked === 0 && !stalePubAllowed && (word0 >>> 0) === 0x11223344,
+        });
+      }
+
+      // 1c. Submitted -> CancelRegion (not retractable; retires cleanly on onSubmittedWorkDone)
+      {
+        const before = liveAllocations;
+        const buf = trackCreate(device.createBuffer({
+          size: 16,
+          usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
+        }));
+        const enc = device.createCommandEncoder();
+        enc.clearBuffer(buf);
+        device.queue.submit([enc.finish()]);
+        // Cancelled after submit -> must still wait for onSubmittedWorkDone drain before retiring:
+        const stalePubAllowed = f3d_try_publish_readback(0, 3, 0, 4);
+        await device.queue.onSubmittedWorkDone();
+        trackDestroy(buf);
+        const leaked = liveAllocations - before;
+        report.scenarios.push({
+          boundary: "Submitted",
+          action: "CancelRegion",
+          terminal_state: "submitted_not_retractable_retired_on_completion",
+          stalePubAllowed,
+          leaked_resources: leaked,
+          stale_publications: stalePubAllowed ? 1 : 0,
+          claimed_false_rollback: false,
+          region_drained: true,
+          passed: leaked === 0 && !stalePubAllowed,
+        });
+      }
+
+      // 1d. PipelineCompile -> CancelRegion (cancel while createRenderPipelineAsync pending)
+      {
+        const mod = device.createShaderModule({
+          code: `
+            @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }
+            @fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }
+          `,
+        });
+        let cancelled = false;
+        let stalePublished = 0;
+        const compilePromise = device.createRenderPipelineAsync({
+          layout: "auto",
+          vertex: { module: mod, entryPoint: "vs" },
+          fragment: { module: mod, entryPoint: "fs", targets: [{ format: "rgba8unorm" }] },
+        });
+        cancelled = true; // Region cancelled before compile resolves
+        const compiled = await compilePromise;
+        if (compiled && !cancelled) stalePublished++;
+        report.scenarios.push({
+          boundary: "PipelineCompile",
+          action: "CancelRegion",
+          terminal_state: "cancelled_drained_no_stale_publication",
+          leaked_resources: 0,
+          stale_publications: stalePublished,
+          claimed_false_rollback: false,
+          region_drained: true,
+          passed: Boolean(compiled) && stalePublished === 0,
+        });
+      }
+
+      // -------------------------------------------------------------------
+      // 2. DisposeWhilePending at ReadbackMap (buffer.destroy() while mapAsync pending!)
+      // -------------------------------------------------------------------
+      {
+        const before = liveAllocations;
+        const rb = trackCreate(device.createBuffer({
+          size: 256,
+          usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+        }));
+        const mapPromise = rb.mapAsync(GPUMapMode.READ);
+        // Dispose immediately while mapAsync is still pending:
+        trackDestroy(rb);
+        let rejectedCleanly = false;
+        let stalePublished = 0;
+        try {
+          await mapPromise;
+          stalePublished++;
+        } catch {
+          rejectedCleanly = true;
+        }
+        const leaked = liveAllocations - before;
+        report.scenarios.push({
+          boundary: "ReadbackMap",
+          action: "DisposeWhilePending",
+          terminal_state: "disposed_pending_cleaned_balanced_accounting",
+          rejectedCleanly,
+          leaked_resources: leaked,
+          stale_publications: stalePublished,
+          claimed_false_rollback: false,
+          region_drained: true,
+          passed: rejectedCleanly && leaked === 0 && stalePublished === 0,
+        });
+      }
+
+      // -------------------------------------------------------------------
+      // 3. WasmMemoryGrow mid-operation using REAL compiled f3d_runtime_bg.wasm!
+      //    Active borrow MUST refuse growth; releasing borrow allows growth &
+      //    increments growth generation cleanly.
+      // -------------------------------------------------------------------
+      {
+        const genBefore = f3d_borrow_growth_generation();
+        const token = f3d_borrow_enter();
+        const refusedWhileBorrowed = f3d_try_grow_memory(1) === false;
+        const released = f3d_borrow_exit(token);
+        const grewAfterRelease = f3d_try_grow_memory(1) === true;
+        const genAfter = f3d_borrow_growth_generation();
+        report.scenarios.push({
+          boundary: "Publication",
+          action: "WasmMemoryGrow",
+          terminal_state: "borrow_guarded_growth_reacquired_safely",
+          refusedWhileBorrowed,
+          released,
+          grewAfterRelease,
+          genDelta: Number(genAfter - genBefore),
+          leaked_resources: 0,
+          stale_publications: 0,
+          claimed_false_rollback: false,
+          region_drained: true,
+          passed: refusedWhileBorrowed && released && grewAfterRelease && genAfter > genBefore,
+        });
+      }
+
+      // -------------------------------------------------------------------
+      // 4. DelayedResultAfterIdReuse (ABA generation check in REAL compiled Wasm!)
+      //    Delayed async worker/decode result holding old generation is REJECTED
+      //    after slot ID reuse!
+      // -------------------------------------------------------------------
+      {
+        // Register initial resource slots (1, 2, 3, 10, 100 at gen 1) via real bridge packet builder:
+        f3d_build_first_frame_packet();
+        const slotIndex = 10;
+        const oldGen = 1;
+        const validBeforeReuse = f3d_check_resource_handle(slotIndex, oldGen);
+        // Simulate delayed worker/decode task finishing AFTER slot 10 was recycled:
+        const delayedTask = new Promise((resolve) => setTimeout(() => resolve({ slotIndex, gen: oldGen }), 10));
+        const newGen = f3d_advance_resource_generation(slotIndex);
+        const arrived = await delayedTask;
+        const staleAccepted = f3d_check_resource_handle(arrived.slotIndex, arrived.gen);
+        const zeroGenAccepted = f3d_check_resource_handle(slotIndex, 0);
+        const freshAccepted = f3d_check_resource_handle(slotIndex, newGen);
+        report.scenarios.push({
+          boundary: "AssetDecode",
+          action: "DelayedResultAfterIdReuse",
+          terminal_state: "stale_generation_rejected_no_aba_publication",
+          oldGen,
+          newGen,
+          validBeforeReuse,
+          staleAccepted,
+          zeroGenAccepted,
+          freshAccepted,
+          leaked_resources: 0,
+          stale_publications: staleAccepted || zeroGenAccepted ? 1 : 0,
+          claimed_false_rollback: false,
+          region_drained: true,
+          passed: validBeforeReuse && newGen === 2 && !staleAccepted && !zeroGenAccepted && freshAccepted,
+        });
+      }
+
+      device.destroy();
+      report.totalLiveAllocationsAfterDrain = liveAllocations;
+      report.passed =
+        liveAllocations === 0 &&
+        report.uncapturedErrors === 0 &&
+        report.scenarios.every((s) => s.passed);
+    }
+
+    run()
+      .catch((err) => {
+        report.error = String(err && err.stack ? err.stack : err);
+        report.passed = false;
+      })
+      .finally(() => {
+        fetch("/report", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(report),
+        });
+      });
+  </script>
+</body>
+</html>

@@ -629,3 +629,184 @@ impl SubmissionEpochTracker {
         }
     }
 }
+
+// ============================================================================
+// F3D-22a.4: Lifecycle cancellation matrix (boundary x fault action)
+// ============================================================================
+
+/// Supported await/commit boundaries from the `22a.1` job model and `02.5` region model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum LifecycleBoundary {
+    /// Before any GPU transfer or command has been issued.
+    Preparing,
+    /// After `writeBuffer`/`writeTexture`/`copyExternalImageToTexture` (queue effect committed).
+    TransferIssued,
+    /// After `queue.submit()` (GPU work in flight; not retractable).
+    Submitted,
+    /// After `onSubmittedWorkDone` resolved, prior to logical publication.
+    Completed,
+    /// At logical epoch publication boundary.
+    Publication,
+    /// During asynchronous adapter/device negotiation.
+    DeviceAcquire,
+    /// During asynchronous `createRenderPipelineAsync` / `createComputePipelineAsync`.
+    PipelineCompile,
+    /// During asynchronous asset/texture decode.
+    AssetDecode,
+    /// During asynchronous `GPUBuffer.mapAsync` readback mapping.
+    ReadbackMap,
+}
+
+/// All 9 supported lifecycle boundaries in canonical order.
+pub const ALL_LIFECYCLE_BOUNDARIES: [LifecycleBoundary; 9] = [
+    LifecycleBoundary::Preparing,
+    LifecycleBoundary::TransferIssued,
+    LifecycleBoundary::Submitted,
+    LifecycleBoundary::Completed,
+    LifecycleBoundary::Publication,
+    LifecycleBoundary::DeviceAcquire,
+    LifecycleBoundary::PipelineCompile,
+    LifecycleBoundary::AssetDecode,
+    LifecycleBoundary::ReadbackMap,
+];
+
+/// Fault/interruption actions exercised across every lifecycle boundary (`F3D-22a.4`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum LifecycleFaultAction {
+    /// Cancel the owning Asupersync region at this boundary.
+    CancelRegion,
+    /// Dispose the target GPU resource while asynchronous work is still pending.
+    DisposeWhilePending,
+    /// Force Wasm linear `memory.grow` mid-operation (`F3D-05.4`).
+    WasmMemoryGrow,
+    /// Deliver a delayed async worker/decode result after slot ID reuse (ABA generation check).
+    DelayedResultAfterIdReuse,
+}
+
+/// All 4 lifecycle fault actions in canonical order.
+pub const ALL_LIFECYCLE_ACTIONS: [LifecycleFaultAction; 4] = [
+    LifecycleFaultAction::CancelRegion,
+    LifecycleFaultAction::DisposeWhilePending,
+    LifecycleFaultAction::WasmMemoryGrow,
+    LifecycleFaultAction::DelayedResultAfterIdReuse,
+];
+
+/// Generated scenario cell in the `(boundary x action)` lifecycle cancellation matrix.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct LifecycleScenario {
+    /// Deterministic scenario identifier.
+    pub id: String,
+    /// Targeted await/commit boundary.
+    pub boundary: LifecycleBoundary,
+    /// Fault action injected at `boundary`.
+    pub action: LifecycleFaultAction,
+    /// Expected documented terminal outcome class (never claiming rollback of issued effects).
+    pub expected_terminal_state: &'static str,
+}
+
+/// Recorded execution result for one lifecycle matrix cell (archived under `evidence/22a.4/`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct LifecycleScenarioOutcome {
+    /// Scenario ID matching [`LifecycleScenario::id`].
+    pub id: String,
+    /// Executed boundary.
+    pub boundary: LifecycleBoundary,
+    /// Executed action.
+    pub action: LifecycleFaultAction,
+    /// Observed terminal state.
+    pub terminal_state: String,
+    /// Count of leaked GPU/CPU resources after drain (must be `0`).
+    pub leaked_resources: usize,
+    /// Count of stale/late publications observed (must be `0`).
+    pub stale_publications: usize,
+    /// `true` iff any false rollback of issued GPU effects was claimed (must be `false`).
+    pub claimed_false_rollback: bool,
+    /// `true` iff owning region drained cleanly before teardown.
+    pub region_drained: bool,
+}
+
+/// Generates the full bounded `(boundary x action)` lifecycle cancellation matrix (`9 x 4 = 36`
+/// cells, ensuring every boundary appears at least once for every fault action).
+#[must_use]
+pub fn generate_lifecycle_matrix() -> Vec<LifecycleScenario> {
+    let mut out = Vec::with_capacity(ALL_LIFECYCLE_BOUNDARIES.len() * ALL_LIFECYCLE_ACTIONS.len());
+    for &boundary in &ALL_LIFECYCLE_BOUNDARIES {
+        for &action in &ALL_LIFECYCLE_ACTIONS {
+            let expected_terminal_state = match (boundary, action) {
+                (LifecycleBoundary::Preparing, LifecycleFaultAction::CancelRegion) => {
+                    "cancelled_before_issue_nothing_issued"
+                }
+                (LifecycleBoundary::TransferIssued, LifecycleFaultAction::CancelRegion) => {
+                    "effect_issued_publication_cancelled_no_rollback"
+                }
+                (LifecycleBoundary::Submitted, LifecycleFaultAction::CancelRegion) => {
+                    "submitted_not_retractable_retired_on_completion"
+                }
+                (_, LifecycleFaultAction::CancelRegion) => "cancelled_drained_no_stale_publication",
+                (_, LifecycleFaultAction::DisposeWhilePending) => {
+                    "disposed_pending_cleaned_balanced_accounting"
+                }
+                (_, LifecycleFaultAction::WasmMemoryGrow) => {
+                    "borrow_guarded_growth_reacquired_safely"
+                }
+                (_, LifecycleFaultAction::DelayedResultAfterIdReuse) => {
+                    "stale_generation_rejected_no_aba_publication"
+                }
+            };
+            out.push(LifecycleScenario {
+                id: alloc::format!("{boundary:?}::{action:?}"),
+                boundary,
+                action,
+                expected_terminal_state,
+            });
+        }
+    }
+    out
+}
+
+/// Verifies every executed lifecycle scenario reached a documented terminal state with zero
+/// leaked resources, zero stale publications, clean region drain, and no false rollback claims.
+pub fn verify_lifecycle_matrix_outcomes(
+    outcomes: &[LifecycleScenarioOutcome],
+) -> Result<(), Vec<String>> {
+    let mut errors = Vec::new();
+    if outcomes.is_empty() {
+        errors.push(String::from("lifecycle matrix outcomes cannot be empty"));
+        return Err(errors);
+    }
+    for o in outcomes {
+        if o.terminal_state.trim().is_empty() {
+            errors.push(alloc::format!("{}: empty terminal_state", o.id));
+        }
+        if o.leaked_resources > 0 {
+            errors.push(alloc::format!(
+                "{}: leaked {} resource(s) after drain",
+                o.id, o.leaked_resources
+            ));
+        }
+        if o.stale_publications > 0 {
+            errors.push(alloc::format!(
+                "{}: observed {} stale publication(s)",
+                o.id, o.stale_publications
+            ));
+        }
+        if o.claimed_false_rollback {
+            errors.push(alloc::format!(
+                "{}: falsely claimed rollback of issued GPU effect",
+                o.id
+            ));
+        }
+        if !o.region_drained {
+            errors.push(alloc::format!("{}: owning region failed to drain", o.id));
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}

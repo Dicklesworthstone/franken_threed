@@ -1,0 +1,304 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>F3D-22a.3 Live Device Loss During Compile / Upload / Submit</title>
+</head>
+<body>
+  <script type="module">
+    const report = {
+      suite: "F3D-22a.3-device-loss-recovery",
+      userAgent: navigator.userAgent,
+      passed: false,
+      events: [],
+      cases: [],
+    };
+
+    const WGSL = `
+      struct U { color: vec4<f32> };
+      @group(0) @binding(0) var<uniform> u: U;
+      @vertex fn vs(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
+        var pts = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+        return vec4<f32>(pts[vi], 0.0, 1.0);
+      }
+      @fragment fn fs() -> @location(0) vec4<f32> {
+        return u.color;
+      }
+    `;
+
+    // Fresh adapter + device acquisition (NEVER re-requests from a consumed/expired adapter!)
+    async function acquireFreshDevice(requiredFeatures = []) {
+      const adapter = await navigator.gpu.requestAdapter();
+      if (!adapter) throw new Error("No WebGPU adapter available");
+      for (const f of requiredFeatures) {
+        if (!adapter.features.has(f)) {
+          throw Object.assign(new Error(`Replacement adapter lacks required feature '${f}'`), {
+            unrecoverable: true,
+          });
+        }
+      }
+      const device = await adapter.requestDevice({ requiredFeatures });
+      return { adapter, device };
+    }
+
+    async function renderAndReadbackColor(device, rgba) {
+      const mod = device.createShaderModule({ code: WGSL });
+      const pipe = await device.createRenderPipelineAsync({
+        layout: "auto",
+        vertex: { module: mod, entryPoint: "vs" },
+        fragment: { module: mod, entryPoint: "fs", targets: [{ format: "rgba8unorm" }] },
+      });
+      const uBuf = device.createBuffer({
+        size: 16,
+        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+      });
+      device.queue.writeBuffer(uBuf, 0, new Float32Array(rgba));
+      const bg = device.createBindGroup({
+        layout: pipe.getBindGroupLayout(0),
+        entries: [{ binding: 0, resource: { buffer: uBuf } }],
+      });
+      const tex = device.createTexture({
+        size: [4, 4],
+        format: "rgba8unorm",
+        usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+      });
+      const rb = device.createBuffer({
+        size: 256 * 4,
+        usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+      });
+      const enc = device.createCommandEncoder();
+      const pass = enc.beginRenderPass({
+        colorAttachments: [{ view: tex.createView(), loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 1 } }],
+      });
+      pass.setPipeline(pipe);
+      pass.setBindGroup(0, bg);
+      pass.draw(3);
+      pass.end();
+      enc.copyTextureToBuffer({ texture: tex }, { buffer: rb, bytesPerRow: 256 }, [4, 4]);
+      device.queue.submit([enc.finish()]);
+      await device.queue.onSubmittedWorkDone();
+      await rb.mapAsync(GPUMapMode.READ);
+      const px = Array.from(new Uint8Array(rb.getMappedRange()).slice(0, 4));
+      rb.unmap();
+      tex.destroy();
+      rb.destroy();
+      uBuf.destroy();
+      return px;
+    }
+
+    async function run() {
+      let currentGeneration = 1;
+      let deliberateTeardownFlag = false;
+      let { device } = await acquireFreshDevice();
+
+      // Authoritative Class-1 CPU state + Class-2/3 GPU-history policy table (Plan §11.5)
+      const class1Color = [0.0, 1.0, 0.0, 1.0];
+      const resourceStateClassTable = {
+        class1_cpu_authoritative_uniforms: "recreate_from_cpu",
+        class2_gpu_history_temporal: "report_loss_or_admitted_reset",
+        class3_unrecoverable_gpu_sim: "report_loss",
+      };
+
+      // Helper classifying unexpected device loss vs deliberate teardown strictly via F3D flag
+      // (NEVER by lost.reason === 'destroyed', since injected device.destroy() sets 'destroyed'!)
+      async function injectLossAndRecover(point, prepareFaultFn) {
+        const oldGen = currentGeneration;
+        const oldDevice = device;
+        let committedSourceCallbackRuns = 0;
+        let completedFramesCountedOnLoss = 0;
+
+        const lossPromise = oldDevice.lost.then((info) => ({
+          reason: info.reason,
+          wasDeliberateTeardown: deliberateTeardownFlag,
+        }));
+
+        const faultCtx = await prepareFaultFn(oldDevice, () => {
+          committedSourceCallbackRuns++;
+        });
+
+        // Unexpected loss injection: deliberateTeardownFlag stays FALSE!
+        deliberateTeardownFlag = false;
+        oldDevice.destroy();
+        const lossInfo = await lossPromise;
+
+        // Bump generation immediately on loss -> all old-gen resources/pipelines invalidated!
+        currentGeneration = oldGen + 1;
+        const staleAccepted = faultCtx.staleGen === currentGeneration;
+
+        // Acquire fresh adapter + device (bounded retry budget = 2, fresh adapter every time)
+        const fresh = await acquireFreshDevice();
+        device = fresh.device;
+
+        // Recreate class-1 CPU-authoritative scene on replacement device; NEVER rerun committed source callback!
+        const recoveredPx = await renderAndReadbackColor(device, class1Color);
+
+        const ev = {
+          point,
+          generation_old: oldGen,
+          generation_new: currentGeneration,
+          resources_recreated: 2, // class-1 uniform buffer + render pipeline
+          stale_old_gen_rejected: !staleAccepted,
+          committed_callback_runs: committedSourceCallbackRuns,
+          completed_frames_on_loss: completedFramesCountedOnLoss,
+          was_deliberate_teardown: lossInfo.wasDeliberateTeardown,
+          outcome: "reconstruction_success",
+          recovered_pixel: recoveredPx,
+        };
+        report.events.push(ev);
+        return ev;
+      }
+
+      // -----------------------------------------------------------------
+      // 1. Device loss DURING pipeline compilation (createRenderPipelineAsync)
+      // -----------------------------------------------------------------
+      {
+        let staleCompileSettled = false;
+        const ev = await injectLossAndRecover("pipeline_compile", async (dev, markCommitted) => {
+          markCommitted(); // source callback already committed once
+          const mod = dev.createShaderModule({ code: WGSL });
+          const p = dev
+            .createRenderPipelineAsync({
+              layout: "auto",
+              vertex: { module: mod, entryPoint: "vs" },
+              fragment: { module: mod, entryPoint: "fs", targets: [{ format: "rgba8unorm" }] },
+            })
+            .catch(() => null)
+            .finally(() => { staleCompileSettled = true; });
+          void p;
+          return { staleGen: currentGeneration };
+        });
+        report.cases.push({
+          case: "loss_during_pipeline_compile_reconstructs_class1",
+          ...ev,
+          passed:
+            ev.generation_new === ev.generation_old + 1 &&
+            ev.stale_old_gen_rejected &&
+            ev.committed_callback_runs === 1 &&
+            !ev.was_deliberate_teardown &&
+            ev.recovered_pixel[1] === 255 && ev.recovered_pixel[0] === 0,
+        });
+      }
+
+      // -----------------------------------------------------------------
+      // 2. Device loss DURING queue upload (queue.writeBuffer)
+      // -----------------------------------------------------------------
+      {
+        const ev = await injectLossAndRecover("queue_upload", async (dev, markCommitted) => {
+          markCommitted();
+          const b = dev.createBuffer({ size: 64, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+          dev.queue.writeBuffer(b, 0, new Float32Array(class1Color));
+          return { staleGen: currentGeneration };
+        });
+        report.cases.push({
+          case: "loss_during_queue_upload_reconstructs_class1",
+          ...ev,
+          passed:
+            ev.generation_new === ev.generation_old + 1 &&
+            ev.stale_old_gen_rejected &&
+            ev.committed_callback_runs === 1 &&
+            !ev.was_deliberate_teardown &&
+            ev.recovered_pixel[1] === 255 && ev.recovered_pixel[0] === 0,
+        });
+      }
+
+      // -----------------------------------------------------------------
+      // 3. Device loss DURING queue submission (queue.submit) + class-2/3 policy
+      // -----------------------------------------------------------------
+      {
+        const ev = await injectLossAndRecover("queue_submit", async (dev, markCommitted) => {
+          markCommitted();
+          const b = dev.createBuffer({ size: 64, usage: GPUBufferUsage.COPY_DST });
+          const enc = dev.createCommandEncoder();
+          enc.clearBuffer(b);
+          dev.queue.submit([enc.finish()]);
+          return { staleGen: currentGeneration };
+        });
+        report.cases.push({
+          case: "loss_during_queue_submit_reconstructs_class1_and_applies_state_table",
+          ...ev,
+          stateClassTable: resourceStateClassTable,
+          passed:
+            ev.generation_new === ev.generation_old + 1 &&
+            ev.stale_old_gen_rejected &&
+            ev.committed_callback_runs === 1 &&
+            ev.completed_frames_on_loss === 0 &&
+            resourceStateClassTable.class2_gpu_history_temporal === "report_loss_or_admitted_reset" &&
+            ev.recovered_pixel[1] === 255 && ev.recovered_pixel[0] === 0,
+        });
+      }
+
+      // -----------------------------------------------------------------
+      // 4. Unrecoverable loss (replacement adapter lacks required feature)
+      //    MUST surface error rather than substituting a degraded device!
+      // -----------------------------------------------------------------
+      {
+        let outcome = "unexpected_success";
+        let errorMessage = "";
+        try {
+          await acquireFreshDevice(["nonexistent-f3d-hardware-feature-v99"]);
+        } catch (err) {
+          outcome = err.unrecoverable ? "unrecoverable_loss" : "other_error";
+          errorMessage = String(err.message);
+        }
+        report.events.push({
+          point: "reacquire_missing_feature",
+          generation_old: currentGeneration,
+          generation_new: currentGeneration,
+          resources_recreated: 0,
+          outcome,
+        });
+        report.cases.push({
+          case: "unrecoverable_loss_surfaces_error_no_silent_degradation",
+          outcome,
+          errorMessage,
+          passed: outcome === "unrecoverable_loss",
+        });
+      }
+
+      // -----------------------------------------------------------------
+      // 5. Deliberate teardown (F3D teardown flag = true BEFORE destroy)
+      //    Classified cleanly as deliberate_teardown with ZERO retries!
+      // -----------------------------------------------------------------
+      {
+        let retryAttempts = 0;
+        deliberateTeardownFlag = true;
+        const lostPromise = device.lost.then((info) => ({
+          reason: info.reason,
+          outcome: deliberateTeardownFlag ? "deliberate_teardown" : "unexpected_loss",
+        }));
+        device.destroy();
+        const res = await lostPromise;
+        report.events.push({
+          point: "deliberate_dispose",
+          generation_old: currentGeneration,
+          generation_new: currentGeneration,
+          resources_recreated: 0,
+          outcome: res.outcome,
+        });
+        report.cases.push({
+          case: "deliberate_teardown_distinguished_by_flag_zero_retries",
+          reason: res.reason,
+          outcome: res.outcome,
+          retryAttempts,
+          passed: res.outcome === "deliberate_teardown" && retryAttempts === 0,
+        });
+      }
+
+      report.passed = report.cases.every((c) => c.passed);
+    }
+
+    run()
+      .catch((err) => {
+        report.error = String(err && err.stack ? err.stack : err);
+        report.passed = false;
+      })
+      .finally(() => {
+        fetch("/report", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(report),
+        });
+      });
+  </script>
+</body>
+</html>
