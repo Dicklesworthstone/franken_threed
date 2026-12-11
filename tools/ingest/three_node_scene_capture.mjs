@@ -462,8 +462,26 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   const nativeMaterial = material => customSort || nativeManyLightScene || nativeShadowScene || nativeMRTScene || nativeClippingScene || nativeDepthScene || nativePrecisionScene || nativeWideLineScene || nativeGeometryScene || nativeSampledTextureScene || nativeOcclusionScene || nativeHookScene
     ? material != null : nativeMaterialFeatures(material) || nativeLightMaterial(material) || nativeContextMaterial(material) || nativeEnvironmentMaterial(material) || nativeFogMaterial(material);
   const renderable = object => object.isMesh || object.isSprite || object.isPoints || object.isLine;
+  const nativeDeformationProfile = object =>
+    (!object.isSkinnedMesh || object.skeleton?.boneMatrices instanceof Float32Array) &&
+    (object.geometry?.morphAttributes?.position?.length > 0 ||
+      !Object.values(object.geometry?.morphAttributes ?? {}).some(targets => targets?.length));
+  const normalMaterials = renderer?.isWebGPURenderer === true ? hookCandidates.flatMap(object =>
+    (Array.isArray(object.material) ? object.material : [object.material]).map(material =>
+      material?.allowOverride === true && overrideMaterial !== null ? overrideMaterial : material))
+    .filter(material => material?.isMeshNormalMaterial === true || material?.isMeshNormalNodeMaterial === true) : [];
+  // Normal colors contain a cached source color-space conversion even in the
+  // default working space. Own their first graph, while preserving legacy
+  // deformation companions that cannot join the native attribute owner.
+  const nativeNormalScene = normalMaterials.length > 0 &&
+    !normalMaterials.some(material => fixedMaterialHistory.get(renderer)?.has(material)) &&
+    hookCandidates.every(object => nativeDeformationProfile(object) &&
+      (!object.isInstancedMesh || object.instanceMatrix?.count > 0 &&
+        (object.instanceColor == null || object.instanceColor.count > 0)) &&
+      !attributeOwners(object).some(owner => fixedAttributeHistory.get(renderer)?.has(owner)));
   const nativeSelection = (object, effective) => bundleMembers.has(object) ||
     object.geometry?.isInstancedBufferGeometry === true || object.isBatchedMesh === true ||
+    nativeNormalScene && effective.some(material => material?.isMeshNormalMaterial === true || material?.isMeshNormalNodeMaterial === true) ||
     // Ordinary native-WebGPU instances need the source uniform/attribute
     // split from their first draw. A later node or callback must reuse those
     // uploaded generations, not initialize another owner from edited CPU data.
@@ -478,9 +496,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     // Nonstandard palettes and morph channels outside the source node owner
     // keep their established deformation route.
     (object.isSkinnedMesh === true || object.geometry?.morphAttributes?.position?.length > 0) &&
-      (!object.isSkinnedMesh || object.skeleton?.boneMatrices instanceof Float32Array) &&
-      (object.geometry?.morphAttributes?.position?.length > 0 ||
-        !Object.values(object.geometry?.morphAttributes ?? {}).some(targets => targets?.length)) &&
+      nativeDeformationProfile(object) &&
       !attributeOwners(object).some(owner => fixedAttributeHistory.get(renderer)?.has(owner)) ||
     // Mesh billboards and point materials need the source primitive builder.
     (object.isMesh === true || object.isSprite === true) && effective.some(material =>

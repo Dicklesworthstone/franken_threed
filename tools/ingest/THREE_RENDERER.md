@@ -2278,10 +2278,14 @@ image. Matching working/output spaces render directly, including MSAA and
 signed half-float clears. Source output graph keys remain authoritative:
 changing only global color management keeps a constructed graph, while changing
 the output key away and back rebuilds its current conversion. Queued older
-graphs retain their leases until their draws finish. A previously fixed normal
-material requires `material.dispose()` before promotion to a different working
-space, because that fixed owner cannot reconstruct the source's earlier cached
-conversion; a rejected promotion leaves its previous route usable.
+graphs retain their leases until their draws finish. Ordinary normal-material
+scenes use the native owner from their first draw, including in linear-sRGB,
+when their companion geometry fits the existing native deformation profile.
+Later working-space changes retain their constructed normal shader; source
+material disposal reconstructs it. Legacy normal-only morphs and nonstandard
+skin palettes retain their established fixed owner. Unsafe promotion of an
+already cached fixed normal conversion remains explicit, and a rejected
+promotion leaves that previous route usable.
 
 Queued draws and clears retain their accepted output profiles and exposure.
 Changing only the output conversion replaces the final output program while
@@ -2294,11 +2298,12 @@ This preserves the pinned backend's canvas configuration: its effective display
 color space remains sRGB. Selecting Display-P3 changes the source-authored
 output transform; it does not establish physical wide-gamut display accuracy.
 `native_color_spaces.mjs` compares actual canvas storage with unchanged r186.
-The expanded working/output-space suite matches all 30,208 bytes across 20
-cases and 30 presentations in Chromium 158.0.8127.0 / SwiftShader, with zero
+The expanded working/output-space suite matches all 33,280 bytes across 21
+cases and 33 presentations in Chromium 158.0.8127.0 / SwiftShader, with zero
 GPU/browser errors. Cases include byte and half-float output, ordinary basic
 and normal materials, signed/HDR values, tone mapping, alpha, MSAA, queued
-working/output changes, cached graph reconstruction and retained drawing.
+working/output changes, cached graph reconstruction, live normal-material
+working-space changes and retained drawing.
 The earlier output-only 10-case, 16-presentation suite also matched all 15,872
 bytes in Chromium 141.0.7390.37 and 151.0.7922.34 / SwiftShader. Hardware
 performance remains unmeasured.

@@ -110,6 +110,9 @@ async function capture(mode) {
         {name: 'working_queued_key_revisit', working: C.LinearDisplayP3ColorSpace,
           workingSpaces: [C.LinearDisplayP3ColorSpace, T.LinearSRGBColorSpace, T.LinearSRGBColorSpace],
           spaces: [T.SRGBColorSpace, C.DisplayP3ColorSpace, T.SRGBColorSpace]},
+        {name: 'working_normal_transition', working: T.LinearSRGBColorSpace, fixed: true, normal: true,
+          workingSpaces: [T.LinearSRGBColorSpace, C.LinearDisplayP3ColorSpace, C.LinearDisplayP3ColorSpace],
+          spaces: [T.SRGBColorSpace, T.SRGBColorSpace, T.SRGBColorSpace], rebuildStep: 2},
       ];
       try {
         for (const profile of cases) {
@@ -149,6 +152,7 @@ async function capture(mode) {
             recording = true;
             for (const [step, space] of profile.spaces.entries()) {
               if (profile.workingSpaces) T.ColorManagement.workingColorSpace = profile.workingSpaces[step];
+              if (profile.rebuildStep === step) material.dispose();
               renderer.outputColorSpace = space;
               if (profile.history) {
                 // Disjoint geometry avoids changing the final output viewport:
@@ -228,6 +232,10 @@ try {
       assert.notDeepEqual(expected.pixels[0], expected.pixels[2], 'revisiting an output key reconstructs its current working conversion');
     if (expected.name === 'working_queued_direct')
       assert.deepEqual(expected.pixels[0], expected.pixels[2], 'direct rendering does not replace the cached source output graph');
+    if (expected.name === 'working_normal_transition') {
+      assert.deepEqual(expected.pixels[0], expected.pixels[1], 'global working-space changes retain the constructed normal shader');
+      assert.notDeepEqual(expected.pixels[1], expected.pixels[2], 'source material disposal reconstructs its normal conversion');
+    }
     for (const [frame, pixels] of expected.pixels.entries()) {
       const mismatch = pixels.findIndex((value, i) => value !== actual.pixels[frame][i]);
       assert.equal(mismatch, -1, `${expected.name}/${frame} component ${mismatch}: ${pixels[mismatch]} != ${actual.pixels[frame][mismatch]}`);

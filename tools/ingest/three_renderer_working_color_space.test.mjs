@@ -48,8 +48,8 @@ async function fixture(t, Material = T.MeshNormalMaterial) {
     getCurrentTexture() { return device.createTexture({size: [32, 24], format: configured.format, usage: configured.usage}); },
   })};
   const renderer = new Renderer({canvas, device}); renderer.outputColorSpace = T.LinearSRGBColorSpace;
-  // Offscreen source materials are independently testable before the facade's
-  // separate canvas conversion admits a different initial working space.
+  // An ordinary offscreen target isolates the material's working space from
+  // the separately constructed canvas output conversion.
   await renderer.init();
   const target = new T.RenderTarget(32, 24, {type: T.HalfFloatType}); renderer.setRenderTarget(target);
   const scene = new T.Scene(), camera = new T.PerspectiveCamera(50, 4 / 3, .1, 20); camera.position.z = 4;
@@ -157,26 +157,52 @@ test('queued working-space changes preserve source graph caches and the native g
   assert.equal(position.updateRanges.length, 0); assert.equal(f.renderer._nodeCaptureBytes, 0);
 });
 
-test('an already fixed normal conversion requires source disposal before wide-gamut migration', async t => {
-  const f = await fixture(t), oracle = sourceRenderObject(f), key = oracle.getCacheKey();
-  f.renderer.render(f.scene, f.camera); await drain(f.renderer);
-  assert.equal(submitted(f)[0].pipeline.vertex.entryPoint, 'vertex_main');
-  const accepted = f.captures.length, submissions = f.device.submissions.length;
+for (const Material of [T.MeshNormalMaterial, T.MeshNormalNodeMaterial])
+test(`${Material.name} retains its first default-working-space graph across queued P3 changes`, async t => {
+  const f = await fixture(t, Material), oracle = sourceRenderObject(f), key = oracle.getCacheKey();
+  f.renderer.render(f.scene, f.camera);
+  const first = f.captures.at(-1).draws[0], initial = first.binding.nodeProgram;
+  assertSource(first, source(f)); assert.equal(conversion(initial.fragment), null);
   T.ColorManagement.workingColorSpace = LinearDisplayP3ColorSpace;
   assert.equal(oracle.getCacheKey(), key);
-  assert.throws(() => f.renderer.render(f.scene, f.camera), {code: 'THREE_NODE_PROGRAM_COLOR_SPACE_CACHE'});
-  assert.equal(f.captures.length, accepted); assert.equal(f.device.submissions.length, submissions);
-  assert.equal(f.renderer._nodeCaptureBytes, 0);
-  // A rejected promotion must leave the previous owner usable. Material
-  // disposal then permits source construction in the newly selected space.
-  T.ColorManagement.workingColorSpace = T.LinearSRGBColorSpace;
-  f.renderer.render(f.scene, f.camera); await drain(f.renderer);
-  assert.equal(submitted(f).at(-1).pipeline.vertex.entryPoint, 'vertex_main');
-  f.material.dispose(); T.ColorManagement.workingColorSpace = LinearDisplayP3ColorSpace;
+  f.renderer.render(f.scene, f.camera);
+  assert.equal(f.captures.at(-1).draws[0].binding.nodeProgram, initial,
+    'ordinary normals retain the actual source conversion without requiring disposal');
+  assert.notEqual(canonical(initial.fragment), canonical(source(f).fragmentShader));
+  // Disposal remains a source reconstruction boundary when the application
+  // wants a new conversion, rather than a requirement for continued rendering.
+  f.material.dispose();
   f.renderer.render(f.scene, f.camera);
   const rebuilt = f.captures.at(-1).draws[0]; assertSource(rebuilt, source(f));
+  assert.notEqual(rebuilt.binding.nodeProgram, initial);
   assert.notEqual(conversion(rebuilt.binding.nodeProgram.fragment), null);
   await drain(f.renderer);
-  assert.equal(submitted(f).length, 3); assert.equal(submitted(f).at(-1).pipeline.vertex.entryPoint, 'main');
+  assert.equal(submitted(f).length, 3);
+  assert.ok(submitted(f).every(draw => draw.pipeline.vertex.entryPoint === 'main'));
   assert.equal(f.renderer._nodeCaptureBytes, 0);
+});
+
+for (const legacy of ['normal-only morph', 'nonstandard palette'])
+test(`ordinary normal selection preserves a mixed scene's existing ${legacy} owner`, async t => {
+  const f = await fixture(t), geometry = f.geometry.clone(), material = new T.MeshNormalMaterial();
+  const count = geometry.attributes.position.count;
+  geometry.setAttribute('skinIndex', new T.Uint16BufferAttribute(new Uint16Array(count * 4), 4));
+  geometry.setAttribute('skinWeight', new T.Float32BufferAttribute(Array.from({length: count * 4}, (_, i) => i % 4 === 0 ? 1 : 0), 4));
+  if (legacy === 'normal-only morph') geometry.morphAttributes.normal = [geometry.attributes.normal.clone()];
+  const mesh = new T.SkinnedMesh(geometry, material), bone = new T.Bone(); mesh.add(bone); mesh.bind(new T.Skeleton([bone]));
+  if (legacy === 'nonstandard palette') mesh.skeleton.boneMatrices = new Float64Array(mesh.skeleton.boneMatrices);
+  mesh.frustumCulled = false; f.scene.add(mesh);
+  t.after(() => { geometry.dispose(); material.dispose(); mesh.skeleton.dispose(); });
+  const capture = () => f.renderer._captureNodeFrame({scene: f.scene, camera: f.camera, destination: f.renderer,
+    overrideMaterial: null, captureCameras: true, renderId: 1});
+  const first = capture();
+  assert.equal(first.draws.length, 0); assert.equal(first.objects.has(mesh), false);
+  assert.equal(first.objects.has(f.object), false, 'a normal companion must not promote a legacy deformation');
+  f.renderer._releaseRequest({nodeFrame: first});
+  T.ColorManagement.workingColorSpace = LinearDisplayP3ColorSpace;
+  assert.throws(capture, {code: 'THREE_NODE_PROGRAM_COLOR_SPACE_CACHE'});
+  T.ColorManagement.workingColorSpace = T.LinearSRGBColorSpace;
+  const retained = capture(); assert.equal(retained.draws.length, 0);
+  f.renderer._releaseRequest({nodeFrame: retained});
+  assert.equal(f.renderer._nodeCaptureBytes, 0); assert.equal(f.device.submissions.length, 0);
 });
