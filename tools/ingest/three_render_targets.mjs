@@ -180,7 +180,12 @@ function inspectThreeRenderTargetColor(target, three, texture, cubeMipLevelCount
   if (texture.internalFormat != null || (texture.format !== three.RGBAFormat && !floatFormat && !integerFormat && !red8 && !packedHDR))
     fail('UNSUPPORTED', 'Targets require supported R/RG/RGBA or packed RGB11F storage, with no internal format override');
   if (typeof texture.generateMipmaps !== 'boolean') fail('UNSUPPORTED', 'generateMipmaps must be boolean');
-  const linear = texture.colorSpace === three.NoColorSpace || texture.colorSpace === three.LinearSRGBColorSpace;
+  // The source framebuffer carries the application's working-space tag.
+  // Registered linear primaries change shader color math, not attachment
+  // storage: WebGPUTextureUtils.getFormat selects by transfer, not by gamut.
+  const linear = texture.colorSpace === three.NoColorSpace || texture.colorSpace === three.LinearSRGBColorSpace ||
+    three.LinearTransfer !== undefined && three.ColorManagement?.spaces?.[texture.colorSpace] !== undefined &&
+      three.ColorManagement.getTransfer(texture.colorSpace) === three.LinearTransfer;
   let format;
   if (red8 && linear) format = 'r8unorm';
   else if (packedHDR && linear) format = 'rg11b10ufloat';
