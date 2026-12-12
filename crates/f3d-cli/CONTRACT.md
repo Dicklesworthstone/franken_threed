@@ -30,5 +30,13 @@ success and 1 means failure. Output files use exclusive creation. Failures
 can leave emitted files, including the complete artifact when strict
 acceleration verification is unavailable. Use a fresh destination on retry.
 
+`serve --csp` selects a standalone HTML entry and its adjacent
+`<name>.f3d-report.json`. A missing report, networked deployment or mismatch
+with `application.single_html.outputSha256` fails before listening. The
+listener serves a snapshot of that entry only. It uses the reported CSP
+sources with a fresh response nonce on the matching Blob bootstrap when
+present. The on-disk HTML stays unchanged. JSON startup output includes
+`"csp": true` when enabled. `--isolate` is independent.
+
 Run `F3D_BIN=/absolute/path/to/f3d node --test tests/e2e/packaging/cli.mjs`
 for the native command and loopback tests.

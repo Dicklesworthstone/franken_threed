@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -75,6 +76,7 @@ test("named HTML entries retain navigation queries and encoded paths without cha
   t.after(() => running.close());
   const response = await fetch(new URL("/?backend=webgl&count=1000", running.url));
   assert.equal(response.url, new URL("./scene%20%23.html?backend=webgl&count=1000", running.url).href);
+  assert.equal(response.headers.has("content-security-policy"), false);
   assert.equal(await response.text(), html);
   assert.equal(response.headers.get("cross-origin-opener-policy"), "same-origin");
   assert.equal(response.headers.get("cross-origin-embedder-policy"), "require-corp");
@@ -82,6 +84,68 @@ test("named HTML entries retain navigation queries and encoded paths without cha
   assert.equal(await (await fetch(new URL("nested/", running.url))).text(), "nested page");
   assert.equal((await fetch(running.url, { method: "POST", body: "must not write" })).status, 405);
   assert.equal(fs.readFileSync(path.join(root, "scene #.html"), "utf8"), html);
+});
+
+test("standalone CSP gives only the Blob loader a fresh nonce and keeps embedded control styles", async t => {
+  const css = "@font-face{font-family:gui;src:url(data:application/font-woff;charset=utf-8;base64,AA==)}";
+  const root = fixture({
+    "index.html": '<head><title>🌕</title></head><!-- <script>ignored</script> -->' +
+      '<script>globalThis.ready = true;</script><script type="module">import "./large.js";</script>',
+    "large.js": `(function(css){const s=document.createElement("style");s.innerHTML=css;document.head.appendChild(s)})("${css}");
+      globalThis.payload = "${"x".repeat(525000)}";`,
+  });
+  const out = path.join(root, "demo #.html");
+  const pack = packHtml(path.join(root, "index.html"), out);
+  const original = fs.readFileSync(out, "utf8");
+  const name = "demo #.f3d-report.json";
+  fs.writeFileSync(path.join(root, name), JSON.stringify({application: {deployment: "standalone", single_html: pack}}));
+  const {url, close} = await startApplicationServer(out, {port: 0, isolate: true, csp: true});
+  t.after(close);
+  const request = (route, method = "GET") => fetch(new URL(route, url), {
+    method, headers: {"User-Agent": "OpenAI File Downloader, XaiImageApiFetch/1.0"},
+  });
+  const nonces = new Set();
+  for (const method of ["GET", "GET", "HEAD"]) {
+    const response = await request("/?reload", method);
+    assert.equal(response.url, url + "?reload");
+    const policy = response.headers.get("content-security-policy");
+    assert.match(policy, /^default-src 'none';/);
+    assert.ok(policy.includes("style-src 'sha256-" + createHash("sha256").update(css).digest("base64") + "'"));
+    assert.ok(policy.includes("font-src data:"));
+    assert.doesNotMatch(policy, /unsafe-inline|unsafe-eval/);
+    const nonce = /script-src [^;]*'nonce-([a-zA-Z0-9+/]{32})'/.exec(policy)[1];
+    nonces.add(nonce);
+    const attribute = ` nonce="${nonce}"`;
+    assert.equal(Number(response.headers.get("content-length")), pack.outputBytes + attribute.length);
+    const body = await response.text();
+    if (method === "HEAD") assert.equal(body, "");
+    else {
+      const loader = /<script nonce="[^"]+">([\s\S]*?)<\/script>/.exec(body)[1];
+      assert.equal("'sha256-" + createHash("sha256").update(loader).digest("base64") + "'", pack.importMapBootstrap.scriptHash);
+      assert.ok(body.replace(attribute, "") === original);
+    }
+  }
+  assert.equal(nonces.size, 3);
+  assert.equal((await request(encodeURIComponent(name))).status, 404);
+  assert.equal((await request("index.html")).status, 404);
+  assert.ok(fs.readFileSync(out, "utf8") === original);
+});
+
+test("CSP refuses missing, stale, live or malformed build reports before listening", async () => {
+  const root = fixture({"source.html": "<script>globalThis.flag = 1;</script>"});
+  const out = path.join(root, "page.html");
+  const pack = packHtml(path.join(root, "source.html"), out);
+  const html = fs.readFileSync(out, "utf8");
+  const start = target => startApplicationServer(target, {port: 0, csp: true});
+  await assert.rejects(start(out), /sibling/);
+  await assert.rejects(start(root), /single standalone/);
+  const check = (single_html, document = html, deployment = "standalone") => start(fixture({
+    "index.html": document, "index.f3d-report.json": JSON.stringify({application: {deployment, single_html}}),
+  }));
+  await assert.rejects(check(pack, html.replace("1", "2")), /does not match/);
+  await assert.rejects(check(pack, html, "networked-html"), /without live imports/);
+  await assert.rejects(check({...pack, cspSources: {"img-src": ["data:; script-src *"]}}), /Invalid --csp source/);
+  await assert.rejects(check({...pack, blobModules: {moduleCount: 1}}), /Incomplete --csp/);
 });
 
 test("explicit document roots serve nested selected entries and their origin-relative resources", async t => {

@@ -307,6 +307,20 @@ export function packHtml(
     if (!csp.has(directive)) csp.set(directive, new Set());
     csp.get(directive).add(value);
   }
+  function usesAssetSource(mime, raw = false) {
+    if (raw || mime === "application/wasm") usesSource("connect-src", "data:");
+    if (mime === "application/wasm") usesSource("script-src", "'wasm-unsafe-eval'");
+    if (raw) return;
+    if (mime.startsWith("image/")) usesSource("img-src", "data:");
+    if (/^(font\/|application\/font-woff)/.test(mime)) usesSource("font-src", "data:");
+    if (/^(audio|video)\//.test(mime)) usesSource("media-src", "data:");
+    if (mime === "text/css") usesSource("style-src", "data:");
+  }
+  function embeddedSource(url, raw) {
+    const data = /^data:([^;,]*)[;,]/i.exec(url);
+    if (data) usesAssetSource(data[1].toLowerCase(), raw);
+    return !!data;
+  }
   let documentRequestUsed = false, documentRequestMutated = false;
   const documentMediaUsed = new Set(), documentMediaMutations = new Set();
   const documentFontHosts = new Set(), documentFontMutations = new Set();
@@ -1050,6 +1064,9 @@ export function packHtml(
       // A page's import map must not give a bare worker import invented meaning.
       if (!urlSemantics && !/^(\.?\.?\/|[a-z][\w+.-]*:)/i.test(value))
         fail("WORKER_IMPORT", "Bare worker imports must be bundled before export");
+      // Chrome checks the module worker's imported data URLs against
+      // worker-src too. A worker with no such imports needs only blob:.
+      usesSource("worker-src", "data:");
       return workerModuleFor(local(value, from), kind, worker).data;
     };
     function importSource(node, kind, urlSemantics = false, depth = 0) {
@@ -1117,9 +1134,31 @@ export function packHtml(
       uses(name);
       if (node.callee.type === "MemberExpression") uses(node.callee.object.name);
     }
+    // Bundled controls (including r186 lil-gui) install a literal stylesheet
+    // through an immediately invoked function. Authorize just that CSS text.
+    function inlineStylesheet(call) {
+      const fn = call.callee;
+      if (worker || !["FunctionExpression", "ArrowFunctionExpression"].includes(fn.type) ||
+          fn.body.type !== "BlockStatement" || fn.params.length !== 1 || fn.params[0].type !== "Identifier" ||
+          call.arguments.length !== 1 || typeof call.arguments[0].value !== "string") return;
+      const [declaration, statement] = fn.body.body;
+      if (declaration?.type !== "VariableDeclaration" || declaration.declarations.length !== 1) return;
+      const {id, init} = declaration.declarations[0];
+      const create = init?.callee, set = statement?.expression;
+      if (id.type !== "Identifier" || init?.type !== "CallExpression" ||
+          create.type !== "MemberExpression" || create.computed || create.object.name !== "document" ||
+          boundAt(create.object, "document") || create.property.name !== "createElement" ||
+          init.arguments[0]?.value !== "style" || set?.type !== "AssignmentExpression" || set.operator !== "=" ||
+          set.left.type !== "MemberExpression" || set.left.computed || set.left.object.name !== id.name ||
+          !["innerHTML", "textContent"].includes(set.left.property.name) || set.right.name !== fn.params[0].name) return;
+      const cssText = call.arguments[0].value;
+      usesSource("style-src", cspHash(cssText));
+      for (const {url} of cssResources(cssText)) embeddedSource(url);
+    }
     walk.simple(ast, {
       ImportExpression(node) { markImportURLs(node.source); },
       CallExpression(node) {
+        inlineStylesheet(node);
         if (worker?.kind === "classic" && hostCall(node, "importScripts"))
           node.arguments.forEach((argument) => markImportURLs(argument));
         if (worker && hostCall(node, "fetch"))
@@ -1321,7 +1360,7 @@ export function packHtml(
   function css(source, from, options = {}) {
     const replacements = [];
     for (const { start, end, url, kind } of cssResources(source, options)) {
-      if (!url || url.startsWith("#") || url.startsWith("data:")) continue;
+      if (!url || url.startsWith("#") || embeddedSource(url)) continue;
       const embedded = assetFor(local(url, from), kind === "import");
       replacements.push({ start, end, value: kind === "image-set" ? `"${embedded}"`
         : `${kind === "import" ? "@import " : ""}url("${embedded}")` });
@@ -1329,7 +1368,7 @@ export function packHtml(
     return edits(source, replacements);
   }
   function assetFor(url, stylesheet = false, raw = false) {
-    if (url.startsWith("data:")) return url;
+    if (embeddedSource(url, raw)) return url;
     const key = (raw ? "fetch:" : stylesheet ? "css:" : "asset:") + url;
     if (assets.has(key)) return assets.get(key).data;
     if (cssActive.has(key))
@@ -1360,12 +1399,7 @@ export function packHtml(
     // browsers associate image density with the selected srcset resource URL.
     // A MIME parameter retains identity without altering an SVG fragment target.
     const mime = stylesheet ? "text/css" : (MIME[ext] ?? "application/octet-stream");
-    if (raw || mime === "application/wasm") usesSource("connect-src", "data:");
-    if (mime === "application/wasm") usesSource("script-src", "'wasm-unsafe-eval'");
-    if (!raw && mime.startsWith("image/")) usesSource("img-src", "data:");
-    if (!raw && mime.startsWith("font/")) usesSource("font-src", "data:");
-    if (!raw && /^(audio|video)\//.test(mime)) usesSource("media-src", "data:");
-    if (!raw && mime === "text/css") usesSource("style-src", "data:");
+    usesAssetSource(mime, raw);
     const identity = keyFor(url).slice("f3d-packed/".length);
     // Wasm streaming requires the exact application/wasm content type.
     const data =
@@ -1422,6 +1456,7 @@ export function packHtml(
       if (value === null || value.startsWith("#")) return;
       if (value.startsWith("data:")) {
         if (module) fail("DATA_MODULE", "Pre-encoded module sources require the normal build");
+        embeddedSource(value);
         return;
       }
       if (!value)
@@ -1624,6 +1659,7 @@ export function packHtml(
     sourceFileCount: files.size,
     inputBytes,
     outputBytes: Buffer.byteLength(output),
+    outputSha256: digest(output),
     cspSources: Object.fromEntries([...csp.keys()].sort().map(name => [name, [...csp.get(name)].sort()])),
     ...(importMapBootstrap ? {importMapBootstrap} : {}),
     // Payload counts only. The browser can retain script text and Blob storage.

@@ -45,19 +45,23 @@ test("build, explain and serve a nested application with a real module and query
   assert.deepEqual(built.application.entries, ["pages/demo.html"]);
   assert.ok(fs.existsSync(path.join(cwd, "multi/pages/demo.html")));
 
-  const child = spawn(bin, ["serve", app.output, "--port", "0", "--isolate", "--format", "json"],
+  const child = spawn(bin, ["serve", app.output, "--port", "0", "--isolate", "--csp", "--format", "json"],
     {cwd, stdio: ["ignore", "pipe", "inherit"]});
   const exited = once(child, "exit");
   t.after(async () => { if (child.exitCode === null) child.kill("SIGTERM"); await exited; });
   const [line] = await once(createInterface({input: child.stdout}), "line", {signal: AbortSignal.timeout(10000)});
-  const {url, isolate} = JSON.parse(line);
+  const {url, isolate, csp} = JSON.parse(line);
   assert.equal(isolate, true);
+  assert.equal(csp, true);
   const response = await fetch(new URL("/?backend=webgl", url), {
     headers: {"User-Agent": "OpenAI File Downloader, XaiImageApiFetch/1.0"},
   });
   assert.equal(response.url, url + "?backend=webgl");
   assert.equal(response.headers.get("cross-origin-opener-policy"), "same-origin");
   assert.equal(response.headers.get("cross-origin-embedder-policy"), "require-corp");
+  const policy = response.headers.get("content-security-policy");
+  assert.ok(policy.includes("script-src " + app.single_html.cspSources["script-src"].join(" ")));
+  assert.doesNotMatch(policy, /nonce-|unsafe-inline/);
   assert.deepEqual(Buffer.from(await response.arrayBuffer()), fs.readFileSync(app.output));
   child.kill("SIGTERM");
   assert.deepEqual(await exited, [0, null]);

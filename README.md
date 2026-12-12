@@ -72,7 +72,7 @@ These examples use the pinned checkout and opt into guarded numeric compilation.
 "$f3d" build upstream/three.js/examples/webgl_marchingcubes.html \
   --standalone --specialize-numeric --route-webgl-renderer --out ./demo/h2.html
 "$f3d" explain ./demo/h2.f3d-report.json --format json
-"$f3d" serve ./demo/h2.html --port 8080
+"$f3d" serve ./demo/h2.html --port 8080 --csp
 ```
 
 The `application` section records what the builder emitted. The compiler's
@@ -95,7 +95,19 @@ When `importMapBootstrap` is present, the generated import map contains Blob
 URLs that change on each load. For a nonce-based policy, put a fresh response
 nonce on the script identified by `importMapBootstrap.scriptHash` and authorize
 that nonce in the response's `script-src`. The loader copies it to the map.
-The packer never stores a reusable nonce. The local server leaves CSP unset.
+The packer never stores a reusable nonce.
+
+Use `f3d serve ./demo/h2.html --csp` to try that policy locally. Keep
+`h2.f3d-report.json` beside the HTML. The server checks the file against
+`outputSha256`, then serves only that page from memory. Restart after a
+rebuild. Each response gets a fresh nonce when the Blob loader needs one.
+You can add `--isolate` to test cross-origin isolation separately.
+
+This mode is for standalone pages. An older report without a digest needs a
+fresh build. The policy covers packed resources, including the static style
+and font installed by the MarchingCubes controls. Check the browser console
+for other runtime content your host may need to authorize. Without `--csp`
+the server leaves the policy unset and serves files unchanged.
 
 The server prints the entry URL, serves JavaScript/Wasm/model resources with their
 content types, and preserves document queries used by reload-based controls. It

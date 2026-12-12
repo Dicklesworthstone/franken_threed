@@ -15,7 +15,7 @@ FrankenThreeD Module Graph Ingestion & Application Build Tool (f3d-04)
 
 Usage:
   node tools/ingest/cli.mjs --entry <path_to_html_or_js> [options]
-  node tools/ingest/cli.mjs serve <directory-or-html> [--document-root <dir>] [--port 8080] [--isolate]
+  node tools/ingest/cli.mjs serve <directory-or-html> [--document-root <dir>] [--port 8080] [--isolate] [--csp]
 
 Options:
   --entry <path>        Path to HTML, ESM, or glTF/GLB entry (required)

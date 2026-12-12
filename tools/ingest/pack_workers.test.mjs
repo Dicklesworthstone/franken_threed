@@ -75,6 +75,7 @@ test("embeds a worker module graph including shared live bindings, reexports and
   const report = f.pack();
   assert.equal(report.workerCount, 1);
   assert.equal(report.workerScriptCount, 5);
+  assert.deepEqual(report.cspSources["worker-src"], ["blob:", "data:"]);
   const code = await body(factories(f.output)[0]);
   const module = await import(
     "data:text/javascript;base64," + Buffer.from(code).toString("base64")
@@ -109,6 +110,7 @@ test("unrelated local host names do not shadow bundled document worker and asset
     export const start = () => new Worker(new URL('./worker.mjs', import.meta.url), {type:'module'});`);
   const result = f.pack();
   assert.equal(result.workerCount, 1);
+  assert.deepEqual(result.cspSources["worker-src"], ["blob:"]);
   assert.equal(result.assetCount, 1);
 });
 
