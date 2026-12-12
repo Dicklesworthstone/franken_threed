@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+
 // Immutable r186 build bytes, also recorded in evidence/01.1/build_sha256.txt.
 // A path or a matching export name cannot establish a library boundary.
 const BUILDS = new Map([
@@ -10,6 +12,13 @@ const BUILDS = new Map([
 
 function buildName(id) {
   return id?.startsWith('file:') ? /\/build\/([^/]+)$/.exec(new URL(id).pathname)?.[1] : undefined;
+}
+
+// Check the actual transform input. An earlier plugin can change the bytes
+// after graph admission, even when the resolved URL is still the pinned one.
+export function isPinnedRendererSource(id, code) {
+  const expected = BUILDS.get(buildName(id));
+  return expected !== undefined && createHash('sha256').update(code).digest('hex') === expected;
 }
 
 // Loader discovery also runs during a plain bundle without a prebuilt graph.

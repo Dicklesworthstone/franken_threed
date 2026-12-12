@@ -30,7 +30,7 @@ import { analyzeDocumentFonts } from "./document_font_assets.mjs";
 import { analyzeDocumentStylesheets } from "./document_stylesheet_assets.mjs";
 import { gltfAssetUris } from "./pack_gltf.mjs";
 import { cssResources } from "./css_resources.mjs";
-import { createCoreLoaderBuildCheck } from "./pinned_renderer_builds.mjs";
+import { createCoreLoaderBuildCheck, isPinnedRendererSource } from "./pinned_renderer_builds.mjs";
 import { collectThreeLoaderAssets, createThreeLoaderDiscovery } from "./three_loader_assets.mjs";
 import { prepareUsdAssetUris } from "./pack_usd.mjs";
 import {
@@ -578,7 +578,15 @@ export function f3dRollupPlugin(options = {}) {
       // 1. Asset reference replacements: new URL(..., import.meta.url)
       // Emission needs module requests and asset offsets. Renderer ownership is
       // decided separately on the original graph, before Rollup instruments it.
-      const ast = parseModuleSource(code, id, {}, false);
+      // Only discard documentation from byte-pinned distribution builds.
+      // Acorn distinguishes real comments from shader text and template data.
+      // Keep notices, token separation and line breaks significant for ASI.
+      const omitDocs = isPinnedRendererSource(id, code) ? (block, body, pos, end) => {
+        if (!block || !body.startsWith("*") || /@license|@preserve|copyright|SPDX/i.test(body)) return;
+        edits.push({type: "replace", pos, end, priority: 2,
+          text: /[\r\n\u2028\u2029]/.test(body) ? "\n" : " "});
+      } : null;
+      const ast = parseModuleSource(code, id, {}, false, omitDocs);
       const classifyImport = createDynamicImportClassifier(ast, importedStrings(referrerUrl));
       const assetRefs = [];
       walk.ancestor(ast, {NewExpression(node, ancestors) {
@@ -817,17 +825,20 @@ export function f3dRollupPlugin(options = {}) {
         return (b.priority || 0) - (a.priority || 0);
       });
 
-      let transformedCode = code;
+      // Source offsets stay relative to the unedited module. Copy each span
+      // once, even for thousands of documentation blocks in one build.
+      const pieces = [];
+      let cursor = code.length;
       for (const e of edits) {
-        if (e.type === "insert") {
-          transformedCode = transformedCode.slice(0, e.pos) + e.text + transformedCode.slice(e.pos);
-        } else if (e.type === "replace") {
-          transformedCode = transformedCode.slice(0, e.pos) + e.text + transformedCode.slice(e.end);
-        }
+        const end = e.type === "insert" ? e.pos : e.end;
+        if (end > cursor) throw new Error(`Overlapping source edits in ${id} at ${e.pos}`);
+        pieces.push(code.slice(end, cursor), e.text);
+        cursor = e.pos;
       }
+      pieces.push(code.slice(0, cursor));
 
       return {
-        code: transformedCode,
+        code: pieces.reverse().join(""),
         map: null,
       };
     },

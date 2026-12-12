@@ -2135,12 +2135,13 @@ function isImportMetaUrl(node) {
 }
 
 /** Parse once with the same error coordinates for graph analysis and emission. */
-export function parseModuleSource(code, moduleUrl, offsets = {}, locations = true) {
+export function parseModuleSource(code, moduleUrl, offsets = {}, locations = true, onComment = null) {
   try {
     return acorn.parse(code, {
       ecmaVersion: "latest",
       sourceType: "module",
       locations,
+      onComment,
     });
   } catch (err) {
     const span = err.loc

@@ -8,6 +8,7 @@ import {spawnSync} from 'node:child_process';
 import {fileURLToPath, pathToFileURL} from 'node:url';
 import {Worker as Thread} from 'node:worker_threads';
 import {createModuleSources} from './module_sources.mjs';
+import {f3dRollupPlugin} from './bundler.mjs';
 import {buildModuleGraph} from './module_graph.mjs';
 import {buildApplication} from './build_application.mjs';
 import {packHtml} from './pack_html.mjs';
@@ -455,6 +456,20 @@ test('retained classic imports and bundled modules share the normalized source a
   const shared = await import(pathToFileURL(path.join(f.out, 'shared.js')).href);
   assert.equal(main.value, 7); main.bump(); assert.equal(shared.value, 8);
   assert.ok([...calls.values()].every(count => count === 1));
+});
+
+test('distribution documentation is omitted only for exact r186 bytes, retaining notices and shader text', () => {
+  const id = new URL('../../upstream/three.js/build/three.core.js', import.meta.url).href;
+  const source = fs.readFileSync(new URL(id), 'utf8');
+  const plugin = f3dRollupPlugin();
+  const doc = 'Represents mouse buttons and interaction types in context of controls.';
+  assert.ok(source.includes(doc));
+  const emitted = plugin.transform(source, id).code;
+  assert.ok(!emitted.includes(doc));
+  assert.ok(emitted.includes(source.slice(0, source.indexOf('*/') + 2)), 'preserve the entire MIT notice');
+  // Even a plugin editing the authentic URL after admission owns its source.
+  const modified = source + '\nexport const shader = `/** shader documentation */`;';
+  assert.equal(plugin.transform(modified, id), null);
 });
 
 test('typed renderer construction keeps pinned Three identities and selects the actual native class', typescript, async () => {
