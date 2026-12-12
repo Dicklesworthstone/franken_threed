@@ -23,6 +23,7 @@ const MIME_TYPES = {
 // text into a header, even when the sibling report came with the right HTML.
 const CSP_SOURCES = new Map([
   ["script-src", ["data:", "blob:", "'wasm-unsafe-eval'"]], ["worker-src", ["blob:", "data:"]],
+  ["style-src-attr", ["'unsafe-hashes'"]],
   ...["style", "img", "font", "media", "connect"].map(kind => [kind + "-src", ["data:"]]),
 ]);
 
@@ -55,7 +56,7 @@ function standalonePolicy(sources) {
   const policy = ["default-src 'none'", "base-uri 'self'"];
   for (const [name, values] of Object.entries(sources)) {
     const allowed = CSP_SOURCES.get(name);
-    const hashes = name === "script-src" || name === "style-src";
+    const hashes = name === "script-src" || name === "style-src" || name === "style-src-attr";
     if (!allowed || !Array.isArray(values) || !values.length || !values.every(value =>
       allowed.includes(value) || (hashes && typeof value === "string" && /^'sha256-[a-zA-Z0-9+/]{43}='$/.test(value))))
       throw new Error("Invalid --csp source in standalone report");

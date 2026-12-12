@@ -1543,7 +1543,14 @@ export function packHtml(
     }
     if (attrs.srcset !== undefined)
       changes.srcset = rewriteSrcset(get("srcset"), (value) => assetFor(local(value, base)));
-    if (attrs.style !== undefined) changes.style = css(get("style"), base);
+    if (attrs.style !== undefined) {
+      changes.style = css(get("style"), base);
+      // CSP sees the decoded attribute, including any newly embedded URLs.
+      if (changes.style) {
+        usesSource("style-src-attr", "'unsafe-hashes'");
+        usesSource("style-src-attr", cspHash(changes.style));
+      }
+    }
     if (Object.keys(changes).length || changedBody) {
       const open = `<${tag.rawName}${replaceAttributes(raw, changes)}>`;
       replacements.push({

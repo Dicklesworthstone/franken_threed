@@ -90,13 +90,19 @@ test("standalone CSP gives only the Blob loader a fresh nonce and keeps embedded
   const css = "@font-face{font-family:gui;src:url(data:application/font-woff;charset=utf-8;base64,AA==)}";
   const root = fixture({
     "index.html": '<head><title>🌕</title></head><!-- <script>ignored</script> -->' +
+      '<p style="background:url(&quot;image.png&quot;)">Label</p>' +
       '<script>globalThis.ready = true;</script><script type="module">import "./large.js";</script>',
+    "image.png": "image",
     "large.js": `(function(css){const s=document.createElement("style");s.innerHTML=css;document.head.appendChild(s)})("${css}");
       globalThis.payload = "${"x".repeat(525000)}";`,
   });
   const out = path.join(root, "demo #.html");
   const pack = packHtml(path.join(root, "index.html"), out);
   const original = fs.readFileSync(out, "utf8");
+  const style = /<p style="([^"]+)">/.exec(original)[1].replaceAll("&quot;", '"');
+  assert.match(style, /data:image\/png/);
+  const attributeHash = "'sha256-" + createHash("sha256").update(style).digest("base64") + "'";
+  assert.deepEqual(pack.cspSources["style-src-attr"], [attributeHash, "'unsafe-hashes'"]);
   const name = "demo #.f3d-report.json";
   fs.writeFileSync(path.join(root, name), JSON.stringify({application: {deployment: "standalone", single_html: pack}}));
   const {url, close} = await startApplicationServer(out, {port: 0, isolate: true, csp: true});
@@ -112,6 +118,7 @@ test("standalone CSP gives only the Blob loader a fresh nonce and keeps embedded
     assert.match(policy, /^default-src 'none';/);
     assert.ok(policy.includes("style-src 'sha256-" + createHash("sha256").update(css).digest("base64") + "'"));
     assert.ok(policy.includes("font-src data:"));
+    assert.ok(policy.includes("style-src-attr " + attributeHash + " 'unsafe-hashes'"));
     assert.doesNotMatch(policy, /unsafe-inline|unsafe-eval/);
     const nonce = /script-src [^;]*'nonce-([a-zA-Z0-9+/]{32})'/.exec(policy)[1];
     nonces.add(nonce);
