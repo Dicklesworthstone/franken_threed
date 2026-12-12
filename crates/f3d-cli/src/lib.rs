@@ -1542,22 +1542,31 @@ where
             Ok(format!("f3d {}", env!("CARGO_PKG_VERSION")))
         }
         "inspect" => {
-            let mut preset = VisualPresetMode::Parity;
+            let mut preset = None;
+            let mut source_args = Vec::new();
             let mut i = 1usize;
             while i < items.len() {
                 if items[i] == "--preset" {
+                    if preset.is_some() {
+                        return Err(CliError::Usage(String::from("duplicate --preset")));
+                    }
                     let Some(val) = items.get(i + 1) else {
                         return Err(CliError::Usage(String::from("--preset requires a value")));
                     };
-                    preset = VisualPresetMode::parse(val).ok_or_else(|| {
+                    preset = Some(VisualPresetMode::parse(val).ok_or_else(|| {
                         CliError::Usage(format!(
                             "invalid preset '{val}' (expected parity|studio|cinematic)"
                         ))
-                    })?;
+                    })?);
                     i += 2;
                 } else {
-                    return Err(CliError::Usage(format!("unknown flag '{}'", items[i])));
+                    source_args.push(items[i].clone());
+                    i += 1;
                 }
+            }
+            let preset = preset.unwrap_or(VisualPresetMode::Parity);
+            if !source_args.is_empty() {
+                return application::inspect(&source_args, preset);
             }
             let out = InspectOutput {
                 upstream_release: PINNED_UPSTREAM_RELEASE,
@@ -1797,6 +1806,7 @@ fn help_text() -> String {
            f3d build <entry> --out <destination> [--compat full] [--standalone | --deployment networked|networked-html] [--document-root <dir>] [--target browser|node] [--profile <run.json>] [--specialize-numeric] [--route-webgpu-renderer] [--route-webgl-renderer] [--require-accelerated-webgpu] [--format text|json]\n\
            f3d serve <directory-or-html> [--document-root <dir>] [--port 8080] [--isolate] [--csp] [--format text|json]\n\
            f3d inspect [--preset parity|studio|cinematic]\n\
+           f3d inspect <entry> [--document-root <dir>] [--target browser|node] [--preset parity|studio|cinematic] [--format text|json]\n\
            f3d verify-shader [--features lit,pbr,normal-map,tangent,instancing,...]\n\
            f3d compile-essl (<vert.glsl> <frag.glsl> | --shaderlib <lib.glsl.js>) [--name <label>] [--chunks-dir <dir>] [--convention webgl|webgpu|neutral] [--projection-adjusted] [--srgb] [--raw] [--glsl3] [--define K[=V]] [--sun-lights N] [--sun-light-shadows N] [--dir-lights N] [--dir-light-shadows N] [--point-lights N] [--point-light-shadows N] [--spot-lights N] [--spot-light-shadows N] [--rect-area-lights N] [--hemi-lights N] [--clipping-planes N] [--emit-wgsl]\n\
            f3d lower-toon [--variant regular|instanced|instanced-color|gradient-map] [--dir-lights 0..=4] [--linear] [--single-sided] [--custom-node <Class>] [--emit-wgsl]\n\

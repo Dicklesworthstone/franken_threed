@@ -43,7 +43,7 @@ fn main() -> ExitCode {
     match result {
         Ok(status) => status,
         Err(err) => {
-            if matches!(command, Some("build" | "serve" | "explain"))
+            if matches!(command, Some("build" | "inspect" | "serve" | "explain"))
                 && args.windows(2).any(|pair| pair == ["--format", "json"])
             {
                 eprintln!(

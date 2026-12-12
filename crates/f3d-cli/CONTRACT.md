@@ -9,10 +9,24 @@
 
 `run_cli` runs finite commands. `serve_command` prepares the foreground Node
 server. On Unix the binary transfers its process to the server so SIGINT and
-SIGTERM reach the listener. Both `build` and `serve` use Node on PATH and the
+SIGTERM reach the listener. Source inspection, `build` and `serve` use Node on PATH and the
 checkout's pinned tools. Set `F3D_INGEST_DIR` to an absolute installed
 `tools/ingest` path when relocating the binary. No new runtime dependencies
 or Cargo features are needed in deployed Wasm.
+
+`inspect <entry>` runs the source graph reader and Rust analysis without
+application execution, bundling, code generation or file output. It accepts
+`--document-root`, `--target browser|node`, `--preset` and `--format text|json`.
+The default is text. At parity the JSON matches the source analysis in a
+build with the same inputs. It omits the `application` section and carries
+no measurements or benchmark qualification. The graph covers module roots
+and their dependencies. Classic scripts and asset closure need a build.
+With no entry, `inspect [--preset ...]` keeps the pin and preset JSON.
+`inspect-graph` still reads an existing ingestion bundle.
+
+For `.ts` and `.mts` modules these commands share Node's optional strip-only
+TypeScript frontend. Module hashes cover normalized JavaScript. Unsupported
+type syntax or a missing host API fails the command.
 
 `build` uses the Rollup application emitter, with optional in-memory HTML
 packing. Rust analyzes the same normalized graph. The sibling

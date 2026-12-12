@@ -56,9 +56,28 @@ Use a fresh output path for each build. The default deployment is a directory.
 npm ci --prefix tools
 cargo build -p f3d-cli --locked
 f3d="${CARGO_TARGET_DIR:-target}/debug/f3d"
+"$f3d" inspect ./app/index.html --format json
 "$f3d" build ./app/index.html --out ./dist
 "$f3d" explain ./dist.f3d-report.json
 "$f3d" serve ./dist --port 8080
+```
+
+`inspect <entry>` reads the source module graph without executing the
+application, bundling it or writing output files. The default text report
+shows renderer decisions and barriers. JSON also includes module hashes.
+Use the same `--document-root` or `--target node` as the intended build.
+An HTML page with only classic scripts can have zero module roots.
+Running `inspect` without an entry still prints the upstream pin and preset.
+
+Both commands accept `.ts` and `.mts` modules with erasable types when the
+Node host provides `module.stripTypeScriptTypes`. Use explicit import
+extensions. The frontend strips types without type checking or loading
+`tsconfig.json`. Use your project's JavaScript output for JSX, enums and
+other syntax that needs code generation.
+
+```bash
+"$f3d" inspect ./src/main.ts --format json
+"$f3d" build ./src/main.ts --compat full --deployment networked --out ./dist-ts
 ```
 
 For a single document, `--standalone` requires a closed static resource graph.
@@ -353,8 +372,6 @@ The following forms remain targets. Run `f3d --help` for the current commands
 and see [Build and run an application](#build-and-run-an-application) above.
 
 ```bash
-f3d inspect ./src/main.ts --format json
-f3d build ./src/main.ts --compat full --deployment networked --out ./dist
 f3d verify ./index.html --candidate ./dist/demo.html
 f3d verify-upstream --ref r186 --features all --tests all
 f3d bench ./benchmarks/headline.toml --device local

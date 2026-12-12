@@ -1,6 +1,7 @@
 /** Build-time adapter for the native f3d binary. Only the normalized graph and
  * deployment facts cross back to Rust, never the chunk bodies or asset bytes. */
 import fs from "node:fs";
+import * as nodeModule from "node:module";
 import path from "node:path";
 import { parseArgs } from "node:util";
 import { serveApplicationCommand } from "./serve_application.mjs";
@@ -23,19 +24,37 @@ function readProfile(file) {
   return { path: path.resolve(file), fields };
 }
 
-async function build(args) {
+// Use the same position-preserving frontend in the graph and in emission.
+// No project configuration, plugins, or application code are executed here.
+function transformModule(source, {url}) {
+  if (!/\.m?ts$/i.test(new URL(url).pathname)) return null;
+  if (typeof nodeModule.stripTypeScriptTypes !== "function")
+    throw new Error("TypeScript requires a Node.js host with module.stripTypeScriptTypes");
+  return nodeModule.stripTypeScriptTypes(source, {mode: "strip"});
+}
+
+async function application(command, args) {
   const string = { type: "string" }, flag = { type: "boolean" };
-  const { values, positionals, tokens } = parseArgs({ args, allowPositionals: true, tokens: true, options: {
+  const options = { "document-root": string, target: string };
+  if (command === "build") Object.assign(options, {
     out: string, compat: string, deployment: string, standalone: flag, profile: string,
-    "document-root": string, target: string, "require-accelerated-webgpu": flag,
+    "require-accelerated-webgpu": flag,
     "route-webgpu-renderer": flag, "route-webgl-renderer": flag, "specialize-numeric": flag,
-  } });
+  });
+  const { values, positionals, tokens } = parseArgs({args, allowPositionals: true, tokens: true, options});
   const seen = new Set();
   for (const token of tokens) if (token.kind === "option") {
     if (seen.has(token.name)) throw new Error(`Duplicate option --${token.name}`);
     seen.add(token.name);
   }
   const [entry] = positionals;
+  const frontend = {target: values.target ?? "browser", documentRoot: values["document-root"], transformModule};
+  if (command === "inspect") {
+    if (positionals.length !== 1 || !entry)
+      throw new Error("Usage: f3d inspect <entry> [--target browser|node] [--document-root <dir>]");
+    const {buildModuleGraph} = await import("./module_graph.mjs");
+    return {graph: await buildModuleGraph(entry, frontend)};
+  }
   if (positionals.length !== 1 || !entry || !values.out)
     throw new Error("Usage: f3d build <entry> --out <destination> [--standalone | --deployment networked|networked-html]");
   if ((values.compat ?? "full") !== "full") throw new Error("Only --compat full is supported");
@@ -54,7 +73,7 @@ async function build(args) {
   const outDir = packed ? path.dirname(output) : output;
   const { buildApplication } = await import("./build_application.mjs");
   const app = await buildApplication(entry, outDir, {
-    target: values.target ?? "browser", documentRoot: values["document-root"],
+    ...frontend,
     routeWebGPURenderer: values["route-webgpu-renderer"], routeWebGLRenderer: values["route-webgl-renderer"],
     specializeNumeric: values["specialize-numeric"] ?? false,
     prepareStandaloneLoaders: packed, prepareStandaloneWorkers: packed,
@@ -84,8 +103,9 @@ async function build(args) {
 const [command, format, ...args] = process.argv.slice(2);
 try {
   if (command === "serve") await serveApplicationCommand(args, { format });
-  else if (command === "build") process.stdout.write(JSON.stringify(await build(args)));
-  else throw new Error("Expected build or serve");
+  else if (command === "build" || command === "inspect")
+    process.stdout.write(JSON.stringify(await application(command, args)));
+  else throw new Error("Expected build, inspect or serve");
 } catch (error) {
   const message = error.message.slice(0, 4096);
   console.error(command === "serve" && format === "json"

@@ -102,7 +102,7 @@ impl Application {
 #[derive(Deserialize)]
 struct Emission {
     graph: Value,
-    application: Application,
+    application: Option<Application>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -117,9 +117,13 @@ fn json(report: &Report) -> Result<String, CliError> {
     serde_json::to_string_pretty(report).map_err(|e| ApplicationFailed(e.to_string()))
 }
 
-pub(super) fn build(args: &[String]) -> Result<String, CliError> {
-    let (format, rest) = format_args(args)?;
-    let result = frontend("build", format, &rest)?
+fn analyze(
+    command: &str,
+    format: &str,
+    args: &[&str],
+    preset: VisualPresetMode,
+) -> Result<Report, CliError> {
+    let result = frontend(command, format, args)?
         .output()
         .map_err(|e| ApplicationFailed(format!("could not start Node.js: {e}")))?;
     if !result.status.success() {
@@ -138,17 +142,31 @@ pub(super) fn build(args: &[String]) -> Result<String, CliError> {
         .map_err(|e| ApplicationFailed(format!("invalid application graph: {e}")))?;
     let mut analysis = build_compiler_report(
         &WorklistOptimizer::default().run(ir),
-        VisualPresetMode::Parity,
+        preset,
         &CostModelConstants::m5_diagnostic_calibrated(),
         false,
         ".",
     );
-    // The graph's eligibility alone cannot qualify this deployed artifact.
+    // Neither source inspection nor emission qualifies a benchmark.
     analysis.header.allow_parity_benchmark_claim = false;
-    let report = Report {
+    Ok(Report {
         analysis,
-        application: Some(emission.application),
-    };
+        application: emission.application,
+    })
+}
+
+pub(super) fn inspect(args: &[String], preset: VisualPresetMode) -> Result<String, CliError> {
+    let (format, rest) = format_args(args)?;
+    let report = analyze("inspect", format, &rest, preset)?;
+    if format == "json" {
+        return json(&report);
+    }
+    Ok(report.analysis.render_text())
+}
+
+pub(super) fn build(args: &[String]) -> Result<String, CliError> {
+    let (format, rest) = format_args(args)?;
+    let report = analyze("build", format, &rest, VisualPresetMode::Parity)?;
     let body = json(&report)?;
     let Some(app) = &report.application else {
         return Err(ApplicationFailed("missing application output".into()));

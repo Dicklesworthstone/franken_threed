@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import fs from "node:fs";
+import * as nodeModule from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
@@ -25,8 +26,12 @@ test("build, explain and serve a nested application with a real module and query
   fs.writeFileSync(path.join(cwd, "src/pages/demo.html"), '<head></head><script type="module" src="/main.mjs"></script>');
   fs.writeFileSync(path.join(cwd, "src/main.mjs"), 'document.title = "test";');
   const args = ["build", "src/pages/demo.html", "--document-root", "src", "--format", "json"];
+  const inspection = run(cwd, ["inspect", ...args.slice(1)]);
+  assert.deepEqual(fs.readdirSync(cwd), ["src"]);
   const json = run(cwd, [...args, "--standalone", "--out", "public/demo #1.html"]);
-  const {header, measurements, application: app} = JSON.parse(json);
+  const {application: app, ...analysis} = JSON.parse(json);
+  assert.deepEqual(JSON.parse(inspection), analysis);
+  const {header, measurements} = analysis;
   assert.equal(header.schema_version, "1.0.0");
   assert.equal(header.allow_parity_benchmark_claim, false);
   assert.equal(measurements, null);
@@ -70,10 +75,68 @@ test("build, explain and serve a nested application with a real module and query
 test("networked Node output runs from its own module scope and preserves builtins", async () => {
   const cwd = fixture();
   fs.writeFileSync(path.join(cwd, "main.mjs"), 'import {basename} from "node:path"; export const value = basename("/a/b");');
-  const {application} = JSON.parse(run(cwd, ["build", "main.mjs", "--target", "node", "--out", "pkg", "--format", "json"]));
+  const {application, ...analysis} = JSON.parse(run(cwd, ["build", "main.mjs", "--target", "node", "--out", "pkg", "--format", "json"]));
+  assert.deepEqual(JSON.parse(run(cwd, ["inspect", "--target", "node", "main.mjs", "--format", "json"])), analysis);
   assert.equal(application.target, "node");
   const module = await import(pathToFileURL(path.join(cwd, "pkg", application.entries[0])));
   assert.equal(module.value, "b");
+});
+
+test("source inspection resolves dependencies without executing modules or writing output", () => {
+  const cwd = fixture();
+  fs.writeFileSync(path.join(cwd, "app.mjs"), 'import "./plugin.mjs"; throw new Error("must not execute");');
+  fs.writeFileSync(path.join(cwd, "plugin.mjs"), 'export const load = name => import(name);');
+  const args = ["inspect", "app.mjs", "--format", "json"];
+  const json = run(cwd, args);
+  assert.equal(run(cwd, args), json);
+  const report = JSON.parse(json);
+  assert.equal(report.header.analysis_only, true);
+  assert.equal(report.header.allow_parity_benchmark_claim, false);
+  assert.equal(report.header.module_hashes.length, 2);
+  assert.equal(report.header.ir_summary.dynamic_import_count, 1);
+  assert.equal(report.generated_code, null);
+  assert.equal(report.measurements, null);
+  assert.ok(!("application" in report));
+  assert.match(run(cwd, ["inspect", "app.mjs"]), /analysis-only.*\n[\s\S]*app\.mjs/);
+  assert.equal(JSON.parse(run(cwd, [...args, "--preset", "cinematic"])).header.visual_preset, "Cinematic");
+  assert.equal(JSON.parse(run(cwd, ["inspect"])).is_parity, true);
+  assert.deepEqual(fs.readdirSync(cwd).sort(), ["app.mjs", "plugin.mjs"]);
+});
+
+test("inspection and emission use the same erasable TypeScript sources", async () => {
+  const cwd = fixture();
+  fs.writeFileSync(path.join(cwd, "main.ts"), 'import {step} from "./step.ts"; export const value: number = step(20);');
+  fs.writeFileSync(path.join(cwd, "step.ts"), "export function step(i: number): number { return i*2+2; }");
+  const args = ["main.ts", "--format", "json"];
+  if (!nodeModule.stripTypeScriptTypes) {
+    assert.match(JSON.parse(run(cwd, ["inspect", ...args], 1)).error, /stripTypeScriptTypes/);
+    return;
+  }
+  const inspection = JSON.parse(run(cwd, ["inspect", ...args]));
+  assert.equal(inspection.header.module_hashes.length, 2);
+  const {application, ...analysis} = JSON.parse(run(cwd, ["build", ...args, "--out", "out"]));
+  assert.deepEqual(inspection, analysis);
+  const module = await import(pathToFileURL(path.join(cwd, "out", application.entries[0])));
+  assert.equal(module.value, 42);
+  fs.writeFileSync(path.join(cwd, "enum.ts"), "export enum Mode { A, B }");
+  assert.match(JSON.parse(run(cwd, ["inspect", "enum.ts", "--format", "json"], 1)).error, /enum\.ts/);
+});
+
+test("inspect rejects build flags and reports the failing dependency in JSON", () => {
+  const cwd = fixture();
+  fs.writeFileSync(path.join(cwd, "main.mjs"), 'import "./broken.mjs";');
+  fs.writeFileSync(path.join(cwd, "broken.mjs"), "export const bad = ;");
+  const reject = (...args) => {
+    const result = JSON.parse(run(cwd, ["inspect", ...args, "--format", "json"], 1));
+    assert.equal(result.command, "inspect");
+    return result.error;
+  };
+  assert.match(reject("main.mjs"), /broken\.mjs.*\(1:\d+\)/);
+  assert.match(reject("missing.mjs"), /missing\.mjs/);
+  assert.match(reject("main.mjs", "--out", "out"), /--out/);
+  assert.match(reject("main.mjs", "--preset", "studio", "--preset", "parity"), /duplicate --preset/);
+  assert.match(reject("main.mjs", "broken.mjs"), /Usage/);
+  assert.deepEqual(fs.readdirSync(cwd).sort(), ["broken.mjs", "main.mjs"]);
 });
 
 test("strict diagnostics keep the same full artifact, protect output paths and reject scope cuts", () => {

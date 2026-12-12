@@ -34,7 +34,15 @@ export function commonjsFormat(url, sources, {sourceType = 'module', required = 
   if (!cache) classifications.set(sources, cache = new Map());
   const key = JSON.stringify([url, sourceType, required, inline, declared]);
   if (cache.has(key)) return cache.get(key);
-  const ast = parse(source.code, {ecmaVersion: 'latest', sourceType: 'module', allowReturnOutsideFunction: true});
+  let ast;
+  try {
+    ast = parse(source.code, {ecmaVersion: 'latest', sourceType: 'module', allowReturnOutsideFunction: true});
+  } catch (error) {
+    // This format probe can reach a malformed dependency before AST analysis.
+    // Keep Acorn's location and error type, and identify the failing module.
+    if (error instanceof SyntaxError) error.message = `${url}: ${error.message}`;
+    throw error;
+  }
   let esm = ast.body.some(node => /^(Import|Export)/.test(node.type));
   if (sources.target === 'node' && !esm) {
     // Syntax detection includes import.meta, top-level await and lexical
