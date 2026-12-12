@@ -263,6 +263,10 @@ pub fn read_ingested_bundle_value(
                             .or_else(|| d.get("specifier").and_then(|s| s.as_str()))
                             .or_else(|| d.get("raw").and_then(|s| s.as_str()))
                             .map(String::from)
+                            // Finite selectors and open imports have no single
+                            // specifier. Preserve one record per import site,
+                            // including candidates and any runtime fallback.
+                            .or_else(|| d.get("classification")?.as_str().map(|_| d.to_string()))
                     })
                     .collect()
             })

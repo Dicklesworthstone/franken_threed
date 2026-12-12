@@ -889,6 +889,8 @@ function pathExistsOrSymlink(targetPath) {
  * @param {Function} [options.transformModule] - Synchronous project frontend: (source, {url, sourceType}) => code | {code} | null
  * @param {boolean} [options.prepareStandaloneLoaders] - Embed finite pinned-loader resources for a following packHtml call; unknown routes remain networked
  * @param {boolean} [options.prepareStandaloneWorkers] - Coalesce closed synchronous module-worker cycles for a following packHtml call
+ * @param {boolean} [options.inMemory] - Return the output map for direct packing without writing intermediate files
+ * @param {boolean} [options.includeGraph] - Share the normalized source graph with the native compiler
  * @returns {Promise<{
  *   entryPoint: string,
  *   outDir: string,
@@ -896,6 +898,7 @@ function pathExistsOrSymlink(targetPath) {
  *   htmlFile: string | null,
  *   entryFiles: string[],
  *   emittedFiles: string[],
+ *   outputFiles?: Map<string, string | Uint8Array>,
  *   isMultiChunk: boolean,
  *   chunks: import('./bundler.mjs').EmittedChunk[],
  *   packageType: string
@@ -952,8 +955,9 @@ export async function buildApplication(entryPath, outDir, options = {}) {
   // source graph. Keep it local to this build, including its frontend options.
   let moduleGraphPromise;
   const getModuleGraph = () => moduleGraphPromise ??= buildModuleGraph(resolvedEntryAbs, {
-    documentRoot, _moduleSources: moduleSources, packageRootUrl: options.packageRootUrl,
+    target, documentRoot, _moduleSources: moduleSources, packageRootUrl: options.packageRootUrl,
   });
+  if (options.includeGraph) await getModuleGraph();
   let nativeMapRouting = false;
   const classicWorkerSources = new Map(), classicScriptRewrites = new Map(), classicScriptFiles = new Set();
   const documentWorkerGlobals = new Set();
@@ -1684,8 +1688,10 @@ export async function buildApplication(entryPath, outDir, options = {}) {
     };
   }
 
-  // Safe collision check: fail safely without deleting or overwriting (including symlinks)
-  for (const relPath of targetFiles.keys()) {
+  // The single-document packer consumes the complete map, including loader
+  // resources, without staging a second application beside the public HTML.
+  const filesToWrite = options.inMemory ? new Map() : targetFiles;
+  for (const relPath of filesToWrite.keys()) {
     const destPath = path.join(resolvedOutDir, relPath);
     if (pathExistsOrSymlink(destPath)) {
       throw new Error(
@@ -1695,13 +1701,13 @@ export async function buildApplication(entryPath, outDir, options = {}) {
   }
 
   // Ensure output directory structure exists
-  if (!fs.existsSync(resolvedOutDir)) {
+  if (!options.inMemory && !fs.existsSync(resolvedOutDir)) {
     fs.mkdirSync(resolvedOutDir, { recursive: true });
   }
 
   // Emit all artifacts to disk using exclusive 'wx' flag to prevent race overwrites and symlink attacks
   const emittedFiles = [];
-  for (const [relPath, content] of targetFiles.entries()) {
+  for (const [relPath, content] of filesToWrite) {
     const destPath = path.join(resolvedOutDir, relPath);
     const destDir = path.dirname(destPath);
     if (!fs.existsSync(destDir)) {
@@ -1728,6 +1734,8 @@ export async function buildApplication(entryPath, outDir, options = {}) {
     htmlFile: htmlFileName,
     entryFiles: bundleResult.entryFiles,
     emittedFiles,
+    ...(options.inMemory ? { outputFiles: targetFiles } : {}),
+    ...(options.includeGraph ? { moduleGraph: await moduleGraphPromise } : {}),
     isMultiChunk: bundleResult.isMultiChunk,
     chunks: bundleResult.chunks,
     packageType: "module",

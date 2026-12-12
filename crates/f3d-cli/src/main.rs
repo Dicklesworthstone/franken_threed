@@ -5,14 +5,52 @@
 use std::env;
 use std::process::ExitCode;
 
+fn serve(args: &[String]) -> Result<ExitCode, f3d_cli::CliError> {
+    let mut server = f3d_cli::serve_command(args)?;
+    #[cfg(unix)]
+    let error = std::os::unix::process::CommandExt::exec(&mut server);
+    #[cfg(not(unix))]
+    let error = match server.status() {
+        Ok(status) => {
+            return Ok(if status.success() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            });
+        }
+        Err(error) => error,
+    };
+    Err(f3d_cli::CliError::ApplicationFailed(format!(
+        "could not start Node.js: {error}"
+    )))
+}
+
 fn main() -> ExitCode {
-    match f3d_cli::run_cli(env::args().skip(1)) {
-        Ok(output) => {
+    let args: Vec<_> = env::args().skip(1).collect();
+    let command = args.first().map(String::as_str);
+    let result = if command == Some("serve") {
+        serve(&args[1..])
+    } else {
+        f3d_cli::run_cli(&args).map(|output| {
             println!("{output}");
             ExitCode::SUCCESS
-        }
+        })
+    };
+    match result {
+        Ok(status) => status,
         Err(err) => {
-            eprintln!("{err}");
+            if matches!(command, Some("build" | "serve" | "explain"))
+                && args.windows(2).any(|pair| pair == ["--format", "json"])
+            {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({
+                        "schema_version": "1.0.0", "command": command, "error": err.to_string()
+                    })
+                );
+            } else {
+                eprintln!("{err}");
+            }
             ExitCode::FAILURE
         }
     }

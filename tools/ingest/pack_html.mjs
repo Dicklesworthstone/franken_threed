@@ -235,7 +235,8 @@ function rewriteSrcset(source, embed) {
 /**
  * @param {string} entryPath HTML entry in an already-emitted application tree.
  * @param {string} outputPath Fresh single-file destination, never overwritten.
- * @param {{rootDir?: string, documentRoot?: string | URL, maxBytes?: number, maxFiles?: number}} options
+ * @param {{rootDir?: string, documentRoot?: string | URL, maxBytes?: number, maxFiles?: number,
+ *   networkedImports?: boolean, outputFiles?: Map<string, string | Uint8Array>}} options
  */
 export function packHtml(
   entryPath,
@@ -243,6 +244,7 @@ export function packHtml(
   {
     rootDir = path.dirname(path.resolve(entryPath)),
     documentRoot = null,
+    outputFiles = null,
     networkedImports = false,
     maxBytes = 64 * 1024 * 1024,
     maxFiles = 4096,
@@ -260,7 +262,7 @@ export function packHtml(
   const entry = path.resolve(entryPath),
     destination = path.resolve(outputPath),
     logicalRoot = path.resolve(rootDir),
-    root = fs.realpathSync(rootDir);
+    root = outputFiles ? logicalRoot : fs.realpathSync(rootDir);
   if (documentBaseRoot) documentRelativePath(entry, documentBaseRoot);
   try {
     fs.lstatSync(destination);
@@ -297,14 +299,19 @@ export function packHtml(
     if (parsed.protocol !== "file:") fail("EXTERNAL_RESOURCE", `A local file is required: ${url}`);
     const file = fileURLToPath(parsed);
     if (!within(logicalRoot, file) && !within(root, file)) fail("ROOT_ESCAPE", `Resource escapes application root: ${url}`);
-    const real = fs.realpathSync(file);
+    // A build map is the entire application. A missing entry must never be
+    // satisfied by a stale chunk or unrelated file in the destination directory.
+    const real = outputFiles ? file : fs.realpathSync(file);
     if (!within(root, real)) fail("ROOT_ESCAPE", `Resource escapes application root: ${url}`);
     if (!files.has(real)) {
-      if (!fs.statSync(real).isFile()) fail("NOT_A_FILE", `Resource is not a file: ${url}`);
-      const size = fs.statSync(real).size;
+      const source = outputFiles?.get(path.relative(root, file).split(path.sep).join("/"));
+      if (outputFiles && source === undefined) fail("MISSING_RESOURCE", `Resource absent from build: ${url}`);
+      const stat = outputFiles ? null : fs.statSync(real);
+      if (stat && !stat.isFile()) fail("NOT_A_FILE", `Resource is not a file: ${url}`);
+      const size = stat ? stat.size : Buffer.byteLength(source);
       if (files.size >= maxFiles || inputBytes + size > maxBytes)
         fail("PACK_LIMIT", "Static resource graph exceeds packing limits");
-      const bytes = fs.readFileSync(real);
+      const bytes = outputFiles ? Buffer.from(source) : fs.readFileSync(real);
       inputBytes += bytes.length;
       if (inputBytes > maxBytes)
         fail("PACK_LIMIT", "Static resources grew beyond the packing limit");
@@ -1356,7 +1363,7 @@ export function packHtml(
   // original maps and scopes. Install the packed map first and retain those
   // original maps in parser order on the networked profile.
   const replacements = networkedImports ? [...publicMapRanges] : [...mapRanges], blobTags = [];
-  let firstScript = html.length,
+  let hasIcon = false, firstScript = html.length,
     inlineId = 0;
   for (const tag of tags) {
     const name = tag.name,
@@ -1438,6 +1445,7 @@ export function packHtml(
       changedBody = body !== tag.body;
     } else if (name === "link") {
       const rel = (get("rel") ?? "").toLowerCase().split(/\s+/);
+      if (rel.includes("icon") && get("href")) hasIcon = true;
       if (rel.includes("stylesheet")) rewriteResource("href", true);
       else if (rel.includes("modulepreload")) {
         firstScript = Math.min(firstScript, tag.start);
@@ -1531,6 +1539,11 @@ export function packHtml(
       end: insertion,
       value: prelude,
     });
+  // Without an icon Chrome requests /favicon.ico on first navigation, even
+  // when every authored resource is embedded. Preserve explicit icons.
+  const head = tags.find(tag => tag.name === "head");
+  if (head && !hasIcon)
+    replacements.push({start: head.end, end: head.end, value: '<link rel="icon" href="data:,">'});
   const output = edits(html, replacements);
   if (Buffer.byteLength(output) > maxBytes)
     fail("PACK_LIMIT", "Encoded HTML exceeds packing limit");

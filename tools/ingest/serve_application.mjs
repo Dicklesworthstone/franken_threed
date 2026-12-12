@@ -94,7 +94,7 @@ export async function startApplicationServer(target, { port = 8080, isolate = fa
   };
 }
 
-export async function serveApplicationCommand(args) {
+export async function serveApplicationCommand(args, { format = "text" } = {}) {
   let target, port = 8080, isolate = false, documentRoot = null;
   for (let index = 0; index < args.length; index++) {
     const arg = args[index];
@@ -117,6 +117,10 @@ export async function serveApplicationCommand(args) {
   };
   process.once("SIGINT", stop);
   process.once("SIGTERM", stop);
+  if (format === "json") {
+    console.log(JSON.stringify({ schema_version: "1.0.0", command: "serve", url: running.url, isolate }));
+    return;
+  }
   console.log(`Serving application at ${running.url}`);
   if (isolate) console.log("Cross-origin isolation enabled (COOP same-origin; COEP require-corp).");
 }

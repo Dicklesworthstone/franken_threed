@@ -1,0 +1,94 @@
+/** Build-time adapter for the native f3d binary. Only the normalized graph and
+ * deployment facts cross back to Rust, never the chunk bodies or asset bytes. */
+import fs from "node:fs";
+import path from "node:path";
+import { parseArgs } from "node:util";
+import { serveApplicationCommand } from "./serve_application.mjs";
+
+function requireFresh(name) {
+  if (fs.lstatSync(name, { throwIfNoEntry: false }))
+    throw new Error(`OUTPUT_EXISTS: refusing to overwrite ${name}`);
+}
+
+function readProfile(file) {
+  const profile = JSON.parse(fs.readFileSync(file, "utf8"));
+  if (!profile || Array.isArray(profile) || typeof profile !== "object")
+    throw new Error("INVALID_PROFILE: expected a JSON object");
+  const fields = Object.keys(profile).sort();
+  for (const key of fields) {
+    if (!["inputs", "settings", "permissions", "workloads"].includes(key))
+      throw new Error(`INVALID_PROFILE: unsupported field '${key}'. A profile cannot narrow full compatibility or remove controls.`);
+  }
+  // Run selections never become compiler assumptions or embedded credentials.
+  return { path: path.resolve(file), fields };
+}
+
+async function build(args) {
+  const string = { type: "string" }, flag = { type: "boolean" };
+  const { values, positionals, tokens } = parseArgs({ args, allowPositionals: true, tokens: true, options: {
+    out: string, compat: string, deployment: string, standalone: flag, profile: string,
+    "document-root": string, target: string, "require-accelerated-webgpu": flag,
+    "route-webgpu-renderer": flag, "route-webgl-renderer": flag, "specialize-numeric": flag,
+  } });
+  const seen = new Set();
+  for (const token of tokens) if (token.kind === "option") {
+    if (seen.has(token.name)) throw new Error(`Duplicate option --${token.name}`);
+    seen.add(token.name);
+  }
+  const [entry] = positionals;
+  if (positionals.length !== 1 || !entry || !values.out)
+    throw new Error("Usage: f3d build <entry> --out <destination> [--standalone | --deployment networked|networked-html]");
+  if ((values.compat ?? "full") !== "full") throw new Error("Only --compat full is supported");
+  const deployment = values.deployment ?? (values.standalone ? "standalone" : "networked");
+  if (!["networked", "standalone", "networked-html"].includes(deployment) ||
+      (values.standalone && deployment !== "standalone"))
+    throw new Error("Invalid or conflicting --deployment and --standalone options");
+  const packed = deployment !== "networked", networkedImports = deployment === "networked-html";
+  const output = path.resolve(values.out);
+  if (packed && (!/\.html?$/.test(entry) || !/\.html?$/.test(output)))
+    throw new Error("Single-file deployment requires an HTML entry and HTML output");
+  const report = (packed ? output.slice(0, -path.extname(output).length) : output) + ".f3d-report.json";
+  requireFresh(output);
+  requireFresh(report);
+  const profile = values.profile === undefined ? null : readProfile(values.profile);
+  const outDir = packed ? path.dirname(output) : output;
+  const { buildApplication } = await import("./build_application.mjs");
+  const app = await buildApplication(entry, outDir, {
+    target: values.target ?? "browser", documentRoot: values["document-root"],
+    routeWebGPURenderer: values["route-webgpu-renderer"], routeWebGLRenderer: values["route-webgl-renderer"],
+    specializeNumeric: values["specialize-numeric"] ?? false,
+    prepareStandaloneLoaders: packed, prepareStandaloneWorkers: packed,
+    networkedImports, inMemory: packed, includeGraph: true,
+  });
+  let singleHtml = null;
+  if (packed) {
+    const { packHtml } = await import("./pack_html.mjs");
+    fs.mkdirSync(outDir, { recursive: true });
+    singleHtml = packHtml(path.join(outDir, app.htmlFile), output, {
+      rootDir: outDir, documentRoot: values["document-root"] ? outDir : null,
+      networkedImports, outputFiles: app.outputFiles,
+    });
+    // The in-memory document is not a second file on disk.
+    delete singleHtml.entryPoint;
+  }
+  return { graph: app.moduleGraph, application: {
+    output, report, deployment, compat: "full", target: app.target, profile,
+    entries: packed ? [path.basename(output)] : app.isHtml ? [app.htmlFile] : app.entryFiles,
+    file_count: packed ? 1 : app.emittedFiles.length, single_html: singleHtml,
+    renderer_route: app.rendererRoute ?? null,
+    numeric_kernels: app.numericSpecialization?.compiledKernels ?? 0,
+    require_accelerated_webgpu: values["require-accelerated-webgpu"] ?? false,
+  } };
+}
+
+const [command, format, ...args] = process.argv.slice(2);
+try {
+  if (command === "serve") await serveApplicationCommand(args, { format });
+  else if (command === "build") process.stdout.write(JSON.stringify(await build(args)));
+  else throw new Error("Expected build or serve");
+} catch (error) {
+  const message = error.message.slice(0, 4096);
+  console.error(command === "serve" && format === "json"
+    ? JSON.stringify({ schema_version: "1.0.0", command, error: message }) : message);
+  process.exitCode = 1;
+}

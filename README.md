@@ -49,14 +49,37 @@ as a **target or a budget**, never as a result.
 
 ## Build and run an application
 
-The current JavaScript entry point can build an application and serve the emitted
-files on loopback HTTP:
+Build the native CLI from this checkout and install the pinned Node tooling.
+Use a fresh output path for each build. The default deployment is a directory.
 
 ```bash
 npm ci --prefix tools
-node tools/ingest/cli.mjs ./app/index.html --build-app ./dist
-node tools/ingest/cli.mjs serve ./dist --port 8080
+cargo build -p f3d-cli --locked
+f3d="${CARGO_TARGET_DIR:-target}/debug/f3d"
+"$f3d" build ./app/index.html --out ./dist
+"$f3d" explain ./dist.f3d-report.json
+"$f3d" serve ./dist --port 8080
 ```
+
+For a single document, `--standalone` requires a closed static resource graph.
+Use `--deployment networked-html` for an application like H1 whose Inspector
+can import live extensions. The two built-in extensions travel with the page.
+These examples use the pinned checkout and opt into guarded numeric compilation.
+
+```bash
+"$f3d" build upstream/three.js/examples/webgpu_performance_renderbundle.html \
+  --deployment networked-html --specialize-numeric --out ./demo/h1.html
+"$f3d" build upstream/three.js/examples/webgl_marchingcubes.html \
+  --standalone --specialize-numeric --route-webgl-renderer --out ./demo/h2.html
+"$f3d" explain ./demo/h2.f3d-report.json --format json
+"$f3d" serve ./demo/h2.html --port 8080
+```
+
+The `application` section records what the builder emitted. The compiler's
+source analysis describes eligible routes. Neither establishes measured
+acceleration. Renderer substitution requires `--route-webgpu-renderer` or
+`--route-webgl-renderer` and an admitted construction site. Use `--target node`
+for a networked JavaScript module that needs Node package resolution.
 
 The server prints the entry URL, serves JavaScript/Wasm/model resources with their
 content types, and preserves document queries used by reload-based controls. It
@@ -296,27 +319,24 @@ asset/build tooling never becomes a dependency of the deployed Wasm.
 
 ---
 
-## Proposed command surface
+## Planned command forms
 
-**These commands do not exist yet.**
+The following forms remain targets. Run `f3d --help` for the current commands
+and see [Build and run an application](#build-and-run-an-application) above.
 
 ```bash
 f3d inspect ./src/main.ts --format json
-f3d build ./index.html --compat full --standalone --out ./dist/demo.html
 f3d build ./src/main.ts --compat full --deployment networked --out ./dist
 f3d verify ./index.html --candidate ./dist/demo.html
 f3d verify-upstream --ref r186 --features all --tests all
 f3d bench ./benchmarks/headline.toml --device local
-f3d explain ./dist/demo.f3d-report.json
-f3d serve ./dist --port 8080
 ```
 
-`--compat full` is the **default**, not a premium tier or a later phase.
-`--require-accelerated-webgpu` is a diagnostic strict mode that fails when an
-acceleration requirement cannot be met; it does not redefine the product's
-functional scope.
+`--compat full` is the **default**. The current builder cannot verify a
+specialized WebGPU workload. `--require-accelerated-webgpu` therefore returns
+`ACCELERATION_UNVERIFIED` after writing the full artifact and report.
 
-Every build emits a report, in human-readable text and stable JSON, covering: the
+The complete planned report will cover the
 Three.js version and asset/module hashes; what was specialized, generally
 executed, retained, or kept on an exact backend; functional gaps versus host
 limitations versus optimization-only barriers, with no conversion between those

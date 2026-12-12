@@ -25,6 +25,27 @@ const dataText = (url) => Buffer.from(url.split(",")[1].split("#")[0], "base64")
 const mapOf = (html) =>
   JSON.parse(/<script type="importmap">([\s\S]*?)<\/script>/.exec(html)[1]).imports;
 
+test("packed documents suppress the implicit favicon request and keep authored icons", () => {
+  const page = '<!doctype html><HEAD><!-- <link rel="icon" href="missing.ico"> --></HEAD>';
+  assert.match(build({"index.html": page}).html, /<HEAD><link rel="icon" href="data:,">/);
+  const explicit = build({"index.html": '<head><link rel="shortcut ICON" href="app.ico"></head>', "app.ico": "icon"});
+  assert.match(explicit.html, /href="data:image\/x-icon;f3d-resource=[a-f0-9]{64};base64,aWNvbg=="/);
+  assert.ok(!explicit.html.includes('href="data:,"'));
+});
+
+test("direct packing reads only the build map and applies the same byte and file limits", () => {
+  const f = fixture({"index.html": "stale", "file.png": "unrelated"});
+  const outputFiles = new Map([["index.html", '<img src="file.png">']]);
+  assert.throws(() => packHtml(f.entry, f.out, {outputFiles}), {code: "MISSING_RESOURCE"});
+  outputFiles.set("file.png", new Uint8Array([0, 255]));
+  assert.throws(() => packHtml(f.entry, f.out, {outputFiles, maxFiles: 1}), {code: "PACK_LIMIT"});
+  assert.throws(() => packHtml(f.entry, f.out, {outputFiles, maxBytes: 21}), {code: "PACK_LIMIT"});
+  const result = packHtml(f.entry, f.out, {outputFiles});
+  assert.equal(result.inputBytes, 22);
+  assert.match(fs.readFileSync(f.out, "utf8"), /data:image\/png;f3d-resource=[a-f0-9]{64};base64,AP8=/);
+  assert.equal(fs.readFileSync(f.entry, "utf8"), "stale");
+});
+
 test("networked exports keep native absolute imports, their options and the original document maps", () => {
   const sourceMap = '<script type="importmap">{"imports":{"shared":"./shared.mjs"},"scopes":{"./plugins/":{"shared":"./plugin-shared.mjs"}}}</script>';
   const source = "export async function load(spec, options) {return import(new URL(spec, document.baseURI).href, options);}";

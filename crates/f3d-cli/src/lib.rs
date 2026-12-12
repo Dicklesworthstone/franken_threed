@@ -8,6 +8,9 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod application;
+pub use application::serve_command;
+
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
@@ -20,10 +23,10 @@ use f3d_assets::{
     validate_strict_closure,
 };
 use f3d_compiler::{
-    ArtifactDigestMismatch, BuildArtifactManifest, BuildReport, BuildUnitCache, BuildUnitKind,
-    BuildUnitSpec, CacheEvent, CacheHitStatus, CostModelConstants, SemanticBuildInputs,
-    VisualPresetMode, WorklistOptimizer, build_compiler_report, hash_bytes_hex128,
-    read_ingested_bundle_json, verify_deterministic_rebuild,
+    ArtifactDigestMismatch, BuildArtifactManifest, BuildUnitCache, BuildUnitKind, BuildUnitSpec,
+    CacheEvent, CacheHitStatus, CostModelConstants, SemanticBuildInputs, VisualPresetMode,
+    WorklistOptimizer, build_compiler_report, hash_bytes_hex128, read_ingested_bundle_json,
+    verify_deterministic_rebuild,
 };
 use f3d_conformance::{
     DEFAULT_BOOTSTRAP_SAMPLES, DEFAULT_BOOTSTRAP_SEED, PairedBenchDataset, UpstreamManifestFile,
@@ -69,6 +72,8 @@ pub enum CliError {
     BenchFailed(String),
     /// Compiler module-graph ingestion or inspection failed.
     CompilerFailed(String),
+    /// Application build, deployment, or host adapter error.
+    ApplicationFailed(String),
     /// Equivalence verification failed (I/O, invalid dataset/tolerance, or checkpoint divergence).
     VerifyFailed {
         /// Number of failing checkpoints (0 for I/O or tolerance-policy refusal).
@@ -93,6 +98,7 @@ impl fmt::Display for CliError {
             Self::AssetFailed(msg) => write!(f, "asset inspection failed: {msg}"),
             Self::BenchFailed(msg) => write!(f, "benchmark analysis failed: {msg}"),
             Self::CompilerFailed(msg) => write!(f, "compiler graph inspection failed: {msg}"),
+            Self::ApplicationFailed(msg) => write!(f, "application command failed: {msg}"),
             Self::VerifyFailed { failed, report } => {
                 if *failed == 0 {
                     write!(f, "equivalence verification failed: {report}")
@@ -860,20 +866,6 @@ fn run_verify_cache(args: &[String]) -> Result<String, CliError> {
         return Ok(lines.join("\n"));
     }
     Ok(json)
-}
-
-fn run_explain(args: &[String]) -> Result<String, CliError> {
-    if args.len() != 1 || args[0].starts_with('-') {
-        return Err(CliError::Usage(String::from(
-            "usage: f3d explain <report.f3d-report.json>",
-        )));
-    }
-    let path = &args[0];
-    let raw = fs::read_to_string(path)
-        .map_err(|e| CliError::CompilerFailed(format!("failed to read '{path}': {e}")))?;
-    let report: BuildReport = serde_json::from_str(&raw)
-        .map_err(|e| CliError::CompilerFailed(format!("invalid BuildReport JSON '{path}': {e}")))?;
-    Ok(report.render_text())
 }
 
 fn run_verify(args: &[String]) -> Result<String, CliError> {
@@ -1645,7 +1637,8 @@ where
         "inspect-graph" => run_inspect_graph(&items[1..]),
         "check-closure" => run_check_closure(&items[1..]),
         "pack-standalone" => run_pack_standalone(&items[1..]),
-        "explain" => run_explain(&items[1..]),
+        "build" => application::build(&items[1..]),
+        "explain" => application::explain(&items[1..]),
         "verify" => run_verify(&items[1..]),
         "verify-upstream" => run_verify_upstream(&items[1..]),
         "verify-cache" => run_verify_cache(&items[1..]),
@@ -1801,6 +1794,8 @@ fn help_text() -> String {
         "f3d - FrankenThreeD CLI\n\
          \n\
          USAGE:\n\
+           f3d build <entry> --out <destination> [--compat full] [--standalone | --deployment networked|networked-html] [--document-root <dir>] [--target browser|node] [--profile <run.json>] [--specialize-numeric] [--route-webgpu-renderer] [--route-webgl-renderer] [--require-accelerated-webgpu] [--format text|json]\n\
+           f3d serve <directory-or-html> [--document-root <dir>] [--port 8080] [--isolate] [--format text|json]\n\
            f3d inspect [--preset parity|studio|cinematic]\n\
            f3d verify-shader [--features lit,pbr,normal-map,tangent,instancing,...]\n\
            f3d compile-essl (<vert.glsl> <frag.glsl> | --shaderlib <lib.glsl.js>) [--name <label>] [--chunks-dir <dir>] [--convention webgl|webgpu|neutral] [--projection-adjusted] [--srgb] [--raw] [--glsl3] [--define K[=V]] [--sun-lights N] [--sun-light-shadows N] [--dir-lights N] [--dir-light-shadows N] [--point-lights N] [--point-light-shadows N] [--spot-lights N] [--spot-light-shadows N] [--rect-area-lights N] [--hemi-lights N] [--clipping-planes N] [--emit-wgsl]\n\
@@ -1809,7 +1804,7 @@ fn help_text() -> String {
            f3d check-closure <closure.json> [--format json|text]\n\
            f3d pack-standalone <pack.json> --out <out.html> [--closure <closure.json>] [--report <report.json>]\n\
            f3d inspect-graph <bundle.json> [--preset parity|studio|cinematic] [--codegen] [--format json|text]\n\
-           f3d explain <report.f3d-report.json>\n\
+           f3d explain <report.f3d-report.json> [--format text|json]\n\
            f3d verify <dataset.json> [--lane functional|forced-new-backend|exact] [--format json|jsonl|text] [--out-dir <dir>] [--unscored]\n\
            f3d verify-upstream --manifest <manifest.json> [--inputs <inputs.json>] [--format json|text] [--out <report.json>]\n\
            f3d verify-cache [--out <evidence.json>] [--format json|text]\n\
@@ -2293,6 +2288,7 @@ mod tests {
             run_cli(["inspect-graph", h1.to_str().unwrap()]).expect("inspect-graph H1 JSON");
         let h1_val: serde_json::Value = serde_json::from_str(&h1_json).expect("valid H1 JSON");
         assert_eq!(h1_val["header"]["ir_summary"]["module_count"], 44);
+        assert_eq!(h1_val["header"]["ir_summary"]["dynamic_import_count"], 1);
         assert_eq!(h1_val["header"]["analysis_only"], true);
         assert_eq!(h1_val["ownership"]["renderer_sites"][0]["classification"], "ExactRequired");
         assert_eq!(h1_val["ownership"]["renderer_sites"][0]["route"], "ExactBackend");

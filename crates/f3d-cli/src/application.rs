@@ -1,0 +1,194 @@
+//! Native application commands. The Node frontend owns module resolution and
+//! emission. Analyze the same graph without treating eligibility as execution.
+
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::Command;
+
+use f3d_compiler::{
+    BuildReport, CostModelConstants, VisualPresetMode, WorklistOptimizer, build_compiler_report,
+    read_ingested_bundle_value,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::CliError::{self, ApplicationFailed, Usage};
+
+fn format_args(args: &[String]) -> Result<(&str, Vec<&str>), CliError> {
+    let mut format = None;
+    let mut rest = Vec::new();
+    let mut iter = args.iter().map(String::as_str);
+    while let Some(arg) = iter.next() {
+        if arg == "--format" {
+            match iter.next() {
+                Some(value @ ("json" | "text")) if format.is_none() => format = Some(value),
+                _ => return Err(Usage("expected one --format text|json".into())),
+            }
+        } else {
+            rest.push(arg);
+        }
+    }
+    Ok((format.unwrap_or("text"), rest))
+}
+
+fn frontend(command: &str, format: &str, args: &[&str]) -> Result<Command, CliError> {
+    // Never search the application being compiled for executable tooling.
+    let dir = std::env::var_os("F3D_INGEST_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tools/ingest"));
+    let adapter = dir.join("application_command.mjs");
+    if !adapter.is_absolute() || !adapter.is_file() {
+        return Err(ApplicationFailed(
+            "set F3D_INGEST_DIR to the absolute path of the installed tools/ingest directory"
+                .into(),
+        ));
+    }
+    let mut node = Command::new("node");
+    node.arg(adapter).args([command, format]).args(args);
+    Ok(node)
+}
+
+/// Prepare the foreground server separately from finite commands so the binary
+/// can transfer its PID and signal handling to the loopback server on Unix.
+pub fn serve_command(args: &[String]) -> Result<Command, CliError> {
+    let (format, rest) = format_args(args)?;
+    frontend("serve", format, &rest)
+}
+
+#[derive(Deserialize, Serialize)]
+struct Application {
+    output: String,
+    report: String,
+    deployment: String,
+    compat: String,
+    target: String,
+    entries: Vec<String>,
+    file_count: usize,
+    single_html: Option<Value>,
+    renderer_route: Option<Value>,
+    numeric_kernels: usize,
+    profile: Option<Value>,
+    require_accelerated_webgpu: bool,
+}
+
+impl Application {
+    fn summary(&self) -> String {
+        let renderer = match &self.renderer_route {
+            Some(r) if r["routed"] == true => "Substituted the general WebGPU renderer".into(),
+            Some(r) => format!(
+                "Kept the source renderer ({})",
+                r["reason"].as_str().unwrap_or("retained")
+            ),
+            None => "Kept the source renderer".into(),
+        };
+        let files = if self.file_count == 1 {
+            "file"
+        } else {
+            "files"
+        };
+        format!(
+            "{} ({}, {} {files})\nOutput {}\nReport {}\n{renderer}. Compiled {} numeric kernels. No acceleration verified.",
+            self.deployment,
+            self.target,
+            self.file_count,
+            self.output,
+            self.report,
+            self.numeric_kernels
+        )
+    }
+}
+
+#[derive(Deserialize)]
+struct Emission {
+    graph: Value,
+    application: Application,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Report {
+    #[serde(flatten)]
+    analysis: BuildReport,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    application: Option<Application>,
+}
+
+fn json(report: &Report) -> Result<String, CliError> {
+    serde_json::to_string_pretty(report).map_err(|e| ApplicationFailed(e.to_string()))
+}
+
+pub(super) fn build(args: &[String]) -> Result<String, CliError> {
+    let (format, rest) = format_args(args)?;
+    let result = frontend("build", format, &rest)?
+        .output()
+        .map_err(|e| ApplicationFailed(format!("could not start Node.js: {e}")))?;
+    if !result.status.success() {
+        return Err(ApplicationFailed(format!(
+            "{}: {}",
+            result.status,
+            String::from_utf8_lossy(&result.stderr).trim()
+        )));
+    }
+    if !result.stderr.is_empty() {
+        eprint!("{}", String::from_utf8_lossy(&result.stderr));
+    }
+    let emission: Emission = serde_json::from_slice(&result.stdout)
+        .map_err(|e| ApplicationFailed(format!("invalid frontend result: {e}")))?;
+    let ir = read_ingested_bundle_value(&emission.graph)
+        .map_err(|e| ApplicationFailed(format!("invalid application graph: {e}")))?;
+    let mut analysis = build_compiler_report(
+        &WorklistOptimizer::default().run(ir),
+        VisualPresetMode::Parity,
+        &CostModelConstants::m5_diagnostic_calibrated(),
+        false,
+        ".",
+    );
+    // The graph's eligibility alone cannot qualify this deployed artifact.
+    analysis.header.allow_parity_benchmark_claim = false;
+    let report = Report {
+        analysis,
+        application: Some(emission.application),
+    };
+    let body = json(&report)?;
+    let Some(app) = &report.application else {
+        return Err(ApplicationFailed("missing application output".into()));
+    };
+    File::create_new(&app.report)
+        .and_then(|mut file| writeln!(file, "{body}"))
+        .map_err(|e| ApplicationFailed(format!("cannot write report '{}': {e}", app.report)))?;
+    // Neither a compiled numeric island nor a general renderer substitution
+    // proves specialized GPU execution. Keep the full artifact for diagnosis.
+    if app.require_accelerated_webgpu {
+        return Err(ApplicationFailed(format!(
+            "ACCELERATION_UNVERIFIED: no verified specialized WebGPU workload. Full build preserved at {}. See {}",
+            app.output, app.report
+        )));
+    }
+    Ok(if format == "json" {
+        body
+    } else {
+        app.summary()
+    })
+}
+
+pub(super) fn explain(args: &[String]) -> Result<String, CliError> {
+    let (format, rest) = format_args(args)?;
+    if rest.len() != 1 || rest[0].starts_with('-') {
+        return Err(Usage(
+            "expected <report.f3d-report.json> [--format json|text]".into(),
+        ));
+    }
+    let path = rest[0];
+    let raw = fs::read_to_string(path)
+        .map_err(|e| CliError::CompilerFailed(format!("failed to read '{path}': {e}")))?;
+    let report: Report = serde_json::from_str(&raw)
+        .map_err(|e| CliError::CompilerFailed(format!("invalid BuildReport JSON '{path}': {e}")))?;
+    if format == "json" {
+        return json(&report);
+    }
+    let analysis = report.analysis.render_text();
+    Ok(match report.application {
+        Some(app) => format!("{}\n\nSource analysis\n{analysis}", app.summary()),
+        None => analysis,
+    })
+}

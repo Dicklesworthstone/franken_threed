@@ -1,6 +1,34 @@
 # `f3d-cli` Contract
 
-- **Role**: Native command-line entry point (`f3d`) orchestrating `inspect`, `verify-shader`, and `conformance` checks across `f3d-core`, `f3d-shader`, `f3d-compiler`, and `f3d-conformance`.
+- **Role**. Native `f3d` orchestrates application builds, serving, inspection, verification and benchmark analysis.
 - **Dependency Direction**: `compiler/conformance/shader/core <- f3d-cli` (binary leaf crate; never a dependency of any library crate or browser Wasm bundle).
 - **Budget**: 7,000 lines planned (Plan §17.1).
 - **Safety**: Strictly `#![forbid(unsafe_code)]`, zero external CLI parser bloat (`std::env::args`), structured deterministic JSON output.
+
+## Application commands
+
+`run_cli` runs finite commands. `serve_command` prepares the foreground Node
+server. On Unix the binary transfers its process to the server so SIGINT and
+SIGTERM reach the listener. Both `build` and `serve` use Node on PATH and the
+checkout's pinned tools. Set `F3D_INGEST_DIR` to an absolute installed
+`tools/ingest` path when relocating the binary. No new runtime dependencies
+or Cargo features are needed in deployed Wasm.
+
+`build` uses the Rollup application emitter, with optional in-memory HTML
+packing. Rust analyzes the same normalized graph. The sibling
+`<name>.f3d-report.json` contains the versioned compiler analysis and an
+`application` section with the actual deployment, entry points, substitution
+decision and compiled kernel count. Compiler estimates are structural.
+No measurements are attached. The full compatibility policy preserves
+reachable controls and does not certify equivalence. A JSON `--profile`
+accepts `inputs`, `settings`, `permissions` and `workloads` as run metadata.
+Build records the path and selected field names without baking values into code.
+
+`build`, `serve` and `explain` default to text. `--format json` prints the
+report or server URL on stdout and command failures on stderr. Exit 0 means
+success and 1 means failure. Output files use exclusive creation. Failures
+can leave emitted files, including the complete artifact when strict
+acceleration verification is unavailable. Use a fresh destination on retry.
+
+Run `F3D_BIN=/absolute/path/to/f3d node --test tests/e2e/packaging/cli.mjs`
+for the native command and loopback tests.
