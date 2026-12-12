@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 use std::env;
+use std::io::{self, Write};
 use std::process::ExitCode;
 
 fn serve(args: &[String]) -> Result<ExitCode, f3d_cli::CliError> {
@@ -31,9 +32,12 @@ fn main() -> ExitCode {
     let result = if command == Some("serve") {
         serve(&args[1..])
     } else {
-        f3d_cli::run_cli(&args).map(|output| {
-            println!("{output}");
-            ExitCode::SUCCESS
+        f3d_cli::run_cli(&args).and_then(|output| match writeln!(io::stdout().lock(), "{output}") {
+            Ok(()) => Ok(ExitCode::SUCCESS),
+            Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(ExitCode::SUCCESS),
+            Err(e) => Err(f3d_cli::CliError::ApplicationFailed(format!(
+                "cannot write stdout: {e}"
+            ))),
         })
     };
     match result {
