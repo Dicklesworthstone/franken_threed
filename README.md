@@ -81,6 +81,22 @@ acceleration. Renderer substitution requires `--route-webgpu-renderer` or
 `--route-webgl-renderer` and an admitted construction site. Use `--target node`
 for a networked JavaScript module that needs Node package resolution.
 
+For packed pages, `application.single_html.outputBytes` gives the file size.
+`blobModules`, when present, counts large modules, Base64 bytes, decoded bytes
+and chunks. The Blob loader and the MarchingCubes Wasm adapter decode at most
+65,535 bytes per call. The report counts only the outer modules. The browser
+may retain the document, decoded modules and Blob storage together. These
+counts do not measure peak memory.
+
+`application.single_html.cspSources` lists CSP source expressions for the
+packed content, including hashes of the emitted inline scripts and styles.
+The host must account for live services and content created by the application.
+When `importMapBootstrap` is present, the generated import map contains Blob
+URLs that change on each load. For a nonce-based policy, put a fresh response
+nonce on the script identified by `importMapBootstrap.scriptHash` and authorize
+that nonce in the response's `script-src`. The loader copies it to the map.
+The packer never stores a reusable nonce. The local server leaves CSP unset.
+
 The server prints the entry URL, serves JavaScript/Wasm/model resources with their
 content types, and preserves document queries used by reload-based controls. It
 chooses `index.html` or the directory's sole HTML file; pass a specific HTML file

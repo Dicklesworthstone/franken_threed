@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import test from "node:test";
+import { parse } from "acorn";
 import { packHtml } from "./pack_html.mjs";
 
 function fixture(files) {
@@ -24,6 +25,58 @@ function build(files, options) {
 const dataText = (url) => Buffer.from(url.split(",")[1].split("#")[0], "base64").toString("utf8");
 const mapOf = (html) =>
   JSON.parse(/<script type="importmap">([\s\S]*?)<\/script>/.exec(html)[1]).imports;
+const cspHash = body => "'sha256-" + createHash("sha256").update(body).digest("base64") + "'";
+
+test("large modules decode in bounded chunks without splitting UTF-8 or merging URL identities", () => {
+  // The emoji crosses the first byte boundary. Exercise every padding length.
+  const prefix = "/*" + "x".repeat(65532) + "🌙" + "y".repeat(480000) + "*/export default 1;";
+  const files = {"index.html": '<script type="module">import "./a.js";import "./a.js";import "./a.js?q";import "./b.js";import "./c.js";</script>',
+    "a.js": prefix, "b.js": prefix + " ", "c.js": prefix + "  "};
+  const {html, result} = build(files);
+  const script = /<script>([\s\S]*?)<\/script>/.exec(html)[1];
+  assert.deepEqual(result.cspSources["script-src"], [cspHash(script), "blob:", "data:"]);
+  assert.deepEqual(result.importMapBootstrap, {requiresResponseNonce: true, scriptHash: cspHash(script)});
+  const call = parse(script, {ecmaVersion: "latest"}).body[0].expression;
+  const payload = call.arguments[1];
+  const modules = JSON.parse(script.slice(payload.start, payload.end));
+  assert.equal(modules.length, 4);
+  assert.equal(new Set(modules.map(([keys]) => keys[0])).size, 4);
+  let decodedBytes = 0, base64Bytes = 0, chunkCount = 0;
+  const sources = [];
+  for (const [, mime, size, chunks] of modules) {
+    assert.equal(mime, "text/javascript");
+    const parts = chunks.map(chunk => Buffer.from(chunk, "base64"));
+    assert.ok(parts.every(part => part.length > 0 && part.length <= 65536));
+    const source = Buffer.concat(parts);
+    assert.equal(source.length, size);
+    sources.push(source.toString("utf8"));
+    decodedBytes += size;
+    base64Bytes += source.toString("base64").length;
+    chunkCount += chunks.length;
+  }
+  assert.deepEqual(sources.sort(), [prefix, prefix, prefix + " ", prefix + "  "]);
+  assert.deepEqual(result.blobModules, {moduleCount: 4, decodedBytes, base64Bytes, chunkCount, largestChunkBytes: 65535});
+  assert.equal(result.outputBytes, Buffer.byteLength(html));
+});
+
+test("CSP hashes cover the final parser-visible scripts and styles without changing the host policy", () => {
+  const {html, result} = build({
+    "index.html": '<head><style>p{background:url("a.png")}</style></head>' +
+      '<script type="application/json">"metadata"</script><script>\r\nfetch("a.wasm")\r</script>' +
+      '<script type="module" src="a.js"></script>',
+    "a.js": "export default 1;", "a.png": "image", "a.wasm": "resource",
+  });
+  const script = /<script>([\s\S]*?)<\/script>/.exec(html)[1].replace(/\r\n?/g, "\n");
+  assert.match(script, /data:application\/wasm/);
+  const map = /<script type="importmap">([\s\S]*?)<\/script>/.exec(html)[1];
+  assert.deepEqual(result.cspSources, {
+    "connect-src": ["data:"], "img-src": ["data:"],
+    "script-src": [cspHash(script), cspHash(map), "'wasm-unsafe-eval'", "data:"].sort(),
+    "style-src": [cspHash(/<style>(.*?)<\/style>/.exec(html)[1])],
+  });
+  assert.doesNotMatch(html, /content-security-policy/i);
+  assert.equal(result.importMapBootstrap, undefined);
+});
 
 test("packed documents suppress the implicit favicon request and keep authored icons", () => {
   const page = '<!doctype html><HEAD><!-- <link rel="icon" href="missing.ico"> --></HEAD>';

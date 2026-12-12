@@ -18,6 +18,7 @@ const materialPrototypes=new WeakSet();
 // Inspect its live flatShading descriptor too; inherited getters must retain JS.
 apply(setAdd,materialPrototypes,[Object.prototype]);
 const isInteger=Number.isInteger, U8=Uint8Array, decode=globalThis.atob, charCodeAt=String.prototype.charCodeAt;
+const sliceString=String.prototype.slice;
 const F32=Float32Array,empty=new F32(0);
 // The polygonizer never reads these attributes. It writes every component
 // of each emitted vertex and returns the vertex count. Disabled attributes
@@ -90,8 +91,17 @@ function kernelFor(record) {
   if (!record.attempted) {
     record.attempted=true;
     try {
-      const binary=apply(decode,globalThis,[record.base64]),bytes=new U8(binary.length);
-      for (let k=0;k<binary.length;k++) bytes[k]=apply(charCodeAt,binary,[k]);
+      // Generated Wasm has canonical padded Base64. Keep the first admitted
+      // update synchronous and cap each temporary binary string at 65,535 bytes.
+      const encoded=record.base64, n=encoded.length, step=4*21845;
+      const padding=encoded[n-2]==='='?2:encoded[n-1]==='='?1:0;
+      const bytes=new U8((n*3>>>2)-padding);
+      let offset=0;
+      for (let start=0;start<n;start+=step) {
+        const binary=apply(decode,globalThis,[apply(sliceString,encoded,[start,start+step])]);
+        for (let k=0;k<binary.length;k++) bytes[offset++]=apply(charCodeAt,binary,[k]);
+      }
+      if (offset!==bytes.length) throw new TypeError('Incomplete MarchingCubes Wasm');
       // Independent storage is essential: do NOT enable preserveAliasing.
       record.kernel=instantiateNumericKernel(bytes,{resolveMath:record.resolveMath??null,
         resultPrefixWidths:record.resultPrefixWidths??null,fitResultPrefixes:record.resultPrefixWidths===vertexWidths});

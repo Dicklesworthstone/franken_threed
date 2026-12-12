@@ -11,14 +11,14 @@ import {marchingCubesDiagnostics} from './marching_cubes_adapter.mjs';
 import {marchingCubesRollupPlugin} from './marching_cubes_rollup.mjs';
 const runtimeModule=new URL('./marching_cubes_adapter.mjs',import.meta.url).href;
 const referenceUrl=new URL('../../tests/fixtures/marching_cubes/reference.mjs',import.meta.url).href;
-async function fixture(t) {
+async function fixture(t,adapter=runtimeModule) {
   const dir=await fs.mkdtemp(path.join(os.tmpdir(),'f3d-marching-'));
   t.after(()=>fs.rm(dir,{recursive:true,force:true}));
   const baseUrl=pathToFileURL(path.join(dir,'base.mjs')).href;
-  const base=specializeMarchingCubesBase(baseSource,{runtimeModule,expectedBlob:sourceBlob(baseSource)});
+  const base=specializeMarchingCubesBase(baseSource,{runtimeModule:adapter,expectedBlob:sourceBlob(baseSource)});
   await fs.writeFile(path.join(dir,'base.mjs'),base.code);
   const source=addonSource(referenceUrl,baseUrl);
-  const built=specializeMarchingCubesModule(source,{runtimeModule,expectedBlob:sourceBlob(source)});
+  const built=specializeMarchingCubesModule(source,{runtimeModule:adapter,expectedBlob:sourceBlob(source)});
   await fs.writeFile(path.join(dir,'addon.mjs'),built.code);
   const module=await import(pathToFileURL(path.join(dir,'addon.mjs')).href);
   const object=new module.MarchingCubes(5,new module.Material(),true,true);
@@ -40,6 +40,30 @@ function compare(o,tables) {
   assert.deepEqual(o.testEdgeLists(),[expected.edgePositions,expected.edgeNormals,expected.edgeColors]);
   assert.deepEqual(o.geometry.drawRange,{start:0,count});
 }
+
+test('polygonizer decodes bounded chunks only on first admitted update',async t=>{
+  const url=runtimeModule+'?bounded-decode', original=globalThis.atob, sizes=[];
+  // The adapter captures host functions at import. Observe real decoder calls
+  // in a separate module instance and restore the host before running the app.
+  let observed;
+  try {
+    globalThis.atob=function (input) {
+      const bytes=original.call(this,input);
+      sizes.push(bytes.length);
+      return bytes;
+    };
+    observed=await import(url);
+  } finally { globalThis.atob=original; }
+  const {object:o,module:m,built}=await fixture(t,url);
+  assert.deepEqual(sizes,[]);
+  compare(o,m);
+  assert.equal(sizes.reduce((a,b)=>a+b,0),built.report.wasmBytes);
+  assert.ok(sizes.length>1 && sizes.every(n=>n>0 && n<=65536));
+  const calls=sizes.length;
+  compare(o,m);
+  assert.equal(sizes.length,calls);
+  assert.equal(observed.marchingCubesDiagnostics(o).wasmCalls,2);
+});
 
 test('real transformed ESM runs Wasm and retains constructor/method identities and original publication tail',async t=>{
   const {object:o,module:m,source,built}=await fixture(t);

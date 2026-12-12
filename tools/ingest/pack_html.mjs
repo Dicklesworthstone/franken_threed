@@ -47,20 +47,37 @@ const dataUrl = (bytes, mime) => `data:${mime};base64,${Buffer.from(bytes).toStr
 // A multi-megabyte renderer chunk made Chromium crash while linking its
 // data: URL. Keep source bytes in the document and module URLs short.
 const LARGE_MODULE_BYTES = 512 * 1024;
+// Match f3d-assets' 64 KiB raw bound. Align to whole Base64 groups so
+// padding occurs only in the final chunk.
+const MODULE_CHUNK_BYTES = Math.floor(65536 / 3) * 3;
 const scriptJson = value => JSON.stringify(value).replace(/</g, "\\u003c");
+const cspHash = body => "'sha256-" + createHash("sha256").update(body.replace(/\r\n?/g, "\n")).digest("base64") + "'";
 
 // Serialized into standalone HTML. Each source identity receives its own
 // document-lifetime URL, shared by imports, module scripts and preloads.
 function installModuleBlobs(entries, modules) {
   const imports = Object.fromEntries(entries);
-  for (const [keys, mime, encoded] of modules) {
-    const binary = atob(encoded), bytes = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  for (const [keys, mime, size, chunks] of modules) {
+    const bytes = new Uint8Array(size);
+    let offset = 0;
+    for (let i = 0; i < chunks.length; i++) {
+      if (typeof bytes.setFromBase64 === "function") {
+        offset += bytes.subarray(offset).setFromBase64(chunks[i]).written;
+      } else {
+        const binary = atob(chunks[i]);
+        for (let j = 0; j < binary.length; j++) bytes[offset++] = binary.charCodeAt(j);
+      }
+      chunks[i] = null;
+    }
+    if (offset !== size) throw new Error("Incomplete packed module");
     const url = URL.createObjectURL(new Blob([bytes], {type: mime}));
     for (const key of keys) Object.defineProperty(imports, key, {value: url, enumerable: true, configurable: true});
   }
   const map = document.createElement("script");
   map.type = "importmap";
+  // The map contains per-document Blob URLs. Only the serving host can
+  // authorize its unpredictable contents with a fresh response nonce.
+  if (document.currentScript.nonce) map.nonce = document.currentScript.nonce;
   map.textContent = JSON.stringify({imports});
   document.currentScript.after(map);
   // Direct src/href attributes do not consult import maps. Insert the actual
@@ -283,6 +300,13 @@ export function packHtml(
     documentBindings = new Set(), documentWorkerUses = new Set();
   let inputBytes = 0, workerBytes = 0, documentFetchUsed = false, documentFetchMutated = false;
   let liveImportSites = 0;
+  // Publish source expressions for packed content. The host still owns the
+  // policy for application-created elements, event handlers and live services.
+  const csp = new Map();
+  function usesSource(directive, value) {
+    if (!csp.has(directive)) csp.set(directive, new Set());
+    csp.get(directive).add(value);
+  }
   let documentRequestUsed = false, documentRequestMutated = false;
   const documentMediaUsed = new Set(), documentMediaMutations = new Set();
   const documentFontHosts = new Set(), documentFontMutations = new Set();
@@ -918,6 +942,7 @@ export function packHtml(
         }
       }
     }
+    if (names.has("WebAssembly")) usesSource("script-src", "'wasm-unsafe-eval'");
     function uses(...names) {
       if (worker?.kind === "classic") for (const name of names) worker.hostUses.add(name);
       else if (!worker) for (const name of names) documentWorkerUses.add(name);
@@ -1285,8 +1310,12 @@ export function packHtml(
         ? css(text(record.original), url, {ignoreImports: true}) : record.original;
     // The suffix prevents same-byte modules at different source URLs coalescing.
     const bytes = Buffer.from(record.source);
-    if (bytes.length >= LARGE_MODULE_BYTES) record.base64 = bytes.toString("base64");
-    else record.data = dataUrl(bytes, record.mime) + "#" + record.key.slice("f3d-packed/".length);
+    if (bytes.length >= LARGE_MODULE_BYTES) {
+      record.byteLength = bytes.length;
+      record.chunks = [];
+      for (let start = 0; start < bytes.length; start += MODULE_CHUNK_BYTES)
+        record.chunks.push(bytes.toString("base64", start, start + MODULE_CHUNK_BYTES));
+    } else record.data = dataUrl(bytes, record.mime) + "#" + record.key.slice("f3d-packed/".length);
     return record;
   }
   function css(source, from, options = {}) {
@@ -1331,6 +1360,12 @@ export function packHtml(
     // browsers associate image density with the selected srcset resource URL.
     // A MIME parameter retains identity without altering an SVG fragment target.
     const mime = stylesheet ? "text/css" : (MIME[ext] ?? "application/octet-stream");
+    if (raw || mime === "application/wasm") usesSource("connect-src", "data:");
+    if (mime === "application/wasm") usesSource("script-src", "'wasm-unsafe-eval'");
+    if (!raw && mime.startsWith("image/")) usesSource("img-src", "data:");
+    if (!raw && mime.startsWith("font/")) usesSource("font-src", "data:");
+    if (!raw && /^(audio|video)\//.test(mime)) usesSource("media-src", "data:");
+    if (!raw && mime === "text/css") usesSource("style-src", "data:");
     const identity = keyFor(url).slice("f3d-packed/".length);
     // Wasm streaming requires the exact application/wasm content type.
     const data =
@@ -1445,7 +1480,10 @@ export function packHtml(
       changedBody = body !== tag.body;
     } else if (name === "link") {
       const rel = (get("rel") ?? "").toLowerCase().split(/\s+/);
-      if (rel.includes("icon") && get("href")) hasIcon = true;
+      if (rel.includes("icon") && get("href")) {
+        hasIcon = true;
+        if (get("href").startsWith("data:")) usesSource("img-src", "data:");
+      }
       if (rel.includes("stylesheet")) rewriteResource("href", true);
       else if (rel.includes("modulepreload")) {
         firstScript = Math.min(firstScript, tag.start);
@@ -1511,21 +1549,29 @@ export function packHtml(
   // Emit one map before executable code. All identities are now known; circular
   // modules refer to stable keys, never recursively nested data URLs.
   const map = Object.create(null), blobs = [];
+  let decodedBytes = 0, base64Bytes = 0, chunkCount = 0;
   for (const record of modules.values()) {
     const keys = [record.key, ...(record.urlKey ? [record.urlKey] : []), ...(publicKeys.get(record) ?? [])];
-    if (record.base64 !== undefined) blobs.push([keys, record.mime, record.base64]);
-    else for (const key of keys) map[key] = record.data;
+    if (record.chunks) {
+      blobs.push([keys, record.mime, record.byteLength, record.chunks]);
+      decodedBytes += record.byteLength;
+      chunkCount += record.chunks.length;
+      for (const chunk of record.chunks) base64Bytes += chunk.length;
+    } else for (const key of keys) map[key] = record.data;
   }
   const insertion = mapRanges.length ? Math.min(firstScript, mapRanges[0].start) : firstScript;
   // A single parser-ordered classic prelude shares lazy URL factories across
   // inline, repeated external, async and deferred classic scripts. It adds no
   // window properties and leaves every source script's directive/global scope.
   let importMap = modules.size ? `<script type="importmap">${scriptJson({imports: map})}</script>\n` : "";
+  let importMapBootstrap;
   if (blobs.length) {
     let writer = "__f3d_write_module";
     while (documentNames.has(writer)) writer += "_";
     const binding = blobTags.length ? `const ${writer} = ` : "";
-    importMap = `<script>${binding}(${installModuleBlobs})(${scriptJson(Object.entries(map))},${scriptJson(blobs)});</script>\n`;
+    const bootstrap = `${binding}(${installModuleBlobs})(${scriptJson(Object.entries(map))},${scriptJson(blobs)});`;
+    importMapBootstrap = {scriptHash: cspHash(bootstrap), requiresResponseNonce: true};
+    importMap = `<script>${bootstrap}</script>\n`;
     for (const {key, marker, replacement} of blobTags) {
       const [before, after] = replacement.value.split(marker);
       replacement.value = `<script>${writer}(${scriptJson(key)},${scriptJson(before)},${scriptJson(after)});</script>`;
@@ -1542,11 +1588,32 @@ export function packHtml(
   // Without an icon Chrome requests /favicon.ico on first navigation, even
   // when every authored resource is embedded. Preserve explicit icons.
   const head = tags.find(tag => tag.name === "head");
-  if (head && !hasIcon)
+  if (head && !hasIcon) {
+    usesSource("img-src", "data:");
     replacements.push({start: head.end, end: head.end, value: '<link rel="icon" href="data:,">'});
+  }
   const output = edits(html, replacements);
   if (Buffer.byteLength(output) > maxBytes)
     fail("PACK_LIMIT", "Encoded HTML exceeds packing limit");
+  if (Object.keys(map).length || workers.size) usesSource("script-src", "data:");
+  if (blobs.length) usesSource("script-src", "blob:");
+  if (workers.size) usesSource("worker-src", "blob:");
+  // Hash the final parser-visible bodies, including rewritten classic scripts,
+  // import maps and the Blob bootstrap. HTML normalizes CRLF and lone CR.
+  for (const tag of htmlContextTags(output)) {
+    if (tag.closing || (tag.name !== "script" && tag.name !== "style")) continue;
+    if (tag.name === "script") {
+      const attrs = attributes(tag.attributes);
+      const type = (attrs.type ?? "").trim().toLowerCase();
+      if (!JS_TYPES.has(type) && type !== "module" && type !== "importmap") continue;
+      if (attrs.src !== undefined) {
+        if (attrs.src.startsWith("data:")) usesSource("script-src", "data:");
+        continue;
+      }
+    }
+    if (!tag.body) continue;
+    usesSource(tag.name + "-src", cspHash(tag.body));
+  }
   fs.mkdirSync(path.dirname(destination), { recursive: true });
   fs.writeFileSync(destination, output, { flag: "wx" });
   return {
@@ -1557,6 +1624,11 @@ export function packHtml(
     sourceFileCount: files.size,
     inputBytes,
     outputBytes: Buffer.byteLength(output),
+    cspSources: Object.fromEntries([...csp.keys()].sort().map(name => [name, [...csp.get(name)].sort()])),
+    ...(importMapBootstrap ? {importMapBootstrap} : {}),
+    // Payload counts only. The browser can retain script text and Blob storage.
+    ...(blobs.length ? {blobModules: {moduleCount: blobs.length, decodedBytes, base64Bytes,
+      chunkCount, largestChunkBytes: MODULE_CHUNK_BYTES}} : {}),
     ...(workers.size
       ? { workerCount: workers.size, workerScriptCount: workerModules.size + workerClassics.size }
       : {}),
