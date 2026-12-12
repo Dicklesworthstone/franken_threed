@@ -544,6 +544,7 @@ dependencies = [
  "f3d-scene",
  "f3d-shader",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -619,6 +620,7 @@ dependencies = [
  "f3d-core",
  "f3d-math",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -934,6 +936,7 @@ dependencies = [
  "pp-rs",
  "rustc-hash",
  "thiserror",
+ "unicode-ident",
 ]
 
 [[package]]
