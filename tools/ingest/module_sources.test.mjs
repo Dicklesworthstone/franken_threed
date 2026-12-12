@@ -31,7 +31,7 @@ function frontend(calls = new Map()) {
     calls.set(key, (calls.get(key) ?? 0) + 1);
     assert.ok(!new URL(url).pathname.endsWith('.json'), 'JSON is not JavaScript input');
     if (new URL(url).pathname.endsWith('.ts'))
-      return {code: nodeModule.stripTypeScriptTypes(code, {mode: 'transform'})};
+      return {code: nodeModule.stripTypeScriptTypes(code, {mode: 'strip'})};
     return code.includes('__FRONTEND_DEFINE__') ? code.replaceAll('__FRONTEND_DEFINE__', '7') : null;
   };
 }
@@ -348,7 +348,7 @@ test('CLI project frontend executes typed package builds and graph ingestion', t
     'node_modules/typed/value.ts': 'export const value:number=41;',
     'project frontend.mjs': `import {stripTypeScriptTypes} from 'node:module';await Promise.resolve();
       export function transformModule(source,{url}) {
-        return new URL(url).pathname.endsWith('.ts')?stripTypeScriptTypes(source,{mode:'transform'}):null;
+        return new URL(url).pathname.endsWith('.ts')?stripTypeScriptTypes(source,{mode:'strip'}):null;
       }`,
   });
   const cli = fileURLToPath(new URL('./cli.mjs', import.meta.url));

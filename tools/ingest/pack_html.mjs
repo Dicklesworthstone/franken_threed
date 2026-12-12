@@ -1059,7 +1059,9 @@ export function packHtml(
         const record = moduleFor(urlSemantics ? local(value, from) : resolveModule(value, from), null, kind);
         // A URL constructor needs an absolute alias, not a bare map key. The
         // map resolves it after traversal, so document cycles still close.
-        return urlSemantics ? (record.urlKey ??= "f3d-packed:" + record.key.slice(11)) : record.key;
+        if (urlSemantics) return record.urlKey ??= "f3d-packed:" + record.key.slice(11);
+        record.importedByKey = true;
+        return record.key;
       }
       // A page's import map must not give a bare worker import invented meaning.
       if (!urlSemantics && !/^(\.?\.?\/|[a-z][\w+.-]*:)/i.test(value))
@@ -1599,7 +1601,15 @@ export function packHtml(
       decodedBytes += record.byteLength;
       chunkCount += record.chunks.length;
       for (const chunk of record.chunks) base64Bytes += chunk.length;
-    } else for (const key of keys) map[key] = record.data;
+    } else {
+      // A direct script/preload already carries its data URL. Keep the compact
+      // module index for small pages, but avoid a large duplicate payload.
+      // Decide after traversal: even a late back-edge may need the bare key.
+      const duplicate = !record.importedByKey && record.data.length * 2 >= LARGE_MODULE_BYTES;
+      for (const key of keys) {
+        if (!duplicate || key !== record.key) map[key] = record.data;
+      }
+    }
   }
   const insertion = mapRanges.length ? Math.min(firstScript, mapRanges[0].start) : firstScript;
   // A single parser-ordered classic prelude shares lazy URL factories across
@@ -1637,7 +1647,7 @@ export function packHtml(
   const output = edits(html, replacements);
   if (Buffer.byteLength(output) > maxBytes)
     fail("PACK_LIMIT", "Encoded HTML exceeds packing limit");
-  if (Object.keys(map).length || workers.size) usesSource("script-src", "data:");
+  if (modules.size || workers.size) usesSource("script-src", "data:");
   if (blobs.length) usesSource("script-src", "blob:");
   if (workers.size) usesSource("worker-src", "blob:");
   // Hash the final parser-visible bodies, including rewritten classic scripts,

@@ -59,6 +59,24 @@ test("large modules decode in bounded chunks without splitting UTF-8 or merging 
   assert.equal(result.outputBytes, Buffer.byteLength(html));
 });
 
+test("large data entries avoid a second copy unless an import needs the same identity", () => {
+  const entry = 'export const value = "' + "x".repeat(240000) + '";';
+  const page = '<script type="module" src="entry.js"></script>';
+  const direct = build({"index.html": page, "entry.js": entry});
+  const src = /<script type="module" src="([^"]+)"/.exec(direct.html)[1];
+  assert.ok(dataText(src) === entry);
+  assert.equal(direct.html.split(src).length, 2);
+  assert.ok(direct.result.cspSources["script-src"].includes("data:"));
+  for (const backEdge of ['import "./entry.js";', 'export const lazy = () => import("./entry.js");']) {
+    const {html} = build({"index.html": page, "entry.js": 'import "./child.js";' + entry, "child.js": backEdge});
+    const entryUrl = /<script type="module" src="([^"]+)"/.exec(html)[1];
+    const map = mapOf(html);
+    const child = Object.values(map).find(url => url !== entryUrl);
+    const key = /f3d-packed\/[a-f0-9]+/.exec(dataText(child))[0];
+    assert.ok(map[key] === entryUrl);
+  }
+});
+
 test("CSP hashes cover the final parser-visible scripts and styles without changing the host policy", () => {
   const {html, result} = build({
     "index.html": '<head><style>p{background:url("a.png")}</style></head>' +
