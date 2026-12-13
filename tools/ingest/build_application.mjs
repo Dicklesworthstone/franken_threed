@@ -1090,7 +1090,7 @@ export async function buildApplication(entryPath, outDir, options = {}) {
     });
     const ownsInstalledLoaders = createCoreLoaderBuildCheck(
       id => moduleSources.read(id).contentHash,
-      id => resolveLoaderModule("./three.core.js", id),
+      (id, specifier) => resolveLoaderModule(specifier, id),
     );
     const discoverLoaderResources = (source, sourceType, moduleUrl, referrerUrl = moduleUrl) => {
       let ast;

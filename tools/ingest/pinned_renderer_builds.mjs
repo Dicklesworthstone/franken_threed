@@ -24,7 +24,7 @@ export function isPinnedRendererSource(id, code) {
 // Loader discovery also runs during a plain bundle without a prebuilt graph.
 // The verified r186 renderer modules import and re-export one relative core.
 // Check its actual resolution in this importer before using loader semantics.
-export function createCoreLoaderBuildCheck(readHash, resolveCore) {
+export function createCoreLoaderBuildCheck(readHash, resolveImport) {
   const cache = new Map();
   function ownsLoaders(id) {
     if (cache.has(id)) return cache.get(id);
@@ -33,13 +33,48 @@ export function createCoreLoaderBuildCheck(readHash, resolveCore) {
     let verified = readHash(id) === 'sha256:' + BUILDS.get(name);
     if (verified && name !== 'three.core.js') {
       const sibling = new URL('./three.core.js', id).href;
-      verified = resolveCore(id) === sibling && ownsLoaders(sibling);
+      verified = resolveImport(id, './three.core.js') === sibling && ownsLoaders(sibling);
     }
     cache.set(id, verified);
     return verified;
   }
+  // A project-local addon must use the same pinned FileLoader as the host
+  // hooks. Check each import in its own scope, including import-map redirects.
+  const addons = new Map();
+  ownsLoaders.addon = id => {
+    if (!id?.startsWith('file:')) return null;
+    if (addons.has(id)) return addons.get(id);
+    const name = /\/examples\/jsm\/loaders\/(\w+)\.js$/.exec(new URL(id).pathname)?.[1];
+    if (!LOADER_HASHES.has(name)) return null;
+    const result = verifyAddon(id, name) ? name : null;
+    addons.set(id, result);
+    return result;
+  };
+  function verifyAddon(id, name) {
+    if (readHash(id) !== 'sha256:' + LOADER_HASHES.get(name)) return false;
+    const three = resolveImport(id, 'three');
+    if (!three?.startsWith(new URL('../../../build/', id).href) || !ownsLoaders(three)) return false;
+    if (name === 'GLTFLoader') for (const [helper, hash] of GLTF_HELPERS) {
+      const specifier = '../utils/' + helper + '.js';
+      const url = resolveImport(id, specifier);
+      if (url !== new URL(specifier, id).href || readHash(url) !== 'sha256:' + hash ||
+          resolveImport(url, 'three') !== three) return false;
+    }
+    return true;
+  }
   return ownsLoaders;
 }
+
+// Exact r186 source modules in examples/jsm/loaders and examples/jsm/utils.
+const LOADER_HASHES = new Map([
+  ['GLTFLoader', '131c0f78c01d19368ae495caa65b3adaa10487810a36a05bb5901b769a35ac16'],
+  ['FontLoader', 'a8d78ab85e596ef6c274023ee165520000f010011553dbfafe5c966387aca3d8'],
+  ['UltraHDRLoader', 'fd67cf0e861d9f4eeb02e3b5acc62896658edafb6410eb4fc4c178352c0a6971'],
+]);
+const GLTF_HELPERS = new Map([
+  ['BufferGeometryUtils', '9fb63427ce6641fa14fd0baff9cc4d1b5f9c3d85fd084bf2e90e803c44ec1797'],
+  ['SkeletonUtils', 'b1632a703206c3d830de9fcbe515696770d04b71a15ee6b50afa6d2c3298c86f'],
+]);
 
 /** A renderer build owns its internal native calls only when its resolved
  * dependencies are the pinned modules from the same distribution. Keep full

@@ -10,6 +10,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import * as walk from "acorn-walk";
 import { classifyImportType, createDynamicImportClassifier } from "./ast_analyzer.mjs";
 import { isInternalLibraryModule } from "./route_bridge.mjs";
+import { isInspectorExtensionHost } from "./inspector_extension_imports.mjs";
 import { gltfAssetUris } from "./pack_gltf.mjs";
 import { fbxAssetUris } from "./pack_fbx.mjs";
 import { colladaAssetUris } from "./pack_collada.mjs";
@@ -196,7 +197,13 @@ export function createThreeLoaderDiscovery() {
       sources.set(key, options.source);
       emitted.delete(key);
       const found = findThreeLoaderRequests(ast, {...options,
-        onDefaultManagerExposure: () => { defaultManagerExposed = true; options.onDefaultManagerExposure?.(); },
+        onDefaultManagerExposure: () => {
+          // In networked HTML the Inspector can still load user extensions.
+          // Keep the application's authored files available as hints. The
+          // native manager resolves first and unmapped URLs still use HTTP.
+          if (!options.networkedHtml || !isInspectorExtensionHost(options.source)) defaultManagerExposed = true;
+          options.onDefaultManagerExposure?.();
+        },
         onManagerConstructorExposure: () => { managerConstructorExposed = true; options.onManagerConstructorExposure?.(); },
       });
       if (found.length) requests.set(key, {id, requests: found});
@@ -254,8 +261,9 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
       if (resolved === root + `src/loaders/${nodeLoader ? "nodes/" : ""}${loader}.js`)
         members.set(nodeLoader ? "default" : loader, loaderValues.get(loader));
     }
+    const installedAddon = resolved.startsWith(root) ? null : ownsInstalledLoaders?.addon?.(id);
     for (const loader of ADDON_SETTINGS.keys())
-      if (resolved === root + "examples/jsm/Addons.js" ||
+      if (loader === installedAddon || resolved === root + "examples/jsm/Addons.js" ||
           resolved === root + `examples/jsm/loaders/${ADDON_FILES.get(loader) ?? loader + ".js"}`)
         members.set(loader, loaderValues.get(loader));
     const value = members.size ? {members, managerNamespace: members.has("LoadingManager"),

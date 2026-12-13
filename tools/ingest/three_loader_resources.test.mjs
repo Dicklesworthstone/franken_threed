@@ -4,8 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { spawnSync } from "node:child_process";
-import { resolveObjectURL } from "node:buffer";
-import { createContext, runInContext } from "node:vm";
+import { packedModules } from "./fixtures/packed_modules.mjs";
 import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
 import { parse } from "acorn";
@@ -77,28 +76,7 @@ try {
 } catch(error){parentPort.postMessage({ok:false,error:error.stack});}
 `));
 async function execute(html) {
-  let map = /<script type="importmap">([\s\S]*?)<\/script>/.exec(html)?.[1];
-  if (!map) {
-    // Large modules install the map and entry at parser time. Run the emitted
-    // bootstrap and writer for these single-entry fixtures before starting ESM.
-    const context = createContext({Blob, URL, atob, document: {
-      createElement: () => ({}), currentScript: {after(tag) { map = tag.textContent; }, remove() {}},
-      write(tag) { html += tag; },
-    }});
-    for (const [, script] of html.matchAll(/<script>([\s\S]*?)<\/script>/g)) runInContext(script, context);
-  }
-  const imports = JSON.parse(map).imports;
-  let url = /<script type="module" src="([^"]+)"/.exec(html)[1];
-  // Node's Blob registry is thread-local and its ESM loader accepts data:
-  // URLs. Keep aliases identical and byte-equal, distinct modules separate.
-  for (const key of new Set([url, ...Object.values(imports)])) {
-    if (!key.startsWith("blob:")) continue;
-    const blob = resolveObjectURL(key);
-    const target = `data:${blob.type};base64,${Buffer.from(await blob.arrayBuffer()).toString("base64")}#${key}`;
-    URL.revokeObjectURL(key);
-    if (url === key) url = target;
-    for (const name of Object.keys(imports)) if (imports[name] === key) imports[name] = target;
-  }
+  const { imports, url } = await packedModules(html);
   const worker = new Worker(runner, { workerData: { imports, url } });
   let timer, received;
   try {
@@ -1194,6 +1172,58 @@ test("installed Three.js core loaders keep cube faces and file bytes in relocate
   assert.deepEqual(result.result, [true, 6, "installed package"]);
   assert.equal(result.images.length, 6);
   assert.equal(result.requests.length, 1);
+});
+
+test("installed r186 addon loaders carry glTF geometry and fonts through relocation and offline packing", async () => {
+  const points = new Float32Array([0,0,0, 1,0,0, 0,1,0]);
+  const files = {
+    "index.html": '<script type="module" src="./main.mjs"></script>',
+    "main.mjs": `import {GLTFLoader} from 'three/addons/loaders/GLTFLoader.js';
+      import {FontLoader} from 'three/addons/loaders/FontLoader.js';
+      export async function run(){
+        const model = await new GLTFLoader().loadAsync('models/tri.gltf');
+        const font = await new FontLoader().loadAsync('type.json');
+        return [[...model.scene.children[0].geometry.attributes.position.array],font.data.familyName];
+      }`,
+    "models/tri.gltf": JSON.stringify({asset:{version:"2.0"},scene:0,scenes:[{nodes:[0]}],nodes:[{mesh:0}],
+      meshes:[{primitives:[{attributes:{POSITION:0}}]}],buffers:[{uri:"points.bin",byteLength:points.byteLength}],
+      bufferViews:[{buffer:0,byteLength:points.byteLength}],
+      accessors:[{bufferView:0,componentType:5126,count:3,type:"VEC3",min:[0,0,0],max:[1,1,0]}]}),
+    "models/points.bin": Buffer.from(points.buffer), "type.json": '{"familyName":"embedded"}',
+  };
+  for (const name of ["package.json","build/three.module.js","build/three.core.js",
+    "examples/jsm/loaders/GLTFLoader.js","examples/jsm/loaders/FontLoader.js",
+    "examples/jsm/utils/BufferGeometryUtils.js","examples/jsm/utils/SkeletonUtils.js"])
+    files["node_modules/three/"+name] = fs.readFileSync(new URL("../"+name,core));
+  const f = fixture(files);
+  await buildApplication(f.entry,f.out,{prepareStandaloneLoaders:true});
+  for (const name of ["models/tri.gltf","models/points.bin","type.json"])
+    assert.deepEqual(fs.readFileSync(path.join(f.out,name)),Buffer.from(files[name]));
+  packHtml(path.join(f.out,"index.html"),f.packed);
+  fs.renameSync(path.dirname(f.entry),path.join(f.root,"source-unavailable"));
+  fs.renameSync(f.out,path.join(f.root,"build-unavailable"));
+  const result = await execute(fs.readFileSync(f.packed,"utf8"));
+  assert.equal(result.ok,true,result.error?.slice(0,400));
+  assert.deepEqual(result.result,[[...points],"embedded"]);
+  assert.equal(result.requests.length,3);
+
+  // An altered addon or a redirected helper must not disqualify the
+  // independent, unmodified UltraHDR loader used by the fluid example.
+  const sky = fs.readFileSync(new URL("../examples/textures/equirectangular/royal_esplanade_2k.hdr.jpg",core));
+  const redirected = fixture({...files,
+    "index.html": '<script type="importmap">{"imports":{"./node_modules/three/examples/jsm/utils/SkeletonUtils.js":"./custom.mjs"}}</script>'+files["index.html"],
+    "main.mjs": files["main.mjs"] + `
+      import {UltraHDRLoader} from 'three/addons/loaders/UltraHDRLoader.js';
+      new UltraHDRLoader().setPath('textures/').loadAsync('sky.hdr.jpg');`,
+    "textures/sky.hdr.jpg": sky,
+    "node_modules/three/examples/jsm/loaders/UltraHDRLoader.js": fs.readFileSync(new URL("../examples/jsm/loaders/UltraHDRLoader.js",core)),
+    "custom.mjs": files["node_modules/three/examples/jsm/utils/SkeletonUtils.js"],
+    "node_modules/three/examples/jsm/loaders/FontLoader.js": files["node_modules/three/examples/jsm/loaders/FontLoader.js"]+"\n// changed",
+  });
+  await buildApplication(redirected.entry,redirected.out);
+  assert.equal(fs.existsSync(path.join(redirected.out,"models/tri.gltf")),false);
+  assert.equal(fs.existsSync(path.join(redirected.out,"type.json")),false);
+  assert.deepEqual(fs.readFileSync(path.join(redirected.out,"textures/sky.hdr.jpg")),sky);
 });
 
 test("host-call transformation requires both pinned module identity and exact source bytes", () => {

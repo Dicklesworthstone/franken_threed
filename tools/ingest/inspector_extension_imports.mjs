@@ -7,7 +7,16 @@ import {createHash} from 'node:crypto';
 import * as walk from 'acorn-walk';
 
 const SETTINGS = '6f5926044e50465c596159b007bc399887f83bc9b7d0d38016f0eea56341ca09';
+const TSL_GRAPH_LOADER = '5d74d955f89b60ba2834ffad2d73f4ddb7227a25e0df105c0bfb288328538ef8';
 const property = (node, name) => node?.type === 'MemberExpression' && !node.computed && node.property.name === name;
+
+// Settings imports live extensions and TSLGraphLoader passes the Three
+// namespace to user graphs. Neither installs its own manager URL modifier.
+export function isInspectorExtensionHost(code) {
+  if (typeof code !== 'string') return false;
+  const hash = createHash('sha256').update(code).digest('hex');
+  return hash === SETTINGS || hash === TSL_GRAPH_LOADER;
+}
 
 export function verifiedInspectorExtensionImports(code, ast) {
   const imports = new Map();

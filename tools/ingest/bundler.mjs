@@ -165,7 +165,7 @@ export function f3dRollupPlugin(options = {}) {
   });
   const ownsInstalledLoaders = createCoreLoaderBuildCheck(
     id => moduleSources.read(id).contentHash,
-    id => resolveModuleSpecifier('./three.core.js', id, importMap, {
+    (id, specifier) => resolveModuleSpecifier(specifier, id, importMap, {
       target, mapBaseUrl, documentRoot, packageRootUrl: options.packageRootUrl, _moduleSources: moduleSources,
     }),
   );
@@ -212,6 +212,7 @@ export function f3dRollupPlugin(options = {}) {
           ["ExportNamedDeclaration", "ExportAllDeclaration"].includes(node.type) && node.source))) {
       const discover = (unconsumedEntry = false) => loaderDiscovery.add(ast, {
         unconsumedEntry,
+        networkedHtml: options.networkedImports && options.prepareStandaloneLoaders,
         ownsInstalledLoaders, moduleUrl: id, source: code, resolveImportedString: importedStrings(referrerUrl),
         resolveModule: (specifier) => resolveModuleSpecifier(specifier, referrerUrl, importMap, {
           target, mapBaseUrl, documentRoot, packageRootUrl: options.packageRootUrl, _moduleSources: moduleSources,

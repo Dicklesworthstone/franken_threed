@@ -9,7 +9,8 @@ import { pathToFileURL } from "node:url";
 import { parse } from "acorn";
 import { buildApplication } from "./build_application.mjs";
 import { packHtml } from "./pack_html.mjs";
-import { collectThreeLoaderAssets, findThreeLoaderRequests } from "./three_loader_assets.mjs";
+import { packedModules } from "./fixtures/packed_modules.mjs";
+import { collectThreeLoaderAssets, createThreeLoaderDiscovery, findThreeLoaderRequests } from "./three_loader_assets.mjs";
 import { createImportedStringResolver } from "./module_string_constants.mjs";
 import { fbxResources, fbxPixel } from "./fixtures/fbx_resources.mjs";
 import { colladaAssetUris } from "./pack_collada.mjs";
@@ -767,6 +768,29 @@ function fixture(files) {
   return root;
 }
 
+test("only the pinned Inspector in networked HTML can keep asset hints across live extension imports", () => {
+  const hosts = ["tabs/Settings.js", "extensions/tsl-graph/TSLGraphLoader.js"].map(name =>
+    fs.readFileSync(new URL("examples/jsm/inspector/" + name, rootUrl), "utf8"));
+  function assets(networkedHtml, modules) {
+    const discovery = createThreeLoaderDiscovery();
+    const app = "import {FileLoader} from 'three'; new FileLoader().load('scene.bin');";
+    for (const [i, source] of [app, ...modules].entries()) {
+      discovery.add(parse(source, {ecmaVersion: "latest", sourceType: "module"}), {
+        source, networkedHtml, moduleUrl: rootUrl + i + ".js",
+        resolveModule: specifier => specifier === "three" ? coreUrl : specifier,
+      });
+    }
+    return discovery.entries().flatMap(entry => entry.requests.map(request => request.url));
+  }
+  assert.deepEqual(assets(true, hosts), ["scene.bin"]);
+  for (const host of hosts) {
+    assert.deepEqual(assets(false, [host]), []);
+    assert.deepEqual(assets(true, [host + "\n// altered"]), []);
+  }
+  assert.deepEqual(assets(true, [...hosts, "import(pluginUrl)"]), []);
+  assert.deepEqual(assets(true, ["import {DefaultLoadingManager as m} from 'three'; m.setURLModifier(change);", ...hosts]), []);
+});
+
 test("UltraHDR bytes survive relocated networked and packed application builds", async () => {
   const bytes = fs.readFileSync(new URL("examples/textures/equirectangular/royal_esplanade_2k.hdr.jpg", rootUrl));
   const logicalUrl = "textures/equirectangular/sky%20%23.hdr.jpg?version=2#environment";
@@ -794,7 +818,7 @@ test("UltraHDR bytes survive relocated networked and packed application builds",
   const resources = fs.readFileSync(path.join(standalone.outDir, "f3d-loader-resources.mjs"), "utf8");
   assert.ok(resources.includes(logicalUrl.slice(0, logicalUrl.indexOf("#"))));
   const html = fs.readFileSync(packedFile, "utf8");
-  const imports = JSON.parse(/<script type="importmap">([\s\S]*?)<\/script>/.exec(html)[1]).imports;
+  const { imports } = await packedModules(html);
   const embedded = Object.values(imports).find(url =>
     Buffer.from(url.split(",")[1].split("#")[0], "base64").toString() === resources);
   assert.ok(embedded, "the source loader's finite resource resolver survives packing");
@@ -1215,8 +1239,7 @@ test("rooted nested-page loaders retain imported resource configuration after si
       skip: typeof nodeModule.registerHooks !== "function",
     }, async () => {
       const html = fs.readFileSync(packedFile, "utf8");
-      const imports = JSON.parse(/<script type="importmap">([\s\S]*?)<\/script>/.exec(html)[1]).imports;
-      const moduleUrl = /<script[^>]*type="module"[^>]*src="([^"]+)"/.exec(html)[1];
+      const { imports, url: moduleUrl } = await packedModules(html);
       const hooks = nodeModule.registerHooks({resolve(specifier, context, next) { return next(imports[specifier] ?? specifier, context); }});
       document.URL = document.baseURI = origin + "/relocated/to/a/different/depth/scene.html";
       try {
@@ -1281,7 +1304,7 @@ test("configured source codec bytes and glTF sidecars retain document paths thro
     const packed = path.join(root, "packed.html");
     packHtml(path.join(built.outDir, built.htmlFile), packed);
     const html = fs.readFileSync(packed, "utf8");
-    const imports = JSON.parse(/<script type="importmap">([\s\S]*?)<\/script>/.exec(html)[1]).imports;
+    const { imports } = await packedModules(html);
     const embedded = Object.values(imports).map(url => Buffer.from(url.split(",")[1].split("#")[0], "base64").toString());
     assert.ok(embedded.includes(helper), "the exact native codec-worker/resource runtime survives packing");
   }
