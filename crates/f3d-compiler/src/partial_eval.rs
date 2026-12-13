@@ -108,6 +108,7 @@ impl CounterClass {
             | ObjectShape::Mesh
             | ObjectShape::InstancedMesh
             | ObjectShape::Camera
+            | ObjectShape::Light { .. }
             | ObjectShape::MarchingCubes { .. } => Some(Self::Object3D),
             ObjectShape::Material => Some(Self::Material),
             ObjectShape::BufferGeometry => Some(Self::BufferGeometry),

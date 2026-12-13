@@ -10,7 +10,8 @@ use std::collections::BTreeMap;
 
 use f3d_compiler::{
     BuildArtifactManifest, BuildUnitCache, BuildUnitKind, BuildUnitSpec, CacheHitStatus,
-    SemanticBuildInputs, derive_unit_cache_key, hash_bytes_hex128, verify_deterministic_rebuild,
+    SemanticBuildInputs, VisualPresetMode, derive_unit_cache_key, hash_bytes_hex128,
+    verify_deterministic_rebuild,
 };
 
 fn base_inputs() -> SemanticBuildInputs {
@@ -23,6 +24,7 @@ fn base_inputs() -> SemanticBuildInputs {
         toolchain: "nightly-2026-08-31".into(),
         target_features: vec!["simd128".into(), "bulk-memory".into()],
         abi_layout_version: "abi-v1.0".into(),
+        visual_preset: VisualPresetMode::Parity,
         shader_options,
         admission_profile: "forced-new-backend".into(),
         module_graph_hash: "modgraph-h1-aaaa".into(),
@@ -71,6 +73,11 @@ fn t10_6_every_semantic_input_changes_key_and_feature_order_is_canonical() {
         ("abi_layout_version", {
             let mut x = inputs.clone();
             x.abi_layout_version = "abi-v2.0".into();
+            x
+        }),
+        ("visual_preset", {
+            let mut x = inputs.clone();
+            x.visual_preset = VisualPresetMode::Studio;
             x
         }),
         ("shader_options", {
@@ -243,4 +250,104 @@ fn t10_6_deterministic_rebuild_verifier_accepts_identical_and_flags_drift() {
     assert!(!bad.deterministic);
     assert_eq!(bad.mismatches.len(), 1);
     assert_eq!(bad.mismatches[0].artifact_path, "dist/h1.html");
+}
+
+#[test]
+fn t_vq2_26_build_cache_isolates_parity_studio_cinematic_with_100pct_repeat_hits() {
+    let mut cache = BuildUnitCache::new();
+    let unit_mat = BuildUnitSpec {
+        kind: BuildUnitKind::MaterialVariantWgsl,
+        unit_id: "material:hero_pbr".into(),
+        unit_content_hash: "mat-hash-1".into(),
+    };
+    let unit_asset = BuildUnitSpec {
+        kind: BuildUnitKind::PreprocessedAsset,
+        unit_id: "asset:brick.glb".into(),
+        unit_content_hash: "asset-hash-1".into(),
+    };
+    let unit_env = BuildUnitSpec {
+        kind: BuildUnitKind::ApplicationEnvelope,
+        unit_id: "app:gallery".into(),
+        unit_content_hash: "env-hash-1".into(),
+    };
+
+    let mut parity = base_inputs();
+    parity.visual_preset = VisualPresetMode::Parity;
+    let mut studio = base_inputs();
+    studio.visual_preset = VisualPresetMode::Studio;
+    let mut cinematic = base_inputs();
+    cinematic.visual_preset = VisualPresetMode::Cinematic;
+
+    let mut keys = Vec::new();
+    for (preset_idx, inp) in [&parity, &studio, &cinematic].iter().enumerate() {
+        let (m, ev_m) = cache.get_or_build(inp, &unit_mat, || format!("wgsl-{preset_idx}").into_bytes());
+        let (a, ev_a) = cache.get_or_build(inp, &unit_asset, || format!("asset-{preset_idx}").into_bytes());
+        let (e, ev_e) = cache.get_or_build(inp, &unit_env, || format!("env-{preset_idx}").into_bytes());
+        assert_eq!(ev_m.status, CacheHitStatus::Miss);
+        assert_eq!(ev_a.status, CacheHitStatus::Miss);
+        assert_eq!(ev_e.status, CacheHitStatus::Miss);
+        if preset_idx > 0 {
+            assert!(
+                ev_m.reason.contains("visual_preset_changed"),
+                "expected visual_preset_changed miss reason, got {}",
+                ev_m.reason
+            );
+        }
+        keys.push((m.key, a.key, e.key));
+    }
+    // All 3 presets produce completely distinct keys across every unit kind:
+    assert_ne!(keys[0].0, keys[1].0);
+    assert_ne!(keys[1].0, keys[2].0);
+    assert_ne!(keys[0].0, keys[2].0);
+    assert_ne!(keys[0].1, keys[1].1);
+    assert_ne!(keys[1].2, keys[2].2);
+
+    // Repeat builds across all 3 presets hit 100% of cached entries with zero rebuilds:
+    for inp in [&parity, &studio, &cinematic] {
+        for u in [&unit_mat, &unit_asset, &unit_env] {
+            let (_, ev) = cache.get_or_build(inp, u, || panic!("repeat preset build must hit cache"));
+            assert_eq!(ev.status, CacheHitStatus::Hit);
+        }
+    }
+}
+
+#[test]
+fn t_vq2_18_channel_a_f3gi_cache_hits_100pct_across_code_and_shader_edits() {
+    let mut cache = BuildUnitCache::new();
+    let f3gi_unit = BuildUnitSpec {
+        kind: BuildUnitKind::PreprocessedAsset,
+        unit_id: "f3gi:models/alcove.glb".into(),
+        unit_content_hash: "f3gi.v1:vtx:spp=64:geom=0123456789abcdef0123456789abcdef".into(),
+    };
+    let mut studio = base_inputs();
+    studio.visual_preset = VisualPresetMode::Studio;
+
+    let (first, ev0) = cache.get_or_build(&studio, &f3gi_unit, || b"F3GI-v1-studio-payload".to_vec());
+    assert_eq!(ev0.status, CacheHitStatus::Miss);
+
+    // Camera/light/shader-option edits MUST hit 100% cache for PreprocessedAsset F3GI!
+    let mut after_script_and_shader_edit = studio.clone();
+    after_script_and_shader_edit
+        .shader_options
+        .insert("lighting_rig".into(), "night_moon".into());
+    after_script_and_shader_edit.toolchain = "nightly-2026-06-01".into();
+    let (second, ev1) = cache.get_or_build(&after_script_and_shader_edit, &f3gi_unit, || {
+        panic!("F3GI PreprocessedAsset must hit 100% cache across script/shader edits")
+    });
+    assert_eq!(ev1.status, CacheHitStatus::Hit);
+    assert_eq!(first.key, second.key);
+
+    // Switching preset to Cinematic or changing bake sample count cleanly invalidates!
+    let mut cinematic = studio.clone();
+    cinematic.visual_preset = VisualPresetMode::Cinematic;
+    let f3gi_cinematic = BuildUnitSpec {
+        kind: BuildUnitKind::PreprocessedAsset,
+        unit_id: "f3gi:models/alcove.glb".into(),
+        unit_content_hash: "f3gi.v1:vtx:spp=128:geom=0123456789abcdef0123456789abcdef".into(),
+    };
+    let (third, ev2) = cache.get_or_build(&cinematic, &f3gi_cinematic, || {
+        b"F3GI-v1-cinematic-payload".to_vec()
+    });
+    assert_eq!(ev2.status, CacheHitStatus::Miss);
+    assert_ne!(first.key, third.key);
 }

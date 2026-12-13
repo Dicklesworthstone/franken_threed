@@ -17,8 +17,8 @@ use f3d_core::error::SourceSpan;
 use f3d_core::ownership::{Author, OwnerMode};
 
 use crate::ir::{
-    EffectKind, ExprId, ExprKind, FunctionId, NumericOp, ObjectId, ObjectShape, ObservationId,
-    ObservationKind, PropertyId, SemanticIr, StmtId, StmtKind,
+    EffectKind, ExprId, ExprKind, FunctionId, LightKind, NumericOp, ObjectId, ObjectShape,
+    ObservationId, ObservationKind, PropertyId, SemanticIr, StmtId, StmtKind,
 };
 
 const MAX_AST_WALK_DEPTH: usize = 64;
@@ -264,6 +264,7 @@ fn is_admissible_loop_shape(shape: &ObjectShape) -> bool {
             | ObjectShape::Group
             | ObjectShape::Mesh
             | ObjectShape::InstancedMesh
+            | ObjectShape::Light { .. }
             | ObjectShape::BufferAttribute
             | ObjectShape::MarchingCubes {
                 pinned_unmodified: true
@@ -1011,6 +1012,7 @@ pub fn analyze_islands(ir: &mut SemanticIr) -> IslandAnalysisReport {
     for (oid, obj) in ir.objects.iter() {
         let region = match obj.shape {
             ObjectShape::MarchingCubes { .. } => String::from("marching_cubes_field"),
+            ObjectShape::Light { .. } => String::from("light_state"),
             ObjectShape::Object3D
             | ObjectShape::Group
             | ObjectShape::Mesh
@@ -1054,4 +1056,80 @@ pub fn analyze_islands(ir: &mut SemanticIr) -> IslandAnalysisReport {
         refused_count,
         ownership_table,
     }
+}
+
+/// Static vs. dynamically mutated classification of a scene [`ObjectShape::Light`]
+/// for build-time shadow/receiver pipeline precompilation (`F3D-VQ2.26`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct LightClassification {
+    /// IR object handle of the light.
+    pub object: ObjectId,
+    /// Source binding or diagnostic name of the light.
+    pub name: String,
+    /// Recognized Three.js light kind.
+    pub kind: LightKind,
+    /// True when static setup or observed property writes mark this light as shadow-casting.
+    pub casts_shadow: bool,
+    /// True when no mutator, property write, alias, proxy, or escape modifies the light at runtime.
+    pub is_static: bool,
+    /// Sorted unique list of mutated property names observed across analyzed functions.
+    pub mutated_properties: Vec<String>,
+}
+
+/// Classifies every [`ObjectShape::Light`] in `ir` as static vs. dynamically mutated
+/// using the mutator and property-write records gathered by [`analyze_islands`].
+#[must_use]
+pub fn classify_scene_lights(
+    ir: &SemanticIr,
+    report: &IslandAnalysisReport,
+) -> Vec<LightClassification> {
+    let mut out = Vec::new();
+    for (oid, obj) in ir.objects.iter() {
+        let ObjectShape::Light { kind, casts_shadow } = obj.shape else {
+            continue;
+        };
+        let mut mutated_properties: Vec<String> = Vec::new();
+        let mut has_mutator = false;
+        let mut writes_cast_shadow = false;
+        for cand in &report.candidates {
+            for w in &cand.answers.covered_writes {
+                if w.object == oid {
+                    has_mutator = true;
+                    if w.property_path == "castShadow" {
+                        writes_cast_shadow = true;
+                    }
+                    push_unique(&mut mutated_properties, w.property_path.clone());
+                }
+            }
+            for m in &cand.answers.mutators {
+                if m.object == oid {
+                    has_mutator = true;
+                    if let Some(pid) = m.property {
+                        if let Some(prop) = ir.properties.get(pid) {
+                            if prop.path == "castShadow" {
+                                writes_cast_shadow = true;
+                            }
+                            push_unique(&mut mutated_properties, prop.path.clone());
+                        }
+                    }
+                }
+            }
+        }
+        mutated_properties.sort();
+        let is_static = !has_mutator
+            && !obj.escaped
+            && !obj.has_captured_alias
+            && !obj.has_replaced_method
+            && !obj.is_proxy_wrapped;
+        out.push(LightClassification {
+            object: oid,
+            name: obj.name.clone(),
+            kind,
+            casts_shadow: (casts_shadow || writes_cast_shadow) && kind.supports_shadows(),
+            is_static,
+            mutated_properties,
+        });
+    }
+    out
 }

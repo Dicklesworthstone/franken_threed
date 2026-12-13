@@ -352,7 +352,7 @@ mod tests {
             .union(MaterialFeatureFlags::VERTEX_COLORS)
             .union(MaterialFeatureFlags::INSTANCING);
         let full = emit_specialized_pbr_wgsl(full_flags, &limits).unwrap();
-        assert!(full.wgsl.contains("out.world_tangent = input.tangent;"));
+        assert!(full.wgsl.contains("out.world_tangent = vec4<f32>(normalize(t_world), input.tangent.w);"));
         assert!(full.wgsl.contains("textureSample(normal_map, normal_sampler"));
         assert!(full.wgsl.contains("out.vertex_color = input.color;"));
         assert!(full.wgsl.contains("out.instance_id = input.instance_index;"));

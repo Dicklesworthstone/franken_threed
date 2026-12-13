@@ -132,6 +132,60 @@ impl<Id, T> IrArena<Id, T> {
     }
 }
 
+/// Recognized Three.js r186 light category for static/dynamic light & shadow-receiver analysis.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum LightKind {
+    /// `THREE.DirectionalLight`
+    Directional,
+    /// `THREE.PointLight`
+    Point,
+    /// `THREE.SpotLight`
+    Spot,
+    /// `THREE.HemisphereLight`
+    Hemisphere,
+    /// `THREE.AmbientLight`
+    Ambient,
+    /// `THREE.RectAreaLight`
+    RectArea,
+    /// Other/subclass `THREE.Light`
+    Other,
+}
+
+impl LightKind {
+    /// Canonical lowercase name for diagnostics and build reports.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Directional => "directional",
+            Self::Point => "point",
+            Self::Spot => "spot",
+            Self::Hemisphere => "hemisphere",
+            Self::Ambient => "ambient",
+            Self::RectArea => "rect_area",
+            Self::Other => "other",
+        }
+    }
+
+    /// True when this light type can cast directional/projected shadow maps in Three.js r186.
+    pub const fn supports_shadows(self) -> bool {
+        matches!(self, Self::Directional | Self::Spot | Self::Point)
+    }
+
+    /// Classifies an imported Three.js symbol name into a [`LightKind`], if it is a light class.
+    pub fn from_three_symbol(symbol: &str) -> Option<Self> {
+        match symbol {
+            "DirectionalLight" => Some(Self::Directional),
+            "PointLight" => Some(Self::Point),
+            "SpotLight" => Some(Self::Spot),
+            "HemisphereLight" => Some(Self::Hemisphere),
+            "AmbientLight" => Some(Self::Ambient),
+            "RectAreaLight" => Some(Self::RectArea),
+            "Light" => Some(Self::Other),
+            _ => None,
+        }
+    }
+}
+
 /// Recognized Three.js r186 object shape or opaque JS object.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -148,6 +202,13 @@ pub enum ObjectShape {
     InstancedMesh,
     /// `THREE.Camera` / `PerspectiveCamera` / `OrthographicCamera`
     Camera,
+    /// `THREE.Light` family (`DirectionalLight`, `PointLight`, `SpotLight`, `HemisphereLight`, etc.).
+    Light {
+        /// Recognized light category.
+        kind: LightKind,
+        /// True when static AST analysis observes `castShadow = true` (or explicit shadow-caster setup).
+        casts_shadow: bool,
+    },
     /// `THREE.Material` family
     Material,
     /// `THREE.BufferGeometry` / `THREE.BufferAttribute`
@@ -190,6 +251,7 @@ impl ObjectShape {
                 | Self::Mesh
                 | Self::InstancedMesh
                 | Self::Camera
+                | Self::Light { .. }
                 | Self::Material
                 | Self::BufferGeometry
                 | Self::Texture
@@ -208,6 +270,34 @@ impl ObjectShape {
             Self::Mesh => "Mesh",
             Self::InstancedMesh => "InstancedMesh",
             Self::Camera => "Camera",
+            Self::Light {
+                kind: LightKind::Directional,
+                ..
+            } => "Light(Directional)",
+            Self::Light {
+                kind: LightKind::Point,
+                ..
+            } => "Light(Point)",
+            Self::Light {
+                kind: LightKind::Spot,
+                ..
+            } => "Light(Spot)",
+            Self::Light {
+                kind: LightKind::Hemisphere,
+                ..
+            } => "Light(Hemisphere)",
+            Self::Light {
+                kind: LightKind::Ambient,
+                ..
+            } => "Light(Ambient)",
+            Self::Light {
+                kind: LightKind::RectArea,
+                ..
+            } => "Light(RectArea)",
+            Self::Light {
+                kind: LightKind::Other,
+                ..
+            } => "Light(Other)",
             Self::Material => "Material",
             Self::BufferAttribute => "BufferAttribute",
             Self::BufferGeometry => "BufferGeometry",

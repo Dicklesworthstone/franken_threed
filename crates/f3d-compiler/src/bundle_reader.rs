@@ -14,8 +14,8 @@ use f3d_core::error::SourceSpan;
 use f3d_core::ownership::OwnerMode;
 
 use crate::ir::{
-    EffectKind, ForceWebGlState, IrEffect, IrImport, IrModule, IrObject, ModuleId, ObjectShape,
-    RendererSite, SemanticIr, file_span,
+    EffectKind, ForceWebGlState, IrEffect, IrImport, IrModule, IrObject, LightKind, ModuleId,
+    ObjectShape, RendererSite, SemanticIr, file_span,
 };
 
 /// Expected schema version emitted by `tools/ingest/cli.mjs` (`04.1`).
@@ -443,6 +443,25 @@ pub fn read_ingested_bundle_value(
                         is_proxy_wrapped: false,
                         span: span.clone(),
                     });
+                } else if !is_pinned_upstream_library_module(key) {
+                    for (local, imported) in &bindings {
+                        if let Some(kind) = LightKind::from_three_symbol(imported) {
+                            let _ = ir.objects.push(IrObject {
+                                name: local.clone(),
+                                module: mid,
+                                shape: ObjectShape::Light {
+                                    kind,
+                                    casts_shadow: false,
+                                },
+                                owner_mode: OwnerMode::Js,
+                                escaped: false,
+                                has_captured_alias: false,
+                                has_replaced_method: false,
+                                is_proxy_wrapped: false,
+                                span: span.clone(),
+                            });
+                        }
+                    }
                 }
 
                 parsed_imports.push(IrImport {

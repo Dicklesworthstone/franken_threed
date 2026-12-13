@@ -359,6 +359,7 @@ fn run_effect_analysis(ir: &mut SemanticIr) -> (bool, String) {
                         ObjectShape::Object3D
                             | ObjectShape::Mesh
                             | ObjectShape::InstancedMesh
+                            | ObjectShape::Light { .. }
                             | ObjectShape::WebGPURenderer
                             | ObjectShape::WebGLRenderer
                     )

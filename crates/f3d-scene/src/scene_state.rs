@@ -1,5 +1,6 @@
 //! Packed SoA scene transform graph with dirty-root bitsets and sparse GPU deltas.
 
+use alloc::collections::BTreeSet;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
@@ -121,6 +122,8 @@ pub struct SceneState {
     world_dirty: Vec<u64>,
     gpu_dirty: Vec<u64>,
     moved_since_snapshot: Vec<u64>,
+    // Sparse index of touched words. Keep slot order for packed GPU records.
+    motion_words: BTreeSet<usize>,
     static_nodes: Vec<u64>,
     static_shadow_dirty: bool,
 
@@ -164,6 +167,7 @@ impl SceneState {
             world_dirty: Vec::new(),
             gpu_dirty: Vec::new(),
             moved_since_snapshot: Vec::new(),
+            motion_words: BTreeSet::new(),
             static_nodes: Vec::new(),
             static_shadow_dirty: true,
             cpu_versions: Vec::new(),
@@ -198,6 +202,7 @@ impl SceneState {
             world_dirty: Vec::with_capacity(words),
             gpu_dirty: Vec::with_capacity(words),
             moved_since_snapshot: Vec::with_capacity(words),
+            motion_words: BTreeSet::new(),
             static_nodes: Vec::with_capacity(words),
             static_shadow_dirty: true,
             cpu_versions: Vec::with_capacity(capacity),
@@ -436,17 +441,15 @@ impl SceneState {
     /// Snapshots current world matrices into `prev_world_matrices` at a frame
     /// boundary and clears `moved_since_snapshot`.
     pub fn snapshot_previous_transforms(&mut self) {
-        for slot in 0..self.alive.len() {
-            if !self.alive[slot] {
-                continue;
-            }
-            if !self.has_prev_snapshot[slot] || test_bit(&self.moved_since_snapshot, slot) {
+        // First propagation seeds new slots. Removal clears their bit before
+        // reuse, so a snapshot cannot publish an unpropagated identity matrix.
+        for index in core::mem::take(&mut self.motion_words) {
+            let mut word = core::mem::take(&mut self.moved_since_snapshot[index]);
+            while word != 0 {
+                let slot = index * 64 + word.trailing_zeros() as usize;
                 self.prev_world_matrices[slot] = self.world_matrices[slot];
-                self.has_prev_snapshot[slot] = true;
+                word &= word - 1;
             }
-        }
-        for w in &mut self.moved_since_snapshot {
-            *w = 0;
         }
     }
 
@@ -488,12 +491,9 @@ impl SceneState {
     /// [`SceneState::snapshot_previous_transforms`] boundary.
     #[must_use]
     pub fn any_dynamic_moved(&self) -> bool {
-        for (moved_w, static_w) in self.moved_since_snapshot.iter().zip(self.static_nodes.iter()) {
-            if (*moved_w & !*static_w) != 0 {
-                return true;
-            }
-        }
-        false
+        self.motion_words
+            .iter()
+            .any(|&i| self.moved_since_snapshot[i] & !self.static_nodes[i] != 0)
     }
 
     /// Reads the cached world bounding sphere for `handle`.
@@ -626,8 +626,18 @@ impl SceneState {
                     // so spawning does not create a spurious first-frame velocity jump.
                     self.prev_world_matrices[slot] = world_mat;
                     self.has_prev_snapshot[slot] = true;
-                } else {
+                } else if !crate::hierarchy::same_bits(
+                    &self.prev_world_matrices[slot],
+                    &world_mat.elements,
+                ) {
+                    if self.moved_since_snapshot[slot / 64] == 0 {
+                        self.motion_words.insert(slot / 64);
+                    }
                     set_bit(&mut self.moved_since_snapshot, slot);
+                } else {
+                    // A visibility/bounds edit or a transform restored within
+                    // the frame still needs propagation, but has zero velocity.
+                    clear_bit(&mut self.moved_since_snapshot, slot);
                 }
                 if test_bit(&self.static_nodes, slot) {
                     self.static_shadow_dirty = true;
@@ -681,8 +691,8 @@ impl SceneState {
     /// slot whose world transform changed since [`SceneState::snapshot_previous_transforms`].
     pub fn collect_moved_affine_pairs(&self) -> Result<Vec<MotionAffineRecord>, SceneError> {
         let mut records = Vec::new();
-        for (word_idx, &word_val) in self.moved_since_snapshot.iter().enumerate() {
-            let mut word = word_val;
+        for &word_idx in &self.motion_words {
+            let mut word = self.moved_since_snapshot[word_idx];
             while word != 0 {
                 let bit = word.trailing_zeros() as usize;
                 let slot = word_idx * 64 + bit;
@@ -711,6 +721,31 @@ impl SceneState {
             }
         }
         Ok(records)
+    }
+
+    /// Two consecutive 48-byte AffineRows per slot, current then previous.
+    /// The caller keeps the slot indices and versions in the same record order.
+    pub fn serialize_motion_affine_pairs(pairs: &[MotionAffineRecord]) -> Vec<u8> {
+        let stride = 2 * AFFINE_ROWS_BYTES;
+        let mut out = vec![0; pairs.len() * stride];
+        for (pair, bytes) in pairs.iter().zip(out.chunks_exact_mut(stride)) {
+            let (current, previous) = bytes.split_at_mut(AFFINE_ROWS_BYTES);
+            let _ = pair.current.write_to_slice(current);
+            let _ = pair.previous.write_to_slice(previous);
+        }
+        out
+    }
+
+    /// A single host transfer, with the GPU-ready pairs first and one ordered
+    /// little-endian u32 slot per pair at the end. Reading never advances history.
+    pub fn pack_moved_affines(&self) -> Result<Vec<u8>, SceneError> {
+        let pairs = self.collect_moved_affine_pairs()?;
+        let mut bytes = Self::serialize_motion_affine_pairs(&pairs);
+        bytes.reserve_exact(pairs.len() * 4);
+        for pair in pairs {
+            bytes.extend_from_slice(&pair.slot.to_le_bytes());
+        }
+        Ok(bytes)
     }
 
     /// Serializes a slice of [`AffineDeltaRecord`] entries into tightly packed
@@ -930,6 +965,51 @@ mod tests {
         scene.propagate_transforms().unwrap();
         assert!(!scene.is_world_visible(root).unwrap());
         assert!(!scene.is_world_visible(child).unwrap());
+    }
+
+    #[test]
+    fn motion_tracks_world_changes_across_sparse_words_and_slot_reuse() {
+        let mut scene = SceneState::new();
+        let nodes: Vec<_> = (0..130).map(|_| scene.insert_node(None).unwrap()).collect();
+        let child = scene.insert_node(Some(nodes[0])).unwrap();
+        scene.snapshot_previous_transforms();
+        scene
+            .set_position(nodes[0], Vector3::new(1.0, 0.0, 0.0))
+            .unwrap();
+        scene.propagate_transforms().unwrap();
+        scene.set_visible(nodes[0], false).unwrap();
+        scene
+            .set_local_bound(nodes[65], Sphere::new(VEC3_ZERO, 1.0))
+            .unwrap();
+        scene.propagate_transforms().unwrap();
+        assert!(scene.motion_words.is_empty());
+        assert!(!scene.any_dynamic_moved());
+        scene.set_position(nodes[129], VEC3_ONE).unwrap();
+        scene.propagate_transforms().unwrap();
+        scene
+            .set_position(nodes[0], Vector3::new(3.0, 0.0, 0.0))
+            .unwrap();
+        scene.propagate_transforms().unwrap();
+        assert_eq!(scene.motion_words.len(), 2);
+        scene.remove_node(nodes[129]).unwrap();
+        let fresh = scene.insert_node(None).unwrap();
+        let pairs = scene.collect_moved_affine_pairs().unwrap();
+        assert_eq!(pairs.iter().map(|p| p.slot).collect::<Vec<_>>(), [0, 130]);
+        let bytes = SceneState::serialize_motion_affine_pairs(&pairs);
+        assert_eq!(bytes.len(), 192);
+        let packet = scene.pack_moved_affines().unwrap();
+        assert_eq!(packet[..192], bytes);
+        assert_eq!(packet[192..], [0, 0, 0, 0, 130, 0, 0, 0]);
+        for base in [0, 96] {
+            assert_eq!(bytes[base + 12..base + 16], 3.0f32.to_le_bytes());
+            assert_eq!(bytes[base + 60..base + 64], 1.0f32.to_le_bytes());
+        }
+        scene.snapshot_previous_transforms();
+        assert!(scene.motion_words.is_empty());
+        assert_eq!(scene.prev_world_matrix(child).unwrap().elements[12], 3.0);
+        scene.set_position(fresh, VEC3_ONE).unwrap();
+        scene.propagate_transforms().unwrap();
+        assert!(!scene.has_moved_since_snapshot(fresh).unwrap());
     }
 
     #[test]

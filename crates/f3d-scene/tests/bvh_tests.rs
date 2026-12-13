@@ -393,3 +393,42 @@ fn non_unit_ray_interval_and_invalid_refit_or_nan_triangle_bounds_stay_sound() {
         vec![77]
     );
 }
+
+#[test]
+fn triangle_bvh_any_hit_matches_intersect_ray_across_100_random_rays() {
+    let mut rng = XorShift64(0xF3D0_1800_ABCD_EF01);
+    let mut prims = Vec::with_capacity(64);
+    for i in 0..64u32 {
+        let cx = rng.f64_range(-8.0, 8.0);
+        let cy = rng.f64_range(-8.0, 8.0);
+        let cz = rng.f64_range(-8.0, 8.0);
+        prims.push(TrianglePrim {
+            canonical_face_index: i,
+            a: Vector3::new(cx, cy, cz),
+            b: Vector3::new(cx + rng.f64_range(-1.5, 1.5), cy + rng.f64_range(-1.5, 1.5), cz + 0.4),
+            c: Vector3::new(cx + rng.f64_range(-1.5, 1.5), cy - 0.5, cz + rng.f64_range(-1.5, 1.5)),
+        });
+    }
+    let bvh = TriangleBvh::build(prims);
+    assert!(!bvh.bounds().is_empty());
+
+    for r in 0..100usize {
+        let origin = Vector3::new(
+            rng.f64_range(-12.0, 12.0),
+            rng.f64_range(-12.0, 12.0),
+            rng.f64_range(-12.0, 12.0),
+        );
+        let dir = Vector3::new(
+            rng.f64_range(-1.0, 1.0),
+            rng.f64_range(-1.0, 1.0),
+            rng.f64_range(-1.0, 1.0),
+        );
+        let ray = Ray::new(origin, dir);
+        let near = rng.f64_range(0.0, 2.0);
+        let far = near + rng.f64_range(1.0, 25.0);
+        let cull = (r & 1) == 0;
+        let expected = !bvh.intersect_ray(&ray, near, far, cull).is_empty();
+        let actual = bvh.any_hit(&ray, near, far, cull);
+        assert_eq!(actual, expected, "any_hit mismatch on ray {r} (cull={cull})");
+    }
+}

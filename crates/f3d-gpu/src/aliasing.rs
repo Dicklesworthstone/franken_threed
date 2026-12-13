@@ -274,6 +274,91 @@ pub fn alias_transient_textures(
     Ok(result)
 }
 
+/// Scratch lifetimes in the texture-native post chain. Only resources considered
+/// for storage reuse are tracked here, plus the protected temporal/output sinks.
+/// Motion blur runs at 1:1 only. Both filter pairs use rgba16float, one mip.
+fn visual_scratch_plan(width: u32, height: u32) -> Result<AliasingPlan, AliasingError> {
+    use TextureLifetimeKind::{CanvasOutput, PersistentHistory, Transient};
+    use f3d_core::ownership::DataVersion;
+    use f3d_graph::pass::{Dispatch, Pass, PassId};
+    use f3d_graph::plan::PlanSegment;
+    use f3d_graph::resource::{ResourceAccess, ResourceUse, SubresourceRange};
+
+    let mut descriptors = BTreeMap::new();
+    let mut texture = |id, half: bool, lifetime| {
+        let resource = ResourceId::new(id);
+        let descriptor = TextureDescriptor {
+            width: if half { (width / 2).max(1) } else { width },
+            height: if half { (height / 2).max(1) } else { height },
+            depth_or_layers: 1,
+            mip_levels: 1,
+            sample_count: 1,
+            format_id: 1,
+            bytes_per_pixel: 8,
+            usage_bits: 1 | 4 | 8, // COPY_SRC | TEXTURE_BINDING | STORAGE_BINDING
+            lifetime,
+        };
+        descriptors.insert(resource, descriptor);
+        resource
+    };
+    let raw = texture(0, true, Transient);
+    let reflection = texture(1, true, Transient);
+    let upsampled = texture(2, false, Transient);
+    let blurred = texture(3, false, Transient);
+    let history = texture(4, false, PersistentHistory);
+    texture(5, false, CanvasOutput);
+    let mut segments = Vec::new();
+    let mut stage = |name: &'static str, reads: &[ResourceId], writes: &[ResourceId]| {
+        let id = segments.len() as u32;
+        let uses = reads
+            .iter()
+            .chain(writes)
+            .map(|&rid| {
+                let mut usage = ResourceUse::texture_sampled(
+                    rid,
+                    DataVersion::INITIAL,
+                    SubresourceRange::full_texture(),
+                );
+                if writes.contains(&rid) {
+                    usage.access = ResourceAccess::StorageTextureWrite;
+                }
+                usage
+            })
+            .collect();
+        let pass = Pass::new_compute(PassId::new(id), name)
+            .with_dispatch(Dispatch::new(id, id, [1; 3], uses));
+        segments.push(PlanSegment::from_pass(&pass));
+    };
+    stage("ssgi-bitmask", &[], &[raw]);
+    stage("ssgi-temporal", &[raw], &[]);
+    stage("ssr-half", &[], &[reflection]);
+    stage("bilateral-up", &[reflection], &[upsampled]);
+    stage("mrt-composite", &[upsampled], &[]);
+    stage("tsr-taa", &[], &[history]);
+    stage("motion-blur", &[history], &[blurred]);
+    let plan = ExecutionPlan {
+        pass_count: segments.len(),
+        segments,
+        canvas_epoch: None,
+        split_count: 0,
+        split_reasons: Vec::new(),
+    };
+    alias_transient_textures(&plan, &descriptors)
+}
+
+/// Bit 0 shares half-res SSGI scratch with SSR. Bit 1 shares the full-res
+/// reflection with motion blur after compositing. At 1×1 the two extents
+/// coincide and the planner can instead place blur in half-res SSR (bit 2).
+pub fn visual_scratch_reuse(width: u32, height: u32) -> Result<u32, AliasingError> {
+    if !(1..=32768).contains(&width) || !(1..=32768).contains(&height) {
+        return Ok(0);
+    }
+    let plan = visual_scratch_plan(width, height)?;
+    let slot = |i| plan.logical_to_physical.get(&ResourceId::new(i));
+    let shares = |a, b| slot(a).is_some() && slot(a) == slot(b);
+    Ok(u32::from(shares(0, 1)) | (u32::from(shares(2, 3)) << 1) | (u32::from(shares(1, 3)) << 2))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -313,6 +398,30 @@ mod tests {
             pass.draws.push(draw);
         }
         PlanSegment::from_pass(&pass)
+    }
+
+    #[test]
+    fn visual_scratch_excludes_canvas_and_history_and_separates_bilateral_input_output() {
+        for (w, h) in [(1, 1), (33, 17), (1920, 1080)] {
+            let plan = visual_scratch_plan(w, h).unwrap();
+            let slot = |i| plan.logical_to_physical[&ResourceId::new(i)];
+            assert_eq!(
+                plan.excluded_resources,
+                [ResourceId::new(4), ResourceId::new(5)]
+            );
+            assert!(plan.verify_no_overlaps());
+            assert_ne!(slot(1), slot(2));
+            assert_eq!(slot(0), slot(1));
+            if (w, h) == (1, 1) {
+                assert_eq!(slot(3), slot(1));
+                assert_eq!(visual_scratch_reuse(w, h).unwrap(), 5);
+            } else {
+                assert_eq!(slot(3), slot(2));
+                assert_eq!(visual_scratch_reuse(w, h).unwrap(), 3);
+            }
+            let pixels = u64::from(w * h + (w / 2).max(1) * (h / 2).max(1));
+            assert_eq!(plan.bytes_saved(), pixels * 8);
+        }
     }
 
     #[test]

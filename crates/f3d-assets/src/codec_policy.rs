@@ -39,6 +39,10 @@ pub enum AssetPreprocessPass {
     /// Replace a texture or geometry with a lower-fidelity / lossier approximation.
     /// Always forbidden by Plan §10.2.
     LossySubstitution,
+    /// Opt-in build-time visual-preset conditioning (`F3D-VQ2.19`: Toksvig roughness mips,
+    /// coverage-preserving alpha mips, Kaiser sRGB mips, and hidden GPU-only MikkTSpace tangents).
+    /// Strictly disabled under `parity`; requires retaining untouched source bytes for CPU/export.
+    VisualPresetConditioning,
 }
 
 /// Texture invariants required to survive any capability-matched texture variant (Plan §10.2).
@@ -132,6 +136,30 @@ pub fn decide_asset_preprocessing(req: &AssetPreprocessRequest) -> AssetPreproce
         AssetPreprocessPass::LossySubstitution => refuse(String::from(
             "forbidden by Plan §10.2: never substitute lossier textures or geometry",
         )),
+        AssetPreprocessPass::VisualPresetConditioning => {
+            if valid_proof.is_none() {
+                return refuse(String::from(
+                    "missing proof_ref recording visual-preset conditioning provenance and untouched source bytes",
+                ));
+            }
+            if !req.original_retained_for_unknown_profile
+                || !req.preserves_public_metadata
+                || !req.preserves_response_shape
+            {
+                return refuse(String::from(
+                    "visual-preset conditioning must retain untouched source bytes for parity/CPU/export and preserve metadata",
+                ));
+            }
+            AssetPreprocessDecision {
+                asset_uri: req.asset_uri.clone(),
+                pass: req.pass,
+                allowed: true,
+                proof_ref: valid_proof,
+                reason: String::from(
+                    "allowed for non-parity visual preset GPU stream with untouched source bytes retained for parity, CPU reads, and export",
+                ),
+            }
+        }
         AssetPreprocessPass::VertexIndexReorder => {
             if req.loader_visible_attributes {
                 return refuse(String::from(
@@ -532,6 +560,108 @@ pub struct CodecClosureReport {
     /// Codecs safely omitted because the app is closed, has no unseen inputs, and all static
     /// assets using them were legally predecoded for a known closed target profile.
     pub omitted_static_only_codecs: Vec<String>,
+}
+
+/// Request to gate build-time visual-preset conditioning (`F3D-VQ2.19`) under the
+/// FrankenThreeD Honesty & Parity Contract.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct VisualConditioningPolicyRequest {
+    /// Logical asset URI (e.g. `textures/brick_roughness.png`).
+    pub asset_uri: String,
+    /// Selected preset name (`"parity"`, `"studio"`, or `"cinematic"`).
+    pub visual_preset: String,
+    /// True when the source asset bytes remain untouched for `parity`, CPU reads, and glTF export.
+    pub retains_source_bytes: bool,
+    /// True when conditioned mips/tangents live strictly in a hidden GPU-only bundle stream.
+    pub hidden_gpu_only_stream: bool,
+    /// 128-bit hex digest of untouched source bytes.
+    pub source_digest_hex: String,
+    /// 128-bit hex digest of the conditioned GPU-only stream (when computed).
+    pub conditioned_digest_hex: Option<String>,
+}
+
+/// Recorded policy & provenance verdict for `F3D-VQ2.19` build-time conditioning.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct VisualConditioningPolicyDecision {
+    /// Logical asset URI.
+    pub asset_uri: String,
+    /// `true` iff conditioning is admitted for the GPU-only bundle stream.
+    pub apply_conditioning: bool,
+    /// `true` iff this preset is parity (conditioning MUST stay off).
+    pub is_parity: bool,
+    /// `false` whenever conditioning is applied (Honesty Rule #7).
+    pub allow_parity_benchmark_claim: bool,
+    /// Source asset digest logged to build provenance.
+    pub source_digest_hex: String,
+    /// Conditioned stream digest logged to build provenance (`None` when untouched/parity).
+    pub conditioned_digest_hex: Option<String>,
+    /// Deterministic rationale.
+    pub reason: String,
+}
+
+/// Evaluates whether build-time texture/geometry conditioning (`F3D-VQ2.19`) is permitted,
+/// guaranteeing zero bytes modified under `parity` and full provenance logging under `studio`/`cinematic`.
+#[must_use]
+pub fn decide_visual_conditioning(
+    req: &VisualConditioningPolicyRequest,
+) -> VisualConditioningPolicyDecision {
+    let is_parity = req.visual_preset.eq_ignore_ascii_case("parity");
+    if is_parity {
+        return VisualConditioningPolicyDecision {
+            asset_uri: req.asset_uri.clone(),
+            apply_conditioning: false,
+            is_parity: true,
+            allow_parity_benchmark_claim: true,
+            source_digest_hex: req.source_digest_hex.clone(),
+            conditioned_digest_hex: None,
+            reason: String::from(
+                "strictly inactive under parity preset: untouched source bytes retained bit-for-bit",
+            ),
+        };
+    }
+    let is_known_enhanced = req.visual_preset.eq_ignore_ascii_case("studio")
+        || req.visual_preset.eq_ignore_ascii_case("cinematic");
+    if !is_known_enhanced {
+        return VisualConditioningPolicyDecision {
+            asset_uri: req.asset_uri.clone(),
+            apply_conditioning: false,
+            is_parity: false,
+            allow_parity_benchmark_claim: false,
+            source_digest_hex: req.source_digest_hex.clone(),
+            conditioned_digest_hex: None,
+            reason: format!(
+                "refused: unrecognized visual preset '{}' (only opt-in 'studio' or 'cinematic' admit conditioning)",
+                req.visual_preset
+            ),
+        };
+    }
+    if !req.retains_source_bytes || !req.hidden_gpu_only_stream {
+        return VisualConditioningPolicyDecision {
+            asset_uri: req.asset_uri.clone(),
+            apply_conditioning: false,
+            is_parity: false,
+            allow_parity_benchmark_claim: false,
+            source_digest_hex: req.source_digest_hex.clone(),
+            conditioned_digest_hex: None,
+            reason: String::from(
+                "refused: build-time conditioning requires untouched source bytes for CPU/export and a hidden GPU-only stream",
+            ),
+        };
+    }
+    VisualConditioningPolicyDecision {
+        asset_uri: req.asset_uri.clone(),
+        apply_conditioning: true,
+        is_parity: false,
+        allow_parity_benchmark_claim: false,
+        source_digest_hex: req.source_digest_hex.clone(),
+        conditioned_digest_hex: req.conditioned_digest_hex.clone(),
+        reason: format!(
+            "admitted for opt-in '{}' GPU-only stream with untouched source retained",
+            req.visual_preset
+        ),
+    }
 }
 
 /// Computes the mandatory runtime codec/transcoder closure for an application.

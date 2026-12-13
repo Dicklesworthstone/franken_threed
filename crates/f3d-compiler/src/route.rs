@@ -21,9 +21,13 @@ use crate::ir::{
 pub enum VisualPresetMode {
     /// Strict Three.js r186 parity default (required for parity benchmarks).
     Parity,
-    /// Opt-in neutral studio polish (AgX, blue-noise dither, Karis bloom, XeGTAO, TAA).
+    /// Opt-in studio polish (Thin-MRT v1.5, Auto-CSM3 PCSS, EON diffuse, multi-scattering GGX,
+    /// Kaplanyan-Hill specular AA, horizon specular occlusion, XeGTAO+SSGI, Probe GI, SSR, TSR/RCAS,
+    /// Dual-Kawase Karis bloom, center-weighted + bilateral local exposure, AgX medium-high look,
+    /// blue-noise dither, Display-P3).
     Studio,
-    /// Opt-in cinematic showcase (adds Hi-Z SSR and Hillaire sky/froxel atmosphere).
+    /// Opt-in cinematic showcase (Studio stack + AgX punchy look, Hillaire multi-scatter sky &
+    /// 32^3 aerial perspective, and shadow-coupled temporally-reprojected volumetric froxel fog).
     Cinematic,
 }
 

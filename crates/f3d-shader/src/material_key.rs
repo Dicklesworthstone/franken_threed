@@ -158,8 +158,24 @@ impl MaterialFeatureFlags {
     pub const MOTION_VECTORS: Self = Self(1 << 21);
     /// Secondary UV channel (`uv1`).
     pub const UV1: Self = Self(1 << 22);
-    /// Bitmask covering all 23 defined [`MaterialFeatureFlags`] bits (`0..=22`).
-    pub const ALL_KNOWN_MASK: u64 = (1u64 << 23) - 1;
+    /// Opt-in temporal 3D hashed alpha testing (`BLEND_HASHED`, Wyman & McGuire I3D 2017).
+    pub const HASHED_ALPHA: Self = Self(1 << 23);
+    /// Opt-in Chiang-Li-Burley (2019) smooth shadow-terminator offset.
+    pub const SHADOW_TERMINATOR_OFFSET: Self = Self(1 << 24);
+    /// Opt-in Portsmouth et al. (2025) EON energy-preserving Oren-Nayar diffuse BRDF.
+    pub const EON_DIFFUSE: Self = Self(1 << 25);
+    /// Opt-in analytic geometric-vs-shading normal horizon specular occlusion.
+    pub const HORIZON_SPECULAR_OCCLUSION: Self = Self(1 << 26);
+    /// Opt-in 5-attachment Thin-MRT v1.5 G-buffer output (color, oct-normal+RM, albedo+AO, motion+flags, emissive).
+    pub const GBUFFER_MRT: Self = Self(1 << 27);
+    /// Opt-in 3-cascade `texture_depth_2d_array` Auto-CSM3 + Temporal IGN PCSS shadow receiver.
+    pub const SHADOW_CSM_PCSS: Self = Self(1 << 28);
+    /// Base-color / albedo 2D texture map (`@group(0) @binding(4..5)`).
+    pub const ALBEDO_MAP: Self = Self(1 << 29);
+    /// glTF metallic-roughness 2D texture map (`G=roughness, B=metallic`, `@group(0) @binding(6..7)`).
+    pub const METALLIC_ROUGHNESS_MAP: Self = Self(1 << 30);
+    /// Bitmask covering all 31 defined [`MaterialFeatureFlags`] bits (`0..=30`).
+    pub const ALL_KNOWN_MASK: u64 = (1u64 << 31) - 1;
 
     /// Constructs flags from raw bitmask.
     #[inline]
@@ -168,7 +184,7 @@ impl MaterialFeatureFlags {
         Self(bits)
     }
 
-    /// Returns `true` if any reserved/undefined high bit (`>= 1 << 23`) is set.
+    /// Returns `true` if any reserved/undefined high bit (`>= 1 << 31`) is set.
     #[inline]
     #[must_use]
     pub const fn has_unknown_bits(self) -> bool {
@@ -223,6 +239,23 @@ impl MaterialFeatureFlags {
             (MaterialFeatureFlags::DEPTH_ONLY_PREPASS, "F3D_DEPTH_ONLY_PREPASS"),
             (MaterialFeatureFlags::MOTION_VECTORS, "F3D_MOTION_VECTORS"),
             (MaterialFeatureFlags::UV1, "F3D_UV1"),
+            (MaterialFeatureFlags::HASHED_ALPHA, "F3D_HASHED_ALPHA"),
+            (
+                MaterialFeatureFlags::SHADOW_TERMINATOR_OFFSET,
+                "F3D_SHADOW_TERMINATOR_OFFSET",
+            ),
+            (MaterialFeatureFlags::EON_DIFFUSE, "F3D_EON_DIFFUSE"),
+            (
+                MaterialFeatureFlags::HORIZON_SPECULAR_OCCLUSION,
+                "F3D_HORIZON_SPECULAR_OCCLUSION",
+            ),
+            (MaterialFeatureFlags::GBUFFER_MRT, "F3D_GBUFFER_MRT"),
+            (MaterialFeatureFlags::SHADOW_CSM_PCSS, "F3D_SHADOW_CSM_PCSS"),
+            (MaterialFeatureFlags::ALBEDO_MAP, "F3D_ALBEDO_MAP"),
+            (
+                MaterialFeatureFlags::METALLIC_ROUGHNESS_MAP,
+                "F3D_METALLIC_ROUGHNESS_MAP",
+            ),
         ];
         let mut out = Vec::new();
         for &(flag, name) in TABLE {

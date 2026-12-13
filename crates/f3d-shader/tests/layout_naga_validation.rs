@@ -167,3 +167,73 @@ struct Mat4x3Box {
     assert_eq!(span, 64);
     assert_ne!(span, AFFINE_ROWS_BYTES);
 }
+
+#[test]
+fn naga_validates_csm3_shadow_uniforms_320_bytes_and_depth_array_pcss() {
+    use f3d_shader::{
+        CSM3_LAYOUT_FIELDS, CSM3_SHADOW_UNIFORM_BYTES, Csm3ShadowUniforms, emit_csm3_pcss_wgsl,
+    };
+
+    assert_eq!(core::mem::size_of::<Csm3ShadowUniforms>(), 320);
+    assert_eq!(CSM3_SHADOW_UNIFORM_BYTES, 320);
+
+    let csm3_wgsl = emit_csm3_pcss_wgsl(1);
+    let module_src = format!(
+        r#"{csm3_wgsl}
+
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {{
+    f3d_frag_coord = pos.xy;
+    let vis = csm3_projected_shadow(
+        vec3<f32>(pos.x * 0.01, 0.0, pos.y * 0.01),
+        vec3<f32>(0.0, 1.0, 0.0),
+        12.5,
+        f3d_frag_coord
+    );
+    return vec4<f32>(vis, vis, vis, 1.0);
+}}
+"#
+    );
+
+    let module = naga::front::wgsl::parse_str(&module_src).unwrap_or_else(|err| {
+        panic!("Naga WGSL parse failed for Auto-CSM3 PCSS:\n{}", err.emit_to_string(&module_src));
+    });
+
+    let mut validator = Validator::new(ValidationFlags::all(), Capabilities::all());
+    validator.validate(&module).unwrap_or_else(|err| {
+        panic!(
+            "Naga WGSL validation failed for Auto-CSM3 PCSS:\n{}",
+            err.emit_to_string(&module_src)
+        );
+    });
+
+    let (span, offsets) = module
+        .types
+        .iter()
+        .find_map(|(_, ty)| match (&ty.name, &ty.inner) {
+            (Some(name), naga::TypeInner::Struct { members, span }) if name == "Csm3Shadow" => {
+                let map: BTreeMap<&str, u32> = members
+                    .iter()
+                    .filter_map(|m| m.name.as_deref().map(|n| (n, m.offset)))
+                    .collect();
+                Some((*span as usize, map))
+            }
+            _ => None,
+        })
+        .expect("Csm3Shadow struct must exist in Naga module");
+
+    assert_eq!(
+        span, CSM3_SHADOW_UNIFORM_BYTES,
+        "Naga Csm3Shadow span must be 320 bytes (not the old buggy 288)"
+    );
+    assert_eq!(offsets.len(), CSM3_LAYOUT_FIELDS.len());
+    for (field, expected_offset, _expected_size) in CSM3_LAYOUT_FIELDS {
+        let actual = offsets
+            .get(field)
+            .unwrap_or_else(|| panic!("missing Csm3Shadow.{field} in Naga struct"));
+        assert_eq!(
+            *actual as usize, expected_offset,
+            "Csm3Shadow.{field} byte offset mismatch: naga={actual}, expected={expected_offset}"
+        );
+    }
+}

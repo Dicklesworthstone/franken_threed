@@ -357,6 +357,232 @@ pub fn pack_octahedral_normals(normals: &[[f32; 3]]) -> Vec<[i16; 2]> {
     normals.iter().copied().map(encode_octahedral_normal_snorm16).collect()
 }
 
+/// Output of build-time MikkTSpace tangent generation (`F3D-VQ2.19`) stored into a
+/// hidden GPU-only vertex stream without mutating JS-visible `BufferGeometry` buffers.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MikkTSpaceTangents {
+    /// Per-triangle-corner tangents `[tx, ty, tz, w]` (`len == (indices.len() / 3) * 3`),
+    /// preserving distinct tangent frames across mirrored-UV seams with zero seam flips.
+    pub corner_tangents: Vec<[f32; 4]>,
+    /// Per-source-vertex tangents `[tx, ty, tz, w]` (`len == positions.len()`),
+    /// accumulated using the dominant handedness group for single-stream GPU binding.
+    pub vertex_tangents: Vec<[f32; 4]>,
+    /// Number of indexed corners whose vertex sits on a mirrored-UV handedness seam.
+    pub mirrored_seam_corners: usize,
+}
+
+#[inline]
+fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[inline]
+fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+#[inline]
+fn normalize3_fallback(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    let len = sqrt_f32(dot3(v, v));
+    if len.is_finite() && len > 1e-12 {
+        [v[0] / len, v[1] / len, v[2] / len]
+    } else {
+        fallback
+    }
+}
+
+#[inline]
+fn fallback_tangent_for_normal(n: [f32; 3]) -> [f32; 3] {
+    let up = if n[2].abs() < 0.999 {
+        [0.0, 0.0, 1.0]
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+    normalize3_fallback(cross3(up, n), [1.0, 0.0, 0.0])
+}
+
+#[inline]
+fn quantize_f32_key(v: f32) -> i64 {
+    if !v.is_finite() || v == 0.0 {
+        0i64
+    } else {
+        // Quantize to ~1e-5 in f64 -> i64 so large world-space coordinates never saturate.
+        let scaled = (f64::from(v) * 100_000.0).clamp(-1.0e15, 1.0e15);
+        if scaled >= 0.0 {
+            (scaled + 0.5) as i64
+        } else {
+            (scaled - 0.5) as i64
+        }
+    }
+}
+
+/// Computes MikkTSpace-style orthogonal unit tangents `[tx, ty, tz, w]` (`w in {-1.0, +1.0}`)
+/// offline in safe Rust (`F3D-VQ2.19`) for normal-mapped meshes missing a `TANGENT` attribute.
+///
+/// Groups incident corners by `(position, normal, uv, handedness)` so mirrored-UV symmetry
+/// seams preserve opposite handedness (`+1.0` vs `-1.0`) cleanly without cancelling tangents
+/// to zero, while leaving caller's source vertex/index slices completely untouched.
+#[must_use]
+pub fn compute_mikktspace_tangents(
+    positions: &[[f32; 3]],
+    normals: &[[f32; 3]],
+    uvs: &[[f32; 2]],
+    indices: &[u32],
+) -> MikkTSpaceTangents {
+    let vert_count = positions.len().min(normals.len()).min(uvs.len());
+    let tri_count = indices.len() / 3;
+    if vert_count == 0 || tri_count == 0 {
+        let mut fallback = Vec::with_capacity(positions.len());
+        for i in 0..positions.len() {
+            let n = if i < normals.len() {
+                normalize3_fallback(normals[i], [0.0, 0.0, 1.0])
+            } else {
+                [0.0, 0.0, 1.0]
+            };
+            let t = fallback_tangent_for_normal(n);
+            fallback.push([t[0], t[1], t[2], 1.0]);
+        }
+        return MikkTSpaceTangents {
+            corner_tangents: Vec::new(),
+            vertex_tangents: fallback,
+            mirrored_seam_corners: 0,
+        };
+    }
+
+    type SeamKey = ([i64; 3], [i64; 3], [i64; 2], bool);
+    let mut group_accum: BTreeMap<SeamKey, ([f32; 3], [f32; 3])> = BTreeMap::new();
+    let mut vert_handedness_mask: Vec<u8> = vec![0u8; positions.len()];
+    let mut corner_keys: Vec<(usize, SeamKey, bool)> = Vec::with_capacity(tri_count * 3);
+
+    for t in 0..tri_count {
+        let i0 = indices[t * 3] as usize;
+        let i1 = indices[t * 3 + 1] as usize;
+        let i2 = indices[t * 3 + 2] as usize;
+        if i0 >= vert_count || i1 >= vert_count || i2 >= vert_count {
+            for &idx in &[i0, i1, i2] {
+                let dummy_key = ([0; 3], [0; 3], [0; 2], true);
+                corner_keys.push((idx.min(positions.len().saturating_sub(1)), dummy_key, true));
+            }
+            continue;
+        }
+        let p0 = positions[i0];
+        let p1 = positions[i1];
+        let p2 = positions[i2];
+        let uv0 = uvs[i0];
+        let uv1 = uvs[i1];
+        let uv2 = uvs[i2];
+
+        let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+        let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+        let du1 = uv1[0] - uv0[0];
+        let dv1 = uv1[1] - uv0[1];
+        let du2 = uv2[0] - uv0[0];
+        let dv2 = uv2[1] - uv0[1];
+
+        let det = du1 * dv2 - du2 * dv1;
+        let face_n = cross3(e1, e2);
+        let face_area2 = sqrt_f32(dot3(face_n, face_n));
+
+        // MikkTSpace tangent & bitangent directions scaled by triangle area (angle-weighted per corner below).
+        let (t_dir, b_dir, pos_handed) = if det.abs() > 1e-12 {
+            let inv_det = 1.0 / det;
+            let raw_t = [
+                (e1[0] * dv2 - e2[0] * dv1) * inv_det,
+                (e1[1] * dv2 - e2[1] * dv1) * inv_det,
+                (e1[2] * dv2 - e2[2] * dv1) * inv_det,
+            ];
+            let raw_b = [
+                (e2[0] * du1 - e1[0] * du2) * inv_det,
+                (e2[1] * du1 - e1[1] * du2) * inv_det,
+                (e2[2] * du1 - e1[2] * du2) * inv_det,
+            ];
+            let tn = normalize3_fallback(raw_t, [1.0, 0.0, 0.0]);
+            let bn = normalize3_fallback(raw_b, [0.0, 1.0, 0.0]);
+            // Signed handedness relative to geometric triangle normal (consistent with MikkTSpace).
+            let w_pos = dot3(cross3(face_n, tn), bn) >= 0.0;
+            (tn, bn, w_pos)
+        } else {
+            ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], true)
+        };
+
+        let tri_verts = [i0, i1, i2];
+        let weight = face_area2.max(1e-6);
+        for &vi in &tri_verts {
+            let p = positions[vi];
+            let n = normalize3_fallback(normals[vi], [0.0, 0.0, 1.0]);
+            let uv = uvs[vi];
+            let key: SeamKey = (
+                [quantize_f32_key(p[0]), quantize_f32_key(p[1]), quantize_f32_key(p[2])],
+                [quantize_f32_key(n[0]), quantize_f32_key(n[1]), quantize_f32_key(n[2])],
+                [quantize_f32_key(uv[0]), quantize_f32_key(uv[1])],
+                pos_handed,
+            );
+            let entry = group_accum
+                .entry(key)
+                .or_insert(([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]));
+            entry.0[0] += t_dir[0] * weight;
+            entry.0[1] += t_dir[1] * weight;
+            entry.0[2] += t_dir[2] * weight;
+            entry.1[0] += b_dir[0] * weight;
+            entry.1[1] += b_dir[1] * weight;
+            entry.1[2] += b_dir[2] * weight;
+            vert_handedness_mask[vi] |= if pos_handed { 1 } else { 2 };
+            corner_keys.push((vi, key, pos_handed));
+        }
+    }
+
+    let mut corner_tangents = Vec::with_capacity(corner_keys.len());
+    let mut vertex_tangents = vec![[1.0_f32, 0.0, 0.0, 1.0]; positions.len()];
+    let mut vertex_written = vec![false; positions.len()];
+    let mut mirrored_seam_corners = 0usize;
+
+    for (vi, key, pos_handed) in corner_keys {
+        if vert_handedness_mask[vi] == 3 {
+            mirrored_seam_corners += 1;
+        }
+        let n = normalize3_fallback(normals[vi], [0.0, 0.0, 1.0]);
+        let (acc_t, acc_b) = group_accum
+            .get(&key)
+            .copied()
+            .unwrap_or(([0.0; 3], [0.0; 3]));
+        // Gram-Schmidt orthogonalize accumulated tangent against vertex normal N.
+        let proj = dot3(n, acc_t);
+        let ortho = [
+            acc_t[0] - n[0] * proj,
+            acc_t[1] - n[1] * proj,
+            acc_t[2] - n[2] * proj,
+        ];
+        let t_unit = normalize3_fallback(ortho, fallback_tangent_for_normal(n));
+        let w = if dot3(acc_b, acc_b) > 1e-12 {
+            if dot3(cross3(n, t_unit), acc_b) < 0.0 {
+                -1.0_f32
+            } else {
+                1.0_f32
+            }
+        } else if pos_handed {
+            1.0_f32
+        } else {
+            -1.0_f32
+        };
+        let out = [t_unit[0], t_unit[1], t_unit[2], w];
+        corner_tangents.push(out);
+        if !vertex_written[vi] {
+            vertex_tangents[vi] = out;
+            vertex_written[vi] = true;
+        }
+    }
+
+    MikkTSpaceTangents {
+        corner_tangents,
+        vertex_tangents,
+        mirrored_seam_corners,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -469,5 +695,52 @@ mod tests {
         assert_eq!(encode_octahedral_normal_snorm16([f32::NAN, 0.0, 1.0]), [0, 0]);
         assert_eq!(encode_octahedral_normal_snorm16([f32::INFINITY, 0.0, 0.0]), [0, 0]);
         assert_eq!(encode_octahedral_normal_snorm16([0.0, 0.0, 0.0]), [0, 0]);
+    }
+
+    #[test]
+    fn mikktspace_tangents_are_orthogonal_unit_and_preserve_mirrored_uv_seam_handedness() {
+        // Two triangles sharing a vertical symmetry seam at x=0 (vertices 1 and 2):
+        // Left quad half has normal UV orientation (+U right -> handedness +1.0);
+        // Right quad half mirrors U back toward 0 (-U right -> handedness -1.0)!
+        let positions = [
+            [-1.0_f32, 0.0, 0.0], // 0: left
+            [0.0, 0.0, 0.0],      // 1: seam bottom
+            [0.0, 1.0, 0.0],      // 2: seam top
+            [1.0, 0.0, 0.0],      // 3: right
+        ];
+        let normals = [[0.0_f32, 0.0, 1.0]; 4];
+        let uvs = [
+            [0.0_f32, 0.0], // 0
+            [1.0, 0.0],     // 1 (seam)
+            [1.0, 1.0],     // 2 (seam)
+            [0.0, 0.0],     // 3 (mirrored U!)
+        ];
+        // Both triangles have +Z geometric winding: (0,1,2) and (1,3,2)
+        let indices = [0u32, 1, 2, 1, 3, 2];
+
+        let res = compute_mikktspace_tangents(&positions, &normals, &uvs, &indices);
+        assert_eq!(res.corner_tangents.len(), 6);
+        assert_eq!(res.vertex_tangents.len(), 4);
+        assert!(
+            res.mirrored_seam_corners >= 2,
+            "shared seam vertices 1 & 2 must be detected as mirrored-UV seam corners"
+        );
+
+        for (c_idx, &t) in res.corner_tangents.iter().enumerate() {
+            let vi = indices[c_idx] as usize;
+            let n = normals[vi];
+            let len = sqrt_f32(t[0] * t[0] + t[1] * t[1] + t[2] * t[2]);
+            assert!((len - 1.0).abs() < 1e-5, "corner {c_idx}: non-unit tangent len={len}");
+            assert!(
+                dot3([t[0], t[1], t[2]], n).abs() < 1e-5,
+                "corner {c_idx}: tangent not orthogonal to normal"
+            );
+            assert!(t[3] == 1.0 || t[3] == -1.0, "corner {c_idx}: invalid handedness {}", t[3]);
+        }
+
+        // Left triangle corners (0..3) have +X tangent & +1.0 handedness;
+        // Right mirrored triangle corners (3..6) have -X tangent & -1.0 handedness (NO zero cancellation!).
+        assert!(res.corner_tangents[1][0] > 0.99 && res.corner_tangents[1][3] == 1.0);
+        assert!(res.corner_tangents[3][0] < -0.99 && res.corner_tangents[3][3] == -1.0);
     }
 }

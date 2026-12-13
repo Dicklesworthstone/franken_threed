@@ -20,6 +20,8 @@ use alloc::vec::Vec;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
+use crate::route::VisualPresetMode;
+
 /// Complete semantic inputs shared across a compilation invocation (Plan §10.6).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
@@ -34,6 +36,8 @@ pub struct SemanticBuildInputs {
     pub target_features: Vec<String>,
     /// ABI and linear-memory layout schema version (Plan §5.2/§5.3).
     pub abi_layout_version: String,
+    /// Selected visual preset (`parity`, `studio`, `cinematic`) so preset builds never collide in cache.
+    pub visual_preset: VisualPresetMode,
     /// Shader compilation/lowering options (canonicalized via `BTreeMap`).
     pub shader_options: BTreeMap<String, String>,
     /// Compiler admission/route profile (e.g. `forced-new-backend`, `functional`).
@@ -118,6 +122,7 @@ struct UnitKeyFingerprint {
     key: String,
     unit_content_hash: String,
     abi_layout_version: String,
+    visual_preset: VisualPresetMode,
     compiler_revision: String,
     upstream_commit: String,
     toolchain: String,
@@ -267,8 +272,10 @@ pub fn derive_unit_cache_key(inputs: &SemanticBuildInputs, unit: &BuildUnitSpec)
     h.field(b"unit_content_hash", unit.unit_content_hash.as_bytes());
     h.field(b"compiler_revision", inputs.compiler_revision.as_bytes());
     h.field(b"upstream_commit", inputs.upstream_commit.as_bytes());
-    // Every unit binds ABI/layout version so a layout bump can never produce a stale hit:
+    // Every unit binds ABI/layout version and visual preset so layout bumps or
+    // parity/studio/cinematic switches can never produce a stale cache hit:
     h.field(b"abi_layout_version", inputs.abi_layout_version.as_bytes());
+    h.field(b"visual_preset", inputs.visual_preset.as_str().as_bytes());
 
     let canonical_features = canonicalize_features(&inputs.target_features);
 
@@ -418,6 +425,7 @@ fn snapshot_fingerprint(
         key: String::from(key),
         unit_content_hash: unit.unit_content_hash.clone(),
         abi_layout_version: inputs.abi_layout_version.clone(),
+        visual_preset: inputs.visual_preset,
         compiler_revision: inputs.compiler_revision.clone(),
         upstream_commit: inputs.upstream_commit.clone(),
         toolchain: inputs.toolchain.clone(),
@@ -437,6 +445,9 @@ fn classify_miss_reason(
     let mut reasons = Vec::new();
     if prev.abi_layout_version != curr.abi_layout_version {
         reasons.push("abi_layout_version_changed");
+    }
+    if prev.visual_preset != curr.visual_preset {
+        reasons.push("visual_preset_changed");
     }
     if prev.compiler_revision != curr.compiler_revision {
         reasons.push("compiler_revision_changed");

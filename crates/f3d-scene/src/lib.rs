@@ -13,7 +13,9 @@
 extern crate alloc;
 
 pub mod attribute_history;
+pub mod asset_ao_bake;
 pub mod bvh;
+pub mod csm_cache;
 pub mod deps;
 pub mod hierarchy;
 pub mod marching_cubes;
@@ -27,9 +29,22 @@ pub use attribute_history::{
     AttributeHistory, ByteRange, PlannedUploadSlice, ReplicaGpuHistory, ReplicaUploadResult,
     UploadFillSource,
 };
+pub use asset_ao_bake::{
+    ChannelABakeConfig, ChannelABakePreset, ChannelABakeResult, ChannelASample, ComposedGiSample,
+    bake_atlas_uv1_channel_a, bake_vertices_channel_a, compose_channel_a_with_ssgi,
+    decode_oct_normal_u8, encode_oct_normal_u8, jimenez_multibounce_ao, offset_ray_origin_wb,
+    validate_non_overlapping_uv1,
+};
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+pub use asset_ao_bake::bake_vertices_channel_a_parallel;
 pub use bvh::{
     BvhMetrics, BvhObjectEntry, BvhObjectKind, BvhRebuildReason, DEFAULT_REBUILD_SAH_RATIO,
     RaycastHit, SceneBvh, TriangleBvh, TriangleHit, TrianglePrim, sort_raycast_hits_r186,
+};
+pub use csm_cache::{
+    CSM_CASCADE_COUNT, CascadeFramePlan, CascadeSampleSource, CascadeScrollUpdate, CasterClass,
+    CasterMobilityState, CsmFramePlan, CsmStaticCacheState, DEFAULT_GUARD_BAND_FACTORS,
+    GuardBandCascadeState, PROMOTION_BACKOFF_FRAMES,
 };
 pub use deps::{
     ConsumedVersions, DependencyFrameStats, DependencyKind, DerivedTarget, DirtyBitset,

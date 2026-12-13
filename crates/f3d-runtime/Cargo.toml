@@ -15,6 +15,7 @@ workspace = true
 
 [features]
 default = []
+visual-telemetry = ["f3d-gpu/telemetry"]
 browser = [
     "dep:wasm-bindgen",
     "dep:js-sys",

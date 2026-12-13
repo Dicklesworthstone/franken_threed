@@ -11,7 +11,7 @@ use f3d_assets::{
 };
 use f3d_compiler::{
     BuildArtifactManifest, BuildUnitCache, BuildUnitKind, BuildUnitSpec, CacheHitStatus,
-    SemanticBuildInputs, hash_bytes_hex128, verify_deterministic_rebuild,
+    SemanticBuildInputs, VisualPresetMode, hash_bytes_hex128, verify_deterministic_rebuild,
 };
 use f3d_conformance::{
     LaneEvidenceEntry, UpstreamManifestFile, UpstreamManifestRecord, UpstreamPinMetadata,
@@ -184,6 +184,7 @@ fn integration_standalone_html_packer_is_bit_deterministic_under_build_cache_ver
         toolchain: "nightly-2026-08-31".into(),
         target_features: vec!["simd128".into()],
         abi_layout_version: "abi-v1".into(),
+        visual_preset: VisualPresetMode::Parity,
         shader_options: BTreeMap::new(),
         admission_profile: "forced-new-backend".into(),
         module_graph_hash: "mg-h1".into(),

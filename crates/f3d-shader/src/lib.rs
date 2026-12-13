@@ -10,13 +10,20 @@
 
 extern crate alloc;
 
+pub mod csm3;
 pub mod essl;
 pub mod material_key;
 #[cfg(feature = "naga-glsl")]
 pub mod naga_bridge;
 pub mod specializer;
+pub mod sss;
 pub mod toon_node;
 pub mod validator;
+
+pub use csm3::{
+    CSM3_CASCADE_COUNT, CSM3_LAYOUT_FIELDS, CSM3_SHADOW_UNIFORM_ALIGNMENT,
+    CSM3_SHADOW_UNIFORM_BYTES, Csm3ShadowUniforms, WGSL_CSM3_SHADOW_STRUCT, emit_csm3_pcss_wgsl,
+};
 
 pub use essl::{
     AttributeNormalizationEntry, BUILTIN_SEMANTIC_TABLE, BuiltinSemanticNote, BuiltinUsage,
@@ -41,8 +48,13 @@ pub use material_key::{
 #[cfg(feature = "naga-glsl")]
 pub use naga_bridge::{NagaTranslateError, TranslatedWgsl, translate_glsl_to_wgsl};
 pub use specializer::{
-    SpecializedShader, emit_specialized_pbr_wgsl, fnv1a_64, ggx_dfg_approx,
-    ggx_multiscatter_compensation, specialize_wgsl_template,
+    SpecializedShader, emit_specialized_pbr_wgsl, eon_diffuse_brdf, fnv1a_64, ggx_dfg_approx,
+    ggx_multiscatter_compensation, horizon_specular_occlusion, specialize_wgsl_template,
+};
+pub use sss::{
+    PENNER_LUT_BYTES, PENNER_LUT_DIM, SssActivationDecision, SssMaterialHint,
+    beer_lambert_backlit_translucency, emit_penner_sss_wgsl, evaluate_sss_activation,
+    generate_penner_sss_lut_64x64, sample_penner_sss_lut_cpu,
 };
 pub use toon_node::{
     NodeCoverageEntry, NodeLowerStatus, ToonGraphSpec, ToonLoweredProgram, ToonNodeKind, TypedIrOp,

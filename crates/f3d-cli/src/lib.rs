@@ -717,6 +717,7 @@ fn run_verify_cache(args: &[String]) -> Result<String, CliError> {
         toolchain: String::from("nightly-2026-08-31"),
         target_features: vec![String::from("simd128")],
         abi_layout_version: String::from("abi-v1.0"),
+        visual_preset: VisualPresetMode::Parity,
         shader_options,
         admission_profile: String::from("forced-new-backend"),
         module_graph_hash: hash_bytes_hex128(b"mg", b"h1-v1"),

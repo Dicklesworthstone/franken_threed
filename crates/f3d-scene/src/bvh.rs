@@ -782,6 +782,68 @@ impl TriangleBvh {
         self.max_depth
     }
 
+    /// Root world/local AABB enclosing all finite triangles (empty when the BVH has no triangles).
+    #[must_use]
+    pub fn bounds(&self) -> Box3 {
+        self.nodes.first().map_or_else(Box3::empty, |n| n.bounds)
+    }
+
+    /// Fast early-exit occlusion test (`F3D-VQ2.18`) returning `true` as soon as ANY triangle
+    /// intersects `ray` within Euclidean distance `[near, far]`. Uses an inline fixed-size
+    /// traversal stack (`[u32; 64]`) so steady-state occlusion rays perform zero heap allocations.
+    #[must_use]
+    pub fn any_hit(&self, ray: &Ray, near: f64, far: f64, backface_culling: bool) -> bool {
+        if self.nodes.is_empty() {
+            return false;
+        }
+        let Some((t_near, t_far)) = ray_parametric_interval(ray, near, far) else {
+            return false;
+        };
+
+        let mut inline_stack = [0u32; 64];
+        let mut sp = 1usize;
+        let mut spill: Vec<u32> = Vec::new();
+
+        loop {
+            let ni = if let Some(v) = spill.pop() {
+                v
+            } else if sp > 0 {
+                sp -= 1;
+                inline_stack[sp]
+            } else {
+                return false;
+            };
+            let node = &self.nodes[ni as usize];
+            if ray_intersects_aabb_interval(ray, &node.bounds, t_near, t_far).is_none() {
+                continue;
+            }
+            if node.prim_count > 0 {
+                let start = node.first_prim as usize;
+                let end = start + (node.prim_count as usize);
+                for &pi in &self.prim_indices[start..end] {
+                    let tri = &self.prims[pi];
+                    if let Some(point) =
+                        ray.intersect_triangle(&tri.a, &tri.b, &tri.c, backface_culling)
+                    {
+                        let distance = ray.origin.distance_to(&point);
+                        if distance >= near && distance <= far {
+                            return true;
+                        }
+                    }
+                }
+            } else {
+                for child in [node.right, node.left] {
+                    if sp < inline_stack.len() {
+                        inline_stack[sp] = child;
+                        sp += 1;
+                    } else {
+                        spill.push(child);
+                    }
+                }
+            }
+        }
+    }
+
     /// Synchronously intersects `ray` against all triangles within `[near, far]`,
     /// returning hits ordered identically to Three.js r186 `Raycaster` (`distance` ascending,
     /// breaking exact distance ties by ascending `canonical_face_index`).

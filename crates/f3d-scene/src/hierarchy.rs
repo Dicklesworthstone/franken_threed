@@ -200,9 +200,19 @@ pub struct TransformHierarchy {
     dirty: BTreeSet<usize>,
     world_changed: Vec<bool>,
     changed: Vec<u32>,
+    history: Option<WorldHistory>,
     revision: u64,
     solved_revision: Option<u64>,
     last_stats: HierarchySolveStats,
+}
+
+// Enabled by the first presentation snapshot. A clean intermediate solve
+// cannot erase the set of nodes touched since that boundary.
+#[derive(Debug)]
+struct WorldHistory {
+    previous: Vec<Matrix4>,
+    pending: Vec<u32>,
+    queued: Vec<bool>,
 }
 
 fn length(field: &'static str, expected: usize, actual: usize) -> Result<(), HierarchyError> {
@@ -231,7 +241,7 @@ fn matrices(raw: &[f64]) -> Vec<Matrix4> {
         .collect()
 }
 
-fn same_bits(matrix: &Matrix4, raw: &[f64]) -> bool {
+pub(crate) fn same_bits(matrix: &Matrix4, raw: &[f64]) -> bool {
     matrix
         .elements
         .iter()
@@ -276,6 +286,7 @@ impl TransformHierarchy {
             dirty: BTreeSet::new(),
             world_changed: vec![false; count],
             changed: Vec::with_capacity(count),
+            history: None,
             revision: 0,
             solved_revision: None,
             last_stats: HierarchySolveStats::default(),
@@ -485,6 +496,13 @@ impl TransformHierarchy {
             }
         }
         self.changed.sort_unstable();
+        if let Some(history) = &mut self.history {
+            for &index in &self.changed {
+                if !mem::replace(&mut history.queued[index as usize], true) {
+                    history.pending.push(index);
+                }
+            }
+        }
         stats.changed = self.changed.len();
         self.solved_revision = Some(self.revision);
         self.last_stats = stats;
@@ -508,6 +526,34 @@ impl TransformHierarchy {
     pub fn world_matrices(&self, revision: u64) -> Result<&[Matrix4], HierarchyError> {
         self.check_receipt(revision)?;
         Ok(&self.world)
+    }
+
+    /// Advance motion history at a successful main-canvas presentation.
+    /// The initial snapshot seeds every node. Further snapshots drain only
+    /// the distinct nodes touched by intervening solves.
+    pub fn snapshot_previous_transforms(&mut self, revision: u64) -> Result<(), HierarchyError> {
+        self.check_receipt(revision)?;
+        if let Some(history) = &mut self.history {
+            for index in history.pending.drain(..) {
+                let node = index as usize;
+                history.previous[node] = self.world[node];
+                history.queued[node] = false;
+            }
+        } else {
+            self.history = Some(WorldHistory {
+                previous: self.world.clone(),
+                pending: Vec::with_capacity(self.len()),
+                queued: vec![false; self.len()],
+            });
+        }
+        Ok(())
+    }
+
+    /// Read the previous presentation in stable node order. Before the first
+    /// snapshot, the solved world itself gives each node zero initial motion.
+    pub fn previous_world_matrices(&self, revision: u64) -> Result<&[Matrix4], HierarchyError> {
+        self.check_receipt(revision)?;
+        Ok(self.history.as_ref().map_or(&self.world, |h| &h.previous))
     }
 
     /// Stable node indices whose world matrices changed during the last solve.
@@ -546,6 +592,39 @@ mod tests {
     }
     fn x(h: &TransformHierarchy, index: usize) -> f64 {
         h.world_matrices(h.revision()).unwrap()[index].elements[12]
+    }
+
+    #[test]
+    fn motion_history_advances_only_for_a_solved_presentation() {
+        let mut h = forest(&[-1, 0, -1]);
+        assert!(h.snapshot_previous_transforms(h.revision()).is_err());
+        let initial = h.solve().revision;
+        assert_eq!(
+            h.previous_world_matrices(initial).unwrap(),
+            h.world_matrices(initial).unwrap()
+        );
+        h.snapshot_previous_transforms(initial).unwrap();
+        for x in [4.0, 8.0] {
+            let revision = h
+                .set_local_matrices(&[0], &translation(x, 0.0, 0.0))
+                .unwrap();
+            assert!(h.snapshot_previous_transforms(revision).is_err());
+            h.solve();
+            assert_eq!(h.solve().changed, 0);
+            assert_eq!(
+                h.previous_world_matrices(revision).unwrap()[1].elements[12],
+                2.0
+            );
+        }
+        assert!(h.snapshot_previous_transforms(initial).is_err());
+        assert_eq!(h.history.as_ref().unwrap().pending, [0, 1]);
+        let revision = h.revision();
+        h.snapshot_previous_transforms(revision).unwrap();
+        assert_eq!(
+            h.previous_world_matrices(revision).unwrap()[1].elements[12],
+            9.0
+        );
+        assert!(h.history.as_ref().unwrap().pending.is_empty());
     }
 
     #[test]

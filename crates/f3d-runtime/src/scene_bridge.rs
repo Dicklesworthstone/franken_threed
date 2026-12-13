@@ -342,6 +342,63 @@ impl SceneCoreBridge {
     }
 }
 
+/// Query the post chain's two permitted scratch pairs at allocation time.
+/// The caller owns the initialized application Wasm instance and GPU textures.
+#[cfg(all(feature = "browser", target_arch = "wasm32"))]
+#[wasm_bindgen]
+pub fn f3d_visual_scratch_reuse(width: u32, height: u32) -> Result<u32, JsValue> {
+    f3d_gpu::aliasing::visual_scratch_reuse(width, height)
+        .map_err(|error| JsValue::from_str(&error.to_string()))
+}
+
+/// Per-renderer visual diagnostics. Source logical counters remain separate.
+#[cfg(all(
+    feature = "visual-telemetry",
+    feature = "browser",
+    target_arch = "wasm32"
+))]
+#[wasm_bindgen]
+pub struct WasmVisualTelemetry(f3d_gpu::TelemetryRing<16>);
+
+#[cfg(all(
+    feature = "visual-telemetry",
+    feature = "browser",
+    target_arch = "wasm32"
+))]
+#[wasm_bindgen]
+impl WasmVisualTelemetry {
+    /// Use the feature negotiated on the device, not the adapter feature list.
+    #[wasm_bindgen(constructor)]
+    pub fn new(enabled: bool, quantization_us: Option<u32>) -> Self {
+        Self(f3d_gpu::TelemetryRing::new(
+            f3d_gpu::TelemetrySamplingMode::EveryFrame,
+            f3d_gpu::GpuTimestampCapability {
+                timestamp_query_enabled: enabled,
+                quantization_us: quantization_us.filter(|_| enabled),
+                developer_unquantized_flag: false,
+            },
+        ))
+    }
+
+    /// Commit one resolved sample. A measured zero survives quantization, while
+    /// an unavailable timestamp returns no duration.
+    pub fn record(&mut self, frame: u32, durations_ns: &[u64]) -> Option<u64> {
+        self.0.begin_frame(
+            u64::from(frame),
+            f3d_core::manifest::FeatureRoute::GeneralWebGpu,
+        );
+        for &ns in durations_ns {
+            self.0.record_gpu_timestamp_ns(ns);
+        }
+        match self.0.finish_frame()?.actual_gpu.gpu_timing {
+            f3d_gpu::GpuTimingSample::Measured {
+                pass_duration_ns, ..
+            } => Some(pass_duration_ns),
+            f3d_gpu::GpuTimingSample::Unavailable { .. } => None,
+        }
+    }
+}
+
 /// Browser `wasm-bindgen` wrapper over [`SceneCoreBridge`] for single-instance
 /// `f3d_runtime_bg.wasm` execution.
 #[cfg(all(feature = "browser", target_arch = "wasm32"))]
@@ -466,6 +523,19 @@ impl WasmSceneCoreBridge {
     /// Returns dense slot indices packed by the most recent `propagate_and_pack_staging`.
     pub fn last_dirty_slots(&self) -> Vec<u32> {
         self.inner.last_dirty_slots()
+    }
+
+    /// Read motion after propagation, independently of upload acknowledgement.
+    pub fn motion_affine_pairs(&self) -> Result<Vec<u8>, JsValue> {
+        self.inner
+            .scene
+            .pack_moved_affines()
+            .map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
+    /// Called only after submission of a main canvas frame using motion.
+    pub fn snapshot_previous_transforms(&mut self) {
+        self.inner.scene.snapshot_previous_transforms();
     }
 
     /// Returns `[active_slot, byte_offset, byte_len, dirty_count]`.

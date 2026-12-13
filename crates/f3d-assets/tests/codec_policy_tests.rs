@@ -8,8 +8,9 @@
 use f3d_assets::{
     AssetPreprocessPass, AssetPreprocessRequest, AsyncLoaderTrace, CodecClosureInput,
     DeduplicatedLoadInstance, ExternalInputSource, LoaderCallbackEvent, LoaderEventKind,
-    ReachableLoaderKind, TextureVariantPreservation, compute_runtime_codec_closure,
-    decide_asset_preprocessing, verify_async_loader_contract, verify_dedupe_isolation,
+    ReachableLoaderKind, TextureVariantPreservation, VisualConditioningPolicyRequest,
+    compute_runtime_codec_closure, decide_asset_preprocessing, decide_visual_conditioning,
+    verify_async_loader_contract, verify_dedupe_isolation,
 };
 
 #[test]
@@ -220,4 +221,72 @@ fn t10_7_codec_closure_auto_includes_runtime_decoders_on_file_input() {
     assert!(!closed_open_gpu.accepts_unseen_inputs);
     assert_eq!(closed_open_gpu.omitted_static_only_codecs, vec!["codec:draco"]);
     assert_eq!(closed_open_gpu.included_runtime_items, vec!["codec:ktx2"]);
+}
+
+#[test]
+fn t_vq2_19_visual_conditioning_policy_blocks_parity_and_logs_digests_for_studio() {
+    let parity_dec = decide_visual_conditioning(&VisualConditioningPolicyRequest {
+        asset_uri: "textures/brick_mr.png".into(),
+        visual_preset: "parity".into(),
+        retains_source_bytes: true,
+        hidden_gpu_only_stream: true,
+        source_digest_hex: "0123456789abcdef0123456789abcdef".into(),
+        conditioned_digest_hex: Some("fedcba9876543210fedcba9876543210".into()),
+    });
+    assert!(!parity_dec.apply_conditioning);
+    assert!(parity_dec.is_parity);
+    assert!(parity_dec.allow_parity_benchmark_claim);
+    assert_eq!(parity_dec.conditioned_digest_hex, None);
+
+    let unsafe_studio = decide_visual_conditioning(&VisualConditioningPolicyRequest {
+        asset_uri: "textures/brick_mr.png".into(),
+        visual_preset: "studio".into(),
+        retains_source_bytes: false,
+        hidden_gpu_only_stream: true,
+        source_digest_hex: "0123456789abcdef0123456789abcdef".into(),
+        conditioned_digest_hex: Some("fedcba9876543210fedcba9876543210".into()),
+    });
+    assert!(!unsafe_studio.apply_conditioning);
+    assert!(!unsafe_studio.allow_parity_benchmark_claim);
+
+    let ok_studio = decide_visual_conditioning(&VisualConditioningPolicyRequest {
+        asset_uri: "textures/brick_mr.png".into(),
+        visual_preset: "studio".into(),
+        retains_source_bytes: true,
+        hidden_gpu_only_stream: true,
+        source_digest_hex: "0123456789abcdef0123456789abcdef".into(),
+        conditioned_digest_hex: Some("fedcba9876543210fedcba9876543210".into()),
+    });
+    assert!(ok_studio.apply_conditioning);
+    assert!(!ok_studio.is_parity);
+    assert!(!ok_studio.allow_parity_benchmark_claim);
+    assert_eq!(
+        ok_studio.conditioned_digest_hex.as_deref(),
+        Some("fedcba9876543210fedcba9876543210")
+    );
+
+    let unknown_preset = decide_visual_conditioning(&VisualConditioningPolicyRequest {
+        asset_uri: "textures/brick_mr.png".into(),
+        visual_preset: "custom_typo".into(),
+        retains_source_bytes: true,
+        hidden_gpu_only_stream: true,
+        source_digest_hex: "0123456789abcdef0123456789abcdef".into(),
+        conditioned_digest_hex: Some("fedcba9876543210fedcba9876543210".into()),
+    });
+    assert!(!unknown_preset.apply_conditioning);
+    assert!(!unknown_preset.is_parity);
+    assert!(!unknown_preset.allow_parity_benchmark_claim);
+    assert_eq!(unknown_preset.conditioned_digest_hex, None);
+
+    let pass_ok = decide_asset_preprocessing(&AssetPreprocessRequest {
+        asset_uri: "models/tree.glb".into(),
+        pass: AssetPreprocessPass::VisualPresetConditioning,
+        proof_ref: Some("evidence/vq2_19/conditioning.json".into()),
+        loader_visible_attributes: true,
+        preserves_public_metadata: true,
+        preserves_response_shape: true,
+        original_retained_for_unknown_profile: true,
+        texture_preservation: None,
+    });
+    assert!(pass_ok.allowed);
 }

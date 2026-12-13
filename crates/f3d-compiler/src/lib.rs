@@ -43,6 +43,7 @@ pub use bundle_reader::{BundleReadError, INGEST_BUNDLE_SCHEMA_VERSION};
 pub use bundle_reader::{read_ingested_bundle_json, read_ingested_bundle_value};
 pub use codegen::{
     CompiledAppArtifact, CompiledPipeline, CompilerError, MaterialSpec, compile_specialized_app,
+    lower_material_flags_for_preset,
 };
 pub use guards::{
     CostModelConstants, CostModelDecision, CostModelInputs, DeoptPlan, DualEmissionPlan,
@@ -52,14 +53,15 @@ pub use guards::{
 pub use ir::{
     EffectId, EffectKind, ExprId, ExprKind, ForceWebGlState, FunctionId, IrArena, IrEffect,
     IrExpr, IrFunction, IrImport, IrModule, IrObject, IrObservation, IrProperty, IrStmt,
-    IrSummary, IrValue, ModuleId, NumericOp, NumericType, ObjectId, ObjectShape, ObservationId,
-    ObservationKind, PropertyId, RendererSite, SemanticIr, SiteId, StmtId, StmtKind,
+    IrSummary, IrValue, LightKind, ModuleId, NumericOp, NumericType, ObjectId, ObjectShape,
+    ObservationId, ObservationKind, PropertyId, RendererSite, SemanticIr, SiteId, StmtId, StmtKind,
     UnboundSource, ValueId, file_span,
 };
 pub use island_analysis::{
     AdmissionAnswers, IslandAnalysisReport, IslandCandidate, IslandKind, IslandRefusal,
-    IslandRefusalReason, MutatorRecord, NumericSemanticsSummary, ObjectOwnershipDecision,
-    ObservationBoundarySummary, PropertyReadRecord, PropertyWriteRecord, analyze_islands,
+    IslandRefusalReason, LightClassification, MutatorRecord, NumericSemanticsSummary,
+    ObjectOwnershipDecision, ObservationBoundarySummary, PropertyReadRecord, PropertyWriteRecord,
+    analyze_islands, classify_scene_lights,
 };
 pub use kernel_emit::{
     EmittedKernelBundle, GeneratedCodeSummary, GeneratedSourceMapEntry, emit_application_kernels,
