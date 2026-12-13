@@ -1804,7 +1804,7 @@ fn help_text() -> String {
         "f3d - FrankenThreeD CLI\n\
          \n\
          USAGE:\n\
-           f3d build <entry> --out <destination> [--compat full] [--standalone | --deployment networked|networked-html] [--document-root <dir>] [--target browser|node] [--profile <run.json>] [--specialize-numeric] [--route-webgpu-renderer] [--route-webgl-renderer] [--require-accelerated-webgpu] [--format text|json]\n\
+           f3d build <entry> --out <destination> [--compat full] [--standalone | --deployment networked|networked-html] [--document-root <dir>] [--target browser|node] [--profile <run.json>] [--specialize-numeric] [--route-webgpu-renderer] [--route-webgl-renderer] [--visual-preset parity|studio|cinematic] [--specialize-rust-core [--rust-wasm-pkg <dir>]] [--require-accelerated-webgpu] [--format text|json]\n\
            f3d serve <directory-or-html> [--document-root <dir>] [--port 8080] [--isolate] [--csp] [--format text|json]\n\
            f3d inspect [--preset parity|studio|cinematic]\n\
            f3d inspect <entry> [--document-root <dir>] [--target browser|node] [--preset parity|studio|cinematic] [--format text|json]\n\

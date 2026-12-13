@@ -38,6 +38,19 @@ reachable controls and does not certify equivalence. A JSON `--profile`
 accepts `inputs`, `settings`, `permissions` and `workloads` as run metadata.
 Build records the path and selected field names without baking values into code.
 
+`build --visual-preset parity|studio|cinematic` passes the same normalized
+selection to emission and compiler analysis. The optional
+`application.visual_preset` records the requested mode even on a retained
+route. `inspect` uses `--preset`. The default remains parity.
+
+`--specialize-rust-core` requires `f3d_runtime.js` and `f3d_runtime_bg.wasm`
+in `--rust-wasm-pkg <dir>` or the compiler checkout's `out/browser-probe`.
+Networked output includes the package and bridge. A single HTML file embeds
+only reachable assets. `application.rust_core_wasm_bytes` records the emitted
+runtime binary size once, excluding unrelated Wasm and generated numeric
+kernels. It is absent when the option is off. Runtime use depends on the
+renderer route, visual preset, device and package features.
+
 `build`, `serve` and `explain` default to text. `--format json` prints the
 report or server URL on stdout and command failures on stderr. Exit 0 means
 success and 1 means failure. Output files use exclusive creation. Failures

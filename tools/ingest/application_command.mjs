@@ -40,6 +40,7 @@ async function application(command, args) {
     out: string, compat: string, deployment: string, standalone: flag, profile: string,
     "require-accelerated-webgpu": flag,
     "route-webgpu-renderer": flag, "route-webgl-renderer": flag, "specialize-numeric": flag,
+    "visual-preset": string, "specialize-rust-core": flag, "rust-wasm-pkg": string,
   });
   const { values, positionals, tokens } = parseArgs({args, allowPositionals: true, tokens: true, options});
   const seen = new Set();
@@ -58,6 +59,9 @@ async function application(command, args) {
   if (positionals.length !== 1 || !entry || !values.out)
     throw new Error("Usage: f3d build <entry> --out <destination> [--standalone | --deployment networked|networked-html]");
   if ((values.compat ?? "full") !== "full") throw new Error("Only --compat full is supported");
+  const rustCore = values["specialize-rust-core"] ?? false;
+  if (values["rust-wasm-pkg"] !== undefined && (!rustCore || !values["rust-wasm-pkg"]))
+    throw new Error("--rust-wasm-pkg requires a package directory and --specialize-rust-core");
   const deployment = values.deployment ?? (values.standalone ? "standalone" : "networked");
   if (!["networked", "standalone", "networked-html"].includes(deployment) ||
       (values.standalone && deployment !== "standalone"))
@@ -76,9 +80,14 @@ async function application(command, args) {
     ...frontend,
     routeWebGPURenderer: values["route-webgpu-renderer"], routeWebGLRenderer: values["route-webgl-renderer"],
     specializeNumeric: values["specialize-numeric"] ?? false,
+    visualPreset: values["visual-preset"],
+    specializeRustCore: rustCore, requireRustWasm: rustCore, rustWasmPkgDir: values["rust-wasm-pkg"],
     prepareStandaloneLoaders: packed, prepareStandaloneWorkers: packed,
     networkedImports, inMemory: packed, includeGraph: true,
   });
+  // The networked directory ships the package. A single document keeps only
+  // reachable assets, which can exclude the runtime on a retained route.
+  let rustCoreBytes = packed ? 0 : app.rustCore?.wasmBytes;
   let singleHtml = null;
   if (packed) {
     const { packHtml } = await import("./pack_html.mjs");
@@ -86,6 +95,9 @@ async function application(command, args) {
     singleHtml = packHtml(path.join(outDir, app.htmlFile), output, {
       rootDir: outDir, documentRoot: values["document-root"] ? outDir : null,
       networkedImports, outputFiles: app.outputFiles,
+      onWasmAsset(file, bytes) {
+        if (rustCore && file === path.resolve(outDir, app.rustCore.wasmBinary)) rustCoreBytes = bytes;
+      },
     });
     // The in-memory document is not a second file on disk.
     delete singleHtml.entryPoint;
@@ -95,6 +107,8 @@ async function application(command, args) {
     entries: packed ? [path.basename(output)] : app.isHtml ? [app.htmlFile] : app.entryFiles,
     file_count: packed ? 1 : app.emittedFiles.length, single_html: singleHtml,
     renderer_route: app.rendererRoute ?? null,
+    ...(app.visualPreset ? {visual_preset: app.visualPreset.name} : {}),
+    ...(rustCore ? {rust_core_wasm_bytes: rustCoreBytes} : {}),
     numeric_kernels: app.numericSpecialization?.compiledKernels ?? 0,
     require_accelerated_webgpu: values["require-accelerated-webgpu"] ?? false,
   } };

@@ -100,6 +100,24 @@ acceleration. Renderer substitution requires `--route-webgpu-renderer` or
 `--route-webgl-renderer` and an admitted construction site. Use `--target node`
 for a networked JavaScript module that needs Node package resolution.
 
+`f3d build` defaults to `--visual-preset parity`. The opt-in `studio` and
+`cinematic` presets change visual quality on eligible renderer routes and
+are excluded from parity comparisons. To use the Rust visual runtime, supply
+a web-target wasm-bindgen package built from `f3d-runtime` with the
+`browser,visual-telemetry` features.
+
+```bash
+"$f3d" build ./app/index.html --standalone --out ./demo/studio.html \
+  --route-webgpu-renderer --visual-preset studio \
+  --specialize-rust-core --rust-wasm-pkg ./pkg
+"$f3d" explain ./demo/studio.f3d-report.json
+```
+
+Check `application.renderer_route` for the substitution decision.
+`application.rust_core_wasm_bytes` counts the runtime binary in the output.
+It can be zero when the packed page never imports the runtime. A nonzero
+count alone cannot establish that a renderer initialized or used Wasm.
+
 For packed pages, `application.single_html.outputBytes` gives the file size.
 `blobModules` counts large modules, Base64 bytes, optional UTF-8 text bytes,
 decoded bytes and chunks. Text chunks go directly into Blobs. When Base64

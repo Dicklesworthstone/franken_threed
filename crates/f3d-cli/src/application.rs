@@ -67,6 +67,10 @@ struct Application {
     file_count: usize,
     single_html: Option<Value>,
     renderer_route: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    visual_preset: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rust_core_wasm_bytes: Option<usize>,
     numeric_kernels: usize,
     profile: Option<Value>,
     require_accelerated_webgpu: bool,
@@ -87,7 +91,7 @@ impl Application {
         } else {
             "files"
         };
-        format!(
+        let mut summary = format!(
             "{} ({}, {} {files})\nOutput {}\nReport {}\n{renderer}. Compiled {} numeric kernels. No acceleration verified.",
             self.deployment,
             self.target,
@@ -95,7 +99,18 @@ impl Application {
             self.output,
             self.report,
             self.numeric_kernels
-        )
+        );
+        if let Some(preset) = &self.visual_preset {
+            summary.push_str(&format!("\nRequested visual preset {preset}."));
+        }
+        match self.rust_core_wasm_bytes {
+            Some(0) => summary.push_str("\nRust core Wasm was unreachable from the packed entry."),
+            Some(bytes) => {
+                summary.push_str(&format!("\nPackaged {bytes} bytes of Rust core Wasm."))
+            }
+            None => {}
+        }
+        summary
     }
 }
 
@@ -138,6 +153,16 @@ fn analyze(
     }
     let emission: Emission = serde_json::from_slice(&result.stdout)
         .map_err(|e| ApplicationFailed(format!("invalid frontend result: {e}")))?;
+    // Use the emitter's normalized selection. Inspect supplies its own preset.
+    let preset = match emission
+        .application
+        .as_ref()
+        .and_then(|app| app.visual_preset.as_deref())
+    {
+        Some(name) => VisualPresetMode::parse(name)
+            .ok_or_else(|| ApplicationFailed(format!("invalid emitted visual preset '{name}'")))?,
+        None => preset,
+    };
     let ir = read_ingested_bundle_value(&emission.graph)
         .map_err(|e| ApplicationFailed(format!("invalid application graph: {e}")))?;
     let mut analysis = build_compiler_report(

@@ -36,6 +36,8 @@ test("build, explain and serve a nested application with a real module and query
   assert.equal(header.allow_parity_benchmark_claim, false);
   assert.equal(measurements, null);
   assert.equal(app.compat, "full");
+  assert.equal(header.visual_preset, "Parity");
+  assert.ok(!("visual_preset" in app) && !("rust_core_wasm_bytes" in app));
   assert.equal(app.deployment, "standalone");
   assert.equal(app.file_count, 1);
   assert.equal(app.single_html.moduleCount, 1);
@@ -75,6 +77,64 @@ test("build, explain and serve a nested application with a real module and query
   assert.deepEqual(Buffer.from(await response.arrayBuffer()), fs.readFileSync(app.output));
   child.kill("SIGTERM");
   assert.deepEqual(await exited, [0, null]);
+});
+
+test("build and inspect agree on the requested preset even on a retained route", () => {
+  const cwd = fixture();
+  fs.writeFileSync(path.join(cwd, "app.html"), '<script type="module">document.title="retained"</script>');
+  const args = ["build", "app.html", "--standalone", "--format", "json"];
+  for (const preset of ["parity", "studio", "cinematic"]) {
+    const json = run(cwd, [...args, "--visual-preset", preset, "--out", preset + ".html"]);
+    const {application, ...analysis} = JSON.parse(json);
+    assert.deepEqual(analysis, JSON.parse(run(cwd, ["inspect", "app.html", "--preset", preset, "--format", "json"])));
+    assert.equal(analysis.header.allow_parity_benchmark_claim, false);
+    assert.equal(application.visual_preset, preset);
+    assert.equal(application.renderer_route, null);
+    assert.match(run(cwd, ["explain", application.report]), new RegExp("Requested visual preset " + preset));
+  }
+  for (const [options, error] of [
+    [["--visual-preset", "unknown"], /Unknown visual preset/],
+    [["--visual-preset", "studio", "--visual-preset", "parity"], /Duplicate option/],
+    [["--rust-wasm-pkg", "pkg"], /requires.*--specialize-rust-core/],
+    [["--specialize-rust-core", "--rust-wasm-pkg", "missing"], /RUST_CORE_WASM_MISSING/],
+  ]) assert.match(JSON.parse(run(cwd, [...args, ...options, "--out", "bad.html"], 1)).error, error);
+  assert.ok(!fs.existsSync(path.join(cwd, "bad.html")));
+  assert.ok(!fs.existsSync(path.join(cwd, "bad.f3d-report.json")));
+});
+
+test("the native Rust core count follows actual Wasm reachability in single-file builds", () => {
+  const cwd = fixture();
+  const three = new URL("../../../upstream/three.js/build/three.webgpu.js", import.meta.url);
+  fs.writeFileSync(path.join(cwd, "app.html"), `<script type="module">
+    import * as T from "${three.href}";
+    await fetch("unrelated.wasm");
+    const renderer = new T.WebGPURenderer();
+    await renderer.init();
+    renderer.render(new T.Scene(), new T.PerspectiveCamera());
+    </script>`);
+  // A minimal WebAssembly module tests packaging only. Real visual execution
+  // needs the browser runtime built with the visual-telemetry feature.
+  const bytes = Buffer.from("0061736d01000000", "hex");
+  fs.writeFileSync(path.join(cwd, "unrelated.wasm"), bytes);
+  fs.mkdirSync(path.join(cwd, "pkg"));
+  fs.writeFileSync(path.join(cwd, "pkg/f3d_runtime_bg.wasm"), bytes);
+  fs.writeFileSync(path.join(cwd, "pkg/f3d_runtime.js"),
+    'export default () => WebAssembly.instantiateStreaming(fetch(new URL("f3d_runtime_bg.wasm", import.meta.url)));');
+  const args = ["build", "app.html", "--visual-preset", "studio", "--specialize-rust-core", "--rust-wasm-pkg", "pkg", "--format", "json"];
+  const directory = JSON.parse(run(cwd, [...args, "--out", "dist"])).application;
+  assert.equal(directory.rust_core_wasm_bytes, bytes.length);
+  assert.deepEqual(fs.readFileSync(path.join(directory.output, "f3d_wasm/f3d_runtime_bg.wasm")), bytes);
+  const retained = JSON.parse(run(cwd, [...args, "--standalone", "--out", "source.html"])).application;
+  assert.equal(retained.rust_core_wasm_bytes, 0);
+  assert.equal(retained.single_html.startupMemory.payload.decodedWasmAssetBytes, bytes.length);
+  const json = run(cwd, [...args, "--standalone", "--route-webgpu-renderer", "--out", "studio.html"]);
+  const {application: app, header} = JSON.parse(json);
+  assert.equal(header.visual_preset, "Studio");
+  assert.equal(app.renderer_route.routed, true);
+  assert.equal(app.rust_core_wasm_bytes, bytes.length);
+  assert.equal(app.single_html.startupMemory.payload.decodedWasmAssetBytes, 2 * bytes.length);
+  assert.ok(app.single_html.cspSources["script-src"].includes("'wasm-unsafe-eval'"));
+  assert.equal(run(cwd, ["explain", app.report, "--format", "json"]), json);
 });
 
 test("networked Node output runs from its own module scope and preserves builtins", async () => {

@@ -296,7 +296,8 @@ function rewriteSrcset(source, embed) {
  * @param {string} entryPath HTML entry in an already-emitted application tree.
  * @param {string} outputPath Fresh single-file destination, never overwritten.
  * @param {{rootDir?: string, documentRoot?: string | URL, maxBytes?: number, maxFiles?: number,
- *   networkedImports?: boolean, outputFiles?: Map<string, string | Uint8Array>}} options
+ *   networkedImports?: boolean, outputFiles?: Map<string, string | Uint8Array>,
+ *   onWasmAsset?: (file: string, bytes: number) => void}} options
  */
 export function packHtml(
   entryPath,
@@ -306,6 +307,7 @@ export function packHtml(
     documentRoot = null,
     outputFiles = null,
     networkedImports = false,
+    onWasmAsset,
     maxBytes = 64 * 1024 * 1024,
     maxFiles = 4096,
   } = {},
@@ -1583,6 +1585,7 @@ export function packHtml(
       dataUrl(output, !raw && mime.startsWith("image/") ? mime + ";f3d-resource=" + identity : mime) +
       parsed.hash;
     assets.set(key, { data, original: bytes, output, mime });
+    if (mime === "application/wasm") onWasmAsset?.(fileURLToPath(parsed), output.byteLength);
     return data;
   }
   function integrity(value, original, output) {
