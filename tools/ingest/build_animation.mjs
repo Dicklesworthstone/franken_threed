@@ -391,7 +391,11 @@ export {fitAnimationShadowView,animationShadowWorldBounds} from './animation_sha
         "export {createGpuAnimationEnvironment} from './animation_environment.mjs';\n",
     );
     if (threeScene) {
-      outputs.set("three_environment.mjs", fs.readFileSync(new URL("./three_environment.mjs", import.meta.url), "utf8"));
+      // ThreeScene loads automatic IBL on demand. The static import walk
+      // cannot discover these roots after the package has been relocated.
+      for (const name of ["three_environment.mjs", "gpu_compute_pmrem.mjs", "visual_preset.mjs"]) {
+        outputs.set(name, fs.readFileSync(new URL("./" + name, import.meta.url), "utf8"));
+      }
       outputs.set("gpu_playback.mjs", outputs.get("gpu_playback.mjs") +
         "export {createGpuThreeEnvironment,ThreeEnvironmentError} from './three_environment.mjs';\n");
     }

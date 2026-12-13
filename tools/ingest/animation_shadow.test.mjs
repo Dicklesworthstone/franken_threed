@@ -643,56 +643,23 @@ test("shadow completion failures reach the receiving renderer without transferri
   s.dispose();
 });
 
-// Use the production builder and complete shadow/render modules. Only unrelated
-// pose decoding and scene/deformer creation are substituted at package assembly.
+// Build with the production module graph, then require every runtime import
+// from the moved entry to stay inside the deployed directory.
 import fs from "node:fs";
+import { registerHooks } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { buildAnimation } from "./build_animation.mjs";
 
-async function packageFixture() {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "f3d-shadow-package-")),
-    toolkit = path.join(root, "toolkit");
-  fs.mkdirSync(toolkit);
-  for (const name of [
-    "build_animation.mjs",
-    "animation_render.mjs",
-    "animation_shadow.mjs",
-    "animation_shadow_receiver.mjs",
-    "animation_scene_shadow.mjs",
-    "animation_shadow_view.mjs",
-  ]) {
-    fs.copyFileSync(new URL("./" + name, import.meta.url), path.join(toolkit, name));
-  }
-  fs.writeFileSync(
-    path.join(toolkit, "animation_gltf.mjs"),
-    "export function decodeGltfAnimation(model){return model;}",
-  );
-  fs.writeFileSync(
-    path.join(toolkit, "animation_runtime.mjs"),
-    `export class AnimationPoseError extends Error {constructor(code,message){super(message);this.code=code;}}
-export function createAnimationPlayer(){return {nodeCount:1,clips:[],instances:[],morphWeights:[],dispose(){}};}`,
-  );
-  for (const [file, name] of [
-    ["animation_controller", "createAnimationController"],
-    ["animation_deformer", "createAnimationDeformer"],
-    ["animation_webgpu", "createGpuAnimationDeformer"],
-    ["animation_scene", "createGpuAnimationScene"],
-  ]) {
-    fs.writeFileSync(
-      path.join(toolkit, file + ".mjs"),
-      `export function ${name}(){throw Error('unused package boundary');}`,
-    );
-  }
-  for (const name of ["animation_draw_order.mjs", "animation_bounds.mjs"])
-    fs.writeFileSync(path.join(toolkit, name), "export {};");
+function packageFixture() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "f3d-shadow-package-"));
   const entry = path.join(root, "model.gltf");
   fs.writeFileSync(entry, JSON.stringify({ asset: { version: "2.0" }, nodes: [{}] }));
-  const { buildAnimation } = await import(pathToFileURL(path.join(toolkit, "build_animation.mjs")));
-  return { root, toolkit, entry, buildAnimation };
+  return { root, entry, buildAnimation };
 }
-test("relocated GPU packages execute shadow casting and receiving without source modules", async () => {
-  const f = await packageFixture(),
+test("relocated GPU packages execute shadow casting and receiving without source modules", async (t) => {
+  const f = packageFixture(),
     out = path.join(f.root, "package"),
     built = f.buildAnimation(f.entry, out, { webgpu: true });
   for (const name of ["animation_shadow.mjs", "animation_shadow_receiver.mjs"]) {
@@ -704,7 +671,13 @@ test("relocated GPU packages execute shadow casting and receiving without source
   }
   const moved = path.join(f.root, "deployed");
   fs.renameSync(out, moved);
-  fs.renameSync(f.toolkit, f.toolkit + ".unavailable");
+  const prefix = pathToFileURL(fs.realpathSync(moved) + path.sep).href;
+  const hooks = registerHooks({resolve(name, context, next) {
+    const result = next(name, context);
+    if (context.parentURL?.startsWith(prefix)) assert.ok(result.url.startsWith(prefix), result.url);
+    return result;
+  }});
+  t.after(() => hooks.deregister());
   const api = await import(pathToFileURL(path.join(moved, built.gpuEntry))),
     d = deviceSpy(),
     g = gpu();
@@ -728,7 +701,7 @@ test("relocated GPU packages execute shadow casting and receiving without source
   shadow.dispose();
 });
 test("GPU package budgets include shadow dependencies while CPU packages stay unchanged", async () => {
-  const f = await packageFixture(),
+  const f = packageFixture(),
     a = f.buildAnimation(f.entry, path.join(f.root, "sized"), { webgpu: true });
   const short = path.join(f.root, "short");
   assert.throws(
@@ -744,13 +717,15 @@ test("GPU package budgets include shadow dependencies while CPU packages stay un
   const cpu = f.buildAnimation(f.entry, path.join(f.root, "cpu"));
   assert.equal(cpu.emittedFiles.includes("animation_shadow.mjs"), false);
   assert.equal(cpu.emittedFiles.includes("animation_shadow_receiver.mjs"), false);
-  const source = fs.readFileSync(path.join(f.toolkit, "build_animation.mjs"), "utf8");
-  const before = source
-    .replace(",'animation_shadow.mjs','animation_shadow_receiver.mjs'", "")
-    .replace("export {createGpuAnimationShadowMap} from './animation_shadow.mjs';\\n", "");
-  assert.notEqual(before, source);
-  fs.writeFileSync(path.join(f.toolkit, "before.mjs"), before);
-  const { buildAnimation: old } = await import(pathToFileURL(path.join(f.toolkit, "before.mjs")));
+  // Rebuild from a CPU-only toolkit with no shadow modules available.
+  const toolkit = path.join(f.root, "cpu-toolkit");
+  fs.mkdirSync(toolkit);
+  fs.copyFileSync(new URL("./build_animation.mjs", import.meta.url), path.join(toolkit, "build_animation.mjs"));
+  for (const name of ["animation_gltf.mjs", "gltf_instancing.mjs", "animation_package_modules.mjs",
+    ...cpu.emittedFiles.filter(name => name.endsWith(".mjs") && !["animation.mjs", "playback.mjs"].includes(name))]) {
+    fs.symlinkSync(new URL("./" + name, import.meta.url), path.join(toolkit, name));
+  }
+  const { buildAnimation: old } = await import(pathToFileURL(path.join(toolkit, "build_animation.mjs")));
   const prior = old(f.entry, path.join(f.root, "prior"));
   assert.equal(prior.outputBytes, cpu.outputBytes);
   for (const name of cpu.emittedFiles)
