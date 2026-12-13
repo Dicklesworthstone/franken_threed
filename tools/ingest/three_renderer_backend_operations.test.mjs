@@ -175,6 +175,7 @@ test('inspecting fixed materials preserves physical instancing and exposes every
   await f.renderer.renderAsync(f.scene, f.camera);
   const draws = watched.events.filter(event => event.name === 'draw');
   assert.equal(draws.length, 1); assert.equal(f.device.encodedDrawCalls, 1);
+  assert.equal(f.renderer.info.memory.geometries, 1, 'instanced fixed draws share a source geometry');
   assert.equal(draws[0].parameters.instanceCount, 2);
   assert.deepEqual(draws[0].target.sourceDraws.map(draw => draw.object), [f.mesh, second]);
   assert.equal(f.device.snapshots.flat()[0].args[1], 2, 'inspection preserves the real grouped GPU instance count');
@@ -263,8 +264,14 @@ test('Timeline-visible bundle methods record real draws once and observe every w
   const f = fixture(t), group = new T.BundleGroup(), watched = observe(f);
   group.add(f.mesh); f.scene.add(group);
   await f.renderer.init(); f.renderer.info.frame = 1;
+  const {info} = f.renderer;
+  const counters = () => [info.render.drawCalls, info.render.triangles, info.memory.geometries];
   f.renderer.render(f.scene, f.camera); await flush(f.renderer);
+  assert.deepEqual(counters(), [1, 2, 1]);
+  info.reset();
   f.renderer.info.frame = 2; f.renderer.render(f.scene, f.camera); await flush(f.renderer);
+  assert.deepEqual(counters(), [0, 0, 1]);
+  assert.equal(info.f3d.nativeDrawCalls, 1);
   assert.equal(f.device.bundleEncoders.length, 1, 'the second frame reuses the actual native bundle');
   assert.equal(watched.events.filter(event => event.name === 'draw').length, 1);
   assert.equal(watched.events.filter(event => event.name === 'beginBundle').length, 1);
@@ -272,4 +279,48 @@ test('Timeline-visible bundle methods record real draws once and observe every w
   assert.deepEqual(watched.events.filter(event => event.name === 'addBundle').map(event => event.frame), [1, 2]);
   assert.equal(f.device.snapshots.flat().length, 2, 'both frames execute the recorded native draw');
   assert.equal(f.inspector.currentRender, null); assert.equal(f.renderer.info.frame, 2);
+});
+
+test('native Info is visible in source callbacks and tracks shared geometry across disposal and reuse', async t => {
+  const f = fixture(t), {renderer, geometry, scene, camera} = f, {info} = renderer;
+  const instances = new T.InstancedMesh(geometry, f.material, 3);
+  instances.frustumCulled = false; instances.renderOrder = 1;
+  scene.add(instances);
+  await renderer.init();
+  await renderer.compileAsync(scene, camera);
+  const counters = () => [info.render.drawCalls, info.render.triangles, info.memory.geometries];
+  assert.equal(info.render.drawCalls, 0);
+  const seen = [];
+  f.mesh.onAfterRender = instances.onAfterRender = () => seen.push(counters());
+  renderer.render(scene, camera);
+  assert.deepEqual(seen, [[1, 2, 1], [2, 8, 1]]);
+  await flush(renderer);
+  assert.deepEqual(counters(), [2, 8, 1]);
+  renderer.clear(); await flush(renderer);
+  assert.equal(info.memory.geometries, 1);
+  geometry.dispose();
+  assert.equal(info.memory.geometries, 0);
+  info.reset(); renderer.render(scene, camera); await flush(renderer);
+  assert.deepEqual(counters(), [2, 8, 1]);
+  await renderer.dispose();
+  assert.deepEqual(counters(), [0, 0, 0]);
+});
+
+test('reset during preparation counts pending recording once without replaying hooks or warm draws', async t => {
+  const f = fixture(t), {renderer, scene, camera} = f, {info} = renderer;
+  const group = new T.BundleGroup();
+  group.add(f.mesh); scene.add(group);
+  let hooks = 0;
+  f.mesh.onAfterRender = () => { hooks++; };
+  await renderer.init();
+  renderer.render(scene, camera);
+  renderer.render(scene, camera);
+  assert.equal(info.render.drawCalls, 1);
+  info.reset();
+  assert.equal(info.render.drawCalls, 0);
+  await flush(renderer);
+  assert.equal(info.render.drawCalls, 1);
+  assert.equal(info.render.triangles, 2);
+  assert.equal(hooks, 1);
+  assert.equal(f.device.snapshots.flat().length, 2);
 });

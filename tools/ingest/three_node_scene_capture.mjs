@@ -148,7 +148,8 @@ function freshOrdinaryShadowScene(three, root, camera, renderer, hierarchy, visi
 export function captureThreeNodeScene(three, root, camera, {getPrograms, renderer,
   overrideMaterial = null, maxNodes = 16384, maxDraws = 16384, uniforms = true,
   maxUniformBytes = 64 * 1024 * 1024, raster, getTextures, getStorage, destination = null, backgroundMesh = null,
-  withFramebufferCopies = null, onBeginRender = null, renderLists = null, renderId = renderer?.info?.calls,
+  withFramebufferCopies = null, onBeginRender = null, onGeometry = null, info = null,
+  renderLists = null, renderId = renderer?.info?.calls,
   bundles = null, bundleDepth = 0, implicitBundles = false, sortState = null, matricesUpdated: sourceMatricesUpdated = false,
   sceneHooks = false, clippingView = null, renderRoot = root, extraLights = [],
   renderObjectFunction: selectedRenderObject = renderer?.getRenderObjectFunction?.() ?? null,
@@ -779,6 +780,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
           // including when this fixed draw is still waiting for its pipeline.
           const lease = bundles.captureGeometry(source, null, renderId);
           bundleGeometries.push(lease); charge(lease.takeUploadedBytes());
+          if (uniforms) onGeometry?.(source);
           view = Object.freeze({source, geometry: lease.geometry,
             groups: Object.freeze(source.groups.map(group => Object.freeze({...group})))});
           captured.set(source, view);
@@ -1135,6 +1137,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     return storageOwner.vertexAttribute(lease, view);
   };
   const capturedDraws = [], capturedBundleDraws = [], sharedFogResources = [], indirectUploads = new Map();
+  let countedNativeDraws = 0;
   const preparedIndirectUses = [];
   let indirectCalls = 0;
   const captureIndirectUpload = (object, geometry) => {
@@ -1433,6 +1436,20 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       draw.occlusionTest = draw.object.occlusionTest === true;
       if (draw.nodeBundle && !draw.bundleWarm && draw.occlusionTest && !(camera.isArrayCamera && camera.cameras.length))
         three.warnOnce('WebGPUBackend: Occlusion queries can not be recorded into render bundles.');
+      // r186 updates Info before node after-updates and object callbacks.
+      // Replaying a bundle executes GPU commands without calling backend.draw.
+      if (uniforms && info) {
+        const views = draw.nodeViews?.length ?? 1;
+        const active = draw.instanceCount !== 0 && !draw.nodeIndirect?.skip;
+        countedNativeDraws += views * (batchDraws?.length ?? Number(active));
+        if (!draw.bundleWarm) {
+          onGeometry?.(draw.geometry);
+          if (active) for (let view = 0; view < views; view++) {
+            if (batchDraws === null) info.update(draw.object, draw.count, draw.instanceCount);
+            else for (const part of batchDraws) info.update(draw.object, part.count, 1);
+          }
+        }
+      }
       programs.after(draw.binding.nodeProgram, updateContext);
       draw.nodeFramebufferCopies = Object.freeze(beforeCopies);
       draw.nodeFramebufferAfterCopies = Object.freeze(afterCopies);
@@ -1810,7 +1827,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   return Object.freeze({objects, excludedObjects, visibility, nativeLights, bundleObjects, sceneHierarchy, capturedHierarchy: hierarchy,
     get bundleGeometries() { return Object.freeze(bundleGeometries.slice()); },
     sortObjects, sortCaptured: customSort && uniforms, sceneEnvironmentNode, sceneFogNode, occlusionRequested, phases: Object.freeze(phases),
-    get bindings() { return preparedBindings ?? acceptedBindings; }, draws: Object.freeze(draws), bytes, background: backgroundMesh !== null,
+    get bindings() { return preparedBindings ?? acceptedBindings; }, draws: Object.freeze(draws), countedNativeDraws, bytes, background: backgroundMesh !== null,
     prepareAttributes() { for (const step of preparationSteps(false)) { /* publish without node updates */ } },
     ...(nodeCompilation ? {async compileAttributes(prepare) { for (const step of preparationSteps(true)) await prepare(); }} : {}),
     installAttributes() { for (const draw of draws) draw.nodeAttributes?.install(); },

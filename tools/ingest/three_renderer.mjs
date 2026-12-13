@@ -683,6 +683,25 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
         Object.assign(this.xr, {_cameraL, _cameraR, _cameras: [_cameraL, _cameraR], _cameraXR,
           getCamera() { return this._cameraXR; }});
       }
+      const nativeGeometries = new Set();
+      const resetPendingInfo = () => {
+        // A manual reset before the FIFO drains starts a new counting window
+        // for outstanding work. Never carry it across animation frames.
+        for (const request of this._pending) {
+          if (request.nodeFrame?.countedNativeDraws) request.resetFrame = this._nodes.nodeFrame.frameId;
+        }
+      };
+      const releaseGeometry = ({target}) => {
+        if (!nativeGeometries.delete(target)) return;
+        target.removeEventListener('dispose', releaseGeometry);
+        this.info.memory.geometries--;
+      };
+      this._trackNativeGeometry = geometry => {
+        if (nativeGeometries.has(geometry)) return;
+        geometry.addEventListener('dispose', releaseGeometry);
+        nativeGeometries.add(geometry);
+        this.info.memory.geometries++;
+      };
       this.info = {
         autoReset: true, calls: 0, frame: 0,
         render: {calls: 0, frameCalls: 0, drawCalls: 0, triangles: 0, points: 0, lines: 0, timestamp: 0},
@@ -709,12 +728,23 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
           hud: () => formatF3dDiagnosticHud(this.info),
         },
         memoryMap: new WeakMap(),
+        update(object, count, instanceCount) {
+          this.render.drawCalls++;
+          if (object.isMesh || object.isSprite) this.render.triangles += instanceCount * (count / 3);
+          else if (object.isPoints) this.render.points += instanceCount * count;
+          else if (object.isLineSegments) this.render.lines += instanceCount * (count / 2);
+          else if (object.isLine) this.render.lines += instanceCount * (count - 1);
+          else sourceError('WebGPUInfo: Unknown object type.');
+        },
         reset() {
+          resetPendingInfo();
           this.render.drawCalls = this.render.frameCalls = this.compute.frameCalls = 0;
           this.render.triangles = this.render.points = this.render.lines = 0;
         },
         dispose() {
           this.reset();
+          for (const geometry of nativeGeometries) geometry.removeEventListener('dispose', releaseGeometry);
+          nativeGeometries.clear();
           this.calls = this.render.calls = this.compute.calls = 0;
           this.render.timestamp = this.compute.timestamp = 0;
           for (const key in this.memory) this.memory[key] = 0;
@@ -2522,6 +2552,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
           renderObjectFunction: sceneLifecycle?.begun ? sceneLifecycle.renderObjectFunction : undefined,
           bundles: this._nodeBundles ??= createThreeNodeBundles(THREE, {maxEntries: maxDraws, maxBytes: sceneLimits.maxGeometryBytes, fail}),
           bundleDepth, onBeginRender, implicitBundles: classOptions.renderBundles === true,
+          onGeometry: this._trackNativeGeometry, info: this.info,
           getPrograms: () => this._nodeProgramSupport ??= createThreeNodePrograms({maxPrograms: maxBindings, ...nodePrograms, three: THREE, renderer: this}),
           getTextures: () => this._getSampledTextureInputs(), getStorage: () => this._getStorageInputs(), destination: target,
           withFramebufferCopies: (record, run) => {
@@ -2629,7 +2660,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
     }
     _submitFrame({scene, camera, frame, destination, mipLevel = 0, face = 0, generateCubeMipmaps = false, generateColorMipmaps = null, programFrame, programTextures, snapshot, overrideSnapshot, overrideMaterial, matricesUpdated, nodeFrame, backgroundState, materialFrame, hiddenObjects = null, sortState, clearOnly, outputPass = false, initializeOutputDepth = null, canvasFrameToken = null,
       webglSourceCamera = null, passCameraRequired = false, resolveColor = true, visualCamera,
-      sourceTarget = destination === this ? null : destination.target, deferred = false}) {
+      sourceTarget = destination === this ? null : destination.target, deferred = false, resetFrame = null}) {
       const cameraSafe = webglSourceCamera || programFrame?.toneMappingChunk !== undefined || programFrame?.uniformSnapshots
         ? materialFrame?.cameraSafe?.() : true;
       if (materialFrame && !cameraSafe && programFrame?.toneMappingChunk !== undefined) delete programFrame.toneMappingChunk;
@@ -2909,7 +2940,18 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
         this.info.f3d.nativeDrawCalls = 0;
         if (this._lastIdleSnapshot) this.info.f3d.idle = this._lastIdleSnapshot;
       } else if (d && !this._disposed) {
-        this.info.render.drawCalls += d.sourceDraws;
+        // Source node draws were accounted synchronously, before preparation
+        // and any retries. Other paths still report their draws at submission.
+        this.info.render.drawCalls += d.sourceDraws - (nodeFrame?.countedNativeDraws ?? 0);
+        if (resetFrame === this._nodes.nodeFrame.frameId) {
+          // Packets already contain the accepted subdraw ranges. Restore only
+          // their counters, without invoking object hooks or acquiring geometry.
+          for (const draw of nodeFrame.draws) {
+            if (draw.bundleWarm || !draw.instanceCount || draw.nodeIndirect?.skip) continue;
+            const views = draw.nodeViews?.length ?? 1;
+            for (let i = 0; i < views; i++) this.info.update(draw.object, draw.count, draw.instanceCount);
+          }
+        }
         this.info.f3d.nativeDrawCalls = d.drawCalls;
         this.info.f3d.autoIbl = resolvedVisualPreset.isParity ? null : (d.autoIbl ?? null);
         if (!resolvedVisualPreset.isParity) {
@@ -2949,7 +2991,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
           if (d.continuousLaw) this.info.f3d.visualPreset.continuousLaw = d.continuousLaw;
         }
         const memory = this.info.memory;
-        memory.geometries = d.geometryCount;
+        if (this._shaderEncodedOutput) memory.geometries = d.geometryCount;
         memory.attributesSize = d.geometryBytes + d.instanceBytes + d.deformationBytes;
         memory.uniformBuffersSize = d.rendererBytes;
         memory.renderTargets = this._targets.size;
