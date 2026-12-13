@@ -70,6 +70,19 @@ const opacityFields=values=>Object.fromEntries(['baseColorTexture','alphaTexture
 // Only a discard can make color or opacity affect the depth pass. Keep the
 // full material on the color path, including texture updates and callbacks.
 const shadowUsesAlpha=desc=>desc.options.alphaMode!=='OPAQUE'||desc.options.alphaTest||desc.hashedAlphaKind;
+// Project the local sphere onto view Z. The row length includes nonuniform
+// scale and parent shear, without transforming a box or allocating a matrix.
+function shadowReceiverDepth(bounds,m,v){
+  if(bounds.boundingSphere===null)bounds.computeBoundingSphere?.();
+  const sphere=bounds.boundingSphere;
+  if(!sphere||sphere.radius<0)return 0;
+  const x=v[2]*m[0]+v[6]*m[1]+v[10]*m[2];
+  const y=v[2]*m[4]+v[6]*m[5]+v[10]*m[6];
+  const z=v[2]*m[8]+v[6]*m[9]+v[10]*m[10];
+  const depth=-(x*sphere.center.x+y*sphere.center.y+z*sphere.center.z+v[2]*m[12]+v[6]*m[13]+v[10]*m[14]+v[14]);
+  const far=depth+sphere.radius*Math.hypot(x,y,z);
+  return Number.isFinite(far)?far:0;
+}
 const DEPTH=['never','always','less','less-equal','equal','greater-equal','greater','not-equal'];
 // Source renderable family -> native primitive topology. LineLoop is excluded:
 // the r186 WebGPU renderer reports it and draws nothing (see render traversal).
@@ -189,7 +202,7 @@ export async function createGpuThreeScene(device,scene,{
   const shadowEnabled=shadow!==null,shadowBlend=shadow?.blend??'reject',maxShadowBytes=shadow?.maxBytes??64*1024*1024;
   const shadowFilter=shadow?.filter??'vogel5',shadowTexelSnap=shadow?.texelSnap??false,shadowStaticCache=shadow?.staticCache??false;
   const shadowCsm3=shadow?.csm3??false,shadowCsm3Size=shadow?.csm3Size??1024,shadowCsm3Lambda=shadow?.csm3Lambda??0.72;
-  const shadowCsm3LightSize=shadow?.csm3LightSize??2.0,shadowCsm3Temporal=shadow?.csm3Temporal??true,shadowCsm3MaxDistance=shadow?.csm3MaxDistance??120;
+  const shadowCsm3LightSize=shadow?.csm3LightSize??2.0,shadowCsm3Temporal=shadow?.csm3Temporal??true,shadowCsm3MaxDistance=shadow?.csm3MaxDistance;
   const shadowStagingMode=shadow?.stagingMode??'none';
   const shadowSpotLayers=shadowEnabled&&!shadowCsm3&&shadowStagingMode!=='none'&&renderOptions.visualQuality?.spotLayers===true;
   if(!['none','shadows','full','ground'].includes(shadowStagingMode))fail('OPTIONS',`Unsupported shadow stagingMode: ${shadowStagingMode}`);
@@ -2190,6 +2203,8 @@ export async function createGpuThreeScene(device,scene,{
       const fogFrame=fogEnabled&&!nativeLightMode&&!arrayViews?.length?fogApi.threeFogDescriptor(sourceFog(),singleCamera,three):null;
       const backgroundFrame=phase!=='transparent'&&!arrayViews?.length?backgroundOwner?.capture(backgroundScene(),singleCamera)??null:null;
       const lightSources=[],casterObjects=[],casterItems=[],shadowDraws=[],probeGiObjects=[];
+      const fitReceivers=shadowOwner?.csm3Active&&frameStagingPlan?.synthesized&&shadowCsm3MaxDistance==null;
+      let receiverFar=0;
       const opaque=[],transmissive=[],transparent=[],transmissionBacks=[],stack=[{object:root,groupOrder:0}],descriptions=new Map(),projectionOrder=new Map();
       const get=(m,topology,object=null)=>{
         let byTopology=descriptions.get(m);if(!byTopology)descriptions.set(m,byTopology=new Map());
@@ -2290,7 +2305,12 @@ export async function createGpuThreeScene(device,scene,{
                 z=center.copy(bounds.boundingSphere.center).applyMatrix4(object.matrixWorld).applyMatrix4(vp).z;
               }
             }
+            const before=fitReceivers?opaque.length+transmissive.length+transparent.length:0;
             append(object,groupOrder,z);
+            if(fitReceivers&&frameStagingPlan.receivers.has(object)&&opaque.length+transmissive.length+transparent.length>before){
+              const bounds=object.boundingSphere!==undefined?object:g;
+              receiverFar=Math.max(receiverFar,shadowReceiverDepth(bounds,fixedObject(object).matrixWorld.elements,camera.matrixWorldInverse.elements));
+            }
             }
           }
         }
@@ -2366,7 +2386,7 @@ export async function createGpuThreeScene(device,scene,{
         if(minX<=maxX)casterBounds={min:[minX,minY,minZ],max:[maxX,maxY,maxZ]};
       }
       const shadowFrame=lightIndex<0?null:reuseOpaqueShadow?lastOpaqueShadowFrame.frame:shadowOwner.csm3Active
-        ? shadowOwner.capture(camera,{frameIndex:options.temporalFrameIndex??0,taaEnabled:options.taaEnabled!==false,taaResetFrame:options.taaResetFrame===true,casterBounds})
+        ? shadowOwner.capture(camera,{frameIndex:options.temporalFrameIndex??0,taaEnabled:options.taaEnabled!==false,taaResetFrame:options.taaResetFrame===true,casterBounds,receiverFar})
         : shadowSpotLayers?shadowOwner.capture(camera,{spots:frameStagingPlan.spots.map(source=>({source,lightIndex:lightSources.indexOf(source)}))})
         : shadowOwner.capture(camera);
       if(!reuseOpaqueShadow&&shadowFrame?.update)for(const object of casterObjects)

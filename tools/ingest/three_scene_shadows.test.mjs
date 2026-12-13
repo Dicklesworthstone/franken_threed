@@ -134,6 +134,7 @@ function setup(){
         },
         render(frame){if(controls.depthFail)throw controls.depthFail;events.push(['depth',frame]);this.version++;
           this.snapshot={version:this.version,view:{},sampler:{},viewProjection:[...frame.viewProjection]};},
+        renderLayers({layers}){events.push(['layers',layers]);this.snapshot={version:++this.version,view:{},sampler:{}};},
         sample(){return this.snapshot;},
       });m.whenIdle=()=>controls.depthIdle?.promise??Promise.resolve();
       m.dispose=()=>{m.disposed=true;for(const h of m.handles)h.dispose();};maps.push(m);
@@ -151,6 +152,41 @@ function setup(){
   return h;
 }
 
+test('synthesized cascades follow visible receiver depth while respecting camera and authored limits',async()=>{
+  const h=setup(),offscreen=new Mesh();
+  h.light.castShadow=false;
+  offscreen.viewVisible=false;offscreen.matrixWorld.elements[14]=-9000;h.scene.add(offscreen);
+  h.camera.far=10000;
+  const options={stagingMode:'full',csm3:true,staticCache:true};
+  const b=await h.create({shadow:options});
+  const slices=bridge=>{
+    h.render(bridge);
+    return h.calls('color').at(-1).shadow.cascades.map(c=>c.cascade);
+  };
+  const near=slices(b);
+  assert.equal(near[2][1],120);
+  // The local unit sphere projects to radius 500 along view Z under shear.
+  const e=h.receiver.matrixWorld.elements;
+  e[2]=300;e[10]=400;e[14]=-1600;
+  const far=slices(b);
+  assert.deepEqual(far.slice(0,2),near.slice(0,2));
+  assert.ok(far[2][2]>=2100&&far[2][1]<3000,'fade begins beyond the visible receiver only');
+  const outer=h.calls('layers').at(-1)[2];
+  assert.equal(outer.staticDraws.length+outer.dynamicDraws.length,1);
+  h.camera.far=1700;
+  assert.equal(slices(b)[2][1],1700);
+  h.camera.far=10000;e[2]=0;e[10]=1;e[14]=-5;
+  assert.deepEqual(slices(b),near);
+  b.dispose();
+  e[14]=-1600;
+  const limited=await h.create({shadow:{...options,csm3MaxDistance:120}});
+  assert.equal(slices(limited)[2][1],120);
+  limited.dispose();
+  h.light.castShadow=h.receiver.castShadow=true;
+  const authored=await h.create({shadow:{...options,rendererShadowMapEnabled:true}});
+  assert.equal(slices(authored)[2][1],120);
+  authored.dispose();
+});
 test('off-camera source casters share residency and submit depth before selective color',async()=>{
   const h=setup(),caster=new Mesh();caster.castShadow=true;caster.viewVisible=false;h.scene.add(caster);
   const borrowed=h.light.shadow.map,b=await h.create();h.render(b);

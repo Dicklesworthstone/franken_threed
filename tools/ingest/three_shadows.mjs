@@ -85,7 +85,8 @@ export function computeAutoCsmCascades(light, viewCamera, {
   layerHeight,
   mapWidth,
   mapHeight,
-  maxDistance = 120,
+  maxDistance,
+  receiverFar = 0,
   texelSnap = true,
   overlapRatio = 0.10,
   baseNormalBias = 0,
@@ -100,7 +101,7 @@ export function computeAutoCsmCascades(light, viewCamera, {
   const tileW = Math.max(1, layerWidth ?? mapWidth ?? 1024);
   const tileH = Math.max(1, layerHeight ?? mapHeight ?? tileW);
   const near = Math.max(viewCamera?.near ?? 0.1, 1e-3);
-  const far = Math.min(Math.max(viewCamera?.far ?? 100, near + 0.1), Math.max(maxDistance, near + 1.0));
+  const far = Math.min(Math.max(viewCamera?.far ?? 100, near + 0.1), Math.max(maxDistance ?? 120, near + 1.0));
   const lam = Math.max(0.0, Math.min(1.0, lambda));
   const ovRatio = Math.max(0.0, Math.min(0.4, overlapRatio));
 
@@ -111,6 +112,14 @@ export function computeAutoCsmCascades(light, viewCamera, {
     const logSplit = near * Math.pow(far / near, p);
     const uniSplit = near + (far - near) * p;
     splits.push(lam * logSplit + (1.0 - lam) * uniSplit);
+  }
+
+  // Only the outer slice needs to reach distant synthesized receivers. Keep
+  // the near splits stable and put the final fade beyond the last receiver.
+  const lastNear = splits[cascades - 1];
+  if (maxDistance == null && receiverFar > lastNear && Number.isFinite(receiverFar)) {
+    const reach = lastNear + (receiverFar - lastNear) / (1 - ovRatio);
+    splits[cascades] = Math.max(far, Math.min(viewCamera?.far ?? far, reach));
   }
 
   // 2. Build orthonormal light basis from world-space light -> target
@@ -202,7 +211,11 @@ export function computeAutoCsmCascades(light, viewCamera, {
       ? Math.max(tightRadius * 2.0, Math.min(Math.max(0, projBounds.maxD) + 2.0, 500.0))
       : tightRadius * 2.0;
 
-    if (prev) {
+    const gbFactor = Array.isArray(guardBandStates) ? (guardBandFactors[c] ?? 1.25) : 1.0;
+    const radius = Math.ceil(tightRadius * gbFactor * 16) / 16;
+    // A distant receiver can leave a large map covering a much smaller view.
+    // Allow guard-band hysteresis in both directions, then recover texel density.
+    if (prev && prev.radius <= radius * gbFactor) {
       const dirDot = prev.fwd[0] * fwd[0] + prev.fwd[1] * fwd[1] + prev.fwd[2] * fwd[2];
       const centerDist = Math.hypot(cx - prev.center[0], cy - prev.center[1], cz - prev.center[2]);
       const boundsCovered = !projBounds || (
@@ -228,8 +241,6 @@ export function computeAutoCsmCascades(light, viewCamera, {
       }
     }
 
-    const gbFactor = Array.isArray(guardBandStates) ? (guardBandFactors[c] ?? 1.25) : 1.0;
-    const radius = Math.ceil(tightRadius * gbFactor * 16) / 16;
     const zPullback = Math.max(reqPullback, radius * 2.5);
     const zForward = Math.max(reqForward, radius * 2.0);
     const zDepth = zPullback + zForward;
@@ -1219,7 +1230,7 @@ function stagedSpotProjection(three, light) {
 export async function createGpuThreeShadow(device, light, {three, maxBytes = 64 * 1024 * 1024,
   casterLayouts,
   spotLayers = false,
-  maxDraws = 1024, maxMeshes = 1024, label = 'f3d-three-shadow', signal, clipping = false, maxClippingPlanes = 8, textureTransforms = false, alphaMaps = false, alphaTextureComponent = 'g', filter = 'vogel5', texelSnap = false, staticCache = false, csm3 = false, csm3Size = 1024, csm3Lambda = 0.72, csm3LightSize = 2.0, csm3Temporal = true, csm3MaxDistance = 120, synthesized = false, overrideMapSize = null, overrideBias = null, hashedAlpha = false} = {}) {
+  maxDraws = 1024, maxMeshes = 1024, label = 'f3d-three-shadow', signal, clipping = false, maxClippingPlanes = 8, textureTransforms = false, alphaMaps = false, alphaTextureComponent = 'g', filter = 'vogel5', texelSnap = false, staticCache = false, csm3 = false, csm3Size = 1024, csm3Lambda = 0.72, csm3LightSize = 2.0, csm3Temporal = true, csm3MaxDistance, synthesized = false, overrideMapSize = null, overrideBias = null, hashedAlpha = false} = {}) {
   if(typeof clipping!=='boolean'||!Number.isSafeInteger(maxClippingPlanes)||maxClippingPlanes<1||maxClippingPlanes>64)
     fail('OPTIONS','Invalid clipping profile');
   if(typeof textureTransforms!=='boolean') fail('OPTIONS','textureTransforms must be boolean');
@@ -1371,6 +1382,7 @@ export async function createGpuThreeShadow(device, light, {three, maxBytes = 64 
             layerWidth: csm3Size,
             layerHeight: csm3Size,
             maxDistance: csm3MaxDistance,
+            receiverFar: captureOptions?.receiverFar,
             texelSnap: texelSnap !== false,
             baseNormalBias: shadow.normalBias,
             casterBounds: captureOptions?.casterBounds ?? null,
