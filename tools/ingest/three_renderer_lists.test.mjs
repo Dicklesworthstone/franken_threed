@@ -238,7 +238,7 @@ test(`opaque=false suppresses the source output quad while retaining the linear 
   const f = await fixture(t), {renderer, scene, camera} = f; renderer.toneMapping = toneMapping;
   f.mesh(native('opaqueNode')); f.mesh(native('alphaNode', true));
   renderer.opaque = false; renderer.render(scene, camera); await renderer.waitForGPU();
-  assert.equal(renderer._hdr, true);
+  assert.equal(renderer.needsFrameBufferTarget, true);
   assert.deepEqual(names(f), ['alphaNode']);
   assert.equal(f.events.flatMap(event => event.draws).filter(draw => !draw.indexed).length, 0);
   assert.ok(meshDraws(f.events)[0].pipeline.fragment.targets.some(target => target.format === 'rgba16float'));

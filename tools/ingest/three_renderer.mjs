@@ -111,6 +111,9 @@ const MAX_NODE_CAPTURE_BYTES = 64 * 1024 * 1024;
 const MAX_MATERIAL_CAPTURE_VALUES = 1024 * 1024;
 const SOURCE_RENDERER_CONSTRUCTORS = new WeakMap();
 const ordinaryHasInstance = Function.prototype[Symbol.hasInstance];
+// Renderer._renderScene supplies a shared Scene to callbacks for roots such
+// as QuadMesh, while projecting the actual root and its camera.
+const dispatchScenes = new WeakMap();
 
 // r186 reads the depth range from the selected viewport. Vector4.clone()
 // copies only xyzw, so snapshot these extra fields before scene callbacks.
@@ -2048,7 +2051,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       const nodeFrame = native && !nodeCaptureDeferred
         ? this._captureNodeFrame({scene, camera, destination, backgroundState, overrideMaterial, captureCameras, mrt, renderId, sourceTarget, mipLevel, face, sortState, sceneLifecycle, canvasTarget, sourceCanvasOutput, onBeginRender: request.onBeginRender}) : null;
       if (nodeFrame) matricesUpdated = true;
-      if (nodeFrame?.sceneHierarchy) backgroundState = Object.freeze({...backgroundState,
+      if (nodeFrame?.sceneHierarchy) backgroundState = Object.freeze({background: null, ...backgroundState,
         nativeSceneProfile: Object.freeze({key, shadows: this.shadowMap.enabled})});
       // Native callbacks retain the original camera in _captureNodeFrame.
       // Fixed draws can wait on pipeline/texture preparation; capture their
@@ -2523,6 +2526,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
         outputColorSpace: this.outputColorSpace} : null;
       let captured;
       const previousOcclusion = this._occlusionContext;
+      const previousDispatcher = this._currentRenderObjectFunction;
       const bundleDepth = this._nodeCaptureDepth++;
       try {
         // Direct default output and clear() output quads leave the source's
@@ -2544,12 +2548,20 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
           maxQueries: maxDraws, maxContexts: maxBindings, fail});
         this._occlusionContext = queries.context(destination === this ? this._renderTarget : target, mrt,
           captureCameras ? bundleDepth : 0);
-        captured = captureThreeNodeScene(THREE, sceneLifecycle?.scene ?? scene, camera, {renderer: this, overrideMaterial, raster, backgroundMesh, renderLists: this, renderId, sortState,
+        const renderObjectFunction = !captureCameras ? null :
+          sceneLifecycle?.begun ? sceneLifecycle.renderObjectFunction : this.getRenderObjectFunction();
+        this._currentRenderObjectFunction = renderObjectFunction || this.renderObject;
+        let sceneRef = sceneLifecycle?.scene ?? scene;
+        if (renderObjectFunction && !sceneRef.isScene) {
+          sceneRef = dispatchScenes.get(THREE.Renderer);
+          if (!sceneRef) dispatchScenes.set(THREE.Renderer, sceneRef = new THREE.Scene());
+        }
+        captured = captureThreeNodeScene(THREE, sceneRef, camera, {renderer: this, overrideMaterial, raster, backgroundMesh, renderLists: this, renderId, sortState,
           fixedLightCapacity: backgroundState?.clustered ? 64 : 8,
           preferFixedVisualPipeline: !resolvedVisualPreset.isParity && destination === this && !this._shaderEncodedOutput && !this._outputRenderTarget && this._toneMapping() !== 'source' && !mrt,
           matricesUpdated: sceneLifecycle?.begun === true, sceneHooks: sceneLifecycle?.hooked === true,
           clippingView: sceneLifecycle?.clippingView, renderRoot: scene, extraLights: sceneLifecycle?.extraLights,
-          renderObjectFunction: sceneLifecycle?.begun ? sceneLifecycle.renderObjectFunction : undefined,
+          renderObjectFunction,
           bundles: this._nodeBundles ??= createThreeNodeBundles(THREE, {maxEntries: maxDraws, maxBytes: sceneLimits.maxGeometryBytes, fail}),
           bundleDepth, onBeginRender, implicitBundles: classOptions.renderBundles === true,
           onGeometry: this._trackNativeGeometry, info: this.info,
@@ -2571,6 +2583,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
         if (captured) this._occlusionContexts.set(captured, this._occlusionContext);
       } finally {
         this._nodeCaptureDepth--;
+        this._currentRenderObjectFunction = previousDispatcher;
         this._occlusionContext = previousOcclusion;
         if (sceneLifecycle?.begun) {
           sceneLifecycle.publicTarget = this._renderTarget;
@@ -3223,7 +3236,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
             request.key = sceneKey(this, request.scene, request.backgroundState);
             destination._wanted.set(request.scene, request.key);
             request.nodeFrame = this._captureNodeFrame(request);
-            if (request.nodeFrame?.sceneHierarchy) request.backgroundState = Object.freeze({...request.backgroundState,
+            if (request.nodeFrame?.sceneHierarchy) request.backgroundState = Object.freeze({background: null, ...request.backgroundState,
               nativeSceneProfile: Object.freeze({key: request.key, shadows: this.shadowMap.enabled})});
             request.matricesUpdated ||= !!request.nodeFrame || request.sceneLifecycle?.begun === true;
             if (request.captureCameras) {

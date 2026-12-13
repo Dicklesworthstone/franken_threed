@@ -899,7 +899,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   if (backgroundMesh?.matrixWorldAutoUpdate === true) backgroundMesh.updateMatrixWorld();
   if (!sourceMatricesUpdated) updateThreeCameraProjection(three, renderer, camera);
   const clippingCamera = clippingView ? Object.assign(Object.create(camera), {matrixWorldInverse: clippingView}) : camera;
-  const clippingContexts = nativeClippingScene ? captureThreeNodeClipping(three, {root: renderRoot, camera: clippingCamera, hierarchy, visibility,
+  const clippingContexts = nativeClippingScene || customRenderObject ? captureThreeNodeClipping(three, {root: renderRoot, camera: clippingCamera, hierarchy, visibility,
     shadowPass: !!shadowPass, maxPlanes: maxNodes, backgroundMesh, contextOwner: renderer,
     renderContext: builderRenderContext, fail}) : null;
   for (const binding of bindings) if (binding.nodeProgram === null)
@@ -1009,7 +1009,8 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   // selected source objects (including LOD visibility), not packed radiance;
   // its shared LightsNode/NodeFrame own light uniforms and update frequencies.
   context.lights = Object.freeze(lights);
-  const lighting = renderer.lighting, lightsNode = lighting?.getNode?.(root) ?? null;
+  // r186 keys the render list by the rendered object, but compileAsync uses sceneRef.
+  const lighting = renderer.lighting, lightsNode = lighting?.getNode?.(uniforms ? renderRoot : root) ?? null;
   if (lightsNode instanceof three.LightsNode) context.sourceLightsNode = lightsNode;
   if (customRenderObject && !(lightsNode instanceof three.LightsNode))
     fail('LIGHTS', 'Custom object dispatch requires the source Lighting owner');
@@ -1667,7 +1668,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   const previousDispatcher = renderer._currentRenderObjectFunction;
   renderer._currentRenderObjectFunction = uniforms && renderObjectFunction || renderer.renderObject;
   if (lightsNode) {
-    if (uniforms) lighting.beginRender(root);
+    if (uniforms) lighting.beginRender(renderRoot);
     lightsNode.setLights(context.lightingEnabled ? lights.slice() : []);
   }
   let captureCompleted = false;
@@ -1748,7 +1749,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       // A thrown source callback leaves its visible light selection in place.
       // Release our nesting slot without undoing those already-issued effects.
       const failedLights = captureCompleted ? null : lightsNode.getLights();
-      lighting.finishRender(root);
+      lighting.finishRender(renderRoot);
       if (!captureCompleted) lightsNode.setLights(failedLights);
     }
     renderer._currentRenderObjectFunction = previousDispatcher;

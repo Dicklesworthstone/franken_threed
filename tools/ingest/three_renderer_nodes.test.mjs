@@ -737,9 +737,12 @@ test('fixed projected shadows retain off-camera casters and their guarded upload
 test('culled fixed geometry remains fresh when a later hook first selects it',async t=>{
   const f=fixture(t);f.mesh.material=new T.MeshBasicMaterial();f.mesh.position.x=10000;
   const position=f.mesh.geometry.attributes.position;await f.renderer.compileAsync(f.scene,f.camera);
-  assert.equal(f.device.writes.length,0,'a culled fixed geometry never reaches the upload owner');
+  const compileWrites=f.device.writes.slice();
+  assert.equal(compileWrites.length,1);
   f.mesh.position.x=0;f.mesh.frustumCulled=false;position.array.fill(.375);let callbacks=0;
   f.mesh.onBeforeRender=()=>{callbacks++;};f.renderer.render(f.scene,f.camera);await drain(f.renderer);
+  const output=f.device.snapshots.flat().find(draw=>draw.presentation);
+  assert.ok([...output.streams.values()].includes(compileWrites[0].buffer),'only the output quad uploads during compile');
   const draw=nativeDraws(f.device)[0],bytes=draw.contents.get(draw.streams.get(0));
   assert.equal(new Float32Array(bytes.buffer,bytes.byteOffset,bytes.byteLength/4)[0],.375);
   assert.equal(callbacks,1);assert.equal(f.renderer._nodeCaptureBytes,0);
