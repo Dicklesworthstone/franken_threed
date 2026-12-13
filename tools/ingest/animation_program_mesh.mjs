@@ -36,7 +36,7 @@ import {gpuProgramModule} from './gpu_program_modules.mjs';
 
 const VERTEX = 1, FRAGMENT = 2;
 
-export function createProgramMeshes({device, format, colorFormats = format === null ? [] : [format], depthFormat, sampleCount, maxDraws, label, fail, scoped, lost, maxIndexBytes = 64 * 1024 * 1024, maxPointDraws = 65536, maxUniformBytes = 64 * 1024 * 1024}) {
+export function createProgramMeshes({device, format, colorFormats = format === null ? [] : [format], depthFormat, sampleCount, maxDraws, label, fail, scoped, lost, preparedPrograms = [], maxIndexBytes = 64 * 1024 * 1024, maxPointDraws = 65536, maxUniformBytes = 64 * 1024 * 1024}) {
   if (!Array.isArray(colorFormats) || (format === null ? colorFormats.length !== 0 : colorFormats[0] !== format))
     fail('ANIMATION_RENDER_OPTIONS', 'Program color attachments must match the renderer target');
   colorFormats = Object.freeze(colorFormats.slice());
@@ -95,17 +95,15 @@ export function createProgramMeshes({device, format, colorFormats = format === n
     const layouts = points ? geometry.layouts.map(l => ({...l, stepMode: 'instance'})) : [...geometry.layouts];
     for (const location of geometry.channels.missing)
       layouts.push({arrayStride: 0, stepMode: 'vertex', attributes: [{shaderLocation: location, offset: 0, format: 'float32x4'}]});
-    const build = uniformBinding => {
-    uniforms.live();
-    const allocated = scoped(device, () => {
-      const uniformLayout = uniformBinding.layout;
+    const issue = ({vertex, fragment, reflection}, uniformLayout, textures, immediate) => scoped(device, () => {
+      uniforms.live();
       if (!constant) {
         constant = device.createBuffer({label: `${label}/program-default-attribute`, size: 16, usage: 32 | 8, mappedAtCreation: true});
         try { new Float32Array(constant.getMappedRange()).set([0, 0, 0, 1]); constant.unmap(); }
         catch (error) { constant.destroy(); constant = null; throw error; }
       }
       // Float32 textures without float32-filterable bind as unfilterable (nearest only).
-      const sampleTypeOf = (t, i) => t.sampleType === 'float' && textures[i].sampleType === 'unfilterable-float' ? 'unfilterable-float' : t.sampleType;
+      const sampleTypeOf = (t, i) => t.sampleType === 'float' && textures?.[i].sampleType === 'unfilterable-float' ? 'unfilterable-float' : t.sampleType;
       const vertexModule = gpuProgramModule(device, {label: `${label}/vertex`, code: vertex});
       const fragmentModule = gpuProgramModule(device, {label: `${label}/fragment`, code: fragment});
       const primitiveTopology = points ? 'triangle-list' : provoking === 'line-strip' ? 'line-list' : {triangles: 'triangle-list', lines: 'line-list', 'line-strip': 'line-strip', points: 'point-list'}[topology];
@@ -130,7 +128,7 @@ export function createProgramMeshes({device, format, colorFormats = format === n
       const textureLayout = hit ? hit.textureLayout : reflection.textures.length ? device.createBindGroupLayout({label, entries: reflection.textures.flatMap((t, i) => [
         {binding: t.textureBinding, visibility: VERTEX | FRAGMENT, texture: {sampleType: sampleTypeOf(t, i), viewDimension: t.viewDimension ?? t.dimension}},
         {binding: t.samplerBinding, visibility: VERTEX | FRAGMENT, sampler: {type: t.comparison ? 'comparison' : sampleTypeOf(t, i) === 'float' ? 'filtering' : 'non-filtering'}}])}) : null;
-      const textureGroup = textureLayout ? device.createBindGroup({label, layout: textureLayout, entries: reflection.textures.flatMap((t, i) => [
+      const textureGroup = textures && textureLayout ? device.createBindGroup({label, layout: textureLayout, entries: reflection.textures.flatMap((t, i) => [
         {binding: t.textureBinding, resource: t.viewDimension === '2d-array' && t.dimension === 'cube'
           ? textures[i].cubeArrayView ?? textures[i].view : textures[i].view}, {binding: t.samplerBinding, resource: textures[i].sampler}])}) : null;
       if (hit) {
@@ -158,13 +156,37 @@ export function createProgramMeshes({device, format, colorFormats = format === n
     });
     // Publish only after both winding pipelines, shader modules and the
     // device scopes have succeeded. Immediate draws still return synchronously.
-    const remember = pipelines => {
-      const entry = allocated.value;
+    const remember = (entry, pipelines) => {
       if (!entry?.key) return;
       uniforms.live();
       variants.unshift({key: entry.key, textureLayout: entry.textureLayout, pipelines});
       if (variants.length > 64) variants.pop();
     };
+    const validated = allocation => Promise.race([Promise.all([allocation.value?.ready, allocation.errors,
+      allocation.value?.modulesReady]), uniforms.stopped]);
+    function warm() {
+      if (!preparedPrograms.length || topology !== 'triangles' || points || raster.blend || !preparedPrograms.includes(program)) return;
+      // Only a real draw of a source-matched program supplies the geometry
+      // and raster state. Never bind its textures or uniform data to a sibling.
+      const candidates = preparedPrograms.slice(0, 16);
+      preparedPrograms = [];
+      const sizes = new Map();
+      const matches = (a = [], b = []) => a.length === b.length && a.every((v, i) =>
+        v.name === b[i].name && v.location === b[i].location && v.glslType === b[i].glslType);
+      for (const other of candidates) {
+        const r = other.reflection;
+        if (other === program || r.points || !matches(r.attributes, reflection.attributes) || !matches(r.outputs, reflection.outputs)) continue;
+        const size = r.uniformBufferSize;
+        if (!sizes.has(size)) sizes.set(size, uniforms.prepareLayout(size));
+        sizes.get(size).then(async layout => {
+          const predicted = issue(other, layout, null, false);
+          const [pipelines] = await validated(predicted);
+          remember(predicted.value, pipelines);
+        }).catch(() => { /* Leave misses to normal registration, including device validation. */ });
+      }
+    }
+    const build = uniformBinding => {
+    const allocated = issue({vertex, fragment, reflection}, uniformBinding.layout, textures, immediate);
     const publish = pipelines => {
       if (allocated.error) throw allocated.error;
       if (validationError) throw validationError;
@@ -186,13 +208,14 @@ export function createProgramMeshes({device, format, colorFormats = format === n
     };
     if (immediate) {
       validation = Promise.all([validation, allocated.errors, allocated.value?.modulesReady])
-        .then(() => uniforms.whenIdle()).then(() => remember(allocated.value?.ready));
+        .then(() => uniforms.whenIdle()).then(() => remember(allocated.value, allocated.value?.ready));
       validation.catch(error => { validationError ??= error; });
       return publish(allocated.value?.ready);
     }
-    return Promise.race([Promise.all([allocated.value?.ready, allocated.errors, allocated.value?.modulesReady]), uniforms.stopped]).then(([pipelines]) => {
+    return validated(allocated).then(([pipelines]) => {
       const record = publish(pipelines);
-      remember(pipelines);
+      remember(allocated.value, pipelines);
+      if (allocated.value.key) warm();
       return record;
     });
     };

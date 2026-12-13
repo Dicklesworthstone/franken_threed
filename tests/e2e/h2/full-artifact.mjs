@@ -144,6 +144,7 @@ function buildHarnessScript(mode) {
     gpuSubmits: 0,
     shaderModules: 0,
     fixedPipelines: 0,
+    programPipelines: 0,
     gpuRenderPasses: 0,
     gpuErrors: [],
     pageErrors: [],
@@ -245,11 +246,14 @@ function buildHarnessScript(mode) {
       obs.device = dev;
       const createShaderModule = dev.createShaderModule.bind(dev);
       dev.createShaderModule = desc => { obs.shaderModules++; return createShaderModule(desc); };
-      const createPipeline = dev.createRenderPipelineAsync.bind(dev);
-      dev.createRenderPipelineAsync = desc => {
-        if (desc.label?.includes('/lit-')) obs.fixedPipelines++;
-        return createPipeline(desc);
-      };
+      for (const method of ['createRenderPipeline', 'createRenderPipelineAsync']) {
+        const createPipeline = dev[method].bind(dev);
+        dev[method] = desc => {
+          if (desc.label?.includes('/lit-')) obs.fixedPipelines++;
+          if (desc.vertex.entryPoint === 'f3d_vertex' && desc.depthStencil) obs.programPipelines++;
+          return createPipeline(desc);
+        };
+      }
       dev.addEventListener('uncapturederror', (e) => {
         obs.gpuErrors.push(String(e.error?.message ?? e.error));
       });
@@ -440,6 +444,7 @@ function buildHarnessScript(mode) {
       const byLabel = new Map(buttons.map((btn) => [btn.textContent.trim(), btn]));
 
       const materialResults = [];
+      const initialProgramPipelines = obs.programPipelines;
       for (const matName of materialsTarget) {
         const btn = byLabel.get(matName);
         if (!btn) {
@@ -450,6 +455,7 @@ function buildHarnessScript(mode) {
         const submitsBefore = obs.gpuSubmits;
         const modulesBefore = obs.shaderModules;
         const fixedBefore = obs.fixedPipelines;
+        const programsBefore = obs.programPipelines;
         btn.click();
         await waitFrames(2);
         const stats = await captureFrameStats();
@@ -459,6 +465,7 @@ function buildHarnessScript(mode) {
           submitsDelta: obs.gpuSubmits - submitsBefore,
           modulesCreated: obs.shaderModules - modulesBefore,
           fixedPipelinesCreated: obs.fixedPipelines - fixedBefore,
+          programPipelinesCreated: obs.programPipelines - programsBefore,
           newErrors: (obs.gpuErrors.length + obs.scopedGpuErrors.length + obs.pageErrors.length) - errBefore,
           ...stats,
         });
@@ -544,6 +551,7 @@ function buildHarnessScript(mode) {
           pageErrors: obs.pageErrors,
           consoleErrors: obs.consoleErrors,
           materialResults,
+          initialProgramPipelines,
           pretranslatedShaders: observedRenderer?.info.f3d?.pretranslatedShaders ?? [],
           liveExports,
           controlResults,
@@ -1092,7 +1100,9 @@ try {
   ]);
   for (const name of [...legacy, ...environment])
     assert.ok(liveSweep.pretranslatedShaders.includes(name), name + ' must consume its build-time WGSL');
+  assert.ok(liveSweep.initialProgramPipelines >= 14, 'expect both windings for all seven prepared programs before selection');
   for (const m of liveSweep.materialResults) {
+    assert.equal(m.programPipelinesCreated, 0, m.material + ' must reuse validated source pipelines');
     if (m.material !== 'shiny' && m.material !== 'matte')
       assert.equal(m.modulesCreated, 0, m.material + ' must reuse the warmed device modules');
     assert.equal(m.fixedPipelinesCreated, m.material === 'matte' ? 8 : 0, m.material + ' fixed pipeline requests');

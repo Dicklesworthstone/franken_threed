@@ -401,7 +401,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
   function createDispatcher(owner, destination = owner) {
     return (device, attachments, {signal}) => {
       const entries = new Map();
-      const warmRows = destination === owner && classOptions.pretranslatedShaders?.length ? new Set() : null;
+      const warmRows = destination === owner && classOptions.pretranslatedShaders?.length ? new Map() : null;
       let disposed = false;
       const dispatcher = {
         forwardMrt: Boolean(attachments.mrtGbuffer),
@@ -457,11 +457,14 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
             // Only warm the active canvas layout. Real draws look up exact
             // WGSL in the same device cache and still await validation.
             if (warmRows && owner._hdrVisualPreset === !resolvedVisualPreset.isParity && !warmRows.has(glRows)) {
-              warmRows.add(glRows);
+              const programs = [];
+              warmRows.set(glRows, programs);
               const rows = glRows ? 'gl' : 'webgpu';
-              for (const {name, variants} of classOptions.pretranslatedShaders) {
+              for (const {name, variants, materialSites} of classOptions.pretranslatedShaders) {
                 const variant = variants.find(v => v.forwardMrt === dispatcher.forwardMrt && v.program.reflection.rows === rows);
                 if (!variant) continue;
+                // Transient pre-load sources have no independent material site.
+                if (materialSites !== 0) programs.push(variant.program);
                 for (const stage of ['vertex', 'fragment']) {
                   try { gpuProgramModule(device, {code: variant.program[stage], label: `${name}/warmup/${stage}`}); }
                   catch { /* Failed modules are evicted. Retry only if a draw requests this source. */ }
@@ -504,6 +507,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
                 owner._shaderEncodedOutput ? texture => owner._programFrame?.passTextureEntries?.get(texture) : null),
               renderer: {...attachments, instancing: true, renderBundles: true, maxDraws, glRows,
                 fixedMaterials: destination === owner ? classOptions.fixedMaterials : undefined,
+                preparedPrograms: warmRows?.get(glRows),
                 deferDrawArena: resolvedVisualPreset.isParity,
                 ...(resolvedVisualPreset.isParity ? {} : {visualQuality: {
                   ...resolvedVisualPreset.material,

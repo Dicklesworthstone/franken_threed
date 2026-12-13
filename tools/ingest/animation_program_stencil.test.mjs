@@ -12,7 +12,7 @@ function raster(reference = 7) {
     depthWriteEnabled: false, depthCompare: 'less-equal',
     stencil: {front: {...FACE}, back: {...FACE}, readMask: 0x3f, writeMask: 0xf0}, stencilReference: reference};
 }
-function fixture(t, {depthFormat = 'depth24plus-stencil8', format = 'rgba8unorm', sampleCount = 1, indexed = false, points = false} = {}) {
+function fixture(t, {depthFormat = 'depth24plus-stencil8', format = 'rgba8unorm', sampleCount = 1, indexed = false, points = false, preparedPrograms} = {}) {
   const descriptors = [], buffers = [], writes = [], scopes = [];
   let pipelineGate = Promise.resolve(), pipelineFailure = null;
   const device = {features: new Set(['depth32float-stencil8']), limits: {maxBufferSize: 1 << 20, maxUniformBufferBindingSize: 65536},
@@ -35,7 +35,7 @@ function fixture(t, {depthFormat = 'depth24plus-stencil8', format = 'rgba8unorm'
   const index = indexed ? {array: new Uint16Array([0, 1, 2]), itemSize: 1, count: 3, version: 0, onUploadCallback() {}} : null;
   const gpu = createGpuProgramGeometry(device, {attributes: {}, index, drawRange: {start: 0, count: 3}}, []);
   const program = {vertex: '// fixture', fragment: '// fixture', reflection: {points, textures: [], outputs: [{location: 0}], uniformBufferSize: 16}};
-  const owner = createProgramMeshes({device, format, depthFormat, sampleCount, maxDraws: 8, label: 'program-stencil',
+  const owner = createProgramMeshes({device, format, depthFormat, sampleCount, preparedPrograms, maxDraws: 8, label: 'program-stencil',
     fail(code, message) { throw Object.assign(Error(message), {code}); },
     scoped(_device, operation) { scopes.push(true); return {value: operation(), errors: Promise.resolve()}; }, lost: device.lost});
   const add = (state = raster()) => owner.add(gpu, {program, raster: state, topology: points ? 'points' : 'triangles'});
@@ -133,6 +133,41 @@ test('native pipeline rejection is propagated instead of accepting a stencil mes
   f.failPipeline(null);
   await f.add();
   assert.equal(f.descriptors.length, 4, 'a rejected pair must be rebuilt');
+});
+test('a compatible prepared program shares pipelines but binds only the selected draw resources', async t => {
+  const preparedPrograms = [], f = fixture(t, {preparedPrograms});
+  const other = {...f.program, fragment: '// textured', reflection: {...f.program.reflection, uniformBufferSize: 32,
+    textures: [{textureBinding: 0, samplerBinding: 1, dimension: 'cube', sampleType: 'float'}]}};
+  preparedPrograms.push(f.program, other, {...other, vertex: '// other layout', reflection: {...other.reflection, attributes: [{location: 3}]}});
+  const groups = [];
+  f.device.createBindGroup = g => { groups.push(g); return g; };
+  await f.add();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.descriptors.length, 4);
+  assert.equal(groups.length, 1, 'only the first uniform group is bound');
+  const texture = {view: {}, sampler: {}};
+  const draw = await f.owner.add(f.gpu, {program: other, textures: [texture], raster: raster(11)});
+  assert.equal(f.descriptors.length, 4);
+  assert.equal(draw.pipelines.normal, f.descriptors[2]);
+  assert.equal(draw.pipelines.flipped, f.descriptors[3]);
+  assert.equal(draw.uniformBinding.layout, draw.pipelines.normal.layout.bindGroupLayouts[0]);
+  assert.equal(draw.textureGroup.entries[0].resource, texture.view);
+  assert.equal(draw.stencilReference, 11);
+});
+test('a failed predicted pair leaves the current program live and retries on selection', async t => {
+  const preparedPrograms = [], f = fixture(t, {preparedPrograms});
+  const other = {...f.program, fragment: '// prediction'};
+  preparedPrograms.push(f.program, other);
+  const compile = f.device.createRenderPipelineAsync;
+  let attempts = 0;
+  f.device.createRenderPipelineAsync = d => d.fragment.module.code === other.fragment && ++attempts === 1
+    ? Promise.reject(Error('unavailable')) : compile(d);
+  const first = await f.add();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(attempts, 2);
+  assert.equal((await f.add()).pipelines.normal, first.pipelines.normal);
+  await f.owner.add(f.gpu, {program: other, raster: raster()});
+  assert.equal(attempts, 4);
 });
 test('revisiting a program reuses both winding pipelines with fresh draw state', async t => {
   const f = fixture(t), a = await f.add(raster(3));

@@ -1666,6 +1666,7 @@ export async function createGpuAnimationRenderer(
     renderBundles = false,
     deferDrawArena = false,
     fixedMaterials = [],
+    preparedPrograms = [],
     maxRenderBundles = 4,
     maxDraws = 1024,
     maxMeshes = 1024,
@@ -2071,7 +2072,7 @@ export async function createGpuAnimationRenderer(
   const stopped = Promise.race([lost, new Promise((_, reject) => { rejectDisposed = reject; })]);
   stopped.catch(() => {});
   // Compiled source programs (ShaderMaterial) share this renderer's passes/order.
-  const programs = createProgramMeshes({device, format, colorFormats, depthFormat, sampleCount, maxDraws, label, fail, scoped, lost});
+  const programs = createProgramMeshes({device, format, colorFormats, depthFormat, sampleCount, maxDraws, label, fail, scoped, lost, preparedPrograms});
   // Native Three node builders provide WGSL and bind-group layouts directly.
   // Keep their group order/uniform arenas separate from ESSL-reflected programs.
   let nodePrograms = null;

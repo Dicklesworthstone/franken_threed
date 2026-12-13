@@ -36,6 +36,7 @@ export function createProgramUniformArena(device, {maxDraws, label, fail, scoped
       !Number.isSafeInteger(bindingLimit) || bindingLimit < 4)
     limit('Invalid program uniform arena capacity or alignment');
   const pages = [], resources = new Set(), bindings = new Map();
+  const preparedLayouts = new Map();
   let lastShared = null;
   let allocatedBytes = 0, draws = 0, stoppedError = null, serial = Promise.resolve(), rejectStopped;
   let registering = 0, validation = Promise.resolve(), releaseDeviceLoss = null;
@@ -52,7 +53,7 @@ export function createProgramUniformArena(device, {maxDraws, label, fail, scoped
     stoppedError = reason;
     releaseDeviceLoss?.(); releaseDeviceLoss = null;
     rejectStopped(reason);
-    pages.length = 0; bindings.clear(); lastShared = null;
+    pages.length = 0; bindings.clear(); preparedLayouts.clear(); lastShared = null;
     for (const page of resources) destroy(page);
   }
   releaseDeviceLoss = subscribeGpuDeviceLoss(lost,
@@ -71,6 +72,22 @@ export function createProgramUniformArena(device, {maxDraws, label, fail, scoped
   const keyOf = (size, packet) => packet ? `packet:${size}` : size;
   const strideOf = size => Math.ceil(size / alignment) * alignment;
   const slots = (bytes, size) => bytes < size ? 0 : 1 + Math.floor((bytes - size) / strideOf(size));
+  function layoutFor(size) {
+    return bindings.get(size)?.layout ?? preparedLayouts.get(size) ??
+      device.createBindGroupLayout({label: `${label}/program-uniforms`, entries: [{binding: 0, visibility: 3,
+        buffer: {type: 'uniform', hasDynamicOffset: true, minBindingSize: size}}]});
+  }
+  // A pipeline can be prepared without reserving a single draw or byte.
+  // A concurrent real registration wins over a speculative layout.
+  async function prepareLayout(size) {
+    checkSize(size);
+    if (bindings.has(size) || preparedLayouts.has(size)) return layoutFor(size);
+    const issued = scoped(device, () => layoutFor(size));
+    await Promise.race([issued.errors, stopped]);
+    live();
+    if (!bindings.has(size) && !preparedLayouts.has(size)) preparedLayouts.set(size, issued.value);
+    return layoutFor(size);
+  }
   function allocate(size, packet) {
     live();
     const key = keyOf(size, packet);
@@ -92,8 +109,7 @@ export function createProgramUniformArena(device, {maxDraws, label, fail, scoped
         // A source group can pack several individually bounded UBOs into one
         // reservation. Its caller owns those binding ranges and their layout;
         // never manufacture an oversized standalone binding for the packet.
-        const layout = packet ? null : device.createBindGroupLayout({label: `${label}/program-uniforms`, entries: [{binding: 0, visibility: 3,
-          buffer: {type: 'uniform', hasDynamicOffset: true, minBindingSize: size}}]});
+        const layout = packet ? null : layoutFor(size);
         const binding = Object.freeze({layout, size, packet, groups: new WeakMap()});
         for (const bytes of planned) {
           const staged = new Uint8Array(bytes);
@@ -152,7 +168,7 @@ export function createProgramUniformArena(device, {maxDraws, label, fail, scoped
     return ready;
   }
   return Object.freeze({
-    checkSize, checkPacketSize, live, stopped,
+    checkSize, checkPacketSize, prepareLayout, live, stopped,
     registerImmediate,
     register(size) { return register(size, false); },
     registerPacket(size) { return register(size, true); },
