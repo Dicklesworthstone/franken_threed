@@ -12,7 +12,7 @@ export function createThreePassShadows(T) {
     }
   };
   const plain = object => object && Object.values(Object.getOwnPropertyDescriptors(object)).every(d => Object.hasOwn(d, 'value'));
-  const lightTypes = [T.AmbientLight, T.HemisphereLight, T.DirectionalLight, T.SpotLight, T.PointLight, T.RectAreaLight];
+  const lightTypes = [T.AmbientLight, T.HemisphereLight, T.DirectionalLight, T.SpotLight, T.PointLight, T.RectAreaLight, T.LightProbe];
   const shadowSources = {};
   const shadowType = source => source.isDirectionalLight ? T.DirectionalLight : source.isSpotLight ? T.SpotLight : T.PointLight;
   const pointLookTarget = new T.Vector3(), pointProjection = new T.Matrix4();
@@ -33,6 +33,7 @@ export function createThreePassShadows(T) {
       view = own(Object.create(source), {matrixWorld: new T.Matrix4(), color: new T.Color(),
         groundColor: new T.Color(), layers: new T.Layers(), target: {matrixWorld: new T.Matrix4()}, children: [],
         traverse: T.Object3D.prototype.traverse});
+      if (source.isLightProbe) own(view, {sh: new T.SphericalHarmonics3()});
       if (hasShadow) {
         const shadow = new (shadowType(source))().shadow;
         // The source's public map remains the resource/disposal identity. Unlike
@@ -192,6 +193,7 @@ export function createThreePassShadows(T) {
       }
       for (const source of lightSources) {
         const packet = {source, view: objects.get(source), color: new T.Color().copy(source.color),
+          sh: source.isLightProbe && new T.SphericalHarmonics3().copy(source.sh),
           groundColor: source.groundColor && new T.Color().copy(source.groundColor),
           fields: Object.fromEntries(lightFields.map(key => [key, source[key]])),
           target: source.target && new T.Matrix4().copy(source.target.matrixWorld)};
@@ -296,6 +298,7 @@ export function createThreePassShadows(T) {
           }
           for (const packet of lightPackets) {
             Object.assign(packet.view, packet.fields); packet.view.color.copy(packet.color);
+            if (packet.sh) packet.view.sh.copy(packet.sh);
             if (packet.groundColor) packet.view.groundColor.copy(packet.groundColor);
             if (packet.target) packet.view.target.matrixWorld.copy(packet.target);
             if (packet.shadow) {

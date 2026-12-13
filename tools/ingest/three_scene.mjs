@@ -573,7 +573,7 @@ export async function createGpuThreeScene(device,scene,{
     // If the projected list exceeds the selected packet capacity,
     // let ShaderLib shade the entire list, keeping source order and shadow IDs.
     // Ordinary small scenes need no extra traversal for layer/visibility tests.
-    programLightMode=programShadowMode;
+    programLightMode=programShadowMode||!!passBackgroundState?.probes?.length;
     if(programRoute()&&!programLightMode){
       let lightCount=0;
       for(const o of activeNodes)if(o.isLight){
@@ -618,7 +618,7 @@ export async function createGpuThreeScene(device,scene,{
     // Probe lighting selects ShaderLib even when a single shadow map could use
     // the fixed path. Decide ownership before render's preparation check so a
     // probe added to an already prepared shadow scene can transition safely.
-    if(nodes.some(o=>o.isLightProbe))return true;
+    if(passBackgroundState?.probes?.length||nodes.some(o=>o.isLightProbe))return true;
     // The native single-map owner derives casters from color bindings. With an
     // override, preserve the ORIGINAL shadow materials through the program owner.
     if(passOverride!==null||programShadowSticky||lights.length>1||programToneMapping()||programDepthMode()||nodes.some(o=>o.castShadow&&
@@ -661,7 +661,7 @@ export async function createGpuThreeScene(device,scene,{
     return resolveShadowSelection(nodes,null).light;
   }
   function light(source){
-    source=passNodeFrame?.fixedScene?.lights.get(source)??source;
+    source=passNodeFrame?.fixedScene?.lights.get(source)??passMaterialFrame?.instanceFrame?.lights?.get(source)??source;
     if(!shadowDisabled&&source.castShadow){
       if(!shadowEnabled)fail('SHADOW','A source shadow light cannot silently become an unshadowed light');
       shadowApi.inspectThreeShadow(source,three);
@@ -904,7 +904,14 @@ export async function createGpuThreeScene(device,scene,{
   /** WebGLRenderer light collection order: depth-first, visible, camera layers. */
   function programLightList(camera){
     if(passMaterialFrame?.shadowFrame)return passMaterialFrame.shadowFrame.lights(camera);
-    const out=[],walk=o=>{if(!o.visible||excludedNodeObject(o))return;if(o.isLight&&(!camera||o.layers.test(camera.layers)))out.push(o);for(const c of o.children)walk(c);};
+    const captured=passMaterialFrame?.instanceFrame?.lights;
+    if(captured)return [...captured.values()];
+    const probes=passBackgroundState?.probes;
+    const out=probes?[...probes]:[],walk=o=>{
+      if(!o.visible||excludedNodeObject(o))return;
+      if(o.isLight&&!(probes&&o.isLightProbe)&&(!camera||o.layers.test(camera.layers)))out.push(o);
+      for(const c of o.children)walk(c);
+    };
     walk(root);return out;
   }
   function programEnvironment(m){

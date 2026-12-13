@@ -4,6 +4,7 @@ import test from 'node:test';
 import * as T from '../../upstream/three.js/build/three.module.js';
 import {WebGLLights} from '../../upstream/three.js/src/renderers/webgl/WebGLLights.js';
 import {createWebGLRendererClass} from './three_renderer.mjs';
+import {renderThreePassScene} from './three_pass_state.mjs';
 import {geometryDevice} from './fixtures/gpu_geometry_device.mjs';
 
 async function fixture(t, Material = T.MeshStandardMaterial) {
@@ -64,6 +65,40 @@ test('source probes respect ancestor visibility and camera layers and update liv
   assert.equal(uniforms.lightProbe.value[0].x, 1);
   parent.visible = true; f.camera.layers.enable(1); await f.render();
   assert.equal(f.renderer._programSupport.uniformsFor(f.material).lightProbe.value[0].x, 2.5);
+});
+
+for (const mode of ['ordinary', 'hooked', 'pass shadows'])
+test(`queued draws retain probe coefficients, intensity and visible membership (${mode})`, async t => {
+  const f = await fixture(t), light = probe(), extra = probe(), seen = [];
+  const shadows = mode === 'pass shadows';
+  let calls = 0;
+  if (mode === 'hooked') f.object.onBeforeRender = function () { assert.equal(this, f.object); calls++; };
+  const group = new T.Group(); group.add(extra); group.visible = false;
+  f.scene.add(light, group);
+  if (shadows) {
+    const sun = new T.DirectionalLight();
+    sun.castShadow = true; sun.shadow.mapSize.set(32, 16); sun.position.set(2, 3, 4);
+    f.scene.add(sun, sun.target); t.after(() => sun.dispose());
+    f.renderer.shadowMap.enabled = true;
+    f.object.castShadow = f.object.receiveShadow = true;
+  }
+  const submit = f.device.queue.submit;
+  f.device.queue.submit = commands => {
+    submit(commands);
+    if (f.device.snapshots.at(-1).some(draw => draw.pipeline.fragment?.module.code.includes('getLightProbeIrradiance')))
+      seen.push(f.renderer._programSupport.uniformsFor(f.material).lightProbe.value[0].toArray());
+  };
+  const draw = () => shadows ? renderThreePassScene(f.renderer, f.scene, f.camera) : f.renderer.render(f.scene, f.camera);
+  light.sh.coefficients[0].set(1, 0, 0); draw();
+  light.sh.coefficients[0].set(0, 0, 1); draw();
+  light.sh.coefficients[0].set(0, 1, 0); light.intensity = .5; draw();
+  extra.sh.coefficients[0].set(.25, 0, 0);
+  group.visible = true; light.intensity = 2; draw();
+  light.sh.zero(); extra.layers.set(1); f.scene.remove(light);
+  await f.renderer.waitForGPU();
+  assert.deepEqual(seen, [[1, 0, 0], [0, 0, 1], [0, .5, 0], [.25, 2, 0]]);
+  assert.equal(calls, mode === 'hooked' ? 4 : 0);
+  assert.equal(f.renderer._materialCaptureValues, 0);
 });
 
 test('probe SH is captured before source object callbacks mutate it', async t => {

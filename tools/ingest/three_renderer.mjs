@@ -39,7 +39,7 @@ import {createThreeTimestampQueries, createVisualPassTimings} from './three_time
 import {createThreeBackendOperations} from './three_backend_operations.mjs';
 import {createThreePassSnapshots, captureThreeArrayCamera, captureThreeCamera, captureThreeBackground, updateThreeCameraProjection} from './three_pass_snapshot.mjs';
 import {captureThreeMaterialState, captureThreeLodSource} from './three_material_snapshot.mjs';
-import {createThreePassInstances} from './three_pass_instances.mjs';
+import {captureThreePassLight, createThreePassInstances} from './three_pass_instances.mjs';
 import {createThreePassShadows} from './three_pass_shadows.mjs';
 import {threeWebGPUStencilValue} from './three_program_stencil.mjs';
 import {registerThreePassState, captureThreePassState, finishThreePassState, requiresThreePassCamera, getThreePassExcludedObjects, renderThreePassScene, withThreeComposerResize} from './three_pass_state.mjs';
@@ -349,7 +349,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
   /** Collect subtrees hidden (visible === false) at render-call time for offscreen
    * WebGL target passes (e.g. Reflector/Refractor/CubeCamera) so hidden self-sampling
    * objects are excluded during deferred or immediate preparation and projection. */
-  function collectHiddenObjects(root, maxNodes = 16384) {
+  function collectHiddenObjects(root, request, maxNodes = 16384) {
     let hidden = null;
     const stack = [[root, false]], seen = new Set();
     while (stack.length) {
@@ -359,6 +359,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       if (seen.size > maxNodes) break;
       const isHidden = parentHidden || object.visible === false;
       if (isHidden) (hidden ??= new Set()).add(object);
+      else if (object.isLightProbe) (request.visibleProbes ??= []).push(object);
       const children = object.children;
       if (Array.isArray(children)) {
         for (let i = children.length - 1; i >= 0; i--) stack.push([children[i], isHidden]);
@@ -2120,7 +2121,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
             material => destination._programSupport?.uniformsSourceFor(material));
         }
         const hiddenObjects = this._shaderEncodedOutput && target && !clearOnly && !snapshot
-          ? collectHiddenObjects(scene, sceneLimits.maxNodes ?? 16384) : null;
+          ? collectHiddenObjects(scene, request, sceneLimits.maxNodes ?? 16384) : null;
         Object.assign(request, {scene: snapshot?.root ?? scene, camera: snapshot?.camera ?? camera, matricesUpdated, clearOnly, destination, mipLevel, face, frame, hiddenObjects,
           overrideMaterial: snapshot?.overrideMaterial !== undefined ? snapshot.overrideMaterial : request.overrideSnapshot?.material ?? overrideMaterial, mrt,
           webglSourceCamera, passCameraRequired,
@@ -2542,6 +2543,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
     }
     _releaseRequest(request) {
       request._captureWebglForDefer = null;
+      if (request.probeValues) { this._materialCaptureValues -= request.probeValues; request.probeValues = 0; }
       finishThreePassState(request.programFrame?.passState, {render: false});
       request.releaseFramebuffer?.(); request.releaseFramebuffer = null;
       if (request.programTextures) {
@@ -2949,6 +2951,18 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
           const capture = request._captureWebglForDefer;
           request._captureWebglForDefer = null;
           capture();
+        }
+        // Draw hooks keep their live objects. Probe irradiance, however, is
+        // selected before those hooks. Reuse the offscreen visibility walk.
+        if (this._shaderEncodedOutput && !request.clearOnly && !request.snapshot &&
+            !request.materialFrame?.instanceFrame && !request.materialFrame?.shadowFrame) {
+          if (request.destination === this) collectHiddenObjects(request.scene, request, sceneLimits.maxNodes ?? 16384);
+          const selected = request.visibleProbes?.filter(p => p.layers.mask & request.camera.layers.mask) ?? [];
+          const cost = selected.length * 48;
+          if (cost > MAX_MATERIAL_CAPTURE_VALUES - this._materialCaptureValues) fail('LIMIT', 'Pending probe capacity exceeded');
+          const probes = selected.map(p => captureThreePassLight(THREE, p));
+          request.backgroundState = Object.freeze({...request.backgroundState, probes});
+          this._materialCaptureValues += cost; request.probeValues = cost;
         }
         this._enqueue(request);
       } catch (error) { this._releaseRequest(request); throw error; }

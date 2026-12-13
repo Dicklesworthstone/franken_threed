@@ -4,6 +4,24 @@ import {createThreePassSkeletons, isOrdinaryPassMorphTexture} from './three_pass
 
 const applyLodUpdate = Reflect.apply;
 
+// Keep light identity (including id and resource references) while freezing
+// the values consumed by the fixed packet and WebGLLights for this draw.
+export function captureThreePassLight(three, source) {
+  const fields = {
+    intensity: source.intensity, castShadow: source.castShadow,
+    color: new three.Color().copy(source.color),
+    matrixWorld: new three.Matrix4().copy(source.matrixWorld),
+  };
+  if (source.isLightProbe) fields.sh = new three.SphericalHarmonics3().copy(source.sh);
+  if (source.isHemisphereLight) fields.groundColor = new three.Color().copy(source.groundColor);
+  if (source.isDirectionalLight || source.isSpotLight)
+    fields.target = {matrixWorld: new three.Matrix4().copy(source.target.matrixWorld)};
+  if (source.isSpotLight || source.isPointLight) Object.assign(fields, {distance: source.distance, decay: source.decay});
+  if (source.isSpotLight) Object.assign(fields, {angle: source.angle, penumbra: source.penumbra, map: source.map});
+  if (source.isRectAreaLight) Object.assign(fields, {width: source.width, height: source.height});
+  return Object.create(source, Object.getOwnPropertyDescriptors(fields));
+}
+
 /** Callback-free object packets for deferred WebGL scene passes.
  * Source objects stay untouched while preparation awaits. Stable private views
  * reuse the ordinary geometry/program owners; each packet installs only its
@@ -121,7 +139,7 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
     if (sources.size + [...frame.instances].filter(object => !sources.has(object)).length > maxMeshes)
       return refuse('Pass instance identity capacity exceeded');
     const hierarchy = new Map(), visibility = new Map(), layers = new Map(), orders = new Map(), selected = new Set(), colorSelected = new Set(), geometries = new Map();
-    const lodViews = new Map(), levelViews = new Map();
+    const lodViews = new Map(), levelViews = new Map(), lights = new Map();
     const stack = [{object: root, visible: true}], objects = new Map(), packets = [], streams = new Set(), shapes = new Map();
     const vp = new three.Matrix4().multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
     const frustum = new three.Frustum().setFromProjectionMatrix(vp, three.WebGLCoordinateSystem, camera.reversedDepth);
@@ -163,6 +181,10 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
       }
       hierarchy.set(object, object.children.slice()); visibility.set(object, visible);
       layers.set(object, object.layers.mask); orders.set(object, object.renderOrder);
+      // Required shadow passes already own their light views. For ordinary
+      // draws retain the same preorder, inherited visibility and camera mask.
+      if (!selectShadowCasters && visible && object.isLight && (object.layers.mask & camera.layers.mask))
+        lights.set(object, captureThreePassLight(three, object));
       for (let i = object.children.length - 1; i >= 0; i--) stack.push({object: object.children[i], visible});
       const candidate = candidates.get(object);
       if (!candidate) continue;
@@ -262,7 +284,7 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
             if (Object.hasOwn(descriptor, 'value')) pending.push(descriptor.value);
       }
     }
-    const values = hierarchy.size * 4 + candidates.size * 40 + geometryValues + deformationValues;
+    const values = hierarchy.size * 4 + candidates.size * 40 + lights.size * 48 + geometryValues + deformationValues;
     if (values > maxValues || bytes > maxBytes - pendingBytes) return refuse('Pending instanced pass snapshot capacity exceeded');
     try { history.validate(streams); }
     catch (error) { if (error.code !== 'GEOMETRY_GPU_HISTORY') throw error; return refuse(error.message); }
@@ -328,7 +350,7 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
       frame.excludedObjects = new Set([...frame.excludedObjects].filter(object => visibility.get(object) !== true));
     pendingBytes += bytes;
     let released = false, publishedLod = false;
-    return {objects, hierarchy, visibility, layers, orders, geometries, values, bytes, wireframes, deformations, deformationObjects, lods: frame.lods,
+    return {objects, hierarchy, visibility, layers, orders, lights, geometries, values, bytes, wireframes, deformations, deformationObjects, lods: frame.lods,
       geometryView: source => geometryPackets.get(source)?.view,
       geometrySafe: () => [...geometryPackets.values()].every(packet => packet.safe()),
       deformationSafe: () => [...skeletonPackets.values()].every(packet => packet.safe()) &&
