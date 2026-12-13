@@ -5,8 +5,46 @@ import {pathToFileURL} from 'node:url';
 import {createGpuBufferGeometry,bufferGeometrySnapshot} from './gpu_buffer_geometry.mjs';
 import {geometryDevice} from './fixtures/gpu_geometry_device.mjs';
 import {createWebGLInstanceHistory} from './webgl_instance_history.mjs';
+import {createThreePassGeometry} from './three_pass_geometry.mjs';
 const T=await import(pathToFileURL(path.join(process.env.F3D_THREE_ROOT??path.resolve('upstream/three.js'),'build/three.core.js')));
 const geometry=()=>new T.BufferGeometry().setAttribute('position',new T.Float32BufferAttribute([0,0,0,1,0,0,0,1,0],3));
+
+test('queued geometry keeps its live buffer without sharing writes or retaining a replacement',()=>{
+  const d=geometryDevice(),g=geometry(),history=createWebGLInstanceHistory({geometry:true});
+  const views=createThreePassGeometry(T,history),a=g.attributes.position;
+  const packet=views.capture(views.inspect(g,20),new Map([[a,history.capture(a)]]));
+  packet.install();
+  const gpu=createGpuBufferGeometry(d,packet.view,{sceneOwnedBuffers:true,instanceHistory:history,maxBytes:108});
+  const queued=gpu.vertexBuffer;
+  a.array[0]=4;a.needsUpdate=true;
+  views.live(g);gpu.update();
+  const live=gpu.vertexBuffer;
+  assert.notEqual(live,queued);
+  const writes=d.writes.length;
+  a.array[0]=12; // Unrequested edit must stay private to the CPU.
+  for(let i=0;i<3;i++){
+    const finish=history.beginPrivateSubmission();
+    packet.install();gpu.update({maxAdditionalBytes:0});
+    assert.equal(gpu.vertexBuffer,queued);
+    assert.equal(new Float32Array(queued.data)[0],0);
+    finish();
+    assert.equal(live.destroyed,false);
+    views.live(g);gpu.update({maxAdditionalBytes:0});
+    assert.equal(gpu.vertexBuffer,live);
+    assert.equal(new Float32Array(live.data)[0],4);
+  }
+  assert.equal(d.writes.length,writes);
+  assert.equal(gpu.bufferBytes,72);
+  g.setAttribute('position',geometry().attributes.position);
+  views.live(g);gpu.update();
+  assert.equal(live.destroyed,true);
+  assert.equal(queued.destroyed,false);
+  assert.equal(gpu.bufferBytes,72);
+  packet.release();g.dispose();
+  assert.equal(gpu.bufferBytes,0);
+  assert.ok(d.buffers.every(buffer=>buffer.destroyed));
+  gpu.dispose();views.dispose();history.dispose();
+});
 
 test('scene replacements retire after submission and replay only accepted attribute bytes',()=>{
   const d=geometryDevice(),g=geometry(),history=createWebGLInstanceHistory({geometry:true,maxBytes:72,maxAttributes:2});

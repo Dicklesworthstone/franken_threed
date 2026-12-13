@@ -211,7 +211,7 @@ export function createThreePassGeometry(three, history, {maxGeometries = 4096, m
           : new three.BufferAttribute(empty, fields.itemSize, fields.normalized);
         if (fields.isInstancedInterleavedBuffer) storage.isInstancedInterleavedBuffer = true;
         if (fields.meshPerAttribute !== undefined) storage.meshPerAttribute = fields.meshPerAttribute;
-        history.markPrivate(storage); owners.set(owner, storage);
+        history.markPrivate(storage, owner); owners.set(owner, storage);
       }
       const attribute = fields.interleaved
         ? new three.InterleavedBufferAttribute(storage, fields.itemSize, fields.offset, fields.normalized) : storage;

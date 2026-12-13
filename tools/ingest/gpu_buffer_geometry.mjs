@@ -380,6 +380,9 @@ function createResidency(device, geometry, {
         continue;
       }
       if (record.historyRevision === undefined || !restorable(owner)) continue;
+      // A queued draw temporarily selects a private view of this exact
+      // attribute. Keep the live buffer charged and separate from its snapshot.
+      if (instanceHistory.hasSelectedView?.(owner, owners)) continue;
       // Draws recorded before an attribute swap may still need the old
       // buffer. Charge each generation until the outer submission closes.
       records.delete(owner);

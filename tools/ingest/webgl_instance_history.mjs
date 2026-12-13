@@ -66,7 +66,7 @@ function getSimdZeroVerifier() {
  * history: they carry the bytes accepted by one render call. */
 export function createWebGLInstanceHistory({maxBytes = 128 * 1024 * 1024, maxAttributes = 512, geometry = false} = {}) {
   let histories = new WeakMap();
-  const privateAttributes = new WeakSet(), privateGeometries = new WeakSet(), untrackedAttributes = new WeakSet(), privateRetirements = new WeakMap();
+  const privateAttributes = new WeakMap(), privateGeometries = new WeakSet(), untrackedAttributes = new WeakSet(), privateRetirements = new WeakMap();
   let bytes = 0, revision = 0, submissions = 0, deferredReleases = [];
   // Like WebGLAttributes, keep the last accepted image as long as its source
   // can return. The byte ledger must not keep discarded source arrays alive.
@@ -304,7 +304,11 @@ export function createWebGLInstanceHistory({maxBytes = 128 * 1024 * 1024, maxAtt
       validate(selected);
     },
     capture(attribute) { return upload(attribute, () => {}, () => attribute.onUploadCallback()).array; },
-    markPrivate(attribute) { privateAttributes.add(attribute); },
+    markPrivate(attribute, source) { privateAttributes.set(attribute, source); },
+    hasSelectedView(source, owners) {
+      for (const owner of owners.keys()) if (privateAttributes.get(owner) === source) return true;
+      return false;
+    },
     markPrivateGeometry(geometry) { privateGeometries.add(geometry); },
     isPrivateGeometry(geometry) { return privateGeometries.has(geometry); },
     onPrivateRetire(attribute, callback) {
