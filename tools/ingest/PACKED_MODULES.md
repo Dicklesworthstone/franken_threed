@@ -1012,6 +1012,14 @@ callback ordering, independent loaded objects and temporal-dead-zone errors
 remain source-owned. Mutated or escaped tables, unknown keys, accessors,
 unproved loading managers and escaped loaders keep their existing host route.
 
+For a private module helper such as
+`function atlas(url) { return new ImageLoader().loadAsync(url); }`, discovery
+can follow the URL parameter back to direct calls. This includes the original
+six-face and stereo panorama pages. All calls must supply finite strings
+within the discovery budget. Exported helpers, callback escapes, parameter
+writes and unknown callers keep the original host route. The helper and
+image slicing code still execute in JavaScript.
+
 For standalone HTML with one module script and optional import maps, the
 browser discards the entry's exports. A directly exported static Three.js
 namespace alone does not disqualify the entry's local assets when Rollup

@@ -360,8 +360,12 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
       for (let index = 0; index < node.params.length; index++)
         bindPattern(node, node.params[index], {kind: "parameter", function: node, parameterIndex: index});
       if (node.id) {
-        put(node, node.id.name, {kind: "function"});
-        if (node.type === "FunctionDeclaration") put(containing(parents, parent => SCOPE_TYPES.has(parent.type)), node.id.name, {kind: "function"});
+        // Include references inside a declaration (recursion or escape) when
+        // checking whether every caller supplies a known loader URL.
+        const binding = {kind: "function"};
+        declarationIdentifiers.add(node.id);
+        put(node, node.id.name, binding);
+        if (node.type === "FunctionDeclaration") put(containing(parents, parent => SCOPE_TYPES.has(parent.type)), node.id.name, binding);
       }
     } else if (node.type === "CatchClause") {
       for (const name of names(node.param)) put(node, name, {kind: "catch"});
@@ -872,6 +876,44 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
     }
     return value;
   };
+  // Follow a URL through private module helpers without calling them or
+  // rewriting their arguments. One unknown invocation invalidates the set.
+  const loadUrls = (argument) => {
+    let budget = LIMIT + 1; // The loader argument plus at most LIMIT lookups.
+    const resolve = (node, active) => {
+      if (!node || --budget < 0) return null;
+      const known = finite(node);
+      if (known || node.type !== "Identifier" || sourceType !== "module" || directEval) return known;
+      const binding = lookup(node.name, node);
+      if (!binding || active.has(binding)) return null;
+      const next = new Set(active).add(binding);
+      if (binding.kind === "const") return resolve(binding.init, next);
+      if (binding.kind !== "parameter" || parameterChanged(binding)) return null;
+      const {function: fn, parameterIndex: index} = binding;
+      if (fn.params[index]?.type !== "Identifier") return null;
+      const parent = ancestorsByNode.get(fn)?.at(-2);
+      let helper;
+      if (fn.type === "FunctionDeclaration" && ["Program", "BlockStatement"].includes(parent?.type)) {
+        helper = lookup(fn.id.name, fn);
+        if (helper !== lookup(fn.id.name, parent)) return null;
+      } else if (!fn.id && parent?.type === "VariableDeclarator" && parent.id.type === "Identifier") {
+        helper = lookup(parent.id.name, parent);
+        if (helper?.kind !== "const" || helper.init !== fn) return null;
+      } else return null;
+      if (!helper || exported.has(helper)) return null;
+      const urls = new Set();
+      for (const {node: ref, parent: call} of refs.get(helper) ?? []) {
+        if (call.type !== "CallExpression" || call.callee !== ref || call.optional ||
+            call.arguments.slice(0, index + 1).some(arg => arg.type === "SpreadElement")) return null;
+        const values = resolve(call.arguments[index], next);
+        if (!values) return null;
+        for (const url of values) urls.add(url);
+        if (urls.size > LIMIT) return null;
+      }
+      return urls.size ? [...urls] : null;
+    };
+    return resolve(argument, new Set());
+  };
   const cubeUrls = (node, active = new Set()) => {
     if (node?.type === "Identifier") {
       const binding = lookup(node.name, node);
@@ -937,7 +979,7 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
     if (["load", "loadAsync"].includes(method) || value.loader === "LDrawLoader" && method === "preloadMaterials") {
       const argument = call.arguments[0];
       const urls = ["CubeTextureLoader", "HDRCubeTextureLoader"].includes(value.loader) ? cubeUrls(argument) :
-        finite(argument) ?? (CUBE_URL_LOADERS.has(value.loader) ? cubeUrls(argument) : null);
+        loadUrls(argument) ?? (CUBE_URL_LOADERS.has(value.loader) ? cubeUrls(argument) : null);
       if (workerLoaders && (!urls || urls.length * value.paths.length * value.resourcePaths.length > LIMIT))
         onUnresolvedWorkerLoader?.(`${value.loader} has an unbounded worker URL`);
       let objectGroup;

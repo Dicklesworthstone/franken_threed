@@ -52,6 +52,47 @@ test("discovers H2-style const cube-face arrays and literal textures through pin
   ]);
 });
 
+test("pinned panorama helpers keep both image atlases reachable", async () => {
+  for (const [page, suffix] of [["webgl_panorama_cube",""], ["webxr_vr_panorama","_stereo"]]) {
+    const html = await fs.promises.readFile(new URL(`examples/${page}.html`, rootUrl), "utf8");
+    const code = html.match(/<script type="module">([\s\S]*?)<\/script>/)[1];
+    const requests = discover(code, {resolveModule: specifier => specifier === "three" ? coreUrl :
+      specifier.replace("three/addons/", rootUrl + "examples/jsm/")});
+    assert.deepEqual(requests.map(({loader,url}) => [loader,url]),
+      [["ImageLoader", `textures/cube/sun_temple_stripe${suffix}.jpg`]], page);
+  }
+});
+
+test("private loader helpers collect all direct call arguments with lexical scope and original URL identity", () => {
+  const requests = discover(`import {TextureLoader} from 'three';
+    const request = (label, url) => new TextureLoader().setPath('images/').loadAsync(url);
+    function show(file) { const alias = file; return request('preview', alias); }
+    show('cube.jpg?mode=left#one');
+    show(stereo ? 'cube.jpg?mode=right#two' : 'flat.png');
+    { const show = anotherFunction; show(dynamic); }
+    request('again', 'flat.png');`);
+  assert.deepEqual(requests.map(({url}) => url),
+    ["images/cube.jpg?mode=left#one","images/cube.jpg?mode=right#two","images/flat.png"]);
+});
+
+test("unknown callers and mutable parameters keep the entire helper on the host route", () => {
+  const load = "new FileLoader().load(url);";
+  const helper = `function read(url){${load}} read('a.txt');`;
+  const urls = code => discover("import {FileLoader} from 'three';" + code);
+  const atLimit = helper + Array.from({length:127}, (_,i) => `read('v${i}');`).join("");
+  assert.equal(urls(atLimit).length, 128);
+  for (const code of [
+    "export " + helper, helper + "export {read};", helper + "pass(read);",
+    helper + "read(dynamic);", helper + "read(...args);", helper + "read();",
+    helper + "read.call(null,'b.txt');", helper + "read = replace;",
+    helper.replace(load, "url = next();" + load), helper.replace(load, "({url} = next());" + load),
+    helper.replace(load, "if(again)read(url);" + load), helper.replace(load, "publish(read);" + load),
+    helper.replace("read(url)", "read(url = next())"), helper.replace("read(url)", "read({url})"),
+    `let read = url => ${load} read('a.txt');`, `const read = url => ${load} export {read}; read('a.txt');`,
+    atLimit + "read('one-too-many');",
+  ]) assert.deepEqual(urls(code), [], code);
+});
+
 test("follows named constructor aliases, finite string choices, templates and straight-line loader settings", () => {
   const requests = discover(`import { FileLoader as SourceLoader } from 'three';
     const Loader = SourceLoader;
