@@ -42,6 +42,11 @@ export function haltonJitterPx(frameIndex, cycle = 16) {
 }
 
 /**
+ * @deprecated Legacy helper using NDC-Y-up (`+2 * jitterPxY / height`) with zero live
+ * callers. The live WebGPU framebuffer-Y-down path is `three_scene.mjs:cameraFrame`
+ * (`dx = +2 * jx / W`, `dy = -2 * jy / H`), paired with `uv + j / in_dim` unjittering
+ * in `TEX_TSR_TAA_RESOLVE_WGSL`. Retained strictly for backwards test compatibility.
+ *
  * Applies subpixel jitter `(jitterPxX, jitterPxY)` to a column-major 4x4
  * projection matrix without mutating the source array.
  * Handles both Perspective (`out[8]`, `out[9]`) and Orthographic (`out[12]`, `out[13]`).

@@ -6,7 +6,7 @@ import * as T from '../../upstream/three.js/build/three.module.js';
 import {createWebGLRendererClass} from './three_renderer.mjs';
 import {geometryDevice} from './fixtures/gpu_geometry_device.mjs';
 
-async function fixture(t) {
+async function fixture(t, options = {}) {
   const device = geometryDevice(), textures = [], events = [];
   Object.assign(device.limits, {maxTextureDimension2D: 8192, maxTextureDimension3D: 256, maxTextureArrayLayers: 256,
     maxColorAttachments: 8, maxColorAttachmentBytesPerSample: 32});
@@ -41,7 +41,7 @@ async function fixture(t) {
     configure(value) { configuration = value; }, unconfigure() {},
     getCurrentTexture() { return device.createTexture({size: [canvas.width, canvas.height], format: configuration.format, usage: configuration.usage}); },
   })};
-  const Renderer = createWebGLRendererClass(T), renderer = new Renderer({canvas, device});
+  const Renderer = createWebGLRendererClass(T), renderer = new Renderer({canvas, device, ...options});
   await renderer.init(); t.after(() => renderer.dispose());
   const camera = new T.OrthographicCamera(-1, 1, 1, -1, .1, 10); camera.position.z = 4;
   const scene = material => {
@@ -70,6 +70,26 @@ test('post-render WebGL framebuffer copies share native residency with ordinary 
     .some(({group}) => group.entries.some(entry => entry.resource?.texture === native)))));
   assert.ok(f.device.buffers.filter(buffer => buffer.label === 'WebGL framebuffer copy region').every(buffer => buffer.destroyed));
   assert.equal(f.renderer._getSampledTextureInputs().diagnostics.framebuffers.bindings, 0);
+});
+
+test('WebGL preserved canvas draws and copies use GL rows while explicit targets stay top-down', async t => {
+  const f = await fixture(t, {preserveDrawingBuffer: true});
+  const target = new T.WebGLRenderTarget(32, 24), image = new T.FramebufferTexture(8, 6);
+  const scene = f.scene(new T.MeshBasicMaterial({wireframe: true}));
+  t.after(() => { target.dispose(); image.dispose(); });
+  f.renderer.setViewport(1, 2, 20, 10);
+  for (const destination of [null, target]) {
+    f.renderer.setRenderTarget(destination);
+    await f.renderer.renderAsync(scene, f.camera);
+    f.renderer.copyFramebufferToTexture(image, new T.Vector2(3, 4));
+    await f.renderer.waitForGPU();
+  }
+  const lines = f.events.filter(event => draw(event)?.pipeline.primitive.topology === 'line-list');
+  assert.equal(lines.length, 2);
+  assert.deepEqual(lines[0].viewport, [1, 2, 20, 10, 0, 1]);
+  assert.match(draw(lines[0]).pipeline.vertex.module.code, /out.position.y = -out.position.y/);
+  assert.doesNotMatch(draw(lines[1]).pipeline.vertex.module.code, /out.position.y = -out.position.y/);
+  assert.deepEqual(blits(f).map(region), [[3, 4, 0, 0], [3, 4, 24, 0]]);
 });
 
 test('destination initialization precedes current-target capture and preserves its own type and allocated extent', async t => {

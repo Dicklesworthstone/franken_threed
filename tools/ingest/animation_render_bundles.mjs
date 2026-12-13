@@ -30,6 +30,7 @@ function encodeAnimationNodeDraw(encoder, command) {
 }
 function compatible(a, b) {
   return !a.program && !b.program && !a.nodeProgram && !b.nodeProgram &&
+    !a.cullIndirect && !b.cullIndirect &&
     a.instanceCount == null && b.instanceCount == null &&
     !blended(b.record) && a.pipeline === b.pipeline &&
     a.first === b.first && a.count === b.count &&
@@ -69,6 +70,15 @@ export function encodeAnimationDrawCommand(encoder, command, {bindGroup, lightGr
   if (record.surfaceBuffer) encoder.setVertexBuffer(1, record.surfaceBuffer);
   if (record.textureGroup) encoder.setBindGroup(1, record.textureGroup);
   if (record.lit) encoder.setBindGroup(record.textureGroup ? 2 : 1, lightGroup);
+  if (command.cullIndirect) {
+    if (command.indexBuffer) {
+      encoder.setIndexBuffer(command.indexBuffer, command.indexFormat);
+      encoder.drawIndexedIndirect(command.cullIndirect.buffer, command.cullIndirect.offset);
+    } else {
+      encoder.drawIndirect(command.cullIndirect.buffer, command.cullIndirect.offset);
+    }
+    return 1;
+  }
   if (command.indexBuffer) {
     encoder.setIndexBuffer(command.indexBuffer, command.indexFormat);
     encoder.drawIndexed(count, native ? command.instanceCount : instances, first, 0, instancing && !native ? index : 0);
@@ -79,16 +89,17 @@ export function encodeAnimationDrawCommand(encoder, command, {bindGroup, lightGr
 /** Fully bind every draw/run, including after bundles clear pass state. Physical
  * instancing decisions and original arena indices are independent of inspection. */
 export function encodeAnimationDraws(encoder, commands, length, parameters) {
-  const {instancing, start = 0, operations = null} = parameters;
+  const {instancing, start = 0, operations = null, onlyCullIndirect = false} = parameters;
   let calls = 0;
   const end = start + length;
   for (let i = start; i < end;) {
     const command = commands[i];
+    if (onlyCullIndirect && !command.cullIndirect) { i++; continue; }
     // Empty native draws still run source updates but issue no GPU command.
     if (command.nodeProgram && ((!command.nodeIndirect && command.count === 0) ||
         command.instanceCount === 0 || command.nodeIndirect?.skip)) { i++; continue; }
     let instances = 1;
-    if (!command.nodeProgram && !command.program && instancing && command.instanceCount == null && !blended(command.record))
+    if (!command.nodeProgram && !command.program && !command.cullIndirect && instancing && command.instanceCount == null && !blended(command.record))
       while (i + instances < end && compatible(command, commands[i + instances])) instances++;
     calls += operations && command.source
       ? operations.backend.draw(operations.backend._drawObject(commands, i, instances, parameters), encoder, command, parameters, i, instances)

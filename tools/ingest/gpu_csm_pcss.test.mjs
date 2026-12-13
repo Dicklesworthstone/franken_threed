@@ -1,74 +1,33 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as THREE from '../../upstream/three.js/build/three.module.js';
-import {computeAutoCsmCascades, createGpuThreeShadow} from './three_shadows.mjs';
-import {projectedCsm3PcssWgsl, CSM3_SHADOW_UNIFORM_BYTES} from './animation_shadow_receiver.mjs';
-import {resolveVisualPreset} from './visual_preset.mjs';
+import {
+  computeAutoCsmCascades,
+  createGpuThreeShadow,
+  detectUntouchedShadowDefaults,
+  planAutoShadowStaging,
+  classifyBimodalAlphaTexture,
+  classifyHashedAlphaMaterial,
+  resolveShadowCascadeHashedAlphaFrame,
+} from './three_shadows.mjs';
+import {
+  HASHED_ALPHA_3D_WGSL,
+  SHADOW_TERMINATOR_OFFSET_WGSL,
+  hashedAlphaEffectiveCoverage,
+  computeShadowTerminatorOffset,
+} from './animation_render.mjs';
+import {projectedCsm3PcssWgsl, packCsm3Shadow, CSM3_SHADOW_UNIFORM_BYTES} from './animation_shadow_receiver.mjs';
+import {resolveVisualPreset, resolveVisualStaging} from './visual_preset.mjs';
 import {launchChromeWebGpuSession} from '../../tests/e2e/webgpu_renderer/chrome_gpu_verify.mjs';
 
-test('Auto-fitted 3-cascade PSSM CSM produces monotonic texel-snapped cascades and non-overlapping 2x2 atlas tiles', () => {
-  assert.equal(CSM3_SHADOW_UNIFORM_BYTES, 288);
-  assert.equal(resolveVisualPreset('parity').shadows.cascades, 1);
-  assert.equal(resolveVisualPreset('parity').shadows.staticCache, false);
-  assert.equal(resolveVisualPreset('studio').shadows.cascades, 3);
-  assert.equal(resolveVisualPreset('studio').shadows.texelSnapCascades, true);
-  assert.equal(resolveVisualPreset('studio').shadows.staticCache, true);
-  assert.equal(resolveVisualPreset('cinematic').shadows.cascades, 3);
-
-  const light = new THREE.DirectionalLight(0xffffff, 2.0);
-  light.position.set(12, 24, 15);
-  light.target.position.set(0, 0, 0);
-  light.updateMatrixWorld();
-
-  const cam = new THREE.PerspectiveCamera(60, 16 / 9, 0.2, 200);
-  cam.position.set(1.234, 3.456, 8.765);
-  cam.lookAt(0, 0, 0);
-  cam.updateMatrixWorld(true);
-
-  const cascades = computeAutoCsmCascades(light, cam, {
-    cascades: 3,
-    lambda: 0.72,
-    mapWidth: 2048,
-    mapHeight: 2048,
-    maxDistance: 120,
-    texelSnap: true,
-    three: THREE,
-  });
-  assert.equal(cascades.length, 3);
-  // Strictly monotonic depth splits from near (0.2) to maxDistance (120)
-  assert.ok(Math.abs(cascades[0].cascade[0] - 0.2) < 1e-6);
-  assert.ok(cascades[0].cascade[1] > cascades[0].cascade[0]);
-  assert.ok(Math.abs(cascades[1].cascade[0] - cascades[0].cascade[1]) < 1e-6);
-  assert.ok(cascades[1].cascade[1] > cascades[1].cascade[0]);
-  assert.ok(Math.abs(cascades[2].cascade[0] - cascades[1].cascade[1]) < 1e-6);
-  assert.ok(Math.abs(cascades[2].cascade[1] - 120) < 1e-5);
-
-  // Each cascade's light origin in NDC must be snapped to exact integer shadow texels of its 1024x1024 tile
-  for (const c of cascades) {
-    const vp = c.viewProjection;
-    const tx = vp[12] * (1024 * 0.5);
-    const ty = vp[13] * (1024 * 0.5);
-    assert.ok(Math.abs(tx - Math.round(tx)) < 1e-5, `cascade ${c.index} X not texel-snapped: ${tx}`);
-    assert.ok(Math.abs(ty - Math.round(ty)) < 1e-5, `cascade ${c.index} Y not texel-snapped: ${ty}`);
-    assert.equal(c.tile[2], 0.5);
-    assert.equal(c.tile[3], 0.5);
-  }
-  // Distinct non-overlapping 2x2 atlas tiles
-  assert.deepEqual(cascades.map(c => [c.tile[0], c.tile[1]]), [[0, 0], [0.5, 0], [0, 0.5]]);
-
-  // Rotation invariance: rotating camera in place must NOT grow/shrink cascade radius (prevents texel swimming!)
-  const r0 = cascades.map(c => c.cascade[3]);
-  cam.rotation.y += 0.4;
-  cam.updateMatrixWorld(true);
-  const rotated = computeAutoCsmCascades(light, cam, {cascades: 3, mapWidth: 2048, mapHeight: 2048, maxDistance: 120, texelSnap: true, three: THREE});
-  assert.deepEqual(rotated.map(c => c.cascade[3]), r0, 'cascade bounding sphere radius must stay rotation-invariant');
-});
-
-test('createGpuThreeShadow staticCache skips redundant depth passes on stationary frames and invalidates immediately on motion', async () => {
+function createMockShadowDevice() {
   let depthSubmits = 0;
-  const mockDevice = {
+  let copyCalls = 0;
+  const createdTextures = [];
+  const device = {
     limits: {
       maxTextureDimension2D: 8192,
+      maxTextureArrayLayers: 256,
       minUniformBufferOffsetAlignment: 256,
       maxBufferSize: 268435456,
       maxUniformBufferBindingSize: 65536,
@@ -93,59 +52,366 @@ test('createGpuThreeShadow staticCache skips redundant depth passes on stationar
     pushErrorScope() {},
     popErrorScope: async () => null,
     createBuffer: (d) => ({...d, destroy() {}}),
-    createTexture: (d) => ({...d, dimension: '2d', depthOrArrayLayers: 1, sampleCount: 1, createView: () => ({}), destroy() {}}),
-    createSampler: (d) => d,
+    createTexture: (d) => {
+      const tex = {
+        ...d,
+        dimension: d.dimension ?? '2d',
+        depthOrArrayLayers: d.size?.depthOrArrayLayers ?? 1,
+        sampleCount: d.sampleCount ?? 1,
+        createView: (vd = {}) => ({texture: tex, ...vd}),
+        destroy() {},
+      };
+      createdTextures.push(tex);
+      return tex;
+    },
+    createSampler: (d) => ({...d}),
     createShaderModule: (d) => d,
     createBindGroupLayout: (d) => d,
     createPipelineLayout: (d) => d,
     createRenderPipelineAsync: async (d) => d,
     createBindGroup: (d) => d,
     createCommandEncoder: () => ({
-      beginRenderPass: () => ({setPipeline() {}, setBindGroup() {}, setViewport() {}, setScissorRect() {}, setVertexBuffer() {}, setIndexBuffer() {}, draw() {}, drawIndexed() {}, end() {}}),
+      beginRenderPass: () => ({
+        setPipeline() {}, setBindGroup() {}, setViewport() {}, setScissorRect() {},
+        setVertexBuffer() {}, setIndexBuffer() {}, draw() {}, drawIndexed() {}, end() {},
+      }),
+      copyTextureToTexture() { copyCalls++; },
       finish: () => ({}),
     }),
   };
+  return {
+    device,
+    get depthSubmits() { return depthSubmits; },
+    get copyCalls() { return copyCalls; },
+    createdTextures,
+  };
+}
 
+function makeFakeDeformer(device, worldMatrix) {
+  const vb = device.createBuffer({size: 120, usage: 32});
+  return {
+    vertexBuffer: vb,
+    vertexCount: 3,
+    vertexLayout: {arrayStride: 40, stepMode: 'vertex', attributes: [{shaderLocation: 0, offset: 0, format: 'float32x3'}]},
+    worldMatrix,
+    version: 1,
+    poseVersion: 0,
+    disposed: false,
+    failed: false,
+    whenIdle: async () => {},
+  };
+}
+
+test('Auto-fitted 3-cascade texture_depth_2d_array CSM3: 320B layout, >=10% overlap, texel snapping, rotation invariance', () => {
+  assert.equal(CSM3_SHADOW_UNIFORM_BYTES, 320);
+  assert.equal(resolveVisualPreset('parity').shadows.cascades, 1);
+  assert.equal(resolveVisualPreset('parity').shadows.staticCache, false);
+  assert.equal(resolveVisualPreset('studio').shadows.cascades, 3);
+  assert.equal(resolveVisualPreset('studio').shadows.texelSnapCascades, true);
+  assert.equal(resolveVisualPreset('studio').shadows.staticCache, true);
+  assert.equal(resolveVisualPreset('cinematic').shadows.cascades, 3);
+
+  const light = new THREE.DirectionalLight(0xffffff, 2.0);
+  light.position.set(12, 24, 15);
+  light.target.position.set(0, 0, 0);
+  light.updateMatrixWorld();
+  light.target.updateMatrixWorld();
+
+  const cam = new THREE.PerspectiveCamera(60, 16 / 9, 0.2, 200);
+  cam.position.set(1.234, 3.456, 8.765);
+  cam.lookAt(0, 0, 0);
+  cam.updateMatrixWorld(true);
+
+  const cascades = computeAutoCsmCascades(light, cam, {
+    cascades: 3,
+    lambda: 0.72,
+    layerWidth: 1024,
+    layerHeight: 1024,
+    maxDistance: 120,
+    texelSnap: true,
+    three: THREE,
+  });
+  assert.equal(cascades.length, 3);
+
+  // Exact +10% overlap between adjacent cascades: cascade[c].zFarEff > cascade[c+1].zNear === cascade[c].fadeStart
+  assert.ok(Math.abs(cascades[0].cascade[0] - 0.2) < 1e-6);
+  assert.ok(Math.abs(cascades[0].cascade[2] - cascades[1].cascade[0]) < 1e-6, 'cascade 0 fadeStart must equal cascade 1 zNear');
+  const expectedOverlap0 = 0.10 * (cascades[1].cascade[0] - cascades[0].cascade[0]);
+  assert.ok(Math.abs((cascades[0].cascade[1] - cascades[1].cascade[0]) - expectedOverlap0) < 1e-5, 'cascade 0 must extend by +10% overlap');
+
+  assert.ok(Math.abs(cascades[1].cascade[2] - cascades[2].cascade[0]) < 1e-6, 'cascade 1 fadeStart must equal cascade 2 zNear');
+  const expectedOverlap1 = 0.10 * (cascades[2].cascade[0] - cascades[1].cascade[0]);
+  assert.ok(Math.abs((cascades[1].cascade[1] - cascades[2].cascade[0]) - expectedOverlap1) < 1e-5, 'cascade 1 must extend by +10% overlap');
+
+  assert.ok(Math.abs(cascades[2].cascade[1] - 120) < 1e-5);
+  assert.ok(cascades[2].cascade[2] < cascades[2].cascade[1], 'cascade 2 must fade out cleanly near maxDistance');
+
+  // 3-layer array viewports, integer texel snapping, and proportional normalBias scaling
+  for (let i = 0; i < 3; i++) {
+    const c = cascades[i];
+    assert.equal(c.layer, i);
+    assert.deepEqual(c.viewport, [0, 0, 1024, 1024]);
+    const vp = c.viewProjection;
+    const tx = vp[12] * (1024 * 0.5);
+    const ty = vp[13] * (1024 * 0.5);
+    assert.ok(Math.abs(tx - Math.round(tx)) < 1e-5, `cascade ${i} X not texel-snapped: ${tx}`);
+    assert.ok(Math.abs(ty - Math.round(ty)) < 1e-5, `cascade ${i} Y not texel-snapped: ${ty}`);
+    assert.ok(c.meta[0] > 0 && c.meta[1] > 0 && c.meta[2] > 0, 'orthographic meta (zDepth, texelWorld, normalBias) must be positive');
+  }
+  assert.ok(cascades[1].meta[1] > cascades[0].meta[1], 'texelWorldSize must grow from cascade 0 to 1');
+  assert.ok(cascades[2].meta[1] > cascades[1].meta[1], 'texelWorldSize must grow from cascade 1 to 2');
+  assert.ok(cascades[2].meta[2] > cascades[1].meta[2] && cascades[1].meta[2] > cascades[0].meta[2], 'normalBias must scale proportionally to texelWorldSize');
+
+  // Rotation invariance: rotating camera in place must NOT grow/shrink cascade radius (prevents texel swimming!)
+  const r0 = cascades.map(c => c.cascade[3]);
+  cam.rotation.y += 0.4;
+  cam.updateMatrixWorld(true);
+  const rotated = computeAutoCsmCascades(light, cam, {cascades: 3, layerWidth: 1024, layerHeight: 1024, maxDistance: 120, texelSnap: true, three: THREE});
+  assert.deepEqual(rotated.map(c => c.cascade[3]), r0, 'cascade bounding sphere radius must stay rotation-invariant');
+});
+
+test('computeAutoCsmCascades supports parented lights, zoomed PerspectiveCamera, OrthographicCamera, and casterBounds pullback', () => {
+  // 1. Parented light: local position is (0, 10, 0), parent rig rotates 90 deg around Z -> world position is (-10, 0, 0)
+  const rig = new THREE.Group();
+  rig.rotation.z = Math.PI / 2;
+  const parentedLight = new THREE.DirectionalLight(0xffffff, 2.0);
+  parentedLight.position.set(0, 10, 0);
+  const parentedTarget = new THREE.Object3D();
+  parentedTarget.position.set(0, 0, 0);
+  parentedLight.target = parentedTarget;
+  rig.add(parentedLight, parentedTarget);
+  rig.updateMatrixWorld(true);
+
+  const worldDirectLight = new THREE.DirectionalLight(0xffffff, 2.0);
+  worldDirectLight.position.set(-10, 0, 0);
+  worldDirectLight.target.position.set(0, 0, 0);
+  worldDirectLight.updateMatrixWorld(true);
+  worldDirectLight.target.updateMatrixWorld(true);
+
+  const cam = new THREE.PerspectiveCamera(60, 16 / 9, 0.5, 100);
+  cam.position.set(0, 2, 10);
+  cam.lookAt(0, 0, 0);
+  cam.updateMatrixWorld(true);
+
+  const cParented = computeAutoCsmCascades(parentedLight, cam, {layerWidth: 1024, maxDistance: 80, three: THREE});
+  const cWorld = computeAutoCsmCascades(worldDirectLight, cam, {layerWidth: 1024, maxDistance: 80, three: THREE});
+  for (let i = 0; i < 16; i++) {
+    assert.ok(Math.abs(cParented[0].viewProjection[i] - cWorld[0].viewProjection[i]) < 1e-4,
+      `parented light matrixWorld mismatch at element ${i}: ${cParented[0].viewProjection[i]} vs ${cWorld[0].viewProjection[i]}`);
+  }
+
+  // 2. Zoomed PerspectiveCamera: zoom=2.5 narrows effective FOV and shrinks cascade radius
+  const camZoomed = cam.clone();
+  camZoomed.zoom = 2.5;
+  camZoomed.updateProjectionMatrix();
+  camZoomed.updateMatrixWorld(true);
+  const cUnzoomed = computeAutoCsmCascades(worldDirectLight, cam, {layerWidth: 1024, maxDistance: 80, three: THREE});
+  const cZoomed = computeAutoCsmCascades(worldDirectLight, camZoomed, {layerWidth: 1024, maxDistance: 80, three: THREE});
+  assert.ok(cZoomed[2].cascade[3] < cUnzoomed[2].cascade[3] * 0.8,
+    `zoom=2.5 must shrink outer cascade radius (${cZoomed[2].cascade[3]} vs ${cUnzoomed[2].cascade[3]})`);
+
+  // 3. OrthographicCamera support
+  const orthoCam = new THREE.OrthographicCamera(-10, 10, 6, -6, 0.5, 90);
+  orthoCam.zoom = 2.0;
+  orthoCam.position.set(0, 5, 15);
+  orthoCam.lookAt(0, 0, 0);
+  orthoCam.updateMatrixWorld(true);
+  const cOrtho = computeAutoCsmCascades(worldDirectLight, orthoCam, {layerWidth: 1024, maxDistance: 90, three: THREE});
+  assert.equal(cOrtho.length, 3);
+  for (const c of cOrtho) {
+    assert.ok(c.viewProjection.every(Number.isFinite));
+    assert.ok(c.cascade[3] > 0 && c.cascade[3] < 60, `unexpected ortho cascade radius: ${c.cascade[3]}`);
+  }
+
+  // 4. casterBounds pullback clamping: occluder 150m upstream along -lightDir expands zDepth
+  const cDefaultBounds = computeAutoCsmCascades(worldDirectLight, cam, {layerWidth: 1024, maxDistance: 80, three: THREE});
+  const cFarOccluder = computeAutoCsmCascades(worldDirectLight, cam, {
+    layerWidth: 1024,
+    maxDistance: 80,
+    casterBounds: {min: [-160, -5, -5], max: [10, 20, 10]},
+    three: THREE,
+  });
+  assert.ok(cFarOccluder[0].zDepth > cDefaultBounds[0].zDepth + 80,
+    `upstream casterBounds must extend zDepth (${cFarOccluder[0].zDepth} vs ${cDefaultBounds[0].zDepth})`);
+});
+
+test('createGpuThreeShadow Auto-CSM3: 3-layer array, lazy workingAtlas, split static/dynamic cache & backoff', async () => {
+  const mock = createMockShadowDevice();
+  const light = new THREE.DirectionalLight(0xffffff, 1.5);
+  light.position.set(10, 20, 10);
+  light.shadow.mapSize.set(1024, 1024);
+  light.updateMatrixWorld(true);
+  light.target.updateMatrixWorld(true);
+
+  const cam = new THREE.PerspectiveCamera(50, 16 / 9, 0.5, 100);
+  cam.position.set(0, 5, 15);
+  cam.lookAt(0, 0, 0);
+  cam.updateMatrixWorld(true);
+
+  const owner = await createGpuThreeShadow(mock.device, light, {
+    three: THREE,
+    filter: 'pcss',
+    texelSnap: true,
+    staticCache: true,
+    csm3: true,
+    csm3Size: 1024,
+  });
+
+  assert.equal(owner.csm3Active, true);
+  assert.equal(mock.createdTextures.length, 1, 'workingAtlas must NOT be allocated before dynamic casters exist');
+  assert.equal(mock.createdTextures[0].depthOrArrayLayers, 3);
+  assert.equal(owner.csm3Diagnostics.workingAtlasAllocated, false);
+
+  const idMat = [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1];
+  const boxGpu = makeFakeDeformer(mock.device, idMat);
+  const sphereGpu = makeFakeDeformer(mock.device, [...idMat.slice(0, 12), 0, 2, 0, 1]);
+  const boxCaster = await owner.addMesh(boxGpu, {});
+  const sphereCaster = await owner.addMesh(sphereGpu, {});
+
+  // Frame 0: both stationary -> populate static atlas only; ZERO workingAtlas allocation, ZERO copies!
+  const f0 = owner.capture(cam, {frameIndex: 0});
+  owner.render(f0, [
+    {mesh: boxCaster, worldMatrix: idMat, worldSphere: [0, 0, 0, 1]},
+    {mesh: sphereCaster, worldMatrix: [...idMat.slice(0, 12), 0, 2, 0, 1], worldSphere: [0, 2, 0, 0.5]},
+  ]);
+  assert.equal(owner.csm3Diagnostics.workingAtlasAllocated, false);
+  assert.equal(owner.csm3Diagnostics.staticCascadeRebuilds, 3);
+  assert.equal(owner.csm3Diagnostics.staticCascadeHits, 0);
+  assert.equal(mock.copyCalls, 0);
+
+  // Verify 320B packing of CSM3 descriptor succeeds cleanly
+  const lightWords = new Float32Array(200);
+  lightWords[4] = 1; // 1 directional light (type 0)
+  const csmWords = new Float32Array(CSM3_SHADOW_UNIFORM_BYTES / 4);
+  const desc0 = owner.descriptor(f0, 0);
+  const packed = packCsm3Shadow(mock.device, desc0, lightWords, csmWords, (code, msg) => { throw new Error(`${code}: ${msg}`); });
+  assert.equal(packed.snapshot.arrayLayers, 3);
+  assert.equal(packed.snapshot.viewDimension, '2d-array');
+  assert.equal(csmWords[76], 1 / 1024);
+
+  // Frame 1: stationary -> 0 static rebuilds, 3 static hits, 0 working atlas!
+  const f1 = owner.capture(cam, {frameIndex: 1});
+  owner.render(f1, [
+    {mesh: boxCaster, worldMatrix: idMat, worldSphere: [0, 0, 0, 1]},
+    {mesh: sphereCaster, worldMatrix: [...idMat.slice(0, 12), 0, 2, 0, 1], worldSphere: [0, 2, 0, 0.5]},
+  ]);
+  assert.equal(owner.csm3Diagnostics.staticCascadeRebuilds, 3);
+  assert.equal(owner.csm3Diagnostics.staticCascadeHits, 3);
+  assert.equal(owner.csm3Diagnostics.workingAtlasAllocated, false);
+
+  // Frame 2: sphere moves -> demoted to dynamic, static atlas rebuilt once to erase sphere, workingAtlas lazily allocated!
+  const f2 = owner.capture(cam, {frameIndex: 2});
+  owner.render(f2, [
+    {mesh: boxCaster, worldMatrix: idMat, worldSphere: [0, 0, 0, 1]},
+    {mesh: sphereCaster, worldMatrix: [...idMat.slice(0, 12), 1, 2, 0, 1], worldSphere: [1, 2, 0, 0.5]},
+  ]);
+  assert.equal(owner.csm3Diagnostics.workingAtlasAllocated, true);
+  assert.equal(owner.csm3Diagnostics.dynamicCasterCount, 1);
+  assert.equal(owner.csm3Diagnostics.staticCasterCount, 1);
+  const rebuildsAfterDemotion = owner.csm3Diagnostics.staticCascadeRebuilds;
+
+  // Frames 3..6: only dynamic sphere keeps moving -> ZERO static rebuilds, static hits increase every frame!
+  for (let step = 3; step <= 6; step++) {
+    const f = owner.capture(cam, {frameIndex: step});
+    owner.render(f, [
+      {mesh: boxCaster, worldMatrix: idMat, worldSphere: [0, 0, 0, 1]},
+      {mesh: sphereCaster, worldMatrix: [...idMat.slice(0, 12), step, 2, 0, 1], worldSphere: [step, 2, 0, 0.5]},
+    ]);
+  }
+  assert.equal(owner.csm3Diagnostics.staticCascadeRebuilds, rebuildsAfterDemotion,
+    'moving only dynamic sphere must cause ZERO static cascade rebuilds');
+  assert.ok(owner.csm3Diagnostics.staticCascadeHits >= 15,
+    `expected >= 15 static hits, got ${owner.csm3Diagnostics.staticCascadeHits}`);
+
+  // Frame 7: static box moves -> immediate static rebuild on that exact frame!
+  const f7 = owner.capture(cam, {frameIndex: 7});
+  owner.render(f7, [
+    {mesh: boxCaster, worldMatrix: [...idMat.slice(0, 12), 2, 0, 0, 1], worldSphere: [2, 0, 0, 1]},
+    {mesh: sphereCaster, worldMatrix: [...idMat.slice(0, 12), 7, 2, 0, 1], worldSphere: [7, 2, 0, 0.5]},
+  ]);
+  assert.equal(owner.csm3Diagnostics.staticCascadeRebuilds, rebuildsAfterDemotion + 3,
+    'moving a static box must immediately invalidate and rebuild static cascades');
+
+  // Unrendered capture() after camera jump must NOT poison guard-band state!
+  cam.position.set(250, 5, 15);
+  cam.updateMatrixWorld(true);
+  const dropped = owner.capture(cam, {frameIndex: 8});
+  assert.equal(dropped.cascades[0].cacheRebuilt, true);
+  // Next capture at same jumped camera must STILL report cacheRebuilt === true because dropped was never rendered!
+  const retried = owner.capture(cam, {frameIndex: 8});
+  assert.equal(retried.cascades[0].cacheRebuilt, true, 'unrendered capture() must not commit guardBandStates early');
+
+  owner.dispose();
+});
+
+test('Auto-CSM3 multi-group static mesh (shared casterKey, distinct casterSubKey) stays static without false demotion', async () => {
+  const mock = createMockShadowDevice();
+  const light = new THREE.DirectionalLight(0xffffff, 1.5);
+  light.position.set(10, 20, 10);
+  light.updateMatrixWorld(true);
+  light.target.updateMatrixWorld(true);
+  const cam = new THREE.PerspectiveCamera(50, 16 / 9, 0.5, 100);
+  cam.position.set(0, 5, 15);
+  cam.lookAt(0, 0, 0);
+  cam.updateMatrixWorld(true);
+
+  const owner = await createGpuThreeShadow(mock.device, light, {three: THREE, staticCache: true, csm3: true, csm3Size: 512});
+  const idMat = [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1];
+  const gpu = makeFakeDeformer(mock.device, idMat);
+  const caster = await owner.addMesh(gpu, {});
+  const sharedObject = {id: 42};
+  const draws = [
+    {mesh: caster, casterKey: sharedObject, casterSubKey: '0:0:1', worldMatrix: idMat, first: 0, count: 1},
+    {mesh: caster, casterKey: sharedObject, casterSubKey: '1:1:2', worldMatrix: idMat, first: 1, count: 2},
+  ];
+  for (let i = 0; i < 3; i++) {
+    const f = owner.capture(cam, {frameIndex: i});
+    owner.render(f, draws);
+  }
+  assert.equal(owner.csm3Diagnostics.workingAtlasAllocated, false, 'multi-group static mesh must not falsely demote');
+  assert.equal(owner.csm3Diagnostics.staticCascadeRebuilds, 3);
+  assert.equal(owner.csm3Diagnostics.staticCascadeHits, 6);
+  owner.dispose();
+});
+
+test('createGpuThreeShadow standard staticCache (non-CSM3) still skips redundant depth passes', async () => {
+  const mock = createMockShadowDevice();
   const light = new THREE.DirectionalLight(0xffffff, 1.5);
   light.position.set(5, 10, 5);
   light.shadow.mapSize.set(512, 512);
   light.updateMatrixWorld();
   light.target.updateMatrixWorld();
 
-  const owner = await createGpuThreeShadow(mockDevice, light, {
+  const owner = await createGpuThreeShadow(mock.device, light, {
     three: THREE,
     filter: 'pcss',
     texelSnap: true,
     staticCache: true,
   });
 
-  // Frame 0: initial render -> MUST render depth pass
   const f0 = owner.capture();
   owner.render(f0, []);
   assert.equal(owner.renderCount, 1);
   assert.equal(owner.cachedHitCount, 0);
-  const submitsAfter0 = depthSubmits;
+  const submitsAfter0 = mock.depthSubmits;
 
-  // Frame 1: stationary light & casters -> MUST hit static cache (0 new GPU depth submissions!)
   const f1 = owner.capture();
   owner.render(f1, []);
   assert.equal(owner.renderCount, 1);
   assert.equal(owner.cachedHitCount, 1);
-  assert.equal(depthSubmits, submitsAfter0, 'stationary frame must not submit redundant shadow depth pass');
+  assert.equal(mock.depthSubmits, submitsAfter0);
 
-  // Frame 2: light moves -> MUST invalidate cache and re-render immediately!
   light.position.set(-8, 12, 3);
   light.updateMatrixWorld();
   const f2 = owner.capture();
   owner.render(f2, []);
   assert.equal(owner.renderCount, 2);
-  assert.equal(owner.cachedHitCount, 1);
-  assert.ok(depthSubmits > submitsAfter0, 'moving light must trigger shadow re-render');
+  assert.ok(mock.depthSubmits > submitsAfter0);
 
   owner.dispose();
 });
 
-test('3-Cascade CSM + Temporally-Jittered IGN PCSS shader compiles cleanly on real Apple Metal-3 GPU', async () => {
+test('3-Layer texture_depth_2d_array Auto-CSM3 + Temporal IGN PCSS shader compiles cleanly on real Apple Metal-3 GPU', async () => {
   const wgsl = `
 ${projectedCsm3PcssWgsl(0)}
 @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
@@ -160,10 +426,338 @@ ${projectedCsm3PcssWgsl(0)}
   const session = await launchChromeWebGpuSession();
   try {
     const val = await session.verifyWgslModules([
-      {name: 'csm3_temporal_pcss', code: wgsl, vertexEntryPoints: ['vs'], fragmentEntryPoints: ['fs']},
+      {name: 'csm3_temporal_pcss_array', code: wgsl, vertexEntryPoints: ['vs'], fragmentEntryPoints: ['fs']},
     ]);
     assert.equal(val.ok, true, JSON.stringify(val));
     assert.equal(val.result[0].ok, true, `CSM3 PCSS shader failed: ${JSON.stringify(val.result[0])}`);
+  } finally {
+    await session.close();
+  }
+});
+
+test('spotlight ranking follows visible receivers without changing the array owner or forward list', () => {
+  const receiver = x => {
+    const mesh = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshStandardMaterial());
+    mesh.position.x = x;
+    mesh.updateMatrixWorld();
+    return mesh;
+  };
+  const lamp = (x, power, z = 2) => {
+    const s = new THREE.SpotLight(0xffffff, power, 4, Math.PI / 6);
+    s.position.set(x, 0, z);
+    s.target.position.x = x;
+    s.updateMatrixWorld();
+    s.target.updateMatrixWorld();
+    return s;
+  };
+  const left = [lamp(-3, 6), lamp(-3, 5), lamp(-3, 4)];
+  const right = [lamp(3, 3), lamp(3, 2), lamp(3, 1)];
+  const away = lamp(3, 100);
+  away.target.position.z = 5;
+  away.target.updateMatrixWorld();
+  const nodes = [...left, ...right, away, lamp(3, 200, 12), receiver(-3), receiver(3)];
+  const order = nodes.slice();
+  function select(camera, x) {
+    camera.position.set(x, 0, 2);
+    camera.updateMatrixWorld();
+    const receiverFrustum = new THREE.Frustum().setFromProjectionMatrix(
+      new THREE.Matrix4().multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse));
+    const plan = planAutoShadowStaging(nodes, {stagingMode: 'full', spotLayers: true, camera, receiverFrustum, three: THREE});
+    assert.equal(plan.spotOwner, left[0]);
+    return plan.spots.map(s => s.id);
+  }
+  // Both groups are on screen. Projected area outweighs raw intensity.
+  const wide = new THREE.PerspectiveCamera(160, 1, .1, 100);
+  assert.deepEqual(select(wide, 3), right.map(s => s.id));
+  assert.deepEqual(select(wide, -3), left.map(s => s.id));
+  // Equal projected area in orthographic mode. Only the right group is visible.
+  assert.deepEqual(select(new THREE.OrthographicCamera(-2, 2, 2, -2, .1, 100), 3), right.map(s => s.id));
+  assert.deepEqual(nodes, order);
+  const moving = nodes.at(-1);
+  moving.position.x = -3;
+  moving.updateMatrixWorld();
+  assert.deepEqual(select(wide, 3), left.map(s => s.id));
+  // A visible receiver after the first 64 meshes must still influence ranking.
+  for (let i = 0; i < 64; i++) nodes.push(receiver(-3));
+  nodes.push(receiver(3));
+  assert.deepEqual(select(new THREE.OrthographicCamera(-2, 2, 2, -2, .1, 100), 3), right.map(s => s.id));
+});
+
+test('F3D-VQ2.7 unit: non-mutating Shadows-by-Default Auto-Stager policy matrix, exclusions, maxDraws cap & interior guard', () => {
+  // 1. Visual staging resolution respects parity strictly
+  assert.equal(resolveVisualStaging(undefined, 'parity'), 'none');
+  assert.equal(resolveVisualStaging('full', 'parity'), 'none');
+  assert.equal(resolveVisualStaging(undefined, 'studio'), 'full');
+  assert.equal(resolveVisualStaging('none', 'studio'), 'none');
+  assert.equal(resolveVisualStaging('shadows', 'cinematic'), 'shadows');
+  assert.throws(() => resolveVisualStaging('bogus', 'studio'), RangeError);
+
+  const cam = new THREE.PerspectiveCamera(45, 16 / 9, 0.1, 200);
+  cam.position.set(0, 2, 10);
+  cam.lookAt(0, 0, 0);
+  cam.updateMatrixWorld(true);
+
+  // 2. Zero-shadow bare scene: synthesizes CSM3 for brightest DirectionalLight without mutating JS
+  const dimDir = new THREE.DirectionalLight(0x888888, 0.5);
+  dimDir.position.set(-5, 10, 5);
+  const brightDir = new THREE.DirectionalLight(0xffffff, 2.5);
+  brightDir.name = 'PrimarySun';
+  brightDir.position.set(10, 15, 10);
+  const floor = new THREE.Mesh(new THREE.BoxGeometry(10, 0.2, 10), new THREE.MeshStandardMaterial({color: 0xcccccc}));
+  const cube = new THREE.Mesh(new THREE.BoxGeometry(1, 2, 1), new THREE.MeshStandardMaterial({color: 0xcc6644}));
+  cube.position.set(0, 1, 0);
+  const hidden = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial());
+  hidden.visible = false;
+  const sprite = new THREE.Sprite(new THREE.SpriteMaterial());
+  const helper = new THREE.AxesHelper(2);
+  const glass = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial({transparent: true, opacity: 0.4}));
+  const unlit = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshBasicMaterial({color: 0xff0000}));
+  const skyDome = new THREE.Mesh(new THREE.SphereGeometry(500, 12, 8), new THREE.MeshStandardMaterial({side: THREE.BackSide}));
+  for (const o of [dimDir, brightDir, floor, cube, hidden, sprite, helper, glass, unlit, skyDome]) o.updateMatrixWorld(true);
+
+  const nodes = [dimDir, brightDir, floor, cube, hidden, sprite, helper, glass, unlit, skyDome];
+  const nonePlan = planAutoShadowStaging(nodes, {stagingMode: 'none', rendererShadowMapEnabled: false, camera: cam, three: THREE});
+  assert.equal(nonePlan.active, false);
+
+  const synthPlan = planAutoShadowStaging(nodes, {stagingMode: 'full', rendererShadowMapEnabled: false, camera: cam, three: THREE});
+  assert.equal(synthPlan.active, true);
+  assert.equal(synthPlan.synthesized, true);
+  assert.equal(synthPlan.light, brightDir);
+  assert.equal(synthPlan.useCsm3, true);
+  assert.equal(synthPlan.mapSize, 1024);
+  assert.equal(synthPlan.provenance.shadows.light, 'PrimarySun');
+  assert.equal(synthPlan.provenance.shadows.cascades, 3);
+  assert.equal(synthPlan.provenance.shadows.detectionMode, 'heuristic-default-equality');
+  assert.equal(synthPlan.casters.has(floor), true);
+  assert.equal(synthPlan.casters.has(cube), true);
+  assert.equal(synthPlan.casters.has(hidden), false);
+  assert.equal(synthPlan.casters.has(glass), false);
+  assert.equal(synthPlan.casters.has(unlit), false);
+  assert.equal(synthPlan.casters.has(skyDome), false);
+  assert.equal(synthPlan.provenance.excluded.byReason.hidden, 1);
+  assert.equal(synthPlan.provenance.excluded.byReason['non-mesh'], 1);
+  assert.equal(synthPlan.provenance.excluded.byReason.helper, 1);
+  assert.equal(synthPlan.provenance.excluded.byReason.transparent, 1);
+  assert.equal(synthPlan.provenance.excluded.byReason.unlit, 1);
+  assert.equal(synthPlan.provenance.excluded.byReason['sky-shell'], 1);
+  // Strict JS immutability!
+  assert.equal(brightDir.castShadow, false);
+  assert.equal(brightDir.shadow.mapSize.x, 512);
+  assert.equal(brightDir.shadow.bias, 0);
+  assert.equal(cube.castShadow, false);
+  assert.equal(floor.receiveShadow, false);
+
+  // 3. App explicitly enabled shadows: untouched defaults upgraded, custom settings preserved
+  const expDir = new THREE.DirectionalLight(0xffffff, 2.0);
+  expDir.castShadow = true;
+  const defUntouched = detectUntouchedShadowDefaults(expDir);
+  assert.equal(defUntouched.mapSizeUntouched, true);
+  assert.equal(defUntouched.cameraUntouched, true);
+  assert.equal(defUntouched.biasUntouched, true);
+  assert.equal(defUntouched.detectionMode, 'heuristic-default-equality');
+  const explicitCaster = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial());
+  explicitCaster.castShadow = true;
+  const expPlan = planAutoShadowStaging([expDir, explicitCaster, floor], {
+    stagingMode: 'full', rendererShadowMapEnabled: true, camera: cam, three: THREE,
+  });
+  assert.equal(expPlan.synthesized, false);
+  assert.equal(expPlan.preserveExplicitCasters, true);
+  assert.equal(expPlan.mapSize, 1024);
+
+  // Customized mapSize=2048 & bias=-0.002 are preserved!
+  expDir.shadow.mapSize.set(2048, 2048);
+  expDir.shadow.bias = -0.002;
+  const customPlan = planAutoShadowStaging([expDir, explicitCaster], {
+    stagingMode: 'full', rendererShadowMapEnabled: true, camera: cam, three: THREE,
+  });
+  assert.equal(customPlan.mapSize, 2048);
+  assert.equal(customPlan.overrideBias, null);
+
+  // 4. SpotLight-only scene synthesizes top-1 SpotLight (single frustum, 1024)
+  const spot1 = new THREE.SpotLight(0xffffff, 1.0);
+  const spot2 = new THREE.SpotLight(0xffffff, 4.0);
+  spot2.name = 'HeroSpot';
+  const spotPlan = planAutoShadowStaging([spot1, spot2, cube, floor], {
+    stagingMode: 'full', rendererShadowMapEnabled: false, camera: cam, three: THREE,
+  });
+  assert.equal(spotPlan.active, true);
+  assert.equal(spotPlan.synthesized, true);
+  assert.equal(spotPlan.light, spot2);
+  assert.equal(spotPlan.useCsm3, false);
+  assert.equal(spotPlan.mapSize, 1024);
+  assert.equal(spotPlan.provenance.shadows.cascades, 1);
+
+  // 5. Unlit-only scene -> do nothing
+  const unlitPlan = planAutoShadowStaging([brightDir, unlit], {
+    stagingMode: 'full', rendererShadowMapEnabled: false, camera: cam, three: THREE,
+  });
+  assert.equal(unlitPlan.active, false);
+
+  // 6. maxDraws solid-angle cap prevents THREE_SHADOW_LIMIT overflow
+  const manyMeshes = [];
+  for (let i = 0; i < 12; i++) {
+    const m = new THREE.Mesh(new THREE.BoxGeometry(1 + (i === 0 ? 4 : 0), 1, 1), new THREE.MeshStandardMaterial());
+    m.position.set(0, 0, i * 2); // closest/largest at i=0
+    m.updateMatrixWorld(true);
+    manyMeshes.push(m);
+  }
+  const cappedPlan = planAutoShadowStaging([brightDir, ...manyMeshes], {
+    stagingMode: 'full', rendererShadowMapEnabled: false, maxDraws: 4, camera: cam, three: THREE,
+  });
+  assert.equal(cappedPlan.casters.size, 4);
+  assert.equal(cappedPlan.provenance.excluded.byReason['max-draws-cap'], 8);
+  assert.equal(cappedPlan.casters.has(manyMeshes[0]), true, 'largest solid-angle caster must survive cap');
+
+  // 7. Interior-occlusion guard suppresses overhead ceiling slab while keeping furniture!
+  const roomCam = new THREE.PerspectiveCamera(45, 16 / 9, 0.1, 50);
+  roomCam.position.set(0, 1.5, 2.5);
+  roomCam.updateMatrixWorld(true);
+  const rFloor = new THREE.Mesh(new THREE.BoxGeometry(8, 0.2, 8), new THREE.MeshStandardMaterial());
+  rFloor.position.set(0, 0, 0);
+  const rCeil = new THREE.Mesh(new THREE.BoxGeometry(8, 0.2, 8), new THREE.MeshStandardMaterial());
+  rCeil.position.set(0, 3.2, 0);
+  const rTable = new THREE.Mesh(new THREE.BoxGeometry(1.5, 0.8, 1.5), new THREE.MeshStandardMaterial());
+  rTable.position.set(0, 0.4, 0);
+  for (const o of [rFloor, rCeil, rTable]) o.updateMatrixWorld(true);
+
+  const preGuard = planAutoShadowStaging([brightDir, rFloor, rCeil, rTable], {
+    stagingMode: 'full', rendererShadowMapEnabled: false, camera: roomCam, interiorGuardActive: false, three: THREE,
+  });
+  assert.equal(preGuard.cameraInsideCasterBounds, true);
+  assert.equal(preGuard.casters.has(rCeil), true);
+
+  const postGuard = planAutoShadowStaging([brightDir, rFloor, rCeil, rTable], {
+    stagingMode: 'full', rendererShadowMapEnabled: false, camera: roomCam, interiorGuardActive: true, three: THREE,
+  });
+  assert.equal(postGuard.suppressed, 'interior-occlusion-guard');
+  assert.equal(postGuard.provenance.shadows.suppressed, 'interior-occlusion-guard');
+  assert.equal(postGuard.casters.has(rCeil), false, 'overhead ceiling slab must be suppressed');
+  assert.equal(postGuard.casters.has(rTable), true, 'interior furniture must remain a shadow caster');
+});
+
+test('F3D-VQ2.8 unit: bimodal-alpha classifier, conservative admission, cascade static-vs-temporal hash & shadow-terminator offset', async () => {
+  // 1. Bimodal foliage cutout texture (~45% transparent, ~45% opaque, ~10% soft edge) -> ADMIT
+  const makeRgbaDataTex = (w, h, alphaFn) => {
+    const data = new Uint8Array(w * h * 4);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const i = (y * w + x) * 4;
+        data[i] = 64; data[i + 1] = 180; data[i + 2] = 64;
+        data[i + 3] = Math.round(Math.max(0, Math.min(1, alphaFn(x / (w - 1), y / (h - 1)))) * 255);
+      }
+    }
+    return new THREE.DataTexture(data, w, h, THREE.RGBAFormat);
+  };
+
+  const leafTex = makeRgbaDataTex(64, 64, (u, v) => {
+    const r = Math.hypot(u - 0.5, v - 0.5);
+    if (r < 0.34) return 1.0;
+    if (r > 0.38) return 0.0;
+    return 1.0 - (r - 0.34) / 0.04;
+  });
+  const leafHist = classifyBimodalAlphaTexture(leafTex);
+  assert.equal(leafHist.admitted, true, `expected leaf cutout admitted, got ${JSON.stringify(leafHist)}`);
+  assert.ok(leafHist.bimodalRatio >= 0.85, `bimodalRatio=${leafHist.bimodalRatio}`);
+
+  // 2. Frosted 50% translucent glass texture -> REJECT (zero stipple!)
+  const glassTex = makeRgbaDataTex(32, 32, () => 0.5);
+  const glassHist = classifyBimodalAlphaTexture(glassTex);
+  assert.equal(glassHist.admitted, false);
+  assert.equal(glassHist.bimodalRatio, 0);
+
+  // 3. Smooth smoke gradient texture (uniform ramp 0..1 -> only 20% <0.1 or >0.9) -> REJECT
+  const smokeTex = makeRgbaDataTex(64, 64, (u) => u);
+  const smokeHist = classifyBimodalAlphaTexture(smokeTex);
+  assert.equal(smokeHist.admitted, false);
+  assert.ok(smokeHist.bimodalRatio < 0.30, `smoke bimodalRatio=${smokeHist.bimodalRatio}`);
+
+  // 4. Uniformly opaque RGBA texture -> REJECT (must have real cutout holes)
+  const solidTex = makeRgbaDataTex(32, 32, () => 1.0);
+  const solidHist = classifyBimodalAlphaTexture(solidTex);
+  assert.equal(solidHist.admitted, false);
+  assert.equal(solidHist.reason, 'uniformly-opaque');
+
+  // 5. Conservative material admission (zero JS mutation!)
+  const maskMat = new THREE.MeshStandardMaterial({ map: leafTex, alphaTest: 0.5, side: THREE.DoubleSide });
+  const leafBlendMat = new THREE.MeshStandardMaterial({ map: leafTex, transparent: true, side: THREE.DoubleSide });
+  const glassBlendMat = new THREE.MeshStandardMaterial({ map: glassTex, transparent: true, opacity: 0.45, side: THREE.DoubleSide });
+  const smokeBlendMat = new THREE.MeshStandardMaterial({ map: smokeTex, transparent: true, side: THREE.DoubleSide });
+  const additiveMat = new THREE.MeshStandardMaterial({ map: leafTex, transparent: true, blending: THREE.AdditiveBlending, side: THREE.DoubleSide });
+  const uiMat = new THREE.MeshStandardMaterial({ map: leafTex, transparent: true, depthTest: false, side: THREE.DoubleSide });
+  const optOutMat = new THREE.MeshStandardMaterial({ map: leafTex, transparent: true, side: THREE.DoubleSide, userData: { f3dHashedAlpha: false } });
+  const optInMat = new THREE.MeshStandardMaterial({ map: smokeTex, transparent: true, side: THREE.DoubleSide, userData: { f3dHashedAlpha: true } });
+
+  assert.equal(classifyHashedAlphaMaterial(maskMat, THREE, { enabled: false, taaActive: true }).mode, 'none');
+  assert.equal(classifyHashedAlphaMaterial(maskMat, THREE, { enabled: true, taaActive: true }).mode, 'mask');
+  assert.equal(classifyHashedAlphaMaterial(leafBlendMat, THREE, { enabled: true, taaActive: true }).mode, 'bimodal-blend');
+  assert.equal(classifyHashedAlphaMaterial(leafBlendMat, THREE, { enabled: true, taaActive: false }).mode, 'none', 'TAA-off must never admit BLEND to stippled hashed alpha');
+  assert.equal(classifyHashedAlphaMaterial(glassBlendMat, THREE, { enabled: true, taaActive: true }).mode, 'none');
+  assert.equal(classifyHashedAlphaMaterial(smokeBlendMat, THREE, { enabled: true, taaActive: true }).mode, 'none');
+  assert.equal(classifyHashedAlphaMaterial(additiveMat, THREE, { enabled: true, taaActive: true }).mode, 'none');
+  assert.equal(classifyHashedAlphaMaterial(uiMat, THREE, { enabled: true, taaActive: true }).mode, 'none');
+  assert.equal(classifyHashedAlphaMaterial(optOutMat, THREE, { enabled: true, taaActive: true }).mode, 'none');
+  assert.equal(classifyHashedAlphaMaterial(optInMat, THREE, { enabled: true, taaActive: true }).mode, 'bimodal-blend');
+
+  // Verify zero mutation of JS properties
+  assert.equal(leafBlendMat.transparent, true);
+  assert.equal(leafBlendMat.alphaTest, 0);
+  assert.equal(glassBlendMat.transparent, true);
+
+  // 6. Static-vs-temporal shadow cascade flag check
+  assert.equal(resolveShadowCascadeHashedAlphaFrame(0, { hashedAlpha: false, frameIndex: 7 }), null);
+  assert.equal(resolveShadowCascadeHashedAlphaFrame(0, { hashedAlpha: true, csm3Temporal: true, taaEnabled: true, frameIndex: 7 }), 7);
+  assert.equal(resolveShadowCascadeHashedAlphaFrame(1, { hashedAlpha: true, csm3Temporal: true, taaEnabled: true, frameIndex: 7 }), -1, 'cascade 1 must use static hash (-1)');
+  assert.equal(resolveShadowCascadeHashedAlphaFrame(2, { hashedAlpha: true, csm3Temporal: true, taaEnabled: true, frameIndex: 7 }), -1, 'cascade 2 must use static hash (-1)');
+  assert.equal(resolveShadowCascadeHashedAlphaFrame(0, { hashedAlpha: true, csm3Temporal: true, taaEnabled: false, frameIndex: 7 }), -1);
+  assert.equal(resolveShadowCascadeHashedAlphaFrame(0, { hashedAlpha: true, csm3Temporal: true, taaEnabled: true, taaResetFrame: true, frameIndex: 7 }), -1);
+
+  // 7. Effective coverage remapping preserves 50% contour for arbitrary alphaTest
+  assert.equal(hashedAlphaEffectiveCoverage(0.5, 0.0), 0.5);
+  assert.equal(hashedAlphaEffectiveCoverage(0.5, 0.5), 0.5);
+  assert.ok(Math.abs(hashedAlphaEffectiveCoverage(0.2, 0.2) - 0.5) < 1e-6);
+  assert.ok(Math.abs(hashedAlphaEffectiveCoverage(0.8, 0.8) - 0.5) < 1e-6);
+  assert.equal(hashedAlphaEffectiveCoverage(0.0, 0.2), 0);
+  assert.equal(hashedAlphaEffectiveCoverage(1.0, 0.8), 1);
+
+  // 8. Chiang-Li-Burley smooth shadow-terminator offset sanity
+  const flatOff = computeShadowTerminatorOffset([0, 1, 0], [0, 1, 0], 0.01, 0.01, 1.5);
+  assert.deepEqual(flatOff, [0, 0, 0], 'offset must be exact 0 when N_geom == N_smooth');
+  const zeroDnOff = computeShadowTerminatorOffset([0.2, 0.98, 0], [0, 1, 0], 0.01, 0.0, 1.5);
+  assert.deepEqual(zeroDnOff, [0, 0, 0], 'offset must be 0 when dn_len == 0');
+  const curvedOff = computeShadowTerminatorOffset([0.342, 0.9397, 0], [0, 1, 0], 0.01, 0.01, 1.5);
+  assert.ok(curvedOff[0] > 0 && curvedOff[1] > 0, `expected outward + tangent lift, got ${curvedOff}`);
+  assert.ok(Math.hypot(...curvedOff) > 0.01 && Math.hypot(...curvedOff) < 0.5, `bounded lift=${Math.hypot(...curvedOff)}`);
+
+  // 9. Parity preset strictly disables both features
+  const parityPreset = resolveVisualPreset('parity');
+  const studioPreset = resolveVisualPreset('studio');
+  assert.equal(parityPreset.material.hashedAlpha, false);
+  assert.equal(parityPreset.material.shadowTerminatorOffset, 0);
+  assert.equal(studioPreset.material.hashedAlpha, true);
+  assert.ok(studioPreset.material.shadowTerminatorOffset > 0);
+
+  // 10. Real Apple Metal-3 GPU compilation check for hashed alpha + terminator WGSL
+  const wgsl = `
+${HASHED_ALPHA_3D_WGSL}
+${SHADOW_TERMINATOR_OFFSET_WGSL}
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+  let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+  return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
+}
+@fragment fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+  let h = f3d_hashed_alpha_3d(vec3<f32>(pos.xy * 0.01, 0.5), pos.xy, 0.01, 3.0);
+  let a = f3d_hashed_alpha_effective(0.6, 0.5);
+  let off = f3d_shadow_terminator_offset(normalize(vec3<f32>(0.3, 0.95, 0.0)), vec3<f32>(0.0, 1.0, 0.0), 0.01, 0.01, 1.5);
+  return vec4<f32>(h, a, length(off), 1.0);
+}
+`;
+  const session = await launchChromeWebGpuSession();
+  try {
+    const val = await session.verifyWgslModules([
+      {name: 'hashed_alpha_and_terminator', code: wgsl, vertexEntryPoints: ['vs'], fragmentEntryPoints: ['fs']},
+    ]);
+    assert.equal(val.ok, true, JSON.stringify(val));
+    assert.equal(val.result[0].ok, true, `Hashed alpha / terminator WGSL failed: ${JSON.stringify(val.result[0])}`);
   } finally {
     await session.close();
   }

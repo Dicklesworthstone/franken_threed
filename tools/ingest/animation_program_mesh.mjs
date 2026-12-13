@@ -139,6 +139,12 @@ export function createProgramMeshes({device, format, colorFormats = format === n
       shaderSource: {vertex, fragment},
       pipelines: {normal: pipelines[0], flipped: pipelines[1]}, geometrySignature: geometry.signature,
       points, provoking, topology,
+      // On Metal, shared indexed corners can change implicit cube-map mip
+      // selection across adjacent triangles. Keep the source's vertex IDs
+      // whenever the shader observes them or needs a provoking vertex.
+      independentCorners: topology === 'triangles' && !provoking && reflection.implicitCubeLod === true &&
+        !reflection.usesVertexIndex && reflection.textures.some((t,i) =>
+          t.dimension === 'cube' && textures[i].samplerDescriptor?.lodMaxClamp !== 0),
       blended: !!raster.blend, alphaMode: raster.blend ? 'BLEND' : 'OPAQUE', blendConstant: raster.blendConstant ?? null, stencilReference,
       surfaceBuffer: null, lit: false, raster: {}, disposed: false,
       };
@@ -198,14 +204,14 @@ export function createProgramMeshes({device, format, colorFormats = format === n
     // WebGL2 restarts every indexed topology, but native WebGPU only restarts
     // strips. Smooth lists use the original buffer unless markers need removal.
     const lowerTopology = record.provoking ?? (geometry.indexBuffer && ['triangles', 'lines', 'points'].includes(record.topology) ? record.topology : null);
-    const rotated = lowerTopology ? indices.prepare(record.gpu, geometry, lowerTopology, first, Math.max(first, end), record.provoking !== null) : null;
+    const rotated = lowerTopology ? indices.prepare(record.gpu, geometry, lowerTopology, first, Math.max(first, end), record.provoking !== null, record.independentCorners) : null;
     const packet = uniforms.stage(record.uniformBinding, bytes);
     Object.assign(command, {
       record, first: rotated ? 0 : first, count: rotated ? rotated.count : Math.max(0, end - first),
       pipeline: input.frontFaceCW ? record.pipelines.flipped : record.pipelines.normal,
       program: packet,
-      vertexBuffers: [...geometry.vertexBuffers, ...geometry.channels.missing.map(() => constant)],
-      indexBuffer: rotated ? rotated.buffer : geometry.indexBuffer, indexFormat: rotated?.buffer ? 'uint32' : geometry.indexFormat,
+      vertexBuffers: [...(rotated?.vertexBuffers ?? geometry.vertexBuffers), ...geometry.channels.missing.map(() => constant)],
+      indexBuffer: rotated ? rotated.buffer : geometry.indexBuffer, indexFormat: rotated ? (rotated.buffer ? 'uint32' : null) : geometry.indexFormat,
       instanceCount, firstInstance: 0, instanceBindGroup: null,
       blendConstant: record.blendConstant, stencilReference: record.stencilReference,
     });

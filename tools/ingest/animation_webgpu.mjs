@@ -10,7 +10,9 @@
  * that rebuilds face normals from deformed triangles in the same vertex buffer.
  * There is NO CPU vertex deformation, GPU readback or extra mesh buffer on update.
  *
- * The stable vertexBuffer is interleaved: position XYZ, normal XYZ, tangent
+ * vertexBuffer is stable unless the visual renderer opts into motionHistory.
+ * In that mode read it after each update and call presentOutput() only after
+ * the main frame submits. The interleaved data is position XYZ, normal XYZ, tangent
  * XYZW (40 bytes/vertex). vertexLayout describes the attributes actually present
  * at shader locations 0/1/2. Values are already mesh-local morphed/skinned data;
  * the renderer must not apply those operations again. worldMatrix is the
@@ -304,6 +306,7 @@ function sharedPipeline(state, key, create) {
 /** See the module contract for queue ordering and the opt-in f32 profile. */
 export async function createGpuAnimationDeformer(device, pose, geometry, {
   maxComponents = 16777216, maxBytes = 128 * 1024 * 1024, label = 'f3d-animation', cache = null,
+  motionHistory = false,
 } = {}) {
   if (!device?.queue || !device.limits || typeof device.createComputePipelineAsync !== 'function' ||
       typeof device.lost?.then !== 'function') fail('ANIMATION_GPU_DEVICE', 'Lend a live WebGPU device');
@@ -376,6 +379,8 @@ export async function createGpuAnimationDeformer(device, pose, geometry, {
     if (shared) shared.refs++;
     else if (privateBytes + inputBytes > maxBytes) fail('ANIMATION_GPU_LIMIT', 'GPU buffers exceed byte budget');
   }
+  // A tight budget must still admit the original single-output renderer.
+  const paired = motionHistory && privateBytes + (shared ? 0 : inputBytes) + sizes[5] <= maxBytes;
   const palette = new Float32Array(paletteCount), weights = new Float32Array(sizes[4] / 4);
   if (!skin) palette[0] = palette[5] = palette[10] = palette[15] = 1;
   // Separate staging and submitted shadows are essential: failed preparation
@@ -387,10 +392,13 @@ export async function createGpuAnimationDeformer(device, pose, geometry, {
   let disposed = false, terminal = null, busy = false, version = -1, poseVersion = -1, completion = Promise.resolve();
   let releaseDeviceLoss = null;
   const buffers = [];
+  let alternate = null, presented = null, current = null, encoded = null;
   const release = () => {
     // Animation/scene replacement retires meshes while their borrowed device
     // remains healthy. Release the pose and CPU input graph along with buffers.
     releaseDeviceLoss?.(); releaseDeviceLoss = null;
+    alternate?.buffer.destroy();
+    alternate = presented = current = encoded = null;
     for (let i = 0; i < buffers.length; i++) if (!shared || i >= 3) buffers[i].destroy();
     buffers.length = 0; lastPalette = null; lastMorphs = null;
     const entry = shared; shared = null;
@@ -500,6 +508,18 @@ export async function createGpuAnimationDeformer(device, pose, geometry, {
         entries: [{binding: 0, resource: {buffer: buffers[5]}}, {binding: 1, resource: {buffer: buffers[6]}}]}));
       normalBindGroup = normalsBound.value; await waitForGpuWork(normalsBound.errors, lost); live();
     }
+    if (paired) {
+      const setup = scoped(device, () => {
+        const buffer = device.createBuffer({label: `${label}/alternate`, size: sizes[5], usage: STORAGE | VERTEX | COPY_SRC});
+        alternate = {buffer};
+        alternate.group = device.createBindGroup({label, layout: pipeline.getBindGroupLayout(0),
+          entries: buffers.map((b, binding) => ({binding, resource: {buffer: binding === 5 ? buffer : b}}))});
+        if (flatNormals) alternate.normals = device.createBindGroup({label, layout: normalPipeline.getBindGroupLayout(0),
+          entries: [{binding: 0, resource: {buffer}}, {binding: 1, resource: {buffer: buffers[6]}}]});
+      });
+      await waitForGpuWork(setup.errors, lost); live();
+      if (setup.error) throw setup.error;
+    }
   } catch (error) { release(); throw error; }
   const attributes = [{shaderLocation: 0, offset: 0, format: 'float32x3'}];
   if (source.normals || flatNormals) attributes.push({shaderLocation: 1, offset: 12, format: 'float32x3'});
@@ -508,9 +528,18 @@ export async function createGpuAnimationDeformer(device, pose, geometry, {
   function update() {
     updateGpuAnimationDeformers([result]); return result;
   }
-  const result = Object.freeze({vertexBuffer: buffers[5], vertexCount, vertexLayout, worldMatrix, node,
+  const primary = buffers[5];
+  const result = Object.freeze({
+    get vertexBuffer() { return paired ? current : primary; },
+    ...(paired ? {presentOutput() {
+      live();
+      if (busy) fail('ANIMATION_REENTRANT', 'Cannot present during GPU submission');
+      presented = current;
+      return presented;
+    }} : {}),
+    vertexCount, vertexLayout, worldMatrix, node,
     // With a cache, bufferBytes is this mesh's private storage; shared inputs are cache.bytes.
-    bufferBytes: cacheState ? privateBytes : privateBytes + inputBytes, sharedInputBytes: cacheState ? inputBytes : 0,
+    bufferBytes: privateBytes + (cacheState ? 0 : inputBytes) + (paired ? sizes[5] : 0), sharedInputBytes: cacheState ? inputBytes : 0,
     get inputCacheBytes() { return (lastPalette?.byteLength ?? 0) + (lastMorphs?.byteLength ?? 0); },
     execution: 'webgpu-compute-f32', update,
     async whenIdle() {
@@ -543,11 +572,15 @@ export async function createGpuAnimationDeformer(device, pose, geometry, {
       if (pose.version !== expected) fail('ANIMATION_GPU_CHANGED', 'Pose changed during batched GPU input capture');
     },
     encode(encoder) {
+      // Intermediate updates may reuse the unpublished output. Never touch
+      // the presented pose until another main frame has taken its place.
+      const other = presented === buffers[5] ? alternate : null;
+      if (paired) encoded = other?.buffer ?? buffers[5];
       const pass = encoder.beginComputePass({label});
-      pass.setPipeline(pipeline); pass.setBindGroup(0, bindGroup); pass.dispatchWorkgroups(groupsX, groupsY); pass.end();
+      pass.setPipeline(pipeline); pass.setBindGroup(0, other?.group ?? bindGroup); pass.dispatchWorkgroups(groupsX, groupsY); pass.end();
       if (flatNormals) {
         const normalPass = encoder.beginComputePass({label: `${label}/flat-normals`});
-        normalPass.setPipeline(normalPipeline); normalPass.setBindGroup(0, normalBindGroup);
+        normalPass.setPipeline(normalPipeline); normalPass.setBindGroup(0, other?.normals ?? normalBindGroup);
         normalPass.dispatchWorkgroups(normalGroupsX, normalGroupsY); normalPass.end();
       }
     },
@@ -556,6 +589,7 @@ export async function createGpuAnimationDeformer(device, pose, geometry, {
       if (targetCount) device.queue.writeBuffer(buffers[4], 0, weights);
     },
     publish(nextVersion, submitted) {
+      if (encoded) { current = encoded; encoded = null; }
       // A later batch must not hide an earlier unresolved error scope.
       if (submitted !== null) {
         completion = waitForGpuWork(Promise.all([completion, submitted]), lost)

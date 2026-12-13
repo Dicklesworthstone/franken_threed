@@ -134,6 +134,22 @@ test('default node point and line materials submit native point-list, line-list 
   assert.equal(f.renderer._nodeCaptureBytes, 0);
 });
 
+test('one source index feeds widened native triangles and a compact line strip', async t => {
+  const f = fixture(t), shared = geometry(Uint16Array);
+  shared.setDrawRange(0, 3);
+  const mesh = new T.Mesh(shared, new T.MeshBasicNodeMaterial());
+  const line = new T.Line(shared, new T.LineBasicNodeMaterial());
+  f.scene.add(mesh, line);
+  await f.renderer.init();
+  f.renderer.render(f.scene, f.camera);
+  await f.renderer.waitForGPU();
+  const draws = f.device.snapshots.flat().filter(draw => draw.indexed);
+  assert.deepEqual(draws.map(draw => [draw.pipeline.primitive.topology, draw.index.format]).sort(),
+    [['line-strip', 'uint16'], ['triangle-list', 'uint32']]);
+  assert.notEqual(draws[0].index.buffer, draws[1].index.buffer);
+  assert.ok(shared.index.array instanceof Uint16Array);
+});
+
 test('queued point draws own immutable source ranges, instance counts and uniforms', async t => {
   const f = fixture(t), material = new T.PointsMaterial({size: 17}), tint = N.uniform(.25).setName('queuedPointTint');
   material.colorNode = tint;

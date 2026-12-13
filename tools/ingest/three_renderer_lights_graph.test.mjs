@@ -160,3 +160,98 @@ test('unsupported generated lighting resources fail before source updates or nat
   assert.equal(updates, 0); assert.equal(f.device.submissions.length, 0); assert.equal(f.device.writes.length, 0);
   assert.equal(f.textures.length, allocations); assert.equal(f.renderer._nodeCaptureBytes, 0);
 });
+
+test('NodeMaterial and PointsNodeMaterial admit selective lights and ContextNode custom LightingModel graphs', async t => {
+  class AddDiffuseModel extends T.LightingModel {
+    direct({lightColor, reflectedLight}) { reflectedLight.directDiffuse.addAssign(lightColor); }
+  }
+  class ScaledDiffuseModel extends T.LightingModel {
+    direct({lightColor, reflectedLight}) { reflectedLight.directDiffuse.addAssign(lightColor.mul(.5)); }
+  }
+  const f = fixture(t, T.NodeMaterial);
+  const sphereMat = f.material;
+  sphereMat.colorNode = N.color(0xffaa00);
+  sphereMat.lightsNode = N.lights();
+  const light = new T.PointLight(0x4080ff, 2, 10);
+  light.position.set(0, 0, 2);
+  f.scene.add(light);
+
+  const ptsGeo = new T.BufferGeometry().setFromPoints([new T.Vector3(0, 0, 0), new T.Vector3(.5, 0, 0)]);
+  const ptsMat = new T.PointsNodeMaterial();
+  const lightingContext = N.lights([light]).context({lightingModel: new AddDiffuseModel()});
+  ptsMat.lightsNode = lightingContext;
+  const pts = new T.Points(ptsGeo, ptsMat);
+  pts.frustumCulled = false;
+  f.scene.add(pts);
+  t.after(() => { ptsGeo.dispose(); ptsMat.dispose(); });
+
+  await f.renderer.init();
+  f.renderer.render(f.scene, f.camera);
+  await f.renderer.waitForGPU();
+
+  const ptsProgram = f.captures.flatMap(frame => frame.draws ?? [])
+    .find(draw => draw.object === pts)?.binding.nodeProgram;
+  assert.ok(ptsProgram, 'PointsNodeMaterial with ContextNode lightingModel compiled natively');
+  const refBuilder = new T.WGSLNodeBuilder(pts, f.renderer);
+  refBuilder.scene = f.scene; refBuilder.camera = f.camera; refBuilder.build();
+  const canonical = s => s.replace(/NodeBuffer_\d+/g, 'NodeBuffer');
+  assert.equal(canonical(ptsProgram.vertex), canonical(refBuilder.vertexShader));
+  assert.equal(canonical(ptsProgram.fragment), canonical(refBuilder.fragmentShader));
+
+  // Replacing the LightingModel inside the ContextNode invalidates the cached program.
+  lightingContext.value.lightingModel = new ScaledDiffuseModel();
+  f.renderer.render(f.scene, f.camera);
+  await f.renderer.waitForGPU();
+  const ptsProgram2 = f.captures.at(-1).draws.find(draw => draw.object === pts)?.binding.nodeProgram;
+  assert.notEqual(ptsProgram2, ptsProgram);
+
+  // Invalid context values, non-LightingModel instances, and getter-backed contexts are refused.
+  ptsMat.lightsNode = N.lights([light]).context({lightingModel: {direct() {}}});
+  assert.throws(() => f.renderer.render(f.scene, f.camera), {code: 'THREE_NODE_PROGRAM_GRAPH'});
+  ptsMat.lightsNode = N.lights([light]).context({unexpectedKey: true});
+  assert.throws(() => f.renderer.render(f.scene, f.camera), {code: 'THREE_NODE_PROGRAM_GRAPH'});
+  const getterCtx = {};
+  Object.defineProperty(getterCtx, 'lightingModel', {enumerable: true, get() { assert.fail('getter must not run'); }});
+  ptsMat.lightsNode = N.lights([light]).context(getterCtx);
+  assert.throws(() => f.renderer.render(f.scene, f.camera), {code: 'THREE_NODE_PROGRAM_GRAPH'});
+  const getterNode = N.lights([light]).context({lightingModel: new AddDiffuseModel()});
+  Object.defineProperty(getterNode, 'value', {enumerable: true, get() { assert.fail('node.value getter must not run'); }});
+  ptsMat.lightsNode = getterNode;
+  assert.throws(() => f.renderer.render(f.scene, f.camera), {code: 'THREE_NODE_PROGRAM_GRAPH'});
+  ptsMat.lightsNode = N.lights([light]).context({[Symbol('extra')]: true});
+  assert.throws(() => f.renderer.render(f.scene, f.camera), {code: 'THREE_NODE_PROGRAM_GRAPH'});
+
+  // Storage writes inside a CustomLightingModel are still caught before GPU submission.
+  const storage = N.storage(new T.StorageBufferAttribute(1, 1), 'float', 1);
+  class BadWriteModel extends T.LightingModel {
+    direct({lightColor, reflectedLight}) {
+      storage.element(0).assign(.5);
+      reflectedLight.directDiffuse.addAssign(lightColor);
+    }
+  }
+  ptsMat.lightsNode = N.lights([light]).context({lightingModel: new BadWriteModel()});
+  assert.throws(() => f.renderer.render(f.scene, f.camera), {code: 'THREE_NODE_PROGRAM_STORAGE'});
+  assert.equal(f.renderer._nodeCaptureBytes, 0);
+});
+
+test('async scene.add of a native transmissive mesh during queued preparation does not leak into coreDescription', async t => {
+  const f = fixture(t, T.NodeMaterial);
+  f.material.colorNode = N.color(0x224466);
+  await f.renderer.init();
+  // Queue a synchronous render of the all-native scene, then mutate scene.children before waitForGPU drains prepare().
+  f.renderer.render(f.scene, f.camera);
+  const lateGeo = new T.PlaneGeometry();
+  const lateMat = new T.MeshPhysicalMaterial({transmission: .8, thickness: .2});
+  const lateMesh = new T.Mesh(lateGeo, lateMat);
+  lateMesh.frustumCulled = false;
+  f.scene.add(lateMesh);
+  t.after(() => { lateGeo.dispose(); lateMat.dispose(); });
+  // First render completes cleanly using capturedHierarchy without feeding lateMesh to coreDescription.
+  await f.renderer.waitForGPU();
+  // Next render synchronously captures lateMesh on the native transmission route.
+  f.renderer.render(f.scene, f.camera);
+  await f.renderer.waitForGPU();
+  assert.ok(f.captures.at(-1).draws.some(draw => draw.object === lateMesh),
+    'the subsequent render captures the newly added transmissive mesh natively');
+  assert.equal(f.renderer._nodeCaptureBytes, 0);
+});

@@ -992,3 +992,20 @@ test('compile-only native preparation leaves pass attachment selection uninitial
     for (const lease of captured?.bundleGeometries ?? []) lease.release();
   }
 });
+
+test('capturedHierarchy snapshots scene children for all-native and empty-binding captures', t => {
+  const f = rig(t), first = f.mesh();
+  const captured = f.capture();
+  assert.equal(captured.sceneHierarchy, null);
+  assert.deepEqual(captured.capturedHierarchy.get(f.scene), [first]);
+  const addedLater = new THREE.Mesh(new THREE.PlaneGeometry(), new THREE.MeshPhysicalMaterial({transmission: .5}));
+  f.scene.add(addedLater);
+  t.after(() => { addedLater.geometry.dispose(); addedLater.material.dispose(); });
+  assert.deepEqual(captured.capturedHierarchy.get(f.scene), [first],
+    'later scene.add calls must not appear in an earlier capture snapshot');
+  first.visible = false;
+  addedLater.visible = false;
+  const hiddenOnly = f.capture();
+  assert.equal(hiddenOnly.bindings.length, 0);
+  assert.deepEqual(hiddenOnly.capturedHierarchy.get(f.scene), [first, addedLater]);
+});

@@ -30,6 +30,7 @@ import {createGpuBufferGeometry, bufferGeometrySnapshot, createGpuInstanceAttrib
   instanceAttributesSnapshot, inspectInstanceAttributes,createGpuProgramGeometry,programGeometrySnapshot,
   createGpuResidencyAccount} from './gpu_buffer_geometry.mjs';
 import {createGpuThreeTextures,createThreeTextureBindings} from './three_textures.mjs';
+import {evaluateSssActivation} from './gpu_penner_sss.mjs';
 import {hasThreeDeformation, inspectThreeDeformation, createGpuThreeDeformation,
   updateGpuThreeDeformations} from './three_deformation.mjs';
 import {createThreeSceneRaster} from './three_scene_raster.mjs';
@@ -82,7 +83,7 @@ export async function createGpuThreeScene(device,scene,{
   maxInstanceMeshes=256,maxInstanceBytes=128*1024*1024,
   deformation:deformationOptions={},maxDeformedMeshes=256,maxDeformationBytes=128*1024*1024,shadow=null,environment=null,background=null,fog=null,clipping=null,textureTransforms=false,alphaMaps=false,signal,
   program:programSupport=null,overrideMaterial:initialOverride=undefined,nodeFrame:initialNodeFrame=null,backgroundState:initialBackgroundState=undefined,
-  materialFrame:initialMaterialFrame=null,sourceAttributeCallbacks=true,instanceHistory=null,
+  materialFrame:initialMaterialFrame=null,excludedObjects:initialExcludedObjects=null,sourceAttributeCallbacks=true,instanceHistory=null,
 }={}) {
   if(three?.REVISION!=='186'||typeof three.Matrix4!=='function'||typeof three.Frustum!=='function'||
       typeof three.Mesh!=='function'||!(scene instanceof three.Object3D))fail('SOURCE','Supply the pinned r186 module and an Object3D root');
@@ -108,6 +109,7 @@ export async function createGpuThreeScene(device,scene,{
   // Fixed materials use per-request value views, while caches, disposal and
   // source-visible draw identities continue to use the original materials.
   let passMaterialFrame=initialMaterialFrame;
+  let passExcludedObjects=initialExcludedObjects;
   const capturedInstance=o=>passMaterialFrame?.instanceFrame?.objects.get(o)??o;
   const materialState=m=>passMaterialFrame?.materials.get(m)??m;
   const wireframeMaterial=m=>passMaterialFrame?.instanceFrame?.wireframes?.get(m)??materialState(m)?.wireframe===true;
@@ -116,14 +118,16 @@ export async function createGpuThreeScene(device,scene,{
   const colorMaterial=m=>m&&materialState(m).allowOverride===true&&passOverride!==null?passOverride:m;
   const colorPhaseEnabled=original=>{
     const state=materialState(original);
-    const transparent=state?.transparent===true||state?.transmission>0||state?.transmissionNode?.isNode===true||state?.backdropNode?.isNode===true;
+    const bimodalHashed=hashedAlphaKindOf(state)==='bimodal-blend';
+    const transparent=!bimodalHashed&&(state?.transparent===true||state?.transmission>0||state?.transmissionNode?.isNode===true||state?.backdropNode?.isNode===true);
     return passNodeFrame?.phases?.[transparent?'transparent':'opaque']!==false;
   };
   const colorMaterials=o=>sourceMaterials(o).filter(m=>colorPhaseEnabled(m)||shadowEnabled&&o.castShadow).map(colorMaterial).map(materialState);
-  // Pinned AO passes restore hidden points/lines immediately after render().
-  // Their accepted exclusions follow the same admission and traversal path as
-  // native node packets, without changing the public objects during submission.
-  const excludedNodeObject=o=>passNodeFrame?.excludedObjects?.has(o)===true||passMaterialFrame?.excludedObjects?.has(o)===true;
+  // Pinned AO passes restore hidden points/lines immediately after render(), and
+  // offscreen target passes (e.g. Reflector/Refractor/CubeCamera) hide self-sampling
+  // meshes before invoking render(). Their accepted exclusions follow the same
+  // admission and traversal path as native node packets without mutating source objects.
+  const excludedNodeObject=o=>passNodeFrame?.excludedObjects?.has(o)===true||passMaterialFrame?.excludedObjects?.has(o)===true||passExcludedObjects?.has(o)===true;
   const bundledNodeObject=o=>passNodeFrame?.bundleObjects?.has(o)===true;
   const capturedNodeLight=o=>passNodeFrame?.nativeLights?.has(o)===true;
   const capturedNodeObject=o=>passNodeFrame&&(passNodeFrame.objects.has(o)||colorMaterials(o).some(hasThreeNodeProgram));
@@ -133,7 +137,7 @@ export async function createGpuThreeScene(device,scene,{
   const fixedGeometry=o=>passNodeFrame?.fixedGeometries?.get(o);
   const executionGeometry=source=>passMaterialFrame?.instanceFrame?.geometryView?.(source)??instanceHistory?.geometryView?.(source)??source;
   const fixedObject=o=>fixedGeometry(o)?.object??o;
-  const sourceChildren=o=>passNodeFrame?.sceneHierarchy?.get(o)??passNodeFrame?.fixedScene?.hierarchy.get(o)??passMaterialFrame?.instanceFrame?.hierarchy.get(o)??o.children;
+  const sourceChildren=o=>passNodeFrame?.sceneHierarchy?.get(o)??passNodeFrame?.capturedHierarchy?.get(o)??passNodeFrame?.fixedScene?.hierarchy.get(o)??passMaterialFrame?.instanceFrame?.hierarchy.get(o)??o.children;
   const sourceOrder=o=>passNodeFrame?.fixedScene?.states.get(o)?.renderOrder??passMaterialFrame?.instanceFrame?.orders.get(o)??o.renderOrder;
   const sourceLayers=(o,camera)=>{
     const state=passNodeFrame?.fixedScene?.states.get(o);
@@ -144,7 +148,7 @@ export async function createGpuThreeScene(device,scene,{
   const sourceGeometry=o=>fixedGeometry(o)?.source??o.geometry;
   if(!(textures instanceof Map)||typeof sortObjects!=='boolean'||typeof autoTextures!=='boolean')fail('OPTIONS','Expected a texture binding Map and boolean texture/sorting options');
   if(!textureOptions||typeof textureOptions!=='object'||Array.isArray(textureOptions))fail('OPTIONS','Expected texture ownership options');
-  for(const key of Object.keys(textureOptions))if(!['maxTextureBytes','maxTextures','maxPixels','label'].includes(key))fail('OPTIONS',`Unsupported texture option: ${key}`);
+  for(const key of Object.keys(textureOptions))if(!['maxTextureBytes','maxTextures','maxPixels','label','minAnisotropy','visualConditioning'].includes(key))fail('OPTIONS',`Unsupported texture option: ${key}`);
   integer(maxNodes,1,1048576,'node capacity');integer(maxGeometries,1,65536,'geometry capacity');
   integer(maxBindings,1,32768,'material binding capacity');integer(maxGeometryBytes,1,Number.MAX_SAFE_INTEGER,'geometry budget');
   integer(maxInstanceMeshes,1,65536,'instance mesh capacity');integer(maxInstanceBytes,1,Number.MAX_SAFE_INTEGER,'instance budget');
@@ -178,33 +182,62 @@ export async function createGpuThreeScene(device,scene,{
   // Disabled packages do not import the optional native fog dependency graph.
   const fogApi=fogEnabled?await import('./three_fog.mjs'):null;
   if(shadow!==null&&(!shadow||typeof shadow!=='object'||Array.isArray(shadow)))fail('OPTIONS','Expected shadow options or null');
-  for(const key of Object.keys(shadow??{}))if(!['maxBytes','blend','filter','texelSnap','staticCache'].includes(key))fail('OPTIONS',`Unsupported source shadow option: ${key}`);
+  for(const key of Object.keys(shadow??{}))if(!['maxBytes','blend','filter','texelSnap','staticCache','csm3','csm3Size','csm3Lambda','csm3LightSize','csm3Temporal','csm3MaxDistance','stagingMode','rendererShadowMapEnabled'].includes(key))fail('OPTIONS',`Unsupported source shadow option: ${key}`);
   const shadowEnabled=shadow!==null,shadowBlend=shadow?.blend??'reject',maxShadowBytes=shadow?.maxBytes??64*1024*1024;
   const shadowFilter=shadow?.filter??'vogel5',shadowTexelSnap=shadow?.texelSnap??false,shadowStaticCache=shadow?.staticCache??false;
+  const shadowCsm3=shadow?.csm3??false,shadowCsm3Size=shadow?.csm3Size??1024,shadowCsm3Lambda=shadow?.csm3Lambda??0.72;
+  const shadowCsm3LightSize=shadow?.csm3LightSize??2.0,shadowCsm3Temporal=shadow?.csm3Temporal??true,shadowCsm3MaxDistance=shadow?.csm3MaxDistance??120;
+  const shadowStagingMode=shadow?.stagingMode??'none';
+  const shadowSpotLayers=shadowEnabled&&!shadowCsm3&&shadowStagingMode!=='none'&&renderOptions.visualQuality?.spotLayers===true;
+  if(!['none','shadows','full','ground'].includes(shadowStagingMode))fail('OPTIONS',`Unsupported shadow stagingMode: ${shadowStagingMode}`);
+  const shadowRendererMapEnabled=shadow?.rendererShadowMapEnabled??(shadowStagingMode==='none');
   if(!['reject','skip'].includes(shadowBlend))fail('OPTIONS','Shadow blend policy must be reject or skip');
   if(!['pcf3x3','vogel5','pcss'].includes(shadowFilter))fail('OPTIONS',`Unsupported source shadow filter: ${shadowFilter}`);
   if(typeof shadowTexelSnap!=='boolean')fail('OPTIONS','Shadow texelSnap must be boolean');
   if(typeof shadowStaticCache!=='boolean')fail('OPTIONS','Shadow staticCache must be boolean');
+  if(typeof shadowCsm3!=='boolean')fail('OPTIONS','Shadow csm3 must be boolean');
   integer(maxShadowBytes,1,Number.MAX_SAFE_INTEGER,'shadow budget');
   if(shadowEnabled&&renderOptions.shadows===false)fail('OPTIONS','Source shadows require receiver pipelines');
   // Keep ordinary source-scene packages independent of this optional module.
-  const shadowApi=shadowEnabled?await import('./three_shadows.mjs'):null;
-  let shadowOwner=null,pendingShadow=null,casters=new Map(),shadowStats=null;
+  const hashedAlphaEnabled=renderOptions.visualQuality?.hashedAlpha===true;
+  const internalReversedZ=renderOptions.visualQuality?.internalReversedZ===true&&!programSupport;
+  const REVERSED_DEPTH_COMPARE=Object.freeze({less:'greater','less-equal':'greater-equal',greater:'less','greater-equal':'less-equal'});
+  const fixedLightCapacity=renderOptions.visualQuality?.clusters?.FORWARD_LIGHTS??8;
+  let hashedAlphaTaaActive=hashedAlphaEnabled&&renderOptions.visualQuality?.taaEnabled!==false;
+  let lastHashedAlphaStats=hashedAlphaEnabled?Object.freeze({hashedAlphaMaskDraws:0,hashedAlphaBimodalDraws:0}):null;
+  const shadowApi=(shadowEnabled||hashedAlphaEnabled)?await import('./three_shadows.mjs'):null;
+  const hashedAlphaKindOf=(m,taaOn=hashedAlphaTaaActive)=>{
+    if(!hashedAlphaEnabled||!shadowApi||!m)return null;
+    const cls=shadowApi.classifyHashedAlphaMaterial(m,three,{
+      enabled:true,
+      taaActive:taaOn,
+      alphaTextureComponent:programRoute()?'g':'r',
+    });
+    return cls.mode==='none'?null:cls.mode;
+  };
+  let shadowOwner=null,pendingShadow=null,casters=new Map(),shadowStats=null,interiorOcclusionGuardActive=false,lastStagingPlan=null;
   if(environment!==null&&(!environment||typeof environment!=='object'||Array.isArray(environment)))fail('OPTIONS','Expected environment options or null');
   const environmentOptions=Object.freeze({...environment});
-  for(const key of Object.keys(environmentOptions))if(!['maxBytes','maxPixels','size','diffuseSize','lutSize','samples','maxSampleWork','autoIbl','autoIblIntensity','scattering'].includes(key))
+  for(const key of Object.keys(environmentOptions))if(!['maxBytes','maxPixels','size','diffuseSize','lutSize','samples','maxSampleWork','autoIbl','autoIblIntensity','scattering','foldFlatAmbient','indirectAlbedoCap','presetName','skyBackdrop','isCompositedAlpha'].includes(key))
     fail('OPTIONS',`Unsupported source environment option: ${key}`);
   const environmentEnabled=environment!==null,maxEnvironmentBytes=environmentOptions.maxBytes??128*1024*1024;
   const autoIblMode=environmentOptions.autoIbl??'none';
-  if(!['none','studio-softbox','sky-dome'].includes(autoIblMode))fail('OPTIONS',`Unsupported autoIbl mode: ${autoIblMode}`);
+  if(!['auto','none','studio-softbox','sky-dome','twilight','nocturnal'].includes(autoIblMode))fail('OPTIONS',`Unsupported autoIbl mode: ${autoIblMode}`);
   const autoIblIntensity=environmentOptions.autoIblIntensity??1.0;
   if(typeof autoIblIntensity!=='number'||!Number.isFinite(autoIblIntensity)||autoIblIntensity<0)fail('OPTIONS','Invalid autoIblIntensity');
   const envScattering=environmentOptions.scattering??'single';
   if(!['single','multiple'].includes(envScattering))fail('OPTIONS',`Unsupported environment scattering: ${envScattering}`);
+  const foldFlatAmbient=environmentOptions.foldFlatAmbient===true&&autoIblMode!=='none';
+  const indirectAlbedoCap=environmentOptions.indirectAlbedoCap??(autoIblMode!=='none'?0.85:1.0);
+  const envPresetName=environmentOptions.presetName??(autoIblMode==='sky-dome'||autoIblMode==='twilight'?'cinematic':'studio');
+  const envSkyBackdrop=environmentOptions.skyBackdrop===true;
+  const envCompositedAlpha=environmentOptions.isCompositedAlpha===true;
   integer(maxEnvironmentBytes,1,Number.MAX_SAFE_INTEGER,'environment budget');
   if(environmentEnabled&&renderOptions.environment===false)fail('OPTIONS','Source environments require IBL pipelines');
   const environmentApi=environmentEnabled?await import('./three_environment.mjs'):null;
-  let environmentOwner=null,pendingEnvironment=null,autoIblOwner=null,pendingAutoIbl=null;
+  const computePmremApi=environmentEnabled&&autoIblMode!=='none'?await import('./gpu_compute_pmrem.mjs'):null;
+  const atmoLawApi=environmentEnabled&&autoIblMode!=='none'?await import('./visual_preset.mjs'):null;
+  let environmentOwner=null,pendingEnvironment=null,autoIblOwner=null,pendingAutoIbl=null,autoIblBgSignature=null,lastFoldedAmbient=null,lastContinuousLaw=null;
   if(background!==null&&(!background||typeof background!=='object'||Array.isArray(background)))fail('OPTIONS','Expected background options or null');
   const backgroundOptions=Object.freeze({...background});
   for(const key of Object.keys(backgroundOptions))if(!['maxBytes','maxPixels','label'].includes(key))fail('OPTIONS',`Unsupported source background option: ${key}`);
@@ -245,7 +278,34 @@ export async function createGpuThreeScene(device,scene,{
   let programShadowMode=false,programShadowSticky=false,preparedShadowMode=false,programShadowOwner=null,programLightMode=false,nativeLightMode=false;
   let preparedShadowOnly=false;
   let programTransmissionMode=false,transmissionOwner=null,programViewportSize=null,transmissionCamera=null,transmissionView=null;
-  const ownedTextures=()=>textureOwner??=createGpuThreeTextures(device,{...textureOptions,three,webglVersioning:!!programSupport});
+  let opaqueTransmission=null;
+  const conditioningHints=textureOptions.visualConditioning===true?new WeakMap():null;
+  const registerConditioningHints=m=>{
+    if(!conditioningHints||!m)return;
+    const roughTex=m.roughnessMap??(m.metalnessMap===m.roughnessMap?m.metalnessMap:null);
+    if(roughTex){
+      const existing=conditioningHints.get(roughTex);
+      if(m.normalMap){
+        if(existing===undefined)conditioningHints.set(roughTex,{kind:'toksvig-roughness',normalTexture:m.normalMap});
+        else if(existing&&existing.kind==='toksvig-roughness'&&existing.normalTexture!==m.normalMap)conditioningHints.set(roughTex,null);
+      }else if(existing!==undefined){
+        conditioningHints.set(roughTex,null);
+      }
+    }
+    if(m.map&&Number(m.alphaTest??0)>0){
+      const existing=conditioningHints.get(m.map);
+      if(existing===undefined){
+        conditioningHints.set(m.map,{
+          kind:'alpha-cutout',
+          alphaTest:Number(m.alphaTest),
+          isSrgb:m.map.colorSpace===three.SRGBColorSpace||m.map.colorSpace==='srgb',
+        });
+      }else if(existing&&existing.kind==='alpha-cutout'&&Math.abs(existing.alphaTest-Number(m.alphaTest))>1e-4){
+        conditioningHints.set(m.map,null);
+      }
+    }
+  };
+  const ownedTextures=()=>textureOwner??=createGpuThreeTextures(device,{...textureOptions,three,webglVersioning:!!programSupport,...(conditioningHints?{conditioningHints}:{})});
   const textureBindings=createThreeTextureBindings(device,{
     three,textures,autoTextures,ownedTextures,fail,
     get textureScan(){return textureScan;},
@@ -269,12 +329,36 @@ export async function createGpuThreeScene(device,scene,{
   let programTargetSize=null;
   // Native node draws the last preparation left out, kept for later passes: entry -> preparations since drawn.
   let retired=new Map();
-  let entries=[],lookup=new Map(),renderer,disposed=false,terminal=null,busy=false,preparing=false,prepareVersion=0,sourceDraws=0,logicalDraws=0,drawCalls=0;
+  let entries=[],lookup=new Map(),renderer,disposed=false,terminal=null,busy=false,preparing=false,prepareVersion=0,sourceDraws=0,logicalDraws=0,drawCalls=0,lastRenderMetadata=null,lastOpaqueShadowFrame=null;
   // End the owner's wait without claiming to cancel already-issued GPU work.
   // Renderer registration still retires its private resources if it resolves late.
   let rejectStopped;
   const stopped=new Promise((_,reject)=>{rejectStopped=reject;});stopped.catch(()=>{});
   const vp=new three.Matrix4(),clip=new three.Matrix4(),frustum=new three.Frustum(),center=new three.Vector3();
+  // Only the main visual canvas publishes motion history. Keep the previous
+  // unjittered clip transform through any shadow, target or preparation work.
+  let presentedMotion=null;
+  const motionStreams=renderOptions.mrtGbuffer?new Map():null;
+  // Instance streams have stable native identities. Preserve the GPU-visible
+  // bytes after the draw. Fused deformers can retain their own output instead.
+  function encodeMotionStreams(encoder,streams){
+    let instanceBytesUsed=instanceBytes(),deformedBytesUsed=deformationBytes();
+    for(const [object,entry] of streams){
+      if(entry.deformer?.presentOutput)continue;
+      const {source,instanced}=entry;
+      const size=source.size;
+      if(instanced?instanceBytesUsed+size>maxInstanceBytes:deformedBytesUsed+size>maxDeformationBytes)continue;
+      if(instanced)instanceBytesUsed+=size;else deformedBytesUsed+=size;
+      let buffer=motionStreams.get(object);
+      if(!buffer||buffer.size!==size){
+        buffer?.destroy();
+        buffer=device.createBuffer({label:'f3d-previous-vertices',size,usage:32|8});
+        motionStreams.set(object,buffer);
+      }
+      encoder.copyBufferToBuffer(source,0,buffer,0,size);
+      entry.saved=buffer;
+    }
+  }
   // Program geometries: source -> attribute-layout key -> residency.
   const programGeometries=new Map();
   const programGpus=()=>[...programGeometries.values()].flatMap(m=>[...m.values()]);
@@ -296,11 +380,13 @@ export async function createGpuThreeScene(device,scene,{
     }
   }
   function release(){
+    if(motionStreams){for(const buffer of motionStreams.values())buffer.destroy();motionStreams.clear();}
+    presentedMotion=null;
     signal?.removeEventListener('abort',onAbort);
     deformationLifetime.abort();
     backgroundOwner?.dispose();pendingBackground?.dispose();backgroundOwner=null;pendingBackground=null;
     environmentOwner?.dispose();pendingEnvironment?.dispose();environmentOwner=null;pendingEnvironment=null;
-    autoIblOwner?.dispose();pendingAutoIbl?.dispose();autoIblOwner=null;pendingAutoIbl=null;
+    autoIblOwner?.dispose();pendingAutoIbl?.dispose();autoIblOwner=null;pendingAutoIbl=null;autoIblBgSignature=null;lastFoldedAmbient=null;
     pmremOwner?.dispose();pmremOwner=null;programShadowOwner?.dispose();programShadowOwner=null;transmissionOwner?.dispose();transmissionOwner=null;shadowOwner?.dispose();pendingShadow?.dispose();shadowOwner=null;pendingShadow=null;casters.clear();
     for(const entry of [...entries,...retired.keys()])entry.mesh.dispose();entries=[];retired.clear();lookup.clear();
     for(const gpu of [...deformations.values(),...pendingDeformations])gpu.dispose();deformations.clear();pendingDeformations.clear();
@@ -372,7 +458,7 @@ export async function createGpuThreeScene(device,scene,{
       fail('HOOK','Effectful instance upload callbacks require the explicit instance API');
     return shape;
   }
-  function graph(){
+  function graph(camera=programCamera){
     if(fogEnabled)fogApi.inspectThreeFog(sourceFog(),three);
     const nodes=[],seen=new Set(),stack=[root];
     while(stack.length){
@@ -464,9 +550,18 @@ export async function createGpuThreeScene(device,scene,{
     // Shadow ownership: the core's single projected map, or (WebGL surface) the
     // r186 WebGLShadowMap port drawing depth/distance programs for every caster.
     programShadowMode=wantsProgramShadows(activeNodes);
-    // Lights only the r186 programs shade (SH probes, rect-area LTC, projected spot maps)
-    // put every lit material on the program route, as shadow maps do.
-    programLightMode=programShadowMode||(programRoute()&&activeNodes.some(o=>o.isLight&&(o.isLightProbe||o.isRectAreaLight||(o.isSpotLight&&!!o.map))));
+    // If the projected list exceeds the selected packet capacity,
+    // let ShaderLib shade the entire list, keeping source order and shadow IDs.
+    // Ordinary small scenes need no extra traversal for layer/visibility tests.
+    programLightMode=programShadowMode;
+    if(programRoute()&&!programLightMode){
+      let lightCount=0;
+      for(const o of activeNodes)if(o.isLight){
+        if(o.isLightProbe||o.isRectAreaLight||(o.isSpotLight&&o.map)){programLightMode=true;break;}
+        lightCount++;
+      }
+      if(!programLightMode&&lightCount>fixedLightCapacity)programLightMode=programLightList(camera).length>fixedLightCapacity;
+    }
     // Transmissive materials (r186 renderTransmissionPass) re-render the opaque
     // list offscreen through programs: every draw takes the program route.
     programTransmissionMode=passOverride===null&&programRoute()&&!!programSupport.createTransmission&&activeNodes.some(o=>sourceMaterials(o).some(m=>materialState(m)?.transmission>0));
@@ -478,7 +573,7 @@ export async function createGpuThreeScene(device,scene,{
             object.onBeforeShadow!==three.Object3D.prototype.onBeforeShadow||object.onAfterShadow!==three.Object3D.prototype.onAfterShadow)
           fail('HOOK','Custom shadow materials and callbacks need their original renderer');
         const source=sourceMaterials(object);
-        if(shadowBlend==='reject'&&source.some(m=>materialState(m)?.transparent))fail('SHADOW','BLEND casters require the explicit shadow.blend:skip policy');
+        if(shadowBlend==='reject'&&source.some(m=>materialState(m)?.transparent&&hashedAlphaKindOf(materialState(m))!=='bimodal-blend'))fail('SHADOW','BLEND casters require the explicit shadow.blend:skip policy');
       }
     }
     if((!fogEnabled&&sourceFog()!==null)||(!environmentEnabled&&scene.environment!==null&&!passNodeFrame?.sceneEnvironmentNode&&!passNodeFrame?.sceneHierarchy&&!programEnvironmentOwned())||(!backgroundEnabled&&!programBackgroundOwned&&sourceBackground()!==null))
@@ -489,7 +584,8 @@ export async function createGpuThreeScene(device,scene,{
     }
     if(coreEnvironment()!==null)environmentApi.inspectThreeEnvironment(scene.environment,three,environmentOptions);
     if(shadowEnabled){
-      if(passOverride!==null&&!programRoute()&&!nativeLightMode)fail('SHADOW','Source shadow mode does not infer overrideMaterial depth semantics');
+      if(passOverride!==null&&!programRoute()&&!nativeLightMode&&(shadowStagingMode==='none'||shadowRendererMapEnabled))
+        fail('SHADOW','Source shadow mode does not infer overrideMaterial depth semantics');
       shadowLight(activeNodes);
     }
     return nodes;
@@ -512,11 +608,37 @@ export async function createGpuThreeScene(device,scene,{
     try{shadowApi.inspectThreeShadow(lights[0],three);return false;}
     catch(error){if(String(error?.code).startsWith('THREE_SHADOW_'))return true;throw error;}
   }
+  const lightingLayerFilter=camera=>camera?o=>sourceLayers(o,camera):
+    passBackgroundState?.spotMask!==undefined?o=>!!(o.layers.mask&passBackgroundState.spotMask):null;
+  function resolveShadowSelection(nodes,camera=null,explicitShadowMap=shadowRendererMapEnabled){
+    if(programShadowMode||nativeLightMode)return {light:null,plan:null};
+    if(shadowStagingMode==='none'){
+      const lights=nodes.filter(o=>!excludedNodeObject(o)&&o.isLight&&o.castShadow);
+      if(lights.length>1)fail('SHADOW','Only one source projected shadow light is admitted');
+      return {light:lights[0]??null,plan:null};
+    }
+    if(passOverride!==null&&!explicitShadowMap)return {light:null,plan:null};
+    const plan=shadowApi.planAutoShadowStaging(nodes,{
+      stagingMode:shadowStagingMode,
+      spotLayers:shadowSpotLayers,
+      previousSpotOwner:shadowOwner?.source,
+      receiverFrustum:camera&&!camera.isArrayCamera?frustum:null,
+      rendererShadowMapEnabled:explicitShadowMap,
+      maxDraws:renderOptions.maxDraws??1024,
+      camera,
+      interiorGuardActive:interiorOcclusionGuardActive,
+      csm3Size:shadowCsm3Size,
+      excludedNodeObject,
+      layerFilter:lightingLayerFilter(camera),
+      hashedAlpha:hashedAlphaEnabled,
+      taaActive:hashedAlphaTaaActive,
+      alphaTextureComponent:programRoute()?'g':'r',
+      three,
+    });
+    return {light:plan.spotOwner??plan.light,plan};
+  }
   function shadowLight(nodes){
-    if(programShadowMode||nativeLightMode)return null;
-    const lights=nodes.filter(o=>!excludedNodeObject(o)&&o.isLight&&o.castShadow);
-    if(lights.length>1)fail('SHADOW','Only one source projected shadow light is admitted');
-    return lights[0]??null;
+    return resolveShadowSelection(nodes,null).light;
   }
   function light(source){
     source=passNodeFrame?.fixedScene?.lights.get(source)??source;
@@ -757,6 +879,7 @@ export async function createGpuThreeScene(device,scene,{
   // A captured scene environment node overrides the ordinary texture even
   // when fixed unlit draws share the pass.
   const coreEnvironment=()=>environmentEnabled&&!nativeLightMode&&!passNodeFrame?.sceneEnvironmentNode&&!programEnvironmentOwned()?scene.environment:null;
+  const hasUserEnvironment=()=>Boolean(scene.environment||scene.environmentNode||passNodeFrame?.sceneEnvironmentNode);
   let programCamera=null;
   /** WebGLRenderer light collection order: depth-first, visible, camera layers. */
   function programLightList(camera){
@@ -933,7 +1056,7 @@ export async function createGpuThreeScene(device,scene,{
     const fog=direct?direct.scene?.fog??null:scene.fog;
     return sides.map(side=>{
       const clip=programSupport.clippingState(programClippingControls(),m,direct?.camera??programCamera??new three.Camera());
-      const compileOptions={fog,side,envMap,shadows:programShadowMode&&shadows,clipping:{numPlanes:clip.numPlanes,numIntersection:clip.numIntersection}};
+      const compileOptions={fog,side,envMap,glRows:renderOptions.glRows,shadows:programShadowMode&&shadows,clipping:{numPlanes:clip.numPlanes,numIntersection:clip.numIntersection}};
       const compiled=programSupport.compile(m,object,compileOptions);
       const reflection=compiled.program.reflection;
       const refreshOptions={fog,envMap,envMapRotation,...(m.transmission>0?{transmissionRenderTarget:transmissionTarget()}:{})};
@@ -1099,12 +1222,24 @@ export async function createGpuThreeScene(device,scene,{
       if(clippingFrame.planes.length+clippingPlanes.length>maxClippingPlanes)fail('CLIPPING','Combined global and material planes exceed capacity');
       clipped={clippingPlanes,clipIntersection,clipShadows};
     }
+    const hashedAlphaKind=hashedAlphaKindOf(m);
+    const promoteBimodal=hashedAlphaKind==='bimodal-blend';
     const options={shading,...(topology==='triangles'?{}:{topology}),vertexColors:m.vertexColors,flatShading:shading==='unlit'?false:m.flatShading===true,
       // r186 NodeBuilder.isOpaque(): only non-transparent NormalBlending forces
       // output alpha to one; every other blending keeps the diffuse alpha.
-      alphaMode:m.transparent||m.blending!==three.NormalBlending?'BLEND':m.alphaTest>0?'MASK':'OPAQUE',alphaCutoff:m.alphaTest>0?m.alphaTest:0.5,alphaTest:m.alphaTest>0,
-      depthTest:m.depthTest,depthWrite:m.depthWrite,depthCompare:DEPTH[m.depthFunc],colorWrite:m.colorWrite};
+      // F3D-VQ2.8: admitted bimodal foliage/hair cards render into opaque Thin-MRT
+      // via temporal 3D hashed alpha without mutating material.transparent/alphaTest.
+      alphaMode:promoteBimodal?'MASK':m.transparent||m.blending!==three.NormalBlending?'BLEND':m.alphaTest>0?'MASK':'OPAQUE',
+      alphaCutoff:promoteBimodal?0.0:m.alphaTest>0?m.alphaTest:0.5,
+      alphaTest:promoteBimodal?true:m.alphaTest>0,
+      depthTest:m.depthTest,depthWrite:promoteBimodal?true:m.depthWrite,
+      depthCompare:internalReversedZ?(REVERSED_DEPTH_COMPARE[DEPTH[m.depthFunc]]??DEPTH[m.depthFunc]):DEPTH[m.depthFunc],
+      colorWrite:m.colorWrite};
     Object.assign(options,raster.options);
+    if(internalReversedZ){
+      if(typeof options.depthBias==='number'&&options.depthBias!==0)options.depthBias=-options.depthBias;
+      if(typeof options.depthBiasSlopeScale==='number'&&options.depthBiasSlopeScale!==0)options.depthBiasSlopeScale=-options.depthBiasSlopeScale;
+    }
     const values={baseColor:m.color?rgba(m.color,m.opacity):[1,1,1,m.opacity],...raster.values};
     let coat=null;
     if(nativePhysical){
@@ -1122,10 +1257,22 @@ export async function createGpuThreeScene(device,scene,{
         options.mutableClearcoat=true;
       }
     }
-    if(options.alphaTest)values.alphaCutoff=m.alphaTest;
+    if(options.alphaTest&&!promoteBimodal)values.alphaCutoff=m.alphaTest;
     if(!['unlit','normal','matcap'].includes(shading))values.emissiveFactor=rgb(m.emissive).map(v=>v*m.emissiveIntensity);
     if(shading==='phong'){values.specularColor=rgb(m.specular);values.shininess=m.shininess;}
-    if(shading==='metallic-roughness'){values.metallicFactor=m.metalness;values.roughnessFactor=m.roughness;}
+    if(shading==='metallic-roughness'){
+      values.metallicFactor=m.metalness;values.roughnessFactor=m.roughness;
+      if(renderOptions.visualQuality?.pennerSss===true){
+        const sss=evaluateSssActivation(m,renderOptions.visualQuality.presetName??'studio');
+        if(sss.active){
+          values.sssParams=[
+            sss.wrappedSssStrength,sss.backlitStrength,sss.attenuationDistance,sss.normalDistortion,
+            sss.transmissionTint[0],sss.transmissionTint[1],sss.transmissionTint[2],sss.backlitPower,
+          ];
+        }
+      }
+    }
+    registerConditioningHints(m);
     let transform=null;const textureKey=[],mapChannels={},mapTransforms={};
     function texture(t,field){
       const generated=field==='matcapTexture';
@@ -1172,12 +1319,12 @@ export async function createGpuThreeScene(device,scene,{
         values.occlusionStrength<0||values.occlusionStrength>1)fail('VALUE','Source material is outside the admitted factor profile');
     if(textureTransforms){options.mapChannels=mapChannels;values.mapTransforms=mapTransforms;}
     const epoch=trackMaterial(source);
-    const sides=m.transparent&&m.side===three.DoubleSide&&!m.forceSinglePass?['back','front']:[['front','back','double'][m.side]];
+    const sides=!promoteBimodal&&m.transparent&&m.side===three.DoubleSide&&!m.forceSinglePass?['back','front']:[['front','back','double'][m.side]];
     return sides.map(side=>{
       const config={...options,side};
       const structural=[epoch,shading,topology,side,config.vertexColors,config.flatShading,config.alphaMode,config.alphaTest,!!coat,
-        config.depthTest,config.depthWrite,config.depthCompare,config.colorWrite,raster.key,...(shadowEnabled?[m.shadowSide??null]:[]),...textureKey];
-      return {options:config,values,structural,clipped,coat,...(fogEnabled?{receiveFog:m.fog}:{})};
+        config.depthTest,config.depthWrite,config.depthCompare,config.colorWrite,raster.key,...(hashedAlphaKind?[hashedAlphaKind]:[]),...(shadowEnabled?[m.shadowSide??null]:[]),...textureKey];
+      return {options:config,values,structural,clipped,coat,hashedAlphaKind,...(fogEnabled?{receiveFog:m.fog}:{})};
     });
   }
   // Derived wireframe geometries share the source attributes; only the edge
@@ -1382,12 +1529,12 @@ export async function createGpuThreeScene(device,scene,{
   /** One retry per mesh the core deformer refused at capture: the next pass
    * describes it as its ShaderLib program. */
   async function prepare(options={}){
-    if(!options||typeof options!=='object'||Array.isArray(options)||Object.keys(options).some(k=>!['overrideMaterial','nodeFrame','backgroundState','materialFrame'].includes(k)))
+    if(!options||typeof options!=='object'||Array.isArray(options)||Object.keys(options).some(k=>!['overrideMaterial','nodeFrame','backgroundState','materialFrame','excludedObjects'].includes(k)))
       fail('OPTIONS','Expected preparation options with optional overrideMaterial, native node frame and background state');
     const explicit=Object.hasOwn(options,'overrideMaterial');
     const selected=explicit?options.overrideMaterial:scene.overrideMaterial;
     for(let attempt=0;;attempt++){
-      try{passNodeFrame=options.nodeFrame??null;passBackgroundState=options.backgroundState;passMaterialFrame=options.materialFrame??null;return await prepareOnce(selected,!explicit);}
+      try{passNodeFrame=options.nodeFrame??null;passBackgroundState=options.backgroundState;passMaterialFrame=options.materialFrame??null;passExcludedObjects=options.excludedObjects??null;return await prepareOnce(selected,!explicit);}
       catch(error){if(error?.code!=='THREE_SCENE_DEFORMATION_ROUTE'||attempt>=8)throw error;}
     }
   }
@@ -1395,9 +1542,10 @@ export async function createGpuThreeScene(device,scene,{
     live();if(busy)fail('REENTRANT','A source-scene operation is already running');busy=true;preparing=true;
     passOverride=selectedOverride;
     const created=[],added=[],addedInstances=[],createdDeformations=[],nextDeformations=new Map(),createdCasters=[];
-    let nextShadow=shadowOwner,nextEnvironment=environmentOwner,nextBackground=backgroundOwner;
+    let nextShadow=shadowOwner,nextEnvironment=environmentOwner,nextAutoIbl=autoIblOwner,nextAutoIblBgSignature=autoIblBgSignature,nextBackground=backgroundOwner;
     const nextCasters=new Map();
     try{
+      if(programRoute())programCamera=programSupport.state?.().cameraSnapshot??programCamera;
       // Validate all source materials and texture inputs before allocating any
       // textures. Temporary inspection placeholders never reach renderer.addMesh.
       pendingTextures=new WeakSet();pmremRequests=new Set();cubeRequests=new Set();sceneRequests=new Set();
@@ -1427,7 +1575,8 @@ export async function createGpuThreeScene(device,scene,{
       for(const source of cubeRequests)if(!pendingTextures.has(source)){await Promise.race([pmrem().convert(source),stopped]);live();}
       for(const source of sceneRequests){await Promise.race([pmrem().generateScene(source),stopped]);live();}
       const nodes=graph(),request=desired(nodes),next=[];
-      const selected=shadowEnabled?shadowLight(nodes):null;
+      const selShadow=shadowEnabled?resolveShadowSelection(nodes,null):{light:null,plan:null};
+      const selected=selShadow.light,prepStagingPlan=selShadow.plan;
       const shadowSignature=selected?shadowApi.inspectThreeShadow(selected,three).signature:null;
       const selectedBackground=backgroundEnabled?sourceBackground():null;
       const backgroundSignature=selectedBackground?backgroundApi.inspectThreeBackground(selectedBackground,three,backgroundOptions).signature:null;
@@ -1439,18 +1588,22 @@ export async function createGpuThreeScene(device,scene,{
           const native=!!item.desc.nodeProgram,compiled=item.desc.nodeProgram??item.desc.program;
           let byKey=programGeometries.get(item.programSource);
           if(!byKey)programGeometries.set(item.programSource,byKey=new Map());
-          gpu=byKey.get(compiled.attributesKey);
+          // Native triangles use r186's widened index upload. A line strip
+          // sharing this geometry still needs its declared strip index format.
+          const topology=item.desc.options.topology;
+          const geometryKey=native&&topology==='triangles'?'webgpu-triangles:'+compiled.attributesKey:compiled.attributesKey;
+          gpu=byKey.get(geometryKey);
           if(!gpu){
             const create=()=>(native?createGpuProgramGeometry:programSupport.createGeometry)(device,item.programSource,native?compiled.attributes:compiled.program.reflection.attributes,{...geometryOptions,maxBytes:maxGeometryBytes,
               instanceHistory,sceneOwnedBuffers:true,account:geometryAccount,
-              ...(native?{attributeTypes:'webgpu'}:{}),
+              ...(native?{attributeTypes:'webgpu',topology}:{}),
               maxInitialBytes:Math.max(0,maxGeometryBytes-geometryBytes())});
             try{gpu=create();}
             catch(error){
               if(!String(error?.code).endsWith('_LIMIT')||!await evictRetired(next))throw error;
               gpu=create();if(!programGeometries.has(item.programSource))programGeometries.set(item.programSource,byKey);
             }
-            byKey.set(compiled.attributesKey,held(geometryAccount,gpu));
+            byKey.set(geometryKey,held(geometryAccount,gpu));
           }else gpu.update({maxAdditionalBytes:Math.max(0,maxGeometryBytes-geometryBytes())});
           signature=programSignature((native?programGeometrySnapshot:programSupport.geometrySnapshot)(gpu,device),native,item.desc.options.topology);
           let entry=lookup.get(item.key)?.get(item.material)?.find(e=>!e.mesh.disposed&&e.programGeometry===gpu&&e.signature===signature&&same(e.structural,item.desc.structural));
@@ -1471,7 +1624,7 @@ export async function createGpuThreeScene(device,scene,{
               const available=maxDeformationBytes-deformationBytes();
               if(available<1)fail('LIMIT','Deformation replacement exceeds the old-plus-new GPU budget');
               try{deformation=await createGpuThreeDeformation(device,item.deformationSource,{...deformationOptions,three,sourceAttributeCallbacks,
-                maxBytes:available,signal:deformationLifetime.signal,cache:deformationInputs});}
+                motionHistory:Boolean(renderOptions.mrtGbuffer),maxBytes:available,signal:deformationLifetime.signal,cache:deformationInputs});}
               catch(error){
                 // Data the core deformer refuses at capture (e.g. a non-affine
                 // inverse bind): the object's ShaderLib program takes it instead.
@@ -1530,10 +1683,17 @@ export async function createGpuThreeScene(device,scene,{
       if(shadowEnabled){
         if(!selected)nextShadow=null;
         else if(!shadowOwner||shadowOwner.source!==selected||!shadowOwner.matches()){
+          if(shadowCsm3&&(!selected.isDirectionalLight||selected.isSunLight))
+            fail('PREPARE','Shadow light changed away from CSM3 DirectionalLight; rebuild scene bridge');
           const available=maxShadowBytes-(shadowOwner?.allocatedBytes??0);
           if(available<1)fail('LIMIT','Shadow replacement exceeds the old-plus-new GPU budget');
+          const effectiveCsm3Size=prepStagingPlan?.mapSize&&Number.isSafeInteger(prepStagingPlan.mapSize)&&prepStagingPlan.mapSize>=64&&prepStagingPlan.mapSize<=4096?prepStagingPlan.mapSize:shadowCsm3Size;
           nextShadow=await shadowApi.createGpuThreeShadow(device,selected,{three,maxBytes:available,clipping:clippingEnabled,maxClippingPlanes,textureTransforms,alphaMaps,alphaTextureComponent:programRoute()?'g':'r',
+            ...(shadowSpotLayers?{spotLayers:true}:{}),
             ...(shadowFilter!=='vogel5'?{filter:shadowFilter}:{}),...(shadowTexelSnap?{texelSnap:true}:{}),...(shadowStaticCache?{staticCache:true}:{}),
+            ...(shadowCsm3?{csm3:true,csm3Size:effectiveCsm3Size,csm3Lambda:shadowCsm3Lambda,csm3LightSize:shadowCsm3LightSize,csm3Temporal:shadowCsm3Temporal,csm3MaxDistance:shadowCsm3MaxDistance}:{}),
+            ...(hashedAlphaEnabled?{hashedAlpha:true}:{}),
+            ...(prepStagingPlan?{synthesized:prepStagingPlan.synthesized,overrideMapSize:prepStagingPlan.overrideMapSize,overrideBias:prepStagingPlan.overrideBias}:{}),
             maxDraws:renderOptions.maxDraws??1024,maxMeshes:2*maxBindings,signal:deformationLifetime.signal});
           pendingShadow=nextShadow;live();
         }
@@ -1569,29 +1729,90 @@ export async function createGpuThreeScene(device,scene,{
       if(environmentEnabled){
         if(!selectedEnvironment){
           nextEnvironment=null;
-          if(autoIblMode!=='none'&&(!autoIblOwner||autoIblOwner.disposed||autoIblOwner.mode!==autoIblMode)){
-            const {createGpuProceduralIblEnvironment}=await import('./gpu_compute_pmrem.mjs');
-            const construction=createGpuProceduralIblEnvironment(device,{
-              mode:autoIblMode,
-              signal:deformationLifetime.signal,
-            }).then(value=>{
-              if(disposed||terminal){value.dispose();throw terminal??new ThreeSceneError('DISPOSED','Source scene is disposed');}
-              pendingAutoIbl=value;return value;
-            });
-            const built=await Promise.race([construction,stopped]);live();
-            if(autoIblOwner&&autoIblOwner!==built)autoIblOwner.dispose();
-            autoIblOwner=built;pendingAutoIbl=null;
+          if(hasUserEnvironment()){
+            nextAutoIbl=null;nextAutoIblBgSignature=null;
+          }else if(autoIblMode!=='none'&&computePmremApi){
+            const bgScene=backgroundScene();
+            const bgCandidate=environmentApi.inspectBackgroundIblCandidate(bgScene?.background,three,environmentOptions);
+            const wantBgDerived=bgCandidate.kind==='cube'||bgCandidate.kind==='equirect';
+            const desiredSource=wantBgDerived?'scene.background':`procedural-${autoIblMode}`;
+            const needsRebuild=!autoIblOwner||autoIblOwner.disposed||autoIblOwner.failed||
+              autoIblOwner.autoIblSource!==desiredSource||
+              (wantBgDerived&&(!autoIblBgSignature||!same(autoIblBgSignature,bgCandidate.signature)))||
+              (!wantBgDerived&&autoIblOwner.mode!==autoIblMode);
+            if(needsRebuild){
+              let uploadedBg=null;
+              try{
+                let buildOpts;
+                if(wantBgDerived){
+                  uploadedBg=await Promise.race([
+                    environmentApi.uploadThreeEnvironmentSourceTexture(device,bgScene.background,{
+                      three,maxPixels:environmentOptions.maxPixels,signal:deformationLifetime.signal,
+                    }),
+                    stopped,
+                  ]);
+                  live();
+                  buildOpts={
+                    mode:autoIblMode,
+                    ...(environmentOptions.size!==undefined?{size:environmentOptions.size}:{}),
+                    backgroundTexture:uploadedBg.texture,
+                    backgroundKind:uploadedBg.kind,
+                    autoIblSource:'scene.background',
+                    signal:deformationLifetime.signal,
+                  };
+                }else{
+                  const nodesNow=graph();
+                  const layerFilter=lightingLayerFilter(null);
+                  const sun=computePmremApi.extractDominantSunLight(nodesNow,{excludedNodeObject,layerFilter});
+                  const foldedAmb=computePmremApi.extractFoldableAmbientLights(nodesNow,{
+                    hasUserEnvironment:false,foldFlatAmbient,indirectAlbedoCap,excludedNodeObject,layerFilter,
+                  });
+                  buildOpts={
+                    mode:autoIblMode,
+                    ...(environmentOptions.size!==undefined?{size:environmentOptions.size}:{}),
+                    sunDirection:sun.sunDirection,
+                    lightColor:sun.lightColor,
+                    hasAnalyticSun:sun.hasAnalyticSun,
+                    bgTint:bgCandidate.bgTint,
+                    foldedAmbient:foldedAmb,
+                    indirectAlbedoCap,
+                    autoIblSource:`procedural-${autoIblMode}`,
+                    signal:deformationLifetime.signal,
+                  };
+                }
+                const construction=computePmremApi.createGpuProceduralIblEnvironment(device,buildOpts).then(value=>{
+                  if(disposed||terminal){value.dispose();throw terminal??new ThreeSceneError('DISPOSED','Source scene is disposed');}
+                  pendingAutoIbl=value;return value;
+                });
+                const built=await Promise.race([construction,stopped]);live();
+                nextAutoIbl=built;
+                nextAutoIblBgSignature=wantBgDerived?uploadedBg.signature:null;
+                if(uploadedBg){
+                  const bgTexToRetire=uploadedBg.texture;
+                  uploadedBg=null;
+                  const done=device.queue.onSubmittedWorkDone?.();
+                  if(done&&typeof done.finally==='function')done.finally(()=>bgTexToRetire.destroy?.()).catch(()=>{});
+                  else bgTexToRetire.destroy?.();
+                }
+              }catch(err){
+                uploadedBg?.texture?.destroy?.();
+                throw err;
+              }
+            }
           }
         }
-        else if(!environmentOwner||environmentOwner.source!==selectedEnvironment||!environmentOwner.matches()){
-          const available=maxEnvironmentBytes-(environmentOwner?.allocatedBytes??0);
-          if(available<1)fail('LIMIT','Environment replacement exceeds the old-plus-new GPU budget');
-          const construction=environmentApi.createGpuThreeEnvironment(device,selectedEnvironment,
-            {...environmentOptions,three,maxBytes:available,signal:deformationLifetime.signal}).then(value=>{
-              if(disposed||terminal){value.dispose();throw terminal??new ThreeSceneError('DISPOSED','Source scene is disposed');}
-              pendingEnvironment=value;return value;
-            });
-          nextEnvironment=await Promise.race([construction,stopped]);live();
+        else{
+          nextAutoIbl=null;nextAutoIblBgSignature=null;
+          if(!environmentOwner||environmentOwner.source!==selectedEnvironment||!environmentOwner.matches()){
+            const available=maxEnvironmentBytes-(environmentOwner?.allocatedBytes??0);
+            if(available<1)fail('LIMIT','Environment replacement exceeds the old-plus-new GPU budget');
+            const construction=environmentApi.createGpuThreeEnvironment(device,selectedEnvironment,
+              {...environmentOptions,three,maxBytes:available,signal:deformationLifetime.signal}).then(value=>{
+                if(disposed||terminal){value.dispose();throw terminal??new ThreeSceneError('DISPOSED','Source scene is disposed');}
+                pendingEnvironment=value;return value;
+              });
+            nextEnvironment=await Promise.race([construction,stopped]);live();
+          }
         }
       }
       // Keep the original-resolution background separate from the filtered IBL
@@ -1621,7 +1842,7 @@ export async function createGpuThreeScene(device,scene,{
           [...deformations.values()].some(g=>!usedDeformations.has(g))||
           [...programGeometries.values()].some(byKey=>[...byKey.values()].some(gpu=>!usedProgramGpus.has(gpu)))||
           (shadowOwner&&(shadowOwner!==nextShadow||[...casters.keys()].some(e=>!nextCasters.has(e))))||
-          (environmentOwner&&environmentOwner!==nextEnvironment)||(backgroundOwner&&backgroundOwner!==nextBackground)){
+          (environmentOwner&&environmentOwner!==nextEnvironment)||(autoIblOwner&&autoIblOwner!==nextAutoIbl)||(backgroundOwner&&backgroundOwner!==nextBackground)){
         await bridge.whenIdle();live();
       }
       // A layout can change while a pipeline await is outstanding, even when
@@ -1672,18 +1893,21 @@ export async function createGpuThreeScene(device,scene,{
           fail('CHANGED','Source background changed during preparation');
         nextBackground?.check();if(current)backgroundApi.inspectThreeBackgroundState(backgroundScene());
       }
-      if(shadowOwner!==nextShadow){shadowOwner?.dispose();shadowStats=null;}
+      if(shadowOwner!==nextShadow){shadowOwner?.dispose();shadowStats=null;lastOpaqueShadowFrame=null;}
       else for(const [entry,caster] of casters)if(!nextCasters.has(entry))caster.dispose();
-      shadowOwner=nextShadow;pendingShadow=null;casters=nextCasters;pmremOwner?.collect();
+      shadowOwner=nextShadow;pendingShadow=null;casters=nextCasters;pmremOwner?.collect();lastOpaqueShadowFrame=null;
       if(environmentOwner!==nextEnvironment)environmentOwner?.dispose();
       environmentOwner=nextEnvironment;pendingEnvironment=null;
+      if(autoIblOwner!==nextAutoIbl)autoIblOwner?.dispose();
+      autoIblOwner=nextAutoIbl;pendingAutoIbl=null;autoIblBgSignature=nextAutoIblBgSignature;
       if(backgroundOwner!==nextBackground)backgroundOwner?.dispose();
       backgroundOwner=nextBackground;pendingBackground=null;
       publish(next,nextRetired);retainedTextures=owned;textureOwner?.retain(owned);preparedShadowOnly=false;prepareVersion++;return bridge;
     }catch(error){
       if(nextBackground!==backgroundOwner)nextBackground?.dispose();pendingBackground=null;
       if(nextEnvironment!==environmentOwner)nextEnvironment?.dispose();pendingEnvironment=null;
-      if(pendingAutoIbl&&pendingAutoIbl!==autoIblOwner)pendingAutoIbl.dispose();pendingAutoIbl=null;
+      if(nextAutoIbl!==autoIblOwner)nextAutoIbl?.dispose();
+      if(pendingAutoIbl&&pendingAutoIbl!==autoIblOwner&&pendingAutoIbl!==nextAutoIbl)pendingAutoIbl.dispose();pendingAutoIbl=null;
       for(const caster of createdCasters)caster.dispose();
       if(nextShadow!==shadowOwner)nextShadow?.dispose();pendingShadow=null;
       for(const entry of created)entry.mesh.dispose();
@@ -1692,7 +1916,7 @@ export async function createGpuThreeScene(device,scene,{
       for(const source of addedInstances){instances.get(source)?.dispose();instances.delete(source);}
       if(!textureOwner?.disposed&&!textureOwner?.failed)textureOwner?.retain(retainedTextures);
       return failed(error);
-    }finally{busy=false;preparing=false;passNodeFrame=null;passBackgroundState=undefined;passMaterialFrame=null;}
+    }finally{busy=false;preparing=false;passNodeFrame=null;passBackgroundState=undefined;passMaterialFrame=null;passExcludedObjects=null;}
   }
   function checkCamera(camera){
     if(!(camera instanceof three.Camera)||(!camera.isPerspectiveCamera&&!camera.isOrthographicCamera)||(camera.reversedDepth&&!nativeLightMode&&!programRoute()))
@@ -1709,6 +1933,8 @@ export async function createGpuThreeScene(device,scene,{
     frustum.setFromProjectionMatrix(vp,camera.coordinateSystem,camera.reversedDepth);clip.copy(vp);
     if(camera.coordinateSystem===three.WebGLCoordinateSystem&&!programReversedDepth())
       for(let c=0;c<4;c++)clip.elements[c*4+2]=0.5*(vp.elements[c*4+2]+vp.elements[c*4+3]);
+    if(internalReversedZ&&!camera.reversedDepth&&!camera.isArrayCamera)
+      for(let c=0;c<4;c++)clip.elements[c*4+2]=clip.elements[c*4+3]-clip.elements[c*4+2];
     if(taaJitter&&!camera.isArrayCamera){
       const dx=(2*taaJitter[0])/taaJitter[2],dy=(-2*taaJitter[1])/taaJitter[3];
       for(let c=0;c<4;c++){const w=clip.elements[c*4+3];clip.elements[c*4]+=dx*w;clip.elements[c*4+1]+=dy*w;}
@@ -1750,7 +1976,7 @@ export async function createGpuThreeScene(device,scene,{
         if(programRoute()){
           const height=profile.targetSize?.[1]??programTargetSize?.[1];
           if(!Number.isFinite(height))fail('CAMERA','WebGL ArrayCamera needs its physical framebuffer size');
-          viewport[1]=height-viewport[1]-viewport[3];
+          if(!renderOptions.glRows)viewport[1]=height-viewport[1]-viewport[3];
         }
         viewport.push(frame.viewport?.[4]??0,frame.viewport?.[5]??1);
       }
@@ -1761,7 +1987,7 @@ export async function createGpuThreeScene(device,scene,{
         // Pinned Background inserts a default-layer mesh after parent culling.
         background:backgroundOwner&&(child.layers.mask&1)!==0?backgroundOwner.capture(backgroundScene(),child):null};
   }
-  function render(camera,frame,options={}){
+  function render(camera,frame,options={},continueScene){
     live();if(busy)fail('REENTRANT','A source-scene operation is already running');busy=true;
     let backgroundSubmitted=false,drawCallbacksRan=false;
     const publicRenderer=programRoute()?shadowRenderer():null;
@@ -1770,14 +1996,30 @@ export async function createGpuThreeScene(device,scene,{
     const finishGeometrySubmission=instanceHistory?.beginPrivateSubmission?.();
     try{
       if(!frame||typeof frame!=='object')fail('FRAME','Supply borrowed render attachments');
-      if(!options||typeof options!=='object'||Array.isArray(options)||Object.keys(options).some(k=>!['overrideMaterial','matricesUpdated','nodeFrame','backgroundState','materialFrame','sortState','framebuffer','depthbuffer','onDrawCallbacks','taaJitter'].includes(k))||
+      if(!options||typeof options!=='object'||Array.isArray(options)||Object.keys(options).some(k=>!['overrideMaterial','matricesUpdated','nodeFrame','backgroundState','materialFrame','excludedObjects','sortState','framebuffer','depthbuffer','onDrawCallbacks','taaJitter','phase','temporalFrameIndex','taaEnabled','taaResetFrame','rendererShadowMapEnabled','hillaireSkyView','isCompositedAlpha','mipLodBias','hizCuller','hizCullLogDepth','hizCullLogDepthMode'].includes(k))||
+          options.mipLodBias!==undefined&&(typeof options.mipLodBias!=='number'||!Number.isFinite(options.mipLodBias))||
           options.onDrawCallbacks!==undefined&&typeof options.onDrawCallbacks!=='function'||
+          options.phase!==undefined&&!['all','opaque','transparent'].includes(options.phase)||
+          options.temporalFrameIndex!==undefined&&(!Number.isSafeInteger(options.temporalFrameIndex)||options.temporalFrameIndex<0)||
+          options.taaEnabled!==undefined&&typeof options.taaEnabled!=='boolean'||
+          options.taaResetFrame!==undefined&&typeof options.taaResetFrame!=='boolean'||
+          options.rendererShadowMapEnabled!==undefined&&typeof options.rendererShadowMapEnabled!=='boolean'||
+          options.isCompositedAlpha!==undefined&&typeof options.isCompositedAlpha!=='boolean'||
           options.taaJitter!==undefined&&options.taaJitter!==null&&(!Array.isArray(options.taaJitter)||options.taaJitter.length!==4||options.taaJitter.some(n=>typeof n!=='number'||!Number.isFinite(n))||options.taaJitter[2]<=0||options.taaJitter[3]<=0))
         fail('OPTIONS','Expected draw options with optional overrideMaterial, native node frame, background state and matrix-update flag');
+      if(hashedAlphaEnabled&&options.taaEnabled!==undefined)hashedAlphaTaaActive=options.taaEnabled;
+      const phase=options.phase??'all';
+      // Consume the prepass only in the matching transparent half of a
+      // split frame. A new frame, camera or failed submission invalidates it.
+      const reuseTransmission=phase==='transparent'&&opaqueTransmission?.camera===camera&&
+        opaqueTransmission.sortState===options.sortState&&opaqueTransmission.materialFrame===options.materialFrame&&
+        opaqueTransmission.backgroundState===options.backgroundState;
+      opaqueTransmission=null;
       passOverride=Object.hasOwn(options,'overrideMaterial')?options.overrideMaterial:scene.overrideMaterial;
       passNodeFrame=options.nodeFrame??null;
       passBackgroundState=options.backgroundState;
       passMaterialFrame=options.materialFrame??null;
+      passExcludedObjects=options.excludedObjects??null;
       if(passMaterialFrame?.shadowOnly){
         frameTextures=new Set();frameSkeletons=new Set();programCamera=camera;programSupport.beginFrame?.();
         let submit;
@@ -1804,7 +2046,7 @@ export async function createGpuThreeScene(device,scene,{
       for(const key of ['draws','viewProjection','lighting','fog','clippingPlanes',...(shadowEnabled?['shadow']:[]),...(environmentEnabled?['environment']:[]),...(backgroundEnabled?['background']:[])])if(Object.hasOwn(frame,key))fail('FRAME',`${key} belongs to the source scene/camera`);
       const clippingFrame=clippingState();
       frameTextures=new Set();frameSkeletons=new Set();
-      const nodes=graph();
+      const nodes=graph(camera);
       if(programShadowMode!==preparedShadowMode)fail('PREPARE','Shadow ownership changed; call prepare()');
       if(shadowEnabled){
         if(shadowLight(nodes)!==(shadowOwner?.source??null))fail('PREPARE','Call prepare() after changing the source shadow light');
@@ -1813,12 +2055,12 @@ export async function createGpuThreeScene(device,scene,{
       let environmentFrame=null;
       if(environmentEnabled){
         if(coreEnvironment()!==(environmentOwner?.source??null))fail('PREPARE','Call prepare() after changing the source environment');
+        if(autoIblMode!=='none'&&!hasUserEnvironment()&&!environmentOwner&&(!autoIblOwner||autoIblOwner.disposed))
+          fail('PREPARE','Call prepare() after removing source environment to synthesize auto-IBL');
         environmentOwner?.check();
         const sourceDesc=environmentApi.threeEnvironmentDescriptor(environmentOwner,scene,three);
         if(sourceDesc){
           environmentFrame=envScattering==='multiple'?{...sourceDesc,scattering:'multiple'}:sourceDesc;
-        }else if(autoIblOwner&&!autoIblOwner.disposed){
-          environmentFrame={map:autoIblOwner,intensity:autoIblIntensity,rotation:[1,0,0,0,1,0,0,0,1],scattering:envScattering};
         }
       }
       if(backgroundEnabled){
@@ -1826,7 +2068,104 @@ export async function createGpuThreeScene(device,scene,{
         backgroundOwner?.check();
       }
       const lighting=cameraFrame(camera,options.matricesUpdated===true,options.taaJitter??null);lighting.lights=[];
+      // Evaluate non-mutating auto-staging plan AFTER root.updateMatrixWorld() has run!
+      let frameStagingPlan=null;
+      if(shadowEnabled&&shadowStagingMode!=='none'){
+        const liveShadowMap=options.rendererShadowMapEnabled??passBackgroundState?.shadowMapEnabled??shadowRendererMapEnabled;
+        let frameSel=resolveShadowSelection(nodes,camera,liveShadowMap);
+        if(frameSel.plan&&!frameSel.plan.cameraInsideCasterBounds&&interiorOcclusionGuardActive){
+          interiorOcclusionGuardActive=false;
+          frameSel=resolveShadowSelection(nodes,camera,liveShadowMap);
+        }
+        if(frameSel.light!==(shadowOwner?.source??null))fail('PREPARE','Call prepare() after changing the source shadow light');
+        frameStagingPlan=frameSel.plan;
+        if(phase!=='transparent')lastStagingPlan=frameStagingPlan;
+      }
+      // Update dynamic auto-IBL AFTER cameraFrame (root.updateMatrixWorld has run!),
+      // honoring live scene.backgroundRotation/Intensity for background-derived IBL,
+      // balanced 1-face/frame sun tracking for procedural rigs, energy-conserving
+      // flat Ambient/Hemisphere folding (F3D-VQ2.11), and Continuous Energy &
+      // Nocturnal Low-Key Law + Hillaire Sky-View IBL unification (F3D-VQ2.10).
+      let foldAmbientActive=false;
+      const frameSun=environmentEnabled&&computePmremApi?
+        computePmremApi.extractDominantSunLight(nodes,{excludedNodeObject,layerFilter:lightingLayerFilter(camera)}):null;
+      const frameSunDirection=frameSun?.sunDirection??null;
+      let frameContinuousLaw=null;
+      lastFoldedAmbient=null;
+      if(environmentEnabled&&computePmremApi&&atmoLawApi){
+        const bgScene=backgroundScene();
+        const summary=computePmremApi.extractSceneLightingSummary(nodes,bgScene,{
+          excludedNodeObject,
+          layerFilter:o=>sourceLayers(o,camera),
+        });
+        frameContinuousLaw=atmoLawApi.evaluateContinuousLightingLaw(summary,{
+          autoIblOverride:autoIblMode,
+          presetName:envPresetName,
+          hasUserBackground:summary.hasUserBackground||Boolean(passNodeFrame?.background),
+          isCompositedAlpha:options.isCompositedAlpha===true||envCompositedAlpha,
+          skyBackdrop:envSkyBackdrop,
+        });
+        if(phase!=='transparent')lastContinuousLaw=frameContinuousLaw;
+      }
+      if(environmentEnabled&&!environmentFrame&&!hasUserEnvironment()&&autoIblOwner&&!autoIblOwner.disposed){
+        const bgScene=backgroundScene();
+        const foldedAmb=computePmremApi?computePmremApi.extractFoldableAmbientLights(nodes,{
+          hasUserEnvironment:false,foldFlatAmbient,indirectAlbedoCap,excludedNodeObject,
+          layerFilter:o=>sourceLayers(o,camera),
+        }):null;
+        foldAmbientActive=Boolean(foldedAmb?.active);
+        if(foldAmbientActive&&phase!=='transparent')lastFoldedAmbient=foldedAmb;
+        if(autoIblOwner.autoIblSource==='scene.background'){
+          const bgInt=typeof bgScene?.backgroundIntensity==='number'&&Number.isFinite(bgScene.backgroundIntensity)&&bgScene.backgroundIntensity>=0?bgScene.backgroundIntensity:1.0;
+          const rot=bgScene?.backgroundRotation;
+          let rot3=[1,0,0,0,1,0,0,0,1];
+          if(rot?.isEuler&&['XYZ','YXZ','ZXY','ZYX','YZX','XZY'].includes(rot.order)&&[rot.x,rot.y,rot.z].every(v=>typeof v==='number'&&Number.isFinite(v))){
+            const e=new three.Matrix4().makeRotationFromEuler(rot).elements;
+            rot3=[e[0],e[4],e[8],e[1],e[5],e[9],e[2],e[6],e[10]];
+          }
+          environmentFrame={map:autoIblOwner,intensity:Math.fround(bgInt*autoIblIntensity),rotation:rot3,scattering:envScattering};
+        }else{
+          const lawScale=frameContinuousLaw&&!(foldedAmb?.isZeroKeyScene)?frameContinuousLaw.iblIntensity:1.0;
+          if(computePmremApi&&phase!=='transparent'){
+            const sun=frameSun;
+            const bg=bgScene?.background;
+            const bgTint=bg?.isColor?[Math.max(0,bg.r||0),Math.max(0,bg.g||0),Math.max(0,bg.b||0),0.35]:[0,0,0,0];
+            const useHillaireSkyForIbl=Boolean(
+              options.hillaireSkyView?.view &&
+              (frameContinuousLaw?.skyWeight ?? 0) >= 0.35 &&
+              !(foldedAmb?.isZeroKeyScene),
+            );
+            const skySyncParams=useHillaireSkyForIbl?{
+              sunDirection:sun.sunDirection,
+              nocturnalFactor:frameContinuousLaw?.nocturnalFactor??0,
+              twilightFactor:frameContinuousLaw?.twilightFactor??0,
+            }:null;
+            const expectedSkyVersion=useHillaireSkyForIbl
+              ?(typeof options.hillaireSkyView.peekVersion==='function'
+                ?options.hillaireSkyView.peekVersion(skySyncParams)
+                :options.hillaireSkyView.version)
+              :0;
+            autoIblOwner.updateDynamic({
+              sunDirection:sun.sunDirection,lightColor:sun.lightColor,hasAnalyticSun:sun.hasAnalyticSun,bgTint,
+              ...(useHillaireSkyForIbl
+                ?{
+                    skyViewView:options.hillaireSkyView.view,
+                    skyViewVersion:expectedSkyVersion,
+                    encodeSkyViewIfDirty:typeof options.hillaireSkyView.encodeIfDirty==='function'
+                      ?(enc=>options.hillaireSkyView.encodeIfDirty(enc,skySyncParams))
+                      :null,
+                  }
+                :{skyViewView:null,skyViewVersion:0}),
+              ...(foldedAmb??{}),
+            });
+          }
+          environmentFrame={map:autoIblOwner,intensity:Math.fround(autoIblIntensity*lawScale),rotation:[1,0,0,0,1,0,0,0,1],scattering:envScattering};
+        }
+      }
       const arrayViews=arrayCameraViews(camera,arrayProfile,frame);
+      const motionFrame=renderOptions.mrtGbuffer&&phase!=='transparent'&&!arrayViews ? new WeakMap() : null;
+      const streams=motionFrame?new Map():null;
+      let hasMotionDraws=false;
       const programArray=programRoute()&&arrayViews!==null;
       const batchHistory=programRoute()?{used:new Map(),latest:new Map(),updates:new Map(),objects:new Set()}:null;
       passBatchHistory=batchHistory;
@@ -1843,8 +2182,8 @@ export async function createGpuThreeScene(device,scene,{
       // falls back to the parent camera for objects with frustumCulled=false.
       const singleCamera=arrayViews?.length===0?Object.assign(Object.create(camera),{isArrayCamera:false}):camera;
       const fogFrame=fogEnabled&&!nativeLightMode&&!arrayViews?.length?fogApi.threeFogDescriptor(sourceFog(),singleCamera,three):null;
-      const backgroundFrame=!arrayViews?.length?backgroundOwner?.capture(backgroundScene(),singleCamera)??null:null;
-      const lightSources=[],casterObjects=[],casterItems=[],shadowDraws=[];
+      const backgroundFrame=phase!=='transparent'&&!arrayViews?.length?backgroundOwner?.capture(backgroundScene(),singleCamera)??null:null;
+      const lightSources=[],casterObjects=[],casterItems=[],shadowDraws=[],probeGiObjects=[];
       const opaque=[],transmissive=[],transparent=[],transmissionBacks=[],stack=[{object:root,groupOrder:0}],descriptions=new Map(),projectionOrder=new Map();
       const get=(m,topology,object=null)=>{
         let byTopology=descriptions.get(m);if(!byTopology)descriptions.set(m,byTopology=new Map());
@@ -1862,7 +2201,8 @@ export async function createGpuThreeScene(device,scene,{
               // selection. A later visible flag belongs to the next call.
               const projected=passMaterialFrame?.instanceFrame?.deformations?.has(object);
               if(!originalState||!projected&&!originalState.visible||!shadowPass&&!colorPhaseEnabled(original))return;
-              if(shadowPass&&originalState.transparent){
+              const originalHashedKind=hashedAlphaKindOf(originalState);
+              if(shadowPass&&originalState.transparent&&originalHashedKind!=='bimodal-blend'){
                 if(shadowBlend==='skip')return;
                 fail('SHADOW','BLEND casters require the explicit skip policy');
               }
@@ -1896,7 +2236,8 @@ export async function createGpuThreeScene(device,scene,{
               if((shadowPass?casterItems.length:opaque.length+transmissive.length+transparent.length)>=(renderOptions.maxDraws??1024))fail('LIMIT','Source draw list exceeds capacity');
               // Source list partition and sorting precede the draw-time override.
               if(shadowPass&&bindings.some(e=>!casters.has(e)||casters.get(e).disposed))fail('PREPARE','Prepare the source caster material before drawing it');
-              (shadowPass?casterItems:originalState.transmission>0?transmissive:originalState.transparent?transparent:opaque).push({object,geometry:g,material,listMaterial:original,group,groupOrder,z,desc,bindings,shadowPass,
+              const routeOpaqueHashed=originalHashedKind==='bimodal-blend'&&desc[0]?.hashedAlphaKind==='bimodal-blend';
+              (shadowPass?casterItems:originalState.transmission>0?transmissive:(originalState.transparent&&!routeOpaqueHashed)?transparent:opaque).push({object,geometry:g,material,listMaterial:original,group,groupOrder,z,desc,bindings,shadowPass,
                 sourceGeometry:source,sourceGroup,renderOrder:sourceOrder(object)});
             }
         const selectedMaterial=sourceMaterial(object);
@@ -1912,7 +2253,14 @@ export async function createGpuThreeScene(device,scene,{
         if(fixedGeometry(object)!==null&&sourceLayers(object,camera)){
           if(object.isGroup)groupOrder=sourceOrder(object);
           else if(object.isLOD){if(object.autoUpdate&&!passNodeFrame?.visibility?.has(object)&&!passMaterialFrame?.instanceFrame?.visibility.has(object))object.update(camera);}
-          else if(object.isLight&&!capturedNodeLight(object)){if(!programLightMode&&!nativeLightMode)lighting.lights.push(light(object));lightSources.push(object);}
+          else if(object.isLight&&!capturedNodeLight(object)){
+            const validated=!programLightMode&&!nativeLightMode?light(object):null;
+            const foldThis=foldAmbientActive&&(object.isAmbientLight||object.isHemisphereLight);
+            if(!foldThis){
+              if(validated)lighting.lights.push(validated);
+              lightSources.push(object);
+            }
+          }
           else if(object.isLineLoop&&!programRoute()){
             // Source r186 WebGPU behavior: report and draw nothing for this object.
             (three.error??console.error)('Renderer: Objects of type THREE.LineLoop are not supported. Please use THREE.Line or THREE.LineSegments.');
@@ -1920,7 +2268,8 @@ export async function createGpuThreeScene(device,scene,{
           else if((drawable(object)||loopDrawn(object))&&!capturedNodeObject(object)){
             // A caster outside the viewing frustum can still shadow a receiver.
             // Preserve source visibility/layers/LOD, but use the light frustum.
-            if(shadowOwner&&object.isMesh&&object.castShadow)casterObjects.push(object);
+            if(shadowOwner&&object.isMesh&&(frameStagingPlan?.synthesized?frameStagingPlan.casters.has(object):object.castShadow))casterObjects.push(object);
+            if(renderOptions.mrtGbuffer&&phase!=='transparent'&&object.isMesh&&!object.isBatchedMesh)probeGiObjects.push(object);
             if(fixedGeometry(object)||!object.frustumCulled||object.intersectsFrustum(cullingFrustum)){
             const g=sourceGeometry(object),fixed=fixedGeometry(object);
             let z=fixed?.z??0;
@@ -1942,10 +2291,79 @@ export async function createGpuThreeScene(device,scene,{
         const children=sourceChildren(object);
         for(let i=children.length-1;i>=0;i--)stack.push({object:children[i],groupOrder});
       }
-      if(lighting.lights.length>8)fail('LIMIT','Visible source lights exceed the renderer capacity');
-      const lightIndex=shadowOwner?lightSources.indexOf(shadowOwner.source):-1;
-      const shadowFrame=lightIndex<0?null:shadowOwner.capture(camera);
-      if(shadowFrame?.update)for(const object of casterObjects)
+      if(lighting.lights.length>fixedLightCapacity)fail('LIMIT','Visible source lights exceed the renderer capacity');
+      // Keep the single-source path small. For multiple lights the direct
+      // pass tags each pixel with its contributing packet index, not the
+      // position of that light within a culled list or shadow layer.
+      let contactSources=null;
+      if(options.temporalFrameIndex!==undefined&&phase!=='transparent'&&!arrayViews&&renderOptions.mrtGbuffer){
+        const lights=lighting.lights;
+        let first=-1,primaryCount=0,primarySlots=0;
+        for(let i=0;i<lights.length;i++){
+          const l=lights[i];
+          if(l.type==='ambient'||l.type==='hemisphere'||l.intensity===0||!l.color.some(c=>c>0))continue;
+          const directional=l.type==='directional';
+          if(directional)center.fromArray(l.direction).transformDirection(camera.matrixWorldInverse).negate();
+          else center.fromArray(l.position);
+          // Share the first three potentially visible direct slots between
+          // raster and contact passes. This is only a compact encoding hint:
+          // keep the full source table, including off-frustum lights.
+          if(primaryCount<3&&(!l.range||frustum.intersectsSphere({center,radius:l.range}))){
+            primarySlots|=i<<(6*primaryCount++);
+          }
+          if(!directional)center.applyMatrix4(camera.matrixWorldInverse);
+          if(first<0){
+            first=i;
+            contactSources=[center.x,center.y,center.z,directional?0:1];
+            continue;
+          }
+          if(contactSources.length===4){
+            const table=new Float32Array(4*lights.length);
+            table.set(contactSources,first*4);
+            contactSources=table;
+          }
+          center.toArray(contactSources,i*4);
+          contactSources[i*4+3]=directional?0:1;
+        }
+        if(primaryCount===3)lighting.contactSlots=primarySlots;
+      }
+      const shadowLightSource=shadowSpotLayers?frameStagingPlan?.light:shadowOwner?.source;
+      const lightIndex=shadowOwner?lightSources.indexOf(shadowLightSource):-1;
+      const reuseOpaqueShadow=phase==='transparent'&&shadowOwner&&lightIndex>=0&&
+        lastOpaqueShadowFrame?.owner===shadowOwner&&lastOpaqueShadowFrame?.lightIndex===lightIndex;
+      const objectWorldSphere=(object,conservative=false)=>{
+        const g=sourceGeometry(object);
+        const bounds=object.boundingSphere!==undefined?object:g;
+        if(!bounds)return null;
+        if(bounds.boundingSphere===null&&typeof bounds.computeBoundingSphere==='function')bounds.computeBoundingSphere();
+        const bs=bounds.boundingSphere;
+        if(!bs||!Number.isFinite(bs.radius))return null;
+        const e=object.matrixWorld.elements;
+        const sx=Math.hypot(e[0],e[1],e[2]),sy=Math.hypot(e[4],e[5],e[6]),sz=Math.hypot(e[8],e[9],e[10]);
+        // The Frobenius norm also bounds a sheared parent transform.
+        const maxScale=conservative?Math.hypot(sx,sy,sz):Math.max(sx,sy,sz,1e-6);
+        const cx=e[0]*bs.center.x+e[4]*bs.center.y+e[8]*bs.center.z+e[12];
+        const cy=e[1]*bs.center.x+e[5]*bs.center.y+e[9]*bs.center.z+e[13];
+        const cz=e[2]*bs.center.x+e[6]*bs.center.y+e[10]*bs.center.z+e[14];
+        return [cx,cy,cz,bs.radius*maxScale];
+      };
+      let casterBounds=null;
+      if(!reuseOpaqueShadow&&shadowOwner?.csm3Active&&casterObjects.length){
+        let minX=Infinity,minY=Infinity,minZ=Infinity,maxX=-Infinity,maxY=-Infinity,maxZ=-Infinity;
+        for(const obj of casterObjects){
+          const sp=objectWorldSphere(obj);
+          if(!sp)continue;
+          const [cx,cy,cz,r]=sp;
+          if(cx-r<minX)minX=cx-r; if(cy-r<minY)minY=cy-r; if(cz-r<minZ)minZ=cz-r;
+          if(cx+r>maxX)maxX=cx+r; if(cy+r>maxY)maxY=cy+r; if(cz+r>maxZ)maxZ=cz+r;
+        }
+        if(minX<=maxX)casterBounds={min:[minX,minY,minZ],max:[maxX,maxY,maxZ]};
+      }
+      const shadowFrame=lightIndex<0?null:reuseOpaqueShadow?lastOpaqueShadowFrame.frame:shadowOwner.csm3Active
+        ? shadowOwner.capture(camera,{frameIndex:options.temporalFrameIndex??0,taaEnabled:options.taaEnabled!==false,taaResetFrame:options.taaResetFrame===true,casterBounds})
+        : shadowSpotLayers?shadowOwner.capture(camera,{spots:frameStagingPlan.spots.map(source=>({source,lightIndex:lightSources.indexOf(source)}))})
+        : shadowOwner.capture(camera);
+      if(!reuseOpaqueShadow&&shadowFrame?.update)for(const object of casterObjects)
         if(!object.frustumCulled||shadowFrame.frustum===null||object.intersectsFrustum(shadowFrame.frustum))append(object,0,0,true);
       let nativeBackground = null;
       const bundleTail = [];
@@ -1999,7 +2417,8 @@ export async function createGpuThreeScene(device,scene,{
         if(bindings.some(e=>!e))fail('PREPARE','Call prepare() after changing the source background');
         opaque.unshift({object:bg,geometry:bg.geometry,material:bg.material,listMaterial:bg.material,group:null,groupOrder:0,z:0,desc,bindings,shadowPass:false,program:true});
       }
-      const items=[...opaque,...transmissive,...transmissionBacks,...transparent,...bundleTail],draws=[],drawObjects=[],framebufferCopies=[];
+      const transparentItems=[...transmissive,...transmissionBacks,...transparent,...bundleTail];
+      const items=phase==='opaque'?[...opaque]:phase==='transparent'?transparentItems:[...opaque,...transparentItems],draws=[],drawObjects=[],framebufferCopies=[];
       const transmissionVariants=new Map();
       function itemForView(item,child){
         if(!programArray||!item.program||!(item.material.transmission>0))return item;
@@ -2031,7 +2450,9 @@ export async function createGpuThreeScene(device,scene,{
       // renderTransmissionPass (skipped under overrideMaterial, as r186 does):
       // prepare every child before callbacks, then run all children after the
       // shadow maps and uploads and before any main-camera opaque draws.
-      if(transmissive.length&&passOverride===null){
+      // The WebGL transmission prepass (including DoubleSide backs) already
+      // ran before the opaque draws of this same split canvas frame.
+      if(transmissive.length&&passOverride===null&&!reuseTransmission){
         const passItem=(item,d,i,side=d.programSide)=>{
           const gpu=item.bindings[i].programGeometry,m=item.material,object=item.object;
           if(!updated.has(gpu)){gpu.update({maxAdditionalBytes:Math.max(0,maxGeometryBytes-geometryBytes())});updated.add(gpu);}
@@ -2071,11 +2492,16 @@ export async function createGpuThreeScene(device,scene,{
         const background=bg?opaque.shift():null;
         sortLists();
         if(background)opaque.unshift(background);
-        items.splice(0,items.length,...opaque,...transmissive,...transmissionBacks,...transparent,...bundleTail);
-        const order=new Map(items.map((item,index)=>[item,index]));
-        for(const pass of transmissionPasses){
-          pass.passItems.sort((a,b)=>order.get(a.listItem)-order.get(b.listItem));
-          pass.transmissiveItems.sort((a,b)=>order.get(a.listItem)-order.get(b.listItem));
+        const sortedTransparent=[...transmissive,...transmissionBacks,...transparent,...bundleTail];
+        items.splice(0,items.length,...(phase==='opaque'?opaque:phase==='transparent'?sortedTransparent:[...opaque,...sortedTransparent]));
+        if(transmissionPasses.length){
+          // The prepass also renders back faces excluded from the opaque list.
+          const all=phase==='all'?items:[...opaque,...sortedTransparent];
+          const order=new Map(all.map((item,index)=>[item,index]));
+          for(const pass of transmissionPasses){
+            pass.passItems.sort((a,b)=>order.get(a.listItem)-order.get(b.listItem));
+            pass.transmissiveItems.sort((a,b)=>order.get(a.listItem)-order.get(b.listItem));
+          }
         }
       }
       let submitShadows=null;
@@ -2109,18 +2535,20 @@ export async function createGpuThreeScene(device,scene,{
       // overlapping views and shared mutable uniforms make it observable.
       let programSourceDraws=0;
       const preparedDeformations=new Set();
-      let shadowSubmitted=false;
+      let shadowSubmitted=reuseOpaqueShadow;
       // GL clears before material selection. Resolve its masks once now, while
       // leaving attachment getters lazy until a draw/callback prefix submits.
       let clearPolicy={loadOp:frame.loadOp,depthLoadOp:frame.depthLoadOp,clearColor:frame.clearColor,
+        ...(frame.clearColors===undefined?{}:{clearColors:frame.clearColors}),
         ...(frame.stencilLoadOp===undefined?{}:{stencilLoadOp:frame.stencilLoadOp,clearStencil:frame.clearStencil})};
       let clearRequested=passProgram?.passClear;
-      if(backgroundScene().background?.isColor&&!passNodeFrame?.background){
+      if(phase!=='transparent'&&backgroundScene().background?.isColor&&!passNodeFrame?.background){
         clearPolicy.clearColor=rgba(backgroundScene().background);clearPolicy.loadOp='clear';
         if(passProgram?.canvasOutput){
           const color=backgroundScene().background.getRGB({},passProgram.outputColorSpace);
           clearPolicy.clearColor=[color.r,color.g,color.b,1].map(c=>Math.max(0,Math.min(1,c)));
         }else if(renderOptions.outputTransfer==='srgb')clearPolicy.clearColor=[...srgbEncode(clearPolicy.clearColor.slice(0,3)),1];
+        if(Array.isArray(clearPolicy.clearColors))clearPolicy.clearColors=[clearPolicy.clearColor,...clearPolicy.clearColors.slice(1)];
         if(passState&&passProgram.passBackgroundClear){
           clearRequested=passProgram.passBackgroundClear;
           clearPolicy.loadOp=clearRequested.color?'clear':'load';
@@ -2153,7 +2581,10 @@ export async function createGpuThreeScene(device,scene,{
       const preparedFrame=()=>{
         const added=[...activeDeformations].filter(owner=>!preparedDeformations.has(owner));
         if(added.length){live();updateGpuThreeDeformations(added);live();for(const owner of added)preparedDeformations.add(owner);}
+        const revDepthClear=internalReversedZ&&!camera.reversedDepth&&!camera.isArrayCamera&&!passNodeFrame?.draws?.length;
         const prepared={...frame,...clearPolicy,viewProjection:clip.elements,lighting,draws,
+          ...(revDepthClear?{clearDepth:1-(clearPolicy.clearDepth??frame.clearDepth??1)}:{}),
+          ...(options.mipLodBias!==undefined&&options.mipLodBias!==0?{mipLodBias:options.mipLodBias}:{}),
           ...(clippingFrame?{clippingPlanes:clippingFrame.planes}:{})};
         if(occlusion)prepared.occlusion={session:occlusion,objects:drawObjects};
         if(fogEnabled)prepared.fog=fogFrame;
@@ -2161,19 +2592,29 @@ export async function createGpuThreeScene(device,scene,{
         if(shadowEnabled){
           prepared.shadow=null;
           if(shadowFrame){
-            if(!shadowSubmitted){shadowOwner.render(shadowFrame,shadowDraws);shadowSubmitted=true;live();}
-            const shadowDesc=shadowOwner.descriptor(shadowFrame,lightIndex);
-            const glShadowHeight=programRoute()?(programTargetSize?.[1]??programViewportSize?.[1]??0):0;
+            if(!shadowSubmitted){
+              shadowOwner.render(shadowFrame,shadowDraws);shadowSubmitted=true;live();
+              if(phase==='opaque')lastOpaqueShadowFrame={owner:shadowOwner,frame:shadowFrame,lightIndex};
+              else if(phase==='all')lastOpaqueShadowFrame=null;
+            }
+            const shadowDesc=shadowOwner.descriptor(shadowFrame,lightIndex,lighting.lights.length);
+            const glShadowHeight=programRoute()&&!renderOptions.glRows?(programTargetSize?.[1]??programViewportSize?.[1]??0):0;
             prepared.shadow=glShadowHeight>0?{...shadowDesc,glFragHeight:glShadowHeight}:shadowDesc;
           }
         }
         return prepared;
       };
-      // A source callback can read the color produced by the preceding draws.
+      // A source callback can read the color produced by the preceding draws,
+      // or overwrite a render target sampled by those draws (e.g. multiple Reflectors).
       // Submit that prefix now, then resume with load operations; no callback
       // replay or CPU readback is involved. The same boundary serves hidden
       // renderBufferDirect draws discovered during an addon callback.
       const boundary={first:0,started:false,logical:0,calls:0,passes:0,direct:0};
+      let pendingTargetRead=false;
+      const updateOwnedFrameTextures=()=>{
+        const owned=frameTextures?.size?[...frameTextures].filter(t=>retainedTextures.has(t)&&!textures.has(t)):null;
+        if(owned?.length)textureOwner?.update(owned);
+      };
       const submitProgramSpans=(prepared,first,end,loaded=false)=>{
         const boundaries=[first,...[...(batchHistory?.updates.keys()??[])].filter(index=>index>first&&index<end),end];
         let logical=0,calls=0,passes=0;
@@ -2189,19 +2630,55 @@ export async function createGpuThreeScene(device,scene,{
       };
       if(publicRenderer?._shaderEncodedOutput&&!programArray){
         const target=publicRenderer.getRenderTarget(),face=publicRenderer._activeCubeFace,mip=publicRenderer._activeMipmapLevel;
+        const matches=(t,f,m)=>t===target&&f===face&&m===mip;
         const check=()=>{
-          if(publicRenderer.getRenderTarget()!==target||publicRenderer._activeCubeFace!==face||publicRenderer._activeMipmapLevel!==mip)
+          if(!matches(publicRenderer.getRenderTarget(),publicRenderer._activeCubeFace,publicRenderer._activeMipmapLevel))
             fail('FRAME','Draw-time framebuffer operations require the active render attachment');
         };
         const flush=()=>{
           check();
           if(boundary.started&&boundary.first===draws.length)return;
+          updateOwnedFrameTextures();
           const prepared=preparedFrame();
+          if(backgroundFrame&&!backgroundSubmitted){
+            if(sourceBackground()!==backgroundOwner.source)fail('PREPARE','Source background changed during frame preparation');
+            backgroundOwner.render(backgroundFrame,{colorView:prepared.colorView,depthSlice:prepared.depthSlice,loadOp:prepared.loadOp,clearColor:prepared.clearColor,timestamp:prepared.timestamp});
+            backgroundSubmitted=true;live();
+            if(Array.isArray(prepared.colorViews)&&prepared.colorViews.length>1){
+              const restOp=prepared.loadOp??'clear';
+              prepared.loadOps=['load',...prepared.colorViews.slice(1).map(()=>restOp)];
+            }else prepared.loadOp='load';
+          }
           const result=submitProgramSpans(prepared,boundary.first,draws.length,boundary.started);
-          boundary.started=true;boundary.first=draws.length;
+          boundary.started=true;boundary.first=draws.length;pendingTargetRead=false;
           boundary.logical+=result.logical;boundary.calls+=result.calls;boundary.passes+=result.passes;
         };
-        publicRenderer._programDrawContext={check,flush,copy(owner,lease){
+        const clear=clearFrame=>{
+          flush();
+          const prepared=preparedFrame();
+          const revDepth=internalReversedZ&&!camera.reversedDepth&&!camera.isArrayCamera&&!passNodeFrame?.draws?.length;
+          const reflect=rect=>renderOptions.glRows&&clearFrame.targetSize?[rect[0],clearFrame.targetSize[1]-rect[1]-rect[3],...rect.slice(2)]:rect;
+          const clearSpec={...prepared,draws:[],
+            loadOp:clearFrame.loadOp??'load',
+            ...(clearFrame.clearColor!==undefined?{clearColor:clearFrame.clearColor}:{}),
+            ...(clearFrame.clearColors!==undefined?{clearColors:clearFrame.clearColors}:{}),
+            ...(prepared.depthLoadOp!==undefined||clearFrame.depthLoadOp!==undefined?{
+              depthLoadOp:clearFrame.depthLoadOp??'load',
+              ...(clearFrame.clearDepth!==undefined?{clearDepth:revDepth?1-clearFrame.clearDepth:clearFrame.clearDepth}:{}),
+            }:{}),
+            ...(prepared.stencilLoadOp!==undefined?{
+              stencilLoadOp:clearFrame.stencilLoadOp??'load',
+              ...(clearFrame.clearStencil!==undefined?{clearStencil:clearFrame.clearStencil}:{}),
+            }:{})};
+          delete clearSpec.loadOps;
+          delete clearSpec.occlusion;
+          if(clearFrame.viewport!==undefined)clearSpec.viewport=reflect(clearFrame.viewport); else delete clearSpec.viewport;
+          if(clearFrame.scissor!==undefined)clearSpec.scissor=reflect(clearFrame.scissor); else delete clearSpec.scissor;
+          renderer.render(clearSpec);
+          backgroundSubmitted=true;boundary.started=true;
+          boundary.passes+=renderer.colorPassCount??1;live();
+        };
+        publicRenderer._programDrawContext={check,matches,flush,clear,copy(owner,lease){
           check();
           const source=typeof options.framebuffer==='function'?options.framebuffer():options.framebuffer;
           if(!source)fail('FRAME','Draw-time framebuffer copies require the borrowed resolved color texture');
@@ -2220,7 +2697,7 @@ export async function createGpuThreeScene(device,scene,{
           if(draws.length>=(renderOptions.maxDraws??1024))fail('LIMIT','Direct source draws exceed frame capacity');
           const sourceObject=object.geometry===geometry?object:Object.create(object,{geometry:{value:geometry}});
           const wire=object.isMesh&&material.wireframe===true,topology=wire?'lines':topologyOf(object);
-          const frontFaceCW=object.isMesh===true&&(object.matrixWorld.determinantAffine?.()??object.matrixWorld.determinant())<0;
+          const frontFaceCW=(object.isMesh===true&&(object.matrixWorld.determinantAffine?.()??object.matrixWorld.determinant())<0)!==(renderOptions.glRows===true);
           // renderBufferDirect does not call object/material draw hooks or update
           // model-view matrices. It consumes the caches supplied by its caller.
           const desc=programDescription(material,topology,sourceObject,{scene:drawScene,camera:drawCamera,previous:boundary.last})[0];
@@ -2295,8 +2772,11 @@ export async function createGpuThreeScene(device,scene,{
           }
         }
       }
+      const temporalHashedNow=hashedAlphaEnabled&&options.taaEnabled!==false&&hashedAlphaTaaActive&&options.taaResetFrame!==true;
+      const temporalHashFrame=(options.temporalFrameIndex??0)%64;
+      let hashedAlphaMaskDraws=0,hashedAlphaBimodalDraws=0;
       for(const {item,view} of executions()){
-        const drawCamera=item.shadowPass?shadowOwner.source.shadow.camera:view?.camera??camera;
+        const drawCamera=item.shadowPass?shadowLightSource.shadow.camera:view?.camera??camera;
         if(item.nodeProgram){
           const gpu=item.bindings[0].programGeometry;
           if(!updated.has(gpu)){gpu.update({maxAdditionalBytes:Math.max(0,maxGeometryBytes-geometryBytes())});updated.add(gpu);}
@@ -2320,13 +2800,20 @@ export async function createGpuThreeScene(device,scene,{
           // the request before clipping it to the live geometry draw range.
           const count=item.group?integer(item.group.count,0,Number.MAX_SAFE_INTEGER,'group count'):0xffffffff;
           // renderObject: onBeforeRender, matrices, draw (uniforms packed now), onAfterRender.
-          const hooked=object.onBeforeRender!==three.Object3D.prototype.onBeforeRender||object.onAfterRender!==three.Object3D.prototype.onAfterRender;
-          if(hooked){drawCallbacksRan=true;object.onBeforeRender(shadowRenderer(),root,drawCamera,object.geometry,item.material,item.group);}
+          const hasBeforeRender=object.onBeforeRender!==three.Object3D.prototype.onBeforeRender;
+          const hasAfterRender=object.onAfterRender!==three.Object3D.prototype.onAfterRender;
+          if(hasBeforeRender&&!object.isBatchedMesh&&pendingTargetRead&&draws.length>boundary.first&&publicRenderer?._programDrawContext)
+            publicRenderer._programDrawContext.flush();
+          if(hasBeforeRender){drawCallbacksRan=true;object.onBeforeRender(shadowRenderer(),root,drawCamera,object.geometry,item.material,item.group);}
           object.modelViewMatrix.multiplyMatrices(drawCamera.matrixWorldInverse,object.matrixWorld);
           object.normalMatrix.getNormalMatrix(object.modelViewMatrix);
           // renderBufferDirect: material.onBeforeRender(renderer, scene, camera, geometry, object, group).
-          if(item.material.onBeforeRender!==three.Material.prototype.onBeforeRender){drawCallbacksRan=true;item.material.onBeforeRender(shadowRenderer(),root,drawCamera,object.geometry,object,item.group);}
-          const frontFaceCW=object.isMesh===true&&object.matrixWorld.determinant()<0;
+          if(item.material.onBeforeRender!==three.Material.prototype.onBeforeRender){
+            if(!object.isBatchedMesh&&pendingTargetRead&&draws.length>boundary.first&&publicRenderer?._programDrawContext)
+              publicRenderer._programDrawContext.flush();
+            drawCallbacksRan=true;item.material.onBeforeRender(shadowRenderer(),root,drawCamera,object.geometry,object,item.group);
+          }
+          const frontFaceCW=(object.isMesh===true&&object.matrixWorld.determinant()<0)!==(renderOptions.glRows===true);
           const g=object.geometry;
           const instanceCount=object.isInstancedMesh?integer(object.count,0,0xffffffff,'instance count'):g.isInstancedBufferGeometry?Math.min(g.instanceCount,0xffffffff):1;
           // BatchedMesh: onBeforeRender just rewrote the indirect ids; upload them
@@ -2352,7 +2839,27 @@ export async function createGpuThreeScene(device,scene,{
               const uniforms=programArray?programSupport.refresh(item.material,d.refreshOptions):programSupport.uniformsFor(item.material);
               const current=programSupport.pack(reflection,uniforms,object,drawCamera,bytes,{targetSize,material:item.material,textureBindings:d.options.textures,values});
               if(current.some((t,k)=>(t??null)!==d.programTextures[k]))fail('PREPARE','Program texture uniforms changed; call prepare()');
-              for(const t of current)if(t)frameTextures?.add(t);
+              for(let k=0;k<current.length;k++){
+                const t=current[k];
+                if(!t)continue;
+                const generated=pmremOwner?.binding(t)??programShadowOwner?.binding(t)??programSupport?.shadowBinding?.(t)??transmissionOwner?.binding(t);
+                if(generated)continue;
+                if(textures.has(t)){
+                  pendingTargetRead=true;
+                  // A draw callback (e.g. Reflector.onBeforeRender) may have just
+                  // rendered into this target; refresh its sampled orientation copy
+                  // before this draw submits so it reads the current frame.
+                  if(drawCallbacksRan){
+                    const refreshed=textures.get(t);
+                    const bound=d.options.textures[k];
+                    if(refreshed&&bound&&(refreshed.view&&bound.view&&refreshed.view!==bound.view||
+                        refreshed.sampler&&bound.sampler&&refreshed.sampler!==bound.sampler))
+                      fail('PREPARE','Render target binding changed during draw callback; call prepare()');
+                  }
+                }else if(retainedTextures.has(t)){
+                  frameTextures?.add(t);
+                }
+              }
               // Programs evaluate fog/lighting in their own source; never core receivers.
               if(programArray)drawObjects.push({object,material:item.material,view});
               draws.push({mesh,first:sub?sub.first:start,count:sub?sub.count:count,programUniforms:bytes,frontFaceCW,instanceCount,source:item,
@@ -2364,7 +2871,12 @@ export async function createGpuThreeScene(device,scene,{
           }
           if(programArray&&item.bindings.length===2)item.material.side=three.DoubleSide;
           boundary.last=null;
-          if(hooked)object.onAfterRender(shadowRenderer(),root,drawCamera,object.geometry,item.material,item.group);
+          if(hasAfterRender){
+            if(!object.isBatchedMesh&&pendingTargetRead&&draws.length>boundary.first&&publicRenderer?._programDrawContext)
+              publicRenderer._programDrawContext.flush();
+            drawCallbacksRan=true;
+            object.onAfterRender(shadowRenderer(),root,drawCamera,object.geometry,item.material,item.group);
+          }
           continue;
         }
         if(publicRenderer)recordThreePassMaterial(publicRenderer,item.material);
@@ -2414,18 +2926,51 @@ export async function createGpuThreeScene(device,scene,{
           // Later view callbacks may rewrite the public transform before these
           // immutable per-view draw spans reach GPU packing.
           const common={worldMatrix:programArray?worldMatrix.slice():worldMatrix,first,count};
+          if(motionFrame&&!item.shadowPass&&!item.object.isBatchedMesh){
+            const object=item.object;
+            let entry=motionFrame.get(object);
+            if(!entry){
+              const geometry=sourceGeometry(object),position=geometry.attributes?.position;
+              const version=position?.data?.version??position?.version;
+              const index=geometry.index,indexVersion=index?.version;
+              const previous=presentedMotion?.get(object);
+              const native=instanceSource?instanceAttributesSnapshot(instances.get(instanceSource),device):null;
+              const deformer=item.bindings[i].deformation?.deformer;
+              const source=native?.vertexBuffers[0]??deformer?.vertexBuffer;
+              const instanced=Boolean(native),instanceCount=native?.instanceCount;
+              const current=new three.Matrix4().multiplyMatrices(vp,{elements:worldMatrix}).elements;
+              const changed=previous&&(previous.position!==position||previous.version!==version||
+                previous.index!==index||previous.indexVersion!==indexVersion||previous.instanceCount!==instanceCount||
+                previous.deformer!==deformer||Boolean(previous.source)!==Boolean(source)||source&&(!previous.saved||previous.saved.size!==source.size));
+              entry={position,version,index,indexVersion,current,source,deformer,instanced,instanceCount,
+                motionClip:changed?null:{current,previous:previous?.current??current,buffer:previous?.saved}};
+              if(source&&(source.usage&4)&&source.size)streams.set(object,entry);
+              motionFrame.set(object,entry);
+            }
+            if(entry.motionClip){common.motionClip=entry.motionClip;hasMotionDraws=true;}
+          }
+          const hk=item.desc[i].hashedAlphaKind??null;
           if(!item.shadowPass&&item.desc[i].coat)item.bindings[i].mesh.setClearcoat(item.desc[i].coat);
           if(item.shadowPass)shadowDraws.push({mesh:casters.get(item.bindings[i]),...common,baseColor:values.baseColor,
+            ...(shadowOwner?.csm3Active||shadowSpotLayers?{casterKey:item.object,casterSubKey:`${i}:${first}:${count}`,worldSphere:objectWorldSphere(item.object,shadowSpotLayers),neverPromote:Boolean(item.object.isSkinnedMesh||item.object.isInstancedMesh||item.object.morphTargetInfluences?.length||item.bindings[i].deformation)}:{}),
+            ...(hk&&hashedAlphaEnabled&&options.taaEnabled!==false&&hashedAlphaTaaActive?{hashedAlpha:true}:{}),
             ...(textureTransforms?{mapTransforms:opacityFields(values.mapTransforms)}:{}),
             ...(clipped?{clippingPlanes:clipped.clipShadows?clipped.clippingPlanes:[],clipIntersection:clipped.clipIntersection}:{}),
             ...(values.uvTransform?{uvTransform:values.uvTransform}:{}),
             ...(values.alphaCutoff!==undefined?{alphaCutoff:values.alphaCutoff}:{})});
-          else {for(let instance=0,instances=item.object.isSprite?spriteCount(item.object):1;instance<instances;instance++){
-            drawObjects.push({object:item.object,material:item.material,view});draws.push({mesh:item.bindings[i].mesh,...common,...values,source:item,
-            ...(clipped?{clippingPlanes:clipped.clippingPlanes,clipIntersection:clipped.clipIntersection}:{}),
-            ...(fogEnabled?{receiveFog:item.desc[i].receiveFog}:{}),
-            ...(shadowEnabled?{receiveShadow:item.object.receiveShadow}:{}),
-            ...(environmentEnabled?{receiveEnvironment:item.desc[i].options.shading==='metallic-roughness'}:{})});}}
+          else {
+            const drawHashedFrame=hk&&temporalHashedNow?temporalHashFrame:null;
+            const bimodalResetFallback=hk==='bimodal-blend'&&!temporalHashedNow;
+            for(let instance=0,instances=item.object.isSprite?spriteCount(item.object):1;instance<instances;instance++){
+              if(drawHashedFrame!==null){if(hk==='mask')hashedAlphaMaskDraws++;else if(hk==='bimodal-blend')hashedAlphaBimodalDraws++;}
+              drawObjects.push({object:item.object,material:item.material,view});draws.push({mesh:item.bindings[i].mesh,...common,...values,source:item,
+              ...(drawHashedFrame!==null?{hashedAlphaFrame:drawHashedFrame}:bimodalResetFallback?{alphaCutoff:0.5}:{}),
+              ...(clipped?{clippingPlanes:clipped.clippingPlanes,clipIntersection:clipped.clipIntersection}:{}),
+              ...(fogEnabled?{receiveFog:item.desc[i].receiveFog}:{}),
+              ...(shadowEnabled?{receiveShadow:frameStagingPlan?.synthesized?frameStagingPlan.receivers.has(item.object):item.object.receiveShadow}:{}),
+              ...(environmentEnabled?{receiveEnvironment:item.desc[i].options.shading==='metallic-roughness'||(foldAmbientActive&&['lambert','phong','toon'].includes(item.desc[i].options.shading))}:{})});
+            }
+          }
         }
         if(programArray&&item.bindings.length===2&&!item.shadowPass)item.material.side=three.DoubleSide;
         boundary.last=null;
@@ -2545,19 +3090,25 @@ export async function createGpuThreeScene(device,scene,{
           item.instanceCount===0||item.nodeIndirect?.skip?0:item.nodeViews?.length??1:arrayViews.filter(v=>sourceLayers(item.object,v.camera)).length),0);
         backgroundPasses=backgrounds;backgroundColorPasses=passes+backgrounds;
       }else{
-      if(backgroundFrame){
+      if(drawCallbacksRan&&!boundary.started)updateOwnedFrameTextures();
+      if(backgroundFrame&&!backgroundSubmitted){
         if(sourceBackground()!==backgroundOwner.source)fail('PREPARE','Source background changed during frame preparation');
         backgroundOwner.render(backgroundFrame,{colorView:prepared.colorView,depthSlice:prepared.depthSlice,loadOp:prepared.loadOp,clearColor:prepared.clearColor,timestamp:prepared.timestamp});
         backgroundSubmitted=true;live();
         // Only color loads the prefix. The first geometry pass still honors the
-        // original depth clear/load policy; later receiver spans load both.
-        prepared.loadOp='load';
+        // original depth clear/load policy and clears MRT attachments 1..N.
+        if(Array.isArray(prepared.colorViews)&&prepared.colorViews.length>1){
+          const restOp=prepared.loadOp??'clear';
+          prepared.loadOps=['load',...prepared.colorViews.slice(1).map(()=>restOp)];
+        }else prepared.loadOp='load';
       }
       let passes=0;
       if(boundary.started){
+        if(options.hizCuller&&phase!=='transparent')options.hizCuller.resetHistory?.();
         publicRenderer._programDrawContext.flush();
         logicalDraws=boundary.logical;drawCalls=boundary.calls;passes=boundary.passes;
       }else if(framebufferCopies.length){
+        if(options.hizCuller&&phase!=='transparent')options.hizCuller.resetHistory?.();
         // Source ViewportTextureNode updates execute during synchronous capture,
         // but their reads belong here: after the preceding color draws. Every
         // span submits before its copy, and copy plus mip generation share one
@@ -2581,10 +3132,121 @@ export async function createGpuThreeScene(device,scene,{
         }
         span(draws.length);
       }else if(batchHistory?.updates.size){
+        if(options.hizCuller&&phase!=='transparent')options.hizCuller.resetHistory?.();
         const result=submitProgramSpans(prepared,0,draws.length);
         logicalDraws=result.logical;drawCalls=result.calls;passes=result.passes;
       }else{
-        renderer.render(prepared);live();logicalDraws=renderer.drawCount;drawCalls=renderer.drawCallCount;passes=renderer.colorPassCount??1;
+        // A split frame submits its opaque composite before reusing uniforms
+        // for transparency. Only continue a single uninterrupted draw span.
+        const join=continueScene&&phase!=='all'&&renderOptions.mrtGbuffer&&
+          !drawCallbacksRan&&!occlusion&&!batchHistory?.latest.size&&
+          !items.some(item=>item.program||item.nodeProgram);
+        // F3D-VQ2.28: Optional 2-phase GPU frustum + conservative Hi-Z occlusion culling
+        let hizCull=null;
+        if(options.hizCuller&&!options.hizCuller.disposed&&phase!=='transparent'&&
+            options.depthbuffer&&options.depthbuffer.sampleCount===1&&
+            ((options.depthbuffer.usage??0)&4)===4&&!drawCallbacksRan&&!occlusion&&
+            !batchHistory?.latest.size&&draws.length>=2&&camera.matrixWorldInverse?.elements){
+          const objectBounds=new Array(draws.length).fill(null);
+          let eligibleCount=0;
+          const tmpM=new three.Matrix4(),instM=new three.Matrix4();
+          for(let ci=0;ci<draws.length;ci++){
+            const d=draws[ci],obj=drawObjects[ci]?.object,dMat=drawObjects[ci]?.material;
+            if(!obj||obj.frustumCulled===false||obj.isSkinnedMesh||obj.isBatchedMesh||obj.isSprite||
+                obj.isLine||obj.isPoints||obj.morphTargetInfluences?.length>0||
+                (dMat?.displacementMap&&((dMat.displacementScale??1)!==0||(dMat.displacementBias??0)!==0))||
+                d.source?.program||d.source?.nodeProgram||d.source?.bindings?.some(b=>b?.deformation))continue;
+            const g=sourceGeometry(obj),pos=g?.attributes?.position;
+            if(!pos||pos.count<=0)continue;
+            let lx0,ly0,lz0,lx1,ly1,lz1;
+            if(g.boundingBox&&Number.isFinite(g.boundingBox.min.x)&&Number.isFinite(g.boundingBox.max.x)){
+              lx0=g.boundingBox.min.x;ly0=g.boundingBox.min.y;lz0=g.boundingBox.min.z;
+              lx1=g.boundingBox.max.x;ly1=g.boundingBox.max.y;lz1=g.boundingBox.max.z;
+            }else if(!pos.isInterleavedBufferAttribute&&pos.array instanceof Float32Array){
+              lx0=ly0=lz0=Infinity;lx1=ly1=lz1=-Infinity;
+              const arr=pos.array,st=pos.itemSize||3;
+              for(let vi=0;vi<pos.count;vi++){
+                const x=arr[vi*st],y=arr[vi*st+1],z=arr[vi*st+2];
+                if(x<lx0)lx0=x;if(x>lx1)lx1=x;if(y<ly0)ly0=y;if(y>ly1)ly1=y;if(z<lz0)lz0=z;if(z>lz1)lz1=z;
+              }
+            }else if(typeof pos.getX==='function'){
+              lx0=ly0=lz0=Infinity;lx1=ly1=lz1=-Infinity;
+              for(let vi=0;vi<pos.count;vi++){
+                const x=pos.getX(vi),y=pos.getY(vi),z=pos.getZ(vi);
+                if(x<lx0)lx0=x;if(x>lx1)lx1=x;if(y<ly0)ly0=y;if(y>ly1)ly1=y;if(z<lz0)lz0=z;if(z>lz1)lz1=z;
+              }
+            }else continue;
+            if(!Number.isFinite(lx0)||!Number.isFinite(lx1))continue;
+            let wMinX=Infinity,wMinY=Infinity,wMinZ=Infinity,wMaxX=-Infinity,wMaxY=-Infinity,wMaxZ=-Infinity;
+            const expandMat=e=>{
+              const xs=[lx0,lx1],ys=[ly0,ly1],zs=[lz0,lz1];
+              for(let xi=0;xi<2;xi++)for(let yi=0;yi<2;yi++)for(let zi=0;zi<2;zi++){
+                const vx=xs[xi],vy=ys[yi],vz=zs[zi];
+                const wx=e[0]*vx+e[4]*vy+e[8]*vz+e[12];
+                const wy=e[1]*vx+e[5]*vy+e[9]*vz+e[13];
+                const wz=e[2]*vx+e[6]*vy+e[10]*vz+e[14];
+                if(wx<wMinX)wMinX=wx;if(wx>wMaxX)wMaxX=wx;
+                if(wy<wMinY)wMinY=wy;if(wy>wMaxY)wMaxY=wy;
+                if(wz<wMinZ)wMinZ=wz;if(wz>wMaxZ)wMaxZ=wz;
+              }
+            };
+            if(obj.isInstancedMesh){
+              const cnt=obj.count|0;
+              if(!obj.instanceMatrix?.array||cnt<=0||cnt>512)continue;
+              for(let ii=0;ii<cnt;ii++){
+                instM.fromArray(obj.instanceMatrix.array,ii*16);
+                tmpM.multiplyMatrices(obj.matrixWorld,instM);
+                expandMat(tmpM.elements);
+              }
+            }else{
+              expandMat(obj.matrixWorld.elements);
+            }
+            if(!Number.isFinite(wMinX)||!Number.isFinite(wMaxX))continue;
+            const cx=0.5*(wMinX+wMaxX),cy=0.5*(wMinY+wMaxY),cz=0.5*(wMinZ+wMaxZ);
+            const ex=Math.max(0.5*(wMaxX-wMinX),1e-4)+0.01;
+            const ey=Math.max(0.5*(wMaxY-wMinY),1e-4)+0.01;
+            const ez=Math.max(0.5*(wMaxZ-wMinZ),1e-4)+0.01;
+            objectBounds[ci]={boundSphere:[cx,cy,cz,Math.hypot(ex,ey,ez)],aabbHalfExtents:[ex,ey,ez]};
+            eligibleCount++;
+          }
+          if(eligibleCount>=2){
+            const vpArr=prepared.viewport;
+            const scArr=prepared.scissor;
+            const dw=(Array.isArray(vpArr)||ArrayBuffer.isView(vpArr))&&vpArr[2]>0?Math.floor(vpArr[2]):options.depthbuffer.width;
+            const dh=(Array.isArray(vpArr)||ArrayBuffer.isView(vpArr))&&vpArr[3]>0?Math.floor(vpArr[3]):options.depthbuffer.height;
+            const vpOriginOk=!vpArr||(vpArr[0]===0&&vpArr[1]===0&&(vpArr[4]??0)===0&&(vpArr[5]??1)===1);
+            const scCoversOk=!scArr||(scArr[0]===0&&scArr[1]===0&&scArr[2]>=dw&&scArr[3]>=dh);
+            if(vpOriginOk&&scCoversOk){
+              const revZ=Boolean(camera.reversedDepth||(internalReversedZ&&!camera.isArrayCamera&&!passNodeFrame?.draws?.length));
+              const mwi=camera.matrixWorldInverse.elements;
+              hizCull={
+                culler:options.hizCuller,
+                depthTexture:options.depthbuffer,
+                depthWidth:dw,
+                depthHeight:dh,
+                texWidth:options.depthbuffer.width,
+                texHeight:options.depthbuffer.height,
+                curViewProj:clip.elements,
+                curViewZRow:[-mwi[2],-mwi[6],-mwi[10],-mwi[14]],
+                near:Number.isFinite(camera.near)?camera.near:0.1,
+                far:Number.isFinite(camera.far)?camera.far:1000.0,
+                reversedZ:revZ,
+                orthographic:camera.isOrthographicCamera===true,
+                logarithmicDepthBuffer:Boolean(options.hizCullLogDepth),
+                logarithmicDepthMode:options.hizCullLogDepthMode??'webgpu',
+                objectBounds,
+              };
+            }else{
+              options.hizCuller.resetHistory?.();
+            }
+          }else{
+            options.hizCuller.resetHistory?.();
+          }
+        }else if(options.hizCuller&&phase!=='transparent'){
+          options.hizCuller.resetHistory?.();
+        }
+        renderer.render(hizCull?{...prepared,hizCull}:prepared,join?continueScene:undefined);
+        live();logicalDraws=renderer.drawCount;drawCalls=renderer.drawCallCount;passes=renderer.colorPassCount??1;
       }
       sourceDraws=boundary.direct+items.reduce((count,item)=>count+Number(!item.nodeProgram||item.instanceCount!==0&&!item.nodeIndirect?.skip),0);
       backgroundPasses=backgroundFrame?1:0;
@@ -2592,7 +3254,252 @@ export async function createGpuThreeScene(device,scene,{
       }
       if(!programArray&&batchHistory?.latest.size)restoreBatchHistory([...batchHistory.latest.values()]);
       shadowStats=shadowFrame?Object.freeze({lightIndex,casters:shadowDraws.length,
-        mapVersion:shadowOwner.version,updated:shadowFrame.update}):null;
+        mapVersion:shadowOwner.version,updated:shadowFrame.update,
+        ...(shadowFrame.spots?{spotLightIndices:Object.freeze(shadowFrame.spots.map(s=>s.lightIndex))}:{}),
+        ...(shadowOwner.csm3Diagnostics?{csm3:shadowOwner.csm3Diagnostics}:{})}):null;
+      if(phase!=='transparent'){
+        if(hashedAlphaEnabled)lastHashedAlphaStats=Object.freeze({hashedAlphaMaskDraws,hashedAlphaBimodalDraws});
+        const ambientRgb=[0,0,0],hemiLights=[];
+        for(const l of lighting.lights){
+          if(l.type==='ambient'){
+            ambientRgb[0]+=l.color[0]*l.intensity;
+            ambientRgb[1]+=l.color[1]*l.intensity;
+            ambientRgb[2]+=l.color[2]*l.intensity;
+          }else if(l.type==='hemisphere'){
+            hemiLights.push({
+              sky:[l.color[0]*l.intensity,l.color[1]*l.intensity,l.color[2]*l.intensity],
+              ground:[l.groundColor[0]*l.intensity,l.groundColor[1]*l.intensity,l.groundColor[2]*l.intensity],
+              direction:l.direction,
+            });
+          }
+        }
+        let synthesizedShadowProbe=null;
+        if(frameStagingPlan?.synthesized&&frameStagingPlan.useCsm3&&frameStagingPlan.cameraInsideCasterBounds&&!interiorOcclusionGuardActive&&shadowOwner?.source){
+          const s=shadowOwner.source;
+          const se=s.matrixWorld?.elements,te=s.target?.matrixWorld?.elements;
+          const lp=se?[se[12],se[13],se[14]]:[s.position.x,s.position.y,s.position.z];
+          const lt=te?[te[12],te[13],te[14]]:[0,0,0];
+          const dx=lp[0]-lt[0],dy=lp[1]-lt[1],dz=lp[2]-lt[2];
+          const dLen=Math.hypot(dx,dy,dz)||1;
+          synthesizedShadowProbe={
+            active:true,
+            alreadyTriggered:interiorOcclusionGuardActive,
+            sunDirection:[dx/dLen,dy/dLen,dz/dLen],
+            onMeasured:({triggered})=>{if(triggered&&!disposed)interiorOcclusionGuardActive=true;},
+          };
+        }
+        // F3D-VQ2.23: Expose live VQ2.6 CSM3 cascade depth array + matrices (0 MB extra shadow map!)
+        let csm3Shadow=null;
+        if(renderOptions.mrtGbuffer&&shadowOwner?.csm3Active&&shadowFrame?.csm3&&shadowSubmitted&&shadowFrame.cascades?.length>=3){
+          try{
+            const sSnap=shadowOwner.sample(device);
+            const c0=shadowFrame.cascades[0],c1=shadowFrame.cascades[1],c2=shadowFrame.cascades[2];
+            if(sSnap?.view&&c0?.viewProjection&&c1?.viewProjection&&c2?.viewProjection){
+              let csmSunCol=[1.0,0.95,0.88],csmSunDir=frameSunDirection??[0.35,0.42,-0.84],bestLum=-1;
+              for(const l of lighting.lights){
+                if(l.type==='directional'&&l.intensity>1e-4){
+                  const col=[l.color[0]*l.intensity,l.color[1]*l.intensity,l.color[2]*l.intensity];
+                  const lum=0.2126*col[0]+0.7152*col[1]+0.0722*col[2];
+                  if(lum>bestLum){
+                    bestLum=lum;csmSunCol=col;
+                    const dx=-(l.direction?.[0]??0),dy=-(l.direction?.[1]??-1),dz=-(l.direction?.[2]??0);
+                    const dl=Math.hypot(dx,dy,dz)||1;
+                    csmSunDir=[dx/dl,dy/dl,dz/dl];
+                  }
+                }
+              }
+              csm3Shadow={
+                view:sSnap.view,
+                cascades:[c0.viewProjection,c1.viewProjection,c2.viewProjection],
+                splits:[c0.far??16,c1.far??48,c2.far??120],
+                bias:Math.max(Math.abs(shadowFrame.bias??0),0.0015),
+                sunDirection:csmSunDir,
+                sunColor:csmSunCol,
+              };
+            }
+          }catch{csm3Shadow=null;}
+        }
+        // F3D-VQ2.17: Collect non-frustum-culled opaque meshes (so off-screen walls behind
+        // the camera bounce warm light!) + live lights + CSM3 cascade-2 reuse (0 MB extra shadow map!)
+        let probeGiScene=null;
+        if(renderOptions.mrtGbuffer&&probeGiObjects.length>=2){
+          const probeMeshes=[];
+          let bMinX=Infinity,bMinY=Infinity,bMinZ=Infinity,bMaxX=-Infinity,bMaxY=-Infinity,bMaxZ=-Infinity;
+          let sigAcc=probeGiObjects.length*31;
+          const expandBox=(g,e)=>{
+            if(g.boundingBox===null&&typeof g.computeBoundingBox==='function')g.computeBoundingBox();
+            const bb=g.boundingBox;
+            if(bb&&Number.isFinite(bb.min.x)&&Number.isFinite(bb.max.x)){
+              const xs=[bb.min.x,bb.max.x],ys=[bb.min.y,bb.max.y],zs=[bb.min.z,bb.max.z];
+              for(let xi=0;xi<2;xi++)for(let yi=0;yi<2;yi++)for(let zi=0;zi<2;zi++){
+                const vx=xs[xi],vy=ys[yi],vz=zs[zi];
+                const wx=e[0]*vx+e[4]*vy+e[8]*vz+e[12];
+                const wy=e[1]*vx+e[5]*vy+e[9]*vz+e[13];
+                const wz=e[2]*vx+e[6]*vy+e[10]*vz+e[14];
+                if(wx<bMinX)bMinX=wx;if(wx>bMaxX)bMaxX=wx;
+                if(wy<bMinY)bMinY=wy;if(wy>bMaxY)bMaxY=wy;
+                if(wz<bMinZ)bMinZ=wz;if(wz>bMaxZ)bMaxZ=wz;
+              }
+            }
+          };
+          const readTexView=(tex)=>{
+            if(!tex||!tex.isTexture||tex.isCubeTexture||tex.isData3DTexture||!textureOwner||textureOwner.disposed)return null;
+            try{const b=textureOwner.binding(tex);return b?.view?{view:b.view,sampler:b.sampler}:null;}catch{return null;}
+          };
+          const tmpMat=new three.Matrix4(),instMat=new three.Matrix4();
+          const hashMat4=(e)=>{
+            let h=0;
+            for(let k=0;k<15;k++){if((k&3)===3)continue;h=(Math.imul(h,31)+Math.round(e[k]*100))|0;}
+            return h;
+          };
+          const emitMatDraw=(g,e,rawMat,worldSphere,first,count)=>{
+            if(!rawMat||rawMat.visible===false)return;
+            if(rawMat.transparent===true&&!(rawMat.alphaTest>0))return;
+            const col=rawMat.color;
+            const baseCol=col?[Math.max(0,col.r??1),Math.max(0,col.g??1),Math.max(0,col.b??1)]:[1,1,1];
+            const isUnlitBasic=rawMat.isMeshBasicMaterial===true;
+            const albedo=isUnlitBasic?[0,0,0]:baseCol;
+            const metalness=isUnlitBasic?0:(typeof rawMat.metalness==='number'&&Number.isFinite(rawMat.metalness)?rawMat.metalness:0);
+            const emCol=rawMat.emissive;
+            const emInt=typeof rawMat.emissiveIntensity==='number'&&Number.isFinite(rawMat.emissiveIntensity)?rawMat.emissiveIntensity:1;
+            const emissive=isUnlitBasic
+              ? baseCol
+              : (emCol?[Math.max(0,(emCol.r??0)*emInt),Math.max(0,(emCol.g??0)*emInt),Math.max(0,(emCol.b??0)*emInt)]:[0,0,0]);
+            const doubleSided=rawMat.side===three.DoubleSide;
+            const albBind=isUnlitBasic?null:readTexView(rawMat.map);
+            const emBind=readTexView(isUnlitBasic?rawMat.map:rawMat.emissiveMap);
+            const posAttr=g.attributes.position;
+            const pVer=(posAttr.data?.version??posAttr.version??0)|0;
+            probeMeshes.push({
+              geometry:g,worldMatrix:e,albedo,metalness,emissive,doubleSided,worldSphere,
+              ...(first!==undefined?{first,count}:{}),
+              albedoView:albBind?.view??null,emissiveView:emBind?.view??null,sampler:albBind?.sampler??emBind?.sampler??null,
+            });
+            const mHash=(Math.imul(Math.round((albedo[0]*3+albedo[1]*5+albedo[2]*7)*100),31)+
+              Math.round((emissive[0]*3+emissive[1]*5+emissive[2]*7+metalness*11)*100)+((rawMat.version|0)*13)+pVer)|0;
+            sigAcc=(Math.imul(sigAcc,31)+hashMat4(e)+mHash)|0;
+          };
+          for(const obj of probeGiObjects){
+            const g=sourceGeometry(obj);
+            if(!g?.attributes?.position)continue;
+            const isMulti=Array.isArray(obj.material)&&Array.isArray(g.groups)&&g.groups.length>0;
+            const singleMat=Array.isArray(obj.material)?obj.material[0]:obj.material;
+            if(!isMulti&&(!singleMat||singleMat.visible===false||(singleMat.transparent===true&&!(singleMat.alphaTest>0))))continue;
+            const spRaw=objectWorldSphere(obj);
+            const worldSphere=spRaw?{center:[spRaw[0],spRaw[1],spRaw[2]],radius:spRaw[3]}:null;
+            if(obj.isInstancedMesh&&obj.instanceMatrix?.array){
+              const cnt=Math.min(obj.count|0,64);
+              for(let ii=0;ii<cnt;ii++){
+                instMat.fromArray(obj.instanceMatrix.array,ii*16);
+                tmpMat.multiplyMatrices(obj.matrixWorld,instMat);
+                const e=Float32Array.from(tmpMat.elements);
+                expandBox(g,e);
+                if(isMulti){
+                  for(const grp of g.groups)emitMatDraw(g,e,obj.material[grp.materialIndex??0],null,grp.start,grp.count);
+                }else emitMatDraw(g,e,singleMat,null);
+              }
+            }else{
+              const e=obj.matrixWorld.elements;
+              expandBox(g,e);
+              if(isMulti){
+                for(const grp of g.groups)emitMatDraw(g,e,obj.material[grp.materialIndex??0],worldSphere,grp.start,grp.count);
+              }else emitMatDraw(g,e,singleMat,worldSphere);
+            }
+          }
+          let sun=null;
+          const punctualLights=[];
+          for(const l of lighting.lights){
+            if(l.type==='directional'&&l.intensity>1e-4){
+              const dx=-(l.direction?.[0]??0),dy=-(l.direction?.[1]??-1),dz=-(l.direction?.[2]??0);
+              const dl=Math.hypot(dx,dy,dz)||1;
+              const col=[l.color[0]*l.intensity,l.color[1]*l.intensity,l.color[2]*l.intensity];
+              const lum=0.2126*col[0]+0.7152*col[1]+0.0722*col[2];
+              if(!sun||lum>sun.lum)sun={direction:[dx/dl,dy/dl,dz/dl],color:col,lum};
+            }else if((l.type==='point'||l.type==='spot')&&l.intensity>1e-4&&punctualLights.length<4){
+              // A bounded light that cannot reach any captured surface must
+              // not displace a later local light from the four probe slots.
+              const [x,y,z]=l.position;
+              if(l.range>0&&Math.hypot(Math.max(0,bMinX-x,x-bMaxX),
+                Math.max(0,bMinY-y,y-bMaxY),Math.max(0,bMinZ-z,z-bMaxZ))>=l.range)continue;
+              punctualLights.push({
+                position:l.position,
+                color:[l.color[0]*l.intensity,l.color[1]*l.intensity,l.color[2]*l.intensity],
+                distance:l.range??0,
+                decay:l.decay??2,
+              });
+            }
+          }
+          let csm2=null;
+          if(shadowOwner?.csm3Active&&shadowFrame?.csm3&&shadowSubmitted&&shadowFrame.cascades?.length>=3){
+            try{
+              const sSnap=shadowOwner.sample(device);
+              const c2=shadowFrame.cascades[2];
+              if(sSnap?.view&&c2?.viewProjection){
+                csm2={
+                  view:sSnap.view,
+                  viewProjection:c2.viewProjection,
+                  layer:2,
+                  bias:Math.max(Math.abs(shadowFrame.bias??0),0.002),
+                  normalBias:Math.max(shadowFrame.normalBias??0,0.03),
+                };
+              }
+            }catch{csm2=null;}
+          }
+          const camE=camera.matrixWorld?.elements;
+          const cameraPos=camE?[camE[12],camE[13],camE[14]]:[0,1.5,4];
+          const bg=backgroundScene()?.background;
+          const skyFallback=bg?.isColor?[Math.max(0,bg.r??0),Math.max(0,bg.g??0),Math.max(0,bg.b??0)]:[0.08,0.12,0.18];
+          probeGiScene={
+            cameraPos,
+            sceneBounds:Number.isFinite(bMinX)?{min:[bMinX,bMinY,bMinZ],max:[bMaxX,bMaxY,bMaxZ]}:null,
+            probeMeshes,
+            sceneGeomSig:`${probeMeshes.length}:${sigAcc}`,
+            sun:sun?{direction:sun.direction,color:sun.color}:null,
+            punctualLights,
+            csm2,
+            skyFallback,
+          };
+        }
+        const reflectionProbeAmbientRgb=lastFoldedAmbient?.foldedAmbientRgb
+          ?[ambientRgb[0]+(lastFoldedAmbient.foldedAmbientRgb[0]??0),ambientRgb[1]+(lastFoldedAmbient.foldedAmbientRgb[1]??0),ambientRgb[2]+(lastFoldedAmbient.foldedAmbientRgb[2]??0)]
+          :ambientRgb;
+        const reflectionProbeHemiLights=hemiLights.length>0
+          ?hemiLights
+          :(lastFoldedAmbient&&(lastFoldedAmbient.foldedHemisphereSkyRgb?.some(v=>v>1e-5)||lastFoldedAmbient.foldedHemisphereGroundRgb?.some(v=>v>1e-5))
+            ?[{sky:lastFoldedAmbient.foldedHemisphereSkyRgb,ground:lastFoldedAmbient.foldedHemisphereGroundRgb,direction:lastFoldedAmbient.foldedHemisphereDirection??[0,1,0]}]
+            :hemiLights);
+        if(phase==='opaque'&&transmissionPasses.length)
+          opaqueTransmission={camera,sortState:options.sortState,materialFrame:options.materialFrame,backgroundState:options.backgroundState};
+        lastRenderMetadata={
+          ...(motionFrame?{hasMotionDraws,
+            encodeMotion:streams.size?encoder=>encodeMotionStreams(encoder,streams):null,
+            commitMotion(){
+              for(const entry of streams.values())if(entry.deformer?.presentOutput)entry.saved=entry.deformer.presentOutput();
+              for(const [object,buffer] of motionStreams)if(streams.get(object)?.saved!==buffer){
+                buffer.destroy();motionStreams.delete(object);
+              }
+              presentedMotion=motionFrame;
+            }}:{}),
+          hasTransparentDraws:transparentItems.length>0,
+          hasFixedMrtDraws:opaque.some(it=>!it.program&&!it.nodeProgram),
+          hasNonGbufferDraws:opaque.some(it=>it.program||it.nodeProgram),
+          hasArrayViews:Boolean(arrayViews?.length||programArray),
+          environmentFrame,
+          fogFrame,
+          ambientRgb,
+          hemiLights,
+          reflectionProbeAmbientRgb,
+          reflectionProbeHemiLights,
+          sunDirection:frameSunDirection,
+          contactSources,
+          contactSlots:lighting.contactSlots,
+          continuousLaw:frameContinuousLaw,
+          synthesizedShadowProbe,
+          csm3Shadow,
+          probeGiScene,
+          cameraMatrixWorld:camera.matrixWorld?.elements?Array.from(camera.matrixWorld.elements):null,
+        };
+      }
       // Notify only after hooks and the complete source draw finish. The
       // facade then reads live mip flags before the target owner filters them.
       if(drawCallbacksRan)options.onDrawCallbacks?.();
@@ -2605,7 +3512,7 @@ export async function createGpuThreeScene(device,scene,{
     }finally{
       if(publicRenderer)publicRenderer._programDrawContext=previousDrawContext;
       finishGeometrySubmission?.();
-      busy=false;frameTextures=null;passNodeFrame=null;passBackgroundState=undefined;passMaterialFrame=null;passBatchHistory=null;if(disposed||terminal)release();
+      busy=false;frameTextures=null;passNodeFrame=null;passBackgroundState=undefined;passMaterialFrame=null;passExcludedObjects=null;passBatchHistory=null;if(disposed||terminal)release();
     }
   }
   const bridge=Object.freeze({scene:root,prepare,render,assertNativePrepared,
@@ -2620,6 +3527,7 @@ export async function createGpuThreeScene(device,scene,{
       return entry?renderer.getShader(entry.mesh):null;
     },
     get disposed(){return disposed;},get failed(){return terminal!==null||resourceFailed();},
+    get lastRenderMetadata(){return lastRenderMetadata;},
     get diagnostics(){return Object.freeze({prepareVersion,sourceDraws,logicalDraws,
       drawCalls,geometryCount:geometries.size,geometryBytes:geometryBytes(),
       instanceMeshCount:instances.size,instanceBytes:instanceBytes(),
@@ -2628,7 +3536,23 @@ export async function createGpuThreeScene(device,scene,{
       textures:textureOwner?.diagnostics??null,
       batchHistoryBytes,
       shadowBytes:(shadowOwner?.allocatedBytes??0)+(pendingShadow?.allocatedBytes??0),shadowStats,
+      staging:lastStagingPlan?.provenance??null,
+      hashedAlpha:lastHashedAlphaStats,
       environmentBytes:(environmentOwner?.allocatedBytes??0)+(pendingEnvironment?.allocatedBytes??0)+(autoIblOwner?.allocatedBytes??0)+(pendingAutoIbl?.allocatedBytes??0),
+      autoIbl:(environmentOwner||hasUserEnvironment())?null:(autoIblOwner?Object.freeze({
+        ...autoIblOwner.provenance,
+        ...(lastFoldedAmbient?{
+          foldFlatAmbient:true,
+          foldedLightCount:lastFoldedAmbient.foldedLightCount,
+          isZeroKeyScene:lastFoldedAmbient.isZeroKeyScene,
+          foldedAmbientRgb:lastFoldedAmbient.foldedAmbientRgb,
+          foldedHemisphereSkyRgb:lastFoldedAmbient.foldedHemisphereSkyRgb,
+          foldedHemisphereGroundRgb:lastFoldedAmbient.foldedHemisphereGroundRgb,
+          indirectAlbedoCap:lastFoldedAmbient.indirectAlbedoCap,
+        }:{}),
+        ...(lastContinuousLaw?{continuousLaw:lastContinuousLaw}:{}),
+      }):null),
+      continuousLaw:lastContinuousLaw,
       backgroundBytes:(backgroundOwner?.allocatedBytes??0)+(pendingBackground?.allocatedBytes??0),backgroundPasses,
       colorPasses:backgroundEnabled?backgroundColorPasses:shadowEnabled||environmentEnabled||fogEnabled?(renderer?.colorPassCount??0):null,
       bundles:renderer?.bundleDiagnostics??null});},
@@ -2639,13 +3563,13 @@ export async function createGpuThreeScene(device,scene,{
     // Source validation precedes even the renderer's uniform allocation.
     signal?.addEventListener('abort',onAbort,{once:true});if(signal?.aborted)onAbort();live();
     scanWithShadowRoute();
-    const construction=createGpuAnimationRenderer(device,{...renderOptions,textureTransforms,alphaMaps,alphaTextureComponent:programRoute()?'g':'r',clipping:clippingEnabled,...(backgroundEnabled?{format:renderOptions.format??'rgba8unorm',sampleCount:renderOptions.sampleCount??1}:{}),...(shadowEnabled?{shadows:true}:{}),...(environmentEnabled?{environment:true}:{}),...(fogEnabled?{fog:true}:{}),indirectLights:true,threeLights:true,maxMeshes:2*maxBindings}).then(value=>{
+    const construction=createGpuAnimationRenderer(device,{...renderOptions,textureTransforms,alphaMaps,alphaTextureComponent:programRoute()?'g':'r',clipping:clippingEnabled,...(backgroundEnabled?{format:renderOptions.format??'rgba8unorm',sampleCount:renderOptions.sampleCount??1}:{}),...(shadowEnabled?{shadows:true,...(shadowCsm3?{shadowMode:'csm3'}:shadowSpotLayers?{shadowMode:'spots'}:{})}:{}),...(environmentEnabled?{environment:true}:{}),...(fogEnabled?{fog:true}:{}),indirectLights:true,threeLights:true,maxMeshes:2*maxBindings}).then(value=>{
       if(disposed||terminal){value.dispose();throw terminal??new ThreeSceneError('DISPOSED','Source scene is disposed');}
       renderer=shadowEnabled?shadowApi.withThreeShadowReceivers(value,renderOptions.maxDraws??1024):value;
       if(environmentEnabled)renderer=environmentApi.withThreeEnvironmentReceivers(renderer,renderOptions.maxDraws??1024);
       if(fogEnabled)renderer=fogApi.withThreeFogReceivers(renderer,renderOptions.maxDraws??1024);
       return renderer;
     });
-    await Promise.race([construction,stopped]);live();await prepare({...(initialOverride===undefined?{}:{overrideMaterial:initialOverride}),nodeFrame:initialNodeFrame,backgroundState:initialBackgroundState,materialFrame:initialMaterialFrame});return bridge;
+    await Promise.race([construction,stopped]);live();await prepare({...(initialOverride===undefined?{}:{overrideMaterial:initialOverride}),nodeFrame:initialNodeFrame,backgroundState:initialBackgroundState,materialFrame:initialMaterialFrame,excludedObjects:initialExcludedObjects});return bridge;
   }catch(error){disposed=true;release();throw error;}
 }

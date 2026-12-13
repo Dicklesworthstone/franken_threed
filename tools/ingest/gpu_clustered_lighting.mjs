@@ -8,9 +8,8 @@
  *   `dimX * dimY * dimZ` (default `16 x 9 x 24 = 3,456`) logarithmic-Z frustum grid.
  * - Pass 2 (`CLUSTER_ASSIGN_LIGHTS_WGSL`): Culls up to 1,024+ punctual lights
  *   in parallel against every cluster AABB, emitting compact per-cluster index
- *   ranges plus a guaranteed `overflow_indices` spill buffer whenever a cluster
- *   exceeds `maxLightsPerCluster` — fulfilling Plan §8.4's zero-dropped-lights
- *   honesty invariant.
+ *   ranges and marking overflow. The forward shader uses the complete ordered
+ *   list for a spilled cell. The standalone kernel also records a spill bitmap.
  * - `ShadowAtlasCache`: Deterministic static/dynamic tile dirty-tracker that
  *   skips re-rasterizing static shadow casters when neither the light nor static
  *   casters changed, while always updating dynamic tiles.
@@ -34,7 +33,7 @@ export function packClusteredLights(lights) {
     f32[base + 0] = l.viewPosition[0];
     f32[base + 1] = l.viewPosition[1];
     f32[base + 2] = l.viewPosition[2];
-    f32[base + 3] = Math.max(l.range ?? 10.0, 0.001);
+    f32[base + 3] = l.range === 0 ? 0 : Math.max(l.range ?? 10.0, 0.001);
     // vec4 1: color * intensity (rgb), type (1=point, 2=spot)
     const intensity = l.intensity ?? 1.0;
     f32[base + 4] = (l.color?.[0] ?? 1.0) * intensity;
@@ -204,7 +203,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 /**
  * Pass 2: Parallel light-to-cluster assignment with exact overflow spill buffer.
  * Zero lights are ever silently dropped: any light exceeding `maxPerCluster` or
- * `maxTotalIndices` is deduplicated into `overflow_light_bitmap` / `overflow_indices`.
+ * `maxTotalIndices` is deduplicated into `overflow_bitmap`.
  */
 export const CLUSTER_ASSIGN_LIGHTS_WGSL = /* wgsl */ `
 ${CLUSTER_SHARED_WGSL}
@@ -239,7 +238,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   for (var li: u32 = 0u; li < light_count; li = li + 1u) {
     let light = lights[li];
-    if (sphere_intersects_aabb(light.pos_range.xyz, light.pos_range.w, aabb)) {
+    // A zero radius denotes a global light, including unbounded punctual lights.
+    if (light.pos_range.w == 0.0 || sphere_intersects_aabb(light.pos_range.xyz, light.pos_range.w, aabb)) {
       if (local_count < max_per_cluster) {
         local_list[local_count] = li;
         local_count = local_count + 1u;
@@ -310,6 +310,107 @@ fn f3d_cluster_index(frag_xy: vec2<f32>, linear_depth: f32, params: ClusterUnifo
   return tz * (params.grid_dims.x * params.grid_dims.y) + ty * params.grid_dims.x + tx;
 }
 `;
+
+export const FORWARD_LIGHTS = 64;
+const CELLS = CLUSTER_DEFAULT_DIMS.x * CLUSTER_DEFAULT_DIMS.y * CLUSTER_DEFAULT_DIMS.z;
+const PER_CELL = 32, MAX_INDICES = CELLS * PER_CELL;
+const UNIFORM = 64, STORAGE = 128, COPY_DST = 8, FRAGMENT = 2;
+// In assignment binding order. Only the bitmap, counters and upload targets
+// require COPY_DST (clearBuffer or queue.writeBuffer).
+const GRID_BUFFERS = [
+  ["params", CLUSTER_UNIFORMS_BYTES, UNIFORM | COPY_DST],
+  ["aabbs", CELLS * 32, STORAGE],
+  ["bounds", FORWARD_LIGHTS * CLUSTER_GPU_LIGHT_BYTES, STORAGE | COPY_DST],
+  ["headers", CELLS * 16, STORAGE],
+  ["indices", MAX_INDICES * 4, STORAGE],
+  ["overflow", Math.ceil(FORWARD_LIGHTS / 32) * 4, STORAGE | COPY_DST],
+  ["counters", 16, STORAGE | COPY_DST],
+];
+export const FORWARD_GRID_BYTES = GRID_BUFFERS.reduce((sum, [, size]) => sum + size, 0);
+export const FORWARD_MAX_BUFFER_BYTES = Math.max(...GRID_BUFFERS.map(([, size]) => size));
+
+export function forwardClusterWgsl(group) {
+  return /* wgsl */ `${CLUSTER_SHARED_WGSL}
+${CLUSTERED_LIGHTING_LOOKUP_WGSL}
+@group(${group}) @binding(9) var<uniform> grid: ClusterUniforms;
+@group(${group}) @binding(10) var<storage, read> cells: array<ClusterHeader>;
+@group(${group}) @binding(11) var<storage, read> cell_indices: array<u32>;
+
+fn forward_cell(position: vec3<f32>) -> ClusterHeader {
+  // Reconstruct the grid coordinates from the actual shaded position. No
+  // dependency on the framebuffer origin, viewport, jitter or camera FOV.
+  let p = vec4<f32>(position, 1.0);
+  let depth = -dot(lighting.view_z, p);
+  let full = ClusterHeader(0u, u32(lighting.light_params.x), 1u, 0u);
+  if (!(depth >= grid.depth_params.x && depth <= grid.depth_params.y)) { return full; }
+  let xy = vec2<f32>(dot(lighting.view_x, p), -dot(lighting.view_y, p));
+  let uv = xy / (2.0 * depth * grid.viewport_fov.zw) + 0.5;
+  if (!(all(uv >= vec2<f32>(0.0)) && all(uv <= vec2<f32>(1.0)))) { return full; }
+  let cell = cells[f3d_cluster_index(uv * grid.viewport_fov.xy, depth, grid)];
+  if (cell.overflowed != 0u) { return full; }
+  return cell;
+}
+`;
+}
+
+// Owned by the scene's lighting allocation. The shader and the culler share
+// light IDs even for ambient, directional and unbounded lights.
+export function createForwardClusters(device, allocate) {
+  const buffers = GRID_BUFFERS.map(([label, size, usage]) =>
+    allocate(device.createBuffer({label: `f3d-cluster-${label}`, size, usage}), size));
+  const [params, , bounds, headers, indices, bitmap, counters] = buffers;
+  const uniforms = new Uint32Array(packClusterUniforms({width: 1, height: 1, fovYRadians: Math.PI / 2,
+    maxLightsPerCluster: PER_CELL, maxTotalIndices: MAX_INDICES, maxOverflowLights: FORWARD_LIGHTS}));
+  const spheres = new Float32Array(bounds.size / 4);
+  function stage(label, code, resources) {
+    const pipeline = device.createComputePipeline({label, layout: "auto",
+      compute: {module: device.createShaderModule({label, code}), entryPoint: "main"}});
+    const group = device.createBindGroup({layout: pipeline.getBindGroupLayout(0),
+      entries: resources.map((buffer, binding) => ({binding, resource: {buffer}}))});
+    return encoder => {
+      const pass = encoder.beginComputePass({label});
+      pass.setPipeline(pipeline);
+      pass.setBindGroup(0, group);
+      pass.dispatchWorkgroups(Math.ceil(CELLS / 64));
+      pass.end();
+    };
+  }
+  const build = stage("f3d-cluster-build", CLUSTER_BUILD_AABB_WGSL, buffers.slice(0, 2));
+  const assign = stage("f3d-cluster-assign", CLUSTER_ASSIGN_LIGHTS_WGSL, buffers);
+  return {
+    layoutEntries: ["uniform", "read-only-storage", "read-only-storage"].map((type, i) =>
+      ({binding: 9 + i, visibility: FRAGMENT, buffer: {type}})),
+    entries: [params, headers, indices].map((buffer, i) => ({binding: 9 + i, resource: {buffer}})),
+    encode(encoder, packet) {
+      const view = 8 + FORWARD_LIGHTS * 16;
+      const count = uniforms[12] = packet[4];
+      // Frobenius norm bounds stretch even with scaled or sheared camera parents.
+      const scale = Math.hypot(packet[view], packet[view+1], packet[view+2],
+        packet[view+4], packet[view+5], packet[view+6], packet[view+8], packet[view+9], packet[view+10]);
+      for (let i = 0; i < count; i++) {
+        const dst = i * 16, src = dst + 8, range = packet[src + 11];
+        spheres[dst + 3] = 0;
+        if (!(range > 0)) continue;
+        let magnitude = 1 + range * scale;
+        for (let row = 0; row < 3; row++) {
+          const v = view + row * 4;
+          const x = packet[v] * packet[src], y = packet[v+1] * packet[src+1], z = packet[v+2] * packet[src+2];
+          spheres[dst + row] = x + y + z + packet[v+3];
+          magnitude += Math.abs(x) + Math.abs(y) + Math.abs(z) + Math.abs(packet[v+3]);
+        }
+        // Expand for f32 cancellation, slice rounding and cell boundaries.
+        const radius = Math.fround(range * scale + magnitude * 1e-4);
+        if (Number.isFinite(radius)) spheres[dst + 3] = radius;
+      }
+      device.queue.writeBuffer(params, 0, uniforms);
+      device.queue.writeBuffer(bounds, 0, spheres, 0, count * 16);
+      encoder.clearBuffer(bitmap);
+      encoder.clearBuffer(counters);
+      build(encoder);
+      assign(encoder);
+    },
+  };
+}
 
 /**
  * Split Static/Dynamic Shadow Atlas Dirty-Cache Controller.

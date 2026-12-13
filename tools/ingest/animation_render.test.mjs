@@ -417,6 +417,33 @@ test("scissored MRT clears write every attachment and preserve each submitted cl
   await r.whenIdle(); r.dispose();
 });
 
+test("opaque MRT completion follows the presentation submit and propagates its failure", async () => {
+  const d = deviceSpy();
+  Object.assign(d.limits, {maxColorAttachments: 8, maxColorAttachmentBytesPerSample: 64});
+  const r = await createGpuAnimationRenderer(d, {
+    colorFormats: Array(5).fill("rgba8unorm"), mrtGbuffer: {mode: "core", deferredIndirect: false},
+  });
+  const colorViews = Array.from({length: 5}, () => ({}));
+  const input = frame([], {colorView: colorViews[0], colorViews});
+  const done = deferred();
+  let pending, settled = false;
+  r.render(input, encoder => { pending = encoder; return done.promise; });
+  const idle = r.whenIdle().then(() => { settled = true; });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(settled, false);
+  assert.equal(d.submissions.length, 0);
+  d.queue.submit([pending.finish()]);
+  done.resolve();
+  await idle;
+  assert.equal(settled, true);
+  const failure = new Error("presentation failed");
+  r.render(input, () => Promise.reject(failure));
+  await assert.rejects(r.whenIdle(), error => error === failure);
+  assert.equal(r.failed, true);
+  assert.equal(d.submissions.length, 1);
+  r.dispose();
+});
+
 test("MRT attachment shape and device limits reject before frame writes or submissions", async () => {
   const d = deviceSpy(); Object.assign(d.limits, {maxColorAttachments: 2, maxColorAttachmentBytesPerSample: 16});
   await assert.rejects(createGpuAnimationRenderer(d, {colorFormats: ["rgba8unorm", "rgba16float", "rgba8unorm"]}), code("GPU_TARGET_LIMIT"));

@@ -12,6 +12,7 @@ import {
 } from './gpu_hiz_ssr.mjs';
 import {
   SSGI_BITMASK_HALF_RES_WGSL,
+  SSGI_BITMASK_UNIFORM_BYTES,
   SSGI_TEMPORAL_ACCUM_WGSL,
   packSsgiBitmaskUniforms,
 } from './gpu_xegtao.mjs';
@@ -25,6 +26,8 @@ import {
   TEX_MRT_COMPOSITE_WGSL,
   TEX_TSR_TAA_RESOLVE_WGSL,
   FUSED_FINAL_OUTPUT_WGSL,
+  FUSED_OUTPUT_UNIFORM_BYTES,
+  packFusedOutputUniforms,
 } from './gpu_texture_visual_pipeline.mjs';
 import {launchChromeWebGpuSession} from '../../tests/e2e/webgpu_renderer/chrome_gpu_verify.mjs';
 
@@ -104,14 +107,24 @@ test('SPD 4-mip Hi-Z pyramid, half-res SSR bilateral upsample, zero-ingress text
           layout: 'auto',
           compute: { module: device.createShaderModule({ code: p.spdWgsl }), entryPoint: 'main' },
         });
-        async function testSpd(w, h, px, py, pillarZ) {
+        const contactPipe = await device.createComputePipelineAsync({
+          layout: 'auto', compute: {module: device.createShaderModule({code: p.contactWgsl}), entryPoint: 'main'},
+        });
+        async function testSpd(w, h, px, py, pillarZ, probe = null) {
+          const {lamp, owner = null, strip, distance = 14, radius = 0, offset = 1} = probe ?? {};
           const src = new Float32Array(w * h).fill(20.0);
-          src[py * w + px] = pillarZ;
+          if (probe?.clutter) src.fill(pillarZ, (py - 1) * w, py * w);
+          if (strip?.length === 3) {
+            // End the receiver at the probe column. A receding ray would
+            // otherwise intersect the receiver itself before the pillar.
+            for (let y = 0; y < h; y++) src.fill(100, y * w + px - 13, (y + 1) * w);
+          }
+          src.fill(pillarZ, py * w + px - radius, py * w + px + radius + 1);
           const m1W = Math.max(w >> 1, 1), m1H = Math.max(h >> 1, 1);
           const m2W = Math.max(m1W >> 1, 1), m2H = Math.max(m1H >> 1, 1);
           const m3W = Math.max(m1W >> 2, 1), m3H = Math.max(m1H >> 2, 1);
           const m4W = Math.max(m1W >> 3, 1), m4H = Math.max(m1H >> 3, 1);
-          const mkR32 = (tw, th, usage) => device.createTexture({ size: [tw, th, 1], format: 'r32float', usage });
+          const mkR32 = (tw, th, usage) => device.createTexture({ size: [tw, th, 1], format: 'r32float', usage: usage | GPUTextureUsage.TEXTURE_BINDING });
           const t0 = mkR32(w, h, GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST);
           const t1 = mkR32(m1W, m1H, GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC);
           const t2 = mkR32(m2W, m2H, GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC);
@@ -131,7 +144,7 @@ test('SPD 4-mip Hi-Z pyramid, half-res SSR bilateral upsample, zero-ingress text
               { binding: 5, resource: t4.createView() },
             ],
           });
-          const read1 = device.createBuffer({ size: 256 * m1H, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+          const read1 = device.createBuffer({ size: strip ? 512 * h : 256 * m1H, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
           const read4 = device.createBuffer({ size: 256 * m4H, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
           const enc = device.createCommandEncoder();
           const pass = enc.beginComputePass();
@@ -148,11 +161,95 @@ test('SPD 4-mip Hi-Z pyramid, half-res SSR bilateral upsample, zero-ingress text
           for (let y = 0; y < m1H; y++) for (let x = 0; x < m1W; x++) min1 = Math.min(min1, d1[y * 64 + x]);
           for (let y = 0; y < m4H; y++) for (let x = 0; x < m4W; x++) min4 = Math.min(min4, d4[y * 64 + x]);
           read1.unmap(); read4.unmap();
+          let contact;
+          if (probe) {
+            // The default orthographic case advances one pixel per step
+            // with a blocker on the unpaired right edge of an odd viewport.
+            const params = new Float32Array(20 + 64 * 4);
+            params.set([w, h, 1/w, 1/h, 1.65, 1.65, .1, 100, 1, 0, 0, 1.6]);
+            if (lamp) params.set(lamp, 8);
+            if (strip) params.set([strip[0], -strip[1], strip[2] ?? 0], 8);
+            new Uint32Array(params.buffer)[12] = owner !== null ? 10 : lamp ? 6 : 2;
+            if (strip?.length === 3) {
+              params[4] = params[5] = 1.65 / 20;
+              new Uint32Array(params.buffer)[12] = 0;
+            }
+            new Uint32Array(params.buffer)[14] = 64;
+            params[16] = .08;
+            params.set([.95, 0, -20, 1, 1, 0, 0, 0], 20);
+            params.set([1.8, 0, -20, 1], 20 + 63 * 4);
+            const flags = device.createTexture({size: [w,h], format: 'rg8unorm',
+              usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST});
+            if (owner !== null) {
+              const labels = new Uint8Array(w*h*2);
+              for (let i = 0; i < labels.length; i += 2) labels[i] = owner;
+              device.queue.writeTexture({texture: flags}, labels, {bytesPerRow: w*2}, [w,h]);
+            }
+            const uniform = device.createBuffer({size: params.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST});
+            device.queue.writeBuffer(uniform, 0, params);
+            const out = mkR32(w, h, GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC);
+            const group = device.createBindGroup({layout: contactPipe.getBindGroupLayout(0),
+              entries: [{binding: 0, resource: {buffer: uniform}}, ...[t0, out, t1, t2, t3, t4, flags]
+                .map((tex, i) => ({binding: i + 1, resource: tex.createView()}))]});
+            const e = device.createCommandEncoder(), cs = e.beginComputePass();
+            cs.setPipeline(contactPipe); cs.setBindGroup(0, group);
+            cs.dispatchWorkgroups(Math.ceil(w / 8), Math.ceil(h / 8)); cs.end();
+            const origin = strip ? [0, 0] : [px - distance, py];
+            e.copyTextureToBuffer({texture: out, origin}, {buffer: read1, bytesPerRow: strip ? 512 : 256}, strip ? [w,h] : [1,offset+1]);
+            device.queue.submit([e.finish()]);
+            await read1.mapAsync(GPUMapMode.READ);
+            const visibility = new Float32Array(read1.getMappedRange());
+            contact = [visibility[0], visibility[64]];
+            if (offset > 1) contact.push(visibility[offset * 64]);
+            if (strip) {
+              const [dx, dy] = strip;
+              contact = Array.from({length: 48}, (_, i) => {
+                const hit = (py - Math.round((i + 1) * dy)) * 128 + px - Math.round((i + 1) * dx);
+                return [visibility[hit], visibility[hit + (Math.abs(dx) === 1 ? 128 : 1)]];
+              });
+            }
+            read1.unmap(); uniform.destroy(); out.destroy(); flags.destroy();
+          }
           for (const r of [t0, t1, t2, t3, t4, u, read1, read4]) r.destroy();
-          return { min1, min4 };
+          return { min1, min4, contact };
         }
         const spdPot = await testSpd(32, 32, 3, 5, 1.5);
         const spdNpot = await testSpd(33, 33, 32, 32, 2.0);
+        const {contact} = await testSpd(33, 33, 32, 16, 19.95, {});
+        // Receiver (.2, 0, -20), pillar at x=1.6. Only the first lamp
+        // reaches through the pillar. The next two stop short or turn away.
+        const lamps = [];
+        for (const lamp of [[1.8, 0, -20], [.95, 0, -20], [.2, 1.6, -20]])
+          lamps.push((await testSpd(33, 33, 32, 16, 19.95, {lamp})).contact[0]);
+        const indexed = [];
+        for (const owner of [1, 2, 64, 128 + 64, 65, 0, 255])
+          indexed.push((await testSpd(33, 33, 32, 16, 19.95, {owner})).contact[0]);
+
+        // The same contact length projects to 48 pixels here. A single
+        // texel must occlude every receiver along its strip, across tile
+        // boundaries, without spreading onto the adjacent parallel strip.
+        const strips = [];
+        for (const strip of [[1,0], [-1,0], [0,1], [0,-1], [1,1], [-1,1], [1,-.4], [-.4,1]])
+          strips.push((await testSpd(99, 99, 49, 49, 19.95, {strip})).contact);
+        // Row 48 poisons every coarse minimum along row 49. Even when
+        // the cell budget runs out, the original trace must still reach
+        // a three-pixel blocker at distance 39 and leave row 50 clear.
+        const clutter = (await testSpd(99, 99, 49, 49, 19.95, {distance: 39, radius: 1, clutter: true})).contact;
+        // At 30 pixels per view unit the ray from x=-14/30 reaches
+        // x=0 after 14*sqrt(5)/30 units. The ray depth there is 20 ± 28/30.
+        const perspective = [];
+        for (const dz of [-2, 2]) {
+          const z = 20 - dz * 14/30;
+          const {contact} = await testSpd(99, 99, 49, 49, z - .04, {strip: [1,0,dz]});
+          perspective.push(contact[13]);
+        }
+        // A three-pixel bar is 24 pixels away. Only the lamp on
+        // the far side reaches it. Both rays project longer than 16 pixels.
+        // A point light converges at row 49, so the neighboring ray also
+        // crosses the bar. Row 53 stays a full pixel clear at the bar.
+        const beyond = [];
+        for (const x of [-.1, .3])
+          beyond.push((await testSpd(99, 99, 49, 49, 19.95, {lamp: [x,0,-20], distance: 24, radius: 1, offset: 4})).contact);
 
         // 2. Full Zero-Ingress Texture-Native Pipeline: 1:1 (64x64) AND TSR 0.75x (48x36 -> 64x48)
         const pipe = await createGpuTextureVisualPipeline(device, { visualPreset: 'cinematic', outputFormat: 'rgba8unorm' });
@@ -198,6 +295,40 @@ test('SPD 4-mip Hi-Z pyramid, half-res SSR bilateral upsample, zero-ingress text
           });
           device.queue.submit([enc.finish()]);
         }
+
+        // A third use also exercises wraparound of the two history slots.
+        async function renderBatch(combined, pipeline = pipe) {
+          const read = device.createBuffer({
+            size: 3 * 256 * 64, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+          });
+          let enc = device.createCommandEncoder();
+          for (let i = 0; i < 3; i++) {
+            pipeline.executeTextureFrame(enc, {
+              colorTexture: src64.colorTex, depthTexture: src64.depthTex, targetTexture: dst64,
+              frameIndex: 8, resetHistory: true, exposure: [0.25, 2, 1][i], near: i ? 1 : 0.1,
+              sunDirection: [[0, 1, 0], [1, .1, 0], [0, .3, 1]][i], far: [10, 100, 30][i],
+              rcasSharpness: i ? 0.5 : 0, applyDither: false, enableMotionBlur: true,
+            });
+            enc.copyTextureToBuffer({texture: dst64}, {buffer: read, offset: i * 256 * 64, bytesPerRow: 256}, [64, 64, 1]);
+            if (!combined && i < 2) {
+              device.queue.submit([enc.finish()]);
+              enc = device.createCommandEncoder();
+            }
+          }
+          device.queue.submit([enc.finish()]);
+          await read.mapAsync(GPUMapMode.READ);
+          const pixels = new Uint8Array(read.getMappedRange()).slice();
+          read.unmap();
+          read.destroy();
+          return pixels;
+        }
+        const separate = await renderBatch(false), combined = await renderBatch(true);
+        const inline = await createGpuTextureVisualPipeline(device, {visualPreset: 'cinematic', sampleCount: 1});
+        const inlineBatch = await renderBatch(true, inline);
+        inline.dispose();
+        const inlineDiffBytes = inlineBatch.reduce((n, byte, i) => n + Number(byte !== separate[i]), 0);
+        const distinct = separate[0] < separate[2 * 256 * 64] && separate[2 * 256 * 64] < separate[256 * 64];
+        const batchDiffBytes = combined.reduce((n, byte, i) => n + Number(byte !== separate[i]), 0);
 
         // B. TSR 0.75x Render Scaling (48x36 internal -> 64x48 output!)
         const srcTsr = makeColorAndDepth(48, 36);
@@ -245,6 +376,14 @@ test('SPD 4-mip Hi-Z pyramid, half-res SSR bilateral upsample, zero-ingress text
         return {
           spdPot,
           spdNpot,
+          contact,
+          lamps,
+          indexed,
+          strips,
+          clutter,
+          perspective,
+          beyond,
+          distinct, batchDiffBytes, inlineDiffBytes,
           res64Scale: res64.renderScale,
           res64Passes: res64.passesDispatched,
           res64ZeroIngress: res64.zeroStorageIngress,
@@ -256,16 +395,37 @@ test('SPD 4-mip Hi-Z pyramid, half-res SSR bilateral upsample, zero-ingress text
           oomErr: oomErr ? oomErr.message : null,
         };
       }`,
-      {baseUrl: server.baseUrl, spdWgsl: SPD_HIZ_DEPTH_PYRAMID_WGSL},
+      {baseUrl: server.baseUrl, spdWgsl: SPD_HIZ_DEPTH_PYRAMID_WGSL, contactWgsl: TEX_CONTACT_SHADOWS_WGSL},
     );
 
     assert.equal(gpuRes.ok, true, JSON.stringify(gpuRes));
     const r = gpuRes.result;
     assert.equal(r.valErr, null, `WebGPU validation error: ${r.valErr}`);
     assert.equal(r.oomErr, null, `WebGPU OOM error: ${r.oomErr}`);
+    assert.equal(r.distinct, true, 'separate submissions must show each exposure change');
+    assert.equal(r.batchDiffBytes, 0, 'combined submission must preserve all three complete images');
+    assert.equal(r.inlineDiffBytes, 0, 'inline depth must preserve all three materialized-depth images');
     // SPD 4-mip conservative min-depth exactness (POT & NPOT border!)
     assert.ok(Math.abs(r.spdPot.min1 - 1.5) < 1e-4 && Math.abs(r.spdPot.min4 - 1.5) < 1e-4, `POT SPD wrong: ${JSON.stringify(r.spdPot)}`);
     assert.ok(Math.abs(r.spdNpot.min1 - 2.0) < 1e-4 && Math.abs(r.spdNpot.min4 - 2.0) < 1e-4, `NPOT SPD wrong: ${JSON.stringify(r.spdNpot)}`);
+    assert.ok([13/16, 14/16].includes(r.contact[0]) && r.contact[1] === 1, `Thin pillar and clear neighbor: ${r.contact}`);
+    assert.deepEqual(r.lamps, [r.contact[0], 1, 1], 'contact rays must stop at the light');
+    assert.deepEqual(r.indexed, [1, r.contact[0], r.contact[0], r.contact[0], 1, 1, 1],
+      'source IDs survive reactivity, mixed or absent sources cannot shadow combined light');
+    for (const [i, strip] of r.strips.entries()) {
+      // Project the 48-pixel ray onto its major axis. Ignore the partially
+      // covered endpoint, but require a clear ray beyond it.
+      const length = Math.floor(48 / Math.hypot(1, i < 4 ? 0 : i < 6 ? 1 : .4));
+      const missed = strip.slice(0, length).flatMap(([hit], j) => hit < 1 ? [] : [j + 1]);
+      assert.deepEqual(missed, [], `one-pixel blocker missed along strip ${i} at distances ${missed}`);
+      assert.ok(strip.every(([, clear]) => clear === 1), `shadow spread onto neighbor of strip ${i}`);
+      assert.ok(strip.slice(length + 1).every(([hit]) => hit === 1), `strip ${i} exceeded light reach`);
+    }
+    assert.ok(r.clutter[0] < 1 && r.clutter[1] === 1, `foreground beside the ray hid its tail: ${r.clutter}`);
+    assert.deepEqual(r.perspective, [[10/16, 1], [10/16, 1]], 'projected strips must interpolate ray depth at the blocker');
+    assert.deepEqual(r.beyond[0], [1, 1, 1], 'projected sampling must stop before a blocker beyond the lamp');
+    const [center, neighbor, outside] = r.beyond[1];
+    assert.ok(center < 1 && neighbor < 1 && outside === 1, `long rays must keep their reach: ${r.beyond}`);
     // Zero ingress / zero blit & TSR 0.75x scale
     assert.equal(r.res64ZeroIngress, true);
     assert.equal(r.res64ZeroBlit, true);
@@ -345,12 +505,14 @@ test('Half-Res Visibility-Bitmask SSGI produces genuine red color bleed onto adj
         const hdrTex = device.createTexture({ size: [w, h, 1], format: 'rgba16float', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
         const depTex = device.createTexture({ size: [w, h, 1], format: 'r32float', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
         const normTex = device.createTexture({ size: [w, h, 1], format: 'rgba16float', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+        const velTex = device.createTexture({ size: [w, h, 1], format: 'rgba16float', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
         const outTex = device.createTexture({ size: [hw, hh, 1], format: 'rgba16float', usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC });
         device.queue.writeTexture({ texture: hdrTex }, hdr16, { bytesPerRow: w * 8 }, [w, h, 1]);
         device.queue.writeTexture({ texture: depTex }, depth, { bytesPerRow: w * 4 }, [w, h, 1]);
         device.queue.writeTexture({ texture: normTex }, norm16, { bytesPerRow: w * 8 }, [w, h, 1]);
+        device.queue.writeTexture({ texture: velTex }, new Uint16Array(w * h * 4), { bytesPerRow: w * 8 }, [w, h, 1]);
 
-        const uBuf = device.createBuffer({ size: 64, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+        const uBuf = device.createBuffer({ size: p.uBytes.length, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
         device.queue.writeBuffer(uBuf, 0, new Uint8Array(p.uBytes));
         const bg = device.createBindGroup({
           layout: pipe.getBindGroupLayout(0),
@@ -361,6 +523,7 @@ test('Half-Res Visibility-Bitmask SSGI produces genuine red color bleed onto adj
             { binding: 3, resource: normTex.createView() },
             { binding: 4, resource: sampler },
             { binding: 5, resource: outTex.createView() },
+            { binding: 6, resource: velTex.createView() },
           ],
         });
         const readBuf = device.createBuffer({ size: 256 * hh, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
@@ -400,7 +563,7 @@ test('Half-Res Visibility-Bitmask SSGI produces genuine red color bleed onto adj
           }
         }
         readBuf.unmap();
-        for (const r of [hdrTex, depTex, normTex, outTex, uBuf, readBuf]) r.destroy();
+        for (const r of [hdrTex, depTex, normTex, velTex, outTex, uBuf, readBuf]) r.destroy();
         return {
           cornerGi: [cornerR / cornerN, cornerG / cornerN, cornerB / cornerN],
           cornerAo: cornerAo / cornerN,
@@ -419,5 +582,337 @@ test('Half-Res Visibility-Bitmask SSGI produces genuine red color bleed onto adj
       `Corner AO (${cornerAo}) should be measurably darker than open wall (${openAo})`);
   } finally {
     await session.close();
+  }
+});
+
+test('F3D-VQ2.1 regressions on live Apple Metal-3 GPU: TSR unjitter cancels +j shift, fo_rcas sharpens LDR & HDR safely, and ortho+setViewOffset stays zero-velocity across resize', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'f3d-vq21-'));
+  const entry = path.join(tmp, 'app.mjs');
+  fs.writeFileSync(entry, 'export const mode = "studio";\n', 'utf8');
+  const outDir = path.join(tmp, 'built');
+  await buildApplication(entry, outDir, {visualPreset: 'studio'});
+
+  const server = await serveDirCors(outDir);
+  const session = await launchChromeWebGpuSession();
+  try {
+    const gpuRes = await session.runGpuScript(
+      `async ({ device }, p) => {
+        const { createGpuTextureVisualPipeline } = await import(p.baseUrl + '/f3d_visual/gpu_texture_visual_pipeline.mjs');
+        device.pushErrorScope('validation');
+
+        function f32ToF16(val) {
+          const f = new Float32Array([val]);
+          const u = new Uint32Array(f.buffer)[0];
+          const sign = (u >> 16) & 0x8000;
+          const exp = ((u >> 23) & 0xff) - 127 + 15;
+          const mant = (u >> 13) & 0x03ff;
+          if (exp <= 0) return sign;
+          if (exp >= 31) return sign | 0x7c00;
+          return sign | (exp << 10) | mant;
+        }
+        function f16ToF32(hVal) {
+          const s = (hVal & 0x8000) ? -1 : 1;
+          const e = (hVal >> 10) & 0x1f;
+          const m = hVal & 0x03ff;
+          if (e === 0) return s * Math.pow(2, -14) * (m / 1024);
+          if (e === 31) return m ? NaN : s * Infinity;
+          return s * Math.pow(2, e - 15) * (1 + m / 1024);
+        }
+
+        const sampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear' });
+
+        // 1. 1-Frame Vertical-Edge Jitter Cancellation Test (proving 2j doubled-jitter bug is fixed!)
+        // True image: linear ramp I_true(x) = clamp((x - 6.0) / 4.0, 0, 1).
+        // Under three_scene.mjs:1709 clip shift (+jx, +jy) = (+0.25, 0) px in WebGPU UV space,
+        // rendered content shifts RIGHT by +0.25 px: I_jittered(x) = I_true(x - 0.25).
+        // Sampling at unjitter_uv = uv + (+0.25 / W) MUST recover I_true(x) exactly!
+        const W = 16, H = 16;
+        const jx = 0.25;
+        const tsrPipe = await device.createComputePipelineAsync({
+          layout: 'auto',
+          compute: { module: device.createShaderModule({ code: p.tsrWgsl }), entryPoint: 'main' },
+        });
+        const jit16 = new Uint16Array(W * H * 4);
+        const trueAt = x => Math.max(0, Math.min(1, (x - 6.0) / 4.0));
+        for (let y = 0; y < H; y++) {
+          for (let x = 0; x < W; x++) {
+            const v = trueAt(x - jx);
+            const i = (y * W + x) * 4;
+            const h = f32ToF16(v);
+            jit16[i] = h; jit16[i + 1] = h; jit16[i + 2] = h; jit16[i + 3] = f32ToF16(1.0);
+          }
+        }
+        const curTex = device.createTexture({ size: [W, H, 1], format: 'rgba16float', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+        const histTex = device.createTexture({ size: [W, H, 1], format: 'rgba16float', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+        const maskTex = device.createTexture({ size: [W, H, 1], format: 'r8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+        const depthDilTex = device.createTexture({ size: [W, H, 1], format: 'r32float', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+        const velTex = device.createTexture({ size: [W, H, 1], format: 'rgba16float', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+        const resTex = device.createTexture({ size: [W, H, 1], format: 'rgba16float', usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC });
+        device.queue.writeTexture({ texture: curTex }, jit16, { bytesPerRow: W * 8 }, [W, H, 1]);
+        device.queue.writeTexture({ texture: velTex }, new Uint16Array(W * H * 4), { bytesPerRow: W * 8 }, [W, H, 1]);
+        const uTsr = device.createBuffer({ size: 64, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+        const tb = new ArrayBuffer(64);
+        const tu = new Uint32Array(tb), tf = new Float32Array(tb);
+        tu[0] = W; tu[1] = H; tu[2] = W; tu[3] = H; tu[4] = 0; tu[5] = 1; // reset_history = 1
+        tf[6] = 0.06; tf[7] = 0.22; tf[8] = 1.25; tf[9] = jx; tf[10] = 0.0;
+        tu[12] = W; tu[13] = H; tu[14] = 0; tu[15] = 0;
+        device.queue.writeBuffer(uTsr, 0, tb);
+        const bgTsr = device.createBindGroup({
+          layout: tsrPipe.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: uTsr } },
+            { binding: 1, resource: curTex.createView() },
+            { binding: 2, resource: histTex.createView() },
+            { binding: 3, resource: velTex.createView() },
+            { binding: 4, resource: sampler },
+            { binding: 5, resource: resTex.createView() },
+            { binding: 6, resource: maskTex.createView() },
+            { binding: 7, resource: depthDilTex.createView() },
+          ],
+        });
+        const readTsr = device.createBuffer({ size: 256 * H, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+        let enc = device.createCommandEncoder();
+        let cp = enc.beginComputePass();
+        cp.setPipeline(tsrPipe); cp.setBindGroup(0, bgTsr); cp.dispatchWorkgroups(2, 2, 1); cp.end();
+        enc.copyTextureToBuffer({ texture: resTex }, { buffer: readTsr, bytesPerRow: 256 }, [W, H, 1]);
+        device.queue.submit([enc.finish()]);
+        await readTsr.mapAsync(GPUMapMode.READ);
+        const tsrRaw = new Uint16Array(readTsr.getMappedRange());
+        const row8 = 8 * 128;
+        const resolvedX8 = f16ToF32(tsrRaw[row8 + 8 * 4]); // I_true(8) = 0.5 (old inverted bug yielded 0.375!)
+        const expectedX8 = trueAt(8);
+        readTsr.unmap();
+        // Both rows see the same current color and zero-initialized history.
+        // Only the center pixel on the first row rejects that history.
+        const mask = new Uint8Array(W * H);
+        mask[8 * W + 8] = 255;
+        device.queue.writeTexture({texture: maskTex}, mask, {bytesPerRow: W}, [W, H]);
+        tu[5] = 0; tu[11] = 1;
+        device.queue.writeBuffer(uTsr, 0, tb);
+        enc = device.createCommandEncoder();
+        cp = enc.beginComputePass();
+        cp.setPipeline(tsrPipe); cp.setBindGroup(0, bgTsr); cp.dispatchWorkgroups(2, 2); cp.end();
+        enc.copyTextureToBuffer({texture: resTex}, {buffer: readTsr, bytesPerRow: 256}, [W, H]);
+        device.queue.submit([enc.finish()]);
+        await readTsr.mapAsync(GPUMapMode.READ);
+        const pixels = new Uint16Array(readTsr.getMappedRange());
+        const reactive = f16ToF32(pixels[row8 + 8 * 4]), retained = f16ToF32(pixels[row8 + 128 + 8 * 4]);
+        readTsr.unmap();
+        for (const r of [curTex, histTex, maskTex, velTex, resTex, uTsr, readTsr]) r.destroy();
+
+        // 2. LDR + HDR fo_rcas Step-Chart Sharpening Test (proving LDR no-op & HDR halo bugs are fixed!)
+        const fusedMod = device.createShaderModule({ code: p.fusedWgsl });
+        const fusedPipe = await device.createRenderPipelineAsync({
+          layout: 'auto',
+          vertex: { module: fusedMod, entryPoint: 'vs_main' },
+          fragment: { module: fusedMod, entryPoint: 'fs_main', targets: [{ format: 'rgba16float' }] },
+          primitive: { topology: 'triangle-list' },
+        });
+        const step16 = new Uint16Array(W * H * 4);
+        for (let y = 0; y < H; y++) {
+          for (let x = 0; x < W; x++) {
+            // Top half (y < 8): LDR blurred step [0.2, 0.35, 0.65, 0.8]
+            // Bottom half (y >= 8): HDR blurred step [0.25, 0.54, 1.86, 4.0] (symmetric [0.2, 0.35, 0.65, 0.8] in Reinhard space)
+            const v = y < 8
+              ? (x < 7 ? 0.2 : x === 7 ? 0.35 : x === 8 ? 0.65 : 0.8)
+              : (x < 7 ? 0.25 : x === 7 ? 0.54 : x === 8 ? 1.86 : 4.0);
+            const i = (y * W + x) * 4;
+            const h = f32ToF16(v);
+            step16[i] = h; step16[i + 1] = h; step16[i + 2] = h; step16[i + 3] = f32ToF16(1.0);
+          }
+        }
+        const rcasSrc = device.createTexture({ size: [W, H, 1], format: 'rgba16float', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+        const rcasDst = device.createTexture({ size: [W, H, 1], format: 'rgba16float', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
+        device.queue.writeTexture({ texture: rcasSrc }, step16, { bytesPerRow: W * 8 }, [W, H, 1]);
+        const uFused = device.createBuffer({ size: p.fusedUniforms.length, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+        device.queue.writeBuffer(uFused, 0, new Uint8Array(p.fusedUniforms));
+        const dummyExp = device.createBuffer({ size: 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+        device.queue.writeBuffer(dummyExp, 0, new Float32Array([1, 1, 0, 0]));
+        const dummyLocal3d = device.createTexture({
+          dimension: '3d', size: [1, 1, 1], format: 'rgba16float',
+          usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+        });
+        const bgFused = device.createBindGroup({
+          layout: fusedPipe.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: uFused } },
+            { binding: 1, resource: rcasSrc.createView() },
+            { binding: 2, resource: rcasSrc.createView() },
+            { binding: 3, resource: sampler },
+            { binding: 4, resource: { buffer: dummyExp } },
+            { binding: 5, resource: dummyLocal3d.createView({ dimension: '3d' }) },
+          ],
+        });
+        const readRcas = device.createBuffer({ size: 256 * H, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+        enc = device.createCommandEncoder();
+        const rp = enc.beginRenderPass({
+          colorAttachments: [{ view: rcasDst.createView(), loadOp: 'clear', storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 1 } }],
+        });
+        rp.setPipeline(fusedPipe); rp.setBindGroup(0, bgFused); rp.draw(3); rp.end();
+        enc.copyTextureToBuffer({ texture: rcasDst }, { buffer: readRcas, bytesPerRow: 256 }, [W, H, 1]);
+        device.queue.submit([enc.finish()]);
+        await readRcas.mapAsync(GPUMapMode.READ);
+        const rcasRaw = new Uint16Array(readRcas.getMappedRange());
+        const ldrCol7 = f16ToF32(rcasRaw[4 * 128 + 7 * 4]);
+        const ldrCol8 = f16ToF32(rcasRaw[4 * 128 + 8 * 4]);
+        const hdrCol7 = f16ToF32(rcasRaw[12 * 128 + 7 * 4]);
+        const hdrCol8 = f16ToF32(rcasRaw[12 * 128 + 8 * 4]);
+        readRcas.unmap();
+        for (const r of [rcasSrc, rcasDst, uFused, dummyExp, dummyLocal3d, readRcas]) r.destroy();
+
+        // 3. Ortho + asymmetric setViewOffset stationary zero-velocity & SSGI resize/reset test
+        const pipe = await createGpuTextureVisualPipeline(device, { visualPreset: 'studio', outputFormat: 'rgba8unorm' });
+        const mkScene = (sw, sh) => {
+          const cTex = device.createTexture({ size: [sw, sh, 1], format: 'rgba16float', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT });
+          const dTex = device.createTexture({ size: [sw, sh, 1], format: 'depth32float', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT });
+          const outT = device.createTexture({ size: [sw, sh, 1], format: 'rgba8unorm', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
+          const e = device.createCommandEncoder();
+          const pass = e.beginRenderPass({
+            colorAttachments: [{ view: cTex.createView(), loadOp: 'clear', storeOp: 'store', clearValue: { r: 0.5, g: 0.4, b: 0.3, a: 1 } }],
+            depthStencilAttachment: { view: dTex.createView(), depthLoadOp: 'clear', depthStoreOp: 'store', depthClearValue: 0.5 },
+          });
+          pass.end();
+          device.queue.submit([e.finish()]);
+          return { cTex, dTex, outT };
+        };
+        // Exact asymmetric orthographic projection: left=-4.6, right=5.4, bottom=-5.25, top=4.75, near=1, far=101
+        // => pm[0]=1/5, pm[5]=1/5, pm[12]=-0.4/5=-0.08, pm[13]=0.25/5=0.05 => projScale=5, projOffset=(+0.4, -0.25)
+        const orthoProj = new Float32Array([
+          0.2, 0, 0, 0,
+          0, 0.2, 0, 0,
+          0, 0, -0.01, 0,
+          -0.08, 0.05, -0.01, 1,
+        ]);
+        const s32 = mkScene(32, 32);
+        const s48 = mkScene(48, 32);
+        let velRes;
+        for (let f = 0; f < 3; f++) {
+          const cur = f < 2 ? s32 : s48; // Triggers live resize on frame 2!
+          const e = device.createCommandEncoder();
+          velRes = pipe.executeTextureFrame(e, {
+            colorTexture: cur.cTex,
+            depthTexture: cur.dTex,
+            targetTexture: cur.outT,
+            orthographic: true,
+            near: 1.0,
+            far: 101.0,
+            orthoHalfWidth: 5.0,
+            orthoHalfHeight: 5.0,
+            projScaleX: 5.0,
+            projScaleY: 5.0,
+            projOffsetX: 0.4,
+            projOffsetY: -0.25,
+            prevClipFromCurView: orthoProj,
+            frameIndex: f,
+            resetHistory: f === 0,
+          });
+          device.queue.submit([e.finish()]);
+        }
+        const readVel = device.createBuffer({ size: 512 * 32, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+        enc = device.createCommandEncoder();
+        enc.copyTextureToBuffer({ texture: velRes.velocityTexture }, { buffer: readVel, bytesPerRow: 512 }, [48, 32, 1]);
+        device.queue.submit([enc.finish()]);
+        await readVel.mapAsync(GPUMapMode.READ);
+        const vRaw = new Uint16Array(readVel.getMappedRange());
+        let maxAbsVel = 0;
+        for (let y = 2; y < 30; y++) {
+          for (let x = 2; x < 46; x++) {
+            const o = y * 256 + x * 4;
+            maxAbsVel = Math.max(maxAbsVel, Math.abs(f16ToF32(vRaw[o])), Math.abs(f16ToF32(vRaw[o + 1])));
+          }
+        }
+        readVel.unmap();
+
+        // 5. Logarithmic depth linearization (r186 WebGPU Ulrich vs r186 WebGL Outerra) on live Metal-3 GPU
+        // Target z = 10.0 with near = 0.1, far = 1000.0
+        const dlinPipe = await device.createComputePipelineAsync({
+          layout: 'auto',
+          compute: { module: device.createShaderModule({ code: p.depthLinWgsl }), entryPoint: 'main' },
+        });
+        const runLogDepth = async (rawD, flags) => {
+          const dt = device.createTexture({ size: [4, 4, 1], format: 'depth32float', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
+          const lo = device.createTexture({ size: [4, 4, 1], format: 'r32float', usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC });
+          const u = device.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+          const rb = device.createBuffer({ size: 256 * 4, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+          const ub = new ArrayBuffer(32);
+          const uU = new Uint32Array(ub), uF = new Float32Array(ub);
+          uU[0] = 4; uU[1] = 4; uU[2] = flags; uU[3] = 1;
+          uF[4] = 0.1; uF[5] = 1000.0;
+          device.queue.writeBuffer(u, 0, ub);
+          const bg = device.createBindGroup({
+            layout: dlinPipe.getBindGroupLayout(0),
+            entries: [
+              { binding: 0, resource: { buffer: u } },
+              { binding: 1, resource: dt.createView({ aspect: 'depth-only' }) },
+              { binding: 2, resource: lo.createView() },
+            ],
+          });
+          const e = device.createCommandEncoder();
+          const rp = e.beginRenderPass({
+            colorAttachments: [],
+            depthStencilAttachment: { view: dt.createView(), depthLoadOp: 'clear', depthStoreOp: 'store', depthClearValue: rawD },
+          });
+          rp.end();
+          const cp = e.beginComputePass();
+          cp.setPipeline(dlinPipe); cp.setBindGroup(0, bg); cp.dispatchWorkgroups(1, 1, 1); cp.end();
+          e.copyTextureToBuffer({ texture: lo }, { buffer: rb, bytesPerRow: 256 }, [4, 4, 1]);
+          device.queue.submit([e.finish()]);
+          await rb.mapAsync(GPUMapMode.READ);
+          const val = new Float32Array(rb.getMappedRange())[0];
+          rb.unmap();
+          for (const r of [dt, lo, u, rb]) r.destroy();
+          return val;
+        };
+        const dWebGpu = Math.log2(10.0 / 0.1) / Math.log2(1000.0 / 0.1); // 0.5 exact
+        const dWebGl = Math.log2(10.0 + 1.0) / Math.log2(1000.0 + 1.0);
+        const zLogWebGpu = await runLogDepth(dWebGpu, 4 | 8);
+        const zLogWebGl = await runLogDepth(dWebGl, 4 | 16);
+
+        const valErr = await device.popErrorScope();
+        pipe.dispose();
+        for (const r of [s32.cTex, s32.dTex, s32.outT, s48.cTex, s48.dTex, s48.outT, readVel]) r.destroy();
+        return {
+          resolvedX8, expectedX8, reactive, retained,
+          ldrCol7, ldrCol8, hdrCol7, hdrCol8,
+          maxAbsVel,
+          zLogWebGpu, zLogWebGl,
+          valErr: valErr ? valErr.message : null,
+        };
+      }`,
+      {
+        baseUrl: server.baseUrl,
+        tsrWgsl: TEX_TSR_TAA_RESOLVE_WGSL,
+        fusedWgsl: FUSED_FINAL_OUTPUT_WGSL,
+        depthLinWgsl: TEX_DEPTH_LINEARIZE_WGSL,
+        fusedUniforms: Array.from(new Uint8Array(packFusedOutputUniforms({
+          width: 16, height: 16, exposure: 1.0, toneMappingMode: 0,
+          rcasSharpness: 0.0, bloomStrength: 0.0, useAutoExposure: false,
+          useDisplayP3: false, applySrgb: false, applyDither: false,
+        }))),
+      },
+    );
+
+    assert.equal(gpuRes.ok, true, JSON.stringify(gpuRes));
+    const r = gpuRes.result;
+    assert.equal(r.valErr, null, `WebGPU validation error: ${r.valErr}`);
+    // 1. Exact unjitter cancellation (error < 0.01; old inverted bug was off by 0.125!)
+    assert.equal(r.reactive, r.resolvedX8);
+    assert.ok(r.retained < r.reactive, 'unmasked pixel should still receive history');
+    assert.ok(Math.abs(r.resolvedX8 - r.expectedX8) < 0.01,
+      `TSR unjitter must recover I_true(8)=${r.expectedX8}, got ${r.resolvedX8}`);
+    // 2. LDR fo_rcas actively sharpens without ringing outside [0.2, 0.8]
+    assert.ok(r.ldrCol7 >= 0.2 && r.ldrCol7 < 0.345, `LDR fo_rcas col 7 must sharpen below 0.35 (was dead no-op), got ${r.ldrCol7}`);
+    assert.ok(r.ldrCol8 <= 0.8 && r.ldrCol8 > 0.655, `LDR fo_rcas col 8 must sharpen above 0.65 (was dead no-op), got ${r.ldrCol8}`);
+    // 3. HDR fo_rcas stays bounded in local [0.25, 4.0] and sharpens cleanly without ringing
+    assert.ok(r.hdrCol7 >= 0.25 && r.hdrCol7 < 0.53 && r.hdrCol8 > 1.88 && r.hdrCol8 <= 4.0,
+      `HDR fo_rcas must sharpen cleanly within [0.25, 4.0], got col7=${r.hdrCol7}, col8=${r.hdrCol8}`);
+    // 4. Stationary asymmetric ortho camera produces exact zero velocity even after live resize
+    assert.ok(r.maxAbsVel < 2e-3, `Stationary asymmetric ortho velocity must be ~0, got maxAbsVel=${r.maxAbsVel}`);
+    // 5. Both r186 WebGPU (Ulrich) and WebGL (Outerra) logarithmic depth linearize exact z = 10.0
+    assert.ok(Math.abs(r.zLogWebGpu - 10.0) < 0.01, `WebGPU Ulrich log-depth must linearize to 10.0, got ${r.zLogWebGpu}`);
+    assert.ok(Math.abs(r.zLogWebGl - 10.0) < 0.01, `WebGL Outerra log-depth must linearize to 10.0, got ${r.zLogWebGl}`);
+  } finally {
+    await session.close();
+    await server.close();
   }
 });

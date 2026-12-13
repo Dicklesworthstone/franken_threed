@@ -1095,8 +1095,16 @@ test('WebGL animation preserves procedural updates across cold preparation and r
   assert.equal(c.acquired(), 1); assert.equal(host.scheduled.size, 1, 'one fresh RAF, with GPU execution still pending');
   host.step(64);
   assert.deepEqual(frames, [16, 64]); assert.equal(c.acquired(), 2); assert.equal(mesh.position.x, .25);
-  assert.equal(device.canvasCopies.length, 2, 'each accepted animation frame presents owned color');
-  assert.equal(device.canvasCopies[0].source.texture, device.canvasCopies[1].source.texture, 'reuse bounded history storage');
+  assert.equal(device.canvasCopies.length, 0, 'GL history must not be copied upside down');
+  assert.equal(device.outputPasses.length, 2, 'each accepted animation frame presents owned color once');
+  const history = device.textures.find(texture => texture.label === 'f3d-canvas-preserved');
+  assert.ok(history);
+  for (const pass of device.outputPasses) {
+    assert.equal(pass.desc.label, 'f3d-canvas-gl-rows');
+    assert.deepEqual(pass.draws, [3]);
+    assert.equal(pass.group.entries[0].resource.attachment, history, 'reuse bounded history storage');
+    assert.match(pass.pipeline.fragment.module.code, /textureDimensions\(source\)\.y\) - 1 - i32\(position\.y\)/);
+  }
   assert.equal(device.passes.filter(pass => pass.desc.colorAttachments[0]?.clearValue?.[3] === 0 &&
     pass.desc.depthStencilAttachment?.depthClearValue === 1 && pass.draws.length === 0).length, 2,
   'default non-preserved animation starts each callback with fresh color and depth');
@@ -1361,5 +1369,175 @@ test('waitForGPU captures owner high-water marks synchronously so pipelined fram
       renderer._targets = {whenIdle() { throw new Error('sync owner failure'); }};
       await assert.rejects(() => renderer.waitForGPU(), /sync owner failure/);
     } finally { renderer._targets = origTargets; }
+  } finally { renderer.dispose(); }
+});
+
+test('WebGL fractional >= 1 render targets and odd-viewport canvas quadrants keep valid non-negative viewports', async () => {
+  const TC = await import(pathToFileURL(path.join(root, 'build/three.module.js')));
+  const device = recordingDevice(), c = canvasFixture(), Renderer = createWebGLRendererClass(TC);
+  const renderer = new Renderer({canvas: c.canvas, device});
+  const scene = new TC.Scene(), camera = new TC.PerspectiveCamera(50, 800 / 457, 0.1, 10);
+  camera.position.z = 3;
+  scene.add(new TC.Mesh(new TC.BoxGeometry(), new TC.MeshBasicMaterial({color: 0xff0000})));
+  await renderer.init();
+  try {
+    renderer.setPixelRatio(1);
+    renderer.setSize(800, 457);
+    const rt = new TC.WebGLRenderTarget(400, 228.5);
+    renderer.setRenderTarget(rt);
+    await renderer.renderAsync(scene, camera);
+    const rtPass = device.passes.at(-1);
+    assert.equal(rtPass.desc.colorAttachments[0].view.attachment.width, 400);
+    assert.equal(rtPass.desc.colorAttachments[0].view.attachment.height, 228);
+    // RenderTarget viewport truncates 228.5 -> 228 so vy === 0 (never -1)
+    assert.equal(rtPass.viewport, undefined);
+
+    // Upper-half quadrant on odd 457px canvas: Math.round overshoots (457 - 229 - 229 = -1),
+    // clips to the visible top rows [0, 0, 400, 228] matching WebGLRenderer scissor alignment.
+    renderer.setRenderTarget(null);
+    renderer.setViewport(0, 228.5, 400, 228.5);
+    renderer.setScissor(0, 228.5, 400, 228.5);
+    renderer.setScissorTest(true);
+    await renderer.renderAsync(scene, camera);
+    assert.deepEqual(device.passes.at(-1).viewport, [0, 0, 400, 228, 0, 1]);
+    assert.deepEqual(device.passes.at(-1).scissor, [0, 0, 400, 228]);
+    rt.dispose();
+  } finally { renderer.dispose(); }
+});
+
+test('WebGL offscreen target passes exclude hidden self-sampling meshes and flush prior target reads before later hooks overwrite them', async () => {
+  const TC = await import(pathToFileURL(path.join(root, 'build/three.module.js')));
+  const device = recordingDevice(), c = canvasFixture(), Renderer = createWebGLRendererClass(TC);
+  const renderer = new Renderer({canvas: c.canvas, device});
+  const scene = new TC.Scene(), camera = new TC.PerspectiveCamera(50, 1, 0.1, 20);
+  camera.position.z = 5;
+  const rtA = new TC.WebGLRenderTarget(32, 32), rtB = new TC.WebGLRenderTarget(32, 32);
+  const makeMirrorMat = (tex) => new TC.ShaderMaterial({
+    uniforms: { tDiffuse: { value: tex } },
+    vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+    fragmentShader: 'uniform sampler2D tDiffuse; varying vec2 vUv; void main(){ gl_FragColor = texture2D(tDiffuse, vUv); }',
+  });
+  const wall = new TC.Mesh(new TC.PlaneGeometry(2, 2), new TC.MeshBasicMaterial({color: 0xff0000}));
+  const mirrorA = new TC.Mesh(new TC.PlaneGeometry(1, 1), makeMirrorMat(rtA.texture));
+  const mirrorB = new TC.Mesh(new TC.PlaneGeometry(1, 1), makeMirrorMat(rtB.texture));
+  mirrorA.renderOrder = 1; mirrorB.renderOrder = 2;
+  scene.add(wall, mirrorA, mirrorB);
+  const events = [];
+  const origSubmit = device.queue.submit.bind(device.queue);
+  device.queue.submit = (cmds) => { events.push('submit'); return origSubmit(cmds); };
+  // 1. Visible self-sampling mesh MUST still reject with THREE_TARGET_FEEDBACK
+  const badRenderer = new Renderer({canvas: canvasFixture().canvas, device: recordingDevice()});
+  try {
+    await badRenderer.init();
+    badRenderer.setRenderTarget(rtA);
+    await assert.rejects(() => badRenderer.renderAsync(scene, camera), {code: 'THREE_TARGET_FEEDBACK'});
+  } finally { badRenderer.dispose(); }
+  try {
+    await renderer.init();
+    // 2. Hidden self-sampling mesh (Reflector/CubeCamera pattern) succeeds cleanly
+    mirrorA.visible = false;
+    renderer.setRenderTarget(rtA);
+    await renderer.renderAsync(scene, camera);
+    mirrorA.visible = true;
+    mirrorB.visible = false;
+    renderer.setRenderTarget(rtB);
+    await renderer.renderAsync(scene, camera);
+    mirrorB.visible = true;
+
+    // 3. Steady-state multi-Reflector pass: mirrorA reads rtA, then mirrorB.onBeforeRender overwrites rtA.
+    // mirrorA's canvas draw MUST flush before mirrorB.onBeforeRender runs!
+    let inHook = false;
+    mirrorA.onBeforeRender = (r, s, cam) => {
+      if (inHook) return;
+      inHook = true;
+      events.push('hookA');
+      mirrorA.visible = false;
+      const prev = r.getRenderTarget();
+      try { r.setRenderTarget(rtA); r.render(s, cam); }
+      finally { r.setRenderTarget(prev); mirrorA.visible = true; inHook = false; }
+    };
+    mirrorB.onBeforeRender = (r, s, cam) => {
+      if (inHook) return;
+      inHook = true;
+      events.push('hookB');
+      mirrorB.visible = false;
+      const prev = r.getRenderTarget();
+      try {
+        // Overwrite rtA during mirrorB's hook (mirror-in-mirror reflection pattern)
+        mirrorA.visible = false;
+        r.setRenderTarget(rtA); r.render(s, cam);
+        r.setRenderTarget(rtB); r.render(s, cam);
+      } finally {
+        mirrorA.visible = true;
+        r.setRenderTarget(prev); mirrorB.visible = true; inHook = false;
+      }
+    };
+    renderer.setRenderTarget(null);
+    await renderer.renderAsync(scene, camera); // warm up canvas bridge
+    events.length = 0;
+    await renderer.renderAsync(scene, camera); // steady-state frame
+    const idxHookA = events.indexOf('hookA');
+    const idxHookB = events.indexOf('hookB');
+    assert.ok(idxHookA >= 0 && idxHookB > idxHookA, `expected hookA then hookB, got ${JSON.stringify(events)}`);
+    // Between hookA and hookB there must be at least 2 submits: rtA's offscreen pass + flushed canvas draw of mirrorA!
+    const submitsBetween = events.slice(idxHookA + 1, idxHookB).filter(e => e === 'submit').length;
+    assert.ok(submitsBetween >= 2, `expected mirrorA draw to flush before hookB overwrites rtA, got ${JSON.stringify(events)}`);
+  } finally {
+    rtA.dispose(); rtB.dispose(); renderer.dispose();
+  }
+});
+
+test('WebGL mid-pass clearStencil inside onAfterRender executes on the active pass without GPU_CANVAS_REENTRANT', async () => {
+  const TC = await import(pathToFileURL(path.join(root, 'build/three.module.js')));
+  const device = recordingDevice(), c = canvasFixture(), Renderer = createWebGLRendererClass(TC);
+  const renderer = new Renderer({canvas: c.canvas, device, stencil: true});
+  const scene = new TC.Scene(), camera = new TC.PerspectiveCamera(50, 1, 0.1, 20);
+  camera.position.z = 5;
+  const mat1 = new TC.MeshBasicMaterial({color: 0xff0000, stencilWrite: true});
+  const mat2 = new TC.MeshBasicMaterial({color: 0x00ff00, stencilWrite: true});
+  const m1 = new TC.Mesh(new TC.PlaneGeometry(1, 1), mat1);
+  const m2 = new TC.Mesh(new TC.PlaneGeometry(1, 1), mat2);
+  m1.renderOrder = 1; m2.renderOrder = 2;
+  let cleared = 0;
+  m1.onAfterRender = (r) => { cleared++; r.clearStencil(); };
+  scene.add(m1, m2);
+  try {
+    await renderer.init();
+    await renderer.renderAsync(scene, camera);
+    device.passes.length = 0;
+    cleared = 0;
+    await renderer.renderAsync(scene, camera);
+    assert.equal(cleared, 1, 'onAfterRender must run once');
+    // Must split into: pass 1 (m1), pass 2 (stencil clear with color load + stencil clear), pass 3 (m2 with load)
+    const stencilClearPass = device.passes.find(p =>
+      p.desc.colorAttachments[0]?.loadOp === 'load' && p.desc.depthStencilAttachment?.stencilLoadOp === 'clear');
+    assert.ok(stencilClearPass, 'expected mid-pass stencil clear pass on active attachment');
+  } finally { renderer.dispose(); }
+});
+
+test('WebGL _drainPending retries cleanly when scene structure changes during async prepare (THREE_SCENE_CHANGED)', async () => {
+  const TC = await import(pathToFileURL(path.join(root, 'build/three.module.js')));
+  const device = recordingDevice(), c = canvasFixture(), Renderer = createWebGLRendererClass(TC);
+  const renderer = new Renderer({canvas: c.canvas, device});
+  const scene = new TC.Scene(), camera = new TC.PerspectiveCamera(50, 1, 0.1, 20);
+  camera.position.z = 5;
+  scene.add(new TC.Mesh(new TC.BoxGeometry(1, 1, 1), new TC.MeshBasicMaterial({color: 0xff0000})));
+  // Simulate an async loader adding a mesh to the scene right while the first
+  // createRenderPipelineAsync is awaiting (triggering THREE_SCENE_CHANGED inside prepareOnce).
+  const origCreatePipelineAsync = device.createRenderPipelineAsync.bind(device);
+  let mutatedOnce = false;
+  device.createRenderPipelineAsync = async (...args) => {
+    const pipeline = await origCreatePipelineAsync(...args);
+    if (!mutatedOnce) {
+      mutatedOnce = true;
+      scene.add(new TC.Mesh(new TC.SphereGeometry(0.5, 8, 6), new TC.MeshBasicMaterial({color: 0x00ff00})));
+    }
+    return pipeline;
+  };
+  try {
+    await renderer.init();
+    await renderer.renderAsync(scene, camera);
+    assert.equal(mutatedOnce, true, 'expected mid-prepare scene mutation to fire');
+    assert.equal(renderer._deferredError, null, 'retry must not leave a deferred error');
   } finally { renderer.dispose(); }
 });

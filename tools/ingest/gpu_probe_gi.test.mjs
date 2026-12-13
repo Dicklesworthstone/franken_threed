@@ -1,0 +1,163 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  PROBE_GI_POLICY,
+  toroidalProbeIndex,
+  computeToroidalProbeVolume,
+  shouldCullSubTexelProbeMesh,
+  selectDirtyProbeCaptureBatch,
+  createProbeGiConvergenceState,
+  computeBitmaskComplementarityIndirect,
+  packProbeGiSampleUniforms,
+  PROBE_GI_SAMPLE_UNIFORM_BYTES,
+} from './gpu_probe_gi.mjs';
+import { resolveVisualPreset } from './visual_preset.mjs';
+
+test('F3D-VQ2.17 unit: toroidal clipmap scroll, sub-texel cull, frame-0 anchor, convergence-freeze & bitmask complementarity', () => {
+  // 1. Preset gating & honesty
+  assert.equal(resolveVisualPreset('parity').gi.enabled, false);
+  assert.equal(resolveVisualPreset('studio').gi.enabled, true);
+  assert.equal(resolveVisualPreset('cinematic').gi.enabled, true);
+  assert.equal(PROBE_GI_POLICY.isParity, false);
+  assert.equal(PROBE_GI_POLICY.allowParityBenchmarkClaim, false);
+  assert.equal(PROBE_GI_POLICY.coreWebGpu100Percent, true);
+
+  // 2. Finite room fit stays stable without thrash; giant world activates toroidal clipmap
+  const roomBounds = { min: [-3, 0, -3], max: [3, 3.5, 3] };
+  const roomVol0 = computeToroidalProbeVolume({ cameraPos: [0, 1.5, 2], sceneBounds: roomBounds, grid: [8, 4, 8] });
+  assert.equal(roomVol0.mode, 'scene-fit');
+  assert.equal(roomVol0.probeCount, 256);
+  assert.equal(roomVol0.fullReset, true);
+  assert.equal(roomVol0.dirtySlots.length, 256);
+  // Small camera movement inside room incurs ZERO dirty probes!
+  const roomVol1 = computeToroidalProbeVolume({ cameraPos: [0.5, 1.6, 1.8], sceneBounds: roomBounds, grid: [8, 4, 8], prevVolume: roomVol0 });
+  assert.equal(roomVol1.fullReset, false);
+  assert.equal(roomVol1.dirtySlots.length, 0);
+
+  // Large 400m outdoor terrain -> camera-centered toroidal clipmap scrolling
+  const outdoorBounds = { min: [-200, -5, -200], max: [200, 60, 200] };
+  const clip0 = computeToroidalProbeVolume({ cameraPos: [0, 2, 0], sceneBounds: outdoorBounds, grid: [8, 4, 8], maxSpan: 28 });
+  assert.equal(clip0.mode, 'toroidal-clipmap');
+  assert.equal(clip0.fullReset, true);
+  // Move camera by exactly 1 X cell -> ONLY 1 boundary slice (4 * 8 = 32 probes) is dirtied, NOT all 256!
+  const clip1 = computeToroidalProbeVolume({
+    cameraPos: [clip0.cellSize[0], 2, 0],
+    sceneBounds: outdoorBounds,
+    grid: [8, 4, 8],
+    maxSpan: 28,
+    prevVolume: clip0,
+  });
+  assert.equal(clip1.mode, 'toroidal-clipmap');
+  assert.equal(clip1.fullReset, false);
+  assert.equal(clip1.dirtySlots.length, 32, `Expected 1 toroidal X-slice (32 probes), got ${clip1.dirtySlots.length}`);
+  assert.equal(toroidalProbeIndex(0, 0, 0, [8, 4, 8], [-1, 0, 0]), 7);
+
+  // 3. Sub-texel < 5 deg angular span culler
+  assert.equal(shouldCullSubTexelProbeMesh({ center: [10, 0, 0], radius: 0.1 }, [0, 0, 0]), true); // ~1.1 deg -> culled
+  assert.equal(shouldCullSubTexelProbeMesh({ center: [2, 0, 0], radius: 0.5 }, [0, 0, 0]), false); // ~28 deg -> kept
+  assert.equal(shouldCullSubTexelProbeMesh({ center: [0.1, 0, 0], radius: 0.5 }, [0, 0, 0]), false); // probe inside -> kept
+
+  // 4. Frame-0 synchronous center anchor & triangle-budget streaming
+  const dirty = new Set(Array.from({ length: 256 }, (_, i) => i));
+  const f0Batch = selectDirtyProbeCaptureBatch({
+    dirtySet: dirty,
+    slotPositions: roomVol0.slotPositions,
+    cameraPos: [0, 1.5, 0],
+    maxProbesPerFrame: 4,
+    maxTrianglesPerFrame: 200000,
+    sceneTriangles: 5000,
+    isFrame0: true,
+  });
+  assert.equal(f0Batch.length, 1, 'Frame 0 must capture exactly 1 center anchor probe synchronously');
+  dirty.delete(f0Batch[0]);
+  const streamBatch = selectDirtyProbeCaptureBatch({
+    dirtySet: dirty,
+    slotPositions: roomVol0.slotPositions,
+    cameraPos: [0, 1.5, 0],
+    maxProbesPerFrame: 4,
+    maxTrianglesPerFrame: 200000,
+    sceneTriangles: 15000, // 15K * 6 = 90K tris/probe -> caps to 2 probes/frame!
+    isFrame0: false,
+  });
+  assert.equal(streamBatch.length, 2, 'Triangle budget must throttle streaming to 2 probes/frame for 15K-tri scene');
+
+  // 5. Convergence & auto-freeze hysteresis state machine
+  const conv = createProbeGiConvergenceState({ probeCount: 256, maxDeltaThreshold: 1e-3, freezeConfirmSweeps: 2 });
+  assert.equal(conv.state, 'cold');
+  assert.equal(conv.nextRelightHysteresis({ capturedCount: 1 }), 0.0, 'Cold burst must use h=0.0');
+  for (let i = 0; i < 24; i++) conv.nextRelightHysteresis({ capturedCount: 256 });
+  assert.equal(conv.state, 'converging');
+  assert.equal(conv.nextRelightHysteresis({ capturedCount: 256 }), 0.5, 'Steady tracking must use h=0.5');
+  assert.equal(conv.recordSweepDelta(0.0005, { allCaptured: true }), 'converging');
+  assert.equal(conv.recordSweepDelta(0.0004, { allCaptured: true }), 'frozen');
+  assert.equal(conv.isFrozen, true);
+  assert.equal(conv.nextRelightHysteresis({ capturedCount: 256 }), null, 'Frozen state must emit 0 relight passes (0.00 ms)');
+  // Light rotation immediately wakes GI!
+  conv.onLightChanged({ hardCut: false });
+  assert.equal(conv.state, 'converging');
+  assert.equal(conv.nextRelightHysteresis({ capturedCount: 256 }), 0.5);
+
+  // 6. Bitmask complementarity energy conservation & indoor rough-specular suppression
+  // White furnace check: eFar = PI, vis = 1, ssgi = 0, albedo = 1 -> indirectDiffuse = 1.0 exactly!
+  const wf = computeBitmaskComplementarityIndirect({
+    eFar: [Math.PI, Math.PI, Math.PI],
+    visUnoccludedFraction: 1.0,
+    ssgiOccluded: [0, 0, 0],
+    envDiffuseSh: [1, 1, 1],
+    albedo: [1, 1, 1],
+    metalness: 0,
+    matAo: 1,
+    roughness: 0.9,
+    specEnvRad: [1, 1, 1],
+    probeWeight: 1.0,
+  });
+  assert.ok(Math.abs(wf.indirectDiffuse[0] - 1.0) < 1e-6, `White furnace mismatch: ${wf.indirectDiffuse[0]}`);
+  assert.ok(Math.abs(wf.roughSpecScale - 1.0) < 1e-6, 'White furnace roughSpecScale must be 1.0');
+
+  // Shadowed indoor rough floor under bright outdoor sky -> rough specular suppressed strongly!
+  const indoorRough = computeBitmaskComplementarityIndirect({
+    eFar: [0.08 * Math.PI, 0.08 * Math.PI, 0.08 * Math.PI],
+    visUnoccludedFraction: 0.9,
+    ssgiOccluded: [0, 0, 0],
+    envDiffuseSh: [1.2, 1.4, 1.8],
+    albedo: [0.5, 0.5, 0.5],
+    metalness: 0,
+    matAo: 1,
+    roughness: 0.80,
+    specEnvRad: [1.2, 1.4, 1.8],
+    probeWeight: 1.0,
+  });
+  const indoorMirror = computeBitmaskComplementarityIndirect({
+    eFar: [0.08 * Math.PI, 0.08 * Math.PI, 0.08 * Math.PI],
+    visUnoccludedFraction: 0.9,
+    ssgiOccluded: [0, 0, 0],
+    envDiffuseSh: [1.2, 1.4, 1.8],
+    albedo: [0.5, 0.5, 0.5],
+    metalness: 1.0,
+    matAo: 1,
+    roughness: 0.10,
+    specEnvRad: [1.2, 1.4, 1.8],
+    probeWeight: 1.0,
+  });
+  assert.ok(indoorRough.roughSpecScale < 0.25, `Shadowed indoor rough floor must suppress sky glow, got ${indoorRough.roughSpecScale}`);
+  assert.equal(indoorMirror.roughSpecScale, 1.0, 'Mirror chrome (roughness=0.10) must not be damped by rough-specular normalization');
+
+  // 7. Sample uniform packing & full-hemisphere streaming settle-to-freeze path
+  const uBuf = packProbeGiSampleUniforms({ active: true, grid: [8, 4, 8], cols: 16, rows: 16, scroll: [-2, 1, 3] });
+  assert.equal(uBuf.byteLength, PROBE_GI_SAMPLE_UNIFORM_BYTES);
+  assert.equal(new Int32Array(uBuf)[8], -2);
+
+  // Verify realistic streaming fill (frames 0..63) triggers fast post-capture settle (h=0.2) then steady (h=0.5) & freezes!
+  const streamConv = createProbeGiConvergenceState({ probeCount: 256, maxDeltaThreshold: 1e-3, freezeConfirmSweeps: 2 });
+  for (let f = 0; f < 24; f++) assert.equal(streamConv.nextRelightHysteresis({ capturedCount: 1 + f * 4 }), 0.0);
+  // While still streaming (< 256 captured), uses fast propagation h=0.2 and refuses premature freeze!
+  assert.equal(streamConv.nextRelightHysteresis({ capturedCount: 120 }), 0.2);
+  assert.equal(streamConv.recordSweepDelta(0.0001, { allCaptured: false }), 'cold');
+  // Once all 256 probes captured, transitions to 'converging' with 8 fast-settle dispatches at h=0.2, then h=0.5!
+  for (let s = 0; s < 8; s++) assert.equal(streamConv.nextRelightHysteresis({ capturedCount: 256 }), 0.2);
+  assert.equal(streamConv.state, 'converging');
+  assert.equal(streamConv.nextRelightHysteresis({ capturedCount: 256 }), 0.5);
+  assert.equal(streamConv.recordSweepDelta(0.0004, { allCaptured: true }), 'converging');
+  assert.equal(streamConv.recordSweepDelta(0.0003, { allCaptured: true }), 'frozen');
+  assert.equal(streamConv.nextRelightHysteresis({ capturedCount: 256 }), null);
+});

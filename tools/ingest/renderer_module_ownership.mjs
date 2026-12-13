@@ -7,7 +7,7 @@ import {rollup} from 'rollup';
 import {createHash} from 'node:crypto';
 import {analyzeModuleAst} from './ast_analyzer.mjs';
 import {pinnedRendererBuilds} from './pinned_renderer_builds.mjs';
-import {verifiedRendererConsumerContracts, RENDER_PIPELINE_EXPORTS} from './renderer_consumer_contracts.mjs';
+import {verifiedRendererConsumerContracts, RENDER_PIPELINE_EXPORTS, PMREM_EXPORTS, CUBE_CAMERA_EXPORTS, QUAD_MESH_EXPORTS} from './renderer_consumer_contracts.mjs';
 
 const constructionProfile = sites => sites.map(site => JSON.stringify([
   site.constructor_name, site.force_webgl, site.force_webgl_unresolved, Boolean(site.canvas_option),
@@ -24,6 +24,9 @@ export async function closeRendererModuleOwnership(modules, sourceInputs, roots,
   const verifiedConsumers = verifiedRendererConsumerContracts(modules, {externalModules});
   const consumers = verifiedConsumers.retainedSources ?? new Map();
   const pipelines = verifiedConsumers.pipelineSources ?? new Set();
+  const pmrems = verifiedConsumers.pmremSources ?? new Set();
+  const cubeCameras = verifiedConsumers.cubeCameraSources ?? new Set();
+  const quadMeshes = verifiedConsumers.quadMeshSources ?? new Set();
   let sourceBytes = 0, hasBoundary = false;
   for (const [id, mod] of modules) {
     if (library.has(id)) continue;
@@ -90,20 +93,31 @@ export async function closeRendererModuleOwnership(modules, sourceInputs, roots,
         Buffer.byteLength(chunk.code) > 2 * 1024 * 1024) return false;
     const imports = analyzeModuleAst(chunk.code, roots[0]);
     const contract = {bindings: new Map(), namespaces: new Map(), reexports: new Set(),
-      inspectors: [...consumers.values()].some(source => source.role === 'renderer-inspector')};
+      inspectors: [...consumers.values()].some(source => source.role === 'renderer-inspector'),
+      cubeCameras: cubeCameras.size > 0,
+      firstPerson: [...consumers.values()].some(source => source.role === 'first-person')};
     const role = (id, name) => {
       const source = consumers.get(id);
       if (source) return source.name === name ? source.role : null;
       if (!library.has(id)) return null;
       if (pipelines.has(id) && RENDER_PIPELINE_EXPORTS.has(name)) return 'render-pipeline';
+      if (pmrems.has(id) && PMREM_EXPORTS.has(name)) return 'pmrem-generator';
+      if (cubeCameras.has(id) && CUBE_CAMERA_EXPORTS.has(name)) return 'cube-camera';
+      if (quadMeshes.has(id) && QUAD_MESH_EXPORTS.has(name)) return 'quad-mesh';
       return name === 'WebGPURenderer' ? 'webgpu' : name === 'WebGLRenderer' ? 'webgl' :
         ['Controls', 'EventDispatcher', 'Renderer', 'CanvasTarget', 'InspectorBase'].includes(name) ? 'base' : null;
     };
+    const baseNs = id => [
+      ...(pipelines.has(id) ? ['pipeline'] : []),
+      ...(pmrems.has(id) ? ['pmrem'] : []),
+      ...(quadMeshes.has(id) ? ['quad'] : []),
+      'base',
+    ].join('-');
     for (const request of imports.staticImports) {
       if (!boundary(request.specifier)) return false;
       for (const binding of request.imported_bindings) {
         if (binding.type === 'namespace') contract.namespaces.set(binding.local,
-          consumers.get(request.specifier)?.role ?? (pipelines.has(request.specifier) ? 'pipeline-base' : 'base'));
+          consumers.get(request.specifier)?.role ?? baseNs(request.specifier));
         else if (role(request.specifier, binding.imported)) contract.bindings.set(binding.local, role(request.specifier, binding.imported));
       }
     }

@@ -130,8 +130,9 @@
  * Its mapTransforms matrix (or shared uvTransform) applies after generation.
  * Base color/normal/opacity maps keep their ordinary UV and alpha contracts.
  *
- * Lit frames require lighting: {cameraPosition:[x,y,z], lights:[...]}, at most
- * eight directional/point/spot lights in world space. For orthographic views,
+ * Lit frames require lighting: {cameraPosition:[x,y,z], lights:[...]}, up to
+ * eight world-space lights by default or 64 with the enhanced cluster grid.
+ * For orthographic views,
  * supply viewDirection (toward the camera) instead of cameraPosition. A draw
  * may override its emissiveFactor, and PBR draws metallicFactor/roughnessFactor.
  * Each light has type,
@@ -155,6 +156,9 @@
  * Bias subtracts clip depth; normalBias offsets world units along the shading
  * normal. Render the map again after changing caster poses or its light camera.
  * No shadow textures/bindings are synthesized for ordinary non-shadow frames.
+ * Enhanced shadowMode:"spots" uses {map,spots} with one to three projections
+ * in depth-array order. Each entry carries its own viewProjection, lightIndex
+ * in the original lighting packet, and comparison settings.
  *
  * environment:true prepares optional image-based lighting variants for lit
  * materials. A frame may pass environment:{map,intensity:1,rotation:[...]},
@@ -250,11 +254,15 @@ import {snapshotAnimationRaster, snapshotAnimationRasterUse, hasAnimationStencil
   ANIMATION_NORMAL_BLEND} from "./animation_raster.mjs";
 import {bufferGeometrySnapshot, instanceAttributesSnapshot} from "./gpu_buffer_geometry.mjs";
 import {
+  CSM3_SHADOW_UNIFORM_BYTES,
+  packCsm3Shadow,
   packProjectedShadow,
+  projectedCsm3PcssWgsl,
   projectedShadowWgsl,
   SHADOW_UNIFORM_BYTES,
   SUN_SHADOW_EXTRA_BYTES,
 } from "./animation_shadow_receiver.mjs";
+import { emitPennerSssWgsl, getOrCreatePennerSssLut } from "./gpu_penner_sss.mjs";
 export class AnimationRenderError extends Error {
   constructor(code, message) {
     super(`${code}: ${message}`);
@@ -422,6 +430,21 @@ fn f3d_kaplanyan_hill_roughness(
 }
 `;
 
+// Karis sphere approximation in units of distance to the emitter. Move only
+// the specular sample toward the reflection ray. Keep the spot cone, falloff
+// and diffuse response evaluated at the actual light center.
+export const BULB_SPECULAR_WGSL = /* wgsl */ `
+fn f3d_bulb(center: vec3<f32>, ray: vec3<f32>, angular_radius: f32, alpha: f32) -> vec4<f32> {
+  if (angular_radius <= 0.0) { return vec4<f32>(center, 1.0); }
+  let radius = min(angular_radius, 0.999);
+  let offset = max(dot(center, ray), 0.0) * ray - center;
+  let closest = center + offset * min(1.0, radius / max(length(offset), 1e-7));
+  let widened = min(1.0, alpha + 0.5 * radius);
+  let scale = alpha / max(widened, 1e-7);
+  return vec4<f32>(normalize(closest), scale * scale);
+}
+`;
+
 /**
  * Fdez-Agüera (JCGT 2019) multi-scattering GGX energy compensation factor for
  * direct microfacet specular lobes, preventing energy loss on rough conductors
@@ -433,6 +456,177 @@ fn f3d_multiscatter_ggx_comp(f0: vec3<f32>, dfg_ess: f32) -> vec3<f32> {
   return f0 * (1.0 / ess - 1.0) + vec3<f32>(1.0);
 }
 `;
+
+/**
+ * Portsmouth, Kutz & Hill (JCGT 2025) Energy-Preserving Oren-Nayar (EON)
+ * rough diffuse BRDF (`F3D-VQ2.20`, matching Blender 4.3+ Principled BSDF v2).
+ * Closed-form, strictly reciprocal (`f(L, V) == f(V, L)`), energy-conserving
+ * (white-furnace directional albedo <= 1.0 for all roughness & view angles),
+ * and reduces identically to Lambert (`albedo / PI`) when `roughness == 0`.
+ */
+export const EON_DIFFUSE_WGSL = /* wgsl */ `
+fn f3d_eon_g_fit(mu: f32) -> f32 {
+  let x = clamp(1.0 - mu, 0.0, 1.0);
+  return x * (0.0571085289 + x * (0.491881867 + x * (-0.332181442 + x * 0.0714429953)));
+}
+fn f3d_eon_diffuse_brdf(albedo: vec3<f32>, roughness: f32, n: vec3<f32>, l: vec3<f32>, v: vec3<f32>) -> vec3<f32> {
+  let r = clamp(roughness, 0.0, 1.0);
+  let inv_pi = 0.3183098861837907;
+  let af = 1.0 / (1.0 + 0.2877934092108174 * r);
+  let bf = r * af;
+  let mu_i = clamp(dot(n, l), 0.0, 1.0);
+  let mu_o = clamp(dot(n, v), 0.0, 1.0);
+  let s = dot(l, v) - mu_i * mu_o;
+  let t = select(1.0, max(max(mu_i, mu_o), 1e-5), s > 0.0);
+  let f_ss = albedo * (inv_pi * max(af + bf * (s / t), 0.0));
+  let e_i = clamp(af * (1.0 + r * f3d_eon_g_fit(mu_i)), 0.0, 1.0);
+  let e_o = clamp(af * (1.0 + r * f3d_eon_g_fit(mu_o)), 0.0, 1.0);
+  let e_avg = clamp(af * (1.0 + 0.0724969454524921 * r), 0.0, 0.9999);
+  let rho = clamp(albedo, vec3<f32>(0.0), vec3<f32>(1.0));
+  let rho_ms = (rho * rho * e_avg) / max(vec3<f32>(1.0) - rho * (1.0 - e_avg), vec3<f32>(1e-4));
+  let f_ms = rho_ms * (inv_pi * (1.0 - e_i) * (1.0 - e_o) / max(1.0 - e_avg, 1e-5));
+  return select(albedo * inv_pi, f_ss + f_ms, r > 1e-4);
+}
+`;
+
+/**
+ * Analytic geometric-vs-shading normal horizon specular occlusion (`F3D-VQ2.20`).
+ * Attenuates physically impossible specular highlights when a steep normal map
+ * tilts the reflection or light vector below the geometric surface horizon;
+ * returns exact `1.0` on unperturbed smooth geometry.
+ */
+export const HORIZON_SPECULAR_OCCLUSION_WGSL = /* wgsl */ `
+fn f3d_horizon_specular_occlusion(geo_n: vec3<f32>, n: vec3<f32>, v: vec3<f32>, l: vec3<f32>) -> f32 {
+  let refl = reflect(-v, n);
+  let h_r = clamp(1.0 + 1.3 * dot(refl, geo_n), 0.0, 1.0);
+  let h_l = clamp(1.0 + 1.3 * dot(l, geo_n), 0.0, 1.0);
+  return (h_r * h_r) * (h_l * h_l);
+}
+`;
+
+/**
+ * Pure JS reference evaluator for EON (Portsmouth et al. 2025) rough diffuse BRDF
+ * (matches `EON_DIFFUSE_WGSL` bit-for-bit in f32).
+ */
+export function evaluateEonDiffuseBrdf(albedo, roughness, nl, nv, lDotV) {
+  const r = Math.max(0, Math.min(1, roughness));
+  const invPi = 1 / Math.PI;
+  if (r <= 1e-4) return [albedo[0] * invPi, albedo[1] * invPi, albedo[2] * invPi];
+  const c1 = 0.5 - 2 / (3 * Math.PI);
+  const c2 = 2 / 3 - 28 / (15 * Math.PI);
+  const af = 1 / (1 + c1 * r);
+  const bf = r * af;
+  const mui = Math.max(0, Math.min(1, nl));
+  const muo = Math.max(0, Math.min(1, nv));
+  const s = lDotV - mui * muo;
+  const t = s > 0 ? Math.max(mui, muo, 1e-5) : 1.0;
+  const ssScale = invPi * Math.max(af + bf * (s / t), 0);
+  const gFit = (mu) => {
+    const x = Math.max(0, Math.min(1, 1 - mu));
+    return x * (0.0571085289 + x * (0.491881867 + x * (-0.332181442 + x * 0.0714429953)));
+  };
+  const ei = Math.max(0, Math.min(1, af * (1 + r * gFit(mui))));
+  const eo = Math.max(0, Math.min(1, af * (1 + r * gFit(muo))));
+  const eAvg = Math.max(0, Math.min(0.9999, af * (1 + c2 * r)));
+  const msFactor = (invPi * (1 - ei) * (1 - eo)) / Math.max(1 - eAvg, 1e-5);
+  return [0, 1, 2].map((c) => {
+    const rho = Math.max(0, Math.min(1, albedo[c]));
+    const rhoMs = (rho * rho * eAvg) / Math.max(1 - rho * (1 - eAvg), 1e-4);
+    return albedo[c] * ssScale + rhoMs * msFactor;
+  });
+}
+
+/**
+ * Wyman & McGuire (I3D 2017) mip-stabilized object-space 3D hashed alpha,
+ * optionally rotated by Jimenez IGN per frame when `frame_index >= 0.0`.
+ * When `frame_index < 0.0`, evaluates a purely deterministic static 3D hash
+ * so cached static shadow cascades (CSM3 layers 1 & 2) never bust their cache.
+ */
+export const HASHED_ALPHA_3D_WGSL = /* wgsl */ `
+fn f3d_hash2d(p: vec2<f32>) -> f32 {
+  return fract(1.0e4 * sin(17.0 * p.x + 0.1 * p.y) * (0.1 + abs(sin(13.0 * p.y + p.x))));
+}
+fn f3d_hash3d(p: vec3<f32>) -> f32 {
+  return f3d_hash2d(vec2<f32>(f3d_hash2d(p.xy), p.z));
+}
+fn f3d_hashed_alpha_effective(alpha: f32, cutoff: f32) -> f32 {
+  let a = clamp(alpha, 0.0, 1.0);
+  if (cutoff <= 0.0001) { return a; }
+  if (cutoff >= 0.9999) { return select(0.0, 1.0, a >= 1.0); }
+  if (cutoff < 0.5) { return clamp(a / max(2.0 * cutoff, 1e-4), 0.0, 1.0); }
+  return clamp((a - (2.0 * cutoff - 1.0)) / max(2.0 * (1.0 - cutoff), 1e-4), 0.0, 1.0);
+}
+fn f3d_hashed_alpha_3d(obj_pos: vec3<f32>, frag_xy: vec2<f32>, dpos_len: f32, frame_index: f32) -> f32 {
+  let max_deriv = max(dpos_len, 1e-6);
+  let pix_scale = 1.0 / (0.5 * max_deriv);
+  let log_scale = log2(pix_scale);
+  let pix_scales = vec2<f32>(exp2(floor(log_scale)), exp2(ceil(log_scale)));
+  let alpha_low = f3d_hash3d(floor(pix_scales.x * obj_pos));
+  let alpha_high = f3d_hash3d(floor(pix_scales.y * obj_pos));
+  let lerp_factor = fract(log_scale);
+  let x = (1.0 - lerp_factor) * alpha_low + lerp_factor * alpha_high;
+  let a = min(lerp_factor, 1.0 - lerp_factor);
+  let cases = vec3<f32>(
+    x * x / max(2.0 * a * (1.0 - a), 1e-5),
+    (x - 0.5 * a) / max(1.0 - a, 1e-5),
+    1.0 - ((1.0 - x) * (1.0 - x) / max(2.0 * a * (1.0 - a), 1e-5)),
+  );
+  var h = select(select(cases.z, cases.y, x < (1.0 - a)), cases.x, x < a);
+  if (frame_index >= 0.0) {
+    let j = frag_xy + vec2<f32>(5.588238 * frame_index, 5.588238 * frame_index);
+    let ign = fract(52.9829189 * fract(dot(j, vec2<f32>(0.06711056, 0.00583715))));
+    h = fract(h + ign);
+  }
+  return clamp(h, 1.0 / 255.0, 254.0 / 255.0);
+}
+`;
+
+/**
+ * Chiang, Li & Burley (SIGGRAPH 2019) / Cycles smooth shadow-terminator offset:
+ * lifts direct shadow-map sampling along the tangent-plane sagitta toward the
+ * smooth vertex normal, strictly zero whenever `N_geom == N_smooth`.
+ */
+export const SHADOW_TERMINATOR_OFFSET_WGSL = /* wgsl */ `
+fn f3d_shadow_terminator_offset(
+  n_smooth: vec3<f32>,
+  n_geom: vec3<f32>,
+  dpos_len: f32,
+  dn_len: f32,
+  strength: f32
+) -> vec3<f32> {
+  let cos_ng = clamp(dot(n_geom, n_smooth), 0.0, 1.0);
+  let sin2 = max(1.0 - cos_ng * cos_ng, 0.0);
+  if (sin2 <= 1e-6 || dn_len <= 1e-6 || strength <= 0.0) {
+    return vec3<f32>(0.0);
+  }
+  let tangent_dir = n_smooth - n_geom * cos_ng;
+  let r_local = clamp(dpos_len / max(dn_len, 1e-4), 0.0, min(dpos_len * 200.0, 50.0));
+  let lift = min(strength * r_local * (1.0 - cos_ng), r_local * 0.25);
+  return (n_smooth + tangent_dir) * lift;
+}
+`;
+
+/** Pure JS reference matching `f3d_hashed_alpha_effective` for unit verification. */
+export function hashedAlphaEffectiveCoverage(alpha, cutoff = 0) {
+  const a = Math.max(0, Math.min(1, alpha));
+  if (cutoff <= 0.0001) return a;
+  if (cutoff >= 0.9999) return a >= 1 ? 1 : 0;
+  if (cutoff < 0.5) return Math.max(0, Math.min(1, a / Math.max(2 * cutoff, 1e-4)));
+  return Math.max(0, Math.min(1, (a - (2 * cutoff - 1)) / Math.max(2 * (1 - cutoff), 1e-4)));
+}
+
+/** Pure JS reference matching `f3d_shadow_terminator_offset` for unit verification. */
+export function computeShadowTerminatorOffset(nSmooth, nGeom, dposLen, dnLen, strength = 1.5) {
+  const cosNg = Math.max(0, Math.min(1, nGeom[0] * nSmooth[0] + nGeom[1] * nSmooth[1] + nGeom[2] * nSmooth[2]));
+  const sin2 = Math.max(1 - cosNg * cosNg, 0);
+  if (sin2 <= 1e-6 || dnLen <= 1e-6 || strength <= 0) return [0, 0, 0];
+  const tx = nSmooth[0] - nGeom[0] * cosNg;
+  const ty = nSmooth[1] - nGeom[1] * cosNg;
+  const tz = nSmooth[2] - nGeom[2] * cosNg;
+  const rLocal = Math.max(0, Math.min(dposLen / Math.max(dnLen, 1e-4), Math.min(dposLen * 200, 50)));
+  const lift = Math.min(strength * rLocal * (1 - cosNg), rLocal * 0.25);
+  return [(nSmooth[0] + tx) * lift, (nSmooth[1] + ty) * lift, (nSmooth[2] + tz) * lift];
+}
 
 function surfaceShader(
   mapMask,
@@ -461,11 +655,35 @@ function surfaceShader(
   alphaTextureComponent = "g",
   matcap = false,
   visualQuality = null,
+  mrtGbuffer = null,
+  shadowMode = "standard",
+  motionLocations = null,
+  glRows = false,
 ) {
+  // Keep the original screen-space derivative basis for generated normals.
+  const dy = glRows ? "-" : "";
+  const csm3Shadow = shadowed && shadowMode === "csm3";
+  const spotShadows = shadowed && shadowMode === "spots";
+  const mrtActive = mrtGbuffer !== null && !depthOnly;
+  const mrtExtended = mrtActive && mrtGbuffer.mode === "extended";
+  const previousInputs = motionLocations ? motionLocations.map((location, i) =>
+    `, @location(${location}) previous_${i}: vec${motionLocations.length === 4 ? 4 : 3}<f32>`).join("") : "";
+  const mrtDeferredEligible = mrtActive && mrtGbuffer.deferredIndirect === true && lit && !coated && !toon && !matcap && !phong;
+  const contactPairs = mrtDeferredEligible && mrtGbuffer.contactPairs;
   const useKaplanyanAA = visualQuality?.specularAA === "kaplanyan-hill" && !phong && !toon && !matcap;
   const specAAVariance = Number.isFinite(visualQuality?.specularAAVariance) ? visualQuality.specularAAVariance : 0.15;
   const specAAThreshold = Number.isFinite(visualQuality?.specularAAThreshold) ? visualQuality.specularAAThreshold : 0.18;
   const useMultiScatterDirect = visualQuality?.multiScattering === "multiple" && !phong && !toon && !matcap;
+  const useEonDiffuse = visualQuality?.diffuseModel === "eon" && !phong && !toon && !matcap;
+  const useHorizonSpec = visualQuality?.horizonSpecularOcclusion === true && (mapMask & 4) !== 0 && !phong && !toon && !matcap;
+  const useHashedAlpha = visualQuality?.hashedAlpha === true;
+  const useAerialBlend = visualQuality?.aerialPerspective === true && mrtActive;
+  const useMipLodBias = visualQuality !== null && visualQuality?.mipLodBias !== false && !depthOnly;
+  const pennerSssFields = visualQuality?.pennerSss === true && !depthOnly;
+  const usePennerSss = pennerSssFields && lit && !phong && !toon && !matcap;
+  const shadowTerminatorStrength = shadowed && lit && !flat && !matcap && !depthOnly &&
+    Number.isFinite(visualQuality?.shadowTerminatorOffset) && visualQuality.shadowTerminatorOffset > 0
+    ? visualQuality.shadowTerminatorOffset : 0;
   // srgbOutput: encode in the shader (r186 sRGBTransferOETF) for a non-sRGB
   // attachment, so fixed-function blending sees encoded values, as WebGL does.
   const encode = value => srgbOutput ? `f3d_srgb_oetf(${value})` : value;
@@ -487,7 +705,8 @@ function surfaceShader(
   // Independent PBR/specular maps must fit with coating/opacity maps, fog and
   // batched draw indices. Pack pairs of UVs into vec4
   // varyings in this profile, without changing the legacy shader interfaces.
-  const packedMapUvs = !!(mapMask & EXTENDED_MAPS);
+  // Reserve the final two interstage slots for unjittered clip coordinates.
+  const packedMapUvs = mrtActive || !!(mapMask & EXTENDED_MAPS);
   const varyingMaps = mapSlots(mappedMask);
   // Secondary UVs on immutable/deformed geometry are packed by active map,
   // so a lone high-numbered PBR slot does not require vertex location 16/17.
@@ -499,6 +718,28 @@ function surfaceShader(
   const fogLocation = packedMapUvs ? varyingTail : 14;
   const drawLocation = packedMapUvs ? varyingTail + Number(fogCode !== "") : mapMask & 256 ? 15 : coated ? 13 : 10;
   const tangentAttribute = (normalMapped || coatNormalMapped) && !derivative;
+  let hashPosLocation = null;
+  if (useHashedAlpha) {
+    const used = new Set([0, 1]);
+    if (lit || clippingCapacity) used.add(2);
+    if (lit) used.add(3);
+    if (tangentAttribute) used.add(4);
+    if (packedMapUvs) {
+      const pairCount = Math.ceil(varyingMaps.length / 2);
+      for (let i = 0; i < pairCount; i++) used.add(5 + i);
+    } else {
+      for (const slot of varyingMaps) used.add(5 + slot);
+    }
+    if (fogCode) used.add(fogLocation);
+    if (instanceStride) used.add(drawLocation);
+    if (mrtActive) { used.add(14); used.add(15); }
+    for (let loc = 0; loc < 16; loc++) {
+      if (!used.has(loc)) { hashPosLocation = loc; break; }
+    }
+  }
+  const hashPosExpr = hashPosLocation !== null
+    ? "input.hash_pos"
+    : (lit || clippingCapacity ? "input.world" : "vec3<f32>(input.uv, 0.0)");
   // Flat shading derives normals from world-position derivatives; geometry
   // without a normal stream (e.g. GLTFLoader flatShading meshes) binds none.
   const normalInput = lit && !(flat && geometryChannels?.normal === false);
@@ -518,7 +759,9 @@ function surfaceShader(
   const samples = mapSlots(mapMask & ~generatedMask)
     .map(
       (slot) =>
-        `let ${names[slot]}_texel = textureSample(${names[slot]}_texture, ${names[slot]}_sampler, ${coordinates(slot)});`,
+        useMipLodBias
+          ? `let ${names[slot]}_texel = textureSampleBias(${names[slot]}_texture, ${names[slot]}_sampler, ${coordinates(slot)}, ${lit ? "lighting.light_params.w" : "draw_info.emission_roughness.w"});`
+          : `let ${names[slot]}_texel = textureSample(${names[slot]}_texture, ${names[slot]}_sampler, ${coordinates(slot)});`,
     )
     .join("\n  ");
   const normalMatrix = occluded || normalMapped || phong
@@ -542,31 +785,48 @@ function surfaceShader(
   let matcap_coordinate = vec2<f32>(dot(${textureTransforms ? "draw_info.map_uv[2]" : "draw_info.uv_x"}.xyz, vec3<f32>(matcap_uv, 1.0)), dot(${textureTransforms ? "draw_info.map_uv[3]" : "draw_info.uv_y"}.xyz, vec3<f32>(matcap_uv, 1.0)));
   let matcap_color = textureSample(matcap_texture, matcap_sampler, matcap_coordinate).rgb;` : "let matcap_color = vec3<f32>(mix(0.2, 0.8, matcap_uv.y));"}
   let rgb = rgba.rgb * matcap_color;` : "";
+  // Toon gradients need a uniform light loop for implicit derivatives.
+  const clusters = threeLights && visualQuality?.clusters;
+  const compact = clusters && !toon && !matcap;
+  const bulbs = threeLights && visualQuality?.bulbHighlights && !phong && !toon && !matcap;
   const lighting = lit
     ? /* wgsl */ `
 struct Light { vector: vec4<f32>, radiance: vec4<f32>, direction: vec4<f32>, cone: vec4<f32> }
-struct Lighting { camera: vec4<f32>, light_params: vec4<f32>, lights: array<Light, 8>${threeLights ? ", view_x: vec4<f32>, view_y: vec4<f32>, view_z: vec4<f32>" : ""} }
-@group(${textured ? 2 : 1}) @binding(0) var<uniform> lighting: Lighting;${(threeLights || useMultiScatterDirect) && !matcap ? animationDfgWgsl() : ""}${useKaplanyanAA ? "\n" + KAPLANYAN_HILL_SPECULAR_AA_WGSL : ""}${useMultiScatterDirect ? "\n" + MULTI_SCATTERING_GGX_WGSL : ""}
-${shadowed ? projectedShadowWgsl(textured ? 2 : 1, threeLights) : ""}${environmentCode ? "\n" + environmentCode : ""}
-fn unit_vector(v: vec3<f32>) -> vec3<f32> {
+struct Lighting { camera: vec4<f32>, light_params: vec4<f32>, lights: array<Light, ${clusters?.FORWARD_LIGHTS ?? MAX_LIGHTS}>${threeLights ? ", view_x: vec4<f32>, view_y: vec4<f32>, view_z: vec4<f32>" : ""} }
+@group(${textured ? 2 : 1}) @binding(0) var<uniform> lighting: Lighting;${(threeLights || useMultiScatterDirect) && !matcap ? animationDfgWgsl() : ""}${useKaplanyanAA ? "\n" + KAPLANYAN_HILL_SPECULAR_AA_WGSL : ""}${useMultiScatterDirect ? "\n" + MULTI_SCATTERING_GGX_WGSL : ""}${useEonDiffuse ? "\n" + EON_DIFFUSE_WGSL : ""}${useHorizonSpec ? "\n" + HORIZON_SPECULAR_OCCLUSION_WGSL : ""}${shadowTerminatorStrength > 0 ? "\n" + SHADOW_TERMINATOR_OFFSET_WGSL : ""}
+${bulbs ? BULB_SPECULAR_WGSL : ""}${compact ? clusters.forwardClusterWgsl(textured ? 2 : 1) : ""}${shadowed ? (csm3Shadow ? projectedCsm3PcssWgsl(textured ? 2 : 1, true) : projectedShadowWgsl(textured ? 2 : 1, threeLights && !spotShadows, glRows, spotShadows)) : ""}${environmentCode ? "\n" + environmentCode : ""}
+${mrtDeferredEligible ? "var<private> f3d_contact_owner: u32;\n" : ""}${contactPairs ? `var<private> f3d_contact_second: u32;
+var<private> f3d_first_rgb: vec3f;
+var<private> f3d_second_rgb: vec3f;
+var<private> f3d_three_shares: u32;
+fn f3d_contact_share(part: vec3f, total: vec3f) -> u32 {
+  let fraction = part / max(total, vec3f(1e-30));
+  let share = vec3u(round(15.0 * clamp(fraction, vec3f(0), vec3f(1))));
+  return share.x | (share.y << 4u) | (share.z << 8u);
+}
+` : ""}fn unit_vector(v: vec3<f32>) -> vec3<f32> {
   let scale = max(max(abs(v.x), abs(v.y)), abs(v.z));
   if (scale == 0.0) { return vec3<f32>(0.0); }
   let scaled = v / scale;
   return scaled * inverseSqrt(dot(scaled, scaled));
 }
-${matcap ? "" : `fn illuminate(base: vec3<f32>, position: vec3<f32>, normal: vec3<f32>, metallic: f32, roughness: f32, emission: vec3<f32>${ambientOcclusion ? ", occlusion: f32" : ""}${phong ? ", specular_strength: f32" : ""}${sourcePhysical ? ", specular_color: vec3<f32>, specular_f90: f32" : ""}${sourceCoat ? ", specular_lobe: bool, shadow_normal: vec3<f32>" : ""}) -> vec3<f32> {
+${matcap ? "" : `fn illuminate(base: vec3<f32>, position: vec3<f32>, normal: vec3<f32>, metallic: f32, roughness: f32, emission: vec3<f32>${ambientOcclusion ? ", occlusion: f32" : ""}${phong ? ", specular_strength: f32" : ""}${sourcePhysical ? ", specular_color: vec3<f32>, specular_f90: f32" : ""}${sourceCoat ? ", specular_lobe: bool, shadow_normal: vec3<f32>" : ""}${mrtDeferredEligible ? ", defer_indirect: bool" : ""}${shadowTerminatorStrength > 0 ? ", shadow_position: vec3<f32>" : ""}${useHorizonSpec ? ", horizon_geo_n: vec3<f32>" : ""}${usePennerSss ? ", sss_curv: f32" : ""}) -> vec3<f32> {
   var view = unit_vector(lighting.camera.xyz - position);
   if (lighting.camera.w > 0.0) { view = lighting.camera.xyz; }
   let nv = max(dot(normal, view), 0.0);${threeLights || useMultiScatterDirect ? `
   let dfg = f3d_dfg(roughness, clamp(dot(normal, view), 0.0, 1.0));
   let dfg_ess = dfg.x + dfg.y;` : ""}
-  var result = emission;${environmentCode ? "\n  result += environment_lighting(base, normal, view, metallic, roughness, draw_info.options.z == 2.0" + (sourcePhysical ? ", specular_color, specular_f90" : "") + ")" + (ambientOcclusion ? " * occlusion" : "") + ";" : ""}
-  for (var i = 0u; i < u32(lighting.light_params.x); i++) {
+  var result = emission;${environmentCode ? (mrtDeferredEligible ? "\n  if (!defer_indirect) { result += environment_lighting(base, normal, view, metallic, roughness, draw_info.options.z == 2.0" + (sourcePhysical ? ", specular_color, specular_f90" : "") + ")" + (ambientOcclusion ? " * occlusion" : "") + "; }" : "\n  result += environment_lighting(base, normal, view, metallic, roughness, draw_info.options.z == 2.0" + (sourcePhysical ? ", specular_color, specular_f90" : "") + ")" + (ambientOcclusion ? " * occlusion" : "") + ";") : ""}
+  ${compact ? `let cell = forward_cell(position);
+  for (var k = 0u; k < cell.count; k++) {
+    var i = k;
+    if (cell.overflowed == 0u) { i = cell_indices[cell.offset + k]; }` :
+    "for (var i = 0u; i < u32(lighting.light_params.x); i++) {"}
     let light = lighting.lights[i];
     ${indirectLights ? `// Light kind is frame-uniform. Keep derivative/
     // implicit-sample toon work
     // inside the uniform direct-light arm, never behind a per-fragment exit.
-    if (light.radiance.w >= 3.0) {
+    if (light.radiance.w >= 3.0) {${mrtDeferredEligible ? "\n      if (defer_indirect) { continue; }" : ""}
       ${sourceCoat ? "// The native clearcoat layer receives specular environment radiance, never ambient diffuse.\n      if (specular_lobe) { continue; }\n      " : ""}
       var irradiance = light.radiance.rgb;
       if (light.radiance.w == 4.0) {
@@ -588,11 +848,11 @@ ${matcap ? "" : `fn illuminate(base: vec3<f32>, position: vec3<f32>, normal: vec
       result += irradiance * diffuse / 3.141592653589793${threeLights ? " * indirect_energy" : ""}${ambientOcclusion ? " * occlusion" : ""};
     } else {
     ` : ""}var incoming = -light.vector.xyz;
-    var attenuation = 1.0;
+    var attenuation = 1.0;${bulbs ? "\n    var angular_radius = 0.0;" : ""}
     if (light.radiance.w > 0.0) {
       let delta = light.vector.xyz - position;
       let distance = length(delta);
-      incoming = unit_vector(delta);
+      incoming = unit_vector(delta);${bulbs ? "\n      angular_radius = light.cone.w / max(distance, 1e-7);" : ""}
       attenuation = 1.0 / max(${threeLights ? "pow(distance, light.cone.z)" : "distance * distance"}, ${phong || toon || threeLights ? "0.01" : "0.000001"});
       if (light.direction.w > 0.0) {
         let ratio = distance / light.direction.w;
@@ -615,9 +875,14 @@ ${matcap ? "" : `fn illuminate(base: vec3<f32>, position: vec3<f32>, normal: vec
     if (width > 0.0) {
       nl = mix(0.7, 1.0, smoothstep(0.7 - width, 0.7 + width, gradient_coordinate.x));
     }`}
-    let brdf = base / 3.141592653589793;` : `let nl = max(dot(normal, incoming), 0.0);
-    if (nl <= 0.0 || attenuation <= 0.0) { continue; }
-    var brdf = base / 3.141592653589793;
+    let brdf = base / 3.141592653589793;` : `${usePennerSss ? `let nl_signed = dot(normal, incoming);
+    let nl = max(nl_signed, 0.0);
+    let f3d_sss_wrap_on = ${sourceCoat ? "!specular_lobe && " : ""}draw_info.sss_params.x > 0.0;
+    let f3d_sss_back_on = ${sourceCoat ? "!specular_lobe && " : ""}draw_info.sss_params.y > 0.0;
+    let f3d_sss_on = f3d_sss_wrap_on || f3d_sss_back_on;
+    if ((!f3d_sss_on && nl <= 0.0) || attenuation <= 0.0) { continue; }` : `let nl = max(dot(normal, incoming), 0.0);
+    if (nl <= 0.0 || attenuation <= 0.0) { continue; }`}
+    var brdf = base / 3.141592653589793;${usePennerSss ? "\n    var f3d_sss_wrapped = vec3<f32>(0.0);" : ""}
     ${phong ? `// r186 bsdfs.glsl.js + common.glsl.js: normalized Blinn-Phong,
     // implicit G=1/4 and the upstream exponential Schlick approximation.
     let half_vector = unit_vector(incoming + view);
@@ -630,28 +895,38 @@ ${matcap ? "" : `fn illuminate(base: vec3<f32>, position: vec3<f32>, normal: vec
     brdf += fresnel * (0.25 * distribution * specular_strength);` : threeLights ? `if (draw_info.options.z == 2.0) {
       // r186 PhysicalLightingModel.direct: dielectric Schlick weights diffuse;
       // metal-blended F0 and fixed F90=1 drive the compensated GGX lobe.
-      let half_vector = unit_vector(incoming + view);
+      ${bulbs ? `let bulb = f3d_bulb(incoming, reflect(-view, normal), angular_radius, roughness * roughness);
+      let half_vector = unit_vector(bulb.xyz + view);` : "let half_vector = unit_vector(incoming + view);"}
       let nh = clamp(dot(normal, half_vector), 0.0, 1.0);
       let vh = clamp(dot(view, half_vector), 0.0, 1.0);
       let alpha = roughness * roughness;
       let a2 = alpha * alpha;
       let nh2 = nh * nh;
       let denominator = nh2 * (a2 - 1.0) + 1.0;
-      let distribution = a2 / (3.141592653589793 * denominator * denominator);
+      let distribution = a2 / (3.141592653589793 * denominator * denominator)${bulbs ? " * bulb.w" : ""};
       let gv = nl * sqrt(a2 + (1.0 - a2) * nv * nv);
       let gl = nv * sqrt(a2 + (1.0 - a2) * nl * nl);
       let visibility = 0.5 / max(gv + gl, 1e-6);
       let schlick = exp2((-5.55473 * vh - 6.98316) * vh);
-      let fresnel_dielectric = specular_color * (1.0 - schlick) + vec3<f32>(specular_f90 * schlick);
+      ${bulbs ? `let center_vh = clamp(dot(view, unit_vector(incoming + view)), 0.0, 1.0);
+      let center_schlick = exp2((-5.55473 * center_vh - 6.98316) * center_vh);
+      let fresnel_dielectric = specular_color * (1.0 - center_schlick) + vec3<f32>(specular_f90 * center_schlick);` :
+        "let fresnel_dielectric = specular_color * (1.0 - schlick) + vec3<f32>(specular_f90 * schlick);"}
       let f0 = mix(specular_color, base, metallic);
       let fresnel = f0 * (1.0 - schlick) + vec3<f32>(schlick);
       ${sourceCoat ? `if (specular_lobe) {
         // r186 clearcoat BRDF_GGX: F0=0.04, F90=1, no base-layer diffuse
         // or multi-scattering compensation in this separate dielectric lobe.
-        brdf = fresnel * distribution * visibility;
+        brdf = fresnel * distribution * visibility${useHorizonSpec ? " * f3d_horizon_specular_occlusion(horizon_geo_n, normal, view, incoming)" : ""};
       } else {` : ""}
-      brdf = (vec3<f32>(1.0) - fresnel_dielectric) * (1.0 - metallic) * base / 3.141592653589793 +
-        fresnel * distribution * visibility * (f0 * (1.0 / dfg_ess - 1.0) + vec3<f32>(1.0));${sourceCoat ? "\n      }" : ""}
+      ${usePennerSss ? `let f3d_spec_brdf = fresnel * distribution * visibility * (f0 * (1.0 / dfg_ess - 1.0) + vec3<f32>(1.0))${useHorizonSpec ? " * f3d_horizon_specular_occlusion(horizon_geo_n, normal, view, incoming)" : ""};
+      if (f3d_sss_wrap_on) {
+        f3d_sss_wrapped = (vec3<f32>(1.0) - fresnel_dielectric) * f3d_penner_wrapped_diffuse(base * (1.0 - metallic), nl_signed, sss_curv, draw_info.sss_params.x);
+        brdf = f3d_spec_brdf;
+      } else {
+        brdf = (vec3<f32>(1.0) - fresnel_dielectric) * (1.0 - metallic) * ${useEonDiffuse ? "f3d_eon_diffuse_brdf(base, (roughness * roughness) * (roughness * roughness) * 0.28, normal, incoming, view)" : "base / 3.141592653589793"} + f3d_spec_brdf;
+      }` : `brdf = (vec3<f32>(1.0) - fresnel_dielectric) * (1.0 - metallic) * ${useEonDiffuse ? "f3d_eon_diffuse_brdf(base, (roughness * roughness) * (roughness * roughness) * 0.28, normal, incoming, view)" : "base / 3.141592653589793"} +
+        fresnel * distribution * visibility * (f0 * (1.0 / dfg_ess - 1.0) + vec3<f32>(1.0))${useHorizonSpec ? " * f3d_horizon_specular_occlusion(horizon_geo_n, normal, view, incoming)" : ""};`}${sourceCoat ? "\n      }" : ""}
     }` : `if (draw_info.options.z == 2.0) {
       if (nv <= 0.0) { continue; }
       let half_vector = unit_vector(incoming + view);
@@ -667,15 +942,57 @@ ${matcap ? "" : `fn illuminate(base: vec3<f32>, position: vec3<f32>, normal: vec
       let f0 = mix(vec3<f32>(0.04), base, metallic);
       let edge = 1.0 - vh;
       let fresnel = f0 + (vec3<f32>(1.0) - f0) * edge * edge * edge * edge * edge;
-      ${useMultiScatterDirect ? "let ms_comp = f3d_multiscatter_ggx_comp(f0, dfg_ess);\n      brdf = (vec3<f32>(1.0) - fresnel) * (1.0 - metallic) * base / 3.141592653589793 + fresnel * distribution * visibility * ms_comp;" : "brdf = (vec3<f32>(1.0) - fresnel) * (1.0 - metallic) * base / 3.141592653589793 + fresnel * distribution * visibility;"}
+      ${useMultiScatterDirect ? `let ms_comp = f3d_multiscatter_ggx_comp(f0, dfg_ess);\n      brdf = (vec3<f32>(1.0) - fresnel) * (1.0 - metallic) * ${useEonDiffuse ? "f3d_eon_diffuse_brdf(base, (perceptual_roughness * perceptual_roughness) * (perceptual_roughness * perceptual_roughness) * 0.28, normal, incoming, view)" : "base / 3.141592653589793"} + fresnel * distribution * visibility * ms_comp${useHorizonSpec ? " * f3d_horizon_specular_occlusion(horizon_geo_n, normal, view, incoming)" : ""};` : `brdf = (vec3<f32>(1.0) - fresnel) * (1.0 - metallic) * ${useEonDiffuse ? "f3d_eon_diffuse_brdf(base, (perceptual_roughness * perceptual_roughness) * (perceptual_roughness * perceptual_roughness) * 0.28, normal, incoming, view)" : "base / 3.141592653589793"} + fresnel * distribution * visibility${useHorizonSpec ? " * f3d_horizon_specular_occlusion(horizon_geo_n, normal, view, incoming)" : ""};`}
     }`}`}
     ${
-      shadowed
+      spotShadows
         ? `var visibility = 1.0;
-    if (i == u32(shadow_info.options.x)) { visibility = projected_shadow(position, ${sourceCoat ? "shadow_normal" : "normal"}); }`
+    if (light.vector.w > 0.0) { visibility = projected_shadow(${shadowTerminatorStrength > 0 ? "shadow_position" : "position"}, ${sourceCoat ? "shadow_normal" : "normal"}, i32(light.vector.w) - 1); }`
+        : shadowed
+        ? `var visibility = 1.0;
+    if (i == u32(${csm3Shadow ? "csm3_info.texel.w" : "shadow_info.options.x"})) { visibility = projected_shadow(${shadowTerminatorStrength > 0 ? "shadow_position" : "position"}, ${sourceCoat ? "shadow_normal" : "normal"}); }`
         : ""
     }
-    result += light.radiance.rgb * brdf * (nl * attenuation) ${shadowed ? "* visibility" : ""};${indirectLights ? "\n    }" : ""}
+    ${mrtDeferredEligible ? "let before_light = result;\n    " : ""}result += light.radiance.rgb * ${usePennerSss ? "(brdf * nl + f3d_sss_wrapped) * attenuation" : "brdf * (nl * attenuation)"} ${shadowed ? "* visibility" : ""};${usePennerSss ? `
+    if (f3d_sss_back_on) {
+      let f3d_thick = ${csm3Shadow ? "select(draw_info.sss_params.z * 0.5, f3d_last_shadow_thickness, f3d_last_shadow_thickness > 0.0)" : "draw_info.sss_params.z * 0.5"};
+      result += light.radiance.rgb * f3d_backlit_translucency(f3d_thick, draw_info.sss_params.z, draw_info.sss_tint.rgb, view, incoming, normal, draw_info.sss_params.w, draw_info.sss_tint.w, draw_info.sss_params.y) * attenuation;
+    }` : ""}${mrtDeferredEligible ? `
+    // Count only lights that changed the direct term, including backlighting.
+    // i is the original packet index even in a compacted cluster.
+    if (defer_indirect && lighting.light_params.x > 1.0 && any(result != before_light)) {
+      ${contactPairs ? `let added = result - before_light;
+      if (f3d_contact_owner == 0u) {
+        f3d_contact_owner = i + 1u;
+        f3d_first_rgb = added;
+      } else if (f3d_contact_second == 0u) {
+        f3d_contact_second = i + 1u;
+        f3d_second_rgb = added;
+      } else {
+        // If the three primary slots are the only contributors, their
+        // indices are implicit. Spend the saved bits on two cumulative RGB
+        // shares. Rounding cumulative shares keeps all three weights >= 0.
+        f3d_three_shares = 0u;
+        let slots = (f3d_contact_owner - 1u) | ((f3d_contact_second - 1u) << 6u) | (i << 12u);
+        if (slots == u32(lighting.light_params.y)) {
+          f3d_three_shares = 0x1000000u | f3d_contact_share(f3d_first_rgb, result)
+              | (f3d_contact_share(before_light, result) << 12u);
+        }
+        // Keep the brightest for other triples or a later fourth source.
+        // A repeated slot denotes the untraced residual light.
+        let luma = vec3f(0.2126, 0.7152, 0.0722);
+        if (f3d_contact_second != f3d_contact_owner && dot(f3d_second_rgb, luma) > dot(f3d_first_rgb, luma)) {
+          f3d_contact_owner = f3d_contact_second;
+          f3d_first_rgb = f3d_second_rgb;
+        }
+        if (dot(added, luma) > dot(f3d_first_rgb, luma)) {
+          f3d_contact_owner = i + 1u;
+          f3d_first_rgb = added;
+        }
+        f3d_contact_second = f3d_contact_owner;
+        f3d_second_rgb = result - f3d_first_rgb;
+      }` : "f3d_contact_owner = select(65u, i + 1u, f3d_contact_owner == 0u);"}
+    }` : ""}${indirectLights ? "\n    }" : ""}
   }
   return result;
 }
@@ -685,7 +1002,7 @@ ${matcap ? "" : `fn illuminate(base: vec3<f32>, position: vec3<f32>, normal: vec
   return /* wgsl */ `
 ${phong ? "// Matrix padding at words 51/55/59: AO strength, specular G, specular B.\nstruct PhongNormal { x: vec3<f32>, strength: f32, y: vec3<f32>, specular_g: f32, z: vec3<f32>, specular_b: f32 }\n" : occluded || normalMapped ? "// Same 48-byte layout as mat3x3; column paddings hold AO strength (51) and normal scale Y (55).\nstruct OcclusionNormal { x: vec3<f32>, strength: f32, y: vec3<f32>, pad0: f32, z: vec3<f32>, pad1: f32 }\n" : ""}struct DrawInfo {
   clip_from_local: mat4x4<f32>, color: vec4<f32>, options: vec4<f32>, uv_x: vec4<f32>, uv_y: vec4<f32>,
-  world_from_local: mat4x4<f32>, normal_from_local: ${phong ? "PhongNormal" : occluded || normalMapped ? "OcclusionNormal" : "mat3x3<f32>"}, emission_roughness: vec4<f32>${clippingCapacity ? animationClippingFields(clippingCapacity) : ""}${textureTransforms ? animationUvFields(uvSlots) : ""}${threeLights ? ", physical_specular_color: vec4<f32>, physical_specular_params: vec4<f32>" : ""}
+  world_from_local: mat4x4<f32>, normal_from_local: ${phong ? "PhongNormal" : occluded || normalMapped ? "OcclusionNormal" : "mat3x3<f32>"}, emission_roughness: vec4<f32>${clippingCapacity ? animationClippingFields(clippingCapacity) : ""}${textureTransforms ? animationUvFields(uvSlots) : ""}${threeLights ? ", physical_specular_color: vec4<f32>, physical_specular_params: vec4<f32>" : ""}${mrtActive ? ", motion_current: mat4x4<f32>, motion_previous: mat4x4<f32>" : ""}${pennerSssFields ? ", sss_params: vec4<f32>, sss_tint: vec4<f32>" : ""}
 }
 ${
   instanceStride
@@ -694,9 +1011,63 @@ ${
 var<private> draw_info: DrawInfo;`
     : "@group(0) @binding(0) var<uniform> draw_info: DrawInfo;"
 }
-${declarations}${coated ? "\n@group(1) @binding(16) var<uniform> clearcoat_info: vec4<f32>;" : ""}${srgbOutput && !depthOnly ? SRGB_OETF_WGSL : ""}
+${usePennerSss ? emitPennerSssWgsl(0, 7, 8) + "\n" : ""}${declarations}${coated ? "\n@group(1) @binding(16) var<uniform> clearcoat_info: vec4<f32>;" : ""}${srgbOutput && !depthOnly ? SRGB_OETF_WGSL : ""}${useHashedAlpha ? "\n" + HASHED_ALPHA_3D_WGSL : ""}${useAerialBlend ? `
+struct AerialBlendParams { cam: vec4<f32>, flags: vec4<f32>, froxel: vec4<f32> } // cam=(w,h,near,far), flags=(aerialEn,ortho,reversedZ,froxelEn), froxel=(fNear,fFar,fGridD,0)
+@group(0) @binding(2) var<uniform> aerial_blend_info: AerialBlendParams;
+@group(0) @binding(3) var aerial_blend_3d: texture_3d<f32>;
+@group(0) @binding(4) var aerial_blend_scale: texture_2d<f32>;
+@group(0) @binding(5) var aerial_blend_sampler: sampler;
+@group(0) @binding(6) var froxel_blend_3d: texture_3d<f32>;
+fn f3d_apply_aerial_blend(rgb_in: vec3<f32>, frag_pos: vec4<f32>) -> vec3<f32> {
+  if (aerial_blend_info.flags.x < 0.5 && aerial_blend_info.flags.w < 0.5) { return rgb_in; }
+  let ortho_d = select(clamp(frag_pos.z, 0.0, 1.0), 1.0 - clamp(frag_pos.z, 0.0, 1.0), aerial_blend_info.flags.z > 0.5);
+  let z_lin = select(1.0 / max(frag_pos.w, 1e-6), mix(aerial_blend_info.cam.z, aerial_blend_info.cam.w, ortho_d), aerial_blend_info.flags.y > 0.5);
+  let uv = clamp(frag_pos.xy / max(aerial_blend_info.cam.xy, vec2<f32>(1.0)), vec2<f32>(0.0), vec2<f32>(1.0));
+  var out_rgb = max(rgb_in, vec3<f32>(0.0));
+  if (aerial_blend_info.flags.x >= 0.5) {
+    let sc = textureLoad(aerial_blend_scale, vec2<i32>(0, 0), 0);
+    let max_dist = max(sc.x, 40.0);
+    let strength = clamp(sc.y, 0.0, 1.0);
+    if (strength > 1e-4) {
+      let slice_t = clamp(sqrt(clamp(z_lin / max_dist, 0.0, 1.0)), 0.0, 1.0);
+      let aerial = textureSampleLevel(aerial_blend_3d, aerial_blend_sampler, vec3<f32>(uv, slice_t), 0.0);
+      out_rgb = out_rgb * mix(1.0, clamp(aerial.a, 0.0, 1.0), strength) + max(aerial.rgb, vec3<f32>(0.0)) * strength;
+    }
+  }
+  if (aerial_blend_info.flags.w >= 0.5) {
+    let f_near = max(aerial_blend_info.froxel.x, 0.05);
+    let f_far = max(aerial_blend_info.froxel.y, f_near + 1.0);
+    let f_d = max(aerial_blend_info.froxel.z, 1.0);
+    let f_slice = clamp(log2(max(z_lin, f_near) / f_near) / max(log2(f_far / f_near), 1e-4), 0.0, 1.0);
+    let near_fade = smoothstep(0.0, 1.0 / f_d, f_slice);
+    let w_coord = clamp((f_slice * f_d - 0.5) / f_d, 0.5 / f_d, (f_d - 0.5) / f_d);
+    let fr = textureSampleLevel(froxel_blend_3d, aerial_blend_sampler, vec3<f32>(uv, w_coord), 0.0);
+    let f_trans = mix(1.0, clamp(fr.a, 0.0, 1.0), near_fade);
+    out_rgb = out_rgb * f_trans + max(fr.rgb, vec3<f32>(0.0)) * near_fade;
+  }
+  return out_rgb;
+}` : ""}${mrtActive ? `
+fn f3d_mrt_oct_encode(n_in: vec3<f32>) -> vec2<f32> {
+  let len = length(n_in);
+  let n = select(vec3<f32>(0.0, 0.0, 1.0), n_in / len, len > 1e-6);
+  let l1 = abs(n.x) + abs(n.y) + abs(n.z);
+  var p = n.xy / max(l1, 1e-6);
+  if (n.z < 0.0) {
+    let sx = select(-1.0, 1.0, p.x >= 0.0);
+    let sy = select(-1.0, 1.0, p.y >= 0.0);
+    p = (vec2<f32>(1.0) - abs(p.yx)) * vec2<f32>(sx, sy);
+  }
+  return p;
+}
+struct MrtFragmentOutput {
+  @location(0) color: vec4<f32>,
+  @location(1) normal_material: vec4<f32>,
+  @location(2) albedo_ao: vec4<f32>,
+  @location(3) motion: vec2<f32>,
+  @location(4) reactive_flags: vec2<f32>,${mrtExtended ? "\n  @location(5) emissive: vec4<f32>," : ""}
+}` : ""}
 ${lighting}${fogCode}${clippingCapacity ? animationClippingWgsl() : ""}
-struct VertexOutput {
+struct VertexOutput {${mrtActive ? "\n  @location(14) current_xyw: vec3<f32>, @location(15) delta_xyw: vec3<f32>," : ""}${hashPosLocation !== null ? `\n  @location(${hashPosLocation}) hash_pos: vec3<f32>,` : ""}
   @builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32>, @location(1) color: vec4<f32>,${instanceStride ? `\n  @location(${drawLocation}) @interpolate(flat) draw_index: u32,` : ""}
   ${lit || clippingCapacity ? "@location(2) world: vec3<f32>," : ""}${lit ? " @location(3) normal: vec3<f32>," : ""}
   ${tangentAttribute ? "@location(4) tangent: vec4<f32>," : ""}${fogCode ? `\n  @location(${fogLocation}) fog_depth: f32,` : ""}
@@ -710,16 +1081,20 @@ struct VertexOutput {
     .map((slot) => `, @location(${coordinateLocation(slot)}) uv_${slot}: vec2<f32>`)
     .join(
       "",
-    )}${sourceChannels.map(c => `, @location(${9 + c}) uv${c}: vec2<f32>`).join("")}${nativeInstances ? ", @location(5) instance_0: vec4<f32>, @location(6) instance_1: vec4<f32>, @location(7) instance_2: vec4<f32>, @location(8) instance_3: vec4<f32>" : ""}${instanceColor ? ", @location(9) instance_color: vec3<f32>" : ""}${instanceStride ? ", @builtin(instance_index) draw_index: u32" : ""}) -> VertexOutput {
+    )}${sourceChannels.map(c => `, @location(${9 + c}) uv${c}: vec2<f32>`).join("")}${nativeInstances ? ", @location(5) instance_0: vec4<f32>, @location(6) instance_1: vec4<f32>, @location(7) instance_2: vec4<f32>, @location(8) instance_3: vec4<f32>" : ""}${instanceColor ? ", @location(9) instance_color: vec3<f32>" : ""}${instanceStride ? ", @builtin(instance_index) draw_index: u32" : ""}${previousInputs}) -> VertexOutput {
   var out: VertexOutput;${instanceStride ? "\n  draw_info = instance_draws[draw_index].info;\n  out.draw_index = draw_index;" : ""}
   ${nativeInstances ? `let instance_matrix = mat4x4<f32>(instance_0, instance_1, instance_2, instance_3);
   let instance_position = instance_matrix * vec4<f32>(position, 1.0);
   ${lit || tangentAttribute ? "let instance_basis = mat3x3<f32>(instance_0.xyz, instance_1.xyz, instance_2.xyz);" : ""}
   ${normalInput ? `// Pinned r186 defaultnormal_vertex: supports nonuniform scale, not shear.
   let instance_normal = instance_basis * (normal / vec3<f32>(dot(instance_0.xyz, instance_0.xyz), dot(instance_1.xyz, instance_1.xyz), dot(instance_2.xyz, instance_2.xyz)));` : ""}` : ""}
-  out.position = draw_info.clip_from_local * ${localPosition};${fogCode ? "\n  out.fog_depth = dot(fog_info.depth_from_clip, out.position);" : ""}
+  out.position = draw_info.clip_from_local * ${localPosition};${fogCode ? "\n  out.fog_depth = dot(fog_info.depth_from_clip, out.position);" : ""}${hashPosLocation !== null ? `\n  out.hash_pos = (${localPosition}).xyz;` : ""}${mrtActive ? `
+  out.current_xyw = (draw_info.motion_current * ${localPosition}).xyw;
+  out.delta_xyw = ((draw_info.motion_current - draw_info.motion_previous) * ${localPosition}).xyw;${motionLocations ? `
+  let previous_local = ${nativeInstances ? "mat4x4<f32>(previous_0, previous_1, previous_2, previous_3) * vec4<f32>(position, 1.0)" : "vec4<f32>(previous_0, 1.0)"};
+  out.delta_xyw += (draw_info.motion_previous * (${localPosition} - previous_local)).xyw;` : ""}` : ""}
   ${uvAttribute ? "out.uv = vec2<f32>(dot(draw_info.uv_x.xyz, vec3<f32>(uv, 1.0)), dot(draw_info.uv_y.xyz, vec3<f32>(uv, 1.0)));" : "out.uv = vec2<f32>(0.0);"}
-  out.color = ${colorWidth === 3 ? "vec4<f32>(color, 1.0)" : colorWidth === 4 ? "color" : "vec4<f32>(1.0)"};
+  out.color = ${colorWidth === 3 ? "vec4<f32>(color, 1.0)" : colorWidth === 4 ? "color" : "vec4<f32>(1.0)"};${glRows ? "\n  out.position.y = -out.position.y;" : ""}
   ${instanceColor ? "out.color = vec4<f32>(out.color.rgb * instance_color, out.color.a);" : ""}
   ${lit || clippingCapacity ? "out.world = (draw_info.world_from_local * " + localPosition + ").xyz;" : ""}
   ${lit && !normalInput ? "out.normal = vec3<f32>(0.0);" : ""}${normalInput ? `out.normal = ${varyingNormal};` : ""}
@@ -736,30 +1111,122 @@ struct VertexOutput {
     .join("\n  ")}
   return out;
 }
-@fragment fn fragment_main(input: VertexOutput${lit ? ", @builtin(front_facing) front: bool" : ""})${depthOnly ? "" : " -> @location(0) vec4<f32>"} {${instanceStride ? "\n  draw_info = instance_draws[input.draw_index].info;" : ""}${shadowed ? "\n  f3d_frag_coord = input.position.xy;" : ""}
+${(() => {
+  const buildFragmentFn = (forBlend) => {
+    const emitMrt = mrtActive && !forBlend;
+    const deferCall = emitMrt && mrtDeferredEligible;
+    const fnName = forBlend ? "fragment_main_blend" : "fragment_main";
+    const retSig = depthOnly ? "" : emitMrt ? " -> MrtFragmentOutput" : " -> @location(0) vec4<f32>";
+    const needMatOcclusion = ambientOcclusion || (emitMrt && occluded);
+    const stdIlluminateArgs = `${ambientOcclusion ? ", occlusion" : ""}, physical_dielectric, physical_f90${mrtDeferredEligible ? `, ${deferCall ? "defer_pbr" : "false"}` : ""}${shadowTerminatorStrength > 0 ? ", f3d_shadow_pos" : ""}${useHorizonSpec ? ", f3d_horizon_geo_n" : ""}${usePennerSss ? ", f3d_sss_curv" : ""}`;
+    const otherIlluminateArgs = `${ambientOcclusion ? ", occlusion" : ""}${phong ? mapMask & 2 ? ", specular_texel.r" : ", 1.0" : ""}${sourcePhysical ? ", physical_dielectric, physical_f90" : ""}${sourceCoat ? ", false, normal" : ""}${mrtDeferredEligible ? `, ${deferCall ? "defer_pbr" : "false"}` : ""}${shadowTerminatorStrength > 0 ? ", f3d_shadow_pos" : ""}${useHorizonSpec ? ", f3d_horizon_geo_n" : ""}${usePennerSss ? ", f3d_sss_curv" : ""}`;
+    const alphaDiscardCode = useHashedAlpha && !forBlend
+      ? `if (draw_info.options.y <= -0.5) {
+    let f3d_h_frame = select(-1.0, -draw_info.options.y - 2.0, draw_info.options.y <= -1.5);
+    let f3d_h_thresh = f3d_hashed_alpha_3d(${hashPosExpr}, input.position.xy, f3d_hash_dpos, f3d_h_frame);
+    let f3d_h_alpha = f3d_hashed_alpha_effective(rgba.a, max(draw_info.options.x, 0.0));
+    if (f3d_h_alpha < f3d_h_thresh) { discard; }
+  } else if (draw_info.options.x >= 0.0 && rgba.a < draw_info.options.x) { discard; }`
+      : `if (draw_info.options.x >= 0.0 && rgba.a < draw_info.options.x) { discard; }`;
+    const emissionForLit = emitMrt && mrtExtended && mrtDeferredEligible
+      ? "select(emission, vec3<f32>(0.0), defer_pbr)"
+      : "emission";
+    const finalExpr = (() => {
+      if (depthOnly) return "";
+      if (!emitMrt) {
+        const baseColorExpr = fogCode ? "apply_distance_fog(rgb, input.fog_depth)" : "rgb";
+        const blendColorExpr = useAerialBlend && forBlend ? `f3d_apply_aerial_blend(${baseColorExpr}, input.position)` : baseColorExpr;
+        if (premultipliedAlpha) {
+          return `let output_alpha = select(1.0, rgba.a, draw_info.options.y > 0.0);\n  return vec4<f32>(${encode(blendColorExpr)} * output_alpha, output_alpha);`;
+        }
+        return `return vec4<f32>(${encode(blendColorExpr)}, select(1.0, rgba.a, draw_info.options.y > 0.0));`;
+      }
+      const viewNormalExpr = lit
+        ? (threeLights
+            ? "unit_vector(vec3<f32>(dot(lighting.view_x.xyz, normal), dot(lighting.view_y.xyz, normal), dot(lighting.view_z.xyz, normal)))"
+            : "normal")
+        : "vec3<f32>(0.0, 0.0, 1.0)";
+      const roughExpr = lit && !matcap ? (phong ? "clamp(1.0 - sqrt(clamp(roughness / 256.0, 0.0, 1.0)), 0.08, 1.0)" : "clamp(roughness, 0.045, 1.0)") : "1.0";
+      const metalExpr = lit && !matcap && !phong && !toon ? "clamp(metallic, 0.0, 1.0)" : "0.0";
+      const matAoExpr = needMatOcclusion ? "clamp(occlusion, 0.0, 1.0)" : "1.0";
+      const emissiveExpr = lit && !matcap ? "max(emission, vec3<f32>(0.0))" : "vec3<f32>(0.0)";
+      const outColorExpr = deferCall
+        ? (fogCode ? "select(apply_distance_fog(rgb, input.fog_depth), rgb, defer_pbr)" : "rgb")
+        : (fogCode ? "apply_distance_fog(rgb, input.fog_depth)" : "rgb");
+      return `let output_alpha = select(1.0, rgba.a, draw_info.options.y > 0.0);
+  let mrt_view_n = ${viewNormalExpr};
+  let mrt_emission = ${emissiveExpr};
+  let mrt_em_luma = dot(mrt_emission, vec3<f32>(0.2126, 0.7152, 0.0722));
+  let mrt_col_luma = dot(max(rgb, vec3<f32>(0.0)), vec3<f32>(0.2126, 0.7152, 0.0722));
+  var mrt_flags: u32 = 8u;${fogCode ? "\n  if (fog_info.parameters.w == 0.0) { mrt_flags = mrt_flags | 16u; }" : "\n  mrt_flags = mrt_flags | 16u;"}${deferCall ? "\n  if (!defer_pbr) { mrt_flags = mrt_flags | 1u; }" : "\n  mrt_flags = mrt_flags | 1u;"}${lit && !matcap ? "\n  if (mrt_em_luma > max(mrt_col_luma * 0.35, 0.05) || draw_info.options.z == 5.0) { mrt_flags = mrt_flags | 2u; }" : "\n  mrt_flags = mrt_flags | 2u;"}
+  ${deferCall && !mrtExtended ? "if (any(mrt_emission > vec3<f32>(0.0))) { mrt_flags = mrt_flags | 32u; }\n  " : ""}let mrt_rgb = ${encode(outColorExpr)}${premultipliedAlpha ? " * output_alpha" : ""};
+  // Divide after interpolation, with the same top-down UV convention as
+  // the camera velocity pass. Missing or behind-camera history uses its fallback.
+  var velocity = vec2<f32>(100.0);
+  var reactive = 1.0;
+  let previous_w = input.current_xyw.z - input.delta_xyw.z;
+  if (input.current_xyw.z > 1e-5 && previous_w > 1e-5) {
+    // Interpolate the delta itself to avoid subtracting two rounded positions.
+    let candidate = (input.delta_xyw.xy - (input.current_xyw.xy / input.current_xyw.z) * input.delta_xyw.z)
+      / previous_w * vec2<f32>(0.5, -0.5);
+    if (all(abs(candidate) < vec2<f32>(10.0))) {
+      velocity = candidate;
+      reactive = 0.0;
+    }
+  }${deferCall ? `
+  ${contactPairs ? `var flag_word = f32(mrt_flags) / 255.0;
+  // Both words are finite normal half-floats. R stores two 6-bit slots
+  // or bit 12 and the combined share of the first two. Its sign preserves
+  // reactivity. Negative G stores the first RGB share and material flags.
+  if (f3d_contact_second != 0u && (mrt_flags & ~(2u | 16u)) == 8u) {
+    var slots = f3d_three_shares >> 12u;
+    var weights = f3d_three_shares & 0xfffu;
+    if (f3d_three_shares == 0u) {
+      slots = (f3d_contact_owner - 1u) | ((f3d_contact_second - 1u) << 6u);
+      weights = f3d_contact_share(f3d_first_rgb, f3d_first_rgb + f3d_second_rgb);
+    }
+    weights |= ((mrt_flags & 2u) << 11u) | ((mrt_flags & 16u) << 9u);
+    let pair = unpack2x16float((0x3c00u + slots) | select(0x8000u, 0u, reactive > 0.5)
+        | ((0xbc00u + weights) << 16u));
+    reactive = pair.x;
+    flag_word = pair.y;
+  } else ` : ""}if (f3d_contact_owner != 0u) {
+    // TSR tests r > 0.5. Keep that bit and use the low seven bits for
+    // the sole contributing lamp (1..64) or inseparable direct light (65).
+    reactive = (128.0 * reactive + f32(${contactPairs ? "select(f3d_contact_owner, 65u, f3d_contact_second != 0u)" : "f3d_contact_owner"})) / 255.0;
+  }` : ""}
+  return MrtFragmentOutput(
+    vec4<f32>(mrt_rgb, output_alpha),
+    vec4<f32>(f3d_mrt_oct_encode(mrt_view_n), ${roughExpr}, ${metalExpr}),
+    vec4<f32>(clamp(rgba.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), ${matAoExpr}),
+    velocity,
+    vec2<f32>(reactive, ${deferCall && contactPairs ? "flag_word" : "f32(mrt_flags) / 255.0"})${mrtExtended ? `,\n    vec4<f32>(${deferCall ? "select(vec3<f32>(0.0), mrt_emission, defer_pbr)" : "vec3<f32>(0.0)"}, 1.0)` : ""}
+  );`;
+    })();
+    return `@fragment fn ${fnName}(input: VertexOutput${lit ? ", @builtin(front_facing) front: bool" : ""})${retSig} {${instanceStride ? "\n  draw_info = instance_draws[input.draw_index].info;" : ""}${shadowed ? "\n  f3d_frag_coord = input.position.xy;" : ""}
   // Sample every map before discard or nonuniform lighting flow: implicit
   // derivatives must be evaluated in uniform control flow.
-  ${samples}${flat ? "\n  // WebGPU framebuffer Y is downward. Flat normals already face the rasterized surface.\n  let flat_normal = unit_vector(cross(dpdy(input.world), dpdx(input.world)));" : ""}
+  ${samples}${flat ? `\n  let flat_normal = unit_vector(cross(${dy}dpdy(input.world), dpdx(input.world)));` : ""}${useHashedAlpha && !forBlend ? `\n  let f3d_hash_dpos = max(length(dpdx(${hashPosExpr})), length(dpdy(${hashPosExpr})));` : ""}${shadowTerminatorStrength > 0 ? `\n  let f3d_term_dpos = max(length(dpdx(input.world)), length(dpdy(input.world)));\n  let f3d_term_n_raw = unit_vector(input.normal);\n  let f3d_term_dn = max(length(dpdx(f3d_term_n_raw)), length(dpdy(f3d_term_n_raw)));\n  let f3d_term_geom_raw = unit_vector(cross(${dy}dpdy(input.world), dpdx(input.world)));` : ""}${usePennerSss ? `\n  let f3d_sss_curv = f3d_sss_surface_curvature(${flat ? "flat_normal" : "unit_vector(input.normal)"}, input.world, 0.35);` : ""}
   ${
     derivative && normalMapped
       ? `let position_dx = dpdx(input.world);
-  let position_dy = dpdy(input.world);
+  let position_dy = ${dy}dpdy(input.world);
   let uv_dx = dpdx(${coordinates(2)});
-  let uv_dy = dpdy(${coordinates(2)});`
+  let uv_dy = ${dy}dpdy(${coordinates(2)});`
       : ""
   }${
     derivative && coatNormalMapped
       ? `\n  let coat_position_dx = dpdx(input.world);
-  let coat_position_dy = dpdy(input.world);
+  let coat_position_dy = ${dy}dpdy(input.world);
   let coat_uv_dx = dpdx(${coordinates(7)});
-  let coat_uv_dy = dpdy(${coordinates(7)});`
+  let coat_uv_dy = ${dy}dpdy(${coordinates(7)});`
       : ""
   }
   ${mapMask & 256 ? "var" : "let"} rgba = draw_info.color * input.color ${mapMask & 1 ? "* color_texel" : ""};${mapMask & 256 ? `\n  // Native r186 MaterialNode converts its opacity vec4 to float through red;\n  // the explicit/WebGL profile keeps its green-component contract.\n  rgba.a *= alpha_texel.${alphaTextureComponent};` : ""}
-  ${toon || matcap ? "// Generated-map derivatives/samples run before alpha discard, including instanced MASK draws." : "if (draw_info.options.x >= 0.0 && rgba.a < draw_info.options.x) { discard; }"}
+  ${toon || matcap ? "// Generated-map derivatives/samples run before alpha discard, including instanced MASK draws." : alphaDiscardCode}
   ${
     lit
-      ? `var normal = ${flat ? "flat_normal" : "unit_vector(input.normal)"};${coated ? "\n  var coat_normal = normal;" : ""}${sourcePhysical ? "\n  let input_geometry_normal = normal;" : ""}
+      ? `var normal = ${flat ? "flat_normal" : "unit_vector(input.normal)"};${coated ? "\n  var coat_normal = normal;" : ""}${sourcePhysical ? "\n  let input_geometry_normal = normal;" : ""}${useHorizonSpec ? `\n  let f3d_horizon_geo_n = normal${flat ? "" : " * select(-1.0, 1.0, front)"};` : ""}
   ${
     normalMapped
       ? `${
@@ -794,7 +1261,7 @@ struct VertexOutput {
   normal = unit_vector(tangent * mapped.x + bitangent * mapped.y + normal * mapped.z);`
       : ""
   }
-  ${coatNormalMapped ? clearcoatNormalCode(derivative) + "\n  " : ""}${flat ? "" : "normal *= select(-1.0, 1.0, front);"}${coated && !flat ? "\n  coat_normal *= select(-1.0, 1.0, front);" : ""}
+  ${coatNormalMapped ? clearcoatNormalCode(derivative) + "\n  " : ""}${flat ? "" : "normal *= select(-1.0, 1.0, front);"}${coated && !flat ? "\n  coat_normal *= select(-1.0, 1.0, front);" : ""}${shadowTerminatorStrength > 0 ? `\n  let f3d_term_smooth_n = f3d_term_n_raw * select(-1.0, 1.0, front);\n  let f3d_term_geom_n = select(-f3d_term_geom_raw, f3d_term_geom_raw, dot(f3d_term_geom_raw, f3d_term_smooth_n) >= 0.0);\n  let f3d_shadow_pos = input.world + f3d_shadow_terminator_offset(f3d_term_smooth_n, f3d_term_geom_n, f3d_term_dpos, f3d_term_dn, ${shadowTerminatorStrength});` : ""}
   ${matcap ? matcapColor : `let metallic = draw_info.options.w ${!phong && !toon && mapMask & 2 ? "* metallic_roughness_texel.b" : mapMask & (1 << 11) ? "* metallic_texel.b" : ""};
   ${sourcePhysical ? `// r186 MeshPhysicalNodeMaterial.setupSpecular and MaterialNode: color RGB
   // modulates dielectric F0 before min(1), intensity uses the map's ALPHA.
@@ -811,16 +1278,16 @@ struct VertexOutput {
   // derivatives here: equal footprint, but the per-axis maximum can differ.
   let normal_dxy = max(abs(dpdx(input_geometry_normal)), abs(dpdy(input_geometry_normal)));
   let roughness = select(source_roughness, min(max(source_roughness, 0.0525) + max(max(normal_dxy.x, normal_dxy.y), normal_dxy.z), 1.0), draw_info.options.z == 2.0);` : ""}
-  let emission = draw_info.emission_roughness.rgb ${mapMask & 8 ? "* emissive_texel.rgb" : ""};
-  ${ambientOcclusion ? "// glTF occlusion uses only linear R and affects indirect light, never emission or punctual light.\n  let occlusion = 1.0 + draw_info.normal_from_local.strength * (occlusion_texel.r - 1.0);\n  " : ""}${threeLights && !toon && !phong && !coated ? `var rgb = vec3<f32>(0.0);
+  let emission = draw_info.emission_roughness.rgb ${mapMask & 8 ? "* emissive_texel.rgb" : ""};${deferCall ? `\n  let defer_pbr = (draw_info.options.z == 2.0)${sourcePhysical ? " && !any(abs(physical_dielectric - vec3<f32>(0.04)) > vec3<f32>(1e-4)) && abs(physical_f90 - 1.0) <= 1e-4" : ""};` : ""}
+  ${needMatOcclusion ? "// glTF occlusion uses only linear R and affects indirect light, never emission or punctual light.\n  let occlusion = 1.0 + draw_info.normal_from_local.strength * (occlusion_texel.r - 1.0);\n  " : ""}${threeLights && !toon && !phong && !coated ? `var rgb = vec3<f32>(0.0);
   if (draw_info.options.z == 5.0) {
     // r186 MeshNormalMaterial: colorSpaceToWorking(packNormalToRGB(normalView), sRGB).
     let view_normal = unit_vector(vec3<f32>(dot(lighting.view_x.xyz, normal), dot(lighting.view_y.xyz, normal), dot(lighting.view_z.xyz, normal)));
     let packed = view_normal * 0.5 + vec3<f32>(0.5);
     rgb = select(pow(packed * 0.9478672986 + vec3<f32>(0.0521327014), vec3<f32>(2.4)), packed * 0.0773993808, packed <= vec3<f32>(0.04045));
   } else {
-    rgb = illuminate(rgba.rgb, input.world, normal, metallic, roughness, emission${ambientOcclusion ? ", occlusion" : ""}, physical_dielectric, physical_f90);
-  }` : `${coated ? "var" : "let"} rgb = illuminate(rgba.rgb, input.world, normal, metallic, roughness, ${sourceCoat ? "vec3<f32>(0.0)" : "emission"}${ambientOcclusion ? ", occlusion" : ""}${phong ? mapMask & 2 ? ", specular_texel.r" : ", 1.0" : ""}${sourcePhysical ? ", physical_dielectric, physical_f90" : ""}${sourceCoat ? ", false, normal" : ""});`}${
+    rgb = illuminate(rgba.rgb, input.world, normal, metallic, roughness, ${emissionForLit}${stdIlluminateArgs});
+  }` : `${coated ? "var" : "let"} rgb = illuminate(rgba.rgb, input.world, normal, metallic, roughness, ${sourceCoat ? "vec3<f32>(0.0)" : emissionForLit}${otherIlluminateArgs});`}${
     coated
       ? sourceCoat ? `
   // r186 MaterialNode uses R for both coating strength and coating roughness.
@@ -836,7 +1303,7 @@ struct VertexOutput {
   let coat_nv = clamp(dot(coat_normal, coat_view), 0.0, 1.0);
   let coat_schlick = exp2((-5.55473 * coat_nv - 6.98316) * coat_nv);
   let coat_fresnel = 0.04 * (1.0 - coat_schlick) + coat_schlick;
-  let coat_light = illuminate(vec3<f32>(0.04), input.world, coat_normal, 1.0, coat_roughness, vec3<f32>(0.0)${ambientOcclusion ? ", occlusion" : ""}, vec3<f32>(0.04), 1.0, true, normal);
+  let coat_light = illuminate(vec3<f32>(0.04), input.world, coat_normal, 1.0, coat_roughness, vec3<f32>(0.0)${ambientOcclusion ? ", occlusion" : ""}, vec3<f32>(0.04), 1.0, true, normal${shadowTerminatorStrength > 0 ? ", f3d_shadow_pos" : ""}${useHorizonSpec ? ", f3d_horizon_geo_n" : ""}${usePennerSss ? ", 0.0" : ""});
   // PhysicalLightingModel.finish layers reflected light; NodeMaterial adds
   // emission afterwards. A coating must not dim a self-emitting surface.
   rgb = rgb * (1.0 - coat_factor * coat_fresnel) + coat_light * coat_factor + emission;` : `
@@ -850,19 +1317,22 @@ struct VertexOutput {
     // quadrature. Weight it here once; attenuate the entire base, also emission.
     let edge = 1.0 - clamp(abs(dot(coat_normal, coat_view)), 0.0, 1.0);
     let weight = coat_factor * (0.04 + 0.96 * edge * edge * edge * edge * edge);
-    let coat_light = illuminate(vec3<f32>(1.0), input.world, coat_normal, 1.0, coat_roughness, vec3<f32>(0.0)${ambientOcclusion ? ", occlusion" : ""});
+    let coat_light = illuminate(vec3<f32>(1.0), input.world, coat_normal, 1.0, coat_roughness, vec3<f32>(0.0)${ambientOcclusion ? ", occlusion" : ""}${shadowTerminatorStrength > 0 ? ", f3d_shadow_pos" : ""}${useHorizonSpec ? ", f3d_horizon_geo_n" : ""}${usePennerSss ? ", 0.0" : ""});
     rgb = rgb * (1.0 - weight) + coat_light * weight;
   }`
       : ""
   }`}`
       : "let rgb = rgba.rgb;"
   }
-  ${toon || matcap ? "if (draw_info.options.x >= 0.0 && rgba.a < draw_info.options.x) { discard; }\n  " : ""}${clippingCapacity ? "if (animation_clipped(input.world)) { discard; }\n  " : ""}${depthOnly ? "" : (premultipliedAlpha ? "let output_alpha = select(1.0, rgba.a, draw_info.options.y > 0.0);\n  return vec4<f32>(" + encode(fogCode ? "apply_distance_fog(rgb, input.fog_depth)" : "rgb") + " * output_alpha, output_alpha);" : "return vec4<f32>(" + encode(fogCode ? "apply_distance_fog(rgb, input.fog_depth)" : "rgb") + ", select(1.0, rgba.a, draw_info.options.y > 0.0));")}
-}
+  ${toon || matcap ? alphaDiscardCode + "\n  " : ""}${clippingCapacity ? "if (animation_clipped(input.world)) { discard; }\n  " : ""}${finalExpr}
+}`;
+  };
+  return mrtActive ? `${buildFragmentFn(false)}\n${buildFragmentFn(true)}` : buildFragmentFn(false);
+})()}
 `;
 }
-function packLighting(input, output, indirectLights, threeLights) {
-  keys(input, ["cameraPosition", "viewDirection", "lights", ...(threeLights ? ["viewMatrix"] : [])], "lighting");
+function packLighting(input, output, indirectLights, threeLights, capacity, bulbHighlights) {
+  keys(input, ["cameraPosition", "viewDirection", "lights", ...(threeLights ? ["viewMatrix", "contactSlots"] : [])], "lighting");
   const orthographic = input.viewDirection !== undefined;
   if (orthographic && input.cameraPosition !== undefined)
     fail("ANIMATION_RENDER_LIGHT", "Choose cameraPosition or viewDirection, not both");
@@ -872,15 +1342,18 @@ function packLighting(input, output, indirectLights, threeLights) {
       "Camera position/direction",
     ),
     lights = input.lights ?? [];
-  if (!Array.isArray(lights) || lights.length > MAX_LIGHTS)
-    fail("ANIMATION_RENDER_LIMIT", "At most eight frame lights are supported");
+  if (!Array.isArray(lights) || lights.length > capacity)
+    fail("ANIMATION_RENDER_LIMIT", `At most ${capacity === MAX_LIGHTS ? "eight" : capacity} frame lights are supported`);
   output.fill(0);
   output.set(camera, 0);
   output[4] = lights.length;
+  // Three six-bit indices fit exactly in one f32.
+  if (threeLights && input.contactSlots !== undefined)
+    output[5] = integer(input.contactSlots, 0, 0x3ffff, "Contact light slots");
   if (threeLights && input.viewMatrix !== undefined) {
     // Column-major source matrixWorldInverse -> three row vectors after the lights.
     const v = array(input.viewMatrix, 16, "View matrix");
-    for (let r = 0; r < 3; r++) output.set([v[r], v[4 + r], v[8 + r], v[12 + r]], 8 + MAX_LIGHTS * 16 + r * 4);
+    for (let r = 0; r < 3; r++) output.set([v[r], v[4 + r], v[8 + r], v[12 + r]], 8 + capacity * 16 + r * 4);
   }
   if (orthographic) {
     const scale = Math.max(...camera.map(Math.abs));
@@ -932,6 +1405,9 @@ function packLighting(input, output, indirectLights, threeLights) {
       const decay = finite(light.decay ?? 2, "Light decay");
       if (decay < 0 || !Number.isFinite(Math.fround(decay))) fail("ANIMATION_RENDER_LIGHT", "Invalid light decay");
       output[at + 14] = decay;
+      // r186 punctual lights have no emitter radius. Use the spare cone word
+      // for an enhanced-only estimate in world units, capped at 5 cm at 1 m/unit.
+      if (bulbHighlights) output[at + 15] = Math.min(0.05, 0.005 * Math.sqrt(intensity));
     }
     if (type === 0 || type === 2 || type === 4) {
       const direction = array(light.direction ?? (type === 4 ? [0, 1, 0] : [0, 0, -1]), 3, "Light direction");
@@ -1070,11 +1546,11 @@ function keys(object, allowed, label) {
 }
 const RENDER_FRAME_KEYS = new Set([
   "colorView", "colorViews", "depthSlice", "depthView", "resolveTarget", "resolveTargets",
-  "viewProjection", "draws", "loadOp", "storeOp", "depthLoadOp", "depthStoreOp",
+  "viewProjection", "draws", "loadOp", "loadOps", "storeOp", "depthLoadOp", "depthStoreOp",
   "clearColor", "clearColors", "clearDepth",
   "stencilLoadOp", "stencilStoreOp", "clearStencil", "clearStencilMask",
-  "clearAttachmentsBeforeScissor", "viewport", "scissor", "lighting", "shadow",
-  "environment", "fog", "renderBundles", "clippingPlanes", "occlusion", "timestamp", "operations",
+  "clearAttachmentsBeforeScissor", "viewport", "scissor", "lighting", "shadow", "hizCull",
+  "environment", "fog", "aerialPerspective", "mipLodBias", "renderBundles", "clippingPlanes", "occlusion", "timestamp", "operations",
 ]);
 /** A private 16-byte clearcoat material snapshot. No GPU work or source ownership.
  * Scalar normal scales remain supported; a pair controls tangent X/Y separately.
@@ -1176,6 +1652,7 @@ export async function createGpuAnimationRenderer(
     depthFormat = "depth24plus",
     sampleCount = 1,
     shadows = false,
+    shadowMode = "standard",
     environment = false,
     fog = false,
     clipping = false,
@@ -1194,20 +1671,44 @@ export async function createGpuAnimationRenderer(
     maxBytes = 64 * 1024 * 1024,
     label = "f3d-animation-draw",
     outputTransfer = "linear",
+    glRows = false,
     visualQuality = null,
+    mrtGbuffer = null,
   } = {},
 ) {
+  if (mrtGbuffer !== null) {
+    if (!mrtGbuffer || typeof mrtGbuffer !== "object" || Array.isArray(mrtGbuffer) ||
+        !["core", "extended"].includes(mrtGbuffer.mode) || typeof mrtGbuffer.deferredIndirect !== "boolean")
+      fail("ANIMATION_RENDER_OPTIONS", "Invalid Thin-MRT G-buffer options");
+    const minTargets = mrtGbuffer.mode === "extended" ? 6 : 5;
+    if (!Array.isArray(colorFormats) || colorFormats.length < minTargets)
+      fail("ANIMATION_RENDER_OPTIONS", `Thin-MRT ${mrtGbuffer.mode} requires at least ${minTargets} color attachments`);
+    mrtGbuffer = {...mrtGbuffer, contactPairs: colorFormats[4] === "rg16float" && sampleCount === 1};
+  }
   // 'srgb': shaders apply the sRGB OETF and write a non-sRGB 8-bit attachment,
   // so blending operates on encoded values (the WebGL default-framebuffer model).
   if (!["linear", "srgb"].includes(outputTransfer) ||
       (outputTransfer === "srgb" && !["rgba8unorm", "bgra8unorm"].includes(format)))
     fail("ANIMATION_RENDER_OPTIONS", "sRGB output transfer requires a non-sRGB 8-bit color attachment");
   const srgbOutput = outputTransfer === "srgb";
+  if (typeof glRows !== "boolean" || (glRows && !srgbOutput))
+    fail("ANIMATION_RENDER_OPTIONS", "GL rows require an encoded WebGL drawing buffer");
+  if (shadowMode !== "standard" && shadowMode !== "csm3" && shadowMode !== "spots")
+    fail("ANIMATION_RENDER_OPTIONS", `Unsupported shadowMode: ${shadowMode}`);
+  if (shadowMode !== "standard" && (!shadows || !threeLights))
+    fail("ANIMATION_RENDER_OPTIONS", "Layered shadowMode requires shadows and threeLights");
+  const csm3ShadowMode = shadows && shadowMode === "csm3";
+  const spotShadowMode = shadows && shadowMode === "spots";
   // The Three.js light profile appends the camera view rotation (three vec4
   // rows: view_x/y/z = rows of matrixWorldInverse) used by view-space
   // shading models such as MeshNormalMaterial. Other profiles keep 544 bytes.
-  const lightBytes = LIGHT_BYTES + (threeLights ? 48 : 0);
-  const shadowBytes = SHADOW_UNIFORM_BYTES + (threeLights ? SUN_SHADOW_EXTRA_BYTES : 0);
+  const clusters = threeLights ? visualQuality?.clusters : null;
+  const lightCapacity = clusters?.FORWARD_LIGHTS ?? MAX_LIGHTS;
+  const lightBytes = LIGHT_BYTES + (lightCapacity - MAX_LIGHTS) * 64 + (threeLights ? 48 : 0);
+  const shadowBytes = csm3ShadowMode
+    ? CSM3_SHADOW_UNIFORM_BYTES
+    : spotShadowMode ? 3 * SHADOW_UNIFORM_BYTES
+    : SHADOW_UNIFORM_BYTES + (threeLights ? SUN_SHADOW_EXTRA_BYTES : 0);
   if (
     !device?.queue ||
     !device.limits ||
@@ -1267,7 +1768,15 @@ export async function createGpuAnimationRenderer(
   const uvSlots = threeLights ? 13 : alphaMaps ? 9 : 8;
   const uvOffset = UNIFORM_BYTES + (clipping ? clippingBytes : 0);
   const physicalOffset = uvOffset + (textureTransforms ? animationUvBytes(uvSlots) : 0);
-  const packetBytes = physicalOffset + (threeLights ? PHYSICAL_SPECULAR_BYTES : 0);
+  const motionOffset = physicalOffset + (threeLights ? PHYSICAL_SPECULAR_BYTES : 0);
+  const pennerSssEnabled = visualQuality?.pennerSss === true && format !== null &&
+    typeof device.createTexture === "function" && typeof device.createSampler === "function" &&
+    typeof device.queue?.writeTexture === "function";
+  const effectiveVisualQuality = visualQuality
+    ? (pennerSssEnabled || visualQuality.pennerSss !== true ? visualQuality : { ...visualQuality, pennerSss: false })
+    : null;
+  const sssOffset = motionOffset + (mrtGbuffer ? 128 : 0);
+  const packetBytes = sssOffset + (pennerSssEnabled ? 32 : 0);
   const limits = device.limits;
   const limit = (name, needed) => {
     if (!Number.isSafeInteger(limits[name]) || limits[name] < needed)
@@ -1326,7 +1835,7 @@ export async function createGpuAnimationRenderer(
     lightBuffer,
     lightLayout,
     lightGroup,
-    lightingReady;
+    lightingReady, clusterGrid;
   const lightWords = new Float32Array(lightBytes / 4),
     shadowWords = new Float32Array(shadowBytes / 4);
   let shadowBuffer, shadowLayout, shadowGroup, shadowView, shadowSampler;
@@ -1335,6 +1844,41 @@ export async function createGpuAnimationRenderer(
     buffer: {type: "uniform", minBindingSize: fogReceiver.FOG_UNIFORM_BYTES}}] : [];
   const fogBindingEntries = () => fog ? [{binding: 1,
     resource: {buffer: fogBuffer, size: fogReceiver.FOG_UNIFORM_BYTES}}] : [];
+  const pennerLut = pennerSssEnabled ? getOrCreatePennerSssLut(device, visualQuality?.presetName ?? "studio") : null;
+  const pennerSssLayoutEntries = () => pennerLut ? [
+    {binding: 7, visibility: FRAGMENT_STAGE, texture: {sampleType: "float", viewDimension: "2d", multisampled: false}},
+    {binding: 8, visibility: FRAGMENT_STAGE, sampler: {type: "filtering"}},
+  ] : [];
+  const pennerSssBindingEntries = () => pennerLut ? [
+    {binding: 7, resource: pennerLut.view},
+    {binding: 8, resource: pennerLut.sampler},
+  ] : [];
+  const aerialBlendEnabled = visualQuality?.aerialPerspective === true && mrtGbuffer !== null && format !== null;
+  const AERIAL_BLEND_BYTES = 48;
+  let aerialBuffer = null, aerialFallback3d = null, aerialFallback3dView = null,
+    aerialFallbackScale = null, aerialFallbackScaleView = null, aerialFallbackSampler = null;
+  let aerialGroupCache = null, aerialInstanceGroupCache = null;
+  const aerialWords = aerialBlendEnabled ? new Float32Array(AERIAL_BLEND_BYTES / 4) : null;
+  const aerialLayoutEntries = () => aerialBlendEnabled ? [
+    {binding: 2, visibility: FRAGMENT_STAGE, buffer: {type: "uniform", minBindingSize: AERIAL_BLEND_BYTES}},
+    {binding: 3, visibility: FRAGMENT_STAGE, texture: {sampleType: "float", viewDimension: "3d", multisampled: false}},
+    {binding: 4, visibility: FRAGMENT_STAGE, texture: {sampleType: "float", viewDimension: "2d", multisampled: false}},
+    {binding: 5, visibility: FRAGMENT_STAGE, sampler: {type: "filtering"}},
+    {binding: 6, visibility: FRAGMENT_STAGE, texture: {sampleType: "float", viewDimension: "3d", multisampled: false}},
+  ] : [];
+  const aerialBindingEntries = (
+    view = aerialFallback3dView,
+    scaleView = aerialFallbackScaleView,
+    sampler = aerialFallbackSampler,
+    froxelView = aerialFallback3dView,
+  ) =>
+    aerialBlendEnabled ? [
+      {binding: 2, resource: {buffer: aerialBuffer, size: AERIAL_BLEND_BYTES}},
+      {binding: 3, resource: view},
+      {binding: 4, resource: scaleView},
+      {binding: 5, resource: sampler},
+      {binding: 6, resource: froxelView ?? aerialFallback3dView},
+    ] : [];
   let environmentReceiver,
     environmentBytes = 0,
     environmentWords,
@@ -1493,6 +2037,10 @@ export async function createGpuAnimationRenderer(
     shadowGroup = shadowView = shadowSampler = null;
     instanceBindGroup = instanceUniformLayout = null;
     staged = uniformBuffer = bindGroup = null;
+    aerialGroupCache = aerialInstanceGroupCache = null;
+    aerialFallback3d?.destroy?.(); aerialFallback3d = null; aerialFallback3dView = null;
+    aerialFallbackScale?.destroy?.(); aerialFallbackScale = null; aerialFallbackScaleView = null;
+    aerialFallbackSampler = null;
     environmentGroups.clear();
     rasterStates.clear(); rasterIds.clear();
     pipelines.clear(); variants.clear(); shaderSources.clear();
@@ -1646,6 +2194,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
     if (disposed) fail("ANIMATION_RENDER_DISPOSED", "Animation renderer has been disposed");
     if (terminal) throw terminal;
   }
+  const motionPipelines = mrtGbuffer ? new WeakSet() : null;
   function compilePipelines(variantKey) {
     const [variant, geometryKey] = variantKey.split("~");
     const raster = rasterStates.get(Number(/raster-(\d+)-/.exec(variant)?.[1]));
@@ -1660,9 +2209,9 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
     if (nativeInstances && instancing && !instanceUniformLayout) {
       const layout = device.createBindGroupLayout({label, entries: [{binding: 0,
         visibility: VERTEX_STAGE | FRAGMENT_STAGE,
-        buffer: {type: "uniform", hasDynamicOffset: true, minBindingSize: packetBytes}}, ...fogLayoutEntries()]});
+        buffer: {type: "uniform", hasDynamicOffset: true, minBindingSize: packetBytes}}, ...fogLayoutEntries(), ...aerialLayoutEntries(), ...pennerSssLayoutEntries()]});
       const group = device.createBindGroup({label, layout, entries: [{binding: 0,
-        resource: {buffer: uniformBuffer, size: packetBytes}}, ...fogBindingEntries()]});
+        resource: {buffer: uniformBuffer, size: packetBytes}}, ...fogBindingEntries(), ...aerialBindingEntries(), ...pennerSssBindingEntries()]});
       instanceUniformLayout = layout; instanceBindGroup = group;
     }
     const drawLayout = nativeInstances && instancing ? instanceUniformLayout : uniformLayout;
@@ -1733,8 +2282,20 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
         environmentLit ? environmentLayouts.get(shadowed) : shadowed ? shadowLayout : lightLayout,
       );
     const pipelineLayout = device.createPipelineLayout({ label, bindGroupLayouts });
+    // Mutable geometry already declares all of its source streams. Fused
+    // deformers have a stable 40-byte output plus an optional surface stream.
+    let motionLocations = null;
+    if (mrtGbuffer && (nativeInstances || !geometry) &&
+        (geometry?.layouts.length ?? (attributes ? 2 : 1)) < limits.maxVertexBuffers) {
+      const occupied = new Set(geometry ? geometry.layouts.flatMap(l => l.attributes.map(a => a.shaderLocation))
+        : [0, 1, 2, 3, 4, ...mapSlots(coordinateMask).map((slot, i) => 5 + (mapMask & SEPARATE_PBR_MAPS ? i : slot))]);
+      const needed = nativeInstances ? 4 : 1, available = [];
+      for (let i = 0; i < limits.maxVertexAttributes && available.length < needed; i++)
+        if (!occupied.has(i)) available.push(i);
+      if (available.length === needed) motionLocations = available;
+    }
     const code =
-        srgbOutput || raster?.premultipliedAlpha || textureTransforms || clipping || fog || nativeInstances || instancing || lit || attributes || format === null
+        visualQuality?.hashedAlpha || mrtGbuffer || srgbOutput || raster?.premultipliedAlpha || textureTransforms || clipping || fog || nativeInstances || instancing || lit || attributes || format === null
           ? surfaceShader(
               mapMask,
               lit,
@@ -1761,7 +2322,11 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
               srgbOutput,
               alphaTextureComponent,
               matcap,
-              visualQuality,
+              effectiveVisualQuality,
+              mrtGbuffer,
+              shadowMode,
+              motionLocations,
+              glRows,
             )
           : ANIMATION_RENDER_WGSL;
     const module = device.createShaderModule({label, code});
@@ -1799,6 +2364,12 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
         layout.attributes.map(attribute => attribute.shaderLocation + 1))));
       for (const layout of vertexBuffers) limit("maxVertexBufferArrayStride", layout.arrayStride);
     }
+    if (motionLocations) vertexBuffers = [...vertexBuffers, {
+      arrayStride: nativeInstances ? 64 : 40, stepMode: nativeInstances ? 'instance' : 'vertex',
+      attributes: motionLocations.map((shaderLocation, i) => ({
+        shaderLocation, offset: i * 16, format: nativeInstances ? 'float32x4' : 'float32x3',
+      })),
+    }];
     const created = [];
     for (const blend of blendModes)
       for (const winding of lit ? ["ccw", "cw", "none", "none-cw"] : ["ccw", "cw", "none"]) {
@@ -1814,16 +2385,22 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
               vertex: { module, entryPoint: "vertex_main", buffers: vertexBuffers },
               fragment: {
                 module,
-                entryPoint: "fragment_main",
-                targets: colorFormats.map((format, index) => index === 0
-                  ? {format, ...(colorWrite ? {} : {writeMask: 0}), ...(blendState ? {blend: blendState} : {})}
-                  : {format, writeMask: 0}),
+                entryPoint: mrtGbuffer && format !== null && blend ? "fragment_main_blend" : "fragment_main",
+                targets: colorFormats.map((targetFormat, index) => {
+                  if (index === 0) {
+                    return {format: targetFormat, ...(colorWrite ? {} : {writeMask: 0}), ...(blendState ? {blend: blendState} : {})};
+                  }
+                  if (mrtGbuffer && !blend) {
+                    return {format: targetFormat, writeMask: colorWrite ? 0xf : 0};
+                  }
+                  return {format: targetFormat, writeMask: 0};
+                }),
               },
               primitive: {
                 topology: primitiveTopology,
                 ...(topologyMatch?.[2] ? { stripIndexFormat: topologyMatch[2] } : {}),
                 cullMode: winding.startsWith("none") || topologyMatch ? "none" : backSide ? "front" : "back",
-                frontFace: winding === "cw" || winding === "none-cw" ? "cw" : "ccw",
+                frontFace: (winding === "cw" || winding === "none-cw") !== glRows ? "cw" : "ccw",
               },
               ...(depthFormat
                 ? {
@@ -1838,7 +2415,11 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
                 : {}),
               multisample: { count: sampleCount },
             })
-            .then((pipeline) => { live(); pipelines.set(key, pipeline); }),
+            .then((pipeline) => {
+              live();
+              if (motionLocations) motionPipelines.add(pipeline);
+              pipelines.set(key, pipeline);
+            }),
         );
       }
     shaderSources.set(variantKey, {vertex: code, fragment: code});
@@ -1846,7 +2427,12 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
   }
   function ensureLighting() {
     if (!lightingReady) {
+      const gridBuffers = [];
       const allocated = scoped(device, () => {
+        clusterGrid = clusters?.createForwardClusters(device, (buffer, size) => {
+          gridBuffers.push(buffer);
+          return remember(buffer, size);
+        });
         lightBuffer = remember(
           device.createBuffer({
             label: `${label}/lights`,
@@ -1861,12 +2447,13 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
             visibility: FRAGMENT_STAGE,
             buffer: { type: "uniform", minBindingSize: lightBytes },
           },
+          ...(clusterGrid?.layoutEntries ?? []),
         ];
         lightLayout = device.createBindGroupLayout({ label, entries: lightEntries });
         lightGroup = device.createBindGroup({
           label,
           layout: lightLayout,
-          entries: [{ binding: 0, resource: { buffer: lightBuffer, size: lightBytes } }],
+          entries: [{ binding: 0, resource: { buffer: lightBuffer, size: lightBytes } }, ...(clusterGrid?.entries ?? [])],
         });
         let shadowEntries = [];
         if (shadows) {
@@ -1887,7 +2474,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
             {
               binding: 2,
               visibility: FRAGMENT_STAGE,
-              texture: { sampleType: "depth", viewDimension: "2d", multisampled: false },
+              texture: { sampleType: "depth", viewDimension: csm3ShadowMode || spotShadowMode ? "2d-array" : "2d", multisampled: false },
             },
             { binding: 3, visibility: FRAGMENT_STAGE, sampler: { type: "comparison" } },
           ];
@@ -1933,6 +2520,8 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
         }
       });
       lightingReady = allocated.errors.catch((error) => {
+        gridBuffers.forEach(forget);
+        clusterGrid = null;
         forget(lightBuffer);
         forget(shadowBuffer);
         forget(environmentBuffer);
@@ -1961,7 +2550,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
     }), arenaBytes);
     bindGroup = device.createBindGroup({label, layout: uniformLayout, entries: [
       {binding: 0, resource: {buffer: uniformBuffer, size: instancing ? arenaBytes : packetBytes}},
-      ...fogBindingEntries(),
+      ...fogBindingEntries(), ...aerialBindingEntries(), ...pennerSssBindingEntries(),
     ]});
   }
   function ensureDrawArena() {
@@ -1999,6 +2588,15 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
     const initialized = scoped(device, () => {
       if (fog) fogBuffer = remember(device.createBuffer({label: `${label}/fog`,
         size: fogReceiver.FOG_UNIFORM_BYTES, usage: UNIFORM | COPY_DST}), fogReceiver.FOG_UNIFORM_BYTES);
+      if (aerialBlendEnabled) {
+        aerialBuffer = remember(device.createBuffer({label: `${label}/aerial`,
+          size: AERIAL_BLEND_BYTES, usage: UNIFORM | COPY_DST}), AERIAL_BLEND_BYTES);
+        aerialFallback3d = device.createTexture({label: `${label}/aerial-fb-3d`, dimension: "3d", size: [1, 1, 1], format: "rgba16float", usage: 4 | 8});
+        aerialFallback3dView = aerialFallback3d.createView({dimension: "3d"});
+        aerialFallbackScale = device.createTexture({label: `${label}/aerial-fb-scale`, size: [1, 1, 1], format: "rgba16float", usage: 4 | 8});
+        aerialFallbackScaleView = aerialFallbackScale.createView();
+        aerialFallbackSampler = device.createSampler({label: `${label}/aerial-fb-samp`, magFilter: "linear", minFilter: "linear"});
+      }
       uniformLayout = device.createBindGroupLayout({
         label,
         entries: [
@@ -2010,6 +2608,8 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
               : { type: "uniform", hasDynamicOffset: true, minBindingSize: packetBytes },
           },
           ...fogLayoutEntries(),
+          ...aerialLayoutEntries(),
+          ...pennerSssLayoutEntries(),
         ],
       });
       // Program draws own separate uniform pages. Keep the fixed pipeline
@@ -2078,6 +2678,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
         "metallicFactor",
         "roughnessFactor",
         "emissiveFactor",
+        "sssParams",
         "topology",
       ],
       "material/geometry",
@@ -2266,7 +2867,13 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
           mapSlots(mapMask).length + Number(shadows) + (environment ? 3 : 0),
         );
       }
-      limit("maxUniformBuffersPerShaderStage", 2 + Number(shadows) + Number(environment) + Number(fog));
+      if (clusters) {
+        limit("maxStorageBuffersPerShaderStage", 6);
+        limit("maxBufferSize", clusters.FORWARD_MAX_BUFFER_BYTES);
+        limit("maxStorageBufferBindingSize", clusters.FORWARD_MAX_BUFFER_BYTES);
+        limit("maxBindingsPerBindGroup", 12);
+      }
+      limit("maxUniformBuffersPerShaderStage", 2 + Number(shadows) + Number(environment) + Number(fog) + Number(!!clusters));
       limit("maxUniformBufferBindingSize", lightBytes);
       limit("maxBufferSize", lightBytes);
       limit("maxBindGroups", mapMask ? 3 : 2);
@@ -2381,7 +2988,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
     const coatReserve = coated && !sharedGroups?.has(textureKey) ? COAT_BYTES : 0;
     const lightReserve =
       lit && !lightBuffer
-        ? lightBytes + (shadows ? shadowBytes : 0) + environmentBytes
+        ? lightBytes + (clusters?.FORWARD_GRID_BYTES ?? 0) + (shadows ? shadowBytes : 0) + environmentBytes
         : 0;
     if (
       (instancing ? 0 : allocatedBytes) + (data?.byteLength ?? 0) + lightReserve + coatReserve >
@@ -2664,8 +3271,9 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
       pendingMeshes--;
     }
   }
-  function render(frame) {
+  function render(frame, continueScene = null) {
     live();
+    if (!mrtGbuffer || typeof continueScene !== "function") continueScene = null;
     if (busy) fail("ANIMATION_RENDER_REENTRANT", "Render submission cannot be reentered");
     busy = true;
     try {
@@ -2703,11 +3311,14 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
       if (!Array.isArray(colorViews) || colorViews.length !== colorFormats.length || colorViews.some(view => !view))
         fail("ANIMATION_RENDER_ATTACHMENT", "Color attachments must match the pipeline layout");
       const resolveTargets = frame.resolveTargets ?? colorViews.map((_, index) => index === 0 ? resolveTarget : undefined),
-        clearColors = frame.clearColors ?? colorViews.map(() => clearColor);
+        clearColors = frame.clearColors ?? colorViews.map(() => clearColor),
+        loadOps = frame.loadOps ?? colorViews.map(() => loadOp);
       if (!Array.isArray(resolveTargets) || resolveTargets.length !== colorFormats.length ||
           !Array.isArray(clearColors) || clearColors.length !== colorFormats.length ||
+          !Array.isArray(loadOps) || loadOps.length !== colorFormats.length ||
+          loadOps.some(op => !["clear", "load"].includes(op)) ||
           colorView != null && colorView !== colorViews[0] || resolveTarget != null && resolveTarget !== resolveTargets[0])
-        fail("ANIMATION_RENDER_ATTACHMENT", "Color attachments, resolves and clear values must match the pipeline layout");
+        fail("ANIMATION_RENDER_ATTACHMENT", "Color attachments, resolves, load ops and clear values must match the pipeline layout");
       if (depthSlice !== undefined && (!Number.isSafeInteger(depthSlice) || depthSlice < 0 || depthSlice > 0xffffffff ||
           sampleCount !== 1 || colorViews.length === 0 || resolveTargets.some(Boolean)))
         fail("ANIMATION_RENDER_ATTACHMENT", "Volume slices require a nonnegative integer and single-sample color attachments");
@@ -2774,14 +3385,30 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
       const fogWords = fog ? fogReceiver.packAnimationFog(fogInput) : null;
       const dependencies = new Set();
       let usesLighting = false;
-      if (lighting !== null) packLighting(lighting, lightWords, indirectLights, threeLights);
+      if (lighting !== null) {
+        packLighting(lighting, lightWords, indirectLights, threeLights, lightCapacity, visualQuality?.bulbHighlights);
+        if (visualQuality !== null && frame.mipLodBias !== undefined) {
+          const bias = finite(frame.mipLodBias, "Texture mip-LOD bias");
+          lightWords[7] = Math.max(-2.0, Math.min(0.0, bias));
+        }
+      }
       if (shadow !== null && (!shadows || lighting === null))
         fail(
           "ANIMATION_RENDER_SHADOW",
           "Enable shadows and provide lighting before receiving a map",
         );
       const projected =
-        shadow === null ? null : packProjectedShadow(device, shadow, lightWords, shadowWords, fail);
+        shadow === null
+          ? null
+          : csm3ShadowMode
+            ? packCsm3Shadow(device, shadow, lightWords, shadowWords, fail)
+            : packProjectedShadow(device, shadow, lightWords, shadowWords, fail, spotShadowMode);
+      // A one-based layer in the spare vector word survives clustered list
+      // compaction. packLighting clears the entire packet on every use.
+      if (projected && spotShadowMode) {
+        for (let layer = 0; layer < shadow.spots.length; layer++)
+          lightWords[8 + shadowWords[layer * 24 + 16] * 16 + 3] = layer + 1;
+      }
       if (
         projected &&
         [depthView, ...colorViews, ...resolveTargets].includes(projected.snapshot.view)
@@ -2819,7 +3446,9 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
       for (let i = 0; i < draws.length; i++) {
         const input = owned.has(draws[i]) ? { mesh: draws[i] } : draws[i];
         const programRecord = owned.get(input?.mesh);
-        (commands[i] ?? (commands[i] = {})).source = input?.source;
+        const cmdSlot = commands[i] ?? (commands[i] = {});
+        cmdSlot.source = input?.source;
+        cmdSlot.cullIndirect = null;
         if (programRecord?.nodeProgram) {
           keys(input, ["mesh", "first", "count", "instanceCount", "firstInstance", "nodeUniforms", "nodeResources", "nodeIndirect", "frontFaceCW", "nodeRangeCaptured", "source"], "node program draw");
           if (programRecord.disposed) fail("ANIMATION_RENDER_MESH", "Mesh is not live in this renderer");
@@ -2845,6 +3474,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
             "mesh",
             "source",
             "worldMatrix",
+            "motionClip",
             "baseColor",
             "first",
             "count",
@@ -2860,6 +3490,8 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
             "specularIntensity",
             "shininess",
             "alphaCutoff",
+            "hashedAlphaFrame",
+            "sssParams",
             "clippingPlanes",
             "clipIntersection",
             "blendConstant", "stencilReference",
@@ -2884,6 +3516,13 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
           offset = (i * stride) / 4;
         if (firstCoreDraw === -1) firstCoreDraw = i;
         lastCoreDraw = i;
+        if (mrtGbuffer) {
+          const start = offset + motionOffset / 4;
+          if (input.motionClip) {
+            staged.set(array(input.motionClip.current, 16, "Current unjittered clip"), start);
+            staged.set(array(input.motionClip.previous, 16, "Previous unjittered clip"), start + 16);
+          } else staged.fill(0, start, start + 32);
+        }
         for (let column = 0; column < 4; column++)
           for (let row = 0; row < 4; row++) {
             const value =
@@ -2912,7 +3551,14 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
         const cutoff = finite(input.alphaCutoff ?? record.alphaCutoff, "Alpha cutoff");
         if (cutoff < 0 || cutoff > 1) fail("ANIMATION_RENDER_VALUE", "Alpha cutoff must be in [0,1]");
         staged[offset + 20] = record.alphaTest ? cutoff : -1;
-        staged[offset + 21] = record.alphaMode === "BLEND" ? 1 : 0;
+        if (input.hashedAlphaFrame !== undefined && input.hashedAlphaFrame !== null) {
+          if (visualQuality?.hashedAlpha !== true || record.alphaMode === "BLEND")
+            fail("ANIMATION_RENDER_OPTIONS", "hashedAlphaFrame requires hashedAlpha renderer support and non-BLEND draw");
+          const hf = finite(input.hashedAlphaFrame, "Hashed alpha frame");
+          staged[offset + 21] = hf < 0 ? -1 : -(2 + (Math.trunc(hf) % 64));
+        } else {
+          staged[offset + 21] = record.alphaMode === "BLEND" ? 1 : 0;
+        }
         const uv = uvTransform(input.uvTransform ?? record.transform);
         staged.set([uv[0], uv[2], uv[4], 0, uv[1], uv[3], uv[5], 0], offset + 24);
         if (textureTransforms) {
@@ -2950,6 +3596,15 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
           fail("ANIMATION_RENDER_OPTIONS", "Draw parameters do not apply to shading model");
         }
         if (threeLights) staged.set(record.physical ? physicalSpecular(input, record.physical) : PHYSICAL_SPECULAR_DEFAULT, offset + physicalOffset / 4);
+        if (pennerSssEnabled) {
+          const sp = input.sssParams;
+          const sBase = offset + sssOffset / 4;
+          if (sp && sp.length === 8) staged.set(sp, sBase);
+          else {
+            staged[sBase] = 0; staged[sBase + 1] = 0; staged[sBase + 2] = 1; staged[sBase + 3] = 0.35;
+            staged[sBase + 4] = 0; staged[sBase + 5] = 0; staged[sBase + 6] = 0; staged[sBase + 7] = 4;
+          }
+        }
         if (record.lit) {
           if (lighting === null)
             fail("ANIMATION_RENDER_LIGHT", "Lit draws require explicit frame lighting");
@@ -2998,6 +3653,9 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
             staged[offset + 63] = phongShininess(input.shininess ?? record.shininess);
           }
           usesLighting = true;
+        } else if (visualQuality !== null) {
+          const bias = frame.mipLodBias !== undefined ? finite(frame.mipLodBias, "Texture mip-LOD bias") : 0;
+          staged[offset + 63] = Math.max(-2.0, Math.min(0.0, bias));
         }
         const extent = geometry ? geometry.indexBuffer ? geometry.indexCount : geometry.vertexCount : record.extent;
         let first = integer(input.first ?? 0, 0, extent, "draw start");
@@ -3024,6 +3682,14 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
             `${lightingVariant(record.variant, Boolean(projected), Boolean(ambient))}/${record.alphaMode === "BLEND"}:${record.doubleSided ? (record.lit && determinant < 0 ? "none-cw" : "none") : determinant < 0 ? "cw" : "ccw"}`,
           ),
         });
+        if (motionPipelines?.has(command.pipeline)) {
+          if (record.surfaceBuffer) command.vertexBuffers.push(record.surfaceBuffer);
+          command.vertexBuffers.push(input.motionClip?.buffer ?? instances?.vertexBuffers[0] ?? gpu.vertexBuffer);
+        } else if (mrtGbuffer && (instances || !geometry)) {
+          // Vertex layout has no available history slot. Force camera fallback.
+          const start = offset + motionOffset / 4;
+          staged.fill(0, start, start + 32);
+        }
         dependencies.add(gpu);
         if (record.instanceHandle !== null) dependencies.add(record.instanceHandle);
       }
@@ -3031,6 +3697,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
       projected?.check();
       ambient?.check();
       let submittedDrawCalls = 0;
+      let phaseDone;
       const submitted = scoped(device, () => {
         // Native resources were admitted/snapshotted with every logical draw.
         // Create changed mixed bind groups only inside the submission scope.
@@ -3047,6 +3714,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
             layout: shadowLayout,
             entries: [
               { binding: 0, resource: { buffer: lightBuffer, size: lightBytes } },
+              ...(clusterGrid?.entries ?? []),
               { binding: 1, resource: { buffer: shadowBuffer, size: shadowBytes } },
               { binding: 2, resource: view },
               { binding: 3, resource: sampler },
@@ -3073,6 +3741,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
               layout: environmentLayouts.get(shadowed),
               entries: [
                 { binding: 0, resource: { buffer: lightBuffer, size: lightBytes } },
+                ...(clusterGrid?.entries ?? []),
                 ...(shadowed
                   ? [
                       {
@@ -3096,6 +3765,73 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
           frameLightGroup = cached.group;
         }
         const encoder = device.createCommandEncoder({ label });
+        if (usesLighting && clusterGrid) clusterGrid.encode(encoder, lightWords);
+
+        // F3D-VQ2.28: Optional 2-phase GPU frustum + conservative Hi-Z occlusion culling
+        const hizCullSpec = frame.hizCull ?? null;
+        let hizCullPlan = null;
+        if (
+          hizCullSpec?.culler &&
+          !hizCullSpec.culler.disposed &&
+          hizCullSpec.depthTexture &&
+          depthFormat &&
+          sampleCount === 1 &&
+          depthStoreOp === "store" &&
+          storeOp === "store" &&
+          !frame.occlusion &&
+          draws.length >= 2 &&
+          Array.isArray(hizCullSpec.objectBounds)
+        ) {
+          const culler = hizCullSpec.culler;
+          const allowFirstInst = culler.hasIndirectFirstInstance;
+          const cullObjects = [];
+          const cullDrawIndices = [];
+          for (let ci = 0; ci < draws.length; ci++) {
+            const cmd = commands[ci];
+            const b = hizCullSpec.objectBounds[ci];
+            if (!b || !cmd || cmd.program || cmd.nodeProgram || cmd.record?.alphaMode === "BLEND" || cmd.record?.blended === true || cmd.count <= 0) {
+              continue;
+            }
+            const native = cmd.instanceCount != null;
+            const firstInst = instancing && !native ? ci : 0;
+            if (firstInst !== 0 && !allowFirstInst) continue;
+            const instCnt = native ? cmd.instanceCount : 1;
+            if (!(instCnt > 0)) continue;
+            // CULL_FLAG_VISIBLE (1) | CULL_FLAG_OCCLUSION_TEST (2) | CULL_FLAG_NON_INDEXED (16)
+            const flags = 1 | 2 | (cmd.indexBuffer ? 0 : 16);
+            cullObjects.push({
+              boundSphere: b.boundSphere,
+              aabbHalfExtents: b.aabbHalfExtents,
+              indexCount: cmd.count,
+              firstIndex: cmd.first,
+              baseVertex: 0,
+              objectSlot: firstInst,
+              flags,
+              instanceCount: instCnt,
+            });
+            cullDrawIndices.push(ci);
+          }
+          if (cullObjects.length >= 2) {
+            const p1 = culler.encodePass1(encoder, {
+              objects: cullObjects,
+              curViewProj: hizCullSpec.curViewProj ?? viewProjection,
+              curViewZRow: hizCullSpec.curViewZRow,
+              depthWidth: hizCullSpec.depthWidth,
+              depthHeight: hizCullSpec.depthHeight,
+              texWidth: hizCullSpec.texWidth ?? hizCullSpec.depthTexture.width,
+              texHeight: hizCullSpec.texHeight ?? hizCullSpec.depthTexture.height,
+              near: hizCullSpec.near ?? 0.1,
+              far: hizCullSpec.far ?? 1000.0,
+              reversedZ: Boolean(hizCullSpec.reversedZ),
+              orthographic: Boolean(hizCullSpec.orthographic),
+              depthBias: hizCullSpec.depthBias ?? 0.02,
+            });
+            for (let s = 0; s < cullDrawIndices.length; s++) {
+              commands[cullDrawIndices[s]].cullIndirect = { buffer: p1.indirectBuffer, offset: s * p1.stride };
+            }
+            hizCullPlan = { culler, spec: hizCullSpec, cullDrawIndices, p1 };
+          }
+        }
         // GL clears honor the scissor test; native WebGPU load-op clears cover
         // the whole attachment, even when later draws use a scissor rectangle.
         const stencilClear = stencilAttachment && stencilLoadOp === "clear" && clearStencilMask !== 0;
@@ -3129,7 +3865,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
           colorAttachments: colorViews.map((view, index) => ({view,
             ...(depthSlice === undefined ? {} : {depthSlice}),
             ...(resolveTargets[index] ? {resolveTarget: resolveTargets[index]} : {}),
-            loadOp: scissoredClear ? "load" : loadOp, storeOp,
+            loadOp: scissoredClear ? "load" : loadOps[index], storeOp,
             clearValue: {r: clearColors[index][0], g: clearColors[index][1], b: clearColors[index][2], a: clearColors[index][3]},
           })),
           ...(depthFormat
@@ -3148,15 +3884,146 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
           : encoder.beginRenderPass(descriptor);
         if (viewport) pass.setViewport(...viewport);
         if (scissor) pass.setScissorRect(...scissor);
-        // Bundle keys record structural inputs only. All live uniform/geometry
-        // updates and immediate queue submission below remain unchanged.
+        const aerialFrame = aerialBlendEnabled ? (frame.aerialPerspective ?? null) : null;
+        let frameBindGroup = bindGroup;
+        let frameInstanceBindGroup = instanceBindGroup;
+        if (aerialBlendEnabled) {
+          if (aerialFrame?.view && aerialFrame?.scaleView && aerialFrame?.sampler) {
+            const fView = aerialFrame.froxelView ?? aerialFallback3dView;
+            aerialWords[0] = Math.max(1, aerialFrame.width || 1);
+            aerialWords[1] = Math.max(1, aerialFrame.height || 1);
+            aerialWords[2] = aerialFrame.near ?? 0.1;
+            aerialWords[3] = aerialFrame.far ?? 200;
+            aerialWords[4] = aerialFrame.applyAerial === false ? 0.0 : 1.0;
+            aerialWords[5] = aerialFrame.orthographic ? 1.0 : 0.0;
+            aerialWords[6] = aerialFrame.reversedZ ? 1.0 : 0.0;
+            aerialWords[7] = aerialFrame.froxelActive ? 1.0 : 0.0;
+            aerialWords[8] = aerialFrame.froxelNear ?? 0.25;
+            aerialWords[9] = aerialFrame.froxelFar ?? 96.0;
+            aerialWords[10] = aerialFrame.froxelGridD ?? 48;
+            aerialWords[11] = 0;
+            if (!aerialGroupCache || aerialGroupCache.view !== aerialFrame.view || aerialGroupCache.scaleView !== aerialFrame.scaleView || aerialGroupCache.sampler !== aerialFrame.sampler || aerialGroupCache.froxelView !== fView) {
+              aerialGroupCache = {
+                view: aerialFrame.view,
+                scaleView: aerialFrame.scaleView,
+                sampler: aerialFrame.sampler,
+                froxelView: fView,
+                group: device.createBindGroup({
+                  label: `${label}/aerial-bg`,
+                  layout: uniformLayout,
+                  entries: [
+                    { binding: 0, resource: { buffer: uniformBuffer, size: instancing ? arenaBytes : packetBytes } },
+                    ...fogBindingEntries(),
+                    ...aerialBindingEntries(aerialFrame.view, aerialFrame.scaleView, aerialFrame.sampler, fView),
+                    ...pennerSssBindingEntries(),
+                  ],
+                }),
+              };
+            }
+            frameBindGroup = aerialGroupCache.group;
+            if (instanceUniformLayout) {
+              if (!aerialInstanceGroupCache || aerialInstanceGroupCache.view !== aerialFrame.view || aerialInstanceGroupCache.scaleView !== aerialFrame.scaleView || aerialInstanceGroupCache.sampler !== aerialFrame.sampler || aerialInstanceGroupCache.froxelView !== fView) {
+                aerialInstanceGroupCache = {
+                  view: aerialFrame.view,
+                  scaleView: aerialFrame.scaleView,
+                  sampler: aerialFrame.sampler,
+                  froxelView: fView,
+                  group: device.createBindGroup({
+                    label: `${label}/aerial-inst-bg`,
+                    layout: instanceUniformLayout,
+                    entries: [
+                      { binding: 0, resource: { buffer: uniformBuffer, size: packetBytes } },
+                      ...fogBindingEntries(),
+                      ...aerialBindingEntries(aerialFrame.view, aerialFrame.scaleView, aerialFrame.sampler, fView),
+                      ...pennerSssBindingEntries(),
+                    ],
+                  }),
+                };
+              }
+              frameInstanceBindGroup = aerialInstanceGroupCache.group;
+            }
+            for (let k = 0; k < draws.length; k++) {
+              if (commands[k]?.instanceBindGroup) commands[k].instanceBindGroup = instancing ? frameInstanceBindGroup : frameBindGroup;
+            }
+          } else {
+            aerialWords.fill(0);
+          }
+        }
+        // Bundle keys record structural inputs only. Live uploads still precede
+        // the consuming submit, including when presentation finishes this pass.
         submittedDrawCalls = encodeAnimationRenderSpans(pass, commands, draws.length, {
-          bindGroup, lightGroup: frameLightGroup, stride, instancing, queryIndices: queryPlan?.indices, operations: frame.operations,
-        }, useBundles ? bundleCache : null);
+          bindGroup: frameBindGroup, lightGroup: frameLightGroup, stride, instancing, queryIndices: queryPlan?.indices, operations: frame.operations,
+        }, useBundles && !aerialFrame && !hizCullPlan ? bundleCache : null);
         if (frame.operations) frame.operations.backend.finishRender(frame.operations.context, pass);
         else pass.end();
+        if (hizCullPlan) {
+          const { culler, spec, cullDrawIndices, p1 } = hizCullPlan;
+          if (p1.needsPass2) {
+            const p2 = culler.encodePass2Disocclusion(encoder, {
+              depthTexture: spec.depthTexture,
+              objectCount: cullDrawIndices.length,
+              curViewProj: spec.curViewProj ?? viewProjection,
+              curViewZRow: spec.curViewZRow,
+              depthWidth: spec.depthWidth,
+              depthHeight: spec.depthHeight,
+              near: spec.near ?? 0.1,
+              far: spec.far ?? 1000.0,
+              reversedZ: Boolean(spec.reversedZ),
+              orthographic: Boolean(spec.orthographic),
+              logarithmicDepthBuffer: Boolean(spec.logarithmicDepthBuffer),
+              logarithmicDepthMode: spec.logarithmicDepthMode ?? "webgpu",
+              depthBias: spec.depthBias ?? 0.02,
+            });
+            for (let s = 0; s < cullDrawIndices.length; s++) {
+              commands[cullDrawIndices[s]].cullIndirect = { buffer: p2.indirectBuffer, offset: s * p2.stride };
+            }
+            const pass2Desc = {
+              label: `${label}/hiz-disocclusion-pass2`,
+              timestampWrites: frame.timestamp?.writes(),
+              colorAttachments: colorViews.map((view, index) => ({
+                view,
+                ...(depthSlice === undefined ? {} : { depthSlice }),
+                ...(resolveTargets[index] ? { resolveTarget: resolveTargets[index] } : {}),
+                loadOp: "load",
+                storeOp,
+              })),
+              depthStencilAttachment: {
+                view: depthView,
+                depthLoadOp: "load",
+                depthStoreOp,
+                ...(stencilAttachment ? { stencilLoadOp: "load", stencilStoreOp } : {}),
+              },
+            };
+            const pass2 = frame.operations
+              ? frame.operations.backend.beginRender(frame.operations.context, encoder, pass2Desc)
+              : encoder.beginRenderPass(pass2Desc);
+            if (viewport) pass2.setViewport(...viewport);
+            if (scissor) pass2.setScissorRect(...scissor);
+            encodeAnimationRenderSpans(pass2, commands, draws.length, {
+              bindGroup: frameBindGroup, lightGroup: frameLightGroup, stride, instancing, onlyCullIndirect: true, operations: frame.operations,
+            }, null);
+            if (frame.operations) frame.operations.backend.finishRender(frame.operations.context, pass2);
+            else pass2.end();
+          }
+          for (let s = 0; s < cullDrawIndices.length; s++) {
+            commands[cullDrawIndices[s]].cullIndirect = null;
+          }
+          culler.encodeFinishOpaque(encoder, {
+            depthTexture: spec.depthTexture,
+            curViewProj: spec.curViewProj ?? viewProjection,
+            curViewZRow: spec.curViewZRow,
+            depthWidth: spec.depthWidth,
+            depthHeight: spec.depthHeight,
+            near: spec.near ?? 0.1,
+            far: spec.far ?? 1000.0,
+            reversedZ: Boolean(spec.reversedZ),
+            orthographic: Boolean(spec.orthographic),
+            logarithmicDepthBuffer: Boolean(spec.logarithmicDepthBuffer),
+            logarithmicDepthMode: spec.logarithmicDepthMode ?? "webgpu",
+          });
+        }
         queryPlan?.resolve(encoder);
-        const command = encoder.finish();
+        const command = continueScene ? null : encoder.finish();
         // Node/ESSL programs upload their own arenas. Keep the core packets at
         // their logical draw offsets for bindings/bundles, but omit unused ends
         // (or the entire core upload for a frame containing only program draws).
@@ -3171,13 +4038,15 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
         // Reset disabled frames too: a prior fogged submission must not leak
         // into a later unfogged span. Queue writes precede their consuming submit.
         if (fog) device.queue.writeBuffer(fogBuffer, 0, fogWords);
+        if (aerialBlendEnabled) device.queue.writeBuffer(aerialBuffer, 0, aerialWords);
         programs.write();
         nodePrograms?.write();
         if (usesLighting) device.queue.writeBuffer(lightBuffer, 0, lightWords);
         if (usesLighting && projected) device.queue.writeBuffer(shadowBuffer, 0, shadowWords);
         if (usesLighting && ambient)
           device.queue.writeBuffer(environmentBuffer, 0, environmentWords);
-        device.queue.submit([command]);
+        if (continueScene) phaseDone = continueScene(encoder);
+        else device.queue.submit([command]);
       });
       frame.timestamp?.validate(submitted.errors);
       if (submitted.error) {
@@ -3190,7 +4059,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
       if (usesLighting && ambient) dependencies.add(ambient.map);
       let work;
       try {
-        const queueDone = device.queue.onSubmittedWorkDone();
+        const queueDone = phaseDone ?? device.queue.onSubmittedWorkDone();
         const fence = {device, done: queueDone};
         work = [
           completion,
@@ -3229,6 +4098,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
         command.program = null;
         command.nodeProgram = null;
         command.source = null;
+        command.cullIndirect = null;
       }
       busy = false;
     }
@@ -3247,6 +4117,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
     renderBundles,
     textureTransforms,
     alphaMaps,
+    mrtGbuffer,
     get bundleDiagnostics() { return bundleCache?.diagnostics ?? null; },
     clearRenderBundles() {
       live();

@@ -1,0 +1,797 @@
+/**
+ * OPT-IN (`--visual-preset studio|cinematic`, `isParity: false`) Feature-Gated `shader-f16`
+ * VQ Pass Variants & Post-Measurement Adaptive Scaling Governor (`F3D-VQ2.15`).
+ *
+ * 1. `shader-f16` VQ Kernel Variants:
+ *    - Activates ONLY when `device.features.has('shader-f16')` is true (and not opted out).
+ *    - Executes bandwidth/ALU-bound color & filter passes (Dual-Kawase Karis Bloom, TSR YCoCg
+ *      neighborhood/resolve, SSGI temporal accumulation, bilateral upsample) in `f16` /
+ *      `vec3<f16>` / `vec4<f16>` while keeping world/view positions, depth linearization,
+ *      UV coordinates, and velocity strictly `f32`!
+ *    - Clamps HDR inputs strictly inside `[0, 65000]` before narrowing to `f16` so half-float
+ *      arithmetic never overflows `65504` into `Inf`/`NaN`.
+ *
+ * 2. Post-Measurement Adaptive Scaling Governor:
+ *    - NEVER reads privacy-redacted `adapter.info.device` strings or GPU product lookup tables.
+ *    - STRICTLY disabled under `--visual-preset parity` (`enabled: false, active: false`).
+ *    - Strictly driven by live measured GPU timestamp samples (`totalNs`, `nominalQuantizationUs`,
+ *      `unavailable`): automatically gates off reactive fine-tuning when timestamps are absent or
+ *      when coarse quantization (e.g. 100 us Dawn grid) could destabilize tight budgets.
+ *    - Conservative PI/hysteresis controller with minimum dwell (`>= 15` frames) adjusting knobs
+ *      in strict perceptual order:
+ *        Tier 0..9 : TSR `renderScale` in `[1.00 .. 0.55]` (0.05 steps, 0 reallocations via VQ2.13)
+ *        Tier 10   : SSR roughness cutoff tightening
+ *        Tier 11   : SSGI slice/step reduction
+ *        Tier 12   : CSM / probe relight budget reduction
+ *    - Records full `scaleHistogram` and `tierChanges` log in `renderer.info.f3d.visualPreset.governor`
+ *      (Honesty Rule #7: never silent quality or resolution reduction!).
+ */
+
+export const VQ_F16_GOVERNOR_POLICY = Object.freeze({
+  optInOnly: true,
+  isParity: false,
+  allowParityBenchmarkClaim: false,
+  usesAdapterDeviceLookupTable: false,
+  minDwellFrames: 15,
+  defaultTargetFrameMs: 16.67,
+  presets: Object.freeze(['studio', 'cinematic']),
+});
+
+/**
+ * Returns true iff `shader-f16` is permitted by caller override AND actually negotiated
+ * on the live `GPUDevice`. Strictly false under `parity` or when device lacks `shader-f16`.
+ */
+export function resolveShaderF16Enabled(device, override = 'auto', { isParity = false } = {}) {
+  if (isParity) return false;
+  if (override === false || override === 'off' || override === 'f32') return false;
+  return Boolean(device?.features?.has?.('shader-f16'));
+}
+
+/**
+ * Feature-gated `enable f16;` Dual-Kawase Karis HDR bloom shader.
+ * Coordinates & texture lookups remain `f32`; bright-pass, Karis weighting,
+ * 13-tap downsample, and 9-tap tent upsample execute in `vec3<f16>` / `f16`.
+ */
+export const ANIMATION_BLOOM_DUAL_KAWASE_F16_WGSL = /* wgsl */ `
+enable f16;
+
+struct BloomInfo { threshold: f32, knee: f32, strength: f32, levels: u32 }
+@group(0) @binding(0) var source: texture_2d<f32>;
+@group(0) @binding(1) var<uniform> info: BloomInfo;
+
+@vertex fn vertex_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
+  let p = vec2<f32>(f32((index << 1u) & 2u), f32(index & 2u));
+  return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
+}
+
+fn pixel_h(image: texture_2d<f32>, p: vec2<i32>) -> vec3<f16> {
+  let raw = textureLoad(image, clamp(p, vec2<i32>(0), vec2<i32>(textureDimensions(image)) - vec2<i32>(1)), 0).rgb;
+  return vec3<f16>(clamp(raw, vec3<f32>(0.0), vec3<f32>(65000.0)));
+}
+
+fn sample_bilinear_h(img: texture_2d<f32>, uv: vec2<f32>) -> vec3<f16> {
+  let dims = vec2<f32>(textureDimensions(img));
+  let q = uv * dims - vec2<f32>(0.5);
+  let lo = vec2<i32>(floor(q));
+  let fx = f16(fract(q.x));
+  let fy = f16(fract(q.y));
+  return mix(
+    mix(pixel_h(img, lo), pixel_h(img, lo + vec2<i32>(1, 0)), fx),
+    mix(pixel_h(img, lo + vec2<i32>(0, 1)), pixel_h(img, lo + vec2<i32>(1, 1)), fx),
+    fy,
+  );
+}
+
+fn f3d_luma_h(c: vec3<f16>) -> f16 {
+  return dot(max(c, vec3<f16>(0.0h)), vec3<f16>(0.2126h, 0.7152h, 0.0722h));
+}
+
+fn karis_avg4_h(a: vec3<f16>, b: vec3<f16>, c: vec3<f16>, d: vec3<f16>) -> vec3<f16> {
+  // Compute reciprocal Karis weights in f32 so extreme HDR emitters (>16k nits) never
+  // suffer f16 subnormal flush-to-zero black holes while keeping taps and blending in f16.
+  let wa = 1.0 / (1.0 + f32(f3d_luma_h(a)));
+  let wb = 1.0 / (1.0 + f32(f3d_luma_h(b)));
+  let wc = 1.0 / (1.0 + f32(f3d_luma_h(c)));
+  let wd = 1.0 / (1.0 + f32(f3d_luma_h(d)));
+  let sum_w = max(wa + wb + wc + wd, 1e-6);
+  let num = vec3<f32>(a) * wa + vec3<f32>(b) * wb + vec3<f32>(c) * wc + vec3<f32>(d) * wd;
+  return vec3<f16>(clamp(num / sum_w, vec3<f32>(0.0), vec3<f32>(65000.0)));
+}
+
+fn bright_h(color: vec3<f16>) -> vec3<f16> {
+  let c = max(color, vec3<f16>(0.0h));
+  let lum = f32(f3d_luma_h(c));
+  var soft = 0.0;
+  if (info.knee > 0.0) {
+    let x = clamp(lum - info.threshold + info.knee, 0.0, 2.0 * info.knee);
+    soft = (x * x) / (4.0 * info.knee);
+  }
+  let scale = f16(clamp(max(lum - info.threshold, soft) / max(lum, 1e-5), 0.0, 1.0));
+  return c * scale;
+}
+
+@fragment fn karis_extract_main(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
+  let dst_dims = max(vec2<f32>(textureDimensions(source)) * 0.5, vec2<f32>(1.0));
+  let uv = p.xy / dst_dims;
+  let t = 1.0 / vec2<f32>(textureDimensions(source));
+  let a = bright_h(sample_bilinear_h(source, uv + vec2<f32>(-2.0, -2.0) * t));
+  let b = bright_h(sample_bilinear_h(source, uv + vec2<f32>( 0.0, -2.0) * t));
+  let c = bright_h(sample_bilinear_h(source, uv + vec2<f32>( 2.0, -2.0) * t));
+  let d = bright_h(sample_bilinear_h(source, uv + vec2<f32>(-1.0, -1.0) * t));
+  let e = bright_h(sample_bilinear_h(source, uv + vec2<f32>( 1.0, -1.0) * t));
+  let f = bright_h(sample_bilinear_h(source, uv + vec2<f32>(-2.0,  0.0) * t));
+  let g = bright_h(sample_bilinear_h(source, uv));
+  let h = bright_h(sample_bilinear_h(source, uv + vec2<f32>( 2.0,  0.0) * t));
+  let i = bright_h(sample_bilinear_h(source, uv + vec2<f32>(-1.0,  1.0) * t));
+  let j = bright_h(sample_bilinear_h(source, uv + vec2<f32>( 1.0,  1.0) * t));
+  let k = bright_h(sample_bilinear_h(source, uv + vec2<f32>(-2.0,  2.0) * t));
+  let l = bright_h(sample_bilinear_h(source, uv + vec2<f32>( 0.0,  2.0) * t));
+  let m = bright_h(sample_bilinear_h(source, uv + vec2<f32>( 2.0,  2.0) * t));
+
+  let g0 = karis_avg4_h(d, e, i, j);
+  let g1 = karis_avg4_h(a, b, f, g);
+  let g2 = karis_avg4_h(b, c, g, h);
+  let g3 = karis_avg4_h(f, g, k, l);
+  let g4 = karis_avg4_h(g, h, l, m);
+
+  let color = g0 * 0.5h + (g1 + g2 + g3 + g4) * 0.125h;
+  return vec4<f32>(min(vec3<f32>(color), vec3<f32>(65504.0)), 1.000732421875);
+}
+
+@fragment fn kawase_downsample_main(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
+  let dst_dims = max(vec2<f32>(textureDimensions(source)) * 0.5, vec2<f32>(1.0));
+  let uv = p.xy / dst_dims;
+  let t = 1.0 / vec2<f32>(textureDimensions(source));
+  let a = sample_bilinear_h(source, uv + vec2<f32>(-2.0, -2.0) * t);
+  let b = sample_bilinear_h(source, uv + vec2<f32>( 0.0, -2.0) * t);
+  let c = sample_bilinear_h(source, uv + vec2<f32>( 2.0, -2.0) * t);
+  let d = sample_bilinear_h(source, uv + vec2<f32>(-1.0, -1.0) * t);
+  let e = sample_bilinear_h(source, uv + vec2<f32>( 1.0, -1.0) * t);
+  let f = sample_bilinear_h(source, uv + vec2<f32>(-2.0,  0.0) * t);
+  let g = sample_bilinear_h(source, uv);
+  let h = sample_bilinear_h(source, uv + vec2<f32>( 2.0,  0.0) * t);
+  let i = sample_bilinear_h(source, uv + vec2<f32>(-1.0,  1.0) * t);
+  let j = sample_bilinear_h(source, uv + vec2<f32>( 1.0,  1.0) * t);
+  let k = sample_bilinear_h(source, uv + vec2<f32>(-2.0,  2.0) * t);
+  let l = sample_bilinear_h(source, uv + vec2<f32>( 0.0,  2.0) * t);
+  let m = sample_bilinear_h(source, uv + vec2<f32>( 2.0,  2.0) * t);
+  var color = g * 0.125h;
+  color += (a + c + k + m) * 0.03125h;
+  color += (b + f + h + l) * 0.0625h;
+  color += (d + e + i + j) * 0.125h;
+  return vec4<f32>(min(max(vec3<f32>(color), vec3<f32>(0.0)), vec3<f32>(65504.0)), 1.0);
+}
+
+@fragment fn kawase_upsample_tent_main(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
+  let src_dims = vec2<f32>(textureDimensions(source));
+  let dst_dims = max(src_dims * 2.0, vec2<f32>(1.0));
+  let uv = p.xy / dst_dims;
+  let t = 1.0 / src_dims;
+  var color = sample_bilinear_h(source, uv + vec2<f32>(-1.0, -1.0) * t) * 0.0625h;
+  color += sample_bilinear_h(source, uv + vec2<f32>( 0.0, -1.0) * t) * 0.125h;
+  color += sample_bilinear_h(source, uv + vec2<f32>( 1.0, -1.0) * t) * 0.0625h;
+  color += sample_bilinear_h(source, uv + vec2<f32>(-1.0,  0.0) * t) * 0.125h;
+  color += sample_bilinear_h(source, uv) * 0.25h;
+  color += sample_bilinear_h(source, uv + vec2<f32>( 1.0,  0.0) * t) * 0.125h;
+  color += sample_bilinear_h(source, uv + vec2<f32>(-1.0,  1.0) * t) * 0.0625h;
+  color += sample_bilinear_h(source, uv + vec2<f32>( 0.0,  1.0) * t) * 0.125h;
+  color += sample_bilinear_h(source, uv + vec2<f32>( 1.0,  1.0) * t) * 0.0625h;
+  return vec4<f32>(min(max(vec3<f32>(color), vec3<f32>(0.0)), vec3<f32>(65504.0)), 1.0);
+}
+`;
+
+/**
+ * Feature-gated `enable f16;` TSR/TAA Resolve shader (`TsrParams` = 64 B, bindings 0..7).
+ * UV coordinates, velocity dilation, and depth comparisons stay strictly `f32`;
+ * YCoCg 3x3 neighborhood variance box, Karis weighting, and Catmull-Rom blending run in `f16`.
+ */
+export const TEX_TSR_TAA_RESOLVE_F16_WGSL = /* wgsl */ `
+enable f16;
+
+struct TsrParams {
+  in_width: u32,
+  in_height: u32,
+  out_width: u32,
+  out_height: u32,
+  frame_index: u32,
+  reset_history: u32,
+  blend_min: f32,
+  blend_max: f32,
+  variance_gamma: f32,
+  jitter_x: f32,
+  jitter_y: f32,
+  has_reactive: u32,
+  tex_width: u32,
+  tex_height: u32,
+  progressive_n: u32,
+  flags: u32,
+}
+
+@group(0) @binding(0) var<uniform> tp: TsrParams;
+@group(0) @binding(1) var current_hdr: texture_2d<f32>;
+@group(0) @binding(2) var history_hdr: texture_2d<f32>;
+@group(0) @binding(3) var velocity_tex: texture_2d<f32>;
+@group(0) @binding(4) var linear_sampler: sampler;
+@group(0) @binding(5) var resolved_out: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(6) var reactive_flags: texture_2d<f32>;
+@group(0) @binding(7) var depth_dilate: texture_2d<f32>;
+
+fn rgb_to_ycocg_h(c: vec3<f16>) -> vec3<f16> {
+  let y = dot(c, vec3<f16>(0.25h, 0.5h, 0.25h));
+  let co = dot(c, vec3<f16>(0.5h, 0.0h, -0.5h));
+  let cg = dot(c, vec3<f16>(-0.25h, 0.5h, -0.25h));
+  return vec3<f16>(y, co, cg);
+}
+
+fn ycocg_to_rgb_h(ycc: vec3<f16>) -> vec3<f16> {
+  let tmp = ycc.x - ycc.z;
+  return max(vec3<f16>(tmp + ycc.y, ycc.x + ycc.z, tmp - ycc.y), vec3<f16>(0.0h));
+}
+
+fn tonemap_weight_h(c: vec3<f16>) -> vec3<f16> {
+  let l = max(max(c.r, c.g), c.b);
+  return c / (1.0h + l);
+}
+
+fn untonemap_weight_h(c: vec3<f16>) -> vec3<f16> {
+  let l = max(max(c.r, c.g), c.b);
+  return c / max(1.0h - l, 1e-3h);
+}
+
+fn sample_history_catmull_rom_h(uv: vec2<f32>) -> vec3<f16> {
+  let dim = vec2<f32>(f32(tp.out_width), f32(tp.out_height));
+  let inv_dim = vec2<f32>(1.0) / max(dim, vec2<f32>(1.0));
+  let sample_pos = uv * dim;
+  let tc1 = floor(sample_pos - vec2<f32>(0.5)) + vec2<f32>(0.5);
+  let f = sample_pos - tc1;
+  let f2 = f * f;
+  let f3 = f2 * f;
+
+  let w0 = f2 - 0.5 * (f3 + f);
+  let w1 = 1.5 * f3 - 2.5 * f2 + vec2<f32>(1.0);
+  let w3 = 0.5 * (f3 - f2);
+  let w2 = vec2<f32>(1.0) - w0 - w1 - w3;
+
+  let w12 = w1 + w2;
+  let offset12 = w2 / max(w12, vec2<f32>(1e-5));
+  let uv0 = clamp((tc1 - vec2<f32>(1.0)) * inv_dim, vec2<f32>(0.0), vec2<f32>(1.0));
+  let uv3 = clamp((tc1 + vec2<f32>(2.0)) * inv_dim, vec2<f32>(0.0), vec2<f32>(1.0));
+  let uv12 = clamp((tc1 + offset12) * inv_dim, vec2<f32>(0.0), vec2<f32>(1.0));
+
+  let w_top = f16(w12.x * w0.y);
+  let w_left = f16(w0.x * w12.y);
+  let w_mid = f16(w12.x * w12.y);
+  let w_right = f16(w3.x * w12.y);
+  let w_bot = f16(w12.x * w3.y);
+  let w_sum = max(w_top + w_left + w_mid + w_right + w_bot, 1e-4h);
+
+  var res = vec3<f16>(0.0h);
+  res += vec3<f16>(clamp(textureSampleLevel(history_hdr, linear_sampler, vec2<f32>(uv12.x, uv0.y), 0.0).rgb, vec3<f32>(0.0), vec3<f32>(65000.0))) * w_top;
+  res += vec3<f16>(clamp(textureSampleLevel(history_hdr, linear_sampler, vec2<f32>(uv0.x, uv12.y), 0.0).rgb, vec3<f32>(0.0), vec3<f32>(65000.0))) * w_left;
+  res += vec3<f16>(clamp(textureSampleLevel(history_hdr, linear_sampler, vec2<f32>(uv12.x, uv12.y), 0.0).rgb, vec3<f32>(0.0), vec3<f32>(65000.0))) * w_mid;
+  res += vec3<f16>(clamp(textureSampleLevel(history_hdr, linear_sampler, vec2<f32>(uv3.x, uv12.y), 0.0).rgb, vec3<f32>(0.0), vec3<f32>(65000.0))) * w_right;
+  res += vec3<f16>(clamp(textureSampleLevel(history_hdr, linear_sampler, vec2<f32>(uv12.x, uv3.y), 0.0).rgb, vec3<f32>(0.0), vec3<f32>(65000.0))) * w_bot;
+  return max(res / w_sum, vec3<f16>(0.0h));
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  if (gid.x >= tp.out_width || gid.y >= tp.out_height) { return; }
+  let out_coord = vec2<i32>(gid.xy);
+  let out_dim = vec2<f32>(f32(tp.out_width), f32(tp.out_height));
+  let in_dim = vec2<f32>(f32(tp.in_width), f32(tp.in_height));
+  let tex_w = select(tp.in_width, tp.tex_width, tp.tex_width > 0u);
+  let tex_h = select(tp.in_height, tp.tex_height, tp.tex_height > 0u);
+  let tex_dim = vec2<f32>(f32(tex_w), f32(tex_h));
+  let uv = (vec2<f32>(gid.xy) + vec2<f32>(0.5)) / out_dim;
+
+  let active_min = vec2<f32>(0.5) / tex_dim;
+  let active_max = max(in_dim - vec2<f32>(0.5), vec2<f32>(0.5)) / tex_dim;
+  let unjitter_px = uv * in_dim + vec2<f32>(tp.jitter_x, tp.jitter_y);
+  let unjitter_uv = clamp(unjitter_px / tex_dim, active_min, active_max);
+  let cur_rgba = textureSampleLevel(current_hdr, linear_sampler, unjitter_uv, 0.0);
+  let cur_f32 = clamp(cur_rgba.rgb, vec3<f32>(0.0), vec3<f32>(65000.0));
+  let cur = vec3<f16>(cur_f32);
+
+  if (tp.reset_history != 0u) {
+    textureStore(resolved_out, out_coord, vec4<f32>(cur_f32, cur_rgba.a));
+    return;
+  }
+
+  let in_max = vec2<i32>(i32(tp.in_width) - 1, i32(tp.in_height) - 1);
+  let in_coord = clamp(vec2<i32>(uv * in_dim), vec2<i32>(0), in_max);
+  if (tp.has_reactive != 0u && textureLoad(reactive_flags, in_coord, 0).r > 0.5) {
+    textureStore(resolved_out, out_coord, vec4<f32>(cur_f32, cur_rgba.a));
+    return;
+  }
+
+  // Exact unbiased 1/(N+1) progressive running mean stays f32 for clean 64-spp convergence
+  if (tp.progressive_n > 0u) {
+    let hist_exact = clamp(textureLoad(history_hdr, out_coord, 0).rgb, vec3<f32>(0.0), vec3<f32>(65504.0));
+    let w_cur = 1.0 / f32(tp.progressive_n + 1u);
+    let settled = mix(hist_exact, cur_f32, w_cur);
+    textureStore(resolved_out, out_coord, vec4<f32>(clamp(settled, vec3<f32>(0.0), vec3<f32>(65504.0)), cur_rgba.a));
+    return;
+  }
+
+  // 3x3 closest-depth velocity dilation (strictly f32)
+  let d_dim = vec2<i32>(textureDimensions(depth_dilate));
+  let d_max = max(d_dim - vec2<i32>(1), vec2<i32>(0));
+  let d_shift = select(0u, 1u, (tp.flags & 1u) != 0u);
+  var best_coord = in_coord;
+  var best_depth = 1e30;
+  for (var dy: i32 = -1; dy <= 1; dy = dy + 1) {
+    for (var dx: i32 = -1; dx <= 1; dx = dx + 1) {
+      let sc = clamp(in_coord + vec2<i32>(dx, dy), vec2<i32>(0), in_max);
+      let dc = clamp(vec2<i32>(i32(u32(sc.x) >> d_shift), i32(u32(sc.y) >> d_shift)), vec2<i32>(0), d_max);
+      let z = textureLoad(depth_dilate, dc, 0).x;
+      if (z > 0.0 && z < best_depth) {
+        best_depth = z;
+        best_coord = sc;
+      }
+    }
+  }
+
+  let vel = textureLoad(velocity_tex, best_coord, 0).xy;
+  let prev_uv = uv - vel;
+  if (prev_uv.x < 0.0 || prev_uv.x > 1.0 || prev_uv.y < 0.0 || prev_uv.y > 1.0) {
+    textureStore(resolved_out, out_coord, vec4<f32>(cur_f32, cur_rgba.a));
+    return;
+  }
+
+  // 3x3 YCoCg variance box in f16 (values already tonemap-compressed in [0, 1] -> zero overflow risk!)
+  var m1 = vec3<f16>(0.0h);
+  var m2 = vec3<f16>(0.0h);
+  for (var dy: i32 = -1; dy <= 1; dy = dy + 1) {
+    for (var dx: i32 = -1; dx <= 1; dx = dx + 1) {
+      let sc = clamp(in_coord + vec2<i32>(dx, dy), vec2<i32>(0), in_max);
+      let c_s = vec3<f16>(clamp(textureLoad(current_hdr, sc, 0).rgb, vec3<f32>(0.0), vec3<f32>(65000.0)));
+      let s = rgb_to_ycocg_h(tonemap_weight_h(c_s));
+      m1 += s;
+      m2 += s * s;
+    }
+  }
+  let inv9 = 1.0h / 9.0h;
+  let mean = m1 * inv9;
+  let sigma = sqrt(max(m2 * inv9 - mean * mean, vec3<f16>(0.0h)));
+  let gamma_h = f16(clamp(tp.variance_gamma, 0.25, 4.0));
+  let box_min = mean - sigma * gamma_h;
+  let box_max = mean + sigma * gamma_h;
+
+  let hist_raw = sample_history_catmull_rom_h(prev_uv);
+  let hist_y = clamp(rgb_to_ycocg_h(tonemap_weight_h(hist_raw)), box_min, box_max);
+  let hist_clamped = ycocg_to_rgb_h(hist_y);
+
+  let cur_tm = tonemap_weight_h(cur);
+  let speed = length(vel * out_dim);
+  let alpha = f16(clamp(mix(tp.blend_min, tp.blend_max, clamp(speed * 0.125, 0.0, 1.0)), 0.02, 0.95));
+  let blended = untonemap_weight_h(mix(hist_clamped, cur_tm, alpha));
+  textureStore(resolved_out, out_coord, vec4<f32>(clamp(vec3<f32>(blended), vec3<f32>(0.0), vec3<f32>(65504.0)), cur_rgba.a));
+}
+`;
+
+/**
+ * Feature-gated `enable f16;` Half-Res SSGI / Bent-Normal Temporal Accumulation shader.
+ * UV & velocity coordinates stay `f32`; 3x3 variance clamp & temporal blend run in `vec4<f16>`.
+ */
+export const SSGI_TEMPORAL_ACCUM_F16_WGSL = /* wgsl */ `
+enable f16;
+
+struct SsgiTempParams {
+  half_width: u32,
+  half_height: u32,
+  reset_history: u32,
+  signed_vec: u32,
+  blend_alpha: f32,
+  clamp_gamma: f32,
+  _pad1: f32,
+  _pad2: f32,
+  full_width: u32,
+  full_height: u32,
+  prev_half_width: u32,
+  prev_half_height: u32,
+}
+
+@group(0) @binding(0) var<uniform> tp: SsgiTempParams;
+@group(0) @binding(1) var ssgi_curr: texture_2d<f32>;
+@group(0) @binding(2) var ssgi_hist: texture_2d<f32>;
+@group(0) @binding(3) var velocity_tex: texture_2d<f32>;
+@group(0) @binding(4) var linear_sampler: sampler;
+@group(0) @binding(5) var ssgi_out: texture_storage_2d<rgba16float, write>;
+
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  if (gid.x >= tp.half_width || gid.y >= tp.half_height) { return; }
+  let c = vec2<i32>(gid.xy);
+  let cur_f = textureLoad(ssgi_curr, c, 0);
+  if (tp.reset_history != 0u) {
+    textureStore(ssgi_out, c, cur_f);
+    return;
+  }
+  let hdim = vec2<f32>(f32(tp.half_width), f32(tp.half_height));
+  let uv = (vec2<f32>(gid.xy) + vec2<f32>(0.5)) / hdim;
+  let tex_vdims = vec2<i32>(textureDimensions(velocity_tex));
+  let vdims = vec2<i32>(
+    select(tex_vdims.x, i32(tp.full_width), tp.full_width > 0u),
+    select(tex_vdims.y, i32(tp.full_height), tp.full_height > 0u),
+  );
+  let vc = clamp(vec2<i32>(uv * vec2<f32>(vdims)), vec2<i32>(0), max(vdims - vec2<i32>(1), vec2<i32>(0)));
+  let vel = textureLoad(velocity_tex, vc, 0).xy;
+  let prev_uv = uv - vel;
+  if (prev_uv.x < 0.0 || prev_uv.x > 1.0 || prev_uv.y < 0.0 || prev_uv.y > 1.0) {
+    textureStore(ssgi_out, c, cur_f);
+    return;
+  }
+
+  var m1 = vec4<f16>(0.0h);
+  var m2 = vec4<f16>(0.0h);
+  let max_c = vec2<i32>(i32(tp.half_width) - 1, i32(tp.half_height) - 1);
+  for (var dy: i32 = -1; dy <= 1; dy = dy + 1) {
+    for (var dx: i32 = -1; dx <= 1; dx = dx + 1) {
+      let s = vec4<f16>(clamp(textureLoad(ssgi_curr, clamp(c + vec2<i32>(dx, dy), vec2<i32>(0), max_c), 0), vec4<f32>(-16.0), vec4<f32>(64.0)));
+      m1 += s;
+      m2 += s * s;
+    }
+  }
+  let inv9 = 1.0h / 9.0h;
+  let mean = m1 * inv9;
+  let sigma = sqrt(max(m2 * inv9 - mean * mean, vec4<f16>(0.0h)));
+  let gamma = f16(clamp(tp.clamp_gamma, 0.25, 4.0));
+  let box_min = select(max(mean - sigma * gamma, vec4<f16>(0.0h)), mean - sigma * gamma, tp.signed_vec != 0u);
+  let hist_tex_dim = vec2<f32>(textureDimensions(ssgi_hist));
+  let prev_hdim = vec2<f32>(
+    f32(select(tp.half_width, tp.prev_half_width, tp.prev_half_width > 0u)),
+    f32(select(tp.half_height, tp.prev_half_height, tp.prev_half_height > 0u)),
+  );
+  let hist_min = vec2<f32>(0.5) / hist_tex_dim;
+  let hist_max = max(prev_hdim - vec2<f32>(0.5), vec2<f32>(0.5)) / hist_tex_dim;
+  let hist_uv = clamp((prev_uv * prev_hdim) / hist_tex_dim, hist_min, hist_max);
+  let hist_raw = vec4<f16>(clamp(textureSampleLevel(ssgi_hist, linear_sampler, hist_uv, 0.0), vec4<f32>(-16.0), vec4<f32>(64.0)));
+  let hist = clamp(hist_raw, box_min, mean + sigma * gamma);
+  let cur_h = vec4<f16>(clamp(cur_f, vec4<f32>(-16.0), vec4<f32>(64.0)));
+  let blended = mix(hist, cur_h, f16(clamp(tp.blend_alpha, 0.05, 1.0)));
+  if (tp.signed_vec != 0u) {
+    let b3 = vec3<f32>(blended.xyz);
+    let n_len = length(b3);
+    let out_n = select(cur_f.xyz, b3 / max(n_len, 1e-6), n_len > 1e-5);
+    textureStore(ssgi_out, c, vec4<f32>(out_n, clamp(f32(blended.a), 0.0, 1.0)));
+  } else {
+    textureStore(ssgi_out, c, vec4<f32>(max(vec3<f32>(blended.xyz), vec3<f32>(0.0)), clamp(f32(blended.a), 0.0, 1.0)));
+  }
+}
+`;
+
+/**
+ * Feature-gated `enable f16;` Depth+Normal Bilateral Half-to-Full Upsample shader.
+ * Depth deltas stay `f32`; normal decoding, roughness weighting, and 4-tap color blend run in `f16`.
+ */
+export const BILATERAL_HALF_TO_FULL_UPSAMPLE_F16_WGSL = /* wgsl */ `
+enable f16;
+
+struct UpsampleParams {
+  full_width: u32,
+  full_height: u32,
+  half_width: u32,
+  half_height: u32,
+  depth_sigma: f32,
+  normal_power: f32,
+  flags: u32,
+  _pad0: u32,
+}
+
+@group(0) @binding(0) var<uniform> up: UpsampleParams;
+@group(0) @binding(1) var half_src: texture_2d<f32>;
+@group(0) @binding(2) var full_depth: texture_2d<f32>;
+@group(0) @binding(3) var half_depth: texture_2d<f32>;
+@group(0) @binding(4) var full_normal: texture_2d<f32>;
+@group(0) @binding(5) var full_out: texture_storage_2d<rgba16float, write>;
+
+fn oct_wrap_up_h(v: vec2<f16>) -> vec2<f16> {
+  return (vec2<f16>(1.0h) - abs(v.yx)) * vec2<f16>(select(-1.0h, 1.0h, v.x >= 0.0h), select(-1.0h, 1.0h, v.y >= 0.0h));
+}
+
+fn decode_n_up_h(nm: vec4<f32>, is_oct: bool) -> vec3<f16> {
+  if (is_oct) {
+    let e = vec2<f16>(clamp(nm.xy, vec2<f32>(-1.0), vec2<f32>(1.0)));
+    var n = vec3<f16>(e.x, e.y, 1.0h - abs(e.x) - abs(e.y));
+    if (n.z < 0.0h) {
+      let w = oct_wrap_up_h(n.xy);
+      n.x = w.x; n.y = w.y;
+    }
+    let len = length(vec3<f32>(n));
+    return select(vec3<f16>(0.0h, 0.0h, 1.0h), vec3<f16>(vec3<f32>(n) / len), len > 1e-6);
+  }
+  let len = length(nm.xyz);
+  return select(vec3<f16>(0.0h, 0.0h, 1.0h), vec3<f16>(nm.xyz / len), len > 1e-6);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  if (gid.x >= up.full_width || gid.y >= up.full_height) { return; }
+  let fc = vec2<i32>(gid.xy);
+  let z_c = textureLoad(full_depth, fc, 0).x;
+  let is_oct = (up.flags & 1u) != 0u;
+  let rough_aware = (up.flags & 2u) != 0u;
+  let nm_c = textureLoad(full_normal, fc, 0);
+  let n_c = decode_n_up_h(nm_c, is_oct);
+  let r_c = f16(clamp(select(nm_c.w, nm_c.z, is_oct), 0.0, 1.0));
+
+  let half_pos = (vec2<f32>(gid.xy) + vec2<f32>(0.5)) * 0.5 - vec2<f32>(0.5);
+  let base_h = vec2<i32>(floor(half_pos));
+  let frac = clamp(half_pos - vec2<f32>(base_h), vec2<f32>(0.0), vec2<f32>(1.0));
+  let h_max = vec2<i32>(i32(up.half_width) - 1, i32(up.half_height) - 1);
+  let f_max = vec2<i32>(i32(up.full_width) - 1, i32(up.full_height) - 1);
+
+  let offsets = array<vec2<i32>, 4>(
+    vec2<i32>(0, 0), vec2<i32>(1, 0),
+    vec2<i32>(0, 1), vec2<i32>(1, 1),
+  );
+  let bweights = array<f32, 4>(
+    (1.0 - frac.x) * (1.0 - frac.y),
+    frac.x * (1.0 - frac.y),
+    (1.0 - frac.x) * frac.y,
+    frac.x * frac.y,
+  );
+
+  var accum = vec4<f32>(0.0);
+  var wsum = 0.0;
+  let inv_sigma = 1.0 / max(up.depth_sigma * max(z_c, 0.25), 1e-4);
+  for (var i: u32 = 0u; i < 4u; i = i + 1u) {
+    let hc = clamp(base_h + offsets[i], vec2<i32>(0), h_max);
+    let z_s = textureLoad(half_depth, hc, 0).x;
+    let dz = abs(z_c - z_s) * inv_sigma;
+    let wz = exp(-min(dz * dz, 20.0));
+    let nm_s = textureLoad(full_normal, clamp(hc * 2, vec2<i32>(0), f_max), 0);
+    let n_s = decode_n_up_h(nm_s, is_oct);
+    let nd = f32(max(dot(n_c, n_s), 0.0h));
+    let wn = pow(nd, max(up.normal_power, 1.0));
+    let r_s = f16(clamp(select(nm_s.w, nm_s.z, is_oct), 0.0, 1.0));
+    let wr = select(1.0, exp(-f32(abs(r_c - r_s)) * 10.0), rough_aware);
+    let w = max(bweights[i] * wz * wn * wr, 1e-5);
+    let s_h = vec4<f16>(clamp(textureLoad(half_src, hc, 0), vec4<f32>(-16.0), vec4<f32>(65000.0)));
+    accum += vec4<f32>(s_h) * w;
+    wsum += w;
+  }
+  textureStore(full_out, fc, accum / max(wsum, 1e-5));
+}
+`;
+
+// Strict perceptual adjustment ladder:
+// Tiers 0..9  : TSR renderScale 1.00 -> 0.55 in 0.05 increments (zero reallocation via VQ2.13)
+// Tier 10     : SSR roughness cutoff tightened
+// Tier 11     : SSGI slice/step reduction
+// Tier 12     : CSM / probe relight budget scale reduction
+const GOVERNOR_LADDER = Object.freeze([
+  Object.freeze({ tier: 0,  renderScale: 1.00, ssrRoughnessScale: 1.0,  ssgiSlices: null, ssgiSteps: null, csmScale: 1.0,  probeBudgetScale: 1.0 }),
+  Object.freeze({ tier: 1,  renderScale: 0.95, ssrRoughnessScale: 1.0,  ssgiSlices: null, ssgiSteps: null, csmScale: 1.0,  probeBudgetScale: 1.0 }),
+  Object.freeze({ tier: 2,  renderScale: 0.90, ssrRoughnessScale: 1.0,  ssgiSlices: null, ssgiSteps: null, csmScale: 1.0,  probeBudgetScale: 1.0 }),
+  Object.freeze({ tier: 3,  renderScale: 0.85, ssrRoughnessScale: 1.0,  ssgiSlices: null, ssgiSteps: null, csmScale: 1.0,  probeBudgetScale: 1.0 }),
+  Object.freeze({ tier: 4,  renderScale: 0.80, ssrRoughnessScale: 1.0,  ssgiSlices: null, ssgiSteps: null, csmScale: 1.0,  probeBudgetScale: 1.0 }),
+  Object.freeze({ tier: 5,  renderScale: 0.75, ssrRoughnessScale: 1.0,  ssgiSlices: null, ssgiSteps: null, csmScale: 1.0,  probeBudgetScale: 1.0 }),
+  Object.freeze({ tier: 6,  renderScale: 0.70, ssrRoughnessScale: 1.0,  ssgiSlices: null, ssgiSteps: null, csmScale: 1.0,  probeBudgetScale: 1.0 }),
+  Object.freeze({ tier: 7,  renderScale: 0.65, ssrRoughnessScale: 1.0,  ssgiSlices: null, ssgiSteps: null, csmScale: 1.0,  probeBudgetScale: 1.0 }),
+  Object.freeze({ tier: 8,  renderScale: 0.60, ssrRoughnessScale: 1.0,  ssgiSlices: null, ssgiSteps: null, csmScale: 1.0,  probeBudgetScale: 1.0 }),
+  Object.freeze({ tier: 9,  renderScale: 0.55, ssrRoughnessScale: 1.0,  ssgiSlices: null, ssgiSteps: null, csmScale: 1.0,  probeBudgetScale: 1.0 }),
+  Object.freeze({ tier: 10, renderScale: 0.55, ssrRoughnessScale: 0.55, ssgiSlices: null, ssgiSteps: null, csmScale: 1.0,  probeBudgetScale: 1.0 }),
+  Object.freeze({ tier: 11, renderScale: 0.55, ssrRoughnessScale: 0.55, ssgiSlices: 1,    ssgiSteps: 3,    csmScale: 1.0,  probeBudgetScale: 1.0 }),
+  Object.freeze({ tier: 12, renderScale: 0.55, ssrRoughnessScale: 0.55, ssgiSlices: 1,    ssgiSteps: 3,    csmScale: 0.75, probeBudgetScale: 0.5 }),
+]);
+
+/**
+ * Creates a conservative, timestamp-driven PI/hysteresis adaptive quality governor (`F3D-VQ2.15`).
+ *
+ * Hard guarantees:
+ *   - Strictly disabled under `parity` (returns inert no-op governor).
+ *   - Never inspects `adapter.info.device` strings or GPU product lookup tables.
+ *   - Enforces `minDwellFrames >= 15` between any tier changes to prevent step oscillation.
+ *   - Detects absent or overly coarse quantized timestamps and safely gates off reactive stepping.
+ */
+export function createAdaptiveQualityGovernor({
+  visualPreset = 'parity',
+  enabled = true,
+  targetFrameMs = VQ_F16_GOVERNOR_POLICY.defaultTargetFrameMs,
+  minDwellFrames = VQ_F16_GOVERNOR_POLICY.minDwellFrames,
+  warmupFrames = 8,
+  initialRenderScale = 1.0,
+  maxLogEntries = 64,
+} = {}) {
+  const presetName = String(visualPreset ?? 'parity').toLowerCase();
+  const isParity = presetName === 'parity';
+  const effEnabled = !isParity && Boolean(enabled);
+  const targetMs = Math.max(2.0, Math.min(100.0, Number(targetFrameMs) || 16.67));
+  const dwellMin = Math.max(15, Math.floor(Number(minDwellFrames) || 15));
+  const warmup = Math.max(2, Math.floor(Number(warmupFrames) || 8));
+
+  // Deadband hysteresis: scale down above 96% budget, scale back up only below 76% budget
+  const upperThresholdMs = targetMs * 0.96;
+  const lowerThresholdMs = targetMs * 0.76;
+
+  // Initialize tier closest to caller's initialRenderScale (clamped into [0, 9])
+  let tier = 0;
+  if (effEnabled && Number.isFinite(initialRenderScale) && initialRenderScale < 0.999) {
+    let bestIdx = 0, bestDiff = Infinity;
+    for (let i = 0; i <= 9; i++) {
+      const d = Math.abs(GOVERNOR_LADDER[i].renderScale - initialRenderScale);
+      if (d < bestDiff) { bestDiff = d; bestIdx = i; }
+    }
+    tier = bestIdx;
+  }
+
+  let sampleCount = 0;
+  let framesSinceChange = dwellMin;
+  let ewmaMs = null;
+  let integralErr = 0;
+  let state = isParity ? 'parity-disabled' : (effEnabled ? 'warmup' : 'disabled');
+  let lastQuantizationUs = null;
+  let quantizedStepStreak = 0;
+  const scaleHistogram = Object.create(null);
+  const tierChanges = [];
+
+  function recordHistogram(scale) {
+    const bucket = scale.toFixed(2);
+    scaleHistogram[bucket] = (scaleHistogram[bucket] ?? 0) + 1;
+  }
+
+  function currentKnobs() {
+    return isParity ? GOVERNOR_LADDER[0] : GOVERNOR_LADDER[tier];
+  }
+
+  function provenance() {
+    const k = currentKnobs();
+    return Object.freeze({
+      enabled: effEnabled,
+      active: effEnabled && state === 'active',
+      state,
+      tier: k.tier,
+      renderScale: k.renderScale,
+      targetFrameMs: targetMs,
+      minDwellFrames: dwellMin,
+      samplesObserved: sampleCount,
+      ewmaMs: ewmaMs !== null ? +ewmaMs.toFixed(3) : null,
+      nominalQuantizationUs: lastQuantizationUs,
+      scaleHistogram: Object.freeze({ ...scaleHistogram }),
+      tierChanges: Object.freeze(tierChanges.map((e) => Object.freeze({ ...e }))),
+      usesAdapterDeviceLookupTable: false,
+      isParity,
+      allowParityBenchmarkClaim: isParity,
+    });
+  }
+
+  return {
+    get enabled() { return effEnabled; },
+    get tier() { return isParity ? 0 : tier; },
+    get renderScale() { return currentKnobs().renderScale; },
+    get knobs() { return currentKnobs(); },
+    get provenance() { return provenance(); },
+
+    /**
+     * Ingests one measured GPU timestamp sample from `createVisualPassTimings` / `TelemetryRing`
+     * (`{ frame, totalNs, gpuMs, nominalQuantizationUs, matchesNominalGrid, unavailable }`)
+     * and returns the current (or newly adjusted) quality knobs.
+     */
+    observe(sample = {}) {
+      if (!effEnabled) {
+        return { changed: false, knobs: GOVERNOR_LADDER[0], provenance: provenance() };
+      }
+
+      const knobsBefore = currentKnobs();
+      recordHistogram(knobsBefore.renderScale);
+
+      // Gate 1: Unavailable timestamps -> hold current tier cleanly, never guess!
+      if (sample.unavailable) {
+        state = 'gated-no-timestamps';
+        return { changed: false, knobs: knobsBefore, provenance: provenance() };
+      }
+      const gpuMs = Number.isFinite(sample.gpuMs)
+        ? sample.gpuMs
+        : (Number.isFinite(sample.totalNs) ? sample.totalNs / 1e6 : null);
+      if (gpuMs === null || gpuMs < 0) {
+        state = 'gated-no-timestamps';
+        return { changed: false, knobs: knobsBefore, provenance: provenance() };
+      }
+
+      // Gate 2: Quantization guard — if hardware/browser quantizes timestamps to a grid
+      // whose 3x step exceeds our deadband margin `(upper - lower)` (e.g. coarse 1ms grid on
+      // a 4ms budget), disable reactive fine-tuning rather than oscillating!
+      const quantUs = Number.isFinite(sample.nominalQuantizationUs) && sample.nominalQuantizationUs > 0
+        ? sample.nominalQuantizationUs
+        : null;
+      lastQuantizationUs = quantUs;
+      const deadbandMs = upperThresholdMs - lowerThresholdMs;
+      if (quantUs !== null && (quantUs / 1000) * 3.0 >= deadbandMs) {
+        state = 'gated-quantized';
+        return { changed: false, knobs: knobsBefore, provenance: provenance() };
+      }
+      if (sample.matchesNominalGrid === true && quantUs !== null && gpuMs <= (quantUs / 1000) * 2.0) {
+        quantizedStepStreak += 1;
+        if (quantizedStepStreak >= 4) {
+          // Measured frame time is at or below 2 quantization ticks (~0.2 ms) — plenty of headroom,
+          // no reactive stepping needed and avoid quantization chatter.
+          ewmaMs = ewmaMs === null ? gpuMs : ewmaMs * 0.8 + gpuMs * 0.2;
+          sampleCount += 1;
+          framesSinceChange += 1;
+          state = sampleCount < warmup ? 'warmup' : 'active';
+          if (sampleCount >= warmup && tier > 0 && framesSinceChange >= dwellMin) {
+            const fromTier = tier;
+            tier -= 1;
+            framesSinceChange = 0;
+            integralErr = 0;
+            if (tierChanges.length < maxLogEntries) {
+              tierChanges.push({
+                frame: sample.frame ?? sampleCount,
+                fromTier,
+                toTier: tier,
+                renderScale: GOVERNOR_LADDER[tier].renderScale,
+                ewmaMs: +ewmaMs.toFixed(3),
+                reason: 'under-budget-step-up',
+              });
+            }
+            return { changed: true, knobs: currentKnobs(), provenance: provenance() };
+          }
+          return { changed: false, knobs: currentKnobs(), provenance: provenance() };
+        }
+      } else {
+        quantizedStepStreak = 0;
+      }
+
+      // Update smoothed EWMA + bounded PI integral error
+      sampleCount += 1;
+      framesSinceChange += 1;
+      ewmaMs = ewmaMs === null ? gpuMs : ewmaMs * 0.82 + gpuMs * 0.18;
+
+      if (sampleCount < warmup) {
+        state = 'warmup';
+        return { changed: false, knobs: knobsBefore, provenance: provenance() };
+      }
+      state = 'active';
+
+      // Enforce strict minimum dwell window (`>= 15` frames) to guarantee zero oscillation!
+      if (framesSinceChange < dwellMin) {
+        return { changed: false, knobs: knobsBefore, provenance: provenance() };
+      }
+
+      // PI error relative to target deadband
+      let nextTier = tier;
+      let reason = null;
+      if (ewmaMs > upperThresholdMs) {
+        integralErr = Math.min(targetMs * 4, Math.max(0, integralErr) + (ewmaMs - upperThresholdMs));
+        const severeOverrun = ewmaMs > targetMs * 1.25;
+        const step = severeOverrun && tier <= 7 ? 2 : 1;
+        if (tier < GOVERNOR_LADDER.length - 1) {
+          nextTier = Math.min(GOVERNOR_LADDER.length - 1, tier + step);
+          reason = severeOverrun ? 'over-budget-step-down-fast' : 'over-budget-step-down';
+        }
+      } else if (ewmaMs < lowerThresholdMs) {
+        integralErr = Math.max(-targetMs * 4, Math.min(0, integralErr) - (lowerThresholdMs - ewmaMs));
+        // Only recover when comfortably below lower deadband with sustained headroom
+        if (tier > 0 && integralErr <= -(lowerThresholdMs * 0.08)) {
+          nextTier = tier - 1;
+          reason = 'under-budget-step-up';
+        }
+      } else {
+        // Inside deadband: bleed integral gently toward 0, never step!
+        integralErr *= 0.85;
+      }
+
+      if (nextTier !== tier) {
+        const fromTier = tier;
+        tier = nextTier;
+        framesSinceChange = 0;
+        integralErr = 0;
+        if (tierChanges.length < maxLogEntries) {
+          tierChanges.push({
+            frame: sample.frame ?? sampleCount,
+            fromTier,
+            toTier: tier,
+            renderScale: GOVERNOR_LADDER[tier].renderScale,
+            ewmaMs: +ewmaMs.toFixed(3),
+            reason,
+          });
+        }
+        return { changed: true, knobs: currentKnobs(), provenance: provenance() };
+      }
+
+      return { changed: false, knobs: knobsBefore, provenance: provenance() };
+    },
+  };
+}

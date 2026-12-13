@@ -13,6 +13,71 @@ export class ThreeTimestampError extends Error {
 const fail = (code, message) => { throw new ThreeTimestampError(code, message); };
 const types = ['render', 'compute'];
 
+// Opt-in, one visual frame at a time. The inspector keeps its own queries and
+// logical-call IDs. Readback is requested explicitly, outside frame submission.
+export function createVisualPassTimings(device, wasm) {
+  const supported = device.features.has('timestamp-query');
+  // The negotiated feature does not declare resolution. A browser name
+  // alone cannot certify the nominal 100 us Dawn grid for a live sample.
+  const nominalQuantizationUs = supported && /(?:Chrome|Chromium)\//.test(globalThis.navigator?.userAgent) ? 100 : null;
+  const ring = new wasm.WasmVisualTelemetry(supported, undefined);
+  const queries = createThreeTimestampQueries({getDevice: () => device, enabled: () => true, maxQueries: 128});
+  let sample = null, disposed = false;
+  return Object.freeze({
+    request(frame) {
+      if (disposed || sample || !Number.isSafeInteger(frame) || frame < 0 || frame > 0xffffffff)
+        fail('SAMPLE', 'Expected one outstanding visual frame');
+      sample = {frame, entries: [], skippedPasses: 0, resolving: false};
+    },
+    wrap(encoder) {
+      if (!sample || sample.resolving || !supported) return encoder;
+      const {frame, entries} = sample;
+      function timed(descriptor = {}) {
+        // Only one query pair is legal per pass. Preserve source Inspector writes.
+        if (descriptor.timestampWrites || entries.length >= 64) {
+          sample.skippedPasses++;
+          return descriptor;
+        }
+        const uid = `visual:${entries.length}:f${frame}`;
+        const timestampWrites = queries.begin('render', uid).writes();
+        entries.push({uid, label: descriptor.label ?? 'visual'});
+        return {...descriptor, timestampWrites};
+      }
+      return {
+        beginComputePass: descriptor => encoder.beginComputePass(timed(descriptor)),
+        beginRenderPass: descriptor => encoder.beginRenderPass(timed(descriptor)),
+        copyBufferToBuffer: (...args) => encoder.copyBufferToBuffer(...args),
+        finish: (...args) => encoder.finish(...args),
+      };
+    },
+    async resolve() {
+      if (disposed || !sample || sample.resolving) fail('SAMPLE', 'No pending visual frame');
+      const {frame, entries} = sample;
+      sample.resolving = true;
+      try {
+        await queries.resolve('render');
+        if (disposed) fail('DISPOSED', 'Visual telemetry is disposed');
+        const passes = entries.map(({uid, label}) => {
+          if (!queries.hasTimestampQuery(uid)) fail('VALUE', 'Visual timestamp did not resolve');
+          return {label, ns: Math.round(queries.getTimestamp(uid) * 1e6)};
+        });
+        const total = ring.record(frame, BigUint64Array.from(passes, pass => BigInt(pass.ns)));
+        const matchesNominalGrid = nominalQuantizationUs && passes.length
+          ? passes.every(p => p.ns % (1000 * nominalQuantizationUs) === 0) : null;
+        return {frame, passes, skippedPasses: sample.skippedPasses, nominalQuantizationUs, matchesNominalGrid,
+          totalNs: total === undefined ? null : Number(total),
+          unavailable: !supported ? 'FeatureNotEnabled' : !passes.length ? 'NoPassExecuted' : null};
+      } finally { sample = null; }
+    },
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      queries.dispose();
+      ring.free();
+    },
+  });
+}
+
 export function createThreeTimestampQueries({getDevice, enabled, signal = null, maxQueries = 2048,
   maxFrames = 512, warn = () => {}} = {}) {
   if (typeof getDevice !== 'function' || typeof enabled !== 'function' ||

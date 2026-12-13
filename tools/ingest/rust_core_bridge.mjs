@@ -200,6 +200,20 @@ export function createRustCoreWebGpuBridge({
      */
     flushDirtyTransformsToStaging: flush,
 
+    /** Read the last propagated pose against the last presented pose. The
+     * first 96 bytes per moved slot are current and previous AffineRows.
+     * wasm-bindgen returns an owned copy, independent of later captures. */
+    motionAffinePairs() {
+      ensureFrame();
+      const bytes = core.motion_affine_pairs();
+      const stride = 2 * RUST_CORE_TRANSFORM_BYTES;
+      const count = bytes.byteLength / (stride + 4);
+      if (!Number.isSafeInteger(count) || count > nodeCount)
+        throw new Error('RUST_CORE_ABI: invalid motion packet length');
+      const slots = new Uint32Array(bytes.buffer, bytes.byteOffset + count * stride, count);
+      return {slots, pairs: bytes.subarray(0, count * stride), stride};
+    },
+
     /** Call outside a render pass, immediately before draws consuming this
      * table. Unchanged nodes survive ring rotation. A later capture encodes
      * later copies, so two draws in one submission can observe different TRS. */
@@ -269,11 +283,15 @@ export function createRustCoreWebGpuBridge({
      * Marks the active frame submitted and wires `device.queue.onSubmittedWorkDone()`
      * to retire this epoch cleanly in Rust `f3d-gpu::StagingRing`.
      */
-    finishFrame() {
+    finishFrame({presentMotion = false} = {}) {
       ensureFrame();
       const epoch = activeEpoch;
+      if (presentMotion && typeof core.snapshot_previous_transforms !== 'function')
+        throw new Error('RUST_CORE_ABI: missing motion snapshot binding');
       const [slot, bytesUsed] = core.finish_frame();
       activeSlot = -1;
+      // Offscreen passes, parity draws and failed submissions leave history alone.
+      if (presentMotion) core.snapshot_previous_transforms();
       if (transformCopies.length) sceneNeedsFullUpload = true;
       transformCopies = [];
       framesSubmitted += 1;

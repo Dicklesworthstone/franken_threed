@@ -2886,3 +2886,22 @@ test('an ordinary material still rebuilds on every needsUpdate, even when restor
   f.material.transparent = true; f.material.transparent = false; f.material.needsUpdate = true;
   assert.notEqual(f.compile(), d, 'application invalidations keep their rebuild');
 });
+test('native instanced SkinnedMesh compiles and captures both bone palette and instance matrices', t => {
+  const f = skinnedRig(t, {Material: THREE.MeshStandardNodeMaterial});
+  const count = 8;
+  f.object.isInstancedMesh = true;
+  f.object.instanceMatrix = new THREE.InstancedBufferAttribute(new Float32Array(count * 16), 16);
+  f.object.count = count;
+  const m = new THREE.Matrix4();
+  for (let i = 0; i < count; i++) { m.makeTranslation(i * 2, 0, 0); m.toArray(f.object.instanceMatrix.array, i * 16); }
+  const d = f.compile();
+  assert.equal(d.instanceCapacity, count);
+  assert.match(d.vertex, /skinIndex\s*:\s*vec4<u32>/);
+  assert.match(d.vertex, /instance_index/);
+  const captured = f.owner.captureDraw(d, f.context);
+  assert.ok(captured.uniforms.length > 0);
+  // Spoofed instanced SkinnedMesh without valid instanceMatrix still fails admission.
+  const bad = skinnedRig(t, {Material: THREE.MeshStandardNodeMaterial});
+  bad.object.isInstancedMesh = true;
+  assert.throws(bad.compile, {code: 'THREE_NODE_PROGRAM_OBJECT'});
+});

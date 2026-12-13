@@ -660,10 +660,11 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
   }
   function inspectInstances(object) {
     if (!object.isInstancedMesh) return null;
-    if (!(object instanceof three.InstancedMesh) || object.isSkinnedMesh || object.isBatchedMesh ||
+    const isInstancedSkinned = object instanceof three.SkinnedMesh && object.isSkinnedMesh === true;
+    if (!(object instanceof three.InstancedMesh || isInstancedSkinned) || object.isBatchedMesh ||
         !(object.geometry instanceof three.BufferGeometry) || object.geometry.isInstancedBufferGeometry ||
         object.morphTexture != null && !object.geometry.morphAttributes.position?.length)
-      fail('OBJECT', 'Native instancing requires source InstancedMesh objects, with position targets for per-instance morph textures');
+      fail('OBJECT', 'Native instancing requires source InstancedMesh or instanced SkinnedMesh objects, with position targets for per-instance morph textures');
     const cpu = [];
     const shape = (attribute, type) => {
       if (attribute instanceof three.StorageInstancedBufferAttribute && attribute.isStorageInstancedBufferAttribute === true) {
@@ -703,7 +704,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     if (!object.isSkinnedMesh) return null;
     const skeleton = object.skeleton, matrices = skeleton?.boneMatrices;
     const count = skeleton?.bones?.length;
-    if (!(object instanceof three.SkinnedMesh) || object.isInstancedMesh || object.isBatchedMesh ||
+    if (!(object instanceof three.SkinnedMesh) || object.isBatchedMesh ||
         !(skeleton instanceof three.Skeleton) || !Array.isArray(skeleton.bones) ||
         !Number.isSafeInteger(count) || count < 1 ||
         !(matrices instanceof Float32Array) || !(matrices.buffer instanceof ArrayBuffer) || matrices.buffer.resizable ||
@@ -848,9 +849,38 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     // authored before/current/after callbacks at their source frequencies.
     return true;
   }
-  function authoredLightsNode(material) {
-    if (material.lightsNode == null || material.fragmentNode != null || !lightingMaterial(material)) return null;
-    const node = material.lightsNode;
+  function authoredLightsState(material) {
+    if (material.lightsNode == null || material.fragmentNode != null) return null;
+    const contexts = [], seen = new Set();
+    let node = material.lightsNode;
+    while (node instanceof three.ContextNode && Object.getPrototypeOf(node) === three.ContextNode.prototype) {
+      if (seen.has(node) || contexts.length >= 16)
+        fail('GRAPH', 'Authored material lighting contexts require an acyclic bounded ContextNode chain');
+      seen.add(node);
+      const nodeDescriptors = Object.getOwnPropertyDescriptors(node);
+      if (!nodeDescriptors.node || !Object.hasOwn(nodeDescriptors.node, 'value') ||
+          !nodeDescriptors.value || !Object.hasOwn(nodeDescriptors.value, 'value') ||
+          Object.values(nodeDescriptors).some(descriptor => !Object.hasOwn(descriptor, 'value')) ||
+          ['getScope', 'getFlowContextData', 'setup', 'build']
+            .some(key => node[key] !== three.ContextNode.prototype[key]))
+        fail('GRAPH', 'Authored material lighting contexts require the pinned ContextNode composition');
+      const value = nodeDescriptors.value.value;
+      const proto = value && typeof value === 'object' ? Object.getPrototypeOf(value) : undefined;
+      if (proto !== Object.prototype && proto !== null || Object.getOwnPropertySymbols(value).length > 0)
+        fail('GRAPH', 'Authored material lighting context values require plain objects');
+      for (const [key, descriptor] of Object.entries(Object.getOwnPropertyDescriptors(value))) {
+        if (!Object.hasOwn(descriptor, 'value'))
+          fail('GRAPH', 'Authored material lighting contexts require data properties');
+        if (key === 'lightingModel') {
+          if (descriptor.value != null && !(descriptor.value instanceof three.LightingModel))
+            fail('GRAPH', 'Authored lightingModel context requires a source LightingModel instance');
+        } else {
+          fail('GRAPH', `Authored material lighting context field ${key} is not admitted`);
+        }
+      }
+      contexts.push(node);
+      node = nodeDescriptors.node.value;
+    }
     if (!(node instanceof three.LightsNode) || Object.getPrototypeOf(node) !== three.LightsNode.prototype ||
         ['getScope', 'getLights', 'getBuiltinLights', 'setup', 'setupLightsNode', 'setupDirectLight', 'setupDirectRectAreaLight']
           .some(key => node[key] !== three.LightsNode.prototype[key]))
@@ -859,17 +889,23 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     if (!Array.isArray(inputs) || inputs.some(input => !(input instanceof three.Light || input instanceof three.Node)))
       fail('GRAPH', 'Authored lighting lists require source lights or source node contributors');
     if (inputs.length > maxNodes) fail('LIMIT', 'Authored light inputs exceed the native node budget');
-    return node;
+    return {root: material.lightsNode, lightsNode: node, contexts};
+  }
+  function authoredLightsNode(material) {
+    return authoredLightsState(material)?.lightsNode ?? null;
   }
   function authoredLightings(node) {
     return node ? node.getBuiltinLights().filter(input => input instanceof three.Node) : [];
   }
   function lightingSignature(material, lights) {
-    const node = authoredLightsNode(material);
+    const state = authoredLightsState(material), node = state?.lightsNode ?? null;
     // LightsNode keeps its list in a private field, outside Node.getChildren().
     // Capture the selected identities explicitly; contributor uniforms remain
     // live data while their source graph keys describe structural changes.
-    return JSON.stringify([lightSignature(lights), node ? [sourceId(node), node.getCacheKey(),
+    return JSON.stringify([lightSignature(lights), state ? [sourceId(state.root),
+      state.contexts.map(context => [sourceId(context), context.version,
+        context.value.lightingModel ? sourceId(context.value.lightingModel) : null]),
+      sourceId(node), node.getCacheKey(),
       node.getBuiltinLights().map(input => input.isNode === true
         ? [sourceId(input), input.getCacheKey()] : input.id)] : null]);
   }
@@ -1866,7 +1902,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
         environment.isPMREMTexture === true, materialEnvironment(material, environment)] : null,
       attributeLayout,
       renderer.logarithmicDepthBuffer, renderer.reversedDepthBuffer,
-      lightingMaterial(material) && material.fragmentNode == null ? [lightingEnabled, lightsNode && sourceId(lightsNode), lightingSignature(material, lights)] : null,
+      (lightingMaterial(material) || material.lightsNode != null) && material.fragmentNode == null ? [lightingEnabled, lightsNode && sourceId(lightsNode), lightingSignature(material, lights)] : null,
       physicalPrototypes.includes(materialPrototype(material)) ?
         [material.useClearcoat, material.useSheen, material.useIridescence, material.useAnisotropy, material.useRetroreflection,
           material.useTransmission, material.useDispersion] : null]);
@@ -1970,7 +2006,14 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       token.put(light?.shadow ?? null); token.put(light?.iesMap ?? null); putTexture(token, light?.map);
     }
     // An authored LightsNode keeps its list privately; its entries select code.
-    for (const input of authoredLightsNode(material)?.getBuiltinLights?.() ?? []) token.put(input);
+    const authoredLighting = authoredLightsState(material);
+    if (authoredLighting) {
+      token.put(authoredLighting.contexts.length);
+      for (const ctx of authoredLighting.contexts) {
+        token.put(ctx); token.put(ctx.version); token.put(ctx.value.lightingModel ?? null);
+      }
+      for (const input of authoredLighting.lightsNode.getBuiltinLights()) token.put(input);
+    }
     for (const node of entry.textureNodes) putTexture(token, textureValue(node, entry.textureReferences));
     for (const node of entry.pmremNodes) putTexture(token, node.value);
     return token;
@@ -2300,7 +2343,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     for (const entry of entries) for (const node of entry.pmremNodes) assertEnvironmentVersion(node.value);
     const builder = sharedBuilder?.builder ?? new three.WGSLNodeBuilder(object, renderer);
     const captureShadowGraphs = sharedBuilder?.captureShadowGraphs ?? captureThreeNativeShadowGraphs(three, builder);
-    const authored = authoredLightsNode(preparedMaterial);
+    const authoredState = authoredLightsState(preparedMaterial), authored = authoredState?.lightsNode ?? null;
     const environmentNode = sharedBuilder ? sharedBuilder.environmentNode : sourceMaterialProfile ? sceneEnvironmentNode(context.scene)
       : environmentGraph(preparedMaterial, context) || environmentNodeFor(environment);
     let graphicsNode = sharedBuilder?.graphicsNode;
@@ -2395,7 +2438,8 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     // Explicit contributors and AO/GI hooks share the retained source context.
     // Their generated graphs still pass every ordinary node/resource check.
     const contextLightings = new Set(authoredLightings(authored));
-    for (const node of builder.nodes) if (Object.getPrototypeOf(node) === three.LightingContextNode.prototype && node.node === lightsNode) {
+    const lightingRoot = authoredState?.root ?? lightsNode;
+    for (const node of builder.nodes) if (Object.getPrototypeOf(node) === three.LightingContextNode.prototype && node.node === lightingRoot) {
       for (const lighting of node.materialLightings) {
         if (typeof builder.context.getAO === 'function' && Object.getPrototypeOf(lighting) === three.AONode.prototype &&
             lighting.aoNode === three.TSL.ambientOcclusion ||
@@ -2537,8 +2581,16 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     const graphNodes = new Set([...builder.nodes].filter(graphicsNode));
     for (const node of graphNodes) {
       if (graphNodes.size > maxNodes) fail('LIMIT', 'Generated native node graph exceeds its node budget');
-      if (!node.isComputeNode && typeof node.getChildren === 'function')
-        for (const child of node.getChildren()) if (graphicsNode(child)) graphNodes.add(child);
+      if (node.isComputeNode || typeof node.getChildren !== 'function') continue;
+      for (const child of node.getChildren()) {
+        if (graphNodes.has(child) || !graphicsNode(child)) continue;
+        // r186 generates many temporary variables per punctual light. A plain
+        // VarNode outside the builder set owns no binding. Follow its inputs
+        // directly, keeping nested variables and cycles on the normal worklist.
+        if (child.constructor === three.VarNode && child.getChildren === three.Node.prototype.getChildren) {
+          for (const input of child.getChildren()) if (graphicsNode(input)) graphNodes.add(input);
+        } else graphNodes.add(child);
+      }
     }
     // Include TextureNodes omitted by source UUID binding deduplication. Source
     // MaterialNode caches its references across materials, so read their live

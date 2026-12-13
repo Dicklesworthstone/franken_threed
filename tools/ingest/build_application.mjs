@@ -68,7 +68,7 @@ import { resolveClosedRendererGroups } from "./renderer_resource_groups.mjs";
 import { decideRendererRoute } from "../compat/route_decider.mjs";
 import { transformThreeGpuComputation } from "./gpu_computation_contracts.mjs";
 import { normalizeDocumentRoot, resolveDocumentUrl, documentRelativePath, isRootRelativeDocumentUrl } from "./document_urls.mjs";
-import { resolveVisualPreset, visualPresetProvenance } from "./visual_preset.mjs";
+import { resolveVisualPreset, resolveVisualStaging, resolveAgxLook, resolveVisualDofOption, resolveRenderScale, resolveVisualIdleRefine, visualPresetProvenance } from "./visual_preset.mjs";
 
 /**
  * Recomputes Subresource Integrity (SRI) string for modified or bundled content,
@@ -1535,6 +1535,42 @@ export async function buildApplication(entryPath, outDir, options = {}) {
     enabledLibraryKernels = inferReachableLibraryKernels(graph, resolvedEntryAbs, moduleSources, documentRoot);
   }
   const resolvedPreset = resolveVisualPreset(options.visualPreset ?? "parity");
+  const resolvedStaging = resolveVisualStaging(options.visualStaging, resolvedPreset);
+  const resolvedAgxLook = resolveAgxLook(options.agxLook, resolvedPreset);
+  const resolvedDof = resolveVisualDofOption(options.dof, resolvedPreset);
+  const resolvedScale = resolveRenderScale(options.renderScale, resolvedPreset);
+  const resolvedIdleRefine = resolveVisualIdleRefine(options.idleRefine, resolvedPreset);
+  if (resolvedPreset.isParity && options.renderScale !== undefined && Number(options.renderScale) !== 1.0) {
+    throw new RangeError(`F3D_RENDER_SCALE_PRESET: renderScale ${options.renderScale} requires a non-parity visualPreset`);
+  }
+  if (resolvedPreset.isParity && options.visualStaging !== undefined && String(options.visualStaging).trim().toLowerCase() !== "none") {
+    throw new RangeError(`F3D_STAGING_PRESET: visualStaging "${options.visualStaging}" requires a non-parity visualPreset`);
+  }
+  if (resolvedPreset.isParity && options.agxLook !== undefined && String(options.agxLook).trim().toLowerCase() !== "none") {
+    throw new RangeError(`F3D_AGX_LOOK_PRESET: agxLook "${options.agxLook}" requires a non-parity visualPreset`);
+  }
+  if (resolvedPreset.isParity && options.dof && options.dof.enabled !== false) {
+    throw new RangeError("F3D_DOF_PRESET: dof requires a non-parity visualPreset");
+  }
+  if (resolvedPreset.isParity && (options.adaptiveGovernor === true || (options.motionBlur !== undefined && options.motionBlur !== false && options.motionBlur !== 0))) {
+    throw new RangeError("F3D_VISUAL_OPT_PRESET: adaptiveGovernor and motionBlur require a non-parity visualPreset");
+  }
+  if (resolvedPreset.isParity && options.shaderF16 !== undefined && options.shaderF16 !== false && options.shaderF16 !== "off") {
+    throw new RangeError("F3D_SHADER_F16_PRESET: shaderF16 requires a non-parity visualPreset");
+  }
+  if (resolvedPreset.isParity && options.hizCulling === true) {
+    throw new RangeError("F3D_HIZ_CULL_PRESET: hizCulling requires a non-parity visualPreset");
+  }
+  let runtimePackage = null;
+  if (options.specializeRustCore) {
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+    const pkgDir = path.resolve(options.rustWasmPkgDir ?? path.join(repoRoot, "out", "browser-probe"));
+    const js = path.join(pkgDir, "f3d_runtime.js");
+    const binary = path.join(pkgDir, "f3d_runtime_bg.wasm");
+    if (fs.existsSync(js) && fs.existsSync(binary)) runtimePackage = {js, binary};
+    else if (options.requireRustWasm)
+      throw new Error(`RUST_CORE_WASM_MISSING: --specialize-rust-core requires built f3d_runtime.js and f3d_runtime_bg.wasm in ${pkgDir}`);
+  }
   if (options.skyBackdrop !== undefined && typeof options.skyBackdrop !== "boolean") {
     throw new TypeError("F3D_SKY_BACKDROP_INVALID: options.skyBackdrop must be a boolean");
   }
@@ -1563,6 +1599,18 @@ export async function buildApplication(entryPath, outDir, options = {}) {
       postprocessingTransforms: rendererRoute.postprocessingTransforms,
       gpuComputationTransforms: rendererRoute.gpuComputationTransforms,
       visualPreset: resolvedPreset.name,
+      ...(options.visualStaging !== undefined ? { visualStaging: resolvedStaging } : {}),
+      ...(options.agxLook !== undefined ? { agxLook: resolvedAgxLook } : {}),
+      ...(resolvedDof ? { dof: resolvedDof } : {}),
+      ...(options.renderScale !== undefined ? { renderScale: resolvedScale } : {}),
+      ...(options.idleRefine !== undefined ? { idleRefine: resolvedIdleRefine } : {}),
+      ...(options.shaderF16 !== undefined && !resolvedPreset.isParity ? { shaderF16: options.shaderF16 } : {}),
+      ...(options.adaptiveGovernor !== undefined && !resolvedPreset.isParity ? { adaptiveGovernor: Boolean(options.adaptiveGovernor) } : {}),
+      ...(options.motionBlur !== undefined && !resolvedPreset.isParity ? { motionBlur: options.motionBlur } : {}),
+      ...(options.hizCulling !== undefined && !resolvedPreset.isParity ? { hizCulling: Boolean(options.hizCulling) } : {}),
+      webglFramebufferCopy: rendererRoute.webglFramebufferCopy,
+      visualWasm: Boolean(runtimePackage && !resolvedPreset.isParity),
+      requireRustWasm: Boolean(options.requireRustWasm),
       ...(skyBackdrop ? { skyBackdrop: true } : {}) } } : {}),
   });
   if (rendererRoute?.routed && bundleResult.routedRendererModules.length === 0) {
@@ -1631,16 +1679,31 @@ export async function buildApplication(entryPath, outDir, options = {}) {
       "gpu_xegtao.mjs",
       "gpu_taa_rcas.mjs",
       "gpu_hiz_ssr.mjs",
-      "gpu_atmosphere_froxel.mjs",
+      "gpu_visual_bindings.mjs",
       "animation_environment.mjs",
+      "animation_dfg.mjs",
       "gpu_compute_pmrem.mjs",
       "gpu_auto_exposure.mjs",
       "gpu_gbuffer.mjs",
+      "gpu_probe_gi.mjs",
+      "gpu_reflection_probes.mjs",
+      "gpu_hiz_cull.mjs",
       "gpu_texture_visual_pipeline.mjs",
-      "gpu_visual_pipeline.mjs",
       "animation_bloom.mjs",
       "animation_output.mjs",
-      "animation_postprocess.mjs",
+      "gpu_penner_sss.mjs",
+      "asset_conditioning.mjs",
+      "asset_gi_bake.mjs",
+      "idle_refinement.mjs",
+      "gpu_vq_f16_governor.mjs",
+      "gpu_svgf_motion_blur.mjs",
+      ...(resolvedStaging === "ground" ? ["studio_cyclorama.mjs"] : []),
+      ...(resolvedDof ? ["gpu_bokeh_dof.mjs"] : []),
+      // The buffer pipeline and its postprocessor statically import sky/fog.
+      // Studio only uses the texture pipeline and cannot request a sky backdrop.
+      ...(resolvedPreset.atmosphere.enabled ? [
+        "gpu_atmosphere_froxel.mjs", "gpu_visual_pipeline.mjs", "animation_postprocess.mjs",
+      ] : []),
     ];
     for (const fileName of visualModules) {
       const destRel = `f3d_visual/${fileName}`;
@@ -1656,20 +1719,11 @@ export async function buildApplication(entryPath, outDir, options = {}) {
     const bridgeCode = fs.readFileSync(bridgeSrcPath, "utf8");
     targetFiles.set("f3d_rust_core_bridge.mjs", bridgeCode);
 
-    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
-    const pkgDir = path.resolve(options.rustWasmPkgDir ?? path.join(repoRoot, "out", "browser-probe"));
-    const wasmJsPath = path.join(pkgDir, "f3d_runtime.js");
-    const wasmBinPath = path.join(pkgDir, "f3d_runtime_bg.wasm");
-    const hasWasmPkg = fs.existsSync(wasmJsPath) && fs.existsSync(wasmBinPath);
-    if (!hasWasmPkg && options.requireRustWasm) {
-      throw new Error(
-        `RUST_CORE_WASM_MISSING: --specialize-rust-core requires built f3d_runtime.js and f3d_runtime_bg.wasm in ${pkgDir}`,
-      );
-    }
+    const hasWasmPkg = runtimePackage !== null;
     let wasmBytes = 0;
     if (hasWasmPkg) {
-      const jsBuf = fs.readFileSync(wasmJsPath);
-      const binBuf = fs.readFileSync(wasmBinPath);
+      const jsBuf = fs.readFileSync(runtimePackage.js);
+      const binBuf = fs.readFileSync(runtimePackage.binary);
       wasmBytes = binBuf.byteLength;
       targetFiles.set("f3d_wasm/f3d_runtime.js", jsBuf);
       targetFiles.set("f3d_wasm/f3d_runtime_bg.wasm", binBuf);
@@ -1744,8 +1798,22 @@ export async function buildApplication(entryPath, outDir, options = {}) {
     ...(bundleResult.numericSpecialization
       ? { numericSpecialization: bundleResult.numericSpecialization }
       : {}),
-    ...(options.visualPreset !== undefined || skyBackdrop
-      ? { visualPreset: { ...visualPresetProvenance(resolvedPreset), ...(skyBackdrop ? { skyBackdrop: true } : {}) } }
+    ...(options.visualPreset !== undefined || skyBackdrop || options.visualStaging !== undefined || options.agxLook !== undefined || resolvedDof || options.renderScale !== undefined || options.idleRefine !== undefined || options.shaderF16 !== undefined || options.adaptiveGovernor !== undefined || options.motionBlur !== undefined || options.hizCulling !== undefined
+      ? {
+          visualPreset: {
+            ...visualPresetProvenance(resolvedPreset),
+            ...(skyBackdrop ? { skyBackdrop: true } : {}),
+            ...(options.visualStaging !== undefined ? { visualStaging: resolvedStaging } : {}),
+            ...(options.agxLook !== undefined ? { agxLook: resolvedAgxLook } : {}),
+            ...(resolvedDof ? { dof: resolvedDof } : {}),
+            ...(options.renderScale !== undefined ? { renderScale: resolvedScale } : {}),
+            ...(options.idleRefine !== undefined ? { idleRefine: resolvedIdleRefine } : {}),
+            ...(options.shaderF16 !== undefined && !resolvedPreset.isParity ? { shaderF16: options.shaderF16 } : {}),
+            ...(options.adaptiveGovernor !== undefined && !resolvedPreset.isParity ? { adaptiveGovernor: Boolean(options.adaptiveGovernor) } : {}),
+            ...(options.motionBlur !== undefined && !resolvedPreset.isParity ? { motionBlur: options.motionBlur } : {}),
+            ...(options.hizCulling !== undefined && !resolvedPreset.isParity ? { hizCulling: Boolean(options.hizCulling) } : {}),
+          },
+        }
       : {}),
     ...(rustCoreReport ? { rustCore: rustCoreReport } : {}),
     ...(rendererRoute
@@ -1796,6 +1864,7 @@ function decideRendererRoutes(graph, entryAbs, packageRootUrl, enabled, moduleSo
   const pinned = pinnedRendererBuilds(Object.values(graph.modules));
   const targets = [];
   const reasons = [];
+  const glUsage = {};
   // A frontend may change a library as well as application code. The source
   // path alone cannot authorize replacing that changed implementation. Keep
   // the actual normalized library on its ordinary route, including core edits.
@@ -1830,7 +1899,7 @@ function decideRendererRoutes(graph, entryAbs, packageRootUrl, enabled, moduleSo
     else if (!grouped && decisions.some((d) => d.route === "exact-backend" && (gl || !sourceSelected(d))))
       reason = "exact-backend-renderer-present";
     else if (urls.length === 0) reason = gl ? "no-three-module-import" : "no-three-webgpu-import";
-    else if (gl && readsGlContextState(graph, entryAbs, packageRootUrl, moduleSources, documentRoot)) reason = "gl-context-state-read";
+    else if (gl && readsGlContextState(graph, entryAbs, packageRootUrl, moduleSources, documentRoot, glUsage)) reason = "gl-context-state-read";
     if (reason) reasons.push(reason);
     else for (const url of urls) targets.push({ url, exportName });
   }
@@ -1851,14 +1920,14 @@ function decideRendererRoutes(graph, entryAbs, packageRootUrl, enabled, moduleSo
     ? Object.entries(graph.modules).filter(([, mod]) => mod.gpu_computation_transform)
       .map(([id, mod]) => ({id, ...mod.gpu_computation_transform})) : [];
   return { routed: targets.length > 0, reason: targets.length ? "routed" : reasons.join(","), decisions, targets, exactSites,
-    postprocessingTransforms, gpuComputationTransforms };
+    postprocessingTransforms, gpuComputationTransforms, webglFramebufferCopy: glUsage.framebufferCopy === true };
 }
 
 const GL_CONTEXT_STATE = new Set(["capabilities", "extensions", "getContextAttributes", "forceContextLoss", "forceContextRestore"]);
 // Fields the routed WebGLRenderer serves truthfully (three_renderer.mjs).
 const SERVED_CAPABILITIES = new Set(["getMaxAnisotropy", "logarithmicDepthBuffer", "reversedDepthBuffer", "precision", "getMaxPrecision", "isWebGL2"]);
 /** True when an application (non-pinned-library) module reads GL-context state. */
-export function readsGlContextState(graph, entryAbs, packageRootUrl, moduleSources, documentRoot) {
+export function readsGlContextState(graph, entryAbs, packageRootUrl, moduleSources, documentRoot, usage = {}) {
   const propertyNames = node => {
     if (!node.computed) return [node.property.name];
     // Reuse finite string analysis without evaluating keys or their effects.
@@ -1891,6 +1960,9 @@ export function readsGlContextState(graph, entryAbs, packageRootUrl, moduleSourc
     walk.ancestor(ast, {
       MemberExpression(node, _state, ancestors) {
         const names = propertyNames(node);
+        // A WebGL copy can read the encoded drawing buffer. Keep that output
+        // contract from construction, before any HDR scene has been submitted.
+        if (names?.includes("copyFramebufferToTexture")) usage.framebufferCopy = true;
         if (!names?.some(name => GL_CONTEXT_STATE.has(name))) return;
         // renderer.capabilities.<served field> describes this route, not a GL context.
         const parent = ancestors.at(-2);

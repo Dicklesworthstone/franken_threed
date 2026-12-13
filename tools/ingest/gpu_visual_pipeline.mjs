@@ -691,7 +691,8 @@ export function extractVisualCameraAndLightParams(input, prevState = null) {
       const node = stack.pop();
       visited += 1;
       if (!node || typeof node !== 'object' || node.visible === false) continue;
-      if (node.isDirectionalLight) {
+      // Layers select the light itself. Its children keep their own masks.
+      if (node.isDirectionalLight && ((node.layers?.mask ?? -1) & (camera?.layers?.mask ?? -1))) {
         const inten = Number.isFinite(Number(node.intensity)) ? Number(node.intensity) : 1.0;
         if (inten > bestIntensity) {
           bestIntensity = inten;
@@ -785,10 +786,13 @@ export function extractVisualCameraAndLightParams(input, prevState = null) {
   }
 
   if (prevState && typeof prevState === 'object') {
+    // Identity gates history only. Projection and pose always come from the
+    // captured camera, even if its live source has moved before submission.
+    const cameraIdentity = input?.visualCamera ?? camera;
     if (!prevState.initialized) {
       resetHistory = true;
     } else if (
-      prevState.camera !== camera ||
+      prevState.camera !== cameraIdentity ||
       prevState.orthographic !== orthographic ||
       Math.abs(prevState.near - near) / Math.max(near, 1e-4) > 0.05 ||
       Math.abs(prevState.far - far) / Math.max(far, 1e-4) > 0.05 ||
@@ -836,7 +840,7 @@ export function extractVisualCameraAndLightParams(input, prevState = null) {
       }
     }
     prevState.initialized = true;
-    prevState.camera = camera;
+    prevState.camera = cameraIdentity;
     prevState.orthographic = orthographic;
     prevState.near = near;
     prevState.far = far;

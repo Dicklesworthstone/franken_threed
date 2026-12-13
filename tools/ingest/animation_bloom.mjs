@@ -3,6 +3,8 @@
  * No scene traversal, frame clock, CPU pixel readback, tone mapping or transfer.
  * Device/source/target remain borrowed. This is not UnrealBloomPass parity.
  */
+import {ANIMATION_BLOOM_DUAL_KAWASE_F16_WGSL, resolveShaderF16Enabled} from "./gpu_vq_f16_governor.mjs";
+
 export class AnimationBloomError extends Error {
   constructor(code, message) {
     super(`${code}: ${message}`);
@@ -81,6 +83,31 @@ const VERTEX = /* wgsl */ `
 }
 `;
 const INFO = "struct BloomInfo { threshold: f32, knee: f32, strength: f32, levels: u32 }";
+
+// Each mip doubles the radius. Geometric decay across levels gives an
+// inverse-power tail in screen space. Only the warm halation has a threshold.
+export const CINEMATIC_HALO_WGSL = /* wgsl */ `
+${INFO}
+@group(0) @binding(0) var<uniform> info: BloomInfo;
+@group(0) @binding(1) var radiance: texture_2d<f32>;
+@group(0) @binding(2) var bilinear: sampler;
+@group(0) @binding(3) var glow: texture_storage_2d<rgba16float, write>;
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) id: vec3u) {
+  let size = textureDimensions(glow);
+  if (any(id.xy >= size)) { return; }
+  let uv = (vec2f(id.xy) + 0.5) / vec2f(size);
+  var sum = vec4f(0);
+  var weight = 1.0;
+  for (var i = 0u; i < info.levels; i++) {
+    let c = textureSampleLevel(radiance, bilinear, uv, f32(i)).rgb;
+    let hot = max(dot(c, vec3f(0.2126, 0.7152, 0.0722)) - 6.0, 0.0);
+    sum += weight * vec4f(c + hot * vec3f(0.16, 0.018, 0.006), 1);
+    weight *= 0.70710678;
+  }
+  textureStore(glow, id.xy, vec4f(0.12 * sum.rgb / sum.w, 1));
+}
+`;
 const LOAD = /* wgsl */ `
 fn pixel(image: texture_2d<f32>, p: vec2<i32>) -> vec4<f32> {
   return textureLoad(image, clamp(p, vec2<i32>(0), vec2<i32>(textureDimensions(image)) - vec2<i32>(1)), 0);
@@ -203,7 +230,9 @@ fn sample_bilinear(img: texture_2d<f32>, uv: vec2<f32>) -> vec3<f32> {
   let g4 = karis_avg4(g, h, l, m);
 
   let color = g0 * 0.5 + (g1 + g2 + g3 + g4) * 0.125;
-  return vec4<f32>(min(color, vec3<f32>(65504.0)), 1.0);
+  // Alpha is unused by the filters and preserved by additive upsampling.
+  // 1 + 3/4 half ULP distinguishes a truncating attachment from nearest.
+  return vec4<f32>(min(color, vec3<f32>(65504.0)), 1.000732421875);
 }
 @fragment fn kawase_downsample_main(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
   let dst_dims = max(vec2<f32>(textureDimensions(source)) * 0.5, vec2<f32>(1.0));
@@ -247,6 +276,39 @@ fn sample_bilinear(img: texture_2d<f32>, uv: vec2<f32>) -> vec3<f32> {
 }
 `;
 
+const BILINEAR_WGSL = /* wgsl */ `
+${LOAD}
+fn bilinear(image: texture_2d<f32>, uv: vec2<f32>) -> vec3<f32> {
+  let q = uv * vec2<f32>(textureDimensions(image)) - vec2<f32>(0.5);
+  let lo = vec2<i32>(floor(q)); let f = fract(q);
+  return mix(mix(pixel(image, lo).rgb, pixel(image, lo + vec2<i32>(1,0)).rgb, f.x),
+             mix(pixel(image, lo + vec2<i32>(0,1)).rgb, pixel(image, lo + vec2<i32>(1,1)).rgb, f.x), f.y);
+}
+`;
+
+// Both exposure and output must see the same post-bloom radiance. Preserve
+// the old rgba16float boundary without storing a full-resolution intermediate.
+export const BLOOM_RECOMBINE_WGSL = /* wgsl */ `
+${BILINEAR_WGSL}
+${INFO}
+@group(0) @binding(3) var bloom_mip: texture_2d<f32>;
+@group(0) @binding(4) var<uniform> bloom_info: BloomInfo;
+fn bloom_store(color: vec3<f32>) -> vec3<f32> {
+  let c = min(color, vec3<f32>(65504.0));
+  if (textureLoad(bloom_mip, vec2<i32>(0), 0).a > 1.0) { return quantizeToF16(c); }
+  // Nonnegative binary16 normal values keep 10 fraction bits. Below
+  // 2^-14 the spacing is fixed at 2^-24.
+  let normal = bitcast<vec3<f32>>(bitcast<vec3<u32>>(c) & vec3<u32>(0xffffe000u));
+  return select(normal, floor(c * 16777216.0) / 16777216.0, c < vec3<f32>(0.00006103515625));
+}
+fn f3d_bloom_pixel(image: texture_2d<f32>, coord: vec2<i32>) -> vec4<f32> {
+  let scene = textureLoad(image, coord, 0);
+  let uv = (vec2<f32>(coord) + 0.5) / vec2<f32>(textureDimensions(image));
+  let color = max(scene.rgb, vec3<f32>(0.0)) + bilinear(bloom_mip, uv) * bloom_info.strength;
+  return vec4<f32>(bloom_store(color), scene.a);
+}
+`;
+
 export function animationBloomCompositeWgsl(levels) {
   integer(levels, 1, 6, "levels");
   const bindings = Array.from(
@@ -263,13 +325,7 @@ ${INFO}
 @group(0) @binding(1) var<uniform> info: BloomInfo;
 ${bindings}
 ${VERTEX}
-${LOAD}
-fn bilinear(image: texture_2d<f32>, uv: vec2<f32>) -> vec3<f32> {
-  let q = uv * vec2<f32>(textureDimensions(image)) - vec2<f32>(0.5);
-  let lo = vec2<i32>(floor(q)); let f = fract(q);
-  return mix(mix(pixel(image, lo).rgb, pixel(image, lo + vec2<i32>(1,0)).rgb, f.x),
-             mix(pixel(image, lo + vec2<i32>(0,1)).rgb, pixel(image, lo + vec2<i32>(1,1)).rgb, f.x), f.y);
-}
+${BILINEAR_WGSL}
 @fragment fn composite_main(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
   let scene = textureLoad(source, vec2<i32>(p.xy), 0);
   if (info.strength == 0.0) { return scene; }
@@ -293,10 +349,11 @@ fn bilinear(image: texture_2d<f32>, uv: vec2<f32>) -> vec3<f32> {
  */
 export async function createGpuAnimationBloom(device, options = {}) {
   object(options, "bloom options");
-  keys(options, [...SETTINGS, "levels", "maxBytes", "mode", "signal"]);
+  keys(options, [...SETTINGS, "levels", "maxBytes", "mode", "shaderF16", "signal"]);
   const mode = options.mode ?? "separable-box";
   if (!ANIMATION_BLOOM_MODES.includes(mode)) fail("OPTIONS", `Unknown bloom mode: ${mode}`);
   const dualKawase = mode === "dual-kawase-karis";
+  const usingShaderF16 = dualKawase && resolveShaderF16Enabled(device, options.shaderF16 ?? "auto");
   const levels = integer(options.levels ?? 5, 1, 6, "levels");
   const maxBytes = integer(
     options.maxBytes ?? 128 * 1024 * 1024,
@@ -422,8 +479,12 @@ export async function createGpuAnimationBloom(device, options = {}) {
         entries: [...base, ...Array.from({ length: compositeLevels }, (_, i) => textureEntry(i + 2))],
       });
       const module = device.createShaderModule({
-        label: dualKawase ? "Animation bloom dual-kawase-karis" : "Animation bloom filters",
-        code: dualKawase ? ANIMATION_BLOOM_DUAL_KAWASE_WGSL : ANIMATION_BLOOM_FILTER_WGSL,
+        label: dualKawase
+          ? (usingShaderF16 ? "Animation bloom dual-kawase-karis (f16)" : "Animation bloom dual-kawase-karis")
+          : "Animation bloom filters",
+        code: dualKawase
+          ? (usingShaderF16 ? ANIMATION_BLOOM_DUAL_KAWASE_F16_WGSL : ANIMATION_BLOOM_DUAL_KAWASE_WGSL)
+          : ANIMATION_BLOOM_FILTER_WGSL,
       });
       const composite = device.createShaderModule({
         label: "Animation bloom composite",
@@ -543,6 +604,7 @@ export async function createGpuAnimationBloom(device, options = {}) {
           downsample: previous ? group(filterLayout, [previous.a]) : null,
         });
       }
+      next.recombine = {view: next.stages[0].a, uniform};
       return next;
     } catch (error) {
       destroyPack(next);
@@ -567,7 +629,7 @@ export async function createGpuAnimationBloom(device, options = {}) {
   }
   function pass(encoder, target, pipeline, bindings, loadOp = "clear") {
     const p = encoder.beginRenderPass({
-      label: "Animation bloom",
+      label: pipeline.label ?? "Animation bloom",
       colorAttachments: [
         { view: target, loadOp, storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 0 } },
       ],
@@ -581,6 +643,7 @@ export async function createGpuAnimationBloom(device, options = {}) {
     defaults,
     levels,
     mode,
+    usingShaderF16,
     get version() {
       return version;
     },
@@ -596,7 +659,40 @@ export async function createGpuAnimationBloom(device, options = {}) {
     get failed() {
       return terminal !== null;
     },
+    // The HDR owner appends one fixed-preset pyramid before its final output
+    // submission. Standalone renders still submit immediately.
+    encode(encoder, source) {
+      if (!encoder || !dualKawase || !defaults.strength) fail("OPTIONS", "Expected an encoder and active Dual-Kawase bloom");
+      return render({ source }, encoder);
+    },
     render(frame) {
+      return render(frame);
+    },
+    async whenIdle() {
+      live();
+      if (busy) fail("REENTRANT", "Cannot await during a bloom operation");
+      try {
+        await Promise.race([
+          Promise.all([validation, device.queue.onSubmittedWorkDone()]),
+          stopped,
+        ]);
+        live();
+        return result;
+      } catch (error) {
+        stop(error);
+        throw error;
+      }
+    },
+    dispose() {
+      if (busy) fail("REENTRANT", "Cannot dispose during a bloom operation");
+      if (!disposed) {
+        disposed = true;
+        release();
+        rejectStop(new AnimationBloomError("ANIMATION_BLOOM_DISPOSED", "Bloom is disposed"));
+      }
+    },
+  });
+  function render(frame, pendingEncoder) {
       live();
       if (busy) fail("REENTRANT", "Bloom operation cannot be reentered");
       busy = true;
@@ -604,18 +700,18 @@ export async function createGpuAnimationBloom(device, options = {}) {
         object(frame, "bloom frame");
         keys(frame, ["source", "target", ...SETTINGS]);
         const source = texture(frame.source, "source", 4),
-          target = texture(frame.target, "target", 16);
+          target = pendingEncoder ? null : texture(frame.target, "target", 16);
         const settings = animationBloomSettings(frame, defaults);
         if (
           !["rgba16float", "rgba8unorm", "bgra8unorm"].includes(source.format) ||
-          target.format !== "rgba16float"
+          (target && target.format !== "rgba16float")
         )
           fail("FORMAT", "Bloom requires linear source and rgba16float target");
-        if (
+        if (target && (
           source.value === target.value ||
           source.width !== target.width ||
           source.height !== target.height
-        )
+        ))
           fail("TEXTURE", "Source/target must be distinct and equally sized");
         const enabled = settings.strength > 0;
         const resize =
@@ -637,7 +733,7 @@ export async function createGpuAnimationBloom(device, options = {}) {
             if (pack.source !== source.value) {
               const sourceView = view(source.value);
               const extract = group(filterLayout, [sourceView]);
-              composite = group(
+              if (target) composite = group(
                 compositeLayout,
                 dualKawase
                   ? [sourceView, pack.stages[0].a]
@@ -652,7 +748,11 @@ export async function createGpuAnimationBloom(device, options = {}) {
               pack.source = source.value;
               pack.extract = extract;
               pack.composite = composite;
-            } else composite = pack.composite;
+            } else {
+              composite = pack.composite;
+              if (target && !composite)
+                composite = pack.composite = group(compositeLayout, [view(source.value), pack.stages[0].a]);
+            }
           } else {
             const sourceView = view(source.value);
             composite = group(compositeLayout, Array(compositeLevels + 1).fill(sourceView));
@@ -670,7 +770,7 @@ export async function createGpuAnimationBloom(device, options = {}) {
           );
           data.setUint32(12, enabled ? (dualKawase ? 1 : pack.stages.length) : 0, true);
           device.queue.writeBuffer(uniform, 0, bytes);
-          const encoder = device.createCommandEncoder({ label: "Animation bloom frame" });
+          const encoder = pendingEncoder ?? device.createCommandEncoder({ label: "Animation bloom frame" });
           if (enabled) {
             if (dualKawase) {
               // Downsample chain: level 0 uses Karis-weighted 13-tap extract;
@@ -703,8 +803,10 @@ export async function createGpuAnimationBloom(device, options = {}) {
               }
             }
           }
-          pass(encoder, view(target.value), pipelines[4], composite);
-          device.queue.submit([encoder.finish()]);
+          if (target) {
+            pass(encoder, view(target.value), pipelines[4], composite);
+            device.queue.submit([encoder.finish()]);
+          }
         });
         version++;
         const stagePasses = enabled
@@ -717,38 +819,14 @@ export async function createGpuAnimationBloom(device, options = {}) {
           width: source.width,
           height: source.height,
           levels: enabled ? pack.stages.length : 0,
-          passes: stagePasses,
+          passes: stagePasses - (pendingEncoder ? 1 : 0),
           mode,
           settings,
         });
-        return result;
+        return pendingEncoder ? pack.recombine : result;
       } finally {
         busy = false;
       }
-    },
-    async whenIdle() {
-      live();
-      if (busy) fail("REENTRANT", "Cannot await during a bloom operation");
-      try {
-        await Promise.race([
-          Promise.all([validation, device.queue.onSubmittedWorkDone()]),
-          stopped,
-        ]);
-        live();
-        return result;
-      } catch (error) {
-        stop(error);
-        throw error;
-      }
-    },
-    dispose() {
-      if (busy) fail("REENTRANT", "Cannot dispose during a bloom operation");
-      if (!disposed) {
-        disposed = true;
-        release();
-        rejectStop(new AnimationBloomError("ANIMATION_BLOOM_DISPOSED", "Bloom is disposed"));
-      }
-    },
-  });
+  }
   return result;
 }

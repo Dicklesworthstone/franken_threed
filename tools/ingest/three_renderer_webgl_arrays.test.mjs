@@ -106,6 +106,30 @@ test('WebGL physical child viewports ignore canvas DPR and retain target/scissor
   assert.deepEqual(f.renderer.getViewport(new T.Vector4()).toArray(), [0, 0, 60, 40]);
 });
 
+test('owned WebGL rows preserve child rectangles, clipped scissor and mirrored shader winding', async t => {
+  const f = fixture(t, {preserveDrawingBuffer: true});
+  const material = new T.ShaderMaterial({
+    vertexShader: 'void main() { gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+    fragmentShader: 'void main() { gl_FragColor = vec4(gl_FragCoord.y / 40.0, 0.0, 0.0, 1.0); }',
+  });
+  const object = mesh(f.scene, 0, 1, material);
+  t.after(() => { material.dispose(); object.geometry.dispose(); });
+  object.scale.x = -1;
+  f.camera.cameras[0].viewport.set(1, 2, 20, 15);
+  f.camera.cameras[1].viewport.set(30, 10, 25, 25);
+  f.renderer.setScissor(3, -2, 51, 32); f.renderer.setScissorTest(true);
+  await render(f);
+  const passes = drawPasses(f.device);
+  assert.deepEqual(passes.map(p => p.viewport), [[1, 2, 20, 15, 0, 1], [30, 10, 25, 25, 0, 1]]);
+  for (const pass of passes) {
+    assert.deepEqual(pass.scissor, [3, 0, 51, 30]);
+    const {primitive, vertex, fragment} = pass.draws[0].pipeline;
+    assert.equal(primitive.frontFace, 'ccw', 'reflected storage and negative determinant cancel');
+    assert.match(vertex.module.code, /out\.f3d_position\.y = -out\.f3d_position\.y/);
+    assert.match(fragment.module.code, /f3d_FragCoord = input\.f3d_frag_position;/);
+  }
+});
+
 test('empty WebGL arrays clear without native parent fallback or source object cache updates', async t => {
   const f = fixture(t), object = mesh(f.scene, 0xff0000, 1); object.frustumCulled = false;
   object.modelViewMatrix.elements[12] = 123; f.camera.cameras = []; await render(f);

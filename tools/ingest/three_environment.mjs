@@ -462,6 +462,122 @@ export function captureThreeEnvironmentPixels(texture, three, options) {
   return capture(shape);
 }
 
+/**
+ * Pure metadata inspection of `scene.background` as a candidate IBL source when
+ * `scene.environment == null` (F3D-VQ2.9 Blind Spot #3).
+ * Never mutates `scene.background` or scans pixel buffers.
+ */
+export function inspectBackgroundIblCandidate(background, three, {maxPixels = 16 * 1024 * 1024} = {}) {
+  if (!background) {
+    return Object.freeze({kind: 'none', bgTint: Object.freeze([0, 0, 0, 0]), signature: Object.freeze(['none'])});
+  }
+  if (background.isColor === true) {
+    const r = Number.isFinite(background.r) ? Math.max(0, background.r) : 0;
+    const g = Number.isFinite(background.g) ? Math.max(0, background.g) : 0;
+    const b = Number.isFinite(background.b) ? Math.max(0, background.b) : 0;
+    return Object.freeze({kind: 'color', bgTint: Object.freeze([r, g, b, 0.35]), signature: Object.freeze(['color'])});
+  }
+  if (background.isCubeTexture === true || background.mapping === three?.EquirectangularReflectionMapping) {
+    try {
+      const shape = inspectThreeEnvironment(background, three, {maxPixels});
+      if (!shape.capture) {
+        return Object.freeze({
+          kind: shape.cube ? 'cube' : 'equirect',
+          shape,
+          bgTint: Object.freeze([0, 0, 0, 0]),
+          signature: shape.signature,
+        });
+      }
+    } catch {
+      return Object.freeze({
+        kind: 'fallback',
+        bgTint: Object.freeze([0, 0, 0, 0]),
+        signature: Object.freeze(['fallback', background, background.version ?? 0, background.source?.dataReady === true]),
+      });
+    }
+  }
+  return Object.freeze({kind: 'none', bgTint: Object.freeze([0, 0, 0, 0]), signature: Object.freeze(['none'])});
+}
+
+/**
+ * Upload a validated Three.js r186 cubemap or equirectangular background texture
+ * into a temporary linear `rgba16float` WebGPU texture matching r186 orientation
+ * and sRGB decode rules (never fabricating HDR peaks from LDR sRGB).
+ * Caller owns and must destroy the returned `texture` once filtering completes.
+ */
+export async function uploadThreeEnvironmentSourceTexture(device, texture, {
+  three,
+  maxPixels = 16 * 1024 * 1024,
+  signal,
+} = {}) {
+  const shape = inspectThreeEnvironment(texture, three, {maxPixels});
+  if (shape.capture) fail('SOURCE', 'Scene capture environments cannot be uploaded as background IBL sources');
+  if (typeof device?.createTexture !== 'function' || typeof device.queue?.writeTexture !== 'function') {
+    fail('DEVICE', 'Expected a WebGPU device');
+  }
+  const limit = integer(device.limits?.maxTextureDimension2D, 1, 32768, 'device texture limit');
+  if (shape.width > limit || shape.height > limit) fail('LIMIT', 'Background IBL texture exceeds device texture size');
+  if (shape.cube && integer(device.limits.maxTextureArrayLayers, 1, 65536, 'device array layers') < 6) {
+    fail('LIMIT', 'Cube background IBL requires six array layers');
+  }
+  if (signal?.aborted) fail('ABORTED', 'Background IBL upload was aborted');
+  const lifetime = new AbortController();
+  const onAbort = () => lifetime.abort();
+  signal?.addEventListener('abort', onAbort, {once: true});
+  const check = () => {
+    if (signal?.aborted) fail('ABORTED', 'Background IBL upload was aborted');
+    if (!same(shape.signature, inspectThreeEnvironment(texture, three, {maxPixels}).signature)) {
+      fail('PREPARE', 'Background texture changed during upload');
+    }
+  };
+  try {
+    let gpuTex = null;
+    if (shape.imageCube || shape.imagePanorama) {
+      gpuTex = await uploadImageEnvironment(device, shape, three, maxPixels, lifetime.signal, check);
+    } else {
+      const pixels = shape.cube ? captureCube(shape) : capture(shape);
+      let thrown = null;
+      device.pushErrorScope('out-of-memory');
+      device.pushErrorScope('validation');
+      try {
+        gpuTex = device.createTexture({
+          label: 'f3d-bg-ibl-source',
+          size: [shape.width, shape.height, shape.cube ? 6 : 1],
+          dimension: '2d',
+          format: 'rgba16float',
+          mipLevelCount: 1,
+          sampleCount: 1,
+          usage: 2 | 4,
+        });
+        device.queue.writeTexture(
+          {texture: gpuTex},
+          pixels,
+          {bytesPerRow: shape.width * 8, ...(shape.cube ? {rowsPerImage: shape.height} : {})},
+          [shape.width, shape.height, shape.cube ? 6 : 1],
+        );
+      } catch (err) {
+        thrown = err;
+      }
+      const validation = device.popErrorScope();
+      const oom = device.popErrorScope();
+      const [vErr, mErr] = await Promise.all([validation, oom]);
+      if (thrown) { gpuTex?.destroy?.(); throw thrown; }
+      if (vErr || mErr) { gpuTex?.destroy?.(); fail('DEVICE', (vErr || mErr).message ?? 'Background IBL upload failed'); }
+    }
+    return Object.freeze({
+      texture: gpuTex,
+      kind: shape.cube ? 'cube' : 'equirect',
+      width: shape.width,
+      height: shape.height,
+      signature: shape.signature,
+      sourceBytes: shape.sourceBytes,
+    });
+  } finally {
+    signal?.removeEventListener('abort', onAbort);
+    lifetime.abort();
+  }
+}
+
 /** Own a filtered map, not a source Texture. maxBytes bounds transient panorama,
  * filter uniforms and output maps together; callers charge retained OLD maps
  * separately when replacing an owner. No sampling quality is silently reduced.
@@ -587,7 +703,7 @@ export function withThreeEnvironmentReceivers(renderer, maxDraws = 1024) {
     get disposed() { return renderer.disposed; }, get failed() { return terminal !== null || renderer.failed; },
     get allocatedBytes() { return renderer.allocatedBytes; }, get bundleDiagnostics() { return renderer.bundleDiagnostics; },
     get drawCount() { return drawCount; }, get drawCallCount() { return drawCallCount; }, get colorPassCount() { return colorPassCount; },
-    render(frame) {
+    render(frame, continueScene = undefined) {
       live(); if (busy) fail('REENTRANT', 'Environment color submission cannot be reentered');
       if (!frame || !Array.isArray(frame.draws) || frame.draws.length > maxDraws) fail('LIMIT', 'Source color draw list exceeds capacity');
       const spans = [];
@@ -603,8 +719,9 @@ export function withThreeEnvironmentReceivers(renderer, maxDraws = 1024) {
       try {
         for (const span of spans) {
           renderer.render({...frame, draws: span.draws, environment: span.enabled ? frame.environment : null,
-            ...(submitted ? {loadOp: 'load', depthLoadOp: 'load',
-              ...(frame.stencilLoadOp !== undefined ? {stencilLoadOp: 'load'} : {})} : {})});
+            ...(submitted ? {loadOp: 'load', loadOps: undefined, depthLoadOp: 'load',
+              ...(frame.stencilLoadOp !== undefined ? {stencilLoadOp: 'load'} : {})} : {})},
+            spans.length === 1 ? continueScene : undefined);
           submitted++; calls += renderer.drawCallCount; passes += renderer.colorPassCount ?? 1;
         }
         drawCount = frame.draws.length; drawCallCount = calls; colorPassCount = passes; return owner;

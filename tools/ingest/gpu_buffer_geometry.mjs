@@ -11,6 +11,8 @@
  * The converted shadow is the GPU-visible history; no source array is replaced.
  * Byte indices widen into uint32 storage. WebGL's fixed restart value 255 maps
  * to 0xffffffff; native WebGPU keeps 255 as a vertex, matching its source upload.
+ * Native WebGPU triangle programs also widen Uint16 indices, mapping 65535
+ * to 0xffffffff in the resident copy.
  *
  * update() observes the pinned WebGLAttributes upload contract, NOT arbitrary
  * CPU edits: first use uploads all bytes without clearing ranges; later uploads
@@ -168,12 +170,19 @@ function integerConversionOf(array, scalar) {
   if (!type || type[0] === Uint8ClampedArray) fail('FORMAT', 'Integer attributes require 8/16/32-bit integer storage');
   return {key: `int:${type[0].name}:${scalar}`, element: v => v, integer: scalar === 'uint' ? Uint32Array : Int32Array};
 }
-function indexProfile(array, attributeTypes = 'webgl') {
+function indexProfile(array, attributeTypes = 'webgl', topology) {
   if (array instanceof Uint8Array) return {format: 'uint32', bytes: 4,
     conversion: {key: `index:Uint8Array:${attributeTypes}`, integer: Uint32Array,
       // WebGL2 enables fixed-index restart for every indexed topology. The
       // pinned WebGPU uploader widens bytes without interpreting 255 as restart.
       element: attributeTypes === 'webgpu' ? v => v : v => v === 255 ? 0xffffffff : v}};
+  // r186 WebGPUAttributeUtils expands Uint16 indices and maps the fixed
+  // restart token. On Metal the index width can change the interpolation
+  // and derivatives of triangle fragments even with identical source WGSL.
+  if (array instanceof Uint16Array && attributeTypes === 'webgpu' && topology === 'triangles')
+    return {format: 'uint32', bytes: 4, conversion: {
+      key: 'index:Uint16Array:webgpu', integer: Uint32Array, element: v => v === 0xffff ? 0xffffffff : v,
+    }};
   if (array instanceof Uint16Array) return {format: 'uint16', bytes: 2, conversion: null};
   if (array instanceof Uint32Array) return {format: 'uint32', bytes: 4, conversion: null};
   fail('FORMAT', 'Indices require Uint8Array, Uint16Array or Uint32Array');
@@ -580,15 +589,41 @@ function createResidency(device, geometry, {
       const Index = shape.indexFormat === 'uint16' ? Uint16Array : Uint32Array;
       const indexData = indexRecord && !indexRecord.borrowed ? new Index(indexRecord.shadow.buffer, 0, indexRecord.logicalBytes / Index.BYTES_PER_ELEMENT) : null;
       const shared = [...shape.owners.values()].flatMap(entry => entry.borrowed ? [entry.borrowed] : []);
+      // Only private WebGL program streams can reproduce complete vertex bytes
+      // from CPU residency. External GPU writers and sparse GPU-only updates
+      // invalidate that assumption. Never read the application's current array.
+      const vertexBuffers = Object.freeze(shape.streams.map(e => records.get(e.owner).buffer));
+      let corners = null;
+      if (registry === programStates && sceneOwnedBuffers && sourceAttributeCallbacks && indexData &&
+          !shape.instanced && !shared.length && shape.streams.length &&
+          !shape.streams.some(stream => records.get(stream.owner).shadowStale)) {
+        // An attribute can be replaced with a different, already resident one
+        // without a new upload. Include stream identity as well as write history.
+        const reuse = current?.corners?.uploads === stats.uploads && current.indexBuffer === indexRecord.buffer &&
+          current.signature === shape.signature && current.vertexCount === shape.vertexCount &&
+          vertexBuffers.every((buffer, i) => buffer === current.vertexBuffers[i]);
+        corners = reuse ? current.corners : Object.freeze({
+          uploads: stats.uploads,
+          copy(stream, first, count, destination) {
+            const stride = shape.layouts[stream].arrayStride / 4;
+            const source = new Uint32Array(records.get(shape.streams[stream].owner).shadow.buffer);
+            for (let i = 0; i < count; i++) {
+              const base = indexData[first + i] * stride;
+              for (let j = 0; j < stride; j++) destination[i * stride + j] = source[base + j];
+            }
+          },
+        });
+      }
       // A CPU upload callback may have retired an earlier shared stream.
       for (const borrowed of shared) borrowed.assertCurrent();
       current = Object.freeze({
         assertCurrent() { for (const borrowed of shared) borrowed.assertCurrent(); },
         shared: Object.freeze(shared),
         get indexRevision() { return indexRecord?.revision ?? 0; },
+        corners,
         readIndex: indexData ? i => indexData[integer(i, 0, shape.indexCount - 1, 'resident index')] : null,
         layouts: shape.layouts, signature: shape.signature, channels: shape.channels,
-        vertexBuffers: Object.freeze(shape.streams.map(e => records.get(e.owner).buffer)),
+        vertexBuffers,
         vertexCount: shape.vertexCount, indexBuffer: indexRecord?.buffer ?? null,
         indexFormat: shape.indexFormat, indexCount: shape.indexCount, generation,
         ...(shape.instanceCapacity !== undefined ? {instanceCapacity: shape.instanceCapacity, instanced: shape.instanced} : {})});
@@ -615,6 +650,7 @@ function createResidency(device, geometry, {
     update,
     get vertexBuffer() { return current?.vertexBuffers[0] ?? null; },
     get vertexCount() { return current?.vertexCount ?? 0; },
+    get activeCount() { return geometry?.isInstancedMesh ? geometry.count : (current?.vertexCount ?? 0); },
     get version() { return version; },
     get poseVersion() { return version; },
     get bufferBytes() { return allocatedBytes; },
@@ -661,7 +697,7 @@ function createResidency(device, geometry, {
  * them. Released CPU arrays remain usable until the next required upload.
  * Attributes the geometry lacks are reported in
  * `missing` so the renderer binds GL's constant (0, 0, 0, 1) default instead. */
-function describeProgram(program, attributeTypes) {
+function describeProgram(program, attributeTypes, topology) {
   return (geometry, device) => {
     const attributes = geometry?.attributes;
     if (!attributes) fail('SHAPE', 'Expected a BufferGeometry');
@@ -733,7 +769,7 @@ function describeProgram(program, attributeTypes) {
         if (owners.has(index)) fail('SHAPE', 'Index and vertex source identities must be distinct');
         owners.set(index, {owner: index, array: source.array, source, stride: 0, attributes: [], requiredBytes: indexCount * 4, conversion: null, borrowed});
       } else {
-        const profile = indexProfile(source.kind, attributeTypes);
+        const profile = indexProfile(source.kind, attributeTypes, topology);
         indexOwner = index; indexFormat = profile.format;
         indexCount = integer(index.count, 0, source.length, 'index count');
         if (owners.has(index)) fail('SHAPE', 'Index and vertex source identities must be distinct');
@@ -759,7 +795,7 @@ export function createGpuProgramGeometry(device, geometry, programAttributes, op
   const attributeTypes = options?.attributeTypes ?? 'webgl';
   if (!['webgl', 'webgpu'].includes(attributeTypes)) fail('FORMAT', 'Program attributes require source WebGL or WebGPU type semantics');
   const handle = createResidency(device, geometry, {...options, sourceAttributeCallbacks: attributeTypes === 'webgl'},
-    describeProgram(programAttributes, attributeTypes), range, programStates);
+    describeProgram(programAttributes, attributeTypes, options?.topology), range, programStates);
   return handle;
 }
 /** Program-geometry snapshot: buffers/layouts plus GL's missing constant locations. */

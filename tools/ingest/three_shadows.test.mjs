@@ -10,7 +10,7 @@ const data = text => 'data:text/javascript,' + encodeURIComponent(text);
 const stub = data(`export const createGpuAnimationShadowMap=(...a)=>globalThis.${key}(...a);`);
 const source = (await fs.readFile(new URL('./three_shadows.mjs', import.meta.url), 'utf8'))
   .replace("'./animation_shadow.mjs'", JSON.stringify(stub));
-const {inspectThreeShadow, createGpuThreeShadow, withThreeShadowReceivers} = await import(data(source));
+const {inspectThreeShadow, createGpuThreeShadow, withThreeShadowReceivers, buildStaticShadowSignature} = await import(data(source));
 const code = name => ({code: 'THREE_SHADOW_' + name});
 const identity = () => [1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1];
 class Matrix4 {
@@ -212,6 +212,39 @@ test('opt-in PCSS filter and directional texel snapping keep parity default unch
   spotUn.dispose();spotSn.dispose();
 });
 
+test('layered spots preserve packet indices and reject stale maps and invalid light assignments', () => {
+  let snapshot = Object.freeze({view: {}, sampler: {}, version: 1, width: 1024, height: 1024,
+    viewDimension: '2d-array', arrayLayers: 3, viewProjection: identity()});
+  const map = {sample: () => snapshot, whenIdle: async () => {}};
+  const lighting = new Float32Array(8 + 64 * 16), out = new Float32Array(3 * SHADOW_UNIFORM_BYTES / 4);
+  lighting[4] = 64;
+  const spots = [63, 0, 9].map((lightIndex, i) => {
+    lighting[8 + 16 * lightIndex + 7] = 2;
+    const viewProjection = identity();
+    viewProjection[12] = i + 1;
+    return {lightIndex, viewProjection, filter: 'pcss', bias: i / 8};
+  });
+  const fail = (code, message) => { throw Object.assign(new Error(message), {code}); };
+  const pack = layers => packProjectedShadow({limits: {maxTextureDimension2D: 4096}},
+    {map, spots: layers}, lighting, out, fail, true);
+  const invalid = {code: 'ANIMATION_RENDER_SHADOW'};
+  const {check} = pack(spots);
+  for (const [i, spot] of spots.entries()) {
+    const base = 24 * i;
+    assert.deepEqual([out[base + 12], out[base + 16], out[base + 17], out[base + 23]],
+      [i + 1, spot.lightIndex, spot.bias, 3]);
+  }
+  check();
+  pack(spots.slice(0, 1));
+  assert.ok(out.subarray(24).every(word => word === 0));
+  for (const layers of [[], [...spots, spots[0]], [spots[0], spots[0]], [{...spots[0], lightIndex: 1}],
+    [{...spots[0], lightIndex: 64}], [{...spots[0], viewProjection: Array(16)}], [{...spots[0], map}]])
+    assert.throws(() => pack(layers), invalid);
+  snapshot = Object.freeze({...snapshot, version: 2, arrayLayers: 1});
+  assert.throws(check, invalid);
+  assert.throws(() => pack(spots), invalid);
+});
+
 test('packProjectedShadow encodes bottom-left glFragHeight for WebGL Vogel/IGN parity and rejects invalid heights', () => {
   const snap = Object.freeze({view: {}, sampler: {}, version: 1, width: 512, height: 512,
     viewProjection: Object.freeze([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1])});
@@ -232,4 +265,58 @@ test('packProjectedShadow encodes bottom-left glFragHeight for WebGL Vogel/IGN p
   assert.equal(outPcf[21], 1 / 512);
   assert.throws(() => packProjectedShadow(device, {map, lightIndex: 0, glFragHeight: -1}, lighting, outGl, fail), {code: 'ANIMATION_RENDER_SHADOW'});
   assert.throws(() => packProjectedShadow(device, {map, lightIndex: 0, glFragHeight: Number.NaN}, lighting, outGl, fail), {code: 'ANIMATION_RENDER_SHADOW'});
+});
+
+test('F3D-VQ2.1: buildStaticShadowSignature invalidates on geometry/pose/instance/texture versions, drawRange, baseColor, uvTransform, mapTransforms, clippingPlanes, and cascade viewports', () => {
+  const frame = {viewProjection: identity()};
+  const mesh = {id: 'caster-1'};
+  const gpu = {version: 1, poseVersion: 1};
+  const instances = {version: 1, activeCount: 8};
+  const baseColorTexture = {version: 1};
+  const alphaTexture = {version: 1};
+  const resolveMeta = m => (m === mesh ? {gpu, instances, baseColorTexture, alphaTexture} : null);
+  const baseDraw = () => ({
+    mesh,
+    worldMatrix: identity(),
+    first: 0,
+    count: 36,
+    instanceCount: 1,
+    alphaCutoff: 0.5,
+    baseColor: [1, 1, 1, 0.9],
+    uvTransform: [1, 0, 0, 0, 1, 0, 0, 0, 1],
+    mapTransforms: {alphaMap: [1, 0, 0, 0, 1, 0, 0, 0, 1]},
+    clippingPlanes: [[0, 1, 0, -0.5]],
+    clipIntersection: false,
+  });
+
+  const sigBase = buildStaticShadowSignature(frame, [baseDraw()], resolveMeta);
+  assert.deepEqual(sigBase, buildStaticShadowSignature(frame, [baseDraw()], resolveMeta), 'identical inputs must match');
+
+  const mutations = [
+    ['gpu.version', () => { gpu.version = 2; const s = buildStaticShadowSignature(frame, [baseDraw()], resolveMeta); gpu.version = 1; return s; }],
+    ['gpu.poseVersion', () => { gpu.poseVersion = 2; const s = buildStaticShadowSignature(frame, [baseDraw()], resolveMeta); gpu.poseVersion = 1; return s; }],
+    ['instances.version', () => { instances.version = 2; const s = buildStaticShadowSignature(frame, [baseDraw()], resolveMeta); instances.version = 1; return s; }],
+    ['instances.activeCount', () => { instances.activeCount = 4; const s = buildStaticShadowSignature(frame, [baseDraw()], resolveMeta); instances.activeCount = 8; return s; }],
+    ['baseColorTexture.version', () => { baseColorTexture.version = 2; const s = buildStaticShadowSignature(frame, [baseDraw()], resolveMeta); baseColorTexture.version = 1; return s; }],
+    ['alphaTexture.version', () => { alphaTexture.version = 2; const s = buildStaticShadowSignature(frame, [baseDraw()], resolveMeta); alphaTexture.version = 1; return s; }],
+    ['first', () => buildStaticShadowSignature(frame, [{...baseDraw(), first: 3}], resolveMeta)],
+    ['count', () => buildStaticShadowSignature(frame, [{...baseDraw(), count: 18}], resolveMeta)],
+    ['baseColor alpha', () => buildStaticShadowSignature(frame, [{...baseDraw(), baseColor: [1, 1, 1, 0.4]}], resolveMeta)],
+    ['uvTransform', () => buildStaticShadowSignature(frame, [{...baseDraw(), uvTransform: [2, 0, 0, 0, 1, 0, 0, 0, 1]}], resolveMeta)],
+    ['mapTransforms', () => buildStaticShadowSignature(frame, [{...baseDraw(), mapTransforms: {alphaMap: [1, 0, 0.25, 0, 1, 0, 0, 0, 1]}}], resolveMeta)],
+    ['clippingPlanes', () => buildStaticShadowSignature(frame, [{...baseDraw(), clippingPlanes: [[0, 1, 0, -1.25]]}], resolveMeta)],
+    ['clipIntersection', () => buildStaticShadowSignature(frame, [{...baseDraw(), clipIntersection: true}], resolveMeta)],
+    ['alphaCutoff', () => buildStaticShadowSignature(frame, [{...baseDraw(), alphaCutoff: 0.25}], resolveMeta)],
+    ['worldMatrix', () => { const m = identity(); m[12] = 0.5; return buildStaticShadowSignature(frame, [{...baseDraw(), worldMatrix: m}], resolveMeta); }],
+  ];
+  for (const [label, makeSig] of mutations) {
+    assert.notDeepEqual(makeSig(), sigBase, `static shadow signature MUST invalidate when ${label} changes`);
+  }
+  const cFrameA = {cascades: [{viewProjection: identity(), viewport: [0, 0, 256, 256]}]};
+  const cFrameB = {cascades: [{viewProjection: identity(), viewport: [256, 0, 256, 256]}]};
+  assert.notDeepEqual(
+    buildStaticShadowSignature(cFrameA, [baseDraw()], resolveMeta),
+    buildStaticShadowSignature(cFrameB, [baseDraw()], resolveMeta),
+    'static shadow signature MUST invalidate when cascade viewport changes',
+  );
 });

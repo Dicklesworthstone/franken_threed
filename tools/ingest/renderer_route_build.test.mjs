@@ -808,6 +808,13 @@ test("served capability reads (getMaxAnisotropy) do not veto the WebGL route", a
   assert.equal(r.rendererRoute.routed, true);
 });
 
+test('Studio preserves the encoded WebGL framebuffer when the application can copy it', async () => {
+  const a = app(GL_PROGRAM + "export function copy(texture) { renderer['copyFramebufferToTexture'](texture); }");
+  const r = await buildApplication(a.entry, a.out, {routeWebGLRenderer: true, visualPreset: 'studio'});
+  assert.equal(r.rendererRoute.routed, true);
+  assert.ok(r.chunks.some(chunk => fs.readFileSync(path.join(a.out, chunk.fileName), 'utf8').includes('webglFramebufferCopy: true')));
+});
+
 test("H2 routes through the new backend with a relative Three.js package root", async () => {
   const out = fs.mkdtempSync(path.join(tmpdir(), "f3d_route_h2_"));
   const entry = path.resolve(upstreamBuild, "../examples/webgl_marchingcubes.html");

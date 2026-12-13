@@ -754,3 +754,335 @@ test('pass source and resolved dependency fingerprints are checked before loweri
   assert.throws(() => transformThreePostProcessing(original + '\n// changed after analysis', record),
     /source changed before stencil lowering/);
 });
+
+test('PMREMGenerator consumer contract admits closed usage (including H5) and rejects escapes/mutations', async () => {
+  const dirs = [];
+  const makePmremApp = (body, importStyle = "import * as THREE from 'three';") => {
+    const dir = fs.mkdtempSync(path.join(tmpdir(), 'f3d-pmrem-proof-'));
+    dirs.push(dir);
+    const entry = path.join(dir, 'index.html');
+    const imports = { three: new URL('build/three.module.js', upstream).href };
+    fs.writeFileSync(entry, `<script type="importmap">${JSON.stringify({ imports })}</script>` +
+      `<script type="module">${importStyle}\nconst renderer = new THREE.WebGLRenderer();\nconst scene = new THREE.Scene();\n${body}\n</script>`);
+    return entry;
+  };
+  try {
+    const validNs = await buildModuleGraph(makePmremApp(
+      'const gen = new THREE.PMREMGenerator(renderer); const rt = gen.fromScene(scene, 0.04); gen.compileCubemapShader(); gen.dispose(); scene.environment = rt.texture;',
+    ));
+    assert.equal(evaluateGraphRoutes(validNs, decideRendererRoute, environment)[0].decision.route, 'general-webgpu');
+    assert.deepEqual(extractGraphRoutingFacts(validNs).escapes, []);
+
+    const validNamed = await buildModuleGraph(makePmremApp(
+      'const gen = new Gen(renderer); const rt = gen.fromEquirectangular(new THREE.Texture()); gen.dispose(); scene.environment = rt.texture;',
+      "import * as THREE from 'three'; import { PMREMGenerator as Gen } from 'three';",
+    ));
+    assert.equal(evaluateGraphRoutes(validNamed, decideRendererRoute, environment)[0].decision.route, 'general-webgpu');
+
+    // Unmodified H5 (webgl_instancing_dynamic.html) must now route cleanly to general-webgpu
+    const h5 = await buildModuleGraph(fileURLToPath(new URL('examples/webgl_instancing_dynamic.html', upstream)));
+    assert.equal(evaluateGraphRoutes(h5, decideRendererRoute, environment)[0].decision.route, 'general-webgpu');
+    assert.deepEqual(extractGraphRoutingFacts(h5).escapes, []);
+
+    // Adversarial escapes / prototype mutations / private reads / extra args / instanceof MUST stay exact-backend
+    const pmremContract = {
+      bindings: new Map(),
+      namespaces: new Map([['THREE', 'pmrem-base']]),
+      reexports: new Set(),
+      inspectors: false,
+    };
+    const inspectPmrem = (body) => analyzeModuleAst(
+      "import * as THREE from 'three';\nconst renderer = new THREE.WebGLRenderer();\nconst gen = new THREE.PMREMGenerator(renderer);\n" + body,
+      'file:///application.js',
+      {},
+      pmremContract,
+    ).routing_facts;
+    for (const bad of [
+      'globalThis.p = gen;',
+      'plugin(gen);',
+      'const r = gen._renderer;',
+      'gen.fromScene = plugin;',
+      'gen.unknownMethod();',
+      'const fn = gen.fromScene;',
+      'const ok = gen instanceof THREE.PMREMGenerator;',
+      'THREE.PMREMGenerator.prototype.fromScene = plugin;',
+      'class CustomPmrem extends THREE.PMREMGenerator {}',
+      'new THREE.PMREMGenerator(...args);',
+      'new THREE.PMREMGenerator(renderer, extra);',
+      'new THREE.PMREMGenerator(notARenderer);',
+    ]) {
+      const facts = inspectPmrem(bad);
+      assert.equal(decideRendererRoute({ constructorName: 'WebGLRenderer', analysis: facts, ...environment }).route, 'exact-backend', bad);
+    }
+    const mutatedGraph = await buildModuleGraph(makePmremApp(
+      'THREE.PMREMGenerator.prototype.fromScene = globalThis.plugin; const gen = new THREE.PMREMGenerator(renderer); gen.fromScene(scene);',
+    ));
+    assert.equal(evaluateGraphRoutes(mutatedGraph, decideRendererRoute, environment)[0].decision.route, 'exact-backend');
+  } finally {
+    for (const dir of dirs) fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('named 0-arg controls listeners, literal-default local helpers, DOM container attach and WebGPU compute methods route cleanly and reject escapes', async () => {
+  const webglEnv = { ...environment, routeWebGLRenderer: true };
+  // Unmodified flagship upstream examples must now have zero routing escapes
+  for (const rel of [
+    'examples/webgl_materials_physical_transmission.html',
+    'examples/webgl_loader_gltf.html',
+    'examples/webgl_materials_car.html',
+  ]) {
+    const graph = await buildModuleGraph(fileURLToPath(new URL(rel, upstream)));
+    assert.deepEqual(extractGraphRoutingFacts(graph).escapes, [], `${rel} should have zero escapes`);
+    assert.equal(evaluateGraphRoutes(graph, decideRendererRoute, webglEnv)[0].decision.route, 'general-webgpu', `${rel} should route when routeWebGLRenderer is enabled`);
+  }
+
+  // Unit-level positive and adversarial checks for the 4 AST analyzer generalizations
+  const orbitContract = {
+    bindings: new Map([['OrbitControls', 'orbit']]),
+    namespaces: new Map([['THREE', 'base']]),
+    reexports: new Set(),
+    inspectors: false,
+  };
+  const inspectOrbit = (body) => analyzeModuleAst(
+    "import * as THREE from 'three';\nimport { OrbitControls } from 'three/addons/controls/OrbitControls.js';\n" + body,
+    'file:///app.js',
+    {},
+    orbitContract,
+  ).routing_facts;
+
+  // 1. Named 0-arg controls listener: valid vs adversarial
+  assert.deepEqual(inspectOrbit(
+    'const renderer = new THREE.WebGLRenderer(); const scene = new THREE.Scene(); const cam = new THREE.PerspectiveCamera();' +
+    'const controls = new OrbitControls(cam, renderer.domElement); function render() { renderer.render(scene, cam); }' +
+    'controls.addEventListener("change", render); render();',
+  ).escapes, []);
+  for (const bad of [
+    // 1-arg listener on OrbitControls must remain rejected (DragControls-only)
+    'const r = new THREE.WebGLRenderer(); const c = new OrbitControls(cam, r.domElement); function onEv(e) { console.log(e.type); } c.addEventListener("change", onEv);',
+    // Accessing `this` or `arguments` inside 0-arg named listener must remain rejected
+    'const r = new THREE.WebGLRenderer(); const c = new OrbitControls(cam, r.domElement); function onEv() { console.log(this); } c.addEventListener("change", onEv);',
+    'const r = new THREE.WebGLRenderer(); const c = new OrbitControls(cam, r.domElement); function onEv() { console.log(arguments); } c.addEventListener("change", onEv);',
+    // Escaped/exported named listener must remain rejected
+    'const r = new THREE.WebGLRenderer(); const c = new OrbitControls(cam, r.domElement); export function onEv() { r.render(s, cam); } c.addEventListener("change", onEv);',
+    'const r = new THREE.WebGLRenderer(); const c = new OrbitControls(cam, r.domElement); function onEv() { r.render(s, cam); } globalThis.fn = onEv; c.addEventListener("change", onEv);',
+    // Reassigned listener must remain rejected
+    'const r = new THREE.WebGLRenderer(); const c = new OrbitControls(cam, r.domElement); let onEv = () => r.render(s, cam); onEv = globalThis.evil; c.addEventListener("change", onEv);',
+  ]) {
+    assert.ok(inspectOrbit(bad).escapes.length > 0, `expected escape for: ${bad}`);
+  }
+
+  // 2. Closed local helper with primitive-literal default parameter: valid vs adversarial
+  assert.deepEqual(inspectOrbit(
+    'const r = new THREE.WebGLRenderer(); const c = new OrbitControls(cam, r.domElement);' +
+    'function fit(controls, offset = 1.3, flag = false, neg = -2) { controls.maxDistance = offset + neg; controls.enablePan = flag; controls.update(); }' +
+    'fit(c); fit(c, 2.0);',
+  ).escapes, []);
+  for (const bad of [
+    // Non-literal default expression must remain rejected
+    'const r = new THREE.WebGLRenderer(); const c = new OrbitControls(cam, r.domElement); function fit(controls, x = getEvil()) { controls.update(); } fit(c);',
+    // Resource default value must remain rejected
+    'const r = new THREE.WebGLRenderer(); const c = new OrbitControls(cam, r.domElement); function fit(controls = c) { controls.update(); } fit();',
+    // Omitted resource param with literal default must not satisfy closedConsumerValue
+    'const r = new THREE.WebGLRenderer(); const c = new OrbitControls(cam, r.domElement); function fit(controls = null) { controls.update(); } fit(c); fit();',
+  ]) {
+    assert.ok(inspectOrbit(bad).escapes.length > 0, `expected escape for: ${bad}`);
+  }
+
+  // 3. Closed DOM container child-attachment when container is also OrbitControls domElement: valid vs adversarial
+  assert.deepEqual(inspectOrbit(
+    'const container = document.getElementById("container"); const r = new THREE.WebGLRenderer();' +
+    'container.appendChild(r.domElement); container.appendChild(statsDom); const c = new OrbitControls(cam, container); c.update();',
+  ).escapes, []);
+  for (const bad of [
+    'const container = document.getElementById("container"); const r = new THREE.WebGLRenderer(); container.addEventListener("click", cb); const c = new OrbitControls(cam, container);',
+    'const container = document.getElementById("container"); const r = new THREE.WebGLRenderer(); container.appendChild = evil; container.appendChild(r.domElement); const c = new OrbitControls(cam, container);',
+    'const container = document.getElementById("container"); const r = new THREE.WebGLRenderer(); container.appendChild(r); const c = new OrbitControls(cam, container);',
+  ]) {
+    assert.ok(inspectOrbit(bad).escapes.length > 0, `expected escape for: ${bad}`);
+  }
+
+  // 4. compileComputeAsync & getArrayBufferAsync: valid on WebGPURenderer, rejected on WebGLRenderer
+  const wgpuContract = { bindings: new Map(), namespaces: new Map([['THREE', 'base']]), reexports: new Set(), inspectors: false };
+  assert.deepEqual(analyzeModuleAst(
+    "import * as THREE from 'three/webgpu'; const r = new THREE.WebGPURenderer(); await r.init(); await r.compileComputeAsync([k]); await r.getArrayBufferAsync(buf);",
+    'file:///wgpu.js', {}, wgpuContract,
+  ).routing_facts.escapes, []);
+  assert.ok(analyzeModuleAst(
+    "import * as THREE from 'three'; const r = new THREE.WebGLRenderer(); await r.compileComputeAsync([k]);",
+    'file:///wgl.js', {}, wgpuContract,
+  ).routing_facts.escapes.some((e) => e.reason === 'opaque-renderer-method'));
+});
+
+test('CubeCamera consumer contract admits closed usage (including webgl_shaders_sky) and rejects escapes/mutations', async () => {
+  const webglEnv = { ...environment, routeWebGLRenderer: true };
+  for (const rel of [
+    'examples/webgl_shaders_sky.html',
+    'examples/webgl_materials_cubemap_render_to_mipmaps.html',
+  ]) {
+    const graph = await buildModuleGraph(fileURLToPath(new URL(rel, upstream)));
+    assert.deepEqual(extractGraphRoutingFacts(graph).escapes, [], `${rel} should have zero escapes`);
+    assert.equal(evaluateGraphRoutes(graph, decideRendererRoute, webglEnv)[0].decision.route, 'general-webgpu', `${rel} should route`);
+  }
+
+  const cubeContract = {
+    bindings: new Map(),
+    namespaces: new Map([['THREE', 'base']]),
+    reexports: new Set(),
+    inspectors: false,
+    cubeCameras: true,
+  };
+  const inspectCube = (body) => analyzeModuleAst(
+    "import * as THREE from 'three';\nconst renderer = new THREE.WebGLRenderer();\nconst scene = new THREE.Scene();\nconst rt = new THREE.WebGLCubeRenderTarget(64);\n" + body,
+    'file:///cube.js',
+    {},
+    cubeContract,
+  ).routing_facts;
+
+  assert.deepEqual(inspectCube(
+    'const cc = new THREE.CubeCamera(1, 100, rt); cc.activeMipmapLevel = 0; cc.position.set(1, 2, 3); if (cc instanceof THREE.CubeCamera) cc.update(renderer, scene);',
+  ).escapes, []);
+
+  const namedCubeContract = {
+    bindings: new Map([['CubeCamera', 'cube-camera'], ['WebGLRenderer', 'webgl']]),
+    namespaces: new Map(),
+    reexports: new Set(),
+    inspectors: false,
+    cubeCameras: true,
+  };
+  assert.deepEqual(analyzeModuleAst(
+    "import { CubeCamera, WebGLRenderer, Scene, WebGLCubeRenderTarget } from 'three';\nconst r = new WebGLRenderer(); const s = new Scene(); const rt = new WebGLCubeRenderTarget(64); const cc = new CubeCamera(1, 100, rt); if (cc instanceof CubeCamera) cc.update(r, s);",
+    'file:///cube-named.js',
+    {},
+    namedCubeContract,
+  ).routing_facts.escapes, []);
+
+  for (const bad of [
+    'const cc = new THREE.CubeCamera(1, 100, rt); if (cc instanceof Evil) cc.update(renderer, scene);',
+    'const cc = new THREE.CubeCamera(1, 100, rt); globalThis.cc = cc; cc.update(renderer, scene);',
+    'const cc = new THREE.CubeCamera(1, 100, rt); plugin(cc); cc.update(renderer, scene);',
+    'const cc = new THREE.CubeCamera(1, 100, rt); const arr = [cc]; cc.update(renderer, scene);',
+    'const cc = new THREE.CubeCamera(1, 100, rt); cc.update = evil; cc.update(renderer, scene);',
+    'const cc = new THREE.CubeCamera(1, 100, rt); const ch = cc.children; cc.update(renderer, scene);',
+    'const cc = new THREE.CubeCamera(1, 100, rt); const fn = cc.update; fn(renderer, scene);',
+    'const cc = new THREE.CubeCamera(1, 100, rt); cc.unknownMethod();',
+    'THREE.CubeCamera.prototype.update = evil; const cc = new THREE.CubeCamera(1, 100, rt); cc.update(renderer, scene);',
+    'class BadCube extends THREE.CubeCamera {} const cc = new BadCube(1, 100, rt); cc.update(renderer, scene);',
+    'const cc = new THREE.CubeCamera(...args); cc.update(renderer, scene);',
+    'const cc = new THREE.CubeCamera(1, 100); cc.update(renderer, scene);',
+    'const cc = new THREE.CubeCamera(1, 100, rt); cc.update(renderer);',
+    'const cc = new THREE.CubeCamera(1, 100, rt); cc.update(...[renderer, scene]);',
+  ]) {
+    assert.ok(inspectCube(bad).escapes.length > 0, `expected escape for: ${bad}`);
+  }
+});
+
+test('QuadMesh contract, non-DOM .focus writes, resolveTimestampsAsync and getBoundingClientRect route cleanly and reject escapes', async () => {
+  const webglEnv = { ...environment, routeWebGLRenderer: true };
+  // Unmodified upstream examples unlocked by these verified contracts
+  for (const [rel, env] of [
+    ['examples/webgpu_depth_texture.html', environment],
+    ['examples/webgpu_lines_fat.html', environment],
+    ['examples/webgl_lights_spotlight.html', webglEnv],
+  ]) {
+    const graph = await buildModuleGraph(fileURLToPath(new URL(rel, upstream)));
+    assert.deepEqual(extractGraphRoutingFacts(graph).escapes, [], `${rel} should have zero escapes`);
+    assert.equal(evaluateGraphRoutes(graph, decideRendererRoute, env)[0].decision.route, 'general-webgpu', `${rel} should route`);
+  }
+
+  // Compound string/numeric accumulation loops (+=) cannot produce Object/window intrinsics,
+  // while still invalidating closed resource values.
+  const loopContract = { bindings: new Map(), namespaces: new Map([['THREE', 'base']]), reexports: new Set(), inspectors: false };
+  assert.deepEqual(analyzeModuleAst(
+    "import * as THREE from 'three';\nconst r = new THREE.WebGLRenderer();\nfunction expand(cfg) { let out, inp = cfg.axiom; for (let i = 0; i < 2; i++) { out = ''; for (let j = 0; j < inp.length; j++) { const ch = inp[j]; out += ch; } inp = out; } return inp; }\nexpand({axiom:'a'});",
+    'file:///compound-loop.js', {}, loopContract,
+  ).routing_facts.escapes, []);
+  assert.ok(analyzeModuleAst(
+    "import * as THREE from 'three/webgpu';\nlet r = new THREE.WebGPURenderer(); r += 'x'; await r.resolveTimestampsAsync('render');",
+    'file:///compound-renderer.js', {}, loopContract,
+  ).routing_facts.escapes.length > 0);
+
+  // QuadMesh namespace + named import + adversarial escapes/mutations
+  const quadContract = {
+    bindings: new Map(),
+    namespaces: new Map([['THREE', 'quad-base']]),
+    reexports: new Set(),
+    inspectors: false,
+    cubeCameras: false,
+  };
+  const inspectQuad = (body) => analyzeModuleAst(
+    "import * as THREE from 'three/webgpu';\nconst renderer = new THREE.WebGPURenderer();\nconst mat = new THREE.NodeMaterial();\n" + body,
+    'file:///quad.js',
+    {},
+    quadContract,
+  ).routing_facts;
+
+  assert.deepEqual(inspectQuad(
+    'const q = new THREE.QuadMesh(mat); q.material = mat; q.renderOrder = 2; const c = q.camera; if (q instanceof THREE.QuadMesh) q.render(renderer); await q.renderAsync(renderer);',
+  ).escapes, []);
+
+  const namedQuadContract = {
+    bindings: new Map([['QuadMesh', 'quad-mesh'], ['WebGPURenderer', 'webgpu']]),
+    namespaces: new Map(),
+    reexports: new Set(),
+    inspectors: false,
+  };
+  assert.deepEqual(analyzeModuleAst(
+    "import { QuadMesh, WebGPURenderer, NodeMaterial } from 'three/webgpu';\nconst r = new WebGPURenderer(); const q = new QuadMesh(new NodeMaterial()); if (q instanceof QuadMesh) q.render(r);",
+    'file:///quad-named.js',
+    {},
+    namedQuadContract,
+  ).routing_facts.escapes, []);
+
+  for (const bad of [
+    'const q = new THREE.QuadMesh(mat); globalThis.q = q; q.render(renderer);',
+    'const q = new THREE.QuadMesh(mat); plugin(q); q.render(renderer);',
+    'const q = new THREE.QuadMesh(mat); const arr = [q]; q.render(renderer);',
+    'const q = new THREE.QuadMesh(mat); q.render = evil; q.render(renderer);',
+    'const q = new THREE.QuadMesh(mat); const ch = q.children; q.render(renderer);',
+    'const q = new THREE.QuadMesh(mat); const p = q.parent; q.render(renderer);',
+    'const q = new THREE.QuadMesh(mat); const fn = q.render; fn(renderer);',
+    'const q = new THREE.QuadMesh(mat); q.unknownMethod();',
+    'const q = new THREE.QuadMesh(mat); if (q instanceof Evil) q.render(renderer);',
+    'THREE.QuadMesh.prototype.render = evil; const q = new THREE.QuadMesh(mat); q.render(renderer);',
+    'class BadQuad extends THREE.QuadMesh {} const q = new BadQuad(mat); q.render(renderer);',
+    'const q = new THREE.QuadMesh(...args); q.render(renderer);',
+    'const q = new THREE.QuadMesh(mat, extra); q.render(renderer);',
+    'const q = new THREE.QuadMesh(mat); q.render(renderer, extra);',
+    'const wgl = new THREE.WebGLRenderer(); const q = new THREE.QuadMesh(mat); q.render(wgl);',
+  ]) {
+    assert.ok(inspectQuad(bad).escapes.length > 0, `expected escape for: ${bad}`);
+  }
+
+  // .focus scoping: OrbitControls allows spotLight.shadow.focus = 1, still rejects DOM/canvas .focus writes;
+  // FirstPersonControls still rejects all .focus writes globally.
+  const orbitContract = { bindings: new Map([['OrbitControls', 'orbit']]), namespaces: new Map([['THREE', 'base']]), reexports: new Set(), inspectors: false };
+  const fpContract = { bindings: new Map([['FirstPersonControls', 'first-person']]), namespaces: new Map([['THREE', 'base']]), reexports: new Set(), inspectors: false };
+  const orbitBase = "import * as THREE from 'three'; import { OrbitControls } from 'orbit';\nconst r = new THREE.WebGLRenderer(); const c = new OrbitControls(cam, r.domElement);\n";
+  assert.deepEqual(analyzeModuleAst(orbitBase + 'spotLight.shadow.focus = 1; const rect = r.domElement.getBoundingClientRect();', 'file:///orbit-focus.js', {}, orbitContract).routing_facts.escapes, []);
+  for (const bad of [
+    'r.domElement.focus = evil;',
+    'document.body.focus = evil;',
+    'window.focus = evil;',
+    'r.domElement.getBoundingClientRect = evil; r.domElement.getBoundingClientRect();',
+    'document.getBoundingClientRect = evil; r.domElement.getBoundingClientRect();',
+    'r.domElement.getBoundingClientRect(r);',
+    'r.domElement.toDataURL();',
+  ]) {
+    assert.ok(analyzeModuleAst(orbitBase + bad, 'file:///orbit-bad.js', {}, orbitContract).routing_facts.escapes.length > 0, `expected escape: ${bad}`);
+  }
+  assert.ok(analyzeModuleAst(
+    "import * as THREE from 'three'; import { FirstPersonControls } from 'fp';\nconst r = new THREE.WebGLRenderer(); const c = new FirstPersonControls(cam, r.domElement); spotLight.shadow.focus = 1;",
+    'file:///fp-focus.js', {}, fpContract,
+  ).routing_facts.escapes.length > 0);
+
+  // resolveTimestampsAsync: valid on WebGPURenderer, rejected on WebGLRenderer
+  const baseContract = { bindings: new Map(), namespaces: new Map([['THREE', 'base']]), reexports: new Set(), inspectors: false };
+  assert.deepEqual(analyzeModuleAst(
+    "import * as THREE from 'three/webgpu'; const r = new THREE.WebGPURenderer(); await r.init(); await r.resolveTimestampsAsync('render');",
+    'file:///ts-wgpu.js', {}, baseContract,
+  ).routing_facts.escapes, []);
+  assert.ok(analyzeModuleAst(
+    "import * as THREE from 'three'; const r = new THREE.WebGLRenderer(); await r.resolveTimestampsAsync('render');",
+    'file:///ts-wgl.js', {}, baseContract,
+  ).routing_facts.escapes.some((e) => e.reason === 'opaque-renderer-method'));
+});

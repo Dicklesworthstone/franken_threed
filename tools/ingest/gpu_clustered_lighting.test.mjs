@@ -10,6 +10,50 @@ import {
   packClusteredLights,
 } from "./gpu_clustered_lighting.mjs";
 import { launchChromeWebGpuSession } from "../../tests/e2e/webgpu_renderer/chrome_gpu_verify.mjs";
+import { BULB_SPECULAR_WGSL } from "./animation_render.mjs";
+
+test("enhanced GGX bulb moves toward the reflection ray and normalizes the enlarged lobe", async () => {
+  const session = await launchChromeWebGpuSession();
+  try {
+    const result = await session.runGpuScript(`async ({device}, code) => {
+      const pipeline = await device.createComputePipelineAsync({layout: "auto",
+        compute: {module: device.createShaderModule({code}), entryPoint: "main"}});
+      const output = device.createBuffer({size: 64, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC});
+      const read = device.createBuffer({size: 64, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST});
+      const encoder = device.createCommandEncoder(), pass = encoder.beginComputePass();
+      pass.setPipeline(pipeline);
+      pass.setBindGroup(0, device.createBindGroup({layout: pipeline.getBindGroupLayout(0),
+        entries: [{binding: 0, resource: {buffer: output}}]}));
+      pass.dispatchWorkgroups(1);
+      pass.end();
+      encoder.copyBufferToBuffer(output, 0, read, 0, 64);
+      device.queue.submit([encoder.finish()]);
+      await read.mapAsync(GPUMapMode.READ);
+      const values = Array.from(new Float32Array(read.getMappedRange()));
+      read.unmap(); read.destroy(); output.destroy();
+      return values;
+    }`, BULB_SPECULAR_WGSL + `
+      @group(0) @binding(0) var<storage, read_write> sample_lobes: array<vec4f>;
+      @compute @workgroup_size(1) fn main() {
+        let center = vec3f(0.6, 0.0, 0.8);
+        let ray = vec3f(0.0, 0.0, 1.0);
+        sample_lobes[0] = f3d_bulb(center, ray, 0.0, 0.2);
+        sample_lobes[1] = f3d_bulb(center, ray, 0.2, 0.2);
+        sample_lobes[2] = f3d_bulb(center, ray, 0.7, 0.2);
+        sample_lobes[3] = f3d_bulb(ray, ray, 3.0, 0.9);
+      }`);
+    assert.equal(result.ok, true, result.thrown);
+    assert.deepEqual(result.gpuErrors, []);
+    const samples = result.result;
+    for (const [i, expectedX, alpha, widened] of [[0, .6, .2, .2], [1, 1 / Math.sqrt(5), .2, .3],
+      [2, 0, .2, .55], [3, 0, .9, 1]]) {
+      const [x, y, z, weight] = samples.slice(i * 4, i * 4 + 4);
+      assert.ok(Math.abs(x - expectedX) < 1e-6 && y === 0 && z > 0);
+      assert.ok(Math.abs(Math.hypot(x, y, z) - 1) < 1e-6);
+      assert.ok(Math.abs(weight * widened ** 2 - alpha ** 2) < 1e-6);
+    }
+  } finally { await session.close(); }
+});
 
 test("ShadowAtlasCache skips static shadow rasterization on clean frames and invalidates on version change", () => {
   const cache = new ShadowAtlasCache({ atlasSize: 2048, tileSize: 512 });

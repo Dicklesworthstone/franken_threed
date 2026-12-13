@@ -29,6 +29,7 @@
  * See THREE_TEXTURES.md for source-state, color, bounds and completion contracts.
  */
 import {subscribeGpuDeviceLoss} from './gpu_device_loss.mjs';
+import {foldToksvigNormalVarianceMips, generateCoveragePreservingAlphaMips} from './asset_conditioning.mjs';
 
 export class ThreeTextureError extends Error {
   constructor(code,message){super(`THREE_TEXTURE_${code}: ${message}`);this.name='ThreeTextureError';this.code='THREE_TEXTURE_'+code;}
@@ -560,6 +561,7 @@ function textureInspector(T,{
 export function createGpuThreeTextures(device,{
   three:T,maxTextureBytes=128*1024*1024,maxTextures=256,maxPixels=16*1024*1024,label='f3d-three-textures',
   imageSnapshots=null,mediaSnapshots=null,nativeTargetDescriptors=null,nativeCube=false,nativeMedia=false,webglVersioning=false,minAnisotropy=1,
+  visualConditioning=false,conditioningHints=null,
 }={}) {
   if(T?.REVISION!=='186'||typeof T.Texture!=='function')fail('SOURCE','Supply the pinned r186 module');
   integer(maxTextureBytes,1,Number.MAX_SAFE_INTEGER,'texture budget');integer(maxTextures,1,65536,'texture capacity');
@@ -571,7 +573,8 @@ export function createGpuThreeTextures(device,{
   const records=new Map(),sources=new Map(),pipelines=new Map(),samplers=new Map();
   let textureBytes=0,disposed=false,terminal=null,busy=false,pending=Promise.resolve(),mipSampler=null,rejectStop,releaseDeviceLoss=null;
   const stopped=new Promise((_,reject)=>{rejectStop=reject;});stopped.catch(()=>{});
-  const stats={allocations:0,uploads:0,writeCalls:0,externalCopies:0,mipPasses:0};
+  const stats={allocations:0,uploads:0,writeCalls:0,externalCopies:0,mipPasses:0,conditionedUploads:0};
+  const conditionedCache=new WeakMap();
   function inspect(t,options){
     const r=records.get(t),accepted=r?.description;
     if(accepted?.externalTexture){
@@ -801,7 +804,65 @@ export function createGpuThreeTextures(device,{
             ...(d.cube?{origin:[0,0,layer]}:{})},
           [Math.max(1,d.width>>level),Math.max(1,d.height>>level)]));stats.externalCopies++;
       }
-      downsample(a,d);if(!d.nativeAllocation)stats.uploads++;a.sourceVersion=t.source.version;
+      let usedConditionedMips=false;
+      if(visualConditioning&&conditioningHints&&d.generate&&d.levels>1&&!d.cube&&!d.layered&&!d.blockUploads&&
+          d.channels===4&&d.bpc===1&&!d.manual&&!t.updateRanges.length&&d.uploads?.length===1&&d.uploads[0].image?.data){
+        const hint=conditioningHints.get(t);
+        if(hint){
+          const baseImg=d.uploads[0].image;
+          const baseData=new Uint8Array(baseImg.data.buffer,baseImg.data.byteOffset,baseImg.data.byteLength);
+          const expectedLen=baseImg.width*baseImg.height*4;
+          if(baseData.byteLength===expectedLen){
+            let levels=null;
+            if(hint.kind==='toksvig-roughness'&&hint.normalTexture?.image?.data){
+              const nImg=hint.normalTexture.image;
+              const nData=new Uint8Array(nImg.data.buffer,nImg.data.byteOffset,nImg.data.byteLength);
+              if(nData.byteLength===nImg.width*nImg.height*4){
+                const key=`toksvig:${t.source?.version??0}:${hint.normalTexture.source?.version??0}:${baseImg.width}x${baseImg.height}:${nImg.width}x${nImg.height}`;
+                const cached=conditionedCache.get(t);
+                if(cached&&cached.key===key&&cached.partner===hint.normalTexture)levels=cached.levels;
+                else{
+                  levels=foldToksvigNormalVarianceMips(
+                    {width:nImg.width,height:nImg.height,data:nData},
+                    {width:baseImg.width,height:baseImg.height,data:baseData},
+                    {wrapX:d.sampler.addressModeU==='repeat',wrapY:d.sampler.addressModeV==='repeat'},
+                  );
+                  conditionedCache.set(t,{key,partner:hint.normalTexture,levels});
+                }
+              }
+            }else if(hint.kind==='alpha-cutout'){
+              const key=`alpha:${t.source?.version??0}:${hint.alphaTest}:${hint.isSrgb?1:0}:${baseImg.width}x${baseImg.height}`;
+              const cached=conditionedCache.get(t);
+              if(cached&&cached.key===key)levels=cached.levels;
+              else{
+                levels=generateCoveragePreservingAlphaMips(
+                  {width:baseImg.width,height:baseImg.height,data:baseData},
+                  {alphaTest:hint.alphaTest,isSrgb:Boolean(hint.isSrgb),wrapX:d.sampler.addressModeU==='repeat',wrapY:d.sampler.addressModeV==='repeat'},
+                );
+                conditionedCache.set(t,{key,partner:null,levels});
+              }
+            }
+            if(levels&&levels.length>=d.levels){
+              const flipY=Boolean(d.flipY);
+              for(let lvl=1;lvl<d.levels;lvl++){
+                const mip=levels[lvl];
+                const row=mip.width*4;
+                let uploadBytes=mip.data;
+                if(flipY){
+                  uploadBytes=new Uint8Array(row*mip.height);
+                  for(let y=0;y<mip.height;y++)uploadBytes.set(mip.data.subarray((mip.height-1-y)*row,(mip.height-y)*row),y*row);
+                }
+                native(()=>device.queue.writeTexture({texture:a.texture,mipLevel:lvl},uploadBytes,{bytesPerRow:row},[mip.width,mip.height,1]));
+                stats.writeCalls++;
+              }
+              stats.conditionedUploads++;
+              usedConditionedMips=true;
+            }
+          }
+        }
+      }
+      if(!usedConditionedMips)downsample(a,d);
+      if(!d.nativeAllocation)stats.uploads++;a.sourceVersion=t.source.version;
       // WebGLTextures.uploadTexture: authored 2D mips turn generation off.
       if(d.manual&&!d.cube&&!d.native2D)t.generateMipmaps=false;
       // Upstream acknowledges the source BEFORE onUpdate, and the texture AFTER.

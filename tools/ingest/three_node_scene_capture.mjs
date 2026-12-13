@@ -12,6 +12,8 @@ import {captureThreeNodeClipping} from './three_node_clipping.mjs';
 import {inspectThreeNativeBatch, captureThreeNativeBatch} from './three_node_batch.mjs';
 import {updateThreeCameraProjection} from './three_pass_snapshot.mjs';
 import {nativeShadowClass} from './three_shadows.mjs';
+import {BufferGeometryGpuError, inspectInstanceAttributes} from './gpu_buffer_geometry.mjs';
+import {inspectThreeDeformation, ThreeDeformationError} from './three_deformation_binding.mjs';
 
 const fail = (code, message) => { throw new ThreeNodeProgramError(code, message); };
 const integer = value => Number.isSafeInteger(value) && value >= 0;
@@ -66,7 +68,7 @@ const litMaterial = material => material?.isMaterial === true && material.lights
 // Fixed shadow preparation has its own caster traversal and upload history.
 // Admit ordinary source scenes before their first upload instead of capturing
 // only the camera-visible color list or migrating already GPU-visible bytes.
-function freshOrdinaryShadowScene(three, root, camera, renderer, hierarchy, visibility) {
+function freshOrdinaryShadowScene(three, root, camera, renderer, hierarchy, visibility, preferFixedVisualPipeline = false) {
   // Inspect only source participants, never nested application annotations.
   // Accessors keep the existing route and its original observation count.
   const dataOnly = object => object !== null && typeof object === 'object' &&
@@ -135,6 +137,7 @@ function freshOrdinaryShadowScene(three, root, camera, renderer, hierarchy, visi
   // would make later hooks or node materials lose GPU-stale attribute bytes.
   // Share the existing source-class cache, and never construct its witness for
   // a scene already excluded by the ordinary profile above.
+  if (preferFixedVisualPipeline && shadows.length <= 1) return false;
   return shadows.every(({Source, shadow}) => {
     const prototype = nativeShadowClass(Source, Source === three.DirectionalLight ? three.DirectionalLightShadow : three.SpotLightShadow).prototype;
     return Object.getPrototypeOf(shadow) === prototype && ['updateMatrices', 'getViewportCount', 'getViewport', 'getFrameExtents']
@@ -148,7 +151,8 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   withFramebufferCopies = null, onBeginRender = null, renderLists = null, renderId = renderer?.info?.calls,
   bundles = null, bundleDepth = 0, sortState = null, matricesUpdated: sourceMatricesUpdated = false,
   sceneHooks = false, clippingView = null, renderRoot = root, extraLights = [],
-  renderObjectFunction: selectedRenderObject = renderer?.getRenderObjectFunction?.() ?? null} = {}) {
+  renderObjectFunction: selectedRenderObject = renderer?.getRenderObjectFunction?.() ?? null,
+  preferFixedVisualPipeline = false, fixedLightCapacity = 8} = {}) {
   if (!integer(maxNodes) || maxNodes < 1 || !integer(maxDraws) || maxDraws < 1 || !integer(maxUniformBytes))
     fail('LIMIT', 'Invalid native scene capture capacity');
   const sortObjects = sortState ? sortState.sortObjects : renderer?.sortObjects === true;
@@ -167,6 +171,22 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       !texture.isFramebufferTexture && !texture.isExternalTexture && !texture.isVideoTexture &&
       !texture.isCubeTexture && !texture.isDataArrayTexture && !texture.isData3DTexture && !texture.isCompressedArrayTexture;
     if (!hasThreeNativeTexture(material, sampled2D)) return false;
+    if (preferFixedVisualPipeline && !hasThreeNativeTexture(material, texture =>
+        sampled2D(texture) && (
+          copied?.(texture) ||
+          texture.isCompressedTexture === true ||
+          texture.source?.dataReady !== true ||
+          texture.image == null ||
+          texture.onUpdate != null ||
+          texture.mapping !== three.UVMapping ||
+          texture.format === three.RGBAIntegerFormat ||
+          texture.format === three.RGIntegerFormat ||
+          texture.format === three.RedIntegerFormat ||
+          (texture.mipmaps?.length ?? 0) > 0 ||
+          (texture.updateRanges?.length ?? 0) > 0
+        ))) {
+      return false;
+    }
     // Keep ordinary 2D maps, including authored compressed mip chains, on the
     // native sampled owner from their first draw. Uncompressed loading is an
     // allocation state, not a different material program: the
@@ -324,12 +344,13 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   const projectedLights = new Set([...hierarchy.keys()].filter(object => object.isLight === true &&
     visibility.get(object) && !bundleMembers.has(object) && object.layers.test(camera.layers)));
   for (const object of extraLights) projectedLights.add(object);
-  // Eight is the fixed shader's storage capacity, not a source-light cutoff.
+  // The selected shader's packet capacity is not a source-light cutoff.
   // Select one native owner for the complete material list beyond that size,
   // including unlit companions and lighting-disabled passes. The source graph
   // decides each material's contributions; no fixed frame can drop a tail or
   // reinterpret a shadow's index in a partially filtered light list.
-  const nativeManyLightScene = !shadowPass && projectedLights.size > 8;
+  const nativeManyLightScene = !shadowPass && (projectedLights.size > fixedLightCapacity ||
+    projectedLights.size > 8 && (!preferFixedVisualPipeline || extraLights.length || [...projectedLights].some(authoredLight)));
   const nativeLights = new Set([...hierarchy.keys(), ...extraLights].filter(object => object.isLightProbe === true || object.isLightProbeGrid === true || object.isRectAreaLight === true ||
     authoredLight(object) || nativeManyLightScene && object.isLight === true));
   const selectedLight = object => !shadowPass && renderer?.lighting?.enabled !== false &&
@@ -466,6 +487,26 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   const nativeMaterial = material => customSort || nativeManyLightScene || nativeShadowScene || nativeMRTScene || nativeClippingScene || nativeDepthScene || nativePrecisionScene || nativeWideLineScene || nativeGeometryScene || nativeSampledTextureScene || nativeOcclusionScene || nativeHookScene
     ? material != null : nativeMaterialFeatures(material) || nativeLightMaterial(material) || nativeContextMaterial(material) || nativeEnvironmentMaterial(material) || nativeFogMaterial(material);
   const renderable = object => object.isMesh || object.isSprite || object.isPoints || object.isLine;
+  // The enhanced canvas has its own previous-position streams. Only select
+  // them for ordinary draws the fixed owner can admit from their first use.
+  // Node features, callbacks and existing upload owners keep their precedence.
+  const visualMotion = (object, materials) => {
+    if (!preferFixedVisualPipeline || !object.isMesh || object.isBatchedMesh || object.morphTexture ||
+        materials.some(m => !m?.isMeshStandardMaterial || m.isMeshPhysicalMaterial || m.wireframe ||
+          m.transparent || m.isNodeMaterial) ||
+        attributeOwners(object).some(owner => bundles?.hasGeometryHistory?.(owner) ||
+          owner.isStorageBufferAttribute || owner.isStorageInstancedBufferAttribute)) return false;
+    try {
+      if (object.isInstancedMesh) {
+        if (object.isSkinnedMesh || Object.values(object.geometry.morphAttributes ?? {}).some(a => a?.length)) return false;
+        inspectInstanceAttributes(object);
+      } else inspectThreeDeformation(object, {three, sourceAttributeCallbacks: false});
+      return true;
+    } catch (error) {
+      if (error instanceof ThreeDeformationError || error instanceof BufferGeometryGpuError) return false;
+      throw error;
+    }
+  };
   const nativeSelection = (object, effective) => bundleMembers.has(object) ||
     object.geometry?.isInstancedBufferGeometry === true || object.isBatchedMesh === true ||
     // Ordinary native-WebGPU instances need the source uniform/attribute
@@ -475,6 +516,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     // owner retain that route; automatic selection cannot invent their history.
     object.isInstancedMesh === true && object.instanceMatrix?.count > 0 &&
       (object.instanceColor == null || object.instanceColor.count > 0) &&
+      !visualMotion(object, effective) &&
       !attributeOwners(object).some(owner => fixedAttributeHistory.get(renderer)?.has(owner)) ||
     // Source skinning palettes and cached morph textures must also own their
     // first draw. Later node companions reuse their uploaded base attributes
@@ -485,6 +527,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       (!object.isSkinnedMesh || object.skeleton?.boneMatrices instanceof Float32Array) &&
       (object.geometry?.morphAttributes?.position?.length > 0 ||
         !Object.values(object.geometry?.morphAttributes ?? {}).some(targets => targets?.length)) &&
+      !visualMotion(object, effective) &&
       !attributeOwners(object).some(owner => fixedAttributeHistory.get(renderer)?.has(owner)) ||
     // Mesh billboards and point materials need the source primitive builder.
     (object.isMesh === true || object.isSprite === true) && effective.some(material =>
@@ -513,7 +556,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   let nativeCompanionScene = false;
   if (bundles && renderer && !shadowPass) {
     nativeCompanionScene = nativeSceneHistory.get(renderer)?.has(renderRoot) === true ||
-      freshOrdinaryShadowScene(three, renderRoot, camera, renderer, hierarchy, visibility);
+      freshOrdinaryShadowScene(three, renderRoot, camera, renderer, hierarchy, visibility, preferFixedVisualPipeline);
     let native = bundleSelections.some(selection => selection.warm && selection.entry.draws.length > 0), fixed = false;
     for (const object of hierarchy.keys()) {
       if (nativeCompanionScene) break;
@@ -812,7 +855,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       if (!scenes) fixedPrecisionContexts.set(renderer, scenes = new WeakMap());
       scenes.set(renderRoot, {context: renderer.contextNode, version: renderer.contextNode.version});
     }
-    return Object.freeze({objects, excludedObjects, visibility, nativeLights, bundleObjects, sceneHierarchy, sortObjects, sceneEnvironmentNode, sceneFogNode, phases: Object.freeze(phases), bindings: Object.freeze([]), draws: Object.freeze([]),
+    return Object.freeze({objects, excludedObjects, visibility, nativeLights, bundleObjects, sceneHierarchy, capturedHierarchy: hierarchy, sortObjects, sceneEnvironmentNode, sceneFogNode, phases: Object.freeze(phases), bindings: Object.freeze([]), draws: Object.freeze([]),
       ...fixed, background: false, prepareAttributes() {}, installAttributes() {},
       textureOwner: null, textureUses: Object.freeze([]), storageOwner: null, storageUses: Object.freeze([])});
   }
@@ -1761,7 +1804,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     if (!scenes) nativeSceneHistory.set(renderer, scenes = new WeakSet());
     scenes.add(renderRoot);
   }
-  return Object.freeze({objects, excludedObjects, visibility, nativeLights, bundleObjects, sceneHierarchy,
+  return Object.freeze({objects, excludedObjects, visibility, nativeLights, bundleObjects, sceneHierarchy, capturedHierarchy: hierarchy,
     get bundleGeometries() { return Object.freeze(bundleGeometries.slice()); },
     sortObjects, sortCaptured: customSort && uniforms, sceneEnvironmentNode, sceneFogNode, occlusionRequested, phases: Object.freeze(phases),
     get bindings() { return preparedBindings ?? acceptedBindings; }, draws: Object.freeze(draws), bytes, background: backgroundMesh !== null,

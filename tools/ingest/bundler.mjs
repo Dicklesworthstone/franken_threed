@@ -555,7 +555,8 @@ export function f3dRollupPlugin(options = {}) {
       // to rewrite; skipping redundant Acorn AST reparsing avoids multi-second
       // overhead on every routed application build.
       if (
-        (id.startsWith(INGEST_RUNTIME_PREFIX) || id.startsWith(COMPAT_RUNTIME_PREFIX)) &&
+        (id.startsWith(INGEST_RUNTIME_PREFIX) || id.startsWith(COMPAT_RUNTIME_PREFIX) ||
+          id.startsWith(ROUTED_RENDERER_PREFIX)) &&
         !inlineModules.has(id) &&
         !options.entryUrls?.has(id) &&
         !id.includes(".test.") &&
@@ -922,7 +923,9 @@ const RENDERER_FACTORIES = {
  * @param {{ targets: Array<{ url: string, exportName: 'WebGPURenderer' | 'WebGLRenderer' }> }} options
  * @returns {import('rollup').Plugin}
  */
-export function rendererRoutePlugin({ targets, exactSites = [], postprocessingTransforms = [], gpuComputationTransforms = [], visualPreset = "parity", skyBackdrop = false }) {
+export function rendererRoutePlugin({ targets, exactSites = [], postprocessingTransforms = [], gpuComputationTransforms = [], visualPreset = "parity", visualStaging, agxLook, dof = null, renderScale, idleRefine, shaderF16, adaptiveGovernor, motionBlur, hizCulling, skyBackdrop = false,
+  visualWasm = false, requireRustWasm = false, webglFramebufferCopy = false }) {
+  const runtime = "./f3d_wasm/f3d_runtime.js";
   const byUrl = new Map(targets.map((t) => [t.url, t.exportName]));
   if (byUrl.size === 0) throw new Error("rendererRoutePlugin requires target modules");
   for (const name of byUrl.values())
@@ -979,6 +982,7 @@ export function rendererRoutePlugin({ targets, exactSites = [], postprocessingTr
       // invalid filesystem path during package browser-map inspection. Skip
       // this plugin so the facade reaches the real upstream module once.
       if (importer?.startsWith(ROUTED_RENDERER_PREFIX)) {
+        if (visualWasm && source === runtime) return {id: runtime, external: true};
         return this.resolve(source, importer.slice(ROUTED_RENDERER_PREFIX.length), {
           ...resolveOptions, skipSelf: true,
         });
@@ -993,13 +997,16 @@ export function rendererRoutePlugin({ targets, exactSites = [], postprocessingTr
       const url = id.slice(ROUTED_RENDERER_PREFIX.length);
       const upstream = JSON.stringify(url), name = byUrl.get(url), factory = RENDERER_FACTORIES[name];
       const presetArg = visualPreset && visualPreset !== "parity"
-        ? `, visualPreset: ${JSON.stringify(visualPreset)}${skyBackdrop ? ", skyBackdrop: true" : ""}`
+        ? `, visualPreset: ${JSON.stringify(visualPreset)}${skyBackdrop ? ", skyBackdrop: true" : ""}${visualStaging !== undefined ? `, visualStaging: ${JSON.stringify(visualStaging)}` : ""}${agxLook !== undefined ? `, agxLook: ${JSON.stringify(agxLook)}` : ""}${dof ? `, dof: ${JSON.stringify(dof)}` : ""}${renderScale !== undefined ? `, renderScale: ${JSON.stringify(renderScale)}` : ""}${idleRefine !== undefined ? `, idleRefine: ${JSON.stringify(Boolean(idleRefine))}` : ""}${shaderF16 !== undefined ? `, shaderF16: ${JSON.stringify(shaderF16)}` : ""}${adaptiveGovernor !== undefined ? `, adaptiveGovernor: ${JSON.stringify(Boolean(adaptiveGovernor))}` : ""}${motionBlur !== undefined ? `, motionBlur: ${JSON.stringify(motionBlur)}` : ""}${hizCulling !== undefined ? `, hizCulling: ${JSON.stringify(Boolean(hizCulling))}` : ""}`
         : "";
+      const encodedCopy = name === "WebGLRenderer" && presetArg && webglFramebufferCopy;
+      const runtimeArg = encodedCopy ? ", webglFramebufferCopy: true" : visualWasm && presetArg
+        ? `, loadVisualWasm: () => import(${JSON.stringify(runtime)}), requireRustWasm: ${Boolean(requireRustWasm)}` : "";
       return (
         `export * from ${upstream};\n` +
         `import * as F3D_THREE from ${upstream};\n` +
         `import { ${factory}, createPMREMGeneratorClass } from ${JSON.stringify(THREE_RENDERER_URL)};\n` +
-        `export const ${name} = ${factory}(F3D_THREE, { exactBackend: F3D_THREE.${name}${presetArg} });\n` +
+        `export const ${name} = ${factory}(F3D_THREE, { exactBackend: F3D_THREE.${name}${presetArg}${runtimeArg} });\n` +
         // PMREM needs renderer internals; new-backend renderers get the
         // environment-capture substitute, any other renderer the upstream class.
         `export const PMREMGenerator = createPMREMGeneratorClass(F3D_THREE, { exactBackend: F3D_THREE.PMREMGenerator });\n`

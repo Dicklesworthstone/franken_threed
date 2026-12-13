@@ -35,10 +35,11 @@ function matrix(value) {
 
 /** Create a bounded depth map. OPAQUE/MASK caster material options match addMesh(). */
 export async function createGpuAnimationShadowMap(device, options = {}) {
-  fields(options, ["width", "height", "maxBytes", "maxDraws", "maxMeshes", "label", "clipping", "maxClippingPlanes", "textureTransforms", "alphaMaps", "alphaTextureComponent", "filter"]);
+  fields(options, ["width", "height", "arrayLayers", "maxBytes", "maxDraws", "maxMeshes", "label", "clipping", "maxClippingPlanes", "textureTransforms", "alphaMaps", "alphaTextureComponent", "filter", "hashedAlpha"]);
   const {
     width = 1024,
     height = width,
+    arrayLayers = 1,
     maxBytes = 64 * 1024 * 1024,
     maxDraws = 1024,
     maxMeshes = 1024,
@@ -48,16 +49,19 @@ export async function createGpuAnimationShadowMap(device, options = {}) {
     filter = "nearest",
   } = options;
   if (!["nearest", "linear"].includes(filter)) fail("Shadow filter must be nearest or linear");
+  if (arrayLayers !== 1 && arrayLayers !== 3) fail("Shadow arrayLayers must be 1 or 3");
   const maximum = device?.limits?.maxTextureDimension2D;
+  const maxArrayLayers = device?.limits?.maxTextureArrayLayers ?? 256;
   if (
     !Number.isSafeInteger(maximum) ||
     ![width, height].every((v) => Number.isSafeInteger(v) && v >= 1 && v <= maximum) ||
+    arrayLayers > maxArrayLayers ||
     !Number.isSafeInteger(maxBytes) ||
     maxBytes < 1 ||
     typeof label !== "string"
   )
     fail("Invalid shadow extent or byte budget");
-  const textureBytes = width * height * 4;
+  const textureBytes = width * height * 4 * arrayLayers;
   if (!Number.isSafeInteger(textureBytes) || textureBytes >= maxBytes)
     fail("Depth map exceeds byte budget", "ANIMATION_SHADOW_LIMIT");
   const renderer = await createGpuAnimationRenderer(device, {
@@ -73,21 +77,41 @@ export async function createGpuAnimationShadowMap(device, options = {}) {
     alphaTextureComponent: options.alphaTextureComponent === undefined ? 'g' : options.alphaTextureComponent,
     clipping: options.clipping === undefined ? false : options.clipping,
     maxClippingPlanes: options.maxClippingPlanes === undefined ? 8 : options.maxClippingPlanes,
+    ...(options.hashedAlpha === true ? { visualQuality: { hashedAlpha: true } } : {}),
   });
   let texture,
     view,
+    layerViews = null,
+    workingTexture = null,
+    workingView = null,
+    workingLayerViews = null,
     sampler,
     disposed = false,
     terminal = null,
     busy = false,
     snapshot = null,
-    dependencies = [];
+    dependencies = [],
+    snapshotVersion = 0;
+  const staticLayerVersions = new Int32Array(arrayLayers);
+  const workingSyncedVersions = new Int32Array(arrayLayers).fill(-1);
+  const workingHasDynamic = Array.from({ length: arrayLayers }, () => false);
+  const staticLayerDeps = Array.from({ length: arrayLayers }, () => []);
+  const dynamicLayerDeps = Array.from({ length: arrayLayers }, () => []);
   const owned = new WeakMap();
   function release() {
     renderer.dispose();
     texture?.destroy();
     texture = null;
+    layerViews = null;
+    workingTexture?.destroy();
+    workingTexture = null;
+    workingView = null;
+    workingLayerViews = null;
     dependencies = [];
+    for (let i = 0; i < arrayLayers; i++) {
+      staticLayerDeps[i] = [];
+      dynamicLayerDeps[i] = [];
+    }
     snapshot = null;
   }
   function live() {
@@ -110,9 +134,14 @@ export async function createGpuAnimationShadowMap(device, options = {}) {
     }
   }
   function current(dependency) {
-    const { gpu, version, poseVersion, world } = dependency;
-    if (gpu.disposed || gpu.failed || gpu.version !== version || gpu.poseVersion !== poseVersion)
+    const { gpu, version, poseVersion, contentUploads, contentGen, world } = dependency;
+    if (gpu.disposed || gpu.failed) return false;
+    const diag = gpu.diagnostics;
+    if (diag && diag.sharedAttributes === 0 && contentUploads !== undefined) {
+      if (diag.uploads !== contentUploads || diag.generation !== contentGen) return false;
+    } else if (gpu.version !== version || gpu.poseVersion !== poseVersion) {
       return false;
+    }
     if (world) {
       const now = gpu.worldMatrix;
       if (!now || now.length !== 16 || world.some((v, i) => v !== now[i])) return false;
@@ -126,14 +155,31 @@ export async function createGpuAnimationShadowMap(device, options = {}) {
     try {
       texture = device.createTexture({
         label,
-        size: { width, height, depthOrArrayLayers: 1 },
+        size: { width, height, depthOrArrayLayers: arrayLayers },
         dimension: "2d",
         format: "depth32float",
         sampleCount: 1,
         mipLevelCount: 1,
-        usage: 4 | 16,
+        usage: arrayLayers > 1 ? (1 | 2 | 4 | 16) : (4 | 16),
       });
-      view = texture.createView({ dimension: "2d", aspect: "depth-only" });
+      if (arrayLayers > 1) {
+        view = texture.createView({
+          dimension: "2d-array",
+          aspect: "depth-only",
+          baseArrayLayer: 0,
+          arrayLayerCount: arrayLayers,
+        });
+        layerViews = Array.from({ length: arrayLayers }, (_, i) =>
+          texture.createView({
+            dimension: "2d",
+            aspect: "depth-only",
+            baseArrayLayer: i,
+            arrayLayerCount: 1,
+          }),
+        );
+      } else {
+        view = texture.createView({ dimension: "2d", aspect: "depth-only" });
+      }
       sampler = device.createSampler({
         label,
         compare: "less-equal",
@@ -171,14 +217,83 @@ export async function createGpuAnimationShadowMap(device, options = {}) {
     })
     .catch(() => {});
 
+  function prepareDraws(list, depOut) {
+    if (!Array.isArray(list) || list.length > maxDraws) fail("Invalid caster draw list");
+    return list.map((value) => {
+      const input = owned.has(value) ? { mesh: value } : value;
+      fields(input, ["mesh", "worldMatrix", "baseColor", "first", "count", "uvTransform", "alphaCutoff", "hashedAlphaFrame", "clippingPlanes", "clipIntersection", "mapTransforms"]);
+      const record = owned.get(input.mesh);
+      if (!record || record.mesh.disposed) fail("Caster does not belong to this live map");
+      const { gpu, mesh } = record,
+        world = matrix(input.worldMatrix ?? gpu.worldMatrix);
+      const diag = gpu.diagnostics;
+      depOut.push({
+        gpu,
+        version: gpu.version,
+        poseVersion: gpu.poseVersion,
+        contentUploads: diag && diag.sharedAttributes === 0 ? diag.uploads : undefined,
+        contentGen: diag && diag.sharedAttributes === 0 ? diag.generation : undefined,
+        world: input.worldMatrix === undefined ? world : null,
+      });
+      const draw = { mesh, worldMatrix: world };
+      for (const key of ["baseColor", "uvTransform"])
+        if (input[key] !== undefined) {
+          const values = input[key];
+          if (
+            (!Array.isArray(values) && !ArrayBuffer.isView(values)) ||
+            (ArrayBuffer.isView(values) &&
+              (!(values.buffer instanceof ArrayBuffer) || values.buffer.resizable))
+          )
+            fail(`Invalid ${key} storage`);
+          draw[key] = Array.from(values);
+        }
+      for (const key of ["first", "count", "alphaCutoff", "hashedAlphaFrame", "clippingPlanes", "clipIntersection", "mapTransforms"])
+        if (input[key] !== undefined) draw[key] = input[key];
+      return draw;
+    });
+  }
+  function ensureWorkingTexture() {
+    if (workingTexture) return;
+    const needed = renderer.allocatedBytes + textureBytes * 2;
+    if (needed > maxBytes)
+      fail("Working shadow depth array exceeds byte budget", "ANIMATION_SHADOW_LIMIT");
+    workingTexture = device.createTexture({
+      label: `${label}/working`,
+      size: { width, height, depthOrArrayLayers: arrayLayers },
+      dimension: "2d",
+      format: "depth32float",
+      sampleCount: 1,
+      mipLevelCount: 1,
+      usage: 2 | 4 | 16,
+    });
+    workingView = workingTexture.createView({
+      dimension: "2d-array",
+      aspect: "depth-only",
+      baseArrayLayer: 0,
+      arrayLayerCount: arrayLayers,
+    });
+    workingLayerViews = Array.from({ length: arrayLayers }, (_, i) =>
+      workingTexture.createView({
+        dimension: "2d",
+        aspect: "depth-only",
+        baseArrayLayer: i,
+        arrayLayerCount: 1,
+      }),
+    );
+  }
+
   const shadow = Object.freeze({
     width,
     height,
+    arrayLayers,
+    get workingAtlasAllocated() {
+      return workingTexture !== null;
+    },
     get version() {
-      return renderer.version;
+      return Math.max(renderer.version, snapshotVersion);
     },
     get allocatedBytes() {
-      return renderer.allocatedBytes + (texture ? textureBytes : 0);
+      return renderer.allocatedBytes + (texture ? textureBytes : 0) + (workingTexture ? textureBytes : 0);
     },
     get disposed() {
       return disposed;
@@ -227,54 +342,136 @@ export async function createGpuAnimationShadowMap(device, options = {}) {
         if (cascades && (cascades.length < 1 || cascades.length > 4)) fail("Expected one to four cascades");
         const viewProjection = matrix(cascades ? cascades[0].viewProjection : frame.viewProjection),
           list = frame.draws;
-        if (!Array.isArray(list) || list.length > maxDraws) fail("Invalid caster draw list");
+        if (arrayLayers !== 1) fail("Use renderLayers() for multi-layer depth-array shadow maps");
         const nextDependencies = [],
-          draws = list.map((value) => {
-            const input = owned.has(value) ? { mesh: value } : value;
-            fields(input, ["mesh", "worldMatrix", "baseColor", "first", "count", "uvTransform", "alphaCutoff", "clippingPlanes", "clipIntersection", "mapTransforms"]);
-            const record = owned.get(input.mesh);
-            if (!record || record.mesh.disposed) fail("Caster does not belong to this live map");
-            const { gpu, mesh } = record,
-              world = matrix(input.worldMatrix ?? gpu.worldMatrix);
-            nextDependencies.push({
-              gpu,
-              version: gpu.version,
-              poseVersion: gpu.poseVersion,
-              world: input.worldMatrix === undefined ? world : null,
-            });
-            const draw = { mesh, worldMatrix: world };
-            for (const key of ["baseColor", "uvTransform"])
-              if (input[key] !== undefined) {
-                const values = input[key];
-                if (
-                  (!Array.isArray(values) && !ArrayBuffer.isView(values)) ||
-                  (ArrayBuffer.isView(values) &&
-                    (!(values.buffer instanceof ArrayBuffer) || values.buffer.resizable))
-                )
-                  fail(`Invalid ${key} storage`);
-                draw[key] = Array.from(values);
-              }
-            // Keep per-draw MASK thresholds live, just like the color pass.
-            // The renderer validates MASK applicability and the [0,1] range
-            // before any GPU writes; do not freeze the registration-time value.
-            for (const key of ["first", "count", "alphaCutoff", "clippingPlanes", "clipIntersection", "mapTransforms"])
-              if (input[key] !== undefined) draw[key] = input[key];
-            return draw;
-          });
+          draws = prepareDraws(list, nextDependencies);
         if (!nextDependencies.every(current))
           fail("Caster changed during shadow preparation", "ANIMATION_SHADOW_STALE");
         if (!cascades) renderer.render({ depthView: view, viewProjection, draws, clearDepth: 1 });
         else cascades.forEach((c, i) => renderer.render({ depthView: view, viewProjection: c.viewProjection, draws, clearDepth: 1,
           depthLoadOp: i === 0 ? "clear" : "load", viewport: [...c.viewport, 0, 1] }));
         dependencies = nextDependencies;
+        snapshotVersion = Math.max(snapshotVersion + 1, renderer.version);
         snapshot = Object.freeze({
           view,
           sampler,
           viewProjection: Object.freeze(viewProjection),
           width,
           height,
-          version: renderer.version,
+          arrayLayers: 1,
+          viewDimension: "2d",
+          version: snapshotVersion,
         });
+        return shadow;
+      });
+    },
+    /**
+     * Render a 3-layer `texture_depth_2d_array` frame with split static/dynamic
+     * caching and lazy `workingTexture` allocation.
+     *
+     * When all `dynamicDraws` are empty, samples `staticTexture` directly with
+     * zero `workingTexture` allocation and zero copies.
+     */
+    renderLayers(frame) {
+      return exclusive(() => {
+        if (arrayLayers <= 1) fail("renderLayers() requires arrayLayers > 1");
+        fields(frame, ["layers"]);
+        if (!Array.isArray(frame.layers) || frame.layers.length !== arrayLayers)
+          fail(`Expected exactly ${arrayLayers} layer descriptors`);
+        const parsed = frame.layers.map((layer, index) => {
+          fields(layer, ["viewProjection", "rebuildStatic", "staticDraws", "dynamicDraws"]);
+          const vp = matrix(layer.viewProjection);
+          if (typeof layer.rebuildStatic !== "boolean")
+            fail("Layer rebuildStatic must be boolean");
+          const sDeps = [];
+          const sDraws = layer.rebuildStatic ? prepareDraws(layer.staticDraws ?? [], sDeps) : null;
+          const dDeps = [];
+          const dDraws = prepareDraws(layer.dynamicDraws ?? [], dDeps);
+          return { index, vp, rebuildStatic: layer.rebuildStatic, sDraws, sDeps, dDraws, dDeps };
+        });
+        for (const p of parsed) {
+          if (p.rebuildStatic && !p.sDeps.every(current))
+            fail("Static caster changed during shadow preparation", "ANIMATION_SHADOW_STALE");
+          if (!p.dDeps.every(current))
+            fail("Dynamic caster changed during shadow preparation", "ANIMATION_SHADOW_STALE");
+        }
+        let anyGpuWork = false;
+        for (const p of parsed) {
+          if (p.rebuildStatic || staticLayerVersions[p.index] === 0) {
+            renderer.render({
+              depthView: layerViews[p.index],
+              viewProjection: p.vp,
+              draws: p.sDraws ?? [],
+              clearDepth: 1,
+              depthLoadOp: "clear",
+            });
+            staticLayerVersions[p.index]++;
+            staticLayerDeps[p.index] = p.sDeps;
+            anyGpuWork = true;
+          }
+          dynamicLayerDeps[p.index] = p.dDeps;
+        }
+        const anyDynamic = parsed.some((p) => p.dDraws.length > 0);
+        let activeView = view;
+        if (anyDynamic) {
+          ensureWorkingTexture();
+          const layersToCopy = [];
+          for (const p of parsed) {
+            const idx = p.index;
+            if (
+              p.dDraws.length > 0 ||
+              workingHasDynamic[idx] ||
+              workingSyncedVersions[idx] !== staticLayerVersions[idx]
+            ) {
+              layersToCopy.push(idx);
+            }
+          }
+          if (layersToCopy.length > 0) {
+            const encoder = device.createCommandEncoder({ label: `${label}/static-to-working` });
+            for (const idx of layersToCopy) {
+              encoder.copyTextureToTexture(
+                { texture, origin: { x: 0, y: 0, z: idx } },
+                { texture: workingTexture, origin: { x: 0, y: 0, z: idx } },
+                { width, height, depthOrArrayLayers: 1 },
+              );
+              workingSyncedVersions[idx] = staticLayerVersions[idx];
+              workingHasDynamic[idx] = parsed[idx].dDraws.length > 0;
+            }
+            device.queue.submit([encoder.finish()]);
+            anyGpuWork = true;
+          }
+          for (const p of parsed) {
+            if (p.dDraws.length > 0) {
+              renderer.render({
+                depthView: workingLayerViews[p.index],
+                viewProjection: p.vp,
+                draws: p.dDraws,
+                clearDepth: 1,
+                depthLoadOp: "load",
+              });
+              anyGpuWork = true;
+            }
+          }
+          activeView = workingView;
+        }
+        dependencies = [];
+        for (let i = 0; i < arrayLayers; i++) {
+          for (const dep of staticLayerDeps[i]) dependencies.push(dep);
+          for (const dep of dynamicLayerDeps[i]) dependencies.push(dep);
+        }
+        if (anyGpuWork || !snapshot || snapshot.view !== activeView) {
+          snapshotVersion = Math.max(snapshotVersion + 1, renderer.version);
+          snapshot = Object.freeze({
+            view: activeView,
+            sampler,
+            viewProjection: Object.freeze(parsed[0].vp),
+            width,
+            height,
+            arrayLayers,
+            viewDimension: "2d-array",
+            version: snapshotVersion,
+          });
+        }
         return shadow;
       });
     },

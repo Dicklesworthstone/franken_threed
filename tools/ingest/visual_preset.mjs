@@ -20,6 +20,345 @@ export class F3DVisualPresetError extends Error {
 }
 
 export const VISUAL_PRESET_NAMES = Object.freeze(["parity", "studio", "cinematic"]);
+export const VISUAL_STAGING_MODES = Object.freeze(["none", "shadows", "full", "ground"]);
+export const VISUAL_IDLE_REFINE_MODES = Object.freeze(["auto", "off"]);
+export const AGX_LOOK_MODES = Object.freeze(["none", "medium-high", "punchy"]);
+export const AGX_LOOK_PARAMS = Object.freeze({
+  none: Object.freeze({ code: 0, slope: 1.0, power: 1.0, saturation: 1.0 }),
+  "medium-high": Object.freeze({ code: 1, slope: 1.0, power: 1.10, saturation: 1.10 }),
+  punchy: Object.freeze({ code: 2, slope: 1.0, power: 1.28, saturation: 1.25 }),
+});
+
+/**
+ * Resolves and validates an AgX creative AscCDL look (`"none" | "medium-high" | "punchy"`).
+ * Strictly `"none"` under `--visual-preset parity`.
+ */
+export function resolveAgxLook(look, presetOrName = "parity") {
+  const preset = typeof presetOrName === "object" && presetOrName !== null
+    ? presetOrName
+    : resolveVisualPreset(presetOrName);
+  if (look === undefined || look === null || look === "") {
+    return preset.isParity ? "none" : (preset.output?.agxLook ?? "none");
+  }
+  const normalized = String(look).trim().toLowerCase();
+  if (!AGX_LOOK_MODES.includes(normalized)) {
+    throw new RangeError(
+      `Unknown AgX look "${look}". Expected one of: ${AGX_LOOK_MODES.join(", ")}`,
+    );
+  }
+  return preset.isParity ? "none" : normalized;
+}
+
+/**
+ * Pure reference Blender 4.x AgX AscCDL look transform applied in AgX display-gamma
+ * `[0, 1]` space right after the outset matrix and before `pow(..., 2.2)`.
+ * Preserves black (`0 -> 0`) and peak white (`1 -> 1`) strictly monotonically.
+ */
+export function applyAgxCdlLook(rgb, look = "none") {
+  const p = AGX_LOOK_PARAMS[look] ?? AGX_LOOK_PARAMS.none;
+  if (p.code === 0) return [rgb[0], rgb[1], rgb[2]];
+  const c0 = Math.max(0, Math.min(1, rgb[0] * p.slope));
+  const c1 = Math.max(0, Math.min(1, rgb[1] * p.slope));
+  const c2 = Math.max(0, Math.min(1, rgb[2] * p.slope));
+  const p0 = Math.pow(c0, p.power);
+  const p1 = Math.pow(c1, p.power);
+  const p2 = Math.pow(c2, p.power);
+  const luma = 0.2126 * p0 + 0.7152 * p1 + 0.0722 * p2;
+  return [
+    Math.max(0, Math.min(1, luma + (p0 - luma) * p.saturation)),
+    Math.max(0, Math.min(1, luma + (p1 - luma) * p.saturation)),
+    Math.max(0, Math.min(1, luma + (p2 - luma) * p.saturation)),
+  ];
+}
+export const AUTO_IBL_MODES = Object.freeze([
+  "auto",
+  "none",
+  "studio-softbox",
+  "sky-dome",
+  "twilight",
+  "nocturnal",
+]);
+
+function smoothstepLaw(edge0, edge1, x) {
+  if (edge1 === edge0) return x < edge0 ? 0 : 1;
+  const t = Math.max(0, Math.min(1, (x - edge0) / (edge1 - edge0)));
+  return t * t * (3 - 2 * t);
+}
+
+/**
+ * Continuous Energy & Nocturnal Low-Key Law (F3D-VQ2.10):
+ * Smoothly parameterizes outdoor Hillaire sky vs. studio softbox fill, nocturnal
+ * low-key floor (`0.08–0.20`), and auto-exposure `maxExposure` moderation from
+ * continuous scene lighting measurements — zero brittle threshold cutoffs!
+ *
+ * All output intensities are explicitly tagged `calibration: 'heuristic-non-photometric'`.
+ * Optional atmospheric sun-color tinting stays strictly OFF by default (`tintSunColor: false`).
+ */
+export function evaluateContinuousLightingLaw(
+  summary = {},
+  {
+    autoIblOverride = "auto",
+    presetName = "studio",
+    hasUserBackground = false,
+    isCompositedAlpha = false,
+    skyBackdrop = false,
+    tintSunColor = false,
+  } = {},
+) {
+  const mode = AUTO_IBL_MODES.includes(autoIblOverride) ? autoIblOverride : "auto";
+  const sunIrradiance = Math.max(0, Number.isFinite(summary.sunIrradiance) ? summary.sunIrradiance : 0);
+  const sunElevation = Math.max(-1, Math.min(1, Number.isFinite(summary.sunElevation) ? summary.sunElevation : 0.5));
+  const backgroundLuma = Math.max(0, Number.isFinite(summary.backgroundLuma) ? summary.backgroundLuma : 0);
+  const punctualEmissiveEnergy = Math.max(0, Number.isFinite(summary.punctualEmissiveEnergy) ? summary.punctualEmissiveEnergy : 0);
+
+  if (mode === "none") {
+    return Object.freeze({
+      mode: "none",
+      skyWeight: 0,
+      twilightFactor: 0,
+      nocturnalFactor: 0,
+      iblIntensity: 0,
+      maxExposure: 3.0,
+      paintSkyBackdrop: false,
+      skyBackdropGain: 0,
+      tintSunColor: false,
+      calibration: "heuristic-non-photometric",
+    });
+  }
+
+  const sunEnergyCue = smoothstepLaw(0.04, 0.85, sunIrradiance);
+  const dayElevationCue = smoothstepLaw(-0.18, 0.28, sunElevation);
+  const dayStrength = sunEnergyCue * dayElevationCue;
+  const bgStrength = smoothstepLaw(0.025, 0.32, backgroundLuma);
+  const darkness = (1.0 - dayStrength) * (1.0 - bgStrength);
+  const totalEnergy = sunIrradiance + backgroundLuma + punctualEmissiveEnergy + 0.04;
+  const punctualRatio = punctualEmissiveEnergy / totalEnergy;
+  const punctualCue = smoothstepLaw(0.06, 0.70, punctualRatio);
+
+  let nocturnalFactor = Math.max(
+    0,
+    Math.min(
+      1,
+      darkness *
+        (0.55 + 0.45 * punctualCue) *
+        smoothstepLaw(0.02, 0.25, punctualEmissiveEnergy + (1.0 - dayStrength) * (1.0 - bgStrength) * 0.25),
+    ),
+  );
+  let twilightFactor = smoothstepLaw(-0.20, 0.02, sunElevation) * (1.0 - smoothstepLaw(0.08, 0.36, sunElevation)) * sunEnergyCue;
+  let skyWeight = presetName === "cinematic"
+    ? 0.25 + 0.75 * smoothstepLaw(0.04, 0.60, sunIrradiance)
+    : 0.0;
+
+  if (mode === "nocturnal") {
+    nocturnalFactor = 1.0;
+    twilightFactor = 0.0;
+    skyWeight = presetName === "cinematic" ? 0.5 : 0.0;
+  } else if (mode === "twilight") {
+    twilightFactor = 1.0;
+    nocturnalFactor = Math.min(nocturnalFactor, 0.35);
+    skyWeight = 1.0;
+  } else if (mode === "sky-dome") {
+    skyWeight = 1.0;
+  } else if (mode === "studio-softbox") {
+    skyWeight = 0.0;
+  }
+
+  const nocturnalIblFloor = 0.14;
+  const iblIntensity = 1.0 + (nocturnalIblFloor - 1.0) * nocturnalFactor;
+  const maxExposure = 3.0 + (1.25 - 3.0) * nocturnalFactor;
+
+  const wantsAtmosphereBackdrop = presetName === "cinematic" || skyBackdrop === true || mode === "sky-dome" || mode === "twilight";
+  const paintSkyBackdrop = Boolean(!hasUserBackground && !isCompositedAlpha && wantsAtmosphereBackdrop);
+  const skyBackdropGain = paintSkyBackdrop ? (1.0 + (0.045 - 1.0) * nocturnalFactor) : 0.0;
+
+  return Object.freeze({
+    mode,
+    skyWeight: +skyWeight.toFixed(6),
+    twilightFactor: +twilightFactor.toFixed(6),
+    nocturnalFactor: +nocturnalFactor.toFixed(6),
+    iblIntensity: +iblIntensity.toFixed(6),
+    maxExposure: +maxExposure.toFixed(6),
+    paintSkyBackdrop,
+    skyBackdropGain: +skyBackdropGain.toFixed(6),
+    tintSunColor: Boolean(tintSunColor),
+    calibration: "heuristic-non-photometric",
+  });
+}
+
+/**
+ * Resolves and validates a `--visual-staging` mode (`"none" | "shadows" | "full" | "ground"`).
+ * Strictly `"none"` under `--visual-preset parity`; defaults to `"full"` under
+ * `"studio"` and `"cinematic"`. `"ground"` is strictly opt-in (`isParity: false`).
+ */
+export function resolveVisualStaging(mode, presetOrName = "parity") {
+  const preset = typeof presetOrName === "object" && presetOrName !== null
+    ? presetOrName
+    : resolveVisualPreset(presetOrName);
+  if (mode === undefined || mode === null || mode === "") {
+    return preset.isParity ? "none" : (preset.staging?.mode ?? "full");
+  }
+  const normalized = String(mode).trim().toLowerCase();
+  if (!VISUAL_STAGING_MODES.includes(normalized)) {
+    throw new RangeError(
+      `Unknown visual staging mode "${mode}". Expected one of: ${VISUAL_STAGING_MODES.join(", ")}`,
+    );
+  }
+  return preset.isParity ? "none" : normalized;
+}
+
+/**
+ * Resolves and validates an explicit opt-in focal-aperture HDR Bokeh DoF option (`F3D-VQ2.25`).
+ * Strictly `null` (dormant) by default and strictly `null` under `--visual-preset parity`.
+ * Never enables heuristic auto-focus: requires explicit finite `focusDistance > 0.05`.
+ */
+export function resolveVisualDofOption(dof, presetOrName = "parity") {
+  const preset = typeof presetOrName === "object" && presetOrName !== null
+    ? presetOrName
+    : resolveVisualPreset(presetOrName);
+  if (dof === undefined || dof === null || dof === false) return null;
+  if (typeof dof !== "object" || Array.isArray(dof)) {
+    throw new TypeError("F3D_DOF_INVALID: dof option must be an object or null");
+  }
+  const focusDistance = Number(dof.focusDistance);
+  const fStop = dof.fStop !== undefined && dof.fStop !== null ? Number(dof.fStop) : 2.8;
+  const focalLengthMm = dof.focalLengthMm !== undefined && dof.focalLengthMm !== null ? Number(dof.focalLengthMm) : 50;
+  const sensorHeightMm = dof.sensorHeightMm !== undefined && dof.sensorHeightMm !== null ? Number(dof.sensorHeightMm) : 24;
+  const maxCocPx = dof.maxCocPx !== undefined && dof.maxCocPx !== null ? Number(dof.maxCocPx) : 12;
+  const enabled = dof.enabled !== false;
+  if (!enabled) return null;
+  if (!Number.isFinite(focusDistance) || focusDistance <= 0.05) {
+    throw new RangeError(`F3D_DOF_FOCUS_INVALID: dof.focusDistance must be a finite number > 0.05, got ${dof.focusDistance}`);
+  }
+  if (!Number.isFinite(fStop) || fStop < 0.7 || fStop > 32) {
+    throw new RangeError(`F3D_DOF_FSTOP_INVALID: dof.fStop must be in [0.7, 32], got ${dof.fStop}`);
+  }
+  if (!Number.isFinite(focalLengthMm) || focalLengthMm < 10 || focalLengthMm > 400) {
+    throw new RangeError(`F3D_DOF_FOCAL_INVALID: dof.focalLengthMm must be in [10, 400], got ${dof.focalLengthMm}`);
+  }
+  if (!Number.isFinite(sensorHeightMm) || sensorHeightMm < 8 || sensorHeightMm > 70) {
+    throw new RangeError(`F3D_DOF_SENSOR_INVALID: dof.sensorHeightMm must be in [8, 70], got ${dof.sensorHeightMm}`);
+  }
+  if (!Number.isFinite(maxCocPx) || maxCocPx < 2 || maxCocPx > 24) {
+    throw new RangeError(`F3D_DOF_MAXCOC_INVALID: dof.maxCocPx must be in [2, 24], got ${dof.maxCocPx}`);
+  }
+  if (preset.isParity) return null;
+  return Object.freeze({
+    enabled: true,
+    focusDistance,
+    fStop,
+    focalLengthMm,
+    sensorHeightMm,
+    maxCocPx,
+  });
+}
+
+/**
+ * Resolves and validates a sub-native TSR internal render scale (`F3D-VQ2.13`).
+ * Strictly `1.0` under `--visual-preset parity`; admits `[0.5, 1.0]` under `studio`/`cinematic`.
+ */
+export function resolveRenderScale(scale, presetOrName = "parity") {
+  const preset = typeof presetOrName === "object" && presetOrName !== null
+    ? presetOrName
+    : resolveVisualPreset(presetOrName);
+  if (scale === undefined || scale === null || scale === "") {
+    return preset.isParity ? 1.0 : (preset.taa?.renderScale ?? 1.0);
+  }
+  const num = Number(scale);
+  if (!Number.isFinite(num) || num < 0.5 || num > 1.0) {
+    throw new RangeError(`F3D_RENDER_SCALE_INVALID: renderScale must be in [0.5, 1.0], got ${scale}`);
+  }
+  return preset.isParity ? 1.0 : num;
+}
+
+/**
+ * Resolves `--visual-idle-refine <auto|off>` (`F3D-VQ2.14`).
+ * Strictly `false` under `--visual-preset parity` or explicit `'off'`/`false`.
+ * Defaults to `true` under opt-in `studio` / `cinematic` presets.
+ */
+export function resolveVisualIdleRefine(mode, presetOrName = "parity") {
+  const preset = typeof presetOrName === "object" && presetOrName !== null
+    ? presetOrName
+    : resolveVisualPreset(presetOrName);
+  if (mode === undefined || mode === null || mode === "") {
+    return !preset.isParity;
+  }
+  if (typeof mode === "boolean") {
+    return preset.isParity ? false : mode;
+  }
+  const normalized = String(mode).trim().toLowerCase();
+  if (normalized === "auto" || normalized === "on" || normalized === "true") {
+    return !preset.isParity;
+  }
+  if (normalized === "off" || normalized === "false" || normalized === "none") {
+    return false;
+  }
+  throw new RangeError(
+    `F3D_IDLE_REFINE_INVALID: Unknown visual idle-refine mode "${mode}". Expected one of: ${VISUAL_IDLE_REFINE_MODES.join(", ")}`,
+  );
+}
+
+/**
+ * Automatic negative texture mip-LOD bias for sub-native TSR (`F3D-VQ2.13`):
+ * `log2(inW / outW)` clamped to `[-2.0, 0.0]`, returning `0.0` at native `1.0x`.
+ */
+export function computeSubNativeMipLodBias(inWidth, outWidth) {
+  if (!Number.isFinite(inWidth) || !Number.isFinite(outWidth) || inWidth <= 0 || outWidth <= 0 || inWidth >= outWidth) {
+    return 0.0;
+  }
+  return Math.max(-2.0, Math.min(0.0, Math.log2(inWidth / outWidth)));
+}
+
+/**
+ * Computes strictly clamped UV bounds `[0.5 / tex, (active - 0.5) / tex]` for a pre-allocated
+ * backing texture so bilinear fetches never leak stale border padding at any scale or odd dimension.
+ */
+export function computeClampedActiveRect(activeW, activeH, texW, texH) {
+  const tw = Math.max(1, Math.floor(texW));
+  const th = Math.max(1, Math.floor(texH));
+  const aw = Math.max(1, Math.min(tw, Math.floor(activeW)));
+  const ah = Math.max(1, Math.min(th, Math.floor(activeH)));
+  return Object.freeze({
+    activeW: aw,
+    activeH: ah,
+    texW: tw,
+    texH: th,
+    uMin: 0.5 / tw,
+    vMin: 0.5 / th,
+    uMax: (aw - 0.5) / tw,
+    vMax: (ah - 0.5) / th,
+    uScale: aw / tw,
+    vScale: ah / th,
+  });
+}
+
+/**
+ * Exact internal Reversed-Z projection (`[near..far] -> [1.0..0.0]`) for perspective and orthographic cameras.
+ */
+export function projectReversedZDepth(linearZ, near, far, orthographic = false) {
+  const n = Math.max(near, 1e-6);
+  const f = Math.max(far, n + 1e-6);
+  const z = Math.max(n, Math.min(f, linearZ));
+  if (orthographic) {
+    return (f - z) / (f - n);
+  }
+  // Standard WebGPU forward-Z: d_fwd = (f * (z - n)) / (z * (f - n))
+  // Reversed-Z: d_rev = 1 - d_fwd = (n * (f - z)) / (z * (f - n))
+  return (n * (f - z)) / (z * (f - n));
+}
+
+/**
+ * Exact inverse of `projectReversedZDepth` matching WGSL depth linearization (`[1.0..0.0] -> [near..far]`).
+ */
+export function unprojectReversedZDepth(ndcZ, near, far, orthographic = false) {
+  const n = Math.max(near, 1e-6);
+  const f = Math.max(far, n + 1e-6);
+  const d = Math.max(0.0, Math.min(1.0, ndcZ));
+  if (orthographic) {
+    return f - d * (f - n);
+  }
+  const dFwd = 1.0 - d;
+  return (n * f) / Math.max(f - dFwd * (f - n), 1e-12);
+}
 
 /**
  * Exact W3C CSS Color 4 linear sRGB (Rec.709) -> linear Display-P3 3x3 matrix,
@@ -38,6 +377,7 @@ const PRESETS = Object.freeze({
     allowParityBenchmarkClaim: true,
     output: Object.freeze({
       toneMappingOverride: null,
+      agxLook: "none",
       dither: "none",
       preferDisplayP3: false,
       preferExtendedHdr: false,
@@ -50,6 +390,10 @@ const PRESETS = Object.freeze({
       maxExposure: 1.0,
       speedUp: 1.0,
       speedDown: 1.0,
+      centerWeighted: false,
+      highlightCap: false,
+      localExposure: false,
+      localExposureStrength: 0.0,
     }),
     bloom: Object.freeze({
       mode: "separable-box",
@@ -73,6 +417,10 @@ const PRESETS = Object.freeze({
       specularAAVariance: 0.0,
       specularAAThreshold: 0.0,
       multiScattering: "source",
+      diffuseModel: "lambert",
+      horizonSpecularOcclusion: false,
+      hashedAlpha: false,
+      shadowTerminatorOffset: 0.0,
     }),
     ao: Object.freeze({
       mode: "none",
@@ -86,6 +434,8 @@ const PRESETS = Object.freeze({
       autoIbl: "none",
       autoIblIntensity: 0.0,
       scattering: "single",
+      foldFlatAmbient: false,
+      indirectAlbedoCap: 1.0,
     }),
     textures: Object.freeze({
       minAnisotropy: 1,
@@ -93,6 +443,8 @@ const PRESETS = Object.freeze({
     taa: Object.freeze({ enabled: false, rcasSharpness: 2.0, renderScale: 1.0 }),
     ssr: Object.freeze({ enabled: false, maxRoughness: 0.0 }),
     atmosphere: Object.freeze({ enabled: false, froxelFog: false }),
+    gi: Object.freeze({ enabled: false, mode: "none", probeGrid: null }),
+    staging: Object.freeze({ mode: "none" }),
   }),
   studio: Object.freeze({
     name: "studio",
@@ -100,6 +452,7 @@ const PRESETS = Object.freeze({
     allowParityBenchmarkClaim: false,
     output: Object.freeze({
       toneMappingOverride: "agx",
+      agxLook: "medium-high",
       dither: "blue-noise-triangular",
       preferDisplayP3: true,
       preferExtendedHdr: true,
@@ -112,6 +465,12 @@ const PRESETS = Object.freeze({
       maxExposure: 3.0,
       speedUp: 2.0,
       speedDown: 4.0,
+      lowPercent: 0.45,
+      highPercent: 0.95,
+      centerWeighted: true,
+      highlightCap: true,
+      localExposure: true,
+      localExposureStrength: 0.35,
     }),
     bloom: Object.freeze({
       mode: "dual-kawase-karis",
@@ -135,6 +494,10 @@ const PRESETS = Object.freeze({
       specularAAVariance: 0.15,
       specularAAThreshold: 0.18,
       multiScattering: "multiple",
+      diffuseModel: "eon",
+      horizonSpecularOcclusion: true,
+      hashedAlpha: true,
+      shadowTerminatorOffset: 1.5,
     }),
     ao: Object.freeze({
       mode: "xegtao",
@@ -150,6 +513,8 @@ const PRESETS = Object.freeze({
       autoIbl: "studio-softbox",
       autoIblIntensity: 1.0,
       scattering: "multiple",
+      foldFlatAmbient: true,
+      indirectAlbedoCap: 0.85,
     }),
     textures: Object.freeze({
       minAnisotropy: 8,
@@ -157,6 +522,8 @@ const PRESETS = Object.freeze({
     taa: Object.freeze({ enabled: true, rcasSharpness: 0.35, renderScale: 1.0 }),
     ssr: Object.freeze({ enabled: true, maxRoughness: 0.55 }),
     atmosphere: Object.freeze({ enabled: false, froxelFog: false }),
+    gi: Object.freeze({ enabled: true, mode: "raster-minicube-probes", probeGrid: Object.freeze([8, 4, 8]) }),
+    staging: Object.freeze({ mode: "full" }),
   }),
   cinematic: Object.freeze({
     name: "cinematic",
@@ -164,6 +531,7 @@ const PRESETS = Object.freeze({
     allowParityBenchmarkClaim: false,
     output: Object.freeze({
       toneMappingOverride: "agx",
+      agxLook: "punchy",
       dither: "blue-noise-triangular",
       preferDisplayP3: true,
       preferExtendedHdr: true,
@@ -176,9 +544,16 @@ const PRESETS = Object.freeze({
       maxExposure: 3.0,
       speedUp: 2.0,
       speedDown: 4.0,
+      lowPercent: 0.45,
+      highPercent: 0.95,
+      centerWeighted: true,
+      highlightCap: true,
+      localExposure: true,
+      localExposureStrength: 0.55,
     }),
     bloom: Object.freeze({
       mode: "dual-kawase-karis",
+      canvasMode: "exponential-halo",
       karisWeighting: true,
       threshold: 0.9,
       softKnee: 0.6,
@@ -199,6 +574,10 @@ const PRESETS = Object.freeze({
       specularAAVariance: 0.2,
       specularAAThreshold: 0.2,
       multiScattering: "multiple",
+      diffuseModel: "eon",
+      horizonSpecularOcclusion: true,
+      hashedAlpha: true,
+      shadowTerminatorOffset: 1.5,
     }),
     ao: Object.freeze({
       mode: "xegtao",
@@ -214,6 +593,8 @@ const PRESETS = Object.freeze({
       autoIbl: "sky-dome",
       autoIblIntensity: 1.0,
       scattering: "multiple",
+      foldFlatAmbient: true,
+      indirectAlbedoCap: 0.85,
     }),
     textures: Object.freeze({
       minAnisotropy: 16,
@@ -221,6 +602,8 @@ const PRESETS = Object.freeze({
     taa: Object.freeze({ enabled: true, rcasSharpness: 0.2, renderScale: 1.0 }),
     ssr: Object.freeze({ enabled: true, maxRoughness: 0.65 }),
     atmosphere: Object.freeze({ enabled: true, froxelFog: true }),
+    gi: Object.freeze({ enabled: true, mode: "raster-minicube-probes", probeGrid: Object.freeze([8, 8, 8]) }),
+    staging: Object.freeze({ mode: "full" }),
   }),
 });
 
@@ -255,14 +638,22 @@ export function visualPresetProvenance(presetOrName = "parity") {
     allowParityBenchmarkClaim: preset.allowParityBenchmarkClaim,
     dither: preset.output.dither,
     bloomMode: preset.bloom.mode,
+    ...(preset.bloom.canvasMode ? {canvasBloomMode: preset.bloom.canvasMode} : {}),
     shadowFilter: preset.shadows.filter,
     specularAA: preset.material.specularAA,
     multiScattering: preset.material.multiScattering,
+    diffuseModel: preset.material.diffuseModel,
+    horizonSpecularOcclusion: preset.material.horizonSpecularOcclusion,
     aoMode: preset.ao.mode,
     ssgi: preset.ao.ssgi === true,
     autoIbl: preset.environment.autoIbl,
+    foldFlatAmbient: preset.environment.foldFlatAmbient,
+    indirectAlbedoCap: preset.environment.indirectAlbedoCap,
     minAnisotropy: preset.textures.minAnisotropy,
     autoExposure: preset.exposure.auto,
+    centerWeightedExposure: preset.exposure.centerWeighted,
+    localExposure: preset.exposure.localExposure,
+    agxLook: preset.output.agxLook,
   });
 }
 

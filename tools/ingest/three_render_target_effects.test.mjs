@@ -98,6 +98,14 @@ test('one-texel backing does not admit negative, fractional or non-finite source
   }
 });
 
+test('fractional >= 1 target extents (e.g. half odd viewport or fractional DPR) truncate toward zero like WebGL/WebGPU', t => {
+  const f = fixture(t);
+  f.target.setSize(400, 228.5);
+  const entry = f.owner.ensure(f.owner.capture(f.target));
+  assert.deepEqual([entry.shape.width, entry.shape.height], [400, 228]);
+  assert.deepEqual([entry.storage.diagnostics.width, entry.storage.diagnostics.height], [400, 228]);
+});
+
 test('same-size explicit effect disposal invalidates its accepted generation inside a scope', t => {
   const f = fixture(t), entry = f.owner.capture(f.target), release = f.owner.retainGeneration(entry);
   f.owner.withNativeEffectTargets([f.target], () => f.target.dispose());

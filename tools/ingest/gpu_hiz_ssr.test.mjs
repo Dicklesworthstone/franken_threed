@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import {
   SSR_VISUAL_PRESET_POLICY,
   HIZ_SSR_COMPUTE_WGSL,
+  HIZ_SSR_HALF_RES_V15_WGSL,
+  SPD_HDR_KARIS_PYRAMID_WGSL,
   packSsrUniforms,
 } from './gpu_hiz_ssr.mjs';
 import {launchChromeWebGpuSession} from '../../tests/e2e/webgpu_renderer/chrome_gpu_verify.mjs';
@@ -248,6 +250,140 @@ test('Hi-Z SSR enforces opt-in visual preset policy and accurately reflects a br
       }
     }
     assert.ok(cyanHits >= 20, `expected orthographic mirror to reflect cyan ceiling across >=20 pixels, got ${cyanHits}`);
+  } finally {
+    await session.close();
+  }
+});
+
+test('HDR cone SSR preserves odd borders, filters distant hits and reprojects only valid history', async (t) => {
+  const session = await launchChromeWebGpuSession();
+  try {
+    const check = await session.runGpuScript((async ({device}, {hdr, ssr}) => {
+      const pipeline = (code, entryPoint) => device.createComputePipelineAsync({
+        layout: 'auto', compute: {module: device.createShaderModule({code}), entryPoint},
+      });
+      const first = await pipeline(hdr, 'main'), tail = await pipeline(hdr, 'tail');
+      const trace = await pipeline(ssr, 'main');
+      const sampler = device.createSampler({minFilter: 'linear', magFilter: 'linear', mipmapFilter: 'linear'});
+      const T = GPUTextureUsage, B = GPUBufferUsage;
+      async function run(w, h, which) {
+        const history = which === 'history', reflect = history || which === 'reset';
+        const encoder = device.createCommandEncoder();
+        const params = new Uint32Array(20), f = new Float32Array(params.buffer);
+        // Match the live canvas ray budget, depth tolerance and stride.
+        params.set([w >> 1, h >> 1, 36, 0]);
+        f.set([1, 1, 0.1, 100, 0.35, 0.65, 2, 0.12], 4);
+        params.set([history ? 5 : reflect ? 9 : 1, w, h, 6], 12);
+        f.set([w, h], 18);
+        const buffer = device.createBuffer({size: 80, usage: B.UNIFORM | B.COPY_DST});
+        device.queue.writeBuffer(buffer, 0, params);
+        function dispatch(pipe, views, x, y) {
+          const pass = encoder.beginComputePass();
+          pass.setPipeline(pipe);
+          pass.setBindGroup(0, device.createBindGroup({layout: pipe.getBindGroupLayout(0),
+            entries: [{buffer}, ...views].map((resource, binding) => ({resource, binding}))}));
+          pass.dispatchWorkgroups(x, y);
+          pass.end();
+        }
+        function input(data, width = w, height = h) {
+          const size = [width, height], depth = data instanceof Float32Array;
+          const tex = device.createTexture({size, format: depth ? 'r32float' : 'rgba16float', usage: T.TEXTURE_BINDING | T.COPY_DST});
+          device.queue.writeTexture({texture: tex}, data, {bytesPerRow: width * (depth ? 4 : 8)}, size);
+          return tex.createView();
+        }
+        const output = (mipLevelCount) => device.createTexture({size: [w >> 1, h >> 1], mipLevelCount,
+          format: 'rgba16float', usage: T.STORAGE_BINDING | T.TEXTURE_BINDING | T.COPY_SRC});
+        const mips = output(6), views = Array.from({length: 6}, (_, baseMipLevel) => mips.createView({baseMipLevel, mipLevelCount: 1}));
+        const colors = new Float16Array(w * h * 4);
+        let aux = input(new Float16Array(4), 1, 1);
+        if (which === 'white') colors.fill(1);
+        if (which === 'corner') colors.fill(1000, -4);
+        if (which === 'hot') {
+          for (let i = 0; i < colors.length; i += 4) colors.set([100, 50, 25, 1], i);
+        }
+        if (reflect) {
+          // The current emitter straddles x=128. Last frame it was 64 pixels to the left.
+          const motionOrEmission = new Float16Array(colors.length);
+          for (let i = 0; i < w * h; i++) {
+            if (history) motionOrEmission[4 * i] = 0.25;
+            if (Math.abs(i % w + 0.5 - (history ? 64 : 128)) < 1) (history ? colors : motionOrEmission)[4 * i] = 1;
+          }
+          aux = input(motionOrEmission);
+        }
+        const source = input(colors);
+        dispatch(first, [source, ...views.slice(0, 4), aux, sampler], w >> 4, h >> 4);
+        dispatch(tail, views.slice(3), w >> 6, h >> 6);
+        const texture = reflect ? output(1) : mips;
+        if (reflect) {
+          // A 45 degree mirror sends a horizontal ray into the depth step at the emitter.
+          const depth = new Float32Array(w * h), normals = new Float16Array(colors.length);
+          for (let i = 0; i < depth.length; i++) {
+            const r = [0, 0.025, 0.1, 0.2, 0.35][Math.floor(i / w / 12)] ?? 1;
+            const wall = i % w >= 128;
+            depth[i] = wall ? 1.9 : 2;
+            normals.set(wall ? [-1, 0, 0, 1] : [1, 0, 1, r], i * 4);
+          }
+          const minDepth = input(new Float32Array([1.9]), 1, 1);
+          dispatch(trace, [source, input(depth), minDepth, minDepth, input(normals), sampler,
+            texture.createView(), aux, mips.createView()], w >> 4, h >> 4);
+        }
+        const reads = Array.from({length: texture.mipLevelCount}, (_, mipLevel) => {
+          const width = w >> (mipLevel + 1), height = h >> (mipLevel + 1);
+          const pitch = Math.ceil(width / 32) * 32;
+          const dest = device.createBuffer({size: pitch * height * 8, usage: B.MAP_READ | B.COPY_DST});
+          encoder.copyTextureToBuffer({texture, mipLevel}, {buffer: dest, bytesPerRow: pitch * 8}, [width, height]);
+          return {dest, width, height, pitch};
+        });
+        device.queue.submit([encoder.finish()]);
+        const values = [];
+        for (const {dest, width, height, pitch} of reads) {
+          await dest.mapAsync(GPUMapMode.READ);
+          const pixels = new Float16Array(dest.getMappedRange());
+          const rgb = (x, y) => Array.from(pixels.subarray(4 * (y * pitch + x), 4 * (y * pitch + x + 1)));
+          if (reflect) {
+            for (const y of [3, 9, 15, 21, 27]) values.push([rgb(16, y), rgb(56, y)]);
+          } else if (which === 'white') {
+            let error = 0;
+            for (let y = 0; y < height; y++) for (let x = 0; x < width * 4; x++) {
+              error = Math.max(error, Math.abs(pixels[4 * y * pitch + x] - 1));
+            }
+            values.push(error);
+          } else values.push(rgb(width - 1, height - 1));
+          dest.unmap();
+        }
+        return values;
+      }
+      return {odd: await run(255, 135, 'white'), hd: await run(1920, 1080, 'white'),
+        corner: await run(255, 135, 'corner'), hot: await run(255, 135, 'hot'),
+        reset: await run(256, 64, 'reset'), history: await run(256, 64, 'history')};
+    }).toString(), {hdr: SPD_HDR_KARIS_PYRAMID_WGSL, ssr: HIZ_SSR_HALF_RES_V15_WGSL});
+    assert.ok(check.ok, JSON.stringify(check));
+    const {odd, hd, corner, hot, reset, history} = check.result;
+    t.diagnostic(JSON.stringify(check.result));
+    for (const levels of [odd, hd]) {
+      assert.equal(levels.length, 6);
+      assert.ok(Math.max(...levels) < 0.02);
+    }
+    let expected = 1000 / (8 * 1001 + 1);
+    for (const [i, [red]] of corner.entries()) {
+      if (i) expected /= i < 3 ? 9 : 6;
+      assert.ok(Math.abs(red - expected) < expected * 0.01, `corner mip ${i + 1}: ${red} vs ${expected}`);
+    }
+    const luma = (r, g, b) => 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    for (const [r, g, b] of hot) {
+      assert.equal(r, 2 * g);
+      assert.equal(g, 2 * b);
+      assert.ok(Math.abs(luma(r, g, b) - (32 - 256 / luma(100, 50, 25))) < 0.02);
+    }
+    assert.deepEqual(history, reset, 'velocity must recover the current emitter at every roughness');
+    const distant = reset.map(([far]) => far[0]);
+    assert.equal(distant[0], 1);
+    assert.equal(distant[1], 1);
+    for (let i = 2; i < distant.length; i++) {
+      const [far, near] = reset[i];
+      assert.ok(far[3] > 0.9 && near[3] > 0.9);
+      assert.ok(distant[i] > 0 && distant[i] < distant[i - 1] && distant[i] < near[0]);
+    }
   } finally {
     await session.close();
   }

@@ -27,7 +27,8 @@ const fail = (code, message) => { throw new ThreeDeformationError(code, message)
 
 export async function createGpuThreeDeformation(device, source, options = {}) {
   if (!options || typeof options !== 'object' || Array.isArray(options)) fail('OPTIONS', 'Expected source deformation options');
-  const {signal, maxBytes = 128 * 1024 * 1024, label = 'f3d-three-deformation', cache = null, ...bindingOptions} = options;
+  const {signal, maxBytes = 128 * 1024 * 1024, label = 'f3d-three-deformation', cache = null,
+    motionHistory = false, ...bindingOptions} = options;
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || typeof label !== 'string') fail('LIMIT', 'Invalid GPU deformation budget or label');
   if (signal !== undefined && (!signal || typeof signal.aborted !== 'boolean' ||
       typeof signal.addEventListener !== 'function' || typeof signal.removeEventListener !== 'function')) fail('OPTIONS', 'Expected AbortSignal');
@@ -60,7 +61,7 @@ export async function createGpuThreeDeformation(device, source, options = {}) {
   try {
     if (signal?.aborted) onAbort(); live();
     const construction = createGpuAnimationDeformer(device, binding.pose, binding.geometry, {
-      maxBytes, label, cache: inputCache(cache, device), ...(bindingOptions.maxComponents === undefined ? {} : {maxComponents: bindingOptions.maxComponents}),
+      maxBytes, label, motionHistory, cache: inputCache(cache, device), ...(bindingOptions.maxComponents === undefined ? {} : {maxComponents: bindingOptions.maxComponents}),
     }).then(value => {
       if (closed()) { value.dispose(); throw terminal ?? new ThreeDeformationError('DISPOSED', 'Source owner is closed'); }
       gpu = value; return value;

@@ -25,33 +25,37 @@ const RENDER_ATTACHMENT = 16;
 const COPY_SRC = 1;
 const COPY_DST = 2;
 const TEXTURE_BINDING = 4;
-const PREMULTIPLY_PRESENTATION = `
+// Owned GL drawing buffers can keep row zero at the bottom through rasterization.
+// Convert to the page's top-down order only at the existing presentation boundary.
+const presentationShader = (glRows, premultiply) => `
 @group(0) @binding(0) var source: texture_2d<f32>;
 @vertex fn vertex(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
   let positions = array<vec2f, 3>(vec2f(-1, -1), vec2f(3, -1), vec2f(-1, 3));
   return vec4f(positions[index], 0, 1);
 }
 @fragment fn fragment(@builtin(position) position: vec4f) -> @location(0) vec4f {
-  let color = textureLoad(source, vec2i(position.xy), 0);
-  return vec4f(color.rgb * color.a, color.a);
+  let color = textureLoad(source, ${glRows ? 'vec2i(i32(position.x), i32(textureDimensions(source).y) - 1 - i32(position.y))' : 'vec2i(position.xy)'}, 0);
+  return ${premultiply ? 'vec4f(color.rgb * color.a, color.a)' : 'color'};
 }`;
 
 export function createGpuCanvasTarget(device, canvas, options = {}) {
   if (!options || typeof options !== 'object' || Array.isArray(options))
     fail('OPTIONS', 'Expected canvas options');
   for (const key of Object.keys(options))
-    if (!['format', 'depthFormat', 'sampleCount', 'alphaMode', 'maxBytes', 'width', 'height', 'srgbView', 'toneMappingMode', 'colorSpace', 'preserveDrawingBuffer', 'frameHistory', 'premultiplyPresentation'].includes(key))
+    if (!['format', 'depthFormat', 'sampleCount', 'alphaMode', 'maxBytes', 'width', 'height', 'srgbView', 'toneMappingMode', 'colorSpace', 'preserveDrawingBuffer', 'frameHistory', 'premultiplyPresentation', 'glHistoryRows'].includes(key))
       fail('OPTIONS', `Unknown canvas option: ${key}`);
   const {
     format: canvasFormat = 'bgra8unorm', depthFormat = 'depth24plus', sampleCount = 1,
     alphaMode = 'opaque', maxBytes = 128 * 1024 * 1024,
     width: initialWidth = canvas?.width, height: initialHeight = canvas?.height,
     srgbView = canvasFormat !== 'rgba16float', toneMappingMode = 'standard', preserveDrawingBuffer = false, frameHistory = false,
-    premultiplyPresentation = false, colorSpace = 'srgb',
+    premultiplyPresentation = false, glHistoryRows = false, colorSpace = 'srgb',
   } = options;
   if (typeof srgbView !== 'boolean') fail('OPTIONS', 'srgbView must be boolean');
   if (typeof preserveDrawingBuffer !== 'boolean') fail('OPTIONS', 'preserveDrawingBuffer must be boolean');
   if (typeof frameHistory !== 'boolean') fail('OPTIONS', 'frameHistory must be boolean');
+  if (typeof glHistoryRows !== 'boolean' || glHistoryRows && (srgbView || !frameHistory))
+    fail('OPTIONS', 'GL row order requires plain drawing-buffer history');
   if (typeof premultiplyPresentation !== 'boolean') fail('OPTIONS', 'premultiplyPresentation must be boolean');
   if (!['rgba8unorm', 'bgra8unorm', 'rgba16float'].includes(canvasFormat) || canvasFormat === 'rgba16float' && srgbView)
     fail('FORMAT', 'Canvas format must be rgba8unorm, bgra8unorm or rgba16float without an sRGB view');
@@ -77,8 +81,8 @@ export function createGpuCanvasTarget(device, canvas, options = {}) {
       typeof device.queue?.onSubmittedWorkDone !== 'function') fail('DEVICE', 'Expected a WebGPU device');
   if ((preserveDrawingBuffer || frameHistory || premultiplyPresentation) && (typeof device.createCommandEncoder !== 'function' || typeof device.queue.submit !== 'function'))
     fail('DEVICE', 'Drawing-buffer history requires native encoded copies');
-  if (premultiplyPresentation && ['createShaderModule', 'createRenderPipeline', 'createBindGroup'].some(name => typeof device[name] !== 'function'))
-    fail('DEVICE', 'Straight-alpha presentation requires native render pipelines');
+  if ((premultiplyPresentation || glHistoryRows) && ['createShaderModule', 'createRenderPipeline', 'createBindGroup'].some(name => typeof device[name] !== 'function'))
+    fail('DEVICE', 'Drawing-buffer conversion requires native render pipelines');
   const limit = device.limits?.maxTextureDimension2D;
   if (!Number.isSafeInteger(limit) || limit < 1) fail('DEVICE', 'Missing device texture-dimension limit');
   const dimension = value => {
@@ -247,8 +251,9 @@ export function createGpuCanvasTarget(device, canvas, options = {}) {
         pass.end(); device.queue.submit([encoder.finish()]); current.initialized = true; current.frameToken = historyToken;
       });
     };
-    const acquire = () => {
+    const acquire = (needView = true) => {
       checkBorrow();
+      if (!needView && presentation) return;
       if (premultiplyPresentation && !preserveDrawingBuffer && frameToken === null && !views) {
         allocationBytes(); // A refused allocation must not acquire a page image.
         canvasTexture = checked(() => context.getCurrentTexture());
@@ -261,9 +266,11 @@ export function createGpuCanvasTarget(device, canvas, options = {}) {
           return {colorView: current.colorView ?? current.preservedView, depthView: current.depthView,
             resolveTarget: current.colorView ? current.preservedView : undefined};
         }
-        const texture = context.getCurrentTexture();
-        presentation = texture;
-        const view = texture.createView({format});
+        // A texture-only borrower (HDR output) creates its own view in the
+        // selected transfer format. Share the acquisition within this borrow.
+        presentation ??= context.getCurrentTexture();
+        if (!needView) return null;
+        const view = presentation.createView({format});
         return {colorView: current.colorView ?? view, depthView: current.depthView, resolveTarget: current.colorView ? view : undefined};
       });
       // A caller can submit before throwing: never retire this target as unused.
@@ -297,7 +304,7 @@ export function createGpuCanvasTarget(device, canvas, options = {}) {
     try {
       let result;
       try {
-        result = draw(attachments, lazy ? () => acquire() && presentation : presentation, lazy ? depth : current.depth);
+        result = draw(attachments, lazy ? () => { acquire(false); return presentation; } : presentation, lazy ? depth : current.depth);
       } finally {
         // A later frame also holds the owner's busy flag. Revoke this call's
         // accessors before inspecting a caller-owned thenable or presenting.
@@ -315,24 +322,25 @@ export function createGpuCanvasTarget(device, canvas, options = {}) {
       // Issued partial draws remain visible if a later source callback throws.
       if (views && history && current?.preserved && !terminal) checked(() => {
         const target = canvasTexture ?? context.getCurrentTexture(), encoder = device.createCommandEncoder({label: 'f3d-canvas-present'});
-        if (premultiplyPresentation) {
+        if (premultiplyPresentation || glHistoryRows) {
+          const label = premultiplyPresentation ? 'f3d-canvas-premultiply' : 'f3d-canvas-gl-rows';
           if (!presentationPipeline) {
-            const module = device.createShaderModule({code: PREMULTIPLY_PRESENTATION, label: 'f3d-canvas-premultiply'});
-            presentationPipeline = device.createRenderPipeline({label: 'f3d-canvas-premultiply', layout: 'auto',
+            const module = device.createShaderModule({code: presentationShader(glHistoryRows, premultiplyPresentation), label});
+            presentationPipeline = device.createRenderPipeline({label, layout: 'auto',
               vertex: {module, entryPoint: 'vertex'}, fragment: {module, entryPoint: 'fragment', targets: [{format: canvasFormat}]},
               primitive: {topology: 'triangle-list'}});
           }
           current.presentationGroup ??= device.createBindGroup({layout: presentationPipeline.getBindGroupLayout(0),
             entries: [{binding: 0, resource: current.preservedView}]});
-          const pass = encoder.beginRenderPass({label: 'f3d-canvas-premultiply', colorAttachments: [{
+          const pass = encoder.beginRenderPass({label, colorAttachments: [{
             view: target.createView({format: canvasFormat}), loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 0]}]});
           pass.setPipeline(presentationPipeline); pass.setBindGroup(0, current.presentationGroup); pass.draw(3); pass.end();
-          presentationTokens.set(target, historyToken);
+          if (premultiplyPresentation) presentationTokens.set(target, historyToken);
         } else encoder.copyTextureToTexture({texture: current.preserved}, {texture: target}, [width, height, 1]);
         device.queue.submit([encoder.finish()]);
       });
     }
-    if (!views) return false;
+    if (!presentation) return false;
     frames++;
     return true;
   }

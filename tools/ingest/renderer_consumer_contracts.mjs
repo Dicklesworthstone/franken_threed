@@ -34,6 +34,9 @@ const BASE_EXPORTS = new Set(['Controls', 'EventDispatcher', 'Renderer', 'Canvas
 const RENDERER_INSPECTOR = 'sha256:4252223601805bb32df911328e1626c3161284b5211d95ad399865d880dbeeae';
 const TSL = 'sha256:6e6b92d8ce467818944f73815a96abadc6392fb34de577d479a23810b6aeeed0';
 export const RENDER_PIPELINE_EXPORTS = new Set(['RenderPipeline', 'DirectRenderPipeline', 'PostProcessing']);
+export const PMREM_EXPORTS = new Set(['PMREMGenerator']);
+export const CUBE_CAMERA_EXPORTS = new Set(['CubeCamera']);
+export const QUAD_MESH_EXPORTS = new Set(['QuadMesh']);
 
 /** Return contracts only for a completely analyzed graph and verified imports.
  * The analyzer's default remains conservative when this proof is unavailable.
@@ -61,6 +64,31 @@ export function verifiedRendererConsumerContracts(modules, {externalModules = []
         binding.type === 'namespace' || RENDER_PIPELINE_EXPORTS.has(binding.imported))));
   const pipelines = pipelineBoundary ? pipelineBuilds : new Set();
   contracts.pipelineSources = pipelineBuilds;
+  const pmremBuilds = new Set([...bases].filter(id => BUILDS.has(modules.get(id).content_hash)));
+  // Activate the PMREMGenerator consumer contract only when an application
+  // actually hits an opaque-call-argument boundary while importing a verified
+  // build (which bundler.mjs pairs with createPMREMGeneratorClass).
+  const pmremBoundary = [...modules].some(([id, mod]) => !bases.has(id) &&
+      mod.routing_facts?.escapes?.some(escape => escape.reason === 'opaque-call-argument')) &&
+    [...modules].some(([id, mod]) => !bases.has(id) && mod.static_imports.some(request =>
+      pmremBuilds.has(request.resolved_id) && request.imported_bindings?.some(binding =>
+        binding.type === 'namespace' || PMREM_EXPORTS.has(binding.imported))));
+  const pmrems = pmremBoundary ? pmremBuilds : new Set();
+  contracts.pmremSources = pmremBuilds;
+  const cubeCameraBoundary = [...modules].some(([id, mod]) => !bases.has(id) &&
+      mod.routing_facts?.escapes?.some(escape => escape.reason === 'opaque-call-argument')) &&
+    [...modules].some(([id, mod]) => !bases.has(id) && mod.static_imports.some(request =>
+      bases.has(request.resolved_id) && request.imported_bindings?.some(binding =>
+        binding.type === 'namespace' || CUBE_CAMERA_EXPORTS.has(binding.imported))));
+  const cubeCameras = cubeCameraBoundary ? bases : new Set();
+  contracts.cubeCameraSources = bases;
+  const quadMeshBoundary = [...modules].some(([id, mod]) => !bases.has(id) &&
+      mod.routing_facts?.escapes?.some(escape => escape.reason === 'opaque-call-argument')) &&
+    [...modules].some(([id, mod]) => !bases.has(id) && mod.static_imports.some(request =>
+      pipelineBuilds.has(request.resolved_id) && request.imported_bindings?.some(binding =>
+        binding.type === 'namespace' || QUAD_MESH_EXPORTS.has(binding.imported))));
+  const quadMeshes = quadMeshBoundary ? pipelineBuilds : new Set();
+  contracts.quadMeshSources = pipelineBuilds;
   const controls = new Map();
   for (const [id, mod] of modules) {
     const source = CONTROL_SOURCES.get(mod.content_hash);
@@ -95,15 +123,24 @@ export function verifiedRendererConsumerContracts(modules, {externalModules = []
   contracts.retainedSources = new Map([...controls].map(([id, source]) => [id, {...source}]));
   for (const id of inspectors)
     contracts.retainedSources.set(id, {name: 'RendererInspector', role: 'renderer-inspector'});
-  if (!controls.size && !passes.size && !computations.size && !inspectors.size && !pipelines.size) return contracts;
+  if (!controls.size && !passes.size && !computations.size && !inspectors.size && !pipelines.size && !pmrems.size && !cubeCameras.size && !quadMeshes.size) return contracts;
 
   const role = (id, name) => inspectors.has(id) && name === 'RendererInspector' ? 'renderer-inspector' :
     computations.has(id) && name === 'GPUComputationRenderer' ? 'gpu-computation' :
     pipelines.has(id) && RENDER_PIPELINE_EXPORTS.has(name) ? 'render-pipeline' :
+    pmrems.has(id) && PMREM_EXPORTS.has(name) ? 'pmrem-generator' :
+    cubeCameras.has(id) && CUBE_CAMERA_EXPORTS.has(name) ? 'cube-camera' :
+    quadMeshes.has(id) && QUAD_MESH_EXPORTS.has(name) ? 'quad-mesh' :
     passes.get(id)?.exports[name] ?? (controls.get(id)?.name === name ? controls.get(id).role :
     bases.has(id) && BASE_EXPORTS.has(name) ? 'base' :
     bases.has(id) && name === 'WebGPURenderer' ? 'webgpu' :
     bases.has(id) && name === 'WebGLRenderer' ? 'webgl' : null);
+  const baseNamespaceRole = id => [
+    ...(pipelines.has(id) ? ['pipeline'] : []),
+    ...(pmrems.has(id) ? ['pmrem'] : []),
+    ...(quadMeshes.has(id) ? ['quad'] : []),
+    'base',
+  ].join('-');
   for (const [id, mod] of modules) {
     // These exact implementations are the audited contract, not its callers.
     if (bases.has(id) || controls.has(id) || passes.has(id) || computations.has(id) || inspectors.has(id)) continue;
@@ -114,7 +151,7 @@ export function verifiedRendererConsumerContracts(modules, {externalModules = []
           if (controls.has(request.resolved_id)) namespaces.set(binding.local, controls.get(request.resolved_id).role);
           else if (computations.has(request.resolved_id)) namespaces.set(binding.local, 'gpu-computation');
           else if (inspectors.has(request.resolved_id)) namespaces.set(binding.local, 'renderer-inspector');
-          else if (bases.has(request.resolved_id)) namespaces.set(binding.local, pipelines.has(request.resolved_id) ? 'pipeline-base' : 'base');
+          else if (bases.has(request.resolved_id)) namespaces.set(binding.local, baseNamespaceRole(request.resolved_id));
         } else {
           const kind = role(request.resolved_id, binding.imported);
           if (kind) bindings.set(binding.local, kind);
@@ -127,7 +164,8 @@ export function verifiedRendererConsumerContracts(modules, {externalModules = []
         if (role(exp.resolved_id, binding.local)) reexports.add(`${exp.specifier}\0${binding.local}`);
       }
     }
-    contracts.set(id, {bindings, namespaces, reexports, inspectors: inspectors.size > 0});
+    contracts.set(id, {bindings, namespaces, reexports, inspectors: inspectors.size > 0, cubeCameras: cubeCameras.size > 0,
+      firstPerson: [...controls.values()].some(source => source.role === 'first-person')});
   }
   return contracts;
 }

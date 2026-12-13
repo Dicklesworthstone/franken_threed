@@ -415,12 +415,141 @@ fn main(
 }
 `;
 
+const HDR_KNEE_WGSL = /* wgsl */ `
+fn limited_hdr(rgb: vec3f) -> vec3f {
+  let l = dot(rgb, vec3f(0.2126, 0.7152, 0.0722));
+  if (l <= 16.0) { return rgb; }
+  return rgb * ((32.0 - 256.0 / l) / l);
+}
+`;
+
+// One workgroup owns a complete mip-4 footprint. The last group may own
+// up to 15 x 15 mip-1 texels when every intermediate extent is odd.
+// Fold the extra child into the final parent at each reduction, including
+// the transition to a single row or column. No cross-group reads.
+export const SPD_HDR_KARIS_PYRAMID_WGSL = /* wgsl */ `
+${HDR_KNEE_WGSL}
+struct HdrParams { reserved: array<vec4u, 3>, config: vec4u, projection: vec4f }
+@group(0) @binding(0) var<uniform> hdr: HdrParams;
+@group(0) @binding(1) var src: texture_2d<f32>;
+@group(0) @binding(2) var dst1: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(3) var dst2: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(4) var dst3: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(5) var dst4: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(6) var emission: texture_2d<f32>;
+@group(0) @binding(7) var bilinear: sampler;
+var<workgroup> tile: array<vec3f, 256>;
+
+fn half_size(size: vec2u) -> vec2u { return max(size / 2u, vec2u(1)); }
+fn block_end(p: vec2u, size: vec2u) -> vec2u {
+  return select(2u * (p + 1u), size, p + 1u == half_size(size));
+}
+fn tile_id(p: vec2u) -> u32 { return p.y * 16u + p.x; }
+fn reduce_tile(origin: vec2u, span: vec2u, stride: u32) -> vec3f {
+  var sum = vec3f(0);
+  for (var y = 0u; y < span.y; y++) {
+    for (var x = 0u; x < span.x; x++) {
+      sum += tile[tile_id(origin + vec2u(x,y) * stride)];
+    }
+  }
+  return sum / f32(span.x * span.y);
+}
+fn first_level(p: vec2u, size: vec2u) -> vec3f {
+  let end = block_end(p, size);
+  var sum = vec4f(0);
+  let extent = select(hdr.config.yz, size, (hdr.config.x & 4u) != 0u);
+  for (var y = p.y * 2u; y < end.y; y++) {
+    for (var x = p.x * 2u; x < end.x; x++) {
+      let pixel = clamp((vec2f(f32(x), f32(y)) + 0.5) * vec2f(extent) / vec2f(size),
+                        vec2f(0.5), vec2f(extent) - 0.5);
+      var c = textureSampleLevel(src, bilinear, pixel / vec2f(textureDimensions(src)), 0.0).rgb;
+      if ((hdr.config.x & 8u) != 0u) {
+        c += textureSampleLevel(emission, bilinear, pixel / vec2f(textureDimensions(emission)), 0.0).rgb;
+      }
+      c = max(c, vec3f(0));
+      sum += vec4f(c, 1.0) / (1.0 + dot(c, vec3f(0.2126, 0.7152, 0.0722)));
+    }
+  }
+  return limited_hdr(sum.rgb / sum.w);
+}
+
+@compute @workgroup_size(8,8)
+fn main(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) local: vec3u) {
+  let size = vec2u(hdr.projection.zw);
+  let d1 = half_size(size);
+  let d2 = half_size(d1);
+  let d3 = half_size(d2);
+  let d4 = half_size(d3);
+  let base = group.xy * 8u;
+  let last = group.xy + 1u == d4;
+  let span = select(vec2u(8), d1 - base, last);
+  for (var y = local.y; y < span.y; y += 8u) {
+    for (var x = local.x; x < span.x; x += 8u) {
+      let q = vec2u(x,y);
+      let color = first_level(base + q, size);
+      tile[tile_id(q)] = color;
+      textureStore(dst1, base + q, vec4f(color, 1));
+    }
+  }
+  workgroupBarrier();
+  // Each parent overwrites its own first child after reading the block.
+  // Siblings read disjoint blocks, so a single barrier per level suffices.
+  let p2 = group.xy * 4u + local.xy;
+  if (hdr.config.w >= 2u && all(local.xy < select(vec2u(4), d2 - group.xy * 4u, last))) {
+    let q = local.xy * 2u;
+    let color = reduce_tile(q, block_end(p2, d1) - p2 * 2u, 1u);
+    tile[tile_id(q)] = color;
+    textureStore(dst2, p2, vec4f(color, 1));
+  }
+  workgroupBarrier();
+  let p3 = group.xy * 2u + local.xy;
+  if (hdr.config.w >= 3u && all(local.xy < select(vec2u(2), d3 - group.xy * 2u, last))) {
+    let q = local.xy * 4u;
+    let color = reduce_tile(q, block_end(p3, d2) - p3 * 2u, 2u);
+    tile[tile_id(q)] = color;
+    textureStore(dst3, p3, vec4f(color, 1));
+  }
+  workgroupBarrier();
+  if (hdr.config.w >= 4u && all(local.xy == vec2u(0))) {
+    let color = reduce_tile(vec2u(0), block_end(group.xy, d3) - group.xy * 2u, 4u);
+    textureStore(dst4, group.xy, vec4f(color, 1));
+  }
+}
+
+// The second dispatch reads only the published mip-4 view.
+@compute @workgroup_size(3,3)
+fn tail(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) local: vec3u) {
+  let size = textureDimensions(src);
+  let span = block_end(group.xy, half_size(size)) - group.xy * 2u;
+  if (all(local.xy < span)) {
+    let p = group.xy * 2u + local.xy;
+    let end = block_end(p, size);
+    var sum = vec3f(0);
+    for (var y = p.y * 2u; y < end.y; y++) {
+      for (var x = p.x * 2u; x < end.x; x++) {
+        sum += textureLoad(src, vec2u(x,y), 0).rgb;
+      }
+    }
+    let count = end - p * 2u;
+    let color = sum / f32(count.x * count.y);
+    tile[tile_id(local.xy)] = color;
+    textureStore(dst1, p, vec4f(color, 1));
+  }
+  workgroupBarrier();
+  if (hdr.config.w >= 6u && all(local.xy == vec2u(0))) {
+    textureStore(dst2, group.xy, vec4f(reduce_tile(vec2u(0), span, 1u), 1));
+  }
+}
+`;
+
 /**
  * Half-Resolution Texture-Native Multi-Mip Hi-Z Glossy SSR (4x fewer rays + hardware bilinear sampler!).
  * Reads `scene_color` via hardware `linear_sampler`, multi-mip SPD Hi-Z (`hiz_mip1` & `hiz_mip2`),
  * and `normal_material` (`octNormal.xy` when `orthographic` bit 1 is set, else `xyz` normal + `w` roughness).
  */
-export const HIZ_SSR_HALF_RES_TEX_WGSL = /* wgsl */ `
+function buildHizSsrHalfResTexWgsl(v15 = false) {
+  return /* wgsl */ `
+${HDR_KNEE_WGSL}
 struct SsrParams {
   width: u32,          // half-res width
   height: u32,         // half-res height
@@ -434,10 +563,13 @@ struct SsrParams {
   max_roughness: f32,
   stride_px: f32,
   edge_fade: f32,
-  flags: u32,          // bit0=orthographic, bit1=octahedralNormal
+  flags: u32,          // bit0=orthographic, bit1=octahedralNormal, bit2=reprojectPrevHdr, bit3=addEmissive
   full_width: u32,
   full_height: u32,
-  _pad3: u32,
+  levels: u32,
+  proj_offset_x: f32,
+  proj_offset_y: f32,
+  radiance_size: vec2f,
 }
 
 @group(0) @binding(0) var<uniform> params: SsrParams;
@@ -447,7 +579,24 @@ struct SsrParams {
 @group(0) @binding(4) var hiz_mip2: texture_2d<f32>;
 @group(0) @binding(5) var normal_material: texture_2d<f32>;
 @group(0) @binding(6) var linear_sampler: sampler;
-@group(0) @binding(7) var ssr_half_out: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(7) var ssr_half_out: texture_storage_2d<rgba16float, write>;${v15 ? `
+// A reset needs current emission, a valid history needs motion instead.
+@group(0) @binding(8) var motion_or_emission: texture_2d<f32>;` : ''}
+@group(0) @binding(${v15 ? 9 : 8}) var radiance_mips: texture_2d<f32>;
+
+// Compare in the G-buffer's precision. An authored 0.35 rounds up in rgba16float.
+const GLOSSY_LIMIT: f32 = 0.35009765625;
+
+fn reflection_lod(roughness: f32, distance_to_hit: f32, hit_depth: f32) -> f32 {
+  if (roughness < 0.03 || roughness > GLOSSY_LIMIT) { return 0.0; }
+  // The median GGX microfacet slope is alpha. Reflection doubles its
+  // angle. Project that cone's diameter at the hit, in radiance pixels.
+  let alpha = roughness * roughness;
+  let slope = 2.0 * alpha / (1.0 - alpha * alpha);
+  let scale = select(max(hit_depth, 1e-4), 1.0, (params.flags & 1u) != 0u);
+  let px = params.radiance_size / max(abs(vec2f(params.tan_half_fov_x, params.tan_half_fov_y)), vec2f(1e-5));
+  return clamp(log2(max(1.0, slope * distance_to_hit * max(px.x, px.y) / scale)), 0.0, f32(params.levels));
+}
 
 const PI: f32 = 3.141592653589793;
 
@@ -474,14 +623,18 @@ fn view_pos_from_uv_depth(uv: vec2<f32>, z_lin: f32) -> vec3<f32> {
   let ndc_x = uv.x * 2.0 - 1.0;
   let ndc_y = 1.0 - uv.y * 2.0;
   let scale = select(z_lin, 1.0, (params.flags & 1u) != 0u);
-  return vec3<f32>(ndc_x * params.tan_half_fov_x * scale, ndc_y * params.tan_half_fov_y * scale, -z_lin);
+  return vec3<f32>(
+    (ndc_x * params.tan_half_fov_x + params.proj_offset_x) * scale,
+    (ndc_y * params.tan_half_fov_y + params.proj_offset_y) * scale,
+    -z_lin,
+  );
 }
 
 fn project_view_to_uv_z(vp: vec3<f32>) -> vec3<f32> {
   let z_lin = max(-vp.z, 1e-4);
   let scale = select(z_lin, 1.0, (params.flags & 1u) != 0u);
-  let ndc_x = vp.x / max(scale * params.tan_half_fov_x, 1e-5);
-  let ndc_y = vp.y / max(scale * params.tan_half_fov_y, 1e-5);
+  let ndc_x = (vp.x / max(scale, 1e-5) - params.proj_offset_x) / max(params.tan_half_fov_x, 1e-5);
+  let ndc_y = (vp.y / max(scale, 1e-5) - params.proj_offset_y) / max(params.tan_half_fov_y, 1e-5);
   return vec3<f32>(ndc_x * 0.5 + 0.5, 0.5 - ndc_y * 0.5, z_lin);
 }
 
@@ -501,8 +654,18 @@ fn sample_ggx_vndf(ve: vec3<f32>, alpha: f32, u1: f32, u2: f32) -> vec3<f32> {
 }
 
 fn load_depth_uv(tex: texture_2d<f32>, uv: vec2<f32>) -> f32 {
-  let dims = vec2<i32>(textureDimensions(tex));
-  let c = clamp(vec2<i32>(uv * vec2<f32>(dims)), vec2<i32>(0), dims - vec2<i32>(1));
+  let tex_dims = vec2<i32>(textureDimensions(tex));
+  let dims = vec2<i32>(
+    select(tex_dims.x, i32(params.full_width), params.full_width > 0u),
+    select(tex_dims.y, i32(params.full_height), params.full_height > 0u),
+  );
+  let c = clamp(vec2<i32>(uv * vec2<f32>(dims)), vec2<i32>(0), max(dims - vec2<i32>(1), vec2<i32>(0)));
+  return textureLoad(tex, c, 0).x;
+}
+
+fn load_hiz_uv(tex: texture_2d<f32>, uv: vec2<f32>, active_dims: vec2<i32>) -> f32 {
+  let max_c = max(min(active_dims, vec2<i32>(textureDimensions(tex))) - vec2<i32>(1), vec2<i32>(0));
+  let c = clamp(vec2<i32>(uv * vec2<f32>(active_dims)), vec2<i32>(0), max_c);
   return textureLoad(tex, c, 0).x;
 }
 
@@ -510,7 +673,13 @@ fn load_depth_uv(tex: texture_2d<f32>, uv: vec2<f32>) -> f32 {
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (gid.x >= params.width || gid.y >= params.height) { return; }
   let out_coord = vec2<i32>(gid.xy);
-  let full_dims = vec2<i32>(textureDimensions(linear_depth));
+  let raw_dims = vec2<i32>(textureDimensions(linear_depth));
+  let full_dims = vec2<i32>(
+    select(raw_dims.x, i32(params.full_width), params.full_width > 0u),
+    select(raw_dims.y, i32(params.full_height), params.full_height > 0u),
+  );
+  let hiz1_dims = max(vec2<i32>(i32(u32(full_dims.x) >> 1u), i32(u32(full_dims.y) >> 1u)), vec2<i32>(1));
+  let hiz2_dims = max(vec2<i32>(i32(u32(hiz1_dims.x) >> 1u), i32(u32(hiz1_dims.y) >> 1u)), vec2<i32>(1));
   let full_coord = clamp(out_coord * 2 + vec2<i32>(i32(params.frame_index & 1u), i32((params.frame_index >> 1u) & 1u)), vec2<i32>(0), full_dims - vec2<i32>(1));
   let z0 = textureLoad(linear_depth, full_coord, 0).x;
   let nm = textureLoad(normal_material, full_coord, 0);
@@ -537,7 +706,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let t_v = normalize(cross(up, n_v));
   let b_v = cross(n_v, t_v);
   var refl_v: vec3<f32>;
-  if (roughness < 0.02) {
+  if (roughness <= GLOSSY_LIMIT) {
     refl_v = reflect(-v_dir, n_v);
   } else {
     let ve_local = vec3<f32>(dot(v_dir, t_v), dot(v_dir, b_v), max(dot(v_dir, n_v), 1e-3));
@@ -567,11 +736,22 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let end_proj = project_view_to_uv_z(end_v);
   let start_inv_z = 1.0 / max(start_proj.z, 1e-4);
   let end_inv_z = 1.0 / max(end_proj.z, 1e-4);
-  let px_delta = length((end_proj.xy - start_proj.xy) * dim_f);
-  let step_count = clamp(px_delta / max(params.stride_px, 0.5), 4.0, f32(params.max_steps));
-  let base_dt = 1.0 / step_count;
+  // Spend the ray budget on its visible segment. In a narrow frustum even
+  // the first untrimmed step can overshoot the entire reflecting surface.
+  let delta = end_proj.xy - start_proj.xy;
+  let edge = select(start_proj.xy, 1.0 - start_proj.xy, delta > vec2f(0));
+  let exit_t = edge / max(abs(delta), vec2f(1e-8));
+  let last_t = min(1.0, min(exit_t.x, exit_t.y));
+  let px_delta = length(delta * dim_f);
+  let step_count = clamp(last_t * px_delta / max(params.stride_px, 0.5), 4.0, f32(params.max_steps));
+  let base_dt = last_t / step_count;
+  // Cap coarse Hi-Z empty-space skips to each mip level's actual screen-space cell width
+  // so steep rays cannot tunnel straight through thin columns, mullions, or railings.
+  let safe_px_delta = max(px_delta, 1e-4);
+  let mip2_dt = min(base_dt * 4.0, max(base_dt, 4.0 / safe_px_delta));
+  let mip1_dt = min(base_dt * 2.0, max(base_dt, 2.0 / safe_px_delta));
 
-  let jitter = ign_noise(vec2<f32>(gid.xy) + vec2<f32>(5.0, 11.0), params.frame_index);
+  let jitter = select(0.0, ign_noise(vec2<f32>(gid.xy) + vec2<f32>(5.0, 11.0), params.frame_index), roughness > GLOSSY_LIMIT);
   var t = base_dt * (1.0 + 0.5 * jitter);
   var prev_t = 0.0;
   var hit = false;
@@ -583,17 +763,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) { break; }
     let ray_z = select(1.0 / max(mix(start_inv_z, end_inv_z, t), 1e-6), mix(start_proj.z, end_proj.z, t), ortho);
 
-    // Multi-level SPD Hi-Z empty-space skipping: 4x skip on mip2, 2x skip on mip1
-    let z_mip2 = load_depth_uv(hiz_mip2, uv);
+    // Multi-level SPD Hi-Z empty-space skipping bounded to cell widths & active sub-rect
+    let z_mip2 = load_hiz_uv(hiz_mip2, uv, hiz2_dims);
     if (ray_z < z_mip2 - 0.02) {
       prev_t = t;
-      t += base_dt * 4.0;
+      t += mip2_dt;
       continue;
     }
-    let z_mip1 = load_depth_uv(hiz_mip1, uv);
+    let z_mip1 = load_hiz_uv(hiz_mip1, uv, hiz1_dims);
     if (ray_z < z_mip1 - 0.01) {
       prev_t = t;
-      t += base_dt * 2.0;
+      t += mip1_dt;
       continue;
     }
 
@@ -602,7 +782,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (diff > 0.0 && diff < params.thickness && scene_z < params.far_plane * 0.999) {
       var lo = prev_t;
       var hi = t;
-      for (var b: u32 = 0u; b < 4u; b = b + 1u) {
+      // Retain the four depth refinements and resolve long steps to half
+      // a pixel so sharp emitters survive a high-resolution mirror hit.
+      for (var b: u32 = 0u; b < 12u; b = b + 1u) {
+        if (b >= 4u && (hi - lo) * px_delta <= 0.5) { break; }
         let mid = 0.5 * (lo + hi);
         let muv = mix(start_proj.xy, end_proj.xy, mid);
         let mz = select(1.0 / max(mix(start_inv_z, end_inv_z, mid), 1e-6), mix(start_proj.z, end_proj.z, mid), ortho);
@@ -629,12 +812,67 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let edge_dist = min(min(hit_uv.x, 1.0 - hit_uv.x), min(hit_uv.y, 1.0 - hit_uv.y));
   let edge_weight = smoothstep(0.0, max(params.edge_fade, 1e-4), edge_dist);
   let rough_weight = 1.0 - smoothstep(params.max_roughness * 0.6, params.max_roughness, roughness);
-  let confidence = clamp(edge_weight * rough_weight, 0.0, 1.0);
+  // Backface-hit fade: attenuate rays striking the hidden reverse face of thin walls
+  let hit_coord = clamp(vec2<i32>(hit_uv * dim_f), vec2<i32>(0), full_dims - vec2<i32>(1));
+  let hit_nm = textureLoad(normal_material, hit_coord, 0);
+  let hit_n = select(
+    normalize(select(vec3<f32>(0.0, 0.0, 1.0), hit_nm.xyz, dot(hit_nm.xyz, hit_nm.xyz) > 1e-6)),
+    oct_decode_ssr(hit_nm.xy),
+    is_oct,
+  );
+  let backface_weight = 1.0 - smoothstep(-0.1, 0.35, dot(hit_n, refl_v));
+  var confidence = clamp(edge_weight * rough_weight * backface_weight, 0.0, 1.0);
   // Hardware bilinear texture fetch (zero manual 4-tap software interpolation!)
-  let refl_rgb = max(textureSampleLevel(scene_color, linear_sampler, hit_uv, 0.0).rgb, vec3<f32>(0.0));
+${v15 ? `  var sample_uv = hit_uv;
+  let use_reproj_color = (params.flags & 4u) != 0u;
+  if (use_reproj_color) {
+    let hit_vel = textureLoad(motion_or_emission, hit_coord, 0).xy;
+    sample_uv = hit_uv - hit_vel;
+    if (sample_uv.x < 0.0 || sample_uv.x > 1.0 || sample_uv.y < 0.0 || sample_uv.y > 1.0) {
+      confidence = 0.0;
+    }
+  }
+  let color_tex_dim = vec2<f32>(textureDimensions(scene_color));
+  let clamped_color_sub_uv = clamp(
+    (sample_uv * dim_f) / color_tex_dim,
+    vec2<f32>(0.5) / color_tex_dim,
+    max(dim_f - vec2<f32>(0.5), vec2<f32>(0.5)) / color_tex_dim,
+  );
+  let color_fetch_uv = select(clamped_color_sub_uv, clamp(sample_uv, vec2<f32>(0.0), vec2<f32>(1.0)), use_reproj_color);
+  var refl_rgb = max(textureSampleLevel(scene_color, linear_sampler, color_fetch_uv, 0.0).rgb, vec3<f32>(0.0));
+  if ((params.flags & 8u) != 0u) {
+    let em_dim = vec2<f32>(textureDimensions(motion_or_emission));
+    let em_uv = clamp(
+      (hit_uv * dim_f) / em_dim,
+      vec2<f32>(0.5) / em_dim,
+      max(dim_f - vec2<f32>(0.5), vec2<f32>(0.5)) / em_dim,
+    );
+    refl_rgb += max(textureSampleLevel(motion_or_emission, linear_sampler, em_uv, 0.0).rgb, vec3<f32>(0.0));
+  }
+` : `  let color_tex_dim = vec2<f32>(textureDimensions(scene_color));
+  let color_fetch_uv = clamp(
+    (hit_uv * dim_f) / color_tex_dim,
+    vec2<f32>(0.5) / color_tex_dim,
+    max(dim_f - vec2<f32>(0.5), vec2<f32>(0.5)) / color_tex_dim,
+  );
+  let sample_uv = hit_uv;
+  var refl_rgb = max(textureSampleLevel(scene_color, linear_sampler, color_fetch_uv, 0.0).rgb, vec3<f32>(0.0));
+`}  let hit_depth = textureLoad(linear_depth, hit_coord, 0).x;
+  let lod = reflection_lod(roughness, distance(pos_v, view_pos_from_uv_depth(hit_uv, hit_depth)), hit_depth);
+  refl_rgb = limited_hdr(refl_rgb);
+  if (lod > 0.0) {
+    // Level zero is borrowed from the source. The texture starts at level
+    // one, so only the first interval needs an explicit interpolation.
+    let filtered = textureSampleLevel(radiance_mips, linear_sampler, sample_uv, max(lod - 1.0, 0.0));
+    refl_rgb = mix(refl_rgb, filtered.rgb, min(lod, 1.0));
+  }
   textureStore(ssr_half_out, out_coord, vec4<f32>(refl_rgb, confidence));
 }
 `;
+}
+
+export const HIZ_SSR_HALF_RES_TEX_WGSL = buildHizSsrHalfResTexWgsl(false);
+export const HIZ_SSR_HALF_RES_V15_WGSL = buildHizSsrHalfResTexWgsl(true);
 
 /**
  * Depth + Normal Edge-Preserving Bilateral Upsample from half-resolution SSR/SSGI
@@ -648,7 +886,7 @@ struct UpsampleParams {
   half_height: u32,
   depth_sigma: f32,
   normal_power: f32,
-  flags: u32,       // bit0=octahedralNormal
+  flags: u32,       // bit0=octahedralNormal, bit1=roughnessAware
   _pad0: u32,
 }
 
@@ -683,7 +921,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let fc = vec2<i32>(gid.xy);
   let z_c = textureLoad(full_depth, fc, 0).x;
   let is_oct = (up.flags & 1u) != 0u;
-  let n_c = decode_n_up(textureLoad(full_normal, fc, 0), is_oct);
+  let rough_aware = (up.flags & 2u) != 0u;
+  let nm_c = textureLoad(full_normal, fc, 0);
+  let n_c = decode_n_up(nm_c, is_oct);
+  let r_c = select(nm_c.w, nm_c.z, is_oct);
 
   let half_pos = (vec2<f32>(gid.xy) + vec2<f32>(0.5)) * 0.5 - vec2<f32>(0.5);
   let base_h = vec2<i32>(floor(half_pos));
@@ -710,9 +951,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let z_s = textureLoad(half_depth, hc, 0).x;
     let dz = abs(z_c - z_s) * inv_sigma;
     let wz = exp(-min(dz * dz, 20.0));
-    let n_s = decode_n_up(textureLoad(full_normal, clamp(hc * 2, vec2<i32>(0), f_max), 0), is_oct);
+    let nm_s = textureLoad(full_normal, clamp(hc * 2, vec2<i32>(0), f_max), 0);
+    let n_s = decode_n_up(nm_s, is_oct);
     let wn = pow(max(dot(n_c, n_s), 0.0), max(up.normal_power, 1.0));
-    let w = max(bweights[i] * wz * wn, 1e-5);
+    let r_s = select(nm_s.w, nm_s.z, is_oct);
+    let wr = select(1.0, exp(-abs(r_c - r_s) * 10.0), rough_aware);
+    let w = max(bweights[i] * wz * wn * wr, 1e-5);
     accum += textureLoad(half_src, hc, 0) * w;
     wsum += w;
   }

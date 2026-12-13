@@ -313,15 +313,18 @@ function createStringReferenceResolver(ast, resolveImportedString) {
       if (node.type === "ClassDeclaration") put(containing(parent => lexical.has(parent.type)), [node.id.name]);
     }
   });
-  const initializerOf = node => {
+  const bindingScopeOf = node => {
     const chain = enclosing.get(node) ?? [];
     for (let index = chain.length - 1; index >= 0; index--) {
-      const bindings = scopes.get(chain[index]);
-      if (bindings?.has(node.name)) return bindings.get(node.name);
+      if (scopes.get(chain[index])?.has(node.name)) return chain[index];
     }
     return null;
   };
-  const selectRecord = privateStringRecordSelections(nodes, parents, initializerOf, destructured);
+  const initializerOf = node => {
+    const scope = bindingScopeOf(node);
+    return scope ? scopes.get(scope).get(node.name) : null;
+  };
+  const selectRecord = privateStringRecordSelections(nodes, parents, initializerOf, destructured, bindingScopeOf);
   const namespaceOf = node => {
     // An actual ESM namespace cannot acquire replacement exports through an
     // escaped alias. Only its immutable primitive exports are proved below;
@@ -412,7 +415,7 @@ function createStringReferenceResolver(ast, resolveImportedString) {
  * writes, table exports, opaque patterns and reflection may expose or mutate it.
  * Keep those cases on the ordinary runtime path. No application code is run.
  */
-function privateStringRecordSelections(nodes, parents, initializerOf, destructured) {
+function privateStringRecordSelections(nodes, parents, initializerOf, destructured, bindingScopeOf) {
   const records = new WeakMap(), aliases = new WeakMap(), aliasDepths = new WeakMap();
   const keys = new WeakMap(), strings = new WeakMap();
   // Direct eval can mutate a private record without a syntactic reference.
@@ -432,11 +435,11 @@ function privateStringRecordSelections(nodes, parents, initializerOf, destructur
             name === null || name === "__proto__") { plain = false; break; }
         fields.set(name, property.value);
       }
-      if (plain) records.set(source, {fields, closed: true});
+      if (plain) records.set(source, {fields, closed: true, isArray: false});
     } else if (source?.type === "ArrayExpression" && source.elements.length <= 128 &&
         source.elements.every(element => element && element.type !== "SpreadElement")) {
       source.elements.forEach((value, index) => fields.set(String(index), value));
-      records.set(source, {fields, closed: true});
+      records.set(source, {fields, closed: true, isArray: true});
     }
   }
   const recordOf = (node, depth = 0) => {
@@ -494,6 +497,51 @@ function privateStringRecordSelections(nodes, parents, initializerOf, destructur
     }
     return false;
   };
+  // Prove standard bounded `for (let i = 0; i < arr.length; i++)` loops over
+  // closed array literals so `arr[i]` inside the body expands to its finite elements.
+  const loopArrayBounds = new Map();
+  for (const node of nodes) {
+    if (node.type !== "ForStatement" || node.init?.type !== "VariableDeclaration" || node.init.kind !== "let" ||
+        node.init.declarations.length !== 1) continue;
+    const decl = node.init.declarations[0];
+    if (decl.id?.type !== "Identifier" || decl.init?.type !== "Literal" ||
+        typeof decl.init.value !== "number" || !Number.isInteger(decl.init.value) || decl.init.value < 0) continue;
+    const idxName = decl.id.name;
+    if (node.test?.type !== "BinaryExpression" || node.test.operator !== "<" ||
+        node.test.left?.type !== "Identifier" || node.test.left.name !== idxName ||
+        bindingScopeOf(node.test.left) !== node ||
+        node.test.right?.type !== "MemberExpression" || node.test.right.computed || node.test.right.optional ||
+        node.test.right.property?.type !== "Identifier" || node.test.right.property.name !== "length") continue;
+    const record = recordOf(node.test.right.object);
+    if (!record?.isArray || record.fields.size === 0) continue;
+    const upd = node.update;
+    const updateId = upd?.type === "UpdateExpression" && upd.operator === "++" && upd.argument?.type === "Identifier" ? upd.argument :
+      upd?.type === "AssignmentExpression" && upd.operator === "+=" && upd.left?.type === "Identifier" &&
+      upd.right?.type === "Literal" && typeof upd.right.value === "number" && Number.isInteger(upd.right.value) && upd.right.value > 0 ? upd.left : null;
+    if (!updateId || updateId.name !== idxName || bindingScopeOf(updateId) !== node) continue;
+    loopArrayBounds.set(node, {name: idxName, record, declId: decl.id, updateId, body: node.body});
+  }
+  if (loopArrayBounds.size) {
+    for (const node of nodes) {
+      if (node.type !== "Identifier") continue;
+      const scope = bindingScopeOf(node);
+      const bound = loopArrayBounds.get(scope);
+      if (!bound || node.name !== bound.name || node === bound.declId || node === bound.updateId) continue;
+      if (isWrite(node)) loopArrayBounds.delete(scope);
+    }
+  }
+  const isInsideNode = (child, ancestor) => {
+    for (let cur = child; cur; cur = parents.get(cur)) if (cur === ancestor) return true;
+    return false;
+  };
+  const isBoundedArrayIndex = (member, record) => {
+    if (!record?.isArray || !member.computed || member.property?.type !== "Identifier") return false;
+    const scope = bindingScopeOf(member.property);
+    const bound = loopArrayBounds.get(scope);
+    return Boolean(bound && bound.record === record && bound.name === member.property.name && isInsideNode(member, bound.body));
+  };
+  const isArrayLengthRead = (member, record) => Boolean(record?.isArray && !member.computed &&
+    member.property?.type === "Identifier" && member.property.name === "length");
   for (const node of nodes) {
     const record = recordOf(node);
     if (!record) continue;
@@ -508,13 +556,17 @@ function privateStringRecordSelections(nodes, parents, initializerOf, destructur
       const use = parents.get(parent), selected = selectedKeys(parent);
       const receiver = (use?.type === "CallExpression" || use?.type === "NewExpression") && use.callee === parent ||
         use?.type === "TaggedTemplateExpression" && use.tag === parent;
-      if (!receiver && selected?.length && selected.every(key => record.fields.has(key))) continue;
+      if (!receiver && (isArrayLengthRead(parent, record) || isBoundedArrayIndex(parent, record) ||
+          selected?.length && selected.every(key => record.fields.has(key)))) continue;
     }
     record.closed = false;
   }
   return member => {
-    const record = recordOf(member.object), selected = selectedKeys(member);
-    return record?.closed && !member.optional && selected?.length && selected.every(key => record.fields.has(key))
+    const record = recordOf(member.object);
+    if (!record?.closed || member.optional) return null;
+    if (isBoundedArrayIndex(member, record)) return [...record.fields.values()];
+    const selected = selectedKeys(member);
+    return selected?.length && selected.every(key => record.fields.has(key))
       ? selected.map(key => record.fields.get(key)) : null;
   };
 }
@@ -863,41 +915,55 @@ function freshPrototypeInstallations(nodes) {
  * this alias proof. No source code is evaluated.
  */
 function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
-  const RENDERER = 1, CANVAS = 2, WEBGL = 4, WEBGPU = 8, NAMESPACE = 16, DOM = 32;
-  const ORBIT_CTOR = 64, CONTROLS = 128, BASE_CTOR = 256, ORBIT_NAMESPACE = 512, BASE_NAMESPACE = 1024;
-  const COMPOSER_CTOR = 2048, PASS_CTOR = 4096, COMPOSER = 8192, PASS = 16384;
+  const RENDERER = 1n << 0n, CANVAS = 1n << 1n, WEBGL = 1n << 2n, WEBGPU = 1n << 3n, NAMESPACE = 1n << 4n, DOM = 1n << 5n;
+  const ORBIT_CTOR = 1n << 6n, CONTROLS = 1n << 7n, BASE_CTOR = 1n << 8n, ORBIT_NAMESPACE = 1n << 9n, BASE_NAMESPACE = 1n << 10n;
+  const COMPOSER_CTOR = 1n << 11n, PASS_CTOR = 1n << 12n, COMPOSER = 1n << 13n, PASS = 1n << 14n;
   // Camera controls share a constructor signature, but each module namespace
   // keeps its own source proof. Reserve distinct roles for different signatures.
-  const FIRST_PERSON_CTOR = ORBIT_CTOR, FIRST_PERSON_NAMESPACE = 65536;
-  const GPGPU_CTOR = 131072, GPGPU = 262144, GPGPU_NAMESPACE = 524288;
-  const MAP_CTOR = ORBIT_CTOR, MAP_NAMESPACE = 2097152;
-  const TRACKBALL_CTOR = ORBIT_CTOR, TRACKBALL_NAMESPACE = 8388608;
-  const FLY_CTOR = ORBIT_CTOR, FLY_NAMESPACE = 33554432;
-  const INSPECTOR_CTOR = 67108864, INSPECTOR = 134217728, INSPECTOR_NAMESPACE = 268435456;
-  const POINTER_LOCK_CTOR = ORBIT_CTOR, POINTER_LOCK_NAMESPACE = 1073741824;
-  const DRAG_CTOR = 32768, DRAG_NAMESPACE = 1048576;
-  const PIPELINE_CTOR = 4194304, PIPELINE = 16777216, PIPELINE_NAMESPACE = 536870912;
+  const FIRST_PERSON_CTOR = ORBIT_CTOR, FIRST_PERSON_NAMESPACE = 1n << 16n;
+  const GPGPU_CTOR = 1n << 17n, GPGPU = 1n << 18n, GPGPU_NAMESPACE = 1n << 19n;
+  const MAP_CTOR = ORBIT_CTOR, MAP_NAMESPACE = 1n << 21n;
+  const TRACKBALL_CTOR = ORBIT_CTOR, TRACKBALL_NAMESPACE = 1n << 23n;
+  const FLY_CTOR = ORBIT_CTOR, FLY_NAMESPACE = 1n << 25n;
+  const INSPECTOR_CTOR = 1n << 26n, INSPECTOR = 1n << 27n, INSPECTOR_NAMESPACE = 1n << 28n;
+  const POINTER_LOCK_CTOR = ORBIT_CTOR, POINTER_LOCK_NAMESPACE = 1n << 30n;
+  const DRAG_CTOR = 1n << 15n, DRAG_NAMESPACE = 1n << 20n;
+  const PIPELINE_CTOR = 1n << 22n, PIPELINE = 1n << 24n, PIPELINE_NAMESPACE = 1n << 29n;
+  const PMREM_CTOR = 1n << 31n, PMREM = 1n << 32n, PMREM_NAMESPACE = 1n << 33n;
+  const CUBE_CAMERA_CTOR = 1n << 34n, CUBE_CAMERA = 1n << 35n;
+  const QUAD_MESH_CTOR = 1n << 36n, QUAD_MESH = 1n << 37n, QUAD_MESH_NAMESPACE = 1n << 38n;
   const pipelineConstructors = new Set(["RenderPipeline", "DirectRenderPipeline", "PostProcessing"]);
+  const pmremConstructors = new Set(["PMREMGenerator"]);
   const CONTROL_CONSTRUCTORS = ORBIT_CTOR | DRAG_CTOR;
-  const CONSTRUCTOR = WEBGL | WEBGPU, ALL_CONSTRUCTORS = CONSTRUCTOR | CONTROL_CONSTRUCTORS | BASE_CTOR | COMPOSER_CTOR | PASS_CTOR | GPGPU_CTOR | INSPECTOR_CTOR | PIPELINE_CTOR;
-  const RESOURCE = RENDERER | CANVAS | ALL_CONSTRUCTORS | NAMESPACE | CONTROLS | COMPOSER | PASS | GPGPU | INSPECTOR | PIPELINE;
+  const CONSTRUCTOR = WEBGL | WEBGPU, ALL_CONSTRUCTORS = CONSTRUCTOR | CONTROL_CONSTRUCTORS | BASE_CTOR | COMPOSER_CTOR | PASS_CTOR | GPGPU_CTOR | INSPECTOR_CTOR | PIPELINE_CTOR | PMREM_CTOR | CUBE_CAMERA_CTOR | QUAD_MESH_CTOR;
+  const RESOURCE = RENDERER | CANVAS | ALL_CONSTRUCTORS | NAMESPACE | CONTROLS | COMPOSER | PASS | GPGPU | INSPECTOR | PIPELINE | PMREM | CUBE_CAMERA | QUAD_MESH;
   const consumerKind = role => role === "orbit" ? ORBIT_CTOR : role === "base" ? BASE_CTOR :
     role === "first-person" ? FIRST_PERSON_CTOR : role === "gpu-computation" ? GPGPU_CTOR :
     role === "map" ? MAP_CTOR : role === "trackball" ? TRACKBALL_CTOR : role === "fly" ? FLY_CTOR :
     role === "pointer-lock" ? POINTER_LOCK_CTOR : role === "drag" ? DRAG_CTOR :
     role === "renderer-inspector" ? INSPECTOR_CTOR : role === "render-pipeline" ? PIPELINE_CTOR :
-    role === "webgpu" ? WEBGPU : role === "webgl" ? WEBGL : role === "composer" ? COMPOSER_CTOR : role === "pass" ? PASS_CTOR : 0;
+    role === "pmrem-generator" ? PMREM_CTOR : role === "cube-camera" ? CUBE_CAMERA_CTOR :
+    role === "quad-mesh" ? QUAD_MESH_CTOR :
+    role === "webgpu" ? WEBGPU : role === "webgl" ? WEBGL : role === "composer" ? COMPOSER_CTOR : role === "pass" ? PASS_CTOR : 0n;
+  const baseNamespaceBits = role => {
+    if (!role || role !== "base" && !role.endsWith("-base")) return 0n;
+    const parts = new Set(role.split("-"));
+    return BASE_NAMESPACE |
+      (parts.has("pipeline") ? PIPELINE_NAMESPACE : 0n) |
+      (parts.has("pmrem") ? PMREM_NAMESPACE : 0n) |
+      (parts.has("quad") ? QUAD_MESH_NAMESPACE : 0n);
+  };
   const functions = new Set(["FunctionDeclaration", "FunctionExpression", "ArrowFunctionExpression"]);
   const lexical = new Set(["Program", "BlockStatement", "StaticBlock", "CatchClause",
     "ForStatement", "ForInStatement", "ForOfStatement", "SwitchStatement", ...functions]);
   const classes = new Set(["ClassDeclaration", "ClassExpression"]);
   const scopes = new WeakMap(), enclosing = new WeakMap(), parents = new WeakMap();
   const nodes = [], globals = new Map(), escapes = [], reported = new WeakSet();
-  const ctorKind = name => name === "WebGLRenderer" ? WEBGL : name === "WebGPURenderer" ? WEBGPU : 0;
+  const ctorKind = name => name === "WebGLRenderer" ? WEBGL : name === "WebGPURenderer" ? WEBGPU : 0n;
   const declare = (scope, names) => {
     if (!scopes.has(scope)) scopes.set(scope, new Map());
     const bindings = scopes.get(scope);
-    for (const name of names) if (!bindings.has(name)) bindings.set(name, {kind: 0, local: true});
+    for (const name of names) if (!bindings.has(name)) bindings.set(name, {kind: 0n, consumerSource: 0n, local: true});
   };
   walk.fullAncestor(ast, (node, _state, ancestors) => {
     nodes.push(node);
@@ -938,7 +1004,7 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
             role === "map" ? MAP_NAMESPACE : role === "trackball" ? TRACKBALL_NAMESPACE : role === "fly" ? FLY_NAMESPACE :
             role === "pointer-lock" ? POINTER_LOCK_NAMESPACE : role === "drag" ? DRAG_NAMESPACE :
             role === "renderer-inspector" ? INSPECTOR_NAMESPACE :
-            role === "gpu-computation" ? GPGPU_NAMESPACE : role === "pipeline-base" ? BASE_NAMESPACE | PIPELINE_NAMESPACE : role === "base" ? BASE_NAMESPACE : 0;
+            role === "gpu-computation" ? GPGPU_NAMESPACE : baseNamespaceBits(role);
           cell.kind |= NAMESPACE | cell.consumerSource;
         }
       }
@@ -961,7 +1027,7 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
       const found = scopes.get(chain[index])?.get(node.name);
       if (found) return found;
     }
-    if (!globals.has(node.name)) globals.set(node.name, {kind: ctorKind(node.name), local: false});
+    if (!globals.has(node.name)) globals.set(node.name, {kind: ctorKind(node.name), consumerSource: 0n, local: false});
     return globals.get(node.name);
   };
   const report = (node, reason) => {
@@ -971,8 +1037,8 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
     escapes.push({type: "renderer_resource_escape", reason, source_span: span, sourceSpan: span});
   };
   const propertyKind = (object, names) => {
-    if (!names) return 0;
-    let result = names.reduce((kind, name) => kind | ctorKind(name), 0);
+    if (!names) return 0n;
+    let result = names.reduce((kind, name) => kind | ctorKind(name), 0n);
     if (object & ORBIT_NAMESPACE && names.includes("OrbitControls")) result |= ORBIT_CTOR;
     if (object & FIRST_PERSON_NAMESPACE && names.includes("FirstPersonControls")) result |= FIRST_PERSON_CTOR;
     if (object & MAP_NAMESPACE && names.includes("MapControls")) result |= MAP_CTOR;
@@ -983,6 +1049,9 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
     if (object & GPGPU_NAMESPACE && names.includes("GPUComputationRenderer")) result |= GPGPU_CTOR;
     if (object & INSPECTOR_NAMESPACE && names.includes("RendererInspector")) result |= INSPECTOR_CTOR;
     if (object & PIPELINE_NAMESPACE && names.some(name => pipelineConstructors.has(name))) result |= PIPELINE_CTOR;
+    if (object & PMREM_NAMESPACE && names.some(name => pmremConstructors.has(name))) result |= PMREM_CTOR;
+    if (consumerContract?.cubeCameras && object & BASE_NAMESPACE && names.includes("CubeCamera")) result |= CUBE_CAMERA_CTOR;
+    if (object & QUAD_MESH_NAMESPACE && names.includes("QuadMesh")) result |= QUAD_MESH_CTOR;
     if (object & BASE_NAMESPACE && names.some(name =>
       ["Controls", "EventDispatcher", "Renderer", "CanvasTarget", "InspectorBase"].includes(name))) result |= BASE_CTOR;
     if (object & (RENDERER | CONTROLS) && names.some(name => name === "domElement")) result |= CANVAS;
@@ -1088,25 +1157,26 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
   let values = new WeakMap();
   const pendingValues = new WeakSet();
   const kind = (node, depth = 0) => {
-    if (!node) return 0;
+    if (!node) return 0n;
     if (depth > 64) { report(node, "alias-expression-limit"); return RESOURCE; }
     if (values.has(node)) return values.get(node);
     if (pendingValues.has(node)) { report(node, "alias-expression-cycle"); return RESOURCE; }
     pendingValues.add(node);
     const child = value => kind(value, depth + 1);
-    let value = 0;
+    let value = 0n;
     switch (node.type) {
       case "Identifier": {
         const cell = binding(node);
-        value = cell.kind | (!cell.local && node.name === "document" ? DOM : 0);
+        value = cell.kind | (!cell.local && node.name === "document" ? DOM : 0n);
         break;
       }
       case "NewExpression": {
         const constructor = child(node.callee);
-        value = (constructor & CONSTRUCTOR ? RENDERER : 0) | (constructor & CONTROL_CONSTRUCTORS ? CONTROLS : 0) |
-          (constructor & COMPOSER_CTOR ? COMPOSER : 0) | (constructor & PASS_CTOR ? PASS : 0) |
-          (constructor & GPGPU_CTOR ? GPGPU : 0) | (constructor & INSPECTOR_CTOR ? INSPECTOR : 0) |
-          (constructor & PIPELINE_CTOR ? PIPELINE : 0);
+        value = (constructor & CONSTRUCTOR ? RENDERER : 0n) | (constructor & CONTROL_CONSTRUCTORS ? CONTROLS : 0n) |
+          (constructor & COMPOSER_CTOR ? COMPOSER : 0n) | (constructor & PASS_CTOR ? PASS : 0n) |
+          (constructor & GPGPU_CTOR ? GPGPU : 0n) | (constructor & INSPECTOR_CTOR ? INSPECTOR : 0n) |
+          (constructor & PIPELINE_CTOR ? PIPELINE : 0n) | (constructor & PMREM_CTOR ? PMREM : 0n) |
+          (constructor & CUBE_CAMERA_CTOR ? CUBE_CAMERA : 0n) | (constructor & QUAD_MESH_CTOR ? QUAD_MESH : 0n);
         break;
       }
       case "MemberExpression": {
@@ -1122,7 +1192,7 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
       case "CallExpression": {
         const callee = node.callee;
         const helper = localHelper(node);
-        if (closedHelpers.has(helper)) value |= helperReturns.get(helper).reduce((bits, result) => bits | child(result), 0);
+        if (closedHelpers.has(helper)) value |= helperReturns.get(helper).reduce((bits, result) => bits | child(result), 0n);
         if (callee.type === "MemberExpression" && child(callee.object) & DOM &&
             staticPropertyNames(callee)?.every(name => ["createElement", "createElementNS", "getElementById", "querySelector"].includes(name))) value = DOM;
         // init() resolves to its renderer. The promise itself can publish that
@@ -1215,6 +1285,13 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
   const primitiveAsyncResult = node => !node ||
     node.type === "Literal" && (node.value === null || ["string", "number", "boolean", "bigint"].includes(typeof node.value)) ||
     node.type === "UnaryExpression" && node.operator === "void";
+  const literalDefault = node =>
+    node?.type === "Literal" && (node.value === null || ["string", "number", "boolean", "bigint"].includes(typeof node.value)) ||
+    node?.type === "UnaryExpression" && (node.operator === "-" || node.operator === "+") &&
+      node.argument?.type === "Literal" && typeof node.argument.value === "number";
+  const helperParamId = parameter => parameter?.type === "Identifier" ? parameter
+    : parameter?.type === "AssignmentPattern" && parameter.left?.type === "Identifier" && literalDefault(parameter.right)
+      ? parameter.left : null;
   const localHelper = call => {
     if (call.type !== "CallExpression" || call.arguments.some(value => value.type === "SpreadElement")) return null;
     const callee = call.callee;
@@ -1228,7 +1305,7 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
     // opaque because their scheduling/return contract is not proved here.
     if (fn.async && !parents.has(call)) return null;
     if (!helperSafety.has(fn)) {
-      const names = new Set(fn.params.filter(value => value.type === "Identifier").map(value => value.name));
+      const names = new Set(fn.params.map(helperParamId).filter(Boolean).map(value => value.name));
       let safe = !fn.generator && names.size === fn.params.length && !names.has(fn.id?.name) &&
         (!fn.async || fn.body.type === "BlockStatement" || primitiveAsyncResult(fn.body));
       // `arguments` can expose the original call frame without referring to a
@@ -1330,6 +1407,7 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
   // thousands of helper parameters sharing the same module-sized syntax tree.
   const parameterUses = new Map();
   for (const owner of closedHelpers) for (const parameter of owner.params) {
+    if (parameter.type !== "Identifier") continue;
     const cell = binding(parameter);
     if (!helperWrites.has(cell)) parameterUses.set(cell, []);
   }
@@ -1337,6 +1415,7 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
     if (node.type === "Identifier") parameterUses.get(binding(node))?.push(node);
   }
   for (const owner of closedHelpers) for (const parameter of owner.params) {
+    if (parameter.type !== "Identifier") continue;
     if (callbackParameters.size >= 64) break;
     const cell = binding(parameter);
     if (!parameterUses.has(cell)) continue;
@@ -1411,8 +1490,9 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
       }
       const helper = localHelper(node);
       if (helper) for (let index = 0; index < helper.params.length; index++) {
-        mark(helper.params[index], kind(node.arguments[index]));
-        if (closedHelpers.has(helper) && kind(helper.params[index]) & CANVAS) markCanvas(node.arguments[index]);
+        const param = helperParamId(helper.params[index]);
+        mark(param, kind(node.arguments[index]));
+        if (closedHelpers.has(helper) && kind(param) & CANVAS) markCanvas(node.arguments[index]);
       }
     }
     if (!changed) break;
@@ -1433,9 +1513,10 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
   }
   const origins = new Map();
   for (const node of nodes) {
-    const target = node.type === "VariableDeclarator" ? node.id :
-      node.type === "AssignmentExpression" ? node.left : null;
-    const source = node.type === "VariableDeclarator" ? node.init : node.right;
+    if (node.type !== "VariableDeclarator" && node.type !== "AssignmentExpression") continue;
+    const target = node.type === "VariableDeclarator" ? node.id : node.left;
+    const source = node.type === "VariableDeclarator" ? node.init :
+      ["=", "&&=", "||=", "??="].includes(node.operator) ? node.right : node;
     if (!source) continue;
     const selected = target?.type === "Identifier" ? [[target, source]] : recordSelections(target, source) ?? [];
     for (const [target, source] of selected) {
@@ -1446,10 +1527,11 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
   }
   for (const helper of closedHelpers) for (const call of helperCalls.get(helper)) {
     for (let index = 0; index < helper.params.length; index++) {
-      const cell = binding(helper.params[index]);
+      const param = helperParamId(helper.params[index]);
+      const cell = binding(param);
       cell.consumerVariable = true;
       if (!origins.has(cell)) origins.set(cell, []);
-      origins.get(cell).push(call.arguments[index]);
+      origins.get(cell).push(call.arguments[index] ?? (helper.params[index].type === "AssignmentPattern" ? helper.params[index].right : undefined));
     }
   }
   const hostMethods = new Set(["createElement", "createElementNS", "getElementById", "querySelector"]);
@@ -1464,7 +1546,7 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
     }
     if (node.type === "Identifier") {
       const cell = binding(node);
-      if (!origins.has(cell)) return Boolean(cell.consumerSource & expected);
+      if (!origins.has(cell)) return Boolean((cell.consumerSource ?? 0n) & expected);
       if (!cell.consumerVariable || visiting.has(cell)) return false;
       visiting.add(cell);
       const result = origins.get(cell).every(value => visit(value));
@@ -1479,7 +1561,8 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
       expected === DRAG_CTOR ? visit(node.callee, DRAG_CTOR) :
       expected === COMPOSER ? visit(node.callee, COMPOSER_CTOR) : expected === PASS ? visit(node.callee, PASS_CTOR) :
       expected === GPGPU ? visit(node.callee, GPGPU_CTOR) : expected === INSPECTOR ? visit(node.callee, INSPECTOR_CTOR) :
-      expected === PIPELINE ? visit(node.callee, PIPELINE_CTOR) :
+      expected === PIPELINE ? visit(node.callee, PIPELINE_CTOR) : expected === PMREM ? visit(node.callee, PMREM_CTOR) :
+      expected === CUBE_CAMERA ? visit(node.callee, CUBE_CAMERA_CTOR) : expected === QUAD_MESH ? visit(node.callee, QUAD_MESH_CTOR) :
       expected === WEBGL || expected === WEBGPU ? visit(node.callee, expected) : expected === RENDERER && visit(node.callee, CONSTRUCTOR);
     if (node.type === "MemberExpression") {
       const names = staticPropertyNames(node);
@@ -1496,6 +1579,9 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
       if (expected === GPGPU_CTOR) return names.every(name => name === "GPUComputationRenderer") && visit(node.object, GPGPU_NAMESPACE);
       if (expected === INSPECTOR_CTOR) return names.every(name => name === "RendererInspector") && visit(node.object, INSPECTOR_NAMESPACE);
       if (expected === PIPELINE_CTOR) return names.every(name => pipelineConstructors.has(name)) && visit(node.object, PIPELINE_NAMESPACE);
+      if (expected === PMREM_CTOR) return names.every(name => pmremConstructors.has(name)) && visit(node.object, PMREM_NAMESPACE);
+      if (expected === CUBE_CAMERA_CTOR) return Boolean(consumerContract?.cubeCameras) && names.every(name => name === "CubeCamera") && visit(node.object, BASE_NAMESPACE);
+      if (expected === QUAD_MESH_CTOR) return names.every(name => name === "QuadMesh") && visit(node.object, QUAD_MESH_NAMESPACE);
       if ((expected === WEBGPU || expected === RENDERER) && names.every(name => name === "renderer") &&
           visit(node.object, PIPELINE)) return true;
       if (expected === INSPECTOR && consumerContract?.inspectors && names.every(name => name === "inspector"))
@@ -1549,13 +1635,14 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
     return node.type === "NewExpression" && node.callee.type === "Identifier" &&
       node.callee.name === "OffscreenCanvas" && !binding(node.callee).local;
   };
-  const isCanvasAttachment = (call, argument) => {
-    const callee = call.callee;
-    return (kind(argument) & RESOURCE) === CANVAS && callee.type === "MemberExpression" &&
-      closedDomValue(callee.object) && !unknownDomWrite &&
-      staticPropertyNames(callee)?.every(name => !replacedDomMethods.has(name) &&
-        ["appendChild", "append", "prepend", "insertBefore", "replaceChild"].includes(name));
-  };
+  const domAttachMethods = new Set(["appendChild", "append", "prepend", "insertBefore", "replaceChild"]);
+  const isClosedDomAttachCall = call => call.callee.type === "MemberExpression" &&
+    closedDomValue(call.callee.object) && !unknownDomWrite &&
+    staticPropertyNames(call.callee)?.every(name => !replacedDomMethods.has(name) && domAttachMethods.has(name));
+  const isClosedDomRectQuery = call => call.callee.type === "MemberExpression" &&
+    call.arguments.length === 0 && !unknownDomWrite && closedDomValue(call.callee.object) &&
+    staticPropertyNames(call.callee)?.every(name => name === "getBoundingClientRect" && !replacedDomMethods.has(name));
+  const isCanvasAttachment = (call, argument) => (kind(argument) & RESOURCE) === CANVAS && isClosedDomAttachCall(call);
   // InspectorBase.getRenderer() and private renderer state carry the renderer,
   // canvas or backend even when the immediate field is not itself a handle.
   const nativeState = new Set(["backend", "state", "properties", "context", "extensions", "xr", "inspector", "constructor", "__proto__"]);
@@ -1591,10 +1678,12 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
   const listenerReferences = new Map();
   const closedListenerReferences = callback => {
     if (listenerReferences.has(callback)) return listenerReferences.get(callback);
+    const requiredControls = callback.params.length ? DRAG_CTOR : CONTROLS;
     let closed = !["ExportNamedDeclaration", "ExportDefaultDeclaration"].includes(parents.get(callback)?.type);
     // A named listener cannot expose its call frame through .arguments/.caller
     // or an escaped alias. Keep every reference inside ordinary direct calls,
-    // immutable local aliases and the same proved DragControls event boundary.
+    // immutable local aliases and the same proved controls event boundary
+    // (DragControls for 1-arg event readers; any verified CONTROLS for 0-arg listeners).
     for (const node of nodes) {
       if (node.type === "ExportNamedDeclaration" && !node.source &&
           (node.specifiers.some(specifier => listenerTarget(specifier.local) === callback) ||
@@ -1605,7 +1694,7 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
       const declaration = node === callback.id || parent?.type === "VariableDeclarator" && parent.id === node;
       const alias = parent?.type === "VariableDeclarator" && parent.init === node && listenerTarget(parent.id) === callback;
       const call = parent?.type === "CallExpression" && parent.callee === node && !parent.arguments.some(value => value.type === "SpreadElement");
-      const event = controlsListenerCall(parent) && parent.arguments[1] === node && closedConsumerValue(parent.callee.object, DRAG_CTOR);
+      const event = controlsListenerCall(parent) && parent.arguments[1] === node && closedConsumerValue(parent.callee.object, requiredControls);
       if (!declaration && !alias && !call && !event) { closed = false; break; }
     }
     listenerReferences.set(callback, closed);
@@ -1615,11 +1704,12 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
     if (!controlsListenerCall(call)) return false;
     const argument = call.arguments[1], named = argument.type === "Identifier";
     const callback = named ? listenerTarget(argument) : localHelper({type: "CallExpression", callee: argument, arguments: []});
-    if (named && (!callback || !closedConsumerValue(call.callee.object, DRAG_CTOR) || !closedListenerReferences(callback))) return false;
     if (!functions.has(callback?.type) || callback.id && !named ||
         callback.params.length > 1 || callback.params.some(parameter => parameter.type !== "Identifier") ||
         callback.async || callback.generator) return false;
-    if (callback.params.length && !closedConsumerValue(call.callee.object, DRAG_CTOR)) return false;
+    const requiredControls = callback.params.length ? DRAG_CTOR : CONTROLS;
+    if (!closedConsumerValue(call.callee.object, requiredControls)) return false;
+    if (named && !closedListenerReferences(callback)) return false;
     const event = callback.params[0] && binding(callback.params[0]);
     const fields = new Set(["object", "type"]);
     let closed = true;
@@ -1669,6 +1759,21 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
   const pipelineMethods = new Set(["render", "renderAsync", "dispose"]);
   const pipelineSettings = new Set(["outputNode", "outputColorTransform", "needsUpdate"]);
   const pipelineViews = new Set([...pipelineSettings, "renderer", "isRenderPipeline", "isDirectRenderPipeline"]);
+  // PMREMGenerator (served by createPMREMGeneratorClass on routed builds) owns
+  // its renderer internally and returns only standard RenderTarget instances.
+  // Private fields, prototype mutations and escaping instances stay opaque.
+  const pmremMethods = new Set(["fromScene", "fromSceneAsync", "fromEquirectangular", "fromEquirectangularAsync",
+    "fromCubemap", "fromCubemapAsync", "compileCubemapShader", "compileEquirectangularShader", "dispose"]);
+  // Verified pinned CubeCamera never retains the renderer; update(renderer, scene)
+  // only calls public render-target/render methods and depth-reverse query.
+  const cubeCameraMethods = new Set(["update", "updateCoordinateSystem", "updateMatrixWorld", "updateWorldMatrix"]);
+  const cubeCameraSettings = new Set(["activeMipmapLevel", "coordinateSystem", "visible", "name", "renderOrder"]);
+  const cubeCameraViews = new Set([...cubeCameraSettings, "position", "rotation", "quaternion", "scale", "layers", "renderTarget", "matrixWorld", "up"]);
+  // Verified pinned QuadMesh (three/webgpu) never retains its renderer; render/
+  // renderAsync only invoke public renderer.render(this, _camera) / init().
+  const quadMeshMethods = new Set(["render", "renderAsync", "updateMatrix", "updateMatrixWorld", "updateWorldMatrix"]);
+  const quadMeshSettings = new Set(["material", "visible", "name", "renderOrder"]);
+  const quadMeshViews = new Set([...quadMeshSettings, "camera", "geometry", "isQuadMesh", "isMesh", "position", "rotation", "quaternion", "scale", "layers", "matrixWorld"]);
   const privatePrototypes = consumerContract && freshPrototypeInstallations(nodes);
   const reflection = new Set(["prototype", "__proto__", "constructor", "getPrototypeOf", "setPrototypeOf",
     "defineProperty", "defineProperties", "getOwnPropertyDescriptor", "getOwnPropertyDescriptors",
@@ -1717,9 +1822,16 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
       return helperReturns.get(localHelper(node)).some(visit);
     return false;
   };
+  // Only FirstPersonControls invokes domElement.focus(); non-DOM .focus writes
+  // (e.g. spotLight.shadow.focus = 1) must not block unrelated controls contracts.
+  const hasFirstPersonControls = Boolean(consumerContract && (
+    consumerContract.firstPerson === true ||
+    [...(consumerContract.bindings?.values() ?? [])].includes("first-person") ||
+    [...(consumerContract.namespaces?.values() ?? [])].includes("first-person")
+  ));
   const controlsHostMethods = new Set(["addEventListener", "removeEventListener", "setPointerCapture", "releasePointerCapture",
     "requestPointerLock", "exitPointerLock",
-    "getRootNode", "getBoundingClientRect", "focus", ...hostMethods, "appendChild", "append", "prepend", "insertBefore", "replaceChild"]);
+    "getRootNode", "getBoundingClientRect", ...(hasFirstPersonControls ? ["focus"] : []), ...hostMethods, "appendChild", "append", "prepend", "insertBefore", "replaceChild"]);
   const isControlsCanvasInput = (call, argument, index) => (kind(argument) & RESOURCE) === CANVAS &&
     !call.arguments.some(value => value.type === "SpreadElement") && closedDomValue(argument) &&
     (call.type === "NewExpression" && closedConsumerValue(call.callee, CONTROL_CONSTRUCTORS) && index === controlsCanvasIndex(call.callee) ||
@@ -1770,6 +1882,20 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
   const isPipelineInput = (call, argument, index) => index === 0 && call.type === "NewExpression" &&
     !call.arguments.some(value => value.type === "SpreadElement") && closedConsumerValue(call.callee, PIPELINE_CTOR) &&
     closedConsumerValue(argument, WEBGPU);
+  const isPmremInput = (call, argument, index) => index === 0 && call.type === "NewExpression" &&
+    !call.arguments.some(value => value.type === "SpreadElement") && call.arguments.length === 1 &&
+    closedConsumerValue(call.callee, PMREM_CTOR) && Boolean(kind(argument) & RENDERER) &&
+    closedConsumerValue(argument, RENDERER);
+  const isCubeCameraInput = (call, argument, index) => index === 0 && call.type === "CallExpression" &&
+    call.callee.type === "MemberExpression" && !call.arguments.some(value => value.type === "SpreadElement") &&
+    call.arguments.length === 2 && staticPropertyNames(call.callee)?.every(name => name === "update") &&
+    closedConsumerValue(call.callee.object, CUBE_CAMERA) && Boolean(kind(argument) & RENDERER) &&
+    closedConsumerValue(argument, RENDERER);
+  const isQuadMeshInput = (call, argument, index) => index === 0 && call.type === "CallExpression" &&
+    call.callee.type === "MemberExpression" && !call.arguments.some(value => value.type === "SpreadElement") &&
+    call.arguments.length === 1 && staticPropertyNames(call.callee)?.every(name => name === "render" || name === "renderAsync") &&
+    closedConsumerValue(call.callee.object, QUAD_MESH) && Boolean(kind(argument) & RENDERER) &&
+    closedConsumerValue(argument, WEBGPU);
   const inspectorAttachment = node => node.type === "AssignmentExpression" && node.operator === "=" && node.left.type === "MemberExpression" &&
     staticPropertyNames(node.left)?.every(name => name === "inspector") && consumerContract?.inspectors &&
     closedConsumerValue(node.left.object, WEBGPU) && closedConsumerValue(node.right, INSPECTOR);
@@ -1792,7 +1918,7 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
   // Native Renderer.resetState delegates to its WebGPU backend; the legacy
   // WebGL method exposes an actual GL state-cache boundary and must retain
   // that renderer. Do not discharge a mixed or unproved receiver by name.
-  const nativeMethods = new Set(["resetState", "getColorBufferType"]);
+  const nativeMethods = new Set(["resetState", "getColorBufferType", "compileComputeAsync", "getArrayBufferAsync", "resolveTimestampsAsync"]);
   const admittedRendererMethod = (receiver, name) => publicMethods.has(name) ||
     nativeMethods.has(name) && closedConsumerValue(receiver, WEBGPU);
   const hasRenderer = nodes.some(node => node.type === "NewExpression" && kind(node) & RENDERER);
@@ -1821,7 +1947,7 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
           kind(node.callee.object) & CONTROLS && staticPropertyNames(node.callee)?.every(name => name === "lookAt") ||
           kind(node.callee.object) & GPGPU && staticPropertyNames(node.callee)?.every(name => name === "setDataType") ||
           kind(node.callee.object) & INSPECTOR && staticPropertyNames(node.callee)?.every(name => name === "setRenderer"))) return visit(node.callee.object);
-    if (node.type === "NewExpression" && kind(node) & (RENDERER | CONTROLS | GPGPU | INSPECTOR | PIPELINE)) return true;
+    if (node.type === "NewExpression" && kind(node) & (RENDERER | CONTROLS | GPGPU | INSPECTOR | PIPELINE | PMREM | CUBE_CAMERA | QUAD_MESH)) return true;
     if (node.type === "MemberExpression" && staticPropertyNames(node)?.every(name => name === "domElement"))
       return visit(node.object);
     return closedDomValue(node);
@@ -1890,7 +2016,9 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
         node.type === "UpdateExpression" || node.type === "UnaryExpression" && node.operator === "delete" ? node.argument : null;
       if (write?.type === "MemberExpression") {
         const names = staticPropertyNames(write);
-        if (names?.some(name => controlsHostMethods.has(name)) || !names && kind(write.object) & (DOM | CANVAS))
+        if (names?.some(name => controlsHostMethods.has(name) || name === "focus" &&
+            (kind(write.object) & (DOM | CANVAS) || objectIntrinsic(write.object, new Set(), 0, true))) ||
+            !names && kind(write.object) & (DOM | CANVAS))
           report(node, "controls-host-method-mutation");
         if (kind(write.object) & CANVAS && !names?.every(name => ["width", "height", "id", "className", "tabIndex", "style"].includes(name)))
           report(node, "opaque-canvas-write");
@@ -1926,6 +2054,18 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
           (!closedConsumerValue(node.callee, PIPELINE_CTOR) || node.arguments.some(value => value.type === "SpreadElement") ||
             node.arguments.length < 1 || node.arguments.length > 2 || !closedConsumerValue(node.arguments[0], WEBGPU)))
         report(node, "unclosed-pipeline-constructor");
+      if (node.type === "NewExpression" && kind(node.callee) & PMREM_CTOR &&
+          (!closedConsumerValue(node.callee, PMREM_CTOR) || node.arguments.some(value => value.type === "SpreadElement") ||
+            node.arguments.length !== 1 || !(kind(node.arguments[0]) & RENDERER) || !closedConsumerValue(node.arguments[0], RENDERER)))
+        report(node, "unclosed-pmrem-constructor");
+      if (node.type === "NewExpression" && kind(node.callee) & CUBE_CAMERA_CTOR &&
+          (!closedConsumerValue(node.callee, CUBE_CAMERA_CTOR) || node.arguments.some(value => value.type === "SpreadElement") ||
+            node.arguments.length !== 3))
+        report(node, "unclosed-cube-camera-constructor");
+      if (node.type === "NewExpression" && kind(node.callee) & QUAD_MESH_CTOR &&
+          (!closedConsumerValue(node.callee, QUAD_MESH_CTOR) || node.arguments.some(value => value.type === "SpreadElement") ||
+            node.arguments.length > 1))
+        report(node, "unclosed-quad-mesh-constructor");
       if (node.type === "CallExpression" && node.callee.type === "MemberExpression" &&
           kind(node.callee.object) & RENDERER &&
           !staticPropertyNames(node.callee)?.every(name => admittedRendererMethod(node.callee.object, name)) && !isEffectsCall(node))
@@ -1947,6 +2087,15 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
         if (kind(node.callee.object) & PIPELINE && (!closedConsumerValue(node.callee.object, PIPELINE) ||
             !staticPropertyNames(node.callee)?.every(name => pipelineMethods.has(name))))
           report(node, "opaque-pipeline-method");
+        if (kind(node.callee.object) & PMREM && (!closedConsumerValue(node.callee.object, PMREM) ||
+            !staticPropertyNames(node.callee)?.every(name => pmremMethods.has(name))))
+          report(node, "opaque-pmrem-method");
+        if (kind(node.callee.object) & CUBE_CAMERA && (!closedConsumerValue(node.callee.object, CUBE_CAMERA) ||
+            !staticPropertyNames(node.callee)?.every(name => cubeCameraMethods.has(name))))
+          report(node, "opaque-cube-camera-method");
+        if (kind(node.callee.object) & QUAD_MESH && (!closedConsumerValue(node.callee.object, QUAD_MESH) ||
+            !staticPropertyNames(node.callee)?.every(name => quadMeshMethods.has(name))))
+          report(node, "opaque-quad-mesh-method");
         if (kind(node.callee.object) & INSPECTOR) {
           const names = staticPropertyNames(node.callee);
           if (!closedConsumerValue(node.callee.object, INSPECTOR) || !names?.every(name => inspectorMethods.has(name)))
@@ -1962,14 +2111,17 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
         }
         // DOM event callbacks receive the canvas as this/event.target. They are
         // not closed merely because the canvas came from a verified controls.
-        if (consumerContract && kind(node.callee.object) & CANVAS) report(node, "opaque-canvas-method");
+        // Ordinary DOM child attachment on a verified container (e.g.
+        // container.appendChild(...) where container is also OrbitControls' domElement)
+        // never registers callbacks or touches native context state.
+        if (consumerContract && kind(node.callee.object) & CANVAS && !isClosedDomAttachCall(node) && !isClosedDomRectQuery(node)) report(node, "opaque-canvas-method");
       }
       if (hasRenderer && node.callee.type === "Identifier" && node.callee.name === "eval")
         report(node, "opaque-eval");
       for (const [index, argument] of node.arguments.entries()) {
         const value = kind(argument.type === "SpreadElement" ? argument.argument : argument);
         const helper = localHelper(node);
-        if (value & RESOURCE && !isCanvasAttachment(node, argument) && !isControlsCanvasInput(node, argument, index) && !isPassInput(node, argument, index) && !isComputationInput(node, argument, index) && !isInspectorInput(node, argument, index) && !isPipelineInput(node, argument, index) &&
+        if (value & RESOURCE && !isCanvasAttachment(node, argument) && !isControlsCanvasInput(node, argument, index) && !isPassInput(node, argument, index) && !isComputationInput(node, argument, index) && !isInspectorInput(node, argument, index) && !isPipelineInput(node, argument, index) && !isPmremInput(node, argument, index) && !isCubeCameraInput(node, argument, index) && !isQuadMeshInput(node, argument, index) &&
             !(helper && (!helper.async || closedHelpers.has(helper)) && index < helper.params.length))
           report(node, "opaque-call-argument");
       }
@@ -1994,15 +2146,26 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
       if (node.left.type === "MemberExpression" && kind(node.left.object) & PIPELINE &&
           (!closedConsumerValue(node.left.object, PIPELINE) || !staticPropertyNames(node.left)?.every(name => pipelineSettings.has(name))))
         report(node, "pipeline-member-write");
+      if (node.left.type === "MemberExpression" && kind(node.left.object) & PMREM)
+        report(node, "pmrem-member-write");
+      if (node.left.type === "MemberExpression" && kind(node.left.object) & CUBE_CAMERA &&
+          (!closedConsumerValue(node.left.object, CUBE_CAMERA) || !staticPropertyNames(node.left)?.every(name => cubeCameraSettings.has(name))))
+        report(node, "cube-camera-member-write");
+      if (node.left.type === "MemberExpression" && kind(node.left.object) & QUAD_MESH &&
+          (!closedConsumerValue(node.left.object, QUAD_MESH) || !staticPropertyNames(node.left)?.every(name => quadMeshSettings.has(name))))
+        report(node, "quad-mesh-member-write");
       if (consumerContract?.inspectors && node.left.type === "MemberExpression" && kind(node.left.object) & RENDERER &&
           staticPropertyNames(node.left)?.some(name => name === "inspector") && !inspectorAttachment(node))
         report(node, "unclosed-inspector-assignment");
     } else if ((node.type === "UpdateExpression" || node.type === "UnaryExpression" && node.operator === "delete") &&
-        node.argument.type === "MemberExpression" && kind(node.argument.object) & (CONTROLS | COMPOSER | PASS | GPGPU | INSPECTOR | PIPELINE)) {
+        node.argument.type === "MemberExpression" && kind(node.argument.object) & (CONTROLS | COMPOSER | PASS | GPGPU | INSPECTOR | PIPELINE | PMREM | CUBE_CAMERA | QUAD_MESH)) {
       report(node, kind(node.argument.object) & CONTROLS ? "controls-member-write" :
         kind(node.argument.object) & GPGPU ? "gpu-computation-member-write" :
         kind(node.argument.object) & INSPECTOR ? "inspector-member-write" :
-        kind(node.argument.object) & PIPELINE ? "pipeline-member-write" : "postprocessing-member-write");
+        kind(node.argument.object) & PIPELINE ? "pipeline-member-write" :
+        kind(node.argument.object) & PMREM ? "pmrem-member-write" :
+        kind(node.argument.object) & CUBE_CAMERA ? "cube-camera-member-write" :
+        kind(node.argument.object) & QUAD_MESH ? "quad-mesh-member-write" : "postprocessing-member-write");
     } else if (node.type === "ReturnStatement" || node.type === "YieldExpression" || node.type === "ThrowStatement" ||
         node.type === "ArrowFunctionExpression" && node.body.type !== "BlockStatement") {
       const helper = node.type === "ArrowFunctionExpression" ? node : functionOf(node);
@@ -2024,7 +2187,7 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
     } else if (node.type === "TaggedTemplateExpression" && node.quasi.expressions.some(value => kind(value) & RESOURCE)) {
       report(node, "opaque-call-argument");
     } else if (consumerContract && node.type === "BinaryExpression" && node.operator === "instanceof" && kind(node.left) & RESOURCE &&
-        !closedConsumerValue(node.right, kind(node.left) & CONTROLS ? CONTROL_CONSTRUCTORS : kind(node.left) & COMPOSER ? COMPOSER_CTOR : kind(node.left) & PASS ? PASS_CTOR : kind(node.left) & GPGPU ? GPGPU_CTOR : kind(node.left) & INSPECTOR ? INSPECTOR_CTOR : kind(node.left) & PIPELINE ? PIPELINE_CTOR : CONSTRUCTOR)) {
+        !closedConsumerValue(node.right, kind(node.left) & CONTROLS ? CONTROL_CONSTRUCTORS : kind(node.left) & COMPOSER ? COMPOSER_CTOR : kind(node.left) & PASS ? PASS_CTOR : kind(node.left) & GPGPU ? GPGPU_CTOR : kind(node.left) & INSPECTOR ? INSPECTOR_CTOR : kind(node.left) & PIPELINE ? PIPELINE_CTOR : kind(node.left) & CUBE_CAMERA ? CUBE_CAMERA_CTOR : kind(node.left) & QUAD_MESH ? QUAD_MESH_CTOR : CONSTRUCTOR)) {
       report(node, "opaque-instance-check");
     } else if (node.type === "ExportNamedDeclaration") {
       if (node.source && node.specifiers.some(spec =>
@@ -2068,6 +2231,18 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
           recordWrite(node) && !names.every(name => pipelineSettings.has(name)) || !names.every(name => pipelineViews.has(name) ||
           pipelineMethods.has(name) && parents.get(node)?.type === "CallExpression" && parents.get(node).callee === node)))
         report(node, "opaque-pipeline-member");
+      else if (kind(node.object) & PMREM && (!closedConsumerValue(node.object, PMREM) ||
+          recordWrite(node) || !names.every(name =>
+          pmremMethods.has(name) && parents.get(node)?.type === "CallExpression" && parents.get(node).callee === node)))
+        report(node, "opaque-pmrem-member");
+      else if (kind(node.object) & CUBE_CAMERA && (!closedConsumerValue(node.object, CUBE_CAMERA) ||
+          recordWrite(node) && !names.every(name => cubeCameraSettings.has(name)) || !names.every(name => cubeCameraViews.has(name) ||
+          cubeCameraMethods.has(name) && parents.get(node)?.type === "CallExpression" && parents.get(node).callee === node)))
+        report(node, "opaque-cube-camera-member");
+      else if (kind(node.object) & QUAD_MESH && (!closedConsumerValue(node.object, QUAD_MESH) ||
+          recordWrite(node) && !names.every(name => quadMeshSettings.has(name)) || !names.every(name => quadMeshViews.has(name) ||
+          quadMeshMethods.has(name) && parents.get(node)?.type === "CallExpression" && parents.get(node).callee === node)))
+        report(node, "opaque-quad-mesh-member");
     } else if (node.type === "VariableDeclarator" && node.id.type !== "Identifier" && kind(node.init) & RESOURCE) {
       if (!(node.id.type === "ObjectPattern" && node.id.properties.every(property =>
           property.type === "Property" && property.value.type === "Identifier" &&

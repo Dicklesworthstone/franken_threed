@@ -191,6 +191,28 @@ test('flat normals skip with unchanged deformation and run after changed deforma
   assert.deepEqual(d.submissions[0].map(p=>p.entryPoint),['deform','flat_normals']);await drain(meshes);
 });
 
+test('motion preserves presented output through multiple updates and skips until main submission',async t=>{
+  const d=recordingDevice(),p=packedPose(1);
+  const mesh=await createGpuAnimationDeformer(d,p,geometry(0,{flat:true}),{motionHistory:true});
+  t.after(()=>mesh.dispose());
+  const first=mesh.presentOutput(),allocated=d.buffers.length;
+  p.morphWeights[0]=.25;
+  d.onSubmit=()=>assert.equal(mesh.vertexBuffer,first);
+  mesh.update();d.onSubmit=null;
+  const next=mesh.vertexBuffer;
+  assert.notEqual(next,first);
+  p.morphWeights[0]=.5;
+  mesh.update();
+  assert.equal(mesh.presentOutput(),next);
+  assert.equal(batch([mesh],{skipUnchanged:true}).dispatches,0);
+  assert.equal(mesh.vertexBuffer,next);
+  p.morphWeights[0]=.75;
+  mesh.update();
+  assert.equal(mesh.vertexBuffer,first);
+  assert.equal(d.buffers.length,allocated);
+  await mesh.whenIdle();
+});
+
 test('unskinned unmorphed geometry requires no further compute after initial creation',async t=>{
   const d=recordingDevice(),p=packedPose(1,{skin:false,morph:false});
   const m=await createGpuAnimationDeformer(d,p,geometry(0,{skin:false,morph:false}));t.after(()=>m.dispose());d.clear();

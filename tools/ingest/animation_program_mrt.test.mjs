@@ -91,9 +91,22 @@ test('immediate callback-created MRT programs use the same attachment mapping', 
   assert.deepEqual(record.pipelines.normal.fragment.targets.map(target => target.format), ['rgba8unorm', 'rgba16float']);
 });
 
-const arrayProgram = (declarations, body) => compileEsslProgram(
+const arrayProgram = (declarations, body, options) => compileEsslProgram(
   '#version 300 es\nvoid main(){gl_Position=vec4(0.,0.,0.,1.);}',
-  '#version 300 es\nprecision highp float;precision highp int;\n' + declarations + '\nvoid main(){' + body + '}');
+  '#version 300 es\nprecision highp float;precision highp int;\n' + declarations + '\nvoid main(){' + body + '}', options);
+
+test('forward WebGL canvas programs overwrite covered motion and flags without exposing private targets', async t => {
+  const f = fixture(t, ['rgba16float', 'rgba8unorm', 'rgba8unorm', 'rg16float', 'rg8unorm']);
+  const decl = 'layout(location=0) out vec4 color; layout(location=3) out vec4 extra;';
+  const body = 'extra=vec4(.5); color=extra;';
+  assert.deepEqual(arrayProgram(decl, body).reflection.outputs.map(o => o.location), [0, 3]);
+  Object.assign(f.program, arrayProgram(decl, body, {forwardMrt: true}));
+  const record = await f.add();
+  assert.deepEqual(record.reflection.outputs.map(o => o.location), [0, 3, 4]);
+  assert.deepEqual(f.pipelines[0].fragment.targets.map(t => t.writeMask), [15, 0, 0, 15, 15]);
+  assert.match(f.program.fragment, /f3d_motion = vec2<f32>\(100\.0\)/);
+  assert.match(f.program.fragment, /f3d_flags = vec2<f32>\(0\.0, 1\.0 \/ 255\.0\)/);
+});
 
 for (const samples of [1, 4]) test(`compiled output arrays reach every mixed-format target (${samples} samples)`, async t => {
   const f = fixture(t, ['rgba8unorm', 'rgba16float', 'rgba8unorm'], samples);

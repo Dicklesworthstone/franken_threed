@@ -162,11 +162,12 @@ const safe = name => (RESERVED.has(name) || name.startsWith('__') || name.starts
 const roundUp = (k, n) => Math.ceil(n / k) * k;
 
 /** Compile one program. Returns {vertex, fragment, reflection}. */
-export function compileEsslProgram(vertexSource, fragmentSource, {defines = {}, clipDepth = 'gl', points = false, maxPointSize = 1024, rows = 'webgpu'} = {}) {
+export function compileEsslProgram(vertexSource, fragmentSource, {defines = {}, clipDepth = 'gl', points = false, maxPointSize = 1024, rows = 'webgpu', forwardMrt = false} = {}) {
   if (clipDepth !== 'gl' && clipDepth !== 'webgpu') essError('clipDepth must be gl or webgpu');
   if (rows !== 'gl' && rows !== 'webgpu') essError('rows must be gl or webgpu');
   if (typeof points !== 'boolean' || !(maxPointSize >= 1)) essError('Invalid point options');
   const shared = {
+    forwardMrt,
     uniforms: new Map(),      // name -> {type, field}
     uniformOrder: [],
     samplers: new Map(),      // name -> {type, count, bindings: [k...]}
@@ -213,7 +214,14 @@ export function compileEsslProgram(vertexSource, fragmentSource, {defines = {}, 
   const pointCoordLocation = points ? location : null;
   const vertex = units.vertex.emit({varyings, clipDepth, pointCoordLocation, maxPointSize});
   const fragment = units.fragment.emit({varyings, clipDepth, pointCoordLocation});
-  return {vertex, fragment, reflection: {...reflect(shared, units, varyings), points, maxPointSize: points ? maxPointSize : null, rows}};
+  const reflection = reflect(shared, units, varyings);
+  if (forwardMrt) {
+    reflection.outputs = reflection.outputs.filter(o => o.location === 0);
+    if (reflection.outputs.length) reflection.outputs.push(
+      {name: 'f3d_motion', glslType: 'vec2', location: 3},
+      {name: 'f3d_flags', glslType: 'vec2', location: 4});
+  }
+  return {vertex, fragment, reflection: {...reflection, points, maxPointSize: points ? maxPointSize : null, rows}};
 }
 
 /** Compile one stage without a partner (corpus validation and diagnostics):
@@ -289,6 +297,7 @@ function reflect(shared, units, varyings) {
         glslType: glslName(slot.type), location: o.location + i}))),
     writesPointSize: units.vertex.used.has('gl_PointSize'),
     usesFragCoord: units.fragment.used.has('gl_FragCoord'),
+    ...(shared.implicitCubeLod ? {implicitCubeLod: true} : {}),
     writesFragDepth: units.fragment.used.has('gl_FragDepth'),
     usesFrontFacing: units.fragment.used.has('gl_FrontFacing'),
     discards: units.fragment.discards,
@@ -819,6 +828,9 @@ class Unit {
         const location = o.location + i;
         if (locations.has(location)) essError(`Fragment output location ${location} is already occupied`, o.line);
         locations.add(location);
+        // The WebGL drawing buffer exposes only location zero. The other
+        // attachments of this internal pass are private to the renderer.
+        if (this.shared.forwardMrt && location !== 0) return;
         // A private array retains normal GLSL value/copy semantics. Only the
         // final interface expands; generated member names cannot alias a user
         // output such as colors_e0 next to an array called colors.
@@ -826,6 +838,12 @@ class Unit {
         outFields.push(`@location(${location}) ${field}: ${this.wgsl(slot.type)},`);
         outCopy.push(`out.${field} = ${o.w}${slot.access};`);
       });
+    }
+    if (this.shared.forwardMrt && locations.has(0)) {
+      // Overwriting an opaque PBR fragment must also invalidate its velocity
+      // and deferred-lighting flag. Discard and depth tests cover all outputs.
+      outFields.push('@location(3) f3d_motion: vec2<f32>,', '@location(4) f3d_flags: vec2<f32>,');
+      outCopy.push('out.f3d_motion = vec2<f32>(100.0);', 'out.f3d_flags = vec2<f32>(0.0, 1.0 / 255.0);');
     }
     if (this.used.has('gl_FragDepth')) { outFields.push('@builtin(frag_depth) f3d_frag_depth: f32,'); outCopy.push('out.f3d_frag_depth = f3d_FragDepth;'); }
     const lines = [];
@@ -1953,6 +1971,7 @@ class Unit {
     else if (operation === 'lod' || this.stage !== 'fragment') { fn = 'textureSampleLevel'; list.push(operation === 'lod' ? args[1].c : '0.0'); }
     else if (bias) { fn = 'textureSampleBias'; list.push(args.at(-1).c); }
     else fn = 'textureSample';
+    if (dim === 'cube' && operation === 'implicit' && this.stage === 'fragment') this.shared.implicitCubeLod = true;
     if (offset) list.push(this.textureOffset(expressions[count - 1], args[count - 1], dimensions, ctx, line));
     return {c: `${fn}(${list.join(', ')})`, t: V('float', 4)};
   }

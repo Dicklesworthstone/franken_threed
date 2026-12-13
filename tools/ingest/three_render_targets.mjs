@@ -73,6 +73,12 @@ export class ThreeRenderTargetError extends Error {
 const fail = (code, message) => { throw new ThreeRenderTargetError(code, message); };
 const positive = n => Number.isSafeInteger(n) && n > 0;
 const extent = n => Number.isSafeInteger(n) && n >= 0;
+// Source RenderTarget / WebGLRenderTarget (e.g. EffectComposer with fractional
+// DPR or `width / 2` / `height / 2` on odd viewports) accepts finite >= 1
+// dimensions that WebGL GLsizei / WebGPU GPUIntegerCoordinate truncate via
+// Math.floor, while keeping sub-1 fractions (e.g. 0.5), negatives, NaN and
+// Infinity rejected so one-texel zero backing never masks invalid extents.
+const targetExtent = n => typeof n === 'number' && Number.isFinite(n) && (n === 0 || (n >= 1 && Math.floor(n) <= Number.MAX_SAFE_INTEGER));
 
 function inspectCubeFaces(texture, kind) {
   const faces = texture.image;
@@ -114,12 +120,12 @@ function inspectThreeRenderTargetColor(target, three, texture, cubeMipLevelCount
   const cube = target.isCubeRenderTarget === true || webglCube;
   const volume = target.isRenderTarget3D === true || target.isWebGL3DRenderTarget === true;
   const array = !cube && !volume && (target.depth > 1 || target.isWebGLArrayRenderTarget === true || texture?.isDataArrayTexture === true || texture?.isArrayTexture === true);
-  if (!extent(target.width) || !extent(target.height))
+  if (!targetExtent(target.width) || !targetExtent(target.height))
     fail('SIZE', 'Target dimensions must be non-negative integers');
   // Source Textures.getSize allocates one texel for a zero image dimension.
   // Keep the logical target/viewport unchanged: Bloom's final small-image mip
   // can have a zero viewport, while its cleared backing texture is still sampled.
-  let width = target.width || 1, height = target.height || 1;
+  let width = Math.floor(target.width) || 1, height = Math.floor(target.height) || 1;
   if (!positive(target.depth)) fail('SIZE', 'Target depth must be a positive integer');
   if (target.multiview || cube && volume)
     fail('UNSUPPORTED', 'Expected ordinary 2D, array, volume or cube rendering');
@@ -510,7 +516,7 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
     const resize = nativeResizes.get(entry.target);
     const volumeResize = resize?.dynamic && entry.shape.volume && positive(entry.target.depth);
     const matchesSize = resize && (resize.dynamic
-      ? extent(entry.target.width) && extent(entry.target.height) &&
+      ? targetExtent(entry.target.width) && targetExtent(entry.target.height) &&
         (entry.target.width !== resize.width || entry.target.height !== resize.height || volumeResize && entry.target.depth !== resize.depth)
       : entry.target.width === resize.width && entry.target.height === resize.height);
     if (resize && event?.target === entry.target && (!resize.event || resize.event === event) &&
@@ -572,14 +578,15 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
     const capturedMips = !nativePasses.has(target) && (target.textures?.length > 1 || flipY && target.isWebGL3DRenderTarget === true || !flipY &&
       !target.isCubeRenderTarget && !target.isWebGLCubeRenderTarget && !target.isRenderTarget3D &&
       !target.isWebGL3DRenderTarget && target.depth === 1 && !target.texture?.isDataArrayTexture && !target.texture?.isArrayTexture);
+    const targetWidth = Math.floor(target.width) || 1, targetHeight = Math.floor(target.height) || 1;
     const frozenMrt = capturedMips && entry?.alive && (entry.mrtInitialized || entry.storage) &&
-      entry.shape.width === (target.width || 1) && entry.shape.height === (target.height || 1) &&
+      entry.shape.width === targetWidth && entry.shape.height === targetHeight &&
       (!entry.shape.volume || entry.shape.layers === target.depth) &&
       entry.shape.sampleCount === (target.samples === 4 ? 4 : 1) && entry.shape.textures.length === target.textures.length &&
       entry.shape.colors.every((color, index) => color.texture === target.textures[index] &&
         (flipY || color.sourceVersion === color.texture.version));
     const base = group?.sourceShape ?? group?.shape;
-    const frozenHistory = group?.mipInitialized && base.width === (target.width || 1) && base.height === (target.height || 1) &&
+    const frozenHistory = group?.mipInitialized && base.width === targetWidth && base.height === targetHeight &&
       (!base.volume || base.layers === target.depth) &&
       base.sampleCount === (target.samples === 4 ? 4 : 1) && base.textures.length === target.textures.length &&
       target.textures.every(texture => group.mipProfiles.get(texture)?.sourceVersion === texture.version);

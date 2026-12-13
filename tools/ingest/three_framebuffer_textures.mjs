@@ -219,7 +219,8 @@ export function createThreeFramebufferTextures({three, device, getFormat, signal
   return vec4f(p[i], 0, 1);
 }
 @fragment fn fs(@builtin(position) p: vec4f) -> @location(0) vec4f {
-  let xy = vec2i(i32(region.x) + i32(p.x), i32(region.z) - 1 - i32(region.y) - i32(p.y));
+  let y = i32(region.y) + i32(p.y);
+  let xy = vec2i(i32(region.x) + i32(p.x), select(i32(region.z) - 1 - y, y, region.z == 0u));
   return textureLoad(source, ${volume ? 'vec3i(xy, i32(region.w))' : 'xy'}, 0);
 }`});
       const layout = device.createBindGroupLayout({entries: [
@@ -233,7 +234,8 @@ export function createThreeFramebufferTextures({three, device, getFormat, signal
       copyPipelines.set(key, pipeline);
     }
     state.parameters ??= device.createBuffer({label: 'WebGL framebuffer copy region', size: 16, usage: 64 | 8});
-    device.queue.writeBuffer(state.parameters, 0, new Uint32Array([r.x, r.y, height, sourceFace]));
+    // A zero flip height means the source already stores GL row zero first.
+    device.queue.writeBuffer(state.parameters, 0, new Uint32Array([r.x, r.y, state.glRows ? 0 : height, sourceFace]));
     const view = source.createView({format: sourceFormat, dimension: volume ? '3d' : '2d', baseMipLevel: sourceLevel, mipLevelCount: 1,
       ...(volume ? {} : {baseArrayLayer: sourceFace, arrayLayerCount: 1})});
     const group = device.createBindGroup({layout: pipeline.getBindGroupLayout(0), entries: [
@@ -276,7 +278,7 @@ export function createThreeFramebufferTextures({three, device, getFormat, signal
       return {view: entry.view, sampler: sampler(entry.sampler), sampleType: entry.shape.sampleType, viewDimension: '2d',
         version: texture.version, sourceVersion: texture.source.version};
     },
-    captureFramebuffer(texture, {format = getFormat(), rectangle = null, level = 0, sourceLevel = 0, sourceFace = 0} = {}) {
+    captureFramebuffer(texture, {format = getFormat(), rectangle = null, level = 0, sourceLevel = 0, sourceFace = 0, glRows = false} = {}) {
       live();
       if (leases.size >= maxBindings) fail('BUDGET', 'Queued framebuffer bindings exceed maxBindings');
       const shape = webgl ? entryOf(texture).shape : inspect(texture, format);
@@ -290,7 +292,7 @@ export function createThreeFramebufferTextures({three, device, getFormat, signal
         fail('MIP', 'Framebuffer copy levels must address allocated source and destination images');
       if (rect.z > Math.max(1, entry.shape.width >> level) || rect.w > Math.max(1, entry.shape.height >> level))
         fail('RECTANGLE', 'Framebuffer copy exceeds its allocated texture generation');
-      return lease(entry, {copy: true, rectangle: rect, level, sourceLevel, sourceFace, generateMipmaps: !webgl && texture.generateMipmaps});
+      return lease(entry, {copy: true, rectangle: rect, level, sourceLevel, sourceFace, glRows, generateMipmaps: !webgl && texture.generateMipmaps});
     },
     layout(token) { return validate(token).layout; },
     validateDispatch(tokens) { for (const token of tokens) validate(token); },

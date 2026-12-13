@@ -16,6 +16,9 @@
  * `--visual-preset parity` or r186 parity benchmarks.
  */
 
+import {createVisualBindings, createVisualUniformSlots} from './gpu_visual_bindings.mjs';
+import {SVGF_ATROUS_WAVELET_WGSL, SVGF_TEMPORAL_MOMENTS_WGSL} from './gpu_svgf_motion_blur.mjs';
+
 export const XEGTAO_VISUAL_PRESET_POLICY = Object.freeze({
   optInOnly: true,
   isParity: false,
@@ -24,6 +27,54 @@ export const XEGTAO_VISUAL_PRESET_POLICY = Object.freeze({
 });
 
 export const XEGTAO_UNIFORM_BYTES = 80;
+export const INDIRECT_ALBEDO_SHOULDER_KNEE = 0.80;
+export const INDIRECT_ALBEDO_SHOULDER_CAP = 0.85;
+
+/**
+ * Pure bounce-only dielectric albedo shoulder (`F3D-VQ2.11`).
+ *
+ * Smooth C¹ luminance shoulder compressing dielectric (`metallic < 0.5`) diffuse
+ * albedo strictly above `knee` (0.80) asymptotically toward `cap` (0.85) SOLELY
+ * inside indirect bounce producers (SSGI radiance injection, Jimenez multi-bounce
+ * AO, and Wave 5 probe capture albedo compaction).
+ * Directly viewed surfaces, metals (`metallic >= 0.5`), brand colors,
+ * `MeshBasicMaterial`, and emissives remain 100% untouched.
+ */
+export function applyBounceDielectricAlbedoShoulder(
+  rgb,
+  metallic = 0.0,
+  knee = INDIRECT_ALBEDO_SHOULDER_KNEE,
+  cap = INDIRECT_ALBEDO_SHOULDER_CAP,
+) {
+  const r = Math.max(0, Number.isFinite(rgb?.[0]) ? rgb[0] : 0);
+  const g = Math.max(0, Number.isFinite(rgb?.[1]) ? rgb[1] : 0);
+  const b = Math.max(0, Number.isFinite(rgb?.[2]) ? rgb[2] : 0);
+  if (metallic >= 0.5 || !(cap > knee)) return [r, g, b];
+  const y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  if (y <= knee) return [r, g, b];
+  const headroom = cap - knee;
+  const excess = y - knee;
+  const yOut = knee + headroom * (excess / (excess + headroom));
+  const scale = yOut / Math.max(y, 1e-6);
+  return [r * scale, g * scale, b * scale];
+}
+
+/**
+ * WGSL helper implementing the exact C¹ bounce-only dielectric albedo shoulder
+ * (`0.80` knee -> `0.85` asymptote) for SSGI bounce injection, Jimenez multi-bounce
+ * AO, and future reflection/GI probe compaction.
+ */
+export const BOUNCE_DIELECTRIC_ALBEDO_SHOULDER_WGSL = /* wgsl */ `
+fn f3d_bounce_dielectric_albedo(albedo: vec3<f32>, metalness: f32) -> vec3<f32> {
+  if (metalness >= 0.5) { return albedo; }
+  let c = max(albedo, vec3<f32>(0.0));
+  let y = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+  if (y <= 0.80) { return c; }
+  let excess = y - 0.80;
+  let y_out = 0.80 + 0.05 * (excess / (excess + 0.05));
+  return c * (y_out / max(y, 1e-6));
+}
+`;
 
 /**
  * Packs XeGTAO compute uniforms into an 80-byte (5 x vec4) Float32/Uint32 buffer.
@@ -457,7 +508,7 @@ export async function createGpuXeGtao(device) {
   });
 }
 
-export const SSGI_BITMASK_UNIFORM_BYTES = 64;
+export const SSGI_BITMASK_UNIFORM_BYTES = 80;
 
 export function packSsgiBitmaskUniforms({
   halfWidth = 1,
@@ -466,6 +517,8 @@ export function packSsgiBitmaskUniforms({
   fullHeight = 2,
   tanHalfFovX = 1.0,
   tanHalfFovY = 1.0,
+  projOffsetX = 0.0,
+  projOffsetY = 0.0,
   near = 0.1,
   far = 100.0,
   radius = 1.8,
@@ -475,6 +528,7 @@ export function packSsgiBitmaskUniforms({
   frameIndex = 0,
   orthographic = false,
   octahedralNormals = false,
+  reprojectPrevHdr = false,
   giBoost = 1.6,
 } = {}) {
   const buf = new ArrayBuffer(SSGI_BITMASK_UNIFORM_BYTES);
@@ -494,8 +548,12 @@ export function packSsgiBitmaskUniforms({
   f32[11] = 0.0;
   u32[12] = Math.max(1, Math.min(6, slices >>> 0));
   u32[13] = Math.max(2, Math.min(8, stepsPerSlice >>> 0));
-  u32[14] = ((orthographic ? 1 : 0) | (octahedralNormals ? 2 : 0)) >>> 0;
+  u32[14] = ((orthographic ? 1 : 0) | (octahedralNormals ? 2 : 0) | (reprojectPrevHdr ? 4 : 0)) >>> 0;
   u32[15] = frameIndex >>> 0;
+  f32[16] = Number.isFinite(projOffsetX) ? projOffsetX : 0.0;
+  f32[17] = Number.isFinite(projOffsetY) ? projOffsetY : 0.0;
+  f32[18] = 0.0;
+  f32[19] = 0.0;
   return buf;
 }
 
@@ -506,7 +564,8 @@ export function packSsgiBitmaskUniforms({
  *  - Real 1-bounce diffuse color bleeding & emissive area lighting from previous-frame HDR radiance
  * Outputs `vec4<f32>(indirect_irradiance.rgb, ao_visibility)` into a half-res `rgba16float` texture.
  */
-export const SSGI_BITMASK_HALF_RES_WGSL = /* wgsl */ `
+function buildSsgiBitmaskWgsl(emitBentNormals) {
+  return /* wgsl */ `
 struct SsgiParams {
   half_width: u32,
   half_height: u32,
@@ -522,8 +581,12 @@ struct SsgiParams {
   _pad0: f32,
   slices: u32,
   steps: u32,
-  flags: u32,       // bit0=orthographic, bit1=octahedralNormal
+  flags: u32,       // bit0=orthographic, bit1=octahedralNormal, bit2=reprojectPrevHdr
   frame_index: u32,
+  proj_offset_x: f32,
+  proj_offset_y: f32,
+  _pad1: f32,
+  _pad2: f32,
 }
 
 @group(0) @binding(0) var<uniform> sp: SsgiParams;
@@ -532,6 +595,8 @@ struct SsgiParams {
 @group(0) @binding(3) var normal_material: texture_2d<f32>;
 @group(0) @binding(4) var linear_sampler: sampler;
 @group(0) @binding(5) var ssgi_raw_out: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(6) var velocity_tex: texture_2d<f32>;${emitBentNormals ? `
+@group(0) @binding(7) var bent_normal_out: texture_storage_2d<rgba16float, write>;` : ''}
 
 const SSGI_PI: f32 = 3.141592653589793;
 const SSGI_HALF_PI: f32 = 1.5707963267948966;
@@ -563,7 +628,11 @@ fn ssgi_view_pos(uv: vec2<f32>, z_lin: f32) -> vec3<f32> {
   let ndc_x = uv.x * 2.0 - 1.0;
   let ndc_y = 1.0 - uv.y * 2.0;
   let scale = select(z_lin, 1.0, (sp.flags & 1u) != 0u);
-  return vec3<f32>(ndc_x * sp.tan_half_fov_x * scale, ndc_y * sp.tan_half_fov_y * scale, -z_lin);
+  return vec3<f32>(
+    (ndc_x * sp.tan_half_fov_x + sp.proj_offset_x) * scale,
+    (ndc_y * sp.tan_half_fov_y + sp.proj_offset_y) * scale,
+    -z_lin,
+  );
 }
 
 fn ssgi_sector_mask(a_lo: f32, a_hi: f32) -> u32 {
@@ -591,7 +660,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   let z0 = textureLoad(linear_depth, center_fc, 0).x;
   if (z0 >= sp.far_plane * 0.995) {
-    textureStore(ssgi_raw_out, out_coord, vec4<f32>(0.0, 0.0, 0.0, 1.0));
+    textureStore(ssgi_raw_out, out_coord, vec4<f32>(0.0, 0.0, 0.0, 1.0));${emitBentNormals ? `
+    textureStore(bent_normal_out, out_coord, vec4<f32>(0.0, 0.0, 1.0, 1.0));` : ''}
     return;
   }
 
@@ -612,7 +682,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let noise_step = ssgi_ign(vec2<f32>(gid.xy) + vec2<f32>(13.0, 29.0), sp.frame_index);
 
   var vis_sum = 0.0;
-  var gi_sum = vec3<f32>(0.0);
+  var gi_sum = vec3<f32>(0.0);${emitBentNormals ? `
+  var bn_sum = vec3<f32>(0.0);` : ''}
 
   for (var s: u32 = 0u; s < sp.slices; s = s + 1u) {
     let phi = ((f32(s) + noise_slice) / f32(sp.slices)) * SSGI_PI;
@@ -668,7 +739,22 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let n_s = ssgi_decode_normal(textureLoad(normal_material, sc, 0), is_oct);
             let facing_s = clamp(dot(n_s, -dir_to_s) * 0.6 + 0.4, 0.2, 1.0);
             let dist_atten = 1.0 / (1.0 + dist2 / max(sp.world_radius * sp.world_radius, 0.1));
-            let hdr_s = clamp(textureSampleLevel(prev_hdr, linear_sampler, sample_uv, 0.0).rgb, vec3<f32>(0.0), vec3<f32>(12.0));
+            let use_reproj = (sp.flags & 4u) != 0u;
+            let vc = clamp(vec2<i32>(sample_uv * full_dim_f), vec2<i32>(0), full_dims - vec2<i32>(1));
+            let prev_sample_uv = select(sample_uv, sample_uv - textureLoad(velocity_tex, vc, 0).xy, use_reproj);
+            let in_prev = prev_sample_uv.x >= 0.0 && prev_sample_uv.x <= 1.0 && prev_sample_uv.y >= 0.0 && prev_sample_uv.y <= 1.0;
+            let hdr_dim = vec2<f32>(textureDimensions(prev_hdr));
+            let clamped_sub_uv = clamp(
+              (prev_sample_uv * full_dim_f) / hdr_dim,
+              vec2<f32>(0.5) / hdr_dim,
+              max(full_dim_f - vec2<f32>(0.5), vec2<f32>(0.5)) / hdr_dim,
+            );
+            let fetch_uv = select(clamped_sub_uv, clamp(prev_sample_uv, vec2<f32>(0.0), vec2<f32>(1.0)), use_reproj);
+            let hdr_s = select(
+              vec3<f32>(0.0),
+              clamp(textureSampleLevel(prev_hdr, linear_sampler, fetch_uv, 0.0).rgb, vec3<f32>(0.0), vec3<f32>(12.0)),
+              in_prev,
+            );
             gi_sum += hdr_s * (sector_frac * cos_recv * facing_s * dist_atten * sp.gi_boost);
           }
           bitmask = bitmask | sector;
@@ -677,15 +763,35 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let slice_vis = 1.0 - f32(countOneBits(bitmask)) / 32.0;
-    vis_sum += clamp(slice_vis * proj_n_len, 0.0, 1.0);
+    vis_sum += clamp(slice_vis * proj_n_len, 0.0, 1.0);${emitBentNormals ? `
+    // Zero-fetch cosine-weighted unoccluded bent normal from ~bitmask (8 x 4-bit nibbles)
+    let unocc = ~bitmask;
+    var slice_bn = vec3<f32>(0.0);
+    for (var nb: u32 = 0u; nb < 8u; nb = nb + 1u) {
+      let cnt = f32(countOneBits((unocc >> (nb * 4u)) & 0xfu));
+      if (cnt > 0.0) {
+        let rel_a = ((f32(nb) + 0.5) / 8.0 - 0.5) * SSGI_PI;
+        let abs_a = rel_a + n_angle;
+        let cos_w = max(cos(rel_a), 0.0);
+        slice_bn += (slice_t * sin(abs_a) + v0 * cos(abs_a)) * (cnt * cos_w);
+      }
+    }
+    bn_sum += slice_bn * proj_n_len;` : ''}
   }
 
   let inv_slices = 1.0 / max(f32(sp.slices), 1.0);
   let final_ao = clamp(vis_sum * inv_slices, 0.0, 1.0);
   let final_gi = gi_sum * inv_slices;
-  textureStore(ssgi_raw_out, out_coord, vec4<f32>(final_gi, final_ao));
+  textureStore(ssgi_raw_out, out_coord, vec4<f32>(final_gi, final_ao));${emitBentNormals ? `
+  let bn_len = length(bn_sum);
+  let bent_n = select(n0, normalize(bn_sum / max(bn_len, 1e-6)), bn_len > 1e-5);
+  textureStore(bent_normal_out, out_coord, vec4<f32>(bent_n, final_ao));` : ''}
 }
 `;
+}
+
+export const SSGI_BITMASK_HALF_RES_WGSL = buildSsgiBitmaskWgsl(false);
+export const SSGI_BITMASK_BENT_NORMAL_WGSL = buildSsgiBitmaskWgsl(true);
 
 /**
  * Half-Resolution Temporal Accumulation for Visibility-Bitmask SSGI + AO.
@@ -697,11 +803,15 @@ struct SsgiTempParams {
   half_width: u32,
   half_height: u32,
   reset_history: u32,
-  _pad0: u32,
+  signed_vec: u32, // 0u = unsigned (gi.rgb, ao), 1u = signed unit vector (bent_normal.xyz, ao)
   blend_alpha: f32,
   clamp_gamma: f32,
   _pad1: f32,
   _pad2: f32,
+  full_width: u32,
+  full_height: u32,
+  prev_half_width: u32,
+  prev_half_height: u32,
 }
 
 @group(0) @binding(0) var<uniform> tp: SsgiTempParams;
@@ -722,8 +832,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
   let hdim = vec2<f32>(f32(tp.half_width), f32(tp.half_height));
   let uv = (vec2<f32>(gid.xy) + vec2<f32>(0.5)) / hdim;
-  let vdims = vec2<i32>(textureDimensions(velocity_tex));
-  let vc = clamp(vec2<i32>(uv * vec2<f32>(vdims)), vec2<i32>(0), vdims - vec2<i32>(1));
+  let tex_vdims = vec2<i32>(textureDimensions(velocity_tex));
+  let vdims = vec2<i32>(
+    select(tex_vdims.x, i32(tp.full_width), tp.full_width > 0u),
+    select(tex_vdims.y, i32(tp.full_height), tp.full_height > 0u),
+  );
+  let vc = clamp(vec2<i32>(uv * vec2<f32>(vdims)), vec2<i32>(0), max(vdims - vec2<i32>(1), vec2<i32>(0)));
   let vel = textureLoad(velocity_tex, vc, 0).xy;
   let prev_uv = uv - vel;
   if (prev_uv.x < 0.0 || prev_uv.x > 1.0 || prev_uv.y < 0.0 || prev_uv.y > 1.0) {
@@ -744,13 +858,28 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
   let mean = m1 / 9.0;
   let sigma = sqrt(max(m2 / 9.0 - mean * mean, vec4<f32>(0.0)));
+  let box_min = select(max(mean - sigma * tp.clamp_gamma, vec4<f32>(0.0)), mean - sigma * tp.clamp_gamma, tp.signed_vec != 0u);
+  let hist_tex_dim = vec2<f32>(textureDimensions(ssgi_hist));
+  let prev_hdim = vec2<f32>(
+    f32(select(tp.half_width, tp.prev_half_width, tp.prev_half_width > 0u)),
+    f32(select(tp.half_height, tp.prev_half_height, tp.prev_half_height > 0u)),
+  );
+  let hist_min = vec2<f32>(0.5) / hist_tex_dim;
+  let hist_max = max(prev_hdim - vec2<f32>(0.5), vec2<f32>(0.5)) / hist_tex_dim;
+  let hist_uv = clamp((prev_uv * prev_hdim) / hist_tex_dim, hist_min, hist_max);
   let hist = clamp(
-    textureSampleLevel(ssgi_hist, linear_sampler, prev_uv, 0.0),
-    max(mean - sigma * tp.clamp_gamma, vec4<f32>(0.0)),
+    textureSampleLevel(ssgi_hist, linear_sampler, hist_uv, 0.0),
+    box_min,
     mean + sigma * tp.clamp_gamma,
   );
   let blended = mix(hist, cur, clamp(tp.blend_alpha, 0.05, 1.0));
-  textureStore(ssgi_out, c, vec4<f32>(max(blended.rgb, vec3<f32>(0.0)), clamp(blended.a, 0.0, 1.0)));
+  if (tp.signed_vec != 0u) {
+    let n_len = length(blended.xyz);
+    let out_n = select(cur.xyz, blended.xyz / max(n_len, 1e-6), n_len > 1e-5);
+    textureStore(ssgi_out, c, vec4<f32>(out_n, clamp(blended.a, 0.0, 1.0)));
+  } else {
+    textureStore(ssgi_out, c, vec4<f32>(max(blended.rgb, vec3<f32>(0.0)), clamp(blended.a, 0.0, 1.0)));
+  }
 }
 `;
 
@@ -758,22 +887,38 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
  * Creates a reusable half-res Visibility-Bitmask SSGI + Temporal Accumulation +
  * Bilateral Upsample owner compatible with `createGpuTextureVisualPipeline`.
  */
-export async function createGpuSsgiBitmaskPass(device, preset, bilateralUpsampleWgsl) {
+export async function createGpuSsgiBitmaskPass(
+  device,
+  preset,
+  bilateralUpsampleWgsl,
+  depthShader = code => code,
+  { temporalAccumWgsl = SSGI_TEMPORAL_ACCUM_WGSL } = {},
+) {
   const TEX_USE = (globalThis.GPUTextureUsage?.TEXTURE_BINDING ?? 0x04) |
     (globalThis.GPUTextureUsage?.STORAGE_BINDING ?? 0x08) |
     (globalThis.GPUTextureUsage?.COPY_SRC ?? 0x01);
   const BUF_U = (globalThis.GPUBufferUsage?.UNIFORM ?? 0x40) | (globalThis.GPUBufferUsage?.COPY_DST ?? 0x08);
 
-  const [bitmaskPipe, temporalPipe, upsamplePipe] = await Promise.all([
+  const [bitmaskPipe, temporalPipe, momentsPipe, atrousPipe, upsamplePipe] = await Promise.all([
     device.createComputePipelineAsync({
-      label: 'f3d-ssgi-bitmask',
+      label: 'f3d-ssgi-bitmask-bent-normal',
       layout: 'auto',
-      compute: {module: device.createShaderModule({label: 'f3d-ssgi-bitmask', code: SSGI_BITMASK_HALF_RES_WGSL}), entryPoint: 'main'},
+      compute: {module: device.createShaderModule({label: 'f3d-ssgi-bitmask-bent-normal', code: depthShader(SSGI_BITMASK_BENT_NORMAL_WGSL)}), entryPoint: 'main'},
     }),
     device.createComputePipelineAsync({
       label: 'f3d-ssgi-temporal',
       layout: 'auto',
-      compute: {module: device.createShaderModule({label: 'f3d-ssgi-temporal', code: SSGI_TEMPORAL_ACCUM_WGSL}), entryPoint: 'main'},
+      compute: {module: device.createShaderModule({label: 'f3d-ssgi-temporal', code: temporalAccumWgsl}), entryPoint: 'main'},
+    }),
+    device.createComputePipelineAsync({
+      label: 'f3d-svgf-moments',
+      layout: 'auto',
+      compute: {module: device.createShaderModule({label: 'f3d-svgf-moments', code: SVGF_TEMPORAL_MOMENTS_WGSL}), entryPoint: 'main'},
+    }),
+    device.createComputePipelineAsync({
+      label: 'f3d-svgf-atrous',
+      layout: 'auto',
+      compute: {module: device.createShaderModule({label: 'f3d-svgf-atrous', code: SVGF_ATROUS_WAVELET_WGSL}), entryPoint: 'main'},
     }),
     device.createComputePipelineAsync({
       label: 'f3d-ssgi-upsample',
@@ -782,36 +927,84 @@ export async function createGpuSsgiBitmaskPass(device, preset, bilateralUpsample
     }),
   ]);
 
-  const uBitmask = device.createBuffer({label: 'f3d-ssgi-u-bm', size: SSGI_BITMASK_UNIFORM_BYTES, usage: BUF_U});
-  const uTemp = device.createBuffer({label: 'f3d-ssgi-u-temp', size: 32, usage: BUF_U});
-  const uUp = device.createBuffer({label: 'f3d-ssgi-u-up', size: 32, usage: BUF_U});
-  let halfW = 0, halfH = 0, rawTex = null, hist = [null, null], flip = 0, disposed = false;
+  const bindings = createVisualBindings(device);
+  const uniforms = createVisualUniformSlots(() => ({
+    uBitmask: device.createBuffer({label: 'f3d-ssgi-u-bm', size: SSGI_BITMASK_UNIFORM_BYTES, usage: BUF_U}),
+    uTemp: device.createBuffer({label: 'f3d-ssgi-u-temp', size: 48, usage: BUF_U}),
+    uTempBn: device.createBuffer({label: 'f3d-ssgi-u-temp-bn', size: 48, usage: BUF_U}),
+    uMoments: device.createBuffer({label: 'f3d-svgf-u-mom', size: 32, usage: BUF_U}),
+    uAtrous1: device.createBuffer({label: 'f3d-svgf-u-at1', size: 32, usage: BUF_U}),
+    uAtrous2: device.createBuffer({label: 'f3d-svgf-u-at2', size: 32, usage: BUF_U}),
+    uUp: device.createBuffer({label: 'f3d-ssgi-u-up', size: 32, usage: BUF_U}),
+  }));
+  let halfW = 0, halfH = 0, prevActiveHW = 0, prevActiveHH = 0, allocationCount = 0;
+  let ownedRaw = null, bnRawTex = null, hist = [null, null], bnHist = [null, null], momentsHist = [null, null], atrousPing = null, atrousPong = null, flip = 0, disposed = false;
+  const retiredTextures = new Set();
 
-  function ensureHalf(hw, hh) {
-    if (halfW === hw && halfH === hh && rawTex) return false;
-    rawTex?.destroy?.();
-    hist[0]?.destroy?.();
-    hist[1]?.destroy?.();
-    rawTex = device.createTexture({label: 'f3d-ssgi-raw', size: [hw, hh, 1], format: 'rgba16float', usage: TEX_USE});
+  function retireTextures(textures) {
+    const liveList = textures.filter(Boolean);
+    if (!liveList.length) return;
+    for (const t of liveList) retiredTextures.add(t);
+    const cleanup = () => {
+      for (const t of liveList) {
+        if (retiredTextures.delete(t)) t.destroy?.();
+      }
+    };
+    if (typeof device.queue.onSubmittedWorkDone === 'function') {
+      device.queue.onSubmittedWorkDone().finally(cleanup).catch(() => {});
+    } else {
+      cleanup();
+    }
+  }
+
+  function ensureHalf(hw, hh, rawScratch) {
+    if (halfW === hw && halfH === hh && (rawScratch || ownedRaw) && bnRawTex && atrousPing) return false;
+    bindings.clear();
+    retireTextures([ownedRaw, bnRawTex, hist[0], hist[1], bnHist[0], bnHist[1], momentsHist[0], momentsHist[1], atrousPing, atrousPong]);
+    ownedRaw = rawScratch ? null : device.createTexture({label: 'f3d-ssgi-raw', size: [hw, hh, 1], format: 'rgba16float', usage: TEX_USE});
+    bnRawTex = device.createTexture({label: 'f3d-ssgi-bn-raw', size: [hw, hh, 1], format: 'rgba16float', usage: TEX_USE});
     hist = [
       device.createTexture({label: 'f3d-ssgi-hist0', size: [hw, hh, 1], format: 'rgba16float', usage: TEX_USE}),
       device.createTexture({label: 'f3d-ssgi-hist1', size: [hw, hh, 1], format: 'rgba16float', usage: TEX_USE}),
     ];
+    bnHist = [
+      device.createTexture({label: 'f3d-ssgi-bnhist0', size: [hw, hh, 1], format: 'rgba16float', usage: TEX_USE}),
+      device.createTexture({label: 'f3d-ssgi-bnhist1', size: [hw, hh, 1], format: 'rgba16float', usage: TEX_USE}),
+    ];
+    momentsHist = [
+      device.createTexture({label: 'f3d-svgf-mom0', size: [hw, hh, 1], format: 'rgba16float', usage: TEX_USE}),
+      device.createTexture({label: 'f3d-svgf-mom1', size: [hw, hh, 1], format: 'rgba16float', usage: TEX_USE}),
+    ];
+    atrousPing = device.createTexture({label: 'f3d-svgf-atrous0', size: [hw, hh, 1], format: 'rgba16float', usage: TEX_USE});
+    atrousPong = device.createTexture({label: 'f3d-svgf-atrous1', size: [hw, hh, 1], format: 'rgba16float', usage: TEX_USE});
     halfW = hw; halfH = hh; flip = 0;
+    allocationCount += 1;
     return true;
   }
 
   return Object.freeze({
+    get allocationCount() { return allocationCount; },
     execute(commandEncoder, args) {
       if (disposed) throw new Error('F3D_SSGI_DISPOSED');
       const {
         inW, inH, halfW: hw, halfH: hh,
+        maxHalfW = hw, maxHalfH = hh,
         prevHdrTexture, linearDepthTexture, halfDepthTexture, normalMaterialTexture,
         velocityTexture, linearSampler, octahedralNormals,
-        tanHalfFovX, tanHalfFovY, near, far, orthographic, frameIndex, resetHistory,
+        tanHalfFovX, tanHalfFovY, projOffsetX = 0.0, projOffsetY = 0.0,
+        near, far, orthographic, frameIndex, resetHistory,
+        reprojectPrevHdr = !resetHistory,
+        renderScale = 1.0,
         outFullTexture,
+        outBentNormalFullTexture = null,
       } = args;
-      const didResize = ensureHalf(hw, hh);
+      const allocW = Math.max(hw, maxHalfW);
+      const allocH = Math.max(hh, maxHalfH);
+      const didResize = ensureHalf(allocW, allocH, args.rawScratch);
+      const prevHW = didResize || prevActiveHW === 0 ? hw : prevActiveHW;
+      const prevHH = didResize || prevActiveHH === 0 ? hh : prevActiveHH;
+      const rawTex = args.rawScratch ?? ownedRaw;
+      const {uBitmask, uTemp, uTempBn, uMoments, uAtrous1, uAtrous2, uUp} = uniforms.next(commandEncoder);
       const wgHX = Math.max(1, Math.ceil(hw / 8));
       const wgHY = Math.max(1, Math.ceil(hh / 8));
       const wgFX = Math.max(1, Math.ceil(inW / 8));
@@ -819,77 +1012,125 @@ export async function createGpuSsgiBitmaskPass(device, preset, bilateralUpsample
 
       device.queue.writeBuffer(uBitmask, 0, packSsgiBitmaskUniforms({
         halfWidth: hw, halfHeight: hh, fullWidth: inW, fullHeight: inH,
-        tanHalfFovX, tanHalfFovY, near, far, orthographic, octahedralNormals,
-        slices: preset?.ao?.ssgiSlices ?? 2,
-        stepsPerSlice: preset?.ao?.ssgiSteps ?? 4,
+        tanHalfFovX, tanHalfFovY, projOffsetX, projOffsetY,
+        near, far, orthographic, octahedralNormals,
+        reprojectPrevHdr: Boolean(reprojectPrevHdr && !didResize),
+        slices: args.slicesOverride ?? preset?.ao?.ssgiSlices ?? 2,
+        stepsPerSlice: args.stepsOverride ?? preset?.ao?.ssgiSteps ?? 4,
         frameIndex,
       }));
-      const bg1 = device.createBindGroup({
-        layout: bitmaskPipe.getBindGroupLayout(0),
-        entries: [
-          {binding: 0, resource: {buffer: uBitmask}},
-          {binding: 1, resource: prevHdrTexture.createView()},
-          {binding: 2, resource: linearDepthTexture.createView()},
-          {binding: 3, resource: normalMaterialTexture.createView()},
-          {binding: 4, resource: linearSampler},
-          {binding: 5, resource: rawTex.createView()},
-        ],
-      });
-      const p1 = commandEncoder.beginComputePass();
+      const bg1 = bindings.group(bitmaskPipe, [
+        uBitmask, prevHdrTexture, linearDepthTexture, normalMaterialTexture,
+        linearSampler, rawTex, velocityTexture, bnRawTex,
+      ]);
+      const p1 = commandEncoder.beginComputePass({label: 'ssgi-bitmask'});
       p1.setPipeline(bitmaskPipe); p1.setBindGroup(0, bg1); p1.dispatchWorkgroups(wgHX, wgHY, 1); p1.end();
 
       const readH = hist[flip & 1];
       const writeH = hist[(flip + 1) & 1];
-      const tBuf = new ArrayBuffer(32);
+      const readBnH = bnHist[flip & 1];
+      const writeBnH = bnHist[(flip + 1) & 1];
+      const readMom = momentsHist[flip & 1];
+      const writeMom = momentsHist[(flip + 1) & 1];
+      const tBuf = new ArrayBuffer(48);
       const tU = new Uint32Array(tBuf), tF = new Float32Array(tBuf);
       tU[0] = hw; tU[1] = hh; tU[2] = (resetHistory || didResize) ? 1 : 0; tU[3] = 0;
       tF[4] = 0.14; tF[5] = 1.5;
+      tU[8] = inW; tU[9] = inH; tU[10] = prevHW; tU[11] = prevHH;
       device.queue.writeBuffer(uTemp, 0, tBuf);
-      const bg2 = device.createBindGroup({
-        layout: temporalPipe.getBindGroupLayout(0),
-        entries: [
-          {binding: 0, resource: {buffer: uTemp}},
-          {binding: 1, resource: rawTex.createView()},
-          {binding: 2, resource: readH.createView()},
-          {binding: 3, resource: velocityTexture.createView()},
-          {binding: 4, resource: linearSampler},
-          {binding: 5, resource: writeH.createView()},
-        ],
-      });
-      const p2 = commandEncoder.beginComputePass();
+      const bg2 = bindings.group(temporalPipe, [uTemp, rawTex, readH, velocityTexture, linearSampler, writeH]);
+      const p2 = commandEncoder.beginComputePass({label: 'ssgi-temporal'});
       p2.setPipeline(temporalPipe); p2.setBindGroup(0, bg2); p2.dispatchWorkgroups(wgHX, wgHY, 1); p2.end();
       flip ^= 1;
+
+      // F3D-VQ2.22 SVGF-Lite: Temporal moments + edge-stopped variance-guided À-Trous wavelet
+      // (2 iterations at native/high scale, auto-stepping to 1 iteration when renderScale <= 0.70!)
+      const mBuf = new Uint32Array([hw, hh, inW, inH, prevHW, prevHH, (resetHistory || didResize) ? 1 : 0, 0]);
+      device.queue.writeBuffer(uMoments, 0, mBuf);
+      const bgMom = bindings.group(momentsPipe, [uMoments, writeH, readMom, velocityTexture, linearSampler, writeMom]);
+      const pMom = commandEncoder.beginComputePass({label: 'svgf-moments'});
+      pMom.setPipeline(momentsPipe); pMom.setBindGroup(0, bgMom); pMom.dispatchWorkgroups(wgHX, wgHY, 1); pMom.end();
+
+      const at1Buf = new ArrayBuffer(32);
+      const at1U = new Uint32Array(at1Buf), at1F = new Float32Array(at1Buf);
+      at1U[0] = hw; at1U[1] = hh; at1U[2] = inW; at1U[3] = inH;
+      at1U[4] = 1; at1U[5] = octahedralNormals ? 1 : 0;
+      at1F[6] = 0.06; at1F[7] = 4.0;
+      device.queue.writeBuffer(uAtrous1, 0, at1Buf);
+      const bgAt1 = bindings.group(atrousPipe, [uAtrous1, writeH, writeMom, halfDepthTexture, normalMaterialTexture, atrousPing]);
+      const pAt1 = commandEncoder.beginComputePass({label: 'svgf-atrous-1'});
+      pAt1.setPipeline(atrousPipe); pAt1.setBindGroup(0, bgAt1); pAt1.dispatchWorkgroups(wgHX, wgHY, 1); pAt1.end();
+
+      let denoisedHalf = atrousPing;
+      let svgfPasses = 2;
+      if (renderScale > 0.70) {
+        const at2Buf = new ArrayBuffer(32);
+        const at2U = new Uint32Array(at2Buf), at2F = new Float32Array(at2Buf);
+        at2U[0] = hw; at2U[1] = hh; at2U[2] = inW; at2U[3] = inH;
+        at2U[4] = 2; at2U[5] = octahedralNormals ? 1 : 0;
+        at2F[6] = 0.06; at2F[7] = 4.0;
+        device.queue.writeBuffer(uAtrous2, 0, at2Buf);
+        const bgAt2 = bindings.group(atrousPipe, [uAtrous2, atrousPing, writeMom, halfDepthTexture, normalMaterialTexture, atrousPong]);
+        const pAt2 = commandEncoder.beginComputePass({label: 'svgf-atrous-2'});
+        pAt2.setPipeline(atrousPipe); pAt2.setBindGroup(0, bgAt2); pAt2.dispatchWorkgroups(wgHX, wgHY, 1); pAt2.end();
+        denoisedHalf = atrousPong;
+        svgfPasses = 3;
+      }
 
       const uBuf = new ArrayBuffer(32);
       const uU = new Uint32Array(uBuf), uF = new Float32Array(uBuf);
       uU[0] = inW; uU[1] = inH; uU[2] = hw; uU[3] = hh;
       uF[4] = 0.06; uF[5] = 6.0; uU[6] = octahedralNormals ? 1 : 0; uU[7] = 0;
       device.queue.writeBuffer(uUp, 0, uBuf);
-      const bg3 = device.createBindGroup({
-        layout: upsamplePipe.getBindGroupLayout(0),
-        entries: [
-          {binding: 0, resource: {buffer: uUp}},
-          {binding: 1, resource: writeH.createView()},
-          {binding: 2, resource: linearDepthTexture.createView()},
-          {binding: 3, resource: halfDepthTexture.createView()},
-          {binding: 4, resource: normalMaterialTexture.createView()},
-          {binding: 5, resource: outFullTexture.createView()},
-        ],
-      });
-      const p3 = commandEncoder.beginComputePass();
+      const bg3 = bindings.group(upsamplePipe, [
+        uUp, denoisedHalf, linearDepthTexture, halfDepthTexture, normalMaterialTexture, outFullTexture,
+      ]);
+      const p3 = commandEncoder.beginComputePass({label: 'ssgi-upsample'});
       p3.setPipeline(upsamplePipe); p3.setBindGroup(0, bg3); p3.dispatchWorkgroups(wgFX, wgFY, 1); p3.end();
 
-      return {hasSsgiBounce: true, passesDispatched: 3};
+      let passesDispatched = 3 + svgfPasses;
+      if (outBentNormalFullTexture) {
+        const bnTBuf = new ArrayBuffer(48);
+        const bnTU = new Uint32Array(bnTBuf), bnTF = new Float32Array(bnTBuf);
+        bnTU[0] = hw; bnTU[1] = hh; bnTU[2] = (resetHistory || didResize) ? 1 : 0; bnTU[3] = 1; // signed unit vector
+        bnTF[4] = 0.14; bnTF[5] = 1.5;
+        bnTU[8] = inW; bnTU[9] = inH; bnTU[10] = prevHW; bnTU[11] = prevHH;
+        device.queue.writeBuffer(uTempBn, 0, bnTBuf);
+        const bgBnT = bindings.group(temporalPipe, [
+          uTempBn, bnRawTex, readBnH, velocityTexture, linearSampler, writeBnH,
+        ]);
+        const pBnT = commandEncoder.beginComputePass({label: 'bent-normal-temporal'});
+        pBnT.setPipeline(temporalPipe); pBnT.setBindGroup(0, bgBnT); pBnT.dispatchWorkgroups(wgHX, wgHY, 1); pBnT.end();
+
+        const bg4 = bindings.group(upsamplePipe, [
+          uUp, writeBnH, linearDepthTexture, halfDepthTexture, normalMaterialTexture, outBentNormalFullTexture,
+        ]);
+        const p4 = commandEncoder.beginComputePass({label: 'bent-normal-upsample'});
+        p4.setPipeline(upsamplePipe); p4.setBindGroup(0, bg4); p4.dispatchWorkgroups(wgFX, wgFY, 1); p4.end();
+        passesDispatched += 2;
+      }
+
+      prevActiveHW = hw;
+      prevActiveHH = hh;
+      return {hasSsgiBounce: true, hasBentNormals: Boolean(outBentNormalFullTexture), svgfAtrousPasses: svgfPasses - 1, passesDispatched};
     },
     dispose() {
       if (disposed) return;
       disposed = true;
-      rawTex?.destroy?.();
+      for (const t of retiredTextures) t.destroy?.();
+      retiredTextures.clear();
+      ownedRaw?.destroy?.();
+      bnRawTex?.destroy?.();
       hist[0]?.destroy?.();
       hist[1]?.destroy?.();
-      uBitmask.destroy?.();
-      uTemp.destroy?.();
-      uUp.destroy?.();
+      bnHist[0]?.destroy?.();
+      bnHist[1]?.destroy?.();
+      momentsHist[0]?.destroy?.();
+      momentsHist[1]?.destroy?.();
+      atrousPing?.destroy?.();
+      atrousPong?.destroy?.();
+      bindings.clear();
+      for (const slot of uniforms.slots) for (const buffer of Object.values(slot)) buffer.destroy?.();
     },
   });
 }

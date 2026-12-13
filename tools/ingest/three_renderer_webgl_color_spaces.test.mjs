@@ -26,7 +26,7 @@ function spaces(t) {
     } });
   }
 }
-function fixture(t, options = {}) {
+function fixture(t, options = {}, classOptions = {}) {
   spaces(t);
   const device = geometryDevice(), textures = [], configurations = [];
   Object.assign(device.limits, {maxTextureDimension2D: 8192, maxBindingsPerBindGroup: 1000});
@@ -55,7 +55,7 @@ function fixture(t, options = {}) {
     const first = device.snapshots.length; submit(commands);
     for (const draws of device.snapshots.slice(first)) for (const draw of draws) draw.canvasColorSpace = configuration?.colorSpace;
   };
-  const Renderer = createWebGLRendererClass(T), renderer = new Renderer({canvas, device, ...options});
+  const Renderer = createWebGLRendererClass(T, classOptions), renderer = new Renderer({canvas, device, ...options});
   const scene = new T.Scene(), camera = new T.PerspectiveCamera(45, 1, .1, 100);
   const material = new T.MeshBasicMaterial({color: new T.Color(.12, .5, .8)}), mesh = new T.Mesh(new T.PlaneGeometry(), material);
   mesh.position.z = -3; scene.add(mesh);
@@ -79,6 +79,51 @@ function sourceClear(color, alpha, space, premultiply) {
 }
 const draws = f => f.device.snapshots.flat();
 const color = value => Array.isArray(value) ? value : [value.r, value.g, value.b, value.a];
+
+test('WebGL preserves exact backend identity, context access count and opt-in visual refusal', () => {
+  let reads = 0;
+  const context = {}, parameters = {get context() { reads++; return context; }};
+  class Exact {
+    constructor(p) { this.context = p.context; this.info = {}; }
+  }
+  for (const [visualPreset, gpu, reason] of [
+    ['parity', {}, undefined],
+    ['studio', {}, 'exact-backend-no-webgpu'],
+    ['cinematic', {requestAdapter() { assert.fail(); }}, 'exact-backend-source-parameters'],
+  ]) {
+    const Renderer = createWebGLRendererClass(T, {visualPreset, gpu, exactBackend: Exact});
+    const before = reads, renderer = new Renderer(parameters);
+    assert.ok(renderer instanceof Exact);
+    assert.equal(renderer.context, context);
+    assert.equal(reads, before + 1);
+    if (reason) {
+      assert.equal(renderer.info.f3d.visualPreset.webglVqAdmitted, false);
+      assert.equal(renderer.info.f3d.visualPreset.webglVqReason, reason);
+    } else assert.equal('f3d' in renderer.info, false);
+  }
+});
+
+test('WebGL keeps encoded output when preconditions for a linear visual canvas fail', async t => {
+  for (const [visualPreset, options, extra, reason] of [
+    ['parity', {}, {}, undefined],
+    ['studio', {preserveDrawingBuffer: true}, {}, 'encoded-drawing-buffer'],
+    ['cinematic', {premultipliedAlpha: false}, {}, 'encoded-drawing-buffer'],
+    ['studio', {}, {webglFramebufferCopy: true}, 'encoded-framebuffer-copy'],
+    ['cinematic', {}, {}, 'compute-unavailable'],
+  ]) {
+    const {renderer} = fixture(t, options, {visualPreset, ...extra});
+    await renderer.init();
+    assert.equal(renderer._wantsHdr(renderer._toneMapping()), false);
+    assert.equal(renderer._hdrVisualPreset, false);
+    assert.equal(renderer.info.f3d.visualPreset.webglVqReason, reason);
+    assert.equal(renderer.info.f3d.visualPreset.webglVqAdmitted, reason ? false : undefined);
+    assert.equal(renderer._captureOutputProfile(DisplayP3ColorSpace).matrix, null);
+    renderer._hdrFallback = true;
+    assert.equal(renderer._wantsHdr('aces'), true);
+    assert.throws(() => renderer._toneMapping(T.CustomToneMapping), /HDR fallback/);
+    assert.throws(() => renderer._captureOutputProfile(DisplayP3ColorSpace), /Non-sRGB/);
+  }
+});
 
 for (const space of [T.LinearSRGBColorSpace, DisplayP3ColorSpace, LinearDisplayP3ColorSpace])
 test(`${space} uses the unchanged source output program and its drawing-buffer gamut`, async t => {

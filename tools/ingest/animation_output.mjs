@@ -10,6 +10,8 @@
  * the native r186 RenderOutputNode profile. Alpha is not tone mapped.
  */
 import {subscribeGpuDeviceLoss, waitForGpuWork} from "./gpu_device_loss.mjs";
+import {AGX_LOOK_MODES, AGX_LOOK_PARAMS} from "./visual_preset.mjs";
+import {BILATERAL_LOCAL_EXPOSURE_WGSL} from "./gpu_auto_exposure.mjs";
 
 export class AnimationOutputError extends Error {
   constructor(code, message) {
@@ -182,12 +184,21 @@ export function buildAnimationOutputWgsl({
   sourceOutput = false,
   dither = "none",
   autoExposure = false,
+  agxLook = "none",
+  localExposure = false,
+  localExposureStrength = 0.35,
 } = {}) {
   if (!ANIMATION_DITHER_MODES.includes(dither)) {
     fail("OPTIONS", `Unknown dither mode: ${dither}`);
   }
   if (typeof autoExposure !== "boolean") {
     fail("OPTIONS", "autoExposure must be boolean");
+  }
+  if (!AGX_LOOK_MODES.includes(agxLook)) {
+    fail("OPTIONS", `Unknown AgX look: ${agxLook}`);
+  }
+  if (typeof localExposure !== "boolean") {
+    fail("OPTIONS", "localExposure must be boolean");
   }
   const base0 = sourceOutput === true
     ? ANIMATION_OUTPUT_WGSL
@@ -205,7 +216,7 @@ export function buildAnimationOutputWgsl({
         .replace("let d=0.24;", "let d=1.0-0.76;")
         .replace("(peak+d-0.76)", "(peak+(d-0.76))")
     : ANIMATION_OUTPUT_WGSL;
-  const base = autoExposure
+  let base = autoExposure
     ? base0
         .replace(
           "@group(0) @binding(1) var<uniform> info: OutputInfo;",
@@ -216,6 +227,38 @@ export function buildAnimationOutputWgsl({
           "var color = input_color * (info.exposure * clamp(auto_exposure.x, 0.0625, 16.0));",
         )
     : base0;
+  if (localExposure) {
+    const leStrength = Math.max(0, Math.min(1, Number.isFinite(localExposureStrength) ? localExposureStrength : 0.35));
+    const bindAnchor = autoExposure
+      ? "@group(0) @binding(2) var<storage, read> auto_exposure: vec4<f32>;"
+      : "@group(0) @binding(1) var<uniform> info: OutputInfo;";
+    base = base
+      .replace(
+        bindAnchor,
+        `${bindAnchor}\n@group(0) @binding(5) var local_exp_grid: texture_3d<f32>;\n@group(0) @binding(6) var local_exp_sampler: sampler;`,
+      )
+      .replace("fn tone_map(input_color: vec3<f32>) -> vec3<f32> {", "fn tone_map(input_color: vec3<f32>, frag_uv: vec2<f32>) -> vec3<f32> {")
+      .replace(
+        autoExposure
+          ? "var color = input_color * (info.exposure * clamp(auto_exposure.x, 0.0625, 16.0));"
+          : "var color = input_color * info.exposure;",
+        `${autoExposure ? "var color = input_color * (info.exposure * clamp(auto_exposure.x, 0.0625, 16.0));" : "var color = input_color * info.exposure;"}\n  color = f3d_apply_local_exposure(color, frag_uv, local_exp_grid, local_exp_sampler, ${leStrength.toFixed(4)});`,
+      )
+      .replace(
+        "color=tone_map(color);",
+        "color=tone_map(color, position.xy / max(vec2<f32>(textureDimensions(source)), vec2<f32>(1.0)));",
+      );
+  }
+  const lookParams = AGX_LOOK_PARAMS[agxLook] ?? AGX_LOOK_PARAMS.none;
+  if (lookParams.code !== 0) {
+    base = base.replace(
+      "color=pow(max(outset*color,vec3<f32>(0.0)),vec3<f32>(2.2));",
+      `let agx_s=clamp(outset*color,vec3<f32>(0.0),vec3<f32>(1.0));
+    let agx_p=pow(agx_s,vec3<f32>(${lookParams.power.toFixed(4)}));
+    let agx_l=dot(agx_p,vec3<f32>(0.2126,0.7152,0.0722));
+    color=pow(clamp(mix(vec3<f32>(agx_l),agx_p,${lookParams.saturation.toFixed(4)}),vec3<f32>(0.0),vec3<f32>(1.0)),vec3<f32>(2.2));`,
+    );
+  }
   const quantizes8Bit = !format.endsWith("float");
   const applyDither = dither === "blue-noise-triangular" && quantizes8Bit;
   const transferChunk = [
@@ -224,7 +267,8 @@ export function buildAnimationOutputWgsl({
   ]
     .filter(Boolean)
     .join("\n  ");
-  return (applyDither ? ANIMATION_OUTPUT_DITHER_WGSL : "") +
+  return (localExposure ? BILATERAL_LOCAL_EXPOSURE_WGSL : "") +
+    (applyDither ? ANIMATION_OUTPUT_DITHER_WGSL : "") +
     base
       .replace(
         "output_alpha: u32 }",
@@ -249,7 +293,7 @@ export function buildAnimationOutputWgsl({
  * otherwise semi-transparent pixels would be double-encoded or darkened.
  * signal cancels initialization, not an already submitted GPU operation.
  */
-export async function createGpuAnimationOutput(device, options = {}) {
+export async function createGpuAnimationOutput(device, options = {}, bloomWgsl = null) {
   object(options, "output options");
   for (const key of Object.keys(options))
     if (
@@ -264,6 +308,9 @@ export async function createGpuAnimationOutput(device, options = {}) {
         "sourceOutput",
         "dither",
         "autoExposure",
+        "agxLook",
+        "localExposure",
+        "localExposureStrength",
         "signal",
       ].includes(key)
     )
@@ -272,11 +319,18 @@ export async function createGpuAnimationOutput(device, options = {}) {
     outputColorSpace = options.outputColorSpace ?? "srgb",
     dither = options.dither ?? "none",
     autoExposure = options.autoExposure === true,
+    agxLook = options.agxLook ?? "none",
+    localExposure = options.localExposure === true,
+    localExposureStrength = options.localExposureStrength ?? 0.35,
     signal = options.signal;
   if (options.autoExposure !== undefined && typeof options.autoExposure !== "boolean")
     fail("OPTIONS", "autoExposure must be boolean");
   if (!ANIMATION_DITHER_MODES.includes(dither))
     fail("OPTIONS", `Unknown dither mode: ${dither}`);
+  if (!AGX_LOOK_MODES.includes(agxLook))
+    fail("OPTIONS", `Unknown AgX look: ${agxLook}`);
+  if (options.localExposure !== undefined && typeof options.localExposure !== "boolean")
+    fail("OPTIONS", "localExposure must be boolean");
   const outputColorMatrix = animationOutputColorMatrix(options.outputColorMatrix);
   const parameterBytes = outputColorMatrix ? 64 : 16;
   if (options.sourceOutput !== undefined && typeof options.sourceOutput !== 'boolean')
@@ -328,6 +382,9 @@ export async function createGpuAnimationOutput(device, options = {}) {
     layout,
     boundSource,
     boundAutoExposure,
+    boundLocalExpView,
+    boundLocalExpSampler,
+    boundBloom,
     boundGroup,
     version = 0,
     releaseDeviceLoss = null;
@@ -344,6 +401,9 @@ export async function createGpuAnimationOutput(device, options = {}) {
     uniform = undefined;
     boundSource = undefined;
     boundAutoExposure = undefined;
+    boundLocalExpView = undefined;
+    boundLocalExpSampler = undefined;
+    boundBloom = undefined;
     boundGroup = undefined;
     pipeline = undefined;
     layout = undefined;
@@ -399,14 +459,20 @@ export async function createGpuAnimationOutput(device, options = {}) {
     // The native renderer retains RenderOutputNode's signed RGB and exact
     // source transfer and tone-expression grouping. The explicit helper keeps its
     // original nonnegative-radiance profile unless that source mode is chosen.
-    const code = buildAnimationOutputWgsl({
+    const outputCode = buildAnimationOutputWgsl({
       format,
       outputColorSpace,
       outputColorMatrix,
       sourceOutput: options.sourceOutput === true,
       dither,
       autoExposure,
+      agxLook,
+      localExposure,
+      localExposureStrength,
     });
+    const code = bloomWgsl ? bloomWgsl + outputCode.replace(
+      "textureLoad(source,vec2<i32>(position.xy),0)", "f3d_bloom_pixel(source,vec2<i32>(position.xy))",
+    ) : outputCode;
     const compiled = checked(() => {
       const module = device.createShaderModule({ label: "Animation HDR output", code });
       layout = device.createBindGroupLayout({
@@ -420,6 +486,14 @@ export async function createGpuAnimationOutput(device, options = {}) {
           ...(autoExposure
             ? [{ binding: 2, visibility: 2, buffer: { type: "read-only-storage", minBindingSize: 16 } }]
             : []),
+          ...(bloomWgsl ? [
+            { binding: 3, visibility: 2, texture: { sampleType: "unfilterable-float" } },
+            { binding: 4, visibility: 2, buffer: { type: "uniform", minBindingSize: 16 } },
+          ] : []),
+          ...(localExposure ? [
+            { binding: 5, visibility: 2, texture: { sampleType: "float", viewDimension: "3d" } },
+            { binding: 6, visibility: 2, sampler: { type: "filtering" } },
+          ] : []),
         ],
       });
       return device.createRenderPipelineAsync({
@@ -487,7 +561,9 @@ export async function createGpuAnimationOutput(device, options = {}) {
     get failed() {
       return terminal !== null;
     },
-    render(frame) {
+    // A supplied encoder contains the linear HDR passes for this presentation.
+    // Finish and submit here so validation and timestamps cover the whole list.
+    render(frame, pendingEncoder, bloom) {
       live();
       if (busy) fail("REENTRANT", "Output operation cannot be reentered");
       busy = true;
@@ -495,13 +571,16 @@ export async function createGpuAnimationOutput(device, options = {}) {
         object(frame, "output frame");
         for (const key of Object.keys(frame))
           if (
-            !["source", "target", "toneMapping", "exposure", "inputAlpha", "outputAlpha", "timestamp", "autoExposureBuffer"].includes(
+            !["source", "target", "toneMapping", "exposure", "inputAlpha", "outputAlpha", "timestamp", "autoExposureBuffer", "localExposureView", "localExposureSampler"].includes(
               key,
             )
           )
             fail("OPTIONS", `Unknown frame option: ${key}`);
         if (autoExposure && (!frame.autoExposureBuffer || typeof frame.autoExposureBuffer !== "object"))
           fail("OPTIONS", "Auto-exposure pipeline requires frame.autoExposureBuffer");
+        if (localExposure && (!frame.localExposureView || !frame.localExposureSampler))
+          fail("OPTIONS", "Local-exposure pipeline requires frame.localExposureView and frame.localExposureSampler");
+        if (bloomWgsl && (!bloom?.view || !bloom.uniform)) fail("OPTIONS", "Missing bloom mip");
         const source = texture(frame.source, "source", 4),
           target = texture(frame.target, "target", 16),
           selected = animationOutputSettings(frame, defaults);
@@ -529,7 +608,12 @@ export async function createGpuAnimationOutput(device, options = {}) {
         let syncError;
         const next = checked(() => {
           try {
-            if (boundSource !== source.texture || (autoExposure && boundAutoExposure !== frame.autoExposureBuffer)) {
+            if (
+              boundSource !== source.texture ||
+              boundBloom !== bloom ||
+              (autoExposure && boundAutoExposure !== frame.autoExposureBuffer) ||
+              (localExposure && (boundLocalExpView !== frame.localExposureView || boundLocalExpSampler !== frame.localExposureSampler))
+            ) {
               const view = source.texture.createView({
                 dimension: "2d",
                 baseMipLevel: 0,
@@ -545,10 +629,21 @@ export async function createGpuAnimationOutput(device, options = {}) {
                   ...(autoExposure
                     ? [{ binding: 2, resource: { buffer: frame.autoExposureBuffer, size: 16 } }]
                     : []),
+                  ...(bloomWgsl ? [
+                    { binding: 3, resource: bloom.view },
+                    { binding: 4, resource: { buffer: bloom.uniform } },
+                  ] : []),
+                  ...(localExposure ? [
+                    { binding: 5, resource: frame.localExposureView },
+                    { binding: 6, resource: frame.localExposureSampler },
+                  ] : []),
                 ],
               });
               boundSource = source.texture;
+              boundBloom = bloom;
               boundAutoExposure = autoExposure ? frame.autoExposureBuffer : undefined;
+              boundLocalExpView = localExposure ? frame.localExposureView : undefined;
+              boundLocalExpSampler = localExposure ? frame.localExposureSampler : undefined;
             }
             const view = target.texture.createView({
               format,
@@ -559,8 +654,9 @@ export async function createGpuAnimationOutput(device, options = {}) {
               arrayLayerCount: 1,
             });
             device.queue.writeBuffer(uniform, 0, bytes);
-            const encoder = device.createCommandEncoder({ label: "Animation output" });
+            const encoder = pendingEncoder ?? device.createCommandEncoder({ label: "Animation output" });
             const pass = encoder.beginRenderPass({
+              label: "Animation output",
               timestampWrites: frame.timestamp?.writes(),
               colorAttachments: [
                 { view, loadOp: "clear", storeOp: "store", clearValue: [0, 0, 0, 0] },

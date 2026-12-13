@@ -47,6 +47,34 @@ for (const attributeTypes of ['webgl', 'webgpu']) test(`byte index 255 follows t
   assert.equal(g.index.array, source); assert.equal(source[2], 255); gpu.dispose();
 });
 
+test('native WebGPU triangles widen uint16 indices, including restart and partial updates', () => {
+  const d = geometryDevice(), source = new Uint16Array([0, 1, 2, 0xffff, 2, 3]);
+  const g = geometry().setIndex(new BufferAttribute(source, 1));
+  const native = {attributeTypes: 'webgpu', topology: 'triangles'};
+  assert.throws(() => createGpuProgramGeometry(d, g, [], {...native, maxBytes: 23}), {code: 'GEOMETRY_GPU_LIMIT'});
+  assert.equal(d.buffers.length, 0);
+  const gpu = createGpuProgramGeometry(d, g, [], native);
+  const snapshot = () => programGeometrySnapshot(gpu, d);
+  assert.equal(snapshot().indexFormat, 'uint32');
+  assert.deepEqual(indices(snapshot()), [0, 1, 2, 0xffffffff, 2, 3]);
+  assert.equal(g.index.array, source);
+  source[0] = 3;
+  source[3] = 1;
+  g.index.addUpdateRange(3, 1);
+  g.index.needsUpdate = true;
+  gpu.update();
+  assert.deepEqual(indices(snapshot()), [0, 1, 2, 1, 2, 3]);
+  assert.equal(snapshot().readIndex(3), 1);
+  assert.equal(d.writes.at(-1).offset, 12);
+  assert.equal(d.writes.at(-1).input.byteLength, 4);
+  gpu.dispose();
+  for (const options of [{...native, topology: 'line-strip'}, {...native, attributeTypes: 'webgl'}]) {
+    const other = createGpuProgramGeometry(d, g, [], options);
+    assert.equal(programGeometrySnapshot(other, d).indexFormat, 'uint16');
+    other.dispose();
+  }
+});
+
 test('widened index residency budgets are admitted before allocation, writes and source callbacks', () => {
   const d = geometryDevice(), g = geometry(); let calls = 0; g.index.onUpload(() => calls++);
   assert.throws(() => createGpuBufferGeometry(d, g, {maxBytes: 48 + 23}), {code: 'GEOMETRY_GPU_LIMIT'});

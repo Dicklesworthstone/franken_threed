@@ -5,6 +5,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {createGpuHdrCanvasRenderer} from './gpu_hdr_canvas.mjs';
+import {createGpuTextureVisualPipeline} from './gpu_texture_visual_pipeline.mjs';
 import {ANIMATION_TONE_MAPPINGS} from './animation_output.mjs';
 import {gpuPostprocessFixture, deferred} from './fixtures/animation/gpu_postprocess_fixture.mjs';
 
@@ -88,6 +89,155 @@ for (const sampleCount of [1, 4]) test(`HDR scene -> ${sampleCount}x resolve -> 
   assert.equal(r.diagnostics.renderer.outputSubmissions, 2);
   assert.equal(r.diagnostics.canvas.attachmentBytes, 0);
   await r.whenIdle(); r.dispose(); drained(f); assert.equal(f.sceneDisposed, 1);
+});
+
+function studioFixture() {
+  const f = fixture();
+  const {device} = f;
+  let intermediateViews = 0;
+  const texture = device.createTexture;
+  device.createTexture = d => {
+    const result = texture(d), view = result.createView;
+    result.label = d.label;
+    result.createView = descriptor => { intermediateViews++; return view(descriptor); };
+    return result;
+  };
+  const encoder = device.createCommandEncoder;
+  const compute = [];
+  device.createCommandEncoder = () => {
+    const e = encoder();
+    e.beginComputePass = () => ({
+      setPipeline(p) { compute.push([e, p.label ?? p.compute.module.label]); },
+      setBindGroup() {}, dispatchWorkgroups() {}, end() {},
+    });
+    return e;
+  };
+  const pipeline = async descriptor => ({...descriptor, getBindGroupLayout: () => ({})});
+  device.createRenderPipelineAsync = device.createComputePipelineAsync = pipeline;
+  device.createSampler = options => options;
+  device.queue.writeTexture = () => {};
+  return {f, compute, intermediateViews: () => intermediateViews};
+}
+
+test('studio reuses intermediate bindings and submits visual, bloom, exposure and output together', async () => {
+  const {f, compute, intermediateViews} = studioFixture();
+  const {calls} = f;
+  const owner = await make(f, {visualPreset: 'studio'});
+  const frame = () => {
+    const before = calls.submissions.length;
+    compute.length = 0;
+    owner.render(null);
+    // The borrowed scene submits separately before the whole post chain.
+    assert.equal(calls.submissions.length - before, 2);
+    const [{passes}] = calls.submissions.at(-1);
+    const sharpened = passes.find(p => p.descriptor.label === 'f3d-texvis-fused-output').descriptor.colorAttachments[0].view.texture;
+    assert.equal(sharpened.label, 'f3d-tv-comp-hdr');
+    assert.equal(passes.at(-1).bindings.entries[0].resource.texture, sharpened);
+    assert.ok(!calls.textures.some(t => t.label === 'F3D HDR visual quality output'));
+    assert.ok(passes.some(p => p.descriptor.label === 'Animation bloom karis_extract_main'));
+    assert.ok(!passes.some(p => p.descriptor.label === 'Animation bloom composite_main'));
+    assert.equal(passes.at(-1).descriptor.colorAttachments[0].view.texture, f.presented.at(-1));
+    assert.ok(compute.some(([, label]) => label === 'f3d-texvis-tsr-taa'));
+    assert.ok(compute.some(([, label]) => label?.includes('exposure')));
+    assert.equal(new Set(compute.map(([e]) => e)).size, 1);
+  };
+  for (let i = 0; i < 3; i++) frame(); // reset, history 1, history 0
+  const counts = () => [calls.groups.length, intermediateViews(), calls.buffers.length];
+  const warm = counts();
+  frame(); frame();
+  assert.deepEqual(counts(), warm);
+  owner.resize(32, 16);
+  frame();
+  assert.ok(calls.groups.length > warm[0]);
+  owner.dispose();
+  drained(f);
+});
+
+test('optional visual textures follow actual draws and are shared between uniform slots', async () => {
+  const {f} = studioFixture();
+  const pipeline = await createGpuTextureVisualPipeline(f.device, {
+    visualPreset: 'studio', outputFormat: 'rgba16float', sampleCount: 1, enableAutoExposure: false,
+  });
+  const inputs = {
+    colorTexture: f.texture(), depthTexture: f.texture(16, 8, 'depth32float'),
+    gbufNormalMaterialTexture: f.texture(), gbufAlbedoFlagsTexture: f.texture(), gbufReactiveFlagsTexture: f.texture(),
+    targetTexture: null, hdrPassThrough: true,
+  };
+  const render = () => {
+    const encoder = f.device.createCommandEncoder();
+    const pre = pipeline.executePreTransparentComposite(encoder, inputs);
+    const result = pipeline.executePostTransparentFinish(encoder, pre);
+    assert.equal(result.outputTexture, inputs.targetTexture ?? pre.compositedHdrTexture);
+    assert.notEqual(result.outputTexture, result.hdrTexture);
+    f.device.queue.submit([encoder.finish()]);
+  };
+  const optional = () => ['synth-norm', 'merged-vel', 'mb-out'].map(name =>
+    f.calls.textures.filter(texture => texture.label === 'f3d-tv-' + name).length);
+  render();
+  assert.deepEqual(optional(), [0, 0, 0]);
+  inputs.hasNonGbufferDraws = true;
+  inputs.objectMotionTexture = f.texture();
+  inputs.enableMotionBlur = true;
+  render();
+  inputs.targetTexture = f.texture();
+  render();
+  assert.deepEqual(optional(), [1, 1, 1]);
+  pipeline.dispose();
+  assert.equal(inputs.targetTexture.destroyed, 0);
+  drained(f);
+});
+
+test('a failed combined submit rejects the opaque fence without replay or motion publication', async () => {
+  const {f} = studioFixture();
+  Object.assign(f.device.limits, {maxColorAttachments: 8, maxColorAttachmentBytesPerSample: 64});
+  let done, draws = 0, commits = 0, attempts = 0;
+  f.source.forwardMrt = true;
+  f.source.render = (_input, frame, _color, _depth, _jitter, phase, temporal) => {
+    draws++;
+    assert.equal(phase, 'opaque');
+    const encoder = f.device.createCommandEncoder();
+    encoder.beginRenderPass({colorAttachments: [{view: frame.colorView}]}).end();
+    done = temporal.continueScene(encoder);
+    return {bridge: {lastRenderMetadata: {commitMotion() { commits++; }}}};
+  };
+  const owner = await make(f, {visualPreset: 'studio'});
+  const failure = new Error('combined submit failed');
+  f.device.queue.submit = () => { attempts++; throw failure; };
+  assert.throws(() => owner.render(null), error => error === failure);
+  await assert.rejects(done, error => error === failure);
+  assert.equal(owner.failed, true);
+  assert.deepEqual([draws, attempts, commits], [1, 1, 0]);
+  owner.dispose();
+  drained(f);
+});
+
+for (const failAt of [1, 2, 0]) test(`mixed HDR submissions keep independent fences (failure at ${failAt || 'neither'})`, async () => {
+  const {f} = studioFixture();
+  Object.assign(f.device.limits, {maxColorAttachments: 8, maxColorAttachmentBytesPerSample: 64});
+  const fences = [], events = [], failure = new Error('mixed submit failed');
+  f.source.forwardMrt = true;
+  f.source.render = (_input, frame, _color, _depth, _jitter, phase, temporal) => {
+    events.push(phase);
+    const encoder = f.device.createCommandEncoder();
+    encoder.beginRenderPass({label: phase, colorAttachments: [{view: frame.colorView}]}).end();
+    fences.push(temporal.continueScene(encoder));
+    return {bridge: {lastRenderMetadata: {hasTransparentDraws: true, commitMotion() { events.push('motion'); }}}};
+  };
+  const owner = await make(f, {visualPreset: 'studio'});
+  f.device.queue.submit = ([command]) => {
+    events.push('submit ' + command.passes[0].descriptor.label);
+    if (fences.length === failAt) throw failure;
+  };
+  if (failAt) assert.throws(() => owner.render(null), error => error === failure);
+  else owner.render(null);
+  assert.deepEqual(events, ['opaque', 'submit opaque', 'transparent', 'submit transparent', 'motion'].slice(0, failAt ? failAt * 2 : 5));
+  assert.equal(owner.failed, Boolean(failAt));
+  for (const [i, fence] of fences.entries()) {
+    if (i + 1 === failAt) await assert.rejects(fence, error => error === failure);
+    else await fence;
+  }
+  owner.dispose();
+  drained(f);
 });
 
 test('all existing tone operators and per-use exposure reach the real output packet without recompilation', async () => {

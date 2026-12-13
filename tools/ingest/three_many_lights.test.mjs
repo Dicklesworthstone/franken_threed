@@ -4,9 +4,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as THREE from '../../upstream/three.js/build/three.webgpu.js';
+import * as GL from '../../upstream/three.js/build/three.module.js';
 import {createThreeNodePrograms} from './three_node_program.mjs';
 import {captureThreeNodeScene} from './three_node_scene_capture.mjs';
-import {createWebGPURendererClass} from './three_renderer.mjs';
+import {createWebGLRendererClass,createWebGPURendererClass} from './three_renderer.mjs';
 import {geometryDevice} from './fixtures/gpu_geometry_device.mjs';
 import {RectAreaLightTexturesLib} from './fixtures/three_rect_area_light.mjs';
 
@@ -99,6 +100,18 @@ test('many lights retain source frame updates and immutable accepted uniform pac
   assert.equal(f.compile(),descriptor,'ordinary color/intensity edits do not rebuild shaders');
 });
 
+test('64 point lights use the complete pinned standard material graph',t=>{
+  const f=sourceRig(t,{count:0});
+  for(let i=0;i<64;i++){
+    const lamp=new THREE.PointLight(0xffffff,.5,5);
+    lamp.position.set(i/16,1,1);f.lights.push(lamp);f.scene.add(lamp);
+  }
+  f.scene.updateMatrixWorld();
+  const descriptor=f.compile(),source=sourceBuilder(f);
+  assert.equal(shaderOrder(descriptor.fragment),shaderOrder(source.fragmentShader));
+  assert.deepEqual(f.programs.captureDraw(descriptor,f.context).uniforms,sourceUniforms(source,descriptor,f));
+});
+
 test('many-light admission respects actual graph, uniform and shader budgets without truncation',t=>{
   for(const configuration of [
     {options:{maxNodes:100}}, {limits:{maxUniformBufferBindingSize:256}}, {options:{maxShaderBytes:1024}},
@@ -118,7 +131,7 @@ test('unsupported mixed lit materials reject the whole native selection instead 
   assert.equal(f.programs.diagnostics.programs,0,'selection is checked before any program or draw publication');
 });
 
-async function recording(t,{count=9,Material=THREE.MeshStandardMaterial}={}) {
+async function recording(t,{count=9,Material=THREE.MeshStandardMaterial,webgl=false}={}) {
   const device=geometryDevice();Object.assign(device.limits,{maxTextureDimension2D:8192,maxTextureArrayLayers:256,maxBindingsPerBindGroup:1000});
   device.features=new Set(['float32-filterable']);
   device.createTexture=descriptor=>({dimension:'2d',sampleCount:1,...descriptor,
@@ -130,7 +143,8 @@ async function recording(t,{count=9,Material=THREE.MeshStandardMaterial}={}) {
   let configuration;
   const canvas={width:32,height:32,style:{},getContext:()=>({configure(value){configuration=value;},unconfigure(){},
     getCurrentTexture(){return device.createTexture({size:[32,32],format:configuration.format,usage:configuration.usage});}})};
-  const Renderer=createWebGPURendererClass(THREE),renderer=new Renderer({canvas,device});t.after(()=>renderer.dispose());await renderer.init();
+  const Renderer=webgl?createWebGLRendererClass(GL):createWebGPURendererClass(THREE);
+  const renderer=new Renderer({canvas,device});t.after(()=>renderer.dispose());await renderer.init();
   const scene=new THREE.Scene(),material=new Material(),object=new THREE.Mesh(new THREE.PlaneGeometry(),material);
   object.frustumCulled=false;scene.add(object);const lights=lightsFor(scene,count,{mixed:false});
   const camera=new THREE.PerspectiveCamera(50,1,.1,30);camera.position.z=4;
@@ -139,6 +153,34 @@ async function recording(t,{count=9,Material=THREE.MeshStandardMaterial}={}) {
 const isColorDraw=draw=>!draw.pipeline.label?.startsWith('Animation HDR output ') && !!draw.pipeline.fragment;
 const isNative=draw=>draw.pipeline.vertex.entryPoint!=='vertex_main';
 const submittedFloats=draw=>[...draw.contents.values()].flatMap(bytes=>[...new Float32Array(bytes.buffer,bytes.byteOffset,bytes.byteLength/4)]);
+
+test('WebGL uses the full shader light list only when the ninth lamp is projected',async t=>{
+  const {device,renderer,scene,lights,camera}=await recording(t,{webgl:true});
+  const lamp=lights.at(-1),parent=new GL.Group();
+  parent.add(lamp);scene.add(parent);
+  lamp.color.setRGB(.75,.625,.25);lamp.intensity=3;
+  lamp.layers.set(1);
+  for(const [visible,include] of [[false,true],[true,false],[true,true],[true,false]]){
+    parent.visible=visible;
+    if(include)camera.layers.enable(1);else camera.layers.disable(1);
+    renderer.render(scene,camera);await renderer.waitForGPU();
+  }
+  const draws=device.snapshots.flat().filter(isColorDraw);
+  assert.deepEqual(draws.map(isNative),[false,false,true,false]);
+  assert.deepEqual(draws.map(draw=>submittedFloats(draw).includes(1.875)),[false,false,true,false]);
+});
+
+test('WebGL keeps the ninth light as a shadow caster when switching to ShaderLib',async t=>{
+  const {renderer,scene,object,lights,camera}=await recording(t,{webgl:true});
+  renderer.shadowMap.enabled=true;renderer.shadowMap.type=GL.BasicShadowMap;
+  object.receiveShadow=true;
+  const lamp=lights.at(-1);lamp.castShadow=true;lamp.shadow.mapSize.set(16,16);
+  const caster=new GL.Mesh(new GL.BoxGeometry(.3,.3,.3),new GL.MeshBasicMaterial());
+  caster.position.z=.5;caster.castShadow=true;scene.add(caster);
+  renderer.render(scene,camera);await renderer.waitForGPU();
+  assert.ok(lamp.shadow.map);
+  assert.ok(lights.slice(0,8).every(light=>!light.shadow.map));
+});
 
 test('queued many-light renders retain all light versions and return to the small fixed path',async t=>{
   const f=await recording(t,{count:24}),last=f.lights.at(-1);

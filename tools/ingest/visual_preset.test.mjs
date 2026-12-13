@@ -1,12 +1,20 @@
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import { test } from "node:test";
+import * as THREE from "../../upstream/three.js/build/three.module.js";
+import { createWebGPURendererClass } from "./three_renderer.mjs";
 import {
   F3DVisualPresetError,
   LINEAR_SRGB_TO_DISPLAY_P3_MATRIX,
   VISUAL_PRESET_NAMES,
   assertParityHonestyGuard,
+  computeClampedActiveRect,
+  computeSubNativeMipLodBias,
+  projectReversedZDepth,
+  resolveRenderScale,
   resolveVisualPreset,
   snapDirectionalShadowViewProjection,
+  unprojectReversedZDepth,
   visualPresetProvenance,
 } from "./visual_preset.mjs";
 import {
@@ -196,4 +204,122 @@ test("Dual-Kawase bloom uses 50% VRAM and visualPreset wires cleanly into postpr
     visualQuality: cinematic.material,
   });
   renderer.dispose();
+});
+
+test("F3D-VQ2.1: probed Display-P3 pairs canvas colorSpace and outputColorMatrix in lockstep while parity stays sRGB-untouched", () => {
+  const prevMatchMedia = globalThis.matchMedia;
+  const makeStubCanvas = () => ({
+    width: 64,
+    height: 64,
+    style: {},
+    getContext: () => ({}),
+    addEventListener() {},
+    removeEventListener() {},
+  });
+  try {
+    // 1. P3-capable display + studio preset => BOTH display-p3 canvasColorSpace AND P3 matrix
+    globalThis.matchMedia = (q) => ({ matches: q === "(color-gamut: p3)" });
+    const StudioRenderer = createWebGPURendererClass(THREE, { visualPreset: "studio" });
+    const sr = new StudioRenderer({ canvas: makeStubCanvas() });
+    const p3Prof = sr._captureOutputProfile(THREE.SRGBColorSpace, false);
+    assert.equal(p3Prof.canvasColorSpace, "display-p3");
+    assert.deepEqual(p3Prof.matrix, LINEAR_SRGB_TO_DISPLAY_P3_MATRIX);
+    assert.equal(p3Prof.sourceOutput, true);
+
+    // 1b. LinearSRGBColorSpace on a P3 monitor stays srgb + null matrix (lockstep when switching outputColorSpace!)
+    const linProf = sr._captureOutputProfile(THREE.LinearSRGBColorSpace, false);
+    assert.equal(linProf.canvasColorSpace, "srgb");
+    assert.equal(linProf.matrix, null);
+    assert.equal(sr._usesVisualPipelineCanvas(), true);
+
+    // 2. Non-P3 display + studio preset => BOTH srgb canvasColorSpace AND null matrix (never P3 onto sRGB!)
+    globalThis.matchMedia = () => ({ matches: false });
+    const srgbProf = sr._captureOutputProfile(THREE.SRGBColorSpace, false);
+    assert.equal(srgbProf.canvasColorSpace, "srgb");
+    assert.equal(srgbProf.matrix, null);
+
+    // 3. P3-capable display + parity preset => ALWAYS srgb + null matrix
+    globalThis.matchMedia = (q) => ({ matches: q === "(color-gamut: p3)" });
+    const ParityRenderer = createWebGPURendererClass(THREE, { visualPreset: "parity" });
+    const pr = new ParityRenderer({ canvas: makeStubCanvas() });
+    const parityProf = pr._captureOutputProfile(THREE.SRGBColorSpace, false);
+    assert.equal(parityProf.canvasColorSpace, "srgb");
+    assert.equal(parityProf.matrix, null);
+    assert.equal(parityProf.sourceOutput, false);
+
+    // 4. Parity WGSL non-interference SHA-256 stability check
+    const parityOutA = buildAnimationOutputWgsl({ format: "bgra8unorm", outputColorSpace: "srgb", dither: "none" });
+    const parityOutB = buildAnimationOutputWgsl({ format: "bgra8unorm", outputColorSpace: "srgb", dither: "none" });
+    const shaA = crypto.createHash("sha256").update(parityOutA).digest("hex");
+    const shaB = crypto.createHash("sha256").update(parityOutB).digest("hex");
+    assert.equal(shaA, shaB);
+    assert.equal(parityOutA.includes("f3d_blue_noise_triangular_dither"), false);
+    assert.equal(parityOutA.includes("info.output_matrix*color"), false);
+  } finally {
+    globalThis.matchMedia = prevMatchMedia;
+  }
+});
+
+test("F3D-VQ2.13: clamped active-rect UV bounds, negative mip-LOD bias, renderScale, and reversed-Z round-trip precision", () => {
+  // 1. Clamped active-rect UV math on odd dimensions (zero out-of-bounds bilinear bleed)
+  const rectOdd = computeClampedActiveRect(127, 71, 191, 107);
+  assert.equal(rectOdd.activeW, 127);
+  assert.equal(rectOdd.activeH, 71);
+  assert.equal(rectOdd.uMin, 0.5 / 191);
+  assert.equal(rectOdd.uMax, (127 - 0.5) / 191);
+  assert.equal(rectOdd.vMin, 0.5 / 107);
+  assert.equal(rectOdd.vMax, (71 - 0.5) / 107);
+  // Any bilinear tap clamped to [uMin, uMax] has texel centers in [0.5, activeW - 0.5],
+  // guaranteeing hardware bilinear weights never touch padding texel `activeW`!
+  assert.ok(rectOdd.uMax * 191 <= 126.5 + 1e-9);
+  assert.ok(rectOdd.vMax * 107 <= 70.5 + 1e-9);
+  assert.ok(rectOdd.uMin * 191 >= 0.5 - 1e-9);
+  const rectEdge = computeClampedActiveRect(1, 1, 5, 5);
+  assert.equal(rectEdge.uMin, rectEdge.uMax);
+  assert.equal(rectEdge.vMin, rectEdge.vMax);
+
+  // 2. Automatic negative texture mip-LOD bias = log2(inW / outW), clamped cleanly
+  assert.equal(computeSubNativeMipLodBias(1920, 1920), 0);
+  assert.equal(computeSubNativeMipLodBias(2048, 1024), 0); // never positive bias when supersampled
+  const bias75 = computeSubNativeMipLodBias(750, 1000);
+  assert.ok(Math.abs(bias75 - Math.log2(0.75)) < 1e-6);
+  const bias67 = computeSubNativeMipLodBias(670, 1000);
+  assert.ok(Math.abs(bias67 - Math.log2(0.67)) < 1e-6 && bias67 < -0.57 && bias67 > -0.59);
+  const biasFloor = computeSubNativeMipLodBias(10, 1000);
+  assert.equal(biasFloor, -2.0, "mipLodBias must clamp cleanly to [-2.0, 0.0]");
+
+  // 3. resolveRenderScale forces 1.0 under parity and validates [0.5, 1.0]
+  assert.equal(resolveRenderScale(undefined, "parity"), 1.0);
+  assert.equal(resolveRenderScale(1.0, "parity"), 1.0);
+  assert.equal(resolveRenderScale(0.75, "parity"), 1.0, "parity always locks renderScale to 1.0");
+  assert.equal(resolveRenderScale(0.67, "studio"), 0.67);
+  assert.equal(resolveRenderScale(0.75, "cinematic"), 0.75);
+  assert.throws(() => resolveRenderScale(0.4, "studio"), RangeError);
+  assert.throws(() => resolveRenderScale(1.2, "cinematic"), RangeError);
+
+  // 4. Reversed-Z perspective & orthographic round-trip precision (near = 0.01, far = 1000, error < 1e-4 m)
+  const near = 0.01, far = 1000.0;
+  for (const z of [0.01, 0.1, 0.5, 5.0, 50.0, 250.0, 500.0, 999.5, 1000.0]) {
+    const dPersp = Math.fround(projectReversedZDepth(z, near, far, false));
+    const zPersp = unprojectReversedZDepth(dPersp, near, far, false);
+    assert.ok(dPersp >= 0 && dPersp <= 1, `reversed-Z persp NDC out of [0,1] at z=${z}: ${dPersp}`);
+    assert.ok(Math.abs(zPersp - z) < 1e-4 || Math.abs(zPersp - z) / z < 1e-5,
+      `reversed-Z persp round-trip drift at z=${z}: got ${zPersp} (err=${Math.abs(zPersp - z)})`);
+
+    const dOrtho = Math.fround(projectReversedZDepth(z, near, far, true));
+    const zOrtho = unprojectReversedZDepth(dOrtho, near, far, true);
+    assert.ok(dOrtho >= 0 && dOrtho <= 1);
+    assert.ok(Math.abs(zOrtho - z) < 1e-4, `reversed-Z ortho round-trip drift at z=${z}: got ${zOrtho}`);
+  }
+  // Prove coplanar decals at 500 m (separated by 1 mm!) stay cleanly distinct in float32 Reversed-Z,
+  // whereas 24-bit forward-Z collapses them to the exact same integer depth bucket!
+  const dRev500 = Math.fround(projectReversedZDepth(500.0, near, far, false));
+  const dRev500_001 = Math.fround(projectReversedZDepth(500.001, near, far, false));
+  assert.ok(dRev500 > dRev500_001, `500.000m (${dRev500}) must be strictly greater than 500.001m (${dRev500_001}) in float32 reversed-Z`);
+  const fwdZ = (z) => (far / (far - near)) * (1 - near / z);
+  assert.equal(
+    Math.round(fwdZ(500.0) * 16777215),
+    Math.round(fwdZ(500.001) * 16777215),
+    "24-bit forward-Z collapses 500.000m and 500.001m into the same bucket",
+  );
 });

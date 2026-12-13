@@ -33,6 +33,12 @@ Options:
   --route-webgl-renderer  Route WebGLRenderer likewise when no GL escape or GL-state read exists
   --visual-preset <name>  Opt-in visual profile: parity (default, r186 faithful), studio, or cinematic
                        Non-parity presets are explicitly labeled and never count as parity benchmarks
+  --visual-staging <mode> Opt-in staging policy: none, shadows, full, or ground (studio cyclorama, non-parity)
+  --agx-look <name>     Opt-in AgX creative CDL look: none, medium-high, or punchy (non-parity)
+  --dof-focus <meters>  Opt-in linear HDR bokeh DoF focus distance in meters (non-parity, never auto-focus)
+  --dof-fstop <n>       Opt-in bokeh DoF lens aperture f-stop [0.7..32] (default 2.8; requires --dof-focus)
+  --render-scale <r>    Opt-in TSR internal render scale [0.5..1.0] with auto negative mip-LOD bias (non-parity)
+  --visual-idle-refine <auto|off>  Control idle progressive 64-spp settling & converged-frame reuse (default: auto for non-parity)
   --sky-backdrop        Enable Hillaire physical sky dome backdrop on far-plane pixels (requires --visual-preset cinematic)
   --build-animation <dir>  Export a glTF/GLB pose player to a fresh directory
   --animation-webgpu   Include opt-in GPU deformation with --build-animation
@@ -96,6 +102,16 @@ async function main() {
   let routeWebGPURenderer = false;
   let routeWebGLRenderer = false;
   let visualPreset = "parity";
+  let visualStaging;
+  let agxLook;
+  let dofFocus;
+  let dofFstop;
+  let renderScale;
+  let idleRefine;
+  let shaderF16;
+  let adaptiveGovernor;
+  let motionBlur;
+  let hizCulling;
   let skyBackdrop = false;
   let buildKernelDir = null;
   let buildAnimationDir = null;
@@ -159,6 +175,99 @@ async function main() {
         console.error(`Error: Unknown --visual-preset "${visualPreset}". Expected parity, studio, or cinematic.`);
         process.exit(1);
       }
+    } else if (arg === "--visual-staging") {
+      if (i + 1 >= args.length || args[i + 1].startsWith("-")) {
+        console.error('Error: --visual-staging requires "none", "shadows", "full", or "ground".');
+        process.exit(1);
+      }
+      visualStaging = args[++i];
+      if (!["none", "shadows", "full", "ground"].includes(visualStaging)) {
+        console.error(`Error: Unknown --visual-staging "${visualStaging}". Expected none, shadows, full, or ground.`);
+        process.exit(1);
+      }
+    } else if (arg === "--agx-look") {
+      if (i + 1 >= args.length || args[i + 1].startsWith("-")) {
+        console.error('Error: --agx-look requires "none", "medium-high", or "punchy".');
+        process.exit(1);
+      }
+      agxLook = args[++i];
+      if (!["none", "medium-high", "punchy"].includes(agxLook)) {
+        console.error(`Error: Unknown --agx-look "${agxLook}". Expected none, medium-high, or punchy.`);
+        process.exit(1);
+      }
+    } else if (arg === "--dof-focus") {
+      if (i + 1 >= args.length || args[i + 1].startsWith("-")) {
+        console.error("Error: --dof-focus requires a positive distance in meters.");
+        process.exit(1);
+      }
+      dofFocus = Number(args[++i]);
+      if (!Number.isFinite(dofFocus) || dofFocus <= 0.05) {
+        console.error(`Error: --dof-focus must be a finite number > 0.05, got "${args[i]}".`);
+        process.exit(1);
+      }
+    } else if (arg === "--dof-fstop") {
+      if (i + 1 >= args.length || args[i + 1].startsWith("-")) {
+        console.error("Error: --dof-fstop requires a number in [0.7, 32].");
+        process.exit(1);
+      }
+      dofFstop = Number(args[++i]);
+      if (!Number.isFinite(dofFstop) || dofFstop < 0.7 || dofFstop > 32) {
+        console.error(`Error: --dof-fstop must be in [0.7, 32], got "${args[i]}".`);
+        process.exit(1);
+      }
+    } else if (arg === "--render-scale") {
+      if (i + 1 >= args.length || args[i + 1].startsWith("-")) {
+        console.error("Error: --render-scale requires a number in [0.5, 1.0].");
+        process.exit(1);
+      }
+      renderScale = Number(args[++i]);
+      if (!Number.isFinite(renderScale) || renderScale < 0.5 || renderScale > 1.0) {
+        console.error(`Error: --render-scale must be in [0.5, 1.0], got "${args[i]}".`);
+        process.exit(1);
+      }
+    } else if (arg === "--visual-idle-refine") {
+      if (i + 1 >= args.length || args[i + 1].startsWith("-")) {
+        console.error("Error: --visual-idle-refine requires one of: auto, off.");
+        process.exit(1);
+      }
+      idleRefine = args[++i].toLowerCase();
+      if (!["auto", "off"].includes(idleRefine)) {
+        console.error(`Error: --visual-idle-refine must be one of auto, off (got "${idleRefine}").`);
+        process.exit(1);
+      }
+    } else if (arg === "--visual-shader-f16") {
+      if (i + 1 >= args.length || args[i + 1].startsWith("-")) {
+        console.error("Error: --visual-shader-f16 requires one of: auto, off.");
+        process.exit(1);
+      }
+      shaderF16 = args[++i].toLowerCase();
+      if (!["auto", "off"].includes(shaderF16)) {
+        console.error(`Error: --visual-shader-f16 must be one of auto, off (got "${shaderF16}").`);
+        process.exit(1);
+      }
+    } else if (arg === "--visual-adaptive-governor") {
+      adaptiveGovernor = true;
+    } else if (arg === "--visual-motion-blur") {
+      if (i + 1 < args.length && !args[i + 1].startsWith("-")) {
+        const nextVal = args[i + 1].toLowerCase();
+        if (nextVal === "off" || nextVal === "false") { motionBlur = false; i++; }
+        else if (nextVal === "on" || nextVal === "true") { motionBlur = true; i++; }
+        else if (Number.isFinite(Number(nextVal)) && Number(nextVal) > 0 && Number(nextVal) <= 2) { motionBlur = Number(nextVal); i++; }
+        else { motionBlur = true; }
+      } else {
+        motionBlur = true;
+      }
+    } else if (arg === "--visual-hiz-cull") {
+      if (i + 1 >= args.length || args[i + 1].startsWith("-")) {
+        console.error("Error: --visual-hiz-cull requires one of: auto, off.");
+        process.exit(1);
+      }
+      const v = args[++i].toLowerCase();
+      if (!["auto", "off"].includes(v)) {
+        console.error(`Error: --visual-hiz-cull must be one of auto, off (got "${v}").`);
+        process.exit(1);
+      }
+      hizCulling = v !== "off";
     } else if (arg === "--sky-backdrop") {
       skyBackdrop = true;
     } else if (arg === "--build-app" || arg === "--out-dir") {
@@ -273,6 +382,46 @@ async function main() {
   }
   if (visualPreset !== "parity" && !buildAppDir) {
     console.error("Error: --visual-preset requires --build-app.");
+    process.exit(1);
+  }
+  if (visualStaging !== undefined && (!buildAppDir || visualPreset === "parity")) {
+    console.error("Error: --visual-staging requires --build-app and a non-parity --visual-preset.");
+    process.exit(1);
+  }
+  if (agxLook !== undefined && (!buildAppDir || visualPreset === "parity")) {
+    console.error("Error: --agx-look requires --build-app and a non-parity --visual-preset.");
+    process.exit(1);
+  }
+  if (dofFstop !== undefined && dofFocus === undefined) {
+    console.error("Error: --dof-fstop requires --dof-focus.");
+    process.exit(1);
+  }
+  if (dofFocus !== undefined && (!buildAppDir || visualPreset === "parity")) {
+    console.error("Error: --dof-focus requires --build-app and a non-parity --visual-preset.");
+    process.exit(1);
+  }
+  if (renderScale !== undefined && (!buildAppDir || visualPreset === "parity")) {
+    console.error("Error: --render-scale requires --build-app and a non-parity --visual-preset.");
+    process.exit(1);
+  }
+  if (idleRefine !== undefined && (!buildAppDir || (visualPreset === "parity" && idleRefine !== "off"))) {
+    console.error("Error: --visual-idle-refine requires --build-app (and a non-parity --visual-preset when set to auto).");
+    process.exit(1);
+  }
+  if (shaderF16 !== undefined && (!buildAppDir || (visualPreset === "parity" && shaderF16 !== "off"))) {
+    console.error("Error: --visual-shader-f16 requires --build-app (and a non-parity --visual-preset when set to auto).");
+    process.exit(1);
+  }
+  if (adaptiveGovernor && (!buildAppDir || visualPreset === "parity")) {
+    console.error("Error: --visual-adaptive-governor requires --build-app and a non-parity --visual-preset.");
+    process.exit(1);
+  }
+  if (motionBlur && (!buildAppDir || visualPreset === "parity")) {
+    console.error("Error: --visual-motion-blur requires --build-app and a non-parity --visual-preset.");
+    process.exit(1);
+  }
+  if (hizCulling !== undefined && (!buildAppDir || (visualPreset === "parity" && hizCulling !== false))) {
+    console.error("Error: --visual-hiz-cull requires --build-app (and a non-parity --visual-preset when set to auto).");
     process.exit(1);
   }
   if (skyBackdrop && (!buildAppDir || visualPreset !== "cinematic")) {
@@ -476,6 +625,15 @@ async function main() {
         routeWebGPURenderer,
         routeWebGLRenderer,
         visualPreset,
+        ...(visualStaging !== undefined ? { visualStaging } : {}),
+        ...(agxLook !== undefined ? { agxLook } : {}),
+        ...(dofFocus !== undefined ? { dof: { enabled: true, focusDistance: dofFocus, ...(dofFstop !== undefined ? { fStop: dofFstop } : {}) } } : {}),
+        ...(renderScale !== undefined ? { renderScale } : {}),
+        ...(idleRefine !== undefined ? { idleRefine: idleRefine !== "off" } : {}),
+        ...(shaderF16 !== undefined ? { shaderF16 } : {}),
+        ...(adaptiveGovernor !== undefined ? { adaptiveGovernor } : {}),
+        ...(motionBlur !== undefined ? { motionBlur } : {}),
+        ...(hizCulling !== undefined ? { hizCulling } : {}),
         ...(skyBackdrop ? { skyBackdrop: true } : {}),
         prepareStandaloneLoaders: Boolean(packHtmlFile),
         prepareStandaloneWorkers: Boolean(packHtmlFile),

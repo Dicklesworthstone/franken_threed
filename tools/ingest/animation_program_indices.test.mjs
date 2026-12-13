@@ -5,6 +5,7 @@ const root = process.env.F3D_INDEX_TEST_ROOT ? new URL(`file://${process.env.F3D
 const {createGpuProgramGeometry, programGeometrySnapshot, createGpuBufferGeometry} = await import(new URL('gpu_buffer_geometry.mjs', root));
 const {createProgramMeshes} = await import(new URL('animation_program_mesh.mjs', root));
 import {createProgramIndexLowering} from './animation_program_indices.mjs';
+import {compileEsslProgram} from './essl_wgsl.mjs';
 const raster = {blend: null, writeMask: 15, frontFace: 'ccw', cullMode: 'none', depthCompare: 'less-equal', depthWriteEnabled: true};
 function attribute(array, extra = {}) {
   return {array, itemSize: 1, count: array.length, version: 0, updateRanges: [], normalized: false,
@@ -97,6 +98,49 @@ test('ordinary index residency also survives an onUpload array release', t => {
   const g = createGpuBufferGeometry(f.device, {attributes: {position}, index}); f.cleanup.push(() => g.dispose());
   assert.doesNotThrow(() => g.update()); assert.equal(g.bufferBytes, 44);
 });
+async function cubeFixture(t, maxBytes, vertexIndex = false, explicitLod = false) {
+  const f = fixture(t, {maxBytes, data: [3, 1, 2, 0, 2, 1]});
+  const program = compileEsslProgram(
+    `#version 300 es
+    in vec3 position; out vec3 dir;
+    void main() { dir = position; gl_Position = vec4(position, ${vertexIndex ? 'float(gl_VertexID)' : '1.0'}); }`,
+    `#version 300 es
+    precision highp float; in vec3 dir; uniform samplerCube env; out vec4 color;
+    void main() { color = ${explicitLod ? 'textureLod(env, dir, 0.0)' : 'texture(env, dir)'}; }`);
+  assert.equal(!!program.reflection.implicitCubeLod, !explicitLod);
+  const position = f.source.attributes.position = attribute(new Float32Array([0,1,2, 3,4,5, 6,7,8, 9,10,11]), {itemSize:3, count:4});
+  const gpu = createGpuProgramGeometry(f.device, f.source, program.reflection.attributes, {sceneOwnedBuffers:true});
+  f.cleanup.push(() => gpu.dispose());
+  const r = await f.owner.add(gpu, {program, raster, textures:[{view:{}, sampler:{}, samplerDescriptor:{lodMaxClamp:5}}]});
+  f.owner.begin();
+  return {...f, position, gpu, draw: (opts = {}) => f.stage(r, {programUniforms:new Uint8Array(program.reflection.uniformBufferSize), ...opts})};
+}
+test('implicit cube LOD expands only submitted corners and tracks resident vertex and index changes', async t => {
+  const f = await cubeFixture(t, 1024);
+  const draw = () => f.draw({first:1, count:4});
+  const a = draw();
+  assert.equal(a.indexBuffer, null); assert.equal(a.first, 0); assert.equal(a.count, 3);
+  const values = command => [...new Float32Array(command.vertexBuffers[0].bytes.buffer)];
+  assert.deepEqual(values(a), [3,4,5, 6,7,8, 0,1,2]);
+  f.owner.begin(); f.gpu.update();
+  assert.equal(draw().vertexBuffers[0], a.vertexBuffers[0]);
+  f.position.array[3] = 33; f.position.array[4] = 44;
+  f.position.updateRanges.push({start:3,count:1}); f.position.version++; f.gpu.update();
+  const b = draw();
+  assert.deepEqual(values(b), [33,4,5, 6,7,8, 0,1,2]);
+  assert.equal(values(a)[0], 3);
+  f.source.index.array[1] = 3; f.source.index.version++; f.gpu.update();
+  assert.deepEqual(values(draw()), [9,10,11, 6,7,8, 0,1,2]);
+});
+test('explicit cube LOD, observable vertex IDs and over-budget corners keep native indexed commands', async t => {
+  for (const args of [[1024,false,true], [1024,true,false], [32,false,false]]) {
+    const f = await cubeFixture(t, ...args);
+    const command = f.draw();
+    assert.equal(command.indexBuffer, programGeometrySnapshot(f.gpu, f.device).indexBuffer);
+    assert.equal(command.count, 6);
+  }
+});
+
 test('mixed line and triangle programs never collide in the index cache', async t => {
   const f = fixture(t); const [tri, line] = await Promise.all([f.add('triangles'), f.add('lines')]);
   f.owner.begin(); const a = f.stage(tri), b = f.stage(line);

@@ -316,3 +316,36 @@ test("private record selection keeps alias cycles, depth and candidate expansion
     "const r" + (i+1) + "={path:r" + i + ".path+r" + i + ".path};"), "import(r20.path);"].join("\n");
   assert.equal(selectors(exponential)[0].classification, "nonliteral");
 });
+
+test("bounded for-loop indexing over closed array literals expands to finite candidates and rejects mutations", () => {
+  const sites = selectors(`
+    const filenames = ['disturb.jpg', 'colors.png', 'uv_grid_opengl.jpg'];
+    for (let i = 0; i < filenames.length; i++) {
+      const filename = filenames[i];
+      import('./textures/' + filename);
+    }
+    const stepped = ['./a.mjs', './b.mjs'];
+    for (let k = 0; k < stepped.length; k += 1) {
+      import(stepped[k]);
+    }
+  `);
+  assert.deepEqual(sites.map(site => site.candidates), [
+    ['./textures/disturb.jpg', './textures/colors.png', './textures/uv_grid_opengl.jpg'],
+    ['./a.mjs', './b.mjs'],
+  ]);
+
+  for (const bad of [
+    "const a = ['./a.mjs']; for (let i = 0; i < a.length; i++) { i--; import(a[i]); }",
+    "const a = ['./a.mjs']; for (let i = 0; i < a.length; i++) { i = opaque; import(a[i]); }",
+    "const a = ['./a.mjs']; for (let i = 0; i < a.length; i++) { a.push('./b.mjs'); import(a[i]); }",
+    "const a = ['./a.mjs']; for (let i = 0; i < a.length; i++) { a.length = 0; import(a[i]); }",
+    "const a = ['./a.mjs']; for (var i = 0; i < a.length; i++) { import(a[i]); }",
+    "const a = ['./a.mjs']; for (let i = -1; i < a.length; i++) { import(a[i]); }",
+    "const a = ['./a.mjs']; for (let i = 0; i <= a.length; i++) { import(a[i]); }",
+    "const a = ['./a.mjs']; for (let i = 0; i < a.length; i++) { import(a.length); }",
+    "const a = ['./a.mjs'], b = ['./b.mjs']; for (let i = 0; i < b.length; i++) { import(a[i]); }",
+    "const a = []; for (let i = 0; i < a.length; i++) { import(a[i]); }",
+  ]) {
+    assert.equal(selectors(bad)[0].classification, "nonliteral", bad);
+  }
+});

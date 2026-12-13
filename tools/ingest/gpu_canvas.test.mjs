@@ -78,6 +78,32 @@ test('every use reacquires the swapchain, including repeated calls in one host t
   target.dispose();
 });
 
+test('lazy direct texture borrows share one image with later views and expire at frame end', () => {
+  const f = fixture(), target = createGpuCanvasTarget(f.device, f.canvas);
+  const acquire = f.context.getCurrentTexture;
+  let views = 0, expired;
+  f.context.getCurrentTexture = () => {
+    const texture = acquire(), create = texture.createView;
+    texture.createView = desc => { views++; return create(desc); };
+    return texture;
+  };
+  assert.equal(target.withFrame((_, texture) => {
+    expired = texture;
+    assert.equal(texture(), texture());
+  }, {lazy: true}), true);
+  assert.equal(views, 0);
+  target.withFrame((attachments, texture) => {
+    const image = texture();
+    assert.throws(expired, failCode('FRAME_EXPIRED'));
+    assert.equal(attachments.colorView.texture, image);
+    assert.equal(texture(), image);
+  }, {lazy: true});
+  assert.equal(views, 1);
+  assert.equal(count(f, 'acquire'), 2);
+  assert.equal(target.diagnostics.frames, 2);
+  target.dispose();
+});
+
 test('display-p3 configures the native canvas without adding a shader transfer', () => {
   const f = fixture(), target = createGpuCanvasTarget(f.device, f.canvas, {colorSpace: 'display-p3', srgbView: false});
   const configuration = f.calls.find(c => c[0] === 'configure')[1];

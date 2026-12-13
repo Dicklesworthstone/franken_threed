@@ -28,6 +28,144 @@ export const GBUFFER_MRT_FORMATS = Object.freeze([
   'rg16float',   // @location(3) Per-object screen-space motion vectors (cur_uv - prev_uv)
 ]);
 
+/**
+ * Core-WebGPU-legal Thin-MRT v1.5 layout (5 attachments, 30 B/sample <= 32 B baseline):
+ *   @location(0) rgba16float (8 B): direct radiance (unfogged for deferred-indirect) + TRUE canvas alpha
+ *   @location(1) rgba16float (8 B): octahedral view normal (xy), perceptual roughness (z), metalness (w)
+ *   @location(2) rgba16float (8 B): linear diffuse albedo (rgb), material AO (a)
+ *   @location(3) rg16float   (4 B): unjittered screen-space motion vector (cleared to sentinel 100.0)
+ *   @location(4) rg8unorm    (2 B): r = reactive coverage, g = bit flags / 255.0
+ *   Paired contacts use rg16float at location 4. Core costs 32 B, extended
+ *   still costs 40 B because the next attachment requires 4-byte alignment.
+ */
+export const GBUFFER_MRT_V15_CORE_FORMATS = Object.freeze([
+  'rgba16float',
+  'rgba16float',
+  'rgba16float',
+  'rg16float',
+  'rg8unorm',
+]);
+
+/**
+ * Extended Thin-MRT v1.5 layout (6 attachments, 34 B VRAM storage / 40 B WebGPU render-target byte cost):
+ * Adds @location(5) rg11b10ufloat exact separated emissive radiance when adapter supports
+ * `rg11b10ufloat-renderable`, `maxColorAttachments >= 6`, and `maxColorAttachmentBytesPerSample >= 40`.
+ */
+export const GBUFFER_MRT_V15_EXTENDED_FORMATS = Object.freeze([
+  ...GBUFFER_MRT_V15_CORE_FORMATS,
+  'rg11b10ufloat',
+]);
+
+export const MRT_FLAG_FORWARD_INDIRECT = 1;
+export const MRT_FLAG_EMISSIVE_DOMINANT = 2;
+export const MRT_FLAG_NON_DEFAULT_ENV = 4;
+export const MRT_FLAG_HAS_GBUFFER = 8;
+export const MRT_FLAG_NO_FOG = 16;
+// Compact deferred PBR packs emission into the direct-light attachment.
+export const MRT_FLAG_MIXED_EMISSION = 32;
+
+const MRT_STORAGE_BYTES = new Map([
+  ['r8unorm', 1], ['rg8unorm', 2], ['r16float', 2], ['rg16float', 4],
+  ['rg11b10ufloat', 4], ['rgba8unorm', 4], ['rgba8unorm-srgb', 4],
+  ['bgra8unorm', 4], ['bgra8unorm-srgb', 4], ['rgba16float', 8],
+  ['r32float', 4], ['rg32float', 8], ['rgba32float', 16],
+]);
+
+/** Computes WebGPU spec render-target pixel byte cost (with alignment) and raw VRAM bytes per sample. */
+export function computeColorAttachmentBytesPerSample(formats) {
+  if (!Array.isArray(formats) || formats.length === 0) {
+    return Object.freeze({renderBytesPerSample: 0, storageBytesPerSample: 0});
+  }
+  let renderBytes = 0;
+  let storageBytes = 0;
+  for (const format of formats) {
+    const raw = MRT_STORAGE_BYTES.get(format);
+    if (raw === undefined) throw new RangeError(`Unsupported MRT color attachment format: ${format}`);
+    const alignment = format.includes('32float') || format === 'rg11b10ufloat' ? 4
+      : format.endsWith('16float') ? 2 : 1;
+    const cost = format === 'rg11b10ufloat' || (format.includes('8unorm') && format !== 'r8unorm' && format !== 'rg8unorm')
+      ? 8 : raw;
+    renderBytes = Math.ceil(renderBytes / alignment) * alignment + cost;
+    storageBytes += raw;
+  }
+  return Object.freeze({renderBytesPerSample: renderBytes, storageBytesPerSample: storageBytes});
+}
+
+/**
+ * Atomically inspects WebGPU adapter/device limits and selects the highest-fidelity legal
+ * Thin-MRT v1.5 attachment plan, failing closed to a disclosed single-attachment fallback
+ * on constrained adapters.
+ */
+export function selectThinMrtAttachmentPlan(device, {
+  primaryFormat = 'rgba16float',
+  sampleCount = 1,
+  preferExtended = true,
+  contactPairs = false,
+  maxColorStorageBytesPerSample = Infinity,
+} = {}) {
+  const maxAttachments = Number(device?.limits?.maxColorAttachments);
+  const maxBytesPerSample = Number(device?.limits?.maxColorAttachmentBytesPerSample);
+  const hasLimits = Number.isSafeInteger(maxAttachments) && Number.isSafeInteger(maxBytesPerSample);
+  if (primaryFormat !== 'rgba16float' || !hasLimits) {
+    return Object.freeze({
+      mode: 'single-attachment-fallback',
+      colorFormats: Object.freeze([primaryFormat]),
+      renderBytesPerSample: MRT_STORAGE_BYTES.get(primaryFormat) ?? 8,
+      storageBytesPerSample: MRT_STORAGE_BYTES.get(primaryFormat) ?? 8,
+      hasSeparateEmissive: false,
+      sampleCount,
+      fallbackReason: primaryFormat !== 'rgba16float'
+        ? `primaryFormat=${primaryFormat} requires single-attachment HDR path`
+        : 'device missing maxColorAttachments/maxColorAttachmentBytesPerSample limits',
+    });
+  }
+  const hasRg11Renderable = device?.features?.has?.('rg11b10ufloat-renderable') === true;
+  const paired = contactPairs && sampleCount === 1 && maxBytesPerSample >= 32;
+  const contactFormats = formats => {
+    if (!paired) return formats;
+    const wide = formats.with(4, 'rg16float');
+    return computeColorAttachmentBytesPerSample(wide).storageBytesPerSample <= maxColorStorageBytesPerSample
+      ? Object.freeze(wide) : formats;
+  };
+  if (preferExtended && hasRg11Renderable) {
+    const formats = contactFormats(GBUFFER_MRT_V15_EXTENDED_FORMATS);
+    const ext = computeColorAttachmentBytesPerSample(formats);
+    if (maxAttachments >= GBUFFER_MRT_V15_EXTENDED_FORMATS.length && maxBytesPerSample >= ext.renderBytesPerSample) {
+      return Object.freeze({
+        mode: 'mrt-v15-extended',
+        colorFormats: formats,
+        renderBytesPerSample: ext.renderBytesPerSample,
+        storageBytesPerSample: ext.storageBytesPerSample,
+        hasSeparateEmissive: true,
+        sampleCount,
+        fallbackReason: null,
+      });
+    }
+  }
+  const coreFormats = contactFormats(GBUFFER_MRT_V15_CORE_FORMATS);
+  const core = computeColorAttachmentBytesPerSample(coreFormats);
+  if (maxAttachments >= coreFormats.length && maxBytesPerSample >= core.renderBytesPerSample) {
+    return Object.freeze({
+      mode: 'mrt-v15-core',
+      colorFormats: coreFormats,
+      renderBytesPerSample: core.renderBytesPerSample,
+      storageBytesPerSample: core.storageBytesPerSample,
+      hasSeparateEmissive: false,
+      sampleCount,
+      fallbackReason: null,
+    });
+  }
+  return Object.freeze({
+    mode: 'single-attachment-fallback',
+    colorFormats: Object.freeze([primaryFormat]),
+    renderBytesPerSample: MRT_STORAGE_BYTES.get(primaryFormat) ?? 8,
+    storageBytesPerSample: MRT_STORAGE_BYTES.get(primaryFormat) ?? 8,
+    hasSeparateEmissive: false,
+    sampleCount,
+    fallbackReason: `adapter limits (${maxAttachments} attachments, ${maxBytesPerSample} B/sample) below core 30 B 5-attachment Thin-MRT budget`,
+  });
+}
+
 /** Sentinel written by clear value into @location(3) motion attachment for background/sky pixels. */
 export const GBUFFER_MOTION_SENTINEL = 100.0;
 
@@ -112,6 +250,71 @@ fn f3d_clip_to_motion_uv(curr_clip: vec4<f32>, prev_clip: vec4<f32>) -> vec2<f32
   let cur_uv = vec2<f32>(cur_ndc.x * 0.5 + 0.5, 0.5 - cur_ndc.y * 0.5);
   let prv_uv = vec2<f32>(prv_ndc.x * 0.5 + 0.5, 0.5 - prv_ndc.y * 0.5);
   return cur_uv - prv_uv;
+}
+
+// Thin-MRT v1.5 rg8unorm flag byte encode/decode (see MRT_FLAG_*).
+fn f3d_pack_mrt_flags(flags: u32) -> f32 {
+  return f32(flags & 255u) / 255.0;
+}
+
+fn f3d_unpack_mrt_flags(encoded: f32) -> u32 {
+  // Negative G marks multiple direct sources. Only deferred pixels with no
+  // inseparable emission use this form. Recover the two variable flags.
+  if (encoded < 0.0) {
+    let bits = pack2x16float(vec2f(encoded, 0.0)) - 0xbc00u;
+    return 8u | ((bits >> 11u) & 2u) | ((bits >> 9u) & 16u);
+  }
+  return u32(round(clamp(encoded, 0.0, 1.0) * 255.0));
+}
+
+// Analytical Karis/Lazarov DFG LUT fallback for deferred-indirect multi-scattering when LUT is 1x1.
+fn f3d_env_dfg_approx(roughness: f32, nv: f32) -> vec2<f32> {
+  let r = clamp(roughness, 0.045, 1.0);
+  let c0 = vec4<f32>(-1.0, -0.0275, -0.572, 0.022);
+  let c1 = vec4<f32>(1.0, 0.0425, 1.04, -0.04);
+  let rv = r * c0 + c1;
+  let a004 = min(rv.x * rv.x, exp2(-9.28 * clamp(nv, 0.0, 1.0))) * rv.x + rv.y;
+  return clamp(vec2<f32>(-1.04, 1.04) * a004 + rv.zw, vec2<f32>(0.0), vec2<f32>(1.0));
+}
+
+// Fdez-Aguera (JCGT 2019) repeated-bounce multi-scattering geometric series, exact port of animation_environment_receiver.mjs.
+fn f3d_env_multiscatter(f0: vec3<f32>, f90: f32, dfg: vec2<f32>) -> vec3<f32> {
+  let energy = dfg.x + dfg.y;
+  let missing = max(0.0, 1.0 - energy);
+  let average = clamp(f0 + (vec3<f32>(f90) - f0) / 21.0, vec3<f32>(0.0), vec3<f32>(1.0));
+  let single = f0 * dfg.x + vec3<f32>(f90 * dfg.y);
+  let denominator = (vec3<f32>(1.0) - average) + average * energy;
+  let repeated = single * average * missing / max(denominator, vec3<f32>(1e-20));
+  return select(repeated, vec3<f32>(1.0), denominator == vec3<f32>(0.0));
+}
+
+// Lagarde (2014) + Jimenez (SIGGRAPH 2016) Bent-Normal GTSO specular occlusion:
+// attenuates specular environment leaks inside deep metallic/glossy crevices using
+// both Lagarde's roughness-dependent curve and bent-normal-to-reflection cone alignment.
+fn f3d_gtso_specular_occlusion(nv: f32, vis_ao: f32, roughness: f32, bent_n: vec3<f32>, refl_v: vec3<f32>) -> f32 {
+  let ao = clamp(vis_ao, 0.0, 1.0);
+  let r = clamp(roughness, 0.045, 1.0);
+  let lagarde = clamp(pow(clamp(nv + ao, 0.0, 2.0), exp2(-16.0 * r - 1.0)) - 1.0 + ao, 0.0, 1.0);
+  // Bent-normal cone overlap: tight specular lobes occluded when reflected ray points outside the unoccluded cone.
+  let cos_cone = clamp(1.0 - ao, 0.0, 0.995);
+  let cos_refl = clamp(dot(normalize(bent_n), normalize(refl_v)), -1.0, 1.0);
+  let lobe_pad = mix(0.08, 0.65, r);
+  let cone_vis = smoothstep(cos_cone - lobe_pad, cos_cone + lobe_pad, cos_refl);
+  return clamp(min(lagarde, mix(lagarde, cone_vis, (1.0 - ao) * (1.0 - r * 0.5))), 0.0, 1.0);
+}
+
+// r186 exact scene.fog application (mode: 0=none, 1=linear, 2=exp2) from linear view-space depth.
+fn f3d_apply_fog_factor(color: vec3<f32>, fog_color: vec3<f32>, z_lin: f32, fog_mode: u32, fog_near: f32, fog_far: f32, fog_density: f32) -> vec3<f32> {
+  if (fog_mode == 1u) {
+    let f = smoothstep(fog_near, max(fog_far, fog_near + 1e-5), z_lin);
+    return mix(color, fog_color, f);
+  }
+  if (fog_mode == 2u) {
+    let d = fog_density * z_lin;
+    let f = 1.0 - exp(-d * d);
+    return mix(color, fog_color, clamp(f, 0.0, 1.0));
+  }
+  return color;
 }
 `;
 
@@ -202,6 +405,8 @@ export function packMotionBlurUniforms({
   maxRadiusPx = 12.0,
   minVelocityPx = 1.25,
   depthBias = 0.15,
+  inWidth = 0,
+  inHeight = 0,
 } = {}) {
   const buf = new ArrayBuffer(MOTION_BLUR_UNIFORM_BYTES);
   const u32 = new Uint32Array(buf);
@@ -212,14 +417,15 @@ export function packMotionBlurUniforms({
   f32[3] = Math.max(1.0, Math.min(32.0, maxRadiusPx));
   f32[4] = Math.max(0.1, minVelocityPx);
   f32[5] = Math.max(0.01, depthBias);
-  f32[6] = 0.0;
-  f32[7] = 0.0;
+  u32[6] = (inWidth > 0 ? inWidth : width) >>> 0;
+  u32[7] = (inHeight > 0 ? inHeight : height) >>> 0;
   return buf;
 }
 
 /**
  * Depth-aware 7-tap per-object directional motion blur (texture-native).
- * Skips stationary pixels (`vel_px < min_velocity_px`) in 1 branch for near-zero cost.
+ * Supports sub-native internal velocity/depth extents (`in_width <= width`) and
+ * skips stationary pixels (`vel_px < min_velocity_px`) in 1 branch for near-zero cost.
  */
 export const OBJECT_MOTION_BLUR_TEX_WGSL = /* wgsl */ `
 struct MotionBlurParams {
@@ -229,8 +435,8 @@ struct MotionBlurParams {
   max_radius_px: f32,
   min_velocity_px: f32,
   depth_bias: f32,
-  _pad0: f32,
-  _pad1: f32,
+  in_width: u32,
+  in_height: u32,
 }
 
 @group(0) @binding(0) var<uniform> mb: MotionBlurParams;
@@ -250,7 +456,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     return;
   }
   let dim = vec2<f32>(f32(mb.width), f32(mb.height));
-  let vel_uv = textureLoad(velocity_tex, coord, 0).xy;
+  let base_uv = (vec2<f32>(gid.xy) + vec2<f32>(0.5)) / dim;
+  let in_w = select(mb.width, mb.in_width, mb.in_width > 0u);
+  let in_h = select(mb.height, mb.in_height, mb.in_height > 0u);
+  let in_dim = vec2<f32>(f32(in_w), f32(in_h));
+  let in_max = vec2<i32>(i32(in_w) - 1, i32(in_h) - 1);
+  let in_coord = clamp(vec2<i32>(base_uv * in_dim), vec2<i32>(0), in_max);
+  let vel_uv = textureLoad(velocity_tex, in_coord, 0).xy;
   let vel_px = vel_uv * dim * mb.shutter_scale;
   let speed_px = length(vel_px);
   if (!(speed_px > mb.min_velocity_px) || speed_px > max(dim.x, dim.y) * 0.5) {
@@ -259,8 +471,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
   let clamped_px = vel_px * (min(speed_px, mb.max_radius_px) / speed_px);
   let step_uv = clamped_px / dim;
-  let base_uv = (vec2<f32>(gid.xy) + vec2<f32>(0.5)) / dim;
-  let z_c = textureLoad(linear_depth, coord, 0).x;
+  let z_c = textureLoad(linear_depth, in_coord, 0).x;
 
   var accum = center.rgb;
   var weight_sum = 1.0;
@@ -268,7 +479,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (i == 0) { continue; }
     let t = f32(i) / 3.0;
     let suv = clamp(base_uv + step_uv * t, vec2<f32>(0.0), vec2<f32>(1.0));
-    let sc = vec2<i32>(clamp(suv * dim, vec2<f32>(0.0), dim - vec2<f32>(1.0)));
+    let sc = clamp(vec2<i32>(suv * in_dim), vec2<i32>(0), in_max);
     let z_s = textureLoad(linear_depth, sc, 0).x;
     // Prevent stationary foreground silhouettes from bleeding into moving background
     let depth_w = select(0.25, 1.0, z_s <= z_c + mb.depth_bias * max(z_c, 1.0));

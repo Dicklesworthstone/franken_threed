@@ -412,7 +412,7 @@ export function createThreeProgramSupport({three: T, state, maxPrograms = 256, m
     return {publish, hit};
   }
   const compiledBySourceKey = new Map();
-  function compile(material, object, {fog = null, side = material.side, envMap = null, shadows = false, renderTarget = false, clipping = null} = {}) {
+  function compile(material, object, {fog = null, side = material.side, envMap = null, shadows = false, renderTarget = false, glRows = false, clipping = null} = {}) {
     const s = state();
     let publishHook;
     const sources = threeProgramSources(T, material, object, {fog, side, envMap, lights: lights.state, clipping,
@@ -427,7 +427,11 @@ export function createThreeProgramSupport({three: T, state, maxPrograms = 256, m
       logarithmicDepthBuffer: s.logarithmicDepthBuffer === true, reversedDepthBuffer: s.reversedDepthBuffer === true});
     // GL rasterizes Points as gl_PointSize squares: compile the point-sprite form.
     const points = object.isPoints === true, clipDepth = s.reversedDepthBuffer === true ? 'webgpu' : 'gl';
-    const modeSuffix = (points ? '\u0000points' : '') + (renderTarget ? '\u0000gl-rows' : '') + '\u0000' + clipDepth;
+    const forwardMrt = !renderTarget && s.forwardMrt === true && !material.transparent;
+    // GL storage orientation is independent of the canvas transfer and tone map.
+    const rows = renderTarget || glRows ? 'gl' : 'webgpu';
+    const modeSuffix = (points ? '\u0000points' : '') + (rows === 'gl' ? '\u0000gl-rows' : '') +
+      (forwardMrt ? '\u0000forward-mrt' : '') + '\u0000' + clipDepth;
     let byMode = compiledBySourceKey.get(sources.key);
     let entry = byMode?.get(modeSuffix);
     if (entry !== undefined && compiled.get(entry.key) === entry) {
@@ -437,7 +441,7 @@ export function createThreeProgramSupport({three: T, state, maxPrograms = 256, m
     const key = sources.key + modeSuffix;
     entry = compiled.get(key);
     if (!entry) {
-      const program = compileEsslProgram(sources.vertex, sources.fragment, {points, maxPointSize, clipDepth, rows: renderTarget ? 'gl' : 'webgpu'});
+      const program = compileEsslProgram(sources.vertex, sources.fragment, {points, maxPointSize, clipDepth, forwardMrt, rows});
       entry = {key, program, attributesKey: JSON.stringify(program.reflection.attributes), sourceKey: sources.key, modeSuffix};
       if (compiled.size >= maxPrograms) {
         const oldestKey = compiled.keys().next().value;
