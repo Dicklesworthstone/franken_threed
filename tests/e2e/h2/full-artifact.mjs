@@ -635,6 +635,7 @@ function buildHarnessScript(mode) {
           ok: true,
           mode: MODE,
           userAgent: navigator.userAgent,
+          viewport: { width: innerWidth, height: innerHeight, pixelRatio: devicePixelRatio },
           webgpuContextCalls: obs.webgpuContextCalls,
           webglContextCalls: obs.webglContextCalls,
           gpuSubmits: obs.gpuSubmits,
@@ -679,6 +680,11 @@ function compareVisualGrids(refRows = [], candRows = []) {
     const label = cm.material ? { material: cm.material } : { control: name(cm) };
     if (!rm || name(cm) !== name(rm) || !rm.grid?.length || !cm.grid?.length || rm.grid.length !== cm.grid.length) {
       rows.push({ ...label, comparable: false });
+      continue;
+    }
+    if (cm.width !== rm.width || cm.height !== rm.height) {
+      rows.push({ ...label, comparable: false,
+        reason: `canvas sizes differ (candidate ${cm.width}x${cm.height}, reference ${rm.width}x${rm.height})` });
       continue;
     }
     const nCells = rm.grid.length / 3;
@@ -963,11 +969,17 @@ run().then((res) => {
   }
 }
 
-async function runLiveSweep(rootDir, htmlRel, mode, browser) {
+async function runLiveSweep(rootDir, htmlRel, mode, browser, viewport) {
   let resolveReport;
   const reportPromise = new Promise((r) => { resolveReport = r; });
   const harnessScript = buildHarnessScript(mode);
   const targetRel = path.posix.normalize(htmlRel);
+  // Safari's tab bar can change the height between launches. Follow the full
+  // viewport as page zoom settles, then replay its CSS size for the reference.
+  const framed = browser === 'safari';
+  if (framed && viewport) {
+    for (const n of [viewport.width, viewport.height]) assert.ok(Number.isSafeInteger(n) && n > 0);
+  }
   // Resolve the writers' bare import independently of the application's import map.
   const writers = new Map();
   for (const file of ['GLTFExporter.js', 'OBJExporter.js', 'three.module.js', 'three.core.js']) {
@@ -995,6 +1007,13 @@ async function runLiveSweep(rootDir, htmlRel, mode, browser) {
       });
       return;
     }
+    if (framed && urlPath === '/__h2_viewport') {
+      const size = viewport ? `width:${viewport.width}px;height:${viewport.height}px` : 'width:100vw;height:100vh';
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end(`<!doctype html><style>body{margin:0;overflow:hidden}iframe{display:block;border:0;${size}}</style>
+        <iframe src="/${targetRel.split('/').map(encodeURIComponent).join('/')}"></iframe>`);
+      return;
+    }
     if (writers.has(urlPath)) {
       res.writeHead(200, { 'content-type': MIME['.js'] });
       res.end(writers.get(urlPath));
@@ -1020,7 +1039,7 @@ async function runLiveSweep(rootDir, htmlRel, mode, browser) {
 
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   const { port } = server.address();
-  const url = `http://127.0.0.1:${port}/${targetRel}`;
+  const url = `http://127.0.0.1:${port}/${framed ? '__h2_viewport' : targetRel}`;
 
   let proc = null, userDataDir = null, timer = null;
   try {
@@ -1116,7 +1135,7 @@ try {
   const liveSweep = await runLiveSweep(buildOutDir, buildRes.htmlFile, 'candidate', BROWSER);
 
   // 3b. Unmodified upstream r186 WebGL2 reference sweep at the EXACT same logical time (t = 0.5)
-  const refSweep = await runLiveSweep(UPSTREAM_DIR, 'examples/webgl_marchingcubes.html', 'reference', BROWSER);
+  const refSweep = await runLiveSweep(UPSTREAM_DIR, 'examples/webgl_marchingcubes.html', 'reference', BROWSER, liveSweep.viewport);
   const visualComparison = compareVisualGrids(refSweep.materialResults, liveSweep.materialResults);
   const controlComparison = compareVisualGrids(refSweep.controlResults, liveSweep.controlResults);
 
@@ -1142,6 +1161,7 @@ try {
     liveSweep: stripGrids(liveSweep),
     refSweepSummary: {
       ok: refSweep.ok,
+      viewport: refSweep.viewport,
       webgpuContextCalls: refSweep.webgpuContextCalls,
       webglContextCalls: refSweep.webglContextCalls,
       gpuSubmits: refSweep.gpuSubmits,
@@ -1220,6 +1240,7 @@ try {
 
   // Reference WebGL2 vs Candidate WebGPU 13-material visual equivalence gate
   assert.equal(refSweep.ok, true, refSweep.error ?? 'Reference upstream H2 WebGL2 sweep failed');
+  assert.deepEqual(liveSweep.viewport, refSweep.viewport, 'H2 requires matching CSS viewports and pixel ratios');
   assert.equal(refSweep.webgpuContextCalls, 0, 'Reference upstream H2 must run on WebGL, not WebGPU');
   assert.ok(refSweep.webglContextCalls >= 1, 'Reference upstream H2 must acquire a WebGL context');
   assert.equal(refSweep.gpuSubmits, 0, 'Reference upstream H2 must not submit WebGPU work');
@@ -1250,7 +1271,7 @@ try {
   assert.equal(controlComparison.length, H2_CONTROLS.length);
   for (const v of [...visualComparison, ...controlComparison]) {
     const label = v.material ?? v.control;
-    assert.equal(v.comparable, true, `${label} missing reference/candidate comparison grid`);
+    assert.equal(v.comparable, true, `${label} ${v.reason ?? 'missing reference/candidate comparison grid'}`);
     assert.ok(v.silhouetteIoU >= 0.95, `${label} silhouette IoU too low: ${v.silhouetteIoU}`);
     assert.ok(v.mae <= 4.0, `${label} MAE too high vs upstream WebGL2: ${v.mae}/255`);
     assert.ok(v.rmse <= 8.0, `${label} RMSE too high vs upstream WebGL2: ${v.rmse}/255`);
