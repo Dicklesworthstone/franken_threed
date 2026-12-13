@@ -709,7 +709,7 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
       const binding = lookup(node.name, node);
       if (node.name === "undefined" && !binding) return true;
       if (active.has(binding)) return false;
-      if (binding?.kind === "function" && !parameterChanged(binding))
+      if (sourceType === "module" && binding?.kind === "function" && !parameterChanged(binding))
         return privateReceiverCallback(binding.function, new Set(active).add(binding));
       if (binding?.kind !== "const") return false;
       return privateReceiverCallback(binding.init, new Set(active).add(binding));
@@ -807,7 +807,7 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
   // Admit a private-manager GLTFLoader only for a direct fluent `.load(...)`
   // whose onLoad callback never reads `parser` or lets the `gltf` record escape.
   const confinedGltfLoad = node => {
-    if (sourceType !== "module" || directEval || constructor(node.callee) !== "GLTFLoader" || node.arguments.length !== 1) return false;
+    if (workerLoaders || sourceType !== "module" || directEval || constructor(node.callee) !== "GLTFLoader" || node.arguments.length !== 1) return false;
     const ancestors = ancestorsByNode.get(node);
     let value = node, index = ancestors.length - 1;
     while (index > 0) {

@@ -933,6 +933,7 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
   const CUBE_CAMERA_CTOR = 1n << 34n, CUBE_CAMERA = 1n << 35n;
   const QUAD_MESH_CTOR = 1n << 36n, QUAD_MESH = 1n << 37n, QUAD_MESH_NAMESPACE = 1n << 38n;
   const KTX2_LOADER_CTOR = 1n << 39n, KTX2_LOADER_NAMESPACE = 1n << 40n;
+  const GUI_CTOR = 1n << 41n, GUI_NAMESPACE = 1n << 42n;
   const pipelineConstructors = new Set(["RenderPipeline", "DirectRenderPipeline", "PostProcessing"]);
   const pmremConstructors = new Set(["PMREMGenerator"]);
   const CONTROL_CONSTRUCTORS = ORBIT_CTOR | DRAG_CTOR;
@@ -944,7 +945,7 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
     role === "pointer-lock" ? POINTER_LOCK_CTOR : role === "drag" ? DRAG_CTOR :
     role === "renderer-inspector" ? INSPECTOR_CTOR : role === "render-pipeline" ? PIPELINE_CTOR :
     role === "pmrem-generator" ? PMREM_CTOR : role === "cube-camera" ? CUBE_CAMERA_CTOR :
-    role === "quad-mesh" ? QUAD_MESH_CTOR : role === "ktx2-loader" ? KTX2_LOADER_CTOR :
+    role === "quad-mesh" ? QUAD_MESH_CTOR : role === "ktx2-loader" ? KTX2_LOADER_CTOR : role === "gui" ? GUI_CTOR :
     role === "webgpu" ? WEBGPU : role === "webgl" ? WEBGL : role === "composer" ? COMPOSER_CTOR : role === "pass" ? PASS_CTOR : 0n;
   const baseNamespaceBits = role => {
     if (!role || role !== "base" && !role.endsWith("-base")) return 0n;
@@ -992,8 +993,13 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
       for (const spec of node.specifiers) {
         if (spec.type === "ImportSpecifier") {
           const cell = scopes.get(ast).get(spec.local.name);
-          cell.consumerSource = consumerKind(consumerContract?.bindings.get(spec.local.name));
-          cell.kind |= ctorKind(spec.imported.name ?? spec.imported.value) | cell.consumerSource;
+          const role = consumerContract?.bindings.get(spec.local.name);
+          if (role === "pure-loader") cell.pureLoader = true;
+          cell.consumerSource = consumerKind(role);
+          cell.kind |= ctorKind(spec.imported.name ?? spec.imported.value) | (role === "gui" ? 0n : cell.consumerSource);
+        } else if (spec.type === "ImportDefaultSpecifier") {
+          const role = consumerContract?.bindings.get(spec.local.name);
+          if (role === "gui") scopes.get(ast).get(spec.local.name).consumerSource = GUI_CTOR;
         }
         // An import map or intermediate reexport may expose the replaced
         // renderer constructor under any namespace name. Reading an ordinary
@@ -1006,8 +1012,9 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
             role === "pointer-lock" ? POINTER_LOCK_NAMESPACE : role === "drag" ? DRAG_NAMESPACE :
             role === "renderer-inspector" ? INSPECTOR_NAMESPACE :
             role === "ktx2-loader" ? KTX2_LOADER_NAMESPACE :
+            role === "gui" ? GUI_NAMESPACE :
             role === "gpu-computation" ? GPGPU_NAMESPACE : baseNamespaceBits(role);
-          cell.kind |= NAMESPACE | cell.consumerSource;
+          cell.kind |= NAMESPACE | (role === "gui" ? 0n : cell.consumerSource);
         }
       }
     } else if (functions.has(node.type)) {
@@ -1069,6 +1076,12 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
   // mutation, reflection, dynamic keys, getters, spreads and escaping aliases
   // keep the original container refusal. Stored values still reach the usual
   // resource sinks after a field is selected.
+  const recordReflectionKeys = new Set(["prototype", "__proto__", "defineProperty", "defineProperties",
+    "setPrototypeOf", "__defineGetter__", "__defineSetter__", "Reflect", "eval", "Function"]);
+  const moduleHasRecordReflection = nodes.some(node =>
+    node.type === "MemberExpression" && staticPropertyNames(node)?.some(name => recordReflectionKeys.has(name)) ||
+    node.type === "ObjectPattern" && node.properties.some(p => p.type === "Property" && (!staticPropertyNames(p) || staticPropertyNames(p).some(name => recordReflectionKeys.has(name)))) ||
+    node.type === "Identifier" && !binding(node).local && ["eval", "Function", "Reflect"].includes(node.name));
   const recordObjects = new Map(), recordSources = new Map(), recordBindings = new Map();
   for (const node of nodes) {
     if (node.type !== "VariableDeclarator" || node.id.type !== "Identifier" ||
@@ -1083,7 +1096,7 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
           ["__proto__", "prototype", "constructor"].includes(names[0]) || fields.has(names[0])) { plain = false; break; }
       fields.set(names[0], property.value);
     }
-    if (plain) recordObjects.set(node.init, {fields, closed: true});
+    if (plain) recordObjects.set(node.init, {fields, stores: new Set(), closed: true});
   }
   const resolveRecord = (cell, depth = 0) => {
     if (recordBindings.has(cell)) return recordBindings.get(cell);
@@ -1099,6 +1112,25 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
     const record = node?.type === "Identifier" ? recordBindings.get(binding(node)) : recordObjects.get(node);
     return record && (!closed || record.closed) ? record : null;
   };
+  // Single-writer static property initialization (`const state = {}; state.composer = composer;`)
+  // on an unescaped local const record (with no prototype/reflection mutation in the module)
+  // keeps each field uniquely tied to its sole RHS expression.
+  if (!moduleHasRecordReflection) {
+    for (const node of nodes) {
+      if (node.type !== "AssignmentExpression" || node.left.type !== "MemberExpression") continue;
+      const record = recordOf(node.left.object, false);
+      if (!record) continue;
+      const names = staticPropertyNames(node.left);
+      if (node.operator === "=" && parents.get(node)?.type === "ExpressionStatement" &&
+          names?.length === 1 && !["__proto__", "prototype", "constructor"].includes(names[0]) &&
+          !record.fields.has(names[0]) && record.fields.size < 64) {
+        record.fields.set(names[0], node.right);
+        record.stores.add(node);
+      } else {
+        record.closed = false;
+      }
+    }
+  }
   const recordSelections = (pattern, source, closed = true) => {
     const record = recordOf(source, closed);
     if (!record || pattern?.type !== "ObjectPattern") return null;
@@ -1148,10 +1180,13 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
       // function came from another lexical binding. A constructor call does not.
       const receiver = owner?.type === "CallExpression" && owner.callee === parent ||
         owner?.type === "TaggedTemplateExpression" && owner.tag === parent;
-      if (!recordWrite(parent) && !receiver && names?.length === 1 && record.fields.has(names[0])) continue;
+      const closedStore = owner?.type === "AssignmentExpression" && owner.left === parent && record.stores.has(owner);
+      if (closedStore || !recordWrite(parent) && !receiver && names?.length === 1 && record.fields.has(names[0])) continue;
     }
     record.closed = false;
   }
+  const isClosedRecordStore = assign => assign?.type === "AssignmentExpression" &&
+    assign.left.type === "MemberExpression" && Boolean(recordOf(assign.left.object)?.stores.has(assign));
   const recordField = node => {
     if (node?.type !== "MemberExpression") return null;
     const record = recordOf(node.object), names = staticPropertyNames(node);
@@ -1586,6 +1621,7 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
       if (expected === CUBE_CAMERA_CTOR) return Boolean(consumerContract?.cubeCameras) && names.every(name => name === "CubeCamera") && visit(node.object, BASE_NAMESPACE);
       if (expected === QUAD_MESH_CTOR) return names.every(name => name === "QuadMesh") && visit(node.object, QUAD_MESH_NAMESPACE);
       if (expected === KTX2_LOADER_CTOR) return names.every(name => name === "KTX2Loader") && visit(node.object, KTX2_LOADER_NAMESPACE);
+      if (expected === GUI_CTOR) return names.every(name => name === "GUI" || name === "default") && visit(node.object, GUI_NAMESPACE);
       if ((expected === WEBGPU || expected === RENDERER) && names.every(name => name === "renderer") &&
           visit(node.object, PIPELINE)) return true;
       if (expected === INSPECTOR && consumerContract?.inspectors && names.every(name => name === "inspector"))
@@ -1724,7 +1760,11 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
               const mParent = parents.get(mNode);
               if (mParent === decl && decl.id === mNode) continue;
               if (mParent?.type === "NewExpression" && !mParent.arguments.some(v => v.type === "SpreadElement") &&
-                  mParent.arguments.length === 1 && mParent.arguments[0] === mNode) continue;
+                  mParent.arguments.length === 1 && mParent.arguments[0] === mNode &&
+                  (mParent.callee.type === "MemberExpression" &&
+                      staticPropertyNames(mParent.callee)?.every(name => name.endsWith("Loader")) &&
+                      closedConsumerValue(mParent.callee.object, BASE_NAMESPACE) ||
+                    mParent.callee.type === "Identifier" && binding(mParent.callee)?.pureLoader === true)) continue;
               confined = false; break;
             }
             managerCallback = confined;
@@ -1761,6 +1801,83 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
           !staticPropertyNames(member)?.every(name => fields.has(name)) ||
           parent?.type === "CallExpression" && parent.callee === member ||
           parent?.type === "TaggedTemplateExpression" && parent.tag === member || recordWrite(member)) closed = false;
+    });
+    return closed;
+  };
+  // Standard DOM input listeners attached to a verified canvas/container can
+  // acquire the canvas through `this`, `arguments`, `event.target`,
+  // `event.currentTarget`, `event.composedPath()`, `event.touches`, or `event.view`.
+  // Admit only closed UI input callbacks that never use `this`/`super`/`arguments`,
+  // never escape, and read solely primitive UI event fields or invoke 0-arg
+  // preventDefault/stopPropagation/stopImmediatePropagation.
+  const safeCanvasEventTypes = new Set([
+    "pointermove", "pointerdown", "pointerup", "pointercancel", "pointerenter", "pointerleave", "pointerover", "pointerout",
+    "mousemove", "mousedown", "mouseup", "mouseenter", "mouseleave", "mouseover", "mouseout", "click", "dblclick", "contextmenu",
+    "wheel", "touchstart", "touchmove", "touchend", "touchcancel", "keydown", "keyup", "keypress",
+  ]);
+  const safeCanvasEventFields = new Set([
+    "type", "timeStamp", "isTrusted", "bubbles", "cancelable", "composed", "defaultPrevented", "eventPhase",
+    "clientX", "clientY", "offsetX", "offsetY", "pageX", "pageY", "screenX", "screenY", "movementX", "movementY", "x", "y",
+    "button", "buttons", "ctrlKey", "shiftKey", "altKey", "metaKey",
+    "pointerId", "pointerType", "isPrimary", "pressure", "tangentialPressure", "width", "height", "tiltX", "tiltY", "twist",
+    "deltaX", "deltaY", "deltaZ", "deltaMode",
+    "key", "code", "keyCode", "which", "location", "repeat",
+  ]);
+  const safeCanvasEventMethods = new Set(["preventDefault", "stopPropagation", "stopImmediatePropagation"]);
+  const isCanvasEventCallShape = call => call?.type === "CallExpression" && call.callee.type === "MemberExpression" &&
+    !unknownDomWrite && !call.arguments.some(v => v.type === "SpreadElement") &&
+    staticPropertyNames(call.callee)?.every(name => (name === "addEventListener" || name === "removeEventListener") && !replacedDomMethods.has(name)) &&
+    (call.arguments.length === 2 || call.arguments.length === 3 && call.arguments[2].type === "Literal" && typeof call.arguments[2].value === "boolean") &&
+    call.arguments[0].type === "Literal" && typeof call.arguments[0].value === "string" && safeCanvasEventTypes.has(call.arguments[0].value);
+  const canvasListenerReferences = new Map();
+  const closedCanvasListenerReferences = callback => {
+    if (canvasListenerReferences.has(callback)) return canvasListenerReferences.get(callback);
+    let closed = !["ExportNamedDeclaration", "ExportDefaultDeclaration"].includes(parents.get(callback)?.type) &&
+      !(ast.sourceType !== "module" && callback.type === "FunctionDeclaration" && parents.get(callback)?.type === "Program");
+    if (closed) {
+      for (const node of nodes) {
+        if (node.type === "ExportNamedDeclaration" && !node.source &&
+            (node.specifiers.some(specifier => listenerTarget(specifier.local) === callback) ||
+              node.declaration?.type === "VariableDeclaration" && node.declaration.declarations.some(value => listenerTarget(value.id) === callback)) ||
+            node.type === "ExportDefaultDeclaration" && listenerTarget(node.declaration) === callback) { closed = false; break; }
+        if (node.type !== "Identifier" || listenerTarget(node) !== callback) continue;
+        const parent = parents.get(node);
+        const declaration = node === callback.id || parent?.type === "VariableDeclarator" && parent.id === node;
+        const alias = parent?.type === "VariableDeclarator" && parent.init === node && listenerTarget(parent.id) === callback;
+        const call = parent?.type === "CallExpression" && parent.callee === node && !parent.arguments.some(value => value.type === "SpreadElement");
+        const canvasEvent = isCanvasEventCallShape(parent) && parent.arguments[1] === node &&
+          (closedDomValue(parent.callee.object) ||
+            parent.callee.object.type === "Identifier" && !binding(parent.callee.object).local &&
+            (parent.callee.object.name === "window" || parent.callee.object.name === "document"));
+        if (!declaration && !alias && !call && !canvasEvent) { closed = false; break; }
+      }
+    }
+    canvasListenerReferences.set(callback, closed);
+    return closed;
+  };
+  const isClosedCanvasEventListener = call => {
+    if (!isCanvasEventCallShape(call) || !closedDomValue(call.callee.object)) return false;
+    const argument = call.arguments[1], named = argument.type === "Identifier";
+    const callback = named ? listenerTarget(argument) : localHelper({type: "CallExpression", callee: argument, arguments: []});
+    if (!functions.has(callback?.type) || callback.id && !named ||
+        callback.params.length > 1 || callback.params.some(parameter => parameter.type !== "Identifier") ||
+        callback.async || callback.generator) return false;
+    if (named && !closedCanvasListenerReferences(callback)) return false;
+    const event = callback.params[0] && binding(callback.params[0]);
+    let closed = true;
+    walk.full(callback.body, node => {
+      if (node.type === "ThisExpression" || node.type === "Super" ||
+          node.type === "Identifier" && node.name === "arguments") closed = false;
+      if (node.type !== "Identifier" || !event || binding(node) !== event) return;
+      const member = parents.get(node), parent = parents.get(member);
+      if (member?.type !== "MemberExpression" || member.object !== node || recordWrite(member) ||
+          parent?.type === "TaggedTemplateExpression" && parent.tag === member) { closed = false; return; }
+      const names = staticPropertyNames(member);
+      const safeFieldRead = names?.every(name => safeCanvasEventFields.has(name)) &&
+        !(parent?.type === "CallExpression" && parent.callee === member);
+      const safeMethodCall = names?.every(name => safeCanvasEventMethods.has(name)) &&
+        parent?.type === "CallExpression" && parent.callee === member && parent.arguments.length === 0;
+      if (!safeFieldRead && !safeMethodCall) closed = false;
     });
     return closed;
   };
@@ -2018,6 +2135,152 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
     staticPropertyNames(call.callee)?.every(name => name === "detectSupport" || name === "detectSupportAsync") &&
     isClosedKtx2LoaderReceiver(call.callee.object) && Boolean(kind(argument) & RENDERER) &&
     closedConsumerValue(argument, WEBGPU);
+  // Verified pinned lil-gui (lil-gui.module.min.js) stores `controller.object`
+  // and passes `this = controller` to `.onChange`/`.onFinishChange`. Admit
+  // `gui.add(passOrControls, literalScalarSetting, ...)` only when the GUI
+  // instance, any child folders, and every controller chain remain confined
+  // (no gui.controllers/children/onChange leaks, no controller capture, no
+  // `this`/`super`/`arguments` in controller callbacks, and only primitive
+  // scalar settings — never methods or renderer/canvas handles).
+  const guiPassScalarSettings = new Set(["enabled", "needsSwap", "clear", "renderToScreen", "inverse",
+    "clearAlpha", "clearDepth", "opacity", "strength", "radius", "threshold", "damp",
+    "sampleLevel", "unbiased", "accumulate", "output", "width", "height",
+    "kernelRadius", "minDistance", "maxDistance", "blendIntensity",
+    "edgeGlow", "usePatternTexture", "edgeThickness", "edgeStrength", "downSampleRatio", "pulsePeriod"]);
+  const guiControlsScalarSettings = new Set(["enabled", "autoRotate", "autoRotateSpeed", "enableDamping", "dampingFactor",
+    "minDistance", "maxDistance", "minZoom", "maxZoom", "minPolarAngle", "maxPolarAngle", "minAzimuthAngle", "maxAzimuthAngle",
+    "minTargetRadius", "maxTargetRadius", "enableZoom", "zoomSpeed", "zoomToCursor", "enableRotate", "rotateSpeed",
+    "enablePan", "panSpeed", "keyPanSpeed", "keyRotateSpeed", "screenSpacePanning",
+    "movementSpeed", "lookSpeed", "lookVertical", "autoForward", "heightSpeed", "heightCoef", "heightMin", "heightMax",
+    "constrainVertical", "verticalMin", "verticalMax", "rollSpeed", "dragToLook",
+    "noRotate", "noZoom", "noPan", "multiTouchRoll", "staticMoving", "dynamicDampingFactor", "pointerSpeed"]);
+  const guiChainMethods = new Set(["title", "open", "close", "show", "hide", "openAnimated", "reset", "destroy"]);
+  const guiControllerMethods = new Set(["name", "min", "max", "step", "decimals", "listen",
+    "disable", "enable", "show", "hide", "options", "updateDisplay", "reset", "destroy", "onChange", "onFinishChange"]);
+  const isClosedGuiCallback = argument => {
+    if (!argument) return false;
+    const named = argument.type === "Identifier";
+    if (named && ast.sourceType !== "module") return false;
+    const callback = named ? listenerTarget(argument) : localHelper({type: "CallExpression", callee: argument, arguments: []});
+    if (!functions.has(callback?.type) || callback.id && !named ||
+        callback.params.length > 1 || callback.params.some(p => p.type !== "Identifier") ||
+        callback.async || callback.generator) return false;
+    let closed = true;
+    walk.full(callback.body, n => {
+      if (n.type === "ThisExpression" || n.type === "Super" ||
+          n.type === "Identifier" && n.name === "arguments") closed = false;
+    });
+    return closed;
+  };
+  const isClosedGuiControllerChain = (expr, depth = 0) => {
+    if (depth > 32) return false;
+    const p = parents.get(expr);
+    if (!p) return false;
+    if (p.type === "ExpressionStatement" && p.expression === expr) return true;
+    if (p.type === "ChainExpression" && p.expression === expr) return isClosedGuiControllerChain(p, depth + 1);
+    if (p.type === "MemberExpression" && p.object === expr && !recordWrite(p)) {
+      const nextCall = parents.get(p);
+      if (nextCall?.type !== "CallExpression" || nextCall.callee !== p ||
+          nextCall.arguments.some(v => v.type === "SpreadElement")) return false;
+      const names = staticPropertyNames(p);
+      if (!names?.every(name => guiControllerMethods.has(name))) return false;
+      if (names.some(name => name === "onChange" || name === "onFinishChange")) {
+        if (nextCall.arguments.length !== 1 || !isClosedGuiCallback(nextCall.arguments[0])) return false;
+      }
+      return isClosedGuiControllerChain(nextCall, depth + 1);
+    }
+    return false;
+  };
+  const closedGuiCells = new WeakMap();
+  const visitingGuiCells = new Set();
+  const isFreshGuiChain = (node, depth = 0) => {
+    if (!node || depth > 32) return false;
+    if (node.type === "ChainExpression") return isFreshGuiChain(node.expression, depth + 1);
+    if (node.type === "NewExpression")
+      return !node.arguments.some(v => v.type === "SpreadElement") && closedConsumerValue(node.callee, GUI_CTOR);
+    if (node.type === "CallExpression" && node.callee.type === "MemberExpression" &&
+        !node.arguments.some(v => v.type === "SpreadElement")) {
+      const names = staticPropertyNames(node.callee);
+      if (names?.every(name => guiChainMethods.has(name))) return isFreshGuiChain(node.callee.object, depth + 1);
+      if (names?.every(name => name === "addFolder")) return isClosedGuiReceiver(node.callee.object, depth + 1);
+    }
+    return false;
+  };
+  const isClosedGuiLocal = cell => {
+    if (closedGuiCells.has(cell)) return closedGuiCells.get(cell);
+    if (visitingGuiCells.has(cell)) return false;
+    visitingGuiCells.add(cell);
+    const cellOrigins = origins.get(cell);
+    let closed = Boolean(cell.consumerVariable && cellOrigins?.length && cellOrigins.every(v => isFreshGuiChain(v)));
+    const isDiscardedOrSafeGuiChain = (callNode, depth = 0) => {
+      if (depth > 32) return false;
+      const p = parents.get(callNode);
+      if (!p) return false;
+      if (p.type === "ExpressionStatement" && p.expression === callNode) return true;
+      if (p.type === "ChainExpression" && p.expression === callNode) return isDiscardedOrSafeGuiChain(p, depth + 1);
+      if (p.type === "VariableDeclarator" && p.init === callNode && p.id.type === "Identifier")
+        return isClosedGuiLocal(binding(p.id));
+      if (p.type === "AssignmentExpression" && p.right === callNode && p.operator === "=" &&
+          p.left.type === "Identifier" && parents.get(p)?.type === "ExpressionStatement")
+        return isClosedGuiLocal(binding(p.left));
+      if (p.type === "MemberExpression" && p.object === callNode && !recordWrite(p)) {
+        const nextCall = parents.get(p);
+        if (nextCall?.type !== "CallExpression" || nextCall.callee !== p ||
+            nextCall.arguments.some(v => v.type === "SpreadElement")) return false;
+        const nextNames = staticPropertyNames(p);
+        if (nextNames?.every(name => name === "add" || name === "addColor")) return isClosedGuiControllerChain(nextCall);
+        if (nextNames?.every(name => guiChainMethods.has(name) || name === "addFolder"))
+          return isDiscardedOrSafeGuiChain(nextCall, depth + 1);
+      }
+      return false;
+    };
+    if (closed) {
+      for (const n of nodes) {
+        if (n.type !== "Identifier" || binding(n) !== cell) continue;
+        const parent = parents.get(n);
+        if (parent?.type === "VariableDeclarator" && parent.id === n) continue;
+        if (parent?.type === "AssignmentExpression" && parent.left === n && parent.operator === "=" &&
+            parents.get(parent)?.type === "ExpressionStatement" && isFreshGuiChain(parent.right)) continue;
+        if (parent?.type === "MemberExpression" && parent.object === n && !recordWrite(parent)) {
+          const callNode = parents.get(parent);
+          const names = staticPropertyNames(parent);
+          if (callNode?.type === "CallExpression" && callNode.callee === parent &&
+              !callNode.arguments.some(v => v.type === "SpreadElement")) {
+            if (names?.every(name => name === "add" || name === "addColor") &&
+                isClosedGuiControllerChain(callNode)) continue;
+            if (names?.every(name => guiChainMethods.has(name) || name === "addFolder") &&
+                isDiscardedOrSafeGuiChain(callNode)) continue;
+          }
+        }
+        closed = false; break;
+      }
+    }
+    visitingGuiCells.delete(cell);
+    closedGuiCells.set(cell, closed);
+    return closed;
+  };
+  const isClosedGuiReceiver = (node, depth = 0) => {
+    if (!node || depth > 32) return false;
+    if (isFreshGuiChain(node, depth)) return true;
+    if (node.type === "ChainExpression") return isClosedGuiReceiver(node.expression, depth + 1);
+    if (node.type === "Identifier") return isClosedGuiLocal(binding(node));
+    if (node.type === "CallExpression" && node.callee.type === "MemberExpression" &&
+        !node.arguments.some(v => v.type === "SpreadElement") &&
+        staticPropertyNames(node.callee)?.every(name => guiChainMethods.has(name) || name === "addFolder"))
+      return isClosedGuiReceiver(node.callee.object, depth + 1);
+    return false;
+  };
+  const isGuiSettingInput = (call, argument, index) => {
+    if (index !== 0 || call.type !== "CallExpression" || call.callee.type !== "MemberExpression" ||
+        call.arguments.some(v => v.type === "SpreadElement") || call.arguments.length < 2) return false;
+    if (!staticPropertyNames(call.callee)?.every(name => name === "add")) return false;
+    const prop = call.arguments[1];
+    if (prop?.type !== "Literal" || typeof prop.value !== "string") return false;
+    const bits = kind(argument) & RESOURCE;
+    const validTarget = bits === PASS && closedConsumerValue(argument, PASS) && guiPassScalarSettings.has(prop.value) ||
+      bits === CONTROLS && closedConsumerValue(argument, CONTROLS) && guiControlsScalarSettings.has(prop.value);
+    return validTarget && isClosedGuiReceiver(call.callee.object) && isClosedGuiControllerChain(call);
+  };
   // Direct read-only boolean backend-kind checks (`renderer.backend.isWebGLBackend`
   // or `renderer.backend.isWebGPUBackend`) on a pure direct WebGPURenderer instance
   // never expose, retain, mutate or invoke `renderer.backend`.
@@ -2332,20 +2595,20 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
         // Ordinary DOM child attachment on a verified container (e.g.
         // container.appendChild(...) where container is also OrbitControls' domElement)
         // never registers callbacks or touches native context state.
-        if (consumerContract && kind(node.callee.object) & CANVAS && !isClosedDomAttachCall(node) && !isClosedDomRectQuery(node)) report(node, "opaque-canvas-method");
+        if (consumerContract && kind(node.callee.object) & CANVAS && !isClosedDomAttachCall(node) && !isClosedDomRectQuery(node) && !isClosedCanvasEventListener(node)) report(node, "opaque-canvas-method");
       }
       if (hasRenderer && node.callee.type === "Identifier" && node.callee.name === "eval")
         report(node, "opaque-eval");
       for (const [index, argument] of node.arguments.entries()) {
         const value = kind(argument.type === "SpreadElement" ? argument.argument : argument);
         const helper = localHelper(node);
-        if (value & RESOURCE && !isCanvasAttachment(node, argument) && !isControlsCanvasInput(node, argument, index) && !isPassInput(node, argument, index) && !isComputationInput(node, argument, index) && !isInspectorInput(node, argument, index) && !isPipelineInput(node, argument, index) && !isPmremInput(node, argument, index) && !isCubeCameraInput(node, argument, index) && !isQuadMeshInput(node, argument, index) && !isKtx2LoaderInput(node, argument, index) &&
+        if (value & RESOURCE && !isCanvasAttachment(node, argument) && !isControlsCanvasInput(node, argument, index) && !isPassInput(node, argument, index) && !isComputationInput(node, argument, index) && !isInspectorInput(node, argument, index) && !isPipelineInput(node, argument, index) && !isPmremInput(node, argument, index) && !isCubeCameraInput(node, argument, index) && !isQuadMeshInput(node, argument, index) && !isKtx2LoaderInput(node, argument, index) && !isGuiSettingInput(node, argument, index) &&
             !(helper && (!helper.async || closedHelpers.has(helper)) && index < helper.params.length))
           report(node, "opaque-call-argument");
       }
     } else if (node.type === "AssignmentExpression") {
       if (kind(node.right) & RESOURCE &&
-          (node.left.type !== "Identifier" || !binding(node.left).local) && !inspectorAttachment(node)) report(node, "external-store");
+          (node.left.type !== "Identifier" || !binding(node.left).local) && !inspectorAttachment(node) && !isClosedRecordStore(node)) report(node, "external-store");
       if (node.left.type === "MemberExpression" && kind(node.left.object) & RENDERER &&
           staticPropertyNames(node.left)?.some(name => publicMethods.has(name) || nativeMethods.has(name)))
         report(node, "renderer-method-replacement");

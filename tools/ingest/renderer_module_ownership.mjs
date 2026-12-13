@@ -99,7 +99,8 @@ export async function closeRendererModuleOwnership(modules, sourceInputs, roots,
       firstPerson: [...consumers.values()].some(source => source.role === 'first-person')};
     const role = (id, name) => {
       const source = consumers.get(id);
-      if (source) return source.name === name ? source.role : null;
+      if (source) return source.name === name || source.role === 'gui' && name === 'default' ? source.role : null;
+      if (pureAddons.has(id) && name.endsWith('Loader')) return 'pure-loader';
       if (!library.has(id)) return null;
       if (pipelines.has(id) && RENDER_PIPELINE_EXPORTS.has(name)) return 'render-pipeline';
       if (pmrems.has(id) && PMREM_EXPORTS.has(name)) return 'pmrem-generator';

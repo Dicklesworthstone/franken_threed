@@ -43,6 +43,7 @@ const NURBS_UTILS = 'sha256:c6bd7c4137d585098923f189687898ea3e8762ea3ecbe255d749
 const NURBS_CURVE = 'sha256:bef2607618a7778455e71a1f0bd206951c382d313e2e245808cc7d3533d60fb6';
 const FBX_LOADER = 'sha256:7fb8586158a2cf98477b2ee40a82ebec10a81040c70369bb177043375c355322';
 const EXR_LOADER = 'sha256:1355b32a2ee1226bffd0f96558f3d21e300832813ab70d51ec971025ebc34d5d';
+const LIL_GUI = 'sha256:5e31e7fc4d3a1268550b948463eabe06c7a6c03c158ccb99c78616d2c9682518';
 const TSL = 'sha256:6e6b92d8ce467818944f73815a96abadc6392fb34de577d479a23810b6aeeed0';
 export const RENDER_PIPELINE_EXPORTS = new Set(['RenderPipeline', 'DirectRenderPipeline', 'PostProcessing']);
 export const PMREM_EXPORTS = new Set(['PMREMGenerator']);
@@ -197,6 +198,14 @@ export function verifiedRendererConsumerContracts(modules, {externalModules = []
     !bases.has(id) && !ktx2Candidates.has(id) && !pureAddons.has(id) &&
     mod.routing_facts?.has_opaque_gl_escapes);
   const ktx2Loaders = ktx2Boundary ? ktx2Candidates : new Set();
+  const guiCandidates = new Set();
+  for (const [id, mod] of modules) {
+    if (mod.content_hash === LIL_GUI && mod.static_imports.length === 0) guiCandidates.add(id);
+  }
+  // Activate lil-gui consumer contract only when an application also uses
+  // verified passes or controls and imports the pinned zero-dependency lil-gui build.
+  const guiBoundary = guiCandidates.size > 0 && (passes.size > 0 || controls.size > 0);
+  const guis = guiBoundary ? guiCandidates : new Set();
   // These unchanged modules can also be external boundaries in a linked
   // application ownership proof. Transformed passes/computations keep their
   // separate source-analysis requirements and are deliberately not included.
@@ -205,17 +214,21 @@ export function verifiedRendererConsumerContracts(modules, {externalModules = []
     contracts.retainedSources.set(id, {name: 'RendererInspector', role: 'renderer-inspector'});
   for (const id of ktx2Loaders)
     contracts.retainedSources.set(id, {name: 'KTX2Loader', role: 'ktx2-loader'});
+  for (const id of guis)
+    contracts.retainedSources.set(id, {name: 'GUI', role: 'gui'});
   contracts.pureAddonSources = pureAddons;
-  if (!controls.size && !passes.size && !computations.size && !inspectors.size && !pipelines.size && !pmrems.size && !cubeCameras.size && !quadMeshes.size && !ktx2Loaders.size) return contracts;
+  if (!controls.size && !passes.size && !computations.size && !inspectors.size && !pipelines.size && !pmrems.size && !cubeCameras.size && !quadMeshes.size && !ktx2Loaders.size && !guis.size) return contracts;
 
   const role = (id, name) => inspectors.has(id) && name === 'RendererInspector' ? 'renderer-inspector' :
     ktx2Loaders.has(id) && name === 'KTX2Loader' ? 'ktx2-loader' :
+    guis.has(id) && (name === 'GUI' || name === 'default') ? 'gui' :
     computations.has(id) && name === 'GPUComputationRenderer' ? 'gpu-computation' :
     pipelines.has(id) && RENDER_PIPELINE_EXPORTS.has(name) ? 'render-pipeline' :
     pmrems.has(id) && PMREM_EXPORTS.has(name) ? 'pmrem-generator' :
     cubeCameras.has(id) && CUBE_CAMERA_EXPORTS.has(name) ? 'cube-camera' :
     quadMeshes.has(id) && QUAD_MESH_EXPORTS.has(name) ? 'quad-mesh' :
     passes.get(id)?.exports[name] ?? (controls.get(id)?.name === name ? controls.get(id).role :
+    (pureAddons.has(id) || passes.has(id) && !Object.keys(passes.get(id).exports).length) && name.endsWith('Loader') ? 'pure-loader' :
     bases.has(id) && BASE_EXPORTS.has(name) ? 'base' :
     bases.has(id) && name === 'WebGPURenderer' ? 'webgpu' :
     bases.has(id) && name === 'WebGLRenderer' ? 'webgl' : null);
@@ -227,7 +240,7 @@ export function verifiedRendererConsumerContracts(modules, {externalModules = []
   ].join('-');
   for (const [id, mod] of modules) {
     // These exact implementations are the audited contract, not its callers.
-    if (bases.has(id) || controls.has(id) || passes.has(id) || computations.has(id) || inspectors.has(id) || ktx2Loaders.has(id) || pureAddons.has(id)) continue;
+    if (bases.has(id) || controls.has(id) || passes.has(id) || computations.has(id) || inspectors.has(id) || ktx2Loaders.has(id) || guis.has(id) || pureAddons.has(id)) continue;
     const bindings = new Map(), namespaces = new Map(), reexports = new Set();
     for (const request of mod.static_imports) {
       for (const binding of request.imported_bindings ?? []) {
@@ -236,6 +249,7 @@ export function verifiedRendererConsumerContracts(modules, {externalModules = []
           else if (computations.has(request.resolved_id)) namespaces.set(binding.local, 'gpu-computation');
           else if (inspectors.has(request.resolved_id)) namespaces.set(binding.local, 'renderer-inspector');
           else if (ktx2Loaders.has(request.resolved_id)) namespaces.set(binding.local, 'ktx2-loader');
+          else if (guis.has(request.resolved_id)) namespaces.set(binding.local, 'gui');
           else if (bases.has(request.resolved_id)) namespaces.set(binding.local, baseNamespaceRole(request.resolved_id));
         } else {
           const kind = role(request.resolved_id, binding.imported);

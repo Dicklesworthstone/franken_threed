@@ -561,6 +561,12 @@ test('verified transitive pure addons (fflate, DecalGeometry, FBXLoader, EXRLoad
     controls.addEventListener('change', render);
     export const manager = new THREE.LoadingManager(render);
   `));
+  await remainsExact(baseCase(`
+    function render() { renderer.render(scene, camera); }
+    controls.addEventListener('change', render);
+    const manager = new THREE.LoadingManager(render);
+    new EvilPlugin(manager);
+  `));
   const tamperedFflate = baseCase('new FBXLoader().load("a.fbx");');
   tamperedFflate[fflateUrl] += '\n// tampered\n';
   await remainsExact(tamperedFflate);
