@@ -15,7 +15,7 @@
  *        `textured`, `colors`, `multiColors`, `plastic`, `toon1`, `toon2`, `hatching`, `dotted`)
  *        including all 4 legacy `ShaderMaterial` variants, reading back live GPU pixels and
  *        asserting 0 WebGPU validation errors, 0 JS errors, and non-empty distinct renders.
- *      - Sweeps simulation controls (`resolution`, `isolation`, `numBlobs`, `floor`, `wallx`, `wallz`).
+ *      - Compares the active mesh and pixels at all seven simulation controls against r186.
  * 4. Post-update CPU observation & semantic exporter parity (`GLTFExporter` & `OBJExporter`):
  *    verifies `geometry.attributes.position.array`, `normal.array`, `color.array`, `drawRange`,
  *    `matrixWorld`, and exported glTF/OBJ outputs from the specialized MarchingCubes module match
@@ -48,6 +48,16 @@ const ALL_H2_MATERIALS = [
   'shiny', 'chrome', 'liquid', 'matte', 'flat', 'textured',
   'colors', 'multiColors', 'plastic', 'toon1', 'toon2', 'hatching', 'dotted',
 ];
+
+// Include the prior intermediate probes, both bounds, the nearest legal
+// midpoint and a return to the default before changing the next control.
+const H2_CONTROLS = Object.entries({
+  speed: [0.1, 4.05, 8, 1],
+  numBlobs: [1, 16, 26, 50, 10],
+  resolution: [14, 36, 57, 100, 28],
+  isolation: [10, 110, 155, 300, 80],
+  floor: [false, true], wallx: [true, false], wallz: [true, false],
+}).flatMap(([name, values]) => values.map(value => [name, value]));
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -182,12 +192,10 @@ function buildHarnessScript(mode) {
   // Deterministic clock: stay frozen at 1000ms during boot so async WebGPU init and
   // sync WebGL2 init start from the EXACT same logical time (t = 0.0 -> step once to t = 0.5).
   let virtualTimeMs = 1000;
-  let tickPerFrameMs = 0;
   const origPerfNow = performance.now.bind(performance);
   performance.now = () => virtualTimeMs;
   const origRaf = window.requestAnimationFrame.bind(window);
   window.requestAnimationFrame = (cb) => origRaf(() => {
-    virtualTimeMs += tickPerFrameMs;
     obs.framesRendered += 1;
     obs.curTex = null;
     try {
@@ -458,12 +466,12 @@ function buildHarnessScript(mode) {
           byte => byte.toString(16).padStart(2, '0')).join('');
       };
       const liveExports = [];
+      const mesh = scenes.flatMap(s => s.children).find(o => typeof o.addBall === 'function');
+      if (!mesh) throw new Error('H2 live MarchingCubes mesh missing from observed scenes');
       byLabel.get('multiColors').click();
       for (const ms of [2000, 2500]) {
         virtualTimeMs = ms;
         await waitFrames(3);
-        const mesh = scenes.flatMap(s => s.children).find(o => typeof o.addBall === 'function');
-        if (!mesh) throw new Error('H2 live MarchingCubes mesh missing from observed scenes');
         const { attributes, drawRange: { start, count } } = mesh.geometry;
         const active = {};
         for (const name of ['position', 'normal', 'color', 'uv']) {
@@ -478,44 +486,36 @@ function buildHarnessScript(mode) {
       byLabel.get('dotted').click();
       await waitFrames(2);
 
-      // Exercise simulation controls (candidate mode) with active clock ticking!
+      // Advance time only to exercise speed. Other inputs must change the
+      // current mesh even when the simulation clock stays frozen.
       const controlResults = [];
-      if (MODE === 'candidate') {
-        tickPerFrameMs = 33.333333;
-        const controllers = [...document.querySelectorAll('.lil-gui .controller')];
-        const findCtrl = (label) => controllers.find((el) => el.querySelector('.name')?.textContent?.trim() === label);
-        for (const [label, kind, val] of [
-          ['resolution', 'number', '36'],
-          ['isolation', 'number', '110'],
-          ['numBlobs', 'number', '16'],
-          ['wallx', 'checkbox', true],
-          ['wallz', 'checkbox', true],
-          ['floor', 'checkbox', false],
-        ]) {
-          const el = findCtrl(label);
-          const inp = el?.querySelector(kind === 'checkbox' ? 'input[type="checkbox"]' : 'input[type="text"], input[type="number"]');
-          if (!inp) {
-            controlResults.push({ control: label, found: false });
-            continue;
-          }
-          const errBefore = obs.gpuErrors.length + obs.scopedGpuErrors.length + obs.pageErrors.length;
-          if (kind === 'checkbox') {
-            if (inp.checked !== val) inp.click();
-          } else {
-            inp.value = val;
-            inp.dispatchEvent(new Event('change', { bubbles: true }));
-            inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
-          }
-          await waitFrames(3);
-          const stats = await captureFrameStats();
-          controlResults.push({
-            control: label,
-            found: true,
-            value: val,
-            newErrors: (obs.gpuErrors.length + obs.scopedGpuErrors.length + obs.pageErrors.length) - errBefore,
-            litPixels: stats.litPixels,
-          });
+      const controllers = [...document.querySelectorAll('.lil-gui .controller')];
+      for (const [control, value] of ${JSON.stringify(H2_CONTROLS)}) {
+        const el = controllers.find(el => el.querySelector('.name')?.textContent.trim() === control);
+        const input = el?.querySelector('input');
+        if (!input) throw new Error('Missing GUI control ' + control);
+        const errBefore = obs.gpuErrors.length + obs.scopedGpuErrors.length + obs.pageErrors.length;
+        const before = obs.gpuSubmits;
+        if (typeof value === 'boolean') {
+          if (input.checked !== value) input.click();
+        } else {
+          input.focus();
+          input.value = String(value);
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+          input.blur(); // lil-gui refreshes from the actual model on blur.
         }
+        if (control === 'speed') virtualTimeMs += 200;
+        await waitFrames(3);
+        const stats = await captureFrameStats();
+        const { attributes, drawRange: { start, count } } = mesh.geometry;
+        const positions = await hash(attributes.position.array.subarray(start * 3, (start + count) * 3));
+        controlResults.push({
+          control, found: true, value: input.type === 'checkbox' ? input.checked : Number(input.value),
+          count, positions, resolution: mesh.resolution, isolation: mesh.isolation,
+          submitsDelta: obs.gpuSubmits - before,
+          newErrors: obs.gpuErrors.length + obs.scopedGpuErrors.length + obs.pageErrors.length - errBefore,
+          ...stats,
+        });
       }
 
       await fetch('/__f3d_h2_report', {
@@ -559,13 +559,15 @@ function buildHarnessScript(mode) {
 </script>`;
 }
 
-function compareVisualGrids(refSweep, candSweep) {
-  const refByMat = new Map((refSweep.materialResults ?? []).map((m) => [m.material, m]));
+function compareVisualGrids(refRows = [], candRows = []) {
+  const name = row => row.material ?? row.control + '=' + row.value;
+  const reference = new Map(refRows.map(row => [name(row), row]));
   const rows = [];
-  for (const cm of (candSweep.materialResults ?? [])) {
-    const rm = refByMat.get(cm.material);
+  for (const cm of candRows) {
+    const rm = reference.get(name(cm));
+    const label = cm.material ? { material: cm.material } : { control: name(cm) };
     if (!rm || !rm.grid?.length || !cm.grid?.length || rm.grid.length !== cm.grid.length) {
-      rows.push({ material: cm.material, comparable: false });
+      rows.push({ ...label, comparable: false });
       continue;
     }
     const nCells = rm.grid.length / 3;
@@ -589,7 +591,7 @@ function compareVisualGrids(refSweep, candSweep) {
     const rmse = +(Math.sqrt(sqSum / (nCells * 3))).toFixed(2);
     const silhouetteIoU = +(union > 0 ? inter / union : 1).toFixed(4);
     rows.push({
-      material: cm.material,
+      ...label,
       comparable: true,
       mae,
       rmse,
@@ -999,12 +1001,13 @@ try {
   });
   const renamedSummary = summarizeBuildReport(renamedBuildRes);
 
-  // 3. Live Chrome WebGPU execution of emitted H2 artifact sweeping all 13 materials + 6 controls
+  // 3. Live WebGPU execution of emitted H2 artifact sweeping 13 materials and seven controls
   const liveSweep = await runLiveSweep(buildOutDir, buildRes.htmlFile, 'candidate', BROWSER);
 
   // 3b. Unmodified upstream r186 WebGL2 reference sweep at the EXACT same logical time (t = 0.5)
   const refSweep = await runLiveSweep(UPSTREAM_DIR, 'examples/webgl_marchingcubes.html', 'reference', BROWSER);
-  const visualComparison = compareVisualGrids(refSweep, liveSweep);
+  const visualComparison = compareVisualGrids(refSweep.materialResults, liveSweep.materialResults);
+  const controlComparison = compareVisualGrids(refSweep.controlResults, liveSweep.controlResults);
 
   // 4. Post-update CPU observation + GLTFExporter / OBJExporter semantic equivalence
   const exportParity = await runPostUpdateExportComparison(BROWSER);
@@ -1013,6 +1016,7 @@ try {
   const stripGrids = (sweep) => ({
     ...sweep,
     materialResults: (sweep.materialResults ?? []).map(({ grid, ...rest }) => rest),
+    controlResults: (sweep.controlResults ?? []).map(({ grid, ...rest }) => rest),
   });
 
   const report = {
@@ -1033,8 +1037,10 @@ try {
       pageErrors: refSweep.pageErrors,
       consoleErrors: refSweep.consoleErrors,
       liveExports: refSweep.liveExports,
+      controlResults: stripGrids(refSweep).controlResults,
     },
     visualComparison,
+    controlComparison,
     exportParity,
   };
 
@@ -1087,10 +1093,6 @@ try {
   }
   const uniqueSignatures = new Set(liveSweep.materialResults.map((m) => m.signature));
   assert.ok(uniqueSignatures.size >= 8, `Expected distinct renders across material variants (got ${uniqueSignatures.size} unique signatures)`);
-  for (const cr of liveSweep.controlResults) {
-    assert.equal(cr.found, true, `Simulation control "${cr.control}" missing from GUI`);
-    assert.equal(cr.newErrors, 0, `Simulation control "${cr.control}" triggered errors`);
-  }
 
   // Reference WebGL2 vs Candidate WebGPU 13-material visual equivalence gate
   assert.equal(refSweep.ok, true, refSweep.error ?? 'Reference upstream H2 WebGL2 sweep failed');
@@ -1105,12 +1107,28 @@ try {
   assert.notEqual(first.obj, second.obj);
   assert.notEqual(first.gltf, second.gltf);
   assert.deepEqual(liveSweep.liveExports, refSweep.liveExports, 'Current mesh data and exports must match WebGL2 at both animation times');
+  for (const sweep of [refSweep, liveSweep]) {
+    assert.deepEqual(sweep.controlResults.map(c => [c.control, c.value]), H2_CONTROLS);
+  }
+  let previous = second.active.position;
+  for (const [i, c] of liveSweep.controlResults.entries()) {
+    const ref = refSweep.controlResults[i], label = c.control + '=' + c.value;
+    assert.equal(c.newErrors, 0, label);
+    assert.ok(c.submitsDelta > 0, label + ' did not submit');
+    assert.equal(c.count, ref.count, label);
+    assert.equal(c.positions, ref.positions, label + ' active positions differ');
+    assert.notEqual(c.positions, previous, label + ' left the mesh unchanged');
+    if (c.control === 'resolution' || c.control === 'isolation') assert.equal(c[c.control], c.value, label);
+    previous = c.positions;
+  }
   assert.equal(visualComparison.length, ALL_H2_MATERIALS.length);
-  for (const v of visualComparison) {
-    assert.equal(v.comparable, true, `Material "${v.material}" missing reference/candidate comparison grid`);
-    assert.ok(v.silhouetteIoU >= 0.95, `Material "${v.material}" silhouette IoU too low: ${v.silhouetteIoU}`);
-    assert.ok(v.mae <= 4.0, `Material "${v.material}" MAE too high vs upstream WebGL2: ${v.mae}/255`);
-    assert.ok(v.rmse <= 8.0, `Material "${v.material}" RMSE too high vs upstream WebGL2: ${v.rmse}/255`);
+  assert.equal(controlComparison.length, H2_CONTROLS.length);
+  for (const v of [...visualComparison, ...controlComparison]) {
+    const label = v.material ?? v.control;
+    assert.equal(v.comparable, true, `${label} missing reference/candidate comparison grid`);
+    assert.ok(v.silhouetteIoU >= 0.95, `${label} silhouette IoU too low: ${v.silhouetteIoU}`);
+    assert.ok(v.mae <= 4.0, `${label} MAE too high vs upstream WebGL2: ${v.mae}/255`);
+    assert.ok(v.rmse <= 8.0, `${label} RMSE too high vs upstream WebGL2: ${v.rmse}/255`);
   }
 
   assert.equal(exportParity.ok, true, exportParity.error ?? 'Export parity failed');
