@@ -171,6 +171,43 @@ function buildHarnessScript(mode) {
     framesRendered: 0,
   };
   window.__F3D_H2_OBS__ = obs;
+  const glBuffers = new WeakMap();
+  let meshDraw;
+  // The H2 surface is the only non-indexed draw with these position/normal
+  // streams. A cached bundle can execute many frames after it was recorded.
+  if (MODE === 'candidate') {
+    const pass = GPURenderPassEncoder.prototype, bundle = GPURenderBundleEncoder.prototype;
+    const streams = new WeakMap(), recorded = new WeakMap();
+    for (const proto of [pass, bundle]) {
+      const { setVertexBuffer, draw } = proto;
+      proto.setVertexBuffer = function (slot, buffer, ...args) {
+        if (!streams.has(this)) streams.set(this, []);
+        streams.get(this)[slot] = buffer;
+        return setVertexBuffer.call(this, slot, buffer, ...args);
+      };
+      proto.draw = function (count, instances, start = 0) {
+        const buffers = streams.get(this);
+        if (buffers?.[0]?.size === 300000 * 12 && buffers[1]?.size === buffers[0].size) {
+          const command = { start, count, buffers: buffers.slice() };
+          if (proto === pass) meshDraw = command;
+          else recorded.set(this, command);
+        }
+        return draw.apply(this, arguments);
+      };
+    }
+    const { finish } = bundle, { executeBundles } = pass;
+    bundle.finish = function (...args) {
+      const result = finish.apply(this, args);
+      if (recorded.has(this)) recorded.set(result, recorded.get(this));
+      return result;
+    };
+    pass.executeBundles = function (bundles) {
+      const list = Array.from(bundles);
+      for (const item of list) if (recorded.has(item)) meshDraw = recorded.get(item);
+      streams.delete(this);
+      return executeBundles.call(this, list);
+    };
+  }
   // Observe the mesh the application actually renders, including in a packed
   // build where the module's private bindings cannot be imported by the test.
   const scenes = [];
@@ -318,6 +355,14 @@ function buildHarnessScript(mode) {
       if (MODE === 'reference') {
         const opts = { ...(rest[0] && typeof rest[0] === 'object' ? rest[0] : {}), preserveDrawingBuffer: true };
         const gl = origGetCtx.call(this, type, opts);
+        if (gl && gl !== obs.gl) {
+          const allocate = gl.bufferData.bind(gl);
+          gl.bufferData = (target, data, ...args) => {
+            allocate(target, data, ...args);
+            if (target === gl.ARRAY_BUFFER && ArrayBuffer.isView(data))
+              glBuffers.set(data, gl.getParameter(gl.ARRAY_BUFFER_BINDING));
+          };
+        }
         obs.gl = gl;
         return gl;
       }
@@ -486,8 +531,53 @@ function buildHarnessScript(mode) {
       const liveExports = [];
       const mesh = scenes.flatMap(s => s.children).find(o => typeof o.addBall === 'function');
       if (!mesh) throw new Error('H2 live MarchingCubes mesh missing from observed scenes');
+      // Hash entire allocations, including the GPU-visible tail beyond drawRange.
+      // Keep readback submissions out of the candidate work counters.
+      async function residentStreams(names) {
+        const { attributes, drawRange } = mesh.geometry;
+        const hashes = {};
+        if (MODE === 'reference') {
+          const gl = obs.gl;
+          for (const name of names) {
+            const array = attributes[name].array, buffer = glBuffers.get(array);
+            if (!buffer) throw Error('Missing WebGL buffer for ' + name);
+            const bytes = new Uint8Array(array.byteLength);
+            const previous = gl.getParameter(gl.COPY_READ_BUFFER_BINDING);
+            try {
+              gl.bindBuffer(gl.COPY_READ_BUFFER, buffer);
+              gl.getBufferSubData(gl.COPY_READ_BUFFER, 0, bytes);
+            } finally { gl.bindBuffer(gl.COPY_READ_BUFFER, previous); }
+            hashes[name] = await hash(bytes);
+          }
+          return hashes;
+        }
+        if (meshDraw?.count !== drawRange.count || meshDraw.start !== drawRange.start)
+          throw Error('GPU draw ' + meshDraw?.start + '/' + meshDraw?.count + ' differs from ' + drawRange.start + '/' + drawRange.count);
+        const sizes = names.map(name => attributes[name].array.byteLength);
+        const staging = obs.device.createBuffer({ size: sizes.reduce((a,b) => a+b), usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+        try {
+          const enc = obs.origCreateEnc();
+          let offset = 0;
+          for (const [slot, size] of sizes.entries()) {
+            const buffer = meshDraw.buffers[slot];
+            if (buffer?.size !== size) throw Error('Unexpected vertex buffer size for ' + names[slot] + ': ' + meshDraw.buffers.map(b => b?.size));
+            enc.copyBufferToBuffer(buffer, 0, staging, offset, size);
+            offset += size;
+          }
+          obs.origSub([enc.finish()]);
+          await staging.mapAsync(GPUMapMode.READ);
+          const bytes = staging.getMappedRange();
+          offset = 0;
+          for (const [slot, size] of sizes.entries()) {
+            hashes[names[slot]] = await hash(new Uint8Array(bytes, offset, size));
+            offset += size;
+          }
+          return hashes;
+        } finally { staging.destroy(); }
+      }
       byLabel.get('multiColors').click();
       for (const ms of [2000, 2500]) {
+        meshDraw = undefined;
         virtualTimeMs = ms;
         await waitFrames(3);
         const { attributes, drawRange: { start, count } } = mesh.geometry;
@@ -498,7 +588,7 @@ function buildHarnessScript(mode) {
         }
         const obj = new OBJExporter().parse(mesh);
         const gltf = await new GLTFExporter().parseAsync(mesh, { binary: false });
-        liveExports.push({ ms, start, count, active, world: mesh.matrixWorld.elements.slice(),
+        liveExports.push({ ms, start, count, active, resident: await residentStreams(['position', 'normal', 'uv', 'color']), world: mesh.matrixWorld.elements.slice(),
           obj: await hash(obj), gltf: await hash(gltf.buffers[0].uri) });
       }
       byLabel.get('dotted').click();
@@ -509,6 +599,7 @@ function buildHarnessScript(mode) {
       const controlResults = [];
       const controllers = [...document.querySelectorAll('.lil-gui .controller')];
       for (const [control, value] of ${JSON.stringify(H2_CONTROLS)}) {
+        meshDraw = undefined;
         const el = controllers.find(el => el.querySelector('.name')?.textContent.trim() === control);
         const input = el?.querySelector('input');
         if (!input) throw new Error('Missing GUI control ' + control);
@@ -529,7 +620,7 @@ function buildHarnessScript(mode) {
         const positions = await hash(attributes.position.array.subarray(start * 3, (start + count) * 3));
         controlResults.push({
           control, found: true, value: input.type === 'checkbox' ? input.checked : Number(input.value),
-          count, positions, resolution: mesh.resolution, isolation: mesh.isolation,
+          count, positions, resident: await residentStreams(['position', 'normal', 'uv']), resolution: mesh.resolution, isolation: mesh.isolation,
           submitsDelta: obs.gpuSubmits - before,
           newErrors: obs.gpuErrors.length + obs.scopedGpuErrors.length + obs.pageErrors.length - errBefore,
           ...stats,
@@ -580,12 +671,11 @@ function buildHarnessScript(mode) {
 
 function compareVisualGrids(refRows = [], candRows = []) {
   const name = row => row.material ?? row.control + '=' + row.value;
-  const reference = new Map(refRows.map(row => [name(row), row]));
   const rows = [];
-  for (const cm of candRows) {
-    const rm = reference.get(name(cm));
+  for (const [index, cm] of candRows.entries()) {
+    const rm = refRows[index];
     const label = cm.material ? { material: cm.material } : { control: name(cm) };
-    if (!rm || !rm.grid?.length || !cm.grid?.length || rm.grid.length !== cm.grid.length) {
+    if (!rm || name(cm) !== name(rm) || !rm.grid?.length || !cm.grid?.length || rm.grid.length !== cm.grid.length) {
       rows.push({ ...label, comparable: false });
       continue;
     }
@@ -1148,6 +1238,7 @@ try {
     assert.ok(c.submitsDelta > 0, label + ' did not submit');
     assert.equal(c.count, ref.count, label);
     assert.equal(c.positions, ref.positions, label + ' active positions differ');
+    assert.deepEqual(c.resident, ref.resident, label + ' GPU-visible attribute bytes differ');
     assert.notEqual(c.positions, previous, label + ' left the mesh unchanged');
     if (c.control === 'resolution' || c.control === 'isolation') assert.equal(c[c.control], c.value, label);
     previous = c.positions;
