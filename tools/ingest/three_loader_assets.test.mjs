@@ -1729,3 +1729,37 @@ test("mutated or escaped for-of tables, numeric loop addition, and reassigned cu
     );
   }
 });
+
+test("private LoadingManager closes single-file EXRLoader and non-parser GLTFLoader.load while rejecting parser escapes", () => {
+  const exrUrl = rootUrl + "examples/jsm/loaders/EXRLoader.js";
+  const requests = discover(`import * as THREE from 'three';
+    import { EXRLoader } from ${JSON.stringify(exrUrl)};
+    import { GLTFLoader } from ${JSON.stringify(gltfUrl)};
+    function render() {}
+    const manager = new THREE.LoadingManager(render);
+    new EXRLoader(manager).load('textures/matcaps/040full.exr');
+    new GLTFLoader(manager).load('models/head.glb', function (gltf) {
+      const m = gltf.scene.children[0];
+      return m;
+    });`);
+  assert.deepEqual(requests.map(r => r.url), ["textures/matcaps/040full.exr", "models/head.glb"]);
+
+  for (const unsafe of [
+    `const manager = new THREE.LoadingManager();
+     new GLTFLoader(manager).load('a.glb', function (gltf) { gltf.parser.options.manager.setURLModifier(fn); });`,
+    `const manager = new THREE.LoadingManager();
+     new GLTFLoader(manager).load('a.glb', function (gltf) { expose(gltf); });`,
+    `const manager = new THREE.LoadingManager();
+     new GLTFLoader(manager).load('a.glb', function (gltf) { gltf.scene(); });`,
+    `const manager = new THREE.LoadingManager();
+     new GLTFLoader(manager).load('a.glb', function () { expose(arguments[0]); });`,
+    `const manager = new THREE.LoadingManager();
+     const g = new GLTFLoader(manager).loadAsync('a.glb');`,
+  ]) {
+    assert.deepEqual(
+      discover(`import * as THREE from 'three'; import { GLTFLoader } from ${JSON.stringify(gltfUrl)}; ${unsafe}`),
+      [],
+      unsafe,
+    );
+  }
+});

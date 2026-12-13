@@ -513,3 +513,58 @@ test('verified pinned KTX2Loader supports WebGPURenderer detectSupport while rej
     f.modules.get(ktx2Url).static_imports.find(r => r.specifier === '../libs/ktx-parse.module.js').resolved_id = entry;
   });
 });
+
+test('verified transitive pure addons (fflate, DecalGeometry, FBXLoader, EXRLoader), controls.target, and confined LoadingManager listeners close ownership', async () => {
+  const fflateUrl = new URL('../../upstream/three.js/examples/jsm/libs/fflate.module.js', import.meta.url).href;
+  const decalUrl = new URL('../../upstream/three.js/examples/jsm/geometries/DecalGeometry.js', import.meta.url).href;
+  const nurbsUtilsUrl = new URL('../../upstream/three.js/examples/jsm/curves/NURBSUtils.js', import.meta.url).href;
+  const nurbsCurveUrl = new URL('../../upstream/three.js/examples/jsm/curves/NURBSCurve.js', import.meta.url).href;
+  const fbxUrl = new URL('../../upstream/three.js/examples/jsm/loaders/FBXLoader.js', import.meta.url).href;
+  const exrUrl = new URL('../../upstream/three.js/examples/jsm/loaders/EXRLoader.js', import.meta.url).href;
+  const pureFiles = {
+    [fflateUrl]: fs.readFileSync(new URL(fflateUrl), 'utf8'),
+    [decalUrl]: fs.readFileSync(new URL(decalUrl), 'utf8'),
+    [nurbsUtilsUrl]: fs.readFileSync(new URL(nurbsUtilsUrl), 'utf8'),
+    [nurbsCurveUrl]: fs.readFileSync(new URL(nurbsCurveUrl), 'utf8'),
+    [fbxUrl]: fs.readFileSync(new URL(fbxUrl), 'utf8'),
+    [exrUrl]: fs.readFileSync(new URL(exrUrl), 'utf8'),
+  };
+  const baseCase = body => ({
+    ...navigationCase('OrbitControls'),
+    'entry.mjs': `import * as THREE from 'three'; import {DecalGeometry} from '${decalUrl}';
+      import {FBXLoader} from '${fbxUrl}'; import {EXRLoader} from '${exrUrl}';
+      import {create} from './create.mjs'; import {connect,step} from './navigation.mjs';
+      const renderer = create(); const controls = connect(camera, renderer.domElement);
+      ${body} step(controls, renderer, scene, camera);`,
+    ...pureFiles,
+  });
+
+  await closes(baseCase(`
+    function render() { renderer.render(scene, camera); }
+    controls.target = new THREE.Vector3(1, 2, 3);
+    controls.addEventListener('change', render);
+    const manager = new THREE.LoadingManager(render);
+    new EXRLoader(manager).load('a.exr');
+    new FBXLoader().load('a.fbx');
+    new DecalGeometry(mesh, pos, ori, size);
+  `));
+
+  // Reject leaking or exporting the LoadingManager (which exposes manager.onLoad), or tampering/redirecting transitive fflate/NURBS deps.
+  await remainsExact(baseCase(`
+    function render() { renderer.render(scene, camera); }
+    controls.addEventListener('change', render);
+    const manager = new THREE.LoadingManager(render);
+    globalThis.leaked = manager.onLoad;
+  `));
+  await remainsExact(baseCase(`
+    function render() { renderer.render(scene, camera); }
+    controls.addEventListener('change', render);
+    export const manager = new THREE.LoadingManager(render);
+  `));
+  const tamperedFflate = baseCase('new FBXLoader().load("a.fbx");');
+  tamperedFflate[fflateUrl] += '\n// tampered\n';
+  await remainsExact(tamperedFflate);
+  await remainsExact(baseCase('new FBXLoader().load("a.fbx");'), f => {
+    f.modules.get(fbxUrl).static_imports.find(r => r.specifier === '../libs/fflate.module.js').resolved_id = entry;
+  });
+});

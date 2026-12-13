@@ -30,7 +30,12 @@ const CORE_LOADERS = new Set([
 const OBJECT_LOADERS = new Set(["ObjectLoader", "NodeObjectLoader"]);
 // Collada's result exposes no manager. KMZ uses the supplied manager only
 // for the archive request and creates its own manager for the Collada scene.
-const PRIVATE_MANAGER_LOADERS = new Set([...CORE_LOADERS, "ColladaLoader", "KMZLoader", "ThreeMFLoader", "FBXLoader"]);
+// Single-file asset loaders below return textures/geometries/fonts with no manager handle.
+const PRIVATE_MANAGER_LOADERS = new Set([
+  ...CORE_LOADERS, "ColladaLoader", "KMZLoader", "ThreeMFLoader", "FBXLoader",
+  "EXRLoader", "HDRLoader", "RGBELoader", "OBJLoader", "STLLoader", "PLYLoader",
+  "FontLoader", "SVGLoader", "TGALoader", "DDSLoader", "KTXLoader",
+]);
 const MANAGER_CALLBACKS = new Set(["onStart", "onLoad", "onProgress", "onError"]);
 const SETTINGS = new Set(["setPath", "setResourcePath", "setCrossOrigin", "setWithCredentials", "setRequestHeader"]);
 // These dictionaries configure the retained parser, not the request URL. Keep
@@ -703,7 +708,10 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
     if (node?.type === "Identifier") {
       const binding = lookup(node.name, node);
       if (node.name === "undefined" && !binding) return true;
-      if (binding?.kind !== "const" || active.has(binding)) return false;
+      if (active.has(binding)) return false;
+      if (binding?.kind === "function" && !parameterChanged(binding))
+        return privateReceiverCallback(binding.function, new Set(active).add(binding));
+      if (binding?.kind !== "const") return false;
       return privateReceiverCallback(binding.init, new Set(active).add(binding));
     }
     if (node?.type === "Literal" && node.value === null ||
@@ -769,10 +777,63 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
       return true;
     } finally { checkingManagers.delete(creation); }
   };
+  const usesArguments = fn => {
+    if (fn.type === "ArrowFunctionExpression") return false;
+    let found = false;
+    walk.full(fn.body, child => {
+      if (child.type === "Identifier" && child.name === "arguments") found = true;
+    });
+    return found;
+  };
+  const SAFE_GLTF_FIELDS = new Set(["scene", "scenes", "animations", "cameras", "asset", "userData"]);
+  const confinedGltfOnLoad = fn => {
+    if (!fn || fn.type === "Literal" && fn.value === null ||
+        fn.type === "Identifier" && fn.name === "undefined" && !lookup(fn.name, fn)) return true;
+    if (!FUNCTION_TYPES.has(fn.type) || fn.params.length > 1 || !privateReceiverCallback(fn) || usesArguments(fn)) return false;
+    if (fn.params.length === 0) return true;
+    if (fn.params[0].type !== "Identifier") return false;
+    const param = scopes.get(fn)?.get(fn.params[0].name);
+    if (!param || parameterChanged(param)) return false;
+    return (refs.get(param) ?? []).every(ref => {
+      if (ref.parent?.type !== "MemberExpression" || ref.parent.object !== ref.node || ref.parent.optional) return false;
+      const field = memberName(ref.parent);
+      if (!SAFE_GLTF_FIELDS.has(field)) return false;
+      const gp = ref.ancestors.at(-3);
+      return !(gp?.type === "CallExpression" && gp.callee === ref.parent ||
+        gp?.type === "TaggedTemplateExpression" && gp.tag === ref.parent);
+    });
+  };
+  // GLTFLoader exposes its LoadingManager through `gltf.parser.options.manager`.
+  // Admit a private-manager GLTFLoader only for a direct fluent `.load(...)`
+  // whose onLoad callback never reads `parser` or lets the `gltf` record escape.
+  const confinedGltfLoad = node => {
+    if (sourceType !== "module" || directEval || constructor(node.callee) !== "GLTFLoader" || node.arguments.length !== 1) return false;
+    const ancestors = ancestorsByNode.get(node);
+    let value = node, index = ancestors.length - 1;
+    while (index > 0) {
+      const parent = ancestors[index - 1], next = ancestors[index - 2];
+      if (parent.type === "MemberExpression" && parent.object === value &&
+          next?.type === "CallExpression" && next.callee === parent && !next.optional &&
+          !next.arguments.some(arg => arg.type === "SpreadElement")) {
+        const method = memberName(parent);
+        if (isSetting("GLTFLoader", method)) { value = next; index -= 2; continue; }
+        if (method === "load" && next.arguments.length >= 1 && next.arguments.length <= 4 &&
+            confinedGltfOnLoad(next.arguments[1]) &&
+            ancestors[index - 3]?.type === "ExpressionStatement" && ancestors[index - 3].expression === next) {
+          return true;
+        }
+        return false;
+      }
+      return false;
+    }
+    return false;
+  };
   const confinedManagerLoader = node => {
     const loader = constructor(node.callee);
-    if (!PRIVATE_MANAGER_LOADERS.has(loader) || node.arguments.length !== 1) return false;
-    return confinedLoader(node);
+    if (node.arguments.length !== 1) return false;
+    if (PRIVATE_MANAGER_LOADERS.has(loader)) return confinedLoader(node);
+    if (loader === "GLTFLoader") return confinedGltfLoad(node);
+    return false;
   };
   const confinedLoader = node => {
     const loader = constructor(node.callee);
@@ -810,7 +871,8 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
       // runtime resource. Only confined, source-owned observation managers add
       // discovery; constructors and callbacks still execute without rewriting.
       return loader && loader !== "LoadingManager" && (node.arguments.length === 0 ||
-        PRIVATE_MANAGER_LOADERS.has(loader) && node.arguments.length === 1 && localManager(node.arguments[0]))
+        (PRIVATE_MANAGER_LOADERS.has(loader) || loader === "GLTFLoader" && confinedGltfLoad(node)) &&
+          node.arguments.length === 1 && localManager(node.arguments[0]))
         ? { loader, origin: node, localManager: node.arguments.length === 1, paths: [""], resourcePaths: [""],
           partPaths: [""], partFileMap: {}, codecs: new Map(),
           codecUrls: loader === "Rhino3dmLoader" ? [...RHINO_LIBRARIES] : [] } : null;
@@ -1209,14 +1271,6 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
       if (helper?.kind !== "const" || helper.init !== fn) return null;
     }
     return helper && !exported.has(helper) && !(helper.kind === "function" && parameterChanged(helper)) ? helper : null;
-  };
-  const usesArguments = fn => {
-    if (fn.type === "ArrowFunctionExpression") return false;
-    let found = false;
-    walk.full(fn.body, child => {
-      if (child.type === "Identifier" && child.name === "arguments") found = true;
-    });
-    return found;
   };
   // Follow a URL through private module helpers without calling them or
   // rewriting their arguments. One unknown invocation invalidates the set.

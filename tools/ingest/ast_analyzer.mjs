@@ -1709,11 +1709,17 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
           parent.callee.type === "MemberExpression" && staticPropertyNames(parent.callee)?.every(name => name === "LoadingManager") &&
           closedConsumerValue(parent.callee.object, BASE_NAMESPACE)) {
         const decl = parents.get(parent);
-        if (decl?.type === "VariableDeclarator" && decl.init === parent && decl.id.type === "Identifier") {
+        const declStmt = parents.get(decl);
+        const declExported = ["ExportNamedDeclaration", "ExportDefaultDeclaration"].includes(parents.get(declStmt)?.type);
+        if (decl?.type === "VariableDeclarator" && decl.init === parent && decl.id.type === "Identifier" && !declExported) {
           const mCell = binding(decl.id);
           if (mCell?.consumerVariable && origins.get(mCell)?.length === 1 && origins.get(mCell)[0] === parent) {
             let confined = true;
             for (const mNode of nodes) {
+              if (mNode.type === "ExportNamedDeclaration" && !mNode.source &&
+                  mNode.specifiers.some(spec => binding(spec.local) === mCell) ||
+                  mNode.type === "ExportDefaultDeclaration" && mNode.declaration?.type === "Identifier" &&
+                  binding(mNode.declaration) === mCell) { confined = false; break; }
               if (mNode.type !== "Identifier" || binding(mNode) !== mCell) continue;
               const mParent = parents.get(mNode);
               if (mParent === decl && decl.id === mNode) continue;
