@@ -30,6 +30,31 @@ const deferred = () => {
   return {promise, resolve};
 };
 
+test('construction retains the r186 XR cameras and the next seeded application object', () => {
+  const random = Math.random;
+  function build(RendererClass) {
+    let seed = 12345;
+    Math.random = () => (seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) / 4294967296;
+    try {
+      const {xr} = new RendererClass({canvas: {width: 32, height: 32, style: {}}, antialias: true});
+      const scene = new T.Scene();
+      const material = new T.MeshToonNodeMaterial({color: new T.Color(Math.random() * 0xffffff)});
+      return {xr, scene, material};
+    } finally { Math.random = random; }
+  }
+  const source = build(T.WebGPURenderer), candidate = build(Renderer);
+  assert.equal(candidate.scene.uuid, source.scene.uuid);
+  assert.equal(candidate.material.color.getHex(), source.material.color.getHex());
+  const xr = candidate.xr;
+  assert.equal(xr.cameraAutoUpdate, source.xr.cameraAutoUpdate);
+  assert.equal(xr.getCamera(), xr.getCamera());
+  assert.ok(xr.getCamera() instanceof T.ArrayCamera);
+  assert.equal(xr.getCamera().uuid, source.xr.getCamera().uuid);
+  assert.equal(xr.getCamera().cameras.length, source.xr.getCamera().cameras.length);
+  assert.deepEqual(xr._cameras.map(c => [c.uuid, c.viewport.toArray(), c.matrixWorldAutoUpdate]),
+    source.xr._cameras.map(c => [c.uuid, c.viewport.toArray(), c.matrixWorldAutoUpdate]));
+});
+
 test('native resetState preserves the source initialization error and synchronous backend hook', async t => {
   const {renderer, device, canvas} = fixture(t);
   const source = new T.WebGPURenderer({canvas, device});

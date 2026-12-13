@@ -664,7 +664,20 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       // recorded on the real object). The F3D bridge evaluates admitted light
       // and material classes itself; unadmitted classes still fail explicitly.
       if (typeof THREE.StandardNodeLibrary === 'function') this.library = new THREE.StandardNodeLibrary();
-      this.xr = {enabled: false, isPresenting: false, getEnvironmentBlendMode: () => undefined};
+      this.xr = {enabled: false, isPresenting: false, cameraAutoUpdate: true, getEnvironmentBlendMode: () => undefined};
+      // r186 constructs both eye cameras and the public ArrayCamera even
+      // outside XR. Their UUIDs and object IDs precede application allocations.
+      if (typeof THREE.ArrayCamera === 'function' && typeof THREE.PerspectiveCamera === 'function') {
+        const eye = () => {
+          const camera = new THREE.PerspectiveCamera();
+          camera.viewport = new THREE.Vector4();
+          camera.matrixWorldAutoUpdate = false;
+          return camera;
+        };
+        const _cameraL = eye(), _cameraR = eye(), _cameraXR = new THREE.ArrayCamera();
+        Object.assign(this.xr, {_cameraL, _cameraR, _cameras: [_cameraL, _cameraR], _cameraXR,
+          getCamera() { return this._cameraXR; }});
+      }
       this.info = {
         autoReset: true, calls: 0, frame: 0,
         render: {calls: 0, frameCalls: 0, drawCalls: 0, triangles: 0, points: 0, lines: 0, timestamp: 0},
