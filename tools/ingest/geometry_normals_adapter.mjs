@@ -3,13 +3,13 @@
  * the original method body. The numeric runtime stages every write before one
  * synchronous publication. This is a copying baseline, not a speedup claim.
  */
-import {instantiateNumericKernel} from './numeric_kernel_runtime.mjs';
+import {geometryKernelBytes,geometryKernelVariants,instantiateNumericKernel} from './numeric_kernel_runtime.mjs';
 import {isNumericObject} from './numeric_objects.mjs';
 const descriptor=Object.getOwnPropertyDescriptor,prototype=Object.getPrototypeOf,apply=Reflect.apply;
 const hasOwn=Object.hasOwn,integer=Number.isSafeInteger;
 const own=(object,key)=>{const d=descriptor(object,key);return d && hasOwn(d,'value')?d:null;};
 const data=(object,key)=>object && own(object,key)?.value;
-const objectPrototype=Object.prototype,U8=Uint8Array,F64=Float64Array,decode=globalThis.atob,charCode=String.prototype.charCodeAt;
+const objectPrototype=Object.prototype,F64=Float64Array,decode=globalThis.atob;
 const typedPrototype=prototype(Float64Array.prototype);
 const tag=descriptor(typedPrototype,Symbol.toStringTag).get,length=descriptor(typedPrototype,'length').get;
 const tags={Float32Array:'f32[]',Float64Array:'f64[]',Uint16Array:'u16[]',Uint32Array:'u32[]',
@@ -47,7 +47,7 @@ export function registerGeometryNormalVector(Vector) {
 }
 export function createGeometryNormalDispatch(variants,Vector,resolveMath) {
   const token=Object.freeze({});
-  dispatches.set(token,{Vector,resolveMath,variants:variants.map(value=>({...value,attempted:false,kernel:null}))});
+  dispatches.set(token,{Vector,resolveMath,variants:geometryKernelVariants(variants)});
   return token;
 }
 function vectorIntact(record) {
@@ -116,8 +116,7 @@ function kernel(record,variant) {
   if(!variant.attempted) {
     variant.attempted=true;
     try {
-      const binary=apply(decode,globalThis,[variant.base64]),bytes=new U8(binary.length);
-      for(let i=0;i<binary.length;i++)bytes[i]=apply(charCode,binary,[i]);
+      const bytes=geometryKernelBytes(variant.base64,decode);
       // The source loops keep every load/store in order. Same-type aliases
       // share staged storage; mixed-type writable overlap still retains JS.
       variant.kernel=instantiateNumericKernel(bytes,{resolveMath:record.resolveMath,preserveAliasing:true});

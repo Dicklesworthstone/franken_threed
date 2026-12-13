@@ -1177,6 +1177,15 @@ export function packHtml(
       for (const {url} of cssResources(cssText)) embeddedSource(url);
     }
     walk.simple(ast, {
+      // Acorn skips noncomputed property names in the Identifier walk.
+      // The numeric runtime reads globalThis.WebAssembly on first use.
+      MemberExpression(node) {
+        const host = node.object;
+        if (host.type === "Identifier" && ["globalThis", "self", "window"].includes(host.name) &&
+            (node.computed ? literal(node.property) : node.property.name) === "WebAssembly" &&
+            !locallyBound(host, host.name))
+          usesSource("script-src", "'wasm-unsafe-eval'");
+      },
       ImportExpression(node) { markImportURLs(node.source); },
       CallExpression(node) {
         inlineStylesheet(node);

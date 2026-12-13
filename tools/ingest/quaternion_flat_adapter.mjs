@@ -3,10 +3,10 @@
  * does. Four-component snapshots preserve overlapping and mixed-layout views
  * without staging an entire animation track for each interpolated quaternion.
  */
-import {instantiateNumericKernel} from './numeric_kernel_runtime.mjs';
+import {instantiateNumericKernel,isNumericIntrinsic as native} from './numeric_kernel_runtime.mjs';
 import {matrixNumericPlatformIntact} from './matrix_multiply_adapter.mjs';
 const host=globalThis,apply=Reflect.apply,descriptor=Object.getOwnPropertyDescriptor,prototype=Object.getPrototypeOf;
-const hasOwn=Object.hasOwn,freeze=Object.freeze,source=Function.prototype.toString;
+const hasOwn=Object.hasOwn,freeze=Object.freeze;
 const get=WeakMap.prototype.get,set=WeakMap.prototype.set,F64=Float64Array,U8=Uint8Array;
 const decode=host.atob,charCode=String.prototype.charCodeAt,isInteger=Number.isSafeInteger;
 const records=new WeakMap(),classes=new WeakMap();
@@ -15,7 +15,6 @@ const typed=prototype(F64.prototype),length=descriptor(typed,'length').get,buffe
 const tag=descriptor(typed,Symbol.toStringTag).get,bufferLength=descriptor(ArrayBuffer.prototype,'byteLength').get;
 const resizable=descriptor(ArrayBuffer.prototype,'resizable')?.get,immutable=descriptor(ArrayBuffer.prototype,'immutable')?.get;
 const math=data(host,'Math'),acos=data(math,'acos'),sin=data(math,'sin'),sqrt=data(math,'sqrt');
-const native=(value,name)=>typeof value==='function' && apply(source,value,[])===`function ${name}() { [native code] }`;
 const nativeMath=native(acos,'acos') && native(sin,'sin') && native(sqrt,'sqrt');
 const wasm=data(host,'WebAssembly');
 const nativeWasm=wasm && ['Module','Instance','Memory'].every(name=>native(data(wasm,name),name));

@@ -125,6 +125,20 @@ test("large data entries avoid a second copy unless an import needs the same ide
   }
 });
 
+test("standalone CSP admits qualified Wasm hosts without granting JavaScript eval", () => {
+  for (const [source, required] of [
+    ["globalThis.WebAssembly", true], ['self["WebAssembly"]', true], ["window?.WebAssembly", true],
+    ["metadata.WebAssembly", false], ["(globalThis => globalThis.WebAssembly)({})", false],
+    ['"globalThis.WebAssembly"', false],
+  ]) {
+    const {result} = build({"index.html": '<script type="module" src="main.js"></script>',
+      "main.js": `export default ${source};`});
+    const scripts = result.cspSources["script-src"];
+    assert.equal(scripts.includes("'wasm-unsafe-eval'"), required, source);
+    assert.ok(!scripts.includes("'unsafe-eval'"), source);
+  }
+});
+
 test("CSP hashes cover the final parser-visible scripts and styles without changing the host policy", () => {
   const {html, result} = build({
     "index.html": '<head><style>p{background:url("a.png")}</style></head>' +

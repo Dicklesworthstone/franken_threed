@@ -1,7 +1,7 @@
 /** Exact pinned source selects the loop lowering; names alone never authorize it. */
 import {createHash} from 'node:crypto';
 import {sourceBlob} from './marching_cubes_specialization.mjs';
-import {normalClasses,normalMethod,deriveGeometryNormalKernels,compileGeometryNormalKernels} from './geometry_normals_compile.mjs';
+import {normalClasses,normalMethod,deriveGeometryNormalKernels,compileGeometryNormalKernels,serializeGeometryVariants} from './geometry_normals_compile.mjs';
 const blobs={geometry:'db7bfe67f8b159c9126da0c55e1cb5db66eca529',
   attributes:'958fb453e027aee4a048001b3232c92d6fd6716b',vector:'b2e4c4e65cc50afc89b6cd8f8e706a0d1001d71a',
   'interleaved-attributes':'f1b91a0893fd596669b02a31538e80d53aa73f93',
@@ -82,7 +82,7 @@ export function specializeGeometryNormals(source,{runtimeModule,objectsModule,ve
       source.slice(computeSpan.start,computeSpan.end)+'\n}'});
     edits.push({...normalizeSpan,text:`if (!${tryName}(this,${token},'normalize',null,null,normals,${sources.scratchName})) {\n`+
       source.slice(normalizeSpan.start,normalizeSpan.end)+'\n}'});
-    tail.push(`${token}=${create}(${JSON.stringify(variants)},Vector3,()=>Math);`);
+    tail.push(`${token}=${create}(${serializeGeometryVariants(variants)},Vector3,()=>Math);`);
     report.compiledMethods=['computeVertexNormals','normalizeNormals'];
     report.wasmVariants=variants.length;
     report.wasmBytes=variants.reduce((sum,variant)=>sum+Buffer.from(variant.base64,'base64').length,0);

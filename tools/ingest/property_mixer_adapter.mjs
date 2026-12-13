@@ -1,12 +1,12 @@
 /** One guarded PropertyMixer numeric operation. The public buffer keeps its
  * identity; binding callbacks run in the source method after materialization. */
-import {instantiateNumericKernel,numericArrayIterationIntact} from './numeric_kernel_runtime.mjs';
+import {instantiateNumericKernel,isNumericIntrinsic,numericArrayIterationIntact} from './numeric_kernel_runtime.mjs';
 import {matrixNumericPlatformIntact} from './matrix_multiply_adapter.mjs';
 import {quaternionFlatMethodsIntact} from './quaternion_flat_adapter.mjs';
 const host=globalThis,apply=Reflect.apply,descriptor=Object.getOwnPropertyDescriptor,prototype=Object.getPrototypeOf;
 const hasOwn=Object.hasOwn,freeze=Object.freeze,integer=Number.isSafeInteger;
 const get=WeakMap.prototype.get,set=WeakMap.prototype.set,has=WeakSet.prototype.has,add=WeakSet.prototype.add;
-const F64=Float64Array,U8=Uint8Array,decode=host.atob,charCode=String.prototype.charCodeAt,toSource=Function.prototype.toString;
+const F64=Float64Array,U8=Uint8Array,decode=host.atob,charCode=String.prototype.charCodeAt;
 const objects=new WeakSet(),records=new WeakMap(),classes=new WeakMap();
 const own=(object,key)=>{const d=descriptor(object,key);return d && hasOwn(d,'value')?d:null;};
 const data=(object,key)=>object && own(object,key)?.value;
@@ -14,7 +14,7 @@ const typed=prototype(F64.prototype),length=descriptor(typed,'length').get,buffe
 const tag=descriptor(typed,Symbol.toStringTag).get,bufferLength=descriptor(ArrayBuffer.prototype,'byteLength').get;
 const resizable=descriptor(ArrayBuffer.prototype,'resizable')?.get,immutable=descriptor(ArrayBuffer.prototype,'immutable')?.get;
 const wasm=data(host,'WebAssembly'),nativeWasm=wasm && ['Module','Instance','Memory'].every(name=>
-  typeof data(wasm,name)==='function' && apply(toSource,data(wasm,name),[])===`function ${name}() { [native code] }`);
+  isNumericIntrinsic(data(wasm,name),name));
 const statistics=()=>({wasmCalls:0,quaternionCalls:0,fallbackCalls:0,lastFailure:null,operations:{accumulate:0,accumulateAdditive:0,apply:0}});
 
 export function registerPropertyMixer(object){apply(add,objects,[object]);}

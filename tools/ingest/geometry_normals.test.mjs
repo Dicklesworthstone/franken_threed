@@ -7,7 +7,8 @@ import {pathToFileURL,fileURLToPath} from 'node:url';
 import {before,test} from 'node:test';
 import {buildApplication} from './build_application.mjs';
 import {packHtml} from './pack_html.mjs';
-import {deriveGeometryNormalKernels,compileGeometryNormalKernels} from './geometry_normals_compile.mjs';
+import {deriveGeometryNormalKernels,compileGeometryNormalKernels,serializeGeometryVariants} from './geometry_normals_compile.mjs';
+import {geometryKernelBytes,geometryKernelVariants} from './numeric_kernel_runtime.mjs';
 import {specializeGeometryNormals} from './geometry_normals_specialization.mjs';
 
 const upstream=fileURLToPath(new URL('../../upstream/three.js/',import.meta.url));
@@ -145,6 +146,18 @@ test('pinned source loops derive ten validated native kernels without an alterna
   const sources=['core/BufferGeometry.js','math/Vector3.js','core/BufferAttribute.js'].map(name=>fs.readFileSync(path.join(upstream,'src',name),'utf8'));
   const derived=deriveGeometryNormalKernels(...sources),variants=compileGeometryNormalKernels(derived);
   assert.equal(variants.length,10);assert.ok(variants.every(value=>WebAssembly.validate(Buffer.from(value.base64,'base64'))));
+  const packed=serializeGeometryVariants(variants);
+  assert.ok(packed.length<JSON.stringify(variants).length);
+  const single=serializeGeometryVariants(variants.slice(0,1));
+  assert.equal(single,JSON.stringify(variants.slice(0,1)));
+  for(const table of [packed,single]) {
+    const rows=geometryKernelVariants(JSON.parse(table));
+    assert.equal(rows.length,table===single?1:variants.length);
+    for(const [i,{base64,attempted,kernel,...metadata}] of rows.entries()) {
+      assert.equal(attempted,false);assert.equal(kernel,null);
+      assert.deepEqual({...metadata,base64:Buffer.from(geometryKernelBytes(base64,atob)).toString('base64')},variants[i]);
+    }
+  }
   assert.ok(derived.computeSource.includes('(pC_x - pB_x)'));assert.ok(derived.computeSource.includes('(pA_x - pB_x)'));
   assert.ok(derived.normalizeSource.includes('(1 / __arg'));
   assert.equal(specializeGeometryNormals(sources[0]+'\n// modified source').changed,false);
@@ -416,5 +429,6 @@ test('the ordinary standalone packer includes the real geometry kernel applicati
   const built=await buildApplication(entry,path.join(root,'page'),{specializeNumeric:true});
   const packed=packHtml(path.join(built.outDir,built.htmlFile),path.join(root,'packed.html'));
   assert.ok(packed.outputBytes>0);assert.ok(packed.moduleCount>0);
+  assert.ok(packed.cspSources['script-src'].includes("'wasm-unsafe-eval'"));
   assert.equal(built.numericSpecialization.libraryKernels.geometryNormals.compiledModules,1);
 });

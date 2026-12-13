@@ -1,7 +1,7 @@
 /** Exact source identities admit bounds scans; modified sources remain JS. */
 import {sourceBlob} from './marching_cubes_specialization.mjs';
 import {geometryNormalSourceRole} from './geometry_normals_specialization.mjs';
-import {normalClasses,normalMethod,deriveAttributeDenormalizers} from './geometry_normals_compile.mjs';
+import {normalClasses,normalMethod,deriveAttributeDenormalizers,serializeGeometryVariants} from './geometry_normals_compile.mjs';
 import {deriveGeometryBoxKernel,compileGeometryBoxKernels,deriveGeometryRadiusKernels,compileGeometryRadiusKernels} from './geometry_bounds_compile.mjs';
 const boxBlob='675f74156954c1df38cafb2862d8bbd21a0e6b98';
 const mathUtilsBlob='57534a9227d042e86d99cb4b38de718bb4a08c7b';
@@ -42,7 +42,7 @@ export function specializeGeometryBounds(source,{runtimeModule,objectsModule,vec
     edits.push({start:ctor.body.start+1,end:ctor.body.start+1,text:'\n'+allocation+'(this);\n'},
       {...derived.span,text:'if(!'+attempt+'(this,'+token+',attribute,'+derived.scratchName+')){\n'+
         source.slice(derived.span.start,derived.span.end)+'\n}'});
-    tails.push(register+'("box",Box3);',token+'='+create+'('+JSON.stringify(variants)+',()=>Math);');
+    tails.push(register+'("box",Box3);',token+'='+create+'('+serializeGeometryVariants(variants)+',()=>Math);');
     report.compiledMethods=['Box3.setFromBufferAttribute'];report.sourceDerived=true;
     report.wasmBytes=variants.reduce((sum,variant)=>sum+Buffer.from(variant.base64,'base64').length,0);
   }
@@ -58,7 +58,7 @@ export function specializeGeometryBounds(source,{runtimeModule,objectsModule,vec
       edits.push({...scan.span,text:'{const '+result+'='+attempt+'('+args.join(',')+');\nif('+result+'===null){\n'+
         source.slice(scan.span.start,scan.span.end)+'\n}else '+derived.reductionName+'='+result+';}'});
     }
-    tails.push(token+'='+create+'('+JSON.stringify(variants)+',()=>Math);');
+    tails.push(token+'='+create+'('+serializeGeometryVariants(variants)+',()=>Math);');
     report.compiledMethods.push('BufferGeometry.computeBoundingSphere');report.sourceDerived=true;
     report.wasmBytes=(report.wasmBytes??0)+variants.reduce((sum,variant)=>sum+Buffer.from(variant.base64,'base64').length,0);
   }

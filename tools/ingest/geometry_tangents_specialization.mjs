@@ -2,7 +2,7 @@
 import * as walk from 'acorn-walk';
 import {sourceBlob} from './marching_cubes_specialization.mjs';
 import {geometryNormalSourceRole} from './geometry_normals_specialization.mjs';
-import {normalClasses,normalMethod} from './geometry_normals_compile.mjs';
+import {normalClasses,normalMethod,serializeGeometryVariants} from './geometry_normals_compile.mjs';
 import {deriveGeometryTangentKernel,compileGeometryTangentKernels} from './geometry_tangents_compile.mjs';
 const vector2Blob='c1c5c71d766647570533b7d392e1484b3a2e6eea';
 const fresh=(source,name)=>{let value='__f3d_tangent_'+name;while(source.includes(value))value+='_';return value;};
@@ -50,7 +50,7 @@ export function specializeGeometryTangents(source,{runtimeModule,vectorSource,ve
     const group=normalMethod(geometry,'addGroup').body.body[0].expression.arguments[0];
     if(group.type!=='ObjectExpression')throw new TypeError('Missing pinned group allocation');
     edits.push({start:group.start,end:group.end,text:`${allocation}(${source.slice(group.start,group.end)})`});
-    tails.push(`${token}=${create}(${JSON.stringify(variants)},Vector3,Vector2,()=>Math,()=>isFinite,${maxMemoryPages*65536});`);
+    tails.push(`${token}=${create}(${serializeGeometryVariants(variants)},Vector3,Vector2,()=>Math,()=>isFinite,${maxMemoryPages*65536});`);
     report.compiledMethods=['BufferGeometry.computeTangents'];report.sourceDerived=true;report.wasmVariants=variants.length;
     report.wasmBytes=variants.reduce((sum,variant)=>sum+Buffer.from(variant.base64,'base64').length,0);
   }

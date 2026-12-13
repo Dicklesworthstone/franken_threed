@@ -2,7 +2,7 @@
  * bodies. The source owns constructors, method identity and conservative paths;
  * only the guarded numeric loop executes in native Wasm. */
 import {sourceBlob} from './marching_cubes_specialization.mjs';
-import {normalClasses,normalMethod,deriveAttributeDenormalizers,deriveAttributeNormalizers} from './geometry_normals_compile.mjs';
+import {normalClasses,normalMethod,deriveAttributeDenormalizers,deriveAttributeNormalizers,serializeGeometryVariants} from './geometry_normals_compile.mjs';
 import {addNumericAllocations,geometryNormalSourceRole} from './geometry_normals_specialization.mjs';
 import {compileNumericKernel} from './numeric_kernel.mjs';
 
@@ -175,7 +175,7 @@ export function specializeGeometryTransforms(source,{runtimeModule,objectsModule
       token=fresh(source,prefix+'dispatch'),attempt=fresh(source,prefix+'try');
     imports.push(`import {registerGeometryTransformAttributes as ${register},createGeometryTransformDispatch as ${create},tryGeometryTransform as ${attempt}} from ${JSON.stringify(runtimeModule)};var ${token};`);
     tail.push(`${register}(${className},[${interleaved?'':'Float32BufferAttribute,Uint32BufferAttribute,Uint16BufferAttribute,Uint8BufferAttribute,Uint8ClampedBufferAttribute,Int32BufferAttribute,Int16BufferAttribute,Int8BufferAttribute'}],${JSON.stringify(layout)},${normalizationProof});`,
-      `${token}=${create}(${JSON.stringify(variants)},Vector3,()=>Math);`);
+      `${token}=${create}(${serializeGeometryVariants(variants)},Vector3,()=>Math);`);
     for(const method of derived.methods)edits.push({...method.span,text:`if (!${attempt}(this,${token},${JSON.stringify(method.name)},m,${method.scratch})) {\n`+
       source.slice(method.span.start,method.span.end)+'\n}\n'});
     report.compiledMethods.push(...derived.methods.map(method=>(interleaved?className+'.':'')+method.name));

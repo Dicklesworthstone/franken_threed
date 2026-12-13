@@ -1,6 +1,6 @@
 /** One synchronous CPU skinning/bounds transaction; source objects keep identity.
  * Allocation witnesses authorize descriptor inspection without proxy traps. */
-import {instantiateNumericKernel} from './numeric_kernel_runtime.mjs';
+import {instantiateNumericKernel,isNumericIntrinsic} from './numeric_kernel_runtime.mjs';
 import {registerNumericObject,isNumericObject} from './numeric_objects.mjs';
 import {matrixNumericElements,matrixNumericPlatformIntact} from './matrix_multiply_adapter.mjs';
 import {isSkeletonNumericObject,isSkeletonNumericOwner,isSkeletonNumericArray,registerSkeletonArray,trySkeletonBoneSlice} from './skeleton_update_adapter.mjs';
@@ -15,7 +15,7 @@ const buffer=descriptor(typed,'buffer').get,byteLength=descriptor(ArrayBuffer.pr
 const resizable=descriptor(ArrayBuffer.prototype,'resizable')?.get;
 const layouts=new Map([Float32Array,F64,Int8Array,U8,Uint8ClampedArray,Int16Array,Uint16Array,Int32Array,Uint32Array]
   .map(Type=>[Type.name,Type.prototype]));
-const decode=globalThis.atob,charCode=String.prototype.charCodeAt,functionSource=Function.prototype.toString,nativeMath=data(globalThis,'Math');
+const decode=globalThis.atob,charCode=String.prototype.charCodeAt,nativeMath=data(globalThis,'Math');
 const promiseThen=data(Promise.prototype,'then');
 const classes=new WeakMap(),dispatches=new WeakMap(),statistics=new WeakMap();
 const names={vector:['set','copy','add','sub','fromBufferAttribute','applyMatrix4','addScaledVector','min','max','subVectors','lengthSq',Symbol.iterator],
@@ -24,8 +24,7 @@ const names={vector:['set','copy','add','sub','fromBufferAttribute','applyMatrix
 const emptyMorphs=new F64(0);
 const emptyStats=()=>({wasmCalls:0,vertices:0,fallbackCalls:0,lastFailure:null});
 function nativeGeneratorNext(next) {
-  if(typeof next!=='function'||apply(functionSource,next,[])!=='function next() { [native code] }'||
-    typeof promiseThen!=='function'||apply(functionSource,promiseThen,[])!=='function then() { [native code] }')return false;
+  if(!isNumericIntrinsic(next,'next')||!isNumericIntrinsic(promiseThen,'then'))return false;
   try {
     // Iterator families share the spelling "next". Only advance an adapter-
     // owned generator with no application reads, after excluding user code.

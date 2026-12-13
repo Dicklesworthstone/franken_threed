@@ -2,13 +2,13 @@
  * the complete animation track is never copied for one evaluation. Unknown
  * storage, overlapping output and observable effects resume the source suffix.
  */
-import {instantiateNumericKernel,numericArrayIterationIntact} from './numeric_kernel_runtime.mjs';
+import {instantiateNumericKernel,isNumericIntrinsic as native,numericArrayIterationIntact} from './numeric_kernel_runtime.mjs';
 import {matrixNumericPlatformIntact} from './matrix_multiply_adapter.mjs';
 import {quaternionFlatMethodsIntact} from './quaternion_flat_adapter.mjs';
 const host=globalThis,apply=Reflect.apply,descriptor=Object.getOwnPropertyDescriptor,prototype=Object.getPrototypeOf;
 const hasOwn=Object.hasOwn,freeze=Object.freeze,integer=Number.isSafeInteger;
 const get=WeakMap.prototype.get,set=WeakMap.prototype.set,F64=Float64Array,U8=Uint8Array;
-const decode=host.atob,charCode=String.prototype.charCodeAt,toSource=Function.prototype.toString;
+const decode=host.atob,charCode=String.prototype.charCodeAt;
 const records=new WeakMap(),classes=new WeakMap();
 const data=(object,key)=>{const d=object && descriptor(object,key);return d && hasOwn(d,'value')?d.value:undefined;};
 const typed=prototype(F64.prototype),length=descriptor(typed,'length').get,buffer=descriptor(typed,'buffer').get;
@@ -16,7 +16,6 @@ const byteOffset=descriptor(typed,'byteOffset').get,byteLength=descriptor(typed,
 const tag=descriptor(typed,Symbol.toStringTag).get,bufferLength=descriptor(ArrayBuffer.prototype,'byteLength').get;
 const resizable=descriptor(ArrayBuffer.prototype,'resizable')?.get,immutable=descriptor(ArrayBuffer.prototype,'immutable')?.get;
 const numericTags=['Float64Array','Float32Array','Int8Array','Uint8Array','Uint8ClampedArray','Int16Array','Uint16Array','Int32Array','Uint32Array'];
-const native=(value,name)=>typeof value==='function' && apply(toSource,value,[])===`function ${name}() { [native code] }`;
 const wasm=data(host,'WebAssembly'),nativeWasm=wasm && ['Module','Instance','Memory'].every(name=>native(data(wasm,name),name));
 const math=data(host,'Math'),mathMethods=['abs','min','max'].map(name=>[name,data(math,name)]);
 const nativeMath=mathMethods.every(([name,method])=>native(method,name));

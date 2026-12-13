@@ -1,14 +1,14 @@
 /** Checked native BufferAttribute loops. Public arrays and the source's scratch
  * Vector3 retain identity and synchronous observable values. No renderer upload
  * is requested here: needsUpdate remains at the original call boundary. */
-import {instantiateNumericKernel} from './numeric_kernel_runtime.mjs';
+import {geometryKernelBytes,geometryKernelVariants,instantiateNumericKernel} from './numeric_kernel_runtime.mjs';
 import {isNumericObject} from './numeric_objects.mjs';
 import {matrixNumericPlatformIntact,matrixNumericElements} from './matrix_multiply_adapter.mjs';
 const descriptor=Object.getOwnPropertyDescriptor,prototype=Object.getPrototypeOf,apply=Reflect.apply;
 const hasOwn=Object.hasOwn,integer=Number.isSafeInteger,freeze=Object.freeze;
 const own=(object,key)=>{const d=descriptor(object,key);return d && hasOwn(d,'value')?d:null;};
 const data=(object,key)=>object && own(object,key)?.value;
-const F64=Float64Array,U8=Uint8Array,decode=globalThis.atob,charCode=String.prototype.charCodeAt;
+const F64=Float64Array,decode=globalThis.atob;
 const typedPrototype=prototype(F64.prototype),tag=descriptor(typedPrototype,Symbol.toStringTag).get;
 const length=descriptor(typedPrototype,'length').get,objectPrototype=Object.prototype;
 const tags={Float32Array:'f32[]',Float64Array:'f64[]',Uint32Array:'u32[]',Uint16Array:'u16[]',Uint8Array:'u8[]',
@@ -45,7 +45,7 @@ export function registerGeometryTransformAttributes(Base,children,layout='contig
 }
 export function createGeometryTransformDispatch(variants,Vector,resolveMath) {
   const token=freeze({});set(dispatches,token,{Vector,resolveMath,
-    variants:variants.map(value=>({...value,attempted:false,kernel:null}))});return token;
+    variants:geometryKernelVariants(variants)});return token;
 }
 function vectorInput(record,scratch) {
   if(!isNumericObject(scratch))return null;
@@ -141,8 +141,7 @@ function kernel(record,variant) {
   if(!variant.attempted) {
     variant.attempted=true;
     try {
-      const binary=apply(decode,globalThis,[variant.base64]),bytes=new U8(binary.length);
-      for(let i=0;i<binary.length;i++)bytes[i]=apply(charCode,binary,[i]);
+      const bytes=geometryKernelBytes(variant.base64,decode);
       variant.kernel=instantiateNumericKernel(bytes,{resolveMath:record.resolveMath});
     }catch{variant.failure='GEOMETRY_TRANSFORM_INITIALIZATION';}
     variant.base64=null;

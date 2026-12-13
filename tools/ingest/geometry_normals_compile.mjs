@@ -8,6 +8,34 @@
 import * as acorn from 'acorn';
 import {compileNumericKernel} from './numeric_kernel.mjs';
 
+// Storage variants share long runs of Wasm instructions and ABI metadata.
+// Split at content-dependent boundaries so a different length or opcode
+// does not shift every later fragment. Split before base64 encoding so that
+// insertions of one or two bytes do not change all subsequent characters.
+export function serializeGeometryVariants(variants) {
+  const plain = JSON.stringify(variants);
+  if (variants.length < 2) return plain;
+  const ids = new Map();
+  const rows = variants.map(({base64, ...metadata}) => {
+    const bytes = Buffer.from(base64, 'base64');
+    const indexes = [];
+    let hash = 0, start = 0;
+    for (let i = 0; i < bytes.length; i++) {
+      // Only the last eleven bytes affect the boundary. The map compares
+      // the entire fragment, so hash collisions cannot change any code.
+      hash = ((hash << 3) + Math.imul(0x9e3779b9, bytes[i] + 1)) | 0;
+      if (i + 1 < bytes.length && (i - start < 15 || ((hash >>> 21) & 63) !== 7)) continue;
+      const part = bytes.subarray(start, i + 1).toString('base64');
+      if (!ids.has(part)) ids.set(part, ids.size);
+      indexes.push(ids.get(part));
+      start = i + 1;
+    }
+    return {...metadata, base64: indexes};
+  });
+  const packed = JSON.stringify({parts: [...ids.keys()], rows});
+  return packed.length < plain.length ? packed : plain;
+}
+
 function parseClasses(source) {
   const ast=acorn.parse(source,{ecmaVersion:'latest',sourceType:'module'});
   return new Map(ast.body.filter(node=>node.type==='ClassDeclaration').map(node=>[node.id.name,node]));

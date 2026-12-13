@@ -32,6 +32,8 @@ const ARRAY_TYPES = Object.freeze(Object.fromEntries([
 ].map(([type, ArrayType, tag, elementBytes]) =>
   [type, Object.freeze({ ArrayType, tag, elementBytes })])));
 const apply = Reflect.apply;
+const isArray = Array.isArray;
+const charCode = String.prototype.charCodeAt;
 const descriptor = Object.getOwnPropertyDescriptor;
 const prototype = Object.getPrototypeOf;
 const hasOwn = Object.hasOwn;
@@ -71,6 +73,18 @@ function dataValue(object, key) {
   const entry = descriptor(object, key);
   return entry && hasOwn(entry, 'value') ? entry.value : undefined;
 }
+
+// Only accept observed engine spellings. WebKit prints a bound function
+// like its target, but its own name has a "bound " prefix. Check the source
+// first so a callable proxy never receives a descriptor trap.
+export function isNumericIntrinsic(value, name) {
+  if (typeof value !== 'function') return false;
+  const text = apply(functionSource, value, []);
+  return (text === `function ${name}() { [native code] }` ||
+          text === `function ${name}() {\n    [native code]\n}`) &&
+    dataValue(value, 'name') === name;
+}
+
 // Like the typed-array primordials below, these are captured at trusted module
 // bootstrap, before application code runs. This is not a sandbox for a realm
 // whose platform objects were replaced with proxies before runtime loading.
@@ -80,9 +94,7 @@ const mathMethods = new Map(MATH_NAMES.map(name => {
   const value = mathObject && typeof mathObject === 'object' ? dataValue(mathObject, name) : undefined;
   // Fail closed for pre-bootstrap ordinary replacements, bound functions and
   // callable proxies. An unfamiliar native source format merely retains JS.
-  const native = typeof value === 'function' &&
-    apply(functionSource, value, []) === `function ${name}() { [native code] }`;
-  return [name, native ? value : null];
+  return [name, isNumericIntrinsic(value, name) ? value : null];
 }));
 // Memory sizing must not call application-overridable Math methods, including
 // while deciding whether an intrinsic-using function needs its original path.
@@ -97,30 +109,25 @@ const typedSet = typedPrototype.set;
 const typedConstructor = prototype(F64Array);
 const speciesKey = Symbol.species;
 const typedSpecies = descriptor(typedConstructor, speciesKey)?.get;
-const nativeSpecies = typeof typedSpecies === 'function' &&
-  apply(functionSource, typedSpecies, []) === 'function get [Symbol.species]() { [native code] }';
+const nativeSpecies = isNumericIntrinsic(typedSpecies, 'get [Symbol.species]');
 const iteratorKey = Symbol.iterator;
 const arrayMethods = new Map(ARRAY_METHOD_NAMES.map(name => {
   const value = dataValue(typedPrototype, name === 'Symbol.iterator' ? iteratorKey : name);
   const nativeName = name === 'Symbol.iterator' ? 'values' : name;
-  return [name, typeof value === 'function' &&
-    apply(functionSource, value, []) === `function ${nativeName}() { [native code] }` ? value : null];
+  return [name, isNumericIntrinsic(value, nativeName) ? value : null];
 }));
 const zeroFill = arrayMethods.get('fill') && Function.prototype.call.bind(arrayMethods.get('fill'));
 const iteratorMethod = arrayMethods.get('Symbol.iterator');
 const iteratorPrototype = iteratorMethod && prototype(apply(iteratorMethod, new F64Array(0), []));
 const iteratorNext = iteratorPrototype && dataValue(iteratorPrototype, 'next');
-const nativeIteratorNext = typeof iteratorNext === 'function' &&
-  apply(functionSource, iteratorNext, []) === 'function next() { [native code] }';
+const nativeIteratorNext = isNumericIntrinsic(iteratorNext, 'next');
 const arrayIterator = dataValue(Array.prototype, iteratorKey);
-const nativeArrayIterator = typeof arrayIterator === 'function' &&
-  apply(functionSource, arrayIterator, []) === 'function values() { [native code] }';
+const nativeArrayIterator = isNumericIntrinsic(arrayIterator, 'values');
 const iteratorParents = [];
 for (let current = iteratorPrototype; current; current = prototype(current))
   iteratorParents.push({object:current, parent:prototype(current), iterator:descriptor(current, iteratorKey)});
 const iteratorSelf = iteratorParents.find(entry => entry.iterator)?.iterator?.value;
-const nativeIteratorSelf = typeof iteratorSelf === 'function' &&
-  apply(functionSource, iteratorSelf, []) === 'function [Symbol.iterator]() { [native code] }';
+const nativeIteratorSelf = isNumericIntrinsic(iteratorSelf, '[Symbol.iterator]');
 
 /** Descriptor-only preflight, including IteratorClose's inherited return hook.
  * Typed-array and ordinary array iterators share their next prototype. Check
@@ -153,6 +160,29 @@ export class NumericKernelGuardError extends Error {
     this.name = 'NumericKernelGuardError';
     this.code = code;
   }
+}
+
+// Keep the encoded table shared until each selected kernel is instantiated.
+// The adapter drops its base64 field after the first attempt, even on refusal.
+export function geometryKernelVariants(table) {
+  const plain = isArray(table);
+  return (plain ? table : table.rows).map(row => ({
+    ...row, attempted: false, kernel: null,
+    base64: plain ? row.base64 : {parts: table.parts, indexes: row.base64},
+  }));
+}
+
+export function geometryKernelBytes(encoded, decode) {
+  let binary = '';
+  if (typeof encoded === 'string') {
+    binary = apply(decode, globalThis, [encoded]);
+  } else {
+    const {parts, indexes} = encoded;
+    for (let i = 0; i < indexes.length; i++) binary += apply(decode, globalThis, [parts[indexes[i]]]);
+  }
+  const bytes = new U8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = apply(charCode, binary, [i]);
+  return bytes;
 }
 
 function refuse(code, message) { throw new NumericKernelGuardError(code, message); }

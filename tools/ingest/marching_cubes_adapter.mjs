@@ -9,7 +9,7 @@
  * Unknown owners/materials, including proxies around known objects, take the
  * original path without property inspection. Bootstrap trusted platform APIs.
  */
-import {instantiateNumericKernel,isolatedNumericF32View,numericF32Window,numericArrayIterationIntact,tryZeroNumericF32Ranges} from './numeric_kernel_runtime.mjs';
+import {instantiateNumericKernel,isNumericIntrinsic,isolatedNumericF32View,numericF32Window,numericArrayIterationIntact,tryZeroNumericF32Ranges} from './numeric_kernel_runtime.mjs';
 import {registerNumericObject,isNumericObject} from './numeric_objects.mjs';
 const apply=Reflect.apply, descriptor=Object.getOwnPropertyDescriptor, hasOwn=Object.hasOwn;
 const prototype=Object.getPrototypeOf,setHas=WeakSet.prototype.has,setAdd=WeakSet.prototype.add;
@@ -44,11 +44,11 @@ function platformIntact() {
 const objects={has:isNumericObject},dispatches=new WeakMap(),updates=new WeakMap(),fieldUpdates=new WeakMap();
 const ballOwners=new WeakMap(),ballColors=new WeakMap(),ballManagements=new WeakMap(),ballRecipes=new WeakMap(),ballArrays=new WeakSet(),ballUpdates=new WeakMap();
 const F64=Float64Array,functionPrototype=Function.prototype,objectPrototype=Object.prototype;
-const functionSource=Function.prototype.toString,instanceCheck=data(functionPrototype,Symbol.hasInstance);
+const instanceCheck=data(functionPrototype,Symbol.hasInstance);
 const mathObject=data(globalThis,'Math'),ballMath=new Map();
 for(const name of ['abs','acos','asin','atan','atan2','ceil','cos','exp','floor','log','max','min','pow','round','sign','sin','sqrt','tan','trunc']) {
   const fn=data(mathObject,name);
-  ballMath.set(name,typeof fn==='function'&&apply(functionSource,fn,[])===`function ${name}() { [native code] }`?fn:null);
+  ballMath.set(name,isNumericIntrinsic(fn,name)?fn:null);
 }
 const own=(object,key)=>{
   const d=descriptor(object,key);

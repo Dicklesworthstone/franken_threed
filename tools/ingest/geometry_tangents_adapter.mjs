@@ -2,7 +2,7 @@
  * validation, attribute allocation and the final public flag stay in Three.
  * Unknown methods, groups, storage and effects resume the original algorithm.
  */
-import {instantiateNumericKernel} from './numeric_kernel_runtime.mjs';
+import {geometryKernelBytes,geometryKernelVariants,instantiateNumericKernel,isNumericIntrinsic} from './numeric_kernel_runtime.mjs';
 import {isNumericObject} from './numeric_objects.mjs';
 import {matrixNumericPlatformIntact} from './matrix_multiply_adapter.mjs';
 const descriptor=Object.getOwnPropertyDescriptor,prototype=Object.getPrototypeOf,apply=Reflect.apply;
@@ -11,14 +11,13 @@ const own=(object,key)=>{const d=descriptor(object,key);return d && hasOwn(d,'va
 const data=(object,key)=>object && own(object,key)?.value;
 const getMethod=WeakMap.prototype.get,setMethod=WeakMap.prototype.set,hasMethod=WeakSet.prototype.has,addMethod=WeakSet.prototype.add;
 const get=(map,key)=>apply(getMethod,map,[key]),set=(map,key,value)=>apply(setMethod,map,[key,value]);
-const F32=Float32Array,F64=Float64Array,U8=Uint8Array,objectPrototype=Object.prototype;
+const F32=Float32Array,F64=Float64Array,objectPrototype=Object.prototype;
 const typed=prototype(F64.prototype),tag=descriptor(typed,Symbol.toStringTag).get;
 const length=descriptor(typed,'length').get,buffer=descriptor(typed,'buffer').get,offset=descriptor(typed,'byteOffset').get;
 const copy=data(typed,'set'),bufferLength=descriptor(ArrayBuffer.prototype,'byteLength').get;
 const resizable=descriptor(ArrayBuffer.prototype,'resizable')?.get;
-const decode=globalThis.atob,charCode=String.prototype.charCodeAt;
-const finite=data(globalThis,'isFinite'),nativeFinite=typeof finite==='function' &&
-  apply(Function.prototype.toString,finite,[])==='function isFinite() { [native code] }';
+const decode=globalThis.atob;
+const finite=data(globalThis,'isFinite'),nativeFinite=isNumericIntrinsic(finite,'isFinite');
 const layouts={Float32Array:{type:'f32[]',Type:F32,bytes:4},Float64Array:{type:'f64[]',Type:F64,bytes:8},
   Uint16Array:{type:'u16[]',Type:Uint16Array,bytes:2},Uint32Array:{type:'u32[]',Type:Uint32Array,bytes:4},
   Uint8Array:{type:'u8[]',Type:Uint8Array,bytes:1},Uint8ClampedArray:{type:'u8c[]',Type:Uint8ClampedArray,bytes:1},
@@ -47,7 +46,7 @@ export function registerGeometryTangentClass(kind,Class,children=[],layout='cont
 }
 export function createGeometryTangentDispatch(variants,Vector3,Vector2,resolveMath,resolveFinite,maxMemoryBytes) {
   const token=freeze({});set(dispatches,token,{Vector3,Vector2,resolveMath,resolveFinite,maxMemoryBytes,
-    variants:variants.map(value=>({...value,attempted:false}))});return token;
+    variants:geometryKernelVariants(variants)});return token;
 }
 function vectorsIntact(record) {
   for(const Class of [record.Vector3,record.Vector2]) {
@@ -173,8 +172,7 @@ function kernel(record,variant) {
   if(!variant.attempted) {
     variant.attempted=true;
     try {
-      const binary=apply(decode,globalThis,[variant.base64]),bytes=new U8(binary.length);
-      for(let i=0;i<binary.length;i++)bytes[i]=apply(charCode,binary,[i]);
+      const bytes=geometryKernelBytes(variant.base64,decode);
       variant.kernel=instantiateNumericKernel(bytes,{resolveMath:record.resolveMath});
     }catch{variant.failure='GEOMETRY_TANGENT_INITIALIZATION';}
     variant.base64=null;

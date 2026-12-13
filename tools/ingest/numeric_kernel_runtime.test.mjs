@@ -2,7 +2,18 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import vm from "node:vm";
 import { compileNumericKernel } from "./numeric_kernel.mjs";
-import { instantiateNumericKernel, NumericKernelGuardError } from "./numeric_kernel_runtime.mjs";
+import { instantiateNumericKernel, isNumericIntrinsic, NumericKernelGuardError } from "./numeric_kernel_runtime.mjs";
+
+test("intrinsic checks refuse bound functions, replacements and proxies without invoking traps", () => {
+  assert.ok(isNumericIntrinsic(Math.sqrt, "sqrt"));
+  assert.ok(isNumericIntrinsic(Array.prototype.values, "values"));
+  assert.equal(isNumericIntrinsic(Math.sqrt, "sin"), false);
+  assert.equal(isNumericIntrinsic(Math.sqrt.bind(Math, 25), "sqrt"), false);
+  assert.equal(isNumericIntrinsic(function sqrt() { throw Error(); }, "sqrt"), false);
+  const fail = () => assert.fail("unexpected proxy trap");
+  const proxy = new Proxy(Math.sqrt, {apply: fail, get: fail, getOwnPropertyDescriptor: fail});
+  assert.equal(isNumericIntrinsic(proxy, "sqrt"), false);
+});
 
 function integrate(position, velocity, dt) {
   for (let i = 0; i < position.length; i++) {

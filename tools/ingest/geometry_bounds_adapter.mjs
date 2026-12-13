@@ -2,7 +2,7 @@
  * makeEmpty call has already executed. A miss resumes only its original scan;
  * a success materializes the same min/max and escaped private scratch objects.
  */
-import {instantiateNumericKernel} from './numeric_kernel_runtime.mjs';
+import {geometryKernelBytes,geometryKernelVariants,instantiateNumericKernel} from './numeric_kernel_runtime.mjs';
 import {isNumericObject} from './numeric_objects.mjs';
 import {matrixNumericPlatformIntact} from './matrix_multiply_adapter.mjs';
 const apply=Reflect.apply,descriptor=Object.getOwnPropertyDescriptor,prototype=Object.getPrototypeOf;
@@ -11,7 +11,7 @@ const own=(object,key)=>{const d=descriptor(object,key);return d && hasOwn(d,'va
 const data=(object,key)=>object && own(object,key)?.value;
 const mapGet=WeakMap.prototype.get,mapSet=WeakMap.prototype.set;
 const get=(map,key)=>apply(mapGet,map,[key]),set=(map,key,value)=>apply(mapSet,map,[key,value]);
-const F64=Float64Array,U8=Uint8Array,decode=globalThis.atob,charCode=String.prototype.charCodeAt;
+const F64=Float64Array,U8=Uint8Array,decode=globalThis.atob;
 const objectPrototype=Object.prototype,typed=prototype(F64.prototype);
 const tag=descriptor(typed,Symbol.toStringTag).get,length=descriptor(typed,'length').get;
 const layouts={Float32Array:{Type:Float32Array,type:'f32[]'},Float64Array:{Type:F64,type:'f64[]'},
@@ -37,7 +37,7 @@ export function registerGeometryBoundsClass(kind,Class,children=[],layout='conti
   }
 }
 export function createGeometryBoundsDispatch(variants,resolveMath) {
-  const token=freeze({});set(dispatches,token,{resolveMath,variants:variants.map(value=>({...value,attempted:false}))});return token;
+  const token=freeze({});set(dispatches,token,{resolveMath,variants:geometryKernelVariants(variants)});return token;
 }
 function shape(object,kind,required=methodNames[kind]) {
   if(!isNumericObject(object))return false;
@@ -121,8 +121,7 @@ function kernel(record,variant) {
   if(!variant.attempted) {
     variant.attempted=true;
     try {
-      const binary=apply(decode,globalThis,[variant.base64]),bytes=new U8(binary.length);
-      for(let i=0;i<binary.length;i++)bytes[i]=apply(charCode,binary,[i]);
+      const bytes=geometryKernelBytes(variant.base64,decode);
       variant.kernel=instantiateNumericKernel(bytes,{resolveMath:record.resolveMath});
     }catch{variant.failure='GEOMETRY_BOUNDS_INITIALIZATION';}
     variant.base64=null;

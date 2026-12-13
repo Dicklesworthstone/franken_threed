@@ -1,12 +1,12 @@
 /** A guarded, synchronous Euler/quaternion transaction for ordinary source
  * objects. Math.sin/cos stay in JS to preserve the engine's exact source values.
  * Packing and identity-preserving publication are included; no speed claim. */
-import {instantiateNumericKernel} from './numeric_kernel_runtime.mjs';
+import {instantiateNumericKernel,isNumericIntrinsic as native} from './numeric_kernel_runtime.mjs';
 import {matrixNumericPlatformIntact} from './matrix_multiply_adapter.mjs';
 import {isTransformChildren,isTransformNumeric} from './transform_batch_adapter.mjs';
 import {isNumericObject} from './numeric_objects.mjs';
 const host=globalThis,apply=Reflect.apply,descriptor=Object.getOwnPropertyDescriptor,prototype=Object.getPrototypeOf;
-const hasOwn=Object.hasOwn,freeze=Object.freeze,create=Object.create,source=Function.prototype.toString;
+const hasOwn=Object.hasOwn,freeze=Object.freeze,create=Object.create;
 const get=WeakMap.prototype.get,set=WeakMap.prototype.set,has=WeakSet.prototype.has,add=WeakSet.prototype.add;
 const F64=Float64Array,U8=Uint8Array,WeakMapType=WeakMap;
 const decode=host.atob,charCode=String.prototype.charCodeAt,isInteger=Number.isSafeInteger;
@@ -14,7 +14,6 @@ const kernels=new WeakMap(),plans=new WeakMap(),owners=new WeakMap(),numbers=new
 const own=(object,key)=>{if(object==null)return null;const d=descriptor(object,key);return d && hasOwn(d,'value')?d:null;};
 const data=(object,key)=>own(object,key)?.value;
 const math=data(host,'Math'),cos=data(math,'cos'),sin=data(math,'sin');
-const native=(value,name)=>typeof value==='function' && apply(source,value,[])===`function ${name}() { [native code] }`;
 const nativeTrig=native(cos,'cos') && native(sin,'sin');
 const wasm=data(host,'WebAssembly');
 const nativeWasm=wasm && ['Module','Instance','Memory'].every(name=>native(data(wasm,name),name));
