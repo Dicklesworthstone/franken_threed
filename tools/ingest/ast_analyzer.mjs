@@ -1077,11 +1077,18 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
   // keep the original container refusal. Stored values still reach the usual
   // resource sinks after a field is selected.
   const recordReflectionKeys = new Set(["prototype", "__proto__", "defineProperty", "defineProperties",
-    "setPrototypeOf", "__defineGetter__", "__defineSetter__", "Reflect", "eval", "Function"]);
+    "getPrototypeOf", "setPrototypeOf", "__defineGetter__", "__defineSetter__", "Reflect", "eval", "Function"]);
+  const safeRecordObjectStatics = new Set(["keys", "values", "entries", "fromEntries", "hasOwn", "is", "freeze", "seal", "assign", "create"]);
   const moduleHasRecordReflection = nodes.some(node =>
-    node.type === "MemberExpression" && staticPropertyNames(node)?.some(name => recordReflectionKeys.has(name)) ||
+    node.type === "MemberExpression" && (staticPropertyNames(node)?.some(name => recordReflectionKeys.has(name)) ||
+      !staticPropertyNames(node) && node.object.type === "Identifier" && !binding(node.object).local &&
+        ["Object", "globalThis", "window", "self"].includes(node.object.name)) ||
     node.type === "ObjectPattern" && node.properties.some(p => p.type === "Property" && (!staticPropertyNames(p) || staticPropertyNames(p).some(name => recordReflectionKeys.has(name)))) ||
-    node.type === "Identifier" && !binding(node).local && ["eval", "Function", "Reflect"].includes(node.name));
+    node.type === "Identifier" && !binding(node).local && (
+      ["eval", "Function", "Reflect"].includes(node.name) ||
+      node.name === "Object" && !(parents.get(node)?.type === "MemberExpression" && parents.get(node).object === node &&
+        staticPropertyNames(parents.get(node))?.every(name => safeRecordObjectStatics.has(name)))
+    ));
   const recordObjects = new Map(), recordSources = new Map(), recordBindings = new Map();
   for (const node of nodes) {
     if (node.type !== "VariableDeclarator" || node.id.type !== "Identifier" ||
@@ -2191,27 +2198,61 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
     }
     return false;
   };
-  const closedGuiCells = new WeakMap();
-  const visitingGuiCells = new Set();
-  const isFreshGuiChain = (node, depth = 0) => {
+  const guiSafeCtorOptions = new Set(["autoPlace", "width", "title", "injectStyles", "touchStyles", "container"]);
+  const isClosedGuiConstructor = node => {
+    if (node?.type !== "NewExpression" || node.arguments.some(v => v.type === "SpreadElement") ||
+        !closedConsumerValue(node.callee, GUI_CTOR) || node.arguments.length > 1) return false;
+    if (node.arguments.length === 0) return true;
+    const opts = node.arguments[0];
+    if (opts.type !== "ObjectExpression") return false;
+    return opts.properties.every(prop => {
+      if (prop.type !== "Property" || prop.kind !== "init" || prop.method) return false;
+      const names = staticPropertyNames(prop);
+      return names?.length === 1 && guiSafeCtorOptions.has(names[0]);
+    });
+  };
+  const guiOriginCells = new WeakMap();
+  const guiRootCells = new WeakMap();
+  const guiUsesCells = new WeakMap();
+  const visitingGuiOrigin = new Set();
+  const visitingGuiUses = new Set();
+  const collectGuiOrigin = (node, roots, depth = 0) => {
     if (!node || depth > 32) return false;
-    if (node.type === "ChainExpression") return isFreshGuiChain(node.expression, depth + 1);
-    if (node.type === "NewExpression")
-      return !node.arguments.some(v => v.type === "SpreadElement") && closedConsumerValue(node.callee, GUI_CTOR);
+    if (node.type === "ChainExpression") return collectGuiOrigin(node.expression, roots, depth + 1);
+    if (node.type === "NewExpression") return isClosedGuiConstructor(node);
+    if (node.type === "Identifier") {
+      const cell = binding(node);
+      if (!isGuiOriginCell(cell)) return false;
+      const cellRoots = guiRootCells.get(cell);
+      if (cellRoots?.size) for (const r of cellRoots) roots.add(r);
+      else roots.add(cell);
+      return true;
+    }
     if (node.type === "CallExpression" && node.callee.type === "MemberExpression" &&
         !node.arguments.some(v => v.type === "SpreadElement")) {
       const names = staticPropertyNames(node.callee);
-      if (names?.every(name => guiChainMethods.has(name))) return isFreshGuiChain(node.callee.object, depth + 1);
-      if (names?.every(name => name === "addFolder")) return isClosedGuiReceiver(node.callee.object, depth + 1);
+      if (names?.every(name => guiChainMethods.has(name) || name === "addFolder"))
+        return collectGuiOrigin(node.callee.object, roots, depth + 1);
     }
     return false;
   };
-  const isClosedGuiLocal = cell => {
-    if (closedGuiCells.has(cell)) return closedGuiCells.get(cell);
-    if (visitingGuiCells.has(cell)) return false;
-    visitingGuiCells.add(cell);
-    const cellOrigins = origins.get(cell);
-    let closed = Boolean(cell.consumerVariable && cellOrigins?.length && cellOrigins.every(v => isFreshGuiChain(v)));
+  const isGuiOriginCell = cell => {
+    if (guiOriginCells.has(cell)) return guiOriginCells.get(cell);
+    if (visitingGuiOrigin.has(cell)) return false;
+    visitingGuiOrigin.add(cell);
+    const cellOrigins = origins.get(cell), roots = new Set();
+    const ok = Boolean(cell.consumerVariable && cellOrigins?.length &&
+      cellOrigins.every(v => collectGuiOrigin(v, roots)));
+    visitingGuiOrigin.delete(cell);
+    guiOriginCells.set(cell, ok);
+    guiRootCells.set(cell, ok ? roots : new Set());
+    return ok;
+  };
+  const isClosedGuiUses = cell => {
+    if (guiUsesCells.has(cell)) return guiUsesCells.get(cell);
+    if (visitingGuiUses.has(cell)) return false;
+    visitingGuiUses.add(cell);
+    let closed = true;
     const isDiscardedOrSafeGuiChain = (callNode, depth = 0) => {
       if (depth > 32) return false;
       const p = parents.get(callNode);
@@ -2219,10 +2260,10 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
       if (p.type === "ExpressionStatement" && p.expression === callNode) return true;
       if (p.type === "ChainExpression" && p.expression === callNode) return isDiscardedOrSafeGuiChain(p, depth + 1);
       if (p.type === "VariableDeclarator" && p.init === callNode && p.id.type === "Identifier")
-        return isClosedGuiLocal(binding(p.id));
+        return isGuiOriginCell(binding(p.id)) && isClosedGuiUses(binding(p.id));
       if (p.type === "AssignmentExpression" && p.right === callNode && p.operator === "=" &&
           p.left.type === "Identifier" && parents.get(p)?.type === "ExpressionStatement")
-        return isClosedGuiLocal(binding(p.left));
+        return isGuiOriginCell(binding(p.left)) && isClosedGuiUses(binding(p.left));
       if (p.type === "MemberExpression" && p.object === callNode && !recordWrite(p)) {
         const nextCall = parents.get(p);
         if (nextCall?.type !== "CallExpression" || nextCall.callee !== p ||
@@ -2234,35 +2275,44 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
       }
       return false;
     };
-    if (closed) {
-      for (const n of nodes) {
-        if (n.type !== "Identifier" || binding(n) !== cell) continue;
-        const parent = parents.get(n);
-        if (parent?.type === "VariableDeclarator" && parent.id === n) continue;
-        if (parent?.type === "AssignmentExpression" && parent.left === n && parent.operator === "=" &&
-            parents.get(parent)?.type === "ExpressionStatement" && isFreshGuiChain(parent.right)) continue;
-        if (parent?.type === "MemberExpression" && parent.object === n && !recordWrite(parent)) {
-          const callNode = parents.get(parent);
-          const names = staticPropertyNames(parent);
-          if (callNode?.type === "CallExpression" && callNode.callee === parent &&
-              !callNode.arguments.some(v => v.type === "SpreadElement")) {
-            if (names?.every(name => name === "add" || name === "addColor") &&
-                isClosedGuiControllerChain(callNode)) continue;
-            if (names?.every(name => guiChainMethods.has(name) || name === "addFolder") &&
-                isDiscardedOrSafeGuiChain(callNode)) continue;
-          }
-        }
+    for (const n of nodes) {
+      if (n.type === "ExportNamedDeclaration" && !n.source &&
+          (n.specifiers.some(spec => binding(spec.local) === cell) ||
+            n.declaration?.type === "VariableDeclaration" && n.declaration.declarations.some(d => d.id.type === "Identifier" && binding(d.id) === cell)) ||
+          n.type === "ExportDefaultDeclaration" && n.declaration?.type === "Identifier" && binding(n.declaration) === cell) {
         closed = false; break;
       }
+      if (n.type !== "Identifier" || binding(n) !== cell) continue;
+      const parent = parents.get(n);
+      if (parent?.type === "VariableDeclarator" && parent.id === n) continue;
+      if (parent?.type === "AssignmentExpression" && parent.left === n && parent.operator === "=" &&
+          parents.get(parent)?.type === "ExpressionStatement" && collectGuiOrigin(parent.right, new Set())) continue;
+      if (parent?.type === "MemberExpression" && parent.object === n && !recordWrite(parent)) {
+        const callNode = parents.get(parent);
+        const names = staticPropertyNames(parent);
+        if (callNode?.type === "CallExpression" && callNode.callee === parent &&
+            !callNode.arguments.some(v => v.type === "SpreadElement")) {
+          if (names?.every(name => name === "add" || name === "addColor") &&
+              isClosedGuiControllerChain(callNode)) continue;
+          if (names?.every(name => guiChainMethods.has(name) || name === "addFolder") &&
+              isDiscardedOrSafeGuiChain(callNode)) continue;
+        }
+      }
+      closed = false; break;
     }
-    visitingGuiCells.delete(cell);
-    closedGuiCells.set(cell, closed);
+    visitingGuiUses.delete(cell);
+    guiUsesCells.set(cell, closed);
     return closed;
+  };
+  const isClosedGuiLocal = cell => {
+    if (!isGuiOriginCell(cell)) return false;
+    const roots = guiRootCells.get(cell);
+    return roots?.size ? [...roots].every(r => isClosedGuiUses(r)) : isClosedGuiUses(cell);
   };
   const isClosedGuiReceiver = (node, depth = 0) => {
     if (!node || depth > 32) return false;
-    if (isFreshGuiChain(node, depth)) return true;
     if (node.type === "ChainExpression") return isClosedGuiReceiver(node.expression, depth + 1);
+    if (node.type === "NewExpression") return isClosedGuiConstructor(node);
     if (node.type === "Identifier") return isClosedGuiLocal(binding(node));
     if (node.type === "CallExpression" && node.callee.type === "MemberExpression" &&
         !node.arguments.some(v => v.type === "SpreadElement") &&

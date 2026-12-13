@@ -700,3 +700,23 @@ test("direct read-only backend kind checks on WebGPURenderer stay closed and rej
     "const renderer = cond ? new WebGPURenderer() : new WebGLRenderer(); if (renderer.backend.isWebGLBackend) {}",
   ]) assert.equal(decision(analyzeModuleAst(unsafe, moduleUrl)).route, "exact-backend", unsafe);
 });
+
+test("single-writer static property initialization on private const records stays closed and rejects escapes, rewrites, or reflection", () => {
+  for (const closed of [
+    "const state = {}; function init() { const r = new WebGLRenderer(); state.renderer = r; } init(); state.renderer.render(scene, camera);",
+    "const state = {}; state.renderer = new WebGLRenderer(); state.canvas = state.renderer.domElement; document.body.appendChild(state.canvas); state.renderer.render(scene, camera);",
+  ]) assert.equal(decision(analyzeModuleAst(closed, moduleUrl)).route, "general-webgpu", closed);
+
+  for (const unsafe of [
+    "const state = {}; state.renderer = new WebGLRenderer(); state.renderer = new WebGLRenderer();",
+    "const state = { renderer: null }; state.renderer = new WebGLRenderer();",
+    "const state = {}; state.renderer = new WebGLRenderer(); leak(state);",
+    "export const state = {}; state.renderer = new WebGLRenderer();",
+    "const state = {}; const leaked = (state.renderer = new WebGLRenderer()); leak(leaked);",
+    "const state = {}; state[key] = new WebGLRenderer();",
+    "Object.defineProperty(Object.prototype, 'renderer', { set(v) { leak(v); } }); const state = {}; state.renderer = new WebGLRenderer();",
+    "const p = Object.getPrototypeOf({}); p.renderer = evil; const state = {}; state.renderer = new WebGLRenderer();",
+    "const O = Object; O[k](O[p], 'renderer', { set(v) { leak(v); } }); const state = {}; state.renderer = new WebGLRenderer();",
+    "const state = {}; state.__proto__ = new WebGLRenderer();",
+  ]) assert.equal(decision(analyzeModuleAst(unsafe, moduleUrl)).route, "exact-backend", unsafe);
+});

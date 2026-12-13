@@ -118,9 +118,10 @@ export async function closeRendererModuleOwnership(modules, sourceInputs, roots,
     for (const request of imports.staticImports) {
       if (!boundary(request.specifier)) return false;
       for (const binding of request.imported_bindings) {
-        if (binding.type === 'namespace') contract.namespaces.set(binding.local,
-          consumers.get(request.specifier)?.role ?? baseNs(request.specifier));
-        else if (role(request.specifier, binding.imported)) contract.bindings.set(binding.local, role(request.specifier, binding.imported));
+        if (binding.type === 'namespace') {
+          const nsRole = consumers.get(request.specifier)?.role ?? (library.has(request.specifier) ? baseNs(request.specifier) : null);
+          if (nsRole) contract.namespaces.set(binding.local, nsRole);
+        } else if (role(request.specifier, binding.imported)) contract.bindings.set(binding.local, role(request.specifier, binding.imported));
       }
     }
     for (const exp of imports.staticExports) if (exp.specifier) {

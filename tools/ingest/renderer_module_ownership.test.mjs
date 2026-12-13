@@ -567,10 +567,196 @@ test('verified transitive pure addons (fflate, DecalGeometry, FBXLoader, EXRLoad
     const manager = new THREE.LoadingManager(render);
     new EvilPlugin(manager);
   `));
+  // Namespace import of a pure addon must never inherit BASE_NAMESPACE (THREE) privileges.
+  await remainsExact({
+    ...navigationCase('OrbitControls'),
+    ...pureFiles,
+    'entry.mjs': `import * as THREE from 'three'; import * as EXR from '${exrUrl}';
+      import {create} from './create.mjs'; import {connect,step} from './navigation.mjs';
+      const renderer = create(); const controls = connect(camera, renderer.domElement);
+      function render() { renderer.render(scene, camera); }
+      controls.addEventListener('change', render);
+      const manager = new EXR.LoadingManager(render);
+      new EXR.EXRLoader(manager);
+      step(controls, renderer, scene, camera);`,
+  });
   const tamperedFflate = baseCase('new FBXLoader().load("a.fbx");');
   tamperedFflate[fflateUrl] += '\n// tampered\n';
   await remainsExact(tamperedFflate);
   await remainsExact(baseCase('new FBXLoader().load("a.fbx");'), f => {
     f.modules.get(fbxUrl).static_imports.find(r => r.specifier === '../libs/fflate.module.js').resolved_id = entry;
   });
+});
+
+test('closed canvas input listeners, lil-gui controls bindings, and private const records close across modules while rejecting leaks', async () => {
+  const guiUrl = new URL('../../upstream/three.js/examples/jsm/libs/lil-gui.module.min.js', import.meta.url).href;
+  const guiSource = fs.readFileSync(new URL(guiUrl), 'utf8');
+  const makeCase = body => ({
+    ...navigationCase('OrbitControls'),
+    [guiUrl]: guiSource,
+    'entry.mjs': `import * as THREE from 'three';
+      import {GUI} from '${guiUrl}';
+      import {create} from './create.mjs'; import {connect,step} from './navigation.mjs';
+      const renderer = create(); const controls = connect(camera, renderer.domElement);
+      ${body}
+      step(controls, renderer, scene, camera);`,
+  });
+
+  await closes(makeCase(`
+    const state = {};
+    state.controls = controls;
+    let mx = 0, my = 0;
+    function onPointerMove(event) {
+      if (event.isPrimary === false) return;
+      event.preventDefault();
+      mx = event.clientX; my = event.clientY;
+    }
+    renderer.domElement.addEventListener('pointermove', onPointerMove);
+    renderer.domElement.removeEventListener('pointermove', onPointerMove);
+    const gui = new GUI();
+    gui.add(state.controls, 'enableDamping').onChange(function (value) { state.controls.enableDamping = value; });
+    gui.add(state.controls, 'dampingFactor').min(0).max(1).step(0.01);
+    const folder = gui.addFolder('Camera');
+    folder.add(state.controls, 'autoRotate');
+  `));
+
+  for (const unsafe of [
+    `renderer.domElement.addEventListener('pointermove', e => leak(e.target));`,
+    `renderer.domElement.addEventListener('pointermove', e => leak(e.currentTarget));`,
+    `renderer.domElement.addEventListener('pointermove', e => leak(e.composedPath()));`,
+    `renderer.domElement.addEventListener('touchstart', e => leak(e.touches));`,
+    `renderer.domElement.addEventListener('pointermove', function () { leak(this); });`,
+    `renderer.domElement.addEventListener('pointermove', function () { leak(arguments); });`,
+    `renderer.domElement.addEventListener('webglcontextlost', e => e.preventDefault());`,
+    `function onMove(e) { const x = e.clientX; } renderer.domElement.addEventListener('pointermove', onMove); leak(onMove);`,
+    `renderer.domElement.addEventListener = customAdd; renderer.domElement.addEventListener('pointermove', e => e.clientX);`,
+    `const gui = new GUI(); const c = gui.add(controls, 'enableDamping'); leak(c.object);`,
+    `const gui = new GUI(); gui.add(controls, 'enableDamping').onChange(function () { leak(this.object); });`,
+    `const gui = new GUI(); gui.add(controls, 'enableDamping'); leak(gui.controllers[0].object);`,
+    `const gui = new GUI(); gui.add(controls, 'enableDamping'); gui.onChange(e => leak(e.object));`,
+    `const gui = new GUI(); gui.add(controls, 'update');`,
+    `const gui = new GUI(); gui.add(renderer, 'toneMappingExposure');`,
+    `const gui = new GUI(); const p = { r: 1 }; const c = gui.add(p, 'r'); gui.add(controls, 'enableDamping'); leak(c.parent);`,
+    `const gui = new GUI(); const f = gui.addFolder('x'); f.add(controls, 'enableDamping'); leak(f);`,
+    `const gui = new GUI(); gui.add = evil; gui.add(controls, 'enableDamping');`,
+    `const state = {}; state.controls = controls; state.controls = null;`,
+    `const state = {}; state.controls = controls; leak(state);`,
+  ]) {
+    await remainsExact(makeCase(unsafe));
+  }
+
+  const tamperedGui = makeCase(`const gui = new GUI(); gui.add(controls, 'enableDamping');`);
+  tamperedGui[guiUrl] += '\n// tampered\n';
+  await remainsExact(tamperedGui);
+});
+
+test('verified lil-gui pass scalar bindings, FXAAPass, and private const records close postprocessing contracts while rejecting leaks', () => {
+  const threeModule = new URL('build/three.module.js', upstream).href;
+  const loadMod = id => {
+    const code = fs.readFileSync(new URL(id), 'utf8');
+    const analysis = analyzeModuleAst(code, id);
+    const res = spec => spec === 'three' ? threeModule : new URL(spec, id).href;
+    const requests = analysis.staticImports.map(r => ({...r, resolved_id: res(r.specifier), module_type: 'javascript'}));
+    return {id, code, node: {id, module_type: 'javascript', content_hash: hash(code),
+      static_imports: requests, static_exports: analysis.staticExports, dynamic_imports: analysis.dynamicImports,
+      renderer_construction_sites: analysis.renderer_construction_sites,
+      routing_facts: analysis.routing_facts, routingFacts: analysis.routing_facts}};
+  };
+  const urls = [
+    new URL('examples/jsm/libs/lil-gui.module.min.js', upstream).href,
+    new URL('examples/jsm/postprocessing/Pass.js', upstream).href,
+    new URL('examples/jsm/postprocessing/MaskPass.js', upstream).href,
+    new URL('examples/jsm/postprocessing/EffectComposer.js', upstream).href,
+    new URL('examples/jsm/postprocessing/ShaderPass.js', upstream).href,
+    new URL('examples/jsm/shaders/CopyShader.js', upstream).href,
+    new URL('examples/jsm/postprocessing/FXAAPass.js', upstream).href,
+    new URL('examples/jsm/shaders/FXAAShader.js', upstream).href,
+    new URL('examples/jsm/postprocessing/SSAOPass.js', upstream).href,
+    new URL('examples/jsm/shaders/SSAOShader.js', upstream).href,
+    new URL('examples/jsm/math/SimplexNoise.js', upstream).href,
+  ];
+  const [guiUrl, , , composerUrl, , , fxaaPassUrl, , ssaoPassUrl] = urls;
+  const baseModules = new Map();
+  const coreUrl = new URL('build/three.core.js', upstream).href;
+  for (const id of [coreUrl, threeModule]) {
+    const code = fs.readFileSync(new URL(id), 'utf8');
+    const ast = parse(code, {sourceType: 'module', ecmaVersion: 'latest'});
+    const reqs = ast.body.filter(n => n.source).map(n => ({
+      specifier: n.source.value, resolved_id: new URL(n.source.value, id).href, module_type: 'javascript',
+    }));
+    baseModules.set(id, {id, content_hash: hash(code), static_imports: reqs, static_exports: [], dynamic_imports: []});
+  }
+  const loaded = urls.map(loadMod);
+  const runApp = (body, tamperUrl = null) => {
+    const modules = new Map(structuredClone([...baseModules]));
+    for (const item of loaded) {
+      if (item.id === tamperUrl) {
+        const tampered = item.code + '\n// tampered\n';
+        modules.set(item.id, {...structuredClone(item.node), content_hash: hash(tampered)});
+      } else {
+        modules.set(item.id, structuredClone(item.node));
+      }
+    }
+    const code = `import * as THREE from 'three';
+      import {GUI} from '${guiUrl}';
+      import {EffectComposer} from '${composerUrl}';
+      import {FXAAPass} from '${fxaaPassUrl}';
+      import {SSAOPass} from '${ssaoPassUrl}';
+      const renderer = new THREE.WebGLRenderer();
+      const composer = new EffectComposer(renderer);
+      const ssaoPass = new SSAOPass(scene, camera, 800, 600);
+      const fxaaPass = new FXAAPass();
+      composer.addPass(ssaoPass); composer.addPass(fxaaPass);
+      ${body}
+      composer.render();`;
+    const first = analyzeModuleAst(code, entry);
+    const reqs = first.staticImports.map(r => ({...r, resolved_id: r.specifier === 'three' ? threeModule : new URL(r.specifier, entry).href, module_type: 'javascript'}));
+    modules.set(entry, {id: entry, module_type: 'javascript', content_hash: hash(code),
+      static_imports: reqs, static_exports: first.staticExports, dynamic_imports: first.dynamicImports,
+      renderer_construction_sites: first.renderer_construction_sites,
+      routing_facts: first.routing_facts, routingFacts: first.routing_facts});
+    const contracts = verifiedRendererConsumerContracts(modules);
+    const second = analyzeModuleAst(code, entry, {}, contracts.get(entry));
+    return {contracts, escapes: second.routing_facts.escapes};
+  };
+
+  const ok = runApp(`
+    const pp = {};
+    pp.composer = composer;
+    pp.ssao = ssaoPass;
+    const gui = new GUI();
+    gui.add(pp.ssao, 'output', { Default: 0, SSAO: 1 }).onChange(function (value) { pp.ssao.output = value; });
+    gui.add(pp.ssao, 'kernelRadius').min(0).max(32);
+    gui.add(pp.ssao, 'enabled');
+    const folder = gui.addFolder('AO');
+    folder.add(pp.ssao, 'minDistance').min(0.001).max(0.02);
+    pp.composer.setSize(800, 600);
+  `);
+  assert.deepEqual(ok.escapes, []);
+  assert.ok(ok.contracts.postprocessingSources.has(fxaaPassUrl));
+
+  for (const unsafe of [
+    `const gui = new GUI(); const c = gui.add(ssaoPass, 'enabled'); leak(c.object);`,
+    `const gui = new GUI(); gui.add(ssaoPass, 'enabled').onChange(function () { leak(this.object); });`,
+    `const gui = new GUI(); gui.add(ssaoPass, 'enabled'); leak(gui.controllers[0].object);`,
+    `const gui = new GUI(); gui.add(ssaoPass, 'enabled'); gui.onChange(e => leak(e.object));`,
+    `const gui = new GUI(); gui.add(ssaoPass, 'render');`,
+    `const gui = new GUI(); gui.add(renderer, 'toneMappingExposure');`,
+    `const gui = new GUI(); const p = { r: 1 }; const c = gui.add(p, 'r'); gui.add(ssaoPass, 'enabled'); leak(c.parent);`,
+    `const gui = new GUI(); const f = gui.addFolder('x'); f.add(ssaoPass, 'enabled'); leak(f);`,
+    `const gui = new GUI(); const f = gui.addFolder('x'); f.add(ssaoPass, 'enabled'); leak(gui);`,
+    `export const gui = new GUI(); gui.add(ssaoPass, 'enabled');`,
+    `const gui = new GUI(); gui.add(ssaoPass, 'enabled'); export { gui };`,
+    `const gui = new GUI(); gui.add(ssaoPass, 'enabled'); export default gui;`,
+    `const parentGui = new GUI(); leak(parentGui); const child = new GUI({ parent: parentGui }); child.add(ssaoPass, 'enabled');`,
+    `const child = new GUI(opaqueOpts); child.add(ssaoPass, 'enabled');`,
+    `const gui = new GUI(); gui.add = evil; gui.add(ssaoPass, 'enabled');`,
+    `const pp = {}; pp.composer = composer; pp.composer = null;`,
+    `const pp = {}; pp.composer = composer; leak(pp);`,
+  ]) {
+    assert.ok(runApp(unsafe).escapes.length > 0, unsafe);
+  }
+
+  assert.ok(runApp(`const gui = new GUI(); gui.add(ssaoPass, 'enabled');`, guiUrl).escapes.length > 0);
+  assert.ok(runApp('', fxaaPassUrl).escapes.length > 0);
 });
