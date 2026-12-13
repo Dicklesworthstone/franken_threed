@@ -657,3 +657,25 @@ test("factory canvas provenance includes every call and preserves earlier aliase
   const source = "const canvas=document.createElement('canvas'); const alias=canvas; plugin(canvas); new WebGPURenderer({canvas:alias});";
   assert.equal(decision(analyzeModuleAst(source, moduleUrl)).route, "exact-backend");
 });
+
+test("discarded await Promise.all over closed renderer.init() calls stays closed and rejects leaks or Promise tampering", () => {
+  const closed = `async function init() {
+    const a = new WebGPURenderer();
+    const b = new WebGPURenderer({ reversedDepthBuffer: true });
+    await Promise.all([a.init(), b.init()]);
+    a.render(scene, camera);
+    b.render(scene, camera);
+  } init();`;
+  assert.equal(decision(analyzeModuleAst(closed, moduleUrl)).route, "general-webgpu");
+
+  for (const unsafe of [
+    "async function init() { const a = new WebGPURenderer(); const res = await Promise.all([a.init()]); return res; }",
+    "async function init() { const a = new WebGPURenderer(); return await Promise.all([a.init()]); }",
+    "async function init() { const a = new WebGPURenderer(); await Promise.all([a]); }",
+    "async function init() { const a = new WebGPURenderer(); Promise.all = leak; await Promise.all([a.init()]); }",
+    "async function init() { const a = new WebGPURenderer(); Promise.prototype.then = leak; await Promise.all([a.init()]); }",
+    "async function init() { const a = new WebGPURenderer(); const P = Promise; await Promise.all([a.init()]); }",
+    "async function init() { const a = new WebGPURenderer(); eval(''); await Promise.all([a.init()]); }",
+    "async function init() { const a = new WebGPURenderer(); const Promise = host.Promise; await Promise.all([a.init()]); }",
+  ]) assert.equal(decision(analyzeModuleAst(unsafe, moduleUrl)).route, "exact-backend", unsafe);
+});

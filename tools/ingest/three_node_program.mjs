@@ -850,9 +850,10 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     return true;
   }
   function authoredLightsState(material) {
-    if (material.lightsNode == null || material.fragmentNode != null) return null;
+    const root = material.lightsNode;
+    if (root == null || material.fragmentNode != null) return null;
     const contexts = [], seen = new Set();
-    let node = material.lightsNode;
+    let node = root;
     while (node instanceof three.ContextNode && Object.getPrototypeOf(node) === three.ContextNode.prototype) {
       if (seen.has(node) || contexts.length >= 16)
         fail('GRAPH', 'Authored material lighting contexts require an acyclic bounded ContextNode chain');
@@ -889,7 +890,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     if (!Array.isArray(inputs) || inputs.some(input => !(input instanceof three.Light || input instanceof three.Node)))
       fail('GRAPH', 'Authored lighting lists require source lights or source node contributors');
     if (inputs.length > maxNodes) fail('LIMIT', 'Authored light inputs exceed the native node budget');
-    return {root: material.lightsNode, lightsNode: node, contexts};
+    return {root, lightsNode: node, contexts};
   }
   function authoredLightsNode(material) {
     return authoredLightsState(material)?.lightsNode ?? null;
@@ -2012,7 +2013,16 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       for (const ctx of authoredLighting.contexts) {
         token.put(ctx); token.put(ctx.version); token.put(ctx.value.lightingModel ?? null);
       }
-      for (const input of authoredLighting.lightsNode.getBuiltinLights()) token.put(input);
+      token.put(authoredLighting.lightsNode);
+      for (const input of authoredLighting.lightsNode.getBuiltinLights()) {
+        token.put(input);
+        if (input instanceof three.Light) {
+          token.put(input.castShadow === true); token.put(input.colorNode ?? null);
+          token.put(input.shadow ?? null); token.put(input.iesMap ?? null); putTexture(token, input.map);
+        } else if (input.isNode === true) {
+          token.put(input.getCacheKey());
+        }
+      }
     }
     for (const node of entry.textureNodes) putTexture(token, textureValue(node, entry.textureReferences));
     for (const node of entry.pmremNodes) putTexture(token, node.value);

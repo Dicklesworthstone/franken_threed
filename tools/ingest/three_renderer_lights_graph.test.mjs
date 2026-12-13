@@ -205,6 +205,20 @@ test('NodeMaterial and PointsNodeMaterial admit selective lights and ContextNode
   const ptsProgram2 = f.captures.at(-1).draws.find(draw => draw.object === pts)?.binding.nodeProgram;
   assert.notEqual(ptsProgram2, ptsProgram);
 
+  // Mutating an explicit light's structural colorNode or swapping ContextNode.node invalidates retained draws.
+  const offSceneLight = new T.PointLight(0x884422, 1, 10);
+  const swappedLights = N.lights([offSceneLight]);
+  lightingContext.node = swappedLights;
+  f.renderer.render(f.scene, f.camera);
+  await f.renderer.waitForGPU();
+  const ptsProgram3 = f.captures.at(-1).draws.find(draw => draw.object === pts)?.binding.nodeProgram;
+  assert.notEqual(ptsProgram3, ptsProgram2);
+  offSceneLight.colorNode = N.color(0x00ff88);
+  f.renderer.render(f.scene, f.camera);
+  await f.renderer.waitForGPU();
+  const ptsProgram4 = f.captures.at(-1).draws.find(draw => draw.object === pts)?.binding.nodeProgram;
+  assert.notEqual(ptsProgram4, ptsProgram3);
+
   // Invalid context values, non-LightingModel instances, and getter-backed contexts are refused.
   ptsMat.lightsNode = N.lights([light]).context({lightingModel: {direct() {}}});
   assert.throws(() => f.renderer.render(f.scene, f.camera), {code: 'THREE_NODE_PROGRAM_GRAPH'});

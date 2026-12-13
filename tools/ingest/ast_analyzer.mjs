@@ -1992,6 +1992,48 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
     }
     return false;
   };
+  const replacedPromiseAll = (() => {
+    for (const node of nodes) {
+      if (node.type === "Identifier" && !binding(node).local) {
+        const parent = parents.get(node);
+        const nonRef = parent?.type === "MemberExpression" && parent.property === node && !parent.computed ||
+          parent?.type === "Property" && parent.key === node && !parent.computed;
+        if (!nonRef && ["eval", "Function", "Reflect"].includes(node.name)) return true;
+        if (!nonRef && node.name === "Promise") {
+          const safeUse = parent?.type === "NewExpression" && parent.callee === node ||
+            parent?.type === "MemberExpression" && parent.object === node && !parent.computed &&
+              staticPropertyNames(parent)?.every(name => ["all", "resolve", "reject", "race", "allSettled", "any"].includes(name)) &&
+              !recordWrite(parent) && !recordWrite(node) &&
+              parents.get(parent)?.type === "CallExpression" && parents.get(parent).callee === parent;
+          if (!safeUse) return true;
+        }
+      }
+      const target = node.type === "AssignmentExpression" ? node.left :
+        node.type === "UpdateExpression" || node.type === "UnaryExpression" && node.operator === "delete" ? node.argument :
+        node.type === "ForInStatement" || node.type === "ForOfStatement" ? node.left : null;
+      if (target?.type === "MemberExpression") {
+        const names = staticPropertyNames(target);
+        if (names?.some(name => name === "all" || name === "Promise" || name === "then" || name === "prototype" || name === "__proto__")) return true;
+        if (!names && (target.object.type === "Identifier" && target.object.name === "Promise" && !binding(target.object).local ||
+            objectIntrinsic(target.object, new Set(), 0, true))) return true;
+      }
+    }
+    return false;
+  })();
+  const isDiscardedInitPromiseAllArray = node => {
+    if (replacedPromiseAll || node.type !== "ArrayExpression" || node.elements.length === 0) return false;
+    if (!node.elements.every(element => element && element.type !== "SpreadElement" && closedInitPromise(element))) return false;
+    const call = parents.get(node);
+    if (call?.type !== "CallExpression" || call.optional || call.arguments.length !== 1 || call.arguments[0] !== node) return false;
+    const callee = call.callee;
+    if (callee?.type !== "MemberExpression" || callee.optional || callee.computed ||
+        callee.object.type !== "Identifier" || callee.object.name !== "Promise" || binding(callee.object).local ||
+        callee.property.type !== "Identifier" || callee.property.name !== "all") return false;
+    const awaitExpr = parents.get(call);
+    if (awaitExpr?.type !== "AwaitExpression" || awaitExpr.argument !== call) return false;
+    const stmt = parents.get(awaitExpr);
+    return stmt?.type === "ExpressionStatement" && stmt.expression === awaitExpr;
+  };
   for (const node of nodes) {
     // A retained component contract also depends on its inherited methods and
     // host methods. Keep reflective mutation/code generation outside this slice,
@@ -2256,7 +2298,7 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
           kind(node.value) & CANVAS && owner?.type === "NewExpression" &&
           owner.arguments[0] === object && kind(owner.callee) & CONSTRUCTOR)) report(node, "resource-container");
     } else if (node.type === "ArrayExpression") {
-      if (node.elements.some(element => kind(element?.argument ?? element) & RESOURCE) && !isEffectsArray(node)) report(node, "resource-container");
+      if (node.elements.some(element => kind(element?.argument ?? element) & RESOURCE) && !isEffectsArray(node) && !isDiscardedInitPromiseAllArray(node)) report(node, "resource-container");
     } else if (node.type === "SpreadElement" && kind(node.argument) & RESOURCE) report(node, "resource-container");
     else if (classes.has(node.type) && kind(node.superClass) & ALL_CONSTRUCTORS) report(node, "renderer-subclass");
   }

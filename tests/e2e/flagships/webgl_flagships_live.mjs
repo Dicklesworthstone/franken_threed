@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Live Chrome WebGPU vs Reference (WebGL2 / WebGPURenderer) E2E Proof for 34 Diverse
+ * Live Chrome WebGPU vs Reference (WebGL2 / WebGPURenderer) E2E Proof for 42 Diverse
  * Unmodified Three.js r186 Flagship Workloads:
  *  - transmission                  : examples/webgl_materials_physical_transmission.html (PBR glass + HDR + 0-arg OrbitControls listener)
  *  - gltf                          : examples/webgl_loader_gltf.html (GLTF + PMREM + default-arg local helper)
@@ -36,6 +36,14 @@
  *  - webgl_camera_array            : examples/webgl_camera_array.html (WebGLRenderer + 6x6 ArrayCamera multi-viewport)
  *  - webgpu_skinning_points        : examples/webgpu_skinning_points.html (Native WebGPURenderer + skeletal-skinned Points)
  *  - webgpu_sprites                : examples/webgpu_sprites.html (Native WebGPURenderer + Sprite + SpriteNodeMaterial)
+ *  - webgpu_custom_fog_background  : examples/webgpu_custom_fog_background.html (Native WebGPURenderer + DamagedHelmet GLTF + UltraHDR + RenderPipeline ViewZ fog)
+ *  - webgpu_reversed_depth_buffer  : examples/webgpu_reversed_depth_buffer.html (3 simultaneous WebGPURenderers: normal, logarithmic, reversed depth + Promise.all init)
+ *  - webgpu_lights_pointlights     : examples/webgpu_lights_pointlights.html (Native WebGPURenderer + OBJLoader WaltHead + TSL vertex displacement + point lights)
+ *  - webgl_mesh_batch              : examples/webgl_mesh_batch.html (WebGLRenderer + BatchedMesh + radixSort routed to WebGPU)
+ *  - webgpu_loader_gltf_anisotropy : examples/webgpu_loader_gltf_anisotropy.html (Native WebGPURenderer + GLTF PBR anisotropy)
+ *  - webgpu_pmrem_cubemap          : examples/webgpu_pmrem_cubemap.html (Native WebGPURenderer + PMREM cubemap prefiltering)
+ *  - webgpu_textures_partialupdate : examples/webgpu_textures_partialupdate.html (Native WebGPURenderer + copyTextureToTexture partial updates)
+ *  - webgpu_loader_gltf_iridescence: examples/webgpu_loader_gltf_iridescence.html (Native WebGPURenderer + GLTF PBR iridescence)
  *
  * Usage: node tests/e2e/flagships/webgl_flagships_live.mjs [tag[,tag...]|all]
  */
@@ -311,6 +319,71 @@ const FLAGSHIPS = {
     // Accumulates sprite.userData.rotation += 0.1 * (i / l) per rAF frame (independent of Date.now()).
     maxMae: 8.0,
   },
+  webgpu_custom_fog_background: {
+    tag: 'webgpu_custom_fog_background',
+    entryRel: 'examples/webgpu_custom_fog_background.html',
+    settleMs: 2200,
+    onDemand: false,
+    isWebGPU: true,
+    maxMae: 4.0,
+  },
+  webgpu_reversed_depth_buffer: {
+    tag: 'webgpu_reversed_depth_buffer',
+    entryRel: 'examples/webgpu_reversed_depth_buffer.html',
+    settleMs: 1800,
+    onDemand: false,
+    isWebGPU: true,
+    maxMae: 4.0,
+  },
+  webgpu_lights_pointlights: {
+    tag: 'webgpu_lights_pointlights',
+    entryRel: 'examples/webgpu_lights_pointlights.html',
+    settleMs: 2000,
+    onDemand: false,
+    isWebGPU: true,
+    maxMae: 4.0,
+  },
+  webgl_mesh_batch: {
+    tag: 'webgl_mesh_batch',
+    entryRel: 'examples/webgl_mesh_batch.html',
+    settleMs: 1800,
+    onDemand: false,
+    // Rotates 1,024 batched instance matrices per rAF frame (independent of virtualTimeMs).
+    maxMae: 16.0,
+  },
+  webgpu_loader_gltf_anisotropy: {
+    tag: 'webgpu_loader_gltf_anisotropy',
+    entryRel: 'examples/webgpu_loader_gltf_anisotropy.html',
+    settleMs: 1800,
+    onDemand: false,
+    isWebGPU: true,
+    maxMae: 4.0,
+  },
+  webgpu_pmrem_cubemap: {
+    tag: 'webgpu_pmrem_cubemap',
+    entryRel: 'examples/webgpu_pmrem_cubemap.html',
+    settleMs: 1800,
+    onDemand: false,
+    isWebGPU: true,
+    maxMae: 4.0,
+  },
+  webgpu_textures_partialupdate: {
+    tag: 'webgpu_textures_partialupdate',
+    entryRel: 'examples/webgpu_textures_partialupdate.html',
+    settleMs: 1600,
+    onDemand: false,
+    isWebGPU: true,
+    maxMae: 4.0,
+  },
+  webgpu_loader_gltf_iridescence: {
+    tag: 'webgpu_loader_gltf_iridescence',
+    entryRel: 'examples/webgpu_loader_gltf_iridescence.html',
+    settleMs: 2000,
+    onDemand: false,
+    isWebGPU: true,
+    // Uses OrbitControls.autoRotate per rAF frame.
+    maxMae: 20.0,
+  },
 };
 
 const MIME = {
@@ -330,6 +403,8 @@ const MIME = {
   '.gltf': 'model/gltf+json',
   '.bin': 'application/octet-stream',
   '.drc': 'application/octet-stream',
+  '.obj': 'text/plain; charset=utf-8',
+  '.mtl': 'text/plain; charset=utf-8',
   '.ico': 'image/x-icon',
 };
 
@@ -378,7 +453,9 @@ function buildHarnessScript(mode, settleMs, onDemand, refIsWebGpu = false) {
     consoleErrors: [],
     device: null,
     gl: null,
+    primaryCtx: null,
     curTex: null,
+    curTexDevice: null,
     curTexCaptured: false,
     lastFormat: null,
     captureBuf: null,
@@ -446,7 +523,7 @@ function buildHarnessScript(mode, settleMs, onDemand, refIsWebGpu = false) {
     const origReq = GPUAdapter.prototype.requestDevice;
     GPUAdapter.prototype.requestDevice = async function (...args) {
       const dev = await origReq.apply(this, args);
-      obs.device = dev;
+      if (!obs.device) obs.device = dev;
       dev.addEventListener('uncapturederror', (e) => {
         obs.gpuErrors.push(String(e.error?.message ?? e.error));
       });
@@ -473,14 +550,15 @@ function buildHarnessScript(mode, settleMs, onDemand, refIsWebGpu = false) {
         const frameMatches = ON_DEMAND
           ? obs.captureFrameNum === null || obs.captureFrameNum === obs.framesRendered
           : obs.captureFrameNum === obs.framesRendered;
-        if (USE_WEBGPU_CAPTURE && obs.wantCapture && frameMatches && obs.curTex && obs.device && !obs.captureMapped) {
+        if (USE_WEBGPU_CAPTURE && obs.wantCapture && frameMatches && obs.curTex && dev === obs.curTexDevice && !obs.captureMapped) {
           const w = obs.curTex.width;
           const h = obs.curTex.height;
           if (w > 0 && h > 0) {
             const bpr = Math.ceil((w * 4) / 256) * 256;
-            if (!obs.captureBuf || obs.captureW !== w || obs.captureH !== h) {
+            if (!obs.captureBuf || obs.captureW !== w || obs.captureH !== h || obs.device !== dev) {
               obs.captureBuf?.destroy?.();
-              obs.captureBuf = obs.device.createBuffer({
+              obs.device = dev;
+              obs.captureBuf = dev.createBuffer({
                 size: bpr * h,
                 usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
               });
@@ -515,17 +593,24 @@ function buildHarnessScript(mode, settleMs, onDemand, refIsWebGpu = false) {
       if (ctx && !ctx.__f3dHooked) {
         ctx.__f3dHooked = true;
         const origConfig = ctx.configure.bind(ctx);
-        ctx.configure = (cfg) => origConfig({
-          ...cfg,
-          usage: (cfg.usage ?? GPUTextureUsage.RENDER_ATTACHMENT) | GPUTextureUsage.COPY_SRC,
-        });
+        ctx.configure = (cfg) => {
+          ctx.__f3dDevice = cfg?.device ?? null;
+          if (!obs.primaryCtx && cfg?.device) obs.primaryCtx = ctx;
+          return origConfig({
+            ...cfg,
+            usage: (cfg.usage ?? GPUTextureUsage.RENDER_ATTACHMENT) | GPUTextureUsage.COPY_SRC,
+          });
+        };
         const origCur = ctx.getCurrentTexture.bind(ctx);
         ctx.getCurrentTexture = () => {
           obs.curTexCalls += 1;
           const tex = origCur();
-          obs.curTex = tex;
-          obs.lastFormat = tex?.format ?? obs.lastFormat;
-          queueMicrotask(() => { if (obs.curTex === tex) obs.curTex = null; });
+          if (!obs.primaryCtx || ctx === obs.primaryCtx) {
+            obs.curTex = tex;
+            obs.curTexDevice = ctx.__f3dDevice ?? obs.device;
+            obs.lastFormat = tex?.format ?? obs.lastFormat;
+            queueMicrotask(() => { if (obs.curTex === tex) { obs.curTex = null; obs.curTexDevice = null; } });
+          }
           return tex;
         };
       }

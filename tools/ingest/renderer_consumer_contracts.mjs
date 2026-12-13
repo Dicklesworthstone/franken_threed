@@ -37,6 +37,14 @@ export const RENDER_PIPELINE_EXPORTS = new Set(['RenderPipeline', 'DirectRenderP
 export const PMREM_EXPORTS = new Set(['PMREMGenerator']);
 export const CUBE_CAMERA_EXPORTS = new Set(['CubeCamera']);
 export const QUAD_MESH_EXPORTS = new Set(['QuadMesh']);
+// Pinned pure r186 addon modules audited to contain no prototype/global/DOM
+// mutations and no renderer/canvas/controls access; their reflection reads
+// (SortUtils: `new arr.constructor(len)`, OBJLoader: `Material.prototype.copy.call`)
+// cannot violate retained consumer contracts when hash and imports are verified.
+const PURE_ADDON_SOURCES = new Map([
+  ['sha256:a69012ad02b7dbdfca8d5384453a3a17c4c8e7c3fbedfa3b1f948c1ef121bf99', {name: 'SortUtils', maxImports: 0}],
+  ['sha256:86c8384e269b75a21d502d438e3f0dc2e09dc61b6e6da6b81947f5b119112bf8', {name: 'OBJLoader', maxImports: 1}],
+]);
 
 /** Return contracts only for a completely analyzed graph and verified imports.
  * The analyzer's default remains conservative when this proof is unavailable.
@@ -141,9 +149,16 @@ export function verifiedRendererConsumerContracts(modules, {externalModules = []
     ...(quadMeshes.has(id) ? ['quad'] : []),
     'base',
   ].join('-');
+  const pureAddons = new Set();
+  for (const [id, mod] of modules) {
+    const spec = PURE_ADDON_SOURCES.get(mod.content_hash);
+    if (!spec || mod.static_imports.length !== spec.maxImports) continue;
+    if (mod.static_imports.every(request => bases.has(request.resolved_id))) pureAddons.add(id);
+  }
+  contracts.pureAddonSources = pureAddons;
   for (const [id, mod] of modules) {
     // These exact implementations are the audited contract, not its callers.
-    if (bases.has(id) || controls.has(id) || passes.has(id) || computations.has(id) || inspectors.has(id)) continue;
+    if (bases.has(id) || controls.has(id) || passes.has(id) || computations.has(id) || inspectors.has(id) || pureAddons.has(id)) continue;
     const bindings = new Map(), namespaces = new Map(), reexports = new Set();
     for (const request of mod.static_imports) {
       for (const binding of request.imported_bindings ?? []) {

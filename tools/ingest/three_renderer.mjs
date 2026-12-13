@@ -471,14 +471,16 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
               // Mesh-count caps follow the binding capacity; the byte budgets
               // (deformation/instance) stay the scene owner's defaults and bound memory.
               maxDeformedMeshes: Math.min(maxBindings, 4096), maxInstanceMeshes: Math.min(maxBindings, 4096),
+              ...sceneLimits,
               // Source renderers have no texture budget: bound residency by a
               // device-scale default (1 GiB) rather than the bridge's 128 MiB.
               texture: {maxTextureBytes: 1024 * 1024 * 1024,
                 ...(resolvedVisualPreset.isParity ? {} : {
                   minAnisotropy: resolvedVisualPreset.textures.minAnisotropy,
                   visualConditioning: true,
-                })},
-              ...sceneLimits, three: THREE, signal, maxBindings, overrideMaterial, nodeFrame: passOptions?.nodeFrame ?? null,
+                }),
+                ...sceneLimits.texture},
+              three: THREE, signal, maxBindings, overrideMaterial, nodeFrame: passOptions?.nodeFrame ?? null,
               backgroundState: passOptions?.backgroundState, materialFrame: passOptions?.materialFrame, excludedObjects: passOptions?.excludedObjects ?? null,
               sourceAttributeCallbacks: owner._shaderEncodedOutput === true,
               instanceHistory: owner._shaderEncodedOutput && !passOptions?.privateSnapshot ? owner._passInstances.history : null,

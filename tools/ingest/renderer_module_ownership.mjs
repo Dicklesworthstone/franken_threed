@@ -23,6 +23,7 @@ export async function closeRendererModuleOwnership(modules, sourceInputs, roots,
   const library = pinnedRendererBuilds(modules.values()), application = new Map();
   const verifiedConsumers = verifiedRendererConsumerContracts(modules, {externalModules});
   const consumers = verifiedConsumers.retainedSources ?? new Map();
+  const pureAddons = verifiedConsumers.pureAddonSources ?? new Set();
   const pipelines = verifiedConsumers.pipelineSources ?? new Set();
   const pmrems = verifiedConsumers.pmremSources ?? new Set();
   const cubeCameras = verifiedConsumers.cubeCameraSources ?? new Set();
@@ -30,7 +31,7 @@ export async function closeRendererModuleOwnership(modules, sourceInputs, roots,
   let sourceBytes = 0, hasBoundary = false;
   for (const [id, mod] of modules) {
     if (library.has(id)) continue;
-    if (consumers.has(id)) continue;
+    if (consumers.has(id) || pureAddons.has(id)) continue;
     const input = sourceInputs.get(id), facts = mod.routing_facts;
     if (!input || mod.content_hash !== 'sha256:' + createHash('sha256').update(input.code).digest('hex') ||
         mod.analysis_complete === false || mod.module_type !== 'javascript' ||
@@ -46,14 +47,14 @@ export async function closeRendererModuleOwnership(modules, sourceInputs, roots,
   // A source fingerprint does not close an imported dependency. Consumer
   // contracts verify the exact addon and resolved bases; every dependency must
   // also be inside this proof's admitted boundary, never arbitrary app code.
-  for (const id of consumers.keys()) {
+  for (const id of [...consumers.keys(), ...pureAddons]) {
     const mod = modules.get(id), input = sourceInputs.get(id);
     if (!input || mod.content_hash !== 'sha256:' + createHash('sha256').update(input.code).digest('hex') ||
         mod.analysis_complete === false || mod.module_type !== 'javascript' ||
         mod.dynamic_imports.length || mod.postprocessing_transform || mod.gpu_computation_transform ||
         mod.static_imports.some(request => !library.has(request.resolved_id) && !consumers.has(request.resolved_id))) return false;
   }
-  const boundary = id => library.has(id) || consumers.has(id);
+  const boundary = id => library.has(id) || consumers.has(id) || pureAddons.has(id);
   const originalSites = [...application.values()].flatMap(mod => mod.renderer_construction_sites);
   if (!originalSites.length) return false;
   const originalProfile = constructionProfile(originalSites);

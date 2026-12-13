@@ -408,6 +408,36 @@ test('linked consumer boundaries require unchanged bytes and every verified reso
   });
 });
 
+test('verified pure r186 addons (SortUtils, OBJLoader) compose with retained controls while rejecting tampering or resource passing', async () => {
+  const sortUtils = new URL('../../upstream/three.js/examples/jsm/utils/SortUtils.js', import.meta.url).href;
+  const objLoader = new URL('../../upstream/three.js/examples/jsm/loaders/OBJLoader.js', import.meta.url).href;
+  const sortCase = (extra = '') => ({
+    ...navigationCase('OrbitControls', {extra: `radixSort(items); ${extra}`}),
+    'entry.mjs': `import {radixSort} from '${sortUtils}'; import {create} from './create.mjs'; import {connect,step} from './navigation.mjs';
+      const renderer=create(); const controls=connect(camera,renderer.domElement);
+      radixSort(items); step(controls,renderer,scene,camera); ${extra}`,
+    [sortUtils]: fs.readFileSync(new URL(sortUtils), 'utf8'),
+  });
+  await closes(sortCase());
+  await remainsExact(sortCase('radixSort(renderer);'));
+  const tamperedSort = sortCase();
+  tamperedSort[sortUtils] += '\n// tampered\n';
+  await remainsExact(tamperedSort);
+
+  const objCase = (extra = '') => ({
+    ...navigationCase('OrbitControls'),
+    'entry.mjs': `import {OBJLoader} from '${objLoader}'; import {create} from './create.mjs'; import {connect,step} from './navigation.mjs';
+      const renderer=create(); const controls=connect(camera,renderer.domElement);
+      new OBJLoader().load('a.obj', () => {}); step(controls,renderer,scene,camera); ${extra}`,
+    [objLoader]: fs.readFileSync(new URL(objLoader), 'utf8'),
+  });
+  await closes(objCase());
+  await remainsExact(objCase('new OBJLoader(renderer);'));
+  await remainsExact(objCase(), f => {
+    f.modules.get(objLoader).static_imports[0].resolved_id = entry;
+  });
+});
+
 function inspectorCase(extra = '') {
   return {
     'entry.mjs': `import {create} from './create.mjs'; import {attach} from './inspector.mjs';
