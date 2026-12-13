@@ -151,6 +151,67 @@ test("a mixed graph keeps Base64 for escape-heavy text and accounts for both rep
   assert.equal(result.startupMemory.payload.decodeScratchBytes, 65535);
 });
 
+test("an existing Blob bootstrap carries imported text without encoding its data URLs twice", async () => {
+  const table = 'export default "data:application/octet-stream;base64,' + "AQID".repeat(50000) + '";';
+  const main = 'import "./table.js";import "./table.js?other";/*' + "x".repeat(525000) + "*/";
+  const {html, result} = build({"index.html": '<script type="module" src="main.js"></script>',
+    "main.js": main, "table.js": table}, {maxBytes: 960000});
+  assert.equal(result.blobModules.moduleCount, 3);
+  assert.equal(result.blobModules.base64Bytes, 0);
+  assert.equal(result.startupMemory.payload.blobTextUtf16Bytes, 2 * result.blobModules.textBytes);
+  assert.equal(result.startupMemory.payload.decodeScratchBytes, 0);
+  const script = /<script>([\s\S]*?)<\/script>/.exec(html)[1];
+  assert.equal(result.importMapBootstrap.scriptHash, cspHash(script));
+  let imports;
+  runInNewContext(script, {Blob, URL, document: {createElement: () => ({}), write() {},
+    currentScript: {after(map) { imports = JSON.parse(map.textContent).imports; }}}});
+  const urls = Object.values(imports);
+  try {
+    assert.equal(new Set(urls).size, 3);
+    const bodies = await Promise.all(urls.map(url => resolveObjectURL(url).text()));
+    assert.equal(bodies.filter(body => body === table).length, 2);
+  } finally {
+    for (const url of urls) URL.revokeObjectURL(url);
+  }
+});
+
+test("late preloads and direct tags share the original data URL with imports beside a large module", () => {
+  const dep = 'export default "' + "a".repeat(92000) + '";';
+  const main = 'import "./dep.js";/*' + "x".repeat(525000) + "*/";
+  const {html, result} = build({"index.html": '<script type="module" src="main.js"></script>' +
+    '<link rel="modulepreload" href="dep.js"><script type="module" src="dep.js"></script>',
+    "main.js":main, "dep.js":dep});
+  assert.equal(result.blobModules.moduleCount, 1);
+  const url = /rel="modulepreload" href="([^"]+)"/.exec(html)[1];
+  assert.equal(dataText(url), dep);
+  assert.equal(html.split(url).length - 1, 3);
+});
+
+test("equal text at distinct module URLs shares one payload with independent URL lifetimes", async () => {
+  const source = 'export const token = {};/*' + "q".repeat(525000) + '*/';
+  const {html, result} = build({
+    "index.html": '<script type="module">import "./id.js?a";import "./id.js?b";import "./copy.js";</script>',
+    "id.js": source, "copy.js": source,
+  }, {maxBytes: 1100000});
+  const script = /<script>([\s\S]*?)<\/script>/.exec(html)[1];
+  assert.equal(result.blobModules.moduleCount, 3);
+  assert.equal(result.blobModules.textBytes, source.length);
+  assert.equal(result.startupMemory.payload.blobTextUtf16Bytes, 2 * source.length);
+  assert.ok(result.startupMemory.payload.decodedModuleBytes >= 3 * source.length);
+  let imports;
+  runInNewContext(script, {Blob, URL, document: {createElement: () => ({}), write() {},
+    currentScript: {after(map) { imports = JSON.parse(map.textContent).imports; }}}});
+  const urls = Object.values(imports).filter(url => url.startsWith("blob:"));
+  try {
+    assert.equal(new Set(urls).size, 3);
+    for (const url of urls) assert.equal(await resolveObjectURL(url).text(), source);
+    URL.revokeObjectURL(urls[0]);
+    assert.equal(await resolveObjectURL(urls[1]).text(), source);
+  } finally {
+    for (const url of urls) URL.revokeObjectURL(url);
+  }
+});
+
 test("direct module entries keep one payload even below the Blob threshold", () => {
   const entry = 'export const body = "' + "x".repeat(90000) + '";';
   const {html} = build({"index.html": '<script type="module" src="entry.js"></script>', "entry.js": entry},

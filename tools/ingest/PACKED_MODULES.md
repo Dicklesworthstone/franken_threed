@@ -8,7 +8,11 @@ For sources of 512 KiB or more in the document's module graph, the single HTML
 file embeds the bytes and creates a short, document-local Blob URL for each module identity.
 This lets Chromium link multi-megabyte renderer bundles. Static imports,
 dynamic imports, directly loaded modules and module preloads share the same
-URL for a given identity. Small modules keep their data URLs. If the hosting
+URL for a given identity. When that bootstrap is already present, imported
+text modules of at least 65,535 bytes can also use Blobs if the encoded
+entry is smaller. This avoids wrapping Base64 loader tables in Base64
+again. Direct script tags and preloads under 512 KiB keep their data URLs,
+including when another module imports the same file. If the hosting
 server supplies a Content Security Policy, it must allow the generated inline
 bootstrap and the module URL schemes used by the document.
 
@@ -24,6 +28,11 @@ Binary modules, split characters and text that expands too much when escaped
 use Base64. Only this path allocates the shared 65,535-byte decode buffer.
 Both paths snapshot each slice as an immutable Blob and check its length.
 The import map retains one URL per module identity for later imports.
+Equal transformed text with the same MIME type can share one immutable
+Blob. Its URLs still evaluate separately and can be revoked independently.
+`blobModules.moduleCount` counts URLs, while the byte and chunk counts
+describe the stored bodies. The startup estimate charges decoded modules
+and their source strings separately for each identity.
 
 `application.single_html.startupMemory.payload` itemizes a build-time
 estimate. `estimatedPeakPayloadBytes` sums the following costs as if they
