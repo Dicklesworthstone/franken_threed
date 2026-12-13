@@ -739,13 +739,20 @@ export function buildWorkerGraph(entryUrl, {
     // original construction, while the RequestInit and fetch overrides remain
     // host-owned. URL-object operands still use the module-relative path below.
     const requestAnalysis = target === 'browser'
-      ? analyzeDocumentFetch(ast, {resolveImportedString}) : {requestSites: []};
+      ? analyzeDocumentFetch(ast, {resolveImportedString, readWorkerModel: value => read(new URL(value, root.url).href)})
+      : {requestSites: []};
+    function classifyFetch(node) {
+      const sidecar = requestAnalysis.workerUri?.(node);
+      if (sidecar) uses('Response');
+      return sidecar ?? classify(node);
+    }
     const requestSites = new Map(requestAnalysis.requestSites.map(site => [site.node, site]));
     const requestConstructors = new Set([...requestSites.values()].filter(site => site.admitted).map(site => site.request));
     const rewrittenRequests = new Set();
     record.fetchMutations = new Set();
     if (requestAnalysis.hostMutated) record.fetchMutations.add('fetch');
     if (requestAnalysis.requestMutated) record.fetchMutations.add('Request');
+    if (requestAnalysis.responseMutated) record.fetchMutations.add('Response');
     function uses(name, callee = null) {
       record.hostUses.add(name);
       if (callee?.type === 'MemberExpression') record.hostUses.add(callee.object.name);
@@ -873,7 +880,7 @@ export function buildWorkerGraph(entryUrl, {
         if (request && (!request.admitted || !hostCall(request.request.callee, 'Request')))
           fail('FETCH', `Worker Request ${request.reason} needs its original host route`, record.url);
         if (request && rewrittenRequests.has(request.argument)) return;
-        const choices = urlChoices(request?.argument ?? node.arguments[0], changed, true, [], 0, classify);
+        const choices = urlChoices(request?.argument ?? node.arguments[0], changed, true, [], 0, classifyFetch);
         if (!choices) {
           // A document Worker string must retain its host route:
           // relocating an unknown relative request would change its base.
@@ -995,8 +1002,12 @@ export function buildWorkerGraph(entryUrl, {
   for (const record of modules.values()) for (const name of record.hostUses)
     if (fetchChanges.get(record.realm)?.has(name))
       fail('BINDING', `Worker modules replace native ${name}; keep the original host route`, record.url);
-  for (const record of modules.values()) if (record.requestRelocated && uninspectedRealms.has(record.realm))
-    fail('DYNAMIC_RESOURCE', 'Uninspected worker modules can replace Request/fetch; keep the original host route', record.url);
+  for (const record of modules.values()) if (uninspectedRealms.has(record.realm)) {
+    if (record.requestRelocated)
+      fail('DYNAMIC_RESOURCE', 'Uninspected worker modules can replace Request/fetch; keep the original host route', record.url);
+    if (record.hostUses.has('Response'))
+      fail('DYNAMIC_RESOURCE', 'Uninspected worker modules can replace Response.json', record.url);
+  }
   let visits = 0;
   const maxVisits = Math.min(Number.MAX_SAFE_INTEGER, 16 * (maxModules + maxAssets));
   const directories = new Map();

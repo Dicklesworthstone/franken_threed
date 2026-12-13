@@ -278,6 +278,59 @@ if (!isMainThread) {
     assert.deepEqual(await execute(packedBuild),expected,'packed normal build with both source and build unavailable');
   });
 
+  test("worker glTF fetches retain JSON bytes and resolve buffer and image URIs from the worker entry", async t => {
+    const json = '{"asset":{"version":"2.0"}, "buffers":[{"uri":"mesh.bin?part=1"}],"images":[{"uri":"map.png"}]}\n';
+    const f = fixture(t, {
+      "app.mjs": driver(`${receive}return receive(new Worker('./jobs/main.js'));`),
+      "jobs/main.js": "importScripts('./lib/decode.js');",
+      "jobs/lib/decode.js": `(async()=>{
+        const model=await (await fetch('./models/a.gltf')).json();
+        const events=[];
+        const mesh=await (await fetch(model.buffers[0].uri,{headers:(events.push('mesh'),{})})).arrayBuffer();
+        const image=await (await fetch(model.images[0].uri)).arrayBuffer();
+        const raw=await (await fetch('./models/a.gltf')).text();
+        postMessage([[...new Uint8Array(mesh)],[...new Uint8Array(image)],raw,events]);
+      })();`,
+      "jobs/models/a.gltf": json, "jobs/mesh.bin": Buffer.from([1,0,255]), "jobs/map.png": Buffer.from([137,80]),
+      "jobs/models/mesh.bin": "wrong base", "jobs/lib/map.png": "wrong base",
+    });
+    const expected = [[1,0,255],[137,80],json,["mesh"]];
+    assert.deepEqual(await execute(f.original), expected);
+    f.pack();
+    const direct = f.emitted();
+    const built = await buildApplication(path.join(f.source,"index.html"),path.join(f.root,"build"));
+    const htmlFile = path.join(built.outDir,built.htmlFile), entryUrl = pathToFileURL(htmlFile).href;
+    const modulePath = /<script type="module" src="([^"]+)"/.exec(fs.readFileSync(htmlFile,"utf8"))[1];
+    fs.renameSync(f.source,path.join(f.root,"source-unavailable"));
+    assert.deepEqual(await execute({driver:true,kind:"document",entryUrl,url:new URL(modulePath,entryUrl).href}),expected);
+    const output = path.join(f.root,"built-packed.html");
+    packHtml(htmlFile,output);
+    fs.renameSync(built.outDir,path.join(f.root,"build-unavailable"));
+    assert.deepEqual(await execute(direct),expected);
+    assert.deepEqual(await execute(f.emitted(output)),expected);
+  });
+
+  test("open and mutable worker model URI reads stay on the original host route", t => {
+    for (const use of ["observe(model);fetch(model.buffers[0].uri)", "fetch(model.buffers[i].uri)",
+      "model.buffers[0].uri='./other';fetch(model.buffers[0].uri)", "fetch(model.images[0].uri)",
+      "fetch(model.buffers[0].uri,{method:'POST'})"]) {
+      const f = fixture(t, {"app.mjs":"new Worker('./job.mjs',{type:'module'});",
+        "job.mjs":`const model=await (await fetch('./a.gltf')).json();${use};`,
+        "a.gltf":'{"buffers":[{"uri":"mesh.bin"}]}', "mesh.bin":"bytes"});
+      assert.throws(()=>buildWorkerGraph(pathToFileURL(path.join(f.source,"job.mjs")).href,
+        {workerType:"module",requireClosedRuntimeUrls:true}),e=>/^F3D_WORKER_(DYNAMIC_RESOURCE|FETCH)$/.test(e.code),use);
+      assert.throws(()=>f.pack(),{code:"WORKER_FETCH"},use);
+      assert.equal(fs.existsSync(f.output),false);
+    }
+    const f = fixture(t, {"app.mjs":"new Worker('./job.mjs',{type:'module'});",
+      "job.mjs":"import './change.mjs';const model=await (await fetch('./a.gltf')).json();fetch(model.buffers[0].uri);",
+      "change.mjs":"const proto=Response.prototype;proto.json=async()=>({buffers:[{uri:'other.bin'}]});",
+      "a.gltf":'{"buffers":[{"uri":"mesh.bin"}]}', "mesh.bin":"bytes"});
+    assert.throws(()=>buildWorkerGraph(pathToFileURL(path.join(f.source,"job.mjs")).href,
+      {workerType:"module",requireClosedRuntimeUrls:true}),{code:"F3D_WORKER_BINDING"});
+    assert.throws(()=>f.pack(),{code:"WORKER_BINDING"});
+  });
+
   test("worker Request resources preserve native identity, effects and realm/module bases through all builds", async (t) => {
     const moduleBytes = [0, 1, 0, 0, 255, 254, 128];
     const f = fixture(t, {

@@ -24,7 +24,7 @@ export const isRelativeDocumentFetchUrl = value => Boolean(value.trim()) &&
 export const isLocalDocumentFetchUrl = (value, {documentRoot = null} = {}) =>
   isRelativeDocumentFetchUrl(value) || Boolean(documentRoot && isRootRelativeDocumentUrl(value));
 
-export function analyzeDocumentFetch(source, {sourceType = 'module', resolveImportedString = null} = {}) {
+export function analyzeDocumentFetch(source, {sourceType = 'module', resolveImportedString = null, readWorkerModel = null} = {}) {
   const ast = typeof source === 'string' ? acorn.parse(source, {ecmaVersion: 'latest', sourceType}) : source;
   const ancestors = new WeakMap(), cache = new WeakMap(), classify = createDynamicImportClassifier(ast, resolveImportedString);
   walk.fullAncestor(ast, (node, _state, parents) => ancestors.set(node, parents.slice()));
@@ -76,7 +76,7 @@ export function analyzeDocumentFetch(source, {sourceType = 'module', resolveImpo
     node = alias(node);
     return native(node, name) || node?.type === 'MemberExpression' && host(alias(node.object)) && property(node) === name;
   };
-  let hostMutated = false, requestMutated = false;
+  let hostMutated = false, requestMutated = false, responseMutated = false;
   if (ast.sourceType === 'script') {
     // Query the existing Program scope, including vars hoisted out of blocks,
     // without confusing a function-local or block-lexical binding with a global.
@@ -109,6 +109,7 @@ export function analyzeDocumentFetch(source, {sourceType = 'module', resolveImpo
       // etc.). A changed Object.prototype is not a proved default GET.
       if (nativeAlias(object.object, 'Object')) hostMutated = requestMutated = true;
       if (nativeAlias(object.object, 'Request')) requestMutated = true;
+      if (readWorkerModel && nativeAlias(object.object, 'Response')) responseMutated = true;
       if (nativeAlias(object.object, 'fetch')) hostMutated = true;
     }
   }
@@ -152,7 +153,27 @@ export function analyzeDocumentFetch(source, {sourceType = 'module', resolveImpo
     }
     return null;
   }
+  // A worker may read a glTF sidecar from a native JSON response. Keep the
+  // response opaque. Prove only the URI operand, with the same lexical lookup
+  // and host checks as other fetches. Never follow aliases of the parsed tree.
+  const models = new Map(), modelReads = new Map();
+  function workerModel(binding) {
+    if (!readWorkerModel || hostMutated || directEval || binding.exported ||
+        ast.sourceType === 'script' && binding.scope === ast) return;
+    const init = binding.declaration.init;
+    const json = init?.type === 'AwaitExpression' && init.argument;
+    if (json?.type !== 'CallExpression' || json.optional || json.arguments.length ||
+        json.callee.type !== 'MemberExpression' || property(json.callee) !== 'json' ||
+        json.callee.object.type !== 'AwaitExpression') return;
+    const fetch = json.callee.object.argument;
+    if (fetch.type !== 'CallExpression' || fetch.optional || !native(fetch.callee, 'fetch') ||
+        fetch.arguments.length > 2 || !plainGet(fetch.arguments[1])) return;
+    const url = literal(fetch.arguments[0]);
+    if (url && isRelativeDocumentFetchUrl(url) && /\.gltf$/i.test(url.split(/[?#]/, 1)[0]))
+      models.set(binding, {url, confined: true});
+  }
   for (const binding of bindings) {
+    workerModel(binding);
     const resource = resourceOrigin(binding.declaration.init);
     if (!resource) continue;
     origins.set(binding, resource);
@@ -165,6 +186,21 @@ export function analyzeDocumentFetch(source, {sourceType = 'module', resolveImpo
     // Assignment targets use Acorn's VariablePattern visitor, not Identifier.
     if (node.type !== 'Identifier') return;
     const binding = bindingOf(node), resource = origins.get(binding);
+    const model = models.get(binding);
+    if (model && node !== binding.declaration.id) {
+      const [call, uri, item, list] = ancestors.get(node).slice(-5, -1);
+      const field = list?.type === 'MemberExpression' && property(list);
+      const index = item?.computed && item.property?.type === 'Literal' ? item.property.value : null;
+      // Permit only passing a primitive URI by value. This also covers the
+      // single-evaluation selector emitted by worker relocation.
+      if ((field === 'buffers' || field === 'images') && list.object === node &&
+          !ancestors.get(node).some(p => p.type === 'WithStatement') &&
+          item.type === 'MemberExpression' && item.object === list && Number.isSafeInteger(index) && index >= 0 &&
+          uri.type === 'MemberExpression' && uri.object === item && property(uri) === 'uri' &&
+          call.type === 'CallExpression' && call.arguments[0] === uri)
+        modelReads.set(uri, {model, field, index});
+      else model.confined = false;
+    }
     if (!resource || node === binding.declaration.id) return;
     const parents = ancestors.get(node);
     let index = parents.length - 1, value = node;
@@ -225,7 +261,21 @@ export function analyzeDocumentFetch(source, {sourceType = 'module', resolveImpo
       site.reason = 'url-escape';
     }
   }
-  return {sites, requestSites, moduleUrlSites, hostMutated, requestMutated};
+  function workerUri(node) {
+    const ref = modelReads.get(node);
+    if (!ref?.model.confined) return null;
+    const {model, field, index} = ref;
+    if (!Object.hasOwn(model, 'json')) {
+      const bytes = readWorkerModel(model.url);
+      try { model.json = JSON.parse(new TextDecoder().decode(bytes)); }
+      catch { model.json = null; }
+    }
+    const list = model.json?.[field], value = Array.isArray(list) && list[index]?.uri;
+    return typeof value === 'string' && (isRelativeDocumentFetchUrl(value) || value.startsWith('data:'))
+      ? {classification: 'finite_set', candidates: [value]} : null;
+  }
+  return {sites, requestSites, moduleUrlSites, hostMutated, requestMutated,
+    ...(readWorkerModel ? {workerUri, responseMutated} : {})};
 }
 
 /** Copy responses at the document's original paths, never their importing

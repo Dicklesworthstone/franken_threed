@@ -827,6 +827,15 @@ mapped, once. Finite imported string choices use the worker entry base; explicit
 `new URL(..., import.meta.url)` operands use their containing module. Response
 bytes remain raw even when their filenames end in `.css` or a model extension.
 
+A worker can fetch a relative `.gltf` literal, parse it with
+`const model = await (await fetch('./scene.gltf')).json()` and fetch
+`model.buffers[0].uri` or `model.images[0].uri`. The packer follows fixed
+indices on a private result and maps only the URI passed to the next fetch.
+Relative strings use the worker entry as their base, even in an imported
+helper. The JSON retains its original bytes. Escaped or mutated models,
+dynamic indices and detected changes to native response parsing require the
+original host route.
+
 Constructor/fetch replacement and inherited RequestInit mutations are checked
 across every module in the worker realm, including aliased Object/Reflect
 mutators. Escaped or URL-observed Requests, non-GET/opaque options, open URLs and

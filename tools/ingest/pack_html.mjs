@@ -691,6 +691,8 @@ export function packHtml(
       entry = kind === "classic" ? workerClassicFor(url, worker) : workerModuleFor(url, "javascript", worker);
       if (worker.fetchUsed && worker.fetchMutated || worker.requestUsed && worker.requestMutated)
         fail("WORKER_BINDING", "Worker modules replace native fetch/Request; keep the normal networked build");
+      if (worker.responseUsed && worker.responseMutated)
+        fail("WORKER_BINDING", "Worker modules replace native Response behavior");
       for (const name of worker.hostUses)
         if (worker.bindings.has(name))
           fail("WORKER_BINDING", `Classic worker scripts rebind the host name ${name}`);
@@ -735,6 +737,7 @@ export function packHtml(
     }
     const fetchAnalysis = analyzeDocumentFetch(ast, {
       resolveImportedString: sourceType === "module" ? (worker ? workerImportedStrings : importedStrings)(from) : null,
+      readWorkerModel: worker ? value => read(local(value, worker.entryUrl)) : null,
     });
     const documentFetch = worker ? {sites: []} : fetchAnalysis;
     const documentFetchSites = new Map(documentFetch.sites.map(site => [site.node, site]));
@@ -756,6 +759,7 @@ export function packHtml(
       // declarations remain private. Check the complete realm after traversal.
       worker.fetchMutated ||= fetchAnalysis.hostMutated;
       worker.requestMutated ||= fetchAnalysis.requestMutated;
+      worker.responseMutated ||= fetchAnalysis.responseMutated;
     }
     documentFetchMutated ||= Boolean(documentFetch.hostMutated);
     documentRequestMutated ||= Boolean(documentFetch.requestMutated);
@@ -1043,6 +1047,11 @@ export function packHtml(
     }
     const classifyImport = createDynamicImportClassifier(ast,
       (worker ? workerImportedStrings : importedStrings)(from));
+    function classifyWorkerFetch(node) {
+      const sidecar = fetchAnalysis.workerUri(node);
+      if (sidecar) worker.responseUsed = true;
+      return sidecar ?? classifyImport(node);
+    }
     // Rewrite finite URL results at their use, keeping declarations, selectors,
     // native URL construction and caller options in their original order.
     function rewriteURLs(node, origin, emit, code, depth = 0, budget = { count: 0 }) {
@@ -1069,7 +1078,7 @@ export function packHtml(
         rewriteURLs(ref, from, emit, code, depth + 1, budget);
       } else {
         let targets;
-        try { targets = [...finiteImports(node, new Map(), 0, classifyImport)]; }
+        try { targets = [...finiteImports(node, new Map(), 0, code === "WORKER_FETCH" ? classifyWorkerFetch : classifyImport)]; }
         catch (error) {
           if (error instanceof HtmlPackingError && error.code === "DYNAMIC_IMPORT_OPEN")
             fail(code, `${from}: URL must have finite string results`);
