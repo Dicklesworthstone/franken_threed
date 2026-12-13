@@ -35,7 +35,7 @@ function matrix(value) {
 
 /** Create a bounded depth map. OPAQUE/MASK caster material options match addMesh(). */
 export async function createGpuAnimationShadowMap(device, options = {}) {
-  fields(options, ["width", "height", "arrayLayers", "maxBytes", "maxDraws", "maxMeshes", "label", "clipping", "maxClippingPlanes", "textureTransforms", "alphaMaps", "alphaTextureComponent", "filter", "hashedAlpha"]);
+  fields(options, ["width", "height", "arrayLayers", "maxBytes", "maxDraws", "maxMeshes", "label", "clipping", "maxClippingPlanes", "textureTransforms", "alphaMaps", "alphaTextureComponent", "filter", "hashedAlpha", "casterLayouts"]);
   const {
     width = 1024,
     height = width,
@@ -67,6 +67,7 @@ export async function createGpuAnimationShadowMap(device, options = {}) {
   const renderer = await createGpuAnimationRenderer(device, {
     format: null,
     depthFormat: "depth32float",
+    casterLayouts: options.casterLayouts,
     sampleCount: 1,
     maxBytes: maxBytes - textureBytes,
     maxDraws,

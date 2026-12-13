@@ -1217,6 +1217,7 @@ function stagedSpotProjection(three, light) {
  * autoUpdate:false deliberately retains the last published map until needsUpdate.
  */
 export async function createGpuThreeShadow(device, light, {three, maxBytes = 64 * 1024 * 1024,
+  casterLayouts,
   spotLayers = false,
   maxDraws = 1024, maxMeshes = 1024, label = 'f3d-three-shadow', signal, clipping = false, maxClippingPlanes = 8, textureTransforms = false, alphaMaps = false, alphaTextureComponent = 'g', filter = 'vogel5', texelSnap = false, staticCache = false, csm3 = false, csm3Size = 1024, csm3Lambda = 0.72, csm3LightSize = 2.0, csm3Temporal = true, csm3MaxDistance = 120, synthesized = false, overrideMapSize = null, overrideBias = null, hashedAlpha = false} = {}) {
   if(typeof clipping!=='boolean'||!Number.isSafeInteger(maxClippingPlanes)||maxClippingPlanes<1||maxClippingPlanes>64)
@@ -1278,6 +1279,7 @@ export async function createGpuThreeShadow(device, light, {three, maxBytes = 64 
       height: effHeight,
       ...(useCsm3 || spotLayers ? {arrayLayers: 3} : {}),
       ...(hashedAlpha ? {hashedAlpha: true} : {}),
+      ...(casterLayouts ? {casterLayouts} : {}),
       maxBytes, maxDraws, maxMeshes, label, filter: 'linear', alphaTextureComponent, ...(alphaMaps?{alphaMaps}:{}), ...(textureTransforms?{textureTransforms}:{}), ...(clipping?{clipping,maxClippingPlanes}:{}),
     }).then(value => {
       if (disposed || terminal) { value.dispose(); throw terminal ?? new ThreeShadowError('DISPOSED', 'Source shadows are disposed'); }

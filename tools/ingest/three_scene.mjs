@@ -67,6 +67,9 @@ const PHYSICAL_SPECULAR_MAPS=[['specularIntensityMap','specularIntensityTexture'
 // color-map channel/transform keys into a masked shadow binding.
 const opacityFields=values=>Object.fromEntries(['baseColorTexture','alphaTexture']
   .filter(key=>values?.[key]!==undefined).map(key=>[key,values[key]]));
+// Only a discard can make color or opacity affect the depth pass. Keep the
+// full material on the color path, including texture updates and callbacks.
+const shadowUsesAlpha=desc=>desc.options.alphaMode!=='OPAQUE'||desc.options.alphaTest||desc.hashedAlphaKind;
 const DEPTH=['never','always','less','less-equal','equal','greater-equal','greater','not-equal'];
 // Source renderable family -> native primitive topology. LineLoop is excluded:
 // the r186 WebGPU renderer reports it and draws nothing (see render traversal).
@@ -206,6 +209,7 @@ export async function createGpuThreeScene(device,scene,{
   let hashedAlphaTaaActive=hashedAlphaEnabled&&renderOptions.visualQuality?.taaEnabled!==false;
   let lastHashedAlphaStats=hashedAlphaEnabled?Object.freeze({hashedAlphaMaskDraws:0,hashedAlphaBimodalDraws:0}):null;
   const shadowApi=(shadowEnabled||hashedAlphaEnabled)?await import('./three_shadows.mjs'):null;
+  const shadowPalette=shadowEnabled&&renderOptions.fixedMaterials?.length?{}:undefined;
   const hashedAlphaKindOf=(m,taaOn=hashedAlphaTaaActive)=>{
     if(!hashedAlphaEnabled||!shadowApi||!m)return null;
     const cls=shadowApi.classifyHashedAlphaMaterial(m,three,{
@@ -1689,6 +1693,7 @@ export async function createGpuThreeScene(device,scene,{
           if(available<1)fail('LIMIT','Shadow replacement exceeds the old-plus-new GPU budget');
           const effectiveCsm3Size=prepStagingPlan?.mapSize&&Number.isSafeInteger(prepStagingPlan.mapSize)&&prepStagingPlan.mapSize>=64&&prepStagingPlan.mapSize<=4096?prepStagingPlan.mapSize:shadowCsm3Size;
           nextShadow=await shadowApi.createGpuThreeShadow(device,selected,{three,maxBytes:available,clipping:clippingEnabled,maxClippingPlanes,textureTransforms,alphaMaps,alphaTextureComponent:programRoute()?'g':'r',
+            casterLayouts:shadowPalette?.layouts,
             ...(shadowSpotLayers?{spotLayers:true}:{}),
             ...(shadowFilter!=='vogel5'?{filter:shadowFilter}:{}),...(shadowTexelSnap?{texelSnap:true}:{}),...(shadowStaticCache?{staticCache:true}:{}),
             ...(shadowCsm3?{csm3:true,csm3Size:effectiveCsm3Size,csm3Lambda:shadowCsm3Lambda,csm3LightSize:shadowCsm3LightSize,csm3Temporal:shadowCsm3Temporal,csm3MaxDistance:shadowCsm3MaxDistance}:{}),
@@ -1706,18 +1711,19 @@ export async function createGpuThreeScene(device,scene,{
           let caster=nextShadow===shadowOwner?casters.get(entry):null;
           if(!caster||caster.disposed){
             const gpu=entry.deformation?.deformer??geometries.get(entry.geometry);
+            const coverage=shadowUsesAlpha(item.desc);
             const surface=entry.deformation?{indices:entry.deformation.surface.indices,
-              texCoords:entry.deformation.surface.texCoords,
-              vertexColors:options.vertexColors?entry.deformation.surface.vertexColors:null}:{};
-            const baseChannels=textureTransforms?opacityFields(options.mapChannels):{};
+              texCoords:coverage?entry.deformation.surface.texCoords:null,
+              vertexColors:coverage&&options.vertexColors?entry.deformation.surface.vertexColors:null}:{};
+            const baseChannels=coverage&&textureTransforms?opacityFields(options.mapChannels):{};
             const depth={...(textureTransforms?{mapChannels:baseChannels}:{}),shading:'unlit',alphaMode:options.alphaMode,alphaCutoff:options.alphaCutoff,alphaTest:options.alphaTest,
-              vertexColors:options.vertexColors,baseColor:values.baseColor,
+              vertexColors:coverage?options.vertexColors:false,baseColor:values.baseColor,
               // Native source profile: explicit shadowSide, otherwise reversed
               // material side, matching the retained WebGL depth-map default.
               side:['front','back','double'][materialState(item.material).shadowSide??[1,0,2][materialState(item.material).side]],
-              ...opacityFields(options),
+              ...(coverage?opacityFields(options):{}),
               ...(values.uvTransform?{uvTransform:values.uvTransform}:{}),...surface,
-              ...(textureTransforms&&entry.deformation?uvApi.threeDeformedMapCoordinates(baseChannels,entry.deformation.surface):{}),
+              ...(coverage&&textureTransforms&&entry.deformation?uvApi.threeDeformedMapCoordinates(baseChannels,entry.deformation.surface):{}),
               ...(entry.instanceSource?{instances:instances.get(entry.instanceSource)}:{})};
             caster=await Promise.race([nextShadow.addMesh(gpu,depth),stopped]);createdCasters.push(caster);live();
           }
@@ -2954,7 +2960,7 @@ export async function createGpuThreeScene(device,scene,{
           if(item.shadowPass)shadowDraws.push({mesh:casters.get(item.bindings[i]),...common,baseColor:values.baseColor,
             ...(shadowOwner?.csm3Active||shadowSpotLayers?{casterKey:item.object,casterSubKey:`${i}:${first}:${count}`,worldSphere:objectWorldSphere(item.object,shadowSpotLayers),neverPromote:Boolean(item.object.isSkinnedMesh||item.object.isInstancedMesh||item.object.morphTargetInfluences?.length||item.bindings[i].deformation)}:{}),
             ...(hk&&hashedAlphaEnabled&&options.taaEnabled!==false&&hashedAlphaTaaActive?{hashedAlpha:true}:{}),
-            ...(textureTransforms?{mapTransforms:opacityFields(values.mapTransforms)}:{}),
+            ...(textureTransforms&&shadowUsesAlpha(item.desc[i])?{mapTransforms:opacityFields(values.mapTransforms)}:{}),
             ...(clipped?{clippingPlanes:clipped.clipShadows?clipped.clippingPlanes:[],clipIntersection:clipped.clipIntersection}:{}),
             ...(values.uvTransform?{uvTransform:values.uvTransform}:{}),
             ...(values.alphaCutoff!==undefined?{alphaCutoff:values.alphaCutoff}:{})});
@@ -3563,7 +3569,7 @@ export async function createGpuThreeScene(device,scene,{
     // Source validation precedes even the renderer's uniform allocation.
     signal?.addEventListener('abort',onAbort,{once:true});if(signal?.aborted)onAbort();live();
     scanWithShadowRoute();
-    const construction=createGpuAnimationRenderer(device,{...renderOptions,textureTransforms,alphaMaps,alphaTextureComponent:programRoute()?'g':'r',clipping:clippingEnabled,...(backgroundEnabled?{format:renderOptions.format??'rgba8unorm',sampleCount:renderOptions.sampleCount??1}:{}),...(shadowEnabled?{shadows:true,...(shadowCsm3?{shadowMode:'csm3'}:shadowSpotLayers?{shadowMode:'spots'}:{})}:{}),...(environmentEnabled?{environment:true}:{}),...(fogEnabled?{fog:true}:{}),indirectLights:true,threeLights:true,maxMeshes:2*maxBindings}).then(value=>{
+    const construction=createGpuAnimationRenderer(device,{...renderOptions,shadowPalette,textureTransforms,alphaMaps,alphaTextureComponent:programRoute()?'g':'r',clipping:clippingEnabled,...(backgroundEnabled?{format:renderOptions.format??'rgba8unorm',sampleCount:renderOptions.sampleCount??1}:{}),...(shadowEnabled?{shadows:true,...(shadowCsm3?{shadowMode:'csm3'}:shadowSpotLayers?{shadowMode:'spots'}:{})}:{}),...(environmentEnabled?{environment:true}:{}),...(fogEnabled?{fog:true}:{}),indirectLights:true,threeLights:true,maxMeshes:2*maxBindings}).then(value=>{
       if(disposed||terminal){value.dispose();throw terminal??new ThreeSceneError('DISPOSED','Source scene is disposed');}
       renderer=shadowEnabled?shadowApi.withThreeShadowReceivers(value,renderOptions.maxDraws??1024):value;
       if(environmentEnabled)renderer=environmentApi.withThreeEnvironmentReceivers(renderer,renderOptions.maxDraws??1024);

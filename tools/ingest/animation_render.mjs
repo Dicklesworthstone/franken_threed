@@ -1666,6 +1666,8 @@ export async function createGpuAnimationRenderer(
     renderBundles = false,
     deferDrawArena = false,
     fixedMaterials = [],
+    shadowPalette,
+    casterLayouts,
     preparedPrograms = [],
     maxRenderBundles = 4,
     maxDraws = 1024,
@@ -2383,7 +2385,9 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
     const created = [];
     // The determinant can still change per draw. Blend and side are captured
     // at registration and a changed material must request a different key.
-    const windings = opaqueFront ? ["ccw", "cw"] : lit ? ["ccw", "cw", "none", "none-cw"] : ["ccw", "cw", "none"];
+    // A back-side depth key is never selected by a double-sided draw.
+    const windings = opaqueFront || (format === null && backSide) ? ["ccw", "cw"]
+      : lit ? ["ccw", "cw", "none", "none-cw"] : ["ccw", "cw", "none"];
     for (const blend of blendModes)
       for (const winding of windings) {
         const key = `${variantKey}/${blend}:${winding}`;
@@ -2429,14 +2433,19 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
               multisample: { count: sampleCount },
             })
             .then((pipeline) => {
-              live();
               if (motionLocations) motionPipelines.add(pipeline);
-              pipelines.set(key, pipeline);
+              return [key, pipeline];
             }),
         );
       }
     shaderSources.set(variantKey, {vertex: code, fragment: code});
     return Promise.all(created);
+  }
+  // A failed prediction may outlive its retry. Publish the complete set only
+  // after every winding and both device error scopes have succeeded.
+  function publishPipelines([entries]) {
+    live();
+    for (const [key, pipeline] of entries) pipelines.set(key, pipeline);
   }
   // The pipeline needs only the layouts. Allocate light data and bind groups
   // on the first real lit registration, including after a program-only start.
@@ -2537,7 +2546,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
       });
     }
     const built = scoped(device, () => compilePipelines(variant));
-    const ready = Promise.race([Promise.all([built.value, built.errors]), stopped]);
+    const ready = Promise.race([Promise.all([built.value, built.errors]), stopped]).then(publishPipelines);
     const entry = {ready, predict};
     variants.set(variant, entry);
     ready.then(() => { entry.predict = false; }, () => variants.delete(variant));
@@ -2579,6 +2588,9 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
     const colorSize = fixedMaterials.some(m => m.vertexColors) ? 3 : 0;
     if (colorSize) layouts.push({arrayStride: 12, stepMode: "vertex",
       attributes: [{shaderLocation: 4, offset: 0, format: "float32x3"}]});
+    // Share descriptors only. The depth owner supplies its own attachments,
+    // bindings and error scopes and still requires a complete layout match.
+    if (shadowPalette) shadowPalette.layouts = layouts;
     const prepared = scoped(device, createLightingLayouts);
     prepared.errors.then(() => {
       if (disposed || terminal || lightingLayouts || !fixedMaterials.length || geometryLayoutIds.size >= maxMeshes) return;
@@ -2664,8 +2676,14 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
       // wait for the retained source program's typed fragment pipeline.
       return colorTarget.integer ? [] : compilePipelines("plain");
     });
-    await Promise.race([Promise.all([initialized.value, initialized.errors]), lost]);
-    live();
+    publishPipelines(await Promise.race([Promise.all([initialized.value, initialized.errors]), lost]));
+    if (format === null && casterLayouts) {
+      // Default source front faces cast with reversed culling. Alpha-tested
+      // textures, vertex colors, instances and explicit sides keep their keys.
+      const geometry = {layouts: casterLayouts, signature: JSON.stringify(casterLayouts),
+        channels: {normal: true, tangent: false, uv: true}};
+      ensureVariant("back-color" + geometryVariant(geometry, false, null, true), true).catch(() => {});
+    }
     if (renderBundles) bundleCache = createAnimationRenderBundleCache(device, {
       format, colorFormats, depthFormat, sampleCount, bindGroup, stride, instancing,
       maxBundles: maxRenderBundles, maxDraws, label: `${label}/bundle`,

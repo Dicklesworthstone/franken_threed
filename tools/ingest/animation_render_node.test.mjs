@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {createGpuAnimationRenderer} from './animation_render.mjs';
 import {createAnimationRenderBundleCache} from './animation_render_bundles.mjs';
-import {createGpuBufferGeometry, createGpuProgramGeometry} from './gpu_buffer_geometry.mjs';
+import {bufferGeometrySnapshot, createGpuBufferGeometry, createGpuProgramGeometry} from './gpu_buffer_geometry.mjs';
 import {createGpuCompute} from './gpu_compute.mjs';
 import {geometryDevice} from './fixtures/gpu_geometry_device.mjs';
 
@@ -82,6 +82,41 @@ test(`prepared programs predict fixed palette layouts without binding unused str
   await add(true);
   assert.equal(lit().length,registered+2,'RGBA must miss the predicted RGB layout');
   assert.equal(lit().at(-1).vertex.buffers[3].attributes[0].format,'float32x4');
+  assert.deepEqual(d.scopes,[]);
+});
+
+test('failed caster prediction cannot publish a late winding over a shared retry',async t=>{
+  const d=geometryDevice(),s=source();
+  s.attributes.normal=attribute(new Float32Array(9),3);
+  s.attributes.uv=attribute(new Float32Array(6),2);
+  const gpu=createGpuBufferGeometry(d,s);
+  const compile=d.createRenderPipelineAsync;
+  let failFirst,completeLate,attempts=0;
+  d.createRenderPipelineAsync=desc=>{
+    if(!desc.label.includes('/back-color'))return compile(desc);
+    if(++attempts===1)return new Promise((_,reject)=>{failFirst=reject;});
+    if(attempts===2)return new Promise(resolve=>{completeLate=()=>resolve({...desc,stale:true});});
+    return compile(desc);
+  };
+  const r=await createGpuAnimationRenderer(d,{format:null,depthFormat:'depth32float',
+    casterLayouts:bufferGeometrySnapshot(gpu,d).layouts});
+  t.after(()=>{r.dispose();gpu.dispose();});
+  assert.equal(attempts,2);
+  const add=()=>r.addMesh(gpu,{side:'back',vertexColors:false});
+  const both=Promise.all([add(),add()]);
+  failFirst(new Error('prediction rejected'));
+  const [a,b]=await both;
+  assert.equal(attempts,4);
+  completeLate();
+  await new Promise(resolve=>setImmediate(resolve));
+  const reflected=I();reflected[0]=-1;
+  r.render({depthView:{},viewProjection:I(),draws:[a,{mesh:b,worldMatrix:reflected}]});
+  const used=d.snapshots.at(-1).map(draw=>draw.pipeline);
+  assert.deepEqual(used.map(p=>p.primitive.frontFace),['ccw','cw']);
+  assert.ok(used.every(p=>p.primitive.cullMode==='front'&&!p.stale));
+  s.attributes.color=attribute(new Float32Array(12),4);
+  gpu.update();await add();
+  assert.equal(attempts,6,'different layout must compile its own pair');
   assert.deepEqual(d.scopes,[]);
 });
 

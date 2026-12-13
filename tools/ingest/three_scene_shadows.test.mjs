@@ -7,7 +7,8 @@ import test from 'node:test';
 import fs from 'node:fs/promises';
 const key='__f3d_scene_shadow_integration__';
 const data=text=>'data:text/javascript;base64,'+Buffer.from(text).toString('base64');
-const stub=data(`export {createThreeTextureBindings} from ${JSON.stringify(new URL('./three_textures.mjs',import.meta.url).href)};\n`+['createGpuAnimationRenderer','createGpuBufferGeometry','bufferGeometrySnapshot',
+const stub=data(`export {createThreeTextureBindings} from ${JSON.stringify(new URL('./three_textures.mjs',import.meta.url).href)};
+  export * from ${JSON.stringify(new URL('./gpu_buffer_geometry.mjs',import.meta.url).href)};\n`+['createGpuAnimationRenderer','createGpuBufferGeometry','bufferGeometrySnapshot',
   'createGpuInstanceAttributes','instanceAttributesSnapshot','inspectInstanceAttributes','createGpuThreeTextures',
   'hasThreeDeformation','inspectThreeDeformation','createGpuThreeDeformation','updateGpuThreeDeformations',
   'createGpuAnimationShadowMap'].map(name=>`export const ${name}=(...a)=>globalThis.${key}.${name}(...a);`).join('\n'));
@@ -20,6 +21,7 @@ for(const path of ['animation_render','gpu_buffer_geometry','three_textures','th
 }
 assert.ok(source.includes("'./three_shadows.mjs'"));
 source=source.replace("'./three_shadows.mjs'",JSON.stringify(data(shadowSource)));
+source=source.replaceAll(/'\.\/[\w-]+\.mjs'/g,path=>JSON.stringify(new URL(path.slice(1,-1),import.meta.url).href));
 const {createGpuThreeScene}=await import(data(source));
 const identity=()=>[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1];
 class Matrix4 {
@@ -49,7 +51,7 @@ class Object3D extends Events {
   updateMatrixWorld(){this.worldUpdates=(this.worldUpdates??0)+1;}
   onBeforeRender(){}onAfterRender(){}onBeforeShadow(){}onAfterShadow(){}
 }
-class Scene extends Object3D {fog=null;environment=null;background=null;overrideMaterial=null;}
+class Scene extends Object3D {isScene=true;fog=null;environment=null;background=null;overrideMaterial=null;}
 class Camera extends Object3D {projectionMatrix=new Matrix4();matrixWorldInverse=new Matrix4();coordinateSystem=2000;isPerspectiveCamera=true;}
 class BufferAttribute {constructor(array,itemSize){this.array=array;this.itemSize=itemSize;this.count=array.length/itemSize;}onUploadCallback(){}}
 class InterleavedBuffer {onUploadCallback(){}}
@@ -191,6 +193,24 @@ test('spot lights retain the source shadow camera and WebGL clip-depth conversio
   const h=setup();h.scene.remove(h.light);h.light=new SpotLight();h.light.castShadow=true;h.scene.add(h.light);
   const b=await h.create();h.render(b);assert.equal(h.calls('depth')[0].viewProjection[10],0.5);
   assert.equal(h.light.shadow.updates,1);b.dispose();
+});
+test('opaque casters share depth inputs until alpha testing makes texture and color observable',async()=>{
+  const h=setup(),m=h.receiver.material;
+  h.receiver.castShadow=true;
+  m.map=new Texture();m.vertexColors=true;
+  const b=await h.create();
+  h.render(b);
+  const depth=()=>h.calls('depth').at(-1).draws[0].mesh.options;
+  const color=h.calls('color').at(-1).draws[0].mesh.options;
+  assert.ok(color.baseColorTexture);assert.equal(color.vertexColors,true);
+  assert.equal(depth().baseColorTexture,undefined);assert.equal(depth().vertexColors,false);
+  assert.ok(h.calls('textures').at(-1).includes(m.map));
+  m.alphaTest=0.25;
+  assert.throws(()=>h.render(b),{code:'THREE_SCENE_PREPARE'});
+  await b.prepare();h.render(b);
+  assert.ok(depth().baseColorTexture);assert.equal(depth().vertexColors,true);
+  assert.equal(h.calls('depth').at(-1).draws[0].alphaCutoff,0.25);
+  b.dispose();
 });
 test('alpha-masked caster textures and mutable alpha/UV parameters reach depth draws',async()=>{
   const h=setup(),m=new MeshPhongMaterial(),tex=new Texture();m.alphaTest=0.3;m.map=tex;m.normalMap=tex;
