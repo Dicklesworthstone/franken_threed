@@ -119,6 +119,19 @@ function studioFixture() {
   return {f, compute, intermediateViews: () => intermediateViews};
 }
 
+test('HDR programs use the active raster and keep explicit viewports at native scale', async () => {
+  const {f} = studioFixture();
+  const owner = await make(f, {visualPreset: 'studio', renderScale: 0.5});
+  const full = {viewportSize: [16, 8]};
+  owner.render(null, full);
+  assert.deepEqual(f.sceneFrames[0].frame.targetSize, [8, 4, 8, 4]);
+  assert.equal(full.targetSize, undefined);
+  owner.render(null, {viewport: [2, 1, 12, 6, 0, 1], viewportSize: [12, 6]});
+  assert.deepEqual(f.sceneFrames[1].frame.targetSize, [16, 8, 12, 6]);
+  await owner.whenIdle();
+  owner.dispose();
+});
+
 test('studio reuses intermediate bindings and submits visual, bloom, exposure and output together', async () => {
   const {f, compute, intermediateViews} = studioFixture();
   const {calls} = f;

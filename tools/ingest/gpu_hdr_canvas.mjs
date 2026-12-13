@@ -391,6 +391,14 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
             const scaledSceneFrame = useSubNative
               ? {...sceneFrame, viewport: [0, 0, activeW, activeH, 0, 1], scissor: [0, 0, activeW, activeH]}
               : sceneFrame;
+            // WebGL programs need the active raster height for gl_FragCoord
+            // and the viewport extent for point sprites. Both scene phases
+            // see the same dimensions, even when HDR renders below canvas size.
+            if (sceneFrame.viewportSize) {
+              scaledSceneFrame.targetSize = useSubNative
+                ? [activeW, activeH, activeW, activeH]
+                : [activeW, activeH, ...sceneFrame.viewportSize];
+            }
             let taaJitter = null;
             if (activeVisualPipeline && canJitterProjection) {
               const [jx, jy] = activeVisualPipeline.jitterForFrame(visualFrameIndex);

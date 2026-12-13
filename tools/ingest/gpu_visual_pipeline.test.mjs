@@ -123,6 +123,19 @@ for (const backend of ['WebGL', 'WebGPU']) for (const visualPreset of ['studio',
         const scene = new T.Scene(), camera = new T.PerspectiveCamera(55, 1, .1, 100);
         scene.add(new T.Mesh(new T.BoxGeometry(), new T.MeshStandardMaterial()));
         camera.position.z = 3;
+        if (spotCase === 'fragCoord') {
+          renderer.setSize(64, 48, false);
+          renderer.setViewport(0, 8, 64, 32);
+          const quad = scene.children[0];
+          quad.geometry = new T.PlaneGeometry(2, 2);
+          quad.material = new T.ShaderMaterial({
+            vertexShader: 'void main() { gl_Position = vec4(position.xy, 0.0, 1.0); }',
+            fragmentShader: 'void main() { gl_FragColor = gl_FragCoord.y > 24.0 ? vec4(1.,0.,0.,1.) : vec4(0.,0.,1.,1.); }',
+          });
+          renderer.render(scene, camera);
+          await renderer.waitForGPU();
+          return;
+        }
         if (spotCase === 'contact') {
           const point = new T.PointLight(0xff8800, 3), spot = new T.SpotLight(0x0088ff, 4);
           const hidden = new T.DirectionalLight();
@@ -491,6 +504,12 @@ for (const backend of ['WebGL', 'WebGPU']) for (const visualPreset of ['studio',
             image = ctx.getImageData(0, 0, 64, 64).data;
             canvas = null;
           };
+          if (${webgl}) {
+            await app.start(null, null, 0, false, 'fragCoord');
+            const top = (20 * 64 + 32) * 4, bottom = (28 * 64 + 32) * 4;
+            if (!image || image[top] <= image[top + 2] || image[bottom + 2] <= image[bottom])
+              throw new Error('gl_FragCoord must use the resized drawing buffer and bottom-left origin');
+          }
           for (const distant of [false, true]) for (const n of (distant ? [8, 9, -1] : [8, 9, 64, -1])) {
             image = null;
             await app.start(null, null, n, distant);
