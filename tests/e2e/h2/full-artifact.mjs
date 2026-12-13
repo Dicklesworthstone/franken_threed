@@ -1,0 +1,1065 @@
+#!/usr/bin/env node
+/**
+ * Live Chrome/Safari WebGPU E2E Proof for H2 (`webgl_marchingcubes.html`) Full Artifact
+ * (F3D-11.2 + F3D-09.3 — First Product Gate & Complete Material/Control/Export Closure).
+ *
+ * 1. Builds the UNMODIFIED upstream `upstream/three.js/examples/webgl_marchingcubes.html`
+ *    via `buildApplication(..., { routeWebGLRenderer: true, specializeNumeric: true })`.
+ * 2. Anti-cheat renamed/reordered copy test: builds a copy with a different filename and
+ *    renamed identifiers/declarations, asserting identical routing & MarchingCubes Wasm
+ *    specialization reports (zero example-name or identifier cheating).
+ * 3. Boots the emitted candidate H2 artifact in real headless Chrome WebGPU (with ZERO
+ *    modifications to the emitted JS/Wasm chunks), proving at the hardware API boundary:
+ *      - `webgl`/`webgl2` context requests === 0, `webgpu` context requests >= 1
+ *      - Sweeps ALL 13 lil-GUI materials (`shiny`, `chrome`, `liquid`, `matte`, `flat`,
+ *        `textured`, `colors`, `multiColors`, `plastic`, `toon1`, `toon2`, `hatching`, `dotted`)
+ *        including all 4 legacy `ShaderMaterial` variants, reading back live GPU pixels and
+ *        asserting 0 WebGPU validation errors, 0 JS errors, and non-empty distinct renders.
+ *      - Sweeps simulation controls (`resolution`, `isolation`, `numBlobs`, `floor`, `wallx`, `wallz`).
+ * 4. Post-update CPU observation & semantic exporter parity (`GLTFExporter` & `OBJExporter`):
+ *    verifies `geometry.attributes.position.array`, `normal.array`, `color.array`, `drawRange`,
+ *    `matrixWorld`, and exported glTF/OBJ outputs from the specialized MarchingCubes module match
+ *    unmodified upstream r186 MarchingCubes at the same logical frame.
+ *
+ * Archives structured evidence under `evidence/11.2/`.
+ *
+ * Usage: node tests/e2e/h2/full-artifact.mjs [chrome|safari]
+ */
+
+import assert from 'node:assert/strict';
+import { execFileSync, spawn } from 'node:child_process';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { buildApplication } from '../../../tools/ingest/build_application.mjs';
+import { specializeMarchingCubesModule } from '../../../tools/ingest/marching_cubes_specialization.mjs';
+
+const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(SCRIPT_DIR, '../../..');
+const UPSTREAM_DIR = path.join(REPO_ROOT, 'upstream/three.js');
+const H2_ENTRY = path.join(UPSTREAM_DIR, 'examples/webgl_marchingcubes.html');
+const BROWSER = process.argv.includes('safari') ? 'safari' : 'chrome';
+const EVIDENCE_DIR = path.resolve(process.env.F3D_EVIDENCE_DIR || path.join(REPO_ROOT, 'evidence'), '11.2');
+fs.mkdirSync(EVIDENCE_DIR, { recursive: true });
+
+const ALL_H2_MATERIALS = [
+  'shiny', 'chrome', 'liquid', 'matte', 'flat', 'textured',
+  'colors', 'multiColors', 'plastic', 'toon1', 'toon2', 'hatching', 'dotted',
+];
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.wasm': 'application/wasm',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.png': 'image/png',
+  '.ico': 'image/x-icon',
+};
+
+function findChromeBinary() {
+  const candidates = [
+    process.env.CHROME_BIN,
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    '/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary',
+    '/Applications/Chromium.app/Contents/MacOS/Chromium',
+  ].filter(Boolean);
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+  throw new Error('Could not locate Chrome binary (set CHROME_BIN)');
+}
+
+function summarizeBuildReport(res) {
+  const mc = res.numericSpecialization?.libraryKernels?.marchingCubes ?? null;
+  return {
+    routed: Boolean(res.rendererRoute?.routed),
+    routeReason: res.rendererRoute?.reason ?? null,
+    targets: (res.rendererRoute?.targets ?? []).map((t) => t.exportName),
+    exactSites: res.rendererRoute?.exactConstructionSites?.length ?? 0,
+    emittedCount: res.emittedFiles?.length ?? 0,
+    marchingCubes: mc ? {
+      compiledAddons: mc.compiledAddons,
+      compiledFieldKernels: mc.compiledFieldKernels,
+      compiledBallLoops: mc.compiledBallLoops,
+      compiledBallBatch: Boolean(mc.modules?.[0]?.compiledBallBatch),
+      wasmBytes: mc.modules?.[0]?.wasmBytes ?? 0,
+    } : null,
+  };
+}
+
+/**
+ * Creates a renamed/reordered copy of H2 inside a temp directory under `examples/`
+ * (never touching `upstream/three.js/`) to prove the compiler uses source semantics
+ * rather than example filenames or identifier names.
+ */
+function buildRenamedH2Source(originalHtml) {
+  let renamed = originalHtml
+    .replace(/<title>[^<]*<\/title>/, '<title>Renamed Metaball IsoSurface App</title>')
+    .replace(/\beffectController\b/g, 'simControlBag')
+    .replace(/\bupdateCubes\b/g, 'rebuildIsoField')
+    .replace(/\bgenerateMaterials\b/g, 'createSurfaceTable')
+    .replace(/\bcreateShaderMaterial\b/g, 'buildCustomToonMat')
+    .replace(/\bcurrent_material\b/g, 'activeSurfaceKey')
+    .replace(/\bnumblobs\b/g, 'metaballCount')
+    .replace(/\beffect\b/g, 'isoMesh')
+    .replace(/\bsetupGui\b/g, 'initControlPanel');
+  return renamed;
+}
+
+/**
+ * Read-only instrumentation script injected into `<head>` ONLY by the test HTTP server
+ * when loading the emitted H2 HTML in Chrome. Leaves emitted JS/Wasm chunks byte-for-byte
+ * intact, observes hardware WebGPU vs WebGL context calls, captures rendered frames via
+ * `getCurrentTexture` + `queue.submit`, drives the real lil-GUI buttons/inputs, and posts
+ * a structured JSON report back to Node.
+ */
+function buildHarnessScript(mode) {
+  return `<script>
+(() => {
+  const MODE = ${JSON.stringify(mode)};
+  const GRID_W = 48;
+  const GRID_H = 32;
+  const obs = {
+    mode: MODE,
+    webgpuContextCalls: 0,
+    webglContextCalls: 0,
+    gpuSubmits: 0,
+    gpuRenderPasses: 0,
+    gpuErrors: [],
+    pageErrors: [],
+    consoleErrors: [],
+    scopedGpuErrors: [],
+    device: null,
+    gl: null,
+    canvas: null,
+    curTex: null,
+    curTexCaptured: false,
+    lastFormat: null,
+    captureBuf: null,
+    captureW: 0,
+    captureH: 0,
+    captureBpr: 0,
+    captureMapped: false,
+    wantCapture: false,
+    origCreateEnc: null,
+    origSub: null,
+    origPushScope: null,
+    origPopScope: null,
+    framesRendered: 0,
+  };
+  window.__F3D_H2_OBS__ = obs;
+
+  window.addEventListener('error', (ev) => {
+    obs.pageErrors.push(String(ev.error?.stack ?? ev.message ?? ev));
+  });
+  window.addEventListener('unhandledrejection', (ev) => {
+    obs.pageErrors.push('unhandledrejection: ' + String(ev.reason?.stack ?? ev.reason));
+  });
+  const origConsoleErr = console.error.bind(console);
+  console.error = (...args) => {
+    obs.consoleErrors.push(args.map((a) => String(a)).join(' '));
+    origConsoleErr(...args);
+  };
+
+  // Deterministic clock: stay frozen at 1000ms during boot so async WebGPU init and
+  // sync WebGL2 init start from the EXACT same logical time (t = 0.0 -> step once to t = 0.5).
+  let virtualTimeMs = 1000;
+  let tickPerFrameMs = 0;
+  const origPerfNow = performance.now.bind(performance);
+  performance.now = () => virtualTimeMs;
+  const origRaf = window.requestAnimationFrame.bind(window);
+  window.requestAnimationFrame = (cb) => origRaf(() => {
+    virtualTimeMs += tickPerFrameMs;
+    obs.framesRendered += 1;
+    obs.curTex = null;
+    try {
+      cb(virtualTimeMs);
+    } finally {
+      if (MODE === 'candidate' && obs.wantCapture && obs.curTex && obs.device && !obs.captureMapped && obs.origCreateEnc && obs.origSub) {
+        const w = obs.curTex.width;
+        const h = obs.curTex.height;
+        if (w > 0 && h > 0) {
+          const bpr = Math.ceil((w * 4) / 256) * 256;
+          if (!obs.captureBuf || obs.captureW !== w || obs.captureH !== h) {
+            obs.captureBuf?.destroy?.();
+            obs.captureBuf = obs.device.createBuffer({
+              size: bpr * h,
+              usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+            });
+            obs.captureW = w;
+            obs.captureH = h;
+            obs.captureBpr = bpr;
+          }
+          obs.origPushScope('validation');
+          const enc = obs.origCreateEnc();
+          enc.copyTextureToBuffer(
+            { texture: obs.curTex },
+            { buffer: obs.captureBuf, bytesPerRow: bpr, rowsPerImage: h },
+            [w, h, 1],
+          );
+          obs.origSub([enc.finish()]);
+          obs.origPopScope().then((err) => {
+            if (err) obs.gpuErrors.push('[capture] ' + String(err.message ?? err));
+          });
+          obs.curTexCaptured = true;
+          obs.wantCapture = false;
+        }
+      }
+      obs.curTex = null;
+    }
+  });
+
+  // Intercept GPUAdapter.requestDevice to attach uncapturederror + render-pass/submit counters
+  if (navigator.gpu && GPUAdapter?.prototype?.requestDevice) {
+    const origReq = GPUAdapter.prototype.requestDevice;
+    GPUAdapter.prototype.requestDevice = async function (...args) {
+      const dev = await origReq.apply(this, args);
+      obs.device = dev;
+      dev.addEventListener('uncapturederror', (e) => {
+        obs.gpuErrors.push(String(e.error?.message ?? e.error));
+      });
+      const origPushScope = dev.pushErrorScope.bind(dev);
+      const origPopScope = dev.popErrorScope.bind(dev);
+      obs.origPushScope = origPushScope;
+      obs.origPopScope = origPopScope;
+      dev.popErrorScope = () => origPopScope().then((err) => {
+        if (err) obs.scopedGpuErrors.push(String(err.message ?? err));
+        return err;
+      });
+      const origCreateEnc = dev.createCommandEncoder.bind(dev);
+      obs.origCreateEnc = origCreateEnc;
+      dev.createCommandEncoder = (...eArgs) => {
+        const enc = origCreateEnc(...eArgs);
+        const origBeginRp = enc.beginRenderPass.bind(enc);
+        enc.beginRenderPass = (desc) => {
+          obs.gpuRenderPasses += 1;
+          return origBeginRp(desc);
+        };
+        return enc;
+      };
+      const origSub = dev.queue.submit.bind(dev.queue);
+      obs.origSub = origSub;
+      dev.queue.submit = (cmds) => {
+        obs.gpuSubmits += 1;
+        origSub(cmds);
+      };
+      return dev;
+    };
+  }
+
+  // Intercept canvas.getContext to prove WebGPU vs WebGL route and hook readback
+  const origGetCtx = HTMLCanvasElement.prototype.getContext;
+  HTMLCanvasElement.prototype.getContext = function (type, ...rest) {
+    if (type === 'webgpu') {
+      obs.webgpuContextCalls += 1;
+      obs.canvas = this;
+      const ctx = origGetCtx.call(this, type, ...rest);
+      if (ctx && !ctx.__f3dHooked) {
+        ctx.__f3dHooked = true;
+        const origConfig = ctx.configure.bind(ctx);
+        ctx.configure = (cfg) => origConfig({
+          ...cfg,
+          usage: (cfg.usage ?? GPUTextureUsage.RENDER_ATTACHMENT) | GPUTextureUsage.COPY_SRC,
+        });
+        const origCur = ctx.getCurrentTexture.bind(ctx);
+        ctx.getCurrentTexture = () => {
+          const tex = origCur();
+          obs.curTex = tex;
+          obs.lastFormat = tex?.format ?? obs.lastFormat;
+          return tex;
+        };
+      }
+      return ctx;
+    }
+    if (type === 'webgl' || type === 'webgl2' || type === 'experimental-webgl') {
+      obs.webglContextCalls += 1;
+      obs.canvas = this;
+      if (MODE === 'reference') {
+        const opts = { ...(rest[0] && typeof rest[0] === 'object' ? rest[0] : {}), preserveDrawingBuffer: true };
+        const gl = origGetCtx.call(this, type, opts);
+        obs.gl = gl;
+        return gl;
+      }
+    }
+    return origGetCtx.call(this, type, ...rest);
+  };
+
+  async function waitFrames(n) {
+    const start = obs.framesRendered;
+    const deadline = origPerfNow() + 15000;
+    while (obs.framesRendered - start < n && origPerfNow() < deadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+  }
+
+  function summarizePixels(raw, w, h, bpr, isBgra, flipY) {
+    let litPixels = 0;
+    let sumR = 0, sumG = 0, sumB = 0;
+    let colorfulPixels = 0;
+    let hash = 2166136261 >>> 0;
+    const xEnd = Math.max(Math.floor(w * 0.65), 120);
+    for (let y = 64; y < h; y += 2) {
+      const sy = flipY ? (h - 1 - y) : y;
+      const row = sy * bpr;
+      for (let x = 0; x < xEnd; x += 2) {
+        const o = row + x * 4;
+        const r = isBgra ? raw[o + 2] : raw[o + 0];
+        const g = raw[o + 1];
+        const b = isBgra ? raw[o + 0] : raw[o + 2];
+        sumR += r; sumG += g; sumB += b;
+        if (r > 18 || g > 18 || b > 18) litPixels += 1;
+        if (Math.max(r, g, b) - Math.min(r, g, b) > 20) colorfulPixels += 1;
+        hash = Math.imul(hash ^ ((r & 0xf0) | ((g & 0xf0) << 4) | ((b & 0xf0) << 8)), 16777619) >>> 0;
+      }
+    }
+    // Downsample region [0..xEnd) x [64..h) into a GRID_W x GRID_H RGB thumbnail for ref-vs-cand diffing
+    const grid = new Array(GRID_W * GRID_H * 3);
+    const ySpan = Math.max(1, h - 64);
+    for (let gy = 0; gy < GRID_H; gy++) {
+      const y0 = 64 + Math.floor((gy * ySpan) / GRID_H);
+      const y1 = 64 + Math.max(y0 - 64 + 1, Math.floor(((gy + 1) * ySpan) / GRID_H));
+      for (let gx = 0; gx < GRID_W; gx++) {
+        const x0 = Math.floor((gx * xEnd) / GRID_W);
+        const x1 = Math.max(x0 + 1, Math.floor(((gx + 1) * xEnd) / GRID_W));
+        let sr = 0, sg = 0, sb = 0, n = 0;
+        for (let y = y0; y < y1; y += 2) {
+          const sy = flipY ? (h - 1 - y) : y;
+          const row = sy * bpr;
+          for (let x = x0; x < x1; x += 2) {
+            const o = row + x * 4;
+            sr += isBgra ? raw[o + 2] : raw[o + 0];
+            sg += raw[o + 1];
+            sb += isBgra ? raw[o + 0] : raw[o + 2];
+            n++;
+          }
+        }
+        const gi = (gy * GRID_W + gx) * 3;
+        grid[gi] = Math.round(sr / Math.max(1, n));
+        grid[gi + 1] = Math.round(sg / Math.max(1, n));
+        grid[gi + 2] = Math.round(sb / Math.max(1, n));
+      }
+    }
+    const sampleCount = Math.max(1, Math.ceil((h - 64) / 2) * Math.ceil(xEnd / 2));
+    return {
+      width: w,
+      height: h,
+      litPixels,
+      colorfulPixels,
+      meanRgb: [+(sumR / sampleCount).toFixed(2), +(sumG / sampleCount).toFixed(2), +(sumB / sampleCount).toFixed(2)],
+      signature: hash.toString(16).padStart(8, '0'),
+      grid,
+    };
+  }
+
+  async function captureFrameStats() {
+    if (MODE === 'reference') {
+      await waitFrames(1);
+      const gl = obs.gl;
+      if (!gl || !gl.drawingBufferWidth || !gl.drawingBufferHeight) {
+        return { width: 0, height: 0, litPixels: 0, colorfulPixels: 0, meanRgb: [0, 0, 0], signature: 'empty', grid: [] };
+      }
+      const w = gl.drawingBufferWidth, h = gl.drawingBufferHeight;
+      const raw = new Uint8Array(w * h * 4);
+      gl.finish();
+      gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, raw);
+      return summarizePixels(raw, w, h, w * 4, false, true);
+    }
+    obs.curTexCaptured = false;
+    obs.wantCapture = true;
+    await waitFrames(1);
+    obs.wantCapture = false;
+    if (!obs.curTexCaptured || !obs.device || !obs.captureBuf || obs.captureW === 0 || obs.captureH === 0) {
+      return { width: 0, height: 0, litPixels: 0, colorfulPixels: 0, meanRgb: [0, 0, 0], signature: 'empty', grid: [] };
+    }
+    await obs.device.queue.onSubmittedWorkDone();
+    obs.captureMapped = true;
+    await obs.captureBuf.mapAsync(GPUMapMode.READ);
+    try {
+      const raw = new Uint8Array(obs.captureBuf.getMappedRange());
+      const isBgra = obs.lastFormat === 'bgra8unorm' || obs.lastFormat === 'bgra8unorm-srgb';
+      return summarizePixels(raw, obs.captureW, obs.captureH, obs.captureBpr, isBgra, false);
+    } finally {
+      obs.captureBuf.unmap();
+      obs.captureMapped = false;
+    }
+  }
+
+  window.addEventListener('load', async () => {
+    try {
+      const loadStart = origPerfNow();
+      // Wait for renderer init + GUI buttons + cube map / texture fetches
+      const bootDeadline = loadStart + 20000;
+      const ready = () => document.querySelector('.lil-gui button') &&
+        (MODE === 'reference' ? (obs.webglContextCalls >= 1 && obs.framesRendered >= 3) : obs.gpuSubmits >= 3);
+      while ((!ready() || (origPerfNow() - loadStart) < 500) && origPerfNow() < bootDeadline) {
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      await waitFrames(3);
+      // Advance logical clock by exactly +1000ms ONCE (time = 0.5) so BOTH Reference WebGL2
+      // and Candidate WebGPU render the EXACT same metaball configuration across all 13 materials!
+      virtualTimeMs = 2000;
+      await waitFrames(3);
+
+      const materialsTarget = ${JSON.stringify(ALL_H2_MATERIALS)};
+      const buttons = [...document.querySelectorAll('.lil-gui button')];
+      const byLabel = new Map(buttons.map((btn) => [btn.textContent.trim(), btn]));
+
+      const materialResults = [];
+      for (const matName of materialsTarget) {
+        const btn = byLabel.get(matName);
+        if (!btn) {
+          materialResults.push({ material: matName, foundButton: false, litPixels: 0, grid: [] });
+          continue;
+        }
+        const errBefore = obs.gpuErrors.length + obs.scopedGpuErrors.length + obs.pageErrors.length;
+        const submitsBefore = obs.gpuSubmits;
+        btn.click();
+        await waitFrames(2);
+        const stats = await captureFrameStats();
+        materialResults.push({
+          material: matName,
+          foundButton: true,
+          submitsDelta: obs.gpuSubmits - submitsBefore,
+          newErrors: (obs.gpuErrors.length + obs.scopedGpuErrors.length + obs.pageErrors.length) - errBefore,
+          ...stats,
+        });
+      }
+
+      // Exercise simulation controls (candidate mode) with active clock ticking!
+      const controlResults = [];
+      if (MODE === 'candidate') {
+        tickPerFrameMs = 33.333333;
+        const controllers = [...document.querySelectorAll('.lil-gui .controller')];
+        const findCtrl = (label) => controllers.find((el) => el.querySelector('.name')?.textContent?.trim() === label);
+        for (const [label, kind, val] of [
+          ['resolution', 'number', '36'],
+          ['isolation', 'number', '110'],
+          ['numBlobs', 'number', '16'],
+          ['wallx', 'checkbox', true],
+          ['wallz', 'checkbox', true],
+          ['floor', 'checkbox', false],
+        ]) {
+          const el = findCtrl(label);
+          const inp = el?.querySelector(kind === 'checkbox' ? 'input[type="checkbox"]' : 'input[type="text"], input[type="number"]');
+          if (!inp) {
+            controlResults.push({ control: label, found: false });
+            continue;
+          }
+          const errBefore = obs.gpuErrors.length + obs.scopedGpuErrors.length + obs.pageErrors.length;
+          if (kind === 'checkbox') {
+            if (inp.checked !== val) inp.click();
+          } else {
+            inp.value = val;
+            inp.dispatchEvent(new Event('change', { bubbles: true }));
+            inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+          }
+          await waitFrames(3);
+          const stats = await captureFrameStats();
+          controlResults.push({
+            control: label,
+            found: true,
+            value: val,
+            newErrors: (obs.gpuErrors.length + obs.scopedGpuErrors.length + obs.pageErrors.length) - errBefore,
+            litPixels: stats.litPixels,
+          });
+        }
+      }
+
+      await fetch('/__f3d_h2_report', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          ok: true,
+          mode: MODE,
+          userAgent: navigator.userAgent,
+          webgpuContextCalls: obs.webgpuContextCalls,
+          webglContextCalls: obs.webglContextCalls,
+          gpuSubmits: obs.gpuSubmits,
+          gpuRenderPasses: obs.gpuRenderPasses,
+          framesRendered: obs.framesRendered,
+          gpuErrors: obs.gpuErrors,
+          scopedGpuErrors: obs.scopedGpuErrors,
+          pageErrors: obs.pageErrors,
+          consoleErrors: obs.consoleErrors,
+          materialResults,
+          controlResults,
+        }),
+      });
+    } catch (err) {
+      await fetch('/__f3d_h2_report', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          ok: false,
+          mode: MODE,
+          error: String(err?.stack ?? err),
+          gpuErrors: obs.gpuErrors,
+          scopedGpuErrors: obs.scopedGpuErrors,
+          pageErrors: obs.pageErrors,
+        }),
+      });
+    }
+  });
+})();
+</script>`;
+}
+
+function compareVisualGrids(refSweep, candSweep) {
+  const refByMat = new Map((refSweep.materialResults ?? []).map((m) => [m.material, m]));
+  const rows = [];
+  for (const cm of (candSweep.materialResults ?? [])) {
+    const rm = refByMat.get(cm.material);
+    if (!rm || !rm.grid?.length || !cm.grid?.length || rm.grid.length !== cm.grid.length) {
+      rows.push({ material: cm.material, comparable: false });
+      continue;
+    }
+    const nCells = rm.grid.length / 3;
+    let absSum = 0, sqSum = 0, maxChannelDiff = 0;
+    let inter = 0, union = 0;
+    for (let i = 0; i < nCells; i++) {
+      const o = i * 3;
+      const rr = rm.grid[o], rg = rm.grid[o + 1], rb = rm.grid[o + 2];
+      const cr = cm.grid[o], cg = cm.grid[o + 1], cb = cm.grid[o + 2];
+      const dr = rr - cr, dg = rg - cg, db = rb - cb;
+      const ad = Math.max(Math.abs(dr), Math.abs(dg), Math.abs(db));
+      if (ad > maxChannelDiff) maxChannelDiff = ad;
+      absSum += Math.abs(dr) + Math.abs(dg) + Math.abs(db);
+      sqSum += dr * dr + dg * dg + db * db;
+      const rLit = rr > 18 || rg > 18 || rb > 18;
+      const cLit = cr > 18 || cg > 18 || cb > 18;
+      if (rLit && cLit) inter++;
+      if (rLit || cLit) union++;
+    }
+    const mae = +(absSum / (nCells * 3)).toFixed(2);
+    const rmse = +(Math.sqrt(sqSum / (nCells * 3))).toFixed(2);
+    const silhouetteIoU = +(union > 0 ? inter / union : 1).toFixed(4);
+    rows.push({
+      material: cm.material,
+      comparable: true,
+      mae,
+      rmse,
+      maxChannelDiff,
+      silhouetteIoU,
+      refSignature: rm.signature,
+      candSignature: cm.signature,
+      refMeanRgb: rm.meanRgb,
+      candMeanRgb: cm.meanRgb,
+      refLitPixels: rm.litPixels,
+      candLitPixels: cm.litPixels,
+    });
+  }
+  return rows;
+}
+
+/**
+ * Runs post-update CPU observation & semantic GLTFExporter / OBJExporter comparison
+ * between the specialized MarchingCubes candidate module and unmodified upstream r186
+ * MarchingCubes in Chrome at the exact same logical H2 animation frame (`t = 0.75`).
+ */
+async function runPostUpdateExportComparison(browser) {
+  const rawMcSrc = fs.readFileSync(path.join(UPSTREAM_DIR, 'examples/jsm/objects/MarchingCubes.js'), 'utf8');
+  const specializedMc = specializeMarchingCubesModule(rawMcSrc, {
+    runtimeModule: '/tools/ingest/marching_cubes_adapter.mjs',
+  });
+  assert.equal(specializedMc.changed, true, 'specializeMarchingCubesModule must specialize pinned MarchingCubes.js');
+
+  const pageHtml = `<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>H2 Post-Update Export & CPU Observation Parity</title>
+<script type="importmap">
+{
+  "imports": {
+    "three": "/upstream/three.js/build/three.module.js",
+    "three/addons/": "/upstream/three.js/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<script type="module">
+import * as THREE from 'three';
+import { MarchingCubes as UpstreamMC } from 'three/addons/objects/MarchingCubes.js';
+import { MarchingCubes as CandidateMC } from '/__candidate_mc.mjs';
+import { GLTFExporter } from 'three/addons/exporters/GLTFExporter.js';
+import { OBJExporter } from 'three/addons/exporters/OBJExporter.js';
+
+function stepH2(mc, time, numblobs, multiColors) {
+  mc.reset();
+  const rainbow = [
+    new THREE.Color(0xff0000), new THREE.Color(0xffbb00), new THREE.Color(0xffff00),
+    new THREE.Color(0x00ff00), new THREE.Color(0x0000ff), new THREE.Color(0x9400bd), new THREE.Color(0xc800eb),
+  ];
+  const subtract = 12;
+  const strength = 1.2 / ((Math.sqrt(numblobs) - 1) / 4 + 1);
+  for (let i = 0; i < numblobs; i++) {
+    const bx = Math.sin(i + 1.26 * time * (1.03 + 0.5 * Math.cos(0.21 * i))) * 0.27 + 0.5;
+    const by = Math.abs(Math.cos(i + 1.12 * time * Math.cos(1.22 + 0.1424 * i))) * 0.77;
+    const bz = Math.cos(i + 1.32 * time * 0.1 * Math.sin(0.92 + 0.53 * i)) * 0.27 + 0.5;
+    if (multiColors) mc.addBall(bx, by, bz, strength, subtract, rainbow[i % 7]);
+    else mc.addBall(bx, by, bz, strength, subtract);
+  }
+  mc.addPlaneY(2, 12);
+  mc.addPlaneZ(2, 12);
+  mc.update();
+}
+
+async function exportGltfJson(obj) {
+  const exporter = new GLTFExporter();
+  return new Promise((resolve, reject) => {
+    exporter.parse(obj, resolve, reject, { binary: false });
+  });
+}
+
+async function run() {
+  const mat = new THREE.MeshPhongMaterial({ vertexColors: true });
+  const refMc = new UpstreamMC(28, mat, true, true, 100000);
+  const candMc = new CandidateMC(28, mat, true, true, 100000);
+  for (const mc of [refMc, candMc]) {
+    mc.isolation = 80;
+    mc.position.set(12, -5, 7);
+    mc.rotation.set(0.2, 0.4, 0.1);
+    mc.scale.set(700, 700, 700);
+    mc.enableUvs = true;
+    mc.enableColors = true;
+    mc.updateMatrixWorld(true);
+  }
+
+  // Run 4 frames of animation up to logical frame t = 0.75
+  for (const t of [0.1, 0.3, 0.5, 0.75]) {
+    stepH2(refMc, t, 10, true);
+    stepH2(candMc, t, 10, true);
+  }
+
+  const refCount = refMc.geometry.drawRange.count;
+  const candCount = candMc.geometry.drawRange.count;
+  const refPos = refMc.geometry.attributes.position.array;
+  const candPos = candMc.geometry.attributes.position.array;
+  const refNorm = refMc.geometry.attributes.normal.array;
+  const candNorm = candMc.geometry.attributes.normal.array;
+  const refCol = refMc.geometry.attributes.color.array;
+  const candCol = candMc.geometry.attributes.color.array;
+  const refUv = refMc.geometry.attributes.uv.array;
+  const candUv = candMc.geometry.attributes.uv.array;
+
+  let maxPosDelta = 0, maxNormDelta = 0, maxColDelta = 0, maxUvDelta = 0, maxMatDelta = 0;
+  const floats = Math.min(refCount, candCount) * 3;
+  for (let i = 0; i < floats; i++) {
+    const dp = Math.abs(refPos[i] - candPos[i]); if (dp > maxPosDelta) maxPosDelta = dp;
+    const dn = Math.abs(refNorm[i] - candNorm[i]); if (dn > maxNormDelta) maxNormDelta = dn;
+    const dc = Math.abs(refCol[i] - candCol[i]); if (dc > maxColDelta) maxColDelta = dc;
+  }
+  const uvFloats = Math.min(refCount, candCount) * 2;
+  for (let i = 0; i < uvFloats; i++) {
+    const du = Math.abs(refUv[i] - candUv[i]); if (du > maxUvDelta) maxUvDelta = du;
+  }
+  for (let i = 0; i < 16; i++) {
+    const dm = Math.abs(refMc.matrixWorld.elements[i] - candMc.matrixWorld.elements[i]);
+    if (dm > maxMatDelta) maxMatDelta = dm;
+  }
+
+  // Export active MarchingCubes mesh via BOTH GLTFExporter and OBJExporter after accelerated updates!
+  const refScene = new THREE.Scene(); refScene.add(refMc);
+  const candScene = new THREE.Scene(); candScene.add(candMc);
+
+  const [refGltf, candGltf] = await Promise.all([exportGltfJson(refScene), exportGltfJson(candScene)]);
+  const objExp = new OBJExporter();
+  const refObj = objExp.parse(refScene);
+  const candObj = objExp.parse(candScene);
+
+  const countObjLines = (txt, prefix) => txt.split('\\n').filter((l) => l.startsWith(prefix)).length;
+  const gltfPosMaxDelta = (() => {
+    const ra = refGltf.accessors?.find((a) => a.type === 'VEC3' && a.min && a.max);
+    const ca = candGltf.accessors?.find((a) => a.type === 'VEC3' && a.min && a.max);
+    if (!ra || !ca) return -1;
+    let d = 0;
+    for (let i = 0; i < 3; i++) {
+      d = Math.max(d, Math.abs(ra.min[i] - ca.min[i]), Math.abs(ra.max[i] - ca.max[i]));
+    }
+    return d;
+  })();
+
+  return {
+    ok: true,
+    drawRange: { refCount, candCount, match: refCount === candCount && refCount > 0 },
+    cpuObservations: {
+      maxPosDelta,
+      maxNormDelta,
+      maxColDelta,
+      maxUvDelta,
+      maxMatDelta,
+    },
+    gltf: {
+      format: 'gltf',
+      refNodes: refGltf.nodes?.length ?? 0,
+      candNodes: candGltf.nodes?.length ?? 0,
+      refAccessors: refGltf.accessors?.length ?? 0,
+      candAccessors: candGltf.accessors?.length ?? 0,
+      refPrimVerts: refGltf.accessors?.[0]?.count ?? 0,
+      candPrimVerts: candGltf.accessors?.[0]?.count ?? 0,
+      boundsMaxDelta: gltfPosMaxDelta,
+      buffersMatch: Boolean(refGltf.buffers?.[0]?.uri) && refGltf.buffers?.[0]?.uri === candGltf.buffers?.[0]?.uri,
+    },
+    obj: {
+      format: 'obj',
+      refVerts: countObjLines(refObj, 'v '),
+      candVerts: countObjLines(candObj, 'v '),
+      refNormals: countObjLines(refObj, 'vn '),
+      candNormals: countObjLines(candObj, 'vn '),
+      refFaces: countObjLines(refObj, 'f '),
+      candFaces: countObjLines(candObj, 'f '),
+      exactMatch: refObj === candObj,
+    },
+  };
+}
+
+run().then((res) => {
+  fetch('/__export_report', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(res) });
+}).catch((err) => {
+  fetch('/__export_report', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ok: false, error: String(err?.stack ?? err) }) });
+});
+</script>
+</body>
+</html>`;
+
+  let resolveReport;
+  const reportPromise = new Promise((r) => { resolveReport = r; });
+  const server = http.createServer((req, res) => {
+    let urlPath;
+    try {
+      urlPath = decodeURIComponent((req.url ?? '/').split('?')[0]);
+    } catch {
+      res.writeHead(400);
+      res.end('Bad Request');
+      return;
+    }
+    if (req.method === 'POST' && urlPath === '/__export_report') {
+      let body = '';
+      req.on('data', (c) => (body += c));
+      req.on('end', () => {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end('{"ok":true}');
+        try { resolveReport(JSON.parse(body)); } catch (e) { resolveReport({ ok: false, error: String(e) }); }
+      });
+      return;
+    }
+    if (urlPath === '/' || urlPath === '/index.html') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end(pageHtml);
+      return;
+    }
+    if (urlPath === '/__candidate_mc.mjs') {
+      res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8' });
+      res.end(specializedMc.code);
+      return;
+    }
+    const rel = path.posix.normalize(urlPath.replace(/^\/+/, ''));
+    const full = path.resolve(REPO_ROOT, rel);
+    if ((full === REPO_ROOT || full.startsWith(REPO_ROOT + path.sep)) && fs.existsSync(full) && fs.statSync(full).isFile()) {
+      res.writeHead(200, { 'content-type': MIME[path.extname(full)] ?? 'application/octet-stream' });
+      fs.createReadStream(full).pipe(res);
+      return;
+    }
+    res.writeHead(404);
+    res.end('Not found');
+  });
+
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const { port } = server.address();
+  const url = `http://127.0.0.1:${port}/`;
+  let proc = null, userDataDir = null, timer = null;
+  try {
+    if (browser === 'safari') {
+      execFileSync('open', ['-a', 'Safari', url]);
+    } else {
+      userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'f3d-h2-exp-'));
+      proc = spawn(findChromeBinary(), [
+        '--headless=new', '--no-sandbox', '--disable-gpu-sandbox',
+        `--user-data-dir=${userDataDir}`, url,
+      ], { stdio: ['ignore', 'pipe', 'pipe'] });
+    }
+    return await Promise.race([
+      reportPromise,
+      new Promise((_, rej) => {
+        timer = setTimeout(() => rej(new Error('H2 export parity timed out (45s)')), 45000);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (proc) proc.kill('SIGKILL');
+    if (userDataDir) { try { fs.rmSync(userDataDir, { recursive: true, force: true }); } catch {} }
+    server.closeAllConnections?.();
+    server.close();
+  }
+}
+
+async function runLiveSweep(rootDir, htmlRel, mode, browser) {
+  let resolveReport;
+  const reportPromise = new Promise((r) => { resolveReport = r; });
+  const harnessScript = buildHarnessScript(mode);
+  const targetRel = path.posix.normalize(htmlRel);
+
+  const server = http.createServer((req, res) => {
+    let urlPath;
+    try {
+      urlPath = decodeURIComponent((req.url ?? '/').split('?')[0]);
+    } catch {
+      res.writeHead(400);
+      res.end('Bad Request');
+      return;
+    }
+    if (req.method === 'POST' && urlPath === '/__f3d_h2_report') {
+      let body = '';
+      req.on('data', (c) => (body += c));
+      req.on('end', () => {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end('{"ok":true}');
+        try { resolveReport(JSON.parse(body)); } catch (e) { resolveReport({ ok: false, error: String(e) }); }
+      });
+      return;
+    }
+    const cleanRel = path.posix.normalize((urlPath === '/' ? targetRel : urlPath.replace(/^\/+/, '')));
+    const full = path.resolve(rootDir, cleanRel);
+    if (!(full === rootDir || full.startsWith(rootDir + path.sep)) || !fs.existsSync(full) || fs.statSync(full).isDirectory()) {
+      res.writeHead(404);
+      res.end(`Not found: ${cleanRel}`);
+      return;
+    }
+    if (cleanRel === targetRel) {
+      const html = fs.readFileSync(full, 'utf8');
+      const injected = html.replace('<head>', `<head>\n${harnessScript}`);
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end(injected);
+      return;
+    }
+    res.writeHead(200, { 'content-type': MIME[path.extname(full)] ?? 'application/octet-stream' });
+    fs.createReadStream(full).pipe(res);
+  });
+
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const { port } = server.address();
+  const url = `http://127.0.0.1:${port}/${targetRel}`;
+
+  let proc = null, userDataDir = null, timer = null;
+  try {
+    if (browser === 'safari') {
+      execFileSync('open', ['-a', 'Safari', url]);
+    } else {
+      userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'f3d-h2-art-'));
+      proc = spawn(findChromeBinary(), [
+        '--headless=new',
+        '--no-sandbox',
+        '--disable-gpu-sandbox',
+        '--enable-unsafe-webgpu',
+        '--use-gl=angle',
+        '--use-angle=metal',
+        '--enable-features=Vulkan,WebGPU',
+        '--ignore-gpu-blocklist',
+        '--window-size=960,640',
+        `--user-data-dir=${userDataDir}`,
+        url,
+      ], { stdio: ['ignore', 'pipe', 'pipe'] });
+    }
+    return await Promise.race([
+      reportPromise,
+      new Promise((_, rej) => {
+        timer = setTimeout(() => rej(new Error('H2 full-artifact browser sweep timed out (90s)')), 90000);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (proc) proc.kill('SIGKILL');
+    if (browser === 'safari') {
+      try {
+        execFileSync('osascript', [
+          '-e', `tell application "Safari" to close (every tab of every window whose URL starts with "http://127.0.0.1:${port}/")`,
+        ], { stdio: 'ignore' });
+      } catch {}
+    }
+    if (userDataDir) { try { fs.rmSync(userDataDir, { recursive: true, force: true }); } catch {} }
+    server.closeAllConnections?.();
+    server.close();
+  }
+}
+
+// =========================================================================
+// MAIN EXECUTION
+// =========================================================================
+const buildOutDir = fs.mkdtempSync(path.join(os.tmpdir(), 'f3d-h2-build-'));
+const renamedDir = fs.mkdtempSync(path.join(os.tmpdir(), 'f3d-h2-renamed-src-'));
+const renamedOutDir = fs.mkdtempSync(path.join(os.tmpdir(), 'f3d-h2-renamed-out-'));
+
+try {
+  // 1. Build unmodified upstream H2
+  const buildRes = await buildApplication(H2_ENTRY, buildOutDir, {
+    documentRoot: UPSTREAM_DIR,
+    packageRootUrl: UPSTREAM_DIR,
+    routeWebGLRenderer: true,
+    specializeNumeric: true,
+  });
+  const origSummary = summarizeBuildReport(buildRes);
+
+  // 2. Anti-cheat renamed copy build (never touches upstream/three.js/)
+  // Stage document assets (CSS + textures) inside renamedDir so documentRoot containment
+  // holds cleanly without symlinks, while importmap resolves pinned upstream Three.js via file:// URLs.
+  fs.copyFileSync(path.join(UPSTREAM_DIR, 'examples/main.css'), path.join(renamedDir, 'main.css'));
+  fs.mkdirSync(path.join(renamedDir, 'textures/cube/SwedishRoyalCastle'), { recursive: true });
+  for (const fname of ['px.jpg', 'nx.jpg', 'py.jpg', 'ny.jpg', 'pz.jpg', 'nz.jpg']) {
+    fs.copyFileSync(
+      path.join(UPSTREAM_DIR, 'examples/textures/cube/SwedishRoyalCastle', fname),
+      path.join(renamedDir, 'textures/cube/SwedishRoyalCastle', fname),
+    );
+  }
+  fs.copyFileSync(
+    path.join(UPSTREAM_DIR, 'examples/textures/uv_grid_opengl.jpg'),
+    path.join(renamedDir, 'textures/uv_grid_opengl.jpg'),
+  );
+  const origHtml = fs.readFileSync(H2_ENTRY, 'utf8');
+  const renamedSrc = buildRenamedH2Source(origHtml)
+    .replace('"../build/three.module.js"', JSON.stringify(pathToFileURL(path.join(UPSTREAM_DIR, 'build/three.module.js')).href))
+    .replace('"./jsm/"', JSON.stringify(pathToFileURL(path.join(UPSTREAM_DIR, 'examples/jsm')).href + '/'));
+  const renamedEntry = path.join(renamedDir, 'totally_unrelated_metaballs.html');
+  fs.writeFileSync(renamedEntry, renamedSrc, 'utf8');
+
+  const renamedBuildRes = await buildApplication(renamedEntry, renamedOutDir, {
+    documentRoot: renamedDir,
+    packageRootUrl: UPSTREAM_DIR,
+    routeWebGLRenderer: true,
+    specializeNumeric: true,
+  });
+  const renamedSummary = summarizeBuildReport(renamedBuildRes);
+
+  // 3. Live Chrome WebGPU execution of emitted H2 artifact sweeping all 13 materials + 6 controls
+  const liveSweep = await runLiveSweep(buildOutDir, buildRes.htmlFile, 'candidate', BROWSER);
+
+  // 3b. Unmodified upstream r186 WebGL2 reference sweep at the EXACT same logical time (t = 0.5)
+  const refSweep = await runLiveSweep(UPSTREAM_DIR, 'examples/webgl_marchingcubes.html', 'reference', BROWSER);
+  const visualComparison = compareVisualGrids(refSweep, liveSweep);
+
+  // 4. Post-update CPU observation + GLTFExporter / OBJExporter semantic equivalence
+  const exportParity = await runPostUpdateExportComparison(BROWSER);
+
+  // Strip raw 48x32 grids before archiving compact JSON evidence
+  const stripGrids = (sweep) => ({
+    ...sweep,
+    materialResults: (sweep.materialResults ?? []).map(({ grid, ...rest }) => rest),
+  });
+
+  const report = {
+    suite: 'f3d-11.2-h2-full-artifact',
+    browser: BROWSER,
+    origBuild: origSummary,
+    renamedCopyAntiCheat: {
+      renamedBuild: renamedSummary,
+      equivalentRoute: origSummary.routed === renamedSummary.routed && JSON.stringify(origSummary.targets) === JSON.stringify(renamedSummary.targets),
+      equivalentMarchingCubes: JSON.stringify(origSummary.marchingCubes) === JSON.stringify(renamedSummary.marchingCubes),
+    },
+    liveSweep: stripGrids(liveSweep),
+    refSweepSummary: {
+      ok: refSweep.ok,
+      webgpuContextCalls: refSweep.webgpuContextCalls,
+      webglContextCalls: refSweep.webglContextCalls,
+      gpuSubmits: refSweep.gpuSubmits,
+      pageErrors: refSweep.pageErrors,
+      consoleErrors: refSweep.consoleErrors,
+    },
+    visualComparison,
+    exportParity,
+  };
+
+  const outPath = path.join(EVIDENCE_DIR, `h2_full_artifact_${BROWSER}.json`);
+  fs.writeFileSync(outPath, JSON.stringify(report, null, 2) + '\n', 'utf8');
+  console.log(`[h2-full-artifact:${BROWSER}]`, JSON.stringify({
+    origBuild: origSummary,
+    renamedCopyAntiCheat: report.renamedCopyAntiCheat,
+    webgpuContextCalls: liveSweep.webgpuContextCalls,
+    webglContextCalls: liveSweep.webglContextCalls,
+    gpuSubmits: liveSweep.gpuSubmits,
+    gpuRenderPasses: liveSweep.gpuRenderPasses,
+    gpuErrors: liveSweep.gpuErrors,
+    scopedGpuErrors: liveSweep.scopedGpuErrors,
+    pageErrors: liveSweep.pageErrors,
+    consoleErrors: liveSweep.consoleErrors,
+    visualComparison: visualComparison.map((v) => `${v.material}: IoU=${v.silhouetteIoU} MAE=${v.mae} RMSE=${v.rmse} ref=${JSON.stringify(v.refMeanRgb)} cand=${JSON.stringify(v.candMeanRgb)}`),
+    controlsSummary: (liveSweep.controlResults ?? []).map((c) => `${c.control}:${c.found ? c.litPixels + 'px' : 'MISSING'}`),
+    exportParity,
+    evidence: outPath,
+  }, null, 2));
+
+  // Assertions
+  assert.equal(origSummary.routed, true, 'H2 must route WebGLRenderer to new WebGPU backend');
+  assert.equal(origSummary.marchingCubes?.compiledAddons, 1, 'H2 must specialize MarchingCubes Wasm polygonizer');
+  assert.equal(origSummary.marchingCubes?.compiledFieldKernels, 6, 'H2 must specialize all 6 field kernels');
+  assert.equal(origSummary.marchingCubes?.compiledBallLoops, 1, 'H2 must specialize the updateCubes ball loop');
+  assert.equal(report.renamedCopyAntiCheat.equivalentRoute, true, 'Renamed copy must get identical renderer route');
+  assert.equal(report.renamedCopyAntiCheat.equivalentMarchingCubes, true, 'Renamed copy must get identical MarchingCubes specialization');
+
+  assert.equal(liveSweep.ok, true, liveSweep.error ?? 'Live H2 artifact sweep failed');
+  assert.ok(liveSweep.webgpuContextCalls >= 1, 'Compiled H2 must run through WebGPU context');
+  assert.equal(liveSweep.webglContextCalls, 0, 'Compiled H2 must NOT fall back to WebGL context');
+  assert.deepEqual(liveSweep.gpuErrors, [], `WebGPU validation errors: ${JSON.stringify(liveSweep.gpuErrors)}`);
+  assert.deepEqual(liveSweep.scopedGpuErrors, [], `Scoped WebGPU validation errors: ${JSON.stringify(liveSweep.scopedGpuErrors)}`);
+  assert.deepEqual(liveSweep.pageErrors, [], `Page JS errors: ${JSON.stringify(liveSweep.pageErrors)}`);
+  assert.deepEqual(liveSweep.consoleErrors, [], `Console errors: ${JSON.stringify(liveSweep.consoleErrors)}`);
+  assert.equal(liveSweep.materialResults.length, ALL_H2_MATERIALS.length);
+  for (const mr of liveSweep.materialResults) {
+    assert.equal(mr.foundButton, true, `Material button "${mr.material}" missing from GUI`);
+    assert.ok(mr.submitsDelta >= 1, `Material "${mr.material}" produced 0 GPU submits (stalled render loop)`);
+    assert.equal(mr.newErrors, 0, `Material "${mr.material}" triggered errors`);
+    assert.ok(mr.litPixels >= 200, `Material "${mr.material}" rendered too few lit pixels (${mr.litPixels})`);
+  }
+  const uniqueSignatures = new Set(liveSweep.materialResults.map((m) => m.signature));
+  assert.ok(uniqueSignatures.size >= 8, `Expected distinct renders across material variants (got ${uniqueSignatures.size} unique signatures)`);
+  for (const cr of liveSweep.controlResults) {
+    assert.equal(cr.found, true, `Simulation control "${cr.control}" missing from GUI`);
+    assert.equal(cr.newErrors, 0, `Simulation control "${cr.control}" triggered errors`);
+  }
+
+  // Reference WebGL2 vs Candidate WebGPU 13-material visual equivalence gate
+  assert.equal(refSweep.ok, true, refSweep.error ?? 'Reference upstream H2 WebGL2 sweep failed');
+  assert.equal(refSweep.webgpuContextCalls, 0, 'Reference upstream H2 must run on WebGL, not WebGPU');
+  assert.ok(refSweep.webglContextCalls >= 1, 'Reference upstream H2 must acquire a WebGL context');
+  assert.equal(refSweep.gpuSubmits, 0, 'Reference upstream H2 must not submit WebGPU work');
+  assert.deepEqual(refSweep.pageErrors, [], `Reference H2 page errors: ${JSON.stringify(refSweep.pageErrors)}`);
+  assert.equal(visualComparison.length, ALL_H2_MATERIALS.length);
+  for (const v of visualComparison) {
+    assert.equal(v.comparable, true, `Material "${v.material}" missing reference/candidate comparison grid`);
+    assert.ok(v.silhouetteIoU >= 0.95, `Material "${v.material}" silhouette IoU too low: ${v.silhouetteIoU}`);
+    assert.ok(v.mae <= 4.0, `Material "${v.material}" MAE too high vs upstream WebGL2: ${v.mae}/255`);
+    assert.ok(v.rmse <= 8.0, `Material "${v.material}" RMSE too high vs upstream WebGL2: ${v.rmse}/255`);
+  }
+
+  assert.equal(exportParity.ok, true, exportParity.error ?? 'Export parity failed');
+  assert.equal(exportParity.drawRange.match, true, `drawRange mismatch: ${JSON.stringify(exportParity.drawRange)}`);
+  assert.ok(exportParity.drawRange.refCount >= 1000, `Expected non-trivial MarchingCubes vertex count (got ${exportParity.drawRange.refCount})`);
+  assert.ok(exportParity.cpuObservations.maxPosDelta <= 1e-4, `position delta too large: ${exportParity.cpuObservations.maxPosDelta}`);
+  assert.ok(exportParity.cpuObservations.maxNormDelta <= 1e-3, `normal delta too large: ${exportParity.cpuObservations.maxNormDelta}`);
+  assert.ok(exportParity.cpuObservations.maxColDelta <= 1e-4, `color delta too large: ${exportParity.cpuObservations.maxColDelta}`);
+  assert.ok(exportParity.cpuObservations.maxUvDelta <= 1e-4, `uv delta too large: ${exportParity.cpuObservations.maxUvDelta}`);
+  assert.equal(exportParity.cpuObservations.maxMatDelta, 0, 'matrixWorld must match exactly');
+  assert.ok(exportParity.gltf.refPrimVerts > 0, 'Expected non-empty glTF vertices');
+  assert.equal(exportParity.gltf.refNodes, exportParity.gltf.candNodes);
+  assert.equal(exportParity.gltf.refPrimVerts, exportParity.gltf.candPrimVerts);
+  assert.ok(exportParity.gltf.boundsMaxDelta >= 0 && exportParity.gltf.boundsMaxDelta <= 1e-3, `glTF bounds delta: ${exportParity.gltf.boundsMaxDelta}`);
+  assert.equal(exportParity.gltf.buffersMatch, true, 'glTF exported geometry buffers must match upstream');
+  assert.ok(exportParity.obj.refFaces > 0, 'Expected non-empty OBJ faces');
+  assert.equal(exportParity.obj.refVerts, exportParity.obj.candVerts);
+  assert.equal(exportParity.obj.refNormals, exportParity.obj.candNormals);
+  assert.equal(exportParity.obj.refFaces, exportParity.obj.candFaces);
+  assert.equal(exportParity.obj.exactMatch, true, 'OBJ exported output must match upstream');
+
+  console.log(`[h2-full-artifact:${BROWSER}] PASS`);
+} finally {
+  for (const d of [buildOutDir, renamedDir, renamedOutDir]) {
+    try { fs.rmSync(d, { recursive: true, force: true }); } catch {}
+  }
+}

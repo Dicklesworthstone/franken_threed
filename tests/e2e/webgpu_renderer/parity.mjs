@@ -87,11 +87,10 @@ run({ ...THREE, WebGLRenderer: F3DWebGLRenderer, PMREMGenerator: F3DPMREMGenerat
 import { SunLight } from 'three/addons/lights/SunLight.js';
 import { SunLightNode } from 'three/addons/lights/SunLightNode.js';
 import { createWebGPURendererClass, createPMREMGeneratorClass } from ${JSON.stringify(rendererFactoryUrl)};
-import { run } from ${JSON.stringify(runnerUrl)};
+import { run, usesCanvasMSAA } from ${JSON.stringify(runnerUrl)};
 const F3DWebGPURenderer = createWebGPURendererClass(THREE, { exactBackend: THREE.WebGPURenderer });
 const F3DPMREMGenerator = createPMREMGeneratorClass(THREE, { exactBackend: THREE.PMREMGenerator });
-const antialias = ['native_pipeline_msaa_depth', 'native_pipeline_mrt_updates', 'native_clipping_msaa',
-  'native_clipping_extensions_msaa', 'native_pipeline_history_accumulation'].includes(location.hash.slice(1));
+const antialias = usesCanvasMSAA(location.hash.slice(1));
 run({ ...THREE, WebGPURenderer: F3DWebGPURenderer, PMREMGenerator: F3DPMREMGenerator, SunLight, SunLightNode }, (canvas) => {
   const r = new F3DWebGPURenderer({ canvas, antialias });
   if (r.isF3DRenderer !== true || r.info?.f3d?.route !== 'general-webgpu') throw new Error('Expected new backend general-webgpu');

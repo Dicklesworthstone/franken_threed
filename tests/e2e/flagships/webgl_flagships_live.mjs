@@ -1,0 +1,892 @@
+#!/usr/bin/env node
+/**
+ * Live Chrome WebGPU vs Reference (WebGL2 / WebGPURenderer) E2E Proof for 34 Diverse
+ * Unmodified Three.js r186 Flagship Workloads:
+ *  - transmission                  : examples/webgl_materials_physical_transmission.html (PBR glass + HDR + 0-arg OrbitControls listener)
+ *  - gltf                          : examples/webgl_loader_gltf.html (GLTF + PMREM + default-arg local helper)
+ *  - car                           : examples/webgl_materials_car.html (Ferrari GLTF + RoomEnvironment + PMREM + container OrbitControls)
+ *  - bloom                         : examples/webgl_postprocessing_unreal_bloom.html (EffectComposer + UnrealBloomPass + OutputPass)
+ *  - gpgpu                         : examples/webgl_gpgpu_birds.html (GPUComputationRenderer ping-pong float textures)
+ *  - mirror                        : examples/webgl_mirror.html (Two mutually-reflecting Reflectors + oblique frustum + mid-pass flush)
+ *  - sky                           : examples/webgl_shaders_sky.html (Preetham Sky + CubeCamera + PMREMGenerator + OrbitControls)
+ *  - clipping_stencil              : examples/webgl_clipping_stencil.html (Local clipping planes + stencil caps + mid-pass clearStencil)
+ *  - vsm                           : examples/webgl_shadowmap_vsm.html (Variance Shadow Maps + OrbitControls)
+ *  - rectarealight                 : examples/webgl_lights_rectarealight.html (RectAreaLight + LTC lookup textures)
+ *  - clearcoat                     : examples/webgl_materials_physical_clearcoat.html (Clearcoat + PMREM envMap + procedural canvas textures)
+ *  - taa                           : examples/webgl_postprocessing_taa.html (TAARenderPass + OutputPass + async TextureLoader)
+ *  - multiple_views                : examples/webgl_multiple_views.html (Multi-viewport scissor split-screen cameras)
+ *  - spotlight                     : examples/webgl_lights_spotlight.html (SpotLight projection map + shadow focus + OrbitControls)
+ *  - refraction                    : examples/webgl_refraction.html (Refractor offscreen refraction + custom water shader)
+ *  - pointlight_shadow             : examples/webgl_shadowmap_pointlight.html (Omnidirectional PointLight cube shadow maps)
+ *  - points_sprites                : examples/webgl_points_sprites.html (Points + PointsMaterial snow sprites + fog)
+ *  - webgpu_occlusion              : examples/webgpu_occlusion.html (Native WebGPURenderer + GPU occlusion queries)
+ *  - webgpu_skinning               : examples/webgpu_skinning.html (Native WebGPURenderer + TSL GLTF skeletal skinning)
+ *  - webgpu_backdrop               : examples/webgpu_backdrop.html (Native WebGPURenderer + TSL backdrop refraction/blur)
+ *  - webgpu_mrt_mask               : examples/webgpu_mrt_mask.html (Native WebGPURenderer + MRT + RenderPipeline Gaussian blur)
+ *  - webgpu_depth_texture          : examples/webgpu_depth_texture.html (Native WebGPURenderer + QuadMesh + Float DepthTexture)
+ *  - webgpu_compute_texture        : examples/webgpu_compute_texture.html (Native WebGPURenderer + WebGPU compute StorageTexture)
+ *  - webgpu_multiple_rendertargets : examples/webgpu_multiple_rendertargets.html (Native WebGPURenderer + MRT attachments + readback shader)
+ *  - webgpu_skinning_instancing    : examples/webgpu_skinning_instancing.html (Native WebGPURenderer + instanced SkinnedMesh + RenderPipeline blur)
+ *  - webgpu_lines_fat              : examples/webgpu_lines_fat.html (Native WebGPURenderer + Line2/LineMaterial fat instanced lines)
+ *  - webgpu_loader_gltf_dispersion : examples/webgpu_loader_gltf_dispersion.html (Native WebGPURenderer + GLTF spectral dispersion + transmission)
+ *  - webgpu_loader_gltf_transmission: examples/webgpu_loader_gltf_transmission.html (Native WebGPURenderer + Draco GLTF + UltraHDR + iridescence + transmission)
+ *  - webgpu_lights_custom          : examples/webgpu_lights_custom.html (Native WebGPURenderer + 500k Points + CustomLightingModel + selective lights)
+ *  - webgpu_textures_2d_array      : examples/webgpu_textures_2d-array.html (Native WebGPURenderer + DataArrayTexture slices)
+ *  - webgpu_camera_array           : examples/webgpu_camera_array.html (Native WebGPURenderer + 6x6 ArrayCamera multi-viewport)
+ *  - webgl_camera_array            : examples/webgl_camera_array.html (WebGLRenderer + 6x6 ArrayCamera multi-viewport)
+ *  - webgpu_skinning_points        : examples/webgpu_skinning_points.html (Native WebGPURenderer + skeletal-skinned Points)
+ *  - webgpu_sprites                : examples/webgpu_sprites.html (Native WebGPURenderer + Sprite + SpriteNodeMaterial)
+ *
+ * Usage: node tests/e2e/flagships/webgl_flagships_live.mjs [tag[,tag...]|all]
+ */
+
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { buildApplication } from '../../../tools/ingest/build_application.mjs';
+
+const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(SCRIPT_DIR, '../../..');
+const UPSTREAM_DIR = path.join(REPO_ROOT, 'upstream/three.js');
+const EVIDENCE_DIR = path.resolve(process.env.F3D_EVIDENCE_DIR || path.join(REPO_ROOT, 'evidence'), 'flagships');
+fs.mkdirSync(EVIDENCE_DIR, { recursive: true });
+
+const FLAGSHIPS = {
+  transmission: {
+    tag: 'transmission',
+    entryRel: 'examples/webgl_materials_physical_transmission.html',
+    settleMs: 1600,
+    onDemand: true,
+    maxMae: 4.0,
+  },
+  gltf: {
+    tag: 'gltf',
+    entryRel: 'examples/webgl_loader_gltf.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  car: {
+    tag: 'car',
+    entryRel: 'examples/webgl_materials_car.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  bloom: {
+    tag: 'bloom',
+    entryRel: 'examples/webgl_postprocessing_unreal_bloom.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 6.0,
+  },
+  gpgpu: {
+    tag: 'gpgpu',
+    entryRel: 'examples/webgl_gpgpu_birds.html',
+    settleMs: 1600,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  mirror: {
+    tag: 'mirror',
+    entryRel: 'examples/webgl_mirror.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  sky: {
+    tag: 'sky',
+    entryRel: 'examples/webgl_shaders_sky.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  clipping_stencil: {
+    tag: 'clipping_stencil',
+    entryRel: 'examples/webgl_clipping_stencil.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  vsm: {
+    tag: 'vsm',
+    entryRel: 'examples/webgl_shadowmap_vsm.html',
+    settleMs: 1600,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  rectarealight: {
+    tag: 'rectarealight',
+    entryRel: 'examples/webgl_lights_rectarealight.html',
+    settleMs: 1600,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  clearcoat: {
+    tag: 'clearcoat',
+    entryRel: 'examples/webgl_materials_physical_clearcoat.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  taa: {
+    tag: 'taa',
+    entryRel: 'examples/webgl_postprocessing_taa.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 6.0,
+  },
+  multiple_views: {
+    tag: 'multiple_views',
+    entryRel: 'examples/webgl_multiple_views.html',
+    settleMs: 1600,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  spotlight: {
+    tag: 'spotlight',
+    entryRel: 'examples/webgl_lights_spotlight.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgpu_occlusion: {
+    tag: 'webgpu_occlusion',
+    entryRel: 'examples/webgpu_occlusion.html',
+    settleMs: 1600,
+    onDemand: false,
+    isWebGPU: true,
+    maxMae: 4.0,
+  },
+  webgpu_skinning: {
+    tag: 'webgpu_skinning',
+    entryRel: 'examples/webgpu_skinning.html',
+    settleMs: 1800,
+    onDemand: false,
+    isWebGPU: true,
+    maxMae: 4.0,
+  },
+  webgpu_backdrop: {
+    tag: 'webgpu_backdrop',
+    entryRel: 'examples/webgpu_backdrop.html',
+    settleMs: 1800,
+    onDemand: false,
+    isWebGPU: true,
+    maxMae: 4.0,
+  },
+  webgpu_mrt_mask: {
+    tag: 'webgpu_mrt_mask',
+    entryRel: 'examples/webgpu_mrt_mask.html',
+    settleMs: 1800,
+    onDemand: false,
+    isWebGPU: true,
+    maxMae: 4.0,
+  },
+  webgpu_depth_texture: {
+    tag: 'webgpu_depth_texture',
+    entryRel: 'examples/webgpu_depth_texture.html',
+    settleMs: 1600,
+    onDemand: false,
+    isWebGPU: true,
+    maxMae: 4.0,
+  },
+  webgpu_compute_texture: {
+    tag: 'webgpu_compute_texture',
+    entryRel: 'examples/webgpu_compute_texture.html',
+    settleMs: 1400,
+    onDemand: true,
+    isWebGPU: true,
+    maxMae: 4.0,
+  },
+  refraction: {
+    tag: 'refraction',
+    entryRel: 'examples/webgl_refraction.html',
+    settleMs: 1600,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  pointlight_shadow: {
+    tag: 'pointlight_shadow',
+    entryRel: 'examples/webgl_shadowmap_pointlight.html',
+    settleMs: 1600,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  points_sprites: {
+    tag: 'points_sprites',
+    entryRel: 'examples/webgl_points_sprites.html',
+    settleMs: 1600,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgpu_multiple_rendertargets: {
+    tag: 'webgpu_multiple_rendertargets',
+    entryRel: 'examples/webgpu_multiple_rendertargets.html',
+    settleMs: 1600,
+    onDemand: false,
+    isWebGPU: true,
+    maxMae: 4.0,
+  },
+  webgpu_skinning_instancing: {
+    tag: 'webgpu_skinning_instancing',
+    entryRel: 'examples/webgpu_skinning_instancing.html',
+    settleMs: 2000,
+    onDemand: false,
+    isWebGPU: true,
+    maxMae: 4.0,
+  },
+  webgpu_lines_fat: {
+    tag: 'webgpu_lines_fat',
+    entryRel: 'examples/webgpu_lines_fat.html',
+    settleMs: 1600,
+    onDemand: false,
+    isWebGPU: true,
+    maxMae: 4.0,
+  },
+  webgpu_loader_gltf_dispersion: {
+    tag: 'webgpu_loader_gltf_dispersion',
+    entryRel: 'examples/webgpu_loader_gltf_dispersion.html',
+    settleMs: 1800,
+    onDemand: false,
+    isWebGPU: true,
+    maxMae: 4.0,
+  },
+  webgpu_loader_gltf_transmission: {
+    tag: 'webgpu_loader_gltf_transmission',
+    entryRel: 'examples/webgpu_loader_gltf_transmission.html',
+    settleMs: 2200,
+    onDemand: false,
+    isWebGPU: true,
+    maxMae: 12.0,
+  },
+  webgpu_lights_custom: {
+    tag: 'webgpu_lights_custom',
+    entryRel: 'examples/webgpu_lights_custom.html',
+    settleMs: 1800,
+    onDemand: false,
+    isWebGPU: true,
+    maxMae: 4.0,
+  },
+  webgpu_textures_2d_array: {
+    tag: 'webgpu_textures_2d_array',
+    entryRel: 'examples/webgpu_textures_2d-array.html',
+    settleMs: 1600,
+    onDemand: false,
+    isWebGPU: true,
+    maxMae: 4.0,
+  },
+  webgpu_camera_array: {
+    tag: 'webgpu_camera_array',
+    entryRel: 'examples/webgpu_camera_array.html',
+    settleMs: 1600,
+    onDemand: false,
+    isWebGPU: true,
+    maxMae: 4.0,
+  },
+  webgl_camera_array: {
+    tag: 'webgl_camera_array',
+    entryRel: 'examples/webgl_camera_array.html',
+    settleMs: 1600,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgpu_skinning_points: {
+    tag: 'webgpu_skinning_points',
+    entryRel: 'examples/webgpu_skinning_points.html',
+    settleMs: 1800,
+    onDemand: false,
+    isWebGPU: true,
+    maxMae: 4.0,
+  },
+  webgpu_sprites: {
+    tag: 'webgpu_sprites',
+    entryRel: 'examples/webgpu_sprites.html',
+    settleMs: 1600,
+    onDemand: false,
+    isWebGPU: true,
+    maxMae: 4.0,
+  },
+};
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.wasm': 'application/wasm',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.png': 'image/png',
+  '.hdr': 'application/octet-stream',
+  '.exr': 'application/octet-stream',
+  '.ktx2': 'application/octet-stream',
+  '.glb': 'model/gltf-binary',
+  '.gltf': 'model/gltf+json',
+  '.bin': 'application/octet-stream',
+  '.drc': 'application/octet-stream',
+  '.ico': 'image/x-icon',
+};
+
+function findChromeBinary() {
+  const candidates = [
+    process.env.CHROME_BIN,
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    '/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary',
+    '/Applications/Chromium.app/Contents/MacOS/Chromium',
+  ].filter(Boolean);
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+  throw new Error('Could not locate Chrome binary (set CHROME_BIN)');
+}
+
+function buildHarnessScript(mode, settleMs, onDemand, refIsWebGpu = false) {
+  return `<script>
+(() => {
+  const MODE = ${JSON.stringify(mode)};
+  const SETTLE_MS = ${Number(settleMs)};
+  const ON_DEMAND = ${Boolean(onDemand)};
+  const USE_WEBGPU_CAPTURE = MODE === 'candidate' || ${Boolean(refIsWebGpu)};
+  const GRID_W = 48;
+  const GRID_H = 32;
+
+  let seed = 0x12345678;
+  Math.random = () => {
+    seed = (seed + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+
+  const obs = {
+    mode: MODE,
+    webgpuContextCalls: 0,
+    webglContextCalls: 0,
+    gpuSubmits: 0,
+    gpuRenderPasses: 0,
+    curTexCalls: 0,
+    framesRendered: 0,
+    gpuErrors: [],
+    scopedGpuErrors: [],
+    pageErrors: [],
+    consoleErrors: [],
+    device: null,
+    gl: null,
+    curTex: null,
+    curTexCaptured: false,
+    lastFormat: null,
+    captureBuf: null,
+    captureW: 0,
+    captureH: 0,
+    captureBpr: 0,
+    captureMapped: false,
+    wantCapture: false,
+    captureFrameNum: null,
+  };
+
+  window.addEventListener('error', (ev) => {
+    obs.pageErrors.push(String(ev.error?.stack ?? ev.message ?? ev));
+  });
+  window.addEventListener('unhandledrejection', (ev) => {
+    obs.pageErrors.push('unhandledrejection: ' + String(ev.reason?.stack ?? ev.reason));
+  });
+  const origConsoleErr = console.error.bind(console);
+  console.error = (...args) => {
+    obs.consoleErrors.push(args.map((a) => String(a)).join(' '));
+    origConsoleErr(...args);
+  };
+
+  let pendingNetwork = 0;
+  let totalNetworkCompleted = 0;
+  const origFetch = window.fetch.bind(window);
+  window.fetch = (...args) => {
+    const url = typeof args[0] === 'string' ? args[0] : (args[0]?.url ?? '');
+    if (url.includes('__f3d_flagship_report')) return origFetch(...args);
+    pendingNetwork++;
+    return origFetch(...args).finally(() => {
+      pendingNetwork = Math.max(0, pendingNetwork - 1);
+      totalNetworkCompleted++;
+    });
+  };
+  const origXhrSend = XMLHttpRequest.prototype.send;
+  XMLHttpRequest.prototype.send = function (...args) {
+    pendingNetwork++;
+    this.addEventListener('loadend', () => {
+      pendingNetwork = Math.max(0, pendingNetwork - 1);
+      totalNetworkCompleted++;
+    }, { once: true });
+    return origXhrSend.apply(this, args);
+  };
+
+  let virtualTimeMs = 1000;
+  const origPerfNow = performance.now.bind(performance);
+  performance.now = () => virtualTimeMs;
+  Date.now = () => 1700000000000 + Math.floor(virtualTimeMs);
+  const origRaf = window.requestAnimationFrame.bind(window);
+  window.requestAnimationFrame = (cb) => origRaf(() => {
+    obs.framesRendered += 1;
+    if (USE_WEBGPU_CAPTURE && obs.wantCapture && !obs.captureMapped) {
+      if (obs.captureFrameNum === null || !obs.curTexCaptured) {
+        obs.captureFrameNum = obs.framesRendered;
+      } else {
+        obs.wantCapture = false;
+        obs.captureFrameNum = null;
+      }
+    }
+    cb(virtualTimeMs);
+  });
+
+  if (navigator.gpu && GPUAdapter?.prototype?.requestDevice) {
+    const origReq = GPUAdapter.prototype.requestDevice;
+    GPUAdapter.prototype.requestDevice = async function (...args) {
+      const dev = await origReq.apply(this, args);
+      obs.device = dev;
+      dev.addEventListener('uncapturederror', (e) => {
+        obs.gpuErrors.push(String(e.error?.message ?? e.error));
+      });
+      const origPushScope = dev.pushErrorScope.bind(dev);
+      const origPopScope = dev.popErrorScope.bind(dev);
+      dev.popErrorScope = () => origPopScope().then((err) => {
+        if (err) obs.scopedGpuErrors.push(String(err.message ?? err));
+        return err;
+      });
+      const origCreateEnc = dev.createCommandEncoder.bind(dev);
+      dev.createCommandEncoder = (...eArgs) => {
+        const enc = origCreateEnc(...eArgs);
+        const origBeginRp = enc.beginRenderPass.bind(enc);
+        enc.beginRenderPass = (desc) => {
+          obs.gpuRenderPasses += 1;
+          return origBeginRp(desc);
+        };
+        return enc;
+      };
+      const origSub = dev.queue.submit.bind(dev.queue);
+      dev.queue.submit = (cmds) => {
+        obs.gpuSubmits += 1;
+        origSub(cmds);
+        const frameMatches = ON_DEMAND
+          ? obs.captureFrameNum === null || obs.captureFrameNum === obs.framesRendered
+          : obs.captureFrameNum === obs.framesRendered;
+        if (USE_WEBGPU_CAPTURE && obs.wantCapture && frameMatches && obs.curTex && obs.device && !obs.captureMapped) {
+          const w = obs.curTex.width;
+          const h = obs.curTex.height;
+          if (w > 0 && h > 0) {
+            const bpr = Math.ceil((w * 4) / 256) * 256;
+            if (!obs.captureBuf || obs.captureW !== w || obs.captureH !== h) {
+              obs.captureBuf?.destroy?.();
+              obs.captureBuf = obs.device.createBuffer({
+                size: bpr * h,
+                usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+              });
+              obs.captureW = w;
+              obs.captureH = h;
+              obs.captureBpr = bpr;
+            }
+            origPushScope('validation');
+            const enc = origCreateEnc();
+            enc.copyTextureToBuffer(
+              { texture: obs.curTex },
+              { buffer: obs.captureBuf, bytesPerRow: bpr, rowsPerImage: h },
+              [w, h, 1],
+            );
+            origSub([enc.finish()]);
+            origPopScope().then((err) => {
+              if (err) obs.gpuErrors.push('[capture] ' + String(err.message ?? err));
+            });
+            obs.curTexCaptured = true;
+          }
+        }
+      };
+      return dev;
+    };
+  }
+
+  const origGetCtx = HTMLCanvasElement.prototype.getContext;
+  HTMLCanvasElement.prototype.getContext = function (type, ...rest) {
+    if (type === 'webgpu') {
+      obs.webgpuContextCalls += 1;
+      const ctx = origGetCtx.call(this, type, ...rest);
+      if (ctx && !ctx.__f3dHooked) {
+        ctx.__f3dHooked = true;
+        const origConfig = ctx.configure.bind(ctx);
+        ctx.configure = (cfg) => origConfig({
+          ...cfg,
+          usage: (cfg.usage ?? GPUTextureUsage.RENDER_ATTACHMENT) | GPUTextureUsage.COPY_SRC,
+        });
+        const origCur = ctx.getCurrentTexture.bind(ctx);
+        ctx.getCurrentTexture = () => {
+          obs.curTexCalls += 1;
+          const tex = origCur();
+          obs.curTex = tex;
+          obs.lastFormat = tex?.format ?? obs.lastFormat;
+          queueMicrotask(() => { if (obs.curTex === tex) obs.curTex = null; });
+          return tex;
+        };
+      }
+      return ctx;
+    }
+    if (type === 'webgl' || type === 'webgl2' || type === 'experimental-webgl') {
+      obs.webglContextCalls += 1;
+      if (MODE === 'reference') {
+        const opts = { ...(rest[0] && typeof rest[0] === 'object' ? rest[0] : {}), preserveDrawingBuffer: true };
+        const gl = origGetCtx.call(this, type, opts);
+        obs.gl = gl;
+        return gl;
+      }
+    }
+    return origGetCtx.call(this, type, ...rest);
+  };
+
+  async function waitFrames(n) {
+    const start = obs.framesRendered;
+    const deadline = origPerfNow() + 15000;
+    while (obs.framesRendered - start < n && origPerfNow() < deadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+  }
+
+  function summarizePixels(raw, w, h, bpr, isBgra, flipY) {
+    let sumR = 0, sumG = 0, sumB = 0, nonZeroPixels = 0, varianceSum = 0;
+    const sampleY0 = Math.min(64, Math.floor(h * 0.12));
+    const sampleX0 = Math.min(96, Math.floor(w * 0.12));
+    const sampleX1 = Math.max(sampleX0 + 16, w - Math.min(260, Math.floor(w * 0.30)));
+    const samples = [];
+    for (let y = sampleY0; y < h; y += 2) {
+      const sy = flipY ? (h - 1 - y) : y;
+      const row = sy * bpr;
+      for (let x = sampleX0; x < sampleX1; x += 2) {
+        const o = row + x * 4;
+        const r = isBgra ? raw[o + 2] : raw[o + 0];
+        const g = raw[o + 1];
+        const b = isBgra ? raw[o + 0] : raw[o + 2];
+        sumR += r; sumG += g; sumB += b;
+        if (r > 2 || g > 2 || b > 2) nonZeroPixels += 1;
+        samples.push((r + g + b) / 3);
+      }
+    }
+    const n = Math.max(1, samples.length);
+    const meanLuma = samples.reduce((a, b) => a + b, 0) / n;
+    for (let i = 0; i < samples.length; i++) {
+      const d = samples[i] - meanLuma;
+      varianceSum += d * d;
+    }
+    const lumaStdDev = +Math.sqrt(varianceSum / n).toFixed(2);
+    const grid = new Array(GRID_W * GRID_H * 3);
+    const ySpan = Math.max(1, h - sampleY0);
+    const xSpan = Math.max(1, sampleX1 - sampleX0);
+    for (let gy = 0; gy < GRID_H; gy++) {
+      const y0 = sampleY0 + Math.floor((gy * ySpan) / GRID_H);
+      const y1 = sampleY0 + Math.max(y0 - sampleY0 + 1, Math.floor(((gy + 1) * ySpan) / GRID_H));
+      for (let gx = 0; gx < GRID_W; gx++) {
+        const x0 = sampleX0 + Math.floor((gx * xSpan) / GRID_W);
+        const x1 = sampleX0 + Math.max(x0 - sampleX0 + 1, Math.floor(((gx + 1) * xSpan) / GRID_W));
+        let sr = 0, sg = 0, sb = 0, cnt = 0;
+        for (let y = y0; y < y1; y += 2) {
+          const sy = flipY ? (h - 1 - y) : y;
+          const row = sy * bpr;
+          for (let x = x0; x < x1; x += 2) {
+            const o = row + x * 4;
+            sr += isBgra ? raw[o + 2] : raw[o + 0];
+            sg += raw[o + 1];
+            sb += isBgra ? raw[o + 0] : raw[o + 2];
+            cnt++;
+          }
+        }
+        const gi = (gy * GRID_W + gx) * 3;
+        grid[gi] = Math.round(sr / Math.max(1, cnt));
+        grid[gi + 1] = Math.round(sg / Math.max(1, cnt));
+        grid[gi + 2] = Math.round(sb / Math.max(1, cnt));
+      }
+    }
+    return {
+      width: w,
+      height: h,
+      nonZeroPixels,
+      lumaStdDev,
+      meanRgb: [+(sumR / n).toFixed(2), +(sumG / n).toFixed(2), +(sumB / n).toFixed(2)],
+      grid,
+    };
+  }
+
+  async function captureFrame() {
+    if (!USE_WEBGPU_CAPTURE) {
+      if (ON_DEMAND) {
+        window.dispatchEvent(new Event('resize'));
+        await new Promise((r) => setTimeout(r, 200));
+      } else {
+        await waitFrames(2);
+      }
+      const gl = obs.gl;
+      if (!gl || !gl.drawingBufferWidth || !gl.drawingBufferHeight) {
+        return { width: 0, height: 0, nonZeroPixels: 0, lumaStdDev: 0, meanRgb: [0, 0, 0], grid: [] };
+      }
+      const w = gl.drawingBufferWidth, h = gl.drawingBufferHeight;
+      const raw = new Uint8Array(w * h * 4);
+      gl.finish();
+      gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, raw);
+      return summarizePixels(raw, w, h, w * 4, false, true);
+    }
+    obs.curTexCaptured = false;
+    obs.captureFrameNum = null;
+    obs.wantCapture = true;
+    if (ON_DEMAND) {
+      window.dispatchEvent(new Event('resize'));
+      const capDeadline = origPerfNow() + 6000;
+      while (!obs.curTexCaptured && origPerfNow() < capDeadline) {
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      await new Promise((r) => setTimeout(r, 150));
+    } else {
+      const capDeadline = origPerfNow() + 15000;
+      while (obs.wantCapture && origPerfNow() < capDeadline) {
+        await waitFrames(1);
+      }
+    }
+    obs.wantCapture = false;
+    obs.captureFrameNum = null;
+    if (!obs.curTexCaptured || !obs.device || !obs.captureBuf || obs.captureW === 0 || obs.captureH === 0) {
+      return { width: 0, height: 0, nonZeroPixels: 0, lumaStdDev: 0, meanRgb: [0, 0, 0], grid: [] };
+    }
+    await obs.device.queue.onSubmittedWorkDone();
+    obs.captureMapped = true;
+    await obs.captureBuf.mapAsync(GPUMapMode.READ);
+    try {
+      const raw = new Uint8Array(obs.captureBuf.getMappedRange());
+      const isBgra = obs.lastFormat === 'bgra8unorm' || obs.lastFormat === 'bgra8unorm-srgb';
+      return summarizePixels(raw, obs.captureW, obs.captureH, obs.captureBpr, isBgra, false);
+    } finally {
+      obs.captureBuf.unmap();
+      obs.captureMapped = false;
+    }
+  }
+
+  window.addEventListener('load', async () => {
+    try {
+      const loadStart = origPerfNow();
+      const deadline = loadStart + 25000;
+      const ready = () => pendingNetwork === 0 &&
+        (!USE_WEBGPU_CAPTURE ? obs.webglContextCalls >= 1 : obs.curTexCalls >= 1);
+      while ((!ready() || (origPerfNow() - loadStart) < SETTLE_MS) && origPerfNow() < deadline) {
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      if (!ON_DEMAND) await waitFrames(3);
+      virtualTimeMs = 1500;
+      if (!ON_DEMAND) await waitFrames(4);
+      const frame = await captureFrame();
+
+      await fetch('/__f3d_flagship_report', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          ok: true,
+          mode: MODE,
+          userAgent: navigator.userAgent,
+          webgpuContextCalls: obs.webgpuContextCalls,
+          webglContextCalls: obs.webglContextCalls,
+          gpuSubmits: obs.gpuSubmits,
+          gpuRenderPasses: obs.gpuRenderPasses,
+          curTexCalls: obs.curTexCalls,
+          framesRendered: obs.framesRendered,
+          totalNetworkCompleted,
+          gpuErrors: obs.gpuErrors,
+          scopedGpuErrors: obs.scopedGpuErrors,
+          pageErrors: obs.pageErrors,
+          consoleErrors: obs.consoleErrors,
+          frame,
+        }),
+      });
+    } catch (err) {
+      await fetch('/__f3d_flagship_report', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          ok: false,
+          mode: MODE,
+          error: String(err?.stack ?? err),
+          gpuErrors: obs.gpuErrors,
+          scopedGpuErrors: obs.scopedGpuErrors,
+          pageErrors: obs.pageErrors,
+        }),
+      });
+    }
+  });
+})();
+</script>`;
+}
+
+function diffGrids(refFrame, candFrame) {
+  if (!refFrame?.grid?.length || !candFrame?.grid?.length || refFrame.grid.length !== candFrame.grid.length) {
+    return { comparable: false };
+  }
+  const nCells = refFrame.grid.length / 3;
+  let absSum = 0, sqSum = 0, maxChannelDiff = 0;
+  for (let i = 0; i < nCells; i++) {
+    const o = i * 3;
+    const dr = Math.abs(refFrame.grid[o] - candFrame.grid[o]);
+    const dg = Math.abs(refFrame.grid[o + 1] - candFrame.grid[o + 1]);
+    const db = Math.abs(refFrame.grid[o + 2] - candFrame.grid[o + 2]);
+    const m = Math.max(dr, dg, db);
+    if (m > maxChannelDiff) maxChannelDiff = m;
+    absSum += dr + dg + db;
+    sqSum += dr * dr + dg * dg + db * db;
+  }
+  return {
+    comparable: true,
+    mae: +(absSum / (nCells * 3)).toFixed(2),
+    rmse: +(Math.sqrt(sqSum / (nCells * 3))).toFixed(2),
+    maxChannelDiff,
+    refMeanRgb: refFrame.meanRgb,
+    candMeanRgb: candFrame.meanRgb,
+    refLumaStdDev: refFrame.lumaStdDev,
+    candLumaStdDev: candFrame.lumaStdDev,
+  };
+}
+
+async function runBrowser(rootDir, htmlRel, mode, settleMs, onDemand, refIsWebGpu = false) {
+  let resolveReport;
+  const reportPromise = new Promise((r) => { resolveReport = r; });
+  const harness = buildHarnessScript(mode, settleMs, onDemand, refIsWebGpu);
+  const targetRel = path.posix.normalize(htmlRel);
+
+  const server = http.createServer((req, res) => {
+    let urlPath;
+    try {
+      urlPath = decodeURIComponent((req.url ?? '/').split('?')[0]);
+    } catch {
+      res.writeHead(400); res.end('Bad Request'); return;
+    }
+    if (req.method === 'POST' && urlPath === '/__f3d_flagship_report') {
+      let body = '';
+      req.on('data', (c) => (body += c));
+      req.on('end', () => {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end('{"ok":true}');
+        try { resolveReport(JSON.parse(body)); } catch (e) { resolveReport({ ok: false, error: String(e) }); }
+      });
+      return;
+    }
+    const cleanRel = path.posix.normalize(urlPath === '/' ? targetRel : urlPath.replace(/^\/+/, ''));
+    const full = path.resolve(rootDir, cleanRel);
+    if (!(full === rootDir || full.startsWith(rootDir + path.sep)) || !fs.existsSync(full) || fs.statSync(full).isDirectory()) {
+      res.writeHead(404); res.end(`Not found: ${cleanRel}`); return;
+    }
+    if (cleanRel === targetRel) {
+      const html = fs.readFileSync(full, 'utf8');
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end(html.replace('<head>', `<head>\n${harness}`));
+      return;
+    }
+    res.writeHead(200, { 'content-type': MIME[path.extname(full)] ?? 'application/octet-stream' });
+    fs.createReadStream(full).pipe(res);
+  });
+
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const { port } = server.address();
+  const url = `http://127.0.0.1:${port}/${targetRel}`;
+  let proc = null, userDataDir = null, timer = null;
+  try {
+    userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), `f3d-flagship-${mode}-`));
+    proc = spawn(findChromeBinary(), [
+      '--headless=new',
+      '--no-sandbox',
+      '--disable-gpu-sandbox',
+      '--enable-unsafe-webgpu',
+      '--use-gl=angle',
+      '--use-angle=metal',
+      '--enable-features=Vulkan,WebGPU',
+      '--ignore-gpu-blocklist',
+      '--window-size=800,600',
+      `--user-data-dir=${userDataDir}`,
+      url,
+    ], { stdio: 'ignore' });
+    return await Promise.race([
+      reportPromise,
+      new Promise((_, rej) => {
+        timer = setTimeout(() => rej(new Error(`Flagship ${mode} timed out (90s)`)), 90000);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (proc) proc.kill('SIGKILL');
+    if (userDataDir) { try { fs.rmSync(userDataDir, { recursive: true, force: true }); } catch {} }
+    server.closeAllConnections?.();
+    server.close();
+  }
+}
+
+async function runFlagship(spec) {
+  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), `f3d-flagship-${spec.tag}-out-`));
+  try {
+    const entry = path.join(UPSTREAM_DIR, spec.entryRel);
+    const buildRes = await buildApplication(entry, outDir, {
+      documentRoot: UPSTREAM_DIR,
+      packageRootUrl: UPSTREAM_DIR,
+      routeWebGLRenderer: true,
+      routeWebGPURenderer: true,
+      specializeNumeric: true,
+    });
+    const buildSummary = {
+      routed: Boolean(buildRes.rendererRoute?.routed),
+      routeReason: buildRes.rendererRoute?.reason ?? null,
+      targets: (buildRes.rendererRoute?.targets ?? []).map((t) => t.exportName),
+      exactSites: buildRes.rendererRoute?.exactConstructionSites?.length ?? 0,
+      emittedCount: buildRes.emittedFiles?.length ?? 0,
+    };
+    assert.equal(buildSummary.routed, true, `${spec.tag} must route to WebGPU (got ${buildSummary.routeReason})`);
+    assert.equal(buildSummary.exactSites, 0, `${spec.tag} must have 0 exact-backend construction sites`);
+
+    const cand = await runBrowser(outDir, buildRes.htmlFile, 'candidate', spec.settleMs, spec.onDemand, Boolean(spec.isWebGPU));
+    const ref = await runBrowser(UPSTREAM_DIR, spec.entryRel, 'reference', spec.settleMs, spec.onDemand, Boolean(spec.isWebGPU));
+    const diff = diffGrids(ref.frame, cand.frame);
+
+    const strip = (s) => ({ ...s, frame: s.frame ? (({ grid, ...r }) => r)(s.frame) : null });
+    const summary = { tag: spec.tag, entry: spec.entryRel, build: buildSummary, candidate: strip(cand), reference: strip(ref), diff };
+    const outPath = path.join(EVIDENCE_DIR, `${spec.tag}_live_chrome.json`);
+    fs.writeFileSync(outPath, JSON.stringify(summary, null, 2) + '\n', 'utf8');
+    console.log(`[flagship:${spec.tag}]`, JSON.stringify({
+      routed: buildSummary.routed,
+      candGpu: { webgpu: cand.webgpuContextCalls, webgl: cand.webglContextCalls, submits: cand.gpuSubmits, errs: [...cand.gpuErrors, ...cand.scopedGpuErrors, ...cand.pageErrors, ...cand.consoleErrors] },
+      diff,
+      evidence: outPath,
+    }));
+
+    assert.equal(cand.ok, true, cand.error ?? `${spec.tag} candidate failed`);
+    assert.ok(cand.webgpuContextCalls >= 1, `${spec.tag} must run through WebGPU`);
+    assert.equal(cand.webglContextCalls, 0, `${spec.tag} must not fall back to WebGL`);
+    assert.ok(cand.gpuSubmits >= 1, `${spec.tag} must submit GPU work`);
+    assert.deepEqual(cand.gpuErrors, [], `${spec.tag} WebGPU uncaptured errors: ${JSON.stringify(cand.gpuErrors)}`);
+    assert.deepEqual(cand.scopedGpuErrors, [], `${spec.tag} WebGPU scoped errors: ${JSON.stringify(cand.scopedGpuErrors)}`);
+    assert.deepEqual(cand.pageErrors, [], `${spec.tag} page errors: ${JSON.stringify(cand.pageErrors)}`);
+    assert.deepEqual(cand.consoleErrors, [], `${spec.tag} console errors: ${JSON.stringify(cand.consoleErrors)}`);
+    assert.ok(cand.frame?.lumaStdDev > 1.0, `${spec.tag} rendered flat/blank image`);
+    assert.equal(ref.ok, true, ref.error ?? `${spec.tag} reference failed`);
+    if (spec.isWebGPU) {
+      assert.ok(ref.webgpuContextCalls >= 1, `${spec.tag} reference must run through WebGPU`);
+      assert.equal(ref.webglContextCalls, 0, `${spec.tag} reference must not fall back to WebGL`);
+      assert.deepEqual(ref.gpuErrors, [], `${spec.tag} reference WebGPU errors: ${JSON.stringify(ref.gpuErrors)}`);
+      assert.deepEqual(ref.scopedGpuErrors, [], `${spec.tag} reference WebGPU scoped errors: ${JSON.stringify(ref.scopedGpuErrors)}`);
+    } else {
+      assert.equal(ref.webgpuContextCalls, 0);
+      assert.ok(ref.webglContextCalls >= 1);
+    }
+    assert.equal(diff.comparable, true, `${spec.tag} missing comparable grid`);
+    assert.ok(diff.mae <= spec.maxMae, `${spec.tag} MAE too high vs reference: ${diff.mae}/255 (limit ${spec.maxMae})`);
+    return summary;
+  } finally {
+    try { fs.rmSync(outDir, { recursive: true, force: true }); } catch {}
+  }
+}
+
+const arg = (process.argv[2] || 'all').toLowerCase();
+const selected = arg === 'all' ? Object.keys(FLAGSHIPS) : arg.split(',').map((s) => s.trim()).filter(Boolean);
+for (const key of selected) {
+  if (!FLAGSHIPS[key]) throw new Error(`Unknown flagship "${key}" (expected ${Object.keys(FLAGSHIPS).join(', ')}, or all)`);
+  await runFlagship(FLAGSHIPS[key]);
+}
+console.log(`[flagships:${selected.join(',')}] PASS`);

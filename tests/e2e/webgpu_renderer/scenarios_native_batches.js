@@ -54,7 +54,9 @@ function arrayBatchStage(T, renderer, indexed) {
   companion.position.set(.3, -.45, .5); companion.renderOrder = 1;
   result.scene.add(backdrop, source.mesh, companion);
   if (!indexed) {
-    renderer.getRenderTarget().samples = 4;
+    const target = renderer.getRenderTarget();
+    if (target) target.samples = 4;
+    else if (renderer.samples !== 4) throw new Error('The batched ArrayCamera canvas requires 4x MSAA');
     renderer.setPixelRatio(2);
   }
   const render = renderer.render.bind(renderer); let frame = 0;

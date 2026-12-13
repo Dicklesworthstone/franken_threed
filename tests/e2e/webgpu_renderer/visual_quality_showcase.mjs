@@ -48,7 +48,7 @@ try {
     { GBUFFER_MOTION_SENTINEL, MOTION_MERGE_BUF_WGSL, packLightSplitCpu },
     { createGpuVisualQualityPipeline, VISUAL_QUALITY_MRT_COMPOSITE_WGSL, packVisualCompositeUniforms },
     { createGpuTextureVisualPipeline },
-    { SSGI_BITMASK_HALF_RES_WGSL, packSsgiBitmaskUniforms },
+    { SSGI_BITMASK_HALF_RES_WGSL, SSGI_BITMASK_UNIFORM_BYTES, packSsgiBitmaskUniforms },
     { projectedCsm3PcssWgsl },
   ] = await Promise.all([
     import('/f3d_visual/visual_preset.mjs'),
@@ -235,11 +235,13 @@ try {
     const hdrTex = device.createTexture({ size: [w, h, 1], format: 'rgba16float', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
     const depTex = device.createTexture({ size: [w, h, 1], format: 'r32float', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
     const normTex = device.createTexture({ size: [w, h, 1], format: 'rgba16float', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+    const velTex = device.createTexture({ size: [w, h, 1], format: 'rgba16float', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
     const outTex = device.createTexture({ size: [hw, hh, 1], format: 'rgba16float', usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC });
     device.queue.writeTexture({ texture: hdrTex }, hdr16, { bytesPerRow: w * 8 }, [w, h, 1]);
     device.queue.writeTexture({ texture: depTex }, depth, { bytesPerRow: w * 4 }, [w, h, 1]);
     device.queue.writeTexture({ texture: normTex }, norm16, { bytesPerRow: w * 8 }, [w, h, 1]);
-    const uBuf = device.createBuffer({ size: 64, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    device.queue.writeTexture({ texture: velTex }, new Uint16Array(w * h * 4), { bytesPerRow: w * 8 }, [w, h, 1]);
+    const uBuf = device.createBuffer({ size: SSGI_BITMASK_UNIFORM_BYTES, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     device.queue.writeBuffer(uBuf, 0, packSsgiBitmaskUniforms({
       halfWidth: hw, halfHeight: hh, fullWidth: w, fullHeight: h,
       tanHalfFovX: 0.577, tanHalfFovY: 0.577, near: 0.1, far: 100, radius: 2.5, thickness: 0.4, slices: 4, stepsPerSlice: 6, giBoost: 2.0,
@@ -253,6 +255,7 @@ try {
         { binding: 3, resource: normTex.createView() },
         { binding: 4, resource: sampler },
         { binding: 5, resource: outTex.createView() },
+        { binding: 6, resource: velTex.createView() },
       ],
     });
     const readBuf = device.createBuffer({ size: 256 * hh, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
@@ -279,7 +282,7 @@ try {
       for (let hx = 28; hx <= 30; hx++) { oAo += f16ToF32(raw16[hy * 128 + hx * 4 + 3]); oN++; }
     }
     readBuf.unmap();
-    for (const r of [hdrTex, depTex, normTex, outTex, uBuf, readBuf]) r.destroy();
+    for (const r of [hdrTex, depTex, normTex, velTex, outTex, uBuf, readBuf]) r.destroy();
     const gi = [+(cR/cN).toFixed(4), +(cG/cN).toFixed(4), +(cB/cN).toFixed(4)];
     const cornerAo = +(cAo/cN).toFixed(4), openAo = +(oAo/oN).toFixed(4);
     checks.ssgiCornellBleed = {

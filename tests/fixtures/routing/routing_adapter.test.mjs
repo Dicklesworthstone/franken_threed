@@ -699,9 +699,31 @@ test("Positive: Real H1 module graph JSON (schema 1.0.0) consumed directly by de
   );
   assert.equal(h1Bundle.schema_version, "1.0.0");
 
-  // 1. Capable WebGPU host with admitted specialization -> SPECIALIZED_WEBGPU
-  const specializedDecision = decideRendererRoute({
+  // 1. Real unmodified H1 imports Inspector.js which mutates native backend prototypes,
+  // so sound analysis conservatively retains EXACT_BACKEND with OPAQUE_GL_ESCAPE.
+  const h1Decision = decideRendererRoute({
     analysis: h1Bundle,
+    hostCapabilities: { hasWebGPU: true, hasWebGL: true },
+    specializationAvailable: true,
+  });
+  assert.equal(h1Decision.route, ExecutionRoute.EXACT_BACKEND);
+  assert.equal(h1Decision.constructorName, "WebGPURenderer");
+  assert.ok(h1Decision.reasons.includes(EscapeReason.UNRESOLVED_FORCE_WEBGL));
+  assert.ok(h1Decision.reasons.includes(EscapeReason.OPAQUE_GL_ESCAPE));
+
+  // 1b. Without opaque escapes, capable WebGPU host with admitted specialization -> SPECIALIZED_WEBGPU
+  const cleanH1 = structuredClone(extractGraphRoutingFacts(h1Bundle));
+  cleanH1.hasOpaqueGLEscapes = false;
+  cleanH1.has_opaque_gl_escapes = false;
+  cleanH1.escapes = [];
+  cleanH1.constructionSites[0].analysis.hasOpaqueGLEscapes = false;
+  cleanH1.constructionSites[0].analysis.has_opaque_gl_escapes = false;
+  cleanH1.construction_sites[0].analysis.hasOpaqueGLEscapes = false;
+  cleanH1.construction_sites[0].analysis.has_opaque_gl_escapes = false;
+  const specializedDecision = decideRendererRoute({
+    constructorName: cleanH1.constructionSites[0].constructorName,
+    options: cleanH1.constructionSites[0].options,
+    analysis: cleanH1,
     hostCapabilities: { hasWebGPU: true, hasWebGL: true },
     specializationAvailable: true,
   });
@@ -709,18 +731,22 @@ test("Positive: Real H1 module graph JSON (schema 1.0.0) consumed directly by de
   assert.equal(specializedDecision.constructorName, "WebGPURenderer");
   assert.ok(specializedDecision.reasons.includes(EscapeReason.UNRESOLVED_FORCE_WEBGL));
 
-  // 2. Capable WebGPU host without specialization -> RETAINED_UPSTREAM
+  // 2. Capable WebGPU host without specialization -> RETAINED_UPSTREAM (clean graph)
   const retainedDecision = decideRendererRoute({
-    analysis: h1Bundle,
+    constructorName: cleanH1.constructionSites[0].constructorName,
+    options: cleanH1.constructionSites[0].options,
+    analysis: cleanH1,
     hostCapabilities: { hasWebGPU: true, hasWebGL: true },
     specializationAvailable: false,
   });
   assert.equal(retainedDecision.route, ExecutionRoute.RETAINED_UPSTREAM);
   assert.ok(retainedDecision.reasons.includes(EscapeReason.UNRESOLVED_FORCE_WEBGL));
 
-  // 3. Host lacking WebGPU -> EXACT_BACKEND fallback
+  // 3. Host lacking WebGPU -> EXACT_BACKEND fallback (clean graph triggers HOST_LIMITATION_FALLBACK)
   const fallbackDecision = decideRendererRoute({
-    analysis: h1Bundle,
+    constructorName: cleanH1.constructionSites[0].constructorName,
+    options: cleanH1.constructionSites[0].options,
+    analysis: cleanH1,
     hostCapabilities: { hasWebGPU: false, hasWebGL: true },
     specializationAvailable: false,
   });
@@ -753,8 +779,10 @@ test("Positive: evaluateModuleGraphRoutes maps all construction sites in module 
 
   assert.equal(evaluatedSites.length, 1);
   assert.equal(evaluatedSites[0].constructorName, "WebGPURenderer");
-  assert.equal(evaluatedSites[0].decision.route, ExecutionRoute.SPECIALIZED_WEBGPU);
+  // Sound routing keeps real H1 on EXACT_BACKEND while Inspector mutates backend prototypes.
+  assert.equal(evaluatedSites[0].decision.route, ExecutionRoute.EXACT_BACKEND);
   assert.ok(evaluatedSites[0].decision.reasons.includes(EscapeReason.UNRESOLVED_FORCE_WEBGL));
+  assert.ok(evaluatedSites[0].decision.reasons.includes(EscapeReason.OPAQUE_GL_ESCAPE));
 });
 
 test("Route report formatting includes decisions and no-claim attestations", () => {
@@ -856,17 +884,40 @@ test("Regression: Real H1 bundle with non-literal forceWebGL (! api.webgpu) reco
   );
   assert.equal(site.options.forceWebGLUnresolved, true);
 
-  // 2. Static decision must record EscapeReason.UNRESOLVED_FORCE_WEBGL and NOT coerce to true (EXACT_BACKEND)
+  // 2. Static decision preserves UNRESOLVED_FORCE_WEBGL; real H1 also reports OPAQUE_GL_ESCAPE
+  // (Inspector prototype mutation), keeping the route soundly on EXACT_BACKEND.
   const staticDecision = decideRendererRoute({
     analysis: h1Bundle,
     hostCapabilities: { hasWebGPU: true, hasWebGL: true },
     specializationAvailable: true,
   });
-  assert.equal(staticDecision.route, ExecutionRoute.SPECIALIZED_WEBGPU);
+  assert.equal(staticDecision.route, ExecutionRoute.EXACT_BACKEND);
   assert.ok(
     staticDecision.reasons.includes(EscapeReason.UNRESOLVED_FORCE_WEBGL),
     "Decision must include UNRESOLVED_FORCE_WEBGL reason",
   );
+  assert.ok(
+    staticDecision.reasons.includes(EscapeReason.OPAQUE_GL_ESCAPE),
+    "Real H1 decision must include OPAQUE_GL_ESCAPE due to Inspector prototype mutation",
+  );
+  // With opaque escape cleared, unresolved forceWebGL does NOT coerce to EXACT_BACKEND.
+  const cleanFacts = structuredClone(graphFacts);
+  cleanFacts.hasOpaqueGLEscapes = false;
+  cleanFacts.has_opaque_gl_escapes = false;
+  cleanFacts.escapes = [];
+  cleanFacts.constructionSites[0].analysis.hasOpaqueGLEscapes = false;
+  cleanFacts.constructionSites[0].analysis.has_opaque_gl_escapes = false;
+  cleanFacts.construction_sites[0].analysis.hasOpaqueGLEscapes = false;
+  cleanFacts.construction_sites[0].analysis.has_opaque_gl_escapes = false;
+  const cleanStatic = decideRendererRoute({
+    constructorName: cleanFacts.constructionSites[0].constructorName,
+    options: cleanFacts.constructionSites[0].options,
+    analysis: cleanFacts,
+    hostCapabilities: { hasWebGPU: true, hasWebGL: true },
+    specializationAvailable: true,
+  });
+  assert.equal(cleanStatic.route, ExecutionRoute.SPECIALIZED_WEBGPU);
+  assert.ok(cleanStatic.reasons.includes(EscapeReason.UNRESOLVED_FORCE_WEBGL));
 
   // 3. Passing options.forceWebGL = "unresolved" directly also records UNRESOLVED_FORCE_WEBGL without coercing
   const directUnresolvedDecision = decideRendererRoute({
@@ -914,12 +965,12 @@ test("Regression: Real H1 bundle with non-literal forceWebGL (! api.webgpu) reco
   assert.equal(runtimeForcedInstance.isWebGPURenderer, true);
   assert.equal(runtimeForcedInstance.opts.forceWebGL, true);
 
-  // When runtime option evaluates to forceWebGL: false (default H1 without ?backend=webgl), routes to SPECIALIZED_WEBGPU
+  // When runtime option evaluates to forceWebGL: false on an escape-free graph, routes to SPECIALIZED_WEBGPU
   const runtimeUnforcedInstance = router.routeAndConstruct({
     constructorFn: MockWebGPURenderer,
     constructorName: "WebGPURenderer",
     options: { canvas: "canvas-runtime-unforced", forceWebGL: false },
-    analysis: h1Bundle,
+    analysis: cleanFacts,
     hostCapabilities: { hasWebGPU: true, hasWebGL: true },
   });
   assert.equal(getRendererRoute(runtimeUnforcedInstance), ExecutionRoute.SPECIALIZED_WEBGPU);
@@ -1168,13 +1219,32 @@ test("Positive: H1 production route preserves WebGPURenderer, keeps diagnostics 
   assert.ok(decisionLog1[0].reasons.includes(EscapeReason.EXPLICIT_SOURCE_SELECTION));
   assert.ok(typeof decisionLog1[0].group === "string" && decisionLog1[0].group.length > 0);
 
-  // 3. H1 WebGPU branch (SPECIALIZED_WEBGPU): constructs WebGPURenderer({ forceWebGL: false })
+  // 3. Clean (Inspector-free) H1 WebGPU branch (SPECIALIZED_WEBGPU) vs real H1 (EXACT_BACKEND)
+  const realUnforcedDecision = decideRendererRoute({
+    constructorName: "WebGPURenderer",
+    options: { forceWebGL: false },
+    analysis: h1Bundle,
+    hostCapabilities: { hasWebGPU: true, hasWebGL: true },
+    specializationAvailable: true,
+  });
+  assert.equal(realUnforcedDecision.route, ExecutionRoute.EXACT_BACKEND);
+  assert.ok(realUnforcedDecision.reasons.includes(EscapeReason.OPAQUE_GL_ESCAPE));
+
+  const cleanH1Analysis = structuredClone(extractGraphRoutingFacts(h1Bundle));
+  cleanH1Analysis.hasOpaqueGLEscapes = false;
+  cleanH1Analysis.has_opaque_gl_escapes = false;
+  cleanH1Analysis.escapes = [];
+  cleanH1Analysis.constructionSites[0].analysis.hasOpaqueGLEscapes = false;
+  cleanH1Analysis.constructionSites[0].analysis.has_opaque_gl_escapes = false;
+  cleanH1Analysis.construction_sites[0].analysis.hasOpaqueGLEscapes = false;
+  cleanH1Analysis.construction_sites[0].analysis.has_opaque_gl_escapes = false;
+
   const unforcedSpan = "examples/webgpu_performance_renderbundle.html:95:3";
   const unforcedInstance = router.routeAndConstruct({
     constructorFn: MockRenderableWebGPURenderer,
     constructorName: "WebGPURenderer",
     options: { canvas: "canvas-h1-unforced", forceWebGL: false },
-    analysis: h1Bundle,
+    analysis: cleanH1Analysis,
     hostCapabilities: { hasWebGPU: true, hasWebGL: true },
     sourceSpan: unforcedSpan,
   });
@@ -1224,7 +1294,7 @@ test("Positive: H1 production route preserves WebGPURenderer, keeps diagnostics 
         constructorFn: MockRenderableWebGPURenderer,
         constructorName: "WebGPURenderer",
         options: { canvas: "canvas-h1-forced", forceWebGL: false }, // canvas-h1-forced is locked to EXACT_BACKEND
-        analysis: h1Bundle,
+        analysis: cleanH1Analysis,
         hostCapabilities: { hasWebGPU: true, hasWebGL: true },
         sourceSpan: offendingSpan,
       });

@@ -1,4 +1,12 @@
 import { scenarios } from './scenarios.js';
+
+// The two canvas entry points must request the same default sample count.
+export function usesCanvasMSAA(name) {
+  return ['native_pipeline_msaa_depth', 'native_pipeline_mrt_updates', 'native_clipping_msaa',
+    'native_clipping_extensions_msaa', 'native_pipeline_history_accumulation',
+    'native_batches_array_camera_msaa'].includes(name);
+}
+
 // Renders one scenario (location.hash) in the page's renderer, then publishes
 // a pixel grid sampled through a 2D canvas in the same animation frame.
 export async function run(THREE, createRenderer) {

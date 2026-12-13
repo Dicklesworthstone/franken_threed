@@ -933,6 +933,8 @@ export const scenarios = {
     scene.add(mesh, mesh2, sun, new THREE.AmbientLight(0xffffff, 0.4));
     return { scene, camera: camera(THREE, [0, 0.4, 3]) };
   },
+  many_lights(THREE) { return manyLights(THREE, 9); },
+  many_lights_64(THREE) { return manyLights(THREE, 64); },
   // RectAreaLight (LTC tables) and a projected spot-light map: lights only the
   // r186 programs shade, so lit materials take the program route.
   shaderlib_area_lights(THREE) {
@@ -1146,6 +1148,21 @@ function arrayCameraScene(THREE, renderer, pixelRatio) {
   array.layers.enableAll(); array.position.z = 3; array.updateMatrixWorld();
   return {scene, camera: array};
 }
+function manyLights(THREE, count) {
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x102030);
+  scene.add(new THREE.Mesh(new THREE.SphereGeometry(.85, 48, 32),
+    new THREE.MeshStandardMaterial({color: 0xe8e8e8, roughness: .65})));
+  // Only the last lamp contributes blue. Dropping the tail is visible.
+  for (let i = 0; i < count; i++) {
+    const last = i === count - 1;
+    const lamp = new THREE.PointLight(last ? 0x0044ff : 0xff4400, last ? 6 : 3.6 / (count - 1), 5);
+    lamp.position.set(1.4 * Math.cos(i), 1.4 * Math.sin(i), 1.6);
+    scene.add(lamp);
+  }
+  return { scene, camera: camera(THREE, [0, 0, 3]) };
+}
+
 function camera(THREE, position = [0, 0, 3.2]) {
   const c = new THREE.PerspectiveCamera(50, 320 / 240, 0.1, 50);
   c.position.set(...position); c.lookAt(0, 0, 0);
