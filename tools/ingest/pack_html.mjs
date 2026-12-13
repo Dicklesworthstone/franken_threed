@@ -17,7 +17,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import * as acorn from "acorn";
 import * as walk from "acorn-walk";
 import { audioWorkletImports, audioWorkletMethod, findAudioWorkletCalls, mayMutateAudioWorklet } from "./audio_worklets.mjs";
-import { embedGltfAssets } from "./pack_gltf.mjs";
+import { embedGltfAssets, readGltfAssets } from "./pack_gltf.mjs";
 import { createDynamicImportClassifier } from "./ast_analyzer.mjs";
 import { createImportedStringResolver } from "./module_string_constants.mjs";
 import { readThreeLoaderResourceModule, isThreeWorkerLoaderResourceModule } from "./three_loader_resources.mjs";
@@ -330,6 +330,16 @@ export function packHtml(
     const data = /^data:([^;,]*)[;,]/i.exec(url);
     if (data) usesAssetSource(data[1].toLowerCase(), raw);
     return !!data;
+  }
+  function gltfImageSources(images = []) {
+    // r186 GLTFLoader creates a Blob URL for each bufferView image. Depending
+    // on host capabilities, ImageBitmapLoader fetches it or ImageLoader sets src.
+    for (const image of images) {
+      if (image.bufferView !== undefined) {
+        usesSource("connect-src", "blob:");
+        usesSource("img-src", "blob:");
+      } else if (/^data:/i.test(image.uri)) usesSource("img-src", "data:");
+    }
   }
   let documentRequestUsed = false, documentRequestMutated = false;
   const documentMediaUsed = new Set(), documentMediaMutations = new Set();
@@ -800,6 +810,17 @@ export function packHtml(
       for (const [, url] of sourceLoaderRuntime.entries) {
         embeddedSource(url, true);
         if (/^data:image\//i.test(url)) usesSource("img-src", "data:");
+        const model = /^data:model\/gltf(-binary|\+json);[^,]*;base64,/.exec(url);
+        if (model) {
+          // Loader tables preserve original bytes and bypass assetFor. A
+          // malformed FileLoader response must still reach the application.
+          try {
+            const bytes = Buffer.from(url.slice(model[0].length), "base64");
+            gltfImageSources(readGltfAssets(bytes, model[1] === "-binary", fail).model.images);
+          } catch (error) {
+            if (!(error instanceof HtmlPackingError)) throw error;
+          }
+        }
       }
       if (sourceLoaderRuntime.usdImages) usesSource("img-src", "blob:");
     }
@@ -1251,6 +1272,9 @@ export function packHtml(
         if (boundAt(node, "URL")) fail("WORKER_BINDING", `${from}: shadowed asset URL constructor`);
         uses("URL");
         allowedMeta.add(origin.object);
+        // The resulting URL can be fetched in a different module, including
+        // by Three's FileLoader. Mark this use even on an asset cache hit.
+        usesSource("connect-src", "data:");
         if (value !== null) {
           add(node, `new URL(${JSON.stringify(assetFor(local(value, from), false, Boolean(workerLoaderRuntime)))})`);
         } else {
@@ -1318,7 +1342,11 @@ export function packHtml(
         )
           fail("DYNAMIC_CODE", "Dynamic code cannot establish a closed module graph");
         const request = documentFetchSites.get(node);
-        if (request && !request.candidates.every(value => value.startsWith("data:"))) {
+        if (request && request.candidates.every(value => value.startsWith("data:"))) {
+          for (const value of request.candidates) embeddedSource(value, true);
+          return;
+        }
+        if (request) {
           if (!request.admitted)
             fail("FETCH_URL", `${from}: ${request.reason} requires the normal networked build`);
           if (request.candidates.some(value => !value.startsWith("data:") &&
@@ -1418,7 +1446,7 @@ export function packHtml(
     try {
       output =
         raw ? bytes : ext === ".gltf" || ext === ".glb"
-          ? embedGltfAssets(bytes, ext === ".glb", (uri) => assetFor(local(uri, url)), fail)
+          ? embedGltfAssets(bytes, ext === ".glb", (uri) => assetFor(local(uri, url)), fail, gltfImageSources)
           : stylesheet || ext === ".css"
             ? Buffer.from(css(text(bytes), url))
             : bytes;

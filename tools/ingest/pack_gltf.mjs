@@ -3,7 +3,7 @@
  * BIN/unknown chunks retain their exact bytes and relative buffer-view offsets.
  * This is packaging, not model decoding or a replacement for GLTFLoader.
  */
-function readGltfAssets(bytes, binary, fail) {
+export function readGltfAssets(bytes, binary, fail) {
   let jsonBytes = bytes,
     tail = null;
   if (binary) {
@@ -62,7 +62,7 @@ export function gltfAssetUris(bytes, binary, fail) {
   return readGltfAssets(bytes, binary, fail).resources.map((item) => item.uri);
 }
 
-export function embedGltfAssets(bytes, binary, embed, fail) {
+export function embedGltfAssets(bytes, binary, embed, fail, onImages) {
   const { model, tail, resources } = readGltfAssets(bytes, binary, fail);
   const coreReferences = new Set(resources);
   let changed = false;
@@ -89,6 +89,7 @@ export function embedGltfAssets(bytes, binary, embed, fail) {
     }
   }
   inspect(model);
+  onImages?.(model.images);
   if (!changed) return bytes;
   function encode(value, depth = 0) {
     if (depth > 128) fail("GLTF_RESOURCE", "glTF nesting exceeds the packaging bound");

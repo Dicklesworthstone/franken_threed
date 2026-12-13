@@ -7,6 +7,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { buildApplication } from "./build_application.mjs";
 import { embedGltfAssets } from "./pack_gltf.mjs";
 import { packHtml } from "./pack_html.mjs";
+import { createThreeLoaderResourceModule } from "./three_loader_resources.mjs";
+import { startApplicationServer } from "./serve_application.mjs";
 
 const fail = (code, message) => {
   throw Object.assign(new Error(message), { code });
@@ -108,6 +110,30 @@ test("rejects truncated GLB or unsupported extension URIs instead of silently sh
   });
 });
 
+test("standalone GLTFLoader permits buffer-view texture blobs on both native image paths", async () => {
+  const source = glb({asset: {version: "2.0"}, buffers: [{byteLength: 4}],
+    bufferViews: [{buffer: 0, byteLength: 4}], images: [{bufferView: 0, mimeType: "image/png"}]});
+  for (const script of [
+    "export const url = new URL('./scene.glb', import.meta.url);",
+    createThreeLoaderResourceModule(new Map([["scene.glb", {source}]])),
+  ]) {
+    const root = buildFixture({"scene.glb": source}, script);
+    const out = path.join(root, "single.html");
+    const pack = packHtml(path.join(root, "index.html"), out);
+    assert.deepEqual(pack.cspSources["connect-src"], ["blob:", "data:"]);
+    assert.ok(pack.cspSources["img-src"].includes("blob:"));
+    assert.ok(!pack.cspSources["script-src"].includes("blob:"));
+    await fs.promises.writeFile(path.join(root, "single.f3d-report.json"),
+      JSON.stringify({application: {deployment: "standalone", single_html: pack}}));
+    const server = await startApplicationServer(out, {port: 0, csp: true});
+    try {
+      const response = await fetch(server.url, {signal: AbortSignal.timeout(10000)});
+      assert.match(response.headers.get("content-security-policy"), /; connect-src blob: data:(;|$)/);
+      await response.arrayBuffer();
+    } finally { await server.close(); }
+  }
+});
+
 test("single HTML packs a model relative to the model file, including binary and texture bytes", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "f3d-model-html-"));
   fs.mkdirSync(path.join(root, "models"));
@@ -129,6 +155,8 @@ test("single HTML packs a model relative to the model file, including binary and
   const out = path.join(root, "single.html"),
     result = packHtml(path.join(root, "index.html"), out);
   assert.equal(result.assetCount, 3);
+  assert.deepEqual(result.cspSources["connect-src"], ["data:"]);
+  assert.deepEqual(result.cspSources["img-src"], ["data:"]);
   const html = fs.readFileSync(out, "utf8"),
     map = JSON.parse(/<script type="importmap">(.*?)<\/script>/.exec(html)[1]);
   const js = Buffer.from(

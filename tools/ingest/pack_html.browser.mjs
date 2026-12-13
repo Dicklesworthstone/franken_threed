@@ -84,7 +84,7 @@ const files = {
   "app.css": `@import './colors.css'; body{background-image:url('./pixel.png');} body::after{content:'url(not-a-resource.png)';}`,
   "colors.css": `#title{color:rgb(12,34,56)}`,
   "pixel.png": Buffer.from(
-    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==",
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFAAH/yA9iFgAAAABJRU5ErkJggg==",
     "base64",
   ),
   "add.wasm": Buffer.from([

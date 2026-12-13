@@ -392,7 +392,17 @@ test("packed nested module workers retain lexical finite string choices", async 
   }
 });
 
-test("mutable, imported, shadowed and URL-object selectors retain ordinary deployment", () => {
+test("an immutable default import closes a worker entry and retains the module body", async () => {
+  const f = fixture({"choice.mjs": "export default './worker.mjs';"},
+    "import entry from './choice.mjs';new Worker(entry,{type:'module'});");
+  assert.equal(f.pack().workerCount, 1);
+  const [factory] = factories(f.output);
+  const source = await body(factory);
+  const loaded = await import("data:text/javascript;base64," + Buffer.from(source).toString("base64"));
+  assert.equal(loaded.answer, 42);
+});
+
+test("mutable local or imported bindings, shadowed and URL-object selectors retain ordinary deployment", () => {
   for (const source of [
     "let entry='./worker.mjs';new Worker(entry,{type:'module'});",
     "const entry='./worker.mjs';function start(entry){new Worker(entry,{type:'module'});}",
@@ -400,7 +410,7 @@ test("mutable, imported, shadowed and URL-object selectors retain ordinary deplo
     "import entry from './choice.mjs';new Worker(entry,{type:'module'});",
     "const entry=new URL('./worker.mjs',import.meta.url);entry.pathname='/other.mjs';new Worker(entry,{type:'module'});",
   ]) {
-    const f=fixture({"choice.mjs":"export default './worker.mjs';"},source);
+    const f=fixture({"choice.mjs":"let entry='./worker.mjs';export {entry as default};"},source);
     assert.throws(()=>f.pack(),{code:'WORKER_URL'});
     assert.equal(fs.existsSync(f.output),false);
   }

@@ -24,8 +24,8 @@ const MIME_TYPES = {
 const CSP_SOURCES = new Map([
   ["script-src", ["data:", "blob:", "'wasm-unsafe-eval'"]], ["worker-src", ["blob:", "data:"]],
   ["style-src-attr", ["'unsafe-hashes'"]],
-  ["img-src", ["data:", "blob:"]],
-  ...["style", "font", "media", "connect"].map(kind => [kind + "-src", ["data:"]]),
+  ["img-src", ["data:", "blob:"]], ["connect-src", ["data:", "blob:"]],
+  ...["style", "font", "media"].map(kind => [kind + "-src", ["data:"]]),
 ]);
 
 function readStandalone(root, entry) {

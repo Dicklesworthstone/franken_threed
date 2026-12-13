@@ -139,6 +139,22 @@ test("standalone CSP admits qualified Wasm hosts without granting JavaScript eva
   }
 });
 
+test("standalone CSP covers native fetch of module assets and pre-embedded GETs", () => {
+  for (const source of [
+    "const url = new URL('./mesh.bin', import.meta.url); fetch(url, {signal});",
+    "fetch(new URL(flag ? './mesh.bin' : './b.bin', import.meta.url), {signal});",
+    "fetch(new Request('data:text/plain,hello', {signal}));",
+  ]) {
+    const {result} = build({"index.html": '<script type="module" src="main.js"></script>',
+      "main.js": "const signal = AbortSignal.timeout(10000), flag = true;" + source,
+      "mesh.bin": "mesh", "b.bin": "other"});
+    assert.deepEqual(result.cspSources["connect-src"], ["data:"], source);
+    assert.deepEqual(result.cspSources["script-src"].filter(s => !s.startsWith("'sha256-")), ["data:"]);
+  }
+  const {result} = build({"index.html": '<img src="image.png">', "image.png": "image"});
+  assert.equal(result.cspSources["connect-src"], undefined);
+});
+
 test("CSP hashes cover the final parser-visible scripts and styles without changing the host policy", () => {
   const {html, result} = build({
     "index.html": '<head><style>p{background:url("a.png")}</style></head>' +
