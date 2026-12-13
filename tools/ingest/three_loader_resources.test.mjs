@@ -1473,6 +1473,18 @@ test("the generated codec-worker host hook forwards native construction, options
   }
 });
 
+test("packed SVG loader styles use exact XML text and attribute hashes under CSP", () => {
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg"><!-- <path style="ignored"/> -->' +
+    '<style><![CDATA[.a { fill: red; }]]></style><path style="stroke:\r\n&#35;abc"/>' +
+    '<circle style="stroke: #abc"/><path style=""/></svg>';
+  const runtime = createThreeLoaderResourceModule(new Map([["art.svg", {source: Buffer.from(svg)}]]));
+  const f = fixture({"index.html": '<script type="module" src="loader.mjs"></script>', "loader.mjs": runtime});
+  const {cspSources} = packHtml(f.entry, f.packed);
+  const hash = text => "'sha256-" + createHash("sha256").update(text).digest("base64") + "'";
+  assert.deepEqual(cspSources["style-src-attr"], [hash("stroke: #abc"), hash(""), "'unsafe-hashes'"].sort());
+  assert.deepEqual(cspSources["style-src"], [hash(".a { fill: red; }")]);
+});
+
 test("CSP accounts for fetch and image uses of embedded loader resources, including rooted documents", () => {
   for (const [name, documentPath] of [["model.json", null], ["texture.png", "sub/index.html"]]) {
     const runtime = createThreeLoaderResourceModule(new Map([[name, {source: name.endsWith(".png") ? pixel : "{}"}]]), {documentPath});

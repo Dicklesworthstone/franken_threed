@@ -349,7 +349,6 @@ export function packHtml(
     csp.get(directive).add(value);
   }
   function inlineStyleAttribute(value) {
-    if (!value) return;
     usesSource("style-src-attr", "'unsafe-hashes'");
     usesSource("style-src-attr", cspHash(value));
   }
@@ -360,7 +359,8 @@ export function packHtml(
     for (const tag of htmlContextTags(xml)) {
       if (tag.closing || tag.comment) continue;
       const style = attributes(tag.attributes).style;
-      if (style) inlineStyleAttribute(entities(style.replace(/[\t\n]/g, " ")));
+      // WebKit checks even style="" in a parsed SVG document.
+      if (style !== undefined) inlineStyleAttribute(entities(style.replace(/[\t\n]/g, " ")));
       if (tag.rawName === "style" && tag.body) {
         const cssText = tag.body.split(/(<!\[CDATA\[[\s\S]*?\]\]>)/g)
           .map((part, i) => i % 2 ? part.slice(9, -3) : entities(part)).join("");
@@ -1704,7 +1704,7 @@ export function packHtml(
     if (attrs.style !== undefined) {
       changes.style = css(get("style"), base);
       // CSP sees the decoded attribute, including any newly embedded URLs.
-      inlineStyleAttribute(changes.style);
+      if (changes.style) inlineStyleAttribute(changes.style);
     }
     if (Object.keys(changes).length || changedBody) {
       const open = `<${tag.rawName}${replaceAttributes(raw, changes)}>`;
