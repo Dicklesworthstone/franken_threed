@@ -566,6 +566,139 @@ const FLAGSHIPS = {
     onDemand: false,
     maxMae: 6.0,
   },
+  webgl_depth_texture: {
+    tag: 'webgl_depth_texture',
+    entryRel: 'examples/webgl_depth_texture.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_postprocessing_outline: {
+    tag: 'webgl_postprocessing_outline',
+    entryRel: 'examples/webgl_postprocessing_outline.html',
+    settleMs: 2200,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_postprocessing_dof: {
+    tag: 'webgl_postprocessing_dof',
+    entryRel: 'examples/webgl_postprocessing_dof.html',
+    settleMs: 2200,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_postprocessing_ssao: {
+    tag: 'webgl_postprocessing_ssao',
+    entryRel: 'examples/webgl_postprocessing_ssao.html',
+    settleMs: 2000,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_postprocessing_gtao: {
+    tag: 'webgl_postprocessing_gtao',
+    entryRel: 'examples/webgl_postprocessing_gtao.html',
+    settleMs: 2600,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_materials_normalmap: {
+    tag: 'webgl_materials_normalmap',
+    entryRel: 'examples/webgl_materials_normalmap.html',
+    settleMs: 2400,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_materials_envmaps: {
+    tag: 'webgl_materials_envmaps',
+    entryRel: 'examples/webgl_materials_envmaps.html',
+    settleMs: 2200,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_geometry_terrain: {
+    tag: 'webgl_geometry_terrain',
+    entryRel: 'examples/webgl_geometry_terrain.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_instancing_raycast: {
+    tag: 'webgl_instancing_raycast',
+    entryRel: 'examples/webgl_instancing_raycast.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_loader_gltf_sheen: {
+    tag: 'webgl_loader_gltf_sheen',
+    entryRel: 'examples/webgl_loader_gltf_sheen.html',
+    settleMs: 2400,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_materials_bumpmap: {
+    tag: 'webgl_materials_bumpmap',
+    entryRel: 'examples/webgl_materials_bumpmap.html',
+    settleMs: 2400,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_materials_subsurface_scattering: {
+    tag: 'webgl_materials_subsurface_scattering',
+    entryRel: 'examples/webgl_materials_subsurface_scattering.html',
+    settleMs: 2400,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_loader_collada: {
+    tag: 'webgl_loader_collada',
+    entryRel: 'examples/webgl_loader_collada.html',
+    settleMs: 2400,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_materials_displacementmap: {
+    tag: 'webgl_materials_displacementmap',
+    entryRel: 'examples/webgl_materials_displacementmap.html',
+    settleMs: 2400,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_loader_stl: {
+    tag: 'webgl_loader_stl',
+    entryRel: 'examples/webgl_loader_stl.html',
+    settleMs: 2200,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_loader_ply: {
+    tag: 'webgl_loader_ply',
+    entryRel: 'examples/webgl_loader_ply.html',
+    settleMs: 2200,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_shadowmap_pcss: {
+    tag: 'webgl_shadowmap_pcss',
+    entryRel: 'examples/webgl_shadowmap_pcss.html',
+    settleMs: 2000,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_loader_collada_skinning: {
+    tag: 'webgl_loader_collada_skinning',
+    entryRel: 'examples/webgl_loader_collada_skinning.html',
+    settleMs: 2600,
+    onDemand: false,
+    maxMae: 5.0,
+  },
+  webgl_loader_3mf: {
+    tag: 'webgl_loader_3mf',
+    entryRel: 'examples/webgl_loader_3mf.html',
+    settleMs: 2400,
+    onDemand: true,
+    maxMae: 4.0,
+  },
 };
 
 const MIME = {
@@ -586,6 +719,11 @@ const MIME = {
   '.bin': 'application/octet-stream',
   '.drc': 'application/octet-stream',
   '.fbx': 'application/octet-stream',
+  '.dae': 'application/xml; charset=utf-8',
+  '.stl': 'application/octet-stream',
+  '.ply': 'application/octet-stream',
+  '.3mf': 'application/octet-stream',
+  '.tga': 'application/octet-stream',
   '.obj': 'text/plain; charset=utf-8',
   '.mtl': 'text/plain; charset=utf-8',
   '.ico': 'image/x-icon',
@@ -615,11 +753,21 @@ function buildHarnessScript(mode, settleMs, onDemand, refIsWebGpu = false) {
   const GRID_H = 32;
 
   let seed = 0x12345678;
-  Math.random = () => {
-    seed = (seed + 0x6d2b79f5) >>> 0;
-    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  let uuidSeed = 0x9e3779b9;
+  const nextRand = s => {
+    s = (s + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(s ^ (s >>> 15), 1 | s);
     t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    return [s, ((t ^ (t >>> 14)) >>> 0) / 4294967296];
+  };
+  Math.random = () => {
+    // Isolate Three.js internal UUID generation from application RNG so
+    // differing internal renderer helper allocations never desync random scenes.
+    const st = new Error().stack || '';
+    if (st.includes('generateUUID')) {
+      let v; [uuidSeed, v] = nextRand(uuidSeed); return v;
+    }
+    let v; [seed, v] = nextRand(seed); return v;
   };
 
   const obs = {
