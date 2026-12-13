@@ -34,7 +34,12 @@ were live together, including lazy modules.
 - Each document module, worker script and local asset identity contributes
   its decoded file size once. Each external classic script tag contributes
   its rewritten script size. `decodedWasmAssetBytes` counts separate Wasm
-  assets. Binary literals inside JavaScript count only as script content.
+  assets and Wasm responses in the generated loader table.
+- Loader URLs with the same MIME type and bytes can share an encoded body.
+  Each logical URL still contributes one decoded response to the estimate
+  because the application can retain them independently. `decodedLoaderAssetBytes`
+  counts the non-Wasm responses. Other binary literals inside JavaScript
+  count only as script content.
 - Base64 modules add a shared decode buffer and one temporary binary string
   for the `atob` fallback. Both costs are zero when no Blob needs Base64.
 

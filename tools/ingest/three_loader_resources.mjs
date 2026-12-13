@@ -257,23 +257,57 @@ const MIME = {
   ".wasm": "application/wasm", ".js": "text/javascript", ".mjs": "text/javascript",
 };
 
+function dataPrefix(mime, url) {
+  const identity = mime === "application/wasm" ? "" : `;f3d-id=${hash(url)}`;
+  return `data:${mime}${identity};base64,`;
+}
+
+const SHARED_LOOKUP = `
+  if (Array.isArray(embedded)) {
+    const original = resources.get(embedded[0]);
+    return embedded[1] + original.slice(original.indexOf(',') + 1) + requested.hash;
+  }`;
+
 /** Embed original bytes, including glTF JSON. Its sidecars resolve from the
  * original logical URL inside GLTFLoader, never from a data URL's fake base.
  * The bound includes encoded table bytes, also charged by packHtml as source.
  */
 export function createThreeLoaderResourceModule(assets, { logicalURLs = null, documentPath = null, maxBytes = 64 * 1024 * 1024, usdImages = false, codecWorkers = true } = {}) {
-  const entries = [];
-  let bytes = 0;
+  const entries = [], ownersByMime = new Map();
+  let bytes = 0, savings = 0;
   for (const [filename, asset] of [...assets].sort(([a], [b]) => a.localeCompare(b))) {
     const mime = MIME[path.extname(filename).toLowerCase()] ?? "application/octet-stream";
     const encoded = Buffer.from(asset.source).toString("base64");
+    // Share only the body. The retained loader still sees every logical URL,
+    // and each host request keeps its original MIME, identity and fragment.
+    if (!ownersByMime.has(mime)) ownersByMime.set(mime, new Map());
+    const owners = ownersByMime.get(mime);
+    let owner = owners.get(encoded);
     const urls = logicalURLs?.get(filename) ?? [filename.split("/").map(encodeURIComponent).join("/")];
     for (const url of [...urls].sort()) {
-      const identity = mime === "application/wasm" ? "" : `;f3d-id=${hash(url)}`;
-      const data = `data:${mime}${identity};base64,${encoded}`;
-      bytes += Buffer.byteLength(data) + Buffer.byteLength(url);
+      const prefix = dataPrefix(mime, url);
+      const literalBytes = prefix.length + encoded.length;
+      const reference = [owner, prefix];
+      // Exclude the two outer quotes already omitted for literal data URLs.
+      const referenceBytes = owner === undefined ? Infinity : Buffer.byteLength(JSON.stringify(reference)) - 2;
+      bytes += Buffer.byteLength(url) + Math.min(literalBytes, referenceBytes);
       if (bytes > maxBytes) throw new Error("F3D_LOADER_RESOURCE_LIMIT: Embedded loader assets exceed the byte limit");
-      entries.push([url, data]);
+      if (referenceBytes < literalBytes) {
+        savings += literalBytes - referenceBytes;
+        entries.push([url, reference]);
+      } else entries.push([url, prefix + encoded]);
+      if (owner === undefined) {
+        owner = url;
+        owners.set(encoded, owner);
+      }
+    }
+  }
+  // A few tiny repeats can cost more in lookup code than they save in data.
+  if (savings && savings <= SHARED_LOOKUP.length && bytes + savings <= maxBytes) {
+    const originals = new Map(entries);
+    for (const entry of entries) if (Array.isArray(entry[1])) {
+      const [owner, prefix] = entry[1], original = originals.get(owner);
+      entry[1] = prefix + original.slice(original.indexOf(",") + 1);
     }
   }
   return resourceModule(entries, documentPath === null ? null : documentPath.split("/").map(encodeURIComponent).join("/")) +
@@ -298,6 +332,7 @@ const initialDocumentURL = typeof document === 'undefined' ? null : document.URL
 const sourceDocumentURL = resourceRoot === null ? null : new URL(sourceDocumentPath, resourceRoot).href;`;
   const base = documentPath === null ? "document.baseURI"
     : "document.baseURI === initialDocumentURL ? sourceDocumentURL : document.baseURI";
+  const shared = entries.some(([, value]) => Array.isArray(value)) ? SHARED_LOOKUP : "";
   return `// Finite source-identified loader assets; unknown URLs retain their network route.
 const resources = new Map(${JSON.stringify(entries)});
 ${rootDeclaration}
@@ -309,7 +344,7 @@ export function resolveThreeLoaderResource(url) {
     if (!requested.href.startsWith(resourceRoot)) return url;
     key = requested.href.slice(resourceRoot.length);
   } catch { return url; }
-  const embedded = resources.get(key);
+  const embedded = resources.get(key);${shared}
   return embedded === undefined ? url : embedded + requested.hash;
 }
 `;
@@ -333,16 +368,32 @@ export function readThreeLoaderResourceModule(source, ast) {
   if (declaration?.id?.name !== "resources" || entriesNode?.type !== "ArrayExpression") return null;
   try {
     const entries = JSON.parse(source.slice(entriesNode.start, entriesNode.end));
-    if (!Array.isArray(entries) || entries.some(entry => !Array.isArray(entry) || entry.length !== 2 ||
-        typeof entry[0] !== "string" || typeof entry[1] !== "string" || !entry[1].startsWith("data:"))) return null;
+    if (!Array.isArray(entries)) return null;
+    const payloads = new Map(), seen = new Set();
+    for (const entry of entries) {
+      if (!Array.isArray(entry) || entry.length !== 2 || typeof entry[0] !== "string" || seen.has(entry[0])) return null;
+      const [url, value] = entry;
+      seen.add(url);
+      if (typeof value === "string" && value.startsWith("data:")) {
+        payloads.set(url, {data: value, uses: 1});
+      } else {
+        // References must point straight to an earlier literal. Never expand
+        // the same model repeatedly just to discover its CSP requirements.
+        if (!Array.isArray(value) || value.length !== 2) return null;
+        const owner = payloads.get(value[0]);
+        const mime = owner && /^data:([^;,]+);/.exec(owner.data)?.[1];
+        if (!mime || value[1] !== dataPrefix(mime, url)) return null;
+        owner.uses++;
+      }
+    }
     const usdImages = source.endsWith(USD_IMAGE_HOST);
     const runtime = usdImages ? source.slice(0, -USD_IMAGE_HOST.length) : source;
     const base = runtime.endsWith(CODEC_WORKER_HOST) ? runtime.slice(0, -CODEC_WORKER_HOST.length) : runtime;
-    if (base === resourceModule(entries)) return {entries, usdImages};
+    if (base === resourceModule(entries)) return {entries, usdImages, payloads};
     const pathDeclaration = ast.body[1]?.declarations?.[0];
     return pathDeclaration?.id?.name === "sourceDocumentPath" &&
       pathDeclaration.init?.type === "Literal" && typeof pathDeclaration.init.value === "string" &&
-      base === resourceModule(entries, pathDeclaration.init.value) ? {entries, usdImages} : null;
+      base === resourceModule(entries, pathDeclaration.init.value) ? {entries, usdImages, payloads} : null;
   } catch { return null; }
 }
 

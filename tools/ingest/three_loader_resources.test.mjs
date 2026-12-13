@@ -1146,6 +1146,51 @@ test("resource lookup preserves unknown and manager-owned URLs and exact bytes w
   } finally { if (previous === undefined) delete globalThis.document; else globalThis.document = previous; }
 });
 
+test("standalone loader aliases share only the encoded body and retain independent decoded costs", async () => {
+  const bytes = Buffer.alloc(4097, 0xa5);
+  const names = ["volume.bin?q=1#slice", "volume.bin?q=2#slice", "volume.bin?q=2#other"];
+  const assets = new Map([["volume.bin", {source: bytes}], ["copy.bin", {source: bytes}]]);
+  const options = {documentPath: "site/index.html", logicalURLs: new Map([["volume.bin", new Set(names)]])};
+  const source = createThreeLoaderResourceModule(assets, {...options, maxBytes: 6400});
+  assert.equal(source.split(bytes.toString("base64")).length - 1, 1);
+  assert.throws(() => createThreeLoaderResourceModule(assets, {...options, maxBytes: 5700}), /RESOURCE_LIMIT/);
+  const f = fixture({"index.html": '<script type="module" src="loader.mjs"></script>', "loader.mjs": source});
+  const {startupMemory, cspSources} = packHtml(f.entry, f.packed);
+  assert.equal(startupMemory.payload.decodedLoaderAssetBytes, bytes.length * 4);
+  assert.equal(startupMemory.measuredPeakBytes, null);
+  assert.deepEqual(cspSources["connect-src"], ["data:"]);
+  const previous = globalThis.document;
+  globalThis.document = {URL: "https://example.test/moved.html", baseURI: "https://example.test/moved.html"};
+  try {
+    const {imports, url} = await packedModules(await fs.promises.readFile(f.packed, "utf8"));
+    const {resolveThreeLoaderResource: resolve} = await import(imports[url] ?? url);
+    for (const logical of ["copy.bin", ...names]) {
+      const digest = createHash("sha256").update(logical).digest("hex");
+      const expected = `data:application/octet-stream;f3d-id=${digest};base64,${bytes.toString("base64")}`;
+      assert.equal(resolve("../" + logical), expected + new URL(logical, document.URL).hash);
+    }
+    assert.equal(resolve("../volume.bin?q=3"), "../volume.bin?q=3");
+  } finally { if (previous === undefined) delete globalThis.document; else globalThis.document = previous; }
+  const invalid = source.replace('["copy.bin","data:application/octet-stream;f3d-id=', '["missing","data:application/octet-stream;f3d-id=');
+  assert.equal(isThreeLoaderResourceModule(invalid, parse(invalid, {ecmaVersion:"latest",sourceType:"module"})), false);
+});
+
+test("loader response accounting keeps equal bytes in different MIME types separate", () => {
+  const tiny = Buffer.alloc(32, 7);
+  const pair = createThreeLoaderResourceModule(new Map([["a",{source:tiny}],["b",{source:tiny}]]));
+  assert.equal(pair.split(tiny.toString("base64")).length - 1, 2, "tiny files cost less without alias code");
+  const source = Buffer.alloc(500, 3);
+  const runtime = createThreeLoaderResourceModule(new Map([["image.png",{source}],["module.wasm",{source}]]),
+    {logicalURLs:new Map([["module.wasm",["module.wasm?1","module.wasm?2"]]])});
+  assert.equal(runtime.split(source.toString("base64")).length - 1, 2);
+  const f = fixture({"index.html": '<script type="module" src="loader.mjs"></script>', "loader.mjs": runtime});
+  const {startupMemory, cspSources} = packHtml(f.entry, f.packed);
+  assert.equal(startupMemory.payload.decodedLoaderAssetBytes, source.length);
+  assert.equal(startupMemory.payload.decodedWasmAssetBytes, source.length * 2);
+  assert.deepEqual(cspSources["img-src"], ["data:"]);
+  assert.ok(cspSources["script-src"].includes("'wasm-unsafe-eval'"));
+});
+
 test("installed Three.js core loaders keep cube faces and file bytes in relocated and offline builds", async () => {
   const files = {
     "index.html": '<script type="module" src="./main.mjs"></script>',
@@ -1174,6 +1219,7 @@ test("installed Three.js core loaders keep cube faces and file bytes in relocate
   assert.equal(result.ok, true, result.error?.slice(0, 400));
   assert.deepEqual(result.result, [true, 6, "installed package"]);
   assert.equal(result.images.length, 6);
+  assert.equal(new Set(result.images).size, 6, "byte-identical cube faces retain distinct host URLs");
   assert.equal(result.requests.length, 1);
 });
 

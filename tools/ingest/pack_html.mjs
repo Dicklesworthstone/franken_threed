@@ -339,6 +339,7 @@ export function packHtml(
   const documentFactories = new Map(), documentNames = new Set(),
     documentBindings = new Set(), documentWorkerUses = new Set();
   let inputBytes = 0, workerBytes = 0, documentFetchUsed = false, documentFetchMutated = false;
+  let decodedLoaderAssetBytes = 0, decodedWasmAssetBytes = 0;
   let liveImportSites = 0;
   // Publish source expressions for packed content. The host still owns the
   // policy for application-created elements, event handlers and live services.
@@ -862,7 +863,14 @@ export function packHtml(
     // FileLoader and ImageBitmapLoader fetch these URLs. ImageLoader also
     // assigns image URLs directly to a DOM image, independently of fetch.
     if (sourceLoaderRuntime) {
-      for (const [, url] of sourceLoaderRuntime.entries) {
+      for (const {data: url, uses} of sourceLoaderRuntime.payloads.values()) {
+        // One literal can supply several independently retained responses.
+        const header = /^data:[^,]*;base64,/.exec(url);
+        if (header) {
+          const bytes = Buffer.byteLength(url.slice(header[0].length), "base64") * uses;
+          if (url.startsWith("data:application/wasm;")) decodedWasmAssetBytes += bytes;
+          else decodedLoaderAssetBytes += bytes;
+        }
         embeddedSource(url, true);
         if (/^data:image\//i.test(url)) usesSource("img-src", "data:");
         const model = /^data:model\/gltf(-binary|\+json);[^,]*;base64,/.exec(url);
@@ -1812,7 +1820,7 @@ export function packHtml(
   // Blob literals, decoded modules, JS/CSS source and local file payloads.
   // Count each resource identity once, even for lazy imports. Browser storage
   // sharing, native copies and application allocations are host-dependent.
-  let decodedAssetBytes = 0, decodedWasmAssetBytes = 0;
+  let decodedAssetBytes = 0;
   for (const asset of assets.values()) {
     if (asset.mime === "application/wasm") decodedWasmAssetBytes += asset.output.byteLength;
     else decodedAssetBytes += asset.output.byteLength;
@@ -1827,7 +1835,7 @@ export function packHtml(
     documentUtf16Bytes: 2 * output.length, inlineSourceUtf16Bytes, moduleSourceUtf16Bytes,
     blobBase64Utf16Bytes: 2 * base64Bytes, blobTextUtf16Bytes: 2 * textUnits, decodedModuleBytes: moduleBytes,
     classicScriptBytes, classicSourceUtf16Bytes, workerScriptBytes, workerSourceUtf16Bytes,
-    decodedAssetBytes, decodedWasmAssetBytes, decodeScratchBytes, atobStringUtf16Bytes: 2 * decodeScratchBytes,
+    decodedAssetBytes, decodedLoaderAssetBytes, decodedWasmAssetBytes, decodeScratchBytes, atobStringUtf16Bytes: 2 * decodeScratchBytes,
   };
   fs.mkdirSync(path.dirname(destination), { recursive: true });
   fs.writeFileSync(destination, output, { flag: "wx" });
