@@ -525,6 +525,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       const {generated, named} = geometryMetadata(state.builder, state.geometry, state.object, true);
       const token = {};
       generatedAttributes.register(token, state.geometry, generated);
+      if (state.generated) generatedAttributes.release(state.attributeOwner);
       state.attributeOwner = token; state.generated = generated.length > 0;
       state.namedAttributes = named; state.sharedAttributes = sharedAttributeOwners(generated);
     }
@@ -1926,7 +1927,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     entry.geometry.removeEventListener('dispose', entry.onDispose);
     if (entry.onGeometryDispose) entry.sourceGeometry.removeEventListener('dispose', entry.onGeometryDispose);
     entry.object.removeEventListener('dispose', entry.onDispose);
-    if (entry.attributeNodes.length) generatedAttributes.release(entry.descriptor);
+    if (state?.generated) generatedAttributes.release(state.attributeOwner);
     if (entry.descriptor.wireframe) wireframes.release(entry.descriptor);
     const materials = cache.get(entry.object), passes = materials?.get(entry.material);
     if (passes?.get(entry.passId) === entry) {

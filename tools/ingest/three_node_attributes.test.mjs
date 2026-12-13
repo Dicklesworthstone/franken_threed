@@ -231,6 +231,40 @@ test('generated instance colors retain queued versions, partial uploads and unma
   histories.dispose();histories.release(replacement);assert.equal(histories.diagnostics.allocatedBytes,0);
 });
 
+test('retired programs release private streams while queued draws and public histories survive',t=>{
+  const histories=createThreeNodeAttributes(T),captures=createThreeNodeBundleGeometry(T,{maxBytes:72});
+  const geometry=new T.BufferGeometry(),position=new T.BufferAttribute(new Float32Array(6).fill(.25),3);
+  geometry.setAttribute('position',position);
+  const color=new T.InstancedBufferAttribute(new Float32Array(6).fill(.125),3);
+  const inputs=[{name:'nodeColor',attribute:color}];
+  t.after(()=>{geometry.dispose();captures.dispose();histories.dispose();});
+  const first={},view=histories.register(first,geometry,inputs);
+  histories.capture(first,1).install();
+  const queued=captures.capture(view,1);
+  histories.release(first);
+  assert.equal(captures.diagnostics.allocatedBytes,48,'the pending draw keeps both streams');
+  assert.equal(captures.diagnostics.owners,1,'only position still owns a resident baseline');
+  position.array.fill(.875);color.array.fill(.75);
+  for(let frame=2;frame<=12;frame++){
+    const descriptor={},next=histories.register(descriptor,geometry,inputs);
+    const packet=histories.capture(descriptor,frame);
+    // An accepted compile-only request may install after graph replacement.
+    if(frame===2)histories.release(descriptor);
+    packet.install();
+    const current=captures.capture(next,frame);
+    assert.equal(current.geometry.attributes.position.array[0],.25);
+    assert.equal(current.geometry.attributes.nodeColor.array[0],.125);
+    assert.equal(captures.diagnostics.allocatedBytes,72);
+    histories.release(descriptor);current.release();
+    assert.equal(captures.diagnostics.allocatedBytes,48);
+  }
+  geometry.dispose();
+  assert.equal(captures.diagnostics.owners,0);
+  assert.equal(queued.geometry.attributes.nodeColor.array[0],.125);
+  queued.release();
+  assert.equal(captures.diagnostics.allocatedBytes,0);
+});
+
 test('four generated matrix columns share one captured owner and its source upload history',()=>{
   const histories=createThreeNodeAttributes(T),descriptor={},other={},geometry=new T.PlaneGeometry();
   const matrix=new T.InstancedInterleavedBuffer(new Float32Array(32),16,1);

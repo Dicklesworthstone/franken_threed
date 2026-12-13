@@ -1512,6 +1512,22 @@ test('graph replacement waits for submitted generated streams before retiring th
   }finally{finish();await pending;}
 });
 
+test('rebuilding instance graphs releases superseded generated geometry views',async t=>{
+  const f=fixture(t),{mesh}=cpuInstances(f,2);
+  await f.renderer.init();
+  const listeners=[];
+  for(let i=0;i<12;i++){
+    f.material.colorNode=T.TSL.vec3(.2+i/20,.75,1);
+    f.renderer.render(f.scene,f.camera);await drain(f.renderer);await f.renderer.waitForGPU();
+    listeners.push(mesh.geometry._listeners.dispose.length);
+  }
+  const draws=nativeDraws(f.device);
+  assert.equal(draws.length,12);
+  assert.deepEqual(listeners,Array(12).fill(listeners[0]));
+  assert.ok(draws.slice(0,-1).every(d=>instanceStreams(d)[0].buffer.destroyed));
+  assert.equal(instanceStreams(draws.at(-1))[0].buffer.destroyed,false);
+});
+
 test('native InstancedMesh borrows compute matrices and colors while retaining queued counts and source normals',async t=>{
   const f=fixture(t);recordCompute(f.device);
   const {mesh,matrices,colors}=storageInstances(f),offsets=new T.StorageInstancedBufferAttribute(4,4);

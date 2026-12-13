@@ -6,6 +6,11 @@
  * Public attribute inputs instead retain their original owner for the shared
  * ordinary-geometry capture, which owns their queued bytes and upload history.
  */
+// A compiler-created view can retire independently of the public geometry.
+// Keep the lifetime information off application objects.
+const generatedViews = new WeakMap();
+export const generatedViewLifetime = view => generatedViews.get(view);
+
 export function inspectThreeNodeStorageAttribute(three, attribute, reject) {
   const arrayType = attribute?.array?.constructor;
   const scalar = arrayType === Int8Array || arrayType === Int16Array ? Int32Array
@@ -183,6 +188,8 @@ export function createThreeNodeAttributes(three, {maxBytes = 64 * 1024 * 1024, f
     const view = {geometry, get attributes() { return {...geometry.attributes, ...mapped}; }, get index() { return geometry.index; },
       get drawRange() { return geometry.drawRange; }, morphAttributes: geometry.morphAttributes,
       isInstancedBufferGeometry: geometry.isInstancedBufferGeometry === true};
+    generatedViews.set(view, {listeners: new Set(),
+      privateInputs: new Set([...privateOwners.values()].map(target => target.owner))});
     views.set(descriptor, {sources, privateOwners, gpuSources, view});
     return view;
   }
@@ -250,11 +257,14 @@ export function createThreeNodeAttributes(three, {maxBytes = 64 * 1024 * 1024, f
       }
     }});
   }
-  function release() {
-    // Program replacement alone does not retire the source attribute's GPU
-    // history. Weakly held views also remain available to accepted compile-only
-    // requests that have not reached their first upload yet. The descriptor's
-    // lifetime releases the view; geometry/renderer disposal retires history.
+  function release(descriptor) {
+    // Keep source versions and accepted packets, including compile-only
+    // requests that have yet to install their attributes.
+    const state = generatedViews.get(views.get(descriptor)?.view);
+    if (!state?.listeners) return;
+    const listeners = state.listeners;
+    state.listeners = null;
+    for (const retire of listeners) retire();
   }
   return Object.freeze({register, capture, release, validate(descriptor) { validate(descriptor); },
     geometry: descriptor => stateOf(descriptor).view,

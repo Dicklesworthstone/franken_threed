@@ -4,6 +4,7 @@
  */
 import {snapshotComputeAttributeView} from './gpu_compute_attributes.mjs';
 import {declareImmutableGeometrySource} from './gpu_buffer_geometry.mjs';
+import {generatedViewLifetime} from './three_node_attributes.mjs';
 
 // Each captured view's geometry, so a consumer can tell a retired view (no
 // cache variant or lease holds it) from one a later draw can still select,
@@ -263,6 +264,61 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
       }
       record.renderId = renderId;
     }
+    const lifetime = generatedViewLifetime(geometry);
+    const base = geometryState(lifetime ? geometry.geometry : geometry);
+    const state = lifetime ? generatedState(base, geometry, lifetime) : base;
+    for (const owner of unique.keys()) { state.owned.add(owner); owners.get(owner).geometries.add(state); }
+    const selected = selection.map(source => ({...source, generation: source.gpu ? source.attribute : owners.get(source.owner).generation}));
+    const range = geometry.drawRange ?? {start: 0, count: Infinity};
+    // A vertex-index shader can omit position while source draw counts still
+    // come from that attribute. Preserve the count without uploading its bytes.
+    const vertexCount = geometry.attributes.position?.count ?? geometry.vertexCount;
+    const key = JSON.stringify([selection.map(source => [source.name, ...source.shape]), range.start, range.count,
+      geometry.isInstancedBufferGeometry === true, vertexCount]);
+    const previous = state.variants.get(key);
+    if (previous && selected.every((source, i) => source.owner === previous.selected[i].owner &&
+        source.generation === previous.selected[i].generation)) {
+      rememberView(previous); return lease(previous);
+    }
+    const view = makeView(state, selected, range, vertexCount, geometry.isInstancedBufferGeometry === true, key);
+    rememberView(view);
+    let uploadedBytes = 0;
+    for (const generation of view.generations) if (created.has(generation)) uploadedBytes += generation.array.byteLength;
+    const packet = lease(view, uploadedBytes);
+    // A queued compile may first capture after its program retired.
+    if (lifetime && !lifetime.listeners) state.retire();
+    return packet;
+  }
+  function generatedState(base, geometry, lifetime) {
+    const generated = base.generated ??= new Map();
+    if (generated.has(geometry)) return generated.get(geometry);
+    const state = {source: base.source, owned: new Set(), variants: new Map(), active: true};
+    state.retire = () => {
+      lifetime.listeners?.delete(state.retire);
+      generated.delete(geometry);
+      state.active = false;
+      for (const view of state.variants.values()) dropView(view);
+      state.variants.clear();
+      for (const owner of state.owned) {
+        const record = owners.get(owner);
+        if (!record) continue;
+        record.geometries.delete(state);
+        if (lifetime.privateInputs.has(owner)) {
+          if (record.generation) drop(record.generation);
+          owners.delete(owner);
+        } else {
+          // Public attributes and indices retain their upload histories even
+          // when the next shader no longer consumes them.
+          base.owned.add(owner);
+          record.geometries.add(base);
+        }
+      }
+    };
+    generated.set(geometry, state);
+    lifetime.listeners?.add(state.retire);
+    return state;
+  }
+  function geometryState(geometry) {
     let state = geometries.get(geometry);
     if (!state) {
       let source = geometry;
@@ -274,6 +330,7 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
         // initialized record. Later uses upload missing residency without
         // rearming disposal, including uses through a newly compiled view.
         disposedSources.add(source);
+        if (state.generated) for (const child of state.generated.values()) child.retire();
         state.active = false;
         for (const view of state.variants.values()) dropView(view);
         state.variants.clear();
@@ -294,24 +351,7 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
       geometries.set(geometry, state);
       if (!disposedSources.has(source)) source.addEventListener?.('dispose', state.onDispose);
     }
-    for (const owner of unique.keys()) { state.owned.add(owner); owners.get(owner).geometries.add(state); }
-    const selected = selection.map(source => ({...source, generation: source.gpu ? source.attribute : owners.get(source.owner).generation}));
-    const range = geometry.drawRange ?? {start: 0, count: Infinity};
-    // A vertex-index shader can omit position while source draw counts still
-    // come from that attribute. Preserve the count without uploading its bytes.
-    const vertexCount = geometry.attributes.position?.count ?? geometry.vertexCount;
-    const key = JSON.stringify([selection.map(source => [source.name, ...source.shape]), range.start, range.count,
-      geometry.isInstancedBufferGeometry === true, vertexCount]);
-    const previous = state.variants.get(key);
-    if (previous && selected.every((source, i) => source.owner === previous.selected[i].owner &&
-        source.generation === previous.selected[i].generation)) {
-      rememberView(previous); return lease(previous);
-    }
-    const view = makeView(state, selected, range, vertexCount, geometry.isInstancedBufferGeometry === true, key);
-    rememberView(view);
-    let uploadedBytes = 0;
-    for (const generation of view.generations) if (created.has(generation)) uploadedBytes += generation.array.byteLength;
-    return lease(view, uploadedBytes);
+    return state;
   }
   function makeView(state, selected, range, vertexCount, instanced, key) {
     const privateOwners = new Map(), capturedAttributes = {}; let index = null;
