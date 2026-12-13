@@ -154,6 +154,14 @@ function buildHarnessScript(mode) {
     framesRendered: 0,
   };
   window.__F3D_H2_OBS__ = obs;
+  // Observe the mesh the application actually renders, including in a packed
+  // build where the module's private bindings cannot be imported by the test.
+  const scenes = [];
+  window.__THREE_DEVTOOLS__ = new EventTarget();
+  const observeScene = ({ detail }) => {
+    if (detail.isScene) scenes.push(detail);
+  };
+  window.__THREE_DEVTOOLS__.addEventListener('observe', observeScene);
 
   window.addEventListener('error', (ev) => {
     obs.pageErrors.push(String(ev.error?.stack ?? ev.message ?? ev));
@@ -431,6 +439,37 @@ function buildHarnessScript(mode) {
         });
       }
 
+      // Use the same pinned writers on both sides. Keep animation time fixed
+      // across their asynchronous work and hash the bytes before advancing.
+      window.__THREE_DEVTOOLS__.removeEventListener('observe', observeScene);
+      const { GLTFExporter } = await import('/__h2/GLTFExporter.js');
+      const { OBJExporter } = await import('/__h2/OBJExporter.js');
+      const hash = async value => {
+        const bytes = typeof value === 'string' ? new TextEncoder().encode(value) : value;
+        return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)),
+          byte => byte.toString(16).padStart(2, '0')).join('');
+      };
+      const liveExports = [];
+      byLabel.get('multiColors').click();
+      for (const ms of [2000, 2500]) {
+        virtualTimeMs = ms;
+        await waitFrames(3);
+        const mesh = scenes.flatMap(s => s.children).find(o => typeof o.addBall === 'function');
+        if (!mesh) throw new Error('H2 live MarchingCubes mesh missing from observed scenes');
+        const { attributes, drawRange: { start, count } } = mesh.geometry;
+        const active = {};
+        for (const name of ['position', 'normal', 'color', 'uv']) {
+          const { array, itemSize } = attributes[name];
+          active[name] = await hash(array.subarray(start * itemSize, (start + count) * itemSize));
+        }
+        const obj = new OBJExporter().parse(mesh);
+        const gltf = await new GLTFExporter().parseAsync(mesh, { binary: false });
+        liveExports.push({ ms, start, count, active, world: mesh.matrixWorld.elements.slice(),
+          obj: await hash(obj), gltf: await hash(gltf.buffers[0].uri) });
+      }
+      byLabel.get('dotted').click();
+      await waitFrames(2);
+
       // Exercise simulation controls (candidate mode) with active clock ticking!
       const controlResults = [];
       if (MODE === 'candidate') {
@@ -488,6 +527,7 @@ function buildHarnessScript(mode) {
           pageErrors: obs.pageErrors,
           consoleErrors: obs.consoleErrors,
           materialResults,
+          liveExports,
           controlResults,
         }),
       });
@@ -806,6 +846,13 @@ async function runLiveSweep(rootDir, htmlRel, mode, browser) {
   const reportPromise = new Promise((r) => { resolveReport = r; });
   const harnessScript = buildHarnessScript(mode);
   const targetRel = path.posix.normalize(htmlRel);
+  // Resolve the writers' bare import independently of the application's import map.
+  const writers = new Map();
+  for (const file of ['GLTFExporter.js', 'OBJExporter.js', 'three.module.js', 'three.core.js']) {
+    const writer = file.endsWith('Exporter.js');
+    const source = await fs.promises.readFile(path.join(UPSTREAM_DIR, writer ? 'examples/jsm/exporters' : 'build', file), 'utf8');
+    writers.set('/__h2/' + file, writer ? source.replace("from 'three';", "from './three.module.js';") : source);
+  }
 
   const server = http.createServer((req, res) => {
     let urlPath;
@@ -824,6 +871,11 @@ async function runLiveSweep(rootDir, htmlRel, mode, browser) {
         res.end('{"ok":true}');
         try { resolveReport(JSON.parse(body)); } catch (e) { resolveReport({ ok: false, error: String(e) }); }
       });
+      return;
+    }
+    if (writers.has(urlPath)) {
+      res.writeHead(200, { 'content-type': MIME['.js'] });
+      res.end(writers.get(urlPath));
       return;
     }
     const cleanRel = path.posix.normalize((urlPath === '/' ? targetRel : urlPath.replace(/^\/+/, '')));
@@ -971,6 +1023,7 @@ try {
       gpuSubmits: refSweep.gpuSubmits,
       pageErrors: refSweep.pageErrors,
       consoleErrors: refSweep.consoleErrors,
+      liveExports: refSweep.liveExports,
     },
     visualComparison,
     exportParity,
@@ -1030,6 +1083,13 @@ try {
   assert.ok(refSweep.webglContextCalls >= 1, 'Reference upstream H2 must acquire a WebGL context');
   assert.equal(refSweep.gpuSubmits, 0, 'Reference upstream H2 must not submit WebGPU work');
   assert.deepEqual(refSweep.pageErrors, [], `Reference H2 page errors: ${JSON.stringify(refSweep.pageErrors)}`);
+  assert.equal(refSweep.liveExports.length, 2);
+  for (const frame of refSweep.liveExports) assert.ok(frame.count >= 1000);
+  const [first, second] = refSweep.liveExports;
+  assert.notEqual(first.active.position, second.active.position);
+  assert.notEqual(first.obj, second.obj);
+  assert.notEqual(first.gltf, second.gltf);
+  assert.deepEqual(liveSweep.liveExports, refSweep.liveExports, 'Current mesh data and exports must match WebGL2 at both animation times');
   assert.equal(visualComparison.length, ALL_H2_MATERIALS.length);
   for (const v of visualComparison) {
     assert.equal(v.comparable, true, `Material "${v.material}" missing reference/candidate comparison grid`);
