@@ -324,31 +324,68 @@ function createResidency(device, geometry, {
   let settled = null;
   const stopped = new Promise((_, reject) => { rejectStopped = reject; }); stopped.catch(() => {});
   const stats = {allocations: 0, uploads: 0, uploadedBytes: 0, updates: 0};
+  const detached = new Map();
   const worldMatrix = new Float64Array([1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]);
   // Every bufferBytes change goes through here so an account sees each delta.
   function setAllocatedBytes(bytes) { ledger?.charge(bytes - allocatedBytes); allocatedBytes = bytes; }
   function destroyRecord(owner, record) {
     if (record.closed) return;
-    record.closed = true; record.releasePrivate?.(); retiredRecords.delete(owner);
+    record.closed = true; record.releasePrivate?.(); retiredRecords.delete(record);
     if (!record.borrowed) {
       record.buffer.destroy(); setAllocatedBytes(allocatedBytes - record.shadow.byteLength);
-      if (sourceAttributeCallbacks) webglHistory(device, owner).residents--;
+      if (sourceAttributeCallbacks && owner) webglHistory(device, owner).residents--;
     }
   }
   function release() {
     for (const [owner, record] of records) destroyRecord(owner, record);
-    for (const [owner, record] of retiredRecords) destroyRecord(owner, record);
+    for (const [record, owner] of retiredRecords) destroyRecord(owner, record);
+    for (const [ref, record] of detached) destroyRecord(ref.deref(), record);
+    detached.clear();
     records = new Map(); setAllocatedBytes(0); current = null; generation++;
   }
   function retirePrivate(owner, record) {
     if (busy) fail('REENTRANT', 'Cannot retire private geometry during an upload');
     if (records.get(owner) !== record) return;
-    records.delete(owner); retiredRecords.set(owner, record); record.releasePrivate?.();
+    records.delete(owner); retiredRecords.set(record, owner); record.releasePrivate?.();
     current = null; generation++;
     // Wireframe layout replacement removes only its private edge index. Keep
     // encoded draws alive until the synchronous scene has submitted them, and
     // keep those bytes charged until that submission boundary closes.
     instanceHistory.deferPrivateRelease(() => destroyRecord(owner, record));
+  }
+  // Only scene-private buffers with a separate WebGL upload history can
+  // be retired on deselection. A later reattachment replays accepted bytes.
+  const restorable = owner => sceneOwnedBuffers && sourceAttributeCallbacks && instanceHistory?.hasImage?.(owner);
+  // An overflow stream has no shared image. Keep its original residency
+  // charged while its source is reachable, including any unrequested edits.
+  function restoreDetached(owners) {
+    for (const [ref, record] of detached) {
+      const owner = ref.deref();
+      if (owner && !owners.has(owner)) continue;
+      detached.delete(ref);
+      if (owner) records.set(owner, record);
+      else {
+        retiredRecords.set(record, null);
+        instanceHistory.deferPrivateRelease(() => destroyRecord(null, record));
+      }
+    }
+  }
+  function retireReplaced(owners) {
+    if (!sceneOwnedBuffers || !sourceAttributeCallbacks || !instanceHistory || records.size === owners.size) return;
+    for (const [owner, record] of records) {
+      if (owners.has(owner)) continue;
+      if (instanceHistory.isUntracked?.(owner)) {
+        records.delete(owner);
+        detached.set(new WeakRef(owner), record);
+        continue;
+      }
+      if (record.historyRevision === undefined || !restorable(owner)) continue;
+      // Draws recorded before an attribute swap may still need the old
+      // buffer. Charge each generation until the outer submission closes.
+      records.delete(owner);
+      retiredRecords.set(record, owner);
+      instanceHistory.deferPrivateRelease(() => destroyRecord(owner, record));
+    }
   }
   function stop(error) {
     if (!terminal) {
@@ -465,6 +502,7 @@ function createResidency(device, geometry, {
     try {
       const shape = describeSource(geometry, device);
       sourceRange(geometry, shape.indexOwner ? shape.indexCount : shape.vertexCount);
+      if (detached.size) restoreDetached(shape.owners);
       let addedBytes = 0, addedCount = 0;
       // Admission completes before any allocation, queue write, range mutation
       // or callback. An invalid later attribute cannot partly upload the frame.
@@ -498,16 +536,17 @@ function createResidency(device, geometry, {
             if (existing.version !== -1) checkRanges(owner, source.length, sourceAttributeCallbacks);
           }
         } else {
-          if (source.array === null) fail('STORAGE', 'A released attribute array cannot create a new residency');
+          if (source.array === null && !restorable(owner)) fail('STORAGE', 'A released attribute array cannot create a new residency');
           if (size > maximum) fail('LIMIT', 'Attribute exceeds maxBufferSize');
           addedCount++; addedBytes += size;
         }
       }
       if (sourceAttributeCallbacks && instanceHistory)
         instanceHistory.prepareRaw(shape.owners.values());
-      if (addedBytes > maxAdditionalBytes || allocatedBytes + addedBytes > maxBytes || records.size + addedCount > maxAttributes) fail('LIMIT', 'Geometry residency budget exceeded');
+      if (addedBytes > maxAdditionalBytes || allocatedBytes + addedBytes > maxBytes || records.size + detached.size + addedCount > maxAttributes) fail('LIMIT', 'Geometry residency budget exceeded');
       for (const entry of shape.owners.values()) {
-        const {owner, borrowed} = entry, array = owner.array;
+        const {owner, borrowed} = entry;
+        let array = owner.array;
         if (borrowed) {
           borrowed.assertCurrent();
           if (records.get(owner)?.buffer !== borrowed.buffer) generation++;
@@ -518,7 +557,8 @@ function createResidency(device, geometry, {
           // Released after an earlier upload (onUpload disposeArray): nothing to read.
           const r = records.get(owner);
           if (r && r.version >= owner.version) continue;
-          fail('STORAGE', 'Attribute array was released before its pending upload');
+          if (r || !restorable(owner)) fail('STORAGE', 'Attribute array was released before its pending upload');
+          array = instanceHistory.capture(owner);
         }
         // A previous onUpload may replace a later view without changing its
         // shape. Read that current view here, as the source uploader does.
@@ -616,6 +656,7 @@ function createResidency(device, geometry, {
       }
       // A CPU upload callback may have retired an earlier shared stream.
       for (const borrowed of shared) borrowed.assertCurrent();
+      retireReplaced(shape.owners);
       current = Object.freeze({
         assertCurrent() { for (const borrowed of shared) borrowed.assertCurrent(); },
         shared: Object.freeze(shared),
@@ -655,7 +696,7 @@ function createResidency(device, geometry, {
     get poseVersion() { return version; },
     get bufferBytes() { return allocatedBytes; },
     get shadowBytes() { return allocatedBytes; },
-    get diagnostics() { return Object.freeze({...stats, generation, residentAttributes: records.size, sharedAttributes: current?.shared.length ?? 0}); },
+    get diagnostics() { return Object.freeze({...stats, generation, residentAttributes: records.size + detached.size, sharedAttributes: current?.shared.length ?? 0}); },
     get disposed() { return disposed; },
     get failed() { return terminal !== null; },
     worldMatrix,

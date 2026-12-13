@@ -65,8 +65,24 @@ function getSimdZeroVerifier() {
  * unversioned CPU edit into an upload. Private pass streams never rejoin this
  * history: they carry the bytes accepted by one render call. */
 export function createWebGLInstanceHistory({maxBytes = 128 * 1024 * 1024, maxAttributes = 512, geometry = false} = {}) {
-  const histories = new Map(), privateAttributes = new WeakSet(), privateGeometries = new WeakSet(), untrackedAttributes = new WeakSet(), privateRetirements = new WeakMap();
+  let histories = new WeakMap();
+  const privateAttributes = new WeakSet(), privateGeometries = new WeakSet(), untrackedAttributes = new WeakSet(), privateRetirements = new WeakMap();
   let bytes = 0, revision = 0, submissions = 0, deferredReleases = [];
+  // Like WebGLAttributes, keep the last accepted image as long as its source
+  // can return. The byte ledger must not keep discarded source arrays alive.
+  const charges = new Set(), byOwner = new WeakMap();
+  function retire(charge) {
+    if (!charges.delete(charge)) return;
+    bytes -= charge.bytes;
+    finalizer.unregister(charge);
+  }
+  const finalizer = new FinalizationRegistry(retire);
+  function fits(size, count) {
+    if (bytes + size <= maxBytes && charges.size + count <= maxAttributes) return true;
+    // Collection can precede finalization. Recheck before refusing admission.
+    for (const charge of charges) if (!charge.ref.deref()) retire(charge);
+    return bytes + size <= maxBytes && charges.size + count <= maxAttributes;
+  }
   const fail = message => { throw Object.assign(new Error(`GEOMETRY_GPU_HISTORY: ${message}`), {code: 'GEOMETRY_GPU_HISTORY'}); };
   const types = new Set([Float32Array, Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array,
     ...(typeof Float16Array === 'function' ? [Float16Array] : [])]);
@@ -92,7 +108,7 @@ export function createWebGLInstanceHistory({maxBytes = 128 * 1024 * 1024, maxAtt
     if (previous && (previous.array.constructor !== array.constructor || previous.array.length !== array.length))
       fail('Replace an attribute when resizing or changing its storage type');
     if (!previous) {
-      if (bytes + array.byteLength > maxBytes || histories.size + 1 > maxAttributes) fail('Shared instance upload history capacity exceeded');
+      if (!fits(array.byteLength, 1)) fail('Shared instance upload history capacity exceeded');
     } else if (attribute.version > previous.version) {
       if (!Array.isArray(attribute.updateRanges) || typeof attribute.clearUpdateRanges !== 'function') fail('Expected ordinary instance update ranges');
       const ranges = attribute.updateRanges;
@@ -124,7 +140,7 @@ export function createWebGLInstanceHistory({maxBytes = 128 * 1024 * 1024, maxAtt
             range.start < 0 || range.count < 0 || range.start + range.count > array.length) fail('Invalid instance update range');
       }
     }
-    if (bytes + additions > maxBytes || histories.size + count > maxAttributes) fail('Shared instance upload history capacity exceeded');
+    if (!fits(additions, count)) fail('Shared instance upload history capacity exceeded');
   }
   // Only a scene-owned, raw Float32 destination supplies writeSpan. Its sinks
   // consume synchronously and its caller receives revision metadata. Once a
@@ -253,7 +269,11 @@ export function createWebGLInstanceHistory({maxBytes = 128 * 1024 * 1024, maxAtt
     // complete accepted image, including edits consumed by another draw.
     if (!writeSpan) retained.add(array);
     if (!residentFloat32) sink(array, partial && residentRevision === previous.revision ? ranges : null);
-    if (!previous) bytes += array.byteLength;
+    if (!previous) {
+      const charge = {ref: new WeakRef(attribute), bytes: array.byteLength};
+      charges.add(charge); byOwner.set(attribute, charge); bytes += charge.bytes;
+      finalizer.register(attribute, charge, charge);
+    }
     const current = {array, version: previous?.version ?? -1, revision: ++revision};
     histories.set(attribute, current);
     if (partial) attribute.clearUpdateRanges();
@@ -265,17 +285,19 @@ export function createWebGLInstanceHistory({maxBytes = 128 * 1024 * 1024, maxAtt
   }
   return {
     eligible, validate, upload,
+    hasImage: attribute => histories.has(attribute),
+    isUntracked: attribute => untrackedAttributes.has(attribute),
     prepareRaw(entries) {
       // Optional capture cannot impose a new aggregate limit on ordinary live
       // scenes. Streams beyond this owner stay on their existing GPU path;
       // later required captures refuse their unavailable history explicitly.
-      let available = maxBytes - bytes, slots = maxAttributes - histories.size;
+      let additions = 0, count = 0;
       const selected = [];
       for (const entry of entries) if (eligible(entry)) {
         const attribute = entry.owner;
         if (!histories.has(attribute)) {
-          if (entry.source.byteLength > available || slots === 0) { untrackedAttributes.add(attribute); continue; }
-          available -= entry.source.byteLength; slots--;
+          if (!fits(additions + entry.source.byteLength, count + 1)) { untrackedAttributes.add(attribute); continue; }
+          additions += entry.source.byteLength; count++;
         }
         selected.push(attribute);
       }
@@ -309,8 +331,11 @@ export function createWebGLInstanceHistory({maxBytes = 128 * 1024 * 1024, maxAtt
         }
       };
     },
-    forget(attribute) { untrackedAttributes.delete(attribute); const old = histories.get(attribute); if (old) { bytes -= old.array.byteLength; histories.delete(attribute); } },
-    dispose() { histories.clear(); bytes = 0; scratchWords = null; },
+    forget(attribute) {
+      untrackedAttributes.delete(attribute);
+      if (histories.delete(attribute)) { retire(byOwner.get(attribute)); byOwner.delete(attribute); }
+    },
+    dispose() { for (const charge of charges) retire(charge); histories = new WeakMap(); scratchWords = null; },
     get bytes() { return bytes; },
   };
 }

@@ -54,7 +54,9 @@ const ALL_H2_MATERIALS = [
 const H2_CONTROLS = Object.entries({
   speed: [0.1, 4.05, 8, 1],
   numBlobs: [1, 16, 26, 50, 10],
-  resolution: [14, 36, 57, 100, 28],
+  // A short slider drag replaces enough position and normal attributes to
+  // exhaust the geometry budget if the renderer retains earlier buffers.
+  resolution: [14, 36, 57, 100, ...Array.from({length: 14}, (_, i) => 14 + i), 28],
   isolation: [10, 110, 155, 300, 80],
   floor: [false, true], wallx: [true, false], wallz: [true, false],
 }).flatMap(([name, values]) => values.map(value => [name, value]));
