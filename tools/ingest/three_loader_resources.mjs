@@ -48,6 +48,11 @@ const WORKER_ARGUMENTS = new Map([
 ]);
 const hash = value => createHash("sha256").update(value).digest("hex");
 
+// Resource discovery and the native worker hook must use the same pin.
+export function codecLoaderHash(name) {
+  return MODULES.get(`examples/jsm/loaders/${name}.js`);
+}
+
 /** Return focused AST edits; modified or foreign implementations are untouched. */
 export function isThreeLoaderWorkerSource(source, id, packageRootUrl) {
   return pinnedLoaderModule(source, id, packageRootUrl) !== null;
@@ -62,12 +67,52 @@ function pinnedLoaderModule(source, id, packageRootUrl) {
   const module = canonical(id);
   // The built core has no imports. Its complete source fingerprint also
   // identifies the three host call sites in a project-local installation.
+  // The native Worker call also belongs to the exact source module. Only
+  // forward these four call sites, irrespective of the installation root.
   const relative = module.startsWith(root) ? module.slice(root.length) :
-    module.endsWith("/build/three.core.js") ? "build/three.core.js" : null;
+    module.endsWith("/build/three.core.js") ? "build/three.core.js" :
+    [...WORKER_ARGUMENTS.keys()].find(file => module.endsWith("/" + file));
   return MODULES.has(relative) && hash(source) === MODULES.get(relative) ? relative : null;
 }
 
-export function threeLoaderResourceEdits(source, ast, id, packageRootUrl, {worker = false} = {}) {
+// The r186 Basis wrapper builds its Embind argument adapter with Function().
+// Use its already captured converters and destructors directly in the worker.
+// Keep the native argument check, receiver, wire conversion and cleanup order.
+const BASIS_HASH = "8478b5b6d6b74e7d3082b89f6417321d8d1dc0307f2b30d4484bb11b441696a1";
+const BASIS_FACTORY = "var invokerFn=newFunc(Function,args)(...closureArgs);";
+const BASIS_INVOKER = `var invokerFn = function(...values) {
+  if (values.length !== argCount - 2)
+    throwBindingError('function ' + humanName + ' called with ' + values.length + ' arguments, expected ' + (argCount - 2));
+  var destructors = needsDestructorStack ? [] : null;
+  var wired = [];
+  if (isClassMethodFunc) wired.push(argTypes[1].toWireType(destructors, this));
+  for (var i = 0; i < values.length; ++i)
+    wired.push(argTypes[i + 2].toWireType(destructors, values[i]));
+  var result = cppInvokerFunc(cppTargetFunc, ...wired);
+  if (destructors) runDestructors(destructors);
+  else {
+    var first = isClassMethodFunc ? 1 : 2, next = 7 + values.length;
+    for (var i = first; i < argCount; ++i) {
+      if (argTypes[i].destructorFunction === null) continue;
+      var destroy = closureArgs[next++];
+      destroy(wired[i - first]);
+    }
+  }
+  if (returns) return argTypes[0].fromWireType(result);
+};
+Object.defineProperty(invokerFn, 'length', {value: argCount - 2});`;
+const BASIS_METHOD_FACTORY = "var invokerFunction=newFunc(Function,params)(...args);";
+const BASIS_METHOD = `var invokerFunction = function(obj, func, destructorsRef, pointer) {
+  var values = kind === 0 ? [obj] : [];
+  for (var type of types) {
+    values.push(type.readValueFromPointer(pointer));
+    pointer += type.argPackAdvance;
+  }
+  var result = kind === 1 ? new func(...values) : func.call(...values);
+  if (!retType.isVoid) return emval_returnValue(retType, destructorsRef, result);
+};`;
+
+export function threeLoaderResourceEdits(source, ast, id, packageRootUrl, {worker = false, readAsset} = {}) {
   const relative = pinnedLoaderModule(source, id, packageRootUrl);
   if (relative === null) return [];
   const edits = [], imports = new Set();
@@ -85,9 +130,31 @@ export function threeLoaderResourceEdits(source, ast, id, packageRootUrl, {worke
     // Keep source-created Blobs, self-contained decoder payloads, transferred
     // buffers, pools and disposal. Only native construction crosses this exact
     // source boundary, before bundling erases module identity.
-    edits.push({ type: "replace", pos: sites[0].start, end: sites[0].end,
+    edits.push({ type: "replace", pos: sites[0].start, end: sites[0].end, codecWorker: true,
       text: `${CREATE_WORKER}(Worker, ${workerArgument})`, priority: 2 });
     imports.add(`createThreeLoaderWorker as ${CREATE_WORKER}`);
+    if (readAsset && relative === "examples/jsm/loaders/KTX2Loader.js") {
+      // A URL modifier or setTranscoderPath can supply different code. Match
+      // the actual response too, only where the worker body is assembled.
+      let wrapper;
+      try {
+        wrapper = readAsset(new URL("../libs/basis/basis_transcoder.js", id), "utf8");
+      } catch (error) {
+        // A custom transcoder path need not ship the default decoder.
+        if (error.code !== "ENOENT") throw error;
+      }
+      if (wrapper && hash(wrapper) === BASIS_HASH) walk.simple(ast, {
+        ArrayExpression(node) {
+          // The earlier Promise.all array contains the pending request.
+          const part = node.elements.find((item, i) => item?.type === "Identifier" &&
+            item.name === "jsContent" && node.elements[i - 1]?.value === "/* basis_transcoder.js */");
+          if (part) edits.push({type: "replace", pos: part.start, end: part.end, priority: 2,
+            text: `jsContent === ${JSON.stringify(wrapper)} ? jsContent` +
+              `.replace(${JSON.stringify(BASIS_FACTORY)}, ${JSON.stringify(BASIS_INVOKER)})` +
+              `.replace(${JSON.stringify(BASIS_METHOD_FACTORY)}, ${JSON.stringify(BASIS_METHOD)}) : jsContent`});
+        },
+      });
+    }
   }
   for (const node of ast.body) {
     if (node.type !== "ClassDeclaration") continue;
@@ -196,7 +263,7 @@ const MIME = {
  * original logical URL inside GLTFLoader, never from a data URL's fake base.
  * The bound includes encoded table bytes, also charged by packHtml as source.
  */
-export function createThreeLoaderResourceModule(assets, { logicalURLs = null, documentPath = null, maxBytes = 64 * 1024 * 1024, usdImages = false } = {}) {
+export function createThreeLoaderResourceModule(assets, { logicalURLs = null, documentPath = null, maxBytes = 64 * 1024 * 1024, usdImages = false, codecWorkers = true } = {}) {
   const entries = [];
   let bytes = 0;
   for (const [filename, asset] of [...assets].sort(([a], [b]) => a.localeCompare(b))) {
@@ -212,6 +279,7 @@ export function createThreeLoaderResourceModule(assets, { logicalURLs = null, do
     }
   }
   return resourceModule(entries, documentPath === null ? null : documentPath.split("/").map(encodeURIComponent).join("/")) +
+    (codecWorkers ? CODEC_WORKER_HOST : "") +
     (usdImages ? USD_IMAGE_HOST : "");
 }
 
@@ -246,14 +314,16 @@ export function resolveThreeLoaderResource(url) {
   const embedded = resources.get(key);
   return embedded === undefined ? url : embedded + requested.hash;
 }
-// Host boundary emitted for exact pinned codec-loader constructor edits. Source
+`;
+}
+
+const CODEC_WORKER_HOST = `// Host boundary emitted for exact pinned codec-loader constructor edits. Source
 // owns its Blob worker body, messages, transfer lists, pools and URL lifetime.
 // Passing the constructor first preserves its lookup before URL/options effects.
 export function createThreeLoaderWorker(Worker, ...args) {
   return new Worker(...args);
 }
 `;
-}
 
 /** The packer may retain the native Blob-worker host call only in this exact
  * emitted runtime. A matching filename, export name or comment is insufficient;
@@ -268,7 +338,8 @@ export function readThreeLoaderResourceModule(source, ast) {
     if (!Array.isArray(entries) || entries.some(entry => !Array.isArray(entry) || entry.length !== 2 ||
         typeof entry[0] !== "string" || typeof entry[1] !== "string" || !entry[1].startsWith("data:"))) return null;
     const usdImages = source.endsWith(USD_IMAGE_HOST);
-    const base = usdImages ? source.slice(0, -USD_IMAGE_HOST.length) : source;
+    const runtime = usdImages ? source.slice(0, -USD_IMAGE_HOST.length) : source;
+    const base = runtime.endsWith(CODEC_WORKER_HOST) ? runtime.slice(0, -CODEC_WORKER_HOST.length) : runtime;
     if (base === resourceModule(entries)) return {entries, usdImages};
     const pathDeclaration = ast.body[1]?.declarations?.[0];
     return pathDeclaration?.id?.name === "sourceDocumentPath" &&

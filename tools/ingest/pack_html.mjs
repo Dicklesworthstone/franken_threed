@@ -1112,7 +1112,10 @@ export function packHtml(
       // This exact emitted module is the host boundary for hash-proven source
       // codec sites. Retain native construction of their source-created Blob
       // URLs; never infer this permission from an import/export or class name.
-      if (sourceLoaderRuntime) continue;
+      if (sourceLoaderRuntime) {
+        usesSource("worker-src", "blob:");
+        continue;
+      }
       if (boundAt(site, "Worker") || boundAt(site, "URL"))
         fail("WORKER_BINDING", "Shadowed Worker/URL bindings require the normal build");
       if (site.arguments.length < 1 || site.arguments.length > 2)

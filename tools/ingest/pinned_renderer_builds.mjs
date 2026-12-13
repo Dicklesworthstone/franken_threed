@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { codecLoaderHash } from './three_loader_resources.mjs';
 
 // Immutable r186 build bytes, also recorded in evidence/01.1/build_sha256.txt.
 // A path or a matching export name cannot establish a library boundary.
@@ -46,7 +47,7 @@ export function createCoreLoaderBuildCheck(readHash, resolveImport) {
     if (addons.has(id)) return addons.get(id);
     const name = /\/examples\/jsm\/loaders\/(\w+)\.js$/.exec(new URL(id).pathname)?.[1];
     if (!LOADER_HASHES.has(name)) return null;
-    const result = verifyAddon(id, name) ? name : null;
+    const result = verifyAddon(id, name) ? (name === '3DMLoader' ? 'Rhino3dmLoader' : name) : null;
     addons.set(id, result);
     return result;
   };
@@ -54,26 +55,51 @@ export function createCoreLoaderBuildCheck(readHash, resolveImport) {
     if (readHash(id) !== 'sha256:' + LOADER_HASHES.get(name)) return false;
     const three = resolveImport(id, 'three');
     if (!three?.startsWith(new URL('../../../build/', id).href) || !ownsLoaders(three)) return false;
-    if (name === 'GLTFLoader') for (const [helper, hash] of GLTF_HELPERS) {
-      const specifier = '../utils/' + helper + '.js';
+    return verifyImports(id, name, three);
+  }
+  function verifyImports(id, name, three) {
+    for (const specifier of HELPER_IMPORTS.get(name) ?? []) {
       const url = resolveImport(id, specifier);
-      if (url !== new URL(specifier, id).href || readHash(url) !== 'sha256:' + hash ||
-          resolveImport(url, 'three') !== three) return false;
+      if (specifier === 'three') {
+        if (url !== three) return false;
+        continue;
+      }
+      if (url !== new URL(specifier, id).href || readHash(url) !== 'sha256:' + HELPER_HASHES.get(specifier)) return false;
+      if (!verifyImports(url, specifier, three)) return false;
     }
     return true;
   }
   return ownsLoaders;
 }
 
-// Exact r186 source modules in examples/jsm/loaders and examples/jsm/utils.
+// Exact r186 source modules in examples/jsm. The bundled libraries below
+// have no imports. Check transitive imports in their own resolver scopes.
 const LOADER_HASHES = new Map([
   ['GLTFLoader', '131c0f78c01d19368ae495caa65b3adaa10487810a36a05bb5901b769a35ac16'],
   ['FontLoader', 'a8d78ab85e596ef6c274023ee165520000f010011553dbfafe5c966387aca3d8'],
   ['UltraHDRLoader', 'fd67cf0e861d9f4eeb02e3b5acc62896658edafb6410eb4fc4c178352c0a6971'],
+  ['DRACOLoader', codecLoaderHash('DRACOLoader')],
+  ['KTX2Loader', codecLoaderHash('KTX2Loader')],
+  ['3DMLoader', codecLoaderHash('3DMLoader')],
 ]);
-const GLTF_HELPERS = new Map([
-  ['BufferGeometryUtils', '9fb63427ce6641fa14fd0baff9cc4d1b5f9c3d85fd084bf2e90e803c44ec1797'],
-  ['SkeletonUtils', 'b1632a703206c3d830de9fcbe515696770d04b71a15ee6b50afa6d2c3298c86f'],
+const HELPER_IMPORTS = new Map([
+  ['GLTFLoader', ['../utils/BufferGeometryUtils.js', '../utils/SkeletonUtils.js']],
+  ['KTX2Loader', ['../utils/WorkerPool.js', '../libs/ktx-parse.module.js', '../libs/zstddec.module.js', '../math/ColorSpaces.js']],
+  ['3DMLoader', ['../loaders/EXRLoader.js']],
+  ['../utils/BufferGeometryUtils.js', ['three']],
+  ['../utils/SkeletonUtils.js', ['three']],
+  ['../math/ColorSpaces.js', ['three']],
+  ['../loaders/EXRLoader.js', ['three', '../libs/fflate.module.js']],
+]);
+const HELPER_HASHES = new Map([
+  ['../utils/BufferGeometryUtils.js', '9fb63427ce6641fa14fd0baff9cc4d1b5f9c3d85fd084bf2e90e803c44ec1797'],
+  ['../utils/SkeletonUtils.js', 'b1632a703206c3d830de9fcbe515696770d04b71a15ee6b50afa6d2c3298c86f'],
+  ['../utils/WorkerPool.js', '5ac7095fd566bc9ae48376055fd66edf27cb9ebbf9e1269dc206bfd4933ae9eb'],
+  ['../libs/ktx-parse.module.js', 'f40c491f6c44dde511268121f778a0050e73b1a15fd844c1ae2c78c73213eafc'],
+  ['../libs/zstddec.module.js', '5cbf818e842628a4464e748594a6deae18ceddda3c2f541e7b3a0ff5fc7611e2'],
+  ['../math/ColorSpaces.js', 'cc35c01c793cd17ccded7bc8142abffd3ce0d60dd6de8d5d216983bd05aee262'],
+  ['../loaders/EXRLoader.js', '1355b32a2ee1226bffd0f96558f3d21e300832813ab70d51ec971025ebc34d5d'],
+  ['../libs/fflate.module.js', '209a4412eb48ce609edb4391992a792ffcc3983d30ee7e2b0b89a8c470f3cd8a'],
 ]);
 
 /** A renderer build owns its internal native calls only when its resolved

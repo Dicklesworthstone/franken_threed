@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -6,10 +7,12 @@ import test from "node:test";
 import { spawnSync } from "node:child_process";
 import { packedModules } from "./fixtures/packed_modules.mjs";
 import { fileURLToPath } from "node:url";
+import { runInNewContext } from "node:vm";
 import { Worker } from "node:worker_threads";
 import { parse } from "acorn";
 import { buildApplication } from "./build_application.mjs";
 import { packHtml } from "./pack_html.mjs";
+import { createCoreLoaderBuildCheck } from "./pinned_renderer_builds.mjs";
 import { createThreeLoaderResourceModule, isThreeLoaderResourceModule, threeLoaderResourceEdits } from "./three_loader_resources.mjs";
 import { vertex, vertexExpected } from "../../tests/fixtures/meshopt/vectors.mjs";
 import { fbxResources, fbxPixel } from "./fixtures/fbx_resources.mjs";
@@ -1254,6 +1257,42 @@ test("only the exact pinned USD image assignment gains the resource host hook", 
   assert.equal(fs.readFileSync(url,'utf8'),source);
 });
 
+test("installed Meshopt-only pages grant Blob workers without permitting Blob scripts", async () => {
+  const name = "examples/jsm/libs/meshopt_decoder.module.js";
+  const f = fixture({
+    "index.html": '<script type="module" src="main.js"></script>',
+    "main.js": `import {MeshoptDecoder} from "three/addons/libs/meshopt_decoder.module.js";
+      MeshoptDecoder.useWorkers(1);`,
+    "node_modules/three/package.json": fs.readFileSync(new URL("../package.json", core)),
+    ["node_modules/three/" + name]: fs.readFileSync(new URL("../" + name, core)),
+  });
+  await buildApplication(f.entry, f.out, {prepareStandaloneLoaders:true});
+  const {cspSources} = packHtml(path.join(f.out, "index.html"), f.packed);
+  assert.deepEqual(cspSources["worker-src"], ["blob:"]);
+  assert.ok(!cspSources["script-src"].includes("blob:"));
+  assert.ok(!cspSources["script-src"].includes("'unsafe-eval'"));
+});
+
+test("installed codec discovery checks helper contents and importer-specific resolution", () => {
+  const loader = name => new URL("../examples/jsm/loaders/" + name + ".js", core).href;
+  const three = new URL("three.module.js", core).href;
+  const resolve = (id, specifier) => specifier === "three" ? three : new URL(specifier, id).href;
+  const hash = id => "sha256:" + createHash("sha256").update(fs.readFileSync(new URL(id))).digest("hex");
+  const check = createCoreLoaderBuildCheck(hash, resolve);
+  for (const [file, name] of [["DRACOLoader","DRACOLoader"], ["KTX2Loader","KTX2Loader"], ["3DMLoader","Rhino3dmLoader"]]) {
+    assert.equal(check.addon(loader(file)), name);
+    assert.equal(createCoreLoaderBuildCheck(id => id === loader(file) ? "changed" : hash(id), resolve).addon(loader(file)), null);
+  }
+  for (const [file, helper] of [["KTX2Loader","../utils/WorkerPool.js"], ["3DMLoader","../libs/fflate.module.js"]]) {
+    const altered = createCoreLoaderBuildCheck(hash, (id, specifier) =>
+      specifier === helper ? new URL("custom.js", id).href : resolve(id, specifier));
+    assert.equal(altered.addon(loader(file)), null);
+  }
+  const differentCore = createCoreLoaderBuildCheck(hash, (id, specifier) =>
+    id.endsWith("/ColorSpaces.js") && specifier === "three" ? core.href : resolve(id, specifier));
+  assert.equal(differentCore.addon(loader("KTX2Loader")), null);
+});
+
 test("only exact pinned Draco, KTX2, Rhino3DM and Meshopt source constructors gain the native worker host hook", () => {
   for (const [file, argument, original] of [
     ["loaders/DRACOLoader.js", "this.workerSourceURL", "new Worker( this.workerSourceURL )"],
@@ -1264,6 +1303,8 @@ test("only exact pinned Draco, KTX2, Rhino3DM and Meshopt source constructors ga
     const url = new URL(`../../upstream/three.js/examples/jsm/${file}`, import.meta.url);
     const source = fs.readFileSync(url, "utf8"), ast = parse(source, { ecmaVersion: "latest", sourceType: "module" });
     const edits = threeLoaderResourceEdits(source, ast, url.href);
+    const installed = "file:///project/node_modules/three/examples/jsm/" + file;
+    assert.deepEqual(threeLoaderResourceEdits(source, ast, installed), edits);
     const replacements = edits.filter(edit => edit.type === "replace");
     assert.equal(replacements.length, 1);
     assert.equal(source.slice(replacements[0].pos, replacements[0].end), original);
@@ -1272,9 +1313,43 @@ test("only exact pinned Draco, KTX2, Rhino3DM and Meshopt source constructors ga
     assert.deepEqual(threeLoaderResourceEdits(source, ast, `file:///unrelated/${file}`), []);
     for (const changed of [source + "\n// custom module\n", "const Worker = globalThis.CustomWorker;\n" + source]) {
       assert.deepEqual(threeLoaderResourceEdits(changed, parse(changed, { ecmaVersion: "latest", sourceType: "module" }), url.href), []);
+      assert.deepEqual(threeLoaderResourceEdits(changed, parse(changed, { ecmaVersion: "latest", sourceType: "module" }), installed), []);
     }
     assert.equal(fs.readFileSync(url, "utf8"), source, "the codec, Blob creation and worker lifecycle stay in pinned source");
   }
+});
+
+test("pinned Basis worker opens a real KTX2 texture without string compilation and preserves custom responses", async () => {
+  const url = new URL("../examples/jsm/loaders/KTX2Loader.js", core);
+  const source = fs.readFileSync(url, "utf8"), ast = parse(source, {ecmaVersion:"latest", sourceType:"module"});
+  const edits = threeLoaderResourceEdits(source, ast, url.href, undefined, {readAsset:fs.readFileSync});
+  const transforms = edits.filter(item => source.slice(item.pos, item.end) === "jsContent");
+  assert.equal(transforms.length, 1);
+  const [edit] = transforms;
+  assert.ok(edit.pos > source.indexOf("const body = ["));
+  const installed = new URL("../../../no-default/examples/jsm/loaders/KTX2Loader.js", core).href;
+  assert.deepEqual(threeLoaderResourceEdits(source, ast, installed, undefined, {readAsset:fs.readFileSync}),
+    edits.filter(item => item !== edit));
+  const read = name => fs.readFileSync(new URL("../libs/basis/basis_transcoder." + name, url));
+  const original = read("js").toString();
+  const select = jsContent => runInNewContext(edit.text, {jsContent});
+  assert.equal(select(original + "\n// custom"), original + "\n// custom");
+  const code = select(original);
+  assert.notEqual(code, original);
+  const bytes = fs.readFileSync(new URL("../../textures/ktx2/2d_etc1s.ktx2", url));
+  const basis = await runInNewContext(code + "\nBASIS({wasmBinary:new Uint8Array(binary)})",
+    {binary:read("wasm"), TextDecoder, TextEncoder, setTimeout, console},
+    {contextCodeGeneration:{strings:false, wasm:true}});
+  basis.initializeBasis();
+  const file = new basis.KTX2File(bytes);
+  try {
+    assert.ok(file.isValid());
+    assert.equal(file.getWidth(), bytes.readUInt32LE(20));
+    assert.equal(file.getHeight(), bytes.readUInt32LE(24));
+    assert.equal(file.getLevels(), bytes.readUInt32LE(40));
+    assert.throws(() => file.getWidth(1), /expected 0/);
+    assert.ok(file.startTranscoding());
+  } finally { file.close(); file.delete(); }
 });
 
 test("the generated codec-worker host hook forwards native construction, options, result identity and exceptions", async () => {
@@ -1327,7 +1402,10 @@ test("packing accepts the exact emitted worker runtime and refuses lookalikes or
   const main = `import {createThreeLoaderWorker} from './f3d-loader-resources.mjs';export {createThreeLoaderWorker};`;
   const f = fixture({ "index.html": '<script type="module" src="app.mjs"></script>', "app.mjs": main,
     "f3d-loader-resources.mjs": source });
-  assert.equal(packHtml(f.entry, f.packed).cspSources["connect-src"], undefined);
+  const {cspSources} = packHtml(f.entry, f.packed);
+  assert.equal(cspSources["connect-src"], undefined);
+  assert.deepEqual(cspSources["worker-src"], ["blob:"]);
+  assert.ok(!cspSources["script-src"].includes("blob:"));
   assert.ok(fs.readFileSync(f.packed, "utf8").includes("f3d-packed/"));
   for (const changed of [
     source.replace("new Worker(...args)", "new Worker(globalThis.target)"),
@@ -1355,6 +1433,7 @@ test("CLI build plus pack enables embedded loaders while ordinary application bu
   assert.equal(child.status, 0, child.stderr);
   const helper = fs.readFileSync(path.join(f.out, "f3d-loader-resources.mjs"), "utf8");
   assert.ok(helper.includes(Buffer.from("from CLI").toString("base64")));
+  assert.ok(!helper.includes("new Worker("));
   const html = fs.readFileSync(f.packed, "utf8");
   assert.ok(html.includes("f3d-packed/"));
   const sources = Object.values(JSON.parse(/<script type="importmap">([\s\S]*?)<\/script>/.exec(html)[1]).imports)

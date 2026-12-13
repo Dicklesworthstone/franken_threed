@@ -103,7 +103,7 @@ function isExternalUrl(url) {
 // loader's complete lexical owner intact. Retain the existing whole-source pin
 // and anchor approved hooks to that owner, never to stale module offsets.
 function loaderHookAnchors(source, ast, id, packageRootUrl) {
-  const edits = threeLoaderResourceEdits(source, ast, id, packageRootUrl), anchors = [];
+  const edits = threeLoaderResourceEdits(source, ast, id, packageRootUrl, {readAsset: fs.readFileSync}), anchors = [];
   for (const edit of edits) {
     if (edit.type === 'insert' && edit.pos === 0) { anchors.push({edit}); continue; }
     const owner = ast.body.find(node => node.start <= edit.pos && node.end >= edit.end);
@@ -187,7 +187,7 @@ export function f3dRollupPlugin(options = {}) {
   const documentMediaSites = [];
   const documentFontSites = [];
   const documentStylesheetSites = [];
-  let loaderResourceCalls = false, usdImages = false;
+  let loaderResourceCalls = false, usdImages = false, codecWorkers = false;
 
   function discoverDocumentResources(context, code, id, referrerUrl, ast = null) {
     if (!options.documentUrl) return;
@@ -436,7 +436,7 @@ export function f3dRollupPlugin(options = {}) {
         if (bundle[LOADER_RESOURCES_FILE] || documentAssets.has(LOADER_RESOURCES_FILE))
           this.error("Embedded loader resolver collides with an emitted application resource");
         this.emitFile({ type: "asset", fileName: LOADER_RESOURCES_FILE,
-          source: createThreeLoaderResourceModule(documentAssets, { logicalURLs: documentResourceURLs, usdImages,
+          source: createThreeLoaderResourceModule(documentAssets, { logicalURLs: documentResourceURLs, usdImages, codecWorkers,
             documentPath: documentRoot ? documentRelativePath(options.documentUrl, documentRoot) : null }) });
       }
     },
@@ -710,11 +710,12 @@ export function f3dRollupPlugin(options = {}) {
         const inspectorImports = verifiedInspectorExtensionImports(code, ast);
         if (options.prepareStandaloneLoaders && options.documentUrl && id.startsWith("file:")) {
           const loaderEdits = loaderHooks.length ? relocateLoaderHooks(code, ast, loaderHooks)
-            : threeLoaderResourceEdits(code, ast, id, options.packageRootUrl);
+            : threeLoaderResourceEdits(code, ast, id, options.packageRootUrl, {readAsset: fs.readFileSync});
           if (loaderEdits.length) {
             edits.push(...loaderEdits);
             loaderResourceCalls = true;
             usdImages ||= loaderEdits.some(edit => edit.usdImage);
+            codecWorkers ||= loaderEdits.some(edit => edit.codecWorker);
           }
         }
         walk.simple(ast, {
