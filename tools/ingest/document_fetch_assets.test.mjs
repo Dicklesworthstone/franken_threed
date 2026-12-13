@@ -366,6 +366,59 @@ test('native Request resources execute in source, emitted and offline packed app
   assert.equal(actual.overridden, 42); assert.equal(actual.classic, 'native Request bytes');
 });
 
+test('document glTF fetches keep signed JSON and resolve selected URIs at the page base through both builds', async () => {
+  const model = '{"asset":{"version":"2.0"}, "buffers":[{"uri":"mesh.bin?v=2#bytes"}],"images":[{"uri":"tex.bin"},{"uri":"unused.png"}]}\n';
+  const hash = 'sha256-' + createHash('sha256').update(model).digest('base64');
+  const f = fixture({
+    'index.html': '<base href="assets/"><script type="module" src="../src/app.mjs"></script>',
+    'src/app.mjs': `export async function run(){
+      const events=[];
+      const model=await (await fetch('models/scene.gltf',{integrity:${JSON.stringify(hash)}})).json();
+      const response=await fetch(model.buffers[0].uri,{headers:(events.push('mesh'),{})});
+      const texture=new Request(model.images[0].uri,{method:'GET'});
+      const original=await (await fetch('models/scene.gltf')).text();
+      return [[...new Uint8Array(await response.arrayBuffer())],await (await fetch(texture)).text(),original,events];
+    }`,
+    'assets/models/scene.gltf': model, 'assets/mesh.bin': Buffer.from([0,127,255]), 'assets/tex.bin': 'texture',
+    'src/mesh.bin':'module base', 'assets/models/tex.bin':'model base',
+  });
+  const expected = [[0,127,255],'texture',model,['mesh']];
+  const built = await buildApplication(f.entry, f.out);
+  for (const [dir, html] of [[f.source,f.entry],[f.out,path.join(f.out,built.htmlFile)]]) {
+    const server = await host(dir);
+    try {
+      const page = application(fs.readFileSync(html,'utf8'),path.join(dir,'assets'));
+      assert.deepEqual(await execute({...page,base:server.base+'assets/'}),expected);
+    } finally { await server.close(); }
+  }
+  const direct = path.join(f.root,'direct.html');
+  for (const [entry, output] of [[f.entry,direct],[path.join(f.out,built.htmlFile),f.packed]])
+    assert.equal(packHtml(entry,output).assetCount,3);
+  fs.renameSync(f.source,path.join(f.root,'source-unavailable'));
+  fs.renameSync(f.out,path.join(f.root,'build-unavailable'));
+  for (const output of [direct,f.packed])
+    assert.deepEqual(await execute(application(fs.readFileSync(output,'utf8'),f.root)),expected);
+});
+
+test('document glTF fetches refuse unproved response data before standalone publication', () => {
+  for (const [hook, change, uri, index = '0'] of [
+    ['Response.prototype.json=async()=>other;', '', 'mesh.bin'],
+    ['', '', 'mesh.bin', 'runtimeIndex'],
+    ['', 'model.buffers[0].uri="other.bin";', 'mesh.bin'],
+    ['', 'observe(model);', 'mesh.bin'],
+    ['', '', 'missing.bin'],
+    ['', '', 'https://example.invalid/mesh.bin'],
+  ]) {
+    const f = fixture({
+      'index.html': `<script>${hook}</script><script type="module" src="app.mjs"></script>`,
+      'app.mjs': `const model=await (await fetch('./scene.gltf')).json();${change}await fetch(model.buffers[${index}].uri);`,
+      'scene.gltf': JSON.stringify({asset:{version:'2.0'},buffers:[{uri}]}), 'mesh.bin':'bytes',
+    });
+    assert.throws(()=>packHtml(f.entry,f.packed), e=>['FETCH_URL','ENOENT'].includes(e.code));
+    assert.equal(fs.existsSync(f.packed),false);
+  }
+});
+
 test('declared document roots preserve native rooted fetches in relocated and offline applications', async () => {
   const f = fixture({
     'pages/demo.html': '<script type="module" src="/modules/app.mjs"></script>',

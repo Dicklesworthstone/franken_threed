@@ -22,7 +22,7 @@ import { embedGltfAssets, readGltfAssets } from "./pack_gltf.mjs";
 import { createDynamicImportClassifier } from "./ast_analyzer.mjs";
 import { createImportedStringResolver } from "./module_string_constants.mjs";
 import { readThreeLoaderResourceModule, isThreeWorkerLoaderResourceModule } from "./three_loader_resources.mjs";
-import { analyzeDocumentFetch, isLocalDocumentFetchUrl } from "./document_fetch_assets.mjs";
+import { analyzeDocumentFetch, isLocalDocumentFetchUrl, modelFetchUri } from "./document_fetch_assets.mjs";
 import { analyzeDocumentMedia } from "./document_media_assets.mjs";
 import { analyzeDocumentFonts, rewriteFontSource } from "./document_font_assets.mjs";
 import { analyzeDocumentStylesheets, rewriteStylesheetSource } from "./document_stylesheet_assets.mjs";
@@ -381,6 +381,7 @@ export function packHtml(
     }
   }
   let documentRequestUsed = false, documentRequestMutated = false;
+  let documentResponseUsed = false, documentResponseMutated = false;
   const documentMediaUsed = new Set(), documentMediaMutations = new Set();
   const documentFontHosts = new Set(), documentFontMutations = new Set();
   const documentStylesheetMutations = new Set();
@@ -763,6 +764,7 @@ export function packHtml(
     }
     documentFetchMutated ||= Boolean(documentFetch.hostMutated);
     documentRequestMutated ||= Boolean(documentFetch.requestMutated);
+    documentResponseMutated ||= Boolean(documentFetch.responseMutated);
     const documentMedia = worker ? {sites: [], mutations: []} : analyzeDocumentMedia(ast, {
       resolveImportedString: sourceType === "module" ? importedStrings(from) : null,
     });
@@ -1391,7 +1393,15 @@ export function packHtml(
           ["eval", "importScripts"].includes(node.callee.name)
         )
           fail("DYNAMIC_CODE", "Dynamic code cannot establish a closed module graph");
-        const request = documentFetchSites.get(node);
+        let request = documentFetchSites.get(node);
+        if (request?.modelRead) {
+          if (!request.admitted) fail("FETCH_URL", `${from}: ${request.reason} requires the normal networked build`);
+          const uri = modelFetchUri(request.modelRead, value => read(local(value, base)));
+          if (!uri)
+            fail("FETCH_URL", `${from}: an unproved glTF response URI needs the normal networked build`);
+          documentResponseUsed = true;
+          request = {...request, candidates: [uri]};
+        }
         if (request && request.candidates.every(value => value.startsWith("data:"))) {
           for (const value of request.candidates) embeddedSource(value, true);
           return;
@@ -1690,6 +1700,8 @@ export function packHtml(
     fail("FETCH_URL", "A document script replaces fetch; keep its original networked host route");
   if (documentRequestUsed && documentRequestMutated)
     fail("FETCH_URL", "A document script replaces Request; keep its original networked host route");
+  if (documentResponseUsed && documentResponseMutated)
+    fail("FETCH_URL", "A document script changes response parsing; keep its original networked host route");
   for (const name of documentMediaUsed) if (documentMediaMutations.has(name))
     fail("MEDIA_URL", `A document script replaces ${name} or its native media behavior; keep its original networked host route`);
   for (const name of documentFontHosts) if (documentFontMutations.has(name))

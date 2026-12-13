@@ -489,6 +489,14 @@ JavaScript, CSS, SVG and model files are raw response bytes: they are not execut
 passed through the project frontend, or recursively rewritten as active assets.
 Wasm retains the exact `application/wasm` MIME needed by native streaming APIs.
 
+After `const model = await (await fetch('models/scene.gltf')).json()`, a
+page can fetch `model.buffers[0].uri` or pass `model.images[0].uri` to a
+native `Request`. Both builds resolve these strings from the document base.
+They include only the requested files and preserve the original JSON for
+integrity checks. This requires a private result and fixed indices. An
+escaped model, a runtime index or a replaced response parser prevents
+standalone packing of these reads.
+
 Locally bound or imported functions named `fetch` are not treated as the browser
 API. Known host replacement, non-GET methods and opaque options prevent embedding
 finite requests. Direct native `fetch(new Request(url, init), overrides)` calls

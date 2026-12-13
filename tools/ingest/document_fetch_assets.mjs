@@ -109,7 +109,7 @@ export function analyzeDocumentFetch(source, {sourceType = 'module', resolveImpo
       // etc.). A changed Object.prototype is not a proved default GET.
       if (nativeAlias(object.object, 'Object')) hostMutated = requestMutated = true;
       if (nativeAlias(object.object, 'Request')) requestMutated = true;
-      if (readWorkerModel && nativeAlias(object.object, 'Response')) responseMutated = true;
+      if (nativeAlias(object.object, 'Response')) responseMutated = true;
       if (nativeAlias(object.object, 'fetch')) hostMutated = true;
     }
   }
@@ -153,12 +153,12 @@ export function analyzeDocumentFetch(source, {sourceType = 'module', resolveImpo
     }
     return null;
   }
-  // A worker may read a glTF sidecar from a native JSON response. Keep the
+  // A page or worker may read a glTF sidecar from a native JSON response. Keep the
   // response opaque. Prove only the URI operand, with the same lexical lookup
   // and host checks as other fetches. Never follow aliases of the parsed tree.
   const models = new Map(), modelReads = new Map();
-  function workerModel(binding) {
-    if (!readWorkerModel || hostMutated || directEval || binding.exported ||
+  function fetchedModel(binding) {
+    if (hostMutated || directEval || binding.exported ||
         ast.sourceType === 'script' && binding.scope === ast) return;
     const init = binding.declaration.init;
     const json = init?.type === 'AwaitExpression' && init.argument;
@@ -173,7 +173,7 @@ export function analyzeDocumentFetch(source, {sourceType = 'module', resolveImpo
       models.set(binding, {url, confined: true});
   }
   for (const binding of bindings) {
-    workerModel(binding);
+    fetchedModel(binding);
     const resource = resourceOrigin(binding.declaration.init);
     if (!resource) continue;
     origins.set(binding, resource);
@@ -195,9 +195,10 @@ export function analyzeDocumentFetch(source, {sourceType = 'module', resolveImpo
       // single-evaluation selector emitted by worker relocation.
       if ((field === 'buffers' || field === 'images') && list.object === node &&
           !ancestors.get(node).some(p => p.type === 'WithStatement') &&
-          item.type === 'MemberExpression' && item.object === list && Number.isSafeInteger(index) && index >= 0 &&
+          item.type === 'MemberExpression' && item.computed && item.object === list &&
           uri.type === 'MemberExpression' && uri.object === item && property(uri) === 'uri' &&
-          call.type === 'CallExpression' && call.arguments[0] === uri)
+          (call.type === 'CallExpression' || call.type === 'NewExpression' && native(call.callee, 'Request')) &&
+          call.arguments[0] === uri)
         modelReads.set(uri, {model, field, index});
       else model.confined = false;
     }
@@ -239,7 +240,17 @@ export function analyzeDocumentFetch(source, {sourceType = 'module', resolveImpo
     // ownership/options proofs independently of primitive-string discovery;
     // admitted requestSites still require a caller's separate URL proof.
     if (request) requestSites.push(site);
-    if (candidates.length) sites.push(site);
+    // The document base and root are known by the collector, not the module
+    // parser. Keep this lookup deferred and out of the bundler's string folds.
+    const ref = modelReads.get(argument);
+    if (!readWorkerModel && ref) {
+      site.modelRead = ref;
+      if (responseMutated || !ref.model.confined || !Number.isSafeInteger(ref.index) || ref.index < 0) {
+        site.admitted = false;
+        site.reason = 'unproved-model-uri';
+      }
+    }
+    if (site.modelRead || candidates.length) sites.push(site);
     // Keep module-relative operands out of document-base string resolution.
     // The packer owns the URL rewrite, including any conditional selector.
     const value = tail(argument);
@@ -262,20 +273,28 @@ export function analyzeDocumentFetch(source, {sourceType = 'module', resolveImpo
     }
   }
   function workerUri(node) {
-    const ref = modelReads.get(node);
-    if (!ref?.model.confined) return null;
-    const {model, field, index} = ref;
-    if (!Object.hasOwn(model, 'json')) {
-      const bytes = readWorkerModel(model.url);
-      try { model.json = JSON.parse(new TextDecoder().decode(bytes)); }
-      catch { model.json = null; }
-    }
-    const list = model.json?.[field], value = Array.isArray(list) && list[index]?.uri;
-    return typeof value === 'string' && (isRelativeDocumentFetchUrl(value) || value.startsWith('data:'))
+    const value = modelFetchUri(modelReads.get(node), readWorkerModel);
+    return value && (isRelativeDocumentFetchUrl(value) || value.startsWith('data:'))
       ? {classification: 'finite_set', candidates: [value]} : null;
   }
-  return {sites, requestSites, moduleUrlSites, hostMutated, requestMutated,
-    ...(readWorkerModel ? {workerUri, responseMutated} : {})};
+  return {sites, requestSites, moduleUrlSites, hostMutated, requestMutated, responseMutated,
+    ...(readWorkerModel ? {workerUri} : {})};
+}
+
+// Parse only the exact response snapshot already admitted by the caller's
+// resource reader. A later build can use the same sites with different bytes.
+export function modelFetchUri(ref, read) {
+  if (!ref?.model.confined || !Number.isSafeInteger(ref.index) || ref.index < 0) return null;
+  const {model, field, index} = ref;
+  const bytes = read(model.url);
+  if (!bytes) return null;
+  if (model.bytes !== bytes) {
+    model.bytes = bytes;
+    try { model.json = JSON.parse(new TextDecoder().decode(bytes)); }
+    catch { model.json = null; }
+  }
+  const list = model.json?.[field], value = Array.isArray(list) && list[index]?.uri;
+  return typeof value === 'string' && value.length ? value : null;
 }
 
 /** Copy responses at the document's original paths, never their importing
@@ -287,26 +306,35 @@ export function collectDocumentFetchAssets(sites, {documentUrl, documentBaseUrl 
   documentRoot = normalizeDocumentRoot(documentRoot);
   const result = new Map(), root = documentRoot ?? path.dirname(fileURLToPath(documentUrl));
   let bytes = 0;
-  for (const site of sites) for (const value of site.admitted ? (site.resources ?? site.candidates) : []) {
-    if (!isLocalDocumentFetchUrl(value, {documentRoot})) continue;
+  function collect(value) {
+    if (!isLocalDocumentFetchUrl(value, {documentRoot})) return;
     // Validate explicit origin-root mappings outside the optional-resource
     // catch: an escaping symlink must not become a silently retained request.
     const resolved = documentRoot ? resolveDocumentUrl(value, documentBaseUrl, documentRoot) : value;
     let filename;
     try {
       const url = new URL(resolved, documentBaseUrl);
-      if (url.protocol !== 'file:') continue;
+      if (url.protocol !== 'file:') return;
       filename = fileURLToPath(url);
-    } catch { continue; }
+    } catch { return; }
     const rel = path.relative(root, filename);
     const fileName = rel.split(path.sep).join('/');
-    if (rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel) || result.has(fileName)) continue;
-    if (!fs.existsSync(filename) || !fs.statSync(filename).isFile()) continue;
+    if (rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) return;
+    if (result.has(fileName)) return result.get(fileName).source;
+    if (!fs.existsSync(filename) || !fs.statSync(filename).isFile()) return;
     const real = path.relative(fs.realpathSync(root), fs.realpathSync(filename));
-    if (real === '..' || real.startsWith('..' + path.sep) || path.isAbsolute(real)) continue;
+    if (real === '..' || real.startsWith('..' + path.sep) || path.isAbsolute(real)) return;
     if (result.size >= 4096 || (bytes += fs.statSync(filename).size) > 256 * 1024 * 1024)
       throw new Error('F3D_FETCH_LIMIT: document resource closure exceeds its file/byte bound');
-    result.set(fileName, {source: fs.readFileSync(filename), originalFileName: filename});
+    const source = fs.readFileSync(filename);
+    result.set(fileName, {source, originalFileName: filename});
+    return source;
+  }
+  for (const site of sites) {
+    if (!site.admitted) continue;
+    for (const value of site.resources ?? site.candidates) collect(value);
+    const uri = modelFetchUri(site.modelRead, collect);
+    if (uri) collect(uri);
   }
   return result;
 }
