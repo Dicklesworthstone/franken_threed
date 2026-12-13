@@ -23,6 +23,7 @@ function fixture(t, {depthFormat = 'depth24plus-stencil8', format = 'rgba8unorm'
     }, onSubmittedWorkDone: async () => {}},
     createBuffer(d) { const b = {bytes: new ArrayBuffer(d.size), getMappedRange() { return this.bytes; }, unmap() {}, destroy() { this.dead = true; }}; buffers.push(b); return b; },
     createBindGroupLayout: d => d, createBindGroup: d => d, createPipelineLayout: d => d, createShaderModule: d => d,
+    createRenderPipeline(d) { descriptors.push(d); return d; },
     async createRenderPipelineAsync(d) { descriptors.push(d); await pipelineGate; if (pipelineFailure) throw pipelineFailure; return d; },
     createRenderBundleEncoder(d) {
       assert.equal(d.stencilReadOnly, false);
@@ -129,4 +130,51 @@ test('a disabled stencil material has no stencil state and cannot write the atta
 test('native pipeline rejection is propagated instead of accepting a stencil mesh', async t => {
   const f = fixture(t), error = Error('native validation failed'); f.failPipeline(error);
   await assert.rejects(f.add(), e => e === error);
+  f.failPipeline(null);
+  await f.add();
+  assert.equal(f.descriptors.length, 4, 'a rejected pair must be rebuilt');
+});
+test('revisiting a program reuses both winding pipelines with fresh draw state', async t => {
+  const f = fixture(t), a = await f.add(raster(3));
+  for (const patch of [{depthCompare: 'greater'}, {writeMask: 0}, {frontFace: 'cw'},
+    {stencil: {...raster().stencil, writeMask: 1}}]) {
+    const changed = await f.add({...raster(), ...patch});
+    assert.notEqual(changed.pipelines.normal, a.pipelines.normal);
+  }
+  const b = f.owner.addImmediate(f.gpu, {program: f.program, raster: raster(19)});
+  assert.equal(b.pipelines.normal, a.pipelines.normal);
+  assert.equal(b.pipelines.flipped, a.pipelines.flipped);
+  f.owner.begin();
+  const first = f.stage(a), next = f.stage(b, [4, 3, 2, 1]);
+  assert.deepEqual([first.stencilReference, next.stencilReference], [3, 19]);
+  assert.notEqual(first.program.offset, next.program.offset);
+  await f.owner.whenIdle();
+});
+test('texture replacements rebind resources and sample type changes rebuild the layout', async t => {
+  const f = fixture(t);
+  f.program.reflection.textures = [{textureBinding: 0, samplerBinding: 1, dimension: '2d', sampleType: 'float'}];
+  const add = texture => f.owner.add(f.gpu, {program: f.program, raster: raster(), textures: [texture]});
+  const a = await add({view: {}, sampler: {}}), next = {view: {}, sampler: {}}, b = await add(next);
+  assert.equal(b.pipelines.normal, a.pipelines.normal);
+  assert.notEqual(a.textureGroup, b.textureGroup);
+  assert.equal(b.textureGroup.entries[0].resource, next.view);
+  assert.equal(b.textureGroup.entries[1].resource, next.sampler);
+  const c = await add({...next, sampleType: 'unfilterable-float'});
+  assert.notEqual(c.pipelines.normal, b.pipelines.normal);
+});
+test('validated immediate pairs can be reused, evicted and drawn after eviction', async t => {
+  const f = fixture(t);
+  const first = f.owner.addImmediate(f.gpu, {program: f.program, raster: raster()});
+  await f.owner.whenIdle();
+  assert.equal((await f.add()).pipelines.normal, first.pipelines.normal);
+  for (let i = 1; i <= 64; i++) await f.add({...raster(), depthBias: i});
+  assert.notEqual((await f.add()).pipelines.normal, first.pipelines.normal);
+  f.owner.begin();
+  assert.equal(f.stage(first).pipeline, first.pipelines.normal);
+});
+test('mutable numeric inputs cannot reuse a previous WebGPU conversion', async t => {
+  const f = fixture(t), depthBias = {value: 1, valueOf() { return this.value; }};
+  const first = await f.add({...raster(), depthBias});
+  depthBias.value++;
+  assert.notEqual((await f.add({...raster(), depthBias})).pipelines.normal, first.pipelines.normal);
 });
