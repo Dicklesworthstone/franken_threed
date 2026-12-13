@@ -93,6 +93,7 @@ function summarizeBuildReport(res) {
     targets: (res.rendererRoute?.targets ?? []).map((t) => t.exportName),
     exactSites: res.rendererRoute?.exactConstructionSites?.length ?? 0,
     pretranslatedShaders: res.rendererRoute?.pretranslatedShaders ?? [],
+    fixedMaterials: res.rendererRoute?.fixedMaterials ?? [],
     emittedCount: res.emittedFiles?.length ?? 0,
     marchingCubes: mc ? {
       compiledAddons: mc.compiledAddons,
@@ -142,6 +143,7 @@ function buildHarnessScript(mode) {
     webglContextCalls: 0,
     gpuSubmits: 0,
     shaderModules: 0,
+    fixedPipelines: 0,
     gpuRenderPasses: 0,
     gpuErrors: [],
     pageErrors: [],
@@ -243,6 +245,11 @@ function buildHarnessScript(mode) {
       obs.device = dev;
       const createShaderModule = dev.createShaderModule.bind(dev);
       dev.createShaderModule = desc => { obs.shaderModules++; return createShaderModule(desc); };
+      const createPipeline = dev.createRenderPipelineAsync.bind(dev);
+      dev.createRenderPipelineAsync = desc => {
+        if (desc.label?.includes('/lit-')) obs.fixedPipelines++;
+        return createPipeline(desc);
+      };
       dev.addEventListener('uncapturederror', (e) => {
         obs.gpuErrors.push(String(e.error?.message ?? e.error));
       });
@@ -442,6 +449,7 @@ function buildHarnessScript(mode) {
         const errBefore = obs.gpuErrors.length + obs.scopedGpuErrors.length + obs.pageErrors.length;
         const submitsBefore = obs.gpuSubmits;
         const modulesBefore = obs.shaderModules;
+        const fixedBefore = obs.fixedPipelines;
         btn.click();
         await waitFrames(2);
         const stats = await captureFrameStats();
@@ -450,6 +458,7 @@ function buildHarnessScript(mode) {
           foundButton: true,
           submitsDelta: obs.gpuSubmits - submitsBefore,
           modulesCreated: obs.shaderModules - modulesBefore,
+          fixedPipelinesCreated: obs.fixedPipelines - fixedBefore,
           newErrors: (obs.gpuErrors.length + obs.scopedGpuErrors.length + obs.pageErrors.length) - errBefore,
           ...stats,
         });
@@ -1073,11 +1082,21 @@ try {
 
   assert.equal(liveSweep.ok, true, liveSweep.error ?? 'Live H2 artifact sweep failed');
   const legacy = ['ToonShader1', 'ToonShader2', 'ToonShaderDotted', 'ToonShaderHatching'];
-  assert.deepEqual(origSummary.pretranslatedShaders.map(p => p.name).sort(), legacy);
+  const environment = ['MeshStandardMaterial.cubeUV', 'MeshLambertMaterial.CubeReflectionMapping',
+    'MeshLambertMaterial.CubeRefractionMapping'];
+  assert.deepEqual(origSummary.pretranslatedShaders.map(p => p.name).sort(), [...legacy, ...environment, 'MeshStandardMaterial'].sort());
   assert.deepEqual(renamedSummary.pretranslatedShaders, origSummary.pretranslatedShaders);
-  assert.deepEqual([...liveSweep.pretranslatedShaders].sort(), legacy, 'Each legacy material must consume its build-time WGSL');
-  for (const m of liveSweep.materialResults) if (['toon1', 'toon2', 'hatching', 'dotted'].includes(m.material))
-    assert.equal(m.modulesCreated, 0, m.material + ' must reuse the warmed device modules');
+  assert.deepEqual(renamedSummary.fixedMaterials, origSummary.fixedMaterials);
+  assert.deepEqual(origSummary.fixedMaterials.map(m => [m.name, m.materialSites]), [
+    ['MeshPhongMaterial', 2], ['MeshLambertMaterial', 1], ['MeshPhongMaterial.map', 1], ['MeshPhongMaterial.vertexColors', 2],
+  ]);
+  for (const name of [...legacy, ...environment])
+    assert.ok(liveSweep.pretranslatedShaders.includes(name), name + ' must consume its build-time WGSL');
+  for (const m of liveSweep.materialResults) {
+    if (m.material !== 'shiny' && m.material !== 'matte')
+      assert.equal(m.modulesCreated, 0, m.material + ' must reuse the warmed device modules');
+    assert.equal(m.fixedPipelinesCreated, m.material === 'matte' ? 8 : 0, m.material + ' fixed pipeline requests');
+  }
   assert.ok(liveSweep.webgpuContextCalls >= 1, 'Compiled H2 must run through WebGPU context');
   assert.equal(liveSweep.webglContextCalls, 0, 'Compiled H2 must NOT fall back to WebGL context');
   assert.deepEqual(liveSweep.gpuErrors, [], `WebGPU validation errors: ${JSON.stringify(liveSweep.gpuErrors)}`);

@@ -793,6 +793,20 @@ test("WebGLRenderer prepares only requested shader exports from the pinned libra
   }
 });
 
+test("an aliased material table shares prepared sources without evaluating application options", async () => {
+  const a = app(GL_PROGRAM + `
+    import {MeshPhongMaterial as Paint, MeshLambertMaterial as Matte} from 'three/legacy';
+    export const surfaces = {
+      first: new Paint({shininess: 1}), second: new Paint({shininess: 200}),
+      lit: new Matte({vertexColors: true}), dynamic: new Paint(getUserOptions())
+    };`);
+  const r = await buildApplication(a.entry, a.out, {routeWebGLRenderer: true});
+  assert.equal(r.rendererRoute.pretranslatedShaders, undefined);
+  assert.deepEqual(r.rendererRoute.fixedMaterials.map(s => [s.name, s.materialSites]), [
+    ['MeshPhongMaterial', 2], ['MeshLambertMaterial.vertexColors', 1],
+  ]);
+});
+
 test("WebGLRenderer apps route only when opted in and free of GL escapes or GL-state reads", async () => {
   const plain = app(GL_PROGRAM);
   const off = await buildApplication(plain.entry, plain.out, { routeWebGPURenderer: true });

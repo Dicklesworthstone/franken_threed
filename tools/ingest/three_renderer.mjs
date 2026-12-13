@@ -503,6 +503,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
                 owner._shaderEncodedOutput ? owner._framebufferBindings(sceneLimits.textures) : sceneLimits.textures,
                 owner._shaderEncodedOutput ? texture => owner._programFrame?.passTextureEntries?.get(texture) : null),
               renderer: {...attachments, instancing: true, renderBundles: true, maxDraws, glRows,
+                fixedMaterials: destination === owner ? classOptions.fixedMaterials : undefined,
                 deferDrawArena: resolvedVisualPreset.isParity,
                 ...(resolvedVisualPreset.isParity ? {} : {visualQuality: {
                   ...resolvedVisualPreset.material,

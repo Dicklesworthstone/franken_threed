@@ -29,6 +29,58 @@ function packets(d,submission=-1){
   return out;
 }
 const f32=values=>Array.from(values,Math.fround);
+test('a rejected palette prediction is retried when that material is selected',async()=>{
+  const f=fixture(),compile=f.d.createRenderPipelineAsync;
+  let attempts=0;
+  f.d.createRenderPipelineAsync=desc=>{
+    if(desc.label.includes('lit-')&&!desc.label.includes('phong-')&&desc.primitive.frontFace==='ccw'&&++attempts===1)
+      return Promise.reject(new Error('predicted pipeline unavailable'));
+    return compile(desc);
+  };
+  const b=await create(f,{renderer:{maxDraws:4,fixedMaterials:[{phong:false,vertexColors:false}]}});
+  try {
+    await tick();
+    b.render(f.c,attachments());
+    assert.equal(attempts,1);
+    f.mesh.material=new T.MeshLambertMaterial();
+    await b.prepare();
+    b.render(f.c,attachments());
+    assert.equal(attempts,2);
+    assert.deepEqual(f.d.scopes,[]);
+  } finally { await b.whenIdle(); b.dispose(); }
+});
+
+test('a fixed material palette shares pipelines only on the matching layout and depth state',async()=>{
+  const f=fixture();
+  f.g.setAttribute('color',new T.Float32BufferAttribute([1,0,0,0,1,0,0,0,1],3));
+  const fixedMaterials=[{phong:false,vertexColors:false},{phong:true,vertexColors:true}];
+  const b=await create(f,{renderer:{maxDraws:4,fixedMaterials}});
+  try {
+    const warmed=f.d.pipelines.length;
+    assert.equal(f.d.pipelines.filter(p=>p.label.includes('lit-')).length,6,'two windings for each of three opaque programs');
+    for(const m of [new T.MeshLambertMaterial(),new T.MeshPhongMaterial({vertexColors:true})]){
+      f.mesh.material=m;
+      await b.prepare();
+      b.render(f.c,attachments());
+      assert.equal(f.d.pipelines.length,warmed);
+    }
+    f.mesh.material.depthWrite=false;
+    await b.prepare();
+    b.render(f.c,attachments());
+    assert.ok(f.d.pipelines.length>warmed);
+    assert.equal(f.d.snapshots.at(-1)[0].pipeline.depthStencil.depthWriteEnabled,false);
+    f.mesh.material.depthWrite=true;
+    f.mesh.material.side=T.DoubleSide;
+    await b.prepare();
+    b.render(f.c,attachments());
+    assert.equal(f.d.snapshots.at(-1)[0].pipeline.primitive.cullMode,'none');
+    f.mesh.material.side=T.FrontSide;
+    f.mesh.material.transparent=true;
+    await b.prepare();
+    b.render(f.c,attachments());
+    assert.ok(f.d.snapshots.at(-1)[0].pipeline.fragment.targets[0].blend);
+  } finally { await b.whenIdle(); b.dispose(); }
+});
 test('native scene packets retain captured instance counts and exclude zero instances from source draw totals',async()=>{
   const f=fixture(new T.MeshBasicMaterial()),fixed=new T.Mesh(f.g,new T.MeshBasicMaterial());f.s.add(fixed);
   const binding=Object.freeze({object:f.mesh,geometry:f.g,material:f.m,

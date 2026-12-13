@@ -1665,6 +1665,7 @@ export async function createGpuAnimationRenderer(
     instancing = false,
     renderBundles = false,
     deferDrawArena = false,
+    fixedMaterials = [],
     maxRenderBundles = 4,
     maxDraws = 1024,
     maxMeshes = 1024,
@@ -1889,15 +1890,21 @@ export async function createGpuAnimationRenderer(
     environmentGroups = new Map();
   const variants = new Map(),
     textureLayouts = new Map(), geometryLayouts = new Map(), geometryLayoutIds = new Map();
-  function geometryVariant(geometry, colors, instances = null) {
+  // A palette can speculate on the opposite vertex-color setting once. Do
+  // not charge that layout to a live mesh slot until an actual draw uses it.
+  let predictedLayout = null;
+  function geometryVariant(geometry, colors, instances = null, predict = false) {
     const key = geometry.signature + ":colors=" + colors + ":instances=" + (instances?.signature ?? "none");
     if (!geometryLayoutIds.has(key)) {
+      if (predict && predictedLayout === key) return "~palette";
       if (geometryLayoutIds.size >= maxMeshes)
         fail("ANIMATION_RENDER_LIMIT", "Mutable geometry layout capacity exceeded");
-      const id = String(geometryLayoutIds.size);
-      geometryLayoutIds.set(key, id);
+      if (predict) predictedLayout = key;
+      const id = key === predictedLayout ? "palette" : String(geometryLayoutIds.size);
+      if (!predict) geometryLayoutIds.set(key, id);
       geometryLayouts.set(id, {layouts: instances ? [...geometry.layouts, ...instances.layouts] : geometry.layouts,
         channels: {...geometry.channels, ...instances?.channels, colorSize: colors ? geometry.channels.colorSize : 0}});
+      return "~" + id;
     }
     return "~" + geometryLayoutIds.get(key);
   }
@@ -2195,12 +2202,14 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
     if (terminal) throw terminal;
   }
   const motionPipelines = mrtGbuffer ? new WeakSet() : null;
+  const hasPalette = fixedMaterials.length > 0;
   function compilePipelines(variantKey) {
     const [variant, geometryKey] = variantKey.split("~");
     const raster = rasterStates.get(Number(/raster-(\d+)-/.exec(variant)?.[1]));
     // Do not eagerly compile illegal BLEND pipelines for an unblended float32
     // target. Explicit blend:null still has both alpha/depth-write variants.
-    const blendModes = colorTarget.blendModes(raster);
+    const opaqueFront = variant.includes("opaque-front-");
+    const blendModes = opaqueFront ? [false] : colorTarget.blendModes(raster);
     const geometry = geometryKey === undefined ? null : geometryLayouts.get(geometryKey);
     const nativeInstances = geometry?.channels.instanced === true;
     // Native instance_index addresses source matrix/color streams, never the
@@ -2371,8 +2380,11 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
       })),
     }];
     const created = [];
+    // The determinant can still change per draw. Blend and side are captured
+    // at registration and a changed material must request a different key.
+    const windings = opaqueFront ? ["ccw", "cw"] : lit ? ["ccw", "cw", "none", "none-cw"] : ["ccw", "cw", "none"];
     for (const blend of blendModes)
-      for (const winding of lit ? ["ccw", "cw", "none", "none-cw"] : ["ccw", "cw", "none"]) {
+      for (const winding of windings) {
         const key = `${variantKey}/${blend}:${winding}`;
         const blendState = raster?.blend !== undefined ? raster.blend : blend
           ? raster?.premultipliedAlpha ? {color: {...ANIMATION_NORMAL_BLEND.color, srcFactor: "one"}, alpha: ANIMATION_NORMAL_BLEND.alpha}
@@ -2542,6 +2554,15 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
       ready.catch(() => variants.delete(variant));
     }
     return variants.get(variant);
+  }
+  function prepareVariants(variant, lit) {
+    const work = [ensureVariant(variant)];
+    if (lit && shadows) work.push(ensureVariant(lightingVariant(variant, true, false)));
+    if (lit && environment) {
+      work.push(ensureVariant(lightingVariant(variant, false, true)));
+      if (shadows) work.push(ensureVariant(lightingVariant(variant, true, true)));
+    }
+    return Promise.all(work);
   }
   function allocateDrawArena() {
     staged = new Float32Array(arenaBytes / 4);
@@ -2963,13 +2984,16 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
       if (rasterStates.size >= maxMeshes) fail("ANIMATION_RENDER_LIMIT", "Fixed-function material state capacity exceeded");
       rasterId = rasterStates.size + 1; rasterIds.set(raster.key, rasterId); rasterStates.set(rasterId, raster);
     }
-    const variant =
+    const opaqueFront = hasPalette && lit && mutable && !raster.key && side === "front" && alphaMode === "OPAQUE";
+    const prefix =
       (lit ? "lit-" : "") +
+      (opaqueFront ? "opaque-front-" : "") +
       topologyKey +
       (raster.key ? `raster-${rasterId}-` : "") +
       (state === 3 ? "" : `state-${state}-`) +
       (comparison === 0 ? "" : `compare-${comparison}-`) +
-      (side === "back" ? "back-" : "") +
+      (side === "back" ? "back-" : "");
+    const variant = prefix +
       (phong ? "phong-" : "") +
       (toon ? "toon-" : "") +
       (matcap ? "matcap-" : "") +
@@ -3078,19 +3102,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
     try {
       if (data || surfaceData || lit || mutable || variant !== "plain") {
         const lightsReady = lit ? ensureLighting() : Promise.resolve();
-        const ready =
-          variant === "plain"
-            ? Promise.resolve()
-            : Promise.all([
-                ensureVariant(variant),
-                ...(lit && shadows ? [ensureVariant(lightingVariant(variant, true, false))] : []),
-                ...(lit && environment
-                  ? [
-                      ensureVariant(lightingVariant(variant, false, true)),
-                      ...(shadows ? [ensureVariant(lightingVariant(variant, true, true))] : []),
-                    ]
-                  : []),
-              ]);
+        const ready = variant === "plain" ? Promise.resolve() : prepareVariants(variant, lit);
         const allocated = scoped(device, () => {
           if (instancing) {
             indexLease = acquireBuffer(plans[0], "indices");
@@ -3166,6 +3178,20 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
         fail("ANIMATION_RENDER_GEOMETRY", "Geometry layout changed during material registration");
       if (instances && instanceAttributesSnapshot(instanceHandle, device).signature !== instances.signature)
         fail("ANIMATION_RENDER_GEOMETRY", "Instance layout changed during material registration");
+      // Use the validated layout and this owner's attachments. Later
+      // registrations still compute their full key and await validation.
+      if (fixedMaterials.length && geometryLayoutIds.size < maxMeshes && opaqueFront && mutable.channels.normal &&
+          !instances && !topologyKey && !flat && !toon && !matcap && !coated && !derivative && !channelKey && !coordinateMask) {
+        const palette = fixedMaterials;
+        fixedMaterials = [];
+        for (const choice of palette) {
+          if ((choice.map && !mutable.channels.uv) || (choice.vertexColors && !mutable.channels.colorSize)) continue;
+          const surface = choice.map ? "texture" : mutable.channels.uv || choice.vertexColors ? "color" : "plain";
+          const key = prefix + (choice.phong ? "phong-" : "") + surface + geometryVariant(mutable, choice.vertexColors, null, true);
+          // ensureVariant evicts failed predictions for retry on actual use.
+          prepareVariants(key, true).catch(() => {});
+        }
+      }
       if (instancing) {
         indexLease = publishBuffer(indexLease);
         indexBuffer = indexLease?.buffer ?? null;

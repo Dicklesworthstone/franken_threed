@@ -5,6 +5,7 @@
  */
 
 import { createHash } from "node:crypto";
+import { deflateRawSync } from "node:zlib";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -30,7 +31,7 @@ import { analyzeDocumentFonts } from "./document_font_assets.mjs";
 import { analyzeDocumentStylesheets } from "./document_stylesheet_assets.mjs";
 import { gltfAssetUris } from "./pack_gltf.mjs";
 import { cssResources } from "./css_resources.mjs";
-import { createCoreLoaderBuildCheck, isPinnedRendererSource } from "./pinned_renderer_builds.mjs";
+import { createCoreLoaderBuildCheck, FFLATE_SHA256, isPinnedRendererSource } from "./pinned_renderer_builds.mjs";
 import { collectThreeLoaderAssets, createThreeLoaderDiscovery } from "./three_loader_assets.mjs";
 import { prepareUsdAssetUris } from "./pack_usd.mjs";
 import {
@@ -924,8 +925,21 @@ const RENDERER_FACTORIES = {
  * @returns {import('rollup').Plugin}
  */
 export function rendererRoutePlugin({ targets, exactSites = [], postprocessingTransforms = [], gpuComputationTransforms = [], visualPreset = "parity", visualStaging, agxLook, dof = null, renderScale, idleRefine, shaderF16, adaptiveGovernor, motionBlur, hizCulling, skyBackdrop = false,
-  visualWasm = false, requireRustWasm = false, webglFramebufferCopy = false, pretranslatedShaders = [] }) {
+  visualWasm = false, requireRustWasm = false, webglFramebufferCopy = false, pretranslatedShaders = [], fixedMaterials = [] }) {
   const runtime = "./f3d_wasm/f3d_runtime.js";
+  // Expanded ShaderLib sources repeat entire chunks. Decode a large table
+  // once, synchronously, so the first draw still has no async boundary.
+  const codecId = "\0f3d:shader-inflate";
+  let codec, shaderTable = JSON.stringify(pretranslatedShaders);
+  if (shaderTable.length > 128 * 1024) {
+    const path = new URL("../../upstream/three.js/examples/jsm/libs/fflate.module.js", import.meta.url);
+    const bytes = fs.existsSync(path) && fs.readFileSync(path);
+    if (bytes && createHash("sha256").update(bytes).digest("hex") === FFLATE_SHA256) {
+      codec = bytes.toString("utf8");
+      const data = deflateRawSync(shaderTable, {level: 9}).toString("base64");
+      shaderTable = `JSON.parse(new TextDecoder().decode(inflateSync(Uint8Array.from(atob("${data}"), c => c.charCodeAt(0)))))`;
+    }
+  }
   const byUrl = new Map(targets.map((t) => [t.url, t.exportName]));
   if (byUrl.size === 0) throw new Error("rendererRoutePlugin requires target modules");
   for (const name of byUrl.values())
@@ -976,6 +990,7 @@ export function rendererRoutePlugin({ targets, exactSites = [], postprocessingTr
       return {code, map: null};
     },
     async resolveId(source, importer, resolveOptions) {
+      if (codec && source === codecId && importer?.startsWith(ROUTED_RENDERER_PREFIX)) return codecId;
       if (source.startsWith(ROUTED_RENDERER_PREFIX)) return source;
       // Resolve facade imports from the backing module's URL. Passing the
       // virtual ID to the ingestion resolver turns its NUL prefix into an
@@ -993,6 +1008,7 @@ export function rendererRoutePlugin({ targets, exactSites = [], postprocessingTr
       return ROUTED_RENDERER_PREFIX + resolved.id;
     },
     load(id) {
+      if (codec && id === codecId) return codec;
       if (!id.startsWith(ROUTED_RENDERER_PREFIX)) return null;
       const url = id.slice(ROUTED_RENDERER_PREFIX.length);
       const upstream = JSON.stringify(url), name = byUrl.get(url), factory = RENDERER_FACTORIES[name];
@@ -1000,11 +1016,13 @@ export function rendererRoutePlugin({ targets, exactSites = [], postprocessingTr
         ? `, visualPreset: ${JSON.stringify(visualPreset)}${skyBackdrop ? ", skyBackdrop: true" : ""}${visualStaging !== undefined ? `, visualStaging: ${JSON.stringify(visualStaging)}` : ""}${agxLook !== undefined ? `, agxLook: ${JSON.stringify(agxLook)}` : ""}${dof ? `, dof: ${JSON.stringify(dof)}` : ""}${renderScale !== undefined ? `, renderScale: ${JSON.stringify(renderScale)}` : ""}${idleRefine !== undefined ? `, idleRefine: ${JSON.stringify(Boolean(idleRefine))}` : ""}${shaderF16 !== undefined ? `, shaderF16: ${JSON.stringify(shaderF16)}` : ""}${adaptiveGovernor !== undefined ? `, adaptiveGovernor: ${JSON.stringify(Boolean(adaptiveGovernor))}` : ""}${motionBlur !== undefined ? `, motionBlur: ${JSON.stringify(motionBlur)}` : ""}${hizCulling !== undefined ? `, hizCulling: ${JSON.stringify(Boolean(hizCulling))}` : ""}`
         : "";
       const encodedCopy = name === "WebGLRenderer" && presetArg && webglFramebufferCopy;
-      const shaderArg = name === "WebGLRenderer" && pretranslatedShaders.length
-        ? `, pretranslatedShaders: ${JSON.stringify(pretranslatedShaders)}` : "";
+      const shaderArg = name === "WebGLRenderer" ?
+        (pretranslatedShaders.length ? `, pretranslatedShaders: ${shaderTable}` : "") +
+        (fixedMaterials.length ? `, fixedMaterials: ${JSON.stringify(fixedMaterials)}` : "") : "";
       const runtimeArg = encodedCopy ? ", webglFramebufferCopy: true" : visualWasm && presetArg
         ? `, loadVisualWasm: () => import(${JSON.stringify(runtime)}), requireRustWasm: ${Boolean(requireRustWasm)}` : "";
       return (
+        (codec && name === "WebGLRenderer" ? `import { inflateSync } from ${JSON.stringify(codecId)};\n` : "") +
         `export * from ${upstream};\n` +
         `import * as F3D_THREE from ${upstream};\n` +
         `import { ${factory}, createPMREMGeneratorClass } from ${JSON.stringify(THREE_RENDERER_URL)};\n` +

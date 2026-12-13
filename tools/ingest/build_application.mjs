@@ -58,7 +58,8 @@ import { analyzeDocumentMedia } from "./document_media_assets.mjs";
 import { analyzeDocumentFonts } from "./document_font_assets.mjs";
 import { analyzeDocumentStylesheets } from "./document_stylesheet_assets.mjs";
 import { cssResources } from "./css_resources.mjs";
-import { collectThreeLoaderAssets, createThreeLoaderDiscovery } from "./three_loader_assets.mjs";
+import { collectThreeLoaderAssets, createThreeLoaderDiscovery, findThreeLoaderRequests } from "./three_loader_assets.mjs";
+import { gltfImageDimensions } from "./gltf_textures.mjs";
 import { prepareUsdAssetUris } from "./pack_usd.mjs";
 export { CSS_RESOURCE_REGEX } from "./css_resources.mjs";
 import { gltfAssetUris } from "./pack_gltf.mjs";
@@ -1535,8 +1536,9 @@ export async function buildApplication(entryPath, outDir, options = {}) {
     enabledLibraryKernels = inferReachableLibraryKernels(graph, resolvedEntryAbs, moduleSources, documentRoot);
   }
   const resolvedPreset = resolveVisualPreset(options.visualPreset ?? "parity");
+  const fixedMaterials = [];
   const pretranslatedShaders = rendererRoute?.routed && rendererRoute.targets.some(t => t.exportName === "WebGLRenderer")
-    ? await prepareShaderLibrary(await getModuleGraph(), moduleSources, resolvedPreset.isParity) : [];
+    ? await prepareShaderLibrary(await getModuleGraph(), moduleSources, resolvedPreset.isParity, rendererRoute.materialSets, fixedMaterials) : [];
   const resolvedStaging = resolveVisualStaging(options.visualStaging, resolvedPreset);
   const resolvedAgxLook = resolveAgxLook(options.agxLook, resolvedPreset);
   const resolvedDof = resolveVisualDofOption(options.dof, resolvedPreset);
@@ -1598,7 +1600,7 @@ export async function buildApplication(entryPath, outDir, options = {}) {
     prepareStandaloneWorkers: options.prepareStandaloneWorkers,
     networkedImports: options.networkedImports,
     ...(rendererRoute?.routed ? { rendererRoute: { targets: rendererRoute.targets, exactSites: rendererRoute.exactSites,
-      pretranslatedShaders,
+      pretranslatedShaders, fixedMaterials,
       postprocessingTransforms: rendererRoute.postprocessingTransforms,
       gpuComputationTransforms: rendererRoute.gpuComputationTransforms,
       visualPreset: resolvedPreset.name,
@@ -1828,8 +1830,9 @@ export async function buildApplication(entryPath, outDir, options = {}) {
             targets: rendererRoute.targets,
             exactConstructionSites: rendererRoute.exactSites.map(({moduleId, sourceSpan}) => ({moduleId, sourceSpan})),
             substitutedModules: bundleResult.routedRendererModules ?? [],
-            ...(pretranslatedShaders.length ? {pretranslatedShaders: pretranslatedShaders.map(({name, variants}) =>
-              ({name, outputColorSpace: resolvedPreset.isParity ? "srgb" : "srgb-linear",
+            ...(fixedMaterials.length ? {fixedMaterials} : {}),
+            ...(pretranslatedShaders.length ? {pretranslatedShaders: pretranslatedShaders.map(({name, variants, materialSites}) =>
+              ({name, materialSites, outputColorSpace: resolvedPreset.isParity ? "srgb" : "srgb-linear",
                 modes: variants.map(({forwardMrt, program}) => ({forwardMrt, rows: program.reflection.rows}))}))} : {}),
           },
         }
@@ -1837,18 +1840,19 @@ export async function buildApplication(entryPath, outDir, options = {}) {
   };
 }
 
-// The pinned ToonShader library contains four literal shader pairs. Translate
-// them as ordinary mesh programs. The device still owns pipeline creation.
-async function prepareShaderLibrary(graph, moduleSources, parity) {
+// These are candidates, never a replacement for application constructors.
+// The renderer compares both fully expanded sources after hooks and all
+// layout modes before use, even if a binding was shadowed or a light moved.
+async function prepareShaderLibrary(graph, moduleSources, parity, materialSets, fixedMaterials) {
   const hash = "sha256:650cf00e7309e8721218e1cb92c1f1a5870a6161151e1cb54865dfaaa5de5014";
   const modules = Object.values(graph.modules);
   const addon = modules.find(m => m.content_hash === hash);
-  if (!addon) return [];
+  if (!addon && !materialSets.length) return [];
   // Only static bindings warrant eager device work. Bare imports have no
   // bindings, and dynamic consumers can still translate on first use.
   const requested = new Set();
   const isLibrary = edge => graph.modules[edge.resolved_id]?.content_hash === hash;
-  for (const m of modules) {
+  if (addon) for (const m of modules) {
     for (const edge of m.static_imports) {
       if (isLibrary(edge)) for (const binding of edge.imported_bindings) requested.add(binding.imported ?? "*");
     }
@@ -1858,9 +1862,7 @@ async function prepareShaderLibrary(graph, moduleSources, parity) {
       else for (const binding of edge.specifiers) requested.add(binding.local ?? "*");
     }
   }
-  if (!requested.size) return [];
-  const source = moduleSources.read(addon.id);
-  if (source.contentHash !== hash) return [];
+  if (!requested.size && !materialSets.length) return [];
   // Only the compiler's verified r186 library may run here. Application
   // modules (including the addon) are data, regardless of their import maps.
   for (const file of ["three.module.js", "three.core.js"]) {
@@ -1869,26 +1871,72 @@ async function prepareShaderLibrary(graph, moduleSources, parity) {
   }
   const T = await import("../../upstream/three.js/build/three.module.js");
   const {threeProgramSources} = await import("./three_program.mjs");
-  const {compileEsslProgram} = await import("./essl_wgsl.mjs");
-  const ast = acorn.parse(source.code, {ecmaVersion: "latest", sourceType: "module"});
+  const {webglLights} = await import("./three_webgl_program.mjs");
+  const {compileEsslProgram, EsslError} = await import("./essl_wgsl.mjs");
   const programs = [];
   const geometry = new T.BoxGeometry();
   const outputColorSpace = parity ? T.SRGBColorSpace : T.LinearSRGBColorSpace;
+  function prepare(name, material, context = {}, materialSites) {
+    const {vertex, fragment} = threeProgramSources(T, material, new T.Mesh(geometry, material), {outputColorSpace, ...context});
+    const existing = programs.find(p => p.vertex === vertex && p.fragment === fragment);
+    if (existing) {
+      if (materialSites) existing.materialSites += materialSites;
+      return;
+    }
+    // Parity can render directly or use a bottom-up GL drawing buffer.
+    // HDR stays top-down, with a device-dependent attachment plan.
+    const variants = [];
+    for (const alternate of [false, true]) {
+      const forwardMrt = !parity && alternate;
+      const rows = parity && alternate ? "gl" : "webgpu";
+      try {
+        variants.push({forwardMrt, program: compileEsslProgram(vertex, fragment, {forwardMrt, rows})});
+      } catch (error) {
+        // This layout may never be requested. A real draw still runs the
+        // live compiler on a miss, including its usual error handling.
+        if (!(error instanceof EsslError)) throw error;
+      }
+    }
+    if (variants.length) programs.push({name, vertex, fragment, variants, materialSites});
+  }
+  for (const {lights, materials, atlasHeight} of materialSets) {
+    const lighting = webglLights(T);
+    lighting.setup(lights.map(type => new T[type]()));
+    for (const {type, map, vertexColors, environment} of materials) {
+      const name = type + (map ? ".map" : "") + (vertexColors ? ".vertexColors" : "");
+      if (!environment) {
+        // Ordinary lit materials use the fixed WGSL renderer, not ShaderLib.
+        // Its actual vertex layout and device attachments arrive at registration.
+        const match = fixedMaterials.find(m => m.name === name);
+        if (match) match.materialSites++;
+        else fixedMaterials.push({name, phong: type === "MeshPhongMaterial", map, vertexColors, materialSites: 1});
+        continue;
+      }
+      const material = new T[type]({vertexColors, map: map ? new T.Texture() : null});
+      const context = {lights: lighting.state};
+      if (type === "MeshStandardMaterial") {
+        // r186 uses no environment until the cube has loaded and PMREM is ready.
+        prepare(name, material, context, atlasHeight ? 0 : 1);
+        if (!atlasHeight) continue;
+        context.envMap = new T.Texture({height: atlasHeight}, T.CubeUVReflectionMapping);
+        prepare(name + ".cubeUV", material, context, 1);
+      } else {
+        context.envMap = new T.CubeTexture([], T[environment]);
+        prepare(name + "." + environment, material, context, 1);
+      }
+    }
+  }
+  if (!requested.size) return programs;
+  const source = moduleSources.read(addon.id);
+  if (source.contentHash !== hash) return programs;
+  const ast = acorn.parse(source.code, {ecmaVersion: "latest", sourceType: "module"});
   for (const node of ast.body) {
     if (node.type !== "VariableDeclaration") continue;
     for (const {id, init} of node.declarations) {
       if (init?.type !== "ObjectExpression" || !(requested.has("*") || requested.has(id.name))) continue;
       const shader = key => init.properties.find(p => p.key.name === key).value.quasis[0].value.cooked;
       const material = new T.ShaderMaterial({vertexShader: shader("vertexShader"), fragmentShader: shader("fragmentShader")});
-      const {vertex, fragment} = threeProgramSources(T, material, new T.Mesh(geometry, material), {outputColorSpace});
-      // Parity can render directly or use a bottom-up GL drawing buffer.
-      // HDR stays top-down, with a device-dependent attachment plan.
-      const variants = [false, true].map(alternate => {
-        const forwardMrt = !parity && alternate;
-        const rows = parity && alternate ? "gl" : "webgpu";
-        return {forwardMrt, program: compileEsslProgram(vertex, fragment, {forwardMrt, rows})};
-      });
-      programs.push({name: id.name, vertex, fragment, variants});
+      prepare(id.name, material);
     }
   }
   return programs;
@@ -1927,7 +1975,7 @@ function decideRendererRoutes(graph, entryAbs, packageRootUrl, enabled, moduleSo
   const pinned = pinnedRendererBuilds(Object.values(graph.modules));
   const targets = [];
   const reasons = [];
-  const glUsage = {};
+  const glUsage = {materialSets: []};
   // A frontend may change a library as well as application code. The source
   // path alone cannot authorize replacing that changed implementation. Keep
   // the actual normalized library on its ordinary route, including core edits.
@@ -1983,12 +2031,83 @@ function decideRendererRoutes(graph, entryAbs, packageRootUrl, enabled, moduleSo
     ? Object.entries(graph.modules).filter(([, mod]) => mod.gpu_computation_transform)
       .map(([id, mod]) => ({id, ...mod.gpu_computation_transform})) : [];
   return { routed: targets.length > 0, reason: targets.length ? "routed" : reasons.join(","), decisions, targets, exactSites,
-    postprocessingTransforms, gpuComputationTransforms, webglFramebufferCopy: glUsage.framebufferCopy === true };
+    postprocessingTransforms, gpuComputationTransforms, materialSets: glUsage.materialSets,
+    webglFramebufferCopy: glUsage.framebufferCopy === true };
 }
 
 const GL_CONTEXT_STATE = new Set(["capabilities", "extensions", "getContextAttributes", "forceContextLoss", "forceContextRestore"]);
 // Fields the routed WebGLRenderer serves truthfully (three_renderer.mjs).
 const SERVED_CAPABILITIES = new Set(["getMaxAnisotropy", "logarithmicDepthBuffer", "reversedDepthBuffer", "precision", "getMaxPrecision", "isWebGL2"]);
+// Recognize small literal material palettes, not individual constructors
+// scattered across a project. Only inspect syntax. Never invoke user options.
+function materialPalette(ast, mod, pinned, source, document) {
+  const imports = new Map();
+  for (const edge of mod.static_imports ?? []) if (pinned.has(edge.resolved_id))
+    for (const {local, imported} of edge.imported_bindings) imports.set(local, imported);
+  if (!imports.size) return;
+  const member = node => node.type === "Identifier" ? imports.get(node.name) :
+    node.type === "MemberExpression" && !node.computed && imports.get(node.object.name) === "*" ? node.property.name : null;
+  const materials = [], lights = [], refractions = new Set();
+  const collect = values => {
+    if (values.length < 2 || values.length > 64 || materials.length > 16) return;
+    const choices = [];
+    for (const node of values) {
+      if (node?.type !== "NewExpression") continue;
+      const type = member(node.callee);
+      if (!["MeshStandardMaterial", "MeshPhongMaterial", "MeshLambertMaterial"].includes(type)) continue;
+      const options = node.arguments[0];
+      if (node.arguments.length && options?.type !== "ObjectExpression") continue;
+      const props = options?.properties ?? [];
+      if (props.some(p => p.type !== "Property" || p.computed || p.kind !== "init" ||
+        !["color", "specular", "shininess", "roughness", "metalness", "refractionRatio", "map", "envMap", "vertexColors"].includes(p.key.name ?? p.key.value))) continue;
+      const get = key => props.find(p => (p.key.name ?? p.key.value) === key)?.value;
+      const colors = get("vertexColors");
+      if (colors && typeof colors.value !== "boolean") continue;
+      choices.push({type, map: !!get("map"), vertexColors: colors?.value === true, env: get("envMap")});
+    }
+    if (choices.length > 1) materials.push(...choices);
+  };
+  walk.simple(ast, {
+    ObjectExpression: node => collect(node.properties.map(p => p.value)),
+    ArrayExpression: node => collect(node.elements),
+    NewExpression(node) {
+      const type = member(node.callee);
+      if (["DirectionalLight", "PointLight", "SpotLight", "HemisphereLight"].includes(type)) lights.push(type);
+    },
+    AssignmentExpression({left, right}) {
+      if (left.property?.name === "mapping" && member(right) === "CubeRefractionMapping") refractions.add(left.object.name);
+    },
+  });
+  if (!materials.length || materials.length > 16 || lights.length > 8) return;
+  for (const m of materials) {
+    if (m.env) m.environment = refractions.has(m.env.name) ? "CubeRefractionMapping" : "CubeReflectionMapping";
+  }
+  let atlasHeight;
+  if (document && materials.some(m => m.env && m.type === "MeshStandardMaterial")) {
+    // r186 PMREMGenerator sizes its atlas from the first cube face. Use
+    // the ordinary loader resolver, and leave unknown sizes to live translation.
+    try {
+      const face = findThreeLoaderRequests(ast, {moduleUrl: mod.id, source, packageRootUrl: document.packageRootUrl,
+        ownsInstalledLoaders: id => pinned.has(id),
+        resolveModule: specifier => mod.static_imports.find(e => e.specifier === specifier)?.resolved_id})
+        .find(request => request.loader === "CubeTextureLoader");
+      if (face) {
+        const [image] = collectThreeLoaderAssets([face], {...document, readResource(filename) {
+          // This hint needs only the image header, not a second full decode.
+          const bytes = Buffer.alloc(65536), fd = fs.openSync(filename, "r");
+          try { return bytes.subarray(0, fs.readSync(fd, bytes)); }
+          finally { fs.closeSync(fd); }
+        }}).values();
+        if (image) {
+          const {width} = gltfImageDimensions(image.source, /\.png$/i.test(face.url) ? "image/png" : "image/jpeg");
+          atlasHeight = 4 * 2 ** Math.floor(Math.log2(width));
+        }
+      }
+    } catch { /* Unresolved URLs or image headers supply no build-time hint. */ }
+  }
+  return {materials, lights, atlasHeight};
+}
+
 /** True when an application (non-pinned-library) module reads GL-context state. */
 export function readsGlContextState(graph, entryAbs, packageRootUrl, moduleSources, documentRoot, usage = {}) {
   const propertyNames = node => {
@@ -2000,9 +2119,12 @@ export function readsGlContextState(graph, entryAbs, packageRootUrl, moduleSourc
   };
   const pinned = pinnedRendererBuilds(Object.values(graph.modules));
   const inline = new Map();
+  let document;
   if (/\.html?$/.test(entryAbs)) {
     const entryUrl = pathToFileURL(entryAbs).href;
-    for (const script of parseHtmlEntries(fs.readFileSync(entryAbs, "utf-8"), entryUrl, {documentRoot}).moduleScripts)
+    const page = parseHtmlEntries(fs.readFileSync(entryAbs, "utf-8"), entryUrl, {documentRoot});
+    document = {documentUrl: entryUrl, documentBaseUrl: page.baseUrl, documentRoot, packageRootUrl};
+    for (const script of page.moduleScripts)
       if (script.inlineContent !== null) inline.set(script.id, script.inlineContent);
   }
   for (const id of Object.keys(graph.modules)) {
@@ -2010,9 +2132,9 @@ export function readsGlContextState(graph, entryAbs, packageRootUrl, moduleSourc
     // Pinned upstream addons are library code that receives the renderer
     // explicitly; their own GL-specific paths are guarded inside upstream.
     if (/\/upstream\/three\.js\/(examples\/jsm|src)\//.test(new URL(id).pathname)) continue;
-    let ast;
+    let ast, source;
     try {
-      let source = moduleSources.read(id, {source: inline.get(id)}).code;
+      source = moduleSources.read(id, {source: inline.get(id)}).code;
       if (graph.modules[id].gpu_computation_transform)
         source = transformThreeGpuComputation(source, graph.modules[id].gpu_computation_transform);
       ast = acorn.parse(source, { ecmaVersion: "latest", sourceType: "module" });
@@ -2035,6 +2157,10 @@ export function readsGlContextState(graph, entryAbs, packageRootUrl, moduleSourc
       },
     });
     if (found) return true;
+    if (usage.materialSets && source.includes("Material") && usage.materialSets.length < 4) {
+      const palette = materialPalette(ast, graph.modules[id], pinned, source, document);
+      if (palette) usage.materialSets.push(palette);
+    }
   }
   return false;
 }

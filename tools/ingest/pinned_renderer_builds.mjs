@@ -169,11 +169,12 @@ const LOADER_IMPORTS = new Map([
   ['USDLoader', ['../libs/fflate.module.js', './usd/USDAParser.js', './usd/USDCParser.js', './usd/USDComposer.js']],
   ['MaterialXLoader', ['./materialx/MaterialXDocument.js', './materialx/MaterialXLog.js', './materialx/MaterialXArchive.js']],
 ]);
+export const FFLATE_SHA256 = '209a4412eb48ce609edb4391992a792ffcc3983d30ee7e2b0b89a8c470f3cd8a';
 const HELPERS = new Map([
   ['curves/NURBSCurve.js', ['bef2607618a7778455e71a1f0bd206951c382d313e2e245808cc7d3533d60fb6', 'three', '../curves/NURBSUtils.js']],
   ['curves/NURBSUtils.js', ['c6bd7c4137d585098923f189687898ea3e8762ea3ecbe255d749a56353894379', 'three']],
   ['libs/chevrotain.module.min.js', ['026047366a9bdd0961eb79857fd5d84db204589942193012aabe7e3bee381045']],
-  ['libs/fflate.module.js', ['209a4412eb48ce609edb4391992a792ffcc3983d30ee7e2b0b89a8c470f3cd8a']],
+  ['libs/fflate.module.js', [FFLATE_SHA256]],
   ['libs/ktx-parse.module.js', ['f40c491f6c44dde511268121f778a0050e73b1a15fd844c1ae2c78c73213eafc']],
   ['libs/utif.module.js', ['728b196cb49f7349abc4055df9ad8e1e99f93fddeb22e1fb2334436c9997adeb']],
   ['libs/zstddec.module.js', ['5cbf818e842628a4464e748594a6deae18ceddda3c2f541e7b3a0ff5fc7611e2']],
