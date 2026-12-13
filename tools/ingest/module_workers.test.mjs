@@ -650,16 +650,18 @@ test("imported worker selectors execute relocated and build-then-pack graphs wit
     "page-config.mjs": `throw new Error('a page import map must not redirect worker configuration');`,
     "modules/app.mjs": `export const start=()=>new Worker('./tasks/main.mjs',{type:'module'});`,
     "site/tasks/main.mjs": `import '../../shared/runner.mjs';`,
-    "shared/runner.mjs": `import {first,second,never,json,log} from 'worker-routes';
+    "shared/runner.mjs": `import {first,second,never,json,log,entry} from 'worker-routes';
       const initial=log.slice(), load=flag=>import((log.push('select:'+flag),flag?first:second));
       const a=await load(true), b=await load(false), again=await load(true);
       const unopened=()=>import(never);
       const config=await import(json,(log.push('options'),{with:{type:'json'}}));
       const sameConfig=await import(json,{with:{type:'json'}});
       a.bump();postMessage({initial,first,second,same:a===again,distinct:a!==b,
-        sameConfig:config===sameConfig,values:[a.value,b.value,config.default.value],log});`,
+        sameConfig:config===sameConfig,values:[a.value,b.value,config.default.value,(await import(entry)).value],log});`,
     "node_modules/worker-routes/package.json": '{"name":"worker-routes","type":"module","exports":"./index.mjs"}',
-    "node_modules/worker-routes/index.mjs": `export {default as first,second,never,json,log} from './values.mjs';`,
+    "node_modules/worker-routes/index.mjs": `export {default as first,second,never,json,log} from './values.mjs';
+      export * from './actual.mjs';`,
+    "node_modules/worker-routes/actual.mjs": `export const entry='./lazy.mjs';`,
     "node_modules/worker-routes/values.mjs": `export const log=[];await Promise.resolve(log.push('ready'));
       export default (log.push('first'),'./lazy.mjs?one#view');
       export const second='./lazy.mjs?two#view',never='./never.mjs',json='./settings.json';`,
@@ -671,7 +673,7 @@ test("imported worker selectors execute relocated and build-then-pack graphs wit
   workerHost(t,pathToFileURL(path.join(relocated,'site/base.html')));
   const reference=await new Worker(pathToFileURL(path.join(root,'site/tasks/main.mjs')),{type:'module'}).result;
   assert.deepEqual(reference,{initial:['ready','first'],first:'./lazy.mjs?one#view',second:'./lazy.mjs?two#view',
-    same:true,distinct:true,sameConfig:true,values:[8,7,42],
+    same:true,distinct:true,sameConfig:true,values:[8,7,42,7],
     log:['ready','first','select:true','select:false','select:true','options']});
   const built=await buildApplication(path.join(root,'index.html'),output);
   assert.ok(built.emittedFiles.some(file=>file.startsWith('f3d-workers/')),'imported selectors close the ordinary worker graph');
@@ -795,11 +797,14 @@ test("imported worker selectors keep mutable and open exports outside relocation
   for(const [imported, config, selected] of [
     ["{entry}","export let entry='./lazy.mjs';",'entry'],
     ["{entry}","export const entry=readFromNetwork();",'entry'],
-    ["{entry}","export * from './actual.mjs';",'entry'],
+    ["{entry}","export * from './mutable.mjs';",'entry'],
+    // Identical strings in distinct bindings still make the export ambiguous.
+    ["{entry}","export * from './actual.mjs';export * from './other.mjs';",'entry'],
     ["{entry}","export const table={path:'./lazy.mjs'};export const entry=table.path;",'entry'],
   ]) {
     const root=fixture({'worker.mjs':`import ${imported} from './config.mjs';import(${selected});`,
-      'config.mjs':config,'actual.mjs':"export const entry='./lazy.mjs';",'lazy.mjs':'export const value=42;'});
+      'config.mjs':config,'actual.mjs':"export const entry='./lazy.mjs';",'other.mjs':"export const entry='./lazy.mjs';",
+      'mutable.mjs':"export let entry='./lazy.mjs';",'lazy.mjs':'export const value=42;'});
     assert.throws(()=>buildModuleWorkerGraph(pathToFileURL(path.join(root,'worker.mjs')).href),{code:'F3D_WORKER_DYNAMIC_IMPORT'});
   }
   const root=fixture({'worker.mjs':`import {entry} from './config.mjs';import(entry);`,
