@@ -8,6 +8,7 @@ import {geometryDevice} from './fixtures/gpu_geometry_device.mjs';
 
 async function fixture(t, Material = T.MeshStandardMaterial) {
   const device = geometryDevice(), textures = [], writes = [];
+  device.createRenderPipeline = descriptor => ({...descriptor, getBindGroupLayout: () => ({})});
   device.features = new Set(['float32-filterable']);
   Object.assign(device.limits, {maxTextureDimension2D: 8192, maxTextureDimension3D: 2048, maxTextureArrayLayers: 256});
   device.createTexture = descriptor => {
@@ -75,6 +76,28 @@ test('probe SH is captured before source object callbacks mutate it', async t =>
   await f.render();
   assert.equal(calls, 2);
   assert.equal(f.renderer._programSupport.uniformsFor(f.material).lightProbe.value[0].x, .5);
+});
+
+test('disabled shadow maps ignore dormant flags and re-enable without editing the scene', async t => {
+  const f = await fixture(t), light = new T.DirectionalLight(0xffffff, 2);
+  light.position.set(2, 3, 4); light.castShadow = true; light.shadow.mapSize.set(32, 16);
+  f.object.castShadow = f.object.receiveShadow = true;
+  f.scene.add(light, light.target); t.after(() => light.dispose());
+  const depthPasses = () => f.device.passes.filter(pass => pass.desc.colorAttachments.length === 0).length;
+  for (const enabled of [false, true, false, true]) {
+    f.renderer.shadowMap.enabled = enabled;
+    f.renderer.render(f.scene, f.camera);
+  }
+  f.renderer.shadowMap.enabled = false;
+  await f.renderer.waitForGPU();
+  assert.equal(depthPasses(), 2, 'each queued call owns its enabled flag');
+  for (const enabled of [false, true, false, true]) {
+    const before = depthPasses();
+    f.renderer.shadowMap.enabled = enabled;
+    await f.render();
+    assert.equal(depthPasses() - before, Number(enabled));
+    assert.ok(light.castShadow && f.object.castShadow && f.object.receiveShadow);
+  }
 });
 
 test('adding a probe to a prepared shadow scene transitions to source program shadows', async t => {

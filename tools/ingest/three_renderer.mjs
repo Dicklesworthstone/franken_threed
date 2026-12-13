@@ -573,7 +573,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
                       csm3Temporal: resolvedVisualPreset.shadows.temporalPcss,
                     } : {}),
                   })
-                : null,
+                : {rendererShadowMapEnabled: false},
               clipping: clipping || previous?.clipping ? owner._clippingControls ?? clippingControls : null,
             }); } catch (error) {
               // The scene gained/lost fog, environment or background while the
@@ -2938,6 +2938,13 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
     _defer(request) {
       request.deferred = true; this.info.f3d.deferredRenders++;
       try {
+        // A later render can toggle shadows before this one gets a bridge.
+        // Keep the accepted selector for both sceneKey and shadow preparation.
+        if (this._shaderEncodedOutput && !request.clearOnly && request.backgroundState?.shadowMapEnabled === undefined) {
+          request.backgroundState = Object.freeze({background: null,
+            ...(request.backgroundState ?? captureThreeBackground(THREE, request.scene)),
+            shadowMapEnabled: this.shadowMap.enabled});
+        }
         if (request._captureWebglForDefer) {
           const capture = request._captureWebglForDefer;
           request._captureWebglForDefer = null;

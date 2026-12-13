@@ -199,7 +199,10 @@ export async function createGpuThreeScene(device,scene,{
   const fogApi=fogEnabled?await import('./three_fog.mjs'):null;
   if(shadow!==null&&(!shadow||typeof shadow!=='object'||Array.isArray(shadow)))fail('OPTIONS','Expected shadow options or null');
   for(const key of Object.keys(shadow??{}))if(!['maxBytes','blend','filter','texelSnap','staticCache','csm3','csm3Size','csm3Lambda','csm3LightSize','csm3Temporal','csm3MaxDistance','stagingMode','rendererShadowMapEnabled'].includes(key))fail('OPTIONS',`Unsupported source shadow option: ${key}`);
-  const shadowEnabled=shadow!==null,shadowBlend=shadow?.blend??'reject',maxShadowBytes=shadow?.maxBytes??64*1024*1024;
+  // A renderer with shadowMap disabled deliberately ignores dormant source
+  // flags. A standalone bridge without shadow configuration still rejects them.
+  const shadowDisabled=shadow?.rendererShadowMapEnabled===false&&(shadow.stagingMode??'none')==='none';
+  const shadowEnabled=shadow!==null&&!shadowDisabled,shadowBlend=shadow?.blend??'reject',maxShadowBytes=shadow?.maxBytes??64*1024*1024;
   const shadowFilter=shadow?.filter??'vogel5',shadowTexelSnap=shadow?.texelSnap??false,shadowStaticCache=shadow?.staticCache??false;
   const shadowCsm3=shadow?.csm3??false,shadowCsm3Size=shadow?.csm3Size??1024,shadowCsm3Lambda=shadow?.csm3Lambda??0.72;
   const shadowCsm3LightSize=shadow?.csm3LightSize??2.0,shadowCsm3Temporal=shadow?.csm3Temporal??true,shadowCsm3MaxDistance=shadow?.csm3MaxDistance;
@@ -518,7 +521,7 @@ export async function createGpuThreeScene(device,scene,{
         if(object.isBatchedMesh&&!capturedNodeObject(object)){
           programDeformed.add(object);
         }
-        if(!shadowEnabled&&!capturedNodeObject(object)&&(object.castShadow||object.receiveShadow))fail('SHADOW','Enable shadow:{} to own source shadows');
+        if(!shadowEnabled&&!shadowDisabled&&!capturedNodeObject(object)&&(object.castShadow||object.receiveShadow))fail('SHADOW','Enable shadow:{} to own source shadows');
         if(shadowEnabled){
           if(typeof object.castShadow!=='boolean'||typeof object.receiveShadow!=='boolean')fail('SHADOW','Expected boolean source shadow flags');
         }
@@ -537,7 +540,7 @@ export async function createGpuThreeScene(device,scene,{
           if(object.intersectsFrustum!==(object.isPoints?three.Points:three.Line).prototype.intersectsFrustum)
             fail('OBJECT','Custom frustum tests are not admitted');
           // Line and point casters draw through the source program shadow port.
-          if(!capturedNodeObject(object)&&(object.castShadow||object.receiveShadow)&&!(programRoute()&&shadowEnabled))
+          if(!shadowDisabled&&!capturedNodeObject(object)&&(object.castShadow||object.receiveShadow)&&!(programRoute()&&shadowEnabled))
             fail('SHADOW','Line and point shadows are not admitted');
           geometryAdmission(sourceGeometry(object),object);
         }
@@ -659,7 +662,7 @@ export async function createGpuThreeScene(device,scene,{
   }
   function light(source){
     source=passNodeFrame?.fixedScene?.lights.get(source)??source;
-    if(source.castShadow){
+    if(!shadowDisabled&&source.castShadow){
       if(!shadowEnabled)fail('SHADOW','A source shadow light cannot silently become an unshadowed light');
       shadowApi.inspectThreeShadow(source,three);
     }
@@ -972,7 +975,10 @@ export async function createGpuThreeScene(device,scene,{
     clipping:programClippingControls,updateObject,captureBatch:captureProgramBatch})??
     fail('SHADOW','Program shadow maps need the program shadow owner'));
   // The renderer's shadowMap controls and the renderer object passed to shadow callbacks.
-  const shadowControls=()=>programSupport.state?.().shadowMap??{enabled:true,autoUpdate:true,needsUpdate:false,type:three.PCFShadowMap};
+  const shadowControls=()=>{
+    const settings=programSupport.state?.().shadowMap??{enabled:true,autoUpdate:true,needsUpdate:false,type:three.PCFShadowMap};
+    return passBackgroundState?.shadowMapEnabled===true&&!settings.enabled?{...settings,enabled:true}:settings;
+  };
   const shadowRenderer=()=>programSupport.state?.().renderer??null;
   const castingLights=camera=>programLightList(camera).filter(l=>l.castShadow);
   const shadowScene=()=>passMaterialFrame?.shadowFrame?.root??root;
