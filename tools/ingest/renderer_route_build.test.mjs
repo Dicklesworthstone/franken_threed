@@ -775,6 +775,24 @@ test('computed GL capability application emits the genuine synchronous source co
   }
 });
 
+test("WebGLRenderer prepares only requested shader exports from the pinned library", async () => {
+  const library = JSON.stringify(pathToFileURL(path.join(upstreamBuild, "../examples/jsm/shaders/ToonShader.js")).href);
+  for (const [request, expected] of [
+    [`import {ToonShaderDotted as ink} from ${library}; export {ink};`, ["ToonShaderDotted"]],
+    [`export {ToonShader2 as ink} from ${library};`, ["ToonShader2"]],
+    [`import * as ink from ${library}; export {ink};`, ["ToonShader1", "ToonShader2", "ToonShaderHatching", "ToonShaderDotted"]],
+    [`import ${library};`, []],
+  ]) {
+    const a = app(GL_PROGRAM + request);
+    const result = await buildApplication(a.entry, a.out, { routeWebGLRenderer: true });
+    assert.equal(result.rendererRoute.routed, true);
+    assert.deepEqual((result.rendererRoute.pretranslatedShaders ?? []).map(s => s.name), expected, request);
+    const includesFirst = result.emittedFiles.some(file =>
+      file.endsWith(".js") && fs.readFileSync(path.join(a.out, file), "utf8").includes("ToonShader1"));
+    assert.equal(includesFirst, expected.includes("ToonShader1"), request);
+  }
+});
+
 test("WebGLRenderer apps route only when opted in and free of GL escapes or GL-state reads", async () => {
   const plain = app(GL_PROGRAM);
   const off = await buildApplication(plain.entry, plain.out, { routeWebGPURenderer: true });

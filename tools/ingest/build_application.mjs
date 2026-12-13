@@ -1841,8 +1841,24 @@ export async function buildApplication(entryPath, outDir, options = {}) {
 // them as ordinary mesh programs. The device still owns pipeline creation.
 async function prepareShaderLibrary(graph, moduleSources, parity) {
   const hash = "sha256:650cf00e7309e8721218e1cb92c1f1a5870a6161151e1cb54865dfaaa5de5014";
-  const addon = Object.values(graph.modules).find(m => m.content_hash === hash);
+  const modules = Object.values(graph.modules);
+  const addon = modules.find(m => m.content_hash === hash);
   if (!addon) return [];
+  // Only static bindings warrant eager device work. Bare imports have no
+  // bindings, and dynamic consumers can still translate on first use.
+  const requested = new Set();
+  const isLibrary = edge => graph.modules[edge.resolved_id]?.content_hash === hash;
+  for (const m of modules) {
+    for (const edge of m.static_imports) {
+      if (isLibrary(edge)) for (const binding of edge.imported_bindings) requested.add(binding.imported ?? "*");
+    }
+    for (const edge of m.static_exports) {
+      if (!isLibrary(edge)) continue;
+      if (edge.type === "all") requested.add("*");
+      else for (const binding of edge.specifiers) requested.add(binding.local ?? "*");
+    }
+  }
+  if (!requested.size) return [];
   const source = moduleSources.read(addon.id);
   if (source.contentHash !== hash) return [];
   // Only the compiler's verified r186 library may run here. Application
@@ -1861,7 +1877,7 @@ async function prepareShaderLibrary(graph, moduleSources, parity) {
   for (const node of ast.body) {
     if (node.type !== "VariableDeclaration") continue;
     for (const {id, init} of node.declarations) {
-      if (init?.type !== "ObjectExpression") continue;
+      if (init?.type !== "ObjectExpression" || !(requested.has("*") || requested.has(id.name))) continue;
       const shader = key => init.properties.find(p => p.key.name === key).value.quasis[0].value.cooked;
       const material = new T.ShaderMaterial({vertexShader: shader("vertexShader"), fragmentShader: shader("fragmentShader")});
       const {vertex, fragment} = threeProgramSources(T, material, new T.Mesh(geometry, material), {outputColorSpace});
