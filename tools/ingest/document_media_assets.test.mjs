@@ -232,6 +232,24 @@ test('source, relocated build, direct packed and build-packed media retain bytes
   }
 });
 
+test('a private image passed to a consumer keeps its literal file on relocation without admitting a rewrite', async () => {
+  const script = `const sprite=document.createElement('img');
+    sprite.onload=()=>paint(sprite); sprite.src='textures/ball.png?scheme=dark';`;
+  const f = fixture({'index.html':'<script type="module" src="app.mjs"></script>', 'app.mjs':script,
+    'textures/ball.png':'sprite'});
+  const [site] = analyzeDocumentMedia(script).sites;
+  assert.equal(site.admitted, false);
+  assert.equal(site.reason, 'media-escape');
+  await buildApplication(f.entry, f.out);
+  assert.equal(await fs.promises.readFile(path.join(f.out, 'textures/ball.png'), 'utf8'), 'sprite');
+  assert.throws(() => packHtml(f.entry, path.join(f.root,'packed.html')), /MEDIA_URL/);
+  for (const code of [script.replace('const ', 'let '), 'export '+script, 'document.createElement=custom;'+script,
+    script.replace("'textures/ball.png?scheme=dark'", 'dynamicURL')]) {
+    const sites = analyzeDocumentMedia(code).sites;
+    assert.equal(collectDocumentFetchAssets(sites, {documentUrl:pathToFileURL(f.entry).href}).size, 0, code);
+  }
+});
+
 test('document-root media closes locally while remote, missing and mutated hosts keep explicit boundaries', async () => {
   const f = fixture({
     'index.html': '<script type="module" src="app.mjs"></script>',

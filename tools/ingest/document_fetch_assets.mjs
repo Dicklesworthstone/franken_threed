@@ -331,7 +331,7 @@ export function collectDocumentFetchAssets(sites, {documentUrl, documentBaseUrl 
     return source;
   }
   for (const site of sites) {
-    if (!site.admitted) continue;
+    if (!site.admitted && !site.copyOnly) continue;
     for (const value of site.resources ?? site.candidates) collect(value);
     const uri = modelFetchUri(site.modelRead, collect);
     if (uri) collect(uri);

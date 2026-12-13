@@ -217,7 +217,14 @@ export function analyzeDocumentMedia(source, {sourceType = 'module', resolveImpo
     const mutated = mutations.has(created.host);
     const resources = field === 'srcset' ? [...new Set(candidates.flatMap(parseSrcsetUrls))] : candidates;
     const admitted = !mutated && !escaped && !directEval && candidates.length > 0;
-    sites.push({node, argument, candidates, resources, host: created.host, field, admitted,
+    // A consumer such as a canvas helper can observe image.src. Keep that
+    // URL unchanged, but carry its authored file when relocating a site.
+    // This does not authorize rewriting a setter in standalone HTML.
+    const binding = bindingOf(receiver);
+    const copyOnly = escaped && !mutated && !directEval && ast.sourceType === 'module' &&
+      created.kind === 'img' && field === 'src' && literal(argument) !== null &&
+      binding?.kind === 'const' && !binding.exported && binding.declaration.init === created.node;
+    sites.push({node, argument, candidates, resources, host: created.host, field, admitted, copyOnly,
       reason: mutated ? 'host-mutation' : escaped ? 'media-escape' : directEval ? 'dynamic-code' : 'media-url'});
   }
   walk.simple(ast, {
