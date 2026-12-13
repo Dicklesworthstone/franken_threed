@@ -58,7 +58,10 @@ export function geometryDevice() {
           const buffer=entry.resource?.buffer;
           if (buffer?.data) contents.set(buffer,snapshot(buffer));
         }
-        snapshots.push({...draw,contents});
+        // Native output quads have real vertex streams and the same WGSL
+        // entry point as scene draws. Keep the submitting pass's destination.
+        const presentation = pass.desc?.colorAttachments?.[0]?.view?.texture?.presentation === true;
+        snapshots.push({...draw,contents,...(presentation ? {presentation} : {})});
       }
       d.snapshots.push(snapshots);
     }, onSubmittedWorkDone(){return d.completion ?? Promise.resolve();}},

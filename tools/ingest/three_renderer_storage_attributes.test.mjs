@@ -25,7 +25,8 @@ function fixture(t) {
   device.createSampler = desc => ({...desc});
   let configured;
   const canvas = {width:64, height:64, style:{}, getContext:() => ({configure(value) { configured = value; },
-    unconfigure() {}, getCurrentTexture:() => device.createTexture({size:[64,64], format:configured.format, usage:16})})};
+    unconfigure() {}, getCurrentTexture:() => device.createTexture({size:[64,64], format:configured.format, usage:16,
+      presentation:renderer.needsFrameBufferTarget})})};
   device.computePasses = [];
   device.createComputePipeline = descriptor => ({...descriptor, getBindGroupLayout:index => ({index})});
   device.createComputePipelineAsync = descriptor => Promise.resolve(device.createComputePipeline(descriptor));
@@ -50,7 +51,7 @@ function fixture(t) {
   return {renderer, device, scene, camera, material, mesh};
 }
 const drain = async renderer => { while (renderer._drain) await renderer._drain; };
-const draws = device => device.snapshots.flat().filter(draw => draw.pipeline.vertex.entryPoint === 'main');
+const draws = device => device.snapshots.flat().filter(draw => !draw.presentation && draw.pipeline.vertex.entryPoint === 'main');
 const shaderStorage = draw => [...draw.groups.values()].flatMap(({group}) => group.entries)
   .map(entry => entry.resource?.buffer).filter(buffer => buffer?.usage & 128);
 const computeStorage = pass => [...pass.groups.values()].flatMap(group => group.entries)
@@ -1014,7 +1015,11 @@ test(`${dynamic ? 'dynamic' : 'static'} storage captures retire after renderer d
   const g = fixture(t), other = N.instancedArray(2, 'vec3');
   g.material.positionNode = N.positionLocal.add(other.toAttribute().setUsage(usage));
   const capture = g.renderer._captureNodeFrame.bind(g.renderer); let accepted;
-  g.renderer._captureNodeFrame = request => { const packet = capture(request); if (packet) accepted = packet; return packet; };
+  g.renderer._captureNodeFrame = request => {
+    const packet = capture(request);
+    if (request.scene === g.scene) accepted = packet;
+    return packet;
+  };
   await g.renderer.init();
   g.device.createRenderPipelineAsync = () => Promise.reject(new Error('storage vertex pipeline rejected'));
   g.renderer.render(g.scene, g.camera);

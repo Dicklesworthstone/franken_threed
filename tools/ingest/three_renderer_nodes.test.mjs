@@ -23,7 +23,8 @@ function fixture(t){
   };
   let configured,acquired=0;
   const canvas={width:64,height:64,style:{},getContext:()=>({configure(value){configured=value;},unconfigure(){},
-    getCurrentTexture(){acquired++;return device.createTexture({size:[64,64],format:configured.format,usage:16});}})};
+    getCurrentTexture(){acquired++;return device.createTexture({size:[64,64],format:configured.format,usage:16,
+      presentation:renderer.needsFrameBufferTarget});}})};
   const renderer=new Renderer({canvas,device});t.after(()=>renderer.dispose());
   const scene=new T.Scene(),camera=new T.PerspectiveCamera(50,1,.1,30);camera.position.z=4;
   const tint=T.TSL.uniform(new T.Color(.125,.375,.625)).setName('queuedTint');
@@ -32,7 +33,8 @@ function fixture(t){
   return {renderer,device,scene,camera,tint,material,mesh,acquired:()=>acquired};
 }
 const drain=async renderer=>{while(renderer._drain)await renderer._drain;};
-const nativeDraws=device=>device.snapshots.flat().filter(draw=>draw.pipeline.vertex.entryPoint==='main');
+const sceneDraws=device=>device.snapshots.flat().filter(draw=>!draw.presentation);
+const nativeDraws=device=>sceneDraws(device).filter(draw=>draw.pipeline.vertex.entryPoint==='main');
 function storageWords(draw){
   return storageResources(draw).map(({buffer,offset=0,size=buffer.size-offset})=>{
     const bytes=draw.contents.get(buffer);
@@ -86,7 +88,8 @@ test(`native ${kind} rendering keeps WebGL upload callbacks inert through admiss
   await f.renderer.init();f.renderer.render(f.scene,f.camera);await drain(f.renderer);
   for(const position of positions){position.array[0]=.625;position.array[1]=99;position.addUpdateRange(0,1);position.needsUpdate=true;}
   f.renderer.render(f.scene,f.camera);await drain(f.renderer);
-  const draws=f.device.snapshots.flat().filter(draw=>draw.streams.size>0),perRender=kind==='mixed'?2:1;
+  const draws=sceneDraws(f.device).filter(draw=>draw.streams.size>0),perRender=kind==='mixed'?2:1;
+  assert.equal(f.device.snapshots.flat().filter(draw=>draw.presentation).length,2,'both frames present the scene');
   assert.equal(draws.length,2*perRender);
   assert.deepEqual(draws.map(draw=>{
     const bytes=draw.contents.get(draw.streams.get(0));return [...new Float32Array(bytes.buffer,bytes.byteOffset,2)];
@@ -132,9 +135,11 @@ test('native custom object dispatch captures queued prepasses and skips source i
   f.mesh.onAfterRender=function(){events.push(['after',phase]);position.array[0]=99;};
   let sourceLights=null;
   const dispatch=function(object,scene,camera,geometry,selected,group,lights,clipping,passId){
+    if(object.isQuadMesh)return this.renderObject(...arguments);
     assert.equal(this,f.renderer);assert.equal(scene,f.scene);assert.equal(camera,f.camera);
     assert.equal(geometry,object.geometry);assert.equal(selected,object.material);assert.equal(group,null);
-    assert.equal(clipping,null);assert.equal(passId,null);assert.ok(lights instanceof T.LightsNode);
+    assert.deepEqual(clipping.unionPlanes,[]);assert.deepEqual(clipping.intersectionPlanes,[]);
+    assert.equal(passId,null);assert.ok(lights instanceof T.LightsNode);
     assert.equal(lights,f.renderer.lighting.getNode(scene));assert.deepEqual(lights.getLights(),[light,unusedArea]);
     sourceLights??=lights;assert.equal(lights,sourceLights);
     events.push(['dispatch',phase,object]);if(object===skipped)return;
@@ -158,11 +163,51 @@ test('native custom object dispatch captures queued prepasses and skips source i
   assert.deepEqual(sourceLights.getLights(),[]);assert.equal(f.renderer._nodeCaptureBytes,0);
 });
 
+test('custom dispatch can forward or suppress the native output quad independently of scene draws',async t=>{
+  const f=fixture(t),r=f.renderer,events=[];
+  let outputScene,quad,skip=false;
+  r.setRenderObjectFunction(function dispatch(object,scene,camera,geometry,material,group,lights,clip,passId){
+    assert.equal(this._currentRenderObjectFunction,dispatch);
+    assert.ok(scene.isScene);assert.equal(object.geometry,geometry);assert.equal(object.material,material);
+    assert.deepEqual(clip.unionPlanes,[]);assert.deepEqual(clip.intersectionPlanes,[]);
+    if(object===f.mesh){
+      assert.equal(scene,f.scene);assert.equal(camera,f.camera);
+      events.push('scene');
+    }else{
+      outputScene??=scene;quad??=object;
+      assert.equal(scene,outputScene);assert.notEqual(scene,f.scene);
+      assert.equal(object,quad);assert.ok(object.isQuadMesh);assert.equal(object.camera,camera);
+      assert.equal(object.name,'Output Color Transform');assert.equal(material.name,'outputColorTransform');
+      assert.equal(this.getRenderTarget(),null);assert.equal(this.autoClear,false);
+      assert.equal(group,null);assert.equal(passId,null);assert.deepEqual(lights.getLights(),[]);
+      events.push(skip?'skip':'output');
+      if(skip)return;
+    }
+    this.renderObject(...arguments);
+  });
+  await r.compileAsync(f.scene,f.camera);assert.deepEqual(events,[]);
+  for(const [mode,count,triangles] of [['forward',2,3],['skip',1,2],['forward',2,3],['clear',1,1],['linear',1,2]]){
+    r.info.reset();skip=mode==='skip';
+    if(mode==='linear')r.outputColorSpace=T.LinearSRGBColorSpace;
+    if(mode==='clear')r.clear();else r.render(f.scene,f.camera);
+    assert.equal(r.info.render.drawCalls,count);assert.equal(r.info.render.triangles,triangles);
+    await drain(r);
+    assert.equal(r._currentRenderObjectFunction,null);
+  }
+  assert.deepEqual(events,['scene','output','scene','skip','scene','output','output','scene']);
+  assert.equal(nativeDraws(f.device).length,4);
+  assert.equal(f.device.snapshots.flat().filter(draw=>draw.presentation).length,3);
+});
+
 test('native custom object dispatch fixes its function per render and retains history after reset',async t=>{
   const f=fixture(t);f.mesh.material=new T.MeshBasicMaterial();f.mesh.frustumCulled=false;
   const other=new T.Mesh(f.mesh.geometry,f.mesh.material);other.frustumCulled=false;other.renderOrder=1;f.scene.add(other);
   const events=[],position=f.mesh.geometry.attributes.position;
-  const second=function(object){assert.equal(this._currentRenderObjectFunction,second);events.push(['second',object]);};
+  const second=function(object){
+    assert.equal(this._currentRenderObjectFunction,second);
+    if(object.isQuadMesh)return this.renderObject(...arguments);
+    events.push(['second',object]);
+  };
   const first=function(...args){
     assert.equal(this._currentRenderObjectFunction,first);events.push(['first',args[0]]);
     this.setRenderObjectFunction(second);position.array[0]=.25;
@@ -190,7 +235,8 @@ test('native compileAsync ignores custom dispatch while preserving the source de
   f.mesh.geometry.attributes.position.array.fill(7);f.renderer.render(f.scene,f.camera);
   f.renderer.setRenderObjectFunction(function(...args){dispatched++;this.renderObject(...args);});
   f.renderer.render(f.scene,f.camera);f.mesh.geometry.attributes.position.array.fill(99);await drain(f.renderer);
-  assert.equal(dispatched,2);assert.deepEqual(events,['before','after','before','after']);
+  assert.equal(dispatched,4,'scene and output each dispatch once per render');
+  assert.deepEqual(events,['before','after','before','after']);
   const draws=nativeDraws(f.device);assert.equal(draws.length,1);
   const bytes=draws[0].contents.get(draws[0].streams.get(0));
   assert.deepEqual(new Float32Array(bytes.buffer,bytes.byteOffset,original.length),original);
@@ -202,6 +248,7 @@ test('native custom object dispatch uses its live source lights for every materi
   const a=new T.AmbientLight(),b=new T.AmbientLight();a.color.setRGB(.125,.25,.375);b.color.setRGB(.625,.75,.875);
   f.scene.add(a);let supplied=null;
   f.renderer.setRenderObjectFunction(function(object,scene,camera,geometry,material,group,lights,clipping){
+    if(object.isQuadMesh)return this.renderObject(...arguments);
     supplied=lights;assert.equal(lights,this.lighting.getNode(scene));assert.deepEqual(lights.getLights(),[a]);
     this.renderObject(object,scene,camera,geometry,material,group,lights,clipping,'first');
     lights.setLights([b]);this.renderObject(object,scene,camera,geometry,material,group,lights,clipping,'second');
@@ -234,11 +281,15 @@ test('native custom dispatch records repeated bundle passes without replaying th
   f.mesh.material=new T.MeshBasicMaterial({color:new T.Color(.125,.375,.625)});
   let dispatches=0,before=0;f.mesh.onBeforeRender=()=>{before++;};
   f.renderer.setRenderObjectFunction(function(...args){
+    if(args[0].isQuadMesh)return this.renderObject(...args);
     dispatches++;this.renderObject(...args);args[8]='repeat';this.renderObject(...args);
   });
   await f.renderer.init();f.renderer.render(f.scene,f.camera);
   f.mesh.material.color.setRGB(.875,.625,.375);
-  f.renderer.setRenderObjectFunction(()=>{dispatches++;});
+  f.renderer.setRenderObjectFunction(function(...args){
+    if(args[0].isQuadMesh)return this.renderObject(...args);
+    dispatches++;
+  });
   f.renderer.render(f.scene,f.camera);group.needsUpdate=true;f.renderer.render(f.scene,f.camera);
   assert.equal(dispatches,2);assert.equal(before,2);await drain(f.renderer);
   const draws=nativeDraws(f.device);assert.equal(draws.length,4);
@@ -418,6 +469,7 @@ test('custom object dispatch selects replacement geometry independently for each
   f.mesh.frustumCulled=false;replacement.attributes.position.array.fill(.75);t.after(()=>replacement.dispose());
   f.mesh.onBeforeRender=function(renderer,scene,camera,geometry){seen.push([geometry,this.geometry]);};
   f.renderer.setRenderObjectFunction(function(...args){
+    if(args[0].isQuadMesh)return this.renderObject(...args);
     this.renderObject(...args);args[0].geometry=replacement;this.renderObject(...args);
   });
   await f.renderer.init();f.renderer.render(f.scene,f.camera);replacement.attributes.position.array.fill(99);await drain(f.renderer);
@@ -576,7 +628,7 @@ for(const firstUse of ['render','compileAsync'])test(`late ordinary hooks preser
   await drain(f.renderer);
   f.mesh.onBeforeRender=T.Object3D.prototype.onBeforeRender;f.mesh.onAfterRender=T.Object3D.prototype.onAfterRender;
   f.renderer.render(f.scene,f.camera);position.array.fill(-99);await drain(f.renderer);
-  const draws=f.device.snapshots.flat().filter(draw=>draw.streams.size>0);
+  const draws=sceneDraws(f.device).filter(draw=>draw.streams.size>0);
   assert.equal(draws.length,firstUse==='render'?4:3);
   const uploaded=draws.map(draw=>{const bytes=draw.contents.get(draw.streams.get(0));
     return [...new Float32Array(bytes.buffer,bytes.byteOffset,position.array.length)];});
@@ -624,11 +676,11 @@ test('late custom dispatch preserves an earlier queued fixed geometry and group 
   f.renderer.render(f.scene,f.camera);
   original.attributes.position.array.fill(99);replacement.attributes.position.array.fill(-99);
   original.clearGroups();replacement.clearGroups();await drain(f.renderer);
-  const draws=f.device.snapshots.flat().filter(draw=>draw.streams.size>0);assert.equal(draws.length,2);
+  const draws=sceneDraws(f.device).filter(draw=>draw.streams.size>0);assert.equal(draws.length,2);
   assert.deepEqual(draws.map(draw=>[draw.indexed,draw.args[0]]),[[true,3],[false,6]]);
   assert.deepEqual(draws.map(draw=>{const bytes=draw.contents.get(draw.streams.get(0));
     return new Float32Array(bytes.buffer,bytes.byteOffset,bytes.byteLength/4)[0];}),[.125,.5]);
-  assert.equal(dispatches,1);assert.equal(f.renderer._nodeCaptureBytes,0);
+  assert.equal(dispatches,2,'one replacement and its output quad');assert.equal(f.renderer._nodeCaptureBytes,0);
 });
 
 test('queued fixed geometry remains rigid after a later callback selects morph geometry',async t=>{
@@ -640,7 +692,7 @@ test('queued fixed geometry remains rigid after a later callback selects morph g
   let callbacks=0;
   f.mesh.onBeforeRender=()=>{callbacks++;f.mesh.geometry=replacement;f.mesh.updateMorphTargets();};
   f.renderer.render(f.scene,f.camera);await drain(f.renderer);
-  const draws=f.device.snapshots.flat().filter(draw=>draw.streams.size>0);assert.equal(draws.length,2);
+  const draws=sceneDraws(f.device).filter(draw=>draw.streams.size>0);assert.equal(draws.length,2);
   assert.deepEqual(draws.map(draw=>[draw.indexed,draw.args[0]]),[[true,6],[false,6]]);
   assert.deepEqual(draws.map(draw=>{const bytes=draw.contents.get(draw.streams.get(0));
     return new Float32Array(bytes.buffer,bytes.byteOffset,bytes.byteLength/4)[0];}),[.125,.5]);
@@ -657,7 +709,7 @@ test('queued fixed geometry keeps projected depth when later calls change its so
   for(let i=2;i<position.array.length;i+=3)position.array[i]=-3;
   f.mesh.geometry.computeBoundingSphere();f.mesh.onBeforeRender=()=>{};
   f.renderer.render(f.scene,f.camera);await drain(f.renderer);
-  const draws=f.device.snapshots.flat().filter(draw=>draw.streams.size>0);assert.equal(draws.length,4);
+  const draws=sceneDraws(f.device).filter(draw=>draw.streams.size>0);assert.equal(draws.length,4);
   assert.deepEqual(draws.map(draw=>{const bytes=draw.contents.get(draw.streams.get(0));
     return new Float32Array(bytes.buffer,bytes.byteOffset,bytes.byteLength/4)[2];}),[1,-1,-1,1]);
   assert.equal(f.renderer._nodeCaptureBytes,0);
@@ -700,7 +752,7 @@ test('fixed dynamic attributes keep source render frequency when late hooks are 
   position.array.fill(.25);f.renderer.render(f.scene,f.camera);
   position.array.fill(.5);f.mesh.onBeforeRender=()=>{};f.renderer.render(f.scene,f.camera);
   position.array.fill(99);await drain(f.renderer);
-  const draws=f.device.snapshots.flat().filter(draw=>draw.streams.size>0);
+  const draws=sceneDraws(f.device).filter(draw=>draw.streams.size>0);
   assert.deepEqual(draws.map(draw=>{const bytes=draw.contents.get(draw.streams.get(0));
     return new Float32Array(bytes.buffer,bytes.byteOffset,bytes.byteLength/4)[0];}),[.125,.25,.5]);
   assert.equal(position.version,0);assert.equal(f.renderer._nodeCaptureBytes,0);
@@ -824,10 +876,12 @@ test('compilation runs no node updates; logical source callbacks run once per vi
   });
   await f.renderer.compileAsync(f.scene,f.camera);assert.equal(calls.length,0);
   const original={object:frame.object,material:frame.material,camera:frame.camera,renderer:frame.renderer,renderId:frame.renderId};
+  const sceneId=f.renderer.info.calls+1;
   f.renderer.render(f.scene,f.camera);assert.equal(calls.length,2);
   await drain(f.renderer);assert.equal(calls.length,2);
   assert.deepEqual(new Set(calls.map(c=>c[0])),new Set([f.mesh,other]));
-  assert.ok(calls.every(c=>c[1]===f.renderer.info.calls));
+  assert.ok(calls.every(c=>c[1]===sceneId));
+  assert.equal(f.renderer.info.calls,sceneId+1,'output conversion owns the next render id');
   assert.deepEqual({object:frame.object,material:frame.material,camera:frame.camera,renderer:frame.renderer,renderId:frame.renderId},original);
   const draws=nativeDraws(f.device);assert.equal(draws.length,2);
   assert.ok(containsColor(draws[0],[.125,.375,.625]));assert.ok(containsColor(draws[1],[.875,.625,.375]));
@@ -1188,7 +1242,7 @@ test('queued native instances preserve post-update Mesh.count and skip empty dra
   assert.deepEqual(draws.map(draw=>draw.args[1]),[3,2]);
   assert.ok(draws.every(draw=>draw.args[4]===0),'native instance indices start at zero for each draw');
   assert.equal(draws[0].pipeline,draws[1].pipeline,'count updates retain the native shader');
-  assert.equal(f.renderer.info.render.drawCalls,2);assert.equal(f.renderer._nodeCaptureBytes,0);
+  assert.equal(f.renderer.info.render.drawCalls,5,'two instance draws plus three output quads');assert.equal(f.renderer._nodeCaptureBytes,0);
   assert.deepEqual(updates,[3,0,2]);assert.deepEqual(after,[3,0,2]);
 });
 
@@ -1291,8 +1345,9 @@ test(`effect compute prerequisites retain FIFO storage versions with initialized
   assert.equal(f.device.computePasses.length,2);
   assert.deepEqual(draws.map(draw=>storageWords(draw)[0][0]),values);
   const order=f.device.submissions.flat(2).flatMap(pass=>
-    pass.dispatches?['compute']:pass.draws.some(draw=>draw.pipeline.vertex.entryPoint==='main')?['render']:[]);
-  assert.deepEqual(order,['compute','render','compute','render']);
+    pass.dispatches?['compute']:pass.desc.colorAttachments[0]?.view.texture.presentation?['output']:
+    pass.draws.some(draw=>draw.pipeline.vertex.entryPoint==='main')?['render']:[]);
+  assert.deepEqual(order,['compute','render','output','compute','render','output']);
   assert.equal(f.renderer._nodeCaptureBytes,0);await f.renderer.waitForGPU();
 });
 
@@ -1497,7 +1552,7 @@ test('native InstancedMesh borrows compute matrices and colors while retaining q
   }
   assert.match(draws[0].pipeline.vertex.module.code,/@builtin\(\s*instance_index\s*\)/);
   assert.match(draws[0].pipeline.vertex.module.code,/array<\s*mat4x4<f32>/);
-  assert.equal(f.renderer.info.render.drawCalls,2);assert.equal(f.renderer._nodeCaptureBytes,0);
+  assert.equal(f.renderer.info.render.drawCalls,5,'two instance draws plus three output quads');assert.equal(f.renderer._nodeCaptureBytes,0);
 });
 
 for(const registered of [false,true])
@@ -1873,7 +1928,7 @@ test('unprepared fixed-native-fixed material transitions preserve each accepted 
   material.sheen=0;material.color.setRGB(.25,.5,.75);f.renderer.render(f.scene,f.camera);
   material.color.setRGB(0,0,0);
   await drain(f.renderer);
-  const draws=f.device.snapshots.flat().filter(draw=>draw.streams.has(0));
+  const draws=sceneDraws(f.device).filter(draw=>draw.streams.has(0));
   assert.equal(draws.length,3);
   assert.deepEqual(draws.map(draw=>draw.pipeline.vertex.entryPoint),['vertex_main','main','vertex_main']);
   for(const [index,color] of [[.125,.375,.625],[.875,.625,.375],[.25,.5,.75]].entries())
@@ -1882,8 +1937,8 @@ test('unprepared fixed-native-fixed material transitions preserve each accepted 
   assert.deepEqual(material.color.toArray(),[0,0,0]);
   assert.equal(f.renderer.info.f3d.presentedRenders,3);assert.equal(f.renderer._pending.length,0);
   assert.equal(f.renderer._nodeCaptureBytes,0);assert.equal(f.renderer._materialCaptureValues,0);
-  assert.equal(f.renderer._nodeProgramSupport.diagnostics.programs,1);
-  material.dispose();assert.equal(f.renderer._nodeProgramSupport.diagnostics.programs,0,
+  assert.equal(f.renderer._nodeProgramSupport.diagnostics.programs,2,'scene and output programs');
+  material.dispose();assert.equal(f.renderer._nodeProgramSupport.diagnostics.programs,1,
     'the native cache must listen to the original material, not captured state');
   material.sheen=.75;material.color.setRGB(.375,.125,.625);
   await f.renderer.renderAsync(f.scene,f.camera);
@@ -1902,7 +1957,7 @@ test('queued fixed material arrays retain group selection and independent materi
   f.renderer.render(f.scene,f.camera);
   f.mesh.material=new T.ShaderMaterial();a.color.setRGB(0,0,0);b.color.setRGB(0,0,0);
   await drain(f.renderer);
-  const draws=f.device.snapshots.flat().filter(draw=>draw.streams.has(0));
+  const draws=sceneDraws(f.device).filter(draw=>draw.streams.has(0));
   assert.equal(draws.length,4);assert.ok(draws.every(draw=>draw.pipeline.vertex.entryPoint==='vertex_main'));
   assert.deepEqual(draws.map(draw=>draw.args[0]),[3,3,3,3]);
   for(const [index,color] of [[.125,.25,.375],[.625,.75,.875],[.5,.625,.75],[.25,.375,.5]].entries())
@@ -1918,7 +1973,7 @@ test('captured fixed double-sided passes do not overwrite later source side or v
   await f.renderer.init();f.renderer.render(f.scene,f.camera);
   material.side=T.FrontSide;const version=material.version;
   await drain(f.renderer);
-  const draws=f.device.snapshots.flat().filter(draw=>draw.streams.has(0));
+  const draws=sceneDraws(f.device).filter(draw=>draw.streams.has(0));
   assert.equal(draws.length,2);assert.equal(material.side,T.FrontSide);assert.equal(material.version,version);
   assert.equal(f.renderer.info.f3d.presentedRenders,1);assert.equal(f.renderer._materialCaptureValues,0);
 });
