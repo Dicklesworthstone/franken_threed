@@ -115,6 +115,7 @@ test("standalone GLTFLoader permits buffer-view texture blobs on both native ima
     bufferViews: [{buffer: 0, byteLength: 4}], images: [{bufferView: 0, mimeType: "image/png"}]});
   for (const script of [
     "export const url = new URL('./scene.glb', import.meta.url);",
+    "export const read = (integrity, signal) => fetch(new URL('./scene.glb', import.meta.url), {integrity, signal});",
     createThreeLoaderResourceModule(new Map([["scene.glb", {source}]])),
   ]) {
     const root = buildFixture({"scene.glb": source}, script);

@@ -341,6 +341,15 @@ export function packHtml(
       } else if (/^data:/i.test(image.uri)) usesSource("img-src", "data:");
     }
   }
+  function rawGltfImageSources(bytes, binary) {
+    // Signed responses and FileLoader tables bypass model rewriting. Even a
+    // malformed model is a valid opaque response and must reach the caller.
+    try {
+      gltfImageSources(readGltfAssets(bytes, binary, fail).model.images);
+    } catch (error) {
+      if (!(error instanceof HtmlPackingError)) throw error;
+    }
+  }
   let documentRequestUsed = false, documentRequestMutated = false;
   const documentMediaUsed = new Set(), documentMediaMutations = new Set();
   const documentFontHosts = new Set(), documentFontMutations = new Set();
@@ -700,6 +709,16 @@ export function packHtml(
     const documentFetch = worker ? {sites: []} : fetchAnalysis;
     const documentFetchSites = new Map(documentFetch.sites.map(site => [site.node, site]));
     const documentFetchArguments = new Set();
+    // Every use of a confined Request shares its original URL. If any GET
+    // checks integrity, preserve those exact bytes even for structured assets.
+    const integrityURLs = new Set();
+    for (const site of documentFetch.moduleUrlSites ?? []) {
+      if (!site.admitted)
+        fail("FETCH_URL", `${from}: ${site.reason} requires the normal networked build`);
+      documentFetchUsed = true;
+      documentRequestUsed ||= Boolean(site.request);
+      if (site.integrity) integrityURLs.add(site.url);
+    }
     const workerRequestSites = new Map((worker ? fetchAnalysis.requestSites : []).map(site => [site.node, site]));
     const workerRequestArguments = new Set();
     if (worker) {
@@ -811,16 +830,7 @@ export function packHtml(
         embeddedSource(url, true);
         if (/^data:image\//i.test(url)) usesSource("img-src", "data:");
         const model = /^data:model\/gltf(-binary|\+json);[^,]*;base64,/.exec(url);
-        if (model) {
-          // Loader tables preserve original bytes and bypass assetFor. A
-          // malformed FileLoader response must still reach the application.
-          try {
-            const bytes = Buffer.from(url.slice(model[0].length), "base64");
-            gltfImageSources(readGltfAssets(bytes, model[1] === "-binary", fail).model.images);
-          } catch (error) {
-            if (!(error instanceof HtmlPackingError)) throw error;
-          }
-        }
+        if (model) rawGltfImageSources(Buffer.from(url.slice(model[0].length), "base64"), model[1] === "-binary");
       }
       if (sourceLoaderRuntime.usdImages) usesSource("img-src", "blob:");
     }
@@ -1275,14 +1285,15 @@ export function packHtml(
         // The resulting URL can be fetched in a different module, including
         // by Three's FileLoader. Mark this use even on an asset cache hit.
         usesSource("connect-src", "data:");
+        const raw = Boolean(workerLoaderRuntime) || integrityURLs.has(node);
         if (value !== null) {
-          add(node, `new URL(${JSON.stringify(assetFor(local(value, from), false, Boolean(workerLoaderRuntime)))})`);
+          add(node, `new URL(${JSON.stringify(assetFor(local(value, from), false, raw))})`);
         } else {
           let candidates;
           try { candidates = [...finiteImports(ref, new Map(), 0, classifyImport)]; }
           catch { fail("DYNAMIC_ASSET", `${from}: asset URL is not a bounded string expression`); }
           const chain = candidates.map(candidate =>
-            `s === ${JSON.stringify(candidate)} ? ${JSON.stringify(assetFor(local(candidate, from)))} : `).join("");
+            `s === ${JSON.stringify(candidate)} ? ${JSON.stringify(assetFor(local(candidate, from), false, raw))} : `).join("");
           // Wrappers preserve selector side effects, TDZ and nested URL/import
           // edits while keeping the original native URL constructor and base.
           replacements.push({start: ref.start, end: ref.start, value: `(s => ${chain}s)((`},
@@ -1434,6 +1445,7 @@ export function packHtml(
     const parsed = new URL(url),
       bytes = read(url),
       ext = path.extname(parsed.pathname).toLowerCase();
+    if (raw && (ext === ".gltf" || ext === ".glb")) rawGltfImageSources(bytes, ext === ".glb");
     if (!raw && ext === ".svg") {
       // These formats may contain their own external resource graphs. Retain
       // rather than claim a closed graph after embedding only the outer file.

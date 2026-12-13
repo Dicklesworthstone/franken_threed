@@ -155,6 +155,53 @@ test("standalone CSP covers native fetch of module assets and pre-embedded GETs"
   assert.equal(result.cspSources["connect-src"], undefined);
 });
 
+test("module GET integrity covers the original bytes through Request aliases and fetch overrides", async () => {
+  const model = '{"asset":{"version":"2.0"}, "buffers":[{"uri":"sidecar.bin","byteLength":4}]}\n';
+  const integrity = "sha256-" + createHash("sha256").update(model).digest("base64");
+  const {html, result} = build({
+    "index.html": '<base href="other/"><script type="module" src="../src/main.mjs"></script>',
+    "src/model.gltf": model, "src/other.gltf": model, "src/sidecar.bin": "data",
+    "src/main.mjs": `export async function load(flag, integrity, signal) {
+      const log = [];
+      const request = new Request((log.push("url"), new URL(flag ? "./model.gltf" : "./other.gltf", import.meta.url)),
+        (log.push("options"), {integrity, signal}));
+      const alias = request;
+      const first = await fetch(alias, {signal});
+      const again = await fetch(request, {signal});
+      const direct = await fetch(new URL("./model.gltf", import.meta.url).href, {integrity, signal});
+      const outer = await fetch(new Request(new URL("./model.gltf", import.meta.url)), {integrity, signal});
+      const url = new URL("./model.gltf", import.meta.url), copy = url;
+      const viaURL = await fetch(copy, {integrity, signal});
+      const nested = new Request(url.href, {integrity, signal});
+      const viaRequest = await fetch(nested, {signal});
+      return [log, ...await Promise.all([first, again, direct, outer, viaURL, viaRequest].map(r => r.text()))];
+    }`,
+  });
+  const app = await import(Object.values(mapOf(html))[0]);
+  const signal = AbortSignal.timeout(10000);
+  const [effects, ...bodies] = await app.load(true, integrity, signal);
+  assert.deepEqual(effects, ["url", "options"]);
+  assert.equal(bodies.length, 6);
+  for (const body of bodies) assert.equal(body, model);
+  assert.equal(result.assetCount, 2, "integrity-checked bodies do not recursively consume sidecars");
+  await assert.rejects(app.load(false, "sha256-" + Buffer.alloc(32).toString("base64"), signal), TypeError);
+});
+
+test("module-relative requests require native GET ownership before packing", () => {
+  const url = "new URL('./body.bin',import.meta.url)";
+  for (const source of [
+    `fetch(${url},{method:'POST', signal});`,
+    `fetch(new Request(${url},options),{signal});`,
+    `const request=new Request(${url}); observe(request); fetch(request,{signal});`,
+    `const model=${url}; model.pathname='other'; fetch(model,{integrity, signal});`,
+    `const model=${url}; useModel(model); fetch(model,{integrity, signal});`,
+    `import './shim.js'; fetch(${url},{signal});`,
+  ]) {
+    assert.throws(() => build({"index.html": '<script type="module" src="main.js"></script>',
+      "main.js": source, "body.bin": "data", "shim.js": "globalThis.fetch=shim;"}), {code: "FETCH_URL"});
+  }
+});
+
 test("CSP hashes cover the final parser-visible scripts and styles without changing the host policy", () => {
   const {html, result} = build({
     "index.html": '<head><style>p{background:url("a.png")}</style></head>' +

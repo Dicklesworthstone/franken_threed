@@ -32,9 +32,9 @@ export function analyzeDocumentFetch(source, {sourceType = 'module', resolveImpo
   const host = node => node?.type === 'Identifier' && hosts.has(node.name) && !bound(node, node.name);
   const native = (node, name) => node?.type === 'Identifier' && node.name === name && !bound(node, name) ||
     node?.type === 'MemberExpression' && host(node.object) && property(node) === name;
-  // Const Request ownership and conservative native-mutator aliases share the
+  // Const Request/URL ownership and conservative native-mutator aliases share the
   // same lexical lookup. Mutable bindings are followed only to find possible
-  // host writes; they never establish private Request ownership.
+  // host writes; they never establish private ownership.
   const scopes = new WeakMap(), bindings = [], origins = new Map(), owners = new Map();
   const lexical = new Set(['Program', 'BlockStatement', 'StaticBlock', 'SwitchStatement',
     'ForStatement', 'ForInStatement', 'ForOfStatement']);
@@ -140,11 +140,11 @@ export function analyzeDocumentFetch(source, {sourceType = 'module', resolveImpo
       if (binding) binding.exported = true;
     }
   }
-  function requestOrigin(node) {
+  function resourceOrigin(node) {
     const seen = new Set();
     for (let count = 0; count < 64; count++) {
       node = tail(node);
-      if (node?.type === 'NewExpression' && native(node.callee, 'Request')) return node;
+      if (node?.type === 'NewExpression' && (native(node.callee, 'Request') || native(node.callee, 'URL'))) return node;
       if (node?.type !== 'Identifier') return null;
       const binding = bindingOf(node);
       if (binding?.kind !== 'const' || seen.has(binding)) return null;
@@ -153,35 +153,42 @@ export function analyzeDocumentFetch(source, {sourceType = 'module', resolveImpo
     return null;
   }
   for (const binding of bindings) {
-    const request = requestOrigin(binding.declaration.init);
-    if (!request) continue;
-    origins.set(binding, request);
+    const resource = resourceOrigin(binding.declaration.init);
+    if (!resource) continue;
+    origins.set(binding, resource);
     // Classic top-level lexical names can be observed by later scripts, and
     // sloppy scripts can introduce additional bindings. Keep that host route.
-    if (!owners.has(request)) owners.set(request, {confined: ast.sourceType === 'module' && !directEval});
-    if (binding.exported) owners.get(request).confined = false;
+    if (!owners.has(resource)) owners.set(resource, {confined: ast.sourceType === 'module' && !directEval});
+    if (binding.exported) owners.get(resource).confined = false;
   }
   walk.full(ast, node => {
     // Assignment targets use Acorn's VariablePattern visitor, not Identifier.
     if (node.type !== 'Identifier') return;
-    const binding = bindingOf(node), request = origins.get(binding);
-    if (!request || node === binding.declaration.id) return;
+    const binding = bindingOf(node), resource = origins.get(binding);
+    if (!resource || node === binding.declaration.id) return;
     const parents = ancestors.get(node);
     let index = parents.length - 1, value = node;
     while (parents[index - 1]?.type === 'SequenceExpression' && parents[index - 1].expressions.at(-1) === value)
       value = parents[--index];
     const parent = parents[index - 1];
     if (parent?.type === 'VariableDeclarator' && parent.init === value && parent.id.type === 'Identifier' &&
-        origins.get(bindingOf(parent.id)) === request) return;
+        origins.get(bindingOf(parent.id)) === resource) return;
+    if (native(resource.callee, 'URL')) {
+      // Account for URL uses after the enclosing Request's consumers are
+      // known. A const binding alone does not make a URL immutable.
+      (owners.get(resource).uses ??= new Set()).add(node);
+      return;
+    }
     if (parent?.type === 'CallExpression' && native(parent.callee, 'fetch') && !parent.optional &&
         parent.arguments[0] === value && parent.arguments.length <= 2 && plainGet(parent.arguments[1])) return;
-    owners.get(request).confined = false;
+    owners.get(resource).confined = false;
   });
-  const sites = [], requestSites = [];
+  const sites = [], requestSites = [], moduleUrlSites = [];
   walk.simple(ast, {CallExpression(node) {
     if (!native(node.callee, 'fetch')) return;
     const input = tail(node.arguments[0]);
-    const request = requestOrigin(input);
+    const origin = resourceOrigin(input);
+    const request = origin && native(origin.callee, 'Request') ? origin : null;
     // Rewrite the constructor's URL only: Request creation, its options and
     // outer fetch overrides remain native, in their original evaluation order.
     const argument = request ? request.arguments[0] : node.arguments[0], classified = classify(argument);
@@ -197,8 +204,28 @@ export function analyzeDocumentFetch(source, {sourceType = 'module', resolveImpo
     // admitted requestSites still require a caller's separate URL proof.
     if (request) requestSites.push(site);
     if (candidates.length) sites.push(site);
+    // Keep module-relative operands out of document-base string resolution.
+    // The packer owns the URL rewrite, including any conditional selector.
+    const value = tail(argument);
+    const operand = value?.type === 'MemberExpression' && property(value) === 'href' ? tail(value.object) : value;
+    const url = operand === input ? origin : resourceOrigin(operand);
+    if (!url || !native(url.callee, 'URL')) return;
+    const base = url.arguments[1];
+    if (base?.type !== 'MemberExpression' || base.object.type !== 'MetaProperty' || property(base) !== 'url') return;
+    const integrity = [node, request].some(call => tail(call?.arguments[1])?.properties?.some(
+      p => (p.key?.name ?? p.key?.value) === 'integrity'));
+    owners.get(url)?.uses?.delete(operand);
+    moduleUrlSites.push({...site, url, integrity});
   }});
-  return {sites, requestSites, hostMutated, requestMutated};
+  for (const site of moduleUrlSites) {
+    const owner = owners.get(site.url);
+    // Never switch a shared loader URL to raw bytes behind another consumer.
+    if (site.integrity && owner && (!owner.confined || owner.uses?.size)) {
+      site.admitted = false;
+      site.reason = 'url-escape';
+    }
+  }
+  return {sites, requestSites, moduleUrlSites, hostMutated, requestMutated};
 }
 
 /** Copy responses at the document's original paths, never their importing
