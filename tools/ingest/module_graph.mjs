@@ -168,12 +168,30 @@ export async function buildModuleGraph(entryPath, options = {}) {
     });
   }
 
+  // Kernel selection runs before Rollup. Use the same private IDs and sources
+  // for direct diagnostic imports and for the adapters' own relative imports.
+  // Keep them distinct from ordinary application files with the same names.
+  const runtime = options._numericRuntime;
+  const runtimeIds = new Map();
+  function resolveRequest(specifier, from, span, allowCommonJS = true) {
+    const importer = runtimeIds.get(from);
+    if (runtime && (importer || specifier.startsWith("\0"))) {
+      const id = runtime.resolveId(specifier, importer);
+      if (id) {
+        const url = runtime.graphUrl(id);
+        runtimeIds.set(url, id);
+        return url;
+      }
+    }
+    return resolveModuleSpecifier(specifier, from, importMap, {
+      target, mapBaseUrl, documentRoot, _moduleSources: moduleSources,
+      packageRootUrl: options.packageRootUrl, span, allowCommonJS,
+    });
+  }
   const importedStrings = createImportedStringResolver({
     readModule: url => url.startsWith('file:') && !['.json', '.css'].includes(path.extname(urlToFilePath(url)).toLowerCase()) &&
       commonjsFormat(url, moduleSources) === 'module' ? moduleSources.read(url).code : null,
-    resolveModule: (specifier, from) => resolveModuleSpecifier(specifier, from, importMap, {
-      target, mapBaseUrl, documentRoot, _moduleSources: moduleSources, packageRootUrl: options.packageRootUrl,
-    }),
+    resolveModule: (specifier, from) => resolveRequest(specifier, from, undefined, false),
   });
 
   // Process module queue
@@ -198,13 +216,17 @@ export async function buildModuleGraph(entryPath, options = {}) {
     // Keep the requested module type separate from the resource's format.
     // An untyped JSON import must still reach the host's missing-attribute
     // error, rather than a JavaScript frontend or eager syntax failure here.
-    const nativeResource = ["json", "css"].includes(moduleType) || (!item.isInline &&
+    const runtimeId = runtimeIds.get(sourceUrl);
+    const nativeResource = ["json", "css"].includes(moduleType) || (!item.isInline && !runtimeId &&
       [".json", ".css"].includes(path.extname(urlToFilePath(sourceUrl)).toLowerCase()));
 
     let sourceCode;
     let sourcePath = null;
 
-    if (item.isInline) {
+    if (runtimeId) {
+      sourceCode = runtime.load(runtimeId);
+      sourcePath = sourceUrl;
+    } else if (item.isInline) {
       sourceCode = moduleSources.read(sourceUrl, {source: item.inlineContent}).code;
       sourcePath = resolvedEntryAbs;
     } else {
@@ -243,7 +265,7 @@ export async function buildModuleGraph(entryPath, options = {}) {
 
     // Native JSON/CSS is data, not executable JavaScript. Keep even invalid lazy
     // input unparsed: its rejection belongs to the original import() boundary.
-    const sourceFormat = !nativeResource ? commonjsFormat(sourceUrl, moduleSources, {inline: item.isInline}) : 'module';
+    const sourceFormat = !nativeResource && !runtimeId ? commonjsFormat(sourceUrl, moduleSources, {inline: item.isInline}) : 'module';
     const commonJS = sourceFormat !== 'module';
     const analysis = analyzeModuleAst(nativeResource || commonJS ? "" : sourceCode, sourceUrl,
       item.offsets || {}, null, importedStrings(resolutionBaseUrl));
@@ -268,15 +290,7 @@ export async function buildModuleGraph(entryPath, options = {}) {
     const resolvedStaticImports = [];
     for (const imp of staticRequests) {
       const targetType = imp.module_type ?? "javascript";
-      const resolvedUrl = resolveModuleSpecifier(imp.specifier, resolutionBaseUrl, importMap, {
-        target,
-        mapBaseUrl,
-        documentRoot,
-        _moduleSources: moduleSources,
-        allowCommonJS: true,
-        packageRootUrl: options.packageRootUrl,
-        span: imp.sourceSpan,
-      });
+      const resolvedUrl = resolveRequest(imp.specifier, resolutionBaseUrl, imp.sourceSpan);
       const resolvedTarget = moduleIdentity(resolvedUrl, targetType);
 
       resolvedStaticImports.push({
@@ -321,15 +335,7 @@ export async function buildModuleGraph(entryPath, options = {}) {
         let resolvedTarget = null;
         let resolvedUrl = null;
         try {
-          resolvedUrl = resolveModuleSpecifier(dyn.specifier, resolutionBaseUrl, importMap, {
-            target,
-            mapBaseUrl,
-            documentRoot,
-            _moduleSources: moduleSources,
-            allowCommonJS: true,
-            packageRootUrl: options.packageRootUrl,
-            span: dyn.sourceSpan,
-          });
+          resolvedUrl = resolveRequest(dyn.specifier, resolutionBaseUrl, dyn.sourceSpan);
           resolvedTarget = moduleIdentity(resolvedUrl, targetType);
         } catch (err) {
           // If literal dynamic import cannot be resolved, mark unresolved with error
@@ -380,15 +386,7 @@ export async function buildModuleGraph(entryPath, options = {}) {
 
         for (const cand of candidates) {
           try {
-            const resolvedUrl = resolveModuleSpecifier(cand, resolutionBaseUrl, importMap, {
-              target,
-              mapBaseUrl,
-              documentRoot,
-              _moduleSources: moduleSources,
-              allowCommonJS: true,
-              packageRootUrl: options.packageRootUrl,
-              span: dyn.sourceSpan,
-            });
+            const resolvedUrl = resolveRequest(cand, resolutionBaseUrl, dyn.sourceSpan);
             const resolvedTarget = moduleIdentity(resolvedUrl, targetType);
             resolvedTargets.push({
               specifier: cand,

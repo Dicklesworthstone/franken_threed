@@ -4,10 +4,80 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
-import { inferReachableLibraryKernels } from "./build_application.mjs";
+import { buildApplication, inferReachableLibraryKernels } from "./build_application.mjs";
 import { numericApplicationSettings } from "./numeric_specialization.mjs";
 import { numericKernelRollupPlugin } from "./numeric_rollup.mjs";
 import { marchingCubesRollupPlugin } from "./marching_cubes_rollup.mjs";
+
+test("numeric graph and emitted ESM share private adapters without admitting unknown IDs", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "f3d-kernel-graph-"));
+  const entry = path.join(dir, "entry.mjs");
+  const adapter = "\0f3d-marching-cubes-adapter";
+  const matrix = "\0f3d-matrix-multiply-adapter";
+  const local = path.join(dir, "numeric_kernel_runtime.mjs");
+  fs.writeFileSync(local, "export const owner = 'application';");
+  fs.writeFileSync(entry, `
+    export { marchingCubesDiagnostics as read } from ${JSON.stringify(adapter)};
+    export const lazy = () => import(${JSON.stringify(matrix)});
+    export const pick = flag => import(flag ? ${JSON.stringify(matrix)} : "./numeric_kernel_runtime.mjs");
+  `);
+  const transformed = new Set();
+  const built = await buildApplication(entry, path.join(dir, "out"), {
+    specializeNumeric: true, includeGraph: true,
+    transformModule(_code, {url}) { transformed.add(url); },
+  });
+  const modules = built.moduleGraph.modules;
+  const root = modules[pathToFileURL(entry).href];
+  const [direct] = root.static_imports, [lazy, pick] = root.dynamic_imports;
+  assert.equal(direct.is_reexport, true);
+  assert.equal(lazy.claims_closure, true);
+  assert.equal(pick.claims_closure, true);
+  assert.equal(pick.resolved_targets.length, 2);
+  const runtime = edge => modules[edge.resolved_id].static_imports
+    .find(imp => imp.specifier === "./numeric_kernel_runtime.mjs").resolved_id;
+  assert.equal(runtime(direct), runtime(lazy));
+  assert.ok(modules[runtime(direct)]);
+  assert.deepEqual(transformed, new Set([root.source_url, pathToFileURL(local).href]));
+  const enabled = inferReachableLibraryKernels(built.moduleGraph, entry, {
+    read: url => ({code: fs.readFileSync(new URL(url), "utf8")}),
+  });
+  assert.ok(enabled.has("marchingCubes"));
+  assert.ok(!enabled.has("geometryBounds"));
+  const api = await import(pathToFileURL(path.join(built.outDir, built.entryFiles[0])));
+  assert.equal(api.read({}).initialized, false);
+  assert.equal((await api.lazy()).matrixMultiplyDiagnostics({}).wasmCalls, 0);
+  assert.equal(await api.pick(true), await api.lazy());
+  assert.equal((await api.pick(false)).owner, "application");
+
+  const invalid = {code: "ERR_INVALID_MODULE_SPECIFIER"};
+  await assert.rejects(buildApplication(entry, path.join(dir, "plain"), {includeGraph: true}), invalid);
+  const unknown = path.join(dir, "unknown.mjs");
+  fs.writeFileSync(unknown, `import ${JSON.stringify("\0f3d-unknown-adapter")};`);
+  await assert.rejects(buildApplication(unknown, path.join(dir, "bad"), {specializeNumeric: true}), invalid);
+});
+
+test("ordinary attribute and interpolation calls select their pinned kernels without diagnostic imports", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "f3d-kernel-calls-"));
+  const entry = path.join(dir, "entry.mjs");
+  fs.writeFileSync(entry, `
+    import {Float32BufferAttribute, Matrix3, LinearInterpolant as Sample} from "three";
+    const attribute = new Float32BufferAttribute([1, 2, 3], 3);
+    attribute.applyMatrix3(new Matrix3().set(2,0,0, 0,3,0, 0,0,4));
+    export const values = Array.from(attribute.array);
+    export const sample = new Sample(new Float32Array([0,1]), new Float32Array([1,5]), 1).evaluate(.5)[0];
+  `);
+  const built = await buildApplication(entry, path.join(dir, "out"), {
+    specializeNumeric: true, packageRootUrl: new URL("../../upstream/three.js/", import.meta.url).href,
+  });
+  const families = built.numericSpecialization.libraryKernels;
+  assert.equal(families.geometryTransforms.compiledModules, 1);
+  assert.equal(families.animationInterpolants.compiledModules, 1);
+  assert.equal(families.geometryTangents.compiledModules, 0);
+  assert.equal(families.geometryNormals.compiledModules, 0);
+  const api = await import(pathToFileURL(path.join(built.outDir, built.entryFiles[0])));
+  assert.deepEqual(api.values, [2, 6, 12]);
+  assert.equal(api.sample, 3);
+});
 
 test("numericApplicationSettings validates includeLibraryChunks option", () => {
   const def = numericApplicationSettings({});

@@ -47,6 +47,7 @@ import {
 } from "./html_parser.mjs";
 import { normalizeSpecifierKey, resolveModuleSpecifier, urlToFilePath, withCanonicalPackageRoot } from "./resolver.mjs";
 import { buildModuleGraph } from "./module_graph.mjs";
+import { numericRuntimeModules } from "./marching_cubes_rollup.mjs";
 import { IngestionParseError } from "./types.mjs";
 import { moduleSourcesFor } from "./module_sources.mjs";
 import { assertUnbundledModule, commonjsFormat } from "./commonjs_modules.mjs";
@@ -956,6 +957,7 @@ export async function buildApplication(entryPath, outDir, options = {}) {
   let moduleGraphPromise;
   const getModuleGraph = () => moduleGraphPromise ??= buildModuleGraph(resolvedEntryAbs, {
     target, documentRoot, _moduleSources: moduleSources, packageRootUrl: options.packageRootUrl,
+    _numericRuntime: options.specializeNumeric ? numericRuntimeModules : null,
   });
   if (options.includeGraph) await getModuleGraph();
   let nativeMapRouting = false;
@@ -1908,11 +1910,11 @@ const LIBRARY_KERNEL_TRIGGERS = [
   ["geometryNormals", /\b(?:computeVertexNormals|normalizeNormals)\b/],
   ["geometryTangents", /\bcomputeTangents\b/],
   ["geometryBounds", /\b(?:computeBoundingBox|computeBoundingSphere)\b/],
-  ["geometryTransforms", /\b(?:applyMatrix4|applyQuaternion|BufferGeometryUtils|mergeGeometries)\b/],
+  ["geometryTransforms", /\b(?:applyMatrix[34]|applyNormalMatrix|transformDirection|applyQuaternion|BufferGeometryUtils|mergeGeometries)\b/],
   ["instancedMatrixUpdates", /\b(?:InstancedMesh|setMatrixAt|instanceMatrix)\b/],
   ["skeletonUpdates", /\b(?:Skeleton|SkinnedMesh|Bone|GLTFLoader|FBXLoader|ColladaLoader)\b/],
   ["skinnedBounds", /\bSkinnedMesh\b/],
-  ["animationInterpolants", /\b(?:AnimationMixer|AnimationClip|KeyframeTrack|Interpolant|GLTFLoader|FBXLoader|USDZLoader)\b/],
+  ["animationInterpolants", /\b(?:AnimationMixer|AnimationClip|(?:Number|Vector|Color|Quaternion)?KeyframeTrack|(?:Linear|Cubic|Bezier|QuaternionLinear)?Interpolant|GLTFLoader|FBXLoader|USDZLoader)\b/],
   ["propertyMixers", /\b(?:AnimationMixer|PropertyMixer|KeyframeTrack|GLTFLoader|FBXLoader)\b/],
 ];
 
@@ -1937,6 +1939,8 @@ export function inferReachableLibraryKernels(graph, entryAbs, moduleSources, doc
     }
   }
   for (const id of Object.keys(graph.modules || {})) {
+    const requested = numericRuntimeModules.kernelForUrl(id);
+    if (requested) enabled.add(requested);
     if (!id.startsWith("file:") || MONOLITHIC_THREE_BUILD_RE.test(id)) continue;
     let source = "";
     try {

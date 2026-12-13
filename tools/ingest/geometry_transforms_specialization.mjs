@@ -3,7 +3,7 @@
  * only the guarded numeric loop executes in native Wasm. */
 import {sourceBlob} from './marching_cubes_specialization.mjs';
 import {normalClasses,normalMethod,deriveAttributeDenormalizers,deriveAttributeNormalizers} from './geometry_normals_compile.mjs';
-import {geometryNormalSourceRole} from './geometry_normals_specialization.mjs';
+import {addNumericAllocations,geometryNormalSourceRole} from './geometry_normals_specialization.mjs';
 import {compileNumericKernel} from './numeric_kernel.mjs';
 
 const methods=['applyMatrix4','applyMatrix3','applyNormalMatrix','transformDirection'];
@@ -152,15 +152,7 @@ export function specializeGeometryTransforms(source,{runtimeModule,objectsModule
     imports.push(`import {registerGeometryTransformVector as ${register}} from ${JSON.stringify(runtimeModule)};`);
     tail.push(`${register}(Vector3);`);
   }
-  if(['core','interleaved-attributes','interleaved-buffer'].includes(role)) {
-    const allocation=fresh(source,'interleaved_allocation');
-    imports.push(`import {registerNumericObject as ${allocation}} from ${JSON.stringify(objectsModule)};`);
-    for(const name of role==='core'?['InterleavedBuffer','InterleavedBufferAttribute']:
-      [role==='interleaved-buffer'?'InterleavedBuffer':'InterleavedBufferAttribute']) {
-      const ctor=normalMethod(classes.get(name),'constructor');
-      edits.push({start:ctor.body.start+1,end:ctor.body.start+1,text:`\n${allocation}(this);\n`});
-    }
-  }
+  addNumericAllocations(source,role,objectsModule,edits,imports);
   for(const className of role==='core'?['BufferAttribute','InterleavedBufferAttribute']:
     role==='attributes'?['BufferAttribute']:role==='interleaved-attributes'?['InterleavedBufferAttribute']:[]) {
     if(role==='core')vectorSource=source;

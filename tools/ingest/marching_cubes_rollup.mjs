@@ -1,9 +1,9 @@
 /** Opt-in library-kernel recognition in the real Rollup module graph. */
 import fs from 'node:fs';
 import {withNormalClassIndex} from './geometry_normals_compile.mjs';
-import {specializeMarchingCubesModule,specializeMarchingCubesBase} from './marching_cubes_specialization.mjs';
+import {EVENT_DISPATCHER_SOURCE_BLOB,sourceBlob,specializeMarchingCubesModule,specializeMarchingCubesBase} from './marching_cubes_specialization.mjs';
 import {specializeMarchingCubesBallLoops} from './marching_cubes_ball_loops.mjs';
-import {geometryNormalSourceRole,specializeGeometryNormals} from './geometry_normals_specialization.mjs';
+import {addNumericAllocations,geometryNormalSourceRole,specializeGeometryNormals} from './geometry_normals_specialization.mjs';
 import {specializeMatrixMultiply} from './matrix_multiply_specialization.mjs';
 import {specializeTransformBatch,transformBatchSourceRole} from './transform_batch_specialization.mjs';
 import {specializeEulerUpdateBase,specializeEulerUpdateLoops} from './euler_update_specialization.mjs';
@@ -30,6 +30,67 @@ const PROPERTY_MIXER='\0f3d-property-mixer-adapter';
 const SKELETON='\0f3d-skeleton-update-adapter';
 const SKIN_BOUNDS='\0f3d-skinned-bounds-adapter';
 
+// One closed set for pre-bundle analysis, Rollup and explicit adapter imports.
+// Only compiler-owned importers may resolve these relative helper filenames.
+const runtimeFiles = new Map(), runtimeIds = new Map(), runtimeKernels = new Map();
+const graphUrl = id => 'f3d-internal:/' + id.slice(1);
+for (const [id, file, family] of [
+  [RUNTIME, './numeric_kernel_runtime.mjs'],
+  [OBJECTS, './numeric_objects.mjs'],
+  [ADAPTER, './marching_cubes_adapter.mjs', 'marchingCubes'],
+  [NORMALS, './geometry_normals_adapter.mjs', 'geometryNormals'],
+  [MATRICES, './matrix_multiply_adapter.mjs', 'matrixMultiplication'],
+  [TRANSFORMS, './transform_batch_adapter.mjs', 'transformBatches'],
+  [ATTRIBUTE_TRANSFORMS, './geometry_transforms_adapter.mjs', 'geometryTransforms'],
+  [EULER_UPDATES, './euler_update_adapter.mjs', 'eulerUpdates'],
+  [INSTANCE_UPDATES, './instanced_matrix_update_adapter.mjs', 'instancedMatrixUpdates'],
+  [QUATERNIONS, './quaternion_flat_adapter.mjs', 'quaternionFlat'],
+  [BOUNDS, './geometry_bounds_adapter.mjs', 'geometryBounds'],
+  [TANGENTS, './geometry_tangents_adapter.mjs', 'geometryTangents'],
+  [INTERPOLANTS, './animation_interpolants_adapter.mjs', 'animationInterpolants'],
+  [PROPERTY_MIXER, './property_mixer_adapter.mjs', 'propertyMixers'],
+  [SKELETON, './skeleton_update_adapter.mjs', 'skeletonUpdates'],
+  [SKIN_BOUNDS, './skinned_bounds_adapter.mjs', 'skinnedBounds'],
+]) {
+  runtimeFiles.set(id, new URL(file, import.meta.url));
+  runtimeIds.set(file, id);
+  if (family) runtimeKernels.set(graphUrl(id), family);
+}
+export const numericRuntimeModules = Object.freeze({
+  graphUrl,
+  kernelForUrl: url => runtimeKernels.get(url),
+  resolveId(source, importer) {
+    if (runtimeFiles.has(source)) return source;
+    return runtimeFiles.has(importer) ? runtimeIds.get(source) ?? null : null;
+  },
+  load(id) {
+    const file = runtimeFiles.get(id);
+    return file ? fs.readFileSync(file, 'utf8') : null;
+  },
+});
+
+// A source-pinned base allocation is the guard against proxies and replacement
+// superclasses. Keep it even when pruning the algorithm that also uses it.
+// Register each constructor once, independently of the number of consumers.
+function addAllocationWitnesses(code, enabled, edits, headers) {
+  const scene = enabled('transformBatches') || enabled('eulerUpdates') || enabled('instancedMatrixUpdates');
+  const attributes = enabled('geometryNormals') || enabled('geometryTransforms') ||
+    enabled('geometryBounds') || enabled('geometryTangents');
+  const skin = enabled('skinnedBounds');
+  const dispatcher = (scene || attributes || skin) && !enabled('marchingCubes');
+  if (!(dispatcher && code.includes('class EventDispatcher') ||
+        attributes && code.includes('class InterleavedBuffer') ||
+        (attributes || skin) && code.includes('class Vector3') ||
+        skin && !enabled('geometryBounds') && code.includes('class Box3'))) return;
+  const box = skin && !enabled('geometryBounds');
+  let role = geometryNormalSourceRole(code);
+  if (!role && dispatcher && sourceBlob(code) === EVENT_DISPATCHER_SOURCE_BLOB) role = 'dispatcher';
+  if (!role && box && geometryBoundsSourceRole(code) === 'box') role = 'box';
+  addNumericAllocations(code,role,OBJECTS,edits,headers,{
+    dispatcher, vector:attributes || skin, interleaved:attributes, box,
+  });
+}
+
 /**
  * Place before generic URL resolvers so these private virtual IDs never become
  * user asset paths. Only source-pinned addon/base modules are transformed. All
@@ -51,44 +112,10 @@ export function marchingCubesRollupPlugin(options={}) {
   return {
     name:'f3d-marching-cubes',
     buildStart() {reports.length=0;ballLoopReports.length=0;normalReports.length=0;matrixReports.length=0;transformReports.length=0;attributeReports.length=0;eulerReports.length=0;instanceReports.length=0;quaternionReports.length=0;boundsReports.length=0;tangentReports.length=0;interpolantReports.length=0;propertyMixerReports.length=0;skeletonReports.length=0;skinBoundsReports.length=0;registrations=0;colorRegistrations=0;},
-    resolveId(source,importer) {
-      if(source===SKIN_BOUNDS)return source;
-      if(importer===SKIN_BOUNDS) {
-        const dependencies={'./numeric_kernel_runtime.mjs':RUNTIME,'./numeric_objects.mjs':OBJECTS,
-          './matrix_multiply_adapter.mjs':MATRICES,'./skeleton_update_adapter.mjs':SKELETON};
-        if(dependencies[source])return dependencies[source];
-      }
-      if ([ADAPTER,RUNTIME,NORMALS,OBJECTS,MATRICES,TRANSFORMS,ATTRIBUTE_TRANSFORMS,EULER_UPDATES,INSTANCE_UPDATES,QUATERNIONS,BOUNDS,TANGENTS,INTERPOLANTS,PROPERTY_MIXER,SKELETON].includes(source)) return source;
-      if ([ADAPTER,NORMALS,MATRICES,TRANSFORMS,ATTRIBUTE_TRANSFORMS,EULER_UPDATES,INSTANCE_UPDATES,QUATERNIONS,BOUNDS,TANGENTS,INTERPOLANTS,PROPERTY_MIXER,SKELETON].includes(importer) && source==='./numeric_kernel_runtime.mjs') return RUNTIME;
-      if ([TRANSFORMS,ATTRIBUTE_TRANSFORMS,EULER_UPDATES,INSTANCE_UPDATES,QUATERNIONS,BOUNDS,TANGENTS,INTERPOLANTS,PROPERTY_MIXER,SKELETON].includes(importer) && source==='./matrix_multiply_adapter.mjs') return MATRICES;
-      if (importer===EULER_UPDATES && source==='./transform_batch_adapter.mjs') return TRANSFORMS;
-      if (importer===INSTANCE_UPDATES && source==='./euler_update_adapter.mjs') return EULER_UPDATES;
-      if ([PROPERTY_MIXER,INTERPOLANTS].includes(importer) && source==='./quaternion_flat_adapter.mjs') return QUATERNIONS;
-      if ([ADAPTER,NORMALS,TRANSFORMS,EULER_UPDATES,ATTRIBUTE_TRANSFORMS,INSTANCE_UPDATES,BOUNDS,TANGENTS].includes(importer) && source==='./numeric_objects.mjs') return OBJECTS;
-      return null;
-    },
-    load(id) {
-      if(id===SKIN_BOUNDS)return fs.readFileSync(new URL('./skinned_bounds_adapter.mjs',import.meta.url),'utf8');
-      if (id===ADAPTER) return fs.readFileSync(new URL('./marching_cubes_adapter.mjs',import.meta.url),'utf8');
-      if (id===RUNTIME) return fs.readFileSync(new URL('./numeric_kernel_runtime.mjs',import.meta.url),'utf8');
-      if (id===NORMALS) return fs.readFileSync(new URL('./geometry_normals_adapter.mjs',import.meta.url),'utf8');
-      if (id===MATRICES) return fs.readFileSync(new URL('./matrix_multiply_adapter.mjs',import.meta.url),'utf8');
-      if (id===TRANSFORMS) return fs.readFileSync(new URL('./transform_batch_adapter.mjs',import.meta.url),'utf8');
-      if (id===ATTRIBUTE_TRANSFORMS) return fs.readFileSync(new URL('./geometry_transforms_adapter.mjs',import.meta.url),'utf8');
-      if (id===EULER_UPDATES) return fs.readFileSync(new URL('./euler_update_adapter.mjs',import.meta.url),'utf8');
-      if (id===INSTANCE_UPDATES) return fs.readFileSync(new URL('./instanced_matrix_update_adapter.mjs',import.meta.url),'utf8');
-      if (id===QUATERNIONS) return fs.readFileSync(new URL('./quaternion_flat_adapter.mjs',import.meta.url),'utf8');
-      if (id===BOUNDS) return fs.readFileSync(new URL('./geometry_bounds_adapter.mjs',import.meta.url),'utf8');
-      if (id===TANGENTS) return fs.readFileSync(new URL('./geometry_tangents_adapter.mjs',import.meta.url),'utf8');
-      if (id===INTERPOLANTS) return fs.readFileSync(new URL('./animation_interpolants_adapter.mjs',import.meta.url),'utf8');
-      if (id===PROPERTY_MIXER) return fs.readFileSync(new URL('./property_mixer_adapter.mjs',import.meta.url),'utf8');
-      if (id===SKELETON) return fs.readFileSync(new URL('./skeleton_update_adapter.mjs',import.meta.url),'utf8');
-      if (id===OBJECTS) return fs.readFileSync(new URL('./numeric_objects.mjs',import.meta.url),'utf8');
-      return null;
-    },
+    resolveId: numericRuntimeModules.resolveId,
+    load: numericRuntimeModules.load,
     transform(code,id) {
-      if(id===SKIN_BOUNDS)return null;
-      if ([ADAPTER,RUNTIME,NORMALS,OBJECTS,MATRICES,TRANSFORMS,ATTRIBUTE_TRANSFORMS,EULER_UPDATES,INSTANCE_UPDATES,QUATERNIONS,BOUNDS,TANGENTS,INTERPOLANTS,PROPERTY_MIXER,SKELETON].includes(id) || typeof code!=='string') return null;
+      if (runtimeFiles.has(id) || typeof code!=='string') return null;
       // Cheap discovery only. Complete source hashes, never this spelling or
       // the application's filename, authorize the transformation below.
       if (kernelEnabled('marchingCubes') && code.includes('class MarchingCubes')) {
@@ -108,13 +135,14 @@ export function marchingCubesRollupPlugin(options={}) {
       }
       const normalCandidate=code.includes('class BufferGeometry') || code.includes('class BufferAttribute') || code.includes('class Vector3');
       const finish=(sources={})=>withNormalClassIndex(code,()=>{
+        addAllocationWitnesses(code,kernelEnabled,edits,headers);
         if(kernelEnabled('skinnedBounds') && ['SkinnedMesh','Mesh','Vector4','Sphere','Box3','Vector3','BufferAttribute','BufferGeometry'].some(name=>code.includes('class '+name))) {
           const skinned=specializeSkinnedBounds(code,{...sources,runtimeModule:SKIN_BOUNDS,maxMemoryPages,maxIterations});
           if(skinned.report)skinBoundsReports.push({id,...skinned.report});
           if(skinned.changed){edits.push(...skinned.edits);headers.push(skinned.header);tail+=skinned.tail;}
         }
         if(kernelEnabled('geometryNormals') && (normalCandidate || code.includes('class InterleavedBuffer'))) {
-          const normals=specializeGeometryNormals(code,{...sources,runtimeModule:NORMALS,objectsModule:OBJECTS,maxMemoryPages,maxIterations});
+          const normals=specializeGeometryNormals(code,{...sources,runtimeModule:NORMALS,maxMemoryPages,maxIterations});
           if(normals.report)normalReports.push({id,...normals.report});
           if(normals.changed){edits.push(...normals.edits);headers.push(normals.header);tail+=normals.tail;}
         }
@@ -171,7 +199,7 @@ export function marchingCubesRollupPlugin(options={}) {
           if(instance.changed){edits.push(...instance.edits);headers.push(instance.header);}
         }
         if(kernelEnabled('geometryTransforms') && (normalCandidate || code.includes('class Matrix3') || code.includes('class InterleavedBuffer'))) {
-          const attributes=specializeGeometryTransforms(code,{...sources,runtimeModule:ATTRIBUTE_TRANSFORMS,objectsModule:OBJECTS,maxMemoryPages,maxIterations});
+          const attributes=specializeGeometryTransforms(code,{...sources,runtimeModule:ATTRIBUTE_TRANSFORMS,maxMemoryPages,maxIterations});
           if(attributes.report)attributeReports.push({id,...attributes.report});
           if(attributes.changed){edits.push(...attributes.edits);headers.push(attributes.header);tail+=attributes.tail;}
         }

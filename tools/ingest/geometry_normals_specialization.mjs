@@ -15,21 +15,43 @@ export function geometryNormalSourceRole(source) {
 }
 const fresh=(source,name)=>{let candidate='__f3d_geometry_'+name;while(source.includes(candidate))candidate+='_';return candidate;};
 
+// Called only after matching the exact source role, before a derived class
+// or callback can substitute a proxy for the original allocation.
+export function addNumericAllocations(source,role,objectsModule,edits,headers,{
+  dispatcher=false,vector=true,interleaved=true,box=false,
+}={}) {
+  if(!objectsModule)return;
+  const names=[];
+  if(dispatcher && (role==='core' || role==='dispatcher'))names.push('EventDispatcher');
+  if(vector && (role==='core' || role==='vector'))names.push('Vector3');
+  if(interleaved && (role==='core' || role==='interleaved-buffer'))names.push('InterleavedBuffer');
+  if(interleaved && (role==='core' || role==='interleaved-attributes'))names.push('InterleavedBufferAttribute');
+  if(box && (role==='core' || role==='box'))names.push('Box3');
+  if(!names.length)return;
+  const classes=normalClasses(source),register=fresh(source,'allocation');
+  headers.push(`import {registerNumericObject as ${register}} from ${JSON.stringify(objectsModule)};\n`);
+  for(const name of names) {
+    const cls=classes.get(name),ctor=normalMethod(cls,'constructor');
+    if(cls.superClass || (name==='EventDispatcher'?ctor:!ctor))
+      throw new TypeError('Expected pinned base constructor for '+name);
+    const start=(ctor??cls).body.start+1,call=`${register}(this);`;
+    edits.push({start,end:start,text:ctor?`\n${call}\n`:`\nconstructor() { ${call} }\n`});
+  }
+}
+
 /** Return original-coordinate edits so independently pinned library transforms
  * can share one core module without weakening either source fingerprint. */
 export function specializeGeometryNormals(source,{runtimeModule,objectsModule,vectorSource,attributeSource,mathUtilsSource,
   maxMemoryPages=2048,maxIterations=100000000}={}) {
   const role=geometryNormalSourceRole(source);
   if(!role)return {changed:false,edits:[],header:'',tail:''};
-  const classes=normalClasses(source),edits=[],imports=[],tail=[],report={sourceBlob:sourceBlob(source),
+  const edits=[],imports=[],tail=[],report={sourceBlob:sourceBlob(source),
     upstreamCommit:'148ef33ecb6d2502ff796d4554abd1549c95d519',role,compiledMethods:[],accelerationClaim:false};
   const normalizationPinned=role==='core' || geometryNormalSourceRole(mathUtilsSource??'')==='math-utils';
   const normalizationProof=normalizationPinned?'()=>denormalize':'null';
   const registerVector=fresh(source,'register_vector'),registerAttributes=fresh(source,'register_attributes');
+  addNumericAllocations(source,role,objectsModule,edits,imports);
   if(role==='core' || role==='vector') {
-    const register=fresh(source,'allocation'),ctor=normalMethod(classes.get('Vector3'),'constructor');
-    edits.push({start:ctor.body.start+1,end:ctor.body.start+1,text:`\n${register}(this);\n`});
-    imports.push(`import {registerNumericObject as ${register}} from ${JSON.stringify(objectsModule)};`);
     imports.push(`import {registerGeometryNormalVector as ${registerVector}} from ${JSON.stringify(runtimeModule)};`);
     tail.push(`${registerVector}(Vector3);`);
   }
@@ -38,18 +60,9 @@ export function specializeGeometryNormals(source,{runtimeModule,objectsModule,ve
     tail.push(`${registerAttributes}(BufferAttribute,[Float32BufferAttribute,Uint16BufferAttribute,Uint32BufferAttribute,`+
       `Int8BufferAttribute,Uint8BufferAttribute,Uint8ClampedBufferAttribute,Int16BufferAttribute,Int32BufferAttribute],"contiguous",${normalizationProof});`);
   }
-  if(['core','interleaved-attributes','interleaved-buffer'].includes(role)) {
-    const register=fresh(source,'interleaved_allocation');
-    imports.push(`import {registerNumericObject as ${register}} from ${JSON.stringify(objectsModule)};`);
-    for(const name of role==='core'?['InterleavedBuffer','InterleavedBufferAttribute']:
-      [role==='interleaved-buffer'?'InterleavedBuffer':'InterleavedBufferAttribute']) {
-      const ctor=normalMethod(classes.get(name),'constructor');
-      edits.push({start:ctor.body.start+1,end:ctor.body.start+1,text:`\n${register}(this);\n`});
-    }
-    if(role!=='interleaved-buffer') {
-      if(role!=='core')imports.push(`import {registerGeometryNormalAttributes as ${registerAttributes}} from ${JSON.stringify(runtimeModule)};`);
-      tail.push(`${registerAttributes}(InterleavedBufferAttribute,[],"interleaved",${normalizationProof});`);
-    }
+  if(role==='core' || role==='interleaved-attributes') {
+    if(role!=='core')imports.push(`import {registerGeometryNormalAttributes as ${registerAttributes}} from ${JSON.stringify(runtimeModule)};`);
+    tail.push(`${registerAttributes}(InterleavedBufferAttribute,[],"interleaved",${normalizationProof});`);
   }
   if(role==='core' || role==='geometry') {
     if(role==='core'){vectorSource=source;attributeSource=source;mathUtilsSource=source;}

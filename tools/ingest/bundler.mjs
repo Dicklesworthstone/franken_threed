@@ -755,7 +755,10 @@ export function f3dRollupPlugin(options = {}) {
             const specifierMap = new Map();
 
             for (const cand of uniqueBranches) {
-              const resolvedUrl = resolveModuleSpecifier(cand, referrerUrl, importMap, {
+              // Literal adapters go through Rollup's resolveId. Finite choices
+              // need the same private ID when emitting a lazy chunk below.
+              const runtimeId = options._numericRuntime?.resolveId(cand, id);
+              const resolvedUrl = runtimeId ?? resolveModuleSpecifier(cand, referrerUrl, importMap, {
                 target,
                 mapBaseUrl,
                 documentRoot,
@@ -766,19 +769,20 @@ export function f3dRollupPlugin(options = {}) {
               // Untyped data modules also need an opaque native import expression:
               // Rollup otherwise merges its attributes with a typed import of
               // the same external asset and suppresses the host's error.
+              const extension = runtimeId || isExternalUrl(resolvedUrl) ? "" : path.extname(urlToFilePath(resolvedUrl)).toLowerCase();
               if (classified.classification === "literal" && !node.options && !["json", "css"].includes(moduleType) &&
-                  (isExternalUrl(resolvedUrl) || ![".json", ".css"].includes(path.extname(urlToFilePath(resolvedUrl)).toLowerCase())))
+                  ![".json", ".css"].includes(extension))
                 return;
 
               if (retainedModuleUrls.has(resolvedUrl)) {
                 specifierMap.set(cand, JSON.stringify(retainedModuleUrls.get(resolvedUrl)));
               } else if (isExternalUrl(resolvedUrl)) {
                 specifierMap.set(cand, JSON.stringify(resolvedUrl));
-              } else if (moduleType === "css") {
+              } else if (!runtimeId && moduleType === "css") {
                 specifierMap.set(cand, JSON.stringify(emitCssModule(this, resolvedUrl)));
-              } else if (moduleType === "json" || path.extname(urlToFilePath(resolvedUrl)).toLowerCase() === ".json") {
+              } else if (!runtimeId && (moduleType === "json" || extension === ".json")) {
                 specifierMap.set(cand, JSON.stringify(emitJsonModule(this, resolvedUrl)));
-              } else if (path.extname(urlToFilePath(resolvedUrl)).toLowerCase() === ".css") {
+              } else if (extension === ".css") {
                 specifierMap.set(cand, JSON.stringify(emitCssModule(this, resolvedUrl, moduleType === "unknown")));
               } else {
                 let chunkRefId = emittedChunksByUrl.get(resolvedUrl);
@@ -1233,6 +1237,7 @@ export async function bundleWithRollup(entryPath, options = {}) {
         f3dRollupPlugin({
           target,
           soleModuleScript,
+          _numericRuntime: marchingPlugin,
           entryUrls: new Set(orderedEntryIds),
           _moduleSources: moduleSources,
           _resourceSourceSnapshots: resourceSourceSnapshots,

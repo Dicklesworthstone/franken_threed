@@ -110,7 +110,7 @@ test('double-sided transparent native draws keep source order and upload matrice
   f.mesh.instanceMatrix.needsUpdate=true;const before=f.d.writes.length;b.render(f.camera,frame());const draws=f.d.snapshots.at(-1);
   assert.deepEqual(draws.map(x=>x.args[1]),[3,3]);assert.deepEqual(draws.map(x=>x.pipeline.primitive.cullMode),['front','back']);
   const matrix=attribute(draws[0],5);assert.equal(f.d.writes.slice(before).filter(x=>x.buffer===matrix).length,1);
-  assert.equal(f.material.version,version+2);assert.equal(f.material.side,T.DoubleSide);
+  assert.equal(f.material.version,version);assert.equal(f.material.side,T.DoubleSide);
   assert.equal(b.diagnostics.sourceDraws,1);assert.equal(b.diagnostics.logicalDraws,2);await b.whenIdle();b.dispose();
 });
 
@@ -201,7 +201,7 @@ test('unsupported native morph/divisor/storage/callback inputs fail before any G
 test('native layouts changing during pipeline waits cannot publish stale registrations',async()=>{
   const f=fixture(),b=await create(f),original=f.d.createRenderPipelineAsync,waiting=[];
   f.mesh.setColorAt(0,new T.Color());f.d.createRenderPipelineAsync=desc=>new Promise(resolve=>waiting.push(()=>resolve(original(desc))));
-  const pending=b.prepare();assert.ok(waiting.length);f.mesh.instanceColor=null;waiting.forEach(resolve=>resolve());
+  const pending=b.prepare();await tick();assert.ok(waiting.length);f.mesh.instanceColor=null;waiting.forEach(resolve=>resolve());
   await assert.rejects(pending,{code:'THREE_SCENE_CHANGED'});assert.equal(b.diagnostics.prepareVersion,1);
   f.d.createRenderPipelineAsync=original;await b.prepare();b.render(f.camera,frame());assert.doesNotMatch(f.d.snapshots.at(-1)[0].pipeline.vertex.module.code,/instance_color/);
   await b.whenIdle();b.dispose();
@@ -210,7 +210,7 @@ test('native layouts changing during pipeline waits cannot publish stale registr
 test('native data/count changes while pipelines wait publish current data without new logical draws',async()=>{
   const f=fixture(),b=await create(f),original=f.d.createRenderPipelineAsync,waiting=[];
   f.mesh.setColorAt(0,new T.Color());f.d.createRenderPipelineAsync=desc=>new Promise(resolve=>waiting.push(()=>resolve(original(desc))));
-  const pending=b.prepare();assert.ok(waiting.length);
+  const pending=b.prepare();await tick();assert.ok(waiting.length);
   f.mesh.instanceMatrix.array[12]=.5;f.mesh.instanceMatrix.needsUpdate=true;f.mesh.count=2;waiting.forEach(resolve=>resolve());
   await pending;b.render(f.camera,frame());const draw=f.d.snapshots.at(-1)[0];assert.equal(words(draw,attribute(draw,5))[12],.5);assert.equal(draw.args[1],2);
   await b.whenIdle();b.dispose();
@@ -219,7 +219,7 @@ test('native data/count changes while pipelines wait publish current data withou
 test('disposal during native preparation blocks late publication and frees all owned residency',async()=>{
   const f=fixture(),b=await create(f),waiting=[];
   f.mesh.setColorAt(0,new T.Color());f.d.createRenderPipelineAsync=desc=>new Promise(resolve=>waiting.push(()=>resolve(desc)));
-  const pending=b.prepare();assert.ok(waiting.length);b.dispose();await assert.rejects(pending,{code:'THREE_SCENE_DISPOSED'});
+  const pending=b.prepare();await tick();assert.ok(waiting.length);b.dispose();await assert.rejects(pending,{code:'THREE_SCENE_DISPOSED'});
   assert.ok(f.d.buffers.every(x=>x.destroyed));waiting.forEach(resolve=>resolve());await tick();assert.equal(b.diagnostics.materialBindings,0);
   assert.equal(b.diagnostics.instanceBytes,0);assert.equal(f.mesh.instanceMatrix.count,3);
 });
@@ -255,7 +255,7 @@ test('compiled pinned Wasm MarchingCubes geometry reaches native source instance
   const dir=await fs.mkdtemp(path.join(os.tmpdir(),'f3d-native-cubes-')),entry=path.join(dir,'entry.mjs');
   await fs.writeFile(entry,`export * from 'three';\nexport {MarchingCubes} from 'three/addons/objects/MarchingCubes.js';\nexport {marchingCubesDiagnostics as diagnostics} from ${JSON.stringify('\0f3d-marching-cubes-adapter')};\n`);
   const built=await buildApplication(entry,path.join(dir,'built'),{packageRootUrl:pathToFileURL(path.resolve(root)+path.sep).href,specializeNumeric:true});
-  await fs.writeFile(path.join(built.outDir,'package.json'),' {"type":"module"} ',{flag:'wx'});
+  assert.equal(JSON.parse(await fs.readFile(path.join(built.outDir,'package.json'),'utf8')).type,'module');
   const S=await import(pathToFileURL(path.join(built.outDir,built.entryFiles[0]))),material=new S.MeshPhongMaterial();
   const effect=new S.MarchingCubes(8,material,false,false,2000),scene=new S.Scene(),camera=new S.PerspectiveCamera(60,1,.1,100);camera.position.z=3;
   effect.addBall(.5,.5,.5,1.2,8);effect.update();const mesh=new S.InstancedMesh(effect.geometry,material,64);mesh.frustumCulled=false;

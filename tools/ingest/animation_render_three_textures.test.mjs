@@ -143,7 +143,7 @@ test('ordinary application builds execute compiled marching cubes with automatic
   const tmp=await fs.mkdtemp(path.join(os.tmpdir(),'f3d-textured-marching-'));t.after(()=>fs.rm(tmp,{recursive:true,force:true}));
   const entry=path.join(tmp,'main.mjs');await fs.writeFile(entry,`export * as THREE from 'three';\nexport {MarchingCubes} from 'three/addons/objects/MarchingCubes.js';\nexport {marchingCubesDiagnostics as diagnostics} from ${JSON.stringify('\0f3d-marching-cubes-adapter')};`);
   const built=await buildApplication(entry,path.join(tmp,'out'),{packageRootUrl:pathToFileURL(path.resolve(root)+path.sep).href,specializeNumeric:true});
-  await fs.writeFile(path.join(built.outDir,'package.json'),'{"type":"module"}');
+  assert.equal(JSON.parse(await fs.readFile(path.join(built.outDir,'package.json'),'utf8')).type,'module');
   const api=await import(pathToFileURL(path.join(built.outDir,built.entryFiles[0]))),S=api.THREE,d=textureDevice();
   const source=new S.Scene(),camera=new S.PerspectiveCamera(45,1,.1,100);camera.position.z=3;source.add(new S.AmbientLight(0xffffff,1));
   const map=new S.DataTexture(new Uint8Array(16).fill(180),2,2);map.needsUpdate=true;

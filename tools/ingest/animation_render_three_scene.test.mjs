@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
+import {setImmediate as tick} from 'node:timers/promises';
 import {createGpuThreeScene} from './three_scene.mjs';
 import {geometryDevice} from './fixtures/gpu_geometry_device.mjs';
 const T=await import(pathToFileURL(path.join(process.env.F3D_THREE_ROOT??path.resolve('upstream/three.js'),'build/three.core.js')));
@@ -18,7 +19,10 @@ function packets(d,submission=-1){
   for(const draw of d.snapshots.at(submission)){
     const binding=draw.groups.get(0),bytes=draw.contents.get(binding.group.entries[0].resource.buffer);
     for(let i=0;i<draw.args[1];i++){
-      const offset=binding.offsets.length?binding.offsets[0]:256*(draw.args[draw.indexed?4:3]+i);
+      // The 256-byte core is followed by Three lighting data and alignment
+      // padding. The storage binding declares one complete record as its minimum.
+      const stride=binding.group.layout.entries[0].buffer.minBindingSize;
+      const offset=binding.offsets.length?binding.offsets[0]:stride*(draw.args[draw.indexed?4:3]+i);
       out.push(new Float32Array(bytes.slice(offset,offset+256).buffer));
     }
   }
@@ -133,14 +137,15 @@ test('source LOD selection remains live after preparing all levels',async()=>{
   f.c.position.z=8;b.render(f.c,attachments());assert.deepEqual([...packets(f.d)[0].slice(16,19)],[0,0,1]);
   assert.equal(lod.getCurrentLevel(),1);assert.equal(b.diagnostics.materialBindings,2);await b.whenIdle();b.dispose();
 });
-test('transparent source ordering includes two-sided passes, explicit depth writes and public version effects',async()=>{
+test('native transparent ordering includes two-sided passes and explicit depth writes without changing material versions',async()=>{
   const f=fixture(new T.MeshBasicMaterial({transparent:true,side:T.DoubleSide,opacity:.5}));
   const far=new T.Mesh(f.g,new T.MeshBasicMaterial({transparent:true,color:0xff0000,opacity:.25}));far.position.z=-1;f.s.add(far);
   const initial=f.m.version,b=await create(f,{renderer:{maxDraws:4,instancing:true,renderBundles:true}});b.render(f.c,attachments());
   const draws=f.d.snapshots[0];assert.equal(draws.length,3);assert.deepEqual(packets(f.d).map(p=>p[19]),[.25,.5,.5]);
   assert.equal(draws[1].pipeline.primitive.cullMode,'front');assert.equal(draws[2].pipeline.primitive.cullMode,'back');
-  assert.ok(draws.every(d=>d.pipeline.depthStencil.depthWriteEnabled));assert.equal(f.m.side,T.DoubleSide);assert.equal(f.m.version,initial+2);
-  b.render(f.c,attachments());assert.equal(f.m.version,initial+4);assert.equal(b.diagnostics.bundles.reuses,1);await b.whenIdle();b.dispose();
+  // r186 common/Renderer.renderObject restores side without setting needsUpdate.
+  assert.ok(draws.every(d=>d.pipeline.depthStencil.depthWriteEnabled));assert.equal(f.m.side,T.DoubleSide);assert.equal(f.m.version,initial);
+  b.render(f.c,attachments());assert.equal(f.m.version,initial);assert.equal(b.diagnostics.bundles.reuses,1);await b.whenIdle();b.dispose();
 });
 test('override material changes drawing but not the source list partition/sort; allowOverride is retained',async()=>{
   const f=fixture(new T.MeshBasicMaterial({transparent:true})),opaque=new T.Mesh(f.g,new T.MeshBasicMaterial({color:0xff0000}));
@@ -181,7 +186,7 @@ test('material/map values and unsupported source paths reject before GPU allocat
     ()=>{const f=fixture();f.m.onBeforeCompile=()=>{};return f;},
     ()=>{const f=fixture();f.mesh.castShadow=true;return f;},
     ()=>{const f=fixture();f.s.fog=new T.Fog();return f;},
-    ()=>{const f=fixture();f.s.add(new T.Sprite());return f;},
+    ()=>{const f=fixture();f.s.add(new T.Sprite(new T.MeshBasicMaterial()));return f;},
   ];
   for(const [i,factory] of factories.entries()){const f=factory();await assert.rejects(create(f));assert.equal(f.d.buffers.length,0,`factory ${i}`);}
 });
@@ -194,14 +199,14 @@ test('aggregate geometry growth is rejected before allocations, even when existi
 test('source structure changes during a pipeline await cannot publish stale material bindings',async()=>{
   const f=fixture(),b=await create(f),original=f.d.createRenderPipelineAsync,waiting=[];
   f.d.createRenderPipelineAsync=desc=>new Promise(resolve=>waiting.push(()=>resolve(original(desc))));
-  f.m.flatShading=true;const pending=b.prepare();assert.ok(waiting.length);f.m.side=T.DoubleSide;waiting.forEach(resolve=>resolve());
+  f.m.flatShading=true;const pending=b.prepare();await tick();assert.ok(waiting.length);f.m.side=T.DoubleSide;waiting.forEach(resolve=>resolve());
   await assert.rejects(pending,{code:'THREE_SCENE_CHANGED'});assert.equal(b.diagnostics.prepareVersion,1);
   f.d.createRenderPipelineAsync=original;await b.prepare();b.render(f.c,attachments());assert.equal(b.diagnostics.prepareVersion,2);await b.whenIdle();b.dispose();
 });
 test('geometry layout changes during preparation are detected independently of geometry identity',async()=>{
   const f=fixture(),b=await create(f),original=f.d.createRenderPipelineAsync,waiting=[];
   f.d.createRenderPipelineAsync=desc=>new Promise(resolve=>waiting.push(()=>resolve(original(desc))));
-  f.m.flatShading=true;const pending=b.prepare();assert.ok(waiting.length);
+  f.m.flatShading=true;const pending=b.prepare();await tick();assert.ok(waiting.length);
   f.g.setAttribute('uv',new T.Float32BufferAttribute([0,0,1,0,0,1],2));waiting.forEach(resolve=>resolve());
   await assert.rejects(pending,{code:'THREE_SCENE_CHANGED'});assert.equal(b.diagnostics.prepareVersion,1);
   f.d.createRenderPipelineAsync=original;await b.prepare();b.render(f.c,attachments());await b.whenIdle();b.dispose();
@@ -243,7 +248,7 @@ export {MarchingCubes} from 'three/addons/objects/MarchingCubes.js';
 export {marchingCubesDiagnostics as diagnostics} from ${JSON.stringify('\0f3d-marching-cubes-adapter')};\n`);
   const packageRootUrl=pathToFileURL(path.resolve(process.env.F3D_THREE_ROOT??'upstream/three.js')+path.sep).href;
   const built=await buildApplication(entry,path.join(root,'built'),{packageRootUrl,specializeNumeric:true});
-  await fs.writeFile(path.join(built.outDir,'package.json'),' {"type":"module"} ',{flag:'wx'});
+  assert.equal(JSON.parse(await fs.readFile(path.join(built.outDir,'package.json'),'utf8')).type,'module');
   const source=await import(pathToFileURL(path.join(built.outDir,built.entryFiles[0])));
   const s=new source.Scene(),c=new source.PerspectiveCamera(60,1,.1,100),d=geometryDevice();c.position.z=3;
   const material=new source.MeshPhongMaterial(),effect=new source.MarchingCubes(8,material,false,false,2000);

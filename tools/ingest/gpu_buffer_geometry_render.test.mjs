@@ -120,7 +120,7 @@ test('ordinary compiled MarchingCubes runs Wasm fields/polygonization and reuses
 export {MeshStandardMaterial} from 'three';
 export {marchingCubesDiagnostics as diagnostics} from ${JSON.stringify('\0f3d-marching-cubes-adapter')};`);
   const built=await buildApplication(entry,path.join(temp,'built'),{packageRootUrl:pathToFileURL(path.resolve(root)+path.sep).href,specializeNumeric:true});
-  await fs.writeFile(path.join(built.outDir,'package.json'),'{"type":"module"}');
+  assert.equal(JSON.parse(await fs.readFile(path.join(built.outDir,'package.json'),'utf8')).type,'module');
   const api=await import(pathToFileURL(path.join(built.outDir,built.entryFiles[0])));
   const effect=new api.MarchingCubes(12,new api.MeshStandardMaterial(),true,true,1000),d=geometryDevice();
   const gpu=createGpuBufferGeometry(d,effect.geometry),r=await createGpuAnimationRenderer(d);
