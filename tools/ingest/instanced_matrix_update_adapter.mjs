@@ -21,7 +21,8 @@ const methods=['makeRotationFromEuler','multiply','premultiply','multiplyMatrice
 
 export function createInstancedMatrixKernel(base64,orders,maxMemoryPages,layout){
   const token=freeze({}),capacity=maxMemoryPages*65536/(layout.stride*8);
-  apply(set,records,[token,{base64,orders,layout,maxRows:capacity-capacity%1,classes:create(null),attempted:false,kernel:null,workspace:null}]);
+  apply(set,records,[token,{base64,orders,layout,maxRows:capacity-capacity%1,maxSharedRows:maxMemoryPages*512-1,
+    classes:create(null),attempted:false,kernel:null,workspace:null}]);
   return token;
 }
 export function registerInstancedMatrixClass(token,name,Class){
@@ -45,15 +46,15 @@ function method(object,key,cls){
   const value=descriptor(object,key)??descriptor(cls.proto,key);
   return !!value&&hasOwn(value,'value')&&typeof value.value==='function'&&value.value===cls.methods[key];
 }
-function input(record,mesh,speeds,rotation,scratch,reverse){
-  const count=data(mesh,'count');
-  if(!integer(count)||count<0||count>record.maxRows)return null;
+function input(record,mesh,operand,rotation,scratch,reverse,mode){
+  const shared=mode!=='euler',count=mode==='shared'?operand:data(mesh,'count');
+  if(!integer(count)||count<0||count>(shared?record.maxSharedRows:record.maxRows))return null;
   if(count===0)return {count}; // The source does not observe any body operands.
   if(!method(mesh,'getMatrixAt',record.classes.InstancedMesh)||!method(mesh,'setMatrixAt',record.classes.InstancedMesh)||
-    !apply(has,arrays,[speeds])||data(speeds,'length')<count||rotation===scratch)return null;
+    (!shared&&(!apply(has,arrays,[operand])||data(operand,'length')<count))||rotation===scratch)return null;
   const matrix=record.classes.Matrix4;
-  const rotate=matrixNumericElements(rotation,true),result=matrixNumericElements(scratch,true);
-  if(!rotate||!result||rotate===result||!method(rotation,'makeRotationFromEuler',matrix)||
+  const rotate=matrixNumericElements(rotation,!shared),result=matrixNumericElements(scratch,true);
+  if(!rotate||!result||rotate===result||(!shared&&!method(rotation,'makeRotationFromEuler',matrix))||
     !method(scratch,reverse?'premultiply':'multiply',matrix)||!method(scratch,'multiplyMatrices',matrix)||
     !method(scratch,'fromArray',matrix)||!method(scratch,'toArray',matrix))return null;
   const attribute=data(mesh,'instanceMatrix');
@@ -71,6 +72,16 @@ function input(record,mesh,speeds,rotation,scratch,reverse){
   // refusal, failed Wasm call or reentrant initializer cannot reuse dirty keys.
   const previous=record.workspace;
   record.workspace=null;
+  if(shared){
+    // The shared matrix is read-only. Never reuse Euler keys after this
+    // layout overwrites coefficient storage, even for equal workspace sizes.
+    const resident=record.kernel?.reserveF64(16+count*16),state=resident?.views[0];
+    if(state){
+      for(let j=0;j<16;j++)state[j]=rotate[j];
+      for(let j=0;j<count*16;j++)state[16+j]=storage[j];
+    }
+    return {count,state,storage,result,resident,reusedRotations:0};
+  }
   const stride=record.layout.stride;
   const resident=record.kernel?.reserveF64(count*stride);
   const reuse=resident && previous?.resident===resident;
@@ -78,7 +89,7 @@ function input(record,mesh,speeds,rotation,scratch,reverse){
   const state=resident?.views[0];
   let reusedRotations=0;
   for(let i=0;i<count;i++){
-    const speed=data(speeds,i),angle=eulerUpdateNumericSnapshot(speed);
+    const speed=data(operand,i),angle=eulerUpdateNumericSnapshot(speed);
     if(!angle)return null;
     let order=-1;
     for(let j=0;j<record.orders.length;j++)if(angle.order===record.orders[j]){order=j;break;}
@@ -105,7 +116,7 @@ function input(record,mesh,speeds,rotation,scratch,reverse){
       angles[key]=x;angles[key+1]=y;angles[key+2]=z;angles[key+3]=order;
     }
   }
-  return {count,state,storage,rotate,result,workspace,reusedRotations};
+  return {count,state,storage,rotate,result,resident,workspace,reusedRotations};
 }
 function kernel(record){
   if(!record.attempted){
@@ -119,7 +130,7 @@ function kernel(record){
   }
   return record.kernel;
 }
-export function tryInstancedMatrixLoop(mesh,speeds,rotation,scratch,reverse=false){
+export function tryInstancedMatrixLoop(mesh,operand,rotation,scratch,reverse=false,mode='euler'){
   const record=lookup(owners,mesh);if(!record)return false;
   let stats=lookup(statistics,mesh);
   if(!stats){stats={wasmCalls:0,instances:0,reusedRotations:0,fallbackCalls:0,lastFailure:null};apply(set,statistics,[mesh,stats]);}
@@ -128,25 +139,28 @@ export function tryInstancedMatrixLoop(mesh,speeds,rotation,scratch,reverse=fals
     return fallback('INSTANCE_MATRIX_PLATFORM');
   let prepared,runtime;
   try{
-    prepared=input(record,mesh,speeds,rotation,scratch,reverse);if(!prepared)return fallback('INSTANCE_MATRIX_GUARD');
+    prepared=input(record,mesh,operand,rotation,scratch,reverse,mode);if(!prepared)return fallback('INSTANCE_MATRIX_GUARD');
     if(prepared.count===0)return true;
     const initialized=record.attempted;
     runtime=kernel(record);if(!runtime)return fallback(record.failure);
     if(!eulerUpdatePlatformIntact())return fallback('INSTANCE_MATRIX_PLATFORM');
-    if(!initialized&&!(prepared=input(record,mesh,speeds,rotation,scratch,reverse)))return fallback('INSTANCE_MATRIX_GUARD');
-    prepared.workspace.resident.run(prepared.count,reverse?1:0);
+    if(!initialized&&!(prepared=input(record,mesh,operand,rotation,scratch,reverse,mode)))return fallback('INSTANCE_MATRIX_GUARD');
+    prepared.resident.run(prepared.count,reverse?1:0,mode==='euler'?0:1);
   }catch{return fallback(runtime?.diagnostics.lastGuardFailure??'INSTANCE_MATRIX_EXECUTION');}
   // Every write target is native unshared storage or writable witnessed cells.
   // No callback or source observation occurs between these original iterations.
   // Float32 assignment rounds only the instance stores; scratch matrices retain
   // the full Number result of the last iteration, including projective terms.
-  const {stride,coefficients,constants}=record.layout;
-  for(let i=0;i<prepared.count;i++)for(let j=0;j<16;j++)prepared.storage[i*16+j]=prepared.state[i*stride+j];
-  const last=(prepared.count-1)*stride;
+  const {coefficients,constants}=record.layout;
+  const stride=prepared.rotate?record.layout.stride:16,base=prepared.rotate?0:16;
+  for(let i=0;i<prepared.count;i++)for(let j=0;j<16;j++)prepared.storage[i*16+j]=prepared.state[base+i*stride+j];
+  const last=base+(prepared.count-1)*stride;
   for(let j=0;j<16;j++)prepared.result[j]=prepared.state[last+j];
-  for(let j=0;j<coefficients.length;j++)prepared.rotate[coefficients[j]]=prepared.state[last+16+j];
-  for(let j=0;j<constants.length;j++)prepared.rotate[constants[j][0]]=constants[j][1];
-  record.workspace=prepared.workspace;
+  if(prepared.rotate){
+    for(let j=0;j<coefficients.length;j++)prepared.rotate[coefficients[j]]=prepared.state[last+16+j];
+    for(let j=0;j<constants.length;j++)prepared.rotate[constants[j][0]]=constants[j][1];
+    record.workspace=prepared.workspace;
+  }
   stats.wasmCalls++;stats.instances+=prepared.count;stats.reusedRotations+=prepared.reusedRotations;stats.lastFailure=null;return true;
 }
 export function instancedMatrixUpdateDiagnostics(mesh){

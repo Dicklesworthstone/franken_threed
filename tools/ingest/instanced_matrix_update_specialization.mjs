@@ -69,15 +69,19 @@ export function specializeInstancedMatrixBase(source,{runtimeModule,matrixSource
     return text;
   }
   const rotate=rewrite(branch,{te:rotationCell},true);
+  // A shared multiplier can include translation and projective terms. Keep all
+  // 16 cells once, before the contiguous instance rows. Only the Euler route
+  // may substitute the constants from makeRotationFromEuler.
+  const factor=index=>'(shared===1?state['+index+']:'+rotationCell(index)+')';
   const product=multiply.body.body.slice(3,-1).map(node=>rewrite(node,{
-    ae:index=>'(reverse===0?state[offset+'+index+']:'+rotationCell(index)+')',
-    be:index=>'(reverse===0?'+rotationCell(index)+':state[offset+'+index+'])',
+    ae:index=>'(reverse===0?state[offset+'+index+']:'+factor(index)+')',
+    be:index=>'(reverse===0?'+factor(index)+':state[offset+'+index+'])',
     te:index=>'state[offset+'+index+']',
   })).join('\n');
-  const kernelSource='function rotateInstanceMatrices(state,count,reverse){for(let i=0;i<count;i++){const offset=i*'+INSTANCE_MATRIX_STRIDE+';'+
-    'if('+orderCell+'>=0){'+['a','b','c','d','e','f'].map((name,index)=>'const '+name+'=state[offset+'+(16+index)+'];').join('')+
+  const kernelSource='function rotateInstanceMatrices(state,count,reverse,shared){for(let i=0;i<count;i++){const offset=shared===1?16+i*16:i*'+INSTANCE_MATRIX_STRIDE+';'+
+    'if(shared===0 && '+orderCell+'>=0){'+['a','b','c','d','e','f'].map((name,index)=>'const '+name+'=state[offset+'+(16+index)+'];').join('')+
     rotate+'}\n'+product+'}}';
-  const artifact=compileNumericKernel(kernelSource,{parameterTypes:['f64[]','f64','f64'],generalControl:true,
+  const artifact=compileNumericKernel(kernelSource,{parameterTypes:['f64[]','f64','f64','f64'],generalControl:true,
     maxMemoryPages,maxIterations,sourceName:'pinned Matrix4.makeRotationFromEuler / multiplyMatrices instanced loop'});
   const token=fresh(source,'kernel'),create=fresh(source,'create'),owner=fresh(source,'owner'),bind=fresh(source,'bind');
   const constructor=normalMethod(mesh,'constructor'),superCall=constructor.body.body.find(node=>node.expression?.callee?.type==='Super');
@@ -89,35 +93,48 @@ export function specializeInstancedMatrixBase(source,{runtimeModule,matrixSource
       ...(role==='core'?[matrix,mesh]:[mesh]).map(cls=>({start:cls.end,end:cls.end,text:'\n'+register+'('+token+','+JSON.stringify(cls.id.name)+','+cls.id.name+');\n'})),
       ...(role==='core'?[]:[{start:mesh.end,end:mesh.end,text:'\n'+bind+'('+token+',"Matrix4",Matrix4);\n'}])],
     report:{kind:'pinned-instanced-matrix-kernel',role,sourceDerived:true,wasmBytes:artifact.wasm.length,bytesPerInstance:INSTANCE_MATRIX_STRIDE*8,
+      sharedMatrixLayout:{fixedBytes:128,bytesPerInstance:128},
       upstreamCommit:'148ef33ecb6d2502ff796d4554abd1549c95d519',retainedMath:['cos','sin'],accelerationClaim:false}};
 }
 
 function shape(loop) {
-  const init=loop.init, index=init?.declarations?.[0];
-  if(init?.type!=='VariableDeclaration'||init.kind!=='let'||init.declarations.length!==1||!identifier(index.id)||
+  const init=loop.init, index=init?.declarations?.[0],limit=init?.declarations?.[1];
+  if(init?.type!=='VariableDeclaration'||init.kind!=='let'||init.declarations.length>2||!identifier(index.id)||
     index.init?.type!=='Literal'||index.init.value!==0||loop.test?.type!=='BinaryExpression'||loop.test.operator!=='<'||
-    !identifier(loop.test.left,index.id.name)||property(loop.test.right)!=='count'||!identifier(loop.test.right.object)||
+    !identifier(loop.test.left,index.id.name)||
     loop.update?.type!=='UpdateExpression'||loop.update.operator!=='++'||!identifier(loop.update.argument,index.id.name)||
-    loop.body.type!=='BlockStatement'||loop.body.body.length!==4)return null;
+    loop.body.type!=='BlockStatement'||![3,4].includes(loop.body.body.length))return null;
   const calls=loop.body.body.map(node=>node.type==='ExpressionStatement'?node.expression:null);
   if(calls.some(call=>call?.type!=='CallExpression'||call.optional||!identifier(call.callee.object)))return null;
-  const [rotate,read,multiply,write]=calls, mesh=loop.test.right.object.name, rotation=rotate.callee.object.name;
-  const speed=rotate.arguments[0],scratch=multiply.callee.object.name;
-  if(property(rotate.callee)!=='makeRotationFromEuler'||rotate.arguments.length!==1||speed?.type!=='MemberExpression'||
-    !speed.computed||speed.optional||!identifier(speed.object)||!identifier(speed.property,index.id.name)||
-    property(read.callee)!=='getMatrixAt'||!identifier(read.callee.object,mesh)||read.arguments.length!==2||
+  const [read,multiply,write]=calls.slice(-3),mesh=read.callee.object.name,scratch=multiply.callee.object.name;
+  const factor=multiply.arguments[0];
+  if(property(read.callee)!=='getMatrixAt'||read.arguments.length!==2||
     !identifier(read.arguments[0],index.id.name)||!identifier(read.arguments[1],scratch)||
-    !['multiply','premultiply'].includes(property(multiply.callee))||multiply.arguments.length!==1||!identifier(multiply.arguments[0],rotation)||
+    !['multiply','premultiply'].includes(property(multiply.callee))||multiply.arguments.length!==1||!identifier(factor)||
     property(write.callee)!=='setMatrixAt'||!identifier(write.callee.object,mesh)||write.arguments.length!==2||
     !identifier(write.arguments[0],index.id.name)||!identifier(write.arguments[1],scratch))return null;
-  const captures=[mesh,speed.object.name,rotation,scratch];
-  if(new Set(captures).size!==4||captures.includes(index.id.name))return null;
-  return {captures,reverse:property(multiply.callee)==='premultiply'};
+  if(limit&&(!identifier(limit.id)||!identifier(loop.test.right,limit.id.name)))return null;
+  const bound=limit?limit.init:loop.test.right;
+  const meshCount=property(bound)==='count'&&identifier(bound.object,mesh);
+  let mode,operand;
+  if(calls.length===4){
+    const rotate=calls[0],speed=rotate.arguments[0];
+    if(limit||!meshCount||!identifier(rotate.callee.object,factor.name)||property(rotate.callee)!=='makeRotationFromEuler'||
+      rotate.arguments.length!==1||speed?.type!=='MemberExpression'||!speed.computed||speed.optional||
+      !identifier(speed.object)||!identifier(speed.property,index.id.name))return null;
+    mode='euler';operand=speed.object.name;
+  }else{
+    if(!meshCount&&!identifier(bound))return null;
+    mode=meshCount?'shared-count':'shared';operand=meshCount?null:bound.name;
+  }
+  const captures=[mesh,operand,factor.name,scratch];
+  if(new Set(captures).size!==4||captures.includes(index.id.name)||limit&&captures.includes(limit.id.name))return null;
+  return {captures,mode,reverse:property(multiply.callee)==='premultiply'};
 }
 
 export function specializeInstancedMatrixLoops(source,{runtimeModule,maxLoops=32}={}) {
   const unchanged={changed:false,edits:[],header:'',report:null};
-  if(!source.includes('getMatrixAt')||!source.includes('makeRotationFromEuler'))return unchanged;
+  if(!source.includes('getMatrixAt')||!source.includes('setMatrixAt'))return unchanged;
   // Escaped names have the same lexical identity as their decoded spelling.
   const identifiers=new Set(),local=name=>fresh(source,name,identifiers);
   let ast;try{ast=acorn.parse(source,{ecmaVersion:'latest',sourceType:'module',locations:true,onToken(token){
@@ -130,21 +147,21 @@ export function specializeInstancedMatrixLoops(source,{runtimeModule,maxLoops=32
     if(node.type!=='ForStatement'||loops.length>=maxLoops||ancestors.at(-2)?.type==='LabeledStatement')return;
     const candidate=shape(node);if(!candidate)return;
     const scopes=ancestors.slice(0,-1);
-    if(candidate.captures.some(name=>name==='arguments'||![...scopes].reverse().some(scope=>bindings(scope,node).has(name))))return;
+    if(candidate.captures.some(name=>name!==null&&(name==='arguments'||![...scopes].reverse().some(scope=>bindings(scope,node).has(name)))))return;
     const inputs=local('inputs_'+loops.length);
-    loops.push({sourceSpan:{start:node.start,end:node.end,line:node.loc.start.line,column:node.loc.start.column},reverse:candidate.reverse});
-    edits.push({start:node.start,end:node.end,text:'{let '+inputs+';try{'+inputs+'=['+candidate.captures.join(',')+'];}catch{}\n'+
-      'if(!'+inputs+'||!'+attempt+'('+[0,1,2,3].map(index=>inputs+'['+index+']').join(',')+','+candidate.reverse+')){'+
+    loops.push({sourceSpan:{start:node.start,end:node.end,line:node.loc.start.line,column:node.loc.start.column},mode:candidate.mode,reverse:candidate.reverse});
+    edits.push({start:node.start,end:node.end,text:'{let '+inputs+';try{'+inputs+'=['+candidate.captures.map(name=>name??'null').join(',')+'];}catch{}\n'+
+      'if(!'+inputs+'||!'+attempt+'('+[0,1,2,3].map(index=>inputs+'['+index+']').join(',')+','+candidate.reverse+','+JSON.stringify(candidate.mode)+')){'+
       source.slice(node.start,node.end)+'}}'});
   });
   if(!loops.length)return unchanged;
   // Array literals are ordinary native allocations. Witnessing their identity
   // lets the runtime reject Proxy wrappers before inspecting indexed entries;
   // it does not infer ownership from shape or rewrite any array's properties.
-  walk.simple(ast,{ArrayExpression(node){edits.push({start:node.start,end:node.start,text:'('+register+'('},
+  if(loops.some(loop=>loop.mode==='euler'))walk.simple(ast,{ArrayExpression(node){edits.push({start:node.start,end:node.start,text:'('+register+'('},
     {start:node.end,end:node.end,text:'))'});}});
   return {changed:true,edits,header:'import {tryInstancedMatrixLoop as '+attempt+',registerInstancedMatrixArray as '+register+
     '} from '+JSON.stringify(runtimeModule)+';\n',report:{kind:'source-instanced-matrix-loops',compiledLoops:loops.length,
-      sourceDerived:true,accelerationClaim:false,loops:loops.map(loop=>({...loop,retainedMath:['cos','sin'],
+      sourceDerived:true,accelerationClaim:false,loops:loops.map(loop=>({...loop,retainedMath:loop.mode==='euler'?['cos','sin']:[],
         ownership:'synchronous-copying-transaction',fallback:'original-loop-before-publication'}))}};
 }

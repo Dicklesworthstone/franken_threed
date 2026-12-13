@@ -26,6 +26,24 @@ const original=new Function('instancedMesh','rotationSpeeds','rotationMatrix','i
 const renamed=`for(let slot=0;slot<instances.count;++slot){turn.makeRotationFromEuler(speeds[slot]);
   instances.getMatrixAt(slot,temp);temp.premultiply(turn);instances.setMatrixAt(slot,temp);}`;
 const reverse=new Function('instances','speeds','turn','temp',renamed);
+const interleaved=(await fs.promises.readFile(path.join(upstream,'examples/webgl_buffergeometry_instancing_interleaved.html'),'utf8'))
+  .match(/<script type="module">([\s\S]*?)<\/script>/)[1];
+const sharedLoop=interleaved.match(/for \( let i = 0, il = instances;[\s\S]*?mesh\.instanceMatrix\.needsUpdate = true;/)[0];
+function sharedOriginal(mesh,instances,tmpM,currentM){
+  for(let i=0,il=instances;i<il;i++){
+    mesh.getMatrixAt(i,currentM);
+    currentM.multiply(tmpM);
+    mesh.setMatrixAt(i,currentM);
+  }
+  mesh.instanceMatrix.needsUpdate=true;
+}
+function sharedPre(mesh,frame,tmp){
+  for(let slot=0;slot<mesh.count;++slot){
+    mesh.getMatrixAt(slot,tmp);
+    tmp.premultiply(frame);
+    mesh.setMatrixAt(slot,tmp);
+  }
+}
 const constructorsSource=`function selectedConstructors(trace){
   class Example{constructor(value=17){trace.push('construct');this.value=value;}}
   function argument(){trace.push('argument');return 23;}
@@ -42,6 +60,8 @@ async function fixture(options={},escaped=false){
     'export {matrixMultiplyDiagnostics as multiplyDiagnostics} from '+JSON.stringify('\0f3d-matrix-multiply-adapter')+';\n'+
     'export function speeds(count){const list=[];for(let i=0;i<count;i++)list.push(new T.Euler((i+1)/107,(i+2)/211,-(i+3)/307,["XYZ","YXZ","ZXY","ZYX","YZX","XZY"][i%6]));return list;}\n'+
     'export function update(instancedMesh,rotationSpeeds,rotationMatrix,instanceMatrix){'+originalLoop+'\ninstancedMesh.instanceMatrix.needsUpdate=true;}\n'+
+    'export function shared(mesh,instances,tmpM,currentM){'+sharedLoop+'}\n'+
+    'export '+sharedPre.toString()+'\n'+
     'export function reverse(instances,speeds,turn,temp){'+renamed+'}\nexport '+constructorsSource;
   if(escaped)code='export const __f3d_instance_update_try_l\\u006fop=17,__f3d_instance_update_arr\\u0061y=23;\n'+
     code.replaceAll('instancedMesh','__f3d_instance_update_inp\\u0075ts_0');
@@ -80,10 +100,92 @@ test('unchanged H1 instance loop and renamed premultiply shape derive arithmetic
   const source=fs.readFileSync(path.join(upstream,'build/three.core.js'),'utf8');
   assert.equal(specializeInstancedMatrixBase(source+'\n// modified').changed,false);
   assert.equal(specializeInstancedMatrixLoops(moduleSource,{runtimeModule:'./runtime.mjs'}).report.compiledLoops,1);
-  assert.equal(compiled.report.compiledModules,1);assert.equal(compiled.report.compiledLoops,2);
+  assert.equal(compiled.report.compiledModules,1);assert.equal(compiled.report.compiledLoops,4);
   assert.equal(compiled.report.accelerationClaim,false);
   const kernel=compiled.report.modules.find(record=>record.kind==='pinned-instanced-matrix-kernel');
   assert.ok(kernel.wasmBytes>0);assert.deepEqual(kernel.retainedMath,['cos','sin']);
+});
+
+test('r186 interleaved loop keeps one shared matrix and 1023 full projective rows in two pages',()=>{
+  const {report}=specializeInstancedMatrixLoops(interleaved,{runtimeModule:'./runtime.mjs'});
+  assert.equal(report.compiledLoops,1);assert.equal(report.loops[0].mode,'shared');
+  assert.deepEqual(report.loops[0].retainedMath,[]);
+  const f=pair(1023),a=f.actual,b=f.expected;
+  for(const side of [a,b]){
+    side.mesh.count=9; // The cached source limit can differ from the current draw count.
+    for(let i=0;i<16;i++)side.rotation.elements[i]=(i-3)/37;
+    side.rotation.elements[7]=-0;
+    Object.freeze(side.rotation.elements);
+  }
+  const scratch=a.scratch.elements,storage=a.mesh.instanceMatrix.array;
+  f.api.shared(a.mesh,1023,a.rotation,a.scratch);
+  sharedOriginal(b.mesh,1023,b.rotation,b.scratch);same(a,b);
+  assert.equal(a.scratch.elements,scratch);assert.equal(a.mesh.instanceMatrix.array,storage);
+  assert.equal(f.api.diagnostics(a.mesh).instances,1023);
+  assert.equal(f.api.multiplyDiagnostics(a.scratch).wasmCalls,0);
+  for(const side of [a,b])side.mesh.instanceMatrix.array=new Float64Array(side.mesh.instanceMatrix.array);
+  f.api.sharedPre(a.mesh,a.rotation,a.scratch);
+  sharedPre(b.mesh,b.rotation,b.scratch);same(a,b);
+  assert.deepEqual(f.api.diagnostics(a.mesh),{wasmCalls:2,instances:1032,reusedRotations:0,fallbackCalls:0,lastFailure:null});
+});
+
+test('switching layouts with equal byte lengths invalidates cached Euler coefficients',()=>{
+  const f=pair(12),a=f.actual,b=f.expected;
+  a.mesh.count=b.mesh.count=8;
+  advance(f);advance(f);
+  assert.equal(f.api.diagnostics(a.mesh).reusedRotations,8);
+  // 8 Euler rows and 12 shared rows plus their factor both use 208 doubles.
+  f.api.shared(a.mesh,12,a.rotation,a.scratch);sharedOriginal(b.mesh,12,b.rotation,b.scratch);same(a,b);
+  advance(f);
+  assert.equal(f.api.diagnostics(a.mesh).reusedRotations,8);
+  assert.equal(f.api.diagnostics(a.mesh).wasmCalls,4);
+});
+
+test('shared updates preserve empty loops, aliases, partial effects and failed kernel fallback',()=>{
+  for(const mode of ['empty','alias','throw','budget']){
+    const f=pair(5,mode==='budget'?limited.api:compiled.api),a=f.actual,b=f.expected;
+    function run(side,update){
+      const calls=[];
+      if(mode==='alias')side.scratch.elements=side.rotation.elements;
+      if(mode==='throw'){
+        const write=side.mesh.setMatrixAt;
+        side.mesh.setMatrixAt=function(i,m){
+          calls.push(i);if(i===2)throw new Error('stop');
+          return write.call(this,i,m);
+        };
+      }
+      const invoke=()=>update(side.mesh,mode==='empty'?0:5,side.rotation,side.scratch);
+      if(mode==='throw')assert.throws(invoke,/stop/);else invoke();
+      return calls;
+    }
+    assert.deepEqual(run(a,f.api.shared),run(b,sharedOriginal));same(a,b);
+    const stats=f.api.diagnostics(a.mesh);
+    assert.equal(stats.wasmCalls,0);assert.equal(stats.fallbackCalls,mode==='empty'?0:1);
+  }
+});
+
+test('explicit limits ignore mesh.count and a live count getter runs only at source comparisons',()=>{
+  const f=pair(5),a=f.actual,b=f.expected;
+  for(const side of [a,b]){
+    side.reads=0;
+    Object.defineProperty(side.mesh,'count',{get(){return ++side.reads<=2?5:2;}});
+    side.rotation.makeTranslation(1,2,3);
+  }
+  f.api.shared(a.mesh,5,a.rotation,a.scratch);
+  sharedOriginal(b.mesh,5,b.rotation,b.scratch);same(a,b);
+  assert.equal(a.reads,0);assert.equal(f.api.diagnostics(a.mesh).wasmCalls,1);
+  f.api.sharedPre(a.mesh,a.rotation,a.scratch);
+  sharedPre(b.mesh,b.rotation,b.scratch);same(a,b);
+  assert.equal(a.reads,3);assert.equal(a.reads,b.reads);
+  assert.equal(f.api.diagnostics(a.mesh).fallbackCalls,1);
+});
+
+test('shared loop capture refuses side effects, rebound index names and extra statements',()=>{
+  const wrap=loop=>'function frame(mesh,instances,tmpM,currentM){'+loop+'}';
+  for(const source of [sharedLoop,wrap(sharedLoop.replace('il = instances','il = next()')),
+    wrap(sharedLoop.replace('il = instances','il = il')),wrap(sharedLoop.replace('tmpM','il')),
+    wrap(sharedLoop.replace('currentM.multiply','observe();currentM.multiply'))])
+    assert.equal(specializeInstancedMatrixLoops(source,{runtimeModule:'./runtime.mjs'}).changed,false);
 });
 
 test('the H1 update uses one transaction, preserves every instance, final scratch state, identities and upload version',()=>{

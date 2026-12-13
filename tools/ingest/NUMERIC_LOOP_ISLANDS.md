@@ -239,6 +239,24 @@ coefficient cells. The seven constant matrix entries come from the pinned source
 and are restored when the final public rotation matrix is published. Two 64-KiB
 Wasm pages hold up to 630 rows.
 
+The r186 `webgl_buffergeometry_instancing_interleaved` example computes one
+matrix before the loop and applies it to every instance:
+
+```js
+for (let i = 0, il = instances; i < il; i++) {
+  mesh.getMatrixAt(i, currentM);
+  currentM.multiply(tmpM);
+  mesh.setMatrixAt(i, currentM);
+}
+mesh.instanceMatrix.needsUpdate = true;
+```
+
+This form also accepts `premultiply`. The limit can be a local binding or
+`mesh.count`, read directly or cached in the loop initializer. The shared
+matrix stays read-only. All 16 entries, including translation and projective
+terms, occupy 128 bytes once, plus 128 bytes per instance. Two Wasm pages
+hold 1,023 rows. The source still requests the upload and updates bounds.
+
 Constructor and literal-array allocation witnesses precede descriptor-only
 guards for methods, Euler accessors, counts, indexed inputs and writable output
 cells. Changed methods, proxies/getters, shared, resizable or immutable buffers, scratch
