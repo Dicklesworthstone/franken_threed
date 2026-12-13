@@ -101,11 +101,13 @@ acceleration. Renderer substitution requires `--route-webgpu-renderer` or
 for a networked JavaScript module that needs Node package resolution.
 
 For packed pages, `application.single_html.outputBytes` gives the file size.
-`blobModules`, when present, counts large modules, Base64 bytes, decoded bytes
-and chunks. The Blob loader and the MarchingCubes Wasm adapter decode at most
-65,535 bytes per call. The report counts only the outer modules. The browser
-may retain the document, decoded modules and Blob storage together. These
-counts do not measure peak memory.
+`blobModules` counts large modules, Base64 bytes, decoded bytes and chunks.
+The Blob loader reuses one 65,535-byte buffer across all large modules.
+The MarchingCubes Wasm adapter also decodes at most 65,535 bytes per call.
+`startupMemory.estimatedPeakPayloadBytes` models simultaneous retention of
+packed text, decoded resources and decoder scratch space. The
+[payload breakdown](tools/ingest/PACKED_MODULES.md#startup-memory) lists the
+assumptions. Browser peak memory requires a runtime measurement.
 
 `application.single_html.cspSources` lists CSP source expressions for the
 packed content, including hashes of the emitted inline scripts and styles.

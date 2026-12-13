@@ -55,22 +55,32 @@ const cspHash = body => "'sha256-" + createHash("sha256").update(body.replace(/\
 
 // Serialized into standalone HTML. Each source identity receives its own
 // document-lifetime URL, shared by imports, module scripts and preloads.
-function installModuleBlobs(entries, modules) {
+function installModuleBlobs(entries, modules, chunkBytes) {
   const imports = Object.fromEntries(entries);
+  const scratch = new Uint8Array(chunkBytes);
   for (const [keys, mime, size, chunks] of modules) {
-    const bytes = new Uint8Array(size);
+    const parts = [];
     let offset = 0;
     for (let i = 0; i < chunks.length; i++) {
-      if (typeof bytes.setFromBase64 === "function") {
-        offset += bytes.subarray(offset).setFromBase64(chunks[i]).written;
+      const length = Math.min(size - offset, chunkBytes);
+      if (length <= 0 || chunks[i].length !== Math.ceil(length / 3) * 4)
+        throw new Error("Invalid packed module chunk");
+      if (typeof scratch.setFromBase64 === "function") {
+        const {read, written} = scratch.setFromBase64(chunks[i]);
+        if (read !== chunks[i].length || written !== length) throw new Error("Invalid packed module chunk");
       } else {
         const binary = atob(chunks[i]);
-        for (let j = 0; j < binary.length; j++) bytes[offset++] = binary.charCodeAt(j);
+        if (binary.length !== length) throw new Error("Invalid packed module chunk");
+        for (let j = 0; j < length; j++) scratch[j] = binary.charCodeAt(j);
       }
+      // Blob snapshots these bytes now. Saving views would alias the next
+      // chunk, and decoding to text here could split a UTF-8 sequence.
+      parts.push(new Blob([scratch.subarray(0, length)]));
       chunks[i] = null;
+      offset += length;
     }
     if (offset !== size) throw new Error("Incomplete packed module");
-    const url = URL.createObjectURL(new Blob([bytes], {type: mime}));
+    const url = URL.createObjectURL(new Blob(parts, {type: mime}));
     for (const key of keys) Object.defineProperty(imports, key, {value: url, enumerable: true, configurable: true});
   }
   const map = document.createElement("script");
@@ -1360,8 +1370,8 @@ export function packHtml(
         ? css(text(record.original), url, {ignoreImports: true}) : record.original;
     // The suffix prevents same-byte modules at different source URLs coalescing.
     const bytes = Buffer.from(record.source);
+    record.byteLength = bytes.length;
     if (bytes.length >= LARGE_MODULE_BYTES) {
-      record.byteLength = bytes.length;
       record.chunks = [];
       for (let start = 0; start < bytes.length; start += MODULE_CHUNK_BYTES)
         record.chunks.push(bytes.toString("base64", start, start + MODULE_CHUNK_BYTES));
@@ -1416,7 +1426,7 @@ export function packHtml(
     const data =
       dataUrl(output, !raw && mime.startsWith("image/") ? mime + ";f3d-resource=" + identity : mime) +
       parsed.hash;
-    assets.set(key, { data, original: bytes, output });
+    assets.set(key, { data, original: bytes, output, mime });
     return data;
   }
   function integrity(value, original, output) {
@@ -1443,6 +1453,7 @@ export function packHtml(
   // original maps and scopes. Install the packed map first and retain those
   // original maps in parser order on the networked profile.
   const replacements = networkedImports ? [...publicMapRanges] : [...mapRanges], blobTags = [];
+  let classicScriptBytes = 0, classicSourceUtf16Bytes = 0;
   let hasIcon = false, firstScript = html.length,
     inlineId = 0;
   for (const tag of tags) {
@@ -1514,6 +1525,8 @@ export function packHtml(
         const url = local(get("src"), base),
           original = read(url),
           transformed = javascript(text(original), url, "script");
+        classicScriptBytes += Buffer.byteLength(transformed);
+        classicSourceUtf16Bytes += 2 * transformed.length;
         changes.src = dataUrl(transformed, "text/javascript");
         if (attrs.integrity)
           changes.integrity = integrity(get("integrity"), original, Buffer.from(transformed));
@@ -1603,7 +1616,10 @@ export function packHtml(
   // modules refer to stable keys, never recursively nested data URLs.
   const map = Object.create(null), blobs = [];
   let decodedBytes = 0, base64Bytes = 0, chunkCount = 0;
+  let moduleBytes = 0, moduleSourceUtf16Bytes = 0;
   for (const record of modules.values()) {
+    moduleBytes += record.byteLength;
+    if (typeof record.source === "string") moduleSourceUtf16Bytes += 2 * record.source.length;
     const keys = [record.key, ...(record.urlKey ? [record.urlKey] : []), ...(publicKeys.get(record) ?? [])];
     if (record.chunks) {
       blobs.push([keys, record.mime, record.byteLength, record.chunks]);
@@ -1630,7 +1646,7 @@ export function packHtml(
     let writer = "__f3d_write_module";
     while (documentNames.has(writer)) writer += "_";
     const binding = blobTags.length ? `const ${writer} = ` : "";
-    const bootstrap = `${binding}(${installModuleBlobs})(${scriptJson(Object.entries(map))},${scriptJson(blobs)});`;
+    const bootstrap = `${binding}(${installModuleBlobs})(${scriptJson(Object.entries(map))},${scriptJson(blobs)},${MODULE_CHUNK_BYTES});`;
     importMapBootstrap = {scriptHash: cspHash(bootstrap), requiresResponseNonce: true};
     importMap = `<script>${bootstrap}</script>\n`;
     for (const {key, marker, replacement} of blobTags) {
@@ -1654,13 +1670,15 @@ export function packHtml(
     replacements.push({start: head.end, end: head.end, value: '<link rel="icon" href="data:,">'});
   }
   const output = edits(html, replacements);
-  if (Buffer.byteLength(output) > maxBytes)
+  const outputBytes = Buffer.byteLength(output);
+  if (outputBytes > maxBytes)
     fail("PACK_LIMIT", "Encoded HTML exceeds packing limit");
   if (modules.size || workers.size) usesSource("script-src", "data:");
   if (blobs.length) usesSource("script-src", "blob:");
   if (workers.size) usesSource("worker-src", "blob:");
   // Hash the final parser-visible bodies, including rewritten classic scripts,
   // import maps and the Blob bootstrap. HTML normalizes CRLF and lone CR.
+  let inlineSourceUtf16Bytes = 0;
   for (const tag of htmlContextTags(output)) {
     if (tag.closing || (tag.name !== "script" && tag.name !== "style")) continue;
     if (tag.name === "script") {
@@ -1673,8 +1691,30 @@ export function packHtml(
       }
     }
     if (!tag.body) continue;
+    inlineSourceUtf16Bytes += 2 * tag.body.length;
     usesSource(tag.name + "-src", cspHash(tag.body));
   }
+  // Model simultaneous retention of the document, inline scripts/styles,
+  // Blob literals, decoded modules, JS/CSS source and local file payloads.
+  // Count each resource identity once, even for lazy imports. Browser storage
+  // sharing, native copies and application allocations are host-dependent.
+  let decodedAssetBytes = 0, decodedWasmAssetBytes = 0;
+  for (const asset of assets.values()) {
+    if (asset.mime === "application/wasm") decodedWasmAssetBytes += asset.output.byteLength;
+    else decodedAssetBytes += asset.output.byteLength;
+  }
+  let workerScriptBytes = 0, workerSourceUtf16Bytes = 0;
+  for (const group of [workerModules, workerClassics]) for (const {source} of group.values()) {
+    workerScriptBytes += Buffer.byteLength(source);
+    if (typeof source === "string") workerSourceUtf16Bytes += 2 * source.length;
+  }
+  const decodeScratchBytes = blobs.length ? MODULE_CHUNK_BYTES : 0;
+  const payload = {
+    documentUtf16Bytes: 2 * output.length, inlineSourceUtf16Bytes, moduleSourceUtf16Bytes,
+    blobBase64Utf16Bytes: 2 * base64Bytes, decodedModuleBytes: moduleBytes,
+    classicScriptBytes, classicSourceUtf16Bytes, workerScriptBytes, workerSourceUtf16Bytes,
+    decodedAssetBytes, decodedWasmAssetBytes, decodeScratchBytes, atobStringUtf16Bytes: 2 * decodeScratchBytes,
+  };
   fs.mkdirSync(path.dirname(destination), { recursive: true });
   fs.writeFileSync(destination, output, { flag: "wx" });
   return {
@@ -1684,7 +1724,13 @@ export function packHtml(
     assetCount: assets.size,
     sourceFileCount: files.size,
     inputBytes,
-    outputBytes: Buffer.byteLength(output),
+    outputBytes,
+    startupMemory: {
+      payload,
+      estimatedPeakPayloadBytes: Object.values(payload).reduce((sum, bytes) => sum + bytes, 0),
+      measuredPeakBytes: null,
+      unmeasured: ["binaries-inside-scripts", "wasm-linear-memory", "image-and-transcode-staging", "gpu-resources", "browser-overhead"],
+    },
     outputSha256: digest(output),
     cspSources: Object.fromEntries([...csp.keys()].sort().map(name => [name, [...csp.get(name)].sort()])),
     ...(importMapBootstrap ? {importMapBootstrap} : {}),

@@ -1187,6 +1187,7 @@ export async function createGpuAnimationRenderer(
     threeLights = false,
     instancing = false,
     renderBundles = false,
+    deferDrawArena = false,
     maxRenderBundles = 4,
     maxDraws = 1024,
     maxMeshes = 1024,
@@ -1246,6 +1247,8 @@ export async function createGpuAnimationRenderer(
     fail("ANIMATION_RENDER_OPTIONS", "instancing must be boolean");
   if (typeof renderBundles !== "boolean")
     fail("ANIMATION_RENDER_OPTIONS", "renderBundles must be boolean");
+  if (typeof deferDrawArena !== "boolean")
+    fail("ANIMATION_RENDER_OPTIONS", "deferDrawArena must be boolean");
   integer(maxRenderBundles, 1, 64, "render bundle capacity");
   if (renderBundles && typeof device.createRenderBundleEncoder !== "function")
     fail("ANIMATION_RENDER_DEVICE", "Render bundles require a WebGPU bundle encoder");
@@ -1298,8 +1301,8 @@ export async function createGpuAnimationRenderer(
     limit("maxInterStageShaderVariables", 11);
   }
   const rasterStates = new Map(), rasterIds = new Map();
-  const staged = new Float32Array(arenaBytes / 4),
-    commands = [];
+  const commands = [];
+  let staged, drawArenaReady;
   const records = new Set(),
     owned = new WeakMap(),
     buffers = new Map(),
@@ -1489,6 +1492,7 @@ export async function createGpuAnimationRenderer(
         }
     shadowGroup = shadowView = shadowSampler = null;
     instanceBindGroup = instanceUniformLayout = null;
+    staged = uniformBuffer = bindGroup = null;
     environmentGroups.clear();
     rasterStates.clear(); rasterIds.clear();
     pipelines.clear(); variants.clear(); shaderSources.clear();
@@ -1524,7 +1528,7 @@ export async function createGpuAnimationRenderer(
     const mask = stencil !== null ? stencilMask : 0;
     const key = `${colors !== null}|${depth !== null}|${mask}`, slots = Math.max(1, colorFormats.length);
     const clearBytes = (slots + 1) * 16;
-    if (!clearUniform && allocatedBytes + clearBytes > maxBytes)
+    if (!clearUniform && allocatedBytes + (uniformBuffer ? 0 : arenaBytes) + clearBytes > maxBytes)
       fail("ANIMATION_RENDER_LIMIT", "Clear uniforms exceed byte budget");
     let entry = clearPipelines.get(key);
     if (!entry) {
@@ -1950,6 +1954,34 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
     }
     return variants.get(variant);
   }
+  function allocateDrawArena() {
+    staged = new Float32Array(arenaBytes / 4);
+    uniformBuffer = remember(device.createBuffer({
+      label, size: arenaBytes, usage: UNIFORM | (instancing ? STORAGE : 0) | COPY_DST,
+    }), arenaBytes);
+    bindGroup = device.createBindGroup({label, layout: uniformLayout, entries: [
+      {binding: 0, resource: {buffer: uniformBuffer, size: instancing ? arenaBytes : packetBytes}},
+      ...fogBindingEntries(),
+    ]});
+  }
+  function ensureDrawArena() {
+    if (uniformBuffer || drawArenaReady) return;
+    const allocation = scoped(device, allocateDrawArena);
+    drawArenaReady = allocation.errors.then(() => {
+      live();
+      bundleCache?.installDrawGroup(bindGroup);
+      drawArenaReady = null;
+    }, error => {
+      // Instance layouts may already reference this failed allocation.
+      // No mesh waiting on it may publish or reuse those bindings.
+      terminal ??= error;
+      forget(uniformBuffer);
+      staged = uniformBuffer = bindGroup = null;
+      throw terminal;
+    });
+    drawArenaReady.catch(() => {});
+    if (allocation.error) throw allocation.error;
+  }
   try {
     if (fog) {
       fogReceiver = await import("./animation_fog.mjs");
@@ -1967,14 +1999,6 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
     const initialized = scoped(device, () => {
       if (fog) fogBuffer = remember(device.createBuffer({label: `${label}/fog`,
         size: fogReceiver.FOG_UNIFORM_BYTES, usage: UNIFORM | COPY_DST}), fogReceiver.FOG_UNIFORM_BYTES);
-      uniformBuffer = remember(
-        device.createBuffer({
-          label,
-          size: arenaBytes,
-          usage: UNIFORM | (instancing ? STORAGE : 0) | COPY_DST,
-        }),
-        arenaBytes,
-      );
       uniformLayout = device.createBindGroupLayout({
         label,
         entries: [
@@ -1988,17 +2012,9 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
           ...fogLayoutEntries(),
         ],
       });
-      bindGroup = device.createBindGroup({
-        label,
-        layout: uniformLayout,
-        entries: [
-          {
-            binding: 0,
-            resource: { buffer: uniformBuffer, size: instancing ? arenaBytes : packetBytes },
-          },
-          ...fogBindingEntries(),
-        ],
-      });
+      // Program draws own separate uniform pages. Keep the fixed pipeline
+      // layout ready, but only back it when a fixed mesh registers.
+      if (!deferDrawArena || visualQuality !== null) allocateDrawArena();
       // Fixed-material WGSL has floating-point output. Integer attachments
       // wait for the retained source program's typed fragment pipeline.
       return colorTarget.integer ? [] : compilePipelines("plain");
@@ -2101,6 +2117,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
     const geometryColors = options.vertexColors !== false;
     if (records.size + pendingMeshes >= maxMeshes)
       fail("ANIMATION_RENDER_LIMIT", "Mesh capacity exceeded");
+    ensureDrawArena();
     const {
       indices = null,
       baseColor = [1, 1, 1, 1],
@@ -2534,8 +2551,8 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
             }
           }
         });
-        await Promise.race([Promise.all([allocated.errors, ready, lightsReady]), stopped]);
-      }
+        await Promise.race([Promise.all([allocated.errors, ready, lightsReady, drawArenaReady]), stopped]);
+      } else if (drawArenaReady) await Promise.race([drawArenaReady, stopped]);
       live();
       const latest = deformerShape(gpu, device);
       if (mutable && latest.signature !== mutable.signature)

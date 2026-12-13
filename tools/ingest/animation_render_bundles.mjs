@@ -244,6 +244,12 @@ export function createAnimationRenderBundleCache(device, {
     if (bucket.length === 0) buckets.delete(entry.hash);
   }
   return Object.freeze({
+    // Earlier program-only bundles have their own groups. A fixed group can
+    // be installed once, never replaced underneath a recorded command.
+    installDrawGroup(group) {
+      if (disposed || !group || parameters.bindGroup) throw new Error('Invalid fixed draw group installation');
+      parameters.bindGroup = group;
+    },
     execute(pass, commands, length, lightGroup, start = 0, operations = null) {
       if (disposed) throw new Error('Render bundle cache is disposed');
       if (!Number.isSafeInteger(length) || length < 0 || length > maxDraws ||

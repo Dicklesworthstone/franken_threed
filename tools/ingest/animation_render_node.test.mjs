@@ -32,6 +32,63 @@ async function setup(options={},s=source()) {
   return {d,r,source:s,ordinary,gpu,builtin,node};
 }
 
+test('program-only bundles defer fixed storage until concurrent first registrations, then bind distinct slices',async t=>{
+  const d=geometryDevice(),s=source(),ordinary=createGpuBufferGeometry(d,s),gpu=createGpuProgramGeometry(d,s,attributes);
+  const r=await createGpuAnimationRenderer(d,{maxDraws:4000,instancing:true,renderBundles:true,deferDrawArena:true});
+  t.after(()=>{r.dispose();gpu.dispose();ordinary.dispose();});
+  const node=await r.addMesh(gpu,{nodeProgram:descriptor(),raster:raster()});
+  for(const value of [1,2])r.render(frame([draw(node,value)]));
+  await r.whenIdle();
+  assert.equal(r.bundleDiagnostics.reuses,1);
+  assert.equal(r.allocatedBytes,0);
+  const fixed=()=>d.buffers.filter(b=>b.label==='f3d-animation-draw');
+  assert.equal(fixed().length,0);
+  const [a,b]=await Promise.all([r.addMesh(ordinary),r.addMesh(ordinary)]);
+  assert.equal(fixed().length,1);
+  assert.equal(r.allocatedBytes,4000*256);
+  r.render(frame([draw(node,5)]));
+  assert.equal(r.bundleDiagnostics.reuses,2);
+  for(const value of [3,4])r.render(frame([{mesh:a,baseColor:[1,0,0,1]},draw(node,value),{mesh:b,baseColor:[0,0,1,1]}]));
+  await r.whenIdle();
+  const [red,middle,blue]=d.snapshots.at(-1);
+  assert.equal(words(middle,0)[0],4);
+  const packets=new Float32Array(red.contents.get(fixed()[0]).buffer);
+  assert.deepEqual([...packets.slice(16,20)],[1,0,0,1]);
+  assert.deepEqual([...packets.slice(144,148)],[0,0,1,1]);
+  assert.equal(blue.groups.get(0).group.entries[0].resource.buffer,fixed()[0]);
+  assert.equal(r.bundleDiagnostics.reuses,3);
+});
+
+test('failed deferred allocation publishes no fixed meshes and retires the one shared buffer',async()=>{
+  const d=geometryDevice(),ordinary=createGpuBufferGeometry(d,source());
+  const r=await createGpuAnimationRenderer(d,{deferDrawArena:true});
+  d.scopeError={message:'draw arena allocation failed'};
+  const pending=[r.addMesh(ordinary),r.addMesh(ordinary)];
+  await Promise.all(pending.map(p=>assert.rejects(p,{code:'ANIMATION_RENDER_DEVICE'})));
+  assert.equal(r.meshCount,0);
+  assert.equal(r.allocatedBytes,0);
+  assert.equal(d.scopes.length,0);
+  assert.ok(d.buffers.find(b=>b.label==='f3d-animation-draw').destroyed);
+  r.dispose();ordinary.dispose();
+});
+
+test('disposal during deferred validation stops publication without waiting for device scopes',async()=>{
+  const d=geometryDevice(),ordinary=createGpuBufferGeometry(d,source());
+  const r=await createGpuAnimationRenderer(d,{deferDrawArena:true,renderBundles:true});
+  const pop=d.popErrorScope;
+  let resume;
+  const gate=new Promise(resolve=>{resume=resolve;});
+  d.popErrorScope=()=>{pop();return gate;};
+  const pending=r.addMesh(ordinary);
+  assert.equal(d.scopes.length,0);
+  r.dispose();
+  await assert.rejects(pending,{code:'ANIMATION_RENDER_DISPOSED'});
+  resume(null);
+  assert.equal(r.allocatedBytes,0);
+  assert.equal(r.meshCount,0);
+  ordinary.dispose();
+});
+
 for(const instancing of [false,true]) for(const renderBundles of [false,true])
 test(`mixed builtin/native/ESSL draws preserve source order and current group bytes (${instancing}/${renderBundles})`,async()=>{
   const {d,r,ordinary,gpu,builtin,node}=await setup({instancing,renderBundles});

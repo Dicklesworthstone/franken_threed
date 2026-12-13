@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
+import { resolveObjectURL } from "node:buffer";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { runInNewContext } from "node:vm";
 import test from "node:test";
 import { parse } from "acorn";
 import { packHtml } from "./pack_html.mjs";
@@ -27,7 +29,7 @@ const mapOf = (html) =>
   JSON.parse(/<script type="importmap">([\s\S]*?)<\/script>/.exec(html)[1]).imports;
 const cspHash = body => "'sha256-" + createHash("sha256").update(body).digest("base64") + "'";
 
-test("large modules decode in bounded chunks without splitting UTF-8 or merging URL identities", () => {
+test("large modules decode in bounded chunks without splitting UTF-8 or merging URL identities", async () => {
   // The emoji crosses the first byte boundary. Exercise every padding length.
   const prefix = "/*" + "x".repeat(65532) + "🌙" + "y".repeat(480000) + "*/export default 1;";
   const files = {"index.html": '<script type="module">import "./a.js";import "./a.js";import "./a.js?q";import "./b.js";import "./c.js";</script>',
@@ -57,6 +59,52 @@ test("large modules decode in bounded chunks without splitting UTF-8 or merging 
   assert.deepEqual(sources.sort(), [prefix, prefix, prefix + " ", prefix + "  "]);
   assert.deepEqual(result.blobModules, {moduleCount: 4, decodedBytes, base64Bytes, chunkCount, largestChunkBytes: 65535});
   assert.equal(result.outputBytes, Buffer.byteLength(html));
+  const {payload: costs, estimatedPeakPayloadBytes, measuredPeakBytes} = result.startupMemory;
+  assert.equal(costs.documentUtf16Bytes, 2 * html.length);
+  assert.equal(costs.inlineSourceUtf16Bytes, 2 * script.length);
+  assert.equal(costs.blobBase64Utf16Bytes, 2 * base64Bytes);
+  assert.equal(costs.decodeScratchBytes, 65535);
+  assert.equal(costs.atobStringUtf16Bytes, 131070);
+  assert.equal(estimatedPeakPayloadBytes, Object.values(costs).reduce((a, b) => a + b));
+  assert.equal(measuredPeakBytes, null);
+
+  // Execute the emitted prelude with real Blob storage. Inspect the backing
+  // buffer, since a tiny subarray could still retain a multi-MiB allocation.
+  for (const fallback of [false, true]) {
+    let imports;
+    const allocations = [];
+    const context = {
+      Blob, URL, atob,
+      Uint8Array: class extends Uint8Array {
+        static get [Symbol.species]() { return Uint8Array; }
+        constructor(length) {
+          super(length);
+          allocations.push(this.buffer.byteLength);
+          if (fallback) this.setFromBase64 = undefined;
+        }
+      },
+      document: {createElement: () => ({}), write() {},
+        currentScript: {after(map) { imports = JSON.parse(map.textContent).imports; }}},
+    };
+    runInNewContext(script, context);
+    const urls = modules.map(([keys]) => imports[keys[0]]);
+    try {
+      assert.deepEqual(allocations, [costs.decodeScratchBytes]);
+      assert.equal(new Set(urls).size, 4);
+      for (const [i, [keys, mime, size, chunks]] of modules.entries()) {
+        const blob = resolveObjectURL(urls[i]);
+        assert.ok(keys.every(key => imports[key] === urls[i]));
+        assert.equal(blob.type, mime);
+        assert.equal(blob.size, size);
+        assert.deepEqual(Buffer.from(await blob.arrayBuffer()), Buffer.from(chunks.join(""), "base64"));
+      }
+    } finally {
+      for (const url of urls) URL.revokeObjectURL(url);
+    }
+    const first = modules[0][3][0];
+    for (const invalid of [first.slice(0, -2) + "==", first + "AAAA"])
+      assert.throws(() => runInNewContext(script.replace(first, invalid), context), /Invalid packed module chunk/);
+  }
 });
 
 test("large data entries avoid a second copy unless an import needs the same identity", () => {
@@ -94,6 +142,11 @@ test("CSP hashes cover the final parser-visible scripts and styles without chang
   });
   assert.doesNotMatch(html, /content-security-policy/i);
   assert.equal(result.importMapBootstrap, undefined);
+  const {payload} = result.startupMemory;
+  assert.equal(payload.decodeScratchBytes + payload.atobStringUtf16Bytes, 0);
+  assert.equal(payload.decodedModuleBytes, Buffer.byteLength("export default 1;"));
+  assert.equal(payload.decodedAssetBytes, Buffer.byteLength("image"));
+  assert.equal(payload.decodedWasmAssetBytes, Buffer.byteLength("resource"));
 });
 
 test("packed documents suppress the implicit favicon request and keep authored icons", () => {
@@ -199,6 +252,7 @@ for (const href of ["./assets/", "./assets/current.html?edition=2&amp;view=all#s
     });
     assert.ok(f.html.startsWith(bases), 'target-only and ignored duplicate bases retain their exact markup');
     assert.equal(f.result.moduleCount, 4);
+    assert.equal(f.result.startupMemory.payload.classicScriptBytes, Buffer.byteLength("globalThis.loaded=true;"));
     const sources = Object.values(mapOf(f.html)).map(dataText);
     assert.ok(sources.includes("export const tag='normal';"));
     assert.ok(sources.includes("export const tag='scoped';"));
@@ -222,6 +276,7 @@ test("root-relative bases require the declared origin and retain relative worker
   const html = fs.readFileSync(f.out, 'utf8'), sources = Object.values(mapOf(html)).map(dataText);
   assert.ok(html.startsWith('<base href="/assets/">'));
   assert.equal(result.workerCount, 1);
+  assert.equal(result.startupMemory.payload.workerScriptBytes, Buffer.byteLength("self.postMessage('from-base');"));
   assert.match(sources.join('\n'), /data:application\/json;base64,eyJiYXNlIjp0cnVlfQ==/);
 });
 

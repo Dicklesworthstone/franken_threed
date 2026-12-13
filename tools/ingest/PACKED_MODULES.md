@@ -12,6 +12,31 @@ URL for a given identity. Small modules keep their data URLs. If the hosting
 server supplies a Content Security Policy, it must allow the generated inline
 bootstrap and the module URL schemes used by the document.
 
+## Startup memory
+
+The bootstrap decodes into one 65,535-byte buffer and snapshots each slice
+as an immutable Blob before reusing the buffer. It combines the parts as
+bytes so a character can span chunks. The import map retains one URL per
+module identity for later imports.
+
+`application.single_html.startupMemory.payload` itemizes a build-time
+estimate. `estimatedPeakPayloadBytes` sums the following costs as if they
+were live together, including lazy modules.
+
+- The HTML, inline scripts and styles, Base64 chunk literals and transformed
+  script sources each occupy two bytes per UTF-16 code unit.
+- Each document module, worker script and local asset identity contributes
+  its decoded file size once. Each external classic script tag contributes
+  its rewritten script size. `decodedWasmAssetBytes` counts separate Wasm
+  assets. Binary literals inside JavaScript count only as script content.
+- Large modules add a shared decode buffer and one temporary binary string
+  for the `atob` fallback. Both costs are zero on data-URL-only pages.
+
+Engines can share string and Blob storage or make additional copies. This
+estimate gives neither a lower nor an upper bound on process memory.
+`measuredPeakBytes` stays null at build time. Wasm linear memory, image
+decoding, transcoding and GPU resources depend on the running application.
+
 ## Asynchronous module initialization
 
 Application builds preserve top-level `await` and `for await`, including in

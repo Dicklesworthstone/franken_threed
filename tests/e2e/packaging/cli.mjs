@@ -42,6 +42,11 @@ test("build, explain and serve a nested application with a real module and query
   assert.ok(app.single_html.cspSources["script-src"].includes("data:"));
   assert.ok(app.single_html.cspSources["script-src"].some(source => source.startsWith("'sha256-")));
   assert.equal(app.single_html.outputBytes, fs.statSync(app.output).size);
+  const startup = app.single_html.startupMemory;
+  assert.equal(startup.payload.documentUtf16Bytes, fs.readFileSync(app.output, "utf8").length * 2);
+  assert.equal(startup.payload.decodeScratchBytes, 0);
+  assert.ok(startup.estimatedPeakPayloadBytes > startup.payload.documentUtf16Bytes);
+  assert.equal(startup.measuredPeakBytes, null);
   assert.equal(fs.existsSync(path.join(cwd, "public/pages")), false);
   assert.equal(fs.readFileSync(app.report, "utf8"), json);
   assert.equal(run(cwd, ["explain", app.report, "--format", "json"]), json);
