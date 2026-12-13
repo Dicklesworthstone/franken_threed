@@ -492,6 +492,7 @@ function buildHarnessScript(mode) {
 
       const materialResults = [];
       const initialProgramPipelines = obs.programPipelines;
+      const initialFixedPipelines = obs.fixedPipelines;
       for (const matName of materialsTarget) {
         const btn = byLabel.get(matName);
         if (!btn) {
@@ -645,6 +646,7 @@ function buildHarnessScript(mode) {
           consoleErrors: obs.consoleErrors,
           materialResults,
           initialProgramPipelines,
+          initialFixedPipelines,
           pretranslatedShaders: observedRenderer?.info.f3d?.pretranslatedShaders ?? [],
           liveExports,
           controlResults,
@@ -1193,11 +1195,12 @@ try {
   for (const name of [...legacy, ...environment])
     assert.ok(liveSweep.pretranslatedShaders.includes(name), name + ' must consume its build-time WGSL');
   assert.ok(liveSweep.initialProgramPipelines >= 14, 'expect both windings for all seven prepared programs before selection');
+  assert.equal(liveSweep.initialFixedPipelines, 8, 'expect both windings for all four fixed variants before selection');
   for (const m of liveSweep.materialResults) {
     assert.equal(m.programPipelinesCreated, 0, m.material + ' must reuse validated source pipelines');
-    if (m.material !== 'shiny' && m.material !== 'matte')
+    if (m.material !== 'shiny')
       assert.equal(m.modulesCreated, 0, m.material + ' must reuse the warmed device modules');
-    assert.equal(m.fixedPipelinesCreated, m.material === 'matte' ? 8 : 0, m.material + ' fixed pipeline requests');
+    assert.equal(m.fixedPipelinesCreated, 0, m.material + ' fixed pipeline requests');
   }
   assert.ok(liveSweep.webgpuContextCalls >= 1, 'Compiled H2 must run through WebGPU context');
   assert.equal(liveSweep.webglContextCalls, 0, 'Compiled H2 must NOT fall back to WebGL context');

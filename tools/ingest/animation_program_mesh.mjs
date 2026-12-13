@@ -36,7 +36,7 @@ import {gpuProgramModule} from './gpu_program_modules.mjs';
 
 const VERTEX = 1, FRAGMENT = 2;
 
-export function createProgramMeshes({device, format, colorFormats = format === null ? [] : [format], depthFormat, sampleCount, maxDraws, label, fail, scoped, lost, preparedPrograms = [], maxIndexBytes = 64 * 1024 * 1024, maxPointDraws = 65536, maxUniformBytes = 64 * 1024 * 1024}) {
+export function createProgramMeshes({device, format, colorFormats = format === null ? [] : [format], depthFormat, sampleCount, maxDraws, label, fail, scoped, lost, preparedPrograms = [], prepareFixedLayout, maxIndexBytes = 64 * 1024 * 1024, maxPointDraws = 65536, maxUniformBytes = 64 * 1024 * 1024}) {
   if (!Array.isArray(colorFormats) || (format === null ? colorFormats.length !== 0 : colorFormats[0] !== format))
     fail('ANIMATION_RENDER_OPTIONS', 'Program color attachments must match the renderer target');
   colorFormats = Object.freeze(colorFormats.slice());
@@ -170,6 +170,8 @@ export function createProgramMeshes({device, format, colorFormats = format === n
       // and raster state. Never bind its textures or uniform data to a sibling.
       const candidates = preparedPrograms.slice(0, 16);
       preparedPrograms = [];
+      if (!geometry.channels.missing.length && !geometry.instanced)
+        prepareFixedLayout?.(geometry.layouts, reflection.attributes);
       const sizes = new Map();
       const matches = (a = [], b = []) => a.length === b.length && a.every((v, i) =>
         v.name === b[i].name && v.location === b[i].location && v.glslType === b[i].glslType);

@@ -1835,12 +1835,12 @@ export async function createGpuAnimationRenderer(
     instanceUniformLayout,
     instanceBindGroup,
     lightBuffer,
-    lightLayout,
+    lightingLayouts,
     lightGroup,
     lightingReady, clusterGrid;
   const lightWords = new Float32Array(lightBytes / 4),
     shadowWords = new Float32Array(shadowBytes / 4);
-  let shadowBuffer, shadowLayout, shadowGroup, shadowView, shadowSampler;
+  let shadowBuffer, shadowGroup, shadowView, shadowSampler;
   let fogReceiver, fogBuffer, fogCode = "";
   const fogLayoutEntries = () => fog ? [{binding: 1, visibility: VERTEX_STAGE | FRAGMENT_STAGE,
     buffer: {type: "uniform", minBindingSize: fogReceiver.FOG_UNIFORM_BYTES}}] : [];
@@ -1887,21 +1887,20 @@ export async function createGpuAnimationRenderer(
     environmentBuffer;
   // Only the latest bindings for each of the two environment variants survive.
   // Switching maps cannot accumulate an unbounded cache of borrowed textures.
-  const environmentLayouts = new Map(),
-    environmentGroups = new Map();
+  const environmentGroups = new Map();
   const variants = new Map(),
     textureLayouts = new Map(), geometryLayouts = new Map(), geometryLayoutIds = new Map();
-  // A palette can speculate on the opposite vertex-color setting once. Do
-  // not charge that layout to a live mesh slot until an actual draw uses it.
-  let predictedLayout = null;
+  // A single palette can predict both vertex-color settings. Charge each
+  // to the layout budget only when an actual registration matches it.
+  const predictedLayouts = new Map();
   function geometryVariant(geometry, colors, instances = null, predict = false) {
     const key = geometry.signature + ":colors=" + colors + ":instances=" + (instances?.signature ?? "none");
     if (!geometryLayoutIds.has(key)) {
-      if (predict && predictedLayout === key) return "~palette";
+      if (predict && predictedLayouts.has(key)) return "~" + predictedLayouts.get(key);
       if (geometryLayoutIds.size >= maxMeshes)
         fail("ANIMATION_RENDER_LIMIT", "Mutable geometry layout capacity exceeded");
-      if (predict) predictedLayout = key;
-      const id = key === predictedLayout ? "palette" : String(geometryLayoutIds.size);
+      if (predict) predictedLayouts.set(key, "palette" + predictedLayouts.size);
+      const id = predictedLayouts.get(key) ?? String(geometryLayoutIds.size);
       if (!predict) geometryLayoutIds.set(key, id);
       geometryLayouts.set(id, {layouts: instances ? [...geometry.layouts, ...instances.layouts] : geometry.layouts,
         channels: {...geometry.channels, ...instances?.channels, colorSize: colors ? geometry.channels.colorSize : 0}});
@@ -2072,7 +2071,8 @@ export async function createGpuAnimationRenderer(
   const stopped = Promise.race([lost, new Promise((_, reject) => { rejectDisposed = reject; })]);
   stopped.catch(() => {});
   // Compiled source programs (ShaderMaterial) share this renderer's passes/order.
-  const programs = createProgramMeshes({device, format, colorFormats, depthFormat, sampleCount, maxDraws, label, fail, scoped, lost, preparedPrograms});
+  const programs = createProgramMeshes({device, format, colorFormats, depthFormat, sampleCount, maxDraws, label, fail, scoped, lost,
+    preparedPrograms, prepareFixedLayout: fixedMaterials.length ? prepareFixedLayout : null});
   // Native Three node builders provide WGSL and bind-group layouts directly.
   // Keep their group order/uniform arenas separate from ESSL-reflected programs.
   let nodePrograms = null;
@@ -2289,7 +2289,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
       : [drawLayout];
     if (lit)
       bindGroupLayouts.push(
-        environmentLit ? environmentLayouts.get(shadowed) : shadowed ? shadowLayout : lightLayout,
+        environmentLit ? lightingLayouts.environment.get(shadowed) : shadowed ? lightingLayouts.shadow : lightingLayouts.direct,
       );
     const pipelineLayout = device.createPipelineLayout({ label, bindGroupLayouts });
     // Mutable geometry already declares all of its source streams. Fused
@@ -2438,6 +2438,35 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
     shaderSources.set(variantKey, {vertex: code, fragment: code});
     return Promise.all(created);
   }
+  // The pipeline needs only the layouts. Allocate light data and bind groups
+  // on the first real lit registration, including after a program-only start.
+  function createLightingLayouts() {
+    const lights = [
+      {binding: 0, visibility: FRAGMENT_STAGE, buffer: {type: "uniform", minBindingSize: lightBytes}},
+      ...(clusterGrid?.layoutEntries ?? []),
+    ];
+    const layout = entries => device.createBindGroupLayout({label, entries});
+    const result = {direct: layout(lights), environment: new Map()};
+    const projected = shadows ? [
+      ...lights,
+      {binding: 1, visibility: FRAGMENT_STAGE, buffer: {type: "uniform", minBindingSize: shadowBytes}},
+      {binding: 2, visibility: FRAGMENT_STAGE, texture: {sampleType: "depth",
+        viewDimension: csm3ShadowMode || spotShadowMode ? "2d-array" : "2d", multisampled: false}},
+      {binding: 3, visibility: FRAGMENT_STAGE, sampler: {type: "comparison"}},
+    ] : null;
+    if (projected) result.shadow = layout(projected);
+    if (environment) {
+      const ambient = [
+        {binding: 4, visibility: FRAGMENT_STAGE, buffer: {type: "uniform", minBindingSize: environmentBytes}},
+        {binding: 5, visibility: FRAGMENT_STAGE, sampler: {type: "filtering"}},
+        ...[6, 7, 8].map(binding => ({binding, visibility: FRAGMENT_STAGE,
+          texture: {sampleType: "float", viewDimension: binding === 8 ? "2d" : "cube", multisampled: false}})),
+      ];
+      result.environment.set(false, layout([...lights, ...ambient]));
+      if (projected) result.environment.set(true, layout([...projected, ...ambient]));
+    }
+    return result;
+  }
   function ensureLighting() {
     if (!lightingReady) {
       const gridBuffers = [];
@@ -2454,21 +2483,12 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
           }),
           lightBytes,
         );
-        const lightEntries = [
-          {
-            binding: 0,
-            visibility: FRAGMENT_STAGE,
-            buffer: { type: "uniform", minBindingSize: lightBytes },
-          },
-          ...(clusterGrid?.layoutEntries ?? []),
-        ];
-        lightLayout = device.createBindGroupLayout({ label, entries: lightEntries });
+        lightingLayouts ??= createLightingLayouts();
         lightGroup = device.createBindGroup({
           label,
-          layout: lightLayout,
+          layout: lightingLayouts.direct,
           entries: [{ binding: 0, resource: { buffer: lightBuffer, size: lightBytes } }, ...(clusterGrid?.entries ?? [])],
         });
-        let shadowEntries = [];
         if (shadows) {
           shadowBuffer = remember(
             device.createBuffer({
@@ -2478,23 +2498,6 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
             }),
             shadowBytes,
           );
-          shadowEntries = [
-            {
-              binding: 1,
-              visibility: FRAGMENT_STAGE,
-              buffer: { type: "uniform", minBindingSize: shadowBytes },
-            },
-            {
-              binding: 2,
-              visibility: FRAGMENT_STAGE,
-              texture: { sampleType: "depth", viewDimension: csm3ShadowMode || spotShadowMode ? "2d-array" : "2d", multisampled: false },
-            },
-            { binding: 3, visibility: FRAGMENT_STAGE, sampler: { type: "comparison" } },
-          ];
-          shadowLayout = device.createBindGroupLayout({
-            label,
-            entries: [...lightEntries, ...shadowEntries],
-          });
         }
         if (environment) {
           environmentBuffer = remember(
@@ -2505,31 +2508,6 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
             }),
             environmentBytes,
           );
-          const entries = [
-            {
-              binding: 4,
-              visibility: FRAGMENT_STAGE,
-              buffer: { type: "uniform", minBindingSize: environmentBytes },
-            },
-            { binding: 5, visibility: FRAGMENT_STAGE, sampler: { type: "filtering" } },
-            ...[6, 7, 8].map((binding) => ({
-              binding,
-              visibility: FRAGMENT_STAGE,
-              texture: {
-                sampleType: "float",
-                viewDimension: binding === 8 ? "2d" : "cube",
-                multisampled: false,
-              },
-            })),
-          ];
-          for (const shadowed of shadows ? [false, true] : [false])
-            environmentLayouts.set(
-              shadowed,
-              device.createBindGroupLayout({
-                label,
-                entries: [...lightEntries, ...(shadowed ? shadowEntries : []), ...entries],
-              }),
-            );
         }
       });
       lightingReady = allocated.errors.catch((error) => {
@@ -2539,7 +2517,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
         forget(shadowBuffer);
         forget(environmentBuffer);
         lightBuffer = shadowBuffer = environmentBuffer = null;
-        environmentLayouts.clear();
+        lightingLayouts = null;
         lightingReady = null;
         throw error;
       });
@@ -2547,23 +2525,68 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
     }
     return lightingReady;
   }
-  function ensureVariant(variant) {
-    if (!variants.has(variant)) {
-      const built = scoped(device, () => compilePipelines(variant));
-      const ready = Promise.race([Promise.all([built.value, built.errors]), stopped]);
-      variants.set(variant, ready);
-      ready.catch(() => variants.delete(variant));
+  function ensureVariant(variant, predict) {
+    const cached = variants.get(variant);
+    if (cached) {
+      if (!cached.predict || predict) return cached.ready;
+      // A real registration can arrive before a speculative request fails.
+      // Retry once on demand, sharing that attempt with concurrent callers.
+      return cached.ready.catch(() => {
+        live();
+        return ensureVariant(variant, false);
+      });
     }
-    return variants.get(variant);
+    const built = scoped(device, () => compilePipelines(variant));
+    const ready = Promise.race([Promise.all([built.value, built.errors]), stopped]);
+    const entry = {ready, predict};
+    variants.set(variant, entry);
+    ready.then(() => { entry.predict = false; }, () => variants.delete(variant));
+    return ready;
   }
-  function prepareVariants(variant, lit) {
-    const work = [ensureVariant(variant)];
-    if (lit && shadows) work.push(ensureVariant(lightingVariant(variant, true, false)));
+  function prepareVariants(variant, lit, predict = false) {
+    const work = [ensureVariant(variant, predict)];
+    if (lit && shadows) work.push(ensureVariant(lightingVariant(variant, true, false), predict));
     if (lit && environment) {
-      work.push(ensureVariant(lightingVariant(variant, false, true)));
-      if (shadows) work.push(ensureVariant(lightingVariant(variant, true, true)));
+      work.push(ensureVariant(lightingVariant(variant, false, true), predict));
+      if (shadows) work.push(ensureVariant(lightingVariant(variant, true, true), predict));
     }
     return Promise.all(work);
+  }
+  function preparePalette(geometry, prefix) {
+    const palette = fixedMaterials;
+    fixedMaterials = [];
+    for (const choice of palette) {
+      if ((choice.map && !geometry.channels.uv) || (choice.vertexColors && !geometry.channels.colorSize)) continue;
+      const surface = choice.map ? "texture" : geometry.channels.uv || choice.vertexColors ? "color" : "plain";
+      const key = prefix + (choice.phong ? "phong-" : "") + surface + geometryVariant(geometry, choice.vertexColors, null, true);
+      prepareVariants(key, true, true).catch(() => {});
+    }
+  }
+  function prepareFixedLayout(streams, attributes) {
+    if (!fixedMaterials.length || lightingLayouts || clusters || colorTarget.integer ||
+        streams.length !== 3 || attributes?.length !== 3) return;
+    // Use only the validated program inputs, never read additional user
+    // attributes. Fixed shaders bind UV at 3 and optional RGB at 4. An
+    // interleaved, missing or differently sized stream will miss this key.
+    const layouts = [];
+    for (const [location, name] of ["position", "normal", "uv"].entries()) {
+      const stream = streams[location], a = stream.attributes[0];
+      if (stream.stepMode !== "vertex" || stream.attributes.length !== 1 ||
+          a.shaderLocation !== location || attributes[location].name !== name ||
+          a.format !== (name === "uv" ? "float32x2" : "float32x3")) return;
+      layouts.push(name === "uv" ? {...stream, attributes: [{...a, shaderLocation: 3}]} : stream);
+    }
+    const colorSize = fixedMaterials.some(m => m.vertexColors) ? 3 : 0;
+    if (colorSize) layouts.push({arrayStride: 12, stepMode: "vertex",
+      attributes: [{shaderLocation: 4, offset: 0, format: "float32x3"}]});
+    const prepared = scoped(device, createLightingLayouts);
+    prepared.errors.then(() => {
+      if (disposed || terminal || lightingLayouts || !fixedMaterials.length || geometryLayoutIds.size >= maxMeshes) return;
+      lightingLayouts = prepared.value;
+      // Default opaque front faces with depth test, writes and less-equal.
+      preparePalette({layouts, signature: JSON.stringify(layouts),
+        channels: {normal: true, tangent: false, uv: true, colorSize}}, "lit-opaque-front-state-11-");
+    }).catch(() => { /* Real registration still creates and validates its own layouts on a miss. */ });
   }
   function allocateDrawArena() {
     staged = new Float32Array(arenaBytes / 4);
@@ -3183,15 +3206,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
       // registrations still compute their full key and await validation.
       if (fixedMaterials.length && geometryLayoutIds.size < maxMeshes && opaqueFront && mutable.channels.normal &&
           !instances && !topologyKey && !flat && !toon && !matcap && !coated && !derivative && !channelKey && !coordinateMask) {
-        const palette = fixedMaterials;
-        fixedMaterials = [];
-        for (const choice of palette) {
-          if ((choice.map && !mutable.channels.uv) || (choice.vertexColors && !mutable.channels.colorSize)) continue;
-          const surface = choice.map ? "texture" : mutable.channels.uv || choice.vertexColors ? "color" : "plain";
-          const key = prefix + (choice.phong ? "phong-" : "") + surface + geometryVariant(mutable, choice.vertexColors, null, true);
-          // ensureVariant evicts failed predictions for retry on actual use.
-          prepareVariants(key, true).catch(() => {});
-        }
+        preparePalette(mutable, prefix);
       }
       if (instancing) {
         indexLease = publishBuffer(indexLease);
@@ -3738,7 +3753,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
           const { view, sampler } = projected.snapshot;
           shadowGroup = device.createBindGroup({
             label,
-            layout: shadowLayout,
+            layout: lightingLayouts.shadow,
             entries: [
               { binding: 0, resource: { buffer: lightBuffer, size: lightBytes } },
               ...(clusterGrid?.entries ?? []),
@@ -3765,7 +3780,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
           ) {
             const group = device.createBindGroup({
               label,
-              layout: environmentLayouts.get(shadowed),
+              layout: lightingLayouts.environment.get(shadowed),
               entries: [
                 { binding: 0, resource: { buffer: lightBuffer, size: lightBytes } },
                 ...(clusterGrid?.entries ?? []),

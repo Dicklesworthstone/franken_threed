@@ -32,6 +32,59 @@ async function setup(options={},s=source()) {
   return {d,r,source:s,ordinary,gpu,builtin,node};
 }
 
+for (const failure of ['none','layout','pending pipeline'])
+test(`prepared programs predict fixed palette layouts without binding unused streams (failure: ${failure})`,async t=>{
+  const d=geometryDevice(),s=source();
+  s.attributes.normal=attribute(new Float32Array(9),3);
+  s.attributes.uv=attribute(new Float32Array(6),2);
+  const inputs=['position','normal','uv'].map((name,location)=>({...attributes[0],name,location,components:s.attributes[name].itemSize}));
+  const program={vertex:'// prepared vertex',fragment:'// prepared fragment',
+    reflection:{attributes:inputs,textures:[],outputs:[{location:0}],uniformBufferSize:16}};
+  const gpu=createGpuProgramGeometry(d,s,inputs);
+  const r=await createGpuAnimationRenderer(d,{deferDrawArena:true,preparedPrograms:[program],
+    fixedMaterials:[{phong:true,vertexColors:false},{phong:true,vertexColors:true}]});
+  t.after(()=>{r.dispose();gpu.dispose();});
+  const create=d.createBindGroupLayout,compile=d.createRenderPipelineAsync;
+  let rejected=false,rejectPipeline;
+  d.createBindGroupLayout=desc=>{
+    if(failure==='layout'&&!rejected&&desc.entries[0].visibility===2&&desc.entries[0].buffer){
+      rejected=true;
+      throw new Error('lighting layout unavailable');
+    }
+    return create(desc);
+  };
+  d.createRenderPipelineAsync=desc=>{
+    if(failure==='pending pipeline'&&!rejectPipeline&&desc.label.includes('/lit-'))
+      return new Promise((_,reject)=>{rejectPipeline=reject;});
+    return compile(desc);
+  };
+  Object.defineProperty(s.attributes,'color',{configurable:true,get(){throw new Error('unexpected color read');}});
+  await r.addMesh(gpu,{program,raster:raster()});
+  await new Promise(resolve=>setImmediate(resolve));
+  const lit=()=>d.pipelines.filter(p=>p.label.includes('/lit-'));
+  assert.equal(rejected,failure==='layout');
+  assert.equal(lit().length,failure==='layout'?0:failure==='pending pipeline'?3:4);
+  assert.equal(r.allocatedBytes,0);
+  assert.equal(d.buffers.some(b=>b.label.endsWith('/lights')),false);
+  Object.defineProperty(s.attributes,'color',{value:attribute(new Float32Array(9),3),enumerable:true,writable:true});
+  const ordinary=createGpuBufferGeometry(d,s);
+  t.after(()=>ordinary.dispose());
+  const add=vertexColors=>r.addMesh(ordinary,{shading:'phong',depthWrite:true,vertexColors});
+  const plain=add(false);
+  if(failure==='pending pipeline')rejectPipeline(new Error('prediction failed during registration'));
+  await plain;
+  await add(true);
+  const registered=lit().length;
+  assert.equal(registered,failure==='pending pipeline'?5:4);
+  assert.equal(d.buffers.filter(b=>b.label.endsWith('/lights')).length,1);
+  s.attributes.color=attribute(new Float32Array(12),4);
+  ordinary.update();
+  await add(true);
+  assert.equal(lit().length,registered+2,'RGBA must miss the predicted RGB layout');
+  assert.equal(lit().at(-1).vertex.buffers[3].attributes[0].format,'float32x4');
+  assert.deepEqual(d.scopes,[]);
+});
+
 test('program-only bundles defer fixed storage until concurrent first registrations, then bind distinct slices',async t=>{
   const d=geometryDevice(),s=source(),ordinary=createGpuBufferGeometry(d,s),gpu=createGpuProgramGeometry(d,s,attributes);
   const r=await createGpuAnimationRenderer(d,{maxDraws:4000,instancing:true,renderBundles:true,deferDrawArena:true});
