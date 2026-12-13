@@ -101,6 +101,34 @@ test(`queued draws retain probe coefficients, intensity and visible membership (
   assert.equal(f.renderer._materialCaptureValues, 0);
 });
 
+test('hooked draws retain accepted light colors, world positions and membership', async t => {
+  const f = await fixture(t), point = new T.PointLight(0xff0000), parent = new T.Group();
+  parent.position.x = 1; parent.add(point); f.scene.add(probe(0), parent);
+  const seen = [], submit = f.device.queue.submit;
+  let calls = 0;
+  f.object.onBeforeRender = function () { assert.equal(this, f.object); calls++; };
+  f.device.queue.submit = commands => {
+    submit(commands);
+    if (!f.device.snapshots.at(-1).some(draw => draw.pipeline.fragment?.module.code.includes('getLightProbeIrradiance'))) return;
+    const lights = f.renderer._programSupport.uniformsFor(f.material).pointLights.value;
+    seen.push(lights.map(light => ({color: light.color.toArray(), position: light.position.toArray()})));
+  };
+  f.renderer.render(f.scene, f.camera);
+  point.position.x = 3; point.color.setRGB(0, 0, 1); point.intensity = .5;
+  f.renderer.render(f.scene, f.camera);
+  point.layers.set(1);
+  f.renderer.render(f.scene, f.camera);
+  f.scene.remove(parent);
+  await f.renderer.waitForGPU();
+  assert.deepEqual(seen, [
+    [{color: [1, 0, 0], position: [1, 0, -4]}],
+    [{color: [0, 0, .5], position: [4, 0, -4]}],
+    [],
+  ]);
+  assert.equal(calls, 3);
+  assert.equal(f.renderer._materialCaptureValues, 0);
+});
+
 test('probe SH is captured before source object callbacks mutate it', async t => {
   const f = await fixture(t), light = probe(2); f.scene.add(light);
   let calls = 0;

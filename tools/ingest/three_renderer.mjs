@@ -359,7 +359,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       if (seen.size > maxNodes) break;
       const isHidden = parentHidden || object.visible === false;
       if (isHidden) (hidden ??= new Set()).add(object);
-      else if (object.isLightProbe) (request.visibleProbes ??= []).push(object);
+      else if (object.isLight) (request.visibleLights ??= []).push(object);
       const children = object.children;
       if (Array.isArray(children)) {
         for (let i = children.length - 1; i >= 0; i--) stack.push([children[i], isHidden]);
@@ -2543,7 +2543,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
     }
     _releaseRequest(request) {
       request._captureWebglForDefer = null;
-      if (request.probeValues) { this._materialCaptureValues -= request.probeValues; request.probeValues = 0; }
+      if (request.lightValues) { this._materialCaptureValues -= request.lightValues; request.lightValues = 0; }
       finishThreePassState(request.programFrame?.passState, {render: false});
       request.releaseFramebuffer?.(); request.releaseFramebuffer = null;
       if (request.programTextures) {
@@ -2952,17 +2952,23 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
           request._captureWebglForDefer = null;
           capture();
         }
-        // Draw hooks keep their live objects. Probe irradiance, however, is
-        // selected before those hooks. Reuse the offscreen visibility walk.
+        // Draw hooks keep their live objects. WebGL selects lights before
+        // those hooks, even when a hook prevents a full instance snapshot.
         if (this._shaderEncodedOutput && !request.clearOnly && !request.snapshot &&
             !request.materialFrame?.instanceFrame && !request.materialFrame?.shadowFrame) {
           if (request.destination === this) collectHiddenObjects(request.scene, request, sceneLimits.maxNodes ?? 16384);
-          const selected = request.visibleProbes?.filter(p => p.layers.mask & request.camera.layers.mask) ?? [];
+          const selected = request.visibleLights?.filter(l => l.layers.mask & request.camera.layers.mask) ?? [];
           const cost = selected.length * 48;
-          if (cost > MAX_MATERIAL_CAPTURE_VALUES - this._materialCaptureValues) fail('LIMIT', 'Pending probe capacity exceeded');
-          const probes = selected.map(p => captureThreePassLight(THREE, p));
-          request.backgroundState = Object.freeze({...request.backgroundState, probes});
-          this._materialCaptureValues += cost; request.probeValues = cost;
+          if (cost > MAX_MATERIAL_CAPTURE_VALUES - this._materialCaptureValues) fail('LIMIT', 'Pending light capacity exceeded');
+          if (selected.length && !request.matricesUpdated && !request.webglSourceCamera) {
+            if (request.scene.matrixWorldAutoUpdate === true) request.scene.updateMatrixWorld();
+            if (request.camera.parent === null && request.camera.matrixWorldAutoUpdate === true) request.camera.updateMatrixWorld();
+            request.matricesUpdated = true;
+          }
+          const queuedLights = new Map();
+          for (const source of selected) queuedLights.set(source, captureThreePassLight(THREE, source));
+          request.backgroundState = Object.freeze({...request.backgroundState, queuedLights});
+          this._materialCaptureValues += cost; request.lightValues = cost;
         }
         this._enqueue(request);
       } catch (error) { this._releaseRequest(request); throw error; }

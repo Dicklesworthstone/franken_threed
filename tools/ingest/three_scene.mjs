@@ -573,10 +573,11 @@ export async function createGpuThreeScene(device,scene,{
     // If the projected list exceeds the selected packet capacity,
     // let ShaderLib shade the entire list, keeping source order and shadow IDs.
     // Ordinary small scenes need no extra traversal for layer/visibility tests.
-    programLightMode=programShadowMode||!!passBackgroundState?.probes?.length;
+    const queuedLights=passBackgroundState?.queuedLights;
+    programLightMode=programShadowMode;
     if(programRoute()&&!programLightMode){
       let lightCount=0;
-      for(const o of activeNodes)if(o.isLight){
+      for(const o of queuedLights?.values()??activeNodes)if(o.isLight){
         if(o.isLightProbe||o.isRectAreaLight||(o.isSpotLight&&o.map)){programLightMode=true;break;}
         lightCount++;
       }
@@ -585,9 +586,10 @@ export async function createGpuThreeScene(device,scene,{
     // Transmissive materials (r186 renderTransmissionPass) re-render the opaque
     // list offscreen through programs: every draw takes the program route.
     programTransmissionMode=passOverride===null&&programRoute()&&!!programSupport.createTransmission&&activeNodes.some(o=>sourceMaterials(o).some(m=>materialState(m)?.transmission>0));
+    if(queuedLights&&!programLightMode&&!nativeLightMode)for(const value of queuedLights.values())light(value);
     for(const object of activeNodes){
       if(!nativeLightMode&&!capturedNodeLight(object)&&(object.isLightProbeGrid||object.isLightProbe&&!programRoute()))fail('OBJECT',`Unsupported source renderable: ${object.type}`);
-      if(object.isLight&&!programLightMode&&!nativeLightMode&&!capturedNodeLight(object))light(object);
+      if(!queuedLights&&object.isLight&&!programLightMode&&!nativeLightMode&&!capturedNodeLight(object))light(object);
       if(shadowEnabled&&object.isMesh&&object.castShadow&&!programShadowMode&&!capturedNodeObject(object)){
         if(object.customDepthMaterial!=null||object.customDistanceMaterial!=null||
             object.onBeforeShadow!==three.Object3D.prototype.onBeforeShadow||object.onAfterShadow!==three.Object3D.prototype.onAfterShadow)
@@ -618,7 +620,8 @@ export async function createGpuThreeScene(device,scene,{
     // Probe lighting selects ShaderLib even when a single shadow map could use
     // the fixed path. Decide ownership before render's preparation check so a
     // probe added to an already prepared shadow scene can transition safely.
-    if(passBackgroundState?.probes?.length||nodes.some(o=>o.isLightProbe))return true;
+    const selected=passBackgroundState?.queuedLights?.values()??nodes;
+    for(const o of selected)if(o.isLightProbe)return true;
     // The native single-map owner derives casters from color bindings. With an
     // override, preserve the ORIGINAL shadow materials through the program owner.
     if(passOverride!==null||programShadowSticky||lights.length>1||programToneMapping()||programDepthMode()||nodes.some(o=>o.castShadow&&
@@ -904,12 +907,11 @@ export async function createGpuThreeScene(device,scene,{
   /** WebGLRenderer light collection order: depth-first, visible, camera layers. */
   function programLightList(camera){
     if(passMaterialFrame?.shadowFrame)return passMaterialFrame.shadowFrame.lights(camera);
-    const captured=passMaterialFrame?.instanceFrame?.lights;
+    const captured=passMaterialFrame?.instanceFrame?.lights??passBackgroundState?.queuedLights;
     if(captured)return [...captured.values()];
-    const probes=passBackgroundState?.probes;
-    const out=probes?[...probes]:[],walk=o=>{
+    const out=[],walk=o=>{
       if(!o.visible||excludedNodeObject(o))return;
-      if(o.isLight&&!(probes&&o.isLightProbe)&&(!camera||o.layers.test(camera.layers)))out.push(o);
+      if(o.isLight&&(!camera||o.layers.test(camera.layers)))out.push(o);
       for(const c of o.children)walk(c);
     };
     walk(root);return out;
@@ -2216,6 +2218,14 @@ export async function createGpuThreeScene(device,scene,{
       const fogFrame=fogEnabled&&!nativeLightMode&&!arrayViews?.length?fogApi.threeFogDescriptor(sourceFog(),singleCamera,three):null;
       const backgroundFrame=phase!=='transparent'&&!arrayViews?.length?backgroundOwner?.capture(backgroundScene(),singleCamera)??null:null;
       const lightSources=[],casterObjects=[],casterItems=[],shadowDraws=[],probeGiObjects=[];
+      const addLight=(source,value)=>{
+        const validated=!programLightMode&&!nativeLightMode?light(value):null;
+        if(foldAmbientActive&&(value.isAmbientLight||value.isHemisphereLight))return;
+        if(validated)lighting.lights.push(validated);
+        lightSources.push(source);
+      };
+      const queuedLights=passBackgroundState?.queuedLights;
+      if(queuedLights)for(const [source,value] of queuedLights)addLight(source,value);
       const fitReceivers=shadowOwner?.csm3Active&&frameStagingPlan?.synthesized&&shadowCsm3MaxDistance==null;
       let receiverFar=0;
       const opaque=[],transmissive=[],transparent=[],transmissionBacks=[],stack=[{object:root,groupOrder:0}],descriptions=new Map(),projectionOrder=new Map();
@@ -2288,12 +2298,7 @@ export async function createGpuThreeScene(device,scene,{
           if(object.isGroup)groupOrder=sourceOrder(object);
           else if(object.isLOD){if(object.autoUpdate&&!passNodeFrame?.visibility?.has(object)&&!passMaterialFrame?.instanceFrame?.visibility.has(object))object.update(camera);}
           else if(object.isLight&&!capturedNodeLight(object)){
-            const validated=!programLightMode&&!nativeLightMode?light(object):null;
-            const foldThis=foldAmbientActive&&(object.isAmbientLight||object.isHemisphereLight);
-            if(!foldThis){
-              if(validated)lighting.lights.push(validated);
-              lightSources.push(object);
-            }
+            if(!queuedLights)addLight(object,object);
           }
           else if(object.isLineLoop&&!programRoute()){
             // Source r186 WebGPU behavior: report and draw nothing for this object.
