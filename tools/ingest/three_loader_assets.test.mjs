@@ -110,8 +110,8 @@ test("r186 GUI controls retain every original model and SVG choice", async () =>
   }
 });
 
-test("r186 array menus keep all GCode, VRML and 3MF models across loader initialization", () => {
-  for (const [name, suffix, count] of [["gcode","gcode",3], ["vrml","wrl",16], ["3mf","3mf",7]]) {
+test("r186 array menus keep all GCode, VRML, 3MF and FBX models across loader initialization", () => {
+  for (const [name, suffix, count] of [["gcode","gcode",3], ["vrml","wrl",16], ["3mf","3mf",7], ["fbx","fbx",14]]) {
     const html = fs.readFileSync(new URL(`examples/webgl_loader_${name}.html`, rootUrl), "utf8");
     const code = html.match(/<script type="module">([\s\S]*?)<\/script>/)[1];
     const requests = discover(code, {resolveModule: specifier => specifier === "three" ? coreUrl :
@@ -120,8 +120,35 @@ test("r186 array menus keep all GCode, VRML and 3MF models across loader initial
     assert.equal(choices.length, count);
     assert.deepEqual(new Set(requests.map(r => r.url)),
       new Set(choices.map(([,stem]) => `models/${name}/${stem}.${suffix}`)), name);
-    for (const r of requests) assert.equal(Boolean(r.localManager), name === "3mf");
+    for (const r of requests) assert.equal(Boolean(r.localManager), name === "3mf" || name === "fbx");
   }
+});
+
+test("FBX menu discovery keeps folder and loading manager authority private", () => {
+  const code = `import {LoadingManager} from 'three';
+    import {FBXLoader} from '${fbxUrl}';
+    import GUI from '${rootUrl}examples/jsm/libs/lil-gui.module.min.js';
+    const gui=new GUI(), params={model:'a'}, manager=new LoadingManager();
+    const clips=gui.addFolder('clips').hide(), files=new FBXLoader(manager);
+    gui.add(params,'model',['a','b']).onChange(read);
+    function read(key){
+      files.trimAnimationClips = key === 'b';
+      files.load(key+'.fbx', group=>{
+        clips.children.forEach(child=>child.destroy());
+        clips.show();
+        const details=clips.addFolder(group.name);
+        details.add(group,'visible');
+      });
+    }`;
+  assert.deepEqual(discover(code).map(r=>r.url), ["a.fbx","b.fbx"]);
+  for (const extra of ["publish(clips);", "clips.parent.add=custom;", "publish(clips.children);",
+    "manager.setURLModifier(rename);", "manager.addHandler(pattern,other);", "files.trimAnimationClips=runtime;"])
+    assert.deepEqual(discover(code+extra), [], extra);
+  for (const variant of [code.replace("child.destroy()", "send(child)"),
+    code.replace("function read(key){", "function read(key){send(this.parent);"),
+    code.replace("details.add(group,'visible');", "details.add(group,'visible').onChange(function(){send(this.parent)});"),
+    code.replace("details.add(group,'visible')", "send(details)")])
+    assert.deepEqual(discover(variant), []);
 });
 
 test("private array menus refuse changed loaders, managers, options and callback arguments", () => {

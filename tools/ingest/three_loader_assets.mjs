@@ -12,7 +12,7 @@ import { classifyImportType, createDynamicImportClassifier } from "./ast_analyze
 import { isInternalLibraryModule } from "./route_bridge.mjs";
 import { isInspectorExtensionHost } from "./inspector_extension_imports.mjs";
 import { gltfAssetUris } from "./pack_gltf.mjs";
-import { fbxAssetUris } from "./pack_fbx.mjs";
+import { fbxLoaderAssets } from "./pack_fbx.mjs";
 import { colladaAssetUris } from "./pack_collada.mjs";
 import { tdsAssetUris } from "./pack_tds.mjs";
 import { vrmlAssetUris } from "./pack_vrml.mjs";
@@ -30,7 +30,7 @@ const CORE_LOADERS = new Set([
 const OBJECT_LOADERS = new Set(["ObjectLoader", "NodeObjectLoader"]);
 // Collada's result exposes no manager. KMZ uses the supplied manager only
 // for the archive request and creates its own manager for the Collada scene.
-const PRIVATE_MANAGER_LOADERS = new Set([...CORE_LOADERS, "ColladaLoader", "KMZLoader", "ThreeMFLoader"]);
+const PRIVATE_MANAGER_LOADERS = new Set([...CORE_LOADERS, "ColladaLoader", "KMZLoader", "ThreeMFLoader", "FBXLoader"]);
 const MANAGER_CALLBACKS = new Set(["onStart", "onLoad", "onProgress", "onError"]);
 const SETTINGS = new Set(["setPath", "setResourcePath", "setCrossOrigin", "setWithCredentials", "setRequestHeader"]);
 // These dictionaries configure the retained parser, not the request URL. Keep
@@ -366,7 +366,7 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
       if (node.id) {
         // Include references inside a declaration (recursion or escape) when
         // checking whether every caller supplies a known loader URL.
-        const binding = {kind: "function"};
+        const binding = {kind: "function", function: node};
         declarationIdentifiers.add(node.id);
         put(node, node.id.name, binding);
         if (node.type === "FunctionDeclaration") put(containing(parents, parent => SCOPE_TYPES.has(parent.type)), node.id.name, binding);
@@ -696,21 +696,20 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
     return value;
   };
   const directEval = calls.some(call => call.callee.type === "Identifier" && call.callee.name === "eval");
-  const managerCallback = (node, active = new Set()) => {
+  const privateReceiverCallback = (node, active = new Set()) => {
     if (node?.type === "Identifier") {
       const binding = lookup(node.name, node);
       if (node.name === "undefined" && !binding) return true;
       if (binding?.kind !== "const" || active.has(binding)) return false;
-      return managerCallback(binding.init, new Set(active).add(binding));
+      return privateReceiverCallback(binding.init, new Set(active).add(binding));
     }
     if (node?.type === "Literal" && node.value === null ||
         node?.type === "UnaryExpression" && node.operator === "void" && node.argument.type === "Literal") return true;
-    if (!["FunctionExpression", "ArrowFunctionExpression"].includes(node?.type)) return false;
+    if (!FUNCTION_TYPES.has(node?.type)) return false;
     let safe = true;
-    // Source invokes ordinary functions with the manager as `this`. Allow
-    // identity observations, but not exposing that receiver or changing its
-    // URL mapping. Arrows keep their lexical receiver, exactly as authored.
-    if (node.type === "FunctionExpression") walk.fullAncestor(node, (value, _state, ancestors) => {
+    // Both managers and GUI controllers invoke callbacks with a private
+    // receiver. Arrows keep their lexical receiver.
+    if (node.type !== "ArrowFunctionExpression") walk.fullAncestor(node, (value, _state, ancestors) => {
       if (value.type === "ThisExpression" && !identityObservation(ancestors.at(-2))) safe = false;
     });
     return safe;
@@ -741,7 +740,7 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
       creation = binding.init;
     }
     if (directEval || managerConstructorExposed || creation?.type !== "NewExpression" || constructor(creation.callee) !== "LoadingManager" ||
-        creation.arguments.length > 3 || !creation.arguments.every(argument => managerCallback(argument))) return false;
+        creation.arguments.length > 3 || !creation.arguments.every(argument => privateReceiverCallback(argument))) return false;
     // Consumer checks reuse instance() below; a shared manager can appear in
     // several such checks. Every outer check still visits all of its references.
     if (checkingManagers.has(creation)) return true;
@@ -758,7 +757,7 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
             confinedManagerLoader(member)) continue;
         if (member?.type !== "MemberExpression" || member.object !== ref.node) return false;
         if (MANAGER_CALLBACKS.has(memberName(member)) && operation?.type === "AssignmentExpression" &&
-            operation.operator === "=" && operation.left === member && managerCallback(operation.right)) continue;
+            operation.operator === "=" && operation.left === member && privateReceiverCallback(operation.right)) continue;
         // abort() returns the manager; only a discarded call keeps it private.
         if (memberName(member) === "abort" && operation?.type === "CallExpression" && operation.callee === member &&
             operation.arguments.length === 0 && ref.ancestors.at(-4)?.type === "ExpressionStatement") continue;
@@ -847,7 +846,9 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
         BOOLEAN_OPTIONS.get(value.loader)?.has(method) ? "boolean" : null;
       if (member?.object === ref.node && (textureType || scalarType)) {
         const dataAssignment = call?.type === "AssignmentExpression" && call.left === member && call.operator === "=" &&
-          (textureType ? textureDataType(call.right) : call.right.type === "Literal" && typeof call.right.value === scalarType);
+          (textureType ? textureDataType(call.right) :
+            call.right.type === "Literal" && typeof call.right.value === scalarType ||
+            scalarType === "boolean" && call.right.type === "BinaryExpression" && ["===", "!=="].includes(call.right.operator));
         const read = call?.type === "VariableDeclarator" && call.init === member ||
           ["IfStatement", "ConditionalExpression"].includes(call?.type) && call.test === member ||
           call?.type === "UnaryExpression" && call.operator === "!" && call.argument === member ||
@@ -917,19 +918,47 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
     const ctor = lookup(gui.init.callee.name, gui.init.callee);
     if (ctor?.value !== guiValue || exported.has(ctor) || (refs.get(ctor) ?? []).some(({parent,node}) =>
         parent.type !== "NewExpression" || parent.callee !== node)) return false;
+    return privatePanel(gui, 0);
+  };
+  const privatePanel = (gui, depth) => {
+    if (depth >= 16) return false;
     return gui.uses.every(({node,parent,ancestors}) => {
       if (parent.type === "IfStatement" && parent.test === node) return true;
       const call = ancestors.at(-3), method = memberName(parent);
-      if (parent.object !== node || !["add","open","close","destroy"].includes(method) ||
+      // A folder can reach its parent. Allow clearing its controllers only
+      // when no child, collection or callback receiver escapes.
+      if (parent.object === node && method === "children" && memberName(call) === "forEach") {
+        const each = ancestors.at(-4), fn = each?.arguments?.[0];
+        return call.object === parent && each?.type === "CallExpression" && each.callee === call &&
+          !each.optional && each.arguments.length === 1 && fn?.type === "ArrowFunctionExpression" &&
+          fn.params.length === 1 && fn.params[0].type === "Identifier" && fn.body.type === "CallExpression" &&
+          memberName(fn.body.callee) === "destroy" && fn.body.callee.object.type === "Identifier" &&
+          fn.body.callee.object.name === fn.params[0].name && !fn.body.arguments.length;
+      }
+      if (parent.object !== node || !["add","addFolder","show","hide","open","close","destroy"].includes(method) ||
           call?.type !== "CallExpression" || call.callee !== parent || call.optional) return false;
       // A returned controller exposes its target and can set arbitrary values.
       // Follow only the discarded configuration chains used by private menus.
       let index = -4;
+      if (method === "addFolder") {
+        const hide = ancestors.at(index), hidden = ancestors.at(index - 1);
+        if (memberName(hide) === "hide" && hide.object === call && hidden?.type === "CallExpression" &&
+            hidden.callee === hide && !hidden.optional && !hidden.arguments.length) index -= 2;
+        const owner = ancestors.at(index);
+        const local = privateLocal(owner?.type === "VariableDeclarator" ? owner.id :
+          owner?.type === "AssignmentExpression" ? owner.left : null);
+        return local?.init === ancestors.at(index + 1) && privatePanel(local, depth + 1);
+      }
       if (method === "add") for (const name of ["name", "onChange"]) {
         const member = ancestors.at(index), next = ancestors.at(index - 1);
         if (member?.type !== "MemberExpression" || memberName(member) !== name) continue;
         if (member.object !== ancestors.at(index + 1) || next?.type !== "CallExpression" ||
             next.callee !== member || next.optional || next.arguments.length !== 1) return false;
+        if (name === "onChange") {
+          const fn = next.arguments[0], binding = fn.type === "Identifier" && lookup(fn.name, fn);
+          if (binding?.kind === "function" ? parameterChanged(binding) || !privateReceiverCallback(binding.function)
+            : !privateReceiverCallback(fn)) return false;
+        }
         index -= 2;
       }
       return ancestors.at(index)?.type === "ExpressionStatement";
@@ -1393,15 +1422,7 @@ export function collectThreeLoaderAssets(requests, { documentUrl, documentBaseUr
     }
     if (request.loader === "FBXLoader") {
       if (!request.texturePaths) continue;
-      let uris;
-      try { uris = fbxAssetUris(asset.source); }
-      catch (error) {
-        // Preserve malformed model bytes and the retained loader's parse error.
-        // Work bounds remain explicit failures, never a partial resource set.
-        if (["FBX_HEADER", "FBX_VERSION", "FBX_NODE", "FBX_PROPERTY"].includes(error.code)) continue;
-        if (error.code === "FBX_BUDGET") fail?.(error.code, error.message);
-        throw error;
-      }
+      const {uris} = fbxLoaderAssets(asset.source, fail);
       for (const uri of uris) {
         // FBX uses TextureLoader.setPath(), which prefixes even HTTP URLs.
         for (const base of request.texturePaths) add(base + uri);

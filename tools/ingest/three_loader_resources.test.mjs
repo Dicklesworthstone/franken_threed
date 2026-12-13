@@ -912,7 +912,9 @@ test('packed ASCII and binary FBX retain textured geometry, embedded images and 
       }`,...models,'models/paint #.png':fbxPixel,'shared/paint.png':fbxPixel});
   await buildApplication(f.entry,f.out,{prepareStandaloneLoaders:true});
   for(const [name,bytes]of Object.entries(models))assert.deepEqual(fs.readFileSync(path.join(f.out,name)),bytes);
-  packHtml(path.join(f.out,'index.html'),f.packed);const html=fs.readFileSync(f.packed,'utf8');
+  const {cspSources}=packHtml(path.join(f.out,'index.html'),f.packed);
+  assert.deepEqual(cspSources["img-src"],["blob:","data:"]);
+  const html=fs.readFileSync(f.packed,'utf8');
   fs.renameSync(path.join(f.root,'source'),path.join(f.root,'source-unavailable'));
   fs.renameSync(f.out,path.join(f.root,'build-unavailable'));
   const result=await execute(html);
@@ -1470,6 +1472,24 @@ test("the generated codec-worker host hook forwards native construction, options
   } finally {
     if (previous) Object.defineProperty(globalThis, "Worker", previous);
     else delete globalThis.Worker;
+  }
+});
+
+test("only connected FBX images add their source scheme, including shared model bodies", () => {
+  const video = [{relative:"map.png",content:fbxPixel}];
+  for (const [name, source, expected] of [
+    ["model.FBX",fbxResources(video,{binary:true}),["blob:"]],
+    ["text.fbx",fbxResources(video),["data:"]],
+    ["unused.fbx",fbxResources(video,{binary:true,connectVideos:false}),undefined],
+    ["invalid.fbx",Buffer.from("malformed"),undefined],
+    ["other.bin",fbxResources(video,{binary:true}),undefined],
+  ]) {
+    const runtime = createThreeLoaderResourceModule(new Map([["alias.bin",{source}],[name,{source}]]),
+      {logicalURLs:new Map([[name,[name+"?part=1",name+"#second"]]])});
+    const f = fixture({"index.html": '<script type="module" src="loader.mjs"></script>', "loader.mjs": runtime});
+    const {cspSources} = packHtml(f.entry, f.packed);
+    assert.deepEqual(cspSources["img-src"], expected, name);
+    assert.deepEqual(cspSources["connect-src"], ["data:"]);
   }
 });
 

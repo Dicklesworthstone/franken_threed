@@ -10,6 +10,22 @@ const decoder = new TextDecoder();
 const error = (code, message) => { throw Object.assign(new Error(`${code}: ${message}`), {code}); };
 
 export function fbxAssetUris(bytes, fail = error) {
+  return inspectFbx(bytes, fail).uris;
+}
+
+// Both resource discovery and CSP must preserve the source parser's error
+// on malformed input. Work limits still fail the build.
+export function fbxLoaderAssets(bytes, fail) {
+  try { return inspectFbx(bytes, error); }
+  catch (err) {
+    if (['FBX_HEADER', 'FBX_VERSION', 'FBX_NODE', 'FBX_PROPERTY'].includes(err.code))
+      return {uris: [], imageSources: []};
+    if (err.code === 'FBX_BUDGET') fail?.(err.code, err.message);
+    throw err;
+  }
+}
+
+function inspectFbx(bytes, fail) {
   if (bytes.length > 64 * 1024 * 1024) fail('FBX_BUDGET', 'FBX resource discovery exceeds 64 MiB');
   const state = {videos: Object.create(null), textures: new Set(), children: new Map()};
   let nodes = 0;
@@ -145,21 +161,24 @@ export function fbxAssetUris(bytes, fail = error) {
     }
   }
 
-  const images = new Map(), embedded = new Set();
+  const images = new Map(), embedded = new Map();
   for (const [id, video] of Object.entries(state.videos)) {
     const filename = video.RelativeFilename || video.Filename;
     if (typeof filename !== 'string') continue;
     images.set(parseInt(id), filename);
     const content = video.Content;
     if ((typeof content === 'string' ? content !== '' : content?.rawBytes > 0) &&
-        EMBEDDED.has(filename.slice(filename.lastIndexOf('.') + 1).toLowerCase())) embedded.add(filename);
+        EMBEDDED.has(filename.slice(filename.lastIndexOf('.') + 1).toLowerCase()))
+      embedded.set(filename, typeof content === 'string' ? 'data:' : 'blob:');
   }
-  const uris = new Set();
+  const uris = new Set(), imageSources = new Set();
   for (const texture of state.textures) {
     const filename = images.get(state.children.get(texture));
-    if (filename === undefined || embedded.has(filename)) continue;
+    if (filename === undefined) continue;
+    if (embedded.has(filename)) { imageSources.add(embedded.get(filename)); continue; }
     const uri = filename.split('\\').pop();
-    if (uri && !uri.startsWith('blob:') && !uri.startsWith('data:')) uris.add(uri);
+    if (uri.startsWith('data:')) imageSources.add('data:');
+    else if (uri && !uri.startsWith('blob:')) uris.add(uri);
   }
-  return [...uris];
+  return {uris: [...uris], imageSources: [...imageSources]};
 }

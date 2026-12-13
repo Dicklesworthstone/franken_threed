@@ -19,6 +19,7 @@ import * as acorn from "acorn";
 import * as walk from "acorn-walk";
 import { audioWorkletImports, audioWorkletMethod, findAudioWorkletCalls, mayMutateAudioWorklet } from "./audio_worklets.mjs";
 import { embedGltfAssets, readGltfAssets } from "./pack_gltf.mjs";
+import { fbxLoaderAssets } from "./pack_fbx.mjs";
 import { createDynamicImportClassifier } from "./ast_analyzer.mjs";
 import { createImportedStringResolver } from "./module_string_constants.mjs";
 import { readThreeLoaderResourceModule, isThreeWorkerLoaderResourceModule } from "./three_loader_resources.mjs";
@@ -885,12 +886,12 @@ export function packHtml(
     // FileLoader and ImageBitmapLoader fetch these URLs. ImageLoader also
     // assigns image URLs directly to a DOM image, independently of fetch.
     if (sourceLoaderRuntime) {
-      // A 3MF body may be shared with another logical URL. Its ZIP entry
-      // names are visible without inflating the archive. ThreeMFLoader
-      // creates Blob image URLs for the 3D/Texture and 3D/Textures folders.
-      const threeMf = new Set();
+      // A payload may be shared with another logical URL of a different type.
+      const threeMf = new Set(), fbx = new Set();
       for (const [name, value] of sourceLoaderRuntime.entries) {
-        if (/\.3mf(?:[?#]|$)/i.test(name)) threeMf.add(Array.isArray(value) ? value[0] : name);
+        const key = Array.isArray(value) ? value[0] : name;
+        if (/\.3mf(?:[?#]|$)/i.test(name)) threeMf.add(key);
+        if (/\.fbx(?:[?#]|$)/i.test(name)) fbx.add(key);
       }
       for (const [key, {data: url, uses}] of sourceLoaderRuntime.payloads) {
         // One literal can supply several independently retained responses.
@@ -901,8 +902,13 @@ export function packHtml(
           else decodedLoaderAssetBytes += bytes;
           if (url.startsWith("data:image/svg+xml;")) svgStyles(Buffer.from(url.slice(header[0].length), "base64"));
           if (threeMf.has(key)) {
+            // ThreeMFLoader creates Blob image URLs for these ZIP entries.
             const zip = Buffer.from(url.slice(header[0].length), "base64");
             if (zip.includes("3D/Texture/") || zip.includes("3D/Textures/")) usesSource("img-src", "blob:");
+          }
+          if (fbx.has(key)) {
+            const model = Buffer.from(url.slice(header[0].length), "base64");
+            for (const scheme of fbxLoaderAssets(model, fail).imageSources) usesSource("img-src", scheme);
           }
         }
         embeddedSource(url, true);

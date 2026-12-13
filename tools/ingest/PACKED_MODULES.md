@@ -1553,6 +1553,13 @@ retained source parser. Boolean `trimAnimationClips` assignments remain live
 source settings; unknown mutations or replacing that field with a callable keep
 the opaque host route.
 
+The r186 FBX viewer keeps all 14 model choices, its private loading manager,
+clip selection and nested morph controls. Escaped folders or controllers and
+custom manager routing prevent menu discovery. The packed image policy follows
+connected embedded content (`data:` for strings and `blob:` for binary data).
+The pinned tree lacks the `ALPHA.png` requested by `Head_69.fbx`. Its requests
+remain host-owned and fail under offline CSP. No replacement image is supplied.
+
 Image discovery follows each Texture node's first connection to a Video node,
 uses `RelativeFilename` before `Filename`, and applies the source's Windows-path
 basename rule. Unused Videos and later connection children do not add resources.
