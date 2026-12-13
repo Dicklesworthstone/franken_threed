@@ -50,8 +50,8 @@ export function createProgramMeshes({device, format, colorFormats = format === n
   const uniforms = createProgramUniformArena(device, {maxDraws, label, fail, scoped, lost, maxBytes: maxUniformBytes});
   // Device, attachment formats and sample count are fixed for this owner.
   // Eviction drops only our reference. Existing meshes keep their pipelines.
-  const variants = [];
-  uniforms.stopped.catch(() => { variants.length = 0; });
+  const variants = [], predictions = new Set();
+  uniforms.stopped.catch(() => { variants.length = 0; predictions.clear(); });
   let constant = null, validation = Promise.resolve(), validationError = null;
   function add(gpu, {program, textures = [], raster, topology = 'triangles', stripIndexFormat}, immediate = false) {
     if (validationError) throw validationError;
@@ -123,8 +123,14 @@ export function createProgramMeshes({device, format, colorFormats = format === n
       // Only the modules and uniform layout have identity semantics. WebIDL
       // may convert the same object to different scalar values on each call.
       const cacheable = key.every((x, i) => i < 3 || x == null || typeof x === 'number' || typeof x === 'string' || typeof x === 'boolean');
-      const index = cacheable ? variants.findIndex(v => v.key.length === key.length && key.every((x, i) => Object.is(x, v.key[i]))) : -1;
+      const matchesKey = v => v.key.length === key.length && key.every((x, i) => Object.is(x, v.key[i]));
+      const index = cacheable ? variants.findIndex(matchesKey) : -1;
       const hit = variants[index];
+      // Re-enter registration after validation, with this draw's bindings.
+      // A failed prediction leaves a miss. Synchronous draws never wait.
+      if (!hit && cacheable && !immediate && textures) {
+        for (const pending of predictions) if (matchesKey(pending)) return {ready: pending.done, retry: true};
+      }
       const textureLayout = hit ? hit.textureLayout : reflection.textures.length ? device.createBindGroupLayout({label, entries: reflection.textures.flatMap((t, i) => [
         {binding: t.textureBinding, visibility: VERTEX | FRAGMENT, texture: {sampleType: sampleTypeOf(t, i), viewDimension: t.viewDimension ?? t.dimension}},
         {binding: t.samplerBinding, visibility: VERTEX | FRAGMENT, sampler: {type: t.comparison ? 'comparison' : sampleTypeOf(t, i) === 'float' ? 'filtering' : 'non-filtering'}}])}) : null;
@@ -180,10 +186,14 @@ export function createProgramMeshes({device, format, colorFormats = format === n
         if (other === program || r.points || !matches(r.attributes, reflection.attributes) || !matches(r.outputs, reflection.outputs)) continue;
         const size = r.uniformBufferSize;
         if (!sizes.has(size)) sizes.set(size, uniforms.prepareLayout(size));
-        sizes.get(size).then(async layout => {
+        sizes.get(size).then(layout => {
           const predicted = issue(other, layout, null, false);
-          const [pipelines] = await validated(predicted);
-          remember(predicted.value, pipelines);
+          const key = predicted.value?.key;
+          const pending = {key, done: validated(predicted)
+            .then(([pipelines]) => remember(predicted.value, pipelines))
+            .catch(() => {}) // A real selection retries with its own validation.
+            .finally(() => predictions.delete(pending))};
+          if (key) predictions.add(pending);
         }).catch(() => { /* Leave misses to normal registration, including device validation. */ });
       }
     }
@@ -215,6 +225,7 @@ export function createProgramMeshes({device, format, colorFormats = format === n
       return publish(allocated.value?.ready);
     }
     return validated(allocated).then(([pipelines]) => {
+      if (allocated.value?.retry) return build(uniformBinding);
       const record = publish(pipelines);
       remember(allocated.value, pipelines);
       if (allocated.value.key) warm();

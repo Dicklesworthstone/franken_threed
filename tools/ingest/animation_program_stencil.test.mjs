@@ -154,6 +154,31 @@ test('a compatible prepared program shares pipelines but binds only the selected
   assert.equal(draw.textureGroup.entries[0].resource, texture.view);
   assert.equal(draw.stencilReference, 11);
 });
+for (const rejectPrediction of [false, true])
+test(`selection during preparation ${rejectPrediction ? 'retries a failed' : 'shares a validated'} winding pair`, async t => {
+  const preparedPrograms = [], f = fixture(t, {preparedPrograms});
+  const other = {...f.program, fragment: '// preparing'};
+  preparedPrograms.push(f.program, other);
+  const compile = f.device.createRenderPipelineAsync, gate = Promise.withResolvers();
+  let attempts = 0;
+  f.device.createRenderPipelineAsync = async descriptor => {
+    if (descriptor.fragment.module.code === other.fragment && ++attempts <= 2) await gate.promise;
+    return compile(descriptor);
+  };
+  await f.add();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(attempts, 2);
+  const draw = f.owner.add(f.gpu, {program: other, raster: raster(13)});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(attempts, 2, 'overlapping selection must not issue a duplicate pair');
+  if (rejectPrediction) gate.reject(Error('speculative compilation failed'));
+  else gate.resolve();
+  const selected = await draw;
+  assert.equal(attempts, rejectPrediction ? 4 : 2);
+  assert.equal(selected.stencilReference, 13);
+  assert.equal(selected.pipelines.normal, f.descriptors[2]);
+  assert.equal(selected.pipelines.flipped, f.descriptors[3]);
+});
 test('a failed predicted pair leaves the current program live and retries on selection', async t => {
   const preparedPrograms = [], f = fixture(t, {preparedPrograms});
   const other = {...f.program, fragment: '// prediction'};
