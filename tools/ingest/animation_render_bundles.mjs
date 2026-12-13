@@ -433,11 +433,15 @@ export function encodeAnimationRenderSpans(pass, commands, length, parameters, c
       if (query !== null) pass.beginOcclusionQuery(query);
       activeQuery = query;
     }
+    // A native direct draw must stay outside adjacent BundleGroups. Implicit
+    // recording changes both Inspector events and WebKit MSAA rasterization.
+    const direct = command.source?.nodeDirect === true;
     let end = start + 1;
-    while (end < length && samePassState(command, commands[end]) && (queryIndices?.[end] ?? null) === query) end++;
+    while (end < length && (!cache || (commands[end].source?.nodeDirect === true) === direct) &&
+        samePassState(command, commands[end]) && (queryIndices?.[end] ?? null) === query) end++;
     if (command.blendConstant != null) pass.setBlendConstant(command.blendConstant);
     if (command.stencilReference != null) pass.setStencilReference(command.stencilReference);
-    calls += cache ? cache.execute(pass, commands, end - start, parameters.lightGroup, start, parameters.operations)
+    calls += cache && !direct ? cache.execute(pass, commands, end - start, parameters.lightGroup, start, parameters.operations)
       : encodeAnimationDraws(pass, commands, end - start, {...parameters, start});
     start = end;
   }

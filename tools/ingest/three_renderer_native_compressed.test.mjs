@@ -311,3 +311,21 @@ for (const [name, change, code] of [
   await assert.rejects(f.renderer.renderAsync(f.scene, f.camera), {code});
   assert.equal(f.textures.length, allocations); assert.equal(f.writes.length, 0); assert.equal(draws(f).length, 0);
 });
+
+test('hasFeature maps r186 GPUFeatureMap aliases (s3tc->bc, etc1->etc2) on renderer and backend', async t => {
+  const fBc = fixture(t, ['texture-compression-bc']);
+  await fBc.renderer.init();
+  assert.equal(fBc.renderer.hasFeature('texture-compression-bc'), true);
+  assert.equal(fBc.renderer.hasFeature('texture-compression-s3tc'), true);
+  assert.equal(fBc.renderer._backend.hasFeature('texture-compression-s3tc'), true);
+  assert.equal(fBc.renderer.hasFeature('texture-compression-etc1'), false);
+  assert.equal(fBc.renderer.hasFeature('texture-compression-etc2'), false);
+  assert.equal(await fBc.renderer.hasFeatureAsync('texture-compression-s3tc'), true);
+
+  const fEtc = fixture(t, ['texture-compression-etc2']);
+  await fEtc.renderer.init();
+  assert.equal(fEtc.renderer.hasFeature('texture-compression-etc2'), true);
+  assert.equal(fEtc.renderer.hasFeature('texture-compression-etc1'), true);
+  assert.equal(fEtc.renderer._backend.hasFeature('texture-compression-etc1'), true);
+  assert.equal(fEtc.renderer.hasFeature('texture-compression-s3tc'), false);
+});

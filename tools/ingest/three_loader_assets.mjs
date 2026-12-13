@@ -355,10 +355,13 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
       for (const specifier of node.specifiers)
         put(ast, specifier.local.name, importedBindings.get(specifier.local.name) ?? {kind: "import"});
     } else if (node.type === "VariableDeclaration") {
+      const parent = parents.at(-1);
+      const forOf = parent?.type === "ForOfStatement" && parent.left === node ? parent : null;
+      const forLoop = parent?.type === "ForStatement" && parent.init === node ? parent : null;
       for (const declaration of node.declarations) {
         const scope = containing(parents, parent => node.kind === "var"
           ? FUNCTION_TYPES.has(parent.type) || parent.type === "Program" : SCOPE_TYPES.has(parent.type));
-        bindPattern(scope, declaration.id, {kind: node.kind, init: declaration.init, declaration});
+        bindPattern(scope, declaration.id, {kind: node.kind, init: declaration.init, declaration, forOf, forLoop});
       }
     } else if (FUNCTION_TYPES.has(node.type)) {
       for (let index = 0; index < node.params.length; index++)
@@ -1023,6 +1026,198 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
     if (add.type !== "CallExpression" || memberName(add.callee) !== "add") return null;
     return menuValues(add.arguments[0], add.arguments[1]?.value, add);
   };
+  // Confined read-only static data tables (e.g. `const sections = [{ textures: [{ path: '...' }] }]`
+  // iterated with `for (const ... of ...)`) and bounded integer `for` loops.
+  // Any mutation, dynamic indexing, or escape of a non-primitive container fails closed.
+  const isProtoKey = key => key === "__proto__" || Object.hasOwn(Object.prototype, key);
+  const plainArrayExpr = node => node?.type === "ArrayExpression" && node.elements.length <= LIMIT &&
+    node.elements.every(element => element && element.type !== "SpreadElement");
+  const plainObjectExpr = node => node?.type === "ObjectExpression" && node.properties.length <= LIMIT &&
+    node.properties.every(property => property.type === "Property" && property.kind === "init" &&
+      !property.computed && !property.method && !isProtoKey(property.key.name ?? property.key.value));
+  const getStaticObjectProp = (object, key) => {
+    let value;
+    for (const property of object.properties) {
+      if ((property.key.name ?? property.key.value) === key) value = property.value;
+    }
+    return value;
+  };
+  const isPrimitiveNode = node => node === undefined ||
+    node?.type === "Literal" && !node.regex && (node.value === null || ["string", "number", "boolean"].includes(typeof node.value)) ||
+    node?.type === "Identifier" && node.name === "undefined" && !lookup(node.name, node) ||
+    Boolean(finite(node));
+  const isConfinedForOfPattern = (left, elements, checked) => {
+    if (left?.type !== "VariableDeclaration" || left.kind !== "const" || left.declarations.length !== 1) return false;
+    const id = left.declarations[0].id;
+    if (id.type === "Identifier") {
+      return isConfinedReadOnlyBinding(lookup(id.name, id), elements, checked);
+    }
+    if (id.type === "ObjectPattern") {
+      if (!elements.every(plainObjectExpr)) return false;
+      for (const property of id.properties) {
+        if (property.type !== "Property" || property.computed || property.value.type !== "Identifier") return false;
+        const key = property.key.name ?? property.key.value;
+        if (typeof key !== "string" || isProtoKey(key)) return false;
+        const propValues = elements.map(object => getStaticObjectProp(object, key));
+        if (!isConfinedReadOnlyBinding(lookup(property.value.name, property.value), propValues, checked)) return false;
+      }
+      return true;
+    }
+    return false;
+  };
+  const isConfinedReadOnlyUse = (exprNode, ancestors, valueNodes, checked) => {
+    const parent = ancestors.at(-2);
+    if (!parent) return false;
+    if (identityObservation(parent)) return true;
+    if (parent.type === "ForOfStatement" && parent.right === exprNode && !parent.await) {
+      if (!valueNodes.every(plainArrayExpr)) return false;
+      const elements = valueNodes.flatMap(array => array.elements);
+      if (elements.length > LIMIT) return false;
+      return isConfinedForOfPattern(parent.left, elements, checked);
+    }
+    if (parent.type === "MemberExpression" && parent.object === exprNode && !parent.optional) {
+      const key = memberName(parent);
+      if (!key || isProtoKey(key)) return false;
+      const grandparent = ancestors.at(-3);
+      const patternTarget = ["ArrayPattern", "RestElement"].includes(grandparent?.type) ||
+        grandparent?.type === "AssignmentPattern" && grandparent.left === parent ||
+        grandparent?.type === "Property" && grandparent.value === parent && ancestors.at(-4)?.type === "ObjectPattern";
+      if (patternTarget ||
+          grandparent?.type === "AssignmentExpression" && grandparent.left === parent ||
+          grandparent?.type === "UpdateExpression" && grandparent.argument === parent ||
+          grandparent?.type === "UnaryExpression" && grandparent.operator === "delete" && grandparent.argument === parent ||
+          grandparent?.type === "CallExpression" && grandparent.callee === parent ||
+          grandparent?.type === "NewExpression" && grandparent.callee === parent ||
+          grandparent?.type === "ForInStatement" && grandparent.left === parent ||
+          grandparent?.type === "ForOfStatement" && grandparent.left === parent) return false;
+      if (key === "length" && valueNodes.every(plainArrayExpr)) return true;
+      if (!valueNodes.every(plainObjectExpr)) return false;
+      const propValues = valueNodes.map(object => getStaticObjectProp(object, key));
+      if (propValues.every(isPrimitiveNode)) return true;
+      return isConfinedReadOnlyUse(parent, ancestors.slice(0, -1), propValues, checked);
+    }
+    return false;
+  };
+  const isConfinedReadOnlyBinding = (binding, valueNodes, checked) => {
+    if (!binding || exported.has(binding) || binding.kind !== "const") return false;
+    if (checked.has(binding)) return true;
+    if (valueNodes.every(isPrimitiveNode)) return true;
+    checked.add(binding);
+    return (refs.get(binding) ?? []).every(ref => isConfinedReadOnlyUse(ref.node, ref.ancestors, valueNodes, checked));
+  };
+  const staticTableNodes = (node, active = new Set(), checked = new Set(), state = { usedForOf: false }) => {
+    if (!node || active.size >= 64) return null;
+    if (plainArrayExpr(node) || plainObjectExpr(node)) return [node];
+    if (node.type === "MemberExpression" && !node.optional) {
+      const key = memberName(node);
+      if (!key || isProtoKey(key)) return null;
+      const owners = staticTableNodes(node.object, active, checked, state);
+      if (!owners || !owners.every(plainObjectExpr)) return null;
+      return owners.map(object => getStaticObjectProp(object, key));
+    }
+    if (node.type !== "Identifier") return null;
+    const binding = lookup(node.name, node);
+    if (!binding || exported.has(binding) || binding.kind !== "const" || active.has(binding)) return null;
+    const next = new Set(active).add(binding);
+    let values;
+    if (binding.forOf) {
+      if (binding.forOf.await) return null;
+      state.usedForOf = true;
+      const containers = staticTableNodes(binding.forOf.right, next, checked, state);
+      if (!containers || !containers.every(plainArrayExpr)) return null;
+      const elements = containers.flatMap(array => array.elements);
+      if (!elements.length || elements.length > LIMIT) return null;
+      if (binding.forOf.right.type === "ArrayExpression" &&
+          !isConfinedForOfPattern(binding.forOf.left, elements, checked)) return null;
+      values = elements;
+    } else if (binding.valueInit) {
+      values = staticTableNodes(binding.valueInit, next, checked, state);
+      if (!values) return null;
+    } else return null;
+    if (!binding.projection) return null;
+    for (const key of binding.projection) {
+      if (isProtoKey(key) || !values.every(plainObjectExpr)) return null;
+      values = values.map(object => getStaticObjectProp(object, key));
+    }
+    if (!binding.forOf && !isConfinedReadOnlyBinding(binding, values, checked)) return null;
+    return values;
+  };
+  const forOfTableNodes = node => {
+    const state = { usedForOf: false };
+    const values = staticTableNodes(node, new Set(), new Set(), state);
+    return state.usedForOf ? values : null;
+  };
+  const staticInt = (node, active = new Set()) => {
+    if (!node || active.size >= 64) return null;
+    if (node.type === "Literal" && typeof node.value === "number" && Number.isSafeInteger(node.value)) return node.value;
+    if (node.type === "UnaryExpression" && (node.operator === "+" || node.operator === "-")) {
+      const value = staticInt(node.argument, active);
+      return value === null ? null : node.operator === "-" ? -value : value;
+    }
+    if (node.type === "Identifier") {
+      const binding = lookup(node.name, node);
+      if (binding?.kind === "const" && !exported.has(binding) && binding.projection?.length === 0 && !active.has(binding))
+        return staticInt(binding.init, new Set(active).add(binding));
+    }
+    return null;
+  };
+  const boundedLoopIntStrings = node => {
+    if (sourceType !== "module" || directEval || node?.type !== "Identifier") return null;
+    const binding = lookup(node.name, node);
+    const loop = binding?.forLoop;
+    if (!loop || binding.kind !== "let" || binding.declaration?.id?.type !== "Identifier") return null;
+    const start = staticInt(binding.init);
+    if (start === null) return null;
+    const test = loop.test, update = loop.update;
+    if (test?.type !== "BinaryExpression" || !["<", "<="].includes(test.operator) ||
+        test.left?.type !== "Identifier" || lookup(test.left.name, test.left) !== binding) return null;
+    const end = staticInt(test.right);
+    if (end === null) return null;
+    let step = null;
+    if (update?.type === "UpdateExpression" && update.operator === "++" &&
+        update.argument?.type === "Identifier" && lookup(update.argument.name, update.argument) === binding) {
+      step = 1;
+    } else if (update?.type === "AssignmentExpression" && update.operator === "+=" &&
+        update.left?.type === "Identifier" && lookup(update.left.name, update.left) === binding) {
+      const delta = staticInt(update.right);
+      if (delta !== null && delta > 0) step = delta;
+    }
+    if (!step) return null;
+    for (const ref of refs.get(binding) ?? []) {
+      if (ref.parent === update && (ref.parent.argument === ref.node || ref.parent.left === ref.node)) continue;
+      if (ref.parent?.type === "AssignmentExpression" && ref.parent.left === ref.node ||
+          ref.parent?.type === "UpdateExpression" && ref.parent.argument === ref.node ||
+          ref.ancestors.some(a => ["AssignmentPattern", "ObjectPattern", "ArrayPattern", "RestElement"].includes(a.type)) ||
+          ref.parent?.type === "ForInStatement" && ref.parent.left === ref.node ||
+          ref.parent?.type === "ForOfStatement" && ref.parent.left === ref.node) return null;
+    }
+    const values = [];
+    for (let current = start; test.operator === "<" ? current < end : current <= end; current += step) {
+      values.push(String(current));
+      if (values.length > LIMIT) return null;
+    }
+    return values.length ? values : null;
+  };
+  const privateHelperBinding = fn => {
+    const parent = ancestorsByNode.get(fn)?.at(-2);
+    let helper = null;
+    if (fn.type === "FunctionDeclaration" && ["Program", "BlockStatement"].includes(parent?.type)) {
+      helper = lookup(fn.id.name, fn);
+      if (helper !== lookup(fn.id.name, parent)) return null;
+    } else if (!fn.id && parent?.type === "VariableDeclarator" && parent.id.type === "Identifier") {
+      helper = lookup(parent.id.name, parent);
+      if (helper?.kind !== "const" || helper.init !== fn) return null;
+    }
+    return helper && !exported.has(helper) && !(helper.kind === "function" && parameterChanged(helper)) ? helper : null;
+  };
+  const usesArguments = fn => {
+    if (fn.type === "ArrowFunctionExpression") return false;
+    let found = false;
+    walk.full(fn.body, child => {
+      if (child.type === "Identifier" && child.name === "arguments") found = true;
+    });
+    return found;
+  };
   // Follow a URL through private module helpers without calling them or
   // rewriting their arguments. One unknown invocation invalidates the set.
   const loadUrls = (argument) => {
@@ -1031,35 +1226,84 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
       if (!node || --budget < 0) return null;
       const known = finite(node);
       if (known || sourceType !== "module" || directEval) return known;
-      if (node.type === "MemberExpression") return menuValues(node.object, memberName(node));
-      if (node.type === "BinaryExpression" && node.operator === "+" && typeof node.left.value === "string") {
-        const suffixes = resolve(node.right, active);
-        return suffixes?.every(value => node.left.value.length + value.length <= 65536)
-          ? suffixes.map(value => node.left.value + value) : null;
+      if (node.type === "ConditionalExpression") {
+        const consequent = resolve(node.consequent, active), alternate = resolve(node.alternate, active);
+        if (!consequent || !alternate) return null;
+        const unique = [...new Set([...consequent, ...alternate])];
+        return unique.length <= LIMIT ? unique : null;
       }
-      if (node.type === "BinaryExpression" && node.operator === "+" && typeof node.right.value === "string") {
-        const prefixes = resolve(node.left, active);
-        return prefixes?.every(value => value.length + node.right.value.length <= 65536)
-          ? prefixes.map(value => value + node.right.value) : null;
+      if (node.type === "TemplateLiteral") {
+        let acc = [node.quasis[0].value.cooked ?? node.quasis[0].value.raw];
+        for (let i = 0; i < node.expressions.length; i++) {
+          const part = resolve(node.expressions[i], active) ?? boundedLoopIntStrings(node.expressions[i]);
+          const tail = node.quasis[i + 1].value.cooked ?? node.quasis[i + 1].value.raw;
+          if (!part || acc.length * part.length > LIMIT) return null;
+          const nextAcc = new Set();
+          for (const prefix of acc) for (const val of part) {
+            if (prefix.length + val.length + tail.length > 65536) return null;
+            nextAcc.add(prefix + val + tail);
+            if (nextAcc.size > LIMIT) return null;
+          }
+          acc = [...nextAcc];
+        }
+        return acc;
+      }
+      if (node.type === "BinaryExpression" && node.operator === "+") {
+        const leftStr = resolve(node.left, active);
+        const rightStr = resolve(node.right, active);
+        // Match ECMAScript `+`: require at least one proven string side so
+        // `int + int` is never misread as string concatenation.
+        const left = leftStr ?? (rightStr ? boundedLoopIntStrings(node.left) : null);
+        const right = rightStr ?? (leftStr ? boundedLoopIntStrings(node.right) : null);
+        if (!left || !right || left.length * right.length > LIMIT) return null;
+        const unique = new Set();
+        for (const a of left) for (const b of right) {
+          if (a.length + b.length > 65536) return null;
+          unique.add(a + b);
+          if (unique.size > LIMIT) return null;
+        }
+        return [...unique];
+      }
+      if (node.type === "MemberExpression") {
+        const menu = menuValues(node.object, memberName(node));
+        if (menu) return menu;
+        const nodes = forOfTableNodes(node);
+        if (!nodes?.length) return null;
+        const urls = new Set();
+        for (const item of nodes) {
+          const values = item !== undefined ? resolve(item, active) : null;
+          if (!values) return null;
+          for (const url of values) urls.add(url);
+          if (urls.size > LIMIT) return null;
+        }
+        return urls.size ? [...urls] : null;
       }
       if (node.type !== "Identifier") return null;
       const binding = lookup(node.name, node);
       if (!binding || active.has(binding)) return null;
       const next = new Set(active).add(binding);
-      if (binding.kind === "const") return resolve(binding.init, next);
+      if (binding.kind === "const") {
+        if (binding.init) return resolve(binding.init, next);
+        if (binding.forOf) {
+          const nodes = forOfTableNodes(node);
+          if (!nodes?.length) return null;
+          const urls = new Set();
+          for (const item of nodes) {
+            const values = item !== undefined ? resolve(item, next) : null;
+            if (!values) return null;
+            for (const url of values) urls.add(url);
+            if (urls.size > LIMIT) return null;
+          }
+          return urls.size ? [...urls] : null;
+        }
+        return null;
+      }
       if (binding.kind !== "parameter" || parameterChanged(binding)) return null;
       const {function: fn, parameterIndex: index} = binding;
       if (fn.params[index]?.type !== "Identifier") return null;
       const parent = ancestorsByNode.get(fn)?.at(-2);
-      let helper;
-      if (fn.type === "FunctionDeclaration" && ["Program", "BlockStatement"].includes(parent?.type)) {
-        helper = lookup(fn.id.name, fn);
-        if (helper !== lookup(fn.id.name, parent)) return null;
-      } else if (!fn.id && parent?.type === "VariableDeclarator" && parent.id.type === "Identifier") {
-        helper = lookup(parent.id.name, parent);
-        if (helper?.kind !== "const" || helper.init !== fn) return null;
-      } else return !fn.id && index === 0 ? changeValues(parent, fn) : null;
-      if (!helper || exported.has(helper)) return null;
+      const helper = privateHelperBinding(fn);
+      if (!helper) return !fn.id && index === 0 ? changeValues(parent, fn) : null;
       const urls = new Set();
       for (const {node: ref, parent: call} of refs.get(helper) ?? []) {
         if (call.type !== "CallExpression" || call.optional) return null;
@@ -1075,18 +1319,88 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
     };
     return resolve(argument, new Set());
   };
+  const isDirectCubeLoadRef = ref => ref.parent?.type === "CallExpression" && ref.parent.arguments[0] === ref.node &&
+    ["load", "loadAsync"].includes(memberName(ref.parent.callee)) &&
+    CUBE_URL_LOADERS.has(instance(ref.parent.callee.object, ref.parent)?.loader);
+  const isConfinedCubeHelperArgRef = (ref, activeHelpers) => {
+    const call = ref.parent;
+    if (call?.type !== "CallExpression" || call.optional || call.callee?.type !== "Identifier") return false;
+    const argIndex = call.arguments.indexOf(ref.node);
+    if (argIndex < 0 || call.arguments.slice(0, argIndex + 1).some(arg => arg.type === "SpreadElement")) return false;
+    const helper = lookup(call.callee.name, call.callee);
+    if (!helper || exported.has(helper)) return false;
+    const fn = helper.kind === "function" && !parameterChanged(helper) ? helper.function :
+      helper.kind === "const" && FUNCTION_TYPES.has(helper.init?.type) ? helper.init : null;
+    if (!fn || fn.params[argIndex]?.type !== "Identifier" || usesArguments(fn)) return false;
+    const paramBinding = scopes.get(fn)?.get(fn.params[argIndex].name);
+    if (!paramBinding || parameterChanged(paramBinding) || activeHelpers.has(paramBinding)) return false;
+    const nextHelpers = new Set(activeHelpers).add(paramBinding);
+    return (refs.get(paramBinding) ?? []).every(paramRef =>
+      isDirectCubeLoadRef(paramRef) || isConfinedCubeHelperArgRef(paramRef, nextHelpers));
+  };
   const cubeUrls = (node, active = new Set()) => {
     if (node?.type === "Identifier") {
       const binding = lookup(node.name, node);
-      if (binding?.kind !== "const" || active.has(binding)) return null;
-      // Const arrays remain mutable. Only admit arrays whose references are
-      // direct load/loadAsync arguments; mutations and escapes are unresolved.
-      for (const ref of refs.get(binding) ?? []) {
-        if (ref.parent?.type !== "CallExpression" || ref.parent.arguments[0] !== ref.node ||
-            !["load", "loadAsync"].includes(memberName(ref.parent.callee)) ||
-            !CUBE_URL_LOADERS.has(instance(ref.parent.callee.object, ref.parent)?.loader)) return null;
+      if (!binding || active.has(binding)) return null;
+      const next = new Set(active).add(binding);
+      if (binding.kind === "parameter" && sourceType === "module" && !directEval && !parameterChanged(binding)) {
+        const {function: fn, parameterIndex: index} = binding;
+        if (fn.params[index]?.type !== "Identifier" || usesArguments(fn)) return null;
+        const helper = privateHelperBinding(fn);
+        if (!helper) return null;
+        if (!(refs.get(binding) ?? []).every(ref =>
+            isDirectCubeLoadRef(ref) || isConfinedCubeHelperArgRef(ref, new Set([binding])))) return null;
+        const urls = new Set();
+        for (const {node: ref, parent: call} of refs.get(helper) ?? []) {
+          if (call?.type !== "CallExpression" || call.optional || call.callee !== ref ||
+              call.arguments.slice(0, index + 1).some(arg => arg.type === "SpreadElement")) return null;
+          const values = cubeUrls(call.arguments[index], next);
+          if (!values) return null;
+          for (const url of values) urls.add(url);
+          if (urls.size > LIMIT) return null;
+        }
+        return urls.size ? [...urls] : null;
       }
-      return cubeUrls(binding.init, new Set(active).add(binding));
+      if (binding.kind !== "const" || exported.has(binding)) return null;
+      // Const arrays remain mutable. Only admit arrays whose references are
+      // direct load/loadAsync arguments, confined helper arguments, or
+      // statement-level .push(url) builders; other mutations and escapes stay unresolved.
+      const pushedUrls = new Set();
+      let hasPush = false;
+      for (const ref of refs.get(binding) ?? []) {
+        if (isDirectCubeLoadRef(ref)) continue;
+        if (sourceType === "module" && !directEval && isConfinedCubeHelperArgRef(ref, new Set())) continue;
+        if (sourceType === "module" && !directEval &&
+            ref.parent?.type === "MemberExpression" && ref.parent.object === ref.node &&
+            memberName(ref.parent) === "push") {
+          const call = ref.ancestors.at(-3);
+          const stmt = ref.ancestors.at(-4);
+          if (call?.type === "CallExpression" && call.callee === ref.parent && !call.optional &&
+              call.arguments.length >= 1 && call.arguments.every(arg => arg.type !== "SpreadElement") &&
+              stmt?.type === "ExpressionStatement" && stmt.expression === call) {
+            hasPush = true;
+            for (const arg of call.arguments) {
+              const values = loadUrls(arg);
+              if (!values) return null;
+              for (const url of values) pushedUrls.add(url);
+              if (pushedUrls.size > LIMIT) return null;
+            }
+            continue;
+          }
+        }
+        return null;
+      }
+      if (hasPush) {
+        if (binding.init?.type !== "ArrayExpression" || binding.init.elements.some(el => !el || el.type === "SpreadElement")) return null;
+        for (const el of binding.init.elements) {
+          const values = loadUrls(el);
+          if (!values) return null;
+          for (const url of values) pushedUrls.add(url);
+          if (pushedUrls.size > LIMIT) return null;
+        }
+        return pushedUrls.size ? [...pushedUrls] : null;
+      }
+      return cubeUrls(binding.init, next);
     }
     if (node?.type !== "ArrayExpression" || node.elements.length !== 6) return null;
     const elements = node.elements.map((element) => finite(element));

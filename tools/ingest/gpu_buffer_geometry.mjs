@@ -321,7 +321,7 @@ function createResidency(device, geometry, {
   // The accepted state of an immutable source. Release, retirement and failure
   // clear current, so the next update reads the source again.
   const immutable = immutableSources.has(geometry);
-  let settled = null;
+  let settled = null, settledShape = null;
   const stopped = new Promise((_, reject) => { rejectStopped = reject; }); stopped.catch(() => {});
   const stats = {allocations: 0, uploads: 0, uploadedBytes: 0, updates: 0};
   const detached = new Map();
@@ -341,7 +341,7 @@ function createResidency(device, geometry, {
     for (const [record, owner] of retiredRecords) destroyRecord(owner, record);
     for (const [ref, record] of detached) destroyRecord(ref.deref(), record);
     detached.clear();
-    records = new Map(); setAllocatedBytes(0); current = null; generation++;
+    records = new Map(); setAllocatedBytes(0); current = null; settled = null; settledShape = null; generation++;
   }
   function retirePrivate(owner, record) {
     if (busy) fail('REENTRANT', 'Cannot retire private geometry during an upload');
@@ -672,8 +672,95 @@ function createResidency(device, geometry, {
         indexFormat: shape.indexFormat, indexCount: shape.indexCount, generation,
         ...(shape.instanceCapacity !== undefined ? {instanceCapacity: shape.instanceCapacity, instanced: shape.instanced} : {})});
       settled = immutable && shared.length === 0 ? current : null;
+      settledShape = settled ? shape : null;
       version++; stats.updates++;
       return handle;
+    } finally { busy = false; }
+  }
+  function planImmutableReplacement(nextGeometry) {
+    if (!immutable || settled === null || settled !== current || !settledShape ||
+        disposed || terminal || busy || sourceAttributeCallbacks || !sceneOwnedBuffers ||
+        !immutableSources.has(nextGeometry) || nextGeometry === geometry) return null;
+    let nextShape;
+    try { nextShape = describeSource(nextGeometry, device); } catch { return null; }
+    if (nextShape.signature !== current.signature || nextShape.vertexCount !== current.vertexCount ||
+        nextShape.indexFormat !== current.indexFormat || nextShape.indexCount !== current.indexCount ||
+        nextShape.streams.length !== settledShape.streams.length ||
+        Boolean(nextShape.indexOwner) !== Boolean(settledShape.indexOwner)) return null;
+    const mapping = new Map(), mappedPrev = new Set();
+    const matchEntry = (prevOwner, nextEntry) => {
+      if (!prevOwner || !nextEntry || nextEntry.borrowed || nextEntry.array == null) return false;
+      const record = records.get(prevOwner);
+      if (!record || record.borrowed || record.closed) return false;
+      if (nextEntry.source.elementType !== record.elementType ||
+          nextEntry.conversion?.key !== record.conversion?.key ||
+          (nextEntry.divisor ?? 1) !== record.divisor ||
+          nextEntry.stride !== record.stride) return false;
+      const logical = nextEntry.conversion ? nextEntry.source.length * 4 : nextEntry.source.byteLength;
+      if (logical !== record.logicalBytes) return false;
+      const existing = mapping.get(nextEntry.owner);
+      if (existing) return existing.record === record;
+      if (mappedPrev.has(prevOwner)) return false;
+      mappedPrev.add(prevOwner);
+      mapping.set(nextEntry.owner, {record, entry: nextEntry});
+      return true;
+    };
+    for (let i = 0; i < settledShape.streams.length; i++) {
+      if (!matchEntry(settledShape.streams[i].owner, nextShape.streams[i])) return null;
+    }
+    if (settledShape.indexOwner) {
+      if (!matchEntry(settledShape.indexOwner, nextShape.owners.get(nextShape.indexOwner))) return null;
+    }
+    if (mappedPrev.size !== records.size) return null;
+    return {nextShape, mapping};
+  }
+  function arrayMatchesShadow(array, record) {
+    if (record.shadowStale || record.conversion || record.divisor !== 1) return false;
+    const bytes = new Uint8Array(array.buffer, array.byteOffset, array.byteLength);
+    if (bytes.byteLength !== record.logicalBytes) return false;
+    const shadow = record.shadow;
+    for (let i = 0; i < bytes.byteLength; i++) if (bytes[i] !== shadow[i]) return false;
+    return true;
+  }
+  function replaceImmutable(nextGeometry) {
+    const plan = planImmutableReplacement(nextGeometry);
+    if (!plan) return false;
+    const {nextShape, mapping} = plan;
+    busy = true;
+    try {
+      const nextRecords = new Map();
+      for (const [newOwner, {record, entry}] of mapping) {
+        if (!arrayMatchesShadow(entry.array, record)) write(record, entry.array, 0, entry.array.length, true);
+        record.version = newOwner.version;
+        nextRecords.set(newOwner, record);
+      }
+      records = nextRecords;
+      geometry.removeEventListener?.('dispose', onDispose);
+      geometry = nextGeometry;
+      geometry.addEventListener?.('dispose', onDispose);
+      const indexRecord = nextShape.indexOwner ? records.get(nextShape.indexOwner) : null;
+      const Index = nextShape.indexFormat === 'uint16' ? Uint16Array : Uint32Array;
+      const indexData = indexRecord && !indexRecord.borrowed
+        ? new Index(indexRecord.shadow.buffer, 0, indexRecord.logicalBytes / Index.BYTES_PER_ELEMENT) : null;
+      current = Object.freeze({
+        assertCurrent: current.assertCurrent,
+        shared: current.shared,
+        get indexRevision() { return indexRecord?.revision ?? 0; },
+        corners: null,
+        readIndex: indexData ? i => indexData[integer(i, 0, nextShape.indexCount - 1, 'resident index')] : null,
+        layouts: nextShape.layouts, signature: nextShape.signature, channels: nextShape.channels,
+        vertexBuffers: current.vertexBuffers,
+        vertexCount: nextShape.vertexCount, indexBuffer: current.indexBuffer,
+        indexFormat: nextShape.indexFormat, indexCount: nextShape.indexCount, generation,
+        ...(nextShape.instanceCapacity !== undefined ? {instanceCapacity: nextShape.instanceCapacity, instanced: nextShape.instanced} : {}),
+      });
+      settled = current;
+      settledShape = nextShape;
+      version++; stats.updates++;
+      return true;
+    } catch (error) {
+      current = null; settled = null; settledShape = null;
+      throw error;
     } finally { busy = false; }
   }
   const onDispose = () => {
@@ -720,7 +807,10 @@ function createResidency(device, geometry, {
       }
     },
   });
-  registry.set(handle, {device, geometry, live, current: () => current, settled: () => settled !== null && settled === current});
+  registry.set(handle, {device, get geometry() { return geometry; }, live, current: () => current,
+    settled: () => settled !== null && settled === current,
+    canReplaceImmutable: nextGeometry => planImmutableReplacement(nextGeometry) !== null,
+    replaceImmutable});
   ledger?.adopt(handle);
   releaseDeviceLoss = subscribeGpuDeviceLoss(device.lost,
     info => { if (!disposed) stop(new BufferGeometryGpuError('GEOMETRY_GPU_LOST', info?.message || 'Device lost')); },
@@ -861,6 +951,15 @@ export function programGeometrySnapshot(handle, device) {
     settledSnapshots.set(snapshot, settled);
   }
   return settled;
+}
+export function canReplaceImmutableProgramGeometry(handle, device, nextGeometry) {
+  const state = programStates.get(handle);
+  return Boolean(state && state.device === device && state.canReplaceImmutable?.(nextGeometry));
+}
+export function replaceImmutableProgramGeometry(handle, device, nextGeometry) {
+  const state = programStates.get(handle);
+  if (!state || state.device !== device) return false;
+  return state.replaceImmutable?.(nextGeometry) === true;
 }
 const settledSnapshots = new WeakMap();
 

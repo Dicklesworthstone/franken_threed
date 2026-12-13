@@ -28,7 +28,7 @@
 import {createGpuAnimationRenderer} from './animation_render.mjs';
 import {createGpuBufferGeometry, bufferGeometrySnapshot, createGpuInstanceAttributes,
   instanceAttributesSnapshot, inspectInstanceAttributes,createGpuProgramGeometry,programGeometrySnapshot,
-  createGpuResidencyAccount} from './gpu_buffer_geometry.mjs';
+  canReplaceImmutableProgramGeometry,replaceImmutableProgramGeometry,createGpuResidencyAccount} from './gpu_buffer_geometry.mjs';
 import {createGpuThreeTextures,createThreeTextureBindings} from './three_textures.mjs';
 import {evaluateSssActivation} from './gpu_penner_sss.mjs';
 import {hasThreeDeformation, inspectThreeDeformation, createGpuThreeDeformation,
@@ -36,7 +36,7 @@ import {hasThreeDeformation, inspectThreeDeformation, createGpuThreeDeformation,
 import {createThreeSceneRaster} from './three_scene_raster.mjs';
 import {threeSpriteCount,threeSpriteWorldMatrix} from './three_sprites.mjs';
 import {hasThreeNodeProgram} from './three_node_program.mjs';
-import {isRetiredBundleGeometry,bundleGeometryBase} from './three_node_bundle_geometry.mjs';
+import {isRetiredBundleGeometry,bundleGeometryBase,isSameResidencyBundleReplacement} from './three_node_bundle_geometry.mjs';
 import {applyThreePassMaterial, applyThreePassClear,
   recordThreePassMaterial, recordThreePassClear} from './three_pass_state.mjs';
 export class ThreeSceneError extends Error {
@@ -1396,19 +1396,62 @@ export async function createGpuThreeScene(device,scene,{
     return {nodeProgram,options:{nodeProgram,raster,topology,...(stripIndexFormat?{stripIndexFormat}:{})},values:{},clipped:null,
       structural:[trackMaterial(material),'native-node',nodeProgram.key,topology,stripIndexFormat,JSON.stringify(raster)]};
   }
-  function nativeDrawBinding(packet){
+  function canMoveProgramGeometry(oldSource,targetSource,gpu){
+    const oldMap=programGeometries.get(oldSource),targetMap=programGeometries.get(targetSource);
+    if(!oldMap)return false;
+    let found=false;
+    for(const [k,g] of oldMap)if(g===gpu){
+      found=true;
+      if(targetMap?.has(k)&&targetMap.get(k)!==gpu)return false;
+    }
+    return found;
+  }
+  function commitProgramGeometryReplacement(gpu,oldSource,targetSource){
+    if(!replaceImmutableProgramGeometry(gpu,device,targetSource))
+      fail('PREPARE','Prepare the captured native node program before drawing it');
+    const oldMap=programGeometries.get(oldSource);
+    if(oldMap){
+      let targetMap=programGeometries.get(targetSource);
+      if(!targetMap)programGeometries.set(targetSource,targetMap=new Map());
+      for(const [k,g] of [...oldMap])if(g===gpu){oldMap.delete(k);targetMap.set(k,gpu);}
+      if(!oldMap.size)programGeometries.delete(oldSource);
+    }
+    for(const entry of entries)if(entry.programGeometry===gpu)entry.programSource=targetSource;
+    for(const entry of retired.keys())if(entry.programGeometry===gpu)entry.programSource=targetSource;
+  }
+  function nativeDrawBinding(packet,planned=null){
     const desc=nodeDescription(packet.binding),records=lookup.get(packet.object)?.get(packet.material);
-    const binding=records?.find(e=>!e.mesh.disposed&&e.nodeProgram&&
-      e.programSource===(packet.binding.programGeometry??packet.binding.geometry)&&same(e.structural,desc.structural));
-    if(!binding)fail('PREPARE','Prepare the captured native node program before drawing it');
-    return {desc,binding};
+    const targetSource=packet.binding.programGeometry??packet.binding.geometry;
+    let binding=records?.find(e=>!e.mesh.disposed&&e.nodeProgram&&
+      e.programSource===targetSource&&same(e.structural,desc.structural));
+    if(binding){
+      if(planned?.has(binding.programGeometry)&&planned.get(binding.programGeometry).targetSource!==targetSource)
+        fail('PREPARE','Prepare the captured native node program before drawing it');
+      return {desc,binding};
+    }
+    if(planned){
+      binding=records?.find(e=>!e.mesh.disposed&&e.nodeProgram&&e.programGeometry&&same(e.structural,desc.structural)&&
+        isSameResidencyBundleReplacement(e.programSource,targetSource)&&
+        canMoveProgramGeometry(e.programSource,targetSource,e.programGeometry)&&
+        canReplaceImmutableProgramGeometry(e.programGeometry,device,targetSource));
+      if(binding){
+        const existing=planned.get(binding.programGeometry);
+        if(existing){
+          if(existing.targetSource!==targetSource)
+            fail('PREPARE','Prepare the captured native node program before drawing it');
+        }else planned.set(binding.programGeometry,{oldSource:binding.programSource,targetSource});
+        return {desc,binding};
+      }
+    }
+    fail('PREPARE','Prepare the captured native node program before drawing it');
   }
   function assertNativePrepared(nodeFrame){
     live();
     // Preparation is retryable only before resource transactions. In
     // particular, borrowed framebuffer destinations terminalize callback
     // failures because those callbacks may already have submitted GPU writes.
-    for(const packet of nodeFrame.draws)nativeDrawBinding(packet);
+    const planned=new Map();
+    for(const packet of nodeFrame.draws)nativeDrawBinding(packet,planned);
   }
   function desired(nodes){
     const clippingFrame=clippingState();
@@ -2411,8 +2454,9 @@ export async function createGpuThreeScene(device,scene,{
         if(!object.frustumCulled||shadowFrame.frustum===null||object.intersectsFrustum(shadowFrame.frustum))append(object,0,0,true);
       let nativeBackground = null;
       const bundleTail = [];
+      const plannedNativeGeometry=new Map();
       if(passNodeFrame)for(const packet of passNodeFrame.draws){
-        const {desc,binding}=nativeDrawBinding(packet);
+        const {desc,binding}=nativeDrawBinding(packet,plannedNativeGeometry);
         const draw={...packet,desc:[desc],bindings:[binding],shadowPass:false,nodeProgram:true};
         if(packet.nodeBundle)bundleTail.push(draw);
         else if(packet.background)nativeBackground=draw;
@@ -2823,6 +2867,11 @@ export async function createGpuThreeScene(device,scene,{
         const drawCamera=item.shadowPass?shadowLightSource.shadow.camera:view?.camera??camera;
         if(item.nodeProgram){
           const gpu=item.bindings[0].programGeometry;
+          const pendingReplace=plannedNativeGeometry.get(gpu);
+          if(pendingReplace){
+            plannedNativeGeometry.delete(gpu);
+            commitProgramGeometryReplacement(gpu,pendingReplace.oldSource,pendingReplace.targetSource);
+          }
           if(!updated.has(gpu)){gpu.update({maxAdditionalBytes:Math.max(0,maxGeometryBytes-geometryBytes())});updated.add(gpu);}
           if(item.bindings[0].signature!==programSignature(programGeometrySnapshot(gpu,device),true,item.bindings[0].topology))
             fail('PREPARE','Native node geometry layout changed; prepare the captured program again');

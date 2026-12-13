@@ -932,10 +932,11 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
   const PMREM_CTOR = 1n << 31n, PMREM = 1n << 32n, PMREM_NAMESPACE = 1n << 33n;
   const CUBE_CAMERA_CTOR = 1n << 34n, CUBE_CAMERA = 1n << 35n;
   const QUAD_MESH_CTOR = 1n << 36n, QUAD_MESH = 1n << 37n, QUAD_MESH_NAMESPACE = 1n << 38n;
+  const KTX2_LOADER_CTOR = 1n << 39n, KTX2_LOADER_NAMESPACE = 1n << 40n;
   const pipelineConstructors = new Set(["RenderPipeline", "DirectRenderPipeline", "PostProcessing"]);
   const pmremConstructors = new Set(["PMREMGenerator"]);
   const CONTROL_CONSTRUCTORS = ORBIT_CTOR | DRAG_CTOR;
-  const CONSTRUCTOR = WEBGL | WEBGPU, ALL_CONSTRUCTORS = CONSTRUCTOR | CONTROL_CONSTRUCTORS | BASE_CTOR | COMPOSER_CTOR | PASS_CTOR | GPGPU_CTOR | INSPECTOR_CTOR | PIPELINE_CTOR | PMREM_CTOR | CUBE_CAMERA_CTOR | QUAD_MESH_CTOR;
+  const CONSTRUCTOR = WEBGL | WEBGPU, ALL_CONSTRUCTORS = CONSTRUCTOR | CONTROL_CONSTRUCTORS | BASE_CTOR | COMPOSER_CTOR | PASS_CTOR | GPGPU_CTOR | INSPECTOR_CTOR | PIPELINE_CTOR | PMREM_CTOR | CUBE_CAMERA_CTOR | QUAD_MESH_CTOR | KTX2_LOADER_CTOR;
   const RESOURCE = RENDERER | CANVAS | ALL_CONSTRUCTORS | NAMESPACE | CONTROLS | COMPOSER | PASS | GPGPU | INSPECTOR | PIPELINE | PMREM | CUBE_CAMERA | QUAD_MESH;
   const consumerKind = role => role === "orbit" ? ORBIT_CTOR : role === "base" ? BASE_CTOR :
     role === "first-person" ? FIRST_PERSON_CTOR : role === "gpu-computation" ? GPGPU_CTOR :
@@ -943,7 +944,7 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
     role === "pointer-lock" ? POINTER_LOCK_CTOR : role === "drag" ? DRAG_CTOR :
     role === "renderer-inspector" ? INSPECTOR_CTOR : role === "render-pipeline" ? PIPELINE_CTOR :
     role === "pmrem-generator" ? PMREM_CTOR : role === "cube-camera" ? CUBE_CAMERA_CTOR :
-    role === "quad-mesh" ? QUAD_MESH_CTOR :
+    role === "quad-mesh" ? QUAD_MESH_CTOR : role === "ktx2-loader" ? KTX2_LOADER_CTOR :
     role === "webgpu" ? WEBGPU : role === "webgl" ? WEBGL : role === "composer" ? COMPOSER_CTOR : role === "pass" ? PASS_CTOR : 0n;
   const baseNamespaceBits = role => {
     if (!role || role !== "base" && !role.endsWith("-base")) return 0n;
@@ -1004,6 +1005,7 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
             role === "map" ? MAP_NAMESPACE : role === "trackball" ? TRACKBALL_NAMESPACE : role === "fly" ? FLY_NAMESPACE :
             role === "pointer-lock" ? POINTER_LOCK_NAMESPACE : role === "drag" ? DRAG_NAMESPACE :
             role === "renderer-inspector" ? INSPECTOR_NAMESPACE :
+            role === "ktx2-loader" ? KTX2_LOADER_NAMESPACE :
             role === "gpu-computation" ? GPGPU_NAMESPACE : baseNamespaceBits(role);
           cell.kind |= NAMESPACE | cell.consumerSource;
         }
@@ -1052,6 +1054,7 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
     if (object & PMREM_NAMESPACE && names.some(name => pmremConstructors.has(name))) result |= PMREM_CTOR;
     if (consumerContract?.cubeCameras && object & BASE_NAMESPACE && names.includes("CubeCamera")) result |= CUBE_CAMERA_CTOR;
     if (object & QUAD_MESH_NAMESPACE && names.includes("QuadMesh")) result |= QUAD_MESH_CTOR;
+    if (object & KTX2_LOADER_NAMESPACE && names.includes("KTX2Loader")) result |= KTX2_LOADER_CTOR;
     if (object & BASE_NAMESPACE && names.some(name =>
       ["Controls", "EventDispatcher", "Renderer", "CanvasTarget", "InspectorBase"].includes(name))) result |= BASE_CTOR;
     if (object & (RENDERER | CONTROLS) && names.some(name => name === "domElement")) result |= CANVAS;
@@ -1582,6 +1585,7 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
       if (expected === PMREM_CTOR) return names.every(name => pmremConstructors.has(name)) && visit(node.object, PMREM_NAMESPACE);
       if (expected === CUBE_CAMERA_CTOR) return Boolean(consumerContract?.cubeCameras) && names.every(name => name === "CubeCamera") && visit(node.object, BASE_NAMESPACE);
       if (expected === QUAD_MESH_CTOR) return names.every(name => name === "QuadMesh") && visit(node.object, QUAD_MESH_NAMESPACE);
+      if (expected === KTX2_LOADER_CTOR) return names.every(name => name === "KTX2Loader") && visit(node.object, KTX2_LOADER_NAMESPACE);
       if ((expected === WEBGPU || expected === RENDERER) && names.every(name => name === "renderer") &&
           visit(node.object, PIPELINE)) return true;
       if (expected === INSPECTOR && consumerContract?.inspectors && names.every(name => name === "inspector"))
@@ -1651,7 +1655,7 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
   const controlsMethods = new Set(["connect", "disconnect", "dispose", "update", "saveState", "reset",
     "getPolarAngle", "getAzimuthalAngle", "getDistance", "pan", "dollyIn", "dollyOut", "rotateLeft", "rotateUp", "lookAt", "handleResize",
     "lock", "unlock", "moveForward", "moveRight", "getDirection"]);
-  const controlsSettings = new Set(["enabled", "state", "autoRotate", "autoRotateSpeed", "enableDamping", "dampingFactor",
+  const controlsSettings = new Set(["enabled", "state", "target", "autoRotate", "autoRotateSpeed", "enableDamping", "dampingFactor",
     "minDistance", "maxDistance", "minZoom", "maxZoom", "minPolarAngle", "maxPolarAngle", "minAzimuthAngle", "maxAzimuthAngle",
     "minTargetRadius", "maxTargetRadius", "enableZoom", "zoomSpeed", "zoomToCursor", "enableRotate", "rotateSpeed",
     "enablePan", "panSpeed", "keyPanSpeed", "keyRotateSpeed", "screenSpacePanning",
@@ -1695,7 +1699,33 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
       const alias = parent?.type === "VariableDeclarator" && parent.init === node && listenerTarget(parent.id) === callback;
       const call = parent?.type === "CallExpression" && parent.callee === node && !parent.arguments.some(value => value.type === "SpreadElement");
       const event = controlsListenerCall(parent) && parent.arguments[1] === node && closedConsumerValue(parent.callee.object, requiredControls);
-      if (!declaration && !alias && !call && !event) { closed = false; break; }
+      // A 0-arg strict-mode listener passed to a local private `new THREE.LoadingManager(render)`
+      // whose references are confined to `new Loader(manager)` constructor arguments cannot
+      // read `controls`, `.caller`, `.arguments`, or leak the callback via `manager.onLoad`.
+      let managerCallback = false;
+      if (callback.params.length === 0 && ast.sourceType === "module" &&
+          parent?.type === "NewExpression" && !parent.arguments.some(value => value.type === "SpreadElement") &&
+          parent.arguments.length >= 1 && parent.arguments.length <= 3 && parent.arguments.includes(node) &&
+          parent.callee.type === "MemberExpression" && staticPropertyNames(parent.callee)?.every(name => name === "LoadingManager") &&
+          closedConsumerValue(parent.callee.object, BASE_NAMESPACE)) {
+        const decl = parents.get(parent);
+        if (decl?.type === "VariableDeclarator" && decl.init === parent && decl.id.type === "Identifier") {
+          const mCell = binding(decl.id);
+          if (mCell?.consumerVariable && origins.get(mCell)?.length === 1 && origins.get(mCell)[0] === parent) {
+            let confined = true;
+            for (const mNode of nodes) {
+              if (mNode.type !== "Identifier" || binding(mNode) !== mCell) continue;
+              const mParent = parents.get(mNode);
+              if (mParent === decl && decl.id === mNode) continue;
+              if (mParent?.type === "NewExpression" && !mParent.arguments.some(v => v.type === "SpreadElement") &&
+                  mParent.arguments.length === 1 && mParent.arguments[0] === mNode) continue;
+              confined = false; break;
+            }
+            managerCallback = confined;
+          }
+        }
+      }
+      if (!declaration && !alias && !call && !event && !managerCallback) { closed = false; break; }
     }
     listenerReferences.set(callback, closed);
     return closed;
@@ -1896,6 +1926,135 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
     call.arguments.length === 1 && staticPropertyNames(call.callee)?.every(name => name === "render" || name === "renderAsync") &&
     closedConsumerValue(call.callee.object, QUAD_MESH) && Boolean(kind(argument) & RENDERER) &&
     closedConsumerValue(argument, WEBGPU);
+  // Verified pinned KTX2Loader.detectSupport(renderer) / detectSupportAsync(renderer)
+  // on WebGPURenderer only queries renderer.hasFeature(...) and await renderer.init()
+  // without retaining the renderer. Admit only fresh unmutated KTX2Loader chains or
+  // unescaped/unmutated local KTX2Loader bindings so detectSupport cannot be replaced.
+  const ktx2ChainMethods = new Set(["setTranscoderPath", "setWorkerLimit", "setPath", "setResourcePath",
+    "setCrossOrigin", "setWithCredentials", "setRequestHeader", "detectSupport"]);
+  const ktx2SafeCallMethods = new Set([...ktx2ChainMethods, "detectSupportAsync", "load", "loadAsync", "parse", "dispose", "init"]);
+  const isFreshKtx2Chain = (node, depth = 0) => {
+    if (!node || depth > 32) return false;
+    if (node.type === "ChainExpression") return isFreshKtx2Chain(node.expression, depth + 1);
+    if (node.type === "NewExpression")
+      return !node.arguments.some(value => value.type === "SpreadElement") && closedConsumerValue(node.callee, KTX2_LOADER_CTOR);
+    if (node.type === "CallExpression" && node.callee.type === "MemberExpression" &&
+        !node.arguments.some(value => value.type === "SpreadElement") &&
+        staticPropertyNames(node.callee)?.every(name => ktx2ChainMethods.has(name)))
+      return isFreshKtx2Chain(node.callee.object, depth + 1);
+    return false;
+  };
+  const closedKtx2Cells = new WeakMap();
+  const isClosedKtx2Local = cell => {
+    if (closedKtx2Cells.has(cell)) return closedKtx2Cells.get(cell);
+    const cellOrigins = origins.get(cell);
+    let closed = Boolean(cell.consumerVariable && cellOrigins?.length && cellOrigins.every(v => isFreshKtx2Chain(v)));
+    // Any method that returns `this` (or resolves to `this`, like detectSupportAsync)
+    // must not escape its return value into an alias or external call, otherwise
+    // that alias could replace `ktx2.detectSupport` before detectSupport(renderer).
+    const returnsSelf = name => ktx2ChainMethods.has(name) || name === "detectSupportAsync";
+    const isDiscardedOrSafeChain = (callNode, depth = 0) => {
+      if (depth > 32) return false;
+      const p = parents.get(callNode);
+      if (!p) return false;
+      if (p.type === "ExpressionStatement" && p.expression === callNode) return true;
+      if (p.type === "AwaitExpression" && p.argument === callNode) {
+        const gp = parents.get(p);
+        return gp?.type === "ExpressionStatement" && gp.expression === p;
+      }
+      if (p.type === "ChainExpression" && p.expression === callNode) return isDiscardedOrSafeChain(p, depth + 1);
+      if (p.type === "MemberExpression" && p.object === callNode && !recordWrite(p)) {
+        const nextCall = parents.get(p);
+        if (nextCall?.type !== "CallExpression" || nextCall.callee !== p ||
+            nextCall.arguments.some(value => value.type === "SpreadElement")) return false;
+        const nextNames = staticPropertyNames(p);
+        if (!nextNames?.every(name => ktx2SafeCallMethods.has(name))) return false;
+        return nextNames.some(returnsSelf) ? isDiscardedOrSafeChain(nextCall, depth + 1) : true;
+      }
+      return false;
+    };
+    if (closed) {
+      for (const n of nodes) {
+        if (n.type !== "Identifier" || binding(n) !== cell) continue;
+        const parent = parents.get(n);
+        if (parent?.type === "VariableDeclarator" && parent.id === n) continue;
+        if (parent?.type === "AssignmentExpression" && parent.left === n && parent.operator === "=" &&
+            parents.get(parent)?.type === "ExpressionStatement" &&
+            isFreshKtx2Chain(parent.right)) continue;
+        if (parent?.type === "MemberExpression" && parent.object === n && !recordWrite(parent)) {
+          const callNode = parents.get(parent);
+          const names = staticPropertyNames(parent);
+          if (callNode?.type === "CallExpression" && callNode.callee === parent &&
+              !callNode.arguments.some(value => value.type === "SpreadElement") &&
+              names?.every(name => ktx2SafeCallMethods.has(name)) &&
+              (!names.some(returnsSelf) || isDiscardedOrSafeChain(callNode))) continue;
+        }
+        closed = false; break;
+      }
+    }
+    closedKtx2Cells.set(cell, closed);
+    return closed;
+  };
+  const isClosedKtx2LoaderReceiver = (node, depth = 0) => {
+    if (!node || depth > 32) return false;
+    if (isFreshKtx2Chain(node, depth)) return true;
+    if (node.type === "ChainExpression") return isClosedKtx2LoaderReceiver(node.expression, depth + 1);
+    if (node.type === "Identifier") return isClosedKtx2Local(binding(node));
+    if (node.type === "CallExpression" && node.callee.type === "MemberExpression" &&
+        !node.arguments.some(value => value.type === "SpreadElement") &&
+        staticPropertyNames(node.callee)?.every(name => ktx2ChainMethods.has(name)))
+      return isClosedKtx2LoaderReceiver(node.callee.object, depth + 1);
+    return false;
+  };
+  const isKtx2LoaderInput = (call, argument, index) => index === 0 && call.type === "CallExpression" &&
+    call.callee.type === "MemberExpression" && !call.arguments.some(value => value.type === "SpreadElement") &&
+    call.arguments.length === 1 &&
+    staticPropertyNames(call.callee)?.every(name => name === "detectSupport" || name === "detectSupportAsync") &&
+    isClosedKtx2LoaderReceiver(call.callee.object) && Boolean(kind(argument) & RENDERER) &&
+    closedConsumerValue(argument, WEBGPU);
+  // Direct read-only boolean backend-kind checks (`renderer.backend.isWebGLBackend`
+  // or `renderer.backend.isWebGPUBackend`) on a pure direct WebGPURenderer instance
+  // never expose, retain, mutate or invoke `renderer.backend`.
+  const isDirectWebGPURenderer = (node, visiting = new Set(), depth = 0) => {
+    if (!node || depth > 64) return false;
+    const visit = value => isDirectWebGPURenderer(value, visiting, depth + 1);
+    const field = recordField(node);
+    if (field) return visit(field);
+    if (node.type === "ChainExpression") return visit(node.expression);
+    if (node.type === "SequenceExpression") return visit(node.expressions.at(-1));
+    if (node.type === "ConditionalExpression" || node.type === "LogicalExpression")
+      return visit(node.consequent ?? node.left) && visit(node.alternate ?? node.right);
+    if (node.type === "NewExpression") {
+      if (consumerContract) return closedConsumerValue(node.callee, WEBGPU);
+      const ck = kind(node.callee);
+      return Boolean(ck & WEBGPU) && !(ck & WEBGL);
+    }
+    if (node.type === "Identifier") {
+      const cell = binding(node);
+      if (!origins.has(cell) || visiting.has(cell)) return false;
+      if (consumerContract && !cell.consumerVariable) return false;
+      visiting.add(cell);
+      const result = origins.get(cell).every(visit);
+      visiting.delete(cell);
+      return result;
+    }
+    if (node.type === "CallExpression" && closedHelpers.has(localHelper(node))) {
+      const results = helperReturns.get(localHelper(node));
+      return results.length > 0 && results.every(visit);
+    }
+    return false;
+  };
+  const isClosedWebGPUBackendFlag = node => {
+    if (recordWrite(node) || !staticPropertyNames(node)?.every(name => name === "backend")) return false;
+    if (!isDirectWebGPURenderer(node.object)) return false;
+    const outer = parents.get(node);
+    if (outer?.type !== "MemberExpression" || outer.object !== node || recordWrite(outer)) return false;
+    if (!staticPropertyNames(outer)?.every(name => name === "isWebGLBackend" || name === "isWebGPUBackend")) return false;
+    const grand = parents.get(outer);
+    if (grand?.type === "CallExpression" && grand.callee === outer ||
+        grand?.type === "TaggedTemplateExpression" && grand.tag === outer) return false;
+    return true;
+  };
   const inspectorAttachment = node => node.type === "AssignmentExpression" && node.operator === "=" && node.left.type === "MemberExpression" &&
     staticPropertyNames(node.left)?.every(name => name === "inspector") && consumerContract?.inspectors &&
     closedConsumerValue(node.left.object, WEBGPU) && closedConsumerValue(node.right, INSPECTOR);
@@ -2008,6 +2167,17 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
           if (!safeUse) return true;
         }
       }
+      if (node.type === "MemberExpression") {
+        const names = staticPropertyNames(node);
+        if (names?.some(name => reflection.has(name))) return true;
+        if ((!names || names.includes("assign")) && objectIntrinsic(node.object)) return true;
+        if ((!names || names.includes("Promise")) && objectIntrinsic(node.object, new Set(), 0, true)) return true;
+      }
+      if (node.type === "ObjectPattern" && node.properties.some(property => {
+        if (property.type !== "Property") return false;
+        const names = staticPropertyNames(property);
+        return !names || names.some(name => reflection.has(name) || name === "assign" || name === "Object" || name === "Promise" || name === "all");
+      })) return true;
       const target = node.type === "AssignmentExpression" ? node.left :
         node.type === "UpdateExpression" || node.type === "UnaryExpression" && node.operator === "delete" ? node.argument :
         node.type === "ForInStatement" || node.type === "ForOfStatement" ? node.left : null;
@@ -2163,7 +2333,7 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
       for (const [index, argument] of node.arguments.entries()) {
         const value = kind(argument.type === "SpreadElement" ? argument.argument : argument);
         const helper = localHelper(node);
-        if (value & RESOURCE && !isCanvasAttachment(node, argument) && !isControlsCanvasInput(node, argument, index) && !isPassInput(node, argument, index) && !isComputationInput(node, argument, index) && !isInspectorInput(node, argument, index) && !isPipelineInput(node, argument, index) && !isPmremInput(node, argument, index) && !isCubeCameraInput(node, argument, index) && !isQuadMeshInput(node, argument, index) &&
+        if (value & RESOURCE && !isCanvasAttachment(node, argument) && !isControlsCanvasInput(node, argument, index) && !isPassInput(node, argument, index) && !isComputationInput(node, argument, index) && !isInspectorInput(node, argument, index) && !isPipelineInput(node, argument, index) && !isPmremInput(node, argument, index) && !isCubeCameraInput(node, argument, index) && !isQuadMeshInput(node, argument, index) && !isKtx2LoaderInput(node, argument, index) &&
             !(helper && (!helper.async || closedHelpers.has(helper)) && index < helper.params.length))
           report(node, "opaque-call-argument");
       }
@@ -2251,6 +2421,7 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
         report(node, "renderer-method-replacement");
       else if (kind(node.object) & RENDERER && names.some(name => name === "inspector" && consumerContract?.inspectors
           ? !closedConsumerValue(node.object, WEBGPU) || recordWrite(node) && !inspectorAttachment(parents.get(node))
+          : name === "backend" && isClosedWebGPUBackendFlag(node) ? false
           : nativeState.has(name) || name.startsWith("_")))
         report(node, "native-renderer-state");
       else if (kind(node.object) & ALL_CONSTRUCTORS && names.some(name => name === "prototype"))

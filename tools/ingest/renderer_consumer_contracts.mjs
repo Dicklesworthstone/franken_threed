@@ -32,6 +32,17 @@ const BUILDS = new Set([
 ]);
 const BASE_EXPORTS = new Set(['Controls', 'EventDispatcher', 'Renderer', 'CanvasTarget', 'InspectorBase']);
 const RENDERER_INSPECTOR = 'sha256:4252223601805bb32df911328e1626c3161284b5211d95ad399865d880dbeeae';
+const KTX2_LOADER = 'sha256:3a3233ce3409443076d3414b78832e1405fcfac5ecb34d367365fd0781127d6c';
+const WORKER_POOL = 'sha256:5ac7095fd566bc9ae48376055fd66edf27cb9ebbf9e1269dc206bfd4933ae9eb';
+const KTX_PARSE = 'sha256:f40c491f6c44dde511268121f778a0050e73b1a15fd844c1ae2c78c73213eafc';
+const ZSTDDEC = 'sha256:5cbf818e842628a4464e748594a6deae18ceddda3c2f541e7b3a0ff5fc7611e2';
+const COLOR_SPACES = 'sha256:cc35c01c793cd17ccded7bc8142abffd3ce0d60dd6de8d5d216983bd05aee262';
+const FFLATE = 'sha256:209a4412eb48ce609edb4391992a792ffcc3983d30ee7e2b0b89a8c470f3cd8a';
+const DECAL_GEOMETRY = 'sha256:6b2da6ea840926dfb0278841f96067c02964c73644c7f189720e89fe9baa2b10';
+const NURBS_UTILS = 'sha256:c6bd7c4137d585098923f189687898ea3e8762ea3ecbe255d749a56353894379';
+const NURBS_CURVE = 'sha256:bef2607618a7778455e71a1f0bd206951c382d313e2e245808cc7d3533d60fb6';
+const FBX_LOADER = 'sha256:7fb8586158a2cf98477b2ee40a82ebec10a81040c70369bb177043375c355322';
+const EXR_LOADER = 'sha256:1355b32a2ee1226bffd0f96558f3d21e300832813ab70d51ec971025ebc34d5d';
 const TSL = 'sha256:6e6b92d8ce467818944f73815a96abadc6392fb34de577d479a23810b6aeeed0';
 export const RENDER_PIPELINE_EXPORTS = new Set(['RenderPipeline', 'DirectRenderPipeline', 'PostProcessing']);
 export const PMREM_EXPORTS = new Set(['PMREMGenerator']);
@@ -39,11 +50,23 @@ export const CUBE_CAMERA_EXPORTS = new Set(['CubeCamera']);
 export const QUAD_MESH_EXPORTS = new Set(['QuadMesh']);
 // Pinned pure r186 addon modules audited to contain no prototype/global/DOM
 // mutations and no renderer/canvas/controls access; their reflection reads
-// (SortUtils: `new arr.constructor(len)`, OBJLoader: `Material.prototype.copy.call`)
-// cannot violate retained consumer contracts when hash and imports are verified.
+// (SortUtils: `new arr.constructor(len)`, OBJLoader: `Material.prototype.copy.call`,
+// ktx-parse: Babel `_extends` `Object.assign.bind()`, fflate: internal worker stringify,
+// DecalGeometry: `new this.constructor`, FBXLoader: `Object.assign(userData)`) cannot
+// violate retained consumer contracts when hash and every resolved dependency are verified.
 const PURE_ADDON_SOURCES = new Map([
   ['sha256:a69012ad02b7dbdfca8d5384453a3a17c4c8e7c3fbedfa3b1f948c1ef121bf99', {name: 'SortUtils', maxImports: 0}],
   ['sha256:86c8384e269b75a21d502d438e3f0dc2e09dc61b6e6da6b81947f5b119112bf8', {name: 'OBJLoader', maxImports: 1}],
+  [WORKER_POOL, {name: 'WorkerPool', maxImports: 0}],
+  [KTX_PARSE, {name: 'ktx-parse', maxImports: 0}],
+  [ZSTDDEC, {name: 'zstddec', maxImports: 0}],
+  [COLOR_SPACES, {name: 'ColorSpaces', maxImports: 1}],
+  [FFLATE, {name: 'fflate', maxImports: 0}],
+  [DECAL_GEOMETRY, {name: 'DecalGeometry', maxImports: 1}],
+  [NURBS_UTILS, {name: 'NURBSUtils', maxImports: 1}],
+  [NURBS_CURVE, {name: 'NURBSCurve', deps: {three: 'base', '../curves/NURBSUtils.js': NURBS_UTILS}}],
+  [EXR_LOADER, {name: 'EXRLoader', deps: {three: 'base', '../libs/fflate.module.js': FFLATE}}],
+  [FBX_LOADER, {name: 'FBXLoader', deps: {three: 'base', '../libs/fflate.module.js': FFLATE, '../curves/NURBSCurve.js': NURBS_CURVE}}],
 ]);
 
 /** Return contracts only for a completely analyzed graph and verified imports.
@@ -125,15 +148,68 @@ export function verifiedRendererConsumerContracts(modules, {externalModules = []
     if (bases.has(renderer) && modules.get(renderer)?.content_hash === WEBGPU && tsl?.content_hash === TSL && tsl.static_imports.length === 1 &&
         tsl.static_imports[0].resolved_id === renderer) inspectors.add(id);
   }
+  const pureAddons = new Set();
+  for (let changed = true; changed; ) {
+    changed = false;
+    for (const [id, mod] of modules) {
+      if (pureAddons.has(id)) continue;
+      const spec = PURE_ADDON_SOURCES.get(mod.content_hash);
+      if (!spec) continue;
+      if (spec.deps) {
+        const expectedKeys = Object.keys(spec.deps);
+        if (mod.static_imports.length !== expectedKeys.length) continue;
+        const seen = new Set();
+        const ok = mod.static_imports.every(req => {
+          if (!Object.hasOwn(spec.deps, req.specifier) || seen.has(req.specifier)) return false;
+          seen.add(req.specifier);
+          const need = spec.deps[req.specifier];
+          return need === 'base'
+            ? bases.has(req.resolved_id)
+            : pureAddons.has(req.resolved_id) && modules.get(req.resolved_id)?.content_hash === need;
+        });
+        if (!ok || seen.size !== expectedKeys.length) continue;
+      } else {
+        if (mod.static_imports.length !== spec.maxImports) continue;
+        if (!mod.static_imports.every(request => bases.has(request.resolved_id))) continue;
+      }
+      pureAddons.add(id);
+      changed = true;
+    }
+  }
+  const ktx2Candidates = new Set();
+  for (const [id, mod] of modules) {
+    if (mod.content_hash !== KTX2_LOADER || mod.static_imports.length !== 5) continue;
+    const expected = new Map([
+      ['three', rid => bases.has(rid)],
+      ['../utils/WorkerPool.js', rid => pureAddons.has(rid) && modules.get(rid)?.content_hash === WORKER_POOL],
+      ['../libs/ktx-parse.module.js', rid => pureAddons.has(rid) && modules.get(rid)?.content_hash === KTX_PARSE],
+      ['../libs/zstddec.module.js', rid => pureAddons.has(rid) && modules.get(rid)?.content_hash === ZSTDDEC],
+      ['../math/ColorSpaces.js', rid => pureAddons.has(rid) && modules.get(rid)?.content_hash === COLOR_SPACES],
+    ]);
+    const seen = new Set();
+    if (mod.static_imports.every(req => {
+      const check = expected.get(req.specifier);
+      if (!check || seen.has(req.specifier) || !check(req.resolved_id)) return false;
+      seen.add(req.specifier); return true;
+    }) && seen.size === expected.size) ktx2Candidates.add(id);
+  }
+  const ktx2Boundary = ktx2Candidates.size > 0 && [...modules].some(([id, mod]) =>
+    !bases.has(id) && !ktx2Candidates.has(id) && !pureAddons.has(id) &&
+    mod.routing_facts?.has_opaque_gl_escapes);
+  const ktx2Loaders = ktx2Boundary ? ktx2Candidates : new Set();
   // These unchanged modules can also be external boundaries in a linked
   // application ownership proof. Transformed passes/computations keep their
   // separate source-analysis requirements and are deliberately not included.
   contracts.retainedSources = new Map([...controls].map(([id, source]) => [id, {...source}]));
   for (const id of inspectors)
     contracts.retainedSources.set(id, {name: 'RendererInspector', role: 'renderer-inspector'});
-  if (!controls.size && !passes.size && !computations.size && !inspectors.size && !pipelines.size && !pmrems.size && !cubeCameras.size && !quadMeshes.size) return contracts;
+  for (const id of ktx2Loaders)
+    contracts.retainedSources.set(id, {name: 'KTX2Loader', role: 'ktx2-loader'});
+  contracts.pureAddonSources = pureAddons;
+  if (!controls.size && !passes.size && !computations.size && !inspectors.size && !pipelines.size && !pmrems.size && !cubeCameras.size && !quadMeshes.size && !ktx2Loaders.size) return contracts;
 
   const role = (id, name) => inspectors.has(id) && name === 'RendererInspector' ? 'renderer-inspector' :
+    ktx2Loaders.has(id) && name === 'KTX2Loader' ? 'ktx2-loader' :
     computations.has(id) && name === 'GPUComputationRenderer' ? 'gpu-computation' :
     pipelines.has(id) && RENDER_PIPELINE_EXPORTS.has(name) ? 'render-pipeline' :
     pmrems.has(id) && PMREM_EXPORTS.has(name) ? 'pmrem-generator' :
@@ -149,16 +225,9 @@ export function verifiedRendererConsumerContracts(modules, {externalModules = []
     ...(quadMeshes.has(id) ? ['quad'] : []),
     'base',
   ].join('-');
-  const pureAddons = new Set();
-  for (const [id, mod] of modules) {
-    const spec = PURE_ADDON_SOURCES.get(mod.content_hash);
-    if (!spec || mod.static_imports.length !== spec.maxImports) continue;
-    if (mod.static_imports.every(request => bases.has(request.resolved_id))) pureAddons.add(id);
-  }
-  contracts.pureAddonSources = pureAddons;
   for (const [id, mod] of modules) {
     // These exact implementations are the audited contract, not its callers.
-    if (bases.has(id) || controls.has(id) || passes.has(id) || computations.has(id) || inspectors.has(id) || pureAddons.has(id)) continue;
+    if (bases.has(id) || controls.has(id) || passes.has(id) || computations.has(id) || inspectors.has(id) || ktx2Loaders.has(id) || pureAddons.has(id)) continue;
     const bindings = new Map(), namespaces = new Map(), reexports = new Set();
     for (const request of mod.static_imports) {
       for (const binding of request.imported_bindings ?? []) {
@@ -166,6 +235,7 @@ export function verifiedRendererConsumerContracts(modules, {externalModules = []
           if (controls.has(request.resolved_id)) namespaces.set(binding.local, controls.get(request.resolved_id).role);
           else if (computations.has(request.resolved_id)) namespaces.set(binding.local, 'gpu-computation');
           else if (inspectors.has(request.resolved_id)) namespaces.set(binding.local, 'renderer-inspector');
+          else if (ktx2Loaders.has(request.resolved_id)) namespaces.set(binding.local, 'ktx2-loader');
           else if (bases.has(request.resolved_id)) namespaces.set(binding.local, baseNamespaceRole(request.resolved_id));
         } else {
           const kind = role(request.resolved_id, binding.imported);

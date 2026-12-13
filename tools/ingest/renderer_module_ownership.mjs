@@ -52,7 +52,7 @@ export async function closeRendererModuleOwnership(modules, sourceInputs, roots,
     if (!input || mod.content_hash !== 'sha256:' + createHash('sha256').update(input.code).digest('hex') ||
         mod.analysis_complete === false || mod.module_type !== 'javascript' ||
         mod.dynamic_imports.length || mod.postprocessing_transform || mod.gpu_computation_transform ||
-        mod.static_imports.some(request => !library.has(request.resolved_id) && !consumers.has(request.resolved_id))) return false;
+        mod.static_imports.some(request => !library.has(request.resolved_id) && !consumers.has(request.resolved_id) && !pureAddons.has(request.resolved_id))) return false;
   }
   const boundary = id => library.has(id) || consumers.has(id) || pureAddons.has(id);
   const originalSites = [...application.values()].flatMap(mod => mod.renderer_construction_sites);

@@ -13,6 +13,21 @@ const viewsOf = new WeakMap();
 export const isRetiredBundleGeometry = geometry => viewsOf.get(geometry)?.refs === 0;
 /** For a storage view's geometry, the geometry of the view it refreshes; otherwise null. */
 export const bundleGeometryBase = geometry => viewsOf.get(geometry)?.base?.geometry ?? null;
+/** True when `next` is a pure-CPU immutable view over the same bundle geometry
+ * state, layout key, attribute owners and residency tokens as a retired `prev`.
+ * Zero live leases on `prev` proves no BundleGroup, queued render or sibling
+ * draw can read `prev` again, so updating its GPU buffer in place is race-free. */
+export const isSameResidencyBundleReplacement = (prev, next) => {
+  const a = viewsOf.get(prev), b = viewsOf.get(next);
+  if (!a || !b || a === b || a.refs !== 0 || a.base || b.base || a.state !== b.state || a.key !== b.key) return false;
+  if (a.selected.length !== b.selected.length) return false;
+  for (let i = 0; i < a.selected.length; i++) {
+    const sa = a.selected[i], sb = b.selected[i];
+    if (sa.gpu || sb.gpu || sa.name !== sb.name || sa.owner !== sb.owner || sa.generation.residency !== sb.generation.residency)
+      return false;
+  }
+  return true;
+};
 
 export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 1024, fail} = {}) {
   const reject = (code, message) => {

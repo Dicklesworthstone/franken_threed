@@ -1665,3 +1665,67 @@ test("loose USDA images keep LoaderUtils root-relative concatenation and externa
   assert.deepEqual([...assets.keys()].sort(), ["models/paint.png", "models/scene.usda"]);
   assert.ok(logical.some(url => url.endsWith("/models//paint.png")));
 });
+
+test("confined for-of static tables and bounded integer loops close KTX2 and cubemap mipmap assets", () => {
+  const ktx2Url = rootUrl + "examples/jsm/loaders/KTX2Loader.js";
+  const requests = discover(`import * as THREE from 'three';
+    import { KTX2Loader } from ${JSON.stringify(ktx2Url)};
+    const sections = [
+      { title: 'A', description: 'a' + 'b', textures: [{ path: '2d_rgba8.ktx2' }, { path: '2d_bc7.ktx2', supported: true }] },
+      { title: 'B', description: 'c', textures: [{ path: '2d_etc1s.ktx2' }] },
+    ];
+    const ktx2 = new KTX2Loader().setPath('textures/ktx2/');
+    for (const section of sections) {
+      const label = section.title + section.description;
+      for (const { path, supported } of section.textures) {
+        ktx2.loadAsync(supported === false ? 'fail_load.ktx2' : path);
+      }
+    }
+    const base = 'textures/cube/angus/', ext = '.jpg', maxLevel = 1;
+    async function loadCube(urls) {
+      return new Promise(resolve => new THREE.CubeTextureLoader().load(urls, resolve));
+    }
+    for (let level = 0; level <= maxLevel; ++level) {
+      const urls = [];
+      for (let face = 0; face < 2; ++face) {
+        urls.push(base + 'cube_m0' + level + '_c0' + face + ext);
+      }
+      loadCube(urls);
+    }`);
+  assert.deepEqual(requests.map(r => r.url), [
+    "textures/ktx2/fail_load.ktx2",
+    "textures/ktx2/2d_rgba8.ktx2",
+    "textures/ktx2/2d_bc7.ktx2",
+    "textures/ktx2/2d_etc1s.ktx2",
+    "textures/cube/angus/cube_m00_c00.jpg",
+    "textures/cube/angus/cube_m00_c01.jpg",
+    "textures/cube/angus/cube_m01_c00.jpg",
+    "textures/cube/angus/cube_m01_c01.jpg",
+  ]);
+});
+
+test("mutated or escaped for-of tables, numeric loop addition, and reassigned cube helpers fail closed", () => {
+  const ktx2Url = rootUrl + "examples/jsm/loaders/KTX2Loader.js";
+  for (const snippet of [
+    `const sections = [{ textures: [{ path: 'a.ktx2' }] }];
+     for (const s of sections) { s.textures.push({ path: dyn }); for (const { path } of s.textures) new KTX2Loader().load(path); }`,
+    `const sections = [{ textures: [{ path: 'a.ktx2' }] }];
+     for (const s of sections) { const alias = s.textures; alias.push({ path: dyn }); for (const { path } of s.textures) new KTX2Loader().load(path); }`,
+    `const sections = [{ textures: [{ path: 'a.ktx2' }] }];
+     for (const s of sections) { s.constructor; for (const { path } of s.textures) new KTX2Loader().load(path); }`,
+    `for (let i = 0; i < 2; ++i) { i = dyn; new THREE.FileLoader().load('a_' + i + '.txt'); }`,
+    `for (let a = 0; a < 2; ++a) for (let b = 0; b < 2; ++b) new THREE.FileLoader().load(a + b + '.txt');`,
+    `function loadCube(urls) { new THREE.CubeTextureLoader().load(urls); }
+     loadCube = u => { u.push(dyn); new THREE.CubeTextureLoader().load(u); };
+     const urls = []; urls.push('a.jpg'); loadCube(urls);`,
+    `function sneak(urls) { arguments[0].push(dyn); new THREE.CubeTextureLoader().load(urls); }
+     const urls = []; urls.push('a.jpg'); sneak(urls);`,
+    `const urls = []; urls.push('a.jpg'); expose(urls); new THREE.CubeTextureLoader().load(urls);`,
+  ]) {
+    assert.deepEqual(
+      discover(`import * as THREE from 'three'; import { KTX2Loader } from ${JSON.stringify(ktx2Url)}; ${snippet}`),
+      [],
+      snippet,
+    );
+  }
+});

@@ -248,3 +248,32 @@ test('LineLoop remains outside the source native primitive family', t => {
   const object = new T.LineLoop(geometry(), material), f = compiler(t, material, object);
   assert.throws(f.compile, {code: 'THREE_NODE_PROGRAM_OBJECT'});
 });
+
+test('animated native line vertices (CameraHelper-style split views) stay synchronous with zero per-frame defers', async t => {
+  const f = fixture(t);
+  const helperCam = new T.PerspectiveCamera(45, 1, 1, 20);
+  const helper = new T.CameraHelper(helperCam);
+  f.scene.add(helper);
+  const mesh = new T.Mesh(geometry(), new T.MeshBasicMaterial({color: 0xffffff, wireframe: true}));
+  f.scene.add(mesh);
+  await f.renderer.init();
+  // Warm up both views (hidden helper, then visible helper).
+  helper.visible = false; f.renderer.render(f.scene, helperCam);
+  helper.visible = true; f.renderer.render(f.scene, f.camera);
+  await f.renderer.waitForGPU();
+  const defersAfterWarmup = f.renderer.info.f3d.deferredRenders;
+
+  // Steady-state animated frames: CameraHelper.update() bumps position.version every frame.
+  for (let frame = 1; frame <= 3; frame++) {
+    helperCam.fov = 40 + frame * 5;
+    helperCam.updateProjectionMatrix();
+    helper.update();
+    helper.visible = false;
+    f.renderer.render(f.scene, helperCam);
+    helper.visible = true;
+    f.renderer.render(f.scene, f.camera);
+  }
+  assert.equal(f.renderer.info.f3d.deferredRenders, defersAfterWarmup,
+    'per-frame CPU vertex updates must submit synchronously without deferring');
+  await f.renderer.waitForGPU();
+});

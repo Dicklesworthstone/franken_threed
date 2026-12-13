@@ -268,3 +268,64 @@ test('parameter initializers with real outer captures can execute native loop bo
   const module=await import('data:text/javascript;base64,'+Buffer.from(result.code).toString('base64'));
   const a=new Float64Array([1,2]);module.update(a,3);assert.deepEqual([...a],[4,5]);assert.equal(counts.calls,1);
 });
+
+test('serialized worker templates (.toString / Blob worker) stay byte-for-byte uninstrumented while normal loops compile',async t=>{
+  const counts=observe(t);
+  const source=`
+    export class Loader {
+      buildWorkerSource() {
+        const fn = Loader.WorkerBody.toString();
+        return fn.substring(fn.indexOf('{') + 1, fn.lastIndexOf('}'));
+      }
+      buildBlobSource(workerFn) {
+        return new Blob([workerFn.toString()]);
+      }
+      buildInlineWorkerSource() {
+        return (function () {
+          const out = new Float64Array(4);
+          for (let i = 0; i < out.length; i++) out[i] = i * 2;
+          return out;
+        }).toString();
+      }
+      buildTemplateWorkerSource() {
+        return \`(\${templateWorker})()\`;
+      }
+    }
+    function templateWorker() {
+      const out = new Float64Array(4);
+      for (let i = 0; i < out.length; i++) out[i] = i * 3;
+      return out;
+    }
+    Loader.WorkerBody = function () {
+      self.addEventListener('message', () => {});
+      function concat(arrays) {
+        const result = new Uint8Array(8);
+        let offset = 0;
+        for (let i = 0; i < arrays.length; i++) {
+          result.set(arrays[i], offset);
+          offset += arrays[i].byteLength;
+        }
+        return result;
+      }
+      return concat;
+    };
+    export function step(a, dt) {
+      for (let i = 0; i < a.length; i++) a[i] += dt;
+      return a;
+    }
+  `;
+  const result=specializeNumericModule(source,{loopIslands:true,runtimeModule:new URL('./numeric_dispatch.mjs',import.meta.url).href});
+  assert.equal(result.report.loopIslands.compiledKernels,1,'only normal step() loop compiles; serialized WorkerBody loop stays uninstrumented');
+  const mod=await import('data:text/javascript;base64,'+Buffer.from(result.code).toString('base64'));
+  const workerBody=new mod.Loader().buildWorkerSource();
+  assert.doesNotMatch(workerBody,/__f3d_numeric/, 'serialized worker source must contain zero module-scoped numeric runtime identifiers');
+  const inlineBody=new mod.Loader().buildInlineWorkerSource();
+  assert.doesNotMatch(inlineBody,/__f3d_numeric/, 'inline anonymous .toString() function must stay uninstrumented');
+  const tmplBody=new mod.Loader().buildTemplateWorkerSource();
+  assert.doesNotMatch(tmplBody,/__f3d_numeric/, 'template-interpolated Blob worker function must stay uninstrumented');
+  // Execute the serialized worker body in isolation (no module imports) to prove it runs cleanly!
+  const concatFn=new Function('self', workerBody)({addEventListener(){}});
+  const out=concatFn([new Uint8Array([1,2]), new Uint8Array([3,4])]);
+  assert.deepEqual([...out.slice(0,4)],[1,2,3,4]);
+  const a=new Float64Array([1,2]);mod.step(a,3);assert.deepEqual([...a],[4,5]);assert.equal(counts.calls,1);
+});

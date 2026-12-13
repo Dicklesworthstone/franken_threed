@@ -149,7 +149,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   overrideMaterial = null, maxNodes = 16384, maxDraws = 16384, uniforms = true,
   maxUniformBytes = 64 * 1024 * 1024, raster, getTextures, getStorage, destination = null, backgroundMesh = null,
   withFramebufferCopies = null, onBeginRender = null, renderLists = null, renderId = renderer?.info?.calls,
-  bundles = null, bundleDepth = 0, sortState = null, matricesUpdated: sourceMatricesUpdated = false,
+  bundles = null, bundleDepth = 0, implicitBundles = false, sortState = null, matricesUpdated: sourceMatricesUpdated = false,
   sceneHooks = false, clippingView = null, renderRoot = root, extraLights = [],
   renderObjectFunction: selectedRenderObject = renderer?.getRenderObjectFunction?.() ?? null,
   preferFixedVisualPipeline = false, fixedLightCapacity = 8} = {}) {
@@ -933,7 +933,10 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       if (selection) {
         packet.nodeBundle = true; packet.bundleSelection = selection; packet.bundleScene = root;
         (listMaterial.transparent ? selection.transparent : selection.opaque).push(packet);
-      } else (background ? backgroundDraws : listMaterial.transparent ? translucent : opaque).push(packet);
+      } else {
+        packet.nodeDirect = !implicitBundles;
+        (background ? backgroundDraws : listMaterial.transparent ? translucent : opaque).push(packet);
+      }
     };
     if (backgroundMesh) {
       const state = pairs.get(backgroundMesh);

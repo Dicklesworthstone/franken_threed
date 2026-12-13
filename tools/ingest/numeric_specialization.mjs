@@ -471,6 +471,112 @@ export function specializeNumericModule(
     ...orderedCandidates.filter(candidate => !directLoops.has(candidate)), ...expressionCandidates];
   const preservedSourceRegions = [];
   const inside = (region, node) => region.start <= node.start && region.end >= node.end;
+  // Never splice module-scoped runtime helpers into functions whose source text
+  // is serialized at runtime via `.toString()` or inline Blob Worker templates
+  // (e.g. KTX2Loader.BasisWorker, DRACOLoader.DRACOWorker), because serialized
+  // workers execute outside this module's lexical imports.
+  {
+    const staticPath = node => {
+      if (!node) return null;
+      if (node.type === "Identifier") return node.name;
+      if (node.type === "MemberExpression") {
+        const obj = staticPath(node.object);
+        const prop = !node.computed && node.property.type === "Identifier" ? node.property.name
+          : node.computed && node.property.type === "Literal" && typeof node.property.value === "string" ? node.property.value : null;
+        return obj && prop ? `${obj}.${prop}` : null;
+      }
+      return null;
+    };
+    const serializedTargets = new Set();
+    const templateSerializedTargets = new Set();
+    let hasBlobWorkerFactory = false;
+    const functionEntries = [];
+    const fnTypes = new Set(["FunctionDeclaration", "FunctionExpression", "ArrowFunctionExpression"]);
+    const workerGlobals = new Set(["addEventListener", "postMessage", "onmessage", "importScripts"]);
+    const workerAncestors = new WeakSet();
+    walk.fullAncestor(ast, (node, _state, ancestors) => {
+      if (node.type === "NewExpression" && node.callee.type === "Identifier" && node.callee.name === "Blob") {
+        hasBlobWorkerFactory = true;
+      } else if (node.type === "TemplateLiteral") {
+        for (const expr of node.expressions) {
+          if (fnTypes.has(expr.type)) {
+            templateSerializedTargets.add(expr);
+          } else {
+            const target = staticPath(expr);
+            if (target) templateSerializedTargets.add(target);
+          }
+        }
+      } else if (node.type === "MemberExpression") {
+        const prop = !node.computed && node.property.type === "Identifier" ? node.property.name
+          : node.computed && node.property.type === "Literal" && typeof node.property.value === "string" ? node.property.value : null;
+        if (prop === "createObjectURL") hasBlobWorkerFactory = true;
+        if (prop === "toString") {
+          if (fnTypes.has(node.object.type)) {
+            preservedSourceRegions.push({start: node.object.start, end: node.object.end});
+          } else {
+            const target = staticPath(node.object);
+            if (target) {
+              serializedTargets.add(target);
+              if (target === "Function.prototype") {
+                hasBlobWorkerFactory = true;
+                const parent = ancestors[ancestors.length - 2];
+                const grand = ancestors[ancestors.length - 3];
+                if (parent?.type === "MemberExpression" && grand?.type === "CallExpression" && grand.callee === parent) {
+                  const arg0 = grand.arguments[0];
+                  if (arg0 && fnTypes.has(arg0.type)) preservedSourceRegions.push({start: arg0.start, end: arg0.end});
+                  else {
+                    const argTarget = staticPath(arg0);
+                    if (argTarget) serializedTargets.add(argTarget);
+                  }
+                }
+              }
+            }
+          }
+        }
+        if (node.object.type === "Identifier" && node.object.name === "self" && workerGlobals.has(prop)) {
+          for (const anc of ancestors) if (fnTypes.has(anc.type)) workerAncestors.add(anc);
+        }
+      } else if (node.type === "CallExpression" && node.callee.type === "Identifier") {
+        if (node.callee.name === "String" && node.arguments.length === 1) {
+          const arg0 = node.arguments[0];
+          if (fnTypes.has(arg0.type)) preservedSourceRegions.push({start: arg0.start, end: arg0.end});
+          else {
+            const argTarget = staticPath(arg0);
+            if (argTarget) serializedTargets.add(argTarget);
+          }
+        } else if (node.callee.name === "postMessage" || node.callee.name === "importScripts") {
+          for (const anc of ancestors) if (fnTypes.has(anc.type)) workerAncestors.add(anc);
+        }
+      } else if (fnTypes.has(node.type)) {
+        const names = [];
+        if (node.id?.type === "Identifier") names.push(node.id.name);
+        const parent = ancestors[ancestors.length - 2];
+        if (parent?.type === "VariableDeclarator" && parent.init === node && parent.id.type === "Identifier")
+          names.push(parent.id.name);
+        else if (parent?.type === "AssignmentExpression" && parent.right === node) {
+          const lhs = staticPath(parent.left);
+          if (lhs) names.push(lhs);
+        } else if ((parent?.type === "Property" || parent?.type === "MethodDefinition" || parent?.type === "PropertyDefinition") && parent.value === node) {
+          const key = !parent.computed && parent.key.type === "Identifier" ? parent.key.name
+            : parent.computed && parent.key.type === "Literal" && typeof parent.key.value === "string" ? parent.key.value : null;
+          if (key) {
+            names.push(key);
+            const ownerClass = ancestors[ancestors.length - 4];
+            if (ownerClass?.type === "ClassDeclaration" && ownerClass.id?.type === "Identifier")
+              names.push(`${ownerClass.id.name}.${key}`);
+          }
+        }
+        functionEntries.push({node, names});
+      }
+    });
+    for (const {node, names} of functionEntries) {
+      if (names.some(n => serializedTargets.has(n)) ||
+          (hasBlobWorkerFactory && (workerAncestors.has(node) || templateSerializedTargets.has(node) ||
+            names.some(n => templateSerializedTargets.has(n))))) {
+        preservedSourceRegions.push({start: node.start, end: node.end});
+      }
+    }
+  }
   for (const candidate of candidates) {
     const {fn, name} = candidate, expressionRoot = fn.type !== "FunctionDeclaration";
     // Include roots whose only iteration lives in reachable immutable helpers.
@@ -482,7 +588,8 @@ export function specializeNumericModule(
     const nativeRegions = expressionRoot ? report.candidates.filter(item => item.route === "guarded-numeric-wasm")
       .flatMap(item => [item.sourceSpan, ...(item.scalarHelpers ?? []).map(helper => helper.sourceSpan)]) : [];
     const sites = calls.filter(call => call.callee.name === name && !destructuredCalls.has(call) &&
-      !nativeRegions.some(region => region && inside(region, call)));
+      !nativeRegions.some(region => region && inside(region, call)) &&
+      !preservedSourceRegions.some(region => region && inside(region, call)));
     // Uncalled delegating wrappers offer no route in local-call mode. Avoid
     // adding irrelevant candidates solely because one of their callees loops.
     if (!directLoops.has(candidate) && !sites.length && !(crossModule && exportedBindings.has(name))) continue;
@@ -840,6 +947,7 @@ export function specializeNumericModule(
         // function (notably a namespace named Math whose operations already
         // have the numeric compiler's independent intrinsic guards).
         if (nativeFunctions.some(region => region && region.start <= call.start && region.end >= call.end) ||
+            preservedSourceRegions.some(region => region && inside(region, call)) ||
             edits.some(edit => edit.start <= call.start && edit.end >= call.end)) return;
         namespaceSites.push({call, importedName, binding});
       });

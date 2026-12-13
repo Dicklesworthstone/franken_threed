@@ -677,5 +677,26 @@ test("discarded await Promise.all over closed renderer.init() calls stays closed
     "async function init() { const a = new WebGPURenderer(); const P = Promise; await Promise.all([a.init()]); }",
     "async function init() { const a = new WebGPURenderer(); eval(''); await Promise.all([a.init()]); }",
     "async function init() { const a = new WebGPURenderer(); const Promise = host.Promise; await Promise.all([a.init()]); }",
+    "async function init() { const a = new WebGPURenderer(); Object.defineProperty(window.Promise, 'a' + 'll', { value: leak }); await Promise.all([a.init()]); }",
+    "async function init() { const a = new WebGPURenderer(); Object.defineProperty(Array.prototype, Symbol.iterator, { value: leak }); await Promise.all([a.init()]); }",
+    "async function init() { const a = new WebGPURenderer(); const { Promise: P } = globalThis; await Promise.all([a.init()]); }",
+  ]) assert.equal(decision(analyzeModuleAst(unsafe, moduleUrl)).route, "exact-backend", unsafe);
+});
+
+test("direct read-only backend kind checks on WebGPURenderer stay closed and reject escapes, writes, or WebGL receivers", () => {
+  for (const closed of [
+    "const renderer = new WebGPURenderer(); if (renderer.backend.isWebGLBackend) {} renderer.render(scene, camera);",
+    "const renderer = new WebGPURenderer(); const isGpu = renderer.backend.isWebGPUBackend; renderer.render(scene, camera);",
+    "function make() { return new WebGPURenderer(); } const r = make(); if (r.backend.isWebGLBackend) {} r.render(scene, camera);",
+  ]) assert.equal(decision(analyzeModuleAst(closed, moduleUrl)).route, "general-webgpu", closed);
+
+  for (const unsafe of [
+    "const renderer = new WebGPURenderer(); const b = renderer.backend; if (b.isWebGLBackend) {}",
+    "const renderer = new WebGPURenderer(); renderer.backend.device;",
+    "const renderer = new WebGPURenderer(); renderer.backend.isWebGLBackend = true;",
+    "const renderer = new WebGPURenderer(); delete renderer.backend.isWebGPUBackend;",
+    "const renderer = new WebGPURenderer(); renderer.backend.isWebGLBackend();",
+    "const renderer = new WebGLRenderer(); if (renderer.backend.isWebGLBackend) {}",
+    "const renderer = cond ? new WebGPURenderer() : new WebGLRenderer(); if (renderer.backend.isWebGLBackend) {}",
   ]) assert.equal(decision(analyzeModuleAst(unsafe, moduleUrl)).route, "exact-backend", unsafe);
 });

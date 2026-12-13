@@ -74,6 +74,11 @@ const R186_GPU_FEATURES = ['core-features-and-limits', 'depth-clip-control', 'de
   'timestamp-query', 'indirect-first-instance', 'shader-f16', 'rg11b10ufloat-renderable', 'bgra8unorm-storage', 'float32-filterable',
   'float32-blendable', 'clip-distances', 'dual-source-blending', 'subgroups', 'texture-formats-tier1', 'texture-formats-tier2',
   'texture-compression-s3tc', 'texture-compression-etc1'];
+// r186 src/renderers/webgpu/utils/WebGPUConstants.js GPUFeatureMap aliases.
+const R186_GPU_FEATURE_MAP = Object.freeze({
+  'texture-compression-s3tc': 'texture-compression-bc',
+  'texture-compression-etc1': 'texture-compression-etc2',
+});
 
 export class F3DRendererError extends Error {
   constructor(code, message) {
@@ -875,7 +880,10 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       if (info.message) message += `: ${info.message}`;
       sourceError(message);
     }
-    hasFeature(name) { return !!this._device?.features?.has(name); }
+    hasFeature(name) {
+      const mapped = Object.hasOwn(R186_GPU_FEATURE_MAP, name) ? R186_GPU_FEATURE_MAP[name] : name;
+      return !!this._device?.features?.has(mapped);
+    }
     async hasFeatureAsync(name) { await this.init(); return this.hasFeature(name); }
     async resolveTimestampsAsync(type = 'render') {
       if (this._disposed) fail('DISPOSED', 'Renderer is disposed');
@@ -2513,7 +2521,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
           clippingView: sceneLifecycle?.clippingView, renderRoot: scene, extraLights: sceneLifecycle?.extraLights,
           renderObjectFunction: sceneLifecycle?.begun ? sceneLifecycle.renderObjectFunction : undefined,
           bundles: this._nodeBundles ??= createThreeNodeBundles(THREE, {maxEntries: maxDraws, maxBytes: sceneLimits.maxGeometryBytes, fail}),
-          bundleDepth, onBeginRender,
+          bundleDepth, onBeginRender, implicitBundles: classOptions.renderBundles === true,
           getPrograms: () => this._nodeProgramSupport ??= createThreeNodePrograms({maxPrograms: maxBindings, ...nodePrograms, three: THREE, renderer: this}),
           getTextures: () => this._getSampledTextureInputs(), getStorage: () => this._getStorageInputs(), destination: target,
           withFramebufferCopies: (record, run) => {

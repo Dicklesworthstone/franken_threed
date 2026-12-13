@@ -828,7 +828,7 @@ export function withThreeCompute(Base, THREE, textureLimits) {
         // query and its layout query only while this exact owner answers it.
         Object.defineProperty(getTextureSampleData, Symbol.for('f3d.nativeSampleData'), {value: true});
         this._backend.utils.getTextureSampleData = getTextureSampleData;
-        this._backend.hasFeature = name => !!this._device?.features?.has(name);
+        this._backend.hasFeature = name => this.hasFeature(name);
         // Match the pinned WebGPU backend's depth comparison compatibility
         // policy. TextureNode retains its source shader fallback on Android.
         const textureCompare = typeof navigator === 'undefined' || !/Android/.test(navigator.userAgent);

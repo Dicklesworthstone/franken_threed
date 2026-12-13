@@ -2,9 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as T from '../../upstream/three.js/build/three.webgpu.js';
 import SourceWebGPUAttributeUtils from '../../upstream/three.js/src/renderers/webgpu/utils/WebGPUAttributeUtils.js';
-import {createThreeNodeBundleGeometry} from './three_node_bundle_geometry.mjs';
+import {createThreeNodeBundleGeometry, isSameResidencyBundleReplacement} from './three_node_bundle_geometry.mjs';
 import {createThreeNodeBundles} from './three_node_bundles.mjs';
-import {createGpuProgramGeometry, programGeometrySnapshot} from './gpu_buffer_geometry.mjs';
+import {createGpuProgramGeometry, programGeometrySnapshot,
+  canReplaceImmutableProgramGeometry, replaceImmutableProgramGeometry} from './gpu_buffer_geometry.mjs';
 import {geometryDevice} from './fixtures/gpu_geometry_device.mjs';
 import {createComputeAttributeOwner, captureComputeAttributeView, computeAttributeSnapshot,
   snapshotComputeAttributeView, refreshComputeAttributeView} from './gpu_compute_attributes.mjs';
@@ -642,4 +643,47 @@ test('source bundle capture forwards the index upload owner after generated attr
   const retained = packet.retain(); packet.release(); bundles.dispose();
   assert.equal(retained.geometry.index.count, 3, 'a queued packet retains its index metadata after bundle retirement');
   retained.release();
+});
+
+test('retired same-residency bundle replacements update GPU buffers in place without reallocating or aliasing live leases', t => {
+  const owner = histories(t), source = geometry(), device = geometryDevice();
+  source.setAttribute('color', new T.Float32BufferAttribute([1, 0, 0, 0, 1, 0, 0, 0, 1], 3));
+  const program = [
+    ...positionProgram,
+    {name: 'color', location: 1, locations: 1, components: 3, scalar: 'float'},
+  ];
+  const first = owner.capture(source, 1);
+  const gpu = createGpuProgramGeometry(device, first.geometry, program, {attributeTypes: 'webgpu', sceneOwnedBuffers: true});
+  t.after(() => gpu.dispose());
+  const snap0 = programGeometrySnapshot(gpu, device);
+  assert.equal(gpu.diagnostics.allocations, 2);
+  const writesBefore = device.writes.length;
+
+  // Mutate position while first lease is STILL live (e.g. BundleGroup or queued render).
+  source.attributes.position.array[0] = 5;
+  source.attributes.position.needsUpdate = true;
+  const second = owner.capture(source, 2);
+  assert.equal(isSameResidencyBundleReplacement(first.geometry, second.geometry), false,
+    'live leases must never be overwritten in place');
+
+  // Once the previous frame submits and releases its lease, prev is retired and eligible.
+  first.release();
+  assert.equal(isSameResidencyBundleReplacement(first.geometry, second.geometry), true);
+  assert.equal(canReplaceImmutableProgramGeometry(gpu, device, second.geometry), true);
+  assert.equal(replaceImmutableProgramGeometry(gpu, device, second.geometry), true);
+  const snap1 = programGeometrySnapshot(gpu, device);
+  assert.equal(snap1.source, second.geometry);
+  assert.equal(gpu.diagnostics.allocations, 2, 'in-place replacement must reuse existing GPU buffers');
+  assert.deepEqual(snap1.vertexBuffers, snap0.vertexBuffers);
+  // Only position changed; unchanged color attribute must skip redundant queue.writeBuffer.
+  assert.equal(device.writes.length, writesBefore + 1);
+  const lastWrite = device.writes.at(-1).input;
+  assert.equal(new Float32Array(lastWrite.buffer, lastWrite.byteOffset, 1)[0], 5);
+
+  // Disposing source geometry starts a new residency token, rejecting same-residency replacement.
+  second.release();
+  source.dispose();
+  const afterDispose = owner.capture(source, 3);
+  assert.equal(isSameResidencyBundleReplacement(second.geometry, afterDispose.geometry), false);
+  afterDispose.release();
 });

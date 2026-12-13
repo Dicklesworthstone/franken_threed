@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Live Chrome WebGPU vs Reference (WebGL2 / WebGPURenderer) E2E Proof for 42 Diverse
+ * Live Chrome WebGPU vs Reference (WebGL2 / WebGPURenderer) E2E Proof for 53 Diverse
  * Unmodified Three.js r186 Flagship Workloads:
  *  - transmission                  : examples/webgl_materials_physical_transmission.html (PBR glass + HDR + 0-arg OrbitControls listener)
  *  - gltf                          : examples/webgl_loader_gltf.html (GLTF + PMREM + default-arg local helper)
@@ -44,6 +44,17 @@
  *  - webgpu_pmrem_cubemap          : examples/webgpu_pmrem_cubemap.html (Native WebGPURenderer + PMREM cubemap prefiltering)
  *  - webgpu_textures_partialupdate : examples/webgpu_textures_partialupdate.html (Native WebGPURenderer + copyTextureToTexture partial updates)
  *  - webgpu_loader_gltf_iridescence: examples/webgpu_loader_gltf_iridescence.html (Native WebGPURenderer + GLTF PBR iridescence)
+ *  - webgpu_camera                 : examples/webgpu_camera.html (Native WebGPURenderer + split-screen perspective/ortho cameras + animated CameraHelper + 10k Points)
+ *  - webgpu_loader_gltf_compressed : examples/webgpu_loader_gltf_compressed.html (Native WebGPURenderer + coffeemat.glb + KTX2/Basis Universal + Meshopt + OrbitControls)
+ *  - webgpu_loader_texture_ktx2    : examples/webgpu_loader_texture_ktx2.html (Native WebGPURenderer + KTX2 uncompressed/BCn/ASTC/ETC2/ETC1S/UASTC multi-viewport gallery)
+ *  - webgpu_textures_2d_array_compressed: examples/webgpu_textures_2d-array_compressed.html (Native WebGPURenderer + 6-layer UASTC CompressedArrayTexture + Blob Worker + TSL depth())
+ *  - webgpu_compile_async          : examples/webgpu_compile_async.html (Native WebGPURenderer + 256 MaterialX procedural noise shaders + renderer.compileAsync)
+ *  - webgpu_materials_cubemap_mipmaps: examples/webgpu_materials_cubemap_mipmaps.html (Native WebGPURenderer + manual cubemap mipmaps)
+ *  - webgpu_pmrem_equirectangular  : examples/webgpu_pmrem_equirectangular.html (Native WebGPURenderer + PMREM equirectangular prefiltering)
+ *  - webgpu_furnace_test           : examples/webgpu_furnace_test.html (Native WebGPURenderer + PBR energy-conservation furnace test)
+ *  - webgl_loader_obj              : examples/webgl_loader_obj.html (WebGLRenderer + OBJLoader male02 routed to WebGPU)
+ *  - webgpu_materials_texture_manualmipmap: examples/webgpu_materials_texture_manualmipmap.html (Native WebGPURenderer + manual 2D mipmaps)
+ *  - webgpu_textures_anisotropy    : examples/webgpu_textures_anisotropy.html (Native WebGPURenderer + anisotropic texture filtering split-screen)
  *
  * Usage: node tests/e2e/flagships/webgl_flagships_live.mjs [tag[,tag...]|all]
  */
@@ -383,6 +394,97 @@ const FLAGSHIPS = {
     isWebGPU: true,
     // Uses OrbitControls.autoRotate per rAF frame.
     maxMae: 20.0,
+  },
+  webgpu_camera: {
+    tag: 'webgpu_camera',
+    entryRel: 'examples/webgpu_camera.html',
+    settleMs: 1800,
+    onDemand: false,
+    isWebGPU: true,
+    maxMae: 4.0,
+  },
+  webgpu_loader_gltf_compressed: {
+    tag: 'webgpu_loader_gltf_compressed',
+    entryRel: 'examples/webgpu_loader_gltf_compressed.html',
+    settleMs: 2200,
+    onDemand: false,
+    isWebGPU: true,
+    maxMae: 4.0,
+  },
+  webgpu_loader_texture_ktx2: {
+    tag: 'webgpu_loader_texture_ktx2',
+    entryRel: 'examples/webgpu_loader_texture_ktx2.html',
+    settleMs: 2600,
+    onDemand: false,
+    isWebGPU: true,
+    maxMae: 4.0,
+  },
+  webgpu_textures_2d_array_compressed: {
+    tag: 'webgpu_textures_2d_array_compressed',
+    entryRel: 'examples/webgpu_textures_2d-array_compressed.html',
+    settleMs: 2400,
+    onDemand: false,
+    isWebGPU: true,
+    maxMae: 4.0,
+  },
+  webgpu_compile_async: {
+    tag: 'webgpu_compile_async',
+    entryRel: 'examples/webgpu_compile_async.html',
+    settleMs: 6500,
+    onDemand: false,
+    isWebGPU: true,
+    maxMae: 4.0,
+  },
+  webgpu_materials_cubemap_mipmaps: {
+    tag: 'webgpu_materials_cubemap_mipmaps',
+    entryRel: 'examples/webgpu_materials_cubemap_mipmaps.html',
+    settleMs: 1600,
+    onDemand: false,
+    isWebGPU: true,
+    maxMae: 4.0,
+  },
+  webgpu_pmrem_equirectangular: {
+    tag: 'webgpu_pmrem_equirectangular',
+    entryRel: 'examples/webgpu_pmrem_equirectangular.html',
+    settleMs: 1800,
+    onDemand: false,
+    isWebGPU: true,
+    maxMae: 4.0,
+  },
+  webgpu_furnace_test: {
+    tag: 'webgpu_furnace_test',
+    entryRel: 'examples/webgpu_furnace_test.html',
+    settleMs: 1600,
+    onDemand: true,
+    isWebGPU: true,
+    // White-furnace energy conservation test: perfect PBR spheres disappear into uniform [204,204,204].
+    allowUniformReference: true,
+    maxMae: 4.0,
+  },
+  webgl_loader_obj: {
+    tag: 'webgl_loader_obj',
+    entryRel: 'examples/webgl_loader_obj.html',
+    settleMs: 2000,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgpu_materials_texture_manualmipmap: {
+    tag: 'webgpu_materials_texture_manualmipmap',
+    entryRel: 'examples/webgpu_materials_texture_manualmipmap.html',
+    settleMs: 1600,
+    onDemand: false,
+    isWebGPU: true,
+    // Accumulates camera lerp per rAF frame.
+    maxMae: 8.0,
+  },
+  webgpu_textures_anisotropy: {
+    tag: 'webgpu_textures_anisotropy',
+    entryRel: 'examples/webgpu_textures_anisotropy.html',
+    settleMs: 1600,
+    onDemand: false,
+    isWebGPU: true,
+    // Accumulates camera lerp per rAF frame.
+    maxMae: 10.0,
   },
 };
 
@@ -950,7 +1052,12 @@ async function runFlagship(spec) {
     assert.deepEqual(cand.scopedGpuErrors, [], `${spec.tag} WebGPU scoped errors: ${JSON.stringify(cand.scopedGpuErrors)}`);
     assert.deepEqual(cand.pageErrors, [], `${spec.tag} page errors: ${JSON.stringify(cand.pageErrors)}`);
     assert.deepEqual(cand.consoleErrors, [], `${spec.tag} console errors: ${JSON.stringify(cand.consoleErrors)}`);
-    assert.ok(cand.frame?.lumaStdDev > 1.0, `${spec.tag} rendered flat/blank image`);
+    if (spec.allowUniformReference) {
+      const mean = cand.frame?.meanRgb ?? [0, 0, 0];
+      assert.ok(mean[0] + mean[1] + mean[2] > 10, `${spec.tag} rendered black image`);
+    } else {
+      assert.ok(cand.frame?.lumaStdDev > 1.0, `${spec.tag} rendered flat/blank image`);
+    }
     assert.equal(ref.ok, true, ref.error ?? `${spec.tag} reference failed`);
     if (spec.isWebGPU) {
       assert.ok(ref.webgpuContextCalls >= 1, `${spec.tag} reference must run through WebGPU`);

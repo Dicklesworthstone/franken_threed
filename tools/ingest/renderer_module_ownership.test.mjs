@@ -460,3 +460,56 @@ test('verified RendererInspector keeps renderer ownership across imported attach
     f.modules.get(inspector).static_imports.find(request => request.specifier === 'three/tsl').resolved_id = webgpu;
   });
 });
+
+test('verified pinned KTX2Loader supports WebGPURenderer detectSupport while rejecting WebGL, mutation, escape, or tampering', async () => {
+  const ktx2Url = new URL('../../upstream/three.js/examples/jsm/loaders/KTX2Loader.js', import.meta.url).href;
+  const workerPoolUrl = new URL('../../upstream/three.js/examples/jsm/utils/WorkerPool.js', import.meta.url).href;
+  const ktxParseUrl = new URL('../../upstream/three.js/examples/jsm/libs/ktx-parse.module.js', import.meta.url).href;
+  const zstdUrl = new URL('../../upstream/three.js/examples/jsm/libs/zstddec.module.js', import.meta.url).href;
+  const colorSpacesUrl = new URL('../../upstream/three.js/examples/jsm/math/ColorSpaces.js', import.meta.url).href;
+  const ktx2Files = {
+    [ktx2Url]: fs.readFileSync(new URL(ktx2Url), 'utf8'),
+    [workerPoolUrl]: fs.readFileSync(new URL(workerPoolUrl), 'utf8'),
+    [ktxParseUrl]: fs.readFileSync(new URL(ktxParseUrl), 'utf8'),
+    [zstdUrl]: fs.readFileSync(new URL(zstdUrl), 'utf8'),
+    [colorSpacesUrl]: fs.readFileSync(new URL(colorSpacesUrl), 'utf8'),
+  };
+  const ktx2Case = (body, createCode = create) => ({
+    'entry.mjs': `import {KTX2Loader} from '${ktx2Url}'; import {create} from './create.mjs';
+      async function run() { const renderer = create(); ${body} renderer.render(scene, camera); } run();`,
+    'create.mjs': createCode,
+    ...ktx2Files,
+  });
+
+  await closes(ktx2Case('const ktx2 = await new KTX2Loader().detectSupport(renderer); loader.setKTX2Loader(ktx2);'));
+  await closes(ktx2Case('const ktx2 = new KTX2Loader().setPath("textures/").detectSupport(renderer); loader.setKTX2Loader(ktx2);'));
+  await closes(ktx2Case('const ktx2 = new KTX2Loader(); ktx2.setTranscoderPath("basis/"); ktx2.detectSupport(renderer); ktx2.load("a.ktx2");'));
+  await closes(ktx2Case('const ktx2 = await new KTX2Loader().detectSupportAsync(renderer); loader.setKTX2Loader(ktx2);'));
+
+  // Reject WebGLRenderer receiver, mutation, premature escape, extra/spread args, and prototype tampering.
+  const createWebGL = `import {WebGLRenderer} from 'three'; export function create() { return new WebGLRenderer(); }`;
+  await remainsExact(ktx2Case('new KTX2Loader().detectSupport(renderer);', createWebGL));
+  for (const unsafe of [
+    'const ktx2 = new KTX2Loader(); ktx2.detectSupport = leak; ktx2.detectSupport(renderer);',
+    'const ktx2 = new KTX2Loader(); plugin(ktx2); ktx2.detectSupport(renderer);',
+    'const ktx2 = new KTX2Loader(); const leaked = ktx2.setPath("a/"); leaked.detectSupport = leak; ktx2.detectSupport(renderer);',
+    'const ktx2 = new KTX2Loader(); plugin(ktx2.setTranscoderPath("a/")); ktx2.detectSupport(renderer);',
+    'let ktx2; const leaked = (ktx2 = new KTX2Loader()); leaked.detectSupport = leak; ktx2.detectSupport(renderer);',
+    'KTX2Loader.prototype.detectSupport = leak; new KTX2Loader().detectSupport(renderer);',
+    'new KTX2Loader().detectSupport(renderer, extra);',
+    'new KTX2Loader().detectSupport(...[renderer]);',
+  ]) await remainsExact(ktx2Case(unsafe));
+
+  // Reject tampered KTX2Loader or tampered pure dependency (ktx-parse.module.js) or redirected import.
+  const tamperedKtx2 = ktx2Case('new KTX2Loader().detectSupport(renderer);');
+  tamperedKtx2[ktx2Url] += '\n// tampered\n';
+  await remainsExact(tamperedKtx2);
+
+  const tamperedParse = ktx2Case('new KTX2Loader().detectSupport(renderer);');
+  tamperedParse[ktxParseUrl] += '\n// tampered\n';
+  await remainsExact(tamperedParse);
+
+  await remainsExact(ktx2Case('new KTX2Loader().detectSupport(renderer);'), f => {
+    f.modules.get(ktx2Url).static_imports.find(r => r.specifier === '../libs/ktx-parse.module.js').resolved_id = entry;
+  });
+});

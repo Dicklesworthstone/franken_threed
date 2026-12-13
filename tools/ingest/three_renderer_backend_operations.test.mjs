@@ -243,6 +243,22 @@ test('queued compute reports the captured source dispatch and restores the surro
   assert.equal(f.renderer.info.frame, 12); assert.equal(f.inspector.currentCompute, null);
 });
 
+test('direct native draws stay outside an adjacent BundleGroup on recording and replay', async t => {
+  const f = fixture(t), watched = observe(f), group = new T.BundleGroup();
+  const bundled = new T.Mesh(f.geometry, f.material);
+  group.add(bundled); f.scene.add(group);
+  await f.renderer.init();
+  for (const frame of [1, 2]) {
+    f.renderer.info.frame = frame;
+    f.renderer.render(f.scene, f.camera); await flush(f.renderer);
+  }
+  const draws = watched.events.filter(event => event.name === 'draw');
+  assert.deepEqual(draws.map(event => [event.frame, event.target.object.id]),
+    [[1, f.mesh.id], [1, bundled.id], [2, f.mesh.id]]);
+  assert.deepEqual(f.device.bundleEncoders.map(bundle => bundle.draws.length), [1]);
+  assert.equal(f.device.snapshots.flat().length, 4);
+});
+
 test('Timeline-visible bundle methods record real draws once and observe every warm execution', async t => {
   const f = fixture(t), group = new T.BundleGroup(), watched = observe(f);
   group.add(f.mesh); f.scene.add(group);
