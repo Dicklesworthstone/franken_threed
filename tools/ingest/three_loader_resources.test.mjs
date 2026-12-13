@@ -1473,6 +1473,21 @@ test("the generated codec-worker host hook forwards native construction, options
   }
 });
 
+test("3MF texture entries require Blob images even when the archive shares a payload", () => {
+  const archive = zipSync({"3D/Textures/map.png":pixel});
+  for (const [name, source, expected] of [
+    ["shape.3mf",archive,["blob:"]], ["shape.zip",archive,undefined],
+    ["plain.3mf",zipSync({"3D/model.model":strToU8("<model/>")}),undefined],
+  ]) {
+    const runtime = createThreeLoaderResourceModule(new Map([["alias.bin",{source}],[name,{source}]]),
+      {logicalURLs:new Map([[name,[name+"?part=1",name+"#second"]]])});
+    const f = fixture({"index.html": '<script type="module" src="loader.mjs"></script>', "loader.mjs": runtime});
+    const {cspSources} = packHtml(f.entry, f.packed);
+    assert.deepEqual(cspSources["img-src"], expected);
+    assert.deepEqual(cspSources["connect-src"], ["data:"]);
+  }
+});
+
 test("packed SVG loader styles use exact XML text and attribute hashes under CSP", () => {
   const svg = '<svg xmlns="http://www.w3.org/2000/svg"><!-- <path style="ignored"/> -->' +
     '<style><![CDATA[.a { fill: red; }]]></style><path style="stroke:\r\n&#35;abc"/>' +

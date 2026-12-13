@@ -1021,9 +1021,12 @@ writes and unknown callers keep the original host route. The helper and
 image slicing code still execute in JavaScript.
 
 For pinned lil-gui menus, discovery also follows a private selector's initial
-string and its option dictionary through `gui.add(state, key, options)` and
-the first argument of an `onChange` helper. The PDB and SVG examples keep
-their original controls and callbacks. Embedded SVGs contribute exact CSP
+string and its option dictionary or array through `gui.add(state, key, options)`
+and the first argument of an `onChange` helper or inline callback. A loader
+assigned once during initialization can use literal filename prefixes and
+suffixes, as in the GCode, VRML and 3MF examples. The controls, loader
+callbacks and archive decoding remain in the application. Embedded 3MF
+textures require `img-src blob:`. Embedded SVGs contribute exact CSP
 hashes for style elements and attributes read by SVGLoader. A networked
 build can copy a literal image file even when a helper can observe the
 image's URL. Standalone packing still requires a safe URL rewrite.

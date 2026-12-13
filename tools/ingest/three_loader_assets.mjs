@@ -30,7 +30,7 @@ const CORE_LOADERS = new Set([
 const OBJECT_LOADERS = new Set(["ObjectLoader", "NodeObjectLoader"]);
 // Collada's result exposes no manager. KMZ uses the supplied manager only
 // for the archive request and creates its own manager for the Collada scene.
-const PRIVATE_MANAGER_LOADERS = new Set([...CORE_LOADERS, "ColladaLoader", "KMZLoader"]);
+const PRIVATE_MANAGER_LOADERS = new Set([...CORE_LOADERS, "ColladaLoader", "KMZLoader", "ThreeMFLoader"]);
 const MANAGER_CALLBACKS = new Set(["onStart", "onLoad", "onProgress", "onError"]);
 const SETTINGS = new Set(["setPath", "setResourcePath", "setCrossOrigin", "setWithCredentials", "setRequestHeader"]);
 // These dictionaries configure the retained parser, not the request URL. Keep
@@ -789,6 +789,8 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
         const binding = lookup(parent.id.name, parent.id);
         return binding?.kind === "const" && !exported.has(binding) && instance(parent.id, node) !== null;
       }
+      if (parent.type === "AssignmentExpression" && parent.right === value && parent.left.type === "Identifier")
+        return assignedLoader(parent.left)?.init === node && instance(parent.left, node) !== null;
       return parent.type === "ExpressionStatement" && parent.expression === value;
     }
     return false;
@@ -818,11 +820,13 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
     }
     if (node?.type !== "Identifier") return null;
     const binding = lookup(node.name, node);
-    if (binding?.kind !== "const" || active.has(binding)) return null;
-    const value = instance(binding.init, use, new Set(active).add(binding));
+    if (!binding || active.has(binding)) return null;
+    const assigned = binding.kind === "const" ? null : assignedLoader(node);
+    if (binding.kind !== "const" && !assigned) return null;
+    const value = instance(assigned?.init ?? binding.init, use, new Set(active).add(binding));
     if (!value) return null;
     const mutations = [];
-    for (const ref of refs.get(binding) ?? []) {
+    for (const ref of assigned?.uses ?? refs.get(binding) ?? []) {
       // Passing a codec to the pinned GLTFLoader is an understood consumer,
       // not an arbitrary escape. Its setters retain the same codec object and
       // do not change its path. Resolve only the receiving loader here, so
@@ -854,6 +858,7 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
       if (member?.object !== ref.node || call?.type !== "CallExpression" || call.callee !== member ||
           !(isUse(value.loader, method) || isSetting(value.loader, method))) return null;
       if (isSetting(value.loader, method)) {
+        if (assigned) return null;
         // Standalone straight-line setters dominate subsequent loads in the
         // same statement list. Conditional or escaping mutations stay dynamic.
         if (receiverSetter(use, call)) continue; // Arguments are not part of the receiver chain.
@@ -897,6 +902,14 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
       } else uses.push(ref);
     }
     return init && {init, uses};
+  };
+  // Some applications construct a module-private loader inside init(). Keep
+  // all its actual uses subject to the same confinement checks as a const.
+  const assignedLoader = node => {
+    const binding = lookup(node.name, node);
+    if (sourceType !== "module" || workerLoaders || directEval || binding?.kind !== "let" || binding.init) return null;
+    const local = privateLocal(node);
+    return local?.init.type === "NewExpression" ? local : null;
   };
   const privateGui = node => {
     const gui = privateLocal(node);
@@ -946,16 +959,40 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
       let source = parent.arguments[2];
       if (source.type === "Identifier") {
         const table = privateLocal(source);
-        if (!table || table.uses.length !== 1) return null;
+        if (!table || !table.uses.every(ref => {
+          if (ref.node === source) return true;
+          // The GCode viewer uses the same list to index its camera offsets.
+          const call = ref.ancestors.at(-3);
+          return table.init.type === "ArrayExpression" && ref.parent.object === ref.node &&
+            memberName(ref.parent) === "indexOf" && call?.type === "CallExpression" && call.callee === ref.parent;
+        })) return null;
         source = table.init;
       }
-      const choices = stringRecord(source);
-      if (!choices) return null;
-      options = Object.values(choices).flat();
+      if (source.type === "ArrayExpression") {
+        if (source.elements.length > LIMIT) return null;
+        options = [];
+        for (const item of source.elements) {
+          const values = item && finite(item);
+          if (!values || values.length + options.length > LIMIT) return null;
+          options.push(...values);
+        }
+      } else {
+        const choices = stringRecord(source);
+        if (!choices) return null;
+        options = Object.values(choices).flat();
+      }
     }
     if (!options?.length || options.length > LIMIT) return null;
     const urls = new Set([...initial, ...options]);
     return urls.size <= LIMIT ? [...urls] : null;
+  };
+  const changeValues = (call, callback) => {
+    if (call?.type !== "CallExpression" || call.optional || call.arguments[0] !== callback ||
+        memberName(call.callee) !== "onChange") return null;
+    let add = call.callee.object;
+    if (add.type === "CallExpression" && memberName(add.callee) === "name") add = add.callee.object;
+    if (add.type !== "CallExpression" || memberName(add.callee) !== "add") return null;
+    return menuValues(add.arguments[0], add.arguments[1]?.value, add);
   };
   // Follow a URL through private module helpers without calling them or
   // rewriting their arguments. One unknown invocation invalidates the set.
@@ -970,6 +1007,11 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
         const suffixes = resolve(node.right, active);
         return suffixes?.every(value => node.left.value.length + value.length <= 65536)
           ? suffixes.map(value => node.left.value + value) : null;
+      }
+      if (node.type === "BinaryExpression" && node.operator === "+" && typeof node.right.value === "string") {
+        const prefixes = resolve(node.left, active);
+        return prefixes?.every(value => value.length + node.right.value.length <= 65536)
+          ? prefixes.map(value => value + node.right.value) : null;
       }
       if (node.type !== "Identifier") return null;
       const binding = lookup(node.name, node);
@@ -987,7 +1029,7 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
       } else if (!fn.id && parent?.type === "VariableDeclarator" && parent.id.type === "Identifier") {
         helper = lookup(parent.id.name, parent);
         if (helper?.kind !== "const" || helper.init !== fn) return null;
-      } else return null;
+      } else return !fn.id && index === 0 ? changeValues(parent, fn) : null;
       if (!helper || exported.has(helper)) return null;
       const urls = new Set();
       for (const {node: ref, parent: call} of refs.get(helper) ?? []) {
@@ -995,12 +1037,7 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
         let values;
         if (call.callee === ref && !call.arguments.slice(0, index + 1).some(arg => arg.type === "SpreadElement")) {
           values = resolve(call.arguments[index], next);
-        } else if (index === 0 && call.arguments[0] === ref && memberName(call.callee) === "onChange") {
-          let add = call.callee.object;
-          if (add.type === "CallExpression" && memberName(add.callee) === "name") add = add.callee.object;
-          if (add.type !== "CallExpression" || memberName(add.callee) !== "add") return null;
-          values = menuValues(add.arguments[0], add.arguments[1]?.value, add);
-        }
+        } else if (index === 0) values = changeValues(call, ref);
         if (!values) return null;
         for (const url of values) urls.add(url);
         if (urls.size > LIMIT) return null;
@@ -1035,7 +1072,7 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
     if (node?.type !== "Identifier") return null;
     const binding = lookup(node.name, node);
     return binding?.kind === "const" && !active.has(binding)
-      ? instanceOrigin(binding.init, new Set(active).add(binding)) : null;
+      ? instanceOrigin(binding.init, new Set(active).add(binding)) : assignedLoader(node)?.init ?? null;
   };
   const requests = [], objectLoads = new Map(), materialLoads = new Map(), materialxLoads = new Map(), rhinoLoads = new Map(), ldrawLoads = new Map(), unresolvedLoads = new Set();
   if (workerLoaders) {

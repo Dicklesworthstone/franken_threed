@@ -110,6 +110,37 @@ test("r186 GUI controls retain every original model and SVG choice", async () =>
   }
 });
 
+test("r186 array menus keep all GCode, VRML and 3MF models across loader initialization", () => {
+  for (const [name, suffix, count] of [["gcode","gcode",3], ["vrml","wrl",16], ["3mf","3mf",7]]) {
+    const html = fs.readFileSync(new URL(`examples/webgl_loader_${name}.html`, rootUrl), "utf8");
+    const code = html.match(/<script type="module">([\s\S]*?)<\/script>/)[1];
+    const requests = discover(code, {resolveModule: specifier => specifier === "three" ? coreUrl :
+      specifier.replace("three/addons/", rootUrl + "examples/jsm/")});
+    const choices = [...code.match(/const assets = \[([\s\S]*?)\];/)[1].matchAll(/'([^']+)'/g)];
+    assert.equal(choices.length, count);
+    assert.deepEqual(new Set(requests.map(r => r.url)),
+      new Set(choices.map(([,stem]) => `models/${name}/${stem}.${suffix}`)), name);
+    for (const r of requests) assert.equal(Boolean(r.localManager), name === "3mf");
+  }
+});
+
+test("private array menus refuse changed loaders, managers, options and callback arguments", () => {
+  const code = `import {LoadingManager,FileLoader} from 'three';
+    import GUI from '${rootUrl}examples/jsm/libs/lil-gui.module.min.js';
+    const gui=new GUI(), state={key:'a'}, choices=['a','b'], manager=new LoadingManager();
+    let files;
+    function init(){files=new FileLoader(manager)}
+    function read(key){files.load('dir/'+key+'.txt')}
+    gui.add(state,'key',choices).onChange(value=>read(value));`;
+  assert.deepEqual(discover(code).map(r=>r.url), ["dir/a.txt","dir/b.txt"]);
+  for (const extra of ["files=new FileLoader();", "publish(files);", "files.setPath(dynamic);",
+    "manager.setURLModifier(rename);", "choices.push('c');", "choices[0]=runtime;", "publish(choices);"])
+    assert.deepEqual(discover(code+extra), [], extra);
+  for (const alt of ["['a',, 'b']", "['a',dynamic]", "[...other]", "['a',1]"])
+    assert.deepEqual(discover(code.replace("['a','b']",alt)), [], alt);
+  assert.deepEqual(discover(code.replace("value=>read(value)", "value=>{value=other;read(value)}")), []);
+});
+
 test("private GUI choices include startup and callback values but exclude escaped or changed controls", () => {
   const source = `import {FileLoader} from 'three';
     import {GUI as Menu} from '${rootUrl}examples/jsm/libs/lil-gui.module.min.js';
