@@ -28,9 +28,9 @@ const CORE_LOADERS = new Set([
   "AnimationLoader", "MaterialLoader", ...NODE_LOADERS,
 ]);
 const OBJECT_LOADERS = new Set(["ObjectLoader", "NodeObjectLoader"]);
-// Collada's file, texture and TGA loaders stay inside the parser. Its result
-// exposes no manager, unlike GLTF's parser or MTL's MaterialCreator.
-const PRIVATE_MANAGER_LOADERS = new Set([...CORE_LOADERS, "ColladaLoader"]);
+// Collada's result exposes no manager. KMZ uses the supplied manager only
+// for the archive request and creates its own manager for the Collada scene.
+const PRIVATE_MANAGER_LOADERS = new Set([...CORE_LOADERS, "ColladaLoader", "KMZLoader"]);
 const MANAGER_CALLBACKS = new Set(["onStart", "onLoad", "onProgress", "onError"]);
 const SETTINGS = new Set(["setPath", "setResourcePath", "setCrossOrigin", "setWithCredentials", "setRequestHeader"]);
 // These dictionaries configure the retained parser, not the request URL. Keep
@@ -116,6 +116,9 @@ const ADDON_SETTINGS = new Map([
   ["MTLLoader", new Set(["setMaterialOptions"])],
   ["FBXLoader", new Set()],
   ["ColladaLoader", new Set()],
+  // Copy the archive intact. The retained parser selects the KML model and
+  // resolves embedded images through its own URL modifier.
+  ["KMZLoader", new Set()],
   ["TDSLoader", new Set()],
   ["VRMLLoader", new Set()],
   ["MaterialXLoader", new Set()],
@@ -140,6 +143,7 @@ const ADDON_USES = new Map([
   ["MTLLoader", new Set(["parse"])],
   ["FBXLoader", new Set(["parse"])],
   ["ColladaLoader", new Set(["parse"])],
+  ["KMZLoader", new Set(["parse"])],
   ["TDSLoader", new Set(["parse"])],
   ["VRMLLoader", new Set(["parse"])],
   ["MaterialXLoader", new Set(["parse", "parseBuffer"])],

@@ -1353,7 +1353,7 @@ test("installed loader discovery checks helper contents and importer-specific re
   const resolve = (id, specifier) => builds.get(specifier) ?? new URL(specifier, id).href;
   const hash = id => "sha256:" + createHash("sha256").update(fs.readFileSync(new URL(id))).digest("hex");
   const check = createCoreLoaderBuildCheck(hash, resolve);
-  const loaders = ["DRACOLoader","KTX2Loader","RGBELoader","HDRCubeTextureLoader","FBXLoader","ColladaLoader",
+  const loaders = ["DRACOLoader","KTX2Loader","RGBELoader","HDRCubeTextureLoader","FBXLoader","ColladaLoader","KMZLoader",
     "NRRDLoader","TIFFLoader","VRMLLoader","GaussianSplatPLYLoader","SPLATLoader","SPZLoader","KSPLATLoader",
     "USDLoader","USDZLoader","MaterialXLoader"];
   for (const [file, name] of [...loaders.map(name => [name,name]), ["3DMLoader","Rhino3dmLoader"], ["3MFLoader","ThreeMFLoader"]]) {
@@ -1363,6 +1363,7 @@ test("installed loader discovery checks helper contents and importer-specific re
   for (const [file, helper] of [["KTX2Loader","../utils/WorkerPool.js"], ["3DMLoader","../libs/fflate.module.js"],
     ["FBXLoader","../curves/NURBSUtils.js"], ["USDZLoader","./USDLoader.js"], ["USDZLoader","./usd/USDComposer.js"],
     ["ColladaLoader","./ColladaParser.js"], ["MaterialXLoader","../MaterialXLog.js"], ["MaterialXLoader","three/tsl"],
+    ["KMZLoader","../loaders/ColladaLoader.js"], ["KMZLoader","./ColladaParser.js"], ["KMZLoader","../libs/fflate.module.js"],
     ["NRRDLoader","../misc/VolumeSlice.js"], ["SPZLoader","../libs/zstddec.module.js"],
     ["HDRCubeTextureLoader","../loaders/HDRLoader.js"], ["RGBELoader","./HDRLoader.js"], ["EXRLoader","../libs/fflate.module.js"]]) {
     const altered = createCoreLoaderBuildCheck(hash, (id, specifier) =>

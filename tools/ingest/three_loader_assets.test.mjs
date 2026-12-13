@@ -6,7 +6,7 @@ import * as nodeModule from "node:module";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { parse } from "acorn";
 import { buildApplication } from "./build_application.mjs";
 import { packHtml } from "./pack_html.mjs";
@@ -28,6 +28,7 @@ const mtlUrl = rootUrl + "examples/jsm/loaders/MTLLoader.js";
 const objUrl = rootUrl + "examples/jsm/loaders/OBJLoader.js";
 const fbxUrl = rootUrl + "examples/jsm/loaders/FBXLoader.js";
 const colladaUrl = rootUrl + "examples/jsm/loaders/ColladaLoader.js";
+const kmzUrl = rootUrl + "examples/jsm/loaders/KMZLoader.js";
 const threeMfUrl = rootUrl + "examples/jsm/loaders/3MFLoader.js";
 const rhinoUrl = rootUrl + "examples/jsm/loaders/3DMLoader.js";
 const ldrawUrl = rootUrl + "examples/jsm/loaders/LDrawLoader.js";
@@ -520,6 +521,19 @@ test("Collada discovery accepts a private completion callback but preserves cust
     assert.deepEqual(discover(start + change + load), [], change);
 });
 
+test("KMZ preserves the archive URL, manager routing and native in-memory parse", () => {
+  const setup = `import {LoadingManager} from 'three';
+    import {KMZLoader as Loader} from ${JSON.stringify(kmzUrl)};
+    const manager = new LoadingManager(() => ready());
+    const loader = new Loader(manager).setPath('models/');
+    loader.parse(bytes);`;
+  const load = "loader.loadAsync('box%20%23.kmz?edition=2#scene');";
+  assert.deepEqual(discover(setup + load).map(({loader,url,localManager}) => [loader,url,localManager]),
+    [["KMZLoader","models/box%20%23.kmz?edition=2#scene",true]]);
+  for (const change of ["manager.setURLModifier(remap);", "expose(manager);", "customize(loader);"])
+    assert.deepEqual(discover(setup + change + load), [], change);
+});
+
 test("Collada image metadata follows direct source libraries, XML text and duplicate identities", () => {
   const text = `<?xml version="1.0"?><COLLADA><extra><library_images>
       <image id="fake"><init_from>nested-library.png</init_from></image></library_images></extra>
@@ -931,6 +945,21 @@ test("valid Collada DTD image entities cannot silently produce an incomplete sta
     /COLLADA_XML_UNSUPPORTED/);
   // The input remains intact for the caller to choose a networked deployment.
   assert.equal(fs.readFileSync(path.join(root,'model.dae'),'utf8'),model);
+});
+
+test("the r186 KMZ page carries its original Box archive into the packed resolver", async () => {
+  const documentRoot = fileURLToPath(rootUrl);
+  const model = 'examples/models/kmz/Box.kmz';
+  const archive = await fs.promises.readFile(path.join(documentRoot, model));
+  const root = fixture({}), outDir = path.join(root, 'dist');
+  const entry = path.join(documentRoot, 'examples/webgl_loader_kmz.html');
+  const built = await buildApplication(entry, outDir, {documentRoot, prepareStandaloneLoaders: true});
+  assert.deepEqual(await fs.promises.readFile(path.join(outDir, model)), archive);
+  const packed = path.join(root, 'scene.html');
+  packHtml(path.join(outDir, built.htmlFile), packed, {rootDir: outDir, documentRoot: outDir});
+  const {imports} = await packedModules(await fs.promises.readFile(packed, 'utf8'));
+  assert.ok(Object.values(imports).some(url =>
+    Buffer.from(url.split(',')[1].split('#')[0], 'base64').toString().includes(archive.toString('base64'))));
 });
 
 test("3MF application builds preserve complete source ZIP archives and their logical URL variants", async () => {

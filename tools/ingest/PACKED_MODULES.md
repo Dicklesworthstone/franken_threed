@@ -1380,6 +1380,15 @@ or unexpected browser errors. The source's unsupported morph-animation warning
 is preserved; this is retained loader functionality, without a performance or
 complete loader-family claim.
 
+## KMZ scenes
+
+For finite `KMZLoader.load()` and `loadAsync()` URLs the build copies the
+original archive, including its KML, Collada model and embedded images.
+The retained r186 parser selects the model and resolves archive images with
+its private loading manager. The build does not unpack the ZIP. Images absent
+from the archive still use the source's external URL and need a host unless
+packaged separately. Custom URL modifiers retain control of request routing.
+
 ## LDraw external part libraries
 
 Finite `LDrawLoader.load()` and `loadAsync()` requests now package recursively

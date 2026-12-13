@@ -97,6 +97,7 @@ const LOADER_EXPORTS = new Map([['3DMLoader', 'Rhino3dmLoader'], ['3MFLoader', '
 const LOADER_HASHES = new Map([
   ['FBXLoader', '7fb8586158a2cf98477b2ee40a82ebec10a81040c70369bb177043375c355322'],
   ['ColladaLoader', 'b150c67c4bf98ed1eec3cf291e1bd00fc53016488bcefadd7a24f659e86e52d9'],
+  ['KMZLoader', '26d2f8e77c60312979da205030865b371e217e76ed8bdeaca79b063257c7a93e'],
   ['NRRDLoader', 'd5d8caeba4bd6ec7a04a79da2147e649c23d26a82e9f8cc81c32b7d20a2edb74'],
   ['TIFFLoader', 'c166ff39d8ff1c4bf6c38d2d355f5d5e29516cde712eebee827a0a131cee57a0'],
   ['VRMLLoader', '731e9e9e993f81d6a641862ec68d6d329be17274880544aa8da245fc6b189361'],
@@ -155,6 +156,7 @@ const LOADER_IMPORTS = new Map([
   ['3DMLoader', ['../loaders/EXRLoader.js']],
   ['FBXLoader', ['../libs/fflate.module.js', '../curves/NURBSCurve.js']],
   ['ColladaLoader', ['../loaders/TGALoader.js', './collada/ColladaParser.js', './collada/ColladaComposer.js']],
+  ['KMZLoader', ['../loaders/ColladaLoader.js', '../libs/fflate.module.js']],
   ['NRRDLoader', ['../libs/fflate.module.js', '../misc/Volume.js']],
   ['TIFFLoader', ['../libs/utif.module.js']],
   ['VRMLLoader', ['../libs/chevrotain.module.min.js']],
@@ -177,6 +179,7 @@ const HELPERS = new Map([
   ['loaders/HDRLoader.js', [LOADER_HASHES.get('HDRLoader'), 'three']],
   ['loaders/PLYLoader.js', [LOADER_HASHES.get('PLYLoader'), 'three']],
   ['loaders/TGALoader.js', [LOADER_HASHES.get('TGALoader'), 'three']],
+  ['loaders/ColladaLoader.js', [LOADER_HASHES.get('ColladaLoader'), 'three', ...LOADER_IMPORTS.get('ColladaLoader')]],
   ['loaders/collada/ColladaComposer.js', ['d96f4dcf36bc6a30a4d385bce511ed10e27893d1824074daa97ac863df1232e8', 'three', './ColladaParser.js']],
   ['loaders/collada/ColladaParser.js', ['d9532ab17f1d9e2919deba8029d759d5dcaed2f21195ded9e29491f719b1a0c6', 'three']],
   ['loaders/materialx/MaterialXArchive.js', ['0a64017cbcd445d16e9445fcbc397d28bca6bac90d84369fdf9d535379710d23', '../../libs/fflate.module.js']],
