@@ -10,6 +10,7 @@ import {pathToFileURL} from 'node:url';
 import {parse} from 'acorn';
 import {buildApplication} from './build_application.mjs';
 import {packHtml} from './pack_html.mjs';
+import {packedModules} from './fixtures/packed_modules.mjs';
 import {vrmlAssetUris} from './pack_vrml.mjs';
 import {collectThreeLoaderAssets, findThreeLoaderRequests} from './three_loader_assets.mjs';
 
@@ -262,8 +263,7 @@ test('VRML scenes, cameras and textures preserve native behavior after relocatio
       assert.deepEqual(fs.readFileSync(path.join(output, name)), bytes, name + ' stays byte-identical');
     const packedFile = path.join(base, 'packed.html'); packHtml(path.join(prepared.outDir, 'index.html'), packedFile);
     const html = fs.readFileSync(packedFile, 'utf8');
-    const imports = JSON.parse(/<script type="importmap">([\s\S]*?)<\/script>/.exec(html)[1]).imports;
-    const packedEntry = /<script type="module" src="([^"]+)"/.exec(html)[1];
+    const {imports, url: packedEntry} = await packedModules(html);
     fs.renameSync(sourceDir, sourceDir + '-unavailable'); fs.renameSync(prepared.outDir, prepared.outDir + '-unavailable');
     const deployed = path.join(base, 'deployed'); fs.renameSync(networked.outDir, deployed); servedRoot = deployed;
     const relocated = await execute(pathToFileURL(path.join(deployed, networked.entryFiles[0])).href, {}, documentUrl, runtimeText);

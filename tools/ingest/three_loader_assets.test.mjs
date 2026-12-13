@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import * as nodeModule from "node:module";
@@ -10,6 +11,7 @@ import { parse } from "acorn";
 import { buildApplication } from "./build_application.mjs";
 import { packHtml } from "./pack_html.mjs";
 import { packedModules } from "./fixtures/packed_modules.mjs";
+import { createCoreLoaderBuildCheck } from "./pinned_renderer_builds.mjs";
 import { collectThreeLoaderAssets, createThreeLoaderDiscovery, findThreeLoaderRequests } from "./three_loader_assets.mjs";
 import { createImportedStringResolver } from "./module_string_constants.mjs";
 import { fbxResources, fbxPixel } from "./fixtures/fbx_resources.mjs";
@@ -504,6 +506,20 @@ test("Collada discovery retains captured default paths, pending resource resets 
   ]);
 });
 
+test("Collada discovery accepts a private completion callback but preserves custom manager routing", () => {
+  const start = `import * as THREE from 'three';
+    import {ColladaLoader} from ${JSON.stringify(colladaUrl)};
+    import {MTLLoader} from ${JSON.stringify(mtlUrl)};
+    const manager = new THREE.LoadingManager(function () { scene.add(elf); });
+    const loader = new ColladaLoader(manager);`;
+  const load = "loader.load('./models/elf.dae', result => { elf = result.scene; });";
+  assert.deepEqual(discover(start + load).map(({url,texturePaths,localManager}) => [url,texturePaths,localManager]),
+    [["./models/elf.dae", ["./models/"], true]]);
+  for (const change of ["manager.setURLModifier(remap);", "new MTLLoader(manager).load('library.mtl');",
+    "customize(loader);", "manager.onStart = function () { expose(this); };"])
+    assert.deepEqual(discover(start + change + load), [], change);
+});
+
 test("Collada image metadata follows direct source libraries, XML text and duplicate identities", () => {
   const text = `<?xml version="1.0"?><COLLADA><extra><library_images>
       <image id="fake"><init_from>nested-library.png</init_from></image></library_images></extra>
@@ -568,10 +584,16 @@ test("MTL pending resource resets retain each request's captured default path ra
 
 test("only the exact pinned MTL manager fallback is exempt from application manager escape detection", () => {
   const source = fs.readFileSync(new URL(mtlUrl), 'utf8');
+  const installed = "file:///app/node_modules/three/";
+  const local = mtlUrl.replace(rootUrl, installed);
+  const ownsInstalledLoaders = createCoreLoaderBuildCheck(
+    id => "sha256:" + createHash("sha256").update(fs.readFileSync(new URL(id.replace(installed, rootUrl)))).digest("hex"),
+    (id, specifier) => specifier === "three" ? installed + "build/three.core.js" : new URL(specifier,id).href);
   for (const [moduleUrl, code, expected] of [[mtlUrl, source, false],
+    [local, source, false], [local, source + '\n// customized\n', true],
     [mtlUrl, source + '\n// customized\n', true], ['file:///other/MTLLoader.js', source, true]]) {
     let exposed = false;
-    const requests = discover(code, {moduleUrl, source: code, onDefaultManagerExposure: () => { exposed = true; }});
+    const requests = discover(code, {moduleUrl, source: code, ownsInstalledLoaders, onDefaultManagerExposure: () => { exposed = true; }});
     assert.equal(exposed, expected);
     assert.deepEqual(requests, []);
   }

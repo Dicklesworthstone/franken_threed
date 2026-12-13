@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { codecLoaderHash } from './three_loader_resources.mjs';
+import { loaderModuleHash } from './three_loader_resources.mjs';
 
 // Immutable r186 build bytes, also recorded in evidence/01.1/build_sha256.txt.
 // A path or a matching export name cannot establish a library boundary.
@@ -53,35 +53,60 @@ export function createCoreLoaderBuildCheck(readHash, resolveImport) {
   };
   function verifyAddon(id, name) {
     if (readHash(id) !== 'sha256:' + LOADER_HASHES.get(name)) return false;
-    // The deprecated alias imports only HDRLoader. Check the real import
-    // scope of that loader rather than assuming the alias imports Three.
-    if (name === 'RGBELoader') {
-      const hdr = resolveImport(id, './HDRLoader.js');
-      return hdr === new URL('./HDRLoader.js', id).href && ownsLoaders.addon(hdr) === 'HDRLoader';
+    // The deprecated aliases delegate to a sibling with its own import scope.
+    if (name === 'RGBELoader' || name === 'USDZLoader') {
+      const target = name === 'RGBELoader' ? 'HDRLoader' : 'USDLoader';
+      const specifier = './' + target + '.js';
+      const sibling = resolveImport(id, specifier);
+      return sibling === new URL(specifier, id).href && ownsLoaders.addon(sibling) === target;
     }
-    const three = resolveImport(id, 'three');
+    const webgpu = name === 'MaterialXLoader';
+    const three = resolveImport(id, webgpu ? 'three/webgpu' : 'three');
     if (!three?.startsWith(new URL('../../../build/', id).href) || !ownsLoaders(three)) return false;
-    return verifyImports(id, name, three);
+    if (webgpu && buildName(three) !== 'three.webgpu.js') return false;
+    return verifyImports(id, LOADER_IMPORTS.get(name) ?? [], three, new URL('../', id).href);
   }
-  function verifyImports(id, name, three) {
-    for (const specifier of HELPER_IMPORTS.get(name) ?? []) {
+  function verifyImports(id, imports, three, root) {
+    for (const specifier of imports) {
       const url = resolveImport(id, specifier);
-      if (specifier === 'three') {
+      if (specifier === 'three' || specifier === 'three/webgpu') {
         if (url !== three) return false;
         continue;
       }
-      if (url !== new URL(specifier, id).href || readHash(url) !== 'sha256:' + HELPER_HASHES.get(specifier)) return false;
-      if (!verifyImports(url, specifier, three)) return false;
+      if (specifier === 'three/tsl') {
+        if (url !== new URL('./three.tsl.js', three).href ||
+            readHash(url) !== 'sha256:' + BUILDS.get('three.tsl.js') ||
+            resolveImport(url, 'three/webgpu') !== three) return false;
+        continue;
+      }
+      // Different relative spellings can name one helper (ColladaParser,
+      // MaterialXLog). Resolve each edge before looking up its canonical pin.
+      if (url !== new URL(specifier, id).href || !url.startsWith(root)) return false;
+      const helper = HELPERS.get(url.slice(root.length));
+      if (!helper || readHash(url) !== 'sha256:' + helper[0] ||
+          !verifyImports(url, helper.slice(1), three, root)) return false;
     }
     return true;
   }
   return ownsLoaders;
 }
 
-// Exact r186 source modules in examples/jsm. The bundled libraries below
-// have no imports. Check transitive imports in their own resolver scopes.
+// Exact r186 source modules in examples/jsm. The loader's Three import is
+// checked above. Each helper records its hash followed by all its imports.
 const LOADER_EXPORTS = new Map([['3DMLoader', 'Rhino3dmLoader'], ['3MFLoader', 'ThreeMFLoader']]);
 const LOADER_HASHES = new Map([
+  ['FBXLoader', '7fb8586158a2cf98477b2ee40a82ebec10a81040c70369bb177043375c355322'],
+  ['ColladaLoader', 'b150c67c4bf98ed1eec3cf291e1bd00fc53016488bcefadd7a24f659e86e52d9'],
+  ['NRRDLoader', 'd5d8caeba4bd6ec7a04a79da2147e649c23d26a82e9f8cc81c32b7d20a2edb74'],
+  ['TIFFLoader', 'c166ff39d8ff1c4bf6c38d2d355f5d5e29516cde712eebee827a0a131cee57a0'],
+  ['VRMLLoader', '731e9e9e993f81d6a641862ec68d6d329be17274880544aa8da245fc6b189361'],
+  ['GaussianSplatPLYLoader', '072def58e1c9d081bb5b3ce2641a652d1075f3a45d778874a38a765cfcd1dd60'],
+  ['SPLATLoader', '5b0557e7604c74c61b236e452f44b43f160a201a1f6517c99cd29a59b83ac703'],
+  ['SPZLoader', 'c6f0db88ffbffe2fbd682f520940f63880b7e75edf0911194b0d82ecfd7d78fe'],
+  ['KSPLATLoader', '261e89bdcf46f3b3b0f418f598822b9fa1f8b9104fb27ad6ad0b29adcceed456'],
+  ['USDLoader', '2fc767b02d8f8e7c30610f4daef50a09c0616cf23d2a455473a6ef12d4477ae9'],
+  ['USDZLoader', '15f6a71479324d99ac12bd9951ee718178c091985559c3c0563225fd911f764b'],
+  ['MaterialXLoader', '9e4b238e92b35eeb35ce049c29392a0d0316b4b5ca7481c339f97976107c22c0'],
   ['HDRCubeTextureLoader', 'd67fcb9ec88e27736b55cfd591f86ed8529e61fc5a923328ee52cb499c753407'],
   ['RGBELoader', '6c08f9c441040a61a188ad7711078da4df48f8c5ac3b3725dd6f10ac9ff81162'],
   ['HDRLoader', '0986b578f9acd14cec74e5ee85e07f45e681b40bcd229a601a0391201f9b5ff1'],
@@ -115,13 +140,12 @@ const LOADER_HASHES = new Map([
   ['GLTFLoader', '131c0f78c01d19368ae495caa65b3adaa10487810a36a05bb5901b769a35ac16'],
   ['FontLoader', 'a8d78ab85e596ef6c274023ee165520000f010011553dbfafe5c966387aca3d8'],
   ['UltraHDRLoader', 'fd67cf0e861d9f4eeb02e3b5acc62896658edafb6410eb4fc4c178352c0a6971'],
-  ['DRACOLoader', codecLoaderHash('DRACOLoader')],
-  ['KTX2Loader', codecLoaderHash('KTX2Loader')],
-  ['3DMLoader', codecLoaderHash('3DMLoader')],
+  ['DRACOLoader', loaderModuleHash('DRACOLoader')],
+  ['KTX2Loader', loaderModuleHash('KTX2Loader')],
+  ['3DMLoader', loaderModuleHash('3DMLoader')],
 ]);
-const HELPER_IMPORTS = new Map([
+const LOADER_IMPORTS = new Map([
   ['HDRCubeTextureLoader', ['../loaders/HDRLoader.js']],
-  ['../loaders/HDRLoader.js', ['three']],
   ['EXRLoader', ['../libs/fflate.module.js']],
   ['AMFLoader', ['../libs/fflate.module.js']],
   ['VTKLoader', ['../libs/fflate.module.js']],
@@ -129,21 +153,51 @@ const HELPER_IMPORTS = new Map([
   ['GLTFLoader', ['../utils/BufferGeometryUtils.js', '../utils/SkeletonUtils.js']],
   ['KTX2Loader', ['../utils/WorkerPool.js', '../libs/ktx-parse.module.js', '../libs/zstddec.module.js', '../math/ColorSpaces.js']],
   ['3DMLoader', ['../loaders/EXRLoader.js']],
-  ['../utils/BufferGeometryUtils.js', ['three']],
-  ['../utils/SkeletonUtils.js', ['three']],
-  ['../math/ColorSpaces.js', ['three']],
-  ['../loaders/EXRLoader.js', ['three', '../libs/fflate.module.js']],
+  ['FBXLoader', ['../libs/fflate.module.js', '../curves/NURBSCurve.js']],
+  ['ColladaLoader', ['../loaders/TGALoader.js', './collada/ColladaParser.js', './collada/ColladaComposer.js']],
+  ['NRRDLoader', ['../libs/fflate.module.js', '../misc/Volume.js']],
+  ['TIFFLoader', ['../libs/utif.module.js']],
+  ['VRMLLoader', ['../libs/chevrotain.module.min.js']],
+  ['GaussianSplatPLYLoader', ['./PLYLoader.js', '../utils/GaussianSplatUtils.js']],
+  ['SPLATLoader', ['../utils/GaussianSplatUtils.js']],
+  ['SPZLoader', ['../libs/fflate.module.js', '../libs/zstddec.module.js', '../utils/GaussianSplatUtils.js']],
+  ['KSPLATLoader', ['../utils/GaussianSplatUtils.js']],
+  ['USDLoader', ['../libs/fflate.module.js', './usd/USDAParser.js', './usd/USDCParser.js', './usd/USDComposer.js']],
+  ['MaterialXLoader', ['./materialx/MaterialXDocument.js', './materialx/MaterialXLog.js', './materialx/MaterialXArchive.js']],
 ]);
-const HELPER_HASHES = new Map([
-  ['../utils/BufferGeometryUtils.js', '9fb63427ce6641fa14fd0baff9cc4d1b5f9c3d85fd084bf2e90e803c44ec1797'],
-  ['../utils/SkeletonUtils.js', 'b1632a703206c3d830de9fcbe515696770d04b71a15ee6b50afa6d2c3298c86f'],
-  ['../utils/WorkerPool.js', '5ac7095fd566bc9ae48376055fd66edf27cb9ebbf9e1269dc206bfd4933ae9eb'],
-  ['../libs/ktx-parse.module.js', 'f40c491f6c44dde511268121f778a0050e73b1a15fd844c1ae2c78c73213eafc'],
-  ['../libs/zstddec.module.js', '5cbf818e842628a4464e748594a6deae18ceddda3c2f541e7b3a0ff5fc7611e2'],
-  ['../math/ColorSpaces.js', 'cc35c01c793cd17ccded7bc8142abffd3ce0d60dd6de8d5d216983bd05aee262'],
-  ['../loaders/HDRLoader.js', LOADER_HASHES.get('HDRLoader')],
-  ['../loaders/EXRLoader.js', LOADER_HASHES.get('EXRLoader')],
-  ['../libs/fflate.module.js', '209a4412eb48ce609edb4391992a792ffcc3983d30ee7e2b0b89a8c470f3cd8a'],
+const HELPERS = new Map([
+  ['curves/NURBSCurve.js', ['bef2607618a7778455e71a1f0bd206951c382d313e2e245808cc7d3533d60fb6', 'three', '../curves/NURBSUtils.js']],
+  ['curves/NURBSUtils.js', ['c6bd7c4137d585098923f189687898ea3e8762ea3ecbe255d749a56353894379', 'three']],
+  ['libs/chevrotain.module.min.js', ['026047366a9bdd0961eb79857fd5d84db204589942193012aabe7e3bee381045']],
+  ['libs/fflate.module.js', ['209a4412eb48ce609edb4391992a792ffcc3983d30ee7e2b0b89a8c470f3cd8a']],
+  ['libs/ktx-parse.module.js', ['f40c491f6c44dde511268121f778a0050e73b1a15fd844c1ae2c78c73213eafc']],
+  ['libs/utif.module.js', ['728b196cb49f7349abc4055df9ad8e1e99f93fddeb22e1fb2334436c9997adeb']],
+  ['libs/zstddec.module.js', ['5cbf818e842628a4464e748594a6deae18ceddda3c2f541e7b3a0ff5fc7611e2']],
+  ['loaders/EXRLoader.js', [LOADER_HASHES.get('EXRLoader'), 'three', '../libs/fflate.module.js']],
+  ['loaders/HDRLoader.js', [LOADER_HASHES.get('HDRLoader'), 'three']],
+  ['loaders/PLYLoader.js', [LOADER_HASHES.get('PLYLoader'), 'three']],
+  ['loaders/TGALoader.js', [LOADER_HASHES.get('TGALoader'), 'three']],
+  ['loaders/collada/ColladaComposer.js', ['d96f4dcf36bc6a30a4d385bce511ed10e27893d1824074daa97ac863df1232e8', 'three', './ColladaParser.js']],
+  ['loaders/collada/ColladaParser.js', ['d9532ab17f1d9e2919deba8029d759d5dcaed2f21195ded9e29491f719b1a0c6', 'three']],
+  ['loaders/materialx/MaterialXArchive.js', ['0a64017cbcd445d16e9445fcbc397d28bca6bac90d84369fdf9d535379710d23', '../../libs/fflate.module.js']],
+  ['loaders/materialx/MaterialXDocument.js', ['54731ec10e10f490631e8a368fd02287c717fb1f7c72ad6c1e3c108e971e6346', 'three/webgpu', 'three/tsl', './MaterialXLog.js', './compile/MaterialXCompileRegistry.js', './parse/MaterialXParser.js', './MaterialXSurfaceMappings.js', './MaterialXNodeLibrary.js', './MaterialXHextile.js', './MaterialXUtils.js']],
+  ['loaders/materialx/MaterialXHextile.js', ['c5b66db6dbef89dd938fd3c9a4d2556d1f9910ac75622e42cad6a6ed439da542', 'three/tsl']],
+  ['loaders/materialx/MaterialXLog.js', ['8f4d2cef9a8990e524ff5364bdc7ea5edb59e82166215bef6c36b0a19bf003e4']],
+  ['loaders/materialx/MaterialXNodeLibrary.js', ['024f1b090963e1ec3ebd1d3233b35439d8412f7a837dd652deb4240f2bc0761b', 'three/tsl', './MaterialXUtils.js']],
+  ['loaders/materialx/MaterialXSurfaceMappings.js', ['3d4d1221f120adfe3a26001fce1e9a5666e14d1cad6512c16dc61d2c9120b178', 'three/webgpu', './MaterialXLog.js', 'three/tsl']],
+  ['loaders/materialx/MaterialXUtils.js', ['11e66d3a2923d7f24122f66c0e88d43f6f7e23c1771ded27dcdcd89843c9a3ce', 'three/tsl']],
+  ['loaders/materialx/compile/MaterialXCompileRegistry.js', ['f2ca815c556878a06a05433c01833bc13418b8154b4ddd634840935893d8a9c4', 'three/tsl', '../MaterialXUtils.js', '../MaterialXLog.js']],
+  ['loaders/materialx/parse/MaterialXParser.js', ['870232db7c2264d4ff23d7c5a46486833e1f3522e873e3cf33faff478b36dab9']],
+  ['loaders/usd/USDAParser.js', ['de0fdef9cf8d392a4799b73b64adb678c1324176366635de47d1c738e315de0a']],
+  ['loaders/usd/USDCParser.js', ['636747f63b4e118d67f0b6336cb0986cee616e87951e368b1c14948018d5df8e']],
+  ['loaders/usd/USDComposer.js', [loaderModuleHash('usd/USDComposer'), 'three']],
+  ['math/ColorSpaces.js', ['cc35c01c793cd17ccded7bc8142abffd3ce0d60dd6de8d5d216983bd05aee262', 'three']],
+  ['misc/Volume.js', ['6edcc5dfa6b2a377fde2345e65374ddbe92f365d91150ca27f578a0a35c217ea', 'three', '../misc/VolumeSlice.js']],
+  ['misc/VolumeSlice.js', ['2490d903e4c30cb84a0f7d769b6c6e4da5963bbb75495e3f41947769b65f9c30', 'three']],
+  ['utils/BufferGeometryUtils.js', ['9fb63427ce6641fa14fd0baff9cc4d1b5f9c3d85fd084bf2e90e803c44ec1797', 'three']],
+  ['utils/GaussianSplatUtils.js', ['4b9b010149b3e1a7673de37638365e937e005a03ba706e4cd81301b717d30f54', 'three']],
+  ['utils/SkeletonUtils.js', ['b1632a703206c3d830de9fcbe515696770d04b71a15ee6b50afa6d2c3298c86f', 'three']],
+  ['utils/WorkerPool.js', ['5ac7095fd566bc9ae48376055fd66edf27cb9ebbf9e1269dc206bfd4933ae9eb']],
 ]);
 
 /** A renderer build owns its internal native calls only when its resolved

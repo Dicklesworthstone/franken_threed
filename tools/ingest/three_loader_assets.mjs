@@ -28,6 +28,9 @@ const CORE_LOADERS = new Set([
   "AnimationLoader", "MaterialLoader", ...NODE_LOADERS,
 ]);
 const OBJECT_LOADERS = new Set(["ObjectLoader", "NodeObjectLoader"]);
+// Collada's file, texture and TGA loaders stay inside the parser. Its result
+// exposes no manager, unlike GLTF's parser or MTL's MaterialCreator.
+const PRIVATE_MANAGER_LOADERS = new Set([...CORE_LOADERS, "ColladaLoader"]);
 const MANAGER_CALLBACKS = new Set(["onStart", "onLoad", "onProgress", "onError"]);
 const SETTINGS = new Set(["setPath", "setResourcePath", "setCrossOrigin", "setWithCredentials", "setRequestHeader"]);
 // These dictionaries configure the retained parser, not the request URL. Keep
@@ -227,9 +230,11 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
   // fallback. Loader's internal assignment is not an application escape;
   // application reads of a loader's manager still use the checks below.
   // A modified module or an identically named file keeps the escape rule.
+  const pinnedMtl = currentModule === root + "examples/jsm/loaders/MTLLoader.js" ||
+    (currentModule?.endsWith("/examples/jsm/loaders/MTLLoader.js") && ownsInstalledLoaders?.addon?.(moduleUrl) === "MTLLoader");
   const managerFallbackHash = currentModule === root + "src/loaders/Loader.js"
     ? "951f06ea3126819c2ccceea3db3fbeaaaf8159fde3edfd4a6119a4d59e5b7abc"
-    : currentModule === root + "examples/jsm/loaders/MTLLoader.js"
+    : pinnedMtl
       ? "f1f8f0c6fcfa09671cb609954ea436521d835606853c110c5aff2dc8188f5e61" : null;
   if (managerFallbackHash && typeof source === "string" &&
       createHash("sha256").update(source).digest("hex") === managerFallbackHash) return [];
@@ -752,9 +757,7 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
   };
   const confinedManagerLoader = node => {
     const loader = constructor(node.callee);
-    // Core loader results do not expose their manager. GLTF's parser and MTL's
-    // MaterialCreator do; those and other addon consumers keep their host route.
-    if (!CORE_LOADERS.has(loader) || node.arguments.length !== 1) return false;
+    if (!PRIVATE_MANAGER_LOADERS.has(loader) || node.arguments.length !== 1) return false;
     return confinedLoader(node);
   };
   const confinedLoader = node => {
@@ -791,7 +794,7 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
       // runtime resource. Only confined, source-owned observation managers add
       // discovery; constructors and callbacks still execute without rewriting.
       return loader && loader !== "LoadingManager" && (node.arguments.length === 0 ||
-        CORE_LOADERS.has(loader) && node.arguments.length === 1 && localManager(node.arguments[0]))
+        PRIVATE_MANAGER_LOADERS.has(loader) && node.arguments.length === 1 && localManager(node.arguments[0]))
         ? { loader, origin: node, localManager: node.arguments.length === 1, paths: [""], resourcePaths: [""],
           partPaths: [""], partFileMap: {}, codecs: new Map(),
           codecUrls: loader === "Rhino3dmLoader" ? [...RHINO_LIBRARIES] : [] } : null;

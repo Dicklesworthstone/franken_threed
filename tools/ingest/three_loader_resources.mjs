@@ -48,10 +48,11 @@ const WORKER_ARGUMENTS = new Map([
 ]);
 const hash = value => createHash("sha256").update(value).digest("hex");
 
-// Resource discovery and the native worker hook must use the same pin.
-export function codecLoaderHash(name) {
+// Discovery and the host edits must use the same pin in every installation.
+export function loaderModuleHash(name) {
   return MODULES.get(`examples/jsm/loaders/${name}.js`);
 }
+const INSTALLED_HOOKS = ["build/three.core.js", "examples/jsm/loaders/usd/USDComposer.js", ...WORKER_ARGUMENTS.keys()];
 
 /** Return focused AST edits; modified or foreign implementations are untouched. */
 export function isThreeLoaderWorkerSource(source, id, packageRootUrl) {
@@ -65,13 +66,10 @@ function pinnedLoaderModule(source, id, packageRootUrl) {
   };
   const root = packageRootUrl ? canonical(packageRootUrl).replace(/\/?$/, "/") : ROOT;
   const module = canonical(id);
-  // The built core has no imports. Its complete source fingerprint also
-  // identifies the three host call sites in a project-local installation.
-  // The native Worker call also belongs to the exact source module. Only
-  // forward these four call sites, irrespective of the installation root.
+  // Keep source-local host calls in an installed core, USD image composer
+  // or codec loader tied to both the module suffix and its complete bytes.
   const relative = module.startsWith(root) ? module.slice(root.length) :
-    module.endsWith("/build/three.core.js") ? "build/three.core.js" :
-    [...WORKER_ARGUMENTS.keys()].find(file => module.endsWith("/" + file));
+    INSTALLED_HOOKS.find(file => module.endsWith("/" + file));
   return MODULES.has(relative) && hash(source) === MODULES.get(relative) ? relative : null;
 }
 
