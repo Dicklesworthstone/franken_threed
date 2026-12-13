@@ -959,6 +959,14 @@ callback ordering, independent loaded objects and temporal-dead-zone errors
 remain source-owned. Mutated or escaped tables, unknown keys, accessors,
 unproved loading managers and escaped loaders keep their existing host route.
 
+For standalone HTML with one module script and optional import maps, the
+browser discards the entry's exports. A directly exported static Three.js
+namespace alone does not disqualify the entry's local assets when Rollup
+finds no importers. A second script, an import back into the entry, an opaque
+dynamic import or an observable manager use keeps the conservative behavior.
+The packed page's CSP report includes `connect-src data:` for embedded loader
+tables with resources and `img-src data:` for embedded images.
+
 The focused loader suites exercise discovery for files, models, cube faces and
 runtime codecs. The packed execution regression uses the pinned FileLoader and
 GLTFLoader after source and build directories become unavailable; it verifies
@@ -1139,9 +1147,10 @@ imports, constructor aliases, `setPath`, finite URL choices and runtime `parse()
 retain the existing source-discovery rules. The original ZIP, USD layer parsers,
 scene composer and embedded-image Blob lifecycle execute unchanged.
 
-The exact pinned composer's final `image.src` assignment also uses the existing
-resource resolver. Archive Blob URLs and manager-provided data URLs stay intact;
-fallback images use the embedded map only when that logical resource is already
+The packer moves the exact pinned composer's final `image.src` assignment into
+the resource resolver's module. The CSP report includes `img-src blob:` when
+this setter is present. Archive Blob URLs and manager-provided data URLs stay intact.
+Fallback images use the embedded map only when that logical resource is already
 declared. Missing USD layers retain the source's empty-reference behavior.
 Unknown or external image URLs retain their host route and source error timing.
 This archive path does not discover external USD layers or make an incomplete

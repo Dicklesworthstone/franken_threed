@@ -1307,6 +1307,39 @@ test("retains host-owned URLs and custom manager routes while packaging local fi
   for (const url of ["https://example.invalid/data.bin", "/host/data.bin", "data:text/plain,inline", "logical-name", "runtime-generated.txt", "local.txt"]) assert.ok(code.includes(url));
 });
 
+test("only a private document root can forward a Three namespace without exposing the manager", async () => {
+  const entry = `import * as T from ${JSON.stringify(coreUrl)}; export {T as library};
+    export const load = () => new T.FileLoader().loadAsync("logical.txt");`;
+  assert.deepEqual(discover(entry), [], "library exports remain observable");
+  assert.deepEqual(discover(entry + "T.DefaultLoadingManager.setURLModifier(change);", {unconsumedEntry: true}), []);
+  assert.deepEqual(discover(entry + "observe(T);", {unconsumedEntry: true}), []);
+  const page = fixture({
+    "index.html": `<script type="importmap">{"imports":{"library":${JSON.stringify(coreUrl)}}}</script>
+      <script type="module" src="app.mjs"></script>`,
+    "app.mjs": entry.replace(JSON.stringify(coreUrl), '"library"'),
+    "logical.txt": "embedded bytes",
+  });
+  const result = await buildApplication(path.join(page, "index.html"), path.join(page, "dist"),
+    {prepareStandaloneLoaders: true});
+  assert.equal(fs.readFileSync(path.join(result.outDir, "logical.txt"), "utf8"), "embedded bytes");
+  for (const consumer of [
+    "import './observer.mjs';",
+    "export const reopen = () => import('./app.mjs');",
+    "export const opaque = name => import(name);",
+  ]) {
+    const root = fixture({
+      "index.html": '<script type="module" src="app.mjs"></script>',
+      "app.mjs": entry + consumer,
+      "observer.mjs": `import {library} from './app.mjs';
+        library.DefaultLoadingManager.setURLModifier(() => 'data:text/plain,managed');`,
+      "logical.txt": "unrelated local bytes",
+    });
+    const built = await buildApplication(path.join(root, "index.html"), path.join(root, "dist"),
+      {prepareStandaloneLoaders: true});
+    assert.ok(!built.emittedFiles.includes("logical.txt"), consumer);
+  }
+});
+
 test("a shared DefaultLoadingManager route in another module prevents false local asset reads and collisions", async () => {
   const root = fixture({
     "index.html": '<script type="module" src="app.mjs"></script>',

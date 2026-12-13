@@ -13,6 +13,7 @@ import * as walk from "acorn-walk";
 export const LOADER_RESOURCES_IMPORT = "f3d:standalone-loader-resources";
 export const LOADER_RESOURCES_FILE = "f3d-loader-resources.mjs";
 const RESOLVE = "__f3dResolveLoaderResource";
+const SET_IMAGE = "__f3dSetLoaderImage";
 const CREATE_WORKER = "__f3dCreateLoaderWorker";
 const FETCH = "__f3dFetchLoaderResource";
 const REQUEST = "__f3dCreateLoaderRequest";
@@ -102,7 +103,8 @@ export function threeLoaderResourceEdits(source, ast, id, packageRootUrl, {worke
       AssignmentExpression(value) {
         if (["ImageLoader", "USDComposer"].includes(node.id.name) && value.left.type === "MemberExpression" &&
             !value.left.computed && value.left.object.name === "image" &&
-            value.left.property.name === "src" && url(value.right)) sites.push(value.right);
+            value.left.property.name === "src" && url(value.right))
+          sites.push(node.id.name === "USDComposer" && !worker ? value : value.right);
       },
       CallExpression(value) {
         if (node.id.name === "ImageBitmapLoader" && value.callee.type === "Identifier" &&
@@ -110,6 +112,14 @@ export function threeLoaderResourceEdits(source, ast, id, packageRootUrl, {worke
       },
     });
     if (sites.length !== 1) throw new Error(`Pinned ${node.id.name} has an unexpected resource request shape`);
+    if (node.id.name === "USDComposer" && !worker) {
+      // The composer exposes its Image to callbacks before the setter runs.
+      // Keep the setter with its URL resolver across the bundling boundary.
+      edits.push({type: "replace", pos: sites[0].start, end: sites[0].end,
+        text: `${SET_IMAGE}(image, url)`, priority: 2, usdImage: true});
+      imports.add(`setThreeLoaderImage as ${SET_IMAGE}`);
+      continue;
+    }
     edits.push({ type: "replace", pos: sites[0].start, end: sites[0].end,
       text: `${RESOLVE}(url)`, priority: 2 });
     imports.add(`resolveThreeLoaderResource as ${RESOLVE}`);
@@ -186,7 +196,7 @@ const MIME = {
  * original logical URL inside GLTFLoader, never from a data URL's fake base.
  * The bound includes encoded table bytes, also charged by packHtml as source.
  */
-export function createThreeLoaderResourceModule(assets, { logicalURLs = null, documentPath = null, maxBytes = 64 * 1024 * 1024 } = {}) {
+export function createThreeLoaderResourceModule(assets, { logicalURLs = null, documentPath = null, maxBytes = 64 * 1024 * 1024, usdImages = false } = {}) {
   const entries = [];
   let bytes = 0;
   for (const [filename, asset] of [...assets].sort(([a], [b]) => a.localeCompare(b))) {
@@ -201,8 +211,14 @@ export function createThreeLoaderResourceModule(assets, { logicalURLs = null, do
       entries.push([url, data]);
     }
   }
-  return resourceModule(entries, documentPath === null ? null : documentPath.split("/").map(encodeURIComponent).join("/"));
+  return resourceModule(entries, documentPath === null ? null : documentPath.split("/").map(encodeURIComponent).join("/")) +
+    (usdImages ? USD_IMAGE_HOST : "");
 }
+
+const USD_IMAGE_HOST = `export function setThreeLoaderImage(image, url) {
+  image.src = resolveThreeLoaderResource(url);
+}
+`;
 
 function resourceModule(entries, documentPath = null) {
   // Root-mounted builds keep the source page's logical path when a standalone
@@ -243,18 +259,24 @@ export function createThreeLoaderWorker(Worker, ...args) {
  * emitted runtime. A matching filename, export name or comment is insufficient;
  * extra statements, shadowed hosts and changed function bodies are refused.
  */
-export function isThreeLoaderResourceModule(source, ast) {
+export function readThreeLoaderResourceModule(source, ast) {
   const declaration = ast.body[0]?.declarations?.[0];
   const entriesNode = declaration?.init?.arguments?.[0];
-  if (declaration?.id?.name !== "resources" || entriesNode?.type !== "ArrayExpression") return false;
+  if (declaration?.id?.name !== "resources" || entriesNode?.type !== "ArrayExpression") return null;
   try {
     const entries = JSON.parse(source.slice(entriesNode.start, entriesNode.end));
     if (!Array.isArray(entries) || entries.some(entry => !Array.isArray(entry) || entry.length !== 2 ||
-        typeof entry[0] !== "string" || typeof entry[1] !== "string" || !entry[1].startsWith("data:"))) return false;
-    if (source === resourceModule(entries)) return true;
+        typeof entry[0] !== "string" || typeof entry[1] !== "string" || !entry[1].startsWith("data:"))) return null;
+    const usdImages = source.endsWith(USD_IMAGE_HOST);
+    const base = usdImages ? source.slice(0, -USD_IMAGE_HOST.length) : source;
+    if (base === resourceModule(entries)) return {entries, usdImages};
     const pathDeclaration = ast.body[1]?.declarations?.[0];
     return pathDeclaration?.id?.name === "sourceDocumentPath" &&
       pathDeclaration.init?.type === "Literal" && typeof pathDeclaration.init.value === "string" &&
-      source === resourceModule(entries, pathDeclaration.init.value);
-  } catch { return false; }
+      base === resourceModule(entries, pathDeclaration.init.value) ? {entries, usdImages} : null;
+  } catch { return null; }
+}
+
+export function isThreeLoaderResourceModule(source, ast) {
+  return readThreeLoaderResourceModule(source, ast) !== null;
 }

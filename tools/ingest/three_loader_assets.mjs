@@ -212,7 +212,7 @@ export function createThreeLoaderDiscovery() {
 }
 
 /** Returns finite load requests, following lexical bindings without guessing names. */
-export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ownsInstalledLoaders, onDefaultManagerExposure, onManagerConstructorExposure, moduleUrl, source, sourceType = "module", resolveImportedString = null, workerLoaders = null, onUnresolvedWorkerLoader = null } = {}) {
+export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ownsInstalledLoaders, onDefaultManagerExposure, onManagerConstructorExposure, moduleUrl, source, sourceType = "module", resolveImportedString = null, workerLoaders = null, onUnresolvedWorkerLoader = null, unconsumedEntry = false } = {}) {
   const root = packageRootUrl ? canonicalUrl(packageRootUrl).replace(/\/?$/, "/") : PINNED_ROOT;
   const currentModule = moduleUrl ? canonicalUrl(moduleUrl) : null;
   const coreBuild = id => isInternalLibraryModule(id, root) || ownsInstalledLoaders?.(id);
@@ -487,6 +487,9 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
   };
   for (const binding of exported) {
     const value = bindingValue(binding);
+    // A directly forwarded static namespace has no reader in a private
+    // document root. Manager reads and other escapes are checked below.
+    if (unconsumedEntry && binding?.kind === "import" && value?.members) continue;
     managerExposed ||= value?.manager === true;
     exposeNamespace(value ?? importNamespace(binding?.init));
   }

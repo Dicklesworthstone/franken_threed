@@ -20,7 +20,7 @@ import { audioWorkletImports, audioWorkletMethod, findAudioWorkletCalls, mayMuta
 import { embedGltfAssets } from "./pack_gltf.mjs";
 import { createDynamicImportClassifier } from "./ast_analyzer.mjs";
 import { createImportedStringResolver } from "./module_string_constants.mjs";
-import { isThreeLoaderResourceModule, isThreeWorkerLoaderResourceModule } from "./three_loader_resources.mjs";
+import { readThreeLoaderResourceModule, isThreeWorkerLoaderResourceModule } from "./three_loader_resources.mjs";
 import { analyzeDocumentFetch, isLocalDocumentFetchUrl } from "./document_fetch_assets.mjs";
 import { analyzeDocumentMedia } from "./document_media_assets.mjs";
 import { analyzeDocumentFonts, rewriteFontSource } from "./document_font_assets.mjs";
@@ -783,7 +783,16 @@ export function packHtml(
     const workerSites = [],
       names = new Set(),
       bindings = new Set();
-    const sourceLoaderRuntime = !worker && sourceType === "module" && isThreeLoaderResourceModule(source, ast);
+    const sourceLoaderRuntime = !worker && sourceType === "module" && readThreeLoaderResourceModule(source, ast);
+    // FileLoader and ImageBitmapLoader fetch these URLs. ImageLoader also
+    // assigns image URLs directly to a DOM image, independently of fetch.
+    if (sourceLoaderRuntime) {
+      for (const [, url] of sourceLoaderRuntime.entries) {
+        embeddedSource(url, true);
+        if (/^data:image\//i.test(url)) usesSource("img-src", "data:");
+      }
+      if (sourceLoaderRuntime.usdImages) usesSource("img-src", "blob:");
+    }
     const workerLoaderRuntime = worker && sourceType === "module" && isThreeWorkerLoaderResourceModule(source, ast);
     const ancestorsByNode = new WeakMap(), scopedBindings = new WeakMap(), hostWrites = new Set(), writes = [];
     const functions = new Set(["FunctionDeclaration", "FunctionExpression", "ArrowFunctionExpression"]);

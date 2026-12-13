@@ -4,6 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { spawnSync } from "node:child_process";
+import { resolveObjectURL } from "node:buffer";
+import { createContext, runInContext } from "node:vm";
 import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
 import { parse } from "acorn";
@@ -75,8 +77,28 @@ try {
 } catch(error){parentPort.postMessage({ok:false,error:error.stack});}
 `));
 async function execute(html) {
-  const imports = JSON.parse(/<script type="importmap">([\s\S]*?)<\/script>/.exec(html)[1]).imports;
-  const url = /<script type="module" src="([^"]+)"/.exec(html)[1];
+  let map = /<script type="importmap">([\s\S]*?)<\/script>/.exec(html)?.[1];
+  if (!map) {
+    // Large modules install the map and entry at parser time. Run the emitted
+    // bootstrap and writer for these single-entry fixtures before starting ESM.
+    const context = createContext({Blob, URL, atob, document: {
+      createElement: () => ({}), currentScript: {after(tag) { map = tag.textContent; }, remove() {}},
+      write(tag) { html += tag; },
+    }});
+    for (const [, script] of html.matchAll(/<script>([\s\S]*?)<\/script>/g)) runInContext(script, context);
+  }
+  const imports = JSON.parse(map).imports;
+  let url = /<script type="module" src="([^"]+)"/.exec(html)[1];
+  // Node's Blob registry is thread-local and its ESM loader accepts data:
+  // URLs. Keep aliases identical and byte-equal, distinct modules separate.
+  for (const key of new Set([url, ...Object.values(imports)])) {
+    if (!key.startsWith("blob:")) continue;
+    const blob = resolveObjectURL(key);
+    const target = `data:${blob.type};base64,${Buffer.from(await blob.arrayBuffer()).toString("base64")}#${key}`;
+    URL.revokeObjectURL(key);
+    if (url === key) url = target;
+    for (const name of Object.keys(imports)) if (imports[name] === key) imports[name] = target;
+  }
   const worker = new Worker(runner, { workerData: { imports, url } });
   let timer, received;
   try {
@@ -1190,8 +1212,12 @@ test("only the exact pinned USD image assignment gains the resource host hook", 
   const source=fs.readFileSync(url,'utf8'),ast=parse(source,{ecmaVersion:'latest',sourceType:'module'});
   const edits=threeLoaderResourceEdits(source,ast,url.href),replacements=edits.filter(edit=>edit.type==='replace');
   assert.equal(replacements.length,1);
-  assert.equal(source.slice(replacements[0].pos,replacements[0].end),'url');
-  assert.equal(replacements[0].text,'__f3dResolveLoaderResource(url)');
+  assert.equal(source.slice(replacements[0].pos,replacements[0].end),'image.src = url');
+  assert.equal(replacements[0].text,'__f3dSetLoaderImage(image, url)');
+  assert.equal(replacements[0].usdImage,true);
+  const worker = threeLoaderResourceEdits(source,ast,url.href,undefined,{worker:true}).find(edit=>edit.type==='replace');
+  assert.equal(source.slice(worker.pos, worker.end),'url');
+  assert.equal(worker.text,'__f3dResolveLoaderResource(url)');
   assert.deepEqual(threeLoaderResourceEdits(source,ast,'file:///other/USDComposer.js'),[]);
   for(const changed of [source+'\n// modified module\n','const Image=globalThis.CustomImage;\n'+source])
     assert.deepEqual(threeLoaderResourceEdits(changed,parse(changed,{ecmaVersion:'latest',sourceType:'module'}),url.href),[]);
@@ -1251,12 +1277,27 @@ test("the generated codec-worker host hook forwards native construction, options
   }
 });
 
+test("CSP accounts for fetch and image uses of embedded loader resources, including rooted documents", () => {
+  for (const [name, documentPath] of [["model.json", null], ["texture.png", "sub/index.html"]]) {
+    const runtime = createThreeLoaderResourceModule(new Map([[name, {source: name.endsWith(".png") ? pixel : "{}"}]]), {documentPath});
+    const f = fixture({"index.html": '<script type="module" src="loader.mjs"></script>', "loader.mjs": runtime});
+    const {cspSources} = packHtml(f.entry, f.packed);
+    assert.deepEqual(cspSources["connect-src"], ["data:"]);
+    assert.deepEqual(cspSources["img-src"], name.endsWith(".png") ? ["data:"] : undefined);
+  }
+  const runtime = createThreeLoaderResourceModule(new Map(), {usdImages: true});
+  const usd = fixture({"index.html": '<script type="module" src="loader.mjs"></script>', "loader.mjs": runtime});
+  assert.deepEqual(packHtml(usd.entry, usd.packed).cspSources["img-src"], ["blob:"]);
+  const modified = runtime.replace("image.src = resolveThreeLoaderResource(url)", "image.src = url");
+  assert.equal(isThreeLoaderResourceModule(modified, parse(modified, {ecmaVersion: "latest", sourceType: "module"})), false);
+});
+
 test("packing accepts the exact emitted worker runtime and refuses lookalikes or arbitrary application workers", () => {
   const source = createThreeLoaderResourceModule(new Map());
   const main = `import {createThreeLoaderWorker} from './f3d-loader-resources.mjs';export {createThreeLoaderWorker};`;
   const f = fixture({ "index.html": '<script type="module" src="app.mjs"></script>', "app.mjs": main,
     "f3d-loader-resources.mjs": source });
-  packHtml(f.entry, f.packed);
+  assert.equal(packHtml(f.entry, f.packed).cspSources["connect-src"], undefined);
   assert.ok(fs.readFileSync(f.packed, "utf8").includes("f3d-packed/"));
   for (const changed of [
     source.replace("new Worker(...args)", "new Worker(globalThis.target)"),

@@ -13,7 +13,7 @@ import { rollup } from "rollup";
 
 import { analyzeModuleAst, createDynamicImportClassifier, classifyImportType, moduleUrlAsset, parseModuleSource } from "./ast_analyzer.mjs";
 import { verifiedInspectorExtensionImports } from "./inspector_extension_imports.mjs";
-import { parseHtmlEntries } from "./html_parser.mjs";
+import { htmlContextTags, parseHtmlEntries, parseTagAttributes } from "./html_parser.mjs";
 import { normalizeDocumentRoot, resolveDocumentUrl, documentRelativePath, isRootRelativeDocumentUrl } from "./document_urls.mjs";
 import { numericKernelRollupPlugin } from "./numeric_rollup.mjs";
 import { marchingCubesRollupPlugin } from "./marching_cubes_rollup.mjs";
@@ -182,11 +182,12 @@ export function f3dRollupPlugin(options = {}) {
   const rootedModuleAssets = new Map();
   const documentResourceURLs = new Map();
   const loaderDiscovery = options._loaderDiscovery ?? createThreeLoaderDiscovery();
+  let entryDiscovery, opaqueImport = false;
   const documentFetchSites = [];
   const documentMediaSites = [];
   const documentFontSites = [];
   const documentStylesheetSites = [];
-  let loaderResourceCalls = false;
+  let loaderResourceCalls = false, usdImages = false;
 
   function discoverDocumentResources(context, code, id, referrerUrl, ast = null) {
     if (!options.documentUrl) return;
@@ -209,13 +210,20 @@ export function f3dRollupPlugin(options = {}) {
         ast.body.some(node => node.type === "ImportDeclaration" &&
           node.specifiers.some(specifier => specifier.type === "ImportNamespaceSpecifier") ||
           ["ExportNamedDeclaration", "ExportAllDeclaration"].includes(node.type) && node.source))) {
-      loaderDiscovery.add(ast, {
+      const discover = (unconsumedEntry = false) => loaderDiscovery.add(ast, {
+        unconsumedEntry,
         ownsInstalledLoaders, moduleUrl: id, source: code, resolveImportedString: importedStrings(referrerUrl),
         resolveModule: (specifier) => resolveModuleSpecifier(specifier, referrerUrl, importMap, {
           target, mapBaseUrl, documentRoot, packageRootUrl: options.packageRootUrl, _moduleSources: moduleSources,
         }),
         packageRootUrl: options.packageRootUrl,
       });
+      // The browser discards a module script's exports. Wait for Rollup's
+      // complete importer graph before treating its namespace as unobserved.
+      if (id === options.soleModuleScript && ast.body.some(node =>
+          node.type === "ImportDeclaration" && node.specifiers.some(s => s.type === "ImportNamespaceSpecifier")))
+        entryDiscovery = discover;
+      else discover();
     }
   }
 
@@ -360,6 +368,11 @@ export function f3dRollupPlugin(options = {}) {
   return {
     name: "f3d-ingest-resolver",
 
+    resolveDynamicImport(specifier) {
+      if (typeof specifier !== "string") opaqueImport = true;
+      return null;
+    },
+
     moduleParsed({id}) {
       // An extension can read any export, including exports unused by the
       // initial page. Publish the real module's complete namespace lazily.
@@ -368,6 +381,11 @@ export function f3dRollupPlugin(options = {}) {
     },
 
     async generateBundle(_outputOptions, bundle) {
+      if (entryDiscovery) {
+        const info = this.getModuleInfo(options.soleModuleScript);
+        entryDiscovery(info?.isEntry && !opaqueImport && !info.importers.length && !info.dynamicImporters.length);
+        entryDiscovery = undefined;
+      }
       for (const { requests, id } of loaderDiscovery.entries()) {
         const usdAssetUris = await prepareUsdAssetUris(requests, {
           packageRootUrl: options.packageRootUrl, strict: options.prepareStandaloneLoaders === true,
@@ -417,7 +435,7 @@ export function f3dRollupPlugin(options = {}) {
         if (bundle[LOADER_RESOURCES_FILE] || documentAssets.has(LOADER_RESOURCES_FILE))
           this.error("Embedded loader resolver collides with an emitted application resource");
         this.emitFile({ type: "asset", fileName: LOADER_RESOURCES_FILE,
-          source: createThreeLoaderResourceModule(documentAssets, { logicalURLs: documentResourceURLs,
+          source: createThreeLoaderResourceModule(documentAssets, { logicalURLs: documentResourceURLs, usdImages,
             documentPath: documentRoot ? documentRelativePath(options.documentUrl, documentRoot) : null }) });
       }
     },
@@ -692,7 +710,11 @@ export function f3dRollupPlugin(options = {}) {
         if (options.prepareStandaloneLoaders && options.documentUrl && id.startsWith("file:")) {
           const loaderEdits = loaderHooks.length ? relocateLoaderHooks(code, ast, loaderHooks)
             : threeLoaderResourceEdits(code, ast, id, options.packageRootUrl);
-          if (loaderEdits.length) { edits.push(...loaderEdits); loaderResourceCalls = true; }
+          if (loaderEdits.length) {
+            edits.push(...loaderEdits);
+            loaderResourceCalls = true;
+            usdImages ||= loaderEdits.some(edit => edit.usdImage);
+          }
         }
         walk.simple(ast, {
           ImportExpression: (node) => {
@@ -1042,6 +1064,7 @@ export async function bundleWithRollup(entryPath, options = {}) {
   let importMap = { imports: {}, scopes: {} };
   let mapBaseUrl = entryUrl;
   const inlineModules = new Map();
+  let soleModuleScript;
   let input;
   const orderedEntryIds = [];
 
@@ -1055,6 +1078,12 @@ export async function bundleWithRollup(entryPath, options = {}) {
     const localModuleScripts = parsed.moduleScripts.filter(
       (s) => s.src !== "" && !isExternalUrl(s.id) && !options.retainedHtmlModules?.has(s.id),
     );
+    if (options.prepareStandaloneLoaders && !options.networkedImports && !options.retainedModuleUrls?.size &&
+        localModuleScripts.length === 1) {
+      const scripts = [...htmlContextTags(htmlContent)].filter(tag => tag.name === "script" && !tag.closing &&
+        parseTagAttributes(tag.attributes).type?.toLowerCase() !== "importmap");
+      if (scripts.length === 1) soleModuleScript = localModuleScripts[0].id;
+    }
 
     // Classic-only documents use the retained script/resource closure in the
     // application builder. External and empty-src modules also emit no chunks.
@@ -1203,6 +1232,7 @@ export async function bundleWithRollup(entryPath, options = {}) {
         }),
         f3dRollupPlugin({
           target,
+          soleModuleScript,
           entryUrls: new Set(orderedEntryIds),
           _moduleSources: moduleSources,
           _resourceSourceSnapshots: resourceSourceSnapshots,
