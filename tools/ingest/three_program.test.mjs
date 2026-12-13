@@ -22,6 +22,32 @@ const shader = (extra = {}) => new T.ShaderMaterial({
   ...extra,
 });
 
+test('prepared WGSL matches the post-hook source and render mode, and preserves uniform ownership', () => {
+  const m = shader(), mesh = new T.Mesh(new T.BoxGeometry(), m);
+  const {vertex, fragment} = threeProgramSources(T, m, mesh, state);
+  const program = compileEsslProgram(vertex, fragment);
+  const prepared = [{name: 'tint', vertex, fragment, variants: [{forwardMrt: false, program}]}];
+  const profile = {...state};
+  const support = createThreeProgramSupport({three: T, state: () => profile, prepared});
+  let calls = 0;
+  m.onBeforeCompile = p => { calls++; p.uniforms.tint.value.setRGB(1, 0, 0); };
+  try {
+    assert.equal(support.compile(m, mesh).program, program);
+    assert.equal(support.compile(m, mesh).program, program);
+    assert.equal(calls, 1);
+    assert.equal(support.uniformsFor(m).tint.value.r, 1);
+    assert.deepEqual(support.pretranslatedShaders, ['tint']);
+    profile.forwardMrt = true;
+    assert.notEqual(support.compile(m, mesh).program, program);
+    profile.forwardMrt = false;
+    assert.notEqual(support.compile(m, mesh, {glRows: true}).program, program);
+    m.onBeforeCompile = p => { p.fragmentShader = 'void main(){gl_FragColor=vec4(0.0);}'; };
+    const changed = support.compile(m, mesh).program;
+    assert.notEqual(changed.fragment, program.fragment);
+    assert.equal(changed.reflection.uniforms.some(u => u.name === 'tint'), false);
+  } finally { support.dispose(); }
+});
+
 test('ShaderMaterial sources follow r186 WebGLProgram: version, precision, defines, includes, conversion macros', () => {
   const m = shader({defines: {FOO: 2, OFF: false}}), mesh = new T.Mesh(new T.BoxGeometry(), m);
   const {vertex, fragment} = threeProgramSources(T, m, mesh, state);

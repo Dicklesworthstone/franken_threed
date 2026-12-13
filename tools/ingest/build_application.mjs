@@ -63,7 +63,7 @@ import { prepareUsdAssetUris } from "./pack_usd.mjs";
 export { CSS_RESOURCE_REGEX } from "./css_resources.mjs";
 import { gltfAssetUris } from "./pack_gltf.mjs";
 import { evaluateGraphRoutes, isInternalLibraryModule } from "./route_bridge.mjs";
-import { createCoreLoaderBuildCheck, pinnedRendererBuilds } from "./pinned_renderer_builds.mjs";
+import { createCoreLoaderBuildCheck, isPinnedRendererSource, pinnedRendererBuilds } from "./pinned_renderer_builds.mjs";
 import { resolveClosedRendererGroups } from "./renderer_resource_groups.mjs";
 import { decideRendererRoute } from "../compat/route_decider.mjs";
 import { transformThreeGpuComputation } from "./gpu_computation_contracts.mjs";
@@ -1535,6 +1535,8 @@ export async function buildApplication(entryPath, outDir, options = {}) {
     enabledLibraryKernels = inferReachableLibraryKernels(graph, resolvedEntryAbs, moduleSources, documentRoot);
   }
   const resolvedPreset = resolveVisualPreset(options.visualPreset ?? "parity");
+  const pretranslatedShaders = rendererRoute?.routed && rendererRoute.targets.some(t => t.exportName === "WebGLRenderer")
+    ? await prepareShaderLibrary(await getModuleGraph(), moduleSources, resolvedPreset.isParity) : [];
   const resolvedStaging = resolveVisualStaging(options.visualStaging, resolvedPreset);
   const resolvedAgxLook = resolveAgxLook(options.agxLook, resolvedPreset);
   const resolvedDof = resolveVisualDofOption(options.dof, resolvedPreset);
@@ -1596,6 +1598,7 @@ export async function buildApplication(entryPath, outDir, options = {}) {
     prepareStandaloneWorkers: options.prepareStandaloneWorkers,
     networkedImports: options.networkedImports,
     ...(rendererRoute?.routed ? { rendererRoute: { targets: rendererRoute.targets, exactSites: rendererRoute.exactSites,
+      pretranslatedShaders,
       postprocessingTransforms: rendererRoute.postprocessingTransforms,
       gpuComputationTransforms: rendererRoute.gpuComputationTransforms,
       visualPreset: resolvedPreset.name,
@@ -1825,10 +1828,54 @@ export async function buildApplication(entryPath, outDir, options = {}) {
             targets: rendererRoute.targets,
             exactConstructionSites: rendererRoute.exactSites.map(({moduleId, sourceSpan}) => ({moduleId, sourceSpan})),
             substitutedModules: bundleResult.routedRendererModules ?? [],
+            ...(pretranslatedShaders.length ? {pretranslatedShaders: pretranslatedShaders.map(({name, variants}) =>
+              ({name, outputColorSpace: resolvedPreset.isParity ? "srgb" : "srgb-linear",
+                modes: variants.map(({forwardMrt, program}) => ({forwardMrt, rows: program.reflection.rows}))}))} : {}),
           },
         }
       : {}),
   };
+}
+
+// The pinned ToonShader library contains four literal shader pairs. Translate
+// them as ordinary mesh programs. The device still owns pipeline creation.
+async function prepareShaderLibrary(graph, moduleSources, parity) {
+  const hash = "sha256:650cf00e7309e8721218e1cb92c1f1a5870a6161151e1cb54865dfaaa5de5014";
+  const addon = Object.values(graph.modules).find(m => m.content_hash === hash);
+  if (!addon) return [];
+  const source = moduleSources.read(addon.id);
+  if (source.contentHash !== hash) return [];
+  // Only the compiler's verified r186 library may run here. Application
+  // modules (including the addon) are data, regardless of their import maps.
+  for (const file of ["three.module.js", "three.core.js"]) {
+    const url = new URL("../../upstream/three.js/build/" + file, import.meta.url);
+    if (!fs.existsSync(url) || !isPinnedRendererSource(url.href, fs.readFileSync(url))) return [];
+  }
+  const T = await import("../../upstream/three.js/build/three.module.js");
+  const {threeProgramSources} = await import("./three_program.mjs");
+  const {compileEsslProgram} = await import("./essl_wgsl.mjs");
+  const ast = acorn.parse(source.code, {ecmaVersion: "latest", sourceType: "module"});
+  const programs = [];
+  const geometry = new T.BoxGeometry();
+  const outputColorSpace = parity ? T.SRGBColorSpace : T.LinearSRGBColorSpace;
+  for (const node of ast.body) {
+    if (node.type !== "VariableDeclaration") continue;
+    for (const {id, init} of node.declarations) {
+      if (init?.type !== "ObjectExpression") continue;
+      const shader = key => init.properties.find(p => p.key.name === key).value.quasis[0].value.cooked;
+      const material = new T.ShaderMaterial({vertexShader: shader("vertexShader"), fragmentShader: shader("fragmentShader")});
+      const {vertex, fragment} = threeProgramSources(T, material, new T.Mesh(geometry, material), {outputColorSpace});
+      // Parity can render directly or use a bottom-up GL drawing buffer.
+      // HDR stays top-down, with a device-dependent attachment plan.
+      const variants = [false, true].map(alternate => {
+        const forwardMrt = !parity && alternate;
+        const rows = parity && alternate ? "gl" : "webgpu";
+        return {forwardMrt, program: compileEsslProgram(vertex, fragment, {forwardMrt, rows})};
+      });
+      programs.push({name: id.name, vertex, fragment, variants});
+    }
+  }
+  return programs;
 }
 
 /**

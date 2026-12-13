@@ -343,7 +343,7 @@ function write(view, node, value, name, base = 0) {
  * owns one WebGLLights state (setLights/setLightsView per frame, as
  * WebGLRenderer.render does) and per-material ShaderLib uniform clones.
  * Compiled programs are cached by their exact assembled source text (bounded). */
-export function createThreeProgramSupport({three: T, state, maxPrograms = 256, maxPointSize = 1024, pmrem = null, shadows = null, shadowState = null, transmission = null,
+export function createThreeProgramSupport({three: T, state, prepared = [], maxPrograms = 256, maxPointSize = 1024, pmrem = null, shadows = null, shadowState = null, transmission = null,
   instanceMorphTexture = texture => texture}) {
   const compiled = new Map(), lights = webglLights(T, {floatLinear: () => state().floatLinear === true});
   let clones = new WeakMap();
@@ -412,6 +412,7 @@ export function createThreeProgramSupport({three: T, state, maxPrograms = 256, m
     return {publish, hit};
   }
   const compiledBySourceKey = new Map();
+  const pretranslated = new Set();
   function compile(material, object, {fog = null, side = material.side, envMap = null, shadows = false, renderTarget = false, glRows = false, clipping = null} = {}) {
     const s = state();
     let publishHook;
@@ -441,7 +442,13 @@ export function createThreeProgramSupport({three: T, state, maxPrograms = 256, m
     const key = sources.key + modeSuffix;
     entry = compiled.get(key);
     if (!entry) {
-      const program = compileEsslProgram(sources.vertex, sources.fragment, {points, maxPointSize, clipDepth, forwardMrt, rows});
+      // Only the final sources, after the material hook and chunk expansion,
+      // can select a prepared program. Uniforms still belong to this material.
+      const match = !points && clipDepth === 'gl' && prepared.length
+        ? prepared.find(p => p.vertex === sources.vertex && p.fragment === sources.fragment) : null;
+      const variant = match?.variants.find(v => v.forwardMrt === forwardMrt && v.program.reflection.rows === rows);
+      const program = variant?.program ?? compileEsslProgram(sources.vertex, sources.fragment, {points, maxPointSize, clipDepth, forwardMrt, rows});
+      if (variant) pretranslated.add(match.name);
       entry = {key, program, attributesKey: JSON.stringify(program.reflection.attributes), sourceKey: sources.key, modeSuffix};
       if (compiled.size >= maxPrograms) {
         const oldestKey = compiled.keys().next().value;
@@ -506,6 +513,7 @@ export function createThreeProgramSupport({three: T, state, maxPrograms = 256, m
   }
   const support = Object.freeze({
     compile, uniformsFor, uniformsSourceFor, refresh, needsLights: materialNeedsLights,
+    get pretranslatedShaders() { return [...pretranslated]; },
     /** r186 PMREM owner (three_program_pmrem.mjs) when injected. */
     createPMREM: pmrem ? (device, bindingOf) => pmrem({three: T, device, bindingOf}) : null,
     /** r186 WebGLShadowMap port (three_program_shadows.mjs) when injected. */

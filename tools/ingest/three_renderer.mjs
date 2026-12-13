@@ -401,6 +401,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
   function createDispatcher(owner, destination = owner) {
     return (device, attachments, {signal}) => {
       const entries = new Map();
+      const warmRows = destination === owner && classOptions.pretranslatedShaders?.length ? new Set() : null;
       let disposed = false;
       const dispatcher = {
         forwardMrt: Boolean(attachments.mrtGbuffer),
@@ -453,6 +454,20 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
             const clipping = needsClipping(scene, overrideMaterial, passOptions?.nodeFrame, passOptions?.materialFrame, passOptions?.excludedObjects) || owner._needsGlobalClipping?.() === true;
             const previous = entries.get(scene);
             const glRows = destination === owner && owner._glHistoryRows(owner._hdr, passOptions?.canvasFrameToken ?? null);
+            // Only warm the active canvas layout. Real draws look up exact
+            // WGSL in the same device cache and still await validation.
+            if (warmRows && owner._hdrVisualPreset === !resolvedVisualPreset.isParity && !warmRows.has(glRows)) {
+              warmRows.add(glRows);
+              const rows = glRows ? 'gl' : 'webgpu';
+              for (const {name, variants} of classOptions.pretranslatedShaders) {
+                const variant = variants.find(v => v.forwardMrt === dispatcher.forwardMrt && v.program.reflection.rows === rows);
+                if (!variant) continue;
+                for (const stage of ['vertex', 'fragment']) {
+                  try { gpuProgramModule(device, {code: variant.program[stage], label: `${name}/warmup/${stage}`}); }
+                  catch { /* Failed modules are evicted. Retry only if a draw requests this source. */ }
+                }
+              }
+            }
             if (previous && previous.key === key && previous.glRows === glRows && (previous.clipping || !clipping) && !previous.bridge.failed) {
               const {privateSnapshot, canvasFrameToken, ...bridgeOptions} = passOptions ?? {};
               await previous.bridge.prepare(passOptions ? bridgeOptions : undefined);
@@ -504,6 +519,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
               textureTransforms: true, alphaMaps: true,
               // ShaderMaterial programs (WebGLRenderer semantics) on the WebGL surface.
               program: owner._shaderEncodedOutput && (destination !== owner || !owner._hdr || owner._hdrVisualPreset) ? destination._programSupport ??= createThreeProgramSupport({three: THREE, pmrem: createThreeProgramPMREM, shadows: createThreeProgramShadows, transmission: createThreeProgramTransmission,
+                prepared: classOptions.pretranslatedShaders,
                 shadowState: owner._programShadowState ??= createThreeProgramShadowState({three: THREE}),
                 instanceMorphTexture: texture => owner._registerInstanceMorphTexture(texture),
                 state: () => ({toneMapping: owner.toneMapping, toneMappingExposure: owner.toneMappingExposure, outputColorSpace: owner.outputColorSpace,
@@ -774,6 +790,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
         pendingTransfers: {enumerable: true, get: () => this._transfers.pendingRequests},
         pendingTransferBytes: {enumerable: true, get: () => this._transfers.allocatedBytes},
         sessionDiagnostics: {enumerable: true, get: () => this._session?.diagnostics ?? null},
+        pretranslatedShaders: {enumerable: true, get: () => this._programSupport?.pretranslatedShaders ?? []},
       });
       this._renderUid = 0;
       const timestamps = this._timestamps = createThreeTimestampQueries({getDevice: () => this._device,
@@ -3636,6 +3653,8 @@ export function createWebGLRendererClass(THREE, classOptions = {}) {
       });
       // Source construction is synchronous: start device negotiation now.
       this.init().catch(error => { this._deferredError ??= error; });
+      if (typeof __THREE_DEVTOOLS__ !== 'undefined')
+        __THREE_DEVTOOLS__.dispatchEvent(new CustomEvent('observe', {detail: this}));
     }
     _parameterNames() { return WEBGL_PARAMETERS; }
     async _init() {

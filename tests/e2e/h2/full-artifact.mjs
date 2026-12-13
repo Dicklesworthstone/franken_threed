@@ -82,6 +82,7 @@ function summarizeBuildReport(res) {
     routeReason: res.rendererRoute?.reason ?? null,
     targets: (res.rendererRoute?.targets ?? []).map((t) => t.exportName),
     exactSites: res.rendererRoute?.exactConstructionSites?.length ?? 0,
+    pretranslatedShaders: res.rendererRoute?.pretranslatedShaders ?? [],
     emittedCount: res.emittedFiles?.length ?? 0,
     marchingCubes: mc ? {
       compiledAddons: mc.compiledAddons,
@@ -130,6 +131,7 @@ function buildHarnessScript(mode) {
     webgpuContextCalls: 0,
     webglContextCalls: 0,
     gpuSubmits: 0,
+    shaderModules: 0,
     gpuRenderPasses: 0,
     gpuErrors: [],
     pageErrors: [],
@@ -157,9 +159,11 @@ function buildHarnessScript(mode) {
   // Observe the mesh the application actually renders, including in a packed
   // build where the module's private bindings cannot be imported by the test.
   const scenes = [];
+  let observedRenderer;
   window.__THREE_DEVTOOLS__ = new EventTarget();
   const observeScene = ({ detail }) => {
     if (detail.isScene) scenes.push(detail);
+    if (detail.isWebGLRenderer) observedRenderer = detail;
   };
   window.__THREE_DEVTOOLS__.addEventListener('observe', observeScene);
 
@@ -229,6 +233,8 @@ function buildHarnessScript(mode) {
     GPUAdapter.prototype.requestDevice = async function (...args) {
       const dev = await origReq.apply(this, args);
       obs.device = dev;
+      const createShaderModule = dev.createShaderModule.bind(dev);
+      dev.createShaderModule = desc => { obs.shaderModules++; return createShaderModule(desc); };
       dev.addEventListener('uncapturederror', (e) => {
         obs.gpuErrors.push(String(e.error?.message ?? e.error));
       });
@@ -427,6 +433,7 @@ function buildHarnessScript(mode) {
         }
         const errBefore = obs.gpuErrors.length + obs.scopedGpuErrors.length + obs.pageErrors.length;
         const submitsBefore = obs.gpuSubmits;
+        const modulesBefore = obs.shaderModules;
         btn.click();
         await waitFrames(2);
         const stats = await captureFrameStats();
@@ -434,6 +441,7 @@ function buildHarnessScript(mode) {
           material: matName,
           foundButton: true,
           submitsDelta: obs.gpuSubmits - submitsBefore,
+          modulesCreated: obs.shaderModules - modulesBefore,
           newErrors: (obs.gpuErrors.length + obs.scopedGpuErrors.length + obs.pageErrors.length) - errBefore,
           ...stats,
         });
@@ -527,6 +535,7 @@ function buildHarnessScript(mode) {
           pageErrors: obs.pageErrors,
           consoleErrors: obs.consoleErrors,
           materialResults,
+          pretranslatedShaders: observedRenderer?.info.f3d?.pretranslatedShaders ?? [],
           liveExports,
           controlResults,
         }),
@@ -1057,6 +1066,12 @@ try {
   assert.equal(report.renamedCopyAntiCheat.equivalentMarchingCubes, true, 'Renamed copy must get identical MarchingCubes specialization');
 
   assert.equal(liveSweep.ok, true, liveSweep.error ?? 'Live H2 artifact sweep failed');
+  const legacy = ['ToonShader1', 'ToonShader2', 'ToonShaderDotted', 'ToonShaderHatching'];
+  assert.deepEqual(origSummary.pretranslatedShaders.map(p => p.name).sort(), legacy);
+  assert.deepEqual(renamedSummary.pretranslatedShaders, origSummary.pretranslatedShaders);
+  assert.deepEqual([...liveSweep.pretranslatedShaders].sort(), legacy, 'Each legacy material must consume its build-time WGSL');
+  for (const m of liveSweep.materialResults) if (['toon1', 'toon2', 'hatching', 'dotted'].includes(m.material))
+    assert.equal(m.modulesCreated, 0, m.material + ' must reuse the warmed device modules');
   assert.ok(liveSweep.webgpuContextCalls >= 1, 'Compiled H2 must run through WebGPU context');
   assert.equal(liveSweep.webglContextCalls, 0, 'Compiled H2 must NOT fall back to WebGL context');
   assert.deepEqual(liveSweep.gpuErrors, [], `WebGPU validation errors: ${JSON.stringify(liveSweep.gpuErrors)}`);

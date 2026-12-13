@@ -924,7 +924,7 @@ const RENDERER_FACTORIES = {
  * @returns {import('rollup').Plugin}
  */
 export function rendererRoutePlugin({ targets, exactSites = [], postprocessingTransforms = [], gpuComputationTransforms = [], visualPreset = "parity", visualStaging, agxLook, dof = null, renderScale, idleRefine, shaderF16, adaptiveGovernor, motionBlur, hizCulling, skyBackdrop = false,
-  visualWasm = false, requireRustWasm = false, webglFramebufferCopy = false }) {
+  visualWasm = false, requireRustWasm = false, webglFramebufferCopy = false, pretranslatedShaders = [] }) {
   const runtime = "./f3d_wasm/f3d_runtime.js";
   const byUrl = new Map(targets.map((t) => [t.url, t.exportName]));
   if (byUrl.size === 0) throw new Error("rendererRoutePlugin requires target modules");
@@ -1000,13 +1000,15 @@ export function rendererRoutePlugin({ targets, exactSites = [], postprocessingTr
         ? `, visualPreset: ${JSON.stringify(visualPreset)}${skyBackdrop ? ", skyBackdrop: true" : ""}${visualStaging !== undefined ? `, visualStaging: ${JSON.stringify(visualStaging)}` : ""}${agxLook !== undefined ? `, agxLook: ${JSON.stringify(agxLook)}` : ""}${dof ? `, dof: ${JSON.stringify(dof)}` : ""}${renderScale !== undefined ? `, renderScale: ${JSON.stringify(renderScale)}` : ""}${idleRefine !== undefined ? `, idleRefine: ${JSON.stringify(Boolean(idleRefine))}` : ""}${shaderF16 !== undefined ? `, shaderF16: ${JSON.stringify(shaderF16)}` : ""}${adaptiveGovernor !== undefined ? `, adaptiveGovernor: ${JSON.stringify(Boolean(adaptiveGovernor))}` : ""}${motionBlur !== undefined ? `, motionBlur: ${JSON.stringify(motionBlur)}` : ""}${hizCulling !== undefined ? `, hizCulling: ${JSON.stringify(Boolean(hizCulling))}` : ""}`
         : "";
       const encodedCopy = name === "WebGLRenderer" && presetArg && webglFramebufferCopy;
+      const shaderArg = name === "WebGLRenderer" && pretranslatedShaders.length
+        ? `, pretranslatedShaders: ${JSON.stringify(pretranslatedShaders)}` : "";
       const runtimeArg = encodedCopy ? ", webglFramebufferCopy: true" : visualWasm && presetArg
         ? `, loadVisualWasm: () => import(${JSON.stringify(runtime)}), requireRustWasm: ${Boolean(requireRustWasm)}` : "";
       return (
         `export * from ${upstream};\n` +
         `import * as F3D_THREE from ${upstream};\n` +
         `import { ${factory}, createPMREMGeneratorClass } from ${JSON.stringify(THREE_RENDERER_URL)};\n` +
-        `export const ${name} = ${factory}(F3D_THREE, { exactBackend: F3D_THREE.${name}, scene: { texture: { maxTextureBytes: 1024 * 1024 * 1024 } }${presetArg}${runtimeArg} });\n` +
+        `export const ${name} = ${factory}(F3D_THREE, { exactBackend: F3D_THREE.${name}, scene: { texture: { maxTextureBytes: 1024 * 1024 * 1024 } }${presetArg}${runtimeArg}${shaderArg} });\n` +
         // PMREM needs renderer internals; new-backend renderers get the
         // environment-capture substitute, any other renderer the upstream class.
         `export const PMREMGenerator = createPMREMGeneratorClass(F3D_THREE, { exactBackend: F3D_THREE.PMREMGenerator });\n`
