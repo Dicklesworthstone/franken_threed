@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>FrankenThreeD Control — Small Ordinary Interactive Scene</title>
+  <style>html, body { margin: 0; overflow: hidden; background: #181c22; }</style>
+</head>
+<body>
+<script type="importmap">
+{
+  "imports": {
+    "three": "../../upstream/three.js/build/three.webgpu.js",
+    "three/webgpu": "../../upstream/three.js/build/three.webgpu.js",
+    "three/addons/": "../../upstream/three.js/examples/jsm/"
+  }
+}
+</script>
+<script type="module">
+import * as THREE from 'three/webgpu';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+// Fixed-overhead & startup control (Plan §15.4 / §16.6).
+// Keeps Wasm init, bootstrap, bridge fixed cost, and bundle bytes honest on ordinary small apps.
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x181c22);
+
+const camera = new THREE.PerspectiveCamera(45, window.innerWidth / Math.max(window.innerHeight, 1), 0.1, 100);
+camera.position.set(3.2, 2.4, 4.2);
+
+const hemi = new THREE.HemisphereLight(0xddeeff, 0x222630, 0.9);
+scene.add(hemi);
+const dir = new THREE.DirectionalLight(0xffffff, 2.2);
+dir.position.set(4, 6, 3);
+scene.add(dir);
+
+const knot = new THREE.Mesh(
+  new THREE.TorusKnotGeometry(0.7, 0.22, 96, 20),
+  new THREE.MeshStandardMaterial({ color: 0x4ea1ff, roughness: 0.32, metalness: 0.55 }),
+);
+knot.position.y = 0.85;
+scene.add(knot);
+
+const floor = new THREE.Mesh(
+  new THREE.PlaneGeometry(10, 10),
+  new THREE.MeshStandardMaterial({ color: 0x262b34, roughness: 0.85, metalness: 0.05 }),
+);
+floor.rotation.x = -Math.PI / 2;
+scene.add(floor);
+
+const renderer = new THREE.WebGPURenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+document.body.appendChild(renderer.domElement);
+await renderer.init();
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.target.set(0, 0.7, 0);
+
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / Math.max(window.innerHeight, 1);
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+let frame = 0;
+function step(dt = 1 / 60) {
+  knot.rotation.y += dt * 0.8;
+  knot.rotation.x += dt * 0.35;
+  controls.update();
+  renderer.render(scene, camera);
+  frame++;
+}
+window.__f3dControl = { name: 'control_startup_small_scene', step, renderer, scene, camera, controls, getFrame: () => frame };
+renderer.setAnimationLoop(() => step(1 / 60));
+</script>
+</body>
+</html>

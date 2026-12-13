@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>FrankenThreeD Negative Control — GPU-Bound Full-Screen Shader</title>
+  <style>html, body { margin: 0; overflow: hidden; background: #000; }</style>
+</head>
+<body>
+<script type="importmap">
+{
+  "imports": {
+    "three": "../../upstream/three.js/build/three.module.js",
+    "three/addons/": "../../upstream/three.js/examples/jsm/"
+  }
+}
+</script>
+<script type="module">
+import * as THREE from 'three';
+
+const params = new URLSearchParams(window.location.search);
+const iterations = Math.max(8, Math.min(512, Number(params.get('iterations') ?? 96) | 0));
+
+const scene = new THREE.Scene();
+const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+const uniforms = {
+  uTime: { value: 0 },
+  uResolution: { value: new THREE.Vector2(window.innerWidth, window.innerHeight) },
+};
+
+// Deliberately fragment-ALU-bound full-screen shader (Plan §15.4 / §16.6 negative control).
+// CPU submission cost is negligible (1 quad, 1 uniform); a CPU compiler should yield ~1.0x
+// and must stay within the <=5% regression budget without reducing iteration count or resolution.
+const material = new THREE.ShaderMaterial({
+  uniforms,
+  vertexShader: `
+    varying vec2 vUv;
+    void main() {
+      vUv = uv;
+      gl_Position = vec4(position.xy, 0.0, 1.0);
+    }
+  `,
+  fragmentShader: `
+    precision highp float;
+    uniform float uTime;
+    uniform vec2 uResolution;
+    varying vec2 vUv;
+    void main() {
+      vec2 z = (vUv * 2.0 - 1.0) * vec2(uResolution.x / max(uResolution.y, 1.0), 1.0);
+      vec2 c = vec2(-0.745 + 0.02 * cos(uTime * 0.3), 0.186 + 0.02 * sin(uTime * 0.23));
+      vec3 acc = vec3(0.0);
+      for (int i = 0; i < ${iterations}; i++) {
+        z = vec2(z.x * z.x - z.y * z.y, 2.0 * z.x * z.y) + c;
+        float r2 = dot(z, z);
+        float w = exp(-0.35 * r2);
+        acc += w * vec3(0.5 + 0.5 * sin(float(i) * 0.21), 0.5 + 0.5 * cos(float(i) * 0.17), 0.6);
+        z = clamp(z, vec2(-4.0), vec2(4.0));
+      }
+      gl_FragColor = vec4(acc / float(${iterations}) * 2.4, 1.0);
+    }
+  `,
+});
+
+scene.add(new THREE.Mesh(new THREE.PlaneGeometry(2, 2), material));
+
+const renderer = new THREE.WebGLRenderer({ antialias: false });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+document.body.appendChild(renderer.domElement);
+
+window.addEventListener('resize', () => {
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  uniforms.uResolution.value.set(window.innerWidth, window.innerHeight);
+});
+
+let frame = 0;
+function step(dt = 1 / 60) {
+  uniforms.uTime.value += dt;
+  renderer.render(scene, camera);
+  frame++;
+}
+window.__f3dControl = { name: 'control_negative_gpu_bound', iterations, step, renderer, scene, camera, getFrame: () => frame };
+renderer.setAnimationLoop(() => step(1 / 60));
+</script>
+</body>
+</html>

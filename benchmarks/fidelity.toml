@@ -1,0 +1,174 @@
+# FrankenThreeD Frozen Fidelity & Control Corpus Manifest v1
+# Authority: Plan §15.4, §16.6; Bead f3d-01-upstream-pin-and-census-gl8.6
+# Published separately from headline geomean; valid control cases must have <=5% sustained regression.
+
+version = 1
+schema = "f3d-fidelity-control-corpus-v1"
+upstream_release = "r186"
+upstream_source_commit = "148ef33ecb6d2502ff796d4554abd1549c95d519"
+max_control_regression_fraction = 0.05
+
+[[cases]]
+id = "F1"
+category = "fidelity"
+name = "webgpu_vxgi_sponza"
+entry = "upstream/three.js/examples/webgpu_vxgi_sponza.html"
+blob_sha1 = "3addc7ffd6507500a966a71ae3d0b588d1bfa4b9"
+bytes = 12253
+external_assets = true
+has_import_map = true
+uses_location_reload = false
+imports = ["three/addons/capabilities/WebGPU.js", "three/addons/controls/FirstPersonControls.js", "three/addons/inspector/Inspector.js", "three/addons/lighting/vxgi/VXGINode.js", "three/addons/loaders/GLTFLoader.js", "three/addons/objects/SkyMesh.js", "three/addons/tsl/display/TRAANode.js", "three/tsl", "three/webgpu"]
+asset_literals = [".glb", "https://raw.githubusercontent.com/KhronosGroup/glTF-Sample-Assets/main/Models/", "https://raw.githubusercontent.com/KhronosGroup/glTF-Sample-Assets/main/Models/model-index.json"]
+query_params = []
+gui_controls = ["bounces", "debug", "directionalRadiance", "intensity", "lightAzimuth", "lightElevation", "lightIntensity", "output", "useTemporalFiltering", "value"]
+
+[[cases]]
+id = "F2"
+category = "fidelity"
+name = "webgpu_postprocessing_ssgi"
+entry = "upstream/three.js/examples/webgpu_postprocessing_ssgi.html"
+blob_sha1 = "b5458eb93a4c052990232c24b114e9c21275bd90"
+bytes = 9443
+external_assets = false
+has_import_map = true
+uses_location_reload = false
+imports = ["three/addons/controls/OrbitControls.js", "three/addons/inspector/Inspector.js", "three/addons/tsl/display/SSGINode.js", "three/addons/tsl/display/TRAANode.js", "three/tsl", "three/webgpu"]
+asset_literals = []
+query_params = []
+gui_controls = ["output", "useTemporalFiltering", "value"]
+
+[[cases]]
+id = "F3"
+category = "fidelity"
+name = "webgpu_postprocessing_traa"
+entry = "upstream/three.js/examples/webgpu_postprocessing_traa.html"
+blob_sha1 = "97ba15735219eb2fd528ae077c7fd0b1c8dd51e5"
+bytes = 4019
+external_assets = false
+has_import_map = true
+uses_location_reload = false
+imports = ["three/addons/inspector/Inspector.js", "three/addons/tsl/display/TRAANode.js", "three/tsl", "three/webgpu"]
+asset_literals = ["textures/brick_diffuse.jpg"]
+query_params = []
+gui_controls = []
+
+[[cases]]
+id = "F4"
+category = "fidelity"
+name = "webgpu_loader_gltf_transmission"
+entry = "upstream/three.js/examples/webgpu_loader_gltf_transmission.html"
+blob_sha1 = "d1586a749c5d2af0b70e13ea9b1ea453a9bbfd9c"
+bytes = 4325
+external_assets = false
+has_import_map = true
+uses_location_reload = false
+imports = ["three/addons/controls/OrbitControls.js", "three/addons/loaders/DRACOLoader.js", "three/addons/loaders/GLTFLoader.js", "three/addons/loaders/UltraHDRLoader.js", "three/webgpu"]
+asset_literals = ["IridescentDishWithOlives.glb", "models/gltf/", "royal_esplanade_2k.hdr.jpg", "textures/equirectangular/"]
+query_params = []
+gui_controls = []
+
+[[cases]]
+id = "F5"
+category = "fidelity"
+name = "webgpu_loader_gltf_dispersion"
+entry = "upstream/three.js/examples/webgpu_loader_gltf_dispersion.html"
+blob_sha1 = "99f92a2e325569db0415c8f1c8b1b4dd46ecd0f2"
+bytes = 3522
+external_assets = false
+has_import_map = true
+uses_location_reload = false
+imports = ["three/addons/controls/OrbitControls.js", "three/addons/loaders/GLTFLoader.js", "three/addons/loaders/HDRLoader.js", "three/webgpu"]
+asset_literals = ["models/gltf/DispersionTest.glb", "pedestrian_overpass_1k.hdr", "textures/equirectangular/"]
+query_params = []
+gui_controls = []
+
+[[cases]]
+id = "F6"
+category = "fidelity"
+name = "webgpu_clipping_stencil"
+entry = "upstream/three.js/examples/webgpu_clipping_stencil.html"
+blob_sha1 = "5c83d8ee6461c97af245e095067b035a6387c951"
+bytes = 8725
+external_assets = false
+has_import_map = true
+uses_location_reload = false
+imports = ["three/addons/controls/OrbitControls.js", "three/addons/inspector/Inspector.js", "three/addons/lights/SunLight.js", "three/addons/lights/SunLightNode.js", "three/webgpu"]
+asset_literals = []
+query_params = []
+gui_controls = ["animate", "constant", "displayHelper", "negated"]
+
+[[cases]]
+id = "F7"
+category = "fidelity"
+name = "webgpu_compute_cloth"
+entry = "upstream/three.js/examples/webgpu_compute_cloth.html"
+blob_sha1 = "0b3c18d87ac0d2428e6a558b6d09889e425dd537"
+bytes = 20317
+external_assets = false
+has_import_map = true
+uses_location_reload = false
+imports = ["three/addons/capabilities/WebGPU.js", "three/addons/controls/OrbitControls.js", "three/addons/inspector/Inspector.js", "three/addons/loaders/UltraHDRLoader.js", "three/tsl", "three/webgpu"]
+asset_literals = ["royal_esplanade_2k.hdr.jpg", "textures/equirectangular/"]
+query_params = []
+gui_controls = ["color", "roughness", "sheen", "sheenColor", "sheenRoughness", "sphere", "value", "wind", "wireframe"]
+
+[[cases]]
+id = "F8"
+category = "fidelity"
+name = "webgl_materials_video"
+entry = "upstream/three.js/examples/webgl_materials_video.html"
+blob_sha1 = "22a5eeef8cc4d0370ad476d37dc56eb8f3827b86"
+bytes = 6425
+external_assets = false
+has_import_map = true
+uses_location_reload = false
+imports = ["three", "three/addons/postprocessing/BloomPass.js", "three/addons/postprocessing/EffectComposer.js", "three/addons/postprocessing/OutputPass.js", "three/addons/postprocessing/RenderPass.js"]
+asset_literals = []
+query_params = []
+gui_controls = []
+
+[[cases]]
+id = "F9"
+category = "fidelity"
+name = "webgpu_materials_video"
+entry = "upstream/three.js/examples/webgpu_materials_video.html"
+blob_sha1 = "461e04de76a0686d936a684a3d50a3c08389a6ec"
+bytes = 5954
+external_assets = false
+has_import_map = true
+uses_location_reload = false
+imports = ["three/webgpu"]
+asset_literals = []
+query_params = []
+gui_controls = []
+
+[[cases]]
+id = "C1"
+category = "control-negative"
+name = "control_negative_gpu_bound"
+entry = "benchmarks/controls/negative_fullscreen_shader.html"
+blob_sha1 = "eaf290abf48e4e54f6cfedf06e2a2b0953795dac"
+bytes = 2897
+external_assets = false
+has_import_map = true
+uses_location_reload = false
+imports = ["three"]
+asset_literals = []
+query_params = ["iterations"]
+gui_controls = []
+
+[[cases]]
+id = "C2"
+category = "control-startup"
+name = "control_startup_small_scene"
+entry = "benchmarks/controls/startup_small_scene.html"
+blob_sha1 = "31cef47ccf6bc9fed89f3f23ce139ad7ef073b1c"
+bytes = 2591
+external_assets = false
+has_import_map = true
+uses_location_reload = false
+imports = ["three/addons/controls/OrbitControls.js", "three/webgpu"]
+asset_literals = []
+query_params = []
+gui_controls = []
