@@ -42,7 +42,7 @@ test('each target owns program state independently of the canvas and other targe
   assert.equal(r.info.f3d.deferredRenders, 0); r.dispose();
 });
 test('target shader support survives a canvas-only HDR fallback', async () => {
-  const f = await make(), r = f.renderer, t = new T.RenderTarget(), s = scene('target');
+  const f = await make(), r = f.renderer, t = new T.RenderTarget(4, 2), s = scene('target');
   const canvas = scene('fallback'); canvas.requiresHdr = true; r.toneMapping = T.ACESFilmicToneMapping;
   r.render(canvas, new T.Camera()); await flush(r); assert.equal(r._hdr, true);
   r.setRenderTarget(t); await r.compileAsync(s, new T.Camera()); r.render(s, new T.Camera());
@@ -72,11 +72,11 @@ test('program target textures feed subsequent shader passes without CPU copies',
 });
 test('new WebGPU surface does not accidentally admit legacy GLSL programs', async () => {
   const f = await make(false), r = f.renderer, t = new T.RenderTarget(), s = scene('ordinary');
-  r.setRenderTarget(t); await r.compileAsync(s, new T.Camera()); r.render(s, new T.Camera());
+  r.setRenderTarget(t); await r.compileAsync(s, new T.PerspectiveCamera()); r.render(s, new T.PerspectiveCamera());
   assert.equal(f.draws[0].program, undefined); assert.equal(f.draws[0].frame.targetSize, undefined); r.dispose();
 });
 test('offscreen program/readback/program remains queue ordered', async () => {
-  const f = await make(), r = f.renderer, t = new T.RenderTarget();
+  const f = await make(), r = f.renderer, t = new T.RenderTarget(4, 2);
   r.setRenderTarget(t); r.render(scene('first', 11), new T.Camera());
   const bytes = new Uint8Array(16), read = r.readRenderTargetPixelsAsync(t, 0, 0, 2, 2, bytes);
   r.render(scene('second', 22), new T.Camera()); await flush(r); await read;

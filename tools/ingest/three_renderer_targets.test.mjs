@@ -4,10 +4,13 @@ import {register} from 'node:module';
 import {T, fixture, scene, deferred} from './fixtures/renderer_targets_fixture.mjs';
 register('./fixtures/renderer_targets_loader.mjs', import.meta.url);
 const {createWebGPURendererClass, createWebGLRendererClass} = await import('./three_renderer.mjs');
-const Camera = T.Camera;
+const Camera = T.PerspectiveCamera;
 async function make(gl = false, options = {}) {
   const f = fixture(), C = gl ? createWebGLRendererClass(T) : createWebGPURendererClass(T);
   const r = new C({canvas: f.canvas, device: f.device, ...options});
+  // Exercise direct native target-to-canvas draws. An sRGB canvas would add
+  // an output-conversion quad outside this queue recorder's draw contract.
+  if (!gl) r.outputColorSpace = T.LinearSRGBColorSpace;
   await r.init(); return Object.assign(f, {r});
 }
 const flush = async r => { while (r._drain) await r._drain; };
@@ -81,7 +84,7 @@ test('same-target feedback fails before drawing, while ping-pong targets work', 
 });
 
 test('draw/readback/draw copies the first version and never waits for mapping to submit the second', async () => {
-  const f = await make(), t = new T.RenderTarget(), gate = deferred(); f.mapGate = gate.promise;
+  const f = await make(), t = new T.RenderTarget(4, 2), gate = deferred(); f.mapGate = gate.promise;
   f.r.setRenderTarget(t); f.r.render(scene('first', 11), new Camera());
   const read = f.r.readRenderTargetPixelsAsync(t, 0, 0, 2, 2);
   let settled = false; read.then(() => { settled = true; });

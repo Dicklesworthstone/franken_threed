@@ -1,28 +1,11 @@
 /** Scene/canvas factory doubles: this tests the actual renderer's public API,
  * target owner, GPU descriptors and queue sequencing, not rasterized pixels. */
-import {targetDevice, targetThree} from './target_residency_fixture.mjs';
-import {EventDispatcher} from '../../../upstream/three.js/src/core/EventDispatcher.js';
-import {Color as SourceColor} from '../../../upstream/three.js/src/math/Color.js';
-import {ColorManagement} from '../../../upstream/three.js/src/math/ColorManagement.js';
-class Object3D {
-  name = '';
-  children = [];
-  traverse(fn) { fn(this); for (const c of this.children) c.traverse(fn); }
-}
-class Scene extends Object3D {
-  isScene = true; background = null; fog = null; environment = null; overrideMaterial = null;
-}
-class Camera extends Object3D {}
-class Color {
-  isColor = true;
-  constructor(r = 0, g = 0, b = 0) { Object.assign(this, {r, g, b}); }
-  set(c) { return this.copy(c?.isColor ? c : new Color((c >> 16 & 255) / 255, (c >> 8 & 255) / 255, (c & 255) / 255)); }
-  copy(c) { Object.assign(this, {r: c.r, g: c.g, b: c.b}); return this; }
-  getRGB(target, colorSpace) { return new SourceColor(this.r, this.g, this.b).getRGB(target, colorSpace); }
-}
-class Vector2 { set(x, y) { Object.assign(this, {x, y}); return this; } }
-export const T = {...targetThree, EventDispatcher, Scene, Object3D, Camera, PerspectiveCamera: Camera, Color, ColorManagement, Vector2,
-  WebGPUCoordinateSystem: 2001, NoToneMapping: 0, ACESFilmicToneMapping: 4, AgXToneMapping: 6, PCFShadowMap: 1};
+import {targetDevice} from './target_residency_fixture.mjs';
+import * as T from '../../../upstream/three.js/build/three.webgpu.js';
+export {createThreeProgramShadowState} from '../three_program_shadows.mjs';
+// The recorder models target allocation. Use actual r186 scene, projection,
+// layer and color semantics as the public facade captures each request.
+export {T};
 export const createThreeProgramSupport = options => ({...options, disposeCount: 0, dispose() { this.disposeCount++; }});
 export const createThreeProgramPMREM = () => {};
 export const createThreeProgramShadows = () => {};
@@ -66,6 +49,7 @@ export async function createGpuCanvasRenderer(canvas, factory, {device, target})
   const lifetime = new AbortController();
   const child = factory(device, {format: 'rgba8unorm-srgb', depthFormat: 'depth24plus', sampleCount: 1}, {signal: lifetime.signal});
   return {device,
+    get width() { return canvas.width; }, get height() { return canvas.height; },
     render(input, frame) { canvas.acquired++; child.render(input, {...frame, colorView: {texture: canvas.texture}}); },
     prepare: () => child.prepare(), whenIdle: () => child.whenIdle(),
     resize(w, h) { canvas.width = w; canvas.height = h; },

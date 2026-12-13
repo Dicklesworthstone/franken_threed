@@ -2,9 +2,12 @@
 import {passThree, passFixture} from './pass_snapshot_fixture.mjs';
 import {targetThree, targetDevice} from './target_residency_fixture.mjs';
 import {EventDispatcher} from '../../../upstream/three.js/src/core/EventDispatcher.js';
-class Color { constructor(r = 0, g = 0, b = 0) { Object.assign(this, {r, g, b, isColor: true}); } set(c) { return this.copy(c?.isColor ? c : new Color()); } copy(c) { Object.assign(this, {r: c.r, g: c.g, b: c.b}); return this; } }
+import {ColorManagement} from '../../../upstream/three.js/src/math/ColorManagement.js';
+import {Color} from '../../../upstream/three.js/src/math/Color.js';
+import {LinearTransfer, SRGBTransfer} from '../../../upstream/three.js/src/constants.js';
 class Scene extends passThree.Object3D { isScene = true; background = null; environment = null; fog = null; overrideMaterial = null; }
-export const T = {...passThree, ...targetThree, EventDispatcher, Color, Scene, PerspectiveCamera: passThree.Camera, NoToneMapping: 0, ACESFilmicToneMapping: 4, AgXToneMapping: 6, PCFShadowMap: 1};
+export const T = {...passThree, ...targetThree, EventDispatcher, Color, ColorManagement, LinearTransfer, SRGBTransfer,
+  Scene, PerspectiveCamera: passThree.Camera, NoToneMapping: 0, ACESFilmicToneMapping: 4, AgXToneMapping: 6, PCFShadowMap: 1};
 export {passFixture};
 export const createThreeProgramSupport = options => ({...options, dispose() {}});
 export const createThreeProgramPMREM = () => {};
