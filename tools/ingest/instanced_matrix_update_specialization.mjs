@@ -14,7 +14,11 @@ const SOURCE_BLOBS={InstancedMesh:'d55dc5d1311200f9ea7815c7cb7669a593f73948',
 // Each row holds the 16 live instance entries, the nine variable rotation
 // coefficients, and an Euler order (negative when the coefficients are cached).
 export const INSTANCE_MATRIX_STRIDE=26;
-const fresh=(source,name)=>{let value='__f3d_instance_update_'+name;while(source.includes(value))value+='_';return value;};
+const fresh=(source,name,identifiers)=>{
+  let value='__f3d_instance_update_'+name;
+  while(identifiers?identifiers.has(value):source.includes(value))value+='_';
+  return value;
+};
 const property=node=>node?.type!=='MemberExpression'||node.optional?null:
   !node.computed&&node.property.type==='Identifier'?node.property.name:
     node.computed&&node.property.type==='Literal'&&typeof node.property.value==='string'?node.property.value:null;
@@ -114,16 +118,20 @@ function shape(loop) {
 export function specializeInstancedMatrixLoops(source,{runtimeModule,maxLoops=32}={}) {
   const unchanged={changed:false,edits:[],header:'',report:null};
   if(!source.includes('getMatrixAt')||!source.includes('makeRotationFromEuler'))return unchanged;
-  let ast;try{ast=acorn.parse(source,{ecmaVersion:'latest',sourceType:'module',locations:true});}catch{return unchanged;}
+  // Escaped names have the same lexical identity as their decoded spelling.
+  const identifiers=new Set(),local=name=>fresh(source,name,identifiers);
+  let ast;try{ast=acorn.parse(source,{ecmaVersion:'latest',sourceType:'module',locations:true,onToken(token){
+    if(token.type===acorn.tokTypes.name && token.value.startsWith('__f3d_instance_update_'))identifiers.add(token.value);
+  }});}catch{return unchanged;}
   let evalCall=false;walk.simple(ast,{CallExpression(node){if(identifier(node.callee,'eval'))evalCall=true;}});
   if(evalCall)return unchanged;
-  const bindings=numericLoopScopeBindings(),edits=[],loops=[],attempt=fresh(source,'try_loop'),register=fresh(source,'array');
+  const bindings=numericLoopScopeBindings(),edits=[],loops=[],attempt=local('try_loop'),register=local('array');
   walk.fullAncestor(ast,(node,_state,ancestors)=>{
     if(node.type!=='ForStatement'||loops.length>=maxLoops||ancestors.at(-2)?.type==='LabeledStatement')return;
     const candidate=shape(node);if(!candidate)return;
     const scopes=ancestors.slice(0,-1);
     if(candidate.captures.some(name=>name==='arguments'||![...scopes].reverse().some(scope=>bindings(scope,node).has(name))))return;
-    const inputs=fresh(source,'inputs_'+loops.length);
+    const inputs=local('inputs_'+loops.length);
     loops.push({sourceSpan:{start:node.start,end:node.end,line:node.loc.start.line,column:node.loc.start.column},reverse:candidate.reverse});
     edits.push({start:node.start,end:node.end,text:'{let '+inputs+';try{'+inputs+'=['+candidate.captures.join(',')+'];}catch{}\n'+
       'if(!'+inputs+'||!'+attempt+'('+[0,1,2,3].map(index=>inputs+'['+index+']').join(',')+','+candidate.reverse+')){'+

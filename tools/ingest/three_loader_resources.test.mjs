@@ -1177,38 +1177,49 @@ test("installed Three.js core loaders keep cube faces and file bytes in relocate
   assert.equal(result.requests.length, 1);
 });
 
-test("installed r186 addon loaders carry glTF geometry and fonts through relocation and offline packing", async () => {
+test("installed r186 addon loaders carry glTF, OBJ, HDR cubes and fonts through relocation and offline packing", async () => {
   const points = new Float32Array([0,0,0, 1,0,0, 0,1,0]);
+  const faces = ["px","nx","py","ny","pz","nz"].map(name => name+".hdr");
   const files = {
     "index.html": '<script type="module" src="./main.mjs"></script>',
     "main.mjs": `import {GLTFLoader} from 'three/addons/loaders/GLTFLoader.js';
       import {FontLoader} from 'three/addons/loaders/FontLoader.js';
+      import {FloatType} from 'three';
+      import {HDRCubeTextureLoader} from 'three/addons/loaders/HDRCubeTextureLoader.js';
+      import {OBJLoader} from 'three/addons/loaders/OBJLoader.js';
       export async function run(){
         const model = await new GLTFLoader().loadAsync('models/tri.gltf');
         const font = await new FontLoader().loadAsync('type.json');
-        return [[...model.scene.children[0].geometry.attributes.position.array],font.data.familyName];
+        const cube = await new HDRCubeTextureLoader().setPath('sky/').setDataType(FloatType).loadAsync(${JSON.stringify(faces)});
+        const obj = await new OBJLoader().loadAsync('models/tri.obj');
+        return [[...model.scene.children[0].geometry.attributes.position.array],font.data.familyName,
+          cube.images.map(face => face.image.data[0]), [...obj.children[0].geometry.attributes.position.array]];
       }`,
+    "models/tri.obj": "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n",
     "models/tri.gltf": JSON.stringify({asset:{version:"2.0"},scene:0,scenes:[{nodes:[0]}],nodes:[{mesh:0}],
       meshes:[{primitives:[{attributes:{POSITION:0}}]}],buffers:[{uri:"points.bin",byteLength:points.byteLength}],
       bufferViews:[{buffer:0,byteLength:points.byteLength}],
       accessors:[{bufferView:0,componentType:5126,count:3,type:"VEC3",min:[0,0,0],max:[1,1,0]}]}),
     "models/points.bin": Buffer.from(points.buffer), "type.json": '{"familyName":"embedded"}',
   };
+  faces.forEach((face,i) => files["sky/"+face] = Buffer.concat([
+    Buffer.from("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 1\n"), Buffer.from([255,128,64,128+i])]));
   for (const name of ["package.json","build/three.module.js","build/three.core.js",
-    "examples/jsm/loaders/GLTFLoader.js","examples/jsm/loaders/FontLoader.js",
+    "examples/jsm/loaders/GLTFLoader.js","examples/jsm/loaders/FontLoader.js","examples/jsm/loaders/OBJLoader.js",
+    "examples/jsm/loaders/HDRCubeTextureLoader.js","examples/jsm/loaders/HDRLoader.js",
     "examples/jsm/utils/BufferGeometryUtils.js","examples/jsm/utils/SkeletonUtils.js"])
     files["node_modules/three/"+name] = fs.readFileSync(new URL("../"+name,core));
   const f = fixture(files);
   await buildApplication(f.entry,f.out,{prepareStandaloneLoaders:true});
-  for (const name of ["models/tri.gltf","models/points.bin","type.json"])
+  for (const name of ["models/tri.gltf","models/points.bin","type.json","models/tri.obj",...faces.map(face=>"sky/"+face)])
     assert.deepEqual(fs.readFileSync(path.join(f.out,name)),Buffer.from(files[name]));
   packHtml(path.join(f.out,"index.html"),f.packed);
   fs.renameSync(path.dirname(f.entry),path.join(f.root,"source-unavailable"));
   fs.renameSync(f.out,path.join(f.root,"build-unavailable"));
   const result = await execute(fs.readFileSync(f.packed,"utf8"));
   assert.equal(result.ok,true,result.error?.slice(0,400));
-  assert.deepEqual(result.result,[[...points],"embedded"]);
-  assert.equal(result.requests.length,3);
+  assert.deepEqual(result.result,[[...points],"embedded",[1,2,4,8,16,32],[...points]]);
+  assert.equal(result.requests.length,10);
 
   // An altered addon or a redirected helper must not disqualify the
   // independent, unmodified UltraHDR loader used by the fluid example.
@@ -1279,11 +1290,13 @@ test("installed codec discovery checks helper contents and importer-specific res
   const resolve = (id, specifier) => specifier === "three" ? three : new URL(specifier, id).href;
   const hash = id => "sha256:" + createHash("sha256").update(fs.readFileSync(new URL(id))).digest("hex");
   const check = createCoreLoaderBuildCheck(hash, resolve);
-  for (const [file, name] of [["DRACOLoader","DRACOLoader"], ["KTX2Loader","KTX2Loader"], ["3DMLoader","Rhino3dmLoader"]]) {
+  for (const [file, name] of [["DRACOLoader","DRACOLoader"], ["KTX2Loader","KTX2Loader"], ["3DMLoader","Rhino3dmLoader"],
+    ["3MFLoader","ThreeMFLoader"], ["RGBELoader","RGBELoader"], ["HDRCubeTextureLoader","HDRCubeTextureLoader"]]) {
     assert.equal(check.addon(loader(file)), name);
     assert.equal(createCoreLoaderBuildCheck(id => id === loader(file) ? "changed" : hash(id), resolve).addon(loader(file)), null);
   }
-  for (const [file, helper] of [["KTX2Loader","../utils/WorkerPool.js"], ["3DMLoader","../libs/fflate.module.js"]]) {
+  for (const [file, helper] of [["KTX2Loader","../utils/WorkerPool.js"], ["3DMLoader","../libs/fflate.module.js"],
+    ["HDRCubeTextureLoader","../loaders/HDRLoader.js"], ["RGBELoader","./HDRLoader.js"], ["EXRLoader","../libs/fflate.module.js"]]) {
     const altered = createCoreLoaderBuildCheck(hash, (id, specifier) =>
       specifier === helper ? new URL("custom.js", id).href : resolve(id, specifier));
     assert.equal(altered.addon(loader(file)), null);

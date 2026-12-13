@@ -57,7 +57,7 @@ export function specializeEulerUpdateBase(source,{runtimeModule,eulerSource,quat
   const component=axis=>{
     const p=axis*3,left='state['+base+'+plan['+p+']]',right='state['+base+'+'+(3+axis)+']';
     return '(plan['+(p+2)+']===0?'+left+'+'+right+':plan['+(p+2)+']===1?'+left+'-'+right+
-      ':plan['+(p+2)+']===2?'+left+'*'+right+':'+left+'/'+right+')';
+      ':plan['+(p+2)+']===2?'+left+'*'+right+':plan['+(p+2)+']===3?'+left+'/'+right+':'+left+')';
   };
   function arithmetic(node) {
     const edits=[];
@@ -106,6 +106,31 @@ export function specializeEulerUpdateBase(source,{runtimeModule,eulerSource,quat
       upstreamCommit:'148ef33ecb6d2502ff796d4554abd1549c95d519',retainedMath:['cos','sin'],accelerationClaim:false}};
 }
 
+// A pinned Euler setter only writes its axis and calls onRotationChange.
+// With the original callback and an unobserved, fully overwritten quaternion,
+// only the last quaternion matters. Each axis must read its own original value.
+function axisUpdates(loop,group,child) {
+  const bound=loop.test.right;
+  if(property(bound)!=='length' || property(bound.object)!=='children' ||
+    !identifier(bound.object.object,group))return null;
+  const constants=[null,null,null],operations=[];
+  // The copy operation preserves an untouched component, including negative zero.
+  for(let i=0;i<3;i++)operations.push(i,i,OPERATORS.length);
+  for(const statement of loop.body.body.slice(1)){
+    const update=statement.expression;
+    if(statement.type!=='ExpressionStatement' || update?.type!=='AssignmentExpression' ||
+      !['+=','-='].includes(update.operator) || update.right.type!=='Literal' ||
+      !Number.isFinite(update.right.value))return null;
+    const axis=XYZ.indexOf(property(update.left));
+    if(axis<0 || constants[axis]!==null || property(update.left.object)!=='rotation' ||
+      !identifier(update.left.object.object,child))return null;
+    operations[3*axis+2]=OPERATORS.indexOf(update.operator[0]);
+    constants[axis]=update.right.value;
+  }
+  return {group,captures:[group],bound:'null',childrenBound:true,boundField:null,
+    operations,constants,scale:null,path:[],scales:[]};
+}
+
 function shape(loop) {
   const declaration=loop.init;
   if(declaration?.type!=='VariableDeclaration' || declaration.kind!=='let' || declaration.declarations.length!==1)return null;
@@ -113,16 +138,17 @@ function shape(loop) {
   if(!identifier(index.id) || index.init?.type!=='Literal' || index.init.value!==0 ||
     loop.test?.type!=='BinaryExpression' || loop.test.operator!=='<' || !identifier(loop.test.left,index.id.name) ||
     loop.update?.type!=='UpdateExpression' || loop.update.operator!=='++' || !identifier(loop.update.argument,index.id.name) ||
-    loop.body.type!=='BlockStatement' || loop.body.body.length!==3)return null;
+    loop.body.type!=='BlockStatement' || loop.body.body.length<2 || loop.body.body.length>4)return null;
   const [objectStatement,speedStatement,callStatement]=loop.body.body;
   const local=statement=>statement.type==='VariableDeclaration' && ['const','let'].includes(statement.kind) &&
     statement.declarations.length===1 && identifier(statement.declarations[0].id)?statement.declarations[0]:null;
   const child=local(objectStatement),speed=local(speedStatement),element=child?.init;
-  if(!child || !speed || element?.type!=='MemberExpression' || !element.computed || element.optional ||
+  if(!child || element?.type!=='MemberExpression' || !element.computed || element.optional ||
     !identifier(element.property,index.id.name) || property(element.object)!=='children' || !identifier(element.object.object))return null;
   const group=element.object.object.name,path=[];
-  if(child.id.name===index.id.name || speed.id.name===index.id.name ||
-    [index.id.name,child.id.name,speed.id.name].includes(group))return null;
+  if(child.id.name===index.id.name || [index.id.name,child.id.name].includes(group))return null;
+  if(!speed)return axisUpdates(loop,group,child.id.name);
+  if(loop.body.body.length!==3 || speed.id.name===index.id.name || speed.id.name===group)return null;
   let current=speed.init;
   while(property(current)!==null){path.unshift(property(current));current=current.object;}
   if(!identifier(current,child.id.name) || path.length<1 || path.length>8)return null;
@@ -203,6 +229,7 @@ export function specializeEulerUpdateLoops(source,{runtimeModule,maxLoops=32}={}
       }
     }
     const metadata={boundField:candidate.boundField,childrenBound:candidate.childrenBound===true,path:candidate.path,operations:candidate.operations,scales:candidate.scales,scaleBinding:candidate.scale};
+    if(candidate.constants)metadata.constants=candidate.constants;
     plans.push({token,metadata,sourceSpan:{start:node.start,end:node.end,line:node.loc.start.line,column:node.loc.start.column}});
     // Capture failures (e.g. a zero-trip loop with a TDZ body binding) merely
     // retain the original. Dispatch/publication is outside this catch so a

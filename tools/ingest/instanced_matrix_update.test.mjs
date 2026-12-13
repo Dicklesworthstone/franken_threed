@@ -35,14 +35,16 @@ const constructorsSource=`function selectedConstructors(trace){
   return [first,second,nested];
 }`;
 const sourceConstructors=new Function('return ('+constructorsSource+')')();
-async function fixture(options={}){
+async function fixture(options={},escaped=false){
   const entry='\0instance-update-fixture',plugin=marchingCubesRollupPlugin(options);
-  const code='import * as T from '+JSON.stringify(path.join(upstream,'build/three.core.js'))+';export {T};\n'+
+  let code='import * as T from '+JSON.stringify(path.join(upstream,'build/three.core.js'))+';export {T};\n'+
     'export {instancedMatrixUpdateDiagnostics as diagnostics} from '+JSON.stringify('\0f3d-instanced-matrix-update-adapter')+';\n'+
     'export {matrixMultiplyDiagnostics as multiplyDiagnostics} from '+JSON.stringify('\0f3d-matrix-multiply-adapter')+';\n'+
     'export function speeds(count){const list=[];for(let i=0;i<count;i++)list.push(new T.Euler((i+1)/107,(i+2)/211,-(i+3)/307,["XYZ","YXZ","ZXY","ZYX","YZX","XZY"][i%6]));return list;}\n'+
     'export function update(instancedMesh,rotationSpeeds,rotationMatrix,instanceMatrix){'+originalLoop+'\ninstancedMesh.instanceMatrix.needsUpdate=true;}\n'+
     'export function reverse(instances,speeds,turn,temp){'+renamed+'}\nexport '+constructorsSource;
+  if(escaped)code='export const __f3d_instance_update_try_l\\u006fop=17,__f3d_instance_update_arr\\u0061y=23;\n'+
+    code.replaceAll('instancedMesh','__f3d_instance_update_inp\\u0075ts_0');
   const bundle=await rollup({input:entry,plugins:[{name:'instance-update-fixture',resolveId:id=>id===entry?id:null,
     load:id=>id===entry?code:null},plugin],onwarn(warning,warn){if(warning.code!=='CIRCULAR_DEPENDENCY')warn(warning);}});
   try{
@@ -91,6 +93,17 @@ test('the H1 update uses one transaction, preserves every instance, final scratc
   }
   assert.deepEqual([a.mesh.instanceMatrix,a.mesh.instanceMatrix.array,a.rotation,a.rotation.elements,a.scratch,a.scratch.elements],identity);
   assert.equal(f.api.multiplyDiagnostics(a.scratch).wasmCalls,0,'no per-instance multiply bridge crossings');
+});
+
+test('escaped instance loop imports and capture names remain distinct on Wasm and source paths',async()=>{
+  const {api}=await fixture({},true),f=pair(6,api);
+  assert.equal(api.__f3d_instance_update_try_loop,17);
+  assert.equal(api.__f3d_instance_update_array,23);
+  advance(f);
+  assert.equal(api.diagnostics(f.actual.mesh).wasmCalls,1);
+  for(const side of [f.actual,f.expected])side.speeds=side.speeds.slice();
+  advance(f);
+  assert.equal(api.diagnostics(f.actual.mesh).fallbackCalls,1);
 });
 
 test('630 projective matrices fit two pages with cached and changed Euler rotations',()=>{

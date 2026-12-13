@@ -162,9 +162,17 @@ Names and source filenames do not select the implementation. Component
 `+`, `-`, `*` and `/` expressions can use different source axes. Scalar counts,
 the current child-array length, and own numeric control fields on witnessed
 literal objects are guarded at each invocation. The initial domain requires
-the pinned built core or its verified source-module graph, ordinary child arrays, three-argument `Euler.set`,
-and source Euler values reached through witnessed data objects such as the
-original `Object3D.userData`.
+the pinned built core or its verified source-module graph and ordinary child
+arrays. Three-argument `Euler.set` updates can read velocities through witnessed
+data objects such as the original `Object3D.userData`.
+
+Loops over `group.children.length` can also increment or decrement distinct
+rotation axes by numeric literals, as in the TAA, SSAA and clearcoat examples.
+With the original setters and callback, each write replaces all four quaternion
+components before anything can read them. The kernel computes the final
+quaternion once and publishes only the changed angles. Repeated axes or
+intervening observations keep the source loop. A replaced setter or callback
+resumes the source at the first unpublished child, preserving each notification.
 
 Each batch computes Euler results and the pinned `Quaternion.setFromEuler`
 arithmetic for all six rotation orders. The kernel calls the original JavaScript

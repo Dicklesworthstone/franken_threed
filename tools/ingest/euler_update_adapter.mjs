@@ -51,7 +51,7 @@ export function createEulerUpdatePlan(metadata){
   const token=freeze({}),operations=new F64(9);
   for(let i=0;i<9;i++)operations[i]=metadata.operations[i];
   apply(set,plans,[token,{boundField:metadata.boundField,childrenBound:metadata.childrenBound===true,
-    path:freeze(metadata.path),scales:freeze(metadata.scales),operations}]);
+    path:freeze(metadata.path),scales:freeze(metadata.scales),constants:freeze(data(metadata,'constants')),operations}]);
   return token;
 }
 function platform(){return nativeTrig && nativeWasm && matrixNumericPlatformIntact() &&
@@ -142,6 +142,12 @@ function input(group,bound,plan,scale,start){
     let orderIndex=-1;
     for(let j=0;j<root.record.orders.length;j++)if(order.value===root.record.orders[j]){orderIndex=j;break;}
     if(orderIndex<0)return null;
+    state[offset+6]=orderIndex;
+    entries[i]=owner;
+    if(plan.constants){
+      for(let j=0;j<3;j++)state[offset+j+3]=plan.constants[j]??0;
+      continue;
+    }
     let speed=child;
     for(let j=0;j<plan.path.length;j++){
       if(j>0 && !apply(has,dataObjects,[speed]))return null;
@@ -155,8 +161,6 @@ function input(group,bound,plan,scale,start){
       const step=mode==='none'?delta:mode==='multiply'?delta*scale:mode==='divide'?delta/scale:scale*delta;
       state[offset+j+3]=step;
     }
-    state[offset+6]=orderIndex;
-    entries[i]=owner;
   }
   if(workspace)for(let i=0;i<plan.operations.length;i++)workspace.views[1][i]=plan.operations[i];
   return {record:root.record,workspace,state,count,total,entries};
@@ -200,7 +204,8 @@ export function tryEulerUpdateLoop(group,bound,token,scale){
     // the original suffix with all preceding effects visible.
     for(let i=0;i<prepared.entries.length;i++){
       const entry=prepared.entries[i],offset=i*prepared.record.stride;
-      for(let j=0;j<3;j++)entry.rotation[fields[j]]=prepared.state[offset+j];
+      for(let j=0;j<3;j++)if(!plan.constants || plan.constants[j]!==null)
+        entry.rotation[fields[j]]=prepared.state[offset+j];
       for(let j=0;j<4;j++)entry.quaternion[quaternionFields[j]]=prepared.state[offset+3+j];
     }
     stats.wasmCalls++;stats.objects+=prepared.count;stats.lastFailure=null;

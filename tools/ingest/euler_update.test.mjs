@@ -8,6 +8,7 @@ import * as walk from 'acorn-walk';
 import {rollup} from 'rollup';
 import {marchingCubesRollupPlugin} from './marching_cubes_rollup.mjs';
 import {specializeEulerUpdateBase,specializeEulerUpdateLoops} from './euler_update_specialization.mjs';
+import {createEulerUpdatePlan} from './euler_update_adapter.mjs';
 import * as reference from '../../upstream/three.js/build/three.core.js';
 
 const upstream=fileURLToPath(new URL('../../upstream/three.js/',import.meta.url));
@@ -38,6 +39,21 @@ const scaledLoop=`for(let i=0;i<group.children.length;i++){
   child.rotation.set(child.rotation.z+speed.x*dt,child.rotation.y-dt*speed.x,child.rotation.x+speed.z/dt);
 }`;
 const sourceScaled=new Function('group','dt',scaledLoop);
+const axisExamples=['webgl_postprocessing_taa','webgl_postprocessing_ssaa','webgl_materials_physical_clearcoat'].map(name=>{
+  const page=fs.readFileSync(path.join(upstream,'examples',name+'.html'),'utf8');
+  const source=page.match(/<script type="module">([\s\S]*?)<\/script>/)[1];
+  const loops=[];
+  walk.simple(acorn.parse(source,{ecmaVersion:'latest',sourceType:'module'}),{ForStatement(node){
+    const text=source.slice(node.start,node.end);
+    if(text.includes('child.rotation.'))loops.push(text);
+  }});
+  assert.equal(loops.length,1,name);
+  const root=name.endsWith('clearcoat')?'group':'scene';
+  return {name,source,code:'export function '+name+'('+root+'){'+loops[0]+'}'};
+});
+// Run the original bodies as ESM under the same strict semantics as their pages.
+const axisSource=axisExamples.map(example=>example.code).join('\n');
+const axisReference=await import('data:text/javascript;base64,'+Buffer.from(axisSource).toString('base64'));
 async function fixture(options={}){
   const entry='\0euler-update-fixture',plugin=marchingCubesRollupPlugin(options);
   const text='export {Object3D,Group,Mesh,Vector3,Euler,Quaternion,BufferGeometry,MeshBasicMaterial} from '+
@@ -47,7 +63,7 @@ async function fixture(options={}){
     'export function mixed(assembly,bound){'+mixedLoop+'}\n'+
     'export function all(group){'+childrenLoop+'}\n'+
     'export function scaled(group,dt){'+scaledLoop+'}\n'+
-    'export function controls(){return api;}';
+    'export function controls(){return api;}'+axisSource;
   const bundle=await rollup({input:entry,plugins:[{name:'euler-update-fixture',resolveId(id){return id===entry?id:null;},
     load(id){return id===entry?text:null;}},plugin],onwarn(warning,warn){if(warning.code!=='CIRCULAR_DEPENDENCY')warn(warning);}});
   try{
@@ -85,11 +101,33 @@ test('only pinned core arithmetic registers the Euler kernel and the unchanged H
   const source=fs.readFileSync(path.join(upstream,'build/three.core.js'),'utf8');
   assert.equal(specializeEulerUpdateBase(source+'\n// application edit').changed,false);
   assert.equal(specializeEulerUpdateBase(fs.readFileSync(path.join(upstream,'src/core/Object3D.js'),'utf8')).changed,false);
-  assert.equal(compiled.report.compiledModules,1);assert.equal(compiled.report.compiledLoops,4);
+  assert.equal(compiled.report.compiledModules,1);assert.equal(compiled.report.compiledLoops,4+axisExamples.length);
   assert.equal(compiled.report.accelerationClaim,false);
   const kernel=compiled.report.modules.find(record=>record.kind==='pinned-euler-kernel');
   assert.ok(kernel.wasmBytes>0);assert.equal(kernel.bytesPerObject,56);assert.deepEqual(kernel.retainedMath,['cos','sin']);
   assert.equal(specializeEulerUpdateLoops(moduleSource,{runtimeModule:'./runtime.mjs'}).report.compiledLoops,1);
+});
+
+test('pinned per-axis rotation loops publish only the changed angles and preserve the final quaternion',()=>{
+  for(const {name,source} of axisExamples){
+    const {api,actual,expected}=pair(compiled.api,12);
+    for(const root of [actual,expected]){
+      root.children[0].rotation.z=-0;
+      root.children[1].rotation.x=-0;
+      root.children[2].rotation.y=Infinity;
+    }
+    for(let frame=0;frame<2;frame++){
+      api[name](actual);axisReference[name](expected);same(actual,expected);
+    }
+    assert.equal(api.diagnostics(actual).wasmCalls,2,name);
+    assert.equal(specializeEulerUpdateLoops(source,{runtimeModule:'./runtime.mjs'}).report.compiledLoops,1);
+  }
+});
+
+test('velocity plans ignore inherited literal increments',()=>{
+  const metadata=specializeEulerUpdateLoops(moduleSource,{runtimeModule:'./runtime.mjs'}).report.loops[0];
+  Object.setPrototypeOf(metadata,{get constants(){throw new Error('unexpected application getter');}});
+  createEulerUpdatePlan(metadata);
 });
 
 test('4000 source H1 mesh updates fit four Wasm pages and preserve Euler/quaternion identity',()=>{
@@ -102,6 +140,50 @@ test('4000 source H1 mesh updates fit four Wasm pages and preserve Euler/quatern
 });
 
 const fourPageRows=Math.floor((4*65536-9*8)/56);
+
+test('observable setters and duplicate children retain each per-axis update in source order',()=>{
+  const {name}=axisExamples[0],run=axisReference[name];
+  for(const mode of ['setter','duplicate','readonly']){
+    const {api,actual,expected}=pair(),calls=[[],[]];
+    for(const [i,root] of [actual,expected].entries()){
+      const rotation=root.children[1].rotation;
+      if(mode==='duplicate')root.children[2]=root.children[1];
+      if(mode==='readonly')Object.defineProperty(rotation,'_y',{writable:false});
+      if(mode==='setter')Object.defineProperty(rotation,'y',{
+        get(){return this._y;},
+        set(y){calls[i].push([this.x,this.y,root.children[1].quaternion.toArray()]);this._y=y;this._onChangeCallback();},
+      });
+    }
+    if(mode==='readonly'){
+      assert.throws(()=>api[name](actual),TypeError);
+      assert.throws(()=>run(expected),TypeError);
+    }else{api[name](actual);run(expected);}
+    same(actual,expected);assert.deepEqual(calls[0],calls[1]);
+    assert.equal(api.diagnostics(actual).fallbackCalls,1);
+  }
+});
+
+test('a throwing second axis callback sees both intermediate rotations after one committed chunk',()=>{
+  const {name}=axisExamples[0],{api,actual,expected}=pair(compiled.api,fourPageRows+2),calls=[[],[]];
+  for(const [i,root] of [actual,expected].entries()){
+    const child=root.children[fourPageRows],notify=child.rotation._onChangeCallback;
+    child.rotation._onChange(()=>{
+      notify();
+      calls[i].push([root.children[0].rotation.x,child.rotation.toArray(),child.quaternion.toArray()]);
+      if(calls[i].length===2)throw new Error('second axis');
+    });
+  }
+  assert.throws(()=>api[name](actual),/second axis/);assert.throws(()=>axisReference[name](expected),/second axis/);
+  same(actual,expected);assert.deepEqual(calls[0],calls[1]);
+  assert.deepEqual(api.diagnostics(actual),{wasmCalls:1,objects:fourPageRows,fallbackCalls:1,lastFailure:'EULER_UPDATE_GUARD'});
+});
+
+test('repeated axes, computed increments and intervening observations retain their original loops',()=>{
+  for(const body of ['m.rotation.x+=1;m.rotation.x-=2;', 'm.rotation.y+=step();', 'm.rotation.x+=1;read(m);m.rotation.z-=2;']){
+    const source='function frame(g){for(let i=0;i<g.children.length;i++){const m=g.children[i];'+body+'}}';
+    assert.equal(specializeEulerUpdateLoops(source,{runtimeModule:'./runtime.mjs'}).changed,false);
+  }
+});
 
 test('H1 rows beyond the memory limit run in order across shared workspaces',()=>{
   const f=pair(compiled.api,fourPageRows+3);
