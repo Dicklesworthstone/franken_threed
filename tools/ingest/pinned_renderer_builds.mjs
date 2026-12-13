@@ -41,6 +41,8 @@ export function createCoreLoaderBuildCheck(readHash, resolveImport) {
   }
   // A project-local addon must use the same pinned FileLoader as the host
   // hooks. Check each import in its own scope, including import-map redirects.
+  ownsLoaders.gui = id => id.startsWith('file:') && new URL(id).pathname.endsWith('/examples/jsm/libs/lil-gui.module.min.js') &&
+    readHash(id) === 'sha256:5e31e7fc4d3a1268550b948463eabe06c7a6c03c158ccb99c78616d2c9682518';
   const addons = new Map();
   ownsLoaders.addon = id => {
     if (!id?.startsWith('file:')) return null;

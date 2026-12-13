@@ -1353,6 +1353,10 @@ test("installed loader discovery checks helper contents and importer-specific re
   const resolve = (id, specifier) => builds.get(specifier) ?? new URL(specifier, id).href;
   const hash = id => "sha256:" + createHash("sha256").update(fs.readFileSync(new URL(id))).digest("hex");
   const check = createCoreLoaderBuildCheck(hash, resolve);
+  const gui = new URL("../examples/jsm/libs/lil-gui.module.min.js", core).href;
+  assert.equal(check.gui(gui), true);
+  assert.equal(createCoreLoaderBuildCheck(() => "changed", resolve).gui(gui), false);
+  assert.equal(check.gui(gui.replace("lil-gui", "foreign")), false);
   const loaders = ["DRACOLoader","KTX2Loader","RGBELoader","HDRCubeTextureLoader","FBXLoader","ColladaLoader","KMZLoader",
     "NRRDLoader","TIFFLoader","VRMLLoader","GaussianSplatPLYLoader","SPLATLoader","SPZLoader","KSPLATLoader",
     "USDLoader","USDZLoader","MaterialXLoader"];

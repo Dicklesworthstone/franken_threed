@@ -93,6 +93,43 @@ test("unknown callers and mutable parameters keep the entire helper on the host 
   ]) assert.deepEqual(urls(code), [], code);
 });
 
+test("r186 GUI controls retain every original model and SVG choice", async () => {
+  for (const [name, count, type] of [["webgl_loader_pdb",17,"pdb"], ["css3d_molecules",17,"pdb"],
+    ["webgl_loader_svg",35,"svg"]]) {
+    const html = await fs.promises.readFile(new URL(`examples/${name}.html`, rootUrl), "utf8");
+    const code = html.match(/<script type="module">([\s\S]*?)<\/script>/)[1];
+    const requests = discover(code, {resolveModule: specifier => specifier === "three" ? coreUrl :
+      specifier.replace("three/addons/", rootUrl + "examples/jsm/")});
+    // The CSS3D menu also contains a commented-out diamond.pdb entry.
+    const tokens = [];
+    parse(code, {ecmaVersion: "latest", sourceType: "module", onToken: tokens});
+    const choices = new Set(tokens.filter(t => t.type.label === "string" && t.value.endsWith("." + type))
+      .map(({value}) => type === "pdb" ? "models/pdb/" + value : value));
+    assert.equal(choices.size, count, name);
+    assert.deepEqual(new Set(requests.map(({url}) => url)), choices, name);
+  }
+});
+
+test("private GUI choices include startup and callback values but exclude escaped or changed controls", () => {
+  const source = `import {FileLoader} from 'three';
+    import {GUI as Menu} from '${rootUrl}examples/jsm/libs/lil-gui.module.min.js';
+    const options = {A:'a.txt', B:'b.txt?x=1#part'}, state = {path:'start.txt'};
+    const gui = new Menu();
+    function load(path){ new FileLoader().load('files/' + path); }
+    load(state.path);
+    gui.add(state,'path',options).name('File').onChange(load);`;
+  assert.deepEqual(discover(source).map(({url}) => url),
+    ["files/start.txt","files/a.txt","files/b.txt?x=1#part"]);
+  for (const extra of ["gui.add = custom;", "change(gui);", "change(state);", "state.path = dynamic;",
+    "options.A = other;", "publish(options);", "Menu.prototype.add = custom;", "load(dynamic);",
+    "gui.add(state,'path',other);", "export {state};"])
+    assert.deepEqual(discover(source + extra), [], extra);
+  for (const variant of [source.replace("lil-gui.module.min.js","different.js"),
+    source.replace("A:'a.txt'","get A(){return run();}"), source.replace("B:'b.txt?x=1#part'","B:runtime"),
+    source.replace("options).name", "options).other")])
+    assert.deepEqual(discover(variant), []);
+});
+
 test("follows named constructor aliases, finite string choices, templates and straight-line loader settings", () => {
   const requests = discover(`import { FileLoader as SourceLoader } from 'three';
     const Loader = SourceLoader;

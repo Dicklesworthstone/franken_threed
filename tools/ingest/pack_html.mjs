@@ -348,6 +348,26 @@ export function packHtml(
     if (!csp.has(directive)) csp.set(directive, new Set());
     csp.get(directive).add(value);
   }
+  function inlineStyleAttribute(value) {
+    if (!value) return;
+    usesSource("style-src-attr", "'unsafe-hashes'");
+    usesSource("style-src-attr", cspHash(value));
+  }
+  // SVGLoader reads CSS from a DOMParser document under the page's CSP.
+  // Hash the decoded XML values without reserializing the source model.
+  function svgStyles(bytes) {
+    const xml = new TextDecoder().decode(bytes).replace(/\r\n?/g, "\n");
+    for (const tag of htmlContextTags(xml)) {
+      if (tag.closing || tag.comment) continue;
+      const style = attributes(tag.attributes).style;
+      if (style) inlineStyleAttribute(entities(style.replace(/[\t\n]/g, " ")));
+      if (tag.rawName === "style" && tag.body) {
+        const cssText = tag.body.split(/(<!\[CDATA\[[\s\S]*?\]\]>)/g)
+          .map((part, i) => i % 2 ? part.slice(9, -3) : entities(part)).join("");
+        usesSource("style-src", cspHash(cssText));
+      }
+    }
+  }
   function usesAssetSource(mime, raw = false) {
     if (raw || mime === "application/wasm") usesSource("connect-src", "data:");
     if (mime === "application/wasm") usesSource("script-src", "'wasm-unsafe-eval'");
@@ -870,6 +890,7 @@ export function packHtml(
           const bytes = Buffer.byteLength(url.slice(header[0].length), "base64") * uses;
           if (url.startsWith("data:application/wasm;")) decodedWasmAssetBytes += bytes;
           else decodedLoaderAssetBytes += bytes;
+          if (url.startsWith("data:image/svg+xml;")) svgStyles(Buffer.from(url.slice(header[0].length), "base64"));
         }
         embeddedSource(url, true);
         if (/^data:image\//i.test(url)) usesSource("img-src", "data:");
@@ -1683,10 +1704,7 @@ export function packHtml(
     if (attrs.style !== undefined) {
       changes.style = css(get("style"), base);
       // CSP sees the decoded attribute, including any newly embedded URLs.
-      if (changes.style) {
-        usesSource("style-src-attr", "'unsafe-hashes'");
-        usesSource("style-src-attr", cspHash(changes.style));
-      }
+      inlineStyleAttribute(changes.style);
     }
     if (Object.keys(changes).length || changedBody) {
       const open = `<${tag.rawName}${replaceAttributes(raw, changes)}>`;
