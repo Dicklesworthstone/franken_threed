@@ -308,7 +308,8 @@ const FLAGSHIPS = {
     settleMs: 1600,
     onDemand: false,
     isWebGPU: true,
-    maxMae: 4.0,
+    // Accumulates sprite.userData.rotation += 0.1 * (i / l) per rAF frame (independent of Date.now()).
+    maxMae: 8.0,
   },
 };
 
