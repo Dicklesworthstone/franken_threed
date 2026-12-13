@@ -179,6 +179,26 @@ test('native viewport inheritance, DPR and target depth ranges follow the source
     [1, 2, 20, 15, 0, 1], [1, 2, 20, 15, 0, 1]]);
 });
 
+test('queued target depths are captured before scene callbacks, including inherited child viewports', async t => {
+  const f = fixture(t); f.mesh(); await f.renderer.init();
+  const target = new T.RenderTarget(60, 40); t.after(() => target.dispose());
+  f.renderer.setRenderTarget(target);
+  f.camera.cameras[1].viewport = undefined;
+  target.viewport.minDepth = .25;
+  f.scene.onBeforeRender = () => {
+    target.viewport.minDepth = 0;
+    target.viewport.maxDepth = .75;
+  };
+  f.renderer.render(f.scene, f.camera);
+  f.renderer.render(f.scene, f.camera);
+  target.viewport.maxDepth = 1;
+  await drain(f.renderer);
+  assert.deepEqual(viewports(f.device), [
+    [0, 0, 30, 40, .25, 1], [0, 0, 30, 40, .25, 1],
+    [0, 0, 30, 40, 0, .75], [0, 0, 30, 40, 0, .75],
+  ]);
+});
+
 test('camera count changes rebuild source array layouts without invalidating queued packets', async t => {
   const f = fixture(t); f.mesh().frustumCulled = false;
   await f.renderer.init(); f.renderer.render(f.scene, f.camera);

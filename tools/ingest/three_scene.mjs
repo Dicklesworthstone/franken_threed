@@ -633,7 +633,11 @@ export async function createGpuThreeScene(device,scene,{
         }
         history.used.set(size,index+1);
         const snapshot={texture,buffer,bytesPerRow,width:shape.width,height:shape.height,sourceVersion:binding.sourceVersion};
-        encoder??=device.createCommandEncoder({label:'f3d-program-batch-capture'});
+        if(!encoder){
+          encoder=device.createCommandEncoder({label:'f3d-program-batch-capture'});
+          if(typeof encoder.copyTextureToBuffer!=='function'||typeof encoder.copyBufferToTexture!=='function')
+            fail('CAMERA','BatchedMesh per-view indirect texture histories require both GPU texture copy directions');
+        }
         encoder.copyTextureToBuffer({texture},{buffer,bytesPerRow,rowsPerImage:shape.height},[shape.width,shape.height,1]);
         history.latest.set(texture,snapshot);return snapshot;
       });

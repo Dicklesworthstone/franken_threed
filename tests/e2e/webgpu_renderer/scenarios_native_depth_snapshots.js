@@ -9,7 +9,7 @@ function depthColor(T, image) {
   return T.TSL.vec3(d, d.mul(.3), T.TSL.oneMinus(d));
 }
 
-function viewport(T, renderer, {samples = 0, arrayCamera = false} = {}) {
+function viewport(T, renderer, {samples = 0, arrayCamera = false, varyDepth = false} = {}) {
   const result = stage(T), {scene} = result;
   const target = renderer.getRenderTarget(); target.samples = samples; renderer.setRenderTarget(target);
   if (arrayCamera) {
@@ -32,6 +32,10 @@ function viewport(T, renderer, {samples = 0, arrayCamera = false} = {}) {
     if (args[0] === scene) {
       frame++; prefix.position.x = -.6 + .035 * frame;
       prefix.rotation.y = frame * .025;
+      if (varyDepth) {
+        target.viewport.minDepth = frame % 2 ? .25 : 0;
+        target.viewport.maxDepth = frame % 2 ? 1 : .75;
+      }
     }
     return render(...args);
   };
@@ -66,6 +70,7 @@ export const nativeDepthSnapshotScenarios = {
   native_viewport_depth: (T, renderer) => viewport(T, renderer),
   native_viewport_depth_msaa: (T, renderer) => viewport(T, renderer, {samples: 4}),
   native_viewport_depth_array_camera: (T, renderer) => viewport(T, renderer, {arrayCamera: true}),
+  native_viewport_depth_array_ranges: (T, renderer) => viewport(T, renderer, {arrayCamera: true, varyDepth: true}),
   native_public_depth_mips: (T, renderer) => publicMipDepth(T, renderer),
   native_public_depth_mip_stencil: (T, renderer) => publicMipDepth(T, renderer, true),
 

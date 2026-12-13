@@ -722,6 +722,13 @@ test(`${kind} converted selections outside the source private image fail before 
   target.texture.mipmaps = [{}, {}]; t.after(() => target.dispose());
   f.renderer.setOutputRenderTarget(target); await f.renderer.init();
   const textureCount = f.device.textures.length;
+  if (kind === 'cube') {
+    // A shared private depth image rejects the mip at selection time.
+    // Give each face its own depth so render() reaches the output check.
+    assert.throws(() => f.renderer.setRenderTarget(target, 0, 1), {code: 'THREE_TARGET_MIP'});
+    assert.equal(f.renderer.getRenderTarget(), null);
+    target.useArrayDepthTexture = true;
+  }
   for (const [slice, mip] of kind === 'cube' ? [[1, 0], [0, 1]] : [[0, 1]]) {
     f.renderer.setRenderTarget(target, slice, mip);
     assert.throws(() => f.renderer.render(f.scene, f.camera), {code: 'F3D_RENDERER_UNSUPPORTED'});

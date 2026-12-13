@@ -104,6 +104,12 @@ const MAX_MATERIAL_CAPTURE_VALUES = 1024 * 1024;
 const SOURCE_RENDERER_CONSTRUCTORS = new WeakMap();
 const ordinaryHasInstance = Function.prototype[Symbol.hasInstance];
 
+// r186 reads the depth range from the selected viewport. Vector4.clone()
+// copies only xyzw, so snapshot these extra fields before scene callbacks.
+function targetViewportDepth({minDepth = 0, maxDepth = 1}) {
+  return [minDepth, maxDepth];
+}
+
 // Make this choice at construction, before inspecting source options or owning
 // a canvas. The retained constructor keeps its own device/fallback semantics.
 // Adapter or device-request failures after native construction do not authorize
@@ -1384,7 +1390,8 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       if (webglMip && (![vx, vy, vw, vh].every(Number.isFinite) || vx < 0 || vy < 0 || vw < 0 || vh < 0 ||
           vx + vw > bufferWidth || vy + vh > bufferHeight))
         fail('UNSUPPORTED', 'WebGL mip rendering requires a viewport inside the selected mip extent');
-      const [minDepth, maxDepth] = rasterState?.depth ?? (target ? [0, 1] : this._viewportDepth);
+      const [minDepth, maxDepth] = rasterState?.depth ?? (!target ? this._viewportDepth :
+        this._shaderEncodedOutput ? [0, 1] : targetViewportDepth(v));
       if (vx !== 0 || vy !== 0 || vw !== bufferWidth || vh !== bufferHeight || minDepth !== 0 || maxDepth !== 1)
         frame.viewport = [vx, vy, vw, vh, minDepth, maxDepth];
       if (rasterState?.scissorTest ?? (target ? target.scissorTest : this._scissorTest)) {
@@ -1836,12 +1843,13 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
         this._updateNativeMatrices(lifecycle.root, camera);
         // Source viewport/scissor and the global clipping view precede the
         // scene callback. Its material, background and list edits come later.
+        const viewport = callbackTarget?.viewport ?? this._viewport;
         lifecycle.rasterState = {
-          viewport: (callbackTarget?.viewport ?? this._viewport).clone(),
+          viewport: viewport.clone(),
           scissor: (callbackTarget?.scissor ?? this._scissor).clone(),
           scissorTest: callbackTarget?.scissorTest ?? this._scissorTest,
           pixelRatio: callbackTarget ? 1 : this._pixelRatio,
-          depth: callbackTarget ? [0, 1] : this._viewportDepth.slice(),
+          depth: callbackTarget ? targetViewportDepth(viewport) : this._viewportDepth.slice(),
           // Default render-context extents precede the callback, but target
           // textures are updated afterward and may have been resized by it.
           bufferSize: callbackTarget ? null : this._bufferSize(),

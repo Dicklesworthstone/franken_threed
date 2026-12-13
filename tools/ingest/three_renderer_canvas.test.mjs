@@ -512,6 +512,19 @@ test('waitForGPU reports an already settled preparation failure after its canvas
   assert.equal(f.main.counts.unconfigure, 0);
 });
 
+test('an immediate native depth copy propagates a synchronous allocation failure', async t => {
+  const f = fixture(t), r = f.renderer, failure = new Error('target allocation rejected');
+  const source = new T.RenderTarget(8, 8, {depthTexture: new T.DepthTexture(8, 8)});
+  const destination = new T.RenderTarget(8, 8, {depthTexture: new T.DepthTexture(8, 8)});
+  t.after(() => { source.dispose(); destination.dispose(); });
+  await r.init();
+  const createTexture = f.device.createTexture;
+  f.device.createTexture = () => { throw failure; };
+  assert.throws(() => r.copyTextureToTexture(source.depthTexture, destination.depthTexture), error => error === failure);
+  f.device.createTexture = createTexture;
+  assert.equal(r._pending.length, 0); assert.equal(r._transfers.pendingRequests, 0);
+});
+
 for (const alreadyWaiting of [false, true])
   test(`waitForGPU reports a failed source-void depth transfer (${alreadyWaiting ? 'active' : 'later'} wait)`, async t => {
     const f = fixture(t), r = f.renderer, failure = new Error('target allocation rejected');
@@ -519,11 +532,18 @@ for (const alreadyWaiting of [false, true])
     const destination = new T.RenderTarget(8, 8, {depthTexture: new T.DepthTexture(8, 8)});
     t.after(() => { source.dispose(); destination.dispose(); });
     await r.init();
+    // Occupy the queue with real preparation. An idle copy would allocate
+    // synchronously and never exercise the deferred error owner.
+    f.quad.render(r); assert.ok(r._drain);
     const waiting = alreadyWaiting ? r.waitForGPU() : null;
     const rejected = waiting ? assert.rejects(waiting, error => error === failure) : null;
     const createTexture = f.device.createTexture;
-    f.device.createTexture = () => { throw failure; };
+    f.device.createTexture = desc => {
+      if ((desc.size.width ?? desc.size[0]) === 8) throw failure;
+      return createTexture(desc);
+    };
     assert.equal(r.copyTextureToTexture(source.depthTexture, destination.depthTexture), undefined, 'source method remains void');
+    await drain(r);
     await new Promise(resolve => setImmediate(resolve));
     f.device.createTexture = createTexture;
     source.dispose(); destination.dispose();

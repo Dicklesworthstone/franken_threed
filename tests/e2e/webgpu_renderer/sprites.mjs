@@ -1,7 +1,7 @@
 // Real WebGPU comparison of authored source billboards and compute particles.
 // CHROMIUM_PATH=/path/to/chromium PLAYWRIGHT_MODULE_DIR=/path/to/node_modules/ \
 //   node tests/e2e/webgpu_renderer/sprites.mjs [scenario...]
-// Uses the same offscreen source/candidate seam as fog.mjs. Software GPU
+// Uses the same offscreen source/candidate seam as fog.mjs. Pixel
 // correctness evidence only; this does not test automatic construction routing.
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
@@ -56,7 +56,8 @@ await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 async function capture(mode, name) {
   const browser = await chromium.launch({headless: true,
     executablePath: process.env.CHROMIUM_PATH ?? '/opt/pw-browsers/chromium',
-    args: ['--no-sandbox', '--no-zygote', '--single-process', '--renderer-process-limit=1', '--in-process-gpu',
+    args: process.platform === 'darwin' ? ['--enable-unsafe-webgpu', '--ignore-gpu-blocklist', '--use-angle=metal'] :
+      ['--no-sandbox', '--no-zygote', '--single-process', '--renderer-process-limit=1', '--in-process-gpu',
       '--enable-unsafe-webgpu', '--enable-features=Vulkan', '--use-vulkan=swiftshader',
       '--use-angle=swiftshader', '--enable-unsafe-swiftshader']});
   try {

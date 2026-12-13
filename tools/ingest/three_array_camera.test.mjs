@@ -35,16 +35,18 @@ function deviceFixture() {
   };
   return d;
 }
-function fixture(options = {}, Class = Renderer) {
+function fixture(options = {}, Class = Renderer, converted = false) {
   const device = deviceFixture(); let configured, acquisitions = 0;
   const canvas = {width: 60, height: 40, style: {}, getContext: () => ({
     configure(d) { configured = d; }, unconfigure() {}, getCurrentTexture() {
       acquisitions++;
-      return device.createTexture({size: [canvas.width, canvas.height], format: configured.format, usage: 16});
+      return device.createTexture({size: [canvas.width, canvas.height], format: configured.format, usage: 16, swapchain: true});
     },
   })};
   const renderer = new Class({canvas, device, ...options});
   renderer.setSize(60, 40, false);
+  // Isolate the scene draws. The default sRGB path also submits an output quad.
+  if (Class === Renderer && !converted) renderer.outputColorSpace = T.LinearSRGBColorSpace;
   return {renderer, device, canvas, acquired: () => acquisitions};
 }
 function cameras() {
@@ -87,6 +89,34 @@ test('ArrayCamera submits objects then views, with one clear and immutable child
   assert.ok(drawPasses(h.device).every(p => p.desc.colorAttachments[0].loadOp === 'load'));
   assert.equal(h.acquired(), 1); assert.equal(h.renderer.info.f3d.presentedRenders, 1);
   assert.equal(h.renderer.info.render.drawCalls, 4); assert.equal(h.renderer.info.f3d.nativeDrawCalls, 4);
+});
+
+test('default sRGB output converts the two child views once after resolving their shared target', async t => {
+  const h = fixture({antialias: true}, Renderer, true), scene = new T.Scene(), camera = cameras();
+  t.after(() => h.renderer.dispose());
+  h.renderer.setPixelRatio(2); h.renderer.setViewport(0, 0, 60, 40, .2, .8);
+  const red = mesh(scene, 0xff0000, 1), blue = mesh(scene, 0x0000ff, 2);
+  await h.renderer.compileAsync(scene, camera); h.renderer.render(scene, camera); await flush(h.renderer);
+  const draws = snapshots(h.device), passes = drawPasses(h.device);
+  assert.equal(draws.length, 5);
+  assert.deepEqual(draws.slice(0, 4).map(color), [[1, 0, 0], [1, 0, 0], [0, 0, 1], [0, 0, 1]]);
+  for (let i = 0; i < 4; i++)
+    assert.deepEqual(packet(draws[i]).slice(0, 16), matrix(camera.cameras[i % 2], i < 2 ? red : blue));
+  // The r186 working target copies xyzw from the canvas. The canvas keeps
+  // its own depth range for the final output quad.
+  assert.deepEqual(passes.map(p => p.viewport), [
+    [0, 0, 60, 80, 0, 1], [60, 0, 60, 80, 0, 1],
+    [0, 0, 60, 80, 0, 1], [60, 0, 60, 80, 0, 1], [0, 0, 120, 80, .2, .8],
+  ]);
+  const attachments = passes.map(p => p.desc.colorAttachments[0]);
+  assert.ok(attachments.slice(0, 4).every(a => a.view.texture.sampleCount === 4 && !a.view.texture.swapchain));
+  const resolved = h.device.passes.at(-2).desc.colorAttachments[0].resolveTarget.texture;
+  assert.equal(resolved.sampleCount, 1);
+  const sampled = [...draws.at(-1).groups.values()].flatMap(({group}) => group.entries)
+    .map(entry => entry.resource?.texture).filter(Boolean);
+  assert.equal(sampled.length, 1); assert.equal(sampled[0], resolved);
+  assert.equal(attachments.at(-1).view.texture.swapchain, true);
+  assert.equal(h.acquired(), 1); assert.equal(h.renderer.info.render.drawCalls, 5);
 });
 
 test('the parent filters layers and sorts one union-frustum list; children only filter its draws', async t => {
@@ -134,10 +164,15 @@ test('canvas child viewports use DPR and depth range; render-target viewports re
   await h.renderer.compileAsync(scene, camera); h.renderer.render(scene, camera);
   assert.deepEqual(drawPasses(h.device).map(p => p.viewport), [[2, 4, 41, 31, .2, .8], [60, 20, 50, 50, .2, .8]]);
   const target = new T.RenderTarget(100, 70); h.renderer.setRenderTarget(target);
+  t.after(() => target.dispose());
   await h.renderer.compileAsync(scene, camera); const offset = h.device.passes.length; h.renderer.render(scene, camera);
   assert.deepEqual(h.device.passes.slice(offset).filter(p => p.draws.length).map(p => p.viewport),
     [[1, 2, 20, 15, 0, 1], [30, 10, 25, 25, 0, 1]]);
   assert.deepEqual(h.renderer.getViewport(new T.Vector4()).toArray(), [0, 0, 60, 40]);
+  target.viewport.minDepth = .125; target.viewport.maxDepth = .875;
+  const next = h.device.passes.length; h.renderer.render(scene, camera);
+  assert.deepEqual(h.device.passes.slice(next).filter(p => p.draws.length).map(p => p.viewport),
+    [[1, 2, 20, 15, .125, .875], [30, 10, 25, 25, .125, .875]]);
 });
 
 test('deferred renders retain call-time child identities, matrices, layers, and viewports', async t => {
@@ -172,8 +207,11 @@ test('public camera updates match pinned Renderer; child world transforms and ob
   camera.updateMatrixWorld = function(...args) { parentUpdates++; return updateParent.apply(this, args); };
   for (const c of camera.cameras) { const original = c.updateMatrixWorld; c.updateMatrixWorld = function(...args) { childUpdates++; return original.apply(this, args); }; }
   object.modelViewMatrix.elements[12] = 123; object.normalMatrix.elements[0] = 456;
-  await h.renderer.compileAsync(scene, camera); assert.equal(sceneUpdates, 0); h.renderer.render(scene, camera);
-  assert.equal(sceneUpdates, 1); assert.equal(parentUpdates, 1); assert.equal(childUpdates, 0);
+  // Both Renderer.compileAsync and render update the scene and parent camera.
+  await h.renderer.compileAsync(scene, camera);
+  assert.deepEqual([sceneUpdates, parentUpdates, childUpdates], [1, 1, 0]);
+  h.renderer.render(scene, camera);
+  assert.deepEqual([sceneUpdates, parentUpdates, childUpdates], [2, 2, 0]);
   for (const [a, b] of [[camera, expected], ...camera.cameras.map((c, i) => [c, expected.cameras[i]])]) {
     assert.equal(a.coordinateSystem, b.coordinateSystem); assert.deepEqual(a.projectionMatrix.elements, b.projectionMatrix.elements);
     assert.deepEqual(a.matrixWorldInverse.elements, b.matrixWorldInverse.elements);
@@ -257,14 +295,19 @@ test('empty arrays honor clears and the pinned non-culled parent-camera fallback
   camera.position.z = 4; const object = mesh(scene, 0xff0000, 0);
   await h.renderer.compileAsync(scene, camera); h.renderer.render(scene, camera);
   assert.equal(snapshots(h.device).length, 0); assert.equal(h.device.passes.length, 1);
-  object.frustumCulled = false; h.renderer.render(scene, camera); assert.equal(snapshots(h.device).length, 1);
+  object.frustumCulled = false; h.renderer.render(scene, camera); await flush(h.renderer);
+  assert.equal(snapshots(h.device).length, 1);
+  assert.deepEqual(packet(snapshots(h.device)[0]).slice(0, 16), matrix(camera, object));
 });
 
-test('native callback admission stays explicit while empty WebGL ArrayCamera can clear', async t => {
+test('native callbacks see the parent once per object and empty WebGL ArrayCamera can clear', async t => {
   const h = fixture(), scene = new T.Scene(), camera = cameras(); t.after(() => h.renderer.dispose());
-  let callbacks = 0; mesh(scene, 0xff0000, 0).onBeforeRender = () => callbacks++;
-  await assert.rejects(h.renderer.compileAsync(scene, camera), {code: 'THREE_SCENE_HOOK'});
-  assert.equal(callbacks, 0); assert.equal(h.device.submissions.length, 0);
+  const callbacks = [], object = mesh(scene, 0xff0000, 0);
+  object.onBeforeRender = (_r, _s, view) => callbacks.push(view);
+  await h.renderer.compileAsync(scene, camera);
+  assert.deepEqual(callbacks, [camera]); assert.equal(h.device.submissions.length, 0);
+  h.renderer.render(scene, camera); await flush(h.renderer);
+  assert.deepEqual(callbacks, [camera, camera]); assert.equal(snapshots(h.device).length, 2);
   const gl = fixture({}, createWebGLRendererClass(T)); t.after(() => gl.renderer.dispose()); await gl.renderer.init();
   gl.renderer.render(new T.Scene(), cameras()); await gl.renderer.waitForGPU();
   assert.equal(snapshots(gl.device).length, 0); assert.equal(gl.acquired(), 1);
