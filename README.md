@@ -101,8 +101,9 @@ acceleration. Renderer substitution requires `--route-webgpu-renderer` or
 for a networked JavaScript module that needs Node package resolution.
 
 For packed pages, `application.single_html.outputBytes` gives the file size.
-`blobModules` counts large modules, Base64 bytes, decoded bytes and chunks.
-The Blob loader reuses one 65,535-byte buffer across all large modules.
+`blobModules` counts large modules, Base64 bytes, optional UTF-8 text bytes,
+decoded bytes and chunks. Text chunks go directly into Blobs. When Base64
+is needed, the loader reuses one 65,535-byte decode buffer.
 The MarchingCubes Wasm adapter also decodes at most 65,535 bytes per call.
 `startupMemory.estimatedPeakPayloadBytes` models simultaneous retention of
 packed text, decoded resources and decoder scratch space. The

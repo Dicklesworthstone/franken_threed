@@ -10,6 +10,7 @@
  * the ordinary multi-file application is never changed or removed.
  */
 
+import { isUtf8 } from "node:buffer";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -50,21 +51,50 @@ const LARGE_MODULE_BYTES = 512 * 1024;
 // Match f3d-assets' 64 KiB raw bound. Align to whole Base64 groups so
 // padding occurs only in the final chunk.
 const MODULE_CHUNK_BYTES = Math.floor(65536 / 3) * 3;
-const scriptJson = value => JSON.stringify(value).replace(/</g, "\\u003c");
+// Standalone files can open with a legacy document encoding. Escape UTF-16
+// code units separately so even surrogate pairs round-trip through ASCII.
+const scriptJson = value => JSON.stringify(value).replace(/[<\u0080-\uffff]/g,
+  unit => "\\u" + unit.charCodeAt(0).toString(16).padStart(4, "0"));
 const cspHash = body => "'sha256-" + createHash("sha256").update(body.replace(/\r\n?/g, "\n")).digest("base64") + "'";
+
+// String Blob parts are UTF-8 encoded independently. A split code point would
+// become replacement characters, so retain the byte path for that module.
+function compactTextChunks(bytes) {
+  const chunks = [];
+  // Both representations pay for the same JSON quotes and commas.
+  let remaining = 4 * Math.ceil(bytes.length / 3) - ",true".length;
+  for (let start = 0; start < bytes.length; start += MODULE_CHUNK_BYTES) {
+    const part = bytes.subarray(start, start + MODULE_CHUNK_BYTES);
+    if (!isUtf8(part)) return null;
+    const value = part.toString("utf8");
+    remaining -= scriptJson(value).length - 2;
+    if (remaining <= 0) return null;
+    chunks.push(value);
+  }
+  return chunks;
+}
 
 // Serialized into standalone HTML. Each source identity receives its own
 // document-lifetime URL, shared by imports, module scripts and preloads.
 function installModuleBlobs(entries, modules, chunkBytes) {
   const imports = Object.fromEntries(entries);
-  const scratch = new Uint8Array(chunkBytes);
-  for (const [keys, mime, size, chunks] of modules) {
+  let scratch;
+  for (const [keys, mime, size, chunks, utf8] of modules) {
     const parts = [];
     let offset = 0;
     for (let i = 0; i < chunks.length; i++) {
       const length = Math.min(size - offset, chunkBytes);
+      if (utf8) {
+        const part = new Blob([chunks[i]]);
+        if (length <= 0 || part.size !== length) throw new Error("Invalid packed module chunk");
+        parts.push(part);
+        chunks[i] = null;
+        offset += length;
+        continue;
+      }
       if (length <= 0 || chunks[i].length !== Math.ceil(length / 3) * 4)
         throw new Error("Invalid packed module chunk");
+      scratch ??= new Uint8Array(chunkBytes);
       if (typeof scratch.setFromBase64 === "function") {
         const {read, written} = scratch.setFromBase64(chunks[i]);
         if (read !== chunks[i].length || written !== length) throw new Error("Invalid packed module chunk");
@@ -1420,9 +1450,13 @@ export function packHtml(
     const bytes = Buffer.from(record.source);
     record.byteLength = bytes.length;
     if (bytes.length >= LARGE_MODULE_BYTES) {
-      record.chunks = [];
-      for (let start = 0; start < bytes.length; start += MODULE_CHUNK_BYTES)
-        record.chunks.push(bytes.toString("base64", start, start + MODULE_CHUNK_BYTES));
+      record.chunks = typeof record.source === "string" && compactTextChunks(bytes);
+      if (record.chunks) record.utf8 = true;
+      else {
+        record.chunks = [];
+        for (let start = 0; start < bytes.length; start += MODULE_CHUNK_BYTES)
+          record.chunks.push(bytes.toString("base64", start, start + MODULE_CHUNK_BYTES));
+      }
     } else record.data = dataUrl(bytes, record.mime) + "#" + record.key.slice("f3d-packed/".length);
     return record;
   }
@@ -1664,22 +1698,29 @@ export function packHtml(
   // Emit one map before executable code. All identities are now known; circular
   // modules refer to stable keys, never recursively nested data URLs.
   const map = Object.create(null), blobs = [];
-  let decodedBytes = 0, base64Bytes = 0, chunkCount = 0;
+  let decodedBytes = 0, base64Bytes = 0, textBytes = 0, textUnits = 0, chunkCount = 0;
   let moduleBytes = 0, moduleSourceUtf16Bytes = 0;
   for (const record of modules.values()) {
     moduleBytes += record.byteLength;
     if (typeof record.source === "string") moduleSourceUtf16Bytes += 2 * record.source.length;
     const keys = [record.key, ...(record.urlKey ? [record.urlKey] : []), ...(publicKeys.get(record) ?? [])];
     if (record.chunks) {
-      blobs.push([keys, record.mime, record.byteLength, record.chunks]);
+      const entry = [keys, record.mime, record.byteLength, record.chunks];
+      if (record.utf8) {
+        entry.push(true);
+        textBytes += record.byteLength;
+        textUnits += record.source.length;
+      } else {
+        for (const chunk of record.chunks) base64Bytes += chunk.length;
+      }
+      blobs.push(entry);
       decodedBytes += record.byteLength;
       chunkCount += record.chunks.length;
-      for (const chunk of record.chunks) base64Bytes += chunk.length;
     } else {
       // A direct script/preload already carries its data URL. Keep the compact
       // module index for small pages, but avoid a large duplicate payload.
       // Decide after traversal: even a late back-edge may need the bare key.
-      const duplicate = !record.importedByKey && record.data.length * 2 >= LARGE_MODULE_BYTES;
+      const duplicate = !record.importedByKey && record.data.length >= MODULE_CHUNK_BYTES;
       for (const key of keys) {
         if (!duplicate || key !== record.key) map[key] = record.data;
       }
@@ -1757,10 +1798,10 @@ export function packHtml(
     workerScriptBytes += Buffer.byteLength(source);
     if (typeof source === "string") workerSourceUtf16Bytes += 2 * source.length;
   }
-  const decodeScratchBytes = blobs.length ? MODULE_CHUNK_BYTES : 0;
+  const decodeScratchBytes = base64Bytes ? MODULE_CHUNK_BYTES : 0;
   const payload = {
     documentUtf16Bytes: 2 * output.length, inlineSourceUtf16Bytes, moduleSourceUtf16Bytes,
-    blobBase64Utf16Bytes: 2 * base64Bytes, decodedModuleBytes: moduleBytes,
+    blobBase64Utf16Bytes: 2 * base64Bytes, blobTextUtf16Bytes: 2 * textUnits, decodedModuleBytes: moduleBytes,
     classicScriptBytes, classicSourceUtf16Bytes, workerScriptBytes, workerSourceUtf16Bytes,
     decodedAssetBytes, decodedWasmAssetBytes, decodeScratchBytes, atobStringUtf16Bytes: 2 * decodeScratchBytes,
   };
@@ -1784,7 +1825,7 @@ export function packHtml(
     cspSources: Object.fromEntries([...csp.keys()].sort().map(name => [name, [...csp.get(name)].sort()])),
     ...(importMapBootstrap ? {importMapBootstrap} : {}),
     // Payload counts only. The browser can retain script text and Blob storage.
-    ...(blobs.length ? {blobModules: {moduleCount: blobs.length, decodedBytes, base64Bytes,
+    ...(blobs.length ? {blobModules: {moduleCount: blobs.length, decodedBytes, base64Bytes, ...(textBytes ? {textBytes} : {}),
       chunkCount, largestChunkBytes: MODULE_CHUNK_BYTES}} : {}),
     ...(workers.size
       ? { workerCount: workers.size, workerScriptCount: workerModules.size + workerClassics.size }

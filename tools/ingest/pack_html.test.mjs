@@ -107,6 +107,59 @@ test("large modules decode in bounded chunks without splitting UTF-8 or merging 
   }
 });
 
+test("large textual modules fit the byte limit without wrapping embedded Base64 again", async () => {
+  const source = '/* </script><script>throw 1</script> <!-- 🌙\r\n\u2028\u2029 */\r\n' +
+    'export const data = "data:application/wasm;base64,' + "AGFzbQEA".repeat(68000) + '";';
+  const {html, result} = build({
+    "index.html": '<script type="module">import "./runtime.js";</script>', "runtime.js": source,
+  }, {maxBytes: 600000});
+  const script = /<script>([\s\S]*?)<\/script>/.exec(html)[1];
+  const payloadNode = parse(script, {ecmaVersion: "latest"}).body[0].expression.arguments[1];
+  assert.doesNotMatch(script.slice(payloadNode.start, payloadNode.end), /</);
+  // A standalone file without an encoding declaration can open as Windows-1252.
+  assert.equal(Buffer.byteLength(script), script.length);
+  assert.equal(result.importMapBootstrap.scriptHash, cspHash(script));
+  const payload = result.startupMemory.payload;
+  assert.equal(result.blobModules.base64Bytes, 0);
+  assert.equal(result.blobModules.textBytes, Buffer.byteLength(source));
+  assert.equal(payload.blobTextUtf16Bytes, 2 * source.length);
+  assert.equal(payload.decodeScratchBytes + payload.atobStringUtf16Bytes, 0);
+  let imports;
+  const context = {Blob, URL, document: {createElement: () => ({}), write() {},
+    currentScript: {after(map) { imports = JSON.parse(map.textContent).imports; }}}};
+  runInNewContext(script, context);
+  const url = Object.values(imports).find(value => value.startsWith("blob:"));
+  try {
+    const blob = resolveObjectURL(url);
+    assert.equal(blob.type, "text/javascript");
+    assert.deepEqual(Buffer.from(await blob.arrayBuffer()), Buffer.from(source));
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+  assert.throws(() => runInNewContext(script.replace("AGFzbQEA", "AGFz"), context), /Invalid packed module chunk/);
+});
+
+test("a mixed graph keeps Base64 for escape-heavy text and accounts for both representations", () => {
+  const escaped = "/*" + "<".repeat(525000) + "*/", plain = "/*" + "a".repeat(525000) + "*/";
+  const {result} = build({
+    "index.html": '<script type="module">import "./escaped.js";import "./plain.js";</script>',
+    "escaped.js": escaped, "plain.js": plain,
+  });
+  assert.equal(result.blobModules.base64Bytes, Buffer.from(escaped).toString("base64").length);
+  assert.equal(result.blobModules.textBytes, plain.length);
+  assert.equal(result.blobModules.decodedBytes, escaped.length + plain.length);
+  assert.equal(result.startupMemory.payload.decodeScratchBytes, 65535);
+});
+
+test("direct module entries keep one payload even below the Blob threshold", () => {
+  const entry = 'export const body = "' + "x".repeat(90000) + '";';
+  const {html} = build({"index.html": '<script type="module" src="entry.js"></script>', "entry.js": entry},
+    {maxBytes: 140000});
+  const src = /<script type="module" src="([^"]+)"/.exec(html)[1];
+  assert.equal(dataText(src), entry);
+  assert.equal(html.split(src).length, 2);
+});
+
 test("large data entries avoid a second copy unless an import needs the same identity", () => {
   const entry = 'export const value = "' + "x".repeat(240000) + '";';
   const page = '<script type="module" src="entry.js"></script>';

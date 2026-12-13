@@ -14,23 +14,29 @@ bootstrap and the module URL schemes used by the document.
 
 ## Startup memory
 
-The bootstrap decodes into one 65,535-byte buffer and snapshots each slice
-as an immutable Blob before reusing the buffer. It combines the parts as
-bytes so a character can span chunks. The import map retains one URL per
-module identity for later imports.
+For each large text module the packer compares the size of script-safe JSON
+strings with Base64. It escapes non-ASCII characters so a page opened from
+disk without a declared encoding still reconstructs the original UTF-8.
+It uses text when smaller and when each 65,535-byte
+slice is complete UTF-8. This avoids encoding embedded Wasm and assets twice.
+`blobModules.textBytes` counts the original UTF-8 bytes carried this way.
+Binary modules, split characters and text that expands too much when escaped
+use Base64. Only this path allocates the shared 65,535-byte decode buffer.
+Both paths snapshot each slice as an immutable Blob and check its length.
+The import map retains one URL per module identity for later imports.
 
 `application.single_html.startupMemory.payload` itemizes a build-time
 estimate. `estimatedPeakPayloadBytes` sums the following costs as if they
 were live together, including lazy modules.
 
-- The HTML, inline scripts and styles, Base64 chunk literals and transformed
+- The HTML, inline scripts and styles, text and Base64 chunk literals and transformed
   script sources each occupy two bytes per UTF-16 code unit.
 - Each document module, worker script and local asset identity contributes
   its decoded file size once. Each external classic script tag contributes
   its rewritten script size. `decodedWasmAssetBytes` counts separate Wasm
   assets. Binary literals inside JavaScript count only as script content.
-- Large modules add a shared decode buffer and one temporary binary string
-  for the `atob` fallback. Both costs are zero on data-URL-only pages.
+- Base64 modules add a shared decode buffer and one temporary binary string
+  for the `atob` fallback. Both costs are zero when no Blob needs Base64.
 
 Engines can share string and Blob storage or make additional copies. This
 estimate gives neither a lower nor an upper bound on process memory.
