@@ -126,7 +126,8 @@ test("private GUI choices include startup and callback values but exclude escape
     assert.deepEqual(discover(source + extra), [], extra);
   for (const variant of [source.replace("lil-gui.module.min.js","different.js"),
     source.replace("A:'a.txt'","get A(){return run();}"), source.replace("B:'b.txt?x=1#part'","B:runtime"),
-    source.replace("options).name", "options).other")])
+    source.replace("options).name", "options).other"), source.replace("gui.add", "const controller = gui.add"),
+    source.replace(".onChange(load)", ".onChange(load).setValue(dynamic)")])
     assert.deepEqual(discover(variant), []);
 });
 

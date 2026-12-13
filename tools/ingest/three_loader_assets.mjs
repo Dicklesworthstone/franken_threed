@@ -906,9 +906,20 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
         parent.type !== "NewExpression" || parent.callee !== node)) return false;
     return gui.uses.every(({node,parent,ancestors}) => {
       if (parent.type === "IfStatement" && parent.test === node) return true;
-      const call = ancestors.at(-3);
-      return parent.object === node && ["add","open","close","destroy"].includes(memberName(parent)) &&
-        call?.type === "CallExpression" && call.callee === parent && !call.optional;
+      const call = ancestors.at(-3), method = memberName(parent);
+      if (parent.object !== node || !["add","open","close","destroy"].includes(method) ||
+          call?.type !== "CallExpression" || call.callee !== parent || call.optional) return false;
+      // A returned controller exposes its target and can set arbitrary values.
+      // Follow only the discarded configuration chains used by private menus.
+      let index = -4;
+      if (method === "add") for (const name of ["name", "onChange"]) {
+        const member = ancestors.at(index), next = ancestors.at(index - 1);
+        if (member?.type !== "MemberExpression" || memberName(member) !== name) continue;
+        if (member.object !== ancestors.at(index + 1) || next?.type !== "CallExpression" ||
+            next.callee !== member || next.optional || next.arguments.length !== 1) return false;
+        index -= 2;
+      }
+      return ancestors.at(index)?.type === "ExpressionStatement";
     });
   };
   const menuValues = (target, key, controller = null) => {
