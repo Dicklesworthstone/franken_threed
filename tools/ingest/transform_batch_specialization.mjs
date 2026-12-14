@@ -148,11 +148,14 @@ export function specializeTransformBatch(source,{runtimeModule,matrixSource,maxM
   // source instead of implementing a second numerical algorithm.
   if(selective.body.body.slice(2,4).map(statement).join('\n')!==body)
     throw new TypeError('Pinned world-update arithmetic differs between entry points');
-  const kernelSource='function updateTransformChildren(state,parent,count,force){'+header+'{const '+base+'='+index+'*'+TRANSFORM_BATCH_STRIDE+
+  // Fully automatic subtrees need no inherited force storage. In sparse mode
+  // slot 46 holds an ordered row index and must survive all earlier writes.
+  const row='(sparse?state['+index+'*'+TRANSFORM_BATCH_STRIDE+'+46]:'+index+')';
+  const kernelSource='function updateTransformChildren(state,parent,count,force,sparse){'+header+'{const '+base+'='+row+'*'+TRANSFORM_BATCH_STRIDE+
     ';const '+parentIndex+'='+slot(45)+';const '+parentBase+'='+parentIndex+'*'+TRANSFORM_BATCH_STRIDE+
-    ';let '+childForce+'='+parentIndex+'<0?force:state['+parentBase+'+46];'+
-    body+'\n'+slot(46)+'='+childForce+';}}';
-  const artifact=compileNumericKernel(kernelSource,{parameterTypes:['f64[]','f64[]','f64','f64'],generalControl:true,
+    ';let '+childForce+'=sparse?1:('+parentIndex+'<0?force:state['+parentBase+'+46]);'+
+    body+'\nif(!sparse){'+slot(46)+'='+childForce+';}}}';
+  const artifact=compileNumericKernel(kernelSource,{parameterTypes:['f64[]','f64[]','f64','f64','f64'],generalControl:true,
     maxMemoryPages,maxIterations,sourceName:'pinned Object3D.updateMatrixWorld subtree batch'});
   const token=fresh(source,'token'),create=fresh(source,'create');
   const objectAllocation=fresh(source,'object'),arrayAllocation=fresh(source,'children');

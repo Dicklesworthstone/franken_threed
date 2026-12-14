@@ -117,7 +117,7 @@ function hierarchy(record,owner,children,methodName,start,end,partial,prepare,me
     const descendants=data(child,'children');
     if(!apply(weakHas,arrays,[descendants]))return stop();
     const row=entries.length,descendantCount=data(descendants,'length');
-    entries[row]={child,parent:frame.parent};
+    entries[row]={child,parent:frame.parent,reuse:false};
     if(prepare && !prepare(entries[row],row,entries))return stop();
     // Source traversal is pre-order, with each child's local force inherited
     // from its own parent. A DFS stack bounds depth without native recursion.
@@ -144,14 +144,14 @@ function input(record,owner,children,force,methodName,start,end,partial,previous
   // rejected first child must not rescan the entire suffix on every iteration.
   // Full transactions retain their single, exactly sized typed allocation.
   let state=partial?[]:null;
-  let workspace;
+  let workspace,canReuse=false,changed=0;
   let allAutomatic=!partial;
   const match={unchanged:false};
   function prepare(entry,i,entries){
     const child=entry.child;
     const automatic=data(child,'matrixAutoUpdate'),worldAutomatic=data(child,'matrixWorldAutoUpdate'),dirty=own(child,'matrixWorldNeedsUpdate');
     if(typeof automatic!=='boolean' || typeof worldAutomatic!=='boolean' || !dirty || typeof dirty.value!=='boolean')return null;
-    if(!automatic || !worldAutomatic){allAutomatic=false;match.unchanged=false;}
+    if(!automatic || !worldAutomatic)allAutomatic=false;
     const inheritedForce=entry.parent<0?force===true:entries[entry.parent].dirtyWrite;
     const update=automatic || dirty.value || inheritedForce,worldWrite=update && worldAutomatic;
     if(update && !dirty.writable)return null;
@@ -166,7 +166,10 @@ function input(record,owner,children,force,methodName,start,end,partial,previous
     const offset=i*record.stride;
     if(partial)for(let j=0;j<record.stride;j++)state[offset+j]=0;
     state[offset]=automatic?1:0;state[offset+1]=worldAutomatic?1:0;state[offset+2]=dirty.value?1:0;
-    if(match.unchanged && state[offset+45]!==entry.parent)match.unchanged=false;
+    // Preorder makes the parent's decision available before each child.
+    // A change invalidates its descendants, never unrelated siblings.
+    match.unchanged=canReuse && allAutomatic && state[offset+45]===entry.parent &&
+      (entry.parent<0 || entries[entry.parent].reuse);
     state[offset+45]=entry.parent;
     if(automatic){
       if(!vector(data(child,'position'),xyz,state,offset+3,references,match) ||
@@ -190,6 +193,13 @@ function input(record,owner,children,force,methodName,start,end,partial,previous
     // kernel reads it. Manual matrices alone can supply incoming values.
     if(!automatic && worldWrite)for(let j=0;j<16;j++)state[offset+13+j]=elements[j];
     if(!worldWrite)for(let j=0;j<16;j++)state[offset+29+j]=worldElements[j];
+    entry.reuse=match.unchanged;
+    // Slot 46 is scratch for inherited force. Automatic nodes always update,
+    // so that lane can hold the compact list of changed rows instead.
+    if(canReuse && !entry.reuse){
+      state[changed*record.stride+46]=i;
+      changed++;
+    }
     entry.elements=elements;entry.worldElements=worldElements;entry.localWrite=automatic;
     entry.worldWrite=worldWrite;entry.dirtyWrite=update;entry.offset=offset;
     return true;
@@ -210,20 +220,22 @@ function input(record,owner,children,force,methodName,start,end,partial,previous
     }
   }else{
     workspace=record.kernel?.reserveF64(count*record.stride,16);
-    match.unchanged=!!workspace && workspace===previous;
     state=workspace?workspace.views[0]:new F64(count*record.stride);
-    for(let i=0;i<count;i++)if(!prepare(entries[i],i,entries))return null;
+    canReuse=!!workspace && workspace===previous;
   }
   const parentState=workspace?workspace.views[1]:new F64(16);
   for(let i=0;i<16;i++){
-    if(match.unchanged){
+    if(canReuse){
       if(sameNumber(parentState[i],parent[i]))continue;
-      match.unchanged=false;
+      canReuse=false;
     }
     parentState[i]=parent[i];
   }
-  return {workspace,state,parent:parentState,entries,count,end:tree.end,force:force===true?1:0,
-    allAutomatic,reused:match.unchanged};
+  if(!partial)for(let i=0;i<count;i++)if(!prepare(entries[i],i,entries))return null;
+  // A manual flag anywhere selects the original dense force propagation.
+  const sparse=canReuse && allAutomatic && changed<count;
+  return {workspace,state,parent:parentState,entries,count:sparse?changed:count,end:tree.end,
+    force:force===true?1:0,allAutomatic,sparse};
 }
 function kernel(record){
   if(!record.attempted){
@@ -265,9 +277,9 @@ function transaction(owner,children,force,token,methodName,start,end,partial){
     // No source snapshots survive potentially reentrant native initialization.
     if(!initialized && !matrixNumericPlatformIntact())return fallback('TRANSFORM_BATCH_PLATFORM');
     if(!initialized && !(prepared=input(record,owner,children,force,methodName,start,end,partial,null)))return fallback('TRANSFORM_BATCH_GUARD');
-    if(!prepared.reused){
-      if(prepared.workspace)prepared.workspace.run(prepared.count,prepared.force);
-      else runtime.run(prepared.state,prepared.parent,prepared.count,prepared.force);
+    if(prepared.count){
+      if(prepared.workspace)prepared.workspace.run(prepared.count,prepared.force,prepared.sparse?1:0);
+      else runtime.run(prepared.state,prepared.parent,prepared.count,prepared.force,0);
     }
   }catch{return fallback(runtime?.diagnostics.lastGuardFailure??'TRANSFORM_BATCH_EXECUTION');}
   // All writes target proven writable own data properties, with no aliases or
@@ -275,7 +287,7 @@ function transaction(owner,children,force,token,methodName,start,end,partial){
   let repaired=0;
   for(let i=0;i<prepared.entries.length;i++){
     const entry=prepared.entries[i],offset=entry.offset;
-    if(prepared.reused){
+    if(prepared.sparse && entry.reuse){
       // Public element arrays remain authoritative and may have been edited
       // since the preceding call. The source overwrites both in an automatic
       // update. Repair changed cells; an ordinary matching cell needs no write.
@@ -293,10 +305,9 @@ function transaction(owner,children,force,token,methodName,start,end,partial){
     }
     if(entry.dirtyWrite)entry.child.matrixWorldNeedsUpdate=false;
   }
-  if(prepared.reused){
-    stats.reusedCalls=(stats.reusedCalls??0)+1;
-    stats.repairedMatrixCells=(stats.repairedMatrixCells??0)+repaired;
-  }else{stats.wasmCalls++;stats.objects+=prepared.count;}
+  if(!prepared.count)stats.reusedCalls=(stats.reusedCalls??0)+1;
+  else{stats.wasmCalls++;stats.objects+=prepared.count;}
+  if(!prepared.count || repaired)stats.repairedMatrixCells=(stats.repairedMatrixCells??0)+repaired;
   if(prepared.allAutomatic && prepared.workspace){
     record.cachedWorkspace=prepared.workspace;record.cacheOwner=stats;
   }

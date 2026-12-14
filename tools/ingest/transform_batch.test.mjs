@@ -98,7 +98,8 @@ test('nested Groups, Meshes and Bones propagate current parent matrices in one s
       root.updateMatrixWorld();
     }
     same(actual,expected);
-    assert.deepEqual(api.diagnostics(actual),{wasmCalls:frame+1,objects:6*(frame+1),fallbackCalls:0,lastFailure:null});
+    // The rotating left branch has four rows. The right branch stays put.
+    assert.deepEqual(api.diagnostics(actual),{wasmCalls:frame+1,objects:6+4*frame,fallbackCalls:0,lastFailure:null});
   }
   for(const [node,matrix,elements,world,worldElements,position,quaternion,scale]of identities){
     assert.equal(node.matrix,matrix);assert.equal(matrix.elements,elements);
@@ -159,7 +160,11 @@ test('a single-child chain is batched and add/remove/reparent edits rebuild sour
   let frames=0,objects=0;
   for(const edit of operations){
     edit(a,api);edit(b,reference);a.updateMatrixWorld();b.updateMatrixWorld();same(a,b);
-    a.traverse(node=>{if(node!==a)objects++;});
+    // Only the reparent keeps the resident row count. The first group is
+    // still at row zero with the same parent and local inputs.
+    let size=0;
+    a.traverse(node=>{if(node!==a)size++;});
+    objects+=size-(frames===1?1:0);
     assert.deepEqual(api.diagnostics(a),{wasmCalls:++frames,objects,fallbackCalls:0,lastFailure:null});
   }
 });
@@ -189,13 +194,13 @@ test('H1 scene batches its light, BundleGroup, 4000 Mesh children and InstancedM
     }
     scene.updateMatrixWorld();refScene.updateMatrixWorld();same(scene,refScene);
     assert.deepEqual(instanced.instanceMatrix.array,refInstanced.instanceMatrix.array);
-    assert.deepEqual(api.diagnostics(scene),{wasmCalls:frame+1,objects:4003*(frame+1),fallbackCalls:0,lastFailure:null});
+    assert.deepEqual(api.diagnostics(scene),{wasmCalls:frame+1,objects:4003+4000*frame,fallbackCalls:0,lastFailure:null});
   }
   // H1's static control leaves every source transform unchanged, including
   // the scene's light and the InstancedMesh in its BundleGroup.
   scene.updateMatrixWorld();refScene.updateMatrixWorld();same(scene,refScene);
   assert.deepEqual(api.diagnostics(scene),{
-    wasmCalls:3,objects:4003*3,reusedCalls:1,repairedMatrixCells:0,fallbackCalls:0,lastFailure:null,
+    wasmCalls:3,objects:4003+4000*2,reusedCalls:1,repairedMatrixCells:0,fallbackCalls:0,lastFailure:null,
   });
   for(const g of [actual,expected]){
     g.children[23].matrix.elements[2]=NaN;
@@ -205,9 +210,17 @@ test('H1 scene batches its light, BundleGroup, 4000 Mesh children and InstancedM
   scene.updateWorldMatrix(false,true,true);refScene.updateWorldMatrix(false,true,true);same(scene,refScene);
   assert.equal(api.diagnostics(scene).reusedCalls,2);
   assert.equal(api.diagnostics(scene).repairedMatrixCells,2);
-  for(const g of [actual,expected])g.children[166].position.x+=1;
+  const before=api.diagnostics(scene).objects;
+  for(const g of [actual,expected]){
+    g.children[166].position.x+=1;
+    g.children[400].matrixWorld.elements[12]=NaN;
+    g.children[20].matrix.elements[0]=-77;
+    g.children[23].matrixWorldNeedsUpdate=true;
+  }
   scene.updateMatrixWorld();refScene.updateMatrixWorld();same(scene,refScene);
   assert.equal(api.diagnostics(scene).wasmCalls,4);
+  assert.equal(api.diagnostics(scene).objects-before,1);
+  assert.equal(api.diagnostics(scene).repairedMatrixCells,4);
   for(let i=0;i<actual.children.length;i++){
     const child=actual.children[i];
     const current=[child.matrix,child.matrix.elements,child.matrixWorld,child.matrixWorld.elements,
@@ -215,6 +228,39 @@ test('H1 scene batches its light, BundleGroup, 4000 Mesh children and InstancedM
     for(let j=0;j<current.length;j++)assert.equal(current[j],identities[i][j]);
     assert.equal(api.matrixDiagnostics(child.matrixWorld).wasmCalls,0);
   }
+});
+
+test('sparse transform indices survive earlier rows, pivot edits and transitions to manual worlds',()=>{
+  const {api}=native,actual=subtree(api),expected=subtree(reference);
+  function advance(rows,edit){
+    const before=api.diagnostics(actual).objects;
+    for(const [root,types] of [[actual,api],[expected,reference]]){
+      edit(root.children[0],root.children[1],types);
+      root.updateWorldMatrix(false,true,true);
+    }
+    same(actual,expected);
+    assert.equal(api.diagnostics(actual).objects-before,rows);
+    assert.equal(api.diagnostics(actual).fallbackCalls,0);
+  }
+  advance(6,(left,right,T)=>{left.children[0].pivot=new T.Vector3(1,2,3);});
+  // Rows 1, 2, 3 and 5 use indices stored in rows 0..3. Writing inherited
+  // force to row 1 would overwrite the next index before it is read.
+  advance(4,(left,right)=>{
+    left.children[0].pivot.y=-7;
+    left.children[1].scale.x=-3;
+    right.children[0].position.z=-0;
+  });
+  advance(2,(left,right)=>{
+    left.children[0].pivot=null;
+    right.children[0].position.z=0;
+  });
+  advance(6,(left,right)=>{
+    left.children[0].position.y+=1;
+    right.matrixWorldAutoUpdate=false;
+    right.matrixWorld.makeTranslation(3,4,5);
+  });
+  advance(6,(left,right)=>{right.matrixWorldAutoUpdate=true;});
+  advance(0,()=>{});
 });
 
 test('static transform reuse checks signed zeros, parent matrices, topology and public write guards',()=>{
