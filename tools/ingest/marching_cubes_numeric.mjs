@@ -75,10 +75,14 @@ export function marchingCubesKernelSource() {
   field, normalCache, palette, position, normal, uv, color,
   vlist, nlist, clist, edgeTable, triTable,
   size, size2, halfsize, delta, yd, zd, isolation,
-  flatShading, enableUvs, enableColors,
+  flatShading, enableUvs, enableColors, cells,
 ) {
   let count = 0;
   const end = size - 2;
+  // A live table edit can make even a uniform cube update the edge lists.
+  // In that case consume every cube in the original order.
+  const indexed = cells.length > 0 && edgeTable[0] === 0 && edgeTable[255] === 0;
+  let next = 0;
   const compactNormals = flatShading === 2 || flatShading === 3 ? 1 : 0;
   const flatNormals = flatShading === 1 || flatShading === 3 ? 1 : 0;
   for (let z = 1; z < end; z++) {
@@ -91,20 +95,32 @@ export function marchingCubesKernelSource() {
       // four bits to the next cube. The field is read-only for this transaction.
       const first = yOffset + 1;
       let left = 0;
-      if (field[first] < isolation) left += 1;
-      if (field[first + yd] < isolation) left += 8;
-      if (field[first + zd] < isolation) left += 16;
-      if (field[first + yd + zd] < isolation) left += 128;
+      if (!indexed) {
+        if (field[first] < isolation) left += 1;
+        if (field[first + yd] < isolation) left += 8;
+        if (field[first + zd] < isolation) left += 16;
+        if (field[first + yd + zd] < isolation) left += 128;
+      }
       for (let x = 1; x < end; x++) {
-        const q = yOffset + x;
         let cube = left;
-        left = 0;
-        if (field[q + 1] < isolation) { cube += 2; left += 1; }
-        if (field[q + 1 + yd] < isolation) { cube += 4; left += 8; }
-        if (field[q + 1 + zd] < isolation) { cube += 32; left += 16; }
-        if (field[q + 1 + yd + zd] < isolation) { cube += 64; left += 128; }
+        if (indexed) {
+          const cell = cells[next];
+          if (cell === -1) return count;
+          x = (cell >>> 8) - yOffset;
+          if (x >= end) break;
+          cube = cell & 255;
+          next++;
+        } else {
+          const right = yOffset + x + 1;
+          left = 0;
+          if (field[right] < isolation) { cube += 2; left += 1; }
+          if (field[right + yd] < isolation) { cube += 4; left += 8; }
+          if (field[right + zd] < isolation) { cube += 32; left += 16; }
+          if (field[right + yd + zd] < isolation) { cube += 64; left += 128; }
+        }
         const bits = edgeTable[cube];
         if (bits === 0) continue;
+        const q = yOffset + x;
         const fx = (x - halfsize) / halfsize;
         const fx2 = fx + delta, fy2 = fy + delta, fz2 = fz + delta;
         ${edges.map(edgeSource).join('\n')}

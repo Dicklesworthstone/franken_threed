@@ -3,7 +3,7 @@ import { compileNumericKernel } from './numeric_kernel.mjs';
 import { marchingCubesKernelSource } from './marching_cubes_numeric.mjs';
 
 export const MARCHING_CUBES_PARAMETERS = Object.freeze([
-  ...Array(10).fill('f32[]'), 'i32[]', 'i32[]', ...Array(10).fill('f64'),
+  ...Array(10).fill('f32[]'), 'i32[]', 'i32[]', ...Array(10).fill('f64'), 'i32[]',
 ]);
 
 /**

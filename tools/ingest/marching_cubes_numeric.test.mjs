@@ -12,7 +12,7 @@ const args = effect => [effect.field,effect.normal_cache,effect.palette,effect.p
   effect.enableUvs ? effect.uvArray : empty,effect.enableColors ? effect.colorArray : empty,
   ...effect.__f3dLists,oracle.edgeTable,oracle.triTable,
   effect.size,effect.size2,effect.halfsize,effect.delta,effect.yd,effect.zd,effect.isolation,
-  Number(effect.material.flatShading===true),Number(effect.enableUvs),Number(effect.enableColors)];
+  Number(effect.material.flatShading===true),Number(effect.enableUvs),Number(effect.enableColors),new Int32Array(0)];
 const pair = (size=4,flags=7,capacity=100) => Array.from({length:2},()=>new oracle.MarchingCubes(
   size,{flatShading:!!(flags&1)},!!(flags&2),!!(flags&4),capacity));
 const update = (kernel, actual, expected) => {
@@ -268,6 +268,68 @@ test('live table edits and original edge-list history are consumed, not baked in
     assert.throws(()=>k.run(...args(actual)),{code:'KERNEL_EXECUTION_FAILED'});unchanged(actual,before);
     actual.update();expected.update();sameEffect(actual,expected);
   }finally{oracle.edgeTable[1]=saved;oracle.triTable[16]=savedEntry;}
+});
+
+function polygonize(effect) {
+  registerMarchingCubesObject(effect);
+  registerMarchingCubesObject(effect.material);
+  const token=createMarchingCubesDispatch(Buffer.from(artifact.wasm).toString('base64'),oracle.edgeTable,oracle.triTable,2048);
+  return ()=>tryMarchingCubesUpdate(effect,effect,token,...effect.__f3dLists);
+}
+
+test('sparse cases straddle word and row boundaries in source order and refresh after edits',()=>{
+  const [actual,expected]=pair(67,7,500),run=polygonize(actual);
+  const points=[[1,1,1],[32,2,2],[33,3,2],[63,64,63],[65,65,65]];
+  for(const o of [actual,expected]){
+    o.isolation=0;
+    o.field=new Float32Array(new ArrayBuffer(o.size3*4+16),8,o.size3);
+    o.field.fill(-1);
+    for(const [x,y,z] of points)o.field[x+y*o.yd+z*o.zd]=x===33?NaN:-0;
+    for(let i=0;i<o.palette.length;i++)o.palette[i]=(i%41)/47;
+  }
+  assert.equal(run(),true);expected.update();sameEffect(actual,expected);
+  // Two extreme points each touch one cube. Three interior points each
+  // touch eight, with two shared by the adjacent points at X=32 and 33.
+  const cases=2+3*8-2;
+  const fixed=actual.field.byteLength+2*actual.normal_cache.byteLength+actual.palette.byteLength+
+    oracle.edgeTable.byteLength+oracle.triTable.byteLength+6*36*4;
+  assert.equal(marchingCubesDiagnostics(actual).kernel.copiedBytes,fixed+actual.count*11*4+(cases+1)*4);
+  for(const o of [actual,expected])o.field.fill(-1);
+  assert.equal(run(),true);expected.update();sameEffect(actual,expected);
+  assert.equal(actual.count,0);
+});
+
+test('edited uniform cases still update private edge history on an otherwise empty volume',()=>{
+  const [actual,expected]=pair(16,7,10),run=polygonize(actual);
+  for(const mask of [0,255]){
+    const saved=oracle.edgeTable[mask];
+    try{
+      oracle.edgeTable[mask]=1;
+      for(const o of [actual,expected]){
+        o.isolation=mask===0?-1:10000;
+        for(let i=0;i<o.field.length;i++)o.field[i]=i;
+      }
+      assert.equal(run(),true);expected.update();sameEffect(actual,expected);
+      assert.notEqual(actual.__f3dLists[0][0],0);
+    }finally{oracle.edgeTable[mask]=saved;}
+  }
+});
+
+test('a failed sparse update publishes nothing and a dense volume can return to sparse traversal',()=>{
+  const [actual,expected]=pair(16,0,5000),run=polygonize(actual);
+  const positions=actual.positionArray;
+  actual.positionArray=new Float32Array(9);
+  actual.field[8+8*actual.yd+8*actual.zd]=100;
+  const before=snapshot(actual);
+  assert.equal(run(),false);unchanged(actual,before);
+  assert.equal(marchingCubesDiagnostics(actual).lastFailure,'KERNEL_EXECUTION_FAILED');
+  actual.positionArray=positions;
+  for(const o of [actual,expected]){
+    for(let i=0;i<o.field.length;i++)o.field[i]=i%2?100:0;
+  }
+  assert.equal(run(),true);expected.update();sameEffect(actual,expected);
+  for(const o of [actual,expected]){o.reset();o.field[1+o.yd+o.zd]=100;}
+  assert.equal(run(),true);expected.update();sameEffect(actual,expected);
 });
 
 test('deterministic bounded artifact uses the existing host ABI and no host imports',()=>{

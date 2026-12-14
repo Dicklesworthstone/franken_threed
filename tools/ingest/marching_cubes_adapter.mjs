@@ -20,6 +20,7 @@ apply(setAdd,materialPrototypes,[Object.prototype]);
 const isInteger=Number.isInteger, U8=Uint8Array, decode=globalThis.atob, charCodeAt=String.prototype.charCodeAt;
 const sliceString=String.prototype.slice;
 const F32=Float32Array,empty=new F32(0);
+const I32=Int32Array,BufferType=ArrayBuffer,noCells=new I32(0);
 // The polygonizer never reads these attributes. It writes every component
 // of each emitted vertex and returns the vertex count. Disabled attributes
 // receive empty views; cache and edge lists keep their full input histories.
@@ -46,6 +47,8 @@ const ballOwners=new WeakMap(),ballColors=new WeakMap(),ballManagements=new Weak
 const F64=Float64Array,functionPrototype=Function.prototype,objectPrototype=Object.prototype;
 const instanceCheck=data(functionPrototype,Symbol.hasInstance);
 const mathObject=data(globalThis,'Math'),ballMath=new Map();
+const leadingZeros=data(mathObject,'clz32');
+const canIndex=isNumericIntrinsic(leadingZeros,'clz32');
 for(const name of ['abs','acos','asin','atan','atan2','ceil','cos','exp','floor','log','max','min','pow','round','sign','sin','sqrt','tan','trunc']) {
   const fn=data(mathObject,name);
   ballMath.set(name,isNumericIntrinsic(fn,name)?fn:null);
@@ -84,7 +87,8 @@ function flatShading(material) {
 export function createMarchingCubesDispatch(base64,edgeTable,triTable,maxMemoryPages=0) {
   if (typeof base64!=='string' || base64.length>1024*1024) throw new TypeError('Expected bounded compiled Wasm');
   const token=Object.freeze({});
-  dispatches.set(token,{base64,edgeTable,triTable,byteBudget:maxMemoryPages*65536,resultPrefixWidths:vertexWidths,attempted:false,kernel:null,initializationFailure:null});
+  dispatches.set(token,{base64,edgeTable,triTable,byteBudget:maxMemoryPages*65536,surface:null,
+    resultPrefixWidths:vertexWidths,attempted:false,kernel:null,initializationFailure:null});
   return token;
 }
 function kernelFor(record) {
@@ -198,6 +202,59 @@ function publishNormalCache(touches,v) {
   }
 }
 
+// One word holds 32 adjacent field comparisons, hence 31 complete cubes.
+// Four neighboring rows give all eight corners. A cube is uniform iff
+// none or all of those corners are below isolation. Keep a rolling pair
+// of planes and emit mixed cases in the source's z/y/x order.
+function surfaceCells(record,v) {
+  const {size,size3,field,isolation}=v;
+  // Keep small volumes, tight heaps and restricted fuel on the scalar path.
+  // A dense field, cache and RGB palette already require 28 bytes per point.
+  if(!canIndex || size<16 || record.byteBudget<32*size3 || record.kernel.manifest.maxIterations<size3)return noCells;
+  const values=numericF32Window(field,0,size3);
+  const width=size-3,blocks=((width+30)/31)|0,plane=blocks*(width+1);
+  // Dense fields retain the scalar walk. Bound the list to one eighth
+  // of the grid, plus one terminator. At size <= 256 q fits in 24 bits.
+  const capacity=size3>>>3;
+  if(record.surface?.size!==size){
+    const buffer=new BufferType((capacity+1)*4);
+    record.surface={size,buffer,cells:new I32(buffer),rows:new I32(2*plane)};
+  }
+  const {buffer,cells,rows}=record.surface;
+  let count=0;
+  for(let z=1;z<=width+1;z++){
+    const base=(z&1)*plane,prior=plane-base;
+    for(let y=1;y<=width+1;y++){
+      const start=(z*size+y)*size+1;
+      for(let block=0;block<blocks;block++){
+        const first=block*31;
+        const n=width-first<31?width-first:31;
+        let bits=0;
+        for(let i=0;i<=n;i++)bits|=(values[start+first+i]<isolation)<<i;
+        const index=(y-1)*blocks+block;
+        rows[base+index]=bits;
+        if(z===1 || y===1)continue;
+        const a=rows[prior+index-blocks],b=rows[prior+index],c=rows[base+index-blocks],d=bits;
+        const any=a|b|c|d,all=a&b&c&d;
+        let active=(any|(any>>>1)) & ~(all&(all>>>1)) & (0x7fffffff>>>(31-n));
+        while(active){
+          if(count===capacity)return noCells;
+          const bit=31-leadingZeros(active & -active);
+          active&=active-1;
+          // r186 winds the far Y row in reverse (corners 3,2 and 7,6).
+          const lo=b>>>bit,hi=d>>>bit;
+          const cube=((a>>>bit)&3)|((lo&1)<<3)|((lo&2)<<1)|
+            (((c>>>bit)&3)<<4)|((hi&1)<<7)|((hi&2)<<5);
+          const q=start-size-size*size+first+bit;
+          cells[count++]=(q<<8)|cube;
+        }
+      }
+    }
+  }
+  cells[count]=-1;
+  return new I32(buffer,0,count+1);
+}
+
 /**
  * Compiler-emitted branch at the start of the original update function. False
  * means execute its retained numeric body once; true skips only that body.
@@ -233,7 +290,7 @@ export function tryMarchingCubesUpdate(receiver,object,token,edgePositions,edgeN
     count=kernel.run(v.field,compact??v.normal_cache,edges?empty:v.palette,v.positionArray,v.normalArray,input.uvs,input.colors,
       edgePositions,edgeNormals,edges??edgeColors,record.edgeTable,record.triTable,
       v.size,v.size2,v.halfsize,v.delta,v.yd,v.zd,v.isolation,
-      compact?input.flat+2:input.flat,v.enableUvs ? 1 : 0,edges ? -1 : v.enableColors ? 1 : 0);
+      compact?input.flat+2:input.flat,v.enableUvs ? 1 : 0,edges ? -1 : v.enableColors ? 1 : 0,surfaceCells(record,v));
   } catch {return fallback(kernel.diagnostics.lastGuardFailure ?? 'MARCHING_CUBES_EXECUTION');}
   // Own writable data count was guarded. No caller code has run since the last
   // snapshot. This is after native output publication: no fallback below here.

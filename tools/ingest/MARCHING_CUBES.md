@@ -15,12 +15,23 @@ counters from each active cube.
 
 The parameters are ten independent Float32 arrays (field, normal cache,
 palette, positions, normals, UVs, colors, and the three original edge lists),
-two live Int32 lookup tables, then the seven grid/isolation scalars and three
-numeric flags. `MARCHING_CUBES_PARAMETERS` records their exact ABI order.
+two live Int32 lookup tables, seven grid/isolation scalars, three numeric
+flags and a private Int32 cell list. `MARCHING_CUBES_PARAMETERS` records their
+exact ABI order.
 The result is the logical vertex count. Array identities, unused tails,
 source triangle order, intermediate Float32 rounding, and the original
 normal-cache X-component sentinel are preserved. The cache and edge lists
 are inputs as well as outputs, including after table edits or reinitialization.
+
+The adapter compares the current field against the current isolation value
+on each call. It packs 32 adjacent comparisons per word and combines four
+neighboring rows to find up to 31 mixed cubes at once. Each cell entry holds
+the grid index in its upper 24 bits and the r186 case in its low byte.
+An entry of `-1` ends the list. Only cases 0 and 255 can be omitted, and only
+when their live edge masks are both zero. The kernel otherwise visits the
+whole grid. Small volumes, tight budgets and lists exceeding one eighth of
+the grid use the same full traversal via an empty Int32Array. Interpolation,
+normal caching and triangle emission always run in the original order.
 
 The existing numeric runtime must use its default alias refusal. Overlapping
 write views are not legal for this body: ordering stores to independent
