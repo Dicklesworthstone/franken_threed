@@ -1814,6 +1814,7 @@ export async function createGpuTextureVisualPipeline(device, {
   let res = null;
   let historyFlip = 0;
   let framesExecuted = 0;
+  let previousSky = false, previousFog = false, previousTransparent = false;
   let usingProbes = false;
   let usingReflectionProbes = false;
   let totalPasses = 0;
@@ -2108,6 +2109,7 @@ export async function createGpuTextureVisualPipeline(device, {
     allowParityBenchmarkClaim: false,
     zeroStorageIngress: true,
     zeroBufferBlit: true,
+    nonnegativeHdrOutput: outputFormat === 'rgba16float',
     // An HDR canvas may explicitly request same-size, frame-local output by
     // passing a null target. Explicit targets (including TSR) stay independent.
     canReuseHdrComposite: outputFormat === 'rgba16float',
@@ -2200,7 +2202,21 @@ export async function createGpuTextureVisualPipeline(device, {
       const outW = reuseComposite ? texW : targetTexture.width;
       const outH = reuseComposite ? texH : targetTexture.height;
       const {r, didResize} = ensureResources(texW, texH, outW, outH, commandEncoder);
-      const effectiveReset = Boolean(resetHistory) || didResize || framesExecuted === 0;
+      const hasDepth = Boolean(depthTexture);
+      const law = inputs.continuousLaw ?? deferredIndirect?.continuousLaw ?? null;
+      const runHillaireAtmo = Boolean(
+        hillaireAtmo && !hillaireAtmo.disposed && r.atmoScratchView && hasDepth &&
+        (preset.atmosphere?.enabled || inputs.enableSkyBackdrop || law?.paintSkyBackdrop),
+      );
+      const paintSkyBackdrop = Boolean(
+        runHillaireAtmo && inputs.isCompositedAlpha !== true && inputs.hasUserBackground !== true &&
+        (!law || law.paintSkyBackdrop),
+      );
+      const hasUserFog = inputs.hasUserFog === true || Boolean(deferredIndirect?.fogFrame);
+      const transparentEmbedBg = inputs.isCompositedAlpha === true && inputs.hasUserBackground !== true;
+      // Do not reproject last frame's generated sky or haze onto newly authored content.
+      const effectiveReset = Boolean(resetHistory) || didResize || framesExecuted === 0 ||
+        paintSkyBackdrop !== previousSky || hasUserFog !== previousFog || transparentEmbedBg !== previousTransparent;
       const wgInX = ceilDiv(inW, 8), wgInY = ceilDiv(inH, 8);
       const wgOutX = ceilDiv(outW, 8), wgOutY = ceilDiv(outH, 8);
       const fallbackTanY = Math.tan(fovYRadians * 0.5);
@@ -2221,7 +2237,6 @@ export async function createGpuTextureVisualPipeline(device, {
       let passes = 0;
 
       // 1. A fixed 1x canvas can reconstruct depth directly at each load.
-      const hasDepth = Boolean(depthTexture);
       const isMsaa = hasDepth && Number.isInteger(depthTexture.sampleCount) && depthTexture.sampleCount > 1;
       const dlinBuf = new ArrayBuffer(32);
       const dlinU = new Uint32Array(dlinBuf), dlinF = new Float32Array(dlinBuf);
@@ -2449,14 +2464,6 @@ export async function createGpuTextureVisualPipeline(device, {
 
       // 8. Texture-Native Physically-Accurate MRT v1.5 Deferred-Indirect (or Legacy) Composite
       const hasMrt = Boolean(gbufAlbedoFlagsTexture);
-      const law = deferredIndirect?.continuousLaw ?? null;
-      const runHillaireAtmo = Boolean(
-        hillaireAtmo &&
-        !hillaireAtmo.disposed &&
-        r.atmoScratchView &&
-        hasDepth &&
-        (preset.atmosphere?.enabled || inputs.enableSkyBackdrop || law?.paintSkyBackdrop),
-      );
       const compOutView = runHillaireAtmo ? r.atmoScratchView : r.compositedHdrView;
       const compBuf = new ArrayBuffer(64);
       const compU = new Uint32Array(compBuf), compF = new Float32Array(compBuf);
@@ -2567,17 +2574,11 @@ export async function createGpuTextureVisualPipeline(device, {
 
       let aerialPerspective = null;
       if (runHillaireAtmo) {
-        const paintSkyBackdrop = Boolean(
-          inputs.isCompositedAlpha !== true &&
-          (law ? law.paintSkyBackdrop : (inputs.hasUserBackground !== true && (preset.atmosphere?.enabled || inputs.enableSkyBackdrop))),
-        );
-        const hasUserFog = Boolean(deferredIndirect?.fogFrame);
         // The generated sky supplies the scattering color and distance scale.
         // An authored backdrop or transparent embed can use arbitrary scene
         // units, so applying that sky's haze can wash out the entire subject.
         const applyAerial = paintSkyBackdrop && preset.atmosphere?.enabled === true &&
           preset.name !== 'studio' && !hasUserFog;
-        const transparentEmbedBg = Boolean(inputs.isCompositedAlpha === true && inputs.hasUserBackground !== true);
         const applyFroxelFog = Boolean(
           preset.atmosphere?.froxelFog === true &&
           preset.name === 'cinematic' &&
@@ -2647,6 +2648,7 @@ export async function createGpuTextureVisualPipeline(device, {
         deferredIndirectActive: useMrtV15,
         hasBentNormal,
         _state: {
+          paintSkyBackdrop, hasUserFog, transparentEmbedBg,
           r, texW, texH, inW, inH, outW, outH, wgOutX, wgOutY, effectiveReset,
           frameIndex, taaJitterApplied, activeVelTex, passes, gbufReactiveFlagsTexture,
           progressiveN: Math.max(0, Math.floor(progressiveN || 0)),
@@ -2809,6 +2811,9 @@ export async function createGpuTextureVisualPipeline(device, {
       rp.end();
       passes += 1;
 
+      previousSky = s.paintSkyBackdrop;
+      previousFog = s.hasUserFog;
+      previousTransparent = s.transparentEmbedBg;
       framesExecuted += 1;
       totalPasses += passes;
       return {

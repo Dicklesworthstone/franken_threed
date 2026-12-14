@@ -3,11 +3,12 @@
  * prove which constructor the application actually receives; no GPU work runs.
  */
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { tmpdir } from "node:os";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { buildApplication as buildSourceApplication, readsGlContextState } from "./build_application.mjs";
 import { decideRendererRoute } from "../compat/route_decider.mjs";
 import { geometryDevice } from "./fixtures/gpu_geometry_device.mjs";
@@ -858,6 +859,23 @@ test("an enhanced browser preset alone routes eligible constructors and reaches 
     assert.equal(emitted.isF3DRenderer, true);
     assert.equal(emitted.preset, visualPreset);
   }
+});
+
+test("the ingestion CLI accepts an inline visual preset without consuming the next flag", () => {
+  const a = app(GL_PROGRAM);
+  const cli = fileURLToPath(new URL("./cli.mjs", import.meta.url));
+  const report = path.join(a.dir, "report.json");
+  const run = preset => spawnSync(process.execPath, [cli, "--entry", a.entry,
+    "--package-root", path.dirname(upstreamBuild), "--visual-preset=" + preset,
+    "--build-app", a.out, "--output", report], {encoding: "utf8"});
+  for (const invalid of ["", "studio2"]) {
+    const result = run(invalid);
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /Unknown --visual-preset/);
+  }
+  const result = run("studio");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(JSON.parse(fs.readFileSync(report, "utf8")).rendererRoute.routed, true);
 });
 
 test("preset routing respects explicit selection, native access and parity", async () => {

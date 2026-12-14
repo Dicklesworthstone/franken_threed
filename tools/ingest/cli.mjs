@@ -166,12 +166,13 @@ async function main() {
       routeWebGPURenderer = true;
     } else if (arg === "--route-webgl-renderer") {
       routeWebGLRenderer = true;
-    } else if (arg === "--visual-preset") {
-      if (i + 1 >= args.length || args[i + 1].startsWith("-")) {
+    } else if (arg === "--visual-preset" || arg.startsWith("--visual-preset=")) {
+      const inline = arg.startsWith("--visual-preset=");
+      if (!inline && (i + 1 >= args.length || args[i + 1].startsWith("-"))) {
         console.error('Error: --visual-preset requires "parity", "studio", or "cinematic".');
         process.exit(1);
       }
-      visualPreset = args[++i];
+      visualPreset = inline ? arg.slice("--visual-preset=".length) : args[++i];
       if (!["parity", "studio", "cinematic"].includes(visualPreset)) {
         console.error(`Error: Unknown --visual-preset "${visualPreset}". Expected parity, studio, or cinematic.`);
         process.exit(1);

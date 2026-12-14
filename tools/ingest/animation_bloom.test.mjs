@@ -65,6 +65,14 @@ test("compiles explicit-layout HDR pipelines without filtering features or sampl
 });
 
 test("native bilinear bloom shares one sampler only across opted-in f16 filter passes", async () => {
+  const {device, calls} = gpuPostprocessFixture();
+  device.features = new Set(["shader-f16"]);
+  device.createSampler = undefined;
+  await assert.rejects(createGpuAnimationBloom(device, {nativeFiltering: "true"}), code("OPTIONS"));
+  await assert.rejects(createGpuAnimationBloom(device, {
+    mode: "dual-kawase-karis", nativeFiltering: true,
+  }), code("DEVICE"));
+  assert.equal(calls.modules.length, 0);
   for (const [feature, requested, enabled] of [[true, true, true], [false, true, false], [true, false, false]]) {
     const f = gpuPostprocessFixture();
     const samplers = [];

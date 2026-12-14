@@ -354,10 +354,14 @@ export async function createGpuAnimationBloom(device, options = {}) {
   if (!ANIMATION_BLOOM_MODES.includes(mode)) fail("OPTIONS", `Unknown bloom mode: ${mode}`);
   const dualKawase = mode === "dual-kawase-karis";
   const usingShaderF16 = dualKawase && resolveShaderF16Enabled(device, options.shaderF16 ?? "auto");
-  // The canvas supplies nonnegative HDR. For general inputs keep the
-  // reference shader's per-texel clamp before interpolation.
+  // Only opt in for nonnegative HDR. General inputs need a per-texel clamp.
+  if (options.nativeFiltering !== undefined && typeof options.nativeFiltering !== "boolean")
+    fail("OPTIONS", "Expected boolean nativeFiltering");
   const nativeFiltering = usingShaderF16 && options.nativeFiltering === true;
   const levels = integer(options.levels ?? 5, 1, 6, "levels");
+  // Leave room for both a four-tap half-float sum and additive upsampling
+  // through every level. Undo the power-of-two scaling once at recombination.
+  const headroom = usingShaderF16 ? (levels > 4 ? 8 : 4) : 1;
   const maxBytes = integer(
     options.maxBytes ?? 128 * 1024 * 1024,
     16,
@@ -378,6 +382,7 @@ export async function createGpuAnimationBloom(device, options = {}) {
   };
   aborted();
   for (const name of [
+    ...(nativeFiltering ? ["createSampler"] : []),
     "createTexture",
     "createBuffer",
     "createShaderModule",
@@ -511,6 +516,8 @@ export async function createGpuAnimationBloom(device, options = {}) {
           fragment: {
             module,
             entryPoint,
+            ...(usingShaderF16 && entryPoint === "karis_extract_main"
+              ? { constants: { extract_scale: 1 / headroom } } : {}),
             targets: [
               additive
                 ? {
@@ -780,7 +787,7 @@ export async function createGpuAnimationBloom(device, options = {}) {
           // divide strength by N and sample only bloom0 once so energy matches without multi-counting.
           data.setFloat32(
             8,
-            dualKawase && enabled ? settings.strength / pack.stages.length : settings.strength,
+            dualKawase && enabled ? settings.strength * headroom / pack.stages.length : settings.strength,
             true,
           );
           data.setUint32(12, enabled ? (dualKawase ? 1 : pack.stages.length) : 0, true);

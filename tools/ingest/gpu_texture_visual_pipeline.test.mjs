@@ -95,6 +95,39 @@ test('SPD 4-mip Hi-Z pyramid, half-res SSR bilateral upsample, zero-ingress text
       assert.equal(m.ok, true, `Shader ${m.name} failed: ${JSON.stringify(m)}`);
     }
 
+    // A constant HDR field stays constant through each normalized filter.
+    // Four red taps overflow half precision if added before weighting.
+    if (session.features.includes('shader-f16')) {
+      const hdr = await session.runGpuScript(`async ({device}, baseUrl) => {
+        const {createGpuAnimationBloom} = await import(baseUrl + '/f3d_visual/animation_bloom.mjs');
+        const texture = () => device.createTexture({size: [63, 63], format: 'rgba16float',
+          usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC});
+        const source = texture(), target = texture(), enc = device.createCommandEncoder();
+        enc.beginRenderPass({colorAttachments: [{view: source.createView(), loadOp: 'clear',
+          storeOp: 'store', clearValue: [20480, 8192, 1024, 1]}]}).end();
+        device.queue.submit([enc.finish()]);
+        const values = [];
+        for (const levels of [1, 2, 5, 6]) for (const nativeFiltering of [false, true]) {
+          const bloom = await createGpuAnimationBloom(device, {mode: 'dual-kawase-karis',
+            threshold: 0, strength: 0.5, levels, nativeFiltering});
+          bloom.render({source, target});
+          const read = device.createBuffer({size: 8, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ});
+          const copy = device.createCommandEncoder();
+          copy.copyTextureToBuffer({texture: target}, {buffer: read}, [1, 1]);
+          device.queue.submit([copy.finish()]);
+          await read.mapAsync(GPUMapMode.READ);
+          values.push([bloom.lastRender.levels, bloom.usingShaderF16, bloom.nativeFiltering,
+            ...new Float16Array(read.getMappedRange())]);
+          read.unmap(); read.destroy(); bloom.dispose();
+        }
+        source.destroy(); target.destroy();
+        return values;
+      }`, server.baseUrl, {fresh: true, requiredFeatures: ['shader-f16']});
+      assert.equal(hdr.ok, true, JSON.stringify(hdr));
+      assert.deepEqual(hdr.result, [1, 2, 5, 6].flatMap(levels =>
+        [false, true].map(native => [levels, true, native, 30720, 12288, 1536, 1])));
+    }
+
     const gpuRes = await session.runGpuScript(
       `async ({ device }, p) => {
         const { createGpuTextureVisualPipeline } = await import(p.baseUrl + '/f3d_visual/gpu_texture_visual_pipeline.mjs');
@@ -332,17 +365,31 @@ test('SPD 4-mip Hi-Z pyramid, half-res SSR bilateral upsample, zero-ingress text
 
         // A large model against an authored background is not a distant landscape.
         // Switch the background on the same pipeline to catch stale aerial state.
-        const air = [];
-        for (const backdrop of [{hasUserBackground: true}, {}, {isCompositedAlpha: true}, {}]) {
+        const sky = {paintSkyBackdrop: true, skyBackdropGain: 1};
+        const air = [], backdrops = [
+          {hasUserBackground: true}, {}, {isCompositedAlpha: true}, {},
+          {hasUserBackground: true, deferredIndirect: {continuousLaw: sky}},
+          {hasUserBackground: true}, {hasUserFog: true}, {deferredIndirect: {fogFrame: {}}},
+          {continuousLaw: {paintSkyBackdrop: false, skyBackdropGain: 0}}, {},
+        ];
+        const samples = device.createBuffer({size: 256 * backdrops.length,
+          usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ});
+        for (const backdrop of backdrops) {
           const before = pipe.atmosphereDiagnostics.aerialDispatches;
           const enc = device.createCommandEncoder();
-          pipe.executeTextureFrame(enc, {
+          const result = pipe.executeTextureFrame(enc, {
             colorTexture: src64.colorTex, depthTexture: src64.depthTex, targetTexture: dst64,
-            frameIndex: 9, resetHistory: true, near: 200, far: 10000, applyDither: false, ...backdrop,
+            frameIndex: 9 + air.length, near: 200, far: 10000, applyDither: false, ...backdrop,
           });
+          enc.copyTextureToBuffer({texture: dst64, origin: [32, 32]},
+            {buffer: samples, offset: 256 * air.length}, [1, 1]);
           device.queue.submit([enc.finish()]);
-          air.push(pipe.atmosphereDiagnostics.aerialDispatches - before);
+          air.push([pipe.atmosphereDiagnostics.aerialDispatches - before, result.effectiveReset]);
         }
+        await samples.mapAsync(GPUMapMode.READ);
+        const sampleBytes = new Uint8Array(samples.getMappedRange());
+        const pixels = air.map((_, i) => Array.from(sampleBytes.subarray(256*i, 256*i + 3)));
+        samples.unmap(); samples.destroy();
 
         // B. TSR 0.75x Render Scaling (48x36 internal -> 64x48 output!)
         const srcTsr = makeColorAndDepth(48, 36);
@@ -397,7 +444,7 @@ test('SPD 4-mip Hi-Z pyramid, half-res SSR bilateral upsample, zero-ingress text
           clutter,
           perspective,
           beyond,
-          distinct, batchDiffBytes, inlineDiffBytes, air,
+          distinct, batchDiffBytes, inlineDiffBytes, air, pixels,
           res64Scale: res64.renderScale,
           res64Passes: res64.passesDispatched,
           res64ZeroIngress: res64.zeroStorageIngress,
@@ -442,7 +489,12 @@ test('SPD 4-mip Hi-Z pyramid, half-res SSR bilateral upsample, zero-ingress text
     assert.ok(center < 1 && neighbor < 1 && outside === 1, `long rays must keep their reach: ${r.beyond}`);
     // Zero ingress / zero blit & TSR 0.75x scale
     assert.equal(r.res64ZeroIngress, true);
-    assert.deepEqual(r.air, [0, 1, 0, 1], 'only a generated sky should automatically add aerial haze');
+    assert.deepEqual(r.air, [
+      [0, true], [1, true], [0, true], [1, true], [0, true], [0, false],
+      [0, true], [0, false], [0, true], [1, true],
+    ], 'reset on changes to sky, compositing or fog ownership and preserve stable history');
+    assert.notDeepEqual(r.pixels[0], r.pixels[1], 'aerial haze must change the distant surface');
+    assert.deepEqual(r.pixels[4], r.pixels[0], 'the previous sky must not contaminate an authored frame');
     assert.equal(r.res64ZeroBlit, true);
     assert.equal(r.res64Scale, 1.0);
     assert.equal(r.resTsrScale, 0.75);

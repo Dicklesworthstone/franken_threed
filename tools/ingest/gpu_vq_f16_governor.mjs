@@ -49,8 +49,8 @@ export function resolveShaderF16Enabled(device, override = 'auto', { isParity = 
 
 /**
  * Feature-gated `enable f16;` Dual-Kawase Karis HDR bloom shader.
- * Coordinates & texture lookups remain `f32`; bright-pass, Karis weighting,
- * 13-tap downsample, and 9-tap tent upsample execute in `vec3<f16>` / `f16`.
+ * Coordinates, lookups and the HDR Karis reduction use f32. Sample colors,
+ * the bright pass, downsample and tent upsample use half precision.
  */
 export function dualKawaseF16Wgsl(nativeFiltering = false) {
   return /* wgsl */ `
@@ -96,7 +96,7 @@ fn f3d_luma_h(c: vec3<f16>) -> f16 {
   return dot(max(c, vec3<f16>(0.0h)), vec3<f16>(0.2126h, 0.7152h, 0.0722h));
 }
 
-fn karis_avg4_h(a: vec3<f16>, b: vec3<f16>, c: vec3<f16>, d: vec3<f16>) -> vec3<f16> {
+fn karis_avg4_h(a: vec3<f16>, b: vec3<f16>, c: vec3<f16>, d: vec3<f16>) -> vec3<f32> {
   // Compute reciprocal Karis weights in f32 so extreme HDR emitters (>16k nits) never
   // suffer f16 subnormal flush-to-zero black holes while keeping taps and blending in f16.
   let wa = 1.0 / (1.0 + f32(f3d_luma_h(a)));
@@ -105,7 +105,7 @@ fn karis_avg4_h(a: vec3<f16>, b: vec3<f16>, c: vec3<f16>, d: vec3<f16>) -> vec3<
   let wd = 1.0 / (1.0 + f32(f3d_luma_h(d)));
   let sum_w = max(wa + wb + wc + wd, 1e-6);
   let num = vec3<f32>(a) * wa + vec3<f32>(b) * wb + vec3<f32>(c) * wc + vec3<f32>(d) * wd;
-  return vec3<f16>(clamp(num / sum_w, vec3<f32>(0.0), vec3<f32>(65000.0)));
+  return clamp(num / sum_w, vec3<f32>(0.0), vec3<f32>(65000.0));
 }
 
 fn bright_h(color: vec3<f16>) -> vec3<f16> {
@@ -120,6 +120,7 @@ fn bright_h(color: vec3<f16>) -> vec3<f16> {
   return c * scale;
 }
 
+override extract_scale: f32 = 1.0;
 @fragment fn karis_extract_main(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
   let dst_dims = max(vec2<f32>(textureDimensions(source)) * 0.5, vec2<f32>(1.0));
   let uv = p.xy / dst_dims;
@@ -144,8 +145,9 @@ fn bright_h(color: vec3<f16>) -> vec3<f16> {
   let g3 = karis_avg4_h(f, g, k, l);
   let g4 = karis_avg4_h(g, h, l, m);
 
-  let color = g0 * 0.5h + (g1 + g2 + g3 + g4) * 0.125h;
-  return vec4<f32>(min(vec3<f32>(color), vec3<f32>(65504.0)), 1.000732421875);
+  // Keep the reduction in f32. Four bright taps can exceed 65504 before weighting.
+  let color = g0 * 0.5 + (g1 + g2 + g3 + g4) * 0.125;
+  return vec4<f32>(color * extract_scale, 1.000732421875);
 }
 
 @fragment fn kawase_downsample_main(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
@@ -166,9 +168,9 @@ fn bright_h(color: vec3<f16>) -> vec3<f16> {
   let l = sample_bilinear_h(source, uv + vec2<f32>( 0.0,  2.0) * t);
   let m = sample_bilinear_h(source, uv + vec2<f32>( 2.0,  2.0) * t);
   var color = g * 0.125h;
-  color += (a + c + k + m) * 0.03125h;
-  color += (b + f + h + l) * 0.0625h;
-  color += (d + e + i + j) * 0.125h;
+  color += a * 0.03125h + c * 0.03125h + k * 0.03125h + m * 0.03125h;
+  color += b * 0.0625h + f * 0.0625h + h * 0.0625h + l * 0.0625h;
+  color += d * 0.125h + e * 0.125h + i * 0.125h + j * 0.125h;
   return vec4<f32>(min(max(vec3<f32>(color), vec3<f32>(0.0)), vec3<f32>(65504.0)), 1.0);
 }
 

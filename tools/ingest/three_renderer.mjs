@@ -3116,6 +3116,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
             this.info.f3d.visualPreset.depthFormat = this._hdrDepthFormat ?? null;
             this.info.f3d.visualPreset.internalReversedZ = Boolean(this._internalReversedZ);
             this.info.f3d.visualPreset.shaderF16 = Boolean(sessDiag.shaderF16);
+            this.info.f3d.visualPreset.nativeBloomFiltering = sessDiag.nativeBloomFiltering === true;
             if (sessDiag.reflectionProbes) this.info.f3d.visualPreset.reflectionProbes = sessDiag.reflectionProbes;
             if (sessDiag.hizCulling) this.info.f3d.visualPreset.hizCulling = sessDiag.hizCulling;
             if (this._governor) this.info.f3d.visualPreset.governor = this._governor.provenance;

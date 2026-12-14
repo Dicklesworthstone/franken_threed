@@ -166,6 +166,32 @@ test('studio reuses intermediate bindings and submits visual, bloom, exposure an
   drained(f);
 });
 
+test('forward draws preserve fog and background policy without assuming borrowed HDR is nonnegative', async () => {
+  const {f} = studioFixture();
+  f.device.features = new Set(['shader-f16']);
+  const continuousLaw = {paintSkyBackdrop: false};
+  f.source.bridge = {lastRenderMetadata: {hasNonGbufferDraws: true, fogFrame: {}, continuousLaw}};
+  let inputs;
+  const owner = await make(f, {visualPreset: 'studio', visualPipeline: {
+    zeroStorageIngress: true,
+    jitterForFrame: () => [0, 0],
+    executeTextureFrame(_encoder, frame) { inputs = frame; return {}; },
+  }});
+  owner.render(null);
+  assert.equal(inputs.deferredIndirect, undefined);
+  assert.equal(inputs.hasUserFog, true);
+  assert.equal(inputs.continuousLaw, continuousLaw);
+  assert.equal(owner.diagnostics.renderer.shaderF16, true);
+  assert.equal(owner.diagnostics.renderer.nativeBloomFiltering, false);
+  f.source.bridge.lastRenderMetadata = null;
+  owner.render(null);
+  assert.equal(inputs.hasUserFog, false);
+  assert.equal(inputs.continuousLaw, undefined);
+  await owner.whenIdle();
+  owner.dispose();
+  drained(f);
+});
+
 test('optional visual textures follow actual draws and are shared between uniform slots', async () => {
   const {f} = studioFixture();
   const pipeline = await createGpuTextureVisualPipeline(f.device, {

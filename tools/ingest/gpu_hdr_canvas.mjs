@@ -563,6 +563,9 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
                     enableSkyBackdrop: skyBackdrop,
                     isCompositedAlpha: transparent === true,
                     hasUserBackground: Boolean(input?.scene?.background),
+                    // Forward-only draws can also have authored fog or a background node.
+                    hasUserFog: Boolean(renderMeta?.fogFrame),
+                    continuousLaw: renderMeta?.continuousLaw,
                     ...(activeVisualPipeline.zeroStorageIngress ? {hdrPassThrough: true} : {}),
                     colorTexture: presentSource,
                     depthTexture: depthTex,
@@ -898,7 +901,7 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
             softKnee: activePreset.bloom.softKnee,
             strength: activePreset.bloom.strength,
             shaderF16,
-            nativeFiltering: activeVisualPipeline?.zeroStorageIngress === true,
+            nativeFiltering: activeVisualPipeline?.nonnegativeHdrOutput === true,
             maxBytes: hdr.maxBytes,
             signal,
           }).then(
