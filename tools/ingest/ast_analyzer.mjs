@@ -1594,7 +1594,11 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
       if (!origins.has(cell)) return Boolean((cell.consumerSource ?? 0n) & expected);
       if (!cell.consumerVariable || visiting.has(cell)) return false;
       visiting.add(cell);
-      const result = origins.get(cell).every(value => visit(value));
+      const cellOrigins = origins.get(cell);
+      const isNullLiteral = v => v?.type === "Literal" && v.value === null;
+      const result = expected === PASS
+        ? cellOrigins.some(v => !isNullLiteral(v)) && cellOrigins.every(v => isNullLiteral(v) || visit(v))
+        : cellOrigins.every(value => visit(value));
       visiting.delete(cell);
       return result;
     }
@@ -1778,7 +1782,77 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
           }
         }
       }
-      if (!declaration && !alias && !call && !event && !managerCallback) { closed = false; break; }
+      // A 0-arg strict-mode listener passed to a discarded `.then(render)` on a
+      // genuine native Promise chain (closed async helper or Promise.resolve())
+      // or to a verified lil-gui `.onChange(render)` / `.onFinishChange(render)`
+      // cannot receive controls, renderer, or leak via `.caller`/`.arguments`.
+      const isNativePromiseChain = (expr, depth = 0) => {
+        if (!expr || depth > 16 || expr.type !== "CallExpression" || expr.optional) return false;
+        if (closedHelpers.has(localHelper(expr)) && localHelper(expr)?.async === true) return true;
+        if (expr.callee.type !== "MemberExpression" || expr.callee.optional) return false;
+        const names = staticPropertyNames(expr.callee);
+        if (expr.arguments.length === 0 && names?.every(name => name === "resolve") &&
+            expr.callee.object.type === "Identifier" && expr.callee.object.name === "Promise" &&
+            !binding(expr.callee.object).local) return true;
+        if (expr.arguments.length === 1 && names?.every(name => name === "then"))
+          return isNativePromiseChain(expr.callee.object, depth + 1);
+        return false;
+      };
+      const isClosedGuiControllerSource = (expr, depth = 0) => {
+        if (!expr || depth > 32) return false;
+        if (expr.type === "ChainExpression") return isClosedGuiControllerSource(expr.expression, depth + 1);
+        if (expr.type === "CallExpression" && expr.callee.type === "MemberExpression" &&
+            !expr.arguments.some(v => v.type === "SpreadElement")) {
+          const names = staticPropertyNames(expr.callee);
+          if (names?.every(name => name === "add" || name === "addColor")) return isClosedGuiReceiver(expr.callee.object);
+          if (names?.every(name => guiControllerMethods.has(name))) return isClosedGuiControllerSource(expr.callee.object, depth + 1);
+        }
+        return false;
+      };
+      const closedAsyncThen = callback.params.length === 0 && ast.sourceType === "module" && !replacedPromiseAll &&
+        parent?.type === "CallExpression" && !parent.optional && parent.arguments.length === 1 && parent.arguments[0] === node &&
+        parents.get(parent)?.type === "ExpressionStatement" &&
+        parent.callee.type === "MemberExpression" && !parent.callee.optional &&
+        staticPropertyNames(parent.callee)?.every(name => name === "then") &&
+        isNativePromiseChain(parent.callee.object);
+      const closedGuiOnChange = callback.params.length === 0 && ast.sourceType === "module" &&
+        parent?.type === "CallExpression" && !parent.optional && parent.arguments.length === 1 && parent.arguments[0] === node &&
+        parent.callee.type === "MemberExpression" && !parent.callee.optional &&
+        staticPropertyNames(parent.callee)?.every(name => name === "onChange" || name === "onFinishChange") &&
+        (isClosedGuiReceiver(parent.callee.object) && parents.get(parent)?.type === "ExpressionStatement" ||
+          isClosedGuiControllerSource(parent.callee.object) && isClosedGuiControllerChain(parent));
+      const isConfinedBaseTextureLoader = expr => {
+        const isCtor = e => e?.type === "NewExpression" && !e.arguments.some(v => v.type === "SpreadElement") &&
+          e.arguments.length === 0 && e.callee.type === "MemberExpression" && !e.callee.optional &&
+          staticPropertyNames(e.callee)?.every(name => name === "TextureLoader") &&
+          closedConsumerValue(e.callee.object, BASE_NAMESPACE);
+        if (isCtor(expr)) return true;
+        if (expr?.type !== "Identifier") return false;
+        const lCell = binding(expr);
+        if (!lCell?.consumerVariable || origins.get(lCell)?.length !== 1 || !isCtor(origins.get(lCell)[0])) return false;
+        for (const lNode of nodes) {
+          if (lNode.type === "ExportNamedDeclaration" && !lNode.source &&
+              (lNode.specifiers.some(spec => binding(spec.local) === lCell) ||
+                lNode.declaration?.type === "VariableDeclaration" && lNode.declaration.declarations.some(d => d.id.type === "Identifier" && binding(d.id) === lCell)) ||
+              lNode.type === "ExportDefaultDeclaration" && lNode.declaration?.type === "Identifier" && binding(lNode.declaration) === lCell) return false;
+          if (lNode.type !== "Identifier" || binding(lNode) !== lCell) continue;
+          const lParent = parents.get(lNode);
+          if (lParent?.type === "VariableDeclarator" && lParent.id === lNode) continue;
+          if (lParent?.type === "MemberExpression" && lParent.object === lNode && !lParent.optional && !recordWrite(lParent) &&
+              parents.get(lParent)?.type === "CallExpression" && parents.get(lParent).callee === lParent &&
+              !parents.get(lParent).arguments.some(v => v.type === "SpreadElement") &&
+              staticPropertyNames(lParent)?.every(name => ["load", "setPath", "setResourcePath", "setCrossOrigin"].includes(name))) continue;
+          return false;
+        }
+        return true;
+      };
+      const closedTextureLoadCallback = callback.params.length === 0 && ast.sourceType === "module" &&
+        parent?.type === "CallExpression" && !parent.optional && !parent.arguments.some(v => v.type === "SpreadElement") &&
+        parent.arguments.length >= 2 && parent.arguments.length <= 4 && parent.arguments.slice(1).includes(node) &&
+        parent.callee.type === "MemberExpression" && !parent.callee.optional &&
+        staticPropertyNames(parent.callee)?.every(name => name === "load") &&
+        isConfinedBaseTextureLoader(parent.callee.object);
+      if (!declaration && !alias && !call && !event && !managerCallback && !closedAsyncThen && !closedGuiOnChange && !closedTextureLoadCallback) { closed = false; break; }
     }
     listenerReferences.set(callback, closed);
     return closed;
@@ -1888,9 +1962,13 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
     });
     return closed;
   };
-  const composerMethods = new Set(["render", "addPass", "insertPass", "removePass", "swapBuffers", "reset", "setSize", "setPixelRatio", "dispose", "isLastEnabledPass"]);
-  const composerViews = new Set(["renderer", "renderToScreen", "renderTarget1", "renderTarget2", "readBuffer", "writeBuffer"]);
-  const passMethods = new Set(["render", "setSize", "dispose", "setGBuffer", "setSceneClipBox", "updateGtaoMaterial", "updatePdMaterial"]);
+  const composerMethods = new Set(["render", "addPass", "insertPass", "removePass", "swapBuffers", "reset", "setSize", "setPixelRatio", "dispose", "isLastEnabledPass",
+    "setEyeSeparation"]);
+  const composerSettings = new Set(["renderToScreen", "eyeSep", "planeDistance"]);
+  const composerViews = new Set(["renderer", "renderToScreen", "renderTarget1", "renderTarget2", "readBuffer", "writeBuffer",
+    "eyeSep", "planeDistance", "colorMatrixLeft", "colorMatrixRight"]);
+  const passMethods = new Set(["render", "setSize", "dispose", "setGBuffer", "setSceneClipBox", "updateGtaoMaterial", "updatePdMaterial",
+    "setPixelSize", "setTransition", "useTexture", "setTexture", "setTextureThreshold"]);
   const passSettings = new Set(["enabled", "needsSwap", "clear", "renderToScreen", "inverse", "scene", "camera", "overrideMaterial",
     "clearColor", "clearAlpha", "clearDepth", "material", "uniforms", "textureID", "map", "opacity",
     "strength", "radius", "threshold", "resolution", "damp", "sampleLevel", "unbiased", "accumulate", "accumulateIndex",
@@ -1899,7 +1977,8 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
     "normalMaterial", "ssaoMaterial", "gtaoMaterial", "pdMaterial", "blurMaterial", "depthRenderMaterial", "copyMaterial", "blendMaterial",
     "normalRenderTarget", "ssaoRenderTarget", "blurRenderTarget", "gtaoRenderTarget", "pdRenderTarget", "gtaoMap", "depthTexture", "normalTexture",
     "selectedObjects", "visibleEdgeColor", "hiddenEdgeColor", "edgeGlow", "usePatternTexture", "patternTexture",
-    "edgeThickness", "edgeStrength", "downSampleRatio", "pulsePeriod", "renderScene", "renderCamera"]);
+    "edgeThickness", "edgeStrength", "downSampleRatio", "pulsePeriod", "renderScene", "renderCamera",
+    "lut", "intensity", "goWild", "pixelSize", "normalEdgeStrength", "depthEdgeStrength", "pixelatedMaterial", "tCube", "params"]);
   const computationMethods = new Set(["setDataType", "addVariable", "setVariableDependencies", "init", "compute",
     "getCurrentRenderTarget", "getAlternateRenderTarget", "dispose", "addResolutionDefine", "createShaderMaterial",
     "createRenderTarget", "createTexture", "renderTexture", "doRenderTarget"]);
@@ -2153,7 +2232,10 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
     "clearAlpha", "clearDepth", "opacity", "strength", "radius", "threshold", "damp",
     "sampleLevel", "unbiased", "accumulate", "output", "width", "height",
     "kernelRadius", "minDistance", "maxDistance", "blendIntensity",
-    "edgeGlow", "usePatternTexture", "edgeThickness", "edgeStrength", "downSampleRatio", "pulsePeriod"]);
+    "edgeGlow", "usePatternTexture", "edgeThickness", "edgeStrength", "downSampleRatio", "pulsePeriod",
+    "enabled", "intensity", "goWild", "pixelSize", "normalEdgeStrength", "depthEdgeStrength"]);
+  const guiRendererScalarSettings = new Set(["toneMappingExposure", "localClippingEnabled", "sortObjects",
+    "autoClear", "autoClearColor", "autoClearDepth", "autoClearStencil"]);
   const guiControlsScalarSettings = new Set(["enabled", "autoRotate", "autoRotateSpeed", "enableDamping", "dampingFactor",
     "minDistance", "maxDistance", "minZoom", "maxZoom", "minPolarAngle", "maxPolarAngle", "minAzimuthAngle", "maxAzimuthAngle",
     "minTargetRadius", "maxTargetRadius", "enableZoom", "zoomSpeed", "zoomToCursor", "enableRotate", "rotateSpeed",
@@ -2272,6 +2354,9 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
         if (nextNames?.every(name => name === "add" || name === "addColor")) return isClosedGuiControllerChain(nextCall);
         if (nextNames?.every(name => guiChainMethods.has(name) || name === "addFolder"))
           return isDiscardedOrSafeGuiChain(nextCall, depth + 1);
+        if (nextNames?.every(name => name === "onChange" || name === "onFinishChange") &&
+            nextCall.arguments.length === 1 && isClosedGuiCallback(nextCall.arguments[0]))
+          return isDiscardedOrSafeGuiChain(nextCall, depth + 1);
       }
       return false;
     };
@@ -2295,6 +2380,9 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
           if (names?.every(name => name === "add" || name === "addColor") &&
               isClosedGuiControllerChain(callNode)) continue;
           if (names?.every(name => guiChainMethods.has(name) || name === "addFolder") &&
+              isDiscardedOrSafeGuiChain(callNode)) continue;
+          if (names?.every(name => name === "onChange" || name === "onFinishChange") &&
+              callNode.arguments.length === 1 && isClosedGuiCallback(callNode.arguments[0]) &&
               isDiscardedOrSafeGuiChain(callNode)) continue;
         }
       }
@@ -2328,7 +2416,8 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
     if (prop?.type !== "Literal" || typeof prop.value !== "string") return false;
     const bits = kind(argument) & RESOURCE;
     const validTarget = bits === PASS && closedConsumerValue(argument, PASS) && guiPassScalarSettings.has(prop.value) ||
-      bits === CONTROLS && closedConsumerValue(argument, CONTROLS) && guiControlsScalarSettings.has(prop.value);
+      bits === CONTROLS && closedConsumerValue(argument, CONTROLS) && guiControlsScalarSettings.has(prop.value) ||
+      bits === RENDERER && closedConsumerValue(argument, RENDERER) && guiRendererScalarSettings.has(prop.value);
     return validTarget && isClosedGuiReceiver(call.callee.object) && isClosedGuiControllerChain(call);
   };
   // Direct read-only boolean backend-kind checks (`renderer.backend.isWebGLBackend`
@@ -2503,7 +2592,7 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
         node.type === "ForInStatement" || node.type === "ForOfStatement" ? node.left : null;
       if (target?.type === "MemberExpression") {
         const names = staticPropertyNames(target);
-        if (names?.some(name => name === "all" || name === "Promise" || name === "then" || name === "prototype" || name === "__proto__")) return true;
+        if (names?.some(name => name === "all" || name === "resolve" || name === "Promise" || name === "then" || name === "prototype" || name === "__proto__")) return true;
         if (!names && (target.object.type === "Identifier" && target.object.name === "Promise" && !binding(target.object).local ||
             objectIntrinsic(target.object, new Set(), 0, true))) return true;
       }
@@ -2667,9 +2756,12 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
         report(node, "renderer-constructor-mutation");
       if (node.left.type === "MemberExpression" && kind(node.left.object) & CONTROLS &&
           !staticPropertyNames(node.left)?.every(name => controlsSettings.has(name))) report(node, "controls-member-write");
-      if (node.left.type === "MemberExpression" && kind(node.left.object) & (COMPOSER | PASS) &&
-          !staticPropertyNames(node.left)?.every(name => kind(node.left.object) & COMPOSER ? name === "renderToScreen" : passSettings.has(name)))
-        report(node, "postprocessing-member-write");
+      if (node.left.type === "MemberExpression" && kind(node.left.object) & (COMPOSER | PASS)) {
+        const k = kind(node.left.object);
+        if (!staticPropertyNames(node.left)?.every(name =>
+            (!(k & COMPOSER) || composerSettings.has(name)) && (!(k & PASS) || passSettings.has(name))))
+          report(node, "postprocessing-member-write");
+      }
       if (node.left.type === "MemberExpression" && kind(node.left.object) & GPGPU &&
           !staticPropertyNames(node.left)?.every(name => computationSettings.has(name)))
         report(node, "gpu-computation-member-write");
@@ -2754,10 +2846,14 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
           parents.get(node)?.type === "CallExpression" && parents.get(node).callee === node &&
           (controlsMethods.has(name) || closedControlsListener(parents.get(node)))))
         report(node, "opaque-controls-member");
-      else if (kind(node.object) & (COMPOSER | PASS) && !names.every(name =>
-          (kind(node.object) & COMPOSER ? composerViews : passSettings).has(name) ||
-          (kind(node.object) & COMPOSER ? composerMethods : passMethods).has(name) && parents.get(node)?.type === "CallExpression" && parents.get(node).callee === node))
-        report(node, "opaque-postprocessing-member");
+      else if (kind(node.object) & (COMPOSER | PASS)) {
+        const k = kind(node.object);
+        const isCall = parents.get(node)?.type === "CallExpression" && parents.get(node).callee === node;
+        if (!names.every(name =>
+            (!(k & COMPOSER) || composerViews.has(name) || isCall && composerMethods.has(name)) &&
+            (!(k & PASS) || passSettings.has(name) || isCall && passMethods.has(name))))
+          report(node, "opaque-postprocessing-member");
+      }
       else if (kind(node.object) & GPGPU && !names.every(name => computationViews.has(name) ||
           computationMethods.has(name) && parents.get(node)?.type === "CallExpression" && parents.get(node).callee === node))
         report(node, "opaque-gpu-computation-member");

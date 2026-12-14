@@ -1774,3 +1774,44 @@ test("private LoadingManager closes single-file EXRLoader and non-parser GLTFLoa
     );
   }
 });
+
+test("confined Object.keys(constObj).forEach with pure regex branch narrowing closes LUT loaders while rejecting key mutations or escapes", () => {
+  const cubeUrl = rootUrl + "examples/jsm/loaders/LUTCubeLoader.js";
+  const lut3dlUrl = rootUrl + "examples/jsm/loaders/LUT3dlLoader.js";
+  const lutImgUrl = rootUrl + "examples/jsm/loaders/LUTImageLoader.js";
+  const imports = `import { LUTCubeLoader } from ${JSON.stringify(cubeUrl)};
+    import { LUT3dlLoader } from ${JSON.stringify(lut3dlUrl)};
+    import { LUTImageLoader } from ${JSON.stringify(lutImgUrl)};`;
+  const requests = discover(`${imports}
+    const lutMap = { 'Bourbon.CUBE': null, 'Cine.3dl': null, 'NeutralLUT': null };
+    Object.keys(lutMap).forEach(name => {
+      if (/\\.CUBE$/i.test(name)) {
+        new LUTCubeLoader().load('luts/' + name, result => { lutMap[name] = result; });
+      } else if (/LUT$/i.test(name)) {
+        new LUTImageLoader().load(\`luts/\${name}.png\`, result => { lutMap[name] = result; });
+      } else {
+        new LUT3dlLoader().load('luts/' + name, result => { lutMap[name] = result; });
+      }
+    });
+    const cur = lutMap['Bourbon.CUBE'];`);
+  assert.deepEqual(
+    requests.map(r => [r.loader, r.url]),
+    [
+      ["LUTCubeLoader", "luts/Bourbon.CUBE"],
+      ["LUTImageLoader", "luts/NeutralLUT.png"],
+      ["LUT3dlLoader", "luts/Cine.3dl"],
+    ],
+  );
+
+  for (const unsafe of [
+    `export const lutMap = { 'a.CUBE': null }; Object.keys(lutMap).forEach(n => { new LUTCubeLoader().load('luts/' + n); });`,
+    `const lutMap = { 'a.CUBE': null }; lutMap['extra.CUBE'] = 1; Object.keys(lutMap).forEach(n => { new LUTCubeLoader().load('luts/' + n); });`,
+    `const lutMap = { 'a.CUBE': null }; lutMap[dyn] = 1; Object.keys(lutMap).forEach(n => { new LUTCubeLoader().load('luts/' + n); });`,
+    `const lutMap = { 'a.CUBE': null }; delete lutMap['a.CUBE']; Object.keys(lutMap).forEach(n => { new LUTCubeLoader().load('luts/' + n); });`,
+    `const lutMap = { 'a.CUBE': null }; Object.assign(lutMap, extra); Object.keys(lutMap).forEach(n => { new LUTCubeLoader().load('luts/' + n); });`,
+    `const lutMap = { 'a.CUBE': null }; leak(lutMap); Object.keys(lutMap).forEach(n => { new LUTCubeLoader().load('luts/' + n); });`,
+    `const lutMap = { 'a.CUBE': null }; const c = lutMap.constructor; Object.keys(lutMap).forEach(n => { new LUTCubeLoader().load('luts/' + n); });`,
+  ]) {
+    assert.deepEqual(discover(`${imports} ${unsafe}`), [], unsafe);
+  }
+});

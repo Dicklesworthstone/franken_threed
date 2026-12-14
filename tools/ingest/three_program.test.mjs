@@ -576,3 +576,26 @@ test('WebGLLights shadow state: r186 sorting, shadow uniforms, maps by light typ
   assert.ok(program.reflection.textures.some(t => t.name === 'pointShadowMap' && t.comparison && t.dimension === 'cube'));
   assert.ok(program.reflection.uniforms.some(u => u.name === 'receiveShadow'));
 });
+
+test('InstancedMesh with morphAttributes packs safely before setMorphAt creates morphTexture (undefined morphTargetInfluences)', t => {
+  const support = createThreeProgramSupport({three: T, state: () => state});
+  const geom = new T.BoxGeometry();
+  geom.morphAttributes.position = [new T.BufferAttribute(new Float32Array(geom.attributes.position.array.length), 3)];
+  const material = new T.MeshBasicMaterial();
+  const inst = new T.InstancedMesh(geom, material, 2);
+  const camera = new T.PerspectiveCamera();
+  t.after(() => { geom.dispose(); material.dispose(); inst.dispose(); support.dispose?.(); });
+  assert.equal(inst.morphTexture, null);
+  assert.equal(inst.morphTargetInfluences, undefined);
+  const {program: {reflection}} = support.compile(material, inst);
+  const bytes = new Uint8Array(reflection.uniformBufferSize);
+  const view = new DataView(bytes.buffer);
+  const infU = reflection.uniforms.find(u => u.name === 'morphTargetInfluences');
+  const baseU = reflection.uniforms.find(u => u.name === 'morphTargetBaseInfluence');
+  assert.ok(infU && baseU);
+  view.setFloat32(infU.node.offset, 0.75, true);
+  view.setFloat32(baseU.node.offset, 0.25, true);
+  assert.doesNotThrow(() => support.pack(reflection, support.refresh(material), inst, camera, bytes));
+  assert.equal(view.getFloat32(baseU.node.offset, true), 1);
+  assert.equal(view.getFloat32(infU.node.offset, true), 0);
+});

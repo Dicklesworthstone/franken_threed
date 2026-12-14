@@ -391,3 +391,26 @@ test('responsive root URLs, empty sets and missing resources preserve closure bo
     assert.equal(fs.existsSync(output), false);
   }
 });
+
+test('constructor this-field img.src emits copyOnly without standalone admission and rejects mutated or reassigned fields', () => {
+  const {sites} = analyzeDocumentMedia(`function Helper() {
+    this._bg = document.createElement('img');
+    this._bg.src = 'textures/uv_grid.jpg';
+  }`);
+  assert.equal(sites.length, 1);
+  assert.equal(sites[0].admitted, false);
+  assert.equal(sites[0].copyOnly, true);
+  assert.deepEqual(sites[0].resources, ['textures/uv_grid.jpg']);
+
+  for (const unsafe of [
+    `function H() { this._bg = document.createElement('img'); this._bg = other; this._bg.src = 'a.jpg'; }`,
+    `function H() { this._bg = document.createElement('img'); delete this._bg; this._bg.src = 'a.jpg'; }`,
+    `function H() { this._bg.src = 'a.jpg'; this._bg = document.createElement('img'); }`,
+    `function H() { this._bg = document.createElement('img'); this._bg.src = dyn; }`,
+    `document.createElement = fake; function H() { this._bg = document.createElement('img'); this._bg.src = 'a.jpg'; }`,
+    `function H() { this._bg = document.createElement('img'); this._bg.src = 'a.jpg'; }`,
+  ]) {
+    const res = analyzeDocumentMedia(unsafe, {sourceType: unsafe.includes('createElement =') || unsafe.includes('other') || unsafe.includes('delete') || unsafe.includes('dyn') || unsafe.startsWith(`function H() { this._bg.src`) ? 'module' : 'script'});
+    assert.ok(res.sites.every(s => !s.admitted && !s.copyOnly), unsafe);
+  }
+});

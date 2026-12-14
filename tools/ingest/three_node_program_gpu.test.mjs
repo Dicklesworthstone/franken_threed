@@ -895,6 +895,53 @@ test('removing one shared record preserves peers while the final removal release
   assert.notEqual(replacement.pipelines.normal, c.pipelines.normal); assert.equal(f.pipelines.length, before + 2);
 });
 
+test('matching live targets share validated pipelines while owning separate draw bytes and resources', async t => {
+  const f = rig(t), program = texturedProgram(f), options = {nodeProgram: program, raster: f.raster};
+  const target = () => {
+    const owner = createThreeNodeProgramMeshes({device: f.device, format: 'rgba8unorm', depthFormat: 'depth24plus',
+      sampleCount: 1, maxDraws: 4, label: 'other-target', fail, scoped: f.scoped});
+    t.after(() => owner.dispose());
+    return owner;
+  };
+  const first = await f.add([], options), other = target(), second = await other.add(f.gpu, options);
+  assert.equal(f.pipelines.length, 2);
+  assert.equal(first.pipelines.normal, second.pipelines.normal);
+  assert.equal(first.pipelines.flipped, second.pipelines.flipped);
+  const resources = sampled(), a = f.stage(first, [11], {nodeResources: resources}), b = {};
+  const bytes = new Uint8Array(16).fill(22);
+  other.stage(second, {nodeResources: resources, nodeUniforms: [bytes]}, b);
+  f.owner.prepare(); other.prepare(); f.owner.write(); other.write();
+  assert.notEqual(a.nodeProgram.groups[0].group, b.nodeProgram.groups[0].group);
+  assert.equal(packet(a, 0)[0], 11);
+  assert.equal(packet(b, 0)[0], 22);
+  const independent = rig(t), foreign = await independent.add([], options);
+  assert.notEqual(foreign.pipelines.normal, first.pipelines.normal);
+  f.owner.dispose();
+  const third = target(), retained = await third.add(f.gpu, options);
+  assert.equal(retained.pipelines.normal, second.pipelines.normal);
+  other.remove(second); third.dispose();
+  assert.notEqual((await other.add(f.gpu, options)).pipelines.normal, first.pipelines.normal);
+  other.dispose();
+});
+
+test('disposing a compiling target cannot reject a peer or publish its abandoned pipeline', async t => {
+  const f = rig(t), release = f.holdPipelines(), options = {nodeProgram: f.program([]), raster: f.raster};
+  const peer = createThreeNodeProgramMeshes({device: f.device, format: 'rgba8unorm', depthFormat: 'depth24plus',
+    sampleCount: 1, maxDraws: 8, label: 'peer', fail, scoped: f.scoped});
+  t.after(() => peer.dispose());
+  const abandoned = assert.rejects(f.add([], options), {code: 'ANIMATION_RENDER_DISPOSED'});
+  const pending = peer.add(f.gpu, options);
+  assert.equal(f.pipelines.length, 4, 'pending compilation belongs to each owner');
+  f.owner.dispose();
+  await abandoned;
+  release();
+  const record = await pending;
+  assert.equal(record.pipelines.normal, f.pipelines[2]);
+  peer.remove(record);
+  assert.notEqual((await peer.add(f.gpu, options)).pipelines.normal, f.pipelines[0]);
+  assert.equal(f.pipelines.length, 6);
+});
+
 test('native pipelines reuse prewarmed modules across independent target owners', async t => {
   const f = rig(t), program = f.program([16]);
   const vertex = gpuProgramModule(f.device, {code: program.vertex, label: 'conversion-warmup'});

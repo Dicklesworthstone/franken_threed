@@ -616,8 +616,13 @@ test('closed canvas input listeners, lil-gui controls bindings, and private cons
     const gui = new GUI();
     gui.add(state.controls, 'enableDamping').onChange(function (value) { state.controls.enableDamping = value; });
     gui.add(state.controls, 'dampingFactor').min(0).max(1).step(0.01);
+    gui.add(renderer, 'toneMappingExposure', 0, 2).name('exposure');
     const folder = gui.addFolder('Camera');
     folder.add(state.controls, 'autoRotate');
+    function renderNow() { renderer.render(scene, camera); }
+    controls.addEventListener('change', renderNow);
+    async function initLater() { await Promise.resolve(); }
+    initLater().then(renderNow);
   `));
 
   for (const unsafe of [
@@ -635,12 +640,16 @@ test('closed canvas input listeners, lil-gui controls bindings, and private cons
     `const gui = new GUI(); gui.add(controls, 'enableDamping'); leak(gui.controllers[0].object);`,
     `const gui = new GUI(); gui.add(controls, 'enableDamping'); gui.onChange(e => leak(e.object));`,
     `const gui = new GUI(); gui.add(controls, 'update');`,
-    `const gui = new GUI(); gui.add(renderer, 'toneMappingExposure');`,
+    `const gui = new GUI(); gui.add(renderer, 'domElement');`,
+    `const gui = new GUI(); gui.add(renderer, 'render');`,
+    `const gui = new GUI(); gui.add(renderer, 'getContext');`,
     `const gui = new GUI(); const p = { r: 1 }; const c = gui.add(p, 'r'); gui.add(controls, 'enableDamping'); leak(c.parent);`,
     `const gui = new GUI(); const f = gui.addFolder('x'); f.add(controls, 'enableDamping'); leak(f);`,
     `const gui = new GUI(); gui.add = evil; gui.add(controls, 'enableDamping');`,
     `const state = {}; state.controls = controls; state.controls = null;`,
     `const state = {}; state.controls = controls; leak(state);`,
+    `function renderNow() { renderer.render(scene, camera); } controls.addEventListener('change', renderNow); unknownPromise().then(renderNow);`,
+    `function renderNow() { renderer.render(scene, camera); } controls.addEventListener('change', renderNow); async function initLater() {} const p = initLater().then(renderNow); leak(p);`,
   ]) {
     await remainsExact(makeCase(unsafe));
   }
@@ -741,7 +750,8 @@ test('verified lil-gui pass scalar bindings, FXAAPass, and private const records
     `const gui = new GUI(); gui.add(ssaoPass, 'enabled'); leak(gui.controllers[0].object);`,
     `const gui = new GUI(); gui.add(ssaoPass, 'enabled'); gui.onChange(e => leak(e.object));`,
     `const gui = new GUI(); gui.add(ssaoPass, 'render');`,
-    `const gui = new GUI(); gui.add(renderer, 'toneMappingExposure');`,
+    `const gui = new GUI(); gui.add(renderer, 'domElement');`,
+    `const gui = new GUI(); gui.add(renderer, 'render');`,
     `const gui = new GUI(); const p = { r: 1 }; const c = gui.add(p, 'r'); gui.add(ssaoPass, 'enabled'); leak(c.parent);`,
     `const gui = new GUI(); const f = gui.addFolder('x'); f.add(ssaoPass, 'enabled'); leak(f);`,
     `const gui = new GUI(); const f = gui.addFolder('x'); f.add(ssaoPass, 'enabled'); leak(gui);`,
@@ -759,4 +769,246 @@ test('verified lil-gui pass scalar bindings, FXAAPass, and private const records
 
   assert.ok(runApp(`const gui = new GUI(); gui.add(ssaoPass, 'enabled');`, guiUrl).escapes.length > 0);
   assert.ok(runApp('', fxaaPassUrl).escapes.length > 0);
+});
+
+test('verified Wave-9 postprocessing passes, lil-gui renderer scalar bindings, and closed init().then(render) close ownership while rejecting leaks', () => {
+  const upstream = new URL('../../upstream/three.js/', import.meta.url);
+  const threeModule = new URL('build/three.module.js', upstream).href;
+  const entry = new URL('examples/wave9_contract_check.js', upstream).href;
+  const loadMod = url => {
+    const code = fs.readFileSync(new URL(url), 'utf8');
+    const a = analyzeModuleAst(code, url);
+    const reqs = a.staticImports.map(r => ({
+      ...r, resolved_id: r.specifier === 'three' ? threeModule : new URL(r.specifier, url).href, module_type: 'javascript',
+    }));
+    return {
+      id: url, code,
+      node: {
+        id: url, module_type: 'javascript', content_hash: hash(code),
+        static_imports: reqs, static_exports: a.staticExports, dynamic_imports: a.dynamicImports,
+        renderer_construction_sites: a.renderer_construction_sites,
+        routing_facts: a.routing_facts, routingFacts: a.routing_facts,
+      },
+    };
+  };
+  const urls = [
+    new URL('examples/jsm/libs/lil-gui.module.min.js', upstream).href,
+    new URL('examples/jsm/controls/OrbitControls.js', upstream).href,
+    new URL('examples/jsm/postprocessing/Pass.js', upstream).href,
+    new URL('examples/jsm/postprocessing/MaskPass.js', upstream).href,
+    new URL('examples/jsm/postprocessing/EffectComposer.js', upstream).href,
+    new URL('examples/jsm/postprocessing/ShaderPass.js', upstream).href,
+    new URL('examples/jsm/shaders/CopyShader.js', upstream).href,
+    new URL('examples/jsm/postprocessing/LUTPass.js', upstream).href,
+    new URL('examples/jsm/postprocessing/GlitchPass.js', upstream).href,
+    new URL('examples/jsm/shaders/DigitalGlitch.js', upstream).href,
+    new URL('examples/jsm/postprocessing/HalftonePass.js', upstream).href,
+    new URL('examples/jsm/shaders/HalftoneShader.js', upstream).href,
+    new URL('examples/jsm/postprocessing/RenderPixelatedPass.js', upstream).href,
+    new URL('examples/jsm/postprocessing/RenderTransitionPass.js', upstream).href,
+    new URL('examples/jsm/postprocessing/CubeTexturePass.js', upstream).href,
+  ];
+  const [guiUrl, orbitUrl, , , composerUrl, , , lutUrl, glitchUrl, , halftoneUrl, , pixelUrl, transitionUrl, cubeUrl] = urls;
+  const baseModules = new Map();
+  const coreUrl = new URL('build/three.core.js', upstream).href;
+  for (const id of [coreUrl, threeModule]) {
+    const code = fs.readFileSync(new URL(id), 'utf8');
+    const ast = parse(code, {sourceType: 'module', ecmaVersion: 'latest'});
+    const reqs = ast.body.filter(n => n.source).map(n => ({
+      specifier: n.source.value, resolved_id: new URL(n.source.value, id).href, module_type: 'javascript',
+    }));
+    baseModules.set(id, {id, content_hash: hash(code), static_imports: reqs, static_exports: [], dynamic_imports: []});
+  }
+  const loaded = urls.map(loadMod);
+  const runApp = (body, tamperUrl = null) => {
+    const modules = new Map(structuredClone([...baseModules]));
+    for (const item of loaded) {
+      if (item.id === tamperUrl) {
+        const tampered = item.code + '\n// tampered\n';
+        modules.set(item.id, {...structuredClone(item.node), content_hash: hash(tampered)});
+      } else {
+        modules.set(item.id, structuredClone(item.node));
+      }
+    }
+    const code = `import * as THREE from 'three';
+      import {GUI} from '${guiUrl}';
+      import {OrbitControls} from '${orbitUrl}';
+      import {EffectComposer} from '${composerUrl}';
+      import {LUTPass} from '${lutUrl}';
+      import {GlitchPass} from '${glitchUrl}';
+      import {HalftonePass} from '${halftoneUrl}';
+      import {RenderPixelatedPass} from '${pixelUrl}';
+      import {RenderTransitionPass} from '${transitionUrl}';
+      import {CubeTexturePass} from '${cubeUrl}';
+      let renderer, controls;
+      ${body}`;
+    const first = analyzeModuleAst(code, entry);
+    const reqs = first.staticImports.map(r => ({...r, resolved_id: r.specifier === 'three' ? threeModule : new URL(r.specifier, entry).href, module_type: 'javascript'}));
+    modules.set(entry, {id: entry, module_type: 'javascript', content_hash: hash(code),
+      static_imports: reqs, static_exports: first.staticExports, dynamic_imports: first.dynamicImports,
+      renderer_construction_sites: first.renderer_construction_sites,
+      routing_facts: first.routing_facts, routingFacts: first.routing_facts});
+    const contracts = verifiedRendererConsumerContracts(modules);
+    const second = analyzeModuleAst(code, entry, {}, contracts.get(entry));
+    return {contracts, escapes: second.routing_facts.escapes};
+  };
+
+  const okPasses = runApp(`
+    renderer = new THREE.WebGLRenderer();
+    const composer = new EffectComposer(renderer);
+    const lut = new LUTPass(); lut.lut = null; lut.intensity = 0.5;
+    const glitch = new GlitchPass(); glitch.goWild = true;
+    const halftone = new HalftonePass(800, 600, {});
+    const pixel = new RenderPixelatedPass(6, scene, camera); pixel.setPixelSize(4);
+    const transition = new RenderTransitionPass(sceneA, camera, sceneB, camera); transition.setTransition(0.5); transition.useTexture(true);
+    const cube = new CubeTexturePass(camera, null);
+    composer.addPass(lut); composer.addPass(glitch); composer.addPass(halftone);
+    composer.addPass(pixel); composer.addPass(transition); composer.addPass(cube);
+    const gui = new GUI();
+    gui.add(renderer, 'toneMappingExposure', 0.1, 2, 0.01);
+    gui.add(renderer, 'localClippingEnabled');
+    composer.render();
+  `);
+  assert.deepEqual(okPasses.escapes, []);
+  for (const u of [lutUrl, glitchUrl, halftoneUrl, pixelUrl, transitionUrl, cubeUrl]) {
+    assert.ok(okPasses.contracts.postprocessingSources.has(u), u);
+  }
+
+  const okAsyncThen = runApp(`
+    async function init() {
+      renderer = new THREE.WebGLRenderer();
+      controls = new OrbitControls(camera, renderer.domElement);
+      controls.addEventListener('change', render);
+    }
+    function render() { renderer.render(scene, camera); }
+    init().then(render);
+  `);
+  assert.deepEqual(okAsyncThen.escapes, []);
+
+  for (const unsafe of [
+    `renderer = new THREE.WebGLRenderer(); const gui = new GUI(); gui.add(renderer, 'domElement');`,
+    `renderer = new THREE.WebGLRenderer(); const gui = new GUI(); gui.add(renderer, 'getContext');`,
+    `renderer = new THREE.WebGLRenderer(); const gui = new GUI(); gui.add(renderer, 'toneMappingExposure'); leak(gui);`,
+    `async function init() { renderer = new THREE.WebGLRenderer(); controls = new OrbitControls(camera, renderer.domElement); controls.addEventListener('change', render); }
+     function render() { renderer.render(scene, camera); }
+     const p = init().then(render);`,
+    `async function init() { renderer = new THREE.WebGLRenderer(); controls = new OrbitControls(camera, renderer.domElement); controls.addEventListener('change', render); }
+     function render() { renderer.render(scene, camera); }
+     init().then(render, onReject);`,
+    `async function init() { renderer = new THREE.WebGLRenderer(); controls = new OrbitControls(camera, renderer.domElement); controls.addEventListener('change', render); }
+     function render() { renderer.render(scene, camera); }
+     Promise.prototype.then = evil; init().then(render);`,
+    `async function init() { renderer = new THREE.WebGLRenderer(); controls = new OrbitControls(camera, renderer.domElement); controls.addEventListener('change', render); }
+     function render() { renderer.render(scene, camera); }
+     externalAsync().then(render);`,
+  ]) {
+    assert.ok(runApp(unsafe).escapes.length > 0, unsafe);
+  }
+  assert.ok(runApp(`renderer = new THREE.WebGLRenderer(); const composer = new EffectComposer(renderer); composer.addPass(new LUTPass()); composer.render();`, lutUrl).escapes.length > 0);
+});
+
+test('verified r186 Effects (Anaglyph, ParallaxBarrier, Stereo) and EdgeSplitModifier close ownership while OutlineEffect, leaks, and tampering stay conservative', () => {
+  const upstream = new URL('../../upstream/three.js/', import.meta.url);
+  const threeModule = new URL('build/three.module.js', upstream).href;
+  const entry = new URL('examples/wave10_effects_check.js', upstream).href;
+  const loadMod = url => {
+    const code = fs.readFileSync(new URL(url), 'utf8');
+    const a = analyzeModuleAst(code, url);
+    const reqs = a.staticImports.map(r => ({
+      ...r, resolved_id: r.specifier === 'three' ? threeModule : new URL(r.specifier, url).href, module_type: 'javascript',
+    }));
+    return {
+      id: url, code,
+      node: {
+        id: url, module_type: 'javascript', content_hash: hash(code),
+        static_imports: reqs, static_exports: a.staticExports, dynamic_imports: a.dynamicImports,
+        renderer_construction_sites: a.renderer_construction_sites,
+        routing_facts: a.routing_facts, routingFacts: a.routing_facts,
+      },
+    };
+  };
+  const urls = [
+    new URL('examples/jsm/postprocessing/Pass.js', upstream).href,
+    new URL('examples/jsm/postprocessing/RenderPass.js', upstream).href,
+    new URL('examples/jsm/utils/CameraUtils.js', upstream).href,
+    new URL('examples/jsm/utils/BufferGeometryUtils.js', upstream).href,
+    new URL('examples/jsm/modifiers/EdgeSplitModifier.js', upstream).href,
+    new URL('examples/jsm/effects/AnaglyphEffect.js', upstream).href,
+    new URL('examples/jsm/effects/ParallaxBarrierEffect.js', upstream).href,
+    new URL('examples/jsm/effects/StereoEffect.js', upstream).href,
+    new URL('examples/jsm/effects/OutlineEffect.js', upstream).href,
+  ];
+  const [, renderPassUrl, camUtilsUrl, , edgeSplitUrl, anaglyphUrl, parallaxUrl, stereoUrl, outlineUrl] = urls;
+  const baseModules = new Map();
+  const coreUrl = new URL('build/three.core.js', upstream).href;
+  for (const id of [coreUrl, threeModule]) {
+    const code = fs.readFileSync(new URL(id), 'utf8');
+    const ast = parse(code, {sourceType: 'module', ecmaVersion: 'latest'});
+    const reqs = ast.body.filter(n => n.source).map(n => ({
+      specifier: n.source.value, resolved_id: new URL(n.source.value, id).href, module_type: 'javascript',
+    }));
+    baseModules.set(id, {id, content_hash: hash(code), static_imports: reqs, static_exports: [], dynamic_imports: []});
+  }
+  const loaded = urls.map(loadMod);
+  const runApp = (body, tamperUrl = null) => {
+    const modules = new Map(structuredClone([...baseModules]));
+    for (const item of loaded) {
+      if (item.id === tamperUrl) {
+        modules.set(item.id, {...structuredClone(item.node), content_hash: hash(item.code + '\n// tampered\n')});
+      } else {
+        modules.set(item.id, structuredClone(item.node));
+      }
+    }
+    const code = `import * as THREE from 'three';
+      import {RenderPass} from '${renderPassUrl}';
+      import {EdgeSplitModifier} from '${edgeSplitUrl}';
+      import {AnaglyphEffect} from '${anaglyphUrl}';
+      import {ParallaxBarrierEffect} from '${parallaxUrl}';
+      import {StereoEffect} from '${stereoUrl}';
+      import {OutlineEffect} from '${outlineUrl}';
+      const renderer = new THREE.WebGLRenderer();
+      const modifier = new EdgeSplitModifier();
+      ${body}`;
+    const first = analyzeModuleAst(code, entry);
+    const reqs = first.staticImports.map(r => ({...r, resolved_id: r.specifier === 'three' ? threeModule : new URL(r.specifier, entry).href, module_type: 'javascript'}));
+    modules.set(entry, {id: entry, module_type: 'javascript', content_hash: hash(code),
+      static_imports: reqs, static_exports: first.staticExports, dynamic_imports: first.dynamicImports,
+      renderer_construction_sites: first.renderer_construction_sites,
+      routing_facts: first.routing_facts, routingFacts: first.routing_facts});
+    const contracts = verifiedRendererConsumerContracts(modules);
+    const second = analyzeModuleAst(code, entry, {}, contracts.get(entry));
+    return {contracts, escapes: second.routing_facts.escapes};
+  };
+
+  const ok = runApp(`
+    const a = new AnaglyphEffect(renderer); a.setSize(800, 600); a.eyeSep = 0.064; a.planeDistance = 3; a.render(scene, camera); a.dispose();
+    const p = new ParallaxBarrierEffect(renderer); p.setSize(800, 600); p.render(scene, camera); p.dispose();
+    const s = new StereoEffect(renderer); s.setEyeSeparation(0.064); s.setSize(800, 600); s.render(scene, camera);
+    modifier.modify(geom, 0.5);
+  `);
+  assert.deepEqual(ok.escapes, []);
+  for (const u of [anaglyphUrl, parallaxUrl, stereoUrl]) {
+    assert.ok(ok.contracts.postprocessingSources.has(u), u);
+  }
+  assert.equal(ok.contracts.postprocessingSources.has(outlineUrl), false);
+  assert.equal(ok.contracts.has(edgeSplitUrl), false);
+
+  for (const unsafe of [
+    `const a = new AnaglyphEffect(renderer); leak(a);`,
+    `const a = new AnaglyphEffect(renderer); a.unknownProp = 1;`,
+    `const a = new AnaglyphEffect(renderer); a.unknownMethod();`,
+    `const a = new AnaglyphEffect(renderer); a.render = evil;`,
+    `const x = flag ? new AnaglyphEffect(renderer) : new RenderPass(scene, camera); x.eyeSep = 0.05;`,
+    `const x = flag ? new StereoEffect(renderer) : new RenderPass(scene, camera); x.setEyeSeparation(0.05);`,
+    `const o = new OutlineEffect(renderer); o.render(scene, camera);`,
+    `modifier.modify(renderer);`,
+  ]) {
+    assert.ok(runApp(unsafe).escapes.length > 0, unsafe);
+  }
+  assert.ok(runApp(`const a = new AnaglyphEffect(renderer); a.render(scene, camera);`, anaglyphUrl).escapes.length > 0);
+  assert.ok(runApp(`const a = new AnaglyphEffect(renderer); a.render(scene, camera);`, camUtilsUrl).escapes.length > 0);
+  const tamperedEdge = runApp(`const a = new AnaglyphEffect(renderer); a.render(scene, camera); modifier.modify(geom, 0.5);`, edgeSplitUrl);
+  assert.ok(tamperedEdge.contracts.has(edgeSplitUrl));
+  const edgeCode = fs.readFileSync(new URL(edgeSplitUrl), 'utf8') + '\n// tampered\n';
+  assert.ok(analyzeModuleAst(edgeCode, edgeSplitUrl, {}, tamperedEdge.contracts.get(edgeSplitUrl)).routing_facts.escapes.length > 0);
 });

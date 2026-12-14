@@ -156,6 +156,11 @@ const BUILTIN = new Set(['modelMatrix', 'modelViewMatrix', 'projectionMatrix', '
 const morphCaches = new WeakMap();
 const morphBindings = new WeakMap();
 const morphAttributeOf = g => g.morphAttributes.position || g.morphAttributes.normal || g.morphAttributes.color;
+let zeroMorphBuffer = new Float32Array(8);
+function zeroMorphInfluences(count) {
+  if (count > zeroMorphBuffer.length) zeroMorphBuffer = new Float32Array(count);
+  return zeroMorphBuffer.subarray(0, count);
+}
 /** Queued private geometry borrows an accepted atlas generation. Its lifecycle
  * never disposes the source atlas; the pass owner retains the accepted input. */
 export function bindThreeMorphTargets(T, geometry, entry) {
@@ -233,13 +238,20 @@ export function packThreeProgramUniforms(T, reflection, uniforms, object, camera
     center: object.isSprite ? object.center : null,
   };
   const geometry = object.geometry;
-  if (geometry && morphAttributeOf(geometry) !== undefined) {
+  const morphAttr = geometry ? morphAttributeOf(geometry) : undefined;
+  if (morphAttr !== undefined) {
     // WebGLMorphtargets.update: base influence and influences, except for an
     // InstancedMesh with morphTexture (its program reads them per instance).
     if (!(object.isInstancedMesh === true && object.morphTexture !== null)) {
-      const influences = object.morphTargetInfluences, sum = influences.reduce((a, b) => a + b, 0);
-      builtin.morphTargetBaseInfluence = geometry.morphTargetsRelative ? 1 : 1 - sum;
-      builtin.morphTargetInfluences = influences;
+      const influences = object.morphTargetInfluences;
+      if (influences) {
+        const sum = influences.reduce((a, b) => a + b, 0);
+        builtin.morphTargetBaseInfluence = geometry.morphTargetsRelative ? 1 : 1 - sum;
+        builtin.morphTargetInfluences = influences;
+      } else {
+        builtin.morphTargetBaseInfluence = 1;
+        builtin.morphTargetInfluences = zeroMorphInfluences(morphAttr.length);
+      }
     }
     builtin.morphTargetsTextureSize = threeMorphTargets(T, geometry).size;
   }

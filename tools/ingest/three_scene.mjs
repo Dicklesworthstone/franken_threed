@@ -273,9 +273,9 @@ export async function createGpuThreeScene(device,scene,{
   let backgroundOwner=null,pendingBackground=null,backgroundPasses=0,backgroundColorPasses=0;
   const sourceBackground=()=>{
     const selected=backgroundScene().background;
-    return passNodeFrame?.phases?.opaque!==false&&!passNodeFrame?.background&&selected!==null&&!selected?.isColor?selected:null;
+    return passNodeFrame?.phases?.opaque!==false&&!passNodeFrame?.background&&selected!=null&&!selected.isColor?selected:null;
   };
-  const sourceFog=()=>passNodeFrame?.sceneFogNode||passNodeFrame?.sceneHierarchy?null:scene.fog;
+  const sourceFog=()=>passNodeFrame?.sceneFogNode||passNodeFrame?.sceneHierarchy?null:(scene.fog??null);
   const stencilAttachment=['depth24plus-stencil8','depth32float-stencil8'].includes(renderOptions.depthFormat);
   const sourceRaster=createThreeSceneRaster(three,{stencilAttachment,fail});
   const models=new Map([
@@ -600,7 +600,7 @@ export async function createGpuThreeScene(device,scene,{
         if(shadowBlend==='reject'&&source.some(m=>materialState(m)?.transparent&&hashedAlphaKindOf(materialState(m))!=='bimodal-blend'))fail('SHADOW','BLEND casters require the explicit shadow.blend:skip policy');
       }
     }
-    if((!fogEnabled&&sourceFog()!==null)||(!environmentEnabled&&scene.environment!==null&&!passNodeFrame?.sceneEnvironmentNode&&!passNodeFrame?.sceneHierarchy&&!programEnvironmentOwned())||(!backgroundEnabled&&!programBackgroundOwned&&sourceBackground()!==null))
+    if((!fogEnabled&&sourceFog()!==null)||(!environmentEnabled&&scene.environment!=null&&!passNodeFrame?.sceneEnvironmentNode&&!passNodeFrame?.sceneHierarchy&&!programEnvironmentOwned())||(!backgroundEnabled&&!programBackgroundOwned&&sourceBackground()!==null))
       fail('SCENE','Enable source fog:{}, environment:{} or background:{} for the corresponding source effect');
     if(backgroundEnabled&&sourceBackground()!==null){
       backgroundApi.inspectThreeBackground(sourceBackground(),three,backgroundOptions);
@@ -903,7 +903,7 @@ export async function createGpuThreeScene(device,scene,{
   // Keep the fixed environment owner only for scenes with fixed draws.
   // A captured scene environment node overrides the ordinary texture even
   // when fixed unlit draws share the pass.
-  const coreEnvironment=()=>environmentEnabled&&!nativeLightMode&&!passNodeFrame?.sceneEnvironmentNode&&!programEnvironmentOwned()?scene.environment:null;
+  const coreEnvironment=()=>environmentEnabled&&!nativeLightMode&&!passNodeFrame?.sceneEnvironmentNode&&!programEnvironmentOwned()?(scene.environment??null):null;
   const hasUserEnvironment=()=>Boolean(scene.environment||scene.environmentNode||passNodeFrame?.sceneEnvironmentNode);
   let programCamera=null;
   /** WebGLRenderer light collection order: depth-first, visible, camera layers. */
@@ -921,7 +921,7 @@ export async function createGpuThreeScene(device,scene,{
   function programEnvironment(m){
     // WebGLRenderer.getProgram: environment for Lambert/Phong/Standard; PMREM unless
     // Lambert/Phong carry their own envMap. Admitted: raw cube reflection/refraction maps.
-    const environment=(m.isMeshLambertMaterial||m.isMeshPhongMaterial||m.isMeshStandardMaterial)?scene.environment:null;
+    const environment=(m.isMeshLambertMaterial||m.isMeshPhongMaterial||m.isMeshStandardMaterial)?(scene.environment??null):null;
     const usePMREM=m.isMeshStandardMaterial||(m.isMeshLambertMaterial&&!m.envMap)||(m.isMeshPhongMaterial&&!m.envMap);
     // ShaderMaterial: material.envMap when it defines one (WebGLBackground's box).
     const source=m.isShaderMaterial?(m.envMap??null):(m.envMap||environment);
@@ -1087,7 +1087,7 @@ export async function createGpuThreeScene(device,scene,{
     const epoch=trackMaterial(m);
     const {envMap,envMapRotation}=programEnvironment(m);
     const sides=!direct&&m.transparent&&m.side===three.DoubleSide&&!m.forceSinglePass?[three.BackSide,three.FrontSide]:[m.side];
-    const fog=direct?direct.scene?.fog??null:scene.fog;
+    const fog=direct?(direct.scene?.fog??null):(scene.fog??null);
     return sides.map(side=>{
       const clip=programSupport.clippingState(programClippingControls(),m,direct?.camera??programCamera??new three.Camera());
       const compileOptions={fog,side,envMap,glRows:renderOptions.glRows,shadows:programShadowMode&&shadows,clipping:{numPlanes:clip.numPlanes,numIntersection:clip.numIntersection}};

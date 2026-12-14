@@ -43,6 +43,16 @@ const NURBS_UTILS = 'sha256:c6bd7c4137d585098923f189687898ea3e8762ea3ecbe255d749
 const NURBS_CURVE = 'sha256:bef2607618a7778455e71a1f0bd206951c382d313e2e245808cc7d3533d60fb6';
 const FBX_LOADER = 'sha256:7fb8586158a2cf98477b2ee40a82ebec10a81040c70369bb177043375c355322';
 const EXR_LOADER = 'sha256:1355b32a2ee1226bffd0f96558f3d21e300832813ab70d51ec971025ebc34d5d';
+const BUFFER_GEOMETRY_UTILS = 'sha256:9fb63427ce6641fa14fd0baff9cc4d1b5f9c3d85fd084bf2e90e803c44ec1797';
+const EDGE_SPLIT_MODIFIER = 'sha256:d0a1fbdf5e3bb63e585d51a0867290ef4dc4a1118747b6790c5d2b16d48ff518';
+const TEAPOT_GEOMETRY = 'sha256:05dfda4e24db0b48a3cc9c10b54c37ca4017921bd123175b0e57d72403227cd1';
+const PCD_LOADER = 'sha256:776232b808ba62d660cbbd78b5661c8418d26479a1cdf58d66f465e21e594a1b';
+const GCODE_LOADER = 'sha256:47ae92508ba78c4148b3a3ee9182a2f47c4ca8bf3cc622d49dd29cdfb9a579c7';
+const TDS_LOADER = 'sha256:44ddcadff60e929f39bdf4aaca13b2315baea19169cfca3527507d10c77e557e';
+const SVG_LOADER = 'sha256:a58536582ec55d41d9ed8bedaf0633398cf9004110cb4a9741d572bded4a3129';
+const VOLUME_SLICE = 'sha256:2490d903e4c30cb84a0f7d769b6c6e4da5963bbb75495e3f41947769b65f9c30';
+const VOLUME = 'sha256:6edcc5dfa6b2a377fde2345e65374ddbe92f365d91150ca27f578a0a35c217ea';
+const NRRD_LOADER = 'sha256:d5d8caeba4bd6ec7a04a79da2147e649c23d26a82e9f8cc81c32b7d20a2edb74';
 const LIL_GUI = 'sha256:5e31e7fc4d3a1268550b948463eabe06c7a6c03c158ccb99c78616d2c9682518';
 const TSL = 'sha256:6e6b92d8ce467818944f73815a96abadc6392fb34de577d479a23810b6aeeed0';
 export const RENDER_PIPELINE_EXPORTS = new Set(['RenderPipeline', 'DirectRenderPipeline', 'PostProcessing']);
@@ -68,6 +78,16 @@ const PURE_ADDON_SOURCES = new Map([
   [NURBS_CURVE, {name: 'NURBSCurve', deps: {three: 'base', '../curves/NURBSUtils.js': NURBS_UTILS}}],
   [EXR_LOADER, {name: 'EXRLoader', deps: {three: 'base', '../libs/fflate.module.js': FFLATE}}],
   [FBX_LOADER, {name: 'FBXLoader', deps: {three: 'base', '../libs/fflate.module.js': FFLATE, '../curves/NURBSCurve.js': NURBS_CURVE}}],
+  [BUFFER_GEOMETRY_UTILS, {name: 'BufferGeometryUtils', maxImports: 1}],
+  [EDGE_SPLIT_MODIFIER, {name: 'EdgeSplitModifier', deps: {three: 'base', '../utils/BufferGeometryUtils.js': BUFFER_GEOMETRY_UTILS}}],
+  [TEAPOT_GEOMETRY, {name: 'TeapotGeometry', maxImports: 1}],
+  [PCD_LOADER, {name: 'PCDLoader', maxImports: 1}],
+  [GCODE_LOADER, {name: 'GCodeLoader', maxImports: 1}],
+  [TDS_LOADER, {name: 'TDSLoader', maxImports: 1}],
+  [SVG_LOADER, {name: 'SVGLoader', maxImports: 1}],
+  [VOLUME_SLICE, {name: 'VolumeSlice', maxImports: 1}],
+  [VOLUME, {name: 'Volume', deps: {three: 'base', '../misc/VolumeSlice.js': VOLUME_SLICE}}],
+  [NRRD_LOADER, {name: 'NRRDLoader', deps: {three: 'base', '../libs/fflate.module.js': FFLATE, '../misc/Volume.js': VOLUME}}],
 ]);
 
 /** Return contracts only for a completely analyzed graph and verified imports.
@@ -202,9 +222,12 @@ export function verifiedRendererConsumerContracts(modules, {externalModules = []
   for (const [id, mod] of modules) {
     if (mod.content_hash === LIL_GUI && mod.static_imports.length === 0) guiCandidates.add(id);
   }
-  // Activate lil-gui consumer contract only when an application also uses
-  // verified passes or controls and imports the pinned zero-dependency lil-gui build.
-  const guiBoundary = guiCandidates.size > 0 && (passes.size > 0 || controls.size > 0);
+  // Activate lil-gui consumer contract only when an application imports the
+  // pinned zero-dependency lil-gui build alongside verified passes/controls or
+  // an opaque-call-argument boundary (e.g. gui.add(renderer, 'toneMappingExposure')).
+  const guiBoundary = guiCandidates.size > 0 && (passes.size > 0 || controls.size > 0 || [...modules].some(([id, mod]) =>
+    !bases.has(id) && !guiCandidates.has(id) && !pureAddons.has(id) &&
+    mod.routing_facts?.escapes?.some(escape => escape.reason === 'opaque-call-argument')));
   const guis = guiBoundary ? guiCandidates : new Set();
   // These unchanged modules can also be external boundaries in a linked
   // application ownership proof. Transformed passes/computations keep their

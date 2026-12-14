@@ -207,23 +207,48 @@ export function analyzeDocumentMedia(source, {sourceType = 'module', resolveImpo
     if (!binding || binding.kind !== 'const' || seen.has(binding) || seen.size >= 64) return false;
     seen.add(binding); return moduleRelative(binding.declaration.init, seen);
   }
+  const thisImgFields = new WeakMap();
+  const thisOwnerFn = node => (ancestors.get(node) ?? []).slice(0, -1)
+    .findLast(p => p.type === 'FunctionDeclaration' || p.type === 'FunctionExpression') ?? null;
+  const invalidateThisField = (member, node) => {
+    if (member?.type !== 'MemberExpression' || member.object.type !== 'ThisExpression') return;
+    const prop = property(member), owner = thisOwnerFn(node);
+    if (!owner || !prop || prop === '__proto__') return;
+    let fieldsMap = thisImgFields.get(owner);
+    if (!fieldsMap) thisImgFields.set(owner, fieldsMap = new Map());
+    fieldsMap.set(prop, null);
+  };
+  walk.simple(ast, {
+    AssignmentExpression(node) {
+      if (node.left.type !== 'MemberExpression' || node.left.object.type !== 'ThisExpression') return;
+      const prop = property(node.left), owner = thisOwnerFn(node);
+      if (!owner || !prop || prop === '__proto__') return;
+      let fieldsMap = thisImgFields.get(owner);
+      if (!fieldsMap) thisImgFields.set(owner, fieldsMap = new Map());
+      const created = node.operator === '=' && !node.left.optional ? construction(node.right) : null;
+      if (created?.kind === 'img' && !fieldsMap.has(prop)) fieldsMap.set(prop, created);
+      else fieldsMap.set(prop, null);
+    },
+    UnaryExpression(node) { if (node.operator === 'delete') invalidateThisField(node.argument, node); },
+    UpdateExpression(node) { invalidateThisField(node.argument, node); },
+  });
   const sites = [];
-  function site(node, argument, created, receiver = null, field = 'src') {
+  function site(node, argument, created, receiver = null, field = 'src', {thisCopyOnly = false} = {}) {
     if (!argument || moduleRelative(argument)) return; // The existing import.meta URL closure owns these.
     const classified = classify(argument);
     const candidates = classified.classification === 'literal' ? [classified.specifier] : classified.candidates ?? [];
-    const escaped = owners.get(created.node)?.confined === false ||
+    const escaped = thisCopyOnly || owners.get(created.node)?.confined === false ||
       receiver && tail(receiver) !== created.node && !owners.has(created.node);
     const mutated = mutations.has(created.host);
     const resources = field === 'srcset' ? [...new Set(candidates.flatMap(parseSrcsetUrls))] : candidates;
-    const admitted = !mutated && !escaped && !directEval && candidates.length > 0;
+    const admitted = !thisCopyOnly && !mutated && !escaped && !directEval && candidates.length > 0;
     // A consumer such as a canvas helper can observe image.src. Keep that
     // URL unchanged, but carry its authored file when relocating a site.
     // This does not authorize rewriting a setter in standalone HTML.
     const binding = bindingOf(receiver);
     const copyOnly = escaped && !mutated && !directEval && ast.sourceType === 'module' &&
       created.kind === 'img' && field === 'src' && literal(argument) !== null &&
-      binding?.kind === 'const' && !binding.exported && binding.declaration.init === created.node;
+      (thisCopyOnly || binding?.kind === 'const' && !binding.exported && binding.declaration.init === created.node);
     sites.push({node, argument, candidates, resources, host: created.host, field, admitted, copyOnly,
       reason: mutated ? 'host-mutation' : escaped ? 'media-escape' : directEval ? 'dynamic-code' : 'media-url'});
   }
@@ -232,10 +257,20 @@ export function analyzeDocumentMedia(source, {sourceType = 'module', resolveImpo
     CallExpression(node) { const created = construction(node); if (created?.host === 'Audio') site(node, node.arguments[0], created); },
     AssignmentExpression(node) {
       if (node.operator !== '=' || node.left.type !== 'MemberExpression') return;
-      const created = origin(node.left.object), field = property(node.left);
+      const field = property(node.left);
+      const created = origin(node.left.object);
       if (created && (field === 'src' || field === 'poster' && created.kind === 'video' ||
-          field === 'srcset' && ['img', 'source'].includes(created.kind)))
+          field === 'srcset' && ['img', 'source'].includes(created.kind))) {
         site(node, node.right, created, node.left.object, field);
+        return;
+      }
+      if (!created && field === 'src' && !node.left.optional && node.left.object.type === 'MemberExpression' &&
+          !node.left.object.optional && node.left.object.object.type === 'ThisExpression') {
+        const prop = property(node.left.object), owner = thisOwnerFn(node);
+        const imgCreated = owner && prop ? thisImgFields.get(owner)?.get(prop) : null;
+        if (imgCreated && imgCreated.node.end <= node.start)
+          site(node, node.right, imgCreated, node.left.object, field, {thisCopyOnly: true});
+      }
     },
   });
   return {sites, mutations};

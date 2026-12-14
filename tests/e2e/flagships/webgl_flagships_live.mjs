@@ -699,6 +699,308 @@ const FLAGSHIPS = {
     onDemand: true,
     maxMae: 4.0,
   },
+  webgl_postprocessing_procedural: {
+    tag: 'webgl_postprocessing_procedural',
+    entryRel: 'examples/webgl_postprocessing_procedural.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_postprocessing_sobel: {
+    tag: 'webgl_postprocessing_sobel',
+    entryRel: 'examples/webgl_postprocessing_sobel.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_postprocessing_unreal_bloom_selective: {
+    tag: 'webgl_postprocessing_unreal_bloom_selective',
+    entryRel: 'examples/webgl_postprocessing_unreal_bloom_selective.html',
+    settleMs: 2000,
+    onDemand: true,
+    maxMae: 4.0,
+  },
+  webgl_postprocessing_rgb_halftone: {
+    tag: 'webgl_postprocessing_rgb_halftone',
+    entryRel: 'examples/webgl_postprocessing_rgb_halftone.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_postprocessing_transition: {
+    tag: 'webgl_postprocessing_transition',
+    entryRel: 'examples/webgl_postprocessing_transition.html',
+    settleMs: 2200,
+    onDemand: false,
+    maxMae: 5.0,
+  },
+  webgl_postprocessing_dof2: {
+    tag: 'webgl_postprocessing_dof2',
+    entryRel: 'examples/webgl_postprocessing_dof2.html',
+    settleMs: 2200,
+    onDemand: false,
+    maxMae: 5.0,
+  },
+  webgl_postprocessing_advanced: {
+    tag: 'webgl_postprocessing_advanced',
+    entryRel: 'examples/webgl_postprocessing_advanced.html',
+    settleMs: 2600,
+    onDemand: false,
+    maxMae: 5.0,
+  },
+  webgl_postprocessing_fxaa: {
+    tag: 'webgl_postprocessing_fxaa',
+    entryRel: 'examples/webgl_postprocessing_fxaa.html',
+    settleMs: 1800,
+    onDemand: false,
+    captureAtFrame: 20,
+    maxMae: 4.0,
+  },
+  webgl_postprocessing_ssaa: {
+    tag: 'webgl_postprocessing_ssaa',
+    entryRel: 'examples/webgl_postprocessing_ssaa.html',
+    settleMs: 2000,
+    onDemand: false,
+    captureAtFrame: 20,
+    maxMae: 4.0,
+  },
+  webgl_postprocessing_afterimage: {
+    tag: 'webgl_postprocessing_afterimage',
+    entryRel: 'examples/webgl_postprocessing_afterimage.html',
+    settleMs: 1800,
+    onDemand: false,
+    captureAtFrame: 20,
+    maxMae: 4.0,
+  },
+  webgl_postprocessing_3dlut: {
+    tag: 'webgl_postprocessing_3dlut',
+    entryRel: 'examples/webgl_postprocessing_3dlut.html',
+    settleMs: 3200,
+    onDemand: false,
+    maxMae: 5.0,
+  },
+  webgl_multiple_scenes_comparison: {
+    tag: 'webgl_multiple_scenes_comparison',
+    entryRel: 'examples/webgl_multiple_scenes_comparison.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_animation_multiple: {
+    tag: 'webgl_animation_multiple',
+    entryRel: 'examples/webgl_animation_multiple.html',
+    settleMs: 2400,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_animation_skinning_morph: {
+    tag: 'webgl_animation_skinning_morph',
+    entryRel: 'examples/webgl_animation_skinning_morph.html',
+    settleMs: 2400,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_instancing_dynamic: {
+    tag: 'webgl_instancing_dynamic',
+    entryRel: 'examples/webgl_instancing_dynamic.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_instancing_morph: {
+    tag: 'webgl_instancing_morph',
+    entryRel: 'examples/webgl_instancing_morph.html',
+    settleMs: 2200,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_instancing_scatter: {
+    tag: 'webgl_instancing_scatter',
+    entryRel: 'examples/webgl_instancing_scatter.html',
+    settleMs: 2400,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_lines_fat: {
+    tag: 'webgl_lines_fat',
+    entryRel: 'examples/webgl_lines_fat.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_loader_gltf_dispersion: {
+    tag: 'webgl_loader_gltf_dispersion',
+    entryRel: 'examples/webgl_loader_gltf_dispersion.html',
+    settleMs: 2800,
+    onDemand: true,
+    maxMae: 4.0,
+  },
+  webgl_loader_gltf_anisotropy: {
+    tag: 'webgl_loader_gltf_anisotropy',
+    entryRel: 'examples/webgl_loader_gltf_anisotropy.html',
+    settleMs: 2600,
+    onDemand: true,
+    maxMae: 4.0,
+  },
+  webgl_loader_gltf_variants: {
+    tag: 'webgl_loader_gltf_variants',
+    entryRel: 'examples/webgl_loader_gltf_variants.html',
+    settleMs: 2600,
+    onDemand: true,
+    maxMae: 4.0,
+  },
+  webgl_loader_gltf_iridescence: {
+    tag: 'webgl_loader_gltf_iridescence',
+    entryRel: 'examples/webgl_loader_gltf_iridescence.html',
+    settleMs: 2600,
+    onDemand: false,
+    captureAtFrame: 20,
+    maxMae: 4.0,
+  },
+  webgl_materials_physical_transmission_alpha: {
+    tag: 'webgl_materials_physical_transmission_alpha',
+    entryRel: 'examples/webgl_materials_physical_transmission_alpha.html',
+    settleMs: 2600,
+    onDemand: true,
+    maxMae: 4.0,
+  },
+  webgl_tonemapping: {
+    tag: 'webgl_tonemapping',
+    entryRel: 'examples/webgl_tonemapping.html',
+    settleMs: 2600,
+    onDemand: true,
+    maxMae: 4.0,
+  },
+  webgl_geometry_text_shapes: {
+    tag: 'webgl_geometry_text_shapes',
+    entryRel: 'examples/webgl_geometry_text_shapes.html',
+    settleMs: 2000,
+    onDemand: true,
+    maxMae: 4.0,
+  },
+  webgl_geometry_extrude_shapes: {
+    tag: 'webgl_geometry_extrude_shapes',
+    entryRel: 'examples/webgl_geometry_extrude_shapes.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_lines_dashed: {
+    tag: 'webgl_lines_dashed',
+    entryRel: 'examples/webgl_lines_dashed.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_morphtargets_sphere: {
+    tag: 'webgl_morphtargets_sphere',
+    entryRel: 'examples/webgl_morphtargets_sphere.html',
+    settleMs: 2000,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_morphtargets_horse: {
+    tag: 'webgl_morphtargets_horse',
+    entryRel: 'examples/webgl_morphtargets_horse.html',
+    settleMs: 2200,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_points_billboards: {
+    tag: 'webgl_points_billboards',
+    entryRel: 'examples/webgl_points_billboards.html',
+    settleMs: 2000,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_raycaster_sprite: {
+    tag: 'webgl_raycaster_sprite',
+    entryRel: 'examples/webgl_raycaster_sprite.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_raycaster_texture: {
+    tag: 'webgl_raycaster_texture',
+    entryRel: 'examples/webgl_raycaster_texture.html',
+    settleMs: 2200,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_effects_stereo: {
+    tag: 'webgl_effects_stereo',
+    entryRel: 'examples/webgl_effects_stereo.html',
+    settleMs: 2200,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_effects_parallaxbarrier: {
+    tag: 'webgl_effects_parallaxbarrier',
+    entryRel: 'examples/webgl_effects_parallaxbarrier.html',
+    settleMs: 2200,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_effects_anaglyph: {
+    tag: 'webgl_effects_anaglyph',
+    entryRel: 'examples/webgl_effects_anaglyph.html',
+    settleMs: 2200,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_modifier_edgesplit: {
+    tag: 'webgl_modifier_edgesplit',
+    entryRel: 'examples/webgl_modifier_edgesplit.html',
+    settleMs: 2400,
+    onDemand: true,
+    maxMae: 4.0,
+  },
+  webgl_shadowmap_performance: {
+    tag: 'webgl_shadowmap_performance',
+    entryRel: 'examples/webgl_shadowmap_performance.html',
+    settleMs: 2600,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_sprites: {
+    tag: 'webgl_sprites',
+    entryRel: 'examples/webgl_sprites.html',
+    settleMs: 2000,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_points_dynamic: {
+    tag: 'webgl_points_dynamic',
+    entryRel: 'examples/webgl_points_dynamic.html',
+    settleMs: 2800,
+    onDemand: false,
+    captureAtFrame: 20,
+    maxMae: 4.0,
+  },
+  webgl_interactive_cubes: {
+    tag: 'webgl_interactive_cubes',
+    entryRel: 'examples/webgl_interactive_cubes.html',
+    settleMs: 1800,
+    onDemand: false,
+    captureAtFrame: 20,
+    maxMae: 4.0,
+  },
+  webgl_interactive_raycasting_points: {
+    tag: 'webgl_interactive_raycasting_points',
+    entryRel: 'examples/webgl_interactive_raycasting_points.html',
+    settleMs: 1800,
+    onDemand: false,
+    captureAtFrame: 20,
+    maxMae: 4.0,
+  },
+  webgl_points_waves: {
+    tag: 'webgl_points_waves',
+    entryRel: 'examples/webgl_points_waves.html',
+    settleMs: 1800,
+    onDemand: false,
+    captureAtFrame: 20,
+    maxMae: 4.0,
+  },
 };
 
 const MIME = {
@@ -726,6 +1028,8 @@ const MIME = {
   '.tga': 'application/octet-stream',
   '.obj': 'text/plain; charset=utf-8',
   '.mtl': 'text/plain; charset=utf-8',
+  '.cube': 'text/plain; charset=utf-8',
+  '.3dl': 'text/plain; charset=utf-8',
   '.ico': 'image/x-icon',
 };
 
@@ -742,12 +1046,13 @@ function findChromeBinary() {
   throw new Error('Could not locate Chrome binary (set CHROME_BIN)');
 }
 
-function buildHarnessScript(mode, settleMs, onDemand, refIsWebGpu = false) {
+function buildHarnessScript(mode, settleMs, onDemand, refIsWebGpu = false, captureAtFrame = 0) {
   return `<script>
 (() => {
   const MODE = ${JSON.stringify(mode)};
   const SETTLE_MS = ${Number(settleMs)};
   const ON_DEMAND = ${Boolean(onDemand)};
+  const CAPTURE_AT_FRAME = ${Number(captureAtFrame || 0)};
   const USE_WEBGPU_CAPTURE = MODE === 'candidate' || ${Boolean(refIsWebGpu)};
   const GRID_W = 48;
   const GRID_H = 32;
@@ -837,18 +1142,34 @@ function buildHarnessScript(mode, settleMs, onDemand, refIsWebGpu = false) {
   performance.now = () => virtualTimeMs;
   Date.now = () => 1700000000000 + Math.floor(virtualTimeMs);
   const origRaf = window.requestAnimationFrame.bind(window);
-  window.requestAnimationFrame = (cb) => origRaf(() => {
-    obs.framesRendered += 1;
-    if (USE_WEBGPU_CAPTURE && obs.wantCapture && !obs.captureMapped) {
-      if (obs.captureFrameNum === null || !obs.curTexCaptured) {
-        obs.captureFrameNum = obs.framesRendered;
-      } else {
-        obs.wantCapture = false;
-        obs.captureFrameNum = null;
+  window.requestAnimationFrame = (cb) => {
+    if (CAPTURE_AT_FRAME > 0 && obs.framesRendered >= CAPTURE_AT_FRAME) return 0;
+    const run = () => {
+      if (CAPTURE_AT_FRAME > 0 && obs.framesRendered >= CAPTURE_AT_FRAME) return;
+      if (CAPTURE_AT_FRAME > 0 && obs.framesRendered >= 1 &&
+          (pendingNetwork > 0 || (USE_WEBGPU_CAPTURE && obs.curTexCalls < obs.framesRendered))) {
+        setTimeout(() => origRaf(run), 20);
+        return;
       }
-    }
-    cb(virtualTimeMs);
-  });
+      obs.framesRendered += 1;
+      if (CAPTURE_AT_FRAME > 0 && obs.framesRendered === CAPTURE_AT_FRAME) {
+        virtualTimeMs = 1500;
+        if (USE_WEBGPU_CAPTURE && !obs.captureMapped) {
+          obs.wantCapture = true;
+          obs.captureFrameNum = obs.framesRendered;
+        }
+      } else if (USE_WEBGPU_CAPTURE && obs.wantCapture && !obs.captureMapped) {
+        if (obs.captureFrameNum === null || !obs.curTexCaptured) {
+          obs.captureFrameNum = obs.framesRendered;
+        } else {
+          obs.wantCapture = false;
+          obs.captureFrameNum = null;
+        }
+      }
+      cb(virtualTimeMs);
+    };
+    return origRaf(run);
+  };
 
   if (navigator.gpu && GPUAdapter?.prototype?.requestDevice) {
     const origReq = GPUAdapter.prototype.requestDevice;
@@ -1032,7 +1353,9 @@ function buildHarnessScript(mode, settleMs, onDemand, refIsWebGpu = false) {
 
   async function captureFrame() {
     if (!USE_WEBGPU_CAPTURE) {
-      if (ON_DEMAND) {
+      if (CAPTURE_AT_FRAME > 0) {
+        // Already frozen right after frame CAPTURE_AT_FRAME finished.
+      } else if (ON_DEMAND) {
         window.dispatchEvent(new Event('resize'));
         await new Promise((r) => setTimeout(r, 200));
       } else {
@@ -1048,20 +1371,22 @@ function buildHarnessScript(mode, settleMs, onDemand, refIsWebGpu = false) {
       gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, raw);
       return summarizePixels(raw, w, h, w * 4, false, true);
     }
-    obs.curTexCaptured = false;
-    obs.captureFrameNum = null;
-    obs.wantCapture = true;
-    if (ON_DEMAND) {
-      window.dispatchEvent(new Event('resize'));
-      const capDeadline = origPerfNow() + 6000;
-      while (!obs.curTexCaptured && origPerfNow() < capDeadline) {
-        await new Promise((r) => setTimeout(r, 40));
-      }
-      await new Promise((r) => setTimeout(r, 150));
-    } else {
-      const capDeadline = origPerfNow() + 15000;
-      while (obs.wantCapture && origPerfNow() < capDeadline) {
-        await waitFrames(1);
+    if (CAPTURE_AT_FRAME === 0) {
+      obs.curTexCaptured = false;
+      obs.captureFrameNum = null;
+      obs.wantCapture = true;
+      if (ON_DEMAND) {
+        window.dispatchEvent(new Event('resize'));
+        const capDeadline = origPerfNow() + 6000;
+        while (!obs.curTexCaptured && origPerfNow() < capDeadline) {
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        await new Promise((r) => setTimeout(r, 150));
+      } else {
+        const capDeadline = origPerfNow() + 15000;
+        while (obs.wantCapture && origPerfNow() < capDeadline) {
+          await waitFrames(1);
+        }
       }
     }
     obs.wantCapture = false;
@@ -1086,14 +1411,20 @@ function buildHarnessScript(mode, settleMs, onDemand, refIsWebGpu = false) {
     try {
       const loadStart = origPerfNow();
       const deadline = loadStart + 25000;
-      const ready = () => pendingNetwork === 0 &&
-        (!USE_WEBGPU_CAPTURE ? obs.webglContextCalls >= 1 : obs.curTexCalls >= 1);
-      while ((!ready() || (origPerfNow() - loadStart) < SETTLE_MS) && origPerfNow() < deadline) {
-        await new Promise((r) => setTimeout(r, 50));
+      if (CAPTURE_AT_FRAME > 0) {
+        while ((obs.framesRendered < CAPTURE_AT_FRAME || (USE_WEBGPU_CAPTURE && !obs.curTexCaptured)) && origPerfNow() < deadline) {
+          await new Promise((r) => setTimeout(r, 30));
+        }
+      } else {
+        const ready = () => pendingNetwork === 0 &&
+          (!USE_WEBGPU_CAPTURE ? obs.webglContextCalls >= 1 : obs.curTexCalls >= 1);
+        while ((!ready() || (origPerfNow() - loadStart) < SETTLE_MS) && origPerfNow() < deadline) {
+          await new Promise((r) => setTimeout(r, 50));
+        }
+        if (!ON_DEMAND) await waitFrames(3);
+        virtualTimeMs = 1500;
+        if (!ON_DEMAND) await waitFrames(4);
       }
-      if (!ON_DEMAND) await waitFrames(3);
-      virtualTimeMs = 1500;
-      if (!ON_DEMAND) await waitFrames(4);
       const frame = await captureFrame();
 
       await fetch('/__f3d_flagship_report', {
@@ -1164,10 +1495,10 @@ function diffGrids(refFrame, candFrame) {
   };
 }
 
-async function runBrowser(rootDir, htmlRel, mode, settleMs, onDemand, refIsWebGpu = false) {
+async function runBrowser(rootDir, htmlRel, mode, settleMs, onDemand, refIsWebGpu = false, captureAtFrame = 0) {
   let resolveReport;
   const reportPromise = new Promise((r) => { resolveReport = r; });
-  const harness = buildHarnessScript(mode, settleMs, onDemand, refIsWebGpu);
+  const harness = buildHarnessScript(mode, settleMs, onDemand, refIsWebGpu, captureAtFrame);
   const targetRel = path.posix.normalize(htmlRel);
 
   const server = http.createServer((req, res) => {
@@ -1258,8 +1589,8 @@ async function runFlagship(spec) {
     assert.equal(buildSummary.routed, true, `${spec.tag} must route to WebGPU (got ${buildSummary.routeReason})`);
     assert.equal(buildSummary.exactSites, 0, `${spec.tag} must have 0 exact-backend construction sites`);
 
-    const cand = await runBrowser(outDir, buildRes.htmlFile, 'candidate', spec.settleMs, spec.onDemand, Boolean(spec.isWebGPU));
-    const ref = await runBrowser(UPSTREAM_DIR, spec.entryRel, 'reference', spec.settleMs, spec.onDemand, Boolean(spec.isWebGPU));
+    const cand = await runBrowser(outDir, buildRes.htmlFile, 'candidate', spec.settleMs, spec.onDemand, Boolean(spec.isWebGPU), spec.captureAtFrame || 0);
+    const ref = await runBrowser(UPSTREAM_DIR, spec.entryRel, 'reference', spec.settleMs, spec.onDemand, Boolean(spec.isWebGPU), spec.captureAtFrame || 0);
     const diff = diffGrids(ref.frame, cand.frame);
 
     const strip = (s) => ({ ...s, frame: s.frame ? (({ grid, ...r }) => r)(s.frame) : null });

@@ -20,6 +20,10 @@ import {inspectGpuRenderTargetColors} from './gpu_render_target.mjs';
 import {gpuProgramModule} from './gpu_program_modules.mjs';
 import {subscribeGpuDeviceLoss} from './gpu_device_loss.mjs';
 
+// Only completed, explicitly laid-out pipelines can cross target owners.
+// Keep pending work, cancellation, resource groups and uniform pages local.
+const validatedByDevice = new WeakMap(), maxSharedPipelines = 256;
+
 export function createThreeNodeProgramMeshes({device, format, colorFormats = format === null ? [] : [format], depthFormat, sampleCount, maxDraws, initialDraws = maxDraws,
   label, fail, scoped, lost = device.lost, maxUniformBytes = 64 * 1024 * 1024, maxBindGroups = 4}) {
   const limit = message => fail('ANIMATION_RENDER_LIMIT', message);
@@ -33,6 +37,8 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
   // Immutable GPU programs are shared; resource bindings, draw ranges and
   // uniform histories remain owned by each record and logical draw.
   const pipelineEntries = new Map();
+  const validated = validatedByDevice.get(device) ?? new Map();
+  validatedByDevice.set(device, validated);
   const bufferUsages = new Map();
   const maxResourceGroups = maxDraws * maxBindGroups;
   let pendingGroups = [], stagedDraws = 0, nextResourceId = 0;
@@ -50,6 +56,7 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
     stoppedError = reason; rejectStopped(reason);
     releaseDeviceLoss?.(); releaseDeviceLoss = null;
     for (const record of records) record.disposed = true;
+    for (const entry of pipelineEntries.values()) releaseShared(entry);
     pendingGroups = []; resourceGroups.clear(); pipelineEntries.clear(); bufferUsages.clear();
     records.clear(); for (const arena of arenas.values()) arena.dispose(); arenas.clear();
   }
@@ -239,8 +246,14 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
     }
     pendingGroups = [];
   }
+  function releaseShared(entry) {
+    if (!entry.shared) return;
+    if (--entry.shared.owners === 0) validated.delete(entry.key);
+    entry.shared = null;
+  }
   function releasePipeline(entry) {
     if (--entry.refs !== 0) return;
+    releaseShared(entry);
     if (pipelineEntries.get(entry.key) === entry) pipelineEntries.delete(entry.key);
     for (const [key, value] of resourceGroups) if (value.pipelineEntry === entry) resourceGroups.delete(key);
   }
@@ -324,16 +337,21 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
         depthCompare: state.depthCompare, ...state.bias, ...(hasAnimationStencil(depthFormat) ? state.stencil : {})}} : {}),
       multisample: {count: sampleCount, alphaToCoverageEnabled: state.alphaToCoverageEnabled},
     };
-    // All descriptors are captured/normalized above. The device and attachment
-    // profile are fixed for this owner; dynamic values and buffer identities do
-    // not enter the program key. Arena layouts keep their existing fast path.
+    // Include every attachment, vertex and explicit binding layout in the
+    // device-local key. Dynamic values and buffer identities stay per draw.
     const key = JSON.stringify([vertex, fragment, groups.map(group => [group.entries, group.arenaLayout]), layouts, pipelineState]);
     let pipelineEntry = pipelineEntries.get(key);
     if (pipelineEntry) pipelineEntry.refs++;
     else {
-      pipelineEntry = {key, refs: 1, ready: null};
+      pipelineEntry = {key, refs: 1, ready: null, shared: null};
       pipelineEntries.set(key, pipelineEntry);
       pipelineEntry.ready = (async () => {
+        const cached = validated.get(key);
+        if (cached) {
+          cached.owners++;
+          pipelineEntry.shared = cached;
+          return cached.prepared;
+        }
         let issued;
         try {
           let bindGroupLayouts;
@@ -341,8 +359,6 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
             bindGroupLayouts = groups.map((group, index) => group.arenaLayout ? uniformBindings[index].layout
               : device.createBindGroupLayout({label: `${label}/node-group-${index}`, entries: group.entries}));
             const layout = device.createPipelineLayout({label, bindGroupLayouts});
-            // Conversion warmup and independent target owners share only exact
-            // validated WGSL modules. Pipeline layouts and draw histories stay local.
             const vertexModule = gpuProgramModule(device, {label: `${label}/node-vertex`, code: vertex});
             const fragmentModule = gpuProgramModule(device, {label: `${label}/node-fragment`, code: fragment});
             const pipeline = frontFace => device.createRenderPipelineAsync({label, layout,
@@ -360,7 +376,14 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
           const [pipelines] = await Promise.race([Promise.all([issued.value, issued.errors]), stopped]);
           if (issued.error) throw issued.error;
           live();
-          return {pipelines, bindGroupLayouts};
+          const prepared = Object.freeze({pipelines: Object.freeze(pipelines), bindGroupLayouts: Object.freeze(bindGroupLayouts)});
+          // Another target may have finished first. Never replace its live
+          // entry, and leave overflow with its original owner.
+          if (!validated.has(key) && validated.size < maxSharedPipelines) {
+            pipelineEntry.shared = {prepared, owners: 1};
+            validated.set(key, pipelineEntry.shared);
+          }
+          return prepared;
         } catch (error) {
           issued?.errors.catch(() => {});
           if (pipelineEntries.get(key) === pipelineEntry) pipelineEntries.delete(key);

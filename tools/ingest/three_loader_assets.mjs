@@ -1260,6 +1260,68 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
     }
     return values.length ? values : null;
   };
+  const isObjectKeysCall = (call, argNode) => call?.type === "CallExpression" && !call.optional &&
+    call.arguments.length === 1 && call.arguments[0] === argNode &&
+    call.callee.type === "MemberExpression" && !call.callee.optional && memberName(call.callee) === "keys" &&
+    call.callee.object.type === "Identifier" && call.callee.object.name === "Object" && !lookup("Object", call.callee.object);
+  const forEachObjectKeysValues = (call, fn, paramBinding, idNode) => {
+    if (call?.type !== "CallExpression" || call.optional || call.arguments.length !== 1 || call.arguments[0] !== fn ||
+        call.callee.type !== "MemberExpression" || call.callee.optional || memberName(call.callee) !== "forEach") return null;
+    const keysCall = call.callee.object;
+    const target = keysCall?.type === "CallExpression" ? keysCall.arguments[0] : null;
+    if (target?.type !== "Identifier" || !isObjectKeysCall(keysCall, target)) return null;
+    const targetBinding = lookup(target.name, target);
+    if (!targetBinding || exported.has(targetBinding) || targetBinding.kind !== "const" ||
+        targetBinding.projection?.length !== 0 || !plainObjectExpr(targetBinding.init)) return null;
+    const keys = [...new Set(targetBinding.init.properties.map(p => String(p.key.name ?? p.key.value)))];
+    if (!keys.length || keys.length > LIMIT) return null;
+    const keySet = new Set(keys);
+    for (const ref of refs.get(targetBinding) ?? []) {
+      const p = ref.parent, gp = ref.ancestors.at(-3);
+      if (identityObservation(p) || isObjectKeysCall(p, ref.node)) continue;
+      if (p?.type === "MemberExpression" && p.object === ref.node && !p.optional) {
+        const staticName = memberName(p);
+        if (staticName !== null && isProtoKey(staticName)) return null;
+        const patternTarget = ["ArrayPattern", "RestElement"].includes(gp?.type) ||
+          gp?.type === "AssignmentPattern" && gp.left === p ||
+          gp?.type === "Property" && gp.value === p && ref.ancestors.at(-4)?.type === "ObjectPattern";
+        if (patternTarget || gp?.type === "UpdateExpression" && gp.argument === p ||
+            gp?.type === "UnaryExpression" && gp.operator === "delete" && gp.argument === p ||
+            gp?.type === "CallExpression" && gp.callee === p ||
+            gp?.type === "NewExpression" && gp.callee === p ||
+            gp?.type === "ForInStatement" && gp.left === p ||
+            gp?.type === "ForOfStatement" && gp.left === p) return null;
+        if (gp?.type === "AssignmentExpression" && gp.left === p) {
+          if (gp.operator !== "=") return null;
+          const sameKeyParam = p.computed && p.property.type === "Identifier" &&
+            lookup(p.property.name, p.property) === paramBinding;
+          if (!(staticName !== null && keySet.has(staticName)) && !sameKeyParam) return null;
+        }
+        continue;
+      }
+      return null;
+    }
+    let filtered = keys;
+    const anc = ancestorsByNode.get(idNode) ?? [];
+    const fnIdx = anc.indexOf(fn);
+    if (fnIdx >= 0) {
+      for (let i = fnIdx + 1; i < anc.length - 1; i++) {
+        const st = anc[i], child = anc[i + 1];
+        if (st.type !== "IfStatement") continue;
+        const t = st.test;
+        if (t?.type === "CallExpression" && !t.optional && t.arguments.length === 1 &&
+            t.arguments[0].type === "Identifier" && lookup(t.arguments[0].name, t.arguments[0]) === paramBinding &&
+            t.callee.type === "MemberExpression" && !t.callee.optional && memberName(t.callee) === "test" &&
+            t.callee.object.type === "Literal" && t.callee.object.regex && !/[gy]/.test(t.callee.object.regex.flags)) {
+          let re;
+          try { re = new RegExp(t.callee.object.regex.pattern, t.callee.object.regex.flags); } catch { return null; }
+          if (child === st.consequent) filtered = filtered.filter(k => re.test(k));
+          else if (child === st.alternate) filtered = filtered.filter(k => !re.test(k));
+        }
+      }
+    }
+    return filtered.length ? filtered : null;
+  };
   const privateHelperBinding = fn => {
     const parent = ancestorsByNode.get(fn)?.at(-2);
     let helper = null;
@@ -1357,7 +1419,7 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
       if (fn.params[index]?.type !== "Identifier") return null;
       const parent = ancestorsByNode.get(fn)?.at(-2);
       const helper = privateHelperBinding(fn);
-      if (!helper) return !fn.id && index === 0 ? changeValues(parent, fn) : null;
+      if (!helper) return !fn.id && index === 0 ? (changeValues(parent, fn) ?? forEachObjectKeysValues(parent, fn, binding, node)) : null;
       const urls = new Set();
       for (const {node: ref, parent: call} of refs.get(helper) ?? []) {
         if (call.type !== "CallExpression" || call.optional) return null;

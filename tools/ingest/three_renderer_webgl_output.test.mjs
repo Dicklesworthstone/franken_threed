@@ -285,3 +285,13 @@ test('output owner follows pinned pass order, swapping, resizing and final shade
     antialias: false, depth: true, stencil: false, resize: (target, w, h) => target.setSize(w, h)}));
   assert.deepEqual(candidate, source);
 });
+
+test('undefined scene.background, scene.fog, and scene.environment normalize to null', async t => {
+  const f = fixture(t);
+  f.renderer.toneMapping = T.NoToneMapping;
+  f.scene.background = undefined;
+  f.scene.fog = undefined;
+  f.scene.environment = undefined;
+  await f.renderer.renderAsync(f.scene, f.camera);
+  assert.equal(draws(f).length, 1);
+});
