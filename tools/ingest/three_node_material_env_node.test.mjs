@@ -16,14 +16,15 @@ function cubeUV(value = 0x3800) {
   texture.colorSpace = THREE.LinearSRGBColorSpace; texture.needsUpdate = true;
   return texture;
 }
-function fixture(t, Material = THREE.MeshStandardNodeMaterial) {
+function fixture(t, Material = THREE.MeshStandardNodeMaterial,
+  parameters = {metalness: .25, roughness: .5, envMap: cubeUV(), envMapIntensity: .375}) {
   const renderer = {library: new THREE.StandardNodeLibrary(), contextNode: N.context(),
     debug: {diagnostics: {keywords: false}}, depth: true, lighting: {enabled: true},
     backend: {hasFeature: () => false, utils: {getTextureSampleData: () => ({samples: 1, primarySamples: 1, isMSAA: false})}},
     hasFeature: () => false, getRenderTarget: () => null, getMRT: () => null, currentSamples: 1,
     _nodes: {nodeFrame: new THREE.NodeFrame()}, info: {calls: 1}};
   const programs = createThreeNodePrograms({three: THREE, renderer}); t.after(() => programs.dispose());
-  const material = new Material({metalness: .25, roughness: .5, envMap: cubeUV(), envMapIntensity: .375});
+  const material = new Material(parameters);
   material.color.setRGB(.5, .25, .125);
   const object = new THREE.Mesh(new THREE.SphereGeometry(1, 8, 6), material), scene = new THREE.Scene();
   scene.add(object); scene.environment = cubeUV(0x3400); scene.environmentIntensity = .0625;
@@ -36,12 +37,16 @@ function fixture(t, Material = THREE.MeshStandardNodeMaterial) {
 }
 const sampled = packet => packet.textures.filter(binding => binding.isSampledTexture).map(binding => binding.texture);
 const values = packet => packet.uniforms.flatMap(bytes => [...new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4)]);
-function assertSourceGraph(f, descriptor) {
+function sourceBuilder(f, material = f.material) {
   const builder = new THREE.WGSLNodeBuilder(f.object, f.renderer);
-  builder.material = f.material; builder.context.material = f.material;
+  builder.material = material; builder.context.material = material;
   builder.scene = f.scene; builder.camera = f.camera;
   builder.lightsNode = N.lights([]); builder.environmentNode = N.texture(f.scene.environment);
   builder.build();
+  return builder;
+}
+function assertSourceGraph(f, descriptor, material) {
+  const builder = sourceBuilder(f, material);
   assert.equal(descriptor.vertex, builder.vertexShader); assert.equal(descriptor.fragment, builder.fragmentShader);
 }
 
@@ -157,13 +162,36 @@ test('authored envNode keeps material-versus-scene intensity changes as live uni
   assert.deepEqual(sampled(first), sampled(second));
 });
 
-test('lighting-node injection and unsupported material families remain outside envNode admission', t => {
+test('lighting-node injection remains outside envNode admission', t => {
   const f = fixture(t);
   f.material.envNode = new THREE.EnvironmentNode(N.vec3(1));
   assert.throws(f.compile, {code: 'THREE_NODE_PROGRAM_LIGHTS'});
-  const basic = new THREE.MeshBasicNodeMaterial(); basic.envNode = N.vec3(1);
-  assert.throws(() => f.programs.compile(basic, f.object, {...f.context, material: basic}), {code: 'THREE_NODE_PROGRAM_GRAPH'});
 });
+
+for (const Material of [THREE.MeshBasicNodeMaterial, THREE.MeshLambertNodeMaterial, THREE.MeshPhongNodeMaterial]) {
+  test(`${Material.name} non-texture envNode uses the r186 error material until repair`, t => {
+    const f = fixture(t, Material, {}), {material, compile} = f;
+    material.envNode = N.vec3(1);
+    const logs = [], previous = THREE.getConsoleFunction();
+    THREE.setConsoleFunction((level, message) => logs.push([level, message]));
+    t.after(() => THREE.setConsoleFunction(previous));
+    assert.throws(() => sourceBuilder(f), error => {
+      THREE.error('TSL: ' + error, error.stackTrace ?? new THREE.StackTrace(error.stack));
+      return error instanceof THREE.NodeError && error.message.includes('texture( value )');
+    });
+    const diagnostic = logs.pop();
+    assert.equal(diagnostic[0], 'error');
+    const descriptor = compile();
+    assertSourceGraph(f, descriptor, new THREE.NodeMaterial());
+    assert.deepEqual(sampled(f.programs.captureDraw(descriptor, f.context)), []);
+    assert.equal(compile(), descriptor);
+    material.envNode = null; material.needsUpdate = true;
+    const repaired = compile();
+    assert.notEqual(repaired, descriptor);
+    assertSourceGraph(f, repaired);
+    assert.deepEqual(logs, [diagnostic]);
+  });
+}
 
 test('ordinary material envNode selects native submission and preserves queued irradiance values', async t => {
   const device = geometryDevice();

@@ -983,10 +983,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     // needs fresh setup even if its authored node object remains unchanged.
     if (node?.isTextureNode) return inspectEnvironment(node.value);
     if (node?.isMaterialReferenceNode) return inspectEnvironment(material[node.property]);
-    if (node) {
-      if (basic) fail('ENVIRONMENT', 'Pinned BasicEnvironmentNode requires a texture or material-reference envNode');
-      return null;
-    }
+    if (node) return null; // Let the source builder resolve authored graphs.
     // A material environment overrides the scene, including its custom node.
     // Keep the source material reference in the builder so the pinned accessors
     // select envMapIntensity/envMapRotation at each logical draw.
@@ -2382,8 +2379,8 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     let sharedBuilder = construction ? sharedBuilders.get(sharedKey) : null;
     if (!sharedBuilder) assertEnvironmentVersion(environment);
     for (const entry of entries) for (const node of entry.pmremNodes) assertEnvironmentVersion(node.value);
-    const builder = sharedBuilder?.builder ?? new three.WGSLNodeBuilder(object, renderer);
-    const captureShadowGraphs = sharedBuilder?.captureShadowGraphs ?? captureThreeNativeShadowGraphs(three, builder);
+    let builder = sharedBuilder?.builder ?? new three.WGSLNodeBuilder(object, renderer);
+    let captureShadowGraphs = sharedBuilder?.captureShadowGraphs ?? captureThreeNativeShadowGraphs(three, builder);
     const authoredState = authoredLightsState(preparedMaterial), authored = authoredState?.lightsNode ?? null;
     const environmentNode = sharedBuilder ? sharedBuilder.environmentNode : sourceMaterialProfile ? sceneEnvironmentNode(context.scene)
       : environmentGraph(preparedMaterial, context) || environmentNodeFor(environment);
@@ -2415,11 +2412,30 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
         if (this.buildStage === 'generate') generatedNodes.add(node);
         return addChain.call(this, node);
       };
+      const original = builder;
       try { builder.build(); }
       catch (cause) {
         if (cause instanceof ThreeNodeProgramError) throw cause;
-        throw new ThreeNodeProgramError('BUILD', `Pinned node construction failed: ${cause?.message ?? cause}`, {cause});
-      } finally { builder.addChain = addChain; }
+        // r186 NodeManager builds a fresh NodeMaterial after a TSL error.
+        // Recognize only the empty cube created by BasicEnvironmentNode for
+        // a non-texture graph. A failure elsewhere must still fail the draw.
+        const cube = original.chaining.at(-2), input = preparedMaterial.envNode;
+        if (!(cause instanceof three.NodeError && basicEnvironmentMaterial(preparedMaterial) &&
+            input?.isNode && !input.isTextureNode && !input.isMaterialReferenceNode &&
+            cube?.constructor === three.CubeMapNode && cube.envNode === input &&
+            cube._cubeTextureNode === original.chaining.at(-1) && cube._cubeTextureNode.value === null))
+          throw new ThreeNodeProgramError('BUILD', `Pinned node construction failed: ${cause?.message ?? cause}`, {cause});
+        builder = new three.WGSLNodeBuilder(object, renderer);
+        captureShadowGraphs = captureThreeNativeShadowGraphs(three, builder);
+        effects.installBuilder(builder);
+        installThreeNativeShadowTargets(renderer, builder);
+        builder.material = new three.NodeMaterial();
+        builder.context.material = builder.material;
+        for (const key of ['scene', 'camera', 'lightsNode', 'environmentNode', 'fogNode', 'clippingContext'])
+          builder[key] = original[key];
+        builder.build();
+        three.error('TSL: ' + cause, cause.stackTrace ?? (cause.stack ? new three.StackTrace(cause.stack) : undefined));
+      } finally { original.addChain = addChain; }
       if (construction?.geometrySetup && (object.geometry !== constructionGeometry ||
           !sharedConstruction(material, preparedMaterial, object, context, lights, rendererContextSignature, true, true)?.geometrySetup))
         fail('STORAGE', 'Custom geometry setup must retain its selected source geometry and deformation layout');
