@@ -85,7 +85,7 @@ export function createThreeTimestampQueries({getDevice, enabled, signal = null, 
       !Number.isSafeInteger(maxFrames) || maxFrames < 1) fail('OPTIONS', 'Expected device/tracking accessors and positive query limits');
   const records = new Set(), contexts = new WeakMap();
   const states = new Map(types.map(type => [type, {pending: new Set(), skipped: new Set(), frames: [], values: new Map(), last: 0, seen: false, resolving: null}]));
-  let terminal = null, watchedDevice = null, rejectStopped, releaseDeviceLoss = null;
+  let terminal = null, readAborted = false, watchedDevice = null, rejectStopped, releaseDeviceLoss = null;
   const stopped = new Promise((_, reject) => { rejectStopped = reject; }); stopped.catch(() => {});
   const live = () => { if (terminal) throw terminal; };
   const stateOf = type => { if (!states.has(type)) fail('TYPE', 'Timestamp type must be render or compute'); return states.get(type); };
@@ -98,7 +98,10 @@ export function createThreeTimestampQueries({getDevice, enabled, signal = null, 
     terminal = error; rejectStopped(error);
     releaseDeviceLoss?.(); releaseDeviceLoss = null;
     for (const record of records) destroy(record);
-    for (const state of states.values()) { state.pending.clear(); state.skipped.clear(); state.frames = []; state.values.clear(); }
+    for (const state of states.values()) {
+      state.interrupted = state.pending.size > 0 || state.resolving !== null;
+      state.pending.clear(); state.skipped.clear(); state.frames = []; state.values.clear();
+    }
     signal?.removeEventListener('abort', abort);
   }
   const abort = () => stop(signal.reason ?? new ThreeTimestampError('ABORTED', 'Renderer lifetime ended'));
@@ -214,14 +217,34 @@ export function createThreeTimestampQueries({getDevice, enabled, signal = null, 
         state.values = new Map([...values].filter(([uid]) => kept.has(Number(uid.match(/:f(\d+)$/)[1]))));
         state.last = totals.get(state.frames.at(-1)) ?? 0;
         return state.last;
-      } catch (error) { stop(error); throw error; }
-      finally { for (const record of batch) destroy(record); }
+      } catch (error) {
+        // A destroyed device can reject mapAsync before device.lost settles.
+        if (!terminal && error?.name === 'AbortError') readAborted = true;
+        stop(error); throw error;
+      } finally { for (const record of batch) destroy(record); }
     })();
     state.resolving = run;
     run.finally(() => { if (state.resolving === run) state.resolving = null; }).catch(() => {});
     return run;
   }
-  return Object.freeze({begin, resolve,
+  // r186's public query pool returns its previous duration on a failed
+  // readback. Never feed that duration to the raw telemetry resolver or
+  // attach it to the frame whose mapping was interrupted.
+  async function resolveForInspector(type, report) {
+    try { return await resolve(type); }
+    catch (error) {
+      const lost = error instanceof ThreeTimestampError && error.code === 'THREE_TIMESTAMP_LOST';
+      if (error !== terminal || (!lost && !readAborted)) throw error;
+      const state = stateOf(type);
+      if (!state.seen || !enabled()) return undefined;
+      if (state.interrupted) {
+        state.interrupted = false;
+        report('Error resolving queries:', error);
+      }
+      return state.last;
+    }
+  }
+  return Object.freeze({begin, resolve, resolveForInspector,
     get supported() { return !!getDevice()?.features?.has('timestamp-query'); },
     getTimestampUID: context => contexts.get(context),
     getTimestampFrames: type => stateOf(type).frames,

@@ -168,21 +168,42 @@ test('queued CanvasTarget switches preserve separate call timestamps in one logi
   assert.equal(f.renderer.getCanvasTarget(), main);
 });
 
-test('disposal interrupts an outstanding timestamp map and destroys owned queries and buffers', async t => {
+for (const reason of ['disposal', 'device loss', 'map abort before loss'])
+test(`${reason} interrupts a timestamp map and destroys owned queries and buffers`, async t => {
   const f = fixture(t);
   await f.renderer.compileAsync(f.scene, f.camera);
+  if (reason !== 'disposal') {
+    f.renderer.render(f.scene, f.camera);
+    assert.equal(await f.renderer.resolveTimestampsAsync(), .25);
+    f.renderer.info.render.timestamp = 99; // The public counter is not the pool's last measurement.
+    f.renderer.info.frame++;
+  }
   const allocate = f.device.createBuffer;
-  let issued;
+  let issued, abortMap;
   const mapping = new Promise(resolve => { issued = resolve; });
   f.device.createBuffer = descriptor => {
     const buffer = allocate(descriptor);
-    if (descriptor.usage & 1) buffer.mapAsync = () => { issued(); return new Promise(() => {}); };
+    if (descriptor.usage & 1) buffer.mapAsync = () => new Promise((_, reject) => { abortMap = reject; issued(); });
     return buffer;
   };
   f.renderer.render(f.scene, f.camera);
   const pending = f.renderer.resolveTimestampsAsync(); pending.catch(() => {});
-  await mapping; f.renderer.dispose();
-  await assert.rejects(pending, {code: 'THREE_TIMESTAMP_DISPOSED'});
+  await mapping;
+  if (reason !== 'disposal') {
+    if (reason === 'device loss') f.device.lose();
+    else abortMap(new DOMException('Buffer unmapped', 'AbortError'));
+    assert.equal(await pending, .25);
+    if (reason === 'map abort before loss') f.device.lose();
+    assert.equal(f.renderer.info.render.timestamp, .25);
+    assert.equal(await f.renderer.backend.resolveTimestampsAsync('render'), .25);
+    assert.equal(await f.renderer.resolveTimestampsAsync('compute'), undefined);
+    assert.deepEqual(f.renderer.backend.getTimestampFrames('render'), []);
+    assert.throws(() => f.renderer._timestamps.begin('render', 'render:3:f3'),
+      reason === 'device loss' ? {code: 'THREE_TIMESTAMP_LOST'} : {name: 'AbortError'});
+  } else {
+    f.renderer.dispose();
+    await assert.rejects(pending, {code: 'THREE_TIMESTAMP_DISPOSED'});
+  }
   assert.ok(f.querySets.every(query => query.destroyed));
   assert.ok(f.device.buffers.filter(buffer => buffer.label?.startsWith('f3d-timestamp')).every(buffer => buffer.destroyed));
 });

@@ -944,10 +944,10 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       if (!this._initialized) await this.init();
       // Resolve at this FIFO position, after already accepted native passes.
       // Mapping the result never holds later render/compute submissions up.
+      const issue = () => this._timestamps.resolveForInspector(type, sourceError);
       const duration = await (this._drain || this._preparing || this._timestampScope
-        ? new Promise((resolve, reject) => this._enqueue({readback: true,
-          issue: () => this._timestamps.resolve(type), resolve, reject}))
-        : this._timestamps.resolve(type));
+        ? new Promise((resolve, reject) => this._enqueue({readback: true, issue, resolve, reject}))
+        : issue());
       if (duration !== undefined) this.info[type].timestamp = duration;
       return duration;
     }
