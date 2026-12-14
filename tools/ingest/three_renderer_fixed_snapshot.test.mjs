@@ -4,6 +4,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as T from '../../upstream/three.js/build/three.webgpu.js';
+import NodeManager from '../../upstream/three.js/src/renderers/common/nodes/NodeManager.js';
 import {createWebGPURendererClass} from './three_renderer.mjs';
 import {geometryDevice} from './fixtures/gpu_geometry_device.mjs';
 import {threeSpriteWorldMatrix} from './three_sprites.mjs';
@@ -259,9 +260,31 @@ test('a refused ordinary shadow scene does not construct an extra source light w
   assert.equal(captured.draws.length, 0); assert.equal(calls, 0);
 });
 
+test('ordinary shadow admission classifies one r186 environment selection per capture', async t => {
+  const f = ordinaryShadowFixture(t);
+  await f.renderer.init();
+  const manager = new NodeManager(f.renderer);
+  const cubeUV = new T.Texture(); cubeUV.mapping = T.CubeUVReflectionMapping;
+  const pmrem = new T.Texture(); pmrem.isPMREMTexture = true;
+  const cube = new T.CubeTexture();
+  t.after(() => { cubeUV.dispose(); pmrem.dispose(); cube.dispose(); });
+  const selections = [null, cubeUV, null, pmrem, cube, null];
+  let reads = 0, referenceReads = 0;
+  const reference = {get environment() { return selections[referenceReads++]; }};
+  Object.defineProperty(f.scene, 'environment', {configurable: true, get() { return selections[reads++]; }});
+  for (let i = 0; i < selections.length; i++) {
+    const expected = manager.getEnvironmentNode(reference);
+    const captured = f.renderer._captureNodeFrame({scene: f.scene, camera: f.camera, destination: f.renderer,
+      overrideMaterial: null, captureCameras: true, renderId: i + 1});
+    assert.equal(captured.draws.length, 0);
+    assert.equal(captured.sceneEnvironmentNode, expected !== null, 'do not mix multiple accessor results');
+    assert.equal(reads, referenceReads);
+  }
+});
+
 // Counts were compared with the unchanged capture module from before this
 // feature. Admission must not add observations to the retained fixed route.
-for (const [owner, key, expectedReads] of [['scene', 'environment', 10], ['scene', 'background', 1], ['geometry', 'morphAttributes', 2],
+for (const [owner, key, expectedReads] of [['scene', 'background', 1], ['geometry', 'morphAttributes', 2],
   ['light', 'map', 0], ['shadow', 'map', 0], ['camera', 'reversedDepth', 1], ['mesh', 'receiveShadow', 0]])
 test(`ordinary shadow admission preserves the old-route ${owner}.${key} getter observations`, async t => {
   const f = ordinaryShadowFixture(t), object = owner === 'shadow' ? f.light.shadow : f[owner];

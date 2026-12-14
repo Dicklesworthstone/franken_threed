@@ -230,11 +230,13 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   const phases = {opaque: false, transparent: false, output: false};
   // Native PBR owns node, cube, and PMREM CubeUV environments. Fixed companions
   // and inactive lighting must not acquire the legacy panorama owner for them.
-  const isNativeSceneEnv = root?.environmentNode?.isNode === true ||
-    root?.environment?.isCubeTexture === true ||
-    (three.CubeUVReflectionMapping !== undefined && root?.environment?.mapping === three.CubeUVReflectionMapping) ||
-    root?.environment?.isPMREMTexture === true;
-  const sceneEnvironmentNode = isNativeSceneEnv;
+  // NodeManager.updateEnvironment reads the selector once. An accessor may
+  // return a different texture on a subsequent selection.
+  const environment = root?.environment;
+  const sceneEnvironmentNode = root?.environmentNode?.isNode === true ||
+    environment?.isCubeTexture === true ||
+    (three.CubeUVReflectionMapping !== undefined && environment?.mapping === three.CubeUVReflectionMapping) ||
+    environment?.isPMREMTexture === true;
   // Keep the accepted source selection even when queued preparation observes a
   // later graph replacement. The fixed adapter must not apply scene.fog again.
   const sceneFogNode = !!root?.fogNode;
@@ -368,7 +370,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     (litMaterial(material) || material?.isMeshBasicMaterial === true || material?.isMeshBasicNodeMaterial === true);
   // Authored scene nodes, cube, and PMREM CubeUV environments use the source PBR graph.
   // Material environments take precedence, while unused scene inputs stay inert.
-  const nativeEnvironmentMaterial = material => isNativeSceneEnv &&
+  const nativeEnvironmentMaterial = material => sceneEnvironmentNode &&
     renderer?.lighting?.enabled !== false && material?.lights !== false && material?.fragmentNode == null &&
     !material?.envNode && !material?.envMap && ['MeshStandard', 'MeshPhysical'].some(name =>
       material?.[`is${name}Material`] === true || material?.[`is${name}NodeMaterial`] === true);
