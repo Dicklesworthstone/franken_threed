@@ -137,6 +137,32 @@ test('implicit cube LOD expands only submitted corners and tracks resident verte
   f.source.index.array[1] = 3; f.source.index.version++; f.gpu.update();
   assert.deepEqual(values(draw()), [9,10,11, 6,7,8, 0,1,2]);
 });
+test('cube corners reflect accepted writes even when the upload callback throws', async t => {
+  for (const shared of [false, true]) {
+    const instanceHistory = shared ? createWebGLInstanceHistory({geometry:true}) : null;
+    const f = await cubeFixture(t, 1024, false, false, {vertices:8192, instanceHistory});
+    if (shared) f.cleanup.push(() => instanceHistory.dispose());
+    const first = f.draw(), error = new Error('after vertex upload');
+    let calls = 0;
+    f.position.onUploadCallback = () => {
+      calls++;
+      f.position.array[3] = 99;
+      assert.equal(new Float32Array(f.draw().vertexBuffers[0].bytes.buffer)[3], 33);
+      throw error;
+    };
+    f.position.array[3] = 33; f.position.version++;
+    assert.throws(() => f.gpu.update(), e => e === error);
+    assert.equal(calls, 1);
+    const accepted = f.draw();
+    assert.equal(new Float32Array(accepted.vertexBuffers[0].bytes.buffer)[3], 33);
+    assert.equal(new Float32Array(first.vertexBuffers[0].bytes.buffer)[3], 3);
+    assert.equal(f.draw().vertexBuffers[0], accepted.vertexBuffers[0]);
+    f.position.onUploadCallback = () => { calls++; };
+    f.gpu.update();
+    assert.equal(calls, 2);
+    assert.equal(new Float32Array(f.draw().vertexBuffers[0].bytes.buffer)[3], 99);
+  }
+});
 test('implicit cube LOD keeps independent corners after a large scene stream changes sparsely', async t => {
   const history = createWebGLInstanceHistory({geometry:true});
   const f = await cubeFixture(t, 1024, false, false, {vertices:8192, instanceHistory:history});

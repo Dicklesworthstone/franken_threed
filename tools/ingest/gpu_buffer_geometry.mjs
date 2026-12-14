@@ -646,7 +646,7 @@ function createResidency(device, geometry, {
           !shape.streams.some(stream => records.get(stream.owner).shadowStale)) {
         // An attribute can be replaced with a different, already resident one
         // without a new upload. Include stream identity as well as write history.
-        const reuse = current?.corners?.uploads === stats.uploads && current.indexBuffer === indexRecord.buffer &&
+        const reuse = current?.corners && current.indexBuffer === indexRecord.buffer &&
           current.signature === shape.signature && current.vertexCount === shape.vertexCount &&
           vertexBuffers.every((buffer, i) => buffer === current.vertexBuffers[i]);
         corners = reuse ? current.corners : Object.freeze({
@@ -668,7 +668,13 @@ function createResidency(device, geometry, {
         assertCurrent() { for (const borrowed of shared) borrowed.assertCurrent(); },
         shared: Object.freeze(shared),
         get indexRevision() { return indexRecord?.revision ?? 0; },
-        corners,
+        get corners() {
+          // A draw inside a later onUpload callback can already see accepted
+          // writes, even if that callback throws and this snapshot stays live.
+          if (corners && corners.uploads !== stats.uploads)
+            corners = Object.freeze({uploads: stats.uploads, copy: corners.copy});
+          return corners;
+        },
         readIndex: indexData ? i => indexData[integer(i, 0, shape.indexCount - 1, 'resident index')] : null,
         layouts: shape.layouts, signature: shape.signature, channels: shape.channels,
         vertexBuffers,
