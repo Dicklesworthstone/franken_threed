@@ -252,6 +252,8 @@ export function buildAnimationOutputWgsl({
   localExposureStrength = 0.35,
 } = {}) {
   if (![0,1,4].includes(contactSamples)) fail("OPTIONS", "Expected zero, one or four contact depth samples");
+  if (typeof sensorGlare !== "boolean" || (sensorGlare && !contactSamples))
+    fail("OPTIONS", "Sensor glare requires the forward contact projection");
   if (!ANIMATION_DITHER_MODES.includes(dither)) {
     fail("OPTIONS", `Unknown dither mode: ${dither}`);
   }

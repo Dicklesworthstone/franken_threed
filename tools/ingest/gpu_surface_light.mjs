@@ -140,7 +140,7 @@ fn sun_main(@builtin(global_invocation_id) gid:vec3u){
   for(var layer=0;layer<8;layer++){
     let hit=room_hit(entry+t*d,d,span-t);
     if(hit.id<0 || room.panels[hit.id].color.w==0.0){
-      if(t>0.0){
+      if(t>0.0 && any(tint>vec3f(0.5/255.0))){
         room.columns[i]=vec2u(pack4x8unorm(vec4f(tint,1)),pack2x16float(vec2f(t,t+hit.t)/span));
       }
       break;
@@ -332,9 +332,10 @@ fn bake_main(@builtin(global_invocation_id) gid: vec3u) {
 // Integrate in sun coordinates, stopping exactly at the shaded surface.
 // Stable per-ray jitter trades regularly spaced bands for a fine grain.
 const daylightScatter=/* wgsl */ `
-var<private> air_pixel:vec2f;
-fn sun_air(x:vec3f, v:vec3f, distance:f32, color:vec3f) -> vec3f {
-  if(room.sunlight.w<=0.0 || distance<=0.0){return color;}
+fn sun_integral(x:vec3f, eye:vec4f, pixel:vec2f) -> vec4f {
+  if(room.sunlight.w<=0.0 || eye.w>0.0){return vec4f(0);}
+  let distance=length(eye.xyz-x);
+  let v=(eye.xyz-x)/max(distance,1e-7);
   let basis=transpose(sun_frame());
   let span=7.0*room.bounds.w;
   let p=(x-room.bounds.xyz-2.0*room.bounds.w)/span;
@@ -342,24 +343,44 @@ fn sun_air(x:vec3f, v:vec3f, distance:f32, color:vec3f) -> vec3f {
   let exit=max((-0.286-p)*inv,(0.286-p)*inv);
   let end=select(exit,vec3f(2.0),abs(v)<vec3f(1e-6));
   let path=min(distance/span,min(end.x,min(end.y,end.z)));
-  if(path<=0.0 || any(abs(p)>vec3f(0.286))){return color;}
+  if(path<=0.0 || any(abs(p)>vec3f(0.286))){return vec4f(0);}
   let a=basis*p+0.5;
   let stepRay=basis*v*(path/16.0);
-  let seed=fract(dot(air_pixel,vec2f(0.06711056,0.00583715)));
-  let jitter=0.5+0.85*(fract(52.983*seed)-0.5);
+  let seed=fract(dot(pixel,vec2f(0.06711056,0.00583715)));
+  let jitter=fract(52.983*seed);
+  // Integrate the overlap of a step and the illuminated depth interval.
+  // Only jitter the lateral lookup. Moving the step ends as well would
+  // leave gaps at the eye and sample behind the visible surface.
+  let dz=max(abs(stepRay.z),1e-6);
+  let invDz=1.0/dz;
   var fog=vec3f(0);
+  var litSteps=0.0;
   for(var k=0;k<16;k++){
-    let q=a+stepRay*(f32(k)+jitter);
-    let ij=vec2u(clamp(q.xy*${SUN_GRID}.0,vec2f(0),vec2f(${SUN_GRID-1})));
+    let q=a+stepRay*(f32(k)+0.5);
+    let uv=q.xy+stepRay.xy*(fract(jitter+0.618034*f32(k))-0.5);
+    let ij=vec2u(clamp(uv*${SUN_GRID}.0,vec2f(0),vec2f(${SUN_GRID-1})));
     let c=room.columns[ij.y*${SUN_GRID}u+ij.x];
     let z=unpack2x16float(c.y);
     let d=1.0-q.z;
-    if(d>z.x && d<z.y){fog+=unpack4x8unorm(c.x).rgb;}
+    let weight=saturate((min(0.5*dz,z.y-d)-max(-0.5*dz,z.x-d))*invDz);
+    fog+=unpack4x8unorm(c.x).rgb*weight;
+    litSteps+=weight;
   }
   let mu=max(0.0,dot(-v,room.sun.xyz));
   let phase=0.44+1.8*mu*mu*mu;
-  let transmission=exp(-path*vec3f(0.135,0.15,0.17));
-  return color*transmission+(1.0-transmission)*(room.sky.rgb*0.012+room.sunlight.rgb*phase*fog/16.0);
+  return vec4f(fog*phase,litSteps)*(path/16.0);
+}
+fn sun_filter(x:vec3f,eye:vec4f,pixel:vec2f) -> vec4f {
+  // Average the integral with the two adjacent lanes of this primitive.
+  // A fine derivative is right minus left or bottom minus top.
+  let s=sun_integral(x,eye,pixel);
+  let parity=vec2f(1)-2.0*vec2f(vec2u(pixel)%vec2u(2));
+  return s+(parity.x*dpdxFine(s)+parity.y*dpdyFine(s))/3.0;
+}
+fn sun_air(color:vec3f,s:vec4f) -> vec3f {
+  if(s.w<=0.0){return color;}
+  let transmission=exp(-s.w*vec3f(0.135,0.15,0.17));
+  return color*transmission+(1.0-transmission)*(room.sky.rgb*0.012+room.sunlight.rgb*s.rgb/s.w);
 }
 `;
 
@@ -586,8 +607,7 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
   let grazing=1.0-clamp(dot(v,n),0.0,1.0);
   let F=mix(f0,max(f0,vec3f(1.0-finish)),grazing*grazing*grazing*grazing*grazing);
   rgb+=F*reflected;
-  let radiance=rgb*contact+beam(x,v,depth);
-  return ${glazing?"sun_air(x,v,depth,radiance)":"radiance"};
+  return rgb*contact+beam(x,v,depth);
 }
 `;
 }
@@ -998,7 +1018,7 @@ export function createSurfaceLight(device,{glossy=false,glazing=false}={}) {
       next.set([...lo.map((v,i)=>(v+hi[i]-extent)*0.5),extent/GRID],28);
       if(sun && Math.hypot(...sun.direction)>0){
         next.set(unit(sun.direction).map(x=>-x),4);
-        next.set([...sun.color.map(x=>x*sun.intensity),glazing?glass:0],8);
+        next.set([...sun.color.map(x=>x*sun.intensity),glazing && sun.color.some(x=>x>0)?glass:0],8);
         for(let i=0;i<3;i++)next[12+i]+=next[8+i]*[0.085,0.15,0.31][i];
       }
       if(lamp){

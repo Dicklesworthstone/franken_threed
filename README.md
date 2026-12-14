@@ -109,6 +109,14 @@ color by alpha. On full-frame perspective views with ordinary depth, the
 output shader samples nearby depth to shade creases and contact points.
 It skips translucent pixels and keeps the original 1× or 4× scene samples.
 
+The default path also adapts three techniques from [Open Water](https://github.com/ivanfioravanti/open-water-webgpu/tree/71bd9234e783cbd370a34e573dfc6aca80f278c8).
+On eligible full-frame perspective views the HDR meter packs four scales
+of highlights into a 432 KiB texture. The output shader spreads some of
+that light around bright sources before tone mapping, preserving alpha.
+Check `renderer.info.f3d.visualPreset.sensorGlare` for activation.
+On standard materials, filtered normal maps broaden glossy reflections
+when several texels fall within a pixel.
+
 Rooms with at least two rectangular meshes and up to 32 faces can use
 progressive WebGPU lightmaps. The renderer traces up to five diffuse bounces,
 keeps skylight separate and lights uncharted objects from 64 probes. Six
@@ -120,6 +128,13 @@ bounce. The visible part of the spotlight cone also scatters light.
 Transport uses up to four 128×128 color maps with their UV transforms.
 Glass can filter light across several panes. The shader varies finish below
 windows and metal fittings and breaks up reflections on dark tile seams.
+With glazing and a directional light, a 256×256 field (512 KiB) caches
+where sunlight passes through the panes and stops at solid room surfaces.
+The shader samples it along the line of sight to form tinted light shafts.
+Camera and flashlight motion reuse this field. Only charted surfaces block
+the shafts. `renderer.info.f3d.visualPreset.surfaceLight.sunUpdates`
+counts field rebuilds.
+
 The largest qualifying glossy plane reflects up to 32 submitted meshes
 and 240,000 vertices in a cached 512×512 mirrored view. Rectangular
 partitions occlude that view. The translated single-bulb shadow

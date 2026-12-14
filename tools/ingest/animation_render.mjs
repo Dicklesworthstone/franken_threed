@@ -703,8 +703,8 @@ function surfaceShader(
   const sourceCoat = threeLights && coated;
   const sourcePhysical = threeLights && !phong && !toon && !matcap;
   const studio = visualQuality?.forwardStudio === true && threeLights && !toon && !matcap && !depthOnly && !mrtActive;
-  const roomLighting = studio && visualQuality.surfaceLight;
-  const mipVariance = studio && normalMapped && useKaplanyanAA;
+  const roomLighting = lit && studio && visualQuality.surfaceLight;
+  const mipVariance = lit && studio && normalMapped && useKaplanyanAA;
   // Independent PBR/specular maps must fit with coating/opacity maps, fog and
   // batched draw indices. Pack pairs of UVs into vec4
   // varyings in this profile, without changing the legacy shader interfaces.
@@ -1191,7 +1191,8 @@ ${(() => {
     const finalExpr = (() => {
       if (depthOnly) return "";
       if (!emitMrt) {
-        const baseColorExpr = fogCode ? "apply_distance_fog(rgb, input.fog_depth)" : "rgb";
+        const shaded = roomLighting?.glazing ? "select(sun_air(rgb,air),rgb,draw_info.options.z == 5.0)" : "rgb";
+        const baseColorExpr = fogCode ? `apply_distance_fog(${shaded}, input.fog_depth)` : shaded;
         const blendColorExpr = useAerialBlend && forBlend ? `f3d_apply_aerial_blend(${baseColorExpr}, input.position)` : baseColorExpr;
         if (premultipliedAlpha) {
           return `let output_alpha = select(1.0, rgba.a, draw_info.options.y > 0.0);\n  return vec4<f32>(${encode(blendColorExpr)} * output_alpha, output_alpha);`;
@@ -1261,7 +1262,8 @@ ${(() => {
   );`;
     })();
     return `@fragment fn ${fnName}(input: VertexOutput${lit ? ", @builtin(front_facing) front: bool" : ""})${retSig} {${instanceStride ? "\n  draw_info = instance_draws[input.draw_index].info;" : ""}${shadowed ? "\n  f3d_frag_coord = input.position.xy;" : ""}
-  ${roomLighting?.glazing ? "air_pixel = input.position.xy;" : ""}
+  ${roomLighting?.glazing ? "let air = sun_filter(input.world, lighting.camera, input.position.xy);" : ""}
+  ${mipVariance ? `let bump_pixels = fwidth(${coordinates(2)}) * vec2f(textureDimensions(normal_map_texture));` : ""}
   // Sample every map before discard or nonuniform lighting flow: implicit
   // derivatives must be evaluated in uniform control flow.
   ${samples}${flat ? `\n  let flat_normal = unit_vector(cross(${dy}dpdy(input.world), dpdx(input.world)));` : ""}${useHashedAlpha && !forBlend ? `\n  let f3d_hash_dpos = max(length(dpdx(${hashPosExpr})), length(dpdy(${hashPosExpr})));` : ""}${shadowTerminatorStrength > 0 ? `\n  let f3d_term_dpos = max(length(dpdx(input.world)), length(dpdy(input.world)));\n  let f3d_term_n_raw = unit_vector(input.normal);\n  let f3d_term_dn = max(length(dpdx(f3d_term_n_raw)), length(dpdy(f3d_term_n_raw)));\n  let f3d_term_geom_raw = unit_vector(cross(${dy}dpdy(input.world), dpdx(input.world)));` : ""}${usePennerSss ? `\n  let f3d_sss_curv = f3d_sss_surface_curvature(${flat ? "flat_normal" : "unit_vector(input.normal)"}, input.world, 0.35);` : ""}
@@ -1317,7 +1319,8 @@ ${(() => {
   // Recover that subpixel variance before normalizing. Ignore quantization
   // near unit length and respect independent X/Y normal-map strengths.
   let bump_scale = vec2f(draw_info.uv_x.w, draw_info.normal_from_local.pad0);
-  let slope_variance = max(0.0, 0.985 - dot(mapped,mapped)) * 0.5 * dot(bump_scale,bump_scale);` : ""}
+  let subpixel = smoothstep(1.0, 2.0, max(bump_pixels.x,bump_pixels.y));
+  let slope_variance = subpixel * max(0.0, 0.985 - dot(mapped,mapped)) * 0.5 * dot(bump_scale,bump_scale);` : ""}
   // Source normalScale X in word 27; Y in matrix padding word 55 (Phong keeps
   // that word for specular G and admits only equal X/Y scales).
   mapped = vec3<f32>(mapped.xy * vec2<f32>(draw_info.uv_x.w, ${phong ? "draw_info.uv_x.w" : "draw_info.normal_from_local.pad0"}), mapped.z);

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createGpuAnimationRenderer } from "./animation_render.mjs";
+import { createSurfaceLight } from "./gpu_surface_light.mjs";
 
 const identity = () => [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
 const deferred = () => {
@@ -1262,6 +1263,21 @@ test("orthographic lighting explicitly uses parallel view rays", async () => {
   r.dispose();
 });
 
+test("a glazed room can mix unlit and shaded draws without a dangling sun shader reference", async () => {
+  const d = deviceSpy();
+  const surfaceLight = createSurfaceLight(d, { glazing: true });
+  const r = await createGpuAnimationRenderer(d, { threeLights: true, visualQuality: { forwardStudio: true, surfaceLight } });
+  try {
+    const unlit = await r.addMesh(gpu());
+    const lit = await r.addMesh(normalGpu(), { shading: "metallic-roughness" });
+    r.render(frame([unlit, lit], { lighting: lighting() }));
+    const [plain, shaded] = d.passes[0].draws.map(draw => draw.pipeline.fragment.module.code);
+    assert.doesNotMatch(plain, /sun_filter|sun_air/);
+    assert.match(shaded, /let air = sun_filter\(input.world, lighting.camera, input.position.xy\)/);
+    assert.match(shaded, /sun_air\(rgb,air\)/);
+  } finally { r.dispose(); }
+});
+
 test("forward studio filters normal-map variance before normalization only for mapped standard materials", async () => {
   for (const forwardStudio of [true,false]) {
     const d=deviceSpy();
@@ -1272,7 +1288,8 @@ test("forward studio filters normal-map variance before normalization only for m
       r.render(frame([mesh],{lighting:lighting()}));
       const shader=d.passes[0].draws[0].pipeline.fragment.module.code;
       if(forwardStudio){
-        assert.match(shader,/let slope_variance = .*dot\(mapped,mapped\)/);
+        assert.match(shader,/let bump_pixels = fwidth\(input\..*textureDimensions\(normal_map_texture\)/);
+        assert.match(shader,/let slope_variance = subpixel .*dot\(mapped,mapped\)/);
         assert.ok(shader.indexOf('let slope_variance') < shader.indexOf('normal = unit_vector(tangent'));
         assert.match(shader,/f3d_kaplanyan_hill_roughness\(max\(mip_roughness/);
       } else assert.doesNotMatch(shader,/slope_variance/);

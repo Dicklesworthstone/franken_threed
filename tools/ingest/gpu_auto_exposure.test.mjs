@@ -57,6 +57,7 @@ test('studio and cinematic meter HDR while parity keeps the original output shad
 });
 
 test('forward glare spreads a bounded HDR source without coloring transparent edges or changing the meter', async () => {
+  assert.throws(() => buildAnimationOutputWgsl({sensorGlare:true}), /contact projection/);
   const session=await launchChromeWebGpuSession();
   const url=text=>'data:text/javascript;base64,'+Buffer.from(text).toString('base64');
   const source=file=>readFileSync(new URL(file,import.meta.url),'utf8');

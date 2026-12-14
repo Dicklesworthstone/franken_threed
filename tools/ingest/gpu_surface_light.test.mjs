@@ -246,7 +246,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
     assert.deepEqual(open.slice(0,5),[1,0,143,0,255]);
     assert.deepEqual(motion,open);
     assert.deepEqual(closed,[2,0,0,0,0,0,0,0,0]);
-    assert.deepEqual(changed.slice(0,5),[3,0,0,0,255]);
+    assert.deepEqual(changed,[3,0,0,0,0,0,0,0,0],'crossed color filters leave no illuminated interval');
     assert.deepEqual(result.mirror.map(([a,f])=>[a>0,f]),[[true,1],[true,1],[true,2],[true,3],[false,4]]);
   }finally{await chrome.close();}
 });
