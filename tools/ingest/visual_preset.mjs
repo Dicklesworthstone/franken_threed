@@ -49,20 +49,28 @@ export function resolveAgxLook(look, presetOrName = "parity") {
   return preset.isParity ? "none" : normalized;
 }
 
-/**
- * Pure reference Blender 4.x AgX AscCDL look transform applied in AgX display-gamma
- * `[0, 1]` space right after the outset matrix and before `pow(..., 2.2)`.
- * Preserves black (`0 -> 0`) and peak white (`1 -> 1`) strictly monotonically.
- */
+// Ease the Punchy power curve toward identity in low midtones. A single
+// peak-channel weight protects saturated highlights and leaves black intact.
+export const AGX_PUNCHY_SHADOW_WGSL = /* wgsl */ `
+fn f3d_punchy_shadow(s: vec3<f32>, graded: vec3<f32>) -> vec3<f32> {
+  let peak = max(s.r, max(s.g, s.b));
+  let weight = smoothstep(0.03, 0.17, peak) * (1.0 - smoothstep(0.17, 0.75, peak));
+  return mix(graded, s, weight);
+}
+`;
+
+/** Reference for the F3D creative looks in AgX display-gamma space, before pow(..., 2.2). */
 export function applyAgxCdlLook(rgb, look = "none") {
   const p = AGX_LOOK_PARAMS[look] ?? AGX_LOOK_PARAMS.none;
   if (p.code === 0) return [rgb[0], rgb[1], rgb[2]];
   const c0 = Math.max(0, Math.min(1, rgb[0] * p.slope));
   const c1 = Math.max(0, Math.min(1, rgb[1] * p.slope));
   const c2 = Math.max(0, Math.min(1, rgb[2] * p.slope));
-  const p0 = Math.pow(c0, p.power);
-  const p1 = Math.pow(c1, p.power);
-  const p2 = Math.pow(c2, p.power);
+  const peak = Math.max(c0, c1, c2);
+  const w = p === AGX_LOOK_PARAMS.punchy
+    ? smoothstepLaw(0.03, 0.17, peak) * (1 - smoothstepLaw(0.17, 0.75, peak)) : 0;
+  const grade = c => Math.pow(c, p.power) * (1 - w) + c * w;
+  const p0 = grade(c0), p1 = grade(c1), p2 = grade(c2);
   const luma = 0.2126 * p0 + 0.7152 * p1 + 0.0722 * p2;
   return [
     Math.max(0, Math.min(1, luma + (p0 - luma) * p.saturation)),

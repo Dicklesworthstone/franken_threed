@@ -16,6 +16,30 @@ import {evaluateEonDiffuseBrdf} from './animation_render.mjs';
 import {resolveVisualPreset, resolveAgxLook, applyAgxCdlLook} from './visual_preset.mjs';
 import {launchChromeWebGpuSession} from '../../tests/e2e/webgpu_renderer/chrome_gpu_verify.mjs';
 
+test('Punchy keeps shadow detail without lifting black or clipping bright red earlier', () => {
+  const look = rgb => applyAgxCdlLook(rgb, 'punchy');
+  let previous = -1;
+  for (let i = 0; i <= 1024; i++) {
+    const x = i / 1024;
+    const [r, g, b] = look([x, x, x]);
+    assert.ok(r > previous && Math.abs(r - g) + Math.abs(r - b) < 1e-12);
+    assert.ok(r >= x ** 1.28 - 1e-12 && r <= x + 1e-12);
+    if (x <= 0.03 || x >= 0.75) assert.ok(Math.abs(r - x ** 1.28) < 1e-12);
+    previous = r;
+  }
+  assert.ok(Math.abs(look([0.17, 0.17, 0.17])[0] - 0.17) < 1e-12);
+  const red = look([0.32, 0.02, 0.02]);
+  assert.ok(red[0] > 0.32 && red[0] < 1 && red[1] === red[2] && red[1] < 0.02);
+  const brightRed = look([0.8, 0, 0]);
+  assert.ok(Math.abs(brightRed[0] - (0.8 ** 1.28) * (1.25 - 0.25 * 0.2126)) < 1e-12);
+  assert.deepEqual(look([65504, 0, 0]), [1, 0, 0]);
+  assert.deepEqual(look([65504, 65504, 65504]), [1, 1, 1]);
+  for (const agxLook of ['none', 'medium-high', 'punchy']) {
+    const shader = buildAnimationOutputWgsl({format: 'bgra8unorm', outputColorSpace: 'srgb', agxLook});
+    assert.equal(shader.includes('f3d_punchy_shadow(agx_s,'), agxLook === 'punchy');
+  }
+});
+
 test('auto-exposure preset policy is opt-in only and parity output WGSL is byte-identical', () => {
   assert.equal(AUTO_EXPOSURE_VISUAL_PRESET_POLICY.isParity, false);
   assert.equal(AUTO_EXPOSURE_VISUAL_PRESET_POLICY.allowParityBenchmarkClaim, false);
@@ -134,6 +158,7 @@ test('Compute 256-bin Auto-Exposure adapts bright/dim HDR frames, rejects outlie
     );
     assert.equal(gpuRes.ok, true, JSON.stringify(gpuRes));
     const {rBright, rDimStep, rDimReset, rOutlier} = gpuRes.result;
+    for (const state of [rBright, rDimStep, rDimReset, rOutlier]) assert.ok(state.every(Number.isFinite));
     // Bright: 0.18 / 1.8 = 0.10
     assert.ok(Math.abs(rBright[0] - 0.1) < 0.02, `bright exposure expected ~0.10, got ${rBright[0]}`);
     // Dim step: moves smoothly upward between 0.10 and 3.0

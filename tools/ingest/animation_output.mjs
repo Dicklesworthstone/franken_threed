@@ -10,7 +10,7 @@
  * the native r186 RenderOutputNode profile. Alpha is not tone mapped.
  */
 import {subscribeGpuDeviceLoss, waitForGpuWork} from "./gpu_device_loss.mjs";
-import {AGX_LOOK_MODES, AGX_LOOK_PARAMS} from "./visual_preset.mjs";
+import {AGX_LOOK_MODES, AGX_LOOK_PARAMS, AGX_PUNCHY_SHADOW_WGSL} from "./visual_preset.mjs";
 import {BILATERAL_LOCAL_EXPOSURE_WGSL} from "./gpu_auto_exposure.mjs";
 
 export class AnimationOutputError extends Error {
@@ -250,11 +250,13 @@ export function buildAnimationOutputWgsl({
       );
   }
   const lookParams = AGX_LOOK_PARAMS[agxLook] ?? AGX_LOOK_PARAMS.none;
+  const punchy = lookParams === AGX_LOOK_PARAMS.punchy;
   if (lookParams.code !== 0) {
+    const graded = `pow(agx_s,vec3<f32>(${lookParams.power.toFixed(4)}))`;
     base = base.replace(
       "color=pow(max(outset*color,vec3<f32>(0.0)),vec3<f32>(2.2));",
       `let agx_s=clamp(outset*color,vec3<f32>(0.0),vec3<f32>(1.0));
-    let agx_p=pow(agx_s,vec3<f32>(${lookParams.power.toFixed(4)}));
+    let agx_p=${punchy ? `f3d_punchy_shadow(agx_s,${graded})` : graded};
     let agx_l=dot(agx_p,vec3<f32>(0.2126,0.7152,0.0722));
     color=pow(clamp(mix(vec3<f32>(agx_l),agx_p,${lookParams.saturation.toFixed(4)}),vec3<f32>(0.0),vec3<f32>(1.0)),vec3<f32>(2.2));`,
     );
@@ -268,6 +270,7 @@ export function buildAnimationOutputWgsl({
     .filter(Boolean)
     .join("\n  ");
   return (localExposure ? BILATERAL_LOCAL_EXPOSURE_WGSL : "") +
+    (punchy ? AGX_PUNCHY_SHADOW_WGSL : "") +
     (applyDither ? ANIMATION_OUTPUT_DITHER_WGSL : "") +
     base
       .replace(

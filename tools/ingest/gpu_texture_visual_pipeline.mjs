@@ -24,7 +24,7 @@
  * under `--visual-preset parity` (`isParity: false, allowParityBenchmarkClaim: false`).
  */
 
-import {resolveVisualPreset, resolveAgxLook, AGX_LOOK_PARAMS, visualPresetProvenance} from './visual_preset.mjs';
+import {resolveVisualPreset, resolveAgxLook, AGX_LOOK_PARAMS, AGX_PUNCHY_SHADOW_WGSL, visualPresetProvenance} from './visual_preset.mjs';
 import {
   SPD_HIZ_DEPTH_PYRAMID_WGSL,
   SPD_HDR_KARIS_PYRAMID_WGSL,
@@ -1490,6 +1490,7 @@ export function packFusedOutputUniforms({
  */
 export const FUSED_FINAL_OUTPUT_WGSL = /* wgsl */ `
 ${BILATERAL_LOCAL_EXPOSURE_WGSL}
+${AGX_PUNCHY_SHADOW_WGSL}
 
 struct FusedOutputParams {
   width: u32,
@@ -1580,7 +1581,7 @@ fn fo_tonemap(input_color: vec3<f32>, exposure: f32, uv: vec2<f32>) -> vec3<f32>
     color = f3d_apply_local_exposure(color, uv, local_exp_grid, linear_sampler, fo.local_exp_strength);
   }
   if (fo.tone_mode == 5u) {
-    // Troy Sobotka AgX (exact Three.js r186 matrices) + optional Blender 4.x AscCDL look
+    // Troy Sobotka AgX (Three.js r186 matrices) + optional F3D creative look
     let to_rec2020 = mat3x3<f32>(vec3<f32>(0.6274, 0.0691, 0.0164), vec3<f32>(0.3293, 0.9195, 0.0880), vec3<f32>(0.0433, 0.0113, 0.8956));
     let from_rec2020 = mat3x3<f32>(vec3<f32>(1.6605, -0.1246, -0.0182), vec3<f32>(-0.5876, 1.1329, -0.1006), vec3<f32>(-0.0728, -0.0083, 1.1187));
     let inset = mat3x3<f32>(vec3<f32>(0.856627153315983, 0.137318972929847, 0.11189821299995), vec3<f32>(0.0951212405381588, 0.761241990602591, 0.0767994186031903), vec3<f32>(0.0482516061458583, 0.101439036467562, 0.811302368396859));
@@ -1595,7 +1596,8 @@ fn fo_tonemap(input_color: vec3<f32>, exposure: f32, uv: vec2<f32>) -> vec3<f32>
     if (look_code != 0u) {
       let cdl_pow = select(1.28, 1.10, look_code == 1u);
       let cdl_sat = select(1.25, 1.10, look_code == 1u);
-      let p = pow(agx_out, vec3<f32>(cdl_pow));
+      var p = pow(agx_out, vec3<f32>(cdl_pow));
+      if (look_code == 2u) { p = f3d_punchy_shadow(agx_out, p); }
       let l = dot(p, vec3<f32>(0.2126, 0.7152, 0.0722));
       agx_out = clamp(mix(vec3<f32>(l), p, cdl_sat), vec3<f32>(0.0), vec3<f32>(1.0));
     }
