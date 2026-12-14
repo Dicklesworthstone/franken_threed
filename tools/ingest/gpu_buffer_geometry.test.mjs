@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {pathToFileURL} from 'node:url';
 import path from 'node:path';
-import {createGpuBufferGeometry,bufferGeometrySnapshot} from './gpu_buffer_geometry.mjs';
+import {createGpuBufferGeometry,createGpuResidencyAccount,bufferGeometrySnapshot} from './gpu_buffer_geometry.mjs';
 import {geometryDevice} from './fixtures/gpu_geometry_device.mjs';
 import {createWebGLInstanceHistory} from './webgl_instance_history.mjs';
 const root = process.env.F3D_THREE_ROOT ?? path.resolve('upstream/three.js');
@@ -364,6 +364,42 @@ test('independent replicas consume public ranges with separate GPU histories',()
   assert.deepEqual([...new Float32Array(x.vertexBuffer.data)],[9,0,0,1,0,0,0,1,0]);
   assert.deepEqual([...new Float32Array(y.vertexBuffer.data)],Array(9).fill(9));
   assert.throws(()=>bufferGeometrySnapshot(x,b),{code:'GEOMETRY_GPU_DEVICE'});x.dispose();y.dispose();
+});
+
+test('failed setup releases buffers without masking shape, upload or listener errors', () => {
+  const d = geometryDevice(), account = createGpuResidencyAccount();
+  assert.throws(() => createGpuBufferGeometry(d, undefined, {account}), {code: 'GEOMETRY_GPU_SHAPE'});
+  for (const upload of [true, false]) {
+    const g = geometry(), failure = new Error('setup failed');
+    let removals = 0;
+    g.removeEventListener = () => { removals++; throw Error('failed detach'); };
+    if (upload) g.attributes.position.onUpload(() => { throw failure; });
+    else g.addEventListener = () => { throw failure; };
+    assert.throws(() => createGpuBufferGeometry(d, g, {account}), error => error === failure);
+    assert.equal(removals, upload ? 0 : 1);
+    assert.equal(account.bytes, 0);
+    assert.ok(d.buffers.at(-1).destroyed);
+  }
+});
+
+test('throwing listener removal still closes residency and interrupts an outstanding GPU wait', async () => {
+  const d = geometryDevice(), account = createGpuResidencyAccount(), fence = deferred();
+  const g = geometry().setAttribute('normal', attribute(9)), failure = new Error('detach failed');
+  const gpu = createGpuBufferGeometry(d, g, {account});
+  d.completion = fence.promise;
+  const idle = gpu.whenIdle();
+  let removals = 0;
+  g.removeEventListener = () => { removals++; throw failure; };
+  try {
+    assert.equal(account.bytes, 72);
+    assert.throws(() => gpu.dispose(), error => error === failure);
+    assert.equal(gpu.bufferBytes, 0);
+    assert.equal(account.bytes, 0);
+    assert.ok(d.buffers.every(buffer => buffer.destroyed));
+    gpu.dispose();
+    assert.equal(removals, 1);
+    await assert.rejects(idle, {code: 'GEOMETRY_GPU_DISPOSED'});
+  } finally { fence.resolve(); await idle.catch(() => {}); }
 });
 
 test('source disposal releases residency and later use recreates it without changing source identity',()=>{

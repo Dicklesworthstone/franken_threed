@@ -758,9 +758,9 @@ function createResidency(device, geometry, {
         nextRecords.set(newOwner, record);
       }
       records = nextRecords;
-      geometry.removeEventListener?.('dispose', onDispose);
+      detachListener();
       geometry = nextGeometry;
-      geometry.addEventListener?.('dispose', onDispose);
+      attachListener();
       const indexRecord = nextShape.indexOwner ? records.get(nextShape.indexOwner) : null;
       const Index = nextShape.indexFormat === 'uint16' ? Uint16Array : Uint32Array;
       const indexData = indexRecord && !indexRecord.borrowed
@@ -800,6 +800,18 @@ function createResidency(device, geometry, {
       release();
     }
   };
+  let listening = false;
+  function attachListener() {
+    const add = geometry.addEventListener;
+    if (add == null) return;
+    // A source override can register the callback before throwing.
+    listening = true;
+    Reflect.apply(add, geometry, ['dispose', onDispose]);
+  }
+  function detachListener() {
+    if (listening) geometry.removeEventListener?.('dispose', onDispose);
+    listening = false;
+  }
   const handle = Object.freeze({
     update,
     get vertexBuffer() { return current?.vertexBuffers[0] ?? null; },
@@ -825,8 +837,12 @@ function createResidency(device, geometry, {
       if (busy) fail('REENTRANT', 'Cannot dispose during upload');
       if (!disposed) {
         releaseDeviceLoss?.(); releaseDeviceLoss = null;
-        disposed = true; geometry.removeEventListener?.('dispose', onDispose); release();
-        rejectStopped(new BufferGeometryGpuError('GEOMETRY_GPU_DISPOSED', 'Geometry adapter is disposed'));
+        disposed = true;
+        try { detachListener(); }
+        finally {
+          release();
+          rejectStopped(new BufferGeometryGpuError('GEOMETRY_GPU_DISPOSED', 'Geometry adapter is disposed'));
+        }
       }
     },
   });
@@ -838,8 +854,11 @@ function createResidency(device, geometry, {
   releaseDeviceLoss = subscribeGpuDeviceLoss(device.lost,
     info => { if (!disposed) stop(new BufferGeometryGpuError('GEOMETRY_GPU_LOST', info?.message || 'Device lost')); },
     error => { if (!disposed) stop(error); });
-  try { update({maxAdditionalBytes: maxInitialBytes}); geometry.addEventListener?.('dispose', onDispose); }
-  catch (error) { handle.dispose(); throw error; }
+  try { update({maxAdditionalBytes: maxInitialBytes}); attachListener(); }
+  catch (error) {
+    try { handle.dispose(); } catch { /* Keep the original setup failure. */ }
+    throw error;
+  }
   return handle;
 }
 
