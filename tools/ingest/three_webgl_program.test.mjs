@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as T from '../../upstream/three.js/build/three.module.js';
-import {threeProgramSources} from './three_program.mjs';
+import {threeProgramSources, createThreeProgramSupport} from './three_program.mjs';
 
 const n = (k, v) => Array.from({length: k}, () => v);
 const lights = ({dir = 0, point = 0, spot = 0, hemi = 0} = {}) => ({ambient: [0, 0, 0], probe: [], sun: [], sunShadow: [], sunShadowMap: [],
@@ -133,4 +133,26 @@ test('webglProgramSources parameter cache invalidates on prefix ShaderChunk and 
   assert.match(afterWs.fragment, /0\.2290, 0\.6917, 0\.0793/);
   T.ColorManagement.workingColorSpace = origWs;
   assert.equal(threeProgramSources(T, mat, object, ctx).key, first.key);
+});
+
+test('program refresh forwards scene.environmentIntensity and flips 6-face CompressedTexture cubemaps', () => {
+  const support = createThreeProgramSupport({three: T, state: () => ({toneMapping: T.NoToneMapping, outputColorSpace: T.SRGBColorSpace, pixelRatio: 1, height: 1})});
+  const std = new T.MeshStandardMaterial({envMapIntensity: 0.25});
+  const lambert = new T.MeshLambertMaterial({envMapIntensity: 0.4});
+  const phong = new T.MeshPhongMaterial({envMapIntensity: 0.6});
+
+  // When material.envMap is null, scene.environmentIntensity drives envMapIntensity.
+  assert.equal(support.refresh(std, {environmentIntensity: 1.5}).envMapIntensity.value, 1.5);
+  assert.equal(support.refresh(lambert, {environmentIntensity: 0.75}).envMapIntensity.value, 0.75);
+  assert.equal(support.refresh(phong, {environmentIntensity: 2.25}).envMapIntensity.value, 2.25);
+
+  // When material.envMap is set, material.envMapIntensity wins over scene.environmentIntensity,
+  // and 6-face CompressedTexture cubemaps receive the same X-flip as CubeTextures.
+  const cubeCompressed = new T.CompressedTexture([], 4, 4, T.RGBA_S3TC_DXT5_Format);
+  cubeCompressed.image = Array.from({length: 6}, () => ({width: 4, height: 4, mipmaps: []}));
+  cubeCompressed.mapping = T.CubeReflectionMapping;
+  std.envMap = cubeCompressed;
+  const refreshed = support.refresh(std, {envMap: cubeCompressed, environmentIntensity: 1.5});
+  assert.equal(refreshed.envMapIntensity.value, 0.25);
+  assert.equal(refreshed.envMapRotation.value.elements[0], -1, '6-face CompressedTexture cubemap applies WebGL envMapRotation X-flip');
 });

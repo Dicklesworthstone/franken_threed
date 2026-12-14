@@ -1982,6 +1982,61 @@ const FLAGSHIPS = {
     captureAtFrame: 12,
     maxMae: 4.0,
   },
+  webgl_materials_wireframe: {
+    tag: 'webgl_materials_wireframe',
+    entryRel: 'examples/webgl_materials_wireframe.html',
+    settleMs: 1800,
+    onDemand: true,
+    maxMae: 4.0,
+  },
+  webgl_materials_envmaps_hdr: {
+    tag: 'webgl_materials_envmaps_hdr',
+    entryRel: 'examples/webgl_materials_envmaps_hdr.html',
+    settleMs: 1800,
+    onDemand: false,
+    captureAtFrame: 12,
+    maxMae: 4.0,
+  },
+  webgl_texture2darray: {
+    tag: 'webgl_texture2darray',
+    entryRel: 'examples/webgl_texture2darray.html',
+    settleMs: 1800,
+    onDemand: false,
+    captureAtFrame: 12,
+    maxMae: 4.0,
+  },
+  webgl_volume_instancing: {
+    tag: 'webgl_volume_instancing',
+    entryRel: 'examples/webgl_volume_instancing.html',
+    settleMs: 1800,
+    onDemand: false,
+    captureAtFrame: 12,
+    maxMae: 4.0,
+  },
+  webgl_test_memory: {
+    tag: 'webgl_test_memory',
+    entryRel: 'examples/webgl_test_memory.html',
+    settleMs: 1800,
+    onDemand: false,
+    captureAtFrame: 12,
+    maxMae: 4.0,
+  },
+  webgl_animation_walk: {
+    tag: 'webgl_animation_walk',
+    entryRel: 'examples/webgl_animation_walk.html',
+    settleMs: 1800,
+    onDemand: false,
+    captureAtFrame: 12,
+    maxMae: 4.0,
+  },
+  webgl_loader_imagebitmap: {
+    tag: 'webgl_loader_imagebitmap',
+    entryRel: 'examples/webgl_loader_imagebitmap.html',
+    settleMs: 1800,
+    onDemand: false,
+    captureAtFrame: 12,
+    maxMae: 4.0,
+  },
 };
 
 const MIME = {
@@ -2176,8 +2231,8 @@ function buildHarnessScript(mode, settleMs, onDemand, refIsWebGpu = false, captu
     if (CAPTURE_AT_FRAME > 0 && obs.framesRendered >= CAPTURE_AT_FRAME) return 0;
     const run = () => {
       if (CAPTURE_AT_FRAME > 0 && obs.framesRendered >= CAPTURE_AT_FRAME) return;
-      if (CAPTURE_AT_FRAME > 0 && obs.framesRendered >= 1 &&
-          (pendingNetwork > 0 || (USE_WEBGPU_CAPTURE && obs.curTexCalls < obs.framesRendered * PRESENTS_PER_FRAME))) {
+      if (CAPTURE_AT_FRAME > 0 &&
+          (pendingNetwork > 0 || (obs.framesRendered >= 1 && USE_WEBGPU_CAPTURE && obs.curTexCalls < obs.framesRendered * PRESENTS_PER_FRAME))) {
         setTimeout(() => origRaf(run), 20);
         return;
       }
