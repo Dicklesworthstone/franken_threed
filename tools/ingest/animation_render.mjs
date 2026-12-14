@@ -703,6 +703,7 @@ function surfaceShader(
   const sourceCoat = threeLights && coated;
   const sourcePhysical = threeLights && !phong && !toon && !matcap;
   const studio = visualQuality?.forwardStudio === true && threeLights && !toon && !matcap && !depthOnly && !mrtActive;
+  const roomLighting = studio && visualQuality.surfaceLight;
   // Independent PBR/specular maps must fit with coating/opacity maps, fog and
   // batched draw indices. Pack pairs of UVs into vec4
   // varyings in this profile, without changing the legacy shader interfaces.
@@ -793,6 +794,7 @@ function surfaceShader(
   const lighting = lit
     ? /* wgsl */ `
 struct Light { vector: vec4<f32>, radiance: vec4<f32>, direction: vec4<f32>, cone: vec4<f32> }
+${roomLighting ? roomLighting.fragment(textured ? 2 : 1) : ""}
 struct Lighting { camera: vec4<f32>, light_params: vec4<f32>, lights: array<Light, ${clusters?.FORWARD_LIGHTS ?? MAX_LIGHTS}>${threeLights ? ", view_x: vec4<f32>, view_y: vec4<f32>, view_z: vec4<f32>" : ""} }
 @group(${textured ? 2 : 1}) @binding(0) var<uniform> lighting: Lighting;${(threeLights || useMultiScatterDirect) && !matcap ? animationDfgWgsl() : ""}${useKaplanyanAA ? "\n" + KAPLANYAN_HILL_SPECULAR_AA_WGSL : ""}${useMultiScatterDirect ? "\n" + MULTI_SCATTERING_GGX_WGSL : ""}${useEonDiffuse ? "\n" + EON_DIFFUSE_WGSL : ""}${useHorizonSpec ? "\n" + HORIZON_SPECULAR_OCCLUSION_WGSL : ""}${shadowTerminatorStrength > 0 ? "\n" + SHADOW_TERMINATOR_OFFSET_WGSL : ""}
 ${bulbs ? BULB_SPECULAR_WGSL : ""}${compact ? clusters.forwardClusterWgsl(textured ? 2 : 1) : ""}${shadowed ? (csm3Shadow ? projectedCsm3PcssWgsl(textured ? 2 : 1, true) : projectedShadowWgsl(textured ? 2 : 1, threeLights && !spotShadows, glRows, spotShadows)) : ""}${environmentCode ? "\n" + environmentCode : ""}
@@ -956,10 +958,17 @@ ${matcap ? "" : `fn illuminate(base: vec3<f32>, position: vec3<f32>, normal: vec
         : ""
     }
     ${studio && shadowed ? "studio_visibility = min(studio_visibility, visibility);" : ""}
+    ${roomLighting ? "let before_window = result;" : ""}
     ${mrtDeferredEligible ? "let before_light = result;\n    " : ""}result += light.radiance.rgb * ${usePennerSss ? "(brdf * nl + f3d_sss_wrapped) * attenuation" : "brdf * (nl * attenuation)"} ${shadowed ? "* visibility" : ""};${usePennerSss ? `
     if (f3d_sss_back_on) {
       let f3d_thick = ${csm3Shadow ? "select(draw_info.sss_params.z * 0.5, f3d_last_shadow_thickness, f3d_last_shadow_thickness > 0.0)" : "draw_info.sss_params.z * 0.5"};
       result += light.radiance.rgb * f3d_backlit_translucency(f3d_thick, draw_info.sss_params.z, draw_info.sss_tint.rgb, view, incoming, normal, draw_info.sss_params.w, draw_info.sss_tint.w, draw_info.sss_params.y) * attenuation;
+    }` : ""}${roomLighting ? `
+    if (room.state.x > 0.0 && any(result != before_window) &&
+        ((light.radiance.w == 0.0 && dot(incoming,room.sun.xyz)>0.99999) || light.radiance.w == 2.0)) {
+      let range = select(length(light.vector.xyz-position),1e8,light.radiance.w == 0.0);
+      let filter_rgb = room_visibility(position+normal*room.state.z,incoming,range);
+      result = before_window + (result-before_window)*filter_rgb;
     }` : ""}${mrtDeferredEligible ? `
     // Count only lights that changed the direct term, including backlighting.
     // i is the original packet index even in a compacted cluster.
@@ -997,6 +1006,14 @@ ${matcap ? "" : `fn illuminate(base: vec3<f32>, position: vec3<f32>, normal: vec
       }` : "f3d_contact_owner = select(65u, i + 1u, f3d_contact_owner == 0u);"}
     }` : ""}${indirectLights ? "\n    }" : ""}
   }
+  ${roomLighting ? `if (room.state.x > 0.0${sourceCoat ? " && !specular_lobe" : ""}) {
+    let m = select(0.0, metallic, draw_info.options.z == 2.0);
+    let f0 = mix(${phong ? "vec3f(draw_info.options.w, draw_info.normal_from_local.specular_g, draw_info.normal_from_local.specular_b) * specular_strength" : "specular_color"}, base, m);
+    let r = ${phong ? "sqrt(2.0 / (2.0 + max(roughness, 0.0)))" : "select(0.8, roughness, draw_info.options.z == 2.0)"};
+    let indirect_base = base${ambientOcclusion ? " * occlusion" : ""};
+    let scatter = select(0.0,length(lighting.camera.xyz-position),lighting.camera.w <= 0.0);
+    return emission + surface_light(i32(draw_info.world_from_local[0].w), position, normal, view, indirect_base, m, r, f0, result - emission, scatter);
+  }` : ""}
   ${studio ? `// Two extended studio lights in camera space. Integrate a softened
   // rectangular footprint about the reflection ray, widening with GGX alpha.
   // Use the existing camera rows and material samples, with no light textures.
@@ -1743,6 +1760,8 @@ export async function createGpuAnimationRenderer(
   // rows: view_x/y/z = rows of matrixWorldInverse) used by view-space
   // shading models such as MeshNormalMaterial. Other profiles keep 544 bytes.
   const clusters = threeLights ? visualQuality?.clusters : null;
+  const surfaceLight = threeLights ? visualQuality?.surfaceLight : null;
+  let surfaceEntries = [];
   const lightCapacity = clusters?.FORWARD_LIGHTS ?? MAX_LIGHTS;
   const lightBytes = LIGHT_BYTES + (lightCapacity - MAX_LIGHTS) * 64 + (threeLights ? 48 : 0);
   const shadowBytes = csm3ShadowMode
@@ -2497,6 +2516,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
     const lights = [
       {binding: 0, visibility: FRAGMENT_STAGE, buffer: {type: "uniform", minBindingSize: lightBytes}},
       ...(clusterGrid?.layoutEntries ?? []),
+      ...(surfaceLight?.layouts ?? []),
     ];
     const layout = entries => device.createBindGroupLayout({label, entries});
     const result = {direct: layout(lights), environment: new Map()};
@@ -2537,10 +2557,16 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
           lightBytes,
         );
         lightingLayouts ??= createLightingLayouts();
+        if (surfaceLight && allocatedBytes + surfaceLight.bytes > maxBytes)
+          fail("ANIMATION_RENDER_LIMIT", "Room lighting exceeds the renderer byte budget");
+        if (surfaceLight) surfaceEntries = surfaceLight.allocate((buffer, size) => {
+          gridBuffers.push(buffer);
+          return remember(buffer, size);
+        });
         lightGroup = device.createBindGroup({
           label,
           layout: lightingLayouts.direct,
-          entries: [{ binding: 0, resource: { buffer: lightBuffer, size: lightBytes } }, ...(clusterGrid?.entries ?? [])],
+          entries: [{ binding: 0, resource: { buffer: lightBuffer, size: lightBytes } }, ...(clusterGrid?.entries ?? []), ...surfaceEntries],
         });
         if (shadows) {
           shadowBuffer = remember(
@@ -3731,6 +3757,9 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
             staged[offset + 32 + k] = world[k];
           }
           packNormal(world, determinant, staged, offset + 48);
+          // Only xyz is read from affine products. Reuse the unused bottom
+          // row of this private copy, keeping the clip transform untouched.
+          if (surfaceLight) staged[offset + 35] = surfaceLight.chart(input.source?.object);
           if (record.mapMask & 4 && record.mode !== 3)
             staged[offset + 55] = (input.normalScale === undefined ? record.normalScale : normalScalePair(input.normalScale, false))[1];
           if (record.mapMask & 16) {
@@ -3797,6 +3826,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
             `${lightingVariant(record.variant, Boolean(projected), Boolean(ambient))}/${record.alphaMode === "BLEND"}:${record.doubleSided ? (record.lit && determinant < 0 ? "none-cw" : "none") : determinant < 0 ? "cw" : "ccw"}`,
           ),
         });
+        surfaceLight?.collect?.(command, input.source?.object, geometry, world, rgba);
         if (motionPipelines?.has(command.pipeline)) {
           if (record.surfaceBuffer) command.vertexBuffers.push(record.surfaceBuffer);
           command.vertexBuffers.push(input.motionClip?.buffer ?? instances?.vertexBuffers[0] ?? gpu.vertexBuffer);
@@ -3830,6 +3860,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
             entries: [
               { binding: 0, resource: { buffer: lightBuffer, size: lightBytes } },
               ...(clusterGrid?.entries ?? []),
+              ...surfaceEntries,
               { binding: 1, resource: { buffer: shadowBuffer, size: shadowBytes } },
               { binding: 2, resource: view },
               { binding: 3, resource: sampler },
@@ -3857,6 +3888,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
               entries: [
                 { binding: 0, resource: { buffer: lightBuffer, size: lightBytes } },
                 ...(clusterGrid?.entries ?? []),
+                ...surfaceEntries,
                 ...(shadowed
                   ? [
                       {
@@ -3881,6 +3913,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
         }
         const encoder = device.createCommandEncoder({ label });
         if (usesLighting && clusterGrid) clusterGrid.encode(encoder, lightWords);
+        if (usesLighting && surfaceLight) surfaceLight.encode(encoder);
 
         // F3D-VQ2.28: Optional 2-phase GPU frustum + conservative Hi-Z occlusion culling
         const hizCullSpec = frame.hizCull ?? null;

@@ -33,6 +33,7 @@ import {createGpuCanvasRenderer} from './gpu_canvas_renderer.mjs';
 import {createThreeRendererCanvases} from './three_renderer_canvas.mjs';
 import {createGpuHdrCanvasRenderer} from './gpu_hdr_canvas.mjs';
 import {createGpuThreeScene} from './three_scene.mjs';
+import {createSurfaceLight, roomCandidate} from './gpu_surface_light.mjs';
 import {createThreeRenderTargets, inspectThreeRenderTargetMip} from './three_render_targets.mjs';
 import {createThreeRendererTransfers} from './three_renderer_transfers.mjs';
 import {createThreeTimestampQueries, createVisualPassTimings} from './three_timestamp_queries.mjs';
@@ -507,6 +508,8 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
             const liveKey = sceneKey(owner, scene, passOptions?.backgroundState);
             const enhance = !resolvedVisualPreset.isParity && (!forwardStudio || destination === owner &&
               (owner._shaderEncodedOutput ? owner._hdrVisualPreset : owner._usesVisualPipelineCanvas()));
+            const room = enhance && forwardStudio && sourceScene && typeof device.createComputePipeline === 'function' &&
+              device.limits?.maxStorageBuffersPerShaderStage >= 2 && roomCandidate(scene);
             let bridge;
             try { bridge = await createGpuThreeScene(device, scene, {
               // Geometry/mesh-count caps follow the binding capacity; the byte budgets
@@ -536,6 +539,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
                   ...resolvedVisualPreset.material,
                   presetName: resolvedVisualPreset.name,
                   forwardStudio,
+                  ...(room ? {surfaceLight: createSurfaceLight(device,room)} : {}),
                   pennerSss: !forwardStudio,
                   internalReversedZ: owner._internalReversedZ === true && destination === owner && !passOptions?.backgroundState?.nativeSceneProfile && !(passOptions?.nodeFrame?.draws?.length > 0),
                   bulbHighlights: true,
@@ -1161,7 +1165,8 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
           renderTarget: {depthFormat, sampleCount, format: this._outputBufferFormat()},
           outputColorSpace: outputProfile?.transfer ?? (srgbView ? 'srgb' : 'linear'),
           ...(outputProfile?.matrix ? {outputColorMatrix: outputProfile.matrix} : {}),
-          ...(forwardStudio ? {dither: resolvedVisualPreset.output.dither} :
+          ...(forwardStudio ? {dither: resolvedVisualPreset.output.dither,
+            forwardExposure: this._hdrVisualPreset || this._usesVisualPipelineCanvas()} :
             resolvedVisualPreset.isParity || webglPreset && !this._hdrVisualPreset ? {} : {
             visualPreset: resolvedVisualPreset.name,
             visualTimings: this.info.f3d.visualTimings,
@@ -3110,6 +3115,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
           }));
         }
         if (!resolvedVisualPreset.isParity && this.info.f3d.visualPreset) {
+          this.info.f3d.visualPreset.surfaceLight = d.surfaceLight ?? null;
           this.info.f3d.visualPreset.staging = this._lastStudioGroundTelemetry
             ? {...(d.staging ?? {}), ground: this._lastStudioGroundTelemetry}
             : (d.staging ?? null);

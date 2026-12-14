@@ -222,6 +222,7 @@ export async function createGpuThreeScene(device,scene,{
   if(shadowEnabled&&renderOptions.shadows===false)fail('OPTIONS','Source shadows require receiver pipelines');
   // Keep ordinary source-scene packages independent of this optional module.
   const hashedAlphaEnabled=renderOptions.visualQuality?.hashedAlpha===true;
+  const surfaceLight=renderOptions.visualQuality?.surfaceLight;
   const internalReversedZ=renderOptions.visualQuality?.internalReversedZ===true&&!programSupport;
   const REVERSED_DEPTH_COMPARE=Object.freeze({less:'greater','less-equal':'greater-equal',greater:'less','greater-equal':'less-equal'});
   const fixedLightCapacity=renderOptions.visualQuality?.clusters?.FORWARD_LIGHTS??8;
@@ -2403,7 +2404,7 @@ export async function createGpuThreeScene(device,scene,{
             // A caster outside the viewing frustum can still shadow a receiver.
             // Preserve source visibility/layers/LOD, but use the light frustum.
             if(shadowOwner&&object.isMesh&&(frameStagingPlan?.synthesized?frameStagingPlan.casters.has(object):object.castShadow))casterObjects.push(object);
-            if(renderOptions.mrtGbuffer&&phase!=='transparent'&&object.isMesh&&!object.isBatchedMesh)probeGiObjects.push(object);
+            if((renderOptions.mrtGbuffer||surfaceLight)&&phase!=='transparent'&&object.isMesh&&!object.isBatchedMesh)probeGiObjects.push(object);
             if(fixedGeometry(object)||!object.frustumCulled||object.intersectsFrustum(cullingFrustum)){
             const g=sourceGeometry(object),fixed=fixedGeometry(object);
             let z=fixed?.z??0;
@@ -2431,6 +2432,7 @@ export async function createGpuThreeScene(device,scene,{
         for(let i=children.length-1;i>=0;i--)stack.push({object:children[i],groupOrder});
       }
       if(lighting.lights.length>fixedLightCapacity)fail('LIMIT','Visible source lights exceed the renderer capacity');
+      if(surfaceLight && phase!=='transparent')surfaceLight.update(probeGiObjects,lighting.lights,lighting.cameraPosition);
       // Keep the single-source path small. For multiple lights the direct
       // pass tags each pixel with its contributing packet index, not the
       // position of that light within a culled list or shadow layer.
@@ -3675,6 +3677,7 @@ export async function createGpuThreeScene(device,scene,{
     get disposed(){return disposed;},get failed(){return terminal!==null||resourceFailed();},
     get lastRenderMetadata(){return lastRenderMetadata;},
     get diagnostics(){return Object.freeze({prepareVersion,sourceDraws,logicalDraws,
+      surfaceLight:surfaceLight?.diagnostics??null,
       drawCalls,geometryCount:geometries.size,geometryBytes:geometryBytes(),
       instanceMeshCount:instances.size,instanceBytes:instanceBytes(),
       deformedMeshCount:deformations.size,deformationBytes:deformationBytes(),
