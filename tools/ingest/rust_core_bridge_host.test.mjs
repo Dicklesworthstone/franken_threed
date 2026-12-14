@@ -221,6 +221,29 @@ test('a refused discard retains the retry and accepted queue writes cannot be di
   f.bridge.cancelFrame(); f.bridge.dispose();
 });
 
+test('acknowledgement retries never repeat accepted queue writes or discard later edits', async () => {
+  const f = fixture(), node = add(f, [3,0,0]); add(f, [8,0,0]);
+  const encoder = f.encoder(), acknowledge = f.core.acknowledge_staging_upload.bind(f.core);
+  let attempts = 0;
+  f.core.acknowledge_staging_upload = (...args) => {
+    if (++attempts <= 2) throw Error('ack interrupted');
+    acknowledge(...args);
+  };
+  f.bridge.beginFrame();
+  assert.throws(f.bridge.flushDirtyTransformsToStaging, /ack interrupted/);
+  assert.equal(f.bridge.getTelemetry().lastFrameBytes, 96);
+  f.bridge.setTrs(node, [22,0,0], rotation, scale);
+  assert.throws(() => f.bridge.encodeTransformUpdates(encoder), /ack interrupted/);
+  assert.equal(f.bridge.discardPendingTransformUpload(), false);
+  assert.equal(f.writes.length, 1);
+  encoder.draw(f.bridge.encodeTransformUpdates(encoder)); await submit(f, encoder);
+  assert.deepEqual(f.writes.map(w => w.offset), [0,256]);
+  assert.deepEqual(f.acknowledgements, [0,256]);
+  assert.deepEqual([encoder.draws[0][3],encoder.draws[0][15]], [22,8]);
+  assert.equal(f.bridge.getTelemetry().lastFrameBytes, 144);
+  f.bridge.dispose();
+});
+
 test('first persistent encode can retry a failed upload without invalidating its pending Rust capture', async () => {
   const f = fixture(); add(f, [12, 0, 0]); f.bridge.beginFrame(); const encoder = f.encoder(); f.failNextWrite();
   assert.throws(() => f.bridge.encodeTransformUpdates(encoder), /write failed/);

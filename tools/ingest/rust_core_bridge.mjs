@@ -157,8 +157,19 @@ export function createRustCoreWebGpuBridge({
     }
   }
 
+  function acknowledgeUpload(upload) {
+    core.acknowledge_staging_upload(activeEpoch, upload.offset);
+    pendingWrite = null;
+    transformCopies.push(upload);
+    if (upload.dirtyCount === nodeCount) sceneNeedsFullUpload = false;
+    return upload;
+  }
+
   function flush() {
     ensureFrame();
+    // The queue effect precedes the Rust acknowledgement. Retrying the
+    // latter must never issue a second write to the accepted slice.
+    if (pendingWrite?.accepted) return acknowledgeUpload(pendingWrite.upload);
     // wasm-bindgen returns owned bytes. Copy before any further Wasm/host call
     // as well, so an injected adapter cannot retain a view across memory growth.
     const packedBytes = Uint8Array.from(core.propagate_and_pack_staging());
@@ -174,14 +185,11 @@ export function createRustCoreWebGpuBridge({
     lastFrameDirtyCount = dirtyCount;
     if (packedBytes.byteLength) {
       // Failed writes leave the same immutable Rust capture pending for retry.
-      pendingWrite = {offset, rejected: false};
       try { device.queue.writeBuffer(upload.buffer, offset, packedBytes); }
-      catch (error) { pendingWrite.rejected = true; throw error; }
-      core.acknowledge_staging_upload(activeEpoch, offset);
-      pendingWrite = null;
+      catch (error) { pendingWrite = {upload, accepted: false}; throw error; }
+      pendingWrite = {upload, accepted: true};
       stagingUploadsTotal++; lastFrameUploads++; lastFrameBytes += packedBytes.byteLength;
-      transformCopies.push(upload);
-      if (dirtyCount === nodeCount) sceneNeedsFullUpload = false;
+      return acknowledgeUpload(upload);
     }
     return upload;
   }
@@ -244,10 +252,10 @@ export function createRustCoreWebGpuBridge({
      * for a fresh capture of the latest pose, even in a later frame. */
     discardPendingTransformUpload() {
       ensureFrame();
-      if (!pendingWrite?.rejected) return false;
+      if (!pendingWrite || pendingWrite.accepted) return false;
       if (typeof core.discard_staging_upload !== 'function')
         throw new Error('RUST_CORE_ABI: missing staging discard binding');
-      core.discard_staging_upload(activeEpoch, pendingWrite.offset);
+      core.discard_staging_upload(activeEpoch, pendingWrite.upload.offset);
       pendingWrite = null;
       return true;
     },
