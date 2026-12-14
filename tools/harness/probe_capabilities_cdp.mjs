@@ -53,11 +53,12 @@ const PROBE_EXPR = `(async () => {
             const wgslLanguageFeatures = navigator.gpu.wgslLanguageFeatures
               ? [...navigator.gpu.wgslLanguageFeatures].sort()
               : [];
-            const isFallback = Boolean(adapter.isFallbackAdapter ?? rawInfo.isFallbackAdapter ?? false);
+            const reported = rawInfo.isFallbackAdapter ?? adapter.isFallbackAdapter;
+            const isFallback = typeof reported === 'boolean' ? reported : null;
             webgpu = {
               available: true,
               is_fallback_adapter: isFallback,
-              valid_for_scored_benchmark: !isFallback,
+              valid_for_scored_benchmark: isFallback === false,
               adapter_info: {
                 vendor: strOrNull(rawInfo.vendor),
                 architecture: strOrNull(rawInfo.architecture),
@@ -124,7 +125,8 @@ export function toF3dCoreCapabilityRecord(record) {
       architecture: ai.architecture ?? 'unknown',
       device: ai.device ?? 'unknown',
       description: ai.description ?? 'unknown',
-      is_fallback_adapter: Boolean(wg.is_fallback_adapter ?? false),
+      // Core requires a boolean. Keep unknown adapters off hardware-only paths.
+      is_fallback_adapter: wg.is_fallback_adapter !== false,
     },
     limits: wg.available === true && lim
       ? {
@@ -316,8 +318,8 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   } else {
     console.log(text);
   }
-  if (process.argv.includes('--require-hardware') && (!record.webgpu.available || record.webgpu.is_fallback_adapter)) {
-    console.error('ERROR: Fallback or missing WebGPU adapter rejected for scored benchmark.');
+  if (process.argv.includes('--require-hardware') && (record.webgpu.available !== true || record.webgpu.is_fallback_adapter !== false)) {
+    console.error('ERROR: Scoring requires a confirmed hardware WebGPU adapter.');
     process.exit(2);
   }
 }

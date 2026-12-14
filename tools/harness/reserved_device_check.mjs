@@ -96,19 +96,23 @@ export function sampleActiveProcesses() {
 }
 
 export function evaluateReservedDevicePolicy({ loadAvg1m, cpuCount, maxLoad1m, capability }) {
-  const effectiveMaxLoad = Number.isFinite(maxLoad1m) ? maxLoad1m : Math.max(4, +(cpuCount * 0.25).toFixed(2));
-  const contended = loadAvg1m > effectiveMaxLoad;
+  const effectiveMaxLoad = maxLoad1m === undefined && Number.isSafeInteger(cpuCount) && cpuCount > 0
+    ? Math.max(4, cpuCount * 0.25) : maxLoad1m;
+  const loadKnown = Number.isFinite(loadAvg1m) && loadAvg1m >= 0 &&
+    Number.isFinite(effectiveMaxLoad) && effectiveMaxLoad >= 0;
+  const contended = loadKnown && loadAvg1m > effectiveMaxLoad;
   const webgpu = capability?.webgpu ?? null;
-  const fallbackAdapter = !webgpu || webgpu.available !== true || webgpu.is_fallback_adapter === true;
+  const fallbackAdapter = webgpu?.available !== true || webgpu.is_fallback_adapter !== false;
   const reasons = [];
-  if (fallbackAdapter) reasons.push('Fallback or missing WebGPU adapter is invalid for scored benchmarks');
+  if (fallbackAdapter) reasons.push('Scoring requires a confirmed hardware WebGPU adapter');
+  if (!loadKnown) reasons.push('Missing or invalid host load or threshold');
   if (contended) reasons.push(`Host 1m load (${loadAvg1m}) exceeds uncontended threshold (${effectiveMaxLoad})`);
   return {
     max_load_1m_threshold: effectiveMaxLoad,
     load_avg_1m: loadAvg1m,
     contended,
     fallback_adapter: fallbackAdapter,
-    scored_eligible: !contended && !fallbackAdapter,
+    scored_eligible: reasons.length === 0,
     reasons,
   };
 }
