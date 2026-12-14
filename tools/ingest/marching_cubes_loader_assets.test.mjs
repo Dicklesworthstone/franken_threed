@@ -9,6 +9,7 @@ import test from 'node:test';
 import {parse} from 'acorn';
 import {buildApplication} from './build_application.mjs';
 import {f3dRollupPlugin} from './bundler.mjs';
+import {packedModules} from './fixtures/packed_modules.mjs';
 import {packHtml} from './pack_html.mjs';
 
 const upstream = new URL('../../upstream/three.js/', import.meta.url);
@@ -77,6 +78,9 @@ export function update(owner, count, time) {
       }};
     try {
       const application = await import(pathToFileURL(path.join(relocated, built.entryFiles[0])).href);
+      const balls = [];
+      application.update({addBall(...args) { balls.push(args); }}, 3, .25);
+      assert.deepEqual(balls, [0, 1, 2].map(i => [Math.sin(i + .25) * .2 + .5, .5, .5, .8, 12]));
       application.load(); assert.deepEqual(application.effects, faces);
       assert.equal(requests.length, 6);
       for (const [i, request] of requests.entries()) {
@@ -100,7 +104,7 @@ export function update(owner, count, time) {
       for (const image of images) assert.ok(resolver.includes(image.toString('base64')));
       const packed = path.join(root, 'packed.html'); packHtml(path.join(relocated, built.htmlFile), packed);
       const html = fs.readFileSync(packed, 'utf8');
-      const imports = JSON.parse(/<script type="importmap">([\s\S]*?)<\/script>/.exec(html)[1]).imports;
+      const {imports} = await packedModules(html);
       assert.ok(Object.values(imports).some(url =>
         Buffer.from(url.split(',')[1].split('#')[0], 'base64').toString() === resolver),
       'the working loader resource resolver survives standalone packing byte for byte');

@@ -2167,7 +2167,9 @@ export function readsGlContextState(graph, entryAbs, packageRootUrl, moduleSourc
 
 const MONOLITHIC_THREE_BUILD_RE = /\/(?:upstream\/three\.js|node_modules\/three)\/build\/three\.(?:core|module|webgpu|tsl)(?:\.min)?\.js(?:[?#]|$)/;
 const LIBRARY_KERNEL_TRIGGERS = [
-  ["marchingCubes", /\bMarchingCubes\b/],
+  // Update helpers can receive the owner as an argument. The loop pass
+  // checks the call shape and its runtime guard checks the actual owner.
+  ["marchingCubes", /\b(?:MarchingCubes|addBall)\b/],
   ["geometryNormals", /\b(?:computeVertexNormals|normalizeNormals)\b/],
   ["geometryTangents", /\bcomputeTangents\b/],
   ["geometryBounds", /\b(?:computeBoundingBox|computeBoundingSphere)\b/],
