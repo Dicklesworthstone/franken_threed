@@ -101,14 +101,25 @@ test(`${Material.name} keeps exact source ${refract ? 'refraction' : 'reflection
   const f = fixture(t, Material); await f.renderer.init();
   f.material.envMap.mapping = refract ? T.CubeRefractionMapping : T.CubeReflectionMapping;
   f.scene.environment = cube(t, 96); f.scene.environmentNode = N.texture(panorama(t));
+  const source = sourceCache(t, f), initial = source(), texture = f.material.envMap;
   const expected = sourceBuilder(f), descriptor = f.compile(), packet = f.programs.captureDraw(descriptor, f.context);
   assert.equal(descriptor.vertex, expected.vertexShader); assert.equal(descriptor.fragment, expected.fragmentShader);
   assert.match(descriptor.fragment, refract ? /refract\(/ : /reflect\(/);
   assert.deepEqual(sampled(packet), [f.material.envMap]);
   assert.ok(values(packet).includes(.375)); assert.doesNotMatch(descriptor.fragment, /roughnessToMip|iblIrradiance/);
   f.material.envMap = null;
-  const removed = f.compile(), inactive = f.programs.captureDraw(removed, {...f.context, renderId: 2});
+  // r186 retains the sampler until the material version changes. A draw
+  // with a null texture on that retained sampler throws on the native path.
+  assert.equal(source().state, initial.state);
+  assert.equal(f.compile(), descriptor);
+  assert.throws(() => f.programs.captureDraw(descriptor, {...f.context, renderId: 2}), TypeError);
+  f.material.needsUpdate = true;
+  const rebuilt = source(), removed = f.compile();
+  assert.notEqual(rebuilt.state, initial.state);
+  assertSourceProgram(removed, rebuilt);
+  const inactive = f.programs.captureDraw(removed, {...f.context, renderId: 3});
   assert.notEqual(removed, descriptor); assert.equal(sampled(inactive).length, 0, 'non-PBR materials do not adopt the scene environment');
+  assert.deepEqual(sampled(packet), [texture], 'the earlier packet keeps the selected environment');
 });
 
 test('source combine operations and mapping changes select fresh guarded variants', async t => {
