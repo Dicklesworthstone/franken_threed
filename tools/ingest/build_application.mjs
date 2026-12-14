@@ -2216,6 +2216,25 @@ export function inferReachableLibraryKernels(graph, entryAbs, moduleSources, doc
         enabled.add(kernelName);
       }
     }
+    // r186 BufferGeometry.center() scans the box and then translates the
+    // attributes. XYZLoader documents this call even when the app never makes
+    // it, so don't ship both families on the strength of a comment.
+    if (enabled.has("geometryBounds") && enabled.has("geometryTransforms")) continue;
+    if (!/\b(?:center|setFromBufferAttribute)\b/.test(source)) continue;
+    let ast;
+    try { ast = acorn.parse(source, { ecmaVersion: "latest", sourceType: "module" }); }
+    catch { continue; }
+    walk.simple(ast, {
+      CallExpression({callee, arguments: args}) {
+        if (callee.type !== "MemberExpression") return;
+        const method = callee.computed ? callee.property.value : callee.property.name;
+        if (method === "setFromBufferAttribute") enabled.add("geometryBounds");
+        if (method === "center" && !args.length) {
+          enabled.add("geometryBounds");
+          enabled.add("geometryTransforms");
+        }
+      },
+    });
   }
   return enabled;
 }

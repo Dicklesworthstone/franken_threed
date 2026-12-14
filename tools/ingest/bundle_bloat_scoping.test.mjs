@@ -79,6 +79,60 @@ test("ordinary attribute and interpolation calls select their pinned kernels wit
   assert.equal(api.sample, 3);
 });
 
+test("centering XYZ data discovers both indirect kernels without adapter imports", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "f3d-center-"));
+  const entry = path.join(dir, "entry.mjs");
+  const upstream = new URL("../../upstream/three.js/", import.meta.url);
+  const {XYZLoader} = await import(new URL("examples/jsm/loaders/XYZLoader.js", upstream));
+  const points = fs.readFileSync(new URL("examples/models/xyz/helix_201.xyz", upstream), "utf8");
+  fs.writeFileSync(entry, `
+    import {XYZLoader} from "three/addons/loaders/XYZLoader.js";
+    export const parse = raw => new XYZLoader().parse(raw);
+    export const center = geometry => geometry.center();
+  `);
+  const built = await buildApplication(entry, path.join(dir, "out"), {
+    specializeNumeric: true, packageRootUrl: upstream.href,
+  });
+  const families = built.numericSpecialization.libraryKernels;
+  assert.equal(families.geometryBounds.compiledModules, 1);
+  assert.equal(families.geometryTransforms.compiledModules, 1);
+  const api = await import(pathToFileURL(path.join(built.outDir, built.entryFiles[0])));
+  const actual = api.parse(points), expected = new XYZLoader().parse(points);
+  const position = actual.attributes.position, storage = position.array;
+  assert.equal(position.count, 201);
+  for (const edited of [false, true]) {
+    const observed = [];
+    if (edited) for (const g of [actual, expected]) {
+      const a = g.attributes.position, original = a.getX, calls = [];
+      a.array[0] = 20;
+      a.getX = function(i) { calls.push(i); return original.call(this, i); };
+      observed.push(calls);
+    }
+    assert.equal(api.center(actual), actual);
+    expected.center();
+    assert.equal(actual.attributes.position, position);
+    assert.equal(position.array, storage);
+    assert.deepEqual(storage, expected.attributes.position.array);
+    assert.equal(position.version, expected.attributes.position.version);
+    for (const end of ["min", "max"]) assert.deepEqual(actual.boundingBox[end].toArray(), expected.boundingBox[end].toArray());
+    if (edited) {
+      assert.ok(observed[1].length > 0);
+      assert.deepEqual(observed[0], observed[1]);
+    }
+  }
+});
+
+test("direct Box3 scans select only bounds, while comments and center properties select neither", () => {
+  const id = "file:///app.mjs";
+  const discover = code => inferReachableLibraryKernels({modules: {[id]: {}}}, "/app.mjs", {read: () => ({code})});
+  const box = discover("box['setFromBufferAttribute'](attribute)");
+  assert.equal(box.has("geometryBounds"), true);
+  assert.equal(box.has("geometryTransforms"), false);
+  const plain = discover("/* geometry.center(); */ const label = 'box.setFromBufferAttribute(a)'; sprite.center.set(1, 2);");
+  assert.equal(plain.has("geometryBounds"), false);
+  assert.equal(plain.has("geometryTransforms"), false);
+});
+
 test("numericApplicationSettings validates includeLibraryChunks option", () => {
   const def = numericApplicationSettings({});
   assert.equal(def.includeLibraryChunks, false);
