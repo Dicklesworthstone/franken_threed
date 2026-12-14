@@ -640,3 +640,49 @@ test('version-0 InstancedMesh morphTexture captures empty zero descriptor withou
   assert.equal(f.renderer._passInstances.pendingBytes, 0);
   assert.equal(f.renderer._materialCaptureValues, 0);
 });
+
+test('ordinary queued rigid capture skips invisible indexed materials without failing geometry shape validation', async t => {
+  const f = await fixture(t);
+  ordinaryMesh(f);
+  const hiddenGeo = new T.PlaneGeometry(4, 4), hiddenMat = new T.MeshBasicMaterial({visible: false});
+  const hidden = new T.Mesh(hiddenGeo, hiddenMat);
+  hidden.frustumCulled = false;
+  f.scene.add(hidden);
+  t.after(() => { hiddenGeo.dispose(); hiddenMat.dispose(); });
+
+  // Cold ordinary render queues a non-required rigid geometry capture; the
+  // invisible indexed plane must be gated out cleanly instead of throwing
+  // GEOMETRY_GPU_SHAPE on its uncaptured index buffer.
+  f.renderer.render(f.scene, f.camera);
+  await drain(f.renderer);
+  const firstDraws = f.device.snapshots.flat().length;
+  assert.equal(firstDraws, 1, 'only the visible mesh should draw while hiddenMat.visible is false');
+
+  // Revealing the material later captures and draws the indexed plane cleanly.
+  hiddenMat.visible = true;
+  f.renderer.render(f.scene, f.camera);
+  await drain(f.renderer);
+  const secondDraws = f.device.snapshots.flat().length - firstDraws;
+  assert.equal(secondDraws, 2, 'both meshes should draw once hiddenMat.visible becomes true');
+
+  // Unreferenced visible slots in a multi-material array (only invisible group 1 referenced)
+  // and out-of-bounds empty drawRanges must also skip preparing uncaptured index buffers.
+  const multiGeo = new T.PlaneGeometry(2, 2);
+  multiGeo.clearGroups(); multiGeo.addGroup(0, 6, 1);
+  const unrefMat = new T.MeshBasicMaterial({visible: true}), hiddenGroupMat = new T.MeshBasicMaterial({visible: false});
+  const multiMesh = new T.Mesh(multiGeo, [unrefMat, hiddenGroupMat]);
+  multiMesh.frustumCulled = false;
+  const oobGeo = new T.PlaneGeometry(2, 2);
+  oobGeo.setDrawRange(100, 6);
+  const oobMat = new T.MeshBasicMaterial({visible: true});
+  const oobMesh = new T.Mesh(oobGeo, oobMat);
+  oobMesh.frustumCulled = false;
+  f.scene.add(multiMesh, oobMesh);
+  t.after(() => { multiGeo.dispose(); unrefMat.dispose(); hiddenGroupMat.dispose(); oobGeo.dispose(); oobMat.dispose(); });
+
+  const beforeThird = f.device.snapshots.flat().length;
+  f.renderer.render(f.scene, f.camera);
+  await drain(f.renderer);
+  assert.equal(f.device.snapshots.flat().length - beforeThird, 2, 'unreferenced multi-material slot and empty OOB drawRange draw nothing without crashing');
+  assert.equal(f.renderer._passInstances.pendingBytes, 0);
+});

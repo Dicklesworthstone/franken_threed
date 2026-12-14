@@ -69,6 +69,9 @@ const USD_COMPOSER = 'sha256:ab69972fe70cdb53a6ffa935ba4dbe541cbac4dc6c1b28faa3a
 const USD_LOADER = 'sha256:2fc767b02d8f8e7c30610f4daef50a09c0616cf23d2a455473a6ef12d4477ae9';
 const MESHOPT_SIMPLIFIER = 'sha256:614402ffac05c8a40711f0d9a5d9a904dadc3ee2e7ed56d4568751dbd7fc8c35';
 const SIMPLIFY_MODIFIER = 'sha256:d1e1482576667e0fe7a3e69779861b69ce52ed308eae68f2cdca78a52334ce64';
+const CAPSULE_MATH = 'sha256:be54c3c58483a7f6b0184dbc6ffdcea58ac13515a7d9fd19ed675b9edfc5f319';
+const PLY_EXPORTER = 'sha256:fe795b326d9101d0d4bdf77c259d10e76b4f7826471cca792b58c70fcd994d40';
+const STL_EXPORTER = 'sha256:6508e5f79d120c7fdb677430342179609b27f59942dd6a2e215eef3ff60a7e60';
 const LIL_GUI = 'sha256:5e31e7fc4d3a1268550b948463eabe06c7a6c03c158ccb99c78616d2c9682518';
 const TSL = 'sha256:6e6b92d8ce467818944f73815a96abadc6392fb34de577d479a23810b6aeeed0';
 export const RENDER_PIPELINE_EXPORTS = new Set(['RenderPipeline', 'DirectRenderPipeline', 'PostProcessing']);
@@ -111,6 +114,9 @@ const PURE_ADDON_SOURCES = new Map([
   [USD_LOADER, {name: 'USDLoader', deps: {three: 'base', '../libs/fflate.module.js': FFLATE, './usd/USDAParser.js': USDA_PARSER, './usd/USDCParser.js': USDC_PARSER, './usd/USDComposer.js': USD_COMPOSER}}],
   [MESHOPT_SIMPLIFIER, {name: 'meshopt_simplifier', maxImports: 0}],
   [SIMPLIFY_MODIFIER, {name: 'SimplifyModifier', deps: {three: 'base', '../libs/meshopt_simplifier.module.js': MESHOPT_SIMPLIFIER, '../utils/BufferGeometryUtils.js': BUFFER_GEOMETRY_UTILS}}],
+  [CAPSULE_MATH, {name: 'Capsule', maxImports: 1}],
+  [PLY_EXPORTER, {name: 'PLYExporter', maxImports: 1}],
+  [STL_EXPORTER, {name: 'STLExporter', maxImports: 1}],
 ]);
 
 /** Return contracts only for a completely analyzed graph and verified imports.

@@ -86,7 +86,7 @@ export function inspectThreeTexture(texture, three, limits={}) {
 }
 function textureInspector(T,{
   maxTextureBytes=128*1024*1024,maxPixels=16*1024*1024,maxDimension=32768,maxDimension3D=32768,maxLayers=2048,float32Filterable=false,features=new Set(),
-  imageSnapshots=null,mediaSnapshots=null,nativeTargetDescriptors=null,nativeCube=false,nativeMedia=false,minAnisotropy=1,
+  imageSnapshots=null,mediaSnapshots=null,nativeTargetDescriptors=null,nativeCube=false,nativeMedia=false,webglVersioning=false,minAnisotropy=1,
 }={}) {
   if(T?.REVISION!=='186'||typeof T.Texture!=='function')fail('SOURCE','Supply the pinned r186 module');
   integer(maxTextureBytes,1,Number.MAX_SAFE_INTEGER,'texture budget');
@@ -96,6 +96,7 @@ function textureInspector(T,{
   integer(minAnisotropy,1,16,'minimum anisotropy');
   if(!features||typeof features.has!=='function')fail('OPTIONS','Expected a device feature set');
   if(typeof nativeCube!=='boolean')fail('OPTIONS','Expected a native cube upload profile');
+  if(typeof webglVersioning!=='boolean')fail('OPTIONS','Expected a boolean WebGL upload profile');
   const wraps=new Map([[T.ClampToEdgeWrapping,'clamp-to-edge'],[T.RepeatWrapping,'repeat'],[T.MirroredRepeatWrapping,'mirror-repeat']]);
   const filters=new Map([[T.NearestFilter,['nearest','nearest',false]],[T.LinearFilter,['linear','nearest',false]],
     [T.NearestMipmapNearestFilter,['nearest','nearest',true]],[T.NearestMipmapLinearFilter,['nearest','linear',true]],
@@ -463,7 +464,10 @@ function textureInspector(T,{
     // even for a deep volume. Explicit levels may still use its full 3D extent.
     const generatedLevels=nativeTarget&&volume?1+Math.floor(Math.log2(Math.max(width,height))):full;
     const levels=nativeAllocation==='default'?1:reservedMips||(manual?t.mipmaps.length+Number(cube):generate?generatedLevels:1);
-    if(levels>full||(!nativeMedia&&filter[2]&&levels!==full))fail('MIPS','Mipmapped filtering requires a complete source pyramid');
+    // WebGL2 allocates immutable texStorage2D/3D with `levels` mips (r186 WebGLTextures.getMipLevels),
+    // clamping LOD to [0, levels - 1] (OpenGL ES 3.0 §3.8.13). E.g. TIFFLoader sets LinearMipmapLinearFilter
+    // on a DataTexture with generateMipmaps=false (levels=1, lodMaxClamp=0).
+    if(levels>full||(!nativeMedia&&!webglVersioning&&filter[2]&&levels!==full))fail('MIPS','Mipmapped filtering requires a complete source pyramid');
     if(norm16&&!manual&&!reservedMips&&levels>1)fail('MIPS','Normalized 16-bit mipmaps require authored source levels');
     const renderable=norm?features.has('texture-formats-tier1'):!packed||packed==='rg11b10ufloat'&&features.has('rg11b10ufloat-renderable');
     if(nativeMedia&&array&&t.flipY&&(!filterable||!renderable))
@@ -568,7 +572,7 @@ export function createGpuThreeTextures(device,{
   integer(maxPixels,1,Number.MAX_SAFE_INTEGER,'pixel capacity');if(typeof label!=='string')fail('VALUE','Expected a label');
   if(typeof webglVersioning!=='boolean')fail('OPTIONS','Expected a boolean WebGL upload profile');
   integer(minAnisotropy,1,16,'minimum anisotropy');
-  const describe=textureInspector(T,{maxTextureBytes,maxPixels,imageSnapshots,mediaSnapshots,nativeTargetDescriptors,nativeCube,nativeMedia,minAnisotropy,features:device?.features??new Set(),float32Filterable:device?.features?.has?.('float32-filterable')===true,
+  const describe=textureInspector(T,{maxTextureBytes,maxPixels,imageSnapshots,mediaSnapshots,nativeTargetDescriptors,nativeCube,nativeMedia,webglVersioning,minAnisotropy,features:device?.features??new Set(),float32Filterable:device?.features?.has?.('float32-filterable')===true,
     maxDimension:device?.limits?.maxTextureDimension2D??32768,maxDimension3D:device?.limits?.maxTextureDimension3D??1,maxLayers:device?.limits?.maxTextureArrayLayers??1});
   const records=new Map(),sources=new Map(),pipelines=new Map(),samplers=new Map();
   let textureBytes=0,disposed=false,terminal=null,busy=false,pending=Promise.resolve(),mipSampler=null,rejectStop,releaseDeviceLoss=null;

@@ -1129,7 +1129,7 @@ test('Wave-11 SAOPass, pure loader/geometry addons, nullable PASS locals, and 0-
   }
 });
 
-test('Wave-13 pure addons (OBB, USDLoader closure, SimplifyModifier closure) admit verified hashes and reject tampering', () => {
+test('Wave-13/14 pure addons (OBB, USDLoader, SimplifyModifier, Capsule, PLY/STLExporter) admit verified hashes and reject tampering', () => {
   const upstream = new URL('../../upstream/three.js/', import.meta.url);
   const threeModule = new URL('build/three.module.js', upstream).href;
   const coreUrl = new URL('build/three.core.js', upstream).href;
@@ -1145,8 +1145,11 @@ test('Wave-13 pure addons (OBB, USDLoader closure, SimplifyModifier closure) adm
     new URL('examples/jsm/loaders/USDLoader.js', upstream).href,
     new URL('examples/jsm/libs/meshopt_simplifier.module.js', upstream).href,
     new URL('examples/jsm/modifiers/SimplifyModifier.js', upstream).href,
+    new URL('examples/jsm/math/Capsule.js', upstream).href,
+    new URL('examples/jsm/exporters/PLYExporter.js', upstream).href,
+    new URL('examples/jsm/exporters/STLExporter.js', upstream).href,
   ];
-  const [orbitUrl, , , obbUrl, usdaUrl, , , usdLoaderUrl, meshoptUrl, simplifyUrl] = urls;
+  const [orbitUrl, , , obbUrl, usdaUrl, , , usdLoaderUrl, meshoptUrl, simplifyUrl, capsuleUrl, plyUrl, stlUrl] = urls;
   const baseModules = new Map();
   for (const id of [coreUrl, threeModule]) {
     const code = fs.readFileSync(new URL(id), 'utf8');
@@ -1184,9 +1187,12 @@ test('Wave-13 pure addons (OBB, USDLoader closure, SimplifyModifier closure) adm
       import {OBB} from '${obbUrl}';
       import {USDLoader} from '${usdLoaderUrl}';
       import {SimplifyModifier} from '${simplifyUrl}';
+      import {Capsule} from '${capsuleUrl}';
+      import {PLYExporter} from '${plyUrl}';
+      import {STLExporter} from '${stlUrl}';
       const renderer = new THREE.WebGLRenderer();
       const controls = new OrbitControls(camera, renderer.domElement);
-      new OBB(); new USDLoader(); new SimplifyModifier();`;
+      new OBB(); new USDLoader(); new SimplifyModifier(); new Capsule(); new PLYExporter(); new STLExporter();`;
     const first = analyzeModuleAst(code, entry);
     const reqs = first.staticImports.map(r => ({...r, resolved_id: r.specifier === 'three' ? threeModule : new URL(r.specifier, entry).href, module_type: 'javascript'}));
     modules.set(entry, {id: entry, module_type: 'javascript', content_hash: hash(code),
@@ -1197,7 +1203,7 @@ test('Wave-13 pure addons (OBB, USDLoader closure, SimplifyModifier closure) adm
   };
 
   const clean = buildContracts();
-  for (const u of [obbUrl, usdaUrl, usdLoaderUrl, meshoptUrl, simplifyUrl]) {
+  for (const u of [obbUrl, usdaUrl, usdLoaderUrl, meshoptUrl, simplifyUrl, capsuleUrl, plyUrl, stlUrl]) {
     assert.ok(clean.pureAddonSources.has(u), `expected pure addon ${u}`);
     assert.equal(clean.has(u), false, `pure addon ${u} must not receive caller reflection contract`);
   }
@@ -1207,6 +1213,8 @@ test('Wave-13 pure addons (OBB, USDLoader closure, SimplifyModifier closure) adm
   const tamperMeshopt = buildContracts(meshoptUrl);
   assert.equal(tamperMeshopt.pureAddonSources.has(meshoptUrl), false);
   assert.equal(tamperMeshopt.pureAddonSources.has(simplifyUrl), false, 'tampered meshopt_simplifier must invalidate SimplifyModifier');
-  const tamperObb = buildContracts(obbUrl);
-  assert.equal(tamperObb.pureAddonSources.has(obbUrl), false);
+  for (const u of [obbUrl, capsuleUrl, plyUrl, stlUrl]) {
+    const tampered = buildContracts(u);
+    assert.equal(tampered.pureAddonSources.has(u), false, `tampered ${u} must be rejected`);
+  }
 });

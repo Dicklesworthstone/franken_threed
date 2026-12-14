@@ -140,7 +140,7 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
       return refuse('Pass instance identity capacity exceeded');
     const hierarchy = new Map(), visibility = new Map(), layers = new Map(), orders = new Map(), selected = new Set(), colorSelected = new Set(), geometries = new Map();
     const lodViews = new Map(), levelViews = new Map(), lights = new Map();
-    const stack = [{object: root, visible: true}], objects = new Map(), packets = [], streams = new Set(), shapes = new Map();
+    const stack = [{object: root, visible: true}], objects = new Map(), packets = [], streams = new Set(), shapes = new Map(), selectedMaterials = new Map();
     const vp = new three.Matrix4().multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
     const frustum = new three.Frustum().setFromProjectionMatrix(vp, three.WebGLCoordinateSystem, camera.reversedDepth);
     let bytes = 0, geometryValues = 0, deformationValues = 0;
@@ -235,11 +235,20 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
           const shadow = shadowCasters?.has(source);
           const shadowWireframe = source.isMesh && shadow && wireframes.get(material);
           if (wireframe || shadowWireframe) shape.edgePlan ??= geometry.edgePlan(selectedGeometry);
+          let rangeOk = true;
           if (shape.index && (!wireframe || shadow && !shadowWireframe)) {
             const start = Math.max(shape.drawRange.start, group?.start ?? 0);
             const end = Math.min(shape.drawRange.start + shape.drawRange.count,
               group ? group.start + group.count : Infinity, shape.index.count);
-            if (end >= start && Number.isFinite(end - start)) shape.uploads.add(shape.index.owner);
+            rangeOk = end >= start && Number.isFinite(end - start);
+            if (rangeOk) shape.uploads.add(shape.index.owner);
+          }
+          if (wireframe || rangeOk) {
+            if (Array.isArray(materials)) {
+              let activeIndices = selectedMaterials.get(source);
+              if (!activeIndices) selectedMaterials.set(source, activeIndices = new Set());
+              activeIndices.add(group.materialIndex);
+            } else selectedMaterials.set(source, true);
           }
         }
       }
@@ -249,7 +258,7 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
       if (required) return refuse(error.message);
       // An exotic geometry keeps its existing live upload path. Its ordinary
       // object's already-supported pose and membership capture still applies.
-      shapes.clear(); geometryValues = 0;
+      shapes.clear(); selectedMaterials.clear(); geometryValues = 0;
     }
     // Count each shared geometry storage once per accepted use. Instance
     // packets above also reserve hidden streams, matching their prior contract.
@@ -323,11 +332,19 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
       hierarchy.set(view, hierarchy.get(source)); visibility.set(view, visibility.get(source));
       layers.set(view, layers.get(source)); orders.set(view, orders.get(source));
       let materials = frame.objects.get(source);
-      if (required || deformationObjects.has(source)) {
+      if (shapes.has(candidate.geometry)) {
+        // Keep only material slots that actually entered geometry capture above
+        // (visible, referenced by a group when multi-material, and in-range so
+        // solid index uploads ran). Unselected slots must not prepare uncaptured indices.
+        const picked = selectedMaterials.get(source);
+        materials = Array.isArray(materials)
+          ? materials.map((material, index) => picked?.has(index) ? material : null)
+          : picked === true ? materials : null;
+      } else if (required || deformationObjects.has(source)) {
         // WebGL projects a skinned mesh (updating its skeleton) before it
         // selects visible materials. An unselected material must not prepare
         // an index/atlas or texture that the source never consumed for this
-        // required pass. Rigid captures have the same material visibility gate.
+        // required pass.
         materials = Array.isArray(materials) ? materials.map(material => material?.visible ? material : null)
           : materials?.visible ? materials : null;
       }

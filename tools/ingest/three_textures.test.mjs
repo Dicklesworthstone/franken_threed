@@ -602,3 +602,36 @@ test('WebGL video frame and sampler histories match the retained r186 source',as
     assert.equal(av.cancellations+bv.cancellations,0);
   }finally{p.dispose();if(previous===undefined)delete globalThis.HTMLVideoElement;else globalThis.HTMLVideoElement=previous;}
 });
+
+test('WebGL2 immutable-storage textures admit mipmap minFilters with generateMipmaps=false or partial mips and clamp LOD',()=>{
+  const d=textureDevice(),p=pool(d,{webglVersioning:true});
+  const tiffLike=make(4,4);
+  tiffLike.minFilter=T.LinearMipmapLinearFilter;
+  tiffLike.generateMipmaps=false;
+  p.prepare([tiffLike]);
+  assert.equal(p.binding(tiffLike).view.texture.levels.length,1);
+  assert.equal(p.binding(tiffLike).sampler.lodMaxClamp,0);
+
+  const partial=make(4,4);
+  partial.minFilter=T.LinearMipmapLinearFilter;
+  partial.generateMipmaps=false;
+  partial.mipmaps=[partial.image,{width:2,height:2,data:new Uint8Array(16)}];
+  p.prepare([partial]);
+  assert.equal(p.binding(partial).view.texture.levels.length,2);
+  assert.equal(p.binding(partial).sampler.lodMaxClamp,1);
+
+  const tooDeep=make(2,2);
+  tooDeep.minFilter=T.LinearMipmapLinearFilter;
+  tooDeep.generateMipmaps=false;
+  tooDeep.mipmaps=[tooDeep.image,{width:1,height:1,data:new Uint8Array(4)},{width:1,height:1,data:new Uint8Array(4)}];
+  assert.throws(()=>p.prepare([tooDeep]),{code:'THREE_TEXTURE_MIPS'});
+  p.dispose();
+
+  // Standalone (webglVersioning: false) continues to reject incomplete pyramids.
+  const strictD=textureDevice(),strict=pool(strictD);
+  const strictTex=make(4,4);
+  strictTex.minFilter=T.LinearMipmapLinearFilter;
+  strictTex.generateMipmaps=false;
+  assert.throws(()=>strict.prepare([strictTex]),{code:'THREE_TEXTURE_MIPS'});
+  strict.dispose();
+});
