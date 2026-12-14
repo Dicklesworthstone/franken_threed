@@ -1,7 +1,7 @@
 /** Measure completed logical frames with two outstanding credits. A completion
  * may acknowledge later submissions too, but can only retire its own credit.
  * When `trace: true`, also records per-frame `{frame, submit_ts, ack_ts, credits, api}`
- * events, `maxObservedInFlight`, and `ackOverheadMs` (default false preserves compact output). */
+ * events and `maxObservedInFlight` (default false preserves compact output). */
 export async function measureCompletedFrames({frames, update, complete, now = () => performance.now(), trace = false, api = 'unknown'}) {
   if (!Number.isSafeInteger(frames) || frames < 1 || frames > 10000) {
     throw new RangeError('Expected 1 to 10000 logical frames');
@@ -27,23 +27,33 @@ export async function measureCompletedFrames({frames, update, complete, now = ()
   }
   await complete(); // Exclude earlier application work.
   const start = now();
+  if (!Number.isFinite(start)) throw new Error('Invalid measurement start');
+  function timestamp() {
+    const t = now();
+    return Number.isFinite(t) ? t - start : NaN;
+  }
   for (let frame = 0; frame < frames; frame++) {
     if (pending.length === 2) await retire();
-    const submitTs = trace ? now() - start : 0;
+    const submitTs = trace ? timestamp() : 0;
     update(frame);
     // Observe rejections immediately even when an older credit is still pending.
     const promise = Promise.resolve(complete()).then(
-      () => ({ok: true, ackTs: trace ? now() - start : 0}),
+      () => ({ok: true, ackTs: trace ? timestamp() : 0}),
       error => ({ok: false, error}),
     );
     pending.push({frame, submitTs, promise});
     if (pending.length > maxObservedInFlight) maxObservedInFlight = pending.length;
   }
   while (pending.length) await retire();
-  const elapsedMs = now() - start;
+  const elapsedMs = timestamp();
   if (!(elapsedMs > 0) || !Number.isFinite(elapsedMs)) throw new Error('Invalid measurement duration');
   const summary = {completedFrames: credited, elapsedMs, completedFramesPerSecond: credited * 1000 / elapsedMs};
   if (trace) {
+    for (const {frame, submit_ts, ack_ts} of events) {
+      if (!(0 <= submit_ts && submit_ts <= ack_ts && ack_ts <= elapsedMs)) {
+        throw new Error(`Invalid completion timestamps for frame ${frame}`);
+      }
+    }
     summary.api = api;
     summary.maxObservedInFlight = maxObservedInFlight;
     summary.events = events;

@@ -3,6 +3,14 @@ import assert from 'node:assert/strict';
 import {setImmediate as nextTurn} from 'node:timers/promises';
 import {completeWebGL2, completeWebGPU, measureCompletedFrames} from './completion_lane.mjs';
 
+test('traces reject absent, out-of-order and out-of-window completion times', async () => {
+  for (const times of [[null, 2], [1, NaN], [1, undefined], [-1, 1], [2, 1], [1, 21], [1, Infinity]]) {
+    const clock = [0, ...times, 20];
+    await assert.rejects(measureCompletedFrames({frames: 1, trace: true, now: () => clock.shift(),
+      update() {}, complete() {}}), /Invalid completion timestamps for frame 0/);
+  }
+});
+
 test('starts after drain, advances once per credit and stops after both final completions', async () => {
   const fences = [], updates = [], samples = [];
   let clock = 500;
