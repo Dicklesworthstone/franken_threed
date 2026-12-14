@@ -2397,7 +2397,7 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
   // WebGL method exposes an actual GL state-cache boundary and must retain
   // that renderer. Do not discharge a mixed or unproved receiver by name.
   const nativeMethods = new Set(["resetState", "getColorBufferType", "compileComputeAsync", "getArrayBufferAsync",
-    "copyStorageBufferToRenderTargetAsync", "resolveTimestampsAsync"]);
+    "copyStorageBufferToRenderTargetAsync", "resolveTimestampsAsync", "hasCompatibility", "isOccluded"]);
   const admittedRendererMethod = (receiver, name) => publicMethods.has(name) ||
     nativeMethods.has(name) && closedConsumerValue(receiver, WEBGPU);
   const hasRenderer = nodes.some(node => node.type === "NewExpression" && kind(node) & RENDERER);
@@ -2737,6 +2737,10 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
     } else if (node.type === "MemberExpression" && kind(node.object) & RESOURCE) {
       const names = staticPropertyNames(node);
       if (!names) report(node, "unresolved-resource-member");
+      // A detached method no longer has the receiver proved at the call site.
+      else if (kind(node.object) & RENDERER && names.some(name => nativeMethods.has(name)) &&
+          !(parents.get(node)?.type === "CallExpression" && parents.get(node).callee === node))
+        report(node, "opaque-renderer-method");
       else if (kind(node.object) & RENDERER && names.includes("setEffects") && recordWrite(node))
         report(node, "renderer-method-replacement");
       else if (kind(node.object) & RENDERER && names.some(name => name === "inspector" && consumerContract?.inspectors

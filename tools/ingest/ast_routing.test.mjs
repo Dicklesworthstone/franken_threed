@@ -31,20 +31,28 @@ test('texture initialization and its retained async alias admit native renderer 
   }
 });
 
-test("storage-to-target copies require an unmodified WebGPU renderer", () => {
+for (const [method, args] of [
+  ['copyStorageBufferToRenderTargetAsync', 'data, target'],
+  ['hasCompatibility', "'depthTextureCompare'"],
+  ['isOccluded', 'mesh'],
+])
+test(`${method} requires an unmodified WebGPU renderer`, () => {
   const contract = {bindings: new Map([['WebGPURenderer', 'webgpu'], ['WebGLRenderer', 'webgl']])};
   const check = (body, imports = contract) => analyzeModuleAst(`import {WebGPURenderer} from 'three/webgpu';
     import {WebGLRenderer} from 'three';
     const renderer = new WebGPURenderer();
     ${body}`, moduleUrl, {}, imports);
-  const call = 'renderer.copyStorageBufferToRenderTargetAsync(data, target)';
+  const call = `renderer.${method}(${args})`;
   assert.equal(decision(check(call, null)).route, 'exact-backend');
-  const accepted = check(`const copied = ${call}; await renderer.renderAsync(scene, camera); await copied;`);
+  const accepted = check(method === 'isOccluded'
+    ? `mesh.onBeforeRender = () => { visible = !${call}; }; renderer.render(scene, camera);`
+    : `const result = ${call}; await renderer.renderAsync(scene, camera); await result;`);
   assert.deepEqual(accepted.routingFacts.escapes, []);
   assert.equal(decision(accepted).route, 'general-webgpu');
   for (const body of [
-    `renderer.copyStorageBufferToRenderTargetAsync = custom; ${call}`,
-    `const other = flag ? renderer : new WebGLRenderer(); other.copyStorageBufferToRenderTargetAsync(data, target)`,
+    `renderer.${method} = custom; ${call}`,
+    `const other = flag ? renderer : new WebGLRenderer(); other.${method}(${args})`,
+    `const detached = renderer.${method}; detached(${args})`,
     `unknown(renderer); ${call}`,
     `renderer.getContext(); ${call}`,
   ]) assert.equal(decision(check(body)).route, 'exact-backend', body);
