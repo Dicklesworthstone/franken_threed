@@ -30,6 +30,35 @@ test('Paired speedup & bootstrap 95% CI statistics are deterministic and accurat
   const stats = summarizeSamples(ref);
   assert.equal(stats.count, 6);
   assert.ok(stats.medianMs >= 9.95 && stats.medianMs <= 10.05);
+  assert.ok(stats.p99Ms >= stats.p95Ms && stats.p99Ms < stats.maxMs);
+});
+
+test('Paired benchmark harness rejects incomplete rounds, missing durations and invalid warmups', async () => {
+  for (const [a, b] of [[[], []], [[1], [1, 2]], [[null], [1]], [[1], [0]], [[-1], [1]], [[1], [NaN]], [[Infinity], [1]]]) {
+    assert.throws(() => computePairedSpeedup(a, b), RangeError);
+  }
+  for (const opts of [{warmupRounds: 0}, {measuredRounds: 1.5}, {framesPerRound: -1}]) {
+    await assert.rejects(runPairedHardwareBenchmarks({workloads: [], ...opts}), /positive warmup/);
+  }
+});
+
+test('Paired benchmark harness retains invalid cells without emitting partial ratios', async () => {
+  // Exercise the CDP result boundary with fixed samples. No GPU timing here.
+  const report = await runPairedHardwareBenchmarks({
+    measuredRounds: 2,
+    workloads: [[1, 2], [1], [1, null], [1, 0], [1, '2']].map((candRoundMs, i) => ({
+      name: `sample-validation-${i}`, payload: {candRoundMs},
+      script: 'async (_, p) => ({verifiedParity: true, refRoundMs: [2, 3], candRoundMs: p.candRoundMs})',
+    })),
+  });
+  assert.equal(report.summary.totalCells, 5);
+  assert.equal(report.summary.failedCells, 4);
+  assert.equal(report.summary.hardwareSpeedupClaimPermitted, false);
+  assert.deepEqual(report.cells[0].candRoundMs, [1, 2]);
+  for (const cell of report.cells.slice(1)) {
+    assert.equal(cell.status, 'failed');
+    assert.equal(cell.pairedSpeedup, undefined);
+  }
 });
 
 test('Paired real-hardware Apple Metal-3 benchmark runs H7 & H2 workloads with 2-credit pacing and keeps failed cells in denominator', async () => {

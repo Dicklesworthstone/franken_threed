@@ -1,6 +1,6 @@
 {
   "schema_version": "1.1.0",
-  "notice": "Device matrix v1 (Plan §12.1, §12.5, §16.4, §16.5; Bead F3D-03.7). All four required hardware strata are explicitly tracked; unavailable strata are recorded as explicit outstanding obligations and NEVER silently dropped. Linux discrete-GPU lanes are separate from Windows and never merged. No fictional Safari-on-Windows stratum exists. Remote build workers (RCH) compile only and never produce GPU benchmark timings.",
+  "notice": "Device matrix v1 (Plan §12.1, §12.5, §16.4, §16.5). The six required hardware families include separate M4, M5, iPhone and iPad targets. Keep missing devices visible and report Windows and Linux separately. Remote build workers compile only.",
   "reserved_device_protocol": {
     "lock_file": ".f3d-bench-device.lock",
     "script": "tools/harness/reserved_device_check.mjs",
@@ -9,6 +9,7 @@
       "Verify load_avg_1m is calm (scored runs require --require-uncontended; elevated load marks output diagnostic-only and exits non-zero under --require-uncontended).",
       "Confirm webgpu.is_fallback_adapter === false via tools/harness/probe_capabilities_cdp.mjs --require-hardware.",
       "Pin browser build, OS version, viewport, DPR, power mode (AC/high-power for desktop), and cache state.",
+      "Match native backing dimensions and controls across each pair. Measure cold startup separately from warm throughput. Run WebGL2 and native WebGPU references separately using benchmarks/protocol-v1.json sampling_and_bootstrap and its reference selection.",
       "Capture fresh uptime/load, open GPU process snapshot, and CapabilityRecord JSON alongside every scored run."
     ]
   },
@@ -19,6 +20,32 @@
     "reporting_rule": "Sample periodic throughput continuously over the full 20-minute session with enforced 10-minute cooldown between paired runs; report initial burst and final steady-state segment separately. Record OS thermal state where exposed, else null with reason."
   },
   "strata": [
+    {
+      "id": "macos-apple-m4-chrome",
+      "stratum_group": "m4-mac",
+      "status": "missing-stratum",
+      "required": true,
+      "physical_device": "14-inch MacBook Pro (Apple M4)",
+      "os": null,
+      "browser_pin": null,
+      "connection": "physical Mac running Chrome",
+      "capability_record": null,
+      "is_fallback_adapter": null,
+      "outstanding_obligation": "Record the M4 host, macOS and Chrome builds and run the reserved-device protocol."
+    },
+    {
+      "id": "macos-apple-m4-safari",
+      "stratum_group": "m4-mac",
+      "status": "missing-stratum",
+      "required": true,
+      "physical_device": "14-inch MacBook Pro (Apple M4)",
+      "os": null,
+      "browser_pin": null,
+      "connection": "physical Mac running foreground Safari",
+      "capability_record": null,
+      "is_fallback_adapter": null,
+      "outstanding_obligation": "Probe Safari on the same M4, pin macOS and WebKit builds and run foreground pairs."
+    },
     {
       "id": "macos-apple-m5-ultra-chrome",
       "stratum_group": "m5-mac",
@@ -72,6 +99,32 @@
       "outstanding_obligation": "Probe Chrome on physical iPhone 17 Pro Max separately from Safari to record its actual engine and WebGPU/WebGL2 capabilities."
     },
     {
+      "id": "ipados-ipad-pro-m4-safari",
+      "stratum_group": "ipad-pro-m4",
+      "status": "missing-physical-device-attachment",
+      "required": true,
+      "physical_device": "11-inch iPad Pro (Apple M4)",
+      "os": null,
+      "browser_pin": null,
+      "connection": "USB / Safari Web Inspector",
+      "capability_record": null,
+      "is_fallback_adapter": null,
+      "outstanding_obligation": "Pin iPadOS and Safari on a physical tablet, probe capabilities and run the sustained mobile protocol."
+    },
+    {
+      "id": "ipados-ipad-pro-m4-chrome",
+      "stratum_group": "ipad-pro-m4",
+      "status": "missing-physical-device-attachment",
+      "required": true,
+      "physical_device": "11-inch iPad Pro (Apple M4)",
+      "os": null,
+      "browser_pin": null,
+      "connection": "USB / on-device loopback or Web Inspector",
+      "capability_record": null,
+      "is_fallback_adapter": null,
+      "outstanding_obligation": "Record the actual Chrome engine and capabilities on the same iPad and repeat the sustained mobile protocol."
+    },
+    {
       "id": "windows-nvidia-discrete-chrome",
       "stratum_group": "nvidia-discrete",
       "status": "missing-stratum",
@@ -108,7 +161,7 @@
       "connection": "remote physical Windows benchmark host",
       "capability_record": null,
       "is_fallback_adapter": null,
-      "outstanding_obligation": "Provision physical Windows AMD discrete-GPU host with pinned Chrome build; required for full four-stratum matrix closure."
+      "outstanding_obligation": "Provision a physical Windows AMD discrete-GPU host with a pinned Chrome build."
     },
     {
       "id": "linux-amd-discrete-chrome",

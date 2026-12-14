@@ -9,13 +9,18 @@ import { enforceCooldown, summarizeThermalSegments } from './thermal_sustained.m
 
 const REPO_ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../..');
 
-test('benchmarks/devices-v1.json covers all 4 required strata, separates Windows/Linux lanes, and never invents Safari-on-Windows', () => {
+test('benchmarks/devices-v1.json covers six hardware families and separates browser and OS lanes', () => {
   const manifest = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'benchmarks/devices-v1.json'), 'utf8'));
-  const groups = new Set(manifest.strata.map(s => s.stratum_group));
-  for (const requiredGroup of ['m5-mac', 'iphone-17-pro-max', 'nvidia-discrete', 'amd-discrete']) {
+  const groups = new Set(manifest.strata.filter(s => s.required).map(s => s.stratum_group));
+  for (const requiredGroup of ['m4-mac', 'm5-mac', 'iphone-17-pro-max', 'ipad-pro-m4', 'nvidia-discrete', 'amd-discrete']) {
     assert.ok(groups.has(requiredGroup), `missing required stratum group: ${requiredGroup}`);
   }
   const ids = new Set(manifest.strata.map(s => s.id));
+  assert.equal(ids.size, manifest.strata.length);
+  for (const browser of ['chrome', 'safari']) {
+    assert.ok(ids.has(`macos-apple-m4-${browser}`));
+    assert.ok(ids.has(`ipados-ipad-pro-m4-${browser}`));
+  }
   assert.ok(ids.has('ios-iphone-17-pro-max-safari'));
   assert.ok(ids.has('ios-iphone-17-pro-max-chrome'));
   assert.ok(ids.has('macos-apple-m5-ultra-chrome'));
@@ -27,11 +32,29 @@ test('benchmarks/devices-v1.json covers all 4 required strata, separates Windows
   for (const s of manifest.strata) {
     assert.ok(!(s.id.includes('windows') && s.id.includes('safari')), `forbidden Safari-on-Windows stratum: ${s.id}`);
     if (s.status.startsWith('missing-') && s.required) {
+      assert.equal(s.capability_record, null);
+      assert.equal(s.is_fallback_adapter, null);
       assert.ok(typeof s.outstanding_obligation === 'string' && s.outstanding_obligation.length > 10, `missing obligation note on ${s.id}`);
     }
   }
   assert.equal(manifest.mobile_thermal_protocol.sustained_duration_seconds, 1200);
   assert.equal(manifest.mobile_thermal_protocol.cooldown_between_paired_runs_seconds, 600);
+});
+
+test('missing adapter flags or invalid load samples cannot qualify a run', () => {
+  const valid = {loadAvg1m: 1, cpuCount: 16, capability: {webgpu: {available: true, is_fallback_adapter: false}}};
+  assert.equal(evaluateReservedDevicePolicy(valid).scored_eligible, true);
+  for (const flag of [undefined, null, 0, 'false', true]) {
+    const capability = {webgpu: {available: true, is_fallback_adapter: flag}};
+    assert.equal(evaluateReservedDevicePolicy({...valid, capability}).scored_eligible, false);
+    assert.equal(toF3dCoreCapabilityRecord(capability).adapter.is_fallback_adapter, true);
+  }
+  for (const sample of [undefined, NaN, null, -1, Infinity]) {
+    assert.equal(evaluateReservedDevicePolicy({...valid, loadAvg1m: sample}).scored_eligible, false);
+  }
+  assert.equal(evaluateReservedDevicePolicy({...valid, cpuCount: undefined}).scored_eligible, false);
+  assert.equal(evaluateReservedDevicePolicy({...valid, maxLoad1m: NaN}).scored_eligible, false);
+  assert.equal(evaluateReservedDevicePolicy({...valid, loadAvg1m: 10}).scored_eligible, false);
 });
 
 test('CapabilityRecord mapping preserves unknown fields without inventing VRAM and validates real Chrome/Safari captures', () => {

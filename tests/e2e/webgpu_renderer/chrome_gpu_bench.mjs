@@ -20,6 +20,8 @@ import os from 'node:os';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {launchChromeWebGpuSession} from './chrome_gpu_verify.mjs';
+import {measureCompletedFrames} from './completion_lane.mjs';
+import {acquireReservedDeviceLock, evaluateReservedDevicePolicy} from '../../../tools/harness/reserved_device_check.mjs';
 import {assertParityHonestyGuard} from '../../../tools/ingest/visual_preset.mjs';
 import {
   GPU_FUSED_SKIN_MORPH_WGSL,
@@ -60,6 +62,7 @@ export function summarizeSamples(samples) {
     medianMs: percentile(sorted, 0.5),
     meanMs: n > 0 ? sum / n : NaN,
     p95Ms: percentile(sorted, 0.95),
+    p99Ms: percentile(sorted, 0.99),
     maxMs: sorted[n - 1] ?? NaN,
     iqrMs: percentile(sorted, 0.75) - percentile(sorted, 0.25),
   });
@@ -70,9 +73,11 @@ export function summarizeSamples(samples) {
  * 1,000-resample 95% bootstrap confidence interval across matched paired rounds.
  */
 export function computePairedSpeedup(refSamples, candSamples, resamples = 1000) {
-  const n = Math.min(refSamples.length, candSamples.length);
-  if (n === 0) {
-    return Object.freeze({ratioMedian: NaN, ci95Low: NaN, ci95High: NaN, resamples});
+  const n = refSamples.length;
+  if (!n || n !== candSamples.length) throw new RangeError('Expected complete paired rounds');
+  for (let i = 0; i < n; i++) {
+    if (![refSamples[i], candSamples[i]].every(t => Number.isFinite(t) && t > 0))
+      throw new RangeError(`Invalid duration in paired round ${i}`);
   }
   const refMed = percentile(refSamples.slice(0, n).sort((a, b) => a - b), 0.5);
   const candMed = percentile(candSamples.slice(0, n).sort((a, b) => a - b), 0.5);
@@ -123,8 +128,20 @@ export async function runPairedHardwareBenchmarks({
   // Honesty Guard: parity benchmarks MUST run in `parity` preset!
   assertParityHonestyGuard(visualPreset, 'paired-hardware-benchmark');
 
-  const session = await launchChromeWebGpuSession({requireHardware});
+  if (![warmupRounds, measuredRounds, framesPerRound].every(n => Number.isSafeInteger(n) && n > 0))
+    throw new RangeError('Expected positive warmup, measured round and frame counts');
+  // Default runs are diagnostic. Hold the reservation across both halves of
+  // every hardware pair, including the last GPU completion.
+  const lock = requireHardware ? acquireReservedDeviceLock('.f3d-bench-device.lock') : null;
+  let session;
   try {
+    session = await launchChromeWebGpuSession({requireHardware});
+    const checkHost = () => evaluateReservedDevicePolicy({
+      loadAvg1m: os.loadavg()[0], cpuCount: os.cpus().length,
+      capability: {webgpu: {available: true, is_fallback_adapter: session.adapterInfo.isFallbackAdapter}},
+    });
+    const before = checkHost();
+    if (lock && !before.scored_eligible) throw new Error(before.reasons.join(', '));
     const machine = Object.freeze({
       timestampIso: new Date().toISOString(),
       platform: process.platform,
@@ -134,7 +151,7 @@ export async function runPairedHardwareBenchmarks({
       cpuCores: os.cpus().length,
       userAgent: session.userAgent,
       adapterInfo: session.adapterInfo,
-      hardwareVerified: !session.adapterInfo.isFallbackAdapter,
+      hardwareVerified: session.adapterInfo.isFallbackAdapter === false,
       visualPreset,
       isParity: true,
     });
@@ -161,22 +178,27 @@ export async function runPairedHardwareBenchmarks({
           };
         } else {
           const {refRoundMs, candRoundMs, verifiedParity, metadata = {}} = res.result;
+          if (verifiedParity !== true || refRoundMs.length !== measuredRounds || candRoundMs.length !== measuredRounds)
+            throw new Error('Parity verification failed or incomplete round count');
+          // Both halves have the same frame count. Validate the original
+          // durations before division can coerce a nonnumeric CDP value.
+          const speedup = computePairedSpeedup(refRoundMs, candRoundMs);
           const refPerFrame = refRoundMs.map(ms => ms / framesPerRound);
           const candPerFrame = candRoundMs.map(ms => ms / framesPerRound);
           const refStats = summarizeSamples(refPerFrame);
           const candStats = summarizeSamples(candPerFrame);
-          const speedup = computePairedSpeedup(refPerFrame, candPerFrame);
-          const ok = Boolean(verifiedParity) && refPerFrame.length === measuredRounds && candPerFrame.length === measuredRounds;
           cell = {
             name: wl.name,
             scope: wl.scope ?? 'kernel-microbenchmark',
             referenceLabel: wl.referenceLabel,
             candidateLabel: wl.candidateLabel,
-            status: ok ? 'ok' : 'failed',
-            error: ok ? null : 'Parity verification failed or incomplete round count',
-            verifiedParity: Boolean(verifiedParity),
+            status: 'ok',
+            error: null,
+            verifiedParity,
+            warmupRounds,
             framesPerRound,
             measuredRounds,
+            refRoundMs, candRoundMs,
             referenceMsPerFrame: refStats,
             candidateMsPerFrame: candStats,
             pairedSpeedup: speedup,
@@ -201,21 +223,24 @@ export async function runPairedHardwareBenchmarks({
     const totalCells = cells.length;
     const passedCells = cells.filter(c => c.status === 'ok').length;
     const failedCells = totalCells - passedCells;
+    const after = checkHost();
 
     return Object.freeze({
       schema: 'f3d-paired-hardware-benchmark-v1',
       machine,
+      reservation: {held: Boolean(lock), before, after},
       summary: Object.freeze({
         totalCells,
         passedCells,
         failedCells,
         allCellsPassed: failedCells === 0 && totalCells > 0,
-        hardwareSpeedupClaimPermitted: failedCells === 0 && totalCells > 0 && machine.hardwareVerified,
+        hardwareSpeedupClaimPermitted: failedCells === 0 && totalCells > 0 &&
+          Boolean(lock) && before.scored_eligible && after.scored_eligible,
       }),
       cells,
     });
   } finally {
-    await session.close();
+    try { await session?.close(); } finally { lock?.release(); }
   }
 }
 
@@ -312,15 +337,8 @@ export function createH7SkinMorphBenchmarkWorkload(vertexCount = 4096) {
 
       // 2-credit in-flight GPU completion pacer
       async function runWithTwoCredits(frames, stepFn) {
-        const inflight = [];
-        const t0 = performance.now();
-        for (let f = 0; f < frames; f++) {
-          stepFn(f);
-          inflight.push(device.queue.onSubmittedWorkDone());
-          if (inflight.length >= 2) await inflight.shift();
-        }
-        await Promise.all(inflight);
-        return performance.now() - t0;
+        const result = await (${measureCompletedFrames})({frames, update: stepFn, complete: () => device.queue.onSubmittedWorkDone()});
+        return result.elapsedMs;
       }
 
       function cpuReferenceFrame(f) {
@@ -373,7 +391,7 @@ export function createH7SkinMorphBenchmarkWorkload(vertexCount = 4096) {
       let maxParityErr = 0;
       for (let i = 0; i < N * 8; i++) {
         const e = Math.abs(gpuCheck[i] - cpuOut[i]);
-        if (e > maxParityErr) maxParityErr = e;
+        maxParityErr = Math.max(maxParityErr, e);
       }
       readB.unmap(); readB.destroy();
 
@@ -473,15 +491,8 @@ export function createH2MarchingCubesBenchmarkWorkload(gridDim = 20) {
       }
 
       async function runWithTwoCredits(frames, stepFn) {
-        const inflight = [];
-        const t0 = performance.now();
-        for (let f = 0; f < frames; f++) {
-          stepFn(f);
-          inflight.push(device.queue.onSubmittedWorkDone());
-          if (inflight.length >= 2) await inflight.shift();
-        }
-        await Promise.all(inflight);
-        return performance.now() - t0;
+        const result = await (${measureCompletedFrames})({frames, update: stepFn, complete: () => device.queue.onSubmittedWorkDone()});
+        return result.elapsedMs;
       }
 
       function cpuReferenceFrame(f) {

@@ -68,12 +68,13 @@ window.__f3dGpuVerify = {
       throw new Error('navigator.gpu.requestAdapter() returned null');
     }
     const rawInfo = adapter.info || (typeof adapter.requestAdapterInfo === 'function' ? await adapter.requestAdapterInfo() : {});
+    const fallback = rawInfo?.isFallbackAdapter ?? adapter.isFallbackAdapter;
     const adapterInfo = {
       vendor: rawInfo?.vendor || '',
       architecture: rawInfo?.architecture || '',
       device: rawInfo?.device || '',
       description: rawInfo?.description || '',
-      isFallbackAdapter: Boolean(adapter.isFallbackAdapter ?? rawInfo?.isFallbackAdapter ?? false),
+      isFallbackAdapter: typeof fallback === 'boolean' ? fallback : null,
     };
     const features = Array.from(adapter.features || []).sort();
     const requiredFeatures = (options.requiredFeatures || []).filter((f) => adapter.features.has(f));
@@ -313,11 +314,11 @@ export async function launchChromeWebGpuSession(options = {}) {
     };
   })()`);
 
-  if (requireHardware && probe.adapterInfo.isFallbackAdapter) {
+  if (requireHardware && probe.adapterInfo.isFallbackAdapter !== false) {
     cdp.close();
     child.kill('SIGTERM');
     server.close();
-    throw new Error(`Hardware WebGPU required, but got fallback adapter: ${JSON.stringify(probe.adapterInfo)}`);
+    throw new Error(`Hardware WebGPU could not be confirmed for ${JSON.stringify(probe.adapterInfo)}`);
   }
 
   async function runGpuScript(asyncFnSource, payload = null, runOptions = {}) {
