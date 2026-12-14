@@ -2205,6 +2205,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
     if (terminal) throw terminal;
   }
   const motionPipelines = mrtGbuffer ? new WeakSet() : null;
+  const deferFixed = deferDrawArena && visualQuality === null;
   const hasPalette = fixedMaterials.length > 0;
   function compilePipelines(variantKey) {
     const [variant, geometryKey] = variantKey.split("~");
@@ -2669,12 +2670,11 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
           ...pennerSssLayoutEntries(),
         ],
       });
-      // Program draws own separate uniform pages. Keep the fixed pipeline
-      // layout ready, but only back it when a fixed mesh registers.
-      if (!deferDrawArena || visualQuality !== null) allocateDrawArena();
-      // Fixed-material WGSL has floating-point output. Integer attachments
-      // wait for the retained source program's typed fragment pipeline.
-      return colorTarget.integer ? [] : compilePipelines("plain");
+      // Program draws own their pipelines and uniform pages. Keep the layout
+      // ready, but defer both fixed resources until a mesh needs them.
+      if (!deferFixed) allocateDrawArena();
+      // Integer attachments require the source program's typed fragment output.
+      return deferFixed || colorTarget.integer ? [] : compilePipelines("plain");
     });
     publishPipelines(await Promise.race([Promise.all([initialized.value, initialized.errors]), lost]));
     if (format === null && casterLayouts) {
@@ -3142,9 +3142,10 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
     };
     pendingMeshes++;
     try {
-      if (data || surfaceData || lit || mutable || variant !== "plain") {
+      const needsVariant = deferFixed || variant !== "plain";
+      if (data || surfaceData || lit || mutable || needsVariant) {
         const lightsReady = lit ? ensureLighting() : Promise.resolve();
-        const ready = variant === "plain" ? Promise.resolve() : prepareVariants(variant, lit);
+        const ready = needsVariant ? prepareVariants(variant, lit) : Promise.resolve();
         const allocated = scoped(device, () => {
           if (instancing) {
             indexLease = acquireBuffer(plans[0], "indices");

@@ -208,6 +208,29 @@ const frame = (draws, overrides = {}) => ({
   ...overrides,
 });
 
+test("deferred plain pipelines share first use and retry a rejected variant without publishing a mesh", async t => {
+  const d = deviceSpy(), create = d.createRenderPipelineAsync;
+  const r = await createGpuAnimationRenderer(d, {deferDrawArena: true});
+  t.after(() => r.dispose());
+  assert.equal(d.pipelines.length, 0);
+  const failure = deferred();
+  d.createRenderPipelineAsync = desc => {
+    const pipeline = create(desc);
+    return d.pipelines.length === 1 ? failure.promise : pipeline;
+  };
+  const waiting = [r.addMesh(gpu()), r.addMesh(gpu())];
+  assert.equal(d.pipelines.length, 6);
+  failure.reject(new Error("first pipeline failed"));
+  await Promise.all(waiting.map(p => assert.rejects(p, /first pipeline failed/)));
+  assert.equal(r.meshCount, 0);
+  const [a, b] = await Promise.all([r.addMesh(gpu()), r.addMesh(gpu(), {indices: [0, 1, 2]})]);
+  assert.equal(d.pipelines.length, 12);
+  r.render(frame([{mesh: a}, {mesh: b}]));
+  await r.whenIdle();
+  assert.equal(d.passes[0].draws.length, 2);
+  assert.equal(d.scopes.length, 0);
+});
+
 test("builds reusable pipelines and aligned bounded uniform storage without browser globals", async () => {
   const d = deviceSpy(),
     r = await createGpuAnimationRenderer(d, { maxDraws: 3 });

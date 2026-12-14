@@ -127,6 +127,8 @@ test('program-only bundles defer fixed storage until concurrent first registrati
   const node=await r.addMesh(gpu,{nodeProgram:descriptor(),raster:raster()});
   for(const value of [1,2])r.render(frame([draw(node,value)]));
   await r.whenIdle();
+  assert.deepEqual(d.pipelines.map(p=>p.vertex.entryPoint),['main','main'],
+    'only the native program and its flipped winding are needed');
   assert.equal(r.bundleDiagnostics.reuses,1);
   assert.equal(r.allocatedBytes,0);
   const fixed=()=>d.buffers.filter(b=>b.label==='f3d-animation-draw');
