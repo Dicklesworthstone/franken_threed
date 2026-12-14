@@ -501,7 +501,8 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
             const room = enhance && forwardStudio && sourceScene && typeof device.createComputePipeline === 'function' &&
               device.limits?.maxStorageBuffersPerShaderStage >= 2 && roomCandidate(scene);
             if (previous && previous.key === key && previous.glRows === glRows && (previous.clipping || !clipping) &&
-                (!room || previous.room && (!room.glossy || previous.room.glossy)) && !previous.bridge.failed) {
+                (!room || previous.room && (!room.glossy || previous.room.glossy) &&
+                  (!room.glazing || previous.room.glazing)) && !previous.bridge.failed) {
               const {privateSnapshot, canvasFrameToken, ...bridgeOptions} = passOptions ?? {};
               await previous.bridge.prepare(passOptions ? bridgeOptions : undefined);
               continue;
@@ -3151,6 +3152,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
           if (sessDiag) {
             if (forwardStudio) {
               this.info.f3d.visualPreset.aoMode = sessDiag.contactActive ? 'paired-horizons' : 'none';
+              this.info.f3d.visualPreset.sensorGlare = sessDiag.sensorGlare === true;
               this.info.f3d.visualPreset.autoExposure = sessDiag.autoExposureEnabled === true;
             }
             this.info.f3d.visualPreset.renderScale = sessDiag.renderScale ?? (this._renderScale ?? resolvedRenderScale);

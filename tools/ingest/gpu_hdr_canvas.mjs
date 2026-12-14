@@ -246,6 +246,7 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
         ...(effectiveAgxLook !== 'none' ? {agxLook: effectiveAgxLook} : {}),
         ...(useAutoExp ? {autoExposure: true} : {}),
         contactSamples,
+        ...(autoExposure?.glareAtlas ? {glareAtlas:autoExposure.glareAtlas} : {}),
         ...(useLocalExp ? {localExposure: true, localExposureStrength: autoExposure.localExposureStrength} : {}),
         signal,
       }, bloomWgsl).then(value => {
@@ -259,7 +260,8 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
       get diagnostics() { return Object.freeze({scene: renderer?.diagnostics ?? null,
         hdr: offscreen?.diagnostics ?? null, outputSubmissions: finalOutput?.version ?? 0,
         outputBytes: finalOutput?.allocatedBytes ?? 0,
-        ...(forwardExposure ? {contactActive, autoExposureEnabled: Boolean(autoExposure && !autoExposure.disposed)} : {}),
+        ...(forwardExposure ? {contactActive, sensorGlare:contactActive && Boolean(autoExposure?.glareAtlas),
+          autoExposureEnabled: Boolean(autoExposure && !autoExposure.disposed)} : {}),
         ...(activePreset ? {
           visualPreset: activePreset.name,
           visualPipelineKind: activeVisualPipeline?.zeroStorageIngress ? 'texture-native' : 'buffer-legacy',
@@ -699,10 +701,16 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
               const bloom = visualBloom ? visualBloom.encode(post, presentSource)
                 : activeVisualPipeline?.encodeCurrentBloom?.(post, presentSource);
               haloPasses = visualBloom ? 0 : (bloom?.passes ?? 0);
+              const cam = contactSamples ? input?.camera : null;
+              const yScale = Math.abs(cam?.projectionMatrix?.elements?.[5]);
+              contactActive = Boolean(cam?.isPerspectiveCamera && !cam.isArrayCamera && !renderMeta?.hasArrayViews &&
+                cam.near > 0 && cam.far > cam.near && yScale > 0 && Number.isFinite(yScale) &&
+                !sceneFrame.scissor && !sceneFrame.viewport);
               const freezeAutoExposure = Boolean(activePreset && (idleState?.progressiveN ?? 0) > 0 && autoExposure?.frameCount > 0);
               if (autoExposure && !autoExposure.disposed && !freezeAutoExposure) {
                 autoExposure.dispatchTexture(post, presentSource, {
                   timestamp: frame.timestamp,
+                  glareEnabled: contactActive,
                   bloom,
                   ...(lastVisualResult?.effectiveReset ? {reset: true} : {}),
                   ...(renderMeta?.continuousLaw?.maxExposure !== undefined ? {maxExposure: renderMeta.continuousLaw.maxExposure} : {}),
@@ -722,11 +730,6 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
               } else if (!idleState?.progressiveN) {
                 convergedCache = null;
               }
-              const cam = contactSamples ? input?.camera : null;
-              const yScale = Math.abs(cam?.projectionMatrix?.elements?.[5]);
-              contactActive = Boolean(cam?.isPerspectiveCamera && !cam.isArrayCamera && !renderMeta?.hasArrayViews &&
-                cam.near > 0 && cam.far > cam.near && yScale > 0 && Number.isFinite(yScale) &&
-                !sceneFrame.scissor && !sceneFrame.viewport);
               finalOutput.render({
                 source: presentSource,
                 ...(contactSamples ? {contactDepth: handles.depth, contactProjection: contactActive ?
@@ -868,6 +871,7 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
       const meter = activePreset?.exposure ?? (forwardExposure === true ? {
         ...resolveVisualPreset('studio').exposure, lowPercent: 0.16, minExposure: 0.6,
         localExposure: false, compactMeter: true, premultiplied: transparent,
+        sensorGlare: Boolean(contactSamples && hdr.format==='rgba16float'),
       } : null);
       if (meter?.auto && typeof device.createComputePipelineAsync === 'function') {
         const expReady = createGpuAutoExposure(device, meter, bloomWgsl).then(

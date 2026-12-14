@@ -123,6 +123,7 @@ export function packAutoExposureUniforms({
   reset = false,
   centerWeighted = false,
   highlightCap = false,
+  extractGlare = false,
 } = {}) {
   if (!Number.isSafeInteger(width) || width < 1 || !Number.isSafeInteger(height) || height < 1) {
     throw new RangeError('Auto-exposure width and height must be positive integers');
@@ -145,10 +146,11 @@ export function packAutoExposureUniforms({
   f32[6] = Math.max(0.01, Math.min(2.0, keyValue));
   f32[7] = Math.max(0.0, Math.min(1.0, Number.isFinite(deltaTime) ? deltaTime : 1 / 60));
 
-  // flags: bit0=reset, bit1=centerWeighted, bit2=highlightCap, bits8..15=lo*255, bits16..23=hi*255
+  // flags: bit0=reset, bit1=centerWeighted, bit2=highlightCap, bit3=extractGlare, then the two percentiles
   const loByte = Math.round(lo * 255) & 0xff;
   const hiByte = Math.round(hi * 255) & 0xff;
-  u32[2] = ((reset ? 1 : 0) | (centerWeighted ? 2 : 0) | (highlightCap ? 4 : 0) | (loByte << 8) | (hiByte << 16)) >>> 0;
+  u32[2] = ((reset ? 1 : 0) | (centerWeighted ? 2 : 0) | (highlightCap ? 4 : 0) |
+    (extractGlare ? 8 : 0) | (loByte << 8) | (hiByte << 16)) >>> 0;
 
   f32[8] = Math.max(0.05, minExposure);
   f32[9] = Math.max(f32[8], maxExposure);
@@ -161,7 +163,7 @@ const AUTO_EXPOSURE_PARAMS_WGSL = /* wgsl */ `
 struct AutoExposureParams {
   width: u32,
   height: u32,
-  flags: u32,        // bit0=reset, bit1=centerWeighted, bit2=highlightCap, bits8..15=lo*255, bits16..23=hi*255
+  flags: u32,        // bit0=reset, bit1=centerWeighted, bit2=highlightCap, bit3=extractGlare, bits8..15=lo*255, bits16..23=hi*255
   min_log_lum: f32,
   log_range: f32,
   inv_log_lum_range: f32,
@@ -195,7 +197,42 @@ fn f3d_radial_weight(xy: vec2<u32>, width: u32, height: u32) -> u32 {
  * Pass 1A (Texture-Native): 16x16 workgroup-shared 256-bin log2-luminance histogram
  * directly reading a linear HDR `texture_2d<f32>` (zero storage-buffer copy!).
  */
-function histogramTextureShader(compact, premultiplied) {
+// Each metering group owns a 16x16 tile. Reduce in place, with disjoint
+// writers at each level. Pack all scales in one filterable atlas so the
+// display pass needs just one binding pair and no chain of blur passes.
+const glareExtraction = /* wgsl */ `
+@group(0) @binding(3) var glare_out: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(4) var glare_filter: sampler;
+var<workgroup> highlights: array<vec3f,256>;
+fn bright_sample(p:vec2f) -> vec3f {
+  let uv=p/vec2f(256,144);
+  let size=textureDimensions(hdr_color);
+  let s=textureSampleLevel(hdr_color,glare_filter,select(uv,uv.yx,size.y>size.x),0.0);
+  let c=clamp(s.rgb,vec3f(0),vec3f(65504));
+  let peak=max(c.r,max(c.g,c.b));
+  // Clamp outliers as a single radiance vector to retain the hue of a glint.
+  return c*(smoothstep(0.85,2.4,peak)*min(1.0,12.0/max(peak,0.01))*step(0.999,s.a));
+}
+fn pack_glare(p:vec2u,i:u32) {
+  let q=vec2f(p)+0.5;
+  let a=vec2f(0.32,0.32);
+  let b=vec2f(a.x,-a.y);
+  let light=0.25*(bright_sample(q+a)+bright_sample(q-a)+bright_sample(q+b)+bright_sample(q-b));
+  highlights[i]=light;
+  textureStore(glare_out,p,vec4f(light,1));
+  for(var stride=1u;stride<=4u;stride*=2u){
+    workgroupBarrier();
+    if(all((p%vec2u(2u*stride))==vec2u(0))){
+      let mean=0.25*(highlights[i]+highlights[i+stride]+highlights[i+16u*stride]+highlights[i+17u*stride]);
+      highlights[i]=mean;
+      let offset=vec2u(256,144-144/stride);
+      textureStore(glare_out,offset+p/(2u*stride),vec4f(mean,1));
+    }
+  }
+}
+`;
+
+function histogramTextureShader(compact, premultiplied, glare = false) {
   const coord = compact
     ? 'vec2i((vec2f(gid.xy)+0.5)*vec2f(textureDimensions(hdr_color))/vec2f(f32(params.width),f32(params.height)))'
     : 'vec2<i32>(gid.xy)';
@@ -207,6 +244,7 @@ ${AUTO_EXPOSURE_PARAMS_WGSL}
 @group(0) @binding(2) var<storage, read_write> histogram_bins: array<atomic<u32>, 256>;
 
 var<workgroup> local_hist: array<atomic<u32>, 256>;
+${glare ? glareExtraction : ''}
 
 @compute @workgroup_size(16, 16, 1)
 fn main(
@@ -214,6 +252,7 @@ fn main(
   @builtin(local_invocation_index) lidx: u32,
 ) {
   atomicStore(&local_hist[lidx], 0u);
+  ${glare ? 'if ((params.flags & 8u) != 0u) { pack_glare(gid.xy,lidx); }' : ''}
   workgroupBarrier();
 
   if (gid.x < params.width && gid.y < params.height) {
@@ -483,13 +522,15 @@ export async function createGpuAutoExposure(device, {
   localExposureStrength = 0.35,
   compactMeter = false,
   premultiplied = false,
+  sensorGlare = false,
 } = {}, bloomWgsl = null) {
   const compact = compactMeter && !bloomWgsl && !localExposure;
+  const glare = compact && sensorGlare && typeof device.createSampler === 'function';
   const histTexMod = device.createShaderModule({
     label: 'f3d-auto-exposure-hist-tex',
     code: bloomWgsl ? bloomWgsl + AUTO_EXPOSURE_HISTOGRAM_TEX_WGSL.replace(
       'textureLoad(hdr_color, vec2<i32>(gid.xy), 0)', 'f3d_bloom_pixel(hdr_color, vec2<i32>(gid.xy))',
-    ) : compact ? histogramTextureShader(true, premultiplied) : AUTO_EXPOSURE_HISTOGRAM_TEX_WGSL,
+    ) : compact ? histogramTextureShader(true, premultiplied, glare) : AUTO_EXPOSURE_HISTOGRAM_TEX_WGSL,
   });
   const histBufMod = device.createShaderModule({
     label: 'f3d-auto-exposure-hist-buf',
@@ -519,6 +560,9 @@ export async function createGpuAutoExposure(device, {
     ] : []),
   ]);
 
+  const atlas = glare ? device.createTexture({label:'F3D sensor glare', size:[384,144],
+    format:'rgba16float', usage: 8 | 4}) : null;
+  const glareAtlas = atlas ? {view:atlas.createView(), sampler:device.createSampler({minFilter:'linear',magFilter:'linear'})} : null;
   const histogramBuffer = device.createBuffer({
     label: 'f3d-auto-exposure-hist',
     size: AUTO_EXPOSURE_HISTOGRAM_BINS * 4,
@@ -664,13 +708,14 @@ export async function createGpuAutoExposure(device, {
     speedDown: sd = speedDown,
     centerWeighted: cw = centerWeighted,
     highlightCap: hc = highlightCap,
+    glareEnabled = true,
   }) {
     if (disposed) throw new Error('AUTO_EXPOSURE_DISPOSED: Auto-exposure owner is disposed');
     const slot = uniforms.next(commandEncoder);
     const {uniformBuffer, adaptBindGroup} = slot;
     const dt = computeDt(timestamp, deltaTime);
-    // Limit histogram work independently of canvas resolution. Only the
-    // exposure meter samples this grid. Presentation stays at full size.
+    const extractGlare = Boolean(glareEnabled && pipeline === histTexPipe && glareAtlas);
+    // Bound histogram and glare work independently of canvas resolution.
     if (compact && pipeline === histTexPipe) {
       width = Math.min(width, 256);
       height = Math.min(height, 144);
@@ -694,6 +739,7 @@ export async function createGpuAutoExposure(device, {
         reset,
         centerWeighted: cw,
         highlightCap: hc,
+        extractGlare,
       }),
     );
     if (input !== slot.input || pipeline !== slot.pipeline || bloom !== slot.bloom) {
@@ -703,6 +749,9 @@ export async function createGpuAutoExposure(device, {
           {binding: 0, resource: {buffer: uniformBuffer}},
           {binding: 1, resource: pipeline === histTexPipe ? input.createView() : {buffer: input}},
           {binding: 2, resource: {buffer: histogramBuffer}},
+          ...(pipeline === histTexPipe && glareAtlas ? [
+            {binding: 3, resource: glareAtlas.view}, {binding: 4, resource: glareAtlas.sampler},
+          ] : []),
           ...(pipeline === histTexPipe && bloomWgsl ? [
             {binding: 3, resource: bloom.view},
             {binding: 4, resource: {buffer: bloom.uniform}},
@@ -716,7 +765,8 @@ export async function createGpuAutoExposure(device, {
     const pass1 = commandEncoder.beginComputePass({label: 'f3d-auto-exposure-hist'});
     pass1.setPipeline(pipeline);
     pass1.setBindGroup(0, slot.histBg);
-    pass1.dispatchWorkgroups(Math.ceil(width / 16), Math.ceil(height / 16), 1);
+    if (extractGlare) pass1.dispatchWorkgroups(16, 9, 1);
+    else pass1.dispatchWorkgroups(Math.ceil(width / 16), Math.ceil(height / 16), 1);
     pass1.end();
 
     const pass2 = commandEncoder.beginComputePass({label: 'f3d-auto-exposure-adapt'});
@@ -769,6 +819,7 @@ export async function createGpuAutoExposure(device, {
   return Object.freeze({
     get disposed() { return disposed; },
     get stateBuffer() { return stateBuffer; },
+    get glareAtlas() { return disposed ? null : glareAtlas; },
     get localExposureEnabled() { return wantLocalExp; },
     get localExposureStrength() { return wantLocalExp ? localExposureStrength : 0; },
     get localExposureView() { return bilateralViewB; },
@@ -814,7 +865,7 @@ export async function createGpuAutoExposure(device, {
       });
     },
     get allocatedBytes() {
-      return disposed ? 0 : uniforms.slots.length * (AUTO_EXPOSURE_UNIFORM_BYTES + (wantLocalExp ? 32 : 0)) + AUTO_EXPOSURE_HISTOGRAM_BINS * 4 + AUTO_EXPOSURE_STATE_BYTES + bilateralBytes;
+      return disposed ? 0 : uniforms.slots.length * (AUTO_EXPOSURE_UNIFORM_BYTES + (wantLocalExp ? 32 : 0)) + AUTO_EXPOSURE_HISTOGRAM_BINS * 4 + AUTO_EXPOSURE_STATE_BYTES + bilateralBytes + (atlas ? 384*144*8 : 0);
     },
     dispatchTexture(commandEncoder, hdrTexture, opts = {}) {
       const width = opts.width ?? hdrTexture.width;
@@ -842,6 +893,7 @@ export async function createGpuAutoExposure(device, {
       }
       uniforms.slots.length = 0;
       histogramBuffer.destroy?.();
+      atlas?.destroy?.();
       stateBuffer.destroy?.();
       bilateralTexA?.destroy?.();
       bilateralTexB?.destroy?.();

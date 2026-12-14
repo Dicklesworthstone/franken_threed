@@ -1262,6 +1262,24 @@ test("orthographic lighting explicitly uses parallel view rays", async () => {
   r.dispose();
 });
 
+test("forward studio filters normal-map variance before normalization only for mapped standard materials", async () => {
+  for (const forwardStudio of [true,false]) {
+    const d=deviceSpy();
+    const r=await createGpuAnimationRenderer(d,{threeLights:true,visualQuality:{forwardStudio,specularAA:'kaplanyan-hill'}});
+    try {
+      const mesh=await r.addMesh(normalGpu(),{shading:'metallic-roughness',roughnessFactor:0.1,
+        normalTexture:texture(),texCoords:uvTriangle(),normalScale:[0.8,0.5]});
+      r.render(frame([mesh],{lighting:lighting()}));
+      const shader=d.passes[0].draws[0].pipeline.fragment.module.code;
+      if(forwardStudio){
+        assert.match(shader,/let slope_variance = .*dot\(mapped,mapped\)/);
+        assert.ok(shader.indexOf('let slope_variance') < shader.indexOf('normal = unit_vector(tangent'));
+        assert.match(shader,/f3d_kaplanyan_hill_roughness\(max\(mip_roughness/);
+      } else assert.doesNotMatch(shader,/slope_variance/);
+    } finally { r.dispose(); }
+  }
+});
+
 test("default softboxes fade both reflected lobes at the horizon only on the studio path", async () => {
   for (const forwardStudio of [true, false]) {
     const d = deviceSpy();

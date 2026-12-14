@@ -56,6 +56,67 @@ test('studio and cinematic meter HDR while parity keeps the original output shad
   assert.equal(typeof createGpuAutoExposure, 'function');
 });
 
+test('forward glare spreads a bounded HDR source without coloring transparent edges or changing the meter', async () => {
+  const session=await launchChromeWebGpuSession();
+  const url=text=>'data:text/javascript;base64,'+Buffer.from(text).toString('base64');
+  const source=file=>readFileSync(new URL(file,import.meta.url),'utf8');
+  const moduleUrl=url(source('./gpu_auto_exposure.mjs').replace('./gpu_visual_bindings.mjs',url(source('./gpu_visual_bindings.mjs'))));
+  const output=buildAnimationOutputWgsl({format:'rgba8unorm',outputColorSpace:'linear',contactSamples:1,sensorGlare:true});
+  try {
+    const result=await session.evaluate(`(async()=>{
+      const {createGpuAutoExposure}=await import("${moduleUrl}");
+      const {device,uncapturedErrors}=await window.__f3dGpuVerify.ensureDevice();
+      const meter=await createGpuAutoExposure(device,{compactMeter:true,sensorGlare:true,premultiplied:true});
+      const pipeline=await device.createRenderPipelineAsync({layout:'auto',
+        vertex:{module:device.createShaderModule({code:${JSON.stringify(output)}}),entryPoint:'vertex_main'},
+        fragment:{module:device.createShaderModule({code:${JSON.stringify(output)}}),entryPoint:'fragment_main',targets:[{format:'rgba8unorm'}]}});
+      const size=[512,288],input=device.createTexture({size,format:'rgba16float',usage:6});
+      const depth=device.createTexture({size,format:'depth24plus',usage:4});
+      const target=device.createTexture({size,format:'rgba8unorm',usage:17});
+      const params=device.createBuffer({size:32,usage:72});
+      const read=device.createBuffer({size:2064,usage:9});
+      const group=device.createBindGroup({layout:pipeline.getBindGroupLayout(0),entries:[
+        {binding:0,resource:input.createView()},{binding:1,resource:{buffer:params}},
+        {binding:3,resource:meter.glareAtlas.view},{binding:4,resource:meter.glareAtlas.sampler},
+        {binding:7,resource:depth.createView()}]});
+      async function sample(active,alpha){
+        const data=new Uint16Array(512*288*4);
+        for(let i=0;i<512*288;i++){
+          const x=i%512;
+          if(x>=256){data[4*i]=0x5000;data[4*i+1]=0x4800;} // 32, 8
+          data[4*i+3]=x>=256?alpha:x===253?0x3800:0x3c00;
+        }
+        device.queue.writeTexture({texture:input},data,{bytesPerRow:4096},size);
+        device.queue.writeBuffer(params,0,new Uint32Array([0x3f800000,0,1,1,0,0,active?0x3f800000:0,0]));
+        const enc=device.createCommandEncoder();
+        meter.dispatchTexture(enc,input,{reset:true,glareEnabled:active});
+        const pass=enc.beginRenderPass({colorAttachments:[{view:target.createView(),loadOp:'clear',storeOp:'store'}]});
+        pass.setPipeline(pipeline);pass.setBindGroup(0,group);pass.draw(3);pass.end();
+        enc.copyTextureToBuffer({texture:target,origin:[0,144]},{buffer:read,bytesPerRow:2048},[512,1]);
+        enc.copyBufferToBuffer(meter.stateBuffer,0,read,2048,16);
+        device.queue.submit([enc.finish()]);await read.mapAsync(1);
+        const range=read.getMappedRange();
+        const pixels=[32,250,253,255].map(x=>Array.from(new Uint8Array(range,4*x,4)));
+        const exposure=new Float32Array(range,2048,1)[0];
+        read.unmap();return {pixels,exposure};
+      }
+      const on=await sample(true,0x3c00),off=await sample(false,0x3c00),hidden=await sample(true,0);
+      meter.dispose();for(const value of [input,depth,target,params,read])value.destroy();
+      return {on,off,hidden,uncapturedErrors};
+    })()`);
+    assert.deepEqual(result.uncapturedErrors,[]);
+    const {on,off,hidden}=result;
+    assert.equal(on.exposure,off.exposure);
+    const [far,outer,edge,inner]=on.pixels;
+    assert.deepEqual(far,[0,0,0,255]);
+    assert.deepEqual(edge,[0,0,0,128]);
+    assert.ok(inner[0]>outer[0] && outer[0]>0 && inner[0]<230);
+    assert.ok(Math.abs(inner[0]-4*inner[1])<=3 && inner[2]===0);
+    assert.deepEqual(hidden.pixels,off.pixels);
+    assert.deepEqual(off.pixels[3],far);
+  }finally{await session.close();}
+});
+
 test('forward exposure meters visible color independent of canvas coverage', async () => {
   const session=await launchChromeWebGpuSession();
   const url=text=>'data:text/javascript;base64,'+Buffer.from(text).toString('base64');

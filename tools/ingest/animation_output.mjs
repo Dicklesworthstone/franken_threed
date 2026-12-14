@@ -176,6 +176,29 @@ fn f3d_blue_noise_triangular_dither(color: vec3<f32>, frag_xy: vec2<f32>) -> vec
 }
 `;
 
+// Clamp to the centres of the outer texels of each packed level. Hardware
+// bilinear filtering must not read a neighbouring level across the seam.
+const sensorGlareWgsl = /* wgsl */ `
+@group(0) @binding(3) var glare_atlas: texture_2d<f32>;
+@group(0) @binding(4) var glare_sampler: sampler;
+fn glare_level(uv:vec2f, origin:vec2f, size:vec2f) -> vec3f {
+  let p=origin+clamp(uv*size,vec2f(0.5),size-0.5);
+  return textureSampleLevel(glare_atlas,glare_sampler,p/vec2f(384,144),0.0).rgb;
+}
+fn lens_scatter(color:vec3f, xy:vec2f) -> vec3f {
+  let extent=vec2f(textureDimensions(source));
+  let st=xy/extent;
+  let uv=select(st,st.yx,extent.y>extent.x);
+  let spread=0.24*glare_level(uv,vec2f(0),vec2f(256,144))
+            +0.28*glare_level(uv,vec2f(256,0),vec2f(128,72))
+            +0.27*glare_level(uv,vec2f(256,72),vec2f(64,36))
+            +0.21*glare_level(uv,vec2f(256,108),vec2f(32,18));
+  let peak=max(color.r,max(color.g,color.b));
+  let local=color*(smoothstep(0.85,2.4,peak)*min(1.0,12.0/max(peak,0.01)));
+  return color+0.14*(spread-local);
+}
+`;
+
 // Sample opposite horizons in reciprocal depth. A tilted plane has equal
 // and opposite slopes, while a crease subtends a positive angle. Fade
 // distant layers before summing so silhouettes don't cast broad halos.
@@ -223,6 +246,7 @@ export function buildAnimationOutputWgsl({
   dither = "none",
   autoExposure = false,
   contactSamples = 0,
+  sensorGlare = false,
   agxLook = "none",
   localExposure = false,
   localExposureStrength = 0.35,
@@ -267,6 +291,8 @@ export function buildAnimationOutputWgsl({
           "var color = input_color * (info.exposure * clamp(auto_exposure.x, 0.0625, 16.0));",
         )
     : base0;
+  if (sensorGlare) base = base.replace("color=tone_map(color);",
+    "if(info.contact.z>0.0 && alpha>=0.999){color=lens_scatter(color,position.xy);}\n  color=tone_map(color);");
   if (contactSamples) base = base.replace("color=tone_map(color);",
     "if(alpha>=0.999){color*=contact_light(vec2i(position.xy));}\n  color=tone_map(color);");
   if (localExposure) {
@@ -314,6 +340,7 @@ export function buildAnimationOutputWgsl({
   return (localExposure ? BILATERAL_LOCAL_EXPOSURE_WGSL : "") +
     (punchy ? AGX_PUNCHY_SHADOW_WGSL : "") +
     (applyDither ? ANIMATION_OUTPUT_DITHER_WGSL : "") +
+    (sensorGlare ? sensorGlareWgsl : "") +
     (contactSamples ? contactWgsl(contactSamples) : "") +
     base
       .replace(
@@ -356,6 +383,7 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
         "dither",
         "autoExposure",
         "contactSamples",
+        "glareAtlas",
         "agxLook",
         "localExposure",
         "localExposureStrength",
@@ -368,10 +396,13 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
     dither = options.dither ?? "none",
     autoExposure = options.autoExposure === true,
     contactSamples = options.contactSamples ?? 0,
+    glareAtlas = options.glareAtlas,
     agxLook = options.agxLook ?? "none",
     localExposure = options.localExposure === true,
     localExposureStrength = options.localExposureStrength ?? 0.35,
     signal = options.signal;
+  if (glareAtlas && (bloomWgsl || !contactSamples || !glareAtlas.view || !glareAtlas.sampler))
+    fail("OPTIONS", "Expected a forward glare texture and filter");
   if (options.autoExposure !== undefined && typeof options.autoExposure !== "boolean")
     fail("OPTIONS", "autoExposure must be boolean");
   if (!ANIMATION_DITHER_MODES.includes(dither))
@@ -518,6 +549,7 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
       dither,
       autoExposure,
       contactSamples,
+      sensorGlare: Boolean(glareAtlas),
       agxLook,
       localExposure,
       localExposureStrength,
@@ -536,6 +568,10 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
           },
           { binding: 1, visibility: 2, buffer: { type: "uniform", minBindingSize: parameterBytes } },
           ...(contactSamples ? [{binding: 7, visibility: 2, texture: {sampleType: "depth", multisampled: contactSamples === 4}}] : []),
+          ...(glareAtlas ? [
+            {binding: 3, visibility: 2, texture: {sampleType: "float"}},
+            {binding: 4, visibility: 2, sampler: {type: "filtering"}},
+          ] : []),
           ...(autoExposure
             ? [{ binding: 2, visibility: 2, buffer: { type: "read-only-storage", minBindingSize: 16 } }]
             : []),
@@ -666,6 +702,7 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
               fail("OPTIONS", "Invalid contact depth projection");
             data.setFloat32(parameterBytes - 16, projection[0], true);
             data.setFloat32(parameterBytes - 12, projection[1], true);
+            if (glareAtlas) data.setFloat32(parameterBytes - 8, 1, true);
           }
         }
         if (outputColorMatrix) for (let column = 0; column < 3; column++)
@@ -694,6 +731,9 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
                   { binding: 0, resource: view },
                   { binding: 1, resource: { buffer: uniform, size: parameterBytes } },
                   ...(contactSamples ? [{binding: 7, resource: frame.contactDepth.createView({aspect: "depth-only"})}] : []),
+                  ...(glareAtlas ? [
+                    {binding: 3, resource: glareAtlas.view}, {binding: 4, resource: glareAtlas.sampler},
+                  ] : []),
                   ...(autoExposure
                     ? [{ binding: 2, resource: { buffer: frame.autoExposureBuffer, size: 16 } }]
                     : []),

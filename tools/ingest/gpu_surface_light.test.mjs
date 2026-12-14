@@ -82,7 +82,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       const {createSurfaceLight}=await import("${url('./gpu_surface_light.mjs')}");
       const {device,uncapturedErrors}=await window.__f3dGpuVerify.ensureDevice();
       const {floor,wall,scene}=(${interior})(T);
-      const owner=createSurfaceLight(device);
+      const owner=createSurfaceLight(device,{glazing:true});
       const buffer=owner.allocate(x=>x)[0].resource.buffer;
       const sun={type:'directional',direction:[0,0,-1],color:[1,1,1],intensity:5};
       const lamp={type:'spot',direction:[0,0,-1],position:[0,1.5,-1.5],range:12,decay:2,
@@ -159,6 +159,30 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       scene.updateMatrixWorld();
       frame();
       const transmitted=await sample();
+      // The sun looks along +Z through both panes to the middle of the
+      // wall. A moving lamp must not regenerate the directional field.
+      async function column(){
+        const read=device.createBuffer({size:8,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
+        const encoder=device.createCommandEncoder();
+        encoder.copyBufferToBuffer(buffer,buffer.size-256*256*8+8*(128*256+128),read,0,8);
+        device.queue.submit([encoder.finish()]);
+        await read.mapAsync(GPUMapMode.READ);
+        const values=Array.from(new Uint8Array(read.getMappedRange()));
+        read.unmap();read.destroy();
+        return [owner.diagnostics.sunUpdates,...values];
+      }
+      const shafts=[await column()];
+      lamp.intensity=21;
+      frame([1,1,2]);
+      shafts.push(await column());
+      scene.add(barrier);
+      frame();
+      shafts.push(await column());
+      scene.remove(barrier);
+      glass.material.map.image.data.set([255,0,0,255]);
+      glass.material.map.needsUpdate=true;
+      frame();
+      shafts.push(await column());
       buffer.destroy();
       // A triangle above a negatively scaled floor reflects at its center.
       // Only a partition on the real half of the path should hide it.
@@ -192,7 +216,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       scene.add(barrier);
       mirror.push(await reflection(0));
       for(const r of [...resources,read,vbo])r.destroy();
-      return {lit,off,blocked,settled,moved,turn,edit,split,red,blue,stale,green,dark,transmitted,mirror,uncapturedErrors};
+      return {lit,off,blocked,settled,moved,turn,edit,split,red,blue,stale,green,dark,transmitted,mirror,shafts,uncapturedErrors};
     })()`);
     console.log(JSON.stringify({adapter:chrome.adapterInfo,...result}));
     const {lit,off,blocked,settled,moved,turn,edit}=result;
@@ -218,6 +242,11 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
     assert.ok(green[9]>0.01 && green[10]===0);
     assert.deepEqual(dark.slice(8,11),[0,0,0]);
     assert.ok(transmitted[9]>0 && transmitted[8]===0 && transmitted[10]===0);
+    const [open,motion,closed,changed]=result.shafts;
+    assert.deepEqual(open.slice(0,5),[1,0,143,0,255]);
+    assert.deepEqual(motion,open);
+    assert.deepEqual(closed,[2,0,0,0,0,0,0,0,0]);
+    assert.deepEqual(changed.slice(0,5),[3,0,0,0,255]);
     assert.deepEqual(result.mirror.map(([a,f])=>[a>0,f]),[[true,1],[true,1],[true,2],[true,3],[false,4]]);
   }finally{await chrome.close();}
 });

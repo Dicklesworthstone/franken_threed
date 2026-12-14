@@ -9,6 +9,7 @@ const IMAGE_OFFSET = BASE_BYTES + (4+32*20)*4;
 const MAPS=4, MAP_BYTES=128*128*4;
 const PATCHES=12;
 const BYTES = IMAGE_OFFSET + MAPS*MAP_BYTES + PATCHES*48 + GRID**3*6*16;
+const SUN_GRID=256, SUN_BYTES=SUN_GRID*SUN_GRID*8;
 const common = /* wgsl */ `
 struct Panel {
   center: vec4f, // w = number of faces belonging to the object
@@ -32,6 +33,13 @@ struct Room {
   images: array<u32,${MAPS*16384}>,
   emitters: array<Emitter,${PATCHES}>,
   lobes: array<vec4f,384>,
+  // Projected, tinted intervals. One dummy entry for rooms without glazing.
+  columns: array<vec2u>,
+}
+fn sun_frame() -> mat3x3f {
+  let w=room.sun.xyz;
+  let u=normalize(cross(w,select(vec3f(0,1,0),vec3f(1,0,0),abs(w.y)>0.95)));
+  return mat3x3f(u,cross(w,u),w);
 }
 struct RoomHit { t: f32, id: i32, uv: vec2f }
 fn panel_uv(p: Panel, x: vec3f) -> vec2f {
@@ -115,6 +123,32 @@ fn lamp_flux(x: vec3f,n: vec3f) -> vec3f {
 const bake = /* wgsl */ `
 @group(0) @binding(0) var<storage,read_write> room: Room;
 ${common}
+// One ray per light-space column, from outside the bounding sphere. Keep
+// the illuminated interval between the last pane and the first solid face.
+// This is independent of the eye and of changes to the handheld light.
+@compute @workgroup_size(8,8)
+fn sun_main(@builtin(global_invocation_id) gid:vec3u){
+  let i=gid.x+gid.y*${SUN_GRID}u;
+  room.columns[i]=vec2u(0);
+  let uv=(vec2f(gid.xy)+0.5)/${SUN_GRID}.0-0.5;
+  let span=room.bounds.w*7.0;
+  let center=room.bounds.xyz+2.0*room.bounds.w;
+  let entry=center+sun_frame()*vec3f(uv,0.5)*span;
+  let d=-room.sun.xyz;
+  var t=0.0;
+  var tint=vec3f(1);
+  for(var layer=0;layer<8;layer++){
+    let hit=room_hit(entry+t*d,d,span-t);
+    if(hit.id<0 || room.panels[hit.id].color.w==0.0){
+      if(t>0.0){
+        room.columns[i]=vec2u(pack4x8unorm(vec4f(tint,1)),pack2x16float(vec2f(t,t+hit.t)/span));
+      }
+      break;
+    }
+    tint*=pane_transmission(room.panels[hit.id],hit.uv);
+    t+=hit.t;
+  }
+}
 fn scramble(seed:u32) -> f32 {
   var v=seed*747796405u+2891336453u;
   v=((v>>((v>>28u)+4u))^v)*277803737u;
@@ -295,12 +329,47 @@ fn bake_main(@builtin(global_invocation_id) gid: vec3u) {
 }
 `;
 
-function fragment(group,mirror) {
+// Integrate in sun coordinates, stopping exactly at the shaded surface.
+// Stable per-ray jitter trades regularly spaced bands for a fine grain.
+const daylightScatter=/* wgsl */ `
+var<private> air_pixel:vec2f;
+fn sun_air(x:vec3f, v:vec3f, distance:f32, color:vec3f) -> vec3f {
+  if(room.sunlight.w<=0.0 || distance<=0.0){return color;}
+  let basis=transpose(sun_frame());
+  let span=7.0*room.bounds.w;
+  let p=(x-room.bounds.xyz-2.0*room.bounds.w)/span;
+  let inv=sign(v)/max(abs(v),vec3f(1e-6));
+  let exit=max((-0.286-p)*inv,(0.286-p)*inv);
+  let end=select(exit,vec3f(2.0),abs(v)<vec3f(1e-6));
+  let path=min(distance/span,min(end.x,min(end.y,end.z)));
+  if(path<=0.0 || any(abs(p)>vec3f(0.286))){return color;}
+  let a=basis*p+0.5;
+  let stepRay=basis*v*(path/16.0);
+  let seed=fract(dot(air_pixel,vec2f(0.06711056,0.00583715)));
+  let jitter=0.5+0.85*(fract(52.983*seed)-0.5);
+  var fog=vec3f(0);
+  for(var k=0;k<16;k++){
+    let q=a+stepRay*(f32(k)+jitter);
+    let ij=vec2u(clamp(q.xy*${SUN_GRID}.0,vec2f(0),vec2f(${SUN_GRID-1})));
+    let c=room.columns[ij.y*${SUN_GRID}u+ij.x];
+    let z=unpack2x16float(c.y);
+    let d=1.0-q.z;
+    if(d>z.x && d<z.y){fog+=unpack4x8unorm(c.x).rgb;}
+  }
+  let mu=max(0.0,dot(-v,room.sun.xyz));
+  let phase=0.44+1.8*mu*mu*mu;
+  let transmission=exp(-path*vec3f(0.135,0.15,0.17));
+  return color*transmission+(1.0-transmission)*(room.sky.rgb*0.012+room.sunlight.rgb*phase*fog/16.0);
+}
+`;
+
+function fragment(group,mirror,glazing) {
   return /* wgsl */ `
 @group(${group}) @binding(12) var<storage,read> room: Room;
 ${mirror?`@group(${group}) @binding(13) var mirror_map:texture_2d<f32>;
 @group(${group}) @binding(14) var mirror_sampler:sampler;`:""}
 ${common}
+${glazing?daylightScatter:""}
 fn cached_light(i:u32) -> vec3f {
   return room.cells[i].sky.rgb+room.cells[i].bounce.rgb*room.state.w+room.cells[i].lamp.rgb;
 }
@@ -517,7 +586,8 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
   let grazing=1.0-clamp(dot(v,n),0.0,1.0);
   let F=mix(f0,max(f0,vec3f(1.0-finish)),grazing*grazing*grazing*grazing*grazing);
   rgb+=F*reflected;
-  return rgb*contact+beam(x,v,depth);
+  let radiance=rgb*contact+beam(x,v,depth);
+  return ${glazing?"sun_air(x,v,depth,radiance)":"radiance"};
 }
 `;
 }
@@ -763,16 +833,17 @@ function standardMesh(obj) {
 }
 
 export function roomCandidate(root) {
-  let count=0, glossy=false, faces=0;
+  let count=0, glossy=false, faces=0, glazing=false;
   root.traverseVisible?.(obj=>{
     if(faces>LIMIT || !standardMesh(obj))return;
     const charts=rects(obj.geometry);
     if(!charts)return;
     count++;
     faces+=charts.length;
+    if(obj.material.transmission>0 || (obj.material.transparent && obj.material.opacity>0 && obj.material.opacity<1))glazing=true;
     if(charts.length===1 && !obj.material.transparent && obj.material.roughness<0.4)glossy=true;
   });
-  return count>=2 && faces<=LIMIT ? {glossy} : null;
+  return count>=2 && faces<=LIMIT ? {glossy,...(glazing?{glazing}: {})} : null;
 }
 
 
@@ -827,8 +898,10 @@ function pointPatches(words,count,light,out) {
 
 // One resident buffer per participating scene. A settled, camera-only frame
 // neither dispatches the baker nor uploads the lightmaps.
-export function createSurfaceLight(device,{glossy=false}={}) {
+export function createSurfaceLight(device,{glossy=false,glazing=false}={}) {
   const mirror=glossy?createMirror(device):null;
+  const bufferBytes=BYTES+(glazing?SUN_BYTES:16);
+  let sunPipeline,sunGroup,sunUpdates=0;
   let buffer, pipeline, group, module, beamPipeline, beamGroup;
   let samples=0, dirty=true, lampDirty=false, frames=0, uploads=0, beamUpdates=0;
   let count=0, previous=new Float32Array(WORDS), next=new Float32Array(WORDS);
@@ -925,7 +998,7 @@ export function createSurfaceLight(device,{glossy=false}={}) {
       next.set([...lo.map((v,i)=>(v+hi[i]-extent)*0.5),extent/GRID],28);
       if(sun && Math.hypot(...sun.direction)>0){
         next.set(unit(sun.direction).map(x=>-x),4);
-        next.set([...sun.color.map(x=>x*sun.intensity),glass],8);
+        next.set([...sun.color.map(x=>x*sun.intensity),glazing?glass:0],8);
         for(let i=0;i<3;i++)next[12+i]+=next[8+i]*[0.085,0.15,0.31][i];
       }
       if(lamp){
@@ -970,6 +1043,16 @@ export function createSurfaceLight(device,{glossy=false}={}) {
         group=device.createBindGroup({layout:pipeline.getBindGroupLayout(0),entries:[{binding:0,resource:{buffer}}]});
       }
       const pass=encoder.beginComputePass({label:'F3D surface light bake'});
+      if(dirty && previous[11]>0){
+        if(!sunPipeline){
+          sunPipeline=device.createComputePipeline({label:'F3D window illumination',layout:'auto',compute:{module,entryPoint:'sun_main'}});
+          sunGroup=device.createBindGroup({layout:sunPipeline.getBindGroupLayout(0),entries:[{binding:0,resource:{buffer}}]});
+        }
+        pass.setPipeline(sunPipeline);
+        pass.setBindGroup(0,sunGroup);
+        pass.dispatchWorkgroups(SUN_GRID/8,SUN_GRID/8);
+        sunUpdates++;
+      }
       if(relight && previous[19]>0){
         if(!beamPipeline){
           beamPipeline=device.createComputePipeline({label:'F3D beam footprint',layout:'auto',compute:{module,entryPoint:'beam_main'}});
@@ -991,17 +1074,17 @@ export function createSurfaceLight(device,{glossy=false}={}) {
     dirty=lampDirty=false;
   }
   return {
-    update, encode, fragment:group=>fragment(group,mirror), chart:object=>ids.get(object)??-1,
+    update, encode, glazing, fragment:group=>fragment(group,mirror,glazing), chart:object=>ids.get(object)??-1,
     get patches(){return patchCount?patches:null;},
     collect:mirror?(cmd,o,g,world,rgba)=>{if(!ids.has(o))mirror.collect(cmd,o,g,world,rgba);}:null,
-    layouts:[{binding:12,visibility:2,buffer:{type:'read-only-storage',minBindingSize:BYTES}},
+    layouts:[{binding:12,visibility:2,buffer:{type:'read-only-storage',minBindingSize:bufferBytes}},
       ...(mirror?[{binding:13,visibility:2,texture:{}},{binding:14,visibility:2,sampler:{}}]:[])],
-    bytes:BYTES+(mirror?.bytes??0),
+    bytes:bufferBytes+(mirror?.bytes??0),
     allocate(remember) {
-      buffer=remember(device.createBuffer({label:'F3D room lightmaps',size:BYTES,usage:128|8|4}),BYTES);
+      buffer=remember(device.createBuffer({label:'F3D room lightmaps',size:bufferBytes,usage:128|8|4}),bufferBytes);
       return [{binding:12,resource:{buffer}},...(mirror?.allocate(remember)??[])];
     },
     get diagnostics(){return {charts:count,samples,budget:buffer?budget:0,frames,uploads,bytes:buffer?this.bytes:0,
-      probes:buffer&&count?64:0,reflectionLobes:samples?384:0,pointPatches:patchCount,beamUpdates,mirror:mirror?.stats??null};},
+      probes:buffer&&count?64:0,reflectionLobes:samples?384:0,pointPatches:patchCount,beamUpdates,sunUpdates,mirror:mirror?.stats??null};},
   };
 }
