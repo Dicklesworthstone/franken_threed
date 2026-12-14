@@ -21,6 +21,7 @@ const isInteger=Number.isInteger, U8=Uint8Array, decode=globalThis.atob, charCod
 const sliceString=String.prototype.slice;
 const F32=Float32Array,empty=new F32(0);
 const viewBytes=descriptor(prototype(F32.prototype),'byteLength').get;
+const copyFloats=descriptor(prototype(F32.prototype),'set').value;
 const I32=Int32Array,BufferType=ArrayBuffer,isView=ArrayBuffer.isView,noCells=new I32(0);
 // The polygonizer never reads these attributes. It writes every component
 // of each emitted vertex and returns the vertex count. Disabled attributes
@@ -225,10 +226,10 @@ function publishNormalCache(touches,{field,cache,points},{yd,zd}) {
 // Four neighboring rows give all eight corners. A cube is uniform iff
 // none or all of those corners are below isolation. Keep a rolling pair
 // of planes and emit mixed cases in the source's z/y/x order.
-function surfaceCells(record,v,edges) {
+function surfaceCells(record,v,edges,forceIndex=false) {
   const {size,size3,field,isolation}=v;
   if(!canIndex || size<16 || !record.byteBudget || record.kernel.manifest.maxIterations<size3)return noCells;
-  if(record.byteBudget<32*size3){
+  if(!forceIndex && record.byteBudget<32*size3){
     // Skip the cell list on tight heaps only if a full-grid walk could
     // fit. Even the compact path needs a mask, tables and three edge lists.
     const minimum=size3*(edges?4:16)+4*(maskLength(size3)+3*36)+
@@ -301,6 +302,102 @@ function surfaceWindow(record,input,edges,edgePositions,edgeNormals,edgeColors) 
     palette:edges?empty:numericF32Window(v.palette,3*start,3*end)};
 }
 
+// A private whole-grid transaction ran out of space. Split only the ordered
+// cell list, never a cube. Each band includes its own gradient halo and
+// writes private vertex prefixes. Keep the three edge histories across bands.
+function stageSurfaceBands(record,input,cells,positions,normals,colors,endpoints) {
+  const v=input.values,{kernel,edgeTable,triTable,byteBudget}=record;
+  if(!byteBudget || byteBudget>=32*v.size3 || !isNumericIntrinsic(copyFloats,'set') ||
+      !numericArrayIterationIntact() || data(edgeTable,0)!==0 || data(edgeTable,255)!==0 ||
+      apply(viewBytes,edgeTable,[])!==256*4 || apply(viewBytes,triTable,[])!==4096*4)return null;
+  if(cells===noCells)cells=surfaceCells(record,v,null,true);
+  const length=(apply(viewBytes,cells,[])>>>2)-1;
+  if(length<2)return null;
+  // Staging hides the original destinations from the kernel. Check their
+  // full backing stores, including tails that will never cross the ABI.
+  const views=[v.field,v.normal_cache,v.palette,positions,normals,colors,
+    v.positionArray,v.normalArray,input.uvs,input.colors,edgeTable,triTable];
+  const minimum=[v.size3,3*v.size3,3*v.size3,36,36,36,0,0,0,0];
+  for(let i=0;i<minimum.length;i++){
+    if((i===8&&!v.enableUvs)||(i===9&&!v.enableColors))continue;
+    const view=views[i];views[i]=empty;
+    if(!isolatedNumericF32View(view,minimum[i],views))return null;
+    views[i]=view;
+  }
+  for(let i=3*record.surface.start;i<3*record.surface.end;i+=3)if(v.normal_cache[i]!==0)return null;
+  // Count live table entries, including shortened rows. Never assume that
+  // application edits still describe the canonical r186 triangulation.
+  const widths=new I32(256);
+  for(let i=1;i<255;i++){
+    if(!edgeTable[i])continue;
+    let n=0;
+    while(n<=15 && triTable[16*i+n]!==-1)n+=3;
+    if(n>15)return null;
+    widths[i]=n;
+  }
+  const edge={p:new F32(numericF32Window(positions,0,36)),n:new F32(numericF32Window(normals,0,36)),
+    c:new F32(numericF32Window(colors,0,36))};
+  const fixed=256+4096+3*36+1; // tables, edge lists and list terminator in words
+  const pointWidth=endpoints?1:4;
+  const stride=6+(v.enableUvs?2:0)+(v.enableColors?3:0);
+  // Bound the original attempt too. One traversal has z, y, x loops
+  // and at most five triangle iterations per cell. Indexed bands revisit
+  // at most one empty x iteration per row before reaching their first cell.
+  let remaining=kernel.manifest.maxIterations-6*v.size3;
+  let last=null,count=0,first=0;
+  while(first<length){
+    const origin=(cells[first]>>>8)-v.zd;
+    let end=first,points=0,vertices=0;
+    while(end<length){
+      const extent=(cells[end]>>>8)+2*v.zd+v.yd+2-origin;
+      const next=vertices+widths[cells[end]&255];
+      if(fixed+end-first+1+pointWidth*extent+maskLength(extent)+stride*next>byteBudget/4)break;
+      points=extent;vertices=next;end++;
+    }
+    remaining-=2*v.size2+v.size+6*(end-first);
+    if(end===first || remaining<0)return null;
+    const total=count+vertices;
+    if(total*12>apply(viewBytes,v.positionArray,[]) || total*12>apply(viewBytes,v.normalArray,[]) ||
+        (v.enableUvs && total*8>apply(viewBytes,input.uvs,[])) ||
+        (v.enableColors && total*12>apply(viewBytes,input.colors,[])))return null;
+    const field=numericF32Window(v.field,origin,origin+points);
+    const cache=numericF32Window(v.normal_cache,3*origin,3*(origin+points));
+    const palette=endpoints?empty:numericF32Window(v.palette,3*origin,3*(origin+points));
+    const mask=new F32(maskLength(points)),p=new F32(3*vertices),n=new F32(3*vertices);
+    const uv=v.enableUvs?new F32(2*vertices):empty,c=v.enableColors?new F32(3*vertices):empty;
+    const part=new I32(end-first+1);
+    for(let i=first;i<end;i++)part[i-first]=cells[i];
+    part[end-first]=-1;
+    // Local endpoint indices belong to this origin only. Resolve them into
+    // the private color history before moving to the next band.
+    if(endpoints)for(let i=0;i<36;i+=3)endpoints[i]=-1;
+    const emitted=kernel.run(field,mask,palette,p,n,uv,c,edge.p,edge.n,endpoints??edge.c,edgeTable,triTable,
+      v.size,v.size2,v.halfsize,v.delta,v.yd,v.zd,v.isolation,input.flat+2,
+      v.enableUvs?1:0,endpoints?-1:v.enableColors?1:0,part,origin);
+    if(emitted!==vertices)return null;
+    if(endpoints)publishEdgeColors(endpoints,v.field,v.palette,v.isolation,edge.c,origin);
+    last={field,cache,points,mask,p,n,uv,c,offset:count,previous:last};
+    count=total;first=end;
+  }
+  return {edge,last,count};
+}
+
+function publishSurfaceBands({edge,last},input,positions,normals,colors){
+  const v=input.values;
+  // Prefixes are disjoint. Overlapping halos recompute identical gradients
+  // from the same immutable field, so publication order is immaterial.
+  for(let b=last;b;b=b.previous){
+    publishNormalCache(b.mask,b,v);
+    apply(copyFloats,v.positionArray,[b.p,b.offset*3]);
+    apply(copyFloats,v.normalArray,[b.n,b.offset*3]);
+    if(v.enableUvs)apply(copyFloats,input.uvs,[b.uv,b.offset*2]);
+    if(v.enableColors)apply(copyFloats,input.colors,[b.c,b.offset*3]);
+  }
+  apply(copyFloats,positions,[edge.p]);
+  apply(copyFloats,normals,[edge.n]);
+  apply(copyFloats,colors,[edge.c]);
+}
+
 /**
  * Compiler-emitted branch at the start of the original update function. False
  * means execute its retained numeric body once; true skips only that body.
@@ -329,10 +426,10 @@ export function tryMarchingCubesUpdate(receiver,object,token,edgePositions,edgeN
     if (!input) return fallback('MARCHING_CUBES_OBJECT_GUARD');
   }
   const v=input.values;
-  let count,edges,compact,volume;
+  let count,edges,compact,volume,cells,bands;
   try {
     edges=deferredColorEdges(record,input,edgePositions,edgeNormals,edgeColors);
-    const cells=surfaceCells(record,v,edges);
+    cells=surfaceCells(record,v,edges);
     if(cells!==noCells)volume=surfaceWindow(record,input,edges,edgePositions,edgeNormals,edgeColors);
     volume??={origin:0,points:v.size3,field:v.field,cache:v.normal_cache,palette:edges?empty:v.palette};
     compact=compactNormalCache(record,input,volume,edgePositions,edgeNormals,edges??edgeColors,cells);
@@ -341,11 +438,21 @@ export function tryMarchingCubesUpdate(receiver,object,token,edgePositions,edgeN
       edgePositions,edgeNormals,edges??edgeColors,record.edgeTable,record.triTable,
       v.size,v.size2,v.halfsize,v.delta,v.yd,v.zd,v.isolation,
       compact?input.flat+2:input.flat,v.enableUvs ? 1 : 0,edges ? -1 : v.enableColors ? 1 : 0,cells,volume.origin);
-  } catch {return fallback(kernel.diagnostics.lastGuardFailure ?? 'MARCHING_CUBES_EXECUTION');}
+  } catch {
+    const failure=kernel.diagnostics.lastGuardFailure ?? 'MARCHING_CUBES_EXECUTION';
+    if(!cells || (failure!=='KERNEL_MEMORY_LIMIT' && failure!=='KERNEL_EXECUTION_FAILED'))return fallback(failure);
+    try {bands=stageSurfaceBands(record,input,cells,edgePositions,edgeNormals,edgeColors,edges);}
+    catch {return fallback(failure);}
+    if(!bands)return fallback(failure);
+    count=bands.count;
+  }
   // Own writable data count was guarded. No caller code has run since the last
   // snapshot. This is after native output publication: no fallback below here.
-  if(compact)publishNormalCache(compact,volume,v);
-  if(edges)publishEdgeColors(edges,v.field,v.palette,v.isolation,edgeColors,volume.origin);
+  if(bands)publishSurfaceBands(bands,input,edgePositions,edgeNormals,edgeColors);
+  else {
+    if(compact)publishNormalCache(compact,volume,v);
+    if(edges)publishEdgeColors(edges,v.field,v.palette,v.isolation,edgeColors,volume.origin);
+  }
   object.count=count;
   stats.wasmCalls++;stats.lastFailure=null;
   return true;

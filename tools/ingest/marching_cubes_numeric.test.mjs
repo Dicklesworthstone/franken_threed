@@ -277,6 +277,66 @@ function polygonize(effect,pages=2048,binary=artifact.wasm) {
   return ()=>tryMarchingCubesUpdate(effect,effect,token,...effect.__f3dLists);
 }
 
+test('bounded surface batches preserve triangle order, edge history and untouched tails',()=>{
+  const pages=3,{wasm}=compileMarchingCubesKernel({maxMemoryPages:pages});
+  for(const flags of [0,7]){
+    const [actual,expected]=pair(40,flags,5000),run=polygonize(actual,pages,wasm);
+    for(const o of [actual,expected]){
+      o.positionArray.fill(-0);o.normalArray.fill(77);
+      o.normal_cache.fill(-0);o.normal_cache[1]=19;
+      for(let i=0;i<o.palette.length;i++)o.palette[i]=(i%37)/31;
+      o.addPlaneX(.2,9);
+    }
+    // The X plane gives case 102. Read an edge the case never writes.
+    const row=102*16,saved=oracle.triTable[row];
+    try{
+      oracle.triTable[row]=1;
+      for(const o of [actual,expected])for(const list of o.__f3dLists)list.fill(13);
+      assert.equal(run(),true,marchingCubesDiagnostics(actual).lastFailure);
+      expected.update();sameEffect(actual,expected);
+      assert.ok(actual.count>0);
+      const stats=marchingCubesDiagnostics(actual);
+      assert.equal(stats.wasmCalls,1);
+      assert.ok(stats.kernel.wasmCalls>1 && stats.kernel.memoryBytes<=pages*65536);
+      assert.equal(actual.positionArray[0],13);
+    }finally{oracle.triTable[row]=saved;}
+  }
+});
+
+test('failure after a private batch publishes no vertices, gradients or edge history and can recover',()=>{
+  const pages=3,{wasm}=compileMarchingCubesKernel({maxMemoryPages:pages});
+  const [actual,expected]=pair(40,7,5000),run=polygonize(actual,pages,wasm);
+  for(const o of [actual,expected])o.addPlaneX(.2,9);
+  expected.update();
+  const colors=actual.colorArray;
+  actual.colorArray=new Float32Array(expected.count*3-1);
+  actual.count=27;
+  const before=snapshot(actual);
+  assert.equal(run(),false);unchanged(actual,before);assert.equal(actual.count,27);
+  assert.ok(marchingCubesDiagnostics(actual).kernel.wasmCalls>0);
+  actual.colorArray=colors;
+  assert.equal(run(),true);sameEffect(actual,expected);
+});
+
+test('surface batches cannot bypass aliases, live normals, changed uniform cases or the total fuel budget',()=>{
+  const pages=3,{wasm}=compileMarchingCubesKernel({maxMemoryPages:pages});
+  const [o]=pair(40,7,5000),run=polygonize(o,pages,wasm);
+  o.addPlaneX(.2,9);
+  const refuse=attempt=>{
+    const before=snapshot(o);
+    assert.equal(attempt(),false);unchanged(o,before);
+    assert.equal(marchingCubesDiagnostics(o).wasmCalls,0);
+  };
+  const positions=o.positionArray;
+  o.positionArray=o.normalArray;refuse(run);o.positionArray=positions;
+  o.normal_cache[3*(o.zd+o.yd+1)]=NaN;refuse(run);o.normal_cache.fill(0);
+  const mask=oracle.edgeTable[0];
+  try{oracle.edgeTable[0]=1;refuse(run);}finally{oracle.edgeTable[0]=mask;}
+  const limited=compileMarchingCubesKernel({maxMemoryPages:pages,maxIterations:o.size3});
+  refuse(polygonize(o,pages,limited.wasm));
+  assert.equal(run(),true);
+});
+
 test('a moving surface fits a heap smaller than its field and keeps global cache and color history',()=>{
   const pages=6,{wasm}=compileMarchingCubesKernel({maxMemoryPages:pages});
   const [actual,expected]=pair(48,7,100),run=polygonize(actual,pages,wasm);

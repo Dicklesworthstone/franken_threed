@@ -58,8 +58,19 @@ holds 64 KiB. The option accepts 1 through 16384 pages.
 The JavaScript fallback keeps the source application's original capacities.
 With a smaller build-time memory budget the addon keeps its full public output
 arrays and fits private vertex, normal, UV and color buffers to the available
-pages. Each store checks its private buffer limit. A surface that exceeds that
-space resumes the original update before any new geometry or cache is published.
+pages. Each store checks its private buffer limit.
+
+When one private invocation cannot fit a sparse surface, the adapter can
+partition its ordered cell list into consecutive bands. Each band includes
+the gradient neighbors and the exact vertex space required by the live
+triangle rows. The same kernel runs synchronously for each band. The host
+stages the emitted vertex prefixes, touch masks and edge history until all
+bands succeed. This costs additional host memory outside the Wasm page limit.
+The adapter counts one completed update, while kernel diagnostics count each
+successful invocation, including private work discarded on a later failure.
+Ineligible or failed batches leave the original update responsible for all
+public writes. The draw range, upload versions and callbacks still run once.
+
 When the full layout including vertex capacity exceeds the budget, the adapter
 checks the live X component of each cached normal in the selected volume.
 For a cropped surface, the mask follows the field window and writes through

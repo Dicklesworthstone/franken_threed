@@ -365,6 +365,9 @@ test('the complete application build wires the ball batch through generic numeri
   assert.equal(bounded.ballLoops.fallbackCalls,0);
   assert.equal(bounded.fieldKernels.addBall?.wasmCalls??0,0);
   assert.ok(bounded.ballLoops.kernel.memoryBytes<=9*65536);
+  assert.equal(bounded.wasmCalls,4,bounded.lastFailure);
+  assert.equal(bounded.fallbackCalls,0);
+  assert.ok(bounded.kernel.memoryBytes<=9*65536);
   // Restoring the wall forces a larger field starting at zero. A refusal
   // still leaves the original public methods responsible for every store.
   module.update(edge,.5,10,false,true);expected.update(control,.5,10,false,true);
@@ -373,6 +376,19 @@ test('the complete application build wires the ball batch through generic numeri
   assert.equal(wall.ballLoops.fallbackCalls,1);
   assert.equal(wall.fieldKernels.addBall.wasmCalls,10);
   assert.equal(wall.fieldKernels.addPlaneX.wasmCalls,1);
+
+  // The emitted positions and normals alone can exhaust the heap even
+  // with vertex colors disabled. Exercise all four H2 attribute layouts.
+  const large=module.create(41),original=expected.create(41);
+  for(const name of ['shiny','textured','multiColors','colors']){
+    module.select(large,name);expected.select(original,name);
+    module.update(large,.375,10);expected.update(original,.375,10);
+    equal(large.effect,original.effect);
+  }
+  const surface=module.diagnostics(large.effect);
+  assert.equal(surface.wasmCalls,4,surface.lastFailure);
+  assert.equal(surface.fallbackCalls,0);
+  assert.ok(surface.kernel.memoryBytes<=9*65536);
 
   // H2's initial resolution and floor. The dense inputs fit nine pages
   // by themselves, but leave too little space for the emitted vertices.
