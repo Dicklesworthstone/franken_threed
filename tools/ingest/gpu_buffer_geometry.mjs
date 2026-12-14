@@ -651,11 +651,11 @@ function createResidency(device, geometry, {
           vertexBuffers.every((buffer, i) => buffer === current.vertexBuffers[i]);
         corners = reuse ? current.corners : Object.freeze({
           uploads: stats.uploads,
-          copy(stream, first, count, destination) {
+          copy(stream, first, count, destination, order) {
             const stride = shape.layouts[stream].arrayStride / 4;
             const source = new Uint32Array(records.get(shape.streams[stream].owner).shadow.buffer);
             for (let i = 0; i < count; i++) {
-              const base = indexData[first + i] * stride;
+              const base = (order ? order[i] : indexData[first + i]) * stride;
               for (let j = 0; j < stride; j++) destination[i * stride + j] = source[base + j];
             }
           },

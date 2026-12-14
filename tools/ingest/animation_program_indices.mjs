@@ -58,6 +58,34 @@ export function createProgramIndexLowering(device, {label, fail, maxBytes = 64 *
     }
     return count;
   }
+  function expandCorners(entry, geometry, passthrough, count) {
+    const {first, end, topology, flat, corners} = entry;
+    const vertices = passthrough ? end - first - (end - first) % 3 : count;
+    const size = vertices * geometry.layouts.reduce((n, layout) => n + layout.arrayStride, 0);
+    if (!size || size > maximum) return null;
+    if (size > maxBytes - allocatedBytes) { entry.retryBytes = size; return null; }
+    // Restart markers reset triangle grouping. Reuse the resident-index
+    // walker so incomplete runs cannot contribute vertices across a break.
+    const order = passthrough ? null : new Uint32Array(vertices);
+    if (order) visit(geometry, topology, first, end, (i, value) => { order[i] = value; }, flat);
+    for (let i = 0; i < vertices; i++) {
+      if ((order ? order[i] : geometry.readIndex(first + i)) >= geometry.vertexCount) return null;
+    }
+    const vertexBuffers = [];
+    try {
+      for (const [stream, layout] of geometry.layouts.entries()) {
+        const buffer = device.createBuffer({label: `${label}/cube-corners`, size: vertices * layout.arrayStride,
+          usage: 32, mappedAtCreation: true});
+        vertexBuffers.push(buffer);
+        corners.copy(stream, first, vertices, new Uint32Array(buffer.getMappedRange()), order);
+        buffer.unmap();
+      }
+    } catch (error) { for (const buffer of vertexBuffers) buffer.destroy(); throw error; }
+    entry.size = size;
+    entry.result = Object.freeze({buffer: null, count: vertices, vertexBuffers: Object.freeze(vertexBuffers)});
+    entries.add(entry); resources.add(entry); allocatedBytes += size;
+    return entry.result;
+  }
   return Object.freeze({
     begin() { frame++; drain(); },
     prepare(gpu, geometry, topology, first, end, flat = true, independentCorners = false) {
@@ -72,6 +100,9 @@ export function createProgramIndexLowering(device, {label, fail, maxBytes = 64 *
         if (e.gpu === gpu && e.topology === topology && e.flat === flat && e.first === first && e.end === end &&
             e.indexBuffer === geometry.indexBuffer && e.revision === revision && e.generation === geometry.generation &&
             e.corners === corners) {
+          // A fallback caused by unfinished retired buffers is only valid
+          // until the expanded streams fit again.
+          if (e.retryBytes && e.retryBytes <= maxBytes - allocatedBytes) { evict(e); break; }
           e.frame = frame; entries.delete(e); entries.add(e); return e.result;
         }
       }
@@ -95,32 +126,13 @@ export function createProgramIndexLowering(device, {label, fail, maxBytes = 64 *
         evict(candidate);
       }
       drain();
+      const entry = {gpu, topology, flat, first, end, indexBuffer: geometry.indexBuffer,
+        revision, corners, generation: geometry.generation, frame, result: null};
+      if (corners) {
+        const expanded = expandCorners(entry, geometry, passthrough, count);
+        if (expanded) return expanded;
+      }
       if (passthrough) {
-        const entry = {gpu, topology, flat, first, end, indexBuffer: geometry.indexBuffer,
-          revision, corners, generation: geometry.generation, frame, result: null};
-        if (corners) {
-          // Preserve triangle order and ranges. Reuse the same bounded,
-          // fence-retired cache as the other topology conversions.
-          const count = end - first - (end - first) % 3;
-          const size = count * geometry.layouts.reduce((n, layout) => n + layout.arrayStride, 0);
-          if (size > 0 && size <= maximum && size <= maxBytes - allocatedBytes) {
-            for (let i = first; i < first + count; i++) if (geometry.readIndex(i) >= geometry.vertexCount) return null;
-            const vertexBuffers = [];
-            try {
-              for (const [stream, layout] of geometry.layouts.entries()) {
-                const buffer = device.createBuffer({label: `${label}/cube-corners`, size: count * layout.arrayStride,
-                  usage: 32, mappedAtCreation: true});
-                vertexBuffers.push(buffer);
-                corners.copy(stream, first, count, new Uint32Array(buffer.getMappedRange()));
-                buffer.unmap();
-              }
-            } catch (error) { for (const buffer of vertexBuffers) buffer.destroy(); throw error; }
-            entry.size = size;
-            entry.result = Object.freeze({buffer: null, count, vertexBuffers: Object.freeze(vertexBuffers)});
-            entries.add(entry); resources.add(entry); allocatedBytes += size;
-            return entry.result;
-          }
-        }
         entries.add(entry);
         return null;
       }
@@ -133,8 +145,7 @@ export function createProgramIndexLowering(device, {label, fail, maxBytes = 64 *
         buffer.unmap();
       } catch (error) { buffer.destroy(); throw error; }
       const result = Object.freeze({buffer, count});
-      const entry = {gpu, topology, flat, first, end, indexBuffer: geometry.indexBuffer, revision, corners,
-        generation: geometry.generation, frame, size, buffer, result};
+      Object.assign(entry, {size, buffer, result});
       entries.add(entry); resources.add(entry); allocatedBytes += size;
       return result;
     },

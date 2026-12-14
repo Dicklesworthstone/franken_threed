@@ -100,9 +100,9 @@ test('ordinary index residency also survives an onUpload array release', t => {
   assert.doesNotThrow(() => g.update()); assert.equal(g.bufferBytes, 44);
 });
 async function cubeFixture(t, maxBytes, vertexIndex = false, explicitLod = false, {
-  data = [3, 1, 2, 0, 2, 1], vertices = 4, instanceHistory,
+  data = [3, 1, 2, 0, 2, 1], vertices = 4, instanceHistory, C = Uint16Array,
 } = {}) {
-  const f = fixture(t, {maxBytes, data});
+  const f = fixture(t, {maxBytes, data, C});
   const program = compileEsslProgram(
     `#version 300 es
     in vec3 position; out vec3 dir;
@@ -161,6 +161,57 @@ test('implicit cube LOD keeps independent corners after a large scene stream cha
   f.gpu.update();
   assert.equal(f.draw().vertexBuffers[0], partial.vertexBuffers[0]);
 });
+for (const C of [Uint8Array, Uint16Array, Uint32Array]) {
+  test(`implicit cube LOD expands only complete triangles between ${C.name} restarts`, async t => {
+    const marker = 2 ** (8 * C.BYTES_PER_ELEMENT) - 1;
+    const data = [3, 1, 2, marker, 0, 1, 2, 3, marker, marker, 3, 2, 0, 1];
+    const f = await cubeFixture(t, 1024, false, false, {data, C});
+    f.source.index.array[4] = 2; // The unrequested edit must stay invisible.
+    const a = f.draw({first:1, count:13});
+    assert.equal(a.indexBuffer, null); assert.equal(a.count, 6);
+    assert.deepEqual([...new Float32Array(a.vertexBuffers[0].bytes.buffer)],
+      [0,1,2, 3,4,5, 6,7,8, 9,10,11, 6,7,8, 0,1,2]);
+    assert.equal(f.draw({first:1, count:13}).vertexBuffers[0], a.vertexBuffers[0]);
+    const ids = await cubeFixture(t, 1024, true, false, {data, C});
+    assert.deepEqual(words(ids.draw({first:1, count:13})), [0,1,2,3,2,0]);
+  });
+}
+
+test('implicit cube LOD resumes expansion when the previous frame releases its bytes', async t => {
+  const f = await cubeFixture(t, 72);
+  const first = f.draw(), release = f.hold();
+  f.position.array[3] = 23; f.position.version++; f.gpu.update();
+  f.owner.begin();
+  assert.equal(f.draw().indexBuffer, programGeometrySnapshot(f.gpu, f.device).indexBuffer);
+  assert.equal(first.vertexBuffers[0].dead, false);
+  release(); await Promise.resolve(); await Promise.resolve();
+  assert.equal(first.vertexBuffers[0].dead, true);
+  const recovered = f.draw();
+  assert.equal(recovered.indexBuffer, null);
+  assert.equal(new Float32Array(recovered.vertexBuffers[0].bytes.buffer)[3], 23);
+});
+
+test('restarted cube draws keep lowered indices while waiting and clean up failed corner mappings', async t => {
+  const data = [0,1,2,65535,3,1,0];
+  const f = await cubeFixture(t, 96, false, false, {data});
+  const first = f.draw(), release = f.hold();
+  f.position.array[0] = -3; f.position.version++; f.gpu.update();
+  f.owner.begin();
+  const waiting = f.draw();
+  assert.deepEqual(words(waiting), [0,1,2,3,1,0]);
+  assert.equal(f.draw().indexBuffer, waiting.indexBuffer);
+  release(); await Promise.resolve(); await Promise.resolve();
+  assert.equal(first.vertexBuffers[0].dead, true);
+  const recovered = f.draw();
+  assert.equal(recovered.indexBuffer, null);
+  assert.equal(new Float32Array(recovered.vertexBuffers[0].bytes.buffer)[0], -3);
+  assert.equal(waiting.indexBuffer.dead, false);
+  const broken = await cubeFixture(t, 96, false, false, {data});
+  broken.breakMapping();
+  assert.throws(() => broken.draw(), /mapping failed/);
+  assert.equal(broken.buffers.at(-1).dead, true);
+});
+
 test('explicit cube LOD, observable vertex IDs and over-budget corners keep native indexed commands', async t => {
   for (const args of [[1024,false,true], [1024,true,false], [32,false,false]]) {
     const f = await cubeFixture(t, ...args);
