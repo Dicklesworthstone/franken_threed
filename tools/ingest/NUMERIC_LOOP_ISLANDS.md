@@ -265,6 +265,15 @@ because successive windows overwrite the same coefficients. The iteration
 budget covers the whole loop. Diagnostics count successful Wasm calls even
 when a later guard refuses publication, and count only published instances.
 
+The WebGL and WebGPU `mesh_batch` loops read a different matrix and instance
+ID for each row. With the pinned built core, the compiler pairs each live
+texture matrix with its full multiplier in a 256-byte row. It checks that the
+IDs are distinct, active and in range before publishing. A repeated ID must
+read the earlier write, so it keeps the original loop. The guarded path calls
+the original `BatchedMesh.setMatrixAt` for every result in order, preserving
+both texture version counters. Split batches stage full-precision results for
+that setter. Unverified class graphs and changed accessors stay in JavaScript.
+
 Constructor and literal-array allocation witnesses precede descriptor-only
 guards for methods, Euler accessors, counts, indexed inputs and writable output
 cells. Changed methods, proxies/getters, shared, resizable or immutable buffers, scratch
