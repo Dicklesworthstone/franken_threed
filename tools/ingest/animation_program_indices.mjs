@@ -29,7 +29,11 @@ export function createProgramIndexLowering(device, {label, fail, maxBytes = 64 *
     try { Promise.resolve(device.queue.onSubmittedWorkDone()).then(release, release).catch(() => {}); }
     catch { release(); }
   }
-  function evict(entry) { entries.delete(entry); if (entry.size) retired.add(entry); }
+  function evict(entry) {
+    entries.delete(entry);
+    if (entry.expanded) retired.add(entry.expanded);
+    if (entry.size) retired.add(entry);
+  }
   function hasRestart(geometry, first, end) {
     if (!geometry.indexBuffer) return false;
     if (typeof geometry.readIndex !== 'function') fail('ANIMATION_RENDER_GEOMETRY', 'Topology lowering needs resident index history');
@@ -58,18 +62,21 @@ export function createProgramIndexLowering(device, {label, fail, maxBytes = 64 *
     }
     return count;
   }
-  function expandCorners(entry, geometry, passthrough, count) {
-    const {first, end, topology, flat, corners} = entry;
-    const vertices = passthrough ? end - first - (end - first) % 3 : count;
+  function selectDraw(entry, geometry, corners) {
+    // Restart indices depend only on topology. Keep them available while
+    // superseded vertex streams are still charged to earlier draws.
+    if (!corners) return entry.result;
+    if (entry.expanded) { entry.expanded.frame = frame; return entry.expanded.result; }
+    const {first, end, topology, flat} = entry;
+    const vertices = entry.result ? entry.result.count : end - first - (end - first) % 3;
     const size = vertices * geometry.layouts.reduce((n, layout) => n + layout.arrayStride, 0);
-    if (!size || size > maximum) return null;
-    if (size > maxBytes - allocatedBytes) { entry.retryBytes = size; return null; }
+    if (!size || size > maximum || size > maxBytes - allocatedBytes) return entry.result;
     // Restart markers reset triangle grouping. Reuse the resident-index
     // walker so incomplete runs cannot contribute vertices across a break.
-    const order = passthrough ? null : new Uint32Array(vertices);
+    const order = entry.result ? new Uint32Array(vertices) : null;
     if (order) visit(geometry, topology, first, end, (i, value) => { order[i] = value; }, flat);
     for (let i = 0; i < vertices; i++) {
-      if ((order ? order[i] : geometry.readIndex(first + i)) >= geometry.vertexCount) return null;
+      if ((order ? order[i] : geometry.readIndex(first + i)) >= geometry.vertexCount) return entry.result;
     }
     const vertexBuffers = [];
     try {
@@ -81,10 +88,10 @@ export function createProgramIndexLowering(device, {label, fail, maxBytes = 64 *
         buffer.unmap();
       }
     } catch (error) { for (const buffer of vertexBuffers) buffer.destroy(); throw error; }
-    entry.size = size;
-    entry.result = Object.freeze({buffer: null, count: vertices, vertexBuffers: Object.freeze(vertexBuffers)});
-    entries.add(entry); resources.add(entry); allocatedBytes += size;
-    return entry.result;
+    const result = Object.freeze({buffer: null, count: vertices, vertexBuffers: Object.freeze(vertexBuffers)});
+    entry.expanded = {size, result, corners, frame};
+    resources.add(entry.expanded); allocatedBytes += size;
+    return result;
   }
   return Object.freeze({
     begin() { frame++; drain(); },
@@ -96,15 +103,22 @@ export function createProgramIndexLowering(device, {label, fail, maxBytes = 64 *
         fail('ANIMATION_RENDER_GEOMETRY', 'Invalid lowered draw topology or range');
       const revision = geometry.indexRevision ?? 0;
       const corners = independentCorners && topology === 'triangles' && !flat ? geometry.corners ?? null : null;
+      let hit = null, stale = false;
       for (const e of entries) {
-        if (e.gpu === gpu && e.topology === topology && e.flat === flat && e.first === first && e.end === end &&
-            e.indexBuffer === geometry.indexBuffer && e.revision === revision && e.generation === geometry.generation &&
-            e.corners === corners) {
-          // A fallback caused by unfinished retired buffers is only valid
-          // until the expanded streams fit again.
-          if (e.retryBytes && e.retryBytes <= maxBytes - allocatedBytes) { evict(e); break; }
-          e.frame = frame; entries.delete(e); entries.add(e); return e.result;
+        if (e.gpu !== gpu) continue;
+        if (e.indexBuffer !== geometry.indexBuffer || e.revision !== revision || e.generation !== geometry.generation) {
+          evict(e); stale = true; continue;
         }
+        // Pose changes also invalidate expansions for ranges no longer drawn.
+        if (e.expanded && e.expanded.corners !== geometry.corners) {
+          retired.add(e.expanded); e.expanded = null; stale = true;
+        }
+        if (e.topology === topology && e.flat === flat && e.first === first && e.end === end) hit = e;
+      }
+      if (hit) {
+        if (stale) drain();
+        hit.frame = frame; entries.delete(hit); entries.add(hit);
+        return selectDraw(hit, geometry, corners);
       }
       // Unchanged smooth lists keep the original native index buffer. Cache the
       // negative scan by uploaded revision, so a stable frame never rescans it.
@@ -118,8 +132,6 @@ export function createProgramIndexLowering(device, {label, fail, maxBytes = 64 *
       if (count === 0 && !passthrough) return {buffer: null, count: 0};
       // Superseded generations and LRU entries are evicted without touching
       // buffers used by other draws in this frame. Retired bytes remain charged.
-      for (const e of entries) if (e.gpu === gpu && (e.indexBuffer !== geometry.indexBuffer || e.revision !== revision ||
-          e.generation !== geometry.generation || e.corners && e.corners !== geometry.corners)) evict(e);
       while (entries.size >= maxEntries) {
         const candidate = [...entries].find(e => e.frame < frame);
         if (!candidate) fail('ANIMATION_RENDER_LIMIT', 'Program index cache entry budget exhausted for this frame');
@@ -127,14 +139,10 @@ export function createProgramIndexLowering(device, {label, fail, maxBytes = 64 *
       }
       drain();
       const entry = {gpu, topology, flat, first, end, indexBuffer: geometry.indexBuffer,
-        revision, corners, generation: geometry.generation, frame, result: null};
-      if (corners) {
-        const expanded = expandCorners(entry, geometry, passthrough, count);
-        if (expanded) return expanded;
-      }
+        revision, generation: geometry.generation, frame, result: null, expanded: null};
       if (passthrough) {
         entries.add(entry);
-        return null;
+        return selectDraw(entry, geometry, corners);
       }
       const size = count * 4;
       if (allocatedBytes + size > maxBytes) fail('ANIMATION_RENDER_LIMIT', 'Program index budget includes unfinished retired buffers');
@@ -147,7 +155,7 @@ export function createProgramIndexLowering(device, {label, fail, maxBytes = 64 *
       const result = Object.freeze({buffer, count});
       Object.assign(entry, {size, buffer, result});
       entries.add(entry); resources.add(entry); allocatedBytes += size;
-      return result;
+      return selectDraw(entry, geometry, corners);
     },
     dispose() {
       disposed = true; entries.clear(); retired.clear();

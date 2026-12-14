@@ -212,6 +212,47 @@ test('restarted cube draws keep lowered indices while waiting and clean up faile
   assert.equal(broken.buffers.at(-1).dead, true);
 });
 
+test('a changed pose releases corners from earlier draw ranges without dropping their index history', async t => {
+  const f = await cubeFixture(t, 72);
+  const a = f.draw({first:0, count:3}), b = f.draw({first:3, count:3});
+  const release = f.hold(); f.owner.begin();
+  f.position.array[0] = 12; f.position.version++; f.gpu.update();
+  assert.ok(f.draw().indexBuffer);
+  release(); await Promise.resolve(); await Promise.resolve();
+  assert.ok(a.vertexBuffers[0].dead && b.vertexBuffers[0].dead);
+  assert.equal(f.draw().indexBuffer, null);
+});
+
+test('repeated vertex changes cannot crowd out required restart indices', async t => {
+  const data = [0,1,2,65535,3,1,0];
+  for (const budget of [72,96]) {
+    const f = await cubeFixture(t, budget, false, false, {data});
+    const first = f.draw(), release = f.hold();
+    f.owner.begin();
+    let fallback;
+    for (let i = 1; i <= 4; i++) {
+      f.position.array[0] = i; f.position.version++; f.gpu.update();
+      const staged = f.draw();
+      assert.deepEqual(words(staged), [0,1,2,3,1,0]);
+      fallback ??= staged.indexBuffer;
+      assert.equal(staged.indexBuffer, fallback);
+    }
+    const charged = () => f.buffers.filter(b => !b.dead && /\/(cube-corners|lowered-indices)$/.test(b.label))
+      .reduce((total, b) => total + b.size, 0);
+    assert.equal(charged(), budget === 72 ? 24 : 96);
+    release(); await Promise.resolve(); await Promise.resolve();
+    assert.equal(charged(), 24);
+    assert.equal(fallback.dead, false);
+    const current = f.draw();
+    if (budget === 96) {
+      assert.equal(first.indexBuffer, null);
+      assert.equal(current.indexBuffer, null);
+      assert.equal(new Float32Array(current.vertexBuffers[0].bytes.buffer)[0], 4);
+    } else assert.equal(current.indexBuffer, fallback);
+    assert.ok(charged() <= budget);
+  }
+});
+
 test('explicit cube LOD, observable vertex IDs and over-budget corners keep native indexed commands', async t => {
   for (const args of [[1024,false,true], [1024,true,false], [32,false,false]]) {
     const f = await cubeFixture(t, ...args);
