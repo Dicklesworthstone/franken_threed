@@ -963,6 +963,7 @@ export async function buildApplication(entryPath, outDir, options = {}) {
   if (options.includeGraph) await getModuleGraph();
   let nativeMapRouting = false;
   const classicWorkerSources = new Map(), classicScriptRewrites = new Map(), classicScriptFiles = new Set();
+  const dualScriptErrors = new Map();
   const documentWorkerGlobals = new Set();
   const workerNumericUnits = new Map();
 
@@ -1005,7 +1006,7 @@ export async function buildApplication(entryPath, outDir, options = {}) {
       const attrs = parseTagAttributes(tag.attributes);
       const sourceType = attrs.type?.trim().toLowerCase() === "module" ? "module" : "script";
       if ((sourceType === "script" && !isClassicJavaScriptType(attrs.type)) || attrs.src === "") continue;
-      let source = tag.body, file = null, original = Buffer.from(source);
+      let source = tag.body, file = null, scriptUrl = null, original = Buffer.from(source);
       if (attrs.src !== undefined) {
         const url = new URL(resolveDocumentUrl(attrs.src, parsed.baseUrl, documentRoot));
         if (url.protocol !== "file:" || !isDocumentResourceUrl(attrs.src, documentRoot)) {
@@ -1015,14 +1016,25 @@ export async function buildApplication(entryPath, outDir, options = {}) {
           for (const host of ["Worker", "SharedWorker", "AudioContext", "OfflineAudioContext"]) documentWorkerGlobals.add(host);
           continue;
         }
+        scriptUrl = url.href;
         file = fileURLToPath(url);
         const relative = documentRoot ? documentRelativePath(file, documentRoot) : path.relative(entryDir, file);
         if (relative.startsWith("..") || path.isAbsolute(relative)) continue; // Existing asset closure reports this.
         if (!fs.existsSync(file) || !fs.statSync(file).isFile()) continue;
         original = fs.readFileSync(file);
-        source = moduleSources.read(url.href, {sourceType}).code;
+        source = moduleSources.read(scriptUrl, {sourceType}).code;
       }
-      for (const name of workerGlobalBindings(source, {sourceType})) documentWorkerGlobals.add(name);
+      try {
+        for (const name of workerGlobalBindings(source, {sourceType})) documentWorkerGlobals.add(name);
+      } catch (error) {
+        // One URL can appear as both a module and a classic script. Only
+        // Rollup knows if its emitted chunk will shadow the classic resource.
+        // Keep the syntax error fatal, but check that collision first.
+        if (!file || sourceType !== "script" || error.code !== "F3D_WORKER_PARSE" ||
+            !parsed.moduleScripts.some(s => s.src && s.id === scriptUrl)) throw error;
+        dualScriptErrors.set(file, error);
+        continue;
+      }
       if (sourceType === "script") {
         if (file) classicScriptFiles.add(file);
         scripts.push({tag, attrs, source, file, original});
@@ -1335,6 +1347,9 @@ export async function buildApplication(entryPath, outDir, options = {}) {
         );
       }
 
+      // A failed classic parse has no executable dependencies to discover.
+      if (!item.isModuleSpecifier && dualScriptErrors.has(srcAssetAbs)) continue;
+
       // Explicitly reject unresolved relative resources before output
       if (!fs.existsSync(srcAssetAbs) || !fs.statSync(srcAssetAbs).isFile()) {
         if (item.runtimeModule) continue;
@@ -1632,6 +1647,7 @@ export async function buildApplication(entryPath, outDir, options = {}) {
     }
   }
   collectHtmlAssets(preloadChunkMap, emittedChunkNames);
+  if (dualScriptErrors.size) throw dualScriptErrors.values().next().value;
 
   if (isHtml) {
     // Classic-only documents have no Rollup entry or generateBundle hook.

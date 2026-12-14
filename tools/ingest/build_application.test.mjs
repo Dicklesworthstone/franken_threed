@@ -1884,6 +1884,17 @@ test("buildApplication rejects when a classic script or asset collides with an e
   await assert.rejects(async () => {
     await buildApplication(path.join(scratch, "index.html"), outDir);
   }, /Collision detected: relative resource "\.\/main\.js" collides with emitted bundle chunk or entry file "main\.js"/);
+  assert.equal(fs.existsSync(outDir), false);
+});
+
+test("a shared module and classic URL retains its parse error when the emitted names differ", async () => {
+  const scratch = makeScratch("f3d_app_dual_script");
+  fs.mkdirSync(path.join(scratch, "src"));
+  fs.writeFileSync(path.join(scratch, "src/main.js"), "export const isModule = true;");
+  const entry = path.join(scratch, "index.html"), outDir = path.join(scratch, "dist");
+  fs.writeFileSync(entry, '<script src="./src/main.js"></script><script type="module" src="./src/main.js"></script>');
+  await assert.rejects(buildApplication(entry, outDir), {code: "F3D_WORKER_PARSE"});
+  assert.equal(fs.existsSync(outDir), false);
 });
 
 test("toCanonicalPreloadUrl normalizes OS paths to file:// URLs and preserves scheme URLs", () => {
@@ -1974,9 +1985,10 @@ test("buildApplication emits static module asset new URL(..., import.meta.url) i
   const mod = await import(modUrl);
   assert.ok(mod.loadedTexture instanceof URL, "loadedTexture must be a URL instance");
 
-  const resolvedPath = fileURLToPath(mod.loadedTexture);
-  assert.ok(resolvedPath.startsWith(outDir), "Resolved asset path must be inside outDir");
-  const relPath = path.relative(outDir, resolvedPath);
+  // Native Node ESM resolves import.meta.url through directory symlinks.
+  const resolvedPath = fileURLToPath(mod.loadedTexture), physicalRoot = fs.realpathSync(outDir);
+  assert.ok(resolvedPath.startsWith(physicalRoot + path.sep), "Resolved asset path must be inside outDir");
+  const relPath = path.relative(physicalRoot, resolvedPath);
   assert.ok(
     res.emittedFiles.includes(relPath),
     "Relative asset path must be present in res.emittedFiles",
@@ -2017,13 +2029,11 @@ test('buildApplication supports import.meta["url"] and whitespace/comments in im
   const resolvedSpaced = fileURLToPath(mod.spacedUrl);
   const resolvedEscaped = fileURLToPath(mod.escapedUrl);
 
-  assert.ok(resolvedBracket.startsWith(outDir));
-  assert.ok(resolvedSpaced.startsWith(outDir));
-  assert.ok(resolvedEscaped.startsWith(outDir));
-
-  assert.ok(res.emittedFiles.includes(path.relative(outDir, resolvedBracket)));
-  assert.ok(res.emittedFiles.includes(path.relative(outDir, resolvedSpaced)));
-  assert.ok(res.emittedFiles.includes(path.relative(outDir, resolvedEscaped)));
+  const physicalRoot = fs.realpathSync(outDir);
+  for (const file of [resolvedBracket, resolvedSpaced, resolvedEscaped]) {
+    assert.ok(file.startsWith(physicalRoot + path.sep));
+    assert.ok(res.emittedFiles.includes(path.relative(physicalRoot, file)));
+  }
 
   assert.deepEqual(fs.readFileSync(resolvedBracket), assetBytes);
   assert.deepEqual(fs.readFileSync(resolvedSpaced), assetBytes);
@@ -2062,8 +2072,9 @@ test("buildApplication preserves ?query and #hash on new URL(..., import.meta.ur
   assert.equal(mod.configUrl.hash, "#section", "Hash fragment must be preserved");
 
   const resolvedPath = fileURLToPath(mod.configUrl);
-  assert.ok(resolvedPath.startsWith(outDir), "Resolved asset path must be inside outDir");
-  const relPath = path.relative(outDir, resolvedPath);
+  const physicalRoot = fs.realpathSync(outDir);
+  assert.ok(resolvedPath.startsWith(physicalRoot + path.sep), "Resolved asset path must be inside outDir");
+  const relPath = path.relative(physicalRoot, resolvedPath);
   assert.ok(
     res.emittedFiles.includes(relPath),
     "Relative asset path must be present in res.emittedFiles",
@@ -2115,8 +2126,9 @@ test("buildApplication emits static module assets for standalone ESM library ent
   assert.ok(mod.iconUrl instanceof URL, "iconUrl must be a URL instance");
 
   const resolvedPath = fileURLToPath(mod.iconUrl);
-  assert.ok(resolvedPath.startsWith(outDir), "Resolved asset path must be inside outDir");
-  const relPath = path.relative(outDir, resolvedPath);
+  const physicalRoot = fs.realpathSync(outDir);
+  assert.ok(resolvedPath.startsWith(physicalRoot + path.sep), "Resolved asset path must be inside outDir");
+  const relPath = path.relative(physicalRoot, resolvedPath);
   assert.ok(
     res.emittedFiles.includes(relPath),
     "Relative asset path must be present in res.emittedFiles",
@@ -2872,7 +2884,7 @@ test("classic bootstrap and retained ESM deploy their finite lazy modules and as
   fs.renameSync(build.outDir, deployed);
   fs.renameSync(source, path.join(scratch, "source-unavailable"));
   assert.equal(fs.readFileSync(path.join(deployed, "index.html"), "utf8"), html);
-  const fromWidgets = name => pathToFileURL(path.join(deployed, "widgets", name));
+  const fromWidgets = name => pathToFileURL(path.join(fs.realpathSync(deployed), "widgets", name));
   assert.equal((await import(fromWidgets("fallback.mjs"))).default, "fallback");
   const viewer = await import(fromWidgets("viewer.mjs"));
   assert.equal(viewer.mesh.href, fromWidgets("model data.bin").href + "?v=2#mesh");

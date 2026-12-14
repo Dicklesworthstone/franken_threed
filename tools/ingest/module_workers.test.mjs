@@ -40,7 +40,9 @@ const bootstrap = new URL("data:text/javascript;base64," + Buffer.from(`
 `).toString("base64"));
 
 function fixture(files) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "f3d-built-workers-"));
+  // The document base and Node's import.meta.url must share one origin path
+  // even when the system temp directory is a symlink (macOS /var).
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "f3d-built-workers-")));
   for (const [name, bytes] of Object.entries({
     "package.json": '{"type":"module"}',
     "index.html": '<base href="site/base.html"><script type="module" src="../modules/app.mjs"></script>',
