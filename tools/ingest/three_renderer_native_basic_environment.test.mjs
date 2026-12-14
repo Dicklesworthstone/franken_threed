@@ -290,6 +290,45 @@ test('removing and restoring an ordinary environment retains source-native mater
 });
 
 for (const authored of [false, true])
+test(`${authored ? 'texture envNode' : 'ordinary Phong envMap'} activates a panorama once its image loads`, async t => {
+  const f = fixture(t, authored ? T.MeshPhongNodeMaterial : T.MeshPhongMaterial), input = panorama(t);
+  const ready = input.image;
+  input.image = null;
+  if (authored) { f.material.envMap = null; f.material.envNode = N.texture(input); }
+  else f.material.envMap = input;
+  await f.renderer.init();
+  f.renderer.render(f.scene, f.camera); await drain(f.renderer);
+  const pending = sampled(rawPackets(f)[0])[0];
+  const {f3d} = f.renderer.info;
+  assert.equal(pending.isCubeTexture, true);
+  assert.equal(pending.isRenderTargetTexture, false);
+  assert.equal(input.image, null);
+  assert.equal(f3d.offscreenRenders, 0);
+  input.image = ready; input.needsUpdate = true;
+  f.renderer.render(f.scene, f.camera); await drain(f.renderer);
+  const loaded = sampled(rawPackets(f)[1])[0];
+  assert.notEqual(loaded, pending);
+  assert.equal(loaded.isRenderTargetTexture, true);
+  assert.equal(f3d.offscreenRenders, 6);
+  f.renderer.render(f.scene, f.camera); await drain(f.renderer);
+  assert.equal(sampled(rawPackets(f)[2])[0], loaded);
+  assert.equal(sampled(rawPackets(f)[0])[0], pending, 'the earlier packet retains its own loading cube');
+  assert.equal(f3d.offscreenRenders, 6);
+  assert.equal(f3d.presentedRenders, 3);
+});
+
+test('an unregistered cube target cannot borrow the environment loading path', async t => {
+  const f = fixture(t, T.MeshBasicMaterial), foreign = new T.CubeTexture();
+  foreign.isRenderTargetTexture = true;
+  t.after(() => foreign.dispose());
+  f.material.envMap = foreign;
+  await f.renderer.init();
+  assert.throws(f.compile, {code: 'THREE_TARGET_SOURCE'});
+  assert.equal(foreign.isRenderTargetTexture, true);
+  assert.deepEqual(f.device.snapshots, []);
+});
+
+for (const authored of [false, true])
 test(`${authored ? 'texture envNode' : 'ordinary Phong envMap'} converts a ready panorama through six owned cube faces`, async t => {
   const f = fixture(t, authored ? T.MeshPhongNodeMaterial : T.MeshPhongMaterial), input = panorama(t);
   if (authored) { f.material.envMap = null; f.material.envNode = N.texture(input); }

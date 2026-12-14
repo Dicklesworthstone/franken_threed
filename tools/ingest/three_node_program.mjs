@@ -953,15 +953,20 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     return basicEnvironmentMaterial(material) && environmentEnabled(material) && (material.envNode || environment)
       ? JSON.stringify([material.combine, environment?.mapping ?? null]) : null;
   }
+  function pendingPanorama(texture) {
+    return texture?.isTexture === true && !texture.isCubeTexture && !texture.isRenderTargetTexture &&
+      !texture.isFramebufferTexture && !texture.isStorageTexture && !texture.isDepthTexture &&
+      (texture.mapping === three.EquirectangularReflectionMapping || texture.mapping === three.EquirectangularRefractionMapping) &&
+      (texture.image == null || texture.image.height === 0);
+  }
   function sourceBasicEnvironment(texture) {
     const cube = texture?.isCubeTexture === true;
     if (!(texture instanceof three.Texture) || texture.isF3DSceneEnvironment || texture.isF3DPMREMSource ||
         texture.isStorageTexture || texture.isDepthTexture || texture.isDataArrayTexture || texture.isData3DTexture ||
         !(cube ? [three.CubeReflectionMapping, three.CubeRefractionMapping]
-          : [three.EquirectangularReflectionMapping, three.EquirectangularRefractionMapping]).includes(texture.mapping) ||
-        !cube && !(texture.image?.height > 0))
-      fail('ENVIRONMENT', 'Native Basic/Lambert/Phong environments require ready source cube or equirectangular reflection/refraction textures');
-    inspectTexture(texture);
+          : [three.EquirectangularReflectionMapping, three.EquirectangularRefractionMapping]).includes(texture.mapping))
+      fail('ENVIRONMENT', 'Native Basic/Lambert/Phong environments require source cube or equirectangular reflection/refraction textures');
+    if (!pendingPanorama(texture)) inspectTexture(texture);
     return texture;
   }
   function environmentGraphKey(material, context) {
@@ -1206,6 +1211,18 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     for (const property of reference.properties) value = value?.[property];
     return value;
   }
+  const loadingCubes = new WeakMap();
+  function admitLoadingCube(node, panorama, material) {
+    const input = node.envNode, cube = node._defaultTexture;
+    const selected = input?.isTextureNode ? input.value :
+      input?.isMaterialReferenceNode && input.property === 'envMap' ? material.envMap : null;
+    if (selected !== panorama || !(cube instanceof three.CubeTexture) || node._cubeTextureNode.value !== cube ||
+        !cube.isRenderTargetTexture || cube.renderTarget || cube.version !== 0 || cube.image.length !== 0) return;
+    // The generated CubeMapNode owns this private cube. There is no
+    // render target. The ordinary loading pool provides six real faces.
+    cube.isRenderTargetTexture = false;
+    loadingCubes.set(node._cubeTextureNode.getBase(), cube);
+  }
   function textureSignature(nodes, references = null, filtering = null, mappings = null) {
     const aliases = new Map(), checked = new Map(), samples = new Map();
     // One texture can feed dozens of nodes (a PMREM atlas, a shadow depth map).
@@ -1240,20 +1257,24 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       // filtering path without float32-filterable, despite a float GPU layout.
       const type = checked.get(texture).sampleType === 'float' &&
         (texture.type !== three.FloatType || renderer.hasFeature('float32-filterable')) ? 'float-color' : texture.type;
-      return [aliases.get(texture.uuid), type, texture.format, texture.colorSpace, texture.channel,
-        texture.isRenderTargetTexture === true, texture.isFramebufferTexture === true, texture.normalized === true, texture.isCubeTexture === true,
+      // CubeMapNode replaces its loading cube at updateBefore. r186 keeps
+      // the built sampling code, but the new target must pass layout checks.
+      const sampling = texture.isCubeTexture && texture.isRenderTargetTexture
+        ? loadingCubes.get(node.getBase?.() ?? node) ?? texture : texture;
+      return [aliases.get(texture.uuid), type, texture.format, sampling.colorSpace, texture.channel,
+        sampling.isRenderTargetTexture === true, texture.isFramebufferTexture === true, texture.normalized === true, texture.isCubeTexture === true,
         texture.isDataArrayTexture === true, texture.isStorageTexture === true, texture.isArrayTexture === true,
         texture.isCompressedTexture === true, texture.isCompressedArrayTexture === true, texture.isCompressedCubeTexture === true,
         texture.isVideoTexture === true, texture.isVideoFrameTexture === true,
         texture.is3DTexture === true, texture.isData3DTexture === true, node.isTexture3DNode === true,
         texture.is3DTexture === true || texture.isData3DTexture === true ? [texture.wrapS, texture.wrapT, texture.wrapR] : null,
-        texture.isCubeTexture === true ? mappings?.get(node) ?? texture.mapping : null,
+        texture.isCubeTexture === true ? mappings?.get(node) ?? sampling.mapping : null,
         primarySamples(texture),
         texture.isDepthTexture === true, texture.isDepthTexture === true ? texture.compareFunction : null,
         node.isSampleCompare?.() === true, texture.isDepthTexture === true && texture.compareFunction !== null
           ? renderer.hasCompatibility(three.Compatibility.TEXTURE_COMPARE) : null,
-        filtering?.has(texture) ? filtering.get(texture) :
-          texture.minFilter === three.NearestFilter && texture.magFilter === three.NearestFilter,
+        filtering?.has(sampling) ? filtering.get(sampling) :
+          sampling.minFilter === three.NearestFilter && sampling.magFilter === three.NearestFilter,
         node.sampler, node.updateMatrix, node.groupNode?.name];
     }));
   }
@@ -1559,6 +1580,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       // Source shader functions introduce unbound TextureNode parameters with
       // an empty placeholder image. Only real native bindings need residency;
       // authored graph inputs were already inspected before construction.
+      if (boundTextures === null && node === material?.envNode && basicEnvironmentMaterial(material) && pendingPanorama(node.value)) return;
       if (boundTextures === null || boundTextures.has(node.value)) {
         if ((node.isTexture3DNode === true) !== (node.value?.is3DTexture === true || node.value?.isData3DTexture === true))
           fail('TEXTURE', 'Native volume samples require matching Texture3DNode and source 3D texture dimensions');
@@ -2385,7 +2407,10 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
         : fogGraph(preparedMaterial, context) || fogNodeFor(sourceFog(preparedMaterial, context));
       // Compute setup writes do not become graphics bindings.
       const computeChildren = new Set(), graphicsNodes = new Set(), generatedNodes = new Set(), addChain = builder.addChain;
+      const loadingPanorama = basicEnvironmentMaterial(preparedMaterial) && pendingPanorama(environment);
       builder.addChain = function (node) {
+        if (loadingPanorama && node.constructor === three.CubeMapNode)
+          admitLoadingCube(node, environment, preparedMaterial);
         (this.chaining.some(parent => parent.isComputeNode) ? computeChildren : graphicsNodes).add(node);
         if (this.buildStage === 'generate') generatedNodes.add(node);
         return addChain.call(this, node);
