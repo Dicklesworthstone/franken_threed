@@ -964,6 +964,17 @@ test("only the pinned Inspector in networked HTML can keep asset hints across li
   assert.deepEqual(assets(true, ["import {DefaultLoadingManager as m} from 'three'; m.setURLModifier(change);", ...hosts]), []);
 });
 
+test("the multi-file H8 application carries its HDR image alongside the live Inspector", async () => {
+  const examples = new URL("examples/", rootUrl);
+  const entry = fileURLToPath(new URL("webgpu_compute_particles_fluid.html", examples));
+  const image = "textures/equirectangular/royal_esplanade_2k.hdr.jpg";
+  const destination = path.join(fixture({}), "fluid");
+  const output = await buildApplication(entry, destination, {routeWebGPURenderer: true});
+  assert.ok(output.emittedFiles.includes(image), "the first loadAsync must resolve from the emitted package");
+  const emitted = await fs.promises.readFile(path.join(destination, image));
+  assert.deepEqual(emitted, await fs.promises.readFile(new URL(image, examples)));
+});
+
 test("UltraHDR bytes survive relocated networked and packed application builds", async () => {
   const bytes = fs.readFileSync(new URL("examples/textures/equirectangular/royal_esplanade_2k.hdr.jpg", rootUrl));
   const logicalUrl = "textures/equirectangular/sky%20%23.hdr.jpg?version=2#environment";

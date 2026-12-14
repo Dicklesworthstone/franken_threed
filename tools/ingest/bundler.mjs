@@ -213,7 +213,9 @@ export function f3dRollupPlugin(options = {}) {
           ["ExportNamedDeclaration", "ExportAllDeclaration"].includes(node.type) && node.source))) {
       const discover = (unconsumedEntry = false) => loaderDiscovery.add(ast, {
         unconsumedEntry,
-        networkedHtml: options.networkedImports && options.prepareStandaloneLoaders,
+        // Multi-file HTML still resolves authored loader URLs over HTTP.
+        // Only a closed single-file pack needs to rule out live Inspector extensions.
+        networkedHtml: !options.prepareStandaloneLoaders || options.networkedImports,
         ownsInstalledLoaders, moduleUrl: id, source: code, resolveImportedString: importedStrings(referrerUrl),
         resolveModule: (specifier) => resolveModuleSpecifier(specifier, referrerUrl, importMap, {
           target, mapBaseUrl, documentRoot, packageRootUrl: options.packageRootUrl, _moduleSources: moduleSources,
