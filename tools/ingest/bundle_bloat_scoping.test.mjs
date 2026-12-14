@@ -79,6 +79,97 @@ test("ordinary attribute and interpolation calls select their pinned kernels wit
   assert.equal(api.sample, 3);
 });
 
+test("H1 polyhedra and extrusions execute only the two constructor normal variants", async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "f3d-solid-"));
+  const entry = path.join(dir, "entry.mjs");
+  const upstream = new URL("../../upstream/three.js/", import.meta.url);
+  const original = await import(new URL("build/three.core.js", upstream));
+  const html = fs.readFileSync(new URL("examples/webgpu_performance_renderbundle.html", upstream), "utf8");
+  const init = html.slice(html.indexOf("function initGeometries()"), html.indexOf("function initMesh("));
+  const h1 = `export function h1() { let geometries; ${init} initGeometries(); return geometries; }`;
+  const oracle = path.join(dir, "oracle.mjs");
+  fs.writeFileSync(oracle, `import * as THREE from "${new URL("build/three.core.js", upstream)}"; ${h1}`);
+  fs.writeFileSync(entry, `
+    import * as THREE from 'three/webgpu';
+    import { IcosahedronGeometry as Solid, ExtrudeGeometry as Sweep } from 'three/webgpu';
+    ${h1}
+    export const smooth = () => new Solid(2, 4);
+    export const extrude = () => new Sweep();
+  `);
+  const built = await buildApplication(entry, path.join(dir, "out"), {
+    specializeNumeric: true, packageRootUrl: upstream.href,
+  });
+  const report = built.numericSpecialization.libraryKernels.geometryNormals;
+  assert.equal(report.compiledModules, 1);
+  assert.equal(report.modules.find(m => m.compiledMethods.length).wasmVariants, 2);
+
+  // Count completed calls by their compiler manifest without importing a
+  // diagnostic adapter into the application (which would force discovery).
+  const Native = WebAssembly.Instance, calls = [];
+  t.after(() => { WebAssembly.Instance = Native; });
+  WebAssembly.Instance = function(module, imports) {
+    const instance = new Native(module, imports);
+    const [section] = WebAssembly.Module.customSections(module, "f3d.numeric-kernel");
+    const name = section && JSON.parse(new TextDecoder().decode(section)).sourceName;
+    if (!name?.startsWith("pinned BufferGeometry.")) return instance;
+    return { exports: { memory: instance.exports.memory, run(...args) {
+      const result = instance.exports.run(...args);
+      calls.push(name.slice("pinned BufferGeometry.".length));
+      return result;
+    } } };
+  };
+  const api = await import(pathToFileURL(path.join(built.outDir, built.entryFiles[0])));
+  const compare = (a, b) => {
+    assert.equal(a.type, b.type);
+    assert.deepEqual(a.attributes.normal.array, b.attributes.normal.array);
+    assert.equal(a.attributes.normal.version, b.attributes.normal.version);
+  };
+  const actual = api.h1(), reference = (await import(pathToFileURL(oracle))).h1();
+  assert.equal(actual.length, 15);
+  actual.forEach((geometry, i) => compare(geometry, reference[i]));
+  const pair = ["computeVertexNormals", "normalizeNormals"];
+  assert.deepEqual(calls, Array(5).fill(pair).flat());
+  calls.length = 0;
+  compare(api.smooth(), new original.IcosahedronGeometry(2, 4));
+  compare(api.extrude(), new original.ExtrudeGeometry());
+  assert.deepEqual(calls, ["normalizeNormals", ...pair]);
+  const g = api.extrude(), control = new original.ExtrudeGeometry();
+  const getX = g.attributes.position.getX;
+  let reads = 0;
+  g.attributes.position.getX = function(i) { reads++; return getX.call(this, i); };
+  calls.length = 0;
+  g.computeVertexNormals(); control.computeVertexNormals(); compare(g, control);
+  assert.equal(reads, g.attributes.position.count);
+  assert.deepEqual(calls, ["normalizeNormals"]);
+  g.attributes.position.getX = getX;
+  calls.length = 0;
+  g.computeVertexNormals(); control.computeVertexNormals(); compare(g, control);
+  assert.deepEqual(calls, pair);
+});
+
+test("normal construction hints respect imports and leave explicit requests unrestricted", () => {
+  function discover(...sources) {
+    const modules = Object.fromEntries(sources.map((code, i) => ["file:///app" + i + ".mjs", {code}]));
+    return inferReachableLibraryKernels({modules}, "/app0.mjs", {read: id => modules[id]});
+  }
+  const aliased = "import {ExtrudeGeometry as Solid} from 'three'; new Solid()";
+  assert.ok(discover(aliased).has("constructorNormalsOnly"));
+  for (const name of ["Polyhedron", "Octahedron", "Icosahedron", "Dodecahedron", "Tetrahedron"]) {
+    assert.ok(discover(`import * as T from 'three/webgpu'; new T['${name}Geometry']()`).has("constructorNormalsOnly"));
+  }
+  for (const source of [
+    "import {ExtrudeGeometry} from 'three'; /* new ExtrudeGeometry() */",
+    "import * as T from 'three'; new T.BoxGeometry(); const text = 'new T.IcosahedronGeometry()'",
+    "import {ExtrudeGeometry} from './custom.js'; new ExtrudeGeometry()",
+    "class PolyhedronGeometry {} new PolyhedronGeometry()",
+  ]) assert.equal(discover(source).has("geometryNormals"), false);
+  for (const sources of [[aliased, "g.normalizeNormals()"], ["g.computeVertexNormals()", aliased]]) {
+    const enabled = discover(...sources);
+    assert.ok(enabled.has("geometryNormals"));
+    assert.equal(enabled.has("constructorNormalsOnly"), false);
+  }
+});
+
 test("centering XYZ data discovers both indirect kernels without adapter imports", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "f3d-center-"));
   const entry = path.join(dir, "entry.mjs");

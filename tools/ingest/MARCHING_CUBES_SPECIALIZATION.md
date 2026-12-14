@@ -167,10 +167,15 @@ claim. Full H2 browser/material/control and performance gates remain open.
 
 The numeric opt-in derives `BufferGeometry.computeVertexNormals` and
 `normalizeNormals` from the pinned geometry, Vector3 and BufferAttribute bodies.
-The same ten Float32/Float64 and Uint16/Uint32 kernel variants handle contiguous
-and native interleaved records through checked stride/offset arguments. Source
-arithmetic, indexed scatter order and every typed store retain their original
-boundaries; only accessor addresses use the proven record layout.
+The kernels handle contiguous and native interleaved records through checked
+stride and offset arguments. Source arithmetic, indexed scatter order and
+every typed store retain their original boundaries.
+
+When normal generation is reachable only through construction of polyhedra
+or extrusions, the application build selects two variants for the nonindexed
+Float32 geometry produced by r186. A direct normal method or diagnostic
+adapter request anywhere in the graph retains the full storage selection.
+Unmatched storage and changed accessors still run the original method body.
 
 Direct source imports and the pinned package core both register exact
 InterleavedBufferAttribute methods and the source count getter, with witnessed

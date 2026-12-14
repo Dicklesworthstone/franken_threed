@@ -42,7 +42,7 @@ export function addNumericAllocations(source,role,objectsModule,edits,headers,{
 /** Return original-coordinate edits so independently pinned library transforms
  * can share one core module without weakening either source fingerprint. */
 export function specializeGeometryNormals(source,{runtimeModule,objectsModule,vectorSource,attributeSource,mathUtilsSource,
-  maxMemoryPages=2048,maxIterations=100000000}={}) {
+  maxMemoryPages=2048,maxIterations=100000000,constructorNormalsOnly=false}={}) {
   const role=geometryNormalSourceRole(source);
   if(!role)return {changed:false,edits:[],header:'',tail:''};
   const edits=[],imports=[],tail=[],report={sourceBlob:sourceBlob(source),
@@ -74,7 +74,7 @@ export function specializeGeometryNormals(source,{runtimeModule,objectsModule,ve
     // unnormalized float kernels remain useful without that dependency.
     if(role!=='core' && geometryNormalSourceRole(mathUtilsSource??'')!=='math-utils')mathUtilsSource=undefined;
     const sources=deriveGeometryNormalKernels(source,vectorSource,attributeSource,mathUtilsSource);
-    const variants=compileGeometryNormalKernels(sources,{maxMemoryPages,maxIterations});
+    const variants=compileGeometryNormalKernels(sources,{maxMemoryPages,maxIterations,constructorNormalsOnly});
     const tryName=fresh(source,'try_normals'),create=fresh(source,'create_normals'),token=fresh(source,'normals');
     imports.push(`import {tryGeometryNormals as ${tryName},createGeometryNormalDispatch as ${create}} from ${JSON.stringify(runtimeModule)};var ${token};`);
     const {computeSpan,normalizeSpan}=sources;

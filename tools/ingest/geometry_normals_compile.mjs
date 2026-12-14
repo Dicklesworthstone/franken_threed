@@ -243,11 +243,15 @@ export function deriveGeometryNormalKernels(geometrySource,vectorSource,attribut
     denormalizers:mathUtilsSource?deriveAttributeDenormalizers(mathUtilsSource):null};
 }
 
-export function compileGeometryNormalKernels(sources,{maxMemoryPages=2048,maxIterations=100000000}={}) {
+export function compileGeometryNormalKernels(sources,{maxMemoryPages=2048,maxIterations=100000000,constructorNormalsOnly=false}={}) {
   const settings={maxMemoryPages,maxIterations,generalControl:true,allowMath:true};
   const variants=[];
-  const positionTypes=sources.denormalizers?['f64[]',...sources.denormalizers.keys()]:['f32[]','f64[]'];
-  for(const positionType of positionTypes)for(const normalType of ['f32[]','f64[]'])for(const indexType of ['u16[]','u32[]']) {
+  // Nonindexed f32 constructors use the adapter's empty Uint16Array index.
+  // Custom storage still reaches the original guarded method on a miss.
+  const normalTypes=constructorNormalsOnly?['f32[]']:['f32[]','f64[]'];
+  const positionTypes=!constructorNormalsOnly&&sources.denormalizers?['f64[]',...sources.denormalizers.keys()]:normalTypes;
+  const indexTypes=constructorNormalsOnly?['u16[]']:['u16[]','u32[]'];
+  for(const positionType of positionTypes)for(const normalType of normalTypes)for(const indexType of indexTypes) {
     const parameterTypes=[positionType,indexType,normalType,'f64','f64','f64','f64','f64','f64','f64','f64','f64'];
     // Float64 storage is admitted only when positionNormalized is false.
     const helper=sources.denormalizers?.get(positionType)?.source??'function __f3d_denormalize(value){return value;}';
@@ -256,7 +260,7 @@ export function compileGeometryNormalKernels(sources,{maxMemoryPages=2048,maxIte
     variants.push({method:'compute',types:[positionType,indexType,normalType],normalized:!!sources.denormalizers,
       base64:Buffer.from(artifact.wasm).toString('base64')});
   }
-  for(const normalType of ['f32[]','f64[]']) {
+  for(const normalType of normalTypes) {
     const artifact=compileNumericKernel(sources.normalizeSource,{...settings,parameterTypes:[normalType,'f64[]','f64','f64','f64'],sourceName:'pinned BufferGeometry.normalizeNormals'});
     variants.push({method:'normalize',types:[normalType],base64:Buffer.from(artifact.wasm).toString('base64')});
   }

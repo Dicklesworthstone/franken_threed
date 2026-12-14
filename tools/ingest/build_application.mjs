@@ -2182,6 +2182,10 @@ export function readsGlContextState(graph, entryAbs, packageRootUrl, moduleSourc
 }
 
 const MONOLITHIC_THREE_BUILD_RE = /\/(?:upstream\/three\.js|node_modules\/three)\/build\/three\.(?:core|module|webgpu|tsl)(?:\.min)?\.js(?:[?#]|$)/;
+// r186 PolyhedronGeometry and its subclasses generate flat or smooth
+// normals internally. ExtrudeGeometry computes flat normals after extrusion.
+const NORMAL_CONSTRUCTORS = ["PolyhedronGeometry", "DodecahedronGeometry", "IcosahedronGeometry",
+  "OctahedronGeometry", "TetrahedronGeometry", "ExtrudeGeometry"];
 const LIBRARY_KERNEL_TRIGGERS = [
   // Update helpers can receive the owner as an argument. The loop pass
   // checks the call shape and its runtime guard checks the actual owner.
@@ -2210,6 +2214,7 @@ export function inferReachableLibraryKernels(graph, entryAbs, moduleSources, doc
     "eulerUpdates",
     "quaternionFlat",
   ]);
+  let constructedNormals = false;
   const inline = new Map();
   if (/\.html?$/.test(entryAbs)) {
     const entryUrl = pathToFileURL(entryAbs).href;
@@ -2235,12 +2240,32 @@ export function inferReachableLibraryKernels(graph, entryAbs, moduleSources, doc
     // r186 BufferGeometry.center() scans the box and then translates the
     // attributes. XYZLoader documents this call even when the app never makes
     // it, so don't ship both families on the strength of a comment.
-    if (enabled.has("geometryBounds") && enabled.has("geometryTransforms")) continue;
-    if (!/\b(?:center|setFromBufferAttribute)\b/.test(source)) continue;
+    const checkBounds = (!enabled.has("geometryBounds") || !enabled.has("geometryTransforms")) &&
+      /\b(?:center|setFromBufferAttribute)\b/.test(source);
+    const checkNormals = !constructedNormals && !enabled.has("geometryNormals") && source.includes("new") &&
+      NORMAL_CONSTRUCTORS.some(name => source.includes(name));
+    if (!checkBounds && !checkNormals) continue;
     let ast;
     try { ast = acorn.parse(source, { ecmaVersion: "latest", sourceType: "module" }); }
     catch { continue; }
+    const constructors = new Set(), namespaces = new Set();
+    if (checkNormals) for (const node of ast.body) {
+      if (node.type !== "ImportDeclaration") continue;
+      const specifier = node.source.value;
+      if (specifier !== "three" && specifier !== "three/webgpu" &&
+          !graph.modules[id].static_imports?.some(edge => edge.specifier === specifier &&
+            MONOLITHIC_THREE_BUILD_RE.test(edge.resolved_id))) continue;
+      for (const spec of node.specifiers) {
+        if (spec.type === "ImportNamespaceSpecifier") namespaces.add(spec.local.name);
+        if (NORMAL_CONSTRUCTORS.includes(spec.imported?.name)) constructors.add(spec.local.name);
+      }
+    }
     walk.simple(ast, {
+      NewExpression({callee}) {
+        if (callee.type === "Identifier" && constructors.has(callee.name)) constructedNormals = true;
+        if (callee.type === "MemberExpression" && namespaces.has(callee.object.name) &&
+            NORMAL_CONSTRUCTORS.includes(callee.computed ? callee.property.value : callee.property.name)) constructedNormals = true;
+      },
       CallExpression({callee, arguments: args}) {
         if (callee.type !== "MemberExpression") return;
         const method = callee.computed ? callee.property.value : callee.property.name;
@@ -2251,6 +2276,11 @@ export function inferReachableLibraryKernels(graph, entryAbs, moduleSources, doc
         }
       },
     });
+  }
+  // A direct request in ANY module, including an adapter import, wins.
+  if (constructedNormals && !enabled.has("geometryNormals")) {
+    enabled.add("geometryNormals");
+    enabled.add("constructorNormalsOnly");
   }
   return enabled;
 }

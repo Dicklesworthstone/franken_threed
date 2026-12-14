@@ -142,7 +142,8 @@ export function marchingCubesRollupPlugin(options={}) {
           if(skinned.changed){edits.push(...skinned.edits);headers.push(skinned.header);tail+=skinned.tail;}
         }
         if(kernelEnabled('geometryNormals') && (normalCandidate || code.includes('class InterleavedBuffer'))) {
-          const normals=specializeGeometryNormals(code,{...sources,runtimeModule:NORMALS,maxMemoryPages,maxIterations});
+          const normals=specializeGeometryNormals(code,{...sources,runtimeModule:NORMALS,maxMemoryPages,maxIterations,
+            constructorNormalsOnly:enabledKernels?.has('constructorNormalsOnly')});
           if(normals.report)normalReports.push({id,...normals.report});
           if(normals.changed){edits.push(...normals.edits);headers.push(normals.header);tail+=normals.tail;}
         }
