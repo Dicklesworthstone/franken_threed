@@ -162,6 +162,10 @@ export function compileMarchingCubesBallBatch(source,{maxMemoryPages=2048,maxIte
     let text=source.slice(statement.start,statement.end);
     for(const edit of edits.sort((a,b)=>b.start-a.start))
       text=text.slice(0,edit.start-statement.start)+edit.text+text.slice(edit.end-statement.start);
+    // Different Z slices share no ball writes. Intersect only the outer
+    // source loop, leaving all coordinates and per-cell arithmetic global.
+    if(windowed && statement.type==='ForStatement')
+      text='if(min_z<__f3d_first_z)min_z=__f3d_first_z;if(max_z>__f3d_end_z)max_z=__f3d_end_z;'+text;
     return text;
   }).join('\n');
   // Lift each pinned plane method after the ball loop. Its grid strides and
@@ -177,23 +181,38 @@ export function compileMarchingCubesBallBatch(source,{maxMemoryPages=2048,maxIte
     for(const statement of statements)if(statement.type==='VariableDeclaration')
       for(const item of statement.declarations)names.set(item.id.name,'__f3d_plane_'+axis+'_'+item.id.name);
     const first=statements[0].start,last=statements.at(-1).end,edits=[];
+    let zLimit;
     for(const statement of statements)visit(statement,node=>{
       if(node.type==='VariableDeclarator'&&node.init===null)edits.push({start:node.end,end:node.end,text:'=0'});
-      if(node.type==='Identifier'&&names.has(node.name))edits.push({start:node.start,end:node.end,text:names.get(node.name)});
+      // Z is the outer loop for addPlaneZ and the inner loop for X/Y.
+      // Retain the source distance check and clamp only the slice interval.
+      if(windowed && node.type==='ForStatement' && node.init.left.name==='z'){
+        edits.push({start:node.init.right.start,end:node.init.right.end,text:'__f3d_first_z'});
+        if(axis==='Z')edits.push({start:node.test.end,end:node.test.end,text:'&&'+names.get('z')+'<__f3d_end_z'});
+        else zLimit=node.test.right; // The slice already ends at or before size.
+      }
+      if(windowed && node.type==='MemberExpression' && node.object.name==='field'){
+        edits.push({start:node.property.start,end:node.property.start,text:'('},
+          {start:node.property.end,end:node.property.end,text:')-__f3d_field_base'});
+      }
+      if(node.type==='Identifier'&&names.has(node.name))
+        edits.push({start:node.start,end:node.end,text:node===zLimit?'__f3d_end_z':names.get(node.name)});
     });
     let body=source.slice(first,last);
-    for(const edit of edits.sort((a,b)=>b.start-a.start))
+    // A renamed stride can start exactly where the opening parenthesis
+    // is inserted. Replace the identifier before inserting at that offset.
+    for(const edit of edits.sort((a,b)=>b.start-a.start||b.end-a.end))
       body=body.slice(0,edit.start-first)+edit.text+body.slice(edit.end-first);
     return 'if(__f3d_axis==='+index+'){'+body+'}';
   });
-  const bases=windowed?',__f3d_field_base,__f3d_palette_base':'';
+  const bases=windowed?',__f3d_field_base,__f3d_palette_base,__f3d_first_z,__f3d_end_z':'';
   const kernelSource='function addBalls(__f3d_field,__f3d_palette,__f3d_size,__f3d_size2,__f3d_balls,__f3d_count,__f3d_planes'+bases+'){'+
     'for(let __f3d_ball=0;__f3d_ball<__f3d_count;__f3d_ball++){const __f3d_offset=__f3d_ball*8;'+
     ['ballx','bally','ballz','strength','subtract','__f3d_r','__f3d_g','__f3d_b'].map((name,index)=>
       'let '+name+'=__f3d_balls[__f3d_offset+'+index+'];').join('')+body+'}'+
     'for(let __f3d_p=0;__f3d_p<__f3d_planes.length;__f3d_p+=3){const __f3d_axis=__f3d_planes[__f3d_p],'+
     '__f3d_plane_strength=__f3d_planes[__f3d_p+1],__f3d_plane_subtract=__f3d_planes[__f3d_p+2];'+planeBodies.join('else ')+'}}';
-  const artifact=compileNumericKernel(kernelSource,{parameterTypes:['f32[]','f32[]','f64','f64','f64[]','f64','f64[]',...(windowed?['f64','f64']:[])],
+  const artifact=compileNumericKernel(kernelSource,{parameterTypes:['f32[]','f32[]','f64','f64','f64[]','f64','f64[]',...(windowed?['f64','f64','f64','f64']:[])],
     allowMath:true,generalControl:true,maxMemoryPages,maxIterations,sourceName:'f3d:marching-cubes-r186:addBall-batch'});
   return Object.freeze({...artifact,kernelSource,sourceSpan:{start:fn.body.start,end:fn.body.end}});
 }

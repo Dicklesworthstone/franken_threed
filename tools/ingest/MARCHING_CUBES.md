@@ -117,12 +117,19 @@ conditional choice between default colors and a witnessed palette of genuine
 Color objects.
 
 The original scalar expressions still execute as JavaScript into private ball
-records. One source-derived Wasm transaction then performs all balls' radius,
-bounds, field contributions and ordered Float32 stores. The 50-ball case uses
-one field/palette transaction instead of fifty. The public arrays retain their
-identity and are current when the call returns. Source `reset`, plane additions,
-polygonization, attribute versions and publication remain at their original
-boundaries.
+records. Generated Wasm computes the radii, bounds, field contributions and
+ordered Float32 stores, followed by any admitted floor and wall additions.
+When the occupied field and palette fit, the whole batch uses one invocation.
+Otherwise the adapter can stage independent Z slices on the host. Each slice
+keeps the original ball and plane order at every grid point. Only array indices
+are rebased. The radius and distance calculations still use global coordinates.
+The fuel bound includes the outer plane loops repeated across slices.
+
+The host publishes the field and palette together after every slice succeeds.
+The public arrays retain their identity and are current before polygonization.
+The ball-loop diagnostics count completed batches. The underlying kernel
+counters measure individual Wasm invocations and bytes copied across that
+boundary, excluding host staging.
 
 Admission requires the witnessed addon instance and original method, primitive
 numeric captures, intact native Math, plain storage and verified Color and
@@ -139,8 +146,8 @@ signed zeros, memory/fuel refusal and ESM cycles. The production Rollup and full
 application-build tests in `marching_cubes_ball_loop_bundle.test.mjs` cover the
 original H2 functions, all 13 material choices, changed controls and resolution,
 exact OBJ export, relocated output, observer effects and unavailable Wasm.
-These 62 focused checks establish numerical behavior and reduced transaction
-count; browser pixel equivalence and measured hardware speedup remain open.
+These checks cover numerical behavior and transaction counts. Browser pixel
+equivalence and measured hardware speedup remain open.
 
 ## Upstream attribution
 

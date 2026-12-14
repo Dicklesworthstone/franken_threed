@@ -368,14 +368,61 @@ test('the complete application build wires the ball batch through generic numeri
   assert.equal(bounded.wasmCalls,4,bounded.lastFailure);
   assert.equal(bounded.fallbackCalls,0);
   assert.ok(bounded.kernel.memoryBytes<=9*65536);
-  // Restoring the wall forces a larger field starting at zero. A refusal
-  // still leaves the original public methods responsible for every store.
+  // Restoring the wall forces a larger field starting at zero. The wall
+  // must follow the ball contributions in every slice.
   module.update(edge,.5,10,false,true);expected.update(control,.5,10,false,true);
   equal(edge.effect,control.effect);
+  const fused=module.diagnostics(edge.effect);
+  assert.equal(fused.ballLoops.wasmCalls,5,fused.ballLoops.lastFailure);
+  assert.equal(fused.ballLoops.fallbackCalls,0);
+  assert.equal(fused.ballLoops.planes,1);
+  assert.ok(fused.ballLoops.kernel.wasmCalls>bounded.ballLoops.kernel.wasmCalls+1);
+
+  // A getter must observe all ten individual contributions at the original
+  // wall boundary, even though unobserved work now fits in slices.
+  const traces=[[],[]];
+  for(const [i,{effect}] of [edge,control].entries()){
+    const method=effect.addPlaneX;
+    Object.defineProperty(effect,'addPlaneX',{get(){
+      traces[i].push(effect.field.slice());return method;
+    }});
+  }
+  module.update(edge,.5,10,false,true);expected.update(control,.5,10,false,true);
+  equal(edge.effect,control.effect);
+  assert.equal(traces[0].length,1);assert.deepEqual(...traces);
   const wall=module.diagnostics(edge.effect);
   assert.equal(wall.ballLoops.fallbackCalls,1);
   assert.equal(wall.fieldKernels.addBall.wasmCalls,10);
   assert.equal(wall.fieldKernels.addPlaneX.wasmCalls,1);
+
+  // At 52 cubed even one RGB slice plus the whole wall field exceeds
+  // the nine-page heap. Disjoint views of one backing store cannot use
+  // private staging. The balls need source execution, the plane still fits.
+  const wide=module.create(52),wideControl=expected.create(52);
+  module.select(wide,'multiColors');expected.select(wideControl,'multiColors');
+  assert.ok(wide.effect.field.byteLength+12*wide.effect.size2>9*65536);
+  for(const {effect} of [wide,wideControl]){
+    const storage=new ArrayBuffer(effect.field.byteLength+effect.palette.byteLength);
+    effect.field=new Float32Array(storage,0,effect.size3);
+    effect.palette=new Float32Array(storage,effect.field.byteLength);
+  }
+  module.update(wide,.5,10,false,true);expected.update(wideControl,.5,10,false,true);
+  equal(wide.effect,wideControl.effect);
+  const overflow=module.diagnostics(wide.effect);
+  assert.equal(overflow.ballLoops.fallbackCalls,1);
+  assert.equal(overflow.ballLoops.lastFailure,'KERNEL_MEMORY_LIMIT');
+  assert.equal(overflow.fieldKernels.addBall.fallbackCalls,10);
+  assert.equal(overflow.fieldKernels.addPlaneX.wasmCalls,1);
+  for(const {effect} of [wide,wideControl])effect.palette=effect.palette.slice();
+  for(const flags of [[false,true,false],[true,false,false],[false,false,true],[true,true,true]]){
+    module.update(wide,.5,10,...flags);expected.update(wideControl,.5,10,...flags);
+    equal(wide.effect,wideControl.effect);
+  }
+  const recovered=module.diagnostics(wide.effect).ballLoops;
+  assert.equal(recovered.wasmCalls,4,recovered.lastFailure);
+  assert.equal(recovered.fallbackCalls,1);
+  assert.equal(recovered.planes,6);
+  assert.ok(recovered.kernel.memoryBytes<=9*65536);
 
   // The emitted positions and normals alone can exhaust the heap even
   // with vertex colors disabled. Exercise all four H2 attribute layouts.
@@ -389,6 +436,39 @@ test('the complete application build wires the ball batch through generic numeri
   assert.equal(surface.wasmCalls,4,surface.lastFailure);
   assert.equal(surface.fallbackCalls,0);
   assert.ok(surface.kernel.memoryBytes<=9*65536);
+  assert.equal(surface.ballLoops.wasmCalls,4,surface.ballLoops.lastFailure);
+  assert.equal(surface.ballLoops.fallbackCalls,0);
+  assert.equal(surface.fieldKernels.addBall?.wasmCalls??0,0);
+  assert.ok(surface.ballLoops.kernel.memoryBytes<=9*65536);
+  // Offset views, nonempty inputs and untouched tails must survive every
+  // private band, including when several plane methods consume its result.
+  for(const {effect} of [large,original]){
+    effect.reset=()=>{};
+    for(const name of ['field','palette']){
+      const data=new Float32Array(effect[name].length+11);
+      data.fill(-.125);
+      effect[name]=new Float32Array(data.buffer,16,data.length-4);
+    }
+  }
+  module.update(large,.25,10,true,true,true);expected.update(original,.25,10,true,true,true);
+  equal(large.effect,original.effect);
+  const combined=module.diagnostics(large.effect).ballLoops;
+  assert.equal(combined.wasmCalls,5,combined.lastFailure);
+  assert.equal(combined.planes,3);
+  assert.ok(combined.kernel.wasmCalls-surface.ballLoops.kernel.wasmCalls<10);
+
+  // The actual H2 capacity and both GUI maxima. This crosses many slice
+  // boundaries, including slices touched only by the floor and walls.
+  const high=module.create(),highRef=expected.create();
+  for(const app of [high,highRef])
+    app.effect=new app.effect.constructor(100,app.materials.shiny,true,true,100000);
+  module.select(high,'multiColors');expected.select(highRef,'multiColors');
+  module.update(high,.5,50,true,true,true);expected.update(highRef,.5,50,true,true,true);
+  equal(high.effect,highRef.effect);
+  const peak=module.diagnostics(high.effect);
+  assert.equal(peak.ballLoops.wasmCalls,1,peak.ballLoops.lastFailure);
+  assert.equal(peak.wasmCalls,1,peak.lastFailure);
+  assert.ok(peak.ballLoops.kernel.memoryBytes<=9*65536 && peak.kernel.memoryBytes<=9*65536);
 
   // H2's initial resolution and floor. The dense inputs fit nine pages
   // by themselves, but leave too little space for the emitted vertices.

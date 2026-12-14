@@ -602,6 +602,36 @@ function ballWindows(input, balls, count, planes, planeCount, budget) {
     fieldBase,paletteBase
   };
 }
+
+// A point depends only on earlier stores at that same point. Traverse disjoint
+// Z intervals in private storage, preserving ball then plane order at each point.
+function stageBallSlices(kernel,input,windows,balls,count,planes,planeCount,budget) {
+  const {size,size2}=input,points=size*size2;
+  const width=((budget-count*64-planeCount*24)/(16*size2))|0;
+  if(width<1 || !isNumericIntrinsic(copyFloats,'set') ||
+      !isolatedNumericF32View(input.field,points,[input.palette]) ||
+      !isolatedNumericF32View(input.palette,3*points,[input.field]))return null;
+  const first=windows.fieldBase,end=first+apply(viewBytes,windows.field,[])/4;
+  const rgbFirst=windows.paletteBase/3,rgbEnd=rgbFirst+apply(viewBytes,windows.palette,[])/12;
+  const startZ=(first/size2)|0,endZ=((end+size2-1)/size2)|0;
+  // Bound total fuel across invocations, including the outer X/Y plane
+  // loops repeated for each slice. Each innermost cell is still visited once.
+  const passes=((endZ-startZ+width-1)/width)|0;
+  const fuel=count*(points+size2+size+passes)+planeCount*(points+passes*(size2+size+1));
+  if(!passes || fuel>kernel.manifest.maxIterations)return null;
+  const field=new F32(windows.field),palette=new F32(windows.palette);
+  for(let z=startZ;z<endZ;z+=width){
+    const stop=z+width<endZ?z+width:endZ;
+    const lo=z===startZ?first:z*size2,hi=stop===endZ?end:stop*size2;
+    const values=numericF32Window(field,lo-first,hi-first);
+    // A wall can extend past the balls. No palette bytes are needed there.
+    const a=lo>rgbFirst?lo:rgbFirst,b=hi<rgbEnd?hi:rgbEnd;
+    const rgb=a<b?numericF32Window(palette,3*(a-rgbFirst),3*(b-rgbFirst)):empty;
+    kernel.run(values,rgb,size,size2,balls,count,planes,lo,3*a,z,stop);
+  }
+  return {field,palette};
+}
+
 /** Every preparation expression is compiler-checked scalar arithmetic over
  * numeric lexical captures and intact native Math. No field read, callback,
  * getter or application helper can observe the deferred per-ball writes. */
@@ -624,7 +654,7 @@ export function tryMarchingCubesBallLoop(token,object,values,palette) {
     if(flag)planeCount++;
   }
   if(count===0)return planeCount?fallback('MARCHING_CUBES_EMPTY_BALL_LOOP'):true;
-  const record=owner.record.balls;let kernel,input;
+  const record=owner.record.balls;let kernel,input,windows,staged;
   try {
     if(!ballPlatform(recipe))return fallback('MARCHING_CUBES_BALL_PLATFORM');
     const planes=new F64(planeCount*3);
@@ -640,9 +670,21 @@ export function tryMarchingCubesBallLoop(token,object,values,palette) {
     if(!initialized&&!(input=ballInput(owner,object,palette,planes,planeCount)))return fallback('MARCHING_CUBES_BALL_GUARD');
     const balls=new F64(count*8);
     if(!recipe.prepare(balls,values,input.colors,input.colorCount))return fallback('MARCHING_CUBES_BALL_PREPARATION');
-    const windows=ballWindows(input,balls,count,planes,planeCount,owner.record.byteBudget);
-    kernel.run(windows.field,windows.palette,input.size,input.size2,balls,count,planes,windows.fieldBase,windows.paletteBase);
+    const budget=owner.record.byteBudget;
+    windows=ballWindows(input,balls,count,planes,planeCount,budget);
+    const bytes=apply(viewBytes,windows.field,[])+apply(viewBytes,windows.palette,[]);
+    if(budget && bytes+(bytes%8)+count*64+planeCount*24>budget){
+      staged=stageBallSlices(kernel,input,windows,balls,count,planes,planeCount,budget);
+      if(!staged)return fallback('KERNEL_MEMORY_LIMIT');
+    }else{
+      kernel.run(windows.field,windows.palette,input.size,input.size2,balls,count,planes,
+        windows.fieldBase,windows.paletteBase,0,input.size);
+    }
   }catch{return fallback(kernel?.diagnostics.lastGuardFailure??'MARCHING_CUBES_BALL_EXECUTION');}
+  if(staged){
+    apply(copyFloats,windows.field,[staged.field]);
+    apply(copyFloats,windows.palette,[staged.palette]);
+  }
   // Publication is complete; no fallback or source callbacks occur below.
   stats.wasmCalls++;stats.balls+=count;stats.planes+=planeCount;stats.lastFailure=null;return true;
 }
