@@ -1167,7 +1167,8 @@ export async function createGpuThreeScene(device,scene,{
       if(programDepthMode())return programDescription(m,topology,object);
       if(programTransmissionMode)return programDescription(m,topology,object);
       // Shader hooks (onBeforeCompile/onBeforeRender) need the material's own program.
-      if(programDeformed.has(object)||programHooked.has(object)||programGeometries_.has(object.geometry)||
+      if(programDeformed.has(object)||programHooked.has(object)||
+        programGeometries_.has(object.geometry)||programGeometries_.has(fixedGeometry(object)?.geometry??executionGeometry(object.geometry))||
         wireframeMaterial(m)&&(object.isInstancedMesh||hasThreeDeformation(object))||
         m.onBeforeCompile!==three.Material.prototype.onBeforeCompile||m.onBeforeRender!==three.Material.prototype.onBeforeRender)return programDescription(m,topology,object);
       // Program shadow maps are only read by programs: every receiver draws one.
@@ -1508,7 +1509,7 @@ export async function createGpuThreeScene(device,scene,{
         for(const desc of get(m,t,object)){
           if(desc.program){out.push({key:itemKey,geometry,instanceSource:null,instanceSignature:null,deformationSource:null,material:m,desc,programSource:programSource(object,wire)});continue;}
           if(textureTransforms)uvApi.checkThreeMapChannels(g,desc.options.mapChannels);
-          out.push({key:itemKey,geometry,instanceSource,instanceSignature,deformationSource,material:m,desc});
+          out.push({key:itemKey,geometry,objectGeometry:object.geometry,instanceSource,instanceSignature,deformationSource,material:m,desc});
           if(out.length>maxBindings||usedGeometry.size>maxGeometries||usedInstances.size>maxInstanceMeshes)fail('LIMIT','Source geometry/material binding capacity exceeded');
         }
       }
@@ -1746,7 +1747,7 @@ export async function createGpuThreeScene(device,scene,{
               // extra lineDistance attribute) is drawn by its programs, which
               // bind attributes by name and ignore the rest, as GL does.
               if(error?.code!=='GEOMETRY_GPU_SHAPE'||!programRoute()||!programCapable(item.material))throw error;
-              programGeometries_.add(item.geometry);
+              programGeometries_.add(item.geometry);if(item.objectGeometry)programGeometries_.add(item.objectGeometry);
               fail('DEFORMATION_ROUTE','A geometry moved to its ShaderLib programs');
             }
             geometries.set(item.geometry,held(geometryAccount,gpu));added.push(item.geometry);
