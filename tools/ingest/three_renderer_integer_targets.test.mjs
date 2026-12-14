@@ -7,7 +7,7 @@ import * as T from '../../upstream/three.js/build/three.webgpu.js';
 import {createWebGPURendererClass} from './three_renderer.mjs';
 import {createThreeRenderTargets, inspectThreeRenderTarget} from './three_render_targets.mjs';
 import {createGpuRenderTarget, inspectGpuRenderTargetColors} from './gpu_render_target.mjs';
-import {mrtTransferDevice, deferred} from './fixtures/mrt_transfer_fixture.mjs';
+import {mrtTransferDevice, deferred, sourceRows} from './fixtures/mrt_transfer_fixture.mjs';
 import {transferDevice} from './fixtures/target_transfer_fixture.mjs';
 
 const profiles = [
@@ -83,8 +83,8 @@ for (const profile of profiles)
     data.fill(37); assert.equal(f.calls.textures.length, 0); f.ready();
     await Promise.all([write, copy, overwrite]);
     const pixels = await read;
-    assert.ok(pixels instanceof Type); assert.deepEqual(pixels, expected);
-    assert.deepEqual(await r.readRenderTargetPixelsAsync(destination, 0, 0, 4, 3), later);
+    assert.ok(pixels instanceof Type); assert.deepEqual(pixels, sourceRows(expected, 3));
+    assert.deepEqual(await r.readRenderTargetPixelsAsync(destination, 0, 0, 4, 3), sourceRows(later, 3));
     assert.equal(f.copies[0].source.texture.format, format); assert.equal(f.copies[0].destination.texture.format, format);
     const backing = new Type(expected.length + 4).fill(39), output = backing.subarray(1);
     assert.equal(await r.readRenderTargetMipPixelsAsync(source, 0, {output}), output);

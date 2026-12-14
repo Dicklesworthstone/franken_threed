@@ -2396,7 +2396,8 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
   // Native Renderer.resetState delegates to its WebGPU backend; the legacy
   // WebGL method exposes an actual GL state-cache boundary and must retain
   // that renderer. Do not discharge a mixed or unproved receiver by name.
-  const nativeMethods = new Set(["resetState", "getColorBufferType", "compileComputeAsync", "getArrayBufferAsync", "resolveTimestampsAsync"]);
+  const nativeMethods = new Set(["resetState", "getColorBufferType", "compileComputeAsync", "getArrayBufferAsync",
+    "copyStorageBufferToRenderTargetAsync", "resolveTimestampsAsync"]);
   const admittedRendererMethod = (receiver, name) => publicMethods.has(name) ||
     nativeMethods.has(name) && closedConsumerValue(receiver, WEBGPU);
   const hasRenderer = nodes.some(node => node.type === "NewExpression" && kind(node) & RENDERER);

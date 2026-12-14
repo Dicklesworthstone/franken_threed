@@ -31,6 +31,25 @@ test('texture initialization and its retained async alias admit native renderer 
   }
 });
 
+test("storage-to-target copies require an unmodified WebGPU renderer", () => {
+  const contract = {bindings: new Map([['WebGPURenderer', 'webgpu'], ['WebGLRenderer', 'webgl']])};
+  const check = (body, imports = contract) => analyzeModuleAst(`import {WebGPURenderer} from 'three/webgpu';
+    import {WebGLRenderer} from 'three';
+    const renderer = new WebGPURenderer();
+    ${body}`, moduleUrl, {}, imports);
+  const call = 'renderer.copyStorageBufferToRenderTargetAsync(data, target)';
+  assert.equal(decision(check(call, null)).route, 'exact-backend');
+  const accepted = check(`const copied = ${call}; await renderer.renderAsync(scene, camera); await copied;`);
+  assert.deepEqual(accepted.routingFacts.escapes, []);
+  assert.equal(decision(accepted).route, 'general-webgpu');
+  for (const body of [
+    `renderer.copyStorageBufferToRenderTargetAsync = custom; ${call}`,
+    `const other = flag ? renderer : new WebGLRenderer(); other.copyStorageBufferToRenderTargetAsync(data, target)`,
+    `unknown(renderer); ${call}`,
+    `renderer.getContext(); ${call}`,
+  ]) assert.equal(decision(check(body)).route, 'exact-backend', body);
+});
+
 test("computed and optional native-context calls retain exact renderer ownership", () => {
   for (const constructor of ["WebGPURenderer", "WebGLRenderer"]) {
     for (const body of [

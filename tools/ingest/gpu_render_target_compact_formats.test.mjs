@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {createGpuRenderTarget, inspectGpuRenderTargetColors} from './gpu_render_target.mjs';
 import {transferDevice, deferred} from './fixtures/target_transfer_fixture.mjs';
+import {sourceRows} from './fixtures/mrt_transfer_fixture.mjs';
 import * as T from '../../upstream/three.js/build/three.webgpu.js';
 import {createWebGPURendererClass} from './three_renderer.mjs';
 import {inspectThreeRenderTarget} from './three_render_targets.mjs';
@@ -42,7 +43,7 @@ for (const [format, Type, components = 1] of allFormats) test(`${format}: public
   const read = renderer.readRenderTargetPixelsAsync(destination, 0, 0, 5, 4);
   input.fill(0); gate.resolve();
   await Promise.all([write, copy]);
-  const actual = await read; assert.ok(actual instanceof Type); assert.deepEqual(actual, expected);
+  const actual = await read; assert.ok(actual instanceof Type); assert.deepEqual(actual, sourceRows(expected, 4));
   assert.equal(f.calls.colorCopies[0].source.texture.format, format);
   const backing = new Type(expected.length + 3).fill(39), output = backing.subarray(1);
   assert.equal(await renderer.readRenderTargetMipPixelsAsync(destination, 0, {output}), output);

@@ -90,7 +90,8 @@ test('draw/readback/draw copies the first version and never waits for mapping to
   let settled = false; read.then(() => { settled = true; });
   f.r.render(scene('second', 22), new Camera()); await flush(f.r);
   assert.deepEqual(f.draws.map(x => x.scene), ['first', 'second']); assert.equal(f.copies.length, 1); assert.equal(settled, false, 'mapping is still pending');
-  gate.resolve(); const data = await read; assert.equal(data.length, 16); assert.ok(data.every(x => x === 11)); f.r.dispose();
+  gate.resolve(); const data = await read; assert.equal(data.length, 256 + 8);
+  assert.ok(data.subarray(0, 8).every(x => x === 11)); assert.ok(data.subarray(256).every(x => x === 11)); f.r.dispose();
 });
 
 test('WebGL readback uses caller buffer and bottom-left coordinates without rebinding the target', async () => {

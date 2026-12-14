@@ -5,7 +5,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as T from '../../upstream/three.js/build/three.webgpu.js';
 import {createWebGPURendererClass, createWebGLRendererClass} from './three_renderer.mjs';
-import {mrtTransferDevice, deferred, bytes, layouts} from './fixtures/mrt_transfer_fixture.mjs';
+import {mrtTransferDevice, deferred, bytes, layouts, sourceRows} from './fixtures/mrt_transfer_fixture.mjs';
 
 function fixture(t, {gl = false, maxTransfers, maxTransferBytes} = {}) {
   const f = mrtTransferDevice(), init = deferred();
@@ -205,11 +205,11 @@ test('native public readback reads all six source cube faces and defaults to +X'
     const data = payload('rgba8unorm', 16, face * 31);
     await r.writeRenderTargetPixelsAsync(source, data, {face});
     r.setRenderTarget(source, 5 - face);
-    assert.deepEqual(await r.readRenderTargetPixelsAsync(source, 0, 0, 4, 4, 0, face), data);
+    assert.deepEqual(await r.readRenderTargetPixelsAsync(source, 0, 0, 4, 4, 0, face), sourceRows(data, 4));
     assert.equal(f.reads.at(-1).source.origin.z, face);
     assert.equal(r._activeCubeFace, 5 - face, 'readback never changes render selection');
   }
-  assert.deepEqual(await r.readRenderTargetPixelsAsync(source, 0, 0, 4, 4), payload('rgba8unorm', 16, 0));
+  assert.deepEqual(await r.readRenderTargetPixelsAsync(source, 0, 0, 4, 4), sourceRows(payload('rgba8unorm', 16, 0), 4));
   assert.equal(source.texture.renderTarget, null, 'retain the pinned cube texture ownership');
 });
 
@@ -221,7 +221,8 @@ for (const format of ['rgba8unorm', 'rgba8unorm-srgb', 'rgba16float', 'r32float'
     const result = gl ? await r.readRenderTargetPixelsAsync(source, 0, 0, 4, 3, output, undefined, 1)
       : await r.readRenderTargetPixelsAsync(source, 0, 0, 4, 3, 1);
     assert.ok(result instanceof Type);
-    assert.deepEqual(bytes(result).subarray(0, data.byteLength), bytes(data));
+    if (gl) assert.deepEqual(bytes(result).subarray(0, data.byteLength), bytes(data));
+    else assert.deepEqual(bytes(result), bytes(sourceRows(data, 3)));
     assert.equal(f.reads.at(-1).source.texture.format, format);
     if (gl) { assert.equal(result, output); assert.ok(output.subarray(data.length).every(value => value === 11)); }
     assert.equal(r.getRenderTarget(), null);
@@ -252,8 +253,8 @@ test('public cube reads keep FIFO byte history while delayed mapping does not bl
   assert.equal(r._pending.length, 0);
   let complete = false; read.then(() => { complete = true; });
   await new Promise(resolve => setImmediate(resolve)); assert.equal(complete, false);
-  mapping.resolve(); assert.deepEqual(await read, before);
-  assert.deepEqual(await r.readRenderTargetPixelsAsync(source, 0, 0, 4, 4, 0, 2), after);
+  mapping.resolve(); assert.deepEqual(await read, sourceRows(before, 4));
+  assert.deepEqual(await r.readRenderTargetPixelsAsync(source, 0, 0, 4, 4, 0, 2), sourceRows(after, 4));
   assert.equal(r._activeCubeFace, 4);
 });
 
@@ -354,14 +355,35 @@ test('explicit caller cancellation after mapping also prevents output publicatio
   f.controls.completion.resolve();
 });
 
+test('WebGPU reads preserve the r186 row stride across a 256-byte boundary', async t => {
+  const f = fixture(t), source = new T.RenderTarget(65, 3, textureOptions);
+  await f.ready();
+  const data = payload('rgba8unorm', 65 * 3);
+  await f.r.writeRenderTargetPixelsAsync(source, data);
+  const result = await f.r.readRenderTargetPixelsAsync(source, 0, 0, 65, 3);
+  const expected = new Uint8Array(2 * 512 + 260);
+  for (let row = 0; row < 3; row++) expected.set(data.subarray(row * 260, (row + 1) * 260), row * 512);
+  assert.deepEqual(result, expected);
+  assert.deepEqual(await f.r.readRenderTargetMipPixelsAsync(source, 0), data);
+});
+
+test('a packed-only budget rejects the larger public WebGPU result before allocating', async t => {
+  const f = fixture(t, {maxTransferBytes: 16}), source = target(['rgba8unorm']);
+  await f.ready();
+  await assert.rejects(f.r.readRenderTargetPixelsAsync(source, 0, 0, 2, 2), {code: 'F3D_RENDERER_LIMIT'});
+  assert.equal(f.calls.buffers.length, 0);
+  assert.equal(f.r._transfers.allocatedBytes, 0);
+  assert.equal((await f.r.readRenderTargetMipPixelsAsync(source, 0, {width: 2, height: 2})).length, 16);
+});
+
 test('private mapped output remains charged until publication or cancellation', async t => {
-  const f = fixture(t, {maxTransferBytes: 16}), r = f.r, source = target(['rgba8unorm']); await f.ready();
+  const f = fixture(t, {maxTransferBytes: 264}), r = f.r, source = target(['rgba8unorm']); await f.ready();
   f.controls.completion = deferred();
   const read = r.readRenderTargetPixelsAsync(source, 0, 0, 2, 2);
   await new Promise(resolve => setImmediate(resolve));
-  assert.equal(f.calls.buffers[0].destroyed, 1); assert.equal(r._transfers.allocatedBytes, 16);
+  assert.equal(f.calls.buffers[0].destroyed, 1); assert.equal(r._transfers.allocatedBytes, 264);
   await assert.rejects(r.readRenderTargetPixelsAsync(source, 0, 0, 1, 1), {code: 'F3D_RENDERER_LIMIT'});
-  f.controls.completion.resolve(); assert.equal((await read).length, 16);
+  f.controls.completion.resolve(); assert.equal((await read).length, 264);
   assert.equal(r._transfers.allocatedBytes, 0);
   assert.equal((await r.readRenderTargetPixelsAsync(source, 0, 0, 1, 1)).length, 4);
 });

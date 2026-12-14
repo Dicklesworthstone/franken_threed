@@ -26,7 +26,7 @@
  */
 import {inspectGpuTargetWrite, inspectGpuTargetCopy, gpuTargetColorFormat, gpuTargetCopyOverlaps} from './gpu_target_transfer.mjs';
 import {inspectGpuDepthCopy} from './gpu_depth_transfer.mjs';
-import {GpuTargetReadbackError} from './gpu_target_readback.mjs';
+import {GpuTargetReadbackError, webGPUReadbackBytes} from './gpu_target_readback.mjs';
 import {assertThreeNativeTextureWrite} from './three_node_shadows.mjs';
 
 export function createThreeRendererTransfers(renderer, ErrorType, {
@@ -178,7 +178,7 @@ export function createThreeRendererTransfers(renderer, ErrorType, {
     // owner even when their prototype method prevents instance installation.
     copyTexture(...args) { return copyTexture(...args); },
     readPixels(target, supplied = {}) {
-      try { return readPixels(target, supplied); }
+      try { return readPixels(target, supplied, {sourceLayout: renderer._bottomLeftOrigin !== true}); }
       catch (error) { return Promise.reject(error); }
     },
     writePixels(target, data, supplied = {}) {
@@ -314,7 +314,7 @@ export function createThreeRendererTransfers(renderer, ErrorType, {
     return copyColor(source.renderTarget, destination.renderTarget,
       {...value, width: plan.size.width, height: plan.size.height}, generateMipmaps);
   }
-  function readPixels(target, supplied = {}, mipLevel = 0, depth = false) {
+  function readPixels(target, supplied, {mipLevel = 0, depth = false, sourceLayout = false}) {
     live();
     const {value, signal} = options(supplied), entry = transferEntry(target);
     const allowed = ['x', 'y', 'width', 'height', 'face', 'flipY', 'output', 'maxBytes', 'maxInFlightBytes',
@@ -357,7 +357,9 @@ export function createThreeRendererTransfers(renderer, ErrorType, {
       : format.endsWith('32sint') ? Int32Array : format.endsWith('32uint') || format === 'rg11b10ufloat' ? Uint32Array : Uint8Array;
     const components = depth || ['r16float', 'r32float', 'r32sint', 'r32uint', 'r8unorm', 'rg11b10ufloat'].includes(format) ? 1
       : ['rg16float', 'rg32float', 'rg32sint', 'rg32uint'].includes(format) ? 2 : 4;
-    const elements = width * height * components, bytes = elements * Type.BYTES_PER_ELEMENT, output = value.output;
+    const elements = width * height * components, output = value.output;
+    const bytes = sourceLayout ? webGPUReadbackBytes(width * components * Type.BYTES_PER_ELEMENT, height)
+      : elements * Type.BYTES_PER_ELEMENT;
     if (!Number.isSafeInteger(elements) || !Number.isSafeInteger(bytes))
       throw new GpuTargetReadbackError('BUDGET', 'Readback output exceeds safe integer precision');
     const validateOutput = () => {
@@ -369,7 +371,7 @@ export function createThreeRendererTransfers(renderer, ErrorType, {
     return schedule([entry], signal, bytes, combinedSignal => () => {
       renderer._targets.ensure(entry);
       return depth ? entry.storage.readDepthPixels({...captured, signal: combinedSignal})
-        : entry.storage.readPixels({...captured, signal: combinedSignal});
+        : entry.storage.readPixels({...captured, sourceLayout, signal: combinedSignal});
     }, true, output === undefined ? null : result => {
       // A caller may detach or resize its buffer while the copy is pending.
       validateOutput();
@@ -390,8 +392,8 @@ export function createThreeRendererTransfers(renderer, ErrorType, {
     copyTextureToTexture(...args) { copyTexture(...args).catch(deferred); },
     copyTextureToTextureAsync: promised(copyTexture),
     copyRenderTargetDepthPixelsAsync: api.copyDepth,
-    readRenderTargetMipPixelsAsync: promised((target, mipLevel = 0, supplied = {}) => readPixels(target, supplied, mipLevel)),
-    readRenderTargetDepthPixelsAsync: promised((target, supplied = {}) => readPixels(target, supplied, 0, true)),
+    readRenderTargetMipPixelsAsync: promised((target, mipLevel = 0, supplied = {}) => readPixels(target, supplied, {mipLevel})),
+    readRenderTargetDepthPixelsAsync: promised((target, supplied = {}) => readPixels(target, supplied, {depth: true})),
   };
   for (const [name, method] of Object.entries(methods))
     if (typeof renderer[name] !== 'function') renderer[name] = method;

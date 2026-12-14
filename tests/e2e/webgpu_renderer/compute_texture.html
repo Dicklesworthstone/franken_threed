@@ -33,7 +33,7 @@ try {
   await renderer.waitForGPU();
   const pixels = await renderer.readRenderTargetPixelsAsync(target, 0, 0, 2, 2);
   const expected = [255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255];
-  if (pixels.length !== expected.length || expected.some((value, i) => pixels[i] !== value))
+  if (pixels.length !== 256 + 8 || expected.some((value, i) => pixels[i < 8 ? i : 256 + i - 8] !== value))
     throw new Error(`GPU-produced texture differs: ${Array.from(pixels)}`);
   if (data.array.some(value => value !== 0)) throw new Error('The copy must not read GPU results into the CPU source array');
   state.checks.push('GPU kernel populated a normal RenderTarget without CPU readback',

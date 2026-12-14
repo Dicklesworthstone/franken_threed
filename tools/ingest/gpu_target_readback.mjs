@@ -1,5 +1,6 @@
 /** Queue-ordered color readback. The texture copy is submitted synchronously;
- * mapping and captured producer validation wait. Returned rows exclude WebGPU's 256-byte padding.
+ * mapping and captured producer validation wait. Explicit reads pack rows.
+ * Public WebGPU reads keep the source byte layout through the last texel.
  * mipLevel selects an allocated color mip; bounds and omitted extents are local
  * to that mip, including NPOT and 1D tails. No implicit downsampling is performed.
  * BGRA targets return RGBA bytes; float32 targets preserve full precision and
@@ -85,7 +86,12 @@ function reserve(state, bytes, limit) {
   };
 }
 
-export async function readGpuTargetPixels(session, {x = 0, y = 0, width, height, mipLevel = 0, colorIndex = 0, face, flipY = false, output,
+// r186 WebGPUTextureUtils.copyTextureToBuffer returns the raw mapped span.
+export function webGPUReadbackBytes(rowBytes, height) {
+  return height === 0 ? 0 : (height - 1) * Math.ceil(rowBytes / 256) * 256 + rowBytes;
+}
+
+export async function readGpuTargetPixels(session, {x = 0, y = 0, width, height, mipLevel = 0, colorIndex = 0, face, flipY = false, output, sourceLayout = false,
   signal, maxBytes = 64 * 1024 * 1024, maxInFlightBytes = 128 * 1024 * 1024} = {}) {
   if (!session || typeof session.withTexture !== 'function') fail('SOURCE', 'Expected an offscreen session');
   if (session.disposed || session.failed) fail('SOURCE', 'Offscreen session is no longer usable');
@@ -118,10 +124,13 @@ export async function readGpuTargetPixels(session, {x = 0, y = 0, width, height,
   if (!layout) fail('FORMAT', 'Readback requires supported normalized, floating-point or 32-bit integer color storage');
   const [Type, components, bgra] = layout;
   const rowBytes = width * components * Type.BYTES_PER_ELEMENT, bytesPerRow = Math.ceil(rowBytes / 256) * 256;
-  const size = bytesPerRow * height, elements = width * height * components;
-  const packedBytes = elements * Type.BYTES_PER_ELEMENT, device = session.device;
+  if (sourceLayout && (flipY || output !== undefined)) fail('OPTIONS', 'Raw WebGPU reads require native orientation and a new result');
+  const elements = width * height * components;
+  const resultBytes = sourceLayout ? webGPUReadbackBytes(rowBytes, height) : elements * Type.BYTES_PER_ELEMENT;
+  // The mapped range must be word-aligned even for narrow R8 or R16 rows.
+  const size = sourceLayout ? Math.ceil(resultBytes / 4) * 4 : bytesPerRow * height, device = session.device;
   if (!device || typeof device.createBuffer !== 'function') fail('SOURCE', 'Expected a session device');
-  if (![size, packedBytes, bytesPerRow].every(Number.isSafeInteger) || size > maxBytes ||
+  if (![size, resultBytes, bytesPerRow].every(Number.isSafeInteger) || size > maxBytes ||
       (device.limits?.maxBufferSize !== undefined && size > device.limits.maxBufferSize))
     fail('BUDGET', 'Padded readback exceeds the byte budget or device buffer limit');
   if (output !== undefined && (!(output instanceof Type) || output.length < elements))
@@ -134,7 +143,7 @@ export async function readGpuTargetPixels(session, {x = 0, y = 0, width, height,
   checkAbort();
   if (width === 0 || height === 0) return output ?? new Type(0);
   const state = deviceState(device);
-  const charged = size + (output === undefined ? packedBytes : 0);
+  const charged = size + (output === undefined ? resultBytes : 0);
   if (!Number.isSafeInteger(charged)) fail('BUDGET', 'Readback allocation exceeds safe integer precision');
   const release = reserve(state, charged, maxInFlightBytes);
   let buffer = null, rejectStopped;
@@ -144,7 +153,7 @@ export async function readGpuTargetPixels(session, {x = 0, y = 0, width, height,
   try {
     signal?.addEventListener('abort', abort, {once: true});
     checkAbort();
-    const result = output ?? new Type(elements);
+    const result = output ?? new Type(resultBytes / Type.BYTES_PER_ELEMENT);
     let validation, error;
     session.withTexture(texture => {
       if (colorIndex !== 0 && texture.format !== format)
@@ -173,7 +182,11 @@ export async function readGpuTargetPixels(session, {x = 0, y = 0, width, height,
     if (state.error) throw state.error;
     const mapped = new Uint8Array(buffer.getMappedRange());
     if (mapped.byteLength < size) fail('GPU', 'Mapped readback buffer is smaller than the submitted copy');
-    const destination = new Uint8Array(result.buffer, result.byteOffset, packedBytes);
+    const destination = new Uint8Array(result.buffer, result.byteOffset, resultBytes);
+    if (sourceLayout) {
+      destination.set(mapped.subarray(0, resultBytes));
+      return result;
+    }
     for (let row = 0; row < height; row++) {
       const sourceRow = flipY ? height - row - 1 : row;
       const source = mapped.subarray(sourceRow * bytesPerRow, sourceRow * bytesPerRow + rowBytes);

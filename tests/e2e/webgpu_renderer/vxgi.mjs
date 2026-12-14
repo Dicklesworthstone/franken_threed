@@ -48,7 +48,7 @@ const server = http.createServer(async (request, response) => {
     const pathname = new URL(request.url, 'http://localhost').pathname;
     if (pathname === '/') {
       response.setHeader('Content-Type', 'text/html');
-      response.end('<!doctype html><script type="importmap">' + JSON.stringify({imports}) + '</script>');
+      response.end('<!doctype html><link rel="icon" href="data:,"><script type="importmap">' + JSON.stringify({imports}) + '</script>');
       return;
     }
     const filename = path.resolve(repo, '.' + decodeURIComponent(pathname));
@@ -136,8 +136,8 @@ async function capture(mode, temporal) {
         const read = async (target, index, channels, bytes) => {
           const raw = await renderer.readRenderTargetPixelsAsync(target, 0, 0, target.width, target.height, index);
           if (!(raw instanceof (bytes === 2 ? Uint16Array : Uint8Array))) throw Error('Unexpected readback element type');
-          // Source public readback retains 256-byte row padding; native readback is tight.
-          const row = mode === 'source' ? Math.ceil(target.width * channels * bytes / 256) * 256 / bytes : target.width * channels;
+          const row = Math.ceil(target.width * channels * bytes / 256) * 256 / bytes;
+          if (raw.length !== (target.height - 1) * row + target.width * channels) throw Error('Unexpected readback row layout');
           const values = [];
           for (let y = 0; y < target.height; y++) values.push(...raw.subarray(y * row, y * row + target.width * channels));
           return values;

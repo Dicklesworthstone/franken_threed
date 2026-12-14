@@ -12,6 +12,15 @@ export const layouts = new Map([
   ['r32sint', [Int32Array, 1]], ['rg32sint', [Int32Array, 2]], ['rgba32sint', [Int32Array, 4]],
 ]);
 export const bytes = data => new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+// These fixtures use rows no wider than one WebGPU copy alignment unit.
+// Include the gaps between rows but stop on the last component of the image.
+export function sourceRows(packed, height) {
+  const row = packed.byteLength / height;
+  assert.ok(row <= 256 && Number.isInteger(row));
+  const expected = new Uint8Array((height - 1) * 256 + row);
+  for (let y = 0; y < height; y++) expected.set(bytes(packed).subarray(y * row, (y + 1) * row), y * 256);
+  return new packed.constructor(expected.buffer);
+}
 export function mrtTransferDevice() {
   const f = gpuPostprocessFixture(), uploads = [], copies = [], reads = [];
   Object.assign(f.device.limits, {maxTextureArrayLayers: 256, maxColorAttachments: 8,

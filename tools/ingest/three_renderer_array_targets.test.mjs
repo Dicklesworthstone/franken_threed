@@ -247,7 +247,7 @@ test('public array copy and source-shaped readback preserve selected layers acro
   const read = f.renderer.readRenderTargetPixelsAsync(destination, 0, 0, 2, 2, 0, 1);
   options.sourceFace = 0; options.face = 0; f.renderer.setRenderTarget(source, 0);
   await copy; const output = await read; await f.renderer.waitForGPU();
-  assert.equal(output.length, 16, 'readback exposes one selected color layer');
+  assert.equal(output.length, 256 + 8, 'one selected color layer with two rows and no trailing padding');
   assert.equal(f.copies.length, 1); assert.equal(f.reads.length, 1);
   assert.deepEqual([f.copies[0].source.origin.z, f.copies[0].destination.origin.z, f.reads[0].source.origin.z], [2, 1, 1]);
   assert.equal(f.reads[0].source.texture, f.copies[0].destination.texture);
