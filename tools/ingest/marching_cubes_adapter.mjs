@@ -20,6 +20,7 @@ apply(setAdd,materialPrototypes,[Object.prototype]);
 const isInteger=Number.isInteger, U8=Uint8Array, decode=globalThis.atob, charCodeAt=String.prototype.charCodeAt;
 const sliceString=String.prototype.slice;
 const F32=Float32Array,empty=new F32(0);
+const viewBytes=descriptor(prototype(F32.prototype),'byteLength').get;
 const I32=Int32Array,BufferType=ArrayBuffer,isView=ArrayBuffer.isView,noCells=new I32(0);
 // The polygonizer never reads these attributes. It writes every component
 // of each emitted vertex and returns the vertex count. Disabled attributes
@@ -87,7 +88,7 @@ function flatShading(material) {
 export function createMarchingCubesDispatch(base64,edgeTable,triTable,maxMemoryPages=0) {
   if (typeof base64!=='string' || base64.length>1024*1024) throw new TypeError('Expected bounded compiled Wasm');
   const token=Object.freeze({});
-  dispatches.set(token,{base64,edgeTable,triTable,byteBudget:maxMemoryPages*65536,surface:null,
+  dispatches.set(token,{base64,edgeTable,triTable,byteBudget:maxMemoryPages*65536,surface:null,touches:null,
     resultPrefixWidths:vertexWidths,attempted:false,kernel:null,initializationFailure:null});
   return token;
 }
@@ -166,35 +167,51 @@ function publishEdgeColors(edges,field,palette,isolation,colors,origin) {
   }
 }
 
-// If the mandatory dense inputs alone exceed the Wasm budget, try the
-// reset-cache case. Any nonzero or NaN X sentinel retains the original cache
-// path. Untouched Y/Z values and caller-owned tails must remain bit-identical.
-function compactNormalCache(record,input,edges,edgePositions,edgeNormals,edgeColors) {
-  const v=input.values,points=v.size3;
-  const inputBytes=points*(edges?4:16);
-  if(!record.byteBudget || inputBytes+points*12<=record.byteBudget || inputBytes>=record.byteBudget)return null;
-  const others=[v.normal_cache,v.palette,v.positionArray,v.normalArray,input.uvs,input.colors,
-    edgePositions,edgeNormals,edgeColors,record.edgeTable,record.triTable];
-  if(!isolatedNumericF32View(v.field,points,others))return null;
-  others[0]=v.field;
-  if(!isolatedNumericF32View(v.normal_cache,points*3,others))return null;
-  for(let i=0;i<points*3;i+=3)if(v.normal_cache[i]!==0)return null;
-  // Each 16-bit integer is exactly representable in the existing Float32 ABI.
-  // Fresh zero bits refer to this invocation only, including after a trap.
-  return new F32(6+((points+15)>>>4));
+// The dense field and cache can fit while leaving too little room for the
+// generated vertices. Keep the ordinary cache when the full layout fits.
+// Inspect native slots only: public views can shadow byteLength with getters.
+function compactNormalCache(record,input,volume,edgePositions,edgeNormals,edgeColors,cells) {
+  const v=input.values,{field,cache,palette,points}=volume;
+  if(!points || points*(palette===empty?4:16)>=record.byteBudget || !isView(field))return null;
+  const views=[cache,palette,v.positionArray,v.normalArray,input.uvs,input.colors,
+    edgePositions,edgeNormals,edgeColors,record.edgeTable,record.triTable,cells];
+  let bytes=apply(viewBytes,field,[]);
+  if(bytes>=record.byteBudget)return null;
+  for(let i=0;i<views.length;i++){
+    if(!isView(views[i]))return null;
+    bytes+=apply(viewBytes,views[i],[]);
+  }
+  if(bytes<=record.byteBudget)return null;
+  // A cropped volume already passed the alias guards on its FULL views.
+  // The compact cache is private, so perform those checks here otherwise.
+  if(field===v.field){
+    if(!isolatedNumericF32View(field,points,views))return null;
+    views[0]=field;
+    if(!isolatedNumericF32View(cache,points*3,views))return null;
+  }
+  // Nonzero and NaN X sentinels carry live gradients. Preserve those and
+  // every untouched Y/Z lane, including after a previous failed invocation.
+  for(let i=0;i<points*3;i+=3)if(cache[i]!==0)return null;
+  // Each 16-bit integer is exactly representable in the Float32 ABI. Clear
+  // the private mask before reuse, including after a failed transaction.
+  const length=6+((points+15)>>>4);
+  if(record.touches && apply(viewBytes,record.touches,[])===4*length &&
+      tryZeroNumericF32Ranges([{view:record.touches,count:length,stride:1}]))return record.touches;
+  record.touches=new F32(length);
+  return record.touches;
 }
 
-function publishNormalCache(touches,v) {
-  const {field,normal_cache,yd,zd}=v;
-  const end=6+((v.size3+15)>>>4);
+function publishNormalCache(touches,{field,cache,points},{yd,zd}) {
+  // The kernel records local indices. Both views have the same grid origin.
+  const end=6+((points+15)>>>4);
   for(let word=6;word<end;word++){
     let bits=touches[word],point=(word-6)*16;
     while(bits){
       if(bits&1){
         const at=point*3;
-        normal_cache[at]=field[point-1]-field[point+1];
-        normal_cache[at+1]=field[point-yd]-field[point+yd];
-        normal_cache[at+2]=field[point-zd]-field[point+zd];
+        cache[at]=field[point-1]-field[point+1];
+        cache[at+1]=field[point-yd]-field[point+yd];
+        cache[at+2]=field[point-zd]-field[point+zd];
       }
       bits>>>=1;
       point++;
@@ -274,7 +291,7 @@ function surfaceWindow(record,input,edges,edgePositions,edgeNormals,edgeColors) 
   if(!isolatedNumericF32View(v.normal_cache,3*v.size3,others))return null;
   others[1]=v.normal_cache;
   if(!edges&&!isolatedNumericF32View(v.palette,3*v.size3,others))return null;
-  return {origin:start,field:numericF32Window(v.field,start,end),
+  return {origin:start,points:end-start,field:numericF32Window(v.field,start,end),
     cache:numericF32Window(v.normal_cache,3*start,3*end),
     palette:edges?empty:numericF32Window(v.palette,3*start,3*end)};
 }
@@ -307,22 +324,23 @@ export function tryMarchingCubesUpdate(receiver,object,token,edgePositions,edgeN
     if (!input) return fallback('MARCHING_CUBES_OBJECT_GUARD');
   }
   const v=input.values;
-  let count,edges,compact,window;
+  let count,edges,compact,volume;
   try {
     edges=deferredColorEdges(record,input,edgePositions,edgeNormals,edgeColors);
     const cells=surfaceCells(record,v,edges);
-    if(cells!==noCells)window=surfaceWindow(record,input,edges,edgePositions,edgeNormals,edgeColors);
-    if(!window)compact=compactNormalCache(record,input,edges,edgePositions,edgeNormals,edgeColors);
-    count=kernel.run(window?.field??v.field,window?.cache??compact??v.normal_cache,window?.palette??(edges?empty:v.palette),
+    if(cells!==noCells)volume=surfaceWindow(record,input,edges,edgePositions,edgeNormals,edgeColors);
+    volume??={origin:0,points:v.size3,field:v.field,cache:v.normal_cache,palette:edges?empty:v.palette};
+    compact=compactNormalCache(record,input,volume,edgePositions,edgeNormals,edges??edgeColors,cells);
+    count=kernel.run(volume.field,compact??volume.cache,volume.palette,
       v.positionArray,v.normalArray,input.uvs,input.colors,
       edgePositions,edgeNormals,edges??edgeColors,record.edgeTable,record.triTable,
       v.size,v.size2,v.halfsize,v.delta,v.yd,v.zd,v.isolation,
-      compact?input.flat+2:input.flat,v.enableUvs ? 1 : 0,edges ? -1 : v.enableColors ? 1 : 0,cells,window?.origin??0);
+      compact?input.flat+2:input.flat,v.enableUvs ? 1 : 0,edges ? -1 : v.enableColors ? 1 : 0,cells,volume.origin);
   } catch {return fallback(kernel.diagnostics.lastGuardFailure ?? 'MARCHING_CUBES_EXECUTION');}
   // Own writable data count was guarded. No caller code has run since the last
   // snapshot. This is after native output publication: no fallback below here.
-  if(compact)publishNormalCache(compact,v);
-  if(edges)publishEdgeColors(edges,v.field,v.palette,v.isolation,edgeColors,window?.origin??0);
+  if(compact)publishNormalCache(compact,volume,v);
+  if(edges)publishEdgeColors(edges,v.field,v.palette,v.isolation,edgeColors,volume.origin);
   object.count=count;
   stats.wasmCalls++;stats.lastFailure=null;
   return true;

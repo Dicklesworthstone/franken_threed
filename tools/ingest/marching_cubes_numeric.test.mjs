@@ -310,6 +310,44 @@ test('a moving surface fits a heap smaller than its field and keeps global cache
   }
 });
 
+test('a compact normal cache follows a moving surface window without publishing stale gradients',()=>{
+  for(const [pages,colors] of [[1,false],[3,true]]){
+    const {wasm}=compileMarchingCubesKernel({maxMemoryPages:pages});
+    const [actual,expected]=pair(48,7,100),run=polygonize(actual,pages,wasm);
+    const {yd,zd}=actual,cache=actual.normal_cache;
+    let previous=0,reads=0;
+    Object.defineProperty(actual.positionArray,'byteLength',{get(){reads++;return 0;}});
+    for(const z of [34,4,34]){
+      // Shrink the surface without changing the mask allocation size.
+      const q=z*zd+20*yd+21,wide=z===34,points=4*zd+2*yd+3+(wide?1:0);
+      for(const o of [actual,expected]){
+        o.enableColors=colors;
+        o.field.fill(0);o.field[q]=100;o.field[q-2*zd]=3;o.field[q+2*zd]=7;
+        if(wide)o.field[q+1]=110;
+        o.palette[q*3]=.75;
+        o.normal_cache.fill(-0);
+        o.normal_cache[0]=42; // A live sentinel outside the window.
+        o.normal_cache[3*(q+12)+1]=19; // Untouched inside the window.
+      }
+      assert.equal(run(),true,marchingCubesDiagnostics(actual).lastFailure);
+      expected.update();sameEffect(actual,expected);
+      assert.equal(actual.normal_cache,cache);
+      const stats=marchingCubesDiagnostics(actual).kernel;
+      const fixed=oracle.edgeTable.byteLength+oracle.triTable.byteLength+6*36*4+(wide?13:9)*4;
+      const mask=4*(6+Math.ceil(points/16));
+      assert.equal(stats.copiedBytes-previous,fixed+points*(colors?16:4)+2*mask+actual.count*(colors?11:8)*4);
+      assert.ok(stats.memoryBytes<=pages*65536);
+      previous=stats.copiedBytes;
+      cache[3*q]=NaN; // The dense cache is now required but cannot fit.
+      const before=snapshot(actual);
+      assert.equal(run(),false);
+      assert.equal(marchingCubesDiagnostics(actual).lastFailure,'KERNEL_MEMORY_LIMIT');
+      unchanged(actual,before);
+    }
+    assert.equal(reads,0);
+  }
+});
+
 test('cropping cannot hide aliases in a skipped part of the field or cache',()=>{
   const [effect]=pair(32,7,100),run=polygonize(effect);
   effect.field[16*effect.zd+16*effect.yd+16]=100;

@@ -277,7 +277,18 @@ test('caller memory/fuel budgets propagate through the existing build API to who
     const a=new m.MarchingCubes(18,new m.MeshPhongMaterial(),true,true,2000);
     const b=new expectedModule.MarchingCubes(18,new expectedModule.MeshPhongMaterial(),true,true,2000);
     for(const effect of [a,b])effect.addBall(0.5,0.5,0.5,1,9);
-    update(a,b);assert.equal(m.diagnostics(a).wasmCalls,0);assert.equal(m.diagnostics(a).fallbackCalls,1);
+    if(settings.maxMemoryPages===1) {
+      // The cropped field plus a compact cache now fits one page. Updating
+      // again without reset must preserve the live gradients in a dense cache.
+      update(a,b);
+      assert.equal(m.diagnostics(a).wasmCalls,1);
+      assert.equal(m.diagnostics(a).fallbackCalls,0);
+      assert.equal(m.diagnostics(a).kernel.memoryBytes,65536);
+      assert.ok(a.normal_cache.some((value,i)=>i%3===0 && value!==0));
+    }
+    update(a,b);
+    assert.equal(m.diagnostics(a).wasmCalls,settings.maxMemoryPages===1?1:0);
+    assert.equal(m.diagnostics(a).fallbackCalls,1);
     assert.equal(m.diagnostics(a).lastFailure,suffix==='maxMemoryPages' ? 'KERNEL_MEMORY_LIMIT' : 'KERNEL_EXECUTION_FAILED');
     assert.equal(m.diagnostics(a).fieldKernels.addBall.wasmCalls,0);
     assert.equal(m.diagnostics(a).fieldKernels.addBall.fallbackCalls,1);

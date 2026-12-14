@@ -331,4 +331,21 @@ test('the complete application build wires the ball batch through generic numeri
   assert.equal(module.diagnostics(local.effect).ballLoops.wasmCalls,1);
   assert.equal(module.diagnostics(local.effect).ballLoops.fallbackCalls,0);
   assert.equal(module.diagnostics(local.effect).wasmCalls,1,'polygonization also fits the nine-page heap');
+
+  // H2's initial resolution and floor. The dense inputs fit nine pages
+  // by themselves, but leave too little space for the emitted vertices.
+  const scene=module.create(28),source=expected.create(28);
+  module.select(scene,'shiny');expected.select(source,'shiny');
+  for(const time of [.5,.75]){
+    module.update(scene,time,10,true);expected.update(source,time,10,true);
+    equal(scene.effect,source.effect);
+    const {field,normal_cache,count}=scene.effect;
+    assert.ok(field.byteLength+normal_cache.byteLength<9*65536);
+    assert.ok(field.byteLength+normal_cache.byteLength+count*6*4>9*65536);
+  }
+  const stats=module.diagnostics(scene.effect);
+  assert.equal(stats.wasmCalls,2,stats.lastFailure);
+  assert.equal(stats.fallbackCalls,0);
+  assert.equal(stats.ballLoops.wasmCalls,2);
+  assert.ok(stats.kernel.memoryBytes<=9*65536);
 });
