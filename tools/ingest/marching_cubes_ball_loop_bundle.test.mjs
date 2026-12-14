@@ -332,6 +332,26 @@ test('the complete application build wires the ball batch through generic numeri
   assert.equal(module.diagnostics(local.effect).ballLoops.fallbackCalls,0);
   assert.equal(module.diagnostics(local.effect).wasmCalls,1,'polygonization also fits the nine-page heap');
 
+  // An application observer prevents batching. Each public method must
+  // publish before returning to the observer, even on a constrained heap.
+  const observed=[[],[]];
+  for(const [i,app] of [local,reference].entries()){
+    const original=app.effect.addBall;
+    app.effect.addBall=function(...args){
+      original.apply(this,args);
+      observed[i].push([this.field.slice(),this.palette.slice()]);
+    };
+  }
+  module.select(local,'multiColors');expected.select(reference,'multiColors');
+  module.update(local,.25,10,false,false,true);expected.update(reference,.25,10,false,false,true);
+  equal(local.effect,reference.effect);
+  assert.equal(observed[0].length,10);assert.deepEqual(...observed);
+  const observedStats=module.diagnostics(local.effect);
+  assert.equal(observedStats.ballLoops.fallbackCalls,1);
+  assert.equal(observedStats.fieldKernels.addBall.wasmCalls,10);
+  assert.equal(observedStats.fieldKernels.addBall.fallbackCalls,0);
+  assert.equal(observedStats.fieldKernels.addPlaneZ.wasmCalls,1);
+
   // H2's initial resolution and floor. The dense inputs fit nine pages
   // by themselves, but leave too little space for the emitted vertices.
   const scene=module.create(28),source=expected.create(28);

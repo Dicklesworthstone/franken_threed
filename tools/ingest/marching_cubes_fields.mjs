@@ -35,7 +35,7 @@ const member=(node,object,property)=>node?.type==='MemberExpression' && !node.co
     : node.object.type==='Identifier' && node.object.name===object) && node.property.name===property;
 
 /** Source must be the independently pinned complete addon, not a caller hash. */
-export function compileMarchingCubesFields(source,{maxMemoryPages=2048,maxIterations=100000000}={}) {
+export function compileMarchingCubesFields(source,{maxMemoryPages=2048,maxIterations=100000000,windowed=false}={}) {
   if (typeof source!=='string') throw new TypeError('Expected pinned MarchingCubes source');
   const bytes=Buffer.from(source);
   const hash=createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
@@ -45,7 +45,9 @@ export function compileMarchingCubesFields(source,{maxMemoryPages=2048,maxIterat
   const ctor=cls?.body.body.find(node=>node.kind==='constructor')?.value;
   if (!ctor) throw new TypeError('Missing pinned constructor');
   const result=[];
-  for (const [name,parameters] of Object.entries(recipes)) {
+  for (const [name,bindings] of Object.entries(recipes)) {
+    const moveOrigin=windowed && name==='addBall';
+    const parameters=moveOrigin?[...bindings,{name:'__f3d_origin',type:'f64',kind:'origin',property:'origin'}]:bindings;
     const assignment=ctor.body.body.find(node=>node.type==='ExpressionStatement' &&
       node.expression.type==='AssignmentExpression' && member(node.expression.left,'this',name))?.expression;
     const fn=assignment?.right;
@@ -68,6 +70,10 @@ export function compileMarchingCubesFields(source,{maxMemoryPages=2048,maxIterat
       return text;
     };
     visit(loop,node=>{
+      // z_offset feeds only the field index and its RGB triple. Leave the
+      // original x/y/z coordinates in every falloff and color calculation.
+      if(moveOrigin && node.type==='AssignmentExpression' && node.left.name==='z_offset')
+        edits.push({start:node.end,end:node.end,text:' - __f3d_origin'});
       // reset's chained zero stores have no observable reference evaluation
       // after descriptor/native-view guards. Preserve their right-to-left stores.
       if (node.type==='ExpressionStatement' && node.expression.type==='AssignmentExpression' &&

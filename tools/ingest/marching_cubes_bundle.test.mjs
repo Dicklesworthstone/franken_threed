@@ -278,6 +278,10 @@ test('caller memory/fuel budgets propagate through the existing build API to who
     const b=new expectedModule.MarchingCubes(18,new expectedModule.MeshPhongMaterial(),true,true,2000);
     for(const effect of [a,b])effect.addBall(0.5,0.5,0.5,1,9);
     if(settings.maxMemoryPages===1) {
+      const direct=m.diagnostics(a).fieldKernels.addBall;
+      assert.equal(direct.wasmCalls,1,direct.lastFailure);
+      assert.equal(direct.fallbackCalls,0);
+      assert.equal(direct.kernel.memoryBytes,65536);
       // The cropped field plus a compact cache now fits one page. Updating
       // again without reset must preserve the live gradients in a dense cache.
       update(a,b);
@@ -290,12 +294,19 @@ test('caller memory/fuel budgets propagate through the existing build API to who
     assert.equal(m.diagnostics(a).wasmCalls,settings.maxMemoryPages===1?1:0);
     assert.equal(m.diagnostics(a).fallbackCalls,1);
     assert.equal(m.diagnostics(a).lastFailure,suffix==='maxMemoryPages' ? 'KERNEL_MEMORY_LIMIT' : 'KERNEL_EXECUTION_FAILED');
-    assert.equal(m.diagnostics(a).fieldKernels.addBall.wasmCalls,0);
+    if(settings.maxMemoryPages===1){
+      // A larger ball really does exceed this heap. A failed attempt must
+      // resume the source once, without adding any private contributions.
+      for(const effect of [a,b]){effect.init(32);effect.addBall(.5,.5,.5,1,9);}
+      compare(a,b);
+    }
+    const admitted=settings.maxMemoryPages===1?1:0;
+    assert.equal(m.diagnostics(a).fieldKernels.addBall.wasmCalls,admitted);
     assert.equal(m.diagnostics(a).fieldKernels.addBall.fallbackCalls,1);
     assert.equal(m.diagnostics(a).fieldKernels.addBall.lastFailure,
       suffix==='maxMemoryPages' ? 'KERNEL_MEMORY_LIMIT' : 'KERNEL_EXECUTION_FAILED');
     for(const effect of [a,b]) {effect.init(2);effect.addBall(0.5,0.5,0.5,1,9);}
-    compare(a,b);assert.equal(m.diagnostics(a).fieldKernels.addBall.wasmCalls,1);
+    compare(a,b);assert.equal(m.diagnostics(a).fieldKernels.addBall.wasmCalls,admitted+1);
   }
 });
 
@@ -338,6 +349,37 @@ const fieldStats=(object,name)=>actualModule.diagnostics(object).fieldKernels[na
 function fieldCall(a,b,name,args=[],expectedArgs=args) {
   assert.equal(a[name](...args),undefined);assert.equal(b[name](...expectedArgs),undefined);compare(a,b);
 }
+
+test('direct balls and Z planes transfer only their linear field spans without rebasing the math',()=>{
+  const [a,b]=pair(32);
+  let reads=0;
+  for(const o of [a,b])for(const name of ['field','palette']){
+    const storage=new Float32Array(o[name].length+8).fill(-0);
+    o[name]=storage.subarray(3,storage.length-2);
+    o[name].fill(.125,256,5555);
+    new Uint32Array(storage.buffer)[storage.length-4]=0x7fc01234;
+    Object.defineProperty(o[name],'byteOffset',{get(){reads++;return 0;}});
+  }
+  const {field,palette}=a;
+  fieldCall(a,b,'addBall',[0,.99,.1,-.0625,16]);
+  const before=fieldStats(a,'addBall').kernel.copiedBytes;
+  // Radius 2. Four points per axis, from (14,14,14) to (17,17,17).
+  fieldCall(a,b,'addBall',[.5,.5,.5,.0625,16,[.3,.7,.9]]);
+  const stats=fieldStats(a,'addBall');
+  assert.equal(stats.wasmCalls,2);
+  assert.equal(stats.kernel.copiedBytes-before,(3*(32*32+32+1)+1)*16*2);
+  fieldCall(a,b,'addBall',[.9,.8,.9,.0625,16]);
+  assert.equal(fieldStats(a,'addBall').wasmCalls,3);
+  fieldCall(a,b,'addPlaneZ',[0,12]);
+  const planeBefore=fieldStats(a,'addPlaneZ').kernel.copiedBytes;
+  fieldCall(a,b,'addPlaneZ',[.2,12]); // ceil(32 * sqrt(.2 / 12)) = 5
+  assert.equal(fieldStats(a,'addPlaneZ').kernel.copiedBytes-planeBefore,5*32*32*4*2);
+  assert.equal(reads,0);
+  assert.equal(a.field,field);assert.equal(a.palette,palette);
+  for(const o of [a,b]){o.size2--;o.zd--;o.yd--;}
+  fieldCall(a,b,'addBall',[.5,.5,.5,.0625,16]);
+  fieldCall(a,b,'addPlaneZ',[.2,12]);
+});
 
 test('all six field operations actually run native behind unchanged public methods and synchronous storage',()=>{
   const [a,b]=pair(9),methods=Object.fromEntries(['addBall','addPlaneX','addPlaneY','addPlaneZ','blur','reset'].map(name=>[name,a[name]]));

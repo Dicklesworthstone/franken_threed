@@ -74,11 +74,20 @@ The source's operations are not replaced with an algebraically similar formula.
 Reset preserves the y/z normal-cache components; blur keeps the exact neighbor
 order and progressively rounded scalar accumulator from upstream.
 
-Reset transfers the updated field and RGB palette prefixes back to their
-original arrays without first copying the values it will overwrite. The normal
-cache still travels in both directions because two components per cell survive
+Reset normally clears the field, palette and each cached normal's X component
+in place. Its Wasm alternative transfers the updated field and palette prefixes
+back without first copying the values it will overwrite. The normal cache
+travels in both directions there because two components per cell survive
 reset. Blur reads its source snapshot and publishes only the overwritten
 cubic-grid prefix. Edited strides that leave holes use the original loop.
+
+Direct `addBall` calls use the integer bounds already computed in the original
+method. On an ordinary grid with independent arrays, only the contiguous span
+from the first possible cell through the last and the corresponding RGB triples
+cross the Wasm boundary. Coordinates stay global. The original array contents
+fill gaps between rows and slices. A direct `addPlaneZ` uses the prefix of
+the field reached by its captured distance. These methods publish on each
+return, including when an application callback prevents batching.
 
 Color conversion, scalar setup, and blur's `field.slice()` execute once in the
 original method before the native attempt. A refused attempt resumes at the

@@ -545,14 +545,15 @@ export function attachMarchingCubesFields(token,specifications,resolveMath) {
         typeof base64!=='string' || base64.length>1024*1024 || !Array.isArray(parameters) ||
         parameters.length>64 || !Array.isArray(locals)) throw new TypeError('Invalid field kernel recipe');
     const bindings=parameters.map(parameter=>{
-      if (!parameter || !['local','owner','color'].includes(parameter.kind) ||
+      if (!parameter || !['local','owner','color','origin'].includes(parameter.kind) ||
           typeof parameter.name!=='string' || typeof parameter.property!=='string' ||
           !['f32[]','f64'].includes(parameter.type)) throw new TypeError('Invalid field parameter binding');
       const index=parameter.kind==='local'?locals.indexOf(parameter.property):-1;
       if (parameter.kind==='local' && index<0) throw new TypeError('Missing field local binding');
       return Object.freeze({...parameter,index});
     });
-    fields.set(name,{base64,parameters:Object.freeze(bindings),localCount:locals.length,resultPrefixWidths:specification.resultPrefixWidths,
+    const slots=Object.fromEntries(bindings.map((p,i)=>[p.property,i]));
+    fields.set(name,{base64,parameters:Object.freeze(bindings),slots,localCount:locals.length,resultPrefixWidths:specification.resultPrefixWidths,
       color:bindings.some(p=>p.kind==='color'),resolveMath,resetIterationLimit:specification.resetIterationLimit,
       attempted:false,kernel:null,initializationFailure:null});
   }
@@ -577,6 +578,7 @@ function fieldInput(record,object,locals,color) {
   const values=[];
   for (const parameter of record.parameters) {
     if (parameter.kind==='local') values.push(locals[parameter.index]);
+    else if (parameter.kind==='origin') values.push(0);
     else {
       // Only genuine registered identities are inspected. Proxy wrappers never
       // pass the WeakSet check, even when their underlying Color is registered.
@@ -586,6 +588,33 @@ function fieldInput(record,object,locals,color) {
     }
   }
   return values;
+}
+
+// Use the bounds already evaluated by the source prefix. Only address
+// arithmetic changes. In particular, never call Math or read the owner again.
+function windowBall(v,s) {
+  const size=v[s.size],stride=v[s.size2];
+  if(!isInteger(size)||size<1||size>256||stride!==size*size)return;
+  const x=v[s.min_x],y=v[s.min_y],z=v[s.min_z],ex=v[s.max_x],ey=v[s.max_y],ez=v[s.max_z];
+  if(!isInteger(x)||!isInteger(y)||!isInteger(z)||!isInteger(ex)||!isInteger(ey)||!isInteger(ez)||
+      x<0||y<0||z<0||ex>size||ey>size||ez>size||x>=ex||y>=ey||z>=ez)return;
+  const field=v[s.field],palette=v[s.palette],points=size*stride;
+  // Check the complete views before trimming. A short or overlapping view
+  // keeps the existing checked full-grid path and source fallback.
+  if(!isolatedNumericF32View(field,points,[palette])||!isolatedNumericF32View(palette,3*points,[field]))return;
+  const first=z*stride+y*size+x,end=(ez-1)*stride+(ey-1)*size+ex;
+  v[s.field]=numericF32Window(field,first,end);
+  v[s.palette]=numericF32Window(palette,3*first,3*end);
+  v[s.origin]=first;
+}
+
+function windowPlaneZ(v,s) {
+  const size=v[s.size],dist=v[s.dist];
+  if(!isInteger(size)||size<1||size>256||v[s.yd]!==size||v[s.zd]!==size*size||
+      typeof dist!=='number'||!(dist>=0&&dist<=size))return;
+  const slices=(dist>>>0)+(isInteger(dist)?0:1);
+  if(isolatedNumericF32View(v[s.field],size**3,[]))
+    v[s.field]=numericF32Window(v[s.field],0,slices*size*size);
 }
 
 /**
@@ -618,7 +647,11 @@ export function tryMarchingCubesField(receiver,object,token,name,locals,color) {
     values=fieldInput(record,object,locals,color);
     if (!values) return fallback('MARCHING_CUBES_FIELD_GUARD');
   }
-  try {kernel.run(...values);}
+  try {
+    if(name==='addBall'&&hasOwn(record.slots,'origin'))windowBall(values,record.slots);
+    if(name==='addPlaneZ')windowPlaneZ(values,record.slots);
+    kernel.run(...values);
+  }
   catch {return fallback(kernel.diagnostics.lastGuardFailure??'MARCHING_CUBES_EXECUTION');}
   // Native output publication has completed. There is no source replay below.
   stats.wasmCalls++;stats.lastFailure=null;
