@@ -227,10 +227,10 @@ mesh.instanceMatrix.needsUpdate = true;
 
 The compiler derives rotation and multiplication arithmetic from the pinned
 `Matrix4` source. All six Euler orders and `premultiply` are covered. A private
-numeric workspace reuses a row's rotation matrix when its three live angles and
-order match, including signed-zero checks. Changed rows compute native JavaScript
+numeric workspace reuses a resident row's rotation matrix when its three live
+angles and order match, including signed-zero checks. Changed rows compute native JavaScript
 `cos` and `sin` in source order. Every row multiplies the current public instance
-matrix in one bulk Wasm call. Instance stores retain Float32 or Float64 conversion,
+matrix in Wasm. Instance stores retain Float32 or Float64 conversion,
 while both public scratch matrices retain their full-precision final values and
 array identities. The upload request remains at its original source boundary.
 Each 208-byte row contains 16 instance entries, nine variable rotation coefficients
@@ -256,6 +256,14 @@ This form also accepts `premultiply`. The limit can be a local binding or
 matrix stays read-only. All 16 entries, including translation and projective
 terms, occupy 128 bytes once, plus 128 bytes per instance. Two Wasm pages
 hold 1,023 rows. The source still requests the upload and updates bounds.
+
+Larger loops reuse the Wasm rows in source order. The 5,000-instance example
+takes five calls with two pages. Both layouts stage split results in a private
+host array of the destination type, then publish once. The last scratch values
+come from the final double-precision row. Split Euler batches recompute rotations
+because successive windows overwrite the same coefficients. The iteration
+budget covers the whole loop. Diagnostics count successful Wasm calls even
+when a later guard refuses publication, and count only published instances.
 
 Constructor and literal-array allocation witnesses precede descriptor-only
 guards for methods, Euler accessors, counts, indexed inputs and writable output

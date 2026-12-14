@@ -129,6 +129,77 @@ test('r186 interleaved loop keeps one shared matrix and 1023 full projective row
   assert.deepEqual(f.api.diagnostics(a.mesh),{wasmCalls:2,instances:1032,reusedRotations:0,fallbackCalls:0,lastFailure:null});
 });
 
+test('the complete r186 interleaved frame fits bounded windows and requests one upload',()=>{
+  const count=Number(interleaved.match(/const instances = (\d+);/)[1]);
+  assert.equal(count,5000);
+  const f=pair(count),a=f.actual,b=f.expected;
+  for(const side of [a,b]){
+    side.mesh.count=7;
+    const attribute=side.mesh.instanceMatrix,backing=new Float32Array(count*16+2).fill(-19);
+    backing.set(attribute.array,1);attribute.array=backing.subarray(1,-1);
+    side.rotation.makeRotationY(.137);
+  }
+  const storage=a.mesh.instanceMatrix.array,version=a.mesh.instanceMatrix.version;
+  f.api.shared(a.mesh,count,a.rotation,a.scratch);
+  sharedOriginal(b.mesh,count,b.rotation,b.scratch);same(a,b);
+  assert.equal(a.mesh.instanceMatrix.array,storage);
+  assert.equal(a.mesh.instanceMatrix.version,version+1);
+  assert.equal(new Float32Array(storage.buffer)[0],-19);
+  assert.equal(new Float32Array(storage.buffer).at(-1),-19);
+  assert.deepEqual(f.api.diagnostics(a.mesh),{wasmCalls:5,instances:count,reusedRotations:0,fallbackCalls:0,lastFailure:null});
+  assert.equal(f.api.multiplyDiagnostics(a.scratch).wasmCalls,0);
+});
+
+test('split Euler premultiply preserves the final full-precision row and invalidates resident keys',()=>{
+  const f=pair(1261),a=f.actual,b=f.expected;
+  for(const side of [a,b]){
+    side.mesh.instanceMatrix.array=new Float64Array(side.mesh.instanceMatrix.array);
+    side.mesh.count=630;
+  }
+  advance(f);advance(f);
+  const before=f.api.diagnostics(a.mesh);
+  for(const side of [a,b]){
+    side.mesh.count=1261;
+    side.speeds[630].x=-0;side.speeds[1259].y=Infinity;
+  }
+  f.api.reverse(...args(a));reverse(...args(b));same(a,b);
+  assert.equal(f.api.diagnostics(a.mesh).wasmCalls,before.wasmCalls+3);
+  a.mesh.count=b.mesh.count=630;
+  advance(f);
+  assert.equal(f.api.diagnostics(a.mesh).reusedRotations,before.reusedRotations);
+  advance(f);
+  assert.equal(f.api.diagnostics(a.mesh).reusedRotations,before.reusedRotations+630);
+});
+
+test('a late Euler accessor observes exactly one source prefix after a speculative window',()=>{
+  const f=pair(633),a=f.actual,b=f.expected,traces=[[],[]];
+  advance(f);
+  for(const [index,side] of [a,b].entries()){
+    Object.defineProperty(side.speeds,631,{get(){
+      traces[index].push([side.mesh.instanceMatrix.array[0],side.mesh.instanceMatrix.array[630*16],side.scratch.elements[0]]);
+      throw new Error('stop at 631');
+    }});
+  }
+  assert.throws(()=>f.api.update(...args(a)),/stop at 631/);
+  assert.throws(()=>original(...args(b)),/stop at 631/);
+  assert.equal(traces[0].length,1);assert.deepEqual(traces[0],traces[1]);
+  assert.deepEqual(a.mesh.instanceMatrix.array,b.mesh.instanceMatrix.array);
+  assert.deepEqual(a.scratch.elements,b.scratch.elements);assert.deepEqual(a.rotation.elements,b.rotation.elements);
+  assert.equal(a.mesh.instanceMatrix.version,b.mesh.instanceMatrix.version);
+  assert.deepEqual(f.api.diagnostics(a.mesh),{wasmCalls:3,instances:633,reusedRotations:0,
+    fallbackCalls:1,lastFailure:'INSTANCE_MATRIX_GUARD'});
+});
+
+test('windowing cannot multiply the source iteration budget',async()=>{
+  const {api}=await fixture({maxMemoryPages:1,maxIterations:511});
+  const f=pair(512,api),a=f.actual,b=f.expected;
+  a.rotation.makeTranslation(.5,1,2);b.rotation.makeTranslation(.5,1,2);
+  api.shared(a.mesh,512,a.rotation,a.scratch);sharedOriginal(b.mesh,512,b.rotation,b.scratch);same(a,b);
+  advance(f);
+  assert.deepEqual(api.diagnostics(a.mesh),{wasmCalls:0,instances:0,reusedRotations:0,
+    fallbackCalls:2,lastFailure:'INSTANCE_MATRIX_ITERATION_LIMIT'});
+});
+
 test('switching layouts with equal byte lengths invalidates cached Euler coefficients',()=>{
   const f=pair(12),a=f.actual,b=f.expected;
   a.mesh.count=b.mesh.count=8;
