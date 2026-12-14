@@ -6,6 +6,7 @@ const {createGpuProgramGeometry, programGeometrySnapshot, createGpuBufferGeometr
 const {createProgramMeshes} = await import(new URL('animation_program_mesh.mjs', root));
 import {createProgramIndexLowering} from './animation_program_indices.mjs';
 import {compileEsslProgram} from './essl_wgsl.mjs';
+import {createWebGLInstanceHistory} from './webgl_instance_history.mjs';
 const raster = {blend: null, writeMask: 15, frontFace: 'ccw', cullMode: 'none', depthCompare: 'less-equal', depthWriteEnabled: true};
 function attribute(array, extra = {}) {
   return {array, itemSize: 1, count: array.length, version: 0, updateRanges: [], normalized: false,
@@ -98,8 +99,10 @@ test('ordinary index residency also survives an onUpload array release', t => {
   const g = createGpuBufferGeometry(f.device, {attributes: {position}, index}); f.cleanup.push(() => g.dispose());
   assert.doesNotThrow(() => g.update()); assert.equal(g.bufferBytes, 44);
 });
-async function cubeFixture(t, maxBytes, vertexIndex = false, explicitLod = false) {
-  const f = fixture(t, {maxBytes, data: [3, 1, 2, 0, 2, 1]});
+async function cubeFixture(t, maxBytes, vertexIndex = false, explicitLod = false, {
+  data = [3, 1, 2, 0, 2, 1], vertices = 4, instanceHistory,
+} = {}) {
+  const f = fixture(t, {maxBytes, data});
   const program = compileEsslProgram(
     `#version 300 es
     in vec3 position; out vec3 dir;
@@ -108,8 +111,10 @@ async function cubeFixture(t, maxBytes, vertexIndex = false, explicitLod = false
     precision highp float; in vec3 dir; uniform samplerCube env; out vec4 color;
     void main() { color = ${explicitLod ? 'textureLod(env, dir, 0.0)' : 'texture(env, dir)'}; }`);
   assert.equal(!!program.reflection.implicitCubeLod, !explicitLod);
-  const position = f.source.attributes.position = attribute(new Float32Array([0,1,2, 3,4,5, 6,7,8, 9,10,11]), {itemSize:3, count:4});
-  const gpu = createGpuProgramGeometry(f.device, f.source, program.reflection.attributes, {sceneOwnedBuffers:true});
+  const array = new Float32Array(vertices * 3);
+  array.set([0,1,2, 3,4,5, 6,7,8, 9,10,11]);
+  const position = f.source.attributes.position = attribute(array, {itemSize:3, count:vertices});
+  const gpu = createGpuProgramGeometry(f.device, f.source, program.reflection.attributes, {sceneOwnedBuffers:true, instanceHistory});
   f.cleanup.push(() => gpu.dispose());
   const r = await f.owner.add(gpu, {program, raster, textures:[{view:{}, sampler:{}, samplerDescriptor:{lodMaxClamp:5}}]});
   f.owner.begin();
@@ -131,6 +136,30 @@ test('implicit cube LOD expands only submitted corners and tracks resident verte
   assert.equal(values(a)[0], 3);
   f.source.index.array[1] = 3; f.source.index.version++; f.gpu.update();
   assert.deepEqual(values(draw()), [9,10,11, 6,7,8, 0,1,2]);
+});
+test('implicit cube LOD keeps independent corners after a large scene stream changes sparsely', async t => {
+  const history = createWebGLInstanceHistory({geometry:true});
+  const f = await cubeFixture(t, 1024, false, false, {vertices:8192, instanceHistory:history});
+  f.cleanup.push(() => history.dispose());
+  const values = command => {
+    assert.equal(command.indexBuffer, null);
+    return [...new Float32Array(command.vertexBuffers[0].bytes.buffer)];
+  };
+  const first = f.draw();
+  f.position.array[3] = 33;
+  f.position.version++; f.gpu.update();
+  const changed = f.draw();
+  assert.deepEqual(values(changed), [9,10,11, 33,4,5, 6,7,8, 0,1,2, 6,7,8, 33,4,5]);
+  assert.equal(values(first)[3], 3);
+  f.position.array[4] = 44; // Outside the requested range, still 4 on the GPU.
+  f.position.array[5] = -0;
+  f.position.updateRanges.push({start:5, count:1});
+  f.position.version++; f.gpu.update();
+  const partial = f.draw();
+  assert.deepEqual(values(partial).slice(-3), [33,4,-0]);
+  assert.deepEqual(values(changed).slice(-3), [33,4,5]);
+  f.gpu.update();
+  assert.equal(f.draw().vertexBuffers[0], partial.vertexBuffers[0]);
 });
 test('explicit cube LOD, observable vertex IDs and over-budget corners keep native indexed commands', async t => {
   for (const args of [[1024,false,true], [1024,true,false], [32,false,false]]) {

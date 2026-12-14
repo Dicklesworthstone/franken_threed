@@ -492,8 +492,12 @@ function createResidency(device, geometry, {
     record.revision++; stats.uploads++; stats.uploadedBytes += limit-offset;
   }
   function writeAlignedWords(record, start, words) {
-    record.shadowStale = true;
     const bytes = new Uint8Array(words.buffer, words.byteOffset, words.byteLength);
+    // Program draws can expand indexed corners from the resident bytes,
+    // even if the index is attached after this upload. Mirror just the
+    // accepted span, leaving unrequested source edits out of the shadow.
+    if (registry === programStates) return writeBytes(record, start * 4, bytes);
+    record.shadowStale = true;
     native(() => device.queue.writeBuffer(record.buffer, start * 4, bytes, 0, bytes.byteLength));
     record.revision++; stats.uploads++; stats.uploadedBytes += bytes.byteLength;
   }
@@ -633,8 +637,8 @@ function createResidency(device, geometry, {
       const indexData = indexRecord && !indexRecord.borrowed ? new Index(indexRecord.shadow.buffer, 0, indexRecord.logicalBytes / Index.BYTES_PER_ELEMENT) : null;
       const shared = [...shape.owners.values()].flatMap(entry => entry.borrowed ? [entry.borrowed] : []);
       // Only private WebGL program streams can reproduce complete vertex bytes
-      // from CPU residency. External GPU writers and sparse GPU-only updates
-      // invalidate that assumption. Never read the application's current array.
+      // from CPU residency. Exclude external GPU writers and never read the
+      // application's current array.
       const vertexBuffers = Object.freeze(shape.streams.map(e => records.get(e.owner).buffer));
       let corners = null;
       if (registry === programStates && sceneOwnedBuffers && sourceAttributeCallbacks && indexData &&
