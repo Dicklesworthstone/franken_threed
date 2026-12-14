@@ -155,12 +155,17 @@ function textureInspector(T,{
     ['RGBAFormat','rgba8unorm',1,1,4,null,true],
   ].filter(([name])=>Number.isInteger(T[name])).map(([name,...profile])=>[T[name],profile]));
   function describeCompressed(t,initialize){
-    const cube=t.isCubeTexture===true,array=t.isCompressedArrayTexture===true;
+    const array=t.isCompressedArrayTexture===true;
+    // CompressedTextureLoader (e.g. DDSLoader) loads cubemaps into a plain
+    // CompressedTexture with a 6-face image array without setting isCubeTexture.
+    const arrayCube=!array&&t.isCompressedTexture===true&&Array.isArray(t.image);
+    const cube=t.isCubeTexture===true||arrayCube;
     if(t.isData3DTexture||t.isDataArrayTexture||t.isDataTexture||t.isVideoTexture||t.isDepthTexture||
         t.isRenderTargetTexture||t.isFramebufferTexture||t.isExternalTexture||cube&&array||
         (array?typeof T.CompressedArrayTexture!=='function'||!(t instanceof T.CompressedArrayTexture):
           cube?!(typeof T.CompressedCubeTexture==='function'&&t instanceof T.CompressedCubeTexture)&&
-            !(typeof T.CubeTexture==='function'&&t instanceof T.CubeTexture):
+            !(typeof T.CubeTexture==='function'&&t instanceof T.CubeTexture)&&
+            !(arrayCube&&typeof T.CompressedTexture==='function'&&t instanceof T.CompressedTexture):
           typeof T.CompressedTexture!=='function'||!(t instanceof T.CompressedTexture)))
       fail('SOURCE','Expected a source compressed 2D, array or cube texture');
     if(!Number.isSafeInteger(t.version)||t.version<(initialize?0:1)||!Number.isSafeInteger(t.source?.version)||
@@ -1010,7 +1015,7 @@ export function createGpuThreeTextures(device,{
 export function createThreeTextureBindings(device,state) {
   const defaults=new Map(),pendingBindings=new Set();let disposed=false;
   const fail=(code,message)=>state.fail(code,message);
-  const dimension=t=>t?.isData3DTexture===true?'3d':(t?.isDataArrayTexture===true||t?.isCompressedArrayTexture===true)?'2d-array':t?.isCubeTexture===true?'cube':'2d';
+  const dimension=t=>t?.isData3DTexture===true?'3d':(t?.isDataArrayTexture===true||t?.isCompressedArrayTexture===true)?'2d-array':(t?.isCubeTexture===true||(t?.isCompressedTexture===true&&Array.isArray(t.image)))?'cube':'2d';
   function live(){if(disposed)fail('DISPOSED','Source texture bindings are disposed');}
   function placeholder(t=null,reflection=null){
     live();

@@ -307,3 +307,31 @@ for(const array of [false,true])test(`loading compressed ${array?'array':'2D'} s
   }finally{b.dispose();}
   assert.ok(d.textures.every(t=>t.destroyed));
 });
+
+test('CompressedTextureLoader 6-face CompressedTexture cubemaps upload as cube views and wait cleanly while loading as envMap',async()=>{
+  const d=gpu(),owner=pool(d);
+  const faces=Array.from({length:6},(_,i)=>({width:4,height:4,format:T.RGBA_S3TC_DXT1_Format,mipmaps:make(profiles[0],{w:4,h:4}).mipmaps}));
+  const cube=new T.CompressedTexture();
+  cube.image=faces;cube.format=T.RGBA_S3TC_DXT1_Format;cube.generateMipmaps=false;cube.needsUpdate=true;
+  owner.prepare([cube]);
+  assert.equal(owner.binding(cube).view.dimension,'cube');
+  assert.equal(d.textureWrites.length,6*faces[0].mipmaps.length);
+  // Reject non-6-face array image on plain CompressedTexture.
+  const bad=new T.CompressedTexture();bad.image=faces.slice(0,5);bad.format=T.RGBA_S3TC_DXT1_Format;bad.needsUpdate=true;
+  assert.throws(()=>owner.prepare([bad]),{code:'THREE_TEXTURE_SOURCE'});
+  owner.dispose();
+
+  // Async DDS/CompressedTextureLoader envMap starts at version 0 with UVMapping, then populates 6 faces + CubeReflectionMapping.
+  const d2=gpu(),loading=new T.CompressedTexture();
+  const root=new T.Scene(),mat=new T.MeshBasicMaterial({envMap:loading});
+  root.add(new T.Mesh(new T.BoxGeometry(),mat));
+  const program=createThreeProgramSupport({three:T,state:()=>({toneMapping:T.NoToneMapping,outputColorSpace:T.LinearSRGBColorSpace})});
+  const b=await createGpuThreeScene(d2,root,{three:T,program,renderer:{maxDraws:4}}),cam=new T.PerspectiveCamera(60,1,.1,10);cam.position.z=3;
+  try{
+    b.render(cam,{colorView:{},depthView:{}});assert.equal(d2.textureWrites.length,0);
+    loading.image=faces;loading.format=T.RGBA_S3TC_DXT1_Format;loading.mapping=T.CubeReflectionMapping;loading.needsUpdate=true;mat.needsUpdate=true;
+    await b.prepare();b.render(cam,{colorView:{},depthView:{}});
+    assert.equal(d2.textureWrites.length,6*faces[0].mipmaps.length);
+  }finally{b.dispose();}
+  assert.ok(d2.textures.every(t=>t.destroyed));
+});

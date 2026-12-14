@@ -943,7 +943,13 @@ export async function createGpuThreeScene(device,scene,{
     if(source.mapping===three.CubeUVReflectionMapping)return {envMap:source,envMapRotation};
     if(source.mapping===three.EquirectangularReflectionMapping||source.mapping===three.EquirectangularRefractionMapping)
       return {envMap:equirectCube(source),envMapRotation};
-    if(!source.isCubeTexture||![three.CubeReflectionMapping,three.CubeRefractionMapping].includes(source.mapping))
+    // CompressedTextureLoader (e.g. DDSLoader) loads cubemaps into a plain
+    // CompressedTexture with a 6-face image array and sets mapping in onLoad.
+    // While still loading (version === 0, no mips/faces), render without envMap.
+    if(source.isCompressedTexture===true&&source.version===0&&!Array.isArray(source.image)&&!source.mipmaps?.length)
+      return {envMap:null,envMapRotation};
+    const isCube=source.isCubeTexture===true||(source.isCompressedTexture===true&&!source.isCompressedArrayTexture&&Array.isArray(source.image));
+    if(!isCube||![three.CubeReflectionMapping,three.CubeRefractionMapping].includes(source.mapping))
       fail('TEXTURE','Equirectangular/render-target environment maps need cube conversion, not admitted yet');
     return {envMap:source,envMapRotation};
   }
@@ -1321,7 +1327,7 @@ export async function createGpuThreeScene(device,scene,{
     let transform=null;const textureKey=[],mapChannels={},mapTransforms={};
     function texture(t,field){
       const generated=field==='matcapTexture';
-      if(!(t instanceof three.Texture)||t.isCubeTexture||t.isVideoTexture||(!generated&&!textureTransforms&&t.channel!==0))fail('TEXTURE','Expected a current, ordinary UV0 texture binding');
+      if(!(t instanceof three.Texture)||t.isCubeTexture||(t.isCompressedTexture===true&&Array.isArray(t.image))||t.isVideoTexture||(!generated&&!textureTransforms&&t.channel!==0))fail('TEXTURE','Expected a current, ordinary UV0 texture binding');
       const binding=textureBinding(t);
       if(binding.sampleType&&binding.sampleType!=='float')fail('TEXTURE','Unfilterable float textures need the program route');
       options[field]={view:binding.view,sampler:binding.sampler};textureKey.push(field,t,binding.view,binding.sampler);
