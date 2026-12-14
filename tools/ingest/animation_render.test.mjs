@@ -1262,6 +1262,22 @@ test("orthographic lighting explicitly uses parallel view rays", async () => {
   r.dispose();
 });
 
+test("default softboxes fade both reflected lobes at the horizon only on the studio path", async () => {
+  for (const forwardStudio of [true, false]) {
+    const d = deviceSpy();
+    const r = await createGpuAnimationRenderer(d, {threeLights: true, visualQuality: {forwardStudio}});
+    try {
+      const mesh = await r.addMesh(normalGpu(), {shading: "metallic-roughness", roughnessFactor: 0.8});
+      r.render(frame([mesh], {lighting: lighting()}));
+      const shader = d.passes[0].draws[0].pipeline.fragment.module.code;
+      if (forwardStudio) {
+        assert.match(shader, /energy \* smoothstep\(vec2f\(0\.0\), vec2f\(0\.55\), facing\)/);
+        assert.match(shader, /let cards = .*projected\.x .*projected\.y/);
+      } else assert.doesNotMatch(shader, /let cards =/);
+    } finally { r.dispose(); }
+  }
+});
+
 test("lit textured/colored draws bind both material and lights and retain alpha blending", async () => {
   const d = deviceSpy(),
     r = await createGpuAnimationRenderer(d),

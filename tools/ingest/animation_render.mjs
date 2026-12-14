@@ -1035,8 +1035,11 @@ ${matcap ? "" : `fn illuminate(base: vec3<f32>, position: vec3<f32>, normal: vec
     let width = vec2f(0.045, 0.024) + a;
     let falloff = width * width / (width * width + vec2f(dot(wide,wide), dot(strip,strip)));
     let energy = falloff * falloff / (vec2f(1.0) + a * vec2f(6.0, 17.0));
-    let cards = select(vec3f(0.0), vec3f(19.0, 16.8, 14.0) * energy.x, dot(r, vec3f(-0.645, 0.685, 0.34)) > 0.0)
-              + select(vec3f(0.0), vec3f(12.0, 24.0, 39.0) * energy.y, dot(r, vec3f(0.817, 0.39, -0.425)) > 0.0);
+    // The broad lobe is still bright at grazing incidence. Fade out its
+    // projection like studioStandardFragment so a rough finish has no hard seam.
+    let facing = vec2f(dot(r, vec3f(-0.645, 0.685, 0.34)), dot(r, vec3f(0.817, 0.39, -0.425)));
+    let projected = energy * smoothstep(vec2f(0.0), vec2f(0.55), facing);
+    let cards = vec3f(19.0, 16.8, 14.0) * projected.x + vec3f(12.0, 24.0, 39.0) * projected.y;
     let edge = 1.0 - clamp(nv, 0.0, 1.0);
     let f0 = mix(${phong ? "vec3f(draw_info.options.w, draw_info.normal_from_local.specular_g, draw_info.normal_from_local.specular_b) * specular_strength" : "specular_color"}, base, m);
     let fresnel = mix(f0, vec3f(1.0 - 0.75 * a), edge * edge * edge * edge * edge);
