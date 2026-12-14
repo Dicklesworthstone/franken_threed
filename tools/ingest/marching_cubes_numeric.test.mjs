@@ -12,7 +12,7 @@ const args = effect => [effect.field,effect.normal_cache,effect.palette,effect.p
   effect.enableUvs ? effect.uvArray : empty,effect.enableColors ? effect.colorArray : empty,
   ...effect.__f3dLists,oracle.edgeTable,oracle.triTable,
   effect.size,effect.size2,effect.halfsize,effect.delta,effect.yd,effect.zd,effect.isolation,
-  Number(effect.material.flatShading===true),Number(effect.enableUvs),Number(effect.enableColors),new Int32Array(0)];
+  Number(effect.material.flatShading===true),Number(effect.enableUvs),Number(effect.enableColors),new Int32Array(0),0];
 const pair = (size=4,flags=7,capacity=100) => Array.from({length:2},()=>new oracle.MarchingCubes(
   size,{flatShading:!!(flags&1)},!!(flags&2),!!(flags&4),capacity));
 const update = (kernel, actual, expected) => {
@@ -270,12 +270,59 @@ test('live table edits and original edge-list history are consumed, not baked in
   }finally{oracle.edgeTable[1]=saved;oracle.triTable[16]=savedEntry;}
 });
 
-function polygonize(effect) {
+function polygonize(effect,pages=2048,binary=artifact.wasm) {
   registerMarchingCubesObject(effect);
   registerMarchingCubesObject(effect.material);
-  const token=createMarchingCubesDispatch(Buffer.from(artifact.wasm).toString('base64'),oracle.edgeTable,oracle.triTable,2048);
+  const token=createMarchingCubesDispatch(Buffer.from(binary).toString('base64'),oracle.edgeTable,oracle.triTable,pages);
   return ()=>tryMarchingCubesUpdate(effect,effect,token,...effect.__f3dLists);
 }
+
+test('a moving surface fits a heap smaller than its field and keeps global cache and color history',()=>{
+  const pages=6,{wasm}=compileMarchingCubesKernel({maxMemoryPages:pages});
+  const [actual,expected]=pair(48,7,100),run=polygonize(actual,pages,wasm);
+  const {yd,zd}=actual;
+  assert.ok(actual.field.byteLength>pages*65536);
+  for(const o of [actual,expected]){
+    for(const name of ['field','normal_cache','palette']){
+      const storage=new Float32Array(o[name].length+6).fill(-0);
+      o[name]=new Float32Array(storage.buffer,8,o[name].length+2);
+    }
+    for(let i=0;i<o.palette.length;i++)o.palette[i]=i/91;
+  }
+  let previous=0;
+  for(const [z,colors] of [[34,false],[4,true],[34,true]]){
+    const q=z*zd+20*yd+21;
+    for(const o of [actual,expected]){
+      o.field.fill(-0);o.field[q]=91+z;
+      o.field[q-2*zd]=2;o.field[q+2*zd]=3;
+      o.enableColors=colors;
+      o.normal_cache[3*q]=17;o.normal_cache[3*q+1]=NaN;
+    }
+    assert.equal(run(),true,marchingCubesDiagnostics(actual).lastFailure);
+    expected.update();sameEffect(actual,expected);
+    const stats=marchingCubesDiagnostics(actual).kernel;
+    // Eight mixed cubes span three corner planes plus one halo on each side.
+    const points=4*zd+2*yd+3;
+    const fixed=oracle.edgeTable.byteLength+oracle.triTable.byteLength+6*36*4+9*4;
+    assert.equal(stats.copiedBytes-previous,fixed+points*(colors?40:28)+actual.count*(colors?11:8)*4);
+    assert.ok(stats.memoryBytes<=pages*65536);
+    previous=stats.copiedBytes;
+  }
+});
+
+test('cropping cannot hide aliases in a skipped part of the field or cache',()=>{
+  const [effect]=pair(32,7,100),run=polygonize(effect);
+  effect.field[16*effect.zd+16*effect.yd+16]=100;
+  const positions=effect.positionArray;
+  for(const owner of [effect.field,effect.normal_cache,effect.palette]){
+    effect.positionArray=owner.subarray(0,positions.length);
+    const before=snapshot(effect);
+    assert.equal(run(),false);unchanged(effect,before);
+    assert.equal(marchingCubesDiagnostics(effect).lastFailure,'KERNEL_ARRAY_ALIAS');
+  }
+  effect.positionArray=positions;
+  assert.equal(run(),true);
+});
 
 test('sparse cases straddle word and row boundaries in source order and refresh after edits',()=>{
   const [actual,expected]=pair(67,7,500),run=polygonize(actual);
@@ -295,8 +342,11 @@ test('sparse cases straddle word and row boundaries in source order and refresh 
     oracle.edgeTable.byteLength+oracle.triTable.byteLength+6*36*4;
   assert.equal(marchingCubesDiagnostics(actual).kernel.copiedBytes,fixed+actual.count*11*4+(cases+1)*4);
   for(const o of [actual,expected])o.field.fill(-1);
+  const previous=marchingCubesDiagnostics(actual).kernel.copiedBytes;
   assert.equal(run(),true);expected.update();sameEffect(actual,expected);
   assert.equal(actual.count,0);
+  assert.equal(marchingCubesDiagnostics(actual).kernel.copiedBytes-previous,
+    oracle.edgeTable.byteLength+oracle.triTable.byteLength+6*36*4+4);
 });
 
 test('edited uniform cases still update private edge history on an otherwise empty volume',()=>{

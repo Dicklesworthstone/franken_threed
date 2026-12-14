@@ -16,8 +16,8 @@ counters from each active cube.
 The parameters are ten independent Float32 arrays (field, normal cache,
 palette, positions, normals, UVs, colors, and the three original edge lists),
 two live Int32 lookup tables, seven grid/isolation scalars, three numeric
-flags and a private Int32 cell list. `MARCHING_CUBES_PARAMETERS` records their
-exact ABI order.
+flags, a private Int32 cell list and its grid storage origin in points.
+`MARCHING_CUBES_PARAMETERS` records their exact ABI order.
 The result is the logical vertex count. Array identities, unused tails,
 source triangle order, intermediate Float32 rounding, and the original
 normal-cache X-component sentinel are preserved. The cache and edge lists
@@ -29,9 +29,18 @@ neighboring rows to find up to 31 mixed cubes at once. Each cell entry holds
 the grid index in its upper 24 bits and the r186 case in its low byte.
 An entry of `-1` ends the list. Only cases 0 and 255 can be omitted, and only
 when their live edge masks are both zero. The kernel otherwise visits the
-whole grid. Small volumes, tight budgets and lists exceeding one eighth of
-the grid use the same full traversal via an empty Int32Array. Interpolation,
-normal caching and triangle emission always run in the original order.
+whole grid. Small volumes and lists exceeding one eighth of the grid use the
+same full traversal via an empty Int32Array. Interpolation, normal caching
+and triangle emission always run in the original order.
+
+The first and last mixed cubes bound the field, normal cache and active palette
+needed by the kernel. Include every corner and one extra Z stride on either
+side for gradient neighbors. When this interval saves at least one eighth of
+the volume and the full views are independent, only that interval crosses the
+Wasm boundary. An empty list with a terminator transfers no volume bytes.
+Geometry stays in global coordinates and deferred color lookups restore the
+origin. A tight heap can use this path when even the field and active palette
+would exceed its budget. Otherwise the existing tight-heap traversal applies.
 
 The existing numeric runtime must use its default alias refusal. Overlapping
 write views are not legal for this body: ordering stores to independent
@@ -47,8 +56,8 @@ With a smaller build-time memory budget the addon keeps its full public output
 arrays and fits private vertex, normal, UV and color buffers to the available
 pages. Each store checks its private buffer limit. A surface that exceeds that
 space resumes the original update before any new geometry or cache is published.
-When the field, active palette and full normal cache would already exceed the
-private budget, the adapter checks the live X component of every cached normal.
+When the field and active palette fit but adding the full normal cache would
+exceed the budget, the adapter checks the live X component of every cached normal.
 If every sentinel is zero and storage is independent, Wasm computes each
 edge's two gradients in six Float32 scratch lanes and records touched grid
 points in a packed mask. After success the adapter writes those gradients to

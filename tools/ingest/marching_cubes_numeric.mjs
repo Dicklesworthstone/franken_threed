@@ -75,7 +75,7 @@ export function marchingCubesKernelSource() {
   field, normalCache, palette, position, normal, uv, color,
   vlist, nlist, clist, edgeTable, triTable,
   size, size2, halfsize, delta, yd, zd, isolation,
-  flatShading, enableUvs, enableColors, cells,
+  flatShading, enableUvs, enableColors, cells, gridOrigin,
 ) {
   let count = 0;
   const end = size - 2;
@@ -120,7 +120,8 @@ export function marchingCubesKernelSource() {
         }
         const bits = edgeTable[cube];
         if (bits === 0) continue;
-        const q = yOffset + x;
+        // Geometry coordinates stay global. Only storage indices are relative.
+        const q = yOffset + x - gridOrigin;
         const fx = (x - halfsize) / halfsize;
         const fx2 = fx + delta, fy2 = fy + delta, fz2 = fz + delta;
         ${edges.map(edgeSource).join('\n')}

@@ -20,7 +20,7 @@ apply(setAdd,materialPrototypes,[Object.prototype]);
 const isInteger=Number.isInteger, U8=Uint8Array, decode=globalThis.atob, charCodeAt=String.prototype.charCodeAt;
 const sliceString=String.prototype.slice;
 const F32=Float32Array,empty=new F32(0);
-const I32=Int32Array,BufferType=ArrayBuffer,noCells=new I32(0);
+const I32=Int32Array,BufferType=ArrayBuffer,isView=ArrayBuffer.isView,noCells=new I32(0);
 // The polygonizer never reads these attributes. It writes every component
 // of each emitted vertex and returns the vertex count. Disabled attributes
 // receive empty views; cache and edge lists keep their full input histories.
@@ -154,10 +154,10 @@ function deferredColorEdges(record,input,edgePositions,edgeNormals,edgeColors) {
   return edges;
 }
 
-function publishEdgeColors(edges,field,palette,isolation,colors) {
+function publishEdgeColors(edges,field,palette,isolation,colors,origin) {
   for(let at=0;at<36;at+=3) {
-    const a=edges[at],b=edges[at+1];
-    if(a<0)continue;
+    if(edges[at]<0)continue;
+    const a=edges[at]+origin,b=edges[at+1]+origin;
     const mu=(isolation-field[a])/(field[b]-field[a]);
     for(let i=0;i<3;i++) {
       const first=palette[a*3+i],second=palette[b*3+i];
@@ -206,19 +206,21 @@ function publishNormalCache(touches,v) {
 // Four neighboring rows give all eight corners. A cube is uniform iff
 // none or all of those corners are below isolation. Keep a rolling pair
 // of planes and emit mixed cases in the source's z/y/x order.
-function surfaceCells(record,v) {
+function surfaceCells(record,v,edges) {
   const {size,size3,field,isolation}=v;
-  // Keep small volumes, tight heaps and restricted fuel on the scalar path.
-  // A dense field, cache and RGB palette already require 28 bytes per point.
-  if(!canIndex || size<16 || record.byteBudget<32*size3 || record.kernel.manifest.maxIterations<size3)return noCells;
+  // Keep the existing tight-heap path when its mandatory inputs still fit.
+  // If the field and active palette alone exceed the budget, only a window
+  // can run in Wasm, even with the compact normal-cache representation.
+  if(!canIndex || size<16 || !record.byteBudget || record.kernel.manifest.maxIterations<size3 ||
+      (record.byteBudget<32*size3 && record.byteBudget>=size3*(edges?4:16)))return noCells;
   const values=numericF32Window(field,0,size3);
   const width=size-3,blocks=((width+30)/31)|0,plane=blocks*(width+1);
   // Dense fields retain the scalar walk. Bound the list to one eighth
   // of the grid, plus one terminator. At size <= 256 q fits in 24 bits.
-  const capacity=size3>>>3;
+  const capacity=record.byteBudget<size3/2+4?(record.byteBudget>>>2)-1:size3>>>3;
   if(record.surface?.size!==size){
     const buffer=new BufferType((capacity+1)*4);
-    record.surface={size,buffer,cells:new I32(buffer),rows:new I32(2*plane)};
+    record.surface={size,buffer,cells:new I32(buffer),rows:new I32(2*plane),start:0,end:0};
   }
   const {buffer,cells,rows}=record.surface;
   let count=0;
@@ -252,7 +254,29 @@ function surfaceCells(record,v) {
     }
   }
   cells[count]=-1;
+  // Ordered indices bound every corner, even with edited mixed-case masks.
+  // Include one Z stride on either side for centered gradient differences.
+  record.surface.start=count?(cells[0]>>>8)-v.zd:0;
+  record.surface.end=count?(cells[count-1]>>>8)+2*v.zd+v.yd+2:0;
   return new I32(buffer,0,count+1);
+}
+
+// Narrow only independent full-size views. Otherwise a write to a trimmed
+// part of the field could change a later cube in the original traversal.
+function surfaceWindow(record,input,edges,edgePositions,edgeNormals,edgeColors) {
+  const v=input.values,{start,end}=record.surface;
+  if(end-start>v.size3*0.875 || !isView(record.edgeTable) ||
+      data(record.edgeTable,0)!==0 || data(record.edgeTable,255)!==0)return null;
+  const others=[v.normal_cache,v.palette,v.positionArray,v.normalArray,input.uvs,input.colors,
+    edgePositions,edgeNormals,edgeColors,record.edgeTable,record.triTable];
+  if(!isolatedNumericF32View(v.field,v.size3,others))return null;
+  others[0]=v.field;
+  if(!isolatedNumericF32View(v.normal_cache,3*v.size3,others))return null;
+  others[1]=v.normal_cache;
+  if(!edges&&!isolatedNumericF32View(v.palette,3*v.size3,others))return null;
+  return {origin:start,field:numericF32Window(v.field,start,end),
+    cache:numericF32Window(v.normal_cache,3*start,3*end),
+    palette:edges?empty:numericF32Window(v.palette,3*start,3*end)};
 }
 
 /**
@@ -283,19 +307,22 @@ export function tryMarchingCubesUpdate(receiver,object,token,edgePositions,edgeN
     if (!input) return fallback('MARCHING_CUBES_OBJECT_GUARD');
   }
   const v=input.values;
-  let count,edges,compact;
+  let count,edges,compact,window;
   try {
     edges=deferredColorEdges(record,input,edgePositions,edgeNormals,edgeColors);
-    compact=compactNormalCache(record,input,edges,edgePositions,edgeNormals,edgeColors);
-    count=kernel.run(v.field,compact??v.normal_cache,edges?empty:v.palette,v.positionArray,v.normalArray,input.uvs,input.colors,
+    const cells=surfaceCells(record,v,edges);
+    if(cells!==noCells)window=surfaceWindow(record,input,edges,edgePositions,edgeNormals,edgeColors);
+    if(!window)compact=compactNormalCache(record,input,edges,edgePositions,edgeNormals,edgeColors);
+    count=kernel.run(window?.field??v.field,window?.cache??compact??v.normal_cache,window?.palette??(edges?empty:v.palette),
+      v.positionArray,v.normalArray,input.uvs,input.colors,
       edgePositions,edgeNormals,edges??edgeColors,record.edgeTable,record.triTable,
       v.size,v.size2,v.halfsize,v.delta,v.yd,v.zd,v.isolation,
-      compact?input.flat+2:input.flat,v.enableUvs ? 1 : 0,edges ? -1 : v.enableColors ? 1 : 0,surfaceCells(record,v));
+      compact?input.flat+2:input.flat,v.enableUvs ? 1 : 0,edges ? -1 : v.enableColors ? 1 : 0,cells,window?.origin??0);
   } catch {return fallback(kernel.diagnostics.lastGuardFailure ?? 'MARCHING_CUBES_EXECUTION');}
   // Own writable data count was guarded. No caller code has run since the last
   // snapshot. This is after native output publication: no fallback below here.
   if(compact)publishNormalCache(compact,v);
-  if(edges)publishEdgeColors(edges,v.field,v.palette,v.isolation,edgeColors);
+  if(edges)publishEdgeColors(edges,v.field,v.palette,v.isolation,edgeColors,window?.origin??0);
   object.count=count;
   stats.wasmCalls++;stats.lastFailure=null;
   return true;
