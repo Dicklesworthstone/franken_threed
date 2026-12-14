@@ -140,6 +140,35 @@ impl SceneCoreBridge {
             .map_err(|e| e.to_string())
     }
 
+    /// Updates a contiguous run of nodes in one call. Each row contains
+    /// position xyz, quaternion xyzw and scale xyz in source precision.
+    /// Validate the whole packet before mutating any node.
+    pub fn set_trs_batch(&mut self, first: u32, values: &[f64]) -> Result<(), String> {
+        self.total_wasm_calls += 1;
+        let (rows, tail) = values.as_chunks::<10>();
+        if !tail.is_empty() || !values.iter().all(|x| x.is_finite()) {
+            return Err("expected ten finite TRS components per node".to_string());
+        }
+        let handles = self
+            .handles
+            .get(first as usize..)
+            .and_then(|rest| rest.get(..rows.len()))
+            .ok_or_else(|| "TRS batch exceeds live scene nodes".to_string())?;
+        // The bridge only appends nodes. Each live handle uses the same
+        // dirty propagation and upload history as the scalar setter.
+        for (&handle, &[tx, ty, tz, rx, ry, rz, rw, sx, sy, sz]) in handles.iter().zip(rows) {
+            self.scene
+                .set_trs(
+                    handle,
+                    Vector3::new(tx, ty, tz),
+                    Quaternion::new(rx, ry, rz, rw),
+                    Vector3::new(sx, sy, sz),
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
     /// Acquires the next retired slot in the 3-frame staging ring for `epoch`.
     pub fn begin_frame(&mut self, epoch: u64) -> Result<u32, String> {
         self.total_wasm_calls += 1;
@@ -461,6 +490,13 @@ impl WasmSceneCoreBridge {
             .map_err(|e| JsValue::from_str(&e))
     }
 
+    /// Copies a dense run of local poses from one Float64Array.
+    pub fn set_trs_batch(&mut self, first: u32, values: &[f64]) -> Result<(), JsValue> {
+        self.inner
+            .set_trs_batch(first, values)
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
     /// Begins staging frame `epoch` and returns the acquired ring slot (`0..3`).
     pub fn begin_frame(&mut self, epoch: u64) -> Result<u32, JsValue> {
         self.inner
@@ -552,6 +588,46 @@ impl WasmSceneCoreBridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_poses_match_scalar_updates_and_reject_partial_publication() {
+        let mut batch = SceneCoreBridge::new(4, 4096).unwrap();
+        let mut scalar = SceneCoreBridge::new(4, 4096).unwrap();
+        for bridge in [&mut batch, &mut scalar] {
+            for parent in [-1, 0, 1, -1] {
+                bridge
+                    .add_node(parent, 1., 2., 3., 0., 0., 0., 1., 1., 1., 1., 1.)
+                    .unwrap();
+            }
+            bridge.begin_frame(1).unwrap();
+            bridge.propagate_and_pack_staging().unwrap();
+            bridge.acknowledge_staging_upload(1, 0).unwrap();
+        }
+        let rows = [
+            4., 5., 6., 0., 0., 1., 0., -2., 1., 1., 7., 8., 9., 0., 1., 0., 0., 1., 2., 3.,
+        ];
+        let mut invalid = rows;
+        invalid[19] = f64::NAN;
+        assert!(batch.set_trs_batch(1, &invalid).is_err());
+        assert!(batch.set_trs_batch(3, &rows).is_err());
+        assert!(batch.set_trs_batch(1, &rows[..19]).is_err());
+        batch.set_trs_batch(4, &[]).unwrap();
+        assert!(batch.propagate_and_pack_staging().unwrap().is_empty());
+        let calls = batch.stats_words()[3];
+        batch.set_trs_batch(1, &rows).unwrap();
+        assert_eq!(batch.stats_words()[3], calls + 1);
+        scalar
+            .set_trs(1, 4., 5., 6., 0., 0., 1., 0., -2., 1., 1.)
+            .unwrap();
+        scalar
+            .set_trs(2, 7., 8., 9., 0., 1., 0., 0., 1., 2., 3.)
+            .unwrap();
+        assert_eq!(
+            batch.propagate_and_pack_staging().unwrap(),
+            scalar.propagate_and_pack_staging().unwrap()
+        );
+        assert_eq!(batch.last_dirty_slots(), &[1, 2]);
+    }
 
     #[test]
     fn scene_core_bridge_propagates_hierarchy_and_packs_single_staging_slice() {

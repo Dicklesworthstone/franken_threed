@@ -95,6 +95,32 @@ test('automatic ring sizing fits a declared H1 scene, bounded by device limits a
   }
 });
 
+test('dense pose packets preserve active captures, scalar compatibility and source subviews', async () => {
+  for (const bulk of [true, false]) {
+    const f = fixture(), encoder = f.encoder(), calls = [];
+    for (const x of [1,2,3]) add(f, [x,0,0]);
+    if (bulk) f.core.set_trs_batch = (first, rows) => {
+      calls.push([first, rows.length]);
+      for (let i = 0; i < rows.length; i += 10) f.core.set_trs(first + i / 10, ...rows.subarray(i, i + 10));
+    };
+    const packet = new Float64Array([NaN, 4,5,6,...rotation,...scale, 7,8,9,...rotation,...scale, NaN]);
+    const set = f.bridge.setTrsBatch, rows = packet.subarray(1,21);
+    f.bridge.beginFrame(); encoder.draw(f.bridge.encodeTransformUpdates(encoder));
+    assert.throws(() => set(1, new Float32Array(10)), /Float64Array/);
+    assert.throws(() => set(1, rows.subarray(1)), /RUST_CORE_VALUE/);
+    assert.throws(() => set(2, rows), /RUST_CORE_VALUE/);
+    if (!bulk) assert.throws(() => set(1, packet.subarray(2)), /nonfinite/);
+    assert.equal(f.core.dirty.size, 0);
+    set(3, new Float64Array()); set(1, rows); packet.fill(-2);
+    assert.deepEqual(calls, bulk ? [[1,20]] : []);
+    const updated = f.bridge.encodeTransformUpdates(encoder);
+    assert.deepEqual(updated.upload.dirtySlots, [1,2]);
+    encoder.draw(updated); await submit(f, encoder);
+    assert.deepEqual(encoder.draws.map(a => [a[3], a[15], a[27]]), [[1,2,3],[1,4,7]]);
+    f.bridge.dispose();
+  }
+});
+
 test('a first persistent draw consumes a complete staging capture and subsequent sparse changes in order', async () => {
   const f = fixture(); add(f, [3, 0, 0]); const node = add(f, [5, 0, 0]);
   f.bridge.beginFrame(); f.bridge.flushDirtyTransformsToStaging();

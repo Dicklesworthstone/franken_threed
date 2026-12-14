@@ -21,6 +21,9 @@
 export const RUST_CORE_RING_SLOTS = 3;
 export const RUST_CORE_DEFAULT_STAGING_BYTES = 65536;
 export const RUST_CORE_TRANSFORM_BYTES = 48;
+const typedArray = Object.getPrototypeOf(Float64Array.prototype);
+const typedArrayKind = Object.getOwnPropertyDescriptor(typedArray, Symbol.toStringTag).get;
+const typedArrayLength = Object.getOwnPropertyDescriptor(typedArray, 'length').get;
 
 function uint(value, name, maximum = 0xffffffff, minimum = 0) {
   if (!Number.isSafeInteger(value) || value < minimum || value > maximum)
@@ -224,6 +227,25 @@ export function createRustCoreWebGpuBridge({
         r[0], r[1], r[2], r[3],
         s[0], s[1], s[2],
       );
+    },
+
+    /** Synchronous dense local poses in position xyz, quaternion xyzw,
+     * scale xyz order. The input can be reused as soon as this returns. */
+    setTrsBatch(first, values) {
+      ensureLive();
+      uint(first, 'first node index', nodeCount);
+      if (typedArrayKind.call(values) !== 'Float64Array')
+        throw new TypeError('RUST_CORE_VALUE: a TRS batch requires Float64Array');
+      const length = typedArrayLength.call(values);
+      if (length % 10 || length / 10 > nodeCount - first)
+        throw new RangeError('RUST_CORE_VALUE: expected ten components per live node');
+      // Copy before wasm-bindgen can grow memory and detach a caller view.
+      const rows = new Float64Array(values);
+      if (!length) return;
+      if (typeof core.set_trs_batch === 'function') return core.set_trs_batch(first, rows);
+      // Older runtime packages expose only the scalar entry point.
+      if (!rows.every(Number.isFinite)) throw new TypeError('RUST_CORE_VALUE: nonfinite TRS component');
+      for (let i = 0; i < length; i += 10) core.set_trs(first + i / 10, ...rows.subarray(i, i + 10));
     },
 
     beginFrame() {
