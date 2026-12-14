@@ -963,7 +963,7 @@ function submittedMaterialColor(draw) {
   return Array.from(new Float32Array(bytes.buffer, bytes.byteOffset + offset).slice(16, 19));
 }
 
-test('WebGL accepted material selection survives a GUI replacement during pipeline preparation while values stay live', async t => {
+test('WebGL keeps the accepted material and color through preparation and observes edits on reuse', async t => {
   const TC = await import(pathToFileURL(path.join(root, 'build/three.module.js')));
   const device = recordingDevice(), c = canvasFixture(), Renderer = createWebGLRendererClass(TC);
   const renderer = new Renderer({canvas: c.canvas, device}), gate = deferred(), started = deferred();
@@ -983,7 +983,7 @@ test('WebGL accepted material selection survives a GUI replacement during pipeli
   const accepted = submittedSurfaceDraws(device);
   assert.equal(accepted.length, 1, 'the accepted frame completes once after its pipeline is ready');
   assert.equal(accepted[0].pipeline.primitive.cullMode, 'back', 'the accepted source material still selects the raster state');
-  assert.deepEqual(submittedMaterialColor(accepted[0]), [.25, .5, .75], 'selection capture does not clone material values');
+  assert.deepEqual(submittedMaterialColor(accepted[0]), [1, 0, 0], 'the first draw predates the GUI edit');
   assert.equal(mesh.material, next, 'rendering never restores a stale selector onto the application object');
   assert.equal(c.acquired(), 1); assert.equal(renderer._deferredError, null);
   renderer.render(scene, camera); await flush(renderer);
@@ -991,6 +991,12 @@ test('WebGL accepted material selection survives a GUI replacement during pipeli
   assert.equal(draws.length, 2); assert.equal(c.acquired(), 2);
   assert.equal(draws[1].pipeline.primitive.cullMode, 'front');
   assert.deepEqual(submittedMaterialColor(draws[1]), [0, 0, 1], 'the next accepted request sees the GUI selection');
+  mesh.material = first;
+  renderer.render(scene, camera); await flush(renderer);
+  const reused = submittedSurfaceDraws(device);
+  assert.equal(reused.length, 3); assert.equal(c.acquired(), 3);
+  assert.equal(reused[2].pipeline.primitive.cullMode, 'back');
+  assert.deepEqual(submittedMaterialColor(reused[2]), [.25, .5, .75], 'the edit is visible when the original material returns');
   assert.equal(renderer._deferredError, null); assert.equal(renderer._materialCaptureValues, 0);
 });
 
