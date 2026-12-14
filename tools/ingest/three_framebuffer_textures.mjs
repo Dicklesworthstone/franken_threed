@@ -64,7 +64,7 @@ export function createThreeFramebufferTextures({three, device, getFormat, signal
   if (signal?.aborted) abort(); else signal?.addEventListener('abort', abort, {once: true});
   if (!terminal && device.lost?.then) releaseDeviceLoss = subscribeGpuDeviceLoss(device.lost,
     info => stop(new ThreeFramebufferTextureError('LOST', info?.message ?? 'WebGPU device lost')), stop);
-  function inspect(texture, format = getFormat(), layoutOnly = false) {
+  function inspect(texture, format = undefined, layoutOnly = false) {
     live();
     if (!(texture instanceof three.FramebufferTexture) || texture.isFramebufferTexture !== true ||
         texture.isDepthTexture || texture.isCubeTexture || texture.isArrayTexture || texture.is3DTexture)
@@ -76,6 +76,8 @@ export function createThreeFramebufferTextures({three, device, getFormat, signal
       format = texture.type === three.UnsignedByteType ? `rgba8unorm${linear ? '' : '-srgb'}`
         : linear && texture.type === three.HalfFloatType ? 'rgba16float'
           : linear && texture.type === three.FloatType ? 'rgba32float' : null;
+    } else if (format === undefined) {
+      format = getFormat();
     }
     if (!texelBytes.has(format) || texture.mipmaps?.length || texture.internalFormat != null || typeof texture.generateMipmaps !== 'boolean')
       fail('FORMAT', 'Expected an admitted framebuffer format with no authored mip or internal format override');

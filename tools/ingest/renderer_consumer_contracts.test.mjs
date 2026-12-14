@@ -647,11 +647,19 @@ test('ambient occlusion shader/noise changes and opaque pass mutations remain ex
   }
 });
 
-test('SAOPass retains exact execution while its source random hash differs on the native raster path', async () => {
-  const graph = await buildModuleGraph(passFixture(`import {SAOPass} from 'sao';
+test('pinned SAOPass routes cleanly and rejects tampered pass or shader dependencies', async () => {
+  const entry = passFixture(`import {SAOPass} from 'sao';
     composer.addPass(new SAOPass(scene, camera)); composer.render();`,
-  {sao: new URL('examples/jsm/postprocessing/SAOPass.js', upstream).href}).entry);
-  assert.equal(evaluateGraphRoutes(graph, decideRendererRoute, environment)[0].decision.route, 'exact-backend');
+  {sao: new URL('examples/jsm/postprocessing/SAOPass.js', upstream).href}).entry;
+  const graph = await buildModuleGraph(entry);
+  assert.deepEqual(extractGraphRoutingFacts(graph).escapes, []);
+  assert.equal(evaluateGraphRoutes(graph, decideRendererRoute, environment)[0].decision.route, 'general-webgpu');
+  for (const dependency of ['SAOPass.js', 'SAOShader.js', 'DepthLimitedBlurShader.js']) {
+    const tampered = await buildModuleGraph(entry, {
+      transformModule: (text, {url}) => url.endsWith(`/${dependency}`) ? text + '\n// changed\n' : null,
+    });
+    assert.equal(evaluateGraphRoutes(tampered, decideRendererRoute, environment)[0].decision.route, 'exact-backend', dependency);
+  }
 });
 
 test('pinned OutlinePass retains selection/style controls and both scoped scene draws', async () => {

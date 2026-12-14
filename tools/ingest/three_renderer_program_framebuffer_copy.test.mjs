@@ -323,3 +323,93 @@ test('source-invalid format and storage encoding copies fail instead of introduc
   }
   assert.equal(blits(f).length, 0);
 });
+
+test('pre-init WebGLRenderer copyFramebufferToTexture queues in FIFO order after render and before consumer draw', async t => {
+  const device = geometryDevice(), events = [];
+  device.destroy = () => {};
+  Object.assign(device.limits, {maxTextureDimension2D: 8192, maxTextureDimension3D: 256, maxTextureArrayLayers: 256,
+    maxColorAttachments: 8, maxColorAttachmentBytesPerSample: 32});
+  device.features = new Set(['float32-filterable']);
+  device.createTexture = descriptor => ({dimension: '2d', sampleCount: 1, mipLevelCount: 1, ...descriptor,
+    width: descriptor.size.width ?? descriptor.size[0], height: descriptor.size.height ?? descriptor.size[1],
+    depthOrArrayLayers: descriptor.size.depthOrArrayLayers ?? descriptor.size[2] ?? 1,
+    createView(view = {}) { return {texture: this, descriptor: view}; }, destroy() { this.destroyed = true; }});
+  device.createSampler = descriptor => ({...descriptor}); device.queue.writeTexture = () => {};
+  device.createRenderPipeline = descriptor => ({...descriptor, getBindGroupLayout: () => ({})});
+  const create = device.createCommandEncoder;
+  device.createCommandEncoder = descriptor => {
+    const encoder = create();
+    return {...encoder, beginRenderPass(options) {
+      const pass = encoder.beginRenderPass(options), record = device.passes.at(-1); record.label = descriptor?.label;
+      return {...pass, setViewport(...value) { record.viewport = value; pass.setViewport(...value); }};
+    }, copyTextureToTexture() {}};
+  };
+  const submit = device.queue.submit;
+  device.queue.submit = commands => { commands.flat().forEach(command => events.push(command)); submit(commands); };
+  let configuration, releaseGpu;
+  const gpu = {requestAdapter: () => new Promise(resolve => { releaseGpu = () => resolve({features: new Set(), requestDevice: async () => device}); })};
+  const canvas = {width: 32, height: 24, style: {}, getContext: () => ({
+    configure(value) { configuration = value; }, unconfigure() {},
+    getCurrentTexture() { return device.createTexture({size: [canvas.width, canvas.height], format: configuration.format, usage: configuration.usage}); },
+  })};
+  const Renderer = createWebGLRendererClass(T, {gpu}), renderer = new Renderer({canvas});
+  t.after(() => renderer.dispose());
+  const camera = new T.OrthographicCamera(-1, 1, 1, -1, .1, 10); camera.position.z = 4;
+  const makeScene = material => {
+    const s = new T.Scene(), g = new T.PlaneGeometry(2, 2);
+    s.add(new T.Mesh(g, material)); t.after(() => { g.dispose(); material.dispose(); }); return s;
+  };
+  const image = new T.FramebufferTexture(8, 8);
+  image.generateMipmaps = true; image.minFilter = T.LinearMipmapLinearFilter; image.needsUpdate = true;
+  const withUpdate = new T.FramebufferTexture(8, 6); withUpdate.onUpdate = () => {};
+  t.after(() => { image.dispose(); withUpdate.dispose(); });
+  assert.throws(() => renderer.copyFramebufferToTexture(withUpdate), /onUpdate/);
+  assert.throws(() => renderer.copyFramebufferToTexture(image, new T.Vector2(99, 0)), /exceeds the selected source/);
+
+  renderer.render(makeScene(new T.MeshBasicMaterial({color: 0xff0000})), camera);
+  const pos = new T.Vector2(3, 2);
+  renderer.copyFramebufferToTexture(image, pos);
+  pos.set(0, 0); // mutating caller vector after call must not alter queued copy region
+  const laterTarget = new T.WebGLRenderTarget(8, 8, {type: T.HalfFloatType});
+  t.after(() => laterTarget.dispose());
+  renderer.setRenderTarget(null);
+  renderer.render(makeScene(new T.MeshBasicMaterial({map: image})), camera);
+  // Even a later render target mutated to an unsupported type must not crash prepareFramebuffer/getFormat during canvas copy drain.
+  renderer.setRenderTarget(laterTarget);
+  laterTarget.texture.type = T.IntType;
+  releaseGpu();
+  await renderer.waitForGPU();
+
+  const labels = events.map(e => e.label).filter(l => l?.includes('framebuffer'));
+  assert.deepEqual(labels, [...Array(3).fill('f3d-webgl-framebuffer-initialize'), 'f3d-public-framebuffer-copy']);
+  const copy = events.find(e => e.label === 'f3d-public-framebuffer-copy');
+  assert.deepEqual(region(copy), [3, 2, 24, 0]);
+  assert.equal(renderer._getSampledTextureInputs().diagnostics.framebuffers.bindings, 0);
+
+  // Disposing or mutating type/mip descriptors of a queued pre-init framebuffer texture rejects cleanly.
+  const makeDeferredRenderer = () => {
+    let release;
+    const deferredGpu = {requestAdapter: () => new Promise(resolve => { release = () => resolve({features: new Set(), requestDevice: async () => device}); })};
+    const c = {width: 32, height: 24, style: {}, getContext: () => ({
+      configure(value) { configuration = value; }, unconfigure() {},
+      getCurrentTexture() { return device.createTexture({size: [32, 24], format: configuration.format, usage: configuration.usage}); },
+    })};
+    const DeferredRenderer = createWebGLRendererClass(T, {gpu: deferredGpu}), r = new DeferredRenderer({canvas: c});
+    t.after(() => r.dispose());
+    return {r, release: () => release()};
+  };
+  const d1 = makeDeferredRenderer();
+  const disposedTex = new T.FramebufferTexture(8, 8);
+  d1.r.copyFramebufferToTexture(disposedTex);
+  disposedTex.dispose();
+  d1.release();
+  await assert.rejects(() => d1.r.waitForGPU(), /disposed before queued copy/);
+
+  const d2 = makeDeferredRenderer();
+  const mutatedTex = new T.FramebufferTexture(8, 8);
+  t.after(() => mutatedTex.dispose());
+  d2.r.copyFramebufferToTexture(mutatedTex);
+  mutatedTex.type = T.HalfFloatType;
+  d2.release();
+  await assert.rejects(() => d2.r.waitForGPU(), /descriptor changed before queued copy/);
+});

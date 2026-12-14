@@ -194,3 +194,28 @@ test('dispose and repeated release remove every pending value and make retained 
   assert.equal(first.uniformsFor(m, m.uniforms), m.uniforms);
   assert.throws(() => owner.capture([m]), {code: 'THREE_PROGRAM_UNIFORM_SNAPSHOT_DISPOSED'});
 });
+
+test('shared UniformsGroup deduplicates across many materials in one capture and isolates rejected earlier materials', t => {
+  const owner = fixture(t, {maxMaterials: 128, maxCaptureBytes: 256 * 1024});
+  const shared = new T.UniformsGroup().setName('LightingData');
+  const positions = Array.from({length: 120}, (_, i) => new T.Uniform(new T.Vector4(i, 1, 2, 0)));
+  shared.add(positions);
+  const bad = material();
+  Object.defineProperty(bad.uniforms, 'poison', {get() { return {value: 1}; }, enumerable: true});
+  bad.uniformsGroups = [shared];
+  const mats = Array.from({length: 80}, () => {
+    const m = material();
+    m.uniformsGroups = [shared];
+    return m;
+  });
+  const frame = owner.capture([bad, ...mats]);
+  assert.ok(frame);
+  assert.equal(frame.has(bad), false);
+  assert.equal(frame.groupsFor(mats[0]).length, 1);
+  for (let i = 1; i < mats.length; i++) {
+    assert.equal(frame.groupsFor(mats[i])[0], frame.groupsFor(mats[0])[0]);
+  }
+  assert.ok(frame.bytes < 200 * 1024, `expected deduplicated bytes < 200KiB, got ${frame.bytes}`);
+  frame.release();
+  assert.equal(owner.allocatedBytes, 0);
+});

@@ -1815,3 +1815,81 @@ test("confined Object.keys(constObj).forEach with pure regex branch narrowing cl
     assert.deepEqual(discover(`${imports} ${unsafe}`), [], unsafe);
   }
 });
+
+test("pure 6-face cube URL builders and private GUI dropdown options close assets while rejecting exports or escapes", () => {
+  const pcdUrl = rootUrl + "examples/jsm/loaders/PCDLoader.js";
+  const guiUrl = rootUrl + "examples/jsm/libs/lil-gui.module.min.js";
+  const cubeReqs = discover(`import * as THREE from 'three';
+    const genCubeUrls = function (prefix, postfix) {
+      return [
+        prefix + 'px' + postfix, prefix + 'nx' + postfix,
+        prefix + 'py' + postfix, prefix + 'ny' + postfix,
+        prefix + 'pz' + postfix, prefix + 'nz' + postfix
+      ];
+    };
+    const urls = genCubeUrls('textures/cube/pisa/', '.png');
+    new THREE.CubeTextureLoader().load(urls);`);
+  assert.deepEqual(
+    cubeReqs.map(r => r.url),
+    ['px', 'nx', 'py', 'ny', 'pz', 'nz'].map(f => `textures/cube/pisa/${f}.png`),
+  );
+
+  const pcdReqs = discover(`import { PCDLoader } from ${JSON.stringify(pcdUrl)};
+    import { GUI } from ${JSON.stringify(guiUrl)};
+    const loader = new PCDLoader();
+    const loadCloud = function (file) {
+      loader.load('./models/pcd/' + file, function (points) {
+        const gui = new GUI();
+        gui.addColor(points.material, 'color').onChange(() => {});
+        gui.add(points, 'name', ['ascii/a.pcd', 'binary/b.pcd']).name('type').onChange(e => {
+          gui.destroy();
+          loadCloud(e);
+        });
+      });
+    };
+    loadCloud('binary/b.pcd');`);
+  assert.deepEqual(
+    pcdReqs.map(r => r.url).sort(),
+    ['./models/pcd/ascii/a.pcd', './models/pcd/binary/b.pcd'],
+  );
+
+  for (const unsafe of [
+    `import * as THREE from 'three'; export const gen = (p, s) => [p+'px'+s,p+'nx'+s,p+'py'+s,p+'ny'+s,p+'pz'+s,p+'nz'+s]; new THREE.CubeTextureLoader().load(gen('a/', '.png'));`,
+    `import * as THREE from 'three'; const gen = (p, s) => [p+'px'+s,p+'nx'+s]; new THREE.CubeTextureLoader().load(gen('a/', '.png'));`,
+    `import * as THREE from 'three'; const gen = (p, s) => [p+'px'+s,p+'nx'+s,p+'py'+s,p+'ny'+s,p+'pz'+s,dyn]; new THREE.CubeTextureLoader().load(gen('a/', '.png'));`,
+    `import { PCDLoader } from ${JSON.stringify(pcdUrl)}; import { GUI } from ${JSON.stringify(guiUrl)};
+     const loader = new PCDLoader(); const load = f => loader.load('p/' + f, pts => { const g = new GUI(); leak(g); g.add(pts, 'name', ['a.pcd']).onChange(e => load(e)); }); load('a.pcd');`,
+  ]) {
+    assert.deepEqual(discover(unsafe), [], unsafe);
+  }
+});
+
+test("pure DefaultLoadingManager observer callbacks preserve discovery while escaping or mutating uses fail closed", () => {
+  const exrUrl = rootUrl + "examples/jsm/loaders/EXRLoader.js";
+  const good = discover(`import * as THREE from 'three';
+    import { EXRLoader } from ${JSON.stringify(exrUrl)};
+    let pmrem;
+    THREE.DefaultLoadingManager.onLoad = function () { pmrem.dispose(); };
+    THREE.DefaultLoadingManager.onProgress = (url, loaded, total) => { console.log(url, loaded, total); };
+    new EXRLoader().load('textures/piz_compressed.exr');
+    new THREE.TextureLoader().load('textures/equirectangular/2294472375_24a3b8ef46_o.jpg');`);
+  assert.deepEqual(
+    good.map(r => [r.loader, r.url]),
+    [
+      ["EXRLoader", "textures/piz_compressed.exr"],
+      ["TextureLoader", "textures/equirectangular/2294472375_24a3b8ef46_o.jpg"],
+    ],
+  );
+
+  for (const unsafe of [
+    `import * as THREE from 'three'; THREE.DefaultLoadingManager.onLoad = function () { return this; }; new THREE.TextureLoader().load('a.png');`,
+    `import * as THREE from 'three'; THREE.DefaultLoadingManager.onLoad = function (x = this) { return x; }; new THREE.TextureLoader().load('a.png');`,
+    `import * as THREE from 'three'; THREE.DefaultLoadingManager.onLoad = function () { return arguments.length; }; new THREE.TextureLoader().load('a.png');`,
+    `import * as THREE from 'three'; THREE.DefaultLoadingManager.onLoad = function () { eval('1'); }; new THREE.TextureLoader().load('a.png');`,
+    `import * as THREE from 'three'; THREE.DefaultLoadingManager.setURLModifier(u => u); new THREE.TextureLoader().load('a.png');`,
+    `import * as THREE from 'three'; const m = THREE.DefaultLoadingManager; m.onLoad = () => {}; new THREE.TextureLoader().load('a.png');`,
+    `import * as THREE from 'three'; THREE.DefaultLoadingManager.onLoad = externalHandler; new THREE.TextureLoader().load('a.png');`,
+  ]) {
+    assert.deepEqual(discover(unsafe), [], unsafe);
+  }
+});

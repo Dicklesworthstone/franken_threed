@@ -53,6 +53,13 @@ const SVG_LOADER = 'sha256:a58536582ec55d41d9ed8bedaf0633398cf9004110cb4a9741d57
 const VOLUME_SLICE = 'sha256:2490d903e4c30cb84a0f7d769b6c6e4da5963bbb75495e3f41947769b65f9c30';
 const VOLUME = 'sha256:6edcc5dfa6b2a377fde2345e65374ddbe92f365d91150ca27f578a0a35c217ea';
 const NRRD_LOADER = 'sha256:d5d8caeba4bd6ec7a04a79da2147e649c23d26a82e9f8cc81c32b7d20a2edb74';
+const OBB_MATH = 'sha256:3297db79bdf0a33525ef06fe7478fd921dcffb7699df1059e189bbdf2c0fae58';
+const USDA_PARSER = 'sha256:de0fdef9cf8d392a4799b73b64adb678c1324176366635de47d1c738e315de0a';
+const USDC_PARSER = 'sha256:636747f63b4e118d67f0b6336cb0986cee616e87951e368b1c14948018d5df8e';
+const USD_COMPOSER = 'sha256:ab69972fe70cdb53a6ffa935ba4dbe541cbac4dc6c1b28faa3a3ad389e15cefb';
+const USD_LOADER = 'sha256:2fc767b02d8f8e7c30610f4daef50a09c0616cf23d2a455473a6ef12d4477ae9';
+const MESHOPT_SIMPLIFIER = 'sha256:614402ffac05c8a40711f0d9a5d9a904dadc3ee2e7ed56d4568751dbd7fc8c35';
+const SIMPLIFY_MODIFIER = 'sha256:d1e1482576667e0fe7a3e69779861b69ce52ed308eae68f2cdca78a52334ce64';
 const LIL_GUI = 'sha256:5e31e7fc4d3a1268550b948463eabe06c7a6c03c158ccb99c78616d2c9682518';
 const TSL = 'sha256:6e6b92d8ce467818944f73815a96abadc6392fb34de577d479a23810b6aeeed0';
 export const RENDER_PIPELINE_EXPORTS = new Set(['RenderPipeline', 'DirectRenderPipeline', 'PostProcessing']);
@@ -88,6 +95,13 @@ const PURE_ADDON_SOURCES = new Map([
   [VOLUME_SLICE, {name: 'VolumeSlice', maxImports: 1}],
   [VOLUME, {name: 'Volume', deps: {three: 'base', '../misc/VolumeSlice.js': VOLUME_SLICE}}],
   [NRRD_LOADER, {name: 'NRRDLoader', deps: {three: 'base', '../libs/fflate.module.js': FFLATE, '../misc/Volume.js': VOLUME}}],
+  [OBB_MATH, {name: 'OBB', maxImports: 1}],
+  [USDA_PARSER, {name: 'USDAParser', maxImports: 0}],
+  [USDC_PARSER, {name: 'USDCParser', maxImports: 0}],
+  [USD_COMPOSER, {name: 'USDComposer', maxImports: 1}],
+  [USD_LOADER, {name: 'USDLoader', deps: {three: 'base', '../libs/fflate.module.js': FFLATE, './usd/USDAParser.js': USDA_PARSER, './usd/USDCParser.js': USDC_PARSER, './usd/USDComposer.js': USD_COMPOSER}}],
+  [MESHOPT_SIMPLIFIER, {name: 'meshopt_simplifier', maxImports: 0}],
+  [SIMPLIFY_MODIFIER, {name: 'SimplifyModifier', deps: {three: 'base', '../libs/meshopt_simplifier.module.js': MESHOPT_SIMPLIFIER, '../utils/BufferGeometryUtils.js': BUFFER_GEOMETRY_UTILS}}],
 ]);
 
 /** Return contracts only for a completely analyzed graph and verified imports.

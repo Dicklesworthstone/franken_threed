@@ -1012,3 +1012,201 @@ test('verified r186 Effects (Anaglyph, ParallaxBarrier, Stereo) and EdgeSplitMod
   const edgeCode = fs.readFileSync(new URL(edgeSplitUrl), 'utf8') + '\n// tampered\n';
   assert.ok(analyzeModuleAst(edgeCode, edgeSplitUrl, {}, tamperedEdge.contracts.get(edgeSplitUrl)).routing_facts.escapes.length > 0);
 });
+
+test('Wave-11 SAOPass, pure loader/geometry addons, nullable PASS locals, and 0-arg GUI/Promise/TextureLoader listeners close ownership while SMAAPass and escapes stay conservative', () => {
+  const upstream = new URL('../../upstream/three.js/', import.meta.url);
+  const threeModule = new URL('build/three.module.js', upstream).href;
+  const entry = new URL('examples/wave11_app.js', upstream).href;
+  const loadMod = url => {
+    const code = fs.readFileSync(new URL(url), 'utf8');
+    const a = analyzeModuleAst(code, url);
+    const reqs = a.staticImports.map(r => ({
+      ...r, resolved_id: r.specifier === 'three' ? threeModule : new URL(r.specifier, url).href, module_type: 'javascript',
+    }));
+    return {
+      id: url, code,
+      node: {
+        id: url, module_type: 'javascript', content_hash: hash(code),
+        static_imports: reqs, static_exports: a.staticExports, dynamic_imports: a.dynamicImports,
+        renderer_construction_sites: a.renderer_construction_sites,
+        routing_facts: a.routing_facts, routingFacts: a.routing_facts,
+      },
+    };
+  };
+  const urls = [
+    new URL('examples/jsm/controls/OrbitControls.js', upstream).href,
+    new URL('examples/jsm/libs/lil-gui.module.min.js', upstream).href,
+    new URL('examples/jsm/postprocessing/Pass.js', upstream).href,
+    new URL('examples/jsm/postprocessing/MaskPass.js', upstream).href,
+    new URL('examples/jsm/postprocessing/ShaderPass.js', upstream).href,
+    new URL('examples/jsm/postprocessing/EffectComposer.js', upstream).href,
+    new URL('examples/jsm/postprocessing/CubeTexturePass.js', upstream).href,
+    new URL('examples/jsm/postprocessing/SAOPass.js', upstream).href,
+    new URL('examples/jsm/postprocessing/SMAAPass.js', upstream).href,
+    new URL('examples/jsm/shaders/SAOShader.js', upstream).href,
+    new URL('examples/jsm/shaders/DepthLimitedBlurShader.js', upstream).href,
+    new URL('examples/jsm/shaders/CopyShader.js', upstream).href,
+    new URL('examples/jsm/shaders/SMAAShader.js', upstream).href,
+    new URL('examples/jsm/geometries/TeapotGeometry.js', upstream).href,
+    new URL('examples/jsm/loaders/SVGLoader.js', upstream).href,
+  ];
+  const [orbitUrl, guiUrl, , , , composerUrl, cubePassUrl, saoUrl, smaaUrl, , , , , teapotUrl, svgUrl] = urls;
+  const baseModules = new Map();
+  const coreUrl = new URL('build/three.core.js', upstream).href;
+  for (const id of [coreUrl, threeModule]) {
+    const code = fs.readFileSync(new URL(id), 'utf8');
+    const ast = parse(code, {sourceType: 'module', ecmaVersion: 'latest'});
+    const reqs = ast.body.filter(n => n.source).map(n => ({
+      specifier: n.source.value, resolved_id: new URL(n.source.value, id).href, module_type: 'javascript',
+    }));
+    baseModules.set(id, {id, content_hash: hash(code), static_imports: reqs, static_exports: [], dynamic_imports: []});
+  }
+  const loaded = urls.map(loadMod);
+  const runApp = (body, includeSmaa = false) => {
+    const modules = new Map(structuredClone([...baseModules]));
+    for (const item of loaded) {
+      if (!includeSmaa && (item.id === smaaUrl || item.id.endsWith('SMAAShader.js'))) continue;
+      modules.set(item.id, structuredClone(item.node));
+    }
+    const code = `import * as THREE from 'three';
+      import {OrbitControls} from '${orbitUrl}';
+      import {GUI} from '${guiUrl}';
+      import {EffectComposer} from '${composerUrl}';
+      import {CubeTexturePass} from '${cubePassUrl}';
+      import {SAOPass} from '${saoUrl}';
+      ${includeSmaa ? `import {SMAAPass} from '${smaaUrl}';` : ''}
+      import {TeapotGeometry} from '${teapotUrl}';
+      import {SVGLoader} from '${svgUrl}';
+      const renderer = new THREE.WebGLRenderer();
+      ${body}`;
+    const first = analyzeModuleAst(code, entry);
+    const reqs = first.staticImports.map(r => ({...r, resolved_id: r.specifier === 'three' ? threeModule : new URL(r.specifier, entry).href, module_type: 'javascript'}));
+    modules.set(entry, {id: entry, module_type: 'javascript', content_hash: hash(code),
+      static_imports: reqs, static_exports: first.staticExports, dynamic_imports: first.dynamicImports,
+      renderer_construction_sites: first.renderer_construction_sites,
+      routing_facts: first.routing_facts, routingFacts: first.routing_facts});
+    const contracts = verifiedRendererConsumerContracts(modules);
+    const second = analyzeModuleAst(code, entry, {}, contracts.get(entry));
+    return {contracts, escapes: second.routing_facts.escapes};
+  };
+
+  const ok = runApp(`
+    const controls = new OrbitControls(camera, renderer.domElement);
+    const gui = new GUI();
+    const composer = new EffectComposer(renderer);
+    const sao = new SAOPass(scene, camera);
+    composer.addPass(sao);
+    gui.add(sao, 'enabled');
+    gui.add(sao.params, 'saoBias', -1, 1);
+    let cubePass = null;
+    cubePass = new CubeTexturePass(camera, env);
+    composer.insertPass(cubePass, 1);
+    const texLoader = new THREE.TextureLoader();
+    texLoader.load('a.jpg', render);
+    controls.addEventListener('change', render);
+    gui.onChange(render);
+    gui.add(params, 'x').name('X').onChange(render);
+    function init() {}
+    function render() { renderer.render(scene, camera); }
+    Promise.resolve().then(init).then(render);
+    new TeapotGeometry(1); new SVGLoader();
+  `);
+  assert.deepEqual(ok.escapes, []);
+  assert.ok(ok.contracts.postprocessingSources.has(saoUrl));
+  assert.equal(ok.contracts.has(teapotUrl), false);
+  assert.equal(ok.contracts.has(svgUrl), false);
+
+  for (const unsafe of [
+    `const c = new EffectComposer(renderer); const s = new SMAAPass(); c.addPass(s);`,
+    `const c = new EffectComposer(renderer); let p = null; c.insertPass(p, 0);`,
+    `const c = new EffectComposer(renderer); let p = null; p = fakePass(); c.insertPass(p, 0);`,
+    `const controls = new OrbitControls(camera, renderer.domElement); const g = new GUI(); controls.addEventListener('change', render); leak(g); g.onChange(render); function render() { renderer.render(scene, camera); }`,
+    `const controls = new OrbitControls(camera, renderer.domElement); const l = new THREE.TextureLoader(); leak(l); l.load('a.jpg', render); controls.addEventListener('change', render); function render() { renderer.render(scene, camera); }`,
+    `const controls = new OrbitControls(camera, renderer.domElement); const l = new THREE.TextureLoader(); leak(l.setPath('x/')); l.load('a.jpg', render); controls.addEventListener('change', render); function render() { renderer.render(scene, camera); }`,
+    `const controls = new OrbitControls(camera, renderer.domElement); Promise.resolve = evil; controls.addEventListener('change', render); Promise.resolve().then(render); function render() { renderer.render(scene, camera); }`,
+  ]) {
+    assert.ok(runApp(unsafe, unsafe.includes('SMAAPass')).escapes.length > 0, unsafe);
+  }
+});
+
+test('Wave-13 pure addons (OBB, USDLoader closure, SimplifyModifier closure) admit verified hashes and reject tampering', () => {
+  const upstream = new URL('../../upstream/three.js/', import.meta.url);
+  const threeModule = new URL('build/three.module.js', upstream).href;
+  const coreUrl = new URL('build/three.core.js', upstream).href;
+  const entry = new URL('examples/wave13_pure_addons.js', upstream).href;
+  const urls = [
+    new URL('examples/jsm/controls/OrbitControls.js', upstream).href,
+    new URL('examples/jsm/libs/fflate.module.js', upstream).href,
+    new URL('examples/jsm/utils/BufferGeometryUtils.js', upstream).href,
+    new URL('examples/jsm/math/OBB.js', upstream).href,
+    new URL('examples/jsm/loaders/usd/USDAParser.js', upstream).href,
+    new URL('examples/jsm/loaders/usd/USDCParser.js', upstream).href,
+    new URL('examples/jsm/loaders/usd/USDComposer.js', upstream).href,
+    new URL('examples/jsm/loaders/USDLoader.js', upstream).href,
+    new URL('examples/jsm/libs/meshopt_simplifier.module.js', upstream).href,
+    new URL('examples/jsm/modifiers/SimplifyModifier.js', upstream).href,
+  ];
+  const [orbitUrl, , , obbUrl, usdaUrl, , , usdLoaderUrl, meshoptUrl, simplifyUrl] = urls;
+  const baseModules = new Map();
+  for (const id of [coreUrl, threeModule]) {
+    const code = fs.readFileSync(new URL(id), 'utf8');
+    const ast = parse(code, {sourceType: 'module', ecmaVersion: 'latest'});
+    const reqs = ast.body.filter(n => n.source).map(n => ({
+      specifier: n.source.value, resolved_id: new URL(n.source.value, id).href, module_type: 'javascript',
+    }));
+    baseModules.set(id, {id, content_hash: hash(code), static_imports: reqs, static_exports: [], dynamic_imports: []});
+  }
+  const loaded = urls.map(url => {
+    const code = fs.readFileSync(new URL(url), 'utf8');
+    const a = analyzeModuleAst(code, url);
+    const reqs = a.staticImports.map(r => ({
+      ...r, resolved_id: r.specifier === 'three' ? threeModule : new URL(r.specifier, url).href, module_type: 'javascript',
+    }));
+    return {
+      id: url, code,
+      node: {
+        id: url, module_type: 'javascript', content_hash: hash(code),
+        static_imports: reqs, static_exports: a.staticExports, dynamic_imports: a.dynamicImports,
+        renderer_construction_sites: a.renderer_construction_sites,
+        routing_facts: a.routing_facts, routingFacts: a.routing_facts,
+      },
+    };
+  });
+  const buildContracts = (tamperUrl = null) => {
+    const modules = new Map(structuredClone([...baseModules]));
+    for (const item of loaded) {
+      modules.set(item.id, item.id === tamperUrl
+        ? {...structuredClone(item.node), content_hash: hash(item.code + '\n// tampered\n')}
+        : structuredClone(item.node));
+    }
+    const code = `import * as THREE from 'three';
+      import {OrbitControls} from '${orbitUrl}';
+      import {OBB} from '${obbUrl}';
+      import {USDLoader} from '${usdLoaderUrl}';
+      import {SimplifyModifier} from '${simplifyUrl}';
+      const renderer = new THREE.WebGLRenderer();
+      const controls = new OrbitControls(camera, renderer.domElement);
+      new OBB(); new USDLoader(); new SimplifyModifier();`;
+    const first = analyzeModuleAst(code, entry);
+    const reqs = first.staticImports.map(r => ({...r, resolved_id: r.specifier === 'three' ? threeModule : new URL(r.specifier, entry).href, module_type: 'javascript'}));
+    modules.set(entry, {id: entry, module_type: 'javascript', content_hash: hash(code),
+      static_imports: reqs, static_exports: first.staticExports, dynamic_imports: first.dynamicImports,
+      renderer_construction_sites: first.renderer_construction_sites,
+      routing_facts: first.routing_facts, routingFacts: first.routing_facts});
+    return verifiedRendererConsumerContracts(modules);
+  };
+
+  const clean = buildContracts();
+  for (const u of [obbUrl, usdaUrl, usdLoaderUrl, meshoptUrl, simplifyUrl]) {
+    assert.ok(clean.pureAddonSources.has(u), `expected pure addon ${u}`);
+    assert.equal(clean.has(u), false, `pure addon ${u} must not receive caller reflection contract`);
+  }
+  const tamperUsda = buildContracts(usdaUrl);
+  assert.equal(tamperUsda.pureAddonSources.has(usdaUrl), false);
+  assert.equal(tamperUsda.pureAddonSources.has(usdLoaderUrl), false, 'tampered USDAParser must invalidate USDLoader');
+  const tamperMeshopt = buildContracts(meshoptUrl);
+  assert.equal(tamperMeshopt.pureAddonSources.has(meshoptUrl), false);
+  assert.equal(tamperMeshopt.pureAddonSources.has(simplifyUrl), false, 'tampered meshopt_simplifier must invalidate SimplifyModifier');
+  const tamperObb = buildContracts(obbUrl);
+  assert.equal(tamperObb.pureAddonSources.has(obbUrl), false);
+});

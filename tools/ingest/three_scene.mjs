@@ -1139,6 +1139,16 @@ export async function createGpuThreeScene(device,scene,{
       throw new ThreeSceneError('TONE_MAPPING',`In-shader tone mapping needs every draw on the program route: ${error.message}`);
     }
   }
+  // Upstream WebGLPrograms.js:319-324: lit triangle meshes without a vertex
+  // normal attribute (and without a normalMap) implicitly fall back to flat shading.
+  const implicitFlatOf=(m,topology,object)=>{
+    const mat=materialState(m);
+    if(topology!=='triangles'||!object||wireframeMaterial(mat)||mat?.normalMap)return false;
+    if(!(mat?.isMeshLambertMaterial||mat?.isMeshPhongMaterial||mat?.isMeshStandardMaterial||mat?.isMeshPhysicalMaterial))return false;
+    const g=fixedGeometry(object)?.geometry??executionGeometry(object.geometry);
+    return Boolean(g?.attributes&&g.attributes.normal===undefined);
+  };
+  const descriptionKey=(m,topology,object)=>(programCapable(m)&&object?topology+'|'+programVariant(object):topology)+(implicitFlatOf(m,topology,object)?'|flat':'');
   function materialDescription(m,clippingFrame,topology='triangles',object=null){
     if(materialState(m)?.isShaderMaterial)return programDescription(m,topology,object);
     if(object&&programRoute()&&programSupport.shaderLibMaterial(m)){
@@ -1186,16 +1196,16 @@ export async function createGpuThreeScene(device,scene,{
             return programDescription(m,topology,object);
         }
       }
-      try{return coreDescription(m,clippingFrame,topology);}
+      try{return coreDescription(m,clippingFrame,topology,object);}
       catch(error){
         if(error?.code!=='THREE_SCENE_MATERIAL'&&error?.code!=='THREE_SCENE_TEXTURE')throw error;
         try{return programDescription(m,topology,object);}
         catch(programError){throw new ThreeSceneError(programError.code?.replace(/^THREE_(SCENE|PROGRAM|WEBGL_PROGRAM)_/,'')||'MATERIAL',`${error.message}; ShaderLib route: ${programError.message}`);}
       }
     }
-    return coreDescription(m,clippingFrame,topology);
+    return coreDescription(m,clippingFrame,topology,object);
   }
-  function coreDescription(m,clippingFrame,topology='triangles'){
+  function coreDescription(m,clippingFrame,topology='triangles',object=null){
     const source=m;m=materialState(m);
     if(programToneMapping())fail('TONE_MAPPING',`In-shader tone mapping needs every draw on the program route: ${m?.type}`);
     if(programColorOutput())fail('MATERIAL',`The selected output color space needs the source material program: ${m?.type}`);
@@ -1258,7 +1268,7 @@ export async function createGpuThreeScene(device,scene,{
     }
     const hashedAlphaKind=hashedAlphaKindOf(m);
     const promoteBimodal=hashedAlphaKind==='bimodal-blend';
-    const options={shading,...(topology==='triangles'?{}:{topology}),vertexColors:m.vertexColors,flatShading:shading==='unlit'?false:m.flatShading===true,
+    const options={shading,...(topology==='triangles'?{}:{topology}),vertexColors:m.vertexColors,flatShading:shading==='unlit'?false:(m.flatShading===true||implicitFlatOf(source,topology,object)),
       // r186 NodeBuilder.isOpaque(): only non-transparent NormalBlending forces
       // output alpha to one; every other blending keeps the diffuse alpha.
       // F3D-VQ2.8: admitted bimodal foliage/hair cards render into opaque Thin-MRT
@@ -1462,7 +1472,7 @@ export async function createGpuThreeScene(device,scene,{
     const out=[],descriptions=new Map(),seen=new Map(),usedGeometry=new Set(),usedInstances=new Set(),usedDeformations=new Set();
     const get=(m,topology='triangles',object=null)=>{
       let byTopology=descriptions.get(m);if(!byTopology)descriptions.set(m,byTopology=new Map());
-      const key=programCapable(m)&&object?topology+'|'+programVariant(object):topology;
+      const key=descriptionKey(m,topology,object);
       if(!byTopology.has(key)){
         const describe=()=>materialDescription(m,clippingFrame,topology,object);
         // Every child needs its own transmission sampler group even when it
@@ -2287,7 +2297,7 @@ export async function createGpuThreeScene(device,scene,{
       const opaque=[],transmissive=[],transparent=[],transmissionBacks=[],stack=[{object:root,groupOrder:0}],descriptions=new Map(),projectionOrder=new Map();
       const get=(m,topology,object=null)=>{
         let byTopology=descriptions.get(m);if(!byTopology)descriptions.set(m,byTopology=new Map());
-        const key=programCapable(m)&&object?topology+'|'+programVariant(object):topology;
+        const key=descriptionKey(m,topology,object);
         if(!byTopology.has(key))byTopology.set(key,materialDescription(m,clippingFrame,topology,object));return byTopology.get(key);
       };
       function append(object,groupOrder,z,shadowPass=false){
@@ -2328,7 +2338,7 @@ export async function createGpuThreeScene(device,scene,{
               const instanceSource=!fixed&&object.isInstancedMesh?object:null;
               const instanceSignature=instanceSource?instanceAdmission(instanceSource).signature:null;
               const deformationSource=!fixed&&hasThreeDeformation(object)?object:null;
-              const desc=get(material,wire?'lines':topology),records=lookup.get(deformationSource??instanceSource??g)?.get(material);
+              const desc=get(material,wire?'lines':topology,object),records=lookup.get(deformationSource??instanceSource??g)?.get(material);
               if(textureTransforms)for(const d of desc)uvApi.checkThreeMapChannels(g,d.options.mapChannels);
               const bindings=desc.map(d=>records?.find(e=>!e.mesh.disposed&&e.geometry===g&&
                 e.instanceSignature===instanceSignature&&same(e.structural,d.structural)));

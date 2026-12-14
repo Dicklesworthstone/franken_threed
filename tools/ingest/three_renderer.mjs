@@ -1538,8 +1538,8 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
     copyFramebufferToTexture(texture, rectangle = null, level = 0) {
       if (this._disposed) fail('DISPOSED', 'Renderer is disposed');
       if (this._deferredError) { const error = this._deferredError; this._deferredError = null; throw error; }
-      if (!this._initialized) fail('SOURCE', 'Initialize the renderer before copying its framebuffer');
       const webgl = this._shaderEncodedOutput === true;
+      if (!this._initialized && !webgl) fail('SOURCE', 'Initialize the renderer before copying its framebuffer');
       const drawContext = webgl && this._webglSubmissionDepth > 0 ? this._programDrawContext : null;
       if (webgl && this._webglSubmissionDepth > 0 && !drawContext)
         fail('UNSUPPORTED', 'WebGL framebuffer copies inside rendering callbacks require draw-boundary interleaving');
@@ -1577,6 +1577,96 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       // Source draws preceding this call have already issued their GPU effects.
       // Flush before initialization: onUpdate can throw or recursively copy.
       drawContext?.flush();
+      if (!this._initialized) {
+        if (texture.onUpdate !== null)
+          fail('SOURCE', 'Initialize the renderer before copying a framebuffer texture with onUpdate');
+        const sourceTarget = this._renderTarget ?? null;
+        const hdr = !sourceTarget && this._wantsHdr(this._toneMapping());
+        if (hdr)
+          fail('UNSUPPORTED', 'WebGL framebuffer copies require encoded canvas color, unavailable in the HDR fallback');
+        const source = sourceTarget ? this._targets.capture(sourceTarget) : null;
+        const destinationType = this._renderTarget?.texture.type ?? THREE.UnsignedByteType;
+        const sourceLevel = this._activeMipmapLevel, sourceFace = this._activeCubeFace;
+        const [width, height] = source ? [Math.max(1, source.shape.width >> sourceLevel), Math.max(1, source.shape.height >> sourceLevel)] : this._bufferSize();
+        const canvasTarget = this.getCanvasTarget(), canvas = canvasTarget.domElement;
+        const canvasFrameToken = this._webglFrameToken ?? null;
+        if (region[0] + region[2] > width || region[1] + region[3] > height)
+          fail('COPY', 'Framebuffer copy rectangle exceeds the selected source');
+        const capturedWidth = texture.image?.width, capturedHeight = texture.image?.height;
+        const capturedImageDepth = texture.image?.depth ?? 1, capturedImageData = texture.image?.data ?? null;
+        const capturedFormat = texture.format, capturedType = texture.type;
+        const capturedColorSpace = texture.colorSpace, capturedInternalFormat = texture.internalFormat;
+        const capturedGenerateMipmaps = texture.generateMipmaps, capturedMipmapsLength = texture.mipmaps?.length ?? 0;
+        const capturedMipFilter = texture.minFilter !== THREE.NearestFilter && texture.minFilter !== THREE.LinearFilter;
+        const outputProfile = source ? null : this._captureOutputProfile();
+        const srgbView = source ? false : this._canvasSrgbView(this.outputColorSpace, hdr, outputProfile);
+        const glRows = !source && this._glHistoryRows(hdr, canvasFrameToken);
+        let releaseSource = null, releaseCanvas = null, released = false, textureDisposed = false;
+        const onDispose = () => { textureDisposed = true; };
+        texture.addEventListener('dispose', onDispose);
+        const release = () => {
+          if (released) return; released = true;
+          texture.removeEventListener('dispose', onDispose);
+          releaseSource?.(); releaseCanvas?.();
+        };
+        try {
+          releaseSource = source ? this._targets.retainGeneration(source) : null;
+          releaseCanvas = source ? null : this._canvases.retain(canvasTarget, canvas);
+          this._enqueue({framebufferCopy: true, releaseFramebuffer: release, issue: () => {
+            if (this._disposed) fail('DISPOSED', 'Renderer is disposed');
+            if (textureDisposed) fail('COPY', 'Framebuffer texture was disposed before queued copy');
+            if (texture.onUpdate !== null) fail('UNSUPPORTED', 'Framebuffer texture gained onUpdate before queued copy');
+            if (texture.image?.width !== capturedWidth || texture.image?.height !== capturedHeight ||
+                (texture.image?.depth ?? 1) !== capturedImageDepth || (texture.image?.data ?? null) !== capturedImageData ||
+                texture.format !== capturedFormat || texture.type !== capturedType ||
+                texture.colorSpace !== capturedColorSpace || texture.internalFormat !== capturedInternalFormat ||
+                texture.generateMipmaps !== capturedGenerateMipmaps || (texture.mipmaps?.length ?? 0) !== capturedMipmapsLength ||
+                (texture.minFilter !== THREE.NearestFilter && texture.minFilter !== THREE.LinearFilter) !== capturedMipFilter)
+              fail('COPY', 'Framebuffer texture descriptor changed before queued copy');
+            const textures = this._getSampledTextureInputs();
+            this._inlineFramebufferInit = true;
+            try { textures.prepareFramebuffer(texture, destinationType); }
+            finally { this._inlineFramebufferInit = false; }
+            const format = source ? source.shape.format : (hdr ? this._outputBufferFormat() : this._preferredFormat ?? 'bgra8unorm');
+            const lease = textures.captureFramebuffer(texture, {format,
+              rectangle: {x: region[0], y: region[1], z: region[2], w: region[3]},
+              level, sourceLevel, sourceFace, glRows});
+            let leaseReleased = false;
+            const releaseLease = () => { if (!leaseReleased) { leaseReleased = true; textures.release(lease); } };
+            try {
+              textures.validateDispatch([lease]);
+              const copy = () => {
+                if (this._disposed) fail('DISPOSED', 'Renderer is disposed');
+                textures.validateDispatch([lease]);
+                const encode = native => {
+                  textures.validateDispatch([lease]);
+                  textures.withDispatch([lease], () => {
+                    const encoder = this._device.createCommandEncoder({label: 'f3d-public-framebuffer-copy'});
+                    const copied = textures.encodeFramebufferCopy(lease, encoder, native, null);
+                    if (copied !== false) this._device.queue.submit([encoder.finish()]);
+                  });
+                };
+                if (source) this._targets.withFramebufferTexture(source, encode, {depth: false, mipLevel: 0});
+                else this._session.withFramebufferTexture(encode, {width, height, depth: false, frameToken: canvasFrameToken});
+              };
+              if (!source) {
+                this._canvases.activate(canvasTarget, canvas);
+                if (!this._session || hdr !== this._hdr || !hdr && srgbView !== this._srgbView ||
+                    (outputProfile?.sourceCanvasOutput === true) !== (this._sourceCanvasOutput === true) ||
+                    this._shaderEncodedOutput && outputProfile?.canvasKey !== this._canvasOutputKey) {
+                  this._session?.dispose();
+                  return this._createSession(hdr, srgbView, canvasTarget, [width, height], canvas, outputProfile)
+                    .then(() => { try { copy(); } finally { releaseLease(); } }, error => { releaseLease(); throw error; });
+                }
+                this._session.resize(width, height);
+              }
+              try { copy(); } finally { releaseLease(); }
+            } catch (error) { releaseLease(); throw error; }
+          }});
+        } catch (error) { release(); throw error; }
+        this._inspector.copyFramebufferToTexture?.(texture);
+        return;
+      }
       const textures = this._getSampledTextureInputs();
       textures.prepareFramebuffer(texture, this._renderTarget?.texture.type ?? THREE.UnsignedByteType);
       drawContext?.check();
@@ -1980,6 +2070,13 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       let backgroundState = !this._shaderEncodedOutput || passCameraRequired ? captureThreeBackground(THREE, sceneLifecycle?.backgroundScene ?? scene) : undefined;
       if (passCameraRequired) backgroundState = Object.freeze({background: null, ...backgroundState, shadowMapEnabled: this.shadowMap.enabled});
       if (!clearOnly && !passCameraRequired) backgroundState = lightProfile(this, scene, camera, destination, mrt, backgroundState);
+      const pmremScope = this._shaderEncodedOutput && PMREM_CAPTURES.get(this), pmrem = pmremScope?.generator;
+      const pmremDraw = pmrem && pmrem._lodMeshes.includes(scene) &&
+        [pmrem._cubemapMaterial, pmrem._equirectMaterial, pmrem._ggxMaterial, pmrem._blurMaterial].includes(scene.material);
+      const pmremScene = pmremScope?.scene && (scene === pmremScope.scene || scene === pmrem._backgroundBox);
+      if (pmremDraw || pmremScene) {
+        backgroundState = Object.freeze({background: null, ...(backgroundState ?? captureThreeBackground(THREE, sceneLifecycle?.backgroundScene ?? scene)), shadowMapEnabled: false});
+      }
       const outputProfile = target ? null : this._captureOutputProfile(this.outputColorSpace, sourceCanvasOutput);
       const frame = this._frame(scene, clearOnly, target, mipLevel, outputProfile, sceneLifecycle?.rasterState), key = sceneKey(this, scene, backgroundState);
       if (!clearOnly && this._timestampScope) frame.timestamp = this._timestampScope;
@@ -1989,10 +2086,6 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       const c = this._clearColor, a = this._clearAlpha;
       // Small callback-free shader passes (FullScreenQuad) are private data views;
       // general scenes and hooked roots retain their established source path.
-      const pmremScope = this._shaderEncodedOutput && PMREM_CAPTURES.get(this), pmrem = pmremScope?.generator;
-      const pmremDraw = pmrem && pmrem._lodMeshes.includes(scene) &&
-        [pmrem._cubemapMaterial, pmrem._equirectMaterial, pmrem._ggxMaterial, pmrem._blurMaterial].includes(scene.material);
-      const pmremScene = pmremScope?.scene && (scene === pmremScope.scene || scene === pmrem._backgroundBox);
       const snapshot = this._shaderEncodedOutput && !shadowOnly ? pmremDraw ? this._passSnapshots.capturePMREM(scene, camera)
         : pmremScene ? scene === pmremScope.scene ? pmremScope.snapshot.retain(camera)
           : this._passSnapshots.capturePMREMScene(scene, camera, this._device)
@@ -4104,8 +4197,8 @@ export function createPMREMGeneratorClass(THREE, {exactBackend = null} = {}) {
       if (!(scene instanceof THREE.Object3D)) fail('SOURCE', 'Expected a source Object3D (r186 renders any root)');
       const renderer = this._renderer;
       {
-        if (renderer.shadowMap.enabled || renderer.sortObjects && (renderer._opaqueSort || renderer._transparentSort))
-          fail('UNSUPPORTED', 'PMREM scene capture requires no shadows or custom sorting');
+        if (renderer.sortObjects && (renderer._opaqueSort || renderer._transparentSort))
+          fail('UNSUPPORTED', 'PMREM scene capture requires no custom sorting');
         // One immutable scene generation serves the six source camera views.
         // Capture before the helper changes background/render state or queues a
         // draw, so unsupported mutable inputs fail at the public call boundary.

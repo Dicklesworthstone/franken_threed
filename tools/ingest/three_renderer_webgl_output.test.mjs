@@ -9,7 +9,7 @@ import {createWebGLRendererClass} from './three_renderer.mjs';
 import {createThreeWebGLOutput} from './three_webgl_output.mjs';
 import {geometryDevice} from './fixtures/gpu_geometry_device.mjs';
 
-function fixture(t, parameters = {}) {
+function fixture(t, parameters = {}, classOptions = {}) {
   const device = geometryDevice(), textures = [];
   Object.assign(device.limits, {maxTextureDimension2D: 8192, maxBindingsPerBindGroup: 1000});
   device.features = new Set(['float32-filterable']);
@@ -29,7 +29,7 @@ function fixture(t, parameters = {}) {
     getCurrentTexture() { return Object.assign(device.createTexture({size: [canvas.width, canvas.height],
       format: configuration.format, usage: configuration.usage}), {swapchain: true}); },
   })};
-  const Renderer = createWebGLRendererClass(T);
+  const Renderer = createWebGLRendererClass(T, classOptions);
   const renderer = new Renderer({canvas, device, outputBufferType: T.HalfFloatType, ...parameters});
   const scene = new T.Scene(), camera = new T.PerspectiveCamera(45, 32 / 24, .1, 30);
   const material = new T.MeshBasicMaterial({color: new T.Color(2, .5, .125)});
@@ -294,4 +294,42 @@ test('undefined scene.background, scene.fog, and scene.environment normalize to 
   f.scene.environment = undefined;
   await f.renderer.renderAsync(f.scene, f.camera);
   assert.equal(draws(f).length, 1);
+});
+
+test('WebGLRenderer default geometry capacity follows maxBindings (>256 distinct geometries) and respects explicit scene.maxGeometries', async t => {
+  const f = fixture(t);
+  f.renderer.toneMapping = T.NoToneMapping;
+  const mat = new T.MeshBasicMaterial({color: 0xffffff});
+  for (let i = 0; i < 270; i++) f.scene.add(new T.Mesh(new T.BoxGeometry(1, 1, 1), mat));
+  await f.renderer.renderAsync(f.scene, f.camera);
+  assert.equal(draws(f).length, 271);
+
+  const limited = fixture(t, {}, {scene: {maxGeometries: 2}});
+  limited.renderer.toneMapping = T.NoToneMapping;
+  for (let i = 0; i < 3; i++) limited.scene.add(new T.Mesh(new T.BoxGeometry(1, 1, 1), mat));
+  await assert.rejects(() => limited.renderer.renderAsync(limited.scene, limited.camera), {code: 'THREE_SCENE_LIMIT'});
+});
+
+test('lit triangle meshes without a normal attribute implicitly use flat shading even when sharing a material with normal-bearing meshes', async t => {
+  const f = fixture(t);
+  f.renderer.toneMapping = T.NoToneMapping;
+  f.scene.remove(f.mesh);
+  const light = new T.DirectionalLight(0xffffff, 1);
+  light.position.set(1, 2, 3);
+  f.scene.add(light);
+  const sharedMat = new T.MeshPhongMaterial({color: 0xccaa88});
+  const noNormGeom = new T.BoxGeometry(1, 1, 1);
+  noNormGeom.deleteAttribute('normal');
+  const normGeom = new T.BoxGeometry(1, 1, 1);
+  const meshNoNorm = new T.Mesh(noNormGeom, sharedMat);
+  meshNoNorm.position.set(-1, 0, -4);
+  const meshWithNorm = new T.Mesh(normGeom, sharedMat);
+  meshWithNorm.position.set(1, 0, -4);
+  f.scene.add(meshNoNorm, meshWithNorm);
+  t.after(() => { sharedMat.dispose(); noNormGeom.dispose(); normGeom.dispose(); });
+  await f.renderer.renderAsync(f.scene, f.camera);
+  const rendered = draws(f);
+  assert.equal(rendered.length, 2);
+  const pipelines = new Set(rendered.map(d => d.pipeline));
+  assert.equal(pipelines.size, 2, 'normal-less and normal-bearing meshes sharing one lit material select distinct flat vs smooth pipelines');
 });

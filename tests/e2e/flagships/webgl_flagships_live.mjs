@@ -1001,6 +1001,824 @@ const FLAGSHIPS = {
     captureAtFrame: 20,
     maxMae: 4.0,
   },
+  webgl_geometry_teapot: {
+    tag: 'webgl_geometry_teapot',
+    entryRel: 'examples/webgl_geometry_teapot.html',
+    settleMs: 1800,
+    onDemand: true,
+    maxMae: 4.0,
+  },
+  webgl_geometry_text_stroke: {
+    tag: 'webgl_geometry_text_stroke',
+    entryRel: 'examples/webgl_geometry_text_stroke.html',
+    settleMs: 1800,
+    onDemand: true,
+    maxMae: 4.0,
+  },
+  webgl_loader_3ds: {
+    tag: 'webgl_loader_3ds',
+    entryRel: 'examples/webgl_loader_3ds.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_loader_gcode: {
+    tag: 'webgl_loader_gcode',
+    entryRel: 'examples/webgl_loader_gcode.html',
+    settleMs: 1800,
+    onDemand: true,
+    maxMae: 4.0,
+  },
+  webgl_loader_nrrd: {
+    tag: 'webgl_loader_nrrd',
+    entryRel: 'examples/webgl_loader_nrrd.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_loader_pcd: {
+    tag: 'webgl_loader_pcd',
+    entryRel: 'examples/webgl_loader_pcd.html',
+    settleMs: 1800,
+    onDemand: true,
+    maxMae: 4.0,
+  },
+  webgl_loader_svg: {
+    tag: 'webgl_loader_svg',
+    entryRel: 'examples/webgl_loader_svg.html',
+    settleMs: 1800,
+    onDemand: true,
+    maxMae: 4.0,
+  },
+  webgl_multiple_rendertargets: {
+    tag: 'webgl_multiple_rendertargets',
+    entryRel: 'examples/webgl_multiple_rendertargets.html',
+    settleMs: 1800,
+    onDemand: true,
+    maxMae: 4.0,
+  },
+  webgl_pmrem_test: {
+    tag: 'webgl_pmrem_test',
+    entryRel: 'examples/webgl_pmrem_test.html',
+    settleMs: 1800,
+    onDemand: true,
+    maxMae: 4.0,
+  },
+  webgl_postprocessing_backgrounds: {
+    tag: 'webgl_postprocessing_backgrounds',
+    entryRel: 'examples/webgl_postprocessing_backgrounds.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_postprocessing_sao: {
+    tag: 'webgl_postprocessing_sao',
+    entryRel: 'examples/webgl_postprocessing_sao.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_ubo: {
+    tag: 'webgl_ubo',
+    entryRel: 'examples/webgl_ubo.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_ubo_arrays: {
+    tag: 'webgl_ubo_arrays',
+    entryRel: 'examples/webgl_ubo_arrays.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_rendertarget_texture2darray: {
+    tag: 'webgl_rendertarget_texture2darray',
+    entryRel: 'examples/webgl_rendertarget_texture2darray.html',
+    settleMs: 1800,
+    onDemand: false,
+    captureAtFrame: 20,
+    maxMae: 4.0,
+  },
+  webgl_shadow_contact: {
+    tag: 'webgl_shadow_contact',
+    entryRel: 'examples/webgl_shadow_contact.html',
+    settleMs: 1800,
+    onDemand: false,
+    captureAtFrame: 20,
+    maxMae: 4.0,
+  },
+  webgl_shadowmesh: {
+    tag: 'webgl_shadowmesh',
+    entryRel: 'examples/webgl_shadowmesh.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_volume_cloud: {
+    tag: 'webgl_volume_cloud',
+    entryRel: 'examples/webgl_volume_cloud.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_volume_perlin: {
+    tag: 'webgl_volume_perlin',
+    entryRel: 'examples/webgl_volume_perlin.html',
+    settleMs: 1800,
+    onDemand: true,
+    maxMae: 4.0,
+  },
+  webgl_materials_alphahash: {
+    tag: 'webgl_materials_alphahash',
+    entryRel: 'examples/webgl_materials_alphahash.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_materials_blending_custom: {
+    tag: 'webgl_materials_blending_custom',
+    entryRel: 'examples/webgl_materials_blending_custom.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_materials_cubemap_refraction: {
+    tag: 'webgl_materials_cubemap_refraction',
+    entryRel: 'examples/webgl_materials_cubemap_refraction.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_materials_envmaps_groundprojected: {
+    tag: 'webgl_materials_envmaps_groundprojected',
+    entryRel: 'examples/webgl_materials_envmaps_groundprojected.html',
+    settleMs: 1800,
+    onDemand: true,
+    maxMae: 4.0,
+  },
+  webgl_loader_draco: {
+    tag: 'webgl_loader_draco',
+    entryRel: 'examples/webgl_loader_draco.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_loader_gltf_transmission: {
+    tag: 'webgl_loader_gltf_transmission',
+    entryRel: 'examples/webgl_loader_gltf_transmission.html',
+    settleMs: 3000,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_loader_kmz: {
+    tag: 'webgl_loader_kmz',
+    entryRel: 'examples/webgl_loader_kmz.html',
+    settleMs: 1800,
+    onDemand: true,
+    maxMae: 4.0,
+  },
+  webgl_multisampled_renderbuffers: {
+    tag: 'webgl_multisampled_renderbuffers',
+    entryRel: 'examples/webgl_multisampled_renderbuffers.html',
+    settleMs: 1800,
+    onDemand: false,
+    captureAtFrame: 10,
+    presentsPerFrame: 2,
+    maxMae: 4.0,
+  },
+  webgl_animation_skinning_additive_blending: {
+    tag: 'webgl_animation_skinning_additive_blending',
+    entryRel: 'examples/webgl_animation_skinning_additive_blending.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_clipping: {
+    tag: 'webgl_clipping',
+    entryRel: 'examples/webgl_clipping.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_clipping_intersection: {
+    tag: 'webgl_clipping_intersection',
+    entryRel: 'examples/webgl_clipping_intersection.html',
+    settleMs: 1800,
+    onDemand: true,
+    maxMae: 4.0,
+  },
+  webgl_furnace_test: {
+    tag: 'webgl_furnace_test',
+    entryRel: 'examples/webgl_furnace_test.html',
+    settleMs: 1800,
+    onDemand: true,
+    allowUniformReference: true,
+    maxMae: 4.0,
+  },
+  webgl_lightprobe: {
+    tag: 'webgl_lightprobe',
+    entryRel: 'examples/webgl_lightprobe.html',
+    settleMs: 1800,
+    onDemand: true,
+    maxMae: 4.0,
+  },
+  webgl_lights_spotlights: {
+    tag: 'webgl_lights_spotlights',
+    entryRel: 'examples/webgl_lights_spotlights.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_lines_fat_wireframe: {
+    tag: 'webgl_lines_fat_wireframe',
+    entryRel: 'examples/webgl_lines_fat_wireframe.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_lines_fat_raycasting: {
+    tag: 'webgl_lines_fat_raycasting',
+    entryRel: 'examples/webgl_lines_fat_raycasting.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_materials_blending: {
+    tag: 'webgl_materials_blending',
+    entryRel: 'examples/webgl_materials_blending.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_materials_cubemap: {
+    tag: 'webgl_materials_cubemap',
+    entryRel: 'examples/webgl_materials_cubemap.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_materials_cubemap_mipmaps: {
+    tag: 'webgl_materials_cubemap_mipmaps',
+    entryRel: 'examples/webgl_materials_cubemap_mipmaps.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_materials_envmaps_exr: {
+    tag: 'webgl_materials_envmaps_exr',
+    entryRel: 'examples/webgl_materials_envmaps_exr.html',
+    settleMs: 1800,
+    onDemand: false,
+    captureAtFrame: 20,
+    maxMae: 4.0,
+  },
+  webgl_materials_normalmap_object_space: {
+    tag: 'webgl_materials_normalmap_object_space',
+    entryRel: 'examples/webgl_materials_normalmap_object_space.html',
+    settleMs: 1800,
+    onDemand: true,
+    maxMae: 4.0,
+  },
+  webgl_materials_texture_anisotropy: {
+    tag: 'webgl_materials_texture_anisotropy',
+    entryRel: 'examples/webgl_materials_texture_anisotropy.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_materials_texture_canvas: {
+    tag: 'webgl_materials_texture_canvas',
+    entryRel: 'examples/webgl_materials_texture_canvas.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_materials_texture_filters: {
+    tag: 'webgl_materials_texture_filters',
+    entryRel: 'examples/webgl_materials_texture_filters.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_materials_texture_manualmipmap: {
+    tag: 'webgl_materials_texture_manualmipmap',
+    entryRel: 'examples/webgl_materials_texture_manualmipmap.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_materials_texture_rotation: {
+    tag: 'webgl_materials_texture_rotation',
+    entryRel: 'examples/webgl_materials_texture_rotation.html',
+    settleMs: 1800,
+    onDemand: true,
+    maxMae: 4.0,
+  },
+  webgl_buffergeometry_attributes_integer: {
+    tag: 'webgl_buffergeometry_attributes_integer',
+    entryRel: 'examples/webgl_buffergeometry_attributes_integer.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_buffergeometry_attributes_none: {
+    tag: 'webgl_buffergeometry_attributes_none',
+    entryRel: 'examples/webgl_buffergeometry_attributes_none.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_buffergeometry_instancing_interleaved: {
+    tag: 'webgl_buffergeometry_instancing_interleaved',
+    entryRel: 'examples/webgl_buffergeometry_instancing_interleaved.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_buffergeometry_instancing_billboards: {
+    tag: 'webgl_buffergeometry_instancing_billboards',
+    entryRel: 'examples/webgl_buffergeometry_instancing_billboards.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_buffergeometry_rawshader: {
+    tag: 'webgl_buffergeometry_rawshader',
+    entryRel: 'examples/webgl_buffergeometry_rawshader.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_buffergeometry_selective_draw: {
+    tag: 'webgl_buffergeometry_selective_draw',
+    entryRel: 'examples/webgl_buffergeometry_selective_draw.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_buffergeometry_uint: {
+    tag: 'webgl_buffergeometry_uint',
+    entryRel: 'examples/webgl_buffergeometry_uint.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_modifier_tessellation: {
+    tag: 'webgl_modifier_tessellation',
+    entryRel: 'examples/webgl_modifier_tessellation.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_shader: {
+    tag: 'webgl_shader',
+    entryRel: 'examples/webgl_shader.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_loader_3mf_materials: {
+    tag: 'webgl_loader_3mf_materials',
+    entryRel: 'examples/webgl_loader_3mf_materials.html',
+    settleMs: 1800,
+    onDemand: true,
+    maxMae: 4.0,
+  },
+  webgl_loader_amf: {
+    tag: 'webgl_loader_amf',
+    entryRel: 'examples/webgl_loader_amf.html',
+    settleMs: 1800,
+    onDemand: true,
+    maxMae: 4.0,
+  },
+  webgl_loader_bvh: {
+    tag: 'webgl_loader_bvh',
+    entryRel: 'examples/webgl_loader_bvh.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_loader_collada_kinematics: {
+    tag: 'webgl_loader_collada_kinematics',
+    entryRel: 'examples/webgl_loader_collada_kinematics.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_loader_gltf_instancing: {
+    tag: 'webgl_loader_gltf_instancing',
+    entryRel: 'examples/webgl_loader_gltf_instancing.html',
+    settleMs: 1800,
+    onDemand: true,
+    maxMae: 4.0,
+  },
+  webgl_loader_texture_exr: {
+    tag: 'webgl_loader_texture_exr',
+    entryRel: 'examples/webgl_loader_texture_exr.html',
+    settleMs: 1800,
+    onDemand: true,
+    maxMae: 4.0,
+  },
+  webgl_loader_texture_hdr: {
+    tag: 'webgl_loader_texture_hdr',
+    entryRel: 'examples/webgl_loader_texture_hdr.html',
+    settleMs: 1800,
+    onDemand: true,
+    maxMae: 4.0,
+  },
+  webgl_loader_texture_tga: {
+    tag: 'webgl_loader_texture_tga',
+    entryRel: 'examples/webgl_loader_texture_tga.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_loader_vox: {
+    tag: 'webgl_loader_vox',
+    entryRel: 'examples/webgl_loader_vox.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_loader_xyz: {
+    tag: 'webgl_loader_xyz',
+    entryRel: 'examples/webgl_loader_xyz.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_pmrem_cubemap: {
+    tag: 'webgl_pmrem_cubemap',
+    entryRel: 'examples/webgl_pmrem_cubemap.html',
+    settleMs: 1800,
+    onDemand: true,
+    maxMae: 4.0,
+  },
+  webgl_pmrem_equirectangular: {
+    tag: 'webgl_pmrem_equirectangular',
+    entryRel: 'examples/webgl_pmrem_equirectangular.html',
+    settleMs: 1800,
+    onDemand: true,
+    maxMae: 4.0,
+  },
+  // Wave-13: 50 additional live-verified r186 examples (including USDZ, SimplifyModifier, OBB, pre-init copyFramebufferToTexture, classic EffectComposer, 3D textures, AVIF glTF)
+  webgl_buffergeometry: {
+    tag: 'webgl_buffergeometry',
+    entryRel: 'examples/webgl_buffergeometry.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_buffergeometry_custom_attributes_particles: {
+    tag: 'webgl_buffergeometry_custom_attributes_particles',
+    entryRel: 'examples/webgl_buffergeometry_custom_attributes_particles.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_buffergeometry_drawrange: {
+    tag: 'webgl_buffergeometry_drawrange',
+    entryRel: 'examples/webgl_buffergeometry_drawrange.html',
+    settleMs: 1800,
+    onDemand: false,
+    captureAtFrame: 12,
+    maxMae: 4.0,
+  },
+  webgl_buffergeometry_indexed: {
+    tag: 'webgl_buffergeometry_indexed',
+    entryRel: 'examples/webgl_buffergeometry_indexed.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_buffergeometry_instancing: {
+    tag: 'webgl_buffergeometry_instancing',
+    entryRel: 'examples/webgl_buffergeometry_instancing.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_buffergeometry_lines: {
+    tag: 'webgl_buffergeometry_lines',
+    entryRel: 'examples/webgl_buffergeometry_lines.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_buffergeometry_lines_indexed: {
+    tag: 'webgl_buffergeometry_lines_indexed',
+    entryRel: 'examples/webgl_buffergeometry_lines_indexed.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_buffergeometry_points: {
+    tag: 'webgl_buffergeometry_points',
+    entryRel: 'examples/webgl_buffergeometry_points.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_buffergeometry_points_interleaved: {
+    tag: 'webgl_buffergeometry_points_interleaved',
+    entryRel: 'examples/webgl_buffergeometry_points_interleaved.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_camera: {
+    tag: 'webgl_camera',
+    entryRel: 'examples/webgl_camera.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_custom_attributes: {
+    tag: 'webgl_custom_attributes',
+    entryRel: 'examples/webgl_custom_attributes.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_custom_attributes_lines: {
+    tag: 'webgl_custom_attributes_lines',
+    entryRel: 'examples/webgl_custom_attributes_lines.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_custom_attributes_points: {
+    tag: 'webgl_custom_attributes_points',
+    entryRel: 'examples/webgl_custom_attributes_points.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_custom_attributes_points2: {
+    tag: 'webgl_custom_attributes_points2',
+    entryRel: 'examples/webgl_custom_attributes_points2.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_custom_attributes_points3: {
+    tag: 'webgl_custom_attributes_points3',
+    entryRel: 'examples/webgl_custom_attributes_points3.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_geometries: {
+    tag: 'webgl_geometries',
+    entryRel: 'examples/webgl_geometries.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_geometry_colors: {
+    tag: 'webgl_geometry_colors',
+    entryRel: 'examples/webgl_geometry_colors.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_geometry_colors_lookuptable: {
+    tag: 'webgl_geometry_colors_lookuptable',
+    entryRel: 'examples/webgl_geometry_colors_lookuptable.html',
+    settleMs: 1800,
+    onDemand: true,
+    maxMae: 4.0,
+  },
+  webgl_geometry_convex: {
+    tag: 'webgl_geometry_convex',
+    entryRel: 'examples/webgl_geometry_convex.html',
+    settleMs: 1800,
+    onDemand: false,
+    captureAtFrame: 12,
+    maxMae: 4.0,
+  },
+  webgl_geometry_cube: {
+    tag: 'webgl_geometry_cube',
+    entryRel: 'examples/webgl_geometry_cube.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_geometry_extrude_splines: {
+    tag: 'webgl_geometry_extrude_splines',
+    entryRel: 'examples/webgl_geometry_extrude_splines.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_geometry_minecraft: {
+    tag: 'webgl_geometry_minecraft',
+    entryRel: 'examples/webgl_geometry_minecraft.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_geometry_nurbs: {
+    tag: 'webgl_geometry_nurbs',
+    entryRel: 'examples/webgl_geometry_nurbs.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_geometry_shapes: {
+    tag: 'webgl_geometry_shapes',
+    entryRel: 'examples/webgl_geometry_shapes.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_geometry_terrain_raycast: {
+    tag: 'webgl_geometry_terrain_raycast',
+    entryRel: 'examples/webgl_geometry_terrain_raycast.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_helpers: {
+    tag: 'webgl_helpers',
+    entryRel: 'examples/webgl_helpers.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_interactive_buffergeometry: {
+    tag: 'webgl_interactive_buffergeometry',
+    entryRel: 'examples/webgl_interactive_buffergeometry.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_interactive_cubes_ortho: {
+    tag: 'webgl_interactive_cubes_ortho',
+    entryRel: 'examples/webgl_interactive_cubes_ortho.html',
+    settleMs: 1800,
+    onDemand: false,
+    captureAtFrame: 12,
+    maxMae: 4.0,
+  },
+  webgl_interactive_lines: {
+    tag: 'webgl_interactive_lines',
+    entryRel: 'examples/webgl_interactive_lines.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_interactive_points: {
+    tag: 'webgl_interactive_points',
+    entryRel: 'examples/webgl_interactive_points.html',
+    settleMs: 1800,
+    onDemand: false,
+    captureAtFrame: 12,
+    maxMae: 4.0,
+  },
+  webgl_lines_colors: {
+    tag: 'webgl_lines_colors',
+    entryRel: 'examples/webgl_lines_colors.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_lod: {
+    tag: 'webgl_lod',
+    entryRel: 'examples/webgl_lod.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_loader_usdz: {
+    tag: 'webgl_loader_usdz',
+    entryRel: 'examples/webgl_loader_usdz.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_modifier_simplifier: {
+    tag: 'webgl_modifier_simplifier',
+    entryRel: 'examples/webgl_modifier_simplifier.html',
+    settleMs: 1800,
+    onDemand: true,
+    maxMae: 4.0,
+  },
+  webgl_math_obb: {
+    tag: 'webgl_math_obb',
+    entryRel: 'examples/webgl_math_obb.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_framebuffer_texture: {
+    tag: 'webgl_framebuffer_texture',
+    entryRel: 'examples/webgl_framebuffer_texture.html',
+    settleMs: 1800,
+    onDemand: false,
+    captureAtFrame: 12,
+    maxMae: 4.0,
+  },
+  webgl_loader_fbx_nurbs: {
+    tag: 'webgl_loader_fbx_nurbs',
+    entryRel: 'examples/webgl_loader_fbx_nurbs.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_loader_gltf_avif: {
+    tag: 'webgl_loader_gltf_avif',
+    entryRel: 'examples/webgl_loader_gltf_avif.html',
+    settleMs: 1800,
+    onDemand: true,
+    maxMae: 4.0,
+  },
+  webgl_loader_mdd: {
+    tag: 'webgl_loader_mdd',
+    entryRel: 'examples/webgl_loader_mdd.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_materials_channels: {
+    tag: 'webgl_materials_channels',
+    entryRel: 'examples/webgl_materials_channels.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_materials_cubemap_render_to_mipmaps: {
+    tag: 'webgl_materials_cubemap_render_to_mipmaps',
+    entryRel: 'examples/webgl_materials_cubemap_render_to_mipmaps.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_materials_modified: {
+    tag: 'webgl_materials_modified',
+    entryRel: 'examples/webgl_materials_modified.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_math_orientation_transform: {
+    tag: 'webgl_math_orientation_transform',
+    entryRel: 'examples/webgl_math_orientation_transform.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_panorama_cube: {
+    tag: 'webgl_panorama_cube',
+    entryRel: 'examples/webgl_panorama_cube.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_panorama_equirectangular: {
+    tag: 'webgl_panorama_equirectangular',
+    entryRel: 'examples/webgl_panorama_equirectangular.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_performance: {
+    tag: 'webgl_performance',
+    entryRel: 'examples/webgl_performance.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_postprocessing: {
+    tag: 'webgl_postprocessing',
+    entryRel: 'examples/webgl_postprocessing.html',
+    settleMs: 1800,
+    onDemand: false,
+    captureAtFrame: 12,
+    maxMae: 4.0,
+  },
+  webgl_rtt: {
+    tag: 'webgl_rtt',
+    entryRel: 'examples/webgl_rtt.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_texture3d: {
+    tag: 'webgl_texture3d',
+    entryRel: 'examples/webgl_texture3d.html',
+    settleMs: 1800,
+    onDemand: true,
+    maxMae: 4.0,
+  },
+  webgl_watch: {
+    tag: 'webgl_watch',
+    entryRel: 'examples/webgl_watch.html',
+    settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
 };
 
 const MIME = {
@@ -1013,6 +1831,7 @@ const MIME = {
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
   '.png': 'image/png',
+  '.avif': 'image/avif',
   '.hdr': 'application/octet-stream',
   '.exr': 'application/octet-stream',
   '.ktx2': 'application/octet-stream',
@@ -1030,6 +1849,19 @@ const MIME = {
   '.mtl': 'text/plain; charset=utf-8',
   '.cube': 'text/plain; charset=utf-8',
   '.3dl': 'text/plain; charset=utf-8',
+  '.svg': 'image/svg+xml; charset=utf-8',
+  '.pcd': 'application/octet-stream',
+  '.3ds': 'application/octet-stream',
+  '.gcode': 'text/plain; charset=utf-8',
+  '.nrrd': 'application/octet-stream',
+  '.kmz': 'application/zip',
+  '.usdz': 'application/octet-stream',
+  '.mdd': 'application/octet-stream',
+  '.zip': 'application/zip',
+  '.amf': 'application/xml; charset=utf-8',
+  '.bvh': 'text/plain; charset=utf-8',
+  '.vox': 'application/octet-stream',
+  '.xyz': 'text/plain; charset=utf-8',
   '.ico': 'image/x-icon',
 };
 
@@ -1046,13 +1878,14 @@ function findChromeBinary() {
   throw new Error('Could not locate Chrome binary (set CHROME_BIN)');
 }
 
-function buildHarnessScript(mode, settleMs, onDemand, refIsWebGpu = false, captureAtFrame = 0) {
+function buildHarnessScript(mode, settleMs, onDemand, refIsWebGpu = false, captureAtFrame = 0, presentsPerFrame = 1) {
   return `<script>
 (() => {
   const MODE = ${JSON.stringify(mode)};
   const SETTLE_MS = ${Number(settleMs)};
   const ON_DEMAND = ${Boolean(onDemand)};
   const CAPTURE_AT_FRAME = ${Number(captureAtFrame || 0)};
+  const PRESENTS_PER_FRAME = ${Math.max(1, Number(presentsPerFrame || 1))};
   const USE_WEBGPU_CAPTURE = MODE === 'candidate' || ${Boolean(refIsWebGpu)};
   const GRID_W = 48;
   const GRID_H = 32;
@@ -1147,7 +1980,7 @@ function buildHarnessScript(mode, settleMs, onDemand, refIsWebGpu = false, captu
     const run = () => {
       if (CAPTURE_AT_FRAME > 0 && obs.framesRendered >= CAPTURE_AT_FRAME) return;
       if (CAPTURE_AT_FRAME > 0 && obs.framesRendered >= 1 &&
-          (pendingNetwork > 0 || (USE_WEBGPU_CAPTURE && obs.curTexCalls < obs.framesRendered))) {
+          (pendingNetwork > 0 || (USE_WEBGPU_CAPTURE && obs.curTexCalls < obs.framesRendered * PRESENTS_PER_FRAME))) {
         setTimeout(() => origRaf(run), 20);
         return;
       }
@@ -1412,7 +2245,7 @@ function buildHarnessScript(mode, settleMs, onDemand, refIsWebGpu = false, captu
       const loadStart = origPerfNow();
       const deadline = loadStart + 25000;
       if (CAPTURE_AT_FRAME > 0) {
-        while ((obs.framesRendered < CAPTURE_AT_FRAME || (USE_WEBGPU_CAPTURE && !obs.curTexCaptured)) && origPerfNow() < deadline) {
+        while ((obs.framesRendered < CAPTURE_AT_FRAME || (USE_WEBGPU_CAPTURE && (!obs.curTexCaptured || obs.curTexCalls < CAPTURE_AT_FRAME * PRESENTS_PER_FRAME))) && origPerfNow() < deadline) {
           await new Promise((r) => setTimeout(r, 30));
         }
       } else {
@@ -1495,10 +2328,10 @@ function diffGrids(refFrame, candFrame) {
   };
 }
 
-async function runBrowser(rootDir, htmlRel, mode, settleMs, onDemand, refIsWebGpu = false, captureAtFrame = 0) {
+async function runBrowser(rootDir, htmlRel, mode, settleMs, onDemand, refIsWebGpu = false, captureAtFrame = 0, presentsPerFrame = 1) {
   let resolveReport;
   const reportPromise = new Promise((r) => { resolveReport = r; });
-  const harness = buildHarnessScript(mode, settleMs, onDemand, refIsWebGpu, captureAtFrame);
+  const harness = buildHarnessScript(mode, settleMs, onDemand, refIsWebGpu, captureAtFrame, presentsPerFrame);
   const targetRel = path.posix.normalize(htmlRel);
 
   const server = http.createServer((req, res) => {
@@ -1589,8 +2422,8 @@ async function runFlagship(spec) {
     assert.equal(buildSummary.routed, true, `${spec.tag} must route to WebGPU (got ${buildSummary.routeReason})`);
     assert.equal(buildSummary.exactSites, 0, `${spec.tag} must have 0 exact-backend construction sites`);
 
-    const cand = await runBrowser(outDir, buildRes.htmlFile, 'candidate', spec.settleMs, spec.onDemand, Boolean(spec.isWebGPU), spec.captureAtFrame || 0);
-    const ref = await runBrowser(UPSTREAM_DIR, spec.entryRel, 'reference', spec.settleMs, spec.onDemand, Boolean(spec.isWebGPU), spec.captureAtFrame || 0);
+    const cand = await runBrowser(outDir, buildRes.htmlFile, 'candidate', spec.settleMs, spec.onDemand, Boolean(spec.isWebGPU), spec.captureAtFrame || 0, spec.presentsPerFrame || 1);
+    const ref = await runBrowser(UPSTREAM_DIR, spec.entryRel, 'reference', spec.settleMs, spec.onDemand, Boolean(spec.isWebGPU), spec.captureAtFrame || 0, spec.presentsPerFrame || 1);
     const diff = diffGrids(ref.frame, cand.frame);
 
     const strip = (s) => ({ ...s, frame: s.frame ? (({ grid, ...r }) => r)(s.frame) : null });

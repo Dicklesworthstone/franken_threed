@@ -690,3 +690,35 @@ test('ordinary program morph residency cannot be silently replaced by a first PM
  assert.ok(atlases.length>0);assert.ok(atlases.every(write=>new Float32Array(write.bytes.buffer)[0]===99));
  assert.equal(renderer._passSnapshots.allocatedBytes,0);output.dispose();
 });
+
+test('PMREM fromScene allows renderer.shadowMap.enabled when the PMREM scene has no shadow-casting lights, and still rejects shadow-casting PMREM lights',async t=>{
+ const {renderer,device}=fixture(t),generator=new Generator(renderer),env=new RoomEnvironment();
+ t.after(()=>{generator.dispose();env.dispose();});
+ await renderer.init();
+ renderer.shadowMap.enabled=true;
+ const target=generator.fromScene(env,0,.1,100,{size:16});
+ t.after(()=>target.dispose());
+ await drain(renderer);
+ assert.equal(renderer.shadowMap.enabled,true,'renderer.shadowMap.enabled stays intact after PMREM capture');
+ assert.ok(device.submissions.length>0);
+
+ const shadowScene=new T.Scene();
+ const light=new T.DirectionalLight(0xffffff,1);
+ light.castShadow=true;
+ shadowScene.add(light);
+ assert.throws(()=>generator.fromScene(shadowScene,0,.1,100,{size:16}),error=>error.code==='THREE_PASS_SCENE');
+ assert.equal(renderer.shadowMap.enabled,true);
+});
+
+test('queued PMREM fromScene before init freezes shadowMapEnabled=false even if renderer.shadowMap.enabled toggles true before init completes',async t=>{
+ const {renderer,device,release}=fixture(t,{deferred:true}),generator=new Generator(renderer),env=new RoomEnvironment();
+ t.after(()=>{generator.dispose();env.dispose();});
+ renderer.shadowMap.enabled=false;
+ const target=generator.fromScene(env,0,.1,100,{size:16});
+ t.after(()=>target.dispose());
+ renderer.shadowMap.enabled=true;
+ release();
+ await drain(renderer);
+ assert.equal(renderer.shadowMap.enabled,true);
+ assert.ok(device.submissions.length>0);
+});

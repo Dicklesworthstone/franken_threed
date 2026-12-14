@@ -546,6 +546,7 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
   // callback or IIFE still has ordinary lexical confinement.
   if (sourceType === "script") for (const binding of scopes.get(ast)?.values() ?? [])
     exposeNamespace(bindingValue(binding) ?? importNamespace(binding.init));
+  const hasDirectEval = calls.some(call => call.callee.type === "Identifier" && call.callee.name === "eval");
   walk.fullAncestor(ast, (node, _state, ancestors) => {
     if (declarationIdentifiers.has(node)) return;
     const parent = ancestors.at(-2), value = valueOf(node);
@@ -570,7 +571,28 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
         for (const specifier of candidates ?? []) exposeNamespace(namespaceFor(specifier));
       }
     }
-    if (value?.manager) managerExposed = true;
+    if (value?.manager) {
+      // Pure observer hooks (`THREE.DefaultLoadingManager.onLoad = () => ...`)
+      // cannot rewrite URLs or install custom handlers when the callback has no
+      // access to `this`/`super`/`arguments` and the manager does not escape.
+      const assign = ancestors.at(-3), stmt = ancestors.at(-4);
+      let safeLifecycleHook = false;
+      if (sourceType === "module" && !hasDirectEval &&
+          parent?.type === "MemberExpression" && !parent.optional && parent.object === node &&
+          ["onStart", "onLoad", "onProgress", "onError"].includes(memberName(parent)) &&
+          assign?.type === "AssignmentExpression" && assign.operator === "=" && assign.left === parent &&
+          stmt?.type === "ExpressionStatement" && stmt.expression === assign &&
+          FUNCTION_TYPES.has(assign.right?.type)) {
+        safeLifecycleHook = true;
+        walk.full(assign.right, inner => {
+          if (inner.type === "ThisExpression" || inner.type === "Super" ||
+              inner.type === "WithStatement" ||
+              inner.type === "Identifier" && (inner.name === "arguments" || inner.name === "eval"))
+            safeLifecycleHook = false;
+        });
+      }
+      if (!safeLifecycleHook) managerExposed = true;
+    }
     if (value?.members) {
       if (parent?.type === "MemberExpression" && parent.object === node && namespaceMemberName(parent) !== null ||
           parent?.type === "VariableDeclarator" && parent.init === node && constPattern(parent.id) || identityObservation(parent) ||
@@ -589,7 +611,7 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
         namespacePattern(call.arguments[0].params[0])) return;
     exposeNamespace(namespace);
   });
-  if (calls.some(call => call.callee.type === "Identifier" && call.callee.name === "eval")) {
+  if (hasDirectEval) {
     for (const value of namespaces.values()) exposeNamespace(value);
   }
   if (externalModule) managerExposed = namespaceConstructorExposed = true;
@@ -1090,8 +1112,9 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
     if (menu) return menu;
     // A private discarded lil-gui option dropdown `gui.add(obj, 'prop', ['a', 'b']).onChange(cb)`
     // only ever invokes `cb` with values from its finite options array.
-    if (sourceType === "module" && !directEval && privateGui(add.callee.object) &&
-        add.arguments.length === 3 && typeof add.arguments[1]?.value === "string" &&
+    if (sourceType === "module" && !directEval && !call.callee.optional && !add.optional && !add.callee.optional &&
+        privateGui(add.callee.object) && add.arguments.length === 3 &&
+        add.arguments[1]?.type === "Literal" && typeof add.arguments[1].value === "string" &&
         add.arguments[2]?.type === "ArrayExpression" &&
         add.arguments[2].elements.length > 0 && add.arguments[2].elements.length <= LIMIT) {
       const options = [];

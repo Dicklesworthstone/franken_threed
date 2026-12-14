@@ -1838,10 +1838,14 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
           if (lNode.type !== "Identifier" || binding(lNode) !== lCell) continue;
           const lParent = parents.get(lNode);
           if (lParent?.type === "VariableDeclarator" && lParent.id === lNode) continue;
-          if (lParent?.type === "MemberExpression" && lParent.object === lNode && !lParent.optional && !recordWrite(lParent) &&
-              parents.get(lParent)?.type === "CallExpression" && parents.get(lParent).callee === lParent &&
-              !parents.get(lParent).arguments.some(v => v.type === "SpreadElement") &&
-              staticPropertyNames(lParent)?.every(name => ["load", "setPath", "setResourcePath", "setCrossOrigin"].includes(name))) continue;
+          const lCall = parents.get(lParent);
+          const lNames = lParent?.type === "MemberExpression" && lParent.object === lNode && !lParent.optional && !recordWrite(lParent)
+            ? staticPropertyNames(lParent) : null;
+          if (lCall?.type === "CallExpression" && lCall.callee === lParent &&
+              !lCall.arguments.some(v => v.type === "SpreadElement") && lNames &&
+              (lNames.every(name => name === "load") ||
+                lNames.every(name => ["setPath", "setResourcePath", "setCrossOrigin"].includes(name)) &&
+                parents.get(lCall)?.type === "ExpressionStatement")) continue;
           return false;
         }
         return true;
@@ -2246,13 +2250,13 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
   const guiChainMethods = new Set(["title", "open", "close", "show", "hide", "openAnimated", "reset", "destroy"]);
   const guiControllerMethods = new Set(["name", "min", "max", "step", "decimals", "listen",
     "disable", "enable", "show", "hide", "options", "updateDisplay", "reset", "destroy", "onChange", "onFinishChange"]);
-  const isClosedGuiCallback = argument => {
+  const isClosedGuiCallback = (argument, zeroArg = false) => {
     if (!argument) return false;
     const named = argument.type === "Identifier";
     if (named && ast.sourceType !== "module") return false;
     const callback = named ? listenerTarget(argument) : localHelper({type: "CallExpression", callee: argument, arguments: []});
     if (!functions.has(callback?.type) || callback.id && !named ||
-        callback.params.length > 1 || callback.params.some(p => p.type !== "Identifier") ||
+        callback.params.length > (zeroArg ? 0 : 1) || callback.params.some(p => p.type !== "Identifier") ||
         callback.async || callback.generator) return false;
     let closed = true;
     walk.full(callback.body, n => {
@@ -2355,7 +2359,7 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
         if (nextNames?.every(name => guiChainMethods.has(name) || name === "addFolder"))
           return isDiscardedOrSafeGuiChain(nextCall, depth + 1);
         if (nextNames?.every(name => name === "onChange" || name === "onFinishChange") &&
-            nextCall.arguments.length === 1 && isClosedGuiCallback(nextCall.arguments[0]))
+            nextCall.arguments.length === 1 && isClosedGuiCallback(nextCall.arguments[0], true))
           return isDiscardedOrSafeGuiChain(nextCall, depth + 1);
       }
       return false;
@@ -2382,7 +2386,7 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
           if (names?.every(name => guiChainMethods.has(name) || name === "addFolder") &&
               isDiscardedOrSafeGuiChain(callNode)) continue;
           if (names?.every(name => name === "onChange" || name === "onFinishChange") &&
-              callNode.arguments.length === 1 && isClosedGuiCallback(callNode.arguments[0]) &&
+              callNode.arguments.length === 1 && isClosedGuiCallback(callNode.arguments[0], true) &&
               isDiscardedOrSafeGuiChain(callNode)) continue;
         }
       }

@@ -910,7 +910,7 @@ export function withThreeCompute(Base, THREE, textureLimits) {
               try { request.issue(); } finally { this._releaseRequest(request); }
               return;
             }
-            if (this._webglSubmissionDepth > 0 || !this._drain && !this._preparing && !this._pending.length) {
+            if (this._webglSubmissionDepth > 0 || this._inlineFramebufferInit || !this._drain && !this._preparing && !this._pending.length) {
               try { request.issue(); } finally { this._releaseRequest(request); }
             } else this._enqueue(request);
           }}),
