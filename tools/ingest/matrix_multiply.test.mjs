@@ -11,8 +11,9 @@ import * as reference from '../../upstream/three.js/build/three.core.js';
 const upstream=fileURLToPath(new URL('../../upstream/three.js/',import.meta.url));
 const exports={Matrix4:'math/Matrix4.js',Euler:'math/Euler.js',Object3D:'core/Object3D.js',
   InstancedMesh:'objects/InstancedMesh.js',BufferGeometry:'core/BufferGeometry.js',MeshBasicMaterial:'materials/MeshBasicMaterial.js'};
-async function fixture(core) {
-  const entry='\0matrix-multiply-fixture',plugin=marchingCubesRollupPlugin();
+async function fixture(core,matrixOnly=false) {
+  const entry='\0matrix-multiply-fixture';
+  const plugin=marchingCubesRollupPlugin(matrixOnly?{enabledKernels:new Set(['matrixMultiplication'])}:{});
   const source=(core?'export {'+Object.keys(exports).join(',')+'} from '+JSON.stringify(path.join(upstream,'build/three.core.js'))+';':
     Object.entries(exports).map(([name,file])=>'export {'+name+'} from '+JSON.stringify(path.join(upstream,'src',file))+';').join('\n'))+
     'export {matrixMultiplyDiagnostics as diagnostics} from '+JSON.stringify('\0f3d-matrix-multiply-adapter')+';'+
@@ -22,7 +23,7 @@ async function fixture(core) {
   try {
     const result=await bundle.generate({format:'es'});
     const api=await import('data:text/javascript;base64,'+Buffer.from(result.output[0].code).toString('base64'));
-    return {api,core,report:plugin.api.getMatrixMultiplicationReport()};
+    return {api,matrixOnly,report:plugin.api.getMatrixMultiplicationReport()};
   }finally{await bundle.close();}
 }
 let fixtures;
@@ -74,8 +75,10 @@ test('multiply and premultiply preserve f64 operator order including nonfinite v
   }
 });
 
-test('retained Object3D hierarchy updates execute native matrix or subtree kernels and expose current world matrices',()=>{
-  for(const {api,core}of fixtures) {
+test('retained Object3D hierarchy updates execute native matrix or subtree kernels and expose current world matrices',async()=>{
+  // Both import paths now batch the subtree by default. Also require the
+  // individual matrix route for both packages when batching is unavailable.
+  for(const {api,matrixOnly}of [...fixtures,await fixture(false,true),await fixture(true,true)]) {
     const scene=new api.Object3D(),parent=new api.Object3D(),child=new api.Object3D();
     const refScene=new reference.Object3D(),refParent=new reference.Object3D(),refChild=new reference.Object3D();
     scene.add(parent);parent.add(child);refScene.add(refParent);refParent.add(refChild);
@@ -83,12 +86,13 @@ test('retained Object3D hierarchy updates execute native matrix or subtree kerne
       for(const object of [parent,refParent]){object.position.set(frame/13,2,-1);object.rotation.set(frame/31,0.7,-0.2);object.scale.set(-2,0.3,1.2);}
       for(const object of [child,refChild]){object.position.set(1,-frame/29,3);object.rotation.set(0.2,frame/17,0.4);}
       scene.updateMatrixWorld(true);refScene.updateMatrixWorld(true);
+      assert.deepEqual(parent.matrixWorld.elements,refParent.matrixWorld.elements);
       assert.deepEqual(child.matrixWorld.elements,refChild.matrixWorld.elements);
     }
-    assert.equal(api.diagnostics(parent.matrixWorld).wasmCalls,core?0:24);
-    assert.equal(api.diagnostics(child.matrixWorld).wasmCalls,core?0:24);
-    assert.equal(api.transformDiagnostics(scene).wasmCalls,core?24:0);
-    if(core)assert.equal(api.transformDiagnostics(scene).objects,48);
+    for(const node of [parent,child])assert.deepEqual(api.diagnostics(node.matrixWorld),
+      {wasmCalls:matrixOnly?24:0,fallbackCalls:0,lastFailure:null});
+    assert.deepEqual(api.transformDiagnostics(scene),
+      {wasmCalls:matrixOnly?0:24,objects:matrixOnly?0:48,fallbackCalls:0,lastFailure:null});
   }
 });
 
