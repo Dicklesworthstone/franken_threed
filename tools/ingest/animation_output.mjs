@@ -176,6 +176,44 @@ fn f3d_blue_noise_triangular_dither(color: vec3<f32>, frag_xy: vec2<f32>) -> vec
 }
 `;
 
+// Sample opposite horizons in reciprocal depth. A tilted plane has equal
+// and opposite slopes, while a crease subtends a positive angle. Fade
+// distant layers before summing so silhouettes don't cast broad halos.
+function contactWgsl(samples) {
+  return /* wgsl */ `
+@group(0) @binding(7) var contact_z: texture_depth_${samples === 4 ? "multisampled_" : ""}2d;
+fn horizon_pair(p:vec2i, extent:vec2i, offset:vec2i, center:f32, scale:f32) -> f32 {
+  let a=p+offset;
+  let b=p-offset;
+  if(any(min(a,b)<vec2i(0)) || any(max(a,b)>=extent)){return 0.0;}
+  let z=vec2f(textureLoad(contact_z,a,0),textureLoad(contact_z,b,0));
+  let slopes=(center-z)*(scale/length(vec2f(offset)));
+  let slope=slopes*inverseSqrt(vec2f(1)+slopes*slopes);
+  let weight=1.0-smoothstep(1.25,4.0,max(abs(slopes.x),abs(slopes.y)));
+  return max(0.0,slope.x+slope.y-0.045)*weight;
+}
+fn contact_light(p:vec2i) -> f32 {
+  if(info.contact.x==0.0){return 1.0;}
+  let z=textureLoad(contact_z,p,0);
+  if(z>=1.0 || z<=0.0){return 1.0;}
+  let extent=vec2i(textureDimensions(contact_z));
+  let h=f32(extent.y);
+  let d=select(z,1.0-z,info.contact.x<0.0);
+  let scale=h*info.contact.x/max(1.0-d+info.contact.y,1e-7);
+  // Stable interleaved rotation breaks up fixed-distance outlines.
+  let j=fract(52.9829189*fract(dot(vec2f(p),vec2f(0.06711056,0.00583715))));
+  let angle=j*1.57079633;
+  let dir=vec2f(cos(angle),sin(angle));
+  let radius=fract(3.0*j);
+  let r=vec2i(round(dir*max(1.0,h*(0.002+0.004*radius))));
+  let s=vec2i(round(vec2f(dir.x-dir.y,dir.x+dir.y)*max(1.0,h*(0.006+0.012*radius))));
+  let close=horizon_pair(p,extent,r,z,scale)+horizon_pair(p,extent,vec2i(-r.y,r.x),z,scale);
+  let wide=horizon_pair(p,extent,s,z,scale)+horizon_pair(p,extent,vec2i(-s.y,s.x),z,scale);
+  return exp2(-0.36*close-0.24*wide);
+}
+`;
+}
+
 /** Builds the final output shader WGSL for inspection, compilation, or hardware GPU testing. */
 export function buildAnimationOutputWgsl({
   format = "bgra8unorm",
@@ -184,10 +222,12 @@ export function buildAnimationOutputWgsl({
   sourceOutput = false,
   dither = "none",
   autoExposure = false,
+  contactSamples = 0,
   agxLook = "none",
   localExposure = false,
   localExposureStrength = 0.35,
 } = {}) {
+  if (![0,1,4].includes(contactSamples)) fail("OPTIONS", "Expected zero, one or four contact depth samples");
   if (!ANIMATION_DITHER_MODES.includes(dither)) {
     fail("OPTIONS", `Unknown dither mode: ${dither}`);
   }
@@ -227,6 +267,8 @@ export function buildAnimationOutputWgsl({
           "var color = input_color * (info.exposure * clamp(auto_exposure.x, 0.0625, 16.0));",
         )
     : base0;
+  if (contactSamples) base = base.replace("color=tone_map(color);",
+    "if(alpha>=0.999){color*=contact_light(vec2i(position.xy));}\n  color=tone_map(color);");
   if (localExposure) {
     const leStrength = Math.max(0, Math.min(1, Number.isFinite(localExposureStrength) ? localExposureStrength : 0.35));
     const bindAnchor = autoExposure
@@ -272,10 +314,12 @@ export function buildAnimationOutputWgsl({
   return (localExposure ? BILATERAL_LOCAL_EXPOSURE_WGSL : "") +
     (punchy ? AGX_PUNCHY_SHADOW_WGSL : "") +
     (applyDither ? ANIMATION_OUTPUT_DITHER_WGSL : "") +
+    (contactSamples ? contactWgsl(contactSamples) : "") +
     base
       .replace(
         "output_alpha: u32 }",
-        outputColorMatrix ? "output_alpha: u32, output_matrix: mat3x3<f32> }" : "output_alpha: u32 }",
+        "output_alpha: u32" + (outputColorMatrix ? ", output_matrix: mat3x3<f32>" : "") +
+          (contactSamples ? ", contact: vec4f" : "") + " }",
       )
       .replace("// OUTPUT_GAMUT", outputColorMatrix ? "color=info.output_matrix*color;" : "")
       .replace("// OUTPUT_TRANSFER", transferChunk)
@@ -311,6 +355,7 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
         "sourceOutput",
         "dither",
         "autoExposure",
+        "contactSamples",
         "agxLook",
         "localExposure",
         "localExposureStrength",
@@ -322,6 +367,7 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
     outputColorSpace = options.outputColorSpace ?? "srgb",
     dither = options.dither ?? "none",
     autoExposure = options.autoExposure === true,
+    contactSamples = options.contactSamples ?? 0,
     agxLook = options.agxLook ?? "none",
     localExposure = options.localExposure === true,
     localExposureStrength = options.localExposureStrength ?? 0.35,
@@ -335,7 +381,7 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
   if (options.localExposure !== undefined && typeof options.localExposure !== "boolean")
     fail("OPTIONS", "localExposure must be boolean");
   const outputColorMatrix = animationOutputColorMatrix(options.outputColorMatrix);
-  const parameterBytes = outputColorMatrix ? 64 : 16;
+  const parameterBytes = (outputColorMatrix ? 64 : 16) + (contactSamples ? 16 : 0);
   if (options.sourceOutput !== undefined && typeof options.sourceOutput !== 'boolean')
     fail("OPTIONS", "sourceOutput must be boolean");
   if (
@@ -384,6 +430,7 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
     pipeline,
     layout,
     boundSource,
+    boundDepth,
     boundAutoExposure,
     boundLocalExpView,
     boundLocalExpSampler,
@@ -403,6 +450,7 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
     uniform?.destroy();
     uniform = undefined;
     boundSource = undefined;
+    boundDepth = undefined;
     boundAutoExposure = undefined;
     boundLocalExpView = undefined;
     boundLocalExpSampler = undefined;
@@ -469,6 +517,7 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
       sourceOutput: options.sourceOutput === true,
       dither,
       autoExposure,
+      contactSamples,
       agxLook,
       localExposure,
       localExposureStrength,
@@ -486,6 +535,7 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
             texture: { sampleType: "unfilterable-float", viewDimension: "2d" },
           },
           { binding: 1, visibility: 2, buffer: { type: "uniform", minBindingSize: parameterBytes } },
+          ...(contactSamples ? [{binding: 7, visibility: 2, texture: {sampleType: "depth", multisampled: contactSamples === 4}}] : []),
           ...(autoExposure
             ? [{ binding: 2, visibility: 2, buffer: { type: "read-only-storage", minBindingSize: 16 } }]
             : []),
@@ -574,7 +624,7 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
         object(frame, "output frame");
         for (const key of Object.keys(frame))
           if (
-            !["source", "target", "toneMapping", "exposure", "inputAlpha", "outputAlpha", "timestamp", "autoExposureBuffer", "localExposureView", "localExposureSampler"].includes(
+            !["source", "target", "toneMapping", "exposure", "inputAlpha", "outputAlpha", "timestamp", "autoExposureBuffer", "localExposureView", "localExposureSampler", "contactDepth", "contactProjection"].includes(
               key,
             )
           )
@@ -605,6 +655,19 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
         data.setUint32(4, ANIMATION_TONE_MAPPINGS.indexOf(selected.toneMapping), true);
         data.setUint32(8, selected.inputAlpha === "premultiplied" ? 1 : 0, true);
         data.setUint32(12, alphaModes.indexOf(selected.outputAlpha), true);
+        if (contactSamples) {
+          const {contactDepth: depth, contactProjection: projection} = frame;
+          if (!depth || depth.sampleCount !== contactSamples || !(depth.usage & 4) || depth.dimension !== "2d" ||
+              depth.depthOrArrayLayers !== 1 || depth.width !== source.width || depth.height !== source.height ||
+              !depth.format?.startsWith("depth") || typeof depth.createView !== "function")
+            fail("TEXTURE", "Contact depth must match the scene target");
+          if (projection) {
+            if (!Number.isFinite(Math.fround(projection[0])) || !Number.isFinite(Math.fround(projection[1])) || projection[1] < 0)
+              fail("OPTIONS", "Invalid contact depth projection");
+            data.setFloat32(parameterBytes - 16, projection[0], true);
+            data.setFloat32(parameterBytes - 12, projection[1], true);
+          }
+        }
         if (outputColorMatrix) for (let column = 0; column < 3; column++)
           for (let row = 0; row < 3; row++)
             data.setFloat32(16 + column * 16 + row * 4, outputColorMatrix[column * 3 + row], true);
@@ -613,6 +676,7 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
           try {
             if (
               boundSource !== source.texture ||
+              (contactSamples && boundDepth !== frame.contactDepth) ||
               boundBloom !== bloom ||
               (autoExposure && boundAutoExposure !== frame.autoExposureBuffer) ||
               (localExposure && (boundLocalExpView !== frame.localExposureView || boundLocalExpSampler !== frame.localExposureSampler))
@@ -629,6 +693,7 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
                 entries: [
                   { binding: 0, resource: view },
                   { binding: 1, resource: { buffer: uniform, size: parameterBytes } },
+                  ...(contactSamples ? [{binding: 7, resource: frame.contactDepth.createView({aspect: "depth-only"})}] : []),
                   ...(autoExposure
                     ? [{ binding: 2, resource: { buffer: frame.autoExposureBuffer, size: 16 } }]
                     : []),
@@ -643,6 +708,7 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
                 ],
               });
               boundSource = source.texture;
+              boundDepth = frame.contactDepth;
               boundBloom = bloom;
               boundAutoExposure = autoExposure ? frame.autoExposureBuffer : undefined;
               boundLocalExpView = localExposure ? frame.localExposureView : undefined;

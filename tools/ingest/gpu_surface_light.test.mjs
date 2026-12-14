@@ -117,8 +117,82 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       scene.updateMatrixWorld();
       frame();
       const blocked=await sample(),edit=owner.diagnostics;
+      scene.remove(barrier);
+      // The beam straddles a blue seam. Move it onto the red and blue
+      // halves in turn, then remove the bulb without touching the wall.
+      const image=new Uint8Array([255,0,0,255,0,0,255,255]);
+      const map=new T.DataTexture(image,2,1);
+      map.needsUpdate=true;
+      wall.material.color.set(0xffffff);
+      wall.material.map=map;
+      frame();
+      const split=await sample();
+      map.offset.x=-0.25;
+      frame();
+      const red=await sample();
+      map.matrixAutoUpdate=false;
+      map.matrix.setUvTransform(0.25,0,1,1,0,0,0);
+      frame();
+      const blue=await sample();
+      image.set([0,255,0,255],4);
+      lamp.intensity=41;
+      frame();
+      const stale=await sample();
+      map.needsUpdate=true;
+      frame();
+      const green=await sample();
+      lamp.intensity=0;
+      frame();
+      const dark=await sample();
+      // Glass between the light and the wall must transmit, not become
+      // an opaque emitter. A second tinted pane filters the first.
+      wall.material.map=null;
+      lamp.intensity=40;
+      const glass=new T.Mesh(new T.PlaneGeometry(5,4),new T.MeshStandardMaterial({
+        transparent:true,opacity:0.25,map:new T.DataTexture(new Uint8Array([255,255,0,255]),1,1)}));
+      glass.position.set(0,2,-2);
+      const glass2=glass.clone();
+      glass2.material=glass.material.clone();
+      glass2.material.map=new T.DataTexture(new Uint8Array([0,255,255,255]),1,1);
+      glass2.position.z=-2.5;
+      scene.add(glass,glass2);
+      scene.updateMatrixWorld();
+      frame();
+      const transmitted=await sample();
       buffer.destroy();
-      return {lit,off,blocked,settled,moved,turn,edit,uncapturedErrors};
+      // A triangle above a negatively scaled floor reflects at its center.
+      // Only a partition on the real half of the path should hide it.
+      scene.remove(glass,glass2);
+      floor.scale.x=-1;
+      scene.updateMatrixWorld();
+      const reflected=createSurfaceLight(device,{glossy:true});
+      const resources=[];
+      reflected.allocate(r=>{resources.push(r);return r;});
+      const texture=resources.find(r=>r.format==='rgba16float');
+      const vertices=new Float32Array([-1,0,-2,1,0,-2,0,2,-2]);
+      const vbo=device.createBuffer({size:vertices.byteLength,usage:GPUBufferUsage.VERTEX|GPUBufferUsage.COPY_DST});
+      device.queue.writeBuffer(vbo,0,vertices);
+      const prop=new T.Mesh(new T.BufferGeometry(),wall.material);
+      prop.geometry.setAttribute('position',new T.BufferAttribute(vertices,3));
+      const layout={layouts:[{arrayStride:12,attributes:[{shaderLocation:0,offset:0,format:'float32x3'}]}]};
+      const read=device.createBuffer({size:256,usage:GPUBufferUsage.MAP_READ|GPUBufferUsage.COPY_DST});
+      async function reflection(x){
+        reflected.update(scene.children,[sun],[x,1,2]);
+        reflected.collect({count:3,first:0,vertexBuffers:[vbo]},prop,layout,prop.matrixWorld.elements,[1,1,1,1]);
+        const enc=device.createCommandEncoder();
+        reflected.encode(enc);
+        enc.copyTextureToBuffer({texture,origin:[256,256]}, {buffer:read,bytesPerRow:256},[1,1]);
+        device.queue.submit([enc.finish()]);
+        await read.mapAsync(GPUMapMode.READ);
+        const alpha=new Uint16Array(read.getMappedRange())[3];
+        read.unmap();
+        return [alpha,reflected.diagnostics.mirror.frames];
+      }
+      const mirror=[await reflection(0),await reflection(0),await reflection(0.00001),await reflection(-0.00001)];
+      scene.add(barrier);
+      mirror.push(await reflection(0));
+      for(const r of [...resources,read,vbo])r.destroy();
+      return {lit,off,blocked,settled,moved,turn,edit,split,red,blue,stale,green,dark,transmitted,mirror,uncapturedErrors};
     })()`);
     console.log(JSON.stringify({adapter:chrome.adapterInfo,...result}));
     const {lit,off,blocked,settled,moved,turn,edit}=result;
@@ -134,5 +208,16 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
     assert.equal(turn.frames,settled.frames+1);
     assert.equal(turn.samples,settled.samples);
     assert.equal(edit.samples,8);
+    assert.equal(settled.beamUpdates,1);
+    assert.equal(turn.beamUpdates,2);
+    const {split,red,blue,stale,green,dark,transmitted}=result;
+    assert.ok(split[8]>0.001 && split[10]>0.001,'both sides of a single beam contribute');
+    assert.ok(red[8]>0.01 && red[10]===0);
+    assert.ok(blue[10]>0.01 && blue[8]===0);
+    assert.ok(stale[10]>0.01 && stale[9]===0);
+    assert.ok(green[9]>0.01 && green[10]===0);
+    assert.deepEqual(dark.slice(8,11),[0,0,0]);
+    assert.ok(transmitted[9]>0 && transmitted[8]===0 && transmitted[10]===0);
+    assert.deepEqual(result.mirror.map(([a,f])=>[a>0,f]),[[true,1],[true,1],[true,2],[true,3],[false,4]]);
   }finally{await chrome.close();}
 });

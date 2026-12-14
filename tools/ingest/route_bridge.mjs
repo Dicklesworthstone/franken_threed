@@ -8,8 +8,7 @@
  * consumed by decideRendererRoute and RendererConstructionRouter.
  */
 
-import {pinnedRendererBuilds} from "./pinned_renderer_builds.mjs";
-import {withCanonicalPackageRoot} from "./resolver.mjs";
+import {pinnedRendererBuilds} from "./renderer_build_identity.mjs";
 
 const DEFAULT_PINNED_ROOT = new URL("../../upstream/three.js/", import.meta.url).href;
 
@@ -101,10 +100,13 @@ export function extractGraphRoutingFacts(bundle, options = {}) {
   }
 
   const includeInternal = options.includeLibraryInternalEscapes ?? false;
-  const {packageRootUrl} = withCanonicalPackageRoot({
-    packageRootUrl: options.packageRootUrl || options.package_root_url ||
-      bundle.package_root_url || bundle.packageRootUrl || null,
-  });
+  // Construction also runs directly in browsers. Only the build host can
+  // resolve a relative filesystem override against its working directory.
+  const root = options.packageRootUrl || options.package_root_url ||
+    bundle.package_root_url || bundle.packageRootUrl || null;
+  const fileUrl = root && globalThis.process?.getBuiltinModule?.("node:url");
+  const packageRootUrl = fileUrl && (!URL.canParse(root) || /^[A-Za-z]:[\\/]/.test(root))
+    ? fileUrl.pathToFileURL(root).href : root;
   let hasOpaqueGLEscapes = false;
   let hasNativeContextAccess = false;
   let hasUnresolvedContextAccess = false;

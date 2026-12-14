@@ -28,6 +28,7 @@ export function createThreeRendererCanvases(THREE, renderer, canvas, fail) {
   // Different source targets may wrap the same canvas (Viewer recreates a
   // split target on resize). Its native context still has exactly one owner.
   const entries = new Map();
+  const deferredSizes = new Map();
   let active = null;
   const fields = ['_session', '_dispatcher', '_hdr', '_sourceCanvasOutput', '_srgbView', '_outputProfileKey', '_canvasOutputKey'];
   const validate = (target, canvas = target?.domElement) => {
@@ -44,6 +45,7 @@ export function createThreeRendererCanvases(THREE, renderer, canvas, fail) {
     for (const [target, listener] of entry.targets) target.removeEventListener('dispose', listener);
     entry.targets.clear();
     entries.delete(entry.canvas);
+    deferredSizes.delete(entry.canvas);
     if (active === entry) {
       active = null; renderer._session = null; renderer._dispatcher = null;
     }
@@ -109,14 +111,29 @@ export function createThreeRendererCanvases(THREE, renderer, canvas, fail) {
       const session = entries.get(target.domElement)?._session;
       // A source resize may occur while another request prepares. Keep source
       // size observable now; the serialized request boundary resizes storage.
-      if (session && !renderer._preparing && !renderer._drain) session.resize(width, height);
-      else { target.domElement.width = width; target.domElement.height = height; }
+      if (session && !renderer._preparing && !renderer._drain) {
+        deferredSizes.delete(target.domElement);
+        session.resize(width, height);
+      } else {
+        target.domElement.width = width; target.domElement.height = height;
+        if (renderer._drain) deferredSizes.set(target.domElement, [width, height]);
+      }
+    },
+    finishResizes() {
+      // The last queued draw may predate the most recent setSize(), even
+      // when the application never requests another frame after the resize.
+      if (!deferredSizes.size) return;
+      save();
+      try {
+        for (const [canvas, size] of deferredSizes) entries.get(canvas)?._session?.resize(...size);
+      } finally { deferredSizes.clear(); }
     },
     async whenIdle(fence) {
       save();
       await Promise.all([...entries.values()].map(entry => entry._session?.whenIdle(fence)));
     },
     dispose() {
+      deferredSizes.clear();
       save();
       for (const entry of [...entries.values()]) release(entry);
     },

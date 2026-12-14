@@ -912,6 +912,49 @@ test("preset routing respects explicit selection, native access and parity", asy
   }
 });
 
+test("integer target detection handles independent storage clues and leaves ordinary targets alone", () => {
+  const id = 'file:///application/main.mjs';
+  for (const [options, expected] of [
+    ["internalFormat:'RGBA32I'", true], ["internalFormat:'R16UI'", true], ["format:T.RGIntegerFormat", true],
+    ["type:Int", true], ["type:T.HalfFloatType,format:T.RGBAFormat", false], ["internalFormat:'RGBA16F'", false],
+  ]) {
+    const usage = {};
+    const code = `import {WebGLRenderTarget as Target, IntType as Int} from 'three';
+      new Target(1,1,{${options}});`;
+    readsGlContextState({modules:{[id]:{}}}, '/application/main.mjs', undefined, {read:()=>({code})}, undefined, usage);
+    assert.equal(Boolean(usage.integerTarget), expected, options);
+  }
+});
+
+test("a WebGL integer picking target retains the source renderer before canvas acquisition", async () => {
+  const a = app(GL_PROGRAM + `
+    const ids = new THREE.WebGLRenderTarget(1, 1, {
+      type: THREE.IntType, format: THREE.RGBAIntegerFormat, internalFormat: 'RGBA32I'
+    });
+    export function pick() { renderer.setRenderTarget(ids); }
+  `);
+  const result = await buildApplication(a.entry, a.out);
+  assert.equal(result.rendererRoute.routed, false);
+  assert.match(result.rendererRoute.reason, /webgl-integer-render-target/);
+  assert.equal(result.rendererRoute.visualFallback, "source-renderer");
+  assert.equal(result.visualPreset, undefined);
+});
+
+test("automatic lighting preserves manually composed scenes and HUDs on the routed backend", async () => {
+  const a = app(GL_PROGRAM + `
+    renderer["auto" + "Clear"] = false;
+    export function draw(scene, camera, hud, ortho) {
+      renderer.clear();
+      renderer.render(scene, camera);
+      renderer.clearDepth();
+      renderer.render(hud, ortho);
+    }`);
+  const result = await buildApplication(a.entry, a.out);
+  assert.equal(result.rendererRoute.routed, true);
+  assert.equal(result.rendererRoute.visualFallback, "manual-composition");
+  assert.equal(result.visualPreset, undefined);
+});
+
 test('Studio preserves the encoded WebGL framebuffer when the application can copy it', async () => {
   const a = app(GL_PROGRAM + "export function copy(texture) { renderer['copyFramebufferToTexture'](texture); }");
   const r = await buildApplication(a.entry, a.out, {routeWebGLRenderer: true, visualPreset: 'studio'});

@@ -195,7 +195,11 @@ fn f3d_radial_weight(xy: vec2<u32>, width: u32, height: u32) -> u32 {
  * Pass 1A (Texture-Native): 16x16 workgroup-shared 256-bin log2-luminance histogram
  * directly reading a linear HDR `texture_2d<f32>` (zero storage-buffer copy!).
  */
-export const AUTO_EXPOSURE_HISTOGRAM_TEX_WGSL = /* wgsl */ `
+function histogramTextureShader(compact, premultiplied) {
+  const coord = compact
+    ? 'vec2i((vec2f(gid.xy)+0.5)*vec2f(textureDimensions(hdr_color))/vec2f(f32(params.width),f32(params.height)))'
+    : 'vec2<i32>(gid.xy)';
+  return /* wgsl */ `
 ${AUTO_EXPOSURE_PARAMS_WGSL}
 
 @group(0) @binding(0) var<uniform> params: AutoExposureParams;
@@ -213,10 +217,11 @@ fn main(
   workgroupBarrier();
 
   if (gid.x < params.width && gid.y < params.height) {
-    let rgb = textureLoad(hdr_color, vec2<i32>(gid.xy), 0).rgb;
+    let pixel = textureLoad(hdr_color, ${coord}, 0);
+    let rgb = ${premultiplied ? 'pixel.rgb / max(pixel.a, 0.001)' : 'pixel.rgb'};
     let bin = f3d_luma_to_bin(rgb, params.min_log_lum, params.inv_log_lum_range);
     let w = select(1u, f3d_radial_weight(gid.xy, params.width, params.height), (params.flags & 2u) != 0u);
-    atomicAdd(&local_hist[bin], w);
+    atomicAdd(&local_hist[bin], ${premultiplied ? 'u32(round(f32(w) * clamp(pixel.a,0.0,1.0) * 16.0))' : 'w'});
   }
   workgroupBarrier();
 
@@ -226,6 +231,8 @@ fn main(
   }
 }
 `;
+}
+export const AUTO_EXPOSURE_HISTOGRAM_TEX_WGSL = histogramTextureShader(false, false);
 
 /**
  * Pass 1B (Storage-Buffer Compat): 16x16 workgroup-shared 256-bin log2-luminance
@@ -475,15 +482,14 @@ export async function createGpuAutoExposure(device, {
   localExposure = false,
   localExposureStrength = 0.35,
   compactMeter = false,
+  premultiplied = false,
 } = {}, bloomWgsl = null) {
   const compact = compactMeter && !bloomWgsl && !localExposure;
   const histTexMod = device.createShaderModule({
     label: 'f3d-auto-exposure-hist-tex',
     code: bloomWgsl ? bloomWgsl + AUTO_EXPOSURE_HISTOGRAM_TEX_WGSL.replace(
       'textureLoad(hdr_color, vec2<i32>(gid.xy), 0)', 'f3d_bloom_pixel(hdr_color, vec2<i32>(gid.xy))',
-    ) : compact ? AUTO_EXPOSURE_HISTOGRAM_TEX_WGSL.replace('vec2<i32>(gid.xy)',
-      'vec2i((vec2f(gid.xy)+0.5)*vec2f(textureDimensions(hdr_color))/vec2f(f32(params.width),f32(params.height)))')
-      : AUTO_EXPOSURE_HISTOGRAM_TEX_WGSL,
+    ) : compact ? histogramTextureShader(true, premultiplied) : AUTO_EXPOSURE_HISTOGRAM_TEX_WGSL,
   });
   const histBufMod = device.createShaderModule({
     label: 'f3d-auto-exposure-hist-buf',

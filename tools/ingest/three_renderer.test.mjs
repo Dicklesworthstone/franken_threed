@@ -1378,6 +1378,62 @@ test('waitForGPU captures owner high-water marks synchronously so pipelined fram
   } finally { renderer.dispose(); }
 });
 
+test('forward studio reports target transitions and keeps display lighting across data passes', async () => {
+  const TC = await import(pathToFileURL(path.join(root, 'build/three.module.js')));
+  const Renderer = createWebGLRendererClass(TC, {visualPreset: 'studio', forwardStudio: true});
+  const renderer = new Renderer({canvas: canvasFixture().canvas, device: recordingDevice()});
+  const scene = new TC.Scene(), camera = new TC.PerspectiveCamera(50, 2, 0.1, 10);
+  camera.position.z = 3;
+  scene.add(new TC.Mesh(new TC.BoxGeometry(), new TC.MeshBasicMaterial()));
+  const rt = new TC.WebGLRenderTarget(12, 12);
+  try {
+    await renderer.init();
+    await renderer.renderAsync(scene, camera);
+    const info = renderer.info.f3d, display = info.visualTarget;
+    assert.deepEqual(display, {renderer: 'WebGLRenderer', attachment: 'canvas', route: 'forward-studio', reason: 'display'});
+    const lighting = info.visualPreset.staging;
+    assert.ok(lighting);
+    renderer.setRenderTarget(rt);
+    await renderer.renderAsync(scene, camera);
+    const data = info.visualTarget;
+    assert.deepEqual(data, {renderer: 'WebGLRenderer', attachment: 'render-target', route: 'source-output', reason: 'offscreen'});
+    await renderer.renderAsync(scene, camera);
+    assert.equal(info.visualTarget, data);
+    assert.equal(info.visualPreset.staging, lighting);
+    renderer.setRenderTarget(null);
+    await renderer.renderAsync(scene, camera);
+    assert.deepEqual(info.visualTarget, display);
+  } finally { rt.dispose(); renderer.dispose(); }
+});
+
+test('resize during queued WebGL pipeline creation keeps accepted delivery and latest canvas size', async () => {
+  const TC=await import(pathToFileURL(path.join(root,'build/three.module.js')));
+  const device=recordingDevice(), {canvas,calls}=canvasFixture(), Renderer=createWebGLRendererClass(TC);
+  const renderer=new Renderer({canvas,device});
+  const scene=new TC.Scene(), camera=new TC.PerspectiveCamera(50,2,0.1,10);
+  camera.position.z=3;
+  scene.add(new TC.Mesh(new TC.BoxGeometry(),new TC.MeshBasicMaterial()));
+  try{
+    await renderer.init();
+    const compile=device.createRenderPipelineAsync;
+    let resized=false;
+    device.createRenderPipelineAsync=async descriptor=>{
+      const result=await compile(descriptor);
+      if(!resized){
+        resized=true;
+        renderer.setSize(200,100);
+        assert.equal(canvas.width,200);
+      }
+      return result;
+    };
+    await renderer.renderAsync(scene,camera);
+    assert.ok(resized);
+    assert.deepEqual([canvas.width,canvas.height],[200,100]);
+    await renderer.renderAsync(scene,camera);
+    assert.deepEqual(calls.filter(([k])=>k==='acquire').map(([,t])=>[t.width,t.height]),[[300,150],[200,100]]);
+  }finally{renderer.dispose();}
+});
+
 test('WebGL fractional >= 1 render targets and odd-viewport canvas quadrants keep valid non-negative viewports', async () => {
   const TC = await import(pathToFileURL(path.join(root, 'build/three.module.js')));
   const device = recordingDevice(), c = canvasFixture(), Renderer = createWebGLRendererClass(TC);

@@ -1169,6 +1169,8 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
           outputColorSpace: outputProfile?.transfer ?? (srgbView ? 'srgb' : 'linear'),
           ...(outputProfile?.matrix ? {outputColorMatrix: outputProfile.matrix} : {}),
           ...(forwardStudio ? {dither: resolvedVisualPreset.output.dither,
+            reversedDepthBuffer: this.reversedDepthBuffer === true || this._internalReversedZ === true,
+            logarithmicDepthBuffer: this.logarithmicDepthBuffer === true,
             forwardExposure: this._hdrVisualPreset || this._usesVisualPipelineCanvas()} :
             resolvedVisualPreset.isParity || webglPreset && !this._hdrVisualPreset ? {} : {
             visualPreset: resolvedVisualPreset.name,
@@ -1202,6 +1204,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       if (webglPreset) {
         const mode = session.diagnostics?.renderer?.mrtMode;
         this.info.f3d.visualPreset = {...visualPresetInfo, staging: null, webglVqAdmitted: this._hdrVisualPreset,
+          ...(forwardStudio ? {autoExposure: session.diagnostics?.renderer?.autoExposureEnabled === true} : {}),
           ...(this._hdrVisualPreset
             ? {webglVqRoute: mode?.startsWith('mrt-v15-') ? 'core-mrt' : 'linear-hdr'}
             : {webglVqReason: visualReason ?? 'source-output'})};
@@ -3117,7 +3120,23 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
             enabled: false, active: false, converged: false, progressiveN: 0, samples: 0, maxSamples: idleMaxSamples, reusedFrames: 0, reason: 'disabled',
           }));
         }
-        if (!resolvedVisualPreset.isParity && this.info.f3d.visualPreset) {
+        if (forwardStudio) {
+          const canvas = destination === this;
+          const attachment = canvas ? 'canvas' : 'render-target';
+          const reason = !canvas ? 'offscreen' : this._shaderEncodedOutput && !this._hdrVisualPreset
+            ? this.info.f3d.visualPreset?.webglVqReason ?? 'source-output'
+            : !this._hdr || nodeFrame?.phases?.output === false ? 'source-output' : 'display';
+          const last = this.info.f3d.visualTarget;
+          if (last?.attachment !== attachment || last.reason !== reason) {
+            this.info.f3d.visualTarget = {
+              renderer: this._shaderEncodedOutput ? 'WebGLRenderer' : 'WebGPURenderer',
+              attachment, reason, route: reason === 'display' ? 'forward-studio' : 'source-output',
+            };
+          }
+        }
+        // A data pass has its own diagnostics. Keep the last displayed lighting
+        // and exposure together instead of mixing two different submissions.
+        if (!resolvedVisualPreset.isParity && (!forwardStudio || destination === this) && this.info.f3d.visualPreset) {
           this.info.f3d.visualPreset.surfaceLight = d.surfaceLight ?? null;
           this.info.f3d.visualPreset.staging = this._lastStudioGroundTelemetry
             ? {...(d.staging ?? {}), ground: this._lastStudioGroundTelemetry}
@@ -3130,6 +3149,10 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
           }
           const sessDiag = this._session?.diagnostics?.renderer;
           if (sessDiag) {
+            if (forwardStudio) {
+              this.info.f3d.visualPreset.aoMode = sessDiag.contactActive ? 'paired-horizons' : 'none';
+              this.info.f3d.visualPreset.autoExposure = sessDiag.autoExposureEnabled === true;
+            }
             this.info.f3d.visualPreset.renderScale = sessDiag.renderScale ?? (this._renderScale ?? resolvedRenderScale);
             this.info.f3d.visualPreset.scaleHistogram = sessDiag.scaleHistogram ?? null;
             this.info.f3d.visualPreset.depthFormat = this._hdrDepthFormat ?? null;
@@ -3277,6 +3300,11 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
           try {
             const entry = destination._dispatcher?.entry(scene);
             if (!entry || entry.key !== sceneKey(this, scene, request.backgroundState)) fail('PREPARE', 'Scene profile changed during preparation');
+            // A source resize can land while the pipeline compiles, after
+            // session preparation. Reconcile the actual canvas immediately
+            // before acquiring the texture for this accepted frame.
+            if (destination === this && !this._canvases.matches(request.canvasTarget, ...request.canvasSize, request.canvas))
+              this._session.resize(...request.canvasSize);
             this._submit(request); break;
           } catch (error) {
             if (!isPrepareBoundary(error)) throw error;
@@ -3285,6 +3313,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
         this._releaseRequest(request);
         this._pending.shift();
       }
+      if (!this._disposed) this._canvases.finishResizes();
     }
     async renderAsync(scene, camera) {
       // Enqueue at the call, before the first await: a following draw/readback

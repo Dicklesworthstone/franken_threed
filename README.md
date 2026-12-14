@@ -104,23 +104,36 @@ for a networked JavaScript module that needs Node package resolution.
 The default `forward-studio` path keeps the source resolution and MSAA
 request. It meters HDR scenes on the GPU, darkening the image when you face
 bright windows and recovering more slowly in shade. Other defaults include
-softbox reflections, fill and shadows.
+softbox reflections, fill and shadows. The exposure meter weights visible
+color by alpha. On full-frame perspective views with ordinary depth, the
+output shader samples nearby depth to shade creases and contact points.
+It skips translucent pixels and keeps the original 1× or 4× scene samples.
 
 Rooms with at least two rectangular meshes and up to 32 faces can use
 progressive WebGPU lightmaps. The renderer traces up to five diffuse bounces,
-keeps skylight separate and lights uncharted objects from 64 probes. Each
+keeps skylight separate and lights uncharted objects from 64 probes. Six
+directional colors at each probe provide rough reflections. Each
 16×16 chart accumulates 128 to 768 samples per texel across rendered frames.
-Camera movement preserves the bake. A moving spotlight updates one bounce
-and beam haze. One shared glass image can tint the transmitted light. The
-largest qualifying glossy plane also reflects up to 32 submitted meshes
-using a cached 512×512 mirrored view. The translated single-bulb shadow
+Camera movement preserves the bake. The strongest spotlight (or the strongest
+point light when no spotlight is present) samples 12 directions for one
+bounce. The visible part of the spotlight cone also scatters light.
+Transport uses up to four 128×128 color maps with their UV transforms.
+Glass can filter light across several panes. The shader varies finish below
+windows and metal fittings and breaks up reflections on dark tile seams.
+The largest qualifying glossy plane reflects up to 32 submitted meshes
+and 240,000 vertices in a cached 512×512 mirrored view. Rectangular
+partitions occlude that view. The translated single-bulb shadow
 path uses up to four diffuse patches instead of lightmaps.
 
 These approximations draw on the [Afterlight lighting breakdown](https://developers.openai.com/blog/building-afterlight-with-astra).
 They work with the models and materials you provide. Inspect
 `renderer.info.f3d.visualPreset.surfaceLight` for actual chart, sample,
 reflection and patch counts. Custom shaders keep their own lighting.
-Native GL access, framebuffer copies and postprocessing can prevent this upgrade.
+Native GL access and statically recognized integer picking targets can
+keep a WebGL app on its original renderer. Framebuffer copies, authored
+postprocessing and manual color composition can keep the new backend
+with the original display transform. Inspect `rendererRoute.reason` and
+`rendererRoute.visualFallback` in the build report.
 
 Use `--visual-preset parity` for source rendering or explicitly select
 `--route-webgl-renderer` or `--route-webgpu-renderer` for the ungraded WebGPU

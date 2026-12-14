@@ -1551,13 +1551,16 @@ export async function buildApplication(entryPath, outDir, options = {}) {
           webgl: routeForPreset || Boolean(options.routeWebGLRenderer),
         }, moduleSources, documentRoot)
       : null;
-  const forwardStudio = automatic && rendererRoute?.routed === true &&
-    !rendererRoute.webglFramebufferCopy && !rendererRoute.postprocessingTransforms?.length &&
+  const automaticFallback = !automatic ? null :
+    !rendererRoute?.routed ? "source-renderer" :
+    rendererRoute.webglFramebufferCopy ? "framebuffer-copy" :
+    rendererRoute.postprocessingTransforms?.length ? "authored-postprocessing" :
+    rendererRoute.webglManualComposition ? "manual-composition" : null;
+  const forwardStudio = automatic && !automaticFallback &&
     !options.dof && !options.motionBlur && !options.adaptiveGovernor && !options.skyBackdrop &&
     options.renderScale === undefined && options.visualStaging === undefined && options.agxLook === undefined &&
     options.idleRefine === undefined && options.shaderF16 === undefined && options.hizCulling === undefined;
-  const resolvedPreset = automatic && (!rendererRoute?.routed || rendererRoute.webglFramebufferCopy ||
-    rendererRoute.postprocessingTransforms?.length) ? resolveVisualPreset("parity") : requestedPreset;
+  const resolvedPreset = automaticFallback ? resolveVisualPreset("parity") : requestedPreset;
   let enabledLibraryKernels = null;
   const includeAllLibKernels =
     typeof options.specializeNumeric === "object" &&
@@ -1859,6 +1862,7 @@ export async function buildApplication(entryPath, outDir, options = {}) {
           rendererRoute: {
             routed: rendererRoute.routed,
             reason: rendererRoute.reason,
+            ...(automaticFallback ? {visualFallback: automaticFallback} : {}),
             decisions: rendererRoute.decisions,
             targets: rendererRoute.targets,
             exactConstructionSites: rendererRoute.exactSites.map(({moduleId, sourceSpan}) => ({moduleId, sourceSpan})),
@@ -2047,6 +2051,7 @@ function decideRendererRoutes(graph, entryAbs, packageRootUrl, enabled, moduleSo
       reason = "exact-backend-renderer-present";
     else if (urls.length === 0) reason = gl ? "no-three-module-import" : "no-three-webgpu-import";
     else if (gl && readsGlContextState(graph, entryAbs, packageRootUrl, moduleSources, documentRoot, glUsage)) reason = "gl-context-state-read";
+    else if (gl && glUsage.integerTarget) reason = "webgl-integer-render-target";
     if (reason) reasons.push(reason);
     else for (const url of urls) targets.push({ url, exportName });
   }
@@ -2068,6 +2073,7 @@ function decideRendererRoutes(graph, entryAbs, packageRootUrl, enabled, moduleSo
       .map(([id, mod]) => ({id, ...mod.gpu_computation_transform})) : [];
   return { routed: targets.length > 0, reason: targets.length ? "routed" : reasons.join(","), decisions, targets, exactSites,
     postprocessingTransforms, gpuComputationTransforms, materialSets: glUsage.materialSets,
+    webglManualComposition: glUsage.manualComposition === true,
     webglFramebufferCopy: glUsage.framebufferCopy === true };
 }
 
@@ -2177,16 +2183,47 @@ export function readsGlContextState(graph, entryAbs, packageRootUrl, moduleSourc
     } catch {
       return true; // Unparseable application code cannot be cleared.
     }
+    // Integer picking attachments require native GL on the WebGL facade
+    // (three_render_targets rejects integer storage with flipped rows).
+    // Choose the owner before the application binds its canvas.
+    const aliases = new Map();
+    for (const statement of ast.body) if (statement.type === "ImportDeclaration") {
+      for (const spec of statement.specifiers) if (spec.type === "ImportSpecifier")
+        aliases.set(spec.local.name, spec.imported.name);
+    }
+    const sourceNames = node => node.type === "MemberExpression" ? propertyNames(node) :
+      node.type === "Identifier" ? [aliases.get(node.name) ?? node.name] : [];
     let found = false;
     walk.ancestor(ast, {
+      NewExpression(node) {
+        if (!sourceNames(node.callee)?.some(name => name === "WebGLRenderTarget" || name === "RenderTarget")) return;
+        const options = node.arguments[2];
+        if (options?.type !== "ObjectExpression") return;
+        for (const p of options.properties) {
+          if (p.type !== "Property" || p.kind !== "init" || p.computed && p.key.type !== "Literal") continue;
+          const key = p.key.name ?? p.key.value;
+          if (key === "internalFormat" && p.value.type === "Literal" && typeof p.value.value === "string" &&
+              /^(?:R|RG|RGB|RGBA)(?:8|16|32)U?I$/.test(p.value.value)) usage.integerTarget = true;
+          if (key === "type" && sourceNames(p.value)?.some(name =>
+              name === "IntType" || name === "UnsignedIntType")) usage.integerTarget = true;
+          if (key === "format" && sourceNames(p.value)?.some(name =>
+              ["RedIntegerFormat", "RGIntegerFormat", "RGBAIntegerFormat"].includes(name))) usage.integerTarget = true;
+        }
+      },
       MemberExpression(node, _state, ancestors) {
         const names = propertyNames(node);
         // A WebGL copy can read the encoded drawing buffer. Keep that output
         // contract from construction, before any HDR scene has been submitted.
         if (names?.includes("copyFramebufferToTexture")) usage.framebufferCopy = true;
+        const parent = ancestors.at(-2);
+        // A scene and its overlay can share a drawing buffer. Metering each
+        // render/clear independently would expose the same pixels repeatedly.
+        if (names?.some(name => name === "autoClear" || name === "autoClearColor") &&
+            parent?.type === "AssignmentExpression" && parent.left === node &&
+            !(parent.operator === "=" && parent.right.type === "Literal" && parent.right.value === true))
+          usage.manualComposition = true;
         if (!names?.some(name => GL_CONTEXT_STATE.has(name))) return;
         // renderer.capabilities.<served field> describes this route, not a GL context.
-        const parent = ancestors.at(-2);
         if (names.every(name => name === "capabilities") && parent?.type === "MemberExpression" && parent.object === node &&
             propertyNames(parent)?.every(name => SERVED_CAPABILITIES.has(name))) return;
         found = true;

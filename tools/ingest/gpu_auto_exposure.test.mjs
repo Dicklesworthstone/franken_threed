@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
 import {
   AUTO_EXPOSURE_VISUAL_PRESET_POLICY,
   AUTO_EXPOSURE_HISTOGRAM_TEX_WGSL,
@@ -40,7 +41,7 @@ test('Punchy keeps shadow detail without lifting black or clipping bright red ea
   }
 });
 
-test('auto-exposure preset policy is opt-in only and parity output WGSL is byte-identical', () => {
+test('studio and cinematic meter HDR while parity keeps the original output shader', () => {
   assert.equal(AUTO_EXPOSURE_VISUAL_PRESET_POLICY.isParity, false);
   assert.equal(AUTO_EXPOSURE_VISUAL_PRESET_POLICY.allowParityBenchmarkClaim, false);
   assert.equal(resolveVisualPreset('parity').exposure.auto, false);
@@ -53,6 +54,42 @@ test('auto-exposure preset policy is opt-in only and parity output WGSL is byte-
   assert.ok(autoWgsl.includes('auto_exposure'));
   assert.ok(autoWgsl.includes('clamp(auto_exposure.x'));
   assert.equal(typeof createGpuAutoExposure, 'function');
+});
+
+test('forward exposure meters visible color independent of canvas coverage', async () => {
+  const session=await launchChromeWebGpuSession();
+  const url=text=>'data:text/javascript;base64,'+Buffer.from(text).toString('base64');
+  const source=file=>readFileSync(new URL(file,import.meta.url),'utf8');
+  const moduleUrl=url(source('./gpu_auto_exposure.mjs').replace('./gpu_visual_bindings.mjs',url(source('./gpu_visual_bindings.mjs'))));
+  try{
+    const result=await session.evaluate(`(async()=>{
+      const {createGpuAutoExposure}=await import("${moduleUrl}");
+      const {device,uncapturedErrors}=await window.__f3dGpuVerify.ensureDevice();
+      const meter=await createGpuAutoExposure(device,{compactMeter:true,premultiplied:true});
+      const input=device.createTexture({format:'rgba8unorm',size:[512,1],usage:6});
+      const read=device.createBuffer({size:16,usage:9});
+      async function expose(gray,alpha){
+        const row=new Uint8Array(2048);
+        for(let i=0;i<512;i++)row.set([gray,gray,gray,alpha],i*4);
+        device.queue.writeTexture({texture:input},row,{},[512,1]);
+        const enc=device.createCommandEncoder();
+        meter.dispatchTexture(enc,input,{reset:true});
+        enc.copyBufferToBuffer(meter.stateBuffer,0,read,0,16);
+        device.queue.submit([enc.finish()]);
+        await read.mapAsync(1);
+        const value=new Float32Array(read.getMappedRange())[0];
+        read.unmap();
+        return value;
+      }
+      const values=[await expose(204,255),await expose(68,85),await expose(255,0)];
+      meter.dispose();input.destroy();read.destroy();
+      return {values,uncapturedErrors};
+    })()`);
+    assert.deepEqual(result.uncapturedErrors,[]);
+    assert.ok(result.values[0]<0.5);
+    assert.equal(result.values[0],result.values[1]);
+    assert.equal(result.values[2],1);
+  }finally{await session.close();}
 });
 
 test('Compute 256-bin Auto-Exposure adapts bright/dim HDR frames, rejects outliers, and respects clamps on real Apple Metal-3 GPU', async () => {

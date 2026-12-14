@@ -248,6 +248,31 @@ test('forward studio presents the uninterrupted scene in one submission without 
   drained(f);
 });
 
+for(const sampleCount of [1,4]) test(`automatic forward output samples ${sampleCount}x scene depth and meters once`, async () => {
+  const {f,compute}=studioFixture();
+  f.source.forwardStudio=true;
+  const owner=await make(f,{forwardExposure:true,target:{alphaMode:'premultiplied'},renderTarget:{sampleCount}});
+  const camera={isPerspectiveCamera:true,projectionMatrix:{elements:[1,0,0,0,0,2]},near:0.1,far:100};
+  owner.render({camera});
+  assert.equal(owner.diagnostics.renderer.contactActive,true);
+  assert.equal(owner.diagnostics.renderer.autoExposureEnabled,true);
+  assert.equal(compute.length,2);
+  const depth=()=>f.calls.submissions.at(-1)[0].passes.at(-1).bindings.entries.find(e=>e.binding===7).resource.texture;
+  const first=depth();
+  assert.equal(first.sampleCount,sampleCount);
+  assert.equal(first,f.sceneFrames[0].frame.depthView.texture);
+  owner.render({camera:{isOrthographicCamera:true}});
+  assert.equal(owner.diagnostics.renderer.contactActive,false);
+  assert.equal(depth(),first);
+  owner.setSize(32,16);
+  owner.render({camera});
+  assert.notEqual(depth(),first);
+  assert.equal(depth().width,32);
+  await owner.whenIdle();
+  owner.dispose();
+  drained(f);
+});
+
 test('a failed combined submit rejects the opaque fence without replay or motion publication', async () => {
   const {f} = studioFixture();
   Object.assign(f.device.limits, {maxColorAttachments: 8, maxColorAttachmentBytesPerSample: 64});
