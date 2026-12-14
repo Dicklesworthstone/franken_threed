@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -79,6 +80,25 @@ test("ordinary attribute and interpolation calls select their pinned kernels wit
   assert.equal(api.sample, 3);
 });
 
+function observeGeometryKernels(t, prefix) {
+  // Trace completed Wasm calls without forcing any family through a
+  // diagnostic import in the application graph.
+  const Native = WebAssembly.Instance, calls = [];
+  t.after(() => { WebAssembly.Instance = Native; });
+  WebAssembly.Instance = function(module, imports) {
+    const instance = new Native(module, imports);
+    const [section] = WebAssembly.Module.customSections(module, "f3d.numeric-kernel");
+    const name = section && JSON.parse(new TextDecoder().decode(section)).sourceName;
+    if (!name?.startsWith(prefix)) return instance;
+    return { exports: { memory: instance.exports.memory, run(...args) {
+      const result = instance.exports.run(...args);
+      calls.push(name.slice(prefix.length));
+      return result;
+    } } };
+  };
+  return calls;
+}
+
 test("H1 polyhedra and extrusions execute only the two constructor normal variants", async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "f3d-solid-"));
   const entry = path.join(dir, "entry.mjs");
@@ -103,21 +123,7 @@ test("H1 polyhedra and extrusions execute only the two constructor normal varian
   assert.equal(report.compiledModules, 1);
   assert.equal(report.modules.find(m => m.compiledMethods.length).wasmVariants, 2);
 
-  // Count completed calls by their compiler manifest without importing a
-  // diagnostic adapter into the application (which would force discovery).
-  const Native = WebAssembly.Instance, calls = [];
-  t.after(() => { WebAssembly.Instance = Native; });
-  WebAssembly.Instance = function(module, imports) {
-    const instance = new Native(module, imports);
-    const [section] = WebAssembly.Module.customSections(module, "f3d.numeric-kernel");
-    const name = section && JSON.parse(new TextDecoder().decode(section)).sourceName;
-    if (!name?.startsWith("pinned BufferGeometry.")) return instance;
-    return { exports: { memory: instance.exports.memory, run(...args) {
-      const result = instance.exports.run(...args);
-      calls.push(name.slice("pinned BufferGeometry.".length));
-      return result;
-    } } };
-  };
+  const calls = observeGeometryKernels(t, "pinned BufferGeometry.");
   const api = await import(pathToFileURL(path.join(built.outDir, built.entryFiles[0])));
   const compare = (a, b) => {
     assert.equal(a.type, b.type);
@@ -147,11 +153,98 @@ test("H1 polyhedra and extrusions execute only the two constructor normal varian
   assert.deepEqual(calls, pair);
 });
 
-test("normal construction hints respect imports and leave explicit requests unrestricted", () => {
-  function discover(...sources) {
-    const modules = Object.fromEntries(sources.map((code, i) => ["file:///app" + i + ".mjs", {code}]));
-    return inferReachableLibraryKernels({modules}, "/app0.mjs", {read: id => modules[id]});
+test("OrbitControls vector math does not ship the attribute transform variants", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "f3d-orbit-"));
+  const entry = path.join(dir, "entry.mjs");
+  fs.writeFileSync(entry, `
+    export { OrbitControls } from "three/addons/controls/OrbitControls.js";
+    export { PerspectiveCamera } from "three";
+  `);
+  const built = await buildApplication(entry, path.join(dir, "out"), {
+    specializeNumeric: true, packageRootUrl: new URL("../../upstream/three.js/", import.meta.url).href,
+  });
+  const {geometryTransforms} = built.numericSpecialization.libraryKernels;
+  assert.equal(geometryTransforms.compiledModules, 0);
+  const {OrbitControls, PerspectiveCamera} = await import(pathToFileURL(path.join(built.outDir, built.entryFiles[0])));
+  const camera = new PerspectiveCamera();
+  camera.position.z = 5;
+  const controls = new OrbitControls(camera);
+  controls.autoRotate = true;
+  controls.update(1 / 60);
+  assert.notEqual(camera.position.x, 0);
+  assert.ok(Math.abs(camera.position.length() - 5) < 1e-12);
+});
+
+test("indirect geometry transforms update both attributes even without explicit matrix calls", async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "f3d-affine-"));
+  const entry = path.join(dir, "entry.mjs");
+  fs.writeFileSync(entry, `
+    import { BoxGeometry as Box } from "three";
+    export function make() {
+      const shape = new Box(1, 2, 3);
+      return shape.rotateX(.25).scale(1, 3, -2).translate(-4, 0, 5);
+    }
+  `);
+  const upstream = new URL("../../upstream/three.js/", import.meta.url);
+  const built = await buildApplication(entry, path.join(dir, "out"), {
+    specializeNumeric: true, packageRootUrl: upstream.href,
+  });
+  const report = built.numericSpecialization.libraryKernels.geometryTransforms;
+  assert.equal(report.compiledModules, 1);
+  assert.equal(report.modules.find(m => m.compiledMethods.length).wasmVariants, 12);
+  const {BoxGeometry} = await import(new URL("build/three.core.js", upstream));
+  const expected = new BoxGeometry(1, 2, 3).rotateX(.25).scale(1, 3, -2).translate(-4, 0, 5);
+  const calls = observeGeometryKernels(t, "pinned BufferAttribute.");
+  const api = await import(pathToFileURL(path.join(built.outDir, built.entryFiles[0])));
+  const actual = api.make();
+  for (const name of ["position", "normal", "uv"]) {
+    assert.deepEqual(actual.attributes[name].array, expected.attributes[name].array);
+    assert.equal(actual.attributes[name].version, expected.attributes[name].version);
   }
+  assert.deepEqual(calls, Array(3).fill(["applyMatrix4", "applyNormalMatrix"]).flat());
+  // A later change to integer storage must still execute the original loop.
+  calls.length = 0;
+  for (const g of [actual, expected]) {
+    const position = g.attributes.position;
+    position.array = new Int16Array(position.array);
+    g.translate(3, -2, 1);
+  }
+  assert.deepEqual(actual.attributes.position.array, expected.attributes.position.array);
+  assert.equal(actual.attributes.position.version, expected.attributes.position.version);
+  assert.deepEqual(calls, ["applyNormalMatrix"]);
+});
+
+function discover(...sources) {
+  const modules = Object.fromEntries(sources.map((code, i) => ["file:///app" + i + ".mjs", {
+    code, content_hash: "sha256:" + createHash("sha256").update(code).digest("hex"),
+  }]));
+  return inferReachableLibraryKernels({modules}, "/app0.mjs", {read: id => modules[id]});
+}
+
+test("geometry hints distinguish camera controls, implicit transforms and full requests", () => {
+  const control = name => fs.readFileSync(new URL(
+    `../../upstream/three.js/examples/jsm/controls/${name}Controls.js`, import.meta.url), "utf8");
+  for (const name of ["Orbit", "FirstPerson", "Drag", "Trackball", "PointerLock"]) {
+    assert.equal(discover(control(name)).has("geometryTransforms"), false, name);
+  }
+  const three = "import * as T from 'three'; ";
+  for (const method of ["rotateX", "rotateY", "rotateZ", "scale", "translate", "lookAt"]) {
+    assert.ok(discover(three + `new T.BoxGeometry().${method}(1)`).has("indirectTransformsOnly"));
+  }
+  assert.equal(discover(three + "new T.Group().rotateX(0); ctx.scale(2, 2); /* m.geometry.translate() */")
+    .has("geometryTransforms"), false);
+  const implicit = "mesh.geometry['rotateY'](1)";
+  assert.ok(discover(control("Orbit"), implicit).has("indirectTransformsOnly"));
+  for (const direct of [control("Transform"), control("Orbit") + "\n// edited", "a.applyMatrix4(m)", "g.center()"]) {
+    for (const sources of [[implicit, direct], [direct, implicit]]) {
+      const enabled = discover(...sources);
+      assert.ok(enabled.has("geometryTransforms"));
+      assert.equal(enabled.has("indirectTransformsOnly"), false);
+    }
+  }
+});
+
+test("normal construction hints respect imports and leave explicit requests unrestricted", () => {
   const aliased = "import {ExtrudeGeometry as Solid} from 'three'; new Solid()";
   assert.ok(discover(aliased).has("constructorNormalsOnly"));
   for (const name of ["Polyhedron", "Octahedron", "Icosahedron", "Dodecahedron", "Tetrahedron"]) {
@@ -187,6 +280,7 @@ test("centering XYZ data discovers both indirect kernels without adapter imports
   const families = built.numericSpecialization.libraryKernels;
   assert.equal(families.geometryBounds.compiledModules, 1);
   assert.equal(families.geometryTransforms.compiledModules, 1);
+  assert.equal(families.geometryTransforms.modules.find(m => m.compiledMethods.length).wasmVariants, 119);
   const api = await import(pathToFileURL(path.join(built.outDir, built.entryFiles[0])));
   const actual = api.parse(points), expected = new XYZLoader().parse(points);
   const position = actual.attributes.position, storage = position.array;

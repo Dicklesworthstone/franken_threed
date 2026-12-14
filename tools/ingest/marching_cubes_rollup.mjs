@@ -200,7 +200,8 @@ export function marchingCubesRollupPlugin(options={}) {
           if(instance.changed){edits.push(...instance.edits);headers.push(instance.header);}
         }
         if(kernelEnabled('geometryTransforms') && (normalCandidate || code.includes('class Matrix3') || code.includes('class InterleavedBuffer'))) {
-          const attributes=specializeGeometryTransforms(code,{...sources,runtimeModule:ATTRIBUTE_TRANSFORMS,maxMemoryPages,maxIterations});
+          const attributes=specializeGeometryTransforms(code,{...sources,runtimeModule:ATTRIBUTE_TRANSFORMS,maxMemoryPages,maxIterations,
+            indirectTransformsOnly:enabledKernels?.has('indirectTransformsOnly')});
           if(attributes.report)attributeReports.push({id,...attributes.report});
           if(attributes.changed){edits.push(...attributes.edits);headers.push(attributes.header);tail+=attributes.tail;}
         }

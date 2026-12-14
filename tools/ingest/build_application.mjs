@@ -48,6 +48,7 @@ import {
 import { normalizeSpecifierKey, resolveModuleSpecifier, urlToFilePath, withCanonicalPackageRoot } from "./resolver.mjs";
 import { buildModuleGraph } from "./module_graph.mjs";
 import { numericRuntimeModules } from "./marching_cubes_rollup.mjs";
+import { hasOnlyControlVectorTransforms } from "./renderer_consumer_contracts.mjs";
 import { IngestionParseError } from "./types.mjs";
 import { moduleSourcesFor } from "./module_sources.mjs";
 import { assertUnbundledModule, commonjsFormat } from "./commonjs_modules.mjs";
@@ -2186,6 +2187,7 @@ const MONOLITHIC_THREE_BUILD_RE = /\/(?:upstream\/three\.js|node_modules\/three)
 // normals internally. ExtrudeGeometry computes flat normals after extrusion.
 const NORMAL_CONSTRUCTORS = ["PolyhedronGeometry", "DodecahedronGeometry", "IcosahedronGeometry",
   "OctahedronGeometry", "TetrahedronGeometry", "ExtrudeGeometry"];
+const GEOMETRY_TRANSFORM_METHOD = /^(?:rotate[XYZ]|translate|scale|lookAt)$/;
 const LIBRARY_KERNEL_TRIGGERS = [
   // Update helpers can receive the owner as an argument. The loop pass
   // checks the call shape and its runtime guard checks the actual owner.
@@ -2214,7 +2216,7 @@ export function inferReachableLibraryKernels(graph, entryAbs, moduleSources, doc
     "eulerUpdates",
     "quaternionFlat",
   ]);
-  let constructedNormals = false;
+  let constructedNormals = false, indirectTransforms = false;
   const inline = new Map();
   if (/\.html?$/.test(entryAbs)) {
     const entryUrl = pathToFileURL(entryAbs).href;
@@ -2232,7 +2234,9 @@ export function inferReachableLibraryKernels(graph, entryAbs, moduleSources, doc
     } catch {
       continue;
     }
+    const control = hasOnlyControlVectorTransforms(graph.modules[id].content_hash);
     for (const [kernelName, pattern] of LIBRARY_KERNEL_TRIGGERS) {
+      if (control && kernelName === "geometryTransforms") continue;
       if (!enabled.has(kernelName) && pattern.test(source)) {
         enabled.add(kernelName);
       }
@@ -2244,12 +2248,15 @@ export function inferReachableLibraryKernels(graph, entryAbs, moduleSources, doc
       /\b(?:center|setFromBufferAttribute)\b/.test(source);
     const checkNormals = !constructedNormals && !enabled.has("geometryNormals") && source.includes("new") &&
       NORMAL_CONSTRUCTORS.some(name => source.includes(name));
-    if (!checkBounds && !checkNormals) continue;
+    const checkTransforms = !control && !indirectTransforms && !enabled.has("geometryTransforms") &&
+      /[gG]eometry/.test(source) &&
+      /\b(?:rotate[XYZ]|translate|scale|lookAt)\b/.test(source);
+    if (!checkBounds && !checkNormals && !checkTransforms) continue;
     let ast;
     try { ast = acorn.parse(source, { ecmaVersion: "latest", sourceType: "module" }); }
     catch { continue; }
-    const constructors = new Set(), namespaces = new Set();
-    if (checkNormals) for (const node of ast.body) {
+    const constructors = new Map(), namespaces = new Set();
+    if (checkNormals || checkTransforms) for (const node of ast.body) {
       if (node.type !== "ImportDeclaration") continue;
       const specifier = node.source.value;
       if (specifier !== "three" && specifier !== "three/webgpu" &&
@@ -2257,18 +2264,32 @@ export function inferReachableLibraryKernels(graph, entryAbs, moduleSources, doc
             MONOLITHIC_THREE_BUILD_RE.test(edge.resolved_id))) continue;
       for (const spec of node.specifiers) {
         if (spec.type === "ImportNamespaceSpecifier") namespaces.add(spec.local.name);
-        if (NORMAL_CONSTRUCTORS.includes(spec.imported?.name)) constructors.add(spec.local.name);
+        if (spec.imported?.name?.endsWith("Geometry")) constructors.set(spec.local.name, spec.imported.name);
       }
     }
+    const member = node => node.computed ? node.property.value : node.property.name;
+    const geometryNames = new Set(), geometries = new WeakSet();
     walk.simple(ast, {
-      NewExpression({callee}) {
-        if (callee.type === "Identifier" && constructors.has(callee.name)) constructedNormals = true;
-        if (callee.type === "MemberExpression" && namespaces.has(callee.object.name) &&
-            NORMAL_CONSTRUCTORS.includes(callee.computed ? callee.property.value : callee.property.name)) constructedNormals = true;
+      NewExpression(node) {
+        const {callee} = node;
+        const name = callee.type === "Identifier" ? constructors.get(callee.name) :
+          callee.type === "MemberExpression" && namespaces.has(callee.object.name) ? member(callee) : null;
+        if (NORMAL_CONSTRUCTORS.includes(name)) constructedNormals = true;
+        if (typeof name === "string" && name.endsWith("Geometry")) geometries.add(node);
+      },
+      VariableDeclarator({id, init}) {
+        if (id.type === "Identifier" && geometries.has(init)) geometryNames.add(id.name);
       },
       CallExpression({callee, arguments: args}) {
         if (callee.type !== "MemberExpression") return;
-        const method = callee.computed ? callee.property.value : callee.property.name;
+        const method = member(callee), owner = callee.object;
+        // Object3D and canvas APIs share these names. Only select a bulk
+        // attribute transform for a geometry construction or .geometry.
+        if (checkTransforms && GEOMETRY_TRANSFORM_METHOD.test(method) &&
+            (geometries.has(owner) || geometryNames.has(owner.name) ||
+              (owner.type === "MemberExpression" && member(owner) === "geometry"))) {
+          indirectTransforms = true;
+        }
         if (method === "setFromBufferAttribute") enabled.add("geometryBounds");
         if (method === "center" && !args.length) {
           enabled.add("geometryBounds");
@@ -2281,6 +2302,10 @@ export function inferReachableLibraryKernels(graph, entryAbs, moduleSources, doc
   if (constructedNormals && !enabled.has("geometryNormals")) {
     enabled.add("geometryNormals");
     enabled.add("constructorNormalsOnly");
+  }
+  if (indirectTransforms && !enabled.has("geometryTransforms")) {
+    enabled.add("geometryTransforms");
+    enabled.add("indirectTransformsOnly");
   }
   return enabled;
 }

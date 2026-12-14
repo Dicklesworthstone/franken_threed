@@ -209,6 +209,16 @@ original public methods. Source-tree imports and the pinned core package share
 this path. `numericSpecialization.libraryKernels.geometryTransforms` reports
 the compiled methods separately from MarchingCubes and generic numeric loops.
 
+Geometry calls to `rotateX`, `rotateY`, `rotateZ`, `translate`, `scale` or
+`lookAt` also reach `applyMatrix4` internally. For a recognized Three.js
+geometry construction or a `.geometry` receiver, these calls alone select
+12 variants covering positions, normals and tangents in contiguous and
+interleaved Float32 and Float64 storage. Other storage keeps the source
+loop. Direct requests elsewhere in the graph still select the full family.
+The pinned vector operations in OrbitControls, FirstPersonControls, DragControls,
+TrackballControls and PointerLockControls do not select attribute kernels.
+Edited controls go through ordinary discovery.
+
 The same path also derives `InterleavedBufferAttribute.applyMatrix4`,
 `applyNormalMatrix` and `transformDirection` from their pinned method bodies.
 Interleaved positions, normals and four-component tangents, including ordinary

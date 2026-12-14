@@ -21,7 +21,7 @@ export function geometryTransformSourceRole(source) {
 
 /** Inline only the verified vector/attribute calls. Arithmetic, component loads,
  * store order, perspective division and normalization come from those bodies. */
-export function deriveGeometryTransformKernels(attributeSource,vectorSource,{interleaved=false,normalized=false}={}) {
+export function deriveGeometryTransformKernels(attributeSource,vectorSource,{interleaved=false,normalized=false,indirectTransformsOnly=false}={}) {
   const attribute=normalClasses(attributeSource).get(interleaved?'InterleavedBufferAttribute':'BufferAttribute'),
     vector=normalClasses(vectorSource).get('Vector3');
   if(!attribute || !vector)throw new TypeError('Missing verified attribute-transform classes');
@@ -116,7 +116,8 @@ export function deriveGeometryTransformKernels(attributeSource,vectorSource,{int
     }
     throw new TypeError('Unsupported verified transform statement: '+node.type);
   }
-  for(const name of interleaved?methods.filter(name=>name!=='applyMatrix3'):methods) {
+  for(const name of methods) {
+    if(name==='applyMatrix3' && (interleaved || indirectTransformsOnly))continue;
     const method=normalMethod(attribute,name),body=method.body.body;
     const loop=name==='applyMatrix3'?body[0].alternate.consequent.body[0]:body[0];
     const scratch=loop.body.body[0].expression.callee.object.name;
@@ -128,14 +129,15 @@ export function deriveGeometryTransformKernels(attributeSource,vectorSource,{int
   return {methods:derived,requirements:{attribute:[...requirements.attribute],vector:[...requirements.vector]}};
 }
 
-export function specializeGeometryTransforms(source,{runtimeModule,objectsModule,vectorSource,mathUtilsSource,maxMemoryPages=2048,maxIterations=100000000}={}) {
+export function specializeGeometryTransforms(source,{runtimeModule,objectsModule,vectorSource,mathUtilsSource,
+  indirectTransformsOnly=false,maxMemoryPages=2048,maxIterations=100000000}={}) {
   const role=geometryTransformSourceRole(source);
   if(!role)return {changed:false,edits:[],header:'',tail:''};
   const classes=normalClasses(source),edits=[],imports=[],tail=[];
   const report={sourceBlob:sourceBlob(source),upstreamCommit:'148ef33ecb6d2502ff796d4554abd1549c95d519',
     role,compiledMethods:[],sourceDerived:true,accelerationClaim:false};
   if(role==='core')mathUtilsSource=source;
-  const normalizationPinned=role==='core' || geometryNormalSourceRole(mathUtilsSource??'')==='math-utils';
+  const normalizationPinned=!indirectTransformsOnly && (role==='core' || geometryNormalSourceRole(mathUtilsSource??'')==='math-utils');
   const denormalizers=normalizationPinned?deriveAttributeDenormalizers(mathUtilsSource):null;
   const normalizers=normalizationPinned?deriveAttributeNormalizers(mathUtilsSource):null;
   const normalizationProof=normalizationPinned?'()=>[normalize,denormalize]':'null';
@@ -159,10 +161,11 @@ export function specializeGeometryTransforms(source,{runtimeModule,objectsModule
     if(role!=='core' && geometryTransformSourceRole(vectorSource??'')!=='vector')
       return {changed:false,edits:[],header:'',tail:'',report:{...report,reason:'DEPENDENCY_PIN_MISMATCH'}};
     const interleaved=className==='InterleavedBufferAttribute',layout=interleaved?'interleaved':'contiguous';
-    const derived=deriveGeometryTransformKernels(source,vectorSource,{interleaved}),variants=[];
+    const derived=deriveGeometryTransformKernels(source,vectorSource,{interleaved,indirectTransformsOnly}),variants=[];
     for(const normalized of normalizationPinned?[false,true]:[false]) {
       const kernels=normalized?deriveGeometryTransformKernels(source,vectorSource,{interleaved,normalized}):derived;
-      const types=normalized?[...denormalizers.keys()]:['f32[]','f64[]','u32[]','u16[]','u8[]','u8c[]','i32[]','i16[]','i8[]'];
+      const types=indirectTransformsOnly?['f32[]','f64[]']:
+        normalized?[...denormalizers.keys()]:['f32[]','f64[]','u32[]','u16[]','u8[]','u8c[]','i32[]','i16[]','i8[]'];
       for(const method of kernels.methods)for(const type of types) {
         const helperSources=normalized?new Map([['__f3d_denormalize',denormalizers.get(type).source],
           ['__f3d_normalize',normalizers.get(type).source]]):undefined;
