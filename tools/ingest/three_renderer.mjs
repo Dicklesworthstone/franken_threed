@@ -495,9 +495,9 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
             const liveKey = sceneKey(owner, scene, passOptions?.backgroundState);
             let bridge;
             try { bridge = await createGpuThreeScene(device, scene, {
-              // Mesh-count caps follow the binding capacity; the byte budgets
+              // Geometry/mesh-count caps follow the binding capacity; the byte budgets
               // (deformation/instance) stay the scene owner's defaults and bound memory.
-              maxDeformedMeshes: Math.min(maxBindings, 4096), maxInstanceMeshes: Math.min(maxBindings, 4096),
+              maxGeometries: maxBindings, maxDeformedMeshes: Math.min(maxBindings, 4096), maxInstanceMeshes: Math.min(maxBindings, 4096),
               ...sceneLimits,
               // Source renderers have no texture budget: bound residency by a
               // device-scale default (1 GiB) rather than the bridge's 128 MiB.

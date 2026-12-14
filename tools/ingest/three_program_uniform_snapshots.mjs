@@ -59,7 +59,7 @@ export function createThreeProgramUniformSnapshots(T, {
   }
   function capture(materials, activeSource = () => undefined) {
     if (disposed) fail('DISPOSED', 'Uniform snapshot owner is disposed');
-    const accepted = new Map(), registrations = [];
+    const accepted = new Map(), registrations = [], groupCache = new Map();
     let bytes = 0, values = 0;
     for (const material of new Set(materials)) {
       let localBytes = 0, localValues = 0;
@@ -97,6 +97,10 @@ export function createThreeProgramUniformSnapshots(T, {
           memo.set(value, result); return result;
         }
         const isGroup = T.UniformsGroup && prototype === T.UniformsGroup.prototype;
+        if (isGroup && groupCache.has(value)) {
+          const cached = groupCache.get(value);
+          charge(16); memo.set(value, cached); return cached;
+        }
         const isUniform = T.Uniform && prototype === T.Uniform.prototype || uniformObjects.has(value);
         const array = Array.isArray(value);
         if (array ? prototype !== Array.prototype : !plain(value) && !math.has(prototype) && !isUniform && !isGroup) throw unsupported;
@@ -157,6 +161,7 @@ export function createThreeProgramUniformSnapshots(T, {
             sourceGroups.some(group => Object.getPrototypeOf(group ?? {}) !== T.UniformsGroup?.prototype))) throw unsupported;
         if (accepted.size >= maxMaterials) fail('LIMIT', 'Shader uniform snapshot material capacity exceeded');
         accepted.set(material, {source, uniforms, groups: capturedGroups});
+        for (const entry of groups) groupCache.set(entry.source, entry.captured);
         registrations.push(...groups); bytes += localBytes; values += localValues;
       } catch (error) { if (error !== unsupported) throw error; }
     }

@@ -1000,7 +1000,7 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
           memberName(fn.body.callee) === "destroy" && fn.body.callee.object.type === "Identifier" &&
           fn.body.callee.object.name === fn.params[0].name && !fn.body.arguments.length;
       }
-      if (parent.object !== node || !["add","addFolder","show","hide","open","close","destroy"].includes(method) ||
+      if (parent.object !== node || !["add","addColor","addFolder","show","hide","open","close","destroy"].includes(method) ||
           call?.type !== "CallExpression" || call.callee !== parent || call.optional) return false;
       // A returned controller exposes its target and can set arbitrary values.
       // Follow only the discarded configuration chains used by private menus.
@@ -1014,7 +1014,7 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
           owner?.type === "AssignmentExpression" ? owner.left : null);
         return local?.init === ancestors.at(index + 1) && privatePanel(local, depth + 1);
       }
-      if (method === "add") for (const name of ["name", "onChange"]) {
+      if (method === "add" || method === "addColor") for (const name of ["name", "onChange"]) {
         const member = ancestors.at(index), next = ancestors.at(index - 1);
         if (member?.type !== "MemberExpression" || memberName(member) !== name) continue;
         if (member.object !== ancestors.at(index + 1) || next?.type !== "CallExpression" ||
@@ -1086,7 +1086,23 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
     let add = call.callee.object;
     if (add.type === "CallExpression" && memberName(add.callee) === "name") add = add.callee.object;
     if (add.type !== "CallExpression" || memberName(add.callee) !== "add") return null;
-    return menuValues(add.arguments[0], add.arguments[1]?.value, add);
+    const menu = menuValues(add.arguments[0], add.arguments[1]?.value, add);
+    if (menu) return menu;
+    // A private discarded lil-gui option dropdown `gui.add(obj, 'prop', ['a', 'b']).onChange(cb)`
+    // only ever invokes `cb` with values from its finite options array.
+    if (sourceType === "module" && !directEval && privateGui(add.callee.object) &&
+        add.arguments.length === 3 && typeof add.arguments[1]?.value === "string" &&
+        add.arguments[2]?.type === "ArrayExpression" &&
+        add.arguments[2].elements.length > 0 && add.arguments[2].elements.length <= LIMIT) {
+      const options = [];
+      for (const item of add.arguments[2].elements) {
+        const values = item && finite(item);
+        if (!values || values.length + options.length > LIMIT) return null;
+        options.push(...values);
+      }
+      return options.length ? [...new Set(options)] : null;
+    }
+    return null;
   };
   // Confined read-only static data tables (e.g. `const sections = [{ textures: [{ path: '...' }] }]`
   // iterated with `for (const ... of ...)`) and bounded integer `for` loops.
@@ -1517,6 +1533,75 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
         return pushedUrls.size ? [...pushedUrls] : null;
       }
       return cubeUrls(binding.init, next);
+    }
+    if (node?.type === "CallExpression" && !node.optional && node.callee.type === "Identifier" &&
+        !node.arguments.some(a => a.type === "SpreadElement") && sourceType === "module" && !directEval) {
+      const helper = lookup(node.callee.name, node.callee);
+      const fn = helper && !exported.has(helper) && !active.has(helper)
+        ? (helper.kind === "function" && !parameterChanged(helper) ? helper.function :
+            helper.kind === "const" && FUNCTION_TYPES.has(helper.init?.type) ? helper.init : null)
+        : null;
+      if (fn && !fn.async && !fn.generator && !usesArguments(fn) &&
+          fn.params.length === node.arguments.length && fn.params.every(p => p.type === "Identifier")) {
+        const retArr = fn.body.type === "ArrayExpression" ? fn.body :
+          fn.body.type === "BlockStatement" && fn.body.body.length === 1 &&
+          fn.body.body[0].type === "ReturnStatement" && fn.body.body[0].argument?.type === "ArrayExpression"
+            ? fn.body.body[0].argument : null;
+        if (retArr && retArr.elements.length === 6 && retArr.elements.every(el => el && el.type !== "SpreadElement")) {
+          const env = new Map(), fnScope = scopes.get(fn);
+          let ok = true;
+          for (let i = 0; i < fn.params.length; i++) {
+            const pBind = fnScope?.get(fn.params[i].name);
+            const vals = pBind && !parameterChanged(pBind) ? loadUrls(node.arguments[i]) : null;
+            if (!vals) { ok = false; break; }
+            env.set(pBind, vals);
+          }
+          if (ok) {
+            const evalPure = (expr, depth = 0) => {
+              if (!expr || depth > 32) return null;
+              if (expr.type === "Literal" && typeof expr.value === "string") return [expr.value];
+              if (expr.type === "Identifier") {
+                const b = lookup(expr.name, expr);
+                if (b && env.has(b)) return env.get(b);
+                return finite(expr);
+              }
+              if (expr.type === "BinaryExpression" && expr.operator === "+") {
+                const l = evalPure(expr.left, depth + 1), r = evalPure(expr.right, depth + 1);
+                if (!l || !r || l.length * r.length > LIMIT) return null;
+                const out = new Set();
+                for (const a of l) for (const b of r) {
+                  if (a.length + b.length > 65536) return null;
+                  out.add(a + b);
+                  if (out.size > LIMIT) return null;
+                }
+                return [...out];
+              }
+              if (expr.type === "TemplateLiteral") {
+                let acc = [expr.quasis[0].value.cooked ?? expr.quasis[0].value.raw];
+                for (let i = 0; i < expr.expressions.length; i++) {
+                  const part = evalPure(expr.expressions[i], depth + 1);
+                  const tail = expr.quasis[i + 1].value.cooked ?? expr.quasis[i + 1].value.raw;
+                  if (!part || acc.length * part.length > LIMIT) return null;
+                  const nextAcc = new Set();
+                  for (const pre of acc) for (const val of part) {
+                    if (pre.length + val.length + tail.length > 65536) return null;
+                    nextAcc.add(pre + val + tail);
+                    if (nextAcc.size > LIMIT) return null;
+                  }
+                  acc = [...nextAcc];
+                }
+                return acc;
+              }
+              return null;
+            };
+            const elems = retArr.elements.map(el => evalPure(el));
+            if (elems.every(Boolean)) {
+              const flat = [...new Set(elems.flat())];
+              if (flat.length > 0 && flat.length <= LIMIT) return flat;
+            }
+          }
+        }
+      }
     }
     if (node?.type !== "ArrayExpression" || node.elements.length !== 6) return null;
     const elements = node.elements.map((element) => finite(element));
