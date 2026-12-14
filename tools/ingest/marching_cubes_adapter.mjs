@@ -167,6 +167,8 @@ function publishEdgeColors(edges,field,palette,isolation,colors,origin) {
   }
 }
 
+const maskLength=points=>6+((points+15)>>>4);
+
 // The dense field and cache can fit while leaving too little room for the
 // generated vertices. Keep the ordinary cache when the full layout fits.
 // Inspect native slots only: public views can shadow byteLength with getters.
@@ -194,7 +196,7 @@ function compactNormalCache(record,input,volume,edgePositions,edgeNormals,edgeCo
   for(let i=0;i<points*3;i+=3)if(cache[i]!==0)return null;
   // Each 16-bit integer is exactly representable in the Float32 ABI. Clear
   // the private mask before reuse, including after a failed transaction.
-  const length=6+((points+15)>>>4);
+  const length=maskLength(points);
   if(record.touches && apply(viewBytes,record.touches,[])===4*length &&
       tryZeroNumericF32Ranges([{view:record.touches,count:length,stride:1}]))return record.touches;
   record.touches=new F32(length);
@@ -203,7 +205,7 @@ function compactNormalCache(record,input,volume,edgePositions,edgeNormals,edgeCo
 
 function publishNormalCache(touches,{field,cache,points},{yd,zd}) {
   // The kernel records local indices. Both views have the same grid origin.
-  const end=6+((points+15)>>>4);
+  const end=maskLength(points);
   for(let word=6;word<end;word++){
     let bits=touches[word],point=(word-6)*16;
     while(bits){
@@ -225,11 +227,14 @@ function publishNormalCache(touches,{field,cache,points},{yd,zd}) {
 // of planes and emit mixed cases in the source's z/y/x order.
 function surfaceCells(record,v,edges) {
   const {size,size3,field,isolation}=v;
-  // Keep the existing tight-heap path when its mandatory inputs still fit.
-  // If the field and active palette alone exceed the budget, only a window
-  // can run in Wasm, even with the compact normal-cache representation.
-  if(!canIndex || size<16 || !record.byteBudget || record.kernel.manifest.maxIterations<size3 ||
-      (record.byteBudget<32*size3 && record.byteBudget>=size3*(edges?4:16)))return noCells;
+  if(!canIndex || size<16 || !record.byteBudget || record.kernel.manifest.maxIterations<size3)return noCells;
+  if(record.byteBudget<32*size3){
+    // Skip the cell list on tight heaps only if a full-grid walk could
+    // fit. Even the compact path needs a mask, tables and three edge lists.
+    const minimum=size3*(edges?4:16)+4*(maskLength(size3)+3*36)+
+      apply(viewBytes,record.edgeTable,[])+apply(viewBytes,record.triTable,[]);
+    if(record.byteBudget>=minimum)return noCells;
+  }
   const values=numericF32Window(field,0,size3);
   const width=size-3,blocks=((width+30)/31)|0,plane=blocks*(width+1);
   // Dense fields retain the scalar walk. Bound the list to one eighth

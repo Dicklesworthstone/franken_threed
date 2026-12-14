@@ -310,6 +310,26 @@ test('a moving surface fits a heap smaller than its field and keeps global cache
   }
 });
 
+test('raising the heap just past the field size still permits a sparse surface window',()=>{
+  for(const [size,pages,colors] of [[48,7,false],[48,27,true],[64,17,false],[64,65,true]]){
+    const {wasm}=compileMarchingCubesKernel({maxMemoryPages:pages});
+    const [actual,expected]=pair(size,7,100),run=polygonize(actual,pages,wasm);
+    const raw=actual.field.byteLength+(colors?actual.palette.byteLength:0);
+    const fixed=oracle.edgeTable.byteLength+oracle.triTable.byteLength+4*(6+Math.ceil(size**3/16));
+    assert.ok(raw<=pages*65536 && raw+fixed>pages*65536);
+    for(const o of [actual,expected]){
+      o.enableColors=colors;
+      const q=(size/2)*(o.zd+o.yd+1);
+      o.field[q]=100;
+      o.normal_cache[3*q]=17;
+      o.palette[q*3]=.75;
+    }
+    assert.equal(run(),true,`${pages} pages: ${marchingCubesDiagnostics(actual).lastFailure}`);
+    expected.update();sameEffect(actual,expected);
+    assert.ok(actual.count>0 && marchingCubesDiagnostics(actual).kernel.memoryBytes<=pages*65536);
+  }
+});
+
 test('a compact normal cache follows a moving surface window without publishing stale gradients',()=>{
   for(const [pages,colors] of [[1,false],[3,true]]){
     const {wasm}=compileMarchingCubesKernel({maxMemoryPages:pages});
