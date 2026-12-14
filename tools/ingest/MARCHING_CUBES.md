@@ -50,14 +50,20 @@ nothing; a public adapter must then execute the entire original operation.
 In particular, upstream's insufficient-capacity count/warning behavior must
 not become a partial mesh or a new user-facing refusal.
 
-The defaults are 128 MiB private Wasm memory and 100 million loop-body entries.
+The MarchingCubes defaults are 128 MiB private Wasm memory and 100 million
+loop-body entries. To set a smaller ceiling, use
+`f3d build scene.html --out dist --specialize-numeric --max-memory-pages 9`.
+The limit applies to each generated numeric kernel independently. Each page
+holds 64 KiB. The option accepts 1 through 16384 pages.
 The JavaScript fallback keeps the source application's original capacities.
 With a smaller build-time memory budget the addon keeps its full public output
 arrays and fits private vertex, normal, UV and color buffers to the available
 pages. Each store checks its private buffer limit. A surface that exceeds that
 space resumes the original update before any new geometry or cache is published.
-When the field and active palette fit but adding the full normal cache would
-exceed the budget, the adapter checks the live X component of every cached normal.
+When the full layout including vertex capacity exceeds the budget, the adapter
+checks the live X component of each cached normal in the selected volume.
+For a cropped surface, the mask follows the field window and writes through
+the corresponding view of the public cache.
 If every sentinel is zero and storage is independent, Wasm computes each
 edge's two gradients in six Float32 scratch lanes and records touched grid
 points in a packed mask. After success the adapter writes those gradients to

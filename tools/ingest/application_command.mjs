@@ -40,6 +40,7 @@ async function application(command, args) {
     out: string, compat: string, deployment: string, standalone: flag, profile: string,
     "require-accelerated-webgpu": flag,
     "route-webgpu-renderer": flag, "route-webgl-renderer": flag, "specialize-numeric": flag,
+    "max-memory-pages": string,
     "visual-preset": string, "specialize-rust-core": flag, "rust-wasm-pkg": string,
   });
   const { values, positionals, tokens } = parseArgs({args, allowPositionals: true, tokens: true, options});
@@ -59,6 +60,15 @@ async function application(command, args) {
   if (positionals.length !== 1 || !entry || !values.out)
     throw new Error("Usage: f3d build <entry> --out <destination> [--standalone | --deployment networked|networked-html]");
   if ((values.compat ?? "full") !== "full") throw new Error("Only --compat full is supported");
+  const pages = values["max-memory-pages"];
+  let specializeNumeric = values["specialize-numeric"] ?? false;
+  if (pages !== undefined) {
+    if (!specializeNumeric) throw new Error("--max-memory-pages requires --specialize-numeric");
+    const maxMemoryPages = Number(pages);
+    if (!/^\d+$/.test(pages) || maxMemoryPages < 1 || maxMemoryPages > 16384)
+      throw new Error("--max-memory-pages expects an integer from 1 to 16384");
+    specializeNumeric = {maxMemoryPages};
+  }
   const rustCore = values["specialize-rust-core"] ?? false;
   if (values["rust-wasm-pkg"] !== undefined && (!rustCore || !values["rust-wasm-pkg"]))
     throw new Error("--rust-wasm-pkg requires a package directory and --specialize-rust-core");
@@ -79,7 +89,7 @@ async function application(command, args) {
   const app = await buildApplication(entry, outDir, {
     ...frontend,
     routeWebGPURenderer: values["route-webgpu-renderer"], routeWebGLRenderer: values["route-webgl-renderer"],
-    specializeNumeric: values["specialize-numeric"] ?? false,
+    specializeNumeric,
     visualPreset: values["visual-preset"],
     specializeRustCore: rustCore, requireRustWasm: rustCore, rustWasmPkgDir: values["rust-wasm-pkg"],
     prepareStandaloneLoaders: packed, prepareStandaloneWorkers: packed,
