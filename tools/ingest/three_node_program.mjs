@@ -944,8 +944,8 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       .some(Type => Object.getPrototypeOf(material) === Type.prototype));
   const environmentEnabled = material => (standardPrototypes.includes(materialPrototype(material)) || basicEnvironmentMaterial(material)) &&
     material.lights === true && material.fragmentNode == null && renderer.lighting?.enabled !== false;
-  const environmentGraph = (material, {scene} = {}) => environmentEnabled(material)
-    ? material.envNode || (!basicEnvironmentMaterial(material) && !material.envMap && scene?.environmentNode?.isNode ? scene.environmentNode : null) : null;
+  const environmentGraph = (material, {scene, sceneEnvironment = scene} = {}) => environmentEnabled(material)
+    ? material.envNode || (!basicEnvironmentMaterial(material) && !material.envMap && sceneEnvironment?.environmentNode?.isNode ? sceneEnvironment.environmentNode : null) : null;
   function basicEnvironmentSignature(material, environment) {
     // BasicLightingModel chooses combine during construction; CubeTextureNode
     // chooses reflection/refraction from its mapping. Both remain structural
@@ -969,9 +969,9 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     return node ? JSON.stringify([sourceId(node), node.getCacheKey()]) : null;
   }
   const materialEnvironment = (material, texture) => texture !== null && !material.envNode && material.envMap === texture;
-  function sourceEnvironment(material, {scene} = {}) {
+  function sourceEnvironment(material, {scene, sceneEnvironment = scene} = {}) {
     if (!environmentEnabled(material)) return null;
-    const node = environmentGraph(material, {scene}), basic = basicEnvironmentMaterial(material);
+    const node = environmentGraph(material, {scene: sceneEnvironment}), basic = basicEnvironmentMaterial(material);
     const inspectEnvironment = basic ? sourceBasicEnvironment : sourcePMREMTexture;
     // The source environment nodes resolve material/texture inputs while
     // constructing PMREM or cube conversion nodes. A changed source identity
@@ -987,7 +987,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     // select envMapIntensity/envMapRotation at each logical draw.
     // Basic/Lambert/Phong have material-local environments only. Unlike PBR,
     // their source setup never substitutes the scene's environment or node.
-    const texture = material.envMap || (!basic && scene?.environment) || null;
+    const texture = material.envMap || (!basic && sceneEnvironment?.environment) || null;
     return texture === null ? null : inspectEnvironment(texture);
   }
   function sourcePMREMTexture(texture) {
@@ -1719,6 +1719,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       fail('LIGHTS', 'Shared native material construction requires the selected source LightsNode');
   }
   function sharedConstruction(material, prepared, object, context, lights, rendererContextSignature, validationOnly = false, retainGeometry = false, retainMaterial = false) {
+    const environmentScene = context.sceneEnvironment ?? context.scene;
     // Source sharing retains construction effects while each render object
     // captures its own uniforms and selected geometry attributes.
     // Ordinary materials with application keys use the same RenderObject and
@@ -1821,7 +1822,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
           attribute.isStorageInstancedBufferAttribute ||
           attribute.isStorageBufferAttribute && !geometrySetup && !ordinaryGeometryExtension && !primitiveExtension) ||
         !materialProfile && (context.lightingEnabled === false || renderer.lighting?.enabled === false ||
-          context.scene?.environment || context.scene?.environmentNode || context.scene?.fog || context.scene?.fogNode) ||
+          environmentScene?.environment || environmentScene?.environmentNode || context.scene?.fog || context.scene?.fogNode) ||
         !extension && context.camera?.isArrayCamera || context.lightsNode || !materialProfile && (context.lights?.length || lights.length ||
           rendererContextSignature !== null) ||
         !materialProfile && (context.clippingContext?.unionPlanes?.length || context.clippingContext?.intersectionPlanes?.length) ||
@@ -1880,7 +1881,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     a.normalized, a.gpuType, a.array?.constructor.name,
     a.isInterleavedBufferAttribute, a.data?.array?.constructor.name, a.data?.stride, a.offset,
     a.isInstancedBufferAttribute === true, a.data?.isInstancedInterleavedBuffer === true]);
-  function keyOf(material, object, {camera, scene, colorAttachmentCount = renderer.getRenderTarget?.()?.textures.length ?? 1, lightsNode = null, lightingEnabled = renderer.lighting?.enabled !== false} = {}, lights = [], environment = null, instanceSignature = null, skinSignature = null, morphSignature = null, fogKey = null, clippingKey = '0/0', filtering = null, side = material.side, version = material.version, rendererContextSignature = inspectRendererContext(), attributeLayout = geometryAttributeLayout(object.geometry)) {
+  function keyOf(material, object, {camera, scene, sceneEnvironment, colorAttachmentCount = renderer.getRenderTarget?.()?.textures.length ?? 1, lightsNode = null, lightingEnabled = renderer.lighting?.enabled !== false} = {}, lights = [], environment = null, instanceSignature = null, skinSignature = null, morphSignature = null, fogKey = null, clippingKey = '0/0', filtering = null, side = material.side, version = material.version, rendererContextSignature = inspectRendererContext(), attributeLayout = geometryAttributeLayout(object.geometry)) {
     // Match the source's graph cache key. Uniform values never participate.
     // Object/material references remain separate cache dimensions, preserving
     // builder nodes which close over a particular source object.
@@ -1899,7 +1900,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       instanceSignature, inspectThreeNativeBatch(three, object, fail), skinSignature, morphSignature, fogKey, materialMapSignature(material, filtering),
       inspectThreePipelineContext(three, renderer, material, object, effects),
       rendererContextSignature,
-      inspectThreeMRT(three, renderer, material)?.key ?? null, environmentGraphKey(material, {scene}),
+      inspectThreeMRT(three, renderer, material)?.key ?? null, environmentGraphKey(material, {scene, sceneEnvironment}),
       basicEnvironmentSignature(material, environment),
       environment ? [environment.id, environment.mapping, environment.isRenderTargetTexture === true,
         environment.isPMREMTexture === true, materialEnvironment(material, environment)] : null,
@@ -1972,12 +1973,12 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       texture.wrapS, texture.wrapT, texture.wrapR, texture.magFilter, texture.minFilter, texture.anisotropy,
       texture.compareFunction, texture.flipY, texture.generateMipmaps, texture.pmremVersion]) token.put(value);
   };
-  function retainedToken(material, object, context, entry, token, retainedEnvironment) {
+  function retainedToken(material, object, context, entry, token) {
     const geometry = object.geometry, contextNode = renderer.contextNode ?? null, scene = context.scene ?? null;
     const camera = context.camera ?? null, shadowMap = renderer.shadowMap;
     // The lighting flag already invalidates this token on reactivation.
     // NodeManager skips both environment selectors while lighting is off.
-    const environmentScene = context.lightingEnabled === false || renderer.lighting?.enabled === false ? null : retainedEnvironment ?? scene;
+    const environmentScene = context.lightingEnabled === false || renderer.lighting?.enabled === false ? null : context.sceneEnvironment ?? scene;
     for (const value of [material.version, material.side, material.transparent, material.blending, material.premultipliedAlpha,
       material.vertexColors, material.flatShading, material.wireframe, material.alphaTest > 0, material.alphaHash,
       material.alphaToCoverage, material.depthWrite, material.depthTest, material.lights, material.fog, material.envMap ?? null,
@@ -2038,9 +2039,9 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     return record && entries.has(record.entry) && !staleDraws.has(record.entry.descriptor) &&
       cache.get(object)?.get(material)?.get(record.entry.passId) === record.entry ? record : null;
   }
-  function retainedEntry(material, object, context, chain, retainedEnvironment) {
+  function retainedEntry(material, object, context, chain) {
     const record = retainedRecord(material, object, chain);
-    return record && retainedToken(material, object, context, record.entry, new RetainedToken(record.token), retainedEnvironment).matches ? record.entry : null;
+    return record && retainedToken(material, object, context, record.entry, new RetainedToken(record.token)).matches ? record.entry : null;
   }
   function retainDraw(material, object, context, chain, descriptor) {
     const passes = cache.get(object)?.get(material), entry = passes?.get(passes.has(chain) ? chain : context.passId ?? null);
@@ -2056,7 +2057,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     if (!chains) materials.set(material, chains = new Map());
     chains.set(chain, {entry, token: retainedToken(material, object, context, entry, new RetainedToken()).values});
   }
-  function compile(material, object, context = {}, retainedEnvironment) {
+  function compile(material, object, context = {}, selectBuilderEnvironment) {
     retainedHit = false;
     const chain = builderScope(context).chain;
     let materials = customKeyCache.get(object), passes = materials?.get(material), record = passes?.get(chain);
@@ -2064,12 +2065,15 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
         !materialExtension(material) && !customGeometrySetup(material)) {
       if (!lazyGeometrySetup(material) && !sharedBasicEnvironmentMaterial(material)) {
         // The per-object reuse path's only effect is the clipping update.
-        const retained = retainedEntry(material, object, context, chain, retainedEnvironment);
+        const retained = retainedEntry(material, object, context, chain);
         if (retained) {
           updateThreeNodeClipping(retained.builder.clippingContext, context);
           retainedHit = true;
           return retained.descriptor;
         }
+        // A record can exist but fail its token check (e.g. lighting toggled).
+        // Only then select the builder inputs, independently of the scene key.
+        selectBuilderEnvironment?.();
         const descriptor = compileProgram(material, object, context);
         retainDraw(material, object, context, chain, descriptor);
         return descriptor;
@@ -3038,7 +3042,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       fail('CHANGED', 'Native scene fog identity, graph, kind or material enable flag changed; compile the graph again');
   }
   function checkEnvironment(state, context) {
-    const material = prepareMaterial(state.material, state.preparedPrototype), environmentContext = {scene: context.scene ?? state.builder.scene};
+    const material = prepareMaterial(state.material, state.preparedPrototype), environmentContext = {scene: context.sceneEnvironment ?? context.scene ?? state.builder.scene};
     const environment = sourceEnvironment(material, environmentContext);
     if (environment !== state.environment || materialEnvironment(material, environment) !== state.materialEnvironment ||
         environmentGraphKey(material, environmentContext) !== state.environmentGraph ||

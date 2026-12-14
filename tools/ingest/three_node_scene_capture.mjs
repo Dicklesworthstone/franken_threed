@@ -153,7 +153,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   bundles = null, bundleDepth = 0, implicitBundles = false, sortState = null, matricesUpdated: sourceMatricesUpdated = false,
   sceneHooks = false, clippingView = null, renderRoot = root, extraLights = [],
   renderObjectFunction: selectedRenderObject = renderer?.getRenderObjectFunction?.() ?? null,
-  preferFixedVisualPipeline = false, fixedLightCapacity = 8} = {}) {
+  preferFixedVisualPipeline = false, fixedLightCapacity = 8, environmentState} = {}) {
   if (!integer(maxNodes) || maxNodes < 1 || !integer(maxDraws) || maxDraws < 1 || !integer(maxUniformBytes))
     fail('LIMIT', 'Invalid native scene capture capacity');
   const sortObjects = sortState ? sortState.sortObjects : renderer?.sortObjects === true;
@@ -233,8 +233,12 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   // NodeManager.updateEnvironment reads the selector once. An accessor may
   // return a different texture on a subsequent selection.
   const lightingEnabled = renderer?.lighting?.enabled !== false;
-  const environment = lightingEnabled ? root?.environment : null;
-  const environmentNode = lightingEnabled ? root?.environmentNode : null;
+  const environment = !lightingEnabled ? null : environmentState && Object.hasOwn(environmentState, 'environment')
+    ? environmentState.environment : root?.environment;
+  // Match NodeManager.getEnvironmentNode's short circuit. Its presence
+  // test, type check and selection are distinct observable property reads.
+  const selectNode = () => root?.environmentNode && root.environmentNode.isNode ? root.environmentNode : null;
+  const environmentNode = lightingEnabled ? selectNode() : null;
   const sceneEnvironmentNode = environmentNode?.isNode === true ||
     environment?.isCubeTexture === true ||
     (three.CubeUVReflectionMapping !== undefined && environment?.mapping === three.CubeUVReflectionMapping) ||
@@ -880,8 +884,12 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   let programs = null;
   const context = {scene: root, camera, lights: Object.freeze([]), colorAttachmentCount: destination?.textures.length ?? 1,
     lightingEnabled, compilation: !uniforms, sourceRenderContext: builderRenderContext};
+  const selectBuilderEnvironment = () => {
+    context.sceneEnvironment = {environment: root.environment, environmentNode: selectNode()};
+  };
   const withBinding = (binding, run) => {
     const previous = context.clippingContext, previousPass = context.passId, previousSide = binding.material.side;
+    const previousEnvironment = context.sceneEnvironment;
     const previousLights = context.lights, previousSidePass = context.sidePass;
     context.clippingContext = binding.clippingContext ?? null;
     context.passId = binding.passId;
@@ -898,6 +906,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     } finally {
       if (uniforms && binding.colorSide !== undefined) binding.material.side = previousSide;
       context.clippingContext = previous; context.passId = previousPass;
+      context.sceneEnvironment = previousEnvironment;
       context.lights = previousLights; context.sidePass = previousSidePass;
     }
   };
@@ -1026,7 +1035,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   let textureOwner = null, storageOwner = null, bytes = 0;
   const textureInputs = () => bundles ? bundles.resources(getTextures()) : getTextures();
   const storageInputs = () => bundles ? bundles.resources(getStorage()) : getStorage();
-  const compileBindings = (selectedBindings, retainedEnvironment) => {
+  const compileBindings = (selectedBindings, sceneSelection) => {
     for (const binding of selectedBindings) {
       compiledBindings.add(binding);
       if (binding.nodeProgram !== null) continue;
@@ -1034,10 +1043,12 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       // after all object hooks, including onAfterRender, have completed.
       if (!uniforms && nativeLifecycle) binding.geometry = inspectGeometry(binding.object);
       withBinding(binding, () => {
-        binding.nodeProgram = programs.compile(binding.material, binding.object, context, retainedEnvironment);
+        context.sceneEnvironment = sceneSelection;
+        binding.nodeProgram = programs.compile(binding.material, binding.object, context,
+          sceneSelection ? selectBuilderEnvironment : undefined);
+        if (sceneSelection) binding.sceneEnvironment = context.sceneEnvironment;
         // A retained draw reuses its accepted source RenderObject (r186 RenderObjects.get).
         binding.retained = programs.retainedHit === true;
-        if (!binding.retained) retainedEnvironment = undefined;
         if ((binding.material.envMap || binding.material.envNode) && ['MeshBasic', 'MeshLambert', 'MeshPhong'].some(name =>
           binding.material[`is${name}Material`] === true || binding.material[`is${name}NodeMaterial`] === true)) {
           let retained = environmentMaterialHistory.get(renderer);
@@ -1095,21 +1106,22 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
         if (lifecycleDraw(draw) || uniforms && draw.object.isBatchedMesh) deferred.add(binding);
       }
     if (deferredCompilation) return;
-    // r186 keys the scene once per call. Reuse that selection for warm
-    // comparisons only until setup, a callback or an earlier draw can run.
-    let reuseSelection = uniforms && !shadowPass && !bundled && !bundleSelections.length &&
-      !nativeLifecycle && !customSort && !capturedDraws.length && !compiledBindings.size;
+    // r186 keys the scene once per call. Preflight and retained lookups
+    // use that selection. Keep live inputs across hooks and later phases.
+    const sceneSelection = lightingEnabled && uniforms && !shadowPass && !bundled && !bundleSelections.length &&
+      !nativeLifecycle && !customSort && !capturedDraws.length && !compiledBindings.size
+      ? {environment, environmentNode} : undefined;
     for (const binding of selectedBindings)
       if (!nativeLifecycle || !deferred.has(binding)) withBinding(binding, () => {
         // A retained source RenderObject is not admitted again; if its inputs
         // changed, compile() re-keys it through the complete path, which admits it.
         if (programs.retained?.(binding.material, binding.object, context) !== true) {
-          reuseSelection = false;
+          context.sceneEnvironment = sceneSelection;
           programs.inspect(binding.material, binding.object, context);
         }
       });
     const readyBindings = selectedBindings.filter(binding => !deferred.has(binding));
-    compileBindings(readyBindings, reuseSelection ? {environment, environmentNode} : undefined);
+    compileBindings(readyBindings, sceneSelection);
     if (!uniforms) return;
     const readyDraws = selected.filter(draw => !lifecycleDraw(draw) && !draw.object.isBatchedMesh);
     for (const draw of readyDraws) chargeBindings(draw.shadowBindings ?? draw.colorBindings);
@@ -1190,6 +1202,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
         draw.object.normalMatrix.getNormalMatrix(draw.object.modelViewMatrix);
       }
       const updateContext = {...frameContext, scene: draw.bundleScene ?? root, object: draw.object, material: draw.material,
+        sceneEnvironment: draw.binding.sceneEnvironment,
         ...(draw.binding.lights ? {lights: draw.binding.lights} : {}),
         captureVertexAttribute, clippingContext: draw.binding.clippingContext, retained: draw.binding.retained === true,
         captureIndirect: () => captureIndirectUpload(draw.object, draw.geometry),

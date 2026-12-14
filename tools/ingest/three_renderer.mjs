@@ -2683,6 +2683,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
           if (!sceneRef) dispatchScenes.set(THREE.Renderer, sceneRef = new THREE.Scene());
         }
         captured = captureThreeNodeScene(THREE, sceneRef, camera, {renderer: this, overrideMaterial, raster, backgroundMesh, renderLists: this, renderId, sortState,
+          environmentState: sceneRef === scene ? backgroundState : undefined,
           fixedLightCapacity: backgroundState?.clustered ? 64 : 8,
           preferFixedVisualPipeline: !resolvedVisualPreset.isParity && destination === this && !this._shaderEncodedOutput && !this._outputRenderTarget && this._toneMapping() !== 'source' && !mrt,
           matricesUpdated: sceneLifecycle?.begun === true, sceneHooks: sceneLifecycle?.hooked === true,

@@ -125,6 +125,39 @@ test(`${Material.name} skips inactive scene environment selectors across lightin
   assert.equal(renderer.info.f3d.presentedRenders, 3);
 });
 
+for (const authored of [false, true])
+test(`native shader validation does not replay scene environment accessors per internal check (authored=${authored})`, async t => {
+  const {renderer, material, geometry, scene, camera} = fixture(t, T.MeshStandardNodeMaterial);
+  material.colorNode = T.TSL.color(0xff0000);
+  for (let i = 0; i < 2; i++) {
+    const other = new T.MeshStandardNodeMaterial();
+    other.colorNode = T.TSL.color(0x00ff00);
+    scene.add(new T.Mesh(geometry, other));
+    t.after(() => other.dispose());
+  }
+  await renderer.init();
+  const manager = new NodeManager(renderer), expected = [], actual = [];
+  const reference = {}, graph = authored ? T.TSL.uniform(new T.Color(.25, .5, .75)) : null;
+  for (const field of ['environment', 'environmentNode']) {
+    const value = field === 'environmentNode' ? graph : null;
+    Object.defineProperty(reference, field, {get() { expected.push(field); return value; }});
+    Object.defineProperty(scene, field, {configurable: true, get() {
+      actual.push(field);
+      assert.ok(actual.length <= expected.length, 'unrequested environment lookup');
+      return value;
+    }});
+  }
+  for (const [enabled, cold] of [[true, true], [true, false], [false, false], [true, true]]) {
+    renderer.lighting.enabled = enabled;
+    expected.length = actual.length = 0;
+    manager.getEnvironmentNode(reference); // NodeManager.getCacheKey
+    if (cold) scene.children.forEach(() => manager.getEnvironmentNode(reference)); // new builders
+    renderer.render(scene, camera);
+    await drain(renderer);
+    assert.deepEqual(actual, expected);
+  }
+});
+
 test('warm native material lookups share the scene selection until the next render', async t => {
   const {renderer, material, geometry, scene, camera, device} = fixture(t, T.MeshStandardNodeMaterial);
   material.colorNode = T.TSL.color(0xff0000);
