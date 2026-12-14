@@ -9,6 +9,7 @@ import {geometryNormalSourceRole} from './geometry_normals_specialization.mjs';
 import {compileNumericKernel} from './numeric_kernel.mjs';
 
 const skeletonBlob='31384a9bcd40eb0b57063eeb1f1434dccb39ce82';
+const skeletonUtilsBlob='836c2e2bf2be3c5c5fd6b65ed260f84b3d589258';
 const objectBlob='a0a09156f7e781130de6a361cf2c443b8c27d925';
 const matrixBlob='6522a6b57300d20bf6a36fbcbb3862e81291d060';
 const coreHash='9edde002b066a9a05676a6127f67735b62baf399bdea529f2f7e31657da769e6';
@@ -103,5 +104,17 @@ export function specializeSkeletonArrayWitnesses(source,{runtimeModule}={}) {
   let dynamic=false;walk.simple(ast,{CallExpression(node){if(node.callee.type==='Identifier'&&node.callee.name==='eval')dynamic=true;}});
   if(dynamic)return unchanged();
   const register=fresh(source,'array_witness'),edits=[];witnessArrays(ast,register,edits);
-  return edits.length?{changed:true,edits,header:'import {registerSkeletonArray as '+register+'} from '+JSON.stringify(runtimeModule)+';\n',tail:''}:unchanged();
+  const imports=['registerSkeletonArray as '+register];
+  if(sourceBlob(source)===skeletonUtilsBlob){
+    // The pinned clone remaps a const local. Choose the witness before map
+    // runs, keeping its receiver, callback, species and property reads intact.
+    const witness=fresh(source,'map_witness');
+    imports.push('skeletonBoneMapWitness as '+witness);
+    walk.simple(ast,{CallExpression(node){
+      if(node.callee.object?.name!=='sourceBones'||node.callee.property?.name!=='map')return;
+      edits.push({start:node.start,end:node.start,text:witness+'(sourceBones)('},
+        {start:node.end,end:node.end,text:')'});
+    }});
+  }
+  return edits.length?{changed:true,edits,header:'import {'+imports.join(',')+'} from '+JSON.stringify(runtimeModule)+';\n',tail:''}:unchanged();
 }

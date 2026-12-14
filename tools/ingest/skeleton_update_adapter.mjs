@@ -7,7 +7,7 @@ const host=globalThis,apply=Reflect.apply,descriptor=Object.getOwnPropertyDescri
 const hasOwn=Object.hasOwn,freeze=Object.freeze,integer=Number.isSafeInteger;
 const has=WeakSet.prototype.has,add=WeakSet.prototype.add,get=WeakMap.prototype.get,set=WeakMap.prototype.set;
 const F32=Float32Array,F64=Float64Array,U8=Uint8Array,decode=host.atob,charCode=String.prototype.charCodeAt;
-const arrayPrototype=Array.prototype,slice=Array.prototype.slice;
+const arrayPrototype=Array.prototype,slice=Array.prototype.slice,map=Array.prototype.map;
 const typed=prototype(F64.prototype),tag=descriptor(typed,Symbol.toStringTag).get;
 const length=descriptor(typed,'length').get,buffer=descriptor(typed,'buffer').get;
 const byteLength=descriptor(ArrayBuffer.prototype,'byteLength').get,resizable=descriptor(ArrayBuffer.prototype,'resizable')?.get;
@@ -28,15 +28,21 @@ export const isSkeletonNumericOwner=object=>apply(has,owners,[object]);
 export const isSkeletonNumericArray=array=>apply(has,arrays,[array]);
 const platform=()=>numericArrayIterationIntact()&&matrixNumericPlatformIntact();
 
-/** A successful native slice creates an ordinary Array only when its receiver
- * and constructor/species lookup are proven before any indexed getter runs.
- * Otherwise the original source call performs every lookup and effect once. */
+/** Native slice and map choose their result species before reading elements.
+ * Establish that proof before the source call, never by probing its result. */
+function ordinaryArrayResult(array,key,intrinsic) {
+  if(!apply(has,arrays,[array])||!platform()||prototype(array)!==arrayPrototype)return false;
+  const method=descriptor(array,key),constructor=descriptor(array,'constructor');
+  return (!method||hasOwn(method,'value')&&method.value===intrinsic)&&
+    (!constructor||hasOwn(constructor,'value')&&constructor.value===Array);
+}
 export function trySkeletonBoneSlice(array) {
-  if(!apply(has,arrays,[array])||!platform()||prototype(array)!==arrayPrototype)return null;
-  const method=descriptor(array,'slice'),constructor=descriptor(array,'constructor');
-  if(method&&(!hasOwn(method,'value')||method.value!==slice)||
-    constructor&&(!hasOwn(constructor,'value')||constructor.value!==Array))return null;
+  if(!ordinaryArrayResult(array,'slice',slice))return null;
   return registerSkeletonArray(apply(slice,array,[0]));
+}
+const unchanged=value=>value;
+export function skeletonBoneMapWitness(array) {
+  return ordinaryArrayResult(array,'map',map)?registerSkeletonArray:unchanged;
 }
 export function createSkeletonUpdateDispatch(Class,Matrix,variants,maxMemoryBytes) {
   const token=freeze({}),proto=data(Matrix,'prototype');

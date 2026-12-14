@@ -4,7 +4,8 @@ The existing `specializeNumeric` build lowers the eligible pinned
 `Skeleton.update()` bone loop into one synchronous Wasm call. This includes
 the source `Matrix4.multiplyMatrices()` arithmetic and palette packing across
 the complete skeleton, rather than a separate boundary crossing for each bone.
-Ordinary animated scenes and GLTFLoader-created skeletons use the same path.
+Ordinary animated scenes, GLTFLoader-created skeletons and their pinned
+`SkeletonUtils.clone()` copies use the same path.
 
 ```sh
 node tools/ingest/cli.mjs --entry app/index.html --build-app dist \
@@ -28,8 +29,10 @@ materialized before the original `boneTexture.needsUpdate = true` statement.
 Texture setter observations, callback reentry and exceptions therefore retain
 their source ordering. Padding and unused palette tails are not overwritten.
 
-Ordinary allocation witnesses make descriptor-only admission possible without
-probing arbitrary proxies. Bone/inverse arrays, matrix storage and source methods
+The original EventDispatcher allocation identifies ordinary Object3D instances
+without probing arbitrary proxies. The compiler tracks the bone arrays that
+the pinned clone helper remaps when the receiver, native map and array species
+are verified before mapping. Bone/inverse arrays, matrix storage and source methods
 must satisfy the guards before native state is published. Unknown arrays,
 accessors, custom matrix methods, scratch feedback aliases, shared/resizable
 buffers, insufficient storage and resource failures retain the complete original
@@ -44,13 +47,14 @@ whole-mixer batching or a measured speedup.
 
 ## Verification
 
-`skeleton_update.test.mjs` passes twelve focused checks using real generated Wasm
-from both source and built-core imports. They cover live poses and inverse binds,
+`skeleton_update.test.mjs` runs generated Wasm from both source and built-core
+imports. Tests cover live poses and inverse binds,
 Float32/Float64 output, sparse/null/duplicate bones, array species and getters,
 custom effects, scratch aliases, texture callback reentry/throws, partial writes,
 storage/resource guards, mixer crossfades, an ordinary application build and a
-host without WebAssembly. Ten PropertyMixer, twelve Matrix4 and fifteen subtree
-transform checks also pass, for 49 focused and affected checks.
+host without WebAssembly. The Xbot test loads the pinned GLB, animates two
+clones independently and compares all four 67-bone palettes to Three.js.
+It also compares observable reads when custom map or species returns a proxy.
 
 `node tools/ingest/skeleton_update.browser.mjs` loads the actual pinned
 Soldier.glb twice and animates each model independently. Chromium 151.0.7922.34

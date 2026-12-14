@@ -6,7 +6,7 @@ import {fileURLToPath,pathToFileURL} from 'node:url';
 import {before,test} from 'node:test';
 import {rollup} from 'rollup';
 import {marchingCubesRollupPlugin} from './marching_cubes_rollup.mjs';
-import {specializeSkeletonUpdate} from './skeleton_update_specialization.mjs';
+import {specializeSkeletonUpdate,specializeSkeletonArrayWitnesses} from './skeleton_update_specialization.mjs';
 import {buildApplication} from './build_application.mjs';
 import * as reference from '../../upstream/three.js/build/three.core.js';
 
@@ -261,6 +261,70 @@ test('real AnimationMixer poses and crossfades feed complete independent skeleta
       both(values);
     }
     assert.equal(api.diagnostics(api.Skeleton).wasmCalls,before+18);
+  }
+});
+
+test('loaded Xbot clones keep independent palette updates and preserve customized bone remaps',async()=>{
+  const addon=fs.readFileSync(path.join(upstream,'examples/jsm/utils/SkeletonUtils.js'),'utf8');
+  const changed=specializeSkeletonArrayWitnesses(addon+'\n// changed',{runtimeModule:'./runtime.mjs'});
+  assert.doesNotMatch(changed.header??'',/skeletonBoneMapWitness/);
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'f3d-skeleton-clone-')),out=path.join(root,'out');
+  const entry=path.join(root,'main.mjs');
+  fs.writeFileSync(entry,`export {Skeleton,AnimationMixer} from 'three';
+    export {GLTFLoader} from 'three/addons/loaders/GLTFLoader.js';
+    export {clone} from 'three/addons/utils/SkeletonUtils.js';
+    export {skeletonUpdateDiagnostics as diagnostics} from "\\0f3d-skeleton-update-adapter";`);
+  const built=await buildApplication(entry,out,{specializeNumeric:true,packageRootUrl:pathToFileURL(upstream+path.sep).href});
+  const api=await import(pathToFileURL(path.join(out,built.entryFiles[0])));
+  const {GLTFLoader}=await import('../../upstream/three.js/examples/jsm/loaders/GLTFLoader.js');
+  const {clone}=await import('../../upstream/three.js/examples/jsm/utils/SkeletonUtils.js');
+  const asset=fs.readFileSync(path.join(upstream,'examples/models/gltf/Xbot.glb'));
+  const skins=model=>{
+    const list=new Set();model.traverse(node=>{if(node.isSkinnedMesh)list.add(node.skeleton);});
+    return [...list];
+  };
+  const run=async T=>{
+    const {scene,animations}=await new T.GLTFLoader().parseAsync(Uint8Array.from(asset).buffer,'');
+    const original=skins(scene);assert.equal(original.length,1);
+    const copies=['walk','run'].map((clip,index)=>{
+      const model=T.clone(scene),mixer=new T.AnimationMixer(model);
+      mixer.clipAction(animations.find(a=>a.name===clip)).play();mixer.update((index+1)/7);
+      model.updateMatrixWorld(true);
+      const palettes=skins(model);assert.equal(palettes.length,2);
+      for(const skeleton of palettes){
+        assert.notEqual(skeleton.bones[0],original[0].bones[0]);
+        skeleton.computeBoneTexture();skeleton.update();
+      }
+      return palettes;
+    });
+    assert.notDeepEqual(copies[0][0].boneMatrices,copies[1][0].boneMatrices);
+    return {scene,source:original[0],palettes:copies.flat()};
+  };
+  const a=await run(api),b=await run({GLTFLoader,clone,AnimationMixer:reference.AnimationMixer});
+  for(let i=0;i<a.palettes.length;i++)same(a.palettes[i],b.palettes[i]);
+  assert.deepEqual(api.diagnostics(api.Skeleton),{wasmCalls:4,bones:268,fallbackCalls:0,lastFailure:null});
+  for(const mode of ['map','species']){
+    const traces=[[],[]],before=api.diagnostics(api.Skeleton);
+    const remap=({scene,source},copy,trace)=>{
+      const trap=array=>new Proxy(array,{
+        get(target,key,receiver){trace.push(String(key));return Reflect.get(target,key,receiver);},
+        getOwnPropertyDescriptor(target,key){trace.push('descriptor '+String(key));return Reflect.getOwnPropertyDescriptor(target,key);},
+      });
+      const key=mode==='map'?'map':'constructor';
+      const custom=mode==='map'?{get(){trace.push('map getter');return function(fn){return trap(Array.prototype.map.call(this,fn));};}}:
+        {value:{[Symbol.species]:function(n){trace.push('species');return trap(new Array(n));}}};
+      const saved=source.bones;
+      try{
+        Object.defineProperty(saved,key,{...custom,configurable:true});
+        const list=skins(copy(scene));
+        for(const skeleton of list)skeleton.update();
+        return list;
+      }finally{Reflect.deleteProperty(saved,key);}
+    };
+    const actual=remap(a,api.clone,traces[0]),expected=remap(b,clone,traces[1]);
+    assert.ok(traces[0].length>0);assert.deepEqual(traces[0],traces[1]);
+    assert.equal(actual.length,2);actual.forEach((skeleton,i)=>same(skeleton,expected[i]));
+    assert.equal(api.diagnostics(api.Skeleton).fallbackCalls-before.fallbackCalls,2);
   }
 });
 
