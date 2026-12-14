@@ -40,6 +40,8 @@ pub enum SimdComposeError {
         /// Number of scale triples.
         scales_count: usize,
     },
+    /// Pivot rows must be strictly increasing, in range, and paired with XYZ triples.
+    InvalidPivotRows,
     /// Underlying math crate batch composition error.
     MathBatchError(BatchComposeError),
 }
@@ -64,6 +66,9 @@ impl fmt::Display for SimdComposeError {
                 f,
                 "batch compose count mismatch: positions={positions_count}, quaternions={quaternions_count}, scales={scales_count}"
             ),
+            Self::InvalidPivotRows => {
+                f.write_str("expected ordered in-range pivot rows with one XYZ triple each")
+            }
             Self::MathBatchError(err) => write!(f, "math batch compose error: {err}"),
         }
     }
@@ -87,6 +92,37 @@ pub fn batch_compose_f64_scalar(
     scales: &[f64],
 ) -> Result<Vec<f64>, SimdComposeError> {
     batch_compose_f64_impl(positions, quaternions, scales, ComposeMode::Scalar)
+}
+
+/// Composes the automatic local rows and applies the r186 Object3D pivot
+/// translation in source order. An absent pivot skips the arithmetic entirely,
+/// which matters for signed zero and non-finite matrix components.
+pub fn batch_compose_f64_pivoted(
+    positions: &[f64],
+    quaternions: &[f64],
+    scales: &[f64],
+    rows: &[u32],
+    pivots: &[f64],
+) -> Result<Vec<f64>, SimdComposeError> {
+    let (points, tail) = pivots.as_chunks::<3>();
+    if !tail.is_empty()
+        || points.len() != rows.len()
+        || rows.windows(2).any(|pair| pair[0] >= pair[1])
+        || rows
+            .last()
+            .is_some_and(|&row| row as usize >= positions.len() / 3)
+    {
+        return Err(SimdComposeError::InvalidPivotRows);
+    }
+    let mut matrices = batch_compose_f64_scalar(positions, quaternions, scales)?;
+    for (&row, &[x, y, z]) in rows.iter().zip(points) {
+        let offset = row as usize * 16;
+        let m = &mut matrices[offset..offset + 16];
+        m[12] += x - m[0] * x - m[4] * y - m[8] * z;
+        m[13] += y - m[1] * x - m[5] * y - m[9] * z;
+        m[14] += z - m[2] * x - m[6] * y - m[10] * z;
+    }
+    Ok(matrices)
 }
 
 /// Composes a batch of matrices using the SIMD kernel [`Matrix4::batch_compose_simd`].
@@ -174,6 +210,27 @@ fn batch_compose_f64_impl(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sparse_pivots_preserve_unlisted_rows_and_validate_before_indexing() {
+        let p = [-0.0, 0.0, 0.0, 4.5, 0.0, -8.0];
+        let q = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        let s = [1.0, 1.0, 1.0, -2.0, 3.0, 0.5];
+        let compose = |rows: &[u32], xyz: &[f64]| batch_compose_f64_pivoted(&p, &q, &s, rows, xyz);
+        let m = compose(&[1], &[1.5, 2.0, 3.0]).unwrap();
+        assert_eq!(m[12].to_bits(), (-0.0f64).to_bits());
+        assert_eq!(&m[28..31], &[9.0, -4.0, -6.5]);
+        for rows in [[0, 0], [1, 0], [1, 2], [0, u32::MAX]] {
+            assert_eq!(
+                compose(&rows, &[0.0; 6]),
+                Err(SimdComposeError::InvalidPivotRows)
+            );
+        }
+        assert_eq!(
+            compose(&[0], &[0.0; 2]),
+            Err(SimdComposeError::InvalidPivotRows)
+        );
+    }
 
     #[test]
     fn empty_and_single_item_compose_are_bit_exact() {

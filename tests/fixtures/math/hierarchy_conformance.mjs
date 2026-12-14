@@ -287,6 +287,19 @@ export function runHierarchyConformance(wasm, THREE) {
         reference[1].matrixWorldAutoUpdate = true;
         binding.update();
         compare("bound ownership transition");
+        for (const nodes of [candidate, reference]) {
+          nodes[0].pivot = new THREE.Vector3(1.5, 2, 3);
+          nodes[2].pivot = new THREE.Vector3(17, 19, 23); // Manual local stays authored.
+          nodes[3].pivot = new THREE.Vector3(-0, -0.125, 0.25);
+        }
+        binding.update();
+        compare("negative scale and non-unit rotation with pivots");
+        candidate[3].pivot.x = reference[3].pivot.x = 0.125;
+        assert(binding.update().visited === 1, "Pivot edit should only visit the changed leaf");
+        compare("bound pivot edit");
+        for (const nodes of [candidate, reference]) nodes[0].pivot = nodes[3].pivot = null;
+        binding.update();
+        compare("bound pivot removal");
       } finally {
         binding.dispose();
       }

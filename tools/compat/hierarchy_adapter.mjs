@@ -147,6 +147,7 @@ export function bindThreeTransformHierarchy(wasm, objects) {
       positions = [],
       rotations = [],
       scales = [];
+    const pivotRows = [], pivots = [];
     const worldNodes = [],
       externalWorlds = [];
     const destinations = new Set();
@@ -213,6 +214,14 @@ export function bindThreeTransformHierarchy(wasm, objects) {
         row.p = readComponents(row.position, ["x", "y", "z"], "position");
         row.q = readComponents(row.quaternion, ["x", "y", "z", "w"], "quaternion");
         row.s = readComponents(row.scale, ["x", "y", "z"], "scale");
+        row.pivot = node.pivot;
+        if (row.pivot != null) {
+          row.point = readComponents(row.pivot, ["x", "y", "z"], "pivot");
+          // The compose packet omits manual locals, so its row indices can
+          // differ from both scene slots and hierarchy traversal order.
+          pivotRows.push(autoNodes.length);
+          pivots.push(...row.point);
+        }
         autoNodes.push(index);
         positions.push(...row.p);
         rotations.push(...row.q);
@@ -233,17 +242,19 @@ export function bindThreeTransformHierarchy(wasm, objects) {
       }
     }
     if (autoNodes.length) {
-      if (typeof wasm.f3d_batch_compose_scalar !== "function") {
+      const name = pivotRows.length ? "f3d_batch_compose_pivoted" : "f3d_batch_compose_scalar";
+      if (typeof wasm[name] !== "function") {
         throw fail(
           "HIERARCHY_MISSING_WASM",
-          "automatic local matrices require compiled f3d_batch_compose_scalar",
+          `automatic local matrices require compiled ${name}`,
         );
       }
       const composed = checkedOutput(
-        wasm.f3d_batch_compose_scalar(
+        wasm[name](
           new Float64Array(positions),
           new Float64Array(rotations),
           new Float64Array(scales),
+          ...(pivotRows.length ? [new Uint32Array(pivotRows), new Float64Array(pivots)] : []),
         ),
         autoNodes.length * 16,
         "composed local matrices",
@@ -278,6 +289,8 @@ export function bindThreeTransformHierarchy(wasm, objects) {
           (n.position !== row.position ||
             n.quaternion !== row.quaternion ||
             n.scale !== row.scale ||
+            n.pivot !== row.pivot ||
+            (row.pivot != null && !sameComponents(row.pivot, ["x", "y", "z"], row.point)) ||
             !sameComponents(row.position, ["x", "y", "z"], row.p) ||
             !sameComponents(row.quaternion, ["x", "y", "z", "w"], row.q) ||
             !sameComponents(row.scale, ["x", "y", "z"], row.s)))

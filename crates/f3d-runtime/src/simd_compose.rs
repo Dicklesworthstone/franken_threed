@@ -21,6 +21,20 @@ pub fn f3d_batch_compose_scalar(
         .map_err(|e| wasm_bindgen::JsValue::from_str(&e.to_string()))
 }
 
+/// Composes automatic local matrices with sparse Object3D pivots in one call.
+#[cfg(all(feature = "browser", target_arch = "wasm32"))]
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn f3d_batch_compose_pivoted(
+    positions: &[f64],
+    quaternions: &[f64],
+    scales: &[f64],
+    rows: &[u32],
+    pivots: &[f64],
+) -> Result<Vec<f64>, wasm_bindgen::JsValue> {
+    f3d_scene::simd_compose::batch_compose_f64_pivoted(positions, quaternions, scales, rows, pivots)
+        .map_err(|e| wasm_bindgen::JsValue::from_str(&e.to_string()))
+}
+
 #[cfg(all(feature = "browser", target_arch = "wasm32"))]
 #[wasm_bindgen::prelude::wasm_bindgen]
 /// WebAssembly export: executes SIMD batch matrix composition over flat `f64` slices.
