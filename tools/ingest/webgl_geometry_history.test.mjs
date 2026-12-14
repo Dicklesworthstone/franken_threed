@@ -234,6 +234,85 @@ test('disposing a private wireframe view preserves replaced attributes still sha
   first.dispose(); second.dispose(); captures.dispose(); history.dispose(); b.dispose();
 });
 
+test('resident uploads snapshot only the merged words before any device call', () => {
+  const history = createWebGLInstanceHistory({geometry: true}), gl = oracle();
+  const a = new T.BufferAttribute(new Float32Array(30001).subarray(1), 3), b = a.clone();
+  const gpu = new Uint32Array(a.array.length), spans = [];
+  const sink = data => gpu.set(new Uint32Array(data.buffer));
+  const span = (start, words) => { spans.push([start, words.length]); gpu.set(words, start); };
+  let rev = history.upload(a, sink, null, -1, span).revision;
+  gl.update(b, 0);
+  for (const attr of [a, b]) {
+    const words = new Uint32Array(attr.array.buffer, attr.array.byteOffset);
+    words[8] = 0x80000000; words[9] = 1; words[10] = 0x7fc00021;
+    words[400] = 42; words[29999] = 17;
+    attr.addUpdateRange(29998, 0); attr.addUpdateRange(10, 1); attr.addUpdateRange(8, 1);
+    attr.needsUpdate = true;
+  }
+  const first = a.updateRanges[2];
+  gl.update(b, 0);
+  rev = history.upload(a, () => assert.fail('unexpected full image'), () => {
+    assert.equal(a.updateRanges.length, 0);
+  }, rev, (start, words) => {
+    a.array[29999] = 91;
+    span(start, words);
+  }).revision;
+  assert.deepEqual(first, {start: 8, count: 3});
+  assert.deepEqual(spans, [[8, 3], [29998, 2]]);
+  assert.deepEqual(new Uint8Array(gpu.buffer), gl.get(b).buffer.bytes);
+  // A later full request must still pick up both the gap and the late edit.
+  a.needsUpdate = true;
+  history.upload(a, sink, null, rev, span);
+  assert.deepEqual(gpu, new Uint32Array(a.array.buffer, a.array.byteOffset));
+  history.dispose();
+});
+
+test('failed sparse submission keeps the previous image available to other residents', () => {
+  const d = geometryDevice(), history = createWebGLInstanceHistory({geometry: true});
+  const a = new T.BufferAttribute(new Float32Array(30000), 3);
+  const g = new T.BufferGeometry().setAttribute('position', a);
+  const options = {sceneOwnedBuffers: true, instanceHistory: history};
+  const first = createGpuBufferGeometry(d, g, options), second = createGpuBufferGeometry(d, g, options);
+  a.array[2] = 2; a.array[900] = 9; a.addUpdateRange(2, 1); a.addUpdateRange(900, 1); a.needsUpdate = true;
+  const send = d.queue.writeBuffer;
+  d.queue.writeBuffer = (...args) => {
+    if (args[1] === 900 * 4) throw Error('second range failed');
+    send(...args);
+  };
+  assert.throws(() => first.update(), /second range failed/);
+  assert.equal(a.updateRanges.length, 2);
+  d.queue.writeBuffer = send;
+  a.clearUpdateRanges(); a.addUpdateRange(900, 1);
+  second.update();
+  const expected = new Float32Array(30000); expected[900] = 9;
+  assert.deepEqual(new Float32Array(second.vertexBuffer.data), expected);
+  assert.deepEqual(history.capture(a), expected);
+  first.dispose(); second.dispose(); history.dispose();
+});
+
+test('nested uploads leave pending ranges and previously captured images intact', () => {
+  const history = createWebGLInstanceHistory({geometry: true});
+  const a = new T.BufferAttribute(new Float32Array(30000), 3), b = a.clone();
+  const noop = () => {};
+  const revA = history.upload(a, noop, null, -1, noop).revision;
+  const revB = history.upload(b, noop, null, -1, noop).revision;
+  a.array[1] = 3; a.array[6] = 4; a.addUpdateRange(1, 1); a.addUpdateRange(6, 1); a.needsUpdate = true;
+  b.array.fill(7, 0, 10); b.addUpdateRange(0, 10); b.needsUpdate = true;
+  const actual = [];
+  const rev = history.upload(a, noop, null, revA, (start, words) => {
+    if (start === 1) history.upload(b, noop, null, revB, noop);
+    actual.push(new Float32Array(words.buffer, words.byteOffset, words.length)[0]);
+  }).revision;
+  assert.deepEqual(actual, [3, 4]);
+  assert.deepEqual(history.capture(b), b.array);
+  const queued = history.capture(a);
+  a.array[1] = 10; a.addUpdateRange(1, 1); a.needsUpdate = true;
+  history.upload(a, noop, null, rev, noop);
+  assert.equal(queued[1], 3);
+  assert.equal(history.capture(a)[1], 10);
+  history.dispose();
+});
+
 test('resident Float32 zero-tail verifier preserves -0.0, subnormals, NaN payloads, and tail growth/shrinkage', () => {
   const history = createWebGLInstanceHistory({geometry: true});
   const len = 80000; // 320 KiB (> 256 KiB SIMD scratch window + non-64B-aligned tail)

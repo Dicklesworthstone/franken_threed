@@ -230,9 +230,45 @@ export function createWebGLInstanceHistory({maxBytes = 128 * 1024 * 1024, maxAtt
     zeroTailFrom.set(accepted, computeZeroTailFrom(acceptedWords, end > priorZero ? end : priorZero));
     return accepted;
   }
+  function updateRangesFloat32(source, image, ranges, writeSpan) {
+    // Keep offsets and bytes independent of edits made during a queue call.
+    // A zero count can overlap later ranges. Bound even that repeated work.
+    const spans = [];
+    let total = 0;
+    for (let i = 0; i < ranges.length; i++) {
+      const {start, count} = ranges[i];
+      const length = count === 0 ? source.length - start : count;
+      total += length;
+      if (total > source.length / 2 || total > MAX_SCRATCH_WORDS) return null;
+      if (length) spans.push({start, length});
+    }
+    const scratch = acquireScratchWords(total);
+    if (!scratch) return null;
+    scratchBusy = true;
+    writing.add(image);
+    try {
+      let offset = 0;
+      for (const span of spans) {
+        span.words = scratch.subarray(offset, offset + span.length);
+        span.words.set(new Uint32Array(source.buffer, source.byteOffset + span.start * 4, span.length));
+        offset += span.length;
+      }
+      for (const span of spans) writeSpan(span.start, span.words);
+      // Commit only after every write succeeds. A reentrant capture can
+      // retain the old image while the device consumes our private spans.
+      const accepted = retained.has(image) ? copy(image) : image;
+      const words = new Uint32Array(accepted.buffer, accepted.byteOffset, accepted.length);
+      for (const span of spans) words.set(span.words, span.start);
+      zeroTailFrom.delete(accepted);
+      return accepted;
+    } finally {
+      writing.delete(image);
+      scratchBusy = false;
+    }
+  }
   function upload(attribute, sink, callback, residentRevision = -1, writeSpan) {
     validateOne(attribute);
-    let previous = histories.get(attribute);
+    const previous = histories.get(attribute);
     if (previous && previous.version >= attribute.version) {
       const accepted = result(previous, writeSpan);
       if (residentRevision !== previous.revision) sink(previous.array);
@@ -240,10 +276,10 @@ export function createWebGLInstanceHistory({maxBytes = 128 * 1024 * 1024, maxAtt
     }
     const source = attribute.array, ranges = attribute.updateRanges;
     const partial = previous && previous.version !== -1 && ranges.length !== 0;
-    const residentFloat32 = writeSpan && geometry && !partial && previous?.revision === residentRevision &&
+    const residentFloat32 = writeSpan && geometry && previous?.revision === residentRevision &&
       previous?.version >= 0 && source instanceof Float32Array && source.byteLength >= 64 * 1024 &&
       !retained.has(previous.array) && !writing.has(previous.array);
-    const array = residentFloat32 ? updateFloat32(source, previous.array, writeSpan) : copy(partial ? previous.array : source);
+    let array;
     if (partial) {
       // r186 merges with +1, including the otherwise untouched element between
       // adjacent ranges. count=0 is WebGL2's upload-through-the-end operation.
@@ -257,18 +293,25 @@ export function createWebGLInstanceHistory({maxBytes = 128 * 1024 * 1024, maxAtt
         else merged[++last] = b;
       }
       merged.length = last + 1;
-      for (let i = 0; i <= last; i++) {
-        const range = merged[i], end = range.count === 0 ? source.length : range.start + range.count;
-        const width = source.BYTES_PER_ELEMENT;
-        new Uint8Array(array.buffer, range.start * width, (end - range.start) * width)
-          .set(new Uint8Array(source.buffer, source.byteOffset + range.start * width, (end - range.start) * width));
-      }
+      if (residentFloat32) array = updateRangesFloat32(source, previous.array, merged, writeSpan);
+    } else if (residentFloat32) {
+      array = updateFloat32(source, previous.array, writeSpan);
     }
-    // A destination at the preceding revision already contains every byte
-    // outside the merged ranges. A new or lagging destination needs the
-    // complete accepted image, including edits consumed by another draw.
-    if (!writeSpan) retained.add(array);
-    if (!residentFloat32) sink(array, partial && residentRevision === previous.revision ? ranges : null);
+    if (!array) {
+      array = copy(partial ? previous.array : source);
+      if (partial) {
+        const width = source.BYTES_PER_ELEMENT;
+        for (let i = 0; i < ranges.length; i++) {
+          const range = ranges[i], end = range.count === 0 ? source.length : range.start + range.count;
+          new Uint8Array(array.buffer, range.start * width, (end - range.start) * width)
+            .set(new Uint8Array(source.buffer, source.byteOffset + range.start * width, (end - range.start) * width));
+        }
+      }
+      // New and lagging destinations need every previously accepted byte,
+      // including edits consumed by another draw.
+      if (!writeSpan) retained.add(array);
+      sink(array, partial && residentRevision === previous.revision ? ranges : null);
+    }
     if (!previous) {
       const charge = {ref: new WeakRef(attribute), bytes: array.byteLength};
       charges.add(charge); byOwner.set(attribute, charge); bytes += charge.bytes;
