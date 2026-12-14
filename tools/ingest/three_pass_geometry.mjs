@@ -236,7 +236,6 @@ export function createThreePassGeometry(three, history, {maxGeometries = 4096, m
       index: shape.index ? layout(shape.index) : null};
     const state = {view: geometry, attributes, index, owners, shape: signature, refs: 0, retired: false, closed: false,
       original: shape.source, acceptedEdge: null, wire: null};
-    history.markPrivateGeometry(geometry);
     views.set(geometry, state); states.add(state); return state;
   }
   function capture(shape, accepted) {
@@ -245,6 +244,7 @@ export function createThreePassGeometry(three, history, {maxGeometries = 4096, m
       retire(source.state); source.state = makeState(shape);
     }
     const state = source.state, arrays = new Map(); state.refs++;
+    history.markPrivateGeometry(state.view);
     for (const entry of shape.all) arrays.set(entry.owner, {array: accepted.get(entry.owner), count: entry.count});
     const morph = shape.morphSelected && shape.morphBytes ? threeMorphTargets(three, shape.source) : null;
     let released = false;
@@ -272,7 +272,16 @@ export function createThreePassGeometry(three, history, {maxGeometries = 4096, m
             return ['getX', 'getY', 'getZ', 'getW'].every(key => data(source, key) === prototype[key]);
           });
       },
-      release() { if (!released) { released = true; state.refs--; if (state.retired) retire(state); } },
+      release() {
+        if (released) return;
+        released = true; state.refs--;
+        if (state.retired) retire(state);
+        // Encoded draws can outlive the packet. Offer their storage to the
+        // live owner only after submit, unless another capture intervened.
+        else if (!state.refs) history.deferPrivateRelease(() => {
+          if (!state.closed && !state.refs) history.markPrivateGeometry(state.view, state.owners);
+        });
+      },
     };
   }
   return {inspect, validate, capture, edgePlan, wireframeGeometry,

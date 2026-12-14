@@ -519,10 +519,11 @@ function createResidency(device, geometry, {
       const shape = describeSource(geometry, device);
       sourceRange(geometry, shape.indexOwner ? shape.indexCount : shape.vertexCount);
       if (detached.size) restoreDetached(shape.owners);
-      let addedBytes = 0, addedCount = 0;
+      let addedBytes = 0, addedCount = 0, released;
       // Admission completes before any allocation, queue write, range mutation
       // or callback. An invalid later attribute cannot partly upload the frame.
-      for (const {owner, source, requiredBytes, conversion, stride, borrowed, divisor = 1} of shape.owners.values()) {
+      for (const entry of shape.owners.values()) {
+        const {owner, source, requiredBytes, conversion, stride, borrowed, divisor = 1} = entry;
         integer(owner.version, 0, Number.MAX_SAFE_INTEGER, 'upload version');
         if (sourceAttributeCallbacks && webglHistory(device, owner).snapshot)
           fail('HISTORY', 'PMREM-captured attributes require disposal before moving to a separate WebGL scene owner');
@@ -554,6 +555,18 @@ function createResidency(device, geometry, {
         } else {
           if (source.array === null && !restorable(owner)) fail('STORAGE', 'A released attribute array cannot create a new residency');
           if (size > maximum) fail('LIMIT', 'Attribute exceeds maxBufferSize');
+          // Only transfer raw private vertex storage. Indexed corner readers
+          // can still refer to the old stream by its attribute identity.
+          if (!current?.indexBuffer && !shape.indexOwner && source.elementType === Float32Array &&
+              !conversion && divisor === 1 && restorable(owner) && instanceHistory.eligible(entry)) {
+            const view = instanceHistory.releasedView?.(geometry, owner);
+            const prior = view && !shape.owners.has(view) && records.get(view);
+            if (prior && !prior.borrowed && !prior.conversion && prior.divisor === 1 &&
+                prior.elementType === source.elementType && prior.logicalBytes === logical && !prior.shadowStale) {
+              (released ??= new Map()).set(owner, view);
+              continue;
+            }
+          }
           addedCount++; addedBytes += size;
         }
       }
@@ -590,13 +603,24 @@ function createResidency(device, geometry, {
           const divisor = entry.divisor ?? 1;
           const size = Math.max(4, align4(divisor > 1 ? Math.ceil(array.length / entry.stride) * entry.stride * divisor * 4
             : entry.conversion ? array.length * 4 : array.byteLength));
-          const shadow = new Uint8Array(size);
-          record = {buffer: native(() => device.createBuffer({label, size, usage: 4|8|16|32})),
+          const view = released?.get(owner), prior = view && records.get(view);
+          if (prior) {
+            // Admission reserved this buffer while idle. A hook can queue a
+            // new packet but cannot update this busy residency. Leave such a
+            // packet's CPU view intact; otherwise drop the old frame's alias.
+            if (instanceHistory.releasedView(geometry, owner) === view) view.array = null;
+            prior.releasePrivate?.(); records.delete(view); webglHistory(device, view).residents--;
+          }
+          // Only the physical bytes transfer. Replay the live owner's accepted
+          // image against the matching shadow, never the packet's version.
+          const shadow = prior?.shadow ?? new Uint8Array(size);
+          record = {buffer: prior?.buffer ?? native(() => device.createBuffer({label, size, usage: 4|8|16|32})),
             shadow, logicalBytes: entry.conversion ? array.length * 4 : array.byteLength, elementType: array.constructor,
             conversion: entry.conversion, divisor, stride: entry.stride, version: -1, revision: 0};
           // Own the allocation even when an upload callback throws; retry the
           // initial upload without retaining an orphan native buffer.
-          records.set(owner, record); setAllocatedBytes(allocatedBytes + size); stats.allocations++;
+          records.set(owner, record);
+          if (!prior) { setAllocatedBytes(allocatedBytes + size); stats.allocations++; }
           if (sourceAttributeCallbacks) webglHistory(device, owner).residents++;
           record.releasePrivate = instanceHistory?.onPrivateRetire?.(owner, () => retirePrivate(owner, record));
         }

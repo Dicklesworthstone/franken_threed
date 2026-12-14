@@ -46,6 +46,74 @@ test('queued geometry keeps its live buffer without sharing writes or retaining 
   gpu.dispose();views.dispose();history.dispose();
 });
 
+test('live geometry can take over a queued buffer only after the last packet and submission',()=>{
+  const d=geometryDevice(),g=geometry(),history=createWebGLInstanceHistory({geometry:true});
+  const views=createThreePassGeometry(T,history),a=new T.BufferAttribute(new Float32Array(30000),3);
+  g.setAttribute('position',a);a.array[0]=3;a.array[29999]=-0;
+  const capture=()=>views.capture(views.inspect(g,20),new Map([[a,history.capture(a)]]));
+  const first=capture(),second=capture();
+  first.install();
+  const gpu=createGpuBufferGeometry(d,first.view,{sceneOwnedBuffers:true,instanceHistory:history,
+    maxBytes:a.array.byteLength,maxAttributes:1});
+  const buffer=gpu.vertexBuffer,privatePosition=first.view.attributes.position;
+  const finish=history.beginPrivateSubmission(),nested=history.beginPrivateSubmission();
+  const live=()=>{views.live(g);gpu.update({maxAdditionalBytes:0});};
+  a.array[0]=9; // No request. The accepted position is still 3.
+  first.release();first.release();
+  assert.throws(live,{code:'GEOMETRY_GPU_LIMIT'});
+  second.install();second.release();nested();
+  assert.throws(live,{code:'GEOMETRY_GPU_LIMIT'});
+  assert.equal(privatePosition.array[0],3);
+  finish();
+  const again=capture();
+  assert.throws(live,{code:'GEOMETRY_GPU_LIMIT'});
+  again.release();
+  const end=history.beginPrivateSubmission();
+  let calls=0;
+  a.onUpload(()=>calls++);
+  live();
+  assert.equal(gpu.vertexBuffer,buffer);assert.equal(d.buffers.length,1);
+  assert.equal(privatePosition.array,null,'released private storage must not pin the first frame');
+  assert.equal(d.writes.length,1);assert.equal(calls,0);
+  a.array[2]=12;a.addUpdateRange(2,1);a.needsUpdate=true;live();
+  const values=new Float32Array(buffer.data);
+  assert.deepEqual([...values.slice(0,3)],[3,0,12]);assert.equal(values[29999],-0);
+  assert.equal(calls,1);assert.equal(a.updateRanges.length,0);
+  assert.equal(gpu.bufferBytes,a.array.byteLength);
+  a.onUpload(T.BufferAttribute.prototype.onUploadCallback);
+  const later=capture();later.install();
+  assert.equal(later.view.attributes.position,privatePosition);
+  assert.deepEqual([...privatePosition.array.slice(0,3)],[3,0,12]);
+  later.release();
+  end();g.dispose();assert.equal(gpu.bufferBytes,0);assert.equal(buffer.destroyed,true);
+  gpu.dispose();views.dispose();history.dispose();
+});
+
+test('an upload hook can queue a later draw while live streams take over released buffers',()=>{
+  const d=geometryDevice(),g=geometry(),history=createWebGLInstanceHistory({geometry:true});
+  const views=createThreePassGeometry(T,history),a=g.attributes.position,b=a.clone();
+  g.setAttribute('normal',b);
+  const shape=views.inspect(g,40),accepted=new Map([[a,history.capture(a)],[b,history.capture(b)]]);
+  const packet=views.capture(shape,accepted);packet.install();
+  const gpu=createGpuBufferGeometry(d,packet.view,{sceneOwnedBuffers:true,instanceHistory:history});
+  packet.release();
+  let later;
+  a.onUpload(()=>{later=views.capture(shape,accepted);});
+  a.array[0]=8;a.needsUpdate=true;
+  b.array[1]=9;b.array[2]=7;b.addUpdateRange(2,1);b.needsUpdate=true;
+  views.live(g);gpu.update({maxAdditionalBytes:0});
+  const live=bufferGeometrySnapshot(gpu,d).vertexBuffers;
+  assert.equal(d.buffers.length,2);
+  assert.deepEqual([...new Float32Array(live[1].data).slice(0,3)],[0,0,7]);
+  later.install();gpu.update();
+  const queued=bufferGeometrySnapshot(gpu,d).vertexBuffers;
+  assert.equal(new Float32Array(queued[0].data)[0],0);
+  assert.equal(new Float32Array(queued[1].data)[2],0);
+  assert.equal(new Float32Array(live[0].data)[0],8);
+  assert.equal(new Float32Array(live[1].data)[2],7);
+  later.release();gpu.dispose();views.dispose();history.dispose();
+});
+
 test('scene replacements retire after submission and replay only accepted attribute bytes',()=>{
   const d=geometryDevice(),g=geometry(),history=createWebGLInstanceHistory({geometry:true,maxBytes:72,maxAttributes:2});
   let calls=0;
