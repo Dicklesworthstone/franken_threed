@@ -179,6 +179,14 @@ function createThreeCompute(renderer, three) {
         fail('STORAGE', 'Padded storage update ranges exceed the source allocation');
     }
     const record = snapshot(attribute, array, version, false, deferred, ranges);
+    // r186 Attributes records the first use, after backend stride/type
+    // promotion. Compute bindings and geometry can share this same allocation.
+    const info = renderer.info;
+    if (info.memoryMap && !info.memoryMap.has(attribute)) {
+      if (index) info.createIndexAttribute(attribute);
+      else if (indirect || attribute.isIndirectStorageBufferAttribute) info.createIndirectStorageAttribute(attribute);
+      else info.createStorageAttribute(attribute);
+    }
     // The first source allocation uploads everything without consuming ranges.
     // Later admitted updates consume them now, before another binding/current
     // callback can observe this attribute. Clearing at deferred submission would

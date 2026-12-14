@@ -223,6 +223,41 @@ function sourceCode(f) {
   builder.scene = f.scene; builder.camera = f.camera; builder.lightsNode = N.lights([]); builder.build(); return builder;
 }
 
+test('native Info tracks shared storage and indirect words from compile through draw and disposal', async t => {
+  const f = fixture(t, {background: false}), {renderer, material, object} = f;
+  const {info} = renderer, {memory} = info;
+  const position = new T.StorageBufferAttribute(2, 3);
+  const indirect = new T.IndirectStorageBufferAttribute(new Uint32Array([1, 1, 1]), 1);
+  const positions = N.storage(position, 'vec3', 2), groups = N.storage(indirect, 'uint', 3);
+  const move = N.Fn(() => { positions.element(0).assign(N.vec3(.25)); })().compute(1);
+  const resize = N.Fn(() => { groups.element(0).assign(N.uint(1)); })().compute(1);
+  t.after(() => { move.dispose(); resize.dispose(); });
+  await renderer.init();
+  const initial = memory.total;
+  await renderer.compileComputeAsync(move);
+  assert.deepEqual(info.memoryMap.get(position), {type: 'storageAttributes', size: 32}, 'padded vec3');
+  assert.equal(memory.total, initial + 32);
+  renderer.compute(resize);
+  assert.deepEqual(info.memoryMap.get(indirect), {type: 'indirectStorageAttributes', size: 12});
+  assert.equal(memory.total, initial + 44);
+  position.needsUpdate = true;
+  renderer.compute([move, resize]);
+  material.colorNode = positions.element(0);
+  renderer.render(f.scene, f.camera); await renderer.waitForGPU();
+  info.reset(); move.dispose();
+  assert.deepEqual([memory.storageAttributes, memory.storageAttributesSize,
+    memory.indirectStorageAttributes, memory.indirectStorageAttributesSize], [1, 32, 1, 12]);
+  assert.equal(memory.total, memory.attributesSize + memory.uniformBuffersSize + renderer._targets.allocatedBytes + 44);
+  object.geometry.setAttribute('simulation', position);
+  object.geometry.dispose();
+  assert.equal(info.memoryMap.has(position), false);
+  assert.equal(memory.storageAttributesSize, 0);
+  assert.equal(memory.indirectStorageAttributesSize, 12);
+  await renderer.dispose();
+  assert.equal(info.memoryMap.has(indirect), false);
+  assert.equal(memory.total, 0);
+});
+
 test('before-render compute produces the current draw storage at the source callback boundary', async t => {
   const f = fixture(t, {background: false}), attribute = new T.StorageBufferAttribute(1, 4);
   const values = N.storage(attribute, 'vec4', 1), callbacks = [];

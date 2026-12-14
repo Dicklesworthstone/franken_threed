@@ -698,6 +698,8 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
         if (!nativeGeometries.delete(target)) return;
         target.removeEventListener('dispose', releaseGeometry);
         this.info.memory.geometries--;
+        if (target.index) this.info.destroyAttribute(target.index);
+        for (const attribute of Object.values(target.attributes)) this.info.destroyAttribute(attribute);
       };
       this._trackNativeGeometry = geometry => {
         if (nativeGeometries.has(geometry)) return;
@@ -731,6 +733,25 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
           hud: () => formatF3dDiagnosticHud(this.info),
         },
         memoryMap: new WeakMap(),
+        _createAttribute(attribute, type) {
+          const data = attribute.isInterleavedBufferAttribute ? attribute.data : attribute;
+          const size = data.array?.byteLength ?? data.count * data.itemSize * 4;
+          this.memoryMap.set(attribute, {size, type});
+          this.memory[type]++;
+          this.memory[type + 'Size'] += size;
+          this.memory.total += size;
+        },
+        createIndexAttribute(attribute) { this._createAttribute(attribute, 'indexAttributes'); },
+        createStorageAttribute(attribute) { this._createAttribute(attribute, 'storageAttributes'); },
+        createIndirectStorageAttribute(attribute) { this._createAttribute(attribute, 'indirectStorageAttributes'); },
+        destroyAttribute(attribute) {
+          const entry = this.memoryMap.get(attribute);
+          if (!entry) return;
+          this.memoryMap.delete(attribute);
+          this.memory[entry.type]--;
+          this.memory[entry.type + 'Size'] -= entry.size;
+          this.memory.total -= entry.size;
+        },
         update(object, count, instanceCount) {
           this.render.drawCalls++;
           if (object.isMesh || object.isSprite) this.render.triangles += instanceCount * (count / 3);
@@ -3008,7 +3029,8 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
         memory.attributesSize = d.geometryBytes + d.instanceBytes + d.deformationBytes;
         memory.uniformBuffersSize = d.rendererBytes;
         memory.renderTargets = this._targets.size;
-        memory.total = memory.attributesSize + memory.uniformBuffersSize + this._targets.allocatedBytes + memory.readbackBuffersSize;
+        memory.total = memory.attributesSize + memory.uniformBuffersSize + this._targets.allocatedBytes + memory.readbackBuffersSize +
+          memory.indexAttributesSize + memory.storageAttributesSize + memory.indirectStorageAttributesSize;
       }
       if (destination === this) this.info.f3d.presentedRenders++;
       else this.info.f3d.offscreenRenders++;
