@@ -110,9 +110,6 @@ export function specializeEulerUpdateBase(source,{runtimeModule,eulerSource,quat
 // With the original callback and an unobserved, fully overwritten quaternion,
 // only the last quaternion matters. Each axis must read its own original value.
 function axisUpdates(loop,group,child) {
-  const bound=loop.test.right;
-  if(property(bound)!=='length' || property(bound.object)!=='children' ||
-    !identifier(bound.object.object,group))return null;
   const constants=[null,null,null],operations=[];
   // The copy operation preserves an untouched component, including negative zero.
   for(let i=0;i<3;i++)operations.push(i,i,OPERATORS.length);
@@ -133,8 +130,8 @@ function axisUpdates(loop,group,child) {
 
 function shape(loop) {
   const declaration=loop.init;
-  if(declaration?.type!=='VariableDeclaration' || declaration.kind!=='let' || declaration.declarations.length!==1)return null;
-  const index=declaration.declarations[0];
+  if(declaration?.type!=='VariableDeclaration' || declaration.kind!=='let' || declaration.declarations.length>2)return null;
+  const [index,limit]=declaration.declarations;
   if(!identifier(index.id) || index.init?.type!=='Literal' || index.init.value!==0 ||
     loop.test?.type!=='BinaryExpression' || loop.test.operator!=='<' || !identifier(loop.test.left,index.id.name) ||
     loop.update?.type!=='UpdateExpression' || loop.update.operator!=='++' || !identifier(loop.update.argument,index.id.name) ||
@@ -144,10 +141,22 @@ function shape(loop) {
     statement.declarations.length===1 && identifier(statement.declarations[0].id)?statement.declarations[0]:null;
   const child=local(objectStatement),speed=local(speedStatement),element=child?.init;
   if(!child || element?.type!=='MemberExpression' || !element.computed || element.optional ||
-    !identifier(element.property,index.id.name) || property(element.object)!=='children' || !identifier(element.object.object))return null;
-  const group=element.object.object.name,path=[];
+    !identifier(element.property,index.id.name))return null;
+  const direct=identifier(element.object);
+  if(!direct && (property(element.object)!=='children' || !identifier(element.object.object)))return null;
+  const group=(direct?element.object:element.object.object).name,path=[];
   if(child.id.name===index.id.name || [index.id.name,child.id.name].includes(group))return null;
-  if(!speed)return axisUpdates(loop,group,child.id.name);
+  const bound=limit?limit.init:loop.test.right;
+  const lengthBound=property(bound)==='length' && (direct?identifier(bound.object,group):
+    property(bound.object)==='children' && identifier(bound.object.object,group));
+  // A cached bound must read this very list. No other initializer may be
+  // skipped on admission or repeated when the source resumes after a chunk.
+  if(limit && (!lengthBound || !identifier(limit.id) || limit.id.name===group ||
+    !identifier(loop.test.right,limit.id.name)))return null;
+  if(!speed){
+    const axes=lengthBound && axisUpdates(loop,group,child.id.name);
+    return axes && {...axes,direct};
+  }
   if(loop.body.body.length!==3 || speed.id.name===index.id.name || speed.id.name===group)return null;
   let current=speed.init;
   while(property(current)!==null){path.unshift(property(current));current=current.object;}
@@ -169,7 +178,7 @@ function shape(loop) {
       const trailing=['*','/'].includes(operator) && identifier(right);
       if(!leading && !trailing)return null;
       const name=leading?left.name:right.name;
-      if([index.id.name,child.id.name,speed.id.name].includes(name) || (scale!==null && scale!==name))return null;
+      if([index.id.name,limit?.id.name,child.id.name,speed.id.name].includes(name) || (scale!==null && scale!==name))return null;
       scale=name;velocity=leading?right:left;
       mode=leading?'premultiply':operator==='*'?'multiply':'divide';
     }
@@ -178,13 +187,11 @@ function shape(loop) {
     operations.push(XYZ.indexOf(property(left)),XYZ.indexOf(property(velocity)),OPERATORS.indexOf(argument.operator));
     scales.push(mode);
   }
-  const bound=loop.test.right;
-  const shared={group,path,operations,scales,scale,captures:scale===null?[group]:[group,scale]};
+  const shared={group,direct,path,operations,scales,scale,captures:scale===null?[group]:[group,scale]};
   if(identifier(bound))return bound.name===index.id.name?null:
     {...shared,bound:bound.name,boundField:null,captures:[...shared.captures,bound.name]};
   if(bound.type==='Literal' && typeof bound.value==='number')return {...shared,bound:bound.raw,boundField:null};
-  if(property(bound)==='length' && property(bound.object)==='children' && identifier(bound.object.object,group))
-    return {...shared,bound:'null',boundField:null,childrenBound:true};
+  if(lengthBound)return {...shared,bound:'null',boundField:null,childrenBound:true};
   if(property(bound)!==null && identifier(bound.object) && bound.object.name!==index.id.name)
     return {...shared,bound:bound.object.name,boundField:property(bound),captures:[...shared.captures,bound.object.name]};
   return null;
@@ -195,7 +202,7 @@ function shape(loop) {
  * proofs. Unknown source, getters, callbacks and coercions keep the original. */
 export function specializeEulerUpdateLoops(source,{runtimeModule,maxLoops=32}={}) {
   const unchanged={changed:false,edits:[],header:'',report:null};
-  if(!source.includes('rotation') || !source.includes('children'))return unchanged;
+  if(!source.includes('rotation') || !source.includes('for'))return unchanged;
   // A Unicode escape can spell any of our generated locals without those
   // literal bytes appearing in source. Reserve decoded token names, including
   // bindings in loop headers and module imports.
@@ -218,17 +225,20 @@ export function specializeEulerUpdateLoops(source,{runtimeModule,maxLoops=32}={}
     // The source API/control object remains ordinary and keeps its identity.
     // Only its literal allocation is witnessed; a proxy or rebound unregistered
     // object can never acquire the witness by shape or prototype imitation.
-    if(candidate.boundField!==null){
-      const scope=owner(candidate.bound);
+    function witness(name,type){
+      const scope=owner(name);
       for(const statement of scope?.body instanceof Array?scope.body:[]){
         const value=statement.declaration??statement;
         if(value.type!=='VariableDeclaration')continue;
-        for(const d of value.declarations)if(identifier(d.id,candidate.bound) && d.init?.type==='ObjectExpression' && !literalRegistrations.has(d.init)){
+        for(const d of value.declarations)if(identifier(d.id,name) && d.init?.type===type && !literalRegistrations.has(d.init)){
           literalRegistrations.add(d.init);edits.push({start:d.init.start,end:d.init.start,text:register+'('},{start:d.init.end,end:d.init.end,text:')'});
         }
       }
     }
+    if(candidate.direct)witness(candidate.group,'ArrayExpression');
+    if(candidate.boundField!==null)witness(candidate.bound,'ObjectExpression');
     const metadata={boundField:candidate.boundField,childrenBound:candidate.childrenBound===true,path:candidate.path,operations:candidate.operations,scales:candidate.scales,scaleBinding:candidate.scale};
+    if(candidate.direct)metadata.direct=true;
     if(candidate.constants)metadata.constants=candidate.constants;
     plans.push({token,metadata,sourceSpan:{start:node.start,end:node.end,line:node.loc.start.line,column:node.loc.start.column}});
     // Capture failures (e.g. a zero-trip loop with a TDZ body binding) merely

@@ -51,8 +51,23 @@ const axisExamples=['webgl_postprocessing_taa','webgl_postprocessing_ssaa','webg
   const root=name.endsWith('clearcoat')?'group':'scene';
   return {name,source,code:'export function '+name+'('+root+'){'+loops[0]+'}'};
 });
+const lists=['webgpu_instance_uniform','webgpu_materials','webgpu_materialx_noise'].map(name=>{
+  const html=fs.readFileSync(path.join(upstream,'examples',name+'.html'),'utf8');
+  const source=html.match(/<script type="module">([\s\S]*?)<\/script>/)[1];
+  const array=name==='webgpu_materialx_noise'?'spheres':'objects';
+  const loops=[];
+  walk.simple(acorn.parse(source,{ecmaVersion:'latest',sourceType:'module'}),{ForStatement(node){
+    const body=source.slice(node.start,node.end);
+    if(body.includes('.rotation.')&&body.includes(array+'.length'))loops.push(body);
+  }});
+  assert.equal(loops.length,1,name);
+  return {name,source,loop:loops[0],code:`export function ${name}(items) {
+    const ${array}=[]; ${array}.push(...items); ${loops[0]} return ${array};
+  }`};
+});
 // Run the original bodies as ESM under the same strict semantics as their pages.
-const axisSource=axisExamples.map(example=>example.code).join('\n');
+const axisSource=[...axisExamples,...lists].map(example=>example.code).join('\n')+
+  'export function rotateList(objects){'+lists[0].loop+'}';
 const axisReference=await import('data:text/javascript;base64,'+Buffer.from(axisSource).toString('base64'));
 async function fixture(options={}){
   const entry='\0euler-update-fixture',plugin=marchingCubesRollupPlugin(options);
@@ -63,6 +78,8 @@ async function fixture(options={}){
     'export function mixed(assembly,bound){'+mixedLoop+'}\n'+
     'export function all(group){'+childrenLoop+'}\n'+
     'export function scaled(group,dt){'+scaledLoop+'}\n'+
+    'export function scaledRows(rows,dt){'+scaledLoop.replaceAll('group.children','rows')
+      .replace('i=0;i<rows.length','i=0,n=rows.length;i<n')+'}\n'+
     'export function controls(){return api;}'+axisSource;
   const bundle=await rollup({input:entry,plugins:[{name:'euler-update-fixture',resolveId(id){return id===entry?id:null;},
     load(id){return id===entry?text:null;}},plugin],onwarn(warning,warn){if(warning.code!=='CIRCULAR_DEPENDENCY')warn(warning);}});
@@ -101,7 +118,7 @@ test('only pinned core arithmetic registers the Euler kernel and the unchanged H
   const source=fs.readFileSync(path.join(upstream,'build/three.core.js'),'utf8');
   assert.equal(specializeEulerUpdateBase(source+'\n// application edit').changed,false);
   assert.equal(specializeEulerUpdateBase(fs.readFileSync(path.join(upstream,'src/core/Object3D.js'),'utf8')).changed,false);
-  assert.equal(compiled.report.compiledModules,1);assert.equal(compiled.report.compiledLoops,4+axisExamples.length);
+  assert.equal(compiled.report.compiledModules,1);assert.equal(compiled.report.compiledLoops,6+axisExamples.length+lists.length);
   assert.equal(compiled.report.accelerationClaim,false);
   const kernel=compiled.report.modules.find(record=>record.kind==='pinned-euler-kernel');
   assert.ok(kernel.wasmBytes>0);assert.equal(kernel.bytesPerObject,56);assert.deepEqual(kernel.retainedMath,['cos','sin']);
@@ -124,6 +141,41 @@ test('pinned per-axis rotation loops publish only the changed angles and preserv
   }
 });
 
+test('three pinned array loops use the Euler kernel with either cached or live length',()=>{
+  for(const {source,name} of lists){
+    const result=specializeEulerUpdateLoops(source,{runtimeModule:'./runtime.mjs'});
+    assert.equal(result.report?.compiledLoops,1,name);
+    const {api,actual,expected}=pair(compiled.api,18);
+    const rows=api[name](actual.children);
+    axisReference[name](expected.children);
+    same(actual,expected);
+    assert.ok(rows.every((object,i)=>object===actual.children[i]));
+    assert.equal(api.diagnostics(rows).wasmCalls,1,name);
+  }
+});
+
+test('array loops retain index reads, proxies and duplicate mutations in source order',()=>{
+  for(const kind of ['proxy','getter','duplicate']){
+    const {api,actual,expected}=pair(),events=[[],[]];
+    for(const [i,root] of [actual,expected].entries()){
+      let rows=root.children;
+      const second=rows[1];
+      if(kind==='proxy')rows=new Proxy(rows,{
+        get(target,key){events[i].push(key);return target[key];},
+        getOwnPropertyDescriptor(){throw Error('speculative descriptor');},
+      });
+      if(kind==='getter')Object.defineProperty(rows,1,{get(){
+        events[i].push(rows[0].rotation.x);return second;
+      }});
+      if(kind==='duplicate')rows[1]=rows[0];
+      (i?axisReference:api).rotateList(rows);
+    }
+    assert.deepEqual(events[0],events[1]);
+    same(actual,expected);
+    assert.equal(api.diagnostics(actual.children).wasmCalls,0);
+  }
+});
+
 test('velocity plans ignore inherited literal increments',()=>{
   const metadata=specializeEulerUpdateLoops(moduleSource,{runtimeModule:'./runtime.mjs'}).report.loops[0];
   Object.setPrototypeOf(metadata,{get constants(){throw new Error('unexpected application getter');}});
@@ -140,6 +192,49 @@ test('4000 source H1 mesh updates fit four Wasm pages and preserve Euler/quatern
 });
 
 const fourPageRows=Math.floor((4*65536-9*8)/56);
+
+test('a late array getter resumes once and preserves the cached bound when it appends a mesh',()=>{
+  const {api,actual,expected}=pair(compiled.api,fourPageRows+2),events=[[],[]];
+  for(const [i,root] of [actual,expected].entries()){
+    const rows=root.children,next=rows[fourPageRows],added=group(i?reference:api,1).children[0];
+    Object.defineProperty(rows,fourPageRows,{configurable:true,get(){
+      events[i].push(rows[0].rotation.toArray());
+      Object.defineProperty(rows,fourPageRows,{value:next,writable:true});
+      rows.push(added);
+      return next;
+    }});
+    const before=added.rotation.toArray();
+    (i?axisReference:api).rotateList(rows);
+    assert.deepEqual(added.rotation.toArray(),before);
+  }
+  same(actual,expected);
+  assert.equal(events[0].length,1);assert.deepEqual(events[0],events[1]);
+  assert.deepEqual(api.diagnostics(actual.children),{wasmCalls:1,objects:fourPageRows,fallbackCalls:1,lastFailure:'EULER_UPDATE_GUARD'});
+});
+
+test('array admission requires a matching list and an effect-free length initializer',()=>{
+  const source='function step(renamed){'+lists[0].loop.replaceAll('objects','renamed')+'}';
+  const admit=code=>specializeEulerUpdateLoops(code,{runtimeModule:'./runtime.mjs'}).changed;
+  assert.equal(admit(source),true);
+  for(const code of [
+    source.replace('renamed.length','other.length'),source.replace('renamed.length','read()'),
+    source.replace('renamed.length','renamed.length, extra = effect()'),
+    source.replace('i < l','i < renamed.length'),source.replace('step(renamed)','step()'),
+    source.replace('l = renamed.length','renamed = renamed.length').replace('i < l','i < renamed')
+  ])assert.equal(admit(code),false,code);
+});
+
+test('a cached-length alias of H1 children rechecks membership and velocity every frame',()=>{
+  const {api,actual,expected}=pair(compiled.api,23);
+  for(const dt of [.125,-2]){
+    for(const root of [actual,expected]){
+      root.children.reverse();
+      root.children[0].userData.rotationSpeed.z=dt;
+    }
+    api.scaledRows(actual.children,dt);sourceScaled(expected,dt);same(actual,expected);
+  }
+  assert.equal(api.diagnostics(actual.children).wasmCalls,2);
+});
 
 test('observable setters and duplicate children retain each per-axis update in source order',()=>{
   const {name}=axisExamples[0],run=axisReference[name];

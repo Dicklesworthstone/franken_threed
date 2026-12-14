@@ -6,7 +6,7 @@ import {matrixNumericPlatformIntact} from './matrix_multiply_adapter.mjs';
 import {isTransformChildren,isTransformNumeric} from './transform_batch_adapter.mjs';
 import {isNumericObject} from './numeric_objects.mjs';
 const host=globalThis,apply=Reflect.apply,descriptor=Object.getOwnPropertyDescriptor,prototype=Object.getPrototypeOf;
-const hasOwn=Object.hasOwn,freeze=Object.freeze,create=Object.create;
+const hasOwn=Object.hasOwn,freeze=Object.freeze,create=Object.create,isArray=Array.isArray;
 const get=WeakMap.prototype.get,set=WeakMap.prototype.set,has=WeakSet.prototype.has,add=WeakSet.prototype.add;
 const F64=Float64Array,U8=Uint8Array,WeakMapType=WeakMap;
 const decode=host.atob,charCode=String.prototype.charCodeAt,isInteger=Number.isSafeInteger;
@@ -51,7 +51,7 @@ export function isEulerUpdateData(object){return apply(has,dataObjects,[object])
 export function createEulerUpdatePlan(metadata){
   const token=freeze({}),operations=new F64(9);
   for(let i=0;i<9;i++)operations[i]=metadata.operations[i];
-  apply(set,plans,[token,{boundField:metadata.boundField,childrenBound:metadata.childrenBound===true,
+  apply(set,plans,[token,{direct:data(metadata,'direct')===true,boundField:metadata.boundField,childrenBound:metadata.childrenBound===true,
     path:freeze(metadata.path),scales:freeze(metadata.scales),constants:freeze(data(metadata,'constants')),operations}]);
   return token;
 }
@@ -106,8 +106,8 @@ function method(object,key,proof){
 }
 function input(group,bound,plan,scale,start){
   if(typeof scale!=='number')return null;
-  const root=lookup(owners,group),children=data(group,'children');
-  if(!root || !isTransformChildren(children))return null;
+  const children=plan.direct?group:data(group,'children');
+  if(!plan.direct && !isTransformChildren(children))return null;
   let count;
   if(plan.childrenBound)count=data(children,'length');
   else if(plan.boundField===null)count=bound;
@@ -116,6 +116,11 @@ function input(group,bound,plan,scale,start){
     count=data(bound,plan.boundField);
   }
   if(!isInteger(count) || count<start || count>data(children,'length'))return null;
+  if(count===start)return {count:0};
+  // A direct list has no parent to provide the kernel. Use its first
+  // witnessed object and check every row against that same registration.
+  const root=lookup(owners,plan.direct?data(children,0):group);
+  if(!root)return null;
   const total=count,remaining=total-start;
   count=remaining>root.record.maxRows?root.record.maxRows:remaining;
   const {stride}=root.record;
@@ -181,12 +186,13 @@ function kernel(record){
 // Return -1 on completion, otherwise the first iteration still owned by the
 // source loop. A runtime failure can occur after earlier chunks have committed.
 export function tryEulerUpdateLoop(group,bound,token,scale){
-  if(!lookup(owners,group))return 0;
+  const plan=lookup(plans,token);
+  if(plan?.direct ? !(isTransformChildren(group) || (isEulerUpdateData(group) && isArray(group))) :
+    !lookup(owners,group))return 0;
   let stats=lookup(statistics,group);
   if(!stats){stats={wasmCalls:0,objects:0,fallbackCalls:0,lastFailure:null};apply(set,statistics,[group,stats]);}
   let start=0;
   const fallback=reason=>{stats.fallbackCalls++;stats.lastFailure=reason;return start;};
-  const plan=lookup(plans,token);
   if(!plan || !platform())return fallback('EULER_UPDATE_PLATFORM');
   for(;;){
     let prepared,runtime;
