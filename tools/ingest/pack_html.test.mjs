@@ -408,6 +408,41 @@ test("same-byte modules and query/fragment variants remain distinct identities",
   assert.equal(new Set(Object.values(mapOf(f.html))).size, 5);
 });
 
+test("packed imports distinguish encoded filenames, query and fragment delimiters, and empty suffixes", async () => {
+  const f = fixture({});
+  const outputFiles = new Map([
+    ["index.html", '<script type="module" src="entry.mjs"></script>'],
+    ["entry.mjs", `import './m.mjs'; import './m.mjs?'; import './m.mjs#';
+      import './m.mjs?x.mjs'; import './m.mjs%3Fx.mjs'; import './m.mjs#x.mjs'; import './m.mjs%23x.mjs';
+      import './sub/../m.mjs';`],
+    ["m.mjs", 'export default "regular";'],
+    ["m.mjs?x.mjs", 'export default "question";'],
+    ["m.mjs#x.mjs", 'export default "hash";'],
+  ]);
+  const result = packHtml(f.entry, f.out, {outputFiles});
+  const html = fs.readFileSync(f.out, "utf8"), imports = mapOf(html);
+  assert.equal(result.moduleCount, 8);
+  assert.equal(Object.keys(imports).length, 8);
+  const source = dataText(/<script type="module" src="([^"]+)"/.exec(html)[1]);
+  const nodes = parse(source, {sourceType: "module", ecmaVersion: "latest"}).body;
+  const modules = await Promise.all(nodes.map(node => import(imports[node.source.value])));
+  assert.deepEqual(modules.map(m => m.default),
+    ["regular", "regular", "regular", "regular", "question", "regular", "hash", "regular"]);
+  assert.equal(new Set(modules).size, 7);
+  assert.equal(modules[0], modules.at(-1));
+});
+
+test("a matching external URL cannot capture the inline module's identity", async () => {
+  const {html, result} = build({
+    "index.html": '<base href="./app.mjs"><script type="module">import {other} from "./app.mjs#f3d-inline-0";export default other;</script>',
+    "app.mjs": "export const other=42;",
+  });
+  assert.equal(result.moduleCount, 2);
+  const source = dataText(/<script type="module" src="([^"]+)"/.exec(html)[1]);
+  const [node] = parse(source, {sourceType: "module", ecmaVersion: "latest"}).body;
+  assert.equal((await import(mapOf(html)[node.source.value])).other, 42);
+});
+
 test("resolves source import-map scopes and aliases before assigning embedded identities", () => {
   const f = build({
     "index.html": `<script type="importmap">{"imports":{"shared":"./shared.mjs"},"scopes":{"./nested/":{"shared":"./special.mjs"}}}</script><script type="module" src="entry.mjs"></script>`,
@@ -812,6 +847,38 @@ test("output collisions and packing limits never overwrite or partially publish"
   fs.writeFileSync(f.out, "existing");
   assert.throws(() => packHtml(f.entry, f.out), { code: "OUTPUT_EXISTS" });
   assert.equal(fs.readFileSync(f.out, "utf8"), "existing");
+});
+
+test("a directory alias preserves packed bytes and distinct module URLs without admitting escaping bases", () => {
+  const files = {
+    "index.html": '<base href="./assets/page.html?edition=1#view"><script type="module" src="app.mjs"></script>',
+    "assets/app.mjs": "import './side.mjs?v=1'; import './side.mjs?v=2'; import './side.mjs?v=2#extra';",
+    "assets/side.mjs": "export const value = {};",
+  };
+  const f = fixture(files), physical = fs.realpathSync(f.root), other = fixture({});
+  const alias = path.join(other.root, "published");
+  fs.symlinkSync(physical, alias, "dir");
+  const packed = (dir, name, options) => {
+    const out = path.join(other.root, name + ".html");
+    const result = packHtml(path.join(dir, "index.html"), out, options);
+    assert.equal(result.moduleCount, 4);
+    return fs.readFileSync(out, "utf8");
+  };
+  const original = packed(physical, "direct");
+  assert.equal(packed(alias, "alias"), original);
+  assert.equal(packed(physical, "mixed", {rootDir: alias}), original);
+  const virtual = path.join(other.root, "unwritten");
+  const outputFiles = new Map(Object.entries(files));
+  assert.equal(packed(virtual, "memory", {outputFiles}), original);
+  assert.equal(fs.existsSync(virtual), false);
+  outputFiles.set("index.html", '<base href="../">');
+  assert.throws(() => packHtml(path.join(virtual, "index.html"), other.out, {outputFiles}),
+    {code: "F3D_DOCUMENT_ROOT_ESCAPE"});
+  fs.mkdirSync(path.join(other.root, "outside"));
+  fs.symlinkSync(path.join(other.root, "outside"), path.join(physical, "outside"), "dir");
+  fs.writeFileSync(path.join(physical, "bad.html"), '<base href="./outside/missing/">', {flag: "wx"});
+  assert.throws(() => packHtml(path.join(alias, "bad.html"), other.out), {code: "F3D_DOCUMENT_ROOT_ESCAPE"});
+  assert.equal(fs.existsSync(other.out), false);
 });
 
 test("same logical application in two directories has byte-identical output", () => {

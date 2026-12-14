@@ -325,6 +325,10 @@ export function packHtml(
     destination = path.resolve(outputPath),
     logicalRoot = path.resolve(rootDir),
     root = outputFiles ? logicalRoot : fs.realpathSync(rootDir);
+  // A URL resolved against the entry keeps its spelling (e.g. /var on
+  // macOS). Use one coordinate system for module keys across the whole graph.
+  const urlRoot = within(logicalRoot, entry) ? logicalRoot : root;
+  const rootPrefix = pathToFileURL(urlRoot.endsWith(path.sep) ? urlRoot : urlRoot + path.sep).href;
   if (documentBaseRoot) documentRelativePath(entry, documentBaseRoot);
   try {
     fs.lstatSync(destination);
@@ -482,7 +486,14 @@ export function packHtml(
           fail("BASE_URL", "External base URLs require the normal networked build");
         // A base need not name an existing file, but its existing ancestors
         // cannot escape either the declared origin or the file-read boundary.
-        documentRelativePath(resolved, root);
+        const baseFile = fileURLToPath(resolved);
+        if (outputFiles) {
+          // Virtual entries exist only in the build map, including when
+          // the destination directory has not been created yet.
+          if (!within(logicalRoot, baseFile)) fail("F3D_DOCUMENT_ROOT_ESCAPE", "Base escapes application root");
+        } else {
+          documentRelativePath(resolved, within(logicalRoot, baseFile) ? logicalRoot : root);
+        }
         if (documentBaseRoot) documentRelativePath(resolved, documentBaseRoot);
         base = resolved.href;
         baseSeen = true;
@@ -605,13 +616,9 @@ export function packHtml(
       ? local(specifier, from) : null,
   });
   function keyFor(url) {
-    const value = new URL(url);
-    const logical =
-      value.protocol === "file:"
-        ? path.relative(root, fileURLToPath(value)).split(path.sep).join("/") +
-          value.search +
-          value.hash
-        : url;
+    // Strip only the deployment prefix. Decoding a filename first would
+    // confuse %3F and %23 with URL delimiters and merge distinct imports.
+    const logical = url.startsWith(rootPrefix) ? url.slice(rootPrefix.length) : url;
     return "f3d-packed/" + digest(logical);
   }
   // Workers have their own module map, NOT the document's import map. Resolve
@@ -1502,13 +1509,15 @@ export function packHtml(
     return edits(source, replacements);
   }
   function moduleFor(url, inline = null, kind = "javascript", referrer = url) {
-    const identity = JSON.stringify([kind, url]);
+    // A real import can name the same fragment we assign to an inline script.
+    const identityKind = inline === null ? kind : "inline";
+    const identity = JSON.stringify([identityKind, url]);
     if (modules.has(identity)) return modules.get(identity);
     if (modules.size >= maxFiles) fail("PACK_LIMIT", "Module identity count exceeds packing limit");
     if (url.startsWith("data:"))
       fail("DATA_MODULE", "Pre-encoded module sources require the normal build");
     const record = {
-      key: keyFor(url) + (kind === "javascript" ? "" : `/${kind}`),
+      key: keyFor(url) + (identityKind === "javascript" ? "" : `/${identityKind}`),
       source: null,
       original: inline === null ? read(url) : Buffer.from(inline),
       mime: inline === null ? moduleMime(url) : "text/javascript",
