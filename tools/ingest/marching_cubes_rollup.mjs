@@ -153,7 +153,8 @@ export function marchingCubesRollupPlugin(options={}) {
           if(tangents.changed){edits.push(...tangents.edits);headers.push(tangents.header);tail+=tangents.tail;}
         }
         if(kernelEnabled('geometryBounds') && (normalCandidate || code.includes('class Box3') || code.includes('class InterleavedBuffer'))) {
-          const bounds=specializeGeometryBounds(code,{...sources,runtimeModule:BOUNDS,objectsModule:OBJECTS,maxMemoryPages,maxIterations});
+          const bounds=specializeGeometryBounds(code,{...sources,runtimeModule:BOUNDS,objectsModule:OBJECTS,maxMemoryPages,maxIterations,
+            boxBoundsOnly:enabledKernels?.has('boxBoundsOnly'),ordinaryRadiusOnly:enabledKernels?.has('ordinaryRadiusOnly')});
           if(bounds.report)boundsReports.push({id,...bounds.report});
           if(bounds.changed){edits.push(...bounds.edits);headers.push(bounds.header);tail+=bounds.tail;}
         }

@@ -12,8 +12,9 @@ export function geometryBoundsSourceRole(source) {
   return ['core','vector','attributes','interleaved-attributes','geometry'].includes(role)?role:null;
 }
 export function specializeGeometryBounds(source,{runtimeModule,objectsModule,vectorSource,attributeSource,mathUtilsSource,
-  maxMemoryPages=2048,maxIterations=100000000}={}) {
-  const role=geometryBoundsSourceRole(source);if(!role)return {changed:false,edits:[],header:'',tail:''};
+  boxBoundsOnly=false,ordinaryRadiusOnly=false,maxMemoryPages=2048,maxIterations=100000000}={}) {
+  const role=geometryBoundsSourceRole(source);
+  if(!role || (boxBoundsOnly && role==='geometry'))return {changed:false,edits:[],header:'',tail:''};
   const classes=normalClasses(source),edits=[],headers=[],tails=[];
   const register=fresh(source,'class'),allocation=fresh(source,'allocation');
   if(role==='core'){vectorSource=source;attributeSource=source;mathUtilsSource=source;}
@@ -44,10 +45,14 @@ export function specializeGeometryBounds(source,{runtimeModule,objectsModule,vec
         source.slice(derived.span.start,derived.span.end)+'\n}'});
     tails.push(register+'("box",Box3);',token+'='+create+'('+serializeGeometryVariants(variants)+',()=>Math);');
     report.compiledMethods=['Box3.setFromBufferAttribute'];report.sourceDerived=true;
+    report.wasmVariants=variants.length;
     report.wasmBytes=variants.reduce((sum,variant)=>sum+Buffer.from(variant.base64,'base64').length,0);
   }
-  if(role==='geometry' || role==='core') {
+  if(!boxBoundsOnly && (role==='geometry' || role==='core')) {
     const derived=deriveGeometryRadiusKernels(source,vectorSource,attributeSource);
+    // Only replace loops we actually compile. Morph targets discovered at
+    // runtime still run their original radius reduction in source order.
+    if(ordinaryRadiusOnly)derived.scans=derived.scans.filter(scan=>scan.method==='radius');
     const variants=compileGeometryRadiusKernels(derived,{denormalizers:normalized?deriveAttributeDenormalizers(mathUtilsSource):null,maxMemoryPages,maxIterations});
     const create=fresh(source,'create_radius'),token=fresh(source,'radius_token'),attempt=fresh(source,'try_radius');
     headers.push('import {createGeometryBoundsDispatch as '+create+',tryGeometryRadiusBounds as '+attempt+'} from '+JSON.stringify(runtimeModule)+';var '+token+';');
@@ -60,6 +65,7 @@ export function specializeGeometryBounds(source,{runtimeModule,objectsModule,vec
     }
     tails.push(token+'='+create+'('+serializeGeometryVariants(variants)+',()=>Math);');
     report.compiledMethods.push('BufferGeometry.computeBoundingSphere');report.sourceDerived=true;
+    report.wasmVariants=(report.wasmVariants??0)+variants.length;
     report.wasmBytes=(report.wasmBytes??0)+variants.reduce((sum,variant)=>sum+Buffer.from(variant.base64,'base64').length,0);
   }
   return {changed:true,edits,header:headers.join('\n')+'\n',tail:'\n'+tails.join('\n')+'\n',report};

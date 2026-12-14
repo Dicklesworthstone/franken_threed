@@ -7,6 +7,14 @@ bounding boxes, sphere-center min/max scans, and ordinary or relative/absolute
 morph radius reductions. The surrounding geometry algorithms, center setup,
 morph selection and final `Math.sqrt` remain source JavaScript.
 
+Application builds select nine box variants for box scans, geometry centering,
+and object framing with `setFromObject` or `expandByObject`. Raycaster and
+frustum queries can also compute a missing sphere, so they select nine more
+ordinary radius variants. Morph radius scans in this mode keep their r186
+JavaScript loop. An explicit `computeBoundingSphere` or bounds adapter request
+anywhere in the graph selects all 99 variants. The source still decides when
+to populate, reuse or recompute bounds.
+
 The compiler verifies exact r186 source identities and derives the kernel from
 the original `Box3`, `BufferGeometry`, `Vector3`, `BufferAttribute` and `MathUtils.denormalize` operations. Source and
 `three.core.js` imports use the same existing numeric runtime and build option;

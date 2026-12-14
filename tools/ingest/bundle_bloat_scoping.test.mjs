@@ -8,7 +8,7 @@ import { pathToFileURL } from "node:url";
 import { buildApplication, inferReachableLibraryKernels } from "./build_application.mjs";
 import { numericApplicationSettings } from "./numeric_specialization.mjs";
 import { numericKernelRollupPlugin } from "./numeric_rollup.mjs";
-import { marchingCubesRollupPlugin } from "./marching_cubes_rollup.mjs";
+import { marchingCubesRollupPlugin, numericRuntimeModules } from "./marching_cubes_rollup.mjs";
 
 test("numeric graph and emitted ESM share private adapters without admitting unknown IDs", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "f3d-kernel-graph-"));
@@ -279,6 +279,8 @@ test("centering XYZ data discovers both indirect kernels without adapter imports
   });
   const families = built.numericSpecialization.libraryKernels;
   assert.equal(families.geometryBounds.compiledModules, 1);
+  assert.deepEqual(families.geometryBounds.modules.flatMap(m => m.compiledMethods), ["Box3.setFromBufferAttribute"]);
+  assert.equal(families.geometryBounds.modules.find(m => m.compiledMethods.length).wasmVariants, 9);
   assert.equal(families.geometryTransforms.compiledModules, 1);
   assert.equal(families.geometryTransforms.modules.find(m => m.compiledMethods.length).wasmVariants, 119);
   const api = await import(pathToFileURL(path.join(built.outDir, built.entryFiles[0])));
@@ -307,13 +309,79 @@ test("centering XYZ data discovers both indirect kernels without adapter imports
   }
 });
 
-test("direct Box3 scans select only bounds, while comments and center properties select neither", () => {
-  const id = "file:///app.mjs";
-  const discover = code => inferReachableLibraryKernels({modules: {[id]: {}}}, "/app.mjs", {read: () => ({code})});
-  const box = discover("box['setFromBufferAttribute'](attribute)");
-  assert.equal(box.has("geometryBounds"), true);
-  assert.equal(box.has("geometryTransforms"), false);
-  const plain = discover("/* geometry.center(); */ const label = 'box.setFromBufferAttribute(a)'; sprite.center.set(1, 2);");
+test("scene framing and picking only scan uncached bounds and preserve r186 hit results", async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "f3d-picking-"));
+  const entry = path.join(dir, "entry.mjs");
+  const upstream = new URL("../../upstream/three.js/", import.meta.url);
+  const scene = `
+    const mesh = new T.Mesh(new T.BoxGeometry(2, 4, 1));
+    mesh.position.set(3, 2, -4);
+    const ray = new T.Raycaster(new T.Vector3(3.2, 2, 0), new T.Vector3(0, 0, -1));
+    export const geometry = mesh.geometry;
+    export function query(precise) {
+      const box = new T.Box3().setFromObject(mesh, precise);
+      const hits = ray.intersectObjects([mesh]);
+      return [box.min.toArray(), box.max.toArray(), geometry.boundingSphere.center.toArray(),
+        geometry.boundingSphere.radius, hits.map(h => [h.distance, h.point.toArray(), h.faceIndex])];
+    }`;
+  const oracle = path.join(dir, "oracle.mjs");
+  fs.writeFileSync(oracle, `import * as T from "${new URL("build/three.core.js", upstream)}"; ${scene}`);
+  fs.writeFileSync(entry, `import * as T from "three"; ${scene}`);
+  const built = await buildApplication(entry, path.join(dir, "out"), {
+    specializeNumeric: true, packageRootUrl: upstream.href,
+  });
+  const report = built.numericSpecialization.libraryKernels.geometryBounds;
+  assert.equal(report.compiledModules, 1);
+  assert.equal(report.modules.find(m => m.compiledMethods.length).wasmVariants, 18);
+  const calls = observeGeometryKernels(t, "pinned ");
+  const expected = await import(pathToFileURL(oracle));
+  const actual = await import(pathToFileURL(path.join(built.outDir, built.entryFiles[0])));
+  const box = "Box3.setFromBufferAttribute", radius = "BufferGeometry.computeBoundingSphere radius";
+  function compare(precise, scans) {
+    calls.length = 0;
+    const result = actual.query(precise);
+    assert.deepEqual(result, expected.query(precise));
+    assert.ok(result[4].length > 0);
+    assert.deepEqual(calls.filter(name => /^(Box3|BufferGeometry)\./.test(name)), scans);
+  }
+  compare(false, [box, box, radius]);
+  compare(false, []);
+  for (const {geometry: g} of [actual, expected]) {
+    g.boundingBox = g.boundingSphere = null;
+    g.attributes.position.setX(0, 2);
+    g.morphAttributes.position = [g.attributes.position.clone().setXYZ(1, 19, -5, 10)];
+  }
+  compare(true, [box, box, radius]);
+  for (const {geometry: g} of [actual, expected]) {
+    const p = g.attributes.position, getX = p.getX;
+    p.getX = function(i) { return getX.call(this, i) + .1; };
+    g.boundingSphere = null;
+  }
+  compare(false, [box, box]);
+});
+
+test("box, picking and explicit sphere scans select increasingly broad bounds kernels in either order", () => {
+  for (const source of ["box['setFromBufferAttribute'](a)", "box.setFromObject(obj)", "box.expandByObject(obj)",
+    "g.computeBoundingBox()", "const scan = g.computeBoundingBox.bind(g)"]) {
+    const box = discover(source);
+    assert.ok(box.has("geometryBounds") && box.has("boxBoundsOnly"));
+    assert.equal(box.has("geometryTransforms"), false);
+    for (const pick of ["ray.intersectObject(obj)", "ray.intersectObjects(objects)", "frustum.intersectsObject(obj)"]) {
+      for (const pair of [[source, pick], [pick, source]]) {
+        const hit = discover(...pair);
+        assert.ok(hit.has("ordinaryRadiusOnly") && !hit.has("boxBoundsOnly"));
+      }
+    }
+  }
+  const calls = "new Box3().setFromObject(obj); mesh.intersectsFrustum(frustum);";
+  const direct = "g.computeBoundingSphere()";
+  const adapter = numericRuntimeModules.graphUrl("\0f3d-geometry-bounds-adapter");
+  const modules = {"file:///app.mjs": {}, [adapter]: {}};
+  for (const full of [discover(direct, calls), discover(calls, direct),
+    inferReachableLibraryKernels({modules}, "/app.mjs", {read: () => ({code: calls})})]) {
+    assert.ok(full.has("geometryBounds") && !full.has("boxBoundsOnly") && !full.has("ordinaryRadiusOnly"));
+  }
+  const plain = discover("/* g.center(); ray.intersectObject(g); */ const label = 'box.setFromObject(obj)'; sprite.center.set(1, 2);");
   assert.equal(plain.has("geometryBounds"), false);
   assert.equal(plain.has("geometryTransforms"), false);
 });

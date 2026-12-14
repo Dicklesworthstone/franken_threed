@@ -2194,7 +2194,7 @@ const LIBRARY_KERNEL_TRIGGERS = [
   ["marchingCubes", /\b(?:MarchingCubes|addBall)\b/],
   ["geometryNormals", /\b(?:computeVertexNormals|normalizeNormals)\b/],
   ["geometryTangents", /\bcomputeTangents\b/],
-  ["geometryBounds", /\b(?:computeBoundingBox|computeBoundingSphere)\b/],
+  ["geometryBounds", /\bcomputeBoundingSphere\b/],
   ["geometryTransforms", /\b(?:applyMatrix[34]|applyNormalMatrix|transformDirection|applyQuaternion|BufferGeometryUtils|mergeGeometries)\b/],
   ["instancedMatrixUpdates", /\b(?:InstancedMesh|setMatrixAt|instanceMatrix)\b/],
   ["skeletonUpdates", /\b(?:Skeleton|SkinnedMesh|Bone|GLTFLoader|FBXLoader|ColladaLoader)\b/],
@@ -2217,6 +2217,7 @@ export function inferReachableLibraryKernels(graph, entryAbs, moduleSources, doc
     "quaternionFlat",
   ]);
   let constructedNormals = false, indirectTransforms = false;
+  let boxScan = false, radiusScan = false;
   const inline = new Map();
   if (/\.html?$/.test(entryAbs)) {
     const entryUrl = pathToFileURL(entryAbs).href;
@@ -2245,7 +2246,7 @@ export function inferReachableLibraryKernels(graph, entryAbs, moduleSources, doc
     // attributes. XYZLoader documents this call even when the app never makes
     // it, so don't ship both families on the strength of a comment.
     const checkBounds = (!enabled.has("geometryBounds") || !enabled.has("geometryTransforms")) &&
-      /\b(?:center|setFromBufferAttribute)\b/.test(source);
+      /\b(?:center|computeBoundingBox|setFromBufferAttribute|setFromObject|expandByObject|intersectObjects?|intersectsObject|intersectsFrustum)\b/.test(source);
     const checkNormals = !constructedNormals && !enabled.has("geometryNormals") && source.includes("new") &&
       NORMAL_CONSTRUCTORS.some(name => source.includes(name));
     const checkTransforms = !control && !indirectTransforms && !enabled.has("geometryTransforms") &&
@@ -2280,6 +2281,10 @@ export function inferReachableLibraryKernels(graph, entryAbs, moduleSources, doc
       VariableDeclarator({id, init}) {
         if (id.type === "Identifier" && geometries.has(init)) geometryNames.add(id.name);
       },
+      MemberExpression(node) {
+        // Preserve discovery when the public method is passed to a helper.
+        if (member(node) === "computeBoundingBox") boxScan = true;
+      },
       CallExpression({callee, arguments: args}) {
         if (callee.type !== "MemberExpression") return;
         const method = member(callee), owner = callee.object;
@@ -2290,15 +2295,22 @@ export function inferReachableLibraryKernels(graph, entryAbs, moduleSources, doc
               (owner.type === "MemberExpression" && member(owner) === "geometry"))) {
           indirectTransforms = true;
         }
-        if (method === "setFromBufferAttribute") enabled.add("geometryBounds");
+        if (method === "setFromBufferAttribute" || method === "setFromObject" || method === "expandByObject") boxScan = true;
+        // r186 frustum and ray tests lazily populate missing geometry spheres.
+        if (method === "intersectObject" || method === "intersectObjects" ||
+            method === "intersectsObject" || method === "intersectsFrustum") radiusScan = true;
         if (method === "center" && !args.length) {
-          enabled.add("geometryBounds");
+          boxScan = true;
           enabled.add("geometryTransforms");
         }
       },
     });
   }
   // A direct request in ANY module, including an adapter import, wins.
+  if ((boxScan || radiusScan) && !enabled.has("geometryBounds")) {
+    enabled.add("geometryBounds");
+    enabled.add(radiusScan ? "ordinaryRadiusOnly" : "boxBoundsOnly");
+  }
   if (constructedNormals && !enabled.has("geometryNormals")) {
     enabled.add("geometryNormals");
     enabled.add("constructorNormalsOnly");
