@@ -352,6 +352,28 @@ test('the complete application build wires the ball batch through generic numeri
   assert.equal(observedStats.fieldKernels.addBall.fallbackCalls,0);
   assert.equal(observedStats.fieldKernels.addPlaneZ.wasmCalls,1);
 
+  // The occupied Z slabs alone require 592512 bytes including ten
+  // argument tuples. The first and last partial rows bring this below 9 pages.
+  const edge=module.create(34),control=expected.create(34);
+  module.select(edge,'multiColors');expected.select(control,'multiColors');
+  for(const time of [0,.25,.375,.5]){
+    module.update(edge,time,10);expected.update(control,time,10);
+    equal(edge.effect,control.effect);
+  }
+  const bounded=module.diagnostics(edge.effect);
+  assert.equal(bounded.ballLoops.wasmCalls,4,bounded.ballLoops.lastFailure);
+  assert.equal(bounded.ballLoops.fallbackCalls,0);
+  assert.equal(bounded.fieldKernels.addBall?.wasmCalls??0,0);
+  assert.ok(bounded.ballLoops.kernel.memoryBytes<=9*65536);
+  // Restoring the wall forces a larger field starting at zero. A refusal
+  // still leaves the original public methods responsible for every store.
+  module.update(edge,.5,10,false,true);expected.update(control,.5,10,false,true);
+  equal(edge.effect,control.effect);
+  const wall=module.diagnostics(edge.effect);
+  assert.equal(wall.ballLoops.fallbackCalls,1);
+  assert.equal(wall.fieldKernels.addBall.wasmCalls,10);
+  assert.equal(wall.fieldKernels.addPlaneX.wasmCalls,1);
+
   // H2's initial resolution and floor. The dense inputs fit nine pages
   // by themselves, but leave too little space for the emitted vertices.
   const scene=module.create(28),source=expected.create(28);

@@ -118,6 +118,12 @@ use this path, including ordinary re-exports of the genuine color-management
 object. Default colors and witnessed Color palettes keep their numeric values,
 public arrays and synchronous publication behavior.
 
+The batch copies the union of the balls' Z slices. When the full field,
+palette and argument records exceed the configured heap, it also bounds the
+first and last slice by the rows and columns the loop can reach. Planes extend
+only the field span. An oversized batch returns to the original sequence of
+public calls before any field or color changes are visible.
+
 The compiler records the pinned `ColorManagement` object at its literal
 allocation and checks the actual live imported binding before each batch. Color
 registration defers that import read until invocation, preserving legal module

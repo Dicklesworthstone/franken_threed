@@ -455,31 +455,43 @@ function ballInput(owner,object,palette,planes,planeCount) {
 // Each addBall only visits slices in its source-clamped [min_z, max_z).
 // Use the union of those slabs as the copy window. Planes never read colors.
 // Any active plane keeps the field origin at zero for its source indices.
-function ballWindows(input, balls, count, planes, planeCount) {
+function ballWindows(input, balls, count, planes, planeCount, budget) {
   const {size,size2}=input;
   const abs=ballMath.get('abs'),sqrt=ballMath.get('sqrt'),floor=ballMath.get('floor');
-  let first=size,last=0;
+  const points=size*size2,trim=points*16+count*64+planeCount*24>budget;
+  let first=points,last=0;
   for(let i=0;i<count*8;i+=8){
     const radius=size*sqrt(abs(balls[i+3])/balls[i+4]),z=balls[i+2]*size;
     const lo=floor(z-radius),hi=floor(z+radius);
-    const start=lo<1?1:lo,end=hi>size-1?size-1:hi;
-    if(start<end){
-      if(start<first)first=start;
-      if(end>last)last=end;
+    let start=(lo<1?1:lo)*size2,end=(hi>size-1?size-1:hi)*size2;
+    if(!(start<end)||(start>=first&&end<=last))continue;
+    // Only resolve X/Y bounds when memory is tight and this ball could
+    // extend the union. Intermediate slices stay contiguous in source order.
+    if(trim){
+      const x=balls[i]*size,y=balls[i+1]*size;
+      const left=floor(x-radius),right=floor(x+radius),top=floor(y-radius),bottom=floor(y+radius);
+      const x0=left<1?1:left,x1=right>size-1?size-1:right;
+      const y0=top<1?1:top,y1=bottom>size-1?size-1:bottom;
+      if(!(x0<x1&&y0<y1))continue;
+      start+=y0*size+x0;
+      end=end-size2+(y1-1)*size+x1;
     }
+    if(start<first)first=start;
+    if(end>last)last=end;
   }
   if(last===0)first=0;
-  const paletteBase=3*first*size2,fieldBase=planeCount?0:first*size2;
+  const paletteBase=3*first,fieldBase=planeCount?0:first;
   let fieldEnd=last;
   for(let i=0;i<planeCount*3;i+=3){
-    if(planes[i]!==2){fieldEnd=size;break;}
+    if(planes[i]!==2){fieldEnd=points;break;}
     // The Z-plane visits every integer slice below dist, capped at size.
     const dist=size*sqrt(planes[i+1]/planes[i+2]);
-    if(dist>fieldEnd)fieldEnd=dist>=size?size:-floor(-dist);
+    const end=dist>=size?points:-floor(-dist)*size2;
+    if(end>fieldEnd)fieldEnd=end;
   }
   return {
-    field:numericF32Window(input.field,fieldBase,fieldEnd*size2),
-    palette:numericF32Window(input.palette,paletteBase,3*last*size2),
+    field:numericF32Window(input.field,fieldBase,fieldEnd),
+    palette:numericF32Window(input.palette,paletteBase,3*last),
     fieldBase,paletteBase
   };
 }
@@ -521,7 +533,7 @@ export function tryMarchingCubesBallLoop(token,object,values,palette) {
     if(!initialized&&!(input=ballInput(owner,object,palette,planes,planeCount)))return fallback('MARCHING_CUBES_BALL_GUARD');
     const balls=new F64(count*8);
     if(!recipe.prepare(balls,values,input.colors,input.colorCount))return fallback('MARCHING_CUBES_BALL_PREPARATION');
-    const windows=ballWindows(input,balls,count,planes,planeCount);
+    const windows=ballWindows(input,balls,count,planes,planeCount,owner.record.byteBudget);
     kernel.run(windows.field,windows.palette,input.size,input.size2,balls,count,planes,windows.fieldBase,windows.paletteBase);
   }catch{return fallback(kernel?.diagnostics.lastGuardFailure??'MARCHING_CUBES_BALL_EXECUTION');}
   // Publication is complete; no fallback or source callbacks occur below.
