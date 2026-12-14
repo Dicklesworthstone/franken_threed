@@ -196,6 +196,10 @@ export function tryEulerUpdateLoop(group,bound,token,scale){
       runtime=kernel(prepared.record);if(!runtime)return fallback(prepared.record.failure);
       if(!platform())return fallback('EULER_UPDATE_PLATFORM');
       if(!initialized && !(prepared=input(group,bound,plan,scale,start)))return fallback('EULER_UPDATE_GUARD');
+      // One generated iteration per child. Check split loops before the first
+      // publication, since each resident call gets a fresh Wasm counter.
+      if(start===0 && prepared.total>prepared.count && prepared.total>runtime.manifest.maxIterations)
+        return fallback('EULER_UPDATE_ITERATION_LIMIT');
       if(prepared.workspace)prepared.workspace.run(prepared.count);
       else runtime.run(prepared.state,plan.operations,prepared.count);
     }catch{return fallback(runtime?.diagnostics.lastGuardFailure??'EULER_UPDATE_EXECUTION');}

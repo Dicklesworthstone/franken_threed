@@ -201,6 +201,21 @@ test('H1 rows beyond the memory limit run in order across shared workspaces',()=
   }
 });
 
+test('H1 keeps one iteration budget across pages before publishing any objects',async()=>{
+  const {api}=await fixture({maxMemoryPages:1,maxIterations:4000});
+  const f=pair(api,4001);
+  advance(f);
+  assert.deepEqual(api.diagnostics(f.actual),{
+    wasmCalls:0,objects:0,fallbackCalls:1,lastFailure:'EULER_UPDATE_ITERATION_LIMIT',
+  });
+  advance(f,4000);
+  assert.deepEqual(api.diagnostics(f.actual),{wasmCalls:4,objects:4000,fallbackCalls:1,lastFailure:null});
+  advance(f);
+  assert.deepEqual(api.diagnostics(f.actual),{
+    wasmCalls:4,objects:4000,fallbackCalls:2,lastFailure:'EULER_UPDATE_ITERATION_LIMIT',
+  });
+});
+
 test('a late effect resumes the original suffix once, with the live control bound',()=>{
   const f=pair(compiled.api,fourPageRows+4),calls=[[],[]],expectedControl={count:f.actual.children.length};
   for(const [index,root] of [f.actual,f.expected].entries()){
