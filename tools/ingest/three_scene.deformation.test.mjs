@@ -6,13 +6,17 @@ import test from 'node:test';
 import fs from 'node:fs/promises';
 import {fixture,THREE,Scene,Camera,Mesh,MeshBasicMaterial,BufferAttribute,attr,deferred} from './fixtures/animation/three_deformation_fixture.mjs';
 const key='__f3d_animated_scene_test__';
-const data=s=>'data:text/javascript,'+encodeURIComponent(s);
+// The data URL has no directory. Resolve the production imports left after
+// the device overrides against the source modules' actual directory.
+const data=s=>'data:text/javascript,'+encodeURIComponent(s.replace(/from '(\.\/[\w-]+\.mjs)'/g,
+  (_,name)=>'from '+JSON.stringify(new URL(name,import.meta.url).href)));
 const core=data(`export const createGpuAnimationDeformer=(...a)=>globalThis.${key}.create(...a); export const updateGpuAnimationDeformers=a=>globalThis.${key}.update(a); export const createGpuAnimationDeformerCache=()=>({bytes:0});`);
 const deformation=data((await fs.readFile(new URL('./three_deformation.mjs',import.meta.url),'utf8'))
   .replace("'./animation_webgpu.mjs'",JSON.stringify(core))
   .replaceAll("'./three_deformation_binding.mjs'",JSON.stringify(new URL('./three_deformation_binding.mjs',import.meta.url).href)));
 const renderer=data(`export const createGpuAnimationRenderer=(...a)=>globalThis.${key}.renderer(...a);`);
-const geometry=data(`export const createGpuBufferGeometry=(...a)=>globalThis.${key}.geometry(...a);export const bufferGeometrySnapshot=g=>g.shape;
+const geometry=data(`export * from './gpu_buffer_geometry.mjs';
+export const createGpuBufferGeometry=(...a)=>globalThis.${key}.geometry(...a);export const bufferGeometrySnapshot=g=>g.shape;
 export const createGpuInstanceAttributes=()=>{throw Error('Unexpected instance');};export const instanceAttributesSnapshot=()=>{};export const inspectInstanceAttributes=()=>{};`);
 const textures=data(`export {createThreeTextureBindings} from ${JSON.stringify(new URL('./three_textures.mjs',import.meta.url).href)};
 export const createGpuThreeTextures=()=>{throw Error('Unexpected texture');};`);
