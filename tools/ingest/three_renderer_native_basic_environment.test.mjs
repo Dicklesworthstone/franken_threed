@@ -6,6 +6,7 @@ import * as T from '../../upstream/three.js/build/three.webgpu.js';
 import SourceRenderObject from '../../upstream/three.js/src/renderers/common/RenderObject.js';
 import SourceRenderObjects from '../../upstream/three.js/src/renderers/common/RenderObjects.js';
 import SourceNodeManager from '../../upstream/three.js/src/renderers/common/nodes/NodeManager.js';
+import SourceTextureUtils from '../../upstream/three.js/src/renderers/webgpu/utils/WebGPUTextureUtils.js';
 import {createThreeNodePrograms} from './three_node_program.mjs';
 import {createWebGPURendererClass} from './three_renderer.mjs';
 import {geometryDevice} from './fixtures/gpu_geometry_device.mjs';
@@ -84,7 +85,7 @@ function sourceCache(t, f) {
   t.after(() => source.dispose());
   return (object = f.object, material = object.material) => {
     const owner = source.get(object, material, f.scene, f.camera, lights, renderContext, null);
-    return {owner, state: owner.getNodeBuilderState()};
+    return {owner, state: owner.getNodeBuilderState(), nodes};
   };
 }
 function assertSourceProgram(descriptor, reference) {
@@ -112,7 +113,17 @@ test(`${Material.name} keeps exact source ${refract ? 'refraction' : 'reflection
   // with a null texture on that retained sampler throws on the native path.
   assert.equal(source().state, initial.state);
   assert.equal(f.compile(), descriptor);
-  assert.throws(() => f.programs.captureDraw(descriptor, {...f.context, renderId: 2}), TypeError);
+  const sampler = initial.owner.getBindings().flatMap(group => group.bindings).find(binding => binding.isSampler);
+  initial.nodes.updateForRender(initial.owner);
+  sampler.update();
+  assert.equal(sampler.texture, null);
+  const utils = new SourceTextureUtils(f.renderer.backend);
+  assert.throws(() => utils.updateSampler(sampler), sourceError => {
+    assert.ok(sourceError instanceof TypeError);
+    assert.throws(() => f.programs.captureDraw(descriptor, {...f.context, renderId: 2}),
+      {name: sourceError.name, message: sourceError.message});
+    return true;
+  });
   f.material.needsUpdate = true;
   const rebuilt = source(), removed = f.compile();
   assert.notEqual(rebuilt.state, initial.state);

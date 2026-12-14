@@ -2968,12 +2968,10 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     // capture uses the values produced by the actual NodeFrame update order;
     // a later application callback may already have edited the public map.
     const references = liveReferences ? state.textureReferences : null;
-    if (validate) {
-      checkMaterialMaps(state);
-      const filtering = state.materialVersion === state.material.version ? state.textureFiltering : null;
-      if (textureSignature(state.textureNodes, references, filtering, state.textureMappings) !== state.textureSignature)
-        fail('CHANGED', 'Native node texture layout, UV channel or binding aliases changed; compile the graph again');
-    }
+    if (validate) checkMaterialMaps(state);
+    // Resolve the sampler first, as r186 does. A removed material map
+    // can leave a live sampler whose texture is now null. Alias checks
+    // must not replace the source error with a UUID lookup failure.
     const textures = [];
     for (const [group, source] of state.bindings.entries()) for (const [binding, value] of source.bindings.entries())
       if (value.isSampledTexture || value.isSampler) {
@@ -2986,6 +2984,11 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
         store: value.store === true, access: value.store === true ? value.access : null,
         mipLevel: value.store === true ? value.mipLevel : 0}));
       }
+    if (validate) {
+      const filtering = state.materialVersion === state.material.version ? state.textureFiltering : null;
+      if (textureSignature(state.textureNodes, references, filtering, state.textureMappings) !== state.textureSignature)
+        fail('CHANGED', 'Native node texture layout, UV channel or binding aliases changed; compile the graph again');
+    }
     return Object.freeze(textures);
   }
   function readStorage(state) {
