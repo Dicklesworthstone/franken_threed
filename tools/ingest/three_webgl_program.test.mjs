@@ -155,4 +155,8 @@ test('program refresh forwards scene.environmentIntensity and flips 6-face Compr
   const refreshed = support.refresh(std, {envMap: cubeCompressed, environmentIntensity: 1.5});
   assert.equal(refreshed.envMapIntensity.value, 0.25);
   assert.equal(refreshed.envMapRotation.value.elements[0], -1, '6-face CompressedTexture cubemap applies WebGL envMapRotation X-flip');
+
+  // Custom ShaderMaterial envMapIntensity uniforms must never be clobbered by scene.environmentIntensity.
+  const customShader = new T.ShaderMaterial({uniforms: {envMapIntensity: {value: 0.77}}});
+  assert.equal(support.refresh(customShader, {environmentIntensity: 3.5}).envMapIntensity.value, 0.77);
 });

@@ -721,7 +721,7 @@ export function refreshWebGLMaterialUniforms(T, uniforms, material, ctx) {
     uniforms.directionalShadowMatrix.value = s.directionalShadowMatrix; uniforms.spotLightMatrix.value = s.spotLightMatrix;
     uniforms.spotLightMap.value = s.spotLightMap; uniforms.pointShadowMatrix.value = s.pointShadowMatrix;
   }
-  if (ctx.environmentIntensity !== undefined && uniforms.envMapIntensity) uniforms.envMapIntensity.value = ctx.environmentIntensity;
+  if (ctx.environmentIntensity !== undefined && (material.isMeshStandardMaterial || material.isMeshLambertMaterial || material.isMeshPhongMaterial) && !material.envMap && uniforms.envMapIntensity) uniforms.envMapIntensity.value = ctx.environmentIntensity;
   if (ctx.fog && material.fog === true) {
     ctx.fog.color.getRGB(uniforms.fogColor.value, ctx.unlitColorSpace ?? T.ColorManagement.workingColorSpace);
     if (ctx.fog.isFog) { uniforms.fogNear.value = ctx.fog.near; uniforms.fogFar.value = ctx.fog.far; }

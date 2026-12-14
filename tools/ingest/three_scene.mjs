@@ -920,15 +920,15 @@ export async function createGpuThreeScene(device,scene,{
     };
     walk(root);return out;
   }
-  function programEnvironment(m){
+  function programEnvironment(m,activeScene=scene){
     // WebGLRenderer.getProgram: environment for Lambert/Phong/Standard; PMREM unless
     // Lambert/Phong carry their own envMap. Admitted: raw cube reflection/refraction maps.
-    const environment=(m.isMeshLambertMaterial||m.isMeshPhongMaterial||m.isMeshStandardMaterial)?(scene.environment??null):null;
+    const environment=(m.isMeshLambertMaterial||m.isMeshPhongMaterial||m.isMeshStandardMaterial)?(activeScene?.environment??null):null;
     const usePMREM=m.isMeshStandardMaterial||(m.isMeshLambertMaterial&&!m.envMap)||(m.isMeshPhongMaterial&&!m.envMap);
     // ShaderMaterial: material.envMap when it defines one (WebGLBackground's box).
     const source=m.isShaderMaterial?(m.envMap??null):(m.envMap||environment);
     if(!source)return {envMap:null,envMapRotation:m.envMapRotation};
-    const envMapRotation=m.envMap?m.envMapRotation:scene.environmentRotation;
+    const envMapRotation=m.envMap?m.envMapRotation:activeScene?.environmentRotation;
     if(source.isF3DSceneEnvironment===true||source.isF3DPMREMSource===true)return {envMap:pmremPlaceholder(source),envMapRotation};
     if(usePMREM){
       // WebGLEnvironments.getPMREM: cube-UV target once the source is complete.
@@ -1096,9 +1096,9 @@ export async function createGpuThreeScene(device,scene,{
     if(programSupport.needsLights(m)&&shadows&&!programShadowMode)
       fail('PROGRAM_SHADOW','Programs receiving shadow-casting lights read the program shadow map');
     const epoch=trackMaterial(m);
-    const {envMap,envMapRotation}=programEnvironment(m);
-    const sides=!direct&&m.transparent&&m.side===three.DoubleSide&&!m.forceSinglePass?[three.BackSide,three.FrontSide]:[m.side];
     const activeScene=direct?(direct.scene??null):scene;
+    const {envMap,envMapRotation}=programEnvironment(m,activeScene);
+    const sides=!direct&&m.transparent&&m.side===three.DoubleSide&&!m.forceSinglePass?[three.BackSide,three.FrontSide]:[m.side];
     const fog=activeScene?.fog??null;
     const environmentIntensity=(m.isMeshStandardMaterial||m.isMeshLambertMaterial||m.isMeshPhongMaterial)&&!m.envMap&&activeScene?.environment?activeScene.environmentIntensity:undefined;
     return sides.map(side=>{
@@ -1109,7 +1109,8 @@ export async function createGpuThreeScene(device,scene,{
       const refreshOptions={fog,envMap,envMapRotation,environmentIntensity,...(m.transmission>0?{transmissionRenderTarget:transmissionTarget()}:{})};
       const previous=direct?.previous;
       const retained=previous&&previous.material===m&&previous.camera===direct.camera&&previous.version===m.version&&
-        previous.desc.program.key===compiled.key&&previous.desc.refreshOptions.environmentIntensity===environmentIntensity&&m.uniformsNeedUpdate!==true?previous:null;
+        previous.desc.program.key===compiled.key&&previous.desc.refreshOptions.environmentIntensity===environmentIntensity&&
+        previous.desc.refreshOptions.envMap===envMap&&previous.desc.refreshOptions.fog===fog&&m.uniformsNeedUpdate!==true?previous:null;
       const uniforms=retained?null:programSupport.refresh(m,refreshOptions);
       const sourceTextures=[],bindings=[],textureKey=[];
       const samplers=programSupport.objectSamplers?.(m,object)??null;

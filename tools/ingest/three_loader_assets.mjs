@@ -111,6 +111,7 @@ const BOOLEAN_OPTIONS = new Map([
   ["NRRDLoader", new Set(["segmentation"])],
 ]);
 const CUBE_URL_LOADERS = new Set(["CubeTextureLoader", "HDRCubeTextureLoader", "DDSLoader", "KTXLoader", "PVRLoader"]);
+const MD2_CHARACTER_HELPERS = new Set(["MD2Character", "MD2CharacterComplex"]);
 const TEXTURE_DATA_TYPES = new Set(["FloatType", "HalfFloatType", "UnsignedByteType"]);
 const DATA_TYPE_LOADERS = new Set(["IESLoader", "LUTCubeLoader", "LUT3dlLoader"]);
 const ADDON_FILES = new Map([["ThreeMFLoader", "3MFLoader.js"], ["Rhino3dmLoader", "3DMLoader.js"]]);
@@ -250,6 +251,7 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
   // Static imports, awaited namespaces and import().then callbacks share one
   // source-identity proof. Names and user-created objects never establish it.
   const loaderValues = new Map([...CORE_LOADERS, ...ADDON_SETTINGS.keys(), "LoadingManager"].map(loader => [loader, {loader}]));
+  const md2CharacterValues = new Map([...MD2_CHARACTER_HELPERS].map(name => [name, {md2Character: name}]));
   if (workerLoaders) loaderValues.set("Loader", {loader: "Loader"});
   const managerValue = {manager: true}, dataTypeValue = {textureDataType: true}, guiValue = {};
   const namespaces = new Map();
@@ -284,6 +286,9 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
       if (loader === installedAddon || resolved === root + "examples/jsm/Addons.js" ||
           resolved === root + `examples/jsm/loaders/${ADDON_FILES.get(loader) ?? loader + ".js"}`)
         members.set(loader, loaderValues.get(loader));
+    for (const name of MD2_CHARACTER_HELPERS)
+      if (resolved === root + "examples/jsm/Addons.js" || resolved === root + `examples/jsm/misc/${name}.js`)
+        members.set(name, md2CharacterValues.get(name));
     const value = members.size ? {members, managerNamespace: members.has("LoadingManager"),
       defaultNamespace: members.has("DefaultLoadingManager")} : null;
     namespaces.set(resolved, value);
@@ -362,11 +367,12 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
     } else if (node.type === "VariableDeclaration") {
       const parent = parents.at(-1);
       const forOf = parent?.type === "ForOfStatement" && parent.left === node ? parent : null;
+      const forIn = parent?.type === "ForInStatement" && parent.left === node ? parent : null;
       const forLoop = parent?.type === "ForStatement" && parent.init === node ? parent : null;
       for (const declaration of node.declarations) {
         const scope = containing(parents, parent => node.kind === "var"
           ? FUNCTION_TYPES.has(parent.type) || parent.type === "Program" : SCOPE_TYPES.has(parent.type));
-        bindPattern(scope, declaration.id, {kind: node.kind, init: declaration.init, declaration, forOf, forLoop});
+        bindPattern(scope, declaration.id, {kind: node.kind, init: declaration.init, declaration, forOf, forIn, forLoop});
       }
     } else if (FUNCTION_TYPES.has(node.type)) {
       for (let index = 0; index < node.params.length; index++)
@@ -1361,6 +1367,108 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
     }
     return filtered.length ? filtered : null;
   };
+  const isConfinedReadOnlyForInObject = binding => {
+    if (!binding || exported.has(binding) || binding.kind !== "const" || binding.projection?.length !== 0 ||
+        !plainObjectExpr(binding.init)) return false;
+    for (const ref of refs.get(binding) ?? []) {
+      const p = ref.parent, gp = ref.ancestors.at(-3);
+      if (identityObservation(p) || p?.type === "ForInStatement" && p.right === ref.node) continue;
+      if (p?.type === "MemberExpression" && p.object === ref.node && !p.optional) {
+        const staticName = memberName(p);
+        if (staticName !== null && isProtoKey(staticName)) return false;
+        const patternTarget = ["ArrayPattern", "RestElement"].includes(gp?.type) ||
+          gp?.type === "AssignmentPattern" && gp.left === p ||
+          gp?.type === "Property" && gp.value === p && ref.ancestors.at(-4)?.type === "ObjectPattern";
+        if (patternTarget ||
+            gp?.type === "AssignmentExpression" && gp.left === p ||
+            gp?.type === "UpdateExpression" && gp.argument === p ||
+            gp?.type === "UnaryExpression" && gp.operator === "delete" && gp.argument === p ||
+            gp?.type === "CallExpression" && gp.callee === p ||
+            gp?.type === "NewExpression" && gp.callee === p ||
+            gp?.type === "ForInStatement" && gp.left === p ||
+            gp?.type === "ForOfStatement" && gp.left === p) return false;
+        continue;
+      }
+      return false;
+    }
+    return true;
+  };
+  const forInKeyArrayValues = memberNode => {
+    if (sourceType !== "module" || directEval || memberNode?.type !== "MemberExpression" ||
+        memberNode.optional || !memberNode.computed || memberNode.object?.type !== "Identifier") return null;
+    const arrBinding = lookup(memberNode.object.name, memberNode.object);
+    if (!arrBinding || exported.has(arrBinding) || arrBinding.kind !== "const" || arrBinding.projection?.length !== 0 ||
+        arrBinding.init?.type !== "ArrayExpression" || arrBinding.init.elements.length !== 0) return null;
+    const keys = new Set();
+    let sawForInWrite = false;
+    for (const ref of refs.get(arrBinding) ?? []) {
+      const p = ref.parent, gp = ref.ancestors.at(-3);
+      if (identityObservation(p)) continue;
+      if (p?.type !== "MemberExpression" || p.object !== ref.node || p.optional) return null;
+      const patternTarget = ["ArrayPattern", "RestElement"].includes(gp?.type) ||
+        gp?.type === "AssignmentPattern" && gp.left === p ||
+        gp?.type === "Property" && gp.value === p && ref.ancestors.at(-4)?.type === "ObjectPattern";
+      if (patternTarget ||
+          gp?.type === "UpdateExpression" && gp.argument === p ||
+          gp?.type === "UnaryExpression" && gp.operator === "delete" && gp.argument === p ||
+          gp?.type === "CallExpression" && gp.callee === p ||
+          gp?.type === "NewExpression" && gp.callee === p ||
+          gp?.type === "ForInStatement" && gp.left === p ||
+          gp?.type === "ForOfStatement" && gp.left === p) return null;
+      if (!p.computed) {
+        if (memberName(p) !== "length" || gp?.type === "AssignmentExpression" && gp.left === p) return null;
+        continue;
+      }
+      if (gp?.type === "AssignmentExpression" && gp.left === p) {
+        if (gp.operator !== "=" || gp.right?.type !== "Identifier") return null;
+        const keyBinding = lookup(gp.right.name, gp.right);
+        const loop = keyBinding?.forIn;
+        const keyMutated = keyBinding && keyBinding.kind !== "const" && (refs.get(keyBinding) ?? []).some(kRef =>
+          kRef.parent?.type === "AssignmentExpression" && kRef.parent.left === kRef.node ||
+          kRef.parent?.type === "UpdateExpression" && kRef.parent.argument === kRef.node);
+        if (!loop || !ref.ancestors.includes(loop) || keyMutated ||
+            loop.right?.type !== "Identifier") return null;
+        const objBinding = lookup(loop.right.name, loop.right);
+        if (!isConfinedReadOnlyForInObject(objBinding)) return null;
+        for (const prop of objBinding.init.properties) {
+          keys.add(String(prop.key.name ?? prop.key.value));
+          if (keys.size > LIMIT) return null;
+        }
+        sawForInWrite = true;
+        continue;
+      }
+    }
+    return sawForInWrite && keys.size > 0 ? [...keys] : null;
+  };
+  const finiteMutableStringBinding = (binding, resolve, next) => {
+    if (!binding || exported.has(binding) || !["let", "var"].includes(binding.kind) ||
+        binding.projection?.length !== 0 || binding.forIn || binding.forOf || binding.forLoop ||
+        !binding.init) return null;
+    const initVals = resolve(binding.init, next);
+    if (!initVals) return null;
+    const values = new Set(initVals);
+    if (values.size > LIMIT) return null;
+    for (const ref of refs.get(binding) ?? []) {
+      const p = ref.parent;
+      const patternTarget = ["ArrayPattern", "RestElement"].includes(p?.type) ||
+        p?.type === "AssignmentPattern" && p.left === ref.node ||
+        p?.type === "Property" && p.value === ref.node && ref.ancestors.at(-3)?.type === "ObjectPattern";
+      if (patternTarget ||
+          p?.type === "UpdateExpression" && p.argument === ref.node ||
+          p?.type === "ForInStatement" && p.left === ref.node ||
+          p?.type === "ForOfStatement" && p.left === ref.node) return null;
+      if (p?.type === "AssignmentExpression" && p.left === ref.node) {
+        if (p.operator !== "=") return null;
+        const rhsVals = resolve(p.right, next);
+        if (!rhsVals) return null;
+        for (const val of rhsVals) {
+          values.add(val);
+          if (values.size > LIMIT) return null;
+        }
+      }
+    }
+    return values.size ? [...values] : null;
+  };
   const privateHelperBinding = fn => {
     const parent = ancestorsByNode.get(fn)?.at(-2);
     let helper = null;
@@ -1422,6 +1530,8 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
       if (node.type === "MemberExpression") {
         const menu = menuValues(node.object, memberName(node));
         if (menu) return menu;
+        const forInKeys = forInKeyArrayValues(node);
+        if (forInKeys) return forInKeys;
         const nodes = forOfTableNodes(node);
         if (!nodes?.length) return null;
         const urls = new Set();
@@ -1452,6 +1562,9 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
           return urls.size ? [...urls] : null;
         }
         return null;
+      }
+      if (binding.kind === "let" || binding.kind === "var") {
+        return finiteMutableStringBinding(binding, resolve, next);
       }
       if (binding.kind !== "parameter" || parameterChanged(binding)) return null;
       const {function: fn, parameterIndex: index} = binding;
@@ -1665,8 +1778,99 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
       unresolved(loader);
     });
   }
+  const md2CharacterInstance = (node, active = new Set()) => {
+    if (!node || active.size >= 32) return null;
+    if (node.type === "NewExpression" && !node.arguments.length) return valueOf(node.callee)?.md2Character ?? null;
+    if (node.type !== "Identifier") return null;
+    const binding = lookup(node.name, node);
+    if (!binding || exported.has(binding) || active.has(binding) || binding.projection?.length !== 0) return null;
+    const next = new Set(active).add(binding);
+    const overwritesLoadParts = (refs.get(binding) ?? []).some(ref =>
+      ref.parent?.type === "MemberExpression" && ref.parent.object === ref.node &&
+      memberName(ref.parent) === "loadParts" &&
+      ref.ancestors.at(-3)?.type === "AssignmentExpression" && ref.ancestors.at(-3).left === ref.parent);
+    if (overwritesLoadParts) return null;
+    if (binding.kind === "const") return md2CharacterInstance(binding.init, next);
+    if (!["let", "var"].includes(binding.kind)) return null;
+    let found = null;
+    const checkInit = expr => {
+      if (!expr || expr.type === "Literal" && expr.value === null ||
+          expr.type === "Identifier" && expr.name === "undefined" && !lookup(expr.name, expr)) return true;
+      const kind = md2CharacterInstance(expr, next);
+      if (!kind) return false;
+      found = kind;
+      return true;
+    };
+    if (!checkInit(binding.init)) return null;
+    for (const ref of refs.get(binding) ?? []) {
+      const p = ref.parent;
+      if (p?.type === "UpdateExpression" && p.argument === ref.node ||
+          p?.type === "ForInStatement" && p.left === ref.node ||
+          p?.type === "ForOfStatement" && p.left === ref.node ||
+          ["ArrayPattern", "RestElement"].includes(p?.type) ||
+          p?.type === "AssignmentPattern" && p.left === ref.node ||
+          p?.type === "Property" && p.value === ref.node && ref.ancestors.at(-3)?.type === "ObjectPattern") return null;
+      if (p?.type === "AssignmentExpression" && p.left === ref.node) {
+        if (p.operator !== "=" || !checkInit(p.right)) return null;
+      }
+    }
+    return found;
+  };
+  const md2ConfigObject = argNode => {
+    if (plainObjectExpr(argNode)) return argNode;
+    if (argNode?.type !== "Identifier") return null;
+    const binding = lookup(argNode.name, argNode);
+    if (!binding || exported.has(binding) || binding.kind !== "const" ||
+        binding.projection?.length !== 0 || !plainObjectExpr(binding.init)) return null;
+    const checked = new Set([binding]);
+    for (const ref of refs.get(binding) ?? []) {
+      if (ref.parent?.type === "CallExpression" && !ref.parent.optional &&
+          ref.parent.arguments.length === 1 && ref.parent.arguments[0] === ref.node &&
+          memberName(ref.parent.callee) === "loadParts" && md2CharacterInstance(ref.parent.callee.object)) continue;
+      if (!isConfinedReadOnlyUse(ref.node, ref.ancestors, [binding.init], checked)) return null;
+    }
+    return binding.init;
+  };
   for (const call of calls) {
     const method = memberName(call.callee);
+    if (!workerLoaders && sourceType === "module" && !directEval && method === "loadParts" &&
+        !call.optional && call.arguments.length === 1 && call.arguments[0]?.type !== "SpreadElement" &&
+        md2CharacterInstance(call.callee.object)) {
+      const cfg = md2ConfigObject(call.arguments[0]);
+      if (cfg) {
+        const baseUrls = finite(getStaticObjectProp(cfg, "baseUrl"));
+        const bodies = finite(getStaticObjectProp(cfg, "body"));
+        const skinsNode = getStaticObjectProp(cfg, "skins");
+        const weaponsNode = getStaticObjectProp(cfg, "weapons");
+        const skins = plainArrayExpr(skinsNode) ? skinsNode.elements.map(el => finite(el)) : null;
+        const weapons = weaponsNode === undefined ? [] :
+          plainArrayExpr(weaponsNode) && weaponsNode.elements.every(w => plainArrayExpr(w) && w.elements.length >= 2)
+            ? weaponsNode.elements.map(w => [finite(w.elements[0]), finite(w.elements[1])]) : null;
+        if (baseUrls?.length && bodies?.length && skins?.every(Boolean) && weapons?.every(pair => pair[0] && pair[1])) {
+          const seen = new Set();
+          const pending = [];
+          const push = (loader, url) => {
+            const key = `${loader}\0${url}`;
+            if (seen.has(key)) return true;
+            seen.add(key);
+            if (pending.length >= LIMIT) return false;
+            pending.push({ loader, url, resourcePath: "", path: "", originalUrl: url });
+            return true;
+          };
+          let ok = true;
+          for (const base of baseUrls) {
+            for (const body of bodies) ok &&= push("MD2Loader", base + body);
+            for (const skinList of skins) for (const skin of skinList) ok &&= push("TextureLoader", base + "skins/" + skin);
+            for (const [models, weaponSkins] of weapons) {
+              for (const model of models) ok &&= push("MD2Loader", base + model);
+              for (const skin of weaponSkins) ok &&= push("TextureLoader", base + "skins/" + skin);
+            }
+          }
+          if (ok) requests.push(...pending);
+        }
+      }
+      continue;
+    }
     if (!["load", "loadAsync", "parse", "parseAsync", "preload", "preloadMaterials", "init", "decodeGeometry", "decodeDracoFile", "decodeObjects"].includes(method)) continue;
     const value = instance(call.callee.object, call);
     if (!value) {

@@ -2215,7 +2215,8 @@ function buildHarnessScript(mode, settleMs, onDemand, refIsWebGpu = false, captu
       set(v) {
         const prev = imgPending.get(this);
         if (prev) { prev(); imgPending.delete(this); }
-        if (v && typeof v === 'string') {
+        const urlStr = v == null ? '' : String(v);
+        if (urlStr.length > 0) {
           let active = true;
           pendingNetwork++;
           const finish = () => {
@@ -2272,7 +2273,7 @@ function buildHarnessScript(mode, settleMs, onDemand, refIsWebGpu = false, captu
       }
       rafAttempted = false;
       cb(virtualTimeMs);
-      if (CAPTURE_AT_FRAME > 0 && !rafAttempted && obs.curTexCalls === prevCurTex) {
+      if (CAPTURE_AT_FRAME > 0 && USE_WEBGPU_CAPTURE && !rafAttempted && obs.curTexCalls === prevCurTex) {
         // Internal setAnimationLoop drain-barrier ticks return early without
         // invoking the app callback or presenting; undo the frame increment so
         // frame counts stay 1:1 with reference and never deadlock curTexCalls.
