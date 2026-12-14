@@ -2175,9 +2175,25 @@ function buildHarnessScript(mode, settleMs, onDemand, refIsWebGpu = false, captu
     const url = typeof args[0] === 'string' ? args[0] : (args[0]?.url ?? '');
     if (url.includes('__f3d_flagship_report')) return origFetch(...args);
     pendingNetwork++;
-    return origFetch(...args).finally(() => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
       pendingNetwork = Math.max(0, pendingNetwork - 1);
       totalNetworkCompleted++;
+    };
+    return origFetch(...args).then((resp) => {
+      if (resp && resp.body) {
+        try {
+          resp.clone().arrayBuffer().catch(() => {}).finally(() => setTimeout(done, 0));
+          return resp;
+        } catch {}
+      }
+      setTimeout(done, 0);
+      return resp;
+    }, (err) => {
+      done();
+      throw err;
     });
   };
   const origXhrSend = XMLHttpRequest.prototype.send;
