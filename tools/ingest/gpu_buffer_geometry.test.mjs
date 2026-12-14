@@ -99,7 +99,10 @@ test('scene-owned full uploads compare float bits against each resident, includi
   const options = {instanceHistory: history, sceneOwnedBuffers: true};
   const a = createGpuBufferGeometry(d, g, options), b = createGpuBufferGeometry(d, g, options);
   const writes = () => d.writes.splice(0).map(({offset, input}) => [offset, input.byteLength]);
-  assert.deepEqual(writes(), [[0, array.byteLength], [0, array.byteLength]]);
+  assert.deepEqual(writes(), [], 'fresh scene buffers already contain positive zeros');
+  assert.equal(callbacks, 1, 'the initial request runs the source callback once across replicas');
+  assert.equal(a.bufferBytes, array.byteLength);
+  assert.equal(b.bufferBytes, array.byteLength);
 
   bits[2] = 0x80000000; // -0 is a different upload from +0.
   bits[4] = 0x7fc00001;
@@ -127,6 +130,59 @@ test('scene-owned full uploads compare float bits against each resident, includi
   assert.deepEqual(writes(), []);
   assert.equal(callbacks, 5, 'a no-change full request still acknowledges the source upload');
   a.dispose(); b.dispose(); history.dispose();
+});
+
+test('first private upload preserves raw words outside the draw range and leaves the range list live', () => {
+  for (const shared of [false, true]) {
+    const d = geometryDevice(), g = new BufferGeometry();
+    const array = new Float32Array(30001).subarray(1);
+    const words = new Uint32Array(array.buffer, array.byteOffset, array.length);
+    words[5] = 0x80000000;
+    words[123] = 0x7fc00021;
+    const position = new BufferAttribute(array, 3);
+    g.setAttribute('position', position).setDrawRange(0, 3);
+    position.addUpdateRange(8, 1);
+    let callbacks = 0;
+    position.onUpload(() => { callbacks++; });
+    const history = shared ? createWebGLInstanceHistory({geometry: true}) : null;
+    const gpu = createGpuBufferGeometry(d, g, {sceneOwnedBuffers: true, instanceHistory: history});
+    const resident = new Uint32Array(gpu.vertexBuffer.data);
+    assert.deepEqual(resident, words);
+    assert.deepEqual(d.writes.map(w => [w.offset, w.input.byteLength]), [[20, (124 - 5) * 4]]);
+    assert.equal(gpu.diagnostics.uploadedBytes, (124 - 5) * 4);
+    assert.deepEqual(position.updateRanges, [{start: 8, count: 1}]);
+    words[123] = 0;
+    array[8] = 2;
+    position.needsUpdate = true;
+    gpu.update();
+    assert.equal(resident[123], 0x7fc00021);
+    assert.equal(resident[8], words[8]);
+    assert.equal(callbacks, 2);
+    assert.equal(position.updateRanges.length, 0);
+    gpu.dispose(); history?.dispose();
+  }
+});
+
+test('throwing first upload callbacks retry both empty and nonempty private writes', () => {
+  for (const initial of [0, 1]) {
+    const d = geometryDevice(), g = geometry();
+    const gpu = createGpuBufferGeometry(d, g, {sceneOwnedBuffers: true});
+    const next = attribute(30000);
+    next.array[100] = initial;
+    g.setAttribute('position', next);
+    const failure = new Error('initial callback');
+    next.onUpload(() => { throw failure; });
+    assert.throws(() => gpu.update(), error => error === failure);
+    assert.equal(d.writes.length, 1 + initial);
+    const resident = d.buffers.at(-1);
+    assert.equal(new Float32Array(resident.data)[100], initial);
+    next.array[100] = 1 - initial;
+    next.onUpload(() => {});
+    gpu.update();
+    assert.equal(gpu.vertexBuffer, resident);
+    assert.deepEqual(new Float32Array(resident.data), next.array);
+    gpu.dispose();
+  }
 });
 
 test('scene upload history preserves queued images, synchronous snapshots and retry after a failed span', () => {
@@ -169,6 +225,7 @@ test('a full update restores externally modified bytes on a publicly borrowed ge
   const d = geometryDevice(), array = new Float32Array(30000);
   const position = new BufferAttribute(array, 3);
   const g = new BufferGeometry().setAttribute('position', position), gpu = createGpuBufferGeometry(d, g);
+  assert.equal(gpu.diagnostics.uploadedBytes, array.byteLength);
   d.queue.writeBuffer(gpu.vertexBuffer, 80, new Uint32Array([0xdeadbeef]));
   position.needsUpdate = true; gpu.update();
   assert.equal(new Uint32Array(gpu.vertexBuffer.data)[20], 0);

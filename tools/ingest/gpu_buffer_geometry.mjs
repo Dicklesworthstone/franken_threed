@@ -15,7 +15,8 @@
  * to 0xffffffff in the resident copy.
  *
  * update() observes the pinned WebGLAttributes upload contract, NOT arbitrary
- * CPU edits: first use uploads all bytes without clearing ranges; later uploads
+ * CPU edits: first use accepts all bytes without clearing ranges. Private
+ * streams may omit writes matching their initial zero contents. Later uploads
  * require a larger version, coalesce ranges exactly as r186, clear ranges before
  * onUpload, and acknowledge the version AFTER the callback. Four-byte padding
  * comes from the last GPU-visible shadow. A callback may throw after writes;
@@ -468,7 +469,10 @@ function createResidency(device, geometry, {
     // Only the scene bridge owns these buffers exclusively. Public residency
     // handles can lend their buffer to another GPU writer. A full upload there
     // must overwrite it even when the CPU bytes match our previous shadow.
-    if (sceneOwnedBuffers && fullUpload && !record.shadowStale && record.version >= 0 &&
+    // A fresh private buffer and its shadow both start at positive zero.
+    // A failed callback may leave version -1 *after* a write, so distinguish
+    // that retry from first use by the physical write revision.
+    if (sceneOwnedBuffers && fullUpload && !record.shadowStale && (record.version >= 0 || record.revision === 0) &&
         array instanceof Float32Array && array.byteLength >= 64 * 1024) {
       const next = new Int32Array(array.buffer, array.byteOffset, array.length);
       const previous = new Int32Array(record.shadow.buffer, 0, array.length);
@@ -614,7 +618,7 @@ function createResidency(device, geometry, {
           }, record.historyRevision, writeSpan);
           record.version = state.version; record.historyRevision = state.revision;
         } else if (fresh) {
-          write(record, array, 0, array.length);
+          write(record, array, 0, array.length, true);
           remember(owner, array);
           if (sourceAttributeCallbacks) owner.onUploadCallback();
           record.version = owner.version;
