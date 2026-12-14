@@ -1218,3 +1218,142 @@ test('Wave-13/14 pure addons (OBB, USDLoader, SimplifyModifier, Capsule, PLY/STL
     assert.equal(tampered.pureAddonSources.has(u), false, `tampered ${u} must be rejected`);
   }
 });
+
+test('Wave-16 contracts: GLTFExporter, CSS2D/CSS3DRenderer DOM input, OrbitControls key events/cursorStyle, plain lil-gui controllers, and renderer.info.programs guard', () => {
+  const upstream = new URL('../../upstream/three.js/', import.meta.url);
+  const threeModule = new URL('build/three.module.js', upstream).href;
+  const coreUrl = new URL('build/three.core.js', upstream).href;
+  const orbitUrl = new URL('examples/jsm/controls/OrbitControls.js', upstream).href;
+  const guiUrl = new URL('examples/jsm/libs/lil-gui.module.min.js', upstream).href;
+  const composerUrl = new URL('examples/jsm/postprocessing/EffectComposer.js', upstream).href;
+  const passUrl = new URL('examples/jsm/postprocessing/Pass.js', upstream).href;
+  const shaderPassUrl = new URL('examples/jsm/postprocessing/ShaderPass.js', upstream).href;
+  const copyShaderUrl = new URL('examples/jsm/shaders/CopyShader.js', upstream).href;
+  const maskPassUrl = new URL('examples/jsm/postprocessing/MaskPass.js', upstream).href;
+  const pixelPassUrl = new URL('examples/jsm/postprocessing/RenderPixelatedPass.js', upstream).href;
+  const gltfExpUrl = new URL('examples/jsm/exporters/GLTFExporter.js', upstream).href;
+  const css2dUrl = new URL('examples/jsm/renderers/CSS2DRenderer.js', upstream).href;
+  const css3dUrl = new URL('examples/jsm/renderers/CSS3DRenderer.js', upstream).href;
+  const entry = new URL('examples/wave16_contracts.js', upstream).href;
+  const addonUrls = [orbitUrl, guiUrl, composerUrl, passUrl, shaderPassUrl, copyShaderUrl, maskPassUrl, pixelPassUrl, gltfExpUrl, css2dUrl, css3dUrl];
+  const baseModules = new Map();
+  for (const id of [coreUrl, threeModule]) {
+    const code = fs.readFileSync(new URL(id), 'utf8');
+    const ast = parse(code, {sourceType: 'module', ecmaVersion: 'latest'});
+    const reqs = ast.body.filter(n => n.source).map(n => ({
+      specifier: n.source.value, resolved_id: new URL(n.source.value, id).href, module_type: 'javascript',
+    }));
+    baseModules.set(id, {id, content_hash: hash(code), static_imports: reqs, static_exports: [], dynamic_imports: []});
+  }
+  const loaded = addonUrls.map(url => {
+    const code = fs.readFileSync(new URL(url), 'utf8');
+    const a = analyzeModuleAst(code, url);
+    const reqs = a.staticImports.map(r => ({
+      ...r, resolved_id: r.specifier === 'three' ? threeModule : new URL(r.specifier, url).href, module_type: 'javascript',
+    }));
+    return {
+      id: url, code,
+      node: {
+        id: url, module_type: 'javascript', content_hash: hash(code),
+        static_imports: reqs, static_exports: a.staticExports, dynamic_imports: a.dynamicImports,
+        renderer_construction_sites: a.renderer_construction_sites,
+        routing_facts: a.routing_facts, routingFacts: a.routing_facts,
+      },
+    };
+  });
+  const runApp = (body, tamperUrl = null) => {
+    const modules = new Map(structuredClone([...baseModules]));
+    for (const item of loaded) {
+      modules.set(item.id, item.id === tamperUrl
+        ? {...structuredClone(item.node), content_hash: hash(item.code + '\n// tampered\n')}
+        : structuredClone(item.node));
+    }
+    const code = `import * as THREE from 'three';
+      import {OrbitControls} from '${orbitUrl}';
+      import {GUI} from '${guiUrl}';
+      import {EffectComposer} from '${composerUrl}';
+      import {RenderPixelatedPass} from '${pixelPassUrl}';
+      import {GLTFExporter} from '${gltfExpUrl}';
+      import {CSS2DRenderer} from '${css2dUrl}';
+      import {CSS3DRenderer} from '${css3dUrl}';
+      const renderer = new THREE.WebGLRenderer();
+      ${body}`;
+    const first = analyzeModuleAst(code, entry);
+    const reqs = first.staticImports.map(r => ({...r, resolved_id: r.specifier === 'three' ? threeModule : new URL(r.specifier, entry).href, module_type: 'javascript'}));
+    modules.set(entry, {id: entry, module_type: 'javascript', content_hash: hash(code),
+      static_imports: reqs, static_exports: first.staticExports, dynamic_imports: first.dynamicImports,
+      renderer_construction_sites: first.renderer_construction_sites,
+      routing_facts: first.routing_facts, routingFacts: first.routing_facts});
+    const contracts = verifiedRendererConsumerContracts(modules);
+    const second = analyzeModuleAst(code, entry, {}, contracts.get(entry));
+    return {contracts, escapes: second.routing_facts.escapes};
+  };
+
+  const ok = runApp(`
+    const labelRenderer = new CSS2DRenderer();
+    labelRenderer.setSize(100, 100);
+    document.body.appendChild(labelRenderer.domElement);
+    const css3d = new CSS3DRenderer({ element: document.createElement('div') });
+    const controls = new OrbitControls(camera, labelRenderer.domElement);
+    const controls3 = new OrbitControls(camera, css3d.domElement);
+    controls.listenToKeyEvents(window);
+    controls.cursorStyle = 'grab';
+    controls.stopListenToKeyEvents();
+    const composer = new EffectComposer(renderer);
+    const pixelPass = new RenderPixelatedPass(6, scene, camera);
+    composer.addPass(pixelPass);
+    const gui = new GUI();
+    const params = { snapping: true, a: 1 };
+    gui.add(pixelPass, 'normalEdgeStrength');
+    gui.add(pixelPass, 'depthEdgeStrength');
+    const snappingControl = gui.add(params, 'snapping').name('Snap');
+    const snappingFolder = gui.addFolder('Snapping').close();
+    snappingControl.onChange(enabled => snappingFolder.controllers.forEach(c => c.enable(enabled)));
+    snappingFolder.add(params, 'a');
+    new GLTFExporter();
+    const info = renderer.info;
+    void info.render.calls;
+    void renderer.info.memory.geometries;
+  `);
+  assert.deepEqual(ok.escapes, []);
+  for (const u of [gltfExpUrl, css2dUrl, css3dUrl]) {
+    assert.ok(ok.contracts.pureAddonSources.has(u));
+    assert.equal(ok.contracts.has(u), false);
+    assert.equal(runApp(`new CSS2DRenderer();`, u).contracts.pureAddonSources.has(u), false, `tampered ${u} must be rejected`);
+  }
+
+  // Tampered CSS2DRenderer must reject CSS2DRenderer.domElement as controls input.
+  assert.ok(runApp(`const lr = new CSS2DRenderer(); new OrbitControls(camera, lr.domElement);`, css2dUrl).escapes.length > 0);
+
+  for (const unsafe of [
+    // CSS2D/CSS3D escapes
+    `const lr = new CSS2DRenderer(); leak(lr); new OrbitControls(camera, lr.domElement);`,
+    `const lr = new CSS2DRenderer(); lr.domElement = evil; new OrbitControls(camera, lr.domElement);`,
+    `export const lr = new CSS2DRenderer(); new OrbitControls(camera, lr.domElement);`,
+    `const lr = new CSS2DRenderer({ element: evil }); new OrbitControls(camera, lr.domElement);`,
+    `const lr = new CSS2DRenderer({ __proto__: { element: evil } }); new OrbitControls(camera, lr.domElement);`,
+    `document.createElement = evil; const lr = new CSS2DRenderer(); new OrbitControls(camera, lr.domElement);`,
+    // OrbitControls listenToKeyEvents escapes
+    `const c = new OrbitControls(camera, renderer.domElement); c.listenToKeyEvents(evil);`,
+    `const c = new OrbitControls(camera, renderer.domElement); window.addEventListener = evil; c.listenToKeyEvents(window);`,
+    `const c = new OrbitControls(camera, renderer.domElement); c.listenToKeyEvents(...args);`,
+    // Plain lil-gui controller & .controllers.forEach escapes
+    `const composer = new EffectComposer(renderer); const p = new RenderPixelatedPass(6, scene, camera); composer.addPass(p); const gui = new GUI(); gui.add(p, 'normalEdgeStrength'); const ctrl = gui.add({x:1}, 'x'); leak(ctrl.parent);`,
+    `const composer = new EffectComposer(renderer); const p = new RenderPixelatedPass(6, scene, camera); composer.addPass(p); const gui = new GUI(); gui.add(p, 'normalEdgeStrength'); const ctrl = gui.add({x:1}, 'x'); leak(ctrl);`,
+    `const controls = new OrbitControls(camera, renderer.domElement); const gui = new GUI(); const ctrl = gui.add({x:1}, 'x'); leak(gui); controls.addEventListener('change', render); ctrl.onChange(render); function render() { renderer.render(scene, camera); }`,
+    `const composer = new EffectComposer(renderer); const p = new RenderPixelatedPass(6, scene, camera); composer.addPass(p); const gui = new GUI(); const ctrl = gui.add(p, 'normalEdgeStrength'); ctrl.name('x');`,
+    `const composer = new EffectComposer(renderer); const p = new RenderPixelatedPass(6, scene, camera); composer.addPass(p); const gui = new GUI(); gui.add(p, 'normalEdgeStrength'); const f = gui.addFolder('F'); f.controllers.forEach(c => leak(c.object));`,
+    `const composer = new EffectComposer(renderer); const p = new RenderPixelatedPass(6, scene, camera); composer.addPass(p); const gui = new GUI(); gui.add(p, 'normalEdgeStrength'); const f = gui.addFolder('F'); f.controllers.forEach(c => leak(c.parent));`,
+    `const composer = new EffectComposer(renderer); const p = new RenderPixelatedPass(6, scene, camera); composer.addPass(p); const gui = new GUI(); gui.add(p, 'normalEdgeStrength'); const f = gui.addFolder('F'); f.controllers.forEach(c => c.enable(c));`,
+    `const composer = new EffectComposer(renderer); const p = new RenderPixelatedPass(6, scene, camera); composer.addPass(p); const gui = new GUI(); gui.add(p, 'normalEdgeStrength'); const f = gui.addFolder('F'); f.controllers.forEach(c => c.onChange(() => {}));`,
+    // renderer.info.programs soundness guard (must route to exact WebGL backend)
+    `void renderer.info.programs.length;`,
+    `void renderer.info?.programs;`,
+    `void renderer.info[dynamicKey];`,
+    `const { programs } = renderer.info; void programs;`,
+    `let p; ({ programs: p } = renderer.info); void p;`,
+    `const info = renderer.info; void info.programs;`,
+  ]) {
+    assert.ok(runApp(unsafe).escapes.length > 0, unsafe);
+  }
+});

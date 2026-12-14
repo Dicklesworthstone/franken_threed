@@ -72,6 +72,9 @@ const SIMPLIFY_MODIFIER = 'sha256:d1e1482576667e0fe7a3e69779861b69ce52ed308eae68
 const CAPSULE_MATH = 'sha256:be54c3c58483a7f6b0184dbc6ffdcea58ac13515a7d9fd19ed675b9edfc5f319';
 const PLY_EXPORTER = 'sha256:fe795b326d9101d0d4bdf77c259d10e76b4f7826471cca792b58c70fcd994d40';
 const STL_EXPORTER = 'sha256:6508e5f79d120c7fdb677430342179609b27f59942dd6a2e215eef3ff60a7e60';
+const GLTF_EXPORTER = 'sha256:d766b04f233fa8bc72bfaebacaac5ecb832c30ca3695ce8d84bbb7dccccdc842';
+const CSS2D_RENDERER = 'sha256:256abfc6ae1aa20eb83c10d7a0e26534527df65872e4d52da6354bee78288c34';
+const CSS3D_RENDERER = 'sha256:cd1f6bfaff0e2efa8a95b8cca6e96b0eea957d6a6057d875de8bab720b49057b';
 const LIL_GUI = 'sha256:5e31e7fc4d3a1268550b948463eabe06c7a6c03c158ccb99c78616d2c9682518';
 const TSL = 'sha256:6e6b92d8ce467818944f73815a96abadc6392fb34de577d479a23810b6aeeed0';
 export const RENDER_PIPELINE_EXPORTS = new Set(['RenderPipeline', 'DirectRenderPipeline', 'PostProcessing']);
@@ -117,6 +120,9 @@ const PURE_ADDON_SOURCES = new Map([
   [CAPSULE_MATH, {name: 'Capsule', maxImports: 1}],
   [PLY_EXPORTER, {name: 'PLYExporter', maxImports: 1}],
   [STL_EXPORTER, {name: 'STLExporter', maxImports: 1}],
+  [GLTF_EXPORTER, {name: 'GLTFExporter', maxImports: 1}],
+  [CSS2D_RENDERER, {name: 'CSS2DRenderer', maxImports: 1}],
+  [CSS3D_RENDERER, {name: 'CSS3DRenderer', maxImports: 1}],
 ]);
 
 /** Return contracts only for a completely analyzed graph and verified imports.
@@ -269,11 +275,18 @@ export function verifiedRendererConsumerContracts(modules, {externalModules = []
   for (const id of guis)
     contracts.retainedSources.set(id, {name: 'GUI', role: 'gui'});
   contracts.pureAddonSources = pureAddons;
+  const cssRenderers = new Map();
+  for (const id of pureAddons) {
+    const hash = modules.get(id)?.content_hash;
+    if (hash === CSS2D_RENDERER) cssRenderers.set(id, 'CSS2DRenderer');
+    else if (hash === CSS3D_RENDERER) cssRenderers.set(id, 'CSS3DRenderer');
+  }
   if (!controls.size && !passes.size && !computations.size && !inspectors.size && !pipelines.size && !pmrems.size && !cubeCameras.size && !quadMeshes.size && !ktx2Loaders.size && !guis.size) return contracts;
 
   const role = (id, name) => inspectors.has(id) && name === 'RendererInspector' ? 'renderer-inspector' :
     ktx2Loaders.has(id) && name === 'KTX2Loader' ? 'ktx2-loader' :
     guis.has(id) && (name === 'GUI' || name === 'default') ? 'gui' :
+    cssRenderers.get(id) === name ? 'css-renderer' :
     computations.has(id) && name === 'GPUComputationRenderer' ? 'gpu-computation' :
     pipelines.has(id) && RENDER_PIPELINE_EXPORTS.has(name) ? 'render-pipeline' :
     pmrems.has(id) && PMREM_EXPORTS.has(name) ? 'pmrem-generator' :
@@ -302,6 +315,7 @@ export function verifiedRendererConsumerContracts(modules, {externalModules = []
           else if (inspectors.has(request.resolved_id)) namespaces.set(binding.local, 'renderer-inspector');
           else if (ktx2Loaders.has(request.resolved_id)) namespaces.set(binding.local, 'ktx2-loader');
           else if (guis.has(request.resolved_id)) namespaces.set(binding.local, 'gui');
+          else if (cssRenderers.has(request.resolved_id)) namespaces.set(binding.local, 'css-renderer');
           else if (bases.has(request.resolved_id)) namespaces.set(binding.local, baseNamespaceRole(request.resolved_id));
         } else {
           const kind = role(request.resolved_id, binding.imported);

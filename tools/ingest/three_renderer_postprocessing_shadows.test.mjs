@@ -1061,3 +1061,19 @@ test('required shadow capture refuses unproven histories and hooks before resour
     assert.equal(f.renderer._materialCaptureValues, 0); assert.equal(f.renderer._passInstances.pendingBytes, 0);
   }
 });
+
+test('non-shadowFrame overrideMaterial pass scans and prepares textured shadow-caster maps before shadow preparation', async t => {
+  const f = await fixture(t);
+  const tex = mappedTexture(t, [255, 255, 255, 255]);
+  f.mesh.material.map = tex;
+  f.mesh.material.alphaTest = 0.5;
+  const normalOverride = new T.MeshNormalMaterial();
+  t.after(() => normalOverride.dispose());
+  f.scene.overrideMaterial = normalOverride;
+  f.renderer.setRenderTarget(f.write);
+  f.renderer.render(f.scene, f.camera);
+  await drain(f.renderer);
+  assert.ok(shadowDraws(f.device).length >= 1, 'shadow caster must submit depth draw');
+  const targetDraws = f.device.snapshots.flat().filter(draw => draw.pipeline.fragment.targets.length === 1);
+  assert.ok(targetDraws.length >= 1, 'overrideMaterial color pass must submit draw');
+});

@@ -934,6 +934,7 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
   const QUAD_MESH_CTOR = 1n << 36n, QUAD_MESH = 1n << 37n, QUAD_MESH_NAMESPACE = 1n << 38n;
   const KTX2_LOADER_CTOR = 1n << 39n, KTX2_LOADER_NAMESPACE = 1n << 40n;
   const GUI_CTOR = 1n << 41n, GUI_NAMESPACE = 1n << 42n;
+  const CSS_RENDERER_CTOR = 1n << 43n, CSS_RENDERER_NAMESPACE = 1n << 44n;
   const pipelineConstructors = new Set(["RenderPipeline", "DirectRenderPipeline", "PostProcessing"]);
   const pmremConstructors = new Set(["PMREMGenerator"]);
   const CONTROL_CONSTRUCTORS = ORBIT_CTOR | DRAG_CTOR;
@@ -946,6 +947,7 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
     role === "renderer-inspector" ? INSPECTOR_CTOR : role === "render-pipeline" ? PIPELINE_CTOR :
     role === "pmrem-generator" ? PMREM_CTOR : role === "cube-camera" ? CUBE_CAMERA_CTOR :
     role === "quad-mesh" ? QUAD_MESH_CTOR : role === "ktx2-loader" ? KTX2_LOADER_CTOR : role === "gui" ? GUI_CTOR :
+    role === "css-renderer" ? CSS_RENDERER_CTOR :
     role === "webgpu" ? WEBGPU : role === "webgl" ? WEBGL : role === "composer" ? COMPOSER_CTOR : role === "pass" ? PASS_CTOR : 0n;
   const baseNamespaceBits = role => {
     if (!role || role !== "base" && !role.endsWith("-base")) return 0n;
@@ -996,7 +998,7 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
           const role = consumerContract?.bindings.get(spec.local.name);
           if (role === "pure-loader") cell.pureLoader = true;
           cell.consumerSource = consumerKind(role);
-          cell.kind |= ctorKind(spec.imported.name ?? spec.imported.value) | (role === "gui" ? 0n : cell.consumerSource);
+          cell.kind |= ctorKind(spec.imported.name ?? spec.imported.value) | (role === "gui" || role === "css-renderer" ? 0n : cell.consumerSource);
         } else if (spec.type === "ImportDefaultSpecifier") {
           const role = consumerContract?.bindings.get(spec.local.name);
           if (role === "gui") scopes.get(ast).get(spec.local.name).consumerSource = GUI_CTOR;
@@ -1013,8 +1015,9 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
             role === "renderer-inspector" ? INSPECTOR_NAMESPACE :
             role === "ktx2-loader" ? KTX2_LOADER_NAMESPACE :
             role === "gui" ? GUI_NAMESPACE :
+            role === "css-renderer" ? CSS_RENDERER_NAMESPACE :
             role === "gpu-computation" ? GPGPU_NAMESPACE : baseNamespaceBits(role);
-          cell.kind |= NAMESPACE | (role === "gui" ? 0n : cell.consumerSource);
+          cell.kind |= NAMESPACE | (role === "gui" || role === "css-renderer" ? 0n : cell.consumerSource);
         }
       }
     } else if (functions.has(node.type)) {
@@ -1633,6 +1636,7 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
       if (expected === QUAD_MESH_CTOR) return names.every(name => name === "QuadMesh") && visit(node.object, QUAD_MESH_NAMESPACE);
       if (expected === KTX2_LOADER_CTOR) return names.every(name => name === "KTX2Loader") && visit(node.object, KTX2_LOADER_NAMESPACE);
       if (expected === GUI_CTOR) return names.every(name => name === "GUI" || name === "default") && visit(node.object, GUI_NAMESPACE);
+      if (expected === CSS_RENDERER_CTOR) return names.every(name => name === "CSS2DRenderer" || name === "CSS3DRenderer") && visit(node.object, CSS_RENDERER_NAMESPACE);
       if ((expected === WEBGPU || expected === RENDERER) && names.every(name => name === "renderer") &&
           visit(node.object, PIPELINE)) return true;
       if (expected === INSPECTOR && consumerContract?.inspectors && names.every(name => name === "inspector"))
@@ -1648,6 +1652,70 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
     if (node.type === "CallExpression" && node.callee.type === "MemberExpression" &&
         staticPropertyNames(node.callee)?.every(name => name === (expected === INSPECTOR ? "setRenderer" : "getRenderer")) &&
         (expected === INSPECTOR || expected === RENDERER || expected === WEBGPU)) return visit(node.callee.object, INSPECTOR);
+    return false;
+  };
+  // Verified pinned CSS2DRenderer/CSS3DRenderer create a plain DOM `<div>`
+  // (or retain `parameters.element`) without touching WebGL/WebGPU or canvases.
+  // Their `.domElement` is a closed DOM value for controls input only when the
+  // CSS renderer instance remains confined and its `.domElement` is never written.
+  const cssRendererMethods = new Set(["setSize", "render", "getSize"]);
+  const cssRendererCells = new WeakMap();
+  const visitingCssRenderer = new Set();
+  const isClosedCssRendererCtorCall = node => {
+    if (node?.type !== "NewExpression" || node.arguments.some(v => v.type === "SpreadElement") ||
+        !closedConsumerValue(node.callee, CSS_RENDERER_CTOR) || node.arguments.length > 1) return false;
+    if (unknownDomWrite || replacedDomMethods.has("createElement")) return false;
+    if (node.arguments.length === 0) return true;
+    const opts = node.arguments[0];
+    if (opts.type !== "ObjectExpression") return false;
+    return opts.properties.every(prop => {
+      if (prop.type !== "Property" || prop.kind !== "init" || prop.method) return false;
+      const names = staticPropertyNames(prop);
+      if (names?.length !== 1) return false;
+      return names[0] === "element" && closedDomValue(prop.value);
+    });
+  };
+  const isClosedCssRendererCell = cell => {
+    if (cssRendererCells.has(cell)) return cssRendererCells.get(cell);
+    if (visitingCssRenderer.has(cell)) return false;
+    visitingCssRenderer.add(cell);
+    const cellOrigins = origins.get(cell);
+    let ok = Boolean(cell.consumerVariable && cellOrigins?.length &&
+      cellOrigins.every(v => isClosedCssRendererValue(v)));
+    if (ok) {
+      for (const n of nodes) {
+        if (n.type === "ExportNamedDeclaration" && !n.source &&
+            (n.specifiers.some(spec => binding(spec.local) === cell) ||
+              n.declaration?.type === "VariableDeclaration" && n.declaration.declarations.some(d => d.id.type === "Identifier" && binding(d.id) === cell)) ||
+            n.type === "ExportDefaultDeclaration" && n.declaration?.type === "Identifier" && binding(n.declaration) === cell) {
+          ok = false; break;
+        }
+        if (n.type !== "Identifier" || binding(n) !== cell) continue;
+        const p = parents.get(n);
+        if (p?.type === "VariableDeclarator" && p.id === n) continue;
+        if (p?.type === "AssignmentExpression" && p.left === n && p.operator === "=" &&
+            parents.get(p)?.type === "ExpressionStatement" && isClosedCssRendererValue(p.right)) continue;
+        if (p?.type === "MemberExpression" && p.object === n) {
+          const names = staticPropertyNames(p);
+          if (names?.every(name => name === "domElement") && !recordWrite(p)) continue;
+          if (names?.every(name => name === "sortObjects")) continue;
+          const callNode = parents.get(p);
+          if (!recordWrite(p) && callNode?.type === "CallExpression" && callNode.callee === p &&
+              !callNode.arguments.some(v => v.type === "SpreadElement") &&
+              names?.every(name => cssRendererMethods.has(name))) continue;
+        }
+        ok = false; break;
+      }
+    }
+    visitingCssRenderer.delete(cell);
+    cssRendererCells.set(cell, ok);
+    return ok;
+  };
+  const isClosedCssRendererValue = (node, depth = 0) => {
+    if (!node || depth > 32) return false;
+    if (node.type === "ChainExpression") return isClosedCssRendererValue(node.expression, depth + 1);
+    if (node.type === "NewExpression") return isClosedCssRendererCtorCall(node);
+    if (node.type === "Identifier") return isClosedCssRendererCell(binding(node));
     return false;
   };
   const closedDomValue = (node, visiting = new Set(), depth = 0) => {
@@ -1677,6 +1745,7 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
       if (names.every(name => name === "domElement")) {
         if (kind(node.object) & RENDERER && (!consumerContract || closedConsumerValue(node.object, RENDERER))) return true;
         if (kind(node.object) & CONTROLS && closedConsumerValue(node.object, CONTROLS)) return true;
+        if (isClosedCssRendererValue(node.object)) return true;
       }
       return names.every(name => ["body", "documentElement", "parentElement", "ownerDocument"].includes(name)) && visit(node.object);
     }
@@ -1700,17 +1769,18 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
   // These retained methods never hand their receiver to an application callback
   // unless event registration or a hook was changed; those exits stay opaque.
   const controlsMethods = new Set(["connect", "disconnect", "dispose", "update", "saveState", "reset",
+    "listenToKeyEvents", "stopListenToKeyEvents",
     "getPolarAngle", "getAzimuthalAngle", "getDistance", "pan", "dollyIn", "dollyOut", "rotateLeft", "rotateUp", "lookAt", "handleResize",
     "lock", "unlock", "moveForward", "moveRight", "getDirection"]);
   const controlsSettings = new Set(["enabled", "state", "target", "autoRotate", "autoRotateSpeed", "enableDamping", "dampingFactor",
     "minDistance", "maxDistance", "minZoom", "maxZoom", "minPolarAngle", "maxPolarAngle", "minAzimuthAngle", "maxAzimuthAngle",
     "minTargetRadius", "maxTargetRadius", "enableZoom", "zoomSpeed", "zoomToCursor", "enableRotate", "rotateSpeed",
-    "enablePan", "panSpeed", "keyPanSpeed", "keyRotateSpeed", "screenSpacePanning",
+    "enablePan", "panSpeed", "keyPanSpeed", "keyRotateSpeed", "screenSpacePanning", "cursorStyle",
     "movementSpeed", "lookSpeed", "lookVertical", "autoForward", "heightSpeed", "heightCoef", "heightMin", "heightMax",
     "constrainVertical", "verticalMin", "verticalMax", "mouseDragOn", "rollSpeed", "dragToLook",
     "noRotate", "noZoom", "noPan", "multiTouchRoll", "staticMoving", "dynamicDampingFactor", "keys", "mouseButtons", "touches",
     "pointerSpeed", "objects", "recursive", "transformGroup"]);
-  const controlsViews = new Set(["domElement", "target", "cursor", "object", "keys", "mouseButtons", "touches", "screen", "isLocked", "raycaster"]);
+  const controlsViews = new Set(["domElement", "target", "cursor", "cursorStyle", "object", "keys", "mouseButtons", "touches", "screen", "isLocked", "raycaster"]);
   // EventDispatcher supplies the controls through both `this` and event.target.
   // Inline callbacks cannot acquire that hidden canvas owner through their
   // receiver, arguments, or event target. DragControls' own object/type fields
@@ -1801,6 +1871,12 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
       const isClosedGuiControllerSource = (expr, depth = 0) => {
         if (!expr || depth > 32) return false;
         if (expr.type === "ChainExpression") return isClosedGuiControllerSource(expr.expression, depth + 1);
+        if (expr.type === "Identifier") {
+          const cell = binding(expr);
+          if (!isClosedGuiPlainControllerCell(cell)) return false;
+          const roots = guiPlainControllerRoots.get(cell);
+          return Boolean(roots) && [...roots].every(r => isClosedGuiUses(r));
+        }
         if (expr.type === "CallExpression" && expr.callee.type === "MemberExpression" &&
             !expr.arguments.some(v => v.type === "SpreadElement")) {
           const names = staticPropertyNames(expr.callee);
@@ -2243,13 +2319,17 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
   const guiControlsScalarSettings = new Set(["enabled", "autoRotate", "autoRotateSpeed", "enableDamping", "dampingFactor",
     "minDistance", "maxDistance", "minZoom", "maxZoom", "minPolarAngle", "maxPolarAngle", "minAzimuthAngle", "maxAzimuthAngle",
     "minTargetRadius", "maxTargetRadius", "enableZoom", "zoomSpeed", "zoomToCursor", "enableRotate", "rotateSpeed",
-    "enablePan", "panSpeed", "keyPanSpeed", "keyRotateSpeed", "screenSpacePanning",
+    "enablePan", "panSpeed", "keyPanSpeed", "keyRotateSpeed", "screenSpacePanning", "cursorStyle",
     "movementSpeed", "lookSpeed", "lookVertical", "autoForward", "heightSpeed", "heightCoef", "heightMin", "heightMax",
     "constrainVertical", "verticalMin", "verticalMax", "rollSpeed", "dragToLook",
     "noRotate", "noZoom", "noPan", "multiTouchRoll", "staticMoving", "dynamicDampingFactor", "pointerSpeed"]);
   const guiChainMethods = new Set(["title", "open", "close", "show", "hide", "openAnimated", "reset", "destroy"]);
   const guiControllerMethods = new Set(["name", "min", "max", "step", "decimals", "listen",
     "disable", "enable", "show", "hide", "options", "updateDisplay", "reset", "destroy", "onChange", "onFinishChange"]);
+  const guiControllerSafeLoopMethods = new Set(["enable", "disable", "show", "hide", "updateDisplay", "reset", "listen"]);
+  const guiPlainControllerCells = new WeakMap();
+  const guiPlainControllerRoots = new WeakMap();
+  const visitingGuiPlainController = new Set();
   const isClosedGuiCallback = (argument, zeroArg = false) => {
     if (!argument) return false;
     const named = argument.type === "Identifier";
@@ -2265,12 +2345,112 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
     });
     return closed;
   };
-  const isClosedGuiControllerChain = (expr, depth = 0) => {
+  const isPlainGuiAddOrigin = (expr, roots = null, depth = 0) => {
+    if (!expr || depth > 32) return false;
+    if (expr.type === "ChainExpression") return isPlainGuiAddOrigin(expr.expression, roots, depth + 1);
+    if (expr.type !== "CallExpression" || expr.callee.type !== "MemberExpression" ||
+        expr.arguments.some(v => v.type === "SpreadElement")) return false;
+    const names = staticPropertyNames(expr.callee);
+    if (names?.every(name => name === "add" || name === "addColor")) {
+      const target = expr.arguments[0];
+      return Boolean(target) && !(kind(target) & RESOURCE) &&
+        collectGuiOrigin(expr.callee.object, roots ?? new Set());
+    }
+    if (names?.every(name => guiControllerMethods.has(name))) {
+      if (names.some(name => name === "onChange" || name === "onFinishChange")) {
+        if (expr.arguments.length !== 1 || !isClosedGuiCallback(expr.arguments[0])) return false;
+      }
+      return isPlainGuiAddOrigin(expr.callee.object, roots, depth + 1);
+    }
+    return false;
+  };
+  const isClosedGuiPlainControllerCell = cell => {
+    if (guiPlainControllerCells.has(cell)) return guiPlainControllerCells.get(cell);
+    if (visitingGuiPlainController.has(cell)) return false;
+    visitingGuiPlainController.add(cell);
+    const cellOrigins = origins.get(cell), roots = new Set();
+    let ok = Boolean(cell.consumerVariable && cellOrigins?.length &&
+      cellOrigins.every(v => isPlainGuiAddOrigin(v, roots)));
+    if (ok) {
+      for (const n of nodes) {
+        if (n.type === "ExportNamedDeclaration" && !n.source &&
+            (n.specifiers.some(spec => binding(spec.local) === cell) ||
+              n.declaration?.type === "VariableDeclaration" && n.declaration.declarations.some(d => d.id.type === "Identifier" && binding(d.id) === cell)) ||
+            n.type === "ExportDefaultDeclaration" && n.declaration?.type === "Identifier" && binding(n.declaration) === cell) {
+          ok = false; break;
+        }
+        if (n.type !== "Identifier" || binding(n) !== cell) continue;
+        const p = parents.get(n);
+        if (p?.type === "VariableDeclarator" && p.id === n) continue;
+        if (p?.type === "AssignmentExpression" && p.left === n && p.operator === "=" &&
+            parents.get(p)?.type === "ExpressionStatement" && isPlainGuiAddOrigin(p.right, roots)) continue;
+        if (p?.type === "MemberExpression" && p.object === n && !recordWrite(p)) {
+          const callNode = parents.get(p);
+          const names = staticPropertyNames(p);
+          if (callNode?.type === "CallExpression" && callNode.callee === p &&
+              !callNode.arguments.some(v => v.type === "SpreadElement") &&
+              names?.every(name => guiControllerMethods.has(name))) {
+            if (names.some(name => name === "onChange" || name === "onFinishChange") &&
+                (callNode.arguments.length !== 1 || !isClosedGuiCallback(callNode.arguments[0]))) {
+              ok = false; break;
+            }
+            if (isClosedGuiControllerChain(callNode)) continue;
+          }
+        }
+        ok = false; break;
+      }
+    }
+    visitingGuiPlainController.delete(cell);
+    guiPlainControllerCells.set(cell, ok);
+    guiPlainControllerRoots.set(cell, ok ? roots : new Set());
+    return ok;
+  };
+  const isClosedGuiControllersForEach = memberNode => {
+    if (recordWrite(memberNode) || !staticPropertyNames(memberNode)?.every(name => name === "controllers")) return false;
+    const forEachMember = parents.get(memberNode);
+    if (forEachMember?.type !== "MemberExpression" || forEachMember.object !== memberNode || recordWrite(forEachMember) ||
+        !staticPropertyNames(forEachMember)?.every(name => name === "forEach")) return false;
+    const forEachCall = parents.get(forEachMember);
+    if (forEachCall?.type !== "CallExpression" || forEachCall.callee !== forEachMember ||
+        forEachCall.arguments.length !== 1 || forEachCall.arguments[0].type === "SpreadElement") return false;
+    const outer = parents.get(forEachCall);
+    const discarded = outer?.type === "ExpressionStatement" && outer.expression === forEachCall ||
+      outer?.type === "ArrowFunctionExpression" && outer.body === forEachCall;
+    if (!discarded) return false;
+    const cb = forEachCall.arguments[0];
+    if ((cb.type !== "ArrowFunctionExpression" && cb.type !== "FunctionExpression") ||
+        cb.id || cb.async || cb.generator || cb.params.length !== 1 || cb.params[0].type !== "Identifier") return false;
+    const paramCell = binding(cb.params[0]);
+    let safe = true;
+    walk.full(cb.body, n => {
+      if (!safe) return;
+      if (n.type === "ThisExpression" || n.type === "Super" ||
+          n.type === "Identifier" && n.name === "arguments") { safe = false; return; }
+      if (n.type !== "Identifier" || binding(n) !== paramCell) return;
+      const p = parents.get(n);
+      if (p?.type !== "MemberExpression" || p.object !== n || recordWrite(p)) { safe = false; return; }
+      const callNode = parents.get(p);
+      const names = staticPropertyNames(p);
+      if (callNode?.type !== "CallExpression" || callNode.callee !== p ||
+          callNode.arguments.some(v => v.type === "SpreadElement") ||
+          !names?.every(name => guiControllerSafeLoopMethods.has(name))) { safe = false; return; }
+      const callParent = parents.get(callNode);
+      if (!(callParent?.type === "ExpressionStatement" && callParent.expression === callNode ||
+          cb.type === "ArrowFunctionExpression" && cb.body === callNode)) safe = false;
+    });
+    return safe;
+  };
+  const isClosedGuiControllerChain = (expr, depth = 0, allowPlainBinding = false) => {
     if (depth > 32) return false;
     const p = parents.get(expr);
     if (!p) return false;
     if (p.type === "ExpressionStatement" && p.expression === expr) return true;
-    if (p.type === "ChainExpression" && p.expression === expr) return isClosedGuiControllerChain(p, depth + 1);
+    if (allowPlainBinding && p.type === "VariableDeclarator" && p.init === expr && p.id.type === "Identifier")
+      return isClosedGuiPlainControllerCell(binding(p.id));
+    if (allowPlainBinding && p.type === "AssignmentExpression" && p.right === expr && p.operator === "=" &&
+        p.left.type === "Identifier" && parents.get(p)?.type === "ExpressionStatement")
+      return isClosedGuiPlainControllerCell(binding(p.left));
+    if (p.type === "ChainExpression" && p.expression === expr) return isClosedGuiControllerChain(p, depth + 1, allowPlainBinding);
     if (p.type === "MemberExpression" && p.object === expr && !recordWrite(p)) {
       const nextCall = parents.get(p);
       if (nextCall?.type !== "CallExpression" || nextCall.callee !== p ||
@@ -2280,7 +2460,7 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
       if (names.some(name => name === "onChange" || name === "onFinishChange")) {
         if (nextCall.arguments.length !== 1 || !isClosedGuiCallback(nextCall.arguments[0])) return false;
       }
-      return isClosedGuiControllerChain(nextCall, depth + 1);
+      return isClosedGuiControllerChain(nextCall, depth + 1, allowPlainBinding);
     }
     return false;
   };
@@ -2355,7 +2535,10 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
         if (nextCall?.type !== "CallExpression" || nextCall.callee !== p ||
             nextCall.arguments.some(v => v.type === "SpreadElement")) return false;
         const nextNames = staticPropertyNames(p);
-        if (nextNames?.every(name => name === "add" || name === "addColor")) return isClosedGuiControllerChain(nextCall);
+        if (nextNames?.every(name => name === "add" || name === "addColor")) {
+          const plainTarget = Boolean(nextCall.arguments[0]) && !(kind(nextCall.arguments[0]) & RESOURCE);
+          return isClosedGuiControllerChain(nextCall, 0, plainTarget);
+        }
         if (nextNames?.every(name => guiChainMethods.has(name) || name === "addFolder"))
           return isDiscardedOrSafeGuiChain(nextCall, depth + 1);
         if (nextNames?.every(name => name === "onChange" || name === "onFinishChange") &&
@@ -2382,13 +2565,14 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
         if (callNode?.type === "CallExpression" && callNode.callee === parent &&
             !callNode.arguments.some(v => v.type === "SpreadElement")) {
           if (names?.every(name => name === "add" || name === "addColor") &&
-              isClosedGuiControllerChain(callNode)) continue;
+              isClosedGuiControllerChain(callNode, 0, Boolean(callNode.arguments[0]) && !(kind(callNode.arguments[0]) & RESOURCE))) continue;
           if (names?.every(name => guiChainMethods.has(name) || name === "addFolder") &&
               isDiscardedOrSafeGuiChain(callNode)) continue;
           if (names?.every(name => name === "onChange" || name === "onFinishChange") &&
               callNode.arguments.length === 1 && isClosedGuiCallback(callNode.arguments[0], true) &&
               isDiscardedOrSafeGuiChain(callNode)) continue;
         }
+        if (isClosedGuiControllersForEach(parent)) continue;
       }
       closed = false; break;
     }
@@ -2466,6 +2650,40 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
     if (grand?.type === "CallExpression" && grand.callee === outer ||
         grand?.type === "TaggedTemplateExpression" && grand.tag === outer) return false;
     return true;
+  };
+  const isNativeInfoProgramsAccess = node => {
+    const unwrapChain = n => parents.get(n)?.type === "ChainExpression" && parents.get(n).expression === n ? parents.get(n) : n;
+    const checkInfoRef = (ref, depth = 0) => {
+      if (depth > 8) return true;
+      const wrapped = unwrapChain(ref), p = parents.get(wrapped);
+      if (!p) return false;
+      if (p.type === "MemberExpression" && p.object === wrapped) {
+        const outerNames = staticPropertyNames(p);
+        return !outerNames || outerNames.includes("programs");
+      }
+      if (p.type === "VariableDeclarator" && p.init === wrapped) {
+        if (p.id.type === "ObjectPattern") {
+          return p.id.properties.some(prop => prop.type === "RestElement" ||
+            !(staticPropertyNames(prop)?.every(name => name !== "programs")));
+        }
+        if (p.id.type === "Identifier") {
+          const cell = binding(p.id);
+          return nodes.some(n => n.type === "Identifier" && n !== p.id && binding(n) === cell && checkInfoRef(n, depth + 1));
+        }
+      }
+      if (p.type === "AssignmentExpression" && p.right === wrapped && p.operator === "=") {
+        if (p.left.type === "ObjectPattern") {
+          return p.left.properties.some(prop => prop.type === "RestElement" ||
+            !(staticPropertyNames(prop)?.every(name => name !== "programs")));
+        }
+        if (p.left.type === "Identifier") {
+          const cell = binding(p.left);
+          return nodes.some(n => n.type === "Identifier" && n !== p.left && binding(n) === cell && checkInfoRef(n, depth + 1));
+        }
+      }
+      return false;
+    };
+    return checkInfoRef(node);
   };
   const inspectorAttachment = node => node.type === "AssignmentExpression" && node.operator === "=" && node.left.type === "MemberExpression" &&
     staticPropertyNames(node.left)?.every(name => name === "inspector") && consumerContract?.inspectors &&
@@ -2734,6 +2952,14 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
           if (canvas && !(canvas.type === "Literal" && canvas.value == null) && !closedDomValue(canvas))
             report(node, "opaque-controls-canvas-input");
         }
+        if (kind(node.callee.object) & CONTROLS && staticPropertyNames(node.callee)?.every(name => name === "listenToKeyEvents")) {
+          const target = node.arguments[0];
+          const safeGlobal = target?.type === "Identifier" && !binding(target).local && (target.name === "window" || target.name === "globalThis");
+          if (node.arguments.length !== 1 || node.arguments[0]?.type === "SpreadElement" ||
+              unknownDomWrite || replacedDomMethods.has("addEventListener") ||
+              !(closedDomValue(target) || safeGlobal))
+            report(node, "opaque-controls-canvas-input");
+        }
         // DOM event callbacks receive the canvas as this/event.target. They are
         // not closed merely because the canvas came from a verified controls.
         // Ordinary DOM child attachment on a verified container (e.g.
@@ -2842,6 +3068,7 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
       else if (kind(node.object) & RENDERER && names.some(name => name === "inspector" && consumerContract?.inspectors
           ? !closedConsumerValue(node.object, WEBGPU) || recordWrite(node) && !inspectorAttachment(parents.get(node))
           : name === "backend" && isClosedWebGPUBackendFlag(node) ? false
+          : name === "info" && !isDirectWebGPURenderer(node.object) && isNativeInfoProgramsAccess(node) ? true
           : nativeState.has(name) || name.startsWith("_")))
         report(node, "native-renderer-state");
       else if (kind(node.object) & ALL_CONSTRUCTORS && names.some(name => name === "prototype"))

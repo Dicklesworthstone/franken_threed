@@ -1552,9 +1552,10 @@ export async function createGpuThreeScene(device,scene,{
     textureScan=new Set();
     try{
       if(!passMaterialFrame?.shadowOnly)desired(graph());
-      if((programShadowMode||passMaterialFrame?.shadowOnly)&&passMaterialFrame?.shadowFrame){
-        const camera=passMaterialFrame.shadowFrame.camera;
-        programShadows().scanTextures(castingLights(camera),shadowScene(),camera,shadowControls(),shadowRenderer());
+      if(programShadowMode||passMaterialFrame?.shadowOnly){
+        const camera=passMaterialFrame?.shadowFrame?.camera??programCamera??new three.Camera();
+        try{programShadows().scanTextures(castingLights(camera),shadowScene(),camera,shadowControls(),shadowRenderer());}
+        catch(error){shadowBoundary(error);}
       }
       return textureScan;
     }finally{textureScan=null;}

@@ -1327,7 +1327,7 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
       if (p?.type === "MemberExpression" && p.object === ref.node && !p.optional) {
         const staticName = memberName(p);
         if (staticName !== null && isProtoKey(staticName)) return null;
-        const patternTarget = ["ArrayPattern", "RestElement"].includes(gp?.type) ||
+        const patternTarget = ["ArrayPattern", "ObjectPattern", "RestElement"].includes(gp?.type) ||
           gp?.type === "AssignmentPattern" && gp.left === p ||
           gp?.type === "Property" && gp.value === p && ref.ancestors.at(-4)?.type === "ObjectPattern";
         if (patternTarget || gp?.type === "UpdateExpression" && gp.argument === p ||
@@ -1376,7 +1376,7 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
       if (p?.type === "MemberExpression" && p.object === ref.node && !p.optional) {
         const staticName = memberName(p);
         if (staticName !== null && isProtoKey(staticName)) return false;
-        const patternTarget = ["ArrayPattern", "RestElement"].includes(gp?.type) ||
+        const patternTarget = ["ArrayPattern", "ObjectPattern", "RestElement"].includes(gp?.type) ||
           gp?.type === "AssignmentPattern" && gp.left === p ||
           gp?.type === "Property" && gp.value === p && ref.ancestors.at(-4)?.type === "ObjectPattern";
         if (patternTarget ||
@@ -1423,9 +1423,18 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
         if (gp.operator !== "=" || gp.right?.type !== "Identifier") return null;
         const keyBinding = lookup(gp.right.name, gp.right);
         const loop = keyBinding?.forIn;
-        const keyMutated = keyBinding && keyBinding.kind !== "const" && (refs.get(keyBinding) ?? []).some(kRef =>
-          kRef.parent?.type === "AssignmentExpression" && kRef.parent.left === kRef.node ||
-          kRef.parent?.type === "UpdateExpression" && kRef.parent.argument === kRef.node);
+        const keyMutated = keyBinding && keyBinding.kind !== "const" && (refs.get(keyBinding) ?? []).some(kRef => {
+          const kp = kRef.parent;
+          if (kp === loop) return false;
+          const kPattern = ["ArrayPattern", "ObjectPattern", "RestElement"].includes(kp?.type) ||
+            kp?.type === "AssignmentPattern" && kp.left === kRef.node ||
+            kp?.type === "Property" && kp.value === kRef.node && kRef.ancestors.at(-3)?.type === "ObjectPattern";
+          return kPattern ||
+            kp?.type === "AssignmentExpression" && kp.left === kRef.node ||
+            kp?.type === "UpdateExpression" && kp.argument === kRef.node ||
+            kp?.type === "ForInStatement" && kp.left === kRef.node ||
+            kp?.type === "ForOfStatement" && kp.left === kRef.node;
+        });
         if (!loop || !ref.ancestors.includes(loop) || keyMutated ||
             loop.right?.type !== "Identifier") return null;
         const objBinding = lookup(loop.right.name, loop.right);
@@ -1450,7 +1459,7 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
     if (values.size > LIMIT) return null;
     for (const ref of refs.get(binding) ?? []) {
       const p = ref.parent;
-      const patternTarget = ["ArrayPattern", "RestElement"].includes(p?.type) ||
+      const patternTarget = ["ArrayPattern", "ObjectPattern", "RestElement"].includes(p?.type) ||
         p?.type === "AssignmentPattern" && p.left === ref.node ||
         p?.type === "Property" && p.value === ref.node && ref.ancestors.at(-3)?.type === "ObjectPattern";
       if (patternTarget ||
@@ -1785,11 +1794,15 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
     const binding = lookup(node.name, node);
     if (!binding || exported.has(binding) || active.has(binding) || binding.projection?.length !== 0) return null;
     const next = new Set(active).add(binding);
-    const overwritesLoadParts = (refs.get(binding) ?? []).some(ref =>
-      ref.parent?.type === "MemberExpression" && ref.parent.object === ref.node &&
-      memberName(ref.parent) === "loadParts" &&
-      ref.ancestors.at(-3)?.type === "AssignmentExpression" && ref.ancestors.at(-3).left === ref.parent);
-    if (overwritesLoadParts) return null;
+    const mutatesLoadParts = (refs.get(binding) ?? []).some(ref => {
+      if (ref.parent?.type !== "MemberExpression" || ref.parent.object !== ref.node) return false;
+      const prop = memberName(ref.parent);
+      if (prop !== null && prop !== "loadParts") return false;
+      const gp = ref.ancestors.at(-3);
+      return gp?.type === "AssignmentExpression" && gp.left === ref.parent ||
+        gp?.type === "UnaryExpression" && gp.operator === "delete" && gp.argument === ref.parent;
+    });
+    if (mutatesLoadParts) return null;
     if (binding.kind === "const") return md2CharacterInstance(binding.init, next);
     if (!["let", "var"].includes(binding.kind)) return null;
     let found = null;
@@ -1807,7 +1820,7 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
       if (p?.type === "UpdateExpression" && p.argument === ref.node ||
           p?.type === "ForInStatement" && p.left === ref.node ||
           p?.type === "ForOfStatement" && p.left === ref.node ||
-          ["ArrayPattern", "RestElement"].includes(p?.type) ||
+          ["ArrayPattern", "ObjectPattern", "RestElement"].includes(p?.type) ||
           p?.type === "AssignmentPattern" && p.left === ref.node ||
           p?.type === "Property" && p.value === ref.node && ref.ancestors.at(-3)?.type === "ObjectPattern") return null;
       if (p?.type === "AssignmentExpression" && p.left === ref.node) {

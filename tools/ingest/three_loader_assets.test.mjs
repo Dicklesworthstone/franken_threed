@@ -1893,3 +1893,101 @@ test("pure DefaultLoadingManager observer callbacks preserve discovery while esc
     assert.deepEqual(discover(unsafe), [], unsafe);
   }
 });
+
+test("MD2Character and MD2CharacterComplex static loadParts(config) discovery preserves models and skins while failing closed on mutations or exposed manager", () => {
+  const md2Url = rootUrl + "examples/jsm/misc/MD2Character.js";
+  const md2ComplexUrl = rootUrl + "examples/jsm/misc/MD2CharacterComplex.js";
+  const simple = discover(`import { MD2Character } from ${JSON.stringify(md2Url)};
+    const config = {
+      baseUrl: 'models/md2/ratamahatta/',
+      body: 'ratamahatta.md2',
+      skins: [ 'ratamahatta.png', 'ctf_b.png' ],
+      weapons: [ [ 'weapon.md2', 'weapon.png' ] ],
+    };
+    const character = new MD2Character();
+    character.loadParts(config);`);
+  assert.deepEqual(
+    simple.map(r => [r.loader, r.url]),
+    [
+      ["MD2Loader", "models/md2/ratamahatta/ratamahatta.md2"],
+      ["TextureLoader", "models/md2/ratamahatta/skins/ratamahatta.png"],
+      ["TextureLoader", "models/md2/ratamahatta/skins/ctf_b.png"],
+      ["MD2Loader", "models/md2/ratamahatta/weapon.md2"],
+      ["TextureLoader", "models/md2/ratamahatta/skins/weapon.png"],
+    ],
+  );
+
+  const complex = discover(`import { MD2CharacterComplex } from ${JSON.stringify(md2ComplexUrl)};
+    let character = null;
+    character = new MD2CharacterComplex();
+    character.loadParts({
+      baseUrl: 'models/md2/ogro/',
+      body: 'ogro.md2',
+      skins: [ 'grok.jpg' ],
+    });`);
+  assert.deepEqual(
+    complex.map(r => [r.loader, r.url]),
+    [
+      ["MD2Loader", "models/md2/ogro/ogro.md2"],
+      ["TextureLoader", "models/md2/ogro/skins/grok.jpg"],
+    ],
+  );
+
+  for (const unsafe of [
+    `import { MD2Character } from ${JSON.stringify(md2Url)}; const cfg = { baseUrl: 'a/', body: 'b.md2', skins: ['s.png'] }; cfg.body = 'c.md2'; new MD2Character().loadParts(cfg);`,
+    `import { MD2Character } from ${JSON.stringify(md2Url)}; const cfg = { baseUrl: 'a/', body: 'b.md2', skins: ['s.png'] }; cfg.skins.push('x.png'); new MD2Character().loadParts(cfg);`,
+    `import { MD2Character } from ${JSON.stringify(md2Url)}; export const cfg = { baseUrl: 'a/', body: 'b.md2', skins: ['s.png'] }; new MD2Character().loadParts(cfg);`,
+    `import { MD2Character } from ${JSON.stringify(md2Url)}; const ch = new MD2Character(); ch.loadParts = custom; ch.loadParts({ baseUrl: 'a/', body: 'b.md2', skins: ['s.png'] });`,
+    `import { MD2Character } from ${JSON.stringify(md2Url)}; const ch = new MD2Character(); delete ch.loadParts; ch.loadParts({ baseUrl: 'a/', body: 'b.md2', skins: ['s.png'] });`,
+    `import { MD2Character } from ${JSON.stringify(md2Url)}; const ch = new MD2Character(); ch[k] = custom; ch.loadParts({ baseUrl: 'a/', body: 'b.md2', skins: ['s.png'] });`,
+    `import { MD2Character } from ${JSON.stringify(md2Url)}; export const ch = new MD2Character(); ch.loadParts({ baseUrl: 'a/', body: 'b.md2', skins: ['s.png'] });`,
+    `import * as THREE from 'three'; import { MD2Character } from ${JSON.stringify(md2Url)}; THREE.DefaultLoadingManager.setURLModifier(u => u); new MD2Character().loadParts({ baseUrl: 'a/', body: 'b.md2', skins: ['s.png'] });`,
+    `import { MD2Character } from './foreign/MD2Character.js'; new MD2Character().loadParts({ baseUrl: 'a/', body: 'b.md2', skins: ['s.png'] });`,
+  ]) {
+    assert.deepEqual(discover(unsafe), [], unsafe);
+  }
+});
+
+test("confined for-in key-populated arrays and finite mutable let/var string bindings close font URL discovery while failing closed on unsafe mutations", () => {
+  const fontUrl = rootUrl + "examples/jsm/loaders/FontLoader.js";
+  const good = discover(`import { FontLoader } from ${JSON.stringify(fontUrl)};
+    const fontMap = { helvetiker: 0, optimer: 1, gentilis: 2 };
+    const weightMap = { regular: 0, bold: 1 };
+    const reverseFontMap = [];
+    const reverseWeightMap = [];
+    for (const i in fontMap) reverseFontMap[fontMap[i]] = i;
+    for (const i in weightMap) reverseWeightMap[weightMap[i]] = i;
+    let fontName = 'optimer';
+    let fontWeight = 'bold';
+    let fontIndex = 1;
+    function swap() {
+      fontName = reverseFontMap[fontIndex % reverseFontMap.length];
+      fontWeight = fontWeight === 'bold' ? 'regular' : 'bold';
+    }
+    const loader = new FontLoader();
+    loader.load('fonts/' + fontName + '_' + fontWeight + '.typeface.json');`);
+  assert.deepEqual(
+    good.map(r => r.url).sort(),
+    [
+      "fonts/gentilis_bold.typeface.json",
+      "fonts/gentilis_regular.typeface.json",
+      "fonts/helvetiker_bold.typeface.json",
+      "fonts/helvetiker_regular.typeface.json",
+      "fonts/optimer_bold.typeface.json",
+      "fonts/optimer_regular.typeface.json",
+    ],
+  );
+
+  for (const unsafe of [
+    `import { FontLoader } from ${JSON.stringify(fontUrl)}; let f = 'a'; f = dynamicValue; new FontLoader().load('fonts/' + f + '.json');`,
+    `import { FontLoader } from ${JSON.stringify(fontUrl)}; let f = 'a'; f += '_x'; new FontLoader().load('fonts/' + f + '.json');`,
+    `import { FontLoader } from ${JSON.stringify(fontUrl)}; export let f = 'a'; new FontLoader().load('fonts/' + f + '.json');`,
+    `import { FontLoader } from ${JSON.stringify(fontUrl)}; let a = b; let b = a; new FontLoader().load('fonts/' + a + '.json');`,
+    `import { FontLoader } from ${JSON.stringify(fontUrl)}; const m = { a: 0 }; m.b = 1; const arr = []; for (const i in m) arr[m[i]] = i; new FontLoader().load('fonts/' + arr[0] + '.json');`,
+    `import { FontLoader } from ${JSON.stringify(fontUrl)}; const m = { a: 0 }; const arr = []; for (const i in m) arr[m[i]] = i; arr.push('b'); new FontLoader().load('fonts/' + arr[0] + '.json');`,
+    `import { FontLoader } from ${JSON.stringify(fontUrl)}; const m = { a: 0 }; const arr = []; for (let i in m) { i = dynamic(); arr[m[i]] = i; } new FontLoader().load('fonts/' + arr[0] + '.json');`,
+    `import { FontLoader } from ${JSON.stringify(fontUrl)}; const m = { a: 0 }; const arr = []; for (let i in m) { ({ k: i } = dyn()); arr[m[i]] = i; } new FontLoader().load('fonts/' + arr[0] + '.json');`,
+  ]) {
+    assert.deepEqual(discover(unsafe), [], unsafe);
+  }
+});
