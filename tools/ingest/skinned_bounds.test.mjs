@@ -40,8 +40,8 @@ function morph(api,mesh,relative=false) {
   mesh.morphTargetInfluences[0]=1.25;mesh.morphTargetInfluences[1]=-.35;
   return mesh;
 }
-async function fixture(core=false) {
-  const entry='\0skinned-bounds-fixture',plugin=marchingCubesRollupPlugin();
+async function fixture(core=false,options={}) {
+  const entry='\0skinned-bounds-fixture',plugin=marchingCubesRollupPlugin(options);
   const source=(core?`import {${Object.keys(constructors)}} from ${JSON.stringify(path.join(upstream,'build/three.core.js'))};`:
     Object.entries(constructors).map(([name,file])=>`import {${name}} from ${JSON.stringify(path.join(upstream,'src',file))};`).join('\n'))+
     `export {${Object.keys(constructors)}};const api={${Object.keys(constructors)}};`+make.toString()+morph.toString()+
@@ -86,6 +86,42 @@ test('pinned source/core bounds loops execute native kernels and preserve live s
     }
     assert.equal(api.diagnostics(meshes[0]).wasmCalls,10);assert.equal(api.diagnostics(meshes[0]).vertices,90);
   }
+});
+
+test('one-page scans carry ordered bounds across windows and charge all vertex and morph loops',async()=>{
+  const count=1511,{api}=await fixture(true,{maxMemoryPages:1,maxIterations:count*7});
+  for(const relative of [null,false,true]) {
+    const meshes=pair(api,count);
+    if(relative!==null){api.withMorphs(meshes[0],relative);morph(reference,meshes[1],relative);}
+    for(let frame=0;frame<2;frame++) {
+      for(const mesh of meshes) {
+        mesh.geometry.attributes.position.array[count*3-1]-=500;
+        mesh.skeleton.bones[0].matrixWorld.elements[13]+=1;
+        if(relative!==null&&frame)mesh.morphTargetInfluences[1]=-0;
+      }
+      runPair(meshes);
+    }
+    const stats=api.diagnostics(meshes[0]);
+    assert.equal(stats.fallbackCalls,0);
+    assert.equal(stats.vertices,4*count);
+    assert.equal(stats.wasmCalls,4*(relative===null?3:4));
+  }
+  const over=pair(api,count+1);api.withMorphs(over[0]);morph(reference,over[1]);
+  runPair(over);
+  assert.equal(api.diagnostics(over[0]).wasmCalls,0);
+  assert.equal(api.diagnostics(over[0]).fallbackCalls,2);
+
+  // An invalid last bone runs the source loop, including its partial sphere.
+  const late=pair(api,count),errors=[];
+  for(const mesh of late) {
+    mesh.geometry.attributes.skinIndex.array[count*4-1]=65535;
+    try{mesh.computeBoundingSphere();}catch(error){errors.push([error.name,error.message]);}
+  }
+  assert.equal(errors.length,2);assert.deepEqual(errors[0],errors[1]);
+  assert.deepEqual(values(late[0]),values(late[1]));
+  assert.ok(late[0].boundingSphere.radius>0);
+  const stats=api.diagnostics(late[0]);
+  assert.equal(stats.wasmCalls,2);assert.equal(stats.fallbackCalls,1);assert.equal(stats.vertices,0);
 });
 
 test('empty scans and zero/non-normalized weights preserve source semantics',()=>{

@@ -84,6 +84,13 @@ skin-weight attributes, bone world matrices, inverse binds and mesh bind
 matrices. It does not require a prior `Skeleton.update()` or read a stale GPU
 palette. The build report exposes `libraryKernels.skinnedBounds`.
 
+When the full mesh exceeds the Wasm page limit, the adapter reuses a bounded
+vertex buffer. It carries the private bounds and scratch state from one window
+to the next in source order, with a single iteration budget for the scan.
+The joint matrices and one vertex with all its morphs must fit together.
+Diagnostics count completed Wasm calls per window and vertices only after the
+whole scan succeeds. No intermediate bounds are published.
+
 The compiler derives the skinning and box/sphere recurrences from the pinned
 methods. It preserves their f64 operation order, non-normalized weight sums,
 homogeneous-coordinate handling and incremental sphere expansion. The source

@@ -59,7 +59,9 @@ export function registerSkinnedBoundsClass(kind,Class,scratch=null,children=[]) 
 export function createSkinnedBoundsDispatch(Class,Mesh,Matrix,Vector,Vector4,Box,Sphere,variants,maxMemoryBytes,resolveMath) {
   const proto=data(Class,'prototype'),mesh=data(Mesh,'prototype'),matrix=data(Matrix,'prototype');
   const chain=[];for(let item=proto;item&&item!==objectPrototype;item=prototype(item))chain.push(item);
-  const token=freeze({});set(dispatches,token,{proto,mesh,matrix,chain,maxMemoryBytes,resolveMath,variants,
+  const kernels={box:null,sphere:null};
+  for(const variant of variants)kernels[variant.kind]=variant;
+  const token=freeze({});set(dispatches,token,{proto,mesh,matrix,chain,maxMemoryBytes,resolveMath,kernels,
     methods:['getVertexPosition','applyBoneTransform'].map(key=>[key,data(proto,key)]),
     baseVertex:data(mesh,'getVertexPosition'),multiply:data(matrix,'multiplyMatrices'),
     vector:data(Vector,'prototype'),vector4:data(Vector4,'prototype'),box:data(Box,'prototype'),sphere:data(Sphere,'prototype')});
@@ -135,15 +137,15 @@ function ownerIntact(owner,record) {
 }
 function morphInputs(owner,record,geometry,targets,vertexCount,usedBytes) {
   const influences=data(owner,'morphTargetInfluences');
-  if(!targets||!influences)return {enabled:0,count:0,relative:0,values:emptyMorphs,influences:emptyMorphs};
+  if(!targets||!influences)return {enabled:0,count:0,relative:0,active:[],influences:emptyMorphs};
   if(!isSkeletonNumericArray(targets)||!isSkeletonNumericArray(influences)||
     prototype(targets)!==arrayPrototype||prototype(influences)!==arrayPrototype)return null;
   const count=data(targets,'length'),relative=data(geometry,'morphTargetsRelative');
   if(!integer(count)||count<0||data(influences,'length')<count||typeof relative!=='boolean'||
-    usedBytes+count*(vertexCount*24+8)>record.maxMemoryBytes)return null;
+    usedBytes+count*(24+8)>record.maxMemoryBytes)return null;
   const definition=get(classes,record.mesh);
   if(definition?.kind!=='mesh'||definition.methods[0][1]!==record.baseVertex)return null;
-  const values=new F64(count*vertexCount*3),packedInfluences=new F64(count);
+  const active=[],packedInfluences=new F64(count);
   for(let i=0;i<count;i++) {
     const influence=own(influences,i),target=own(targets,i);
     if(!influence||typeof influence.value!=='number'||!target)return null;
@@ -152,9 +154,9 @@ function morphInputs(owner,record,geometry,targets,vertexCount,usedBytes) {
     // Keep _tempA unchanged for both +0 and -0, including invalid skipped data.
     if(influence.value===0)continue;
     const input=attribute(target.value,3,vertexCount);if(!input)return null;
-    for(let j=0;j<vertexCount*3;j++)values[i*vertexCount*3+j]=input.array[j];
+    active.push({index:i,array:input.array});
   }
-  return {enabled:1,count,relative:relative?1:0,values,influences:packedInfluences,scratch:definition.scratch};
+  return {enabled:1,count,relative:relative?1:0,active,influences:packedInfluences,scratch:definition.scratch};
 }
 function inputs(owner,record,kind,position,scratch) {
   if(!ownerIntact(owner,record))return null;
@@ -172,10 +174,14 @@ function inputs(owner,record,kind,position,scratch) {
   const bones=data(skeleton,'bones'),inverses=data(skeleton,'boneInverses');
   if(!isSkeletonNumericArray(bones)||!isSkeletonNumericArray(inverses)||prototype(bones)!==arrayPrototype||prototype(inverses)!==arrayPrototype)return null;
   const boneCount=data(bones,'length');
-  if(!integer(boneCount)||boneCount<0||data(inverses,'length')<boneCount||
-    pos.count*88+boneCount*256+4096>record.maxMemoryBytes)return null;
-  const morphInput=morphInputs(owner,record,geometry,morphPosition?.value,pos.count,pos.count*88+boneCount*256+4096);
+  if(!integer(boneCount)||boneCount<0||data(inverses,'length')<boneCount)return null;
+  // All seven array parameters are f64. Reserve the 50 scratch cells, two
+  // bind matrices, both matrices per joint and at least one complete vertex.
+  const fixed=(50+32+boneCount*32)*8,vertexBytes=(3+4+4)*8;
+  if(fixed+vertexBytes>record.maxMemoryBytes)return null;
+  const morphInput=morphInputs(owner,record,geometry,morphPosition?.value,pos.count,fixed+vertexBytes);
   if(!morphInput)return null;
+  const capacity=(record.maxMemoryBytes-fixed-morphInput.count*8)/(vertexBytes+morphInput.count*24);
   const target=data(owner,kind==='box'?'boundingBox':'boundingSphere');
   const targetClass=shape(target,kind,record[kind]);if(!targetClass)return null;
   const state=new F64(50),vectors=kind==='box'?[data(target,'min'),data(target,'max')]:[data(target,'center')];
@@ -206,14 +212,37 @@ function inputs(owner,record,kind,position,scratch) {
     const bone=data(bones,i),inverse=data(inverses,i);
     if(!isSkeletonNumericObject(bone)||!capture(data(bone,'matrixWorld'),32+i*32)||!capture(inverse,48+i*32))return null;
   }
-  const packedPosition=new F64(pos.count*3),packedIndices=new F64(pos.count*4),packedWeights=new F64(pos.count*4);
-  for(let i=0;i<pos.count*3;i++)packedPosition[i]=pos.array[i];
-  for(let i=0;i<pos.count*4;i++) {
-    const index=indices.array[i],weight=weights.array[i];
-    if(weight!==0&&(!integer(index)||index<0||index>=boneCount))return null;
-    packedIndices[i]=index;packedWeights[i]=weight;
+  return {count:pos.count,state,entries,target,matrixElements,matrices,morph:morphInput,boneCount,
+    positions:pos.array,indices:indices.array,weights:weights.array,capacity:capacity-capacity%1};
+}
+function scan(runtime,input,stats) {
+  const {count,capacity,morph,boneCount}=input;
+  // Charge one vertex, four joint iterations and every morph (even skipped
+  // influences) across the entire source loop, never a new budget per window.
+  if(count*(5+morph.count)>runtime.manifest.maxIterations)return false;
+  const limit=count<capacity?count:capacity;
+  const positions=new F64(limit*3),indices=new F64(limit*4),weights=new F64(limit*4);
+  const targets=new F64(limit*3*morph.count);
+  for(let start=0;start<count;start+=limit) {
+    const size=count-start<limit?count-start:limit;
+    for(let i=0;i<size*3;i++)positions[i]=input.positions[start*3+i];
+    for(let i=0;i<size*4;i++) {
+      const index=input.indices[start*4+i],weight=input.weights[start*4+i];
+      if(weight!==0&&(!integer(index)||index<0||index>=boneCount))return false;
+      indices[i]=index;weights[i]=weight;
+    }
+    // The kernel uses the current vertex count as the morph bank stride,
+    // including the short final window. No padding is read.
+    for(const {index,array}of morph.active) {
+      for(let i=0;i<size*3;i++)targets[index*size*3+i]=array[start*3+i];
+    }
+    // Carry the private running sphere, box and all scratch values in source
+    // order. A late refusal can still execute the untouched original loop.
+    runtime.run(positions,indices,weights,input.matrices,input.state,targets,morph.influences,
+      size,morph.count,morph.enabled,morph.relative);
+    stats.wasmCalls++;
   }
-  return {count:pos.count,state,entries,target,matrixElements,matrices,morph:morphInput,positions:packedPosition,indices:packedIndices,weights:packedWeights};
+  return true;
 }
 export function trySkinnedBounds(owner,token,kind,position,...scratch) {
   const record=get(dispatches,token);if(!record||!isSkeletonNumericObject(owner))return false;
@@ -225,16 +254,15 @@ export function trySkinnedBounds(owner,token,kind,position,...scratch) {
   try {
     input=inputs(owner,record,kind,position,scratch);if(!input)return fallback('SKIN_BOUNDS_GUARD');
     if(input.count===0)return true;
-    const variant=record.variants.find(value=>value.kind===kind);
+    const variant=record.kernels[kind];
     if(!variant.attempted) {
       variant.attempted=true;const binary=apply(decode,globalThis,[variant.base64]),bytes=new U8(binary.length);
       for(let i=0;i<binary.length;i++)bytes[i]=apply(charCode,binary,[i]);
       variant.runtime=instantiateNumericKernel(bytes,{resolveMath:record.resolveMath});variant.base64=null;
+      if(!platform()||!(input=inputs(owner,record,kind,position,scratch)))return fallback('SKIN_BOUNDS_GUARD');
     }
     runtime=variant.runtime;if(!runtime)return fallback('SKIN_BOUNDS_INITIALIZATION');
-    if(!platform()||!(input=inputs(owner,record,kind,position,scratch)))return fallback('SKIN_BOUNDS_GUARD');
-    runtime.run(input.positions,input.indices,input.weights,input.matrices,input.state,input.morph.values,input.morph.influences,
-      input.count,input.morph.count,input.morph.enabled,input.morph.relative);
+    if(!scan(runtime,input,stats))return fallback('SKIN_BOUNDS_GUARD');
   }catch{return fallback(runtime?.diagnostics.lastGuardFailure??'SKIN_BOUNDS_EXECUTION');}
   for(let i=0;i<input.state.length;i++)if(input.state[i]!==input.state[i])return fallback('SKIN_BOUNDS_NAN');
   // Only proved writable own data cells are published. No fallback follows.
@@ -243,6 +271,6 @@ export function trySkinnedBounds(owner,token,kind,position,...scratch) {
   for(let row=0;row<4;row++)for(let column=0;column<4;column++) {
     const i=row+column*4;input.matrixElements[i]=input.state[25+i];
   }
-  stats.wasmCalls++;stats.vertices+=input.count;stats.lastFailure=null;return true;
+  stats.vertices+=input.count;stats.lastFailure=null;return true;
 }
 export function skinnedBoundsDiagnostics(owner){return freeze({...get(statistics,owner)??emptyStats()});}
