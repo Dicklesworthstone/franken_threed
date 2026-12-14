@@ -340,13 +340,22 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
     return Object.freeze({...(background ?? captureThreeBackground(THREE, scene)), clustered,
       ...(captureMask ? {spotMask: camera.layers.mask, spotLayers: stagedSpots && spots > 1} : {})});
   }
+  // Native preparation may start after the application has replaced the
+  // environment. An accepted null is a selection too, never a live fallback.
+  function captureEnvironment(scene, backgroundState) {
+    return scene.isScene === true ? Object.freeze({...backgroundState, environment: scene.environment}) : backgroundState;
+  }
+  function usesEnvironment(scene, backgroundState) {
+    const environment = backgroundState && Object.hasOwn(backgroundState, 'environment') ? backgroundState.environment : scene.environment;
+    return environment || (!resolvedVisualPreset.isParity && resolvedAutoIbl !== 'none');
+  }
   /** Cheap, per-frame profile of scene-level features that select bridge options. */
   function sceneKey(renderer, scene, backgroundState) {
     const isScene = scene.isScene === true;
     if (backgroundState?.nativeSceneProfile) return backgroundState.nativeSceneProfile.key;
     const selected = backgroundState ? backgroundState.background : scene.background;
     const background = isScene && selected !== null && selected !== undefined && !selected.isColor;
-    const hasEnv = isScene && (scene.environment || (!resolvedVisualPreset.isParity && resolvedAutoIbl !== 'none'));
+    const hasEnv = isScene && usesEnvironment(scene, backgroundState);
     const explicitShadowOn = Boolean(backgroundState?.shadowMapEnabled ?? renderer.shadowMap.enabled);
     const stagingShadowOn = !resolvedVisualPreset.isParity && resolvedVisualStaging !== 'none' && isScene;
     const shadowOn = explicitShadowOn || stagingShadowOn;
@@ -553,7 +562,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
               fog: passOptions?.backgroundState?.nativeSceneProfile ? null : sourceScene && scene.fog ? {} : null,
               environment: passOptions?.backgroundState?.nativeSceneProfile
                 ? null
-                : sourceScene && (scene.environment || (!resolvedVisualPreset.isParity && resolvedAutoIbl !== 'none'))
+                : sourceScene && usesEnvironment(scene, passOptions?.backgroundState)
                   ? (resolvedVisualPreset.isParity
                     ? {}
                     : {
@@ -2078,7 +2087,9 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
         backgroundState = Object.freeze({background: null, ...(backgroundState ?? captureThreeBackground(THREE, sceneLifecycle?.backgroundScene ?? scene)), shadowMapEnabled: false});
       }
       const outputProfile = target ? null : this._captureOutputProfile(this.outputColorSpace, sourceCanvasOutput);
-      const frame = this._frame(scene, clearOnly, target, mipLevel, outputProfile, sceneLifecycle?.rasterState), key = sceneKey(this, scene, backgroundState);
+      const frame = this._frame(scene, clearOnly, target, mipLevel, outputProfile, sceneLifecycle?.rasterState);
+      if (!this._shaderEncodedOutput) backgroundState = captureEnvironment(scene, backgroundState);
+      const key = sceneKey(this, scene, backgroundState);
       if (!clearOnly && this._timestampScope) frame.timestamp = this._timestampScope;
       if (!clearOnly && this._operationScope) frame.operations = this._operationScope;
       // RenderPass/normal/depth passes restore this property immediately after
@@ -3348,6 +3359,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
               Object.assign(request.programFrame, {toneMapping: this.toneMapping, toneMappingExposure: this.toneMappingExposure,
                 outputColorSpace: this.outputColorSpace});
             }
+            request.backgroundState = captureEnvironment(request.scene, request.backgroundState);
             request.key = sceneKey(this, request.scene, request.backgroundState);
             destination._wanted.set(request.scene, request.key);
             request.nodeFrame = this._captureNodeFrame(request);

@@ -120,10 +120,11 @@ export async function createGpuThreeScene(device,scene,{
   const maxNodeDraws=renderOptions.maxDraws??1024;
   let preparedNodeDraws=renderOptions.deferDrawArena?0:maxNodeDraws,prepareNodeDraws;
   // Native facade calls may wait for preparation after a retained helper has
-  // restored the public scene. Keep only this pass's background state here;
+  // restored the public scene. Keep this pass's background and environment here;
   // the source Scene itself and its callback identity remain untouched.
   let passBackgroundState=initialBackgroundState;
   const backgroundScene=()=>passBackgroundState??scene;
+  const sourceEnvironment=()=>passBackgroundState&&Object.hasOwn(passBackgroundState,'environment')?passBackgroundState.environment:scene.environment;
   // Fixed materials use per-request value views, while caches, disposal and
   // source-visible draw identities continue to use the original materials.
   let passMaterialFrame=initialMaterialFrame;
@@ -600,13 +601,14 @@ export async function createGpuThreeScene(device,scene,{
         if(shadowBlend==='reject'&&source.some(m=>materialState(m)?.transparent&&hashedAlphaKindOf(materialState(m))!=='bimodal-blend'))fail('SHADOW','BLEND casters require the explicit shadow.blend:skip policy');
       }
     }
-    if((!fogEnabled&&sourceFog()!==null)||(!environmentEnabled&&scene.environment!=null&&!passNodeFrame?.sceneEnvironmentNode&&!passNodeFrame?.sceneHierarchy&&!programEnvironmentOwned())||(!backgroundEnabled&&!programBackgroundOwned&&sourceBackground()!==null))
+    if((!fogEnabled&&sourceFog()!==null)||(!environmentEnabled&&sourceEnvironment()!=null&&!passNodeFrame?.sceneEnvironmentNode&&!passNodeFrame?.sceneHierarchy&&!programEnvironmentOwned())||(!backgroundEnabled&&!programBackgroundOwned&&sourceBackground()!==null))
       fail('SCENE','Enable source fog:{}, environment:{} or background:{} for the corresponding source effect');
     if(backgroundEnabled&&sourceBackground()!==null){
       backgroundApi.inspectThreeBackground(sourceBackground(),three,backgroundOptions);
       backgroundApi.inspectThreeBackgroundState(backgroundScene());
     }
-    if(coreEnvironment()!==null)environmentApi.inspectThreeEnvironment(scene.environment,three,environmentOptions);
+    const environmentSource=coreEnvironment();
+    if(environmentSource!==null)environmentApi.inspectThreeEnvironment(environmentSource,three,environmentOptions);
     if(shadowEnabled){
       if(passOverride!==null&&!programRoute()&&!nativeLightMode&&(shadowStagingMode==='none'||shadowRendererMapEnabled))
         fail('SHADOW','Source shadow mode does not infer overrideMaterial depth semantics');
@@ -892,7 +894,7 @@ export async function createGpuThreeScene(device,scene,{
   // panorama owner: always under in-shader tone mapping, otherwise when the core
   // owner cannot take the source.
   function programEnvironmentOwned(){
-    const env=scene.environment;
+    const env=sourceEnvironment();
     if(!programRoute()||!env)return false;
     // Renderer-route PMREMGenerator.fromScene captures: r186 PMREM through programs.
     if(programToneMapping()||programColorOutput()||programDepthMode()||!environmentEnabled||env.isF3DSceneEnvironment===true)return true;
@@ -903,8 +905,8 @@ export async function createGpuThreeScene(device,scene,{
   // Keep the fixed environment owner only for scenes with fixed draws.
   // A captured scene environment node overrides the ordinary texture even
   // when fixed unlit draws share the pass.
-  const coreEnvironment=()=>environmentEnabled&&!nativeLightMode&&!passNodeFrame?.sceneEnvironmentNode&&!programEnvironmentOwned()?(scene.environment??null):null;
-  const hasUserEnvironment=()=>Boolean(scene.environment||scene.environmentNode||passNodeFrame?.sceneEnvironmentNode);
+  const coreEnvironment=()=>environmentEnabled&&!nativeLightMode&&!passNodeFrame?.sceneEnvironmentNode&&!programEnvironmentOwned()?(sourceEnvironment()??null):null;
+  const hasUserEnvironment=()=>Boolean(sourceEnvironment()||scene.environmentNode||passNodeFrame?.sceneEnvironmentNode);
   let programCamera=null;
   /** WebGLRenderer light collection order: depth-first, visible, camera layers. */
   function programLightList(camera){
@@ -3674,7 +3676,7 @@ export async function createGpuThreeScene(device,scene,{
       staging:lastStagingPlan?.provenance??null,
       hashedAlpha:lastHashedAlphaStats,
       environmentBytes:(environmentOwner?.allocatedBytes??0)+(pendingEnvironment?.allocatedBytes??0)+(autoIblOwner?.allocatedBytes??0)+(pendingAutoIbl?.allocatedBytes??0),
-      autoIbl:(environmentOwner||hasUserEnvironment())?null:(autoIblOwner?Object.freeze({
+      autoIbl:autoIblOwner&&!environmentOwner&&!hasUserEnvironment()?Object.freeze({
         ...autoIblOwner.provenance,
         ...(lastFoldedAmbient?{
           foldFlatAmbient:true,
@@ -3686,7 +3688,7 @@ export async function createGpuThreeScene(device,scene,{
           indirectAlbedoCap:lastFoldedAmbient.indirectAlbedoCap,
         }:{}),
         ...(lastContinuousLaw?{continuousLaw:lastContinuousLaw}:{}),
-      }):null),
+      }):null,
       continuousLaw:lastContinuousLaw,
       backgroundBytes:(backgroundOwner?.allocatedBytes??0)+(pendingBackground?.allocatedBytes??0),backgroundPasses,
       colorPasses:backgroundEnabled?backgroundColorPasses:shadowEnabled||environmentEnabled||fogEnabled?(renderer?.colorPassCount??0):null,

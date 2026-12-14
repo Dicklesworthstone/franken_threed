@@ -80,6 +80,28 @@ test(`queued ${Material.name} draws keep independent world/camera matrices and w
   assert.equal(f.renderer._nodeCaptureBytes, 0);
 });
 
+test('native preparation cannot revisit the environment accessor after render returns', async t => {
+  const f = fixture(t);
+  await f.renderer.init();
+  let rendering = false, reads = 0;
+  Object.defineProperty(f.scene, 'environment', {configurable: true, get() {
+    assert.ok(rendering, 'environment read outside the accepted render');
+    reads++;
+    return null;
+  }});
+  for (const draws of [2, 1]) {
+    for (let i = 0; i < draws; i++) {
+      rendering = true;
+      reads = 0;
+      f.renderer.render(f.scene, f.camera);
+      rendering = false;
+      assert.ok(reads > 0);
+    }
+    await drain(f.renderer);
+  }
+  assert.equal(fixedPackets(f.device).length, 3);
+});
+
 test('fixed draws preserve manually authored matrixWorld values without updating source caches at submission', async t => {
   const f = fixture(t); f.mesh.matrixAutoUpdate = false; f.mesh.matrixWorldAutoUpdate = false;
   f.mesh.matrixWorld.makeTranslation(.75, 0, 0);
