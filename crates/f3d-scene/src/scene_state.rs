@@ -13,6 +13,12 @@ use f3d_math::{Frustum, Matrix4, Quaternion, Sphere, Vector3};
 const VEC3_ZERO: Vector3 = Vector3::new(0.0, 0.0, 0.0);
 const VEC3_ONE: Vector3 = Vector3::new(1.0, 1.0, 1.0);
 
+// A repeated pose must preserve signed zero and NaN payloads. Compare before
+// composition or f32 conversion, while every source component is still present.
+fn same_components<const N: usize>(a: [f64; N], b: [f64; N]) -> bool {
+    a.map(f64::to_bits) == b.map(f64::to_bits)
+}
+
 /// Errors produced by [`SceneState`] operations.
 #[derive(Clone, Debug, PartialEq)]
 pub enum SceneError {
@@ -358,31 +364,41 @@ impl SceneState {
         Ok(())
     }
 
-    /// Sets a node's local position and marks its subtree dirty.
+    /// Marks the subtree dirty when the local position changes.
     pub fn set_position(&mut self, handle: Handle<ObjectDomain>, position: Vector3) -> Result<(), SceneError> {
         let slot = self.slot_of(handle)? as usize;
+        if same_components(self.positions[slot].to_array(), position.to_array()) {
+            return Ok(());
+        }
         self.positions[slot] = position;
         set_bit(&mut self.local_dirty, slot);
         Ok(())
     }
 
-    /// Sets a node's local quaternion rotation and marks its subtree dirty.
+    /// Marks the subtree dirty when the local quaternion changes.
     pub fn set_rotation(&mut self, handle: Handle<ObjectDomain>, rotation: Quaternion) -> Result<(), SceneError> {
         let slot = self.slot_of(handle)? as usize;
+        if same_components(self.rotations[slot].to_array(), rotation.to_array()) {
+            return Ok(());
+        }
         self.rotations[slot] = rotation;
         set_bit(&mut self.local_dirty, slot);
         Ok(())
     }
 
-    /// Sets a node's local scale and marks its subtree dirty.
+    /// Marks the subtree dirty when the local scale changes.
     pub fn set_scale(&mut self, handle: Handle<ObjectDomain>, scale: Vector3) -> Result<(), SceneError> {
         let slot = self.slot_of(handle)? as usize;
+        if same_components(self.scales[slot].to_array(), scale.to_array()) {
+            return Ok(());
+        }
         self.scales[slot] = scale;
         set_bit(&mut self.local_dirty, slot);
         Ok(())
     }
 
-    /// Sets position, rotation, and scale atomically and marks the node dirty.
+    /// Sets position, rotation, and scale atomically. Repeating a pose leaves
+    /// pending propagation and unacknowledged GPU uploads intact.
     pub fn set_trs(
         &mut self,
         handle: Handle<ObjectDomain>,
@@ -391,6 +407,12 @@ impl SceneState {
         scale: Vector3,
     ) -> Result<(), SceneError> {
         let slot = self.slot_of(handle)? as usize;
+        if same_components(self.positions[slot].to_array(), position.to_array())
+            && same_components(self.rotations[slot].to_array(), rotation.to_array())
+            && same_components(self.scales[slot].to_array(), scale.to_array())
+        {
+            return Ok(());
+        }
         self.positions[slot] = position;
         self.rotations[slot] = rotation;
         self.scales[slot] = scale;
@@ -829,6 +851,51 @@ fn test_bit(words: &[u64], idx: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_poses_preserve_pending_edits_and_sparse_uploads() {
+        let mut scene = SceneState::new();
+        let root = scene.insert_node(None).unwrap();
+        let child = scene.insert_node(Some(root)).unwrap();
+        let other = scene.insert_node(None).unwrap();
+        let q = Quaternion::identity();
+        let pose = |s: &mut SceneState, node, p| s.set_trs(node, p, q, VEC3_ONE).unwrap();
+        scene.set_static(other, true).unwrap();
+        pose(&mut scene, root, VEC3_ZERO);
+        assert_eq!(scene.propagate_transforms().unwrap().world_updated, 3);
+        let initial = scene.collect_dirty_affine_deltas().unwrap();
+        scene.acknowledge_gpu_upload(&initial);
+        scene.clear_static_shadow_dirty();
+        let versions = scene.versions(other).unwrap();
+        scene.set_position(other, VEC3_ZERO).unwrap();
+        scene.set_rotation(other, q).unwrap();
+        scene.set_scale(other, VEC3_ONE).unwrap();
+        pose(&mut scene, other, VEC3_ZERO);
+        assert_eq!(scene.propagate_transforms().unwrap().local_recomposed, 0);
+        assert!(!scene.any_static_shadow_dirty());
+        assert!(scene.collect_dirty_affine_deltas().unwrap().is_empty());
+
+        let moved = Vector3::new(-0.0, 0.0, 0.0);
+        pose(&mut scene, root, moved);
+        pose(&mut scene, root, moved);
+        pose(&mut scene, child, VEC3_ZERO);
+        let stats = scene.propagate_transforms().unwrap();
+        assert_eq!((stats.local_recomposed, stats.world_updated), (1, 2));
+        assert_eq!(scene.versions(other).unwrap(), versions);
+        let pending = scene.collect_dirty_affine_deltas().unwrap();
+        assert_eq!(pending.len(), 2);
+        assert!(pending[0].affine.r0[3].is_sign_negative());
+        pose(&mut scene, root, moved);
+        assert_eq!(scene.propagate_transforms().unwrap().world_updated, 0);
+        assert_eq!(scene.collect_dirty_affine_deltas().unwrap(), pending);
+        scene.acknowledge_gpu_upload(&pending);
+        scene.invalidate_gpu_uploads();
+        pose(&mut scene, root, moved);
+        assert_eq!(scene.collect_dirty_affine_deltas().unwrap().len(), 3);
+        scene.remove_node(other).unwrap();
+        scene.insert_node(None).unwrap();
+        assert!(scene.set_trs(other, VEC3_ZERO, q, VEC3_ONE).is_err());
+    }
 
     #[test]
     fn dirty_root_propagation_skips_untouched_subtrees() {
