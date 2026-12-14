@@ -2097,7 +2097,7 @@ function buildHarnessScript(mode, settleMs, onDemand, refIsWebGpu = false, captu
     captureH: 0,
     captureBpr: 0,
     captureMapped: false,
-    wantCapture: false,
+    wantCapture: Boolean(ON_DEMAND && USE_WEBGPU_CAPTURE),
     captureFrameNum: null,
   };
 
@@ -2134,13 +2134,45 @@ function buildHarnessScript(mode, settleMs, onDemand, refIsWebGpu = false, captu
     }, { once: true });
     return origXhrSend.apply(this, args);
   };
+  const imgSrcDesc = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, 'src');
+  if (imgSrcDesc?.set && imgSrcDesc?.get) {
+    const imgPending = new WeakMap();
+    Object.defineProperty(HTMLImageElement.prototype, 'src', {
+      configurable: true,
+      enumerable: imgSrcDesc.enumerable,
+      get() { return imgSrcDesc.get.call(this); },
+      set(v) {
+        const prev = imgPending.get(this);
+        if (prev) { prev(); imgPending.delete(this); }
+        if (v && typeof v === 'string') {
+          let active = true;
+          pendingNetwork++;
+          const finish = () => {
+            if (!active) return;
+            active = false;
+            pendingNetwork = Math.max(0, pendingNetwork - 1);
+            totalNetworkCompleted++;
+            this.removeEventListener('load', finish);
+            this.removeEventListener('error', finish);
+            if (imgPending.get(this) === finish) imgPending.delete(this);
+          };
+          imgPending.set(this, finish);
+          this.addEventListener('load', finish, { once: true });
+          this.addEventListener('error', finish, { once: true });
+        }
+        imgSrcDesc.set.call(this, v);
+      },
+    });
+  }
 
   let virtualTimeMs = 1000;
+  let rafAttempted = false;
   const origPerfNow = performance.now.bind(performance);
   performance.now = () => virtualTimeMs;
   Date.now = () => 1700000000000 + Math.floor(virtualTimeMs);
   const origRaf = window.requestAnimationFrame.bind(window);
   window.requestAnimationFrame = (cb) => {
+    rafAttempted = true;
     if (CAPTURE_AT_FRAME > 0 && obs.framesRendered >= CAPTURE_AT_FRAME) return 0;
     const run = () => {
       if (CAPTURE_AT_FRAME > 0 && obs.framesRendered >= CAPTURE_AT_FRAME) return;
@@ -2149,22 +2181,37 @@ function buildHarnessScript(mode, settleMs, onDemand, refIsWebGpu = false, captu
         setTimeout(() => origRaf(run), 20);
         return;
       }
-      obs.framesRendered += 1;
-      if (CAPTURE_AT_FRAME > 0 && obs.framesRendered === CAPTURE_AT_FRAME) {
+      const prevVirtual = virtualTimeMs;
+      const prevCurTex = obs.curTexCalls;
+      const nextFrame = obs.framesRendered + 1;
+      obs.framesRendered = nextFrame;
+      if (CAPTURE_AT_FRAME > 0 && nextFrame === CAPTURE_AT_FRAME) {
         virtualTimeMs = 1500;
         if (USE_WEBGPU_CAPTURE && !obs.captureMapped) {
           obs.wantCapture = true;
-          obs.captureFrameNum = obs.framesRendered;
+          obs.captureFrameNum = nextFrame;
         }
       } else if (USE_WEBGPU_CAPTURE && obs.wantCapture && !obs.captureMapped) {
         if (obs.captureFrameNum === null || !obs.curTexCaptured) {
-          obs.captureFrameNum = obs.framesRendered;
+          obs.captureFrameNum = nextFrame;
         } else {
           obs.wantCapture = false;
           obs.captureFrameNum = null;
         }
       }
+      rafAttempted = false;
       cb(virtualTimeMs);
+      if (CAPTURE_AT_FRAME > 0 && !rafAttempted && obs.curTexCalls === prevCurTex) {
+        // Internal setAnimationLoop drain-barrier ticks return early without
+        // invoking the app callback or presenting; undo the frame increment so
+        // frame counts stay 1:1 with reference and never deadlock curTexCalls.
+        obs.framesRendered = nextFrame - 1;
+        if (nextFrame === CAPTURE_AT_FRAME) {
+          virtualTimeMs = prevVirtual;
+          obs.wantCapture = false;
+          obs.captureFrameNum = null;
+        }
+      }
     };
     return origRaf(run);
   };
@@ -2370,17 +2417,21 @@ function buildHarnessScript(mode, settleMs, onDemand, refIsWebGpu = false, captu
       return summarizePixels(raw, w, h, w * 4, false, true);
     }
     if (CAPTURE_AT_FRAME === 0) {
-      obs.curTexCaptured = false;
-      obs.captureFrameNum = null;
-      obs.wantCapture = true;
       if (ON_DEMAND) {
-        window.dispatchEvent(new Event('resize'));
-        const capDeadline = origPerfNow() + 6000;
-        while (!obs.curTexCaptured && origPerfNow() < capDeadline) {
-          await new Promise((r) => setTimeout(r, 40));
+        obs.wantCapture = true;
+        obs.captureFrameNum = null;
+        if (!obs.curTexCaptured) {
+          window.dispatchEvent(new Event('resize'));
+          const capDeadline = origPerfNow() + 6000;
+          while (!obs.curTexCaptured && origPerfNow() < capDeadline) {
+            await new Promise((r) => setTimeout(r, 40));
+          }
         }
         await new Promise((r) => setTimeout(r, 150));
       } else {
+        obs.curTexCaptured = false;
+        obs.captureFrameNum = null;
+        obs.wantCapture = true;
         const capDeadline = origPerfNow() + 15000;
         while (obs.wantCapture && origPerfNow() < capDeadline) {
           await waitFrames(1);

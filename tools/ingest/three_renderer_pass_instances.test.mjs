@@ -686,3 +686,22 @@ test('ordinary queued rigid capture skips invisible indexed materials without fa
   assert.equal(f.device.snapshots.flat().length - beforeThird, 2, 'unreferenced multi-material slot and empty OOB drawRange draw nothing without crashing');
   assert.equal(f.renderer._passInstances.pendingBytes, 0);
 });
+
+test('wireframe meshes on geometries with custom attributes route cleanly to ShaderLib programs on retry without looping', async t => {
+  const f = await fixture(t);
+  ordinaryMesh(f);
+  const geo = new T.PlaneGeometry(2, 2);
+  const count = geo.attributes.position.count;
+  geo.setAttribute('center', new T.Float32BufferAttribute(new Float32Array(count * 3), 3));
+  const wireMat = new T.MeshBasicMaterial({color: 0xe0e0ff, wireframe: true});
+  const wireMesh = new T.Mesh(geo, wireMat);
+  wireMesh.frustumCulled = false;
+  f.scene.add(wireMesh);
+  t.after(() => { geo.dispose(); wireMat.dispose(); });
+
+  f.renderer.render(f.scene, f.camera);
+  await drain(f.renderer);
+  const lineDraws = f.device.snapshots.flat().filter(draw => draw.pipeline.primitive.topology === 'line-list');
+  assert.equal(lineDraws.length, 1, 'wireframe mesh with custom attribute must draw via ShaderLib line-list program');
+  assert.equal(f.renderer._passInstances.pendingBytes, 0);
+});

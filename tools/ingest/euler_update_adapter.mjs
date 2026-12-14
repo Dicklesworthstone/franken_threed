@@ -47,6 +47,7 @@ export function registerEulerUpdateOwner(object,rotation,quaternion,callback,tok
   if(isNumericObject(object))apply(set,owners,[object,{record:lookup(kernels,token),rotation,quaternion,callback}]);
 }
 export function registerEulerUpdateData(object){apply(add,dataObjects,[object]);return object;}
+export function isEulerUpdateData(object){return apply(has,dataObjects,[object]);}
 export function createEulerUpdatePlan(metadata){
   const token=freeze({}),operations=new F64(9);
   for(let i=0;i<9;i++)operations[i]=metadata.operations[i];

@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import {fileURLToPath} from 'node:url';
+import {fileURLToPath,pathToFileURL} from 'node:url';
 import {before,test} from 'node:test';
 import * as acorn from 'acorn';
 import * as walk from 'acorn-walk';
 import {rollup} from 'rollup';
 import {marchingCubesRollupPlugin} from './marching_cubes_rollup.mjs';
+import {buildApplication} from './build_application.mjs';
 import {specializeInstancedMatrixBase,specializeInstancedMatrixLoops} from './instanced_matrix_update_specialization.mjs';
 import * as reference from '../../upstream/three.js/build/three.core.js';
 
@@ -29,6 +31,20 @@ const reverse=new Function('instances','speeds','turn','temp',renamed);
 const interleaved=(await fs.promises.readFile(path.join(upstream,'examples/webgl_buffergeometry_instancing_interleaved.html'),'utf8'))
   .match(/<script type="module">([\s\S]*?)<\/script>/)[1];
 const sharedLoop=interleaved.match(/for \( let i = 0, il = instances;[\s\S]*?mesh\.instanceMatrix\.needsUpdate = true;/)[0];
+const batchPages=['webgl','webgpu'].map(backend=>{
+  const page=fs.readFileSync(path.join(upstream,'examples',backend+'_mesh_batch.html'),'utf8');
+  const source=page.match(/<script type="module">([\s\S]*?)<\/script>/)[1];
+  let loop;
+  walk.simple(acorn.parse(source,{ecmaVersion:'latest',sourceType:'module'}),{ForStatement(node){
+    const body=source.slice(node.start,node.end);
+    if(body.includes('mesh.getMatrixAt('))loop=body;
+  }});
+  assert.ok(loop);
+  return {backend,source,loop};
+});
+const batchCode=batchPages.map(({backend,loop})=>'export function '+backend+'(mesh,ids,matrix,loopNum){'+loop+'}').join('\n')+
+  '\nexport function pre(mesh,ids,matrix,loopNum){'+batchPages[0].loop.replace('matrix.multiply','matrix.premultiply')+'}';
+const batchReference=await import('data:text/javascript;base64,'+Buffer.from(batchCode).toString('base64'));
 function sharedOriginal(mesh,instances,tmpM,currentM){
   for(let i=0,il=instances;i<il;i++){
     mesh.getMatrixAt(i,currentM);
@@ -198,6 +214,103 @@ test('windowing cannot multiply the source iteration budget',async()=>{
   advance(f);
   assert.deepEqual(api.diagnostics(a.mesh),{wasmCalls:0,instances:0,reusedRotations:0,
     fallbackCalls:2,lastFailure:'INSTANCE_MATRIX_ITERATION_LIMIT'});
+});
+
+test('both pinned mesh_batch pages select indexed matrix updates from source syntax',()=>{
+  for(const {backend,source} of batchPages){
+    const {report}=specializeInstancedMatrixLoops(source,{runtimeModule:'./runtime.mjs'});
+    assert.equal(report?.compiledLoops,1,backend);
+    assert.equal(report.loops[0].mode,'indexed');
+    assert.deepEqual(report.loops[0].retainedMath,[]);
+  }
+  for(const changed of [batchCode.replaceAll('ids[ i ]','ids[ i + 1 ]'),
+    batchCode.replaceAll('mesh.setMatrixAt( id','mesh.setMatrixAt( i'),
+    batchCode.replaceAll('mesh.getMatrixAt','observe();mesh.getMatrixAt')])
+    assert.equal(specializeInstancedMatrixLoops(changed,{runtimeModule:'./runtime.mjs'}).changed,false);
+});
+
+async function indexedFixture(entryPoint){
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'f3d-indexed-')),entry=path.join(root,'entry.mjs'),out=path.join(root,'out');
+  fs.writeFileSync(entry,`import {BatchedMesh,MeshBasicMaterial,BoxGeometry,Matrix4} from '${entryPoint}';
+    export const T={BatchedMesh,MeshBasicMaterial,BoxGeometry,Matrix4};
+    export {instancedMatrixUpdateDiagnostics as diagnostics} from "\\0f3d-instanced-matrix-update-adapter";
+    export {matrixMultiplyDiagnostics as multiplyDiagnostics} from "\\0f3d-matrix-multiply-adapter";
+    export function list(){return [];}
+    ${batchCode}`);
+  const built=await buildApplication(entry,out,{specializeNumeric:{maxMemoryPages:1},packageRootUrl:pathToFileURL(upstream).href});
+  return {api:await import(pathToFileURL(path.join(out,built.entryFiles[0])).href),
+    report:built.numericSpecialization.libraryKernels.instancedMatrixUpdates};
+}
+function batchState(T,count,list=()=>[]){
+  const mesh=new T.BatchedMesh(count+1,24,36,new T.MeshBasicMaterial()),ids=list(),matrix=new T.Matrix4();
+  const geometry=mesh.addGeometry(new T.BoxGeometry()),factors=mesh.userData.rotationSpeeds=list();
+  for(let i=0;i<=count;i++){
+    const id=mesh.addInstance(geometry);
+    mesh.setMatrixAt(id,matrix.makeTranslation(1+i/71,-i,2));
+    if(i===1)continue;
+    ids.unshift(id);
+    const factor=new T.Matrix4().makeRotationX((i+1)/19);
+    factor.elements[7]=i/113;factor.elements[12]=-3;
+    factors.push(factor);
+  }
+  mesh.deleteInstance(1);
+  return {mesh,ids,matrix,geometry,factors,texture:mesh._matricesTexture};
+}
+function sameBatch(a,b){
+  assert.deepEqual(a.texture.image.data,b.texture.image.data);
+  assert.equal(a.texture.version,b.texture.version);
+  assert.equal(a.texture.source.version,b.texture.source.version);
+  assert.deepEqual(a.matrix.elements,b.matrix.elements);
+}
+test('indexed r186 updates preserve sparse IDs, reassigned slots, texture versions and final scratch across pages',async()=>{
+  const {api,report}=await indexedFixture('three/webgpu'),a=batchState(api.T,513,api.list),b=batchState(reference,513);
+  const storage=a.texture.image.data,elements=a.matrix.elements;
+  assert.equal(report.modules.find(module=>module.kind==='pinned-instanced-matrix-kernel').indexedMatrixLayout.bytesPerInstance,256);
+  for(const name of ['webgl','webgpu','pre']){
+    if(name==='webgpu')for(const side of [a,b]){
+      const id=side.mesh.addInstance(side.geometry);assert.equal(id,1);
+      side.ids[256]=id;side.factors[512].elements[3]=.125;
+    }
+    const version=a.texture.version,sourceVersion=a.texture.source.version;
+    api[name](a.mesh,a.ids,a.matrix,513);batchReference[name](b.mesh,b.ids,b.matrix,513);
+    sameBatch(a,b);
+    assert.equal(a.texture.image.data,storage);assert.equal(a.matrix.elements,elements);
+    assert.equal(a.texture.version,version+513);assert.equal(a.texture.source.version,sourceVersion+513);
+  }
+  assert.deepEqual(api.diagnostics(a.mesh),{wasmCalls:9,instances:1539,reusedRotations:0,fallbackCalls:0,lastFailure:null});
+  assert.equal(api.multiplyDiagnostics(a.matrix).wasmCalls,0);
+});
+
+test('indexed refusals retain source observations, duplicate dependencies and deleted-slot partial effects',async()=>{
+  const {api}=await indexedFixture('three');
+  for(const mode of ['duplicate','deleted','alias','accessor','proxy','image','override','upload']){
+    const a=batchState(api.T,258,api.list),b=batchState(reference,258),traces=[[],[]];
+    for(const [which,side] of [a,b].entries()){
+      const {mesh,ids,matrix,factors,texture}=side,trace=traces[which];
+      if(mode==='duplicate')ids[257]=ids[0];
+      if(mode==='deleted')ids[257]=1;
+      if(mode==='alias')factors[257]=matrix;
+      if(mode==='accessor')Object.defineProperty(ids,257,{get(){trace.push(texture.version);return 0;}});
+      if(mode==='proxy')mesh.userData.rotationSpeeds=new Proxy(factors,{
+        get(target,key){trace.push(key);return target[key];},
+        getOwnPropertyDescriptor(){assert.fail('speculative proxy probe');},
+      });
+      if(mode==='image')texture.image=new Proxy(texture.image,{
+        get(target,key){trace.push(key);return target[key];},
+        getOwnPropertyDescriptor(){assert.fail('speculative image probe');},
+      });
+      if(mode==='override'){
+        const set=mesh.setMatrixAt;
+        mesh.setMatrixAt=function(id,m){trace.push([id,texture.version,m.elements[0]]);return set.call(this,id,m);};
+      }
+      if(mode==='upload')Object.defineProperty(texture.source,'needsUpdate',{set(value){trace.push([value,texture.version]);}});
+      const run=()=>[api,batchReference][which].webgl(mesh,ids,matrix,258);
+      if(mode==='deleted')assert.throws(run,/Invalid instanceId 1/);else run();
+    }
+    sameBatch(a,b);assert.deepEqual(traces[0],traces[1],mode);
+    assert.equal(api.diagnostics(a.mesh).fallbackCalls,1,mode);
+    assert.equal(api.diagnostics(a.mesh).instances,0,mode);
+  }
 });
 
 test('switching layouts with equal byte lengths invalidates cached Euler coefficients',()=>{
