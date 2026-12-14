@@ -429,6 +429,11 @@ function createResidency(device, geometry, {
     if (failed) throw stop(caught);
     return result;
   }
+  function uploaded(record, bytes) {
+    record.revision++;
+    record.lastUpload = ++stats.uploads;
+    stats.uploadedBytes += bytes;
+  }
   function write(record, array, start, end, fullUpload = false) {
     if (record.divisor > 1) {
       if (start === end) return;
@@ -449,7 +454,7 @@ function createResidency(device, geometry, {
       const from = Math.floor(start / stride) * stride * divisor * 4;
       const to = Math.ceil(end / stride) * stride * divisor * 4;
       native(() => device.queue.writeBuffer(record.buffer, from, shadow, from, to - from));
-      record.revision++; stats.uploads++; stats.uploadedBytes += to - from;
+      uploaded(record, to - from);
       return;
     }
     if (record.conversion) {
@@ -457,7 +462,7 @@ function createResidency(device, geometry, {
       const floats = new (record.conversion.integer ?? Float32Array)(record.shadow.buffer, start * 4, end - start), element = record.conversion.element;
       for (let i = start; i < end; i++) floats[i - start] = element(array[i]);
       native(() => device.queue.writeBuffer(record.buffer, start * 4, record.shadow, start * 4, (end - start) * 4));
-      record.revision++; stats.uploads++; stats.uploadedBytes += (end - start) * 4;
+      uploaded(record, (end - start) * 4);
       return;
     }
     // Only the scene bridge owns these buffers exclusively. Public residency
@@ -489,7 +494,7 @@ function createResidency(device, geometry, {
     if (from === 0 && bytes.byteLength >= record.logicalBytes) record.shadowStale = false;
     const offset = Math.floor(from / 4) * 4, limit = align4(from + bytes.byteLength);
     native(() => device.queue.writeBuffer(record.buffer, offset, record.shadow, offset, limit - offset));
-    record.revision++; stats.uploads++; stats.uploadedBytes += limit-offset;
+    uploaded(record, limit - offset);
   }
   function writeAlignedWords(record, start, words) {
     const bytes = new Uint8Array(words.buffer, words.byteOffset, words.byteLength);
@@ -499,7 +504,7 @@ function createResidency(device, geometry, {
     if (registry === programStates) return writeBytes(record, start * 4, bytes);
     record.shadowStale = true;
     native(() => device.queue.writeBuffer(record.buffer, start * 4, bytes, 0, bytes.byteLength));
-    record.revision++; stats.uploads++; stats.uploadedBytes += bytes.byteLength;
+    uploaded(record, bytes.byteLength);
   }
   function update({maxAdditionalBytes = maxBytes} = {}) {
     live(); if (busy) fail('REENTRANT', 'Cannot update geometry from an upload callback');
@@ -640,9 +645,9 @@ function createResidency(device, geometry, {
       // from CPU residency. Exclude external GPU writers and never read the
       // application's current array.
       const vertexBuffers = Object.freeze(shape.streams.map(e => records.get(e.owner).buffer));
-      let corners = null;
+      let corners = null, checkedUpload = stats.uploads;
       if (registry === programStates && sceneOwnedBuffers && sourceAttributeCallbacks && indexData &&
-          !shape.instanced && !shared.length && shape.streams.length &&
+          !shared.length && shape.streams.some(stream => stream.stepMode === 'vertex') &&
           !shape.streams.some(stream => records.get(stream.owner).shadowStale)) {
         // An attribute can be replaced with a different, already resident one
         // without a new upload. Include stream identity as well as write history.
@@ -650,7 +655,6 @@ function createResidency(device, geometry, {
           current.signature === shape.signature && current.vertexCount === shape.vertexCount &&
           vertexBuffers.every((buffer, i) => buffer === current.vertexBuffers[i]);
         corners = reuse ? current.corners : Object.freeze({
-          uploads: stats.uploads,
           copy(stream, first, count, destination, order) {
             const stride = shape.layouts[stream].arrayStride / 4;
             const source = new Uint32Array(records.get(shape.streams[stream].owner).shadow.buffer);
@@ -671,8 +675,13 @@ function createResidency(device, geometry, {
         get corners() {
           // A draw inside a later onUpload callback can already see accepted
           // writes, even if that callback throws and this snapshot stays live.
-          if (corners && corners.uploads !== stats.uploads)
-            corners = Object.freeze({uploads: stats.uploads, copy: corners.copy});
+          // Instance updates keep their original bindings. The index cache
+          // checks indexRevision separately, so only vertex writes need a new reader.
+          if (corners && checkedUpload !== stats.uploads) {
+            if (shape.streams.some(s => s.stepMode === 'vertex' && records.get(s.owner)?.lastUpload > checkedUpload))
+              corners = Object.freeze({copy: corners.copy});
+            checkedUpload = stats.uploads;
+          }
           return corners;
         },
         readIndex: indexData ? i => indexData[integer(i, 0, shape.indexCount - 1, 'resident index')] : null,

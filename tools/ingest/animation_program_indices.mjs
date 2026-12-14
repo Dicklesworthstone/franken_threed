@@ -17,7 +17,7 @@ export function createProgramIndexLowering(device, {label, fail, maxBytes = 64 *
     if (!resources.delete(entry)) return;
     allocatedBytes -= entry.size;
     entry.buffer?.destroy();
-    for (const buffer of entry.result.vertexBuffers ?? []) buffer.destroy();
+    for (const buffer of entry.owned ?? []) buffer.destroy();
   }
   function drain() {
     // Only older-frame entries may be fenced: the caller submits all prior
@@ -69,7 +69,8 @@ export function createProgramIndexLowering(device, {label, fail, maxBytes = 64 *
     if (entry.expanded) { entry.expanded.frame = frame; return entry.expanded.result; }
     const {first, end, topology, flat} = entry;
     const vertices = entry.result ? entry.result.count : end - first - (end - first) % 3;
-    const size = vertices * geometry.layouts.reduce((n, layout) => n + layout.arrayStride, 0);
+    const size = vertices * geometry.layouts.reduce((n, layout) =>
+      layout.stepMode === 'instance' ? n : n + layout.arrayStride, 0);
     if (!size || size > maximum || size > maxBytes - allocatedBytes) return entry.result;
     // Restart markers reset triangle grouping. Reuse the resident-index
     // walker so incomplete runs cannot contribute vertices across a break.
@@ -78,18 +79,22 @@ export function createProgramIndexLowering(device, {label, fail, maxBytes = 64 *
     for (let i = 0; i < vertices; i++) {
       if ((order ? order[i] : geometry.readIndex(first + i)) >= geometry.vertexCount) return entry.result;
     }
-    const vertexBuffers = [];
+    // Instance slots still advance per instance, including repeated divisors.
+    // Their buffers belong to the geometry and outlive this expansion.
+    const vertexBuffers = [...geometry.vertexBuffers], owned = [];
     try {
       for (const [stream, layout] of geometry.layouts.entries()) {
+        if (layout.stepMode === 'instance') continue;
         const buffer = device.createBuffer({label: `${label}/cube-corners`, size: vertices * layout.arrayStride,
           usage: 32, mappedAtCreation: true});
-        vertexBuffers.push(buffer);
+        owned.push(buffer);
+        vertexBuffers[stream] = buffer;
         corners.copy(stream, first, vertices, new Uint32Array(buffer.getMappedRange()), order);
         buffer.unmap();
       }
-    } catch (error) { for (const buffer of vertexBuffers) buffer.destroy(); throw error; }
+    } catch (error) { for (const buffer of owned) buffer.destroy(); throw error; }
     const result = Object.freeze({buffer: null, count: vertices, vertexBuffers: Object.freeze(vertexBuffers)});
-    entry.expanded = {size, result, corners, frame};
+    entry.expanded = {size, result, corners, frame, owned};
     resources.add(entry.expanded); allocatedBytes += size;
     return result;
   }

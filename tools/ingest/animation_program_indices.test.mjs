@@ -100,13 +100,18 @@ test('ordinary index residency also survives an onUpload array release', t => {
   assert.doesNotThrow(() => g.update()); assert.equal(g.bufferBytes, 44);
 });
 async function cubeFixture(t, maxBytes, vertexIndex = false, explicitLod = false, {
-  data = [3, 1, 2, 0, 2, 1], vertices = 4, instanceHistory, C = Uint16Array,
+  data = [3, 1, 2, 0, 2, 1], vertices = 4, instanceHistory, C = Uint16Array, instanced,
 } = {}) {
   const f = fixture(t, {maxBytes, data, C});
+  if (instanced !== undefined) {
+    f.source.isInstancedBufferGeometry = instanced;
+    f.source.attributes.shift = attribute(new Float32Array([7, 9]), {isInstancedBufferAttribute:true, meshPerAttribute:2});
+  }
   const program = compileEsslProgram(
     `#version 300 es
+    ${instanced !== undefined ? 'in float shift;' : ''}
     in vec3 position; out vec3 dir;
-    void main() { dir = position; gl_Position = vec4(position, ${vertexIndex ? 'float(gl_VertexID)' : '1.0'}); }`,
+    void main() { dir = position${instanced !== undefined ? ' + vec3(shift)' : ''}; gl_Position = vec4(position, ${vertexIndex ? 'float(gl_VertexID)' : '1.0'}); }`,
     `#version 300 es
     precision highp float; in vec3 dir; uniform samplerCube env; out vec4 color;
     void main() { color = ${explicitLod ? 'textureLod(env, dir, 0.0)' : 'texture(env, dir)'}; }`);
@@ -119,6 +124,37 @@ async function cubeFixture(t, maxBytes, vertexIndex = false, explicitLod = false
   const r = await f.owner.add(gpu, {program, raster, textures:[{view:{}, sampler:{}, samplerDescriptor:{lodMaxClamp:5}}]});
   f.owner.begin();
   return {...f, position, gpu, draw: (opts = {}) => f.stage(r, {programUniforms:new Uint8Array(program.reflection.uniformBufferSize), ...opts})};
+}
+for (const instanced of [true, false]) {
+  test(`cube expansion preserves instance slots and divisors (instanced geometry: ${instanced})`, async t => {
+    const data = [3,1,2,65535,0,2,1];
+    const f = await cubeFixture(t, instanced ? 96 : 120, false, false, {instanced, data});
+    const g = programGeometrySnapshot(f.gpu, f.device);
+    const slot = g.layouts.findIndex(l => l.stepMode === 'instance'), vertex = 1 - slot;
+    const resident = g.vertexBuffers[slot];
+    const draw = () => f.draw({instanceCount: instanced ? 6 : 4});
+    const first = draw();
+    assert.equal(first.indexBuffer, null);
+    assert.equal(first.instanceCount, 4);
+    assert.equal(first.vertexBuffers[slot], resident);
+    assert.deepEqual([...new Float32Array(resident.bytes.buffer)], [7,7,9,9]);
+    const expanded = first.vertexBuffers[vertex];
+    assert.deepEqual([...new Float32Array(expanded.bytes.buffer)].filter((_, i) => i%3 === 0), [9,3,6,0,6,3]);
+    const shift = f.source.attributes.shift;
+    shift.array[1] = 13; shift.version++; f.gpu.update();
+    assert.equal(draw().vertexBuffers[vertex], expanded);
+    assert.deepEqual([...new Float32Array(resident.bytes.buffer)], [7,7,13,13]);
+    const release = f.hold(); f.owner.begin();
+    f.position.array[9] = 90; f.position.version++; f.gpu.update();
+    assert.deepEqual(words(draw()), [3,1,2,0,2,1]);
+    release(); await Promise.resolve(); await Promise.resolve();
+    assert.equal(expanded.dead, true);
+    assert.equal(resident.dead, false);
+    f.breakMapping();
+    assert.throws(draw, /mapping failed/);
+    assert.equal(resident.dead, false);
+    assert.equal(f.buffers.at(-1).dead, true);
+  });
 }
 test('implicit cube LOD expands only submitted corners and tracks resident vertex and index changes', async t => {
   const f = await cubeFixture(t, 1024);
