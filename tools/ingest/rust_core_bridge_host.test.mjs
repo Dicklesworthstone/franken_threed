@@ -202,17 +202,76 @@ test('partial construction failure releases both GPU buffers and the Wasm owner'
   assert.equal(f.buffers[0].destroyed, 1); assert.equal(f.core.freed, 1);
 });
 
-test('device loss stops use and late completion never enters a freed Wasm owner', async () => {
-  const f = fixture(); add(f, [1, 0, 0]); f.bridge.beginFrame(); const encoder = f.encoder(); f.bridge.encodeTransformUpdates(encoder);
-  f.device.queue.submit([encoder.finish()]); const frame = f.bridge.finishFrame(); const calls = f.core.calls;
+function submitGrowingTable(f) {
+  f.bridge.beginFrame();
+  const encoder = f.encoder();
+  add(f, [1, 0, 0]);
+  const old = f.bridge.encodeTransformUpdates(encoder).buffer;
+  add(f, [2, 0, 0]); add(f, [3, 0, 0]);
+  f.bridge.encodeTransformUpdates(encoder);
+  f.device.queue.submit([encoder.finish()]);
+  return {old, ...f.bridge.finishFrame()};
+}
+
+test('a queue acknowledgement retires every earlier submission and no later ones', {timeout: 2000}, async () => {
+  const f = fixture(), first = submitGrowingTable(f);
+  f.bridge.beginFrame(); f.device.queue.submit([]); const second = f.bridge.finishFrame();
+  f.bridge.beginFrame(); f.device.queue.submit([]); const third = f.bridge.finishFrame();
+  assert.throws(() => f.bridge.retireCompletedEpoch(1n), /RUST_CORE_UNACKNOWLEDGED/);
+  assert.equal(f.core.calls, 0); assert.equal(first.old.destroyed, 0);
+  f.completions[1].resolve();
+  assert.equal(await second.completionPromise, 2n);
+  assert.equal(first.old.destroyed, 1); assert.equal(await first.completionPromise, 1n);
+  assert.equal(f.bridge.retireCompletedEpoch(2), 0);
+  assert.throws(() => f.bridge.retireCompletedEpoch(3n), /RUST_CORE_UNACKNOWLEDGED/);
+  f.completions[0].resolve(); await Promise.resolve();
+  assert.equal(f.core.calls, 1); assert.equal(first.old.destroyed, 1);
+  f.completions[2].resolve(); assert.equal(await third.completionPromise, 3n);
+  assert.equal(f.core.calls, 2); f.bridge.dispose();
+});
+
+test('device loss stops use and late completion never enters a freed Wasm owner', {timeout: 2000}, async () => {
+  const f = fixture(), frame = submitGrowingTable(f), calls = f.core.calls;
   f.loseDevice({message: 'test loss'}); await Promise.resolve();
   assert.throws(() => f.bridge.beginFrame(), /RUST_CORE_DEVICE_LOST/); assert.equal(f.core.freed, 1);
-  f.completions[0].resolve(); await frame.completionPromise; assert.equal(f.core.calls, calls);
+  await assert.rejects(frame.completionPromise, /RUST_CORE_DEVICE_LOST: test loss/);
+  assert.equal(frame.old.destroyed, 1);
+  f.completions[0].resolve(); await Promise.resolve(); assert.equal(f.core.calls, calls);
   assert.ok(f.buffers.every(buffer => buffer.destroyed === 1)); f.bridge.dispose(); assert.equal(f.core.freed, 1);
 });
 
-test('completion failure terminalizes the bridge without recycling in-flight storage', async () => {
-  const f = fixture(); f.bridge.beginFrame(); const frame = f.bridge.finishFrame(); f.completions[0].reject(new Error('queue failed'));
-  await assert.rejects(frame.completionPromise, /queue failed/); assert.throws(() => f.bridge.beginFrame(), /queue failed/);
-  assert.equal(f.core.freed, 1); assert.ok(f.buffers.every(buffer => buffer.destroyed === 1));
+test('queue and retirement failures or disposal reject all pending epochs without recycling', {timeout: 2000}, async () => {
+  for (const mode of ['queue', 'retire', 'dispose']) {
+    const f = fixture(), first = submitGrowingTable(f);
+    f.bridge.beginFrame(); f.device.queue.submit([]); const second = f.bridge.finishFrame();
+    const expected = mode === 'dispose' ? /RUST_CORE_DISPOSED/ : new RegExp(mode + ' failed');
+    if (mode === 'dispose') f.bridge.dispose();
+    if (mode === 'queue') f.completions[1].reject(new Error('queue failed'));
+    if (mode === 'retire') {
+      f.core.retire_completed_epoch = () => { throw 'retire failed'; }; // wasm-bindgen JsValue string
+      f.completions[1].resolve();
+    }
+    await assert.rejects(second.completionPromise, expected);
+    await assert.rejects(first.completionPromise, expected);
+    assert.throws(() => f.bridge.beginFrame(), expected);
+    for (const completion of f.completions) completion.resolve();
+    await Promise.resolve();
+    assert.equal(f.core.calls, 0); assert.equal(f.core.freed, 1);
+    assert.ok(f.buffers.every(buffer => buffer.destroyed === 1));
+  }
+});
+
+test('a synchronous failure after submission cannot leave an accepted frame cancellable', {timeout: 2000}, async () => {
+  for (const mode of ['watch', 'motion', 'finish']) {
+    const f = fixture(), first = submitGrowingTable(f);
+    f.bridge.beginFrame(); f.device.queue.submit([]);
+    if (mode === 'watch') f.device.queue.onSubmittedWorkDone = () => { throw new Error('watch failed'); };
+    if (mode === 'finish') f.core.finish_frame = () => { throw new Error('finish failed'); };
+    const expected = mode === 'motion' ? /missing motion snapshot/ : new RegExp(mode + ' failed');
+    assert.throws(() => f.bridge.finishFrame({presentMotion: mode === 'motion'}), expected);
+    assert.throws(() => f.bridge.cancelFrame(), expected);
+    await assert.rejects(first.completionPromise, expected);
+    assert.equal(f.bridge.getTelemetry().framesSubmitted, 2);
+    assert.equal(f.core.freed, 1); assert.ok(f.buffers.every(buffer => buffer.destroyed === 1));
+  }
 });

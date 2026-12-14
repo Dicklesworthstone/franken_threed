@@ -100,6 +100,8 @@ export function createRustCoreWebGpuBridge({
   let nodeCount = 0, sceneBuffer = null, sceneCapacity = 0, sceneNeedsFullUpload = false;
   let pendingWrite = false;
   let transformCopies = [], retiredBuffers = [];
+  const pendingFrames = new Map();
+  let completedEpoch = 0n;
   let framesSubmitted = 0;
   let stagingUploadsTotal = 0;
   let lastFrameUploads = 0;
@@ -119,6 +121,12 @@ export function createRustCoreWebGpuBridge({
   function dispose() {
     if (disposed) return;
     disposed = true;
+    const error = terminalError ?? new Error('RUST_CORE_DISPOSED: RustCoreWebGpuBridge has been disposed');
+    for (const frame of pendingFrames.values()) {
+      frame.reject(error);
+      for (const buffer of frame.retired) buffer.destroy();
+    }
+    pendingFrames.clear();
     for (const buffer of [...ringBuffers, ...retiredBuffers]) buffer.destroy();
     sceneBuffer?.destroy();
     retiredBuffers = []; transformCopies = [];
@@ -127,10 +135,27 @@ export function createRustCoreWebGpuBridge({
 
   function stop(reason) {
     if (disposed) return;
-    terminalError = reason instanceof Error ? reason : new Error(`RUST_CORE_DEVICE_LOST: ${reason?.message ?? 'WebGPU device lost'}`);
+    // wasm-bindgen can throw a string. Preserve the operation's failure
+    // instead of reporting a device loss for every non-Error rejection.
+    terminalError = reason instanceof Error ? reason : new Error(String(reason));
     dispose();
   }
-  device.lost?.then(stop, stop);
+  device.lost?.then(info => stop(new Error(`RUST_CORE_DEVICE_LOST: ${info?.message ?? 'WebGPU device lost'}`)), stop);
+
+  function acknowledge(epoch) {
+    // A later queue acknowledgement covers all earlier submissions. Late
+    // callbacks after loss, disposal or a higher acknowledgement own nothing.
+    if (!pendingFrames.has(epoch)) return;
+    try { core.retire_completed_epoch(epoch); }
+    catch (error) { stop(error); return; }
+    completedEpoch = epoch;
+    for (const [prior, frame] of pendingFrames) {
+      if (prior > epoch) break;
+      pendingFrames.delete(prior);
+      for (const buffer of frame.retired) buffer.destroy();
+      frame.resolve(prior);
+    }
+  }
 
   function flush() {
     ensureFrame();
@@ -299,38 +324,45 @@ export function createRustCoreWebGpuBridge({
     /**
      * Call only after queue.submit() has accepted the frame's command buffers.
      * Marks the active frame submitted and wires `device.queue.onSubmittedWorkDone()`
-     * to retire this epoch cleanly in Rust `f3d-gpu::StagingRing`.
+     * to retire through this epoch in Rust `f3d-gpu::StagingRing`. Pending
+     * completions reject on loss, disposal or a failed submission observer.
      */
     finishFrame({presentMotion = false} = {}) {
       ensureFrame();
       const epoch = activeEpoch;
-      if (presentMotion && typeof core.snapshot_previous_transforms !== 'function')
-        throw new Error('RUST_CORE_ABI: missing motion snapshot binding');
-      const [slot, bytesUsed] = core.finish_frame();
-      activeSlot = -1;
-      // Offscreen passes, parity draws and failed submissions leave history alone.
-      if (presentMotion) core.snapshot_previous_transforms();
-      if (transformCopies.length) sceneNeedsFullUpload = true;
-      transformCopies = [];
       framesSubmitted += 1;
-      const retired = retiredBuffers; retiredBuffers = [];
-      const completionPromise = device.queue.onSubmittedWorkDone().then(() => {
-        if (!disposed) {
-          core.retire_completed_epoch(epoch);
+      activeSlot = -1;
+      try {
+        const [slot, bytesUsed] = core.finish_frame();
+        if (presentMotion) {
+          if (typeof core.snapshot_previous_transforms !== 'function')
+            throw new Error('RUST_CORE_ABI: missing motion snapshot binding');
+          core.snapshot_previous_transforms();
         }
-        for (const buffer of retired) buffer.destroy();
-        return epoch;
-      }, error => {
-        for (const buffer of retired) buffer.destroy();
-        stop(error); throw error;
-      });
-      completionPromise.catch(() => {});
-      return {epoch, slot, bytesUsed, completionPromise};
+        if (transformCopies.length) sceneNeedsFullUpload = true;
+        transformCopies = [];
+        const completionPromise = new Promise((resolve, reject) => {
+          pendingFrames.set(epoch, {resolve, reject, retired: retiredBuffers});
+        });
+        retiredBuffers = [];
+        completionPromise.catch(() => {});
+        device.queue.onSubmittedWorkDone().then(() => acknowledge(epoch), stop);
+        return {epoch, slot, bytesUsed, completionPromise};
+      } catch (error) {
+        // Submission was already accepted. Its slot cannot be cancelled or
+        // reused if the runtime or completion observer failed to take it.
+        stop(error);
+        throw error;
+      }
     },
 
+    /** Repeating an acknowledged retirement is idempotent. An epoch number
+     * alone cannot establish completion of a GPU submission. */
     retireCompletedEpoch(epoch) {
       ensureLive();
-      return core.retire_completed_epoch(epochValue(epoch));
+      if (epochValue(epoch) > completedEpoch)
+        throw new RangeError('RUST_CORE_UNACKNOWLEDGED: queue has not completed this epoch');
+      return 0;
     },
 
     /** Abandon the frame and discard its command encoder. Accepted earlier
