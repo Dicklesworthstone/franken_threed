@@ -1605,12 +1605,12 @@ export async function createGpuThreeScene(device,scene,{
     }
     return true;
   }
-  function publish(next,nextRetired=new Map()){
+  function publish(next,nextRetired,usedGeometry,usedInstances){
     const drawn=new Set(next);
     for(const entry of entries)if(!drawn.has(entry)&&!nextRetired.has(entry))entry.mesh.dispose();
     for(const entry of retired.keys())if(!drawn.has(entry)&&!nextRetired.has(entry))entry.mesh.dispose();
     retired=nextRetired;
-    entries=next;lookup=new Map();const used=new Set(next.filter(e=>!e.deformation).map(e=>e.geometry)),usedInstances=new Set(next.map(e=>e.instanceSource)),usedMaterials=new Set();
+    entries=next;lookup=new Map();const usedMaterials=new Set();
     for(const entry of [...next,...retired.keys()]){
       let byMaterial=lookup.get(entry.key);if(!byMaterial)lookup.set(entry.key,byMaterial=new Map());
       let records=byMaterial.get(entry.material);if(!records)byMaterial.set(entry.material,records=[]);records.push(entry);usedMaterials.add(entry.material);
@@ -1618,7 +1618,7 @@ export async function createGpuThreeScene(device,scene,{
     const usedDeformations=new Set(next.map(e=>e.deformation).filter(Boolean));
     for(const [source,gpu] of deformations)if(!usedDeformations.has(gpu)){gpu.dispose();deformations.delete(source);}
     for(const gpu of usedDeformations){deformations.set(gpu.source,gpu);pendingDeformations.delete(gpu);}
-    for(const [g,gpu] of geometries)if(!used.has(g)){gpu.dispose();geometries.delete(g);}
+    for(const [g,gpu] of geometries)if(!usedGeometry.has(g)){gpu.dispose();geometries.delete(g);}
     const usedProgramGpus=new Set([...next,...retired.keys()].map(e=>e.programGeometry).filter(Boolean));
     for(const [source,byKey] of programGeometries){
       for(const [key,gpu] of byKey)if(!usedProgramGpus.has(gpu)){gpu.dispose();byKey.delete(key);}
@@ -1946,7 +1946,14 @@ export async function createGpuThreeScene(device,scene,{
       // Retirement must not reject a preceding submitted draw's dependency
       // wait. Drain only when pruning whole owners (never on ordinary updates),
       // then recheck source structure after this additional asynchronous boundary.
-      const usedGeometry=new Set(next.filter(e=>!e.deformation).map(e=>e.geometry)),usedInstances=new Set(next.map(e=>e.instanceSource));
+      // Program draws bind their own streams. A shared source geometry only
+      // keeps its fixed residency if a fixed draw or an upload history needs it.
+      const usedGeometry=new Set(),usedInstances=new Set(next.map(e=>e.instanceSource));
+      if(geometries.size)for(const entry of next){
+        if(entry.deformation||usedGeometry.has(entry.geometry))continue;
+        const fixed=geometries.get(entry.geometry);
+        if(fixed&&(!entry.programGeometry||!geometryAccount.canReplay(fixed)))usedGeometry.add(entry.geometry);
+      }
       const usedDeformations=new Set(next.map(e=>e.deformation).filter(Boolean));
       const nextRetired=retainUndrawn(next);
       const usedProgramGpus=new Set([...next,...nextRetired.keys()].map(e=>e.programGeometry).filter(Boolean));
@@ -2014,7 +2021,7 @@ export async function createGpuThreeScene(device,scene,{
       autoIblOwner=nextAutoIbl;pendingAutoIbl=null;autoIblBgSignature=nextAutoIblBgSignature;
       if(backgroundOwner!==nextBackground)backgroundOwner?.dispose();
       backgroundOwner=nextBackground;pendingBackground=null;
-      publish(next,nextRetired);retainedTextures=owned;textureOwner?.retain(owned);preparedShadowOnly=false;prepareVersion++;return bridge;
+      publish(next,nextRetired,usedGeometry,usedInstances);retainedTextures=owned;textureOwner?.retain(owned);preparedShadowOnly=false;prepareVersion++;return bridge;
     }catch(error){
       if(nextBackground!==backgroundOwner)nextBackground?.dispose();pendingBackground=null;
       if(nextEnvironment!==environmentOwner)nextEnvironment?.dispose();pendingEnvironment=null;

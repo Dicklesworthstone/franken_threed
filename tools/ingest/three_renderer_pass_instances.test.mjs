@@ -151,6 +151,34 @@ test('wireframe compilation previews do not hide CPU topology edits before the f
   assert.deepEqual([...new Uint16Array(bytes.buffer, bytes.byteOffset, 12)], expected);
 });
 
+test('program-only preparation retires fixed buffers after the last shared fixed draw', async t => {
+  const f = await fixture(t), mesh = ordinaryMesh(f), fixed = mesh.material;
+  const shader = new T.ShaderMaterial({
+    vertexShader: 'void main() { gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+    fragmentShader: 'void main() { gl_FragColor = vec4(1.0); }'});
+  t.after(() => shader.dispose());
+  const draw = async () => { f.renderer.render(f.scene, f.camera); await drain(f.renderer); };
+  await draw();
+  const first = f.device.snapshots.flat().find(draw => draw.streams.size);
+  const fixedBuffers = [...first.streams.values(), first.index.buffer];
+  const position = mesh.geometry.attributes.position, original = position.array[0];
+  position.array[0] += 1; // No upload request while materials change.
+  const other = new T.Mesh(mesh.geometry, shader); other.frustumCulled = false; f.scene.add(other);
+  await draw();
+  assert.ok(fixedBuffers.every(b => !b.destroyed), 'mixed draws still bind fixed buffers');
+  // A new material requires preparation. A cached draw alone cannot evict
+  // bindings that the next fixed draw can use without preparing again.
+  const next = shader.clone(); t.after(() => next.dispose());
+  f.scene.remove(other); mesh.material = next;
+  await draw();
+  assert.ok(fixedBuffers.every(b => b.destroyed), 'the shader has its own residency');
+  mesh.material = fixed;
+  await draw();
+  const last = f.device.snapshots.flat().filter(draw => draw.streams.size).at(-1);
+  const bytes = last.contents.get(last.streams.get(0));
+  assert.equal(new Float32Array(bytes.buffer, bytes.byteOffset, 1)[0], original);
+});
+
 test('warm wireframe callbacks preserve source identities and repeated rebuilds reuse index residency', async t => {
   const f = await fixture(t), mesh = ordinaryMesh(f), material = new T.ShaderMaterial({wireframe: true,
     vertexShader: 'void main() { gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',

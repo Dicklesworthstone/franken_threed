@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
-import {createGpuBufferGeometry,bufferGeometrySnapshot} from './gpu_buffer_geometry.mjs';
+import {createGpuBufferGeometry,bufferGeometrySnapshot,createGpuResidencyAccount} from './gpu_buffer_geometry.mjs';
 import {geometryDevice} from './fixtures/gpu_geometry_device.mjs';
 import {createWebGLInstanceHistory} from './webgl_instance_history.mjs';
 import {createThreePassGeometry} from './three_pass_geometry.mjs';
@@ -89,6 +89,29 @@ test('live geometry can take over a queued buffer only after the last packet and
   gpu.dispose();views.dispose();history.dispose();
 });
 
+for(const stale of [false,true])test(`queued material reuses only idle live buffers with a current shadow (stale=${stale})`,()=>{
+  const d=geometryDevice(),g=geometry(),history=createWebGLInstanceHistory({geometry:true});
+  const views=createThreePassGeometry(T,history),a=new T.BufferAttribute(new Float32Array(30000),3);
+  g.setAttribute('position',a);
+  const capture=()=>views.capture(views.inspect(g,20),new Map([[a,history.capture(a)]]));
+  capture().release();
+  const gpu=createGpuBufferGeometry(d,views.live(g),{sceneOwnedBuffers:true,instanceHistory:history,maxAttributes:1});
+  const buffer=gpu.vertexBuffer;
+  a.array[0]=2;a.needsUpdate=true;gpu.update();
+  if(stale){a.array[1]=3;a.needsUpdate=true;gpu.update();} // Direct word write bypasses the fixed shadow.
+  const packet=capture();packet.install();
+  a.array[0]=7; // Neither the queued draw nor a later live draw may see this.
+  const update=()=>gpu.update({maxAdditionalBytes:0}),finish=history.beginPrivateSubmission();
+  assert.throws(update,{code:'GEOMETRY_GPU_LIMIT'});
+  finish();
+  if(stale)assert.throws(update,{code:'GEOMETRY_GPU_LIMIT'});
+  else update();
+  packet.release();views.live(g);update();
+  assert.equal(d.buffers.length,1);assert.equal(gpu.vertexBuffer,buffer);
+  assert.equal(new Float32Array(buffer.data)[0],2);assert.equal(a.array[0],7);
+  gpu.dispose();views.dispose();history.dispose();
+});
+
 test('an upload hook can queue a later draw while live streams take over released buffers',()=>{
   const d=geometryDevice(),g=geometry(),history=createWebGLInstanceHistory({geometry:true});
   const views=createThreePassGeometry(T,history),a=g.attributes.position,b=a.clone();
@@ -163,10 +186,14 @@ test('reselecting a released CPU array restores the accepted image without repla
 test('an overflow stream retains its private history and budget while its source can return',()=>{
   const d=geometryDevice(),g=geometry(),history=createWebGLInstanceHistory({geometry:true,maxBytes:36,maxAttributes:1});
   const a=g.attributes.position,b=geometry().attributes.position;
-  const gpu=createGpuBufferGeometry(d,g,{sceneOwnedBuffers:true,instanceHistory:history,maxBytes:72});
+  const account=createGpuResidencyAccount();
+  const gpu=createGpuBufferGeometry(d,g,{account,sceneOwnedBuffers:true,instanceHistory:history,maxBytes:72});
+  assert.equal(account.canReplay(gpu),true);
   g.setAttribute('position',b);gpu.update();
+  assert.equal(account.canReplay(gpu),false,'the overflow stream owns its only copy');
   const saved=gpu.vertexBuffer;
   g.setAttribute('position',a);gpu.update();
+  assert.equal(account.canReplay(gpu),false,'detached overflow streams can still return');
   assert.equal(history.bytes,36);assert.equal(gpu.bufferBytes,72);
   b.array[0]=9;
   g.setAttribute('position',geometry().attributes.position);

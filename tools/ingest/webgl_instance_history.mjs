@@ -354,6 +354,14 @@ export function createWebGLInstanceHistory({maxBytes = 128 * 1024 * 1024, maxAtt
     },
     markPrivateGeometry(geometry, releasedOwners) { privateGeometries.set(geometry, releasedOwners); },
     releasedView(geometry, owner) { return privateGeometries.get(geometry)?.get(owner); },
+    // A queued preparation may take the live slot between submissions. A
+    // nested render must leave already encoded live draws untouched.
+    idleSource(geometry, view) {
+      if (submissions || !privateGeometries.has(geometry)) return;
+      const source = privateAttributes.get(view);
+      // Older packets still need their own copy of the earlier image.
+      if (source && histories.get(source)?.array === view.array) return source;
+    },
     isPrivateGeometry(geometry) { return privateGeometries.has(geometry); },
     onPrivateRetire(attribute, callback) {
       if (!privateAttributes.has(attribute)) return null;

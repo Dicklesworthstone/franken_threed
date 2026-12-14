@@ -69,15 +69,16 @@ export function declareImmutableGeometrySource(geometry) { immutableSources.add(
  * and learn that one failed without visiting them. holds() tells the owner
  * whether a handle reports here. */
 export function createGpuResidencyAccount() {
-  const handles = new WeakSet();
+  const handles = new WeakMap();
   let bytes = 0, failed = false;
   const account = Object.freeze({
     get bytes() { return bytes; },
     get failed() { return failed; },
     holds: handle => handles.has(handle),
+    canReplay: handle => handles.get(handle)?.() ?? false,
   });
   accounts.set(account, {
-    adopt(handle) { handles.add(handle); },
+    adopt(handle, canReplay) { handles.set(handle, canReplay); },
     charge(delta) { bytes += delta; },
     fail() { failed = true; },
   });
@@ -558,12 +559,14 @@ function createResidency(device, geometry, {
           // Only transfer raw private vertex storage. Indexed corner readers
           // can still refer to the old stream by its attribute identity.
           if (!current?.indexBuffer && !shape.indexOwner && source.elementType === Float32Array &&
-              !conversion && divisor === 1 && restorable(owner) && instanceHistory.eligible(entry)) {
-            const view = instanceHistory.releasedView?.(geometry, owner);
-            const prior = view && !shape.owners.has(view) && records.get(view);
+              !conversion && divisor === 1 && sceneOwnedBuffers && sourceAttributeCallbacks && instanceHistory) {
+            const donor = restorable(owner) && instanceHistory.eligible(entry)
+              ? instanceHistory.releasedView?.(geometry, owner) : instanceHistory.idleSource?.(geometry, owner);
+            const prior = donor && !shape.owners.has(donor) && records.get(donor);
             if (prior && !prior.borrowed && !prior.conversion && prior.divisor === 1 &&
+                (prior.releasePrivate || (prior.historyRevision !== undefined && restorable(donor))) &&
                 prior.elementType === source.elementType && prior.logicalBytes === logical && !prior.shadowStale) {
-              (released ??= new Map()).set(owner, view);
+              (released ??= new Map()).set(owner, donor);
               continue;
             }
           }
@@ -603,16 +606,16 @@ function createResidency(device, geometry, {
           const divisor = entry.divisor ?? 1;
           const size = Math.max(4, align4(divisor > 1 ? Math.ceil(array.length / entry.stride) * entry.stride * divisor * 4
             : entry.conversion ? array.length * 4 : array.byteLength));
-          const view = released?.get(owner), prior = view && records.get(view);
+          const donor = released?.get(owner), prior = donor && records.get(donor);
           if (prior) {
             // Admission reserved this buffer while idle. A hook can queue a
             // new packet but cannot update this busy residency. Leave such a
             // packet's CPU view intact; otherwise drop the old frame's alias.
-            if (instanceHistory.releasedView(geometry, owner) === view) view.array = null;
-            prior.releasePrivate?.(); records.delete(view); webglHistory(device, view).residents--;
+            if (prior.releasePrivate && instanceHistory.releasedView(geometry, owner) === donor) donor.array = null;
+            prior.releasePrivate?.(); records.delete(donor); webglHistory(device, donor).residents--;
           }
-          // Only the physical bytes transfer. Replay the live owner's accepted
-          // image against the matching shadow, never the packet's version.
+          // Only the physical bytes transfer. Replay the new owner's accepted
+          // image against the matching shadow with a fresh version history.
           const shadow = prior?.shadow ?? new Uint8Array(size);
           record = {buffer: prior?.buffer ?? native(() => device.createBuffer({label, size, usage: 4|8|16|32})),
             shadow, logicalBytes: entry.conversion ? array.length * 4 : array.byteLength, elementType: array.constructor,
@@ -874,7 +877,14 @@ function createResidency(device, geometry, {
     settled: () => settled !== null && settled === current,
     canReplaceImmutable: nextGeometry => planImmutableReplacement(nextGeometry) !== null,
     replaceImmutable});
-  ledger?.adopt(handle);
+  ledger?.adopt(handle, () => {
+    // A material switch can discard a fixed draw's copy only if no stream
+    // depends on it as the sole history of GPU-visible bytes.
+    if (!sceneOwnedBuffers || !sourceAttributeCallbacks || !instanceHistory || detached.size) return false;
+    for (const [owner, record] of records)
+      if (!record.borrowed && !record.releasePrivate && !restorable(owner)) return false;
+    return true;
+  });
   releaseDeviceLoss = subscribeGpuDeviceLoss(device.lost,
     info => { if (!disposed) stop(new BufferGeometryGpuError('GEOMETRY_GPU_LOST', info?.message || 'Device lost')); },
     error => { if (!disposed) stop(error); });
