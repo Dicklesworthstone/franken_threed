@@ -530,6 +530,52 @@ test('empty and nonfinite radius inputs, normalized attributes and shared storag
   }finally{console.error=error;}
 });
 
+test('one-page scans carry bounds across records without invoking public array hooks',async()=>{
+  const {api}=await fixture(true,{maxMemoryPages:1,maxIterations:12000});
+  for(const count of [5455,5456,11000,12001]) {
+    const values=Float32Array.from({length:count*3},(_,i)=>i%137-40);
+    values[1]=-250;values[values.length-1]=600;
+    const a=attribute(api,values),box=new api.Box3();
+    for(const key of ['buffer','byteOffset','constructor','subarray'])Object.defineProperty(a.array,key,{
+      get(){throw new Error('window used public '+key);},
+    });
+    box.setFromBufferAttribute(a);
+    same(boxValues(box),boxValues(new reference.Box3().setFromBufferAttribute(attribute(reference,values))));
+    const calls=count>12000?0:Math.ceil(count/5455);
+    assert.equal(api.diagnostics(box).wasmCalls,calls);
+    assert.equal(api.diagnostics(box).fallbackCalls,calls?0:1);
+    if(count===11000) {
+      a.array[values.length-1]=values[values.length-1]=NaN;
+      box.setFromBufferAttribute(a);
+      same(boxValues(box),boxValues(new reference.Box3().setFromBufferAttribute(attribute(reference,values))));
+      assert.equal(api.diagnostics(box).lastFailure,'GEOMETRY_BOUNDS_NAN');
+    }
+  }
+});
+
+test('one-page relative and absolute morph radii retain independent strides, normalization and final extremes',async()=>{
+  const {api}=await fixture(false,{maxMemoryPages:1});
+  const values=Float64Array.from({length:7000*3},(_,i)=>i%17-8);
+  for(const relative of [true,false]) {
+    const make=lib=>{
+      const g=new lib.BufferGeometry(),p=interleaved(lib,values,Int16Array,5,1);
+      p.normalized=true;
+      g.setAttribute('position',p);
+      const m=interleaved(lib,values,Float64Array,7,3);
+      m.setXYZ(0,-50,1,0);m.setXYZ(6999,20,90,-110);
+      g.morphAttributes.position=[m];g.morphTargetsRelative=relative;
+      g.computeBoundingBox();g.computeBoundingSphere();return g;
+    };
+    const g=make(api),expected=make(reference);
+    same(boxValues(g.boundingBox),boxValues(expected.boundingBox));
+    same(g.boundingSphere.center.toArray(),expected.boundingSphere.center.toArray());
+    assert.equal(g.boundingSphere.radius,expected.boundingSphere.radius);
+    assert.equal(api.diagnostics(g.boundingBox).wasmCalls,2);
+    assert.equal(api.diagnostics(g).wasmCalls,2+(relative?8:6));
+    assert.equal(api.diagnostics(g).fallbackCalls,0);
+  }
+});
+
 test('work-budget exhaustion and a fresh no-Wasm module resume the original complete scan',async()=>{
   const budget=await fixture(false,{maxIterations:1}),actual=new budget.api.Box3(),expected=new reference.Box3();
   actual.setFromBufferAttribute(attribute(budget.api));expected.setFromBufferAttribute(attribute(reference));same(boxValues(actual),boxValues(expected));

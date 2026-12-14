@@ -39,6 +39,13 @@ flags, strides and offsets, including views sharing one interleaved buffer.
 Successful scans also materialize the original private scratch and
 offset vectors, then return the scalar reduction to the unchanged source code.
 
+When a scan exceeds the configured Wasm heap, the adapter passes complete
+vertex records in order, carrying the private vectors and running maximum
+across calls. A relative morph reads matching rows from both streams. The
+iteration limit still applies to the entire scan. A failure in any window
+resumes the original loop before any result is published. The `wasmCalls`
+counter counts the individual calls in successfully published scans.
+
 Allocation witnesses, original methods, writable numeric cells, typed storage,
 Math identities and execution budgets guard the scan. Interleaved views require
 the pinned count getter, witnessed backing buffers and ordinary numeric layout

@@ -455,13 +455,16 @@ export function isolatedNumericF32View(view, minimumLength, otherViews) {
   } catch { return false; }
 }
 
-/** A checked subview for a source-proven Float32 access interval. Construct
- * directly from native slots so neither public getters nor species run. */
-export function numericF32Window(view, start, end) {
-  const {buffer, offset, length} = arrayInfo(view, {name:'float window', type:'f32[]'}, false);
+/** Construct a checked subview from native slots without public getters or species. */
+export function numericArrayWindow(view, type, start, end) {
+  const {buffer, offset, length, ArrayType, elementBytes} = arrayInfo(view, {name:'array window', type}, false);
   if (!isSafeInteger(start) || !isSafeInteger(end) || start < 0 || end < start || end > length)
-    refuse('KERNEL_ARRAY_LENGTH', 'Float window exceeds its public view');
-  return new F32Array(buffer, offset + start * 4, end - start);
+    refuse('KERNEL_ARRAY_LENGTH', 'Array window exceeds its public view');
+  return new ArrayType(buffer, offset + start * elementBytes, end - start);
+}
+
+export function numericF32Window(view, start, end) {
+  return numericArrayWindow(view, 'f32[]', start, end);
 }
 
 /**

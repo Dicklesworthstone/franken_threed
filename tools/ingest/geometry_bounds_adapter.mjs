@@ -2,7 +2,7 @@
  * makeEmpty call has already executed. A miss resumes only its original scan;
  * a success materializes the same min/max and escaped private scratch objects.
  */
-import {geometryKernelBytes,geometryKernelVariants,instantiateNumericKernel} from './numeric_kernel_runtime.mjs';
+import {geometryKernelBytes,geometryKernelVariants,instantiateNumericKernel,numericArrayWindow} from './numeric_kernel_runtime.mjs';
 import {isNumericObject} from './numeric_objects.mjs';
 import {matrixNumericPlatformIntact} from './matrix_multiply_adapter.mjs';
 const apply=Reflect.apply,descriptor=Object.getOwnPropertyDescriptor,prototype=Object.getPrototypeOf;
@@ -105,7 +105,7 @@ function attributeInput(attribute) {
       const current=record.normalization.resolveTypes();
       for(let i=0;i<normalizedTypes.length;i++)if(current[i]!==layouts[normalizedTypes[i]].Type)return null;
     }
-    return {values,count,stride,offset,type:layout.type,normalized};
+    return {values,count,stride,offset,type:layout.type,normalized,elementBytes:layout.Type.BYTES_PER_ELEMENT};
   }catch{return null;}
 }
 function inputs(owner,attribute,scratch) {
@@ -128,6 +128,37 @@ function kernel(record,variant) {
   }
   return variant.kernel;
 }
+function rows(input,start,count) {
+  if(input===emptyBase || (start===0 && count===input.count))return input.values;
+  return numericArrayWindow(input.values,input.type,start*input.stride,(start+count)*input.stride);
+}
+// Each derived scan has one iteration per vertex. Its only writes are the
+// nine private f64 cells. Carry them and the ordered radius reduction through
+// complete records, publishing nothing to source vectors between calls.
+function scan(runtime,input,base,maximum) {
+  const {count,state,stride,offset,normalized}=input;
+  const relative=base!==null && base!==emptyBase;
+  const {maxMemoryPages,maxIterations}=runtime.manifest;
+  const rowBytes=stride*input.elementBytes+(relative?base.stride*base.elementBytes:0);
+  // Align the second stream. The remaining end is already f64 aligned.
+  const available=maxMemoryPages*65536-9*8-(relative?base.elementBytes-1:0);
+  const capacity=available/rowBytes;
+  // Retain the original guard if a row cannot fit or splitting would
+  // replenish the iteration budget of an otherwise refused scan.
+  const limit=count>maxIterations || capacity<1?count:capacity-capacity%1;
+  let start=0,calls=0;
+  do {
+    const size=count-start>limit?limit:count-start;
+    const values=rows(input,start,size);
+    if(base)maximum=runtime.run(values,rows(base,start,size),state,size,stride,base.stride,
+      offset,base.offset,maximum,relative?1:0,normalized?1:0,base.normalized?1:0);
+    else runtime.run(values,state,size,stride,offset,normalized?1:0);
+    calls++;
+    start+=size;
+  }while(start<count);
+  return {maximum,calls};
+}
+
 export function tryGeometryBoxBounds(owner,token,attribute,scratch) {
   if(!isNumericObject(owner) || !matrixNumericPlatformIntact())return false;
   let stats=get(statistics,owner);if(!stats){stats={wasmCalls:0,fallbackCalls:0,lastFailure:null};set(statistics,owner,stats);}
@@ -142,7 +173,8 @@ export function tryGeometryBoxBounds(owner,token,attribute,scratch) {
   // before borrowing data; the admitted scan and publication invoke no hooks.
   if(!matrixNumericPlatformIntact() || !(input=inputs(owner,attribute,scratch)) || input.normalized && !variant.normalization)
     return fallback('GEOMETRY_BOUNDS_GUARD');
-  try{runtime.run(input.values,input.state,input.count,input.stride,input.offset,input.normalized?1:0);}
+  let result;
+  try{result=scan(runtime,input,null);}
   catch{return fallback(runtime.diagnostics.lastGuardFailure??'GEOMETRY_BOUNDS_EXECUTION');}
   // Preserve source-produced NaN bits for later typed-buffer observations.
   for(let i=0;i<9;i++)if(input.state[i]!==input.state[i])return fallback('GEOMETRY_BOUNDS_NAN');
@@ -150,7 +182,7 @@ export function tryGeometryBoxBounds(owner,token,attribute,scratch) {
     const target=[input.min,input.max,input.scratch][i];
     target.x=input.state[i*3];target.y=input.state[i*3+1];target.z=input.state[i*3+2];
   }
-  stats.wasmCalls++;stats.lastFailure=null;return true;
+  stats.wasmCalls+=result.calls;stats.lastFailure=null;return true;
 }
 export function geometryBoundsDiagnostics(owner) {
   return freeze({...get(statistics,owner)??{wasmCalls:0,fallbackCalls:0,lastFailure:null}});
@@ -186,12 +218,11 @@ export function tryGeometryRadiusBounds(owner,token,method,attribute,position,ce
       input.normalized && !variant.normalization || input.base.normalized && !variant.baseNormalization)
     return fallback('GEOMETRY_BOUNDS_GUARD');
   let result;
-  try{result=runtime.run(input.values,input.base.values,input.state,input.count,input.stride,input.base.stride,
-    input.offset,input.base.offset,maximum,relative?1:0,input.normalized?1:0,input.base.normalized?1:0);}
+  try{result=scan(runtime,input,input.base,maximum);}
   catch{return fallback(runtime.diagnostics.lastGuardFailure??'GEOMETRY_BOUNDS_EXECUTION');}
-  if(result!==result)return fallback('GEOMETRY_BOUNDS_NAN');
+  if(result.maximum!==result.maximum)return fallback('GEOMETRY_BOUNDS_NAN');
   for(let i=0;i<9;i++)if(input.state[i]!==input.state[i])return fallback('GEOMETRY_BOUNDS_NAN');
   scratch.x=input.state[0];scratch.y=input.state[1];scratch.z=input.state[2];
   if(relative){offset.x=input.state[6];offset.y=input.state[7];offset.z=input.state[8];}
-  stats.wasmCalls++;stats.lastFailure=null;return result;
+  stats.wasmCalls+=result.calls;stats.lastFailure=null;return result.maximum;
 }
