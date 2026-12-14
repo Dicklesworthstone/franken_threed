@@ -30,7 +30,7 @@ function fixture() {
     render(input, frame) {
       if (controls.renderError) throw controls.renderError;
       sceneFrames.push({input, frame});
-      assert.equal(frame.colorView.texture.format, 'rgba16float');
+      assert.equal(frame.colorView.texture.format, factoryOptions.format);
       assert.equal(frame.colorView.texture.destroyed, 0);
       const encoder = f.device.createCommandEncoder();
       const pass = encoder.beginRenderPass({colorAttachments: [{view: frame.colorView,
@@ -391,10 +391,29 @@ test('suspension performs neither source nor output work, and resumption uses cu
   r.dispose(); drained(f);
 });
 
-test('invalid frame output and nonopaque/load profiles fail before scene or output submission', async () => {
+test('persistent linear color and depth can be loaded independently across presentations', async () => {
+  for (const format of ['rgba8unorm', 'rgba16float', 'rgba32float']) {
+    const f = fixture(), r = await make(f, {renderTarget: {format}});
+    r.render(null);
+    r.render(null, {loadOp: 'load'});
+    r.render(null, {depthLoadOp: 'load'});
+    await r.whenIdle();
+    const [first, color, depth] = f.sceneFrames.map(entry => entry.frame);
+    assert.equal(first.colorView.texture.format, format);
+    assert.equal(color.loadOp, 'load');
+    assert.equal(color.colorView.texture, first.colorView.texture);
+    assert.equal(depth.depthLoadOp, 'load');
+    assert.equal(depth.depthView.texture, first.depthView.texture);
+    assert.equal(f.presented.length, 3);
+    r.dispose(); drained(f);
+  }
+});
+
+test('invalid frame output, alpha and load operations fail before scene or output submission', async () => {
   const f = fixture(), r = await make(f);
   for (const frame of [{output: {exposure: NaN}}, {output: {toneMapping: 'unknown'}}, {output: {format: 'rgba16float'}},
-    {loadOp: 'load'}, {depthLoadOp: 'load'}, {clearColor: [0, 0, 0, 0]}, {clearColor: [0, 0, Infinity, 1]}]) {
+    {loadOp: 'discard'}, {depthLoadOp: 'store'}, {stencilLoadOp: null},
+    {clearColor: [0, 0, 0, 0]}, {clearColor: [0, 0, Infinity, 1]}]) {
     assert.throws(() => r.render(null, frame));
     assert.equal(f.calls.submissions.length, 0); assert.equal(r.failed, false);
   }
@@ -423,7 +442,7 @@ test('HDR budget failure preserves the old image resources and can be retried at
 test('invalid construction options fail without requesting a device or allocating resources', async () => {
   const f = fixture();
   for (const options of [{output: {toneMapping: 'invalid'}}, {output: {exposure: 65505}}, {output: {inputAlpha: 'straight'}},
-    {renderTarget: {format: 'rgba8unorm'}}, {renderTarget: {sampleCount: 2}}, {renderTarget: {maxBytes: 0}},
+    {renderTarget: {format: 'rgba8unorm-srgb'}}, {renderTarget: {sampleCount: 2}}, {renderTarget: {maxBytes: 0}},
     {target: {sampleCount: 4}}, {target: {depthFormat: 'depth32float'}}, {unknown: 1}])
     await assert.rejects(make(f, options));
   assert.equal(f.calls.textures.length, 0); assert.equal(f.calls.buffers.length, 0);

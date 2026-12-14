@@ -1792,7 +1792,8 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
     }
     setRenderTarget(renderTarget, activeCubeFace = 0, activeMipmapLevel = 0) {
       if (renderTarget !== null) inspectThreeRenderTargetMip(this._targets.capture(renderTarget).shape,
-        activeMipmapLevel, activeCubeFace, {webgl: this._shaderEncodedOutput, generateMipmaps: renderTarget.texture.generateMipmaps});
+        activeMipmapLevel, activeCubeFace, {webgl: this._shaderEncodedOutput, generateMipmaps: renderTarget.texture.generateMipmaps,
+          selectionOnly: !this._shaderEncodedOutput});
       else if (activeMipmapLevel !== 0 || activeCubeFace !== 0) fail('UNSUPPORTED', 'The canvas has only mip level and face zero');
       this._renderTarget = renderTarget;
       this._activeCubeFace = activeCubeFace;

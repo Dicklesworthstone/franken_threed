@@ -504,6 +504,26 @@ for (const acceptedMip of [0, 1]) test(`deferred depth capture retains accepted 
   assert.equal(renderer.getActiveMipmapLevel(), 1 - acceptedMip);
 });
 
+test('selecting a native cube mip is independent of private depth attachment admission', async t => {
+  const {renderer, textures, events} = await fixture(t);
+  const target = new THREE.CubeRenderTarget(16);
+  target.texture.generateMipmaps = true;
+  t.after(() => target.dispose());
+  const before = [textures.length, events.length];
+  renderer.setRenderTarget(target, 3, 1);
+  assert.equal(renderer.getRenderTarget(), target);
+  assert.equal(renderer.getActiveCubeFace(), 3);
+  assert.equal(renderer.getActiveMipmapLevel(), 1);
+  assert.throws(() => renderer.setRenderTarget(target, 6, 1), {code: 'THREE_TARGET_FACE'});
+  assert.throws(() => renderer.setRenderTarget(target, 3, 5), {code: 'THREE_TARGET_MIP'});
+  assert.throws(() => renderer.clear(), {code: 'THREE_TARGET_MIP'});
+  assert.deepEqual([textures.length, events.length], before);
+  renderer.setRenderTarget(target, 3, 0);
+  renderer.clear();
+  await renderer.waitForGPU();
+  assert.equal(events.at(-1).desc.colorAttachments[0].view.descriptor.baseArrayLayer, 3);
+});
+
 for (const changed of ['target', 'face', 'mip']) test(`deferred scene capture preserves a later ${changed} selection after observing its accepted view`, async t => {
   const f = await fixture(t, {}, false), {renderer, scene, camera} = f;
   const target = new THREE.CubeRenderTarget(16), other = new THREE.RenderTarget(8, 8);

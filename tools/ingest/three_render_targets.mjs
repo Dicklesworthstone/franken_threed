@@ -325,7 +325,9 @@ export function inspectThreeRenderTarget(target, three, {cubeMipLevelCount = nul
 }
 
 /** Validate a destination before any GPU allocation or queued submission. */
-export function inspectThreeRenderTargetMip(shape, mipLevel = 0, face = 0, {webgl = false, generateMipmaps = shape.generateMipmaps} = {}) {
+export function inspectThreeRenderTargetMip(shape, mipLevel = 0, face = 0, {
+  webgl = false, generateMipmaps = shape.generateMipmaps, selectionOnly = false,
+} = {}) {
   if (!Number.isSafeInteger(mipLevel) || mipLevel < 0 ||
       (shape.colorMipLevelCounts ?? [shape.mipLevelCount]).some(count => mipLevel >= count))
     fail('MIP', 'Render mip level is not allocated');
@@ -353,7 +355,9 @@ export function inspectThreeRenderTargetMip(shape, mipLevel = 0, face = 0, {webg
       : shape.array ? 'Array layer is out of range' : '2D targets require face zero');
   if (mipLevel > 0 && (shape.sampleCount !== 1 || shape.depthTexture !== null))
     fail('MIP', 'Nonzero target mips require single-sample color and private depth');
-  if (mipLevel > 0 && shape.cube && !shape.webglCube && shape.depthAttachment && !shape.depthArray)
+  // Native setRenderTarget records a selector. It does not allocate the
+  // private depth mip whose layout can change on a subsequent source visit.
+  if (!selectionOnly && mipLevel > 0 && shape.cube && !shape.webglCube && shape.depthAttachment && !shape.depthArray)
     fail('MIP', 'Native cube mip rendering with private depth requires explicit array depth');
   return {width: Math.max(1, Math.floor(shape.width / 2 ** mipLevel)),
     height: Math.max(1, Math.floor(shape.height / 2 ** mipLevel))};

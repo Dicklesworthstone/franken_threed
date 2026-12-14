@@ -318,6 +318,9 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
           if (frame.depthView || frame.resolveTarget) fail('ATTACHMENT', 'Final HDR presentation must be depthless and single-sample');
           // The linear target persists between calls, so source color/depth/
           // stencil loads retain its prior contents before the final output pass.
+          for (const op of [sceneFrame.loadOp, sceneFrame.depthLoadOp, sceneFrame.stencilLoadOp]) {
+            if (op !== undefined && op !== 'clear' && op !== 'load') fail('FRAME', 'Expected clear or load');
+          }
           const clear = sceneFrame.clearColor ?? [0, 0, 0, 1];
           if ((!Array.isArray(clear) && !ArrayBuffer.isView(clear)) || clear.length !== 4)
             fail('FRAME', 'Expected an opaque RGBA clear color');

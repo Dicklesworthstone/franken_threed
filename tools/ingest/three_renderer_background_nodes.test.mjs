@@ -46,7 +46,7 @@ function fixture(t) {
   let configuration;
   const canvas = {width: 32, height: 32, style: {}, getContext: () => ({
     configure(value) { configuration = value; }, unconfigure() {},
-    getCurrentTexture() { return device.createTexture({size: [32, 32], format: configuration.format, usage: 16}); }
+    getCurrentTexture() { return device.createTexture({size: [32, 32], format: configuration.format, usage: 16, presentation: true}); }
   })};
   const renderer = new Renderer({canvas, device}); t.after(() => renderer.dispose());
   const scene = new THREE.Scene(), camera = new THREE.PerspectiveCamera(50, 1, .1, 30); camera.position.z = 4;
@@ -56,6 +56,16 @@ function fixture(t) {
   return {renderer, device, scene, camera, material};
 }
 const drain = async renderer => { while (renderer._drain) await renderer._drain; };
+// The native output graph renders the scene into a linear attachment, then
+// draws one conversion quad on the canvas. Count both destinations explicitly.
+function checkCanvasFrames({renderer, device}, frames, otherTargets) {
+  assert.equal(renderer.info.f3d.presentedRenders, frames);
+  assert.equal(renderer.info.f3d.offscreenRenders, otherTargets + frames);
+  const outputs = device.snapshots.filter(draws => draws.some(draw => draw.presentation));
+  assert.equal(outputs.length, frames);
+  assert.ok(outputs.every(draws => draws.length === 1));
+  return device.snapshots.filter(draws => !draws.some(draw => draw.presentation));
+}
 const pbrDraws = device => device.snapshots.flat().filter(draw => draw.pipeline.fragment?.module?.code?.includes('environmentSurface'));
 const targetTextures = draw => [...draw.groups.values()].flatMap(({group}) => group.entries)
   .map(entry => entry.resource?.texture).filter(texture => texture?.format === 'rgba16float');
@@ -79,7 +89,7 @@ test('blurred source background shares the PBR atlas and captures queued source 
   f.scene.backgroundIntensity = 3; f.scene.backgroundRotation.y = 1.5;
   await drain(f.renderer);
   assert.deepEqual(f.scene.children, children);
-  assert.equal(f.renderer.info.f3d.offscreenRenders, 13);
+  checkCanvasFrames(f, 2, 13);
   const frames = f.device.snapshots.filter(draws => draws.some(draw => draw.pipeline.fragment?.module?.code?.includes('environmentSurface')));
   assert.equal(frames.length, 2);
   for (const draws of frames) {
@@ -104,7 +114,7 @@ test('blurred background draws before fixed materials with sorting disabled', as
   f.scene.children[0].material = new THREE.MeshBasicMaterial({color: 0xff0000});
   f.renderer.sortObjects = false;
   f.renderer.render(f.scene, f.camera); await drain(f.renderer);
-  const draws = f.device.snapshots.at(-1);
+  const draws = checkCanvasFrames(f, 1, 13).at(-1);
   assert.equal(draws.length, 2);
   assert.equal(draws[0].pipeline.primitive.frontFace, 'cw');
   assert.equal(draws[0].pipeline.depthStencil.depthWriteEnabled, false);
@@ -225,7 +235,7 @@ test('authored H7 sky nodes take precedence and capture original render context 
   assert.equal(updates, 2);
   assert.ok(uniformValues(frames[0][0]).includes(.125)); assert.ok(uniformValues(frames[0][0]).includes(.375));
   assert.ok(uniformValues(frames[1][0]).includes(.75)); assert.ok(uniformValues(frames[1][0]).includes(.875));
-  assert.equal(f.renderer.info.f3d.offscreenRenders, 0);
+  checkCanvasFrames(f, 2, 0);
   assert.deepEqual(f.scene.children, children); assert.equal(f.renderer._nodeCaptureBytes, 0);
   f.renderer.dispose(); assert.equal(disposed, 0, 'renderer does not own the authored background node');
 });
@@ -238,9 +248,10 @@ test('authored sky replacement preserves queued graphs and overrides a color wit
   f.scene.backgroundNode = N.uniform(new THREE.Color(.75, .625, .25)).setName('secondSky');
   f.renderer.render(f.scene, f.camera);
   await drain(f.renderer);
-  assert.equal(f.device.snapshots.length, 2);
-  assert.ok(f.device.snapshots[0][0].pipeline.fragment.module.code.includes('firstSky'));
-  assert.ok(f.device.snapshots[1][0].pipeline.fragment.module.code.includes('secondSky'));
+  const frames = checkCanvasFrames(f, 2, 0);
+  assert.equal(frames.length, 2);
+  assert.ok(frames[0][0].pipeline.fragment.module.code.includes('firstSky'));
+  assert.ok(frames[1][0].pipeline.fragment.module.code.includes('secondSky'));
   assert.ok(f.device.passes.every(pass => pass.desc.colorAttachments[0].loadOp === 'load'));
   assert.equal(f.renderer._nodeCaptureBytes, 0);
 });
@@ -264,6 +275,6 @@ test('registered blurred-background scenario queues three independent target cap
   for (const [index, blur] of [.08, .72, .32].entries())
     assert.ok(uniformValues(frames[index][0]).some(value => Math.abs(value - blur) < 1e-6));
   assert.ok(uniformValues(frames[2][0]).some(value => Math.abs(value - .42) < 1e-6));
-  assert.equal(f.renderer.info.f3d.offscreenRenders, 16);
+  checkCanvasFrames(f, 1, 13 + 3);
   assert.equal(f.renderer._nodeCaptureBytes, 0);
 });
