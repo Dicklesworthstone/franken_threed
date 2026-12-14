@@ -226,6 +226,28 @@ test('optional visual textures follow actual draws and are shared between unifor
   drained(f);
 });
 
+test('forward studio presents the uninterrupted scene in one submission without compute', async () => {
+  const {f, compute} = studioFixture();
+  f.source.forwardStudio = true;
+  let done;
+  f.source.render = (_input, frame, _color, _depth, _jitter, phase, temporal) => {
+    assert.equal(phase, 'all');
+    const encoder = f.device.createCommandEncoder();
+    encoder.beginRenderPass({colorAttachments: [{view: frame.colorView}]}).end();
+    done = temporal.continueScene(encoder);
+    return f.source;
+  };
+  const owner = await make(f);
+  const before = f.calls.submissions.length;
+  owner.render(null);
+  await done;
+  assert.equal(f.calls.submissions.length - before, 1);
+  assert.equal(f.calls.submissions.at(-1)[0].passes.length, 2);
+  assert.equal(compute.length, 0);
+  owner.dispose();
+  drained(f);
+});
+
 test('a failed combined submit rejects the opaque fence without replay or motion publication', async () => {
   const {f} = studioFixture();
   Object.assign(f.device.limits, {maxColorAttachments: 8, maxColorAttachmentBytesPerSample: 64});

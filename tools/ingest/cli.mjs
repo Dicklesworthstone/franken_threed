@@ -31,7 +31,7 @@ Options:
   --route-webgpu-renderer Route WebGPURenderer to the general new WebGPU backend in --build-app
                        when the whole-graph route decision admits every construction site
   --route-webgl-renderer  Route WebGLRenderer likewise when no GL escape or GL-state read exists
-  --visual-preset <name>  Opt-in visual profile: parity (default, r186 faithful), studio, or cinematic
+  --visual-preset <name>  Override automatic forward lighting with parity, studio, or cinematic
                        Studio and cinematic try both eligible renderers unless route flags narrow the choice.
                        Non-parity presets are explicitly labeled and never count as parity benchmarks
   --visual-staging <mode> Opt-in staging policy: none, shadows, full, or ground (studio cyclorama, non-parity)
@@ -102,7 +102,7 @@ async function main() {
   let rustWasmPkgDir = null;
   let routeWebGPURenderer;
   let routeWebGLRenderer;
-  let visualPreset = "parity";
+  let visualPreset;
   let visualStaging;
   let agxLook;
   let dofFocus;
@@ -382,7 +382,7 @@ async function main() {
     console.error("Error: --route-webgpu-renderer/--route-webgl-renderer require --build-app.");
     process.exit(1);
   }
-  if (visualPreset !== "parity" && !buildAppDir) {
+  if (visualPreset !== undefined && visualPreset !== "parity" && !buildAppDir) {
     console.error("Error: --visual-preset requires --build-app.");
     process.exit(1);
   }

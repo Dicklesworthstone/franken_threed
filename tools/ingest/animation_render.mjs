@@ -702,6 +702,7 @@ function surfaceShader(
     coatNormalMapped = (mapMask & 128) !== 0;
   const sourceCoat = threeLights && coated;
   const sourcePhysical = threeLights && !phong && !toon && !matcap;
+  const studio = visualQuality?.forwardStudio === true && threeLights && !toon && !matcap && !depthOnly && !mrtActive;
   // Independent PBR/specular maps must fit with coating/opacity maps, fog and
   // batched draw indices. Pack pairs of UVs into vec4
   // varyings in this profile, without changing the legacy shader interfaces.
@@ -817,6 +818,7 @@ ${matcap ? "" : `fn illuminate(base: vec3<f32>, position: vec3<f32>, normal: vec
   let dfg = f3d_dfg(roughness, clamp(dot(normal, view), 0.0, 1.0));
   let dfg_ess = dfg.x + dfg.y;` : ""}
   var result = emission;${environmentCode ? (mrtDeferredEligible ? "\n  if (!defer_indirect) { result += environment_lighting(base, normal, view, metallic, roughness, draw_info.options.z == 2.0" + (sourcePhysical ? ", specular_color, specular_f90" : "") + ")" + (ambientOcclusion ? " * occlusion" : "") + "; }" : "\n  result += environment_lighting(base, normal, view, metallic, roughness, draw_info.options.z == 2.0" + (sourcePhysical ? ", specular_color, specular_f90" : "") + ")" + (ambientOcclusion ? " * occlusion" : "") + ";") : ""}
+  ${studio && shadowed ? "var studio_visibility = 1.0;" : ""}
   ${compact ? `let cell = forward_cell(position);
   for (var k = 0u; k < cell.count; k++) {
     var i = k;
@@ -953,6 +955,7 @@ ${matcap ? "" : `fn illuminate(base: vec3<f32>, position: vec3<f32>, normal: vec
     if (i == u32(${csm3Shadow ? "csm3_info.texel.w" : "shadow_info.options.x"})) { visibility = projected_shadow(${shadowTerminatorStrength > 0 ? "shadow_position" : "position"}, ${sourceCoat ? "shadow_normal" : "normal"}); }`
         : ""
     }
+    ${studio && shadowed ? "studio_visibility = min(studio_visibility, visibility);" : ""}
     ${mrtDeferredEligible ? "let before_light = result;\n    " : ""}result += light.radiance.rgb * ${usePennerSss ? "(brdf * nl + f3d_sss_wrapped) * attenuation" : "brdf * (nl * attenuation)"} ${shadowed ? "* visibility" : ""};${usePennerSss ? `
     if (f3d_sss_back_on) {
       let f3d_thick = ${csm3Shadow ? "select(draw_info.sss_params.z * 0.5, f3d_last_shadow_thickness, f3d_last_shadow_thickness > 0.0)" : "draw_info.sss_params.z * 0.5"};
@@ -994,6 +997,39 @@ ${matcap ? "" : `fn illuminate(base: vec3<f32>, position: vec3<f32>, normal: vec
       }` : "f3d_contact_owner = select(65u, i + 1u, f3d_contact_owner == 0u);"}
     }` : ""}${indirectLights ? "\n    }" : ""}
   }
+  ${studio ? `// Two extended studio lights in camera space. Integrate a softened
+  // rectangular footprint about the reflection ray, widening with GGX alpha.
+  // Use the existing camera rows and material samples, with no light textures.
+  if (lighting.light_params.z > 0.0${sourceCoat ? " && !specular_lobe" : ""}) {
+    let basis = transpose(mat3x3f(lighting.view_x.xyz, lighting.view_y.xyz, lighting.view_z.xyz));
+    let n = basis * normal;
+    let r = basis * reflect(-view, normal);
+    let m = select(0.0, metallic, draw_info.options.z == 2.0);
+    let a = ${phong ? "sqrt(2.0 / (2.0 + max(roughness, 0.0)))" : "select(0.8, clamp(roughness * roughness, 0.002, 1.0), draw_info.options.z == 2.0)"};
+    let key = max(dot(n, vec3f(-0.645, 0.685, 0.34)), 0.0);
+    let rim = max(dot(n, vec3f(0.817, 0.39, -0.425)), 0.0);
+    let sky = vec3f(0.045, 0.10, 0.23) * (0.6 + 0.4 * n.y);
+    let bounce = vec3f(0.33, 0.135, 0.06) * max(-n.y, 0.0);
+    let fill = sky + bounce + key * vec3f(1.56, 1.13, 0.65) + rim * vec3f(0.70, 1.65, 3.45);
+    let wide = max(abs(vec2f(dot(r, vec3f(0.466, 0.0, 0.885)),
+      dot(r, vec3f(0.606, 0.729, -0.319)))) - vec2f(0.41, 0.22), vec2f(0.0));
+    let strip = max(abs(vec2f(dot(r, vec3f(0.462, 0.0, 0.887)),
+      dot(r, vec3f(-0.346, 0.921, 0.18)))) - vec2f(0.065, 0.57), vec2f(0.0));
+    let width = vec2f(0.045, 0.024) + a;
+    let falloff = width * width / (width * width + vec2f(dot(wide,wide), dot(strip,strip)));
+    let energy = falloff * falloff / (vec2f(1.0) + a * vec2f(6.0, 17.0));
+    let cards = select(vec3f(0.0), vec3f(19.0, 16.8, 14.0) * energy.x, dot(r, vec3f(-0.645, 0.685, 0.34)) > 0.0)
+              + select(vec3f(0.0), vec3f(12.0, 24.0, 39.0) * energy.y, dot(r, vec3f(0.817, 0.39, -0.425)) > 0.0);
+    let edge = 1.0 - clamp(nv, 0.0, 1.0);
+    let f0 = mix(${phong ? "vec3f(draw_info.options.w, draw_info.normal_from_local.specular_g, draw_info.normal_from_local.specular_b) * specular_strength" : "specular_color"}, base, m);
+    let fresnel = mix(f0, vec3f(1.0 - 0.75 * a), edge * edge * edge * edge * edge);
+    let spec = cards + sky + vec3f(0.95, 0.76, 0.58) * (0.5 + 0.5 * r.y) * smoothstep(-0.88, 0.10, r.z) +
+      edge * edge * (vec3f(0.45, 1.5, 3.1) * rim + vec3f(1.7, 1.05, 0.58) * key);
+    let visible = ${shadowed ? "0.19 + 0.81 * studio_visibility" : "1.0"};
+    let strength = lighting.light_params.z;
+    ${environmentCode ? "" : `result = emission + (result - emission) * mix(vec3f(1.0), vec3f(0.24, 0.27, 0.36) * visible, strength);`}
+    result += strength * visible * (base * (1.0 - m) * fill + fresnel * spec)${ambientOcclusion ? " * occlusion" : ""};
+  }` : ""}
   return result;
 }
 `}
@@ -3341,7 +3377,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
   }
   function render(frame, continueScene = null) {
     live();
-    if (!mrtGbuffer || typeof continueScene !== "function") continueScene = null;
+    if ((!mrtGbuffer && !visualQuality?.forwardStudio) || typeof continueScene !== "function") continueScene = null;
     if (busy) fail("ANIMATION_RENDER_REENTRANT", "Render submission cannot be reentered");
     busy = true;
     try {
@@ -3455,6 +3491,17 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
       let usesLighting = false;
       if (lighting !== null) {
         packLighting(lighting, lightWords, indirectLights, threeLights, lightCapacity, visualQuality?.bulbHighlights);
+        if (visualQuality?.forwardStudio && threeLights && lighting.viewMatrix) {
+          // Respect low-key rooms lit only by local lamps and dim skylight.
+          // Derive the rig from this frame's uploaded radiance, never mutate scene lights.
+          let daylight = 0;
+          for (let i = 0; i < lightWords[4]; i++) {
+            const k = 12 + 16 * i;
+            if (lightWords[k + 3] === 0 || lightWords[k + 3] >= 3)
+              daylight = Math.max(daylight, lightWords[k], lightWords[k + 1], lightWords[k + 2]);
+          }
+          lightWords[6] = lightWords[4] ? Math.min(1, Math.max(0, (daylight - 0.08) / 1.2)) : environment ? 0.12 : 0.6;
+        }
         if (visualQuality !== null && frame.mipLodBias !== undefined) {
           const bias = finite(frame.mipLodBias, "Texture mip-LOD bias");
           lightWords[7] = Math.max(-2.0, Math.min(0.0, bias));

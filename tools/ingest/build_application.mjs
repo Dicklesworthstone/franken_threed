@@ -1535,10 +1535,14 @@ export async function buildApplication(entryPath, outDir, options = {}) {
       if (moduleSources.changed(script.id)) changedRetainedModules.add(script.id);
     }
   }
-  const resolvedPreset = resolveVisualPreset(options.visualPreset ?? "parity");
+  // The ordinary browser build lights the display in the forward pass.
+  // Explicit backend selections also serve raw, ungraded benchmark builds.
+  const automatic = target === "browser" && options.visualPreset === undefined &&
+    options.routeWebGPURenderer === undefined && options.routeWebGLRenderer === undefined;
+  const requestedPreset = resolveVisualPreset(options.visualPreset ?? (automatic ? "studio" : "parity"));
   // A look needs a renderer. Only infer the request when callers left both
   // switches unset. The normal whole-graph checks still decide each target.
-  const routeForPreset = target === "browser" && !resolvedPreset.isParity &&
+  const routeForPreset = target === "browser" && !requestedPreset.isParity &&
     options.routeWebGPURenderer === undefined && options.routeWebGLRenderer === undefined;
   const rendererRoute =
     routeForPreset || options.routeWebGPURenderer || options.routeWebGLRenderer
@@ -1547,6 +1551,13 @@ export async function buildApplication(entryPath, outDir, options = {}) {
           webgl: routeForPreset || Boolean(options.routeWebGLRenderer),
         }, moduleSources, documentRoot)
       : null;
+  const forwardStudio = automatic && rendererRoute?.routed === true &&
+    !rendererRoute.webglFramebufferCopy && !rendererRoute.postprocessingTransforms?.length &&
+    !options.dof && !options.motionBlur && !options.adaptiveGovernor && !options.skyBackdrop &&
+    options.renderScale === undefined && options.visualStaging === undefined && options.agxLook === undefined &&
+    options.idleRefine === undefined && options.shaderF16 === undefined && options.hizCulling === undefined;
+  const resolvedPreset = automatic && (!rendererRoute?.routed || rendererRoute.webglFramebufferCopy ||
+    rendererRoute.postprocessingTransforms?.length) ? resolveVisualPreset("parity") : requestedPreset;
   let enabledLibraryKernels = null;
   const includeAllLibKernels =
     typeof options.specializeNumeric === "object" &&
@@ -1558,7 +1569,7 @@ export async function buildApplication(entryPath, outDir, options = {}) {
   }
   const fixedMaterials = [];
   const pretranslatedShaders = rendererRoute?.routed && rendererRoute.targets.some(t => t.exportName === "WebGLRenderer")
-    ? await prepareShaderLibrary(await getModuleGraph(), moduleSources, resolvedPreset.isParity, rendererRoute.materialSets, fixedMaterials) : [];
+    ? await prepareShaderLibrary(await getModuleGraph(), moduleSources, resolvedPreset.isParity, rendererRoute.materialSets, fixedMaterials, forwardStudio) : [];
   const resolvedStaging = resolveVisualStaging(options.visualStaging, resolvedPreset);
   const resolvedAgxLook = resolveAgxLook(options.agxLook, resolvedPreset);
   const resolvedDof = resolveVisualDofOption(options.dof, resolvedPreset);
@@ -1624,6 +1635,7 @@ export async function buildApplication(entryPath, outDir, options = {}) {
       postprocessingTransforms: rendererRoute.postprocessingTransforms,
       gpuComputationTransforms: rendererRoute.gpuComputationTransforms,
       visualPreset: resolvedPreset.name,
+      forwardStudio,
       ...(options.visualStaging !== undefined ? { visualStaging: resolvedStaging } : {}),
       ...(options.agxLook !== undefined ? { agxLook: resolvedAgxLook } : {}),
       ...(resolvedDof ? { dof: resolvedDof } : {}),
@@ -1697,7 +1709,7 @@ export async function buildApplication(entryPath, outDir, options = {}) {
     );
   }
 
-  if (!resolvedPreset.isParity) {
+  if (!resolvedPreset.isParity && !forwardStudio) {
     const ingestDir = path.dirname(fileURLToPath(import.meta.url));
     const visualModules = [
       "visual_preset.mjs",
@@ -1824,10 +1836,10 @@ export async function buildApplication(entryPath, outDir, options = {}) {
     ...(bundleResult.numericSpecialization
       ? { numericSpecialization: bundleResult.numericSpecialization }
       : {}),
-    ...(options.visualPreset !== undefined || skyBackdrop || options.visualStaging !== undefined || options.agxLook !== undefined || resolvedDof || options.renderScale !== undefined || options.idleRefine !== undefined || options.shaderF16 !== undefined || options.adaptiveGovernor !== undefined || options.motionBlur !== undefined || options.hizCulling !== undefined
+    ...(!resolvedPreset.isParity || options.visualPreset !== undefined || skyBackdrop || options.visualStaging !== undefined || options.agxLook !== undefined || resolvedDof || options.renderScale !== undefined || options.idleRefine !== undefined || options.shaderF16 !== undefined || options.adaptiveGovernor !== undefined || options.motionBlur !== undefined || options.hizCulling !== undefined
       ? {
           visualPreset: {
-            ...visualPresetProvenance(resolvedPreset),
+            ...visualPresetProvenance(resolvedPreset, forwardStudio),
             ...(skyBackdrop ? { skyBackdrop: true } : {}),
             ...(options.visualStaging !== undefined ? { visualStaging: resolvedStaging } : {}),
             ...(options.agxLook !== undefined ? { agxLook: resolvedAgxLook } : {}),
@@ -1864,7 +1876,7 @@ export async function buildApplication(entryPath, outDir, options = {}) {
 // These are candidates, never a replacement for application constructors.
 // The renderer compares both fully expanded sources after hooks and all
 // layout modes before use, even if a binding was shadowed or a light moved.
-async function prepareShaderLibrary(graph, moduleSources, parity, materialSets, fixedMaterials) {
+async function prepareShaderLibrary(graph, moduleSources, parity, materialSets, fixedMaterials, forwardStudio) {
   const hash = "sha256:650cf00e7309e8721218e1cb92c1f1a5870a6161151e1cb54865dfaaa5de5014";
   const modules = Object.values(graph.modules);
   const addon = modules.find(m => m.content_hash === hash);
@@ -1891,14 +1903,16 @@ async function prepareShaderLibrary(graph, moduleSources, parity, materialSets, 
     if (!fs.existsSync(url) || !isPinnedRendererSource(url.href, fs.readFileSync(url))) return [];
   }
   const T = await import("../../upstream/three.js/build/three.module.js");
-  const {threeProgramSources} = await import("./three_program.mjs");
+  const {threeProgramSources, studioStandardFragment} = await import("./three_program.mjs");
   const {webglLights} = await import("./three_webgl_program.mjs");
   const {compileEsslProgram, EsslError} = await import("./essl_wgsl.mjs");
   const programs = [];
   const geometry = new T.BoxGeometry();
   const outputColorSpace = parity ? T.SRGBColorSpace : T.LinearSRGBColorSpace;
   function prepare(name, material, context = {}, materialSites) {
-    const {vertex, fragment} = threeProgramSources(T, material, new T.Mesh(geometry, material), {outputColorSpace, ...context});
+    const {vertex, fragment: source} = threeProgramSources(T, material, new T.Mesh(geometry, material), {outputColorSpace, ...context});
+    const fragment = forwardStudio && material.isMeshStandardMaterial && context.lights
+      ? studioStandardFragment(source, context.lights) : source;
     const existing = programs.find(p => p.vertex === vertex && p.fragment === fragment);
     if (existing) {
       if (materialSites) existing.materialSites += materialSites;
@@ -1907,7 +1921,7 @@ async function prepareShaderLibrary(graph, moduleSources, parity, materialSets, 
     // Parity can render directly or use a bottom-up GL drawing buffer.
     // HDR stays top-down, with a device-dependent attachment plan.
     const variants = [];
-    for (const alternate of [false, true]) {
+    for (const alternate of forwardStudio ? [false] : [false, true]) {
       const forwardMrt = !parity && alternate;
       const rows = parity && alternate ? "gl" : "webgpu";
       try {

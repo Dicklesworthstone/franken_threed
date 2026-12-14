@@ -926,7 +926,7 @@ const RENDERER_FACTORIES = {
  * @param {{ targets: Array<{ url: string, exportName: 'WebGPURenderer' | 'WebGLRenderer' }> }} options
  * @returns {import('rollup').Plugin}
  */
-export function rendererRoutePlugin({ targets, exactSites = [], postprocessingTransforms = [], gpuComputationTransforms = [], visualPreset = "parity", visualStaging, agxLook, dof = null, renderScale, idleRefine, shaderF16, adaptiveGovernor, motionBlur, hizCulling, skyBackdrop = false,
+export function rendererRoutePlugin({ targets, exactSites = [], postprocessingTransforms = [], gpuComputationTransforms = [], visualPreset = "parity", forwardStudio = false, visualStaging, agxLook, dof = null, renderScale, idleRefine, shaderF16, adaptiveGovernor, motionBlur, hizCulling, skyBackdrop = false,
   visualWasm = false, requireRustWasm = false, webglFramebufferCopy = false, pretranslatedShaders = [], fixedMaterials = [] }) {
   const runtime = "./f3d_wasm/f3d_runtime.js";
   // Expanded ShaderLib sources repeat entire chunks. Decode a large table
@@ -1014,7 +1014,7 @@ export function rendererRoutePlugin({ targets, exactSites = [], postprocessingTr
       if (!id.startsWith(ROUTED_RENDERER_PREFIX)) return null;
       const url = id.slice(ROUTED_RENDERER_PREFIX.length);
       const upstream = JSON.stringify(url), name = byUrl.get(url), factory = RENDERER_FACTORIES[name];
-      const presetArg = visualPreset && visualPreset !== "parity"
+      const presetArg = forwardStudio ? ', visualPreset: "studio", forwardStudio: true' : visualPreset && visualPreset !== "parity"
         ? `, visualPreset: ${JSON.stringify(visualPreset)}${skyBackdrop ? ", skyBackdrop: true" : ""}${visualStaging !== undefined ? `, visualStaging: ${JSON.stringify(visualStaging)}` : ""}${agxLook !== undefined ? `, agxLook: ${JSON.stringify(agxLook)}` : ""}${dof ? `, dof: ${JSON.stringify(dof)}` : ""}${renderScale !== undefined ? `, renderScale: ${JSON.stringify(renderScale)}` : ""}${idleRefine !== undefined ? `, idleRefine: ${JSON.stringify(Boolean(idleRefine))}` : ""}${shaderF16 !== undefined ? `, shaderF16: ${JSON.stringify(shaderF16)}` : ""}${adaptiveGovernor !== undefined ? `, adaptiveGovernor: ${JSON.stringify(Boolean(adaptiveGovernor))}` : ""}${motionBlur !== undefined ? `, motionBlur: ${JSON.stringify(motionBlur)}` : ""}${hizCulling !== undefined ? `, hizCulling: ${JSON.stringify(Boolean(hizCulling))}` : ""}`
         : "";
       const encodedCopy = name === "WebGLRenderer" && presetArg && webglFramebufferCopy;

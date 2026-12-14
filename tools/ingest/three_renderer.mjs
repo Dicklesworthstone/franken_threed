@@ -210,14 +210,15 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
     fail('OPTIONS', `Unsupported autoIbl override: ${autoIbl}`);
   if (foldFlatAmbient !== undefined && typeof foldFlatAmbient !== 'boolean') fail('OPTIONS', 'Expected boolean foldFlatAmbient');
   const resolvedVisualPreset = resolveVisualPreset(visualPreset);
-  const resolvedAutoIbl = resolvedVisualPreset.isParity ? 'none' : (autoIbl ?? resolvedVisualPreset.environment.autoIbl);
-  const resolvedFoldFlatAmbient = !resolvedVisualPreset.isParity && (foldFlatAmbient !== undefined ? foldFlatAmbient : resolvedVisualPreset.environment.foldFlatAmbient);
+  const forwardStudio = classOptions.forwardStudio === true && resolvedVisualPreset.name === 'studio';
+  const resolvedAutoIbl = resolvedVisualPreset.isParity || forwardStudio ? 'none' : (autoIbl ?? resolvedVisualPreset.environment.autoIbl);
+  const resolvedFoldFlatAmbient = !resolvedVisualPreset.isParity && !forwardStudio && (foldFlatAmbient !== undefined ? foldFlatAmbient : resolvedVisualPreset.environment.foldFlatAmbient);
   const resolvedVisualStaging = resolveVisualStaging(visualStaging, resolvedVisualPreset);
-  const resolvedAgxLook = resolveAgxLook(agxLook, resolvedVisualPreset);
+  const resolvedAgxLook = forwardStudio ? 'none' : resolveAgxLook(agxLook, resolvedVisualPreset);
   const resolvedDof = resolveVisualDofOption(dof, resolvedVisualPreset);
   const resolvedRenderScale = resolveRenderScale(renderScale, resolvedVisualPreset);
-  const resolvedIdleRefine = resolveVisualIdleRefine(idleRefine, resolvedVisualPreset);
-  const baseVisualPresetInfo = visualPresetProvenance(resolvedVisualPreset);
+  const resolvedIdleRefine = !forwardStudio && resolveVisualIdleRefine(idleRefine, resolvedVisualPreset);
+  const baseVisualPresetInfo = visualPresetProvenance(resolvedVisualPreset, forwardStudio);
   const visualPresetInfo = resolvedVisualPreset.isParity
     ? baseVisualPresetInfo
     : Object.freeze({
@@ -276,7 +277,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
   };
 
   function usesCsm3Shadow(scene, shadowEnabled, backgroundState) {
-    if (resolvedVisualPreset.isParity || resolvedVisualPreset.shadows.cascades !== 3) return false;
+    if (forwardStudio || resolvedVisualPreset.isParity || resolvedVisualPreset.shadows.cascades !== 3) return false;
     if (backgroundState?.nativeSceneProfile) return false;
     if (!scene || typeof scene.traverseVisible !== 'function') return false;
     let casting = null, count = 0, hasDirectional = false, hasSpot = false;
@@ -424,6 +425,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       let disposed = false;
       const dispatcher = {
         forwardMrt: Boolean(attachments.mrtGbuffer),
+        forwardStudio: forwardStudio && destination === owner,
         get disposed() { return disposed; },
         get failed() { for (const e of entries.values()) if (e.bridge.failed) return true; return false; },
         get diagnostics() {
@@ -503,6 +505,8 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
             // The captured background and live structural options must select
             // the same profile during preparation and submission.
             const liveKey = sceneKey(owner, scene, passOptions?.backgroundState);
+            const enhance = !resolvedVisualPreset.isParity && (!forwardStudio || destination === owner &&
+              (owner._shaderEncodedOutput ? owner._hdrVisualPreset : owner._usesVisualPipelineCanvas()));
             let bridge;
             try { bridge = await createGpuThreeScene(device, scene, {
               // Geometry/mesh-count caps follow the binding capacity; the byte budgets
@@ -512,7 +516,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
               // Source renderers have no texture budget: bound residency by a
               // device-scale default (1 GiB) rather than the bridge's 128 MiB.
               texture: {maxTextureBytes: 1024 * 1024 * 1024,
-                ...(resolvedVisualPreset.isParity ? {} : {
+                ...(!enhance ? {} : {
                   minAnisotropy: resolvedVisualPreset.textures.minAnisotropy,
                   visualConditioning: true,
                 }),
@@ -527,16 +531,17 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
               renderer: {...attachments, instancing: true, renderBundles: true, maxDraws, glRows,
                 fixedMaterials: destination === owner ? classOptions.fixedMaterials : undefined,
                 preparedPrograms: warmRows?.get(glRows),
-                deferDrawArena: resolvedVisualPreset.isParity,
-                ...(resolvedVisualPreset.isParity ? {} : {visualQuality: {
+                deferDrawArena: resolvedVisualPreset.isParity || forwardStudio,
+                ...(!enhance ? {} : {visualQuality: {
                   ...resolvedVisualPreset.material,
                   presetName: resolvedVisualPreset.name,
-                  pennerSss: true,
+                  forwardStudio,
+                  pennerSss: !forwardStudio,
                   internalReversedZ: owner._internalReversedZ === true && destination === owner && !passOptions?.backgroundState?.nativeSceneProfile && !(passOptions?.nodeFrame?.draws?.length > 0),
                   bulbHighlights: true,
                   spotLayers: passOptions?.backgroundState?.spotLayers === true,
                   ...(passOptions?.backgroundState?.clustered ? {clusters: await import('./gpu_clustered_lighting.mjs')} : {}),
-                  taaEnabled: resolvedVisualPreset.taa.enabled,
+                  taaEnabled: !forwardStudio && resolvedVisualPreset.taa.enabled,
                   aerialPerspective: Boolean(resolvedVisualPreset.atmosphere?.enabled),
                 }}),
                 ...(destination !== owner || owner._hdr || !owner._shaderEncodedOutput ? {} : {outputTransfer: 'srgb'})},
@@ -548,6 +553,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
                 instanceMorphTexture: texture => owner._registerInstanceMorphTexture(texture),
                 state: () => ({toneMapping: owner.toneMapping, toneMappingExposure: owner.toneMappingExposure, outputColorSpace: owner.outputColorSpace,
                   canvasOutput: destination === owner && !owner._hdrVisualPreset,
+                  forwardStudio: forwardStudio && destination === owner && owner._hdrVisualPreset,
                   forwardMrt: destination === owner && owner._hdrVisualPreset && destination._dispatcher?.forwardMrt,
                   pixelRatio: owner._pixelRatio, height: owner._height, shadowMap: owner.shadowMap, shadowMapType: owner.shadowMap.type, renderer: owner,
                   logarithmicDepthBuffer: owner.logarithmicDepthBuffer === true,
@@ -564,7 +570,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
               environment: passOptions?.backgroundState?.nativeSceneProfile
                 ? null
                 : sourceScene && usesEnvironment(scene, passOptions?.backgroundState)
-                  ? (resolvedVisualPreset.isParity
+                  ? (!enhance
                     ? {}
                     : {
                         autoIbl: resolvedAutoIbl,
@@ -578,8 +584,8 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
                       })
                   : null,
               background: background ? {} : null,
-              shadow: ((passOptions?.backgroundState?.nativeSceneProfile?.shadows ?? passOptions?.backgroundState?.shadowMapEnabled ?? owner.shadowMap.enabled) || (!resolvedVisualPreset.isParity && resolvedVisualStaging !== 'none' && sourceScene && !passOptions?.backgroundState?.nativeSceneProfile))
-                ? (resolvedVisualPreset.isParity ? {} : {
+              shadow: ((passOptions?.backgroundState?.nativeSceneProfile?.shadows ?? passOptions?.backgroundState?.shadowMapEnabled ?? owner.shadowMap.enabled) || (enhance && resolvedVisualStaging !== 'none' && sourceScene && !passOptions?.backgroundState?.nativeSceneProfile))
+                ? (!enhance ? {} : {
                     filter: resolvedVisualPreset.shadows.filter,
                     texelSnap: resolvedVisualPreset.shadows.texelSnapCascades,
                     staticCache: resolvedVisualPreset.shadows.staticCache,
@@ -1041,7 +1047,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       const outputProfile = this._captureOutputProfile(this.outputColorSpace,
         !this._shaderEncodedOutput && !this._usesVisualPipelineCanvas() && this.needsFrameBufferTarget);
       const hdr = !outputProfile.sourceCanvasOutput && this._wantsHdr(this._toneMapping());
-      if (!resolvedVisualPreset.isParity && typeof this._device?.createComputePipelineAsync === 'function' &&
+      if (!forwardStudio && !resolvedVisualPreset.isParity && typeof this._device?.createComputePipelineAsync === 'function' &&
           (!this._shaderEncodedOutput || !this._webglVisualReason('none'))) {
         let wasm = suppliedWasm;
         if (!wasm && loadVisualWasm) {
@@ -1118,7 +1124,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       const webglPreset = this._shaderEncodedOutput && !resolvedVisualPreset.isParity;
       const visualReason = webglPreset ? this._webglVisualReason(this._toneMapping(this._programFrame?.toneMapping ?? this.toneMapping)) : null;
       this._hdrVisualPreset = Boolean(webglPreset && hdr && !visualReason);
-      const taaVisualCanvas = !resolvedVisualPreset.isParity && resolvedVisualPreset.taa?.enabled === true &&
+      const taaVisualCanvas = !forwardStudio && !resolvedVisualPreset.isParity && resolvedVisualPreset.taa?.enabled === true &&
         (this._hdrVisualPreset || this._usesVisualPipelineCanvas());
       const sampleCount = sourceCanvasOutput || taaVisualCanvas ? 1 : this.antialias || this.samples > 0 ? 4 : 1;
       const useFloat32Depth = !resolvedVisualPreset.isParity && hdr && !this._shaderEncodedOutput && !this.logarithmicDepthBuffer && this.depth;
@@ -1155,7 +1161,8 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
           renderTarget: {depthFormat, sampleCount, format: this._outputBufferFormat()},
           outputColorSpace: outputProfile?.transfer ?? (srgbView ? 'srgb' : 'linear'),
           ...(outputProfile?.matrix ? {outputColorMatrix: outputProfile.matrix} : {}),
-          ...(resolvedVisualPreset.isParity || webglPreset && !this._hdrVisualPreset ? {} : {
+          ...(forwardStudio ? {dither: resolvedVisualPreset.output.dither} :
+            resolvedVisualPreset.isParity || webglPreset && !this._hdrVisualPreset ? {} : {
             visualPreset: resolvedVisualPreset.name,
             visualTimings: this.info.f3d.visualTimings,
             ...(this._visualPipeline && !this._visualPipeline.disposed ? {visualPipeline: this._visualPipeline} : {}),
@@ -1234,7 +1241,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       if (webglFramebufferCopy) return 'encoded-framebuffer-copy';
       if (this._webglOutput) return 'source-output-buffer';
       if (this.preserveDrawingBuffer || this._straightAlphaCanvas) return 'encoded-drawing-buffer';
-      if (this._device && typeof this._device.createComputePipelineAsync !== 'function') return 'compute-unavailable';
+      if (!forwardStudio && this._device && typeof this._device.createComputePipelineAsync !== 'function') return 'compute-unavailable';
       return null;
     }
     _wantsHdr(tone, space = this.outputColorSpace) { return this._shaderEncodedOutput && !this._webglVisualReason(tone) ||

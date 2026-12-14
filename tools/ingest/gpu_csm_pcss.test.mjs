@@ -540,6 +540,17 @@ test('F3D-VQ2.7 unit: non-mutating Shadows-by-Default Auto-Stager policy matrix,
   assert.equal(synthPlan.provenance.excluded.byReason.transparent, 1);
   assert.equal(synthPlan.provenance.excluded.byReason.unlit, 1);
   assert.equal(synthPlan.provenance.excluded.byReason['sky-shell'], 1);
+  const ground = new THREE.Mesh(new THREE.PlaneGeometry(2000, 2000), new THREE.MeshPhongMaterial({depthWrite: false}));
+  ground.rotation.x = -Math.PI / 2;
+  ground.updateMatrixWorld(true);
+  const single = planAutoShadowStaging([brightDir, cube, floor, ground, skyDome], {
+    stagingMode: 'full', allowCsm3: false, camera: cam, three: THREE,
+  });
+  assert.equal(single.provenance.shadows.cascades, 1);
+  assert.equal(single.receivers.has(ground), true);
+  assert.equal(single.casters.has(ground), false);
+  assert.equal(single.receivers.has(skyDome), false);
+  assert.equal(single.casters.has(cube), true);
   // Strict JS immutability!
   assert.equal(brightDir.castShadow, false);
   assert.equal(brightDir.shadow.mapSize.x, 512);

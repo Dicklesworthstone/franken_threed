@@ -96,13 +96,21 @@ These examples use the pinned checkout and opt into guarded numeric compilation.
 
 The `application` section records what the builder emitted. The compiler's
 source analysis describes eligible routes. Neither establishes measured
-acceleration. Renderer substitution requires `--route-webgpu-renderer` or
-`--route-webgl-renderer` and an admitted construction site. Use `--target node`
+acceleration. Browser builds route eligible Three.js constructors to WebGPU
+automatically. Use `--target node`
 for a networked JavaScript module that needs Node package resolution.
 
-`f3d build` defaults to `--visual-preset parity`. The opt-in `studio` and
-`cinematic` presets change visual quality on eligible renderer routes and
-are excluded from parity comparisons. To use the Rust visual runtime, supply
+`f3d build` lights eligible browser scenes in the forward material shader.
+The default `forward-studio` path adds softbox reflections, fill and shadows
+at the source resolution and keeps the source MSAA request. It skips the
+full-screen compute effects. Custom shaders keep their own lighting. Native
+GL access, framebuffer copies and postprocessing can prevent this upgrade.
+
+Use `--visual-preset parity` for source rendering or explicitly select
+`--route-webgl-renderer` or `--route-webgpu-renderer` for the ungraded WebGPU
+route. Explicit `--visual-preset studio` and `--visual-preset cinematic` request
+the full effects pipeline. All enhanced looks are excluded from parity
+comparisons. To use the Rust visual runtime, supply
 a web-target wasm-bindgen package built from `f3d-runtime` with the
 `browser,visual-telemetry` features.
 

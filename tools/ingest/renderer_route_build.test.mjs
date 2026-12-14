@@ -143,7 +143,7 @@ export const dispose=()=>renderer.dispose();
 `);
   const result = await buildApplication(a.entry, a.out, {routeWebGPURenderer:true});
   const referenceOut = path.join(a.dir, 'reference');
-  const reference = await buildApplication(a.entry, referenceOut);
+  const reference = await buildApplication(a.entry, referenceOut, {visualPreset: "parity"});
   assert.equal(result.rendererRoute.routed, true);
   assert.equal(result.rendererRoute.decisions[0].route, 'general-webgpu');
   const previous = globalThis.document;
@@ -177,7 +177,7 @@ export const dispose=()=>view.renderer.dispose();
 `);
   const result=await buildApplication(a.entry,a.out,{routeWebGPURenderer:true});
   const referenceOut=path.join(a.dir,'reference');
-  const reference=await buildApplication(a.entry,referenceOut);
+  const reference=await buildApplication(a.entry,referenceOut,{visualPreset: "parity"});
   assert.equal(result.rendererRoute.routed,true);
   assert.deepEqual(result.rendererRoute.decisions.map(site=>site.route),['general-webgpu']);
   assert.ok(result.chunks.some(chunk=>chunk.fileName.startsWith('f3d-renderer-runtime-')));
@@ -215,7 +215,7 @@ export const dispose=()=>renderer.dispose();
     renderer.setSize(48,32,false); return renderer;
   }`);
   const result=await buildApplication(a.entry,a.out,{routeWebGPURenderer:true});
-  const referenceOut=path.join(a.dir,'reference'), reference=await buildApplication(a.entry,referenceOut);
+  const referenceOut=path.join(a.dir,'reference'), reference=await buildApplication(a.entry,referenceOut,{visualPreset: "parity"});
   assert.equal(result.rendererRoute.routed,true);
   assert.deepEqual(result.rendererRoute.decisions.map(site=>site.route),['general-webgpu']);
   const previous=globalThis.document;
@@ -265,7 +265,7 @@ export const dispose = () => native.dispose();
   if (inline) fs.writeFileSync(a.entry, fs.readFileSync(a.entry, 'utf8').replace(
     '<script type="module" src="./main.js"></script>', '<script type="module">\n' + body + '</script>'));
   const result = await buildApplication(a.entry, a.out, {routeWebGPURenderer: true});
-  const source = await buildApplication(reference.entry, reference.out);
+  const source = await buildApplication(reference.entry, reference.out, {visualPreset: "parity"});
   assert.equal(result.rendererRoute.routed, false);
   assert.equal(result.rendererRoute.reason, 'mixed-renderer-resource-ownership-unproved');
   assert.deepEqual(result.rendererRoute.decisions.map(value => value.route), ['general-webgpu', 'exact-backend']);
@@ -610,9 +610,9 @@ export const dispose = () => renderer.dispose();
   }
 });
 
-test("default builds are unchanged and exact-backend applications are never substituted", async () => {
+test("explicit parity and exact-backend applications keep their source renderer", async () => {
   const plain = app(PROGRAM);
-  const unrouted = await buildApplication(plain.entry, plain.out);
+  const unrouted = await buildApplication(plain.entry, plain.out, {visualPreset: "parity"});
   assert.equal(unrouted.rendererRoute, undefined);
   assert.ok(!fs.readFileSync(path.join(plain.out, "main.js"), "utf8").includes("F3D_RENDERER_"));
 
@@ -841,7 +841,7 @@ test("served capability reads (getMaxAnisotropy) do not veto the WebGL route", a
   assert.equal(r.rendererRoute.routed, true);
 });
 
-test("an enhanced browser preset alone routes eligible constructors and reaches the emitted renderer", async t => {
+test("automatic forward lighting and explicit presets reach eligible browser constructors", async t => {
   const previous = Object.getOwnPropertyDescriptor(globalThis, "document");
   t.after(() => {
     if (previous) Object.defineProperty(globalThis, "document", previous);
@@ -849,15 +849,26 @@ test("an enhanced browser preset alone routes eligible constructors and reaches 
   });
   globalThis.document ??= { createElementNS: () => ({ width: 300, height: 150, style: {} }) };
   for (const [source, name, visualPreset] of [
+    [GL_PROGRAM, "WebGLRenderer", undefined],
+    [PROGRAM, "WebGPURenderer", undefined],
     [GL_PROGRAM, "WebGLRenderer", "studio"],
     [PROGRAM, "WebGPURenderer", "cinematic"],
   ]) {
-    const a = app(source + "export const preset = renderer.info.f3d?.visualPreset?.name;");
+    const a = app(source + "export const preset = renderer.info.f3d?.visualPreset;");
     const result = await buildApplication(a.entry, a.out, {visualPreset});
     assert.deepEqual(result.rendererRoute.targets.map(t => t.exportName), [name]);
     const emitted = await import(pathToFileURL(path.join(a.out, "main.js")).href);
     assert.equal(emitted.isF3DRenderer, true);
-    assert.equal(emitted.preset, visualPreset);
+    assert.equal(emitted.preset.name, visualPreset ?? "studio");
+    assert.equal(emitted.preset.allowParityBenchmarkClaim, false);
+    if (!visualPreset) {
+      assert.equal(result.visualPreset.pipeline, "forward-studio");
+      assert.equal(emitted.preset.pipeline, "forward-studio");
+      assert.equal(emitted.preset.idleRefine, false);
+      assert.equal(emitted.preset.autoExposure, false);
+      assert.equal(emitted.preset.bloomMode, "none");
+      assert.equal(fs.existsSync(path.join(a.out, "f3d_visual")), false);
+    } else assert.equal(emitted.preset.pipeline, undefined);
   }
 });
 
@@ -879,7 +890,7 @@ test("the ingestion CLI accepts an inline visual preset without consuming the ne
 });
 
 test("preset routing respects explicit selection, native access and parity", async () => {
-  for (const options of [{}, {visualPreset: "parity"}, {visualPreset: "studio", routeWebGLRenderer: false}]) {
+  for (const options of [{routeWebGLRenderer: false}, {visualPreset: "parity"}, {visualPreset: "studio", routeWebGLRenderer: false}]) {
     const a = app(GL_PROGRAM);
     const result = await buildApplication(a.entry, a.out, options);
     assert.equal(result.rendererRoute, undefined);
@@ -1064,7 +1075,7 @@ const renderer = new THREE.WebGLRenderer({antialias: false, alpha: true});
 export const isF3DRenderer = renderer.isF3DRenderer;
 `;
   const original = app(body), candidate = app(body);
-  const source = await buildApplication(original.entry, original.out);
+  const source = await buildApplication(original.entry, original.out, {visualPreset: "parity"});
   const result = await buildApplication(candidate.entry, candidate.out, {routeWebGLRenderer: true});
   assert.equal(result.rendererRoute.routed, true);
   delete globalThis.navigator.gpu;

@@ -1,10 +1,10 @@
 /**
- * Opt-in Visual Quality Preset contract for FrankenThreeD (`--visual-preset`).
+ * Visual Quality Preset contract for FrankenThreeD (`--visual-preset`).
  *
  * Honesty & Parity Contract (AGENTS.md "The Four Promises" & Honesty Rule #7):
- * - Default preset is ALWAYS `"parity"` — faithful to Three.js r186 with ZERO
- *   post-processing, shading, or tone-mapping overrides.
- * - `"studio"` and `"cinematic"` are strictly opt-in visual upgrades that
+ * - Browser builds automatically select forward Studio for eligible displays.
+ *   Low-level rendering and explicit parity builds retain source output.
+ * - `"studio"` and `"cinematic"` are visual upgrades that
  *   explicitly mark `isParity: false` and `allowParityBenchmarkClaim: false`.
  * - Non-parity presets are recorded in `renderer.info.f3d.visualPreset` and
  *   build manifests so they can never be confused with parity outputs or
@@ -635,7 +635,7 @@ export function resolveVisualPreset(name = "parity") {
  * Returns immutable provenance metadata suitable for `renderer.info.f3d.visualPreset`
  * and build manifests.
  */
-export function visualPresetProvenance(presetOrName = "parity") {
+export function visualPresetProvenance(presetOrName = "parity", forwardStudio = false) {
   const preset =
     typeof presetOrName === "string" || presetOrName == null
       ? resolveVisualPreset(presetOrName)
@@ -662,6 +662,11 @@ export function visualPresetProvenance(presetOrName = "parity") {
     centerWeightedExposure: preset.exposure.centerWeighted,
     localExposure: preset.exposure.localExposure,
     agxLook: preset.output.agxLook,
+    ...(forwardStudio && preset.name === "studio" ? {
+      pipeline: "forward-studio", autoIbl: "none", foldFlatAmbient: false,
+      aoMode: "none", ssgi: false, bloomMode: "none", autoExposure: false,
+      localExposure: false, centerWeightedExposure: false, agxLook: "none",
+    } : {}),
   });
 }
 

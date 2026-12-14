@@ -42,6 +42,44 @@ export function inspectThreeProgram(T, material, object) {
   if (material.extensions?.clipCullDistance || material.extensions?.multiDraw) fail('EXTENSION', 'Program extensions are not admitted');
 }
 
+// The program path owns cube-environment materials, including their PMREM
+// lookup. Add reflected area lights in view space before clearcoat and fog.
+// Run only on a program cache miss, and identically during pretranslation.
+export function studioStandardFragment(fragment, lights) {
+  const output = 'vec3 outgoingLight = totalDiffuse + totalSpecular + totalEmissiveRadiance;';
+  if (!lights.directional.length) {
+    // A local lamp needs a dim wrap, not a daylight rig. Reuse the
+    // distance-attenuated light before visibility, including its cutoff.
+    const point = 'getPointLightInfo( pointLight, geometryPosition, directLight );';
+    if (lights.point.length !== 1 || !fragment.includes(point)) return fragment;
+    return fragment.replace(point, point + ' vec3 studioLamp = directLight.color;')
+      .replace(output, output + `
+        float studioFacing = saturate(dot(normal, geometryViewDir));
+        vec3 studioBounce = mix(vec3(1.0,0.66,0.39), vec3(0.38,0.56,1.0), 0.5 + 0.5 * normal.y);
+        outgoingLight += studioLamp * studioBounce * (0.055 * material.diffuseContribution +
+          0.012 * (1.0 - studioFacing) * (1.0 - studioFacing) * material.specularColorBlended);
+      `);
+  }
+  return fragment.replace(output, output + `
+    vec3 studioRay = reflect(-geometryViewDir, normal);
+    float studioAlpha = material.roughness * material.roughness;
+    float edge = 1.0 - saturate(dot(normal, geometryViewDir));
+    vec3 studioF = mix(material.specularColorBlended, vec3(1.0 - 0.75 * studioAlpha), edge * edge * edge * edge * edge);
+    vec2 keyUV = vec2(dot(studioRay, vec3(0.466, 0.0, 0.885)), dot(studioRay, vec3(0.606, 0.729, -0.319)));
+    vec2 stripUV = vec2(dot(studioRay, vec3(0.462, 0.0, 0.887)), dot(studioRay, vec3(-0.346, 0.921, 0.18)));
+    vec2 wide = max(abs(keyUV) - vec2(0.41, 0.22), vec2(0.0));
+    vec2 strip = max(abs(stripUV) - vec2(0.065, 0.57), vec2(0.0));
+    vec2 width = vec2(0.045, 0.024) + studioAlpha;
+    vec2 falloff = width * width / (width * width + vec2(dot(wide,wide), dot(strip,strip)));
+    vec2 energy = falloff * falloff / (vec2(1.0) + studioAlpha * vec2(6.0, 17.0));
+    vec3 studioL = (vec3(0.035, 0.058, 0.11) + vec3(0.87, 0.73, 0.63) * smoothstep(0.05, 0.88, studioRay.y))
+      * smoothstep(-0.88, 0.10, studioRay.z);
+    vec3 cards = vec3(19.0,16.8,14.0) * energy.x * smoothstep(0.0,0.55,dot(studioRay, vec3(-0.645,0.685,0.34)))
+               + vec3(12.0,24.0,39.0) * energy.y * smoothstep(0.0,0.55,dot(studioRay, vec3(0.817,0.39,-0.425)));
+    outgoingLight += (studioF * studioL + max(studioF, vec3(0.04)) * cards) * saturate(max3(directionalLights[0].color) * 0.75);
+  `);
+}
+
 /** The exact GLSL r186 WebGLProgram builds for (material, object) in this context.
  * ctx: {fog, envMap, lights (webglLights().state), toneMapping, toneMappingChunk,
  * outputColorSpace, side}. toneMappingChunk is an optional request-local source. */
@@ -441,10 +479,13 @@ export function createThreeProgramSupport({three: T, state, prepared = [], maxPr
     // GL rasterizes Points as gl_PointSize squares: compile the point-sprite form.
     const points = object.isPoints === true, clipDepth = s.reversedDepthBuffer === true ? 'webgpu' : 'gl';
     const forwardMrt = !renderTarget && s.forwardMrt === true && !material.transparent;
+    const studio = !renderTarget && s.forwardStudio && material.isMeshStandardMaterial &&
+      !material.transparent && !material.transmission && (lights.state.directional.length > 0 || lights.state.point.length === 1) &&
+      material.onBeforeCompile === T.Material.prototype.onBeforeCompile;
     // GL storage orientation is independent of the canvas transfer and tone map.
     const rows = renderTarget || glRows ? 'gl' : 'webgpu';
     const modeSuffix = (points ? '\u0000points' : '') + (rows === 'gl' ? '\u0000gl-rows' : '') +
-      (forwardMrt ? '\u0000forward-mrt' : '') + '\u0000' + clipDepth;
+      (forwardMrt ? '\u0000forward-mrt' : '') + (studio ? '\u0000studio' : '') + '\u0000' + clipDepth;
     let byMode = compiledBySourceKey.get(sources.key);
     let entry = byMode?.get(modeSuffix);
     if (entry !== undefined && compiled.get(entry.key) === entry) {
@@ -456,10 +497,11 @@ export function createThreeProgramSupport({three: T, state, prepared = [], maxPr
     if (!entry) {
       // Only the final sources, after the material hook and chunk expansion,
       // can select a prepared program. Uniforms still belong to this material.
+      const fragment = studio ? studioStandardFragment(sources.fragment, lights.state) : sources.fragment;
       const match = !points && clipDepth === 'gl' && prepared.length
-        ? prepared.find(p => p.vertex === sources.vertex && p.fragment === sources.fragment) : null;
+        ? prepared.find(p => p.vertex === sources.vertex && p.fragment === fragment) : null;
       const variant = match?.variants.find(v => v.forwardMrt === forwardMrt && v.program.reflection.rows === rows);
-      const program = variant?.program ?? compileEsslProgram(sources.vertex, sources.fragment, {points, maxPointSize, clipDepth, forwardMrt, rows});
+      const program = variant?.program ?? compileEsslProgram(sources.vertex, fragment, {points, maxPointSize, clipDepth, forwardMrt, rows});
       if (variant) pretranslated.add(match.name);
       entry = {key, program, attributesKey: JSON.stringify(program.reflection.attributes), sourceKey: sources.key, modeSuffix};
       if (compiled.size >= maxPrograms) {

@@ -415,7 +415,8 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
               }
             }
             const taaActiveForShadow = Boolean(activeVisualPipeline && canJitterProjection && activePreset?.taa?.enabled);
-            const temporalShadow = activePreset
+            const joinForward = renderer.forwardStudio && outputEnabled && !activePreset;
+            const temporalShadow = activePreset || joinForward
               ? {
                   temporalFrameIndex: taaActiveForShadow ? (visualFrameIndex % 64) : 0,
                   taaEnabled: taaActiveForShadow,
@@ -462,7 +463,7 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
             );
             // Each uninterrupted scene phase can lend its encoder to the
             // following visual passes. Its fence belongs to that submission.
-            if (canSplitPhases && renderer.forwardMrt && temporalShadow) temporalShadow.continueScene = encoder => {
+            if ((canSplitPhases && renderer.forwardMrt || joinForward) && temporalShadow) temporalShadow.continueScene = encoder => {
               if (joined) fail('REENTRANT', 'A scene encoder is still awaiting submission');
               const done = new Promise((resolve, reject) => { joined = {encoder, resolve, reject}; });
               done.catch(() => {});
@@ -491,7 +492,7 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
             if (outputEnabled) {
               let presentSource = source;
               const studioGroundSpec = effectiveStudioGround ? (input?.studioGround ?? null) : null;
-              let post = activeVisualPipeline || visualBloom || autoExposure || effectiveDofActivation?.active || studioGroundSpec
+              let post = joined || activeVisualPipeline || visualBloom || autoExposure || effectiveDofActivation?.active || studioGroundSpec
                 ? makeEncoder('F3D HDR post-processing', joined?.encoder)
                 : undefined;
               lastStudioGroundDispatched = false;

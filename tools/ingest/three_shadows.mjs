@@ -887,6 +887,7 @@ export function planAutoShadowStaging(nodes, {
   maxDraws = 1024,
   camera = null,
   interiorGuardActive = false,
+  allowCsm3 = true,
   csm3Size = 1024,
   excludedNodeObject = null,
   layerFilter = null,
@@ -1013,7 +1014,7 @@ export function planAutoShadowStaging(nodes, {
   if (rendererShadowMapEnabled && explicitCastingLights.length === 1 && explicitCasterMeshCount > 0) {
     const expLight = explicitCastingLights[0];
     const defaults = detectUntouchedShadowDefaults(expLight);
-    const isCsm3Dir = expLight.isDirectionalLight === true && !expLight.isSunLight && expLight.shadow?.biasNode == null;
+    const isCsm3Dir = allowCsm3 && expLight.isDirectionalLight === true && !expLight.isSunLight && expLight.shadow?.biasNode == null;
     const upgradeMap = isCsm3Dir
       ? (defaults.mapSizeUntouched ? csm3Size : (expLight.shadow?.mapSize?.x ?? csm3Size))
       : (defaults.mapSizeUntouched ? 1024 : (expLight.shadow?.mapSize?.x ?? 512));
@@ -1071,13 +1072,16 @@ export function planAutoShadowStaging(nodes, {
     });
   }
 
-  const useCsm3 = chosen.isDirectionalLight === true && !chosen.isSunLight;
+  const useCsm3 = allowCsm3 && chosen.isDirectionalLight === true && !chosen.isSunLight;
   const camPos = camera ? readWorldPoint(camera, [0, 0, 0]) : null;
 
   // Compute median bounding radius to filter sky-dome shells (> 50x median or enclosing camera with huge radius)
   const radii = candidateMeshes.map(c => c.bounds?.r ?? 0).filter(r => r > 1e-4).sort((a, b) => a - b);
-  const medianR = radii.length ? radii[Math.floor(radii.length / 2)] : 0;
+  // Choose the lower middle value so one subject and one enormous plane
+  // cannot make the plane itself the baseline for the exclusion test.
+  const medianR = radii.length ? radii[Math.floor((radii.length - 1) / 2)] : 0;
 
+  const groundReceivers = [];
   const eligible = [];
   for (const item of candidateMeshes) {
     const b = item.bounds;
@@ -1085,6 +1089,12 @@ export function planAutoShadowStaging(nodes, {
       const distCam = camPos ? Math.hypot(b.cx - camPos[0], b.cy - camPos[1], b.cz - camPos[2]) : Infinity;
       const enclosesCam = camPos !== null && distCam < b.r * 0.98;
       if (b.r > medianR * 50 || (enclosesCam && b.r > Math.max(medianR * 25, 40) && item.hasBackSide)) {
+        // A large floor should catch the subject's shadow without expanding
+        // the light frustum to the scale of the entire ground plane.
+        if (!item.hasBackSide && b.maxY - b.minY < b.r * 1e-4) {
+          groundReceivers.push(item.mesh);
+          continue;
+        }
         bumpExcluded('sky-shell');
         continue;
       }
@@ -1174,6 +1184,7 @@ export function planAutoShadowStaging(nodes, {
 
   const casters = new Set(selectedCasters.map(c => c.mesh));
   const receivers = new Set(eligible.map(c => c.mesh));
+  for (const floor of groundReceivers) receivers.add(floor);
   if (chosen.isSpotLight && spotLayers && camera && spotLights.length > 3)
     rankSpotCoverage(spotLights, eligible, camera, receiverFrustum);
   const primary = chosen.isSpotLight ? spotLights[0].light : chosen;
@@ -1453,7 +1464,8 @@ export async function createGpuThreeShadow(device, light, {three, maxBytes = 64 
       }
       // r186 adds source bias to normalized depth; the core subtracts its bias.
       const frame = Object.freeze({update, viewProjection, frustum, bias: effBias,
-        normalBias: shadow.normalBias, strength: shadow.intensity, radius: shadow.radius});
+        normalBias: shadow.normalBias, strength: shadow.intensity,
+        radius: synthesized && light.isDirectionalLight && filter === 'pcss' ? Math.max(3, shadow.radius) : shadow.radius});
       frames.add(frame); return frame;
     },
     render(frame, draws) {

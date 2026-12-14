@@ -655,6 +655,7 @@ export async function createGpuThreeScene(device,scene,{
       camera,
       interiorGuardActive:interiorOcclusionGuardActive,
       csm3Size:shadowCsm3Size,
+      allowCsm3:shadowCsm3,
       excludedNodeObject,
       layerFilter:lightingLayerFilter(camera),
       hashedAlpha:hashedAlphaEnabled,
@@ -1033,10 +1034,15 @@ export async function createGpuThreeScene(device,scene,{
     bgRotation??=new three.Matrix4();bgFlip??=new three.Matrix3().set(-1,0,0,0,1,0,0,0,1);
     let background=scene.background;
     if(!background?.isTexture)return null;
+    // Reuse the filtered radiance pyramid as a defocused backdrop. The
+    // object still samples the full authored range for its reflections.
+    const backdrop=renderOptions.visualQuality?.forwardStudio && background===sourceEnvironment() &&
+      background.mapping===three.EquirectangularReflectionMapping;
+    const blur=backdrop?Math.max(0.25,scene.backgroundBlurriness):scene.backgroundBlurriness;
     if(background.isF3DSceneEnvironment===true||background.isF3DPMREMSource===true){
       background=pmremPlaceholder(background);
       if(!background)return null;
-    }else if(scene.backgroundBlurriness>0){
+    }else if(blur>0){
       // WebGLEnvironments.get(background, usePMREM = true)
       const r=pmrem().lookup(background);
       if(r.state==='ready')background=r.texture;
@@ -1068,7 +1074,7 @@ export async function createGpuThreeScene(device,scene,{
         programBackgroundMeshes.box=box;
       }
       const u=box.material.uniforms;
-      u.envMap.value=background;u.backgroundBlurriness.value=scene.backgroundBlurriness;u.backgroundIntensity.value=scene.backgroundIntensity;
+      u.envMap.value=background;u.backgroundBlurriness.value=blur;u.backgroundIntensity.value=scene.backgroundIntensity*(backdrop?0.24:1);
       u.backgroundRotation.value.setFromMatrix4(bgRotation.makeRotationFromEuler(scene.backgroundRotation)).transpose();
       if(isCubeBackground&&background.isRenderTargetTexture===false)u.backgroundRotation.value.premultiply(bgFlip);
       box.material.toneMapped=toneMapped;box.layers.enableAll();
@@ -3277,9 +3283,10 @@ export async function createGpuThreeScene(device,scene,{
       }else{
         // A split frame submits its opaque composite before reusing uniforms
         // for transparency. Only continue a single uninterrupted draw span.
-        const join=continueScene&&phase!=='all'&&renderOptions.mrtGbuffer&&
+        const forward=phase==='all'&&renderOptions.visualQuality?.forwardStudio;
+        const join=continueScene&&(forward||phase!=='all'&&renderOptions.mrtGbuffer)&&
           !drawCallbacksRan&&!occlusion&&!batchHistory?.latest.size&&
-          !items.some(item=>item.program||item.nodeProgram);
+          !items.some(item=>item.nodeProgram||!forward&&item.program);
         // F3D-VQ2.28: Optional 2-phase GPU frustum + conservative Hi-Z occlusion culling
         let hizCull=null;
         if(options.hizCuller&&!options.hizCuller.disposed&&phase!=='transparent'&&

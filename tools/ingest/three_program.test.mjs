@@ -22,6 +22,28 @@ const shader = (extra = {}) => new T.ShaderMaterial({
   ...extra,
 });
 
+test('forward studio lights only change stock display programs, including on cache hits', () => {
+  const m = new T.MeshStandardMaterial(), mesh = new T.Mesh(new T.BoxGeometry(), m);
+  const profile = {...state, outputColorSpace: T.LinearSRGBColorSpace};
+  const support = createThreeProgramSupport({three: T, state: () => profile});
+  try {
+    for (const light of [new T.DirectionalLight(), new T.PointLight()]) {
+      support.setLights([light]);
+      profile.forwardStudio = false;
+      const plain = support.compile(m, mesh).program;
+      const target = support.compile(m, mesh, {renderTarget: true}).program;
+      profile.forwardStudio = true;
+      const lit = support.compile(m, mesh).program;
+      assert.notEqual(lit.fragment, plain.fragment);
+      assert.equal(support.compile(m, mesh).program, lit);
+      assert.equal(support.compile(m, mesh, {renderTarget: true}).program, target);
+      m.onBeforeCompile = () => {};
+      assert.equal(support.compile(m, mesh).program.fragment, plain.fragment);
+      m.onBeforeCompile = T.Material.prototype.onBeforeCompile;
+    }
+  } finally { support.dispose(); }
+});
+
 test('prepared WGSL matches the post-hook source and render mode, and preserves uniform ownership', () => {
   const m = shader(), mesh = new T.Mesh(new T.BoxGeometry(), m);
   const {vertex, fragment} = threeProgramSources(T, m, mesh, state);

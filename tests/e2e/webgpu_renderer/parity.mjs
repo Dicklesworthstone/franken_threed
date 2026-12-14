@@ -99,14 +99,14 @@ run({ ...THREE, WebGPURenderer: F3DWebGPURenderer, PMREMGenerator: F3DPMREMGener
   const entryHtml = path.join(harnessDir, `${surface}.html`);
   fs.writeFileSync(path.join(harnessDir, "main.js"), entryJs);
   fs.writeFileSync(entryHtml, `<!DOCTYPE html><html><body style="margin:0;background:#fff"><canvas width="320" height="240"></canvas><script type="importmap">${JSON.stringify({ imports: importMap })}</script><script type="module" src="./main.js"></script></body></html>`);
-  await buildApplication(entryHtml, path.join(out, "candidate"));
+  await buildApplication(entryHtml, path.join(out, "candidate"), {visualPreset: "parity"});
   ownershipMode = "direct-new-backend-harness";
 } else {
   const routed = await buildApplication(path.join(here, `${surface}.html`), path.join(out, "candidate"),
     surface === "webgl" ? { routeWebGLRenderer: true } : { routeWebGPURenderer: true });
   if (!routed.rendererRoute?.routed) throw new Error(`candidate was not routed: ${routed.rendererRoute?.reason} (use --direct-facade for dynamic scenarios[name] differential check)`);
 }
-await buildApplication(path.join(here, `${referenceKind}.html`), path.join(out, "reference"));
+await buildApplication(path.join(here, `${referenceKind}.html`), path.join(out, "reference"), {visualPreset: "parity"});
 
 const types = { ".js": "text/javascript", ".mjs": "text/javascript", ".html": "text/html", ".wasm": "application/wasm", ".json": "application/json" };
 const server = http.createServer((req, res) => {

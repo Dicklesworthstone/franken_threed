@@ -136,7 +136,7 @@ async function exercise(url, native) {
 test('emitted native applications preserve retained pointer lock, camera movement, events and cleanup', async () => {
   const f = fixture();
   const referenceOut = path.join(f.dir, 'reference'), candidateOut = path.join(f.dir, 'candidate');
-  const source = await buildApplication(f.entry, referenceOut);
+  const source = await buildApplication(f.entry, referenceOut, {visualPreset: 'parity'});
   const candidate = await buildApplication(f.entry, candidateOut, {routeWebGPURenderer: true});
   assert.equal(candidate.rendererRoute.routed, true, JSON.stringify(candidate.rendererRoute));
   assert.deepEqual(candidate.rendererRoute.decisions.map(site => site.route), ['general-webgpu']);

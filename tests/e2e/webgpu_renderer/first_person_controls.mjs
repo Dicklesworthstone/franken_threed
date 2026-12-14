@@ -66,7 +66,7 @@ const options = {packageRootUrl:pathToFileURL(upstream + path.sep).href};
 const candidate = await buildApplication(entry, path.join(root, 'candidate'), {...options, routeWebGLRenderer:true});
 assert.equal(candidate.rendererRoute.routed, true);
 assert.equal(candidate.rendererRoute.decisions[0].route, 'general-webgpu');
-await buildApplication(entry, path.join(root, 'source'), options);
+await buildApplication(entry, path.join(root, 'source'), {...options, visualPreset:'parity'});
 const server = http.createServer((request, response) => {
   if (new URL(request.url, 'http://localhost').pathname === '/favicon.ico') { response.writeHead(204).end(); return; }
   const file = path.resolve(root, '.' + new URL(request.url, 'http://localhost').pathname);
