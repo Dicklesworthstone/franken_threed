@@ -27,6 +27,11 @@ function fixture(options = {}) {
     acknowledge_staging_upload(epoch, offset) {
       assert.equal(epoch, this.epoch); assert.equal(offset, this.pending.meta[1]); acknowledgements.push(offset); this.pending = null;
     }
+    discard_staging_upload(epoch, offset) {
+      assert.equal(epoch, this.epoch); assert.equal(offset, this.pending.meta[1]);
+      for (const id of this.pending.ids) this.dirty.add(id);
+      this.pending = null;
+    }
     invalidate_scene_uploads() { assert.equal(this.pending, null); this.nodes.forEach((_, id) => this.dirty.add(id)); }
     stage_uniform_slice(length, version) { assert.equal(typeof version, 'bigint'); versions.push(version); return [this.slot, this.allocate(length), length]; }
     finish_frame() { assert.ok(!this.pending); return [this.slot, this.cursor]; }
@@ -166,6 +171,53 @@ test('failed staging writes retain the original capture until successful retry',
   assert.equal(f.captures.length, 1); assert.equal(new Float32Array(f.writes[0].bytes.buffer)[3], 2);
   const current = f.bridge.flushDirtyTransformsToStaging();
   assert.notEqual(old.offset, current.offset); assert.equal(new Float32Array(f.writes[1].bytes.buffer)[3], 7);
+  f.bridge.cancelFrame(); f.bridge.dispose();
+});
+
+test('discard keeps earlier commands and reserves the failed range until submission', async () => {
+  for (const defer of [false, true]) {
+    const f = fixture(), node = add(f, [3,0,0]); add(f, [8,0,0]);
+    let encoder = f.encoder();
+    f.bridge.beginFrame();
+    encoder.draw(f.bridge.encodeTransformUpdates(encoder));
+    assert.equal(f.bridge.discardPendingTransformUpload(), false);
+    f.bridge.setTrs(node, [12,0,0], rotation, scale); f.failNextWrite();
+    assert.throws(() => f.bridge.encodeTransformUpdates(encoder), /write failed/);
+    f.bridge.setTrs(node, [22,0,0], rotation, scale);
+    assert.equal(f.bridge.discardPendingTransformUpload(), true);
+    assert.equal(f.bridge.discardPendingTransformUpload(), false);
+    const first = encoder.draws;
+    if (defer) {
+      await submit(f, encoder);
+      f.bridge.beginFrame(); encoder = f.encoder();
+    }
+    encoder.draw(f.bridge.encodeTransformUpdates(encoder)); await submit(f, encoder);
+    assert.deepEqual([first[0][3], first[0][15]], [3,8]);
+    assert.deepEqual([encoder.draws.at(-1)[3], encoder.draws.at(-1)[15]], [22,8]);
+    assert.deepEqual(f.captures.map(c => c.meta[1]), [0,256,defer ? 0 : 512]);
+    assert.deepEqual(f.acknowledgements, [0,defer ? 0 : 512]);
+    assert.equal(f.bridge.getTelemetry().stagingUploadsTotal, 2);
+    assert.equal(f.bridge.getTelemetry().lastFrameBytes, defer ? 48 : 144);
+    f.bridge.dispose();
+  }
+});
+
+test('a refused discard retains the retry and accepted queue writes cannot be discarded', () => {
+  const f = fixture(); add(f, [6,0,0]); f.bridge.beginFrame();
+  const flush = f.bridge.flushDirtyTransformsToStaging;
+  f.failNextWrite(); assert.throws(flush, /write failed/);
+  f.core.discard_staging_upload = undefined;
+  assert.throws(f.bridge.discardPendingTransformUpload, /missing staging discard/);
+  f.core.discard_staging_upload = () => { throw Error('epoch mismatch'); };
+  assert.throws(f.bridge.discardPendingTransformUpload, /epoch mismatch/);
+  f.core.acknowledge_staging_upload = () => { throw Error('ack failed'); };
+  assert.throws(flush, /ack failed/);
+  assert.equal(f.writes.length, 1);
+  assert.equal(f.bridge.discardPendingTransformUpload(), false);
+  f.bridge.cancelFrame();
+  assert.throws(f.bridge.discardPendingTransformUpload, /NO_FRAME/);
+  f.bridge.beginFrame();
+  assert.equal(f.bridge.discardPendingTransformUpload(), false);
   f.bridge.cancelFrame(); f.bridge.dispose();
 });
 

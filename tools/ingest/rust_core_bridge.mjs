@@ -98,7 +98,7 @@ export function createRustCoreWebGpuBridge({
   // A fresh Rust scene starts with every inserted node dirty. Only losing
   // acknowledged copies can leave the persistent table behind Rust's state.
   let nodeCount = 0, sceneBuffer = null, sceneCapacity = 0, sceneNeedsFullUpload = false;
-  let pendingWrite = false;
+  let pendingWrite = null;
   let transformCopies = [], retiredBuffers = [];
   const pendingFrames = new Map();
   let completedEpoch = 0n;
@@ -174,10 +174,11 @@ export function createRustCoreWebGpuBridge({
     lastFrameDirtyCount = dirtyCount;
     if (packedBytes.byteLength) {
       // Failed writes leave the same immutable Rust capture pending for retry.
-      pendingWrite = true;
-      device.queue.writeBuffer(upload.buffer, offset, packedBytes);
+      pendingWrite = {offset, rejected: false};
+      try { device.queue.writeBuffer(upload.buffer, offset, packedBytes); }
+      catch (error) { pendingWrite.rejected = true; throw error; }
       core.acknowledge_staging_upload(activeEpoch, offset);
-      pendingWrite = false;
+      pendingWrite = null;
       stagingUploadsTotal++; lastFrameUploads++; lastFrameBytes += packedBytes.byteLength;
       transformCopies.push(upload);
       if (dirtyCount === nodeCount) sceneNeedsFullUpload = false;
@@ -237,6 +238,19 @@ export function createRustCoreWebGpuBridge({
      * in a frame occupy disjoint storage. A failed host write can be retried.
      */
     flushDirtyTransformsToStaging: flush,
+
+    /** Drop only a capture whose queue write threw synchronously. Its range
+     * stays reserved. Earlier commands survive, and Rust keeps the rows dirty
+     * for a fresh capture of the latest pose, even in a later frame. */
+    discardPendingTransformUpload() {
+      ensureFrame();
+      if (!pendingWrite?.rejected) return false;
+      if (typeof core.discard_staging_upload !== 'function')
+        throw new Error('RUST_CORE_ABI: missing staging discard binding');
+      core.discard_staging_upload(activeEpoch, pendingWrite.offset);
+      pendingWrite = null;
+      return true;
+    },
 
     /** Read the last propagated pose against the last presented pose. The
      * first 96 bytes per moved slot are current and previous AffineRows.
@@ -370,7 +384,7 @@ export function createRustCoreWebGpuBridge({
     cancelFrame() {
       ensureFrame();
       const [slot, bytesUsed] = core.cancel_frame();
-      activeSlot = -1; pendingWrite = false; transformCopies = []; sceneNeedsFullUpload = true;
+      activeSlot = -1; pendingWrite = null; transformCopies = []; sceneNeedsFullUpload = true;
       return {slot, bytesUsed};
     },
 
