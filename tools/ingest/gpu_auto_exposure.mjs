@@ -474,12 +474,16 @@ export async function createGpuAutoExposure(device, {
   highlightCap = false,
   localExposure = false,
   localExposureStrength = 0.35,
+  compactMeter = false,
 } = {}, bloomWgsl = null) {
+  const compact = compactMeter && !bloomWgsl && !localExposure;
   const histTexMod = device.createShaderModule({
     label: 'f3d-auto-exposure-hist-tex',
     code: bloomWgsl ? bloomWgsl + AUTO_EXPOSURE_HISTOGRAM_TEX_WGSL.replace(
       'textureLoad(hdr_color, vec2<i32>(gid.xy), 0)', 'f3d_bloom_pixel(hdr_color, vec2<i32>(gid.xy))',
-    ) : AUTO_EXPOSURE_HISTOGRAM_TEX_WGSL,
+    ) : compact ? AUTO_EXPOSURE_HISTOGRAM_TEX_WGSL.replace('vec2<i32>(gid.xy)',
+      'vec2i((vec2f(gid.xy)+0.5)*vec2f(textureDimensions(hdr_color))/vec2f(f32(params.width),f32(params.height)))')
+      : AUTO_EXPOSURE_HISTOGRAM_TEX_WGSL,
   });
   const histBufMod = device.createShaderModule({
     label: 'f3d-auto-exposure-hist-buf',
@@ -659,6 +663,12 @@ export async function createGpuAutoExposure(device, {
     const slot = uniforms.next(commandEncoder);
     const {uniformBuffer, adaptBindGroup} = slot;
     const dt = computeDt(timestamp, deltaTime);
+    // Limit histogram work independently of canvas resolution. Only the
+    // exposure meter samples this grid. Presentation stays at full size.
+    if (compact && pipeline === histTexPipe) {
+      width = Math.min(width, 256);
+      height = Math.min(height, 144);
+    }
     device.queue.writeBuffer(
       uniformBuffer,
       0,

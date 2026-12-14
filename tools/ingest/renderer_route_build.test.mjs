@@ -865,7 +865,9 @@ test("automatic forward lighting and explicit presets reach eligible browser con
       assert.equal(result.visualPreset.pipeline, "forward-studio");
       assert.equal(emitted.preset.pipeline, "forward-studio");
       assert.equal(emitted.preset.idleRefine, false);
-      assert.equal(emitted.preset.autoExposure, false);
+      assert.equal(emitted.preset.autoExposure, true);
+      assert.equal(emitted.preset.centerWeightedExposure, true);
+      assert.equal(emitted.preset.localExposure, false);
       assert.equal(emitted.preset.bloomMode, "none");
       assert.equal(fs.existsSync(path.join(a.out, "f3d_visual")), false);
     } else assert.equal(emitted.preset.pipeline, undefined);

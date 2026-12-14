@@ -664,8 +664,8 @@ export function visualPresetProvenance(presetOrName = "parity", forwardStudio = 
     agxLook: preset.output.agxLook,
     ...(forwardStudio && preset.name === "studio" ? {
       pipeline: "forward-studio", autoIbl: "none", foldFlatAmbient: false,
-      aoMode: "none", ssgi: false, bloomMode: "none", autoExposure: false,
-      localExposure: false, centerWeightedExposure: false, agxLook: "none",
+      aoMode: "none", ssgi: false, bloomMode: "none", autoExposure: true,
+      localExposure: false, centerWeightedExposure: true, agxLook: "none",
     } : {}),
   });
 }

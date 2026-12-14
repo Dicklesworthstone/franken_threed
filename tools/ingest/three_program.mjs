@@ -48,16 +48,35 @@ export function inspectThreeProgram(T, material, object) {
 export function studioStandardFragment(fragment, lights) {
   const output = 'vec3 outgoingLight = totalDiffuse + totalSpecular + totalEmissiveRadiance;';
   if (!lights.directional.length) {
-    // A local lamp needs a dim wrap, not a daylight rig. Reuse the
-    // distance-attenuated light before visibility, including its cutoff.
+    // Preserve the program's point-shadow sampling. The extra emitters
+    // are the diffuse return from the surfaces nearest the lamp.
     const point = 'getPointLightInfo( pointLight, geometryPosition, directLight );';
     if (lights.point.length !== 1 || !fragment.includes(point)) return fragment;
     return fragment.replace(point, point + ' vec3 studioLamp = directLight.color;')
+      .replace('void main() {','uniform vec4 f3dRadiantPanels[12];\nvoid main() {')
       .replace(output, output + `
-        float studioFacing = saturate(dot(normal, geometryViewDir));
-        vec3 studioBounce = mix(vec3(1.0,0.66,0.39), vec3(0.38,0.56,1.0), 0.5 + 0.5 * normal.y);
-        outgoingLight += studioLamp * studioBounce * (0.055 * material.diffuseContribution +
-          0.012 * (1.0 - studioFacing) * (1.0 - studioFacing) * material.specularColorBlended);
+        if (f3dRadiantPanels[0].w > 0.0) {
+          for (int j = 0; j < 12; j += 3) {
+            vec4 patchPos = f3dRadiantPanels[j];
+            vec3 offset = (viewMatrix * vec4(patchPos.xyz,1.0)).xyz - geometryPosition;
+            float d2 = max(dot(offset, offset), 1e-6);
+            vec3 wi = offset * inversesqrt(d2);
+            vec3 patchN = mat3(viewMatrix) * f3dRadiantPanels[j+1].xyz;
+            float solidAngle = patchPos.w / (d2 + patchPos.w);
+            float wrap = 0.5 * sqrt(solidAngle);
+            float factor = saturate((dot(normal, wi)+wrap)/(1.0+wrap)) * saturate(dot(patchN, -wi)) * solidAngle;
+            float gloss = saturate(dot(reflect(-geometryViewDir, normal), wi));
+            float spread = max(0.02, material.roughness * material.roughness + solidAngle);
+            float lobe = spread / (spread + 1.0 - gloss);
+            outgoingLight += factor * f3dRadiantPanels[j+2].rgb *
+              (material.diffuseContribution + material.specularColorBlended * lobe * lobe);
+          }
+        } else {
+          float studioFacing = saturate(dot(normal, geometryViewDir));
+          vec3 studioBounce = mix(vec3(1.0,0.66,0.39), vec3(0.38,0.56,1.0), 0.5 + 0.5 * normal.y);
+          outgoingLight += studioLamp * studioBounce * (0.055 * material.diffuseContribution +
+            0.012 * (1.0 - studioFacing) * (1.0 - studioFacing) * material.specularColorBlended);
+        }
       `);
   }
   return fragment.replace(output, output + `

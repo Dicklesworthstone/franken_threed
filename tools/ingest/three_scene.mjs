@@ -2314,7 +2314,10 @@ export async function createGpuThreeScene(device,scene,{
       const fogFrame=fogEnabled&&!nativeLightMode&&!arrayViews?.length?fogApi.threeFogDescriptor(sourceFog(),singleCamera,three):null;
       const backgroundFrame=phase!=='transparent'&&!arrayViews?.length?backgroundOwner?.capture(backgroundScene(),singleCamera)??null:null;
       const lightSources=[],casterObjects=[],casterItems=[],shadowDraws=[],probeGiObjects=[];
+      let programPoint=null;
       const addLight=(source,value)=>{
+        if(surfaceLight && programLightMode && value.isPointLight && !value.map)
+          programPoint={position:position(value),color:rgb(value.color),intensity:value.intensity,range:value.distance,decay:value.decay};
         const validated=!programLightMode&&!nativeLightMode?light(value):null;
         if(foldAmbientActive&&(value.isAmbientLight||value.isHemisphereLight))return;
         if(validated)lighting.lights.push(validated);
@@ -2432,7 +2435,7 @@ export async function createGpuThreeScene(device,scene,{
         for(let i=children.length-1;i>=0;i--)stack.push({object:children[i],groupOrder});
       }
       if(lighting.lights.length>fixedLightCapacity)fail('LIMIT','Visible source lights exceed the renderer capacity');
-      if(surfaceLight && phase!=='transparent')surfaceLight.update(probeGiObjects,lighting.lights,lighting.cameraPosition);
+      if(surfaceLight && phase!=='transparent')surfaceLight.update(probeGiObjects,lighting.lights,lighting.cameraPosition,programPoint);
       // Keep the single-source path small. For multiple lights the direct
       // pass tags each pixel with its contributing packet index, not the
       // position of that light within a culled list or shadow layer.
@@ -2982,6 +2985,9 @@ export async function createGpuThreeScene(device,scene,{
             for(const sub of multi??[null]){
               const bytes=new Uint8Array(reflection.uniformBufferSize);
               const values={...(programSupport.bindsClippingPlanes(item.material)?{clippingPlanes:clip.planes}:{}),...(sub?{_gl_DrawID:sub.id}:{})};
+              if(surfaceLight?.patches && item.material.isMeshStandardMaterial &&
+                 item.material.onBeforeCompile===three.Material.prototype.onBeforeCompile)
+                values.f3dRadiantPanels=surfaceLight.patches;
               const targetSize=view?.viewport&&programTargetSize?[...programTargetSize.slice(0,2),...view.viewport.slice(2,4)]:programTargetSize;
               const uniforms=programArray?programSupport.refresh(item.material,d.refreshOptions):programSupport.uniformsFor(item.material);
               const current=programSupport.pack(reflection,uniforms,object,drawCamera,bytes,{targetSize,material:item.material,textureBindings:d.options.textures,values});

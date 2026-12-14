@@ -1006,7 +1006,7 @@ ${matcap ? "" : `fn illuminate(base: vec3<f32>, position: vec3<f32>, normal: vec
       }` : "f3d_contact_owner = select(65u, i + 1u, f3d_contact_owner == 0u);"}
     }` : ""}${indirectLights ? "\n    }" : ""}
   }
-  ${roomLighting ? `if (room.state.x > 0.0${sourceCoat ? " && !specular_lobe" : ""}) {
+  ${roomLighting ? `if (room.state.x > 0.0 && lighting.light_params.x > 0.0${sourceCoat ? " && !specular_lobe" : ""}) {
     let m = select(0.0, metallic, draw_info.options.z == 2.0);
     let f0 = mix(${phong ? "vec3f(draw_info.options.w, draw_info.normal_from_local.specular_g, draw_info.normal_from_local.specular_b) * specular_strength" : "specular_color"}, base, m);
     let r = ${phong ? "sqrt(2.0 / (2.0 + max(roughness, 0.0)))" : "select(0.8, roughness, draw_info.options.z == 2.0)"};

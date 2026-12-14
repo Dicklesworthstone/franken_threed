@@ -36,12 +36,12 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
   const all = capture(options, ['device', 'gpu', 'powerPreference', 'requiredFeatures', 'requiredLimits',
     'target', 'signal', 'renderTarget', 'output', 'outputColorSpace', 'outputColorMatrix', 'sourceOutput',
     'dither', 'agxLook', 'dof', 'studioGround', 'renderScale', 'shaderF16', 'motionBlur', 'hizCulling', 'visualPreset', 'visualPipeline', 'reversedDepthBuffer', 'logarithmicDepthBuffer',
-    'logarithmicDepthMode', 'skyBackdrop', 'visualTimings'], 'HDR canvas');
+    'logarithmicDepthMode', 'skyBackdrop', 'visualTimings', 'forwardExposure'], 'HDR canvas');
   if (typeof createRenderer !== 'function') fail('FACTORY', 'Expected a linear-scene renderer factory');
   const {renderTarget = {}, output = {}, outputColorSpace, outputColorMatrix: selectedMatrix,
     sourceOutput = false, agxLook, dof = null, studioGround = false, renderScale, shaderF16 = 'auto', motionBlur = false, hizCulling = true, visualPreset, visualPipeline: borrowedVisualPipeline = null,
     reversedDepthBuffer = false, logarithmicDepthBuffer = false, logarithmicDepthMode = 'webgpu',
-    skyBackdrop = false, visualTimings = null, ...rest} = all;
+    skyBackdrop = false, visualTimings = null, forwardExposure = false, ...rest} = all;
   if (typeof studioGround !== 'boolean')
     fail('OPTIONS', 'Expected boolean studioGround');
   if (typeof reversedDepthBuffer !== 'boolean')
@@ -854,8 +854,12 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
         width: canvas.width,
         height: canvas.height,
       });
-      if (activePreset && activePreset.exposure?.auto && typeof device.createComputePipelineAsync === 'function') {
-        const expReady = createGpuAutoExposure(device, activePreset.exposure, bloomWgsl).then(
+      const meter = activePreset?.exposure ?? (forwardExposure === true ? {
+        ...resolveVisualPreset('studio').exposure, lowPercent: 0.16, minExposure: 0.6,
+        localExposure: false, compactMeter: true,
+      } : null);
+      if (meter?.auto && typeof device.createComputePipelineAsync === 'function') {
+        const expReady = createGpuAutoExposure(device, meter, bloomWgsl).then(
           ae => {
             if (closed()) { ae.dispose(); throw terminal; }
             autoExposure = ae;

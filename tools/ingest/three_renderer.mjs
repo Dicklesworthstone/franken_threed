@@ -493,23 +493,26 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
                 }
               }
             }
-            if (previous && previous.key === key && previous.glRows === glRows && (previous.clipping || !clipping) && !previous.bridge.failed) {
+            const sourceScene = scene.isScene === true;
+            const enhance = !resolvedVisualPreset.isParity && (!forwardStudio || destination === owner &&
+              (owner._shaderEncodedOutput ? owner._hdrVisualPreset : owner._usesVisualPipelineCanvas()));
+            // An asynchronously loaded room may first qualify on a later
+            // prepare. Avoid a second traversal on ordinary render calls.
+            const room = enhance && forwardStudio && sourceScene && typeof device.createComputePipeline === 'function' &&
+              device.limits?.maxStorageBuffersPerShaderStage >= 2 && roomCandidate(scene);
+            if (previous && previous.key === key && previous.glRows === glRows && (previous.clipping || !clipping) &&
+                (!room || previous.room && (!room.glossy || previous.room.glossy)) && !previous.bridge.failed) {
               const {privateSnapshot, canvasFrameToken, ...bridgeOptions} = passOptions ?? {};
               await previous.bridge.prepare(passOptions ? bridgeOptions : undefined);
               continue;
             }
             // A changed feature profile selects different bridge pipelines.
             // Retire the old owner only after the replacement is published.
-            const sourceScene = scene.isScene === true;
             const selectedBackground = passOptions?.backgroundState ? passOptions.backgroundState.background : scene.background;
             const background = sourceScene && selectedBackground && !selectedBackground.isColor;
             // The captured background and live structural options must select
             // the same profile during preparation and submission.
             const liveKey = sceneKey(owner, scene, passOptions?.backgroundState);
-            const enhance = !resolvedVisualPreset.isParity && (!forwardStudio || destination === owner &&
-              (owner._shaderEncodedOutput ? owner._hdrVisualPreset : owner._usesVisualPipelineCanvas()));
-            const room = enhance && forwardStudio && sourceScene && typeof device.createComputePipeline === 'function' &&
-              device.limits?.maxStorageBuffersPerShaderStage >= 2 && roomCandidate(scene);
             let bridge;
             try { bridge = await createGpuThreeScene(device, scene, {
               // Geometry/mesh-count caps follow the binding capacity; the byte budgets
@@ -611,7 +614,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
               throw error;
             }
             if (disposed) { bridge.dispose(); return; }
-            entries.set(scene, {bridge, key: liveKey, glRows, clipping: clipping || !!previous?.clipping, lastDiagnostics: null});
+            entries.set(scene, {bridge, key: liveKey, room, glRows, clipping: clipping || !!previous?.clipping, lastDiagnostics: null});
             previous?.bridge.dispose();
           }
         },

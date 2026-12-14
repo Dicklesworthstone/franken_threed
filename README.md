@@ -101,10 +101,26 @@ automatically. Use `--target node`
 for a networked JavaScript module that needs Node package resolution.
 
 `f3d build` lights eligible browser scenes in the forward material shader.
-The default `forward-studio` path adds softbox reflections, fill and shadows
-at the source resolution and keeps the source MSAA request. It skips the
-full-screen compute effects. Custom shaders keep their own lighting. Native
-GL access, framebuffer copies and postprocessing can prevent this upgrade.
+The default `forward-studio` path keeps the source resolution and MSAA
+request. It meters HDR scenes on the GPU, darkening the image when you face
+bright windows and recovering more slowly in shade. Other defaults include
+softbox reflections, fill and shadows.
+
+Rooms with at least two rectangular meshes and up to 32 faces can use
+progressive WebGPU lightmaps. The renderer traces up to five diffuse bounces,
+keeps skylight separate and lights uncharted objects from 64 probes. Each
+16×16 chart accumulates 128 to 768 samples per texel across rendered frames.
+Camera movement preserves the bake. A moving spotlight updates one bounce
+and beam haze. One shared glass image can tint the transmitted light. The
+largest qualifying glossy plane also reflects up to 32 submitted meshes
+using a cached 512×512 mirrored view. The translated single-bulb shadow
+path uses up to four diffuse patches instead of lightmaps.
+
+These approximations draw on the [Afterlight lighting breakdown](https://developers.openai.com/blog/building-afterlight-with-astra).
+They work with the models and materials you provide. Inspect
+`renderer.info.f3d.visualPreset.surfaceLight` for actual chart, sample,
+reflection and patch counts. Custom shaders keep their own lighting.
+Native GL access, framebuffer copies and postprocessing can prevent this upgrade.
 
 Use `--visual-preset parity` for source rendering or explicitly select
 `--route-webgl-renderer` or `--route-webgpu-renderer` for the ungraded WebGPU

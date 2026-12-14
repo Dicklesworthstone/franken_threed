@@ -50,8 +50,11 @@ fn pane_color(p:Panel, uv:vec2f) -> vec3f {
   if(p.tex_u.w==0.0){return p.color.rgb;}
   let q=vec3f(0.5+0.5*uv,1);
   let t=clamp(vec2f(dot(p.tex_u.xyz,q),dot(p.tex_v.xyz,q)),vec2f(0),vec2f(0.999999));
-  let xy=vec2u(t*128.0);
-  let pixel=unpack4x8unorm(room.glass[xy.y*128u+xy.x]);
+  let texel=clamp(t*128.0-0.5,vec2f(0),vec2f(126.99999));
+  let i=u32(texel.y)*128u+u32(texel.x);
+  let f=fract(texel);
+  let pixel=mix(mix(unpack4x8unorm(room.glass[i]),unpack4x8unorm(room.glass[i+1u]),f.x),
+    mix(unpack4x8unorm(room.glass[i+128u]),unpack4x8unorm(room.glass[i+129u]),f.x),f.y);
   var c=pixel.rgb;
   if(p.tex_v.w>0.0){c=select(pow((c+0.055)/1.055,vec3f(2.4)),c/12.92,c<vec3f(0.04045));}
   return mix(vec3f(1),p.color.rgb*c,pixel.a);
@@ -251,6 +254,7 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
   var finish=rough;
   var planar=vec4f(0);
   var tint=vec3f(1);
+  var contact=1.0;
   if(id<0){
     indirect=grid_light(origin,n);
   }else{
@@ -263,6 +267,11 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
     let p=room.panels[face];
     let uv=panel_uv(p,x);
     indirect=chart_light(u32(face),uv);
+    if(p.color.w>0.0){
+      // The source base already contains the full-resolution pane texture.
+      let back=max(-dot(n,room.sun.xyz),0.0);
+      indirect+=p.color.w*(room.sky.rgb+room.sunlight.rgb*back*0.31830989);
+    }
     // Vary finish in surface space. Keep photographic color in its own map.
     if(p.n.w>0.0){
       let xy=uv*vec2f(p.u.w,p.v.w);
@@ -279,6 +288,10 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
         +textureSampleLevel(mirror_map,mirror_sampler,center-a,0.0)
         +textureSampleLevel(mirror_map,mirror_sampler,center+b,0.0)
         +textureSampleLevel(mirror_map,mirror_sampler,center-b,0.0));
+      // Upper half of alpha encodes proximity to this plane. Only a
+      // reflected point touching the receiver contributes to contact.
+      contact=1.0-0.76*smoothstep(0.5,1.0,planar.a);
+      planar.a=min(1.0,planar.a*2.0);
     }`:""}
   }
   var rgb=tint*(lit+base*(1.0-metal)*indirect);
@@ -301,7 +314,7 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
     let F=mix(f0,vec3f(1.0),grazing*grazing*grazing*grazing*grazing);
     rgb+=reflectivity*F*(incoming*(1.0-planar.w)+planar.rgb);
   }
-  return rgb+beam(x,v,depth);
+  return rgb*contact+beam(x,v,depth);
 }
 `;
 }
@@ -330,7 +343,9 @@ struct Vertex { @builtin(position) clip:vec4f, @location(0) x:vec3f, @location(1
   let n=faceForward(normal,in.x-eye,normal);
   let direct=direct_sun(in.x,n)+lamp_flux(in.x,n);
   let flux=room.sky.rgb*(0.21+0.16*n.y)+direct*0.31830989;
-  return vec4f(in.color*flux,1);
+  let height=abs(dot(in.x-p.center.xyz,p.n.xyz));
+  let proximity=exp(-height/max(room.state.z,room.bounds.w*0.04));
+  return vec4f(in.color*flux,0.5+0.5*proximity);
 }
 `;
 
@@ -374,7 +389,7 @@ function createMirror(device) {
   function encode(encoder,buffer,relight) {
     if(!draws)words[3]=0;
     const end=words[3]?4+draws*20:4;
-    if(prev[3]===0 && !words[3])return;
+    if(prev[3]===0 && !words[3]){rows.length=0;return;}
     if(!changed && !relight && lastCount===draws && words.every((v,i)=>i>=end || v===prev[i]))return;
     device.queue.writeBuffer(buffer,BASE_BYTES,words,0,end);
     prev.set(words);
@@ -417,21 +432,29 @@ function createMirror(device) {
 // arbitrary model's bounding box into an opaque wall.
 function rects(g) {
   const a=g?.attributes?.position, ix=g?.index;
-  if(!a || !ix || a.isInterleavedBufferAttribute || g.drawRange?.start ||
-     g.drawRange?.count<ix.count || (ix.count!==6 && !(g.isBoxGeometry || g.type==='BoxGeometry') && g.type!=='PlaneGeometry')) return null;
-  const groups=g.type==='BoxGeometry'?g.groups:[{start:0,count:ix.count}];
+  const size=ix?.count??a?.count;
+  if(!a || a.isInterleavedBufferAttribute || g.drawRange?.start ||
+     g.drawRange?.count<size || (size!==6 && !(g.type==='BoxGeometry' && size===36)))return null;
+  const groups=g.type==='BoxGeometry'?g.groups:[{start:0,count:size}];
   if(!groups.length || groups.length>6)return null;
   const out=[];
   for(const {start,count} of groups){
-    if(count<6 || count%6!==0)return null;
-    const corner=i=>[a.getX(i),a.getY(i),a.getZ(i),i];
-    const v0=corner(ix.getX(start)), v1=corner(ix.getX(start+1)), v2=corner(ix.getX(start+2));
-    // Standard indexed quads use two triangles meeting along a diagonal.
     if(count!==6)return null;
-    const ids=new Set(Array.from({length:6},(_,i)=>ix.getX(start+i)));
-    if(ids.size!==4)return null;
-    const points=[v0,v1,v2];
-    for(const id of ids)if(![0,1,2].some(i=>ix.getX(start+i)===id))points.push(corner(id));
+    const corner=i=>[a.getX(i),a.getY(i),a.getZ(i),i];
+    // Accept indexed and expanded quads only when the common edge is
+    // the diagonal, so missing or overlapping triangles never become walls.
+    const points=[];
+    const triangle=Array.from({length:6},(_,i)=>{
+      const p=corner(ix?ix.getX(start+i):start+i);
+      let j=points.findIndex(q=>p[0]===q[0]&&p[1]===q[1]&&p[2]===q[2]);
+      if(j<0)j=points.push(p)-1;
+      return j;
+    });
+    if(points.length!==4 || new Set(triangle.slice(0,3)).size!==3 || new Set(triangle.slice(3)).size!==3)return null;
+    const [b,c]=triangle.slice(3).filter(i=>i!==3);
+    const s=points[b].slice(0,3),t=points[c].slice(0,3);
+    const opposite=points[3-b-c].slice(0,3);
+    if(Math.hypot(...s.map((v,i)=>v+t[i]-opposite[i]-points[3][i]))>1e-5*Math.hypot(...sub(s,t)))return null;
     out.push(points);
   }
   return out;
@@ -504,6 +527,55 @@ export function roomCandidate(root) {
 }
 
 
+// ShaderLib point shadows already own the six shadow views. Reduce the same
+// scene panels to four diffuse emitters for this path's packed uniforms.
+function pointPatches(words,count,light,out) {
+  out.fill(0);
+  if(!light || !count || !(light.intensity>0))return 0;
+  const lamp=light.position, picks=[];
+  for(let i=0;i<count;i++){
+    const at=32+32*i;
+    if(words[at+19])continue;
+    const point=Array.from(words.subarray(at,at+3));
+    const delta=sub(lamp,point);
+    const n=words.subarray(at+12,at+15);
+    const height=dot(n,delta);
+    if(height<=words[2])continue;
+    for(const k of [at+4,at+8]){
+      const extent=words[k+3],axis=words.subarray(k,k+3);
+      const offset=Math.min(extent,Math.max(-extent,dot(delta,axis)));
+      for(let c=0;c<3;c++)point[c]+=axis[c]*offset;
+    }
+    const ray=sub(lamp,point),d=Math.hypot(...ray);
+    if(light.range && d>=light.range)continue;
+    const r2=Math.min(words[at+7]*words[at+11],d*d);
+    const cutoff=light.range?(1-(d/light.range)**4)**2:1;
+    const flux=light.intensity*height/d*cutoff/(Math.PI*Math.max(.01,d**light.decay));
+    picks.push({at,point,n,ray,r2,flux,score:flux*r2});
+  }
+  picks.sort((a,b)=>b.score-a.score);
+  let used=0;
+  for(const {at,point,n,ray,r2,flux} of picks){
+    let blocked=false;
+    for(let j=32;j<32+count*32;j+=32){
+      if(j===at || words[j+19])continue;
+      const normal=words.subarray(j+12,j+15),denom=dot(ray,normal);
+      if(Math.abs(denom)<1e-6)continue;
+      const q=sub(point,words.subarray(j,j+3)),t=-dot(q,normal)/denom;
+      if(t<=0.0001 || t>=0.9999)continue;
+      for(let c=0;c<3;c++)q[c]+=t*ray[c];
+      if(Math.abs(dot(q,words.subarray(j+4,j+7)))<=words[j+7] &&
+         Math.abs(dot(q,words.subarray(j+8,j+11)))<=words[j+11]){blocked=true;break;}
+    }
+    if(blocked)continue;
+    const rgb=light.color.map((v,k)=>v*words[at+16+k]*flux);
+    if(!rgb.some(v=>v>0))continue;
+    out.set([...point,r2,...n,0,...rgb,0],used*12);
+    if(++used===4)break;
+  }
+  return used;
+}
+
 // One resident buffer per participating scene. A settled, camera-only frame
 // neither dispatches the baker nor uploads the lightmaps.
 export function createSurfaceLight(device,{glossy=false}={}) {
@@ -512,8 +584,10 @@ export function createSurfaceLight(device,{glossy=false}={}) {
   let count=0, previous=new Float32Array(WORDS), next=new Float32Array(WORDS);
   const ids=new Map(), cache=new WeakMap();
   let pane=null, pixels=null, version=-1, imageDirty=false;
-  const budget=(device.limits?.maxTextureDimension2D??8192)<=8192 ? 128 : 768;
-  function update(meshes,lights,eye) {
+  let budget=0;
+  const patches=new Float32Array(48);
+  let patchCount=0;
+  function update(meshes,lights,eye,point) {
     next.fill(0);
     ids.clear();
     count=0;
@@ -522,14 +596,18 @@ export function createSurfaceLight(device,{glossy=false}={}) {
     for(const o of meshes){
       if(!standardMesh(o))continue;
       const g=o.geometry, a=g.attributes.position, ix=g.index, e=o.matrixWorld.elements;
-      if(!a || !ix)continue;
+      if(!a || (ix?.count??a.count)>36)continue;
       let rec=cache.get(o);
-      if(!rec || rec.a!==a || rec.ix!==ix || rec.av!==a.version || rec.iv!==ix.version ||
-        rec.start!==g.drawRange?.start || rec.count!==g.drawRange?.count || !rec.e.every((x,i)=>e[i]===x)){
-        const faces=rects(g)?.map(p=>panel(p,e));
-        rec={a,ix,av:a.version,iv:ix.version,e:e.slice(),start:g.drawRange?.start,count:g.drawRange?.count,
-          faces:faces?.every(Boolean)?faces:null};
+      if(!rec || rec.a!==a || rec.ix!==ix || rec.av!==a.version || rec.iv!==ix?.version ||
+        rec.start!==g.drawRange?.start || rec.count!==g.drawRange?.count){
+        rec={a,ix,av:a.version,iv:ix?.version,points:rects(g),start:g.drawRange?.start,count:g.drawRange?.count};
         cache.set(o,rec);
+      }
+      if(!rec.points)continue;
+      if(!rec.e || !rec.e.every((x,i)=>e[i]===x)){
+        const world=rec.points.map(p=>panel(p,e));
+        rec.e=e.slice();
+        rec.faces=world.every(Boolean)?world:null;
       }
       const faces=rec.faces;
       if(!faces)continue;
@@ -605,6 +683,10 @@ export function createSurfaceLight(device,{glossy=false}={}) {
       else dirty=true;
     }
     if(dirty)samples=0;
+    // Each path can test every chart on every bounce. Bound the total
+    // intersections instead of guessing GPU speed from a texture limit.
+    budget=count===0?0:count<=10?768:count<=16?384:128;
+    patchCount=point?pointPatches(next,count,point,patches):0;
     mirror?.begin(eye,count?mirrorId:-1);
     [previous,next]=[next,previous];
   }
@@ -636,6 +718,7 @@ export function createSurfaceLight(device,{glossy=false}={}) {
   }
   return {
     update, encode, fragment:group=>fragment(group,mirror), chart:object=>ids.get(object)??-1,
+    get patches(){return patchCount?patches:null;},
     collect:mirror?(cmd,o,g,world,rgba)=>{if(!ids.has(o))mirror.collect(cmd,o,g,world,rgba);}:null,
     layouts:[{binding:12,visibility:2,buffer:{type:'read-only-storage',minBindingSize:BYTES}},
       ...(mirror?[{binding:13,visibility:2,texture:{}},{binding:14,visibility:2,sampler:{}}]:[])],
@@ -644,7 +727,7 @@ export function createSurfaceLight(device,{glossy=false}={}) {
       buffer=remember(device.createBuffer({label:'F3D room lightmaps',size:BYTES,usage:128|8|4}),BYTES);
       return [{binding:12,resource:{buffer}},...(mirror?.allocate(remember)??[])];
     },
-    get diagnostics(){return {charts:count,samples,budget,frames,uploads,bytes:buffer?this.bytes:0,
-      probes:count?64:0,mirror:mirror?.stats??null};},
+    get diagnostics(){return {charts:count,samples,budget:buffer?budget:0,frames,uploads,bytes:buffer?this.bytes:0,
+      probes:buffer&&count?64:0,pointPatches:patchCount,mirror:mirror?.stats??null};},
   };
 }
