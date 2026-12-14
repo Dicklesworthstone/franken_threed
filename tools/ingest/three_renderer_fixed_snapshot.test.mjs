@@ -102,6 +102,29 @@ test('native preparation cannot revisit the environment accessor after render re
   assert.equal(fixedPackets(f.device).length, 3);
 });
 
+for (const Material of [T.MeshStandardMaterial, T.MeshStandardNodeMaterial])
+test(`${Material.name} skips inactive scene environment selectors across lighting switches`, async t => {
+  const {renderer, material, scene, camera} = fixture(t, Material);
+  if (material.isNodeMaterial) material.colorNode = T.TSL.color(0xff0000);
+  await renderer.init();
+  const reads = new Set();
+  for (const name of ['environment', 'environmentNode']) {
+    Object.defineProperty(scene, name, {configurable: true, get() {
+      assert.ok(renderer.lighting.enabled, `inactive ${name} read`);
+      reads.add(name);
+      return null;
+    }});
+  }
+  for (const enabled of [false, true, false]) {
+    reads.clear();
+    renderer.lighting.enabled = enabled;
+    renderer.render(scene, camera);
+    await drain(renderer);
+    assert.equal(reads.size, enabled ? 2 : 0);
+  }
+  assert.equal(renderer.info.f3d.presentedRenders, 3);
+});
+
 test('fixed draws preserve manually authored matrixWorld values without updating source caches at submission', async t => {
   const f = fixture(t); f.mesh.matrixAutoUpdate = false; f.mesh.matrixWorldAutoUpdate = false;
   f.mesh.matrixWorld.makeTranslation(.75, 0, 0);

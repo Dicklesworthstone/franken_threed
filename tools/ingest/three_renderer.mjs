@@ -342,8 +342,9 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
   }
   // Native preparation may start after the application has replaced the
   // environment. An accepted null is a selection too, never a live fallback.
-  function captureEnvironment(scene, backgroundState) {
-    return scene.isScene === true ? Object.freeze({...backgroundState, environment: scene.environment}) : backgroundState;
+  function captureEnvironment(renderer, scene, backgroundState) {
+    if (scene.isScene !== true) return backgroundState;
+    return Object.freeze({...backgroundState, environment: renderer.lighting.enabled === false ? null : scene.environment});
   }
   function usesEnvironment(scene, backgroundState) {
     const environment = backgroundState && Object.hasOwn(backgroundState, 'environment') ? backgroundState.environment : scene.environment;
@@ -2088,7 +2089,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       }
       const outputProfile = target ? null : this._captureOutputProfile(this.outputColorSpace, sourceCanvasOutput);
       const frame = this._frame(scene, clearOnly, target, mipLevel, outputProfile, sceneLifecycle?.rasterState);
-      if (!this._shaderEncodedOutput) backgroundState = captureEnvironment(scene, backgroundState);
+      if (!this._shaderEncodedOutput) backgroundState = captureEnvironment(this, scene, backgroundState);
       const key = sceneKey(this, scene, backgroundState);
       if (!clearOnly && this._timestampScope) frame.timestamp = this._timestampScope;
       if (!clearOnly && this._operationScope) frame.operations = this._operationScope;
@@ -3359,7 +3360,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
               Object.assign(request.programFrame, {toneMapping: this.toneMapping, toneMappingExposure: this.toneMappingExposure,
                 outputColorSpace: this.outputColorSpace});
             }
-            request.backgroundState = captureEnvironment(request.scene, request.backgroundState);
+            request.backgroundState = captureEnvironment(this, request.scene, request.backgroundState);
             request.key = sceneKey(this, request.scene, request.backgroundState);
             destination._wanted.set(request.scene, request.key);
             request.nodeFrame = this._captureNodeFrame(request);

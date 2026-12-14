@@ -1820,9 +1820,10 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
           !instancedGeometryExtension && (attribute.isInstancedBufferAttribute || attribute.data?.isInstancedInterleavedBuffer) ||
           attribute.isStorageInstancedBufferAttribute ||
           attribute.isStorageBufferAttribute && !geometrySetup && !ordinaryGeometryExtension && !primitiveExtension) ||
-        !materialProfile && (context.scene?.environment || context.scene?.environmentNode || context.scene?.fog || context.scene?.fogNode) ||
+        !materialProfile && (context.lightingEnabled === false || renderer.lighting?.enabled === false ||
+          context.scene?.environment || context.scene?.environmentNode || context.scene?.fog || context.scene?.fogNode) ||
         !extension && context.camera?.isArrayCamera || context.lightsNode || !materialProfile && (context.lights?.length || lights.length ||
-          context.lightingEnabled === false || renderer.lighting?.enabled === false) || !materialProfile && rendererContextSignature !== null ||
+          rendererContextSignature !== null) ||
         !materialProfile && (context.clippingContext?.unionPlanes?.length || context.clippingContext?.intersectionPlanes?.length) ||
         !extension && ((context.colorAttachmentCount ?? 1) !== 1 || renderer.getMRT?.() != null) ||
         renderer.getOutputRenderTarget?.()?.multiview) return null;
@@ -1974,11 +1975,14 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
   function retainedToken(material, object, context, entry, token) {
     const geometry = object.geometry, contextNode = renderer.contextNode ?? null, scene = context.scene ?? null;
     const camera = context.camera ?? null, shadowMap = renderer.shadowMap;
+    // The lighting flag already invalidates this token on reactivation.
+    // NodeManager skips both environment selectors while lighting is off.
+    const environmentScene = context.lightingEnabled === false || renderer.lighting?.enabled === false ? null : scene;
     for (const value of [material.version, material.side, material.transparent, material.blending, material.premultipliedAlpha,
       material.vertexColors, material.flatShading, material.wireframe, material.alphaTest > 0, material.alphaHash,
       material.alphaToCoverage, material.depthWrite, material.depthTest, material.lights, material.fog, material.envMap ?? null,
       geometry, geometry.index, geometry.isInstancedBufferGeometry === true, contextNode, contextNode?.version,
-      scene, scene?.environmentNode ?? null, scene?.fog ?? null, scene?.fogNode ?? null,
+      scene, environmentScene?.environmentNode ?? null, scene?.fog ?? null, scene?.fogNode ?? null,
       renderer.library ?? null, renderer.library?.getLightNodeClass, renderer.library?.fromMaterial,
       renderer.library?.getMaterialNodeClass, renderer._getSampledTextureInputs,
       camera?.isPerspectiveCamera === true, camera?.isArrayCamera === true ? camera.cameras.length : -1,
@@ -1990,7 +1994,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       // checkPipelineContext's MRT and pipeline inputs (both null for ordinary targets).
       inspectThreeMRT(three, renderer, material)?.key ?? null, inspectThreePipelineContext(three, renderer, material, object, effects)])
       token.put(value);
-    putTexture(token, scene?.environment);
+    putTexture(token, environmentScene?.environment);
     for (const name in geometry.attributes) {
       const attribute = geometry.attributes[name];
       token.put(name); token.put(attribute); token.put(attribute?.data ?? null);
