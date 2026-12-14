@@ -52,7 +52,7 @@ export function createRustCoreWebGpuBridge({
   wasm,
   device,
   nodeCapacity = 256,
-  stagingSlotBytes = RUST_CORE_DEFAULT_STAGING_BYTES,
+  stagingSlotBytes,
 }) {
   if (typeof wasm?.WasmSceneCoreBridge !== 'function') {
     throw new TypeError(
@@ -65,12 +65,19 @@ export function createRustCoreWebGpuBridge({
   }
 
   uint(nodeCapacity, 'node capacity', 0xffffffff, 1);
-  uint(stagingSlotBytes, 'staging capacity', Math.min(0xffffffff, device.limits?.maxBufferSize ?? 0xffffffff), 256);
-  if (stagingSlotBytes % 4 || (device.limits?.minUniformBufferOffsetAlignment ?? 256) > 256)
-    throw new RangeError('RUST_CORE_VALUE: staging requires four-byte sizes and at most 256-byte uniform alignment');
-  const maxSceneBytes = Math.floor(Math.min(device.limits?.maxBufferSize ?? 0xffffffff,
+  const bufferLimit = Math.min(0xffffffff, device.limits?.maxBufferSize ?? 0xffffffff);
+  const maxSceneBytes = Math.floor(Math.min(bufferLimit,
     device.limits?.maxStorageBufferBindingSize ?? 0xffffffff) / RUST_CORE_TRANSFORM_BYTES) * RUST_CORE_TRANSFORM_BYTES;
   if (maxSceneBytes < RUST_CORE_TRANSFORM_BYTES) throw new RangeError('RUST_CORE_VALUE: device cannot bind one transform');
+  // By default one frame can stage the whole declared table. Larger scenes,
+  // extra captures and uniforms can still request a specific per-slot budget.
+  if (stagingSlotBytes === undefined) {
+    stagingSlotBytes = Math.max(Math.min(RUST_CORE_DEFAULT_STAGING_BYTES, bufferLimit - bufferLimit % 4),
+      Math.min(nodeCapacity * RUST_CORE_TRANSFORM_BYTES, maxSceneBytes));
+  }
+  uint(stagingSlotBytes, 'staging capacity', bufferLimit, 256);
+  if (stagingSlotBytes % 4 || (device.limits?.minUniformBufferOffsetAlignment ?? 256) > 256)
+    throw new RangeError('RUST_CORE_VALUE: staging requires four-byte sizes and at most 256-byte uniform alignment');
   const core = new wasm.WasmSceneCoreBridge(nodeCapacity, stagingSlotBytes);
   const ringBuffers = [];
   try { for (let i = 0; i < RUST_CORE_RING_SLOTS; i++) {
@@ -88,7 +95,10 @@ export function createRustCoreWebGpuBridge({
   let nextEpoch = 1n;
   let activeSlot = -1;
   let activeEpoch = 0n;
-  let nodeCount = 0, sceneBuffer = null, sceneCapacity = 0, sceneNeedsFullUpload = true;
+  // A fresh Rust scene starts with every inserted node dirty. Only losing
+  // acknowledged copies can leave the persistent table behind Rust's state.
+  let nodeCount = 0, sceneBuffer = null, sceneCapacity = 0, sceneNeedsFullUpload = false;
+  let pendingWrite = false;
   let transformCopies = [], retiredBuffers = [];
   let framesSubmitted = 0;
   let stagingUploadsTotal = 0;
@@ -139,10 +149,13 @@ export function createRustCoreWebGpuBridge({
     lastFrameDirtyCount = dirtyCount;
     if (packedBytes.byteLength) {
       // Failed writes leave the same immutable Rust capture pending for retry.
+      pendingWrite = true;
       device.queue.writeBuffer(upload.buffer, offset, packedBytes);
       core.acknowledge_staging_upload(activeEpoch, offset);
+      pendingWrite = false;
       stagingUploadsTotal++; lastFrameUploads++; lastFrameBytes += packedBytes.byteLength;
       transformCopies.push(upload);
+      if (dirtyCount === nodeCount) sceneNeedsFullUpload = false;
     }
     return upload;
   }
@@ -221,11 +234,16 @@ export function createRustCoreWebGpuBridge({
       ensureFrame();
       if (typeof encoder?.copyBufferToBuffer !== 'function')
         throw new TypeError('RUST_CORE_VALUE: a live command encoder is required');
+      // Finish an immutable retry before invalidating or collecting newer
+      // dirty rows. A transform may have changed since the failed write.
+      if (pendingWrite) flush();
       if (sceneNeedsFullUpload) {
         core.invalidate_scene_uploads();
         transformCopies = []; sceneNeedsFullUpload = false;
       }
-      const upload = flush();
+      const current = flush();
+      const upload = transformCopies.at(-1) ?? current;
+      lastFrameDirtyCount = upload.dirtyCount;
       if (!sceneBuffer || nodeCount > sceneCapacity) {
         const capacity = Math.min(Math.floor(maxSceneBytes / RUST_CORE_TRANSFORM_BYTES),
           Math.max(nodeCount, nodeCapacity, sceneCapacity * 2));
@@ -320,7 +338,7 @@ export function createRustCoreWebGpuBridge({
     cancelFrame() {
       ensureFrame();
       const [slot, bytesUsed] = core.cancel_frame();
-      activeSlot = -1; transformCopies = []; sceneNeedsFullUpload = true;
+      activeSlot = -1; pendingWrite = false; transformCopies = []; sceneNeedsFullUpload = true;
       return {slot, bytesUsed};
     },
 

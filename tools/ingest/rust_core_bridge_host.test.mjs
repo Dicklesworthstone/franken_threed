@@ -36,7 +36,7 @@ function fixture(options = {}) {
     free() { this.freed++; }
   }
   const device = {
-    limits: {maxBufferSize: 65536, maxStorageBufferBindingSize: 65536, minUniformBufferOffsetAlignment: 256},
+    limits: {maxBufferSize: 65536, maxStorageBufferBindingSize: 65536, minUniformBufferOffsetAlignment: 256, ...options.limits},
     lost: new Promise(resolve => { loseDevice = resolve; }),
     createBuffer(descriptor) {
       if (options.failAllocation === buffers.length + 1) throw new Error('allocation failed');
@@ -70,6 +70,45 @@ function fixture(options = {}) {
 const rotation = [0, 0, 0, 1], scale = [1, 1, 1];
 const add = (f, xyz) => f.bridge.addNode(-1, xyz, rotation, scale);
 async function submit(f, encoder) { f.device.queue.submit([encoder.finish()]); const frame = f.bridge.finishFrame(); f.completions.at(-1).resolve(); await frame.completionPromise; return frame; }
+
+test('automatic ring sizing fits a declared H1 scene, bounded by device limits and explicit budgets', async () => {
+  const limits = {maxBufferSize: 1 << 20, maxStorageBufferBindingSize: 1 << 19};
+  const bridge = {nodeCapacity: 4000, stagingSlotBytes: undefined};
+  const f = fixture({bridge, limits});
+  for (let i = 0; i < 4000; i++) add(f, [i, 0, 0]);
+  assert.deepEqual(f.buffers.map(b => b.descriptor.size), [192000, 192000, 192000]);
+  f.bridge.beginFrame();
+  const capture = f.bridge.flushDirtyTransformsToStaging(), encoder = f.encoder();
+  const table = f.bridge.encodeTransformUpdates(encoder);
+  assert.equal(table.upload, capture); assert.equal(f.writes.length, 1);
+  assert.equal(f.bridge.getTelemetry().lastFrameDirtyCount, 4000);
+  encoder.draw(table); await submit(f, encoder);
+  assert.equal(encoder.draws[0][3999 * 12 + 3], 3999); f.bridge.dispose();
+  for (const [budget, binding, expected] of [[4096, 192000, 4096], [undefined, 96004, 96000]]) {
+    const small = fixture({bridge: {...bridge, stagingSlotBytes: budget}, limits: {...limits, maxStorageBufferBindingSize: binding}});
+    assert.equal(small.buffers[0].descriptor.size, expected); small.bridge.dispose();
+  }
+});
+
+test('a first persistent draw consumes a complete staging capture and subsequent sparse changes in order', async () => {
+  const f = fixture(); add(f, [3, 0, 0]); const node = add(f, [5, 0, 0]);
+  f.bridge.beginFrame(); f.bridge.flushDirtyTransformsToStaging();
+  f.bridge.setTrs(node, [7, 0, 0], rotation, scale);
+  const encoder = f.encoder(); encoder.draw(f.bridge.encodeTransformUpdates(encoder)); await submit(f, encoder);
+  assert.deepEqual(f.writes.map(write => write.bytes.length), [96, 48]);
+  assert.deepEqual([encoder.draws[0][3], encoder.draws[0][15]], [3, 7]); f.bridge.dispose();
+});
+
+test('encoding after a failed staging-only write retries before collecting later edits', async () => {
+  const f = fixture(); const node = add(f, [1, 0, 0]); f.bridge.beginFrame();
+  f.bridge.flushDirtyTransformsToStaging(); await submit(f, f.encoder());
+  f.bridge.beginFrame(); f.bridge.setTrs(node, [2, 0, 0], rotation, scale); f.failNextWrite();
+  assert.throws(() => f.bridge.flushDirtyTransformsToStaging(), /write failed/);
+  f.bridge.setTrs(node, [3, 0, 0], rotation, scale);
+  const encoder = f.encoder(); encoder.draw(f.bridge.encodeTransformUpdates(encoder)); await submit(f, encoder);
+  assert.deepEqual(f.writes.map(w => new Float32Array(w.bytes.buffer)[3]), [1, 2, 3]);
+  assert.equal(encoder.draws[0][3], 3); f.bridge.dispose();
+});
 
 test('persistent Rust scene table keeps unchanged nodes across ring slots and sparse copies', async () => {
   const f = fixture(); add(f, [10, 2, 3]); const b = add(f, [20, 4, 5]);
