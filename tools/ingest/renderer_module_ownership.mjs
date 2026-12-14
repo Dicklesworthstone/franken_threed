@@ -55,6 +55,13 @@ export async function closeRendererModuleOwnership(modules, sourceInputs, roots,
         mod.static_imports.some(request => !library.has(request.resolved_id) && !consumers.has(request.resolved_id) && !pureAddons.has(request.resolved_id))) return false;
   }
   const boundary = id => library.has(id) || consumers.has(id) || pureAddons.has(id);
+  // Linking can erase a non-entry module's unused re-export, even with
+  // treeshaking disabled. Keep its original escape and source span when it
+  // exposes a protected binding or an entire external namespace.
+  for (const [id, mod] of application) {
+    if (verifiedConsumers.get(id)?.reexports.size ||
+        mod.static_exports.some(exp => exp.type === 'all' && boundary(exp.resolved_id))) return false;
+  }
   const originalSites = [...application.values()].flatMap(mod => mod.renderer_construction_sites);
   if (!originalSites.length) return false;
   const originalProfile = constructionProfile(originalSites);

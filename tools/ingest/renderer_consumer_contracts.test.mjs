@@ -112,6 +112,9 @@ test('the original H2 graph becomes eligible while H1 retains its Inspector back
   assert.equal(h2.package_root_url,upstream.href);
   assert.deepEqual(extractGraphRoutingFacts(h2).escapes, []);
   assert.equal(evaluateGraphRoutes(h2, decideRendererRoute, environment)[0].decision.route, 'general-webgpu');
+  for (const root of [packageRootUrl, fileURLToPath(upstream), upstream.href])
+    assert.equal(evaluateGraphRoutes(h2, decideRendererRoute, {...environment, packageRootUrl: root})[0].decision.route,
+      'general-webgpu', root);
   const wrongRoot = upstream.href.replace(/\/$/, '-copy/');
   assert.equal(evaluateGraphRoutes(h2, decideRendererRoute, {...environment,packageRootUrl:wrongRoot})[0].decision.route, 'exact-backend');
   const h1 = await buildModuleGraph(fileURLToPath(new URL('examples/webgpu_performance_renderbundle.html', upstream)));
@@ -446,6 +449,8 @@ test('another module cannot mutate, reexport or reflect on protected inherited b
   for (const mutation of [
     "import {Controls as Base} from 'three'; Base.prototype.connect = globalThis.plugin;",
     "export {EventDispatcher as Dispatcher} from 'three';",
+    "export * from 'three';",
+    "export * as base from 'three';",
     'document.createElement = globalThis.plugin;',
     "eval('globalThis.plugin()');",
     "globalThis['eval']('globalThis.plugin()');",
@@ -455,6 +460,9 @@ test('another module cannot mutate, reexport or reflect on protected inherited b
     assert.equal(evaluateGraphRoutes(changed, decideRendererRoute, environment)[0].decision.route, 'exact-backend');
     assert.ok(extractGraphRoutingFacts(changed).escapes.some(escape => escape.module_id.endsWith('/mutation.js')));
   }
+  const safe = fixture("import './vectors.js';", {modules: {'vectors.js': "export {Vector3} from 'three';"}});
+  assert.equal(evaluateGraphRoutes(await buildModuleGraph(safe.entry), decideRendererRoute, environment)[0].decision.route,
+    'general-webgpu');
 });
 
 test('unresolved code prevents the retained-consumer proof', async () => {

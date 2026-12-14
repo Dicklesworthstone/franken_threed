@@ -9,6 +9,7 @@
  */
 
 import {pinnedRendererBuilds} from "./pinned_renderer_builds.mjs";
+import {withCanonicalPackageRoot} from "./resolver.mjs";
 
 const DEFAULT_PINNED_ROOT = new URL("../../upstream/three.js/", import.meta.url).href;
 
@@ -100,12 +101,10 @@ export function extractGraphRoutingFacts(bundle, options = {}) {
   }
 
   const includeInternal = options.includeLibraryInternalEscapes ?? false;
-  const packageRootUrl =
-    options.packageRootUrl ||
-    options.package_root_url ||
-    bundle.package_root_url ||
-    bundle.packageRootUrl ||
-    null;
+  const {packageRootUrl} = withCanonicalPackageRoot({
+    packageRootUrl: options.packageRootUrl || options.package_root_url ||
+      bundle.package_root_url || bundle.packageRootUrl || null,
+  });
   let hasOpaqueGLEscapes = false;
   let hasNativeContextAccess = false;
   let hasUnresolvedContextAccess = false;
@@ -121,7 +120,12 @@ export function extractGraphRoutingFacts(bundle, options = {}) {
 
   // Pass 1: Aggregate application-wide escapes across reachable modules
   for (const mod of modules) {
-    if (!includeInternal && (pinned ? pinned.has(mod.id) : isInternalLibraryModule(mod.id, packageRootUrl))) {
+    // An installed copy needs no path hint, but verified bytes outside an
+    // explicitly selected root do not belong to that package instance.
+    const internal = pinned
+      ? pinned.has(mod.id) && (!packageRootUrl || isInternalLibraryModule(mod.id, packageRootUrl))
+      : isInternalLibraryModule(mod.id, packageRootUrl);
+    if (!includeInternal && internal) {
       continue;
     }
 
