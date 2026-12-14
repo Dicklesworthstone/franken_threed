@@ -1,0 +1,262 @@
+{
+ "gltf-cinematic.png": {
+  "sha256": "8d2d80e5181999f9f2c1213e93f7777fb1b672b243407d030df41107f4c6e102",
+  "webgpu": 1,
+  "webgl": 0,
+  "passes": 391,
+  "frames": 38,
+  "meanRgb": [
+   98.92,
+   89.86,
+   96.36
+  ],
+  "preset": "cinematic",
+  "route": "core-mrt",
+  "scale": 1
+ },
+ "gltf-original.png": {
+  "sha256": "e07e9731e0a5881ebea25780b55cec587b3d93304671a61eeffc415735d55462",
+  "webgpu": 0,
+  "webgl": 1,
+  "passes": 0,
+  "frames": 97,
+  "meanRgb": [
+   122.5,
+   112.77,
+   118.12
+  ],
+  "preset": null,
+  "route": null,
+  "scale": null
+ },
+ "gltf-parity.png": {
+  "sha256": "3d493ee36ab556e94b349ae698628ecd807ce8b4282227cb86bd5047aafe5a1e",
+  "webgpu": 1,
+  "webgl": 0,
+  "passes": 425,
+  "frames": 66,
+  "meanRgb": [
+   122.29,
+   112.55,
+   118.09
+  ],
+  "preset": "parity",
+  "route": null,
+  "scale": null
+ },
+ "gltf-studio.png": {
+  "sha256": "7042869a18c1ab1e25cc83dce5e8d844b1bfe6e9175de13aa2a743ac8fb8b518",
+  "webgpu": 1,
+  "webgl": 0,
+  "passes": 435,
+  "frames": 16,
+  "meanRgb": [
+   98.31,
+   89.19,
+   95.07
+  ],
+  "preset": "studio",
+  "route": "core-mrt",
+  "scale": 1
+ },
+ "lightmap-original.png": {
+  "sha256": "9a6b362df3acb88e5f1b5756b8b58e8e7827985d540b505e0bdd946675e41fc5",
+  "webgpu": 1,
+  "webgl": 0,
+  "passes": 165,
+  "frames": 96,
+  "meanRgb": [
+   196.4,
+   175.62,
+   159.02
+  ],
+  "preset": null,
+  "route": null,
+  "scale": null
+ },
+ "marching-cinematic.png": {
+  "sha256": "972a5fc45438ad31188fc182348c85936366f106677a5d741b61b3d01b63c57e",
+  "webgpu": 1,
+  "webgl": 0,
+  "passes": 155,
+  "frames": 24,
+  "meanRgb": [
+   91.23,
+   99.68,
+   105.16
+  ],
+  "preset": "cinematic",
+  "route": "core-mrt",
+  "scale": 1
+ },
+ "marching-original.png": {
+  "sha256": "ac80f77a8e6ef3cae6959a89dead04d440032e2c1a30f46c885e09784ca83552",
+  "webgpu": 0,
+  "webgl": 1,
+  "passes": 0,
+  "frames": 24,
+  "meanRgb": [
+   11.88,
+   3.83,
+   3.94
+  ],
+  "preset": null,
+  "route": null,
+  "scale": null
+ },
+ "marching-parity.png": {
+  "sha256": "7a93605ada7acedc97791a3c4cdf3996c0d5828d3030fea6404b1e9736822e81",
+  "webgpu": 1,
+  "webgl": 0,
+  "passes": 149,
+  "frames": 24,
+  "meanRgb": [
+   11.88,
+   3.83,
+   3.94
+  ],
+  "preset": "parity",
+  "route": null,
+  "scale": null
+ },
+ "marching-studio.png": {
+  "sha256": "10f86235f3c183a68a15fe1c6fe0b177243d6afa47a15fa3246baba8775d0882",
+  "webgpu": 1,
+  "webgl": 0,
+  "passes": 368,
+  "frames": 24,
+  "meanRgb": [
+   24.85,
+   6.12,
+   5.54
+  ],
+  "preset": "studio",
+  "route": "core-mrt",
+  "scale": 1
+ },
+ "webgl_animation_skinning_morph-cinematic.png": {
+  "sha256": "c4677bb55eddb59cf441a7930a255e1c001804cd58c1ee7bf651a1f0c0130d15",
+  "webgpu": 1,
+  "webgl": 0,
+  "passes": 494,
+  "frames": 32,
+  "meanRgb": [
+   116.7,
+   121.33,
+   128.32
+  ],
+  "preset": "cinematic",
+  "route": "core-mrt",
+  "scale": 1
+ },
+ "webgl_animation_skinning_morph-original.png": {
+  "sha256": "a42c692f5b9200d4f3c73fbc2c78c444808f3e290924627fcf4d3e6821a174f5",
+  "webgpu": 0,
+  "webgl": 1,
+  "passes": 0,
+  "frames": 117,
+  "meanRgb": [
+   234.95,
+   232.24,
+   227.71
+  ],
+  "preset": null,
+  "route": null,
+  "scale": null
+ },
+ "webgl_animation_skinning_morph-parity.png": {
+  "sha256": "570872739a93089274350bf27181187160cc8a405c8f149d34e27fd0c572ee30",
+  "webgpu": 1,
+  "webgl": 0,
+  "passes": 171,
+  "frames": 59,
+  "meanRgb": [
+   234.96,
+   232.25,
+   227.72
+  ],
+  "preset": "parity",
+  "route": null,
+  "scale": null
+ },
+ "webgl_animation_skinning_morph-studio.png": {
+  "sha256": "f8101960c7b7a8ab14b46f436f0e68831c369096b9d98bb33c4a2754634d036d",
+  "webgpu": 1,
+  "webgl": 0,
+  "passes": 636,
+  "frames": 27,
+  "meanRgb": [
+   133.94,
+   131.85,
+   129.13
+  ],
+  "preset": "studio",
+  "route": "core-mrt",
+  "scale": 1
+ },
+ "webgl_lights_physical-cinematic.png": {
+  "sha256": "542e94ef9d4554d3a9334894ce57670fd3818d6a6b34c3d01e8b4cbef3dac782",
+  "webgpu": 1,
+  "webgl": 0,
+  "passes": 213,
+  "frames": 16,
+  "meanRgb": [
+   41.46,
+   29.98,
+   8.64
+  ],
+  "preset": "cinematic",
+  "route": "core-mrt",
+  "scale": 1
+ },
+ "webgl_lights_physical-original.png": {
+  "sha256": "ccc1f152788a4d5f583f343daf206e6f58186319a4df42272d4129bb9fa90877",
+  "webgpu": 0,
+  "webgl": 1,
+  "passes": 0,
+  "frames": 88,
+  "meanRgb": [
+   43.46,
+   31.72,
+   10.07
+  ],
+  "preset": null,
+  "route": null,
+  "scale": null
+ },
+ "webgl_lights_physical-parity.png": {
+  "sha256": "522790a31eca919df6940931005c95f1f93b5116c30abd328a7c14699a5f1824",
+  "webgpu": 1,
+  "webgl": 0,
+  "passes": 273,
+  "frames": 23,
+  "meanRgb": [
+   43.46,
+   31.72,
+   10.07
+  ],
+  "preset": "parity",
+  "route": null,
+  "scale": null
+ },
+ "webgl_lights_physical-studio.png": {
+  "sha256": "ae783c848b40f6d9efe0db4deccb02480e433f9d42e79061787de4a019261644",
+  "webgpu": 1,
+  "webgl": 0,
+  "passes": 345,
+  "frames": 16,
+  "meanRgb": [
+   41.52,
+   30.94,
+   11.55
+  ],
+  "preset": "studio",
+  "route": "core-mrt",
+  "scale": 1
+ },
+ "lightmap-refusals": [
+  "lightmap parity ERROR Error: not routed construction-site-not-general-webgpu,no-webgl-renderer-construction",
+  "lightmap studio ERROR Error: not routed construction-site-not-general-webgpu,no-webgl-renderer-construction",
+  "lightmap cinematic ERROR Error: not routed construction-site-not-general-webgpu,no-webgl-renderer-construction"
+ ]
+}

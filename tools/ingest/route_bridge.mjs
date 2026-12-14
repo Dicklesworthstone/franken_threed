@@ -210,6 +210,7 @@ export function extractGraphRoutingFacts(bundle, options = {}) {
  *
  * @param {Object} bundle - Ingested module graph bundle
  * @param {Object} [defaults] - Fallback options if no construction sites were statically found
+ * @param {boolean} [defaults.requireConstructionSite] - Exclude hypothetical inputs during emission
  * @returns {Array<{
  *   constructorName: string,
  *   options: Object,
@@ -222,6 +223,7 @@ export function prepareRouteInputs(bundle, defaults = {}) {
   const extracted = extractGraphRoutingFacts(bundle, defaults);
 
   if (extracted.constructionSites.length === 0) {
+    if (defaults.requireConstructionSite) return [];
     return [
       {
         constructorName: defaults.constructorName || "WebGLRenderer",

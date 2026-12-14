@@ -64,6 +64,35 @@ test("compiles explicit-layout HDR pipelines without filtering features or sampl
   f.bloom.dispose();
 });
 
+test("native bilinear bloom shares one sampler only across opted-in f16 filter passes", async () => {
+  for (const [feature, requested, enabled] of [[true, true, true], [false, true, false], [true, false, false]]) {
+    const f = gpuPostprocessFixture();
+    const samplers = [];
+    f.device.features = new Set(feature ? ["shader-f16"] : []);
+    f.device.createSampler = desc => { samplers.push(desc); return desc; };
+    const bloom = await createGpuAnimationBloom(f.device, {
+      mode: "dual-kawase-karis", levels: 3, nativeFiltering: requested,
+    });
+    assert.equal(bloom.nativeFiltering, enabled);
+    const frame = {source: f.texture(17, 9), target: f.texture(17, 9)};
+    bloom.render(frame);
+    bloom.render(frame);
+    assert.equal(samplers.length, enabled ? 1 : 0);
+    const [filter, composite] = [f.calls.pipelines[0], f.calls.pipelines.at(-1)]
+      .map(p => p.layout.bindGroupLayouts[0]);
+    assert.equal(filter.entries[0].texture.sampleType, enabled ? "float" : "unfilterable-float");
+    assert.equal(filter.entries[2]?.sampler?.type, enabled ? "filtering" : undefined);
+    assert.ok(composite.entries[2].texture);
+    assert.equal(f.calls.modules[0].code.includes("textureSampleLevel(img, bloom_linear"), enabled);
+    if (enabled) {
+      assert.deepEqual(samplers[0], {minFilter: "linear", magFilter: "linear"});
+      const filters = f.calls.groups.filter(g => g.layout === filter);
+      assert.ok(filters.length >= 3 && filters.every(g => g.entries[2].resource === samplers[0]));
+    }
+    bloom.dispose();
+  }
+});
+
 test("executes extract/downsample and ordered horizontal/vertical/composite passes in one submission", async () => {
   const f = await setup({ levels: 3 });
   assert.equal(f.bloom.render(f.frame), f.bloom);

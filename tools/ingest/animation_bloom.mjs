@@ -3,7 +3,7 @@
  * No scene traversal, frame clock, CPU pixel readback, tone mapping or transfer.
  * Device/source/target remain borrowed. This is not UnrealBloomPass parity.
  */
-import {ANIMATION_BLOOM_DUAL_KAWASE_F16_WGSL, resolveShaderF16Enabled} from "./gpu_vq_f16_governor.mjs";
+import {dualKawaseF16Wgsl, resolveShaderF16Enabled} from "./gpu_vq_f16_governor.mjs";
 
 export class AnimationBloomError extends Error {
   constructor(code, message) {
@@ -349,11 +349,14 @@ ${BILINEAR_WGSL}
  */
 export async function createGpuAnimationBloom(device, options = {}) {
   object(options, "bloom options");
-  keys(options, [...SETTINGS, "levels", "maxBytes", "mode", "shaderF16", "signal"]);
+  keys(options, [...SETTINGS, "levels", "maxBytes", "mode", "shaderF16", "nativeFiltering", "signal"]);
   const mode = options.mode ?? "separable-box";
   if (!ANIMATION_BLOOM_MODES.includes(mode)) fail("OPTIONS", `Unknown bloom mode: ${mode}`);
   const dualKawase = mode === "dual-kawase-karis";
   const usingShaderF16 = dualKawase && resolveShaderF16Enabled(device, options.shaderF16 ?? "auto");
+  // The canvas supplies nonnegative HDR. For general inputs keep the
+  // reference shader's per-texel clamp before interpolation.
+  const nativeFiltering = usingShaderF16 && options.nativeFiltering === true;
   const levels = integer(options.levels ?? 5, 1, 6, "levels");
   const maxBytes = integer(
     options.maxBytes ?? 128 * 1024 * 1024,
@@ -395,6 +398,7 @@ export async function createGpuAnimationBloom(device, options = {}) {
   let uniform,
     pack,
     filterLayout,
+    bloomSampler,
     compositeLayout,
     pipelines,
     disposed = false,
@@ -474,7 +478,16 @@ export async function createGpuAnimationBloom(device, options = {}) {
         { binding: 1, visibility: 2, buffer: { type: "uniform", minBindingSize: 16 } },
       ];
       const compositeLevels = dualKawase ? 1 : levels;
-      filterLayout = device.createBindGroupLayout({ entries: base });
+      if (nativeFiltering) {
+        bloomSampler = device.createSampler({ minFilter: "linear", magFilter: "linear" });
+      }
+      filterLayout = device.createBindGroupLayout({
+        entries: nativeFiltering ? [
+          { binding: 0, visibility: 2, texture: { sampleType: "float" } },
+          base[1],
+          { binding: 2, visibility: 2, sampler: { type: "filtering" } },
+        ] : base,
+      });
       compositeLayout = device.createBindGroupLayout({
         entries: [...base, ...Array.from({ length: compositeLevels }, (_, i) => textureEntry(i + 2))],
       });
@@ -483,7 +496,7 @@ export async function createGpuAnimationBloom(device, options = {}) {
           ? (usingShaderF16 ? "Animation bloom dual-kawase-karis (f16)" : "Animation bloom dual-kawase-karis")
           : "Animation bloom filters",
         code: dualKawase
-          ? (usingShaderF16 ? ANIMATION_BLOOM_DUAL_KAWASE_F16_WGSL : ANIMATION_BLOOM_DUAL_KAWASE_WGSL)
+          ? (usingShaderF16 ? dualKawaseF16Wgsl(nativeFiltering) : ANIMATION_BLOOM_DUAL_KAWASE_WGSL)
           : ANIMATION_BLOOM_FILTER_WGSL,
       });
       const composite = device.createShaderModule({
@@ -567,6 +580,7 @@ export async function createGpuAnimationBloom(device, options = {}) {
       entries: [
         { binding: 0, resource: views[0] },
         { binding: 1, resource: { buffer: uniform, size: 16 } },
+        ...(nativeFiltering && layout === filterLayout ? [{ binding: 2, resource: bloomSampler }] : []),
         ...views.slice(1).map((resource, i) => ({ binding: i + 2, resource })),
       ],
     });
@@ -644,6 +658,7 @@ export async function createGpuAnimationBloom(device, options = {}) {
     levels,
     mode,
     usingShaderF16,
+    nativeFiltering,
     get version() {
       return version;
     },

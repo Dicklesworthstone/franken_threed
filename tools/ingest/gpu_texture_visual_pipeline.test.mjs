@@ -330,6 +330,20 @@ test('SPD 4-mip Hi-Z pyramid, half-res SSR bilateral upsample, zero-ingress text
         const distinct = separate[0] < separate[2 * 256 * 64] && separate[2 * 256 * 64] < separate[256 * 64];
         const batchDiffBytes = combined.reduce((n, byte, i) => n + Number(byte !== separate[i]), 0);
 
+        // A large model against an authored background is not a distant landscape.
+        // Switch the background on the same pipeline to catch stale aerial state.
+        const air = [];
+        for (const backdrop of [{hasUserBackground: true}, {}, {isCompositedAlpha: true}, {}]) {
+          const before = pipe.atmosphereDiagnostics.aerialDispatches;
+          const enc = device.createCommandEncoder();
+          pipe.executeTextureFrame(enc, {
+            colorTexture: src64.colorTex, depthTexture: src64.depthTex, targetTexture: dst64,
+            frameIndex: 9, resetHistory: true, near: 200, far: 10000, applyDither: false, ...backdrop,
+          });
+          device.queue.submit([enc.finish()]);
+          air.push(pipe.atmosphereDiagnostics.aerialDispatches - before);
+        }
+
         // B. TSR 0.75x Render Scaling (48x36 internal -> 64x48 output!)
         const srcTsr = makeColorAndDepth(48, 36);
         const dstTsr = device.createTexture({
@@ -383,7 +397,7 @@ test('SPD 4-mip Hi-Z pyramid, half-res SSR bilateral upsample, zero-ingress text
           clutter,
           perspective,
           beyond,
-          distinct, batchDiffBytes, inlineDiffBytes,
+          distinct, batchDiffBytes, inlineDiffBytes, air,
           res64Scale: res64.renderScale,
           res64Passes: res64.passesDispatched,
           res64ZeroIngress: res64.zeroStorageIngress,
@@ -428,6 +442,7 @@ test('SPD 4-mip Hi-Z pyramid, half-res SSR bilateral upsample, zero-ingress text
     assert.ok(center < 1 && neighbor < 1 && outside === 1, `long rays must keep their reach: ${r.beyond}`);
     // Zero ingress / zero blit & TSR 0.75x scale
     assert.equal(r.res64ZeroIngress, true);
+    assert.deepEqual(r.air, [0, 1, 0, 1], 'only a generated sky should automatically add aerial haze');
     assert.equal(r.res64ZeroBlit, true);
     assert.equal(r.res64Scale, 1.0);
     assert.equal(r.resTsrScale, 0.75);

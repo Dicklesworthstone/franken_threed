@@ -32,6 +32,7 @@ Options:
                        when the whole-graph route decision admits every construction site
   --route-webgl-renderer  Route WebGLRenderer likewise when no GL escape or GL-state read exists
   --visual-preset <name>  Opt-in visual profile: parity (default, r186 faithful), studio, or cinematic
+                       Studio and cinematic try both eligible renderers unless route flags narrow the choice.
                        Non-parity presets are explicitly labeled and never count as parity benchmarks
   --visual-staging <mode> Opt-in staging policy: none, shadows, full, or ground (studio cyclorama, non-parity)
   --agx-look <name>     Opt-in AgX creative CDL look: none, medium-high, or punchy (non-parity)
@@ -99,8 +100,8 @@ async function main() {
   let specializeLibraryAll = false;
   let specializeRustCore = false;
   let rustWasmPkgDir = null;
-  let routeWebGPURenderer = false;
-  let routeWebGLRenderer = false;
+  let routeWebGPURenderer;
+  let routeWebGLRenderer;
   let visualPreset = "parity";
   let visualStaging;
   let agxLook;

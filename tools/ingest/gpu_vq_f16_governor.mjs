@@ -52,7 +52,8 @@ export function resolveShaderF16Enabled(device, override = 'auto', { isParity = 
  * Coordinates & texture lookups remain `f32`; bright-pass, Karis weighting,
  * 13-tap downsample, and 9-tap tent upsample execute in `vec3<f16>` / `f16`.
  */
-export const ANIMATION_BLOOM_DUAL_KAWASE_F16_WGSL = /* wgsl */ `
+export function dualKawaseF16Wgsl(nativeFiltering = false) {
+  return /* wgsl */ `
 enable f16;
 
 struct BloomInfo { threshold: f32, knee: f32, strength: f32, levels: u32 }
@@ -64,6 +65,14 @@ struct BloomInfo { threshold: f32, knee: f32, strength: f32, levels: u32 }
   return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
 }
 
+${nativeFiltering ? /* wgsl */ `
+@group(0) @binding(2) var bloom_linear: sampler;
+
+fn sample_bilinear_h(img: texture_2d<f32>, uv: vec2<f32>) -> vec3<f16> {
+  let raw = textureSampleLevel(img, bloom_linear, uv, 0.0).rgb;
+  return vec3<f16>(clamp(raw, vec3<f32>(0.0), vec3<f32>(65000.0)));
+}
+` : /* wgsl */ `
 fn pixel_h(image: texture_2d<f32>, p: vec2<i32>) -> vec3<f16> {
   let raw = textureLoad(image, clamp(p, vec2<i32>(0), vec2<i32>(textureDimensions(image)) - vec2<i32>(1)), 0).rgb;
   return vec3<f16>(clamp(raw, vec3<f32>(0.0), vec3<f32>(65000.0)));
@@ -81,6 +90,7 @@ fn sample_bilinear_h(img: texture_2d<f32>, uv: vec2<f32>) -> vec3<f16> {
     fy,
   );
 }
+`}
 
 fn f3d_luma_h(c: vec3<f16>) -> f16 {
   return dot(max(c, vec3<f16>(0.0h)), vec3<f16>(0.2126h, 0.7152h, 0.0722h));
@@ -179,6 +189,9 @@ fn bright_h(color: vec3<f16>) -> vec3<f16> {
   return vec4<f32>(min(max(vec3<f32>(color), vec3<f32>(0.0)), vec3<f32>(65504.0)), 1.0);
 }
 `;
+}
+
+export const ANIMATION_BLOOM_DUAL_KAWASE_F16_WGSL = dualKawaseF16Wgsl();
 
 /**
  * Feature-gated `enable f16;` TSR/TAA Resolve shader (`TsrParams` = 64 B, bindings 0..7).

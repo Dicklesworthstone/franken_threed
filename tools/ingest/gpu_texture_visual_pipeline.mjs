@@ -2572,7 +2572,11 @@ export async function createGpuTextureVisualPipeline(device, {
           (law ? law.paintSkyBackdrop : (inputs.hasUserBackground !== true && (preset.atmosphere?.enabled || inputs.enableSkyBackdrop))),
         );
         const hasUserFog = Boolean(deferredIndirect?.fogFrame);
-        const applyAerial = Boolean(preset.atmosphere?.enabled === true && preset.name !== 'studio' && !hasUserFog);
+        // The generated sky supplies the scattering color and distance scale.
+        // An authored backdrop or transparent embed can use arbitrary scene
+        // units, so applying that sky's haze can wash out the entire subject.
+        const applyAerial = paintSkyBackdrop && preset.atmosphere?.enabled === true &&
+          preset.name !== 'studio' && !hasUserFog;
         const transparentEmbedBg = Boolean(inputs.isCompositedAlpha === true && inputs.hasUserBackground !== true);
         const applyFroxelFog = Boolean(
           preset.atmosphere?.froxelFog === true &&

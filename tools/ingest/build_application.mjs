@@ -1535,11 +1535,16 @@ export async function buildApplication(entryPath, outDir, options = {}) {
       if (moduleSources.changed(script.id)) changedRetainedModules.add(script.id);
     }
   }
+  const resolvedPreset = resolveVisualPreset(options.visualPreset ?? "parity");
+  // A look needs a renderer. Only infer the request when callers left both
+  // switches unset. The normal whole-graph checks still decide each target.
+  const routeForPreset = target === "browser" && !resolvedPreset.isParity &&
+    options.routeWebGPURenderer === undefined && options.routeWebGLRenderer === undefined;
   const rendererRoute =
-    options.routeWebGPURenderer || options.routeWebGLRenderer
+    routeForPreset || options.routeWebGPURenderer || options.routeWebGLRenderer
       ? decideRendererRoutes(await getModuleGraph(), resolvedEntryAbs, options.packageRootUrl, {
-          webgpu: Boolean(options.routeWebGPURenderer),
-          webgl: Boolean(options.routeWebGLRenderer),
+          webgpu: routeForPreset || Boolean(options.routeWebGPURenderer),
+          webgl: routeForPreset || Boolean(options.routeWebGLRenderer),
         }, moduleSources, documentRoot)
       : null;
   let enabledLibraryKernels = null;
@@ -1551,7 +1556,6 @@ export async function buildApplication(entryPath, outDir, options = {}) {
     const graph = await getModuleGraph();
     enabledLibraryKernels = inferReachableLibraryKernels(graph, resolvedEntryAbs, moduleSources, documentRoot);
   }
-  const resolvedPreset = resolveVisualPreset(options.visualPreset ?? "parity");
   const fixedMaterials = [];
   const pretranslatedShaders = rendererRoute?.routed && rendererRoute.targets.some(t => t.exportName === "WebGLRenderer")
     ? await prepareShaderLibrary(await getModuleGraph(), moduleSources, resolvedPreset.isParity, rendererRoute.materialSets, fixedMaterials) : [];
@@ -1973,6 +1977,7 @@ async function prepareShaderLibrary(graph, moduleSources, parity, materialSets, 
 function decideRendererRoutes(graph, entryAbs, packageRootUrl, enabled, moduleSources, documentRoot) {
   let decisions = evaluateGraphRoutes(graph, decideRendererRoute, {
     packageRootUrl,
+    requireConstructionSite: true,
     generalWebGPUAvailable: enabled.webgpu,
     generalWebGLAvailable: enabled.webgl,
     hostCapabilities: { hasWebGPU: true, hasWebGL: true },

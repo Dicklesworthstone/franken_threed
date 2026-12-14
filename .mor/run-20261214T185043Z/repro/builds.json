@@ -1,0 +1,32 @@
+{
+ "h2-studio": {
+  "preset": "studio",
+  "numeric": true,
+  "routed": true,
+  "entry": [
+   "inline_0.js"
+  ],
+  "entrySha": "90af43499c4abf78e767e56835ca4dac3a933fffacdc700fe202d0f35a828d6c",
+  "files": 47
+ },
+ "h2-parity": {
+  "preset": "parity",
+  "numeric": true,
+  "routed": true,
+  "entry": [
+   "inline_0.js"
+  ],
+  "entrySha": "86d3132b823ab1978976d1748605f886919ca904193b80c76e268c31fe27b686",
+  "files": 24
+ },
+ "h2-no-wasm": {
+  "preset": "studio",
+  "numeric": false,
+  "routed": true,
+  "entry": [
+   "inline_0.js"
+  ],
+  "entrySha": "7234f622ca0bc897ee7ff74149f0b5ea79d7fc80b258068e9119f697ecf7ee10",
+  "files": 44
+ }
+}

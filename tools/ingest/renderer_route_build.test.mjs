@@ -840,6 +840,47 @@ test("served capability reads (getMaxAnisotropy) do not veto the WebGL route", a
   assert.equal(r.rendererRoute.routed, true);
 });
 
+test("an enhanced browser preset alone routes eligible constructors and reaches the emitted renderer", async t => {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "document");
+  t.after(() => {
+    if (previous) Object.defineProperty(globalThis, "document", previous);
+    else delete globalThis.document;
+  });
+  globalThis.document ??= { createElementNS: () => ({ width: 300, height: 150, style: {} }) };
+  for (const [source, name, visualPreset] of [
+    [GL_PROGRAM, "WebGLRenderer", "studio"],
+    [PROGRAM, "WebGPURenderer", "cinematic"],
+  ]) {
+    const a = app(source + "export const preset = renderer.info.f3d?.visualPreset?.name;");
+    const result = await buildApplication(a.entry, a.out, {visualPreset});
+    assert.deepEqual(result.rendererRoute.targets.map(t => t.exportName), [name]);
+    const emitted = await import(pathToFileURL(path.join(a.out, "main.js")).href);
+    assert.equal(emitted.isF3DRenderer, true);
+    assert.equal(emitted.preset, visualPreset);
+  }
+});
+
+test("preset routing respects explicit selection, native access and parity", async () => {
+  for (const options of [{}, {visualPreset: "parity"}, {visualPreset: "studio", routeWebGLRenderer: false}]) {
+    const a = app(GL_PROGRAM);
+    const result = await buildApplication(a.entry, a.out, options);
+    assert.equal(result.rendererRoute, undefined);
+  }
+  for (const [source, options, refusal] of [
+    [GL_PROGRAM, {routeWebGPURenderer: true}, "no-webgpu-renderer-construction"],
+    [GL_PROGRAM + "export const gl = renderer.getContext();", {}, "construction-site-not-general-webgpu"],
+    [GL_PROGRAM + "export const max = renderer.capabilities.maxTextures;", {}, "gl-context-state-read"],
+    ["export { WebGLRenderer } from 'three/legacy';", {}, "no-webgl-renderer-construction"],
+  ]) {
+    const a = app(source);
+    const {rendererRoute} = await buildApplication(a.entry, a.out, {visualPreset: "studio", ...options});
+    assert.equal(rendererRoute.routed, false);
+    assert.ok(rendererRoute.reason.split(",").includes(refusal), rendererRoute.reason);
+    assert.deepEqual(rendererRoute.substitutedModules, []);
+    if (refusal === "no-webgl-renderer-construction") assert.deepEqual(rendererRoute.decisions, []);
+  }
+});
+
 test('Studio preserves the encoded WebGL framebuffer when the application can copy it', async () => {
   const a = app(GL_PROGRAM + "export function copy(texture) { renderer['copyFramebufferToTexture'](texture); }");
   const r = await buildApplication(a.entry, a.out, {routeWebGLRenderer: true, visualPreset: 'studio'});

@@ -283,6 +283,7 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
           scaleHistogram: Object.freeze({...scaleHistogram}),
           visualAllocationCount: lastVisualResult?.allocationCount ?? 0,
           shaderF16: Boolean(activeVisualPipeline?.usingShaderF16 || visualBloom?.usingShaderF16),
+          nativeBloomFiltering: visualBloom?.nativeFiltering === true,
           reflectionProbes: activeVisualPipeline?.reflectionProbesProvenance ?? null,
           hizCulling: hizCuller && !hizCuller.disposed ? hizCuller.diagnostics : null,
         } : {}),
@@ -897,6 +898,7 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
             softKnee: activePreset.bloom.softKnee,
             strength: activePreset.bloom.strength,
             shaderF16,
+            nativeFiltering: activeVisualPipeline?.zeroStorageIngress === true,
             maxBytes: hdr.maxBytes,
             signal,
           }).then(

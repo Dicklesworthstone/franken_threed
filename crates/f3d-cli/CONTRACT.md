@@ -42,6 +42,11 @@ Build records the path and selected field names without baking values into code.
 selection to emission and compiler analysis. The optional
 `application.visual_preset` records the requested mode even on a retained
 route. `inspect` uses `--preset`. The default remains parity.
+On browser builds, Studio and Cinematic request both eligible renderer
+routes when neither route flag is present. Explicit route flags limit the
+request to those constructors. Substitution requires a real construction
+site and the usual graph checks. Check `application.renderer_route` for the
+build decision and the live renderer diagnostics for applied effects.
 
 `--specialize-rust-core` requires `f3d_runtime.js` and `f3d_runtime_bg.wasm`
 in `--rust-wasm-pkg <dir>` or the compiler checkout's `out/browser-probe`.
