@@ -73,7 +73,8 @@ export const numericRuntimeModules = Object.freeze({
 // superclasses. Keep it even when pruning the algorithm that also uses it.
 // Register each constructor once, independently of the number of consumers.
 function addAllocationWitnesses(code, enabled, edits, headers) {
-  const scene = enabled('transformBatches') || enabled('eulerUpdates') || enabled('instancedMatrixUpdates');
+  const scene = enabled('transformBatches') || enabled('eulerUpdates') ||
+    enabled('instancedMatrixUpdates') || enabled('skeletonUpdates');
   const attributes = enabled('geometryNormals') || enabled('geometryTransforms') ||
     enabled('geometryBounds') || enabled('geometryTangents');
   const skin = enabled('skinnedBounds');

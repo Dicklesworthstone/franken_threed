@@ -142,6 +142,42 @@ test('getters, proxy receivers/arrays/bones and customized methods preserve sour
   }
 });
 
+test('a changed Object3D superclass cannot authorize a proxy as a palette input',async()=>{
+  const selected=await fixture(false,{enabledKernels:new Set(['skeletonUpdates','matrixMultiplication'])});
+  for(const {api} of [...fixtures,selected]){
+    const values=pair(api,2),traces=[[],[]],before=api.diagnostics(api.Skeleton);
+    both(values);
+    assert.equal(api.diagnostics(api.Skeleton).wasmCalls,before.wasmCalls+1);
+    for(const [index,T] of [api,reference].entries()){
+      const Object3D=Object.getPrototypeOf(T.Bone),base=Object.getPrototypeOf(Object3D);
+      const alternate=new T.Matrix4().makeTranslation(5,7,11);
+      let observe=false;
+      try{
+        Object.setPrototypeOf(Object3D,class extends base{
+          constructor(){
+            super();
+            return new Proxy(this,{
+              get(target,key,receiver){
+                if(observe&&key==='matrixWorld'){traces[index].push('read');return alternate;}
+                return Reflect.get(target,key,receiver);
+              },
+              getOwnPropertyDescriptor(target,key){
+                if(observe&&key==='matrixWorld')traces[index].push('descriptor');
+                return Reflect.getOwnPropertyDescriptor(target,key);
+              },
+            });
+          }
+        });
+        values[index].bones[1]=new T.Bone();
+      }finally{Object.setPrototypeOf(Object3D,base);}
+      observe=true;
+      values[index].update();
+    }
+    assert.deepEqual(traces,[['read'],['read']]);same(...values);
+    assert.equal(api.diagnostics(api.Skeleton).fallbackCalls,before.fallbackCalls+1);
+  }
+});
+
 test('scratch palette matrix remains observable after native execution and aliased scratch feedback falls back',()=>{
   for(const {api}of fixtures) {
     const values=pair(api,4),scratches=[],before=api.diagnostics(api.Skeleton).wasmCalls;

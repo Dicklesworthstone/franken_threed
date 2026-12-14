@@ -2,6 +2,7 @@
  * identity and the original texture setter executes after the palette commits. */
 import {instantiateNumericKernel,numericArrayIterationIntact} from './numeric_kernel_runtime.mjs';
 import {matrixNumericElements,matrixNumericPlatformIntact} from './matrix_multiply_adapter.mjs';
+import {isNumericObject} from './numeric_objects.mjs';
 const host=globalThis,apply=Reflect.apply,descriptor=Object.getOwnPropertyDescriptor,prototype=Object.getPrototypeOf;
 const hasOwn=Object.hasOwn,freeze=Object.freeze,integer=Number.isSafeInteger;
 const has=WeakSet.prototype.has,add=WeakSet.prototype.add,get=WeakMap.prototype.get,set=WeakMap.prototype.set;
@@ -15,7 +16,11 @@ const own=(object,key)=>{const d=descriptor(object,key);return d&&hasOwn(d,'valu
 const data=(object,key)=>object&&own(object,key)?.value;
 const objects=new WeakSet(),owners=new WeakSet(),arrays=new WeakSet(),records=new WeakMap(),classes=new WeakMap();
 const statistics=()=>({wasmCalls:0,bones:0,fallbackCalls:0,lastFailure:null});
-export function registerSkeletonObject(object){apply(add,objects,[object]);}
+export function registerSkeletonObject(object){
+  // A replaced superclass may return a proxy to Object3D. Only the original
+  // EventDispatcher allocation authorizes later descriptor-only inspection.
+  if(isNumericObject(object))apply(add,objects,[object]);
+}
 export function registerSkeletonOwner(object){apply(add,owners,[object]);}
 export function registerSkeletonArray(array){apply(add,arrays,[array]);return array;}
 export const isSkeletonNumericObject=object=>apply(has,objects,[object]);
