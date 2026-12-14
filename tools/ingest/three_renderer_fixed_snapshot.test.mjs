@@ -177,6 +177,23 @@ test('fixed scene traversal retains parent layers, group order and per-object re
     [[.125, .375, .625], [.75, .5, .25], [.125, .375, .625]]);
 });
 
+test('queued fixed draws retain the native lighting switch for ambient and punctual lights', async t => {
+  const {renderer, scene, camera, device} = fixture(t, T.MeshStandardMaterial);
+  const ambient = new T.AmbientLight(new T.Color(.25, .5, .75), 2);
+  scene.add(ambient, new T.PointLight(), new T.DirectionalLight());
+  await renderer.init();
+  for (const enabled of [false, true, false]) {
+    renderer.lighting.enabled = enabled;
+    renderer.render(scene, camera);
+  }
+  renderer.lighting.enabled = true;
+  ambient.intensity = 4;
+  await drain(renderer);
+  const lights = fixedPackets(device).map(({draw}) => lightWords(draw));
+  assert.deepEqual(lights.map(words => words[4]), [0, 3, 0]);
+  assert.deepEqual(lights[1].slice(12, 15), [.5, 1, 1.5]);
+});
+
 test('accepted fixed lighting keeps point radiance, world position and attenuation after edits and removal', async t => {
   const f = fixture(t, T.MeshPhongMaterial), light = new T.PointLight(new T.Color(.25, .5, .75), 2, 12, 1);
   light.position.set(1, 2, 3); f.scene.add(light);

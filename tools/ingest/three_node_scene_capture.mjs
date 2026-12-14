@@ -355,13 +355,15 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   // reinterpret a shadow's index in a partially filtered light list.
   const nativeManyLightScene = !shadowPass && (projectedLights.size > fixedLightCapacity ||
     projectedLights.size > 8 && (!preferFixedVisualPipeline || extraLights.length || [...projectedLights].some(authoredLight)));
-  const nativeLights = new Set([...hierarchy.keys(), ...extraLights].filter(object => object.isLightProbe === true || object.isLightProbeGrid === true || object.isRectAreaLight === true ||
-    authoredLight(object) || nativeManyLightScene && object.isLight === true));
-  const selectedLight = object => !shadowPass && renderer?.lighting?.enabled !== false &&
-    projectedLights.has(object);
+  // Disabled source lighting gives the native LightsNode an empty list.
+  // Exclude the same lights from fixed snapshots and later scene traversal.
+  const nativeLights = new Set([...hierarchy.keys(), ...extraLights].filter(object =>
+    (!lightingEnabled || nativeManyLightScene) && object.isLight === true ||
+    object.isLightProbe === true || object.isLightProbeGrid === true || object.isRectAreaLight === true || authoredLight(object)));
+  const selectedLight = object => !shadowPass && lightingEnabled && projectedLights.has(object);
   const nativeProbeScene = [...nativeLights].some(object => (object.isLightProbe === true || object.isLightProbeGrid === true) && selectedLight(object));
   const nativeAreaScene = [...nativeLights].some(object => object.isRectAreaLight === true && selectedLight(object));
-  const nativeAuthoredScene = [...nativeLights].some(object => authoredLight(object) && selectedLight(object));
+  const nativeAuthoredScene = [...nativeLights].some(object => selectedLight(object) && authoredLight(object));
   // Non-PBR lighting models have no rectangular-light contribution, but their
   // source light node still constructs its LTC inputs and runs its lifecycle.
   const nativeLightMaterial = material => (nativeProbeScene || nativeAreaScene || nativeAuthoredScene) && litMaterial(material);
@@ -876,7 +878,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     renderId};
   let programs = null;
   const context = {scene: root, camera, lights: Object.freeze([]), colorAttachmentCount: destination?.textures.length ?? 1,
-    lightingEnabled: renderer.lighting?.enabled !== false, compilation: !uniforms, sourceRenderContext: builderRenderContext};
+    lightingEnabled, compilation: !uniforms, sourceRenderContext: builderRenderContext};
   const withBinding = (binding, run) => {
     const previous = context.clippingContext, previousPass = context.passId, previousSide = binding.material.side;
     const previousLights = context.lights, previousSidePass = context.sidePass;
