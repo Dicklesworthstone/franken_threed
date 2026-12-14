@@ -125,6 +125,29 @@ test(`${Material.name} skips inactive scene environment selectors across lightin
   assert.equal(renderer.info.f3d.presentedRenders, 3);
 });
 
+test('warm native material lookups share the scene selection until the next render', async t => {
+  const {renderer, material, geometry, scene, camera, device} = fixture(t, T.MeshStandardNodeMaterial);
+  material.colorNode = T.TSL.color(0xff0000);
+  scene.add(new T.Mesh(geometry, material), new T.Mesh(geometry, material));
+  await renderer.init();
+  renderer.render(scene, camera);
+  await drain(renderer);
+  let reads = 0;
+  Object.defineProperty(scene, 'environmentNode', {configurable: true, get() {
+    assert.equal(++reads, 1, 'a warm scene selector cannot be replayed per material lookup');
+    return null;
+  }});
+  renderer.render(scene, camera);
+  await drain(renderer);
+  assert.equal(reads, 1);
+  const next = T.TSL.uniform(new T.Color(.25, .5, .75)).setName('replacementEnvironment');
+  Object.defineProperty(scene, 'environmentNode', {value: next, configurable: true});
+  renderer.render(scene, camera);
+  await drain(renderer);
+  const draws = device.snapshots.flat().filter(draw => draw.pipeline.fragment?.module.code.includes('replacementEnvironment'));
+  assert.equal(draws.length, 3);
+});
+
 test('fixed draws preserve manually authored matrixWorld values without updating source caches at submission', async t => {
   const f = fixture(t); f.mesh.matrixAutoUpdate = false; f.mesh.matrixWorldAutoUpdate = false;
   f.mesh.matrixWorld.makeTranslation(.75, 0, 0);

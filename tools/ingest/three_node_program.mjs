@@ -1972,12 +1972,12 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       texture.wrapS, texture.wrapT, texture.wrapR, texture.magFilter, texture.minFilter, texture.anisotropy,
       texture.compareFunction, texture.flipY, texture.generateMipmaps, texture.pmremVersion]) token.put(value);
   };
-  function retainedToken(material, object, context, entry, token) {
+  function retainedToken(material, object, context, entry, token, retainedEnvironment) {
     const geometry = object.geometry, contextNode = renderer.contextNode ?? null, scene = context.scene ?? null;
     const camera = context.camera ?? null, shadowMap = renderer.shadowMap;
     // The lighting flag already invalidates this token on reactivation.
     // NodeManager skips both environment selectors while lighting is off.
-    const environmentScene = context.lightingEnabled === false || renderer.lighting?.enabled === false ? null : scene;
+    const environmentScene = context.lightingEnabled === false || renderer.lighting?.enabled === false ? null : retainedEnvironment ?? scene;
     for (const value of [material.version, material.side, material.transparent, material.blending, material.premultipliedAlpha,
       material.vertexColors, material.flatShading, material.wireframe, material.alphaTest > 0, material.alphaHash,
       material.alphaToCoverage, material.depthWrite, material.depthTest, material.lights, material.fog, material.envMap ?? null,
@@ -2038,9 +2038,9 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     return record && entries.has(record.entry) && !staleDraws.has(record.entry.descriptor) &&
       cache.get(object)?.get(material)?.get(record.entry.passId) === record.entry ? record : null;
   }
-  function retainedEntry(material, object, context, chain) {
+  function retainedEntry(material, object, context, chain, retainedEnvironment) {
     const record = retainedRecord(material, object, chain);
-    return record && retainedToken(material, object, context, record.entry, new RetainedToken(record.token)).matches ? record.entry : null;
+    return record && retainedToken(material, object, context, record.entry, new RetainedToken(record.token), retainedEnvironment).matches ? record.entry : null;
   }
   function retainDraw(material, object, context, chain, descriptor) {
     const passes = cache.get(object)?.get(material), entry = passes?.get(passes.has(chain) ? chain : context.passId ?? null);
@@ -2056,7 +2056,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     if (!chains) materials.set(material, chains = new Map());
     chains.set(chain, {entry, token: retainedToken(material, object, context, entry, new RetainedToken()).values});
   }
-  function compile(material, object, context = {}) {
+  function compile(material, object, context = {}, retainedEnvironment) {
     retainedHit = false;
     const chain = builderScope(context).chain;
     let materials = customKeyCache.get(object), passes = materials?.get(material), record = passes?.get(chain);
@@ -2064,7 +2064,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
         !materialExtension(material) && !customGeometrySetup(material)) {
       if (!lazyGeometrySetup(material) && !sharedBasicEnvironmentMaterial(material)) {
         // The per-object reuse path's only effect is the clipping update.
-        const retained = retainedEntry(material, object, context, chain);
+        const retained = retainedEntry(material, object, context, chain, retainedEnvironment);
         if (retained) {
           updateThreeNodeClipping(retained.builder.clippingContext, context);
           retainedHit = true;

@@ -234,10 +234,11 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   // return a different texture on a subsequent selection.
   const lightingEnabled = renderer?.lighting?.enabled !== false;
   const environment = lightingEnabled ? root?.environment : null;
-  const sceneEnvironmentNode = lightingEnabled && (root?.environmentNode?.isNode === true ||
+  const environmentNode = lightingEnabled ? root?.environmentNode : null;
+  const sceneEnvironmentNode = environmentNode?.isNode === true ||
     environment?.isCubeTexture === true ||
     (three.CubeUVReflectionMapping !== undefined && environment?.mapping === three.CubeUVReflectionMapping) ||
-    environment?.isPMREMTexture === true);
+    environment?.isPMREMTexture === true;
   // Keep the accepted source selection even when queued preparation observes a
   // later graph replacement. The fixed adapter must not apply scene.fog again.
   const sceneFogNode = !!root?.fogNode;
@@ -1025,7 +1026,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   let textureOwner = null, storageOwner = null, bytes = 0;
   const textureInputs = () => bundles ? bundles.resources(getTextures()) : getTextures();
   const storageInputs = () => bundles ? bundles.resources(getStorage()) : getStorage();
-  const compileBindings = selectedBindings => {
+  const compileBindings = (selectedBindings, retainedEnvironment) => {
     for (const binding of selectedBindings) {
       compiledBindings.add(binding);
       if (binding.nodeProgram !== null) continue;
@@ -1033,9 +1034,10 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       // after all object hooks, including onAfterRender, have completed.
       if (!uniforms && nativeLifecycle) binding.geometry = inspectGeometry(binding.object);
       withBinding(binding, () => {
-        binding.nodeProgram = programs.compile(binding.material, binding.object, context);
+        binding.nodeProgram = programs.compile(binding.material, binding.object, context, retainedEnvironment);
         // A retained draw reuses its accepted source RenderObject (r186 RenderObjects.get).
         binding.retained = programs.retainedHit === true;
+        if (!binding.retained) retainedEnvironment = undefined;
         if ((binding.material.envMap || binding.material.envNode) && ['MeshBasic', 'MeshLambert', 'MeshPhong'].some(name =>
           binding.material[`is${name}Material`] === true || binding.material[`is${name}NodeMaterial`] === true)) {
           let retained = environmentMaterialHistory.get(renderer);
@@ -1093,14 +1095,21 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
         if (lifecycleDraw(draw) || uniforms && draw.object.isBatchedMesh) deferred.add(binding);
       }
     if (deferredCompilation) return;
+    // r186 keys the scene once per call. Reuse that selection for warm
+    // comparisons only until setup, a callback or an earlier draw can run.
+    let reuseSelection = uniforms && !shadowPass && !bundled && !bundleSelections.length &&
+      !nativeLifecycle && !customSort && !capturedDraws.length && !compiledBindings.size;
     for (const binding of selectedBindings)
       if (!nativeLifecycle || !deferred.has(binding)) withBinding(binding, () => {
         // A retained source RenderObject is not admitted again; if its inputs
         // changed, compile() re-keys it through the complete path, which admits it.
-        if (programs.retained?.(binding.material, binding.object, context) !== true) programs.inspect(binding.material, binding.object, context);
+        if (programs.retained?.(binding.material, binding.object, context) !== true) {
+          reuseSelection = false;
+          programs.inspect(binding.material, binding.object, context);
+        }
       });
     const readyBindings = selectedBindings.filter(binding => !deferred.has(binding));
-    compileBindings(readyBindings);
+    compileBindings(readyBindings, reuseSelection ? {environment, environmentNode} : undefined);
     if (!uniforms) return;
     const readyDraws = selected.filter(draw => !lifecycleDraw(draw) && !draw.object.isBatchedMesh);
     for (const draw of readyDraws) chargeBindings(draw.shadowBindings ?? draw.colorBindings);
