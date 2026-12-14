@@ -252,6 +252,12 @@ accessors and proxies keep their original reads and partial effects; the guard
 never invokes a user getter speculatively. Two-component matrix transforms
 remain on their ordinary JavaScript path.
 
+An attribute larger than the Wasm heap can run in complete record windows.
+Only this path allocates a private host copy the size of the attribute view.
+It publishes the copy after the last window succeeds. A late failure leaves
+the original bytes intact for the source loop. The iteration limit applies
+to the entire transform, and the source still owns each upload request.
+
 Run `node tools/ingest/geometry_transforms.test.mjs` for actual emitted Wasm
 differentials against pinned r186, including normal/position composition through
 BufferGeometry, scratch-vector observations, conservative callbacks and bounded

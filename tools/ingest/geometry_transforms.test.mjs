@@ -245,6 +245,68 @@ test('escaped scratch vectors retain their final unrounded components and custom
   }
 });
 
+test('one-page center preserves large position views, bounds and one version increment',async()=>{
+  const {api}=await fixture(true,{maxMemoryPages:1,maxIterations:12000});
+  for(const count of [5448,5449,11000,12001]) {
+    const make=lib=>{
+      const storage=Float32Array.from({length:count*3+8},(_,i)=>i%113-70);
+      const view=storage.subarray(4,-4),p=new lib.BufferAttribute(view,3);
+      const g=new lib.BufferGeometry().setAttribute('position',p);
+      for(const key of ['byteOffset','buffer','constructor','subarray','set'])
+        Object.defineProperty(view,key,{get(){throw new Error('source array hook '+key);}});
+      assert.equal(g.center(),g);assert.equal(g.attributes.position.array,view);
+      assert.equal(p.version,1);
+      return {storage,p,bounds:[...g.boundingBox.min.toArray(),...g.boundingBox.max.toArray()]};
+    };
+    const actual=make(api),expected=make(reference);
+    assert.deepEqual(actual.storage,expected.storage);assert.deepEqual(actual.bounds,expected.bounds);
+    const result=api.diagnostics(actual.p).applyMatrix4;
+    assert.equal(result.wasmCalls,count>12000?0:Math.ceil(count/5448));
+    assert.equal(result.fallbackCalls,count>12000?1:0);
+  }
+});
+
+test('a late Wasm failure never exposes a transformed prefix or translates it twice',async t=>{
+  const Native=WebAssembly.Instance,observations=[];
+  const positions=new Float32Array(11000*3).fill(2);
+  t.after(()=>{WebAssembly.Instance=Native;});
+  WebAssembly.Instance=function(module,imports) {
+    const instance=new Native(module,imports);
+    const [section]=WebAssembly.Module.customSections(module,'f3d.numeric-kernel');
+    if(!section || JSON.parse(new TextDecoder().decode(section)).sourceName!=='pinned BufferAttribute.applyMatrix4')
+      return instance;
+    return {exports:{memory:instance.exports.memory,run(...args){
+      const result=instance.exports.run(...args);
+      observations.push(positions[0]);
+      if(observations.length===2)throw new WebAssembly.RuntimeError('second window failed');
+      return result;
+    }}};
+  };
+  const {api}=await fixture(true,{maxMemoryPages:1});
+  const p=new api.BufferAttribute(positions,3),g=new api.BufferGeometry().setAttribute('position',p);
+  g.translate(5,5,5);
+  assert.deepEqual(observations,[2,2]);
+  assert.deepEqual(positions,new Float32Array(positions.length).fill(7));
+  assert.equal(p.version,1);
+  assert.equal(api.diagnostics(p).applyMatrix4.lastFailure,'KERNEL_EXECUTION_FAILED');
+});
+
+test('one-page normalized interleaved transforms preserve sibling bytes across windows',async()=>{
+  const {api}=await fixture(false,{maxMemoryPages:1});
+  const make=lib=>{
+    const storage=Int16Array.from({length:8*9000+4},(_,i)=>i*137);
+    const data=new lib.InterleavedBuffer(storage.subarray(2,-2),8);
+    return {storage,a:new lib.InterleavedBufferAttribute(data,4,2,true)};
+  };
+  const actual=make(api),expected=make(reference);
+  for(const name of ['applyMatrix4','applyNormalMatrix','transformDirection']) {
+    actual.a[name](matrix(api,name));expected.a[name](matrix(reference,name));
+    assert.deepEqual(actual.storage,expected.storage);
+    assert.equal(actual.a.data.version,0);
+    assert.deepEqual(api.diagnostics(actual.a)[name],{wasmCalls:3,fallbackCalls:0,lastFailure:null});
+  }
+});
+
 test('work-budget refusal publishes no partial result and resumes the original loop once',async()=>{
   const {api}=await fixture(false,{maxIterations:1});
   for(const name of methods) {

@@ -1,7 +1,7 @@
 /** Checked native BufferAttribute loops. Public arrays and the source's scratch
  * Vector3 retain identity and synchronous observable values. No renderer upload
  * is requested here: needsUpdate remains at the original call boundary. */
-import {geometryKernelBytes,geometryKernelVariants,instantiateNumericKernel} from './numeric_kernel_runtime.mjs';
+import {geometryKernelBytes,geometryKernelVariants,instantiateNumericKernel,numericArrayWindow} from './numeric_kernel_runtime.mjs';
 import {isNumericObject} from './numeric_objects.mjs';
 import {matrixNumericPlatformIntact,matrixNumericElements} from './matrix_multiply_adapter.mjs';
 const descriptor=Object.getOwnPropertyDescriptor,prototype=Object.getPrototypeOf,apply=Reflect.apply;
@@ -15,6 +15,8 @@ const tags={Float32Array:'f32[]',Float64Array:'f64[]',Uint32Array:'u32[]',Uint16
   Uint8ClampedArray:'u8c[]',Int32Array:'i32[]',Int16Array:'i16[]',Int8Array:'i8[]'};
 const normalizedTypes=[Float32Array,Uint32Array,Uint16Array,Uint8Array,Uint8ClampedArray,Int32Array,Int16Array,Int8Array]
   .map(Type=>({type:tags[Type.name],name:Type.name,Type,proto:Type.prototype}));
+const typedSet=typedPrototype.set;
+const arrayTypes=Object.fromEntries([...normalizedTypes,{type:'f64[]',Type:F64}].map(({type,Type})=>[type,Type]));
 const attributes=new WeakMap(),vectors=new WeakMap(),dispatches=new WeakMap(),statistics=new WeakMap();
 const matrixObjects=new WeakSet(),matrixArrays=new WeakSet();
 const setHas=WeakSet.prototype.has,setAdd=WeakSet.prototype.add;
@@ -148,6 +150,30 @@ function kernel(record,variant) {
   }
   return variant.kernel;
 }
+function transform(runtime,{array,type,elements,vector,count,stride,offset}) {
+  const {maxMemoryPages,maxIterations}=runtime.manifest,Type=arrayTypes[type];
+  const available=maxMemoryPages*65536-8*(apply(length,elements,[])+3);
+  const capacity=available/(stride*Type.BYTES_PER_ELEMENT);
+  if(count<=capacity || capacity<1 || count>maxIterations) {
+    runtime.run(array,elements,vector,count,stride,offset);
+    return 1;
+  }
+  // Each source iteration touches only its own record. Preserve every byte
+  // until all windows finish so a late refusal can run the source loop once.
+  const target=numericArrayWindow(array,type,0,count*stride);
+  const staged=new Type(count*stride),limit=capacity-capacity%1;
+  apply(typedSet,staged,[target]);
+  let calls=0;
+  for(let start=0;start<count;start+=limit) {
+    const size=count-start>limit?limit:count-start;
+    const view=numericArrayWindow(staged,type,start*stride,(start+size)*stride);
+    runtime.run(view,elements,vector,size,stride,offset);
+    calls++;
+  }
+  apply(typedSet,target,[staged]);
+  return calls;
+}
+
 export function tryGeometryTransform(owner,token,method,matrix,scratch) {
   if(!isNumericObject(owner))return false;
   // Guard platform methods before using collections or producing source data.
@@ -165,12 +191,11 @@ export function tryGeometryTransform(owner,token,method,matrix,scratch) {
   // revalidate before the single checked synchronous kernel publication.
   if(!matrixNumericPlatformIntact() || !(input=inputs(record,owner,method,matrix,scratch)) ||
       input.type!==variant.type || input.layout!==variant.layout || input.normalized!==variant.normalized)return fallback('GEOMETRY_TRANSFORM_GUARD');
-  try{
-    runtime.run(input.array,input.elements,input.vector,input.count,input.stride,input.offset);
-  }
+  let calls;
+  try{calls=transform(runtime,input);}
   catch{return fallback(runtime.diagnostics.lastGuardFailure??'GEOMETRY_TRANSFORM_EXECUTION');}
   scratch.x=input.vector[0];scratch.y=input.vector[1];scratch.z=input.vector[2];
-  stats.wasmCalls++;stats.lastFailure=null;return true;
+  stats.wasmCalls+=calls;stats.lastFailure=null;return true;
 }
 export function geometryTransformsDiagnostics(object) {
   const result={};for(const [method,stats]of Object.entries(get(statistics,object)??{}))result[method]=freeze({...stats});
