@@ -745,7 +745,8 @@ export function refreshWebGLMaterialUniforms(T, uniforms, material, ctx) {
       uniforms.envMap.value = envMap;
       // Orthonormal rotation: transpose in lieu of invert (upstream comment).
       uniforms.envMapRotation.value.setFromMatrix4(scratch.m1.makeRotationFromEuler(ctx.envMapRotation ?? m.envMapRotation)).transpose();
-      if (envMap.isCubeTexture && envMap.isRenderTargetTexture === false) uniforms.envMapRotation.value.premultiply(scratch.flip);
+      const isCubeEnv = envMap.isCubeTexture === true || (envMap.isCompressedTexture === true && !envMap.isCompressedArrayTexture && Array.isArray(envMap.image));
+      if (isCubeEnv && envMap.isRenderTargetTexture === false) uniforms.envMapRotation.value.premultiply(scratch.flip);
       uniforms.reflectivity.value = m.reflectivity; uniforms.ior.value = m.ior; uniforms.refractionRatio.value = m.refractionRatio;
     }
     if (m.lightMap) { uniforms.lightMap.value = m.lightMap; uniforms.lightMapIntensity.value = m.lightMapIntensity; refreshTransform(m.lightMap, uniforms.lightMapTransform); }

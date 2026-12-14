@@ -516,9 +516,9 @@ export function createThreeProgramSupport({three: T, state, prepared = [], maxPr
     return out;
   }
   /** setProgram's refreshMaterial work: lights, fog and material values. */
-  function refresh(material, {fog = null, envMap = null, envMapRotation, distanceLight = null, transmissionRenderTarget = null} = {}) {
+  function refresh(material, {fog = null, envMap = null, envMapRotation, environmentIntensity, distanceLight = null, transmissionRenderTarget = null} = {}) {
     const uniforms = uniformsFor(material), s = state();
-    refreshWebGLMaterialUniforms(T, uniforms, material, {fog, lights: lights.state, envMap, envMapRotation, distanceLight, transmissionRenderTarget,
+    refreshWebGLMaterialUniforms(T, uniforms, material, {fog, lights: lights.state, envMap, envMapRotation, environmentIntensity, distanceLight, transmissionRenderTarget,
       pixelRatio: s.pixelRatio ?? 1, height: s.height ?? 1, unlitColorSpace: s.outputColorSpace});
     if (uniforms.dfgLUT !== undefined) uniforms.dfgLUT.value = getDFGLUT();
     return uniforms;

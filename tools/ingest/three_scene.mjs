@@ -946,7 +946,7 @@ export async function createGpuThreeScene(device,scene,{
     // CompressedTextureLoader (e.g. DDSLoader) loads cubemaps into a plain
     // CompressedTexture with a 6-face image array and sets mapping in onLoad.
     // While still loading (version === 0, no mips/faces), render without envMap.
-    if(source.isCompressedTexture===true&&source.version===0&&!Array.isArray(source.image)&&!source.mipmaps?.length)
+    if(source.isCompressedTexture===true&&!source.isCompressedArrayTexture&&source.version===0&&!Array.isArray(source.image)&&!source.mipmaps?.length)
       return {envMap:null,envMapRotation};
     const isCube=source.isCubeTexture===true||(source.isCompressedTexture===true&&!source.isCompressedArrayTexture&&Array.isArray(source.image));
     if(!isCube||![three.CubeReflectionMapping,three.CubeRefractionMapping].includes(source.mapping))
@@ -1051,8 +1051,11 @@ export async function createGpuThreeScene(device,scene,{
       background=equirectCube(background);
       if(!background)return null;
     }
+    if(background.isCompressedTexture===true&&!background.isCompressedArrayTexture&&background.version===0&&!Array.isArray(background.image)&&!background.mipmaps?.length)
+      return null;
+    const isCubeBackground=background.isCubeTexture===true||(background.isCompressedTexture===true&&!background.isCompressedArrayTexture&&Array.isArray(background.image));
     const ShaderLib=three.ShaderLib,toneMapped=three.ColorManagement.getTransfer(background.colorSpace)!==three.SRGBTransfer;
-    if(background.isCubeTexture||background.mapping===three.CubeUVReflectionMapping){
+    if(isCubeBackground||background.mapping===three.CubeUVReflectionMapping){
       let box=programBackgroundMeshes.box;
       if(!box){
         box=new three.Mesh(new three.BoxGeometry(1,1,1),new three.ShaderMaterial({name:'BackgroundCubeMaterial',uniforms:three.UniformsUtils.clone(ShaderLib.backgroundCube.uniforms),
@@ -1065,7 +1068,7 @@ export async function createGpuThreeScene(device,scene,{
       const u=box.material.uniforms;
       u.envMap.value=background;u.backgroundBlurriness.value=scene.backgroundBlurriness;u.backgroundIntensity.value=scene.backgroundIntensity;
       u.backgroundRotation.value.setFromMatrix4(bgRotation.makeRotationFromEuler(scene.backgroundRotation)).transpose();
-      if(background.isCubeTexture&&background.isRenderTargetTexture===false)u.backgroundRotation.value.premultiply(bgFlip);
+      if(isCubeBackground&&background.isRenderTargetTexture===false)u.backgroundRotation.value.premultiply(bgFlip);
       box.material.toneMapped=toneMapped;box.layers.enableAll();
       return box;
     }
@@ -1093,16 +1096,18 @@ export async function createGpuThreeScene(device,scene,{
     const epoch=trackMaterial(m);
     const {envMap,envMapRotation}=programEnvironment(m);
     const sides=!direct&&m.transparent&&m.side===three.DoubleSide&&!m.forceSinglePass?[three.BackSide,three.FrontSide]:[m.side];
-    const fog=direct?(direct.scene?.fog??null):(scene.fog??null);
+    const activeScene=direct?(direct.scene??null):scene;
+    const fog=activeScene?.fog??null;
+    const environmentIntensity=(m.isMeshStandardMaterial||m.isMeshLambertMaterial||m.isMeshPhongMaterial)&&!m.envMap&&activeScene?.environment?activeScene.environmentIntensity:undefined;
     return sides.map(side=>{
       const clip=programSupport.clippingState(programClippingControls(),m,direct?.camera??programCamera??new three.Camera());
       const compileOptions={fog,side,envMap,glRows:renderOptions.glRows,shadows:programShadowMode&&shadows,clipping:{numPlanes:clip.numPlanes,numIntersection:clip.numIntersection}};
       const compiled=programSupport.compile(m,object,compileOptions);
       const reflection=compiled.program.reflection;
-      const refreshOptions={fog,envMap,envMapRotation,...(m.transmission>0?{transmissionRenderTarget:transmissionTarget()}:{})};
+      const refreshOptions={fog,envMap,envMapRotation,environmentIntensity,...(m.transmission>0?{transmissionRenderTarget:transmissionTarget()}:{})};
       const previous=direct?.previous;
       const retained=previous&&previous.material===m&&previous.camera===direct.camera&&previous.version===m.version&&
-        previous.desc.program.key===compiled.key&&m.uniformsNeedUpdate!==true?previous:null;
+        previous.desc.program.key===compiled.key&&previous.desc.refreshOptions.environmentIntensity===environmentIntensity&&m.uniformsNeedUpdate!==true?previous:null;
       const uniforms=retained?null:programSupport.refresh(m,refreshOptions);
       const sourceTextures=[],bindings=[],textureKey=[];
       const samplers=programSupport.objectSamplers?.(m,object)??null;
@@ -1327,7 +1332,7 @@ export async function createGpuThreeScene(device,scene,{
     let transform=null;const textureKey=[],mapChannels={},mapTransforms={};
     function texture(t,field){
       const generated=field==='matcapTexture';
-      if(!(t instanceof three.Texture)||t.isCubeTexture||(t.isCompressedTexture===true&&Array.isArray(t.image))||t.isVideoTexture||(!generated&&!textureTransforms&&t.channel!==0))fail('TEXTURE','Expected a current, ordinary UV0 texture binding');
+      if(!(t instanceof three.Texture)||t.isCubeTexture||(t.isCompressedTexture===true&&!t.isCompressedArrayTexture&&Array.isArray(t.image))||t.isVideoTexture||(!generated&&!textureTransforms&&t.channel!==0))fail('TEXTURE','Expected a current, ordinary UV0 texture binding');
       const binding=textureBinding(t);
       if(binding.sampleType&&binding.sampleType!=='float')fail('TEXTURE','Unfilterable float textures need the program route');
       options[field]={view:binding.view,sampler:binding.sampler};textureKey.push(field,t,binding.view,binding.sampler);
