@@ -2077,7 +2077,14 @@ export async function createGpuAnimationRenderer(
     preparedPrograms, prepareFixedLayout: fixedMaterials.length ? prepareFixedLayout : null});
   // Native Three node builders provide WGSL and bind-group layouts directly.
   // Keep their group order/uniform arenas separate from ESSL-reflected programs.
-  let nodePrograms = null;
+  let nodePrograms = null, nodeDraws = maxDraws;
+  async function prepareNodeDraws(count) {
+    live();
+    integer(count, 1, maxDraws, "Native draw reservation");
+    if (busy) fail("ANIMATION_RENDER_REENTRANT", "Cannot reserve uniforms during submission");
+    if (nodePrograms) await nodePrograms.reserveDraws(count);
+    else nodeDraws = count;
+  }
   /** One full-target triangle clears selected aspects; an optional rectangle
    * limits its coverage and a stencil mask preserves unselected bits. */
   let clearPipelines = null, clearUniform = null;
@@ -2177,7 +2184,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
     pendingMeshes++;
     let record;
     try {
-      nodePrograms ??= createThreeNodeProgramMeshes({device, format, colorFormats, depthFormat, sampleCount, maxDraws, label, fail, scoped, lost,
+      nodePrograms ??= createThreeNodeProgramMeshes({device, format, colorFormats, depthFormat, sampleCount, maxDraws, initialDraws: nodeDraws, label, fail, scoped, lost,
         maxBindGroups: Math.min(4, device.limits.maxBindGroups)});
       record = await nodePrograms.add(gpu, options);
       live();
@@ -4188,6 +4195,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
     },
     addMesh,
     addProgramMeshImmediate,
+    prepareNodeDraws,
     getShader(mesh) {
       live();
       const record = owned.get(mesh);

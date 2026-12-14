@@ -20,10 +20,11 @@ import {inspectGpuRenderTargetColors} from './gpu_render_target.mjs';
 import {gpuProgramModule} from './gpu_program_modules.mjs';
 import {subscribeGpuDeviceLoss} from './gpu_device_loss.mjs';
 
-export function createThreeNodeProgramMeshes({device, format, colorFormats = format === null ? [] : [format], depthFormat, sampleCount, maxDraws,
+export function createThreeNodeProgramMeshes({device, format, colorFormats = format === null ? [] : [format], depthFormat, sampleCount, maxDraws, initialDraws = maxDraws,
   label, fail, scoped, lost = device.lost, maxUniformBytes = 64 * 1024 * 1024, maxBindGroups = 4}) {
   const limit = message => fail('ANIMATION_RENDER_LIMIT', message);
   if (!Number.isSafeInteger(maxDraws) || maxDraws < 1 || maxDraws > 65536 ||
+      !Number.isSafeInteger(initialDraws) || initialDraws < 1 || initialDraws > maxDraws ||
       !Number.isSafeInteger(maxBindGroups) || maxBindGroups < 1 || maxBindGroups > (device.limits.maxBindGroups ?? 4) ||
       !Number.isSafeInteger(maxUniformBytes) || maxUniformBytes < 4 * maxBindGroups)
     limit('Invalid native node program uniform budget');
@@ -59,7 +60,7 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
     live();
     let arena = arenas.get(index);
     if (!arena) {
-      arena = createProgramUniformArena(device, {maxDraws, label: `${label}/node-group-${index}`,
+      arena = createProgramUniformArena(device, {maxDraws, initialDraws, label: `${label}/node-group-${index}`,
         fail, scoped, lost, maxBytes: perGroupBytes});
       arenas.set(index, arena);
     }
@@ -449,6 +450,14 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
     return geometry;
   }
   return Object.freeze({add, stage, prepare, validateCommands,
+    async reserveDraws(count) {
+      live();
+      if (!Number.isSafeInteger(count) || count < 1 || count > maxDraws) limit('Invalid native draw reservation');
+      if (count <= initialDraws) return;
+      for (const arena of arenas.values()) await arena.reserveDraws(count);
+      live();
+      initialDraws = Math.max(initialDraws, count);
+    },
     begin() { live(); pendingGroups = []; stagedDraws = 0; bufferUsages.clear(); for (const arena of arenas.values()) arena.begin(); },
     write() { live(); for (const arena of arenas.values()) arena.write(); },
     remove(record) {

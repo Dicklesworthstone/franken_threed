@@ -69,6 +69,34 @@ function fixture(t, {background = true} = {}) {
   t.after(() => { renderer.dispose(); object.geometry.dispose(); material.dispose(); });
   return {renderer, device, scene, camera, material, object, events, computes, uploads, captures: captured};
 }
+test('a prepared native pass can outgrow its first uniform pages without replaying callbacks', async t => {
+  const f = fixture(t, {background: false});
+  const {buffers} = f.device;
+  const pages = () => buffers.filter(b => b.label?.includes('/node-group-'));
+  const geometry = f.object.geometry;
+  f.object.material = [f.material];
+  geometry.clearGroups();
+  geometry.addGroup(0, 3, 0);
+  let calls = 0;
+  f.object.onBeforeRender = () => calls++;
+  await f.renderer.init();
+  await f.renderer.compileAsync(f.scene, f.camera);
+  assert.equal(calls, 1, 'compilation runs the source callback once without drawing');
+  assert.equal(draws(f).length, 0);
+  const render = async () => { f.renderer.render(f.scene, f.camera); await drain(f.renderer); };
+  const first = pages();
+  assert.ok(first.length && first.every(b => b.size <= 256 * 1024));
+  await render();
+  assert.equal(pages().length, first.length);
+  for (let i = 1; i < 257; i++) geometry.addGroup(0, 3, 0);
+  await render();
+  assert.ok(pages().length > first.length);
+  const grown = pages().length;
+  await render();
+  assert.equal(pages().length, grown);
+  assert.equal(calls, 1 + 515);
+  assert.equal(draws(f).length, 515);
+});
 function jelly(f) {
   const state = {builds: 0, initializations: 0, kernels: [], attributes: [], step: N.uniform(.125).setName('geometryStep')};
   f.material.geometryNode = N.Fn(({renderer, geometry}) => {

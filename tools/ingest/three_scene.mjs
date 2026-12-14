@@ -117,6 +117,8 @@ export async function createGpuThreeScene(device,scene,{
   // consumes descriptors only; it never replays NodeFrame updates or reads later
   // values from the application's UniformNodes.
   let passNodeFrame=initialNodeFrame;
+  const maxNodeDraws=renderOptions.maxDraws??1024;
+  let preparedNodeDraws=renderOptions.deferDrawArena?0:maxNodeDraws,prepareNodeDraws;
   // Native facade calls may wait for preparation after a retained helper has
   // restored the public scene. Keep only this pass's background state here;
   // the source Scene itself and its callback identity remain untouched.
@@ -1450,6 +1452,8 @@ export async function createGpuThreeScene(device,scene,{
     // Preparation is retryable only before resource transactions. In
     // particular, borrowed framebuffer destinations terminalize callback
     // failures because those callbacks may already have submitted GPU writes.
+    if(nodeFrame.draws.length>preparedNodeDraws&&preparedNodeDraws<maxNodeDraws)
+      fail('PREPARE','Reserve uniform pages for the larger native pass');
     const planned=new Map();
     for(const packet of nodeFrame.draws)nativeDrawBinding(packet,planned);
   }
@@ -1626,6 +1630,15 @@ export async function createGpuThreeScene(device,scene,{
       pendingTextures=new WeakSet();pmremRequests=new Set();cubeRequests=new Set();sceneRequests=new Set();
       let owned;
       owned=scanWithShadowRoute();
+      // A native packet consumes one slot per submission. ArrayCamera views
+      // submit separately. Grow before resource effects, never inside a draw.
+      // compileAsync can register all bindings with an empty draw list.
+      const demand=passNodeFrame?Math.max(1,passNodeFrame.draws.length):0;
+      if(demand>preparedNodeDraws&&preparedNodeDraws<maxNodeDraws){
+        const count=Math.min(maxNodeDraws,Math.max(256,2**Math.ceil(Math.log2(demand))));
+        await prepareNodeDraws(count);live();
+        preparedNodeDraws=count;
+      }
       // The scan admits version-zero storage only for the built-in batching ids;
       // ordinary unrequested sources remain typed defaults. No upload is implied.
       // Preparation may grow source residency. Prior history consumers are
@@ -3658,6 +3671,7 @@ export async function createGpuThreeScene(device,scene,{
     scanWithShadowRoute();
     const construction=createGpuAnimationRenderer(device,{...renderOptions,shadowPalette,textureTransforms,alphaMaps,alphaTextureComponent:programRoute()?'g':'r',clipping:clippingEnabled,...(backgroundEnabled?{format:renderOptions.format??'rgba8unorm',sampleCount:renderOptions.sampleCount??1}:{}),...(shadowEnabled?{shadows:true,...(shadowCsm3?{shadowMode:'csm3'}:shadowSpotLayers?{shadowMode:'spots'}:{})}:{}),...(environmentEnabled?{environment:true}:{}),...(fogEnabled?{fog:true}:{}),indirectLights:true,threeLights:true,maxMeshes:2*maxBindings}).then(value=>{
       if(disposed||terminal){value.dispose();throw terminal??new ThreeSceneError('DISPOSED','Source scene is disposed');}
+      prepareNodeDraws=value.prepareNodeDraws;
       renderer=shadowEnabled?shadowApi.withThreeShadowReceivers(value,renderOptions.maxDraws??1024):value;
       if(environmentEnabled)renderer=environmentApi.withThreeEnvironmentReceivers(renderer,renderOptions.maxDraws??1024);
       if(fogEnabled)renderer=fogApi.withThreeFogReceivers(renderer,renderOptions.maxDraws??1024);

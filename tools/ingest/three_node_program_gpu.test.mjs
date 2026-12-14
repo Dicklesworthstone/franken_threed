@@ -6,7 +6,7 @@ import {createThreeNodeProgramMeshes} from './three_node_program_gpu.mjs';
 import {createGpuProgramGeometry} from './gpu_buffer_geometry.mjs';
 import {gpuProgramModule} from './gpu_program_modules.mjs';
 const fail = (code, message) => { throw Object.assign(Error(message), {code}); };
-function rig(t, {maxDraws = 8, maxUniformBytes = 4 * 1024 * 1024, maxBindGroups = 4, maxBufferSize = 1 << 22, sampleCount = 1,
+function rig(t, {maxDraws = 8, initialDraws, maxUniformBytes = 4 * 1024 * 1024, maxBindGroups = 4, maxBufferSize = 1 << 22, sampleCount = 1,
   depthFormat = 'depth24plus', configureGeometry = () => {}} = {}) {
   const buffers = [], bindGroups = [], pipelines = [], writes = [], shaderModules = [], pipelineLayouts = [];
   let resolveLost, releasePipelines = null, pipelineGate = Promise.resolve(), pipelineError = null, scopeError = null;
@@ -46,7 +46,7 @@ function rig(t, {maxDraws = 8, maxUniformBytes = 4 * 1024 * 1024, maxBindGroups 
   configureGeometry(source, attributes);
   const gpu = createGpuProgramGeometry(device, source, attributes);
   const owner = createThreeNodeProgramMeshes({device, format: 'rgba8unorm', depthFormat,
-    sampleCount, maxDraws, label: 'native-node-test', fail, scoped, maxUniformBytes, maxBindGroups});
+    sampleCount, maxDraws, initialDraws, label: 'native-node-test', fail, scoped, maxUniformBytes, maxBindGroups});
   const raster = {blend: null, frontFace: 'ccw', cullMode: 'back', writeMask: 15,
     depthWriteEnabled: true, depthCompare: 'less-equal'};
   const program = (sizes = [128, 96]) => ({nodeProgram: true, vertex: '// native vertex', fragment: '// native fragment',
@@ -183,6 +183,35 @@ test('uniform arena growth leaves earlier native groups and offsets valid', asyn
   assert.ok(packet(first, 0).every(v => v === 1)); assert.ok(packet(first, 1).every(v => v === 2));
   assert.ok(packet(second, 0).every(v => v === 3)); assert.ok(packet(second, 1).every(v => v === 4));
   assert.ok(f.owner.uniformDiagnostics.allocatedBytes <= f.owner.uniformDiagnostics.maxBytes);
+});
+test('growing a small native pass preserves earlier groups and rolls back rejected pages', async t => {
+  const f = rig(t, {maxDraws: 600, initialDraws: 256}), {owner} = f, record = await f.add([16]);
+  assert.equal(owner.uniformDiagnostics.allocatedBytes, 65536);
+  const first = f.stage(record, [1]);
+  f.errors({scope: Error('growth failed')});
+  await assert.rejects(owner.reserveDraws(600), /growth failed/);
+  assert.ok(f.buffers.at(-1).dead);
+  assert.equal(owner.uniformDiagnostics.allocatedBytes, 65536);
+  f.errors();
+  await Promise.all([owner.reserveDraws(600), owner.reserveDraws(600)]);
+  assert.equal(owner.uniformDiagnostics.pages, 2);
+  const rest = Array.from({length: 599}, (_, i) => f.stage(record, [i % 251]));
+  assert.throws(() => f.stage(record), {code: 'ANIMATION_RENDER_LIMIT'});
+  owner.write();
+  assert.equal(packet(first, 0)[0], 1);
+  assert.equal(packet(rest[254], 0)[0], 254 % 251);
+  assert.equal(packet(rest[255], 0)[0], 255 % 251);
+  assert.equal(packet(rest.at(-1), 0)[0], 598 % 251);
+  owner.begin();
+  assert.equal(f.stage(record).nodeProgram.groups[0].group, first.nodeProgram.groups[0].group);
+});
+test('a larger block with the same stride can use every reserved slot at the byte limit', async t => {
+  const f = rig(t, {maxDraws: 512, initialDraws: 256, maxUniformBytes: 4 * 512 * 512});
+  await f.add([272]);
+  await f.owner.reserveDraws(512);
+  const full = await f.add([512]);
+  for (let i = 0; i < 512; i++) f.stage(full);
+  assert.throws(() => f.stage(full), {code: 'ANIMATION_RENDER_LIMIT'});
 });
 test('submission writes no native allocations and empty frames write no uniform bytes', async t => {
   const f = rig(t), record = await f.add(), allocations = [f.buffers.length, f.bindGroups.length];

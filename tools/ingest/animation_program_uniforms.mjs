@@ -1,10 +1,10 @@
 /** Device-aligned, paged uniforms for compiled program draws.
- * Registration prepares capacity from reflected block sizes and maxDraws, capped
+ * Preparation reserves slots from reflected block sizes and draw demand, capped
  * by maxBytes (GPU storage and a separate equally bounded CPU shadow). It never
  * replaces published pages or bind groups. Growth cannot invalidate earlier
  * commands, including commands staged before an asynchronous registration.
  *
- * All native allocation/validation happens in registration, not stage()/write().
+ * All native allocation/validation happens in preparation, not stage()/write().
  * Submit the preceding frame before begin(); queue writes then precede this
  * frame's submission. Stable page/group/offset choices remain bundle-cacheable.
  * A tight byte budget may admit fewer than maxDraws; stage fails, never truncates.
@@ -24,12 +24,13 @@ function samePacket(page, offset, bytes) {
   return true;
 }
 
-export function createProgramUniformArena(device, {maxDraws, label, fail, scoped, lost = device.lost, maxBytes = 64 * 1024 * 1024}) {
+export function createProgramUniformArena(device, {maxDraws, initialDraws = maxDraws, label, fail, scoped, lost = device.lost, maxBytes = 64 * 1024 * 1024}) {
   const limit = message => fail('ANIMATION_RENDER_LIMIT', message);
   const alignment = device.limits.minUniformBufferOffsetAlignment ?? 256;
   const maximum = Math.floor(Math.min(device.limits.maxBufferSize ?? 268435456, maxBytes, 0xffffffff) / 4) * 4;
   const bindingLimit = Math.min(device.limits.maxUniformBufferBindingSize ?? 65536, maximum);
   if (!Number.isSafeInteger(maxDraws) || maxDraws < 1 || maxDraws > 65536 ||
+      !Number.isSafeInteger(initialDraws) || initialDraws < 1 || initialDraws > maxDraws ||
       !Number.isSafeInteger(maxBytes) || maxBytes < 4 ||
       !Number.isSafeInteger(alignment) || alignment < 4 || !Number.isInteger(Math.log2(alignment)) ||
       alignment > 0x100000000 || !Number.isSafeInteger(maximum) || maximum < 4 ||
@@ -37,6 +38,7 @@ export function createProgramUniformArena(device, {maxDraws, label, fail, scoped
     limit('Invalid program uniform arena capacity or alignment');
   const pages = [], resources = new Set(), bindings = new Map();
   const preparedLayouts = new Map();
+  let reserved = initialDraws;
   let lastShared = null;
   let allocatedBytes = 0, draws = 0, stoppedError = null, serial = Promise.resolve(), rejectStopped;
   let registering = 0, validation = Promise.resolve(), releaseDeviceLoss = null;
@@ -88,21 +90,25 @@ export function createProgramUniformArena(device, {maxDraws, label, fail, scoped
     if (!bindings.has(size) && !preparedLayouts.has(size)) preparedLayouts.set(size, issued.value);
     return layoutFor(size);
   }
-  function allocate(size, packet) {
+  function allocate(size, packet, capacity = reserved) {
     live();
     const key = keyOf(size, packet);
     // Serialize registrations, not draws. Failed growth is private and cannot
     // publish invalid groups or strand memory needed by a later registration.
-    let missing = maxDraws - pages.reduce((n, page) => n + slots(page.size, size), 0);
+    let missing = capacity - pages.reduce((n, page) => n + slots(page.size, size), 0);
     let remaining = maxBytes - allocatedBytes;
     const planned = [];
     while (missing > 0 && remaining >= size) {
-      const bytes = Math.floor(Math.min(maximum, remaining, Math.max(65536, (missing - 1) * strideOf(size) + size)) / 4) * 4;
+      // Leave complete slots on growing pages. Trimming the last slot of
+      // each page can strand bytes when a wider block uses the same stride.
+      const stride = strideOf(size);
+      const required = (missing - 1) * stride + (initialDraws < maxDraws ? stride : size);
+      const bytes = Math.floor(Math.min(maximum, remaining, Math.max(65536, required)) / 4) * 4;
       planned.push(bytes); remaining -= bytes; missing -= slots(bytes, size);
     }
     if (!pages.some(page => page.size >= size) && !planned.length)
       limit('Program uniform budget cannot fit this block alongside existing pages');
-    const added = [], groups = [], oldBindings = [...bindings.values()];
+    const added = [], groups = [], activeBindings = [...bindings.values()];
     let issued;
     try {
       issued = scoped(device, () => {
@@ -110,7 +116,8 @@ export function createProgramUniformArena(device, {maxDraws, label, fail, scoped
         // reservation. Its caller owns those binding ranges and their layout;
         // never manufacture an oversized standalone binding for the packet.
         const layout = packet ? null : layoutFor(size);
-        const binding = Object.freeze({layout, size, packet, groups: new WeakMap()});
+        const existing = bindings.get(key);
+        const binding = existing ?? Object.freeze({layout, size, packet, groups: new WeakMap()});
         for (const bytes of planned) {
           const staged = new Uint8Array(bytes);
           const buffer = device.createBuffer({label: `${label}/program-uniforms`, size: bytes, usage: 64 | 8});
@@ -118,7 +125,8 @@ export function createProgramUniformArena(device, {maxDraws, label, fail, scoped
             uploadedEnd: 0, dirtyStart: bytes, dirtyEnd: 0};
           added.push(page); resources.add(page); allocatedBytes += bytes;
         }
-        for (const b of [...oldBindings, binding]) for (const page of b === binding ? [...pages, ...added] : added) {
+        if (!existing) activeBindings.push(binding);
+        for (const b of activeBindings) for (const page of !existing && b === binding ? [...pages, ...added] : added) {
           if (b.packet || page.size < b.size) continue;
           const group = device.createBindGroup({label: `${label}/program-uniforms`, layout: b.layout,
             entries: [{binding: 0, resource: {buffer: page.buffer, size: b.size}}]});
@@ -139,11 +147,11 @@ export function createProgramUniformArena(device, {maxDraws, label, fail, scoped
     for (const {binding, page, group} of groups) binding.groups.set(page, group);
     pages.push(...added); bindings.set(key, issued.value); return issued.value;
   }
-  async function prepare(size, packet) {
+  async function prepare(size, packet, capacity = reserved) {
     live();
     const key = keyOf(size, packet);
-    if (bindings.has(key)) return bindings.get(key);
-    const allocation = allocate(size, packet);
+    if (bindings.has(key) && capacity <= reserved) return bindings.get(key);
+    const allocation = allocate(size, packet, capacity);
     try { await Promise.race([allocation.issued.errors, stopped]); return publish(allocation); }
     catch (error) { for (const page of allocation.added) destroy(page); throw error; }
   }
@@ -159,16 +167,31 @@ export function createProgramUniformArena(device, {maxDraws, label, fail, scoped
     validation.catch(stop);
     return binding;
   }
-  function register(size, packet) {
-    // Check before joining the queue; invalid input never reserves resources.
-    if (packet) checkPacketSize(size); else checkSize(size);
+  function enqueue(operation) {
     registering++;
-    const ready = serial.then(() => prepare(size, packet)).finally(() => { registering--; });
+    const ready = serial.then(operation).finally(() => { registering--; });
     serial = ready.catch(() => {});
     return ready;
   }
+  function register(size, packet) {
+    if (packet) checkPacketSize(size); else checkSize(size);
+    return enqueue(() => prepare(size, packet));
+  }
   return Object.freeze({
     checkSize, checkPacketSize, prepareLayout, live, stopped,
+    reserveDraws(count) {
+      if (!Number.isSafeInteger(count) || count < 1 || count > maxDraws) limit('Invalid uniform draw reservation');
+      return enqueue(async () => {
+        live();
+        if (count <= reserved) return;
+        // Every smaller packet fits in the same aligned slots. Only append
+        // pages, so earlier commands keep their original buffers and groups.
+        let largest;
+        for (const b of bindings.values()) if (!largest || b.size > largest.size) largest = b;
+        if (largest) await prepare(largest.size, largest.packet, count);
+        reserved = count;
+      });
+    },
     registerImmediate,
     register(size) { return register(size, false); },
     registerPacket(size) { return register(size, true); },
