@@ -323,7 +323,8 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
         morphInputs.set(texture, captureTexture(texture));
       }
     }
-    const accepted = new Map([...streams].map(attribute => [attribute, history.capture(attribute)]));
+    const accepted = new Map();
+    for (const attribute of streams) accepted.set(attribute, history.capture(attribute));
     // Preserve the source's public update and lazy texture creation effects at
     // acceptance. Private views recompute only from frozen bones during draws.
     for (const skeleton of selectedSkeletons) skeleton.update();
