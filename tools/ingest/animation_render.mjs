@@ -816,6 +816,7 @@ function surfaceShader(
   const sourceCoat = threeLights && coated;
   const sourcePhysical = threeLights && !phong && !toon && !matcap;
   const studio = visualQuality?.forwardStudio === true && threeLights && !toon && !matcap && !depthOnly && !mrtActive;
+  const shadowedKey = studio && shadowed && !spotShadows;
   const roomLighting = lit && studio && visualQuality.surfaceLight;
   const deriveFinish = lit && studio && !phong && !coated && (mapMask & 1) && !(mapMask & (2 | 4 | 256 | (1 << 12)));
   const mipVariance = lit && studio && normalMapped && useKaplanyanAA;
@@ -938,7 +939,7 @@ ${matcap ? "" : `fn illuminate(base: vec3<f32>, position: vec3<f32>, normal: vec
   let dfg = f3d_dfg(roughness, clamp(dot(normal, view), 0.0, 1.0));
   let dfg_ess = dfg.x + dfg.y;` : ""}
   var result = emission;${environmentCode ? (mrtDeferredEligible ? "\n  if (!defer_indirect) { result += environment_lighting(base, normal, view, metallic, roughness, draw_info.options.z == 2.0" + (sourcePhysical ? ", specular_color, specular_f90" : "") + ")" + (ambientOcclusion ? " * occlusion" : "") + "; }" : "\n  result += environment_lighting(base, normal, view, metallic, roughness, draw_info.options.z == 2.0" + (sourcePhysical ? ", specular_color, specular_f90" : "") + ")" + (ambientOcclusion ? " * occlusion" : "") + ";") : ""}
-  ${studio && shadowed ? "var studio_visibility = 1.0;" : ""}
+  ${shadowedKey ? "var studio_key = vec3f(1.0);" : ""}
   ${compact ? `let cell = forward_cell(position);
   for (var k = 0u; k < cell.count; k++) {
     var i = k;
@@ -1075,7 +1076,11 @@ ${matcap ? "" : `fn illuminate(base: vec3<f32>, position: vec3<f32>, normal: vec
     if (i == u32(${csm3Shadow ? "csm3_info.texel.w" : "shadow_info.options.x"})) { visibility = projected_shadow(${shadowTerminatorStrength > 0 ? "shadow_position" : "position"}, ${sourceCoat ? "shadow_normal" : "normal"}); }`
         : ""
     }
-    ${studio && shadowed ? "studio_visibility = min(studio_visibility, visibility);" : ""}
+    ${shadowedKey ? `// Only the directional share of the soft key follows this shadow.
+    // Direct radiance below already includes its own visibility.
+    if (light.radiance.w == 0.0 && visibility < 1.0) {
+      studio_key -= light.direction.xyz * (saturate(nl) * (1.0 - visibility));
+    }` : ""}
     ${roomLighting ? "let before_window = result;" : ""}
     ${mrtDeferredEligible ? "let before_light = result;\n    " : ""}result += light.radiance.rgb * ${usePennerSss ? "(brdf * nl + f3d_sss_wrapped) * attenuation" : "brdf * (nl * attenuation)"} ${shadowed ? "* visibility" : ""};${usePennerSss ? `
     if (f3d_sss_back_on) {
@@ -1159,7 +1164,7 @@ ${matcap ? "" : `fn illuminate(base: vec3<f32>, position: vec3<f32>, normal: vec
     let rim = max(dot(n, vec3f(0.817, 0.39, -0.425)), 0.0);
     let sky = vec3f(0.045, 0.10, 0.23) * (0.6 + 0.4 * n.y);
     let bounce = vec3f(0.33, 0.135, 0.06) * max(-n.y, 0.0);
-    let fill = sky + bounce + key * vec3f(1.56, 1.13, 0.65) + rim * vec3f(0.70, 1.65, 3.45);
+    let fill = sky + bounce + ${shadowedKey ? "studio_key * " : ""}key * vec3f(1.56, 1.13, 0.65) + rim * vec3f(0.70, 1.65, 3.45);
     let wide = max(abs(vec2f(dot(r, vec3f(0.466, 0.0, 0.885)),
       dot(r, vec3f(0.606, 0.729, -0.319)))) - vec2f(0.41, 0.22), vec2f(0.0));
     let strip = max(abs(vec2f(dot(r, vec3f(0.462, 0.0, 0.887)),
@@ -1177,10 +1182,9 @@ ${matcap ? "" : `fn illuminate(base: vec3<f32>, position: vec3<f32>, normal: vec
     let fresnel = mix(f0, vec3f(1.0 - 0.75 * a), edge * edge * edge * edge * edge);
     let spec = cards + sky + vec3f(0.95, 0.76, 0.58) * (0.5 + 0.5 * r.y) * smoothstep(-0.88, 0.10, r.z) +
       edge * edge * (vec3f(0.45, 1.5, 3.1) * rim + vec3f(1.7, 1.05, 0.58) * key);
-    let visible = ${shadowed ? "0.19 + 0.81 * studio_visibility" : "1.0"};
     let strength = lighting.light_params.z${roomLighting ? " * (1.0 - room.state.w)" : ""};
-    ${environmentCode ? "" : `result = emission + (result - emission) * mix(vec3f(1.0), vec3f(0.24, 0.27, 0.36) * visible, strength);`}
-    result += strength * visible * (base * (1.0 - m) * fill + fresnel * spec)${ambientOcclusion ? " * occlusion" : ""};
+    ${environmentCode ? "" : `result = emission + (result - emission) * mix(vec3f(1.0), vec3f(0.24, 0.27, 0.36), strength);`}
+    result += strength * (base * (1.0 - m) * fill + fresnel * spec)${ambientOcclusion ? " * occlusion" : ""};
   }` : ""}
   return result;
 }
@@ -3705,13 +3709,33 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
         if (visualQuality?.forwardStudio && threeLights && lighting.viewMatrix) {
           // Respect low-key rooms lit only by local lamps and dim skylight.
           // Derive the rig from this frame's uploaded radiance, never mutate scene lights.
-          let daylight = 0;
+          const minimum = 0.08, ramp = 1.2;
+          const shadowedKey = shadow !== null && !spotShadowMode;
+          let daylight = 0, sunR = 0, sunG = 0, sunB = 0;
           for (let i = 0; i < lightWords[4]; i++) {
             const k = 12 + 16 * i;
             if (lightWords[k + 3] === 0 || lightWords[k + 3] >= 3)
               daylight = Math.max(daylight, lightWords[k], lightWords[k + 1], lightWords[k + 2]);
+            if (shadowedKey && lightWords[k + 3] === 0) {
+              sunR += lightWords[k];
+              sunG += lightWords[k + 1];
+              sunB += lightWords[k + 2];
+            }
           }
-          lightWords[6] = lightWords[4] ? Math.min(1, Math.max(0, (daylight - 0.08) / 1.2)) : environment ? 0.12 : 0.6;
+          lightWords[6] = lightWords[4] ? Math.min(1, Math.max(0, (daylight - minimum) / ramp)) : environment ? 0.12 : 0.6;
+          // Directional lights use vector.xyz for their axis. Pack their RGB
+          // share into the unused direction.xyz once per view. A dim sun next
+          // to a bright sky only controls a fraction of the full Studio key.
+          if (shadowedKey && lightWords[6] > 0) {
+            const fullKey = minimum + ramp;
+            for (let i = 0; i < lightWords[4]; i++) {
+              const k = 12 + 16 * i;
+              if (lightWords[k + 3] !== 0) continue;
+              lightWords[k + 4] = lightWords[k] / Math.max(fullKey, sunR);
+              lightWords[k + 5] = lightWords[k + 1] / Math.max(fullKey, sunG);
+              lightWords[k + 6] = lightWords[k + 2] / Math.max(fullKey, sunB);
+            }
+          }
         }
         if (visualQuality !== null && frame.mipLodBias !== undefined) {
           const bias = finite(frame.mipLodBias, "Texture mip-LOD bias");

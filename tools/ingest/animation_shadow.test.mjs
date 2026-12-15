@@ -472,6 +472,45 @@ test("shadow receiver binds depth comparison to only the selected direct light",
   assert.equal(s.disposed, false);
   s.dispose();
 });
+test("Studio keeps a directional shadow local to its share of the soft key", async () => {
+  const d = deviceSpy(), map = await createGpuAnimationShadowMap(d, { width: 8 });
+  const r = await createGpuAnimationRenderer(d, {
+    shadows: true, threeLights: true, indirectLights: true, visualQuality: { forwardStudio: true },
+  });
+  try {
+    const mesh = await r.addMesh(gpu(), { shading: "metallic-roughness" });
+    map.render({ viewProjection: identity(), draws: [] });
+    const rig = colorFrame([mesh], { map });
+    const sun = { type: "directional", color: [1, 0.5, 0], intensity: 2 };
+    const spot = { type: "spot", position: [0, 0, 4], direction: [0, 0, -1], range: 5 };
+    rig.lighting.viewMatrix = identity();
+    rig.lighting.lights = [sun, { type: "directional", color: [1, 1, 1], intensity: 2 },
+      { type: "hemisphere", groundColor: [0.5, 1, 0], intensity: 4 }, spot];
+    const capture = () => {
+      r.render(rig);
+      const draw = d.passes.at(-1).draws[0];
+      const words = new Float32Array(draw.groups.get(1).group.entries[0].resource.buffer.data);
+      return { words, shader: draw.pipeline.fragment.module.code };
+    };
+    const { words, shader } = capture();
+    assert.deepEqual([...words.slice(16, 19)], [0.5, Math.fround(1 / 3), 0]);
+    assert.deepEqual([...words.slice(32, 35)], [0.5, Math.fround(2 / 3), 1]);
+    assert.deepEqual([...words.slice(48, 51)], [2, 4, 0]);
+    assert.deepEqual([...words.slice(64, 68)], [0, 0, -1, 5]);
+    assert.match(shader, /sky \+ bounce \+ studio_key \* key/);
+    assert.doesNotMatch(shader, /studio_visibility|strength \* visible/);
+    rig.lighting.lights.splice(1, 1);
+    sun.intensity = 0.32;
+    assert.deepEqual([...capture().words.slice(16, 19)], [0.25, 0.125, 0]);
+    sun.intensity = 0;
+    assert.deepEqual([...capture().words.slice(16, 19)], [0, 0, 0]);
+    sun.intensity = 2;
+    rig.shadow = null;
+    const off = capture();
+    assert.deepEqual([...off.words.slice(16, 19)], [0, 0, 0]);
+    assert.doesNotMatch(off.shader, /studio_key/);
+  } finally { r.dispose(); map.dispose(); }
+});
 test("all mapped material variants preserve their texture groups alongside shadows", async () => {
   const d = deviceSpy(),
     s = await createGpuAnimationShadowMap(d, { width: 8 }),
