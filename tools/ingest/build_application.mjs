@@ -1547,6 +1547,7 @@ export async function buildApplication(entryPath, outDir, options = {}) {
   const rendererRoute =
     routeForPreset || options.routeWebGPURenderer || options.routeWebGLRenderer
       ? decideRendererRoutes(await getModuleGraph(), resolvedEntryAbs, options.packageRootUrl, {
+          automatic,
           webgpu: routeForPreset || Boolean(options.routeWebGPURenderer),
           webgl: routeForPreset || Boolean(options.routeWebGLRenderer),
         }, moduleSources, documentRoot)
@@ -1994,12 +1995,16 @@ async function prepareShaderLibrary(graph, moduleSources, parity, materialSets, 
  */
 function decideRendererRoutes(graph, entryAbs, packageRootUrl, enabled, moduleSources, documentRoot) {
   let routingGraph = graph;
+  let retainInspectorBundle = false;
   const inspector = enabled.webgpu && inspectorRendererContract(graph);
   if (inspector) {
     const {entry, callers, contract} = inspector;
     const input = moduleSources.read(entry.id);
     if (input.contentHash === entry.content_hash) {
       const facts = analyzeModuleAst(input.code, entry.id, {}, contract).routing_facts;
+      // H1 still spends most of each warm frame rebuilding CPU draw data.
+      // Keep authored bundles on their original backend for automatic builds.
+      retainInspectorBundle = enabled.automatic && facts.constructsBundleGroup;
       callers.set(entry.id, {...entry, routing_facts: facts, routingFacts: facts});
       routingGraph = {...graph, modules: Object.fromEntries(callers)};
     }
@@ -2019,6 +2024,10 @@ function decideRendererRoutes(graph, entryAbs, packageRootUrl, enabled, moduleSo
     sourceSpan: decision.sourceSpan,
   }));
   const fileIds = Object.keys(graph.modules).filter((id) => id.startsWith("file:"));
+  if (retainInspectorBundle && decisions.length === 1 && decisions[0].route === 'general-webgpu') {
+    decisions[0].route = 'exact-backend';
+    decisions[0].reasons = ['inspector-bundle-cost'];
+  }
   const buildFile = (name) => fileIds.filter((id) => new URL(id).pathname.endsWith(`/build/${name}`));
   const candidates = [
     enabled.webgpu && { exportName: "WebGPURenderer", urls: buildFile("three.webgpu.js") },
@@ -2056,6 +2065,7 @@ function decideRendererRoutes(graph, entryAbs, packageRootUrl, enabled, moduleSo
       reason = gl ? "unpinned-three-module" : "unpinned-three-webgpu-module";
     else if (mixed && !grouped) reason = 'mixed-renderer-resource-ownership-unproved';
     else if (sites.length === 0) reason = gl ? "no-webgl-renderer-construction" : "no-webgpu-renderer-construction";
+    else if (sites[0].reasons.includes('inspector-bundle-cost')) reason = 'inspector-bundle-cost';
     else if (!sites.some((d) => d.route === "general-webgpu") ||
         sites.some((d) => d.route !== "general-webgpu" && (gl || !keepSource(d))))
       reason = "construction-site-not-general-webgpu";

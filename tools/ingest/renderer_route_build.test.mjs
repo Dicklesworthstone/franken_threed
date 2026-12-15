@@ -12,6 +12,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { buildApplication as buildSourceApplication, readsGlContextState } from "./build_application.mjs";
 import { decideRendererRoute } from "../compat/route_decider.mjs";
 import { geometryDevice } from "./fixtures/gpu_geometry_device.mjs";
+import { rendererRoutePlugin } from "./bundler.mjs";
 
 const upstreamBuild = path.resolve(process.env.F3D_THREE_ROOT ?? "upstream/three.js", "build");
 const buildApplication = (entry, out, options = {}) => buildSourceApplication(entry, out, {
@@ -634,6 +635,36 @@ export const gl = document.createElement('canvas').getContext('webgl2');`);
   assert.equal(n.rendererRoute.reason, "no-webgpu-renderer-construction");
 });
 
+test('Inspector resolves its pending frame on F3D disposal while other query failures still surface', async t => {
+  const url = pathToFileURL(path.resolve(upstreamBuild, '../examples/jsm/inspector/RendererInspector.js'));
+  const source = fs.readFileSync(url, 'utf8');
+  const plugin = rendererRoutePlugin({targets: [{url: new URL('three.webgpu.js', pathToFileURL(upstreamBuild + '/')).href,
+    exportName: 'WebGPURenderer'}]});
+  assert.equal(plugin.transform(source + '\n// local change', url.href), null);
+  const code = plugin.transform(source, url.href).code
+    .replace("'three/webgpu'", JSON.stringify(pathToFileURL(path.join(upstreamBuild, 'three.webgpu.js')).href))
+    .replace("'three/tsl'", JSON.stringify(pathToFileURL(path.join(upstreamBuild, 'three.tsl.js')).href));
+  const {RendererInspector} = await import('data:text/javascript;base64,' + Buffer.from(code).toString('base64'));
+  const previous = globalThis.requestAnimationFrame;
+  t.after(() => { globalThis.requestAnimationFrame = previous; });
+  let tick;
+  globalThis.requestAnimationFrame = callback => { tick = callback; return 1; };
+  for (const [native, code, cancelled] of [[true, 'THREE_TIMESTAMP_DISPOSED', true],
+    [true, 'F3D_RENDERER_DISPOSED', true], [false, 'THREE_TIMESTAMP_DISPOSED', false], [true, 'INVALID', false]]) {
+    const inspector = new RendererInspector();
+    let reject;
+    const renderer = {isF3DRenderer: native, backend: {hasTimestamp: true},
+      resolveTimestampsAsync: () => new Promise((_, fail) => { reject = fail; })};
+    inspector.setRenderer(renderer);
+    const pending = inspector.resolveTimestamp(), running = tick();
+    renderer._disposed = true;
+    inspector.dispose();
+    reject(Object.assign(new Error(code), {code}));
+    if (cancelled) { await running; await pending; }
+    else await assert.rejects(running, {code});
+  }
+});
+
 test('an emitted application attaches the actual retained RendererInspector and records native draws', async () => {
   const inspectorUrl = pathToFileURL(path.resolve(upstreamBuild, '../examples/jsm/inspector/RendererInspector.js')).href;
   const a = app(`import * as THREE from 'three/webgpu';
@@ -690,13 +721,22 @@ test("the pinned Inspector and its caller share the init-aware constructor in th
   for (const name of ['performance_renderbundle', 'materials_lightmap']) {
     const out = fs.mkdtempSync(path.join(tmpdir(), 'f3d-inspector-route-'));
     const entry = path.resolve(upstreamBuild, '../examples/webgpu_' + name + '.html');
-    const result = await buildApplication(entry, path.join(out, 'out'));
+    const bundled = name === 'performance_renderbundle';
+    if (bundled) {
+      const automatic = await buildApplication(entry, path.join(out, 'automatic'));
+      assert.equal(automatic.rendererRoute.routed, false);
+      assert.ok(automatic.rendererRoute.reason.split(',').includes('inspector-bundle-cost'));
+      assert.deepEqual(automatic.rendererRoute.decisions[0].reasons, ['inspector-bundle-cost']);
+      assert.equal(automatic.rendererRoute.decisions[0].route, 'exact-backend');
+      assert.deepEqual(automatic.rendererRoute.substitutedModules, []);
+    }
+    const result = await buildApplication(entry, path.join(out, 'out'), bundled ? {routeWebGPURenderer: true} : {});
     assert.deepEqual(result.rendererRoute.substitutedModules,
       [pathToFileURL(path.join(upstreamBuild, 'three.webgpu.js')).href]);
     const [decision] = result.rendererRoute.decisions;
     assert.equal(decision.route, 'general-webgpu');
     assert.ok(decision.reasons.includes('inspector-backend-at-construction'));
-    assert.equal(decision.reasons.includes('unresolved-force-webgl'), name === 'performance_renderbundle');
+    assert.equal(decision.reasons.includes('unresolved-force-webgl'), bundled);
     assert.equal(result.chunks.filter(chunk => chunk.fileName.startsWith('f3d-renderer-runtime-')).length, 1);
   }
 });

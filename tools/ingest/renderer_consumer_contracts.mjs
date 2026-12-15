@@ -42,6 +42,27 @@ const BUILDS = new Set([
 ]);
 const BASE_EXPORTS = new Set(['Controls', 'EventDispatcher', 'Renderer', 'CanvasTarget', 'InspectorBase']);
 const RENDERER_INSPECTOR = 'sha256:4252223601805bb32df911328e1626c3161284b5211d95ad399865d880dbeeae';
+
+// r186 starts an async animation-frame callback inside a resolve-only
+// promise. A timestamp map cancelled by disposal otherwise rejects the
+// detached callback and leaves its Inspector waiter pending forever.
+export function adaptInspectorReadback(code) {
+  if (!code.includes('this._resolveTimestampPromise') ||
+      'sha256:' + createHash('sha256').update(code).digest('hex') !== RENDERER_INSPECTOR) return null;
+  const start = code.indexOf('await renderer.resolveTimestampsAsync');
+  const end = code.indexOf('if ( renderer !== this.getRenderer() )', start);
+  if (start < 0 || end < 0) throw new Error('Pinned Inspector timestamp block is missing');
+  return code.slice(0, start) + `try {
+    ${code.slice(start, end)}
+  } catch (error) {
+    if (renderer.isF3DRenderer !== true || !renderer._disposed ||
+        (error?.code !== 'THREE_TIMESTAMP_DISPOSED' && error?.code !== 'F3D_RENDERER_DISPOSED')) throw error;
+    resolve();
+    return;
+  }
+  ` + code.slice(end);
+}
+
 const KTX2_LOADER = 'sha256:3a3233ce3409443076d3414b78832e1405fcfac5ecb34d367365fd0781127d6c';
 const WORKER_POOL = 'sha256:5ac7095fd566bc9ae48376055fd66edf27cb9ebbf9e1269dc206bfd4933ae9eb';
 const KTX_PARSE = 'sha256:f40c491f6c44dde511268121f778a0050e73b1a15fd844c1ae2c78c73213eafc';

@@ -14,6 +14,7 @@ import { rollup } from "rollup";
 
 import { analyzeModuleAst, createDynamicImportClassifier, classifyImportType, moduleUrlAsset, parseModuleSource } from "./ast_analyzer.mjs";
 import { verifiedInspectorExtensionImports } from "./inspector_extension_imports.mjs";
+import { adaptInspectorReadback } from "./renderer_consumer_contracts.mjs";
 import { htmlContextTags, parseHtmlEntries, parseTagAttributes } from "./html_parser.mjs";
 import { normalizeDocumentRoot, resolveDocumentUrl, documentRelativePath, isRootRelativeDocumentUrl } from "./document_urls.mjs";
 import { numericKernelRollupPlugin } from "./numeric_rollup.mjs";
@@ -957,6 +958,8 @@ export function rendererRoutePlugin({ targets, exactSites = [], postprocessingTr
   return {
     name: "f3d-renderer-route",
     transform(code, id) {
+      const inspector = adaptInspectorReadback(code);
+      if (inspector !== null) return {code: inspector, map: null};
       if (passes.has(id)) return {code: transformThreePostProcessing(code, passes.get(id)), map: null};
       if (computations.has(id)) return {code: transformThreeGpuComputation(code, computations.get(id)), map: null};
       const sites = sourceSites.get(id);

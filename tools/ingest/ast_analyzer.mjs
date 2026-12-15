@@ -3435,6 +3435,9 @@ export function analyzeModuleAst(code, moduleUrl, offsets = {}, consumerContract
   const classifyImport = createDynamicImportClassifier(ast, resolveImportedString);
   const inspectorImports = verifiedInspectorExtensionImports(code, ast);
   const rendererResources = analyzeRendererResourceEscapes(ast, offsets, consumerContract);
+  let constructsBundleGroup = false;
+  const bundleConstructors = consumerContract?.inspectorUI && new Set(staticImports.flatMap(edge =>
+    edge.imported_bindings.filter(binding => binding.imported === 'BundleGroup').map(binding => binding.local)));
   walk.ancestor(ast, {
     ImportExpression(node) {
       const classified = inspectorImports.get(node.start) ?? classifyImport(node.source);
@@ -3514,6 +3517,9 @@ export function analyzeModuleAst(code, moduleUrl, offsets = {}, consumerContract
         const names = staticPropertyNames(node.callee);
         if (names?.length === 1) constructorName = names[0];
       }
+      if (bundleConstructors && (constructorName === 'BundleGroup' ||
+          node.callee.type === 'Identifier' && bundleConstructors.has(node.callee.name)))
+        constructsBundleGroup = true;
 
       if (
         [
@@ -3632,6 +3638,7 @@ export function analyzeModuleAst(code, moduleUrl, offsets = {}, consumerContract
   }
 
   const routingFacts = {
+    ...(constructsBundleGroup ? {constructsBundleGroup} : {}),
     has_opaque_gl_escapes: hasOpaqueGLEscapes,
     has_native_context_access: hasNativeContextAccess,
     has_unresolved_context_access: hasUnresolvedContextAccess,

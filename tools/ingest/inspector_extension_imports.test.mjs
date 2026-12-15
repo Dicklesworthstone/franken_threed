@@ -26,6 +26,10 @@ test('the init-aware build contract requires the original Inspector closure and 
     const folder = renderer.inspector.createParameters('Controls');
     folder.add(api, 'enabled').name('Enable').onChange(refresh);`;
   const escapes = extra => analyzeModuleAst(code + extra, entry.id, {}, contract).routing_facts.escapes;
+  const constructsBundle = extra => analyzeModuleAst(code + extra, entry.id, {}, contract).routing_facts.constructsBundleGroup;
+  assert.equal(constructsBundle("import {BundleGroup as SetOfMeshes} from 'three/webgpu'; new SetOfMeshes();"), true);
+  assert.equal(constructsBundle("new THREE['BundleGroup']()"), true);
+  assert.equal(constructsBundle("// new THREE.BundleGroup()"), undefined);
   assert.deepEqual(escapes(''), []);
   for (const extra of [
     'plugin(renderer);', 'plugin(folder);', 'plugin(renderer.inspector);',
