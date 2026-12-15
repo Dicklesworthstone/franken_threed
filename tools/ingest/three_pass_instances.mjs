@@ -221,7 +221,7 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
         const selectedGeometry = candidates.get(source).geometry;
         if (!shapes.has(selectedGeometry)) {
           const shape = geometry.inspect(selectedGeometry, maxValues - geometryValues);
-          shape.uploads = new Set(shape.attributes.map(([, entry]) => entry.owner));
+          shape.uploadIndex = false;
           shapes.set(selectedGeometry, shape); geometryValues += shape.values;
         }
         const shape = shapes.get(selectedGeometry), materials = frame.objects.get(source);
@@ -245,7 +245,7 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
             const end = Math.min(shape.drawRange.start + shape.drawRange.count,
               group ? group.start + group.count : Infinity, shape.index.count);
             rangeOk = end >= start && Number.isFinite(end - start);
-            if (rangeOk) shape.uploads.add(shape.index.owner);
+            if (rangeOk) shape.uploadIndex = true;
           }
           if (wireframe || rangeOk) {
             if (Array.isArray(materials)) {
@@ -264,10 +264,18 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
       // object's already-supported pose and membership capture still applies.
       shapes.clear(); selectedMaterials.clear(); geometryValues = 0;
     }
-    // Count each shared geometry storage once per accepted use. Instance
-    // packets above also reserve hidden streams, matching their prior contract.
-    const geometryStreams = new Set([...shapes.values()].flatMap(shape => [...shape.uploads]));
-    for (const owner of geometryStreams) { bytes += owner.array.byteLength; streams.add(owner); }
+    // Collect in shape order, with each selected index after its attributes.
+    // A geometry owner shared with an instance still needs its geometry charge.
+    const geometryStreams = streams.size ? new Set() : streams;
+    for (const shape of shapes.values()) {
+      const attributes = shape.attributes;
+      for (let i = 0; i < attributes.length; i++) geometryStreams.add(attributes[i][1].owner);
+      if (shape.uploadIndex) geometryStreams.add(shape.index.owner);
+    }
+    for (const owner of geometryStreams) {
+      bytes += owner.array.byteLength;
+      if (geometryStreams !== streams) streams.add(owner);
+    }
     for (const shape of shapes.values()) bytes += (shape.edgePlan?.bytes ?? 0) + (shape.morphSelected ? shape.morphBytes : 0);
     for (const texture of morphTextures) { bytes += texture.image.data.byteLength; deformationValues += texture.image.data.length; }
     if (morphTextures.size && typeof captureTexture !== 'function') return refuse('Instance morph captures require the shared sampled-texture owner');
