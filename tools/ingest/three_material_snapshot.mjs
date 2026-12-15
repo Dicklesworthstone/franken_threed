@@ -75,8 +75,13 @@ const mapSize = Object.getOwnPropertyDescriptor(mapPrototype, 'size').get;
 const selectorArray = (array, limit) => {
   if (!Array.isArray(array) || Object.getPrototypeOf(array) !== Array.prototype) return null;
   const descriptors = Object.getOwnPropertyDescriptors(array);
-  if (descriptors.length.value > limit) fail('LIMIT', 'Material selection array capacity exceeded');
-  if (Reflect.ownKeys(descriptors).some(key => typeof key !== 'string' || key !== 'length' &&
+  const length = descriptors.length;
+  if (length.value > limit) fail('LIMIT', 'Material selection array capacity exceeded');
+  const keys = Reflect.ownKeys(descriptors);
+  // Every array has a non-configurable length. After all source traps, a
+  // length-only, writable empty selector already has the shape of a fresh [].
+  if (keys.length === 1 && length.value === 0 && length.writable && !('get' in length) && !('set' in length)) return [];
+  if (keys.some(key => typeof key !== 'string' || key !== 'length' &&
       (!/^(0|[1-9][0-9]*)$/.test(key) || Number(key) >= 4294967295)) ||
       Object.values(descriptors).some(descriptor => !Object.hasOwn(descriptor, 'value'))) return null;
   return Object.defineProperties([], descriptors);
