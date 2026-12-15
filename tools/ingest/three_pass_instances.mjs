@@ -333,8 +333,9 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
     for (const [source, shape] of shapes) geometryPackets.set(source, geometry.capture(shape, accepted));
     const deformations = new Set();
     for (const [source, candidate] of candidates) {
-      const state = privateObject(source, candidate.instanced, candidate.skinned), view = state.view, active = colorSelected.has(source), captured = [];
-      for (const key of candidate.instanced ? ['instanceMatrix', 'instanceColor'] : []) {
+      const state = privateObject(source, candidate.instanced, candidate.skinned), view = state.view, active = colorSelected.has(source);
+      const captured = candidate.instanced ? [] : null;
+      if (captured) for (const key of ['instanceMatrix', 'instanceColor']) {
         const attribute = source[key];
         if (!attribute) { captured.push([key, null, null]); continue; }
         state.attributes.add(attribute);
@@ -411,7 +412,7 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
           }
           view.matrixWorld.copy(packet.matrixWorld); view.boundingSphere = packet.boundingSphere;
           view.castShadow = packet.castShadow; view.receiveShadow = packet.receiveShadow;
-          for (const [key, attribute, array] of packet.captured) {
+          if (packet.captured) for (const [key, attribute, array] of packet.captured) {
             view[key] = attribute;
             if (attribute && attribute.array !== array) {
               attribute.array = array; attribute.count = array.length / attribute.itemSize; attribute.needsUpdate = true;
