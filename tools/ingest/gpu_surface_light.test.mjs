@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {createSurfaceLight,createFixtureCapture,selectFixtures,isRoomProp,roomCandidate} from './gpu_surface_light.mjs';
 import {createThreePassInstances} from './three_pass_instances.mjs';
+import {createGpuBufferGeometry,createGpuInstanceAttributes,bufferGeometrySnapshot,instanceAttributesSnapshot} from './gpu_buffer_geometry.mjs';
+import {geometryDevice} from './fixtures/gpu_geometry_device.mjs';
 import {captureThreeMaterialState} from './three_material_snapshot.mjs';
 import * as THREE from '../../upstream/three.js/build/three.core.js';
 
@@ -62,6 +64,47 @@ test('a BackSide room with six emissive boxes retains all faces under the bounde
   assert.equal(roomCandidate(scene),null);
   owner.update(scene.children,[]);
   assert.equal(owner.diagnostics.charts,0);
+});
+
+test('contact boxes follow published positions, topology, transforms and draw coverage',t=>{
+  const {scene,wall}=interior(THREE);
+  wall.material.emissive.set(0xffffff);
+  const device=geometryDevice(), owner=createSurfaceLight(device);
+  const g=new THREE.BoxGeometry(2,3,4), m=new THREE.MeshStandardMaterial();
+  const props=new THREE.InstancedMesh(g,m,2);
+  const gpu=createGpuBufferGeometry(device,g), instances=createGpuInstanceAttributes(device,props);
+  t.after(()=>{gpu.dispose();instances.dispose();});
+  function collect(count=36){
+    gpu.update();
+    instances.update();
+    owner.update(scene.children,[]);
+    const source=instanceAttributesSnapshot(instances,device);
+    owner.collect({instanceCount:source.instanceCount,first:0,count},props,
+      bufferGeometrySnapshot(gpu,device),props.matrixWorld.elements,null,source);
+    return owner.diagnostics.boxCount;
+  }
+  assert.equal(collect(),2);
+  assert.equal(collect(33),0);
+  m.transparent=true;
+  assert.equal(collect(),0);
+  m.transparent=false;
+  props.scale.x=-1;props.updateMatrixWorld();
+  assert.equal(collect(),2);
+  props.instanceMatrix.array[4]=0.5;
+  assert.equal(collect(),2,'unpublished shear has no effect');
+  props.instanceMatrix.needsUpdate=true;
+  assert.equal(collect(),1);
+  const position=g.attributes.position, x=position.getX(1);
+  position.setX(1,x+1);
+  assert.equal(collect(),1);
+  position.needsUpdate=true;
+  assert.equal(collect(),0);
+  position.setX(1,x);position.needsUpdate=true;
+  assert.equal(collect(),1);
+  g.index.setX(1,0);
+  assert.equal(collect(),1);
+  g.index.needsUpdate=true;
+  assert.equal(collect(),0);
 });
 
 test('fixture rays skip only empty space and recheck moving or transparent panels',()=>{

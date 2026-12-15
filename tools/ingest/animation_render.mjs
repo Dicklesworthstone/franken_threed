@@ -4020,7 +4020,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
             `${lightingVariant(record.variant, Boolean(projected), Boolean(ambient))}/${record.alphaMode === "BLEND"}:${record.doubleSided ? (record.lit && determinant < 0 ? "none-cw" : "none") : determinant < 0 ? "cw" : "ccw"}`,
           ),
         });
-        surfaceLight?.collect?.(command, input.source?.object, geometry, world, rgba);
+        surfaceLight?.collect?.(command, input.source?.object, geometry, world, rgba, instances);
         if (motionPipelines?.has(command.pipeline)) {
           if (record.surfaceBuffer) command.vertexBuffers.push(record.surfaceBuffer);
           command.vertexBuffers.push(input.motionClip?.buffer ?? instances?.vertexBuffers[0] ?? gpu.vertexBuffer);

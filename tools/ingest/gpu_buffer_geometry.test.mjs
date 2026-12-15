@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {pathToFileURL} from 'node:url';
 import path from 'node:path';
-import {createGpuBufferGeometry,createGpuResidencyAccount,bufferGeometrySnapshot} from './gpu_buffer_geometry.mjs';
+import {createGpuBufferGeometry,createGpuResidencyAccount,bufferGeometrySnapshot,createGpuInstanceAttributes,instanceAttributesSnapshot} from './gpu_buffer_geometry.mjs';
 import {geometryDevice} from './fixtures/gpu_geometry_device.mjs';
 import {createWebGLInstanceHistory} from './webgl_instance_history.mjs';
 const root = process.env.F3D_THREE_ROOT ?? path.resolve('upstream/three.js');
@@ -427,6 +427,32 @@ test('admission budgets and invalid late attributes have no upload side effects'
   g.deleteAttribute('normal');gpu.update();assert.equal(new Float32Array(gpu.vertexBuffer.data)[0],3);
   p.addUpdateRange(8,2);p.needsUpdate=true;
   assert.throws(()=>gpu.update(),{code:'GEOMETRY_GPU_SHAPE'});assert.equal(gpu.failed,false);gpu.dispose();
+});
+
+test('spatial queries copy resident instance matrices, preserving partial writes and retirement',async t=>{
+  const {InstancedMesh,MeshStandardMaterial}=await import(pathToFileURL(path.join(root,'build/three.core.js')));
+  const d=geometryDevice(), object=new InstancedMesh(geometry(),new MeshStandardMaterial(),2);
+  const gpu=createGpuInstanceAttributes(d,object), attribute=object.instanceMatrix;
+  t.after(()=>gpu.dispose());
+  const values=new Float32Array(32);
+  const read=()=>instanceAttributesSnapshot(gpu,d).copyPrimaryFloats(values);
+  attribute.array[12]=5;
+  attribute.array[28]=9;
+  gpu.update();
+  assert.ok(read());
+  assert.deepEqual([values[12],values[28]],[0,0]);
+  attribute.addUpdateRange(28,1);
+  attribute.needsUpdate=true;
+  gpu.update();
+  assert.ok(read());
+  assert.deepEqual([values[12],values[28]],[0,9]);
+  values[28]=0;
+  assert.ok(read());
+  assert.equal(values[28],9);
+  const snapshot=instanceAttributesSnapshot(gpu,d);
+  assert.equal(snapshot.copyPrimaryFloats(new Float32Array(33)),false);
+  gpu.release();
+  assert.equal(snapshot.copyPrimaryFloats(values),false);
 });
 
 test('draw ranges are read at consumption time without uploading CPU arrays',()=>{

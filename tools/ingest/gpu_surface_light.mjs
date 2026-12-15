@@ -8,6 +8,7 @@ const SUN_GRID=256, SUN_BYTES=SUN_GRID*SUN_GRID*8;
 const WATER_GRID=128, ATLAS=512;
 const STRIP=2*(WATER_GRID+1)+2;
 const WAKES=4;
+const BOX_LIMIT=8;
 const common = /* wgsl */ `
 struct Panel {
   center: vec4f, // w = number of faces belonging to the object
@@ -20,6 +21,7 @@ struct Panel {
 struct LightCell { sky: vec4f, bounce: vec4f, lamp: vec4f }
 struct Prop { world:mat4x4f, color:vec4f }
 struct Emitter { hit:vec4f, normal:vec4f, radiance:vec4f }
+struct ContactBox { center:vec4f, x:vec4f, y:vec4f, z:vec4f }
 struct Room {
   state: vec4f, // chart count, previous samples, ray bias, transport weight
   sun: vec4f, sunlight: vec4f, sky: vec4f, // sky.w bits: refresh lamps, sample area lights
@@ -35,6 +37,7 @@ struct Room {
   panelAxes: array<vec4f,384>,
   optics: vec4f, // water chart + 1, time, moving shadow enabled, focal depth
   waves: array<vec4f,${WAKES}>, // impact point, time and radius in surface coordinates
+  boxCount: vec4f, boxes: array<ContactBox,${BOX_LIMIT}>,
   // Projected, tinted intervals. One dummy entry for rooms without glazing.
   columns: array<vec2u>,
 }
@@ -925,6 +928,26 @@ fn beam(x:vec3f,v:vec3f,depth:f32) -> vec3f {
   }
   return haze*room.lampColor.rgb*(0.00085*stepAngle/r);
 }
+// The lightmap is too coarse for a narrow gap between a prop and a wall.
+// Evaluate the gap in the box frame so silhouettes stay attached in motion.
+fn box_contact(x:vec3f,n:vec3f) -> f32 {
+  var blocked=0.0;
+  for(var i=0u;i<u32(room.boxCount.x);i++){
+    let b=room.boxes[i];
+    let d=b.center.xyz-x;
+    if(dot(d,d)>b.center.w){continue;}
+    let axes=mat3x3f(b.x.xyz,b.y.xyz,b.z.xyz);
+    let size=vec3f(b.x.w,b.y.w,b.z.w);
+    // A plane tangent to its own box has no volume above the horizon.
+    let h=dot(d,n)+dot(abs(n*axes),size);
+    if(h<=room.state.z){continue;}
+    let gap=length(max(abs(d*axes)-size,vec3f(0)));
+    let reach=min(h,min(size.x,min(size.y,size.z)));
+    let weight=max(0.0,1.0-gap/reach);
+    blocked=max(blocked,weight*weight);
+  }
+  return 1.0-0.76*blocked;
+}
 fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f0:vec3f,lit:vec3f,depth:f32) -> vec3f {
   let origin=x+n*room.state.z;
   var indirect:vec3f;
@@ -1023,6 +1046,7 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
     }`:""}
   }
   ${water?`if(!waterFace){indirect+=pool_return(x,n)*0.31830989;}`:""}
+  if(room.boxCount.x>0.0){indirect*=box_contact(x,n);}
   var rgb=tint*(lit+base*(1.0-metal)*indirect*(1.0-f0));
   let blur=smoothstep(0.12,0.52,finish);
   let d=reflect(-v,reflectedN);
@@ -1591,6 +1615,48 @@ function pointPatches(words,count,light,out) {
   return used;
 }
 
+// r186 BoxGeometry lays out four corners per face. Each bit chooses the
+// first or opposite endpoint along one local axis. Verify the uploaded shape
+// and all six quads before treating an indexed draw as a solid blocker.
+const BOX_CORNERS=[7,6,5,4,2,3,0,1,2,6,3,7,1,5,0,4,3,7,1,5,6,2,4,0];
+const BOX_FACE=[0,2,1,2,3,1];
+function boxShape(g,xyz){
+  if(g?.vertexCount!==24 || g.indexCount!==36 || !g.readIndex || !g.copyPrimaryFloats?.(xyz))return false;
+  for(let i=0;i<36;i++)if(g.readIndex(i)!==4*Math.floor(i/6)+BOX_FACE[i%6])return false;
+  for(let i=0;i<24;i++)for(let j=0;j<3;j++)
+    if(xyz[3*i+j]!==xyz[(BOX_CORNERS[i]&(4>>j)?0:18)+j])return false;
+  return true;
+}
+
+function packBox(words,at,world,m,base,xyz){
+  if(m[base+3]!==0 || m[base+7]!==0 || m[base+11]!==0 || m[base+15]!==1)return false;
+  for(let i=0;i<3;i++){
+    words[at+i]=world[12+i]+world[i]*m[base+12]+world[i+4]*m[base+13]+world[i+8]*m[base+14];
+  }
+  let radius2=0,minHalf=Infinity;
+  for(let j=0;j<3;j++){
+    const col=base+4*j, offset=at+4+4*j;
+    for(let i=0;i<3;i++){
+      const v=world[i]*m[col]+world[4+i]*m[col+1]+world[8+i]*m[col+2];
+      words[offset+i]=v;
+      words[at+i]+=v*(xyz[j]+xyz[18+j])*0.5;
+    }
+    const length=Math.hypot(words[offset],words[offset+1],words[offset+2]);
+    const half=length*Math.abs(xyz[j]-xyz[18+j])*0.5;
+    if(!(half>1e-6 && half<1e7))return false;
+    for(let i=0;i<3;i++)words[offset+i]/=length;
+    for(let axis=at+4;axis<offset;axis+=4){
+      const cosine=words[axis]*words[offset]+words[axis+1]*words[offset+1]+words[axis+2]*words[offset+2];
+      if(Math.abs(cosine)>1e-5)return false; // shear
+    }
+    words[offset+3]=half;
+    radius2+=half*half;
+    minHalf=Math.min(minHalf,half);
+  }
+  words[at+3]=(Math.sqrt(radius2)+minHalf)**2;
+  return Number.isFinite(words[at]+words[at+1]+words[at+2]);
+}
+
 // One resident buffer per participating scene. A settled, camera-only frame
 // neither dispatches the baker nor uploads the lightmaps.
 export function createSurfaceLight(device,{glossy=false,glazing=false,water=false,propShadows=false,large=false}={}) {
@@ -1606,7 +1672,25 @@ export function createSurfaceLight(device,{glossy=false,glazing=false,water=fals
   const layoutCode=`const ROOM_PANELS=${capacity}u; const ROOM_CELLS=${cells}u;\n`;
   const mirror=glossy||propShadows?createPropViews(device,glossy,propShadows,layoutCode,baseBytes):null;
   const optics=new Float32Array(4+4*WAKES), uploaded=optics.slice();
-  const bufferBytes=BYTES+optics.byteLength+(glazing?SUN_BYTES:16);
+  const boxOffset=BYTES+optics.byteLength;
+  const boxes=new Float32Array(4+16*BOX_LIMIT), lastBoxes=boxes.slice();
+  const bufferBytes=boxOffset+boxes.byteLength+(glazing?SUN_BYTES:16);
+  const positions=new Float32Array(72), matrices=[];
+  let boxUploads=0;
+  function collect(cmd,o,g,world,rgba,instances){
+    if(!instances){
+      if(mirror && !ids.has(o))mirror.collect(cmd,o,g,world,rgba);
+      return;
+    }
+    const n=cmd.instanceCount, m=o?.material;
+    if(!hasEmission || !(n>0 && n+boxes[0]<=BOX_LIMIT) || cmd.count!==36 || cmd.first!==0 ||
+       !m || Array.isArray(m) || m.transparent || m.transmission || m.wireframe || m.alphaTest || m.displacementMap ||
+       m.colorWrite===false || m.clippingPlanes?.length || cmd.record?.blended || cmd.record?.alphaTest ||
+       !boxShape(g,positions))return;
+    const poses=matrices[n]??=new Float32Array(16*n);
+    if(!instances.copyPrimaryFloats?.(poses))return;
+    for(let i=0;i<n;i++)if(packBox(boxes,4+16*boxes[0],world,poses,i*16,positions))boxes[0]++;
+  }
   const contacts=new Map();
   let wakeCount=0, waterSource=null, stepId=0;
   function disturb(meshes,at,size){
@@ -1682,6 +1766,7 @@ export function createSurfaceLight(device,{glossy=false,glazing=false,water=fals
     return faces?.length===1 && faces[0].n[1]>0.9999;
   }
   function update(meshes,lights,eye,point,time,roomPanels) {
+    boxes[0]=0;
     next.fill(0);
     ids.clear();
     count=0;
@@ -1875,6 +1960,15 @@ export function createSurfaceLight(device,{glossy=false,glazing=false,water=fals
   }
 
   function encode(encoder) {
+    // Visibility and instance poses can change after illumination settles.
+    // Only publish the active prefix, including a transition to zero.
+    const length=4+boxes[0]*16;
+    for(let i=0;i<length;i++)if(boxes[i]!==lastBoxes[i]){
+      device.queue.writeBuffer(buffer,boxOffset,boxes,0,length);
+      lastBoxes.set(boxes);
+      boxUploads++;
+      break;
+    }
     const relight=dirty||lampDirty;
     if(!relight && (samples>=budget || !count)){encodeViews(encoder,false);return;}
     const accumulate=samples<budget;
@@ -1948,7 +2042,7 @@ export function createSurfaceLight(device,{glossy=false,glazing=false,water=fals
     fragment:group=>layoutCode+fragment(group,glossy,glazing,water,propShadows), chart:object=>ids.get(object)??-1,
     acceptsHidden:mirror?o=>count>0 && !ids.has(o) && isRoomProp(o):null,
     get patches(){return patchCount?patches:null;},
-    collect:mirror?(cmd,o,g,world,rgba)=>{if(!ids.has(o))mirror.collect(cmd,o,g,world,rgba);}:null,
+    collect,
     layouts:[{binding:12,visibility:2,buffer:{type:'read-only-storage',minBindingSize:bufferBytes}},
       ...(glossy?[{binding:13,visibility:2,texture:{}},{binding:14,visibility:2,sampler:{}}]:[]),
       ...(propShadows?[{binding:15,visibility:2,texture:{sampleType:'depth'}},
@@ -1961,7 +2055,7 @@ export function createSurfaceLight(device,{glossy=false,glazing=false,water=fals
         size:[ATLAS,ATLAS],usage:16|4|1}),ATLAS*ATLAS*8).createView();
       return [{binding:12,resource:{buffer}},...(mirror?.allocate(remember)??[]),...(water?[{binding:16,resource:flux}]:[])];
     },
-    get diagnostics(){return {charts:count,samples,budget:buffer?budget:0,frames,uploads,bytes:buffer?this.bytes:0,
+    get diagnostics(){return {charts:count,samples,budget:buffer?budget:0,frames,uploads,boxCount:boxes[0],boxUploads,bytes:buffer?this.bytes:0,
       probes:buffer&&count?64:0,reflectionLobes:samples?384:0,pointPatches:patchCount,beamUpdates,sunUpdates,waterFrames,wakeCount,mirror:mirror?.stats??null};},
   };
 }

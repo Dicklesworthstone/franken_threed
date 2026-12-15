@@ -699,8 +699,24 @@ function createResidency(device, geometry, {
       // A CPU upload callback may have retired an earlier shared stream.
       for (const borrowed of shared) borrowed.assertCurrent();
       retireReplaced(shape.owners);
+      // Small spatial queries need the exact stream consumed by this draw.
+      // Do not expose the shadow or read an author's pending edits. Restrict
+      // the copy to a packed position or instance matrix at binding zero.
+      const primary = shape.streams[0], first = primary?.attributes?.[0];
+      const packed = !shared.length && !indexRecord?.shadowStale && (
+        registry === states && primary?.stride === 3 && first?.shaderLocation === 0 && first.format === 'float32x3' && !first.offset ||
+        registry === instanceStates && primary?.stride === 16 && first?.shaderLocation === 5);
       current = Object.freeze({
         assertCurrent() { for (const borrowed of shared) borrowed.assertCurrent(); },
+        copyPrimaryFloats: packed ? destination => {
+          const record = records.get(primary.owner);
+          if (!record || record.buffer !== vertexBuffers[0] || record.shadowStale || record.conversion ||
+              record.elementType !== Float32Array || !(destination instanceof Float32Array) ||
+              destination.byteLength > record.logicalBytes || indexRecord?.shadowStale ||
+              (indexRecord && records.get(shape.indexOwner) !== indexRecord)) return false;
+          Float32Array.prototype.set.call(destination, new Float32Array(record.shadow.buffer, 0, destination.length));
+          return true;
+        } : null,
         shared: Object.freeze(shared),
         get indexRevision() { return indexRecord?.revision ?? 0; },
         get corners() {
