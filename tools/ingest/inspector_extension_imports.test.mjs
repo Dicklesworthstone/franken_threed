@@ -6,6 +6,7 @@ import {fileURLToPath, pathToFileURL} from 'node:url';
 import test from 'node:test';
 import {analyzeModuleAst} from './ast_analyzer.mjs';
 import {buildModuleGraph} from './module_graph.mjs';
+import {inspectorRendererContract} from './renderer_consumer_contracts.mjs';
 import {buildApplication} from './build_application.mjs';
 import {packHtml} from './pack_html.mjs';
 
@@ -13,6 +14,37 @@ const upstream = new URL('../../upstream/three.js/', import.meta.url);
 const settingsUrl = new URL('examples/jsm/inspector/tabs/Settings.js', upstream);
 const settings = fs.readFileSync(settingsUrl, 'utf8');
 const extensions = ['../extensions/color-grading/ColorGrading.js', '../extensions/tsl-graph/TSLGraphEditor.js'];
+
+test('the init-aware build contract requires the original Inspector closure and confined parameters', async () => {
+  const graph = await buildModuleGraph(fileURLToPath(new URL('examples/webgpu_performance_renderbundle.html', upstream)));
+  const {contract, entry} = inspectorRendererContract(graph);
+  const code = `import * as THREE from 'three/webgpu';
+    import { Inspector } from 'three/addons/inspector/Inspector.js';
+    import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+    const renderer = new THREE.WebGPURenderer({forceWebGL: choice});
+    renderer.inspector = new Inspector();
+    const folder = renderer.inspector.createParameters('Controls');
+    folder.add(api, 'enabled').name('Enable').onChange(refresh);`;
+  const escapes = extra => analyzeModuleAst(code + extra, entry.id, {}, contract).routing_facts.escapes;
+  assert.deepEqual(escapes(''), []);
+  for (const extra of [
+    'plugin(renderer);', 'plugin(folder);', 'plugin(renderer.inspector);',
+    'folder.parameters.inspector.settings.extensions = {};', 'renderer.inspector = other;',
+    'renderer.inspector.settings.extensions = {};', 'renderer.inspector.getRenderer().backend;',
+    'renderer.compute(kernel);', 'THREE.WebGPURenderer.prototype.init = plugin;',
+  ]) assert.ok(escapes(extra).length, extra);
+  const settings = graph.modules[settingsUrl.href];
+  assert.equal(settings.dynamic_imports[0].claims_closure, false);
+  const change = (id, fields) => inspectorRendererContract({...graph, modules: {...graph.modules,
+    [id]: {...graph.modules[id], ...fields}}});
+  for (const id of settings.dynamic_imports[0].resolved_ids)
+    assert.equal(change(id, {content_hash: 'local edit'}), null);
+  assert.equal(change(settings.id, {static_imports: settings.static_imports.map(edge =>
+    edge.specifier === 'three/webgpu' ? {...edge, resolved_id: entry.id} : edge)}), null);
+  assert.equal(change(entry.id, {static_imports: [...entry.static_imports,
+    {resolved_id: settings.id, imported_bindings: []}]}), null);
+  assert.equal(inspectorRendererContract({...graph, external_modules: ['external']}), null);
+});
 
 test('exact Inspector source discovers its registry at any filename without claiming runtime closure', () => {
   const [request] = analyzeModuleAst(settings, 'file:///renamed/navigation.mjs').dynamicImports;

@@ -10,6 +10,7 @@
  * names alone never establish this contract. Build hashes are also recorded in
  * evidence/01.1/build_sha256.txt; the addon hash is from the pinned source tree.
  */
+import {createHash} from 'node:crypto';
 import {verifiedPostProcessingSources} from './postprocessing_contracts.mjs';
 import {verifiedGpuComputationSources} from './gpu_computation_contracts.mjs';
 
@@ -77,6 +78,70 @@ const CSS2D_RENDERER = 'sha256:256abfc6ae1aa20eb83c10d7a0e26534527df65872e4d52da
 const CSS3D_RENDERER = 'sha256:cd1f6bfaff0e2efa8a95b8cca6e96b0eea957d6a6057d875de8bab720b49057b';
 const LIL_GUI = 'sha256:5e31e7fc4d3a1268550b948463eabe06c7a6c03c158ccb99c78616d2c9682518';
 const TSL = 'sha256:6e6b92d8ce467818944f73815a96abadc6392fb34de577d479a23810b6aeeed0';
+
+// r186 Inspector, including both lazy tabs. Number the nodes in import order
+// so a relocated tree verifies, while a redirected dependency, second copy
+// of Three, changed prototype hook or replacement extension does not.
+const INSPECTOR_UI = 'sha256:ad63105e97f6f3f746632588036645ea6ada233cdc2d0758ffbb015599a9d4f1';
+const INSPECTOR_TREE = 'f4dbb2ca75896988c04db1076d07e685693be177ad3c43e387e5a39aea8ff502';
+function inspectorTree(modules, root) {
+  const ids = new Map([[root, 0]]), rows = [];
+  function index(id) {
+    if (!ids.has(id)) ids.set(id, ids.size);
+    return ids.get(id);
+  }
+  for (const id of ids.keys()) {
+    const mod = modules.get(id);
+    if (!mod || mod.analysis_complete === false || mod.module_type !== 'javascript') return null;
+    rows.push([mod.content_hash, mod.static_imports.map(edge => index(edge.resolved_id)),
+      mod.dynamic_imports.map(edge => edge.resolved_ids?.map(index))]);
+  }
+  return {ids, digest: createHash('sha256').update(JSON.stringify(rows)).digest('hex')};
+}
+
+// Only the build which installs the init-aware constructor may use this
+// boundary. Keep the original dynamic-import and prototype facts intact.
+export function inspectorRendererContract(graph) {
+  if (graph.root_entries.length !== 1 || graph.external_modules.length) return null;
+  const entry = graph.modules[graph.root_entries[0]];
+  if (entry?.renderer_construction_sites.length !== 1 || entry.analysis_complete === false ||
+      entry.renderer_construction_sites[0].constructor_name !== 'WebGPURenderer' ||
+      entry.dynamic_imports.length || entry.static_exports.length) return null;
+  const imports = entry.static_imports;
+  const ui = imports.find(edge => graph.modules[edge.resolved_id]?.content_hash === INSPECTOR_UI);
+  if (!ui) return null;
+  const modules = new Map(Object.entries(graph.modules));
+  const tree = inspectorTree(modules, ui.resolved_id);
+  if (tree?.digest !== INSPECTOR_TREE) return null;
+  const shared = new Set([CORE, WEBGPU, TSL]);
+  const callers = new Map([[entry.id, entry]]);
+  for (const [id, mod] of modules) {
+    if (tree.ids.has(id)) {
+      if (shared.has(mod.content_hash)) callers.set(id, mod);
+    } else if (id !== entry.id) {
+      if (mod.content_hash !== ORBIT || mod.static_imports.length !== 1 ||
+          modules.get(mod.static_imports[0].resolved_id)?.content_hash !== WEBGPU ||
+          !tree.ids.has(mod.static_imports[0].resolved_id)) return null;
+      callers.set(id, mod);
+    }
+  }
+  // No other way to reach Settings, mutate its extension records or pass
+  // an arbitrary namespace into the retained graph loader.
+  const names = [];
+  for (const edge of imports) {
+    if (edge.resolved_id === ui.resolved_id) {
+      for (const binding of edge.imported_bindings) {
+        if (binding.imported !== 'Inspector') return null;
+        names.push(binding.local);
+      }
+    } else if (!callers.has(edge.resolved_id)) return null;
+  }
+  const contract = verifiedRendererConsumerContracts(callers).get(entry.id);
+  if (!names.length || !contract) return null;
+  for (const name of names) contract.bindings.set(name, 'renderer-inspector');
+  return {entry, callers, contract: {...contract, inspectors: true, inspectorUI: true}};
+}
+
 export const RENDER_PIPELINE_EXPORTS = new Set(['RenderPipeline', 'DirectRenderPipeline', 'PostProcessing']);
 export const PMREM_EXPORTS = new Set(['PMREMGenerator']);
 export const CUBE_CAMERA_EXPORTS = new Set(['CubeCamera']);

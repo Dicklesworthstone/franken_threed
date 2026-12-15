@@ -35,7 +35,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import * as acorn from "acorn";
 import * as walk from "acorn-walk";
-import { classifyDynamicImportArgument, classifyImportType, createDynamicImportClassifier, moduleUrlAsset, parseModuleSource } from "./ast_analyzer.mjs";
+import { analyzeModuleAst, classifyDynamicImportArgument, classifyImportType, createDynamicImportClassifier, moduleUrlAsset, parseModuleSource } from "./ast_analyzer.mjs";
 import { verifiedInspectorExtensionImports } from "./inspector_extension_imports.mjs";
 import { bundleWithRollup } from "./bundler.mjs";
 import {
@@ -48,7 +48,7 @@ import {
 import { normalizeSpecifierKey, resolveModuleSpecifier, urlToFilePath, withCanonicalPackageRoot } from "./resolver.mjs";
 import { buildModuleGraph } from "./module_graph.mjs";
 import { numericRuntimeModules } from "./marching_cubes_rollup.mjs";
-import { hasOnlyControlVectorTransforms } from "./renderer_consumer_contracts.mjs";
+import { hasOnlyControlVectorTransforms, inspectorRendererContract } from "./renderer_consumer_contracts.mjs";
 import { IngestionParseError } from "./types.mjs";
 import { moduleSourcesFor } from "./module_sources.mjs";
 import { assertUnbundledModule, commonjsFormat } from "./commonjs_modules.mjs";
@@ -1993,7 +1993,18 @@ async function prepareShaderLibrary(graph, moduleSources, parity, materialSets, 
  * unchanged, with the reason recorded.
  */
 function decideRendererRoutes(graph, entryAbs, packageRootUrl, enabled, moduleSources, documentRoot) {
-  let decisions = evaluateGraphRoutes(graph, decideRendererRoute, {
+  let routingGraph = graph;
+  const inspector = enabled.webgpu && inspectorRendererContract(graph);
+  if (inspector) {
+    const {entry, callers, contract} = inspector;
+    const input = moduleSources.read(entry.id);
+    if (input.contentHash === entry.content_hash) {
+      const facts = analyzeModuleAst(input.code, entry.id, {}, contract).routing_facts;
+      callers.set(entry.id, {...entry, routing_facts: facts, routingFacts: facts});
+      routingGraph = {...graph, modules: Object.fromEntries(callers)};
+    }
+  }
+  let decisions = evaluateGraphRoutes(routingGraph, decideRendererRoute, {
     packageRootUrl,
     requireConstructionSite: true,
     generalWebGPUAvailable: enabled.webgpu,
@@ -2003,7 +2014,8 @@ function decideRendererRoutes(graph, entryAbs, packageRootUrl, enabled, moduleSo
     moduleId,
     constructorName,
     route: decision.route,
-    reasons: [...decision.reasons],
+    reasons: routingGraph !== graph && decision.route === 'general-webgpu'
+      ? [...decision.reasons, 'inspector-backend-at-construction'] : [...decision.reasons],
     sourceSpan: decision.sourceSpan,
   }));
   const fileIds = Object.keys(graph.modules).filter((id) => id.startsWith("file:"));

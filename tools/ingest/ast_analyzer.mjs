@@ -935,11 +935,12 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
   const KTX2_LOADER_CTOR = 1n << 39n, KTX2_LOADER_NAMESPACE = 1n << 40n;
   const GUI_CTOR = 1n << 41n, GUI_NAMESPACE = 1n << 42n;
   const CSS_RENDERER_CTOR = 1n << 43n, CSS_RENDERER_NAMESPACE = 1n << 44n;
+  const INSPECTOR_GROUP = 1n << 45n;
   const pipelineConstructors = new Set(["RenderPipeline", "DirectRenderPipeline", "PostProcessing"]);
   const pmremConstructors = new Set(["PMREMGenerator"]);
   const CONTROL_CONSTRUCTORS = ORBIT_CTOR | DRAG_CTOR;
   const CONSTRUCTOR = WEBGL | WEBGPU, ALL_CONSTRUCTORS = CONSTRUCTOR | CONTROL_CONSTRUCTORS | BASE_CTOR | COMPOSER_CTOR | PASS_CTOR | GPGPU_CTOR | INSPECTOR_CTOR | PIPELINE_CTOR | PMREM_CTOR | CUBE_CAMERA_CTOR | QUAD_MESH_CTOR | KTX2_LOADER_CTOR;
-  const RESOURCE = RENDERER | CANVAS | ALL_CONSTRUCTORS | NAMESPACE | CONTROLS | COMPOSER | PASS | GPGPU | INSPECTOR | PIPELINE | PMREM | CUBE_CAMERA | QUAD_MESH;
+  const RESOURCE = RENDERER | CANVAS | ALL_CONSTRUCTORS | NAMESPACE | CONTROLS | COMPOSER | PASS | GPGPU | INSPECTOR | INSPECTOR_GROUP | PIPELINE | PMREM | CUBE_CAMERA | QUAD_MESH;
   const consumerKind = role => role === "orbit" ? ORBIT_CTOR : role === "base" ? BASE_CTOR :
     role === "first-person" ? FIRST_PERSON_CTOR : role === "gpu-computation" ? GPGPU_CTOR :
     role === "map" ? MAP_CTOR : role === "trackball" ? TRACKBALL_CTOR : role === "fly" ? FLY_CTOR :
@@ -1258,6 +1259,7 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
           const names = staticPropertyNames(callee);
           if (names?.every(name => name === "getRenderer")) value = RENDERER;
           else if (names?.every(name => name === "setRenderer")) value = INSPECTOR;
+          else if (consumerContract?.inspectorUI && names?.includes("createParameters")) value = INSPECTOR_GROUP;
         }
         break;
       }
@@ -2070,6 +2072,12 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
   const inspectorMethods = new Set(["setRenderer", "getRenderer", "getParent", "getPrimaryPass", "getFrame", "getFrameById",
     "begin", "finish", "inspect", "resolveTimestamp", "beginRender", "finishRender", "beginCompute", "finishCompute", "dispose"]);
   const inspectorSettings = new Set(["enabled", "overdraw", "maxFrames"]);
+  // The Inspector UI can replace init before construction. Its first
+  // admitted surface is a forward canvas loop with parameter controls.
+  const inspectorCanvas = consumerContract?.inspectorUI && new Set([
+    "domElement", "inspector", "setSize", "setPixelRatio", "setAnimationLoop", "render", "init", "dispose",
+  ]);
+  if (inspectorCanvas) inspectorMethods.add("createParameters");
   const inspectorViews = new Set([...inspectorSettings, "isRunning", "isAvailable", "isRendererInspector", "fps", "frames",
     "lastFrame", "currentFrame", "currentContext", "currentRender", "currentCompute", "currentNodes"]);
   // The exact source pipeline owns its renderer. Public node expressions are
@@ -3059,6 +3067,11 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
     } else if (node.type === "MemberExpression" && kind(node.object) & RESOURCE) {
       const names = staticPropertyNames(node);
       if (!names) report(node, "unresolved-resource-member");
+      else if (inspectorCanvas && kind(node.object) & RENDERER && names.some(name => !inspectorCanvas.has(name)))
+        report(node, "unsupported-inspector-renderer-member");
+      else if (kind(node.object) & INSPECTOR_GROUP && !(names.every(name => name === "add") &&
+          parents.get(node)?.type === "CallExpression" && parents.get(node).callee === node))
+        report(node, "opaque-inspector-parameters");
       // A detached method no longer has the receiver proved at the call site.
       else if (kind(node.object) & RENDERER && names.some(name => nativeMethods.has(name)) &&
           !(parents.get(node)?.type === "CallExpression" && parents.get(node).callee === node))

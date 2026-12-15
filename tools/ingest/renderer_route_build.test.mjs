@@ -686,10 +686,27 @@ export const dispose=()=>renderer.dispose();
   }
 });
 
-test("H1 retains its upstream owner for the Inspector's native backend prototype mutation", async () => {
+test("the pinned Inspector and its caller share the init-aware constructor in the emitted application", async () => {
+  for (const name of ['performance_renderbundle', 'materials_lightmap']) {
+    const out = fs.mkdtempSync(path.join(tmpdir(), 'f3d-inspector-route-'));
+    const entry = path.resolve(upstreamBuild, '../examples/webgpu_' + name + '.html');
+    const result = await buildApplication(entry, path.join(out, 'out'));
+    assert.deepEqual(result.rendererRoute.substitutedModules,
+      [pathToFileURL(path.join(upstreamBuild, 'three.webgpu.js')).href]);
+    const [decision] = result.rendererRoute.decisions;
+    assert.equal(decision.route, 'general-webgpu');
+    assert.ok(decision.reasons.includes('inspector-backend-at-construction'));
+    assert.equal(decision.reasons.includes('unresolved-force-webgl'), name === 'performance_renderbundle');
+    assert.equal(result.chunks.filter(chunk => chunk.fileName.startsWith('f3d-renderer-runtime-')).length, 1);
+  }
+});
+
+test("H1 retains its upstream owner for an unverified Inspector backend prototype mutation", async () => {
   const out = fs.mkdtempSync(path.join(tmpdir(), "f3d_route_h1_"));
   const entry = path.resolve(upstreamBuild, "../examples/webgpu_performance_renderbundle.html");
-  const result = await buildApplication(entry, path.join(out, "out"), { routeWebGPURenderer: true });
+  const result = await buildApplication(entry, path.join(out, "out"), { routeWebGPURenderer: true,
+    documentRoot: path.resolve(upstreamBuild, '..'),
+    transformModule: (code, {url}) => url.endsWith('/inspector/tabs/Settings.js') ? code + '\n// local Settings edit' : code });
   assert.equal(result.rendererRoute.routed, false);
   assert.ok(result.rendererRoute.decisions[0].reasons.includes("unresolved-force-webgl"));
   assert.ok(result.rendererRoute.decisions[0].reasons.includes("opaque-gl-escape"));
