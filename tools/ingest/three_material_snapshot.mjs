@@ -36,13 +36,24 @@ const dataOnly = object => {
 const functionSource = Function.prototype.toString, physicalSources = new WeakMap();
 const compactFunctionSource = value => functionSource.call(value).replace(/\s+/g, '');
 function materialSelectionDataOnly(three, material) {
-  const descriptors = Object.getOwnPropertyDescriptors(material);
-  const accessors = Reflect.ownKeys(descriptors).filter(key => !Object.hasOwn(descriptors[key], 'value'));
-  if (!accessors.length) return true;
-  if (accessors.length !== 1 || accessors[0] !== 'reflectivity') return false;
-  const Type = data(three, 'MeshPhysicalMaterial'), descriptor = descriptors.reflectivity;
+  const getDescriptor = Object.getOwnPropertyDescriptor, keys = Reflect.ownKeys(material);
+  let descriptor, physical, ior, valid = true;
+  // Include symbols and finish all proxy traps even on refusal. Keep the
+  // physical alias dependencies from this scan without probing them again.
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i], own = getDescriptor(material, key);
+    if (!own) continue;
+    if (!Object.hasOwn(own, 'value')) {
+      if (key === 'reflectivity') descriptor = own;
+      else valid = false;
+    } else if (key === 'isMeshPhysicalMaterial') physical = own;
+    else if (key === 'ior') ior = own;
+  }
+  if (!valid) return false;
+  if (!descriptor) return true;
+  const Type = data(three, 'MeshPhysicalMaterial');
   if (typeof Type !== 'function' || Object.getPrototypeOf(material) !== data(Type, 'prototype') ||
-      descriptors.isMeshPhysicalMaterial?.value !== true || typeof descriptors.ior?.value !== 'number' ||
+      physical?.value !== true || typeof ior?.value !== 'number' ||
       descriptor.enumerable !== false || descriptor.configurable !== false ||
       typeof descriptor.get !== 'function' || typeof descriptor.set !== 'function') return false;
   // The pinned constructor installs fresh functions on each instance. This
