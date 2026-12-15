@@ -1050,6 +1050,8 @@ export async function bundleWithRollup(entryPath, options = {}) {
   const moduleSources = moduleSourcesFor(options);
   const target = moduleSources.target ?? 'browser';
   const specialization = options.specializeNumeric;
+  if (options.marchingCubesKernels !== undefined && !specialization)
+    throw new TypeError("marchingCubesKernels requires specializeNumeric");
   const numericPlugin =
     specialization === undefined || specialization === false
       ? null
@@ -1069,6 +1071,7 @@ export async function bundleWithRollup(entryPath, options = {}) {
   // Library kernels are accounted separately from generic inferred functions.
   const marchingPlugin = numericPlugin
     ? marchingCubesRollupPlugin({
+        marchingCubesKernels: options.marchingCubesKernels,
         maxMemoryPages: specialization === true ? undefined : specialization.maxMemoryPages,
         maxIterations: specialization === true ? undefined : specialization.maxIterations,
         ...(options.enabledLibraryKernels ? { enabledKernels: options.enabledLibraryKernels } : {}),

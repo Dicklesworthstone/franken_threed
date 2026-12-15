@@ -1,7 +1,7 @@
 /** Opt-in library-kernel recognition in the real Rollup module graph. */
 import fs from 'node:fs';
 import {withNormalClassIndex} from './geometry_normals_compile.mjs';
-import {EVENT_DISPATCHER_SOURCE_BLOB,sourceBlob,specializeMarchingCubesModule,specializeMarchingCubesBase} from './marching_cubes_specialization.mjs';
+import {EVENT_DISPATCHER_SOURCE_BLOB,marchingCubesStages,sourceBlob,specializeMarchingCubesModule,specializeMarchingCubesBase} from './marching_cubes_specialization.mjs';
 import {specializeMarchingCubesBallLoops} from './marching_cubes_ball_loops.mjs';
 import {addNumericAllocations,geometryNormalSourceRole,specializeGeometryNormals} from './geometry_normals_specialization.mjs';
 import {specializeMatrixMultiply} from './matrix_multiply_specialization.mjs';
@@ -101,10 +101,13 @@ function addAllocationWitnesses(code, enabled, edits, headers) {
 export function marchingCubesRollupPlugin(options={}) {
   if (!options || typeof options!=='object' || Array.isArray(options)) throw new TypeError('Expected marching-cubes options');
   for (const key of Object.keys(options)) {
-    if (!['maxMemoryPages','maxIterations','enabledKernels'].includes(key)) throw new TypeError(`Unknown marching-cubes option: ${key}`);
+    if (!['maxMemoryPages','maxIterations','enabledKernels','marchingCubesKernels'].includes(key)) throw new TypeError(`Unknown marching-cubes option: ${key}`);
   }
   const {maxMemoryPages=2048,maxIterations=100000000,enabledKernels=null}=options;
-  const kernelEnabled = (name) => enabledKernels === null || enabledKernels.has(name);
+  const {marchingCubesKernels}=options;
+  const stages=marchingCubesStages(marchingCubesKernels);
+  const kernelEnabled = (name) => (name!=='marchingCubes' || stages.length>0) &&
+    (enabledKernels === null || enabledKernels.has(name));
   if (!Number.isInteger(maxMemoryPages) || maxMemoryPages<1 || maxMemoryPages>16384 ||
       !Number.isInteger(maxIterations) || maxIterations<1 || maxIterations>1000000000) {
     throw new RangeError('Invalid marching-cubes memory or iteration budget');
@@ -119,10 +122,14 @@ export function marchingCubesRollupPlugin(options={}) {
       if (runtimeFiles.has(id) || typeof code!=='string') return null;
       // Cheap discovery only. Complete source hashes, never this spelling or
       // the application's filename, authorize the transformation below.
-      if (kernelEnabled('marchingCubes') && code.includes('class MarchingCubes')) {
-        const result=specializeMarchingCubesModule(code,{runtimeModule:ADAPTER,maxMemoryPages,maxIterations});
+      if ((kernelEnabled('marchingCubes') || !stages.length) && code.includes('class MarchingCubes')) {
+        const result=specializeMarchingCubesModule(code,{runtimeModule:ADAPTER,maxMemoryPages,maxIterations,marchingCubesKernels});
         reports.push({id,...result.report});
-        if (result.changed) return {code:result.code,map:null};
+        // The post-link generic pass must leave even disabled stages and the
+        // fallback bodies alone. Only the verified source owns this boundary.
+        if (result.changed || result.report.reason==='KERNELS_DISABLED') {
+          return {code:result.code,map:null,meta:{f3dMarchingCubes:true}};
+        }
       }
       const edits=[],headers=[];let tail='';
       if (kernelEnabled('marchingCubes') && (code.includes('class EventDispatcher') || code.includes('class Color') ||
@@ -217,7 +224,7 @@ export function marchingCubesRollupPlugin(options={}) {
           if(instanceLoops.report)instanceReports.push({id,...instanceLoops.report});
           if(instanceLoops.changed){edits.push(...instanceLoops.edits);headers.push(instanceLoops.header);}
         }
-        if(kernelEnabled('marchingCubes')) {
+        if(kernelEnabled('marchingCubes') && stages.includes('batch')) {
           const ballLoops=specializeMarchingCubesBallLoops(code,{runtimeModule:ADAPTER});
           if(ballLoops.report)ballLoopReports.push({id,...ballLoops.report});
           if(ballLoops.changed){edits.push(...ballLoops.edits);headers.push(ballLoops.header);}
@@ -312,6 +319,7 @@ export function marchingCubesRollupPlugin(options={}) {
       return finish();
     },
     api:{getReport() {return {version:1,maxMemoryPages,maxIterations,compiledAddons:reports.filter(x=>x.route!=='retained-js').length,
+      requestedStages:[...stages],compiledPolygonizers:reports.filter(x=>x.wasmBytes>0).length,
       registeredBaseModules:registrations,registeredColorModules:colorRegistrations,
       compiledBallLoops:ballLoopReports.reduce((sum,report)=>sum+report.compiledLoops,0),ballLoopModules:ballLoopReports.map(report=>({...report})),
       compiledFieldKernels:reports.reduce((sum,report)=>sum+(report.compiledFieldKernels??0),0),accelerationClaim:false,modules:reports.map(x=>({...x}))};},

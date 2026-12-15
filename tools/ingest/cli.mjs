@@ -27,6 +27,7 @@ Options:
                        With --build-app, embeds discovered pinned Three.js loader resources
   --networked-imports   With --pack-html, keep live absolute URL imports and source import maps
   --specialize-numeric Discover and compile guarded numeric updates in --build-app
+  --marching-cubes-kernels LIST  With --specialize-numeric, select polygonize,fields,batch (default all) or none
   --specialize-library-all  Also scan compiler-runtime/pinned-Three chunks in --specialize-numeric
   --route-webgpu-renderer Route WebGPURenderer to the general new WebGPU backend in --build-app
                        when the whole-graph route decision admits every construction site
@@ -97,6 +98,7 @@ async function main() {
   let packHtmlFile = null;
   let networkedImports = false;
   let specializeNumeric = false;
+  let marchingCubesKernels;
   let specializeLibraryAll = false;
   let specializeRustCore = false;
   let rustWasmPkgDir = null;
@@ -152,6 +154,12 @@ async function main() {
       networkedImports = true;
     } else if (arg === "--specialize-numeric") {
       specializeNumeric = true;
+    } else if (arg === "--marching-cubes-kernels") {
+      if (marchingCubesKernels !== undefined || !args[i + 1] || args[i + 1].startsWith("-")) {
+        console.error("Error: --marching-cubes-kernels requires one comma-separated list or none.");
+        process.exit(1);
+      }
+      marchingCubesKernels = args[++i];
     } else if (arg === "--specialize-library-all") {
       specializeLibraryAll = true;
     } else if (arg === "--specialize-rust-core") {
@@ -430,6 +438,10 @@ async function main() {
     console.error("Error: --sky-backdrop requires --build-app and --visual-preset cinematic.");
     process.exit(1);
   }
+  if (marchingCubesKernels !== undefined && !specializeNumeric) {
+    console.error("Error: --marching-cubes-kernels requires --specialize-numeric.");
+    process.exit(1);
+  }
   if (specializeNumeric && (!buildAppDir || buildKernelDir)) {
     console.error(
       "Error: --specialize-numeric requires --build-app and cannot be combined with --build-kernel.",
@@ -619,6 +631,7 @@ async function main() {
         packageRootUrl: packageRoot,
         documentRoot,
         transformModule,
+        marchingCubesKernels,
         specializeNumeric: specializeNumeric
           ? { maxMemoryPages, ...(specializeLibraryAll ? { includeLibraryChunks: true } : {}) }
           : false,
@@ -664,7 +677,8 @@ async function main() {
         const marching = report.libraryKernels?.marchingCubes;
         if (marching?.compiledAddons) {
           console.log(
-            `MarchingCubes specialization: ${marching.compiledAddons} pinned addons, ${marching.compiledFieldKernels} field kernels plus polygonization.`,
+            `MarchingCubes specialization: ${marching.compiledAddons} pinned addons, ${marching.compiledFieldKernels} field kernels` +
+            `${marching.compiledPolygonizers ? " plus polygonization" : ""}, ${marching.compiledBallLoops} batched caller loops.`,
           );
         }
         console.log("Original JavaScript remains the guard/policy fallback; no speedup claim.");

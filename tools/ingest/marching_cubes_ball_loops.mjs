@@ -47,7 +47,7 @@ export function specializeMarchingCubesBallLoops(source,{runtimeModule,maxLoops=
     };
     for(const declaration of declarations)for(const d of declaration.declarations)valid&&=numeric(d.init);
     const records=fresh(source,'records'),inputs=fresh(source,'inputs'),colors=fresh(source,'colors'),colorCount=fresh(source,'color_count');
-    const slot=fresh(source,'slot'),args=fresh(source,'args'),index=fresh(source,'color_index');
+    const slot=fresh(source,'slot'),arg=fresh(source,'arg'),index=fresh(source,'color_index');
     const call=statement=>{
       if(statement?.type==='BlockStatement'&&statement.body.length===1)statement=statement.body[0];
       const node=statement?.type==='ExpressionStatement'?statement.expression:null;
@@ -64,11 +64,14 @@ export function specializeMarchingCubesBallLoops(source,{runtimeModule,maxLoops=
         color='const '+index+'='+source.slice(value.property.start,value.property.end)+';'+
           'if('+index+'<0||'+index+'>='+colorCount+'||'+index+'%1!==0)return false;';
       }
-      const values=[0,1,2,3,4].map(i=>args+'['+i+']').concat(node.arguments.length===6?
-        [0,1,2].map(i=>colors+'['+index+'*3+'+i+']'):[0,1,2].map(i=>args+'['+i+']'));
-      changes.push({start:statement.start,end:statement.end,text:'{if(!(()=>{const '+args+'=['+
-        node.arguments.slice(0,5).map(arg=>source.slice(arg.start,arg.end)).join(',')+'];'+color+
-        values.map(value=>records+'['+slot+'++]='+value+';').join('')+'return true;})())return false;}'});
+      // Evaluate the five arguments once, left to right, before looking up
+      // the color. A rejected index can return directly from prepare because
+      // the record buffer is still private. Keep the source branch verbatim.
+      const scalars=node.arguments.slice(0,5).map((_,i)=>arg+i);
+      const declarations=scalars.map((name,i)=>name+'='+source.slice(node.arguments[i].start,node.arguments[i].end));
+      const rgb=node.arguments.length===6?[0,1,2].map(i=>colors+'['+index+'*3+'+i+']'):scalars.slice(0,3);
+      changes.push({start:statement.start,end:statement.end,text:'{const '+declarations.join(',')+';'+color+
+        [...scalars,...rgb].map(value=>records+'['+slot+'++]='+value+';').join('')+'}'});
       return true;
     };
     if(last.type==='IfStatement') {
@@ -123,9 +126,10 @@ export function specializeMarchingCubesBallLoops(source,{runtimeModule,maxLoops=
       palette:!!palette,retainedMath:[...math]});
   });
   if(!reports.length)return unchanged;
-  walk.simple(ast,{ArrayExpression(node){if(edits.some(edit=>edit.start<=node.start&&edit.end>=node.end))return;
+  const usesPalette=reports.some(report=>report.palette);
+  if(usesPalette)walk.simple(ast,{ArrayExpression(node){if(edits.some(edit=>edit.start<=node.start&&edit.end>=node.end))return;
     edits.push({start:node.start,end:node.start,text:'('+register+'('},{start:node.end,end:node.end,text:'))'});}});
-  return {changed:true,edits,header:'import {tryMarchingCubesBallLoop as '+attempt+',registerMarchingCubesBallArray as '+register+
+  return {changed:true,edits,header:'import {tryMarchingCubesBallLoop as '+attempt+(usesPalette?',registerMarchingCubesBallArray as '+register:'')+
     ',createMarchingCubesBallRecipe as '+recipe+'} from '+JSON.stringify(runtimeModule)+';\n'+headers.join(''),
     report:{kind:'source-marching-cubes-ball-loops',compiledLoops:reports.length,sourceDerived:true,
       accelerationClaim:false,loops:reports}};

@@ -80,6 +80,16 @@ function transform(source,runtimeModule='adapter') {
   return {...result,code};
 }
 const ordinary='export function update(owner,count,time){for(let i=0;i<count;i++){const x=Math.sin(i+time)*.2+.5;owner.addBall(x,.5,.5,.8,12);}}';
+test('uncolored recipes use scalar records and leave unrelated array literals alone',()=>{
+  const {header,code}=transform('export const unrelated=[1,2,3];'+ordinary);
+  assert.ok(code.includes('unrelated=[1,2,3]'));
+  assert.ok(!header.includes('registerMarchingCubesBallArray'));
+  const ast=acorn.parse(header,{ecmaVersion:'latest',sourceType:'module'});
+  const prepare=ast.body.find(n=>n.declarations?.[0].init.type==='ArrowFunctionExpression').declarations[0].init;
+  // The only function is the outer recipe. No inner IIFE or array per ball.
+  assert.doesNotMatch(header.slice(prepare.body.start,prepare.body.end),/=>|\bfunction\b|=\s*\[/);
+});
+
 test('recognition is structural and preserves source scalar expressions, names and formulas',()=>{
   const result=transform(ordinary);
   assert.equal(result.report.compiledLoops,1);assert.ok(result.code.includes('Math.sin(i+time)*.2+.5'));

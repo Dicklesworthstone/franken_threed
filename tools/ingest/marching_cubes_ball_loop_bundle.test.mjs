@@ -133,6 +133,71 @@ test('production Rollup builds automatically batch the original loop and relocat
   assert.ok(diagnostics.ballLoops.kernel.copiedBytes > 0);
 });
 
+test('each pinned stage can run alone without changing the H2 controls, public state or export', async t => {
+  const entry=path.join(root,'stages.mjs');
+  // A user kernel shares the addon chunk. Retaining source-only fields
+  // must not suppress this loop, or lift any of the addon's fallback loops.
+  await fs.writeFile(entry,await applicationSource(true)+
+    'export function offsetSamples(out,dx){for(let i=0;i<out.length;i++)out[i]+=dx;}\n',{flag:'wx'});
+  const exporter=new OBJExporter();
+  for(const choice of ['none','polygonize','fields','batch','polygonize,batch','polygonize,fields',
+    'fields,batch','polygonize,fields,batch']) {
+    const build=await buildApplication(entry,path.join(root,'stage-'+choice),{
+      packageRootUrl:pathToFileURL(upstream).href,specializeNumeric:true,marchingCubesKernels:choice,
+    });
+    const report=build.numericSpecialization.libraryKernels.marchingCubes;
+    const unit=build.numericSpecialization.units.find(u=>u.moduleIds.some(id=>id.endsWith('/MarchingCubes.js')));
+    assert.ok(unit.candidates.some(c=>c.functionName==='offsetSamples'&&c.route==='guarded-numeric-wasm'),
+      JSON.stringify(unit.candidates.map(c=>[c.functionName,c.reason])));
+    assert.equal(unit.loopIslands.compiledKernels,0,'retained addon field loops must stay in JS');
+    const polygonize=choice.includes('polygonize'),fields=choice.includes('fields'),batch=choice.includes('batch');
+    assert.deepEqual(report.requestedStages,choice==='none'?[]:choice.split(','));
+    assert.equal(report.compiledPolygonizers,Number(polygonize));
+    assert.equal(report.compiledFieldKernels,fields?6:0);
+    assert.equal(report.compiledBallLoops,Number(batch));
+    const addon=report.modules.find(m=>m.route!=='retained-js');
+    assert.equal(!!addon?.wasmBytes,polygonize);
+    assert.equal(!!addon?.fieldWasmBytes,fields);
+    assert.equal(!!addon?.ballBatchWasmBytes,batch);
+    const candidate=await execute(build.outDir,build.entryFiles[0]);
+    const a=candidate.create(28),b=expected.create(28);
+    for(const [size,count,material,time] of [[28,10,'shiny',.17],[40,16,'multiColors',.625],[23,7,'textured',-.25]]) {
+      for(const app of [a,b]) if(app.effect.size!==size) app.effect.init(size);
+      candidate.select(a,material);expected.select(b,material);
+      candidate.update(a,time,count,true,size===23,false);
+      expected.update(b,time,count,true,size===23,false);
+      equal(a.effect,b.effect);
+      assert.ok(a.effect.count>0);
+    }
+    const stats=candidate.diagnostics(a.effect);
+    assert.equal(stats.wasmCalls,polygonize?3:0);
+    assert.equal(stats.ballLoops.wasmCalls,batch?3:0);
+    assert.equal(stats.fieldKernels.reset?.inPlaceCalls??0,fields?3:0);
+    assert.equal(stats.fieldKernels.addBall?.wasmCalls??0,fields&&!batch?33:0);
+    const bytes=s=>s?.kernel?.copiedBytes??0;
+    const copied=bytes(stats)+bytes(stats.ballLoops)+Object.values(stats.fieldKernels).reduce((sum,s)=>sum+bytes(s),0);
+    assert.equal(copied>0,choice!=='none');
+    t.diagnostic(`${choice}: ${copied} bytes copied in three updates`);
+    assert.equal(exporter.parse(a.effect),exporter.parse(b.effect));
+
+    // Lose admission after a successful frame. The third public call throws
+    // after two mutations. Neither the completed prefix nor the throw may replay.
+    const calls=[0,0];
+    for(const [i,app] of [a,b].entries()) {
+      const add=app.effect.addBall;
+      app.effect.addBall=function(...args) {
+        if(++calls[i]===3) throw new Error('third ball');
+        return add.apply(this,args);
+      };
+      assert.throws(()=>(i?expected:candidate).update(app,-0,7),/third ball/);
+      app.effect.addBall=add;
+    }
+    assert.deepEqual(calls,[3,3]);
+    equal(a.effect,b.effect);
+    assert.equal(candidate.diagnostics(a.effect).ballLoops.fallbackCalls,Number(batch));
+  }
+});
+
 test('all thirteen original H2 material choices retain exact public geometry and one ball transaction', () => {
   const [a, b] = pair(), methods = [a.effect.addBall, a.effect.update];
   const arrays = [a.effect.field, a.effect.palette, a.effect.positionArray, a.effect.normalArray];

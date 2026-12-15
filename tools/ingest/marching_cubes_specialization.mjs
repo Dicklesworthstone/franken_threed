@@ -36,6 +36,18 @@ function constructor(ast,name) {
 const thisMember=(node,name)=>node?.type==='MemberExpression' && !node.computed &&
   node.object.type==='ThisExpression' && node.property.name===name;
 
+// Choose at build time. A disabled stage keeps its original source loop, so
+// it pays neither the per-call admission cost nor the embedded Wasm bytes.
+export function marchingCubesStages(selection='polygonize,fields,batch') {
+  if (selection==='none') return [];
+  const names=typeof selection==='string'?selection.split(','):[];
+  if (!names.length || new Set(names).size!==names.length ||
+      names.some(name=>!['polygonize','fields','batch'].includes(name))) {
+    throw new TypeError('Expected --marching-cubes-kernels none or a comma-separated subset of polygonize,fields,batch');
+  }
+  return names;
+}
+
 /**
  * expectedBlob is an explicit, independently audited source anchor. Its default
  * is the pinned upstream source. A mismatch leaves source byte-for-byte intact.
@@ -43,12 +55,18 @@ const thisMember=(node,name)=>node?.type==='MemberExpression' && !node.computed 
  */
 export function specializeMarchingCubesModule(source,{
   runtimeModule='./marching_cubes_adapter.mjs',expectedBlob=MARCHING_CUBES_SOURCE_BLOB,maxMemoryPages=2048,maxIterations=100000000,
+  marchingCubesKernels,
 }={}) {
   if (typeof source!=='string' || typeof runtimeModule!=='string' || !runtimeModule ||
       typeof expectedBlob!=='string' || !/^[a-f0-9]{40}$/.test(expectedBlob)) throw new TypeError('Invalid marching-cubes source options');
   const hash=sourceBlob(source),report={upstreamCommit:MARCHING_CUBES_PIN,sourceBlob:hash,
     route:'retained-js',accelerationClaim:false,reason:null};
   if (hash!==expectedBlob) return {changed:false,code:source,report:{...report,reason:'SOURCE_PIN_MISMATCH'}};
+  const stages=marchingCubesStages(marchingCubesKernels);
+  const pinned=hash===MARCHING_CUBES_SOURCE_BLOB;
+  if (!stages.includes('polygonize') && (!pinned || !stages.length)) {
+    return {changed:false,code:source,report:{...report,reason:pinned?'KERNELS_DISABLED':'SOURCE_PIN_MISMATCH'}};
+  }
   const ast=parse(source),ctor=constructor(ast,'MarchingCubes');
   const assignments=ctor.body.body.filter(node=>node.type==='ExpressionStatement').map(node=>node.expression);
   const update=assignments.find(node=>node.type==='AssignmentExpression' && node.operator==='=' && thisMember(node.left,'update'))?.right;
@@ -60,17 +78,19 @@ export function specializeMarchingCubesModule(source,{
   if (tail<1 || !assignments.some(node=>node.type==='CallExpression' && thisMember(node.callee,'init'))) {
     throw new TypeError('Missing verified numeric/publication boundary');
   }
-  const artifact=compileMarchingCubesKernel({maxMemoryPages,maxIterations});
+  const artifact=stages.includes('polygonize')?compileMarchingCubesKernel({maxMemoryPages,maxIterations}):null;
   // Fixture-specific expectedBlob overrides do not authorize field lifting.
   // Its own pin is independent and covers every original loop and prefix.
-  const fields=hash===MARCHING_CUBES_SOURCE_BLOB?compileMarchingCubesFields(source,{maxMemoryPages,maxIterations,windowed:true}):[];
-  const balls=fields.length?compileMarchingCubesBallBatch(source,{maxMemoryPages,maxIterations,windowed:true}):null;
+  const settings={maxMemoryPages,maxIterations,windowed:true};
+  const fields=pinned&&stages.includes('fields')?compileMarchingCubesFields(source,settings):[];
+  const balls=pinned&&stages.includes('batch')?compileMarchingCubesBallBatch(source,settings):null;
   const tryName=fresh(source,'try'),createName=fresh(source,'create'),token=fresh(source,'dispatch');
   const fieldTry=fresh(source,'field_try'),attach=fresh(source,'attach_fields');
   const attachBalls=fresh(source,'attach_balls'),ballOwner=fresh(source,'ball_owner');
   const prefix=source.slice(update.body.start+1,body[tail].start);
-  const edits=[{start:update.body.start+1,end:body[tail].start,
-    text:`\nif (!${tryName}(this, scope, ${token}, vlist, nlist, clist)) {${prefix}\n}\n`}];
+  const edits=[];
+  if (artifact) edits.push({start:update.body.start+1,end:body[tail].start,
+    text:`\nif (!${tryName}(this, scope, ${token}, vlist, nlist, clist)) {${prefix}\n}\n`});
   for (const field of fields) {
     const {start,end}=field.sourceSpan;
     edits.push({start,end,text:`if (!${fieldTry}(this, scope, ${token}, ${JSON.stringify(field.name)}, `+
@@ -87,27 +107,34 @@ export function specializeMarchingCubesModule(source,{
   for (const edit of edits.sort((a,b)=>b.start-a.start)) {
     transformed=transformed.slice(0,edit.start)+edit.text+transformed.slice(edit.end);
   }
-  const fieldImports=fields.length?`, tryMarchingCubesField as ${fieldTry}, attachMarchingCubesFields as ${attach}, `+
-    `attachMarchingCubesBallBatch as ${attachBalls}, registerMarchingCubesBallOwner as ${ballOwner}`:'';
-  const header=`import { tryMarchingCubesUpdate as ${tryName}, createMarchingCubesDispatch as ${createName}${fieldImports} } from ${JSON.stringify(runtimeModule)};\nvar ${token};\n`;
+  const imports=[`createMarchingCubesDispatch as ${createName}`];
+  if (artifact) imports.push(`tryMarchingCubesUpdate as ${tryName}`);
+  if (fields.length) imports.push(`tryMarchingCubesField as ${fieldTry}`,`attachMarchingCubesFields as ${attach}`);
+  if (balls) imports.push(`attachMarchingCubesBallBatch as ${attachBalls}`,`registerMarchingCubesBallOwner as ${ballOwner}`);
+  const header=`import { ${imports.join(', ')} } from ${JSON.stringify(runtimeModule)};\nvar ${token};\n`;
   // var is initialized before an ESM cycle can call the source method. Before
   // table/dispatch registration the original function supplies its own TDZ/error.
-  let registration=`\n${token}=${createName}(${JSON.stringify(Buffer.from(artifact.wasm).toString('base64'))},edgeTable,triTable,${maxMemoryPages});\n`;
+  const encoded=artifact?Buffer.from(artifact.wasm).toString('base64'):'';
+  let registration=`\n${token}=${createName}(${JSON.stringify(encoded)},edgeTable,triTable,${maxMemoryPages});\n`;
   if (fields.length) {
     const specifications=fields.map(field=>({name:field.name,parameters:field.parameters,locals:field.locals,resultPrefixWidths:field.resultPrefixWidths,
       ...(field.name==='reset'?{resetIterationLimit:field.manifest.maxIterations}:{}),
       base64:Buffer.from(field.wasm).toString('base64')}));
     registration+=`${attach}(${token},${JSON.stringify(specifications)},()=>Math);\n`;
+  }
+  if (balls) {
     registration+=`${attachBalls}(${token},${JSON.stringify(Buffer.from(balls.wasm).toString('base64'))},()=>Math);\n`;
   }
-  return {changed:true,code:header+transformed+registration,wasm:artifact.wasm,report:{...report,
-    route:'retained-addon-with-guarded-wasm-polygonizer',wasmBytes:artifact.wasm.length,
+  return {changed:true,code:header+transformed+registration,wasm:artifact?.wasm,report:{...report,
+    route:artifact?'retained-addon-with-guarded-wasm-polygonizer':
+      fields.length?'retained-addon-with-guarded-wasm-fields':'retained-addon-with-guarded-wasm-ball-batch',
+    wasmBytes:artifact?.wasm.length??0,
     compiledFieldKernels:fields.length,fieldWasmBytes:fields.reduce((sum,field)=>sum+field.wasm.length,0),
     compiledBallBatch:!!balls,ballBatchWasmBytes:balls?.wasm.length??0,
     fieldKernels:fields.map(field=>({name:field.name,wasmBytes:field.wasm.length,sourceSpan:field.sourceSpan,
       numericSemantics:field.manifest.numericSemantics})),
-    numericSourceSpan:{start:update.body.start+1,end:body[tail].start},
-    preservedPublicationSpan:{start:body[tail].start,end:update.body.end-1}}};
+    ...(artifact?{numericSourceSpan:{start:update.body.start+1,end:body[tail].start},
+      preservedPublicationSpan:{start:body[tail].start,end:update.body.end-1}}:{})}};
 }
 
 /**

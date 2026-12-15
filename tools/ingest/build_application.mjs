@@ -1629,6 +1629,7 @@ export async function buildApplication(entryPath, outDir, options = {}) {
     retainedModuleUrls,
     retainedHtmlModules,
     specializeNumeric: options.specializeNumeric,
+    marchingCubesKernels: options.marchingCubesKernels,
     enabledLibraryKernels,
     _workerNumericUnits: workerNumericUnits,
     prepareStandaloneLoaders: options.prepareStandaloneLoaders,

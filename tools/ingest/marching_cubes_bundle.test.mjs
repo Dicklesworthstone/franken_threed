@@ -8,6 +8,7 @@ import path from 'node:path';
 import {fileURLToPath,pathToFileURL} from 'node:url';
 import {execFileSync} from 'node:child_process';
 import {bundleWithRollup} from './bundler.mjs';
+import {marchingCubesRollupPlugin} from './marching_cubes_rollup.mjs';
 import {buildApplication} from './build_application.mjs';
 import {packHtml} from './pack_html.mjs';
 import {cubeField,sameArrays,readMarchingCubesOracle} from './fixtures/marching_cubes_oracle.mjs';
@@ -324,6 +325,24 @@ test('CLI --specialize-numeric reaches the addon, emits matching JSON and preser
   const plain=await bundleWithRollup(path.join(root,'retained-entry.mjs'),{packageRootUrl,specializeNumeric:false});
   assert.equal(plain.numericSpecialization,undefined);
   assert.ok(!plain.modules.some(id=>id.includes('f3d-marching-cubes')));
+});
+
+test('CLI selects just the requested addon stage and rejects ambiguous configurations',async()=>{
+  const cli=fileURLToPath(new URL('./cli.mjs',import.meta.url));
+  const out=path.join(root,'cli-fields'),manifest=path.join(root,'cli-fields.json');
+  const args=[cli,'--entry',path.join(root,'retained-entry.mjs'),'--build-app',out,
+    '--package-root',packageRootUrl,'--output',manifest,'--marching-cubes-kernels'];
+  const run=(...values)=>execFileSync(process.execPath,[...args,...values],{encoding:'utf8',stdio:'pipe',timeout:120000});
+  assert.throws(()=>run('fields'),/requires --specialize-numeric/);
+  for(const value of ['fields,fields','fields,','none,batch','typo'])
+    assert.throws(()=>marchingCubesRollupPlugin({marchingCubesKernels:value}),/--marching-cubes-kernels/);
+  const stdout=run('fields','--specialize-numeric');
+  assert.match(stdout,/6 field kernels, 0 batched caller loops/);
+  const build=JSON.parse(await fs.readFile(manifest,'utf8'));
+  const report=build.numericSpecialization.libraryKernels.marchingCubes;
+  assert.equal(report.compiledPolygonizers,0);
+  const mod=await executeBuild(build),a=new mod.MarchingCubes(4,new mod.MeshPhongMaterial());
+  cubeField(a,1);a.update();assert.equal(a.count,3);
 });
 
 test('HTML module entries retain document structure and can pack the specialized runtime into one file',async()=>{
