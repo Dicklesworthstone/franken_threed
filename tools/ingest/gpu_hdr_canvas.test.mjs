@@ -536,6 +536,20 @@ test('automatic forward HDR preserves 4x color, resolve and depth from 4K to 6K'
   }
 });
 
+test('single-sample forward HDR can resize from the previous surface limit down to 4K', async () => {
+  const {f} = studioFixture();
+  // 6200 x 3500 is above the 6K display area but fits the old 256 MiB budget.
+  const r = await make(f, {forwardExposure: true, target: {width: 6200, height: 3500}});
+  try {
+    r.render(null);
+    r.resize(3840, 2160);
+    r.render(null);
+    assert.deepEqual(f.sceneFrames.map(({frame}) => [frame.colorView.texture.width,
+      frame.colorView.texture.height, frame.colorView.texture.sampleCount]), [[6200, 3500, 1], [3840, 2160, 1]]);
+    await r.whenIdle();
+  } finally { r.dispose(); drained(f); }
+});
+
 test('HDR budget failure preserves the old image resources and can be retried at the old size', async () => {
   const f = fixture(), r = await make(f, {renderTarget: {maxBytes: 16 * 8 * 12}});
   r.render(null); const count = f.calls.textures.length;

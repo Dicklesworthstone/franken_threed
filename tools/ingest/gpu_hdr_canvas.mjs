@@ -77,17 +77,18 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
   if (!Number.isSafeInteger(hdr.maxBytes) || hdr.maxBytes < 1 || (hdr.label !== undefined && typeof hdr.label !== 'string'))
     fail('OPTIONS', 'Invalid HDR target budget or label');
   // Four HDR color samples, a resolve and four depth samples already
-  // exceed 256 MiB at 4K. Bound an automatic canvas to one 6K surface
-  // plus its replacement. Explicit budgets remain strict peak limits.
-  const largeCanvas = forwardExposure === true && !activePreset && requested.maxBytes === undefined &&
-    hdr.format === 'rgba16float' && hdr.sampleCount === 4;
-  const maxPixels = 6144 * 3456;
-  if (largeCanvas) {
+  // exceed 256 MiB at 4K. Even 1x needs room for the old image while
+  // resizing. Preserve any larger surface the default already admitted.
+  // Explicit budgets remain strict peak limits.
+  let maxPixels = Infinity;
+  if (forwardExposure === true && !activePreset && requested.maxBytes === undefined && hdr.format === 'rgba16float') {
     const depthBytes = hdr.depthFormat === null ? 0 : hdr.depthFormat.endsWith('stencil8') ? 8 : 4;
-    hdr.maxBytes = 2 * maxPixels * (5 * 8 + 4 * depthBytes);
+    const bytesPerPixel = (hdr.sampleCount === 4 ? 5 : 1) * 8 + hdr.sampleCount * depthBytes;
+    maxPixels = Math.max(6144 * 3456, Math.floor(hdr.maxBytes / bytesPerPixel));
+    hdr.maxBytes = 2 * maxPixels * bytesPerPixel;
   }
   function checkSurface(width, height) {
-    if (largeCanvas && width * height > maxPixels)
+    if (maxPixels !== Infinity && width * height > maxPixels)
       throw new GpuRenderTargetError('BUDGET', 'Forward HDR canvas exceeds the single-surface pixel budget');
   }
   const target = capture(session.target ?? {}, ['format', 'depthFormat', 'sampleCount', 'alphaMode', 'srgbView',
@@ -350,8 +351,9 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
               v < 0 && (!outputProfile.sourceOutput || i === 3)) || sceneFrame.clearColor[3] > 1 ||
               (!transparent && sceneFrame.clearColor[3] !== 1)) fail('FRAME', 'Opaque HDR canvas clear alpha must be one');
           live();
-          checkSurface(canvas.width, canvas.height);
-          offscreen.resize(canvas.width, canvas.height);
+          const {width, height} = canvas;
+          checkSurface(width, height);
+          offscreen.resize(width, height);
           offscreen.withFrame((attachments, source, handles) => {
             lastIdleReused = false;
             if (activePreset && input?.renderScale !== undefined) {
