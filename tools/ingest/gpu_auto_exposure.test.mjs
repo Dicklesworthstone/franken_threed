@@ -86,6 +86,9 @@ test('forward contact light rejects depth breaks and transparent donors and trac
           const fragment=device.createShaderModule({code:
             '@fragment fn scene(@builtin(position) p:vec4f)->@builtin(frag_depth) f32 {'+
             'let x=floor(p.x); var z=0.5; if(x<64.0){z+=0.005*x;} '+
+            // A distant plane rising by 3/8 of a depth step per pixel on
+            // each axis. A one-sided slope repeatedly sees flat terraces.
+            'if(x>=36 && x<68){z=1.0-(256.0-floor((x+floor(p.y))*0.375))/16777216.0;} '+
             'if((x>=96 && x<128) || x>=224){z-=0.015625;} if(x>=160 && x<192){z-=0.375;} '+
             (sign===1?'return z;}':'return 1.0-z;}')});
           const fill=await device.createRenderPipelineAsync({layout:'auto',vertex:{module,entryPoint:'vertex_main'},
@@ -101,7 +104,7 @@ test('forward contact light rejects depth breaks and transparent donors and trac
           enc.copyTextureToBuffer({texture:target},{buffer:read,bytesPerRow:1024},size);
           device.queue.submit([enc.finish()]);await read.mapAsync(1);
           const data=new Uint8Array(read.getMappedRange());
-          values.push([20,92,94,158,222,224].map(x=>[0,1,2,3].map(c=>{
+          values.push([20,92,94,158,222,224,52].map(x=>[0,1,2,3].map(c=>{
             let sum=0;for(let y=16;y<112;y++)sum+=data[4*(256*y+x)+c];
             return sum/96;
           })));
@@ -113,8 +116,9 @@ test('forward contact light rejects depth breaks and transparent donors and trac
       return values;
     }`,codes);
     assert.equal(gpu.ok,true,JSON.stringify(gpu));
-    for(const [tilt,alpha,crease,far,clear,hidden] of gpu.result){
+    for(const [tilt,alpha,crease,far,clear,hidden,distant] of gpu.result){
       assert.deepEqual(tilt,[160,160,160,255]);
+      assert.deepEqual(distant,tilt);
       assert.deepEqual(alpha,[160,160,160,128]);
       assert.ok(crease[0]<155 && crease[0]>crease[1]+5 && crease[1]===crease[2],JSON.stringify(crease));
       assert.deepEqual(far,tilt);

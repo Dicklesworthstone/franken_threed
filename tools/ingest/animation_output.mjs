@@ -211,6 +211,10 @@ fn contact_slope(p:vec2i, axis:vec2i, last:vec2i, z:f32) -> f32 {
   let left=all(p>=axis) && a>0.0 && a<1.0;
   let right=all(p+axis<=last) && b>0.0 && b<1.0;
   if(!left && !right){return 0.0;}
+  // On a distant plane the two one-sided slopes can disagree by a
+  // depth step. Always picking the flatter one turns terraces into
+  // occluders. Use both samples unless the curvature exceeds two steps.
+  if(left && right && abs((a-z)-(z-b))<=2.0/16777216.0){return (a-b)*0.5;}
   return select(z-b,a-z,left && (!right || abs(a-z)<abs(b-z)));
 }
 fn contact_gather(p:vec2i,z:f32) -> vec3f {
@@ -229,6 +233,10 @@ fn contact_gather(p:vec2i,z:f32) -> vec3f {
   // magnification without assuming a particular world unit or near plane.
   let radius=clamp(0.105*focal,4.0,max(4.0,0.13*h));
   let bias=0.14+min(radius,abs(scale)*1.2e-7);
+  // A two-pixel derivative can still be half a depth step off per axis.
+  // Project that diagonal uncertainty once per receiver, keeping the
+  // original grazing-angle cutoff when the depth buffer resolves it.
+  let horizon=clamp(abs(scale)*(0.70710678/16777216.0),0.075,0.35);
   // Interleave neighbouring arcs. A small, frame-stable phase offset
   // breaks up repeated silhouettes at the outer samples of the spiral.
   let j=fract(52.9829189*fract(dot(vec2f(p),vec2f(0.06711056,0.00583715))));
@@ -251,7 +259,7 @@ fn contact_gather(p:vec2i,z:f32) -> vec3f {
     let dist2=dot(delta,delta);
     let reach=radius*max(0.0,1.0+dz/focal);
     let facing=(dot(normal,delta)-bias)*inverseSqrt(max(dist2,1e-6));
-    let weight=max(facing-0.075,0.0)*max(0.0,1.0-dist2/max(reach*reach,1e-5));
+    let weight=max(facing-horizon,0.0)*max(0.0,1.0-dist2/max(reach*reach,1e-5));
     if(weight>0.0){
       let donor=textureLoad(source,q,0);
       if(donor.a<0.999){continue;}
