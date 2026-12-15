@@ -8,8 +8,18 @@ const data = (object, key) => {
     if (descriptor) return Object.hasOwn(descriptor, 'value') ? descriptor.value : accessor;
   }
 };
-const dataOnly = object => object !== null && typeof object === 'object' &&
-  Object.values(Object.getOwnPropertyDescriptors(object)).every(descriptor => Object.hasOwn(descriptor, 'value'));
+const dataOnly = object => {
+  if (object === null || typeof object !== 'object') return false;
+  const getDescriptor = Object.getOwnPropertyDescriptor, keys = Reflect.ownKeys(object);
+  let valid = true;
+  // Preserve every proxy probe, even after refusal. Object.values on the
+  // descriptor map included hidden string keys but skipped symbols.
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i], descriptor = getDescriptor(object, key);
+    if (descriptor && typeof key === 'string' && !Object.hasOwn(descriptor, 'value')) valid = false;
+  }
+  return valid;
+};
 const ordinaryArray = (array, maximum) => {
   if (!Array.isArray(array) || Object.getPrototypeOf(array) !== Array.prototype || array.length > maximum) return false;
   const getDescriptor = Object.getOwnPropertyDescriptor, keys = Reflect.ownKeys(array);
