@@ -12,8 +12,18 @@ const dataOnly = object => object !== null && typeof object === 'object' &&
   Object.values(Object.getOwnPropertyDescriptors(object)).every(descriptor => Object.hasOwn(descriptor, 'value'));
 const ordinaryArray = (array, maximum) => {
   if (!Array.isArray(array) || Object.getPrototypeOf(array) !== Array.prototype || array.length > maximum) return false;
-  const descriptors = Object.getOwnPropertyDescriptors(array);
-  return Reflect.ownKeys(descriptors).every(key => typeof key === 'string' &&
+  const getDescriptor = Object.getOwnPropertyDescriptor, keys = Reflect.ownKeys(array);
+  let dense = 0, descriptors;
+  // Finish every proxy probe before the per-index length reads. A dense data
+  // prefix must sort first in the descriptor map, even for reordered proxy keys.
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i], descriptor = getDescriptor(array, key);
+    if (!descriptor) continue;
+    if (!descriptors && key === `${dense}` && Object.hasOwn(descriptor, 'value')) dense++;
+    else if (key !== 'length' || !Object.hasOwn(descriptor, 'value')) (descriptors ??= Object.create(null))[key] = descriptor;
+  }
+  for (let i = 0; i < dense; i++) if (!(i < array.length)) return false;
+  return !descriptors || Reflect.ownKeys(descriptors).every(key => typeof key === 'string' &&
     (key === 'length' || /^(0|[1-9][0-9]*)$/.test(key) && Number(key) < array.length) && Object.hasOwn(descriptors[key], 'value'));
 };
 const typed = new Set([Float32Array, Float64Array, Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array,

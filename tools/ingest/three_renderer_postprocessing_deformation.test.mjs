@@ -11,6 +11,7 @@ import {createWebGLRendererClass} from './three_renderer.mjs';
 import {createThreeProgramSupport} from './three_program.mjs';
 import {transformThreePostProcessing} from './postprocessing_contracts.mjs';
 import {renderThreePassScene} from './three_pass_state.mjs';
+import {isOrdinaryPassDeformation} from './three_pass_deformation.mjs';
 import {geometryDevice} from './fixtures/gpu_geometry_device.mjs';
 
 // Use the compiler's existing exact-source transforms, including TAA's SSAA
@@ -103,6 +104,24 @@ function animatedMesh(t, {skin = false, morph = false, relative = false} = {}) {
   t.after(() => { geometry.dispose(); material.dispose(); skeleton?.dispose(); });
   return {mesh, geometry, material, root, tip, skeleton, target};
 }
+
+test('skinning probes all matrix descriptors before checking sparse indices in numeric order', t => {
+  const {mesh} = animatedMesh(t, {skin: true}), log = [], extra = Symbol('extra');
+  const elements = [1], keys = ['0', '7', '4', '3', extra, 'length'];
+  elements[7] = 1; elements[extra] = true; elements.length = 16;
+  mesh.bindMatrix.elements = new Proxy(elements, {
+    ownKeys() { log.push('keys'); return keys; },
+    getOwnPropertyDescriptor(target, key) {
+      log.push(key);
+      if (key === '7') Object.defineProperty(target, '4', {get() { assert.fail('matrix getter ran'); }});
+      return Reflect.getOwnPropertyDescriptor(target, key);
+    },
+    get(target, key) { log.push(`read ${key}`); return Reflect.get(target, key); },
+  });
+  assert.equal(isOrdinaryPassDeformation(T, mesh), false);
+  // Index 3 is absent. Check 0, then reject the new accessor at 4 before 7.
+  assert.deepEqual(log, ['read length', 'keys', ...keys, 'read length', 'read length']);
+});
 
 function animatedInstances(t, relative = false) {
   const source = animatedMesh(t, {morph: true, relative});
