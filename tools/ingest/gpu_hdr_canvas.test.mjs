@@ -263,9 +263,11 @@ for(const sampleCount of [1,4]) test(`automatic forward output samples ${sampleC
   const {f,compute}=studioFixture();
   f.source.forwardStudio=true;
   const owner=await make(f,{forwardExposure:true,target:{alphaMode:'premultiplied'},renderTarget:{sampleCount}});
-  const camera={isPerspectiveCamera:true,projectionMatrix:{elements:[1,0,0,0,0,2]},near:0.1,far:100};
+  const camera={isPerspectiveCamera:true,projectionMatrix:{elements:[1,0,0,0,0,2,0,0,-0.25,0.5]},near:0.1,far:100};
   owner.render({camera});
   assert.equal(owner.diagnostics.renderer.contactActive,true);
+  const packet=f.calls.writes.at(-1).bytes;
+  assert.deepEqual([...new Float32Array(packet.buffer,packet.byteOffset+packet.byteLength-16,4)],[.5,.125,.25,0]);
   assert.equal(owner.diagnostics.renderer.sensorGlare,true);
   assert.equal(owner.diagnostics.renderer.autoExposureEnabled,true);
   assert.equal(compute.length,2);

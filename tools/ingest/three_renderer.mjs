@@ -3163,7 +3163,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
           const sessDiag = this._session?.diagnostics?.renderer;
           if (sessDiag) {
             if (forwardStudio) {
-              this.info.f3d.visualPreset.aoMode = sessDiag.contactActive ? 'paired-horizons' : 'none';
+              this.info.f3d.visualPreset.aoMode = sessDiag.contactActive ? 'surface-contact' : 'none';
               this.info.f3d.visualPreset.sensorGlare = sessDiag.sensorGlare === true;
               this.info.f3d.visualPreset.autoExposure = sessDiag.autoExposureEnabled === true;
             }

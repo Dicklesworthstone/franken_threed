@@ -56,6 +56,75 @@ test('studio and cinematic meter HDR while parity keeps the original output shad
   assert.equal(typeof createGpuAutoExposure, 'function');
 });
 
+test('forward contact light rejects depth breaks and transparent donors and tracks reversed Z',async()=>{
+  const session=await launchChromeWebGpuSession();
+  try{
+    const codes=[1,4].map(contactSamples=>buildAnimationOutputWgsl({
+      format:'rgba8unorm',outputColorSpace:'linear',contactSamples,
+    }));
+    const gpu=await session.runGpuScript(`async ({device},codes)=>{
+      const size=[256,128],pixels=new Uint8Array(256*128*4);
+      for(let i=0;i<256*128;i++){
+        const x=i%256;
+        pixels.set(x>=224?[255,0,0,0]:x>=96&&x<128?[255,0,0,255]:[160,160,160,x===92?128:255],4*i);
+      }
+      const input=device.createTexture({size,format:'rgba8unorm',usage:6});
+      const target=device.createTexture({size,format:'rgba8unorm',usage:17});
+      const info=device.createBuffer({size:48,usage:72});
+      const read=device.createBuffer({size:1024*128,usage:9});
+      device.queue.writeTexture({texture:input},pixels,{bytesPerRow:1024},size);
+      const values=[];
+      for(const count of [1,4]){
+        const depth=device.createTexture({size,sampleCount:count,format:'depth32float',usage:20});
+        const module=device.createShaderModule({code:codes[count===1?0:1]});
+        const pipeline=await device.createRenderPipelineAsync({layout:'auto',vertex:{module,entryPoint:'vertex_main'},
+          fragment:{module,entryPoint:'fragment_main',targets:[{format:'rgba8unorm'}]}});
+        const group=device.createBindGroup({layout:pipeline.getBindGroupLayout(0),entries:[
+          {binding:0,resource:input.createView()},{binding:1,resource:{buffer:info}},{binding:7,resource:depth.createView()}]});
+        for(const sign of [1,-1]){
+          const fragment=device.createShaderModule({code:
+            '@fragment fn scene(@builtin(position) p:vec4f)->@builtin(frag_depth) f32 {'+
+            'let x=floor(p.x); var z=0.5; if(x<64.0){z+=0.005*x;} '+
+            'if((x>=96 && x<128) || x>=224){z-=0.015625;} if(x>=160 && x<192){z-=0.375;} '+
+            (sign===1?'return z;}':'return 1.0-z;}')});
+          const fill=await device.createRenderPipelineAsync({layout:'auto',vertex:{module,entryPoint:'vertex_main'},
+            fragment:{module:fragment,entryPoint:'scene',targets:[]},multisample:{count},
+            depthStencil:{format:'depth32float',depthWriteEnabled:true,depthCompare:'always'}});
+          device.queue.writeBuffer(info,0,new Float32Array([1,0,0,0,sign,0,0,0,0.5,0.125,-0.25,0]));
+          const enc=device.createCommandEncoder();
+          const pre=enc.beginRenderPass({colorAttachments:[],depthStencilAttachment:{
+            view:depth.createView(),depthLoadOp:'clear',depthClearValue:1,depthStoreOp:'store'}});
+          pre.setPipeline(fill);pre.draw(3);pre.end();
+          const pass=enc.beginRenderPass({colorAttachments:[{view:target.createView(),loadOp:'clear',storeOp:'store'}]});
+          pass.setPipeline(pipeline);pass.setBindGroup(0,group);pass.draw(3);pass.end();
+          enc.copyTextureToBuffer({texture:target},{buffer:read,bytesPerRow:1024},size);
+          device.queue.submit([enc.finish()]);await read.mapAsync(1);
+          const data=new Uint8Array(read.getMappedRange());
+          values.push([20,92,94,158,222,224].map(x=>[0,1,2,3].map(c=>{
+            let sum=0;for(let y=16;y<112;y++)sum+=data[4*(256*y+x)+c];
+            return sum/96;
+          })));
+          read.unmap();
+        }
+        depth.destroy();
+      }
+      for(const resource of [input,target,info,read])resource.destroy();
+      return values;
+    }`,codes);
+    assert.equal(gpu.ok,true,JSON.stringify(gpu));
+    for(const [tilt,alpha,crease,far,clear,hidden] of gpu.result){
+      assert.deepEqual(tilt,[160,160,160,255]);
+      assert.deepEqual(alpha,[160,160,160,128]);
+      assert.ok(crease[0]<155 && crease[0]>crease[1]+5 && crease[1]===crease[2],JSON.stringify(crease));
+      assert.deepEqual(far,tilt);
+      assert.deepEqual(clear,tilt);
+      assert.equal(hidden[3],0);
+    }
+    assert.deepEqual(gpu.result[0],gpu.result[1]);
+    assert.deepEqual(gpu.result[2],gpu.result[3]);
+  }finally{await session.close();}
+});
+
 test('extended AgX preserves the SDR toe and separates highlights in a half-float attachment',async()=>{
   const session=await launchChromeWebGpuSession();
   try{
@@ -117,7 +186,7 @@ test('forward glare spreads a bounded HDR source without coloring transparent ed
       const size=[512,288],input=device.createTexture({size,format:'rgba16float',usage:6});
       const depth=device.createTexture({size,format:'depth24plus',usage:4});
       const target=device.createTexture({size,format:'rgba8unorm',usage:17});
-      const params=device.createBuffer({size:32,usage:72});
+      const params=device.createBuffer({size:48,usage:72});
       const read=device.createBuffer({size:2064,usage:9});
       const group=device.createBindGroup({layout:pipeline.getBindGroupLayout(0),entries:[
         {binding:0,resource:input.createView()},{binding:1,resource:{buffer:params}},

@@ -199,44 +199,96 @@ fn lens_scatter(color:vec3f, xy:vec2f) -> vec3f {
 }
 `;
 
-// Sample opposite horizons in reciprocal depth. A tilted plane has equal
-// and opposite slopes, while a crease subtends a positive angle. Fade
-// distant layers before summing so silhouettes don't cast broad halos.
+// Gather the hemisphere above the visible tangent plane. Perspective depth
+// is affine on a plane. The nearer of the two one-sided derivatives usually
+// stays on the receiver even where a silhouette cuts across the pixel quad.
 function contactWgsl(samples) {
   return /* wgsl */ `
 @group(0) @binding(7) var contact_z: texture_depth_${samples === 4 ? "multisampled_" : ""}2d;
-fn horizon_pair(p:vec2i, extent:vec2i, offset:vec2i, center:f32, scale:f32) -> f32 {
-  let a=p+offset;
-  let b=p-offset;
-  if(any(min(a,b)<vec2i(0)) || any(max(a,b)>=extent)){return 0.0;}
-  let z=vec2f(textureLoad(contact_z,a,0),textureLoad(contact_z,b,0));
-  let slopes=(center-z)*(scale/length(vec2f(offset)));
-  let slope=slopes*inverseSqrt(vec2f(1)+slopes*slopes);
-  let weight=1.0-smoothstep(1.25,4.0,max(abs(slopes.x),abs(slopes.y)));
-  return max(0.0,slope.x+slope.y-0.045)*weight;
+fn contact_slope(p:vec2i, axis:vec2i, last:vec2i, z:f32) -> f32 {
+  let a=textureLoad(contact_z,max(p-axis,vec2i(0)),0);
+  let b=textureLoad(contact_z,min(p+axis,last),0);
+  let left=all(p>=axis) && a>0.0 && a<1.0;
+  let right=all(p+axis<=last) && b>0.0 && b<1.0;
+  if(!left && !right){return 0.0;}
+  return select(z-b,a-z,left && (!right || abs(a-z)<abs(b-z)));
 }
-fn contact_light(p:vec2i) -> f32 {
-  if(info.contact.x==0.0){return 1.0;}
-  let z=textureLoad(contact_z,p,0);
-  if(z>=1.0 || z<=0.0){return 1.0;}
+fn contact_gather(p:vec2i,z:f32) -> vec3f {
   let extent=vec2i(textureDimensions(contact_z));
   let h=f32(extent.y);
-  let d=select(z,1.0-z,info.contact.x<0.0);
-  let scale=h*info.contact.x/max(1.0-d+info.contact.y,1e-7);
-  // Stable interleaved rotation breaks up fixed-distance outlines.
+  let focal=h*abs(info.contact.x);
+  let aspect=select(1.0,info.lens.x*f32(extent.x)/focal,info.lens.x>0.0);
+  let inv=select(1.0-z,z,info.contact.x<0.0)+info.contact.y;
+  let scale=h*info.contact.x/max(inv,1e-7);
+  let last=extent-vec2i(1);
+  let g=scale*vec2f(contact_slope(p,vec2i(1,0),last,z),contact_slope(p,vec2i(0,1),last,z));
+  let axis=vec2f(aspect,1.0);
+  let ray=(vec2f(p)+0.5-(0.5+info.lens.yz)*vec2f(extent))/(focal*axis);
+  let normal=normalize(vec3f(-g*axis,1.0-dot(g*axis,ray)));
+  // Work in projected pixel units at the receiver. The radius tracks lens
+  // magnification without assuming a particular world unit or near plane.
+  let radius=clamp(0.105*focal,4.0,max(4.0,0.13*h));
+  let bias=0.14+min(radius,abs(scale)*1.2e-7);
+  // Interleave neighbouring arcs. A small, frame-stable phase offset
+  // breaks up repeated silhouettes at the outer samples of the spiral.
   let j=fract(52.9829189*fract(dot(vec2f(p),vec2f(0.06711056,0.00583715))));
-  let angle=j*1.57079633;
-  let dir=vec2f(cos(angle),sin(angle));
-  let radius=fract(3.0*j);
-  let r=vec2i(round(dir*max(1.0,h*(0.002+0.004*radius))));
-  let s=vec2i(round(vec2f(dir.x-dir.y,dir.x+dir.y)*max(1.0,h*(0.006+0.012*radius))));
-  let close=horizon_pair(p,extent,r,z,scale)+horizon_pair(p,extent,vec2i(-r.y,r.x),z,scale);
-  let wide=horizon_pair(p,extent,s,z,scale)+horizon_pair(p,extent,vec2i(-s.y,s.x),z,scale);
-  return exp2(-0.36*close-0.24*wide);
+  let angle=f32((p.x & 1)+2*(p.y & 1))*1.57079633+0.68*j;
+  var dir=vec2f(cos(angle),sin(angle));
+  var blocked=0.0;
+  var returned=vec3f(0);
+  for(var i=0u;i<12u;i++){
+    let t=(f32(i)+0.25+0.5*j)/12.0;
+    let offset=round(dir*(1.5+radius*t*t)*axis);
+    dir=mat2x2f(-0.737369,0.675490,-0.675490,-0.737369)*dir;
+    let q=p+vec2i(offset);
+    if(any(q<vec2i(0)) || any(q>last)){continue;}
+    let depth=textureLoad(contact_z,q,0);
+    if(depth<=0.0 || depth>=1.0){continue;}
+    // Divide the view-space displacement by the sampled depth. In this
+    // basis the projected tangent cancels exactly on a tilted plane.
+    let dz=(z-depth)*scale;
+    let delta=vec3f(offset/axis-ray*dz,dz);
+    let dist2=dot(delta,delta);
+    let reach=radius*max(0.0,1.0+dz/focal);
+    let facing=(dot(normal,delta)-bias)*inverseSqrt(max(dist2,1e-6));
+    let weight=max(facing-0.075,0.0)*max(0.0,1.0-dist2/max(reach*reach,1e-5));
+    if(weight>0.0){
+      let donor=textureLoad(source,q,0);
+      if(donor.a<0.999){continue;}
+      let radiance=max(vec3f(0),donor.rgb);
+      let peak=max(radiance.r,max(radiance.g,radiance.b));
+      returned+=weight*radiance/(0.22+peak);
+      blocked+=weight;
+    }
+  }
+  // Return some intercepted radiance in the neighbour's hue.
+  return vec3f(blocked)-0.58*returned;
+}
+fn contact_light(p:vec2i,color:vec3f,alpha:f32) -> vec3f {
+  if(info.contact.x==0.0){return color;}
+  let z=textureLoad(contact_z,p,0);
+  let valid=z>0.0 && z<1.0 && alpha>=0.999 && all(p<vec2i(textureDimensions(contact_z)));
+  var blocked=vec3f(0);
+  if(valid){blocked=contact_gather(p,z);}
+  // Share estimates between adjacent lanes of the raster quad. Weight
+  // against relative depth as in a bilateral upsample, so sky and distant
+  // silhouettes cannot contaminate a surface. Derivatives stay uniform.
+  let inv=select(1.0-z,z,info.contact.x<0.0)+info.contact.y;
+  let value=vec4f(blocked,select(-1.0,inv,valid));
+  let dx=dpdxFine(value);
+  let dy=dpdyFine(value);
+  if(!valid){return color;}
+  let gap=vec2f(dx.w,dy.w)*(abs(info.contact.x)*f32(textureDimensions(contact_z).y)/max(inv,1e-7));
+  let blend=0.83*(1.0-smoothstep(vec2f(1.0),vec2f(5.0),abs(gap)));
+  let weight=blend/(1.0+blend.x+blend.y)*(1.0-2.0*vec2f(p & vec2i(1)));
+  let filtered=blocked+weight.x*dx.xyz+weight.y*dy.xyz;
+  // Protect self-luminous pixels and keep lens glare outside the AO.
+  let peak=max(color.r,max(color.g,color.b));
+  let occlusion=clamp(1.0-exp2(-0.82*filtered),vec3f(0),vec3f(0.82));
+  return color*(1.0-occlusion/(1.0+0.25*peak*peak));
 }
 `;
 }
-
 /** Builds the final output shader WGSL for inspection, compilation, or hardware GPU testing. */
 export function buildAnimationOutputWgsl({
   format = "bgra8unorm",
@@ -296,10 +348,10 @@ export function buildAnimationOutputWgsl({
           "var color = input_color * (info.exposure * clamp(auto_exposure.x, 0.0625, 16.0));",
         )
     : base0;
+  if (contactSamples) base = base.replace("color=tone_map(color);",
+    "color=contact_light(vec2i(position.xy),color,alpha);\n  color=tone_map(color);");
   if (sensorGlare) base = base.replace("color=tone_map(color);",
     "if(info.contact.z>0.0 && alpha>=0.999){color=lens_scatter(color,position.xy);}\n  color=tone_map(color);");
-  if (contactSamples) base = base.replace("color=tone_map(color);",
-    "if(alpha>=0.999){color*=contact_light(vec2i(position.xy));}\n  color=tone_map(color);");
   if (localExposure) {
     const leStrength = Math.max(0, Math.min(1, Number.isFinite(localExposureStrength) ? localExposureStrength : 0.35));
     const bindAnchor = autoExposure
@@ -362,7 +414,7 @@ export function buildAnimationOutputWgsl({
       .replace(
         "output_alpha: u32 }",
         "output_alpha: u32" + (outputColorMatrix ? ", output_matrix: mat3x3<f32>" : "") +
-          (contactSamples ? ", contact: vec4f" : "") + " }",
+          (contactSamples ? ", contact: vec4f, lens: vec4f" : "") + " }",
       )
       .replace("// OUTPUT_GAMUT", outputColorMatrix ? "color=info.output_matrix*color;" : "")
       .replace("// OUTPUT_TRANSFER", transferChunk)
@@ -429,7 +481,7 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
   if (options.localExposure !== undefined && typeof options.localExposure !== "boolean")
     fail("OPTIONS", "localExposure must be boolean");
   const outputColorMatrix = animationOutputColorMatrix(options.outputColorMatrix);
-  const parameterBytes = (outputColorMatrix ? 64 : 16) + (contactSamples ? 16 : 0);
+  const parameterBytes = (outputColorMatrix ? 64 : 16) + (contactSamples ? 32 : 0);
   if (options.sourceOutput !== undefined && typeof options.sourceOutput !== 'boolean')
     fail("OPTIONS", "sourceOutput must be boolean");
   if (
@@ -718,9 +770,14 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
           if (projection) {
             if (!Number.isFinite(Math.fround(projection[0])) || !Number.isFinite(Math.fround(projection[1])) || projection[1] < 0)
               fail("OPTIONS", "Invalid contact depth projection");
-            data.setFloat32(parameterBytes - 16, projection[0], true);
-            data.setFloat32(parameterBytes - 12, projection[1], true);
-            if (glareAtlas) data.setFloat32(parameterBytes - 8, 1, true);
+            data.setFloat32(parameterBytes - 32, projection[0], true);
+            data.setFloat32(parameterBytes - 28, projection[1], true);
+            if (glareAtlas) data.setFloat32(parameterBytes - 24, 1, true);
+            for(let i=0;i<3;i++){
+              const lens=projection[i+2] ?? 0;
+              if(!Number.isFinite(Math.fround(lens))) fail("OPTIONS","Invalid contact lens");
+              data.setFloat32(parameterBytes-16+i*4,lens,true);
+            }
           }
         }
         if (outputColorMatrix) for (let column = 0; column < 3; column++)

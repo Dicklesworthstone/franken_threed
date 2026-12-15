@@ -703,7 +703,8 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
                 : activeVisualPipeline?.encodeCurrentBloom?.(post, presentSource);
               haloPasses = visualBloom ? 0 : (bloom?.passes ?? 0);
               const cam = contactSamples ? input?.camera : null;
-              const yScale = Math.abs(cam?.projectionMatrix?.elements?.[5]);
+              const lens = cam?.projectionMatrix?.elements;
+              const yScale = Math.abs(lens?.[5]);
               contactActive = Boolean(cam?.isPerspectiveCamera && !cam.isArrayCamera && !renderMeta?.hasArrayViews &&
                 cam.near > 0 && cam.far > cam.near && yScale > 0 && Number.isFinite(yScale) &&
                 !sceneFrame.scissor && !sceneFrame.viewport);
@@ -734,7 +735,8 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
               finalOutput.render({
                 source: presentSource,
                 ...(contactSamples ? {contactDepth: handles.depth, contactProjection: contactActive ?
-                  [yScale * ((input.frameReversedZ ?? reversedDepthBuffer) ? -0.5 : 0.5), cam.near / (cam.far - cam.near)] : null} : {}),
+                  [yScale * ((input.frameReversedZ ?? reversedDepthBuffer) ? -0.5 : 0.5), cam.near / (cam.far - cam.near),
+                    0.5*Math.abs(lens[0] ?? 0), -0.5*(lens[8] ?? 0), 0.5*(lens[9] ?? 0)] : null} : {}),
                 target,
                 ...selected,
                 ...(autoExposure && !autoExposure.disposed ? {autoExposureBuffer: autoExposure.stateBuffer} : {}),
