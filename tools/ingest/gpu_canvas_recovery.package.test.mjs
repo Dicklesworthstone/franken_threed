@@ -4,54 +4,21 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
+import {registerHooks} from 'node:module';
 import {pathToFileURL} from 'node:url';
+import {buildAnimation} from './build_animation.mjs';
 import {recoveryFixture} from './gpu_canvas_recovery_test_fixture.mjs';
 
-// Exercise the real builder and emitted recovery/canvas/HDR/output modules.
-// Model decoding, pose metadata and the unrelated mesh/source-renderer factory
-// are explicit boundaries, not a claim of glTF decoding or Three.js parity.
+// Use the shipped builder, including the static dependencies it discovers.
 const production = ['gpu_canvas_recovery.mjs', 'gpu_canvas.mjs', 'gpu_canvas_renderer.mjs',
   'gpu_hdr_canvas.mjs', 'gpu_render_target.mjs', 'animation_output.mjs', 'three_canvas_recovery.mjs'];
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
-async function toolkit(t) {
+function toolkit(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'f3d-recovery-package-'));
   t.after(() => fs.rmSync(root, {recursive: true, force: true}));
-  const tool = path.join(root, 'toolkit'); fs.mkdirSync(tool);
-  const builder = fs.readFileSync(new URL('./build_animation.mjs', import.meta.url), 'utf8');
-  // Satisfy unexercised emitted entry exports, with throwing bodies so accidental
-  // use cannot masquerade as a successfully executed production component.
-  const names = new Map();
-  for (const match of builder.matchAll(/["'](?:\.\/)?([a-z][\w.]*\.mjs)["']/g)) names.set(match[1], new Set());
-  for (const match of builder.matchAll(/export \{([^{}]+)\} from '\.\/([^']+)'/g)) {
-    if (!names.has(match[2])) names.set(match[2], new Set());
-    for (const name of match[1].split(',')) {
-      if (/^[A-Za-z]\w*$/.test(name.trim())) names.get(match[2]).add(name.trim());
-    }
-  }
-  for (const [file, exports] of names) {
-    fs.writeFileSync(path.join(tool, file), [...exports].map(name =>
-      `export function ${name}(){throw new Error('Unexercised fixture: ${file}:${name}');}`).join('\n') + '\n');
-  }
-  fs.writeFileSync(path.join(tool, 'animation_runtime.mjs'), `
-export class AnimationPoseError extends Error { constructor(code,message){super(message);this.code=code;} }
-export function createAnimationPlayer(definition){return {nodeCount:definition.nodes.length,clips:[],instances:[],morphWeights:[],dispose(){}};}
-`);
-  fs.writeFileSync(path.join(tool, 'animation_gltf.mjs'), `
-export function decodeGltfAnimation(model){return {format:'f3d-animation-v1',nodes:model.nodes??[],clips:[],skins:[],instances:[],ignoredChannels:[]};}
-`);
-  fs.writeFileSync(path.join(tool, 'gltf_instancing.mjs'), `
-export function expandGltfInstances(json){return {json,instanceCount:0,instanceOrigins:{}};}
-`);
-  fs.writeFileSync(path.join(tool, 'three_scene.mjs'), `
-export class ThreeSceneError extends Error {}
-export function createGpuThreeScene(device,scene,options){return scene.construct(device,options);}
-`);
-  for (const name of production) fs.copyFileSync(new URL('./' + name, import.meta.url), path.join(tool, name));
-  fs.writeFileSync(path.join(tool, 'build_animation.mjs'), builder);
-  const {buildAnimation} = await import(pathToFileURL(path.join(tool, 'build_animation.mjs')));
   const entry = path.join(root, 'source.gltf');
   fs.writeFileSync(entry, JSON.stringify({asset: {version: '2.0'}, nodes: [{name: 'source fixture'}]}));
-  return {root, tool, entry, buildAnimation};
+  return {root, entry, buildAnimation};
 }
 function verify(result, out) {
   assert.equal(new Set(result.emittedFiles).size, result.emittedFiles.length);
@@ -65,7 +32,7 @@ function verify(result, out) {
 }
 for (const source of [false, true]) for (const hdr of [false, true]) {
   test(`relocated ${source ? 'source' : 'factory'} ${hdr ? 'HDR' : 'direct'} package renders, loses, reconstructs and resumes`, async t => {
-    const kit = await toolkit(t), out = path.join(kit.root, 'built');
+    const kit = toolkit(t), out = path.join(kit.root, 'built');
     const result = kit.buildAnimation(kit.entry, out, {webgpu: true, canvasRecovery: true, threeScene: source});
     verify(result, out); assert.match(result.gpuCanvasRecovery, /explicit-device-loss/);
     assert.equal(result.accelerationClaim, false);
@@ -73,8 +40,21 @@ for (const source of [false, true]) for (const hdr of [false, true]) {
     assert.ok(!result.emittedFiles.includes('animation_environment.mjs'));
     assert.ok(!result.emittedFiles.includes('animation_background.mjs'));
     const relocated = path.join(kit.root, 'deployment');
-    fs.renameSync(out, relocated); fs.renameSync(kit.tool, kit.tool + '-unavailable');
+    fs.renameSync(out, relocated);
     fs.renameSync(kit.entry, kit.entry + '-unavailable');
+    const prefix = pathToFileURL(fs.realpathSync(relocated) + path.sep).href;
+    const hooks = registerHooks({resolve(name, context, next) {
+      const result = next(name, context);
+      if (context.parentURL?.startsWith(prefix)) assert.ok(result.url.startsWith(prefix), result.url);
+      // Only the scene factory called by the recovery adapter is recorded.
+      // The playback entry still imports the real scene module and its dependencies.
+      if (source && context.parentURL === prefix + 'three_canvas_recovery.mjs' && name === './three_scene.mjs') {
+        const factory = 'export function createGpuThreeScene(device,scene,options){return scene.construct(device,options)}';
+        return {url: 'data:text/javascript,' + encodeURIComponent(factory), shortCircuit: true};
+      }
+      return result;
+    }});
+    t.after(() => hooks.deregister());
     const f = recoveryFixture(), first = f.enqueue(f.device('first'));
     const api = await import(pathToFileURL(path.join(relocated, 'gpu_playback.mjs')));
     assert.equal(f.gpu.requests.length, 0, 'import must not initialize a device');
@@ -116,7 +96,7 @@ for (const source of [false, true]) for (const hdr of [false, true]) {
 }
 
 test('disabled recovery preserves default package bytes and source packages do not implicitly gain recovery', async t => {
-  const kit = await toolkit(t);
+  const kit = toolkit(t);
   for (const settings of [{}, {webgpu: true}, {webgpu: true, threeScene: true}]) {
     const index = Object.keys(settings).length, a = path.join(kit.root, 'default-' + index), b = path.join(kit.root, 'disabled-' + index);
     const left = kit.buildAnimation(kit.entry, a, settings), right = kit.buildAnimation(kit.entry, b, {...settings, canvasRecovery: false});
@@ -128,7 +108,7 @@ test('disabled recovery preserves default package bytes and source packages do n
 });
 
 test('recovery packaging rejects invalid switches before input access and charges every emitted byte', async t => {
-  const kit = await toolkit(t), missing = path.join(kit.root, 'missing.gltf');
+  const kit = toolkit(t), missing = path.join(kit.root, 'missing.gltf');
   for (const settings of [{canvasRecovery: true}, ...[null, 0, 1, {}, 'yes'].map(canvasRecovery => ({webgpu: true, canvasRecovery}))])
     assert.throws(() => kit.buildAnimation(missing, path.join(kit.root, 'never'), settings), /canvasRecovery must be boolean and requires webgpu:true/);
   assert.equal(fs.existsSync(path.join(kit.root, 'never')), false);
@@ -142,7 +122,7 @@ test('recovery packaging rejects invalid switches before input access and charge
 });
 
 test('combined source/HDR/environment/background packages deduplicate recovery dependencies without enabling unrelated features', async t => {
-  const kit = await toolkit(t), options = {webgpu: true, threeScene: true, canvasRecovery: true,
+  const kit = toolkit(t), options = {webgpu: true, threeScene: true, canvasRecovery: true,
     environment: true, background: true, hdr: true, rigidGeometry: true};
   const out = path.join(kit.root, 'combined'), result = kit.buildAnimation(kit.entry, out, options);
   verify(result, out);
