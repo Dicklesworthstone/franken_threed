@@ -394,16 +394,33 @@ export function buildAnimationOutputWgsl({
     color=pow(clamp(mix(vec3<f32>(agx_l),agx_p,${lookParams.saturation.toFixed(4)}),vec3<f32>(0.0),vec3<f32>(1.0)),vec3<f32>(2.2));`,
     );
   }
+  const agxClamp = "return clamp(from_rec2020*color,vec3<f32>(0.0),vec3<f32>(1.0));";
   if (extendedHdr) {
     // Preserve the SDR AgX response through scene white. Roll the excess
     // into the remaining 1000/203 headroom in linear light, before transfer.
     // A shared shoulder for all channels preserves the source highlight hue.
     base = base.replace("color=inset*(to_rec2020*color);",
       "let highlight=max(color,vec3f(0));\n    color=inset*(to_rec2020*color);")
-      .replace("return clamp(from_rec2020*color,vec3<f32>(0.0),vec3<f32>(1.0));", `let sdr=clamp(from_rec2020*color,vec3f(0),vec3f(1));
+      .replace(agxClamp, `let sdr=clamp(from_rec2020*color,vec3f(0),vec3f(1));
     let peak_rgb=max(1.0,max(highlight.x,max(highlight.y,highlight.z)));
     let shoulder=(peak_rgb-1.0)/(peak_rgb+5.0);
     return sdr+(highlight/peak_rgb)*((1000.0/203.0-1.0)*shoulder*shoulder);`);
+  } else if (autoExposure && !sourceOutput) {
+    // Compress the last fifth of the distance from gray to the SDR gamut
+    // boundary. A shared chroma scale avoids flattening one primary while
+    // the others keep rising. The shoulder enters with unit slope.
+    base = base.replace(agxClamp, `var rgb=from_rec2020*color;
+    let brightest=max(rgb.r,max(rgb.g,rgb.b));
+    if (brightest>0.8) {
+      let gray=clamp(dot(rgb,vec3f(0.2126,0.7152,0.0722)),0.0,1.0);
+      let knee=0.2*(1.0-gray);
+      let excess=brightest-(1.0-knee);
+      if (excess>0.0) {
+        let loss=excess*excess/max((excess+knee)*(brightest-gray),1e-8);
+        rgb=mix(rgb,vec3f(gray),loss);
+      }
+    }
+    return clamp(rgb,vec3f(0),vec3f(1));`);
   }
   const quantizes8Bit = !format.endsWith("float");
   const applyDither = dither === "blue-noise-triangular" && quantizes8Bit;

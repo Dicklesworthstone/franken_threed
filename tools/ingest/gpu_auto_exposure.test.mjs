@@ -130,46 +130,76 @@ test('forward contact light rejects depth breaks and transparent donors and trac
   }finally{await session.close();}
 });
 
-test('extended AgX preserves the SDR toe and separates highlights in a half-float attachment',async()=>{
+test('AgX separates extended highlights and protects metered SDR primary ramps',async()=>{
   const session=await launchChromeWebGpuSession();
   try{
-    const codes=[false,true].map(extendedHdr=>buildAnimationOutputWgsl({
-      format:'rgba16float',outputColorSpace:'linear',sourceOutput:true,extendedHdr,
+    const codes=[
+      {sourceOutput:true}, {sourceOutput:true,extendedHdr:true},
+      {}, {autoExposure:true}, {sourceOutput:true,autoExposure:true},
+    ].map(options=>({
+      code:buildAnimationOutputWgsl({format:'rgba16float',outputColorSpace:'linear',...options}),
+      metered:options.autoExposure===true,
     }));
     const gpu=await session.runGpuScript(`async ({device},codes)=>{
-      const ramp=[0,.05,.18,1,4,16,64,65504], size=[ramp.length,1];
+      const ramp=[0,.05,.18,1,4,16,64,65504].map(x=>[x,x,x,.5]);
+      for(let i=0;i<3;i++)for(const x of [.05,2,4,8,16,32,64,128]){
+        const pixel=[0,0,0,.25];pixel[i]=x;ramp.push(pixel);
+      }
+      const size=[ramp.length,1];
       const input=device.createTexture({format:'rgba16float',size,usage:6});
       const target=device.createTexture({format:'rgba16float',size,usage:17});
-      const params=device.createBuffer({size:16,usage:72});
+      const params=device.createBuffer({size:16,usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST});
       const read=device.createBuffer({size:256,usage:9});
       device.queue.writeBuffer(params,0,new Uint32Array([0x3f800000,5,0,0]));
-      device.queue.writeTexture({texture:input},new Float16Array(ramp.flatMap(x=>[x,x,x,0.5])),{},size);
+      device.queue.writeTexture({texture:input},new Float16Array(ramp.flat()),{},size);
       const values=[];
-      for(const code of codes){
+      for(const {code,metered} of codes){
         const module=device.createShaderModule({code});
         const pipeline=await device.createRenderPipelineAsync({layout:'auto',vertex:{module,entryPoint:'vertex_main'},
           fragment:{module,entryPoint:'fragment_main',targets:[{format:'rgba16float'}]}});
-        const group=device.createBindGroup({layout:pipeline.getBindGroupLayout(0),entries:[
-          {binding:0,resource:input.createView()},{binding:1,resource:{buffer:params}}]});
+        const entries=[{binding:0,resource:input.createView()},{binding:1,resource:{buffer:params}}];
+        // The first float also supplies unit exposure to the metered variant.
+        if(metered)entries.push({binding:2,resource:{buffer:params}});
+        const group=device.createBindGroup({layout:pipeline.getBindGroupLayout(0),entries});
         const enc=device.createCommandEncoder();
         const pass=enc.beginRenderPass({colorAttachments:[{view:target.createView(),loadOp:'clear',storeOp:'store'}]});
         pass.setPipeline(pipeline);pass.setBindGroup(0,group);pass.draw(3);pass.end();
         enc.copyTextureToBuffer({texture:target},{buffer:read,bytesPerRow:256},size);
         device.queue.submit([enc.finish()]);await read.mapAsync(1);
-        values.push(Array.from(new Float16Array(read.getMappedRange(),0,ramp.length*4)));read.unmap();
+        const pixels=Array.from(new Float16Array(read.getMappedRange(),0,ramp.length*4));read.unmap();
+        values.push(ramp.map((_,i)=>pixels.slice(i*4,i*4+4)));
       }
       for(const resource of [read,params,target,input])resource.destroy();
       return values;
     }`,codes);
     assert.equal(gpu.ok,true,JSON.stringify(gpu));
-    const [sdr,hdr]=gpu.result;
-    assert.deepEqual(hdr.slice(0,16),sdr.slice(0,16));
-    assert.ok(sdr.every(x=>x<=1));
-    for(let i=16;i<hdr.length;i+=4){
-      assert.ok(hdr[i]>hdr[i-4] && hdr[i]<=4.93);
-      assert.equal(hdr[i+3],.5);
+    const [sdr,hdr,plain,metered,meteredSource]=gpu.result;
+    assert.deepEqual(meteredSource,sdr);
+    assert.deepEqual(hdr.slice(0,4),sdr.slice(0,4));
+    assert.ok(sdr.flat().every(x=>x<=1));
+    for(let i=4;i<8;i++){
+      assert.ok(hdr[i][0]>hdr[i-1][0] && hdr[i][0]<=4.93);
+      assert.equal(hdr[i][3],.5);
     }
-    assert.ok(hdr[20]>1 && hdr[28]>4.8);
+    assert.ok(hdr[5][0]>1 && hdr[7][0]>4.8);
+    assert.deepEqual(metered.slice(0,8),plain.slice(0,8));
+    for(let c=0;c<3;c++){
+      const first=8*(c+1);
+      const before=plain.slice(first,first+8),after=metered.slice(first,first+8);
+      assert.deepEqual(after[0],before[0]);
+      const channel=after.map(pixel=>pixel[c]);
+      assert.ok(before.some(pixel=>pixel[c]===1),'fixture must reach the source clamp');
+      assert.ok(channel.every(x=>x>=0 && x<1),JSON.stringify(channel));
+      for(let i=1;i<=5;i++)assert.ok(channel[i]>channel[i-1],JSON.stringify(channel));
+      for(const [i,pixel] of after.entries()){
+        assert.equal(pixel[3],.25);
+        // At extreme exposures AgX itself converges toward white. Preserve
+        // the channel ordering it produced, including the green crossover.
+        const rgb=before[i].slice(0,3);
+        const peak=rgb.indexOf(Math.max(...rgb));
+        assert.equal(Math.max(...pixel.slice(0,3)),pixel[peak]);
+      }
+    }
   }finally{await session.close();}
 });
 
