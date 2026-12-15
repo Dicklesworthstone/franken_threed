@@ -1088,13 +1088,16 @@ export function planAutoShadowStaging(nodes, {
     if (b && medianR > 1e-4) {
       const distCam = camPos ? Math.hypot(b.cx - camPos[0], b.cy - camPos[1], b.cz - camPos[2]) : Infinity;
       const enclosesCam = camPos !== null && distCam < b.r * 0.98;
-      if (b.r > medianR * 50 || (enclosesCam && b.r > Math.max(medianR * 25, 40) && item.hasBackSide)) {
-        // A large floor should catch the subject's shadow without expanding
-        // the light frustum to the scale of the entire ground plane.
-        if (!item.hasBackSide && b.maxY - b.minY < b.r * 1e-4) {
-          groundReceivers.push(item.mesh);
-          continue;
-        }
+      const oversized = b.r > medianR * 50;
+      // A large floor should catch the subject's shadow without expanding
+      // the light frustum to the scale of the entire ground plane.
+      if (oversized && !item.hasBackSide && b.maxY - b.minY < b.r * 1e-4) {
+        groundReceivers.push(item.mesh);
+        continue;
+      }
+      // Scale alone cannot distinguish a sky dome from a building. Preserve
+      // front-facing geometry in both the caster and receiver depth fits.
+      if (item.hasBackSide && (oversized || (enclosesCam && b.r > Math.max(medianR * 25, 40)))) {
         bumpExcluded('sky-shell');
         continue;
       }

@@ -551,6 +551,17 @@ test('F3D-VQ2.7 unit: non-mutating Shadows-by-Default Auto-Stager policy matrix,
   assert.equal(single.casters.has(ground), false);
   assert.equal(single.receivers.has(skyDome), false);
   assert.equal(single.casters.has(cube), true);
+  // A small prop must not turn a full-size facade into a sky shell.
+  const building = new THREE.Mesh(new THREE.BoxGeometry(160, 200, 80), new THREE.MeshStandardMaterial());
+  building.position.set(0, 100, -160);
+  building.updateMatrixWorld(true);
+  const street = planAutoShadowStaging([brightDir, cube, hidden, building], {
+    stagingMode: 'full', camera: cam, three: THREE,
+  });
+  assert.equal(street.receivers.has(building), true);
+  assert.equal(street.casters.has(building), true);
+  assert.equal(street.casters.has(cube), true);
+  assert.equal(street.casters.has(hidden), false);
   // Strict JS immutability!
   assert.equal(brightDir.castShadow, false);
   assert.equal(brightDir.shadow.mapSize.x, 512);

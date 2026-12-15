@@ -775,6 +775,11 @@ export async function createGpuThreeScene(device,scene,{
     if(t?.isDepthTexture&&textureScan)return placeholderBinding(t,reflection);
     return textureBindings.binding(t,reflection,{initialize});
   }
+  // BatchedMesh requests the first ID upload in its per-view callback.
+  // Reserve the same version-zero storage for both passes, even when a
+  // shadow caster is invisible to the color camera. Leave its bytes alone.
+  const programTextureBinding=(texture,reflection,object)=>
+    textureBinding(texture,reflection,object.isBatchedMesh===true&&texture===object._indirectTexture);
   function checkedBatchHistory(operation){
     device.pushErrorScope('out-of-memory');device.pushErrorScope('validation');
     let result,error;
@@ -1031,7 +1036,7 @@ export async function createGpuThreeScene(device,scene,{
     }
     return null;
   }
-  const programShadows=()=>programShadowOwner??=(programSupport.createShadows?.(device,{bindingOf:t=>textureBinding(t),
+  const programShadows=()=>programShadowOwner??=(programSupport.createShadows?.(device,{bindingOf:programTextureBinding,
     sourceOf:programSource,instanceHistory,sourceAttributeCallbacks,
     clipping:programClippingControls,updateObject,captureBatch:captureProgramBatch})??
     fail('SHADOW','Program shadow maps need the program shadow owner'));
@@ -1180,7 +1185,7 @@ export async function createGpuThreeScene(device,scene,{
         if(direct&&texture&&!textures.has(texture)&&!shadowMap){
           ownedTextures().prepare([texture]);retainedTextures.add(texture);
         }
-        const binding=texture?textureBinding(texture,t,object.isBatchedMesh===true&&texture===object._indirectTexture):placeholderBinding(null,t);
+        const binding=texture?programTextureBinding(texture,t,object):placeholderBinding(null,t);
         if(texture&&t.comparison&&!shadowMap&&!textureScan&&
             (!texture.isDepthTexture||!binding.samplerDescriptor?.compare))
           fail('TEXTURE',`Sampler ${t.glslType} requires an acknowledged depth comparison binding`);

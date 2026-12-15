@@ -22,6 +22,7 @@ function recordingDevice() {
   device.createSampler = descriptor => ({...descriptor});
   device.createRenderPipeline = descriptor => ({...descriptor, getBindGroupLayout: () => ({})});
   device.queue.writeTexture = ({texture}, data) => {
+    texture.writes = (texture.writes ?? 0) + 1;
     texture.pixels.set(new Uint8Array(data.buffer ?? data, data.byteOffset ?? 0, data.byteLength));
   };
   const create = device.createCommandEncoder;
@@ -257,6 +258,10 @@ test('point-shadow faces and ArrayCamera views consume their own captured batch 
     const light = new T.PointLight(); light.position.z = 3; light.castShadow = true;
     light.shadow.mapSize.set(8, 8); scene.add(light);
   }}), expected = [];
+  const ids = f.device.textures.filter(t => t.format === 'r32uint' && !t.destroyed);
+  assert.equal(f.batch._indirectTexture.version, 0);
+  assert.equal(ids.length, 1);
+  assert.equal(ids[0].writes ?? 0, 0, 'compile allocates storage without requesting an ID upload');
   f.batch.geometry.setDrawRange(0, 0);
   let phase = 0, beforeShadow = 0, afterShadow = 0, afterRender = 0;
   f.batch.setCustomSort(list => list.sort((a, b) => phase % 2 ? b.index - a.index : a.index - b.index));
@@ -275,6 +280,7 @@ test('point-shadow faces and ArrayCamera views consume their own captured batch 
   };
   f.renderer.render(f.scene, f.camera); await f.renderer.waitForGPU();
   assert.equal(beforeShadow, 6); assert.equal(afterShadow, 6); assert.equal(afterRender, 2);
+  assert.ok(ids[0].writes > 0, 'the first onBeforeShadow request populates the reserved texture');
   assert.deepEqual(expected.map(frame => frame.shadow), [true, true, true, true, true, true, false, false]);
   assert.deepEqual(expected.slice(6).map(frame => frame.camera), ['0', '1']);
   const draws = submitted(f.device); assert.equal(draws.length, 16);

@@ -150,7 +150,7 @@ export function createThreeProgramShadowState({three: T}) {
   };
 }
 
-/** support: createThreeProgramSupport(); bindingOf(texture) -> {view, sampler, sampleType};
+/** support: createThreeProgramSupport(); bindingOf(texture, reflection, object) -> {view, sampler, sampleType};
  * sourceOf(object, wireframe) -> the attribute source a program reads, including
  * the scene's derived edge index when wireframe is true. Indexed points keep
  * their source index and use the existing bounded point-run draw lowering.
@@ -488,7 +488,7 @@ export function createThreeProgramShadows({three: T, device, support, bindingOf,
     return reflection.textures.map(t => {
       const value = samplers?.[t.name] ?? uniforms?.[t.name]?.value, texture = t.element === null ? value : value?.[t.element];
       if (!texture) fail('TEXTURE', `Depth program sampler ${t.name} has no texture`);
-      const b = bindingOf(texture);
+      const b = bindingOf(texture, t, object);
       return {view: b.view, sampler: b.sampler, sampleType: b.sampleType ?? 'float',
         samplerDescriptor: b.samplerDescriptor, depthReferenceClamp: b.depthReferenceClamp, texture};
     });
