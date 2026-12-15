@@ -1194,6 +1194,79 @@ export function isRoomProp(o){
     !o.geometry.isInstancedBufferGeometry;
 }
 
+// Finite light sources for the ordinary forward path. Use accepted geometry
+// bytes, not constructor parameters (which miss translate/scale and edits).
+// The cache owns no scene state. Recompute the world pose and power per view.
+export function createFixtureCapture(){
+  const bounds=new WeakMap();
+  function capture(object,m,g){
+    if(!m?.visible || !m.emissive || !(m.isMeshStandardMaterial || m.isMeshPhongMaterial || m.isMeshLambertMaterial) ||
+       !(m.emissiveIntensity>0) || Math.max(m.emissive.r,m.emissive.g,m.emissive.b)*m.emissiveIntensity<=1 ||
+       m.emissiveMap || m.transparent || m.transmission || m.alphaTest || m.wireframe || !m.colorWrite ||
+       m.displacementMap || m.clippingPlanes?.length || object.isInstancedMesh || object.isSkinnedMesh ||
+       object.morphTargetInfluences?.length || g.isInstancedBufferGeometry)return null;
+    const attr=g.attributes.position;
+    if(!attr || attr.itemSize!==3 || attr.isInterleavedBufferAttribute || !(attr.array instanceof Float32Array) ||
+       attr.count<4 || attr.count>16384 || g.drawRange.start!==0 || g.drawRange.count<(g.index?.count??attr.count))return null;
+    let b=bounds.get(attr);
+    if(!b || b.version!==attr.version || b.count!==attr.count){
+      const lo=[Infinity,Infinity,Infinity],hi=[-Infinity,-Infinity,-Infinity];
+      for(let i=0;i<attr.count*3;i+=3)for(let k=0;k<3;k++){
+        lo[k]=Math.min(lo[k],attr.array[i+k]);
+        hi[k]=Math.max(hi[k],attr.array[i+k]);
+      }
+      b={version:attr.version,count:attr.count,center:lo.map((x,i)=>(x+hi[i])/2),half:sub(hi,lo).map(x=>x/2)};
+      bounds.set(attr,b);
+    }
+    const e=object.matrixWorld.elements;
+    const center=[0,1,2].map(i=>e[12+i]+b.center[0]*e[i]+b.center[1]*e[4+i]+b.center[2]*e[8+i]);
+    const axes=[0,4,8].map(i=>[e[i],e[i+1],e[i+2]]);
+    const half=b.half.map((v,i)=>v*Math.hypot(...axes[i]));
+    const [long,mid,short]=[0,1,2].sort((i,j)=>half[j]-half[i]);
+    if(!(half[short]>1e-6) || half[long]>1e6)return null;
+    const basis=axes.map(v=>unit(v));
+    if(basis.some((v,i)=>Math.abs(dot(v,basis[(i+1)%3]))>0.001))return null;
+    // Signed span distinguishes a line segment, a circular tube and a bulb.
+    let radius=half[short],span=0,axis=basis[long];
+    if(g.type==='TorusGeometry'){
+      if(g.parameters?.arc!==Math.PI*2 || half[long]>1.05*half[mid] || half[mid]<=2*radius)return null;
+      span=radius-(half[long]+half[mid])*0.5;
+      axis=basis[short];
+    }else if(half[long]>3*half[mid] && half[mid]<3*radius){
+      span=half[long];
+      radius=Math.sqrt(half[mid]*radius);
+    }else if(g.type!=='SphereGeometry' || half[long]>1.25*radius)return null;
+    const rgb=color(m.emissive,m.emissiveIntensity);
+    const peak=Math.max(...rgb);
+    if(!Number.isFinite(peak) || rgb.some(x=>!(x>=0)))return null;
+    // Fade through the HDR threshold and cap power without clipping the hue.
+    const gain=Math.min(1,peak-1,64/peak);
+    const area=radius*(radius+Math.abs(span)*(span<0?4:1.27));
+    const reach=Math.sqrt(area*peak*gain*64);
+    const words=[...center,radius,...rgb.map(x=>x*gain),reach,...axis,span,0,0,0,0];
+    return words.every(x=>Number.isFinite(Math.fround(x)))?words:null;
+  }
+  return capture;
+}
+
+// Retain at most four fixtures, in descending flux order. Authored lights
+// always keep their slots, including a PointLight inside its own visible bulb.
+export function selectFixtures(candidates,lights,capacity){
+  const selected=[];
+  const limit=Math.min(4,capacity-lights.length);
+  if(limit<=0)return selected;
+  for(const f of candidates){
+    if(lights.some(l=>l.position && Math.hypot(l.position[0]-f[0],l.position[1]-f[1],l.position[2]-f[2])<=1.5*f[3]))continue;
+    let at=0;
+    while(at<selected.length && selected[at][7]>=f[7])at++;
+    if(at<limit){
+      selected.splice(at,0,f);
+      if(selected.length>limit)selected.pop();
+    }
+  }
+  return selected;
+}
+
 function waterMaterial(o){
   const m=o.material;
   if(!m.isMeshStandardMaterial || !(m.transmission>0 || (m.transparent && m.opacity>0 && m.opacity<1)))return false;
@@ -1478,6 +1551,32 @@ export function createSurfaceLight(device,{glossy=false,glazing=false,water=fals
     [previous,next]=[next,previous];
   }
 
+  // A convex region free of panels needs no ray queries. For each rectangle
+  // separate its world AABB from the central box on just one axis, choosing
+  // the cut that retains most of the box. Include glass and moving panels.
+  function fixtureClearance(){
+    const span=previous[31]*GRID*0.5;
+    const half=[span,span,span];
+    // Large world offsets or skew can exceed the margin below. In those
+    // cases always use the actual panel coordinates in the shader.
+    if(Math.max(Math.abs(previous[28]),Math.abs(previous[29]),Math.abs(previous[30]))*1e-6>previous[2]*0.25)
+      return [0,0,0];
+    for(let at=32;at<32+count*32;at+=32){
+      if(Math.abs(previous[at+4]*previous[at+8]+previous[at+5]*previous[at+9]+previous[at+6]*previous[at+10])>1e-6)
+        return [0,0,0];
+      let ratio=0,axis=0;
+      for(let k=0;k<3;k++){
+        const center=previous[28+k]+span;
+        const r=Math.abs(previous[at+4+k])*previous[at+7]+Math.abs(previous[at+8+k])*previous[at+11];
+        const gap=Math.abs(previous[at+k]-center)-r-previous[2]*0.25;
+        if(gap>ratio*half[k]){ratio=gap/half[k];axis=k;}
+      }
+      if(!(ratio>0))return [0,0,0];
+      half[axis]*=Math.min(1,ratio);
+    }
+    return half;
+  }
+
   function encodeViews(encoder,relight){
     optics[2]=mirror?.encode(encoder,buffer,relight,dirty)?1:0;
     const wavesChanged=dirty || optics[1]!==uploaded[1] || optics[0]!==uploaded[0];
@@ -1552,7 +1651,7 @@ export function createSurfaceLight(device,{glossy=false,glazing=false,water=fals
     dirty=lampDirty=false;
   }
   return {
-    update, encode, glazing, water, waterPlane:water?waterPlane:null,
+    update, encode, glazing, water, fixtureClearance, waterPlane:water?waterPlane:null,
     tiled:o=>ids.has(o) && previous[32+32*ids.get(o)+15]===2,
     fragment:group=>fragment(group,glossy,glazing,water,propShadows), chart:object=>ids.get(object)??-1,
     acceptsHidden:mirror?o=>count>0 && !ids.has(o) && isRoomProp(o):null,

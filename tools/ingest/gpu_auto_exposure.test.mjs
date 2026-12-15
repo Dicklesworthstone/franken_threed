@@ -56,6 +56,49 @@ test('studio and cinematic meter HDR while parity keeps the original output shad
   assert.equal(typeof createGpuAutoExposure, 'function');
 });
 
+test('extended AgX preserves the SDR toe and separates highlights in a half-float attachment',async()=>{
+  const session=await launchChromeWebGpuSession();
+  try{
+    const codes=[false,true].map(extendedHdr=>buildAnimationOutputWgsl({
+      format:'rgba16float',outputColorSpace:'linear',sourceOutput:true,extendedHdr,
+    }));
+    const gpu=await session.runGpuScript(`async ({device},codes)=>{
+      const ramp=[0,.05,.18,1,4,16,64,65504], size=[ramp.length,1];
+      const input=device.createTexture({format:'rgba16float',size,usage:6});
+      const target=device.createTexture({format:'rgba16float',size,usage:17});
+      const params=device.createBuffer({size:16,usage:72});
+      const read=device.createBuffer({size:256,usage:9});
+      device.queue.writeBuffer(params,0,new Uint32Array([0x3f800000,5,0,0]));
+      device.queue.writeTexture({texture:input},new Float16Array(ramp.flatMap(x=>[x,x,x,0.5])),{},size);
+      const values=[];
+      for(const code of codes){
+        const module=device.createShaderModule({code});
+        const pipeline=await device.createRenderPipelineAsync({layout:'auto',vertex:{module,entryPoint:'vertex_main'},
+          fragment:{module,entryPoint:'fragment_main',targets:[{format:'rgba16float'}]}});
+        const group=device.createBindGroup({layout:pipeline.getBindGroupLayout(0),entries:[
+          {binding:0,resource:input.createView()},{binding:1,resource:{buffer:params}}]});
+        const enc=device.createCommandEncoder();
+        const pass=enc.beginRenderPass({colorAttachments:[{view:target.createView(),loadOp:'clear',storeOp:'store'}]});
+        pass.setPipeline(pipeline);pass.setBindGroup(0,group);pass.draw(3);pass.end();
+        enc.copyTextureToBuffer({texture:target},{buffer:read,bytesPerRow:256},size);
+        device.queue.submit([enc.finish()]);await read.mapAsync(1);
+        values.push(Array.from(new Float16Array(read.getMappedRange(),0,ramp.length*4)));read.unmap();
+      }
+      for(const resource of [read,params,target,input])resource.destroy();
+      return values;
+    }`,codes);
+    assert.equal(gpu.ok,true,JSON.stringify(gpu));
+    const [sdr,hdr]=gpu.result;
+    assert.deepEqual(hdr.slice(0,16),sdr.slice(0,16));
+    assert.ok(sdr.every(x=>x<=1));
+    for(let i=16;i<hdr.length;i+=4){
+      assert.ok(hdr[i]>hdr[i-4] && hdr[i]<=4.93);
+      assert.equal(hdr[i+3],.5);
+    }
+    assert.ok(hdr[20]>1 && hdr[28]>4.8);
+  }finally{await session.close();}
+});
+
 test('forward glare spreads a bounded HDR source without coloring transparent edges or changing the meter', async () => {
   assert.throws(() => buildAnimationOutputWgsl({sensorGlare:true}), /contact projection/);
   const session=await launchChromeWebGpuSession();
@@ -272,7 +315,7 @@ test('Compute 256-bin Auto-Exposure adapts bright/dim HDR frames, rejects outlie
   }
 });
 
-test('F3D-VQ2.20 unit: EON reciprocity/furnace, center-weighted exposure, 2% highlight cap, bilateral local exposure & AgX CDL looks', async () => {
+test('F3D-VQ2.20 unit: EON reciprocity/furnace, center-weighted exposure, highlight coverage, bilateral local exposure & AgX CDL looks', async () => {
   // 1. Preset wiring & zero parity WGSL mutation
   const parity = resolveVisualPreset('parity');
   const studio = resolveVisualPreset('studio');
@@ -355,7 +398,7 @@ test('F3D-VQ2.20 unit: EON reciprocity/furnace, center-weighted exposure, 2% hig
     }
   }
 
-  // 5. Metal-3 GPU proof: center-weighting resists top-edge bright sky & 2% highlight cap caps overexposed windows
+  // 5. Center weighting resists bright sky and the highlight meter protects windows.
   const session = await launchChromeWebGpuSession();
   try {
     const gpuRes = await session.runGpuScript(
@@ -417,7 +460,7 @@ test('F3D-VQ2.20 unit: EON reciprocity/furnace, center-weighted exposure, 2% hig
         const expUnweighted = await run(skyEdge, p.uUnweighted);
         const expCenterWeighted = await run(skyEdge, p.uCenterWeighted);
 
-        // Dark room (0.04) with 6% very bright sunlit window (luma=12.0) -> 2% highlight cap keeps exposure <= ~0.4!
+        // A sunlit window fills the full highlight band.
         const darkWin = new Float32Array(p.w * p.h * 4);
         for (let y = 0; y < p.h; y++) for (let x = 0; x < p.w; x++) {
           const isWin = y >= 12 && y < 20 && x >= 12 && x < 20; // 64/1024 = 6.25%
@@ -427,9 +470,18 @@ test('F3D-VQ2.20 unit: EON reciprocity/furnace, center-weighted exposure, 2% hig
         }
         const expUncapped = await run(darkWin, p.uUncapped);
         const expHighlightCapped = await run(darkWin, p.uHighlightCapped);
+        // Add one bright pixel at a time through the old 2% cutoff. Reset the
+        // history to expose the target directly, without hiding a jump in time.
+        const sweep=[];
+        darkWin.fill(0.04);
+        for(let i=3;i<darkWin.length;i+=4)darkWin[i]=1;
+        for(let i=0;i<=48;i++){
+          if(i)darkWin.fill(12,(i-1)*4,i*4-1);
+          sweep.push(await run(darkWin,p.uHighlightCapped));
+        }
 
         for (const b of [uBuf, histBuf, stateBuf, readBuf, colorBuf]) b.destroy();
-        return { expUnweighted, expCenterWeighted, expUncapped, expHighlightCapped };
+        return { expUnweighted, expCenterWeighted, expUncapped, expHighlightCapped, sweep };
       }`,
       {
         histBufWgsl: AUTO_EXPOSURE_HISTOGRAM_BUF_WGSL,
@@ -443,13 +495,20 @@ test('F3D-VQ2.20 unit: EON reciprocity/furnace, center-weighted exposure, 2% hig
     );
     assert.equal(gpuRes.ok, true, JSON.stringify(gpuRes));
     const {expUnweighted, expCenterWeighted, expUncapped, expHighlightCapped} = gpuRes.result;
+    const {sweep}=gpuRes.result;
+    assert.equal(sweep[0],sweep[1],'an isolated glint should not close the iris');
+    for(let i=1;i<sweep.length;i++){
+      const stops=Math.log2(sweep[i-1]/sweep[i]);
+      assert.ok(stops>=-1e-4 && stops<0.14,`${i} bright pixels shifted the target by ${stops} stops`);
+    }
+    assert.ok(sweep[48]<=0.4,'a large bright patch still constrains the highlights');
     assert.ok(
       expCenterWeighted > expUnweighted * 1.12,
       `Center-weighted exposure (${expCenterWeighted}) should resist top-edge bright sky more than unweighted (${expUnweighted})`,
     );
     assert.ok(
       expHighlightCapped < expUncapped * 0.5 && expHighlightCapped <= 0.6,
-      `2% highlight cap (${expHighlightCapped}) should protect bright 12-nit window vs uncapped (${expUncapped})`,
+      `Highlight cap (${expHighlightCapped}) should protect bright window vs uncapped (${expUncapped})`,
     );
   } finally {
     await session.close();

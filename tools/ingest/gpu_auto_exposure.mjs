@@ -358,13 +358,20 @@ fn main(@builtin(local_invocation_index) lidx: u32) {
   let hi_frac = max(lo_frac + 0.01, f32((params.flags >> 16u) & 255u) / 255.0);
   let lo_cut = f32(total_active) * lo_frac;
   let hi_cut = f32(total_active) * hi_frac;
-  let p98_cut = f32(total_active) * 0.98;
+  // A single percentile jumps between the wall and a lamp as the camera
+  // pans. Meter the coverage of bright surfaces over a band of ranks. Ignore
+  // the hottest half percent and bound each sample by the iris travel.
+  let bright_lo = f32(total_active) * 0.96;
+  let bright_hi = f32(total_active) * 0.995;
+  let shoulder = log2(2.8);
+  let dimmest = shoulder - log2(params.max_exposure);
+  let brightest = shoulder - log2(params.min_exposure);
+  let protect = (params.flags & 4u) != 0u;
 
   var accum_count = 0.0;
   var weighted_sum = 0.0;
   var kept_count = 0.0;
-  var p98_log_lum = params.min_log_lum;
-  var found_p98 = false;
+  var highlight_sum = 0.0;
   for (var i: u32 = 1u; i < 256u; i = i + 1u) {
     let cnt = f32(bin_counts[i]);
     if (cnt <= 0.0) { continue; }
@@ -373,9 +380,9 @@ fn main(@builtin(local_invocation_index) lidx: u32) {
     accum_count = end_c;
     let t = f32(i - 1u) / 254.0;
     let bin_log_lum = params.min_log_lum + t * params.log_range;
-    if (!found_p98 && end_c >= p98_cut) {
-      p98_log_lum = bin_log_lum;
-      found_p98 = true;
+    if (protect && end_c > bright_lo && start_c < bright_hi) {
+      let covered = min(end_c, bright_hi) - max(start_c, bright_lo);
+      highlight_sum += covered * clamp(bin_log_lum, dimmest, brightest);
     }
     let keep_lo = max(start_c, lo_cut);
     let keep_hi = min(end_c, hi_cut);
@@ -393,11 +400,9 @@ fn main(@builtin(local_invocation_index) lidx: u32) {
   );
   let avg_luma = max(exp2(avg_log_lum), 1e-4);
   var raw_target_exp = params.key_value / avg_luma;
-  if ((params.flags & 4u) != 0u && found_p98) {
-    // 2% highlight-percentile cap: prevent bright windows / dark-void hero subjects
-    // from overexposing into the flat upper AgX shoulder.
-    let p98_luma = max(exp2(p98_log_lum), 1e-4);
-    raw_target_exp = min(raw_target_exp, 2.8 / p98_luma);
+  if (protect) {
+    let highlight_ev = highlight_sum / (bright_hi - bright_lo);
+    raw_target_exp = min(raw_target_exp, exp2(shoulder - highlight_ev));
   }
   let target_exp = clamp(raw_target_exp, params.min_exposure, params.max_exposure);
   let rate = select(params.speed_down, params.speed_up, target_exp >= prev_exp);

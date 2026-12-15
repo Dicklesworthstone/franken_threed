@@ -2363,6 +2363,9 @@ export async function createGpuThreeScene(device,scene,{
       const fogFrame=fogEnabled&&!nativeLightMode&&!arrayViews?.length?fogApi.threeFogDescriptor(sourceFog(),singleCamera,three):null;
       const backgroundFrame=phase!=='transparent'&&!arrayViews?.length?backgroundOwner?.capture(backgroundScene(),singleCamera)??null:null;
       const lightSources=[],casterObjects=[],casterItems=[],shadowDraws=[],probeGiObjects=[];
+      const fixtures=!passOverride && !nativeLightMode && !programLightMode && !arrayViews &&
+        !renderOptions.mrtGbuffer && renderOptions.visualQuality?.fixtures;
+      let emitters;
       const hiddenProps=surfaceLight?.acceptsHidden && phase!=='transparent' && !passOverride ? [] : null;
       let programPoint=null;
       const addLight=(source,value)=>{
@@ -2458,6 +2461,15 @@ export async function createGpuThreeScene(device,scene,{
             // Preserve source visibility/layers/LOD, but use the light frustum.
             if(shadowOwner&&object.isMesh&&(frameStagingPlan?.synthesized?frameStagingPlan.casters.has(object):object.castShadow))casterObjects.push(object);
             if((renderOptions.mrtGbuffer||surfaceLight)&&phase!=='transparent'&&object.isMesh&&!object.isBatchedMesh)probeGiObjects.push(object);
+            if(fixtures && object.isMesh && !object.isBatchedMesh){
+              const material=passMaterialFrame?.instanceFrame?.roomOnly?.get(object)??sourceMaterial(object);
+              const state=materialState(material);
+              const glow=state?.emissive;
+              if(glow && Math.max(glow.r,glow.g,glow.b)*state.emissiveIntensity>1){
+                const emitter=fixtures.capture(fixedObject(object),state,executionGeometry(sourceGeometry(object)));
+                if(emitter)(emitters??=[]).push(emitter);
+              }
+            }
             if(passMaterialFrame?.instanceFrame?.roomOnly?.has(object))hiddenProps?.push(object);
             else if(fixedGeometry(object)||!object.frustumCulled||object.intersectsFrustum(cullingFrustum)){
             const g=sourceGeometry(object),fixed=fixedGeometry(object);
@@ -2487,6 +2499,13 @@ export async function createGpuThreeScene(device,scene,{
       }
       if(lighting.lights.length>fixedLightCapacity)fail('LIMIT','Visible source lights exceed the renderer capacity');
       if(surfaceLight && phase!=='transparent')surfaceLight.update(probeGiObjects,lighting.lights,lighting.cameraPosition,programPoint);
+      if(emitters){
+        const selected=lighting.fixtures=fixtures.select(emitters,lighting.lights,fixedLightCapacity);
+        if(surfaceLight && selected.length){
+          const half=surfaceLight.fixtureClearance();
+          for(const f of selected)for(let k=0;k<3;k++)f[12+k]=half[k];
+        }
+      }
       // Keep the single-source path small. For multiple lights the direct
       // pass tags each pixel with its contributing packet index, not the
       // position of that light within a culled list or shadow layer.

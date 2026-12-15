@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {createSurfaceLight,isRoomProp,roomCandidate} from './gpu_surface_light.mjs';
+import {createSurfaceLight,createFixtureCapture,selectFixtures,isRoomProp,roomCandidate} from './gpu_surface_light.mjs';
 import {createThreePassInstances} from './three_pass_instances.mjs';
 import {captureThreeMaterialState} from './three_material_snapshot.mjs';
 import * as THREE from '../../upstream/three.js/build/three.core.js';
@@ -38,6 +38,67 @@ test('only bounded room geometry participates, without mutating public transform
   assert.equal(roomCandidate(scene),null);
   bake.update(scene.children,[]);
   assert.equal(bake.diagnostics.charts,0);
+});
+
+test('fixture rays skip only empty space and recheck moving or transparent panels',()=>{
+  const {scene,wall}=interior(THREE);
+  const bake=createSurfaceLight({});
+  bake.update(scene.children,[]);
+  const [x,y,z]=bake.fixtureClearance();
+  assert.ok(x>2.9 && y>1.99 && y<2 && z>2.99 && z<3);
+  const pane=wall.clone();
+  pane.material=new THREE.MeshStandardMaterial({transparent:true,opacity:.3});
+  scene.add(pane);
+  pane.position.z=1;
+  scene.updateMatrixWorld();
+  bake.update(scene.children,[]);
+  assert.ok(bake.fixtureClearance()[2]<1);
+  pane.position.z=0;
+  scene.updateMatrixWorld();
+  bake.update(scene.children,[]);
+  assert.deepEqual(bake.fixtureClearance(),[0,0,0]);
+});
+
+test('finite emitters track published shapes, world transforms and the current material',()=>{
+  const capture=createFixtureCapture();
+  const m=new THREE.MeshStandardMaterial({emissive:0xff0000,emissiveIntensity:8});
+  const lamp=new THREE.Mesh(new THREE.CylinderGeometry(0.125,0.125,4,16).translate(0,1,0),m);
+  const read=()=>{lamp.updateMatrixWorld();return capture(lamp,m,lamp.geometry);};
+  lamp.rotation.z=-Math.PI/2;
+  lamp.scale.y=2;
+  const strip=read();
+  assert.ok(Math.abs(strip[0]-2)<1e-6 && Math.abs(strip[8]-1)<1e-6);
+  assert.equal(strip[11],4);
+  assert.deepEqual(strip.slice(4,7),[8,0,0]);
+  lamp.geometry.scale(1,0.5,1);
+  assert.equal(read()[11],2);
+  lamp.geometry.setDrawRange(0,3);
+  assert.equal(read(),null);
+  lamp.scale.setScalar(1);
+  lamp.geometry=new THREE.TorusGeometry(2,.125,16,48);
+  const ring=read();
+  assert.ok(Math.abs(ring[11]+2)<1e-6);
+  lamp.geometry=new THREE.TorusGeometry(2,.125,16,48,Math.PI*1.9);
+  assert.equal(read(),null);
+  lamp.geometry=new THREE.SphereGeometry(.25,32,16);
+  lamp.position.set(1,2,3);
+  m.emissive.set(0x00ff00);
+  const bulb=read();
+  assert.deepEqual(bulb.slice(0,7),[1,2,3,.25,0,8,0]);
+  assert.equal(bulb[11],0);
+  assert.deepEqual(selectFixtures([bulb],[{position:[1,2,3]}],8),[]);
+  assert.deepEqual(selectFixtures([bulb,ring,strip],[{}],2),[ring]);
+  assert.deepEqual(selectFixtures([bulb],[{}],1),[]);
+  assert.equal(selectFixtures([bulb,ring,strip,ring,strip],[],8).length,4);
+  m.emissiveIntensity=1;
+  assert.equal(read(),null);
+  m.emissiveIntensity=9;
+  for(const [key,value] of [['emissiveMap',new THREE.Texture()],['visible',false],['transparent',true],['colorWrite',false]]){
+    const old=m[key];m[key]=value;
+    assert.equal(read(),null,key);
+    m[key]=old;
+  }
+  assert.deepEqual(strip.slice(4,7),[8,0,0]);
 });
 
 test('ordinary windows stay glass and only water requests a caustic target',()=>{

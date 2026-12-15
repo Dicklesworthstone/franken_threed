@@ -243,6 +243,7 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
         ...defaultsFor(profile.sourceOutput),
         format,
         ...profile,
+        extendedHdr: forwardExposure === true && format === 'rgba16float' && target.toneMappingMode === 'extended',
         ...(effectiveAgxLook !== 'none' ? {agxLook: effectiveAgxLook} : {}),
         ...(useAutoExp ? {autoExposure: true} : {}),
         contactSamples,

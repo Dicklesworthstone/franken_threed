@@ -33,7 +33,7 @@ import {createGpuCanvasRenderer} from './gpu_canvas_renderer.mjs';
 import {createThreeRendererCanvases} from './three_renderer_canvas.mjs';
 import {createGpuHdrCanvasRenderer} from './gpu_hdr_canvas.mjs';
 import {createGpuThreeScene} from './three_scene.mjs';
-import {createSurfaceLight, isRoomProp, roomCandidate} from './gpu_surface_light.mjs';
+import {createSurfaceLight, createFixtureCapture, selectFixtures, isRoomProp, roomCandidate} from './gpu_surface_light.mjs';
 import {createThreeRenderTargets, inspectThreeRenderTargetMip} from './three_render_targets.mjs';
 import {createThreeRendererTransfers} from './three_renderer_transfers.mjs';
 import {createThreeTimestampQueries, createVisualPassTimings} from './three_timestamp_queries.mjs';
@@ -544,6 +544,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
                   ...resolvedVisualPreset.material,
                   presetName: resolvedVisualPreset.name,
                   forwardStudio,
+                  ...(forwardStudio ? {fixtures: {capture:createFixtureCapture(),select:selectFixtures}} : {}),
                   ...(room ? {surfaceLight: createSurfaceLight(device,room)} : {}),
                   pennerSss: !forwardStudio,
                   internalReversedZ: owner._internalReversedZ === true && destination === owner && !passOptions?.backgroundState?.nativeSceneProfile && !(passOptions?.nodeFrame?.draws?.length > 0),

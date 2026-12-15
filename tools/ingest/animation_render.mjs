@@ -445,6 +445,71 @@ fn f3d_bulb(center: vec3<f32>, ray: vec3<f32>, angular_radius: f32, alpha: f32) 
 }
 `;
 
+// A luminous tube has two different representative points. Diffuse follows
+// the closest point on its spine, gloss follows the reflected eye ray.
+function fixtureWgsl(room) {
+  return /* wgsl */ `
+fn ring_offset(delta:vec3f, axis:vec3f, span:f32) -> vec3f {
+  let flat=delta-axis*dot(delta,axis);
+  let r2=dot(flat,flat);
+  if(r2>1e-16){return span*(flat*inverseSqrt(r2));}
+  return span*normalize(cross(axis,select(vec3f(0,1,0),vec3f(1,0,0),abs(axis.y)>0.9)));
+}
+fn fixture_light(f:Light, p:vec3f, n:vec3f, reflected:vec3f, diffuse:vec3f, fresnel:vec3f, alpha:f32) -> vec3f {
+  let center=f.vector.xyz-p;
+  let radius=f.vector.w;
+  let axis=f.direction.xyz;
+  let span=f.direction.w;
+  let reach=f.radiance.w;
+  var nearest=center;
+  var glossy=center;
+  if(span>0.0){
+    let along=dot(center,axis);
+    nearest-=axis*clamp(along,-span,span);
+    let tilt=dot(reflected,axis);
+    let t=(dot(center,reflected)*tilt-along)/max(1.0-tilt*tilt,1e-5);
+    glossy+=axis*clamp(t,-span,span);
+  }else if(span<0.0){
+    nearest-=ring_offset(center,axis,-span);
+    let tilt=dot(reflected,axis);
+    if(abs(tilt)>0.001){
+      let t=max(0.0,dot(center,axis)/tilt);
+      glossy-=ring_offset(center-reflected*t,axis,-span);
+    }else{glossy=nearest;}
+  }
+  let d2=dot(nearest,nearest);
+  if(d2>=reach*reach || d2<=radius*radius || dot(nearest,n)< -radius){return vec3f(0);}
+  let d=sqrt(d2);
+  let light=nearest/d;
+  let width=radius/d;
+  let nl=saturate(dot(n,light)+0.25*width);
+  // Integrate the apparent length. At close range a long strip decays
+  // linearly with distance, then follows inverse square beyond its ends.
+  let extent=select(span,-3.141593*span,span<0.0);
+  let projected=extent*sqrt(saturate(1.0-dot(light,axis)*dot(light,axis)));
+  let lengthFactor=select(projected,extent,span<0.0);
+  let solid=min(1.0,width*(width+1.27324*lengthFactor*inverseSqrt(d2+lengthFactor*lengthFactor)));
+  let alongRay=max(dot(glossy,reflected),0.0);
+  let miss=max(length(glossy-alongRay*reflected)-radius,0.0);
+  let blur=radius+alpha*length(glossy);
+  let core=radius/blur;
+  let lobe=blur*blur/(blur*blur+miss*miss);
+  let spec=select(core*core,core,span!=0.0)*lobe*lobe*saturate(alongRay/radius);
+  let falloff=1.0-smoothstep(0.55*reach,reach,d);
+  var flux=f.radiance.rgb*falloff;
+  ${room ? `if(room.state.x>0.0){
+    let origin=p+n*room.state.z;
+    let start=origin-(room.bounds.xyz+2.0*room.bounds.w);
+    let limit=d-1.5*radius;
+    if(any(max(abs(start),abs(start+light*limit))>=f.cone.xyz)){
+      flux*=room_visibility(origin,light,limit);
+    }
+  }` : ""}
+  return flux*(diffuse*(nl*solid)+fresnel*spec);
+}
+`;
+}
+
 /**
  * Fdez-Agüera (JCGT 2019) multi-scattering GGX energy compensation factor for
  * direct microfacet specular lobes, preventing energy loss on rough conductors
@@ -845,6 +910,7 @@ function surfaceShader(
     ? /* wgsl */ `
 struct Light { vector: vec4<f32>, radiance: vec4<f32>, direction: vec4<f32>, cone: vec4<f32> }
 ${roomLighting ? roomLighting.fragment(textured ? 2 : 1) : ""}
+${studio ? fixtureWgsl(roomLighting) : ""}
 ${deriveFinish ? SURFACE_FINISH_WGSL : ""}
 struct Lighting { camera: vec4<f32>, light_params: vec4<f32>, lights: array<Light, ${clusters?.FORWARD_LIGHTS ?? MAX_LIGHTS}>${threeLights ? ", view_x: vec4<f32>, view_y: vec4<f32>, view_z: vec4<f32>" : ""} }
 @group(${textured ? 2 : 1}) @binding(0) var<uniform> lighting: Lighting;${(threeLights || useMultiScatterDirect) && !matcap ? animationDfgWgsl() : ""}${useKaplanyanAA ? "\n" + KAPLANYAN_HILL_SPECULAR_AA_WGSL : ""}${useMultiScatterDirect ? "\n" + MULTI_SCATTERING_GGX_WGSL : ""}${useEonDiffuse ? "\n" + EON_DIFFUSE_WGSL : ""}${useHorizonSpec ? "\n" + HORIZON_SPECULAR_OCCLUSION_WGSL : ""}${shadowTerminatorStrength > 0 ? "\n" + SHADOW_TERMINATOR_OFFSET_WGSL : ""}
@@ -1059,6 +1125,16 @@ ${matcap ? "" : `fn illuminate(base: vec3<f32>, position: vec3<f32>, normal: vec
       }` : "f3d_contact_owner = select(65u, i + 1u, f3d_contact_owner == 0u);"}
     }` : ""}${indirectLights ? "\n    }" : ""}
   }
+  ${studio ? `if (lighting.light_params.y>0.0) {
+    let m=select(0.0,metallic,draw_info.options.z==2.0);
+    let f0=mix(${phong ? "vec3f(draw_info.options.w, draw_info.normal_from_local.specular_g, draw_info.normal_from_local.specular_b)*specular_strength" : "specular_color"},base,m);
+    let fresnel=mix(f0,vec3f(1),pow(saturate(1.0-nv),5.0));
+    let alpha=${phong ? "sqrt(2.0/(2.0+max(roughness,0.0)))" : "select(0.8,clamp(roughness*roughness,0.002,1.0),draw_info.options.z==2.0)"};
+    let diffuse=base*(1.0-m)*(1.0-f0);
+    for(var j=0u;j<u32(lighting.light_params.y);j++){
+      result+=fixture_light(lighting.lights[u32(lighting.light_params.x)+j],position,normal,reflect(-view,normal),diffuse,fresnel,alpha);
+    }
+  }` : ""}
   ${roomLighting ? `if (room.state.x > 0.0 && lighting.light_params.x > 0.0${sourceCoat ? " && !specular_lobe" : ""}) {
     let m = select(0.0, metallic, draw_info.options.z == 2.0);
     let f0 = mix(${phong ? "vec3f(draw_info.options.w, draw_info.normal_from_local.specular_g, draw_info.normal_from_local.specular_b) * specular_strength" : "specular_color"}, base, m);
@@ -1456,8 +1532,9 @@ ${(() => {
 })()}
 `;
 }
-function packLighting(input, output, indirectLights, threeLights, capacity, bulbHighlights) {
-  keys(input, ["cameraPosition", "viewDirection", "lights", ...(threeLights ? ["viewMatrix", "contactSlots"] : [])], "lighting");
+function packLighting(input, output, indirectLights, threeLights, capacity, bulbHighlights, forwardStudio) {
+  keys(input, ["cameraPosition", "viewDirection", "lights", ...(threeLights ? ["viewMatrix", "contactSlots"] : []),
+    ...(forwardStudio ? ["fixtures"] : [])], "lighting");
   const orthographic = input.viewDirection !== undefined;
   if (orthographic && input.cameraPosition !== undefined)
     fail("ANIMATION_RENDER_LIGHT", "Choose cameraPosition or viewDirection, not both");
@@ -1473,7 +1550,8 @@ function packLighting(input, output, indirectLights, threeLights, capacity, bulb
   output.set(camera, 0);
   output[4] = lights.length;
   // Three six-bit indices fit exactly in one f32.
-  if (threeLights && input.contactSlots !== undefined)
+  // Deferred contact slots and the forward fixture count share this word.
+  if (threeLights && !forwardStudio && input.contactSlots !== undefined)
     output[5] = integer(input.contactSlots, 0, 0x3ffff, "Contact light slots");
   if (threeLights && input.viewMatrix !== undefined) {
     // Column-major source matrixWorldInverse -> three row vectors after the lights.
@@ -1561,6 +1639,18 @@ function packLighting(input, output, indirectLights, threeLights, capacity, bulb
         fail("ANIMATION_RENDER_LIGHT", "Invalid spot cone angles");
       output[at + 12] = Math.cos(inner);
       output[at + 13] = Math.cos(outer);
+    }
+  }
+  // The forward shader reads finite emitters after the authored lights.
+  // Keep light count, cluster masks and shadow indices entirely source-owned.
+  if (forwardStudio && input.fixtures !== undefined) {
+    if (!Array.isArray(input.fixtures)) fail("ANIMATION_RENDER_LIGHT", "Invalid fixture list");
+    const count = integer(input.fixtures.length, 0, Math.min(4, capacity - lights.length), "Fixture count");
+    output[5] = count;
+    for (let i = 0; i < count; i++) {
+      const at = 8 + (lights.length + i) * 16;
+      output.set(array(input.fixtures[i], 16, "Fixture"), at);
+      if (!(output[at + 3] > 0 && output[at + 7] > 0)) fail("ANIMATION_RENDER_LIGHT", "Invalid fixture size");
     }
   }
   for (const v of output)
@@ -3590,7 +3680,8 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
       const dependencies = new Set();
       let usesLighting = false;
       if (lighting !== null) {
-        packLighting(lighting, lightWords, indirectLights, threeLights, lightCapacity, visualQuality?.bulbHighlights);
+        packLighting(lighting, lightWords, indirectLights, threeLights, lightCapacity, visualQuality?.bulbHighlights,
+          visualQuality?.forwardStudio && threeLights);
         if (visualQuality?.forwardStudio && threeLights && lighting.viewMatrix) {
           // Respect low-key rooms lit only by local lamps and dim skylight.
           // Derive the rig from this frame's uploaded radiance, never mutate scene lights.

@@ -1263,6 +1263,26 @@ test("orthographic lighting explicitly uses parallel view rays", async () => {
   r.dispose();
 });
 
+test("forward fixtures leave source indices intact and clear their slots on the next view", async () => {
+  const d = deviceSpy();
+  const r = await createGpuAnimationRenderer(d, { threeLights: true, visualQuality: { forwardStudio: true } });
+  try {
+    const mesh = await r.addMesh(normalGpu(), { shading: "metallic-roughness" });
+    const source = lighting([{ type: "point", position: [3, 4, 5] }]);
+    const strip = [1, 2, 3, 0.125, 5, 1, 0, 8, 0, 1, 0, 2, 1, 0, 0, 0];
+    const draw = override => r.render(frame([mesh], {lighting: {...source, ...override}}));
+    draw({fixtures: [strip]});
+    draw({contactSlots: 0x3ffff});
+    const [a, b] = d.passes.map(p => p.draws[0].lights);
+    assert.deepEqual([...a.slice(4, 6)], [1, 1]);
+    assert.deepEqual([...a.slice(8, 11)], [3, 4, 5]);
+    assert.deepEqual([...a.slice(24, 40)], strip);
+    assert.equal(b[5], 0);
+    assert.ok(b.slice(24, 40).every(x => x === 0));
+    assert.throws(() => draw({fixtures: Array(5).fill(strip)}), /Fixture count/);
+  } finally { r.dispose(); }
+});
+
 test("a glazed room can mix unlit and shaded draws without a dangling sun shader reference", async () => {
   const d = deviceSpy();
   const surfaceLight = createSurfaceLight(d, { glazing: true });

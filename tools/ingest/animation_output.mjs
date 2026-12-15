@@ -243,6 +243,7 @@ export function buildAnimationOutputWgsl({
   outputColorSpace = "srgb",
   outputColorMatrix = null,
   sourceOutput = false,
+  extendedHdr = false,
   dither = "none",
   autoExposure = false,
   contactSamples = 0,
@@ -260,6 +261,8 @@ export function buildAnimationOutputWgsl({
   if (typeof autoExposure !== "boolean") {
     fail("OPTIONS", "autoExposure must be boolean");
   }
+  if (typeof extendedHdr !== "boolean" || (extendedHdr && format !== "rgba16float"))
+    fail("OPTIONS", "Extended highlights require an rgba16float presentation target");
   if (!AGX_LOOK_MODES.includes(agxLook)) {
     fail("OPTIONS", `Unknown AgX look: ${agxLook}`);
   }
@@ -331,6 +334,17 @@ export function buildAnimationOutputWgsl({
     color=pow(clamp(mix(vec3<f32>(agx_l),agx_p,${lookParams.saturation.toFixed(4)}),vec3<f32>(0.0),vec3<f32>(1.0)),vec3<f32>(2.2));`,
     );
   }
+  if (extendedHdr) {
+    // Preserve the SDR AgX response through scene white. Roll the excess
+    // into the remaining 1000/203 headroom in linear light, before transfer.
+    // A shared shoulder for all channels preserves the source highlight hue.
+    base = base.replace("color=inset*(to_rec2020*color);",
+      "let highlight=max(color,vec3f(0));\n    color=inset*(to_rec2020*color);")
+      .replace("return clamp(from_rec2020*color,vec3<f32>(0.0),vec3<f32>(1.0));", `let sdr=clamp(from_rec2020*color,vec3f(0),vec3f(1));
+    let peak_rgb=max(1.0,max(highlight.x,max(highlight.y,highlight.z)));
+    let shoulder=(peak_rgb-1.0)/(peak_rgb+5.0);
+    return sdr+(highlight/peak_rgb)*((1000.0/203.0-1.0)*shoulder*shoulder);`);
+  }
   const quantizes8Bit = !format.endsWith("float");
   const applyDither = dither === "blue-noise-triangular" && quantizes8Bit;
   const transferChunk = [
@@ -382,6 +396,7 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
         "inputAlpha",
         "outputAlpha",
         "sourceOutput",
+        "extendedHdr",
         "dither",
         "autoExposure",
         "contactSamples",
@@ -548,6 +563,7 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
       outputColorSpace,
       outputColorMatrix,
       sourceOutput: options.sourceOutput === true,
+      extendedHdr: options.extendedHdr,
       dither,
       autoExposure,
       contactSamples,

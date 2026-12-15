@@ -248,6 +248,17 @@ test('forward studio presents the uninterrupted scene in one submission without 
   drained(f);
 });
 
+test('only extended forward presentation requests a second AgX shoulder',async()=>{
+  for(const [forwardExposure,mode] of [[true,'standard'],[true,'extended'],[false,'extended']]){
+    const {f}=studioFixture();
+    f.source.forwardStudio=forwardExposure;
+    const owner=await make(f,{forwardExposure,target:{format:'rgba16float',srgbView:false,toneMappingMode:mode}});
+    try{
+      assert.equal(f.calls.modules.some(m=>m.code.includes('let peak_rgb=')),forwardExposure && mode==='extended');
+    }finally{owner.dispose();}
+  }
+});
+
 for(const sampleCount of [1,4]) test(`automatic forward output samples ${sampleCount}x scene depth and meters once`, async () => {
   const {f,compute}=studioFixture();
   f.source.forwardStudio=true;
