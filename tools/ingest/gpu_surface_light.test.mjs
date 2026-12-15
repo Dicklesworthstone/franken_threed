@@ -40,6 +40,30 @@ test('only bounded room geometry participates, without mutating public transform
   assert.equal(bake.diagnostics.charts,0);
 });
 
+test('a BackSide room with six emissive boxes retains all faces under the bounded lighting profile',()=>{
+  const scene=new THREE.Scene(), box=new THREE.BoxGeometry();
+  const shell=new THREE.Mesh(box,new THREE.MeshStandardMaterial({side:THREE.BackSide}));
+  shell.scale.setScalar(10);
+  scene.add(shell);
+  const lamp=new THREE.MeshLambertMaterial({color:0,emissive:0xffffff,emissiveIntensity:20});
+  for(let i=0;i<6;i++)scene.add(new THREE.Mesh(box,lamp));
+  scene.updateMatrixWorld();
+  const profile=roomCandidate(scene);
+  assert.equal(profile.large,true);
+  const owner=createSurfaceLight({},profile);
+  owner.update(scene.children,[]);
+  assert.equal(owner.diagnostics.charts,42);
+  assert.equal(owner.panelLighting,true);
+  lamp.emissiveIntensity=0;
+  owner.update(scene.children,[]);
+  assert.equal(owner.panelLighting,false);
+  assert.equal(owner.diagnostics.charts,42);
+  scene.add(new THREE.Mesh(box,lamp),new THREE.Mesh(box,lamp));
+  assert.equal(roomCandidate(scene),null);
+  owner.update(scene.children,[]);
+  assert.equal(owner.diagnostics.charts,0);
+});
+
 test('fixture rays skip only empty space and recheck moving or transparent panels',()=>{
   const {scene,wall}=interior(THREE);
   const bake=createSurfaceLight({});
@@ -383,6 +407,39 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       glass.material.map.needsUpdate=true;
       frame();
       shafts.push(await column());
+      // The same floor must see the underside of a panel without a
+      // Three.js light. Neither its back nor an intervening wall emits.
+      const panel=new T.Mesh(new T.PlaneGeometry(2,2),
+        new T.MeshStandardMaterial({color:0,emissive:0xff0000,emissiveIntensity:8}));
+      panel.rotation.x=-Math.PI/2;
+      panel.position.y=3;
+      panel.updateMatrixWorld();
+      const screen=new T.Mesh(new T.PlaneGeometry(4,4),new T.MeshStandardMaterial({color:0}));
+      screen.rotation.x=Math.PI/2;
+      screen.position.y=1.5;
+      screen.updateMatrixWorld();
+      async function illuminate(objects,lights=[]){
+        owner.update(objects,lights);
+        const encoder=device.createCommandEncoder();
+        owner.encode(encoder);
+        device.queue.submit([encoder.finish()]);
+        return sample();
+      }
+      const panels=[floor,panel];
+      const away=await illuminate(panels);
+      panel.material.side=T.BackSide;
+      const toward=await illuminate(panels);
+      const continued=await illuminate(panels);
+      const screened=await illuminate([...panels,screen]);
+      panel.material.side=T.DoubleSide;
+      panel.material.emissive.set(0x0000ff);
+      const recolored=await illuminate(panels);
+      panel.material.emissiveIntensity=0;
+      const beforeStop=owner.diagnostics.frames;
+      await illuminate(panels);
+      const afterStop=owner.diagnostics.frames;
+      const extinguished=await illuminate(panels,[{type:'ambient',intensity:0}]);
+      const area={away,toward,continued,screened,recolored,beforeStop,afterStop,extinguished};
       buffer.destroy();
       // A triangle above a negatively scaled floor reflects at its center.
       // Only a partition on the real half of the path should hide it.
@@ -550,12 +607,22 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       const straightPane=(await underwater()).slice(20,23);
       out.destroy();
       for(const r of [...resources,read,vbo])r.destroy();
-      return {lit,off,blocked,settled,moved,turn,edit,split,red,blue,stale,green,dark,transmitted,mirror,shafts,cohort,
+      return {lit,off,blocked,settled,moved,turn,edit,split,red,blue,stale,green,dark,transmitted,mirror,shafts,cohort,area,
         waves,clearPool,shelfPool,coveredPool,bentPane,straightPane,nearMirror,farMirror,blackBed,noBed,uncapturedErrors};
     })()`);
     console.log(JSON.stringify({adapter:chrome.adapterInfo,...result}));
     const {lit,off,blocked,settled,moved,turn,edit}=result;
     assert.deepEqual(result.uncapturedErrors,[]);
+    const {away,toward,continued,screened,recolored,beforeStop,afterStop,extinguished}=result.area;
+    assert.equal(away[8],0);
+    assert.ok(toward[8]>0.8 && toward[8]<1.1,'bounded irradiance of a 2x2 panel three units above the floor');
+    assert.equal(toward[4],0,'direct panel hit is not counted as an indirect bounce');
+    assert.deepEqual(continued.slice(8),toward.slice(8));
+    assert.equal(screened[8],0);
+    assert.equal(recolored[8],0);
+    assert.equal(recolored[10],toward[8]);
+    assert.equal(beforeStop,afterStop,'no transport work when only the fallback is visible');
+    assert.deepEqual(extinguished.slice(8,11),[0,0,0]);
     assert.ok(lit.every(Number.isFinite));
     assert.ok(lit[4]>lit[5]*2 && lit[4]>0.01,'red wall bounces sunlight onto floor');
     assert.ok(lit[8]>lit[9]*2 && lit[8]>0.01,'beam transfers wall color');

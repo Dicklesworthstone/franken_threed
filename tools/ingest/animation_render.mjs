@@ -1136,13 +1136,15 @@ ${matcap ? "" : `fn illuminate(base: vec3<f32>, position: vec3<f32>, normal: vec
       result+=fixture_light(lighting.lights[u32(lighting.light_params.x)+j],position,normal,reflect(-view,normal),diffuse,fresnel,alpha);
     }
   }` : ""}
-  ${roomLighting ? `if (room.state.x > 0.0 && lighting.light_params.x > 0.0${sourceCoat ? " && !specular_lobe" : ""}) {
+  ${roomLighting ? `if (room.state.w > 0.0${sourceCoat ? " && !specular_lobe" : ""}) {
     let m = select(0.0, metallic, draw_info.options.z == 2.0);
     let f0 = mix(${phong ? "vec3f(draw_info.options.w, draw_info.normal_from_local.specular_g, draw_info.normal_from_local.specular_b) * specular_strength" : "specular_color"}, base, m);
     let r = ${phong ? "sqrt(2.0 / (2.0 + max(roughness, 0.0)))" : "select(0.8, roughness, draw_info.options.z == 2.0)"};
     let indirect_base = base${ambientOcclusion ? " * occlusion" : ""};
     let scatter = select(0.0,length(lighting.camera.xyz-position),lighting.camera.w <= 0.0);
-    return emission + surface_light(i32(draw_info.world_from_local[0].w), position, normal, view, indirect_base, m, r, f0, result - emission, scatter);
+    let transported = emission + surface_light(i32(draw_info.world_from_local[0].w), position, normal, view, indirect_base, m, r, f0, result - emission, scatter);
+    if (room.state.w >= 1.0) { return transported; }
+    result = mix(result, transported, room.state.w);
   }` : ""}
   ${studio ? `// Two extended studio lights in camera space. Integrate a softened
   // rectangular footprint about the reflection ray, widening with GGX alpha.
@@ -1176,7 +1178,7 @@ ${matcap ? "" : `fn illuminate(base: vec3<f32>, position: vec3<f32>, normal: vec
     let spec = cards + sky + vec3f(0.95, 0.76, 0.58) * (0.5 + 0.5 * r.y) * smoothstep(-0.88, 0.10, r.z) +
       edge * edge * (vec3f(0.45, 1.5, 3.1) * rim + vec3f(1.7, 1.05, 0.58) * key);
     let visible = ${shadowed ? "0.19 + 0.81 * studio_visibility" : "1.0"};
-    let strength = lighting.light_params.z;
+    let strength = lighting.light_params.z${roomLighting ? " * (1.0 - room.state.w)" : ""};
     ${environmentCode ? "" : `result = emission + (result - emission) * mix(vec3f(1.0), vec3f(0.24, 0.27, 0.36) * visible, strength);`}
     result += strength * visible * (base * (1.0 - m) * fill + fresnel * spec)${ambientOcclusion ? " * occlusion" : ""};
   }` : ""}

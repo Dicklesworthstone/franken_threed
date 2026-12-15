@@ -33,7 +33,7 @@ import {createGpuCanvasRenderer} from './gpu_canvas_renderer.mjs';
 import {createThreeRendererCanvases} from './three_renderer_canvas.mjs';
 import {createGpuHdrCanvasRenderer} from './gpu_hdr_canvas.mjs';
 import {createGpuThreeScene} from './three_scene.mjs';
-import {createSurfaceLight, createFixtureCapture, selectFixtures, isRoomProp, roomCandidate} from './gpu_surface_light.mjs';
+import {createSurfaceLight, createFixtureCapture, selectFixtures, isRoomPanel, isRoomProp, roomCandidate} from './gpu_surface_light.mjs';
 import {createThreeRenderTargets, inspectThreeRenderTargetMip} from './three_render_targets.mjs';
 import {createThreeRendererTransfers} from './three_renderer_transfers.mjs';
 import {createThreeTimestampQueries, createVisualPassTimings} from './three_timestamp_queries.mjs';
@@ -502,6 +502,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
               device.limits?.maxStorageBuffersPerShaderStage >= 2 && roomCandidate(scene);
             if (previous && previous.key === key && previous.glRows === glRows && (previous.clipping || !clipping) &&
                 (!room || previous.room && (!room.glossy || previous.room.glossy) &&
+                  (!room.large || previous.room.large) &&
                   (!room.glazing || previous.room.glazing) && (!room.water || previous.room.water) &&
                   (!room.propShadows || previous.room.propShadows)) && !previous.bridge.failed) {
               const {privateSnapshot, canvasFrameToken, ...bridgeOptions} = passOptions ?? {};
@@ -2303,6 +2304,12 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
           let profile = destination._dispatcher?.entry(scene)?.room, propCount = 0, propVertices = 0;
           materialFrame.instanceFrame = this._passInstances.capture(scene, camera, materialFrame, {
             selectRoomProp: forwardStudio && destination === this && !overrideMaterial && !passCameraRequired && scene.isScene ? object => {
+              // The camera can turn away from an emitter or a partition
+              // without removing it from the room's light transport.
+              if (profile !== null && isRoomPanel(object)) {
+                if (profile === undefined) profile = roomCandidate(scene);
+                return Boolean(profile);
+              }
               if (propCount >= 32 || !isRoomProp(object)) return false;
               const g = object.geometry, size = g.index?.count ?? g.attributes.position?.count;
               if (g.type === 'PlaneGeometry' || !(size > 36 && size + propVertices <= 240000)) return false;
@@ -2716,7 +2723,13 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
           sceneRef = dispatchScenes.get(THREE.Renderer);
           if (!sceneRef) dispatchScenes.set(THREE.Renderer, sceneRef = new THREE.Scene());
         }
+        let roomProfile = destination._dispatcher?.entry(scene)?.room;
         captured = captureThreeNodeScene(THREE, sceneRef, camera, {renderer: this, overrideMaterial, raster, backgroundMesh, renderLists: this, renderId, sortState,
+          selectRoomPanel: forwardStudio && destination === this && !overrideMaterial && scene.isScene && !mrt ? object => {
+            if (roomProfile === null || !isRoomPanel(object)) return false;
+            if (roomProfile === undefined) roomProfile = roomCandidate(scene);
+            return Boolean(roomProfile);
+          } : null,
           environmentState: sceneRef === scene ? backgroundState : undefined,
           fixedLightCapacity: backgroundState?.clustered ? 64 : 8,
           preferFixedVisualPipeline: !resolvedVisualPreset.isParity && destination === this && !this._shaderEncodedOutput && !this._outputRenderTarget && this._toneMapping() !== 'source' && !mrt,

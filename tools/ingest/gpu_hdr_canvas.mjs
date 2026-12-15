@@ -731,6 +731,9 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
                   timestamp: frame.timestamp,
                   glareEnabled: contactActive,
                   bloom,
+                  // Permit the existing meter to expose HDR interiors below
+                  // the floor used to brighten under-lit legacy scenes.
+                  ...(forwardExposure && renderMeta?.panelLighting ? {minExposure:0.08} : {}),
                   ...(lastVisualResult?.effectiveReset ? {reset: true} : {}),
                   ...(renderMeta?.continuousLaw?.maxExposure !== undefined ? {maxExposure: renderMeta.continuousLaw.maxExposure} : {}),
                 });

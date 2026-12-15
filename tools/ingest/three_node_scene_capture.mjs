@@ -153,7 +153,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   bundles = null, bundleDepth = 0, implicitBundles = false, sortState = null, matricesUpdated: sourceMatricesUpdated = false,
   sceneHooks = false, clippingView = null, renderRoot = root, extraLights = [],
   renderObjectFunction: selectedRenderObject = renderer?.getRenderObjectFunction?.() ?? null,
-  preferFixedVisualPipeline = false, fixedLightCapacity = 8, environmentState} = {}) {
+  preferFixedVisualPipeline = false, fixedLightCapacity = 8, environmentState, selectRoomPanel = null} = {}) {
   if (!integer(maxNodes) || maxNodes < 1 || !integer(maxDraws) || maxDraws < 1 || !integer(maxUniformBytes))
     fail('LIMIT', 'Invalid native scene capture capacity');
   const sortObjects = sortState ? sortState.sortObjects : renderer?.sortObjects === true;
@@ -721,6 +721,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     if (!unsupported) fixedAttributeHistory.set(renderer, unsupported = new WeakSet());
     const pending = new Set(), blockedOwner = owner => unsupported.has(owner) || pending.has(owner);
     const candidates = [];
+    let roomPanels;
     for (const object of hierarchy.keys()) {
       if (objects.has(object) || excludedObjects.has(object) || object.isLineLoop ||
           !(object.isMesh || object.isSprite || object.isPoints || object.isLine)) continue;
@@ -729,7 +730,20 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       if (!visibility.get(object) || !object.layers.test(camera.layers) ||
           !(Array.isArray(object.material)
             ? object.geometry?.groups?.some(group => selected(object.material[group.materialIndex]))
-            : selected(object.material)) || object.frustumCulled && !object.intersectsFrustum(frustum)) {
+            : selected(object.material))) {
+        fixedGeometries.set(object, null); continue;
+      }
+      if (object.frustumCulled && !object.intersectsFrustum(frustum)) {
+        // Keep lighting-only panels separate from fixed geometry. They
+        // have no camera draw, upload acknowledgement or render callbacks.
+        if (selectRoomPanel?.(object)) {
+          const m = object.material;
+          const material = Object.assign(Object.create(m), {color: m.color.clone(), emissive: m.emissive?.clone(),
+            emissiveIntensity: m.emissiveIntensity, side: m.side, visible: m.visible, metalness: m.metalness,
+            roughness: m.roughness, transmission: m.transmission, opacity: m.opacity, transparent: m.transparent});
+          (roomPanels ??= new Map()).set(object, Object.assign(Object.create(object),
+            {material, geometry: object.geometry, matrixWorld: object.matrixWorld.clone()}));
+        }
         fixedGeometries.set(object, null); continue;
       }
       const source = object.geometry, owners = attributeOwners(object);
@@ -781,6 +795,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       const value = source.clone(); Object.freeze(value.elements); return Object.freeze(value);
     };
     try {
+      if (roomPanels) charge(roomPanels.size * 32 * 8);
       for (const {object, source, eligible, z} of candidates) {
         if (!eligible) continue;
         let view = captured.get(source);
@@ -826,7 +841,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
         }
         fixedScene = Object.freeze({hierarchy, states, lights});
       }
-      return {fixedGeometries, bundleGeometries: Object.freeze(bundleGeometries), fixedScene, bytes};
+      return {fixedGeometries, roomPanels, bundleGeometries: Object.freeze(bundleGeometries), fixedScene, bytes};
     } catch (error) {
       for (const lease of bundleGeometries) lease.release();
       throw error;

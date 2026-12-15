@@ -1,14 +1,9 @@
 // World-space diffuse transport for the forward path. The geometry cache uses
 // rectangular charts, with a coarse volume for objects without a chart. All
 // lighting is linear. Only the fragment pass evaluates view-dependent gloss.
-const LIMIT = 32, TILE = 16, RAYS = 8, GRID = 4;
-const WORDS = 8 * 4 + LIMIT * 32;
-const CELL_COUNT = LIMIT * TILE * TILE + GRID ** 3;
-const BASE_BYTES = WORDS * 4 + CELL_COUNT * 48 + GRID ** 3 * 16;
-const IMAGE_OFFSET = BASE_BYTES + (4+32*20)*4;
+const LIMIT = 32, LIT_LIMIT = 48, TILE = 16, RAYS = 8, GRID = 4;
 const MAPS=4, MAP_BYTES=128*128*4;
 const PATCHES=12;
-const BYTES = IMAGE_OFFSET + MAPS*MAP_BYTES + PATCHES*48 + GRID**3*6*16;
 const SUN_GRID=256, SUN_BYTES=SUN_GRID*SUN_GRID*8;
 const WATER_GRID=128, ATLAS=512;
 const STRIP=2*(WATER_GRID+1)+2;
@@ -19,23 +14,25 @@ struct Panel {
   u: vec4f, v: vec4f, // unit tangent, half extent
   n: vec4f, // w = surface detail, 2 for a tile seam, negative pool depth
   color: vec4f, // w = transmission
-  emission: vec4f, // w = basic (1), metal fitting (-1), other (0)
+  emission: vec4f, // w = basic (1), metal fitting (-1), emissive rectangle (2, double-sided 3)
   tex_u: vec4f, tex_v: vec4f,
 }
 struct LightCell { sky: vec4f, bounce: vec4f, lamp: vec4f }
 struct Prop { world:mat4x4f, color:vec4f }
 struct Emitter { hit:vec4f, normal:vec4f, radiance:vec4f }
 struct Room {
-  state: vec4f, // chart count, previous samples, ray bias, bounce gain
+  state: vec4f, // chart count, previous samples, ray bias, transport weight
   sun: vec4f, sunlight: vec4f, sky: vec4f,
   lamp: vec4f, lampColor: vec4f, cone: vec4f, bounds: vec4f,
-  panels: array<Panel, ${LIMIT}>,
-  cells: array<LightCell, ${CELL_COUNT}>,
+  panels: array<Panel, ROOM_PANELS>,
+  cells: array<LightCell, ROOM_CELLS>,
   moment: array<vec4f, 64>,
   eye: vec4f, prop: array<Prop, 32>,
   images: array<u32,${MAPS*16384}>,
   emitters: array<Emitter,${PATCHES}>,
   lobes: array<vec4f,384>,
+  panelFlux: array<vec4f,ROOM_CELLS>,
+  panelAxes: array<vec4f,384>,
   optics: vec4f, // water chart + 1, time, moving shadow enabled, focal depth
   waves: array<vec4f,${WAKES}>, // impact point, time and radius in surface coordinates
   // Projected, tinted intervals. One dummy entry for rooms without glazing.
@@ -232,24 +229,68 @@ fn beam_main(@builtin(local_invocation_index) i:u32) {
     return;
   }
 }
-@compute @workgroup_size(64)
-fn bake_main(@builtin(global_invocation_id) gid: vec3u) {
-  let idx=gid.x;
-  let end=u32(room.state.x)*256u;
-  if(idx>=end+64u){return;}
-  let probe=idx>=end;
+fn cell_position(idx:u32,end:u32) -> vec3f {
   var x:vec3f;
-  var n=vec3f(0,1,0);
-  if(probe){
+  if(idx>=end){
     let k=idx-end;
     let ijk=vec3f(f32(k%4u),f32((k/4u)%4u),f32(k/16u));
     x=room.bounds.xyz+(ijk+0.5)*room.bounds.w;
   }else{
     let p=room.panels[idx/256u];
     let uv=(vec2f(f32(idx%16u),f32((idx/16u)%16u))+0.5)*0.125-1.0;
-    n=p.n.xyz;
-    x=p.center.xyz+p.u.xyz*uv.x*p.u.w+p.v.xyz*uv.y*p.v.w+n*room.state.z;
+    x=p.center.xyz+p.u.xyz*uv.x*p.u.w+p.v.xyz*uv.y*p.v.w+p.n.xyz*room.state.z;
   }
+  return x;
+}
+// Cache direct irradiance before tracing any paths. All bounces can then
+// sample a small bright fixture without waiting for a random ray to hit it.
+@compute @workgroup_size(64)
+fn area_main(@builtin(global_invocation_id) gid: vec3u) {
+  let idx=gid.x;
+  let end=u32(room.state.x)*256u;
+  if(idx>=end+64u){return;}
+  let x=cell_position(idx,end);
+  var n=vec3f(0,1,0);
+  if(idx<end){n=room.panels[idx/256u].n.xyz;}
+  var flux=vec3f(0);
+  var axes:array<vec3f,6>;
+  for(var i=0u;i<u32(room.state.x);i++){
+    let p=room.panels[i];
+    if(p.emission.w<2.0 || i==idx/256u){continue;}
+    let delta=p.center.xyz-x;
+    let dist=max(length(delta),room.state.z);
+    let l=delta/dist;
+    let facing=-dot(p.n.xyz,l);
+    let cosines=select(max(0.0,dot(n,l)),1.0,idx>=end)*select(max(facing,0.0),abs(facing),p.emission.w==3.0);
+    if(cosines<=0.0){continue;}
+    // A disk of equal area gives a bounded solid angle near the source.
+    let r2=1.27323954*p.u.w*p.v.w;
+    let incoming=p.emission.rgb*(cosines*r2/(dist*dist+r2))*room_visibility(x,l,dist-room.state.z);
+    if(idx<end){flux+=incoming;}
+    else{
+      // Opposing fixtures can have zero net direction while lighting
+      // different sides of a prop in completely different colors.
+      for(var a=0u;a<3u;a++){
+        let k=2u*a+select(0u,1u,l[a]<0.0);
+        axes[k]+=abs(l[a])*incoming;
+      }
+    }
+  }
+  room.panelFlux[idx]=vec4f(flux,0);
+  if(idx>=end){
+    for(var k=0u;k<6u;k++){room.panelAxes[(idx-end)*6u+k]=vec4f(axes[k],0);}
+  }
+}
+@compute @workgroup_size(64)
+fn bake_main(@builtin(global_invocation_id) gid: vec3u) {
+  let idx=gid.x;
+  let end=u32(room.state.x)*256u;
+  if(idx>=end+64u){return;}
+  let probe=idx>=end;
+  let x=cell_position(idx,end);
+  var n=vec3f(0,1,0);
+  if(!probe){n=room.panels[idx/256u].n.xyz;}
+  let areaActive=room.sky.w>=2.0;
   let prior=room.state.y;
   if(prior>=0.0){
     var wear=vec2f(room.cells[idx].sky.w,room.cells[idx].bounce.w);
@@ -297,8 +338,16 @@ fn bake_main(@builtin(global_invocation_id) gid: vec3u) {
         origin+=room.state.z*normal;
         let texel=panel_map(p,h.uv).rgb;
         let albedo=texel*p.color.rgb;
-        indirect+=throughput*p.emission.rgb*select(vec3f(1),texel,p.emission.w>0.0);
-        throughput*=min(albedo,vec3f(0.88));
+        // A direct hit on an area source is accounted for by the explicit
+        // connection above. Never add its full radiance a second time.
+        if(p.emission.w<2.0){
+          indirect+=throughput*p.emission.rgb*select(vec3f(1),texel,p.emission.w==1.0);
+        }
+        throughput*=min(albedo,vec3f(select(0.88,0.72,areaActive)));
+        if(areaActive && dot(normal,p.n.xyz)>0.0){
+          let cell=vec2u(clamp((h.uv+1.0)*8.0,vec2f(0),vec2f(15)));
+          indirect+=throughput*room.panelFlux[u32(h.id)*256u+16u*cell.y+cell.x].rgb;
+        }
         indirect+=throughput*direct_sun(origin,normal)*0.31830989;
         b++;
         if(b==5u || max(throughput.x,max(throughput.y,throughput.z))<0.015){break;}
@@ -323,14 +372,16 @@ fn bake_main(@builtin(global_invocation_id) gid: vec3u) {
       room.moment[idx-end]=(room.moment[idx-end]*prior+moment)*denom;
       for(var k=0u;k<6u;k++){
         let slot=6u*(idx-end)+k;
+        if(areaActive){lobes[k]+=room.panelAxes[slot]*lobes[k].w;}
         room.lobes[slot]=(room.lobes[slot]*prior+lobes[k])*denom;
       }
     }
   }
-  if(room.sky.w==0.0){return;}
+  if((u32(room.sky.w)&1u)==0u){return;}
   // Check both sides of the transport path. An emitter can be in the
   // beam yet hidden from the receiver by a partition.
   var lamp=vec3f(0);
+  if(areaActive){lamp=room.panelFlux[idx].rgb;}
   if(room.lamp.w>0.0){
     for(var i=0u;i<${PATCHES}u;i++){
       let e=room.emitters[i];
@@ -346,6 +397,26 @@ fn bake_main(@builtin(global_invocation_id) gid: vec3u) {
     }
   }
   room.cells[idx].lamp=vec4f(lamp,0.0);
+}
+// Each workgroup owns an entire chart. Filter only the finished diffuse
+// estimate, leaving lamp visibility, direct lighting and wear untouched.
+// Never feed a spatially filtered value back into the running average.
+var<workgroup> bounceTile: array<vec3f,256>;
+@compute @workgroup_size(256)
+fn resolve_main(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) lane:u32) {
+  let idx=group.x*256u+lane;
+  let before=room.cells[idx].bounce;
+  bounceTile[lane]=before.rgb;
+  workgroupBarrier();
+  let xy=vec2i(i32(lane%16u),i32(lane/16u));
+  var sum=vec3f(0);
+  for(var y=-1;y<=1;y++){
+    for(var x=-1;x<=1;x++){
+      let q=clamp(xy+vec2i(x,y),vec2i(0),vec2i(15));
+      sum+=bounceTile[q.y*16+q.x]*f32((2-abs(x))*(2-abs(y)));
+    }
+  }
+  room.cells[idx].bounce=vec4f(sum/16.0,before.w);
 }
 `;
 
@@ -725,7 +796,7 @@ fn surface_sun(x:vec3f,n:vec3f) -> vec3f {
 }
 ${glazing?daylightScatter:""}
 fn cached_light(i:u32) -> vec3f {
-  return room.cells[i].sky.rgb+room.cells[i].bounce.rgb*room.state.w+room.cells[i].lamp.rgb;
+  return room.cells[i].sky.rgb+room.cells[i].bounce.rgb+room.cells[i].lamp.rgb;
 }
 fn bilerp_light(i:u32,step:u32,f:vec2f) -> vec3f {
   return mix(mix(cached_light(i),cached_light(i+1u),f.x),
@@ -749,10 +820,21 @@ fn probe_moment(i:u32,f:vec2f) -> vec4f {
   return mix(mix(room.moment[i],room.moment[i+1u],f.x),
     mix(room.moment[i+4u],room.moment[i+5u],f.x),f.y);
 }
+fn probe_lamp(i:u32,f:vec2f) -> vec3f {
+  return mix(mix(room.cells[i].lamp.rgb,room.cells[i+1u].lamp.rgb,f.x),
+    mix(room.cells[i+4u].lamp.rgb,room.cells[i+5u].lamp.rgb,f.x),f.y);
+}
 fn grid_light(x:vec3f,n:vec3f,v:vec3f,rough:f32) -> vec3f {
   let t=clamp((x-room.bounds.xyz)/room.bounds.w-0.5,vec3f(0),vec3f(2.9999));
   let k=u32(t.x)+4u*u32(t.y)+16u*u32(t.z);
   let i=u32(room.state.x)*256u+k;
+  if(room.sky.w>=2.0){
+    // The baked directional colors include the panels. The moving lamp
+    // updates independently and must never enter the accumulation.
+    var rgb=rough_reflection(x,n);
+    if(room.lamp.w>0.0){rgb+=mix(probe_lamp(i,fract(t.xy)),probe_lamp(i+16u,fract(t.xy)),fract(t.z));}
+    return rgb;
+  }
   let a=mix(probe_moment(k,fract(t.xy)),probe_moment(k+16u,fract(t.xy)),fract(t.z));
   let flux=mix(bilerp_light(i,4u,fract(t.xy)),bilerp_light(i+16u,4u,fract(t.xy)),fract(t.z));
   let strength=length(a.xyz);
@@ -951,7 +1033,7 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
       let hn=faceForward(p.n.xyz,d,p.n.xyz);
       let q=origin+h.t*d+hn*room.state.z;
       let texel=panel_map(p,h.uv);
-      let radiance=p.emission.rgb*select(vec3f(1),texel.rgb,p.emission.w>0.0)+p.color.rgb*texel.rgb*(chart_light(u32(h.id),h.uv)
+      let radiance=p.emission.rgb*select(vec3f(1),texel.rgb,p.emission.w==1.0)+p.color.rgb*texel.rgb*(chart_light(u32(h.id),h.uv)
         +(surface_sun(q,hn)+lamp_flux(q,hn))*0.31830989);
       if(p.color.w>0.0){
         incoming=mix(incoming,radiance*(1.0-p.color.w)+incoming*p.color.rgb*texel.rgb*p.color.w*3.14159265,texel.a);
@@ -1063,7 +1145,7 @@ struct Vertex { @builtin(position) clip:vec4f, @location(0) x:vec3f, @location(1
 }
 `;
 
-function createPropViews(device,glossy,shadows) {
+function createPropViews(device,glossy,shadows,layoutCode,baseBytes) {
   const size=ATLAS, slots=32, pipelines=new Map();
   let texture,depth,shadowDepth,fixedDepth,shader,shadowFrames=0,cast=false,wasCasting=false;
   let rebuild=false, shadowDraws=0, shadowVertices=0, fixedFrames=0;
@@ -1133,7 +1215,7 @@ function createPropViews(device,glossy,shadows) {
     rebuild ||= !wasCasting || daylight || lastCount!==draws;
     const redraw=casting && (changed || rebuild);
     if(refresh || redraw || words[3]!==prev[3]){
-      device.queue.writeBuffer(buffer,BASE_BYTES,words,0,end);
+      device.queue.writeBuffer(buffer,baseBytes,words,0,end);
       prev.set(words);
     }
     wasCasting=casting;
@@ -1155,7 +1237,7 @@ function createPropViews(device,glossy,shadows) {
   }
   function draw(encoder,buffer,mode){
     const shadow=mode!=='mirror';
-    shader??=device.createShaderModule({label:'F3D prop views',code:reflectionShader});
+    shader??=device.createShaderModule({label:'F3D prop views',code:layoutCode+reflectionShader});
     const pass=encoder.beginRenderPass(shadow?{label:'F3D moving sunlight blockers',colorAttachments:[],
       depthStencilAttachment:{view:(mode==='fixed'?fixedDepth:shadowDepth).createView(),
         depthLoadOp:mode==='moving'?'load':'clear',depthClearValue:1,depthStoreOp:'store'}}
@@ -1427,20 +1509,28 @@ function waterMaterial(o){
     || (m.transmission>0 && Math.abs(m.ior-1.333)<0.006);
 }
 
+export function isRoomPanel(obj){
+  return standardMesh(obj) && Boolean(rects(obj.geometry));
+}
+
 export function roomCandidate(root) {
-  let count=0, glossy=false, faces=0, glazing=false, water=false, sun=false, props=false;
+  let count=0, glossy=false, faces=0, ordinary=0, glazing=false, water=false, sun=false, props=false;
   root.traverseVisible?.(obj=>{
     if(obj.isDirectionalLight)sun=true;
-    if(faces>LIMIT || !standardMesh(obj))return;
+    if(faces>LIT_LIMIT || ordinary>LIMIT || !standardMesh(obj))return;
     const charts=rects(obj.geometry);
     if(!charts){if(!obj.material.transparent && !obj.material.transmission)props=true;return;}
     count++;
     faces+=charts.length;
+    const m=obj.material;
+    if(!m.emissive || m.emissiveMap || m.transparent || m.transmission ||
+       Math.max(m.emissive.r,m.emissive.g,m.emissive.b)<=0)ordinary+=charts.length;
     if(obj.material.transmission>0 || (obj.material.transparent && obj.material.opacity>0 && obj.material.opacity<1))glazing=true;
     if(charts.length===1 && !obj.material.transparent && obj.material.roughness<0.4)glossy=true;
     if(charts.length===1 && waterMaterial(obj))water=true;
   });
-  return count>=2 && faces<=LIMIT ? {glossy:glossy||water,...(glazing?{glazing}: {}),
+  return count>=2 && ordinary<=LIMIT && faces<=LIT_LIMIT ? {glossy:glossy||water,
+    ...(faces>LIMIT?{large:true}:{}),...(glazing?{glazing}: {}),
     ...(water?{water}:{}),...(sun&&props?{propShadows:true}:{})} : null;
 }
 
@@ -1496,10 +1586,18 @@ function pointPatches(words,count,light,out) {
 
 // One resident buffer per participating scene. A settled, camera-only frame
 // neither dispatches the baker nor uploads the lightmaps.
-export function createSurfaceLight(device,{glossy=false,glazing=false,water=false,propShadows=false}={}) {
+export function createSurfaceLight(device,{glossy=false,glazing=false,water=false,propShadows=false,large=false}={}) {
   glossy ||= water;
   glazing ||= water;
-  const mirror=glossy||propShadows?createPropViews(device,glossy,propShadows):null;
+  // Use the larger layout only for rooms with many emitting faces. Shader
+  // strides, CPU uploads and the view passes all share one capacity.
+  const capacity=large?LIT_LIMIT:LIMIT;
+  const WORDS=8*4+capacity*32, cells=capacity*TILE*TILE+GRID**3;
+  const baseBytes=WORDS*4+cells*48+GRID**3*16;
+  const IMAGE_OFFSET=baseBytes+(4+32*20)*4;
+  const BYTES=IMAGE_OFFSET+MAPS*MAP_BYTES+PATCHES*48+GRID**3*12*16+cells*16;
+  const layoutCode=`const ROOM_PANELS=${capacity}u; const ROOM_CELLS=${cells}u;\n`;
+  const mirror=glossy||propShadows?createPropViews(device,glossy,propShadows,layoutCode,baseBytes):null;
   const optics=new Float32Array(4+4*WAKES), uploaded=optics.slice();
   const bufferBytes=BYTES+optics.byteLength+(glazing?SUN_BYTES:16);
   const contacts=new Map();
@@ -1540,12 +1638,13 @@ export function createSurfaceLight(device,{glossy=false,glazing=false,water=fals
   }
   let flux,focus,focusGroup,waterFrames=0;
   let sunPipeline,sunGroup,sunUpdates=0;
-  let buffer, pipeline, group, module, beamPipeline, beamGroup;
+  let buffer, pipeline, group, module, beamPipeline, beamGroup, areaPipeline, areaGroup;
+  let resolvePipeline,resolveGroup;
   let samples=0, dirty=true, lampDirty=false, frames=0, uploads=0, beamUpdates=0;
   let count=0, previous=new Float32Array(WORDS), next=new Float32Array(WORDS);
   const ids=new Map(), cache=new WeakMap();
   const maps=new WeakMap(), slots=[], pending=new Set();
-  let budget=0;
+  let budget=0,hasEmission=false;
   const patches=new Float32Array(48);
   let patchCount=0;
   function facesFor(o) {
@@ -1558,8 +1657,13 @@ export function createSurfaceLight(device,{glossy=false,glazing=false,water=fals
       cache.set(o,rec);
     }
     if(!rec.points)return null;
-    if(!rec.e || !rec.e.every((x,i)=>e[i]===x)){
+    const back=o.material.side===1;
+    if(!rec.e || rec.back!==back || !rec.e.every((x,i)=>e[i]===x)){
       const world=rec.points.map(p=>panel(p,e));
+      // BackSide boxes are common room shells. Sample the visible
+      // hemisphere and select the receiving wall with the same normal.
+      if(back)for(const face of world)if(face)face.n=face.n.map(x=>-x);
+      rec.back=back;
       rec.e=e.slice();
       rec.faces=world.every(Boolean)?world:null;
     }
@@ -1576,6 +1680,7 @@ export function createSurfaceLight(device,{glossy=false,glazing=false,water=fals
     count=0;
     const lo=[Infinity,Infinity,Infinity],hi=[-Infinity,-Infinity,-Infinity];
     let glass=0, mirrorId=-1, largest=0, used=0, waterId=-1, waterArea=0, surface=null;
+    let emitted=0;
     for(const o of meshes){
       if(!standardMesh(o))continue;
       const faces=facesFor(o);
@@ -1583,7 +1688,7 @@ export function createSurfaceLight(device,{glossy=false,glazing=false,water=fals
       const m=o.material,g=o.geometry;
       const trans=m.transmission || (m.transparent?1-m.opacity:0);
       if(trans>=1 && m.transparent && m.opacity===0)continue;
-      if(count+faces.length>LIMIT){ids.clear();break;}
+      if(count+faces.length>capacity){ids.clear();break;}
       ids.set(o,count);
       if(glossy && eye && faces.length===1 && m.roughness<0.4 && !m.transparent && !trans){
         const p=faces[0], area=p.w*p.h;
@@ -1614,11 +1719,13 @@ export function createSurfaceLight(device,{glossy=false,glazing=false,water=fals
       }
       const albedo=color(m.color,trans>0?1:m.isMeshBasicMaterial?0:1-(m.metalness??0));
       const em=m.isMeshBasicMaterial?color(m.color):color(m.emissive,m.emissiveIntensity);
+      const radiance=m.isMeshBasicMaterial || m.emissiveMap || trans>0 ? 0 : Math.max(0,...em);
       for(const p of faces){
+        emitted+=p.w*p.h*radiance;
         const at=32+32*count++;
         next.set([...p.center,faces.length,...p.u,p.w,...p.v,p.h,...p.n,
           Number(Math.abs(m.map?.repeat?.x??1)>1 || Math.abs(m.map?.repeat?.y??1)>1),
-          ...albedo,trans,...em,m.isMeshBasicMaterial?1:m.metalness>0.6?-1:0],at);
+          ...albedo,trans,...em,radiance>0?(m.side===2?3:2):m.isMeshBasicMaterial?1:m.metalness>0.6?-1:0],at);
         if(slot){
           chartUV(tex,uv,p.corners,next,at+24,slot);
           if(next[at+15] && tex.wrapS===1000 && tex.wrapT===1000 && slots[slot-1].seam)next[at+15]=2;
@@ -1674,7 +1781,10 @@ export function createSurfaceLight(device,{glossy=false,glazing=false,water=fals
     }
     if(count){
       const extent=Math.max(...sub(hi,lo));
-      next.set([count,0,Math.max(1e-5,extent*0.00005),1],0);
+      // Compare total emitting power with a middle-grey wall spanning
+      // the room. A tiny status LED must not disable the unlit fallback.
+      const weight=lights.length?1:Math.min(1,4*emitted/(0.18*extent*extent));
+      next.set([count,0,Math.max(1e-5,extent*0.00005),weight],0);
       next.set([...lo.map((v,i)=>(v+hi[i]-extent)*0.5),extent/GRID],28);
       if(sun && Math.hypot(...sun.direction)>0){
         next.set(unit(sun.direction).map(x=>-x),4);
@@ -1695,10 +1805,11 @@ export function createSurfaceLight(device,{glossy=false,glazing=false,water=fals
       if(i===7 || (i>=16&&i<28))lampDirty=true;
       else dirty=true;
     }
+    hasEmission=count>0 && emitted>0;
     if(dirty)samples=0;
     // Each path can test every chart on every bounce. Bound the total
     // intersections instead of guessing GPU speed from a texture limit.
-    budget=count===0?0:count<=10?768:count<=16?384:128;
+    budget=!next[3]?0:count<=10?768:count<=16?384:128;
     patchCount=point?pointPatches(next,count,point,patches):0;
     mirror?.begin(eye,count?mirrorId:-1,Boolean(next[8] || next[9] || next[10]));
     [previous,next]=[next,previous];
@@ -1739,7 +1850,7 @@ export function createSurfaceLight(device,{glossy=false,glazing=false,water=fals
     }
     if(!wavesChanged || !optics[0] || previous[5]<=0)return;
     if(!focus){
-      const shader=device.createShaderModule({label:'F3D refracted sunlight',code:focusShader});
+      const shader=device.createShaderModule({label:'F3D refracted sunlight',code:layoutCode+focusShader});
       const add={operation:'add',srcFactor:'one',dstFactor:'one'};
       focus=device.createRenderPipeline({layout:'auto',primitive:{topology:'triangle-strip'},vertex:{module:shader,entryPoint:'focus'},
         fragment:{module:shader,entryPoint:'energy',targets:[{format:'rgba16float',blend:{color:add,alpha:add}}]}});
@@ -1759,15 +1870,15 @@ export function createSurfaceLight(device,{glossy=false,glazing=false,water=fals
     if(!relight && (samples>=budget || !count)){encodeViews(encoder,false);return;}
     const accumulate=samples<budget;
     previous[1]=accumulate?samples:-1;
-    previous[15]=Number(relight);
+    previous[15]=Number(relight)+(hasEmission?2:0);
     for(const i of pending)device.queue.writeBuffer(buffer,IMAGE_OFFSET+i*MAP_BYTES,slots[i].pixels);
     pending.clear();
     // Continuation only changes the sample cursor and the lamp flag.
     device.queue.writeBuffer(buffer,0,previous,0,dirty?32+count*32:lampDirty?28:16);
     uploads++;
-    if(count){
+    if(budget){
       if(!pipeline){
-        module=device.createShaderModule({label:'F3D room transport',code:bake});
+        module=device.createShaderModule({label:'F3D room transport',code:layoutCode+bake});
         pipeline=device.createComputePipeline({label:'F3D diffuse surface transport',layout:'auto',
           compute:{module,entryPoint:'bake_main'}});
         group=device.createBindGroup({layout:pipeline.getBindGroupLayout(0),entries:[{binding:0,resource:{buffer}}]});
@@ -1793,9 +1904,27 @@ export function createSurfaceLight(device,{glossy=false,glazing=false,water=fals
         pass.dispatchWorkgroups(1);
         beamUpdates++;
       }
+      if(dirty && hasEmission){
+        if(!areaPipeline){
+          areaPipeline=device.createComputePipeline({label:'F3D panel lighting',layout:'auto',compute:{module,entryPoint:'area_main'}});
+          areaGroup=device.createBindGroup({layout:areaPipeline.getBindGroupLayout(0),entries:[{binding:0,resource:{buffer}}]});
+        }
+        pass.setPipeline(areaPipeline);
+        pass.setBindGroup(0,areaGroup);
+        pass.dispatchWorkgroups(count*4+1);
+      }
       pass.setPipeline(pipeline);
       pass.setBindGroup(0,group);
       pass.dispatchWorkgroups(count*4+1);
+      if(hasEmission && accumulate && samples+RAYS===budget){
+        if(!resolvePipeline){
+          resolvePipeline=device.createComputePipeline({label:'F3D diffuse resolve',layout:'auto',compute:{module,entryPoint:'resolve_main'}});
+          resolveGroup=device.createBindGroup({layout:resolvePipeline.getBindGroupLayout(0),entries:[{binding:0,resource:{buffer}}]});
+        }
+        pass.setPipeline(resolvePipeline);
+        pass.setBindGroup(0,resolveGroup);
+        pass.dispatchWorkgroups(count);
+      }
       pass.end();
       if(accumulate)samples+=RAYS;
       frames++;
@@ -1805,8 +1934,9 @@ export function createSurfaceLight(device,{glossy=false,glazing=false,water=fals
   }
   return {
     update, encode, glazing, water, fixtureClearance, waterPlane:water?waterPlane:null,
+    get panelLighting(){return hasEmission && previous[3]===1;},
     tiled:o=>ids.has(o) && previous[32+32*ids.get(o)+15]===2,
-    fragment:group=>fragment(group,glossy,glazing,water,propShadows), chart:object=>ids.get(object)??-1,
+    fragment:group=>layoutCode+fragment(group,glossy,glazing,water,propShadows), chart:object=>ids.get(object)??-1,
     acceptsHidden:mirror?o=>count>0 && !ids.has(o) && isRoomProp(o):null,
     get patches(){return patchCount?patches:null;},
     collect:mirror?(cmd,o,g,world,rgba)=>{if(!ids.has(o))mirror.collect(cmd,o,g,world,rgba);}:null,
