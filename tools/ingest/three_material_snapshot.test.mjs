@@ -272,6 +272,24 @@ test('WebGL selector eligibility never invokes accessor-backed or exotic source 
   assert.equal(calls, 0);
 });
 
+test('WebGL selector checks hidden string accessors and still requests later symbol descriptors', () => {
+  const scene = sceneWith(new THREE.MeshBasicMaterial()), symbol = Symbol('custom'), seen = [];
+  const get = () => assert.fail('selector invoked an accessor');
+  Object.defineProperty(scene, symbol, {get});
+  const proxy = new Proxy(scene, {
+    ownKeys: target => ['missing', ...Reflect.ownKeys(target)],
+    getOwnPropertyDescriptor(target, key) {
+      seen.push(key);
+      return Reflect.getOwnPropertyDescriptor(target, key);
+    },
+  });
+  assert.ok(captureThreeMaterialState(THREE, proxy, {selectionOnly: true}));
+  seen.length = 0;
+  Object.defineProperty(scene, 'hidden', {get});
+  assert.equal(captureThreeMaterialState(THREE, proxy, {selectionOnly: true}), null);
+  assert.deepEqual(seen, ['missing', ...Reflect.ownKeys(scene)]);
+});
+
 test('WebGL selector capture enforces pending-value, identity and graph budgets', () => {
   const scene = sceneWith(new THREE.MeshBasicMaterial(), new THREE.MeshPhongMaterial());
   for (const limits of [{maxValues: 2}, {maxMaterials: 1}, {maxNodes: 1}])

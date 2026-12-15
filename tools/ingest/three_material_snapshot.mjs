@@ -20,8 +20,18 @@ const data = (object, key) => {
     if (descriptor) return Object.hasOwn(descriptor, 'value') ? descriptor.value : accessor;
   }
 };
-const dataOnly = object => Object.values(Object.getOwnPropertyDescriptors(object))
-  .every(descriptor => Object.hasOwn(descriptor, 'value'));
+const dataOnly = object => {
+  const source = object == null ? object : Object(object);
+  const getDescriptor = Object.getOwnPropertyDescriptor, keys = Reflect.ownKeys(source);
+  let valid = true;
+  // Preserve every proxy descriptor trap, even after a refusal. Object.values
+  // on the old descriptor map included hidden string keys but skipped symbols.
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i], descriptor = getDescriptor(source, key);
+    if (descriptor && typeof key === 'string' && !Object.hasOwn(descriptor, 'value')) valid = false;
+  }
+  return valid;
+};
 
 const functionSource = Function.prototype.toString, physicalSources = new WeakMap();
 const compactFunctionSource = value => functionSource.call(value).replace(/\s+/g, '');
