@@ -92,6 +92,12 @@ const selectorArray = (array, limit) => {
   // Every array has a non-configurable length. After all source traps, a
   // length-only, writable empty selector already has the shape of a fresh [].
   if (keys.length === 1 && length.value === 0 && length.writable && !('get' in length) && !('set' in length)) return [];
+  // Bone chains commonly have one child. A literal keeps the captured identity
+  // and both default descriptors without reading the source index again.
+  if (keys.length === 2 && keys[0] === '0' && length.value === 1 && length.writable && !('get' in length) && !('set' in length)) {
+    const first = descriptors[0];
+    if (!('get' in first) && !('set' in first) && first.writable && first.enumerable && first.configurable) return [first.value];
+  }
   if (keys.some(key => typeof key !== 'string' || key !== 'length' &&
       (!/^(0|[1-9][0-9]*)$/.test(key) || Number(key) >= 4294967295)) ||
       Object.values(descriptors).some(descriptor => !Object.hasOwn(descriptor, 'value'))) return null;
