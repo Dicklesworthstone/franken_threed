@@ -64,6 +64,44 @@ test('stock Studio reflections use every directional light across intensity chan
   } finally { support.dispose(); }
 });
 
+test('enhanced HDR displays share softbox reflections only on stock directional environment programs', () => {
+  const m = new T.MeshStandardMaterial(), mesh = new T.Mesh(new T.BoxGeometry(), m);
+  const envMap = new T.Texture({height: 256}, T.CubeUVReflectionMapping);
+  const profile = {...state, outputColorSpace: T.LinearSRGBColorSpace};
+  const support = createThreeProgramSupport({three: T, state: () => profile});
+  const compile = (options = {}) => support.compile(m, mesh, {envMap, ...options}).program;
+  try {
+    support.setLights([new T.DirectionalLight()]);
+    for (const forwardMrt of [false, true]) {
+      Object.assign(profile, {forwardMrt, studioReflections: false, forwardStudio: false});
+      const plain = compile(), data = compile({renderTarget: true}), bare = compile({envMap: null});
+      profile.studioReflections = true;
+      const enhanced = compile();
+      assert.notEqual(enhanced.fragment, plain.fragment);
+      assert.equal(compile({renderTarget: true}), data);
+      assert.equal(compile({envMap: null}), bare);
+      profile.forwardStudio = true;
+      assert.equal(compile(), enhanced, 'identical lighting shares the program');
+      profile.forwardStudio = false;
+      const stockHook = m.onBeforeCompile;
+      m.onBeforeCompile = () => {};
+      assert.equal(compile().fragment, plain.fragment);
+      m.onBeforeCompile = stockHook;
+    }
+    for (const surface of [new T.MeshStandardMaterial({transparent: true}), new T.MeshPhysicalMaterial({transmission: 0.6})]) {
+      const object = new T.Mesh(mesh.geometry, surface);
+      const untouched = support.compile(surface, object, {envMap});
+      profile.studioReflections = false;
+      assert.equal(support.compile(surface, object, {envMap}), untouched);
+      profile.studioReflections = true;
+    }
+    support.setLights([new T.PointLight()]);
+    const lamp = compile();
+    profile.studioReflections = false;
+    assert.equal(compile(), lamp);
+  } finally { support.dispose(); }
+});
+
 test('prepared WGSL matches the post-hook source and render mode, and preserves uniform ownership', () => {
   const m = shader(), mesh = new T.Mesh(new T.BoxGeometry(), m);
   const {vertex, fragment} = threeProgramSources(T, m, mesh, state);

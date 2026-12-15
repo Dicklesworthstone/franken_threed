@@ -504,8 +504,11 @@ export function createThreeProgramSupport({three: T, state, prepared = [], maxPr
     // GL rasterizes Points as gl_PointSize squares: compile the point-sprite form.
     const points = object.isPoints === true, clipDepth = s.reversedDepthBuffer === true ? 'webgpu' : 'gl';
     const forwardMrt = !renderTarget && s.forwardMrt === true && !material.transparent;
-    const studio = !renderTarget && s.forwardStudio && material.isMeshStandardMaterial &&
-      !material.transparent && !material.transmission && (lights.state.directional.length > 0 || lights.state.point.length === 1) &&
+    // HDR environment programs shade reflections here, before the full
+    // pipeline sees their color. Local light bounce stays forward-only.
+    const studio = !renderTarget && material.isMeshStandardMaterial && !material.transparent && !material.transmission &&
+      (lights.state.directional.length ? s.forwardStudio || (s.studioReflections && envMap != null)
+        : s.forwardStudio && lights.state.point.length === 1) &&
       material.onBeforeCompile === T.Material.prototype.onBeforeCompile;
     // GL storage orientation is independent of the canvas transfer and tone map.
     const rows = renderTarget || glRows ? 'gl' : 'webgpu';

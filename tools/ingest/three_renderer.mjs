@@ -565,6 +565,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
                 state: () => ({toneMapping: owner.toneMapping, toneMappingExposure: owner.toneMappingExposure, outputColorSpace: owner.outputColorSpace,
                   canvasOutput: destination === owner && !owner._hdrVisualPreset,
                   forwardStudio: forwardStudio && destination === owner && owner._hdrVisualPreset,
+                  studioReflections: destination === owner && owner._hdrVisualPreset,
                   forwardMrt: destination === owner && owner._hdrVisualPreset && destination._dispatcher?.forwardMrt,
                   pixelRatio: owner._pixelRatio, height: owner._height, shadowMap: owner.shadowMap, shadowMapType: owner.shadowMap.type, renderer: owner,
                   logarithmicDepthBuffer: owner.logarithmicDepthBuffer === true,

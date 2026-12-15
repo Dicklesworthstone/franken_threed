@@ -1917,7 +1917,8 @@ async function prepareShaderLibrary(graph, moduleSources, parity, materialSets, 
   const outputColorSpace = parity ? T.SRGBColorSpace : T.LinearSRGBColorSpace;
   function prepare(name, material, context = {}, materialSites) {
     const {vertex, fragment: source} = threeProgramSources(T, material, new T.Mesh(geometry, material), {outputColorSpace, ...context});
-    const fragment = forwardStudio && material.isMeshStandardMaterial && context.lights
+    const reflections = !parity && context.envMap != null && context.lights?.directional.length > 0;
+    const fragment = (forwardStudio || reflections) && material.isMeshStandardMaterial && context.lights
       ? studioStandardFragment(source, context.lights) : source;
     const existing = programs.find(p => p.vertex === vertex && p.fragment === fragment);
     if (existing) {
