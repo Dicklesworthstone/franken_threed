@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
+import { rollup } from "rollup";
 import { buildApplication, inferReachableLibraryKernels } from "./build_application.mjs";
 import { numericApplicationSettings } from "./numeric_specialization.mjs";
 import { numericKernelRollupPlugin } from "./numeric_rollup.mjs";
@@ -392,6 +393,35 @@ test("numericApplicationSettings validates includeLibraryChunks option", () => {
   const enabled = numericApplicationSettings({ includeLibraryChunks: true });
   assert.equal(enabled.includeLibraryChunks, true);
   assert.throws(() => numericApplicationSettings({ includeLibraryChunks: "yes" }), TypeError);
+});
+
+test("an imported adapter stays direct while an imported application function retains shared dispatch", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "f3d-mixed-imports-"));
+  const entry = path.join(dir, "main.mjs"), math = path.join(dir, "math.mjs");
+  const helper = new URL("./numeric_objects.mjs", import.meta.url).href;
+  fs.writeFileSync(math, "export function shift(a,dx){for(let i=0;i<a.length;i++)a[i]+=dx;}", {flag:"wx"});
+  fs.writeFileSync(entry, `
+    import {registerNumericObject,isNumericObject} from ${JSON.stringify(helper)};
+    import {shift} from "./math.mjs";
+    export function run(a){registerNumericObject(a);shift(a,2);return isNumericObject(a);}
+  `, {flag:"wx"});
+  const plugin = numericKernelRollupPlugin();
+  const bundle = await rollup({input:entry, plugins:[{
+    name:"load-production-witness",
+    resolveId(id){if(id===helper)return id;},
+    load(id){if(id===helper)return fs.readFileSync(new URL(id),"utf8");},
+  }, plugin]});
+  try {
+    const out = path.join(dir, "out");
+    await bundle.write({dir:out, format:"es", entryFileNames:"[name].mjs", chunkFileNames:"[name]-[hash].mjs",
+      manualChunks:id=>id===math?"math":id===helper?"witness":undefined});
+    const unit = plugin.api.getReport().units.find(row=>row.moduleIds.includes(entry));
+    assert.deepEqual(unit.importedCalls.map(site=>site.localName),["shift"]);
+    const app = await import(pathToFileURL(path.join(out,"main.mjs")));
+    const a = new Float64Array([-2,1]);
+    assert.equal(app.run(a),true);
+    assert.deepEqual([...a],[0,3]);
+  } finally { await bundle.close(); }
 });
 
 test("numericKernelRollupPlugin skips pure compiler-runtime chunks by default and compiles user chunks", () => {

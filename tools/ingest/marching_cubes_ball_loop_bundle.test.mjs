@@ -154,6 +154,7 @@ test('each pinned stage can run alone without changing the H2 controls, public s
     assert.deepEqual(report.requestedStages,choice==='none'?[]:choice.split(','));
     assert.equal(report.compiledPolygonizers,Number(polygonize));
     assert.equal(report.compiledFieldKernels,fields?6:0);
+    assert.equal(report.registeredColorModules,Number(fields||batch));
     assert.equal(report.compiledBallLoops,Number(batch));
     const addon=report.modules.find(m=>m.route!=='retained-js');
     assert.equal(!!addon?.wasmBytes,polygonize);

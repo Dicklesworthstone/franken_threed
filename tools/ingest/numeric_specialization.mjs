@@ -159,7 +159,7 @@ export function numericApplicationSettings(options = {}) {
 
 /**
  * @param {string} source ESM source (or an ES-format rendered Rollup chunk)
- * @param {{sourceName?: string, runtimeModule?: string | (() => string), maxKernels?: number, maxMemoryPages?: number, maxIterations?: number, crossModule?: boolean, loopIslands?: boolean, sourcemap?: boolean}} options
+ * @param {{sourceName?: string, runtimeModule?: string | (() => string), maxKernels?: number, maxMemoryPages?: number, maxIterations?: number, crossModule?: boolean, loopIslands?: boolean, sourcemap?: boolean, retainedSpans?: {start:number, end:number}[], retainedImports?: Set<string>}} options
  * @returns {{code: string, changed: boolean, report: object, map?: object | null}}
  */
 export function specializeNumericModule(
@@ -173,6 +173,8 @@ export function specializeNumericModule(
     crossModule = false,
     loopIslands = false,
     sourcemap = false,
+    retainedSpans = [],
+    retainedImports,
   } = {},
 ) {
   if (typeof source !== "string")
@@ -293,6 +295,7 @@ export function specializeNumericModule(
     const aliases = new Map();
     for (const statement of ast.body) {
       if (statement.type === "ImportDeclaration") {
+        if (retainedImports?.has(statement.source.value)) continue;
         for (const specifier of statement.specifiers) {
           if (specifier.type === "ImportNamespaceSpecifier") {
             addNamespace(specifier.local.name, ast, {
@@ -469,7 +472,7 @@ export function specializeNumericModule(
   if (crossModule) expressionCandidates.sort((a, b) => priority(a) - priority(b));
   const candidates = [...orderedCandidates.filter(candidate => directLoops.has(candidate)),
     ...orderedCandidates.filter(candidate => !directLoops.has(candidate)), ...expressionCandidates];
-  const preservedSourceRegions = [];
+  const preservedSourceRegions = [...retainedSpans];
   const inside = (region, node) => region.start <= node.start && region.end >= node.end;
   // Never splice module-scoped runtime helpers into functions whose source text
   // is serialized at runtime via `.toString()` or inline Blob Worker templates
@@ -579,6 +582,7 @@ export function specializeNumericModule(
   }
   for (const candidate of candidates) {
     const {fn, name} = candidate, expressionRoot = fn.type !== "FunctionDeclaration";
+    if (retainedSpans.some(region => inside(region, fn))) continue;
     // Include roots whose only iteration lives in reachable immutable helpers.
     // Discovery never substitutes for scalar closure or callee-identity guards.
     if (!directLoops.has(candidate) && !hasNumericLoop(fn.body, helperDeclarations, true)) continue;

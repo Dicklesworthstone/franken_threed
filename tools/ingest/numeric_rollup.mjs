@@ -85,7 +85,7 @@ export function numericKernelRollupPlugin(options = {}) {
       assets = new Map();
       finalReport = null;
     },
-    renderChunk(code, chunk, output) {
+    renderChunk(code, chunk, output, meta) {
       const moduleIds = [...(chunk.moduleIds ?? Object.keys(chunk.modules ?? {}))];
       let result;
       if (output.format !== "es") {
@@ -128,8 +128,38 @@ export function numericKernelRollupPlugin(options = {}) {
         };
       } else {
         const { includeLibraryChunks: _ignored, ...moduleSettings } = settings;
+        // A mixed chunk should apply the same policy to the compiler and
+        // library modules as separate chunks. Only known virtual adapters
+        // qualify here, since other plugins can also emit user code.
+        const retainedSpans = [];
+        for (const id of moduleIds) {
+          const pinned = this?.getModuleInfo?.(id)?.meta?.f3dMarchingCubes;
+          if (!pinned && (settings.includeLibraryChunks || !isCompilerOrLibraryModule(id) ||
+              (id.startsWith("\0") && !id.startsWith("\0f3d-")))) continue;
+          const body = chunk.modules?.[id]?.code?.trim();
+          if (!body) continue;
+          const start = code.indexOf(body);
+          if (start < 0 || code.indexOf(body, start + 1) !== -1) {
+            if (!pinned) continue;
+            // Another render hook may have edited the module. Keep the
+            // linked code intact instead of guessing ownership of a loop.
+            retainedSpans.push({start: 0, end: code.length});
+            break;
+          }
+          retainedSpans.push({start, end: start + body.length});
+        }
+        // A skipped producer cannot register generic numeric kernels. Keep
+        // direct imports into those chunks as ordinary JS calls, including
+        // private adapter calls in otherwise mixed application chunks.
+        const retainedImports = new Set();
+        if (!settings.includeLibraryChunks) for (const name of chunk.imports ?? []) {
+          const ids = meta?.chunks?.[name]?.moduleIds;
+          if (ids?.length && ids.every(isCompilerOrLibraryModule))
+            retainedImports.add(relativeImport(chunk.fileName, name));
+        }
         result = specializeNumericModule(code, {
           ...moduleSettings,
+          retainedSpans, retainedImports,
           sourceName: chunk.name,
           runtimeModule: () => relativeImport(chunk.fileName, runtime(this)),
           sourcemap: !!output.sourcemap,

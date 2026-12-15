@@ -21,6 +21,24 @@ in both the returned build manifest and emitted `f3d-numeric-specialization.json
 Library counts do not inflate the generic inferred-function counts. Direct
 Rollup users must place `marchingCubesRollupPlugin()` before generic URL resolvers.
 
+To isolate costs, add `--marching-cubes-kernels polygonize,fields,batch` to the
+JavaScript CLI command above. Select any subset separated by commas, or use
+`none` to keep the original addon while still specializing application code.
+The top-level `marchingCubesKernels` build option accepts the same string.
+Omitting it selects all three stages when numeric specialization is enabled.
+
+- `polygonize` targets the mesh update before its public draw and upload work.
+- `fields` targets the individual field methods, including reset and blur.
+- `batch` handles eligible caller loops and their adjacent plane calls. If a
+  guard fails, the caller invokes the original methods in order. Those methods
+  can still use individual kernels when `fields` is enabled.
+
+Check `requestedStages`, `compiledPolygonizers`, `compiledFieldKernels` and
+`compiledBallLoops` in the library report. These counts describe the build.
+Runtime calls and copied bytes are available through `marchingCubesDiagnostics`.
+Compare completed frames on a reserved device before choosing a variant for
+performance. Keep the renderer, controls and visual preset fixed.
+
 The original methods, construction-time geometry and maxPolyCount closures,
 field setup, exports and publication statements remain JavaScript.
 Draw-range callbacks, attribute setters, warnings and exceptions execute outside
