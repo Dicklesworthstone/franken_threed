@@ -437,8 +437,8 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       scene.updateMatrixWorld();
       const wet=createSurfaceLight(device,{water:true});
       const wetBindings=wet.allocate(r=>{resources.push(r);return r;});
-      const flux=resources.find(r=>r.format==='r16float');
-      const row=device.createBuffer({size:1024,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
+      const flux=resources.find(r=>r.label==='F3D pool light');
+      const row=device.createBuffer({size:4096,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
       const waves=[];
       for(const t of [1,1,1.25,1.5,2]){
         if(t===1.5)sun.intensity=0;
@@ -447,21 +447,24 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
         wet.update(scene.children,[sun],[0,2,3],null,t);
         const enc=device.createCommandEncoder();
         wet.encode(enc);
-        enc.copyTextureToBuffer({texture:flux,origin:[0,256]}, {buffer:row,bytesPerRow:1024},[512,1]);
+        enc.copyTextureToBuffer({texture:flux,origin:[0,256]}, {buffer:row,bytesPerRow:4096},[512,1]);
         device.queue.submit([enc.finish()]);
         await row.mapAsync(GPUMapMode.READ);
-        const values=new Float16Array(row.getMappedRange()).slice(32,480);
-        waves.push([wet.diagnostics.waterFrames,Math.min(...values),Math.max(...values),
-          values.reduce((a,b)=>a+b,0)/values.length,wet.diagnostics.samples]);
+        const data=new Float16Array(row.getMappedRange());
+        const layers=[0,1,2,3].map(c=>{
+          const values=Array.from({length:448},(_,i)=>data[4*(i+32)+c]);
+          return [Math.min(...values),Math.max(...values),values.reduce((a,b)=>a+b,0)/values.length];
+        });
+        waves.push({frames:wet.diagnostics.waterFrames,layers,samples:wet.diagnostics.samples});
         row.unmap();
       }
       row.destroy();
       // Exercise the production optical functions with fixed rays. In an
       // open pool there is no window upstream of the sun field.
       pool.name='Water';
-      const out=device.createBuffer({size:96,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC});
+      const out=device.createBuffer({size:160,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC});
       const code=wet.fragment(0)+\`
-        @group(0) @binding(0) var<storage,read_write> samples:array<vec4f,6>;
+        @group(0) @binding(0) var<storage,read_write> samples:array<vec4f,10>;
         @compute @workgroup_size(1) fn probe(){
           let id=i32(room.optics.x)-1;
           let p=room.panels[id];
@@ -479,25 +482,56 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
           color+=surface_light(id,p.center.xyz,-p.n.xyz,normalize(tangent+n*0.25),vec3f(1),0,0.1,vec3f(0.02),vec3f(0),1);
           samples[4]=vec4f(normalF,water_reflection,color.xy);
           samples[5]=vec4f(pool_sun(vec3f(1.5,0.25,0)),pool_sun(vec3f(1.5,0.85,0)).b);
+          let under=vec3f(0,-1,0);
+          let point=vec3f(0,1.5,0);
+          samples[6]=vec4f(pool_return(point,under),pool_return(point,-under).r);
+          samples[7]=vec4f(pool_return(vec3f(3.1,1.5,0),under).r,pool_return(a,under).r,
+            pool_focus(vec2f(0.5),0.0),water_fresnel(0.5,1.0/1.333));
+          let uv=vec2f(0.5);
+          let d=normalize(vec3f(0.1,-0.5,-2));
+          let hit=water_mirror(p,p.center.xyz,d,uv);
+          samples[8]=vec4f(mirror_fraction(uv,-1.0),length(hit.xy-uv),hit.z,
+            water_gloss(-under,-under,-under,0.0008));
+          let critical=sqrt(1.0-1.0/(1.333*1.333));
+          let layers=textureSampleLevel(pool_flux,mirror_sampler,uv,0.0);
+          let depth=room.optics.w;
+          let resolved=vec3f(pool_focus(uv,0.25*depth),pool_focus(uv,0.58*depth),pool_focus(uv,depth));
+          samples[9]=vec4f(water_fresnel(critical-0.001,1.333),water_fresnel(critical+0.001,1.333),
+            length(resolved-layers.rgb),pool_focus(uv,0.415*depth)-0.5*(layers.r+layers.g));
         }\`;
       const pipeline=await device.createComputePipelineAsync({layout:'auto',compute:{
         module:device.createShaderModule({code}),entryPoint:'probe'}});
       const group=device.createBindGroup({layout:pipeline.getBindGroupLayout(0),
         entries:[{binding:0,resource:{buffer:out}},...wetBindings]});
-      async function underwater(){
+      async function underwater(propZ){
         wet.update(scene.children,[sun],[0,0.5,2],null,3);
+        if(propZ!==undefined){
+          prop.position.set(0,0,propZ+2);
+          prop.updateMatrixWorld();
+          wet.collect({count:3,first:0,vertexBuffers:[vbo]},prop,layout,prop.matrixWorld.elements,[1,1,1,1]);
+        }
         const enc=device.createCommandEncoder();
         wet.encode(enc);
         const pass=enc.beginComputePass();
         pass.setPipeline(pipeline);pass.setBindGroup(0,group);pass.dispatchWorkgroups(1);pass.end();
-        enc.copyBufferToBuffer(out,0,read,0,96);
+        enc.copyBufferToBuffer(out,0,read,0,out.size);
         device.queue.submit([enc.finish()]);
         await read.mapAsync(GPUMapMode.READ);
-        const values=Array.from(new Float32Array(read.getMappedRange(),0,24));
+        const values=Array.from(new Float32Array(read.getMappedRange(),0,out.size/4));
         read.unmap();
         return values;
       }
       const clearPool=await underwater();
+      // The virtual eye is 0.5 above the water at z=2. A ray through
+      // the centre travels 0.125 and 0.5 below water at z=-0.5 and -2.
+      const nearMirror=(await underwater(-0.5)).slice(32);
+      const farMirror=(await underwater(-2)).slice(32);
+      floor.material.color.set(0);
+      const blackBed=(await underwater())[29];
+      floor.material.color.set(0xffffff);
+      scene.remove(floor);
+      const noBed=(await underwater())[29];
+      scene.add(floor);
       const shelf=new T.Mesh(new T.PlaneGeometry(1,1),floor.material);
       shelf.rotation.x=-Math.PI/2;shelf.position.set(1.5,0.55,0);scene.add(shelf);scene.updateMatrixWorld();
       const shelfPool=await underwater();
@@ -516,7 +550,8 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       const straightPane=(await underwater()).slice(20,23);
       out.destroy();
       for(const r of [...resources,read,vbo])r.destroy();
-      return {lit,off,blocked,settled,moved,turn,edit,split,red,blue,stale,green,dark,transmitted,mirror,shafts,cohort,waves,clearPool,shelfPool,coveredPool,bentPane,straightPane,uncapturedErrors};
+      return {lit,off,blocked,settled,moved,turn,edit,split,red,blue,stale,green,dark,transmitted,mirror,shafts,cohort,
+        waves,clearPool,shelfPool,coveredPool,bentPane,straightPane,nearMirror,farMirror,blackBed,noBed,uncapturedErrors};
     })()`);
     console.log(JSON.stringify({adapter:chrome.adapterInfo,...result}));
     const {lit,off,blocked,settled,moved,turn,edit}=result;
@@ -551,22 +586,43 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
     assert.deepEqual(result.mirror.slice(0,4).map(r=>r[2]),[1,1,1,1],'eye motion reuses the sun view');
     assert.deepEqual(result.cohort.map(r=>r.shadowDraws),[2,2,1,0]);
     assert.deepEqual(result.cohort.map(r=>r.fixedFrames),[0,1,1,1]);
-    assert.deepEqual(result.waves.map(r=>r[0]),[1,1,2,2,2]);
+    assert.deepEqual(result.waves.map(r=>r.frames),[1,1,2,2,2]);
     const [start,paused,moving]=result.waves;
-    assert.ok(start[1]<0.7 && start[2]>1.4 && Math.abs(start[3]-1)<0.2,'light is concentrated and conserved');
-    assert.deepEqual(start.slice(1,4),paused.slice(1,4));
-    assert.notDeepEqual(paused.slice(1,4),moving.slice(1,4));
-    assert.equal(moving[4],24,'ripples do not restart the diffuse bake');
+    assert.equal(new Set(start.layers.map(layer=>layer[1])).size,4,'distinct focal planes');
+    for(const [i,[lo,hi,mean]] of start.layers.entries()){
+      assert.ok(lo<1 && hi>1 && Math.abs(mean-1)<0.2,`layer ${i} concentrates and conserves light`);
+      assert.deepEqual(paused.layers[i],start.layers[i]);
+      assert.notDeepEqual(moving.layers[i],paused.layers[i]);
+    }
+    assert.ok(start.layers[2][0]<0.7 && start.layers[2][1]>1.4);
+    assert.equal(moving.samples,24,'ripples do not restart the diffuse bake');
     const {clearPool:pool,coveredPool:roof}=result;
     assert.ok(pool.every(Number.isFinite) && roof.every(Number.isFinite));
     assert.ok(pool[2]>roof[2]+0.001,'a solid roof blocks the underwater sun shaft');
     assert.ok(pool[4]-pool[0]<pool[6]-pool[2],'red attenuates more than blue');
     assert.deepEqual(pool.slice(8,11),[1,1,1],'a ray alongside the pool remains dry');
     assert.deepEqual(pool.slice(12,16),[0.25,0.5,0.25,0.75],'both bottom and side walls limit the water path');
-    assert.ok(Math.abs(pool[16]-0.0204)<1e-5);
+    assert.ok(Math.abs(pool[16]-((1.333-1)/(1.333+1))**2)<1e-6);
     assert.equal(pool[17],1,'a grazing ray from inside reflects completely');
     assert.ok(pool[22]>0.1 && result.shelfPool[23]>0.1);
     assert.deepEqual(result.shelfPool.slice(20,23),[0,0,0],'a submerged shelf blocks the floor but not the water above it');
+    assert.ok(pool[24]>0 && pool[26]>0,'sunlight returns to a downward-facing receiver');
+    assert.deepEqual(roof.slice(24,27),[0,0,0],'the roof blocks reflected sunlight');
+    assert.deepEqual(pool.slice(27,29),[0,0],'no return on back faces or outside the pool');
+    assert.ok(pool[29]>0 && roof[29]===0,'the lit pool bed illuminates submerged undersides');
+    assert.equal(result.blackBed,0,'a black bed absorbs sunlight');
+    assert.equal(result.noBed,0,'open water has no bed to return light');
+    assert.equal(pool[30],1,'unit flux at entry');
+    assert.ok(Math.abs(pool[31]-0.05969)<0.0001,'unpolarized water reflectance at 60 degrees');
+    assert.equal(pool[32],-1,'empty reflection has no prop depth');
+    assert.ok(pool[35]>0 && pool[35]<=12,'the finite source bounds the specular peak');
+    assert.ok(pool[36]===1 && pool[37]>0.5 && pool[37]<1,'reflection either side of the critical angle');
+    assert.ok(pool[38]<1e-5 && Math.abs(pool[39])<1e-5,'resolve each layer and interpolate between depths');
+    for(const [hit,f] of [[result.nearMirror,0.2],[result.farMirror,0.5]]){
+      assert.ok(Math.abs(hit[0]-f)<0.005,'captured projective depth');
+      assert.ok(Math.abs(hit[1]-f*0.1/6)<0.0002,'distortion follows reflected depth');
+      assert.ok(Math.abs(hit[2]-Math.hypot(0.1,0.5,2)*f/(1-f))<0.04,'second water segment stops at the prop');
+    }
     assert.ok(result.bentPane[0]>0 && result.bentPane[2]===0,'the refracted ray crosses the red pane');
     assert.ok(result.straightPane[2]>0,'a pane on the straight continuation misses the refracted ray');
   }finally{await chrome.close();}

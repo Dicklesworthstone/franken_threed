@@ -442,31 +442,53 @@ fn water_path(n:vec3f) -> vec3f {
   let ray=refract(-room.sun.xyz,n,0.75019);
   return ray/max(-ray.y,0.1);
 }
+// Average the two polarizations. The critical angle is especially visible
+// when looking up through a rippled surface from inside the pool.
+fn water_fresnel(cosine:f32,eta:f32) -> f32 {
+  let c=saturate(cosine);
+  let k=1.0-eta*eta*(1.0-c*c);
+  if(k<=0.0){return 1.0;}
+  let t=sqrt(k);
+  let a=vec2f(eta*c,c);
+  let b=vec2f(t,eta*t);
+  let r=(a-b)/(a+b);
+  return 0.5*dot(r,r);
+}
 `;
 
-// Forward-project a grid of equal-energy patches to the pool bottom.
-// A folded wave can send multiple patches to a texel, so sum their flux.
+// Project equal-energy patches to three depths (RGB) and back into air (A).
+// Each instance writes one additive channel, including overlapping folds.
 const focusShader=/* wgsl */ `
 @group(0) @binding(0) var<storage,read> room:Room;
 ${common}
 ${ripples}
-struct Focus { @builtin(position) clip:vec4f, @location(0) source:vec2f }
-@vertex fn focus(@builtin(vertex_index) id:u32) -> Focus {
+struct Focus { @builtin(position) clip:vec4f, @location(0) source:vec2f, @location(1) @interpolate(flat) layer:u32 }
+@vertex fn focus(@builtin(vertex_index) id:u32,@builtin(instance_index) layer:u32) -> Focus {
   let p=room.panels[u32(room.optics.x)-1u];
   // Duplicate the first and last vertex so the strip can turn the corner
   // without a triangle transporting light across the entire pool.
   let row=id/${STRIP}u;
   let i=clamp(id%${STRIP}u,1u,${STRIP-2}u)-1u;
   let uv=vec2f(f32(i/2u),f32(row+(i&1u)))/${WATER_GRID}.0;
-  let flat=water_path(vec3f(0,1,0));
-  let offset=(water_path(water_normal(p,2.0*uv-1.0))-flat)*room.optics.w;
+  let n=water_normal(p,2.0*uv-1.0);
+  var offset:vec3f;
+  if(layer==3u){
+    let r=reflect(-room.sun.xyz,n);
+    let flat=reflect(-room.sun.xyz,vec3f(0,1,0));
+    offset=(r/max(0.12,r.y)-flat/max(0.12,flat.y))*(0.30*room.optics.w);
+  }else{
+    let depth=vec3f(0.25,0.58,1.0)[layer]*room.optics.w;
+    offset=(water_path(n)-water_path(vec3f(0,1,0)))*depth;
+  }
   let dest=2.0*uv-1.0+vec2f(dot(offset,p.u.xyz)/p.u.w,dot(offset,p.v.xyz)/p.v.w);
-  return Focus(vec4f(dest.x,-dest.y,0,1),uv*${ATLAS}.0);
+  return Focus(vec4f(dest.x,-dest.y,0,1),uv*${ATLAS}.0,layer);
 }
-@fragment fn energy(in:Focus) -> @location(0) f32 {
+@fragment fn energy(in:Focus) -> @location(0) vec4f {
   let a=dpdx(in.source);
   let b=dpdy(in.source);
-  return min(6.0,abs(a.x*b.y-a.y*b.x));
+  var flux=vec4f(0);
+  flux[in.layer]=min(6.0,abs(a.x*b.y-a.y*b.x));
+  return flux;
 }
 `;
 
@@ -474,12 +496,99 @@ struct Focus { @builtin(position) clip:vec4f, @location(0) source:vec2f }
 // inside the finite pool should tint a wall, prop or view of the sky.
 const waterColumn=/* wgsl */ `
 var<private> water_reflection:f32;
+// The prop pass stores 1 - 0.5*h/(h+eyeH) in alpha. Reproject
+// the tilted ray at that height, then refine once at the displaced point.
+// The flat-plane intersection stays fixed for a prop touching the water.
+fn mirror_fraction(uv:vec2f,fallback:f32) -> f32 {
+  if(any(uv<vec2f(0)) || any(uv>=vec2f(1))){return fallback;}
+  let a=textureLoad(mirror_map,vec2i(uv*${ATLAS}.0),0).a;
+  return select(fallback,2.0*(1.0-a),a>=0.5);
+}
+fn water_mirror(p:Panel,x:vec3f,d:vec3f,uv:vec2f) -> vec3f {
+  let h=abs(room.eye.y-p.center.y);
+  let scale=h/max(abs(d.y),0.001);
+  let delta=room.eye.xyz-x+d*scale;
+  let shift=0.5*vec2f(dot(delta,p.u.xyz)/p.u.w,dot(delta,p.v.xyz)/p.v.w);
+  let guess=0.5*room.optics.w;
+  let f=mirror_fraction(uv,guess/(guess+h));
+  let refined=mirror_fraction(uv+shift*f,f);
+  return vec3f(uv+shift*refined,scale*refined/max(0.0001,1.0-refined));
+}
+// GGX with a finite angular footprint to keep glints bounded on a
+// polished surface. The incident irradiance already includes N.L.
+fn water_gloss(n:vec3f,v:vec3f,l:vec3f,variance:f32) -> f32 {
+  let nl=dot(n,l);
+  let nv=dot(n,v);
+  if(min(nl,nv)<=0.0){return 0.0;}
+  let h=normalize(l+v);
+  let nh=saturate(dot(n,h));
+  let denom=1.0-(1.0-variance)*nh*nh;
+  let density=variance*0.31830989/(denom*denom);
+  let visibility=0.5/(nl*sqrt(nv*nv+variance*(1.0-nv*nv))+nv*sqrt(nl*nl+variance*(1.0-nl*nl)));
+  return min(12.0,density*visibility*water_fresnel(dot(v,h),0.75019));
+}
 fn pool_column(uv:vec2f) -> vec4f {
   let ij=vec2u(clamp(uv*${SUN_GRID}.0,vec2f(0),vec2f(${SUN_GRID-1})));
   return unpack4x8unorm(room.columns[ij.x+ij.y*${SUN_GRID}u].x);
 }
 fn pool_reach(code:f32) -> f32 {
   return (code*255.0-1.0)/253.0;
+}
+fn pool_focus(uv:vec2f,depth:f32) -> f32 {
+  let f=textureSampleLevel(pool_flux,mirror_sampler,uv,0.0);
+  let d=depth/room.optics.w;
+  let shallow=mix(1.0,f.r,smoothstep(0.0,0.25,d));
+  let mid=mix(shallow,f.g,smoothstep(0.25,0.58,d));
+  return mix(mid,f.b,smoothstep(0.58,1.0,d));
+}
+// Light returning from the pool bed reaches the undersides of swimmers.
+// Sample the sun column feeding that patch, including its first obstruction.
+fn pool_fill(p:Panel,x:vec3f,n:vec3f) -> vec3f {
+  let depth=p.center.y-x.y;
+  if(depth<=0.0 || depth>=-p.n.w || any(abs(panel_uv(p,x))>vec2f(1))){return vec3f(0);}
+  let path=water_path(vec3f(0,1,0));
+  let facing=dot(n,normalize(path));
+  if(facing<=0.0){return vec3f(0);}
+  let hit=room_hit(x,vec3f(0,-1,0),-p.n.w-depth+room.state.z);
+  if(hit.id<0){return vec3f(0);}
+  let bed=room.panels[hit.id];
+  if(bed.color.w>0.0 || abs(bed.n.y)<0.9999){return vec3f(0);}
+  let bedDepth=depth+hit.t;
+  let entry=x-vec3f(0,hit.t,0)-bedDepth*path;
+  let uv=panel_uv(p,entry);
+  if(any(abs(uv)>vec2f(1))){return vec3f(0);}
+  let q=transpose(sun_frame())*(entry-room.bounds.xyz-2.0*room.bounds.w)/(7.0*room.bounds.w);
+  let access=pool_column(q.xy+0.5);
+  if(access.a==1.0 || pool_reach(access.a)+0.005<bedDepth/(-p.n.w)){return vec3f(0);}
+  let flux=pool_focus(0.5+0.5*uv,bedDepth);
+  let gain=mix(1.0,min(flux,4.0),0.42)*facing*prop_visibility(q.xy+0.5,0.5-q.z);
+  let loss=absorption(bedDepth*length(path)+hit.t,p);
+  let albedo=bed.color.rgb*panel_map(bed,hit.uv).rgb;
+  return room.sunlight.rgb*access.rgb*loss*albedo*(0.24*gain/length(path));
+}
+// Trace the reflected sun back to its point of incidence. Its incoming leg
+// can be shaded by a pane or prop, and the outgoing leg by a room partition.
+fn pool_return(x:vec3f,n:vec3f) -> vec3f {
+  if(room.optics.x==0.0 || room.sun.y<=0.04 || all(room.sunlight.rgb==vec3f(0))){return vec3f(0);}
+  let p=room.panels[u32(room.optics.x)-1u];
+  let height=x.y-p.center.y;
+  if(height<0.0){return pool_fill(p,x,n);}
+  let down=room.sun.xyz*vec3f(1,-1,1);
+  let facing=dot(n,down);
+  if(height<=room.state.z || facing<=0.0){return vec3f(0);}
+  let distanceToPool=height/room.sun.y;
+  let entry=x+distanceToPool*down;
+  let uv=panel_uv(p,entry);
+  let margin=1.0-max(abs(uv.x),abs(uv.y));
+  if(margin<=0.0){return vec3f(0);}
+  let q=transpose(sun_frame())*(entry-room.bounds.xyz-2.0*room.bounds.w)/(7.0*room.bounds.w);
+  let access=pool_column(q.xy+0.5);
+  if(access.a==0.0 || access.a==1.0){return vec3f(0);}
+  let filterColor=room_visibility(x,down,distanceToPool-room.state.z)*prop_visibility(q.xy+0.5,0.5-q.z);
+  let flux=textureSampleLevel(pool_flux,mirror_sampler,0.5+0.5*uv,0.0).a;
+  let focus=mix(1.0,min(6.0,flux),smoothstep(0.0,0.3,height/room.optics.w));
+  return room.sunlight.rgb*access.rgb*filterColor
+    *(focus*water_fresnel(room.sun.y,0.75019)*facing*smoothstep(0.0,0.04,margin));
 }
 fn wet_interval(p:Panel,a:vec3f,b:vec3f) -> vec2f {
   let start=vec3f(panel_uv(p,a),2.0*(a.y-p.center.y)/p.n.w-1.0);
@@ -534,7 +643,7 @@ fn water_column(rgb:vec3f,eye:vec3f,x:vec3f,seed:f32) -> vec3f {
       if(access.a==0.0 || access.a==1.0 || depth>pool_reach(access.a)+0.005){continue;}
       let q=mix(qa,qb,f);
       let shadow=prop_visibility(q.xy+0.5,0.5-q.z);
-      let lens=textureSampleLevel(pool_flux,mirror_sampler,uv,0.0).r;
+      let lens=pool_focus(uv,depth*(-p.n.w));
       let extinction=exp(-0.21*thickness*f);
       light+=access.rgb*shadow*extinction*mix(0.48,min(lens,3.5),0.64);
     }
@@ -581,9 +690,14 @@ fn pool_sun(x:vec3f) -> vec3f {
         if(code>0.0 && code<1.0 && depth/(-p.n.w)>pool_reach(code)+0.005){return vec3f(0);}
         // Keep the original stained-glass detail. The cached light volume
         // resolves blockers, while the exact pane UV starts at the surface.
-        let tint=room_visibility(top,room.sun.xyz,1e8)*0.96;
-        let flux=textureSampleLevel(pool_flux,mirror_sampler,uv,0.0).r;
-        return tint*absorption(length(path),p)*mix(1.0,min(flux,5.0),0.88*saturate(depth/room.optics.w));
+        let tint=room_visibility(top,room.sun.xyz,1e8)*(1.0-water_fresnel(room.sun.y,0.75019));
+        let flux=pool_focus(uv,depth);
+        // Separate wavelengths slightly as the path grows. Express the
+        // shift along the projected sun in the panel's own texture axes.
+        let spread=vec2f(dot(room.sun.xyz,p.u.xyz)/p.u.w,dot(room.sun.xyz,p.v.xyz)/p.v.w)*(0.0034*depth);
+        let split=vec3f(pool_focus(uv+spread,depth),flux,pool_focus(uv-spread,depth));
+        let focus=mix(vec3f(flux),split,0.55);
+        return tint*absorption(length(path),p)*mix(vec3f(1),min(focus,vec3f(5)),0.88);
       }
     }
   }
@@ -732,7 +846,7 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
   var planar=vec4f(0);
   var tint=vec3f(1);
   var reflectedN=n;
-  ${water?"var waterFace=false;":""}
+  ${water?"var waterFace=false; var reflectedPath=1e8; var sparkleN=n;":""}
   var contact=1.0;
   if(id<0){
     indirect=grid_light(origin,n,v,rough);
@@ -748,7 +862,33 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
     indirect=chart_light(u32(face),uv);
     ${water?`waterFace=f32(face+1)==room.optics.x;
     if(waterFace){
-      reflectedN=water_normal(p,uv)*select(-1.0,1.0,v.y>=0.0);
+      // Capillary detail finer than the light grid breaks up highlights.
+      // Fade it before the ripples become subpixel at grazing angles.
+      let size=vec2f(p.u.w,p.v.w);
+      let scale=5.0/max(size.x,size.y);
+      let st=uv*size*scale;
+      let swell=water_normal(p,uv);
+      let crest=st+0.21*vec2f(dot(swell,p.u.xyz),dot(swell,p.v.xyz));
+      let detail=water_slope(crest,vec2f(62,33),0.014,1.9)+water_slope(crest,vec2f(-46,94),0.012,3.7)
+        +water_slope(crest,vec2f(9,-72),0.013,0.7)+water_slope(crest,vec2f(113,-38),0.009,2.4);
+      let weight=1.0-smoothstep(4.0,16.0,depth*scale/max(abs(v.y),0.06));
+      let gap=max(vec2f(0),1.0-abs(uv))*size*scale;
+      let edge=sign(uv)*0.22*exp(-95.0*gap);
+      let side=select(-1.0,1.0,v.y>=0.0);
+      let up=vec3f(0,1,0);
+      let rim=smoothstep(0.0,0.07,min(gap.x,gap.y));
+      let wave=mix(up,swell,rim);
+      reflectedN=normalize(wave-p.u.xyz*edge.x-p.v.xyz*edge.y)*side;
+      // Hide back-facing wave facets at grazing angles. Otherwise the
+      // reflected ray hits this very same plane from just above the surface.
+      let nv=dot(v,reflectedN);
+      let limit=0.56*abs(v.y);
+      if(nv<limit){
+        reflectedN=normalize(mix(reflectedN,up*side,(limit-nv)/(abs(v.y)-nv)));
+      }
+      // Only the compact light sources resolve these short waves. Keep
+      // subpixel corrugations out of the projected tile and prop lookups.
+      sparkleN=normalize(reflectedN-(p.u.xyz*detail.x+p.v.xyz*detail.y)*(weight*rim*side));
       finish=clamp(rough,0.035,0.16);
     }`:""}
     if(p.color.w>0.0){
@@ -779,8 +919,9 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
         center+=vec2f(dot(reflectedN,p.u.xyz),dot(reflectedN,p.v.xyz))*0.16;
       }
       ${water?`if(waterFace){
-        let bend=reflectedN-vec3f(0,1,0);
-        center+=vec2f(dot(bend,p.u.xyz),dot(bend,p.v.xyz))*0.22;
+        let hit=water_mirror(p,x,reflect(-v,reflectedN),center);
+        center=hit.xy;
+        reflectedPath=hit.z;
       }`:""}
       let r=finish*finish*0.052;
       let a=vec2f(r,0.0);
@@ -789,12 +930,13 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
         +textureSampleLevel(mirror_map,mirror_sampler,center-a,0.0)
         +textureSampleLevel(mirror_map,mirror_sampler,center+b,0.0)
         +textureSampleLevel(mirror_map,mirror_sampler,center-b,0.0));
-      // Upper half of alpha encodes proximity to this plane. Only a
-      // reflected point touching the receiver contributes to contact.
+      ${water?`if(waterFace && any(abs(center-0.5)>vec2f(0.5))){planar=vec4f(0);}`:""}
+      // Dry receivers use proximity for contact. Water returns separately.
       contact=1.0-0.76*smoothstep(0.5,1.0,planar.a);
       planar.a=min(1.0,planar.a*2.0);
     }`:""}
   }
+  ${water?`if(!waterFace){indirect+=pool_return(x,n)*0.31830989;}`:""}
   var rgb=tint*(lit+base*(1.0-metal)*indirect*(1.0-f0));
   let blur=smoothstep(0.12,0.52,finish);
   let d=reflect(-v,reflectedN);
@@ -816,6 +958,13 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
       }else{incoming=radiance;}
     }
     reflected=incoming*(1.0-planar.w)+planar.rgb;
+    ${water?`if(waterFace && v.y<0.0){
+      // pool_view handles eye to interface. The reflected segment ends
+      // at the nearer of the room or a prop, even under total reflection.
+      let limit=4.0*max(room.panels[id].u.w,room.panels[id].v.w);
+      let travel=min(limit,min(h.t,select(1e8,reflectedPath,planar.a>0.5)));
+      reflected=water_column(reflected,x,x+d*travel,0.5);
+    }`:""}
   }
   // A scuffed surface broadens the reflected image rather than abruptly
   // losing all environment light. Very matte dielectrics reuse irradiance.
@@ -848,17 +997,20 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
       through=radiance;
       if(!immersed){through=water_column(through,x,x+ray*h.t,0.5);}
     }
-    let cosine=select(dot(v,reflectedN),-dot(ray,reflectedN),immersed);
-    let fresnel=0.0204+0.9796*pow(1.0-saturate(cosine),5.0);
+    let fresnel=water_fresnel(dot(v,reflectedN),eta);
     water_reflection=fresnel;
     if(immersed){
       let disk=pow(saturate(dot(ray,room.sun.xyz)),660.0);
       through+=room.sunlight.rgb*disk*room_visibility(x,ray,1e8);
       return mix(through,reflected,fresnel);
     }
-    let glint=pow(saturate(dot(d,room.sun.xyz)),360.0);
-    let sun=surface_sun(origin,reflectedN);
-    return mix(through,reflected,fresnel)+sun*glint*1.8;
+    let variance=0.0008+finish*finish*finish*finish;
+    var glints=surface_sun(origin,sparkleN)*water_gloss(sparkleN,v,room.sun.xyz,variance);
+    let delta=room.lamp.xyz-origin;
+    if(delta.y>0.0 && any(room.lampColor.rgb>vec3f(0))){
+      glints+=lamp_flux(origin,sparkleN)*water_gloss(sparkleN,v,normalize(delta),variance+0.0016);
+    }
+    return mix(through,reflected,fresnel)+glints;
   }`:""}
   let grazing=1.0-clamp(dot(v,n),0.0,1.0);
   let F=mix(f0,max(f0,vec3f(1.0-finish)),grazing*grazing*grazing*grazing*grazing);
@@ -904,6 +1056,7 @@ struct Vertex { @builtin(position) clip:vec4f, @location(0) x:vec3f, @location(1
   let n=faceForward(normal,ray,normal);
   let direct=direct_sun(in.x,n)+lamp_flux(in.x,n);
   let flux=room.sky.rgb*(0.21+0.16*n.y)+direct*0.31830989;
+  if(p.n.w<0.0){return vec4f(in.color*flux*transmission,1.0-0.5*in.clip.z);}
   let height=abs(dot(in.x-p.center.xyz,p.n.xyz));
   let proximity=exp(-height/max(room.state.z,room.bounds.w*0.04));
   return vec4f(in.color*flux*transmission,0.5+0.5*proximity);
@@ -1589,14 +1742,14 @@ export function createSurfaceLight(device,{glossy=false,glazing=false,water=fals
       const shader=device.createShaderModule({label:'F3D refracted sunlight',code:focusShader});
       const add={operation:'add',srcFactor:'one',dstFactor:'one'};
       focus=device.createRenderPipeline({layout:'auto',primitive:{topology:'triangle-strip'},vertex:{module:shader,entryPoint:'focus'},
-        fragment:{module:shader,entryPoint:'energy',targets:[{format:'r16float',blend:{color:add,alpha:add}}]}});
+        fragment:{module:shader,entryPoint:'energy',targets:[{format:'rgba16float',blend:{color:add,alpha:add}}]}});
       focusGroup=device.createBindGroup({layout:focus.getBindGroupLayout(0),entries:[{binding:0,resource:{buffer}}]});
     }
     const pass=encoder.beginRenderPass({label:'F3D water caustics',colorAttachments:[
       {view:flux,loadOp:'clear',clearValue:[0,0,0,0],storeOp:'store'}]});
     pass.setPipeline(focus);
     pass.setBindGroup(0,focusGroup);
-    pass.draw(STRIP*WATER_GRID);
+    pass.draw(STRIP*WATER_GRID,4);
     pass.end();
     waterFrames++;
   }
@@ -1662,11 +1815,11 @@ export function createSurfaceLight(device,{glossy=false,glazing=false,water=fals
       ...(propShadows?[{binding:15,visibility:2,texture:{sampleType:'depth'}},
         {binding:17,visibility:2,sampler:{type:'comparison'}}]:[]),
       ...(water?[{binding:16,visibility:2,texture:{}}]:[])],
-    bytes:bufferBytes+(mirror?.bytes??0)+(water?ATLAS*ATLAS*2:0),
+    bytes:bufferBytes+(mirror?.bytes??0)+(water?ATLAS*ATLAS*8:0),
     allocate(remember) {
       buffer=remember(device.createBuffer({label:'F3D room lightmaps',size:bufferBytes,usage:128|8|4}),bufferBytes);
-      if(water)flux=remember(device.createTexture({label:'F3D pool light',format:'r16float',
-        size:[ATLAS,ATLAS],usage:16|4|1}),ATLAS*ATLAS*2).createView();
+      if(water)flux=remember(device.createTexture({label:'F3D pool light',format:'rgba16float',
+        size:[ATLAS,ATLAS],usage:16|4|1}),ATLAS*ATLAS*8).createView();
       return [{binding:12,resource:{buffer}},...(mirror?.allocate(remember)??[]),...(water?[{binding:16,resource:flux}]:[])];
     },
     get diagnostics(){return {charts:count,samples,budget:buffer?budget:0,frames,uploads,bytes:buffer?this.bytes:0,
