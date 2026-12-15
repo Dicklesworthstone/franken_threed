@@ -1291,7 +1291,6 @@ export async function createGpuThreeShadow(device, light, {three, maxBytes = 64 
   }
   const effWidth = useCsm3 ? csm3Size : (overrideMapSize ?? shape.width);
   const effHeight = useCsm3 ? csm3Size : (overrideMapSize ?? shape.height);
-  const effBias = overrideBias !== null && shadowBiasIsZero(light) ? -overrideBias : -light.shadow.bias;
   function shadowBiasIsZero(l) { return (l?.shadow?.bias ?? 0) === 0; }
   signal?.addEventListener('abort', onAbort, {once: true});
   try {
@@ -1463,9 +1462,17 @@ export async function createGpuThreeShadow(device, light, {three, maxBytes = 64 
         }
       }
       // r186 adds source bias to normalized depth; the core subtracts its bias.
-      const frame = Object.freeze({update, viewProjection, frustum, bias: effBias,
+      // A fixed fraction of the default 499.5-unit depth range can detach
+      // small casters by 20 cm. Only synthesized directional PCSS can infer
+      // a receiver footprint. Capture edits to authored bias on every frame.
+      const defaults = shadowBiasIsZero(light) && overrideBias !== null;
+      const autoSun = synthesized && light.isDirectionalLight && filter === 'pcss';
+      const receiverPlane = defaults && autoSun && shadow.normalBias === 0;
+      const frame = Object.freeze({update, viewProjection, frustum,
+        bias: defaults ? (autoSun ? 0 : -overrideBias) : -shadow.bias,
+        ...(receiverPlane ? {receiverPlane:true} : {}),
         normalBias: shadow.normalBias, strength: shadow.intensity,
-        radius: synthesized && light.isDirectionalLight && filter === 'pcss' ? Math.max(3, shadow.radius) : shadow.radius});
+        radius: autoSun ? Math.max(3, shadow.radius) : shadow.radius});
       frames.add(frame); return frame;
     },
     render(frame, draws) {
@@ -1725,6 +1732,7 @@ export async function createGpuThreeShadow(device, light, {three, maxBytes = 64 
       }
       return {map: owner, lightIndex, bias: frame.bias, normalBias: frame.normalBias, strength: frame.strength,
         filter, radius: frame.radius,
+        ...(frame.receiverPlane ? {receiverPlane:true} : {}),
         ...(frame.cascades ? {cascades: frame.cascades.map(c => ({viewProjection: c.viewProjection, tile: c.tile, cascade: c.cascade}))} : {})};
     },
     async whenIdle() {

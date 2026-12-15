@@ -72,6 +72,30 @@ test('source bias sign, intensity and normal bias feed the selected receiver lig
   assert.deepEqual(o.descriptor(f,2),{map:o,lightIndex:2,bias:0.003,normalBias:0.02,strength:0.4,filter:'vogel5',radius:1});
   assert.equal(o.sample(h.device).version,1);assert.equal(o.renderCount,1);o.dispose();
 });
+test('automatic directional PCSS uses a receiver plane and honors subsequent source bias edits',async()=>{
+  const h=setup(),o=await create(h,{filter:'pcss',synthesized:true,overrideBias:-0.0004});
+  const packed=new Float32Array(SHADOW_UNIFORM_BYTES/4), lights=new Float32Array(24);
+  lights[4]=1;
+  function capture(){
+    const frame=o.capture();
+    o.render(frame,[]);
+    const desc=o.descriptor(frame,0);
+    packProjectedShadow(h.device,desc,lights,packed,(_,msg)=>assert.fail(msg));
+    return [desc.bias,desc.normalBias,packed[23]];
+  }
+  try {
+    assert.deepEqual(capture(),[0,0,4]);
+    h.light.shadow.bias=-0.001;
+    assert.deepEqual(capture(),[0.001,0,3]);
+    h.light.shadow.bias=0;
+    h.light.shadow.normalBias=0.005;
+    assert.deepEqual(capture(),[0,0.005,3]);
+    h.light.shadow.normalBias=0;
+    assert.deepEqual(capture(),[0,0,4]);
+    lights[15]=2;
+    assert.throws(capture,/orthographic directional PCSS/);
+  } finally {o.dispose();}
+});
 test('spot source cameras use their actual native update hook',async()=>{
   const h=setup(new SpotLight()),o=await create(h),f=o.capture();o.render(f,[]);assert.equal(h.light.shadow.updates,1);o.dispose();
 });

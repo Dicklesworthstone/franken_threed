@@ -215,7 +215,8 @@ fn sun_cascade_shadow(clip_from_world: mat4x4<f32>, tile: vec4<f32>, shifted: ve
   let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
   let reference = ndc.z - shadow_info.options.y;
   var visible = 0.0;
-  if (shadow_info.texel.w == 3.0) {
+  let plane = shadow_info.texel.w == 4.0;
+  if (shadow_info.texel.w == 3.0 || plane) {
     // Opt-in PCSS (Percentage-Closer Soft Shadows): 12-tap IGN Vogel blocker search
     // using raw depth reads via textureLoad(shadow_depth, ...), contact-hardening
     // penumbra estimation, and 16-tap variable-radius hardware PCF.
@@ -224,16 +225,36 @@ fn sun_cascade_shadow(clip_from_world: mat4x4<f32>, tile: vec4<f32>, shifted: ve
     let max_coord = vec2<i32>(dims) - vec2<i32>(1);
     let light_size = max(shadow_info.texel.z, 0.5);
     let search_radius = light_size * 4.0 * shadow_info.texel.xy;
+    var gradient = vec2f(0);
+    var step_z = 0.0;
+    var compare_z = reference;
+    if (plane) {
+      // Orthographic rows are orthogonal. Express the normal in light
+      // space and measure depth change per UV, including texture Y flip.
+      let rows = transpose(shadow_info.clip_from_world);
+      let x = rows[0].xyz * 0.5;
+      let y = rows[1].xyz * -0.5;
+      let z = rows[2].xyz;
+      let normal_z = dot(normal,normalize(z));
+      let slope = -length(z) * select(-1.0,1.0,normal_z>=0.0) / max(abs(normal_z),0.12);
+      gradient = slope * vec2f(dot(normal,x)/dot(x,x),dot(normal,y)/dot(y,y));
+      step_z = length(z) * max(shadow_info.texel.x/length(x),shadow_info.texel.y/length(y));
+      // Hardware bilinear PCF shares a single reference across four
+      // texels. Cover this footprint only, independent of the blur radius.
+      compare_z -= 0.18*step_z + dot(abs(gradient),shadow_info.texel.xy) + 2e-7;
+    }
     var blocker_sum = 0.0;
     var blocker_count = 0.0;
     for (var i = 0; i < 12; i++) {
-      let r = sqrt((f32(i) + 0.5) / 12.0);
+      let r = sqrt((f32(i) + select(0.5,0.0,plane)) / 12.0);
       let theta = f32(i) * 2.399963229728653 + phi;
       let tap_uv = clamp(uv + vec2<f32>(cos(theta), sin(theta)) * r * search_radius, vec2<f32>(0.0), vec2<f32>(1.0));
       let texel_coord = clamp(vec2<i32>(tap_uv * dims), vec2<i32>(0), max_coord);
       let depth_sample = textureLoad(shadow_depth, texel_coord, ${layer}0);
-      if (depth_sample < reference) {
-        blocker_sum += depth_sample;
+      let delta = (vec2f(texel_coord)+0.5)/dims - uv;
+      let blocker = depth_sample - dot(gradient,delta);
+      if (blocker < compare_z) {
+        blocker_sum += blocker;
         blocker_count += 1.0;
       }
     }
@@ -244,13 +265,18 @@ fn sun_cascade_shadow(clip_from_world: mat4x4<f32>, tile: vec4<f32>, shifted: ve
     let receiver_dist = max(reference - avg_blocker, 0.0);
     // Contact hardening: tiny penumbra right at contact (receiver_dist ~ 0),
     // smoothly widening as occluder-to-receiver separation grows.
-    let penumbra_texels = clamp(light_size * (0.75 + 24.0 * receiver_dist / max(avg_blocker, 0.02)), 0.75, light_size * 6.0);
+    var penumbra_texels = clamp(light_size * (0.75 + 24.0 * receiver_dist / max(avg_blocker, 0.02)), 0.75, light_size * 6.0);
+    if (plane) {
+      // A directional source subtends a constant angle. Its penumbra
+      // depends on separation in texels, not absolute light-camera Z.
+      penumbra_texels = min(0.8 + 0.034*light_size*receiver_dist/max(step_z,1e-12), light_size*6.0);
+    }
     let filter_radius = penumbra_texels * shadow_info.texel.xy;
     for (var j = 0; j < 16; j++) {
       let r = sqrt((f32(j) + 0.5) / 16.0);
       let theta = f32(j) * 2.399963229728653 + phi;
       let tap = clamp(uv + vec2<f32>(cos(theta), sin(theta)) * r * filter_radius, vec2<f32>(0.0), vec2<f32>(1.0));
-      visible += textureSampleCompareLevel(shadow_depth, shadow_sampler, tap, ${layer}reference);
+      visible += textureSampleCompareLevel(shadow_depth, shadow_sampler, tap, ${layer}compare_z + dot(gradient,tap-uv));
     }
     return mix(1.0, visible / 16.0, shadow_info.options.w);
   }
@@ -315,7 +341,7 @@ export function packProjectedShadow(device, input, lighting, output, fail, spots
   if (!input || typeof input !== "object" || Array.isArray(input))
     fail("ANIMATION_RENDER_SHADOW", "Expected a projected shadow descriptor");
   for (const key of Object.keys(input))
-    if (!["map", "lightIndex", "bias", "normalBias", "strength", "filter", "radius", "cascades", "glFragHeight"].includes(key))
+    if (!["map", "lightIndex", "bias", "normalBias", "strength", "filter", "radius", "cascades", "glFragHeight", "receiverPlane"].includes(key))
       fail("ANIMATION_RENDER_SHADOW", `Unsupported shadow field: ${key}`);
   const { map, lightIndex = 0, bias = 0.0005, normalBias = 0, strength = 1, filter = "pcf3x3", radius = 1, glFragHeight = 0 } = input;
   if (!["pcf3x3", "vogel5", "pcss"].includes(filter) || typeof radius !== "number" || !Number.isFinite(Math.fround(radius)) || radius < 0 ||
@@ -359,8 +385,13 @@ export function packProjectedShadow(device, input, lighting, output, fail, spots
   output.fill(0);
   output.set(snapshot.viewProjection);
   output.set([lightIndex, bias, normalBias, strength], 16);
+  const plane = input.receiverPlane ?? false;
+  if (typeof plane !== "boolean" || (plane && (filter !== "pcss" || input.cascades !== undefined ||
+      lighting[8 + lightIndex * 16 + 7] !== 0 || output[3] || output[7] || output[11] || output[15] !== 1 ||
+      [0,1,2].some(i => Math.hypot(output[i],output[i+4],output[i+8]) < 1e-12))))
+    fail("ANIMATION_RENDER_SHADOW", "Receiver plane requires orthographic directional PCSS");
   const usesVogel = input.cascades !== undefined || filter === "vogel5";
-  output.set([1 / snapshot.width, usesVogel ? glFragHeight : 1 / snapshot.height, radius, filter === "pcss" ? 3 : filter === "vogel5" ? 1 : 0], 20);
+  output.set([1 / snapshot.width, usesVogel ? glFragHeight : 1 / snapshot.height, radius, plane ? 4 : filter === "pcss" ? 3 : filter === "vogel5" ? 1 : 0], 20);
   if (input.cascades !== undefined) {
     // Two cascades: matrices, atlas tiles (uv rects) and (begin, end, fade) depths.
     const cascades = input.cascades;
