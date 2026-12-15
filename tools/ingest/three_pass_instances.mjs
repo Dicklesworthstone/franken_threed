@@ -73,7 +73,7 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
     }
     return state;
   }
-  function capture(root, camera, frame, {maxValues = 1048576, sortObjects = true, required = true, captureTexture = null, shadowCasters = null, selectShadowCasters = null} = {}) {
+  function capture(root, camera, frame, {maxValues = 1048576, sortObjects = true, required = true, captureTexture = null, shadowCasters = null, selectShadowCasters = null, selectRoomProp = null} = {}) {
     if (!frame?.objects) return null;
     const candidates = new Map(), deformationObjects = new Set(), skeletonSources = new Set();
     for (const source of frame.objects.keys()) {
@@ -196,6 +196,7 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
     // LOD results. Resolve it before a shadow-only object can acknowledge an
     // upload: a hidden or layer-excluded updating light cannot thaw a map.
     if (selectShadowCasters) shadowCasters = selectShadowCasters(visibility, layers, camera);
+    let roomOnly;
     for (const object of geometries.keys()) {
       const candidate = candidates.get(object);
       if (visibility.get(object) && (layers.get(object) & camera.layers.mask) !== 0) {
@@ -203,7 +204,10 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
         if (colorVisible) colorSelected.add(object);
         // Shadows project the whole caster set from the light. An object outside
         // this pass's jittered camera can still cast into its visible image.
-        if (!colorVisible && !shadowCasters?.has(object)) continue;
+        if (!colorVisible && !shadowCasters?.has(object)) {
+          if (!selectRoomProp?.(object)) continue;
+          (roomOnly ??= new Map()).set(object, null);
+        }
         selected.add(object);
         if (candidate.skinned) selectedSkeletons.add(object.skeleton);
         if (candidate.instanced)
@@ -348,6 +352,9 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
         materials = Array.isArray(materials) ? materials.map(material => material?.visible ? material : null)
           : materials?.visible ? materials : null;
       }
+      // The light sees the accepted geometry, but the source camera still
+      // has no material or draw (including its before/after callbacks).
+      if (roomOnly?.delete(source) && materials) roomOnly.set(view, materials);
       frame.objects.set(view, active ? materials : null);
       const bounds = candidate.instanced || candidate.skinned ? source : candidate.geometry;
       if (deformationObjects.has(source)) deformations.add(view);
@@ -367,7 +374,7 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
       frame.excludedObjects = new Set([...frame.excludedObjects].filter(object => visibility.get(object) !== true));
     pendingBytes += bytes;
     let released = false, publishedLod = false;
-    return {objects, hierarchy, visibility, layers, orders, lights, geometries, values, bytes, wireframes, deformations, deformationObjects, lods: frame.lods,
+    return {objects, hierarchy, visibility, layers, orders, lights, geometries, values, bytes, wireframes, deformations, deformationObjects, lods: frame.lods, roomOnly,
       geometryView: source => geometryPackets.get(source)?.view,
       geometrySafe: () => [...geometryPackets.values()].every(packet => packet.safe()),
       deformationSafe: () => [...skeletonPackets.values()].every(packet => packet.safe()) &&

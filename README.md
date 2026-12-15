@@ -131,16 +131,35 @@ windows and metal fittings and breaks up reflections on dark tile seams.
 With glazing and a directional light, a 256×256 field (512 KiB) caches
 where sunlight passes through the panes and stops at solid room surfaces.
 The shader samples it along the line of sight to form tinted light shafts.
-Camera and flashlight motion reuse this field. Only charted surfaces block
-the shafts. `renderer.info.f3d.visualPreset.surfaceLight.sunUpdates`
-counts field rebuilds.
+Camera and flashlight motion reuse this field. Opaque props can also
+interrupt the shafts and cast filtered shadows on the room. With a moving
+prop and a stationary group, the renderer caches the stationary depth and
+draws the moving geometry over a copy. `sunUpdates` counts field rebuilds
+and `mirror.shadowDraws` counts prop shadow draws in the latest frame.
 
-The largest qualifying glossy plane reflects up to 32 submitted meshes
-and 240,000 vertices in a cached 512×512 mirrored view. Rectangular
-partitions occlude that view. The translated single-bulb shadow
+The largest qualifying glossy plane reflects up to 32 rigid opaque meshes
+and 240,000 vertex references in a cached 512×512 mirrored view. Eligible
+meshes outside the camera frustum can still appear in reflections and
+shadows. Rectangular partitions occlude the view. The translated single-bulb shadow
 path uses up to four diffuse patches instead of lightmaps.
 
+In these rooms, name a transparent `MeshStandardMaterial` or its mesh
+`Water` and use an upward-facing horizontal `PlaneGeometry`. A single
+front-sided transmissive `MeshPhysicalMaterial` with a water-like index of
+refraction (about 1.333) can also qualify. Mixed transmissive materials and
+custom shader hooks keep the general transmission path.
+The default studio path gives the largest qualifying plane the mirrored
+view. It bends reflected and transmitted rays with the same travelling
+waves and projects sunlight onto a 512×512 caustic texture. A moving prop
+whose bounding sphere crosses the surface can leave a spreading wake.
+`waterFrames` counts caustic passes and `wakeCount` counts emitted ripples.
+The bottom depth is estimated from the nearest horizontal panel beneath
+the center. Flat, intact Three.js grids up to 262,144 cells can share a
+single chart. Custom water shaders keep their own shading.
+
 These approximations draw on the [Afterlight lighting breakdown](https://developers.openai.com/blog/building-afterlight-with-astra).
+The coupled wave and caustic passes draw on
+[Open Water WebGPU](https://github.com/ivanfioravanti/open-water-webgpu/tree/71bd9234e783cbd370a34e573dfc6aca80f278c8).
 They work with the models and materials you provide. Inspect
 `renderer.info.f3d.visualPreset.surfaceLight` for actual chart, sample,
 reflection and patch counts. Custom shaders keep their own lighting.

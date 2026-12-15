@@ -302,6 +302,7 @@ export async function createGpuThreeScene(device,scene,{
   let programShadowMode=false,programShadowSticky=false,preparedShadowMode=false,programShadowOwner=null,programLightMode=false,nativeLightMode=false;
   let preparedShadowOnly=false;
   let programTransmissionMode=false,transmissionOwner=null,programViewportSize=null,transmissionCamera=null,transmissionView=null;
+  let waterTransmission=null;
   let opaqueTransmission=null;
   const conditioningHints=textureOptions.visualConditioning===true?new WeakMap():null;
   const registerConditioningHints=m=>{
@@ -589,12 +590,34 @@ export async function createGpuThreeScene(device,scene,{
     }
     // Transmissive materials (r186 renderTransmissionPass) re-render the opaque
     // list offscreen through programs: every draw takes the program route.
+    waterTransmission=null;
     programTransmissionMode=passOverride===null&&programRoute()&&!!programSupport.createTransmission&&activeNodes.some(o=>sourceMaterials(o).some(m=>materialState(m)?.transmission>0));
+    if(programTransmissionMode && surfaceLight?.waterPlane && !programLightMode && !camera?.isArrayCamera){
+      // A single ordinary pool can trace its own refraction against room
+      // charts. Keep mixed glass, shader hooks and program-only variants on
+      // the original transmission path, including their opaque replay.
+      const surfaces=activeNodes.filter(o=>sourceMaterials(o).some(m=>materialState(m)?.transmission>0));
+      const o=surfaces[0],m=sourceMaterial(o);
+      if(surfaces.length===1 && m?.isMeshPhysicalMaterial && m.side===three.FrontSide &&
+          m.onBeforeCompile===three.Material.prototype.onBeforeCompile &&
+          m.onBeforeRender===three.Material.prototype.onBeforeRender &&
+          m.customProgramCacheKey===three.Material.prototype.customProgramCacheKey &&
+          !programHooked.has(o) && !programDeformed.has(o) && m.blending===three.NormalBlending &&
+          surfaceLight.waterPlane(o) &&
+          !activeNodes.some(other=>other!==o && surfaceLight.waterPlane(other))){
+        waterTransmission=o;
+        programTransmissionMode=false;
+        if(materialDescription(m,clippingState(),'triangles',o).some(d=>d.program)){
+          waterTransmission=null;
+          programTransmissionMode=true;
+        }
+      }
+    }
     if(queuedLights&&!programLightMode&&!nativeLightMode)for(const value of queuedLights.values())light(value);
     for(const object of activeNodes){
       if(!nativeLightMode&&!capturedNodeLight(object)&&(object.isLightProbeGrid||object.isLightProbe&&!programRoute()))fail('OBJECT',`Unsupported source renderable: ${object.type}`);
       if(!queuedLights&&object.isLight&&!programLightMode&&!nativeLightMode&&!capturedNodeLight(object))light(object);
-      if(shadowEnabled&&object.isMesh&&object.castShadow&&!programShadowMode&&!capturedNodeObject(object)){
+      if(sourceShadowMaps()&&object.isMesh&&object.castShadow&&!programShadowMode&&!capturedNodeObject(object)){
         if(object.customDepthMaterial!=null||object.customDistanceMaterial!=null||
             object.onBeforeShadow!==three.Object3D.prototype.onBeforeShadow||object.onAfterShadow!==three.Object3D.prototype.onAfterShadow)
           fail('HOOK','Custom shadow materials and callbacks need their original renderer');
@@ -617,8 +640,15 @@ export async function createGpuThreeScene(device,scene,{
     }
     return nodes;
   }
+  // Automatic staging can own a light even when the source renderer has
+  // disabled shadow maps. Dormant castShadow flags must not make ShaderLib
+  // require a texture that the source shadow owner never rendered.
+  function sourceShadowMaps(){
+    return shadowEnabled && (passMaterialFrame?.shadowFrame ||
+      (passBackgroundState?.shadowMapEnabled ?? shadowRendererMapEnabled));
+  }
   function wantsProgramShadows(nodes){
-    if(!shadowEnabled||!programRoute()||!programSupport.createShadows)return false;
+    if(!sourceShadowMaps()||!programRoute()||!programSupport.createShadows)return false;
     if(passMaterialFrame?.shadowFrame)return true;
     const lights=nodes.filter(o=>!excludedNodeObject(o)&&o.isLight&&o.castShadow);
     if(!lights.length)return false;
@@ -1098,8 +1128,8 @@ export async function createGpuThreeScene(device,scene,{
   function programDescription(m,topology,object,direct=null){
     if(!programRoute())fail('MATERIAL',`Unsupported source material: ${m?.type}`);
     if(!object)fail('MATERIAL','Program materials need their object for program assembly');
-    if(shadowEnabled&&object.castShadow&&!programShadowMode)fail('PROGRAM_SHADOW','Program shadow casters draw through the program shadow map');
-    const shadows=shadowEnabled&&castingLights(programCamera).length>0;
+    if(sourceShadowMaps()&&object.castShadow&&!programShadowMode)fail('PROGRAM_SHADOW','Program shadow casters draw through the program shadow map');
+    const shadows=sourceShadowMaps()&&castingLights(programCamera).length>0;
     if(programSupport.needsLights(m)&&shadows&&!programShadowMode)
       fail('PROGRAM_SHADOW','Programs receiving shadow-casting lights read the program shadow map');
     const epoch=trackMaterial(m);
@@ -1248,15 +1278,17 @@ export async function createGpuThreeScene(device,scene,{
       if(!Object.hasOwn(descriptor,'value')&&!(key==='reflectivity'&&m.isMeshPhysicalMaterial))
         fail('HOOK','Accessor-backed material fields are not admitted');
     const nativePhysical=m.isMeshPhysicalMaterial&&!programRoute();
+    const liquid=waterTransmission!==null && object===waterTransmission;
     if(m.isMeshPhysicalMaterial){
       // With every physical extension neutral, r186 shades Physical exactly as
       // Standard: f0 = ((ior-1)/(ior+1))^2 * specularColor * specularIntensity = 0.04
       // and F90 = 1. Native clearcoat adds the pinned dielectric lobe; every
       // other active physical extension still requires its own implementation.
-      const extension=[...(nativePhysical?[]:['clearcoat']),'sheen','transmission','iridescence','anisotropy','dispersion'].find(k=>m[k]!==0)??
+      // A selected pool uses the room shader's own Fresnel and refraction.
+      const extension=[...(nativePhysical?[]:['clearcoat']),'sheen',...(liquid?[]:['transmission']),'iridescence','anisotropy','dispersion'].find(k=>m[k]!==0)??
         ((m._retroreflectivity??0)!==0?'retroreflectivity':null);
       if(extension)fail('MATERIAL',`MeshPhysicalMaterial ${extension} is not admitted yet`);
-      if(!nativePhysical&&(m.ior!==1.5||m.specularIntensity!==1||m.specularColor.r!==1||m.specularColor.g!==1||m.specularColor.b!==1))
+      if(!nativePhysical&&((!liquid&&m.ior!==1.5)||m.specularIntensity!==1||m.specularColor.r!==1||m.specularColor.g!==1||m.specularColor.b!==1))
         fail('MATERIAL','MeshPhysicalMaterial non-default ior/specular is not admitted yet');
       const map=[...(nativePhysical?[]:[...COAT_MAPS,...PHYSICAL_SPECULAR_MAPS].map(([key])=>key)),'sheenColorMap','sheenRoughnessMap','transmissionMap',
         'thicknessMap','iridescenceMap','iridescenceThicknessMap','anisotropyMap'].find(k=>m[k]!=null);
@@ -1270,7 +1302,7 @@ export async function createGpuThreeScene(device,scene,{
         m.customProgramCacheKey!==(m.isNodeMaterial?three.NodeMaterial:three.Material).prototype.customProgramCacheKey)fail('HOOK','Custom material shader/render hooks require their original component');
     if((wireframeMaterial(source)&&topology==='triangles')||m.alphaHash||m.alphaToCoverage||(!clippingEnabled&&m.clippingPlanes?.length))
       fail('MATERIAL','Wireframe, hashed/coverage alpha and clipping are not admitted');
-    const raster=sourceRaster(m,topology);
+    const raster=sourceRaster(liquid?Object.create(m,{transparent:{value:true}}):m,topology);
     if(m.alphaMap&&!alphaMaps)fail('MATERIAL','Enable alphaMaps before drawing source opacity textures');
     for(const key of ['lightMap','bumpMap','displacementMap','envMap'])if(m[key])fail('MATERIAL',`Unsupported source map: ${key}`);
     if(![0,1,2].includes(m.side)||!Number.isInteger(m.depthFunc)||!DEPTH[m.depthFunc])fail('MATERIAL','Unsupported side/depth state');
@@ -1295,7 +1327,7 @@ export async function createGpuThreeScene(device,scene,{
       // output alpha to one; every other blending keeps the diffuse alpha.
       // F3D-VQ2.8: admitted bimodal foliage/hair cards render into opaque Thin-MRT
       // via temporal 3D hashed alpha without mutating material.transparent/alphaTest.
-      alphaMode:promoteBimodal?'MASK':m.transparent||m.blending!==three.NormalBlending?'BLEND':m.alphaTest>0?'MASK':'OPAQUE',
+      alphaMode:promoteBimodal?'MASK':liquid||m.transparent||m.blending!==three.NormalBlending?'BLEND':m.alphaTest>0?'MASK':'OPAQUE',
       alphaCutoff:promoteBimodal?0.0:m.alphaTest>0?m.alphaTest:0.5,
       alphaTest:promoteBimodal?true:m.alphaTest>0,
       depthTest:m.depthTest,depthWrite:promoteBimodal?true:m.depthWrite,
@@ -1307,6 +1339,9 @@ export async function createGpuThreeScene(device,scene,{
       if(typeof options.depthBiasSlopeScale==='number'&&options.depthBiasSlopeScale!==0)options.depthBiasSlopeScale=-options.depthBiasSlopeScale;
     }
     const values={baseColor:m.color?rgba(m.color,m.opacity):[1,1,1,m.opacity],...raster.values};
+    // Blend a fraction of the real opaque scene through the chart-traced
+    // image so submerged geometry outside the chart set remains visible.
+    if(liquid)values.baseColor[3]*=1-0.32*m.transmission;
     let coat=null;
     if(nativePhysical){
       Object.assign(values,{ior:finite(m.ior,'ior'),specularIntensity:finite(m.specularIntensity,'specular intensity'),
@@ -1512,7 +1547,8 @@ export async function createGpuThreeScene(device,scene,{
       const g=fixed?.geometry??executionGeometry(object.geometry),instanceSource=!fixed&&object.isInstancedMesh?object:null;
       const deformationSource=!fixed&&hasThreeDeformation(object)?object:null,key=deformationSource??instanceSource??g;
       const instanceSignature=instanceSource&&!instancedMorph(instanceSource)?instanceAdmission(instanceSource).signature:null;
-      const source=sourceMaterials(object);
+      const prop=surfaceLight && passMaterialFrame?.instanceFrame?.roomOnly?.get(object);
+      const source=prop?[prop]:sourceMaterials(object);
       for(const original of source){
         if(!original||!colorPhaseEnabled(original)&&!(shadowEnabled&&object.castShadow))continue;
         // The original controls list admission, not the selected program. Do not
@@ -2314,6 +2350,7 @@ export async function createGpuThreeScene(device,scene,{
       const fogFrame=fogEnabled&&!nativeLightMode&&!arrayViews?.length?fogApi.threeFogDescriptor(sourceFog(),singleCamera,three):null;
       const backgroundFrame=phase!=='transparent'&&!arrayViews?.length?backgroundOwner?.capture(backgroundScene(),singleCamera)??null:null;
       const lightSources=[],casterObjects=[],casterItems=[],shadowDraws=[],probeGiObjects=[];
+      const hiddenProps=surfaceLight?.acceptsHidden && phase!=='transparent' && !passOverride ? [] : null;
       let programPoint=null;
       const addLight=(source,value)=>{
         if(surfaceLight && programLightMode && value.isPointLight && !value.map)
@@ -2380,7 +2417,7 @@ export async function createGpuThreeScene(device,scene,{
               // Source list partition and sorting precede the draw-time override.
               if(shadowPass&&bindings.some(e=>!casters.has(e)||casters.get(e).disposed))fail('PREPARE','Prepare the source caster material before drawing it');
               const routeOpaqueHashed=originalHashedKind==='bimodal-blend'&&desc[0]?.hashedAlphaKind==='bimodal-blend';
-              (shadowPass?casterItems:originalState.transmission>0?transmissive:(originalState.transparent&&!routeOpaqueHashed)?transparent:opaque).push({object,geometry:g,material,listMaterial:original,group,groupOrder,z,desc,bindings,shadowPass,
+              (shadowPass?casterItems:object===waterTransmission?transparent:originalState.transmission>0?transmissive:(originalState.transparent&&!routeOpaqueHashed)?transparent:opaque).push({object,geometry:g,material,listMaterial:original,group,groupOrder,z,desc,bindings,shadowPass,
                 sourceGeometry:source,sourceGroup,renderOrder:sourceOrder(object)});
             }
         const selectedMaterial=sourceMaterial(object);
@@ -2408,7 +2445,8 @@ export async function createGpuThreeScene(device,scene,{
             // Preserve source visibility/layers/LOD, but use the light frustum.
             if(shadowOwner&&object.isMesh&&(frameStagingPlan?.synthesized?frameStagingPlan.casters.has(object):object.castShadow))casterObjects.push(object);
             if((renderOptions.mrtGbuffer||surfaceLight)&&phase!=='transparent'&&object.isMesh&&!object.isBatchedMesh)probeGiObjects.push(object);
-            if(fixedGeometry(object)||!object.frustumCulled||object.intersectsFrustum(cullingFrustum)){
+            if(passMaterialFrame?.instanceFrame?.roomOnly?.has(object))hiddenProps?.push(object);
+            else if(fixedGeometry(object)||!object.frustumCulled||object.intersectsFrustum(cullingFrustum)){
             const g=sourceGeometry(object),fixed=fixedGeometry(object);
             let z=fixed?.z??0;
             if(sorting&&!fixed){
@@ -2428,7 +2466,7 @@ export async function createGpuThreeScene(device,scene,{
               const bounds=object.boundingSphere!==undefined?object:g;
               receiverFar=Math.max(receiverFar,shadowReceiverDepth(bounds,fixedObject(object).matrixWorld.elements,camera.matrixWorldInverse.elements));
             }
-            }
+            }else if(hiddenProps && object.isMesh && hiddenProps.length<32 && !object.isBatchedMesh)hiddenProps.push(object);
           }
         }
         const children=sourceChildren(object);
@@ -2591,6 +2629,22 @@ export async function createGpuThreeScene(device,scene,{
       // WebGLRenderer order: shadow maps render after the render list is built,
       // then setupLights() reads their state; depth passes submit after uploads.
       const updated=new Set(),activeDeformations=new Set();
+      // Camera culling does not imply invisibility to the mirror or sun.
+      // Reuse prepared geometry only, without adding a camera draw or
+      // firing camera callbacks on an object outside the frustum.
+      if(hiddenProps)for(const object of hiddenProps){
+        if(!surfaceLight.acceptsHidden(object))continue;
+        const gpu=geometries.get(executionGeometry(sourceGeometry(object)));
+        if(!gpu)continue;
+        if(!updated.has(gpu)){
+          gpu.update({maxAdditionalBytes:Math.max(0,maxGeometryBytes-geometryBytes())});
+          updated.add(gpu);
+        }
+        const shape=bufferGeometrySnapshot(gpu,device);
+        const c=object.material.color;
+        surfaceLight.collect({...shape,...shape.drawRange},object,shape,
+          fixedObject(object).matrixWorld.elements,[c.r,c.g,c.b,1]);
+      }
       const transmissionPasses=[],transmissionCameras=programArray?camera.cameras:[camera];
       // renderTransmissionPass (skipped under overrideMaterial, as r186 does):
       // prepare every child before callbacks, then run all children after the

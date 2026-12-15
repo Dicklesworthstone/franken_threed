@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {createSurfaceLight,roomCandidate} from './gpu_surface_light.mjs';
+import {createSurfaceLight,isRoomProp,roomCandidate} from './gpu_surface_light.mjs';
+import {createThreePassInstances} from './three_pass_instances.mjs';
+import {captureThreeMaterialState} from './three_material_snapshot.mjs';
 import * as THREE from '../../upstream/three.js/build/three.core.js';
 
 function interior(T){
@@ -36,6 +38,119 @@ test('only bounded room geometry participates, without mutating public transform
   assert.equal(roomCandidate(scene),null);
   bake.update(scene.children,[]);
   assert.equal(bake.diagnostics.charts,0);
+});
+
+test('ordinary windows stay glass and only water requests a caustic target',()=>{
+  const {scene,wall}=interior(THREE);
+  wall.material.transparent=true;
+  wall.material.opacity=0.55;
+  assert.deepEqual(roomCandidate(scene),{glossy:true,glazing:true});
+  wall.name='waterproof enclosure';
+  assert.equal(roomCandidate(scene).water,undefined);
+  wall.name='Pool Water';
+  assert.equal(roomCandidate(scene).water,true);
+  wall.name='';
+  wall.material=new THREE.MeshPhysicalMaterial({transmission:0.97,ior:1.333});
+  assert.equal(roomCandidate(scene).water,true);
+  wall.material.ior=1.51;
+  const ball=new THREE.Mesh(new THREE.SphereGeometry(),new THREE.MeshStandardMaterial());
+  scene.add(ball,new THREE.DirectionalLight());
+  assert.deepEqual(roomCandidate(scene),{glossy:true,glazing:true,propShadows:true});
+  ball.visible=false;
+  assert.equal(roomCandidate(scene).propShadows,undefined);
+});
+
+test('a regular subdivided pool is one chart until positions, indices or draw coverage change',()=>{
+  const {scene}=interior(THREE);
+  const g=new THREE.PlaneGeometry(9,12,8,16);
+  const pool=new THREE.Mesh(g,new THREE.MeshStandardMaterial({transparent:true,opacity:0.7}));
+  pool.name='Pool Water'; pool.rotation.x=-Math.PI/2;
+  pool.position.y=1; scene.add(pool);scene.updateMatrixWorld();
+  const options=roomCandidate(scene);
+  assert.equal(options.water,true);
+  const owner=createSurfaceLight({},options);
+  const check=n=>{
+    owner.update(scene.children,[]);
+    assert.equal(owner.diagnostics.charts,n);
+    assert.equal(owner.waterPlane(pool),n===3);
+    assert.equal(Boolean(roomCandidate(scene).water),n===3);
+  };
+  check(3);
+  g.attributes.position.setZ(17,0.06);g.attributes.position.needsUpdate=true;check(2);
+  g.attributes.position.setZ(17,0);g.attributes.position.needsUpdate=true;check(3);
+  const id=g.index.getX(51);
+  g.index.setX(51,1);g.index.needsUpdate=true;check(2);
+  g.index.setX(51,id);g.index.needsUpdate=true;check(3);
+  g.setDrawRange(0,g.index.count-3);check(2);
+  g.setDrawRange(0,g.index.count);
+  pool.name='';
+  pool.material=new THREE.MeshPhysicalMaterial({transmission:0.96,ior:1.333});
+  check(3);
+  pool.rotation.x=0;scene.updateMatrixWorld();
+  assert.equal(owner.waterPlane(pool),false);
+  pool.rotation.x=-Math.PI/2;scene.updateMatrixWorld();
+  pool.material.ior=1.5;
+  assert.equal(owner.waterPlane(pool),false);
+});
+
+test('a prop outside the camera retains its accepted lighting pose without a camera draw',t=>{
+  const {scene}=interior(THREE);
+  const camera=new THREE.PerspectiveCamera(45,1,0.1,50);
+  const ring=new THREE.Mesh(new THREE.TorusGeometry(),new THREE.MeshStandardMaterial());
+  ring.position.set(6,0,-2);
+  const hidden=ring.clone(),excluded=ring.clone(),inside=ring.clone();
+  hidden.visible=false;excluded.layers.set(1);inside.position.x=0;
+  scene.add(ring,hidden,excluded,inside);
+  scene.updateMatrixWorld();camera.updateMatrixWorld();
+  const owner=createThreePassInstances(THREE);
+  t.after(()=>owner.dispose());
+  const frame=captureThreeMaterialState(THREE,scene,{camera,selectionOnly:true,allowInstances:true});
+  const packet=owner.capture(scene,camera,frame,{selectRoomProp:isRoomProp,required:false});
+  t.after(()=>packet.release());
+  ring.position.x=9;
+  scene.updateMatrixWorld();
+  packet.install();
+  const view=packet.objects.get(ring);
+  assert.deepEqual([...packet.roomOnly.keys()],[view]);
+  assert.equal(view.matrixWorld.elements[12],6);
+  assert.equal(frame.objects.get(view),null);
+  assert.equal(frame.objects.get(packet.objects.get(inside)),inside.material);
+  assert.equal(packet.roomOnly.get(view),ring.material);
+});
+
+test('only moving water contacts start waves, never camera changes, pauses or teleports',()=>{
+  const {scene,floor}=interior(THREE);
+  const surface=new THREE.Mesh(new THREE.PlaneGeometry(6,6),
+    new THREE.MeshStandardMaterial({transparent:true,opacity:0.6}));
+  surface.name='Water';
+  surface.rotation.x=-Math.PI/2;
+  surface.position.y=1;
+  const ball=new THREE.Mesh(new THREE.SphereGeometry(0.25),floor.material);
+  ball.geometry.computeBoundingSphere();
+  scene.add(surface,ball);
+  const owner=createSurfaceLight({},roomCandidate(scene));
+  const wakes=(t,x,y=1)=>{
+    ball.position.set(x,y,0);
+    scene.updateMatrixWorld();
+    owner.update(scene.children,[],[t,2,3],null,t);
+    const view=Object.create(ball);
+    owner.update(scene.children.map(o=>o===ball?view:o),[],[t,2,3],null,t);
+    return owner.diagnostics.wakeCount;
+  };
+  assert.equal(wakes(0,0),0);
+  assert.equal(wakes(.2,0),0);
+  assert.equal(wakes(.4,.3),1);
+  assert.equal(wakes(.4,.3),1);
+  assert.equal(wakes(.6,2),1);
+  assert.equal(wakes(.8,1.9,2),1);
+  assert.equal(wakes(1,1.8,1),1);
+  assert.equal(wakes(1.2,1.6),2);
+  assert.equal(wakes(1.2,1.6),2);
+  assert.equal(wakes(1.35,1.4),3);
+  surface.rotation.x=0;
+  assert.equal(wakes(1.6,1.2),3);
+  surface.rotation.x=-Math.PI/2;
+  assert.equal(wakes(1.8,1.1),3);
 });
 
 test('box charts follow geometry and draw-range changes, not frustum membership',()=>{
@@ -189,7 +304,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       scene.remove(glass,glass2);
       floor.scale.x=-1;
       scene.updateMatrixWorld();
-      const reflected=createSurfaceLight(device,{glossy:true});
+      const reflected=createSurfaceLight(device,{glossy:true,propShadows:true});
       const resources=[];
       reflected.allocate(r=>{resources.push(r);return r;});
       const texture=resources.find(r=>r.format==='rgba16float');
@@ -210,13 +325,54 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
         await read.mapAsync(GPUMapMode.READ);
         const alpha=new Uint16Array(read.getMappedRange())[3];
         read.unmap();
-        return [alpha,reflected.diagnostics.mirror.frames];
+        const stats=reflected.diagnostics.mirror;
+        return [alpha,stats.frames,stats.shadowFrames,stats.shadowDraws,stats.fixedFrames];
       }
       const mirror=[await reflection(0),await reflection(0),await reflection(0.00001),await reflection(-0.00001)];
       scene.add(barrier);
       mirror.push(await reflection(0));
+      scene.remove(barrier);
+      const still=new T.Mesh(prop.geometry,prop.material);
+      const cohort=[];
+      for(const dx of [0,0.2,0.4,0.4]){
+        reflected.update(scene.children,[sun],[0,1,2]);
+        prop.position.x=dx;
+        prop.updateMatrixWorld();
+        for(const o of [still,prop])reflected.collect({count:3,first:0,vertexBuffers:[vbo]},o,layout,o.matrixWorld.elements,[1,1,1,1]);
+        const enc=device.createCommandEncoder();
+        reflected.encode(enc);
+        device.queue.submit([enc.finish()]);
+        cohort.push(reflected.diagnostics.mirror);
+      }
+      const pool=new T.Mesh(new T.PlaneGeometry(6,6),new T.MeshStandardMaterial({transparent:true,opacity:0.4}));
+      pool.name='Water';
+      pool.rotation.x=-Math.PI/2;
+      pool.position.y=1;
+      scene.add(pool);
+      scene.updateMatrixWorld();
+      const wet=createSurfaceLight(device,{water:true,glazing:true});
+      wet.allocate(r=>{resources.push(r);return r;});
+      const flux=resources.find(r=>r.format==='r16float');
+      const row=device.createBuffer({size:1024,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
+      const waves=[];
+      for(const t of [1,1,1.25,1.5,2]){
+        if(t===1.5)sun.intensity=0;
+        if(t===2){sun.intensity=4;pool.name='Ordinary glass';}
+        sun.direction=[0,-1,0];
+        wet.update(scene.children,[sun],[0,2,3],null,t);
+        const enc=device.createCommandEncoder();
+        wet.encode(enc);
+        enc.copyTextureToBuffer({texture:flux,origin:[0,256]}, {buffer:row,bytesPerRow:1024},[512,1]);
+        device.queue.submit([enc.finish()]);
+        await row.mapAsync(GPUMapMode.READ);
+        const values=new Float16Array(row.getMappedRange()).slice(32,480);
+        waves.push([wet.diagnostics.waterFrames,Math.min(...values),Math.max(...values),
+          values.reduce((a,b)=>a+b,0)/values.length,wet.diagnostics.samples]);
+        row.unmap();
+      }
+      row.destroy();
       for(const r of [...resources,read,vbo])r.destroy();
-      return {lit,off,blocked,settled,moved,turn,edit,split,red,blue,stale,green,dark,transmitted,mirror,shafts,uncapturedErrors};
+      return {lit,off,blocked,settled,moved,turn,edit,split,red,blue,stale,green,dark,transmitted,mirror,shafts,cohort,waves,uncapturedErrors};
     })()`);
     console.log(JSON.stringify({adapter:chrome.adapterInfo,...result}));
     const {lit,off,blocked,settled,moved,turn,edit}=result;
@@ -248,5 +404,14 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
     assert.deepEqual(closed,[2,0,0,0,0,0,0,0,0]);
     assert.deepEqual(changed,[3,0,0,0,0,0,0,0,0],'crossed color filters leave no illuminated interval');
     assert.deepEqual(result.mirror.map(([a,f])=>[a>0,f]),[[true,1],[true,1],[true,2],[true,3],[false,4]]);
+    assert.deepEqual(result.mirror.slice(0,4).map(r=>r[2]),[1,1,1,1],'eye motion reuses the sun view');
+    assert.deepEqual(result.cohort.map(r=>r.shadowDraws),[2,2,1,0]);
+    assert.deepEqual(result.cohort.map(r=>r.fixedFrames),[0,1,1,1]);
+    assert.deepEqual(result.waves.map(r=>r[0]),[1,1,2,2,2]);
+    const [start,paused,moving]=result.waves;
+    assert.ok(start[1]<0.7 && start[2]>1.4 && Math.abs(start[3]-1)<0.2,'light is concentrated and conserved');
+    assert.deepEqual(start.slice(1,4),paused.slice(1,4));
+    assert.notDeepEqual(paused.slice(1,4),moving.slice(1,4));
+    assert.equal(moving[4],24,'ripples do not restart the diffuse bake');
   }finally{await chrome.close();}
 });

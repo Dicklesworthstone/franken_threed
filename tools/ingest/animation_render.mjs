@@ -968,7 +968,8 @@ ${matcap ? "" : `fn illuminate(base: vec3<f32>, position: vec3<f32>, normal: vec
     if (room.state.x > 0.0 && any(result != before_window) &&
         ((light.radiance.w == 0.0 && dot(incoming,room.sun.xyz)>0.99999) || light.radiance.w == 2.0)) {
       let range = select(length(light.vector.xyz-position),1e8,light.radiance.w == 0.0);
-      let filter_rgb = room_visibility(position+normal*room.state.z,incoming,range);
+      var filter_rgb = room_visibility(position+normal*room.state.z,incoming,range);
+      if(light.radiance.w==0.0){filter_rgb*=room_sun_filter(position);}
       result = before_window + (result-before_window)*filter_rgb;
     }` : ""}${mrtDeferredEligible ? `
     // Count only lights that changed the direct term, including backlighting.
@@ -3004,14 +3005,16 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
         ))
       )
         fail("ANIMATION_RENDER_NORMAL", "Lit meshes require deformed normals");
-      if (shadows || environment) {
+      if (shadows || environment || surfaceLight) {
         limit(
           "maxSamplersPerShaderStage",
-          mapSlots(mapMask).length + Number(shadows) + Number(environment),
+          mapSlots(mapMask).length + Number(shadows) + Number(environment) +
+            (surfaceLight?.layouts.filter(entry=>entry.sampler).length ?? 0),
         );
         limit(
           "maxSampledTexturesPerShaderStage",
-          mapSlots(mapMask).length + Number(shadows) + (environment ? 3 : 0),
+          mapSlots(mapMask).length + Number(shadows) + (environment ? 3 : 0) +
+            (surfaceLight?.layouts.filter(entry=>entry.texture).length ?? 0),
         );
       }
       if (clusters) {

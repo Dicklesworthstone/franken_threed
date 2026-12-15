@@ -33,7 +33,7 @@ import {createGpuCanvasRenderer} from './gpu_canvas_renderer.mjs';
 import {createThreeRendererCanvases} from './three_renderer_canvas.mjs';
 import {createGpuHdrCanvasRenderer} from './gpu_hdr_canvas.mjs';
 import {createGpuThreeScene} from './three_scene.mjs';
-import {createSurfaceLight, roomCandidate} from './gpu_surface_light.mjs';
+import {createSurfaceLight, isRoomProp, roomCandidate} from './gpu_surface_light.mjs';
 import {createThreeRenderTargets, inspectThreeRenderTargetMip} from './three_render_targets.mjs';
 import {createThreeRendererTransfers} from './three_renderer_transfers.mjs';
 import {createThreeTimestampQueries, createVisualPassTimings} from './three_timestamp_queries.mjs';
@@ -502,7 +502,8 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
               device.limits?.maxStorageBuffersPerShaderStage >= 2 && roomCandidate(scene);
             if (previous && previous.key === key && previous.glRows === glRows && (previous.clipping || !clipping) &&
                 (!room || previous.room && (!room.glossy || previous.room.glossy) &&
-                  (!room.glazing || previous.room.glazing)) && !previous.bridge.failed) {
+                  (!room.glazing || previous.room.glazing) && (!room.water || previous.room.water) &&
+                  (!room.propShadows || previous.room.propShadows)) && !previous.bridge.failed) {
               const {privateSnapshot, canvasFrameToken, ...bridgeOptions} = passOptions ?? {};
               await previous.bridge.prepare(passOptions ? bridgeOptions : undefined);
               continue;
@@ -2298,7 +2299,17 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
           webglSourceCamera = camera;
           cameraSource ??= camera;
           camera = captureThreeCamera(THREE, camera);
+          let profile = destination._dispatcher?.entry(scene)?.room, propCount = 0, propVertices = 0;
           materialFrame.instanceFrame = this._passInstances.capture(scene, camera, materialFrame, {
+            selectRoomProp: forwardStudio && destination === this && !overrideMaterial && !passCameraRequired && scene.isScene ? object => {
+              if (propCount >= 32 || !isRoomProp(object)) return false;
+              const g = object.geometry, size = g.index?.count ?? g.attributes.position?.count;
+              if (g.type === 'PlaneGeometry' || !(size > 36 && size + propVertices <= 240000)) return false;
+              if (profile === undefined) profile = roomCandidate(scene);
+              if (!profile?.glossy && !profile?.propShadows) return false;
+              propCount++; propVertices += size;
+              return true;
+            } : null,
             maxValues: MAX_MATERIAL_CAPTURE_VALUES - this._materialCaptureValues - (requiredShadows?.values ?? 0), sortObjects: this.sortObjects, required: passCameraRequired,
             shadowCasters: requiredShadows?.casters,
             selectShadowCasters: requiredShadows?.selectCasters,

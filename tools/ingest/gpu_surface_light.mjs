@@ -10,6 +10,9 @@ const MAPS=4, MAP_BYTES=128*128*4;
 const PATCHES=12;
 const BYTES = IMAGE_OFFSET + MAPS*MAP_BYTES + PATCHES*48 + GRID**3*6*16;
 const SUN_GRID=256, SUN_BYTES=SUN_GRID*SUN_GRID*8;
+const WATER_GRID=128, ATLAS=512;
+const STRIP=2*(WATER_GRID+1)+2;
+const WAKES=4;
 const common = /* wgsl */ `
 struct Panel {
   center: vec4f, // w = number of faces belonging to the object
@@ -33,6 +36,8 @@ struct Room {
   images: array<u32,${MAPS*16384}>,
   emitters: array<Emitter,${PATCHES}>,
   lobes: array<vec4f,384>,
+  optics: vec4f, // water chart + 1, time, moving shadow enabled, focal depth
+  waves: array<vec4f,${WAKES}>, // impact point, time and radius in surface coordinates
   // Projected, tinted intervals. One dummy entry for rooms without glazing.
   columns: array<vec2u>,
 }
@@ -79,6 +84,7 @@ fn panel_map(p:Panel, uv:vec2f) -> vec4f {
   return vec4f(c,pixel.a);
 }
 fn pane_transmission(p:Panel,uv:vec2f) -> vec3f {
+  if(p.n.w<0.0){return vec3f(0.96);}
   let pixel=panel_map(p,uv);
   return mix(vec3f(1),p.color.rgb*pixel.rgb*p.color.w,pixel.a);
 }
@@ -139,7 +145,7 @@ fn sun_main(@builtin(global_invocation_id) gid:vec3u){
   var tint=vec3f(1);
   for(var layer=0;layer<8;layer++){
     let hit=room_hit(entry+t*d,d,span-t);
-    if(hit.id<0 || room.panels[hit.id].color.w==0.0){
+    if(hit.id<0 || room.panels[hit.id].color.w==0.0 || room.panels[hit.id].n.w<0.0){
       if(t>0.0 && any(tint>vec3f(0.5/255.0))){
         room.columns[i]=vec2u(pack4x8unorm(vec4f(tint,1)),pack2x16float(vec2f(t,t+hit.t)/span));
       }
@@ -362,7 +368,8 @@ fn sun_integral(x:vec3f, eye:vec4f, pixel:vec2f) -> vec4f {
     let c=room.columns[ij.y*${SUN_GRID}u+ij.x];
     let z=unpack2x16float(c.y);
     let d=1.0-q.z;
-    let weight=saturate((min(0.5*dz,z.y-d)-max(-0.5*dz,z.x-d))*invDz);
+    var weight=saturate((min(0.5*dz,z.y-d)-max(-0.5*dz,z.x-d))*invDz);
+    if(weight>0.0){weight*=prop_visibility(uv,d);}
     fog+=unpack4x8unorm(c.x).rgb*weight;
     litSteps+=weight;
   }
@@ -384,12 +391,108 @@ fn sun_air(color:vec3f,s:vec4f) -> vec3f {
 }
 `;
 
-function fragment(group,mirror,glazing) {
+// Three directional bands in the plane's own axes. A travelling wave of
+// wave number k advances at sqrt(g*k). Both light paths use the same phase.
+const ripples=/* wgsl */ `
+fn water_slope(st:vec2f,k:vec2f,amplitude:f32,phase:f32) -> vec2f {
+  let angle=dot(st,k)-sqrt(9.81*length(k))*room.optics.y+phase;
+  return normalize(k)*(amplitude*cos(angle));
+}
+fn water_normal(p:Panel,uv:vec2f) -> vec3f {
+  let st=uv*vec2f(p.u.w,p.v.w)*(5.0/max(p.u.w,p.v.w));
+  var slope=water_slope(st,vec2f(3,1),0.068,1.1)+water_slope(st,vec2f(-1,4),0.055,0.3)
+    +water_slope(st,vec2f(7,-6),0.057,4.3)+water_slope(st,vec2f(5,11),0.043,1.5)
+    +water_slope(st,vec2f(18,6),0.034,2.2)+water_slope(st,vec2f(-11,21),0.025,5.6);
+  for(var i=0u;i<${WAKES}u;i++){
+    let pulse=room.waves[i];
+    let age=room.optics.y-pulse.z;
+    if(pulse.w<=0.0 || age<0.0 || age>=1.25){continue;}
+    let delta=st-pulse.xy;
+    let r=length(delta);
+    let front=r-pulse.w-age*0.92;
+    if(abs(front)<0.55){
+      let envelope=(1.0-smoothstep(0.0,1.25,age))*smoothstep(0.0,0.08,age)*exp(-16.0*front*front);
+      slope+=delta/max(r,0.001)*(0.14*envelope*sin(front*19.0));
+    }
+  }
+  return normalize(p.n.xyz*sign(p.n.y)-p.u.xyz*slope.x-p.v.xyz*slope.y);
+}
+fn water_path(n:vec3f) -> vec3f {
+  let ray=refract(-room.sun.xyz,n,0.75019);
+  return ray/max(-ray.y,0.1);
+}
+`;
+
+// Forward-project a grid of equal-energy patches to the pool bottom.
+// A folded wave can send multiple patches to a texel, so sum their flux.
+const focusShader=/* wgsl */ `
+@group(0) @binding(0) var<storage,read> room:Room;
+${common}
+${ripples}
+struct Focus { @builtin(position) clip:vec4f, @location(0) source:vec2f }
+@vertex fn focus(@builtin(vertex_index) id:u32) -> Focus {
+  let p=room.panels[u32(room.optics.x)-1u];
+  // Duplicate the first and last vertex so the strip can turn the corner
+  // without a triangle transporting light across the entire pool.
+  let row=id/${STRIP}u;
+  let i=clamp(id%${STRIP}u,1u,${STRIP-2}u)-1u;
+  let uv=vec2f(f32(i/2u),f32(row+(i&1u)))/${WATER_GRID}.0;
+  let flat=water_path(vec3f(0,1,0));
+  let offset=(water_path(water_normal(p,2.0*uv-1.0))-flat)*room.optics.w;
+  let dest=2.0*uv-1.0+vec2f(dot(offset,p.u.xyz)/p.u.w,dot(offset,p.v.xyz)/p.v.w);
+  return Focus(vec4f(dest.x,-dest.y,0,1),uv*${ATLAS}.0);
+}
+@fragment fn energy(in:Focus) -> @location(0) f32 {
+  let a=dpdx(in.source);
+  let b=dpdy(in.source);
+  return min(6.0,abs(a.x*b.y-a.y*b.x));
+}
+`;
+
+function fragment(group,mirror,glazing,water,shadows) {
   return /* wgsl */ `
 @group(${group}) @binding(12) var<storage,read> room: Room;
 ${mirror?`@group(${group}) @binding(13) var mirror_map:texture_2d<f32>;
 @group(${group}) @binding(14) var mirror_sampler:sampler;`:""}
 ${common}
+${shadows?`@group(${group}) @binding(15) var prop_depth:texture_depth_2d;
+@group(${group}) @binding(17) var prop_sampler:sampler_comparison;
+fn prop_visibility(uv:vec2f,d:f32) -> f32 {
+  if(room.optics.z==0.0 || any(uv<vec2f(0)) || any(uv>=vec2f(1))){return 1.0;}
+  return textureSampleCompareLevel(prop_depth,prop_sampler,uv,d-1.5/${ATLAS}.0);
+}`:`fn prop_visibility(uv:vec2f,d:f32) -> f32 {return 1.0;}`}
+${water?`@group(${group}) @binding(16) var pool_flux:texture_2d<f32>;
+${ripples}
+fn absorption(depth:f32,p:Panel) -> vec3f {
+  let loss=vec3f(0.36,0.085,0.045)+0.36*(1.0-clamp(p.color.rgb,vec3f(0),vec3f(1)));
+  return exp(-loss*depth*(5.0/max(p.u.w,p.v.w)));
+}
+fn pool_sun(x:vec3f) -> vec3f {
+  if(room.optics.x==0.0 || room.sun.y<=0.0){return vec3f(1);}
+  let p=room.panels[u32(room.optics.x)-1u];
+  let depth=p.center.y-x.y;
+  if(depth<=room.state.z){return vec3f(1);}
+  let path=water_path(vec3f(0,1,0))*depth;
+  let uv=panel_uv(p,x-path)*0.5+0.5;
+  if(any(uv<vec2f(0)) || any(uv>vec2f(1))){return vec3f(1);}
+  let flux=textureSampleLevel(pool_flux,mirror_sampler,uv,0.0).r;
+  return absorption(length(path),p)*mix(1.0,min(flux,5.0),0.88*saturate(depth/room.optics.w));
+}`:""}
+fn room_sun_filter(x:vec3f) -> vec3f {
+  var visibility=1.0;
+  ${shadows?`if(room.optics.z>0.0){
+    let q=transpose(sun_frame())*(x-room.bounds.xyz-2.0*room.bounds.w)/(7.0*room.bounds.w);
+    let uv=q.xy+0.5;
+    let d=0.5-q.z;
+    // A rotated grid of bilinear comparisons avoids locking the penumbra
+    // to a pair of depth texel rows, especially under low sun.
+    let a=vec2f(0.375,1.125)/${ATLAS}.0;
+    let b=vec2f(a.y,-a.x);
+    visibility=0.25*(prop_visibility(uv+a,d)+prop_visibility(uv-a,d)
+      +prop_visibility(uv+b,d)+prop_visibility(uv-b,d));
+  }`:""}
+  return vec3f(visibility)${water?"*pool_sun(x)":""};
+}
 ${glazing?daylightScatter:""}
 fn cached_light(i:u32) -> vec3f {
   return room.cells[i].sky.rgb+room.cells[i].bounce.rgb*room.state.w+room.cells[i].lamp.rgb;
@@ -513,6 +616,7 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
   var planar=vec4f(0);
   var tint=vec3f(1);
   var reflectedN=n;
+  ${water?"var waterFace=false;":""}
   var contact=1.0;
   if(id<0){
     indirect=grid_light(origin,n,v,rough);
@@ -526,6 +630,11 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
     let p=room.panels[face];
     let uv=panel_uv(p,x);
     indirect=chart_light(u32(face),uv);
+    ${water?`waterFace=f32(face+1)==room.optics.x && v.y>0.0;
+    if(waterFace){
+      reflectedN=water_normal(p,uv);
+      finish=clamp(rough,0.035,0.16);
+    }`:""}
     if(p.color.w>0.0){
       // The source base already contains the full-resolution pane texture.
       let back=max(-dot(n,room.sun.xyz),0.0);
@@ -561,7 +670,11 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
       }
     }
     ${mirror?`if(f32(face+1)==room.eye.w && finish<0.52){
-      let center=uv*0.5+0.5;
+      var center=uv*0.5+0.5;
+      ${water?`if(waterFace){
+        let bend=reflectedN-vec3f(0,1,0);
+        center+=vec2f(dot(bend,p.u.xyz),dot(bend,p.v.xyz))*0.22;
+      }`:""}
       let r=finish*finish*0.052;
       let a=vec2f(r,0.0);
       let b=vec2f(0.0,r);
@@ -590,7 +703,7 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
       let q=origin+h.t*d+hn*room.state.z;
       let texel=panel_map(p,h.uv);
       let radiance=p.emission.rgb*select(vec3f(1),texel.rgb,p.emission.w>0.0)+p.color.rgb*texel.rgb*(chart_light(u32(h.id),h.uv)
-        +(direct_sun(q,hn)+lamp_flux(q,hn))*0.31830989);
+        +(direct_sun(q,hn)*room_sun_filter(q)+lamp_flux(q,hn))*0.31830989);
       if(p.color.w>0.0){
         incoming=mix(incoming,radiance*(1.0-p.color.w)+incoming*p.color.rgb*texel.rgb*p.color.w*3.14159265,texel.a);
       }else{incoming=radiance;}
@@ -604,6 +717,28 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
     if(metal>0.0 || finish<0.52){wide=rough_reflection(origin,d);}
     reflected=mix(reflected,wide,blur);
   }
+  ${water?`if(waterFace){
+    // Trace the bent view ray against the same mapped surfaces that light
+    // the room. The source blend still reveals uncharted swimmers and props.
+    let pane=room.panels[u32(room.optics.x)-1u];
+    let ray=refract(-v,reflectedN,0.75019);
+    let h=room_hit(x,ray,1e8);
+    let deep=vec3f(0.025,0.22,0.27)*(indirect+room.sky.rgb);
+    var through=deep;
+    if(h.id>=0){
+      let bottom=room.panels[h.id];
+      let hn=faceForward(bottom.n.xyz,ray,bottom.n.xyz);
+      let q=x+ray*h.t+hn*room.state.z;
+      let diffuse=bottom.color.rgb*panel_map(bottom,h.uv).rgb;
+      let radiance=bottom.emission.rgb+diffuse*(chart_light(u32(h.id),h.uv)
+        +(direct_sun(q,hn)*room_sun_filter(q)+lamp_flux(q,hn))*0.31830989);
+      through=mix(deep,radiance,absorption(h.t,pane));
+    }
+    let fresnel=0.0204+0.9796*pow(1.0-saturate(dot(v,reflectedN)),5.0);
+    let glint=pow(saturate(dot(d,room.sun.xyz)),360.0);
+    let sun=direct_sun(origin,reflectedN)*room_sun_filter(origin);
+    return mix(through,reflected,fresnel)+sun*glint*1.8;
+  }`:""}
   let grazing=1.0-clamp(dot(v,n),0.0,1.0);
   let F=mix(f0,max(f0,vec3f(1.0-finish)),grazing*grazing*grazing*grazing*grazing);
   rgb+=F*reflected;
@@ -620,6 +755,11 @@ const reflectionShader = /* wgsl */ `
 @group(0) @binding(0) var<storage,read> room: Room;
 ${common}
 struct Vertex { @builtin(position) clip:vec4f, @location(0) x:vec3f, @location(1) color:vec3f }
+@vertex fn shadow_vs(@location(0) pos:vec3f,@builtin(instance_index) i:u32) -> @builtin(position) vec4f {
+  let x=(room.prop[i].world*vec4f(pos,1)).xyz;
+  let q=transpose(sun_frame())*(x-room.bounds.xyz-2.0*room.bounds.w)/(7.0*room.bounds.w);
+  return vec4f(q.x*2.0,-q.y*2.0,0.5-q.z,1);
+}
 @vertex fn vs(@location(0) pos:vec3f,@builtin(instance_index) i:u32) -> Vertex {
   let panel=room.panels[u32(room.eye.w)-1u];
   let obj=room.prop[i];
@@ -648,24 +788,39 @@ struct Vertex { @builtin(position) clip:vec4f, @location(0) x:vec3f, @location(1
 }
 `;
 
-function createMirror(device) {
-  const size=512, slots=32, pipelines=new Map();
-  let texture,depth,shader;
+function createPropViews(device,glossy,shadows) {
+  const size=ATLAS, slots=32, pipelines=new Map();
+  let texture,depth,shadowDepth,fixedDepth,shader,shadowFrames=0,cast=false,wasCasting=false;
+  let rebuild=false, shadowDraws=0, shadowVertices=0, fixedFrames=0;
   const words=new Float32Array(4+slots*20), prev=words.slice(), rows=[];
   let lastCount=0, draws=0, frames=0, vertices=0, changed=true;
   function allocate(remember) {
     const make=(format,bpp,usage)=>remember(device.createTexture({size:[size,size],format,usage}),size*size*bpp).createView();
-    texture=make('rgba16float',8,16|4|1);
-    depth=make('depth24plus',4,16);
-    return [{binding:13,resource:texture},{binding:14,resource:device.createSampler({magFilter:'linear',minFilter:'linear'})}];
+    const entries=[];
+    if(glossy){
+      texture=make('rgba16float',8,16|4|1);
+      depth=make('depth24plus',4,16);
+      entries.push({binding:13,resource:texture},{binding:14,resource:device.createSampler({magFilter:'linear',minFilter:'linear'})});
+    }
+    if(shadows){
+      const layer=usage=>remember(device.createTexture({size:[size,size],format:'depth24plus',usage}),size*size*4);
+      shadowDepth=layer(16|4|2);
+      fixedDepth=layer(16|1);
+      entries.push({binding:15,resource:shadowDepth.createView()});
+      entries.push({binding:17,resource:device.createSampler({compare:'less-equal',magFilter:'linear',minFilter:'linear'})});
+    }
+    return entries;
   }
-  function begin(eye,index) {
+  function begin(eye,index,sun) {
     words.set(eye??[0,0,0]);
     words[3]=eye?index+1:0;
+    cast=shadows && sun;
     draws=vertices=0;
+    rebuild=false;
+    shadowDraws=shadowVertices=0;
   }
   function collect(cmd,object,geometry,world,rgba) {
-    if(!words[3] || draws>=slots || !cmd.count || cmd.count+vertices>240000 || !object ||
+    if((!words[3] && !cast) || draws>=slots || !cmd.count || cmd.count+vertices>240000 || !object ||
         !standardMesh(object) || object.material.transparent || object.material.transmission ||
         cmd.instanceCount!=null || !geometry || object.geometry.isInstancedBufferGeometry)return;
     const index=geometry.layouts.findIndex(l=>l.attributes.some(a=>a.shaderLocation===0 && a.format==='float32x3'));
@@ -676,42 +831,77 @@ function createMirror(device) {
     const vertex=cmd.vertexBuffers[index], indices=cmd.indexBuffer;
     const key=layout.arrayStride+':'+offset;
     const av=g.attributes.position.data?.version??g.attributes.position.version, iv=g.index?.version;
-    if(row.vertex!==vertex || row.indices!==indices || row.key!==key || row.first!==cmd.first ||
-       row.count!==cmd.count || row.av!==av || row.iv!==iv || row.format!==cmd.indexFormat)changed=true;
-    Object.assign(row,{vertex,indices,key,offset,stride:layout.arrayStride,first:cmd.first,count:cmd.count,
+    const start=4+draws*20;
+    words.set(world,start);
+    let moved=row.vertex!==vertex || row.indices!==indices || row.key!==key || row.first!==cmd.first ||
+       row.count!==cmd.count || row.av!==av || row.iv!==iv || row.format!==cmd.indexFormat;
+    for(let i=start;!moved && i<start+16;i++)moved=words[i]!==prev[i];
+    if(row.object!==object){
+      row.moving=false;
+      rebuild=changed=true;
+    }else if(moved){
+      // Once a caster moves it must never leave an old silhouette behind.
+      if(!row.moving)rebuild=true;
+      row.moving=changed=true;
+    }
+    Object.assign(row,{object,vertex,indices,key,offset,stride:layout.arrayStride,first:cmd.first,count:cmd.count,
       format:cmd.indexFormat,av,iv});
-    words.set(world,4+draws*20);
     words.set(rgba,20+draws*20);
     draws++;
     vertices+=cmd.count;
   }
-  function encode(encoder,buffer,relight) {
+  function encode(encoder,buffer,relight,daylight) {
     if(!draws)words[3]=0;
-    const end=words[3]?4+draws*20:4;
-    if(prev[3]===0 && !words[3]){rows.length=0;return;}
-    if(!changed && !relight && lastCount===draws && words.every((v,i)=>i>=end || v===prev[i]))return;
-    device.queue.writeBuffer(buffer,BASE_BYTES,words,0,end);
-    prev.set(words);
+    const end=4+draws*20;
+    const casting=cast && draws>0;
+    const refresh=words[3] && (changed || relight || lastCount!==draws || !words.every((v,i)=>i>=end || v===prev[i]));
+    rebuild ||= !wasCasting || daylight || lastCount!==draws;
+    const redraw=casting && (changed || rebuild);
+    if(refresh || redraw || words[3]!==prev[3]){
+      device.queue.writeBuffer(buffer,BASE_BYTES,words,0,end);
+      prev.set(words);
+    }
+    wasCasting=casting;
     changed=false;
     lastCount=draws;
     rows.length=draws;
-    if(!words[3])return;
-    shader??=device.createShaderModule({label:'F3D mirrored view',code:reflectionShader});
-    const pass=encoder.beginRenderPass({label:'F3D mirrored props',colorAttachments:[{
+    if(redraw){
+      const split=rows.some(r=>r.moving) && rows.some(r=>!r.moving);
+      if(split){
+        if(rebuild){draw(encoder,buffer,'fixed');fixedFrames++;}
+        encoder.copyTextureToTexture({texture:fixedDepth},{texture:shadowDepth},[size,size,1]);
+      }
+      draw(encoder,buffer,split?'moving':'all');
+      shadowFrames++;
+    }
+    rebuild=false;
+    if(refresh){draw(encoder,buffer,'mirror');frames++;}
+    return casting;
+  }
+  function draw(encoder,buffer,mode){
+    const shadow=mode!=='mirror';
+    shader??=device.createShaderModule({label:'F3D prop views',code:reflectionShader});
+    const pass=encoder.beginRenderPass(shadow?{label:'F3D moving sunlight blockers',colorAttachments:[],
+      depthStencilAttachment:{view:(mode==='fixed'?fixedDepth:shadowDepth).createView(),
+        depthLoadOp:mode==='moving'?'load':'clear',depthClearValue:1,depthStoreOp:'store'}}
+      :{label:'F3D mirrored props',colorAttachments:[{
       view:texture,loadOp:'clear',clearValue:[0,0,0,0],storeOp:'store'}],
       depthStencilAttachment:{view:depth,depthLoadOp:'clear',depthClearValue:1,depthStoreOp:'discard'}});
     for(let i=0;i<draws;i++){
       const r=rows[i];
-      if(!pipelines.has(r.key)){
-        const pipe=device.createRenderPipeline({label:'F3D reflected mesh',layout:'auto',
-          vertex:{module:shader,entryPoint:'vs',buffers:[{arrayStride:r.stride,attributes:[
+      if((mode==='fixed' && r.moving) || (mode==='moving' && !r.moving))continue;
+      if(shadow){shadowDraws++;shadowVertices+=r.count;}
+      const key=shadow?'sun:'+r.key:r.key;
+      if(!pipelines.has(key)){
+        const pipe=device.createRenderPipeline({label:shadow?'F3D sun caster':'F3D reflected mesh',layout:'auto',
+          vertex:{module:shader,entryPoint:shadow?'shadow_vs':'vs',buffers:[{arrayStride:r.stride,attributes:[
             {shaderLocation:0,offset:r.offset,format:'float32x3'}]}]},
-          fragment:{module:shader,entryPoint:'fs',targets:[{format:'rgba16float'}]},
+          fragment:shadow?undefined:{module:shader,entryPoint:'fs',targets:[{format:'rgba16float'}]},
           depthStencil:{format:'depth24plus',depthCompare:'less',depthWriteEnabled:true}});
         const group=device.createBindGroup({layout:pipe.getBindGroupLayout(0),entries:[{binding:0,resource:{buffer}}]});
-        pipelines.set(r.key,[pipe,group]);
+        pipelines.set(key,[pipe,group]);
       }
-      const [pipeline,bg]=pipelines.get(r.key);
+      const [pipeline,bg]=pipelines.get(key);
       pass.setPipeline(pipeline);
       pass.setBindGroup(0,bg);
       pass.setVertexBuffer(0,r.vertex);
@@ -721,10 +911,34 @@ function createMirror(device) {
       }else pass.draw(r.count,1,r.first,i);
     }
     pass.end();
-    frames++;
   }
-  return {begin,collect,encode,allocate,bytes:size*size*12,
-    get stats(){return {frames,draws,vertices,size};}};
+  return {begin,collect,encode,allocate,bytes:size*size*((glossy?12:0)+(shadows?8:0)),
+    get stats(){return {frames,draws,vertices,size,shadowFrames,fixedFrames,shadowDraws,shadowVertices};}};
+}
+
+// A subdivided Three.js plane is still one lightmap chart. Verify every
+// position and both triangles of every cell before using the outer corners.
+function gridRect(g,a,ix){
+  const nx=Math.floor(g.parameters?.widthSegments), ny=Math.floor(g.parameters?.heightSegments);
+  if(!(nx>0 && ny>0 && nx*ny<=512*512) || ix?.count!==6*nx*ny || a.count!==(nx+1)*(ny+1))return null;
+  const lower=ny*(nx+1);
+  const corners=[0,lower,nx,lower+nx].map(i=>[a.getX(i),a.getY(i),a.getZ(i),i]);
+  const [origin,b,c]=corners;
+  const dx=sub(c,origin),dy=sub(b,origin);
+  const tolerance=1e-5*Math.min(Math.hypot(dx[0],dx[1],dx[2]),Math.hypot(dy[0],dy[1],dy[2]));
+  if(!(tolerance>0 && Number.isFinite(tolerance)))return null;
+  for(let y=0,k=0;y<=ny;y++)for(let x=0;x<=nx;x++){
+    const i=y*(nx+1)+x;
+    const u=x/nx,v=y/ny;
+    if(!(Math.abs(a.getX(i)-origin[0]-dx[0]*u-dy[0]*v)<=tolerance &&
+         Math.abs(a.getY(i)-origin[1]-dx[1]*u-dy[1]*v)<=tolerance &&
+         Math.abs(a.getZ(i)-origin[2]-dx[2]*u-dy[2]*v)<=tolerance))return null;
+    if(x===nx || y===ny)continue;
+    const j=i+nx+1;
+    if(ix.getX(k++)!==i || ix.getX(k++)!==j || ix.getX(k++)!==i+1 ||
+       ix.getX(k++)!==j || ix.getX(k++)!==j+1 || ix.getX(k++)!==i+1)return null;
+  }
+  return [corners];
 }
 
 // Derive the actual triangles' orientation and extents. Never turn an
@@ -732,8 +946,9 @@ function createMirror(device) {
 function rects(g) {
   const a=g?.attributes?.position, ix=g?.index;
   const size=ix?.count??a?.count;
-  if(!a || a.isInterleavedBufferAttribute || g.drawRange?.start ||
-     g.drawRange?.count<size || (size!==6 && !(g.type==='BoxGeometry' && size===36)))return null;
+  if(!a || a.isInterleavedBufferAttribute || g.drawRange?.start || g.drawRange?.count<size)return null;
+  if(g.type==='PlaneGeometry' && size>6)return gridRect(g,a,ix);
+  if(size!==6 && !(g.type==='BoxGeometry' && size===36))return null;
   const groups=g.type==='BoxGeometry'?g.groups:[{start:0,count:size}];
   if(!groups.length || groups.length>6)return null;
   const out=[];
@@ -852,18 +1067,33 @@ function standardMesh(obj) {
     (m.isMeshStandardMaterial || m.isMeshLambertMaterial || m.isMeshPhongMaterial || m.isMeshBasicMaterial);
 }
 
+export function isRoomProp(o){
+  return standardMesh(o) && !o.material.transparent && !o.material.transmission &&
+    !o.geometry.isInstancedBufferGeometry;
+}
+
+function waterMaterial(o){
+  const m=o.material;
+  if(!m.isMeshStandardMaterial || !(m.transmission>0 || (m.transparent && m.opacity>0 && m.opacity<1)))return false;
+  return o.isWater===true || /(?:^|[ _.-])(?:water|ocean|lake|pond|poolwater)(?:$|[ _.-])/i.test(o.name+' '+m.name)
+    || (m.transmission>0 && Math.abs(m.ior-1.333)<0.006);
+}
+
 export function roomCandidate(root) {
-  let count=0, glossy=false, faces=0, glazing=false;
+  let count=0, glossy=false, faces=0, glazing=false, water=false, sun=false, props=false;
   root.traverseVisible?.(obj=>{
+    if(obj.isDirectionalLight)sun=true;
     if(faces>LIMIT || !standardMesh(obj))return;
     const charts=rects(obj.geometry);
-    if(!charts)return;
+    if(!charts){if(!obj.material.transparent && !obj.material.transmission)props=true;return;}
     count++;
     faces+=charts.length;
     if(obj.material.transmission>0 || (obj.material.transparent && obj.material.opacity>0 && obj.material.opacity<1))glazing=true;
     if(charts.length===1 && !obj.material.transparent && obj.material.roughness<0.4)glossy=true;
+    if(charts.length===1 && waterMaterial(obj))water=true;
   });
-  return count>=2 && faces<=LIMIT ? {glossy,...(glazing?{glazing}: {})} : null;
+  return count>=2 && faces<=LIMIT ? {glossy:glossy||water,...(glazing?{glazing}: {}),
+    ...(water?{water}:{}),...(sun&&props?{propShadows:true}:{})} : null;
 }
 
 
@@ -918,9 +1148,48 @@ function pointPatches(words,count,light,out) {
 
 // One resident buffer per participating scene. A settled, camera-only frame
 // neither dispatches the baker nor uploads the lightmaps.
-export function createSurfaceLight(device,{glossy=false,glazing=false}={}) {
-  const mirror=glossy?createMirror(device):null;
-  const bufferBytes=BYTES+(glazing?SUN_BYTES:16);
+export function createSurfaceLight(device,{glossy=false,glazing=false,water=false,propShadows=false}={}) {
+  glossy ||= water;
+  const mirror=glossy||propShadows?createPropViews(device,glossy,propShadows):null;
+  const optics=new Float32Array(4+4*WAKES), uploaded=optics.slice();
+  const bufferBytes=BYTES+optics.byteLength+(glazing?SUN_BYTES:16);
+  const contacts=new Map();
+  let wakeCount=0, waterSource=null, stepId=0;
+  function disturb(meshes,at,size){
+    const scale=5/size, t=optics[1];
+    stepId++;
+    let remaining=32;
+    for(const o of meshes){
+      if(ids.has(o) || !standardMesh(o) || o.material.transparent)continue;
+      if(!remaining--)break;
+      const sphere=o.geometry.boundingSphere;
+      if(!sphere)continue;
+      const e=o.matrixWorld.elements, c=sphere.center;
+      const y=e[1]*c.x+e[5]*c.y+e[9]*c.z+e[13]-next[at+1];
+      const r=sphere.radius*Math.max(Math.hypot(e[0],e[1],e[2]),Math.hypot(e[4],e[5],e[6]),Math.hypot(e[8],e[9],e[10]));
+      if(!(r>0 && r<size*0.5 && Math.abs(y)<r))continue;
+      const dx=e[0]*c.x+e[4]*c.y+e[8]*c.z+e[12]-next[at];
+      const dz=e[2]*c.x+e[6]*c.y+e[10]*c.z+e[14]-next[at+2];
+      const u=dx*next[at+4]+dz*next[at+6], v=dx*next[at+8]+dz*next[at+10];
+      if(!(Math.abs(u)<=next[at+7] && Math.abs(v)<=next[at+11]))continue;
+      // A queued private view and its live source share the same immutable
+      // Object3D id. A preparation retry must not emit a second impulse.
+      const key=o.id??o;
+      const last=contacts.get(key);
+      if(last && t>=last.t && t-last.t<0.5){
+        last.seen=stepId;
+        const step=Math.hypot(u-last.u,v-last.v,y-last.y);
+        if(t-last.t<0.12 || step<Math.max(0.08*r,0.01*size))continue;
+        if(step<size*0.3){
+          const radius=Math.sqrt(Math.max(0,r*r-y*y))*scale;
+          optics.set([u*scale,v*scale,t,radius],4+4*(wakeCount++%WAKES));
+        }
+      }
+      contacts.set(key,{u,v,y,t,seen:stepId});
+    }
+    for(const [key,c] of contacts)if(c.seen!==stepId)contacts.delete(key);
+  }
+  let flux,focus,focusGroup,waterFrames=0;
   let sunPipeline,sunGroup,sunUpdates=0;
   let buffer, pipeline, group, module, beamPipeline, beamGroup;
   let samples=0, dirty=true, lampDirty=false, frames=0, uploads=0, beamUpdates=0;
@@ -930,40 +1199,52 @@ export function createSurfaceLight(device,{glossy=false,glazing=false}={}) {
   let budget=0;
   const patches=new Float32Array(48);
   let patchCount=0;
-  function update(meshes,lights,eye,point) {
+  function facesFor(o) {
+    const g=o.geometry, a=g.attributes.position, ix=g.index, e=o.matrixWorld.elements;
+    if(!a || ((ix?.count??a.count)>36 && g.type!=='PlaneGeometry'))return null;
+    let rec=cache.get(o);
+    if(!rec || rec.a!==a || rec.ix!==ix || rec.av!==a.version || rec.iv!==ix?.version ||
+      rec.start!==g.drawRange?.start || rec.count!==g.drawRange?.count){
+      rec={a,ix,av:a.version,iv:ix?.version,points:rects(g),start:g.drawRange?.start,count:g.drawRange?.count};
+      cache.set(o,rec);
+    }
+    if(!rec.points)return null;
+    if(!rec.e || !rec.e.every((x,i)=>e[i]===x)){
+      const world=rec.points.map(p=>panel(p,e));
+      rec.e=e.slice();
+      rec.faces=world.every(Boolean)?world:null;
+    }
+    return rec.faces;
+  }
+  function waterPlane(o){
+    if(!water || !standardMesh(o) || !waterMaterial(o))return false;
+    const faces=facesFor(o);
+    return faces?.length===1 && faces[0].n[1]>0.9999;
+  }
+  function update(meshes,lights,eye,point,time) {
     next.fill(0);
     ids.clear();
     count=0;
     const lo=[Infinity,Infinity,Infinity],hi=[-Infinity,-Infinity,-Infinity];
-    let glass=0, mirrorId=-1, largest=0, used=0;
+    let glass=0, mirrorId=-1, largest=0, used=0, waterId=-1, waterArea=0, surface=null;
     for(const o of meshes){
       if(!standardMesh(o))continue;
-      const g=o.geometry, a=g.attributes.position, ix=g.index, e=o.matrixWorld.elements;
-      if(!a || (ix?.count??a.count)>36)continue;
-      let rec=cache.get(o);
-      if(!rec || rec.a!==a || rec.ix!==ix || rec.av!==a.version || rec.iv!==ix?.version ||
-        rec.start!==g.drawRange?.start || rec.count!==g.drawRange?.count){
-        rec={a,ix,av:a.version,iv:ix?.version,points:rects(g),start:g.drawRange?.start,count:g.drawRange?.count};
-        cache.set(o,rec);
-      }
-      if(!rec.points)continue;
-      if(!rec.e || !rec.e.every((x,i)=>e[i]===x)){
-        const world=rec.points.map(p=>panel(p,e));
-        rec.e=e.slice();
-        rec.faces=world.every(Boolean)?world:null;
-      }
-      const faces=rec.faces;
+      const faces=facesFor(o);
       if(!faces)continue;
-      const m=o.material;
+      const m=o.material,g=o.geometry;
       const trans=m.transmission || (m.transparent?1-m.opacity:0);
       if(trans>=1 && m.transparent && m.opacity===0)continue;
       if(count+faces.length>LIMIT){ids.clear();break;}
       ids.set(o,count);
-      if(mirror && eye && faces.length===1 && m.roughness<0.4 && !m.transparent && !trans){
+      if(glossy && eye && faces.length===1 && m.roughness<0.4 && !m.transparent && !trans){
         const p=faces[0], area=p.w*p.h;
         if(area>largest && dot(sub(eye,p.center),p.n)>0.0001){mirrorId=count;largest=area;}
       }
       if(trans>0)glass++;
+      if(water && faces.length===1 && waterMaterial(o) && faces[0].n[1]>0.9999){
+        const area=faces[0].w*faces[0].h;
+        if(area>waterArea){waterId=count;waterArea=area;surface=o.id??o;}
+      }
       const tex=m.map, uv=tex && g.attributes[tex.channel?'uv'+tex.channel:'uv'];
       let slot=0;
       if(uv && tex.matrix && !tex.isRenderTargetTexture){
@@ -1001,6 +1282,36 @@ export function createSurfaceLight(device,{glossy=false,glazing=false}={}) {
       }
     }
     if(ids.size<2){ids.clear();count=0;}
+    if(!count)waterId=-1;
+    const waveTime=waterId<0?0:Math.fround(time??performance.now()*0.001);
+    if(waterSource!==surface || optics[0]!==waterId+1 || waveTime<optics[1]){
+      optics.fill(0);
+      contacts.clear();
+      waterSource=surface;
+    }
+    optics.fill(0,0,4);
+    if(waterId>=0){
+      const at=32+32*waterId;
+      const level=next[at+1];
+      const size=Math.max(next[at+7],next[at+11]);
+      // Use the nearest horizontal receiver below the water centre.
+      let depth=Infinity;
+      for(let i=32;i<32+32*count;i+=32){
+        const h=level-next[i+1];
+        if(!(h>0) || next[i+19] || Math.abs(next[i+13])<0.9999)continue;
+        const dx=next[at]-next[i],dz=next[at+2]-next[i+2];
+        if(Math.abs(dx*next[i+4]+dz*next[i+6])>next[i+7] ||
+           Math.abs(dx*next[i+8]+dz*next[i+10])>next[i+11])continue;
+        depth=Math.min(depth,h);
+      }
+      next[at+15]=-1;
+      glass--;
+      if(eye && eye[1]>level)mirrorId=waterId;
+      optics[0]=waterId+1;
+      optics[1]=waveTime;
+      optics[3]=Math.min(depth,size*0.55);
+      disturb(meshes,at,size);
+    }
     let sun=null, lamp=null;
     for(const l of lights){
       if(!(l.intensity>0))continue;
@@ -1028,7 +1339,7 @@ export function createSurfaceLight(device,{glossy=false,glazing=false}={}) {
         const spot=lamp.type==='spot'&&Math.hypot(...lamp.direction)>0;
         next.set(spot?[...unit(lamp.direction),Math.cos(lamp.outerConeAngle)]:[0,0,0,-2],24);
       }
-      if(!next.every(Number.isFinite)){next.fill(0);count=0;ids.clear();}
+      if(!next.every(Number.isFinite)){next.fill(0);optics.fill(0);count=0;ids.clear();}
     }
     for(let i=0;i<WORDS;i++){
       if(i===1 || i===15 || previous[i]===next[i])continue;
@@ -1040,13 +1351,37 @@ export function createSurfaceLight(device,{glossy=false,glazing=false}={}) {
     // intersections instead of guessing GPU speed from a texture limit.
     budget=count===0?0:count<=10?768:count<=16?384:128;
     patchCount=point?pointPatches(next,count,point,patches):0;
-    mirror?.begin(eye,count?mirrorId:-1);
+    mirror?.begin(eye,count?mirrorId:-1,Boolean(next[8] || next[9] || next[10]));
     [previous,next]=[next,previous];
+  }
+
+  function encodeViews(encoder,relight){
+    optics[2]=mirror?.encode(encoder,buffer,relight,dirty)?1:0;
+    const wavesChanged=dirty || optics[1]!==uploaded[1] || optics[0]!==uploaded[0];
+    if(!optics.every((v,i)=>v===uploaded[i])){
+      device.queue.writeBuffer(buffer,BYTES,optics);
+      uploaded.set(optics);
+    }
+    if(!wavesChanged || !optics[0] || previous[5]<=0)return;
+    if(!focus){
+      const shader=device.createShaderModule({label:'F3D refracted sunlight',code:focusShader});
+      const add={operation:'add',srcFactor:'one',dstFactor:'one'};
+      focus=device.createRenderPipeline({layout:'auto',primitive:{topology:'triangle-strip'},vertex:{module:shader,entryPoint:'focus'},
+        fragment:{module:shader,entryPoint:'energy',targets:[{format:'r16float',blend:{color:add,alpha:add}}]}});
+      focusGroup=device.createBindGroup({layout:focus.getBindGroupLayout(0),entries:[{binding:0,resource:{buffer}}]});
+    }
+    const pass=encoder.beginRenderPass({label:'F3D water caustics',colorAttachments:[
+      {view:flux,loadOp:'clear',clearValue:[0,0,0,0],storeOp:'store'}]});
+    pass.setPipeline(focus);
+    pass.setBindGroup(0,focusGroup);
+    pass.draw(STRIP*WATER_GRID);
+    pass.end();
+    waterFrames++;
   }
 
   function encode(encoder) {
     const relight=dirty||lampDirty;
-    if(!relight && (samples>=budget || !count)){mirror?.encode(encoder,buffer,false);return;}
+    if(!relight && (samples>=budget || !count)){encodeViews(encoder,false);return;}
     const accumulate=samples<budget;
     previous[1]=accumulate?samples:-1;
     previous[15]=Number(relight);
@@ -1090,21 +1425,28 @@ export function createSurfaceLight(device,{glossy=false,glazing=false}={}) {
       if(accumulate)samples+=RAYS;
       frames++;
     }
-    mirror?.encode(encoder,buffer,relight);
+    encodeViews(encoder,relight);
     dirty=lampDirty=false;
   }
   return {
-    update, encode, glazing, fragment:group=>fragment(group,mirror,glazing), chart:object=>ids.get(object)??-1,
+    update, encode, glazing, waterPlane:water?waterPlane:null,
+    fragment:group=>fragment(group,glossy,glazing,water,propShadows), chart:object=>ids.get(object)??-1,
+    acceptsHidden:mirror?o=>count>0 && !ids.has(o) && isRoomProp(o):null,
     get patches(){return patchCount?patches:null;},
     collect:mirror?(cmd,o,g,world,rgba)=>{if(!ids.has(o))mirror.collect(cmd,o,g,world,rgba);}:null,
     layouts:[{binding:12,visibility:2,buffer:{type:'read-only-storage',minBindingSize:bufferBytes}},
-      ...(mirror?[{binding:13,visibility:2,texture:{}},{binding:14,visibility:2,sampler:{}}]:[])],
-    bytes:bufferBytes+(mirror?.bytes??0),
+      ...(glossy?[{binding:13,visibility:2,texture:{}},{binding:14,visibility:2,sampler:{}}]:[]),
+      ...(propShadows?[{binding:15,visibility:2,texture:{sampleType:'depth'}},
+        {binding:17,visibility:2,sampler:{type:'comparison'}}]:[]),
+      ...(water?[{binding:16,visibility:2,texture:{}}]:[])],
+    bytes:bufferBytes+(mirror?.bytes??0)+(water?ATLAS*ATLAS*2:0),
     allocate(remember) {
       buffer=remember(device.createBuffer({label:'F3D room lightmaps',size:bufferBytes,usage:128|8|4}),bufferBytes);
-      return [{binding:12,resource:{buffer}},...(mirror?.allocate(remember)??[])];
+      if(water)flux=remember(device.createTexture({label:'F3D pool light',format:'r16float',
+        size:[ATLAS,ATLAS],usage:16|4|1}),ATLAS*ATLAS*2).createView();
+      return [{binding:12,resource:{buffer}},...(mirror?.allocate(remember)??[]),...(water?[{binding:16,resource:flux}]:[])];
     },
     get diagnostics(){return {charts:count,samples,budget:buffer?budget:0,frames,uploads,bytes:buffer?this.bytes:0,
-      probes:buffer&&count?64:0,reflectionLobes:samples?384:0,pointPatches:patchCount,beamUpdates,sunUpdates,mirror:mirror?.stats??null};},
+      probes:buffer&&count?64:0,reflectionLobes:samples?384:0,pointPatches:patchCount,beamUpdates,sunUpdates,waterFrames,wakeCount,mirror:mirror?.stats??null};},
   };
 }
