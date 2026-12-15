@@ -250,9 +250,11 @@ fn main(
       cursor += 3u;
     } else if (nin == 3u) {
       let o0 = outside_idx[0];
-      let v0 = interp_edge(c_pos[o0], c_fg[o0], c_pos[inside_idx[0]], c_fg[inside_idx[0]]);
-      let v1 = interp_edge(c_pos[o0], c_fg[o0], c_pos[inside_idx[2]], c_fg[inside_idx[2]]);
-      let v2 = interp_edge(c_pos[o0], c_fg[o0], c_pos[inside_idx[1]], c_fg[inside_idx[1]]);
+      // Every tetrahedron must evaluate a shared edge inside-to-outside.
+      // Reversing the operands can round the same intersection differently.
+      let v0 = interp_edge(c_pos[inside_idx[0]], c_fg[inside_idx[0]], c_pos[o0], c_fg[o0]);
+      let v1 = interp_edge(c_pos[inside_idx[2]], c_fg[inside_idx[2]], c_pos[o0], c_fg[o0]);
+      let v2 = interp_edge(c_pos[inside_idx[1]], c_fg[inside_idx[1]], c_pos[o0], c_fg[o0]);
       write_tri(cursor, v0, v1, v2);
       cursor += 3u;
     } else if (nin == 2u) {

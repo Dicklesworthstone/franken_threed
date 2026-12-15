@@ -7,8 +7,8 @@ import {
 } from './gpu_marching_cubes_compute.mjs';
 import {launchChromeWebGpuSession} from '../../tests/e2e/webgpu_renderer/chrome_gpu_verify.mjs';
 
-test('H2 Zero-Upload GPU Compute Marching Cubes emits watertight triangles & exact DrawIndirectArgs on real Apple Metal-3 GPU', async () => {
-  const session = await launchChromeWebGpuSession();
+test('H2 WebGPU emits a closed metaball surface and bounded indirect draws on hardware', async () => {
+  const session = await launchChromeWebGpuSession({requireHardware: true});
   try {
     const val = await session.verifyWgslModules([
       {name: 'mc_scalar_field', code: MC_SCALAR_FIELD_WGSL, computeEntryPoints: ['main']},
@@ -83,7 +83,7 @@ test('H2 Zero-Upload GPU Compute Marching Cubes emits watertight triangles & exa
           ],
         });
 
-        async function runFrame(ballsArr) {
+        async function runFrame(ballsArr, checkClosed = false) {
           device.queue.writeBuffer(ballsB, 0, new Float32Array(ballsArr));
           device.queue.writeBuffer(indB, 0, new Uint32Array([0, 1, 0, 0]));
           const enc = device.createCommandEncoder();
@@ -121,14 +121,34 @@ test('H2 Zero-Upload GPU Compute Marching Cubes emits watertight triangles & exa
             const nz = fv[a + 6] + fv[b + 6] + fv[c + 6];
             if (fx * nx + fy * ny + fz * nz < -1e-6) backfacingTris++;
           }
+          // For the enclosed surface every directed edge must have exactly
+          // one opposite. Compare emitted f32 values without welding cracks.
+          let unmatched = 0;
+          if (checkClosed) {
+            const edges = new Map();
+            const point = i => [fv[i], fv[i + 1], fv[i + 2]].join(',');
+            for (let i = 0; i + 2 < count; i += 3) {
+              const triangle = [point(i * 8), point(i * 8 + 8), point(i * 8 + 16)];
+              for (let j = 0; j < 3; j++) {
+                const a = triangle[j], b = triangle[(j + 1) % 3];
+                const key = a < b ? a + '/' + b : b + '/' + a;
+                const uses = edges.get(key) ?? [0, 0];
+                uses[a < b ? 0 : 1]++;
+                edges.set(key, uses);
+              }
+            }
+            for (const [ab, ba] of edges.values()) if (ab !== 1 || ba !== 1) unmatched++;
+          }
           readInd.unmap(); readVerts.unmap();
-          return { ind, meanX: count > 0 ? sumX / count : 0, maxNormErr, outOfBounds, nanCount, backfacingTris };
+          return { ind, meanX: count > 0 ? sumX / count : 0, maxNormErr, outOfBounds, nanCount, backfacingTris, unmatched };
         }
 
-        const f0 = await runFrame(p.ballsFrame0);
+        const f0 = await runFrame(p.ballsFrame0, true);
         const f1 = await runFrame(p.ballsFrame1);
+        device.queue.writeBuffer(uB, 8, new Uint32Array([11]));
+        const limited = await runFrame(p.ballsFrame0);
         for (const b of [uB, ballsB, fieldB, indB, vertsB, readInd, readVerts]) b.destroy();
-        return { f0, f1 };
+        return { f0, f1, limited };
       }`,
       {
         gridDim,
@@ -147,6 +167,8 @@ test('H2 Zero-Upload GPU Compute Marching Cubes emits watertight triangles & exa
     // 1. Valid DrawIndirectArgs: non-zero multiple of 3 vertices, instanceCount = 1, firstVertex = 0, firstInstance = 0
     assert.ok(f0.ind[0] >= 300 && f0.ind[0] % 3 === 0, `unexpected frame 0 vertex count: ${f0.ind[0]}`);
     assert.deepEqual(f0.ind.slice(1), [1, 0, 0]);
+    assert.deepEqual(gpuRes.result.limited.ind, [9, 1, 0, 0], 'capacity must round down to whole triangles');
+    assert.equal(f0.unmatched, 0, 'open, duplicate or inconsistently oriented edges on the enclosed surface');
     assert.equal(f0.nanCount, 0);
     assert.equal(f0.outOfBounds, 0);
     assert.equal(f0.backfacingTris, 0, 'all emitted Marching Tetrahedra triangles must have consistent outward CCW winding');
@@ -154,6 +176,10 @@ test('H2 Zero-Upload GPU Compute Marching Cubes emits watertight triangles & exa
 
     // 2. Moving metaballs shifts generated isosurface centroid cleanly with zero CPU vertex upload!
     assert.ok(f1.ind[0] >= 300 && f1.ind[0] % 3 === 0);
+    assert.ok(f0.ind[0] <= maxVertices && f1.ind[0] <= maxVertices);
+    assert.deepEqual(f1.ind.slice(1), [1, 0, 0]);
+    assert.equal(f1.outOfBounds, 0);
+    assert.ok(f1.maxNormErr < 1e-4);
     assert.equal(f1.nanCount, 0);
     assert.equal(f1.backfacingTris, 0, 'frame 1 emitted triangles must preserve outward CCW winding');
     assert.ok(f1.meanX > f0.meanX + 0.25, `expected shifted metaballs meanX (${f1.meanX}) > frame 0 (${f0.meanX}) + 0.25`);
