@@ -37,6 +37,8 @@ function runScenario1(useBatch) {
   const maxPoly = 100000;
   const mat = new THREE.MeshPhongMaterial({ flatShading: false });
   const refMc = new MarchingCubes(res, mat, true, true, maxPoly);
+  const names = ["position", "normal", "uv", "color"];
+  const original = names.map(name => refMc.geometry.getAttribute(name).array);
   refMc.isolation = 80;
   refMc.reset();
 
@@ -92,23 +94,20 @@ function runScenario1(useBatch) {
   wasmMc.addPlaneZ(2, 12);
   const wasmCount = wasmMc.update(false);
 
-  // Copy into JS-owned preallocated Float32Arrays (preserving TypedArray identity ===!)
-  const hostPos = new Float32Array(maxPoly * 9);
-  const hostNorm = new Float32Array(maxPoly * 9);
-  const hostUv = new Float32Array(maxPoly * 6);
-  const hostCol = new Float32Array(maxPoly * 9);
-  const posRef = hostPos;
-  const normRef = hostNorm;
-  const uvRef = hostUv;
-  const colRef = hostCol;
-
-  wasmMc.copyActivePositions(hostPos);
-  wasmMc.copyActiveNormals(hostNorm);
-  wasmMc.copyActiveUvs(hostUv);
-  wasmMc.copyActiveColors(hostCol);
-
-  const identityPreserved =
-    hostPos === posRef && hostNorm === normRef && hostUv === uvRef && hostCol === colRef;
+  // The reference must keep its public arrays through reset/update. Copy
+  // independently into a second addon's buffers so a stale binding is visible.
+  const host = new MarchingCubes(res, mat, true, true, maxPoly);
+  const copied = [
+    wasmMc.copyActivePositions(host.positionArray),
+    wasmMc.copyActiveNormals(host.normalArray),
+    wasmMc.copyActiveUvs(host.uvArray),
+    wasmMc.copyActiveColors(host.colorArray),
+  ];
+  const arrays = names.map(name => host.geometry.getAttribute(name).array);
+  const [hostPos, hostNorm, hostUv, hostCol] = arrays;
+  const identityPreserved = names.every((name, i) =>
+    original[i] === refMc.geometry.getAttribute(name).array && original[i] === refMc[name + "Array"] &&
+    arrays[i] === host[name + "Array"] && copied[i] === wasmCount * (name === "uv" ? 2 : 3));
 
   const refPosHash = fnv1a64Float32(refMc.positionArray, refMc.count * 3);
   const wasmPosHash = fnv1a64Float32(hostPos, wasmCount * 3);
@@ -123,7 +122,7 @@ function runScenario1(useBatch) {
 
   const passed =
     identityPreserved &&
-    wasmCount === refMc.count &&
+    wasmCount > 0 && wasmCount === refMc.count &&
     wasmPosHash === refPosHash &&
     wasmNormHash === refNormHash &&
     wasmUvHash === refUvHash &&
@@ -141,6 +140,71 @@ function runScenario1(useBatch) {
     bitExactCol: wasmColHash === refColHash,
     posHash: wasmPosHash,
   };
+}
+
+// Two disjoint octahedra, one group per triangle. Use r186's renderer to
+// observe material selection after a real browser Wasm -> attribute copy.
+function runMaterialGroups() {
+  const materials = [0xff0000, 0x0000ff].map(color =>
+    new THREE.MeshBasicMaterial({ color, side: THREE.DoubleSide }));
+  const mesh = new MarchingCubes(12, materials, false, false, 32);
+  const wasm = new F3dMarchingCubes(12, false, false, 32);
+  const renderer = new THREE.WebGLRenderer();
+  const target = new THREE.WebGLRenderTarget(96, 48);
+  try {
+    const scene = new THREE.Scene();
+    scene.add(mesh);
+    const camera = new THREE.OrthographicCamera(-1, 1, 0.5, -0.5, 0.1, 10);
+    camera.position.z = 3;
+    const pos = mesh.geometry.getAttribute("position");
+    for (const x of [3, 9]) {
+      mesh.setCell(x, 6, 6, 160);
+      wasm.setCell(x, 6, 6, 160);
+    }
+    mesh.update();
+    const wasmCount = wasm.update(false);
+    const expected = fnv1a64Float32(pos.array, mesh.count * 3);
+    pos.array.fill(NaN);
+    const copied = wasm.copyActivePositions(mesh.positionArray);
+    pos.needsUpdate = true;
+    for (let first = 0; first < wasmCount; first += 3)
+      mesh.geometry.addGroup(first, 3, pos.getX(first) < 0 ? 0 : 1);
+    renderer.setRenderTarget(target);
+    const submitted = new Set();
+    mesh.onBeforeRender = (_renderer, _scene, _camera, geometry, material, group) => {
+      if (geometry !== mesh.geometry || materials[group.materialIndex] !== material ||
+          group.count !== 3 || submitted.has(group)) throw Error("Wrong triangle group");
+      submitted.add(group);
+    };
+    function sample() {
+      submitted.clear();
+      renderer.render(scene, camera);
+      for (const group of mesh.geometry.groups)
+        if (submitted.has(group) !== materials[group.materialIndex].visible)
+          throw Error("Triangle visibility mismatch at vertex " + group.start);
+      const pixels = new Uint8Array(8);
+      renderer.readRenderTargetPixels(target, 24, 24, 1, 1, pixels.subarray(0, 4));
+      renderer.readRenderTargetPixels(target, 72, 24, 1, 1, pixels.subarray(4));
+      return [...pixels.slice(0, 3), ...pixels.slice(4, 7)];
+    }
+    const both = sample();
+    materials[1].visible = false;
+    const hidden = sample();
+    materials[1].visible = true;
+    const restored = sample();
+    const passed = wasmCount === 48 && mesh.count === wasmCount && copied === 3 * wasmCount &&
+      pos === mesh.geometry.getAttribute("position") && pos.array === mesh.positionArray &&
+      fnv1a64Float32(pos.array, copied) === expected && mesh.geometry.groups.length === 16 &&
+      both.join() === "255,0,0,0,0,255" && hidden.join() === "255,0,0,0,0,0" &&
+      restored.join() === both.join();
+    return { name: "per_triangle_material_groups_webgl", passed, wasmCount, both, hidden, restored };
+  } finally {
+    wasm.free();
+    mesh.geometry.dispose();
+    materials.forEach(material => material.dispose());
+    target.dispose();
+    renderer.dispose();
+  }
 }
 
 function runScenario2FlatBlurSetCell() {
@@ -188,7 +252,7 @@ function runScenario2FlatBlurSetCell() {
 
   return {
     name: "res40_flat_blur_negball_setcell",
-    passed: wasmCount === refMc.count && posEq && normEq && colEq && cellEq,
+    passed: wasmCount > 0 && wasmCount === refMc.count && posEq && normEq && colEq && cellEq,
     refCount: refMc.count,
     wasmCount,
     bitExactPos: posEq,
@@ -243,7 +307,7 @@ function runScenario3MultiFrameReinit() {
 
   return {
     name: "res56_uv_reinit_reset_second_frame",
-    passed: wasmCount === refMc.count && posEq && normEq && uvEq && residencyOk,
+    passed: wasmCount > 0 && wasmCount === refMc.count && posEq && normEq && uvEq && residencyOk,
     refCount: refMc.count,
     wasmCount,
     bitExactPos: posEq,
@@ -353,11 +417,12 @@ async function main() {
     report.checks.push(runScenario1(true));
     report.checks.push(runScenario2FlatBlurSetCell());
     report.checks.push(runScenario3MultiFrameReinit());
+    report.checks.push(runMaterialGroups());
     report.diagnostic = runDiagnosticTimingOnly();
     report.passed =
-      report.checks.length === 4 &&
+      report.checks.length === 5 &&
       report.checks.every((c) => c.passed) &&
-      report.diagnostic.verts_identical;
+      report.diagnostic.ref_total_verts > 0 && report.diagnostic.verts_identical;
   } catch (err) {
     report.error = String(err && err.stack ? err.stack : err);
     report.passed = false;
