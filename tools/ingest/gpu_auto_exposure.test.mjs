@@ -42,6 +42,7 @@ test('Punchy keeps shadow detail without lifting black or clipping bright red ea
 });
 
 test('studio and cinematic meter HDR while parity keeps the original output shader', () => {
+  assert.equal(AUTO_EXPOSURE_VISUAL_PRESET_POLICY.optInOnly, false);
   assert.equal(AUTO_EXPOSURE_VISUAL_PRESET_POLICY.isParity, false);
   assert.equal(AUTO_EXPOSURE_VISUAL_PRESET_POLICY.allowParityBenchmarkClaim, false);
   assert.equal(resolveVisualPreset('parity').exposure.auto, false);
@@ -263,6 +264,58 @@ test('forward exposure meters visible color independent of canvas coverage', asy
     assert.ok(result.values[0]<0.5);
     assert.equal(result.values[0],result.values[1]);
     assert.equal(result.values[2],1);
+  }finally{await session.close();}
+});
+
+test('compact highlight protection limits saturated HDR boosts without dimming neutral scenes or chasing glints', async () => {
+  const session=await launchChromeWebGpuSession();
+  const url=text=>'data:text/javascript;base64,'+Buffer.from(text).toString('base64');
+  const source=file=>readFileSync(new URL(file,import.meta.url),'utf8');
+  const moduleUrl=url(source('./gpu_auto_exposure.mjs').replace('./gpu_visual_bindings.mjs',url(source('./gpu_visual_bindings.mjs'))));
+  try{
+    const result=await session.evaluate(`(async()=>{
+      const {createGpuAutoExposure}=await import("${moduleUrl}");
+      const {device,uncapturedErrors}=await window.__f3dGpuVerify.ensureDevice();
+      const meter=await createGpuAutoExposure(device,{compactMeter:true,premultiplied:true,maxExposure:3,highlightCap:true});
+      const input=device.createTexture({format:'rgba16float',size:[256,1],usage:6});
+      const read=device.createBuffer({size:16,usage:9});
+      // Linear half floats. A dim surface at 1/32 with a red highlight at white.
+      const dark=[0x2800,0x2800,0x2800,0x3c00], red=[0x3c00,0,0,0x3c00];
+      async function expose(count,color=red,opts={}){
+        const row=new Uint16Array(1024);
+        for(let i=0;i<256;i++)row.set(i<count?color:dark,i*4);
+        device.queue.writeTexture({texture:input},row,{},[256,1]);
+        const enc=device.createCommandEncoder();
+        const {passesDispatched}=meter.dispatchTexture(enc,input,{reset:true,...opts});
+        if(passesDispatched!==2)throw Error('unexpected extra pass');
+        enc.copyBufferToBuffer(meter.stateBuffer,0,read,0,16);
+        device.queue.submit([enc.finish()]);
+        await read.mapAsync(1);
+        const state=Array.from(new Float32Array(read.getMappedRange()));
+        read.unmap();
+        return state;
+      }
+      const plain=await expose(16,red,{highlightCap:false}), protectedRed=await expose(16);
+      const sweep=[];
+      for(let n=0;n<=12;n++)sweep.push((await expose(n))[0]);
+      const blue=await expose(16,[0,0,0x4200,0x3c00]), hidden=await expose(16,[0x4200,0,0,0]);
+      const neutral=await expose(16,[0x3c00,0x3c00,0x3c00,0x3c00]);
+      const dim=await expose(16,[0x3800,0,0,0x3c00]);
+      meter.dispose();input.destroy();read.destroy();
+      return {plain,protectedRed,blue,hidden,neutral,dim,sweep,uncapturedErrors};
+    })()`);
+    assert.deepEqual(result.uncapturedErrors,[]);
+    const {plain,protectedRed,blue,hidden,neutral,dim,sweep}=result;
+    assert.deepEqual(protectedRed.slice(1),plain.slice(1),'luminance, EV and active coverage stay unchanged');
+    assert.equal(plain[0],3);
+    assert.equal(protectedRed[0],1);
+    assert.equal(blue[0],1);
+    // Neutral 1.0 already reaches the existing 2.8 luminance shoulder,
+    // at the nearest of 255 non-black bins over [-8,4] stops.
+    const whiteBin=-8+Math.round(8/12*254)*12/254;
+    assert.ok(Math.abs(neutral[0]-2.8/2**whiteBin)<1e-4);
+    assert.deepEqual([hidden[0],dim[0],sweep[0],sweep[1]],[3,3,3,3]);
+    assert.ok(sweep.every((v,i)=>!i || (v<=sweep[i-1] && Math.log2(sweep[i-1]/v)<0.3)));
   }finally{await session.close();}
 });
 

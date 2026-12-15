@@ -1,21 +1,20 @@
 /**
- * OPT-IN (`--visual-preset studio|cinematic`, `isParity: false`) Compute 256-Bin
- * Log-Luminance Histogram Auto-Exposure & Temporal Eye Adaptation.
+ * Compute 256-bin log-luminance auto-exposure and temporal eye adaptation.
+ * Eligible browser builds use forward Studio by default. Parity bypasses it.
  *
- * Zero CPU readbacks: Pass 1 accumulates a tile-shared 256-bin log2-luminance
+ * Pass 1 accumulates a tile-shared 256-bin log2-luminance
  * histogram directly from the linear HDR frame; Pass 2 trims bottom/top outlier
  * percentiles, computes target EV100 exposure, exponentially adapts over dt,
  * clears the histogram for the next frame, and writes `vec4(exposure, avgLuma, ev100, activePixels)`
  * into a GPU-resident storage buffer read directly by the tone-mapping pass.
  *
- * Honesty note: strictly opt-in under non-parity visual presets; never active
- * under `--visual-preset parity`.
+ * The optional convergence probe reads back state outside this GPU path.
  */
 
 import {createVisualUniformSlots} from './gpu_visual_bindings.mjs';
 
 export const AUTO_EXPOSURE_VISUAL_PRESET_POLICY = Object.freeze({
-  optInOnly: true,
+  optInOnly: false,
   isParity: false,
   allowParityBenchmarkClaim: false,
   presets: Object.freeze(['studio', 'cinematic']),
@@ -124,6 +123,7 @@ export function packAutoExposureUniforms({
   centerWeighted = false,
   highlightCap = false,
   extractGlare = false,
+  compactHighlights = false,
 } = {}) {
   if (!Number.isSafeInteger(width) || width < 1 || !Number.isSafeInteger(height) || height < 1) {
     throw new RangeError('Auto-exposure width and height must be positive integers');
@@ -146,11 +146,11 @@ export function packAutoExposureUniforms({
   f32[6] = Math.max(0.01, Math.min(2.0, keyValue));
   f32[7] = Math.max(0.0, Math.min(1.0, Number.isFinite(deltaTime) ? deltaTime : 1 / 60));
 
-  // flags: bit0=reset, bit1=centerWeighted, bit2=highlightCap, bit3=extractGlare, then the two percentiles
+  // Bits 0..4 select reset, center weighting, highlight cap, glare and compact color metering.
   const loByte = Math.round(lo * 255) & 0xff;
   const hiByte = Math.round(hi * 255) & 0xff;
   u32[2] = ((reset ? 1 : 0) | (centerWeighted ? 2 : 0) | (highlightCap ? 4 : 0) |
-    (extractGlare ? 8 : 0) | (loByte << 8) | (hiByte << 16)) >>> 0;
+    (extractGlare ? 8 : 0) | (compactHighlights ? 16 : 0) | (loByte << 8) | (hiByte << 16)) >>> 0;
 
   f32[8] = Math.max(0.05, minExposure);
   f32[9] = Math.max(f32[8], maxExposure);
@@ -163,7 +163,7 @@ const AUTO_EXPOSURE_PARAMS_WGSL = /* wgsl */ `
 struct AutoExposureParams {
   width: u32,
   height: u32,
-  flags: u32,        // bit0=reset, bit1=centerWeighted, bit2=highlightCap, bit3=extractGlare, bits8..15=lo*255, bits16..23=hi*255
+  flags: u32,        // bits 0..4 as above, bits8..15=lo*255, bits16..23=hi*255
   min_log_lum: f32,
   log_range: f32,
   inv_log_lum_range: f32,
@@ -260,7 +260,23 @@ fn main(
     let rgb = ${premultiplied ? 'pixel.rgb / max(pixel.a, 0.001)' : 'pixel.rgb'};
     let bin = f3d_luma_to_bin(rgb, params.min_log_lum, params.inv_log_lum_range);
     let w = select(1u, f3d_radial_weight(gid.xy, params.width, params.height), (params.flags & 2u) != 0u);
-    atomicAdd(&local_hist[bin], ${premultiplied ? 'u32(round(f32(w) * clamp(pixel.a,0.0,1.0) * 16.0))' : 'w'});
+    let weight = ${premultiplied ? 'u32(round(f32(w) * clamp(pixel.a,0.0,1.0) * 16.0))' : 'w'};
+    ${compact ? `
+    // Adaptation excludes black from all ranks. Reuse that slot to count
+    // chromatic highlights that Rec.709 luminance alone underweights.
+    // Even at full coverage 256*144*4*16*256 fits in a u32.
+    if (bin != 0u) {
+      atomicAdd(&local_hist[bin], weight);
+      if ((params.flags & 16u) != 0u && params.max_exposure > 1.0) {
+        let c = clamp(rgb, vec3f(0), vec3f(65504));
+        let chroma = max(c.r,max(c.g,c.b)) - min(c.r,min(c.g,c.b));
+        // Ramp over the last stop of channel separation before linear white.
+        // Leave dim colors alone even when most of the frame is saturated.
+        let risk = smoothstep(max(0.5, 1.0 / params.max_exposure), 1.0, chroma);
+        let count = u32(round(256.0 * f32(weight) * risk));
+        if (count > 0u) { atomicAdd(&local_hist[0], count); }
+      }
+    }` : 'atomicAdd(&local_hist[bin], weight);'}
   }
   workgroupBarrier();
 
@@ -403,6 +419,13 @@ fn main(@builtin(local_invocation_index) lidx: u32) {
   if (protect) {
     let highlight_ev = highlight_sum / (bright_hi - bright_lo);
     raw_target_exp = min(raw_target_exp, exp2(shoulder - highlight_ev));
+    // Close only the additional boost over the same 0.5%..4% coverage
+    // band as the luminance guard. A single glint leaves exposure alone.
+    if ((params.flags & 16u) != 0u && bin_counts[0] > 0u) {
+      let coverage = f32(bin_counts[0]) / (256.0 * f32(total_active));
+      let boost = 1.0 - smoothstep(0.005, 0.04, coverage);
+      raw_target_exp = min(raw_target_exp, exp2(boost * log2(params.max_exposure)));
+    }
   }
   let target_exp = clamp(raw_target_exp, params.min_exposure, params.max_exposure);
   let rate = select(params.speed_down, params.speed_up, target_exp >= prev_exp);
@@ -745,6 +768,7 @@ export async function createGpuAutoExposure(device, {
         centerWeighted: cw,
         highlightCap: hc,
         extractGlare,
+        compactHighlights: compact && pipeline === histTexPipe && hc,
       }),
     );
     if (input !== slot.input || pipeline !== slot.pipeline || bloom !== slot.bloom) {
