@@ -88,7 +88,15 @@ test('ShaderMaterial sources follow r186 WebGLProgram: version, precision, defin
     '#define SHADER_TYPE RawShaderMaterial\n#define SHADER_NAME \n#define A 1\nvoid main(){}');
   // Wireframe draws the same program over an edge index (the caller's lines topology).
   assert.equal(threeProgramSources(T, shader({wireframe: true}), mesh, state).fragment, threeProgramSources(T, shader(), mesh, state).fragment);
-  assert.throws(() => threeProgramSources(T, shader({stencilWrite: true}), mesh, state), {code: 'THREE_PROGRAM_MATERIAL'});
+  // Stencil selection belongs to the raster pipeline, outside shader assembly.
+  const stencil = shader({stencilWrite: true, stencilFunc: T.EqualStencilFunc, stencilRef: 7});
+  assert.equal(threeProgramSources(T, stencil, mesh, state).key, threeProgramSources(T, shader(), mesh, state).key);
+  const raster = threeProgramRaster(T, stencil);
+  assert.equal(raster.stencil.front.compare, 'equal');
+  assert.equal(raster.stencil.back.compare, 'equal');
+  assert.equal(raster.stencilReference, 7);
+  stencil.stencilFunc = -1;
+  assert.throws(() => threeProgramRaster(T, stencil), {code: 'THREE_PROGRAM_MATERIAL'});
 });
 
 test('production material assembly preserves raw ESSL1 version branches and the r186 ESSL3 conversion', () => {
