@@ -634,11 +634,11 @@ export function captureVisualCameraHistory(camera, identity, pm, mw, previous, n
   }
   fovYRadians = Math.max(0.05, Math.min(Math.PI - 0.05, fovYRadians));
   const orthoScale = orthographic ? lens : 0;
-  // Five world units can be a single orbit step in a large scene. For
-  // exposure, estimate a half-frame of travel at the logarithmic midpoint
-  // of the clip range. Orthographic view height is independent of depth.
-  // Preserve the existing TAA threshold and fallback for partial cameras.
-  const useLens = forwardMeter && lens > 0 &&
+  // Five world units can be a single orbit step in a large scene. Estimate
+  // half a frame of travel at the logarithmic midpoint of the clip range.
+  // Orthographic view height is independent of depth. Partial cameras
+  // without a usable projection retain the five-unit fallback.
+  const useLens = lens > 0 &&
     (orthographic || (rawNear > 0 && rawFar > rawNear && Number.isFinite(rawFar)));
   const jumpSquared = useLens ? (orthographic ? 1 : rawNear * rawFar) : 25;
   const cut = !previous?.initialized || previous.camera !== identity ||

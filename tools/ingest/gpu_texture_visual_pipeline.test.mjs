@@ -749,7 +749,12 @@ test('F3D-VQ2.1 regressions on live Apple Metal-3 GPU: TSR unjitter cancels +j s
         const resolvedX8 = f16ToF32(tsrRaw[row8 + 8 * 4]); // I_true(8) = 0.5 (old inverted bug yielded 0.375!)
         const expectedX8 = trueAt(8);
         readTsr.unmap();
-        // Both rows see the same current color and zero-initialized history.
+        // A glint moved left by one pixel. A bright neighbor keeps the old
+        // glint inside the variance bounds even on newly exposed black.
+        const glint = new Uint16Array([1, 0, 0, 1].map(f32ToF16));
+        device.queue.writeTexture({texture: curTex, origin: [2, 3]}, glint, {}, [1, 1]);
+        device.queue.writeTexture({texture: histTex, origin: [3, 3]}, glint, {}, [1, 1]);
+        // Both center rows see the same current color and zero-initialized history.
         // Only the center pixel on the first row rejects that history.
         const mask = new Uint8Array(W * H);
         mask[8 * W + 8] = 255;
@@ -763,6 +768,7 @@ test('F3D-VQ2.1 regressions on live Apple Metal-3 GPU: TSR unjitter cancels +j s
         device.queue.submit([enc.finish()]);
         await readTsr.mapAsync(GPUMapMode.READ);
         const pixels = new Uint16Array(readTsr.getMappedRange());
+        const trail = f16ToF32(pixels[3 * 128 + 3 * 4]);
         const reactive = f16ToF32(pixels[row8 + 8 * 4]), retained = f16ToF32(pixels[row8 + 128 + 8 * 4]);
         readTsr.unmap();
         for (const r of [curTex, histTex, maskTex, velTex, resTex, uTsr, readTsr]) r.destroy();
@@ -939,7 +945,7 @@ test('F3D-VQ2.1 regressions on live Apple Metal-3 GPU: TSR unjitter cancels +j s
         pipe.dispose();
         for (const r of [s32.cTex, s32.dTex, s32.outT, s48.cTex, s48.dTex, s48.outT, readVel]) r.destroy();
         return {
-          resolvedX8, expectedX8, reactive, retained,
+          resolvedX8, expectedX8, reactive, retained, trail,
           ldrCol7, ldrCol8, hdrCol7, hdrCol8,
           maxAbsVel,
           zLogWebGpu, zLogWebGl,
@@ -964,6 +970,7 @@ test('F3D-VQ2.1 regressions on live Apple Metal-3 GPU: TSR unjitter cancels +j s
     assert.equal(r.valErr, null, `WebGPU validation error: ${r.valErr}`);
     // 1. Exact unjitter cancellation (error < 0.01; old inverted bug was off by 0.125!)
     assert.equal(r.reactive, r.resolvedX8);
+    assert.equal(r.trail, 0, 'a displaced highlight must not persist on exposed black');
     assert.ok(r.retained < r.reactive, 'unmasked pixel should still receive history');
     assert.ok(Math.abs(r.resolvedX8 - r.expectedX8) < 0.01,
       `TSR unjitter must recover I_true(8)=${r.expectedX8}, got ${r.resolvedX8}`);

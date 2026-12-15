@@ -1425,7 +1425,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let cur_tm = tonemap_weight(cur);
   let speed = length(vel * out_dim);
   let alpha = clamp(mix(tp.blend_min, tp.blend_max, clamp(speed * 0.125, 0.0, 1.0)), 0.02, 0.95);
-  let blended = untonemap_weight(mix(hist_clamped, cur_tm, alpha));
+  // A moving glint can stay inside the neighborhood box after it leaves
+  // this pixel. Fade history out on strong local disagreement. Compare
+  // channels so a saturated highlight cannot hide behind low luminance.
+  let peak = max(hist_clamped, cur_tm);
+  let scale = max(0.002, max(peak.r, max(peak.g, peak.b)));
+  let delta = abs(hist_clamped - cur_tm);
+  let reject = smoothstep(0.4 * scale, 0.8 * scale, max(delta.r, max(delta.g, delta.b)));
+  let blended = untonemap_weight(mix(hist_clamped, cur_tm, mix(alpha, 1.0, reject)));
   textureStore(resolved_out, out_coord, vec4<f32>(clamp(blended, vec3<f32>(0.0), vec3<f32>(65504.0)), cur_rgba.a));
 }
 `;

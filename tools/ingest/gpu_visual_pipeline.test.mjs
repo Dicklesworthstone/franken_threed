@@ -1842,6 +1842,23 @@ test('extractVisualCameraAndLightParams extracts exact Perspective/Ortho project
   assert.ok(mPan.prevClipFromCurView instanceof Float32Array && mPan.prevClipFromCurView.length === 16);
   assert.ok(Math.abs(mPan.prevClipFromCurView[12] - 0.5) < 1e-6);
 
+  // In a large scene the old five-unit cutoff discarded every orbit step.
+  camMove.near = 1;
+  camMove.far = 10000;
+  const move = x => {
+    camMove.matrixWorld.elements[12] = x;
+    camMove.matrixWorldInverse.elements[12] = -x;
+    return extractVisualCameraAndLightParams({camera: camMove}, mState);
+  };
+  assert.equal(move(0).resetHistory, true, 'clip range changed');
+  const orbit = move(9.5);
+  assert.equal(orbit.resetHistory, false);
+  assert.equal(orbit.prevClipFromCurView[12], 9.5);
+  const jump = move(590);
+  assert.equal(jump.resetHistory, true);
+  assert.equal(jump.prevClipFromCurView, null, 'a cut discards prior color coordinates');
+  assert.equal(move(599.5).prevClipFromCurView[12], 9.5, 'reprojects from the new shot');
+
   // Asymmetric orthographic camera extracts exact projScaleX/Y and projOffsetX/Y without mutating projectionMatrix
   const asymOrtho = {
     isOrthographicCamera: true,

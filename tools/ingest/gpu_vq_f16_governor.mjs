@@ -380,7 +380,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let cur_tm = tonemap_weight_h(cur);
   let speed = length(vel * out_dim);
   let alpha = f16(clamp(mix(tp.blend_min, tp.blend_max, clamp(speed * 0.125, 0.0, 1.0)), 0.02, 0.95));
-  let blended = untonemap_weight_h(mix(hist_clamped, cur_tm, alpha));
+  // Match the f32 resolve's local rejection of displaced highlights.
+  let peak = max(hist_clamped, cur_tm);
+  let scale = max(0.002h, max(peak.r, max(peak.g, peak.b)));
+  let delta = abs(hist_clamped - cur_tm);
+  let reject = smoothstep(0.4h * scale, 0.8h * scale, max(delta.r, max(delta.g, delta.b)));
+  let blended = untonemap_weight_h(mix(hist_clamped, cur_tm, mix(alpha, 1.0h, reject)));
   textureStore(resolved_out, out_coord, vec4<f32>(clamp(vec3<f32>(blended), vec3<f32>(0.0), vec3<f32>(65504.0)), cur_rgba.a));
 }
 `;
