@@ -47,6 +47,18 @@ as a **target or a budget**, never as a result.
 
 ---
 
+## Run the application tests
+
+With the [pinned Three.js checkout](#the-pin) in `upstream/three.js`, Node 24+
+and the dependencies in `tools` installed, run `npm --prefix tools test`.
+This runs the portable tests followed by the hardware tests. The latter
+require Chrome with hardware WebGPU and WebGL2. Set `F3D_CHROME_BIN` for a
+nonstandard Chrome location.
+
+On hosts without a GPU, run `npm --prefix tools run test:runtime` and
+`npm --prefix tools run test:optional`. The [test guide](tests/e2e/packaging/README.md)
+describes the browser checks, their scope and the remaining gaps.
+
 ## Build and run an application
 
 Build the native CLI from this checkout and install the pinned Node tooling.

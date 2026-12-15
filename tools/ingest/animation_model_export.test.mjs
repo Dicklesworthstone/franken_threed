@@ -1,28 +1,22 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { createAnimationDeformer } from "./animation_deformer.mjs";
+import { createAnimationModelExporter } from "./animation_model_export.mjs";
 
-// Production deformer + writer execute unchanged. Only the pose/error import is
-// replaced; fixtures supply current packed world/palette/morph state explicitly.
-// Model tests below also replace accessor/view/picking and native GPU/transport
-// boundaries, not material preparation, export code, or CPU skin/morph arithmetic.
+// Only the factory tests below need fixtures for decoded poses and the device.
+// Keep the deformer, exporter and their dependencies on normal file URLs.
 const moduleURL = (text) => "data:text/javascript;base64," + Buffer.from(text).toString("base64");
 const runtimeURL =
   moduleURL(`export class AnimationPoseError extends Error { constructor(code,text){super(text);this.code=code;} }
 export function createAnimationPlayer(definition){return definition.testPose;}`);
 const rewrite = (file, replacements) => {
-  let text = readFileSync(new URL(file, import.meta.url), "utf8");
-  for (const [file, url] of Object.entries(replacements))
-    text = text.replaceAll("'./" + file + "'", JSON.stringify(url));
-  return moduleURL(text);
+  const url = new URL(file, import.meta.url);
+  const text = readFileSync(url, "utf8");
+  // A data: URL cannot resolve relative imports or re-exports.
+  return moduleURL(text.replace(/\bfrom\s+(['"])\.\/([^'"]+)\1/g, (_, quote, dependency) =>
+    "from " + JSON.stringify(replacements[dependency] ?? new URL(dependency, url).href)));
 };
-const deformerURL = rewrite("animation_deformer.mjs", { "animation_runtime.mjs": runtimeURL });
-const exportURL = rewrite("animation_model_export.mjs", {
-  "animation_deformer.mjs": deformerURL,
-  "animation_pose_export.mjs": new URL("./animation_pose_export.mjs", import.meta.url).href,
-});
-const { createAnimationDeformer } = await import(deformerURL);
-const { createAnimationModelExporter } = await import(exportURL);
 const I = () => [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
 const png = Uint8Array.from(
   Buffer.from(
@@ -248,18 +242,8 @@ test("bad retained source storage and configuration fail at construction", () =>
 
 // A model fixture supplies real geometry and explicit packed pose state at the
 // accessor boundary. Actual model material decoding and all export methods run.
-const viewURL =
-  moduleURL(`export class GltfSceneViewError extends Error{constructor(code,text){super(text);this.code=code;}}
-export function decodeGltfSceneView(){return {};}
-export function createGltfSceneView(){return {cameras:[],lights:[],sample(){throw Error('Not a camera test');}};}`);
-const pickerURL = moduleURL(`export class AnimationRaycastError extends Error{}
-export function createAnimationModelPicker(){return {enabled:false,lastQuery:null,dispose(){}};}`);
 const modelURL = rewrite("animation_model.mjs", {
   "animation_runtime.mjs": runtimeURL,
-  "animation_deformer.mjs": deformerURL,
-  "animation_model_export.mjs": exportURL,
-  "gltf_scene_view.mjs": viewURL,
-  "animation_model_pick.mjs": pickerURL,
   "animation_gltf.mjs": moduleURL(
     "export function decodeGltfAnimation(model){return {testPose:model.testPose};}",
   ),
@@ -280,6 +264,8 @@ function modelFixture(textured = false) {
   const f = fixture(4);
   f.json = {
     asset: { version: "2.0", copyright: "Model artist" },
+    nodes: [{}],
+    scenes: [{ nodes: [0] }],
     testPose: f.pose,
     testPrimitives: [
       {

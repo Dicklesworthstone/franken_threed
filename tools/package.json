@@ -3,6 +3,12 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "scripts": {
+    "test": "npm run test:runtime && npm run test:browser",
+    "test:runtime": "sh ../scripts/test-suite.sh runtime",
+    "test:browser": "sh ../scripts/test-suite.sh browser",
+    "test:optional": "sh ../scripts/test-suite.sh optional"
+  },
   "description": "Build-time JavaScript ingestion, module parsing, and AST tooling for FrankenThreeD",
   "engines": {
     "node": ">=20.18.0",

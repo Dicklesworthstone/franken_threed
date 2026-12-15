@@ -21,6 +21,7 @@ export function createGpuThreeTextures(...args) {return state().pool(...args);}
 const location = process.env.F3D_ENVIRONMENT_SOURCE ? pathToFileURL(process.env.F3D_ENVIRONMENT_SOURCE) : new URL('./three_environment.mjs', import.meta.url);
 const source = await readFile(location, 'utf8');
 const api = await import(moduleUrl(source.replace("'./animation_environment.mjs'", JSON.stringify(filter))
+  .replace("'./gpu_device_loss.mjs'", JSON.stringify(new URL('./gpu_device_loss.mjs', import.meta.url).href))
   .replace("'./three_textures.mjs'", JSON.stringify(textures))));
 const {createGpuThreeEnvironment: create, inspectThreeEnvironment: inspect, captureThreeEnvironmentPixels: capturePanorama} = api;
 const defer = () => {let resolve, reject; const promise = new Promise((a,b)=>{resolve=a;reject=b;}); return {promise,resolve,reject};};

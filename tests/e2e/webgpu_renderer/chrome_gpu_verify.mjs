@@ -408,6 +408,14 @@ export async function launchChromeWebGpuSession(options = {}) {
     features: probe.features,
     limits: probe.limits,
     userAgent: probe.userAgent,
+    async navigate(url, {offline = false} = {}) {
+      await cdp.send('Network.enable');
+      await cdp.send('Network.emulateNetworkConditions', {
+        offline, latency: 0, downloadThroughput: -1, uploadThroughput: -1,
+      });
+      const result = await cdp.send('Page.navigate', {url});
+      if (result.errorText) throw new Error(`Navigation failed for ${url}: ${result.errorText}`);
+    },
     evaluate,
     runGpuScript,
     verifyWgslModules,

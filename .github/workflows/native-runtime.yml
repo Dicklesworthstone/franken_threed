@@ -6,6 +6,11 @@ on:
     paths:
       - 'tools/ingest/**'
       - 'tools/package*.json'
+      - 'scripts/test-suite.sh'
+      - 'tests/e2e/packaging/**'
+      - 'tests/e2e/h1/h1_interaction_helper*.mjs'
+      - 'tests/e2e/webgpu_renderer/completion_lane*.mjs'
+      - 'tests/fixtures/gpu_bridge/**'
       - 'upstream/pin.json'
       - '.github/workflows/native-runtime.yml'
   workflow_dispatch:
@@ -32,21 +37,7 @@ jobs:
           cache-dependency-path: tools/package-lock.json
       - name: Install compiler dependencies
         run: npm ci --prefix tools --no-audit --no-fund
-      - name: Run native geometry, capture and lifecycle regressions
-        run: >-
-          node --max-old-space-size=768 --unhandled-rejections=strict
-          --test --test-concurrency=1
-          tools/ingest/skinned_bounds.test.mjs
-          tools/ingest/geometry_bounds.test.mjs
-          tools/ingest/skeleton_update.test.mjs
-          tools/ingest/three_node_effects.test.mjs
-          tools/ingest/three_renderer_reflector.test.mjs
-          tools/ingest/three_render_target_effects.test.mjs
-          tools/ingest/numeric_boolean_captures.test.mjs
-          tools/ingest/numeric_helper_captures.test.mjs
-          tools/ingest/numeric_helper_capture_runtime.test.mjs
-          tools/ingest/numeric_helper_array_captures.integration.test.mjs
-          tools/ingest/numeric_boolean_locals.test.mjs
-          tools/ingest/numeric_boolean_parameters.test.mjs
-          tools/ingest/numeric_loop_boolean_state.test.mjs
-          tools/ingest/numeric_loop_state.test.mjs
+      - name: Run native runtime, CLI and animated asset regressions
+        run: npm --prefix tools run test:runtime
+      - name: Run extended packaging, renderer and Marching Cubes regressions
+        run: npm --prefix tools run test:optional

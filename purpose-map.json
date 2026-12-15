@@ -1,0 +1,232 @@
+{
+  "purpose": "Compile ordinary Three.js applications into working, portable packages with automatic visual upgrades and measured performance on modern hardware.",
+  "sources": [
+    "README.md",
+    "COMPREHENSIVE_PLAN_FOR_THE_DESIGN_OF_FRANKENTHREED.md sections 4, 5 and 16",
+    "tools/ingest/cli.mjs and the r186 examples, reviewed 2026-12-15",
+    "Owner priorities from the project discussion. The eight-flow selection is unconfirmed."
+  ],
+  "accepted": [
+    "tests/e2e/webgpu_renderer/h2_completed_frames.mjs: The separate H2 timing script intercepts requests on its own Playwright page. The mapped tests never launch that script.",
+    "tests/e2e/webgpu_renderer/original_marching_cubes.mjs: Only the standalone H2 reference runner rewrites that page. The mapped tests launch their own Chrome session or run in Node.",
+    "tools/ingest/gltf_parse_package.browser.mjs: This separate loader runner serves a packed page through Playwright. The Horse check loads the GLB from disk.",
+    "tools/ingest/serialized_loader_package.browser.mjs: Its Playwright offline handler is local to the serialized loader runner. The mapped offline test opens a file URL.",
+    "tools/ingest/three_worker_loader_assets.browser.mjs: The worker loader example owns a different browser page. Its route handler never runs in the mapped tests.",
+    "upstream/three.js/test/unit/src/math/Interpolant.tests.js: The test subclass is local to an upstream unit test. The artifact tests import production Three.js modules."
+  ],
+  "flows": [
+    {
+      "id": "BUILD",
+      "name": "Relocate a compiled application and load its assets",
+      "priority": "critical",
+      "door": "Build with node tools/ingest/cli.mjs --build-app, serve the relocated files with startApplicationServer and open in Chrome",
+      "real_inputs": "r186 HTML, an import map, scripts, and original model and texture files",
+      "effects": "Open the emitted application outside the source tree, verify the requested assets resolve and render.",
+      "tests": [
+        {
+          "id": "tests/e2e/packaging/browser_artifacts.test.mjs::test::relocated lightmap package serves its authored model and textures",
+          "read_on": "2026-12-15",
+          "not_real": [],
+          "stand_ins": [],
+          "proof": {
+            "breaks": [
+              "BUILD-1",
+              "BUILD-2"
+            ],
+            "caught": [
+              "BUILD-1",
+              "BUILD-2"
+            ],
+            "report": "tests/e2e/packaging/fault-results.json",
+            "name": "relocated lightmap package serves its authored model and textures"
+          }
+        }
+      ],
+      "gap": ""
+    },
+    {
+      "id": "PACK",
+      "name": "Open an exported application offline",
+      "priority": "critical",
+      "door": "Use --build-app with --pack-html and open the resulting file in offline Chrome",
+      "real_inputs": "A working Three.js scene with a real module graph",
+      "effects": "Open the single file with the network unavailable and read back the rendered result.",
+      "tests": [
+        {
+          "id": "tests/e2e/packaging/browser_artifacts.test.mjs::test::offline HTML displays the authored crate texture without a server",
+          "read_on": "2026-12-15",
+          "not_real": [],
+          "stand_ins": [],
+          "proof": {
+            "breaks": [
+              "PACK-1",
+              "PACK-2"
+            ],
+            "caught": [
+              "PACK-1",
+              "PACK-2"
+            ],
+            "report": "tests/e2e/packaging/fault-results.json",
+            "name": "offline HTML displays the authored crate texture without a server"
+          }
+        }
+      ],
+      "gap": ""
+    },
+    {
+      "id": "LIGHT",
+      "name": "Adjust the original controls on an automatically lit WebGPU scene",
+      "priority": "critical",
+      "door": "Open a default browser build and operate Inspector",
+      "real_inputs": "r186 webgpu_materials_lightmap with its baked textures and sky",
+      "effects": "Check the Studio selection and native WebGPU frame. Moving the control from one to zero, back to one and down again must darken, brighten and darken the scene.",
+      "tests": [
+        {
+          "id": "tests/e2e/packaging/browser_artifacts.test.mjs::test::automatic Studio lighting follows reversible changes to the real lightmap slider",
+          "read_on": "2026-12-15",
+          "not_real": [],
+          "stand_ins": [],
+          "proof": {
+            "breaks": [
+              "LIGHT-1",
+              "LIGHT-2"
+            ],
+            "caught": [
+              "LIGHT-1",
+              "LIGHT-2"
+            ],
+            "report": "tests/e2e/packaging/fault-results.json",
+            "name": "automatic Studio lighting follows reversible changes to the real lightmap slider"
+          }
+        }
+      ],
+      "gap": ""
+    },
+    {
+      "id": "BUNDLE",
+      "name": "Run the moving render-bundle workload",
+      "priority": "critical",
+      "door": "Build with --route-webgpu-renderer and use Inspector in Chrome",
+      "real_inputs": "r186 webgpu_performance_renderbundle with 4,000 objects and ten instances",
+      "effects": "See live motion, execute recorded GPU commands, then disable bundling and verify direct rendering.",
+      "tests": [
+        {
+          "id": "tests/e2e/packaging/browser_artifacts.test.mjs::test::Inspector switches real WebGPU bundle replay to direct drawing",
+          "read_on": "2026-12-15",
+          "not_real": [],
+          "stand_ins": [],
+          "proof": {
+            "breaks": [
+              "BUNDLE-1",
+              "BUNDLE-2"
+            ],
+            "caught": [
+              "BUNDLE-1",
+              "BUNDLE-2"
+            ],
+            "report": "tests/e2e/packaging/fault-results.json",
+            "name": "Inspector switches real WebGPU bundle replay to direct drawing"
+          }
+        }
+      ],
+      "gap": ""
+    },
+    {
+      "id": "GL",
+      "name": "Preserve native WebGL when the app requests it",
+      "priority": "critical",
+      "door": "Open the compiled app, select WebGL and reload",
+      "real_inputs": "r186 Inspector backend controls and saved preferences",
+      "effects": "Verify actual WebGL2 presentation, persistence across reload and return to WebGPU.",
+      "tests": [
+        {
+          "id": "tests/e2e/packaging/browser_artifacts.test.mjs::test::saved Inspector choice forces native WebGL across reload then returns to WebGPU",
+          "read_on": "2026-12-15",
+          "not_real": [],
+          "stand_ins": [],
+          "proof": {
+            "breaks": [
+              "GL-1",
+              "GL-2"
+            ],
+            "caught": [
+              "GL-1",
+              "GL-2"
+            ],
+            "report": "tests/e2e/packaging/fault-results.json",
+            "name": "saved Inspector choice forces native WebGL across reload then returns to WebGPU"
+          }
+        }
+      ],
+      "gap": ""
+    },
+    {
+      "id": "MODEL",
+      "name": "Animate a real glTF asset and export the updated pose",
+      "priority": "important",
+      "door": "Generate the player with --build-animation and export through createCpuGltfAnimationModel().exportPoseGLB()",
+      "real_inputs": "Horse.glb from the pinned examples, sampled at 0, 0.35 and 0.15 seconds",
+      "effects": "Compare the player weights with the model. Reload the GLB in Three.js and compare every posed corner, vertex color and material settings against the upstream animation.",
+      "tests": [
+        {
+          "id": "tests/e2e/packaging/model_artifacts.test.mjs::test::exported horse follows the original animated mesh after seeking and reloading",
+          "read_on": "2026-12-15",
+          "not_real": [],
+          "stand_ins": [],
+          "proof": {
+            "breaks": [
+              "MODEL-1",
+              "MODEL-2"
+            ],
+            "caught": [
+              "MODEL-1",
+              "MODEL-2"
+            ],
+            "report": "tests/e2e/packaging/fault-results.json",
+            "name": "exported horse follows the original animated mesh after seeking and reloading"
+          }
+        }
+      ],
+      "gap": ""
+    },
+    {
+      "id": "WASM",
+      "name": "Run specialized computation from a compiled app",
+      "priority": "important",
+      "door": "Compile a morph update with --build-kernel and execute its emitted entry",
+      "real_inputs": "Position and nonzero morph data for all 796 vertices of the pinned Horse asset",
+      "effects": "Observe Wasm execution and equivalent output when specialization is unavailable.",
+      "tests": [
+        {
+          "id": "tests/e2e/packaging/model_artifacts.test.mjs::test::compiled morph updates run in Wasm and retain ordinary array behavior",
+          "read_on": "2026-12-15",
+          "not_real": [],
+          "stand_ins": [],
+          "proof": {
+            "breaks": [
+              "WASM-1",
+              "WASM-2"
+            ],
+            "caught": [
+              "WASM-1",
+              "WASM-2"
+            ],
+            "report": "tests/e2e/packaging/fault-results.json",
+            "name": "compiled morph updates run in Wasm and retain ordinary array behavior"
+          }
+        }
+      ],
+      "gap": ""
+    },
+    {
+      "id": "PERF",
+      "name": "Compare completed frames at equal workloads",
+      "priority": "critical",
+      "door": "Run the matched hardware benchmark",
+      "real_inputs": "Paired pinned originals and compiled packages on desktop and mobile GPUs",
+      "effects": "Observe completed frames, control checkpoints, backend ownership, resolution, and failed cells.",
+      "tests": [],
+      "gap": "The hardware command exercises paired H2 and H7 kernels. It does not compare completed frames of identical full applications across Nvidia, AMD, Apple Silicon, iPhone and iPad."
+    }
+  ]
+}

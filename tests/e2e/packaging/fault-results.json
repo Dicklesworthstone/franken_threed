@@ -1,0 +1,284 @@
+{
+  "date": "2026-12-15",
+  "platform": "Apple M5 Ultra, macOS 27, Chrome 159.0.8154.59, Node 26.8.1",
+  "oracle": "148ef33ecb6d2502ff796d4554abd1549c95d519",
+  "method": "One fault per process using a temporary Node import hook. Browser changes apply to emitted code before its first write. The hook records a reached line to a private file or observes a browser flag via CDP. No checkout or upstream files are modified by the faults.",
+  "selection": "Each named test ran alone, then each fault was replayed against the runtime and browser selections without optional tests. The hardware edge test ran separately for the first six browser replays. Counts include additional failing cases.",
+  "excluded_probes": [
+    "The first intensity fault targeted a texture lookup. The numeric uniform never took that path.",
+    "The first image fault targeted plain HTML resources. The cube uses the embedded loader table.",
+    "Changing the static import map left the cube green. Its blob bootstrap supersedes that map. Four portable CLI cases caught this fault."
+  ],
+  "breaks": [
+    {
+      "id": "MODEL-1",
+      "file": "tools/ingest/animation_pose_export.mjs",
+      "change": "Flatten exported X coordinates",
+      "old": "const x = finite(positions[i * 3], \"position\"),",
+      "new": "const x = (TRIP,0),",
+      "tests": {
+        "exported horse follows the original animated mesh after seeking and reloading": {
+          "reading": "NOTICED",
+          "tripwire": true,
+          "failure": "pose 0s, triangle corner 0: 0,86,-3.4000000953674316 vs 27.700000762939453,86,-3.4000000953674316"
+        }
+      },
+      "default_replay": {
+        "ran": 243,
+        "failed": 1,
+        "named_failed": true
+      }
+    },
+    {
+      "id": "MODEL-2",
+      "file": "tools/ingest/animation_model.mjs",
+      "change": "Sample the initial pose at every time",
+      "old": "pose.sample(time, settings);",
+      "new": "pose.sample((TRIP,0), settings);",
+      "tests": {
+        "exported horse follows the original animated mesh after seeking and reloading": {
+          "reading": "NOTICED",
+          "tripwire": true,
+          "failure": "Expected values to be strictly deep-equal:"
+        }
+      },
+      "default_replay": {
+        "ran": 243,
+        "failed": 1,
+        "named_failed": true
+      }
+    },
+    {
+      "id": "WASM-1",
+      "file": "compiled/runtime.mjs from tools/ingest/numeric_kernel_runtime.mjs",
+      "change": "Omit committed Wasm output writes",
+      "old": "for (const copy of prepared.outputs) apply(typedSet, copy.target, copy.args);",
+      "new": "for (const copy of prepared.outputs) { TRIP; }",
+      "tests": {
+        "compiled morph updates run in Wasm and retain ordinary array behavior": {
+          "reading": "NOTICED",
+          "tripwire": true,
+          "failure": "Expected values to be strictly deep-equal:"
+        }
+      },
+      "default_replay": {
+        "ran": 243,
+        "failed": 1,
+        "named_failed": true
+      }
+    },
+    {
+      "id": "WASM-2",
+      "file": "compiled/runtime.mjs from tools/ingest/numeric_kernel_runtime.mjs",
+      "change": "Drop retained JavaScript fallback",
+      "old": "return apply(fallback, this, args);",
+      "new": "return (TRIP,undefined);",
+      "tests": {
+        "compiled morph updates run in Wasm and retain ordinary array behavior": {
+          "reading": "NOTICED",
+          "tripwire": true,
+          "failure": "Expected values to be strictly deep-equal:"
+        }
+      },
+      "default_replay": {
+        "ran": 243,
+        "failed": 1,
+        "named_failed": true
+      }
+    },
+    {
+      "id": "BUILD-1",
+      "file": "tools/ingest/serve_application.mjs",
+      "change": "Lose the relocated rock texture at the HTTP boundary",
+      "old": "if (serveStaticFile(request, response, filename, root, root, MIME_TYPES)) return;",
+      "new": "if (!(pathname.endsWith('/rocks.jpg') && (TRIP,true)) && serveStaticFile(request, response, filename, root, root, MIME_TYPES)) return;",
+      "tests": {
+        "relocated lightmap package serves its authored model and textures": {
+          "reading": "NOTICED",
+          "tripwire": true,
+          "failure": "models/json/lightmap/rocks.jpg"
+        }
+      },
+      "default_replay": {
+        "ran": 243,
+        "failed": 2,
+        "named_failed": true
+      }
+    },
+    {
+      "id": "BUILD-2",
+      "file": "tools/ingest/build_application.mjs",
+      "change": "Replace the packaged room model with an empty object",
+      "old": "fs.writeFileSync(destPath, content, { flag: \"wx\" });",
+      "new": "fs.writeFileSync(destPath, relPath.endsWith('/lightmap.json') ? (TRIP,'{}') : content, { flag: \"wx\" });",
+      "tests": {
+        "relocated lightmap package serves its authored model and textures": {
+          "reading": "NOTICED",
+          "tripwire": true,
+          "failure": "models/json/lightmap/lightmap.json changed"
+        }
+      },
+      "default_replay": {
+        "ran": 243,
+        "failed": 2,
+        "named_failed": true
+      }
+    },
+    {
+      "id": "GL-1",
+      "file": "emitted renderer runtime (three_renderer.mjs)",
+      "change": "Ignore saved Inspector init override at construction",
+      "old": "const sourcePrototype = exactBackend && overriddenInitPrototype(this);",
+      "new": "const sourcePrototype = (TRIP,null);",
+      "tests": {
+        "saved Inspector choice forces native WebGL across reload then returns to WebGPU": {
+          "reading": "NOTICED",
+          "tripwire": true,
+          "failure": "forced WebGL did not complete"
+        }
+      },
+      "default_replay": {
+        "ran": 243,
+        "failed": 1,
+        "named_failed": true
+      }
+    },
+    {
+      "id": "GL-2",
+      "file": "emitted renderer runtime (three_renderer.mjs)",
+      "change": "Drop the live Inspector override on retained init",
+      "old": "get() { return Reflect.get(sourcePrototype, 'init', this); }",
+      "new": "get() { return (TRIP,exactInit); }",
+      "tests": {
+        "saved Inspector choice forces native WebGL across reload then returns to WebGPU": {
+          "reading": "NOTICED",
+          "tripwire": true,
+          "failure": "forced WebGL backend"
+        }
+      },
+      "default_replay": {
+        "ran": 243,
+        "failed": 1,
+        "named_failed": true
+      }
+    },
+    {
+      "id": "LIGHT-1",
+      "file": "tools/ingest/build_application.mjs",
+      "change": "Disable automatic Studio selection",
+      "old": "automatic ? \"studio\" : \"parity\"",
+      "new": "automatic ? (TRIP,\"parity\") : \"parity\"",
+      "tests": {
+        "automatic Studio lighting follows reversible changes to the real lightmap slider": {
+          "reading": "NOTICED",
+          "tripwire": true,
+          "failure": "webgpu_materials_lightmap failed to route: undefined"
+        }
+      },
+      "default_replay": {
+        "ran": 243,
+        "failed": 4,
+        "named_failed": true
+      }
+    },
+    {
+      "id": "LIGHT-2",
+      "file": "emitted renderer runtime (three.webgpu.js)",
+      "change": "Compile the retained lightmap shader with unit intensity",
+      "old": "node = this.getTexture( scope ).rgb.mul( this.getFloat( 'lightMapIntensity' ) );",
+      "new": "node = this.getTexture( scope ).rgb.mul( (TRIP,1) );",
+      "tests": {
+        "automatic Studio lighting follows reversible changes to the real lightmap slider": {
+          "reading": "NOTICED",
+          "tripwire": true,
+          "failure": "lightmap 0 from 125.39673571877016 did not complete"
+        }
+      },
+      "default_replay": {
+        "ran": 243,
+        "failed": 1,
+        "named_failed": true
+      }
+    },
+    {
+      "id": "BUNDLE-1",
+      "file": "emitted renderer runtime (three_backend_operations.mjs)",
+      "change": "Submit empty bundles",
+      "old": "addBundle(renderContext, bundle, pass) { pass.executeBundles([bundle]); }",
+      "new": "addBundle(renderContext, bundle, pass) { TRIP; pass.executeBundles([]); }",
+      "tests": {
+        "Inspector switches real WebGPU bundle replay to direct drawing": {
+          "reading": "NOTICED",
+          "tripwire": true,
+          "failure": "bundle scene did not complete"
+        }
+      },
+      "default_replay": {
+        "ran": 243,
+        "failed": 3,
+        "named_failed": true
+      }
+    },
+    {
+      "id": "BUNDLE-2",
+      "file": "emitted renderer runtime (animation_render_bundles.mjs)",
+      "change": "Drop direct indexed node draws while preserving recorded commands",
+      "old": "else encoder.drawIndexed(command.count, command.instanceCount, command.first, 0, command.firstInstance ?? 0);",
+      "new": "else if (encoder instanceof GPURenderPassEncoder) { TRIP; } else encoder.drawIndexed(command.count, command.instanceCount, command.first, 0, command.firstInstance ?? 0);",
+      "tests": {
+        "Inspector switches real WebGPU bundle replay to direct drawing": {
+          "reading": "NOTICED",
+          "tripwire": true,
+          "failure": "drawIndexed did not complete"
+        }
+      },
+      "default_replay": {
+        "ran": 243,
+        "failed": 1,
+        "named_failed": true
+      }
+    },
+    {
+      "id": "PACK-1",
+      "file": "tools/ingest/three_loader_resources.mjs",
+      "change": "Lose image bytes in the embedded loader resource table",
+      "old": "const encoded = Buffer.from(asset.source).toString(\"base64\");",
+      "new": "const encoded = mime === 'image/gif' ? (TRIP,'') : Buffer.from(asset.source).toString(\"base64\");",
+      "tests": {
+        "offline HTML displays the authored crate texture without a server": {
+          "reading": "NOTICED",
+          "tripwire": true,
+          "failure": "offline textured cube did not complete"
+        }
+      },
+      "default_replay": {
+        "ran": 243,
+        "failed": 1,
+        "named_failed": true
+      }
+    },
+    {
+      "id": "PACK-2",
+      "file": "tools/ingest/pack_html.mjs",
+      "change": "Omit the dynamic module URL bootstrap",
+      "old": "importMap = `<script>${bootstrap}</script>\\n`;",
+      "new": "importMap = (TRIP,\"\");",
+      "tests": {
+        "offline HTML displays the authored crate texture without a server": {
+          "reading": "NOTICED",
+          "tripwire": true,
+          "failure": "offline textured cube did not complete"
+        }
+      },
+      "default_replay": {
+        "ran": 243,
+        "failed": 1,
+        "named_failed": true
+      }
+    }
+  ],
+  "final": {
+    "named_not_passing": {},
+    "default_passed": 243
+  }
+}

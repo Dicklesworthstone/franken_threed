@@ -10,6 +10,7 @@ on:
       - 'tools/ingest/three_image_environment.test.mjs'
       - 'tools/ingest/three_ldr_environment.test.mjs'
       - 'tools/ingest/three_textures.mjs'
+      - 'tools/ingest/gpu_device_loss.mjs'
       - 'tools/ingest/animation_environment.mjs'
       - '.github/workflows/source-cube-environment.yml'
   workflow_dispatch:

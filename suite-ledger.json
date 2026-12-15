@@ -1,0 +1,22 @@
+{
+  "default_tier": {
+    "command": "npm --prefix tools test",
+    "portable": "npm --prefix tools run test:runtime",
+    "hardware": "npm --prefix tools run test:browser",
+    "selection": "scripts/test-suite.sh",
+    "baseline": "The native-runtime workflow selected 14 files. No previous npm test script or historical CI run report was available."
+  },
+  "optional_tier": {
+    "command": "npm --prefix tools run test:optional",
+    "runs_when": "Final step of .github/workflows/native-runtime.yml on matching pushes to main or manual dispatch. Also available locally.",
+    "review_by": "2027-01-15",
+    "reason": "These newly selected suites cover additional packaging cases, simulated GPU boundaries, frame accounting and longer r186 compilation scenarios. No prior default case moved here."
+  },
+  "entries": [
+    {
+      "match": "tools/ingest/numeric_loop_state.test.mjs::test::immutable output bindings retain their exact zero-trip and partial-error behavior",
+      "action": "keep",
+      "reason": "The two cases sharing this title exercise local const assignment and assignment to an imported binding. Both must remain."
+    }
+  ]
+}
