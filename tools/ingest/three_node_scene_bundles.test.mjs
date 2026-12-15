@@ -112,6 +112,21 @@ test('source bundles keep recorded selection, ranges and geometry through warm s
   assert.throws(() => f.capture(), {code: 'THREE_NODE_PROGRAM_MATERIAL'});
 });
 
+test('bundle raster snapshots follow recorded bindings through replay and rebuild', t => {
+  const f = fixture(t), object = f.mesh();
+  const cold = f.capture().draws[0].binding;
+  assert.equal(cold.bundleRasterKey, JSON.stringify({side: T.FrontSide}));
+  object.material.side = T.BackSide;
+  object.material.needsUpdate = true;
+  const warm = f.capture().draws[0].binding;
+  assert.equal(warm, cold);
+  f.group.needsUpdate = true;
+  const rebuilt = f.capture().draws[0].binding;
+  assert.notEqual(rebuilt, cold);
+  assert.equal(rebuilt.bundleRasterKey, JSON.stringify({side: T.BackSide}));
+  assert.equal(cold.bundleRasterKey, JSON.stringify({side: T.FrontSide}));
+});
+
 test('static source bundles retain local uniforms while shared camera state advances', t => {
   const f = fixture(t), object = f.mesh();
   const first = f.capture().draws[0], local = uniform(first, 'object').slice(), camera = uniform(first, 'render').slice();

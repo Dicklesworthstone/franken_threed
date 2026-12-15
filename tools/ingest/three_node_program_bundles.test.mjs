@@ -35,6 +35,32 @@ function fixture(t, {material = new T.MeshBasicNodeMaterial(), instances = null,
   return {owner, renderer, object, geometry, material, scene, camera, bundle, context, descriptor, draw, bytes};
 }
 
+test('nested bundle callbacks restore the outer NodeFrame even when the inner update throws', t => {
+  const f = fixture(t), frame = f.renderer._nodes.nodeFrame, update = frame.updateNode;
+  const fields = ['renderer', 'scene', 'camera', 'object', 'material', 'compute', 'frameId', 'renderId', 'time', 'deltaTime'];
+  const snapshot = () => fields.map(key => frame[key]);
+  const initial = snapshot(), marker = new Error('inner update');
+  let nested = false;
+  frame.updateNode = function(node) {
+    if (this.renderId === 9) {
+      assert.equal(this.time, 12);
+      throw marker;
+    }
+    if (!nested) {
+      nested = true;
+      const outer = snapshot();
+      assert.equal(this.object, f.object);
+      assert.equal(this.time, 4);
+      assert.throws(() => f.draw(9, {}, {time: 12, frameId: 3, deltaTime: 2}), error => error === marker);
+      snapshot().forEach((value, i) => assert.equal(value, outer[i], fields[i]));
+    }
+    return update.call(this, node);
+  };
+  f.draw(1, {}, {time: 4, deltaTime: 1});
+  assert.ok(nested);
+  snapshot().forEach((value, i) => assert.equal(value, initial[i], fields[i]));
+});
+
 test('static bundle local uniforms stay frozen while the camera group remains current', t => {
   const f = fixture(t), initial = f.draw(1);
   assert.equal(initial.refreshType, FULL);

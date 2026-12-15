@@ -23,6 +23,7 @@ import {subscribeGpuDeviceLoss} from './gpu_device_loss.mjs';
 // Only completed, explicitly laid-out pipelines can cross target owners.
 // Keep pending work, cancellation, resource groups and uniform pages local.
 const validatedByDevice = new WeakMap(), maxSharedPipelines = 256;
+const NO_RESOURCES = Object.freeze([]);
 
 export function createThreeNodeProgramMeshes({device, format, colorFormats = format === null ? [] : [format], depthFormat, sampleCount, maxDraws, initialDraws = maxDraws,
   label, fail, scoped, lost = device.lost, maxUniformBytes = 64 * 1024 * 1024, maxBindGroups = 4}) {
@@ -164,9 +165,11 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
       arenaLayout: entries.length === 1 && uniforms[0]?.binding === 0 && uniforms[0].offset === 0 && entries[0].visibility === 3};
   }
   function snapshotResources(record, input) {
-    const resources = input.nodeResources ?? [];
+    const resources = input.nodeResources ?? NO_RESOURCES;
     if (!Array.isArray(resources) || resources.length !== record.resourceCount)
       fail('ANIMATION_RENDER_VALUE', 'Native node draws need one borrowed resource per sampler/texture/storage binding');
+    // Geometry and indirect usage checks still populate this draw's map.
+    if (!resources.length) return {resources: null, buffers: new Map()};
     const captured = record.groups.map(() => new Map()), bufferUses = new Map();
     for (const binding of resources) {
       const group = record.groups[binding?.group];
@@ -223,13 +226,14 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
     live();
     for (const pending of pendingGroups) {
       const {record, index, packet, resources, output} = pending, layout = record.bindGroupLayouts[index];
-      const key = [identity(layout), packet ? identity(packet.resource.buffer) : 0,
-        ...record.groups[index].uniforms.map(member => `uniform:${member.binding}:${member.offset}:${member.byteLength}`),
-        ...resources.map(entry => {
-          const resource = entry.resource;
-          return record.groups[index].resources.find(value => value.binding === entry.binding).buffer
-            ? `buffer:${identity(resource.buffer)}:${resource.offset}:${resource.size}` : identity(resource);
-        })].join('/');
+      const group = record.groups[index];
+      let key = group.resourcePrefix + (packet ? identity(packet.resource.buffer) : 0);
+      // snapshotResources returns resources in descriptor order.
+      for (let i = 0; i < resources.length; i++) {
+        const resource = resources[i].resource;
+        key += group.resources[i].buffer
+          ? `/buffer:${identity(resource.buffer)}:${resource.offset}:${resource.size}` : '/' + identity(resource);
+      }
       let cached = resourceGroups.get(key);
       if (cached) resourceGroups.delete(key);
       else {
@@ -396,6 +400,11 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
     try { prepared = await Promise.race([pipelineEntry.ready, stopped]); live(); }
     catch (error) { releasePipeline(pipelineEntry); throw error; }
     const {pipelines, bindGroupLayouts} = prepared;
+    // Layout identity and the packet's fixed member ranges survive replay.
+    // Dynamic offsets stay on the command and the page is selected at stage().
+    for (const group of groups) if (!group.arenaLayout)
+      group.resourcePrefix = identity(bindGroupLayouts[group.index]) + '/' +
+        group.uniforms.map(member => `uniform:${member.binding}:${member.offset}:${member.byteLength}`).join('/') + '/';
     const record = {nodeProgram: true, gpu, groups, uniformBindings, bindGroupLayouts, pipelineEntry, geometrySignature, geometryInstanced, instanceCapacity,
       shaderSource: {vertex, fragment},
       topology, stripIndexFormat: nativeStripIndexFormat,
@@ -460,7 +469,7 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
       const offsets = Object.freeze(group.uniforms.map(() => packet.offset));
       if (group.arenaLayout) return {...packet, offsets};
       const output = {group: null, offset: packet?.offset ?? null, offsets};
-      pendingGroups.push({record, index, packet, resources: resources[index], output});
+      pendingGroups.push({record, index, packet, resources: resources?.[index] ?? NO_RESOURCES, output});
       return output;
     });
     for (const [buffer, writable] of buffers) bufferUsages.set(buffer, writable);

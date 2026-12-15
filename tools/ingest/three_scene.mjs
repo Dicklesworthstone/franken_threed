@@ -1476,7 +1476,8 @@ export async function createGpuThreeScene(device,scene,{
     const topology=nodeProgram.topology??(nodeProgram.wireframe?'lines':'triangles');
     const stripIndexFormat=nodeProgram.stripIndexFormat;
     return {nodeProgram,options:{nodeProgram,raster,topology,...(stripIndexFormat?{stripIndexFormat}:{})},values:{},clipped:null,
-      structural:[trackMaterial(material),'native-node',nodeProgram.key,topology,stripIndexFormat,JSON.stringify(raster)]};
+      structural:[trackMaterial(material),'native-node',nodeProgram.key,topology,stripIndexFormat,
+        binding.bundleRasterKey??JSON.stringify(raster)]};
   }
   function canMoveProgramGeometry(oldSource,targetSource,gpu){
     const oldMap=programGeometries.get(oldSource),targetMap=programGeometries.get(targetSource);

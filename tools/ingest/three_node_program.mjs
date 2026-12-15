@@ -130,7 +130,6 @@ const MATERIAL_MAPS = new Set(['map', 'alphaMap', 'matcap', 'emissiveMap', 'norm
   'transmissionMap', 'thicknessMap']);
 const TYPES = new Set(['float', 'int', 'uint', 'bool', 'color', 'vec2', 'vec3', 'vec4', 'ivec2', 'ivec3', 'ivec4',
   'uvec2', 'uvec3', 'uvec4', 'bvec2', 'bvec3', 'bvec4', 'mat2', 'mat3', 'mat4']);
-const FRAME_FIELDS = ['renderer', 'scene', 'camera', 'object', 'material', 'compute', 'frameId', 'renderId', 'time', 'deltaTime'];
 const nodeStates = new WeakMap();
 const NODE_MATERIAL_CLASSES = ['NodeMaterial', 'MeshBasicNodeMaterial', 'MeshNormalNodeMaterial', 'MeshMatcapNodeMaterial',
   'MeshToonNodeMaterial', 'MeshLambertNodeMaterial', 'MeshPhongNodeMaterial', 'MeshStandardNodeMaterial',
@@ -2893,12 +2892,36 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     if (previousIndirect) previousIndirect.owner.release(previousIndirect.lease);
   }
   function withFrame(state, context, run) {
-    const previous = Object.fromEntries(FRAME_FIELDS.map(key => [key, frame[key]]));
-    Object.assign(frame, {renderer, object: context.object ?? state.object, material: context.material ?? state.material,
-      camera: context.camera ?? null, scene: context.scene ?? null, compute: null,
-      renderId: context.renderId ?? renderer.info.calls});
-    for (const key of ['frameId', 'time', 'deltaTime']) if (context[key] !== undefined) frame[key] = context[key];
-    try { return run(); } finally { Object.assign(frame, previous); }
+    // A draw enters this scope for the observer and each node phase. Keep
+    // snapshots local to the call so nested renders cannot overwrite them.
+    const {renderer: previousRenderer, scene, camera, object, material, compute, frameId, renderId, time, deltaTime} = frame;
+    const nextObject = context.object ?? state.object, nextMaterial = context.material ?? state.material;
+    const nextCamera = context.camera ?? null, nextScene = context.scene ?? null;
+    const nextRenderId = context.renderId ?? renderer.info.calls;
+    try {
+      frame.renderer = renderer;
+      frame.object = nextObject;
+      frame.material = nextMaterial;
+      frame.camera = nextCamera;
+      frame.scene = nextScene;
+      frame.compute = null;
+      frame.renderId = nextRenderId;
+      if (context.frameId !== undefined) frame.frameId = context.frameId;
+      if (context.time !== undefined) frame.time = context.time;
+      if (context.deltaTime !== undefined) frame.deltaTime = context.deltaTime;
+      return run();
+    } finally {
+      frame.renderer = previousRenderer;
+      frame.scene = scene;
+      frame.camera = camera;
+      frame.object = object;
+      frame.material = material;
+      frame.compute = compute;
+      frame.frameId = frameId;
+      frame.renderId = renderId;
+      frame.time = time;
+      frame.deltaTime = deltaTime;
+    }
   }
   // The PMREM inputs a full check accepted during this render: identity,
   // version, mapping and orientation flags, and the generator's target size.
@@ -3349,6 +3372,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
   function after(descriptor, context = {}) {
     const state = stateOf(descriptor);
     if (bundleRefresh(bundleRecord(state, context), context) === three.RenderObjectRefreshType.NONE) return;
+    if (!state.builder.updateAfterNodes.length) return;
     return withFrame(state, context, () => { for (const node of state.builder.updateAfterNodes) frame.updateAfterNode(node); });
   }
   // A capture check that rejects a draw sends it through the complete path at

@@ -1059,6 +1059,9 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
         binding.programGeometry = programs.geometry?.(binding.nodeProgram) ?? binding.geometry;
         binding.raster = raster(binding.material, {mrt, textures: destination?.textures ?? null,
           topology: binding.nodeProgram.topology ?? (binding.nodeProgram.wireframe ? 'lines' : 'triangles')});
+        // Bundle raster state is recorded once. A version change builds a
+        // new binding, while warm geometry replacements keep this snapshot.
+        if (binding.bundle) binding.bundleRasterKey = JSON.stringify(binding.raster);
         if (shadowPass) binding.shadowState = Object.freeze(captureThreeShadowMaterialState(binding.material));
         Object.freeze(binding);
         if (binding.retained ? programs.sampledBindings(binding.nodeProgram) : programs.textures(binding.nodeProgram).length) {
@@ -1245,7 +1248,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
         if (bytes > maxUniformBytes) fail('LIMIT', 'Native geometry exceeds the pending capture byte budget');
       }
       const capturedGeometry = draw.bundleGeometry?.geometry ?? captured.programGeometry;
-      if (capturedGeometry) {
+      if (capturedGeometry && draw.binding.programGeometry !== capturedGeometry) {
         // Distinct edge versions used by the same program in one render need
         // distinct GPU index residencies, not consecutive writes before submit.
         const previous = draw.binding;

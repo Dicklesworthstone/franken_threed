@@ -618,6 +618,24 @@ function uniformBytes(command, binding) {
   return resource.buffer.bytes.slice(packet.offset + resource.offset, packet.offset + resource.offset + resource.size);
 }
 
+test('uniform-only draws reuse binding ranges without aliasing a different packing of the same layout', async t => {
+  const f = rig(t), first = multiUniformProgram(f), padded = multiUniformProgram(f);
+  padded.groups[0].uniforms[0].offset = 512;
+  padded.groups[0].byteLength = 544;
+  const a = await f.add([], {nodeProgram: first}), b = await f.add([], {nodeProgram: padded});
+  assert.equal(a.bindGroupLayouts[0], b.bindGroupLayouts[0]);
+  f.owner.begin();
+  const x = f.stage(a, [10]), y = f.stage(b, [20]), z = f.stage(a, [30]);
+  f.owner.prepare(); f.owner.write();
+  const group = command => command.nodeProgram.groups[0].group;
+  assert.equal(group(x), group(z));
+  assert.notEqual(group(x), group(y));
+  assert.equal(group(x).entries[1].resource.offset, 256);
+  assert.equal(group(y).entries[1].resource.offset, 512);
+  for (const [command, value] of [[x, 10], [y, 20], [z, 30]])
+    assert.ok(uniformBytes(command, 5).every(byte => byte === value));
+});
+
 test('multiple UBOs share a source group with sampled and storage resources without merging draw histories', async t => {
   const f = rig(t, {maxDraws: 2}), program = multiUniformProgram(f, {mixed: true});
   const pending = f.add([], {nodeProgram: program});
