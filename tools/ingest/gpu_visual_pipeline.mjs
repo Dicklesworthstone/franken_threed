@@ -599,6 +599,62 @@ export function packVisualCompositeUniforms({
   return buf;
 }
 
+// Forward exposure only needs the lens and pose, without traversing the
+// scene for lights or constructing the matrices used for TAA reprojection.
+// Read pose from the captured camera and identity from its live source.
+export function captureVisualCameraHistory(camera, identity, pm, mw, previous, next, projectionOnly = false) {
+  const orthographic = Boolean(camera?.isOrthographicCamera ||
+    (!camera?.isPerspectiveCamera && pm && pm.length >= 16 && pm[15] === 1 && pm[11] === 0));
+  const rawNear = Number(camera?.near);
+  const near = Number.isFinite(rawNear) && rawNear > 0 ? Math.max(rawNear, 1e-4) : 0.1;
+  const rawFar = Number(camera?.far);
+  const far = Number.isFinite(rawFar) && rawFar > near ? rawFar : Math.max(100.0, near + 1.0);
+  const hasMw = Boolean(mw && mw.length >= 16 && Number.isFinite(mw[12]));
+  const px = hasMw ? mw[12] : 0;
+  const py = hasMw ? mw[13] : 0;
+  const pz = hasMw ? mw[14] : 0;
+  const len = hasMw ? Math.hypot(mw[8], mw[9], mw[10]) : 0;
+  const valid = Number.isFinite(len) && len > 1e-6;
+  const fx = valid ? -mw[8] / len : 0;
+  const fy = valid ? -mw[9] / len : 0;
+  const fz = valid ? -mw[10] / len : -1;
+  let fovYRadians = Math.PI / 3;
+  if (!orthographic && camera) {
+    const hasLens = Number.isFinite(pm?.[5]) && Math.abs(pm[5]) > 1e-5;
+    if (!projectionOnly && typeof camera.getEffectiveFOV === 'function') {
+      const eff = Number(camera.getEffectiveFOV());
+      if (Number.isFinite(eff) && eff > 0 && eff < 180) fovYRadians = (eff * Math.PI) / 180;
+    } else if ((!projectionOnly || !hasLens) && Number.isFinite(Number(camera.fov)) && camera.fov > 0 && camera.fov < 180) {
+      const zoom = Number.isFinite(Number(camera.zoom)) && camera.zoom > 0 ? camera.zoom : 1.0;
+      fovYRadians = 2.0 * Math.atan(Math.tan((camera.fov * Math.PI) / 360) / zoom);
+    } else if (hasLens) {
+      fovYRadians = 2.0 * Math.atan(1.0 / Math.abs(pm[5]));
+    }
+  }
+  fovYRadians = Math.max(0.05, Math.min(Math.PI - 0.05, fovYRadians));
+  const orthoScale = orthographic && Number.isFinite(pm?.[5]) ? Math.abs(pm[5]) : 0;
+  const cut = !previous?.initialized || previous.camera !== identity ||
+    previous.orthographic !== orthographic ||
+    Math.abs(previous.near - near) / Math.max(near, 1e-4) > 0.05 ||
+    Math.abs(previous.far - far) / Math.max(far, 1e-4) > 0.05 ||
+    Math.abs(previous.fovYRadians - fovYRadians) > 0.05 ||
+    (orthographic && Math.abs(previous.orthoScale - orthoScale) > 0.05 * orthoScale) ||
+    (hasMw && previous.hasMw && (
+      (px - previous.px) ** 2 + (py - previous.py) ** 2 + (pz - previous.pz) ** 2 > 25 ||
+      fx * previous.fx + fy * previous.fy + fz * previous.fz < 0.7));
+  next.initialized = true;
+  next.camera = identity;
+  next.orthographic = orthographic;
+  next.orthoScale = orthoScale;
+  next.near = near;
+  next.far = far;
+  next.fovYRadians = fovYRadians;
+  next.hasMw = hasMw;
+  next.px = px; next.py = py; next.pz = pz;
+  next.fx = fx; next.fy = fy; next.fz = fz;
+  return cut;
+}
+
 /**
  * Extracts physically accurate camera projection (`fovYRadians`, `near`, `far`,
  * `orthographic`, `orthoHalfWidth`, `orthoHalfHeight`), primary directional-light
@@ -611,31 +667,13 @@ export function extractVisualCameraAndLightParams(input, prevState = null) {
   const scene = input && typeof input === 'object' ? (input.scene ?? null) : null;
 
   const pm = camera?.projectionMatrix?.elements;
-  const orthographic = Boolean(
-    camera?.isOrthographicCamera ||
-      (!camera?.isPerspectiveCamera && pm && pm.length >= 16 && pm[15] === 1 && pm[11] === 0),
-  );
-
-  const rawNear = Number(camera?.near);
-  const near = Number.isFinite(rawNear) && rawNear > 0 ? Math.max(rawNear, 1e-4) : 0.1;
-  const rawFar = Number(camera?.far);
-  const far = Number.isFinite(rawFar) && rawFar > near ? rawFar : Math.max(100.0, near + 1.0);
-
-  let fovYRadians = Math.PI / 3;
-  if (!orthographic && camera) {
-    if (typeof camera.getEffectiveFOV === 'function') {
-      const eff = Number(camera.getEffectiveFOV());
-      if (Number.isFinite(eff) && eff > 0 && eff < 180) {
-        fovYRadians = (eff * Math.PI) / 180;
-      }
-    } else if (Number.isFinite(Number(camera.fov)) && camera.fov > 0 && camera.fov < 180) {
-      const zoom = Number.isFinite(Number(camera.zoom)) && camera.zoom > 0 ? camera.zoom : 1.0;
-      fovYRadians = 2.0 * Math.atan(Math.tan((camera.fov * Math.PI) / 360) / zoom);
-    } else if (pm && pm.length >= 16 && Number.isFinite(pm[5]) && Math.abs(pm[5]) > 1e-5) {
-      fovYRadians = 2.0 * Math.atan(1.0 / Math.abs(pm[5]));
-    }
-  }
-  fovYRadians = Math.max(0.05, Math.min(Math.PI - 0.05, fovYRadians));
+  const mw = camera?.matrixWorld?.elements;
+  const tracked = Boolean(prevState && typeof prevState === 'object');
+  // Commit the pose with its view-projection only after scene extraction
+  // succeeds. An exception from a scene getter must leave both unchanged.
+  const pose = {};
+  const resetHistory = captureVisualCameraHistory(camera, input?.visualCamera ?? camera, pm, mw, prevState, pose) && tracked;
+  const {orthographic, near, far, fovYRadians, hasMw, fx, fy, fz} = pose;
 
   let orthoHalfWidth = 1.0;
   let orthoHalfHeight = 1.0;
@@ -735,28 +773,16 @@ export function extractVisualCameraAndLightParams(input, prevState = null) {
     lightViewDir = worldToViewDir(sunDirection[0], sunDirection[1], sunDirection[2]);
   }
 
-  // Automatic TAA history reset on camera cut / teleport / projection change
-  let resetHistory = false;
-  const mw = camera?.matrixWorld?.elements;
-  const hasMw = Boolean(mw && mw.length >= 16 && Number.isFinite(mw[12]));
-  const px = hasMw ? mw[12] : 0;
-  const py = hasMw ? mw[13] : 0;
-  const pz = hasMw ? mw[14] : 0;
   const rawRightLen = hasMw ? Math.hypot(mw[0], mw[1], mw[2]) : 0;
   const rawUpLen = hasMw ? Math.hypot(mw[4], mw[5], mw[6]) : 0;
-  const rawFwdLen = hasMw ? Math.hypot(mw[8], mw[9], mw[10]) : 0;
   const validRight = Number.isFinite(rawRightLen) && rawRightLen > 1e-6;
   const validUp = Number.isFinite(rawUpLen) && rawUpLen > 1e-6;
-  const validFwd = Number.isFinite(rawFwdLen) && rawFwdLen > 1e-6;
   const rx = validRight ? mw[0] / rawRightLen : 1;
   const ry = validRight ? mw[1] / rawRightLen : 0;
   const rz = validRight ? mw[2] / rawRightLen : 0;
   const ux = validUp ? mw[4] / rawUpLen : 0;
   const uy = validUp ? mw[5] / rawUpLen : 1;
   const uz = validUp ? mw[6] / rawUpLen : 0;
-  const fx = validFwd ? -mw[8] / rawFwdLen : 0;
-  const fy = validFwd ? -mw[9] / rawFwdLen : 0;
-  const fz = validFwd ? -mw[10] / rawFwdLen : -1;
 
   let prevClipFromCurView = null;
   const mwiCam = camera?.matrixWorldInverse?.elements;
@@ -785,27 +811,7 @@ export function extractVisualCameraAndLightParams(input, prevState = null) {
     if (allFinite) curViewProj = vp;
   }
 
-  if (prevState && typeof prevState === 'object') {
-    // Identity gates history only. Projection and pose always come from the
-    // captured camera, even if its live source has moved before submission.
-    const cameraIdentity = input?.visualCamera ?? camera;
-    if (!prevState.initialized) {
-      resetHistory = true;
-    } else if (
-      prevState.camera !== cameraIdentity ||
-      prevState.orthographic !== orthographic ||
-      Math.abs(prevState.near - near) / Math.max(near, 1e-4) > 0.05 ||
-      Math.abs(prevState.far - far) / Math.max(far, 1e-4) > 0.05 ||
-      Math.abs(prevState.fovYRadians - fovYRadians) > 0.05
-    ) {
-      resetHistory = true;
-    } else if (hasMw && prevState.hasMw) {
-      const jumpSq = (px - prevState.px) ** 2 + (py - prevState.py) ** 2 + (pz - prevState.pz) ** 2;
-      const rotDot = fx * prevState.fx + fy * prevState.fy + fz * prevState.fz;
-      if (jumpSq > 25.0 || rotDot < 0.7) {
-        resetHistory = true;
-      }
-    }
+  if (tracked) {
     if (!resetHistory && curViewProj && prevState.prevViewProj) {
       let moved = false;
       for (let i = 0; i < 16; i++) {
@@ -839,19 +845,7 @@ export function extractVisualCameraAndLightParams(input, prevState = null) {
         if (finiteReproj) prevClipFromCurView = reproj;
       }
     }
-    prevState.initialized = true;
-    prevState.camera = cameraIdentity;
-    prevState.orthographic = orthographic;
-    prevState.near = near;
-    prevState.far = far;
-    prevState.fovYRadians = fovYRadians;
-    prevState.hasMw = hasMw;
-    prevState.px = px;
-    prevState.py = py;
-    prevState.pz = pz;
-    prevState.fx = fx;
-    prevState.fy = fy;
-    prevState.fz = fz;
+    Object.assign(prevState, pose);
     prevState.prevViewProj = curViewProj;
   }
 

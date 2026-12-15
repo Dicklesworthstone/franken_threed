@@ -8,7 +8,7 @@ import {createGpuCanvasRenderer} from './gpu_canvas_renderer.mjs';
 import {createGpuRenderTarget, GpuRenderTargetError} from './gpu_render_target.mjs';
 import {BLOOM_RECOMBINE_WGSL, createGpuAnimationBloom} from './animation_bloom.mjs';
 import {ANIMATION_DITHER_MODES, animationOutputSettings, animationOutputColorMatrix, createGpuAnimationOutput} from './animation_output.mjs';
-import {createGpuVisualQualityPipeline, extractVisualCameraAndLightParams} from './gpu_visual_pipeline.mjs';
+import {captureVisualCameraHistory, createGpuVisualQualityPipeline, extractVisualCameraAndLightParams} from './gpu_visual_pipeline.mjs';
 import {createGpuTextureVisualPipeline} from './gpu_texture_visual_pipeline.mjs';
 import {selectThinMrtAttachmentPlan, GBUFFER_MOTION_SENTINEL, MRT_FLAG_FORWARD_INDIRECT} from './gpu_gbuffer.mjs';
 import {createGpuAutoExposure} from './gpu_auto_exposure.mjs';
@@ -130,6 +130,11 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
     let lastDofDispatched = false, lastStudioGroundDispatched = false;
     let convergedCache = null, lastIdleReused = false;
     const visualCameraState = {initialized: false};
+    let previousMeter = null, pendingMeter = null;
+    if (forwardExposure && !activePreset) {
+      previousMeter = {initialized: false};
+      pendingMeter = {initialized: false};
+    }
     const retiredVisualTextures = new Set();
     let outputProfile = {outputColorSpace: outputColorSpace ?? (target.srgbView === false ? 'linear' : 'srgb'),
       outputColorMatrix, sourceOutput, dither};
@@ -202,6 +207,7 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
       }
     }
     function release() {
+      previousMeter = pendingMeter = null;
       signal.removeEventListener('abort', aborted);
       const a = renderer, b = finalOutput, c = offscreen, d = visualBloom, e = autoExposure;
       const f = bokehDof, g = studioCyclorama, h = hizCuller;
@@ -719,14 +725,24 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
               const bloom = visualBloom ? visualBloom.encode(post, presentSource)
                 : activeVisualPipeline?.encodeCurrentBloom?.(post, presentSource);
               haloPasses = visualBloom ? 0 : (bloom?.passes ?? 0);
-              const cam = contactSamples ? input?.camera : null;
+              const cam = contactSamples || pendingMeter ? input?.camera ?? null : null;
               const lens = cam?.projectionMatrix?.elements;
               const yScale = Math.abs(lens?.[5]);
-              contactActive = Boolean(cam?.isPerspectiveCamera && !cam.isArrayCamera && !renderMeta?.hasArrayViews &&
+              contactActive = Boolean(contactSamples && cam?.isPerspectiveCamera && !cam.isArrayCamera && !renderMeta?.hasArrayViews &&
                 cam.near > 0 && cam.far > cam.near && yScale > 0 && Number.isFinite(yScale) &&
                 !sceneFrame.scissor && !sceneFrame.viewport);
               const freezeAutoExposure = Boolean(activePreset && (idleState?.progressiveN ?? 0) > 0 && autoExposure?.frameCount > 0);
+              let meteredView = false;
               if (autoExposure && !autoExposure.disposed && !freezeAutoExposure) {
+                let reset = lastVisualResult?.effectiveReset;
+                if (pendingMeter) {
+                  reset = captureVisualCameraHistory(cam, input?.visualCamera ?? cam, lens,
+                    cam?.matrixWorld?.elements, previousMeter, pendingMeter, true) ||
+                    previousMeter.width !== source.width || previousMeter.height !== source.height;
+                  pendingMeter.width = source.width;
+                  pendingMeter.height = source.height;
+                  meteredView = true;
+                }
                 autoExposure.dispatchTexture(post, presentSource, {
                   timestamp: frame.timestamp,
                   glareEnabled: contactActive,
@@ -734,7 +750,7 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
                   // Permit the existing meter to expose HDR interiors below
                   // the floor used to brighten under-lit legacy scenes.
                   ...(forwardExposure && renderMeta?.panelLighting ? {minExposure:0.08} : {}),
-                  ...(lastVisualResult?.effectiveReset ? {reset: true} : {}),
+                  ...(reset ? {reset: true} : {}),
                   ...(renderMeta?.continuousLaw?.maxExposure !== undefined ? {maxExposure: renderMeta.continuousLaw.maxExposure} : {}),
                 });
                 if (activePreset) autoExposure.encodeConvergenceProbe(post);
@@ -765,6 +781,13 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
                   : {}),
                 timestamp: frame.timestamp,
               }, post, bloom);
+              // A skipped or failed presentation must not consume the next cut.
+              if (meteredView) {
+                const old = previousMeter;
+                previousMeter = pendingMeter;
+                pendingMeter = old;
+                pendingMeter.camera = null;
+              }
               sceneSubmitted();
               renderMeta?.commitMotion?.();
               activeVisualPipeline?.pollInteriorOcclusionProbe?.();

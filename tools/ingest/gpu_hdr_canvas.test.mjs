@@ -293,6 +293,54 @@ for(const sampleCount of [1,4]) test(`automatic forward output samples ${sampleC
   drained(f);
 });
 
+test('forward exposure follows presented camera snapshots across cuts and smooth motion', async () => {
+  const {f, compute} = studioFixture();
+  f.source.forwardStudio = true;
+  const owner = await make(f, {forwardExposure: true});
+  const a = {}, b = {};
+  const view = (visualCamera, x = 0, yaw = 0, scale = 2, ortho = false) => ({
+    visualCamera,
+    scene: {get children() { assert.fail('metering must not traverse the scene'); }},
+    camera: {
+      isPerspectiveCamera: !ortho, isOrthographicCamera: ortho, near: 0.1, far: 100,
+      getEffectiveFOV() { assert.fail('use the captured projection'); },
+      projectionMatrix: {elements: [2,0,0,0, 0,scale,0,0, 0,0,-1,ortho ? 0 : -1, 0,0,-0.1,ortho ? 1 : 0]},
+      matrixWorld: {elements: [Math.cos(yaw),0,-Math.sin(yaw),0, 0,1,0,0, Math.sin(yaw),0,Math.cos(yaw),0, x,0,0,1]},
+    },
+  });
+  const {writes} = f.calls;
+  let frames = 0;
+  function present(input, reset, reason) {
+    owner.render(input);
+    const meter = writes.filter(({buffer}) => buffer.descriptor.label === 'f3d-auto-exposure-u');
+    assert.equal(meter.length, ++frames, reason);
+    const {bytes} = meter.at(-1);
+    assert.equal(new DataView(bytes.buffer, bytes.byteOffset).getUint32(8, true) & 1, reset, reason);
+    assert.equal(compute.length, 2 * frames, 'one histogram and reduction per presentation');
+  }
+  present(view(a), 1, 'first frame');
+  present(view(a, 0.1, 0.1), 0, 'queued copy during a pan');
+  owner.render(view(b), {outputEnabled: false});
+  f.sourceControls.renderError = Error('prepare source first');
+  assert.throws(() => owner.render(view(b)), /prepare source first/);
+  f.sourceControls.renderError = null;
+  present(view(a), 0, 'offscreen and failed draws leave the last view intact');
+  present(view(b), 1, 'new camera at identical pose');
+  present(view(b), 0, 'same view');
+  present(view(b, 8), 1, 'teleport');
+  present(view(b, 8, 1.5), 1, 'turn');
+  present(view(b, 8, 1.5, 4), 1, 'perspective zoom');
+  present(view(b, 8, 1.5, 4, true), 1, 'projection change');
+  present(view(b, 8, 1.5, 2, true), 1, 'orthographic zoom');
+  present(view(b, 8, 1.5, 2, true), 0, 'repeat orthographic view');
+  owner.setSize(32, 16);
+  present(view(b, 8, 1.5, 2, true), 1, 'resize');
+  present(view(b, 8, 1.5, 2, true), 0, 'settled size');
+  await owner.whenIdle();
+  owner.dispose();
+  drained(f);
+});
+
 test('a failed combined submit rejects the opaque fence without replay or motion publication', async () => {
   const {f} = studioFixture();
   Object.assign(f.device.limits, {maxColorAttachments: 8, maxColorAttachmentBytesPerSample: 64});
