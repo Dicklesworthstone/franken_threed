@@ -17,7 +17,7 @@ const common = /* wgsl */ `
 struct Panel {
   center: vec4f, // w = number of faces belonging to the object
   u: vec4f, v: vec4f, // unit tangent, half extent
-  n: vec4f, // w = repeated surface detail, 2 for a dark tile seam
+  n: vec4f, // w = surface detail, 2 for a tile seam, negative pool depth
   color: vec4f, // w = transmission
   emission: vec4f, // w = basic (1), metal fitting (-1), other (0)
   tex_u: vec4f, tex_v: vec4f,
@@ -145,7 +145,21 @@ fn sun_main(@builtin(global_invocation_id) gid:vec3u){
   var tint=vec3f(1);
   for(var layer=0;layer<8;layer++){
     let hit=room_hit(entry+t*d,d,span-t);
-    if(hit.id<0 || room.panels[hit.id].color.w==0.0 || room.panels[hit.id].n.w<0.0){
+    if(hit.id>=0 && room.panels[hit.id].n.w<0.0){
+      // Preserve the illumination reaching the water even in open air.
+      // Without a window the air interval has zero length. Trace the bent
+      // segment once per column. Alpha 1..254 holds the depth fraction to
+      // the first submerged blocker. Zero is dark and 255 is air only.
+      let end=t+hit.t;
+      let start=select(t,end,t==0.0);
+      let below=refract(d,vec3f(0,1,0),0.75019);
+      let reach=room_hit(entry+d*end,below,span);
+      let depth=saturate(below.y*reach.t/room.panels[hit.id].n.w);
+      let code=(1.0+round(depth*253.0))/255.0;
+      room.columns[i]=vec2u(pack4x8unorm(vec4f(tint,code)),pack2x16float(vec2f(start,end)/span));
+      break;
+    }
+    if(hit.id<0 || room.panels[hit.id].color.w==0.0){
       if(t>0.0 && any(tint>vec3f(0.5/255.0))){
         room.columns[i]=vec2u(pack4x8unorm(vec4f(tint,1)),pack2x16float(vec2f(t,t+hit.t)/span));
       }
@@ -340,6 +354,13 @@ fn bake_main(@builtin(global_invocation_id) gid: vec3u) {
 const daylightScatter=/* wgsl */ `
 fn sun_integral(x:vec3f, eye:vec4f, pixel:vec2f) -> vec4f {
   if(room.sunlight.w<=0.0 || eye.w>0.0){return vec4f(0);}
+  if(room.optics.x>0.0){
+    let p=room.panels[u32(room.optics.x)-1u];
+    if(max(eye.y,x.y)<=p.center.y && min(eye.y,x.y)>=p.center.y+p.n.w &&
+        all(abs(panel_uv(p,eye.xyz))<=vec2f(1)) && all(abs(panel_uv(p,x))<=vec2f(1))){
+      return vec4f(0);
+    }
+  }
   let distance=length(eye.xyz-x);
   let v=(eye.xyz-x)/max(distance,1e-7);
   let basis=transpose(sun_frame());
@@ -449,6 +470,84 @@ struct Focus { @builtin(position) clip:vec4f, @location(0) source:vec2f }
 }
 `;
 
+// Keep the air and water integrals separate. Only the part of a segment
+// inside the finite pool should tint a wall, prop or view of the sky.
+const waterColumn=/* wgsl */ `
+var<private> water_reflection:f32;
+fn pool_column(uv:vec2f) -> vec4f {
+  let ij=vec2u(clamp(uv*${SUN_GRID}.0,vec2f(0),vec2f(${SUN_GRID-1})));
+  return unpack4x8unorm(room.columns[ij.x+ij.y*${SUN_GRID}u].x);
+}
+fn pool_reach(code:f32) -> f32 {
+  return (code*255.0-1.0)/253.0;
+}
+fn wet_interval(p:Panel,a:vec3f,b:vec3f) -> vec2f {
+  let start=vec3f(panel_uv(p,a),2.0*(a.y-p.center.y)/p.n.w-1.0);
+  let end=vec3f(panel_uv(p,b),2.0*(b.y-p.center.y)/p.n.w-1.0);
+  let d=end-start;
+  let parallel=abs(d)<vec3f(1e-6);
+  if(any(parallel & (abs(start)>vec3f(1)))){return vec2f(0);}
+  let inv=1.0/select(d,vec3f(1),parallel);
+  let t0=(-1.0-start)*inv;
+  let t1=(1.0-start)*inv;
+  let lo=select(min(t0,t1),vec3f(0),parallel);
+  let hi=select(max(t0,t1),vec3f(1),parallel);
+  return vec2f(max(0.0,max(lo.x,max(lo.y,lo.z))),min(1.0,min(hi.x,min(hi.y,hi.z))));
+}
+fn water_column(rgb:vec3f,eye:vec3f,x:vec3f,seed:f32) -> vec3f {
+  if(room.optics.x==0.0){return rgb;}
+  let p=room.panels[u32(room.optics.x)-1u];
+  if(min(x.y,eye.y)>=p.center.y){return rgb;}
+  let interval=wet_interval(p,eye,x);
+  let delta=x-eye;
+  let span=(interval.y-interval.x)*length(delta);
+  if(span<=room.state.z){return rgb;}
+  let trans=absorption(span,p);
+  let haze=vec3f(0.018,0.20,0.36)*room.sky.rgb;
+  var light=vec3f(0);
+  if(room.sun.y>0.0 && any(room.sunlight.rgb>vec3f(0))){
+    // Project the ends of the ray to the wave plane once. The refracted
+    // sunlight coordinates and light-space depths are affine along it.
+    let ray=water_path(vec3f(0,1,0));
+    let a=eye+interval.x*delta;
+    let b=eye+interval.y*delta;
+    let topA=a-ray*(p.center.y-a.y);
+    let topB=b-ray*(p.center.y-b.y);
+    let uvA=0.5+0.5*panel_uv(p,topA);
+    let uvB=0.5+0.5*panel_uv(p,topB);
+    let basis=transpose(sun_frame())*(1.0/(7.0*room.bounds.w));
+    let center=room.bounds.xyz+2.0*room.bounds.w;
+    let entryA=(basis*(topA-center)).xy+0.5;
+    let entryB=(basis*(topB-center)).xy+0.5;
+    let qa=basis*(a-center);
+    let qb=basis*(b-center);
+    let thickness=span*5.0/max(p.u.w,p.v.w);
+    let mu=saturate(dot(normalize(delta),-normalize(ray)));
+    let forward=mu*mu*mu;
+    let phase=0.0045+0.044*forward*forward;
+    for(var i=0u;i<8u;i++){
+      let f=(f32(i)+seed)*0.125;
+      let uv=mix(uvA,uvB,f);
+      if(any(uv<vec2f(0)) || any(uv>vec2f(1))){continue;}
+      let access=pool_column(mix(entryA,entryB,f));
+      let depth=(mix(a.y,b.y,f)-p.center.y)/p.n.w;
+      if(access.a==0.0 || access.a==1.0 || depth>pool_reach(access.a)+0.005){continue;}
+      let q=mix(qa,qb,f);
+      let shadow=prop_visibility(q.xy+0.5,0.5-q.z);
+      let lens=textureSampleLevel(pool_flux,mirror_sampler,uv,0.0).r;
+      let extinction=exp(-0.21*thickness*f);
+      light+=access.rgb*shadow*extinction*mix(0.48,min(lens,3.5),0.64);
+    }
+    light*=vec3f(0.23,0.79,1.0)*room.sunlight.rgb*(phase*thickness*0.125);
+  }
+  return mix(haze,rgb,trans)+light;
+}
+fn pool_view(rgb:vec3f,eye:vec4f,x:vec3f,pixel:vec2f) -> vec3f {
+  if(eye.w>0.0){return rgb;}
+  return water_column(rgb,eye.xyz,x,fract(52.983*fract(dot(pixel,vec2f(0.06711056,0.00583715)))));
+}
+`;
+
 function fragment(group,mirror,glazing,water,shadows) {
   return /* wgsl */ `
 @group(${group}) @binding(12) var<storage,read> room: Room;
@@ -464,19 +563,31 @@ fn prop_visibility(uv:vec2f,d:f32) -> f32 {
 ${water?`@group(${group}) @binding(16) var pool_flux:texture_2d<f32>;
 ${ripples}
 fn absorption(depth:f32,p:Panel) -> vec3f {
-  let loss=vec3f(0.36,0.085,0.045)+0.36*(1.0-clamp(p.color.rgb,vec3f(0),vec3f(1)));
+  let loss=vec3f(0.135,0.046,0.023)+0.125*(1.0-clamp(p.color.rgb,vec3f(0),vec3f(1)));
   return exp(-loss*depth*(5.0/max(p.u.w,p.v.w)));
 }
+${waterColumn}
 fn pool_sun(x:vec3f) -> vec3f {
-  if(room.optics.x==0.0 || room.sun.y<=0.0){return vec3f(1);}
-  let p=room.panels[u32(room.optics.x)-1u];
-  let depth=p.center.y-x.y;
-  if(depth<=room.state.z){return vec3f(1);}
-  let path=water_path(vec3f(0,1,0))*depth;
-  let uv=panel_uv(p,x-path)*0.5+0.5;
-  if(any(uv<vec2f(0)) || any(uv>vec2f(1))){return vec3f(1);}
-  let flux=textureSampleLevel(pool_flux,mirror_sampler,uv,0.0).r;
-  return absorption(length(path),p)*mix(1.0,min(flux,5.0),0.88*saturate(depth/room.optics.w));
+  if(room.optics.x>0.0 && room.sun.y>0.0){
+    let p=room.panels[u32(room.optics.x)-1u];
+    let depth=p.center.y-x.y;
+    if(depth>room.state.z && depth<=-p.n.w+room.state.z && all(abs(panel_uv(p,x))<=vec2f(1))){
+      let path=water_path(vec3f(0,1,0))*depth;
+      let top=x-path;
+      let uv=panel_uv(p,top)*0.5+0.5;
+      if(all(uv>=vec2f(0)) && all(uv<=vec2f(1))){
+        let q=transpose(sun_frame())*(top-room.bounds.xyz-2.0*room.bounds.w)/(7.0*room.bounds.w);
+        let code=pool_column(q.xy+0.5).a;
+        if(code>0.0 && code<1.0 && depth/(-p.n.w)>pool_reach(code)+0.005){return vec3f(0);}
+        // Keep the original stained-glass detail. The cached light volume
+        // resolves blockers, while the exact pane UV starts at the surface.
+        let tint=room_visibility(top,room.sun.xyz,1e8)*0.96;
+        let flux=textureSampleLevel(pool_flux,mirror_sampler,uv,0.0).r;
+        return tint*absorption(length(path),p)*mix(1.0,min(flux,5.0),0.88*saturate(depth/room.optics.w));
+      }
+    }
+  }
+  return room_visibility(x,room.sun.xyz,1e8);
 }`:""}
 fn room_sun_filter(x:vec3f) -> vec3f {
   var visibility=1.0;
@@ -491,7 +602,12 @@ fn room_sun_filter(x:vec3f) -> vec3f {
     visibility=0.25*(prop_visibility(uv+a,d)+prop_visibility(uv-a,d)
       +prop_visibility(uv+b,d)+prop_visibility(uv-b,d));
   }`:""}
-  return vec3f(visibility)${water?"*pool_sun(x)":""};
+  return visibility*${water?"pool_sun(x)":"room_visibility(x,room.sun.xyz,1e8)"};
+}
+fn surface_sun(x:vec3f,n:vec3f) -> vec3f {
+  let nl=dot(n,room.sun.xyz);
+  if(nl<=0.0){return vec3f(0);}
+  return room.sunlight.rgb*nl*room_sun_filter(x);
 }
 ${glazing?daylightScatter:""}
 fn cached_light(i:u32) -> vec3f {
@@ -630,9 +746,9 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
     let p=room.panels[face];
     let uv=panel_uv(p,x);
     indirect=chart_light(u32(face),uv);
-    ${water?`waterFace=f32(face+1)==room.optics.x && v.y>0.0;
+    ${water?`waterFace=f32(face+1)==room.optics.x;
     if(waterFace){
-      reflectedN=water_normal(p,uv);
+      reflectedN=water_normal(p,uv)*select(-1.0,1.0,v.y>=0.0);
       finish=clamp(rough,0.035,0.16);
     }`:""}
     if(p.color.w>0.0){
@@ -641,23 +757,11 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
       indirect+=p.color.w*(room.sky.rgb+room.sunlight.rgb*back*0.31830989);
     }
     // Vary finish in surface space. Keep photographic color in its own map.
-    if(p.n.w>0.0){
+    if(p.n.w==1.0){
       let xy=uv*vec2f(p.u.w,p.v.w)*3.0/room.bounds.w;
       let mottling=sin(dot(xy,vec2f(2.7,1.35))+sin(xy.y*4.2))*sin(xy.y*3.73+xy.x);
       finish=clamp(rough+0.09*mottling,0.02,1.0);
       tint*=1.0+0.055*mottling;
-      if(p.n.w==2.0 && rough<0.5){
-        let q=vec3f(0.5+0.5*uv,1);
-        let st=vec2f(dot(p.tex_u.xyz,q),dot(p.tex_v.xyz,q));
-        let edge=fract(st+0.5)-0.5;
-        let radius=min(abs(edge.x),abs(edge.y));
-        let grain=sin(61.0*xy.x+sin(xy.y*35.0))*sin(57.0*xy.y+xy.x);
-        let joint=1.0-smoothstep(0.001,0.012+0.009*max(0.0,grain),radius);
-        let chip=joint*(1.0-joint);
-        reflectedN=normalize(n+select(p.v.xyz*sign(edge.y),p.u.xyz*sign(edge.x),abs(edge.x)<abs(edge.y))*chip*0.46);
-        finish=mix(finish,0.86,joint);
-        tint*=1.0-0.3*joint;
-      }
     }
     if(abs(p.n.y)<0.15 && p.color.w==0.0 && metal<0.5){
       let wear=chart_wear(u32(face),uv);
@@ -671,6 +775,9 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
     }
     ${mirror?`if(f32(face+1)==room.eye.w && finish<0.52){
       var center=uv*0.5+0.5;
+      if(p.n.w==2.0){
+        center+=vec2f(dot(reflectedN,p.u.xyz),dot(reflectedN,p.v.xyz))*0.16;
+      }
       ${water?`if(waterFace){
         let bend=reflectedN-vec3f(0,1,0);
         center+=vec2f(dot(bend,p.u.xyz),dot(bend,p.v.xyz))*0.22;
@@ -703,7 +810,7 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
       let q=origin+h.t*d+hn*room.state.z;
       let texel=panel_map(p,h.uv);
       let radiance=p.emission.rgb*select(vec3f(1),texel.rgb,p.emission.w>0.0)+p.color.rgb*texel.rgb*(chart_light(u32(h.id),h.uv)
-        +(direct_sun(q,hn)*room_sun_filter(q)+lamp_flux(q,hn))*0.31830989);
+        +(surface_sun(q,hn)+lamp_flux(q,hn))*0.31830989);
       if(p.color.w>0.0){
         incoming=mix(incoming,radiance*(1.0-p.color.w)+incoming*p.color.rgb*texel.rgb*p.color.w*3.14159265,texel.a);
       }else{incoming=radiance;}
@@ -720,23 +827,37 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
   ${water?`if(waterFace){
     // Trace the bent view ray against the same mapped surfaces that light
     // the room. The source blend still reveals uncharted swimmers and props.
-    let pane=room.panels[u32(room.optics.x)-1u];
-    let ray=refract(-v,reflectedN,0.75019);
+    let immersed=v.y<0.0;
+    let eta=select(0.75019,1.333,immersed);
+    let ray=refract(-v,reflectedN,eta);
+    // Outside Snell's window the underside acts as a perfect mirror.
+    if(dot(ray,ray)<0.5){
+      water_reflection=1.0;
+      return reflected;
+    }
     let h=room_hit(x,ray,1e8);
     let deep=vec3f(0.025,0.22,0.27)*(indirect+room.sky.rgb);
-    var through=deep;
+    var through=select(deep,room.sky.rgb*(0.7+0.9*max(0.0,ray.y)),immersed);
     if(h.id>=0){
       let bottom=room.panels[h.id];
       let hn=faceForward(bottom.n.xyz,ray,bottom.n.xyz);
       let q=x+ray*h.t+hn*room.state.z;
       let diffuse=bottom.color.rgb*panel_map(bottom,h.uv).rgb;
       let radiance=bottom.emission.rgb+diffuse*(chart_light(u32(h.id),h.uv)
-        +(direct_sun(q,hn)*room_sun_filter(q)+lamp_flux(q,hn))*0.31830989);
-      through=mix(deep,radiance,absorption(h.t,pane));
+        +(surface_sun(q,hn)+lamp_flux(q,hn))*0.31830989);
+      through=radiance;
+      if(!immersed){through=water_column(through,x,x+ray*h.t,0.5);}
     }
-    let fresnel=0.0204+0.9796*pow(1.0-saturate(dot(v,reflectedN)),5.0);
+    let cosine=select(dot(v,reflectedN),-dot(ray,reflectedN),immersed);
+    let fresnel=0.0204+0.9796*pow(1.0-saturate(cosine),5.0);
+    water_reflection=fresnel;
+    if(immersed){
+      let disk=pow(saturate(dot(ray,room.sun.xyz)),660.0);
+      through+=room.sunlight.rgb*disk*room_visibility(x,ray,1e8);
+      return mix(through,reflected,fresnel);
+    }
     let glint=pow(saturate(dot(d,room.sun.xyz)),360.0);
-    let sun=direct_sun(origin,reflectedN)*room_sun_filter(origin);
+    let sun=surface_sun(origin,reflectedN);
     return mix(through,reflected,fresnel)+sun*glint*1.8;
   }`:""}
   let grazing=1.0-clamp(dot(v,n),0.0,1.0);
@@ -764,8 +885,9 @@ struct Vertex { @builtin(position) clip:vec4f, @location(0) x:vec3f, @location(1
   let panel=room.panels[u32(room.eye.w)-1u];
   let obj=room.prop[i];
   let x=(obj.world*vec4f(pos,1)).xyz;
-  let h=dot(x-panel.center.xyz,panel.n.xyz);
-  let eyeH=dot(room.eye.xyz-panel.center.xyz,panel.n.xyz);
+  let side=dot(room.eye.xyz-panel.center.xyz,panel.n.xyz);
+  let h=dot(x-panel.center.xyz,panel.n.xyz)*sign(side);
+  let eyeH=abs(side);
   let q=panel_uv(panel,x)*eyeH+panel_uv(panel,room.eye.xyz)*h;
   return Vertex(vec4f(q.x,-q.y,h,h+eyeH),x,obj.color.rgb);
 }
@@ -1150,6 +1272,7 @@ function pointPatches(words,count,light,out) {
 // neither dispatches the baker nor uploads the lightmaps.
 export function createSurfaceLight(device,{glossy=false,glazing=false,water=false,propShadows=false}={}) {
   glossy ||= water;
+  glazing ||= water;
   const mirror=glossy||propShadows?createPropViews(device,glossy,propShadows):null;
   const optics=new Float32Array(4+4*WAKES), uploaded=optics.slice();
   const bufferBytes=BYTES+optics.byteLength+(glazing?SUN_BYTES:16);
@@ -1304,9 +1427,9 @@ export function createSurfaceLight(device,{glossy=false,glazing=false,water=fals
            Math.abs(dx*next[i+8]+dz*next[i+10])>next[i+11])continue;
         depth=Math.min(depth,h);
       }
-      next[at+15]=-1;
+      next[at+15]=-Math.min(depth,size*2);
       glass--;
-      if(eye && eye[1]>level)mirrorId=waterId;
+      if(eye && Math.abs(eye[1]-level)>size*1e-5)mirrorId=waterId;
       optics[0]=waterId+1;
       optics[1]=waveTime;
       optics[3]=Math.min(depth,size*0.55);
@@ -1398,7 +1521,7 @@ export function createSurfaceLight(device,{glossy=false,glazing=false,water=fals
         group=device.createBindGroup({layout:pipeline.getBindGroupLayout(0),entries:[{binding:0,resource:{buffer}}]});
       }
       const pass=encoder.beginComputePass({label:'F3D surface light bake'});
-      if(dirty && previous[11]>0){
+      if(dirty && (previous[11]>0 || (optics[0]>0 && previous[5]>0))){
         if(!sunPipeline){
           sunPipeline=device.createComputePipeline({label:'F3D window illumination',layout:'auto',compute:{module,entryPoint:'sun_main'}});
           sunGroup=device.createBindGroup({layout:sunPipeline.getBindGroupLayout(0),entries:[{binding:0,resource:{buffer}}]});
@@ -1429,7 +1552,8 @@ export function createSurfaceLight(device,{glossy=false,glazing=false,water=fals
     dirty=lampDirty=false;
   }
   return {
-    update, encode, glazing, waterPlane:water?waterPlane:null,
+    update, encode, glazing, water, waterPlane:water?waterPlane:null,
+    tiled:o=>ids.has(o) && previous[32+32*ids.get(o)+15]===2,
     fragment:group=>fragment(group,glossy,glazing,water,propShadows), chart:object=>ids.get(object)??-1,
     acceptsHidden:mirror?o=>count>0 && !ids.has(o) && isRoomProp(o):null,
     get patches(){return patchCount?patches:null;},

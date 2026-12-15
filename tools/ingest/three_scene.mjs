@@ -1199,7 +1199,8 @@ export async function createGpuThreeScene(device,scene,{
     const g=fixedGeometry(object)?.geometry??executionGeometry(object.geometry);
     return Boolean(g?.attributes&&g.attributes.normal===undefined);
   };
-  const descriptionKey=(m,topology,object)=>(programCapable(m)&&object?topology+'|'+programVariant(object):topology)+(implicitFlatOf(m,topology,object)?'|flat':'');
+  const poolInterface=(m,object)=>m.side===three.FrontSide && object && m===object.material && surfaceLight?.waterPlane?.(object);
+  const descriptionKey=(m,topology,object)=>(programCapable(m)&&object?topology+'|'+programVariant(object):topology)+(implicitFlatOf(m,topology,object)?'|flat':'')+(poolInterface(m,object)?'|water':'');
   function materialDescription(m,clippingFrame,topology='triangles',object=null){
     if(materialState(m)?.isShaderMaterial)return programDescription(m,topology,object);
     if(object&&programRoute()&&programSupport.shaderLibMaterial(m)){
@@ -1420,12 +1421,24 @@ export async function createGpuThreeScene(device,scene,{
         values.occlusionStrength<0||values.occlusionStrength>1)fail('VALUE','Source material is outside the admitted factor profile');
     if(textureTransforms){options.mapChannels=mapChannels;values.mapTransforms=mapTransforms;}
     const epoch=trackMaterial(source);
-    const sides=!promoteBimodal&&m.transparent&&m.side===three.DoubleSide&&!m.forceSinglePass?['back','front']:[['front','back','double'][m.side]];
+    // Draw a flat pool once, from either side. The fragment shader selects
+    // the index ratio from the eye height. Leave material.side untouched.
+    const sides=poolInterface(source,object)?['double']:!promoteBimodal&&m.transparent&&m.side===three.DoubleSide&&!m.forceSinglePass?['back','front']:[['front','back','double'][m.side]];
+    // Let authored normals, relief and finish maps win. Decide this from the
+    // accepted material, never from a later mutation of the public mesh.
+    let finish=0;
+    if(renderOptions.visualQuality?.forwardStudio && m.isMeshStandardMaterial && m.map &&
+        !m.normalMap && !m.roughnessMap && !m.metalnessMap && !m.bumpMap && !coat &&
+        !m.transparent && !m.transmission && !m.alphaTest && !m.alphaMap && !m.emissiveMap &&
+        m.map.wrapS===three.RepeatWrapping && m.map.wrapT===three.RepeatWrapping &&
+        Math.max(Math.abs(m.map.repeat.x),Math.abs(m.map.repeat.y))>1){
+      finish=/(?:^|[ _.-])(?:tiles?|ceramic|porcelain)(?:$|[ _.-])/i.test(m.name+' '+m.map.name)?2:1;
+    }
     return sides.map(side=>{
       const config={...options,side};
       const structural=[epoch,shading,topology,side,config.vertexColors,config.flatShading,config.alphaMode,config.alphaTest,!!coat,
         config.depthTest,config.depthWrite,config.depthCompare,config.colorWrite,raster.key,...(hashedAlphaKind?[hashedAlphaKind]:[]),...(shadowEnabled?[m.shadowSide??null]:[]),...textureKey];
-      return {options:config,values,structural,clipped,coat,hashedAlphaKind,...(fogEnabled?{receiveFog:m.fog}:{})};
+      return {options:config,values,structural,clipped,coat,hashedAlphaKind,finish,...(fogEnabled?{receiveFog:m.fog}:{})};
     });
   }
   // Derived wireframe geometries share the source attributes; only the edge

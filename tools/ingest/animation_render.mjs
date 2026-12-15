@@ -628,6 +628,54 @@ export function computeShadowTerminatorOffset(nSmooth, nGeom, dposLen, dnLen, st
   return [(nSmooth[0] + tx) * lift, (nSmooth[1] + ty) * lift, (nSmooth[2] + tz) * lift];
 }
 
+// Reconstruct a bounded world-space slope from the original filtered
+// albedo. Differentiate before discard and before branching on draw data.
+// Only a recognized tile gets bevels, a recessed joint and individual glaze.
+const SURFACE_FINISH_WGSL = /* wgsl */ `
+fn surface_finish(n:vec3f, w:vec3f, uv:vec2f, paint:vec3f, rough:f32, mode:f32) -> vec4f {
+  let wx=dpdx(w);
+  let wy=dpdy(w);
+  let ux=dpdx(uv);
+  let uy=dpdy(uv);
+  let luma=sqrt(max(0.0,dot(paint,vec3f(0.2126,0.7152,0.0722))));
+  let grain=vec2f(dpdx(luma),dpdy(luma));
+  let duv=abs(ux.x*uy.y-ux.y*uy.x);
+  let det=dot(n,cross(wx,wy));
+  let footprint=max(length(ux),length(uy));
+  if(mode==0.0 || footprint>=0.22 || duv<1e-14 || abs(det)<1e-16){return vec4f(n,rough);}
+  let fade=1.0-smoothstep(0.04,0.22,footprint);
+  var dh=grain*0.0035;
+  var r=rough+0.06*(0.5-luma);
+  if(mode==2.0){
+    let tile=floor(uv);
+    let local=fract(uv)-0.5;
+    var h=fract(vec3f(tile.xyx)*vec3f(0.1031,0.1030,0.0973));
+    h+=dot(h,h.yzx+33.33);
+    let seed=fract((h.xxy+h.yzz)*h.zyx)-0.5;
+    let seam=0.5-abs(local);
+    let along=select(local.x,local.y,seam.x<seam.y);
+    let chip=sin(along*88.0+seed.z*23.0)*sin(along*151.0+seed.y*32.0);
+    let width=0.016+0.009*max(chip,0.0)*(1.0-smoothstep(0.005,0.035,footprint));
+    let s=max(0.5*footprint,0.001);
+    let distance=min(seam.x,seam.y);
+    let joint=1.0-smoothstep(width*0.32-s,width+s,distance);
+    let band=clamp((distance-0.005+s)/(width+s*2.0),0.0,1.0);
+    let bevel=6.0*band*(1.0-band)*0.004/(width+2.0*s);
+    let axis=select(vec2f(0,1),vec2f(1,0),seam.x<seam.y);
+    // Each tile has its own setting angle and slight convexity. The edge
+    // derivative points in the actual UV direction even on mirrored meshes.
+    let slope=(1.0-joint)*(seed.xy*0.045-0.048*local)-sign(local)*axis*bevel;
+    dh+=vec2f(dot(ux,slope),dot(uy,slope));
+    r=mix(clamp(r+seed.z*0.24,0.05,1.0),0.87,joint);
+  }
+  // Area ratio converts the height (in texture repeats) to scene units.
+  let scale=sqrt(abs(det)/duv);
+  let g=(cross(wy,n)*dh.x+cross(n,wx)*dh.y)*(scale/det);
+  let bounded=g*inverseSqrt(1.0+6.0*dot(g,g));
+  return vec4f(normalize(n-fade*bounded),mix(rough,clamp(r,0.045,1.0),fade));
+}
+`;
+
 function surfaceShader(
   mapMask,
   lit,
@@ -704,6 +752,7 @@ function surfaceShader(
   const sourcePhysical = threeLights && !phong && !toon && !matcap;
   const studio = visualQuality?.forwardStudio === true && threeLights && !toon && !matcap && !depthOnly && !mrtActive;
   const roomLighting = lit && studio && visualQuality.surfaceLight;
+  const deriveFinish = lit && studio && !phong && !coated && (mapMask & 1) && !(mapMask & (2 | 4 | 256 | (1 << 12)));
   const mipVariance = lit && studio && normalMapped && useKaplanyanAA;
   // Independent PBR/specular maps must fit with coating/opacity maps, fog and
   // batched draw indices. Pack pairs of UVs into vec4
@@ -796,6 +845,7 @@ function surfaceShader(
     ? /* wgsl */ `
 struct Light { vector: vec4<f32>, radiance: vec4<f32>, direction: vec4<f32>, cone: vec4<f32> }
 ${roomLighting ? roomLighting.fragment(textured ? 2 : 1) : ""}
+${deriveFinish ? SURFACE_FINISH_WGSL : ""}
 struct Lighting { camera: vec4<f32>, light_params: vec4<f32>, lights: array<Light, ${clusters?.FORWARD_LIGHTS ?? MAX_LIGHTS}>${threeLights ? ", view_x: vec4<f32>, view_y: vec4<f32>, view_z: vec4<f32>" : ""} }
 @group(${textured ? 2 : 1}) @binding(0) var<uniform> lighting: Lighting;${(threeLights || useMultiScatterDirect) && !matcap ? animationDfgWgsl() : ""}${useKaplanyanAA ? "\n" + KAPLANYAN_HILL_SPECULAR_AA_WGSL : ""}${useMultiScatterDirect ? "\n" + MULTI_SCATTERING_GGX_WGSL : ""}${useEonDiffuse ? "\n" + EON_DIFFUSE_WGSL : ""}${useHorizonSpec ? "\n" + HORIZON_SPECULAR_OCCLUSION_WGSL : ""}${shadowTerminatorStrength > 0 ? "\n" + SHADOW_TERMINATOR_OFFSET_WGSL : ""}
 ${bulbs ? BULB_SPECULAR_WGSL : ""}${compact ? clusters.forwardClusterWgsl(textured ? 2 : 1) : ""}${shadowed ? (csm3Shadow ? projectedCsm3PcssWgsl(textured ? 2 : 1, true) : projectedShadowWgsl(textured ? 2 : 1, threeLights && !spotShadows, glRows, spotShadows)) : ""}${environmentCode ? "\n" + environmentCode : ""}
@@ -967,9 +1017,10 @@ ${matcap ? "" : `fn illuminate(base: vec3<f32>, position: vec3<f32>, normal: vec
     }` : ""}${roomLighting ? `
     if (room.state.x > 0.0 && any(result != before_window) &&
         ((light.radiance.w == 0.0 && dot(incoming,room.sun.xyz)>0.99999) || light.radiance.w == 2.0)) {
-      let range = select(length(light.vector.xyz-position),1e8,light.radiance.w == 0.0);
-      var filter_rgb = room_visibility(position+normal*room.state.z,incoming,range);
-      if(light.radiance.w==0.0){filter_rgb*=room_sun_filter(position);}
+      let origin = position+normal*room.state.z;
+      var filter_rgb:vec3f;
+      if(light.radiance.w==0.0){filter_rgb=room_sun_filter(origin);}
+      else{filter_rgb=room_visibility(origin,incoming,length(light.vector.xyz-position));}
       result = before_window + (result-before_window)*filter_rgb;
     }` : ""}${mrtDeferredEligible ? `
     // Count only lights that changed the direct term, including backlighting.
@@ -1192,13 +1243,15 @@ ${(() => {
     const finalExpr = (() => {
       if (depthOnly) return "";
       if (!emitMrt) {
-        const shaded = roomLighting?.glazing ? "select(sun_air(rgb,air),rgb,draw_info.options.z == 5.0)" : "rgb";
+        const inAir = roomLighting?.glazing ? "select(sun_air(rgb,air),rgb,draw_info.options.z == 5.0)" : "rgb";
+        const shaded = roomLighting?.water ? `pool_view(${inAir},lighting.camera,input.world,input.position.xy)` : inAir;
+        const opacity = roomLighting?.water ? "max(rgba.a,water_reflection)" : "rgba.a";
         const baseColorExpr = fogCode ? `apply_distance_fog(${shaded}, input.fog_depth)` : shaded;
         const blendColorExpr = useAerialBlend && forBlend ? `f3d_apply_aerial_blend(${baseColorExpr}, input.position)` : baseColorExpr;
         if (premultipliedAlpha) {
-          return `let output_alpha = select(1.0, rgba.a, draw_info.options.y > 0.0);\n  return vec4<f32>(${encode(blendColorExpr)} * output_alpha, output_alpha);`;
+          return `let output_alpha = select(1.0, ${opacity}, draw_info.options.y > 0.0);\n  return vec4<f32>(${encode(blendColorExpr)} * output_alpha, output_alpha);`;
         }
-        return `return vec4<f32>(${encode(blendColorExpr)}, select(1.0, rgba.a, draw_info.options.y > 0.0));`;
+        return `return vec4<f32>(${encode(blendColorExpr)}, select(1.0, ${opacity}, draw_info.options.y > 0.0));`;
       }
       const viewNormalExpr = lit
         ? (threeLights
@@ -1284,6 +1337,8 @@ ${(() => {
       : ""
   }
   ${mapMask & 256 ? "var" : "let"} rgba = draw_info.color * input.color ${mapMask & 1 ? "* color_texel" : ""};${mapMask & 256 ? `\n  // Native r186 MaterialNode converts its opacity vec4 to float through red;\n  // the explicit/WebGL profile keeps its green-component contract.\n  rgba.a *= alpha_texel.${alphaTextureComponent};` : ""}
+  ${deriveFinish ? `let finish = surface_finish(${flat ? "flat_normal" : "unit_vector(input.normal)"}, input.world,
+    ${coordinates(0)}, color_texel.rgb, draw_info.emission_roughness.w, draw_info.world_from_local[1].w);` : ""}
   ${toon || matcap ? "// Generated-map derivatives/samples run before alpha discard, including instanced MASK draws." : alphaDiscardCode}
   ${
     lit
@@ -1338,7 +1393,8 @@ ${(() => {
   let physical_dielectric = select(vec3<f32>(0.04), min(physical_ratio * physical_ratio * physical_color, vec3<f32>(1.0)) * physical_intensity, draw_info.physical_specular_params.z > 0.0);
   let physical_f90 = mix(physical_intensity, 1.0, metallic);
   ` : ""}
-  ${threeLights && !phong && !toon ? "let source_roughness" : useKaplanyanAA ? "let source_roughness" : "let roughness"} = draw_info.emission_roughness.w ${!phong && !toon && mapMask & 2 ? "* metallic_roughness_texel.g" : mapMask & (1 << 12) ? "* roughness_texel.g" : ""};${useKaplanyanAA ? `
+  ${deriveFinish ? `normal = finish.xyz${flat ? "" : " * select(-1.0, 1.0, front)"};` : ""}
+  ${threeLights && !phong && !toon ? "let source_roughness" : useKaplanyanAA ? "let source_roughness" : "let roughness"} = ${deriveFinish ? "finish.w" : "draw_info.emission_roughness.w"} ${!phong && !toon && mapMask & 2 ? "* metallic_roughness_texel.g" : mapMask & (1 << 12) ? "* roughness_texel.g" : ""};${useKaplanyanAA ? `
   ${mipVariance ? `let source_alpha = source_roughness * source_roughness;
   let mip_roughness = sqrt(sqrt(min(1.0,source_alpha*source_alpha+min(0.15,0.24*slope_variance))));` : ""}
   let roughness = select(source_roughness, max(f3d_kaplanyan_hill_roughness(max(${mipVariance?"mip_roughness":"source_roughness"}, 0.045), normal, ${specAAVariance}, ${specAAThreshold}), 0.045), draw_info.options.z == 2.0);` : threeLights && !phong && !toon ? `
@@ -3778,6 +3834,10 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
           // Only xyz is read from affine products. Reuse the unused bottom
           // row of this private copy, keeping the clip transform untouched.
           if (surfaceLight) staged[offset + 35] = surfaceLight.chart(input.source?.object);
+          if (visualQuality?.forwardStudio && (record.mapMask & 1)) {
+            const finish = input.source?.desc?.[0]?.finish ?? 0;
+            staged[offset + 39] = finish && surfaceLight?.tiled?.(input.source.object) ? 2 : finish;
+          }
           if (record.mapMask & 4 && record.mode !== 3)
             staged[offset + 55] = (input.normalScale === undefined ? record.normalScale : normalScalePair(input.normalScale, false))[1];
           if (record.mapMask & 16) {

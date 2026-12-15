@@ -1278,6 +1278,29 @@ test("a glazed room can mix unlit and shaded draws without a dangling sun shader
   } finally { r.dispose(); }
 });
 
+test("studio relief follows each accepted draw and leaves authored normal maps alone", async () => {
+  for (const forwardStudio of [true, false]) {
+    const d = deviceSpy();
+    const renderer = await createGpuAnimationRenderer(d, { threeLights: true, visualQuality: { forwardStudio } });
+    try {
+      const options = { shading: "metallic-roughness", baseColorTexture: texture(), texCoords: uvTriangle() };
+      const mesh = await renderer.addMesh(normalGpu(), options);
+      const mapped = await renderer.addMesh(normalGpu(), { ...options, normalTexture: texture() });
+      const source = { desc: [{ finish: 2 }] };
+      renderer.render(frame([{ mesh, source }, mesh, mapped], { lighting: lighting() }));
+      const [tile, plain, authored] = d.passes[0].draws;
+      assert.equal(tile.snapshot[39], forwardStudio ? 2 : 0);
+      assert.equal(plain.snapshot[39], 0);
+      const code = tile.pipeline.fragment.module.code;
+      if (forwardStudio) {
+        assert.match(code, /normal = finish.xyz/);
+        assert.match(code, /source_roughness = finish.w/);
+      } else assert.doesNotMatch(code, /surface_finish/);
+      assert.doesNotMatch(authored.pipeline.fragment.module.code, /surface_finish/);
+    } finally { renderer.dispose(); }
+  }
+});
+
 test("forward studio filters normal-map variance before normalization only for mapped standard materials", async () => {
   for (const forwardStudio of [true,false]) {
     const d=deviceSpy();

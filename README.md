@@ -117,6 +117,15 @@ Check `renderer.info.f3d.visualPreset.sensorGlare` for activation.
 On standard materials, filtered normal maps broaden glossy reflections
 when several texels fall within a pixel.
 
+In forward studio lighting, an opaque standard material with a repeating
+color map can pick up fine relief from the texture itself. Use
+`RepeatWrapping` on both axes and more than one repeat on either axis.
+Name the material or texture `Tile`, `Tiles`, `Porcelain` or `Ceramic` for
+beveled edges, recessed joints and small variations in the glaze. Room
+lightmaps can also identify tiles by their dark borders. The effect fades
+with distance and leaves authored normal, bump, roughness and metalness
+maps in control.
+
 Rooms with at least two rectangular meshes and up to 32 faces can use
 progressive WebGPU lightmaps. The renderer traces up to five diffuse bounces,
 keeps skylight separate and lights uncharted objects from 64 probes. Six
@@ -156,6 +165,15 @@ whose bounding sphere crosses the surface can leave a spreading wake.
 The bottom depth is estimated from the nearest horizontal panel beneath
 the center. Flat, intact Three.js grids up to 262,144 cells can share a
 single chart. Custom water shaders keep their own shading.
+
+Crossing the surface in a perspective view reveals the room through
+Snell’s window. At grazing angles the underside reflects the pool.
+Only the part of the view ray inside the rectangular pool absorbs color
+and scatters light. Up to eight samples follow the moving caustics and
+prop shadows. The same 256×256 sunlight field stores how far refracted
+light travels before hitting a submerged panel. The floor samples the
+window pattern along that bent path. This models one flat pool with
+wave normals, so its silhouette and bottom depth stay fixed as waves pass.
 
 These approximations draw on the [Afterlight lighting breakdown](https://developers.openai.com/blog/building-afterlight-with-astra).
 The coupled wave and caustic passes draw on
