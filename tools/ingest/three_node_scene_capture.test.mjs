@@ -4,6 +4,7 @@ import * as THREE from '../../upstream/three.js/build/three.webgpu.js';
 import {createThreeNodePrograms} from './three_node_program.mjs';
 import {captureThreeNodeScene} from './three_node_scene_capture.mjs';
 import {createThreeNodeBundles} from './three_node_bundles.mjs';
+import {isRoomPanel} from './gpu_surface_light.mjs';
 import {withThreeNativeCapture, assertThreeNativeTargetWrite, assertThreeNativeComputeOutsideCapture,
   withThreeNativeComputePrerequisites, markThreeNativeDrawCaptured} from './three_node_shadows.mjs';
 import {createGpuCompute} from './gpu_compute.mjs';
@@ -31,6 +32,29 @@ function rig(t) {
 const floats = packets => packets.flatMap(bytes => Array.from(new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4)));
 const planeValues = context => Object.fromEntries(['unionPlanes', 'intersectionPlanes'].map(key =>
   [key, (context?.[key] ?? []).map(plane => plane.toArray())]));
+
+test('offscreen light panels keep accepted pose and radiance without entering the camera draw list', t => {
+  const {mesh, capture, bundles} = rig(t);
+  const material = new THREE.MeshStandardMaterial({emissive: 0xff0000, emissiveIntensity: 8});
+  const panel = mesh(material), hidden = mesh(material), excluded = mesh(material);
+  panel.position.z = hidden.position.z = excluded.position.z = 10;
+  hidden.visible = false;
+  excluded.layers.set(1);
+  const frame = capture({bundles, selectRoomPanel: isRoomPanel});
+  assert.deepEqual([...frame.roomPanels.keys()], [panel]);
+  assert.equal(frame.fixedGeometries.get(panel), null);
+  assert.equal(frame.bundleGeometries.length, 0);
+  assert.equal(frame.draws.length, 0);
+  panel.position.z = 15;
+  panel.updateMatrixWorld();
+  material.emissive.set(0x0000ff);
+  material.emissiveIntensity = 0;
+  const accepted = frame.roomPanels.get(panel);
+  assert.equal(accepted.matrixWorld.elements[14], 10);
+  assert.equal(accepted.material.emissive.r, 1);
+  assert.equal(accepted.material.emissiveIntensity, 8);
+  assert.equal(capture({bundles}).roomPanels, undefined);
+});
 
 test('native authored sprites sort by source origin, retain count and do not reverse winding under negative scale', t => {
   const f = rig(t), material = new THREE.SpriteNodeMaterial(); material.colorNode = N.vec3(.25, .5, .75);

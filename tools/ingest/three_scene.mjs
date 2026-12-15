@@ -2471,8 +2471,7 @@ export async function createGpuThreeScene(device,scene,{
         if(++visited>maxNodes)fail('LIMIT','Source traversal capacity exceeded');
         projectionOrder.set(object,visited);
         if(excludedNodeObject(object)||bundledNodeObject(object)||(passNodeFrame?.visibility?.get(object)??passMaterialFrame?.instanceFrame?.visibility.get(object)??object.visible!==false)===false)continue;
-        if(surfaceLight && phase!=='transparent' && passNodeFrame?.roomPanels?.has(object))
-          probeGiObjects.push(passNodeFrame.roomPanels.get(object));
+        if(surfaceLight && phase!=='transparent' && passNodeFrame?.roomPanels?.has(object))probeGiObjects.push(object);
         if(fixedGeometry(object)!==null&&sourceLayers(object,camera)){
           if(object.isGroup)groupOrder=sourceOrder(object);
           else if(object.isLOD){if(object.autoUpdate&&!passNodeFrame?.visibility?.has(object)&&!passMaterialFrame?.instanceFrame?.visibility.has(object))object.update(camera);}
@@ -2525,7 +2524,8 @@ export async function createGpuThreeScene(device,scene,{
         for(let i=children.length-1;i>=0;i--)stack.push({object:children[i],groupOrder});
       }
       if(lighting.lights.length>fixedLightCapacity)fail('LIMIT','Visible source lights exceed the renderer capacity');
-      if(surfaceLight && phase!=='transparent')surfaceLight.update(probeGiObjects,lighting.lights,lighting.cameraPosition,programPoint);
+      if(surfaceLight && phase!=='transparent')
+        surfaceLight.update(probeGiObjects,lighting.lights,lighting.cameraPosition,programPoint,undefined,passNodeFrame?.roomPanels);
       if(emitters){
         const selected=lighting.fixtures=fixtures.select(emitters,lighting.lights,fixedLightCapacity);
         if(surfaceLight && selected.length){

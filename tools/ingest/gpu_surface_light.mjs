@@ -22,7 +22,7 @@ struct Prop { world:mat4x4f, color:vec4f }
 struct Emitter { hit:vec4f, normal:vec4f, radiance:vec4f }
 struct Room {
   state: vec4f, // chart count, previous samples, ray bias, transport weight
-  sun: vec4f, sunlight: vec4f, sky: vec4f,
+  sun: vec4f, sunlight: vec4f, sky: vec4f, // sky.w bits: refresh lamps, sample area lights
   lamp: vec4f, lampColor: vec4f, cone: vec4f, bounds: vec4f,
   panels: array<Panel, ROOM_PANELS>,
   cells: array<LightCell, ROOM_CELLS>,
@@ -311,6 +311,7 @@ fn bake_main(@builtin(global_invocation_id) gid: vec3u) {
       var throughGlass=true;
       var aperture=0.0;
       var throughput=vec3f(1);
+      var areaGain=1.0;
       var b=0u;
       // Crossing a pane is transmission, not a diffuse bounce. Bound the
       // path separately to avoid infinite loops through coincident glass.
@@ -343,10 +344,13 @@ fn bake_main(@builtin(global_invocation_id) gid: vec3u) {
         if(p.emission.w<2.0){
           indirect+=throughput*p.emission.rgb*select(vec3f(1),texel,p.emission.w==1.0);
         }
-        throughput*=min(albedo,vec3f(select(0.88,0.72,areaActive)));
+        throughput*=min(albedo,vec3f(0.88));
         if(areaActive && dot(normal,p.n.xyz)>0.0){
           let cell=vec2u(clamp((h.uv+1.0)*8.0,vec2f(0),vec2f(15)));
-          indirect+=throughput*room.panelFlux[u32(h.id)*256u+16u*cell.y+cell.x].rgb;
+          // Limit white-room washout from repeated panel bounces without
+          // changing the energy of unrelated daylight paths.
+          areaGain*=0.82;
+          indirect+=throughput*areaGain*room.panelFlux[u32(h.id)*256u+16u*cell.y+cell.x].rgb;
         }
         indirect+=throughput*direct_sun(origin,normal)*0.31830989;
         b++;
@@ -1513,6 +1517,11 @@ export function isRoomPanel(obj){
   return standardMesh(obj) && Boolean(rects(obj.geometry));
 }
 
+function areaSource(m){
+  return m.emissive && !m.isMeshBasicMaterial && !m.emissiveMap && m.colorWrite!==false &&
+    !m.transparent && !m.transmission && Math.max(m.emissive.r,m.emissive.g,m.emissive.b)>0;
+}
+
 export function roomCandidate(root) {
   let count=0, glossy=false, faces=0, ordinary=0, glazing=false, water=false, sun=false, props=false;
   root.traverseVisible?.(obj=>{
@@ -1522,9 +1531,7 @@ export function roomCandidate(root) {
     if(!charts){if(!obj.material.transparent && !obj.material.transmission)props=true;return;}
     count++;
     faces+=charts.length;
-    const m=obj.material;
-    if(!m.emissive || m.emissiveMap || m.transparent || m.transmission ||
-       Math.max(m.emissive.r,m.emissive.g,m.emissive.b)<=0)ordinary+=charts.length;
+    if(!areaSource(obj.material))ordinary+=charts.length;
     if(obj.material.transmission>0 || (obj.material.transparent && obj.material.opacity>0 && obj.material.opacity<1))glazing=true;
     if(charts.length===1 && !obj.material.transparent && obj.material.roughness<0.4)glossy=true;
     if(charts.length===1 && waterMaterial(obj))water=true;
@@ -1644,17 +1651,17 @@ export function createSurfaceLight(device,{glossy=false,glazing=false,water=fals
   let count=0, previous=new Float32Array(WORDS), next=new Float32Array(WORDS);
   const ids=new Map(), cache=new WeakMap();
   const maps=new WeakMap(), slots=[], pending=new Set();
-  let budget=0,hasEmission=false;
+  let budget=0,hasEmission=false,panelWeight=0;
   const patches=new Float32Array(48);
   let patchCount=0;
-  function facesFor(o) {
+  function facesFor(o,source=o) {
     const g=o.geometry, a=g.attributes.position, ix=g.index, e=o.matrixWorld.elements;
     if(!a || ((ix?.count??a.count)>36 && g.type!=='PlaneGeometry'))return null;
-    let rec=cache.get(o);
+    let rec=cache.get(source);
     if(!rec || rec.a!==a || rec.ix!==ix || rec.av!==a.version || rec.iv!==ix?.version ||
       rec.start!==g.drawRange?.start || rec.count!==g.drawRange?.count){
       rec={a,ix,av:a.version,iv:ix?.version,points:rects(g),start:g.drawRange?.start,count:g.drawRange?.count};
-      cache.set(o,rec);
+      cache.set(source,rec);
     }
     if(!rec.points)return null;
     const back=o.material.side===1;
@@ -1674,22 +1681,24 @@ export function createSurfaceLight(device,{glossy=false,glazing=false,water=fals
     const faces=facesFor(o);
     return faces?.length===1 && faces[0].n[1]>0.9999;
   }
-  function update(meshes,lights,eye,point,time) {
+  function update(meshes,lights,eye,point,time,roomPanels) {
     next.fill(0);
     ids.clear();
     count=0;
+    panelWeight=0;
     const lo=[Infinity,Infinity,Infinity],hi=[-Infinity,-Infinity,-Infinity];
     let glass=0, mirrorId=-1, largest=0, used=0, waterId=-1, waterArea=0, surface=null;
     let emitted=0;
-    for(const o of meshes){
+    for(const source of meshes){
+      const o=roomPanels?.get(source)??source;
       if(!standardMesh(o))continue;
-      const faces=facesFor(o);
+      const faces=facesFor(o,source);
       if(!faces)continue;
       const m=o.material,g=o.geometry;
       const trans=m.transmission || (m.transparent?1-m.opacity:0);
       if(trans>=1 && m.transparent && m.opacity===0)continue;
       if(count+faces.length>capacity){ids.clear();break;}
-      ids.set(o,count);
+      ids.set(source,count);
       if(glossy && eye && faces.length===1 && m.roughness<0.4 && !m.transparent && !trans){
         const p=faces[0], area=p.w*p.h;
         if(area>largest && dot(sub(eye,p.center),p.n)>0.0001){mirrorId=count;largest=area;}
@@ -1719,7 +1728,7 @@ export function createSurfaceLight(device,{glossy=false,glazing=false,water=fals
       }
       const albedo=color(m.color,trans>0?1:m.isMeshBasicMaterial?0:1-(m.metalness??0));
       const em=m.isMeshBasicMaterial?color(m.color):color(m.emissive,m.emissiveIntensity);
-      const radiance=m.isMeshBasicMaterial || m.emissiveMap || trans>0 ? 0 : Math.max(0,...em);
+      const radiance=areaSource(m)?Math.max(0,...em):0;
       for(const p of faces){
         emitted+=p.w*p.h*radiance;
         const at=32+32*count++;
@@ -1783,8 +1792,8 @@ export function createSurfaceLight(device,{glossy=false,glazing=false,water=fals
       const extent=Math.max(...sub(hi,lo));
       // Compare total emitting power with a middle-grey wall spanning
       // the room. A tiny status LED must not disable the unlit fallback.
-      const weight=lights.length?1:Math.min(1,4*emitted/(0.18*extent*extent));
-      next.set([count,0,Math.max(1e-5,extent*0.00005),weight],0);
+      panelWeight=extent>0?Math.min(1,4*emitted/(0.18*extent*extent)):0;
+      next.set([count,0,Math.max(1e-5,extent*0.00005),lights.length?1:panelWeight],0);
       next.set([...lo.map((v,i)=>(v+hi[i]-extent)*0.5),extent/GRID],28);
       if(sun && Math.hypot(...sun.direction)>0){
         next.set(unit(sun.direction).map(x=>-x),4);
@@ -1934,7 +1943,7 @@ export function createSurfaceLight(device,{glossy=false,glazing=false,water=fals
   }
   return {
     update, encode, glazing, water, fixtureClearance, waterPlane:water?waterPlane:null,
-    get panelLighting(){return hasEmission && previous[3]===1;},
+    get panelLighting(){return hasEmission && panelWeight===1;},
     tiled:o=>ids.has(o) && previous[32+32*ids.get(o)+15]===2,
     fragment:group=>layoutCode+fragment(group,glossy,glazing,water,propShadows), chart:object=>ids.get(object)??-1,
     acceptsHidden:mirror?o=>count>0 && !ids.has(o) && isRoomProp(o):null,

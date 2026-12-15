@@ -738,11 +738,14 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
         // have no camera draw, upload acknowledgement or render callbacks.
         if (selectRoomPanel?.(object)) {
           const m = object.material;
-          const material = Object.assign(Object.create(m), {color: m.color.clone(), emissive: m.emissive?.clone(),
+          const material = {color: m.color.clone(), emissive: m.emissive?.clone(),
+            isMeshBasicMaterial: m.isMeshBasicMaterial, isMeshStandardMaterial: m.isMeshStandardMaterial,
+            isMeshLambertMaterial: m.isMeshLambertMaterial, isMeshPhongMaterial: m.isMeshPhongMaterial,
+            colorWrite: m.colorWrite, map: m.map, emissiveMap: m.emissiveMap, name: m.name, ior: m.ior,
             emissiveIntensity: m.emissiveIntensity, side: m.side, visible: m.visible, metalness: m.metalness,
-            roughness: m.roughness, transmission: m.transmission, opacity: m.opacity, transparent: m.transparent});
-          (roomPanels ??= new Map()).set(object, Object.assign(Object.create(object),
-            {material, geometry: object.geometry, matrixWorld: object.matrixWorld.clone()}));
+            roughness: m.roughness, transmission: m.transmission, opacity: m.opacity, transparent: m.transparent};
+          (roomPanels ??= new Map()).set(object, {isMesh: true, id: object.id, name: object.name, isWater: object.isWater,
+            material, geometry: object.geometry, matrixWorld: object.matrixWorld.clone()});
         }
         fixedGeometries.set(object, null); continue;
       }
@@ -795,7 +798,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       const value = source.clone(); Object.freeze(value.elements); return Object.freeze(value);
     };
     try {
-      if (roomPanels) charge(roomPanels.size * 32 * 8);
+      if (roomPanels) charge(roomPanels.size * 48 * 8);
       for (const {object, source, eligible, z} of candidates) {
         if (!eligible) continue;
         let view = captured.get(source);
