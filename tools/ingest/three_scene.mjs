@@ -26,6 +26,7 @@
  * See THREE_SCENE.md for the supported source and preparation contract.
  */
 import {createGpuAnimationRenderer} from './animation_render.mjs';
+import {dracoOcclusion, hasDracoOcclusion, useDracoOcclusion} from './asset_gi_bake.mjs';
 import {createGpuBufferGeometry, bufferGeometrySnapshot, createGpuInstanceAttributes,
   instanceAttributesSnapshot, inspectInstanceAttributes,createGpuProgramGeometry,programGeometrySnapshot,
   canReplaceImmutableProgramGeometry,replaceImmutableProgramGeometry,createGpuResidencyAccount} from './gpu_buffer_geometry.mjs';
@@ -223,6 +224,10 @@ export async function createGpuThreeScene(device,scene,{
   // Keep ordinary source-scene packages independent of this optional module.
   const hashedAlphaEnabled=renderOptions.visualQuality?.hashedAlpha===true;
   const surfaceLight=renderOptions.visualQuality?.surfaceLight;
+  const assetAo=renderOptions.visualQuality?.forwardStudio===true && !surfaceLight && !renderOptions.mrtGbuffer;
+  if(assetAo)renderOptions={...renderOptions,visualQuality:{...renderOptions.visualQuality,dracoOcclusion}};
+  const surfaceSignature=(shape,topology)=>stripSignature(shape,topology)+
+    (assetAo && hasDracoOcclusion(shape.source)?'|asset-ao':'');
   const internalReversedZ=renderOptions.visualQuality?.internalReversedZ===true&&!programSupport;
   const REVERSED_DEPTH_COMPARE=Object.freeze({less:'greater','less-equal':'greater-equal',greater:'less','greater-equal':'less-equal'});
   const fixedLightCapacity=renderOptions.visualQuality?.clusters?.FORWARD_LIGHTS??8;
@@ -851,6 +856,7 @@ export async function createGpuThreeScene(device,scene,{
     const geometry=executionGeometry(object.geometry),a=geometry.attributes;
     return [object.isInstancedMesh===true,object.isInstancedMesh===true&&object.instanceColor!==null,!!a.normal,a.color?.itemSize??0,!!a.uv1,!!a.uv2,!!a.uv3,
       geometry.index?.array.constructor.name??'',object.isSkinnedMesh===true?'skin:'+object.id:'',
+      assetAo && hasDracoOcclusion(geometry),
       ...['position','normal','color'].map(k=>a&&geometry.morphAttributes[k]?.length||0)].join(',');
   };
   // The attribute source a program reads: the geometry, or for InstancedMesh a
@@ -1141,6 +1147,11 @@ export async function createGpuThreeScene(device,scene,{
     return sides.map(side=>{
       const clip=programSupport.clippingState(programClippingControls(),m,direct?.camera??programCamera??new three.Camera());
       const compileOptions={fog,side,envMap,glRows:renderOptions.glRows,shadows:programShadowMode&&shadows,clipping:{numPlanes:clip.numPlanes,numIntersection:clip.numIntersection}};
+      if(!direct && assetAo &&
+          topology==='triangles' && m.type==='MeshStandardMaterial' && !m.transparent && !m.alphaTest &&
+          !m.aoMap && !m.lightMap && !m.displacementMap && !m.flatShading && !object.isInstancedMesh &&
+          !object.isSkinnedMesh && !object.isBatchedMesh && m.onBeforeCompile===three.Material.prototype.onBeforeCompile &&
+          hasDracoOcclusion(executionGeometry(object.geometry))) compileOptions.vertexAo=true;
       const compiled=programSupport.compile(m,object,compileOptions);
       const reflection=compiled.program.reflection;
       const refreshOptions={fog,envMap,envMapRotation,environmentIntensity,...(m.transmission>0?{transmissionRenderTarget:transmissionTarget()}:{})};
@@ -1765,7 +1776,11 @@ export async function createGpuThreeScene(device,scene,{
           const geometryKey=native&&topology==='triangles'?'webgpu-triangles:'+compiled.attributesKey:compiled.attributesKey;
           gpu=byKey.get(geometryKey);
           if(!gpu){
+            // Both transmission replay and the main pass read this private
+            // attribute. Never attach it to the public geometry or its export.
+            const ao=compiled.vertexAo && dracoOcclusion(item.programSource);
             const create=()=>(native?createGpuProgramGeometry:programSupport.createGeometry)(device,item.programSource,native?compiled.attributes:compiled.program.reflection.attributes,{...geometryOptions,maxBytes:maxGeometryBytes,
+              ...(ao?{privateAttribute:{name:'f3dAssetAo',attribute:new three.BufferAttribute(ao.data,1)}}:{}),
               instanceHistory,sceneOwnedBuffers:true,account:geometryAccount,
               ...(native?{attributeTypes:'webgpu',topology}:{}),
               maxInitialBytes:Math.max(0,maxGeometryBytes-geometryBytes())});
@@ -1824,7 +1839,7 @@ export async function createGpuThreeScene(device,scene,{
             }
             geometries.set(item.geometry,held(geometryAccount,gpu));added.push(item.geometry);
           }else gpu.update({maxAdditionalBytes:Math.max(0,maxGeometryBytes-geometryBytes())});
-          signature=stripSignature(bufferGeometrySnapshot(gpu,device),item.desc.options.topology);
+          signature=surfaceSignature(bufferGeometrySnapshot(gpu,device),item.desc.options.topology);
         }
         let instanceGpu=null;
         if(item.instanceSource){
@@ -2041,7 +2056,7 @@ export async function createGpuThreeScene(device,scene,{
         }else{
           const gpu=geometries.get(entry.geometry);
           if(!checked.has(gpu)){gpu.update({maxAdditionalBytes:Math.max(0,maxGeometryBytes-geometryBytes())});checked.add(gpu);}
-          if(stripSignature(bufferGeometrySnapshot(gpu,device),entry.topology)!==entry.signature)fail('CHANGED','Geometry layout changed during preparation');
+          if(surfaceSignature(bufferGeometrySnapshot(gpu,device),entry.topology)!==entry.signature)fail('CHANGED','Geometry layout changed during preparation');
         }
         if(entry.instanceSource){
           const native=instances.get(entry.instanceSource);
@@ -2694,7 +2709,8 @@ export async function createGpuThreeScene(device,scene,{
             pack:(bytes,cam,size,reflection,drawId=null)=>{
               const clip=programSupport.clippingState(programClippingControls(),m,cam);
               return programSupport.pack(reflection,programSupport.refresh(m,d.refreshOptions),object,cam,bytes,{targetSize:size,material:m,textureBindings:d.options.textures,
-                values:{...(programSupport.bindsClippingPlanes(m)?{clippingPlanes:clip.planes}:{}),...(drawId!==null?{_gl_DrawID:drawId}:{})}});
+                values:{...(d.program.vertexAo?{f3dAoStrength:useDracoOcclusion(item.geometry,object)?1:0}:{}),
+                  ...(programSupport.bindsClippingPlanes(m)?{clippingPlanes:clip.planes}:{}),...(drawId!==null?{_gl_DrawID:drawId}:{})}});
             }};
         };
         // r186 refreshes the material for the BackSide draw and again for its next draw.
@@ -3072,6 +3088,7 @@ export async function createGpuThreeScene(device,scene,{
             for(const sub of multi??[null]){
               const bytes=new Uint8Array(reflection.uniformBufferSize);
               const values={...(programSupport.bindsClippingPlanes(item.material)?{clippingPlanes:clip.planes}:{}),...(sub?{_gl_DrawID:sub.id}:{})};
+              if(d.program.vertexAo)values.f3dAoStrength=useDracoOcclusion(item.geometry,object)?1:0;
               if(surfaceLight?.patches && item.material.isMeshStandardMaterial &&
                  item.material.onBeforeCompile===three.Material.prototype.onBeforeCompile)
                 values.f3dRadiantPanels=surfaceLight.patches;
@@ -3138,7 +3155,7 @@ export async function createGpuThreeScene(device,scene,{
           if(item.bindings.some(e=>e.instanceSignature!==instanceAttributesSnapshot(native,device).signature))
             fail('PREPARE','Instance layout changed; call prepare() before drawing it');
         }
-        if(item.bindings.some(e=>e.signature!==stripSignature(shape,item.desc[0].options.topology)))fail('PREPARE','Geometry layout changed; call prepare() before drawing it');
+        if(item.bindings.some(e=>e.signature!==surfaceSignature(shape,item.desc[0].options.topology)))fail('PREPARE','Geometry layout changed; call prepare() before drawing it');
         const extent=shape.indexBuffer?shape.indexCount:shape.vertexCount;
         const start=item.group?integer(item.group.start,0,Number.MAX_SAFE_INTEGER,'group start'):0;
         const length=item.group?.count??Infinity;

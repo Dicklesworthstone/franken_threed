@@ -181,6 +181,8 @@ export function f3dRollupPlugin(options = {}) {
   const dynamicChunkRefIds = new Set();
   const moduleAssetRefIds = new Set();
   const documentAssets = new Map();
+  let occlusionTable = null;
+  const dracoModules = new Set();
   const rootedModuleAssets = new Map();
   const documentResourceURLs = new Map();
   const loaderDiscovery = options._loaderDiscovery ?? createThreeLoaderDiscovery();
@@ -378,14 +380,17 @@ export function f3dRollupPlugin(options = {}) {
       return null;
     },
 
-    moduleParsed({id}) {
+    moduleParsed({id, meta}) {
+      if (meta?.f3dDracoOcclusion) dracoModules.add(id);
       // An extension can read any export, including exports unused by the
       // initial page. Publish the real module's complete namespace lazily.
       const peer = options.publicPeers?.get(id);
       if (peer) this.emitFile({type: "chunk", id, fileName: peer.fileName, preserveSignature: "strict"});
     },
 
-    async generateBundle(_outputOptions, bundle) {
+    // Close the loader's asset graph before Rollup hashes the chunks so a
+    // changed model also changes the embedded private occlusion table.
+    async renderStart() {
       if (entryDiscovery) {
         const info = this.getModuleInfo(options.soleModuleScript);
         entryDiscovery(info?.isEntry && !opaqueImport && !info.importers.length && !info.dynamicImporters.length);
@@ -408,6 +413,18 @@ export function f3dRollupPlugin(options = {}) {
           fail: (code, message) => this.error({ code, message: `${message} (loader in ${JSON.stringify(id)})` }),
         })) documentAssets.set(fileName, asset);
       }
+      if (dracoModules.size && documentAssets.size) {
+        const {prepareDracoOcclusion} = await import("./draco_occlusion_build.mjs");
+        const table = await prepareDracoOcclusion(documentAssets);
+        if (Object.keys(table).length) occlusionTable = JSON.stringify(table);
+      }
+    },
+
+    resolveImportMeta(property, {moduleId}) {
+      return property === "f3dDracoOcclusion" && dracoModules.has(moduleId) ? occlusionTable ?? "null" : null;
+    },
+
+    async generateBundle(_outputOptions, bundle) {
       loaderDiscovery.markEmitted();
       const resources = new Map(documentAssets);
       for (const [name, asset] of rootedModuleAssets) {
@@ -958,6 +975,21 @@ export function rendererRoutePlugin({ targets, exactSites = [], postprocessingTr
   return {
     name: "f3d-renderer-route",
     transform(code, id) {
+      // Only the pinned r186 loader owns this async publication site.
+      // Leave application-defined decoders and the screen-space AO route alone.
+      if (forwardStudio && code.includes("function DRACOWorker()") &&
+          createHash("sha256").update(code).digest("hex") ===
+            "fdafdf4aa11bbc65d89adb338efd844bedf94073702f9049240ff1f1ea48ad5f") {
+        const helper = new URL("./asset_gi_bake.mjs", import.meta.url).href;
+        return {meta: {f3dDracoOcclusion: true}, map: null,
+          code: `import { attachDracoOcclusion } from ${JSON.stringify(helper)};
+const f3dOcclusion = import.meta.f3dDracoOcclusion;
+` + code.replace("=> this._createGeometry( message.geometry )", `=> {
+            const geometry = this._createGeometry( message.geometry );
+            return f3dOcclusion && taskConfig.useUniqueIDs && this._createGeometry === DRACOLoader.prototype._createGeometry
+              ? attachDracoOcclusion(geometry, f3dOcclusion) : geometry;
+          }`)};
+      }
       const inspector = adaptInspectorReadback(code);
       if (inspector !== null) return {code: inspector, map: null};
       if (passes.has(id)) return {code: transformThreePostProcessing(code, passes.get(id)), map: null};

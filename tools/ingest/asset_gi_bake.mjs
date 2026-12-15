@@ -1,11 +1,10 @@
 /**
- * OPT-IN (`--visual-preset studio|cinematic`, `isParity: false`) Build-Time
+ * Studio and cinematic build-time
  * Asset-Local Channel A Baking & Checked `F3GI` v1 Codec (`F3D-VQ2.18`).
  *
  * Mirrors `crates/f3d-scene/src/asset_ao_bake.rs` and `crates/f3d-assets/src/gi_pack.rs`
  * byte-for-byte for live browser/bundler E2E verification and runtime composition:
- * - Light-independent asset-local transfer per packed mesh (Plan §4.8 compliant even
- *   under random/dynamic instancing or transforms!):
+ * - Light-independent asset-local transfer per packed mesh:
  *   - `multi_bounce_ao` (`unorm8`, Jimenez 2016 albedo-boosted multi-bounce AO)
  *   - `sky_exposure` (`unorm8`, upper-hemisphere unobstructed sky visibility)
  *   - `bent_normal` (object-space Cigolle octahedral `unorm8×2` -> 4 B/sample `rgba8unorm`)
@@ -14,7 +13,8 @@
  *   slerps bent normals by confidence, and scales sky IBL by `sky_exposure`.
  *
  * Honesty & Parity Contract:
- * Strictly inactive under `--visual-preset parity` (`0` bytes emitted, untouched CPU buffers).
+ * The automatic forward Studio route uses only local occlusion on static
+ * decoded meshes. Parity does not bake, attach or bind this stream.
  */
 
 export const F3GI_MAGIC = new Uint8Array([0x46, 0x33, 0x47, 0x49]); // "F3GI"
@@ -28,7 +28,8 @@ export const F3GI_FLAG_BENT_NORMALS = 4;
 export const F3GI_ALL_KNOWN_FLAGS = 7;
 
 export const ASSET_GI_BAKE_POLICY = Object.freeze({
-  optInOnly: true,
+  optInOnly: false,
+  automatic: 'forward-studio-static-draco-occlusion',
   isParity: false,
   allowParityBenchmarkClaim: false,
   presets: Object.freeze(['studio', 'cinematic']),
@@ -237,7 +238,21 @@ export function composeBakedAndScreenSpaceGi({
  * and bundler fallback when native Rust `f3d-scene::asset_ao_bake` binary isn't pre-baked).
  * Leaves caller's `positions`, `normals`, and `indices` completely untouched!
  */
-export function bakeMeshChannelAVertices({
+export function bakeMeshChannelAVertices(options) {
+  const {preset='studio', sampleCount} = options;
+  const payload = vertexTransfer(options, false);
+  if (!payload) return null;
+  return encodeF3giV1({
+    preset,
+    storageMode: F3GI_STORAGE_VERTEX_STREAM,
+    flags: F3GI_ALL_KNOWN_FLAGS,
+    sampleCountPerPoint: sampleCount ?? (String(preset).toLowerCase() === 'cinematic' ? 128 : 64),
+    elementCount: payload.length / 4,
+    rgba8Payload: payload,
+  });
+}
+
+function vertexTransfer({
   positions,
   normals,
   indices = null,
@@ -246,7 +261,7 @@ export function bakeMeshChannelAVertices({
   maxDistance = 0,
   albedoLuma = 0.5,
   skyUp = [0, 1, 0],
-}) {
+}, aoOnly) {
   const lower = String(preset).toLowerCase();
   if (lower === 'parity') return null;
   const spp = sampleCount ?? (lower === 'cinematic' ? 128 : 64);
@@ -258,8 +273,10 @@ export function bakeMeshChannelAVertices({
   let minX = Infinity, minY = Infinity, minZ = Infinity;
   let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
   const tris = new Float32Array(triCount * 9);
-  const triBmin = new Float32Array(triCount * 3);
-  const triBmax = new Float32Array(triCount * 3);
+  // Triangle bounds first, followed by at most n-1 internal boxes. A missed
+  // box skips its entire subtree. Leaves keep the original f32 slab test.
+  const triBmin = new Float32Array((2 * triCount - 1) * 3);
+  const triBmax = new Float32Array(triBmin.length);
   for (let t = 0; t < triCount; t++) {
     const i0 = indices ? indices[t * 3] : t * 3;
     const i1 = indices ? indices[t * 3 + 1] : t * 3 + 1;
@@ -285,11 +302,45 @@ export function bakeMeshChannelAVertices({
   const aoDist = maxDistance > 0 ? maxDistance : Math.max(0.1, diag * 0.5);
   const epsOffset = Math.max(1e-4, diag * 5e-4);
 
+  const order = Uint32Array.from({length: triCount}, (_, i) => i);
+  const nodes = new Uint32Array(2 * triCount - 1);
+  const skip = new Uint32Array(nodes.length);
+  let used = 0, box = triCount;
+  function split(begin, end) {
+    const node = used++;
+    if (end - begin === 1) {
+      nodes[node] = order[begin];
+    } else {
+      const b = box++;
+      nodes[node] = b;
+      let axis = 0, extent = -1;
+      for (let k = 0; k < 3; k++) {
+        let low = Infinity, high = -Infinity;
+        for (let i = begin; i < end; i++) {
+          const a = 3 * order[i] + k;
+          low = Math.min(low, triBmin[a]);
+          high = Math.max(high, triBmax[a]);
+        }
+        triBmin[3 * b + k] = low;
+        triBmax[3 * b + k] = high;
+        if (high - low > extent) { extent = high - low; axis = k; }
+      }
+      const center = i => triBmin[3 * i + axis] + triBmax[3 * i + axis];
+      order.subarray(begin, end).sort((i, j) => center(i) - center(j));
+      const mid = Math.floor((begin + end) / 2);
+      split(begin, mid);
+      split(mid, end);
+    }
+    skip[node] = used;
+  }
+  split(0, triCount);
   const anyHit = (ox, oy, oz, dx, dy, dz, tMax) => {
     const invX = dx !== 0 ? 1 / dx : 0;
     const invY = dy !== 0 ? 1 / dy : 0;
     const invZ = dz !== 0 ? 1 / dz : 0;
-    for (let t = 0; t < triCount; t++) {
+    for (let node = 0; node < used;) {
+      const t = nodes[node], child = node + 1;
+      node = skip[node];
       const b0 = t * 3;
       // Exact zero-NaN slab AABB reject
       let tmin = 1e-6, tmax = tMax;
@@ -312,6 +363,7 @@ export function bakeMeshChannelAVertices({
         if (tmin > tmax) continue;
       }
 
+      if (t >= triCount) { node = child; continue; }
       const o = t * 9;
       const e1x = tris[o + 3], e1y = tris[o + 4], e1z = tris[o + 5];
       const e2x = tris[o + 6], e2y = tris[o + 7], e2z = tris[o + 8];
@@ -338,7 +390,7 @@ export function bakeMeshChannelAVertices({
   // Roberts R2 quasirandom sequence constants
   const A1 = 0.7548776662466927;
   const A2 = 0.5698402909980532;
-  const rgba8 = new Uint8Array(vertCount * 4);
+  const rgba8 = new Uint8Array(vertCount * (aoOnly ? 1 : 4));
   const skyLen = Math.hypot(skyUp[0], skyUp[1], skyUp[2]) || 1;
   const sux = skyUp[0] / skyLen, suy = skyUp[1] / skyLen, suz = skyUp[2] / skyLen;
 
@@ -381,6 +433,10 @@ export function bakeMeshChannelAVertices({
       const dz = tz * lx + bz * ly + nz * lz;
 
       const hitLocal = anyHit(ox, oy, oz, dx, dy, dz, aoDist);
+      if (aoOnly) {
+        if (!hitLocal) unoccAo++;
+        continue;
+      }
       if (!hitLocal) {
         unoccAo += 1;
         bnx += dx; bny += dy; bnz += dz;
@@ -396,6 +452,10 @@ export function bakeMeshChannelAVertices({
 
     const ao1 = unoccAo / spp;
     const aoMb = jimenezMultiBounceAoScalar(ao1, albedoLuma);
+    if (aoOnly) {
+      rgba8[vi] = roundU8(aoMb);
+      continue;
+    }
     const skyExp = skyWeightTotal > 0 ? skyWeightEscaped / skyWeightTotal : 0;
     const bnLen = Math.hypot(bnx, bny, bnz);
     const [octX, octY] = bnLen > 1e-5
@@ -409,12 +469,116 @@ export function bakeMeshChannelAVertices({
     rgba8[o + 3] = octY;
   }
 
-  return encodeF3giV1({
-    preset,
-    storageMode: F3GI_STORAGE_VERTEX_STREAM,
-    flags: F3GI_ALL_KNOWN_FLAGS,
-    sampleCountPerPoint: spp,
-    elementCount: vertCount,
-    rgba8Payload: rgba8,
-  });
+  return rgba8;
+}
+
+export function bakeDracoOcclusion(positions, normals, indices) {
+  return vertexTransfer({positions, normals, indices}, true);
+}
+
+// Check actual decoder output, including vertex order. Different decode
+// results, a replaced model at the same URL or an unavailable digest are
+// ordinary unenhanced geometry. No ray tracing runs on the loading device.
+export async function attachDracoOcclusion(geometry, table) {
+  const {position, normal, uv} = geometry.attributes;
+  const index = geometry.index;
+  const entries = table?.[position?.count + '/' + index?.count];
+  if (!entries || !globalThis.crypto?.subtle || !(index.array instanceof Uint32Array) ||
+      ![position, normal, uv].every(a => a?.array instanceof Float32Array && !a.isInterleavedBufferAttribute) ||
+      position.itemSize !== 3 || normal.itemSize !== 3 || uv.itemSize !== 2 ||
+      normal.count !== position.count || uv.count !== position.count) return geometry;
+  const arrays = [index.array, position.array, normal.array, uv.array];
+  const bytes = new Uint8Array(arrays.reduce((n,a) => n+a.byteLength,0));
+  let offset = 0;
+  for (const array of arrays) {
+    bytes.set(new Uint8Array(array.buffer, array.byteOffset, array.byteLength), offset);
+    offset += array.byteLength;
+  }
+  const hash = await crypto.subtle.digest('SHA-256', bytes).catch(() => null);
+  if (!hash) return geometry;
+  const data = entries[btoa(String.fromCharCode(...new Uint8Array(hash)))];
+  if (data) retainDracoOcclusion(geometry, Float32Array.from(atob(data), c => 1 - c.charCodeAt(0) / 255), bytes);
+  return geometry;
+}
+
+const occlusionByGeometry = new WeakMap();
+// Only the renderer's own queued views may share a bake with their source.
+export function linkDracoOcclusion(view, source) {
+  const bake = occlusionByGeometry.get(source);
+  if (bake) occlusionByGeometry.set(view, bake);
+}
+function retainDracoOcclusion(geometry, data, bytes) {
+  if (!(data instanceof Float32Array) || data.length !== geometry.attributes.position?.count) return;
+  const {position, normal, uv} = geometry.attributes;
+  const streams = [geometry.index, position, normal, uv];
+  if (streams.some(a => !a?.array)) return;
+  const arrays = streams.map(a => a.array);
+  // Reuse the exact input to the digest, including the bytes from before
+  // its promise resolved. Do not take a second copy of the mesh.
+  const original = new Uint32Array(bytes.buffer);
+  const discard = () => {
+    geometry.removeEventListener('dispose', discard);
+    occlusionByGeometry.delete(geometry);
+  };
+  const valid = () => {
+    const attrs = geometry.attributes;
+    if (geometry.index !== streams[0] || attrs.position !== position || attrs.normal !== normal || attrs.uv !== uv ||
+        attrs.color || attrs.skinIndex || attrs.skinWeight || attrs.f3dAssetAo || Object.keys(geometry.morphAttributes).length ||
+        geometry.groups.length || geometry.drawRange.start !== 0 || geometry.drawRange.count < streams[0].count)
+      return false;
+    for (let i = 0; i < streams.length; i++) {
+      const a = streams[i], width = i === 0 ? 1 : i === 3 ? 2 : 3;
+      if (a.usage !== 35044 || a.version !== 0 || a.normalized || a.itemSize !== width ||
+          a.array !== arrays[i] || a.count * width !== arrays[i].length || a.updateRanges.length) return false;
+    }
+    return true;
+  };
+  if (!valid()) return;
+  const bake = {
+    data,
+    valid: () => occlusionByGeometry.get(geometry) === bake && valid(),
+    // Verify raw pre-upload edits on each new residency, including edits made
+    // without needsUpdate. An existing GPU residency follows upload versions.
+    matches(view) {
+      if (occlusionByGeometry.get(geometry) !== bake || !valid()) return false;
+      const attrs = view.attributes;
+      const uploaded = [view.index, attrs.position, attrs.normal, attrs.uv];
+      let offset = 0;
+      for (let i = 0; i < streams.length; i++) {
+        const a = uploaded[i]?.array;
+        if (!a || a.constructor !== arrays[i].constructor || a.length !== arrays[i].length) return false;
+        const words = new Uint32Array(a.buffer, a.byteOffset, a.length);
+        for (let j = 0; j < words.length; j++) if (words[j] !== original[offset++]) return false;
+      }
+      return true;
+    },
+    active(object, world) {
+      if (!object || object.isSkinnedMesh || object.isInstancedMesh || object.isBatchedMesh ||
+          occlusionByGeometry.get(object.geometry) !== bake ||
+          occlusionByGeometry.get(geometry) !== bake || !valid()) return false;
+      // Visibility is invariant under rigid motion and uniform scale. Stretch
+      // or shear changes the angles subtended by the occluding surfaces.
+      const dot = (i, j) => world[i]*world[j]+world[i+1]*world[j+1]+world[i+2]*world[j+2];
+      const s = dot(0, 0), tol = s * 1e-5;
+      return s > 0 && Math.abs(dot(4, 4)-s) <= tol && Math.abs(dot(8, 8)-s) <= tol &&
+        Math.abs(dot(0, 4)) <= tol && Math.abs(dot(0, 8)) <= tol && Math.abs(dot(4, 8)) <= tol;
+    },
+  };
+  geometry.addEventListener('dispose', discard);
+  occlusionByGeometry.set(geometry, bake);
+}
+
+export function dracoOcclusion(geometry) {
+  const bake = occlusionByGeometry.get(geometry);
+  return bake?.matches(geometry) ? bake : null;
+}
+
+// Structural selection must not rescan vertex arrays on every draw. Check
+// their contents once, when allocating the corresponding private stream.
+export function hasDracoOcclusion(geometry) {
+  return occlusionByGeometry.get(geometry)?.valid() === true;
+}
+
+export function useDracoOcclusion(geometry, object) {
+  return occlusionByGeometry.get(geometry)?.active(object, object.matrixWorld.elements) === true;
 }

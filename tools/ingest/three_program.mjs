@@ -482,7 +482,7 @@ export function createThreeProgramSupport({three: T, state, prepared = [], maxPr
   }
   const compiledBySourceKey = new Map();
   const pretranslated = new Set();
-  function compile(material, object, {fog = null, side = material.side, envMap = null, shadows = false, renderTarget = false, glRows = false, clipping = null} = {}) {
+  function compile(material, object, {fog = null, side = material.side, envMap = null, shadows = false, renderTarget = false, glRows = false, clipping = null, vertexAo = false} = {}) {
     const s = state();
     let publishHook;
     const sources = threeProgramSources(T, material, object, {fog, side, envMap, lights: lights.state, clipping,
@@ -503,7 +503,11 @@ export function createThreeProgramSupport({three: T, state, prepared = [], maxPr
       material.onBeforeCompile === T.Material.prototype.onBeforeCompile;
     // GL storage orientation is independent of the canvas transfer and tone map.
     const rows = renderTarget || glRows ? 'gl' : 'webgpu';
-    const modeSuffix = (points ? '\u0000points' : '') + (rows === 'gl' ? '\u0000gl-rows' : '') +
+    // A purely punctual pass has no indirect term. Reuse its exact stock
+    // program, including the raster interpolation of the existing varyings.
+    vertexAo = vertexAo && (envMap != null || lights.state.hemi.length > 0 ||
+      lights.state.numLightProbes > 0 || lights.state.ambient.some(x => x !== 0));
+    const modeSuffix = (vertexAo ? '\u0000vertex-ao' : '') + (points ? '\u0000points' : '') + (rows === 'gl' ? '\u0000gl-rows' : '') +
       (forwardMrt ? '\u0000forward-mrt' : '') + (studio ? '\u0000studio' : '') + '\u0000' + clipDepth;
     let byMode = compiledBySourceKey.get(sources.key);
     let entry = byMode?.get(modeSuffix);
@@ -516,13 +520,27 @@ export function createThreeProgramSupport({three: T, state, prepared = [], maxPr
     if (!entry) {
       // Only the final sources, after the material hook and chunk expansion,
       // can select a prepared program. Uniforms still belong to this material.
-      const fragment = studio ? studioStandardFragment(sources.fragment, lights.state) : sources.fragment;
+      let vertex = sources.vertex, fragment = studio ? studioStandardFragment(sources.fragment, lights.state) : sources.fragment;
+      const diffuse = 'vec3 totalDiffuse = reflectedLight.directDiffuse + reflectedLight.indirectDiffuse;';
+      vertexAo = vertexAo && sources.vertex.includes('void main() {') && sources.fragment.includes('void main() {') &&
+        sources.fragment.includes(diffuse);
+      if (vertexAo) {
+        // GL's default missing float attribute is zero. Bind occluded fraction
+        // so an invalidated stream is neutral even during queued preparation.
+        vertex = vertex.replace('void main() {', `attribute float f3dAssetAo;
+varying float f3dOccluded;
+uniform float f3dAoStrength;
+void main() { f3dOccluded = f3dAoStrength * f3dAssetAo;`);
+        fragment = fragment.replace('void main() {', 'varying float f3dOccluded;\nvoid main() {')
+          .replace(diffuse, 'reflectedLight.indirectDiffuse *= 1.0 - f3dOccluded; reflectedLight.indirectSpecular *= 1.0 - f3dOccluded;\n' + diffuse);
+      }
       const match = !points && clipDepth === 'gl' && prepared.length
-        ? prepared.find(p => p.vertex === sources.vertex && p.fragment === fragment) : null;
+        ? prepared.find(p => p.vertex === vertex && p.fragment === fragment) : null;
       const variant = match?.variants.find(v => v.forwardMrt === forwardMrt && v.program.reflection.rows === rows);
-      const program = variant?.program ?? compileEsslProgram(sources.vertex, fragment, {points, maxPointSize, clipDepth, forwardMrt, rows});
+      const program = variant?.program ?? compileEsslProgram(vertex, fragment, {points, maxPointSize, clipDepth, forwardMrt, rows});
       if (variant) pretranslated.add(match.name);
-      entry = {key, program, attributesKey: JSON.stringify(program.reflection.attributes), sourceKey: sources.key, modeSuffix};
+      entry = {key, program, attributesKey: (vertexAo ? 'asset-ao:' : '') + JSON.stringify(program.reflection.attributes),
+        sourceKey: sources.key, modeSuffix, vertexAo};
       if (compiled.size >= maxPrograms) {
         const oldestKey = compiled.keys().next().value;
         const oldest = compiled.get(oldestKey);

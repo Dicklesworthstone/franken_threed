@@ -862,7 +862,8 @@ function surfaceShader(
   const normalInput = lit && !(flat && geometryChannels?.normal === false);
   const uvAttribute = attributes && (geometryChannels?.uv ?? true);
   const colorWidth = attributes ? (geometryChannels?.colorSize ?? 4) : 0;
-  const occluded = (mapMask & 16) !== 0,
+  const vertexAo = geometryChannels?.vertexAo === true;
+  const occluded = vertexAo || (mapMask & 16) !== 0,
     ambientOcclusion = occluded && (environmentCode !== "" || indirectLights);
   const names = phong || toon || matcap ? MAP_NAMES.map((name, slot) =>
     slot === 1 ? matcap ? "matcap" : toon ? "gradient" : "specular" : name) : MAP_NAMES;
@@ -1260,7 +1261,7 @@ struct VertexOutput {${mrtActive ? "\n  @location(14) current_xyw: vec3<f32>, @l
     .map((slot) => packedMapUvs ? `@location(${5 + slot}) map_uv_${slot}: vec4<f32>,` : `@location(${5 + slot}) uv_${slot}: vec2<f32>,`)
     .join("\n  ")}
 }
-@vertex fn vertex_main(@location(0) position: vec3<f32>${normalInput ? ", @location(1) normal: vec3<f32>" : ""}${tangentAttribute ? ", @location(2) tangent: vec4<f32>" : ""}${uvAttribute ? ", @location(3) uv: vec2<f32>" : ""}${colorWidth ? `, @location(4) color: vec${colorWidth}<f32>` : ""}${mapSlots(
+@vertex fn vertex_main(@location(0) position: vec3<f32>${normalInput ? ", @location(1) normal: vec3<f32>" : ""}${tangentAttribute ? ", @location(2) tangent: vec4<f32>" : ""}${uvAttribute ? ", @location(3) uv: vec2<f32>" : ""}${vertexAo ? ", @location(4) asset_ao: f32" : colorWidth ? `, @location(4) color: vec${colorWidth}<f32>` : ""}${mapSlots(
     coordinateMask,
   )
     .map((slot) => `, @location(${coordinateLocation(slot)}) uv_${slot}: vec2<f32>`)
@@ -1278,7 +1279,7 @@ struct VertexOutput {${mrtActive ? "\n  @location(14) current_xyw: vec3<f32>, @l
   out.delta_xyw = ((draw_info.motion_current - draw_info.motion_previous) * ${localPosition}).xyw;${motionLocations ? `
   let previous_local = ${nativeInstances ? "mat4x4<f32>(previous_0, previous_1, previous_2, previous_3) * vec4<f32>(position, 1.0)" : "vec4<f32>(previous_0, 1.0)"};
   out.delta_xyw += (draw_info.motion_previous * (${localPosition} - previous_local)).xyw;` : ""}` : ""}
-  ${uvAttribute ? "out.uv = vec2<f32>(dot(draw_info.uv_x.xyz, vec3<f32>(uv, 1.0)), dot(draw_info.uv_y.xyz, vec3<f32>(uv, 1.0)));" : "out.uv = vec2<f32>(0.0);"}
+  ${vertexAo ? "out.uv = vec2<f32>(1.0 - asset_ao, 0.0);" : uvAttribute ? "out.uv = vec2<f32>(dot(draw_info.uv_x.xyz, vec3<f32>(uv, 1.0)), dot(draw_info.uv_y.xyz, vec3<f32>(uv, 1.0)));" : "out.uv = vec2<f32>(0.0);"}
   out.color = ${colorWidth === 3 ? "vec4<f32>(color, 1.0)" : colorWidth === 4 ? "color" : "vec4<f32>(1.0)"};${glRows ? "\n  out.position.y = -out.position.y;" : ""}
   ${instanceColor ? "out.color = vec4<f32>(out.color.rgb * instance_color, out.color.a);" : ""}
   ${lit || clippingCapacity ? "out.world = (draw_info.world_from_local * " + localPosition + ").xyz;" : ""}
@@ -1480,7 +1481,7 @@ ${(() => {
   let normal_dxy = max(abs(dpdx(input_geometry_normal)), abs(dpdy(input_geometry_normal)));
   let roughness = select(source_roughness, min(max(source_roughness, 0.0525) + max(max(normal_dxy.x, normal_dxy.y), normal_dxy.z), 1.0), draw_info.options.z == 2.0);` : ""}
   let emission = draw_info.emission_roughness.rgb ${mapMask & 8 ? "* emissive_texel.rgb" : ""};${deferCall ? `\n  let defer_pbr = (draw_info.options.z == 2.0)${sourcePhysical ? " && !any(abs(physical_dielectric - vec3<f32>(0.04)) > vec3<f32>(1e-4)) && abs(physical_f90 - 1.0) <= 1e-4" : ""};` : ""}
-  ${needMatOcclusion ? "// glTF occlusion uses only linear R and affects indirect light, never emission or punctual light.\n  let occlusion = 1.0 + draw_info.normal_from_local.strength * (occlusion_texel.r - 1.0);\n  " : ""}${threeLights && !toon && !phong && !coated ? `var rgb = vec3<f32>(0.0);
+  ${needMatOcclusion ? `// Occlusion affects indirect light, never emission or punctual light.\n  let occlusion = 1.0 + draw_info.normal_from_local.strength * (${vertexAo ? "input.uv.x" : "occlusion_texel.r"} - 1.0);\n  ` : ""}${threeLights && !toon && !phong && !coated ? `var rgb = vec3<f32>(0.0);
   if (draw_info.options.z == 5.0) {
     // r186 MeshNormalMaterial: colorSpaceToWorking(packNormalToRGB(normalView), sRGB).
     let view_normal = unit_vector(vec3<f32>(dot(lighting.view_x.xyz, normal), dot(lighting.view_y.xyz, normal), dot(lighting.view_z.xyz, normal)));
@@ -3268,6 +3269,19 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
       (state === 3 ? "" : `state-${state}-`) +
       (comparison === 0 ? "" : `compare-${comparison}-`) +
       (side === "back" ? "back-" : "");
+    // Only the forward, untextured path has both a spare UV varying and
+    // vertex slot 4. Author AO, screen AO and room lighting take precedence.
+    const bake = visualQuality?.forwardStudio && !mrtGbuffer && !surfaceLight &&
+      mutable && !instances && !mutable.channels.colorSize && mode === 2 &&
+      !coated && !flat && !mapMask && topology === "triangles" && alphaMode === "OPAQUE"
+      ? visualQuality.dracoOcclusion?.(mutable.source) : null;
+    const vertexAo = bake && bake.data.length === mutable.vertexCount ? bake : null;
+    const layout = vertexAo ? {
+      signature: mutable.signature + ":vertex-ao",
+      layouts: [...mutable.layouts, {arrayStride: 4, stepMode: "vertex",
+        attributes: [{shaderLocation: 4, offset: 0, format: "float32"}]}],
+      channels: {...mutable.channels, vertexAo: true},
+    } : mutable;
     const variant = prefix +
       (phong ? "phong-" : "") +
       (toon ? "toon-" : "") +
@@ -3278,7 +3292,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
       (derivative ? "derivative-" : "") +
       (coordinateMask ? `uv-${coordinateMask}-` : "") +
       (channelKey ? `channels-${channelKey}-` : "") +
-      attributeVariant + (mutable ? geometryVariant(mutable, geometryColors, instances) : "");
+      attributeVariant + (mutable ? geometryVariant(layout, geometryColors, instances) : "");
     const textureKey =
       instancing && (mapMask || coated)
         ? mutableClearcoat ? {} : groupKey(textures) +
@@ -3290,11 +3304,11 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
         ? lightBytes + (clusters?.FORWARD_GRID_BYTES ?? 0) + (shadows ? shadowBytes : 0) + environmentBytes
         : 0;
     if (
-      (instancing ? 0 : allocatedBytes) + (data?.byteLength ?? 0) + lightReserve + coatReserve >
+      (instancing ? 0 : allocatedBytes + (vertexAo?.data.byteLength ?? 0)) + (data?.byteLength ?? 0) + lightReserve + coatReserve >
       maxBytes
     )
       fail("ANIMATION_RENDER_LIMIT", "Material buffers exceed byte budget");
-    let surfaceData = null,
+    let surfaceData = vertexAo?.data ?? null,
       surfaceBuffer = null,
       textureGroup = null,
       coatBuffer = null;
@@ -3471,6 +3485,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
       const record = {
         gpu,
         geometrySignature: mutable?.signature ?? null,
+        vertexAo,
         instanceHandle,
         instanceSignature: instances?.signature ?? null,
         rgba,
@@ -3488,7 +3503,10 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
         mapDefaults,
         mapFields,
         uvExcluded: toon ? 2 : 0,
-        surfaceBuffer,
+        // The legacy surface stream always binds at slot 1. Mutable geometry
+        // owns that slot, so append the private stream after all its buffers.
+        surfaceBuffer: vertexAo ? null : surfaceBuffer,
+        aoBuffer: vertexAo ? surfaceBuffer : null,
         textureGroup,
         lit,
         mode,
@@ -3978,6 +3996,10 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
           first = Math.max(first, geometry.drawRange.first);
           count = Math.max(0, end - first);
         }
+        if (record.vertexAo) {
+          staged[offset + 51] = first === 0 && count === extent &&
+            record.vertexAo.active(input.source?.object, world) ? 1 : 0;
+        }
         const command = commands[i] ?? (commands[i] = {});
         Object.assign(command, {
           record,
@@ -3986,7 +4008,8 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
           ...rasterUse,
           first,
           count,
-          vertexBuffers: instances ? [...geometry.vertexBuffers, ...instances.vertexBuffers] : geometry?.vertexBuffers ?? [gpu.vertexBuffer],
+          vertexBuffers: record.vertexAo ? [...geometry.vertexBuffers, record.aoBuffer] :
+            instances ? [...geometry.vertexBuffers, ...instances.vertexBuffers] : geometry?.vertexBuffers ?? [gpu.vertexBuffer],
           instanceCount: instances?.instanceCount ?? null,
           instanceBindGroup: instances ? (instancing ? instanceBindGroup : bindGroup) : null,
           indexBuffer: geometry ? geometry.indexBuffer : record.indexBuffer,

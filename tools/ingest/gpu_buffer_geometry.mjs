@@ -907,7 +907,7 @@ function createResidency(device, geometry, {
  * them. Released CPU arrays remain usable until the next required upload.
  * Attributes the geometry lacks are reported in
  * `missing` so the renderer binds GL's constant (0, 0, 0, 1) default instead. */
-function describeProgram(program, attributeTypes, topology) {
+function describeProgram(program, attributeTypes, topology, privateAttribute) {
   return (geometry, device) => {
     const attributes = geometry?.attributes;
     if (!attributes) fail('SHAPE', 'Expected a BufferGeometry');
@@ -917,7 +917,7 @@ function describeProgram(program, attributeTypes, topology) {
     let vertexCount = attributes.position || geometry.vertexCount !== undefined
       ? integer(attributes.position?.count ?? geometry.vertexCount, 0, 0xffffffff, 'vertex count') : null, instanceCapacity = Infinity;
     for (const a of program) {
-      const attribute = attributes[a.name];
+      const attribute = privateAttribute && privateAttribute.name === a.name ? privateAttribute.attribute : attributes[a.name];
       const integerInput = a.scalar !== 'float';
       if (!attribute) {
         if (integerInput) fail('FORMAT', `Integer attribute ${a.name} is missing; its GL default has no float constant stream`);
@@ -1005,7 +1005,7 @@ export function createGpuProgramGeometry(device, geometry, programAttributes, op
   const attributeTypes = options?.attributeTypes ?? 'webgl';
   if (!['webgl', 'webgpu'].includes(attributeTypes)) fail('FORMAT', 'Program attributes require source WebGL or WebGPU type semantics');
   const handle = createResidency(device, geometry, {...options, sourceAttributeCallbacks: attributeTypes === 'webgl'},
-    describeProgram(programAttributes, attributeTypes, options?.topology), range, programStates);
+    describeProgram(programAttributes, attributeTypes, options?.topology, options?.privateAttribute), range, programStates);
   return handle;
 }
 /** Program-geometry snapshot: buffers/layouts plus GL's missing constant locations. */

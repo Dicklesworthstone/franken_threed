@@ -1,4 +1,5 @@
 import {threeMorphTargets, bindThreeMorphTargets, linkThreeMorphTargets} from './three_program.mjs';
+import {linkDracoOcclusion} from './asset_gi_bake.mjs';
 
 /** Private geometry selectors for queued WebGL draws. The shared upload owner
  * supplies GPU-visible raw bytes; these views never read later CPU edits and
@@ -246,6 +247,7 @@ export function createThreePassGeometry(three, history, {maxGeometries = 4096, m
       index: shape.index ? layout(shape.index) : null};
     const state = {view: geometry, attributes, index, owners, shape: signature, refs: 0, retired: false, closed: false,
       original: shape.source, acceptedEdge: null, wire: null};
+    linkDracoOcclusion(geometry, shape.source);
     views.set(geometry, state); states.add(state); return state;
   }
   function capture(shape, accepted) {
