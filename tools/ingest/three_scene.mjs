@@ -226,8 +226,12 @@ export async function createGpuThreeScene(device,scene,{
   const surfaceLight=renderOptions.visualQuality?.surfaceLight;
   const assetAo=renderOptions.visualQuality?.forwardStudio===true && !surfaceLight && !renderOptions.mrtGbuffer;
   if(assetAo)renderOptions={...renderOptions,visualQuality:{...renderOptions.visualQuality,dracoOcclusion}};
-  const surfaceSignature=(shape,topology)=>stripSignature(shape,topology)+
-    (assetAo && hasDracoOcclusion(shape.source)?'|asset-ao':'');
+  const surfaceSignature=(shape,topology)=>{
+    // Deformation signatures are identity tokens. Only extend the static
+    // layout string when a private occlusion stream is actually bound.
+    const signature=stripSignature(shape,topology);
+    return assetAo && hasDracoOcclusion(shape.source)?signature+'|asset-ao':signature;
+  };
   const internalReversedZ=renderOptions.visualQuality?.internalReversedZ===true&&!programSupport;
   const REVERSED_DEPTH_COMPARE=Object.freeze({less:'greater','less-equal':'greater-equal',greater:'less','greater-equal':'less-equal'});
   const fixedLightCapacity=renderOptions.visualQuality?.clusters?.FORWARD_LIGHTS??8;

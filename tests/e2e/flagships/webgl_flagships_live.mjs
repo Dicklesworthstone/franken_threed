@@ -2620,12 +2620,14 @@ function buildHarnessScript(mode, settleMs, onDemand, refIsWebGpu = false, captu
         if (!ON_DEMAND) await waitFrames(4);
       }
       const frame = await captureFrame();
+      const captured = frame.width > 0 && frame.height > 0;
 
       await fetch('/__f3d_flagship_report', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
-          ok: true,
+          ok: captured,
+          ...(!captured ? {error: 'No framebuffer captured at animation frame ' + obs.framesRendered} : {}),
           mode: MODE,
           userAgent: navigator.userAgent,
           webgpuContextCalls: obs.webgpuContextCalls,

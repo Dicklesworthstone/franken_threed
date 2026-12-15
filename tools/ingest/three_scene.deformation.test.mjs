@@ -133,8 +133,9 @@ test('invalid later morph weights prevent the whole animated batch and final dra
   assert.equal(count(h,'deform'),0);assert.equal(count(h,'draw'),0);assert.equal(r.failed,false);
   h.list[1].mesh.morphTargetInfluences[0]=1;r.render(h.camera,frame);assert.equal(count(h,'deform'),1);r.dispose();
 });
-test('rigid and animated geometry coexist while hidden animation is not dispatched',async()=>{
-  const h=setup([fixture(),fixture({morph:true})]),r=await create(h);r.render(h.camera,frame);
+for(const forwardStudio of [false,true])
+test(`rigid and animated geometry coexist while hidden animation is not dispatched (forwardStudio=${forwardStudio})`,async()=>{
+  const h=setup([fixture(),fixture({morph:true})]),r=await create(h,{renderer:{visualQuality:{forwardStudio}}});r.render(h.camera,frame);
   assert.equal(count(h,'geometry'),1);assert.equal(last(h,'draw').draws.length,2);assert.equal(last(h,'deform').length,1);
   h.list[1].mesh.visible=false;r.render(h.camera,frame);assert.equal(count(h,'deform'),1);assert.equal(last(h,'draw').draws.length,1);r.dispose();
 });
