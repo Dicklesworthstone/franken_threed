@@ -8,6 +8,7 @@ import {test} from 'node:test';
 const key=Symbol.for('f3d-source-scene-environment-integration');
 const url=text=>'data:text/javascript;base64,'+Buffer.from(text).toString('base64');
 const lower=url(`
+export * from ${JSON.stringify(new URL('./gpu_buffer_geometry.mjs',import.meta.url).href)};
 export {createThreeTextureBindings} from ${JSON.stringify(new URL('./three_textures.mjs',import.meta.url).href)};
 const state=()=>globalThis[Symbol.for('f3d-source-scene-environment-integration')];
 export const createGpuAnimationRenderer=(...a)=>state().color(...a);
@@ -39,6 +40,7 @@ for(const path of ['animation_render','gpu_buffer_geometry','three_textures','th
 assert.ok(sceneSource.includes("'./three_shadows.mjs'"));
 sceneSource=sceneSource.replace("'./three_shadows.mjs'",JSON.stringify(url(shadowSource)));
 sceneSource=sceneSource.replace("'./three_environment.mjs'",JSON.stringify(url(environmentSource)));
+sceneSource=sceneSource.replaceAll(/'\.\/[\w-]+\.mjs'/g,s=>JSON.stringify(new URL(s.slice(1,-1),import.meta.url).href));
 const {createGpuThreeScene}=await import(url(sceneSource));
 const identity=()=>[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1];
 class Matrix4 {
@@ -66,7 +68,7 @@ class Object3D {
   updateMatrixWorld(){for(const o of this.children)o.updateMatrixWorld();}
   onBeforeRender(){} onAfterRender(){} onBeforeShadow(){} onAfterShadow(){}
 }
-class Scene extends Object3D {constructor(){super();this.fog=this.environment=this.background=this.overrideMaterial=null;
+class Scene extends Object3D {constructor(){super();this.isScene=true;this.fog=this.environment=this.background=this.overrideMaterial=null;
   this.environmentIntensity=1;this.environmentRotation={isEuler:true,x:0,y:0,z:0,order:'XYZ'};}}
 class Camera extends Object3D {
   constructor(){super();this.isPerspectiveCamera=true;this.coordinateSystem=2000;this.projectionMatrix=new Matrix4();this.matrixWorldInverse=new Matrix4();}

@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 const url=text=>'data:text/javascript;base64,'+Buffer.from(text).toString('base64');
 const lower=url(`
+export * from ${JSON.stringify(new URL('./gpu_buffer_geometry.mjs',import.meta.url).href)};
 export {createThreeTextureBindings} from ${JSON.stringify(new URL('./three_textures.mjs',import.meta.url).href)};
 export const createGpuAnimationRenderer=(d,o)=>d.testState.color(d,o);
 export const createGpuAnimationShadowMap=(d,o)=>d.testState.map(d,o);
@@ -27,7 +28,8 @@ async function rewritten(name,imports){
     const literal="'./"+name+".mjs'";assert.equal(source.split(literal).length,2,`expected one ${name} import`);
     source=source.replace(literal,JSON.stringify(destination));
   }
-  return url(source);
+  // Data URLs have no base directory for the remaining production imports.
+  return url(source.replaceAll(/'\.\/[\w-]+\.mjs'/g,s=>JSON.stringify(new URL(s.slice(1,-1),import.meta.url).href)));
 }
 const core=new URL('./animation_background.mjs',import.meta.url).href;
 const loss=new URL('./gpu_device_loss.mjs',import.meta.url).href;
@@ -88,7 +90,7 @@ class Object3D extends Dispatcher {
   updateMatrixWorld(){for(const o of this.children)o.updateMatrixWorld();}
   onBeforeRender(){}onAfterRender(){}onBeforeShadow(){}onAfterShadow(){}
 }
-class Scene extends Object3D {constructor(){super();this.fog=this.environment=this.background=this.overrideMaterial=null;
+class Scene extends Object3D {constructor(){super();this.isScene=true;this.fog=this.environment=this.background=this.overrideMaterial=null;
   this.backgroundIntensity=this.environmentIntensity=1;this.backgroundBlurriness=0;this.backgroundRotation=new Euler();this.environmentRotation=new Euler();}}
 class Camera extends Object3D {
   constructor(){super();this.isPerspectiveCamera=true;this.coordinateSystem=2000;this.projectionMatrix=new Matrix4();this.matrixWorldInverse=new Matrix4();this.setProjection();}

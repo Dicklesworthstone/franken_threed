@@ -50,7 +50,7 @@ export function sourceModule() {
   class Color { constructor(r=.1,g=.2,b=.3) { Object.assign(this,{r,g,b,isColor:true}); } }
   class Fog { constructor() { this.isFog=true;this.color=new Color();this.near=2;this.far=20; } }
   class FogExp2 { constructor() { this.isFogExp2=true;this.color=new Color();this.density=.125; } }
-  class Scene extends Object3D { constructor(){super();this.fog=null;this.environment=null;this.background=null;this.overrideMaterial=null;} }
+  class Scene extends Object3D { constructor(){super();this.isScene=true;this.fog=null;this.environment=null;this.background=null;this.overrideMaterial=null;} }
   class Camera extends Object3D {
     constructor(){super();this.isPerspectiveCamera=true;this.isOrthographicCamera=false;this.coordinateSystem=2000;
       this.projectionMatrix=new Matrix4();this.matrixWorldInverse=new Matrix4();}
@@ -117,6 +117,7 @@ export async function createGpuAnimationRenderer(device, options={}) {
 }
 `,
   'gpu_buffer_geometry.mjs': `
+export * from ${JSON.stringify(new URL('./gpu_buffer_geometry.mjs',import.meta.url).href)};
 function owner(device,source,kind){
   device.events.push(kind+'-create');
   return {source,bufferBytes:64,disposed:false,failed:false,
@@ -150,7 +151,14 @@ export function writeServiceFixtures(directory) {
 }
 export function copyFogSources(directory,{scene=true,fog=true}={}) {
   const files=[...(scene?['three_scene.mjs']:[]),...(fog?['three_fog.mjs','animation_fog.mjs','animation_fog_camera.mjs']:[])];
-  for(const name of files)fs.copyFileSync(new URL('./'+name,import.meta.url),path.join(directory,name));
+  for(const name of files){
+    const source=new URL('./'+name,import.meta.url),target=path.join(directory,name);
+    if(name!=='three_scene.mjs'){fs.copyFileSync(source,target);continue;}
+    // Keep dynamic fog imports local so the missing-module case stays real.
+    const code=fs.readFileSync(source,'utf8').replace(/from '(\.\/([\w-]+\.mjs))'/g,
+      (match,rel,file)=>Object.hasOwn(serviceFixtures,file)?match:'from '+JSON.stringify(new URL(rel,source).href));
+    fs.writeFileSync(target,code,{flag:'wx'});
+  }
 }
 export async function sceneFixture(t,{fogModules=true,sourceOptions={}}={}) {
   const root=fs.mkdtempSync(path.join(os.tmpdir(),'f3d-source-fog-'));
