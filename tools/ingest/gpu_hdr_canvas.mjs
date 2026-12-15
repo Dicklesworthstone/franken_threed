@@ -5,7 +5,7 @@
  */
 import {waitForGpuWork} from './gpu_device_loss.mjs';
 import {createGpuCanvasRenderer} from './gpu_canvas_renderer.mjs';
-import {createGpuRenderTarget} from './gpu_render_target.mjs';
+import {createGpuRenderTarget, GpuRenderTargetError} from './gpu_render_target.mjs';
 import {BLOOM_RECOMBINE_WGSL, createGpuAnimationBloom} from './animation_bloom.mjs';
 import {ANIMATION_DITHER_MODES, animationOutputSettings, animationOutputColorMatrix, createGpuAnimationOutput} from './animation_output.mjs';
 import {createGpuVisualQualityPipeline, extractVisualCameraAndLightParams} from './gpu_visual_pipeline.mjs';
@@ -68,14 +68,28 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
   const scaleHistogram = Object.create(null);
   const {dither = activePreset ? activePreset.output.dither : 'none', ...session} = rest;
   const outputColorMatrix = animationOutputColorMatrix(selectedMatrix);
-  const hdr = {format: 'rgba16float', depthFormat: 'depth24plus', sampleCount: 1, maxBytes: 256 * 1024 * 1024,
-    ...capture(renderTarget, ['format', 'depthFormat', 'sampleCount', 'maxBytes', 'label'], 'HDR target')};
+  const requested = capture(renderTarget, ['format', 'depthFormat', 'sampleCount', 'maxBytes', 'label'], 'HDR target');
+  const hdr = {format: 'rgba16float', depthFormat: 'depth24plus', sampleCount: 1, maxBytes: 256 * 1024 * 1024, ...requested};
   if (!['rgba8unorm', 'rgba16float', 'rgba32float'].includes(hdr.format))
     fail('OPTIONS', 'Expected a linear RGBA output buffer format');
   if (![null, 'depth24plus', 'depth32float', 'depth24plus-stencil8', 'depth32float-stencil8'].includes(hdr.depthFormat) || ![1, 4].includes(hdr.sampleCount))
     fail('OPTIONS', 'Expected optional depth24plus/depth32float/depth24plus-stencil8/depth32float-stencil8 and one or four scene samples');
   if (!Number.isSafeInteger(hdr.maxBytes) || hdr.maxBytes < 1 || (hdr.label !== undefined && typeof hdr.label !== 'string'))
     fail('OPTIONS', 'Invalid HDR target budget or label');
+  // Four HDR color samples, a resolve and four depth samples already
+  // exceed 256 MiB at 4K. Bound an automatic canvas to one 6K surface
+  // plus its replacement. Explicit budgets remain strict peak limits.
+  const largeCanvas = forwardExposure === true && !activePreset && requested.maxBytes === undefined &&
+    hdr.format === 'rgba16float' && hdr.sampleCount === 4;
+  const maxPixels = 6144 * 3456;
+  if (largeCanvas) {
+    const depthBytes = hdr.depthFormat === null ? 0 : hdr.depthFormat.endsWith('stencil8') ? 8 : 4;
+    hdr.maxBytes = 2 * maxPixels * (5 * 8 + 4 * depthBytes);
+  }
+  function checkSurface(width, height) {
+    if (largeCanvas && width * height > maxPixels)
+      throw new GpuRenderTargetError('BUDGET', 'Forward HDR canvas exceeds the single-surface pixel budget');
+  }
   const target = capture(session.target ?? {}, ['format', 'depthFormat', 'sampleCount', 'alphaMode', 'srgbView',
     'maxBytes', 'width', 'height', 'toneMappingMode', 'colorSpace'], 'presentation target');
   if (outputColorSpace !== undefined && !['linear', 'srgb'].includes(outputColorSpace) || typeof sourceOutput !== 'boolean')
@@ -336,6 +350,7 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
               v < 0 && (!outputProfile.sourceOutput || i === 3)) || sceneFrame.clearColor[3] > 1 ||
               (!transparent && sceneFrame.clearColor[3] !== 1)) fail('FRAME', 'Opaque HDR canvas clear alpha must be one');
           live();
+          checkSurface(canvas.width, canvas.height);
           offscreen.resize(canvas.width, canvas.height);
           offscreen.withFrame((attachments, source, handles) => {
             lastIdleReused = false;
@@ -766,6 +781,7 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
         live(); if (busy || preparing) fail('REENTRANT', 'HDR framebuffer copies cannot overlap another operation');
         busy = true;
         try {
+          checkSurface(width, height);
           offscreen.resize(width, height);
           return depth ? offscreen.withFramebufferDepthTexture(callback) : offscreen.withTexture(callback);
         }
@@ -847,7 +863,7 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
         typeof device.createComputePipelineAsync === 'function' &&
         (!borrowedVisualPipeline || borrowedVisualPipeline.zeroStorageIngress),
       );
-      const mrtBudget = renderTarget.maxBytes !== undefined ? hdr.maxBytes : Math.max(hdr.maxBytes, 512 * 1024 * 1024);
+      const mrtBudget = requested.maxBytes !== undefined ? hdr.maxBytes : Math.max(hdr.maxBytes, 512 * 1024 * 1024);
       if (wantThinMrt) {
         // Keep a previously admissible canvas within its allocation limit.
         // Depth/stencil has the same conservative charge as gpu_render_target.
@@ -861,6 +877,7 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
         });
       }
       const useThinMrtTarget = Boolean(mrtPlan && mrtPlan.mode !== 'single-attachment-fallback');
+      checkSurface(canvas.width, canvas.height);
       offscreen = createGpuRenderTarget(device, {
         ...hdr,
         ...(useThinMrtTarget ? {

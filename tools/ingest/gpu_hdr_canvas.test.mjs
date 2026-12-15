@@ -496,6 +496,46 @@ test('source admission failures remain retryable and never present an incomplete
   assert.equal(f.calls.submissions.length, 2); r.dispose();
 });
 
+test('automatic forward HDR preserves 4x color, resolve and depth from 4K to 6K', async () => {
+  const {f} = studioFixture();
+  const options = {forwardExposure: true, target: {width: 3840, height: 2160},
+    renderTarget: {sampleCount: 4, depthFormat: 'depth32float'}};
+  const r = await make(f, options);
+  try {
+    for (const [width, height] of [[3840, 2160], [6144, 3456], [3456, 6144]]) {
+      r.resize(width, height);
+      r.render(null);
+      const {colorView, resolveTarget, depthView} = f.sceneFrames.at(-1).frame;
+      for (const [view, samples] of [[colorView, 4], [resolveTarget, 1], [depthView, 4]]) {
+        const texture = view.texture;
+        assert.deepEqual([texture.width, texture.height, texture.sampleCount], [width, height, samples]);
+      }
+      await r.whenIdle();
+    }
+    // A full portrait and landscape image exhaust the overlap budget.
+    // A third allocation must wait for the first one's actual fence.
+    const fence = f.controls.completion = deferred();
+    try {
+      r.resize(6144, 3456);
+      r.render(null);
+      r.resize(3840, 2160);
+      assert.throws(() => r.render(null), {code: 'GPU_TARGET_BUDGET'});
+    } finally { fence.resolve(); }
+    await r.whenIdle();
+    r.render(null);
+    await r.whenIdle();
+    const count = f.calls.textures.length;
+    r.resize(6144, 3457);
+    assert.throws(() => r.render(null), {code: 'GPU_TARGET_BUDGET'});
+    assert.equal(f.calls.textures.length, count);
+  } finally { r.dispose(); drained(f); }
+  for (const input of [{...options, target: {width: 6144, height: 3457}},
+    {...options, forwardExposure: false},
+    {...options, renderTarget: {...options.renderTarget, maxBytes: 256 * 1024 * 1024}}]) {
+    await assert.rejects(make(studioFixture().f, input), {code: 'GPU_TARGET_BUDGET'});
+  }
+});
+
 test('HDR budget failure preserves the old image resources and can be retried at the old size', async () => {
   const f = fixture(), r = await make(f, {renderTarget: {maxBytes: 16 * 8 * 12}});
   r.render(null); const count = f.calls.textures.length;
