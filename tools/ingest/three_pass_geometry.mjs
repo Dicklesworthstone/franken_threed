@@ -14,8 +14,18 @@ export function createThreePassGeometry(three, history, {maxGeometries = 4096, m
       if (descriptor) return Object.hasOwn(descriptor, 'value') ? descriptor.value : undefined;
     }
   };
-  const dataOnly = object => object && typeof object === 'object' &&
-    Object.values(Object.getOwnPropertyDescriptors(object)).every(descriptor => Object.hasOwn(descriptor, 'value'));
+  const dataOnly = object => {
+    if (!object || typeof object !== 'object') return false;
+    const getDescriptor = Object.getOwnPropertyDescriptor, keys = Reflect.ownKeys(object);
+    let valid = true;
+    // Probe every key even after refusal to preserve proxy traps. Only string
+    // keys contributed to Object.values on the descriptor map.
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i], descriptor = getDescriptor(object, key);
+      if (descriptor && typeof key === 'string' && !Object.hasOwn(descriptor, 'value')) valid = false;
+    }
+    return valid;
+  };
   const integer = (value, max = Number.MAX_SAFE_INTEGER) => Number.isSafeInteger(value) && value >= 0 && value <= max;
   function attribute(source) {
     const interleaved = data(source, 'isInterleavedBufferAttribute') === true;
