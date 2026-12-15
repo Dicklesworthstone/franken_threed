@@ -602,7 +602,7 @@ export function packVisualCompositeUniforms({
 // Forward exposure only needs the lens and pose, without traversing the
 // scene for lights or constructing the matrices used for TAA reprojection.
 // Read pose from the captured camera and identity from its live source.
-export function captureVisualCameraHistory(camera, identity, pm, mw, previous, next, projectionOnly = false) {
+export function captureVisualCameraHistory(camera, identity, pm, mw, previous, next, forwardMeter = false) {
   const orthographic = Boolean(camera?.isOrthographicCamera ||
     (!camera?.isPerspectiveCamera && pm && pm.length >= 16 && pm[15] === 1 && pm[11] === 0));
   const rawNear = Number(camera?.near);
@@ -618,21 +618,29 @@ export function captureVisualCameraHistory(camera, identity, pm, mw, previous, n
   const fx = valid ? -mw[8] / len : 0;
   const fy = valid ? -mw[9] / len : 0;
   const fz = valid ? -mw[10] / len : -1;
+  const lens = Number.isFinite(pm?.[5]) ? Math.abs(pm[5]) : 0;
   let fovYRadians = Math.PI / 3;
   if (!orthographic && camera) {
-    const hasLens = Number.isFinite(pm?.[5]) && Math.abs(pm[5]) > 1e-5;
-    if (!projectionOnly && typeof camera.getEffectiveFOV === 'function') {
+    const hasLens = lens > 1e-5;
+    if (!forwardMeter && typeof camera.getEffectiveFOV === 'function') {
       const eff = Number(camera.getEffectiveFOV());
       if (Number.isFinite(eff) && eff > 0 && eff < 180) fovYRadians = (eff * Math.PI) / 180;
-    } else if ((!projectionOnly || !hasLens) && Number.isFinite(Number(camera.fov)) && camera.fov > 0 && camera.fov < 180) {
+    } else if ((!forwardMeter || !hasLens) && Number.isFinite(Number(camera.fov)) && camera.fov > 0 && camera.fov < 180) {
       const zoom = Number.isFinite(Number(camera.zoom)) && camera.zoom > 0 ? camera.zoom : 1.0;
       fovYRadians = 2.0 * Math.atan(Math.tan((camera.fov * Math.PI) / 360) / zoom);
     } else if (hasLens) {
-      fovYRadians = 2.0 * Math.atan(1.0 / Math.abs(pm[5]));
+      fovYRadians = 2.0 * Math.atan(1.0 / lens);
     }
   }
   fovYRadians = Math.max(0.05, Math.min(Math.PI - 0.05, fovYRadians));
-  const orthoScale = orthographic && Number.isFinite(pm?.[5]) ? Math.abs(pm[5]) : 0;
+  const orthoScale = orthographic ? lens : 0;
+  // Five world units can be a single orbit step in a large scene. For
+  // exposure, estimate a half-frame of travel at the logarithmic midpoint
+  // of the clip range. Orthographic view height is independent of depth.
+  // Preserve the existing TAA threshold and fallback for partial cameras.
+  const useLens = forwardMeter && lens > 0 &&
+    (orthographic || (rawNear > 0 && rawFar > rawNear && Number.isFinite(rawFar)));
+  const jumpSquared = useLens ? (orthographic ? 1 : rawNear * rawFar) : 25;
   const cut = !previous?.initialized || previous.camera !== identity ||
     previous.orthographic !== orthographic ||
     Math.abs(previous.near - near) / Math.max(near, 1e-4) > 0.05 ||
@@ -640,7 +648,8 @@ export function captureVisualCameraHistory(camera, identity, pm, mw, previous, n
     Math.abs(previous.fovYRadians - fovYRadians) > 0.05 ||
     (orthographic && Math.abs(previous.orthoScale - orthoScale) > 0.05 * orthoScale) ||
     (hasMw && previous.hasMw && (
-      (px - previous.px) ** 2 + (py - previous.py) ** 2 + (pz - previous.pz) ** 2 > 25 ||
+      ((px - previous.px) ** 2 + (py - previous.py) ** 2 + (pz - previous.pz) ** 2) *
+        (useLens ? lens * lens : 1) > jumpSquared ||
       fx * previous.fx + fy * previous.fy + fz * previous.fz < 0.7));
   next.initialized = true;
   next.camera = identity;

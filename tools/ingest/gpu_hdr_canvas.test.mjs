@@ -336,6 +336,22 @@ test('forward exposure follows presented camera snapshots across cuts and smooth
   owner.setSize(32, 16);
   present(view(b, 8, 1.5, 2, true), 1, 'resize');
   present(view(b, 8, 1.5, 2, true), 0, 'settled size');
+  // The same orbit in three world-unit conventions, with a cut at the end.
+  for (const unit of [1, 0.001, 100]) {
+    const orbit = x => {
+      const input = view(a, x * unit, 0, 1 / Math.tan(Math.PI / 8));
+      input.camera.near = unit;
+      input.camera.far = 10000 * unit;
+      return input;
+    };
+    present(orbit(0), 1, 'new lens');
+    present(orbit(9.5), 0, 'smooth H2 orbit');
+    present(orbit(590), 1, 'abrupt H2 jump');
+    const ortho = x => view(b, x * unit, 0, 1 / (30 * unit), true);
+    present(ortho(0), 1, 'orthographic camera');
+    present(ortho(9.5), 0, 'orthographic pan');
+    present(ortho(590), 1, 'orthographic jump');
+  }
   await owner.whenIdle();
   owner.dispose();
   drained(f);
