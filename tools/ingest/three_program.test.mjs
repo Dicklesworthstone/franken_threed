@@ -44,6 +44,26 @@ test('forward studio lights only change stock display programs, including on cac
   } finally { support.dispose(); }
 });
 
+test('stock Studio reflections use every directional light across intensity changes', () => {
+  const m = new T.MeshStandardMaterial(), mesh = new T.Mesh(new T.BoxGeometry(), m);
+  const profile = {...state, outputColorSpace: T.LinearSRGBColorSpace, forwardStudio: true};
+  const support = createThreeProgramSupport({three: T, state: () => profile});
+  const lights = [0, 0, 3].map(power => new T.DirectionalLight(0xffffff, power));
+  try {
+    support.setLights(lights);
+    const compiled = support.compile(m, mesh);
+    const {fragment} = compiled.program;
+    const reflections = fragment.slice(fragment.indexOf('var studioRay:'), fragment.lastIndexOf('outgoingLight ='));
+    for (const i of [0, 1, 2]) assert.ok(reflections.includes(`directionalLights[${i}].color`));
+    for (const active of [2, 1, 0, -1]) {
+      lights.forEach((light, i) => { light.intensity = i === active ? 3 : 0; });
+      support.setLights(lights);
+      assert.equal(support.compile(m, mesh), compiled);
+      assert.deepEqual(support.refresh(m).directionalLights.value.map(l => l.color.r), lights.map(l => l.intensity));
+    }
+  } finally { support.dispose(); }
+});
+
 test('prepared WGSL matches the post-hook source and render mode, and preserves uniform ownership', () => {
   const m = shader(), mesh = new T.Mesh(new T.BoxGeometry(), m);
   const {vertex, fragment} = threeProgramSources(T, m, mesh, state);

@@ -79,6 +79,12 @@ export function studioStandardFragment(fragment, lights) {
         }
       `);
   }
+  // Shadow sorting and intensity edits can put a dark sun first. Match
+  // the fixed renderer's peak daylight, evaluated from live uniforms.
+  let daylight = 'max3(directionalLights[0].color)';
+  for (let i = 1; i < lights.directional.length; i++) {
+    daylight = `max(${daylight}, max3(directionalLights[${i}].color))`;
+  }
   return fragment.replace(output, output + `
     vec3 studioRay = reflect(-geometryViewDir, normal);
     float studioAlpha = material.roughness * material.roughness;
@@ -95,7 +101,7 @@ export function studioStandardFragment(fragment, lights) {
       * smoothstep(-0.88, 0.10, studioRay.z);
     vec3 cards = vec3(19.0,16.8,14.0) * energy.x * smoothstep(0.0,0.55,dot(studioRay, vec3(-0.645,0.685,0.34)))
                + vec3(12.0,24.0,39.0) * energy.y * smoothstep(0.0,0.55,dot(studioRay, vec3(0.817,0.39,-0.425)));
-    outgoingLight += (studioF * studioL + max(studioF, vec3(0.04)) * cards) * saturate(max3(directionalLights[0].color) * 0.75);
+    outgoingLight += (studioF * studioL + max(studioF, vec3(0.04)) * cards) * saturate(${daylight} * 0.75);
   `);
 }
 
