@@ -474,6 +474,18 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       const toward=await illuminate(panels);
       const continued=await illuminate(panels);
       const screened=await illuminate([...panels,screen]);
+      // Keep the room bounds (and thus the receiver bias) fixed across edits.
+      const box=new T.Mesh(new T.BoxGeometry(1.5,0.1,1.5),screen.material);
+      box.rotation.y=0.4;
+      box.scale.x=-1;
+      box.position.set(2,1.5,0);
+      box.updateMatrixWorld();
+      const clear=await illuminate([...panels,box]);
+      box.position.x=0;
+      box.updateMatrixWorld();
+      const shaded=await illuminate([...panels,box]);
+      box.material.map=map;
+      const mapped=await illuminate([...panels,box]);
       panel.material.side=T.DoubleSide;
       panel.material.emissive.set(0x0000ff);
       const recolored=await illuminate(panels);
@@ -482,7 +494,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       await illuminate(panels);
       const afterStop=owner.diagnostics.frames;
       const extinguished=await illuminate(panels,[{type:'ambient',intensity:0}]);
-      const area={away,toward,continued,screened,recolored,beforeStop,afterStop,extinguished};
+      const area={away,toward,continued,screened,clear,shaded,mapped,recolored,beforeStop,afterStop,extinguished};
       buffer.destroy();
       // A triangle above a negatively scaled floor reflects at its center.
       // Only a partition on the real half of the path should hide it.
@@ -662,6 +674,9 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
     assert.equal(toward[4],0,'direct panel hit is not counted as an indirect bounce');
     assert.deepEqual(continued.slice(8),toward.slice(8));
     assert.equal(screened[8],0);
+    assert.equal(result.area.clear[8],toward[8],'an off-axis box does not block the lamp');
+    assert.equal(result.area.shaded[8],0,'a mirrored box moved into the beam still blocks it');
+    assert.equal(result.area.mapped[8],0,'a mapped box uses its ordinary face records');
     assert.equal(recolored[8],0);
     assert.equal(recolored[10],toward[8]);
     assert.equal(beforeStop,afterStop,'no transport work when only the fallback is visible');

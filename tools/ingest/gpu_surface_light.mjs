@@ -11,12 +11,12 @@ const WAKES=4;
 const BOX_LIMIT=8;
 const common = /* wgsl */ `
 struct Panel {
-  center: vec4f, // w = number of faces belonging to the object
+  center: vec4f, // w = face count, negative on the first face of a bounded group
   u: vec4f, v: vec4f, // unit tangent, half extent
   n: vec4f, // w = surface detail, 2 for a tile seam, negative pool depth
   color: vec4f, // w = transmission
   emission: vec4f, // w = basic (1), metal fitting (-1), emissive rectangle (2, double-sided 3)
-  tex_u: vec4f, tex_v: vec4f,
+  tex_u: vec4f, tex_v: vec4f, // unmapped group head uses tex_v for center, radius squared
 }
 struct LightCell { sky: vec4f, bounce: vec4f, lamp: vec4f }
 struct Prop { world:mat4x4f, color:vec4f }
@@ -51,10 +51,21 @@ fn panel_uv(p: Panel, x: vec3f) -> vec2f {
   let q = x - p.center.xyz;
   return vec2f(dot(q,p.u.xyz)/p.u.w, dot(q,p.v.xyz)/p.v.w);
 }
+// Only reject a whole group if even the infinite line misses. Keep the
+// original plane tests and ordering for tangencies, hits and close calls.
+fn misses_group(sphere:vec4f,x:vec3f,d:vec3f) -> bool {
+  let offset=sphere.xyz-x;
+  let dist2=dot(offset,offset);
+  let len2=dot(d,d);
+  if(!(dist2<1e24 && len2>1e-12 && len2<1e10)){return false;}
+  let perp=cross(offset,d);
+  return dot(perp,perp)>len2*(sphere.w+dist2*1e-5);
+}
 fn room_hit(x: vec3f, d: vec3f, limit: f32) -> RoomHit {
   var h = RoomHit(limit,-1,vec2f(0));
   for(var i=0; i<i32(room.state.x); i++) {
     let p = room.panels[i];
+    if(p.center.w<0.0 && misses_group(p.tex_v,x,d)){i+=i32(-p.center.w)-1;continue;}
     let cosine = dot(d,p.n.xyz);
     if(abs(cosine)<0.00001){continue;}
     let t = dot(p.center.xyz-x,p.n.xyz)/cosine;
@@ -93,6 +104,7 @@ fn room_visibility(x: vec3f,d: vec3f,limit: f32) -> vec3f {
   var filterColor = vec3f(1);
   for(var i=0; i<i32(room.state.x); i++) {
     let p=room.panels[i];
+    if(p.center.w<0.0 && misses_group(p.tex_v,x,d)){i+=i32(-p.center.w)-1;continue;}
     let denom=dot(d,p.n.xyz);
     if(abs(denom)<0.00001){continue;}
     let t=dot(p.center.xyz-x,p.n.xyz)/denom;
@@ -962,7 +974,7 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
   }else{
     var face=id;
     var best=-1.0;
-    for(var j=id;j<id+i32(room.panels[id].center.w);j++){
+    for(var j=id;j<id+i32(abs(room.panels[id].center.w));j++){
       let score=dot(room.panels[j].n.xyz,n);
       if(score>best){face=j;best=score;}
     }
@@ -1379,6 +1391,28 @@ function panel(points,e) {
     corners:[points[0][3],sides[0].id,sides[1].id]};
 }
 
+// Enclose the accepted world-space rectangles, including transformed and
+// edited boxes. Pad for panel()'s orthogonality tolerance and f32 packing.
+function panelGroup(faces) {
+  const lo=[Infinity,Infinity,Infinity],hi=[-Infinity,-Infinity,-Infinity];
+  for(const p of faces){
+    for(let i=0;i<3;i++){
+      const extent=Math.abs(p.u[i])*p.w+Math.abs(p.v[i])*p.h;
+      lo[i]=Math.min(lo[i],p.center[i]-extent);
+      hi[i]=Math.max(hi[i],p.center[i]+extent);
+    }
+  }
+  const group={faces,lo,hi,sphere:null};
+  if(faces.length!==6 || !faces.every(p=>Math.abs(dot(p.n,p.u))<1e-5 && Math.abs(dot(p.n,p.v))<1e-5))return group;
+  const center=lo.map((v,i)=>(v+hi[i])*0.5);
+  const radius=0.5*Math.hypot(...sub(hi,lo));
+  const scale=Math.max(...center.map(Math.abs));
+  if(radius>1e-5 && radius<1e12 && scale<radius*1e4){
+    group.sphere=[...center,(radius*1.002+scale*2e-5)**2];
+  }
+  return group;
+}
+
 // The source shader keeps the full-resolution texture. Transport uses a
 // bounded copy made only at a published version, never an arbitrary CPU edit.
 function mapPixels(texture) {
@@ -1738,7 +1772,7 @@ export function createSurfaceLight(device,{glossy=false,glazing=false,water=fals
   let budget=0,hasEmission=false,panelWeight=0;
   const patches=new Float32Array(48);
   let patchCount=0;
-  function facesFor(o,source=o) {
+  function groupFor(o,source=o) {
     const g=o.geometry, a=g.attributes.position, ix=g.index, e=o.matrixWorld.elements;
     if(!a || ((ix?.count??a.count)>36 && g.type!=='PlaneGeometry'))return null;
     let rec=cache.get(source);
@@ -1756,13 +1790,13 @@ export function createSurfaceLight(device,{glossy=false,glazing=false,water=fals
       if(back)for(const face of world)if(face)face.n=face.n.map(x=>-x);
       rec.back=back;
       rec.e=e.slice();
-      rec.faces=world.every(Boolean)?world:null;
+      rec.group=world.every(Boolean)?panelGroup(world):null;
     }
-    return rec.faces;
+    return rec.group;
   }
   function waterPlane(o){
     if(!water || !standardMesh(o) || !waterMaterial(o))return false;
-    const faces=facesFor(o);
+    const faces=groupFor(o)?.faces;
     return faces?.length===1 && faces[0].n[1]>0.9999;
   }
   function update(meshes,lights,eye,point,time,roomPanels) {
@@ -1777,8 +1811,9 @@ export function createSurfaceLight(device,{glossy=false,glazing=false,water=fals
     for(const source of meshes){
       const o=roomPanels?.get(source)??source;
       if(!standardMesh(o))continue;
-      const faces=facesFor(o,source);
-      if(!faces)continue;
+      const group=groupFor(o,source);
+      if(!group)continue;
+      const {faces}=group;
       const m=o.material,g=o.geometry;
       const trans=m.transmission || (m.transparent?1-m.opacity:0);
       if(trans>=1 && m.transparent && m.opacity===0)continue;
@@ -1814,6 +1849,7 @@ export function createSurfaceLight(device,{glossy=false,glazing=false,water=fals
       const albedo=color(m.color,trans>0?1:m.isMeshBasicMaterial?0:1-(m.metalness??0));
       const em=m.isMeshBasicMaterial?color(m.color):color(m.emissive,m.emissiveIntensity);
       const radiance=areaSource(m)?Math.max(0,...em):0;
+      const head=32+32*count;
       for(const p of faces){
         emitted+=p.w*p.h*radiance;
         const at=32+32*count++;
@@ -1824,11 +1860,14 @@ export function createSurfaceLight(device,{glossy=false,glazing=false,water=fals
           chartUV(tex,uv,p.corners,next,at+24,slot);
           if(next[at+15] && tex.wrapS===1000 && tex.wrapT===1000 && slots[slot-1].seam)next[at+15]=2;
         }
-        for(let i=0;i<3;i++){
-          const r=Math.abs(p.u[i])*p.w+Math.abs(p.v[i])*p.h;
-          lo[i]=Math.min(lo[i],p.center[i]-r);
-          hi[i]=Math.max(hi[i],p.center[i]+r);
-        }
+      }
+      if(!tex && group.sphere){
+        next[head+3]=-faces.length;
+        next.set(group.sphere,head+28);
+      }
+      for(let i=0;i<3;i++){
+        lo[i]=Math.min(lo[i],group.lo[i]);
+        hi[i]=Math.max(hi[i],group.hi[i]);
       }
     }
     if(ids.size<2){ids.clear();count=0;}
