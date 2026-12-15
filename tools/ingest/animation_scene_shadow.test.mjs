@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { registerHooks } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
+import { buildAnimation } from "./build_animation.mjs";
 
 const I = () => [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
 const deferred = () => {
@@ -33,9 +35,18 @@ function materialCopy(material) {
 // Real scene, shadow owner, fitted views, morph/skin bounds and frustum ordering.
 // Unchanged deformation kernels, color/depth renderers and CPU sampler are explicit
 // boundaries. These tests prove orchestration, NOT WGSL execution or pixel parity.
-async function fixture(t) {
+const gpuBoundaries = {
+  "animation_render.mjs": `export class AnimationRenderError extends Error{constructor(code,message){super(message);this.code=code;}}
+export async function createGpuAnimationRenderer(device,options){return device.renderer(options);}`,
+  "animation_webgpu.mjs": `export async function createGpuAnimationDeformer(device,pose,geometry,options){return device.deformer(pose,geometry,options);}`,
+};
+function fixtureRoot(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "f3d-scene-shadows-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  return root;
+}
+async function fixture(t) {
+  const root = fixtureRoot(t);
   for (const name of [
     "animation_scene.mjs",
     "animation_scene_shadow.mjs",
@@ -45,15 +56,8 @@ async function fixture(t) {
     "animation_draw_order.mjs",
   ])
     fs.copyFileSync(new URL("./" + name, import.meta.url), path.join(root, name));
-  fs.writeFileSync(
-    path.join(root, "animation_render.mjs"),
-    `export class AnimationRenderError extends Error{constructor(code,message){super(message);this.code=code;}}
-export async function createGpuAnimationRenderer(device,options){return device.renderer(options);}`,
-  );
-  fs.writeFileSync(
-    path.join(root, "animation_webgpu.mjs"),
-    `export async function createGpuAnimationDeformer(device,pose,geometry,options){return device.deformer(pose,geometry,options);}`,
-  );
+  for (const [name, source] of Object.entries(gpuBoundaries))
+    fs.writeFileSync(path.join(root, name), source);
   fs.writeFileSync(
     path.join(root, "animation_controller.mjs"),
     `export function createAnimationController(pose){return {disposed:false,update(){pose.version++;},dispose(){this.disposed=true;}};}`,
@@ -617,37 +621,16 @@ test("completion errors and device loss are cumulative and make the owning scene
   }
 });
 
-async function packageFixture(t) {
-  const f = await fixture(t);
-  for (const name of ["build_animation.mjs", "animation_shadow_receiver.mjs"])
-    fs.copyFileSync(new URL("./" + name, import.meta.url), path.join(f.root, name));
-  fs.writeFileSync(
-    path.join(f.root, "animation_gltf.mjs"),
-    "export function decodeGltfAnimation(model){return model;}",
-  );
-  fs.writeFileSync(
-    path.join(f.root, "animation_runtime.mjs"),
-    `export class AnimationPoseError extends Error{constructor(code,message){super(message);this.code=code;}}
-export function createAnimationPlayer(def){return {nodeCount:def.nodes.length,version:0,disposed:false,instances:[],clips:[],
- morphOffsets:new Uint32Array(def.nodes.length+1),morphWeights:new Float64Array(),jointMatrices:new Float64Array(),
- worldMatrices:new Float64Array(def.nodes.flatMap(()=>[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1])),dispose(){this.disposed=true;}};}`,
-  );
-  fs.writeFileSync(
-    path.join(f.root, "animation_deformer.mjs"),
-    'export function createAnimationDeformer(){throw Error("unused CPU boundary");}',
-  );
-  const entry = path.join(f.root, "asset.gltf");
+function packageFixture(t) {
+  const root = fixtureRoot(t);
+  const entry = path.join(root, "asset.gltf");
   fs.writeFileSync(entry, JSON.stringify({ asset: { version: "2.0" }, nodes: [{}, {}] }));
-  return {
-    ...f,
-    entry,
-    ...(await import(pathToFileURL(path.join(f.root, "build_animation.mjs")))),
-  };
+  return { root, entry };
 }
 test("relocated generated packages include the lazy shadow closure and run automatic casts", async (t) => {
-  const f = await packageFixture(t),
+  const f = packageFixture(t),
     out = path.join(f.root, "out"),
-    built = f.buildAnimation(f.entry, out, { webgpu: true });
+    built = buildAnimation(f.entry, out, { webgpu: true });
   for (const name of ["animation_scene_shadow.mjs", "animation_shadow_view.mjs"]) {
     assert.ok(built.artifacts.some((x) => x.file === name));
     assert.deepEqual(
@@ -655,11 +638,25 @@ test("relocated generated packages include the lazy shadow closure and run autom
       fs.readFileSync(new URL("./" + name, import.meta.url)),
     );
   }
-  const deployed = fs.mkdtempSync(path.join(os.tmpdir(), "f3d-shadow-deployed-"));
-  t.after(() => fs.rmSync(deployed, { recursive: true, force: true }));
-  fs.cpSync(out, deployed, { recursive: true });
-  fs.renameSync(f.root, f.root + ".unavailable");
-  t.after(() => fs.rmSync(f.root + ".unavailable", { recursive: true, force: true }));
+  const deployed = path.join(f.root, "deployed");
+  fs.renameSync(out, deployed);
+  const prefix = pathToFileURL(fs.realpathSync(deployed) + path.sep).href;
+  // Resolve the real deployed modules first. Only substitute the two GPU
+  // boundaries at execution, leaving the build, manifest and budget intact.
+  const hooks = registerHooks({
+    resolve(name, context, next) {
+      const result = next(name, context);
+      if (context.parentURL?.startsWith(prefix)) assert.ok(result.url.startsWith(prefix), result.url);
+      return result;
+    },
+    load(url, context, next) {
+      const result = next(url, context);
+      const name = url.slice(prefix.length);
+      const source = url.startsWith(prefix) && Object.hasOwn(gpuBoundaries, name) && gpuBoundaries[name];
+      return source ? { ...result, source } : result;
+    },
+  });
+  t.after(() => hooks.deregister());
   const api = await import(pathToFileURL(path.join(deployed, built.gpuEntry))),
     p = api.createPlayer(),
     d = device();
@@ -675,35 +672,38 @@ test("relocated generated packages include the lazy shadow closure and run autom
   assert.equal(p.disposed, false);
 });
 test("generated shadow closure participates in exact output budgets and leaves CPU-only bytes unchanged", async (t) => {
-  const f = await packageFixture(t),
-    built = f.buildAnimation(f.entry, path.join(f.root, "sized"), { webgpu: true });
+  const f = packageFixture(t),
+    built = buildAnimation(f.entry, path.join(f.root, "sized"), { webgpu: true });
   const short = path.join(f.root, "short");
   assert.throws(
-    () => f.buildAnimation(f.entry, short, { webgpu: true, maxBytes: built.outputBytes - 1 }),
+    () => buildAnimation(f.entry, short, { webgpu: true, maxBytes: built.outputBytes - 1 }),
     code("GLTF_ANIMATION_LIMIT"),
   );
   assert.equal(fs.existsSync(short), false);
   assert.equal(
-    f.buildAnimation(f.entry, path.join(f.root, "exact"), {
+    buildAnimation(f.entry, path.join(f.root, "exact"), {
       webgpu: true,
       maxBytes: built.outputBytes,
     }).outputBytes,
     built.outputBytes,
   );
-  const source = fs.readFileSync(path.join(f.root, "build_animation.mjs"), "utf8"),
-    before = source
-      .replace(",'animation_scene_shadow.mjs','animation_shadow_view.mjs'", "")
-      .replace(
-        "export {fitAnimationShadowView,animationShadowWorldBounds} from './animation_shadow_view.mjs';\\n",
-        "",
-      );
-  assert.notEqual(before, source);
-  fs.writeFileSync(path.join(f.root, "before.mjs"), before);
-  const { buildAnimation: old } = await import(pathToFileURL(path.join(f.root, "before.mjs"))),
-    a = old(f.entry, path.join(f.root, "cpu-before")),
-    b = f.buildAnimation(f.entry, path.join(f.root, "cpu-after"));
+  const b = buildAnimation(f.entry, path.join(f.root, "cpu-after"));
+  assert.ok(!b.emittedFiles.some(name => name.includes("shadow")));
+  const cpu = await import(pathToFileURL(path.join(b.outDir, b.playbackEntry)));
+  const player = cpu.createPlayer();
+  assert.equal(player.nodeCount, 2);
+  player.dispose();
+  // The isolated compiler has no shadow sources available to copy.
+  const toolkit = path.join(f.root, "cpu-toolkit");
+  fs.mkdirSync(toolkit);
+  fs.copyFileSync(new URL("./build_animation.mjs", import.meta.url), path.join(toolkit, "build_animation.mjs"));
+  for (const name of ["animation_gltf.mjs", "gltf_instancing.mjs", "animation_package_modules.mjs",
+    ...b.emittedFiles.filter(name => name.endsWith(".mjs") && !["animation.mjs", "playback.mjs"].includes(name))])
+    fs.symlinkSync(new URL("./" + name, import.meta.url), path.join(toolkit, name));
+  const { buildAnimation: cpuOnly } = await import(pathToFileURL(path.join(toolkit, "build_animation.mjs")));
+  const a = cpuOnly(f.entry, path.join(f.root, "cpu-before"));
   assert.equal(a.outputBytes, b.outputBytes);
-  assert.ok(!b.emittedFiles.includes("animation_scene_shadow.mjs"));
+  assert.deepEqual(a.emittedFiles, b.emittedFiles);
   for (const file of a.emittedFiles)
     assert.deepEqual(
       fs.readFileSync(path.join(a.outDir, file)),
