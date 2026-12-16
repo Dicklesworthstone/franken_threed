@@ -89,6 +89,75 @@ test('live geometry can take over a queued buffer only after the last packet and
   gpu.dispose();views.dispose();history.dispose();
 });
 
+for(const Index of [Uint16Array,Uint32Array])test(`released indexed geometry keeps accepted vertex and ${Index.name} bytes across live updates`,()=>{
+  const d=geometryDevice(),g=geometry().setIndex(new T.BufferAttribute(new Index([0,1,2]),1));
+  const history=createWebGLInstanceHistory({geometry:true}),views=createThreePassGeometry(T,history);
+  const a=g.attributes.position,index=g.index;
+  const packet=views.capture(views.inspect(g,40),new Map([[a,history.capture(a)],[index,history.capture(index)]]));
+  packet.install();
+  const gpu=createGpuBufferGeometry(d,packet.view,{sceneOwnedBuffers:true,instanceHistory:history,maxAttributes:2});
+  const queued=bufferGeometrySnapshot(gpu,d),bytes=gpu.bufferBytes;
+  const live=()=>{views.live(g);gpu.update({maxAdditionalBytes:0});return bufferGeometrySnapshot(gpu,d);};
+  const finish=history.beginPrivateSubmission();
+  packet.release();
+  assert.throws(live,{code:'GEOMETRY_GPU_LIMIT'});
+  finish();
+  let callbacks=0;
+  index.onUpload(()=>callbacks++);
+  a.array[0]=9;index.array[0]=2; // Neither CPU edit was requested.
+  const next=live();
+  assert.equal(next.vertexBuffers[0],queued.vertexBuffers[0]);
+  assert.equal(next.indexBuffer,queued.indexBuffer);
+  assert.equal(next.indexRevision,queued.indexRevision);
+  assert.equal(d.writes.length,2);assert.equal(callbacks,0);
+  assert.equal(next.readIndex(0),0);
+  const xyz=new Float32Array(9);
+  assert.ok(next.copyPrimaryFloats(xyz));assert.equal(xyz[0],0);
+  index.array[1]=0;index.addUpdateRange(1,1);index.needsUpdate=true;
+  const changed=live();
+  assert.ok(changed.indexRevision>next.indexRevision);
+  assert.deepEqual([...new Index(changed.indexBuffer.data,0,3)],[0,0,2]);
+  assert.equal(changed.readIndex(1),0);assert.equal(callbacks,1);
+  assert.equal(d.writes.length,3);assert.equal(gpu.bufferBytes,bytes);
+  index.onUpload(T.BufferAttribute.prototype.onUploadCallback);
+  const capture=()=>views.capture(views.inspect(g,40),new Map([[a,history.capture(a)],[index,history.capture(index)]]));
+  const nextPacket=capture();nextPacket.install();
+  const end=history.beginPrivateSubmission();
+  assert.throws(()=>gpu.update({maxAdditionalBytes:0}),{code:'GEOMETRY_GPU_LIMIT'});
+  end();gpu.update({maxAdditionalBytes:0});nextPacket.release();
+  assert.equal(live().indexBuffer,queued.indexBuffer);
+  assert.equal(d.writes.length,3,'re-preparation must not rewrite the same image');
+  // The first packet is now older than the accepted live index image.
+  const old=capture();
+  index.array[2]=1;index.addUpdateRange(2,1);index.needsUpdate=true;
+  const newer=capture();old.install();
+  assert.throws(()=>gpu.update({maxAdditionalBytes:0}),{code:'GEOMETRY_GPU_LIMIT'});
+  old.release();newer.install();gpu.update({maxAdditionalBytes:0});newer.release();
+  const replayed=live();
+  assert.deepEqual([...new Index(replayed.indexBuffer.data,0,3)],[0,0,1]);
+  assert.equal(d.writes.length,4);assert.ok(replayed.indexRevision>changed.indexRevision);
+  g.dispose();assert.equal(gpu.bufferBytes,0);assert.ok(d.buffers.every(b=>b.destroyed));
+  gpu.dispose();views.dispose();history.dispose();
+});
+
+test('an installed but unsubmitted index image cannot stand in for resident bytes',()=>{
+  const d=geometryDevice(),g=geometry().setIndex([0,1,2]),a=g.attributes.position,index=g.index;
+  const history=createWebGLInstanceHistory({geometry:true}),views=createThreePassGeometry(T,history);
+  const capture=()=>views.capture(views.inspect(g,40),new Map([[a,history.capture(a)],[index,history.capture(index)]]));
+  const first=capture();first.install();
+  const gpu=createGpuBufferGeometry(d,first.view,{sceneOwnedBuffers:true,instanceHistory:history});
+  const buffer=bufferGeometrySnapshot(gpu,d).indexBuffer;
+  first.release();
+  index.array[1]=2;index.needsUpdate=true;
+  const skipped=capture();skipped.install();skipped.release();
+  index.array[1]=0;
+  views.live(g);gpu.update({maxAdditionalBytes:0});
+  assert.equal(bufferGeometrySnapshot(gpu,d).indexBuffer,buffer);
+  assert.deepEqual([...new Uint16Array(buffer.data,0,3)],[0,2,2]);
+  assert.equal(d.writes.length,3);
+  gpu.dispose();views.dispose();history.dispose();
+});
+
 for(const stale of [false,true])test(`queued material reuses only idle live buffers with a current shadow (stale=${stale})`,()=>{
   const d=geometryDevice(),g=geometry(),history=createWebGLInstanceHistory({geometry:true});
   const views=createThreePassGeometry(T,history),a=new T.BufferAttribute(new Float32Array(30000),3);

@@ -354,6 +354,12 @@ export function createWebGLInstanceHistory({maxBytes = 128 * 1024 * 1024, maxAtt
     },
     markPrivateGeometry(geometry, releasedOwners) { privateGeometries.set(geometry, releasedOwners); },
     releasedView(geometry, owner) { return privateGeometries.get(geometry)?.get(owner); },
+    // A captured array is retained, so later requests create a new image.
+    // Public version alone cannot distinguish an older queued packet.
+    imageRevision(owner, image) {
+      const state = histories.get(owner);
+      return state && state.array === image ? state.revision : undefined;
+    },
     // A queued preparation may take the live slot between submissions. A
     // nested render must leave already encoded live draws untouched.
     idleSource(geometry, view) {

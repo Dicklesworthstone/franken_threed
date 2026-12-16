@@ -556,9 +556,11 @@ function createResidency(device, geometry, {
         } else {
           if (source.array === null && !restorable(owner)) fail('STORAGE', 'A released attribute array cannot create a new residency');
           if (size > maximum) fail('LIMIT', 'Attribute exceeds maxBufferSize');
-          // Only transfer raw private vertex storage. Indexed corner readers
-          // can still refer to the old stream by its attribute identity.
-          if (!current?.indexBuffer && !shape.indexOwner && source.elementType === Float32Array &&
+          // Indexed program corner readers still address streams by their old
+          // attribute identities. Fixed meshes can take released raw storage
+          // after submission, including the index and its aligned padding.
+          const fixedIndexed = registry === states && current?.indexBuffer && shape.indexOwner;
+          if ((fixedIndexed || (!current?.indexBuffer && !shape.indexOwner && source.elementType === Float32Array)) &&
               !conversion && divisor === 1 && sceneOwnedBuffers && sourceAttributeCallbacks && instanceHistory) {
             const donor = restorable(owner) && instanceHistory.eligible(entry)
               ? instanceHistory.releasedView?.(geometry, owner) : instanceHistory.idleSource?.(geometry, owner);
@@ -602,24 +604,36 @@ function createResidency(device, geometry, {
         let record = records.get(owner);
         if (record && record.version !== -1 && record.version < owner.version) checkRanges(owner, array.length, sourceAttributeCallbacks);
         const fresh = !record;
+        let imageResident = false;
         if (fresh) {
           const divisor = entry.divisor ?? 1;
           const size = Math.max(4, align4(divisor > 1 ? Math.ceil(array.length / entry.stride) * entry.stride * divisor * 4
             : entry.conversion ? array.length * 4 : array.byteLength));
           const donor = released?.get(owner), prior = donor && records.get(donor);
+          let historyRevision;
           if (prior) {
             // Admission reserved this buffer while idle. A hook can queue a
             // new packet but cannot update this busy residency. Leave such a
             // packet's CPU view intact; otherwise drop the old frame's alias.
-            if (prior.releasePrivate && instanceHistory.releasedView(geometry, owner) === donor) donor.array = null;
+            if (prior.releasePrivate && instanceHistory.releasedView(geometry, owner) === donor) {
+              // A newer packet can install a view before its upload. Only
+              // inherit the revision if the buffer holds this accepted image.
+              if (prior.version === donor.version) historyRevision = instanceHistory.imageRevision?.(owner, donor.array);
+              donor.array = null;
+            } else if (prior.historyRevision !== undefined) {
+              // Live to queued. An idle buffer can still lag behind the
+              // snapshot accepted by another draw or another geometry.
+              imageResident = prior.historyRevision === instanceHistory.imageRevision?.(donor, array);
+            }
             prior.releasePrivate?.(); records.delete(donor); webglHistory(device, donor).residents--;
           }
-          // Only the physical bytes transfer. Replay the new owner's accepted
-          // image against the matching shadow with a fresh version history.
+          // Preserve the physical index revision for topology caches, but
+          // resolve the new owner's public version and callbacks separately.
           const shadow = prior?.shadow ?? new Uint8Array(size);
           record = {buffer: prior?.buffer ?? native(() => device.createBuffer({label, size, usage: 4|8|16|32})),
             shadow, logicalBytes: entry.conversion ? array.length * 4 : array.byteLength, elementType: array.constructor,
-            conversion: entry.conversion, divisor, stride: entry.stride, version: -1, revision: 0};
+            conversion: entry.conversion, divisor, stride: entry.stride, version: -1, historyRevision,
+            revision: owner === shape.indexOwner && prior ? prior.revision : 0};
           // Own the allocation even when an upload callback throws; retry the
           // initial upload without retaining an orphan native buffer.
           records.set(owner, record);
@@ -645,7 +659,7 @@ function createResidency(device, geometry, {
           }, record.historyRevision, writeSpan);
           record.version = state.version; record.historyRevision = state.revision;
         } else if (fresh) {
-          write(record, array, 0, array.length, true);
+          if (!imageResident) write(record, array, 0, array.length, true);
           remember(owner, array);
           if (sourceAttributeCallbacks) owner.onUploadCallback();
           record.version = owner.version;
