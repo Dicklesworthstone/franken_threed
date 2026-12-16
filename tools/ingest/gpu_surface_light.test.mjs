@@ -340,6 +340,7 @@ test('grout classification follows the published texture and repeat mode',()=>{
   const owner=createSurfaceLight({});
   const tiled=()=>{owner.update(scene.children,[]);return owner.tiled(floor);};
   assert.equal(tiled(),true);
+  assert.equal(owner.tileGrid(floor),33);
   tex.wrapT=THREE.ClampToEdgeWrapping;
   assert.equal(tiled(),false);
   tex.wrapT=THREE.RepeatWrapping;
@@ -347,6 +348,52 @@ test('grout classification follows the published texture and repeat mode',()=>{
   assert.equal(tiled(),true);
   tex.needsUpdate=true;
   assert.equal(tiled(),false);
+  for(let y=0;y<128;y++)for(let x=0;x<128;x+=16){
+    const i=(128*y+x)*4;
+    pixels.fill(70,i,i+3);
+  }
+  tex.needsUpdate=true;
+  assert.equal(tiled(),false,'planks have seams on only one axis');
+  for(let y=0;y<128;y+=32)pixels.fill(70,512*y,512*(y+1));
+  assert.equal(tiled(),false,'the CPU map is ahead of the published one');
+  tex.needsUpdate=true;
+  assert.equal(tiled(),true);
+  assert.equal(owner.tileGrid(floor),8+32*4);
+  tex.repeat.set(1,1);
+  assert.equal(tiled(),false);
+});
+
+test('thin grout survives reduction and distinct maps after the first four reach reflections',()=>{
+  const pixels=new Uint8Array(1024*1024*4).fill(220);
+  for(let y=0;y<1024;y++){
+    if(y%128===0)pixels.fill(35,y*4096,(y+1)*4096);
+    for(let i=y*4096;i<(y+1)*4096;i+=512)pixels.fill(35,i,i+3);
+  }
+  const sheet=new THREE.DataTexture(pixels,1024,1024);
+  const panels=Array.from({length:9},(_,i)=>{
+    const map=i>=7?sheet.clone():new THREE.DataTexture(new Uint8Array([25,25,25,255]),1,1);
+    map.repeat.set(2,2);
+    map.wrapS=map.wrapT=THREE.RepeatWrapping;
+    map.needsUpdate=true;
+    const mesh=new THREE.Mesh(new THREE.PlaneGeometry(),new THREE.MeshStandardMaterial({map}));
+    mesh.position.x=i;
+    mesh.updateMatrixWorld();
+    return mesh;
+  });
+  const scene=new THREE.Scene();
+  scene.add(...panels,panels[0].clone());
+  const profile=roomCandidate(scene);
+  assert.equal(profile.mapCount,9,'count shared maps once');
+  const room=createSurfaceLight({},profile);
+  const small=createSurfaceLight({},{glossy:profile.glossy});
+  assert.equal(room.bytes-small.bytes,5*(128*128+16*16)*4);
+  room.update(panels,[]);
+  assert.equal(room.tileGrid(panels[7]),8+32*8);
+  assert.equal(room.tileGrid(panels[8]),8+32*8);
+  panels[8].material.map=new THREE.DataTexture(new Uint8Array([0,0,0,255]),1,1);
+  room.update(panels,[]);
+  assert.equal(room.tiled(panels[8]),false);
+  assert.equal(room.tiled(panels[7]),true,'a ninth map must not alias the eighth');
 });
 
 test('box charts follow geometry and draw-range changes, not frustum membership',()=>{
@@ -529,6 +576,16 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       const toward=await illuminate(panels);
       const continued=await illuminate(panels);
       const screened=await illuminate([...panels,screen]);
+      const ceilingStrip=new T.Mesh(new T.PlaneGeometry(6,0.15),panel.material);
+      ceilingStrip.rotation.copy(panel.rotation);
+      ceilingStrip.position.copy(panel.position);
+      ceilingStrip.updateMatrixWorld();
+      const centerPost=screen.clone();
+      centerPost.scale.x=0.29;
+      centerPost.updateMatrixWorld();
+      const whole=await illuminate([floor,ceilingStrip]);
+      const ends=await illuminate([floor,ceilingStrip,centerPost]);
+      const coveredStrip=await illuminate([floor,ceilingStrip,screen]);
       // Keep the room bounds (and thus the receiver bias) fixed across edits.
       const box=new T.Mesh(new T.BoxGeometry(1.5,0.1,1.5),screen.material);
       box.rotation.y=0.4;
@@ -549,7 +606,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       await illuminate(panels);
       const afterStop=owner.diagnostics.frames;
       const extinguished=await illuminate(panels,[{type:'ambient',intensity:0}]);
-      const area={away,toward,continued,screened,clear,shaded,mapped,recolored,beforeStop,afterStop,extinguished};
+      const area={away,toward,continued,screened,whole,ends,coveredStrip,clear,shaded,mapped,recolored,beforeStop,afterStop,extinguished};
       buffer.destroy();
       // A triangle above a negatively scaled floor reflects at its center.
       // Only a partition on the real half of the path should hide it.
@@ -638,9 +695,19 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
             samples[1]=vec4f(outdoor_light(vec3f(-1,0,0)),1);
             samples[2]=vec4f(outdoor_light(vec3f(0,1,0)),1);
             let dir=vec3f(0,0,-1);
-            let on=trace_panels(vec3f(0,2,0),dir,3.5,0.1);
-            let near=trace_panels(vec3f(0,2.1,0),dir,3.5,0.1);
-            let far=trace_panels(vec3f(0,2.3,0),dir,3.5,0.1);
+            let on=trace_panels(vec3f(0,2,0),dir,3.5,0.1,0.0);
+            let near=trace_panels(vec3f(0,2.1,0),dir,3.5,0.1,0.0);
+            let far=trace_panels(vec3f(0,2.3,0),dir,3.5,0.1,0.0);
+            let rough=trace_panels(vec3f(0,2,0),dir,3.5,0.1,0.1);
+            let wing=trace_panels(vec3f(0,2.3,0),dir,3.5,0.1,0.1);
+            samples[6]=vec4f(rough.light.w,wing.light.w,0,0);
+            let pane=room_hit(vec3f(0,2,-1.1),dir,2.0);
+            if(pane.id>=0){
+              let tilt=normalize(vec3f(0.35,0,1));
+              samples[7]=vec4f(chart_response(u32(pane.id),pane.uv,tilt,-dir),
+                chart_response(u32(pane.id),pane.uv,-dir,-dir),
+                chart_response(u32(pane.id),pane.uv,tilt*vec3f(-1,1,1),-dir),1);
+            }
             samples[3]=vec4f(on.light.w,near.light.w,far.light.w,on.hit.t);
             pane_opacity=0.25;
             let normal=surface_light(on.hit.id,vec3f(0,2,-2),-dir,-dir,vec3f(1),0,0.05,vec3f(0.04),vec3f(0),1);
@@ -851,7 +918,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       scene.add(glass,strip);
       scene.updateMatrixWorld();
       const skyProbe=await underwater();
-      const skyRays=skyProbe.slice(0,20);
+      const skyRays=skyProbe.slice(0,20).concat(skyProbe.slice(24,26));
       const fill=skyProbe.slice(20,23);
       sky.fill(0);
       scene.backgroundRotation.y=Math.PI/2;
@@ -863,6 +930,14 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       const published=(await underwater()).slice(0,4);
       scene.background=null;
       const removed=(await underwater()).slice(0,4);
+      // Aim the back of the strip at the pane, displaced toward +X.
+      // The same chart cell must respond to the normal's tilt.
+      scene.background=pano;
+      strip.material.side=T.DoubleSide;
+      strip.material.emissiveIntensity=40;
+      strip.position.x=1.5;
+      scene.updateMatrixWorld();
+      area.tilt=(await underwater()).slice(28,31);
       out.destroy();
       for(const r of [...resources,read,vbo])r.destroy();
       return {lit,off,blocked,settled,moved,turn,edit,split,red,blue,stale,green,dark,transmitted,mirror,shafts,filtered,cohort,area,refraction,
@@ -876,6 +951,8 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
     assert.deepEqual(result.skyRays.slice(4,12),[0.5,0.5,0,1,0,0,1,1]);
     const [center,halo,miss,distance,normalAlpha,obliqueAlpha]=result.skyRays.slice(12);
     assert.ok(Math.abs(center-0.5)<0.001 && Math.abs(halo-0.25)<0.001);
+    const [core,wing]=result.skyRays.slice(20);
+    assert.ok(core>0.42 && core<center && wing>0 && wing<0.03,'rough glaze softens the core and retains a faint tail');
     assert.equal(miss,0);
     assert.equal(distance,2,'partially covered strip leaves the pane visible');
     assert.ok(Math.abs(normalAlpha-0.28)<0.001 && obliqueAlpha>0.6);
@@ -889,6 +966,11 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
     assert.equal(toward[4],0,'direct panel hit is not counted as an indirect bounce');
     assert.deepEqual(continued.slice(8),toward.slice(8));
     assert.equal(screened[8],0);
+    const {whole,ends,coveredStrip}=result.area;
+    const [towardStrip,flat,awayFromStrip]=result.area.tilt;
+    assert.ok(towardStrip>flat && flat===1 && flat>awayFromStrip,JSON.stringify(result.area.tilt));
+    assert.ok(whole[8]>ends[8] && ends[8]>0,'a center post leaves the ends of a strip visible');
+    assert.equal(coveredStrip[8],0,'a broad screen covers the whole strip');
     assert.equal(result.area.clear[8],toward[8],'an off-axis box does not block the lamp');
     assert.equal(result.area.shaded[8],0,'a mirrored box moved into the beam still blocks it');
     assert.equal(result.area.mapped[8],0,'a mapped box uses its ordinary face records');

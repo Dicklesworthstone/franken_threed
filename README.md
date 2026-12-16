@@ -123,8 +123,9 @@ It skips translucent pixels and keeps the original 1× or 4× scene samples.
 
 The default path also adapts three techniques from [Open Water](https://github.com/ivanfioravanti/open-water-webgpu/tree/71bd9234e783cbd370a34e573dfc6aca80f278c8).
 On eligible full-frame perspective views the HDR meter packs four scales
-of highlights into a 432 KiB texture. The output shader spreads some of
-that light around bright sources before tone mapping, preserving alpha.
+of highlights into a 432 KiB texture. The output shader uses a cubic
+filter within each level to smooth the glow of thin lights before tone
+mapping, preserving alpha.
 Check `renderer.info.f3d.visualPreset.sensorGlare` for activation.
 On standard materials, filtered normal maps broaden glossy reflections
 when several texels fall within a pixel.
@@ -134,9 +135,19 @@ color map can pick up fine relief from the texture itself. Use
 `RepeatWrapping` on both axes and more than one repeat on either axis.
 Name the material or texture `Tile`, `Tiles`, `Porcelain` or `Ceramic` for
 beveled edges, recessed joints and small variations in the glaze. Room
-lightmaps can also identify tiles by their dark borders. The effect fades
-with distance and leaves authored normal, bump, roughness and metalness
-maps in control.
+lightmaps also detect regular grids of up to 16 by 16 tiles per repeat
+when dark joints line up with both texture edges. On glossy, upward-facing
+tiles with roughness below 0.32, Studio simulates a thin patchy film that
+smooths the glaze and darkens the pores. The effect fades with distance
+and leaves authored normal, bump, roughness and metalness maps in control.
+
+Inspired by [Afterlight’s Buanderie](https://afterlight-piscine-des-ormes.openai.chatgpt.site/?start=buanderie),
+Studio integrates light over each emitting rectangle. Strips longer than
+three times their width get four separate visibility samples, so a column
+can shade part of a tube. Each lightmap texel also stores the average
+incoming light direction. A bevel facing the light can brighten without
+rebaking the room. Rough reflections soften the strip independently of
+the surrounding room.
 
 Rooms with at least two rectangular meshes and up to 32 faces can use
 progressive WebGPU lightmaps. The renderer traces up to five diffuse bounces,
@@ -146,7 +157,10 @@ directional colors at each probe provide rough reflections. Each
 Camera movement preserves the bake. The strongest spotlight (or the strongest
 point light when no spotlight is present) samples 12 directions for one
 bounce. The visible part of the spotlight cone also scatters light.
-Transport uses up to four 128×128 color maps with their UV transforms.
+Transport stores 128×128 copies of color maps and uses each surface’s UV
+transform. Studio reserves four slots and adds 65 KiB for each additional
+distinct map on a room face at preparation time. Surfaces that share a
+texture use one slot.
 Glass can filter light across several panes. The shader varies finish below
 windows and metal fittings and breaks up reflections on dark tile seams.
 With glazing and a directional light, a 256×256 field (512 KiB) caches

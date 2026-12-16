@@ -182,8 +182,22 @@ const sensorGlareWgsl = /* wgsl */ `
 @group(0) @binding(3) var glare_atlas: texture_2d<f32>;
 @group(0) @binding(4) var glare_sampler: sampler;
 fn glare_level(uv:vec2f, origin:vec2f, size:vec2f) -> vec3f {
-  let p=origin+clamp(uv*size,vec2f(0.5),size-0.5);
-  return textureSampleLevel(glare_atlas,glare_sampler,p/vec2f(384,144),0.0).rgb;
+  // Cubic B-spline reconstruction. Pair adjacent positive weights into
+  // four bilinear taps so even a one-texel glint has smooth shoulders.
+  let q=uv*size-0.5;
+  let f=fract(q);
+  let g=1.0-f;
+  let w0=g*g*g/6.0;
+  let w3=f*f*f/6.0;
+  let hi=w3+(4.0-6.0*g*g+3.0*g*g*g)/6.0;
+  let base=floor(q)+0.5;
+  let a=(origin+clamp(base-w0/(1.0-hi),vec2f(0.5),size-0.5))/vec2f(384,144);
+  let b=(origin+clamp(base+1.0+w3/hi,vec2f(0.5),size-0.5))/vec2f(384,144);
+  let top=mix(textureSampleLevel(glare_atlas,glare_sampler,a,0.0),
+              textureSampleLevel(glare_atlas,glare_sampler,vec2f(b.x,a.y),0.0),hi.x);
+  let bottom=mix(textureSampleLevel(glare_atlas,glare_sampler,vec2f(a.x,b.y),0.0),
+                 textureSampleLevel(glare_atlas,glare_sampler,b,0.0),hi.x);
+  return mix(top,bottom,hi.y).rgb;
 }
 fn lens_scatter(color:vec3f, xy:vec2f) -> vec3f {
   let extent=vec2f(textureDimensions(source));
@@ -195,7 +209,7 @@ fn lens_scatter(color:vec3f, xy:vec2f) -> vec3f {
             +0.21*glare_level(uv,vec2f(256,108),vec2f(32,18));
   let peak=max(color.r,max(color.g,color.b));
   let local=color*(smoothstep(0.85,2.4,peak)*min(1.0,12.0/max(peak,0.01)));
-  return color+0.14*(spread-local);
+  return color+0.075*(spread-local);
 }
 `;
 

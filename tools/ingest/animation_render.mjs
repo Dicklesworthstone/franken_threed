@@ -697,7 +697,19 @@ export function computeShadowTerminatorOffset(nSmooth, nGeom, dposLen, dnLen, st
 // albedo. Differentiate before discard and before branching on draw data.
 // Only a recognized tile gets bevels, a recessed joint and individual glaze.
 const SURFACE_FINISH_WGSL = /* wgsl */ `
-fn surface_finish(n:vec3f, w:vec3f, uv:vec2f, paint:vec3f, rough:f32, mode:f32) -> vec4f {
+var<private> glaze_albedo: f32 = 1.0;
+fn glaze_noise(p:vec2f) -> f32 {
+  let i=floor(p);
+  let t=fract(p);
+  let f=t*t*(3.0-2.0*t);
+  var a=fract((i.x+vec4f(0,1,0,1))*0.1031);
+  let b=fract((i.y+vec4f(0,0,1,1))*0.0973);
+  a=fract((a+b+1.0)*(a*b+0.82)*57.31);
+  return mix(mix(a.x,a.y,f.x),mix(a.z,a.w,f.x),f.y);
+}
+fn surface_finish(n:vec3f, w:vec3f, map_uv:vec2f, paint:vec3f, rough:f32, mode:f32) -> vec4f {
+  let grid=select(vec2f(1),vec2f(mode%32.0,floor(mode/32.0)),mode>=33.0);
+  let uv=map_uv*grid;
   let wx=dpdx(w);
   let wy=dpdy(w);
   let ux=dpdx(uv);
@@ -711,7 +723,7 @@ fn surface_finish(n:vec3f, w:vec3f, uv:vec2f, paint:vec3f, rough:f32, mode:f32) 
   let fade=1.0-smoothstep(0.04,0.22,footprint);
   var dh=grain*0.0035;
   var r=rough+0.06*(0.5-luma);
-  if(mode==2.0){
+  if(mode>=2.0){
     let tile=floor(uv);
     let local=fract(uv)-0.5;
     var h=fract(vec3f(tile.xyx)*vec3f(0.1031,0.1030,0.0973));
@@ -722,16 +734,34 @@ fn surface_finish(n:vec3f, w:vec3f, uv:vec2f, paint:vec3f, rough:f32, mode:f32) 
     let chip=sin(along*88.0+seed.z*23.0)*sin(along*151.0+seed.y*32.0);
     let width=0.016+0.009*max(chip,0.0)*(1.0-smoothstep(0.005,0.035,footprint));
     let s=max(0.5*footprint,0.001);
-    let distance=min(seam.x,seam.y);
+    // Rounded corners expose a little extra mortar where four tiles meet.
+    let corner=max(vec2f(0.039)-seam,vec2f(0));
+    let curve=all(corner>vec2f(0));
+    let distance=select(min(seam.x,seam.y),0.039-length(corner),curve);
     let joint=1.0-smoothstep(width*0.32-s,width+s,distance);
     let band=clamp((distance-0.005+s)/(width+s*2.0),0.0,1.0);
     let bevel=6.0*band*(1.0-band)*0.004/(width+2.0*s);
-    let axis=select(vec2f(0,1),vec2f(1,0),seam.x<seam.y);
+    let axis=select(select(vec2f(0,1),vec2f(1,0),seam.x<seam.y),
+      corner/max(length(corner),0.0001),curve);
     // Each tile has its own setting angle and slight convexity. The edge
     // derivative points in the actual UV direction even on mirrored meshes.
     let slope=(1.0-joint)*(seed.xy*0.045-0.048*local)-sign(local)*axis*bevel;
-    dh+=vec2f(dot(ux,slope),dot(uy,slope));
-    r=mix(clamp(r+seed.z*0.24,0.05,1.0),0.87,joint);
+    dh=grain*0.0008+vec2f(dot(ux,slope),dot(uy,slope));
+    r=clamp(r+seed.z*0.20,0.05,1.0);
+    // On glossy upward-facing ceramic, a thin film fills low spots before
+    // it covers a crown. Vary in continuous tile space across grout lines.
+    var fill=0.0;
+    if(n.y>0.9 && rough<0.32){
+      let film=smoothstep(0.9,0.99,n.y)*(1.0-smoothstep(0.18,0.32,rough));
+      let level=glaze_noise(uv*0.47)+0.32*glaze_noise(uv*2.3);
+      fill=film*smoothstep(0.61,0.84,level+0.12*joint+0.12*dot(local,local)-0.12*seed.z);
+      dh*=1.0-0.86*fill;
+      r=mix(min(1.0,r+film*0.09),0.065,fill);
+    }
+    r=mix(r,0.87,joint*(1.0-0.74*fill));
+    // Occluded mortar and saturated pores reduce diffuse return. Keep
+    // the reflected light and the authored transparency independent.
+    glaze_albedo=1.0-fade*(0.32*joint+0.23*fill);
   }
   // Area ratio converts the height (in texture repeats) to scene units.
   let scale=sqrt(abs(det)/duv);
@@ -1513,8 +1543,8 @@ ${(() => {
     let packed = view_normal * 0.5 + vec3<f32>(0.5);
     rgb = select(pow(packed * 0.9478672986 + vec3<f32>(0.0521327014), vec3<f32>(2.4)), packed * 0.0773993808, packed <= vec3<f32>(0.04045));
   } else {
-    rgb = illuminate(rgba.rgb, input.world, normal, metallic, roughness, ${emissionForLit}${stdIlluminateArgs});
-  }` : `${coated ? "var" : "let"} rgb = illuminate(rgba.rgb, input.world, normal, metallic, roughness, ${sourceCoat ? "vec3<f32>(0.0)" : emissionForLit}${otherIlluminateArgs});`}${
+    rgb = illuminate(rgba.rgb${deriveFinish ? " * glaze_albedo" : ""}, input.world, normal, metallic, roughness, ${emissionForLit}${stdIlluminateArgs});
+  }` : `${coated ? "var" : "let"} rgb = illuminate(rgba.rgb${deriveFinish ? " * glaze_albedo" : ""}, input.world, normal, metallic, roughness, ${sourceCoat ? "vec3<f32>(0.0)" : emissionForLit}${otherIlluminateArgs});`}${
     coated
       ? sourceCoat ? `
   // r186 MaterialNode uses R for both coating strength and coating roughness.
@@ -3990,7 +4020,8 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
           if (surfaceLight) staged[offset + 35] = surfaceLight.chart(input.source?.object);
           if (visualQuality?.forwardStudio && (record.mapMask & 1)) {
             const finish = input.source?.desc?.[0]?.finish ?? 0;
-            staged[offset + 39] = finish && surfaceLight?.tiled?.(input.source.object) ? 2 : finish;
+            const grid = finish && surfaceLight?.tileGrid?.(input.source.object);
+            staged[offset + 39] = grid >= 2 ? grid : finish;
           }
           if (record.mapMask & 4 && record.mode !== 3)
             staged[offset + 55] = (input.normalScale === undefined ? record.normalScale : normalScalePair(input.normalScale, false))[1];

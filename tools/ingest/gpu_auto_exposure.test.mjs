@@ -271,8 +271,9 @@ test('forward glare spreads a bounded HDR source without coloring transparent ed
         device.queue.submit([enc.finish()]);await read.mapAsync(1);
         const range=read.getMappedRange();
         const pixels=[32,250,253,255].map(x=>Array.from(new Uint8Array(range,4*x,4)));
+        const shoulder=[240,244,248,250,252,254,255].map(x=>new Uint8Array(range)[4*x]);
         const exposure=new Float32Array(range,2048,1)[0];
-        read.unmap();return {pixels,exposure};
+        read.unmap();return {pixels,exposure,shoulder};
       }
       const on=await sample(true,0x3c00),off=await sample(false,0x3c00),hidden=await sample(true,0);
       meter.dispose();for(const value of [input,depth,target,params,read])value.destroy();
@@ -285,6 +286,8 @@ test('forward glare spreads a bounded HDR source without coloring transparent ed
     assert.deepEqual(far,[0,0,0,255]);
     assert.deepEqual(edge,[0,0,0,128]);
     assert.ok(inner[0]>outer[0] && outer[0]>0 && inner[0]<230);
+    assert.deepEqual(on.shoulder,[...on.shoulder].sort((a,b)=>a-b),'continuous rise across packed levels');
+    assert.ok(new Set(on.shoulder).size>=5,'the halo has a graded shoulder');
     assert.ok(Math.abs(inner[0]-4*inner[1])<=3 && inner[2]===0);
     assert.deepEqual(hidden.pixels,off.pixels);
     assert.deepEqual(off.pixels[3],far);
