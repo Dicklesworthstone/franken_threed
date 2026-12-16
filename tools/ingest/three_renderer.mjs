@@ -348,9 +348,18 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
     if (scene.isScene !== true) return backgroundState;
     return Object.freeze({...backgroundState, environment: renderer.lighting.enabled === false ? null : scene.environment});
   }
-  function usesEnvironment(scene, backgroundState) {
+  const sceneLighting = 1, skyLighting = 2;
+  function environmentProfile(scene, backgroundState) {
     const environment = backgroundState && Object.hasOwn(backgroundState, 'environment') ? backgroundState.environment : scene.environment;
-    return environment || (!resolvedVisualPreset.isParity && resolvedAutoIbl !== 'none');
+    if (environment || resolvedAutoIbl !== 'none') return sceneLighting;
+    // Only the display bridge can borrow the backdrop. Keep this key distinct
+    // so a target prepared without lighting can later acquire an explicit map.
+    if (!forwardStudio || autoIbl === 'none' || scene.environmentNode || (backgroundState ?? scene).backgroundNode ||
+        backgroundState && Object.hasOwn(backgroundState, 'environment')) return 0;
+    const sky = backgroundState ? backgroundState.background : scene.background;
+    return sky?.isTexture && !sky.isRenderTargetTexture && !sky.isVideoTexture &&
+      (sky.mapping === THREE.EquirectangularReflectionMapping ||
+       sky.isCubeTexture && sky.mapping === THREE.CubeReflectionMapping) ? skyLighting : 0;
   }
   /** Cheap, per-frame profile of scene-level features that select bridge options. */
   function sceneKey(renderer, scene, backgroundState) {
@@ -358,13 +367,13 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
     if (backgroundState?.nativeSceneProfile) return backgroundState.nativeSceneProfile.key;
     const selected = backgroundState ? backgroundState.background : scene.background;
     const background = isScene && selected !== null && selected !== undefined && !selected.isColor;
-    const hasEnv = isScene && usesEnvironment(scene, backgroundState);
+    const env = isScene ? environmentProfile(scene, backgroundState) : 0;
     const explicitShadowOn = Boolean(backgroundState?.shadowMapEnabled ?? renderer.shadowMap.enabled);
     const stagingShadowOn = !resolvedVisualPreset.isParity && resolvedVisualStaging !== 'none' && isScene;
     const shadowOn = explicitShadowOn || stagingShadowOn;
     const csm3Tag = usesCsm3Shadow(scene, explicitShadowOn, backgroundState) ? ':csm3' : '';
     const revZTag = renderer._internalReversedZ && !backgroundState?.nativeSceneProfile ? ':revz' : '';
-    return `${isScene && scene.fog ? 1 : 0}${hasEnv ? 1 : 0}${background ? 1 : 0}${shadowOn ? 1 : 0}${renderer._needsGlobalClipping?.() ? 1 : 0}${csm3Tag}${revZTag}${backgroundState?.clustered ? ':clusters' : ''}${backgroundState?.spotLayers ? ':spots' : ''}`;
+    return `${isScene && scene.fog ? 1 : 0}${env}${background ? 1 : 0}${shadowOn ? 1 : 0}${renderer._needsGlobalClipping?.() ? 1 : 0}${csm3Tag}${revZTag}${backgroundState?.clustered ? ':clusters' : ''}${backgroundState?.spotLayers ? ':spots' : ''}`;
   }
   /** Collect subtrees hidden (visible === false) at render-call time for offscreen
    * WebGL target passes (e.g. Reflector/Refractor/CubeCamera) so hidden self-sampling
@@ -520,6 +529,8 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
             // The captured background and live structural options must select
             // the same profile during preparation and submission.
             const liveKey = sceneKey(owner, scene, passOptions?.backgroundState);
+            const env = sourceScene ? environmentProfile(scene, passOptions?.backgroundState) : 0;
+            const backgroundLighting = env === skyLighting && enhance && (!room || room.singlePlane);
             let bridge;
             try { bridge = await createGpuThreeScene(device, scene, {
               // Geometry/mesh-count caps follow the binding capacity; the byte budgets
@@ -585,11 +596,12 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
               fog: passOptions?.backgroundState?.nativeSceneProfile ? null : sourceScene && scene.fog ? {} : null,
               environment: passOptions?.backgroundState?.nativeSceneProfile
                 ? null
-                : sourceScene && usesEnvironment(scene, passOptions?.backgroundState)
+                : env === sceneLighting || backgroundLighting
                   ? (!enhance
                     ? {}
                     : {
                         autoIbl: resolvedAutoIbl,
+                        backgroundLighting,
                         autoIblIntensity: resolvedVisualPreset.environment.autoIblIntensity,
                         scattering: resolvedVisualPreset.environment.scattering,
                         foldFlatAmbient: resolvedFoldFlatAmbient,

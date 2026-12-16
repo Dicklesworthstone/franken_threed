@@ -32,6 +32,56 @@ test('live intensity, rotation, camera and unrelated prepare reuse source and me
   await o.prepare();draw(o,h.camera);assert.equal(count(h,'pixels'),1);assert.equal(h.state.colors[0].bindings.length,1);
   assert.equal(h.state.textures.length,1);assert.equal(events(h,'uniforms')[1].value.data[28],2.5);o.dispose();
 });
+test('borrowed sky follows rotation and intensity, explicit lighting wins even for the same texture',async()=>{
+  const h=setup(),{scene,camera,state,texture}=h;
+  scene.add(new THREE.Mesh());
+  const o=await h.create({environment:{backgroundLighting:true}});
+  const light=()=>{draw(o,camera);return state.colorFrames.at(-1).environment;};
+  assert.equal(light().map.source,texture);
+  assert.equal(o.diagnostics.autoIbl.autoIblSource,'scene.background');
+  scene.backgroundIntensity=.43;scene.backgroundRotation.y=Math.PI/2;
+  const rotated=light();
+  assert.equal(rotated.intensity,.43);
+  assert.ok(Math.abs(rotated.rotation[2]-1)<1e-12);
+  assert.equal(scene.environment,null);
+  scene.environment=texture;scene.environmentIntensity=2;
+  await o.prepare();
+  const explicit=light();
+  assert.equal(explicit.intensity,2);assert.equal(explicit.rotation[2],0);
+  assert.equal(o.diagnostics.autoIbl,null);
+  assert.equal(state.filters.length,1);
+  scene.background=new THREE.DataTexture();await o.prepare();
+  assert.equal(light().map.source,texture);
+  scene.environment=null;await o.prepare();
+  assert.equal(light().map.source,scene.background);assert.equal(state.filters.length,2);
+  assert.equal(state.filters[0].disposed,true);
+  scene.background=null;await o.prepare();assert.equal(light(),null);
+  assert.equal(o.diagnostics.environmentBytes,0);o.dispose();
+});
+test('unlit draws skip filtering and a newly added Standard material activates the sky',async()=>{
+  const h=setup();h.scene.add(new THREE.Mesh(undefined,new THREE.MeshBasicMaterial()));
+  const o=await h.create({environment:{backgroundLighting:true}});
+  draw(o,h.camera);assert.equal(h.state.filters.length,0);
+  h.scene.add(new THREE.Mesh());await o.prepare();draw(o,h.camera);
+  assert.equal(h.state.filters.length,1);
+  h.texture.needsUpdate=true;await o.prepare();draw(o,h.camera);
+  assert.equal(h.state.filters.length,2);
+  assert.equal(h.state.filters[0].disposed,true);
+  o.dispose();
+});
+test('a displayable panorama can exceed the lighting budget without breaking the frame',async()=>{
+  const h=setup();h.scene.add(new THREE.Mesh());
+  // Source (256) + filter (256) + uniforms (128) fit exactly, two owners do not.
+  const o=await h.create({environment:{backgroundLighting:true,maxBytes:640}});
+  await o.prepare();draw(o,h.camera);
+  assert.equal(h.state.filters.length,1);
+  h.scene.background=new THREE.DataTexture();await o.prepare();draw(o,h.camera);
+  assert.equal(h.state.colorFrames.at(-1).environment,null);
+  assert.equal(h.state.filters.length,1);
+  await o.prepare();draw(o,h.camera);
+  assert.equal(h.state.colorFrames.at(-1).environment.map.source,h.scene.background);
+  o.dispose();
+});
 test('opaque, transparent and instanced mesh draw bindings remain intact behind the prefix',async()=>{
   const h=setup(),a=new THREE.Mesh(),b=new THREE.InstancedMesh(),c=new THREE.Mesh();c.material.transparent=true;c.material.side=THREE.DoubleSide;
   h.scene.add(a,b,c);const o=await h.create();draw(o,h.camera);const f=h.state.colorFrames[0];

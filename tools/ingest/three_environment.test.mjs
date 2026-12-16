@@ -171,6 +171,17 @@ test('only Standard receiver spans receive IBL, preserving order, attachments an
   assert.equal(owner.drawCount,4);assert.equal(owner.drawCallCount,4);assert.equal(owner.colorPassCount,3);
 });
 
+test('self-lit sky and source programs share adjacent passes without reordering fixed receivers',()=>{
+  const r=color(),owner=receivers(r),env={map:{}};
+  const program=mesh=>({mesh,receiveEnvironment:false,programUniforms:new Uint8Array(16)});
+  const fixed=(mesh,receiveEnvironment)=>({mesh,receiveEnvironment});
+  owner.render({environment:env,draws:[program(1),program(2),fixed(3,true),program(4),fixed(5,true),
+    fixed(6,false),program(7),fixed(8,true)]});
+  assert.deepEqual(r.frames.map(f=>f.draws.map(d=>d.mesh)),[[1,2,3,4,5],[6,7],[8]]);
+  assert.deepEqual(r.frames.map(f=>f.environment),[env,null,env]);
+  owner.render({environment:env,draws:[program(9)]});
+  assert.equal(r.frames.at(-1).environment,null);
+});
 test('missing environment collapses receiver spans; empty scenes still clear once',()=>{
   const r=color(),owner=receivers(r);owner.render({draws:[{mesh:1,receiveEnvironment:true},{mesh:2,receiveEnvironment:false}]});
   assert.equal(r.frames.length,1);owner.render({draws:[]});assert.equal(r.frames.length,2);assert.equal(owner.colorPassCount,1);

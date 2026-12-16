@@ -578,6 +578,32 @@ export async function uploadThreeEnvironmentSourceTexture(device, texture, {
   }
 }
 
+function environmentPlan(device, shape, {
+  maxBytes = 128 * 1024 * 1024, size = 128, diffuseSize = 32, lutSize = 128,
+  samples = 1024, maxSampleWork = 256 * 1024 * 1024,
+}) {
+  const limit = integer(device.limits?.maxTextureDimension2D, 1, 32768, 'device texture limit');
+  if (shape.width > limit || shape.height > limit) fail('LIMIT', 'Environment exceeds device texture size');
+  if (shape.cube && integer(device.limits.maxTextureArrayLayers, 1, 65536, 'device array layers') < 6)
+    fail('LIMIT', 'Environment requires six cube array layers');
+  const plan = planAnimationEnvironment({size, diffuseSize, lutSize, samples, maxSampleWork,
+    panoramaHeight: shape.cube || shape.capture ? 0 : shape.height,
+    maxTextureBytes: maxBytes, alignment: device.limits.minUniformBufferOffsetAlignment, maxDimension: limit});
+  if (shape.sourceBytes + plan.textureBytes + plan.uniformBytes > maxBytes)
+    fail('LIMIT', 'Panorama, filter uniforms and output maps exceed the old-plus-new budget');
+  return plan;
+}
+
+// A usable backdrop need not fit a second upload plus the filtered maps.
+// Decline optional lighting before allocating. Explicit maps keep strict errors.
+export function canFilterBackground(device, shape, options) {
+  try { environmentPlan(device, shape, options); return true; }
+  catch (error) {
+    if (error.code === 'THREE_ENVIRONMENT_LIMIT' || error.code === 'ANIMATION_ENVIRONMENT_LIMIT') return false;
+    throw error;
+  }
+}
+
 /** Own a filtered map, not a source Texture. maxBytes bounds transient panorama,
  * filter uniforms and output maps together; callers charge retained OLD maps
  * separately when replacing an owner. No sampling quality is silently reduced.
@@ -594,15 +620,7 @@ export async function createGpuThreeEnvironment(device, texture, {
     fail('OPTIONS', 'Expected AbortSignal');
   if (typeof device?.createTexture !== 'function' || typeof device.queue?.writeTexture !== 'function' ||
       typeof device.lost?.then !== 'function') fail('DEVICE', 'Expected a WebGPU device');
-  const limit = integer(device.limits?.maxTextureDimension2D, 1, 32768, 'device texture limit');
-  if (shape.width > limit || shape.height > limit) fail('LIMIT', 'Environment exceeds device texture size');
-  if (shape.cube && integer(device.limits.maxTextureArrayLayers, 1, 65536, 'device array layers') < 6)
-    fail('LIMIT', 'Environment requires six cube array layers');
-  const plan = planAnimationEnvironment({size, diffuseSize, lutSize, samples, maxSampleWork,
-    panoramaHeight: shape.cube || shape.capture ? 0 : shape.height,
-    maxTextureBytes: maxBytes, alignment: device.limits.minUniformBufferOffsetAlignment, maxDimension: limit});
-  if (shape.sourceBytes + plan.textureBytes + plan.uniformBytes > maxBytes)
-    fail('LIMIT', 'Panorama, filter uniforms and output maps exceed the old-plus-new budget');
+  const plan = environmentPlan(device, shape, {size, diffuseSize, lutSize, samples, maxSampleWork, maxBytes});
   if (signal?.aborted) fail('ABORTED', 'Environment preparation was aborted');
   const pixels = shape.capture || shape.imageCube || shape.imagePanorama ? null : shape.cube ? captureCube(shape) : capture(shape), lifetime = new AbortController();
   let input = null, map = null, terminal = null, disposed = false, rejectStop, releaseDeviceLoss = null;
@@ -711,9 +729,17 @@ export function withThreeEnvironmentReceivers(renderer, maxDraws = 1024) {
       for (const input of frame.draws) {
         if (!input || typeof input !== 'object' || typeof input.receiveEnvironment !== 'boolean')
           fail('FRAME', 'Expected an explicit environment receiver flag');
-        const {receiveEnvironment, ...draw} = input, enabled = receiveEnvironment && frame.environment != null;
-        if (!spans.length || spans.at(-1).enabled !== enabled) spans.push({enabled, draws: []});
-        spans.at(-1).draws.push(draw);
+        const {receiveEnvironment, ...draw} = input;
+        // Source programs (including the sky) bind their own lighting. A
+        // leading run can share the first fixed draw's pass, and intervening
+        // programs can stay in the preceding pass without moving any draws.
+        let span = spans.at(-1);
+        const enabled = draw.programUniforms !== undefined ? span?.enabled : receiveEnvironment && frame.environment != null;
+        if (!span || (span.enabled !== undefined && span.enabled !== enabled)) {
+          span = {enabled, draws: []};
+          spans.push(span);
+        } else if (span.enabled === undefined) span.enabled = enabled;
+        span.draws.push(draw);
       }
       if (!spans.length) spans.push({enabled: false, draws: []});
       busy = true; let submitted = 0, calls = 0, passes = 0;

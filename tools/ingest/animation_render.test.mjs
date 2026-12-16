@@ -1263,6 +1263,16 @@ test("orthographic lighting explicitly uses parallel view rays", async () => {
   r.dispose();
 });
 
+test("an environment-capable Studio pipeline keeps full fallback lighting until a map is bound", async () => {
+  const d = deviceSpy();
+  const r = await createGpuAnimationRenderer(d, { threeLights: true, environment: true, visualQuality: { forwardStudio: true } });
+  try {
+    const mesh = await r.addMesh(normalGpu(), { shading: "metallic-roughness" });
+    r.render(frame([mesh], { lighting: { ...lighting(), viewMatrix: identity() }, environment: null }));
+    assert.equal(d.passes[0].draws[0].lights[6], Math.fround(0.6));
+  } finally { r.dispose(); }
+});
+
 test("forward fixtures leave source indices intact and clear their slots on the next view", async () => {
   const d = deviceSpy();
   const r = await createGpuAnimationRenderer(d, { threeLights: true, visualQuality: { forwardStudio: true } });

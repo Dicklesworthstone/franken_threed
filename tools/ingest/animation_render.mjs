@@ -3862,7 +3862,9 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
               sunB += lightWords[k + 2];
             }
           }
-          lightWords[6] = lightWords[4] ? Math.min(1, Math.max(0, (daylight - minimum) / ramp)) : environment ? 0.12 : 0.6;
+          // A pipeline can support IBL while its panorama is still loading.
+          // Reduce the fallback fill only when this pass has a bound map.
+          lightWords[6] = lightWords[4] ? Math.min(1, Math.max(0, (daylight - minimum) / ramp)) : environmentInput ? 0.12 : 0.6;
           // Directional lights use vector.xyz for their axis. Pack their RGB
           // share into the unused direction.xyz once per view. A dim sun next
           // to a bright sky only controls a fraction of the full Studio key.

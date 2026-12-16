@@ -1406,6 +1406,37 @@ test('forward studio reports target transitions and keeps display lighting acros
   } finally { rt.dispose(); renderer.dispose(); }
 });
 
+test('only the Studio display borrows a panorama for lighting and never writes scene.environment', async () => {
+  const TC = await import(pathToFileURL(path.join(root, 'build/three.module.js')));
+  const scene = new TC.Scene(), camera = new TC.PerspectiveCamera(50, 2, 0.1, 10);
+  camera.position.z = 3;
+  const sky = new TC.DataTexture(new Float32Array(8 * 4 * 4).fill(1), 8, 4, TC.RGBAFormat, TC.FloatType);
+  sky.mapping = TC.EquirectangularReflectionMapping;
+  sky.needsUpdate = true;
+  scene.background = sky;
+  const mesh = new TC.Mesh(new TC.BoxGeometry(), new TC.MeshStandardMaterial());
+  scene.add(mesh);
+  for (const options of [{visualPreset:'studio'}, {visualPreset:'studio',autoIbl:'none'}, {visualPreset:'parity'}]) {
+    const Renderer = createWebGLRendererClass(TC, {forwardStudio:true, ...options});
+    const device = recordingDevice(), renderer = new Renderer({canvas:canvasFixture().canvas, device});
+    const rt = new TC.WebGLRenderTarget(12, 12);
+    const uploads = () => device.textures.filter(t => t.label === 'f3d-source-environment').length;
+    try {
+      await renderer.init();
+      renderer.setRenderTarget(rt);
+      await renderer.renderAsync(scene,camera);
+      assert.equal(uploads(),0);
+      renderer.setRenderTarget(null);
+      await renderer.renderAsync(scene,camera);
+      const borrowed = options.visualPreset === 'studio' && options.autoIbl !== 'none';
+      assert.equal(uploads(),Number(borrowed));
+      assert.equal(renderer.info.f3d.autoIbl?.autoIblSource,borrowed?'scene.background':undefined);
+      assert.equal(scene.environment,null);
+    } finally { rt.dispose(); renderer.dispose(); }
+  }
+  sky.dispose();mesh.geometry.dispose();mesh.material.dispose();
+});
+
 test('resize during queued WebGL pipeline creation keeps accepted delivery and latest canvas size', async () => {
   const TC=await import(pathToFileURL(path.join(root,'build/three.module.js')));
   const device=recordingDevice(), {canvas,calls}=canvasFixture(), Renderer=createWebGLRendererClass(TC);

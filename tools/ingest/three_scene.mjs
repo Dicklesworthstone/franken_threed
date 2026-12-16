@@ -252,7 +252,7 @@ export async function createGpuThreeScene(device,scene,{
   let shadowOwner=null,pendingShadow=null,casters=new Map(),shadowStats=null,interiorOcclusionGuardActive=false,lastStagingPlan=null;
   if(environment!==null&&(!environment||typeof environment!=='object'||Array.isArray(environment)))fail('OPTIONS','Expected environment options or null');
   const environmentOptions=Object.freeze({...environment});
-  for(const key of Object.keys(environmentOptions))if(!['maxBytes','maxPixels','size','diffuseSize','lutSize','samples','maxSampleWork','autoIbl','autoIblIntensity','scattering','foldFlatAmbient','indirectAlbedoCap','presetName','skyBackdrop','isCompositedAlpha'].includes(key))
+  for(const key of Object.keys(environmentOptions))if(!['maxBytes','maxPixels','size','diffuseSize','lutSize','samples','maxSampleWork','autoIbl','autoIblIntensity','scattering','foldFlatAmbient','indirectAlbedoCap','presetName','skyBackdrop','isCompositedAlpha','backgroundLighting'].includes(key))
     fail('OPTIONS',`Unsupported source environment option: ${key}`);
   const environmentEnabled=environment!==null,maxEnvironmentBytes=environmentOptions.maxBytes??128*1024*1024;
   const autoIblMode=environmentOptions.autoIbl??'none';
@@ -641,7 +641,9 @@ export async function createGpuThreeScene(device,scene,{
       backgroundApi.inspectThreeBackground(sourceBackground(),three,backgroundOptions);
       backgroundApi.inspectThreeBackgroundState(backgroundScene());
     }
-    const environmentSource=coreEnvironment();
+    // Validate explicit lighting here. Optional skylight needs the material
+    // descriptions from desired() before deciding whether to filter it.
+    const environmentSource=coreEnvironment(false);
     if(environmentSource!==null)environmentApi.inspectThreeEnvironment(environmentSource,three,environmentOptions);
     if(shadowEnabled){
       if(passOverride!==null&&!programRoute()&&!nativeLightMode&&(shadowStagingMode==='none'||shadowRendererMapEnabled))
@@ -953,7 +955,36 @@ export async function createGpuThreeScene(device,scene,{
   // Keep the fixed environment owner only for scenes with fixed draws.
   // A captured scene environment node overrides the ordinary texture even
   // when fixed unlit draws share the pass.
-  const coreEnvironment=()=>environmentEnabled&&!nativeLightMode&&!passNodeFrame?.sceneEnvironmentNode&&!programEnvironmentOwned()?(sourceEnvironment()??null):null;
+  const borrowSky=environmentOptions.backgroundLighting===true&&!roomLighting&&autoIblMode==='none';
+  let skyReceivers=false,declinedSky=null;
+  function coreEnvironment(acceptSky=skyReceivers){
+    if(!environmentEnabled||nativeLightMode||passNodeFrame?.sceneEnvironmentNode||programEnvironmentOwned())return null;
+    const explicit=sourceEnvironment();
+    if(explicit!=null)return explicit;
+    if(!acceptSky||scene.environmentNode||backgroundScene().backgroundNode||passNodeFrame?.background)return null;
+    const sky=backgroundScene().background;
+    if(!sky?.isTexture||sky.isRenderTargetTexture||sky.isVideoTexture)return null;
+    // The owner checks the live source signature on every draw. Plan the
+    // transient upload only when choosing a new map at a prepare boundary.
+    if(!preparing&&sky===environmentOwner?.source)return sky;
+    const {shape}=environmentApi.inspectBackgroundIblCandidate(sky,three,environmentOptions);
+    if(!shape)return null;
+    if(environmentOwner&&same(shape.signature,environmentOwner.signature))return sky;
+    // If replacing the previous owner did not fit, keep the decision for
+    // this draw even after retiring it. A later prepare can retry.
+    if(!preparing)return declinedSky&&same(shape.signature,declinedSky)?null:sky;
+    const maxBytes=maxEnvironmentBytes-(environmentOwner?.allocatedBytes??0);
+    const fits=environmentApi.canFilterBackground(device,shape,{...environmentOptions,maxBytes});
+    declinedSky=fits?null:shape.signature;
+    return fits?sky:null;
+  }
+  function environmentDescriptor(owner){
+    if(!owner||!borrowSky||sourceEnvironment()!=null)return environmentApi.threeEnvironmentDescriptor(owner,scene,three);
+    const bg=backgroundScene();
+    return environmentApi.threeEnvironmentDescriptor(owner,{
+      environmentIntensity:bg.backgroundIntensity??1,environmentRotation:bg.backgroundRotation,
+    },three);
+  }
   const hasUserEnvironment=()=>Boolean(sourceEnvironment()||scene.environmentNode||passNodeFrame?.sceneEnvironmentNode);
   let programCamera=null;
   /** WebGLRenderer light collection order: depth-first, visible, camera layers. */
@@ -1081,12 +1112,18 @@ export async function createGpuThreeScene(device,scene,{
     bgRotation??=new three.Matrix4();bgFlip??=new three.Matrix3().set(-1,0,0,0,1,0,0,0,1);
     let background=scene.background;
     if(!background?.isTexture)return null;
-    // Reuse the filtered radiance pyramid as a defocused backdrop. The
-    // object still samples the full authored range for its reflections.
-    // In rooms the window view has to line up with the reflected exterior.
-    const backdrop=renderOptions.visualQuality?.forwardStudio && !roomLighting && background===sourceEnvironment() &&
-      background.mapping===three.EquirectangularReflectionMapping;
-    const blur=backdrop?Math.max(0.25,scene.backgroundBlurriness):scene.backgroundBlurriness;
+    // Meter the defocused sky separately from the radiance reflected by
+    // objects. Ease into the shared-environment look as blur is animated
+    // from zero. Sharp borrowed skies and room windows retain their view.
+    let backdrop=0;
+    if(renderOptions.visualQuality?.forwardStudio&&!roomLighting&&background.mapping===three.EquirectangularReflectionMapping){
+      if(background===sourceEnvironment())backdrop=1;
+      else if(borrowSky&&background===environmentOwner?.source&&scene.backgroundBlurriness>0){
+        const t=Math.min(1,scene.backgroundBlurriness/0.15);
+        backdrop=t*t*(3-2*t);
+      }
+    }
+    const blur=Math.max(scene.backgroundBlurriness,0.25*backdrop);
     if(background.isF3DSceneEnvironment===true||background.isF3DPMREMSource===true){
       background=pmremPlaceholder(background);
       if(!background)return null;
@@ -1122,7 +1159,7 @@ export async function createGpuThreeScene(device,scene,{
         programBackgroundMeshes.box=box;
       }
       const u=box.material.uniforms;
-      u.envMap.value=background;u.backgroundBlurriness.value=blur;u.backgroundIntensity.value=scene.backgroundIntensity*(backdrop?0.24:1);
+      u.envMap.value=background;u.backgroundBlurriness.value=blur;u.backgroundIntensity.value=scene.backgroundIntensity*(1-0.76*backdrop);
       u.backgroundRotation.value.setFromMatrix4(bgRotation.makeRotationFromEuler(scene.backgroundRotation)).transpose();
       if(isCubeBackground&&background.isRenderTargetTexture===false)u.backgroundRotation.value.premultiply(bgFlip);
       box.material.toneMapped=toneMapped;box.layers.enableAll();
@@ -1775,7 +1812,9 @@ export async function createGpuThreeScene(device,scene,{
       const shadowSignature=selected?shadowApi.inspectThreeShadow(selected,three).signature:null;
       const selectedBackground=backgroundEnabled?sourceBackground():null;
       const backgroundSignature=selectedBackground?backgroundApi.inspectThreeBackground(selectedBackground,three,backgroundOptions).signature:null;
-      const selectedEnvironment=coreEnvironment();
+      const needsSky=borrowSky&&request.some(item=>item.desc.options.shading==='metallic-roughness');
+      declinedSky=null;
+      const selectedEnvironment=coreEnvironment(needsSky);
       const environmentSignature=selectedEnvironment?environmentApi.inspectThreeEnvironment(selectedEnvironment,three,environmentOptions).signature:null;
       for(const item of request){
         live();let gpu,signature,deformation=null;
@@ -2086,11 +2125,11 @@ export async function createGpuThreeScene(device,scene,{
         nextShadow?.check();
       }
       if(environmentEnabled){
-        const current=coreEnvironment();
+        const current=coreEnvironment(needsSky);
         if(current!==selectedEnvironment||(current&&!same(environmentSignature,environmentApi.inspectThreeEnvironment(current,three,environmentOptions).signature)))
           fail('CHANGED','Source environment changed during preparation');
         nextEnvironment?.check();
-        environmentApi.threeEnvironmentDescriptor(nextEnvironment,scene,three);
+        environmentDescriptor(nextEnvironment);
       }
       textureOwner?.update(owned);
       // Material texture callbacks may change the source while acknowledging
@@ -2105,7 +2144,7 @@ export async function createGpuThreeScene(device,scene,{
       else for(const [entry,caster] of casters)if(!nextCasters.has(entry))caster.dispose();
       shadowOwner=nextShadow;pendingShadow=null;casters=nextCasters;pmremOwner?.collect();lastOpaqueShadowFrame=null;
       if(environmentOwner!==nextEnvironment)environmentOwner?.dispose();
-      environmentOwner=nextEnvironment;pendingEnvironment=null;
+      environmentOwner=nextEnvironment;pendingEnvironment=null;skyReceivers=needsSky;
       if(autoIblOwner!==nextAutoIbl)autoIblOwner?.dispose();
       autoIblOwner=nextAutoIbl;pendingAutoIbl=null;autoIblBgSignature=nextAutoIblBgSignature;
       if(backgroundOwner!==nextBackground)backgroundOwner?.dispose();
@@ -2266,7 +2305,7 @@ export async function createGpuThreeScene(device,scene,{
         if(autoIblMode!=='none'&&!hasUserEnvironment()&&!environmentOwner&&(!autoIblOwner||autoIblOwner.disposed))
           fail('PREPARE','Call prepare() after removing source environment to synthesize auto-IBL');
         environmentOwner?.check();
-        const sourceDesc=environmentApi.threeEnvironmentDescriptor(environmentOwner,scene,three);
+        const sourceDesc=environmentDescriptor(environmentOwner);
         if(sourceDesc){
           environmentFrame=envScattering==='multiple'?{...sourceDesc,scattering:'multiple'}:sourceDesc;
         }
@@ -3816,7 +3855,10 @@ export async function createGpuThreeScene(device,scene,{
       staging:lastStagingPlan?.provenance??null,
       hashedAlpha:lastHashedAlphaStats,
       environmentBytes:(environmentOwner?.allocatedBytes??0)+(pendingEnvironment?.allocatedBytes??0)+(autoIblOwner?.allocatedBytes??0)+(pendingAutoIbl?.allocatedBytes??0),
-      autoIbl:autoIblOwner&&!environmentOwner&&!hasUserEnvironment()?Object.freeze({
+      autoIbl:borrowSky&&environmentOwner&&!hasUserEnvironment()?Object.freeze({
+        autoIblSource:'scene.background',pmremSize:environmentOwner.plan.size,
+        mipLevels:environmentOwner.plan.levels,pmremBackend:'fragment-ggx',
+      }):autoIblOwner&&!environmentOwner&&!hasUserEnvironment()?Object.freeze({
         ...autoIblOwner.provenance,
         ...(lastFoldedAmbient?{
           foldFlatAmbient:true,
