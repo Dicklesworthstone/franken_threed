@@ -972,6 +972,17 @@ ${matcap ? "" : `fn illuminate(base: vec3<f32>, position: vec3<f32>, normal: vec
     } else {
     ` : ""}var incoming = -light.vector.xyz;
     var attenuation = 1.0;${bulbs ? "\n    var angular_radius = 0.0;" : ""}
+    ${roomLighting?.water ? `// Match the source light before bending it. Both the diffuse cosine
+    // and the specular half-vector must use the direction inside the water.
+    let pool_key = light.radiance.w == 0.0 && dot(incoming,room.sun.xyz)>0.99999;
+    var pool_beam:vec4f;
+    if (pool_key) {
+      pool_beam = pool_ray(position+normal*room.state.z);
+      if (pool_beam.w>0.0) {
+        incoming = pool_beam.xyz;
+        attenuation = pool_irradiance(pool_beam);
+      }
+    }` : ""}
     if (light.radiance.w > 0.0) {
       let delta = light.vector.xyz - position;
       let distance = length(delta);
@@ -1088,10 +1099,10 @@ ${matcap ? "" : `fn illuminate(base: vec3<f32>, position: vec3<f32>, normal: vec
       result += light.radiance.rgb * f3d_backlit_translucency(f3d_thick, draw_info.sss_params.z, draw_info.sss_tint.rgb, view, incoming, normal, draw_info.sss_params.w, draw_info.sss_tint.w, draw_info.sss_params.y) * attenuation;
     }` : ""}${roomLighting ? `
     if (room.state.x > 0.0 && any(result != before_window) &&
-        ((light.radiance.w == 0.0 && dot(incoming,room.sun.xyz)>0.99999) || light.radiance.w == 2.0)) {
+        (${roomLighting.water ? "pool_key" : "(light.radiance.w == 0.0 && dot(incoming,room.sun.xyz)>0.99999)"} || light.radiance.w == 2.0)) {
       let origin = position+normal*room.state.z;
       var filter_rgb:vec3f;
-      if(light.radiance.w==0.0){filter_rgb=room_sun_filter(origin);}
+      if(light.radiance.w==0.0){filter_rgb=room_sun_filter(origin${roomLighting.water ? ",pool_beam" : ""});}
       else{filter_rgb=room_visibility(origin,incoming,length(light.vector.xyz-position));}
       result = before_window + (result-before_window)*filter_rgb;
     }` : ""}${mrtDeferredEligible ? `
@@ -1405,6 +1416,7 @@ ${(() => {
     })();
     return `@fragment fn ${fnName}(input: VertexOutput${lit ? ", @builtin(front_facing) front: bool" : ""})${retSig} {${instanceStride ? "\n  draw_info = instance_draws[input.draw_index].info;" : ""}${shadowed ? "\n  f3d_frag_coord = input.position.xy;" : ""}
   ${roomLighting?.glazing ? "let air = sun_filter(input.world, lighting.camera, input.position.xy);" : ""}
+  ${roomLighting?.water ? "water_pixel = mat2x3f(dpdx(input.world),dpdy(input.world));" : ""}
   ${mipVariance ? `let bump_pixels = fwidth(${coordinates(2)}) * vec2f(textureDimensions(normal_map_texture));` : ""}
   // Sample every map before discard or nonuniform lighting flow: implicit
   // derivatives must be evaluated in uniform control flow.

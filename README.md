@@ -178,6 +178,16 @@ The bottom depth is estimated from the nearest horizontal panel beneath
 the center. Flat, intact Three.js grids up to 262,144 cells can share a
 single chart. Custom water shaders keep their own shading.
 
+The renderer filters each short ripple along both axes of the pixel.
+Resolved ripples break up the reflected image and sun glints. Smaller
+ripples broaden the highlights. Underwater, direct shading and prop
+shadows follow the refracted sunlight through the same point on the
+surface. The calculation preserves the incident flux on a level floor
+before reflection and absorption. Shadow projection bends at vertices,
+so large triangles crossing the waterline can approximate the bend poorly.
+The wave filtering and light transport draw on
+[Sierra Water](https://patch.gg/rehan/sierra-water/commits/3f8a191451a811befb502f1c57bb5dc0844c09ee).
+
 Crossing the surface in a perspective view reveals the room through
 Snell’s window. At grazing angles the underside reflects the pool.
 Only the part of the view ray inside the rectangular pool absorbs color

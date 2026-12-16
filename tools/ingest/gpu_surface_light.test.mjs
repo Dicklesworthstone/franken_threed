@@ -547,7 +547,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       pool.position.y=1;
       scene.add(pool);
       scene.updateMatrixWorld();
-      const wet=createSurfaceLight(device,{water:true});
+      const wet=createSurfaceLight(device,{water:true,propShadows:true});
       const wetBindings=wet.allocate(r=>{resources.push(r);return r;});
       const flux=resources.find(r=>r.label==='F3D pool light');
       const row=device.createBuffer({size:4096,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
@@ -574,9 +574,9 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       // Exercise the production optical functions with fixed rays. In an
       // open pool there is no window upstream of the sun field.
       pool.name='Water';
-      const out=device.createBuffer({size:160,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC});
+      const out=device.createBuffer({size:256,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC});
       const code=wet.fragment(0)+\`
-        @group(0) @binding(0) var<storage,read_write> samples:array<vec4f,10>;
+        @group(0) @binding(0) var<storage,read_write> samples:array<vec4f,16>;
         @compute @workgroup_size(1) fn probe(){
           let id=i32(room.optics.x)-1;
           let p=room.panels[id];
@@ -593,7 +593,10 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
           let normalF=water_reflection;
           color+=surface_light(id,p.center.xyz,-p.n.xyz,normalize(tangent+n*0.25),vec3f(1),0,0.1,vec3f(0.02),vec3f(0),1);
           samples[4]=vec4f(normalF,water_reflection,color.xy);
-          samples[5]=vec4f(pool_sun(vec3f(1.5,0.25,0)),pool_sun(vec3f(1.5,0.85,0)).b);
+          let bed=vec3f(1.5,0.25,0);
+          let near=vec3f(1.5,0.85,0);
+          let solar=pool_ray(bed);
+          samples[5]=vec4f(pool_sun(bed,solar),pool_sun(near,pool_ray(near)).b);
           let under=vec3f(0,-1,0);
           let point=vec3f(0,1.5,0);
           samples[6]=vec4f(pool_return(point,under),pool_return(point,-under).r);
@@ -610,15 +613,32 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
           let resolved=vec3f(pool_focus(uv,0.25*depth),pool_focus(uv,0.58*depth),pool_focus(uv,depth));
           samples[9]=vec4f(water_fresnel(critical-0.001,1.333),water_fresnel(critical+0.001,1.333),
             length(resolved-layers.rgb),pool_focus(uv,0.415*depth)-0.5*(layers.r+layers.g));
+          samples[10]=solar;
+          samples[11]=vec4f(pool_irradiance(solar)*solar.y,pool_ray(vec3f(2.9,0.25,0)).w,
+            pool_ray(vec3f(3.2,0.25,0)).w,pool_ray(vec3f(0,-0.1,0)).w);
+          samples[12]=vec4f(surface_sun(bed,vec3f(0,1,0)).r,surface_sun(bed,vec3f(1,0,0)).r,
+            surface_sun(bed,normalize(vec3f(-1,0.8,0))).r,pool_ray(point).w);
+          let st=vec2f(0.27,0.44);
+          let tiny=capillary(st,mat2x2f(),1);
+          let wide=capillary(st,mat2x2f(0.1,0,0,0.1),1);
+          let across=capillary(st,mat2x2f(0.1,0,0,0),1);
+          let along=capillary(st,mat2x2f(0,0,0,0.1),1);
+          samples[13]=vec4f(tiny,water_gloss(-under,-under,-under,0.00022+tiny.z));
+          samples[14]=vec4f(wide,water_gloss(-under,-under,-under,0.00022+wide.z));
+          samples[15]=vec4f(across,along.z);
         }\`;
       const pipeline=await device.createComputePipelineAsync({layout:'auto',compute:{
         module:device.createShaderModule({code}),entryPoint:'probe'}});
       const group=device.createBindGroup({layout:pipeline.getBindGroupLayout(0),
         entries:[{binding:0,resource:{buffer:out}},...wetBindings]});
-      async function underwater(propZ){
+      async function underwater(propZ,blockX,blockY){
         wet.update(scene.children,[sun],[0,0.5,2],null,3);
         if(propZ!==undefined){
-          prop.position.set(0,0,propZ+2);
+          if(blockX!==undefined){
+            prop.rotation.x=-Math.PI/2;
+            prop.scale.set(0.14,0.2,0.05);
+            prop.position.set(blockX,blockY+0.1,0.1);
+          }else{prop.position.set(0,0,propZ+2);}
           prop.updateMatrixWorld();
           wet.collect({count:3,first:0,vertexBuffers:[vbo]},prop,layout,prop.matrixWorld.elements,[1,1,1,1]);
         }
@@ -660,10 +680,18 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       const bentPane=(await underwater()).slice(20,23);
       roof.position.x=3.25;scene.updateMatrixWorld();
       const straightPane=(await underwater()).slice(20,23);
+      scene.remove(roof);
+      const oblique=(await underwater()).slice(40,52);
+      // A narrow horizontal triangle intersects only one continuation.
+      // Repeat below the surface to test projection of wet casters too.
+      const blockers=[];
+      for(const [x,y] of [[2.97,2],[3.25,2],[1.875,0.85],[2.1,0.85]]){
+        blockers.push((await underwater(0,x,y))[48]);
+      }
       out.destroy();
       for(const r of [...resources,read,vbo])r.destroy();
       return {lit,off,blocked,settled,moved,turn,edit,split,red,blue,stale,green,dark,transmitted,mirror,shafts,cohort,area,
-        waves,clearPool,shelfPool,coveredPool,bentPane,straightPane,nearMirror,farMirror,blackBed,noBed,uncapturedErrors};
+        waves,clearPool,shelfPool,coveredPool,bentPane,straightPane,oblique,blockers,nearMirror,farMirror,blackBed,noBed,uncapturedErrors};
     })()`);
     console.log(JSON.stringify({adapter:chrome.adapterInfo,...result}));
     const {lit,off,blocked,settled,moved,turn,edit}=result;
@@ -750,5 +778,20 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
     }
     assert.ok(result.bentPane[0]>0 && result.bentPane[2]===0,'the refracted ray crosses the red pane');
     assert.ok(result.straightPane[2]>0,'a pane on the straight continuation misses the refracted ray');
+    const [sx,sy,sz,path,flux,edge,outside,below,up,side,tilted,air]=result.oblique;
+    assert.ok(Math.abs(sx-Math.SQRT1_2/1.333)<1e-5 && Math.abs(Math.hypot(sx,sy,sz)-1)<1e-6);
+    assert.ok(Math.abs(path*sy-0.75)<1e-6 && Math.abs(flux-Math.SQRT1_2)<1e-6);
+    assert.deepEqual([edge,outside,below,air],[0,0,0,0],'both ends of the wet segment must fit in the pool');
+    assert.ok(tilted>0 && Math.abs(side/up-sx/sy)<1e-5,'a slope facing away from the air ray receives the bent light');
+    for(const i of [0,2]){
+      assert.ok(result.blockers[i]<up*0.05 && result.blockers[i+1]>up*0.95,'prop shadow follows the bent sun column');
+    }
+    const [tx,ty,sharp,peak,wx,wy,wide,broad,ax,ay,across,along]=pool.slice(52);
+    assert.ok(Math.hypot(tx,ty)>0 && sharp===0 && peak>broad && broad>0,'resolved ripples have sharper glints');
+    assert.deepEqual([wx,wy],[0,0]);
+    const energy=0.5*(0.027**2+0.024**2+0.025**2+0.018**2);
+    assert.ok(Math.abs(wide-energy)<1e-8 && Math.abs(along-wide)<1e-8,'unresolved bands transfer their slope variance');
+    // Elongate only along U. The (9,-72) band remains resolved across V.
+    assert.ok(across>0 && across<wide && Math.abs(ay/ax+8)<1e-4);
   }finally{await chrome.close();}
 });
