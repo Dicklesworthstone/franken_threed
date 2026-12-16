@@ -184,6 +184,15 @@ The bottom depth is estimated from the nearest horizontal panel beneath
 the center. Flat, intact Three.js grids up to 262,144 cells can share a
 single chart. Custom water shaders keep their own shading.
 
+In these pool rooms, Studio samples an equirectangular `scene.background`
+for daylight and for reflections in the water and metal fittings. It follows
+`backgroundRotation` and `backgroundIntensity`. The room buffer reserves
+512 KiB for a 512×256 linear copy of a readable RGBA unsigned-byte panorama.
+After editing its pixels, set `texture.needsUpdate = true`. Camera motion
+and exposure changes reuse the copy. HDR, video, cube, render-target and
+unreadable backgrounds keep the room solver’s sky approximation. The
+visible background still uses its normal rendering path.
+
 From above the pool, Studio bends the view of submerged props as well as
 the tiled floor. A 512×512 RGBA16F view adds 2 MiB in water scenes and
 shares the mirror's depth attachment. It refreshes when the camera, lighting

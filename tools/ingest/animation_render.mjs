@@ -1344,7 +1344,7 @@ ${(() => {
       if (!emitMrt) {
         const inAir = roomLighting?.glazing ? "select(sun_air(rgb,air),rgb,draw_info.options.z == 5.0)" : "rgb";
         const shaded = roomLighting?.water ? `pool_view(${inAir},lighting.camera,input.world,input.position.xy)` : inAir;
-        const opacity = roomLighting?.water ? "max(select(rgba.a,smoothstep(0.0,0.3,rgba.a),water_resolved && lighting.camera.w<=0.0),water_reflection)" : "rgba.a";
+        const opacity = roomLighting?.water ? "max(select(pane_opacity,smoothstep(0.0,0.3,rgba.a),water_resolved && lighting.camera.w<=0.0),water_reflection)" : roomLighting?.glazing ? "pane_opacity" : "rgba.a";
         const baseColorExpr = fogCode ? `apply_distance_fog(${shaded}, input.fog_depth)` : shaded;
         const blendColorExpr = useAerialBlend && forBlend ? `f3d_apply_aerial_blend(${baseColorExpr}, input.position)` : baseColorExpr;
         if (premultipliedAlpha) {
@@ -1438,6 +1438,7 @@ ${(() => {
       : ""
   }
   ${mapMask & 256 ? "var" : "let"} rgba = draw_info.color * input.color ${mapMask & 1 ? "* color_texel" : ""};${mapMask & 256 ? `\n  // Native r186 MaterialNode converts its opacity vec4 to float through red;\n  // the explicit/WebGL profile keeps its green-component contract.\n  rgba.a *= alpha_texel.${alphaTextureComponent};` : ""}
+  ${roomLighting?.glazing ? "pane_opacity = select(1.0,rgba.a,draw_info.options.y > 0.0);" : ""}
   ${deriveFinish ? `let finish = surface_finish(${flat ? "flat_normal" : "unit_vector(input.normal)"}, input.world,
     ${coordinates(0)}, color_texel.rgb, draw_info.emission_roughness.w, draw_info.world_from_local[1].w);` : ""}
   ${toon || matcap ? "// Generated-map derivatives/samples run before alpha discard, including instanced MASK draws." : alphaDiscardCode}

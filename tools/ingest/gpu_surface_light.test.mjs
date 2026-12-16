@@ -487,6 +487,17 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       glass.material.map.needsUpdate=true;
       frame();
       shafts.push(await column());
+      // One dark grout texel in every four. A point sample would let
+      // 100% of the green channel through this pattern at every repeat.
+      const oldMap=glass.material.map;
+      const stripes=new Uint8Array(512*4).fill(255);
+      for(let i=0;i<512;i+=4)stripes[i*4+1]=0;
+      glass.material.map=new T.DataTexture(stripes,512,1);
+      glass.material.map.colorSpace=T.SRGBColorSpace;
+      glass.material.map.needsUpdate=true;
+      frame();
+      const filtered=await column();
+      glass.material.map=oldMap;
       // The same floor must see the underside of a panel without a
       // Three.js light. Neither its back nor an intervening wall emits.
       const panel=new T.Mesh(new T.PlaneGeometry(2,2),
@@ -615,6 +626,23 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       const code=wet.fragment(0)+\`
         @group(0) @binding(0) var<storage,read_write> samples:array<vec4f,18>;
         @compute @workgroup_size(1) fn probe(){
+          if(room.exterior[0].w>0.0){
+            samples[0]=vec4f(outdoor_light(vec3f(1,0,0)),1);
+            samples[1]=vec4f(outdoor_light(vec3f(-1,0,0)),1);
+            samples[2]=vec4f(outdoor_light(vec3f(0,1,0)),1);
+            let dir=vec3f(0,0,-1);
+            let on=trace_panels(vec3f(0,2,0),dir,3.5,0.1);
+            let near=trace_panels(vec3f(0,2.1,0),dir,3.5,0.1);
+            let far=trace_panels(vec3f(0,2.3,0),dir,3.5,0.1);
+            samples[3]=vec4f(on.light.w,near.light.w,far.light.w,on.hit.t);
+            pane_opacity=0.25;
+            let normal=surface_light(on.hit.id,vec3f(0,2,-2),-dir,-dir,vec3f(1),0,0.05,vec3f(0.04),vec3f(0),1);
+            let a=pane_opacity;
+            pane_opacity=0.25;
+            let oblique=surface_light(on.hit.id,vec3f(0,2,-2),-dir,normalize(vec3f(1,0,0.1)),vec3f(1),0,0.05,vec3f(0.04),vec3f(0),1);
+            samples[4]=vec4f(a,pane_opacity,normal.x,oblique.x);
+            return;
+          }
           let id=i32(room.optics.x)-1;
           let p=room.panels[id];
           if(room.eye.y>p.center.y){
@@ -691,7 +719,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       const group=device.createBindGroup({layout:pipeline.getBindGroupLayout(0),
         entries:[{binding:0,resource:{buffer:out}},...wetBindings]});
       async function underwater(propZ,blockX,blockY,time=3,eye=[0,0.5,2],tint=[1,1,1,1]){
-        wet.update(scene.children,[sun],eye,null,time);
+        wet.update(scene.children,[sun],eye,null,time,null,scene,new T.Matrix4());
         if(propZ!==undefined){
           if(blockX!==undefined){
             prop.rotation.x=-Math.PI/2;
@@ -770,14 +798,53 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
         const values=await underwater(y==null?undefined:0,0,y,time,[0,2,0],[1,0,0,1]);
         refraction.push([wet.diagnostics.mirror.wetFrames,...values.slice(0,8)]);
       }
+      // A published panorama should follow the same rotation as the
+      // background, filtering across the seam in linear light.
+      const sky=new Uint8Array(8*4*4);
+      for(let i=0;i<32;i++){
+        const x=i%8;
+        sky.set(i>=24?[0,0,255,255]:x===0?[255,0,0,255]:x===7?[0,255,0,255]:
+          x<5?[128,0,0,255]:[0,255,0,255],4*i);
+      }
+      const pano=scene.background=new T.DataTexture(sky,8,4);
+      pano.mapping=T.EquirectangularReflectionMapping;
+      pano.colorSpace=T.SRGBColorSpace;
+      pano.needsUpdate=true;
+      const strip=new T.Mesh(new T.PlaneGeometry(2,0.1),
+        new T.MeshStandardMaterial({emissive:0xffaa33,emissiveIntensity:4}));
+      strip.position.set(0,2,-1);
+      glass.material.map=null;
+      scene.add(glass,strip);
+      scene.updateMatrixWorld();
+      const skyRays=(await underwater()).slice(0,20);
+      sky.fill(0);
+      scene.backgroundRotation.y=Math.PI/2;
+      scene.backgroundIntensity=2;
+      const rotated=(await underwater()).slice(0,4);
+      pano.needsUpdate=true;
+      const published=(await underwater()).slice(0,4);
+      scene.background=null;
+      const removed=(await underwater()).slice(0,4);
       out.destroy();
       for(const r of [...resources,read,vbo])r.destroy();
-      return {lit,off,blocked,settled,moved,turn,edit,split,red,blue,stale,green,dark,transmitted,mirror,shafts,cohort,area,refraction,
-        waves,clearPool,shelfPool,coveredPool,bentPane,straightPane,oblique,blockers,trails,nearMirror,farMirror,blackBed,noBed,uncapturedErrors};
+      return {lit,off,blocked,settled,moved,turn,edit,split,red,blue,stale,green,dark,transmitted,mirror,shafts,filtered,cohort,area,refraction,
+        waves,clearPool,shelfPool,coveredPool,bentPane,straightPane,oblique,blockers,trails,nearMirror,farMirror,blackBed,noBed,uncapturedErrors,
+        skyRays,rotated,published,removed};
     })()`);
     console.log(JSON.stringify({adapter:chrome.adapterInfo,...result}));
     const {lit,off,blocked,settled,moved,turn,edit}=result;
     assert.deepEqual(result.uncapturedErrors,[]);
+    assert.ok(Math.abs(result.skyRays[0]-0.216)<0.003);
+    assert.deepEqual(result.skyRays.slice(4,12),[0.5,0.5,0,1,0,0,1,1]);
+    const [center,halo,miss,distance,normalAlpha,obliqueAlpha]=result.skyRays.slice(12);
+    assert.ok(Math.abs(center-0.5)<0.001 && Math.abs(halo-0.25)<0.001);
+    assert.equal(miss,0);
+    assert.equal(distance,2,'partially covered strip leaves the pane visible');
+    assert.ok(Math.abs(normalAlpha-0.28)<0.001 && obliqueAlpha>0.6);
+    assert.ok(result.skyRays.every(Number.isFinite));
+    assert.deepEqual(result.rotated,[0,2,0,1]);
+    assert.deepEqual(result.published,[0,0,0,1]);
+    assert.notDeepEqual(result.removed,result.published);
     const {away,toward,continued,screened,recolored,beforeStop,afterStop,extinguished}=result.area;
     assert.equal(away[8],0);
     assert.ok(toward[8]>0.8 && toward[8]<1.1,'bounded irradiance of a 2x2 panel three units above the floor');
@@ -817,6 +884,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
     assert.deepEqual(motion,open);
     assert.deepEqual(closed,[2,0,0,0,0,0,0,0,0]);
     assert.deepEqual(changed,[3,0,0,0,0,0,0,0,0],'crossed color filters leave no illuminated interval');
+    assert.ok(Math.abs(result.filtered[2]-0.75*open[2])<2,'minified grout filters linear light');
     assert.deepEqual(result.mirror.map(([a,f])=>[a>0,f]),[[true,1],[true,1],[true,2],[true,3],[false,4]]);
     assert.deepEqual(result.mirror.slice(0,4).map(r=>r[2]),[1,1,1,1],'eye motion reuses the sun view');
     assert.deepEqual(result.cohort.map(r=>r.shadowDraws),[2,2,1,0]);

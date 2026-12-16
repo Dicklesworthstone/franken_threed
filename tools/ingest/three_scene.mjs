@@ -2525,7 +2525,8 @@ export async function createGpuThreeScene(device,scene,{
       }
       if(lighting.lights.length>fixedLightCapacity)fail('LIMIT','Visible source lights exceed the renderer capacity');
       if(surfaceLight && phase!=='transparent')
-        surfaceLight.update(probeGiObjects,lighting.lights,lighting.cameraPosition,programPoint,undefined,passNodeFrame?.roomPanels);
+        surfaceLight.update(probeGiObjects,lighting.lights,lighting.cameraPosition,programPoint,undefined,
+          passNodeFrame?.roomPanels,backgroundScene(),bgRotation??=new three.Matrix4());
       if(emitters){
         const selected=lighting.fixtures=fixtures.select(emitters,lighting.lights,fixedLightCapacity);
         if(surfaceLight && selected.length){
