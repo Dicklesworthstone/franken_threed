@@ -627,13 +627,13 @@ function createResidency(device, geometry, {
             }
             prior.releasePrivate?.(); records.delete(donor); webglHistory(device, donor).residents--;
           }
-          // Preserve the physical index revision for topology caches, but
-          // resolve the new owner's public version and callbacks separately.
+          // Topology and spatial caches follow the physical bytes. A new
+          // owner's source version and callback history are independent.
           const shadow = prior?.shadow ?? new Uint8Array(size);
           record = {buffer: prior?.buffer ?? native(() => device.createBuffer({label, size, usage: 4|8|16|32})),
             shadow, logicalBytes: entry.conversion ? array.length * 4 : array.byteLength, elementType: array.constructor,
             conversion: entry.conversion, divisor, stride: entry.stride, version: -1, historyRevision,
-            revision: owner === shape.indexOwner && prior ? prior.revision : 0};
+            lastUpload: prior?.lastUpload, revision: owner === shape.indexOwner && prior ? prior.revision : 0};
           // Own the allocation even when an upload callback throws; retry the
           // initial upload without retaining an orphan native buffer.
           records.set(owner, record);
@@ -722,6 +722,14 @@ function createResidency(device, geometry, {
         registry === instanceStates && primary?.stride === 16 && first?.shaderLocation === 5);
       current = Object.freeze({
         assertCurrent() { for (const borrowed of shared) borrowed.assertCurrent(); },
+        // Invalidate cached spatial queries on actual resident writes,
+        // including a partial upload whose callback subsequently throws.
+        get primaryRevision() {
+          const record = packed && registry === states && records.get(primary.owner);
+          return record && record.buffer === vertexBuffers[0] && !record.shadowStale &&
+            !indexRecord?.shadowStale && (!indexRecord || records.get(shape.indexOwner) === indexRecord)
+            ? (record.lastUpload ?? 0) : undefined;
+        },
         copyPrimaryFloats: packed ? destination => {
           const record = records.get(primary.owner);
           if (!record || record.buffer !== vertexBuffers[0] || record.shadowStale || record.conversion ||

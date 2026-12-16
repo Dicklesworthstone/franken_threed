@@ -97,6 +97,8 @@ for(const Index of [Uint16Array,Uint32Array])test(`released indexed geometry kee
   packet.install();
   const gpu=createGpuBufferGeometry(d,packet.view,{sceneOwnedBuffers:true,instanceHistory:history,maxAttributes:2});
   const queued=bufferGeometrySnapshot(gpu,d),bytes=gpu.bufferBytes;
+  const positionRevision=queued.primaryRevision;
+  assert.ok(Number.isInteger(positionRevision));
   const live=()=>{views.live(g);gpu.update({maxAdditionalBytes:0});return bufferGeometrySnapshot(gpu,d);};
   const finish=history.beginPrivateSubmission();
   packet.release();
@@ -107,6 +109,7 @@ for(const Index of [Uint16Array,Uint32Array])test(`released indexed geometry kee
   a.array[0]=9;index.array[0]=2; // Neither CPU edit was requested.
   const next=live();
   assert.equal(next.vertexBuffers[0],queued.vertexBuffers[0]);
+  assert.equal(next.primaryRevision,positionRevision,'switching owners preserves the resident position revision');
   assert.equal(next.indexBuffer,queued.indexBuffer);
   assert.equal(next.indexRevision,queued.indexRevision);
   assert.equal(d.writes.length,2);assert.equal(callbacks,0);
@@ -116,6 +119,7 @@ for(const Index of [Uint16Array,Uint32Array])test(`released indexed geometry kee
   index.array[1]=0;index.addUpdateRange(1,1);index.needsUpdate=true;
   const changed=live();
   assert.ok(changed.indexRevision>next.indexRevision);
+  assert.equal(changed.primaryRevision,positionRevision,'an index write cannot change the position revision');
   assert.deepEqual([...new Index(changed.indexBuffer.data,0,3)],[0,0,2]);
   assert.equal(changed.readIndex(1),0);assert.equal(callbacks,1);
   assert.equal(d.writes.length,3);assert.equal(gpu.bufferBytes,bytes);

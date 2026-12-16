@@ -26,7 +26,7 @@ Existing authoring knowledge stays useful. You keep writing Three.js.
 
 ## Honest status
 
-**Phase 0/1 work is in progress: all 11 Rust crates compile (incl. native & optional wasm32 `naga = "=31.0.1"`, non-regex `no_std + alloc` ESSL→StageInterface→GLSL 450→Naga→WGSL pipeline + H1 `MeshToonNodeMaterial` TSL lowering, exact multi-scattering GGX + Kaplanyan-Hill Specular AA in `f3d-shader`, and previous-transform motion history + static/dynamic shadow dirty tracking in `f3d-scene`), a `1.76 MB` (`594 KB` gzip) stripped release Wasm runtime links `asupersync = "=0.7.0"`, a general new-WebGPU renderer route runs ordinary Three.js apps, Epics `F3D-01` (pin/census), `F3D-04` (full module routing & exact boundaries), `F3D-15a` (early H1/H2 shader spike: `42/42` dual-browser differential scenes at `maxChannelDiff <= 1`, `0.0000%` over tol 4, incl. all 4 `ToonShader.js` legacy variants & real `PMREMGenerator` `shiny` PBR), and `F3D-VQ` (`zx1o`, opt-in `--visual-preset studio|cinematic` non-parity pipeline wired live with the zero-ingress 2D texture-native compute stack in `three_renderer.mjs`/`gpu_hdr_canvas.mjs` and verified `7/7` on both `HeadlessChrome/159.0.0.0` Metal-3 and `Safari/27.0.1` WebKit Metal with `isParity=false, allowParityBenchmarkClaim=false`, keeping default `--visual-preset parity` strictly faithful) are closed, 7 of 8 `F3D-03` subtasks (`tmt.1`..`tmt.4`, `tmt.6`..`tmt.8`), 5 of 7 `F3D-05` foundation subtasks (`vqa.1`..`vqa.5`: handles/schemas, Naga-verified wire layouts, checked 38-opcode `F3DP` ABI + 20k-case fuzz suite, dual-browser safe host `memory.grow` transport, and single-writer ownership/epochs), and `F3D-12a` compiler subtasks `63y.1` (dense-arena Semantic IR, `04.1` bundle reader, bounded deterministic `WorklistOptimizer`, `CONTRACT.md`, `f3d inspect-graph` CLI) & `63y.6` (irreversible construction-site route & escape analysis) are closed (`93/268` beads closed; `63y.2` Plan §4.3 5-question island/effect analysis and `63y.7` Plan §4.8 partial-evaluation taint/counter/non-DCE rules are also implemented & unit-verified in `f3d-compiler`, kept open honestly pending `f3d-gate-1-foundation-tzn`). 0 of 5 kill gates are closed; no uncontended headline speedup has been claimed.**
+**Phase 0/1 work is in progress: all 11 Rust crates compile (incl. native & optional wasm32 `naga = "=31.0.1"`, non-regex `no_std + alloc` ESSL→StageInterface→GLSL 450→Naga→WGSL pipeline + H1 `MeshToonNodeMaterial` TSL lowering, exact multi-scattering GGX + Kaplanyan-Hill Specular AA in `f3d-shader`, and previous-transform motion history + static/dynamic shadow dirty tracking in `f3d-scene`), a `1.76 MB` (`594 KB` gzip) stripped release Wasm runtime links `asupersync = "=0.7.0"`, a general new-WebGPU renderer route runs ordinary Three.js apps, Epics `F3D-01` (pin/census), `F3D-04` (full module routing & exact boundaries), `F3D-15a` (early H1/H2 shader spike: `42/42` dual-browser differential scenes at `maxChannelDiff <= 1`, `0.0000%` over tol 4, incl. all 4 `ToonShader.js` legacy variants & real `PMREMGenerator` `shiny` PBR), and `F3D-VQ` (`zx1o`, opt-in `--visual-preset studio|cinematic` non-parity pipeline wired live with the zero-ingress 2D texture-native compute stack in `three_renderer.mjs`/`gpu_hdr_canvas.mjs` and verified `7/7` on both `HeadlessChrome/159.0.0.0` Metal-3 and `Safari/27.0.1` WebKit Metal with `isParity=false, allowParityBenchmarkClaim=false`, with `--visual-preset parity` available for source rendering. Eligible browser builds now use forward Studio by default) are closed, 7 of 8 `F3D-03` subtasks (`tmt.1`..`tmt.4`, `tmt.6`..`tmt.8`), 5 of 7 `F3D-05` foundation subtasks (`vqa.1`..`vqa.5`: handles/schemas, Naga-verified wire layouts, checked 38-opcode `F3DP` ABI + 20k-case fuzz suite, dual-browser safe host `memory.grow` transport, and single-writer ownership/epochs), and `F3D-12a` compiler subtasks `63y.1` (dense-arena Semantic IR, `04.1` bundle reader, bounded deterministic `WorklistOptimizer`, `CONTRACT.md`, `f3d inspect-graph` CLI) & `63y.6` (irreversible construction-site route & escape analysis) are closed (`93/268` beads closed; `63y.2` Plan §4.3 5-question island/effect analysis and `63y.7` Plan §4.8 partial-evaluation taint/counter/non-DCE rules are also implemented & unit-verified in `f3d-compiler`, kept open honestly pending `f3d-gate-1-foundation-tzn`). 0 of 5 kill gates are closed; no uncontended headline speedup has been claimed.**
 
 | Question | Answer |
 |---|---|
@@ -177,6 +177,20 @@ and 240,000 vertex references in a cached 512×512 mirrored view. Eligible
 meshes outside the camera frustum can still appear in reflections and
 shadows. Rectangular partitions occlude the view. The translated single-bulb shadow
 path uses up to four diffuse patches instead of lightmaps.
+
+In dry Studio rooms, upright opaque props cast soft contact shadows even
+when the camera cannot see the gap underneath. Studio fits an ellipse to
+the lowest 6.5% of the uploaded mesh and reuses it across moves, turns
+around the vertical axis and scale changes. Touching round plinth layers
+can share one footprint. The eight existing contact slots go to instanced
+boxes first, then to the largest eligible footprints.
+
+This approximation requires a complete indexed draw with packed XYZ
+positions, at most 16,384 vertices and at most 98,304 indices. Tilted
+meshes, open rings with an empty center and materials with baked lighting
+or occlusion maps skip the fit. Polished metal props also sample across
+reflected panel edges with one extra ray where the reflection overlaps
+a seam. Neither effect adds a render pass.
 
 In these rooms, name a transparent `MeshStandardMaterial` or its mesh
 `Water` and use an upward-facing horizontal `PlaneGeometry`. A single

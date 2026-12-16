@@ -107,6 +107,72 @@ test('contact boxes follow published positions, topology, transforms and draw co
   assert.equal(collect(),0);
 });
 
+test('rigid contacts use the current complete resident draw and cache only its published shape',t=>{
+  const device=geometryDevice(),owner=createSurfaceLight(device);
+  const {scene}=interior(THREE);
+  const ball=new THREE.Mesh(new THREE.SphereGeometry(1,32,24),new THREE.MeshStandardMaterial());
+  const g=ball.geometry, gpu=createGpuBufferGeometry(device,g);
+  t.after(()=>gpu.dispose());
+  function collect(count=g.index.count){
+    ball.updateMatrixWorld();
+    gpu.update();
+    const shape=bufferGeometrySnapshot(gpu,device);
+    owner.update(scene.children,[{type:'ambient',color:[1,1,1],intensity:1}]);
+    owner.collect({first:0,count},ball,shape,ball.matrixWorld.elements);
+    return owner.diagnostics.supportCount;
+  }
+  assert.equal(collect(),1);
+  ball.scale.set(-1,1,2);ball.position.set(2,1,1);ball.rotation.y=0.4;
+  assert.equal(collect(),1);
+  const pos=g.attributes.position;
+  const y=pos.getY(0);
+  pos.setY(0,-200);
+  assert.equal(collect(),1);
+  assert.equal(owner.diagnostics.supportScans,1,'pose changes and unpublished edits reuse the resident shape');
+  pos.addUpdateRange(1,1);pos.needsUpdate=true;
+  assert.equal(collect(),0,'isolated outlier has no filled footprint');
+  pos.setY(0,y);pos.needsUpdate=true;
+  assert.equal(collect(),1);
+  assert.equal(collect(g.index.count-3),0);
+  ball.material.transparent=true;
+  assert.equal(collect(),0);
+  ball.material.transparent=false;ball.rotation.x=0.2;
+  assert.equal(collect(),0,'tilted mesh');
+  ball.rotation.x=0;
+  g.index.array.fill(0);
+  assert.equal(collect(),1);
+  g.index.needsUpdate=true;
+  assert.equal(collect(),0,'index-only upload invalidates cached coverage');
+  const ring=new THREE.Mesh(new THREE.TorusGeometry(1,.18,24,48).rotateX(Math.PI/2),ball.material);
+  const hollow=createGpuBufferGeometry(device,ring.geometry);
+  t.after(()=>hollow.dispose());
+  owner.collect({first:0,count:ring.geometry.index.count},ring,bufferGeometrySnapshot(hollow,device),ring.matrixWorld.elements);
+  assert.equal(owner.diagnostics.supportCount,0,'do not shade an empty center');
+});
+
+test('touching round layers share a contact without bridging air gaps or offset bases',t=>{
+  const device=geometryDevice(),owner=createSurfaceLight(device);
+  const {scene}=interior(THREE);
+  const slab=new THREE.Mesh(new THREE.CylinderGeometry(1,1,0.2,32),new THREE.MeshStandardMaterial());
+  const gpu=createGpuBufferGeometry(device,slab.geometry);
+  t.after(()=>gpu.dispose());
+  const shape=bufferGeometrySnapshot(gpu,device);
+  function stack(layers){
+    owner.update(scene.children,[{type:'ambient',color:[1,1,1],intensity:1}]);
+    for(const [y,r=1,x=0] of layers){
+      slab.position.set(x,y,0);slab.scale.set(r,1,r);slab.updateMatrixWorld();
+      owner.collect({first:0,count:shape.indexCount},slab,shape,slab.matrixWorld.elements);
+    }
+    return owner.diagnostics.supportCount;
+  }
+  assert.equal(stack([[0],[.4],[.2,1.02]]),1);
+  assert.equal(stack([[.4],[.2],[0]]),1);
+  assert.equal(stack([[0],[.23]]),2);
+  assert.equal(stack([[0],[.2,1,.4]]),2);
+  assert.equal(stack([[0],[.2,.3]]),2);
+  assert.equal(owner.diagnostics.supportScans,1);
+});
+
 test('fixture rays skip only empty space and recheck moving or transparent panels',()=>{
   const {scene,wall}=interior(THREE);
   const bake=createSurfaceLight({});
@@ -442,10 +508,14 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
   const {launchChromeWebGpuSession}=await import('../../tests/e2e/webgpu_renderer/chrome_gpu_verify.mjs');
   const chrome=await launchChromeWebGpuSession({requireHardware:true});
   const url=file=>'data:text/javascript;base64,'+readFileSync(new URL(file,import.meta.url)).toString('base64');
+  const geometrySource=readFileSync(new URL('./gpu_buffer_geometry.mjs',import.meta.url),'utf8')
+    .replace('./gpu_compute_attributes.mjs',url('./gpu_compute_attributes.mjs'))
+    .replace('./gpu_device_loss.mjs',url('./gpu_device_loss.mjs'));
   try{
     const result=await chrome.evaluate(`(async()=>{
       const T=await import("${url('../../upstream/three.js/build/three.core.js')}");
       const {createSurfaceLight}=await import("${url('./gpu_surface_light.mjs')}");
+      const {createGpuBufferGeometry,bufferGeometrySnapshot}=await import("data:text/javascript;base64,${Buffer.from(geometrySource).toString('base64')}");
       const {device,uncapturedErrors}=await window.__f3dGpuVerify.ensureDevice();
       const {floor,wall,scene}=(${interior})(T);
       const owner=createSurfaceLight(device,{glazing:true,panorama:true});
@@ -634,6 +704,60 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       area.reused=owner.diagnostics.samples>beforeReuse;
       scene.background=null;
       area.night=await daylight();
+      // Two unlit cards meet on a vertical seam. A copper-like mirror
+      // must reflect both colors at the edge, with no diffuse halo.
+      const cards=[0xff0000,0x0000ff].map((color,i)=>{
+        const card=new T.Mesh(new T.PlaneGeometry(2,2),new T.MeshBasicMaterial({color}));
+        card.position.set(2*i-1,0,-1);card.updateMatrixWorld();return card;
+      });
+      const foot=new T.Mesh(new T.CylinderGeometry(.5,.5,.4,32),new T.MeshStandardMaterial());
+      const resident=createGpuBufferGeometry(device,foot.geometry);
+      const contactOut=device.createBuffer({size:32,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC});
+      const contactRead=device.createBuffer({size:32,usage:GPUBufferUsage.MAP_READ|GPUBufferUsage.COPY_DST});
+      const contactShader=device.createShaderModule({code:owner.fragment(0)+\`
+        @group(0) @binding(0) var<storage,read_write> values:array<vec4f,2>;
+        fn metal(x:f32) -> vec3f {
+          let n=vec3f(0,0,-1);
+          return surface_light(-1,vec3f(x,0,0),n,n,vec3f(1),1,0.1,vec3f(1),vec3f(0),0);
+        }
+        @compute @workgroup_size(1) fn test_contact(){
+          let up=vec3f(0,1,0);
+          values[0]=vec4f(contact_visibility(vec3f(0),up).x,contact_visibility(vec3f(1,0,0),up).x,
+            contact_visibility(vec3f(0,0.4,0),-up).y,room.boxCount.x);
+          values[1]=vec4f(metal(-0.001).rb,metal(-0.5).rb);
+        }\`});
+      const check=device.createComputePipeline({layout:'auto',compute:{module:contactShader,entryPoint:'test_contact'}});
+      const bindings=device.createBindGroup({layout:check.getBindGroupLayout(0),entries:[
+        {binding:0,resource:{buffer:contactOut}},{binding:12,resource:{buffer}}]});
+      async function ground(xs=[],y=.2){
+        owner.update(cards,[{type:'ambient',color:[1,1,1],intensity:0}]);
+        for(const x of xs){
+          foot.position.set(x,y,0);foot.updateMatrixWorld();
+          owner.collect({count:foot.geometry.index.count,first:0},foot,bufferGeometrySnapshot(resident,device),foot.matrixWorld.elements);
+        }
+        const encoder=device.createCommandEncoder();
+        owner.encode(encoder);
+        const pass=encoder.beginComputePass();
+        pass.setPipeline(check);pass.setBindGroup(0,bindings);pass.dispatchWorkgroups(1);pass.end();
+        encoder.copyBufferToBuffer(contactOut,0,contactRead,0,32);
+        device.queue.submit([encoder.finish()]);
+        await contactRead.mapAsync(GPUMapMode.READ);
+        const row=Array.from(new Float32Array(contactRead.getMappedRange()));
+        contactRead.unmap();return row;
+      }
+      area.contact=await ground([0]);
+      const writes=owner.diagnostics.boxUploads;
+      area.still=await ground([0]);
+      area.noRewrite=owner.diagnostics.boxUploads===writes;
+      area.slid=(await ground([1])).slice(0,4);
+      area.raised=(await ground([0],1)).slice(0,4);
+      const columns=Array.from({length:9},(_,i)=>i*2);
+      area.full=(await ground(columns)).slice(0,4);
+      const fullWrites=owner.diagnostics.boxUploads;
+      area.reversed=(await ground(columns.reverse())).slice(0,4);
+      area.stable=owner.diagnostics.boxUploads===fullWrites;
+      area.gone=(await ground()).slice(0,4);
+      resident.dispose();contactOut.destroy();contactRead.destroy();
       buffer.destroy();
       // A triangle above a negatively scaled floor reflects at its center.
       // Only a partition on the real half of the path should hide it.
@@ -1021,6 +1145,18 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
     const {lit,off,blocked,settled,moved,turn,edit}=result;
     assert.deepEqual(result.uncapturedErrors,[]);
     const a=result.area;
+    const [base,clear,cap,contacts,r,b,centerRed,centerBlue]=a.contact;
+    assert.ok(base>0 && base<0.25 && cap>0 && cap<0.06 && clear===1 && contacts===1);
+    assert.deepEqual(a.still,a.contact);
+    assert.ok(a.noRewrite);
+    assert.deepEqual(a.slid,[1,base,1,1]);
+    assert.deepEqual(a.raised,[1,1,1,1]);
+    assert.deepEqual(a.full,[base,1,cap,8]);
+    assert.deepEqual(a.reversed,a.full);
+    assert.ok(a.stable);
+    assert.deepEqual(a.gone,[1,1,1,0]);
+    assert.ok(r>0.49 && b>0.4 && Math.abs(r+b-1)<0.0001);
+    assert.deepEqual([centerRed,centerBlue],[1,0]);
     assert.deepEqual(a.hdr,[6,0,0,1,6,1.5,0,1,0,0,3,1]);
     assert.deepEqual(a.cpuOnly,a.hdr);
     assert.deepEqual(a.replaced,[0,0,0,1]);

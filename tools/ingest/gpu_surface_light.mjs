@@ -25,7 +25,7 @@ struct Panel {
 struct LightCell { sky: vec4f, bounce: vec4f, lamp: vec4f }
 struct Prop { world:mat4x4f, color:vec4f }
 struct Emitter { hit:vec4f, normal:vec4f, radiance:vec4f }
-struct ContactBox { center:vec4f, x:vec4f, y:vec4f, z:vec4f }
+struct ContactBox { center:vec4f, x:vec4f, y:vec4f, z:vec4f } // center.w < 0 for a lower support
 struct Room {
   state: vec4f, // chart count, previous samples, ray bias, transport weight
   sun: vec4f, sunlight: vec4f, sky: vec4f, // sky.w bits: refresh lamps, sample area lights
@@ -119,6 +119,11 @@ fn misses_group(sphere:vec4f,x:vec3f,d:vec3f) -> bool {
   let perp=cross(offset,d);
   return dot(perp,perp)>len2*(sphere.w+dist2*1e-5);
 }
+// Only the axis along the projected ray stretches at grazing incidence.
+fn panel_cone(p:Panel,d:vec3f,t:f32,cone:f32) -> vec2f {
+  let tilt=vec2f(dot(d,p.u.xyz),dot(d,p.v.xyz))/max(0.16,abs(dot(p.n.xyz,d)));
+  return t*cone*sqrt(1.0+tilt*tilt)/vec2f(p.u.w,p.v.w);
+}
 struct ReflectionHit { hit: RoomHit, light: vec4f }
 fn trace_panels(x: vec3f, d: vec3f, limit: f32, cone:f32, gloss:f32) -> ReflectionHit {
   var h = RoomHit(limit,-1,vec2f(0));
@@ -133,10 +138,7 @@ fn trace_panels(x: vec3f, d: vec3f, limit: f32, cone:f32, gloss:f32) -> Reflecti
     if(t<=room.state.z || t>=h.t){continue;}
     let uv = panel_uv(p,x+d*t);
     if(cone>0.0 && p.emission.w>=2.0 && (cosine<0.0 || p.emission.w==3.0)){
-      // Project the lobe onto the two axes independently. At grazing
-      // incidence only the dimension along the ray should stretch.
-      let tilt=vec2f(dot(d,p.u.xyz),dot(d,p.v.xyz))/max(0.16,abs(cosine));
-      let radius=max(vec2f(0.00001),t*cone*sqrt(1.0+tilt*tilt)/vec2f(p.u.w,p.v.w));
+      let radius=max(vec2f(0.00001),panel_cone(p,d,t,cone));
       if(any(abs(uv)>1.0+5.0*radius)){continue;}
       let overlap=min(uv+radius,vec2f(1))-max(uv-radius,vec2f(-1));
       var coverage=saturate(overlap/(2.0*radius));
@@ -1269,11 +1271,30 @@ fn beam(x:vec3f,v:vec3f,depth:f32) -> vec3f {
 }
 // The lightmap is too coarse for a narrow gap between a prop and a wall.
 // Evaluate the gap in the box frame so silhouettes stay attached in motion.
-fn box_contact(x:vec3f,n:vec3f) -> f32 {
+// Diffuse visibility includes the instanced boxes. Only the compact
+// support below a prop also attenuates its reflected light.
+fn contact_visibility(x:vec3f,n:vec3f) -> vec2f {
   var blocked=0.0;
+  var support=0.0;
   for(var i=0u;i<u32(room.boxCount.x);i++){
     let b=room.boxes[i];
     let d=b.center.xyz-x;
+    if(b.center.w<0.0){
+      // The lower surface can obscure a support even where the camera
+      // hides the gap. A point on the prop itself is above this slice.
+      // A closed, flat-topped support also occludes the underside resting
+      // on it. A sphere or open tube has no such upper plane.
+      let below=n.y<0.0;
+      if(below && b.y.w==0.0){continue;}
+      let height=select(d.y,-d.y-b.y.w,below)/(-b.center.w);
+      if(height < -0.04 || height>=1.0){continue;}
+      let uv=vec2f(dot(d,b.x.xyz),dot(d,b.y.xyz));
+      let r2=dot(uv,uv);
+      let gap=1.0-smoothstep(0.0,1.0,abs(height));
+      let core=1.0-smoothstep(b.x.w,1.0,r2);
+      support=max(support,gap*core*abs(n.y));
+      continue;
+    }
     if(dot(d,d)>b.center.w){continue;}
     let axes=mat3x3f(b.x.xyz,b.y.xyz,b.z.xyz);
     let size=vec3f(b.x.w,b.y.w,b.z.w);
@@ -1285,7 +1306,36 @@ fn box_contact(x:vec3f,n:vec3f) -> f32 {
     let weight=max(0.0,1.0-gap/reach);
     blocked=max(blocked,weight*weight);
   }
-  return 1.0-0.76*blocked;
+  // A cap under a polished prop masks the environment on the return
+  // path too. Fade the reflection smoothly as the gap closes.
+  let spec=1.0-0.76*support;
+  return vec2f(1.0-0.76*max(blocked,support),select(spec,spec*spec,n.y<0.0));
+}
+fn reflected_light(origin:vec3f,d:vec3f,h:RoomHit,cone:f32,extent:vec2f) -> vec3f {
+  if(h.id<0){return sky_reflection(d,cone);}
+  let p=room.panels[h.id];
+  let hn=faceForward(p.n.xyz,d,p.n.xyz);
+  let q=origin+h.t*d+hn*room.state.z;
+  ${water?`if(p.n.w<0.0){
+    // A polished object sees the pool below, not a backlit window.
+    return mix(rough_reflection(q,d),outdoor_light(reflect(d,vec3f(0,1,0))),water_fresnel(abs(d.y),0.75019));
+  }`:""}
+  let footprint=64.0*max(length(p.tex_u.xy*extent),length(p.tex_v.xy*extent));
+  var texel=panel_level(p,h.uv,footprint>=6.0);
+  if(footprint>0.75 && footprint<6.0 && p.tex_u.w!=0.0){
+    texel=mix(texel,panel_level(p,h.uv,true),smoothstep(0.75,6.0,footprint));
+  }
+  // Charts are baked for the outward normal. The underside of a
+  // bench cannot reflect the illumination of its sunlit top.
+  let back=dot(hn,p.n.xyz)<0.0 && p.color.w==0.0;
+  var bounce=chart_light(u32(h.id),h.uv);
+  if(back){bounce=grid_light(q,hn,-d,1.0);}
+  let emission=select(p.emission.rgb,vec3f(0),back && p.emission.w==2.0);
+  let radiance=emission*select(vec3f(1),texel.rgb,p.emission.w==1.0)+p.color.rgb*texel.rgb*(bounce
+    +(surface_sun(q,hn)+lamp_flux(q,hn))*0.31830989);
+  if(p.color.w<=0.0){return radiance;}
+  let sky=sky_reflection(d,cone);
+  return mix(sky,radiance*(1.0-p.color.w)+sky*p.color.rgb*texel.rgb*p.color.w,texel.a);
 }
 var<private> normal_spread:f32;
 ${glazing?"var<private> pane_opacity:f32;":""}
@@ -1417,7 +1467,11 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
     }`:""}
   }
   ${water?`if(!waterFace){indirect+=pool_return(x,n)*0.31830989;}`:""}
-  if(room.boxCount.x>0.0){indirect*=box_contact(x,n);}
+  var visibility=vec2f(1);
+  if(room.boxCount.x>0.0){
+    visibility=contact_visibility(x,n);
+    indirect*=visibility.x;
+  }
   var rgb=tint*(lit+base*(1.0-metal)*indirect*(1.0-f0));
   let blur=smoothstep(0.12,0.52,finish);
   let d=reflect(-v,reflectedN);
@@ -1441,41 +1495,23 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
   }
   if(blur<1.0){
     let h=reflection.hit;
-    var incoming=vec3f(0);
-    if(h.id<0){incoming=sky_reflection(d,cone);}
-    if(h.id>=0){
-      let p=room.panels[h.id];
-      let hn=faceForward(p.n.xyz,d,p.n.xyz);
-      let q=origin+h.t*d+hn*room.state.z;
-      ${water?`if(p.n.w<0.0){
-        // A polished object sees the pool below, not a backlit window.
-        incoming=mix(rough_reflection(q,d),outdoor_light(reflect(d,vec3f(0,1,0))),water_fresnel(abs(d.y),0.75019));
-      }else`:""}{
-        // Project the specular cone onto the hit panel. A curved surface
-        // turns a pixel's normal spread into twice that angular footprint.
-        let radius=h.t*cone/max(0.16,abs(dot(hn,d)));
-        let extent=radius/vec2f(p.u.w,p.v.w);
-        let footprint=64.0*max(length(p.tex_u.xy*extent),length(p.tex_v.xy*extent));
-        var texel=panel_level(p,h.uv,footprint>=6.0);
-        if(footprint>0.75 && footprint<6.0 && p.tex_u.w!=0.0){
-          texel=mix(texel,panel_level(p,h.uv,true),smoothstep(0.75,6.0,footprint));
-        }
-        // Charts are baked for the outward normal. The underside of a
-        // bench cannot reflect the illumination of its sunlit top.
-        let back=dot(hn,p.n.xyz)<0.0 && p.color.w==0.0;
-        var bounce=chart_light(u32(h.id),h.uv);
-        if(back){bounce=grid_light(q,hn,-d,1.0);}
-        let emission=select(p.emission.rgb,vec3f(0),back && p.emission.w==2.0);
-        let radiance=emission*select(vec3f(1),texel.rgb,p.emission.w==1.0)+p.color.rgb*texel.rgb*(bounce
-          +(surface_sun(q,hn)+lamp_flux(q,hn))*0.31830989);
-        if(p.color.w>0.0){
-          incoming=sky_reflection(d,cone);
-          incoming=mix(incoming,radiance*(1.0-p.color.w)+incoming*p.color.rgb*texel.rgb*p.color.w,texel.a);
-        }else{incoming=radiance;}
-        if(id<0){
-          let edge=(1.0-abs(h.uv))/max(extent,vec2f(0.00001));
-          incoming=mix(incoming,indirect,0.65*(1.0-smoothstep(0.0,1.0,min(edge.x,edge.y))));
-        }
+    var extent=vec2f(0);
+    if(h.id>=0){extent=panel_cone(room.panels[h.id],d,h.t,cone);}
+    var incoming=reflected_light(origin,d,h,cone,extent);
+    // Diffuse irradiance at the eye-facing surface is unrelated to
+    // either side of a reflected seam. For a lobe crossing a panel
+    // edge, trace one additional ray just beyond that edge.
+    if(id<0 && h.id>=0 && cone>0.0 && metal>0.0 && reflection.light.w==0.0){
+      let edge=(1.0-abs(h.uv))/max(extent,vec2f(0.00001));
+      let distance=min(edge.x,edge.y);
+      if(distance<1.0){
+        let p=room.panels[h.id];
+        let axis=select(p.v.xyz*sign(h.uv.y)*extent.y*p.v.w,p.u.xyz*sign(h.uv.x)*extent.x*p.u.w,edge.x<edge.y);
+        let across=normalize(d+axis*((0.5+0.5*distance)/h.t));
+        let second=trace_panels(origin,across,1e8,cone,finish*finish).hit;
+        var spread=vec2f(0);
+        if(second.id>=0){spread=panel_cone(room.panels[second.id],across,second.t,cone);}
+        incoming=mix(incoming,reflected_light(origin,across,second,cone,spread),0.5*(1.0-smoothstep(0.0,1.0,distance)));
       }
     }
     incoming=mix(incoming,reflection.light.rgb,reflection.light.w);
@@ -1566,7 +1602,8 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
       return ((1.0-spec)*a*rgb+F*reflected)/pane_opacity*contact+beam(x,v,depth);
     }
   }`:""}
-  rgb+=F*reflected;
+  let roughVisibility=max(smoothstep(0.1,0.5,finish),-n.y);
+  rgb+=F*reflected*mix(1.0,visibility.y,roughVisibility);
   return rgb*contact+beam(x,v,depth);
 }
 `;
@@ -1744,7 +1781,8 @@ function createPropViews(device,glossy,shadows,layoutCode,baseBytes,water) {
     const g=object.geometry;
     const vertex=cmd.vertexBuffers[index], indices=cmd.indexBuffer;
     const key=layout.arrayStride+':'+offset;
-    const av=g.attributes.position.data?.version??g.attributes.position.version, iv=g.index?.version;
+    const av=geometry.primaryRevision??g.attributes.position.data?.version??g.attributes.position.version;
+    const iv=geometry.readIndex?geometry.indexRevision:g.index?.version;
     const start=VIEW_WORDS+draws*20;
     words.set(world,start);
     let moved=row.vertex!==vertex || row.indices!==indices || row.key!==key || row.first!==cmd.first ||
@@ -2422,6 +2460,46 @@ function packBox(words,at,world,m,base,xyz){
   return Number.isFinite(words[at]+words[at+1]+words[at+2]);
 }
 
+// Fit an ellipse to a shallow slice of an upright rigid mesh. Only
+// referenced, published positions contribute. Keep the shape in local
+// coordinates so translation, yaw and scale never require a new scan.
+function lowerSupport(g) {
+  const n=g.vertexCount;
+  const xyz=new Float32Array(n*3), used=new Uint8Array(n);
+  if(!g.copyPrimaryFloats(xyz))return null;
+  for(let i=0;i<g.indexCount;i+=3){
+    const a=g.readIndex(i),b=g.readIndex(i+1),c=g.readIndex(i+2);
+    if(a>=n || b>=n || c>=n)return null;
+    if(a!==b && b!==c && a!==c)used[a]=used[b]=used[c]=1;
+  }
+  let bottom=Infinity,top=-Infinity;
+  for(let i=0;i<n;i++)if(used[i]){
+    bottom=Math.min(bottom,xyz[3*i+1]);
+    top=Math.max(top,xyz[3*i+1]);
+  }
+  if(!(top>bottom))return null;
+  const cut=bottom+0.065*(top-bottom);
+  let x0=Infinity,x1=-Infinity,z0=Infinity,z1=-Infinity,count=0;
+  for(let i=0;i<n;i++)if(used[i] && xyz[3*i+1]<=cut){
+    x0=Math.min(x0,xyz[3*i]);x1=Math.max(x1,xyz[3*i]);
+    z0=Math.min(z0,xyz[3*i+2]);z1=Math.max(z1,xyz[3*i+2]);
+    count++;
+  }
+  const x=(x0+x1)*0.5,z=(z0+z1)*0.5,rx=x1-x,rz=z1-z;
+  if(count<8 || !(rx>0 && rz>0))return null;
+  // Reject a hollow ring or separated feet surrounding an empty center.
+  let center=false,base=false,cap=false,flat=true;
+  for(let i=0;i<n;i++)if(used[i]){
+    const y=xyz[3*i+1];
+    const r2=((xyz[3*i]-x)/rx)**2+((xyz[3*i+2]-z)/rz)**2;
+    if(y<=cut && r2<0.18)center=true;
+    if(r2<1e-6 && y===bottom)base=true;
+    if(r2<1e-6 && y===top)cap=true;
+    if((y!==bottom && y!==top) || (r2>=1e-6 && Math.abs(r2-1)>0.05))flat=false;
+  }
+  return center?{x,z,bottom,rx,rz,height:top-bottom,flat:flat && base && cap}:null;
+}
+
 // Estimate overhead cover at a fixed set of points on the actual water
 // chart. Count a point only once, including for overlapping roof panels.
 // A small floating platform or a light fixture cannot shelter a pool.
@@ -2477,13 +2555,88 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
   const bufferBytes=skyOffset+exterior.byteLength+4*skyWords+(glazing?SUN_BYTES:16);
   const positions=new Float32Array(72), matrices=[];
   let boxUploads=0, waterLevel=null, waterDrawn=false;
+  const supports=new WeakMap();
+  const footprints=new Float32Array(BOX_LIMIT*16);
+  let supportCount=0, supportScans=0, remaining=0;
+  function support(cmd,o,g,m){
+    // Zero is a valid resident revision.
+    const version=g?.primaryRevision;
+    if(version==null || !g.readIndex || !g.copyPrimaryFloats || cmd.first!==0 ||
+      cmd.count!==g.indexCount || cmd.count%3 || g.vertexCount<16 || g.vertexCount>16384 ||
+      cmd.count>98304 || !o || !isRoomProp(o) || o.material.colorWrite===false ||
+      o.material.aoMap || o.material.lightMap || cmd.record?.blended || cmd.record?.alphaTest ||
+      m[1]!==0 || m[9]!==0 || m[4]!==0 || m[6]!==0 || !(m[5]>0))return;
+    const key=g.vertexBuffers[0];
+    let row=supports.get(key);
+    if(!row || row.version!==version || row.index!==g.indexBuffer || row.iv!==g.indexRevision ||
+       row.count!==g.indexCount || row.vertices!==g.vertexCount){
+      const cost=Math.max(cmd.count,g.vertexCount);
+      if(cost>remaining)return;
+      remaining-=cost;
+      supportScans++;
+      row={version,index:g.indexBuffer,iv:g.indexRevision,
+        count:g.indexCount,vertices:g.vertexCount,shape:lowerSupport(g)};
+      supports.set(key,row);
+    }
+    const s=row.shape;
+    if(!s)return;
+    const sx=Math.hypot(m[0],m[2]),sz=Math.hypot(m[8],m[10]);
+    let rx=s.rx*sx,rz=s.rz*sz;
+    const x=m[12]+m[0]*s.x+m[8]*s.z,z=m[14]+m[2]*s.x+m[10]*s.z;
+    let y=m[13]+m[5]*s.bottom,top=y+s.height*m[5];
+    const bias=previous[2];
+    if(!(Math.min(0.65*rx,0.65*rz,top-y)>bias*4 && Math.min(rx,rz)*6>=Math.max(rx,rz)) ||
+      Math.abs(m[0]*m[8]+m[2]*m[10])>1e-5*sx*sz)return;
+    // Contiguous, concentric disks form a single support. Only the outer
+    // ends can receive a prop. Keep separate slots across an actual gap.
+    const disk=s.flat && Math.abs(rx-rz)<0.001*rx;
+    if(disk)for(let j=(supportCount-1)*16;j>=0;j-=16){
+      const radius=footprints[j+12];
+      if(!(radius>0) || Math.abs(radius-rx)>0.05*Math.min(radius,rx) ||
+         Math.abs(footprints[j]-x)>bias || Math.abs(footprints[j+2]-z)>bias)continue;
+      const bottom=footprints[j+1],end=bottom+footprints[j+11];
+      if(bottom>top+bias || y>end+bias)continue;
+      y=Math.min(y,bottom);
+      top=Math.max(top,end);
+      rx=rz=Math.min(rx,rz,radius);
+      footprints.copyWithin(j,j+16,supportCount*16);
+      supportCount--;
+    }
+    const h=top-y,r=Math.min(rx,rz),reach=Math.min(0.65*r,h);
+    // Break equal scores by the uploaded world position. Camera sorting
+    // must not shuffle columns in and out of the last available slot.
+    const score=Math.fround(reach*(rx+rz));
+    const px=Math.fround(x),py=Math.fround(y),pz=Math.fround(z);
+    let i=0;
+    for(;i<supportCount;i++){
+      const j=i*16;
+      const order=footprints[j+15]-score || px-footprints[j] || pz-footprints[j+2] || py-footprints[j+1];
+      if(order<0)break;
+    }
+    if(i===BOX_LIMIT)return;
+    supportCount=Math.min(BOX_LIMIT,supportCount+1);
+    const at=16*i;
+    footprints.copyWithin(at+16,at,(supportCount-1)*16);
+    const u=1/(sx*(rx+reach)),v=1/(sz*(rz+reach));
+    footprints[at]=px;
+    footprints[at+1]=py;
+    footprints[at+2]=pz;
+    footprints[at+3]=-reach;
+    footprints[at+4]=m[0]*u;footprints[at+6]=m[2]*u;
+    footprints[at+7]=s.flat?(r/(r+reach))**2:0;
+    footprints[at+8]=m[8]*v;footprints[at+10]=m[10]*v;
+    footprints[at+11]=s.flat?h:0;
+    footprints[at+12]=disk?rx:0;
+    footprints[at+15]=score;
+  }
   function collect(cmd,o,g,world,rgba,instances){
     if(!instances){
-      if(!mirror)return;
       if(ids.has(o)){
         if(waterLevel!=null && ids.get(o)+1===optics[0] && cmd.count)waterDrawn=true;
         return;
       }
+      if(!water && previous[3]>0)support(cmd,o,g,world);
+      if(!mirror)return;
       let under=waterLevel!=null;
       const s=under && o?.geometry?.boundingSphere;
       if(s && world){
@@ -2641,6 +2794,8 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
     if(water || panorama)updateExterior(background,matrix,environment);
     waterDrawn=false;
     boxes[0]=boxes[1]=boxes[2]=0;
+    supportCount=0;
+    remaining=240000;
     next.fill(0);
     ids.clear();
     count=0;
@@ -2871,6 +3026,11 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
   function encode(encoder,projection) {
     // Visibility and instance poses can change after illumination settles.
     // Only publish the active prefix, including a transition to zero.
+    const take=Math.min(BOX_LIMIT-boxes[0],supportCount);
+    if(take){
+      boxes.set(footprints.subarray(0,take*16),4+boxes[0]*16);
+      boxes[0]+=take;
+    }
     const length=4+boxes[0]*16;
     for(let i=0;i<length;i++)if(boxes[i]!==lastBoxes[i]){
       device.queue.writeBuffer(buffer,boxOffset,boxes,0,length);
@@ -2878,6 +3038,8 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
       boxUploads++;
       break;
     }
+    // A second encode (e.g. transparency) sees the same candidates.
+    boxes[0]-=take;
     const relight=dirty||lampDirty;
     if(!relight && (samples>=budget || !count)){encodeViews(encoder,false,projection);return;}
     const accumulate=samples<budget;
@@ -2968,7 +3130,7 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
         size:[ATLAS,ATLAS],usage:16|4|1}),ATLAS*ATLAS*8).createView();
       return [{binding:12,resource:{buffer}},...(mirror?.allocate(remember)??[]),...(water?[{binding:16,resource:flux}]:[])];
     },
-    get diagnostics(){return {charts:count,samples,budget:buffer?budget:0,frames,uploads,boxCount:boxes[0],boxUploads,bytes:buffer?this.bytes:0,
+    get diagnostics(){return {charts:count,samples,budget:buffer?budget:0,frames,uploads,boxCount:boxes[0],boxUploads,supportCount,supportScans,bytes:buffer?this.bytes:0,
       probes:buffer&&count?64:0,reflectionLobes:samples?384:0,pointPatches:patchCount,beamUpdates,sunUpdates,waterFrames,wakeCount,mirror:mirror?.stats??null};},
   };
 }
