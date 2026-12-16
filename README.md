@@ -203,17 +203,18 @@ or occlusion maps skip the fit. Polished metal props also sample across
 reflected panel edges with one extra ray where the reflection overlaps
 a seam. Neither effect adds a render pass.
 
-In dry rooms with a mirror and a polished metal prop, Studio also
-captures nearby objects in a 128×64×128 grid. A curved metal surface
-can reflect its own folds, other props and the trim around a window.
-Perspective views sample up to 20 cells along a reflected ray. The
-middle of a long ray can miss objects. Thin features can blur together,
-and the grid approximates color from the material, sky and sun.
+In dry rooms with a polished metal prop, Studio captures nearby objects
+in a 128×64×128 grid. A curved metal surface can reflect its own folds,
+other props and the trim around a window even if the floor and walls
+are matte. Perspective views sample up to 20 cells along a reflected ray.
+The middle of a long ray can miss objects. Thin features can blur
+together, and the grid approximates color from the material, sky and sun.
 
 The grid and its scratch buffer cost 8 MiB and one sampled texture
-binding. Each selected draw uses three projections. Camera movement and
-finish changes reuse the grid. Rooms with insufficient texture slots
-keep their panel and floor reflections.
+binding. Without a glossy plane, the grid uses a 64 KiB depth attachment
+and skips the 512×512 mirror pass. Each selected draw uses three
+projections. Camera movement and finish changes reuse the grid. Rooms
+with insufficient texture slots keep their panel and floor reflections.
 
 When a prop moves or changes color and at least 4,096 vertex references
 remain stationary, Studio can save the stationary coverage in another

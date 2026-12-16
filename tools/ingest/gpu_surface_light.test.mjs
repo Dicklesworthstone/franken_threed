@@ -66,7 +66,7 @@ test('a BackSide room with six emissive boxes retains all faces under the bounde
   assert.equal(owner.diagnostics.charts,0);
 });
 
-test('only polished rigid props in dry mirror rooms opt into the local reflection volume',()=>{
+test('polished rigid props in dry rooms can use the grid independently of a planar mirror',()=>{
   const {scene,floor,wall}=interior(THREE);
   const prop=new THREE.Mesh(new THREE.SphereGeometry(),new THREE.MeshStandardMaterial({roughness:0.2}));
   scene.add(prop);
@@ -88,7 +88,15 @@ test('only polished rigid props in dry mirror rooms opt into the local reflectio
   assert.equal(roomCandidate(scene).volume,undefined);
   prop.material.roughness=0.2;
   floor.material.roughness=0.6;
+  const matte=roomCandidate(scene);
+  assert.deepEqual(matte,{glossy:false,volume:true});
+  const local=createSurfaceLight({},matte);
+  assert.deepEqual(local.layouts.map(e=>e.binding),[12,14,16]);
+  assert.equal(local.bytes-createSurfaceLight({}).bytes,8*128*64*128+4*128*128);
+  assert.equal(roomCandidate(scene,null,{maxBufferSize:4194303}).volume,undefined);
+  prop.material.transparent=true;
   assert.equal(roomCandidate(scene).volume,undefined);
+  prop.material.transparent=false;
   floor.material.roughness=0.1;
   wall.name='water';wall.material.transparent=true;wall.material.opacity=0.4;
   assert.equal(roomCandidate(scene).volume,undefined);
@@ -876,7 +884,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       rankedCamera.position.set(0,1,2);
       area.orthographic=reflected.diagnostics.mirror.volumeFrames;
       const localOut=device.createBuffer({size:32,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC});
-      const localShader=device.createShaderModule({code:reflected.fragment(0)+\`
+      const localTest=\`
         @group(0) @binding(0) var<storage,read_write> sample_out:array<vec4f,2>;
         @compute @workgroup_size(1) fn local_test(){
           let x=vec3f(0,0.5,-1.6);
@@ -884,7 +892,8 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
           sample_out[0]=nearby_prop(x,n,n,1.4,0.01);
           let rgb=surface_light(-1,x,n,n,vec3f(1),1,0.1,vec3f(1),vec3f(0),0);
           sample_out[1]=vec4f(rgb,nearby_prop(x,n,n,0.2,0.01).a);
-        }\`});
+        }\`;
+      const localShader=device.createShaderModule({code:reflected.fragment(0)+localTest});
       const localPipe=device.createComputePipeline({layout:'auto',compute:{module:localShader,entryPoint:'local_test'}});
       const localGroup=device.createBindGroup({layout:localPipe.getBindGroupLayout(0),entries:[
         {binding:0,resource:{buffer:localOut}},...propEntries]});
@@ -1000,6 +1009,46 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       device.queue.submit([packed.finish()]);
       area.packed=reflected.diagnostics.mirror;
       denseGpu.dispose();
+      // Without a glossy plane or shadow, only the volume wants these
+      // vertices. Exercise both the local hit and its shaded consumer.
+      const matte=createSurfaceLight(device,{volume:true});
+      const matteEntries=matte.allocate(r=>{resources.push(r);return r;});
+      const matteShader=device.createShaderModule({code:matte.fragment(0)+localTest});
+      const mattePipe=device.createComputePipeline({layout:'auto',compute:{module:matteShader,entryPoint:'local_test'}});
+      const matteGroup=device.createBindGroup({layout:mattePipe.getBindGroupLayout(0),entries:[
+        {binding:0,resource:{buffer:localOut}},...matteEntries]});
+      const ambient={type:'ambient',color:[1,1,1],intensity:5};
+      const projection=rankedCamera.projectionMatrix.elements;
+      // Hold the progressive indirect light constant across color checks.
+      matte.update(scene.children,[ambient],null);
+      for(let i=0;i<96 && matte.diagnostics.samples<matte.diagnostics.budget;i++){
+        const enc=device.createCommandEncoder();
+        matte.encode(enc);
+        device.queue.submit([enc.finish()]);
+      }
+      area.matte=[];
+      async function matteHit(color,eye=[0,1,2],clip=projection){
+        matte.update(scene.children,[ambient],eye);
+        if(color)matte.collect({count:3,first:0,vertexBuffers:[vbo]},still,layout,still.matrixWorld.elements,color);
+        const enc=device.createCommandEncoder();
+        matte.encode(enc,clip);
+        const pass=enc.beginComputePass();
+        pass.setPipeline(mattePipe);pass.setBindGroup(0,matteGroup);pass.dispatchWorkgroups(1);pass.end();
+        enc.copyBufferToBuffer(localOut,0,read,0,32);
+        device.queue.submit([enc.finish()]);
+        await read.mapAsync(GPUMapMode.READ);
+        const {frames,volumeFrames,volumeDraws}=matte.diagnostics.mirror;
+        area.matte.push([frames,volumeFrames,volumeDraws,...new Float32Array(read.getMappedRange(),0,8)]);
+        read.unmap();
+      }
+      const blueTint=[0,0,1,1];
+      await matteHit(blueTint);
+      await matteHit(blueTint,[1,1,2]);
+      await matteHit(null);
+      await matteHit([1,0,0,1]);
+      await matteHit(blueTint,undefined,new T.Matrix4().elements);
+      await matteHit(blueTint);
+      await matteHit(blueTint,null);
       fixtureGpu.dispose();
       localOut.destroy();
       ranked.dispose();
@@ -1464,6 +1513,12 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
     assert.deepEqual(litBase.hit,tint.hit);
     assert.deepEqual(repaint.hit,both.hit);
     assert.equal(noBack.hit[3],0);
+    const [matteBlue,matteTurn,emptyRoom,matteRed,ortho,backInView,hidden]=a.matte;
+    assert.deepEqual(a.matte.map(m=>m.slice(0,3)),[[0,1,1],[0,1,0],[0,1,0],[0,2,1],[0,2,0],[0,3,1],[0,3,0]]);
+    assert.ok(matteBlue[5]>0 && matteRed[3]>0 && matteBlue[9]>matteRed[9] && matteBlue[7]<matteRed[7]);
+    assert.deepEqual(matteTurn.slice(3),matteBlue.slice(3));
+    assert.deepEqual(backInView.slice(3),matteBlue.slice(3));
+    for(const row of [emptyRoom,ortho,hidden])assert.equal(row[6],0);
     assert.deepEqual(result.waves.map(r=>r.frames),[1,1,2,2,2]);
     const [start,paused,moving]=result.waves;
     assert.equal(new Set(start.layers.map(layer=>layer[1])).size,4,'distinct focal planes');

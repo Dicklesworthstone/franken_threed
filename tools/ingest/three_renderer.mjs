@@ -2319,7 +2319,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
               const g = object.geometry, size = g.index?.count ?? g.attributes.position?.count;
               if (g.type === 'PlaneGeometry' || !(size > 36 && size + propVertices <= 240000)) return false;
               if (profile === undefined) profile = roomCandidate(scene);
-              if (!profile?.glossy && !profile?.propShadows) return false;
+              if (!profile?.glossy && !profile?.volume && !profile?.propShadows) return false;
               propCount++; propVertices += size;
               return true;
             } : null,

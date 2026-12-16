@@ -1073,8 +1073,8 @@ fn pool_view(rgb:vec3f,eye:vec4f,x:vec3f,pixel:vec2f) -> vec3f {
 function fragment(group,mirror,glazing,water,shadows,volume) {
   return /* wgsl */ `
 @group(${group}) @binding(12) var<storage,read> room: Room;
-${mirror?`@group(${group}) @binding(13) var mirror_map:texture_2d<f32>;
-@group(${group}) @binding(14) var mirror_sampler:sampler;`:""}
+${mirror?`@group(${group}) @binding(13) var mirror_map:texture_2d<f32>;`:""}
+${mirror||volume?`@group(${group}) @binding(14) var mirror_sampler:sampler;`:""}
 ${common}
 ${volume?`
 @group(${group}) @binding(16) var nearby:texture_3d<f32>;
@@ -1862,16 +1862,20 @@ function createPropViews(device,glossy,shadows,layoutCode,baseBytes,water,volume
     if(glossy){
       texture=make('rgba16float',8,16|4|1);
       depth=make('depth24plus',4,16);
-      entries.push({binding:13,resource:texture},{binding:14,resource:device.createSampler({magFilter:'linear',minFilter:'linear'})});
-      if(volume){
-        scratch=remember(device.createBuffer({label:'F3D prop coverage',size:volumeBytes,usage:128|8|4}),volumeBytes);
-        grid=remember(device.createTexture({label:'F3D local reflections',size:volumeSize,dimension:'3d',format:'rgba8unorm',usage:4|2}),volumeBytes);
-        entries.push({binding:16,resource:grid.createView()});
-      }
-      if(water){
-        wet=make('rgba16float',8,16|4|1);
-        entries.push({binding:18,resource:wet});
-      }
+      entries.push({binding:13,resource:texture});
+    }else if(volume){
+      // Rasterization needs an attachment even when only writing storage.
+      depth=remember(device.createTexture({size:[vx,vz],format:'depth24plus',usage:16}),vx*vz*4).createView();
+    }
+    if(glossy || volume)entries.push({binding:14,resource:device.createSampler({magFilter:'linear',minFilter:'linear'})});
+    if(volume){
+      scratch=remember(device.createBuffer({label:'F3D prop coverage',size:volumeBytes,usage:128|8|4}),volumeBytes);
+      grid=remember(device.createTexture({label:'F3D local reflections',size:volumeSize,dimension:'3d',format:'rgba8unorm',usage:4|2}),volumeBytes);
+      entries.push({binding:16,resource:grid.createView()});
+    }
+    if(water){
+      wet=make('rgba16float',8,16|4|1);
+      entries.push({binding:18,resource:wet});
     }
     if(shadows){
       const layer=usage=>remember(device.createTexture({size:[size,size],format:'depth24plus',usage}),size*size*4);
@@ -1911,7 +1915,9 @@ function createPropViews(device,glossy,shadows,layoutCode,baseBytes,water,volume
   function begin(eye,index,sun) {
     wetDraws=kept=0;
     words.set(eye??[0,0,0]);
-    words[3]=eye?index+1:0;
+    // eye.w is zero without reflections, negative for the grid alone
+    // and a one-based panel index only when a mirror view is available.
+    words[3]=eye?(volume && index<0?-1:index+1):0;
     cast=shadows && sun;
     draws=vertices=0;
     rebuild=false;
@@ -2023,18 +2029,20 @@ function createPropViews(device,glossy,shadows,layoutCode,baseBytes,water,volume
     // Only the mirror uses camera and finish. The grid stores incident
     // light times base color, and the sunlight pass uses geometry alone.
     const sceneChanged=changed || lastCount!==draws || tintChanged;
-    let refresh=Boolean(words[3] && (sceneChanged || relight || finishChanged));
-    if(words[3])for(let i=0;!refresh && i<VIEW_WORDS;i++)refresh=words[i]!==prev[i];
+    let refresh=words[3]>0 && (sceneChanged || relight || finishChanged);
+    if(words[3]>0)for(let i=0;!refresh && i<VIEW_WORDS;i++)refresh=words[i]!==prev[i];
     rebuild ||= !wasCasting || daylight || lastCount!==draws;
     const redraw=casting && (changed || rebuild);
-    const active=volume && perspective;
+    const active=volume && Boolean(perspective);
     const baseChanged=membershipChanged || daylight || !volumeValid || lastCount!==draws;
     const fill=active && (sceneChanged || !volumeValid || daylight);
-    volumeValid=Boolean(active);
-    if(refresh || redraw || words[3]!==prev[3]){
+    // Publish projection changes that enable or disable grid sampling
+    // even when there is no mirror or directional light to redraw.
+    if(refresh || redraw || fill || active!==volumeValid || words[3]!==prev[3]){
       device.queue.writeBuffer(buffer,baseBytes,words,0,end);
       prev.set(words);
     }
+    volumeValid=active;
     wasCasting=casting;
     changed=false;
     lastCount=draws;
@@ -2124,7 +2132,7 @@ function createPropViews(device,glossy,shadows,layoutCode,baseBytes,water,volume
     pass.end();
   }
   return {begin,collect,encode,allocate,dropCache,get cacheBytes(){return fixedVolume?volumeBytes:0;},
-    bytes:size*size*((glossy?12:0)+(shadows?8:0)+(water?8:0))+(volume?2*volumeBytes:0),
+    bytes:size*size*((glossy?12:0)+(shadows?8:0)+(water?8:0))+(volume?2*volumeBytes+(glossy?0:vx*vz*4):0),
     get stats(){return {frames,draws,vertices,size,shadowFrames,fixedFrames,shadowDraws,shadowVertices,
       ...(volume?{volumeFrames,volumeDraws,volumeVertices,volumeReuses}:{}),...(water?{wetFrames,wetDraws}:{})};}};
 }
@@ -2601,7 +2609,7 @@ export function roomCandidate(root,background=root.background,limits) {
   let polished=false;
   const textures=limits?.maxSampledTexturesPerShaderStage??16;
   let fits=textures>=16 && (limits?.maxTextureDimension3D??128)>=128 &&
-    (limits?.maxStorageBufferBindingSize??volumeBytes)>=volumeBytes;
+    (limits?.maxStorageBufferBindingSize??volumeBytes)>=volumeBytes && (limits?.maxBufferSize??volumeBytes)>=volumeBytes;
   function crowded(m){
     if(!m?.isMeshPhysicalMaterial)return false;
     let slots=7;
@@ -2634,7 +2642,7 @@ export function roomCandidate(root,background=root.background,limits) {
   const image=panoramaSource(background);
   const detail=image?.width>=SKY_DETAIL && image.height>=SKY_DETAIL/2;
   return count>=2 && ordinary<=LIMIT && faces<=LIT_LIMIT ? {glossy:glossy||water,
-    ...(fits && polished && glossy && !water?{volume:true}:{}),
+    ...(fits && polished && !water?{volume:true}:{}),
     ...(image && !water?{panorama:true}:{}),
     ...(maps.size>4?{mapCount:maps.size}:{}),
     ...(detail?{detailedSky:true}:{}),
@@ -2820,8 +2828,8 @@ export function createSurfaceLight(device,{glossy=false,glazing=false,water=fals
   const layoutCode=`const ROOM_PANELS=${capacity}u; const ROOM_CELLS=${cells}u; const ROOM_SKY_WORDS=${skyWords}u;
 const ROOM_IMAGE_WORDS=${mapCapacity*MAP_WORDS}u;
 const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
-  volume=volume && glossy && !water;
-  const mirror=glossy||propShadows?createPropViews(device,glossy,propShadows,layoutCode,baseBytes,water,volume):null;
+  volume=volume && !water;
+  const mirror=glossy||volume||propShadows?createPropViews(device,glossy,propShadows,layoutCode,baseBytes,water,volume):null;
   const optics=new Float32Array(4+6*WAKES), uploaded=optics.slice();
   const boxOffset=BYTES+optics.byteLength;
   const boxes=new Float32Array(4+16*BOX_LIMIT), lastBoxes=boxes.slice();
@@ -3226,7 +3234,7 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
     budget=!next[3]?0:count<=10?768:count<=16?384:128;
     patchCount=point?pointPatches(next,count,point,patches):0;
     waterLevel=count && waterId>=0 && waterId===mirrorId && eye?.[1]>next[33+32*waterId]?next[33+32*waterId]:null;
-    mirror?.begin(eye,count?mirrorId:-1,Boolean(next[8] || next[9] || next[10]));
+    mirror?.begin(count?eye:null,mirrorId,Boolean(next[8] || next[9] || next[10]));
     [previous,next]=[next,previous];
   }
 
@@ -3396,7 +3404,8 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
     get patches(){return patchCount?patches:null;},
     collect,
     layouts:[{binding:12,visibility:2,buffer:{type:'read-only-storage',minBindingSize:bufferBytes}},
-      ...(glossy?[{binding:13,visibility:2,texture:{}},{binding:14,visibility:2,sampler:{}}]:[]),
+      ...(glossy?[{binding:13,visibility:2,texture:{}}]:[]),
+      ...(glossy||volume?[{binding:14,visibility:2,sampler:{}}]:[]),
       ...(volume?[{binding:16,visibility:2,texture:{viewDimension:'3d'}}]:[]),
       ...(propShadows?[{binding:15,visibility:2,texture:{sampleType:'depth'}},
         {binding:17,visibility:2,sampler:{type:'comparison'}}]:[]),
