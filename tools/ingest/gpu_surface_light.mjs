@@ -37,6 +37,7 @@ struct Room {
   panelAxes: array<vec4f,384>,
   optics: vec4f, // water chart + 1, time, moving shadow enabled, focal depth
   waves: array<vec4f,${WAKES}>, // impact point, time and radius in surface coordinates
+  drift: array<vec2f,${WAKES}>, // horizontal velocities in the same coordinates per second
   boxCount: vec4f, boxes: array<ContactBox,${BOX_LIMIT}>,
   // Projected, tinted intervals. One dummy entry for rooms without glazing.
   columns: array<vec2u>,
@@ -509,24 +510,53 @@ fn water_slope(st:vec2f,k:vec2f,amplitude:f32,phase:f32) -> vec2f {
   let angle=dot(st,k)-sqrt(9.81*length(k))*room.optics.y+phase;
   return normalize(k)*(amplitude*cos(angle));
 }
-fn water_normal(p:Panel,uv:vec2f) -> vec3f {
-  let st=uv*vec2f(p.u.w,p.v.w)*(5.0/max(p.u.w,p.v.w));
-  var slope=water_slope(st,vec2f(3,1),0.068,1.1)+water_slope(st,vec2f(-1,4),0.055,0.3)
-    +water_slope(st,vec2f(7,-6),0.057,4.3)+water_slope(st,vec2f(5,11),0.043,1.5)
-    +water_slope(st,vec2f(18,6),0.034,2.2)+water_slope(st,vec2f(-11,21),0.025,5.6);
+// xy is the slope shared with the caustic pass, z is aerated coverage.
+fn wake_at(st:vec2f) -> vec3f {
+  var wake=vec3f(0);
   for(var i=0u;i<${WAKES}u;i++){
     let pulse=room.waves[i];
     let age=room.optics.y-pulse.z;
     if(pulse.w<=0.0 || age<0.0 || age>=1.25){continue;}
     let delta=st-pulse.xy;
+    // Bound both the ring and the two shoulders before projecting into the
+    // wake frame. Their maximum reach is radius + travel + 1.28*span + 0.38.
+    let reach=1.71*pulse.w+0.92*age+1.12;
+    if(dot(delta,delta)>reach*reach){continue;}
     let r=length(delta);
     let front=r-pulse.w-age*0.92;
+    let rise=smoothstep(0.0,0.08,age);
+    let velocity=room.drift[i];
+    let speed=length(velocity);
+    let drive=smoothstep(0.45,2.4,speed)*smoothstep(0.035,0.28,pulse.w);
     if(abs(front)<0.55){
-      let envelope=(1.0-smoothstep(0.0,1.25,age))*smoothstep(0.0,0.08,age)*exp(-16.0*front*front);
-      slope+=delta/max(r,0.001)*(0.14*envelope*sin(front*19.0));
+      let envelope=(1.0-smoothstep(0.0,1.25,age))*rise*exp(-16.0*front*front);
+      wake+=vec3f(delta/max(r,0.001)*(0.14*envelope*sin(front*19.0)*(1.0-0.65*drive)),0);
     }
+    if(drive==0.0 || age>=0.48){continue;}
+    // Each moving contact sheds two oblique crests. Leave each pair in
+    // its original heading when the prop turns or reverses.
+    let heading=velocity/speed;
+    let axis=vec2f(-heading.y,heading.x);
+    let along=dot(delta,heading);
+    let across=dot(delta,axis);
+    let span=0.18+0.55*pulse.w+0.065*min(speed,6.0);
+    let gap=abs(across)-pulse.w-0.92*age+0.28*along;
+    if(abs(along)>=span || abs(gap)>=0.38){continue;}
+    let weight=drive*rise*(1.0-smoothstep(0.2,0.48,age))*(1.0-smoothstep(0.0,span,abs(along)));
+    let crest=weight*exp(-32.0*gap*gap);
+    let outward=sign(across)*axis+0.28*heading;
+    let air=crest*smoothstep(1.1,3.0,speed)*(1.0-smoothstep(0.02,0.16,abs(gap)));
+    wake+=vec3f(outward*(0.19*crest*sin(gap*17.0)),air);
   }
-  return normalize(p.n.xyz*sign(p.n.y)-p.u.xyz*slope.x-p.v.xyz*slope.y);
+  return wake;
+}
+fn water_surface(p:Panel,uv:vec2f) -> vec4f {
+  let st=uv*vec2f(p.u.w,p.v.w)*(5.0/max(p.u.w,p.v.w));
+  let wake=wake_at(st);
+  let slope=water_slope(st,vec2f(3,1),0.068,1.1)+water_slope(st,vec2f(-1,4),0.055,0.3)
+    +water_slope(st,vec2f(7,-6),0.057,4.3)+water_slope(st,vec2f(5,11),0.043,1.5)
+    +water_slope(st,vec2f(18,6),0.034,2.2)+water_slope(st,vec2f(-11,21),0.025,5.6)+wake.xy;
+  return vec4f(normalize(p.n.xyz*sign(p.n.y)-p.u.xyz*slope.x-p.v.xyz*slope.y),saturate(wake.z));
 }
 fn water_path(n:vec3f) -> vec3f {
   let ray=refract(-room.sun.xyz,n,0.75019);
@@ -560,7 +590,7 @@ struct Focus { @builtin(position) clip:vec4f, @location(0) source:vec2f, @locati
   let row=id/${STRIP}u;
   let i=clamp(id%${STRIP}u,1u,${STRIP-2}u)-1u;
   let uv=vec2f(f32(i/2u),f32(row+(i&1u)))/${WATER_GRID}.0;
-  let n=water_normal(p,2.0*uv-1.0);
+  let n=water_surface(p,2.0*uv-1.0).xyz;
   var offset:vec3f;
   if(layer==3u){
     let r=reflect(-room.sun.xyz,n);
@@ -615,6 +645,20 @@ var<private> water_reflection:f32;
 // Captured before discard. Project each frequency onto both pixel axes so
 // a long grazing footprint can still resolve waves across its short axis.
 var<private> water_pixel:mat2x3f;
+// Four corners of one patch in water space. Fade toward the mean before
+// the holes shrink below a pixel, including across a foreshortened crest.
+fn foam_patch(uv:vec2f,width:f32) -> f32 {
+  if(width>=1.0){return 0.5;}
+  let tile=vec2u(vec2i(floor(uv)));
+  let u=vec4u(tile.x)+vec4u(0,1,0,1);
+  let v=vec4u(tile.y)+vec4u(0,0,1,1);
+  let seed=u*1597334677u+v*3812015801u;
+  let bits=(seed^(seed>>vec4u(16)))*2246822519u;
+  let values=vec4f(bits>>vec4u(8))*(1.0/16777216.0);
+  let f=smoothstep(vec2f(0),vec2f(1),fract(uv));
+  let rows=mix(values.xz,values.yw,f.x);
+  return mix(mix(rows.x,rows.y,f.y),0.5,smoothstep(0.35,1.0,width));
+}
 fn capillary(st:vec2f,pixel:mat2x2f,exposure:f32) -> vec3f {
   let kx=vec4f(62,-46,9,113);
   let ky=vec4f(33,94,-72,-38);
@@ -1007,7 +1051,7 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
   var planar=vec4f(0);
   var tint=vec3f(1);
   var reflectedN=n;
-  ${water?"var waterFace=false; var reflectedPath=1e8; var sparkleN=n; var subpixel=0.0;":""}
+  ${water?"var waterFace=false; var reflectedPath=1e8; var sparkleN=n; var subpixel=0.0; var froth=0.0;":""}
   var contact=1.0;
   if(id<0){
     indirect=grid_light(origin,n,v,rough);
@@ -1026,7 +1070,8 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
       let size=vec2f(p.u.w,p.v.w);
       let scale=5.0/max(size.x,size.y);
       let st=uv*size*scale;
-      let swell=water_normal(p,uv);
+      let surface=water_surface(p,uv);
+      let swell=surface.xyz;
       let axes=mat2x3f(p.u.xyz,p.v.xyz);
       let slope=swell*axes;
       let gap=max(vec2f(0),1.0-abs(uv))*size*scale;
@@ -1036,7 +1081,16 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
       let rim=smoothstep(0.0,0.07,min(gap.x,gap.y));
       // Shelter fine ripples on the lee side of the dominant travelling wave.
       let windward=smoothstep(-0.1,0.1,dot(slope,normalize(vec2f(3,1))));
-      let fine=capillary(st+0.21*slope,transpose(axes)*water_pixel*scale,rim*mix(0.48,1.24,windward));
+      let pixel=transpose(axes)*water_pixel*scale;
+      let fine=capillary(st+0.21*slope,pixel,rim*mix(0.48,1.24,windward));
+      if(surface.w>0.0 && side>0.0){
+        let width=max(length(pixel[0]),length(pixel[1]));
+        let parcel=st+0.12*slope;
+        let clump=foam_patch(parcel*9.0,width*9.0);
+        let pores=foam_patch(parcel*45.0,width*45.0);
+        let coverage=saturate(0.5*surface.w+0.65*clump+0.85*pores-0.73);
+        froth=rim*sqrt(surface.w)*coverage;
+      }
       subpixel=fine.z;
       let detail=axes*fine.xy;
       let wave=mix(up,swell,rim);
@@ -1168,12 +1222,17 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
       return mix(through,reflected,fresnel);
     }
     let variance=0.00022+subpixel+finish*finish*finish*finish;
-    var glints=surface_sun(origin,sparkleN)*water_gloss(sparkleN,v,room.sun.xyz,variance);
+    let solar=surface_sun(origin,sparkleN);
+    var glints=solar*water_gloss(sparkleN,v,room.sun.xyz,variance);
+    var foamLight=room.sky.rgb+solar*0.31830989;
     let delta=room.lamp.xyz-origin;
     if(delta.y>0.0 && any(room.lampColor.rgb>vec3f(0))){
-      glints+=lamp_flux(origin,sparkleN)*water_gloss(sparkleN,v,normalize(delta),variance+0.0016);
+      let lamp=lamp_flux(origin,sparkleN);
+      glints+=lamp*water_gloss(sparkleN,v,normalize(delta),variance+0.0016);
+      foamLight+=lamp*0.31830989;
     }
-    return mix(through,reflected,fresnel)+glints;
+    water_reflection=max(fresnel,froth);
+    return mix(mix(through,reflected,fresnel)+glints,foamLight*vec3f(0.82,0.92,0.96),froth);
   }`:""}
   let grazing=1.0-clamp(dot(v,n),0.0,1.0);
   let F=mix(f0,max(f0,vec3f(1.0-finish)),grazing*grazing*grazing*grazing*grazing);
@@ -1748,7 +1807,7 @@ export function createSurfaceLight(device,{glossy=false,glazing=false,water=fals
   const BYTES=IMAGE_OFFSET+MAPS*MAP_BYTES+PATCHES*48+GRID**3*12*16+cells*16;
   const layoutCode=`const ROOM_PANELS=${capacity}u; const ROOM_CELLS=${cells}u;\n`;
   const mirror=glossy||propShadows?createPropViews(device,glossy,propShadows,layoutCode,baseBytes,water):null;
-  const optics=new Float32Array(4+4*WAKES), uploaded=optics.slice();
+  const optics=new Float32Array(4+6*WAKES), uploaded=optics.slice();
   const boxOffset=BYTES+optics.byteLength;
   const boxes=new Float32Array(4+16*BOX_LIMIT), lastBoxes=boxes.slice();
   const bufferBytes=boxOffset+boxes.byteLength+(glazing?SUN_BYTES:16);
@@ -1791,16 +1850,25 @@ export function createSurfaceLight(device,{glossy=false,glazing=false,water=fals
       // Object3D id. A preparation retry must not emit a second impulse.
       const key=o.id??o;
       const last=contacts.get(key);
-      if(last && t>=last.t && t-last.t<0.5){
+      if(last && t>=last.observed && t-last.t<0.5){
         last.seen=stepId;
+        // Sample less often than we observe. A paused pose edit between
+        // samples resets the anchor, while a repeated view does nothing.
+        const paused=t===last.observed;
+        if(paused && last.x===u && last.z===v && last.height===y)continue;
+        last.observed=t; last.x=u; last.z=v; last.height=y;
         const step=Math.hypot(u-last.u,v-last.v,y-last.y);
-        if(t-last.t<0.12 || step<Math.max(0.08*r,0.01*size))continue;
-        if(step<size*0.3){
+        if(!paused && step<size*0.3){
+          if(t-last.t<0.12 || step<Math.max(0.08*r,0.01*size))continue;
           const radius=Math.sqrt(Math.max(0,r*r-y*y))*scale;
-          optics.set([u*scale,v*scale,t,radius],4+4*(wakeCount++%WAKES));
+          const slot=wakeCount++%WAKES;
+          const rate=scale/(t-last.t);
+          optics.set([u*scale,v*scale,t,radius],4+4*slot);
+          optics[4+4*WAKES+2*slot]=(u-last.u)*rate;
+          optics[5+4*WAKES+2*slot]=(v-last.v)*rate;
         }
       }
-      contacts.set(key,{u,v,y,t,seen:stepId});
+      contacts.set(key,{u,v,y,t,seen:stepId,observed:t,x:u,z:v,height:y});
     }
     for(const [key,c] of contacts)if(c.seen!==stepId)contacts.delete(key);
   }
@@ -1916,7 +1984,14 @@ export function createSurfaceLight(device,{glossy=false,glazing=false,water=fals
     if(ids.size<2){ids.clear();count=0;}
     if(!count)waterId=-1;
     const waveTime=waterId<0?0:Math.fround(time??performance.now()*0.001);
-    if(waterSource!==surface || optics[0]!==waterId+1 || waveTime<optics[1]){
+    // Contact positions and velocities belong to the original surface frame.
+    // Repositioning or resizing the pool must not propel a stationary prop.
+    let moved=false;
+    if(waterId>=0){
+      const at=32+32*waterId;
+      for(let j=at;j<at+12;j++)if(previous[j]!==next[j]){moved=true;break;}
+    }
+    if(moved || waterSource!==surface || optics[0]!==waterId+1 || waveTime<optics[1]){
       optics.fill(0);
       contacts.clear();
       waterSource=surface;

@@ -173,7 +173,13 @@ The default studio path gives the largest qualifying plane the mirrored
 view. It bends reflected and transmitted rays with the same travelling
 waves and projects sunlight onto a 512×512 caustic texture. A moving prop
 whose bounding sphere crosses the surface can leave a spreading wake.
-`waterFrames` counts caustic passes and `wakeCount` counts emitted ripples.
+Slow or vertical motion sends out rings. Faster horizontal motion also
+sheds two angled crests with patches of foam. The last four impulses
+retain their original directions through turns. This uses the prop’s
+bounding sphere and speed relative to the pool size, so an irregular hull
+can leave a wider wake than its outline suggests. Moving or resizing the
+pool clears the wake history. `waterFrames` counts caustic passes and
+`wakeCount` counts emitted ripples.
 The bottom depth is estimated from the nearest horizontal panel beneath
 the center. Flat, intact Three.js grids up to 262,144 cells can share a
 single chart. Custom water shaders keep their own shading.

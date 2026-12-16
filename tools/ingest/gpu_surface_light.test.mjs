@@ -279,6 +279,18 @@ test('only moving water contacts start waves, never camera changes, pauses or te
   assert.equal(wakes(1.6,1.2),3);
   surface.rotation.x=-Math.PI/2;
   assert.equal(wakes(1.8,1.1),3);
+  surface.position.x=0.5;
+  assert.equal(wakes(2,1.1),3);
+  surface.scale.x=1.25;
+  assert.equal(wakes(2.2,1.1),3);
+  assert.equal(wakes(2.2,0.1),3);
+  assert.equal(wakes(2.4,0.1),3,'a paused edit cannot launch a wake on resume');
+  assert.equal(wakes(2.45,2.5),3);
+  assert.equal(wakes(2.6,2.5),3,'teleport resets the contact between samples');
+  assert.equal(wakes(1,1.3),3,'rewinding invalidates contact history');
+  assert.equal(wakes(1.05,1.3),3);
+  assert.equal(wakes(1.05,1.6),3);
+  assert.equal(wakes(1.25,1.6),3,'pausing between emissions also resets the anchor');
 });
 
 test('grout classification follows the published texture and repeat mode',()=>{
@@ -511,7 +523,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       const prop=new T.Mesh(new T.BufferGeometry(),wall.material);
       prop.geometry.setAttribute('position',new T.BufferAttribute(vertices,3));
       const layout={layouts:[{arrayStride:12,attributes:[{shaderLocation:0,offset:0,format:'float32x3'}]}]};
-      const read=device.createBuffer({size:256,usage:GPUBufferUsage.MAP_READ|GPUBufferUsage.COPY_DST});
+      const read=device.createBuffer({size:288,usage:GPUBufferUsage.MAP_READ|GPUBufferUsage.COPY_DST});
       async function reflection(x){
         reflected.update(scene.children,[sun],[x,1,2]);
         reflected.collect({count:3,first:0,vertexBuffers:[vbo]},prop,layout,prop.matrixWorld.elements,[1,1,1,1]);
@@ -574,9 +586,9 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       // Exercise the production optical functions with fixed rays. In an
       // open pool there is no window upstream of the sun field.
       pool.name='Water';
-      const out=device.createBuffer({size:256,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC});
+      const out=device.createBuffer({size:288,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC});
       const code=wet.fragment(0)+\`
-        @group(0) @binding(0) var<storage,read_write> samples:array<vec4f,16>;
+        @group(0) @binding(0) var<storage,read_write> samples:array<vec4f,18>;
         @compute @workgroup_size(1) fn probe(){
           let id=i32(room.optics.x)-1;
           let p=room.panels[id];
@@ -587,7 +599,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
           samples[2]=vec4f(water_column(vec3f(1),vec3f(4,0.5,0),vec3f(4,0.5,1),0.5),1);
           samples[3]=vec4f(wet_interval(p,vec3f(0,2,0),vec3f(0,-2,0)),
                            wet_interval(p,vec3f(-6,0.5,0),vec3f(6,0.5,0)));
-          let n=-water_normal(p,vec2f(0));
+          let n=-water_surface(p,vec2f(0)).xyz;
           let tangent=normalize(cross(n,vec3f(1,0,0)));
           var color=surface_light(id,p.center.xyz,-p.n.xyz,n,vec3f(1),0,0.1,vec3f(0.02),vec3f(0),1);
           let normalF=water_reflection;
@@ -626,13 +638,27 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
           samples[13]=vec4f(tiny,water_gloss(-under,-under,-under,0.00022+tiny.z));
           samples[14]=vec4f(wide,water_gloss(-under,-under,-under,0.00022+wide.z));
           samples[15]=vec4f(across,along.z);
+          // The lifetime counter keeps advancing across rewinds. Only one
+          // contact is live here, but it rotates through the four slots.
+          var slot=0u;
+          for(var i=1u;i<4u;i++){if(room.waves[i].w>0.0){slot=i;}}
+          let pulse=room.waves[slot];
+          let axis=vec2f(p.u.x,p.v.x);
+          let side=vec2f(p.u.z,p.v.z);
+          let shoulder=pulse.xy+side*(pulse.w+0.92*0.1+0.28*0.2);
+          let left=wake_at(shoulder-0.2*axis);
+          let right=wake_at(shoulder+0.2*axis);
+          samples[16]=vec4f(left.z,right.z,dot(room.drift[slot],axis),dot(room.drift[slot],side));
+          samples[17]=vec4f(wake_at(pulse.xy+side*(pulse.w+0.15)),foam_patch(st,1.0));
         }\`;
-      const pipeline=await device.createComputePipelineAsync({layout:'auto',compute:{
-        module:device.createShaderModule({code}),entryPoint:'probe'}});
+      const module=device.createShaderModule({code});
+      const errors=(await module.getCompilationInfo()).messages.filter(m=>m.type==='error');
+      if(errors.length)throw new Error(errors.map(m=>m.lineNum+' '+m.message).join('; '));
+      const pipeline=await device.createComputePipelineAsync({layout:'auto',compute:{module,entryPoint:'probe'}});
       const group=device.createBindGroup({layout:pipeline.getBindGroupLayout(0),
         entries:[{binding:0,resource:{buffer:out}},...wetBindings]});
-      async function underwater(propZ,blockX,blockY){
-        wet.update(scene.children,[sun],[0,0.5,2],null,3);
+      async function underwater(propZ,blockX,blockY,time=3){
+        wet.update(scene.children,[sun],[0,0.5,2],null,time);
         if(propZ!==undefined){
           if(blockX!==undefined){
             prop.rotation.x=-Math.PI/2;
@@ -688,10 +714,24 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       for(const [x,y] of [[2.97,2],[3.25,2],[1.875,0.85],[2.1,0.85]]){
         blockers.push((await underwater(0,x,y))[48]);
       }
+      const ball=new T.Mesh(new T.SphereGeometry(0.24),floor.material);
+      ball.geometry.computeBoundingSphere();
+      scene.add(ball);
+      async function trail(dx,dy=0){
+        ball.position.set(0,1,0);
+        scene.updateMatrixWorld();
+        const sample=async t=>(await underwater(undefined,undefined,undefined,t)).slice(64);
+        await sample(1);
+        ball.position.set(dx,1+dy,0);
+        scene.updateMatrixWorld();
+        await sample(1.2);
+        return [await sample(1.3),await sample(1.3),await sample(2.6)];
+      }
+      const trails=[await trail(0.36),await trail(-0.36),await trail(0,0.1),await trail(0.05)];
       out.destroy();
       for(const r of [...resources,read,vbo])r.destroy();
       return {lit,off,blocked,settled,moved,turn,edit,split,red,blue,stale,green,dark,transmitted,mirror,shafts,cohort,area,
-        waves,clearPool,shelfPool,coveredPool,bentPane,straightPane,oblique,blockers,nearMirror,farMirror,blackBed,noBed,uncapturedErrors};
+        waves,clearPool,shelfPool,coveredPool,bentPane,straightPane,oblique,blockers,trails,nearMirror,farMirror,blackBed,noBed,uncapturedErrors};
     })()`);
     console.log(JSON.stringify({adapter:chrome.adapterInfo,...result}));
     const {lit,off,blocked,settled,moved,turn,edit}=result;
@@ -793,5 +833,14 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
     assert.ok(Math.abs(wide-energy)<1e-8 && Math.abs(along-wide)<1e-8,'unresolved bands transfer their slope variance');
     // Elongate only along U. The (9,-72) band remains resolved across V.
     assert.ok(across>0 && across<wide && Math.abs(ay/ax+8)<1e-4);
+    for(const [active,paused,expired] of result.trails){
+      assert.deepEqual(active,paused,'a second view at the same instant leaves the wake alone');
+      assert.deepEqual(expired.slice(4),[0,0,0,0.5],'no residual slope or foam, subpixel pores average out');
+      assert.ok(Math.hypot(...active.slice(4,6))>0.01,'all moving contacts radiate waves');
+    }
+    const [forward,reverse,vertical,slow]=result.trails.map(row=>row[0]);
+    assert.ok(forward[0]>0.5 && forward[1]<0.2 && reverse[1]>0.5 && reverse[0]<0.2,'crest follows heading');
+    assert.ok(Math.abs(forward[2]-3)<1e-5 && Math.abs(reverse[2]+3)<1e-5 && forward[3]===0);
+    for(const row of [slow,vertical])assert.deepEqual([row[0],row[1],row[6]],[0,0,0]);
   }finally{await chrome.close();}
 });
