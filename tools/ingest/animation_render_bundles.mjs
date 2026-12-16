@@ -43,7 +43,7 @@ function compatible(a, b) {
 
 /** Execute one already-selected physical command/run. Used by the backend's
  * observable draw operation and the direct path, with identical GPU bindings. */
-export function encodeAnimationDrawCommand(encoder, command, {bindGroup, lightGroup, stride, instancing}, index, instances = 1) {
+export function encodeAnimationDrawCommand(encoder, command, {bindGroup, lightGroup, stride, instancing}, index, instances = 1, previous = null) {
   if (command.nodeProgram) return encodeAnimationNodeDraw(encoder, command);
   const {record, first, count, pipeline} = command;
   if (command.program) {
@@ -63,13 +63,19 @@ export function encodeAnimationDrawCommand(encoder, command, {bindGroup, lightGr
     return 1;
   }
   const native = command.instanceCount != null;
-  encoder.setPipeline(pipeline);
-  encoder.setBindGroup(0, native ? command.instanceBindGroup : bindGroup,
-    instancing && !native ? [] : [index * stride]);
+  const prior = previous && previous.pipeline === pipeline ? previous.record : null;
+  if (!prior) encoder.setPipeline(pipeline);
+  // Only the storage arena selects its row through firstInstance. Dynamic
+  // uniform offsets and native instance bindings must follow each command.
+  if (!prior || !instancing || native || previous.instanceCount != null)
+    encoder.setBindGroup(0, native ? command.instanceBindGroup : bindGroup,
+      instancing && !native ? [] : [index * stride]);
   for (let slot = 0; slot < command.vertexBuffers.length; slot++) encoder.setVertexBuffer(slot, command.vertexBuffers[slot]);
   if (record.surfaceBuffer) encoder.setVertexBuffer(1, record.surfaceBuffer);
-  if (record.textureGroup) encoder.setBindGroup(1, record.textureGroup);
-  if (record.lit) encoder.setBindGroup(record.textureGroup ? 2 : 1, lightGroup);
+  if (record.textureGroup && record.textureGroup !== prior?.textureGroup)
+    encoder.setBindGroup(1, record.textureGroup);
+  if (record.lit && (!prior?.lit || !!record.textureGroup !== !!prior.textureGroup))
+    encoder.setBindGroup(record.textureGroup ? 2 : 1, lightGroup);
   if (command.cullIndirect) {
     if (command.indexBuffer) {
       encoder.setIndexBuffer(command.indexBuffer, command.indexFormat);
@@ -86,11 +92,11 @@ export function encodeAnimationDrawCommand(encoder, command, {bindGroup, lightGr
   return 1;
 }
 
-/** Fully bind every draw/run, including after bundles clear pass state. Physical
- * instancing decisions and original arena indices are independent of inspection. */
+/** State never crosses a span, executeBundles, or an observed draw. Only
+ * adjacent fixed commands share bindings from the same arena and light group. */
 export function encodeAnimationDraws(encoder, commands, length, parameters) {
   const {instancing, start = 0, operations = null, onlyCullIndirect = false} = parameters;
-  let calls = 0;
+  let calls = 0, previous = null;
   const end = start + length;
   for (let i = start; i < end;) {
     const command = commands[i];
@@ -101,9 +107,13 @@ export function encodeAnimationDraws(encoder, commands, length, parameters) {
     let instances = 1;
     if (!command.nodeProgram && !command.program && !command.cullIndirect && instancing && command.instanceCount == null && !blended(command.record))
       while (i + instances < end && compatible(command, commands[i + instances])) instances++;
-    calls += operations && command.source
-      ? operations.backend.draw(operations.backend._drawObject(commands, i, instances, parameters), encoder, command, parameters, i, instances)
-      : encodeAnimationDrawCommand(encoder, command, parameters, i, instances);
+    if (operations && command.source && !operations.canEncodeDirectly?.()) {
+      calls += operations.backend.draw(operations.backend._drawObject(commands, i, instances, parameters), encoder, command, parameters, i, instances);
+      previous = null;
+    } else {
+      calls += encodeAnimationDrawCommand(encoder, command, parameters, i, instances, previous);
+      previous = command.nodeProgram || command.program ? null : command;
+    }
     i += instances;
   }
   return calls;

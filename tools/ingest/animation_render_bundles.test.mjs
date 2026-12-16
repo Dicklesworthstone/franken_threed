@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {createAnimationRenderBundleCache, encodeAnimationDraws} from './animation_render_bundles.mjs';
+import {createThreeBackendOperations} from './three_backend_operations.mjs';
 
 // Models bundle isolation and records actual host encoding calls. It is NOT a
 // native GPU implementation or shader/pixel oracle.
 export function bundleDevice() {
-  const device = {encoders: [], calls: 0};
+  const device = {encoders: [], calls: 0, pipelines: 0, bindings: []};
   function encoder(target) {
     let pipeline, index = null;
     const groups = new Map(), vertices = new Map();
@@ -16,8 +17,11 @@ export function bundleDevice() {
       target.draws.push({pipeline, groups: new Map(groups), vertices: new Map(vertices), index, indexed, args});
     }
     return {
-      setPipeline(value) { pipeline = value; },
-      setBindGroup(slot, group, offsets = []) { groups.set(slot, {group, offsets: [...offsets]}); },
+      setPipeline(value) { device.pipelines++; pipeline = value; },
+      setBindGroup(slot, group, offsets = []) {
+        device.bindings.push(slot);
+        groups.set(slot, {group, offsets: [...offsets]});
+      },
       setVertexBuffer(slot, buffer) { vertices.set(slot, buffer); },
       setIndexBuffer(buffer, format) { index = {buffer, format}; },
       draw(...args) { draw(false, args); }, drawIndexed(...args) { draw(true, args); },
@@ -44,6 +48,71 @@ const draw = (overrides = {}) => ({pipeline: {}, first: 0, count: 3,
   record: {surfaceBuffer: null, textureGroup: null, lit: false, alphaMode: 'OPAQUE'}, ...overrides});
 const parameters = () => ({format: 'rgba8unorm', depthFormat: 'depth32float', sampleCount: 1,
   bindGroup: {}, stride: 256, instancing: false});
+
+for (const instancing of [false, true])
+test(`only unchanged fixed state is shared within a span (instancing=${instancing})`, () => {
+  const device = bundleDevice(), pass = device.pass(), lightGroup = {}, pipeline = {}, textureGroup = {};
+  const config = {...parameters(), lightGroup, instancing};
+  const record = {lit: true, textureGroup};
+  const commands = [draw({pipeline, record}), draw({pipeline, record}),
+    draw({pipeline, record: {lit: true, textureGroup: {}}}), draw({record})];
+  const cache = createAnimationRenderBundleCache(device, config);
+  for (const bundled of [false, true]) {
+    device.bindings.length = device.pipelines = 0;
+    const calls = bundled ? cache.execute(pass, commands, 4, lightGroup) : encodeAnimationDraws(pass, commands, 4, config);
+    assert.equal(calls, 4);
+    assert.equal(device.pipelines, 2);
+    assert.deepEqual(device.bindings, instancing ? [0,1,2,1,0,1,2] : [0,1,2,0,0,1,0,1,2]);
+    for (const [i, actual] of pass.record.draws.slice(-4).entries()) {
+      assert.equal(actual.pipeline, commands[i].pipeline);
+      assert.equal(actual.vertices.get(0), commands[i].vertexBuffers[0]);
+      assert.equal(actual.groups.get(1).group, commands[i].record.textureGroup);
+      assert.equal(actual.groups.get(2).group, lightGroup);
+      assert.deepEqual(actual.groups.get(0).offsets, instancing ? [] : [256 * i]);
+      assert.equal(actual.args[3], instancing ? i : 0);
+    }
+  }
+});
+
+test('native offsets, texture slot changes and program draws interrupt fixed binding reuse', () => {
+  const device = bundleDevice(), pass = device.pass(), pipeline = {}, config = {...parameters(), instancing: true, lightGroup: {}};
+  const fixed = draw({pipeline, record: {lit: true, textureGroup: {}}});
+  const native = draw({pipeline, record: {lit: true}, instanceCount: 2, instanceBindGroup: {}});
+  const program = draw({pipeline, program: {group: {}, offset: 512}, instanceCount: 1});
+  const commands = [fixed, native, native, fixed, program, fixed];
+  assert.equal(encodeAnimationDraws(pass, commands, commands.length, config), 6);
+  const actual = pass.record.draws;
+  for (const i of [1,2]) {
+    assert.equal(actual[i].groups.get(0).group, native.instanceBindGroup);
+    assert.deepEqual(actual[i].groups.get(0).offsets, [i * 256]);
+    assert.equal(actual[i].groups.get(1).group, config.lightGroup);
+  }
+  assert.equal(actual[4].groups.get(0).group, program.program.group);
+  for (const i of [0,3,5]) {
+    assert.equal(actual[i].groups.get(0).group, config.bindGroup);
+    assert.equal(actual[i].groups.get(1).group, fixed.record.textureGroup);
+    assert.equal(actual[i].groups.get(2).group, config.lightGroup);
+  }
+});
+
+test('late draw observers can clear pass state without contaminating the next draw', () => {
+  const device = bundleDevice(), pass = device.pass(), pipeline = {};
+  const backend = createThreeBackendOperations({info: {frame: 1}, inspector: {}});
+  const config = {...parameters(), operations: backend._capture({})};
+  const commands = [0,1,2,3].map(object => draw({pipeline, source: {object}}));
+  const original = backend.draw, observed = [];
+  backend.draw = function (object, encoder, ...args) {
+    observed.push(object.object);
+    const calls = original.call(this, object, encoder, ...args);
+    encoder.executeBundles([]);
+    if (object.object === 1) this.draw = original;
+    return calls;
+  };
+  assert.equal(encodeAnimationDraws(pass, commands, 4, config), 4);
+  assert.deepEqual(observed, [0,1]);
+  assert.equal(device.pipelines, 3);
+  assert.deepEqual(pass.record.draws.map(d => d.groups.get(0).offsets), [[0],[256],[512],[768]]);
+});
 
 test('reuses structural commands without capturing changing buffer contents or versions', () => {
   const device = bundleDevice(), cache = createAnimationRenderBundleCache(device, parameters()),

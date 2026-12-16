@@ -134,21 +134,18 @@ export const nativeInspectorTimelineScenarios = {
           `Frame ${record.id}: Timeline must describe the actual kernel, bindings and dispatch`);
         const draws = calls('draw'), directDraw = draws.find(call => call.target.object === direct);
         const build = record.id === 1 ? 1 : 0;
-        // Native keeps the existing whole-pass bundle cache, so warm replay
-        // also retains the ordinary mesh. Timeline must expose physical work.
-        if (build || !native) {
-          check(directDraw?.target.material === directMaterial && directDraw.target.geometry === directGeometry,
-            `Frame ${record.id}: Timeline draw identities must be the actual source objects`);
-          check(directDraw.details.object === direct.name && directDraw.details.material === directMaterial.name &&
-            directDraw.details.geometry === directGeometry.name && directDraw.details.triangles === 1,
+        // The ordinary mesh stays outside the BundleGroup even on warm replay.
+        check(directDraw?.target.material === directMaterial && directDraw.target.geometry === directGeometry,
+          `Frame ${record.id}: Timeline draw identities must be the actual source objects`);
+        check(directDraw.details.object === direct.name && directDraw.details.material === directMaterial.name &&
+          directDraw.details.geometry === directGeometry.name && directDraw.details.triangles === 1,
           `Frame ${record.id}: Timeline must retain the captured direct draw range and labels`);
-        }
         check(calls('beginBundle').length === build && calls('finishBundle').length === build,
           `Frame ${record.id}: warm bundle replay must not create another bundle`);
-        check(draws.length === (native ? 2 * build : 1 + build) &&
+        check(draws.length === 1 + build &&
           draws.filter(call => call.target.object === bundled).length === build,
-          `Frame ${record.id}: warm bundle replay must not fabricate draw calls`);
-        check(record.triangles === (build ? 3 : native ? 0 : 1), 'Timeline triangles must describe recorded draws');
+          `Frame ${record.id}: unexpected draws ${draws.map(call => call.target.object.name).join(', ')}`);
+        check(record.triangles === (build ? 3 : 1), 'Timeline triangles must describe recorded draws');
       }
       const actual = new Uint32Array(await renderer.getArrayBufferAsync(values));
       check(actual.length === count, 'Timeline compute must preserve storage layout');
