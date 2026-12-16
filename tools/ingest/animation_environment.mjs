@@ -90,6 +90,16 @@ export function planAnimationEnvironment({
         (pass.kind === 0 && (1 - a2) * sin2 <= (Math.SQRT2 - 1) * a2))) {
       pass.useGrid = true;
       pass.samples = grid ** 2;
+    } else if (grid && pass.kind === 0 && pass.level > 0) {
+      // At V=N, the angular spacing sqrt(1/(count*pdf)) of a GGX
+      // direction is 2*sqrt(pi/count)*alpha/(1-(1-alpha²)*xi.y).
+      // Switch at the geometric mean of the two available texel pitches,
+      // before consecutive footprints leave a gap wider than one texel.
+      // Each direction still costs one lookup, even in the sparse tail.
+      const pitch = Math.PI * Math.min(1 / Math.sqrt(panoramaHeight * grid), 2 / panoramaHeight);
+      const start = (1 - 2 * Math.sqrt(Math.PI * a2 / samples) / pitch) / (1 - a2);
+      // Keep at least the median GGX cone on the source at high resolution.
+      pass.tailStart = Math.max(0.5, start);
     }
     if (pass.kind !== 3) textureBytes += pass.width ** 2 * 8;
     sampleWork += pass.width * (pass.height ?? pass.width) * pass.samples;
@@ -117,7 +127,7 @@ export function planAnimationEnvironment({
  * weights. Radiance convolution keeps its original normal-incidence sampling.
  */
 export const ANIMATION_ENVIRONMENT_WGSL = /* wgsl */ `
-struct FilterInfo { face: u32, kind: u32, count: u32, size: u32, roughness: f32, grid: u32, pad1: u32, pad2: u32 }
+struct FilterInfo { face: u32, kind: u32, count: u32, size: u32, roughness: f32, grid: u32, tailStart: f32, tailRows: u32 }
 @group(0) @binding(0) var<uniform> info: FilterInfo;
 @group(0) @binding(1) var input_sampler: sampler;
 // SOURCE_DECLARATION
@@ -148,7 +158,7 @@ fn half_vector(xi: vec2<f32>, roughness: f32) -> vec3<f32> {
   let sine=sqrt(max(0.0,1.0-cosine*cosine)); let phi=2.0*PI*xi.x;
   return vec3<f32>(cos(phi)*sine,sin(phi)*sine,cosine);
 }
-fn radiance(d: vec3<f32>) -> vec3<f32> {
+fn radiance(d: vec3<f32>, radius: f32) -> vec3<f32> {
   // SOURCE_SAMPLE
 }
 // Heitz's visible-GGX projected-disk sampling, specialized to view.y == 0.
@@ -199,7 +209,7 @@ fn integrate_dfg(nv: f32, roughness: f32) -> vec2<f32> {
   if(info.kind==2u){return vec4<f32>(integrate_dfg(uv.y,uv.x),0.0,1.0);}
   let n=cube_direction(info.face,uv);
   // PANORAMA_PASSES
-  if(info.kind==0u&&info.roughness==0.0){return vec4<f32>(radiance(n),1.0);}
+  if(info.kind==0u&&info.roughness==0.0){return vec4<f32>(radiance(n,0.0),1.0);}
   let frame=basis(n);var sum=vec3<f32>(0.0);var weight=0.0;
   for(var i=0u;i<info.count;i++) {
     let xi=sequence(i,info.count);var l=vec3<f32>(0.0);var w=1.0;
@@ -209,7 +219,7 @@ fn integrate_dfg(nv: f32, roughness: f32) -> vec2<f32> {
     }else{
       let h=frame*half_vector(xi,info.roughness);l=reflect(-n,h);w=max(dot(n,l),0.0);
     }
-    if(w>0.0){sum+=radiance(l)*w;weight+=w;}
+    if(w>0.0){sum+=radiance(l,xi.y)*w;weight+=w;}
   }
   return vec4<f32>(sum/max(weight,0.000001),1.0);
 }
@@ -217,8 +227,9 @@ fn integrate_dfg(nv: f32, roughness: f32) -> vec2<f32> {
 // A tiny HDR emitter can be missed or counted hundreds of times too brightly
 // by a hemisphere that rotates with the normal. Distribute radiance between
 // fixed directions using separable tents. The sampler wraps longitude and
-// interpolates pairs at their weighted centers. Sharp GGX keeps the original source.
+// interpolates pairs at their weighted centers. The sharp GGX core keeps the original source.
 const PANORAMA_FILTER = /* wgsl */ `
+@group(0) @binding(3) var sky_cells: texture_2d<f32>;
 fn panorama_cell(cell: vec2<u32>) -> vec4<f32> {
   let size=vec2<f32>(textureDimensions(input_texture,0));
   let pitch=size.y/f32(info.grid);
@@ -284,7 +295,13 @@ export function animationEnvironmentShader(cube = false) {
     "// SOURCE_SAMPLE",
     cube
       ? "return textureSampleLevel(input_texture,input_sampler,d,0.0).rgb;"
-      : "let uv=vec2<f32>(atan2(d.z,d.x)/(2.0*PI)+0.5,acos(clamp(d.y,-1.0,1.0))/PI);\n  return textureSampleLevel(input_texture,input_sampler,uv,0.0).rgb;",
+      : `let uv=vec2<f32>(atan2(d.z,d.x)/(2.0*PI)+0.5,acos(clamp(d.y,-1.0,1.0))/PI);
+  if(info.tailRows>0u && radius>=info.tailStart){
+    let extent=vec2u(2u*info.tailRows,info.tailRows);
+    let cell=vec2u(vec2f(fract(uv.x),uv.y)*vec2f(extent));
+    return textureLoad(sky_cells,min(cell,extent-1u),0).rgb;
+  }
+  return textureSampleLevel(input_texture,input_sampler,uv,0.0).rgb;`,
   );
 }
 /** source is a caller-owned fixed linear HDR texture. Filtering uses its base
@@ -446,6 +463,7 @@ export async function createGpuAnimationEnvironment(device, source, options = {}
             visibility: 2,
             texture: { sampleType: "float", viewDimension: cube ? "cube" : "2d" },
           },
+          ...(!cube ? [{ binding: 3, visibility: 2, texture: { sampleType: "float" } }] : []),
         ],
       });
       const module = device.createShaderModule({
@@ -491,6 +509,10 @@ export async function createGpuAnimationEnvironment(device, source, options = {}
         view.setUint32(at + 12, p.width, true);
         view.setFloat32(at + 16, p.roughness, true);
         view.setUint32(at + 20, p.kind === 3 || p.useGrid ? plan.grid : 0, true);
+        if (p.tailStart !== undefined) {
+          view.setFloat32(at + 24, p.tailStart, true);
+          view.setUint32(at + 28, plan.grid, true);
+        }
       }
       device.queue.writeBuffer(parameters, 0, bytes);
       sampler = device.createSampler({
@@ -511,16 +533,20 @@ export async function createGpuAnimationEnvironment(device, source, options = {}
         baseArrayLayer: 0,
         arrayLayerCount: cube ? 6 : 1,
       });
-      const bind = (textureView) => device.createBindGroup({
+      const bind = (textureView, cells = inputView) => device.createBindGroup({
         layout,
         entries: [
           { binding: 0, resource: { buffer: parameters, size: 32 } },
           { binding: 1, resource: inputSampler },
           { binding: 2, resource: textureView },
+          ...(!cube ? [{ binding: 3, resource: cells }] : []),
         ],
       });
       const group = bind(inputView);
-      const gridGroup = plan.grid ? bind(lut.createView()) : group;
+      // Both passes writing the LUT must bind only the original input.
+      const cells = plan.grid ? lut.createView() : null;
+      const gridGroup = cells ? bind(cells) : group;
+      const tailGroup = cells ? bind(inputView, cells) : group;
       const encoder = device.createCommandEncoder({ label: "Animation IBL preparation" });
       for (const [i, p] of plan.passes.entries()) {
         const target = [specular, diffuse, lut, lut][p.kind].createView({
@@ -537,7 +563,7 @@ export async function createGpuAnimationEnvironment(device, source, options = {}
         });
         pass.setPipeline(pipeline);
         if (p.kind === 3) pass.setViewport(0, 0, p.width, p.height, 0, 1);
-        pass.setBindGroup(0, p.useGrid ? gridGroup : group, [i * plan.stride]);
+        pass.setBindGroup(0, p.useGrid ? gridGroup : p.tailStart !== undefined ? tailGroup : group, [i * plan.stride]);
         pass.draw(3);
         pass.end();
       }

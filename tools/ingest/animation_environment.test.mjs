@@ -180,6 +180,13 @@ test("panorama reduction budgets partial cells and shares the LUT with resolved 
   for (const [i, p] of plan.passes.entries()) {
     const [, , group, [offset]] = binds[i];
     const integrated = p.kind === 1 || (p.kind === 0 && p.level >= 2);
+    const tail = p.kind === 0 && p.level === 1;
+    assert.equal(bytes.getUint32(offset + 28, true), tail ? plan.grid : 0);
+    assert.equal(group.entries[3].resource.texture, tail ? env.brdfView.texture : source);
+    if (tail) {
+      assert.ok(p.tailStart >= 0.5 && p.tailStart < 1);
+      assert.equal(bytes.getFloat32(offset + 24, true), Math.fround(p.tailStart));
+    }
     assert.equal(bytes.getUint32(offset + 20, true), integrated || p.kind === 3 ? 32 : 0);
     assert.equal(group.entries[2].resource.texture, integrated ? env.brdfView.texture : source);
     assert.equal(targets[i][1].colorAttachments[0].view.texture, g.textures[Math.min(2, p.kind)]);
@@ -196,6 +203,60 @@ test("panorama grid rounds up to antipodal pairs or retains the original hemisph
   assert.equal(p.passes.find(p => p.kind === 0 && p.level === 1).samples, 1025);
   assert.equal(planAnimationEnvironment({ panoramaHeight: 256, lutSize: 63 }).grid, 0);
   assert.equal(planAnimationEnvironment({ panoramaHeight: 32 }).grid, 0);
+  for (const panoramaHeight of [0, 32])
+    assert.ok(planAnimationEnvironment({ panoramaHeight }).passes.every(p => p.tailStart === undefined));
+});
+
+if (process.env.F3D_SURFACE_GPU === "1") test("a tiny HDR sun keeps its bright center without isolated glossy reflections", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { launchChromeWebGpuSession } = await import("../../tests/e2e/webgpu_renderer/chrome_gpu_verify.mjs");
+  const source = name => readFileSync(new URL(name, import.meta.url), "utf8");
+  const url = code => "data:text/javascript;base64," + Buffer.from(code).toString("base64");
+  const filter = source("./animation_environment.mjs").replace("./gpu_device_loss.mjs", url(source("./gpu_device_loss.mjs")));
+  const chrome = await launchChromeWebGpuSession({ requireHardware: true });
+  try {
+    const result = await chrome.evaluate(`(async()=>{
+      const {createGpuAnimationEnvironment}=await import("${url(filter)}");
+      const {device:d,uncapturedErrors}=await window.__f3dGpuVerify.ensureDevice();
+      const src=d.createTexture({format:"rgba16float",size:[1024,512],usage:6});
+      // Red is a 2x2 light of radiance 16384 centered on +X. Green is a constant 0.5.
+      const pixels=new Uint16Array(1024*512*4);
+      for(let i=1;i<pixels.length;i+=4)pixels[i]=0x3800;
+      for(let y=255;y<257;y++)for(let x=511;x<513;x++)pixels[(y*1024+x)*4]=0x7400;
+      d.queue.writeTexture({texture:src},pixels,{bytesPerRow:8192},[1024,512]);
+      const env=await createGpuAnimationEnvironment(d,src);
+      const module=d.createShaderModule({code:\`
+        @group(0) @binding(0) var sky:texture_cube<f32>;
+        @group(0) @binding(1) var s:sampler;
+        @group(0) @binding(2) var<storage,read_write> samples:array<vec2f>;
+        @compute @workgroup_size(8,8) fn main(@builtin(global_invocation_id) id:vec3u){
+          let p=(vec2f(id.xy)+0.5)/32.0-1.0;
+          samples[id.x+id.y*64]=textureSampleLevel(sky,s,vec3f(1,-p.y,-p.x),1).rg;
+        }\`});
+      const pipe=d.createComputePipeline({layout:"auto",compute:{module,entryPoint:"main"}});
+      const dst=d.createBuffer({size:32768,usage:132}),read=d.createBuffer({size:32768,usage:9});
+      const group=d.createBindGroup({layout:pipe.getBindGroupLayout(0),entries:[
+        {binding:0,resource:env.specularView},{binding:1,resource:env.sampler},{binding:2,resource:{buffer:dst}}]});
+      const enc=d.createCommandEncoder(),pass=enc.beginComputePass();
+      pass.setPipeline(pipe);pass.setBindGroup(0,group);pass.dispatchWorkgroups(8,8);pass.end();
+      enc.copyBufferToBuffer(dst,0,read,0,32768);d.queue.submit([enc.finish()]);
+      await read.mapAsync(GPUMapMode.READ);
+      const data=new Float32Array(read.getMappedRange());
+      let peak=0,far=0,greenError=0,energy=0;
+      for(let i=0;i<4096;i++){
+        peak=Math.max(peak,data[i*2]);energy+=data[i*2];
+        greenError=Math.max(greenError,Math.abs(data[i*2+1]-0.5));
+        if(Math.hypot((i%64+0.5)/32-1,((i>>6)+0.5)/32-1)>=0.25)far=Math.max(far,data[i*2]);
+      }
+      read.unmap();read.destroy();dst.destroy();src.destroy();env.dispose();
+      return {peak,far,greenError,energy,uncapturedErrors};
+    })()`);
+    assert.deepEqual(result.uncapturedErrors, []);
+    assert.ok(result.peak > 200 && result.far < 1 && result.greenError < 0.001, JSON.stringify(result));
+    // A normalized GGX kernel at roughness 1/7 integrated over these
+    // 4096 directions gives a sum of 2549 for the equivalent point source.
+    assert.ok(Math.abs(result.energy / 2549 - 1) < 0.05, JSON.stringify(result));
+  } finally { await chrome.close(); }
 });
 for (const options of [
   { size: 7 },

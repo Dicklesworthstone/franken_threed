@@ -130,6 +130,13 @@ Check `renderer.info.f3d.visualPreset.sensorGlare` for activation.
 On standard materials, filtered normal maps broaden glossy reflections
 when several texels fall within a pixel.
 
+For HDR panorama lighting, the GGX filter uses the source panorama near
+the center of a sharp reflection. Where the sample directions spread
+apart, it reads the area-weighted sky grid already prepared for broad
+reflections. This reduces stray bright squares around small lights such
+as the sun. Mirror level zero, cubemaps and panoramas without a grid
+keep their original sampling.
+
 In forward studio lighting, an opaque standard material with a repeating
 color map can pick up fine relief from the texture itself. Use
 `RepeatWrapping` on both axes and more than one repeat on either axis.
