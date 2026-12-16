@@ -181,6 +181,21 @@ fn f3d_blue_noise_triangular_dither(color: vec3<f32>, frag_xy: vec2<f32>) -> vec
 const sensorGlareWgsl = /* wgsl */ `
 @group(0) @binding(3) var glare_atlas: texture_2d<f32>;
 @group(0) @binding(4) var glare_sampler: sampler;
+fn lens_detail(color:vec3f, p:vec2i) -> vec3f {
+  let last=vec2i(textureDimensions(source))-1;
+  let dx=vec2i(1,0);
+  let dy=vec2i(0,1);
+  let around=0.25*(textureLoad(source,max(p-dx,vec2i(0)),0)+textureLoad(source,min(p+dx,last),0)
+                  +textureLoad(source,max(p-dy,vec2i(0)),0)+textureLoad(source,min(p+dy,last),0));
+  if(around.a<0.9999){return color;}
+  // Roll off sharpening at silhouettes. Bound each channel too, so a
+  // bright saturated neighbour cannot put a dark fringe on a fine line.
+  let diff=color-around.rgb;
+  let y=vec3f(0.2126,0.7152,0.0722);
+  let contrast=dot(abs(diff),y)/max(0.01,dot(color+around.rgb,y));
+  let gain=0.56*(1.0-smoothstep(0.07,0.27,contrast));
+  return color+gain*clamp(diff,-0.23*color,0.23*color);
+}
 fn glare_level(uv:vec2f, origin:vec2f, size:vec2f) -> vec3f {
   // Cubic B-spline reconstruction. Pair adjacent positive weights into
   // four bilinear taps so even a one-texel glint has smooth shoulders.
@@ -209,7 +224,34 @@ fn lens_scatter(color:vec3f, xy:vec2f) -> vec3f {
             +0.21*glare_level(uv,vec2f(256,108),vec2f(32,18));
   let peak=max(color.r,max(color.g,color.b));
   let local=color*(smoothstep(0.85,2.4,peak)*min(1.0,12.0/max(peak,0.01)));
-  return color+0.075*(spread-local);
+  var result=color+0.075*(spread-local);
+  let emitter=textureLoad(glare_atlas,vec2i(383,143),0);
+  if(emitter.z>0.0){
+    // Work in sensor heights, undoing the meter's portrait transpose.
+    let center=select(emitter.xy,emitter.yx,extent.y>extent.x);
+    let scale=extent/min(extent.x,extent.y);
+    let delta=(st-center)*scale;
+    let r2=dot(delta,delta);
+    if(r2<0.16){
+      let texel=clamp(emitter.xy*vec2f(256,144),vec2f(0.5),vec2f(255.5,143.5));
+      let radiance=textureSampleLevel(glare_atlas,glare_sampler,texel/vec2f(384,144),0.0).rgb;
+      // An odd five-sided aperture makes ten opposing diffraction rays.
+      // cos(5 theta) from a direction cosine avoids polar seams and atan.
+      let r=sqrt(max(r2,1e-8));
+      let u=clamp(dot(delta,vec2f(0.99875,0.04998))/r,-1.0,1.0);
+      let blade=u*(5.0+u*u*(16.0*u*u-20.0));
+      let rays=pow(min(1.0,abs(blade)),82.0)/(1.0+950.0*r2);
+      let veil=0.24/(1.0+250.0*r2)+1.4/(1.0+4000.0*r2);
+      result+=radiance*emitter.z*(veil+0.72*rays)*(1.0-smoothstep(0.18,0.4,r));
+    }
+  }
+  if(info.mode==5u && info.lens.x>0.0 && info.contact.x!=0.0){
+    // Off-axis falloff follows the projection, including shifted lenses.
+    let ray=(st-0.5-info.lens.yz)/vec2f(info.lens.x,abs(info.contact.x));
+    let cos2=1.0/(1.0+dot(ray,ray));
+    result*=mix(0.58,1.0,cos2*cos2);
+  }
+  return result;
 }
 `;
 
@@ -333,8 +375,8 @@ export function buildAnimationOutputWgsl({
   localExposureStrength = 0.35,
 } = {}) {
   if (![0,1,4].includes(contactSamples)) fail("OPTIONS", "Expected zero, one or four contact depth samples");
-  if (typeof sensorGlare !== "boolean" || (sensorGlare && !contactSamples))
-    fail("OPTIONS", "Sensor glare requires the forward contact projection");
+  if (typeof sensorGlare !== "boolean" || (sensorGlare && !contactSamples && !autoExposure))
+    fail("OPTIONS", "Sensor glare requires metered color or the forward contact projection");
   if (!ANIMATION_DITHER_MODES.includes(dither)) {
     fail("OPTIONS", `Unknown dither mode: ${dither}`);
   }
@@ -376,6 +418,8 @@ export function buildAnimationOutputWgsl({
           "var color = input_color * (info.exposure * clamp(auto_exposure.x, 0.0625, 16.0));",
         )
     : base0;
+  if (sensorGlare) base = base.replace("color=tone_map(color);",
+    "if(info.mode==5u && info.contact.z>0.0 && alpha>=0.999){color=lens_detail(color,vec2i(position.xy));}\n  color=tone_map(color);");
   if (contactSamples) base = base.replace("color=tone_map(color);",
     "color=contact_light(vec2i(position.xy),color,alpha);\n  color=tone_map(color);");
   if (sensorGlare) base = base.replace("color=tone_map(color);",
@@ -477,7 +521,8 @@ fn f3d_sdr_shoulder(input_rgb: vec3f) -> vec3f {
       .replace(
         "output_alpha: u32 }",
         "output_alpha: u32" + (outputColorMatrix ? ", output_matrix: mat3x3<f32>" : "") +
-          (contactSamples ? ", contact: vec4f, lens: vec4f, water: mat3x4f" : "") + " }",
+          (contactSamples || sensorGlare ? ", contact: vec4f, lens: vec4f" : "") +
+          (contactSamples ? ", water: mat3x4f" : "") + " }",
       )
       .replace("// OUTPUT_GAMUT", outputColorMatrix ? "color=info.output_matrix*color;" : "")
       .replace("// OUTPUT_TRANSFER", transferChunk)
@@ -533,7 +578,7 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
     localExposure = options.localExposure === true,
     localExposureStrength = options.localExposureStrength ?? 0.35,
     signal = options.signal;
-  if (glareAtlas && (bloomWgsl || !contactSamples || !glareAtlas.view || !glareAtlas.sampler))
+  if (glareAtlas && (bloomWgsl || (!contactSamples && !autoExposure) || !glareAtlas.view || !glareAtlas.sampler))
     fail("OPTIONS", "Expected a forward glare texture and filter");
   if (options.autoExposure !== undefined && typeof options.autoExposure !== "boolean")
     fail("OPTIONS", "autoExposure must be boolean");
@@ -545,7 +590,7 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
     fail("OPTIONS", "localExposure must be boolean");
   const outputColorMatrix = animationOutputColorMatrix(options.outputColorMatrix);
   const contactOffset = outputColorMatrix ? 64 : 16;
-  const parameterBytes = contactOffset + (contactSamples ? 80 : 0);
+  const parameterBytes = contactOffset + (contactSamples ? 80 : glareAtlas ? 32 : 0);
   if (options.sourceOutput !== undefined && typeof options.sourceOutput !== 'boolean')
     fail("OPTIONS", "sourceOutput must be boolean");
   if (
@@ -826,11 +871,14 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
         data.setUint32(8, selected.inputAlpha === "premultiplied" ? 1 : 0, true);
         data.setUint32(12, alphaModes.indexOf(selected.outputAlpha), true);
         if (contactSamples) {
-          const {contactDepth: depth, contactProjection: projection} = frame;
+          const depth = frame.contactDepth;
           if (!depth || depth.sampleCount !== contactSamples || !(depth.usage & 4) || depth.dimension !== "2d" ||
               depth.depthOrArrayLayers !== 1 || depth.width !== source.width || depth.height !== source.height ||
               !depth.format?.startsWith("depth") || typeof depth.createView !== "function")
             fail("TEXTURE", "Contact depth must match the scene target");
+        }
+        if (contactSamples || glareAtlas) {
+          const projection = frame.contactProjection;
           if (projection) {
             if (!Number.isFinite(Math.fround(projection[0])) || !Number.isFinite(Math.fround(projection[1])) || projection[1] < 0)
               fail("OPTIONS", "Invalid contact depth projection");
@@ -843,7 +891,7 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
               data.setFloat32(contactOffset+16+i*4,lens,true);
             }
             const water=frame.contactWater;
-            if(water && projection[2]>0){
+            if(contactSamples && water && projection[2]>0){
               if(!(water instanceof Float32Array && water.length===12 && water.every(Number.isFinite)))
                 fail("OPTIONS","Invalid water contact projection");
               data.setFloat32(contactOffset+12,1,true);

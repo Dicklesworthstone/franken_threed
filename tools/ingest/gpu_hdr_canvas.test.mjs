@@ -298,6 +298,33 @@ for(const sampleCount of [1,4]) test(`automatic forward output samples ${sampleC
   drained(f);
 });
 
+for(const options of [{renderTarget:{depthFormat:null}},{logarithmicDepthBuffer:true}])
+test(`forward lens uses metered color without sampling ${options.renderTarget?'missing':'logarithmic'} depth`,async()=>{
+  const {f,compute}=studioFixture();
+  f.source.forwardStudio=true;
+  const owner=await make(f,{forwardExposure:true,...options});
+  const camera={isPerspectiveCamera:true,projectionMatrix:{elements:[1,0,0,0,0,2]},near:0.1,far:100};
+  try{
+    owner.render({camera});
+    assert.equal(owner.diagnostics.renderer.contactActive,false);
+    assert.equal(owner.diagnostics.renderer.sensorGlare,true);
+    const bindings=f.calls.submissions.at(-1)[0].passes.at(-1).bindings.entries.map(e=>e.binding);
+    assert.deepEqual(bindings.sort(),[0,1,2,3,4]);
+    assert.equal(compute.length,2);
+    const enabled=()=>{
+      const packet=f.calls.writes.at(-1).bytes;
+      return new DataView(packet.buffer,packet.byteOffset,packet.byteLength).getFloat32(packet.byteLength-24,true);
+    };
+    assert.equal(enabled(),1);
+    f.source.bridge={lastRenderMetadata:{hasArrayViews:true}};
+    owner.render({camera});
+    assert.equal(enabled(),0,'a split view cannot share a lens');
+    assert.equal(owner.diagnostics.renderer.sensorGlare,false);
+    await owner.whenIdle();
+  }finally{owner.dispose();}
+  drained(f);
+});
+
 test('forward exposure follows presented camera snapshots across cuts and smooth motion', async () => {
   const {f, compute} = studioFixture();
   f.source.forwardStudio = true;

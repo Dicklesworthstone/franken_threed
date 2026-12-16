@@ -843,7 +843,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       const prop=new T.Mesh(new T.BufferGeometry(),wall.material);
       prop.geometry.setAttribute('position',new T.BufferAttribute(vertices,3));
       const layout={layouts:[{arrayStride:12,attributes:[{shaderLocation:0,offset:0,format:'float32x3'}]}]};
-      const read=device.createBuffer({size:304,usage:GPUBufferUsage.MAP_READ|GPUBufferUsage.COPY_DST});
+      const read=device.createBuffer({size:320,usage:GPUBufferUsage.MAP_READ|GPUBufferUsage.COPY_DST});
       async function reflection(x){
         reflected.update(scene.children,[sun],[x,1,2],null,0,null,scene,new T.Matrix4());
         reflected.collect({count:3,first:0,vertexBuffers:[vbo]},prop,layout,prop.matrixWorld.elements,[1,1,1,1]);
@@ -1185,9 +1185,9 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       // Exercise the production optical functions with fixed rays. In an
       // open pool there is no window upstream of the sun field.
       pool.name='Water';
-      const out=device.createBuffer({size:304,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC});
+      const out=device.createBuffer({size:320,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC});
       const code=wet.fragment(0)+\`
-        @group(0) @binding(0) var<storage,read_write> samples:array<vec4f,19>;
+        @group(0) @binding(0) var<storage,read_write> samples:array<vec4f,20>;
         @compute @workgroup_size(1) fn probe(){
           if(room.exterior[0].w>0.0){
             samples[0]=vec4f(outdoor_light(vec3f(1,0,0)),1);
@@ -1203,9 +1203,12 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
             let pane=room_hit(vec3f(0,2,-1.1),dir,2.0);
             if(pane.id>=0){
               let tilt=normalize(vec3f(0.35,0,1));
-              samples[7]=vec4f(chart_response(u32(pane.id),pane.uv,tilt,-dir),
-                chart_response(u32(pane.id),pane.uv,-dir,-dir),
-                chart_response(u32(pane.id),pane.uv,tilt*vec3f(-1,1,1),-dir),1);
+              let opposite=tilt*vec3f(-1,1,1);
+              samples[7]=vec4f(chart_response(u32(pane.id),pane.uv,tilt,-dir,tilt,0.7).x,
+                chart_response(u32(pane.id),pane.uv,-dir,-dir,-dir,0.7).x,
+                chart_response(u32(pane.id),pane.uv,opposite,-dir,opposite,0.7).x,
+                chart_response(u32(pane.id),pane.uv,-dir,-dir,tilt,0.7).y-
+                chart_response(u32(pane.id),pane.uv,-dir,-dir,opposite,0.7).y);
             }
             samples[3]=vec4f(on.light.w,near.light.w,far.light.w,on.hit.t);
             pane_opacity=0.25;
@@ -1216,11 +1219,22 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
             samples[4]=vec4f(a,pane_opacity,normal.x,oblique.x);
             samples[5]=room.sky;
             samples[8]=vec4f(sky_reflection(vec3f(1,0,0),0.1),room.exterior[2].w);
+            if(pane.id>=0){
+              let point=vec3f(0,2,-2);
+              pane_opacity=0.25;
+              let sun=surface_light(pane.id,point,-dir,-room.sun.xyz,vec3f(1),0,0.05,vec3f(0.04),vec3f(0),1);
+              pane_opacity=0.25;
+              let parallel=surface_light(pane.id,point,-dir,-room.sun.xyz,vec3f(1),0,0.05,vec3f(0.04),vec3f(0),0);
+              samples[9]=vec4f(sun-parallel,1);
+            }
             return;
           }
           let id=i32(room.optics.x)-1;
           let p=room.panels[id];
           samples[18]=vec4f(water_surface(p,vec2f(0.36,-0.29)).xyz,room.boxCount.w);
+          let rim=p.center.xyz+p.u.xyz*(p.u.w+0.012);
+          samples[19]=vec4f(deck_film(rim),deck_film(rim+vec3f(0,1,0)),
+            deck_film(p.center.xyz),deck_film(rim+p.u.xyz*p.u.w));
           if(room.eye.y>p.center.y){
             let up=vec3f(0,1,0);
             if(projected_mirror()){
@@ -1418,6 +1432,14 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       scene.add(glass,strip);
       scene.updateMatrixWorld();
       const skyProbe=await underwater();
+      // The original wall at z=-3 sits directly behind the pane at -2.
+      const oldSun=sun.direction;
+      sun.direction=[0,-0.2,1];
+      area.shadedDisc=(await underwater())[36];
+      scene.remove(wall);
+      area.disc=(await underwater())[36];
+      scene.add(wall);
+      sun.direction=oldSun;
       const fromEnvironment=env=>underwater(undefined,undefined,undefined,3,undefined,undefined,undefined,env);
       area.rotated=(await fromEnvironment({map:{source:pano},intensity:2,
         rotation:[0,0,1,0,1,0,-1,0,0]})).slice(0,4);
@@ -1440,7 +1462,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       strip.material.emissiveIntensity=40;
       strip.position.x=1.5;
       scene.updateMatrixWorld();
-      area.tilt=(await underwater()).slice(28,31);
+      area.tilt=(await underwater()).slice(28,32);
       const raw=new Uint16Array(8*4*4+4).subarray(4);
       for(let i=0;i<32;i++){
         raw.set(i>=24?[0,0,0x4000,0x3c00]:i%8===0?[0x4800,0,0,0x3c00]:
@@ -1452,6 +1474,11 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       scene.backgroundIntensity=1.5;
       scene.backgroundRotation.set(0,0,0);
       area.hdr=(await underwater()).slice(0,12);
+      scene.remove(wall);
+      sun.direction=[0,-0.2,1];
+      area.hdrDisc=(await underwater())[36];
+      sun.direction=oldSun;
+      scene.add(wall);
       raw.fill(0);
       area.cpuOnly=(await underwater()).slice(0,12);
       hdr.needsUpdate=true;
@@ -1528,8 +1555,11 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
     assert.deepEqual(continued.slice(8),toward.slice(8));
     assert.equal(screened[8],0);
     const {whole,ends,coveredStrip}=result.area;
-    const [towardStrip,flat,awayFromStrip]=result.area.tilt;
+    const [towardStrip,flat,awayFromStrip,glossyDelta]=result.area.tilt;
     assert.ok(towardStrip>flat && flat===1 && flat>awayFromStrip,JSON.stringify(result.area.tilt));
+    assert.ok(glossyDelta>0,'rough reflection follows the off-axis strip even on a flat face');
+    assert.ok(result.area.disc>20,'a clear pane transmits the finite sun in perspective');
+    assert.ok(result.area.shadedDisc<1 && result.area.hdrDisc<1,'a blocker or an authored HDR sky excludes the added disc');
     assert.ok(whole[8]>ends[8] && ends[8]>0,'a center post leaves the ends of a strip visible');
     assert.equal(coveredStrip[8],0,'a broad screen covers the whole strip');
     assert.equal(result.area.clear[8],toward[8],'an off-axis box does not block the lamp');
@@ -1684,6 +1714,8 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
     assert.ok(Math.abs(raised[4]-.25)<.001);
     for(const row of [dry,removed])assert.deepEqual(row.slice(1,5),[0,0,0,0],'no stale underwater silhouette');
     assert.ok(pool.every(Number.isFinite) && roof.every(Number.isFinite));
+    assert.ok(pool[76]>0 && pool[76]<=1,'an exposed part of the rim carries a thin film');
+    assert.deepEqual(pool.slice(77),[0,0,0],'the film excludes elevated surfaces, the water and distant ground');
     assert.ok(pool[2]>roof[2]+0.001,'a solid roof blocks the underwater sun shaft');
     assert.ok(pool[4]-pool[0]<pool[6]-pool[2],'red attenuates more than blue');
     assert.deepEqual(pool.slice(8,11),[1,1,1],'a ray alongside the pool remains dry');

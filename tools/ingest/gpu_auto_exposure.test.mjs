@@ -236,36 +236,44 @@ test('forward glare spreads a bounded HDR source without coloring transparent ed
   const source=file=>readFileSync(new URL(file,import.meta.url),'utf8');
   const moduleUrl=url(source('./gpu_auto_exposure.mjs').replace('./gpu_visual_bindings.mjs',url(source('./gpu_visual_bindings.mjs'))));
   const output=buildAnimationOutputWgsl({format:'rgba8unorm',outputColorSpace:'linear',contactSamples:1,sensorGlare:true});
+  const depthless=buildAnimationOutputWgsl({format:'rgba8unorm',outputColorSpace:'linear',autoExposure:true,sensorGlare:true});
   try {
     const result=await session.evaluate(`(async()=>{
       const {createGpuAutoExposure}=await import("${moduleUrl}");
       const {device,uncapturedErrors}=await window.__f3dGpuVerify.ensureDevice();
       const meter=await createGpuAutoExposure(device,{compactMeter:true,sensorGlare:true,premultiplied:true});
-      const pipeline=await device.createRenderPipelineAsync({layout:'auto',
-        vertex:{module:device.createShaderModule({code:${JSON.stringify(output)}}),entryPoint:'vertex_main'},
-        fragment:{module:device.createShaderModule({code:${JSON.stringify(output)}}),entryPoint:'fragment_main',targets:[{format:'rgba8unorm'}]}});
+      const makePipeline=code=>{
+        const module=device.createShaderModule({code});
+        return device.createRenderPipelineAsync({layout:'auto',vertex:{module,entryPoint:'vertex_main'},
+          fragment:{module,entryPoint:'fragment_main',targets:[{format:'rgba8unorm'}]}});
+      };
+      const forward=await makePipeline(${JSON.stringify(output)});
+      const colorOnly=await makePipeline(${JSON.stringify(depthless)});
       const size=[512,288],input=device.createTexture({size,format:'rgba16float',usage:6});
       const depth=device.createTexture({size,format:'depth24plus',usage:4});
       const target=device.createTexture({size,format:'rgba8unorm',usage:17});
       const params=device.createBuffer({size:96,usage:72});
       const read=device.createBuffer({size:2064,usage:9});
-      const group=device.createBindGroup({layout:pipeline.getBindGroupLayout(0),entries:[
+      const bind=pipeline=>device.createBindGroup({layout:pipeline.getBindGroupLayout(0),entries:[
         {binding:0,resource:input.createView()},{binding:1,resource:{buffer:params}},
         {binding:3,resource:meter.glareAtlas.view},{binding:4,resource:meter.glareAtlas.sampler},
-        {binding:7,resource:depth.createView()}]});
-      async function sample(active,alpha){
+        pipeline===forward?{binding:7,resource:depth.createView()}:{binding:2,resource:{buffer:meter.stateBuffer}}]});
+      const withDepth=bind(forward),withoutDepth=bind(colorOnly);
+      async function sample(active,alpha,centers=null,pipeline=forward){
         const data=new Uint16Array(512*288*4);
         for(let i=0;i<512*288;i++){
-          const x=i%512;
-          if(x>=256){data[4*i]=0x5000;data[4*i+1]=0x4800;} // 32, 8
-          data[4*i+3]=x>=256?alpha:x===253?0x3800:0x3c00;
+          const x=i%512,y=Math.floor(i/512);
+          const lit=centers===null?x>=256:
+            y>=141 && y<147 && centers.some(c=>x>=c-3 && x<c+3);
+          if(lit){data[4*i]=centers?0x5c00:0x5000;data[4*i+1]=centers?0x5800:0x4800;}
+          data[4*i+3]=lit?alpha:x===253?0x3800:0x3c00;
         }
         device.queue.writeTexture({texture:input},data,{bytesPerRow:4096},size);
         device.queue.writeBuffer(params,0,new Uint32Array([0x3f800000,0,1,1,0,0,active?0x3f800000:0,0]));
         const enc=device.createCommandEncoder();
         meter.dispatchTexture(enc,input,{reset:true,glareEnabled:active});
         const pass=enc.beginRenderPass({colorAttachments:[{view:target.createView(),loadOp:'clear',storeOp:'store'}]});
-        pass.setPipeline(pipeline);pass.setBindGroup(0,group);pass.draw(3);pass.end();
+        pass.setPipeline(pipeline);pass.setBindGroup(0,pipeline===forward?withDepth:withoutDepth);pass.draw(3);pass.end();
         enc.copyTextureToBuffer({texture:target,origin:[0,144]},{buffer:read,bytesPerRow:2048},[512,1]);
         enc.copyBufferToBuffer(meter.stateBuffer,0,read,2048,16);
         device.queue.submit([enc.finish()]);await read.mapAsync(1);
@@ -273,11 +281,20 @@ test('forward glare spreads a bounded HDR source without coloring transparent ed
         const pixels=[32,250,253,255].map(x=>Array.from(new Uint8Array(range,4*x,4)));
         const shoulder=[240,244,248,250,252,254,255].map(x=>new Uint8Array(range)[4*x]);
         const exposure=new Float32Array(range,2048,1)[0];
-        read.unmap();return {pixels,exposure,shoulder};
+        const wings=[200,256,312].map(x=>new Uint8Array(range)[4*x]);
+        read.unmap();return {pixels,exposure,shoulder,wings};
       }
       const on=await sample(true,0x3c00),off=await sample(false,0x3c00),hidden=await sample(true,0);
+      // A compact source crossing a workgroup corner. Probe beyond all
+      // four pyramid levels, first to its right and then to its left.
+      const left=await sample(true,0x3c00,[160]);
+      const right=await sample(true,0x3c00,[352]);
+      const closed=await sample(true,0x3c00,[]);
+      const twin=await sample(true,0x3c00,[160,352]);
+      const transparent=await sample(true,0,[160]);
+      const noDepth=await sample(true,0x3c00,[160],colorOnly);
       meter.dispose();for(const value of [input,depth,target,params,read])value.destroy();
-      return {on,off,hidden,uncapturedErrors};
+      return {on,off,hidden,left,right,closed,twin,transparent,noDepth,uncapturedErrors};
     })()`);
     assert.deepEqual(result.uncapturedErrors,[]);
     const {on,off,hidden}=result;
@@ -291,6 +308,12 @@ test('forward glare spreads a bounded HDR source without coloring transparent ed
     assert.ok(Math.abs(inner[0]-4*inner[1])<=3 && inner[2]===0);
     assert.deepEqual(hidden.pixels,off.pixels);
     assert.deepEqual(off.pixels[3],far);
+    assert.ok(result.left.wings[0]>12 && result.left.wings[2]===0,JSON.stringify(result.left));
+    assert.ok(result.right.wings[2]>12 && result.right.wings[0]===0,JSON.stringify(result.right));
+    assert.deepEqual(result.noDepth,result.left,'the lens does not depend on a depth attachment');
+    for(const sample of [result.closed,result.twin,result.transparent]){
+      assert.deepEqual(sample.wings,[0,0,0],'no stale, midpoint or transparent source');
+    }
   }finally{await session.close();}
 });
 

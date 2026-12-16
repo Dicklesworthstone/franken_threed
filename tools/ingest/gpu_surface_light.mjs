@@ -851,6 +851,27 @@ fn foam_patch(uv:vec2f,width:f32) -> f32 {
   let rows=mix(values.xz,values.yw,f.x);
   return mix(mix(rows.x,rows.y,f.y),0.5,smoothstep(0.35,1.0,width));
 }
+// Anchor the broken film in basin space, independent of deck UV seams.
+fn deck_film(x:vec3f) -> f32 {
+  if(room.optics.x<=0.0){return 0.0;}
+  let pool=room.panels[u32(room.optics.x)-1u];
+  let size=vec2f(pool.u.w,pool.v.w);
+  let scale=4.0/min(size.x,size.y);
+  let height=(x.y-pool.center.y)*scale;
+  if(height<0.0 || height>0.24){return 0.0;}
+  let st=panel_uv(pool,x)*size*scale;
+  let edge=abs(st)-size*scale;
+  if(all(edge<vec2f(0))){return 0.0;}
+  let distance=length(max(vec2f(0),edge));
+  if(distance>=1.85){return 0.0;}
+  let width=max(length(water_pixel[0]),length(water_pixel[1]))*scale;
+  let patches=foam_patch(st*2.1,width*2.1);
+  let beads=foam_patch(st*9.7,width*9.7);
+  let drops=foam_patch(st*43.0,width*43.0);
+  let coverage=0.45*patches+0.31*beads+0.24*drops+0.18*exp(-5.0*distance);
+  let falloff=(1.0-smoothstep(0.25,1.85,distance))*(1.0-smoothstep(0.06,0.24,height));
+  return falloff*smoothstep(0.34,0.61,coverage);
+}
 fn capillary(st:vec2f,pixel:mat2x2f,exposure:f32) -> vec3f {
   let kx=vec4f(62,-46,9,113);
   let ky=vec4f(33,94,-72,-38);
@@ -1201,9 +1222,9 @@ fn chart_moment(i:u32) -> vec4f {
   }
   return m;
 }
-fn chart_response(id:u32,uv:vec2f,n:vec3f,g:vec3f) -> f32 {
+fn chart_response(id:u32,uv:vec2f,n:vec3f,g:vec3f,r:vec3f,rough:f32) -> vec2f {
   let tilt=n-g*dot(n,g);
-  if(dot(n,g)<=0.0 || dot(tilt,tilt)<1e-7){return 1.0;}
+  if(dot(n,g)<=0.0 || (rough<=0.26 && dot(tilt,tilt)<1e-7)){return vec2f(1);}
   let t=clamp((uv+1.0)*8.0-0.5,vec2f(0),vec2f(14.9999));
   let i=256u*id+u32(t.x)+16u*u32(t.y);
   let a=mix(chart_moment(i),chart_moment(i+1u),fract(t.x));
@@ -1214,8 +1235,14 @@ fn chart_response(id:u32,uv:vec2f,n:vec3f,g:vec3f) -> f32 {
   // tangential energy should create relief under diffuse illumination.
   let focus=smoothstep(0.68,0.98,length(axis));
   let broad=1.0+2.666667*dot(axis,tilt);
-  let narrow=max(dot(axis,n),0.0)/max(dot(axis,g),0.18);
-  return clamp(mix(broad,narrow,focus),0.18,2.4);
+  let narrow=1.0+dot(axis,n-g)/max(dot(axis,g),0.18);
+  // Recover a directional reflection from the same irradiance samples.
+  // For constant radiance the cosine-weighted mean is 2/3 along g.
+  // Subtract that bias before evaluating the lobe along the mirror ray.
+  let axial=dot(axis,g);
+  let slope=2.666667*(axis-g*axial)+g*clamp(12.0*axial-8.0,-1.0,1.0);
+  let specular=1.0+0.68*dot(slope,r-g);
+  return clamp(vec2f(mix(broad,narrow,focus),specular),vec2f(0.18),vec2f(2.4));
 }
 fn stain_at(i:u32) -> vec2f {
   return vec2f(room.cells[i].sky.w,room.cells[i].bounce.w);
@@ -1405,11 +1432,12 @@ ${glazing?"var<private> pane_opacity:f32;":""}
 fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f0:vec3f,lit:vec3f,depth:f32) -> vec3f {
   let origin=x+n*room.state.z;
   var indirect:vec3f;
+  var glossyCorrection=vec3f(0);
   var finish=rough;
   var planar=vec4f(0);
   var tint=vec3f(1);
   var reflectedN=n;
-  ${water?"var waterFace=false; var reflectedPath=1e8; var sparkleN=n; var subpixel=0.0; var froth=0.0;":""}
+  ${water?"var waterFace=false; var reflectedPath=1e8; var sparkleN=n; var subpixel=0.0; var froth=0.0; var film=0.0;":""}
   var contact=1.0;
   if(id<0){
     indirect=grid_light(origin,n,v,rough);
@@ -1422,7 +1450,10 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
     }
     let p=room.panels[face];
     let uv=panel_uv(p,x);
-    indirect=chart_light(u32(face),uv)*chart_response(u32(face),uv,n,p.n.xyz);
+    let response=chart_response(u32(face),uv,n,p.n.xyz,reflect(-v,n),rough);
+    let irradiance=chart_light(u32(face),uv);
+    indirect=irradiance*response.x;
+    glossyCorrection=irradiance*(response.y-response.x);
     ${water?`waterFace=f32(face+1)==room.optics.x;
     if(waterFace){
       let size=vec2f(p.u.w,p.v.w);
@@ -1440,8 +1471,13 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
       // Shelter fine ripples on the lee side of the dominant travelling wave.
       let windward=smoothstep(-0.1,0.1,dot(slope,normalize(vec2f(3,1))));
       let pixel=transpose(axes)*water_pixel*scale;
-      let wind=mix(1.0,0.15,room.boxCount.w);
-      let fine=capillary(st+0.21*slope,pixel,rim*mix(0.32,0.91,windward)*wind);
+      // Shelter damps long wind waves. Local circulation still excites
+      // surface tension waves, including in an enclosed basin.
+      // Carry the short waves with the underlying swell. Limit advection
+      // in a wake and widen the footprint as the wave fronts compress.
+      let drift=room.boxCount.w*slope*inverseSqrt(1.0+1600.0*dot(slope,slope));
+      let fine=capillary(st+0.21*slope+1.8*drift,pixel*(1.0+0.52*room.boxCount.w),
+        rim*mix(0.37,0.94,windward));
       if(surface.w>0.0 && side>0.0){
         let width=max(length(pixel[0]),length(pixel[1]));
         let parcel=st+0.13*slope;
@@ -1456,7 +1492,8 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
       let wave=mix(up,swell,rim);
       // Let the large reflected image and transmitted bed follow just the
       // resolved shoulder. Compact sources see the full local slope.
-      reflectedN=normalize(wave-axes*edge-0.30*detail)*side;
+      let resolved=mix(0.30,0.61,room.boxCount.w);
+      reflectedN=normalize(wave-axes*edge-resolved*detail)*side;
       // Hide back-facing wave facets at grazing angles. Otherwise the
       // reflected ray hits this very same plane from just above the surface.
       let nv=dot(v,reflectedN);
@@ -1464,7 +1501,7 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
       if(nv<limit){
         reflectedN=normalize(mix(reflectedN,up*side,(limit-nv)/(abs(v.y)-nv)));
       }
-      sparkleN=normalize(reflectedN-0.70*detail*side);
+      sparkleN=normalize(reflectedN-(1.0-resolved)*detail*side);
       finish=clamp(rough,0.035,0.16);
     }`:""}
     if(p.color.w>0.0 && p.n.w>=0.0){
@@ -1473,6 +1510,7 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
       // radiance. Preserve the backlighting of translucent stained glass.
       let back=max(-dot(n,room.sun.xyz),0.0);
       let scatter=1.0-smoothstep(0.48,1.0,p.color.w);
+      glossyCorrection*=scatter;
       indirect=scatter*(indirect+p.color.w*(room.sky.rgb+room.sunlight.rgb*back*0.31830989));
     }
     // Vary finish in surface space. Keep photographic color in its own map.
@@ -1482,6 +1520,14 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
       finish=clamp(rough+0.09*mottling,0.02,1.0);
       tint*=1.0+0.055*mottling;
     }
+    ${water?`if(p.n.y>0.999 && n.y>0.65 && p.color.w==0.0 && metal<0.05 && rough>0.16 && rough<0.85){
+      film=deck_film(x);
+      // A water coating smooths the microfacets and attenuates the
+      // substrate on both trips. Preserve the original dry finish.
+      reflectedN=normalize(mix(n,p.n.xyz,0.79*film));
+      finish=mix(finish,0.075,film);
+      tint*=mix(vec3f(1),vec3f(0.47,0.51,0.54),film);
+    }`:""}
     if(abs(p.n.y)<0.15 && p.color.w==0.0 && metal<0.5){
       let wear=chart_wear(u32(face),uv);
       if(any(wear>vec2f(0.001))){
@@ -1516,7 +1562,7 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
         let pixel=max(length(water_pixel[0]),length(water_pixel[1]));
         let footprint=min(2.0/${ATLAS}.0,0.24*pixel/min(p.u.w,p.v.w));
         if(projected_mirror()){
-          r=max(r,0.38/${ATLAS}.0);
+          r=max(r,0.38/${ATLAS}.0+0.10*sqrt(subpixel));
         }else{
           r=max(r,footprint+0.0016*smoothstep(0.5,2.0,reflectedPath));
         }
@@ -1573,7 +1619,7 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
     // Diffuse irradiance at the eye-facing surface is unrelated to
     // either side of a reflected seam. For a lobe crossing a panel
     // edge, trace one additional ray just beyond that edge.
-    if(id<0 && h.id>=0 && cone>0.0 && metal>0.0 && reflection.light.w==0.0){
+    if(((id<0 && metal>0.0)${water?" || waterFace || film>0.0":""}) && h.id>=0 && cone>0.0 && reflection.light.w==0.0){
       let edge=(1.0-abs(h.uv))/max(extent,vec2f(0.00001));
       let distance=min(edge.x,edge.y);
       if(distance<1.0){
@@ -1604,12 +1650,12 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
   // A scuffed surface broadens the reflected image rather than abruptly
   // losing all environment light. Very matte dielectrics reuse irradiance.
   if(blur>0.0){
-    var wide=indirect;
+    var wide=indirect+glossyCorrection*visibility.x;
     if(metal>0.0 || finish<0.52){
       // Surface variation can cross the matte cutoff within one tile.
       // Fade the broad lobe into irradiance before dropping its lookup.
       let weight=select(1.0-smoothstep(0.36,0.52,finish),1.0,metal>0.0);
-      wide=mix(indirect,rough_reflection(origin,d),weight);
+      wide=mix(wide,rough_reflection(origin,d),weight);
     }
     reflected=mix(reflected,wide+glint,blur);
   }
@@ -1652,7 +1698,7 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
       through+=room.sunlight.rgb*disk*room_visibility(x,ray,1e8);
       return mix(through,reflected,fresnel);
     }
-    let variance=0.00022+subpixel+finish*finish*finish*finish;
+    let variance=0.00010+subpixel+finish*finish*finish*finish;
     let solar=surface_sun(origin,sparkleN);
     var glints=solar*water_gloss(sparkleN,v,room.sun.xyz,variance);
     var foamLight=room.sky.rgb+solar*0.31830989;
@@ -1666,7 +1712,10 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
     return mix(mix(through,reflected,fresnel)+glints,foamLight*vec3f(0.82,0.92,0.96),froth);
   }`:""}
   let grazing=1.0-clamp(dot(v,n),0.0,1.0);
-  let F=mix(f0,max(f0,vec3f(1.0-finish)),grazing*grazing*grazing*grazing*grazing);
+  var F=mix(f0,max(f0,vec3f(1.0-finish)),grazing*grazing*grazing*grazing*grazing);
+  ${water?`if(film>0.0){
+    F=mix(F,vec3f(water_fresnel(dot(v,reflectedN),0.75019)),film);
+  }`:""}
   ${glazing?`if(id>=0 && pane_opacity>0.0 && pane_opacity<1.0 && room.state.w>=1.0){
     let pane=room.panels[id];
     if(pane.n.w>=0.0 && pane.color.w>0.0 && pane.tex_u.w==0.0){
@@ -1676,7 +1725,20 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
       let a=pane_opacity;
       let spec=saturate(max(F.r,max(F.g,F.b)));
       pane_opacity=a+(1.0-a)*spec;
-      return ((1.0-spec)*a*rgb+F*reflected)/pane_opacity*contact+beam(x,v,depth);
+      var light=((1.0-spec)*a*rgb+F*reflected)*contact;
+      // A low-dynamic-range sky cannot hold the solar disc. Restore its
+      // angular footprint only through a visible, clear exterior opening.
+      // The depth sentinel excludes parallel rays from orthographic views.
+      if(depth>0.0 && room.sunlight.w>0.0 && room.sun.y>0.0 && room.exterior[0].w<2.0){
+        let separation=length(v+room.sun.xyz);
+        if(separation<0.055){
+          let direct=room_sun_filter(x${water?",vec4f(0)":""});
+          let disc=1.0-smoothstep(0.0035,0.0058,separation);
+          let halo=(1.0-smoothstep(0.0,0.055,separation))/(1.0+12000.0*separation*separation);
+          light+=room.sunlight.rgb*direct*pane.color.rgb*((1.0-pane_opacity)*(64.0*disc+1.8*halo));
+        }
+      }
+      return light/pane_opacity+beam(x,v,depth);
     }
   }`:""}
   let roughVisibility=max(smoothstep(0.1,0.5,finish),-n.y);

@@ -103,7 +103,7 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
   // stores premultiplied output after the transfer function.
   const transparent = target.alphaMode === 'premultiplied';
   const contactSamples = forwardExposure === true && !activePreset && hdr.depthFormat && !logarithmicDepthBuffer ? hdr.sampleCount : 0;
-  let contactActive = false;
+  let contactActive = false, sensorGlare = false;
   if (target.alphaMode !== undefined && !['opaque', 'premultiplied'].includes(target.alphaMode))
     fail('OPTIONS', 'HDR canvas alpha mode must be opaque or premultiplied');
   const capturedOutput = capture(output, OUTPUT_KEYS, 'output');
@@ -282,7 +282,7 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
       get diagnostics() { return Object.freeze({scene: renderer?.diagnostics ?? null,
         hdr: offscreen?.diagnostics ?? null, outputSubmissions: finalOutput?.version ?? 0,
         outputBytes: finalOutput?.allocatedBytes ?? 0,
-        ...(forwardExposure ? {contactActive, sensorGlare:contactActive && Boolean(autoExposure?.glareAtlas),
+        ...(forwardExposure ? {contactActive, sensorGlare,
           autoExposureEnabled: Boolean(autoExposure && !autoExposure.disposed)} : {}),
         ...(activePreset ? {
           visualPreset: activePreset.name,
@@ -725,12 +725,16 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
               const bloom = visualBloom ? visualBloom.encode(post, presentSource)
                 : activeVisualPipeline?.encodeCurrentBloom?.(post, presentSource);
               haloPasses = visualBloom ? 0 : (bloom?.passes ?? 0);
-              const cam = contactSamples || pendingMeter ? input?.camera ?? null : null;
+              const cam = contactSamples || pendingMeter || autoExposure?.glareAtlas ? input?.camera ?? null : null;
               const lens = cam?.projectionMatrix?.elements;
               const yScale = Math.abs(lens?.[5]);
-              contactActive = Boolean(contactSamples && cam?.isPerspectiveCamera && !cam.isArrayCamera && !renderMeta?.hasArrayViews &&
+              // Optical effects use color and projection alone. Only contact
+              // lighting needs readable depth with a known inverse projection.
+              const singleLens = Boolean(cam?.isPerspectiveCamera && !cam.isArrayCamera && !renderMeta?.hasArrayViews &&
                 cam.near > 0 && cam.far > cam.near && yScale > 0 && Number.isFinite(yScale) &&
                 !sceneFrame.scissor && !sceneFrame.viewport);
+              contactActive = singleLens && Boolean(contactSamples);
+              sensorGlare = singleLens && Boolean(autoExposure?.glareAtlas);
               const freezeAutoExposure = Boolean(activePreset && (idleState?.progressiveN ?? 0) > 0 && autoExposure?.frameCount > 0);
               let meteredView = false;
               if (autoExposure && !autoExposure.disposed && !freezeAutoExposure) {
@@ -745,7 +749,7 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
                 }
                 autoExposure.dispatchTexture(post, presentSource, {
                   timestamp: frame.timestamp,
-                  glareEnabled: contactActive,
+                  glareEnabled: sensorGlare,
                   bloom,
                   // Permit the existing meter to expose HDR interiors below
                   // the floor used to brighten under-lit legacy scenes.
@@ -770,9 +774,10 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
               }
               finalOutput.render({
                 source: presentSource,
-                ...(contactSamples ? {contactDepth: handles.depth, contactWater:renderMeta?.contactWater, contactProjection: contactActive ?
+                ...(contactSamples ? {contactDepth: handles.depth, contactWater:renderMeta?.contactWater} : {}),
+                ...(contactActive || sensorGlare ? {contactProjection:
                   [yScale * ((input.frameReversedZ ?? reversedDepthBuffer) ? -0.5 : 0.5), cam.near / (cam.far - cam.near),
-                    0.5*Math.abs(lens[0] ?? 0), -0.5*(lens[8] ?? 0), 0.5*(lens[9] ?? 0)] : null} : {}),
+                    0.5*Math.abs(lens[0] ?? 0), -0.5*(lens[8] ?? 0), 0.5*(lens[9] ?? 0)]} : {}),
                 target,
                 ...selected,
                 ...(autoExposure && !autoExposure.disposed ? {autoExposureBuffer: autoExposure.stateBuffer} : {}),
@@ -919,7 +924,7 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
       const meter = activePreset?.exposure ?? (forwardExposure === true ? {
         ...resolveVisualPreset('studio').exposure, lowPercent: 0.16, minExposure: 0.6,
         localExposure: false, compactMeter: true, premultiplied: transparent,
-        sensorGlare: Boolean(contactSamples && hdr.format==='rgba16float'),
+        sensorGlare: !activePreset && hdr.format==='rgba16float',
       } : null);
       if (meter?.auto && typeof device.createComputePipelineAsync === 'function') {
         const expReady = createGpuAutoExposure(device, meter, bloomWgsl).then(

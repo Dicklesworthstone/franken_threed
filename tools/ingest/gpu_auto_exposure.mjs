@@ -200,34 +200,90 @@ fn f3d_radial_weight(xy: vec2<u32>, width: u32, height: u32) -> u32 {
 // Each metering group owns a 16x16 tile. Reduce in place, with disjoint
 // writers at each level. Pack all scales in one filterable atlas so the
 // display pass needs just one binding pair and no chain of blur passes.
+// The two exposure dispatches already visit every tile and then converge
+// in a single workgroup. Carry the hot-source moments across that boundary
+// in the tail of the existing histogram allocation.
+const meterLayout = glare => /* wgsl */ `
+struct Meter {
+  bins: array<atomic<u32>,256>,
+  ${glare ? 'sources: array<vec4f,144>,' : ''}
+}
+`;
+
 const glareExtraction = /* wgsl */ `
 @group(0) @binding(3) var glare_out: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(4) var glare_filter: sampler;
 var<workgroup> highlights: array<vec3f,256>;
-fn bright_sample(p:vec2f) -> vec3f {
+var<workgroup> moments: array<vec4f,256>;
+fn bright_sample(p:vec2f) -> vec4f {
   let uv=p/vec2f(256,144);
   let size=textureDimensions(hdr_color);
   let s=textureSampleLevel(hdr_color,glare_filter,select(uv,uv.yx,size.y>size.x),0.0);
   let c=clamp(s.rgb,vec3f(0),vec3f(65504));
   let peak=max(c.r,max(c.g,c.b));
   // Clamp outliers as a single radiance vector to retain the hue of a glint.
-  return c*(smoothstep(0.85,2.4,peak)*min(1.0,12.0/max(peak,0.01))*step(0.999,s.a));
+  let luma=dot(c,vec3f(0.2126,0.7152,0.0722));
+  let light=c*(smoothstep(0.85,2.4,peak)*min(1.0,12.0/max(peak,0.01)));
+  // Give a compact emitter priority over its much larger, dimmer reflection.
+  let hot=smoothstep(18.0,132.0,luma);
+  return vec4f(light,hot*hot)*step(0.999,s.a);
 }
 fn pack_glare(p:vec2u,i:u32) {
   let q=vec2f(p)+0.5;
   let a=vec2f(0.32,0.32);
   let b=vec2f(a.x,-a.y);
-  let light=0.25*(bright_sample(q+a)+bright_sample(q-a)+bright_sample(q+b)+bright_sample(q-b));
-  highlights[i]=light;
-  textureStore(glare_out,p,vec4f(light,1));
+  let s=bright_sample(q+a);
+  let t=bright_sample(q-a);
+  let u=bright_sample(q+b);
+  let v=bright_sample(q-b);
+  let light=0.25*(s+t+u+v);
+  highlights[i]=light.rgb;
+  let center=q-vec2f(128,72);
+  let delta=0.25*(a*(s.w-t.w)+b*(u.w-v.w));
+  moments[i]=vec4f(center*light.w+delta,
+    (dot(center,center)+dot(a,a))*light.w+2.0*dot(center,delta),light.w);
+  textureStore(glare_out,p,vec4f(light.rgb,1));
   for(var stride=1u;stride<=4u;stride*=2u){
     workgroupBarrier();
     if(all((p%vec2u(2u*stride))==vec2u(0))){
       let mean=0.25*(highlights[i]+highlights[i+stride]+highlights[i+16u*stride]+highlights[i+17u*stride]);
       highlights[i]=mean;
+      moments[i]+=moments[i+stride]+moments[i+16u*stride]+moments[i+17u*stride];
       let offset=vec2u(256,144-144/stride);
       textureStore(glare_out,offset+p/(2u*stride),vec4f(mean,1));
     }
+  }
+  workgroupBarrier();
+  if(i==0u){
+    let tile=p/16u;
+    meter.sources[tile.x+16u*tile.y]=moments[0]+moments[8]+moments[128]+moments[136];
+  }
+}
+`;
+
+const resolveSource = /* wgsl */ `
+@group(0) @binding(3) var glare_out: texture_storage_2d<rgba16float,write>;
+var<workgroup> tiles: array<vec4f,256>;
+fn resolve_source(i:u32) {
+  var m=vec4f(0);
+  if(i<144u && (params.flags & 8u)!=0u){m=meter.sources[i];}
+  tiles[i]=m;
+  for(var s=64u;s>0u;s/=4u){
+    workgroupBarrier();
+    if(i<s){tiles[i]+=tiles[i+s]+tiles[i+2u*s]+tiles[i+3u*s];}
+  }
+  if(i==0u){
+    // A bright facade or several separated lights still scatter light,
+    // but must never create a diffraction star at their mean position.
+    let total=tiles[0];
+    let mean=total.xyz/max(total.w,0.00001);
+    let variance=max(0.0,mean.z-dot(mean.xy,mean.xy));
+    let uv=mean.xy/vec2f(256,144)+0.5;
+    let edge=min(uv,1.0-uv);
+    let power=smoothstep(0.04,1.45,total.w)*(1.0-smoothstep(1.0,6.0,variance))
+      *smoothstep(0.0,0.065,min(edge.x,edge.y));
+    // The last sample of the last packed level ends at (287,125).
+    textureStore(glare_out,vec2u(383,143),vec4f(uv,power,0));
   }
 }
 `;
@@ -241,7 +297,8 @@ ${AUTO_EXPOSURE_PARAMS_WGSL}
 
 @group(0) @binding(0) var<uniform> params: AutoExposureParams;
 @group(0) @binding(1) var hdr_color: texture_2d<f32>;
-@group(0) @binding(2) var<storage, read_write> histogram_bins: array<atomic<u32>, 256>;
+${meterLayout(glare)}
+@group(0) @binding(2) var<storage, read_write> meter: Meter;
 
 var<workgroup> local_hist: array<atomic<u32>, 256>;
 ${glare ? glareExtraction : ''}
@@ -282,7 +339,7 @@ fn main(
 
   let count = atomicLoad(&local_hist[lidx]);
   if (count > 0u) {
-    atomicAdd(&histogram_bins[lidx], count);
+    atomicAdd(&meter.bins[lidx], count);
   }
 }
 `;
@@ -330,19 +387,23 @@ fn main(
  * Also zeroes `histogram_bins` in place so the next frame needs no separate clear!
  * Output `exposure_state = vec4<f32>(exposure, avg_luma, ev100, active_pixels)`.
  */
-export const AUTO_EXPOSURE_ADAPT_WGSL = /* wgsl */ `
+function adaptationShader(glare) {
+  return /* wgsl */ `
 ${AUTO_EXPOSURE_PARAMS_WGSL}
+${meterLayout(glare)}
 
 @group(0) @binding(0) var<uniform> params: AutoExposureParams;
-@group(0) @binding(1) var<storage, read_write> histogram_bins: array<atomic<u32>, 256>;
+@group(0) @binding(1) var<storage, read_write> meter: Meter;
 @group(0) @binding(2) var<storage, read_write> exposure_state: vec4<f32>;
+${glare ? resolveSource : ''}
 
 var<workgroup> bin_counts: array<u32, 256>;
 
 @compute @workgroup_size(256, 1, 1)
 fn main(@builtin(local_invocation_index) lidx: u32) {
-  let c = atomicExchange(&histogram_bins[lidx], 0u);
+  let c = atomicExchange(&meter.bins[lidx], 0u);
   bin_counts[lidx] = c;
+  ${glare ? 'resolve_source(lidx);' : ''}
   workgroupBarrier();
 
   if (lidx != 0u) { return; }
@@ -436,6 +497,8 @@ fn main(@builtin(local_invocation_index) lidx: u32) {
   exposure_state = vec4<f32>(adapted_exp, avg_luma, ev100, f32(total_active));
 }
 `;
+}
+export const AUTO_EXPOSURE_ADAPT_WGSL = adaptationShader(false);
 
 // Quarter-Res 64x36x32 Homogeneous Bilateral-Grid Splat (zero atomics, 40 workgroups total!)
 const BILATERAL_GRID_SPLAT_WGSL = /* wgsl */ `
@@ -566,7 +629,7 @@ export async function createGpuAutoExposure(device, {
   });
   const adaptMod = device.createShaderModule({
     label: 'f3d-auto-exposure-adapt',
-    code: AUTO_EXPOSURE_ADAPT_WGSL,
+    code: glare ? adaptationShader(true) : AUTO_EXPOSURE_ADAPT_WGSL,
   });
 
   const wantLocalExp = localExposure === true && typeof device.createTexture === 'function' && typeof device.createSampler === 'function';
@@ -593,7 +656,7 @@ export async function createGpuAutoExposure(device, {
   const glareAtlas = atlas ? {view:atlas.createView(), sampler:device.createSampler({minFilter:'linear',magFilter:'linear'})} : null;
   const histogramBuffer = device.createBuffer({
     label: 'f3d-auto-exposure-hist',
-    size: AUTO_EXPOSURE_HISTOGRAM_BINS * 4,
+    size: AUTO_EXPOSURE_HISTOGRAM_BINS * 4 + (glare ? 144 * 16 : 0),
     usage: 128 | 8, // STORAGE | COPY_DST
   });
   const stateBuffer = device.createBuffer({
@@ -683,6 +746,7 @@ export async function createGpuAutoExposure(device, {
         {binding: 0, resource: {buffer: uniformBuffer}},
         {binding: 1, resource: {buffer: histogramBuffer}},
         {binding: 2, resource: {buffer: stateBuffer}},
+        ...(glareAtlas ? [{binding: 3, resource: glareAtlas.view}] : []),
       ],
     });
     return {uniformBuffer, splatUniformBuf, adaptBindGroup, input: null, pipeline: null, histBg: null, splatInput: null, splatBg: null};
