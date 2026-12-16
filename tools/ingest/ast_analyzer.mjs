@@ -1261,6 +1261,10 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
           else if (names?.every(name => name === "setRenderer")) value = INSPECTOR;
           else if (consumerContract?.inspectorUI && names?.includes("createParameters")) value = INSPECTOR_GROUP;
         }
+        // ParametersGroup.addFolder returns another group with the same
+        // path to Inspector settings. Keep tracking it through local aliases.
+        if (callee.type === "MemberExpression" && child(callee.object) & INSPECTOR_GROUP &&
+            staticPropertyNames(callee)?.includes("addFolder")) value = INSPECTOR_GROUP;
         break;
       }
     }
@@ -2072,11 +2076,14 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
   const inspectorMethods = new Set(["setRenderer", "getRenderer", "getParent", "getPrimaryPass", "getFrame", "getFrameById",
     "begin", "finish", "inspect", "resolveTimestamp", "beginRender", "finishRender", "beginCompute", "finishCompute", "dispose"]);
   const inspectorSettings = new Set(["enabled", "overdraw", "maxFrames"]);
-  // The Inspector UI can replace init before construction. Its first
-  // admitted surface is a forward canvas loop with parameter controls.
+  // The Inspector UI can replace init before construction. Keep compute
+  // and render calls subject to the ordinary receiver and escape checks.
   const inspectorCanvas = consumerContract?.inspectorUI && new Set([
     "domElement", "inspector", "setSize", "setPixelRatio", "setAnimationLoop", "render", "init", "dispose",
+    "toneMapping", "toneMappingExposure",
   ]);
+  if (inspectorCanvas && consumerContract.inspectorCompute)
+    for (const name of ["compileAsync", "compileComputeAsync", "compute"]) inspectorCanvas.add(name);
   if (inspectorCanvas) inspectorMethods.add("createParameters");
   const inspectorViews = new Set([...inspectorSettings, "isRunning", "isAvailable", "isRendererInspector", "fps", "frames",
     "lastFrame", "currentFrame", "currentContext", "currentRender", "currentCompute", "currentNodes"]);
@@ -3069,11 +3076,12 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
       if (!names) report(node, "unresolved-resource-member");
       else if (inspectorCanvas && kind(node.object) & RENDERER && names.some(name => !inspectorCanvas.has(name)))
         report(node, "unsupported-inspector-renderer-member");
-      else if (kind(node.object) & INSPECTOR_GROUP && !(names.every(name => name === "add") &&
+      else if (kind(node.object) & INSPECTOR_GROUP && !(names.every(name => name === "add" || name === "addColor" || name === "addFolder") &&
           parents.get(node)?.type === "CallExpression" && parents.get(node).callee === node))
         report(node, "opaque-inspector-parameters");
       // A detached method no longer has the receiver proved at the call site.
-      else if (kind(node.object) & RENDERER && names.some(name => nativeMethods.has(name)) &&
+      else if (kind(node.object) & RENDERER && names.some(name => nativeMethods.has(name) ||
+          inspectorCanvas && (name === "compute" || name === "compileAsync")) &&
           !(parents.get(node)?.type === "CallExpression" && parents.get(node).callee === node))
         report(node, "opaque-renderer-method");
       else if (kind(node.object) & RENDERER && names.includes("setEffects") && recordWrite(node))

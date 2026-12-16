@@ -13,6 +13,9 @@ import { buildApplication as buildSourceApplication, readsGlContextState } from 
 import { decideRendererRoute } from "../compat/route_decider.mjs";
 import { geometryDevice } from "./fixtures/gpu_geometry_device.mjs";
 import { rendererRoutePlugin } from "./bundler.mjs";
+import { analyzeModuleAst } from "./ast_analyzer.mjs";
+import { buildModuleGraph } from "./module_graph.mjs";
+import { inspectorRendererContract } from "./renderer_consumer_contracts.mjs";
 
 const upstreamBuild = path.resolve(process.env.F3D_THREE_ROOT ?? "upstream/three.js", "build");
 const buildApplication = (entry, out, options = {}) => buildSourceApplication(entry, out, {
@@ -718,7 +721,7 @@ export const dispose=()=>renderer.dispose();
 });
 
 test("the pinned Inspector and its caller share the init-aware constructor in the emitted application", async () => {
-  for (const name of ['performance_renderbundle', 'materials_lightmap']) {
+  for (const name of ['performance_renderbundle', 'materials_lightmap', 'compute_particles_fluid']) {
     const out = fs.mkdtempSync(path.join(tmpdir(), 'f3d-inspector-route-'));
     const entry = path.resolve(upstreamBuild, '../examples/webgpu_' + name + '.html');
     const bundled = name === 'performance_renderbundle';
@@ -738,6 +741,30 @@ test("the pinned Inspector and its caller share the init-aware constructor in th
     assert.ok(decision.reasons.includes('inspector-backend-at-construction'));
     assert.equal(decision.reasons.includes('unresolved-force-webgl'), bundled);
     assert.equal(result.chunks.filter(chunk => chunk.fileName.startsWith('f3d-renderer-runtime-')).length, 1);
+    if (name === 'compute_particles_fluid') {
+      assert.ok(result.emittedFiles.includes('textures/equirectangular/royal_esplanade_2k.hdr.jpg'));
+    }
+  }
+});
+
+test("Inspector compute admission requires pinned addons, the shared renderer and direct calls", async () => {
+  const file = path.resolve(upstreamBuild, '../examples/webgpu_compute_particles_fluid.html');
+  const graph = await buildModuleGraph(file);
+  const {entry, contract} = inspectorRendererContract(graph);
+  const source = /<script type="module">([\s\S]*?)<\/script>/.exec(fs.readFileSync(file, 'utf8'))[1];
+  const opaque = tail => analyzeModuleAst(source + '\n' + tail, entry.id, {}, contract).routing_facts.has_opaque_gl_escapes;
+  assert.equal(opaque(''), false);
+  for (const tail of ['plugin(renderer)', 'renderer.backend.device', 'renderer.getContext()',
+    'renderer.compute = plugin', 'plugin(renderer.compute)', 'plugin(renderer.compileAsync)', 'plugin(renderer.compileComputeAsync)'])
+    assert.equal(opaque(tail), true, tail);
+  for (const filename of ['WebGPU.js', 'BufferGeometryUtils.js', 'UltraHDRLoader.js']) {
+    const mod = Object.values(graph.modules).find(m => m.id.endsWith('/' + filename));
+    const changed = changes => inspectorRendererContract({...graph, modules: {
+      ...graph.modules, [mod.id]: {...mod, ...changes},
+    }});
+    assert.equal(changed({content_hash: 'modified'}), null, filename);
+    assert.equal(changed({static_imports: [{specifier: 'three', resolved_id: entry.id}]}), null, filename);
+    assert.equal(changed({dynamic_imports: [{}]}), null, filename);
   }
 });
 

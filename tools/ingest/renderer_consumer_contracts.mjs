@@ -105,6 +105,11 @@ const TSL = 'sha256:6e6b92d8ce467818944f73815a96abadc6392fb34de577d479a23810b6ae
 // of Three, changed prototype hook or replacement extension does not.
 const INSPECTOR_UI = 'sha256:ad63105e97f6f3f746632588036645ea6ada233cdc2d0758ffbb015599a9d4f1';
 const INSPECTOR_TREE = 'f4dbb2ca75896988c04db1076d07e685693be177ad3c43e387e5a39aea8ff502';
+// The r186 capability check requests an adapter without a renderer. The
+// HDR decoder uses its own 2D canvas. Neither owns the application canvas.
+const WEBGPU_CAPABILITY = 'sha256:cdf50407d9fa4ce1af66fd380b030069262ee896eee64dde233bd22339556b5a';
+const ULTRA_HDR_LOADER = 'sha256:fd67cf0e861d9f4eeb02e3b5acc62896658edafb6410eb4fc4c178352c0a6971';
+const INSPECTOR_ADDONS = new Set([ORBIT, BUFFER_GEOMETRY_UTILS, ULTRA_HDR_LOADER]);
 function inspectorTree(modules, root) {
   const ids = new Map([[root, 0]]), rows = [];
   function index(id) {
@@ -140,9 +145,15 @@ export function inspectorRendererContract(graph) {
     if (tree.ids.has(id)) {
       if (shared.has(mod.content_hash)) callers.set(id, mod);
     } else if (id !== entry.id) {
-      if (mod.content_hash !== ORBIT || mod.static_imports.length !== 1 ||
-          modules.get(mod.static_imports[0].resolved_id)?.content_hash !== WEBGPU ||
-          !tree.ids.has(mod.static_imports[0].resolved_id)) return null;
+      if (mod.analysis_complete === false || mod.dynamic_imports.length) return null;
+      if (mod.content_hash === WEBGPU_CAPABILITY) {
+        if (mod.static_imports.length) return null;
+      } else {
+        const [source] = mod.static_imports;
+        if (!INSPECTOR_ADDONS.has(mod.content_hash) || mod.static_imports.length !== 1 ||
+            source.specifier !== 'three' || modules.get(source.resolved_id)?.content_hash !== WEBGPU ||
+            !tree.ids.has(source.resolved_id)) return null;
+      }
       callers.set(id, mod);
     }
   }
@@ -160,7 +171,10 @@ export function inspectorRendererContract(graph) {
   const contract = verifiedRendererConsumerContracts(callers).get(entry.id);
   if (!names.length || !contract) return null;
   for (const name of names) contract.bindings.set(name, 'renderer-inspector');
-  return {entry, callers, contract: {...contract, inspectors: true, inspectorUI: true}};
+  // A dynamic forceWebGL choice can still select a GL backend at init.
+  // Keep that path confined to the existing forward canvas contract.
+  const inspectorCompute = entry.renderer_construction_sites[0].force_webgl === false;
+  return {entry, callers, contract: {...contract, inspectors: true, inspectorUI: true, inspectorCompute}};
 }
 
 export const RENDER_PIPELINE_EXPORTS = new Set(['RenderPipeline', 'DirectRenderPipeline', 'PostProcessing']);
