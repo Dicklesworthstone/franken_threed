@@ -117,9 +117,53 @@ test('a BackSide room with six emissive boxes retains all faces under the bounde
   assert.equal(owner.panelLighting,false);
   assert.equal(owner.diagnostics.charts,42);
   scene.add(new THREE.Mesh(box,lamp),new THREE.Mesh(box,lamp));
-  assert.equal(roomCandidate(scene),null);
+  assert.equal(roomCandidate(scene).large,true);
   owner.update(scene.children,[]);
-  assert.equal(owner.diagnostics.charts,0);
+  assert.equal(owner.diagnostics.charts,48);
+  assert.equal(owner.chart(shell),0);
+  assert.equal(owner.chart(scene.children.at(-1)),-1);
+  assert.equal(owner.panelLighting,false);
+});
+
+test('small panels cannot evict the water interface, floor or walls as a room grows',()=>{
+  const {scene,wall,floor}=interior(THREE);
+  const extras=Array.from({length:46},()=>new THREE.Mesh(new THREE.PlaneGeometry(.01,.01),wall.material));
+  const pool=new THREE.Mesh(new THREE.PlaneGeometry(3,3),
+    new THREE.MeshPhysicalMaterial({transmission:1,ior:1.333}));
+  pool.rotation.x=-Math.PI/2;
+  pool.position.y=1;
+  scene.add(...extras.slice(0,-1),pool);
+  scene.updateMatrixWorld();
+  const profile=roomCandidate(scene);
+  assert.ok(profile.large && profile.water);
+  const owner=createSurfaceLight({},profile);
+  const update=()=>{scene.updateMatrixWorld();owner.update(scene.children,[],[0,2,0]);};
+  update();
+  assert.equal(owner.chart(pool),47);
+  scene.add(extras.at(-1));
+  assert.deepEqual(roomCandidate(scene),profile);
+  update();
+  assert.equal(owner.chart(extras.at(-1)),-1);
+  assert.equal(owner.chart(pool),47);
+  extras.at(-1).scale.set(100,100,1);
+  update();
+  assert.ok(owner.chart(extras.at(-1))>=0);
+  assert.equal(owner.chart(extras.at(-2)),-1);
+  for(const object of [pool,wall,floor])assert.ok(owner.chart(object)>=0);
+  assert.equal(owner.diagnostics.charts,48);
+  scene.remove(...extras);
+  update();
+  assert.equal(owner.diagnostics.charts,3);
+  assert.equal(owner.chart(pool),2);
+  // A live renderer may already own a smaller atlas when the props arrive.
+  const compact=createSurfaceLight({},roomCandidate(scene));
+  compact.update(scene.children,[],[0,2,0]);
+  scene.add(...extras);
+  compact.update(scene.children,[],[0,2,0]);
+  assert.equal(compact.diagnostics.charts,32);
+  assert.equal(compact.chart(pool),2);
+  assert.ok(compact.chart(extras.at(-1))>=0);
+  assert.equal(compact.chart(extras.at(-2)),-1);
 });
 
 test('polished rigid props in dry rooms can use the grid independently of a planar mirror',()=>{
@@ -155,7 +199,14 @@ test('polished rigid props in dry rooms can use the grid independently of a plan
   prop.material.transparent=false;
   floor.material.roughness=0.1;
   wall.name='water';wall.material.transparent=true;wall.material.opacity=0.4;
-  assert.equal(roomCandidate(scene).volume,undefined);
+  const combined=roomCandidate(scene);
+  assert.ok(combined.water && combined.volume);
+  const bindings=createSurfaceLight({},combined).layouts;
+  assert.equal(bindings.find(e=>e.binding===16).texture.viewDimension,'2d-array');
+  assert.equal(bindings.find(e=>e.binding===19).texture.viewDimension,'3d');
+  scene.add(heavy);
+  assert.equal(roomCandidate(scene,null,{maxSampledTexturesPerShaderStage:18}).volume,undefined);
+  assert.equal(roomCandidate(scene,null,{maxSampledTexturesPerShaderStage:19}).volume,true);
 });
 
 test('contact boxes follow published positions, topology, transforms and draw coverage',t=>{
@@ -1246,6 +1297,13 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
             if(roof.id>=0 && room.panels[roof.id].color.w==0.0){
               let x=p.center.xyz+vec3f(0,roof.t,0);
               samples[0]=vec4f(window_return(u32(roof.id),roof.uv,x),pool_return(x,vec3f(0,-1,0)).r);
+              var tile=p;
+              tile.n.w=66.0;
+              tile.tex_u=vec4f(1,0,0,1);
+              tile.tex_v=vec4f(0,1,0,0);
+              let glazed=wet_glaze(tile,vec2f(-0.5),0.0001,p.n.xyz);
+              let seam=wet_glaze(tile,vec2f(0,-0.5),0.0001,p.n.xyz);
+              samples[1]=vec4f(glazed.roughness,seam.roughness,length(glazed.normal-p.n.xyz),seam.color.g);
               return;
             }
           }
@@ -1431,6 +1489,20 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       shutter.position.x=3.05;scene.add(shutter);scene.updateMatrixWorld();
       area.closedReturn=(await underwater()).slice(0,4);
       scene.remove(shutter,opening);sun.direction=[0,-1,0];
+      // With no exterior source, light can still cross from a submerged
+      // fixture to the ceiling. Only the lamp's own color may arrive.
+      const uplight=new T.Mesh(new T.PlaneGeometry(.24,.16),new T.MeshStandardMaterial({
+        color:0,emissive:0x00ff00,emissiveIntensity:14}));
+      uplight.position.set(-1,.45,0);uplight.rotation.y=Math.PI/2;
+      scene.add(uplight);scene.updateMatrixWorld();
+      sun.intensity=0;
+      area.uplight=(await underwater()).slice(0,8);
+      const cover=new T.Mesh(new T.PlaneGeometry(5,5),floor.material);
+      cover.rotation.x=-Math.PI/2;cover.position.y=.84;
+      scene.add(cover);scene.updateMatrixWorld();
+      area.coveredLamp=(await underwater()).slice(0,3);
+      scene.remove(cover,uplight);
+      sun.intensity=daylightIntensity;
       roof.scale.x=0.59;scene.updateMatrixWorld();
       const partial=(await underwater()).slice(72);
       roof.scale.x=1;scene.updateMatrixWorld();
@@ -1594,6 +1666,10 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
     assert.ok(a.overcast[0]>0 && a.overcast.slice(1).every(v=>v===0),
       'sky through tinted glass lights the vault without a directional sun');
     assert.deepEqual(a.closedReturn,[0,0,0,0],'an opaque shutter blocks the second path');
+    assert.ok(a.uplight[1]>0 && a.uplight[0]===0 && a.uplight[2]===0,'the submerged lamp lights the roof without a sky');
+    assert.ok(a.uplight[4]<0.25 && a.uplight[5]>0.8 && a.uplight[6]>0 && a.uplight[7]<0.4,
+      'submerged ceramics have a tilted glossy face and dark matte joint');
+    assert.deepEqual(a.coveredLamp,[0,0,0],'the opaque shelf stops the underwater segment');
     const [base,clear,cap,contacts,r,b,centerRed,centerBlue]=a.contact;
     assert.ok(base>0 && base<0.25 && cap>0 && cap<0.06 && clear===1 && contacts===1);
     assert.deepEqual(a.still,a.contact);

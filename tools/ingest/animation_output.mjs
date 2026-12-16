@@ -241,8 +241,12 @@ fn lens_scatter(color:vec3f, xy:vec2f) -> vec3f {
       let u=clamp(dot(delta,vec2f(0.99875,0.04998))/r,-1.0,1.0);
       let blade=u*(5.0+u*u*(16.0*u*u-20.0));
       let rays=pow(min(1.0,abs(blade)),82.0)/(1.0+950.0*r2);
-      let veil=0.24/(1.0+250.0*r2)+1.4/(1.0+4000.0*r2);
-      result+=radiance*emitter.z*(veil+0.72*rays)*(1.0-smoothstep(0.18,0.4,r));
+      // Limit veiling flare from a solar disc without clipping the disc
+      // itself. Keep one scalar for every channel to preserve its tint.
+      let veil=0.13/(1.0+410.0*r2)+1.22/(1.0+5600.0*r2);
+      let energy=radiance*emitter.z;
+      let flux=max(energy.r,max(energy.g,energy.b));
+      result+=energy*inverseSqrt(1.0+0.021*flux*flux)*(veil+0.74*rays)*(1.0-smoothstep(0.18,0.4,r));
     }
   }
   if(info.mode==5u && info.lens.x>0.0 && info.contact.x!=0.0){
@@ -447,6 +451,15 @@ export function buildAnimationOutputWgsl({
       );
   }
   const lookParams = AGX_LOOK_PARAMS[agxLook] ?? AGX_LOOK_PARAMS.none;
+  if(sensorGlare && autoExposure && !sourceOutput && !extendedHdr && !localExposure && agxLook==="none"){
+    // Expand the middle stops before AgX compresses highlights. Leave
+    // black, middle grey and the bright end pinned, and keep the hue.
+    base = base.replace("color=inset*(to_rec2020*color);", `
+    let y=dot(max(color,vec3f(0)),vec3f(0.2126,0.7152,0.0722));
+    let stop=(y-0.21)/(y+0.21);
+    color*=1.0+0.56*stop*(1.0-stop*stop);
+    color=inset*(to_rec2020*color);`);
+  }
   const punchy = lookParams === AGX_LOOK_PARAMS.punchy;
   if (lookParams.code !== 0) {
     const graded = `pow(agx_s,vec3<f32>(${lookParams.power.toFixed(4)}))`;

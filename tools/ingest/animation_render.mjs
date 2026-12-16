@@ -771,6 +771,47 @@ fn surface_finish(n:vec3f, w:vec3f, map_uv:vec2f, paint:vec3f, rough:f32, mode:f
 }
 `;
 
+// A solid texture follows the object through rotation, instancing and
+// translation. No UV seams or screen-space noise in the specular lobe.
+const SOLID_FINISH_WGSL = /* wgsl */ `
+var<private> finish_albedo:f32=1.0;
+fn solid_grain(p:vec3f) -> f32 {
+  let i=vec3u(vec3i(floor(p)));
+  let f=smoothstep(vec3f(0),vec3f(1),fract(p));
+  let code=(i.x+vec4u(0,1,0,1))*1597334677u+(i.y+vec4u(0,0,1,1))*3812015801u+i.z*2798796415u;
+  let top=code+2798796415u;
+  let a=(code^(code>>vec4u(16)))*2246822519u;
+  let b=(top^(top>>vec4u(16)))*2246822519u;
+  let plane=mix(vec4f(a>>vec4u(8)),vec4f(b>>vec4u(8)),f.z)*(1.0/16777216.0);
+  let row=mix(plane.xz,plane.yw,f.x);
+  return mix(row.x,row.y,f.y)-0.5;
+}
+fn solid_finish(n:vec3f,p:vec3f,w:vec3f,rough:f32,metal:f32,allow:bool) -> vec4f {
+  let dx=dpdx(w);
+  let dy=dpdy(w);
+  let span=max(length(dpdx(p)),length(dpdy(p)));
+  let det=dot(n,cross(dx,dy));
+  let amount=select(0.0,smoothstep(0.055,0.24,rough),allow);
+  // Average increasingly fine grains to the source finish before they
+  // become subpixel. The same height field modulates polish and relief.
+  let levels=(1.0-smoothstep(vec3f(0.24),vec3f(0.88),span*vec3f(5,46,240)))*amount;
+  var body=0.0;
+  var grain=0.0;
+  var pore=0.0;
+  if(levels.x>0.0){body=levels.x*solid_grain(p*5.0);}
+  if(levels.y>0.0){grain=levels.y*solid_grain(p*46.0);}
+  if(levels.z>0.0){pore=levels.z*solid_grain(p*240.0);}
+  let matte=smoothstep(0.55,0.96,rough)*(1.0-metal);
+  let height=(body*0.00085+grain*0.00049+pore*0.00043)*(0.5+1.51*matte);
+  let grad=cross(dy,n)*dpdx(height)+cross(n,dx)*dpdy(height);
+  if(amount==0.0 || abs(det)<1e-16){return vec4f(n,rough);}
+  let slope=grad*(span/(max(length(dx),length(dy))*det));
+  finish_albedo=1.0+(body*0.054+grain*0.14+pore*0.42)*(0.42+matte);
+  let polish=rough-(0.11*body+0.14*grain+0.09*pore);
+  return vec4f(normalize(n-slope*inverseSqrt(1.0+9.0*dot(slope,slope))),clamp(polish,0.045,1.0));
+}
+`;
+
 function surfaceShader(
   mapMask,
   lit,
@@ -856,6 +897,9 @@ function surfaceShader(
   const environmentGate = mrtDeferredEligible ? "!defer_indirect" :
     roomLighting ? "room.state.w < 1.0 || room.exterior[2].w == 0.0" + (sourceCoat ? " || specular_lobe" : "") : "";
   const deriveFinish = lit && studio && !phong && !coated && (mapMask & 1) && !(mapMask & (2 | 4 | 256 | (1 << 12)));
+  const colorWidth = attributes ? (geometryChannels?.colorSize ?? 4) : 0;
+  const solidFinish = lit && studio && !phong && !coated && !mapMask && !colorWidth;
+  const finishPosition = solidFinish && (!useHashedAlpha || nativeInstances);
   const mipVariance = lit && studio && normalMapped && useKaplanyanAA;
   // Independent PBR/specular maps must fit with coating/opacity maps, fog and
   // batched draw indices. Pack pairs of UVs into vec4
@@ -878,7 +922,7 @@ function surfaceShader(
     const used = new Set([0, 1]);
     if (lit || clippingCapacity) used.add(2);
     if (lit) used.add(3);
-    if (tangentAttribute) used.add(4);
+    if (tangentAttribute || finishPosition) used.add(4);
     if (packedMapUvs) {
       const pairCount = Math.ceil(varyingMaps.length / 2);
       for (let i = 0; i < pairCount; i++) used.add(5 + i);
@@ -899,7 +943,6 @@ function surfaceShader(
   // without a normal stream (e.g. GLTFLoader flatShading meshes) binds none.
   const normalInput = lit && !(flat && geometryChannels?.normal === false);
   const uvAttribute = attributes && (geometryChannels?.uv ?? true);
-  const colorWidth = attributes ? (geometryChannels?.colorSize ?? 4) : 0;
   const vertexAo = geometryChannels?.vertexAo === true;
   const occluded = vertexAo || (mapMask & 16) !== 0,
     ambientOcclusion = occluded && (environmentCode !== "" || indirectLights);
@@ -951,6 +994,7 @@ struct Light { vector: vec4<f32>, radiance: vec4<f32>, direction: vec4<f32>, con
 ${roomLighting || planeLighting ? surface.fragment(textured ? 2 : 1) : ""}
 ${studio ? fixtureWgsl(roomLighting) : ""}
 ${deriveFinish ? SURFACE_FINISH_WGSL : ""}
+${solidFinish ? SOLID_FINISH_WGSL : ""}
 struct Lighting { camera: vec4<f32>, light_params: vec4<f32>, lights: array<Light, ${clusters?.FORWARD_LIGHTS ?? MAX_LIGHTS}>${threeLights ? ", view_x: vec4<f32>, view_y: vec4<f32>, view_z: vec4<f32>" : ""} }
 @group(${textured ? 2 : 1}) @binding(0) var<uniform> lighting: Lighting;${(threeLights || useMultiScatterDirect) && !matcap ? animationDfgWgsl() : ""}${useKaplanyanAA ? "\n" + KAPLANYAN_HILL_SPECULAR_AA_WGSL : ""}${useMultiScatterDirect ? "\n" + MULTI_SCATTERING_GGX_WGSL : ""}${useEonDiffuse ? "\n" + EON_DIFFUSE_WGSL : ""}${useHorizonSpec ? "\n" + HORIZON_SPECULAR_OCCLUSION_WGSL : ""}${shadowTerminatorStrength > 0 ? "\n" + SHADOW_TERMINATOR_OFFSET_WGSL : ""}
 ${bulbs ? BULB_SPECULAR_WGSL : ""}${compact ? clusters.forwardClusterWgsl(textured ? 2 : 1) : ""}${shadowed ? (csm3Shadow ? projectedCsm3PcssWgsl(textured ? 2 : 1, true) : projectedShadowWgsl(textured ? 2 : 1, threeLights && !spotShadows, glRows, spotShadows)) : ""}${environmentCode ? "\n" + environmentCode : ""}
@@ -1321,6 +1365,7 @@ ${lighting}${fogCode}${clippingCapacity ? animationClippingWgsl() : ""}
 struct VertexOutput {${mrtActive ? "\n  @location(14) current_xyw: vec3<f32>, @location(15) delta_xyw: vec3<f32>," : ""}${hashPosLocation !== null ? `\n  @location(${hashPosLocation}) hash_pos: vec3<f32>,` : ""}
   @builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32>, @location(1) color: vec4<f32>,${instanceStride ? `\n  @location(${drawLocation}) @interpolate(flat) draw_index: u32,` : ""}
   ${lit || clippingCapacity ? "@location(2) world: vec3<f32>," : ""}${lit ? " @location(3) normal: vec3<f32>," : ""}
+  ${finishPosition ? "@location(4) finish_pos: vec3f," : ""}
   ${tangentAttribute ? "@location(4) tangent: vec4<f32>," : ""}${fogCode ? `\n  @location(${fogLocation}) fog_depth: f32,` : ""}
   ${(packedMapUvs ? Array.from({length: Math.ceil(varyingMaps.length / 2)}, (_, i) => i) : varyingMaps)
     .map((slot) => packedMapUvs ? `@location(${5 + slot}) map_uv_${slot}: vec4<f32>,` : `@location(${5 + slot}) uv_${slot}: vec2<f32>,`)
@@ -1348,6 +1393,7 @@ struct VertexOutput {${mrtActive ? "\n  @location(14) current_xyw: vec3<f32>, @l
   out.color = ${colorWidth === 3 ? "vec4<f32>(color, 1.0)" : colorWidth === 4 ? "color" : "vec4<f32>(1.0)"};${glRows ? "\n  out.position.y = -out.position.y;" : ""}
   ${instanceColor ? "out.color = vec4<f32>(out.color.rgb * instance_color, out.color.a);" : ""}
   ${lit || clippingCapacity ? "out.world = (draw_info.world_from_local * " + localPosition + ").xyz;" : ""}
+  ${finishPosition ? "out.finish_pos = position;" : ""}
   ${lit && !normalInput ? "out.normal = vec3<f32>(0.0);" : ""}${normalInput ? `out.normal = ${varyingNormal};` : ""}
   ${tangentAttribute ? "out.tangent = vec4<f32>((draw_info.world_from_local * vec4<f32>(" + localTangent + ", 0.0)).xyz, tangent.w * draw_info.uv_y.w);" : ""}
   ${mapSlots(mappedMask)
@@ -1484,6 +1530,9 @@ ${(() => {
   ${roomLighting?.glazing ? "pane_opacity = select(1.0,rgba.a,draw_info.options.y > 0.0);" : ""}
   ${deriveFinish ? `let finish = surface_finish(${flat ? "flat_normal" : "unit_vector(input.normal)"}, input.world,
     ${coordinates(0)}, color_texel.rgb, draw_info.emission_roughness.w, draw_info.world_from_local[1].w);` : ""}
+  ${solidFinish ? `let finish = solid_finish(${flat ? "flat_normal" : "unit_vector(input.normal)"}, ${finishPosition ? "input.finish_pos" : hashPosExpr}, input.world,
+    draw_info.emission_roughness.w, draw_info.options.w,
+    draw_info.options.z == 2.0 && draw_info.options.y <= 0.0 && all(draw_info.emission_roughness.rgb == vec3f(0)));` : ""}
   ${toon || matcap ? "// Generated-map derivatives/samples run before alpha discard, including instanced MASK draws." : alphaDiscardCode}
   ${
     lit
@@ -1538,8 +1587,11 @@ ${(() => {
   let physical_dielectric = select(vec3<f32>(0.04), min(physical_ratio * physical_ratio * physical_color, vec3<f32>(1.0)) * physical_intensity, draw_info.physical_specular_params.z > 0.0);
   let physical_f90 = mix(physical_intensity, 1.0, metallic);
   ` : ""}
-  ${deriveFinish ? `normal = finish.xyz${flat ? "" : " * select(-1.0, 1.0, front)"};` : ""}
-  ${threeLights && !phong && !toon ? "let source_roughness" : useKaplanyanAA ? "let source_roughness" : "let roughness"} = ${deriveFinish ? "finish.w" : "draw_info.emission_roughness.w"} ${!phong && !toon && mapMask & 2 ? "* metallic_roughness_texel.g" : mapMask & (1 << 12) ? "* roughness_texel.g" : ""};${useKaplanyanAA ? `
+  ${deriveFinish || solidFinish ? `normal = finish.xyz${flat ? "" : " * select(-1.0, 1.0, front)"};` : ""}
+  ${solidFinish && roomLighting ? `if(draw_info.options.z == 2.0){
+    normal=box_finish(i32(draw_info.world_from_local[0].w), input.world, normal);
+  }` : ""}
+  ${threeLights && !phong && !toon ? "let source_roughness" : useKaplanyanAA ? "let source_roughness" : "let roughness"} = ${deriveFinish || solidFinish ? "finish.w" : "draw_info.emission_roughness.w"} ${!phong && !toon && mapMask & 2 ? "* metallic_roughness_texel.g" : mapMask & (1 << 12) ? "* roughness_texel.g" : ""};${useKaplanyanAA ? `
   ${mipVariance ? `let source_alpha = source_roughness * source_roughness;
   let mip_roughness = sqrt(sqrt(min(1.0,source_alpha*source_alpha+min(0.15,0.24*slope_variance))));` : ""}
   let roughness = select(source_roughness, max(f3d_kaplanyan_hill_roughness(max(${mipVariance?"mip_roughness":"source_roughness"}, 0.045), normal, ${specAAVariance}, ${specAAThreshold}), 0.045), draw_info.options.z == 2.0);` : threeLights && !phong && !toon ? `
@@ -1556,7 +1608,7 @@ ${(() => {
     let packed = view_normal * 0.5 + vec3<f32>(0.5);
     rgb = select(pow(packed * 0.9478672986 + vec3<f32>(0.0521327014), vec3<f32>(2.4)), packed * 0.0773993808, packed <= vec3<f32>(0.04045));
   } else {
-    rgb = illuminate(rgba.rgb${deriveFinish ? " * glaze_albedo" : ""}, input.world, normal, metallic, roughness, ${emissionForLit}${stdIlluminateArgs});
+    rgb = illuminate(rgba.rgb${deriveFinish ? " * glaze_albedo" : solidFinish ? " * finish_albedo" : ""}, input.world, normal, metallic, roughness, ${emissionForLit}${stdIlluminateArgs});
   }` : `${coated ? "var" : "let"} rgb = illuminate(rgba.rgb${deriveFinish ? " * glaze_albedo" : ""}, input.world, normal, metallic, roughness, ${sourceCoat ? "vec3<f32>(0.0)" : emissionForLit}${otherIlluminateArgs});`}${
     coated
       ? sourceCoat ? `

@@ -47,11 +47,11 @@ sky.getContext('2d').drawImage(images[0],0,0,4096,2048);
 scene.background=new THREE.CanvasTexture(sky);
 scene.background.colorSpace=THREE.SRGBColorSpace;
 scene.background.mapping=THREE.EquirectangularReflectionMapping;
-scene.backgroundIntensity=1.46;
+scene.backgroundIntensity=.49;
 scene.backgroundRotation.set(-.035,2.185,.029);
-const sun=new THREE.DirectionalLight(0xffcf86,7.1);
-sun.position.set(-9,1.13,-13.82);
-scene.add(sun,new THREE.AmbientLight(0xcadfff,.12));
+const sun=new THREE.DirectionalLight(0xffdfa3,14);
+sun.position.set(-9,1.07,-10.65);
+scene.add(sun,new THREE.AmbientLight(0xcadfff,.018));
 
 // A repeating sheet of glazed stoneware. Keep a continuous dark joint
 // around each piece so it survives the change of scale underwater.
@@ -74,15 +74,15 @@ const mat=(color,roughness=.5,metalness=0,extra={})=>
   new THREE.MeshStandardMaterial({color,roughness,metalness,...extra});
 const light=(color,intensity)=>mat(0,1,0,{emissive:color,emissiveIntensity:intensity});
 const glass=mat(0xf6fbff,.055,0,{opacity:.042,transparent:true,depthWrite:false});
-const stone=mat(0xffefdc,.295,0,{map:texture(images[1]),normalMap:texture(images[2],true),
-  normalScale:new THREE.Vector2(.28,.28)});
+const stone=mat(0xffefdc,.24,0,{map:texture(images[1]),normalMap:texture(images[2],true),
+  normalScale:new THREE.Vector2(.19,.19)});
 const cedar=mat(0xebcaa7,.4,0,{map:texture(images[3])});
-const porcelain=mat(0x51acdc,.22,0,{map:mosaic()});
-const ivory=mat(0xf4d8b2,.73), oak=mat(0x875335,.48), ash=mat(0x382118,.48);
+const porcelain=mat(0x11748a,.22,0,{map:mosaic()});
+const ivory=mat(0xbabab0,.73), oak=mat(0x684129,.41), ash=mat(0x301e17,.48);
 const brass=mat(0xcf9151,.23,.84), steel=mat(0xb8c6c9,.15,.94), iron=mat(0x27262a,.35,.62);
-const joint=mat(0x181717,.75), navy=mat(0x063149,.31), coping=mat(0xe5d3ae,.35);
-const amber=light(0xffa247,16), opal=light(0x6be3ff,9);
-const linen=mat(0xe2d6bd,.96), towel=mat(0xe89e3b,.98);
+const joint=mat(0x181717,.75), navy=mat(0x063149,.31), coping=mat(0xb8ae93,.35);
+const amber=light(0xffbf74,23), opal=light(0x46edff,130);
+const linen=mat(0xcfc7ad,.91), towel=mat(0xffb733,.92);
 
 function mesh(g,m,x=0,y=0,z=0){
   const o=new THREE.Mesh(g,m);
@@ -119,7 +119,7 @@ function tube(m,r,points,segments=32){
 }
 
 // Water and lining, with the drain channels just proud of the waterline.
-floor(mat(0x2a9b9f,.048,0,{transparent:true,opacity:.56,depthWrite:false}),8,16,0,0,0).name='Pool Water';
+floor(mat(0x117c8c,.038,0,{transparent:true,opacity:.56,depthWrite:false}),8,16,0,0,0).name='Pool Water';
 floor(porcelain,8,16,0,-1.48,0);
 for(const k of [-1,1]){
   wall(porcelain,16,1.56,k*4,-.70,0,-k*H);
@@ -151,20 +151,21 @@ for(const [k,z] of [[1,5.15],[-1,-4.8]]){
   for(let i=0;i<5;i++)box(steel,.12,.035,.65,3.79*k,.01-i*.285,z);
 }
 
-// Seven receiving facets form the vault. Narrow laminated ribs follow
+// The receiving facets form the vault. Narrow laminated ribs follow
 // the same cross section, casting real shadows on each bay.
 const apex=5.94, radius=11.6, half=Math.asin(7/radius);
 const spring=apex+radius*(cos(half)-1);
 const vault=a=>[1+radius*sin(a),apex+radius*(cos(a)-1)];
-for(let i=0;i<7;i++){
-  const a=(2*i/7-1)*half,b=(2*(i+1)/7-1)*half;
+const bays=10;
+for(let i=0;i<bays;i++){
+  const a=(2*i/bays-1)*half,b=(2*(i+1)/bays-1)*half;
   const [x,y]=vault(a),[u,v]=vault(b),angle=-(a+b)/2;
   const length=Math.hypot(x-u,y-v);
   wall(ivory,length,24,(x+u)/2,(y+v)/2,0,0,H,angle);
   for(let j=0;j<=48;j++){
     const major=j%6===0;
-    const drop=major ? .076 : .014;
-    box(major?oak:coping,length+.012,drop*2,major ? .12 : .032,
+    const drop=major ? .024 : .006;
+    box(major?oak:coping,length+.012,drop*2,major ? .042 : .012,
       (x+u)/2+drop*sin(angle),(y+v)/2-drop*cos(angle),j*.5-12,0,0,angle);
   }
 }
@@ -205,8 +206,13 @@ for(let i=0;i<8;i++){
   wall(amber,.196,.47,7.532,1.97,z-1.5,-H);
   for(const h of [1.72,2.22])box(brass,.29,.04,.26,7.63,h,z-1.5);
 }
-wall(amber,.058,23.8,7.54,3.03,0,0,H);
-box(ash,.54,.12,24,7.74,3.12,0);
+// Cantilever with a polished underside to pick up the sconces.
+wall(mat(0xab7045,.23,.21),1.77,24,7.09,3.04,0,0,H);
+box(ash,1.78,.15,24,7.09,3.12,0);
+box(brass,.04,.068,24,6.18,3.12,0);
+wall(amber,.036,23.8,6.15,3.16,0,0,H);
+for(const h of [3.25,3.57,3.89])box(brass,.035,.03,24,6.23,h,0);
+for(let i=0;i<=30;i++)box(iron,.04,.71,.04,6.25,3.54,i*.8-12);
 for(let i=0;i<40;i++)box(oak,.12,3.35,.124,7.65,1.73,-11.5+i*.058);
 // Fluted end wall with a central dial and bronze inlays.
 for(let i=0;i<87;i++)box(oak,.083,2.13,.085,-5.94+i*.16,1.11,-11.96);
@@ -253,18 +259,36 @@ for(const [x,z,scale] of [[6.59,-9.9,1.12],[7.12,.04,.81],[-5.23,-8.99,.79]]){
 }
 
 // Recliners at the far end and a closer one on the warm side of the room.
-function recliner(x,z,angle){
+function recliner(x,z,angle,near=false){
   for(const s of [-1,1]){
     box(oak,.05,.09,1.94,x+s*.395,.4,z);
     box(oak,.05,.077,.91,x+s*.395,.4+.45*sin(angle),z-.45-.45*cos(angle),angle);
-    for(const k of [-1,1])box(ash,.06,.325,.065,x+s*.374,.24,z+k*.79,k*.17);
+    for(const k of [-1,1])box(ash,.06,.346,.065,x+s*.374,.245,z+k*.79,-k*.17);
   }
-  box(linen,.744,.083,1.42,x,.424,z+.26);
-  box(linen,.747,.09,.91,x,.425+.45*sin(angle),z-.45-.45*cos(angle),angle);
+  // Roll the edges and crown the cushions around the tufting.
+  function cushion(length,y,offset,tilt){
+    const g=new THREE.BoxGeometry(.742,.09,length,near?24:6,4,near?32:8);
+    const p=g.attributes.position;
+    for(let i=0;i<p.count;i++){
+      const a=p.getX(i),b=p.getY(i),c=p.getZ(i);
+      const u=a/.371,v=2*c/length,edge=(b/.045)**2;
+      const stitch=Math.exp(-180*(Math.abs(u)-.54)**2-2.2*sin(PI*v*2)**2);
+      const padding=(1-u*u)*(1-v*v)*(.044-.032*stitch);
+      p.setXYZ(i,a-.023*edge*u**5,b+Math.max(0,b/.045)*padding,c-.022*edge*v**5);
+    }
+    g.computeVertexNormals();
+    add(linen,g,x,y,z+offset,tilt);
+    if(near){
+      for(const s of [-1,1])post(coping,.004,length-.04,x+s*.368,y+.015*cos(tilt),z+offset+.015*sin(tilt),tilt+H);
+      post(coping,.005,.696,x,y+.015*cos(tilt)-.5*length*sin(tilt),z+offset+.015*sin(tilt)+.5*length*cos(tilt),0,0,H);
+    }
+  }
+  cushion(1.42,.424,.26,0);
+  cushion(.91,.425+.45*sin(angle),-.45-.45*cos(angle),angle);
   post(linen,.09,.71,x,.52+.76*sin(angle),z-.39-.76*cos(angle),0,0,H);
 }
-for(let i=0;i<6;i++)recliner(-4.21+i*1.82,-9.98+.13*cos(i*4),.8+.14*sin(i*4));
-recliner(5.78,7.83,.83);
+for(const i of [0,1,3,4])recliner(-4.21+i*1.82,-9.98+.26*cos(i*4),.73+.32*sin(i*4));
+recliner(5.78,7.83,.83,true);
 post(oak,.36,.046,4.88,.64,7.12);
 post(brass,.037,.56,4.88,.36,7.12);
 post(ash,.214,.035,4.88,.1,7.12);
@@ -277,23 +301,27 @@ for(const k of [-1,1]){
   const x=5.02+k*.107,z=8.97+k*.025,angle=.27*k+.26;
   add(iron,new THREE.CylinderGeometry(1,1,.04,32).scale(.07,1,.173),x,.1,z,0,angle);
   add(ash,new THREE.CylinderGeometry(1,1,.012,32).scale(.066,1,.17),x,.124,z,0,angle);
-  add(joint,new THREE.CylinderGeometry(.074,.07,.115,24,1,true,0,PI),
-    x-.052*sin(angle),.12,z-.052*cos(angle),-H,angle);
+  const strap=new THREE.CylinderGeometry(.074,.074,.115,24,1,true,0,PI);
+  strap.rotateY(-H).rotateX(-H);
+  add(linen,strap,x-.052*sin(angle),.122,z-.052*cos(angle),0,angle);
 }
 // Wrap the towel around the seat rail. Across the bend the ripples
 // rotate from vertical relief on the cushion to horizontal hanging folds.
-const cloth=new THREE.PlaneGeometry(1.14,.85,80,64);
+const cloth=new THREE.PlaneGeometry(1.22,.96,96,84);
 const pos=cloth.attributes.position;
 for(let i=0;i<pos.count;i++){
   const u=pos.getX(i),v=pos.getY(i);
-  const s=u-.13+.051*sin(8*v)+.09*v;
+  const s=u-.14+.055*sin(8*v)+.14*v;
   const bend=Math.max(0,Math.min(H,s/.072)),hang=Math.max(0,s-.072*H);
   const crease=sin(v*28+u*3+1.5*sin(12*v-4*u))+.4*sin(v*57-3*u);
-  const hem=.006*Math.exp(-((Math.abs(v)-.407)**2)/.000035);
-  const fold=.009+.024*(1+sin(u*9+v*7))*(.8+.55*crease)+.008*crease+hem;
+  const hem=.012*Math.exp(-((Math.abs(v)-.46)**2)/.00008);
+  const fold=.017+.033*(1+sin(u*9+v*7))*(.88+.57*crease)+.014*crease+hem;
   const radius=.072+fold;
-  pos.setXYZ(i,5.36-Math.min(s,0)-radius*sin(bend)-.08*hang*crease,
-    .407+radius*cos(bend)-hang,8.035-v+.04*sin(u*9+v*6)+.024*crease);
+  const x=5.38-Math.min(s,0)-radius*sin(bend)-.08*hang*crease;
+  const z=8.035-v+.04*sin(u*9+v*6)+.024*crease;
+  const cushion=.468+.044*Math.max(0,1-((x-5.78)/.371)**2)*Math.max(0,1-((z-8.09)/.71)**2);
+  const rest=cushion-.072-.016*Math.min(1,Math.abs(s)*9);
+  pos.setXYZ(i,x,Math.max(s<0?cushion+.002:.086,rest+radius*cos(bend)-hang),z);
 }
 cloth.computeVertexNormals();
 towel.side=THREE.DoubleSide;
@@ -306,10 +334,16 @@ for(const [m,b] of batches){
 }
 
 const views=[
-  [[4.35,1.88,11.72],[2.04,.77,-.95]],
+  [[4.74,1.49,11.78],[1.45,.56,-.95]],
   [[-4.98,1.22,8.84],[1.7,1.52,-2.9]],
   [[4.92,1.27,7.14],[-2.45,.72,-1.35]],
   [[1.32,2.44,-10.37],[.1,.31,1.2]]
+];
+// In portrait, lead with the window reflection and keep the clock in
+// the second view. Reframe on rotation without restarting the tour.
+const portrait=[
+  [[3.88,1.08,10.15],[-3.6,.93,-1.75]],
+  [[-4.98,1.22,8.84],[.18,1.17,-2.9]]
 ];
 const motion=matchMedia('(prefers-reduced-motion: reduce)');
 const renderer=new THREE.WebGLRenderer({antialias:true});
@@ -325,7 +359,7 @@ function refresh(frames){
 }
 function view(index){
   current=(index+views.length)%views.length;
-  const [eye,target]=views[current];
+  const [eye,target]=camera.aspect<1 && portrait[current] || views[current];
   camera.position.set(...eye);camera.lookAt(...target);
   refresh(1);
 }
@@ -337,14 +371,15 @@ addEventListener('keydown',e=>{
   if(e.key==='Home')view(0);
 });
 function resize(){
+  renderer.setPixelRatio(devicePixelRatio);
   renderer.setSize(innerWidth,innerHeight);
   camera.aspect=innerWidth/innerHeight;
   camera.fov=54+28*Math.max(0,1-camera.aspect);
   camera.updateProjectionMatrix();
+  view(current);
   // Allow the progressive lightmaps to converge after reallocation.
   refresh(96);
 }
-view(0);
 resize();
 status.hidden=true;
 addEventListener('resize',resize);

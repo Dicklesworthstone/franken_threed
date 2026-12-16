@@ -1306,9 +1306,10 @@ test("studio relief follows each accepted draw and leaves authored normal maps a
       const options = { shading: "metallic-roughness", baseColorTexture: texture(), texCoords: uvTriangle() };
       const mesh = await renderer.addMesh(normalGpu(), options);
       const mapped = await renderer.addMesh(normalGpu(), { ...options, normalTexture: texture() });
+      const solid = await renderer.addMesh(normalGpu(), { shading: "metallic-roughness" });
       const source = { desc: [{ finish: 2 }] };
-      renderer.render(frame([{ mesh, source }, mesh, mapped], { lighting: lighting() }));
-      const [tile, plain, authored] = d.passes[0].draws;
+      renderer.render(frame([{ mesh, source }, mesh, mapped, solid], { lighting: lighting() }));
+      const [tile, plain, authored, untextured] = d.passes[0].draws;
       assert.equal(tile.snapshot[39], forwardStudio ? 2 : 0);
       assert.equal(plain.snapshot[39], 0);
       const code = tile.pipeline.fragment.module.code;
@@ -1316,7 +1317,13 @@ test("studio relief follows each accepted draw and leaves authored normal maps a
         assert.match(code, /normal = finish.xyz/);
         assert.match(code, /source_roughness = finish.w/);
       } else assert.doesNotMatch(code, /surface_finish/);
-      assert.doesNotMatch(authored.pipeline.fragment.module.code, /surface_finish/);
+      assert.doesNotMatch(authored.pipeline.fragment.module.code, /surface_finish|solid_finish/);
+      const bare = untextured.pipeline.fragment.module.code;
+      if (forwardStudio) {
+        assert.match(bare, /out.finish_pos = position/);
+        assert.match(bare, /let finish = solid_finish\(.*input.finish_pos/);
+        assert.match(bare, /rgba.rgb \* finish_albedo/);
+      } else assert.doesNotMatch(bare, /solid_finish|finish_pos/);
     } finally { renderer.dispose(); }
   }
 });
