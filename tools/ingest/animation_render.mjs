@@ -779,7 +779,7 @@ function surfaceShader(
   coordinateMask = 0,
   depthOnly = false,
   shadowed = false,
-  environmentCode = "",
+  environmentReceiver = null,
   instanceStride = 0,
   coated = false,
   geometryChannels = null,
@@ -847,7 +847,10 @@ function surfaceShader(
   const sourcePhysical = threeLights && !phong && !toon && !matcap;
   const studio = visualQuality?.forwardStudio === true && threeLights && !toon && !matcap && !depthOnly && !mrtActive;
   const shadowedKey = studio && shadowed && !spotShadows;
-  const roomLighting = lit && studio && visualQuality.surfaceLight;
+  const surface = lit && studio && visualQuality.surfaceLight;
+  const roomLighting = surface?.singlePlane ? null : surface;
+  const planeLighting = surface?.singlePlane && sourcePhysical;
+  const environmentCode = environmentReceiver?.environmentLightingWgsl(textured ? 2 : 1, sourcePhysical, planeLighting) ?? "";
   // A shared panorama arrives through the room's windows. Sampling the
   // full sphere again here would light closed walls from the outside.
   const environmentGate = mrtDeferredEligible ? "!defer_indirect" :
@@ -945,7 +948,7 @@ function surfaceShader(
   const lighting = lit
     ? /* wgsl */ `
 struct Light { vector: vec4<f32>, radiance: vec4<f32>, direction: vec4<f32>, cone: vec4<f32> }
-${roomLighting ? roomLighting.fragment(textured ? 2 : 1) : ""}
+${roomLighting || planeLighting ? surface.fragment(textured ? 2 : 1) : ""}
 ${studio ? fixtureWgsl(roomLighting) : ""}
 ${deriveFinish ? SURFACE_FINISH_WGSL : ""}
 struct Lighting { camera: vec4<f32>, light_params: vec4<f32>, lights: array<Light, ${clusters?.FORWARD_LIGHTS ?? MAX_LIGHTS}>${threeLights ? ", view_x: vec4<f32>, view_y: vec4<f32>, view_z: vec4<f32>" : ""} }
@@ -972,8 +975,12 @@ ${matcap ? "" : `fn illuminate(base: vec3<f32>, position: vec3<f32>, normal: vec
   let nv = max(dot(normal, view), 0.0);${threeLights || useMultiScatterDirect ? `
   let dfg = f3d_dfg(roughness, clamp(dot(normal, view), 0.0, 1.0));
   let dfg_ess = dfg.x + dfg.y;` : ""}
+  ${planeLighting ? `var plane = vec4f(0);
+  if (draw_info.world_from_local[0].w == 0.0 && draw_info.options.z == 2.0) {
+    plane = plane_reflection(position, roughness);
+  }` : ""}
   var result = emission;${environmentCode ? `
-  ${environmentGate ? "if (" + environmentGate + ") { " : ""}result += environment_lighting(base, normal, view, metallic, roughness, draw_info.options.z == 2.0${sourcePhysical ? ", specular_color, specular_f90" : ""})${ambientOcclusion ? " * occlusion" : ""};${environmentGate ? " }" : ""}` : ""}
+  ${environmentGate ? "if (" + environmentGate + ") { " : ""}result += environment_lighting(base, normal, view, metallic, roughness, draw_info.options.z == 2.0${sourcePhysical ? ", specular_color, specular_f90" : ""}${planeLighting ? ", plane" : ""})${ambientOcclusion ? " * occlusion" : ""};${environmentGate ? " }" : ""}` : ""}
   ${shadowedKey ? "var studio_key = vec3f(1.0);" : ""}
   ${compact ? `let cell = forward_cell(position);
   for (var k = 0u; k < cell.count; k++) {
@@ -1235,8 +1242,9 @@ ${matcap ? "" : `fn illuminate(base: vec3<f32>, position: vec3<f32>, normal: vec
     let spec = cards + sky + vec3f(0.95, 0.76, 0.58) * (0.5 + 0.5 * r.y) * smoothstep(-0.88, 0.10, r.z) +
       edge * edge * (vec3f(0.45, 1.5, 3.1) * rim + vec3f(1.7, 1.05, 0.58) * key);
     ${environmentCode ? "" : `result = emission + (result - emission) * mix(vec3f(1.0), vec3f(0.24, 0.27, 0.36), strength);`}
-    result += strength * (base * (1.0 - m) * fill + fresnel * spec)${ambientOcclusion ? " * occlusion" : ""};
+    result += strength * (base * (1.0 - m) * fill + fresnel * spec${planeLighting && !environmentCode ? " * (1.0 - plane.a)" : ""})${ambientOcclusion ? " * occlusion" : ""};
   }` : ""}
+  ${planeLighting && !environmentCode ? `result += plane.rgb * (mix(specular_color, base, metallic) * dfg.x + vec3f(specular_f90 * dfg.y))${ambientOcclusion ? " * occlusion" : ""};` : ""}
   return result;
 }
 `}
@@ -2606,7 +2614,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
               coordinateMask,
               format === null,
               shadowed && !matcap,
-              environmentLit && !matcap ? environmentReceiver.environmentLightingWgsl(textured ? 2 : 1, threeLights && !phong && !toon) : "",
+              environmentLit && !matcap ? environmentReceiver : null,
               instancing && !nativeInstances ? stride : 0,
               coated,
               geometry?.channels,
@@ -3335,7 +3343,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
       (side === "back" ? "back-" : "");
     // Only the forward, untextured path has both a spare UV varying and
     // vertex slot 4. Author AO, screen AO and room lighting take precedence.
-    const bake = visualQuality?.forwardStudio && !mrtGbuffer && !surfaceLight &&
+    const bake = visualQuality?.forwardStudio && !mrtGbuffer && (!surfaceLight || surfaceLight.singlePlane) &&
       mutable && !instances && !mutable.channels.colorSize && mode === 2 &&
       !coated && !flat && !mapMask && topology === "triangles" && alphaMode === "OPAQUE"
       ? visualQuality.dracoOcclusion?.(mutable.source) : null;

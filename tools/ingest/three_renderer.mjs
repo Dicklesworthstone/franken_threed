@@ -503,7 +503,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
               device.limits?.maxStorageBuffersPerShaderStage >= 2 && roomCandidate(scene, selectedBackground, device.limits);
             if (previous && previous.key === key && previous.glRows === glRows && (previous.clipping || !clipping) &&
                 (!room || previous.room && (!room.glossy || previous.room.glossy) &&
-                  room.volume === previous.room.volume &&
+                  room.singlePlane === previous.room.singlePlane && room.volume === previous.room.volume &&
                   (!room.large || previous.room.large) &&
                   (!room.panorama || previous.room.panorama || previous.room.water) &&
                   (room.mapCount ?? 4) <= (previous.room.mapCount ?? 4) &&

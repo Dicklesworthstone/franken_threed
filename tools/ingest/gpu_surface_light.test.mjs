@@ -42,6 +42,39 @@ test('only bounded room geometry participates, without mutating public transform
   assert.equal(bake.diagnostics.charts,0);
 });
 
+test('a single polished plane needs a rigid prop and never promotes a room bake or shadow',()=>{
+  const {scene,floor,wall}=interior(THREE);
+  scene.remove(wall);
+  scene.add(new THREE.DirectionalLight());
+  const prop=new THREE.Mesh(new THREE.SphereGeometry(),new THREE.MeshStandardMaterial({metalness:1,roughness:0.1}));
+  scene.add(prop);
+  const profile=roomCandidate(scene);
+  assert.deepEqual(profile,{singlePlane:true,glossy:true});
+  const owner=createSurfaceLight({},profile);
+  const update=()=>owner.update(scene.children,[],[0,1,2]);
+  update();
+  assert.equal(owner.planeReceiver(prop),false);
+  assert.equal(owner.planeReceiver(floor),true);
+  assert.equal(owner.chart(floor),0);
+  assert.equal(owner.chart(prop),-1);
+  for(const [m,key,value] of [[floor.material,'roughness',0.4],[floor.material,'colorWrite',false],
+      [floor.material,'transparent',true],[floor.material,'transmission',1],[floor.material,'alphaTest',0.2],
+      [floor.material,'visible',false],[prop.material,'colorWrite',false],[prop,'visible',false],
+      [prop.geometry.drawRange,'count',0],[prop,'isInstancedMesh',true]]){
+    const previous=m[key];
+    m[key]=value;
+    assert.equal(roomCandidate(scene),null,key);
+    if(key==='roughness')assert.equal(owner.planeReceiver(floor),true);
+    update();
+    if(m===floor.material)assert.equal(owner.chart(floor),-1,key);
+    m[key]=previous;
+  }
+  scene.add(wall);
+  assert.equal(roomCandidate(scene).singlePlane,undefined);
+  update();
+  assert.equal(owner.chart(floor),-1);
+});
+
 test('a BackSide room with six emissive boxes retains all faces under the bounded lighting profile',()=>{
   const scene=new THREE.Scene(), box=new THREE.BoxGeometry();
   const shell=new THREE.Mesh(box,new THREE.MeshStandardMaterial({side:THREE.BackSide}));
@@ -1049,6 +1082,45 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       await matteHit(blueTint,undefined,new T.Matrix4().elements);
       await matteHit(blueTint);
       await matteHit(blueTint,null);
+      const solo=createSurfaceLight(device,{singlePlane:true});
+      let bytes=0;
+      const entries=solo.allocate((r,n)=>{resources.push(r);bytes+=n;return r;});
+      const soloShader=device.createShaderModule({code:solo.fragment(0)+\`
+        @group(0) @binding(0) var<storage,read_write> hits:array<vec4f>;
+        @compute @workgroup_size(1) fn sample_plane(){
+          hits[0]=plane_reflection(vec3f(0),0.1);
+          hits[1]=plane_reflection(vec3f(0),0.3);
+        }\`});
+      const pipe=device.createComputePipeline({layout:'auto',compute:{module:soloShader,entryPoint:'sample_plane'}});
+      const soloGroup=device.createBindGroup({layout:pipe.getBindGroupLayout(0),entries:[
+        {binding:0,resource:{buffer:localOut}},...entries]});
+      rankedCamera.lookAt(0,0,0);rankedCamera.updateMatrixWorld();
+      const clip=new T.Matrix4().multiplyMatrices(rankedCamera.projectionMatrix,rankedCamera.matrixWorldInverse).elements;
+      area.plane=[];
+      async function planeHit(color,view=clip,panels=[floor]){
+        solo.update(panels,[ambient],[0,1,2]);
+        if(color)solo.collect({count:3,first:0,vertexBuffers:[vbo]},still,layout,still.matrixWorld.elements,color);
+        const enc=device.createCommandEncoder();
+        solo.encode(enc,view);
+        const pass=enc.beginComputePass();
+        pass.setPipeline(pipe);pass.setBindGroup(0,soloGroup);pass.dispatchWorkgroups(1);pass.end();
+        enc.copyBufferToBuffer(localOut,0,read,0,32);
+        device.queue.submit([enc.finish()]);
+        await read.mapAsync(GPUMapMode.READ);
+        const {mirror}=solo.diagnostics;
+        area.plane.push([mirror.frames,...new Float32Array(read.getMappedRange(),0,8)]);
+        read.unmap();
+      }
+      await planeHit(blueTint);
+      await planeHit(blueTint);
+      ambient.intensity=2.5;
+      await planeHit(blueTint);
+      await planeHit([1,0,0,1]);
+      await planeHit(null);
+      await planeHit(blueTint,new T.Matrix4().elements);
+      await planeHit(blueTint);
+      await planeHit(blueTint,clip,[]);
+      area.solo={...solo.diagnostics,allocated:bytes};
       fixtureGpu.dispose();
       localOut.destroy();
       ranked.dispose();
@@ -1519,6 +1591,17 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
     assert.deepEqual(matteTurn.slice(3),matteBlue.slice(3));
     assert.deepEqual(backInView.slice(3),matteBlue.slice(3));
     for(const row of [emptyRoom,ortho,hidden])assert.equal(row[6],0);
+    const [planeBlue,,planeDim,planeRed]=a.plane;
+    assert.deepEqual(a.plane.map(row=>row[0]),[1,1,2,3,3,3,4,4]);
+    assert.deepEqual(a.plane[1],planeBlue);
+    assert.deepEqual(a.plane[6].slice(1),planeDim.slice(1));
+    assert.ok(planeBlue[3]>0 && planeBlue[4]===1 && planeBlue[7]>0 && Math.abs(planeBlue[8]-0.5)<0.001);
+    assert.ok(Math.abs(planeBlue[3]-2*planeDim[3])<0.001 && planeRed[1]>0 && planeRed[3]===0);
+    for(const i of [4,5,7])assert.deepEqual(a.plane[i].slice(1),[0,0,0,0,0,0,0,0]);
+    const {solo}=a;
+    assert.equal(solo.bytes,solo.allocated);
+    assert.equal(solo.mirror.volumeFrames,undefined);
+    assert.deepEqual([solo.samples,solo.probes,solo.mirror.shadowFrames],[0,0,0]);
     assert.deepEqual(result.waves.map(r=>r.frames),[1,1,2,2,2]);
     const [start,paused,moving]=result.waves;
     assert.equal(new Set(start.layers.map(layer=>layer[1])).size,4,'distinct focal planes');

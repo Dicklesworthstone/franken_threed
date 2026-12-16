@@ -7,7 +7,7 @@ const PATCHES=12;
 const SUN_GRID=256, SUN_BYTES=SUN_GRID*SUN_GRID*8;
 const SKY_BASE=512, SKY_DETAIL=2048, SKY_ROUGH=128;
 const skySize=w=>(w*w+SKY_ROUGH*SKY_ROUGH)/2;
-const WATER_GRID=192, ATLAS=512;
+const WATER_GRID=192, ATLAS=512, PROP_VERTICES=240000;
 const VIEW_WORDS=4+16; // eye and reflection view-projection
 const MIRROR_SCALE=0.92; // leave space around the frustum for wave displacement
 const STRIP=2*(WATER_GRID+1)+2;
@@ -1070,12 +1070,25 @@ fn pool_view(rgb:vec3f,eye:vec4f,x:vec3f,pixel:vec2f) -> vec3f {
 }
 `;
 
-function fragment(group,mirror,glazing,water,shadows,volume) {
-  return /* wgsl */ `
+function fragment(group,profile) {
+  const {glossy:mirror,glazing,water,propShadows:shadows,volume,singlePlane}=profile;
+  const header = /* wgsl */ `
 @group(${group}) @binding(12) var<storage,read> room: Room;
 ${mirror?`@group(${group}) @binding(13) var mirror_map:texture_2d<f32>;`:""}
 ${mirror||volume?`@group(${group}) @binding(14) var mirror_sampler:sampler;`:""}
-${common}
+${common}`;
+  if(singlePlane)return header+/* wgsl */ `
+// The atlas stores premultiplied radiance and coverage. Where the virtual
+// camera sees no object, leave the original environment entirely intact.
+fn plane_reflection(x:vec3f,rough:f32) -> vec4f {
+  if(room.eye.w<=0.0 || rough>=0.4){return vec4f(0);}
+  let center=mirror_uv(room.mirrorClip*vec4f(x,1));
+  if(any(abs(center-0.5)>vec2f(0.5))){return vec4f(0);}
+  let lod=log2(1.0+rough*rough*(${ATLAS}.0*0.22));
+  return textureSampleLevel(mirror_map,mirror_sampler,center,lod)*(1.0-smoothstep(0.2,0.4,rough));
+}
+`;
+  return header+/* wgsl */ `
 ${volume?`
 @group(${group}) @binding(16) var nearby:texture_3d<f32>;
 fn nearby_prop(x:vec3f,n:vec3f,d:vec3f,limit:f32,cone:f32) -> vec4f {
@@ -1674,7 +1687,7 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
 // Perspective mirrors use the reflected camera frustum. Other mirrors
 // project onto the chart from the virtual eye. The room panels themselves
 // use exact rays, including when they lie behind the real camera.
-const reflectionShader = water => /* wgsl */ `
+const reflectionShader = (water,singlePlane) => /* wgsl */ `
 @group(0) @binding(0) var<storage,read> room: Room;
 ${common}
 ${water?poolSun:""}
@@ -1793,8 +1806,8 @@ ${water?`
     color=mix(color,room.sky.rgb*(0.28+0.22*n.y),fill);
     return vec4f(color*transmission,1.0-0.5*fraction);
   }`:""}
-  let proximity=exp(-abs(height)/max(room.state.z,room.bounds.w*0.04));
-  return vec4f(color*transmission,0.5+0.5*proximity);
+  ${singlePlane?"return vec4f(color,1.0);":`let proximity=exp(-abs(height)/max(room.state.z,room.bounds.w*0.04));
+  return vec4f(color*transmission,0.5+0.5*proximity);`}
 }
 `;
 
@@ -1842,8 +1855,27 @@ fn splat(index:vec3i,c:vec3f,w:f32){
 }
 `;
 
-function createPropViews(device,glossy,shadows,layoutCode,baseBytes,water,volume) {
-  const size=ATLAS, slots=32, maxVertices=240000, pipelines=new Map();
+// A separable [1,3,3,1] footprint in four bilinear taps. Filter radiance
+// and coverage together, only when a new virtual camera image was drawn.
+const mirrorMips = /* wgsl */ `
+@group(0) @binding(0) var source:texture_2d<f32>;
+@group(0) @binding(1) var linear_filter:sampler;
+@vertex fn full(@builtin(vertex_index) i:u32) -> @builtin(position) vec4f {
+  return vec4f(f32(i&1u)*4.0-1.0,f32(i>>1u)*4.0-1.0,0,1);
+}
+@fragment fn soften(@builtin(position) p:vec4f) -> @location(0) vec4f {
+  let pixel=1.0/vec2f(textureDimensions(source));
+  let uv=2.0*p.xy*pixel;
+  let a=vec2f(0.75,0.75)*pixel;
+  let b=vec2f(0.75,-0.75)*pixel;
+  return 0.25*(textureSampleLevel(source,linear_filter,uv-a,0)+textureSampleLevel(source,linear_filter,uv+a,0)
+    +textureSampleLevel(source,linear_filter,uv-b,0)+textureSampleLevel(source,linear_filter,uv+b,0));
+}
+`;
+
+function createPropViews(device,layoutCode,baseBytes,profile) {
+  const {glossy,propShadows:shadows,water,volume,singlePlane}=profile;
+  const size=ATLAS, slots=32, maxVertices=PROP_VERTICES, pipelines=new Map();
   let texture,wet,depth,shadowDepth,fixedDepth,shader,shadowFrames=0,cast=false,wasCasting=false;
   let wetFrames=0, wetDraws=0, lastWet=false;
   let rebuild=false, shadowDraws=0, shadowVertices=0, fixedFrames=0;
@@ -1852,6 +1884,9 @@ function createPropViews(device,glossy,shadows,layoutCode,baseBytes,water,volume
   let fixedVolume=null, volumeReuses=0;
   let tintChanged=false,finishChanged=false;
   let lastCount=0, draws=0, frames=0, vertices=0, changed=true;
+  const mipBytes=singlePlane?8*((size/2)**2+(size/4)**2+(size/8)**2):0;
+  const levels=[];
+  let soften;
   function dropCache(){
     fixedVolume?.destroy();
     fixedVolume=null;
@@ -1859,15 +1894,31 @@ function createPropViews(device,glossy,shadows,layoutCode,baseBytes,water,volume
   function allocate(remember) {
     const make=(format,bpp,usage)=>remember(device.createTexture({size:[size,size],format,usage}),size*size*bpp).createView();
     const entries=[];
+    const sampler=glossy||volume?device.createSampler({magFilter:'linear',minFilter:'linear',mipmapFilter:singlePlane?'linear':'nearest'}):null;
     if(glossy){
-      texture=make('rgba16float',8,16|4|1);
+      const map=remember(device.createTexture({size:[size,size],format:'rgba16float',mipLevelCount:singlePlane?4:1,usage:16|4|1}),size*size*8+mipBytes);
       depth=make('depth24plus',4,16);
-      entries.push({binding:13,resource:texture});
+      texture=map.createView({baseMipLevel:0,mipLevelCount:1});
+      entries.push({binding:13,resource:singlePlane?map.createView():texture});
+      if(singlePlane)prepareFilter(map,sampler);
     }else if(volume){
       // Rasterization needs an attachment even when only writing storage.
       depth=remember(device.createTexture({size:[vx,vz],format:'depth24plus',usage:16}),vx*vz*4).createView();
     }
-    if(glossy || volume)entries.push({binding:14,resource:device.createSampler({magFilter:'linear',minFilter:'linear'})});
+    function prepareFilter(map,sampler){
+      const module=device.createShaderModule({label:'F3D mirror filter',code:mirrorMips});
+      soften=device.createRenderPipeline({layout:'auto',vertex:{module,entryPoint:'full'},
+        fragment:{module,entryPoint:'soften',targets:[{format:'rgba16float'}]}});
+      let source=texture;
+      for(let i=1;i<4;i++){
+        const view=map.createView({baseMipLevel:i,mipLevelCount:1});
+        const group=device.createBindGroup({layout:soften.getBindGroupLayout(0),entries:[
+          {binding:0,resource:source},{binding:1,resource:sampler}]});
+        levels.push({view,group});
+        source=view;
+      }
+    }
+    if(sampler)entries.push({binding:14,resource:sampler});
     if(volume){
       scratch=remember(device.createBuffer({label:'F3D prop coverage',size:volumeBytes,usage:128|8|4}),volumeBytes);
       grid=remember(device.createTexture({label:'F3D local reflections',size:volumeSize,dimension:'3d',format:'rgba8unorm',usage:4|2}),volumeBytes);
@@ -2022,6 +2073,7 @@ function createPropViews(device,glossy,shadows,layoutCode,baseBytes,water,volume
     const membershipChanged=selectProps();
     if(!draws)words[3]=0;
     const perspective=words[3] && projection && (projection[3] || projection[7] || projection[11]);
+    if(singlePlane && !perspective)words[3]=0;
     if(perspective)words.set(projection,4);
     else words.fill(0,4,VIEW_WORDS);
     const end=VIEW_WORDS+draws*20;
@@ -2085,7 +2137,14 @@ function createPropViews(device,glossy,shadows,layoutCode,baseBytes,water,volume
       encoder.copyBufferToTexture({buffer:scratch,bytesPerRow:vx*4,rowsPerImage:vy},{texture:grid},volumeSize);
       volumeFrames++;
     }
-    if(refresh){draw(encoder,buffer,'mirror');frames++;}
+    if(refresh){
+      draw(encoder,buffer,'mirror');
+      for(const {view,group} of levels){
+        const pass=encoder.beginRenderPass({label:'F3D mirror filter',colorAttachments:[{view,loadOp:'clear',storeOp:'store'}]});
+        pass.setPipeline(soften);pass.setBindGroup(0,group);pass.draw(3);pass.end();
+      }
+      frames++;
+    }
     const captureWet=complete && wetDraws>0;
     if(captureWet && (refresh || !lastWet)){draw(encoder,buffer,'wet');wetFrames++;}
     lastWet=captureWet;
@@ -2093,7 +2152,7 @@ function createPropViews(device,glossy,shadows,layoutCode,baseBytes,water,volume
   }
   function draw(encoder,buffer,mode,dynamic){
     const voxel=mode==='volume', under=mode==='wet', shadow=!voxel && !under && mode!=='mirror';
-    shader??=device.createShaderModule({label:'F3D prop views',code:layoutCode+reflectionShader(water)+(volume?volumeShader:'')});
+    shader??=device.createShaderModule({label:'F3D prop views',code:layoutCode+reflectionShader(water,singlePlane)+(volume?volumeShader:'')});
     const pass=encoder.beginRenderPass(voxel?{label:'F3D local reflections',colorAttachments:[],
       depthStencilAttachment:{view:depth,depthLoadOp:'clear',depthClearValue:1,depthStoreOp:'discard'}}
       :shadow?{label:'F3D moving sunlight blockers',colorAttachments:[],
@@ -2132,7 +2191,7 @@ function createPropViews(device,glossy,shadows,layoutCode,baseBytes,water,volume
     pass.end();
   }
   return {begin,collect,encode,allocate,dropCache,get cacheBytes(){return fixedVolume?volumeBytes:0;},
-    bytes:size*size*((glossy?12:0)+(shadows?8:0)+(water?8:0))+(volume?2*volumeBytes+(glossy?0:vx*vz*4):0),
+    bytes:mipBytes+size*size*((glossy?12:0)+(shadows?8:0)+(water?8:0))+(volume?2*volumeBytes+(glossy?0:vx*vz*4):0),
     get stats(){return {frames,draws,vertices,size,shadowFrames,fixedFrames,shadowDraws,shadowVertices,
       ...(volume?{volumeFrames,volumeDraws,volumeVertices,volumeReuses}:{}),...(water?{wetFrames,wetDraws}:{})};}};
 }
@@ -2596,6 +2655,11 @@ export function isRoomPanel(obj){
   return standardMesh(obj) && Boolean(rects(obj.geometry));
 }
 
+function polishedPlane(m){
+  return m.isMeshStandardMaterial && m.roughness<0.4 && !m.transparent && !m.transmission &&
+    m.colorWrite!==false && !m.alphaMap;
+}
+
 function areaSource(m){
   return m.emissive && !m.isMeshBasicMaterial && !m.emissiveMap && m.colorWrite!==false &&
     !m.transparent && !m.transmission && Math.max(m.emissive.r,m.emissive.g,m.emissive.b)>0;
@@ -2606,7 +2670,7 @@ function areaSource(m){
 const physicalMaps=['map','normalMap','emissiveMap','aoMap','roughnessMap','metalnessMap','alphaMap',
   'clearcoatMap','clearcoatNormalMap','clearcoatRoughnessMap','specularIntensityMap','specularColorMap'];
 export function roomCandidate(root,background=root.background,limits) {
-  let polished=false;
+  let polished=false, singlePlane=false, rigid=false;
   const textures=limits?.maxSampledTexturesPerShaderStage??16;
   let fits=textures>=16 && (limits?.maxTextureDimension3D??128)>=128 &&
     (limits?.maxStorageBufferBindingSize??volumeBytes)>=volumeBytes && (limits?.maxBufferSize??volumeBytes)>=volumeBytes;
@@ -2626,12 +2690,16 @@ export function roomCandidate(root,background=root.background,limits) {
     if(!charts){
       if(!obj.material.transparent && !obj.material.transmission){
         props=true;
+        const g=obj.geometry, size=g.index?.count??g.attributes.position?.count;
+        if(!g.isInstancedBufferGeometry && obj.material.colorWrite!==false &&
+           size>0 && size<=PROP_VERTICES && g.drawRange?.count!==0)rigid=true;
         if(!obj.geometry.isInstancedBufferGeometry && obj.material.metalness>0 && obj.material.roughness<0.4)polished=true;
       }
       return;
     }
     count++;
     faces+=charts.length;
+    if(count===1 && charts.length===1 && polishedPlane(obj.material))singlePlane=true;
     const tex=obj.material.map;
     if(tex && !tex.isRenderTargetTexture && obj.geometry.attributes[tex.channel?'uv'+tex.channel:'uv'])maps.add(tex);
     if(!areaSource(obj.material))ordinary+=charts.length;
@@ -2640,6 +2708,10 @@ export function roomCandidate(root,background=root.background,limits) {
     if(charts.length===1 && waterMaterial(obj))water=true;
   });
   const image=panoramaSource(background);
+  // A showroom floor is a reflector, not an enclosure. Keep the source
+  // environment and forward lighting, including on the receiver itself.
+  if(count===1 && singlePlane && rigid && fits && !water)
+    return {singlePlane:true,glossy:true,...(image?{panorama:true}:{})};
   const detail=image?.width>=SKY_DETAIL && image.height>=SKY_DETAIL/2;
   return count>=2 && ordinary<=LIMIT && faces<=LIT_LIMIT ? {glossy:glossy||water,
     ...(fits && polished && !water?{volume:true}:{}),
@@ -2810,12 +2882,12 @@ function poolShelter(words,at,count) {
 
 // One resident buffer per participating scene. A settled, camera-only frame
 // neither dispatches the baker nor uploads the lightmaps.
-export function createSurfaceLight(device,{glossy=false,glazing=false,water=false,panorama=false,propShadows=false,volume=false,large=false,detailedSky=false,mapCount=4}={}) {
-  glossy ||= water;
+export function createSurfaceLight(device,{glossy=false,glazing=false,water=false,panorama=false,propShadows=false,volume=false,large=false,detailedSky=false,mapCount=4,singlePlane=false}={}) {
+  glossy ||= water || singlePlane;
   glazing ||= water;
   // Use the larger layout only for rooms with many emitting faces. Shader
   // strides, CPU uploads and the view passes all share one capacity.
-  const capacity=large?LIT_LIMIT:LIMIT;
+  const capacity=singlePlane?1:large?LIT_LIMIT:LIMIT;
   // Share repeated maps across faces. Keep the original four slots for
   // small rooms and never reserve more than one map per admitted face.
   const mapCapacity=Math.min(capacity,Math.max(4,Math.floor(mapCount)));
@@ -2829,7 +2901,8 @@ export function createSurfaceLight(device,{glossy=false,glazing=false,water=fals
 const ROOM_IMAGE_WORDS=${mapCapacity*MAP_WORDS}u;
 const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
   volume=volume && !water;
-  const mirror=glossy||volume||propShadows?createPropViews(device,glossy,propShadows,layoutCode,baseBytes,water,volume):null;
+  const profile={glossy,glazing,water,propShadows,volume,singlePlane};
+  const mirror=glossy||volume||propShadows?createPropViews(device,layoutCode,baseBytes,profile):null;
   const optics=new Float32Array(4+6*WAKES), uploaded=optics.slice();
   const boxOffset=BYTES+optics.byteLength;
   const boxes=new Float32Array(4+16*BOX_LIMIT), lastBoxes=boxes.slice();
@@ -2918,7 +2991,8 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
         if(waterLevel!=null && ids.get(o)+1===optics[0] && cmd.count)waterDrawn=true;
         return;
       }
-      if(!water && previous[3]>0)support(cmd,o,g,world);
+      if(singlePlane && o?.material?.colorWrite===false)return;
+      if(!water && !singlePlane && previous[3]>0)support(cmd,o,g,world);
       if(!mirror)return;
       let under=waterLevel!=null;
       const s=under && o?.geometry?.boundingSphere;
@@ -3097,7 +3171,8 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
       if(trans>=1 && m.transparent && m.opacity===0)continue;
       if(count+faces.length>capacity){ids.clear();break;}
       ids.set(source,count);
-      if(glossy && eye && faces.length===1 && m.roughness<0.4 && !m.transparent && !trans){
+      if(glossy && eye && faces.length===1 && m.roughness<0.4 && !m.transparent && !trans &&
+         (!singlePlane || polishedPlane(m))){
         const p=faces[0], area=p.w*p.h;
         if(area>largest && dot(sub(eye,p.center),p.n)>0.0001){mirrorId=count;largest=area;}
       }
@@ -3106,7 +3181,7 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
         const area=faces[0].w*faces[0].h;
         if(area>waterArea){waterId=count;waterArea=area;surface=o.id??o;}
       }
-      const tex=m.map, uv=tex && g.attributes[tex.channel?'uv'+tex.channel:'uv'];
+      const tex=singlePlane?null:m.map, uv=tex && g.attributes[tex.channel?'uv'+tex.channel:'uv'];
       let slot=0;
       if(uv && tex.matrix && !tex.isRenderTargetTexture){
         let record=maps.get(tex);
@@ -3148,7 +3223,7 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
         hi[i]=Math.max(hi[i],group.hi[i]);
       }
     }
-    if(ids.size<2){ids.clear();count=0;}
+    if(singlePlane ? ids.size!==1 || mirrorId<0 : ids.size<2){ids.clear();count=0;}
     if(!count)waterId=-1;
     const waveTime=waterId<0?0:Math.fround(time??performance.now()*0.001);
     // Contact positions and velocities belong to the original surface frame.
@@ -3210,6 +3285,9 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
         next.set([...sun.color.map(x=>x*sun.intensity),glazing && sun.color.some(x=>x>0)?glass:0],8);
       }
       for(let i=0;i<3;i++)next[12+i]+=skyRecord?skyRecord.mean[i]*exterior[7]:next[8+i]*[0.085,0.15,0.31][i];
+      // Approximate the forward Studio fill in the virtual view when
+      // there is no source illumination to capture.
+      if(singlePlane && !lights.length && !skyRecord)next.set([0.85,0.92,1.0],12);
       if(lamp){
         next[7]=lamp.decay??2;
         next.set([...lamp.position,lamp.range||1e8],16);
@@ -3224,15 +3302,15 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
       if(i===7 || (i>=16&&i<28))lampDirty=true;
       else dirty=true;
     }
-    hasEmission=count>0 && emitted>0;
+    hasEmission=!singlePlane && count>0 && emitted>0;
     if(dirty){
       samples=0;
       boxes[3]=count && waterId>=0?poolShelter(next,32+32*waterId,count):0;
     }
     // Each path can test every chart on every bounce. Bound the total
     // intersections instead of guessing GPU speed from a texture limit.
-    budget=!next[3]?0:count<=10?768:count<=16?384:128;
-    patchCount=point?pointPatches(next,count,point,patches):0;
+    budget=singlePlane || !next[3]?0:count<=10?768:count<=16?384:128;
+    patchCount=point && !singlePlane?pointPatches(next,count,point,patches):0;
     waterLevel=count && waterId>=0 && waterId===mirrorId && eye?.[1]>next[33+32*waterId]?next[33+32*waterId]:null;
     mirror?.begin(count?eye:null,mirrorId,Boolean(next[8] || next[9] || next[10]));
     [previous,next]=[next,previous];
@@ -3395,12 +3473,15 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
     dirty=lampDirty=false;
   }
   return {
-    update, encode, glazing, water, fixtureClearance, waterPlane:water?waterPlane:null, contactWater,
+    update, encode, glazing, water, singlePlane, fixtureClearance, waterPlane:water?waterPlane:null, contactWater,
+    // Keep the shader route stable as roughness changes. The chart ID
+    // and the virtual view control whether this frame receives a hit.
+    planeReceiver:singlePlane?isRoomPanel:null,
     get panelLighting(){return hasEmission && panelWeight===1;},
     tiled:o=>ids.has(o) && previous[32+32*ids.get(o)+15]>=2,
     tileGrid:o=>ids.has(o)?previous[32+32*ids.get(o)+15]:0,
-    fragment:group=>layoutCode+fragment(group,glossy,glazing,water,propShadows,volume), chart:object=>ids.get(object)??-1,
-    acceptsHidden:mirror?o=>count>0 && !ids.has(o) && isRoomProp(o):null,
+    fragment:group=>layoutCode+fragment(group,profile), chart:object=>ids.get(object)??-1,
+    acceptsHidden:mirror?o=>count>0 && !ids.has(o) && isRoomProp(o) && (!singlePlane || o.material.colorWrite!==false):null,
     get patches(){return patchCount?patches:null;},
     collect,
     layouts:[{binding:12,visibility:2,buffer:{type:'read-only-storage',minBindingSize:bufferBytes}},
@@ -3420,6 +3501,6 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
       return [{binding:12,resource:{buffer}},...(mirror?.allocate(remember)??[]),...(water?[{binding:16,resource:flux}]:[])];
     },
     get diagnostics(){return {charts:count,samples,budget:buffer?budget:0,frames,uploads,boxCount:boxes[0],boxUploads,supportCount,supportScans,bytes:buffer?this.bytes+this.cacheBytes:0,
-      probes:buffer&&count?64:0,reflectionLobes:samples?384:0,pointPatches:patchCount,beamUpdates,sunUpdates,waterFrames,wakeCount,mirror:mirror?.stats??null};},
+      probes:buffer&&count&&!singlePlane?64:0,reflectionLobes:samples?384:0,pointPatches:patchCount,beamUpdates,sunUpdates,waterFrames,wakeCount,mirror:mirror?.stats??null};},
   };
 }

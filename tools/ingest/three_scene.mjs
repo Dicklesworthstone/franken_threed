@@ -224,7 +224,8 @@ export async function createGpuThreeScene(device,scene,{
   // Keep ordinary source-scene packages independent of this optional module.
   const hashedAlphaEnabled=renderOptions.visualQuality?.hashedAlpha===true;
   const surfaceLight=renderOptions.visualQuality?.surfaceLight;
-  const assetAo=renderOptions.visualQuality?.forwardStudio===true && !surfaceLight && !renderOptions.mrtGbuffer;
+  const roomLighting=surfaceLight && !surfaceLight.singlePlane;
+  const assetAo=renderOptions.visualQuality?.forwardStudio===true && !roomLighting && !renderOptions.mrtGbuffer;
   if(assetAo)renderOptions={...renderOptions,visualQuality:{...renderOptions.visualQuality,dracoOcclusion}};
   const surfaceSignature=(shape,topology)=>{
     // Deformation signatures are identity tokens. Only extend the static
@@ -1083,7 +1084,7 @@ export async function createGpuThreeScene(device,scene,{
     // Reuse the filtered radiance pyramid as a defocused backdrop. The
     // object still samples the full authored range for its reflections.
     // In rooms the window view has to line up with the reflected exterior.
-    const backdrop=renderOptions.visualQuality?.forwardStudio && !surfaceLight && background===sourceEnvironment() &&
+    const backdrop=renderOptions.visualQuality?.forwardStudio && !roomLighting && background===sourceEnvironment() &&
       background.mapping===three.EquirectangularReflectionMapping;
     const blur=backdrop?Math.max(0.25,scene.backgroundBlurriness):scene.backgroundBlurriness;
     if(background.isF3DSceneEnvironment===true||background.isF3DPMREMSource===true){
@@ -1299,7 +1300,9 @@ export async function createGpuThreeScene(device,scene,{
       // alias of ior, which is read directly); no other accessor is admitted.
       if(!Object.hasOwn(descriptor,'value')&&!(key==='reflectivity'&&m.isMeshPhysicalMaterial))
         fail('HOOK','Accessor-backed material fields are not admitted');
-    const nativePhysical=m.isMeshPhysicalMaterial&&!programRoute();
+    // The translated GL program cannot sample the local mirror. The
+    // forward physical path supports clearcoat and authored F0/F90.
+    const nativePhysical=m.isMeshPhysicalMaterial && (!programRoute() || object && surfaceLight?.planeReceiver?.(object));
     const liquid=waterTransmission!==null && object===waterTransmission;
     if(m.isMeshPhysicalMaterial){
       // With every physical extension neutral, r186 shades Physical exactly as
@@ -2530,7 +2533,7 @@ export async function createGpuThreeScene(device,scene,{
           passNodeFrame?.roomPanels,backgroundScene(),bgRotation??=new three.Matrix4(),environmentFrame);
       if(emitters){
         const selected=lighting.fixtures=fixtures.select(emitters,lighting.lights,fixedLightCapacity);
-        if(surfaceLight && selected.length){
+        if(roomLighting && selected.length){
           const half=surfaceLight.fixtureClearance();
           for(const f of selected)for(let k=0;k<3;k++)f[12+k]=half[k];
         }

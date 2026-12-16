@@ -149,6 +149,16 @@ incoming light direction. A bevel facing the light can brighten without
 rebaking the room. Rough reflections soften the strip independently of
 the surrounding room.
 
+In a perspective view with one rectangular surface, Studio reflects rigid
+objects in an opaque `MeshStandardMaterial` or `MeshPhysicalMaterial` floor
+with roughness below 0.4. The reflection replaces the covered part of the
+specular environment. The scene keeps its direct lights, diffuse environment,
+shadows and model shading. No room lightmaps or probes run for this case.
+Studio filters the 512×512 reflection into three smaller levels when the
+view changes. The mirror, depth and filter levels total 3.66 MiB. The
+reflected view approximates materials from base color, metalness and
+roughness. It skips animated skinning, instancing and transparent meshes.
+
 Rooms with at least two rectangular meshes and up to 32 faces can use
 progressive WebGPU lightmaps. The renderer traces up to five diffuse bounces,
 keeps skylight separate and lights uncharted objects from 64 probes. Six
