@@ -205,6 +205,27 @@ const counts = (d) => [
   d.submissions.length,
   d.groups.length,
 ];
+test("Studio keeps the authored PBR reflection and restores reflected cards when the map leaves", async () => {
+  const d = device(), map = await env(d);
+  const renderer = await createGpuAnimationRenderer(d, {
+    environment: true, threeLights: true, visualQuality: {forwardStudio: true},
+  });
+  try {
+    const mesh = await renderer.addMesh(gpu(), {shading: "metallic-roughness"});
+    for (const current of [map, null, map]) {
+      renderer.render(frame(mesh, current));
+      const code = draws(d)[0].pipeline.fragment.module.code;
+      const early = code.indexOf("return result + strength *");
+      assert.ok(code.includes("let cards ="));
+      if (current) {
+        assert.match(code, /if \(draw_info.options.z == 2.0\) \{\s+return result \+ strength \*/);
+        const reflection = code.indexOf("result += environment_lighting");
+        assert.ok(reflection >= 0 && reflection < early && early < code.indexOf("let wide ="));
+      } else assert.equal(early, -1);
+    }
+  } finally { renderer.dispose(); map.dispose(); }
+});
+
 test("Lambert and PBR use prepared environment resources with no punctual lights and one bounded uniform", async () => {
   for (const shading of ["lambert", "metallic-roughness"]) {
     const d = device(),
@@ -543,32 +564,22 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { completeAnimationRuntimeModules } from "./animation_package_modules.mjs";
 
 async function sceneFixture() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "f3d-ibl-scene-"));
-  for (const file of [
-    "animation_scene.mjs",
-    "animation_render.mjs",
-    "animation_render_bundles.mjs",
-    "gpu_buffer_geometry.mjs",
-    "animation_shadow_receiver.mjs",
-    "animation_environment_receiver.mjs",
-  ])
-    fs.copyFileSync(new URL("./" + file, import.meta.url), path.join(root, file));
   // Only unrelated pose/deformation/ordering are substituted. The actual scene,
   // material renderer and environment receiver perform allocation and submission.
-  fs.writeFileSync(
-    path.join(root, "animation_draw_order.mjs"),
-    'export function createAnimationDrawOrder(){throw Error("ordering is disabled in this fixture");}',
-  );
-  fs.writeFileSync(
-    path.join(root, "animation_controller.mjs"),
-    "export function createAnimationController(p){return {update(){p.version++;},dispose(){}};}",
-  );
-  fs.writeFileSync(
-    path.join(root, "animation_webgpu.mjs"),
-    "export async function createGpuAnimationDeformer(d,p,g,o){return d.deform(p,g,o);}",
-  );
+  const modules = new Map([
+    ["animation_draw_order.mjs", 'export function createAnimationDrawOrder(){throw Error("ordering is disabled in this fixture");}'],
+    ["animation_controller.mjs", "export function createAnimationController(p){return {update(){p.version++;},dispose(){}};}"],
+    ["animation_webgpu.mjs", "export async function createGpuAnimationDeformer(d,p,g,o){return d.deform(p,g,o);}"],
+  ]);
+  // Follow the renderer's actual imports, including the two lazy receivers.
+  for (const name of ["animation_scene.mjs", "animation_shadow_receiver.mjs", "animation_environment_receiver.mjs"])
+    modules.set(name, fs.readFileSync(new URL("./" + name, import.meta.url), "utf8"));
+  for (const [name, source] of completeAnimationRuntimeModules(modules))
+    fs.writeFileSync(path.join(root, name), source, { flag: "wx" });
   const d = device();
   d.deformers = [];
   d.deform = (p, geometry, options) => {
@@ -671,8 +682,14 @@ test("scene completion failure from a borrowed environment releases only scene-o
 
 async function packageFixture() {
   const f = await sceneFixture();
-  for (const file of ["build_animation.mjs", "animation_environment.mjs"])
+  for (const file of [
+    "build_animation.mjs", "animation_environment.mjs", "animation_lod.mjs",
+    "animation_markers.mjs", "animation_root_motion.mjs",
+  ])
     fs.copyFileSync(new URL("./" + file, import.meta.url), path.join(f.root, file));
+  // Build-only modules resolve Acorn and the glTF accessor reader from the toolkit.
+  for (const name of ["animation_package_modules.mjs", "gltf_instancing.mjs"])
+    fs.writeFileSync(path.join(f.root, name), `export * from ${JSON.stringify(import.meta.resolve("./" + name))};`);
   fs.writeFileSync(
     path.join(f.root, "animation_gltf.mjs"),
     "export function decodeGltfAnimation(model){return model;}",
@@ -773,13 +790,9 @@ test("CPU-only and ordinary GPU packages retain their emitted bytes when IBL is 
   const f = await packageFixture(),
     source = fs.readFileSync(path.join(f.root, "build_animation.mjs"), "utf8");
   const prior = source
-    .replace(",environment=false", "")
-    .replace(
-      "  if(typeof environment!=='boolean'||(environment&&!webgpu))throw new TypeError('environment must be boolean and requires webgpu:true');\n",
-      "",
-    )
-    .replace(/ {2}if\(environment\) \{[\s\S]*?\n {2}\}\n {2}const manifest/, "  const manifest")
-    .replace("    ...(environment?{gpuEnvironment:'f3d-animation-environment-v1'}:{}),\n", "");
+    .replace(/^  if \(environment\) \{[\s\S]*?^  \}\n/m, "")
+    .replace(/^    \.\.\.\(environment \? \{ gpuEnvironment: .*\n/m, "");
+  assert.doesNotMatch(prior, /if \(environment\) \{|gpuEnvironment:/);
   assert.notEqual(prior, source);
   fs.writeFileSync(path.join(f.root, "prior.mjs"), prior);
   const { buildAnimation: before } = await import(pathToFileURL(path.join(f.root, "prior.mjs")));

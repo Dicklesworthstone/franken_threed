@@ -72,16 +72,25 @@ export function planAnimationEnvironment({
   const grid = samples >= 64 && lutSize >= 2 * rows && panoramaHeight >= 2 * rows &&
     panoramaHeight <= 256 * rows ? rows : 0;
   if (grid)
-    passes.push({
+    passes.unshift({
       kind: 3, face: 0, level: 0, width: 2 * grid, height: grid, roughness: 0,
       // One filtered lookup per 2x2 pair in a tent two cells wide.
       // Count the larger footprint for ragged edges and clipped polar rows.
       samples: Math.ceil(panoramaHeight / grid) ** 2,
     });
   for (let face = 0; face < 6; face++)
-    passes.push({ kind: 1, face, level: 0, width: diffuseSize, roughness: 1, samples: grid ? grid ** 2 : samples });
+    passes.push({ kind: 1, face, level: 0, width: diffuseSize, roughness: 1, samples });
   passes.push({ kind: 2, face: 0, level: 0, width: lutSize, roughness: 0, samples });
+  // At V=N, N.H = cos(theta/2). Use the grid only when the GGX lobe
+  // still has at least half its peak density one angular cell from N.
+  const sin2 = grid ? Math.sin(Math.PI / (2 * grid)) ** 2 : 0;
   for (const pass of passes) {
+    const a2 = pass.roughness ** 4;
+    if (grid && (pass.kind === 1 ||
+        (pass.kind === 0 && (1 - a2) * sin2 <= (Math.SQRT2 - 1) * a2))) {
+      pass.useGrid = true;
+      pass.samples = grid ** 2;
+    }
     if (pass.kind !== 3) textureBytes += pass.width ** 2 * 8;
     sampleWork += pass.width * (pass.height ?? pass.width) * pass.samples;
     Object.freeze(pass);
@@ -208,7 +217,7 @@ fn integrate_dfg(nv: f32, roughness: f32) -> vec2<f32> {
 // A tiny HDR emitter can be missed or counted hundreds of times too brightly
 // by a hemisphere that rotates with the normal. Distribute radiance between
 // fixed directions using separable tents. The sampler wraps longitude and
-// interpolates pairs at their weighted centers. GGX keeps the original source.
+// interpolates pairs at their weighted centers. Sharp GGX keeps the original source.
 const PANORAMA_FILTER = /* wgsl */ `
 fn panorama_cell(cell: vec2<u32>) -> vec4<f32> {
   let size=vec2<f32>(textureDimensions(input_texture,0));
@@ -238,9 +247,11 @@ fn panorama_cell(cell: vec2<u32>) -> vec4<f32> {
   let scale=1.0/pitch;
   return vec4<f32>(clamp(sum.rgb/sum.w,vec3<f32>(-65504.0),vec3<f32>(65504.0)),sum.w*scale*scale);
 }
-fn panorama_diffuse(n: vec3<f32>) -> vec3<f32> {
+fn panorama_integral(n: vec3<f32>) -> vec3<f32> {
   let rows=info.grid;
   let step=PI/f32(rows);
+  let alpha=info.roughness*info.roughness;
+  let slope=0.5*(alpha*alpha-1.0);
   var sum=vec4<f32>(0.0);
   for(var y=0u;y<rows/2u;y++){
     let theta=(f32(y)+0.5)*step;
@@ -251,7 +262,11 @@ fn panorama_diffuse(n: vec3<f32>) -> vec3<f32> {
       let cosine=dot(ring,vec2<f32>(cos(phi),sin(phi)))+up;
       let opposite=vec2<u32>((x+rows)%(2u*rows),rows-1u-y);
       let cell=textureLoad(input_texture,select(opposite,vec2<u32>(x,y),cosine>=0.0),0);
-      sum+=vec4<f32>(cell.rgb,1.0)*(cell.a*abs(cosine));
+      // The half-vector sampler induces D(H)/4 per solid angle at V=N.
+      // Its constant cancels in normalization. Roughness one gives E/pi.
+      let nl=min(abs(cosine),1.0);
+      let denom=1.0+slope*(1.0+nl);
+      sum+=vec4<f32>(cell.rgb,1.0)*(cell.a*nl/(denom*denom));
     }
   }
   return sum.rgb/sum.w;
@@ -264,7 +279,7 @@ export function animationEnvironmentShader(cube = false) {
   ).replace("// PANORAMA_FILTER", cube ? "" : PANORAMA_FILTER)
    .replace("// PANORAMA_PASSES", cube ? "" : `
   if(info.kind==3u){return panorama_cell(vec2<u32>(position.xy));}
-  if(info.kind==1u && info.grid>0u){return vec4<f32>(panorama_diffuse(n),1.0);}`)
+  if(info.grid>0u){return vec4<f32>(panorama_integral(n),1.0);}`)
    .replace(
     "// SOURCE_SAMPLE",
     cube
@@ -475,7 +490,7 @@ export async function createGpuAnimationEnvironment(device, source, options = {}
         view.setUint32(at + 8, p.samples, true);
         view.setUint32(at + 12, p.width, true);
         view.setFloat32(at + 16, p.roughness, true);
-        view.setUint32(at + 20, plan.grid, true);
+        view.setUint32(at + 20, p.kind === 3 || p.useGrid ? plan.grid : 0, true);
       }
       device.queue.writeBuffer(parameters, 0, bytes);
       sampler = device.createSampler({
@@ -505,7 +520,7 @@ export async function createGpuAnimationEnvironment(device, source, options = {}
         ],
       });
       const group = bind(inputView);
-      const diffuseGroup = plan.grid ? bind(lut.createView()) : group;
+      const gridGroup = plan.grid ? bind(lut.createView()) : group;
       const encoder = device.createCommandEncoder({ label: "Animation IBL preparation" });
       for (const [i, p] of plan.passes.entries()) {
         const target = [specular, diffuse, lut, lut][p.kind].createView({
@@ -522,7 +537,7 @@ export async function createGpuAnimationEnvironment(device, source, options = {}
         });
         pass.setPipeline(pipeline);
         if (p.kind === 3) pass.setViewport(0, 0, p.width, p.height, 0, 1);
-        pass.setBindGroup(0, p.kind === 1 ? diffuseGroup : group, [i * plan.stride]);
+        pass.setBindGroup(0, p.useGrid ? gridGroup : group, [i * plan.stride]);
         pass.draw(3);
         pass.end();
       }

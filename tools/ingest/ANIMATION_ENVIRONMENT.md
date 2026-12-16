@@ -206,8 +206,10 @@ With default settings, 2:1 panoramas from 128×64 through 16384×8192 use a
 across neighboring directions with latitude weighting. Each diffuse texel
 integrates the facing half of the grid. This keeps small, bright light sources
 from appearing and disappearing as the surface normal moves. The grid occupies
-the lookup texture until the final DFG pass replaces it. GGX still samples the
-original image. Cubemaps and inputs outside the grid limits retain cosine
+the lookup texture until the final DFG pass replaces it. Rough reflections
+use the same directions weighted by the GGX distribution. Narrower lobes
+whose half-maximum radius falls inside one cell sample the original image
+directly. Cubemaps and inputs outside the grid limits retain hemisphere
 sampling. Supply `panoramaHeight` to `planAnimationEnvironment` to include the
 preparation work and extra uniform range in advance.
 

@@ -322,12 +322,14 @@ try {
   hdr.flipY = true;
   hdr.image.data[64 * pw * 4] = 4096; // Equator at the longitude seam.
   hdr.image.data[1] = 65504; // First row at the north pole.
-  let diffuse, panorama, panoramaError = 0;
+  let diffuse, specular, panorama, panoramaError = 0, reflectionError = 0;
   const allocate = dev.createTexture;
   dev.createTexture = function(d) {
-    if (d.label !== 'Animation IBL' || d.size[2] !== 6 || d.mipLevelCount !== 1) return allocate.call(this, d);
-    diffuse = allocate.call(this, { ...d, usage: d.usage | GPUTextureUsage.COPY_SRC });
-    return diffuse;
+    if (d.label !== 'Animation IBL' || d.size[2] !== 6) return allocate.call(this, d);
+    const cube = allocate.call(this, { ...d, usage: d.usage | GPUTextureUsage.COPY_SRC });
+    if (d.mipLevelCount === 1) diffuse = cube;
+    else specular = cube;
+    return cube;
   };
   try {
     panorama = await createGpuThreeEnvironment(dev, hdr, { three: T, size: 8, diffuseSize: dim });
@@ -335,17 +337,30 @@ try {
     dev.createTexture = allocate;
   }
   const phi = Math.PI / pw - Math.PI, dt = Math.PI / ph;
-  for (let f = 0; f < 6; f++) {
-    const error = await readRgba16fLayer(diffuse, dim, dim, 0, f, (x, y, c) => {
+  // Independently normalize the GGX kernel by integrating over cos(theta).
+  // At roughness one the answer must converge to the same E/pi as diffuse.
+  function expectedLight(f, size, roughness) {
+    const weight = mu => mu / (1 + (roughness ** 4 - 1) * (1 + mu) / 2) ** 2;
+    let norm = 0;
+    for (let i = 0; i < 4096; i++) norm += 2 * weight((i + 0.5) / 4096) / 4096;
+    return (x, y, c) => {
       if (c === 2) return 1;
-      const u = (2*x+1)/dim-1, v = (2*y+1)/dim-1;
+      const u = (2*x+1)/size-1, v = (2*y+1)/size-1;
       const [a,b,z] = [[1,-v,-u],[-1,-v,u],[u,1,v],[u,-1,-v],[u,-v,1],[-u,-v,-1]][f];
       const row = c === 0 ? 64 : 0, theta = (row + 0.5) * dt;
       const cosine = ((a*Math.cos(phi) + z*Math.sin(phi))*Math.sin(theta) + b*Math.cos(theta)) / Math.hypot(a,b,z);
       const areaOverPi = 2 / pw * (Math.cos(row*dt) - Math.cos((row+1)*dt));
-      return (c === 0 ? 4096 : 65504) * areaOverPi * Math.max(0, cosine);
-    });
+      return (c === 0 ? 4096 : 65504) * areaOverPi * weight(Math.max(0, cosine)) / norm;
+    };
+  }
+  for (let f = 0; f < 6; f++) {
+    const error = await readRgba16fLayer(diffuse, dim, dim, 0, f, expectedLight(f, dim, 1));
     panoramaError = Math.max(panoramaError, error);
+    for (const level of [2, 3]) {
+      const size = 8 >> level;
+      const drift = await readRgba16fLayer(specular, size, size, level, f, expectedLight(f, size, level / 3));
+      reflectionError = Math.max(reflectionError, drift);
+    }
   }
   panorama.dispose();
   hdr.dispose();
@@ -482,6 +497,7 @@ try {
     gpuErrors: allErrors,
     totalNonFinite,
     panoramaError,
+    reflectionError,
     whiteFurnace: {
       maxSpecErr: Number(wfMaxSpecErr.toFixed(5)),
       maxDiffErr: Number(wfMaxDiffErr.toFixed(5)),
@@ -612,6 +628,7 @@ try {
   assert.deepEqual(res.gpuErrors, [], `GPU errors: ${JSON.stringify(res.gpuErrors)}`);
   assert.equal(res.totalNonFinite, 0, 'Zero NaN/Inf pixels allowed');
   assert.ok(res.panoramaError < 0.035, 'HDR diffuse irradiance drift ' + res.panoramaError);
+  assert.ok(res.reflectionError < 0.035, 'HDR GGX radiance drift ' + res.reflectionError);
 
   // (a) White furnace
   assert.ok(res.whiteFurnace.maxSpecErr < 0.01, `White furnace specular drift ${res.whiteFurnace.maxSpecErr}`);

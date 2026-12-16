@@ -406,6 +406,16 @@ export function buildAnimationOutputWgsl({
     let shoulder=(peak_rgb-1.0)/(peak_rgb+5.0);
     return sdr+(highlight/peak_rgb)*((1000.0/203.0-1.0)*shoulder*shoulder);`);
   } else if (autoExposure && !sourceOutput) {
+    // For global ACES metering, taper only the extra camera gain above
+    // middle gray. One factor preserves hue. The exposed peak remains
+    // monotonic, with at most (gain - 1) * 0.18 added to bright reflections.
+    if (!localExposure) base = base.replace("if (info.mode == 4u) {", `if (info.mode == 4u) {
+    let gain = clamp(auto_exposure.x, 0.0625, 16.0);
+    if (gain > 1.0) {
+      let scene = input_color * info.exposure;
+      let peak = max(scene.r, max(scene.g, scene.b)) / 0.18;
+      color = scene * (1.0 + (gain - 1.0) * inverseSqrt(1.0 + peak * peak));
+    }`);
     // Compress the last fifth of the distance from gray to the SDR gamut
     // boundary. A shared chroma scale avoids flattening one primary while
     // the others keep rising. The shoulder enters with unit slope.

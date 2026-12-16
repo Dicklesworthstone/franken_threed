@@ -130,7 +130,7 @@ test('forward contact light rejects depth breaks and transparent donors and trac
   }finally{await session.close();}
 });
 
-test('AgX separates extended highlights and protects metered SDR primary ramps',async()=>{
+test('AgX separates extended highlights and metered ACES preserves reflective detail',async()=>{
   const session=await launchChromeWebGpuSession();
   try{
     const codes=[
@@ -139,6 +139,7 @@ test('AgX separates extended highlights and protects metered SDR primary ramps',
     ].map(options=>({
       code:buildAnimationOutputWgsl({format:'rgba16float',outputColorSpace:'linear',...options}),
       metered:options.autoExposure===true,
+      sourceOutput:options.sourceOutput===true,
     }));
     const gpu=await session.runGpuScript(`async ({device},codes)=>{
       const ramp=[0,.05,.18,1,4,16,64,65504].map(x=>[x,x,x,.5]);
@@ -148,32 +149,52 @@ test('AgX separates extended highlights and protects metered SDR primary ramps',
       const size=[ramp.length,1];
       const input=device.createTexture({format:'rgba16float',size,usage:6});
       const target=device.createTexture({format:'rgba16float',size,usage:17});
-      const params=device.createBuffer({size:16,usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST});
+      const params=device.createBuffer({size:16,usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST});
+      const exposure=device.createBuffer({size:16,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST});
       const read=device.createBuffer({size:256,usage:9});
-      device.queue.writeBuffer(params,0,new Uint32Array([0x3f800000,5,0,0]));
       device.queue.writeTexture({texture:input},new Float16Array(ramp.flat()),{},size);
-      const values=[];
-      for(const {code,metered} of codes){
+      const values=[],aces=[];
+      for(const {code,metered,sourceOutput} of codes){
         const module=device.createShaderModule({code});
         const pipeline=await device.createRenderPipelineAsync({layout:'auto',vertex:{module,entryPoint:'vertex_main'},
           fragment:{module,entryPoint:'fragment_main',targets:[{format:'rgba16float'}]}});
         const entries=[{binding:0,resource:input.createView()},{binding:1,resource:{buffer:params}}];
-        // The first float also supplies unit exposure to the metered variant.
-        if(metered)entries.push({binding:2,resource:{buffer:params}});
+        if(metered)entries.push({binding:2,resource:{buffer:exposure}});
         const group=device.createBindGroup({layout:pipeline.getBindGroupLayout(0),entries});
-        const enc=device.createCommandEncoder();
-        const pass=enc.beginRenderPass({colorAttachments:[{view:target.createView(),loadOp:'clear',storeOp:'store'}]});
-        pass.setPipeline(pipeline);pass.setBindGroup(0,group);pass.draw(3);pass.end();
-        enc.copyTextureToBuffer({texture:target},{buffer:read,bytesPerRow:256},size);
-        device.queue.submit([enc.finish()]);await read.mapAsync(1);
-        const pixels=Array.from(new Float16Array(read.getMappedRange(),0,ramp.length*4));read.unmap();
-        values.push(ramp.map((_,i)=>pixels.slice(i*4,i*4+4)));
+        async function render(mode,manual,gain){
+          const words=new Float32Array([manual,0,0,0]);
+          new Uint32Array(words.buffer)[1]=mode;
+          device.queue.writeBuffer(params,0,words);
+          device.queue.writeBuffer(exposure,0,new Float32Array([gain,0,0,0]));
+          const enc=device.createCommandEncoder();
+          const pass=enc.beginRenderPass({colorAttachments:[{view:target.createView(),loadOp:'clear',storeOp:'store'}]});
+          pass.setPipeline(pipeline);pass.setBindGroup(0,group);pass.draw(3);pass.end();
+          enc.copyTextureToBuffer({texture:target},{buffer:read,bytesPerRow:256},size);
+          device.queue.submit([enc.finish()]);await read.mapAsync(1);
+          const pixels=Array.from(new Float16Array(read.getMappedRange(),0,ramp.length*4));read.unmap();
+          return ramp.map((_,i)=>pixels.slice(i*4,i*4+4));
+        }
+        values.push(await render(5,1,1));
+        // Hold the Studio gamut transform fixed while exchanging manual and metered gain.
+        if(metered && !sourceOutput)for(const [manual,gain] of [[3,1],[.5,1],[1,3],[1,.5],[1,1]]){
+          aces.push(await render(4,manual,gain));
+        }
       }
-      for(const resource of [read,params,target,input])resource.destroy();
-      return values;
+      for(const resource of [read,exposure,params,target,input])resource.destroy();
+      return [...values,...aces];
     }`,codes);
     assert.equal(gpu.ok,true,JSON.stringify(gpu));
-    const [sdr,hdr,plain,metered,meteredSource]=gpu.result;
+    const [sdr,hdr,plain,metered,meteredSource,manual,dim,boosted,reduced,unit]=gpu.result;
+    assert.deepEqual(reduced,dim);
+    assert.deepEqual(boosted[0],[0,0,0,.5]);
+    assert.ok(boosted[1][0]>unit[1][0] && boosted[1][0]>.9*manual[1][0]);
+    assert.ok(boosted[3][0]>unit[3][0] && boosted[3][0]<manual[3][0]);
+    assert.ok(boosted.flat().every(Number.isFinite));
+    for(let i=1;i<8;i++)assert.ok(boosted[i][0]>=boosted[i-1][0]);
+    for(let c=0;c<3;c++)for(const pixel of boosted.slice(8*(c+1),8*(c+2))){
+      assert.equal(pixel[3],.25);
+      assert.equal(pixel[c],Math.max(...pixel.slice(0,3)));
+    }
     assert.deepEqual(meteredSource,sdr);
     assert.deepEqual(hdr.slice(0,4),sdr.slice(0,4));
     assert.ok(sdr.flat().every(x=>x<=1));

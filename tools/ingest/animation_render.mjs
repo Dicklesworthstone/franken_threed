@@ -1157,14 +1157,20 @@ ${matcap ? "" : `fn illuminate(base: vec3<f32>, position: vec3<f32>, normal: vec
   if (lighting.light_params.z > 0.0${sourceCoat ? " && !specular_lobe" : ""}) {
     let basis = transpose(mat3x3f(lighting.view_x.xyz, lighting.view_y.xyz, lighting.view_z.xyz));
     let n = basis * normal;
-    let r = basis * reflect(-view, normal);
     let m = select(0.0, metallic, draw_info.options.z == 2.0);
-    let a = ${phong ? "sqrt(2.0 / (2.0 + max(roughness, 0.0)))" : "select(0.8, clamp(roughness * roughness, 0.002, 1.0), draw_info.options.z == 2.0)"};
     let key = max(dot(n, vec3f(-0.645, 0.685, 0.34)), 0.0);
     let rim = max(dot(n, vec3f(0.817, 0.39, -0.425)), 0.0);
     let sky = vec3f(0.045, 0.10, 0.23) * (0.6 + 0.4 * n.y);
     let bounce = vec3f(0.33, 0.135, 0.06) * max(-n.y, 0.0);
     let fill = sky + bounce + ${shadowedKey ? "studio_key * " : ""}key * vec3f(1.56, 1.13, 0.65) + rim * vec3f(0.70, 1.65, 3.45);
+    let strength = lighting.light_params.z${roomLighting ? " * (1.0 - room.state.w)" : ""};
+    ${environmentCode ? `// A PBR environment already supplies the reflected lobe. Keep the
+    // diffuse fill without superimposing camera-fixed cards on the image.
+    if (draw_info.options.z == 2.0) {
+      return result + strength * (base * (1.0 - m) * fill)${ambientOcclusion ? " * occlusion" : ""};
+    }` : ""}
+    let r = basis * reflect(-view, normal);
+    let a = ${phong ? "sqrt(2.0 / (2.0 + max(roughness, 0.0)))" : "select(0.8, clamp(roughness * roughness, 0.002, 1.0), draw_info.options.z == 2.0)"};
     let wide = max(abs(vec2f(dot(r, vec3f(0.466, 0.0, 0.885)),
       dot(r, vec3f(0.606, 0.729, -0.319)))) - vec2f(0.41, 0.22), vec2f(0.0));
     let strip = max(abs(vec2f(dot(r, vec3f(0.462, 0.0, 0.887)),
@@ -1182,7 +1188,6 @@ ${matcap ? "" : `fn illuminate(base: vec3<f32>, position: vec3<f32>, normal: vec
     let fresnel = mix(f0, vec3f(1.0 - 0.75 * a), edge * edge * edge * edge * edge);
     let spec = cards + sky + vec3f(0.95, 0.76, 0.58) * (0.5 + 0.5 * r.y) * smoothstep(-0.88, 0.10, r.z) +
       edge * edge * (vec3f(0.45, 1.5, 3.1) * rim + vec3f(1.7, 1.05, 0.58) * key);
-    let strength = lighting.light_params.z${roomLighting ? " * (1.0 - room.state.w)" : ""};
     ${environmentCode ? "" : `result = emission + (result - emission) * mix(vec3f(1.0), vec3f(0.24, 0.27, 0.36), strength);`}
     result += strength * (base * (1.0 - m) * fill + fresnel * spec)${ambientOcclusion ? " * occlusion" : ""};
   }` : ""}

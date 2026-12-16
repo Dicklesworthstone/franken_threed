@@ -157,7 +157,7 @@ test("plan has one immutable record per face/mip and a separate DFG pass", () =>
   assert.equal(p.uniformBytes, 31 * 256);
   assert.equal(planAnimationEnvironment({ ...small, alignment: 16 }).stride, 32);
 });
-test("panorama reduction budgets partial cells and lends the LUT only to diffuse draws", async () => {
+test("panorama reduction budgets partial cells and shares the LUT with resolved lobes", async () => {
   const g = environmentGpu(), source = g.texture("rgba16float", 2050, 1025);
   const base = planAnimationEnvironment();
   const work = base.sampleWork + 64 * 32 * 33 ** 2;
@@ -171,15 +171,17 @@ test("panorama reduction budgets partial cells and lends the LUT only to diffuse
   assert.equal(plan.textureBytes, base.textureBytes);
   assert.equal(plan.grid, 32);
   assert.equal(g.textures.length, 3);
-  assert.deepEqual(plan.passes.slice(-8).map(p => p.kind), [3, 1, 1, 1, 1, 1, 1, 2]);
+  assert.equal(plan.passes[0].kind, 3);
+  assert.deepEqual(plan.passes.slice(-7).map(p => p.kind), [1, 1, 1, 1, 1, 1, 2]);
   assert.deepEqual(g.events.filter(e => e[0] === "viewport"), [["viewport", 0, 0, 64, 32, 0, 1]]);
   const bytes = new DataView(g.events.find(e => e[0] === "write")[1].buffer);
   const binds = g.events.filter(e => e[0] === "bind");
   const targets = g.events.filter(e => e[0] === "pass");
   for (const [i, p] of plan.passes.entries()) {
     const [, , group, [offset]] = binds[i];
-    assert.equal(bytes.getUint32(offset + 20, true), 32);
-    assert.equal(group.entries[2].resource.texture, p.kind === 1 ? env.brdfView.texture : source);
+    const integrated = p.kind === 1 || (p.kind === 0 && p.level >= 2);
+    assert.equal(bytes.getUint32(offset + 20, true), integrated || p.kind === 3 ? 32 : 0);
+    assert.equal(group.entries[2].resource.texture, integrated ? env.brdfView.texture : source);
     assert.equal(targets[i][1].colorAttachments[0].view.texture, g.textures[Math.min(2, p.kind)]);
   }
   env.dispose();
@@ -190,6 +192,8 @@ test("panorama grid rounds up to antipodal pairs or retains the original hemisph
   const p = planAnimationEnvironment({ panoramaHeight: 256, samples: 1025 });
   assert.equal(p.grid, 34);
   assert.equal(p.passes.at(-2).samples, 34 ** 2);
+  assert.equal(p.passes.find(p => p.kind === 0 && p.level === 2).samples, 34 ** 2);
+  assert.equal(p.passes.find(p => p.kind === 0 && p.level === 1).samples, 1025);
   assert.equal(planAnimationEnvironment({ panoramaHeight: 256, lutSize: 63 }).grid, 0);
   assert.equal(planAnimationEnvironment({ panoramaHeight: 32 }).grid, 0);
 });
