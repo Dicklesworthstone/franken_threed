@@ -84,21 +84,50 @@ export function createThreeTimestampQueries({getDevice, enabled, signal = null, 
       !Number.isSafeInteger(maxQueries) || maxQueries < 2 || maxQueries % 2 ||
       !Number.isSafeInteger(maxFrames) || maxFrames < 1) fail('OPTIONS', 'Expected device/tracking accessors and positive query limits');
   const records = new Set(), contexts = new WeakMap();
-  const states = new Map(types.map(type => [type, {pending: new Set(), skipped: new Set(), frames: [], values: new Map(), last: 0, seen: false, resolving: null}]));
+  const states = new Map(types.map(type => [type, {pending: new Set(), skipped: new Set(), page: null, idle: [],
+    frames: [], values: new Map(), last: 0, seen: false, resolving: null}]));
   let terminal = null, readAborted = false, watchedDevice = null, rejectStopped, releaseDeviceLoss = null;
   const stopped = new Promise((_, reject) => { rejectStopped = reject; }); stopped.catch(() => {});
   const live = () => { if (terminal) throw terminal; };
   const stateOf = type => { if (!states.has(type)) fail('TYPE', 'Timestamp type must be render or compute'); return states.get(type); };
-  function destroy(record) {
+  // One Metal sample buffer per logical call can exhaust the device in a
+  // handful of frames. Pack adjacent pairs, sealing each page at resolve.
+  // A later submission cannot reuse it until validation and unmap finish.
+  const pageSize = Math.min(maxQueries, 2048);
+  function acquire(d, type, state) {
+    if (state.page && state.page.next < pageSize) return state.page;
+    if (state.idle.length) {
+      state.page = state.idle.pop();
+    } else {
+      const {value, validation} = checked(d, () =>
+        d.createQuerySet({label: `f3d-${type}-timestamp`, type: 'timestamp', count: pageSize}));
+      state.page = {query: value, validation, next: 0, owners: 0};
+    }
+    return state.page;
+  }
+  function destroyPage(page) {
+    page.query.destroy(); page.resolve?.destroy(); page.read?.destroy();
+  }
+  function release(record) {
     if (!records.delete(record)) return;
-    record.query?.destroy(); record.resolve?.destroy(); record.read?.destroy();
+    const {page, state} = record;
+    if (--page.owners) return;
+    if (state.page === page) state.page = null;
+    // Keep room for one pending batch and one asynchronous read per type.
+    if (terminal || state.idle.length >= 2) destroyPage(page);
+    else {
+      page.next = 0;
+      state.idle.push(page);
+    }
   }
   function stop(error) {
     if (terminal) return;
     terminal = error; rejectStopped(error);
     releaseDeviceLoss?.(); releaseDeviceLoss = null;
-    for (const record of records) destroy(record);
+    for (const record of records) release(record);
     for (const state of states.values()) {
+      for (const page of state.idle) destroyPage(page);
+      state.idle.length = 0;
       state.interrupted = state.pending.size > 0 || state.resolving !== null;
       state.pending.clear(); state.skipped.clear(); state.frames = []; state.values.clear();
     }
@@ -156,16 +185,15 @@ export function createThreeTimestampQueries({getDevice, enabled, signal = null, 
             skip(state, frame); cancelled = true;
             warn('WebGPURenderer: Timestamp query capacity exceeded.'); return undefined;
           }
-          record = {uid, frame, type, query: null, resolve: null, read: null, validation: null};
+          let page;
+          try { page = acquire(d, type, state); }
+          catch (error) { stop(error); throw error; }
+          record = {uid, frame, state, page, index: page.next, validation: page.validation};
+          page.next += 2; page.owners++;
           records.add(record); state.pending.add(record); state.seen = true;
-          try {
-            record.validation = checked(d, () => {
-              record.query = d.createQuerySet({label: `f3d-${type}-timestamp`, type: 'timestamp', count: 2});
-            }).validation;
-          } catch (error) { stop(error); throw error; }
           first = true;
         } else if (!state.pending.has(record)) fail('STALE', 'Cannot append passes after resolving their timestamp');
-        return {querySet: record.query, ...(first ? {beginningOfPassWriteIndex: 0} : {}), endOfPassWriteIndex: 1};
+        return {querySet: record.page.query, ...(first ? {beginningOfPassWriteIndex: record.index} : {}), endOfPassWriteIndex: record.index + 1};
       },
       validate(validation) {
         if (record && !cancelled) {
@@ -175,7 +203,7 @@ export function createThreeTimestampQueries({getDevice, enabled, signal = null, 
       },
       cancel() {
         cancelled = true;
-        if (record) { state.pending.delete(record); destroy(record); skip(state, frame); }
+        if (record && state.pending.delete(record)) { release(record); skip(state, frame); }
       },
     });
   }
@@ -185,33 +213,36 @@ export function createThreeTimestampQueries({getDevice, enabled, signal = null, 
     if (state.resolving) return state.resolving;
     const batch = [...state.pending], skipped = [...state.skipped];
     if (!batch.length && !skipped.length) return Promise.resolve(state.seen ? state.last : undefined);
-    state.pending.clear(); state.skipped.clear();
+    const pages = [...new Set(batch.map(record => record.page))];
+    state.pending.clear(); state.skipped.clear(); state.page = null;
     const run = (async () => {
       try {
         const d = device();
         const submitted = checked(d, () => {
           if (!batch.length) return;
           const encoder = d.createCommandEncoder({label: `f3d-${type}-timestamp-readback`});
-          for (const record of batch) {
-            record.resolve = d.createBuffer({label: 'f3d-timestamp-resolve', size: 16, usage: 512 | 4});
-            record.read = d.createBuffer({label: 'f3d-timestamp-readback', size: 16, usage: 8 | 1});
-            encoder.resolveQuerySet(record.query, 0, 2, record.resolve, 0);
-            encoder.copyBufferToBuffer(record.resolve, 0, record.read, 0, 16);
+          for (const page of pages) {
+            page.resolve ??= d.createBuffer({label: 'f3d-timestamp-resolve', size: pageSize * 8, usage: 512 | 4});
+            page.read ??= d.createBuffer({label: 'f3d-timestamp-readback', size: pageSize * 8, usage: 8 | 1});
+            encoder.resolveQuerySet(page.query, 0, page.next, page.resolve, 0);
+            encoder.copyBufferToBuffer(page.resolve, 0, page.read, 0, page.next * 8);
           }
           d.queue.submit([encoder.finish()]);
         });
         await waitForGpuWork(Promise.all([submitted.validation, ...batch.map(record => record.validation),
-          ...batch.map(record => record.read.mapAsync(1, 0, 16))]), stopped);
+          ...pages.map(page => page.read.mapAsync(1, 0, page.next * 8))]), stopped);
         live();
         const values = new Map(), totals = new Map(), frames = new Set(skipped);
+        const samples = new Map(pages.map(page => [page, new BigUint64Array(page.read.getMappedRange(0, page.next * 8))]));
         for (const record of batch) {
-          const times = new BigUint64Array(record.read.getMappedRange(0, 16));
-          const duration = Number(times[1] - times[0]) / 1e6;
+          const times = samples.get(record.page);
+          const duration = Number(times[record.index + 1] - times[record.index]) / 1e6;
           if (!Number.isFinite(duration) || duration < 0) fail('VALUE', 'GPU returned invalid timestamp ordering');
-          record.read.unmap(); frames.add(record.frame);
+          frames.add(record.frame);
           values.set(record.uid, (values.get(record.uid) ?? 0) + duration);
           totals.set(record.frame, (totals.get(record.frame) ?? 0) + duration);
         }
+        for (const page of pages) page.read.unmap();
         state.frames = [...frames].sort((a, b) => a - b).slice(-maxFrames);
         const kept = new Set(state.frames);
         state.values = new Map([...values].filter(([uid]) => kept.has(Number(uid.match(/:f(\d+)$/)[1]))));
@@ -221,7 +252,7 @@ export function createThreeTimestampQueries({getDevice, enabled, signal = null, 
         // A destroyed device can reject mapAsync before device.lost settles.
         if (!terminal && error?.name === 'AbortError') readAborted = true;
         stop(error); throw error;
-      } finally { for (const record of batch) destroy(record); }
+      } finally { for (const record of batch) release(record); }
     })();
     state.resolving = run;
     run.finally(() => { if (state.resolving === run) state.resolving = null; }).catch(() => {});

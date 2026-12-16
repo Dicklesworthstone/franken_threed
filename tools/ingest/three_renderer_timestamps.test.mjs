@@ -16,6 +16,7 @@ function fixture(t, {supported = true, enabled = true} = {}) {
   device.createComputePipeline = device.createRenderPipeline;
   device.createComputePipelineAsync = async descriptor => device.createComputePipeline(descriptor);
   device.computePasses = [];
+  device.dispatches = 0;
   device.createQuerySet = descriptor => {
     const query = {...descriptor, values: [0n, 0n], destroy() {this.destroyed = true;}};
     querySets.push(query); return query;
@@ -23,7 +24,7 @@ function fixture(t, {supported = true, enabled = true} = {}) {
   const allocate = device.createBuffer;
   device.createBuffer = descriptor => {
     const buffer = allocate(descriptor);
-    if (descriptor.usage & 1) buffer.mapAsync = async () => {};
+    if (descriptor.usage & 1) buffer.mapAsync = async () => device.onMap?.();
     return buffer;
   };
   let clock = 1000000n;
@@ -44,8 +45,9 @@ function fixture(t, {supported = true, enabled = true} = {}) {
       const timestamps = descriptor.timestampWrites;
       if (timestamps?.beginningOfPassWriteIndex !== undefined)
         timestamps.querySet.values[timestamps.beginningOfPassWriteIndex] = clock;
-      clock += 250000n;
-      return {setPipeline() {}, setBindGroup() {}, dispatchWorkgroups() {}, dispatchWorkgroupsIndirect() {},
+      // A single timed pass can contain multiple dispatches.
+      function dispatch() { device.dispatches++; clock += 250000n; }
+      return {setPipeline() {}, setBindGroup() {}, dispatchWorkgroups: dispatch, dispatchWorkgroupsIndirect: dispatch,
         end() { if (timestamps?.endOfPassWriteIndex !== undefined) timestamps.querySet.values[timestamps.endOfPassWriteIndex] = clock; }};
     }, resolveQuerySet(query, first, count, buffer, offset) {
       new BigUint64Array(buffer.data, offset, count).set(query.values.slice(first, first + count));
@@ -94,9 +96,10 @@ test('cold queued renders retain their captured frame and publish only mapped GP
     assert.equal(f.renderer.backend.getTimestamp(uid), .25);
   }
   assert.equal(f.renderer.info.render.timestamp, .25);
-  assert.equal(f.querySets.length, 2);
-  assert.ok(f.querySets.every(query => query.destroyed));
+  assert.equal(f.querySets.length, 1);
   assert.equal(await f.renderer.resolveTimestampsAsync('compute'), undefined);
+  f.renderer.dispose();
+  assert.ok(f.querySets.every(query => query.destroyed));
 });
 
 test('warm render timing covers scissor-clear and geometry passes with one query pair', async t => {
@@ -147,9 +150,10 @@ test('a queued compute group measures its actual kernels under the captured Insp
   assert.deepEqual(f.renderer.backend.getTimestampFrames('compute'), [7]);
   assert.equal(f.renderer.backend.getTimestamp(uids[0]), .5);
   assert.equal(f.renderer.info.compute.timestamp, .5);
-  assert.equal(f.device.computePasses.length, 2);
+  assert.equal(f.device.dispatches, 2);
+  assert.equal(f.device.computePasses.length, 1);
   assert.equal(f.querySets.length, 1);
-  assert.equal(f.device.computePasses[0].timestampWrites.querySet, f.device.computePasses[1].timestampWrites.querySet);
+  assert.equal(f.device.computePasses[0].timestampWrites.querySet, f.querySets[0]);
 });
 
 test('queued CanvasTarget switches preserve separate call timestamps in one logical frame', async t => {
@@ -178,14 +182,9 @@ test(`${reason} interrupts a timestamp map and destroys owned queries and buffer
     f.renderer.info.render.timestamp = 99; // The public counter is not the pool's last measurement.
     f.renderer.info.frame++;
   }
-  const allocate = f.device.createBuffer;
   let issued, abortMap;
   const mapping = new Promise(resolve => { issued = resolve; });
-  f.device.createBuffer = descriptor => {
-    const buffer = allocate(descriptor);
-    if (descriptor.usage & 1) buffer.mapAsync = () => new Promise((_, reject) => { abortMap = reject; issued(); });
-    return buffer;
-  };
+  f.device.onMap = () => new Promise((_, reject) => { abortMap = reject; issued(); });
   f.renderer.render(f.scene, f.camera);
   const pending = f.renderer.resolveTimestampsAsync(); pending.catch(() => {});
   await mapping;

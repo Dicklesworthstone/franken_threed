@@ -102,6 +102,16 @@ export function threeBackgroundFrame(scene, camera, three) {
   const inverse = new three.Matrix4().copy(camera.projectionMatrix);
   if (!Number.isFinite(inverse.determinant()) || inverse.determinant() === 0) fail('CAMERA', 'Source projection is singular');
   inverse.invert();
+  // ReflectorNode replaces the perspective depth row with an oblique
+  // clipping plane. For clip.w = -view.z, the inverse xyz already gives
+  // the forward ray at view.z = -1. Its w describes a point on that ray
+  // and can change sign across the mirror horizon. The sky has no depth.
+  if ((projection[2] !== 0 || projection[6] !== 0) && projection[3] === 0 && projection[7] === 0 &&
+      projection[11] === -1 && projection[12] === 0 && projection[13] === 0 && projection[15] === 0) {
+    const e = inverse.elements;
+    e[3] = e[7] = e[11] = 0;
+    e[15] = 1;
+  }
   const cameraRotation = new three.Matrix4().copy(camera.matrixWorld);
   cameraRotation.elements[12] = cameraRotation.elements[13] = cameraRotation.elements[14] = 0;
   const rotation = new three.Matrix4().makeRotationFromEuler(scene.backgroundRotation).transpose();

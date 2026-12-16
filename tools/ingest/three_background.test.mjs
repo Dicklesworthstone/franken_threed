@@ -47,6 +47,20 @@ test('perspective rays use camera rotation and ignore camera translation',()=>{
   h.camera.matrixWorld.makeRotationFromEuler(new Euler(0,Math.PI/2));near(direction(threeBackgroundFrame(h.scene,h.camera,THREE)),[-1,0,0]);
   h.scene.backgroundRotation.y=Math.PI/2;near(direction(threeBackgroundFrame(h.scene,h.camera,THREE)),[0,0,-1]);
 });
+test('reflector clipping changes surface depth while preserving sky rays on both sides of the horizon',()=>{
+  const h=setup();
+  for(const convention of [2000,2001]){
+    h.camera.coordinateSystem=convention;
+    h.camera.setProjection({aspect:1.6,offsetX:.2,offsetY:-.3});
+    h.camera.matrixWorld.makeRotationFromEuler(new Euler(.25,-.4,.1));
+    const sky=threeBackgroundFrame(h.scene,h.camera,THREE);
+    const p=h.camera.projectionMatrix.elements;
+    p[2]=.1;p[6]=-1.5;p[10]=convention===2001?-.4:.6;p[14]=-.8;
+    const snapshot=[...p],mirror=threeBackgroundFrame(h.scene,h.camera,THREE);
+    for(const x of [-1,0,1])for(const y of [-1,0,1])near(direction(mirror,x,y),direction(sky,x,y));
+    assert.deepEqual(p,snapshot);
+  }
+});
 test('background rotation is inverse authored rotation, not camera rotation',()=>{
   const h=setup();h.scene.backgroundRotation.y=Math.PI/2;near(direction(threeBackgroundFrame(h.scene,h.camera,THREE)),[1,0,0]);
 });

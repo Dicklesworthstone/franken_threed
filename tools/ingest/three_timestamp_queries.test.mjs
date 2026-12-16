@@ -8,7 +8,8 @@ function fixture(t, options = {}) {
   const d = {features: new Set(['timestamp-query']), lost: lost.promise, scopes,
     pushErrorScope(type) { scopes.push(type); }, popErrorScope() { assert.ok(scopes.pop()); return Promise.resolve(d.invalid ?? null); },
     createQuerySet(descriptor) {
-      const query = {...descriptor, values: [1000000n, 1750000n], destroy() {this.destroyed = true;}};
+      const query = {...descriptor, values: Array.from({length: descriptor.count}, (_, i) => i % 2 ? 1750000n : 1000000n),
+        destroy() {assert.ok(!this.destroyed); this.destroyed = true;}};
       queries.push(query); return query;
     },
     createBuffer(descriptor) {
@@ -40,7 +41,62 @@ test('one logical call writes start once, preserves its last pass end and publis
   assert.equal(f.owner.getTimestamp('r:1:f5'), .75);
   assert.deepEqual(f.owner.getTimestampFrames('render'), [5]);
   assert.equal(f.owner.pendingCount, 0);
+  f.owner.dispose();
   assert.ok(f.queries.every(query => query.destroyed)); assert.ok(f.buffers.every(buffer => buffer.destroyed && (!(buffer.usage & 1) || buffer.unmapped)));
+});
+
+test('compute calls share a mapped range, retain distinct end indices and skip cancelled slots across reuse', async t => {
+  const f = fixture(t);
+  for (let frame = 0; frame < 20; frame++) {
+    const a = f.owner.begin('compute', `a:f${frame}`), b = f.owner.begin('compute', `b:f${frame}`);
+    const first = a.writes(), cancelled = f.owner.begin('compute', `unused:f${frame}`);
+    cancelled.writes();
+    const last = b.writes();
+    assert.equal(first.querySet, last.querySet);
+    assert.deepEqual([first.beginningOfPassWriteIndex, last.beginningOfPassWriteIndex, b.writes().endOfPassWriteIndex], [0, 4, 5]);
+    cancelled.cancel();
+    first.querySet.values[5] = BigInt(frame + 2) * 1000000n;
+    assert.equal(await f.owner.resolve('compute'), frame + 1.75);
+    assert.equal(f.owner.getTimestamp(`a:f${frame}`), .75);
+    assert.equal(f.owner.getTimestamp(`b:f${frame}`), frame + 1);
+    assert.equal(f.owner.hasTimestampQuery(`unused:f${frame}`), false);
+    assert.throws(() => a.writes(), /STALE/);
+  }
+  assert.equal(f.queries.length, 1);
+  assert.equal(f.buffers.length, 2);
+  f.owner.dispose();
+  assert.ok([...f.queries, ...f.buffers].every(resource => resource.destroyed));
+});
+
+test('failed readback retires both the sealed page and later pending calls', async t => {
+  const f = fixture(t), gate = deferred(); f.d.map = gate.promise;
+  const first = f.owner.begin('compute', 'a:f0').writes();
+  const pending = f.owner.resolve('compute');
+  const second = f.owner.begin('compute', 'b:f1').writes();
+  assert.notEqual(first.querySet, second.querySet);
+  gate.reject(new Error('map failed'));
+  await assert.rejects(pending, /map failed/);
+  assert.equal(f.owner.pendingCount, 0);
+  assert.ok([...f.queries, ...f.buffers].every(resource => resource.destroyed));
+  assert.deepEqual(f.owner.getTimestampFrames('compute'), []);
+});
+
+test('intermittently overlapping frames alternate between two allocations without recycling a live map', async t => {
+  const f = fixture(t);
+  for (let frame = 0; frame < 12; frame += 2) {
+    const gate = deferred(); f.d.map = gate.promise;
+    const a = f.owner.begin('render', `r:f${frame}`).writes();
+    const pending = f.owner.resolve();
+    const b = f.owner.begin('render', `r:f${frame + 1}`).writes();
+    assert.notEqual(a.querySet, b.querySet);
+    gate.resolve();
+    assert.equal(await pending, .75);
+    assert.equal(await f.owner.resolve(), .75);
+  }
+  assert.equal(f.queries.length, 2);
+  assert.equal(f.buffers.length, 4);
+  f.owner.dispose();
+  assert.ok([...f.queries, ...f.buffers].every(resource => resource.destroyed));
 });
 
 test('render and compute snapshots remain independent while later calls continue during mapping', async t => {
