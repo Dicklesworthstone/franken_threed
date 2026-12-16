@@ -1084,7 +1084,9 @@ fn plane_reflection(x:vec3f,rough:f32) -> vec4f {
   if(room.eye.w<=0.0 || rough>=0.4){return vec4f(0);}
   let center=mirror_uv(room.mirrorClip*vec4f(x,1));
   if(any(abs(center-0.5)>vec2f(0.5))){return vec4f(0);}
-  let lod=log2(1.0+rough*rough*(${ATLAS}.0*0.22));
+  // The six-texel filter's variance is 2.25 per axis (previously 0.75).
+  // Scale the footprint by 1/sqrt(3) so the lobe does not simply widen.
+  let lod=log2(1.0+rough*rough*(${ATLAS}.0*0.22*inverseSqrt(3.0)));
   return textureSampleLevel(mirror_map,mirror_sampler,center,lod)*(1.0-smoothstep(0.2,0.4,rough));
 }
 `;
@@ -1855,8 +1857,9 @@ fn splat(index:vec3i,c:vec3f,w:f32){
 }
 `;
 
-// A separable [1,3,3,1] footprint in four bilinear taps. Filter radiance
-// and coverage together, only when a new virtual camera image was drawn.
+// A wider footprint lets the same reflection cone use a finer level.
+// Integrate premultiplied radiance and coverage on refresh, keeping a
+// single trilinear lookup at display resolution.
 const mirrorMips = /* wgsl */ `
 @group(0) @binding(0) var source:texture_2d<f32>;
 @group(0) @binding(1) var linear_filter:sampler;
@@ -1866,10 +1869,14 @@ const mirrorMips = /* wgsl */ `
 @fragment fn soften(@builtin(position) p:vec4f) -> @location(0) vec4f {
   let pixel=1.0/vec2f(textureDimensions(source));
   let uv=2.0*p.xy*pixel;
-  let a=vec2f(0.75,0.75)*pixel;
-  let b=vec2f(0.75,-0.75)*pixel;
-  return 0.25*(textureSampleLevel(source,linear_filter,uv-a,0)+textureSampleLevel(source,linear_filter,uv+a,0)
-    +textureSampleLevel(source,linear_filter,uv-b,0)+textureSampleLevel(source,linear_filter,uv+b,0));
+  // [1,2,2,2,2,1]/10 per axis. Each outer tap spans two texels.
+  let x=vec2f(pixel.x*(11.0/6.0),0);
+  let y=vec2f(0,pixel.y*(11.0/6.0));
+  return 0.16*textureSampleLevel(source,linear_filter,uv,0)
+    +0.12*(textureSampleLevel(source,linear_filter,uv-x,0)+textureSampleLevel(source,linear_filter,uv+x,0)
+          +textureSampleLevel(source,linear_filter,uv-y,0)+textureSampleLevel(source,linear_filter,uv+y,0))
+    +0.09*(textureSampleLevel(source,linear_filter,uv-x-y,0)+textureSampleLevel(source,linear_filter,uv+x-y,0)
+          +textureSampleLevel(source,linear_filter,uv-x+y,0)+textureSampleLevel(source,linear_filter,uv+x+y,0));
 }
 `;
 

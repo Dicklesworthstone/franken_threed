@@ -916,7 +916,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       const rankedCamera=new T.PerspectiveCamera(68,1,0.1,20);
       rankedCamera.position.set(0,1,2);
       area.orthographic=reflected.diagnostics.mirror.volumeFrames;
-      const localOut=device.createBuffer({size:32,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC});
+      const localOut=device.createBuffer({size:288,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC});
       const localTest=\`
         @group(0) @binding(0) var<storage,read_write> sample_out:array<vec4f,2>;
         @compute @workgroup_size(1) fn local_test(){
@@ -1090,6 +1090,11 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
         @compute @workgroup_size(1) fn sample_plane(){
           hits[0]=plane_reflection(vec3f(0),0.1);
           hits[1]=plane_reflection(vec3f(0),0.3);
+          // The inclined side of the reflected triangle meets z=0 at x=0.25.
+          for(var i=0u;i<64u;i++){
+            let x=0.25+(f32(i)-32.0)*0.005;
+            hits[2u+i/4u][i%4u]=plane_reflection(vec3f(x,0,0),0.175).a;
+          }
         }\`});
       const pipe=device.createComputePipeline({layout:'auto',compute:{module:soloShader,entryPoint:'sample_plane'}});
       const soloGroup=device.createBindGroup({layout:pipe.getBindGroupLayout(0),entries:[
@@ -1104,11 +1109,13 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
         solo.encode(enc,view);
         const pass=enc.beginComputePass();
         pass.setPipeline(pipe);pass.setBindGroup(0,soloGroup);pass.dispatchWorkgroups(1);pass.end();
-        enc.copyBufferToBuffer(localOut,0,read,0,32);
+        enc.copyBufferToBuffer(localOut,0,read,0,288);
         device.queue.submit([enc.finish()]);
         await read.mapAsync(GPUMapMode.READ);
         const {mirror}=solo.diagnostics;
-        area.plane.push([mirror.frames,...new Float32Array(read.getMappedRange(),0,8)]);
+        const samples=new Float32Array(read.getMappedRange(),0,72);
+        if(!area.plane.length)area.edge=[...samples.subarray(8)];
+        area.plane.push([mirror.frames,...samples.subarray(0,8)]);
         read.unmap();
       }
       await planeHit(blueTint);
@@ -1595,6 +1602,14 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
     assert.deepEqual(a.plane.map(row=>row[0]),[1,1,2,3,3,3,4,4]);
     assert.deepEqual(a.plane[1],planeBlue);
     assert.deepEqual(a.plane[6].slice(1),planeDim.slice(1));
+    // Preserve the width of the 90%-10% transition (about 11 samples).
+    // A wider blur alone could hide discontinuities at mip texel boundaries.
+    const profile=a.edge;
+    assert.ok(profile[0]>0.99 && profile.at(-1)<0.01);
+    const width=profile.filter(v=>v>0.1 && v<0.9).length;
+    assert.ok(width>=10 && width<=13,`reflection transition width: ${width}`);
+    const bend=Math.max(...profile.slice(2).map((v,i)=>Math.abs(v-2*profile[i+1]+profile[i])));
+    assert.ok(bend<0.025,`abrupt slope change along the reflected silhouette: ${bend}`);
     assert.ok(planeBlue[3]>0 && planeBlue[4]===1 && planeBlue[7]>0 && Math.abs(planeBlue[8]-0.5)<0.001);
     assert.ok(Math.abs(planeBlue[3]-2*planeDim[3])<0.001 && planeRed[1]>0 && planeRed[3]===0);
     for(const i of [4,5,7])assert.deepEqual(a.plane[i].slice(1),[0,0,0,0,0,0,0,0]);
