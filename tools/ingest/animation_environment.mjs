@@ -37,12 +37,14 @@ export function planAnimationEnvironment({
   maxSampleWork = 256 * 1024 * 1024,
   alignment = 256,
   maxDimension = 16384,
+  panoramaHeight = 0,
 } = {}) {
   integer(maxDimension, 1, 32768, "dimension limit");
   integer(size, 2, maxDimension, "specular size");
   integer(diffuseSize, 1, maxDimension, "diffuse size");
   integer(lutSize, 2, maxDimension, "LUT size");
   integer(samples, 1, 4096, "sample count");
+  integer(panoramaHeight, 0, Math.floor(maxDimension / 2), "panorama height");
   integer(maxTextureBytes, 1, Number.MAX_SAFE_INTEGER, "texture budget");
   integer(maxSampleWork, 1, Number.MAX_SAFE_INTEGER, "sample work budget");
   integer(alignment, 16, 65536, "uniform alignment");
@@ -64,12 +66,24 @@ export function planAnimationEnvironment({
         samples: level === 0 ? 1 : samples,
       });
   }
+  // Pair opposite cells so every normal integrates at least the requested
+  // number of directions. Borrow the LUT only until the final DFG pass.
+  const rows = 2 * Math.ceil(Math.sqrt(samples) / 2);
+  const grid = samples >= 64 && lutSize >= 2 * rows && panoramaHeight >= 2 * rows &&
+    panoramaHeight <= 256 * rows ? rows : 0;
+  if (grid)
+    passes.push({
+      kind: 3, face: 0, level: 0, width: 2 * grid, height: grid, roughness: 0,
+      // One filtered lookup per 2x2 pair in a tent two cells wide.
+      // Count the larger footprint for ragged edges and clipped polar rows.
+      samples: Math.ceil(panoramaHeight / grid) ** 2,
+    });
   for (let face = 0; face < 6; face++)
-    passes.push({ kind: 1, face, level: 0, width: diffuseSize, roughness: 1, samples });
+    passes.push({ kind: 1, face, level: 0, width: diffuseSize, roughness: 1, samples: grid ? grid ** 2 : samples });
   passes.push({ kind: 2, face: 0, level: 0, width: lutSize, roughness: 0, samples });
   for (const pass of passes) {
-    textureBytes += pass.width ** 2 * 8;
-    sampleWork += pass.width ** 2 * pass.samples;
+    if (pass.kind !== 3) textureBytes += pass.width ** 2 * 8;
+    sampleWork += pass.width * (pass.height ?? pass.width) * pass.samples;
     Object.freeze(pass);
   }
   if (textureBytes > maxTextureBytes || sampleWork > maxSampleWork)
@@ -80,6 +94,7 @@ export function planAnimationEnvironment({
     lutSize,
     levels,
     samples,
+    grid,
     textureBytes,
     sampleWork,
     uniformBytes: passes.length * Math.max(32, alignment),
@@ -93,7 +108,7 @@ export function planAnimationEnvironment({
  * weights. Radiance convolution keeps its original normal-incidence sampling.
  */
 export const ANIMATION_ENVIRONMENT_WGSL = /* wgsl */ `
-struct FilterInfo { face: u32, kind: u32, count: u32, size: u32, roughness: f32, pad0: u32, pad1: u32, pad2: u32 }
+struct FilterInfo { face: u32, kind: u32, count: u32, size: u32, roughness: f32, grid: u32, pad1: u32, pad2: u32 }
 @group(0) @binding(0) var<uniform> info: FilterInfo;
 @group(0) @binding(1) var input_sampler: sampler;
 // SOURCE_DECLARATION
@@ -166,6 +181,7 @@ fn integrate_dfg(nv: f32, roughness: f32) -> vec2<f32> {
   }
   return result/f32(info.count);
 }
+// PANORAMA_FILTER
 @vertex fn vertex_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
   let p=vec2<f32>(f32((index<<1u)&2u),f32(index&2u));return vec4<f32>(p*2.0-vec2<f32>(1.0),0.0,1.0);
 }
@@ -173,6 +189,7 @@ fn integrate_dfg(nv: f32, roughness: f32) -> vec2<f32> {
   let uv=position.xy/f32(info.size);
   if(info.kind==2u){return vec4<f32>(integrate_dfg(uv.y,uv.x),0.0,1.0);}
   let n=cube_direction(info.face,uv);
+  // PANORAMA_PASSES
   if(info.kind==0u&&info.roughness==0.0){return vec4<f32>(radiance(n),1.0);}
   let frame=basis(n);var sum=vec3<f32>(0.0);var weight=0.0;
   for(var i=0u;i<info.count;i++) {
@@ -188,11 +205,67 @@ fn integrate_dfg(nv: f32, roughness: f32) -> vec2<f32> {
   return vec4<f32>(sum/max(weight,0.000001),1.0);
 }
 `;
+// A tiny HDR emitter can be missed or counted hundreds of times too brightly
+// by a hemisphere that rotates with the normal. Distribute radiance between
+// fixed directions using separable tents. The sampler wraps longitude and
+// interpolates pairs at their weighted centers. GGX keeps the original source.
+const PANORAMA_FILTER = /* wgsl */ `
+fn panorama_cell(cell: vec2<u32>) -> vec4<f32> {
+  let size=vec2<f32>(textureDimensions(input_texture,0));
+  let pitch=size.y/f32(info.grid);
+  let center=(vec2<f32>(cell)+0.5)*pitch-0.5;
+  let lo=vec2<i32>(floor(center-pitch))+1;
+  let hi=vec2<i32>(ceil(center+pitch));
+  var sum=vec4<f32>(0.0);
+  for(var y=max(lo.y,0);y<min(hi.y,i32(size.y));y+=2){
+    let yy=vec2<f32>(f32(y),f32(y+1));
+    let dy=(yy-center.y)/pitch;
+    var wy=max(1.0-abs(dy),vec2<f32>(0.0));
+    // Fold the missing neighbor into the polar cell before weighting by area.
+    if(cell.y==0u){wy=select(wy,vec2<f32>(1.0),dy<vec2<f32>(0.0));}
+    if(cell.y+1u==info.grid){wy=select(wy,vec2<f32>(1.0),dy>vec2<f32>(0.0));}
+    wy*=max(sin(PI*(yy+0.5)/size.y),vec2<f32>(0.0));
+    let v=(f32(y)+0.5+wy.y/max(wy.x+wy.y,1e-10))/size.y;
+    var row=vec4<f32>(0.0);
+    for(var x=lo.x;x<hi.x;x+=2){
+      let wx=max(1.0-abs(vec2<f32>(f32(x),f32(x+1))-center.x)/pitch,vec2<f32>(0.0));
+      let u=(f32(x)+0.5+wx.y/max(wx.x+wx.y,1e-10))/size.x;
+      let rgb=textureSampleLevel(input_texture,input_sampler,vec2<f32>(u,v),0.0).rgb;
+      row+=vec4<f32>(rgb,1.0)*(wx.x+wx.y);
+    }
+    sum+=row*(wy.x+wy.y);
+  }
+  let scale=1.0/pitch;
+  return vec4<f32>(clamp(sum.rgb/sum.w,vec3<f32>(-65504.0),vec3<f32>(65504.0)),sum.w*scale*scale);
+}
+fn panorama_diffuse(n: vec3<f32>) -> vec3<f32> {
+  let rows=info.grid;
+  let step=PI/f32(rows);
+  var sum=vec4<f32>(0.0);
+  for(var y=0u;y<rows/2u;y++){
+    let theta=(f32(y)+0.5)*step;
+    let ring=n.xz*sin(theta);
+    let up=n.y*cos(theta);
+    for(var x=0u;x<2u*rows;x++){
+      let phi=(f32(x)+0.5)*step-PI;
+      let cosine=dot(ring,vec2<f32>(cos(phi),sin(phi)))+up;
+      let opposite=vec2<u32>((x+rows)%(2u*rows),rows-1u-y);
+      let cell=textureLoad(input_texture,select(opposite,vec2<u32>(x,y),cosine>=0.0),0);
+      sum+=vec4<f32>(cell.rgb,1.0)*(cell.a*abs(cosine));
+    }
+  }
+  return sum.rgb/sum.w;
+}
+`;
 export function animationEnvironmentShader(cube = false) {
   return ANIMATION_ENVIRONMENT_WGSL.replace(
     "// SOURCE_DECLARATION",
     `@group(0) @binding(2) var input_texture: texture_${cube ? "cube" : "2d"}<f32>;`,
-  ).replace(
+  ).replace("// PANORAMA_FILTER", cube ? "" : PANORAMA_FILTER)
+   .replace("// PANORAMA_PASSES", cube ? "" : `
+  if(info.kind==3u){return panorama_cell(vec2<u32>(position.xy));}
+  if(info.kind==1u && info.grid>0u){return vec4<f32>(panorama_diffuse(n),1.0);}`)
+   .replace(
     "// SOURCE_SAMPLE",
     cube
       ? "return textureSampleLevel(input_texture,input_sampler,d,0.0).rgb;"
@@ -254,16 +327,6 @@ export async function createGpuAnimationEnvironment(device, source, options = {}
     if (typeof device.queue?.[key] !== "function") fail("DEVICE", `Missing GPU queue.${key}`);
   integer(device.limits?.maxTextureDimension2D, 1, 32768, "device texture dimension");
   integer(device.limits?.minUniformBufferOffsetAlignment, 16, 65536, "device uniform alignment");
-  const plan = planAnimationEnvironment({
-    ...requested,
-    alignment: device.limits.minUniformBufferOffsetAlignment,
-    maxDimension: device.limits.maxTextureDimension2D,
-  });
-  if (
-    !Number.isSafeInteger(device.limits?.maxBufferSize) ||
-    plan.uniformBytes > device.limits.maxBufferSize
-  )
-    fail("LIMIT", "Filter parameter buffer exceeds device limit");
   if (
     !source ||
     source.dimension !== "2d" ||
@@ -280,6 +343,17 @@ export async function createGpuAnimationEnvironment(device, source, options = {}
   const cube = source.depthOrArrayLayers === 6;
   if (cube ? width !== height : width !== 2 * height)
     fail("SOURCE", "Expected square cube faces or a 2:1 equirectangular panorama");
+  const plan = planAnimationEnvironment({
+    ...requested,
+    panoramaHeight: cube ? 0 : height,
+    alignment: device.limits.minUniformBufferOffsetAlignment,
+    maxDimension: device.limits.maxTextureDimension2D,
+  });
+  if (
+    !Number.isSafeInteger(device.limits?.maxBufferSize) ||
+    plan.uniformBytes > device.limits.maxBufferSize
+  )
+    fail("LIMIT", "Filter parameter buffer exceeds device limit");
   const owned = new Set();
   let parameters,
     disposed = false,
@@ -401,6 +475,7 @@ export async function createGpuAnimationEnvironment(device, source, options = {}
         view.setUint32(at + 8, p.samples, true);
         view.setUint32(at + 12, p.width, true);
         view.setFloat32(at + 16, p.roughness, true);
+        view.setUint32(at + 20, plan.grid, true);
       }
       device.queue.writeBuffer(parameters, 0, bytes);
       sampler = device.createSampler({
@@ -421,17 +496,19 @@ export async function createGpuAnimationEnvironment(device, source, options = {}
         baseArrayLayer: 0,
         arrayLayerCount: cube ? 6 : 1,
       });
-      const group = device.createBindGroup({
+      const bind = (textureView) => device.createBindGroup({
         layout,
         entries: [
           { binding: 0, resource: { buffer: parameters, size: 32 } },
           { binding: 1, resource: inputSampler },
-          { binding: 2, resource: inputView },
+          { binding: 2, resource: textureView },
         ],
       });
+      const group = bind(inputView);
+      const diffuseGroup = plan.grid ? bind(lut.createView()) : group;
       const encoder = device.createCommandEncoder({ label: "Animation IBL preparation" });
       for (const [i, p] of plan.passes.entries()) {
-        const target = [specular, diffuse, lut][p.kind].createView({
+        const target = [specular, diffuse, lut, lut][p.kind].createView({
           dimension: "2d",
           baseArrayLayer: p.face,
           arrayLayerCount: 1,
@@ -444,7 +521,8 @@ export async function createGpuAnimationEnvironment(device, source, options = {}
           ],
         });
         pass.setPipeline(pipeline);
-        pass.setBindGroup(0, group, [i * plan.stride]);
+        if (p.kind === 3) pass.setViewport(0, 0, p.width, p.height, 0, 1);
+        pass.setBindGroup(0, p.kind === 1 ? diffuseGroup : group, [i * plan.stride]);
         pass.draw(3);
         pass.end();
       }

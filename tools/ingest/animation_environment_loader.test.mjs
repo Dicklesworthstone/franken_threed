@@ -309,6 +309,19 @@ for (const length of [undefined, "1", String(hdr().length + 1)])
     assert.equal(s.cancelled, 1);
     assert.equal(g.textures.length, 0);
   });
+test("source-dependent panorama work and uniforms are checked before upload", async () => {
+  const bytes = hdr(128, 64), base = planAnimationEnvironment();
+  for (const limit of ["work", "uniforms"]) {
+    const g = gpu();
+    if (limit === "uniforms") g.device.limits.maxBufferSize = base.uniformBytes;
+    await assert.rejects(
+      loadGpuAnimationEnvironment(g.device, bytes, limit === "work" ? { maxSampleWork: base.sampleWork } : {}),
+      errorCode(limit === "work" ? "ANIMATION_ENVIRONMENT_LIMIT" : "ANIMATION_HDR_LIMIT"),
+    );
+    assert.equal(g.textures.length, 0);
+    assert.equal(g.events.length, 0);
+  }
+});
 test("exact peak texture and decoded scratch budgets accept, one byte less fails before GPU effects", async () => {
   const bytes = hdr(),
     plan = planAnimationEnvironment(small),

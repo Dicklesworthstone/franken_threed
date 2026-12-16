@@ -599,6 +599,7 @@ export async function createGpuThreeEnvironment(device, texture, {
   if (shape.cube && integer(device.limits.maxTextureArrayLayers, 1, 65536, 'device array layers') < 6)
     fail('LIMIT', 'Environment requires six cube array layers');
   const plan = planAnimationEnvironment({size, diffuseSize, lutSize, samples, maxSampleWork,
+    panoramaHeight: shape.cube || shape.capture ? 0 : shape.height,
     maxTextureBytes: maxBytes, alignment: device.limits.minUniformBufferOffsetAlignment, maxDimension: limit});
   if (shape.sourceBytes + plan.textureBytes + plan.uniformBytes > maxBytes)
     fail('LIMIT', 'Panorama, filter uniforms and output maps exceed the old-plus-new budget');

@@ -144,9 +144,13 @@ export async function loadGpuAnimationEnvironment(device, source, options = {}) 
   const filter = Object.fromEntries(
     filterKeys.filter((key) => options[key] !== undefined).map((key) => [key, options[key]]),
   );
-  const plan = planAnimationEnvironment({ ...filter, maxTextureBytes, maxDimension, alignment });
-  if (plan.uniformBytes > positive(device.limits?.maxBufferSize, "device buffer limit"))
-    fail("LIMIT", "Filter uniforms exceed device limit");
+  function checkedPlan(panoramaHeight = 0) {
+    const plan = planAnimationEnvironment({ ...filter, maxTextureBytes, maxDimension, alignment, panoramaHeight });
+    if (plan.uniformBytes > positive(device.limits?.maxBufferSize, "device buffer limit"))
+      fail("LIMIT", "Filter uniforms exceed device limit");
+    return plan;
+  }
+  const plan = checkedPlan();
   const url =
     typeof source === "string" || source instanceof URL ? sourceUrl(source, baseURL) : null;
   if (url !== null && typeof fetcher !== "function")
@@ -287,6 +291,8 @@ export async function loadGpuAnimationEnvironment(device, source, options = {}) 
     source = null;
     if (image.width !== image.height * 2)
       fail("SOURCE", "Environment HDR must be a 2:1 equirectangular panorama");
+    // The decoded footprint determines the additional filter work and uniform.
+    checkedPlan(image.height);
     const peakTextureBytes = image.byteLength + plan.textureBytes;
     if (!Number.isSafeInteger(peakTextureBytes) || peakTextureBytes > maxTextureBytes)
       fail("LIMIT", "Panorama plus filtered environment exceeds GPU texture budget");

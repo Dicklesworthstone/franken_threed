@@ -105,6 +105,9 @@ export function environmentGpu({ compilation, completion } = {}) {
         events.push(["pass", d]);
         return {
           setPipeline() {},
+          setViewport(...args) {
+            events.push(["viewport", ...args]);
+          },
           setBindGroup(...x) {
             events.push(["bind", ...x]);
           },
@@ -153,6 +156,42 @@ test("plan has one immutable record per face/mip and a separate DFG pass", () =>
   assert.ok(Object.isFrozen(p) && Object.isFrozen(p.passes) && p.passes.every(Object.isFrozen));
   assert.equal(p.uniformBytes, 31 * 256);
   assert.equal(planAnimationEnvironment({ ...small, alignment: 16 }).stride, 32);
+});
+test("panorama reduction budgets partial cells and lends the LUT only to diffuse draws", async () => {
+  const g = environmentGpu(), source = g.texture("rgba16float", 2050, 1025);
+  const base = planAnimationEnvironment();
+  const work = base.sampleWork + 64 * 32 * 33 ** 2;
+  assert.equal(planAnimationEnvironment({ panoramaHeight: 1024 }).sampleWork, base.sampleWork + 2048 * 1024);
+  await assert.rejects(createGpuAnimationEnvironment(g.device, source, { maxSampleWork: work - 1 }),
+    { code: "ANIMATION_ENVIRONMENT_LIMIT" });
+  assert.equal(g.events.length, 0);
+  const env = await createGpuAnimationEnvironment(g.device, source, { maxSampleWork: work });
+  const { plan } = env;
+  assert.equal(plan.sampleWork, work);
+  assert.equal(plan.textureBytes, base.textureBytes);
+  assert.equal(plan.grid, 32);
+  assert.equal(g.textures.length, 3);
+  assert.deepEqual(plan.passes.slice(-8).map(p => p.kind), [3, 1, 1, 1, 1, 1, 1, 2]);
+  assert.deepEqual(g.events.filter(e => e[0] === "viewport"), [["viewport", 0, 0, 64, 32, 0, 1]]);
+  const bytes = new DataView(g.events.find(e => e[0] === "write")[1].buffer);
+  const binds = g.events.filter(e => e[0] === "bind");
+  const targets = g.events.filter(e => e[0] === "pass");
+  for (const [i, p] of plan.passes.entries()) {
+    const [, , group, [offset]] = binds[i];
+    assert.equal(bytes.getUint32(offset + 20, true), 32);
+    assert.equal(group.entries[2].resource.texture, p.kind === 1 ? env.brdfView.texture : source);
+    assert.equal(targets[i][1].colorAttachments[0].view.texture, g.textures[Math.min(2, p.kind)]);
+  }
+  env.dispose();
+  assert.ok(g.textures.every(t => t.destroyed === 1));
+  assert.equal(source.destroyed, 0);
+});
+test("panorama grid rounds up to antipodal pairs or retains the original hemisphere sampler", () => {
+  const p = planAnimationEnvironment({ panoramaHeight: 256, samples: 1025 });
+  assert.equal(p.grid, 34);
+  assert.equal(p.passes.at(-2).samples, 34 ** 2);
+  assert.equal(planAnimationEnvironment({ panoramaHeight: 256, lutSize: 63 }).grid, 0);
+  assert.equal(planAnimationEnvironment({ panoramaHeight: 32 }).grid, 0);
 });
 for (const options of [
   { size: 7 },

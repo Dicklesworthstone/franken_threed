@@ -59,7 +59,7 @@ try {
   if (T.REVISION !== '186') throw new Error('Expected pinned Three.js r186, got r' + T.REVISION);
   const { createWebGPURendererClass } = await import('/tools/ingest/three_renderer.mjs');
   const { createGpuProceduralIblEnvironment } = await import('/tools/ingest/gpu_compute_pmrem.mjs');
-  const { uploadThreeEnvironmentSourceTexture } = await import('/tools/ingest/three_environment.mjs');
+  const { createGpuThreeEnvironment, uploadThreeEnvironmentSourceTexture } = await import('/tools/ingest/three_environment.mjs');
 
   const W = ${WIDTH};
   const H = ${HEIGHT};
@@ -256,7 +256,7 @@ try {
   const cinHost = await makeHost('cinematic');
   const dev = cinHost.device;
 
-  async function readRgba16fLayer(tex, w, h, mipLevel, layer) {
+  async function readRgba16fLayer(tex, w, h, mipLevel, layer, expected = () => 1) {
     const bpr = Math.ceil((w * 8) / 256) * 256;
     const buf = dev.createBuffer({ size: bpr * h, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
     const enc = dev.createCommandEncoder();
@@ -274,7 +274,7 @@ try {
       for (let x = 0; x < w; x++) {
         const i = y * stride + x * 4;
         for (let c = 0; c < 3; c++) {
-          const e = Math.abs(f16ToF32(u16[i + c]) - 1.0);
+          const e = Math.abs(f16ToF32(u16[i + c]) - expected(x, y, c));
           if (!Number.isFinite(e) || e > maxErr) maxErr = Number.isFinite(e) ? e : 999;
         }
       }
@@ -314,6 +314,41 @@ try {
   }
   const wfProv = wfEnv.provenance;
   wfEnv.dispose();
+
+  // Two single-texel emitters on an odd-height panorama, plus a constant
+  // blue channel. Check E/pi against each source texel's solid angle.
+  const pw = 258, ph = 129, dim = 32;
+  const hdr = makeHalfSplitEquirectTexture([0, 0, 1], [0, 0, 1], pw, ph);
+  hdr.flipY = true;
+  hdr.image.data[64 * pw * 4] = 4096; // Equator at the longitude seam.
+  hdr.image.data[1] = 65504; // First row at the north pole.
+  let diffuse, panorama, panoramaError = 0;
+  const allocate = dev.createTexture;
+  dev.createTexture = function(d) {
+    if (d.label !== 'Animation IBL' || d.size[2] !== 6 || d.mipLevelCount !== 1) return allocate.call(this, d);
+    diffuse = allocate.call(this, { ...d, usage: d.usage | GPUTextureUsage.COPY_SRC });
+    return diffuse;
+  };
+  try {
+    panorama = await createGpuThreeEnvironment(dev, hdr, { three: T, size: 8, diffuseSize: dim });
+  } finally {
+    dev.createTexture = allocate;
+  }
+  const phi = Math.PI / pw - Math.PI, dt = Math.PI / ph;
+  for (let f = 0; f < 6; f++) {
+    const error = await readRgba16fLayer(diffuse, dim, dim, 0, f, (x, y, c) => {
+      if (c === 2) return 1;
+      const u = (2*x+1)/dim-1, v = (2*y+1)/dim-1;
+      const [a,b,z] = [[1,-v,-u],[-1,-v,u],[u,1,v],[u,-1,-v],[u,-v,1],[-u,-v,-1]][f];
+      const row = c === 0 ? 64 : 0, theta = (row + 0.5) * dt;
+      const cosine = ((a*Math.cos(phi) + z*Math.sin(phi))*Math.sin(theta) + b*Math.cos(theta)) / Math.hypot(a,b,z);
+      const areaOverPi = 2 / pw * (Math.cos(row*dt) - Math.cos((row+1)*dt));
+      return (c === 0 ? 4096 : 65504) * areaOverPi * Math.max(0, cosine);
+    });
+    panoramaError = Math.max(panoramaError, error);
+  }
+  panorama.dispose();
+  hdr.dispose();
 
   // =========================================================================
   // (B) Chrome sphere under cinematic (sky-dome) + parented DirectionalLight:
@@ -446,6 +481,7 @@ try {
     ok: true,
     gpuErrors: allErrors,
     totalNonFinite,
+    panoramaError,
     whiteFurnace: {
       maxSpecErr: Number(wfMaxSpecErr.toFixed(5)),
       maxDiffErr: Number(wfMaxDiffErr.toFixed(5)),
@@ -575,6 +611,7 @@ try {
   assert.equal(res.ok, true, res.error ?? 'PMREM E2E failed');
   assert.deepEqual(res.gpuErrors, [], `GPU errors: ${JSON.stringify(res.gpuErrors)}`);
   assert.equal(res.totalNonFinite, 0, 'Zero NaN/Inf pixels allowed');
+  assert.ok(res.panoramaError < 0.035, 'HDR diffuse irradiance drift ' + res.panoramaError);
 
   // (a) White furnace
   assert.ok(res.whiteFurnace.maxSpecErr < 0.01, `White furnace specular drift ${res.whiteFurnace.maxSpecErr}`);

@@ -201,6 +201,16 @@ The preparation stage retains its established cubemap orientation: face order
 +X, -X, +Y, -Y, +Z, -Z; panoramas use `atan2(z,x)` horizontally and `acos(y)`
 vertically. No flip or color conversion is guessed. Source radiance is linear.
 
+With default settings, 2:1 panoramas from 128×64 through 16384×8192 use a
+64×32 grid for diffuse lighting. A preparation pass distributes radiance
+across neighboring directions with latitude weighting. Each diffuse texel
+integrates the facing half of the grid. This keeps small, bright light sources
+from appearing and disappearing as the surface normal moves. The grid occupies
+the lookup texture until the final DFG pass replaces it. GGX still samples the
+original image. Cubemaps and inputs outside the grid limits retain cosine
+sampling. Supply `panoramaHeight` to `planAnimationEnvironment` to include the
+preparation work and extra uniform range in advance.
+
 The diffuse cube stores irradiance divided by pi, so Lambert multiplies it by
 base color without dividing by pi a second time. The specular cube is GGX
 prefiltered at perceptual roughness `level / (mipLevelCount - 1)`. The receiver
