@@ -754,13 +754,18 @@ fn water_slope(st:vec2f,k:vec2f,amplitude:f32,phase:f32) -> vec2f {
 }
 // Short circulation waves cross the longer wind swell in sheltered
 // water. The surface, reflected sky and refracted bed share their phase.
-fn circulation(st:vec2f) -> vec2f {
+fn circulation(st:vec2f,broad:bool) -> vec2f {
   let t=room.optics.y;
   let q=st+0.085*vec2f(sin(2.9*st.x+3.6*st.y+t),cos(4.1*st.y-3.8*st.x-t*1.3));
+  let envelope=(0.75+0.35*cos(2.9*q.x+1.3*q.y-t)*cos(2.1*q.y-t*0.73))*room.boxCount.w;
+  let surge=water_slope(q,vec2f(7,-11),0.017,0.45)+water_slope(q,vec2f(-12,-7),0.015,2.5)
+    +water_slope(q,vec2f(14,-2),0.012,0.7);
+  // The angular width of a window washes out the short crests on
+  // the long reflected path. Retain those crests for the closer bed.
+  if(broad){return surge*envelope;}
   let crossing=water_slope(q,vec2f(15,-19),0.018,1.1)+water_slope(q,vec2f(-27,12),0.016,3.1)
     +water_slope(q,vec2f(12,29),0.015,4.2)+water_slope(q,vec2f(36,9),0.009,2.7);
-  let envelope=0.75+0.35*cos(2.9*q.x+1.3*q.y-t)*cos(2.1*q.y-t*0.73);
-  return crossing*envelope*room.boxCount.w;
+  return (surge+0.71*crossing)*envelope;
 }
 // xy is the slope shared with the caustic pass, z is aerated coverage.
 fn wake_at(st:vec2f) -> vec3f {
@@ -865,7 +870,7 @@ struct Focus { @builtin(position) clip:vec4f, @location(0) source:vec2f, @locati
     // and at the refracted bed, independent of the solar direction.
     let sky=vec3f(0,-1,0);
     let st=(2.0*uv-1.0)*vec2f(p.u.w,p.v.w)*(5.0/max(p.u.w,p.v.w));
-    let local=circulation(st);
+    let local=circulation(st,layer!=6u);
     let lens=normalize(n-(p.u.xyz*local.x+p.v.xyz*local.y));
     let ray=reflect(sky,lens);
     let depth=room.optics.w;
@@ -1216,6 +1221,14 @@ fn water_column(rgb:vec3f,eye:vec3f,x:vec3f,seed:f32) -> vec3f {
   let trans=absorption(span,p);
   let haze=vec3f(0.008,0.115,0.13)*room.sky.rgb*mix(1.0,0.28,room.boxCount.w);
   var light=vec3f(0);
+  // Suspended particles scatter the light entering the water regardless
+  // of the bed's albedo. Integrate only the portion inside the basin, even
+  // when the ray terminates on a submerged prop or reflects internally.
+  if(room.gridStep.w>0.0){
+    let mid=eye+(0.5*(interval.x+interval.y))*delta;
+    let incident=chart_light(u32(room.optics.x)-1u,panel_uv(p,mid));
+    light=incident*vec3f(0.018,0.23,0.21)*(1.0-exp(-0.48*span/room.optics.w));
+  }
   if(room.sun.y>0.0 && any(room.sunlight.rgb>vec3f(0))){
     // Project the ends of the ray to the wave plane once. The refracted
     // sunlight coordinates and light-space depths are affine along it.
@@ -1235,6 +1248,7 @@ fn water_column(rgb:vec3f,eye:vec3f,x:vec3f,seed:f32) -> vec3f {
     let mu=saturate(dot(normalize(delta),-normalize(ray)));
     let forward=mu*mu*mu;
     let phase=0.0045+0.044*forward*forward;
+    var sun=vec3f(0);
     for(var i=0u;i<8u;i++){
       let f=(f32(i)+seed)*0.125;
       let uv=mix(uvA,uvB,f);
@@ -1246,10 +1260,10 @@ fn water_column(rgb:vec3f,eye:vec3f,x:vec3f,seed:f32) -> vec3f {
       let shadow=prop_visibility(q.xy+0.5,0.5-q.z+depth*depthScale);
       let lens=pool_focus(uv,depth);
       let extinction=exp(-0.21*thickness*f);
-      light+=access.rgb*shadow*extinction*mix(0.48,min(lens,3.5),0.64);
+      sun+=access.rgb*shadow*extinction*mix(0.48,min(lens,3.5),0.64);
     }
     let incident=room.sun.y*length(ray)*(1.0-water_fresnel(room.sun.y,0.75019));
-    light*=vec3f(0.23,0.79,1.0)*room.sunlight.rgb*(phase*thickness*0.125*incident);
+    light+=sun*vec3f(0.23,0.79,1.0)*room.sunlight.rgb*(phase*thickness*0.125*incident);
   }
   return mix(haze,rgb,trans)+light;
 }
@@ -1685,7 +1699,7 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
         froth=rim*surface.w*smoothstep(0.56,0.87,mass)*0.58;
       }
       subpixel=fine.z;
-      let medium=circulation(st);
+      let medium=circulation(st,false);
       let resolvedBand=1.0-smoothstep(0.028,0.095,max(length(pixel[0]),length(pixel[1])));
       subpixel+=dot(medium,medium)*(1.0-resolvedBand)*0.5;
       let detail=axes*(fine.xy+medium*resolvedBand*rim);
@@ -1922,8 +1936,6 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
           let transmission=absorption(depth*room.optics.w,pool);
           ambient+=incident*transmission*(0.82*max(0.0,hn.y));
           ambient*=mix(1.0,min(4.0,wave),0.84*depth);
-          let scattering=vec3f(0.018,0.23,0.21)*(1.0-exp(-0.48*h.t/room.optics.w));
-          ambient+=scattering*incident;
         }
       }
       let radiance=bottom.emission.rgb+diffuse*(ambient
@@ -3289,8 +3301,8 @@ export function createSurfaceLight(device,{glossy=false,glazing=false,water=fals
       chartData[4+i]=length/[NX,NY,NZ][i];
     }
     chartData[3]=activeTexels;
-    // Avoid queueing two full batches of long paths on every displayed
-    // frame in dense rooms. The final sample count and seeds are unchanged.
+    // Limit the work of each batch in dense rooms without changing the
+    // final sample count or the sequence of ray seeds.
     rays=activeTexels*count>1400000?2:RAYS;
     chartData[9]=rays;
     // Prefer the walking surface over a large submerged bottom.
@@ -3480,6 +3492,7 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
   let buffer, pipeline, group, module, beamPipeline, beamGroup, areaPipeline, areaGroup;
   let resolvePipeline,resolveGroup;
   let samples=0, dirty=true, lampDirty=false, frames=0, uploads=0, beamUpdates=0;
+  let poolBaked=false;
   let count=0, previous=new Float32Array(WORDS), next=new Float32Array(WORDS);
   const ids=new Map(), cache=new WeakMap();
   const maps=new WeakMap(), slots=[], pending=new Set();
@@ -3568,6 +3581,7 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
     if(transformUpload)dirty=true;
   }
   function update(meshes,lights,eye,point,time,roomPanels,background,matrix,environment) {
+    poolBaked=false;
     if(water || panorama)updateExterior(background,matrix,environment);
     waterDrawn=false;
     boxes[0]=boxes[1]=boxes[2]=0;
@@ -3819,12 +3833,14 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
         fragment:{module:shader,entryPoint:'energy',targets:[{format:'rgba16float',blend:{color:add,alpha:add}}]}});
       focusGroup=device.createBindGroup({layout:focus.getBindGroupLayout(0),entries:[{binding:0,resource:{buffer}}]});
     }
-    const pass=encoder.beginRenderPass({label:'F3D water caustics',colorAttachments:[
-      {view:flux,loadOp:'clear',clearValue:[0,0,0,0],storeOp:'store'}]});
-    pass.setPipeline(focus);
-    pass.setBindGroup(0,focusGroup);
-    pass.draw(STRIP*WATER_GRID,4);
-    pass.end();
+    if(previous[5]>0){
+      const pass=encoder.beginRenderPass({label:'F3D water caustics',colorAttachments:[
+        {view:flux,loadOp:'clear',clearValue:[0,0,0,0],storeOp:'store'}]});
+      pass.setPipeline(focus);
+      pass.setBindGroup(0,focusGroup);
+      pass.draw(STRIP*WATER_GRID,4);
+      pass.end();
+    }
     if(chartData[7]){
       const sky=encoder.beginRenderPass({label:'F3D window caustics',colorAttachments:[
         {view:skyFlux,loadOp:'clear',clearValue:[0,0,0,0],storeOp:'store'}]});
@@ -3854,7 +3870,10 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
     // A second encode (e.g. transparency) sees the same candidates.
     boxes[0]-=take;
     const relight=dirty||lampDirty;
-    if(!relight && (samples>=budget || !count)){encodeViews(encoder,false,projection,spareBytes);return;}
+    // Opaque and transparent submissions share a scene update. Refracted
+    // tiles must see the very same lighting as the exposed ones. Keep
+    // collecting and publishing per-pass geometry and camera changes.
+    if(!relight && (poolBaked || samples>=budget || !count)){encodeViews(encoder,false,projection,spareBytes);return;}
     const accumulate=samples<budget;
     previous[1]=accumulate?samples:-1;
     previous[15]=Number(relight)+(hasEmission?2:0);
@@ -3918,6 +3937,7 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
       }
       pass.end();
       if(accumulate)samples+=rays;
+      poolBaked=optics[0]>0;
       frames++;
     }
     encodeViews(encoder,relight,projection,spareBytes);

@@ -1,0 +1,353 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Solstice · The winter baths</title>
+<!-- Build at the repository root with the pinned upstream/three.js checkout.
+     node tools/ingest/cli.mjs examples/winter-baths/index.html --document-root . --package-root upstream/three.js --build-app out/baths --pack-html out/Solstice.html
+     Click, tap or press the arrow keys to tour the room. Home returns to the first view. -->
+<style>
+  body{margin:0;background:#13191a;color:#e8dac2;font:16px system-ui}
+  canvas{position:fixed;inset:0;display:block;width:100%;height:100%;cursor:pointer;touch-action:manipulation}
+  output{position:fixed;top:50%;width:100%;text-align:center}
+</style>
+<output>Preparing the baths…</output>
+<!-- The panorama, granite and cedar are the Poly Haven maps from the winter light study. -->
+<div hidden>
+  <img src="./snowy_forest_path_01.jpg" alt="">
+  <img src="./granite_tile_03_diff_1k.jpg" alt="">
+  <img src="./granite_tile_03_nor_gl_1k.jpg" alt="">
+  <img src="./japanese_cedar_planks_diff_1k.jpg" alt="">
+</div>
+<script type="importmap">{"imports":{"three":"../../upstream/three.js/build/three.module.js"}}</script>
+<script type="module">
+import * as THREE from 'three';
+
+const scene=new THREE.Scene(), camera=new THREE.PerspectiveCamera(54,innerWidth/innerHeight,.035,90);
+const {PI,sin,cos}=Math, H=PI/2;
+const images=Array.from(document.images);
+const status=document.querySelector('output');
+try{
+  await Promise.all(images.map(image=>image.decode()));
+}catch(error){
+  status.textContent='The winter panorama or a material texture could not be loaded.';
+  throw error;
+}
+function texture(image,linear=false){
+  const t=new THREE.Texture(image);
+  t.wrapS=t.wrapT=THREE.RepeatWrapping;
+  if(!linear)t.colorSpace=THREE.SRGBColorSpace;
+  t.anisotropy=8;
+  t.needsUpdate=true;
+  return t;
+}
+const sky=document.createElement('canvas');
+sky.width=4096; sky.height=2048;
+sky.getContext('2d').drawImage(images[0],0,0,4096,2048);
+scene.background=new THREE.CanvasTexture(sky);
+scene.background.colorSpace=THREE.SRGBColorSpace;
+scene.background.mapping=THREE.EquirectangularReflectionMapping;
+scene.backgroundIntensity=1.46;
+scene.backgroundRotation.set(-.035,2.185,.029);
+const sun=new THREE.DirectionalLight(0xffcf86,7.1);
+sun.position.set(-9,1.13,-13.82);
+scene.add(sun,new THREE.AmbientLight(0xcadfff,.12));
+
+// A repeating sheet of glazed stoneware. Keep a continuous dark joint
+// around each piece so it survives the change of scale underwater.
+function mosaic(){
+  const sheet=document.createElement('canvas');
+  sheet.width=sheet.height=1024;
+  const ctx=sheet.getContext('2d');
+  ctx.fillStyle='#28474b';ctx.fillRect(0,0,1024,1024);
+  for(let j=0;j<16;j++)for(let i=0;i<16;i++){
+    const g=sin(41*i+17*j)*cos(11*i-23*j);
+    const x=i*64+1.5,y=j*64+1.5;
+    ctx.fillStyle='hsl('+(178+g*8)+' 31% '+(78+g*12)+'%)';
+    ctx.fillRect(x,y,61,61);
+    ctx.fillStyle='rgba(255,255,255,.45)';
+    ctx.fillRect(x,y,61,2);ctx.fillRect(x,y,2,61);
+  }
+  return texture(sheet);
+}
+const mat=(color,roughness=.5,metalness=0,extra={})=>
+  new THREE.MeshStandardMaterial({color,roughness,metalness,...extra});
+const light=(color,intensity)=>mat(0,1,0,{emissive:color,emissiveIntensity:intensity});
+const glass=mat(0xf6fbff,.055,0,{opacity:.042,transparent:true,depthWrite:false});
+const stone=mat(0xffefdc,.295,0,{map:texture(images[1]),normalMap:texture(images[2],true),
+  normalScale:new THREE.Vector2(.28,.28)});
+const cedar=mat(0xebcaa7,.4,0,{map:texture(images[3])});
+const porcelain=mat(0x51acdc,.22,0,{map:mosaic()});
+const ivory=mat(0xf4d8b2,.73), oak=mat(0x875335,.48), ash=mat(0x382118,.48);
+const brass=mat(0xcf9151,.23,.84), steel=mat(0xb8c6c9,.15,.94), iron=mat(0x27262a,.35,.62);
+const joint=mat(0x181717,.75), navy=mat(0x063149,.31), coping=mat(0xe5d3ae,.35);
+const amber=light(0xffa247,16), opal=light(0x6be3ff,9);
+const linen=mat(0xe2d6bd,.96), towel=mat(0xe89e3b,.98);
+
+function mesh(g,m,x=0,y=0,z=0){
+  const o=new THREE.Mesh(g,m);
+  o.position.set(x,y,z);o.frustumCulled=false;
+  o.castShadow=!m.transparent;o.receiveShadow=true;
+  scene.add(o);
+  return o;
+}
+function wall(m,w,h,x,y,z,ry=0,rx=0,rz=0){
+  const g=new THREE.PlaneGeometry(w,h);
+  const t=m===porcelain?2.56:m===stone?2.4:3.5;
+  const uv=g.attributes.uv;
+  for(let i=0;i<4;i++)uv.setXY(i,uv.getX(i)*w/t,uv.getY(i)*h/t);
+  const o=mesh(g,m,x,y,z);
+  o.rotation.set(rx,ry,rz,'ZYX');
+  return o;
+}
+const floor=(m,w,d,x,y,z)=>wall(m,w,d,x,y,z,0,-H);
+// Merge by finish, keeping smooth normals on handrails and turned parts.
+const batches=new Map();
+function add(m,g,x=0,y=0,z=0,rx=0,ry=0,rz=0){
+  if(!batches.has(m))batches.set(m,{positions:[],normals:[]});
+  const b=batches.get(m);
+  g.rotateX(rx).rotateY(ry).rotateZ(rz).translate(x,y,z);
+  const a=(g.index?g.toNonIndexed():g).attributes;
+  for(const v of a.position.array)b.positions.push(v);
+  for(const v of a.normal.array)b.normals.push(v);
+}
+function box(m,w,h,d,...pose){add(m,new THREE.BoxGeometry(w,h,d),...pose);}
+function post(m,r,h,...pose){add(m,new THREE.CylinderGeometry(r,r,h,24),...pose);}
+function tube(m,r,points,segments=32){
+  const curve=new THREE.CatmullRomCurve3(points.map(p=>new THREE.Vector3(...p)));
+  add(m,new THREE.TubeGeometry(curve,segments,r,18,false));
+}
+
+// Water and lining, with the drain channels just proud of the waterline.
+floor(mat(0x2a9b9f,.048,0,{transparent:true,opacity:.56,depthWrite:false}),8,16,0,0,0).name='Pool Water';
+floor(porcelain,8,16,0,-1.48,0);
+for(const k of [-1,1]){
+  wall(porcelain,16,1.56,k*4,-.70,0,-k*H);
+  wall(porcelain,8,1.56,0,-.70,k*8,k>0?PI:0);
+  floor(stone,k<0?2:4,24,k<0?-5:6,.078,0);
+  floor(stone,8,4,0,.078,k*10);
+  box(coping,.19,.085,16.4,k*4.09,.053,0);
+  box(coping,8,.085,.19,0,.053,k*8.09);
+  box(joint,.096,.009,16.52,k*4.242,.08,0);
+  box(joint,8.4,.009,.096,0,.08,k*8.242);
+  for(let i=0;i<5;i++){
+    box(brass,.009,.008,16.5,k*(4.2+i*.021),.086,0);
+    box(brass,8.4,.008,.009,0,.086,k*(8.2+i*.021));
+  }
+  box(navy,.15,.005,14,k*1.91,-1.475,0);
+  for(const end of [-1,1])box(navy,1.02,.006,.135,k*1.91,-1.474,7*end);
+  for(const z of [-6,-2,2,6]){
+    wall(opal,.27,.12,3.965*k,-.69,z,-k*H);
+    post(steel,.17,.026,3.992*k,-.69,z,0,0,H);
+  }
+}
+// Curved stainless returns, plunging below the surface to meet each rung.
+for(const [k,z] of [[1,5.15],[-1,-4.8]]){
+  for(const dz of [-.32,.32]){
+    tube(steel,.028,[[3.79,-1.24],[3.79,.46],[3.84,.66],[4,.78],[4.19,.74],[4.34,.57],[4.34,.08]]
+      .map(([x,y])=>[x*k,y,z+dz]),56);
+    post(steel,.092,.047,4.34*k,.104,z+dz);
+  }
+  for(let i=0;i<5;i++)box(steel,.12,.035,.65,3.79*k,.01-i*.285,z);
+}
+
+// Seven receiving facets form the vault. Narrow laminated ribs follow
+// the same cross section, casting real shadows on each bay.
+const apex=5.94, radius=11.6, half=Math.asin(7/radius);
+const spring=apex+radius*(cos(half)-1);
+const vault=a=>[1+radius*sin(a),apex+radius*(cos(a)-1)];
+for(let i=0;i<7;i++){
+  const a=(2*i/7-1)*half,b=(2*(i+1)/7-1)*half;
+  const [x,y]=vault(a),[u,v]=vault(b),angle=-(a+b)/2;
+  const length=Math.hypot(x-u,y-v);
+  wall(ivory,length,24,(x+u)/2,(y+v)/2,0,0,H,angle);
+  for(let j=0;j<=48;j++){
+    const major=j%6===0;
+    const drop=major ? .076 : .014;
+    box(major?oak:coping,length+.012,drop*2,major ? .12 : .032,
+      (x+u)/2+drop*sin(angle),(y+v)/2-drop*cos(angle),j*.5-12,0,0,angle);
+  }
+}
+wall(glass,24,spring,-6,spring/2,0,H);
+wall(cedar,24,spring,8,spring/2,0,-H);
+wall(ivory,14,6,1,3,-12);
+wall(cedar,14,6,1,3,12,PI);
+for(const x of [-5.93,7.93]){
+  box(ash,.23,.28,24,x,spring-.09,0);
+  box(brass,.25,.03,24,x,spring-.22,0);
+}
+for(let i=0;i<8;i++){
+  const z=-10.5+i*3;
+  // Bronze arches and divided lights along the snow-facing elevation.
+  const arch=[];
+  for(let j=0;j<=32;j++)arch.push([-5.84,2.21+1.26*sin(j*PI/32),z+1.43*cos(j*PI/32)]);
+  tube(brass,.036,arch);
+  tube(iron,.075,arch.map(([x,y,z])=>[x-.059,y+.044,z]));
+  for(const side of [-1,1])post(brass,.035,2.21,-5.84,1.105,z+1.43*side);
+  box(iron,.24,spring,.135,-5.9,spring/2,z-1.5);
+  box(brass,.035,spring,.04,-5.768,spring/2,z-1.49);
+  box(iron,.06,spring,.038,-5.97,spring/2,z);
+  box(ash,.31,.31,.29,-5.85,.212,z-1.5);
+  // Oak changing room doors with recessed panels, kick plates and
+  // opaline sconces. Each diffuser is a finite emitter in the room.
+  box(ash,.12,2.64,1.66,7.9,1.39,z);
+  box(oak,.11,2.48,1.48,7.82,1.33,z);
+  for(const q of [-1,1]){
+    box(brass,.025,2.62,.035,7.745,1.385,z+q*.765);
+    box(ash,.06,2.28,.045,7.75,1.37,z+q*.61);
+  }
+  for(let j=0;j<12;j++)box(ash,.018,2.14,.014,7.759,1.365,z-.55+j*.1);
+  box(brass,.04,.12,1.42,7.75,.19,z);
+  post(brass,.022,.46,7.66,1.23,z+.51);
+  for(const h of [1.03,1.43])post(brass,.021,.13,7.716,h,z+.51,0,0,H);
+  box(ash,.24,spring,.23,7.89,spring/2,z-1.5);
+  box(brass,.18,.63,.225,7.64,1.97,z-1.5);
+  wall(amber,.196,.47,7.532,1.97,z-1.5,-H);
+  for(const h of [1.72,2.22])box(brass,.29,.04,.26,7.63,h,z-1.5);
+}
+wall(amber,.058,23.8,7.54,3.03,0,0,H);
+box(ash,.54,.12,24,7.74,3.12,0);
+for(let i=0;i<40;i++)box(oak,.12,3.35,.124,7.65,1.73,-11.5+i*.058);
+// Fluted end wall with a central dial and bronze inlays.
+for(let i=0;i<87;i++)box(oak,.083,2.13,.085,-5.94+i*.16,1.11,-11.96);
+box(ash,14,.12,.23,1,2.2,-11.9);
+for(const x of [-4,-2,0,2,4,6]){
+  box(ash,.31,1.22,.19,x,1.53,-11.81);
+  wall(amber,.095,.91,x,1.53,-11.706);
+}
+post(ash,.86,.19,1,3.61,-11.86,H);
+post(brass,.81,.22,1,3.61,-11.86,H);
+post(ivory,.77,.23,1,3.61,-11.86,H);
+for(let i=0;i<60;i++){
+  const a=i*PI/30;
+  box(iron,.016,i%5 ? .041 : .106,.02,1+.68*sin(a),3.61+.68*cos(a),-11.731,0,0,-a);
+}
+for(const [a,r] of [[1.05,.29],[-1.28,.21]])
+  box(iron,.032,2*r,.026,1+r*sin(a),3.61+r*cos(a),-11.71,0,0,-a);
+post(brass,.044,.03,1,3.61,-11.68,H);
+
+// Clumps of arching leaves. Each blade has a folded midrib and a tapered
+// tip, with a different elevation and azimuth around the stem.
+const leaves=[mat(0x183b25,.55),mat(0x4b6930,.41),mat(0x79913c,.48)];
+for(const m of leaves)m.side=THREE.DoubleSide;
+for(const [x,z,scale] of [[6.59,-9.9,1.12],[7.12,.04,.81],[-5.23,-8.99,.79]]){
+  const height=.72*scale;
+  add(ash,new THREE.CylinderGeometry(.42*scale,.29*scale,height,32),x,.08+height*.5,z);
+  post(brass,.427*scale,.047,x,height+.042,z);
+  post(joint,.394*scale,.02,x,height+.075,z);
+  for(let j=0;j<32;j++){
+    const angle=j*2.4;
+    const length=scale*(.86+.45*sin(j*2.03));
+    const reach=scale*(.51+.22*cos(j*1.07));
+    const blade=new THREE.PlaneGeometry(1,1,2,9);
+    const p=blade.attributes.position;
+    for(let i=0;i<p.count;i++){
+      const u=p.getX(i)*2,v=p.getY(i)+.5;
+      const width=.106*sin(PI*v**1.4)*scale;
+      p.setXYZ(i,u*width+.06*sin(j*4+v*4)*v,length*v*(1.89-1.48*v)+.42*v+
+        width*Math.abs(u)*.6,.12+reach*v*v);
+    }
+    blade.computeVertexNormals();
+    add(leaves[j%3],blade,x,height+.06,z,0,angle);
+  }
+}
+
+// Recliners at the far end and a closer one on the warm side of the room.
+function recliner(x,z,angle){
+  for(const s of [-1,1]){
+    box(oak,.05,.09,1.94,x+s*.395,.4,z);
+    box(oak,.05,.077,.91,x+s*.395,.4+.45*sin(angle),z-.45-.45*cos(angle),angle);
+    for(const k of [-1,1])box(ash,.06,.325,.065,x+s*.374,.24,z+k*.79,k*.17);
+  }
+  box(linen,.744,.083,1.42,x,.424,z+.26);
+  box(linen,.747,.09,.91,x,.425+.45*sin(angle),z-.45-.45*cos(angle),angle);
+  post(linen,.09,.71,x,.52+.76*sin(angle),z-.39-.76*cos(angle),0,0,H);
+}
+for(let i=0;i<6;i++)recliner(-4.21+i*1.82,-9.98+.13*cos(i*4),.8+.14*sin(i*4));
+recliner(5.78,7.83,.83);
+post(oak,.36,.046,4.88,.64,7.12);
+post(brass,.037,.56,4.88,.36,7.12);
+post(ash,.214,.035,4.88,.1,7.12);
+post(brass,.364,.009,4.88,.648,7.12);
+post(ivory,.14,.012,4.86,.67,7.15);
+post(ivory,.082,.135,4.86,.74,7.15);
+post(ash,.074,.003,4.86,.808,7.15);
+add(brass,new THREE.TorusGeometry(.045,.009,12,24),4.942,.747,7.15);
+for(const k of [-1,1]){
+  const x=5.02+k*.107,z=8.97+k*.025,angle=.27*k+.26;
+  add(iron,new THREE.CylinderGeometry(1,1,.04,32).scale(.07,1,.173),x,.1,z,0,angle);
+  add(ash,new THREE.CylinderGeometry(1,1,.012,32).scale(.066,1,.17),x,.124,z,0,angle);
+  add(joint,new THREE.CylinderGeometry(.074,.07,.115,24,1,true,0,PI),
+    x-.052*sin(angle),.12,z-.052*cos(angle),-H,angle);
+}
+// Wrap the towel around the seat rail. Across the bend the ripples
+// rotate from vertical relief on the cushion to horizontal hanging folds.
+const cloth=new THREE.PlaneGeometry(1.14,.85,80,64);
+const pos=cloth.attributes.position;
+for(let i=0;i<pos.count;i++){
+  const u=pos.getX(i),v=pos.getY(i);
+  const s=u-.13+.051*sin(8*v)+.09*v;
+  const bend=Math.max(0,Math.min(H,s/.072)),hang=Math.max(0,s-.072*H);
+  const crease=sin(v*28+u*3+1.5*sin(12*v-4*u))+.4*sin(v*57-3*u);
+  const hem=.006*Math.exp(-((Math.abs(v)-.407)**2)/.000035);
+  const fold=.009+.024*(1+sin(u*9+v*7))*(.8+.55*crease)+.008*crease+hem;
+  const radius=.072+fold;
+  pos.setXYZ(i,5.36-Math.min(s,0)-radius*sin(bend)-.08*hang*crease,
+    .407+radius*cos(bend)-hang,8.035-v+.04*sin(u*9+v*6)+.024*crease);
+}
+cloth.computeVertexNormals();
+towel.side=THREE.DoubleSide;
+mesh(cloth,towel);
+for(const [m,b] of batches){
+  const g=new THREE.BufferGeometry();
+  g.setAttribute('position',new THREE.Float32BufferAttribute(b.positions,3));
+  g.setAttribute('normal',new THREE.Float32BufferAttribute(b.normals,3));
+  g.computeBoundingSphere();mesh(g,m);
+}
+
+const views=[
+  [[4.35,1.88,11.72],[2.04,.77,-.95]],
+  [[-4.98,1.22,8.84],[1.7,1.52,-2.9]],
+  [[4.92,1.27,7.14],[-2.45,.72,-1.35]],
+  [[1.32,2.44,-10.37],[.1,.31,1.2]]
+];
+const motion=matchMedia('(prefers-reduced-motion: reduce)');
+const renderer=new THREE.WebGLRenderer({antialias:true});
+let current=0,remaining=0;
+function draw(){
+  renderer.render(scene,camera);
+  if(remaining>0)remaining--;
+  if(motion.matches && !remaining)renderer.setAnimationLoop(null);
+}
+function refresh(frames){
+  if(!remaining)renderer.setAnimationLoop(draw);
+  remaining=Math.max(remaining,frames);
+}
+function view(index){
+  current=(index+views.length)%views.length;
+  const [eye,target]=views[current];
+  camera.position.set(...eye);camera.lookAt(...target);
+  refresh(1);
+}
+document.body.appendChild(renderer.domElement);
+renderer.domElement.setAttribute('aria-label','Winter baths. Click or use arrow keys to change view.');
+renderer.domElement.addEventListener('click',()=>view(current+1));
+addEventListener('keydown',e=>{
+  if(e.key==='ArrowLeft'||e.key==='ArrowRight')view(current+(e.key==='ArrowRight'?1:-1));
+  if(e.key==='Home')view(0);
+});
+function resize(){
+  renderer.setSize(innerWidth,innerHeight);
+  camera.aspect=innerWidth/innerHeight;
+  camera.fov=54+28*Math.max(0,1-camera.aspect);
+  camera.updateProjectionMatrix();
+  // Allow the progressive lightmaps to converge after reallocation.
+  refresh(96);
+}
+view(0);
+resize();
+status.hidden=true;
+addEventListener('resize',resize);
+motion.addEventListener('change',()=>refresh(1));
+</script>
+</html>

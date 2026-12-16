@@ -1219,6 +1219,9 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
         wet.encode(enc);
         enc.copyTextureToBuffer({texture:flux,origin:[0,256]}, {buffer:row,bytesPerRow:4096},[512,1]);
         device.queue.submit([enc.finish()]);
+        const transparent=device.createCommandEncoder();
+        wet.encode(transparent);
+        device.queue.submit([transparent.finish()]);
         await row.mapAsync(GPUMapMode.READ);
         const data=new Float16Array(row.getMappedRange());
         const layers=[0,1,2,3].map(c=>{
@@ -1236,6 +1239,16 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       const code=wet.fragment(0)+\`
         @group(0) @binding(0) var<storage,read_write> samples:array<vec4f,20>;
         @compute @workgroup_size(1) fn probe(){
+          let id=i32(room.optics.x)-1;
+          let p=room.panels[id];
+          if(room.gridStep.w>0.0){
+            let roof=room_hit(p.center.xyz,vec3f(0,1,0),5.0);
+            if(roof.id>=0 && room.panels[roof.id].color.w==0.0){
+              let x=p.center.xyz+vec3f(0,roof.t,0);
+              samples[0]=vec4f(window_return(u32(roof.id),roof.uv,x),pool_return(x,vec3f(0,-1,0)).r);
+              return;
+            }
+          }
           if(room.exterior[0].w>0.0){
             samples[0]=vec4f(outdoor_light(vec3f(1,0,0)),1);
             samples[1]=vec4f(outdoor_light(vec3f(-1,0,0)),1);
@@ -1275,16 +1288,6 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
               samples[9]=vec4f(sun-parallel,1);
             }
             return;
-          }
-          let id=i32(room.optics.x)-1;
-          let p=room.panels[id];
-          if(room.gridStep.w>0.0){
-            let roof=room_hit(p.center.xyz,vec3f(0,1,0),5.0);
-            if(roof.id>=0 && room.panels[roof.id].color.w==0.0){
-              let x=p.center.xyz+vec3f(0,roof.t,0);
-              samples[0]=vec4f(window_return(u32(roof.id),roof.uv,x),pool_return(x,vec3f(0,-1,0)).r);
-              return;
-            }
           }
           samples[18]=vec4f(water_surface(p,vec2f(0.36,-0.29)).xyz,room.boxCount.w);
           let rim=p.center.xyz+p.u.xyz*(p.u.w+0.012);
@@ -1418,6 +1421,12 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       scene.add(opening);scene.updateMatrixWorld();
       sun.direction=[-1,-.11,0];
       area.glassReturn=(await underwater()).slice(0,4);
+      scene.background=windowMap;
+      const daylightIntensity=sun.intensity;
+      sun.intensity=0;
+      area.overcast=(await underwater()).slice(0,4);
+      sun.intensity=daylightIntensity;
+      scene.background=null;
       const shutter=opening.clone();shutter.material=floor.material;
       shutter.position.x=3.05;scene.add(shutter);scene.updateMatrixWorld();
       area.closedReturn=(await underwater()).slice(0,4);
@@ -1582,6 +1591,8 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
     assert.deepEqual(lifted,[0,floorHit[1]+1]);
     assert.ok(a.glassReturn[0]>0 && a.glassReturn.slice(1).every(v=>v===0),
       'the elevated red window lights the vault where the solar ray misses');
+    assert.ok(a.overcast[0]>0 && a.overcast.slice(1).every(v=>v===0),
+      'sky through tinted glass lights the vault without a directional sun');
     assert.deepEqual(a.closedReturn,[0,0,0,0],'an opaque shutter blocks the second path');
     const [base,clear,cap,contacts,r,b,centerRed,centerBlue]=a.contact;
     assert.ok(base>0 && base<0.25 && cap>0 && cap<0.06 && clear===1 && contacts===1);
@@ -1759,7 +1770,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       assert.notDeepEqual(moving.layers[i],paused.layers[i]);
     }
     assert.ok(start.layers[2][0]<0.7 && start.layers[2][1]>1.4);
-    assert.equal(moving.samples,24,'ripples do not restart the diffuse bake');
+    assert.equal(moving.samples,24,'one diffuse batch per pool update across both submissions');
     const {clearPool:pool,coveredPool:roof,refraction}=result;
     assert.deepEqual(result.fill.map(c=>c*2),result.bright,'exposure scales cached sky irradiance');
     assert.ok(result.fill.every(c=>c>0 && c<1));
