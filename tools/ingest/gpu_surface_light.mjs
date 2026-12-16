@@ -1703,6 +1703,24 @@ fn prop_light(in:Vertex,n:vec3f,view:vec3f,diffuse:vec3f) -> vec3f {
   if(in.color.w<=0.0){return in.color.rgb*diffuse;}
   let d=reflect(-view,n);
   let h=room_hit(in.x,d,1e8);
+  ${singlePlane?`// A ray from the metal can see the polished receiver again. Follow
+  // that reflection to the sky instead of treating the plane as diffuse.
+  var direction=d;
+  var cone=in.rough*in.rough;
+  var reflected=vec3f(1);
+  var surface=vec3f(0);
+  if(h.id>=0){
+    let panel=room.panels[h.id];
+    let normal=faceForward(panel.n.xyz,d,panel.n.xyz);
+    // The only panel cannot occlude itself.
+    let flux=0.14*room.sky.rgb+0.31830989*room.sunlight.rgb*max(0.0,dot(normal,room.sun.xyz));
+    let rim=pow(1.0-saturate(dot(-d,normal)),5.0);
+    reflected=mix(panel.tex_v.rgb,vec3f(panel.tex_u.x),rim);
+    surface=panel.emission.rgb+panel.color.rgb*flux*(1.0-saturate(reflected));
+    direction=reflect(d,normal);
+    cone=length(vec2f(cone,panel.tex_v.w));
+  }
+  let gloss=surface+reflected*filtered_sky(direction,cone,true);`:`
   var gloss=filtered_sky(d,in.rough*in.rough,true);
   if(h.id>=0){
     let panel=room.panels[h.id];
@@ -1717,7 +1735,7 @@ fn prop_light(in:Vertex,n:vec3f,view:vec3f,diffuse:vec3f) -> vec3f {
       let emission=select(panel.emission.rgb,vec3f(0),back);
       gloss=emission+base*mix(flux,gloss,panel.color.w);
     }
-  }
+  }`}
   return in.color.rgb*mix(diffuse,gloss,in.color.w);
 }
 ${water?`
@@ -3216,7 +3234,23 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
         next.set([...p.center,faces.length,...p.u,p.w,...p.v,p.h,...p.n,
           Number(Math.abs(m.map?.repeat?.x??1)>1 || Math.abs(m.map?.repeat?.y??1)>1),
           ...albedo,trans,...em,radiance>0?(m.side===2?3:2):m.isMeshBasicMaterial?1:m.metalness>0.6?-1:0],at);
-        if(slot){
+        if(singlePlane && mirrorId===count-1){
+          // No texture chart or box bounds for this one face. Store F90
+          // in tex_u.x, F0 and squared roughness in tex_v. The existing
+          // panel comparison then sees tint edits even for pure metals.
+          const metal=m.metalness??0;
+          const physical=m.isMeshPhysicalMaterial;
+          const ior=physical?m.ior:1.5;
+          const strength=physical?m.specularIntensity:1;
+          const dielectric=((ior-1)/(ior+1))**2;
+          next[at+24]=metal+(1-metal)*strength;
+          for(let i=0;i<3;i++){
+            const key='rgb'[i];
+            const f0=Math.min(1,dielectric*(physical?m.specularColor[key]:1))*strength;
+            next[at+28+i]=metal*m.color[key]+(1-metal)*f0;
+          }
+          next[at+31]=m.roughness*m.roughness;
+        }else if(slot){
           chartUV(tex,uv,p.corners,next,at+24,slot);
           if(next[at+15] && tex.wrapS===1000 && tex.wrapT===1000 && slots[slot-1].grid)next[at+15]=slots[slot-1].grid;
         }

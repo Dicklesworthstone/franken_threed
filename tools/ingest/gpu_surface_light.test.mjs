@@ -1102,7 +1102,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       rankedCamera.lookAt(0,0,0);rankedCamera.updateMatrixWorld();
       const clip=new T.Matrix4().multiplyMatrices(rankedCamera.projectionMatrix,rankedCamera.matrixWorldInverse).elements;
       area.plane=[];
-      async function planeHit(color,view=clip,panels=[floor]){
+      async function planeHit(color,view=clip,panels=[floor],output=area.plane){
         solo.update(panels,[ambient],[0,1,2]);
         if(color)solo.collect({count:3,first:0,vertexBuffers:[vbo]},still,layout,still.matrixWorld.elements,color);
         const enc=device.createCommandEncoder();
@@ -1115,7 +1115,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
         const {mirror}=solo.diagnostics;
         const samples=new Float32Array(read.getMappedRange(),0,72);
         if(!area.plane.length)area.edge=[...samples.subarray(8)];
-        area.plane.push([mirror.frames,...samples.subarray(0,8)]);
+        output.push([mirror.frames,...samples.subarray(0,8)]);
         read.unmap();
       }
       await planeHit(blueTint);
@@ -1127,6 +1127,27 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       await planeHit(blueTint,new T.Matrix4().elements);
       await planeHit(blueTint);
       await planeHit(blueTint,clip,[]);
+      // Aim the triangle at the virtual eye (0,-1,2) about its center.
+      // Its return ray crosses the floor. Pure metal has no diffuse tint.
+      const pivot=new T.Vector3(0,1,-2);
+      still.rotation.x=Math.atan(0.5);
+      still.position.copy(pivot).sub(pivot.clone().applyQuaternion(still.quaternion));
+      still.updateMatrixWorld();
+      const polished=floor.clone();
+      polished.material=floor.material.clone();
+      polished.material.metalness=1;
+      still.material=still.material.clone();
+      still.material.metalness=1;
+      area.bounce=[];
+      for(const tint of [0xff0000,0x0000ff,0x0000ff]){
+        polished.material.color.setHex(tint);
+        await planeHit([1,1,1,1],clip,[polished],area.bounce);
+      }
+      polished.material=new T.MeshPhysicalMaterial({color:0,roughness:0.12,ior:1.7});
+      for(const intensity of [1,0]){
+        polished.material.specularIntensity=intensity;
+        await planeHit([1,1,1,1],clip,[polished],area.bounce);
+      }
       area.solo={...solo.diagnostics,allocated:bytes};
       fixtureGpu.dispose();
       localOut.destroy();
@@ -1613,6 +1634,14 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
     assert.ok(planeBlue[3]>0 && planeBlue[4]===1 && planeBlue[7]>0 && Math.abs(planeBlue[8]-0.5)<0.001);
     assert.ok(Math.abs(planeBlue[3]-2*planeDim[3])<0.001 && planeRed[1]>0 && planeRed[3]===0);
     for(const i of [4,5,7])assert.deepEqual(a.plane[i].slice(1),[0,0,0,0,0,0,0,0]);
+    const [warm,cool,unchanged,dielectric,uncoated]=a.bounce;
+    assert.ok(warm[1]>0.25 && warm[1]>4*warm[3] && cool[3]>0.25 && cool[3]>4*cool[1],
+      `expected the reflected metal to pick up the polished floor tint: ${warm} / ${cool}`);
+    assert.equal(cool[0],warm[0]+1);
+    assert.deepEqual(unchanged,cool);
+    assert.ok(dielectric[1]>0 && dielectric[1]<warm[1]);
+    assert.equal(uncoated[1],0);
+    assert.equal(uncoated[0],dielectric[0]+1);
     const {solo}=a;
     assert.equal(solo.bytes,solo.allocated);
     assert.equal(solo.mirror.volumeFrames,undefined);
