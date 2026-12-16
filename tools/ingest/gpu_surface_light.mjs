@@ -23,6 +23,8 @@ struct Panel {
   tex_u: vec4f, tex_v: vec4f, // unmapped group head uses tex_v for center, radius squared
 }
 struct LightCell { sky: vec4f, bounce: vec4f, lamp: vec4f }
+// Only xyz of the affine transform is consumed. world[0].w stores
+// roughness for secondary lighting, color.w stores metalness.
 struct Prop { world:mat4x4f, color:vec4f }
 struct Emitter { hit:vec4f, normal:vec4f, radiance:vec4f }
 struct ContactBox { center:vec4f, x:vec4f, y:vec4f, z:vec4f } // center.w < 0 for a lower support
@@ -53,6 +55,10 @@ struct Room {
 fn projected_mirror() -> bool {
   return any(vec3f(room.mirrorClip[0].w,room.mirrorClip[1].w,room.mirrorClip[2].w)!=vec3f(0));
 }
+fn mirror_uv(q:vec4f) -> vec2f {
+  if(q.w<=0.0){return vec2f(-1);}
+  return vec2f(0.5)+vec2f(0.5,-0.5)*${MIRROR_SCALE}*q.xy/q.w;
+}
 fn sky_texel(i:u32) -> vec3f {
   let bits=room.panorama[i];
   if(room.exterior[0].w==2.0){
@@ -62,7 +68,13 @@ fn sky_texel(i:u32) -> vec3f {
   }
   return unpack4x8unorm(bits).rgb;
 }
-fn sky_level(uv:vec2f,width:i32,start:u32) -> vec3f {
+fn sky_sample(c:vec3f,robust:bool) -> vec4f {
+  // Karis weights suppress a single hot texel in a reflection of
+  // a reflection. Renormalize after filtering to retain uniform HDR.
+  let weight=select(1.0,1.0/(1.0+max(c.r,max(c.g,c.b))),robust);
+  return vec4f(c,1)*weight;
+}
+fn sky_level(uv:vec2f,width:i32,start:u32,robust:bool) -> vec3f {
   let height=width/2;
   let xy=uv*vec2f(f32(width),f32(height))-0.5;
   let base=vec2i(floor(xy));
@@ -71,11 +83,12 @@ fn sky_level(uv:vec2f,width:i32,start:u32) -> vec3f {
   let y0=start+u32(clamp(base.y,0,height-1)*width);
   let y1=start+u32(clamp(base.y+1,0,height-1)*width);
   let f=fract(xy);
-  let a=mix(sky_texel(y0+x0),sky_texel(y0+x1),f.x);
-  let b=mix(sky_texel(y1+x0),sky_texel(y1+x1),f.x);
-  return mix(a,b,f.y);
+  let a=mix(sky_sample(sky_texel(y0+x0),robust),sky_sample(sky_texel(y0+x1),robust),f.x);
+  let b=mix(sky_sample(sky_texel(y1+x0),robust),sky_sample(sky_texel(y1+x1),robust),f.x);
+  let sample=mix(a,b,f.y);
+  return sample.rgb/sample.w;
 }
-fn sky_reflection(d:vec3f,cone:f32) -> vec3f {
+fn filtered_sky(d:vec3f,cone:f32,secondary:bool) -> vec3f {
   if(ROOM_SKY_WORDS<=4u || room.exterior[0].w==0.0){
     return room.sky.rgb*(0.38+0.62*max(0.0,d.y));
   }
@@ -90,11 +103,15 @@ fn sky_reflection(d:vec3f,cone:f32) -> vec3f {
   // Bilinear reconstruction broadens the coarse texel to a tent.
   let blend=smoothstep(3.14159265/f32(SKY_WIDTH),4.71238898/f32(SKY_ROUGH),cone);
   var radiance=vec3f(0);
-  if(blend<1.0){radiance=sky_level(uv,SKY_WIDTH,0u);}
+  let robust=secondary && room.exterior[0].w==2.0;
+  if(blend<1.0){radiance=sky_level(uv,SKY_WIDTH,0u,robust);}
   if(blend>0.0){
-    radiance=mix(radiance,sky_level(uv,SKY_ROUGH,u32(SKY_WIDTH*SKY_WIDTH/2)),blend);
+    radiance=mix(radiance,sky_level(uv,SKY_ROUGH,u32(SKY_WIDTH*SKY_WIDTH/2),robust),blend);
   }
   return radiance*room.exterior[1].w;
+}
+fn sky_reflection(d:vec3f,cone:f32) -> vec3f {
+  return filtered_sky(d,cone,false);
 }
 fn outdoor_light(d:vec3f) -> vec3f {
   return sky_reflection(d,0.0);
@@ -859,10 +876,6 @@ fn mirror_fraction(uv:vec2f,fallback:f32) -> f32 {
   let a=textureLoad(mirror_map,vec2i(uv*${ATLAS}.0),0).a;
   return select(fallback,2.0*(1.0-a),a>=0.5);
 }
-fn mirror_uv(q:vec4f) -> vec2f {
-  if(q.w<=0.0){return vec2f(-1);}
-  return vec2f(0.5)+vec2f(0.5,-0.5)*${MIRROR_SCALE}*q.xy/q.w;
-}
 fn water_mirror(p:Panel,x:vec3f,d:vec3f,uv:vec2f) -> vec3f {
   let h=abs(room.eye.y-p.center.y);
   let scale=h/max(abs(d.y),0.001);
@@ -1431,7 +1444,16 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
     }
     ${mirror?`if(f32(face+1)==room.eye.w && finish<0.52){
       var center=uv*0.5+0.5;
-      if(p.n.w>=2.0){
+      if(p.n.w>=0.0 && projected_mirror()){
+        let clip=room.mirrorClip*vec4f(x,1);
+        center=mirror_uv(clip);
+        if(p.n.w>=2.0){
+          // Perturb the virtual sightline, not the texture axes. A small
+          // ripple should not move farther on a larger floor chart.
+          let ray=reflect(reflect(-v,reflectedN),p.n.xyz);
+          center=mirror_uv(clip+room.mirrorClip*vec4f(ray*length(x-room.eye.xyz)*0.25,0));
+        }
+      }else if(p.n.w>=2.0){
         center+=vec2f(dot(reflectedN,p.u.xyz),dot(reflectedN,p.v.xyz))*0.16;
       }
       ${water?`if(waterFace){
@@ -1455,7 +1477,7 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
         +textureSampleLevel(mirror_map,mirror_sampler,center-a,0.0)
         +textureSampleLevel(mirror_map,mirror_sampler,center+b,0.0)
         +textureSampleLevel(mirror_map,mirror_sampler,center-b,0.0));
-      ${water?`if(waterFace && any(abs(center-0.5)>vec2f(0.5))){planar=vec4f(0);}`:""}
+      if(any(abs(center-0.5)>vec2f(0.5))){planar=vec4f(0);}
       // Dry receivers use proximity for contact. Water returns separately.
       contact=1.0-0.76*smoothstep(0.5,1.0,planar.a);
       ${water?`if(waterFace){
@@ -1609,21 +1631,24 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
 `;
 }
 
-// A perspective pool uses the reflected camera frustum. Other mirrors
+// Perspective mirrors use the reflected camera frustum. Other mirrors
 // project onto the chart from the virtual eye. The room panels themselves
 // use exact rays, including when they lie behind the real camera.
 const reflectionShader = water => /* wgsl */ `
 @group(0) @binding(0) var<storage,read> room: Room;
 ${common}
 ${water?poolSun:""}
-struct Vertex { @builtin(position) clip:vec4f, @location(0) x:vec3f, @location(1) color:vec4f }
+struct Vertex {
+  @builtin(position) clip:vec4f, @location(0) x:vec3f, @location(1) color:vec4f,
+  @location(2) @interpolate(flat) rough:f32,
+}
 // Retain the reflected lobe on metals in every secondary view. A floor
 // should show the same metal and window as a water surface in its place.
 fn prop_light(in:Vertex,n:vec3f,view:vec3f,diffuse:vec3f) -> vec3f {
   if(in.color.w<=0.0){return in.color.rgb*diffuse;}
   let d=reflect(-view,n);
   let h=room_hit(in.x,d,1e8);
-  var gloss=outdoor_light(d);
+  var gloss=filtered_sky(d,in.rough*in.rough,true);
   if(h.id>=0){
     let panel=room.panels[h.id];
     if(panel.n.w<0.0){
@@ -1662,7 +1687,7 @@ ${water?`
   // the waterline leaves a gap where a tall triangle crosses the surface.
   let offset=below*slope;
   let uv=panel_uv(p,x)+offset*panel_uv(p,room.eye.xyz);
-  return Vertex(vec4f(uv.x,-uv.y,below/(-p.n.w)+offset,1.0+offset),x,obj.color);
+  return Vertex(vec4f(uv.x,-uv.y,below/(-p.n.w)+offset,1.0+offset),x,obj.color,obj.world[0].w);
 }
 @fragment fn wet_fs(in:Vertex) -> @location(0) vec4f {
   let normal=normalize(cross(dpdx(in.x),dpdy(in.x)));
@@ -1690,16 +1715,16 @@ ${water?`
   let side=dot(room.eye.xyz-panel.center.xyz,panel.n.xyz);
   let h=dot(x-panel.center.xyz,panel.n.xyz)*sign(side);
   let eyeH=abs(side);
-  ${water?`if(panel.n.w<0.0 && projected_mirror()){
+  if(projected_mirror()){
     // A top-down atlas squeezes the tops of tall objects into a few
     // texels near the eye. Allocate the same texels in screen space with
     // a guard band for waves. Use increasing depth for either camera Z convention.
     let mirrored=x-2.0*dot(x-panel.center.xyz,panel.n.xyz)*panel.n.xyz;
     let clip=room.mirrorClip*vec4f(mirrored,1);
-    return Vertex(vec4f(${MIRROR_SCALE}*clip.xy,clip.w-0.01*eyeH,clip.w),x,obj.color);
-  }`:""}
+    return Vertex(vec4f(${MIRROR_SCALE}*clip.xy,clip.w-0.01*eyeH,clip.w),x,obj.color,obj.world[0].w);
+  }
   let q=panel_uv(panel,x)*eyeH+panel_uv(panel,room.eye.xyz)*h;
-  return Vertex(vec4f(q.x,-q.y,h,h+eyeH),x,obj.color);
+  return Vertex(vec4f(q.x,-q.y,h,h+eyeH),x,obj.color,obj.world[0].w);
 }
 @fragment fn fs(in:Vertex) -> @location(0) vec4f {
   let normal=normalize(cross(dpdx(in.x),dpdy(in.x)));
@@ -1734,7 +1759,7 @@ ${water?`
 `;
 
 function createPropViews(device,glossy,shadows,layoutCode,baseBytes,water) {
-  const size=ATLAS, slots=32, pipelines=new Map();
+  const size=ATLAS, slots=32, maxVertices=240000, pipelines=new Map();
   let texture,wet,depth,shadowDepth,fixedDepth,shader,shadowFrames=0,cast=false,wasCasting=false;
   let wetFrames=0, wetDraws=0, lastWet=false;
   let rebuild=false, shadowDraws=0, shadowVertices=0, fixedFrames=0;
@@ -1761,8 +1786,34 @@ function createPropViews(device,glossy,shadows,layoutCode,baseBytes,water) {
     }
     return entries;
   }
+  // The camera sorts its own draws. A different order must not change
+  // which props reach the mirror or invalidate a stationary sun view.
+  // Keep one extra set of candidates to fill gaps in the vertex budget.
+  const candidates=[];
+  const extents=new WeakMap();
+  function propArea(g,cmd,m,stride,offset){
+    if(g.primaryRevision==null || !g.samplePositionSpan)return 0;
+    const key=g.vertexBuffers[0];
+    let e=extents.get(key);
+    if(!e || e.av!==g.primaryRevision || e.iv!==g.indexRevision || e.indices!==g.indexBuffer ||
+       e.first!==cmd.first || e.count!==cmd.count || e.stride!==stride || e.offset!==offset ||
+       e.vertices!==g.vertexCount || e.format!==g.indexFormat){
+      const span=g.samplePositionSpan(cmd.first,cmd.count);
+      e={av:g.primaryRevision,iv:g.indexRevision,indices:g.indexBuffer,first:cmd.first,
+        count:cmd.count,stride,offset,vertices:g.vertexCount,format:g.indexFormat,span};
+      extents.set(key,e);
+    }
+    if(!e.span)return 0;
+    // Compare local area in world units. Rotation and translation leave
+    // the priority alone. A long window frame can outweigh a dense knob.
+    const w=e.span[0]*Math.hypot(m[0],m[1],m[2]);
+    const h=e.span[1]*Math.hypot(m[4],m[5],m[6]);
+    const d=e.span[2]*Math.hypot(m[8],m[9],m[10]);
+    return Math.fround(w*h+h*d+w*d)||0;
+  }
+  let kept=0;
   function begin(eye,index,sun) {
-    wetDraws=0;
+    wetDraws=kept=0;
     words.set(eye??[0,0,0]);
     words[3]=eye?index+1:0;
     cast=shadows && sun;
@@ -1771,42 +1822,86 @@ function createPropViews(device,glossy,shadows,layoutCode,baseBytes,water) {
     shadowDraws=shadowVertices=0;
   }
   function collect(cmd,object,geometry,world,rgba,under) {
-    if((!words[3] && !cast) || draws>=slots || !cmd.count || cmd.count+vertices>240000 || !object ||
+    if((!words[3] && !cast) || !cmd.count || cmd.count>maxVertices || !object ||
         !standardMesh(object) || object.material.transparent || object.material.transmission ||
         cmd.instanceCount!=null || !geometry || object.geometry.isInstancedBufferGeometry)return;
+    // Wet draws decide whether the refracted image is complete during
+    // collection. Never evict a prop already accepted for that path.
+    if(water && (kept>=slots || cmd.count+vertices>maxVertices))return;
     const index=geometry.layouts.findIndex(l=>l.attributes.some(a=>a.shaderLocation===0 && a.format==='float32x3'));
     if(index<0)return;
     const layout=geometry.layouts[index],offset=layout.attributes.find(a=>a.shaderLocation===0).offset;
-    const row=rows[draws]??={};
-    const g=object.geometry;
-    const vertex=cmd.vertexBuffers[index], indices=cmd.indexBuffer;
-    const key=layout.arrayStride+':'+offset;
-    const av=geometry.primaryRevision??g.attributes.position.data?.version??g.attributes.position.version;
-    const iv=geometry.readIndex?geometry.indexRevision:g.index?.version;
-    const start=VIEW_WORDS+draws*20;
-    words.set(world,start);
-    let moved=row.vertex!==vertex || row.indices!==indices || row.key!==key || row.first!==cmd.first ||
-       row.count!==cmd.count || row.av!==av || row.iv!==iv || row.format!==cmd.indexFormat;
-    for(let i=start;!moved && i<start+16;i++)moved=words[i]!==prev[i];
-    if(row.object!==object){
-      row.moving=false;
-      rebuild=changed=true;
-    }else if(moved){
-      // Once a caster moves it must never leave an old silhouette behind.
-      if(!row.moving)rebuild=true;
-      row.moving=changed=true;
+    const area=water?0:propArea(geometry,cmd,world,layout.arrayStride,offset);
+    let at=kept;
+    if(!water){
+      let low=0;
+      while(low<at){
+        const mid=(low+at)>>>1,prior=candidates[mid];
+        const order=prior.area-area || object.id-prior.object.id || cmd.first-prior.first;
+        if(order<0)at=mid;
+        else low=mid+1;
+      }
+      if(at===slots*2)return;
     }
-    if(row.under!==under)changed=true;
+    const end=Math.min(kept,slots*2-1);
+    const item=candidates[end]??{data:new Float32Array(20)};
+    for(let i=end;i>at;i--)candidates[i]=candidates[i-1];
+    candidates[at]=item;
+    kept=end+1;
+    const g=object.geometry;
+    item.area=area;
+    item.object=object;
+    item.vertex=cmd.vertexBuffers[index];
+    item.indices=cmd.indexBuffer;
+    item.offset=offset;
+    item.stride=layout.arrayStride;
+    item.first=cmd.first;
+    item.count=cmd.count;
+    item.under=under;
+    item.format=cmd.indexFormat;
+    item.av=geometry.primaryRevision??g.attributes.position.data?.version??g.attributes.position.version;
+    item.iv=geometry.readIndex?geometry.indexRevision:g.index?.version;
+    // Snapshot the per-use data before the next draw reuses its scratch.
+    item.data.set(world);
+    item.data.set(rgba,16);
+    item.data[19]=object.material.metalness??0;
+    item.data[3]=item.data[19]>0?(object.material.roughness??0):0;
     if(under)wetDraws++;
-    Object.assign(row,{object,vertex,indices,key,offset,stride:layout.arrayStride,first:cmd.first,count:cmd.count,under,
-      format:cmd.indexFormat,av,iv});
-    words.set(rgba,start+16);
-    words[start+19]=object.material.metalness??0;
-    draws++;
-    vertices+=cmd.count;
+    if(water)vertices+=cmd.count;
     return true;
   }
+  function selectProps(){
+    draws=vertices=0;
+    candidates.length=kept;
+    for(const item of candidates){
+      if(draws===slots)break;
+      if(vertices+item.count>maxVertices)continue;
+      const row=rows[draws]??={};
+      const start=VIEW_WORDS+draws*20;
+      words.set(item.data,start);
+      draws++;
+      vertices+=item.count;
+      let moved=row.vertex!==item.vertex || row.indices!==item.indices || row.stride!==item.stride ||
+        row.offset!==item.offset || row.first!==item.first || row.count!==item.count ||
+        row.av!==item.av || row.iv!==item.iv || row.format!==item.format;
+      // Finish changes update reflected color, never the depth silhouette.
+      for(let i=start;!moved && i<start+16;i++)moved=i!==start+3 && words[i]!==prev[i];
+      if(!moved && row.object===item.object && row.under===item.under)continue;
+      if(row.object!==item.object){
+        row.moving=false;
+        rebuild=changed=true;
+      }else if(moved){
+        // Once a caster moves it must never leave an old silhouette behind.
+        if(!row.moving)rebuild=true;
+        row.moving=changed=true;
+      }
+      if(row.under!==item.under)changed=true;
+      if(row.stride!==item.stride || row.offset!==item.offset)row.key=item.stride+':'+item.offset;
+      Object.assign(row,item);
+    }
+  }
   function encode(encoder,buffer,relight,daylight,complete,projection) {
+    selectProps();
     if(!draws)words[3]=0;
     if(words[3] && projection && (projection[3] || projection[7] || projection[11]))words.set(projection,4);
     else words.fill(0,4,VIEW_WORDS);
@@ -3000,7 +3095,8 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
     return matrix;
   }
   function encodeViews(encoder,relight,projection){
-    optics[2]=mirror?.encode(encoder,buffer,relight,dirty,boxes[1]===0,waterLevel!=null?projection:null)?1:0;
+    const view=water && waterLevel==null?null:projection;
+    optics[2]=mirror?.encode(encoder,buffer,relight,dirty,boxes[1]===0,view)?1:0;
     const wavesChanged=dirty || optics[1]!==uploaded[1] || optics[0]!==uploaded[0];
     if(!optics.every((v,i)=>v===uploaded[i])){
       device.queue.writeBuffer(buffer,BYTES,optics);

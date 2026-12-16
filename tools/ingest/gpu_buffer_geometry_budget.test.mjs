@@ -9,6 +9,42 @@ import {createThreePassGeometry} from './three_pass_geometry.mjs';
 const T=await import(pathToFileURL(path.join(process.env.F3D_THREE_ROOT??path.resolve('upstream/three.js'),'build/three.core.js')));
 const geometry=()=>new T.BufferGeometry().setAttribute('position',new T.Float32BufferAttribute([0,0,0,1,0,0,0,1,0],3));
 
+test('secondary-view spans read only the selected resident interleaved positions and indices',t=>{
+  const d=geometryDevice(),g=new T.BufferGeometry();
+  const data=new T.InterleavedBuffer(new Float32Array([91,0,0,0,92,1,0,0,93,0,2,0,94,0,0,7]),4);
+  g.setAttribute('position',new T.InterleavedBufferAttribute(data,3,1));
+  g.setIndex([0,1,2,0,2,3]);
+  const gpu=createGpuBufferGeometry(d,g);
+  t.after(()=>gpu.dispose());
+  const sample=()=>{gpu.update();return bufferGeometrySnapshot(gpu,d);};
+  const before=sample();
+  assert.equal(before.copyPrimaryFloats,null);
+  assert.deepEqual(before.samplePositionSpan(0,3),[1,2,0]);
+  assert.deepEqual(before.samplePositionSpan(3,3),[0,2,7]);
+  assert.equal(before.samplePositionSpan(-1,3),null);
+  assert.equal(before.samplePositionSpan(1,6),null);
+  data.array[5]=12;g.index.array[2]=3;
+  assert.deepEqual(sample().samplePositionSpan(0,3),[1,2,0]);
+  data.addUpdateRange(5,1);data.needsUpdate=true;
+  const moved=sample();
+  assert.ok(moved.primaryRevision>before.primaryRevision);
+  assert.deepEqual(moved.samplePositionSpan(0,3),[12,2,0]);
+  g.index.needsUpdate=true;
+  assert.deepEqual(sample().samplePositionSpan(0,3),[12,0,7]);
+  g.index.array[2]=4;g.index.needsUpdate=true;
+  assert.equal(sample().samplePositionSpan(0,3),null);
+});
+
+test('dense unindexed size estimate includes the last complete triangle and ignores the tail',t=>{
+  const d=geometryDevice(),g=new T.BufferGeometry();
+  const array=new Float32Array(3*(60000+1));
+  array[0]=-5;array.set([1,2,3,90,90,90],array.length-6);
+  g.setAttribute('position',new T.BufferAttribute(array,3));
+  const gpu=createGpuBufferGeometry(d,g);
+  t.after(()=>gpu.dispose());
+  assert.deepEqual(bufferGeometrySnapshot(gpu,d).samplePositionSpan(0,60001),[6,2,3]);
+});
+
 test('queued geometry keeps its live buffer without sharing writes or retaining a replacement',()=>{
   const d=geometryDevice(),g=geometry(),history=createWebGLInstanceHistory({geometry:true});
   const views=createThreePassGeometry(T,history),a=g.attributes.position;

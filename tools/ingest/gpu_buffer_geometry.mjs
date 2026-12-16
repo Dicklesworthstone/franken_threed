@@ -717,19 +717,46 @@ function createResidency(device, geometry, {
       // Do not expose the shadow or read an author's pending edits. Restrict
       // the copy to a packed position or instance matrix at binding zero.
       const primary = shape.streams[0], first = primary?.attributes?.[0];
+      const positions = registry === states && !shared.length && first?.shaderLocation === 0 && first.format === 'float32x3';
       const packed = !shared.length && !indexRecord?.shadowStale && (
-        registry === states && primary?.stride === 3 && first?.shaderLocation === 0 && first.format === 'float32x3' && !first.offset ||
+        positions && primary.stride === 3 && !first.offset ||
         registry === instanceStates && primary?.stride === 16 && first?.shaderLocation === 5);
+      function residentPositions(){
+        const record = positions && records.get(primary.owner);
+        return record && record.buffer === vertexBuffers[0] && !record.shadowStale &&
+          !indexRecord?.shadowStale && (!indexRecord || records.get(shape.indexOwner) === indexRecord) ? record : null;
+      }
       current = Object.freeze({
         assertCurrent() { for (const borrowed of shared) borrowed.assertCurrent(); },
         // Invalidate cached spatial queries on actual resident writes,
         // including a partial upload whose callback subsequently throws.
         get primaryRevision() {
-          const record = packed && registry === states && records.get(primary.owner);
-          return record && record.buffer === vertexBuffers[0] && !record.shadowStale &&
-            !indexRecord?.shadowStale && (!indexRecord || records.get(shape.indexOwner) === indexRecord)
-            ? (record.lastUpload ?? 0) : undefined;
+          const record = residentPositions();
+          return record ? (record.lastUpload ?? 0) : undefined;
         },
+        // Size estimate for ranking secondary views only. Never cull or
+        // infer solid coverage from a sample. Include complete triangles
+        // at both ends even for very large, interleaved or partial draws.
+        samplePositionSpan: positions ? (start,count) => {
+          const record=residentPositions();
+          if(!record || !Number.isSafeInteger(start) || start<0 || !Number.isSafeInteger(count) ||
+             count<3 || start+count>(indexData?shape.indexCount:shape.vertexCount))return null;
+          const xyz=new Float32Array(record.shadow.buffer);
+          const triangles=Math.floor(count/3), samples=Math.min(triangles,32);
+          let x0=Infinity,y0=Infinity,z0=Infinity,x1=-Infinity,y1=-Infinity,z1=-Infinity;
+          for(let i=0;i<samples;i++){
+            const offset=start+3*Math.floor(i*(triangles-1)/Math.max(1,samples-1));
+            for(let j=offset;j<offset+3;j++){
+              const v=indexData?indexData[j]:j;
+              if(v>=shape.vertexCount)return null;
+              const k=v*primary.stride+first.offset/4;
+              x0=Math.min(x0,xyz[k]);x1=Math.max(x1,xyz[k]);
+              y0=Math.min(y0,xyz[k+1]);y1=Math.max(y1,xyz[k+1]);
+              z0=Math.min(z0,xyz[k+2]);z1=Math.max(z1,xyz[k+2]);
+            }
+          }
+          return Number.isFinite(x1-x0+y1-y0+z1-z0)?[x1-x0,y1-y0,z1-z0]:null;
+        } : null,
         copyPrimaryFloats: packed ? destination => {
           const record = records.get(primary.owner);
           if (!record || record.buffer !== vertexBuffers[0] || record.shadowStale || record.conversion ||

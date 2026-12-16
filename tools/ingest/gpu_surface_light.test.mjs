@@ -764,7 +764,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       scene.remove(glass,glass2);
       floor.scale.x=-1;
       scene.updateMatrixWorld();
-      const reflected=createSurfaceLight(device,{glossy:true,propShadows:true});
+      const reflected=createSurfaceLight(device,{glossy:true,propShadows:true,panorama:true});
       const resources=[];
       reflected.allocate(r=>{resources.push(r);return r;});
       const texture=resources.find(r=>r.format==='rgba16float');
@@ -776,7 +776,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       const layout={layouts:[{arrayStride:12,attributes:[{shaderLocation:0,offset:0,format:'float32x3'}]}]};
       const read=device.createBuffer({size:304,usage:GPUBufferUsage.MAP_READ|GPUBufferUsage.COPY_DST});
       async function reflection(x){
-        reflected.update(scene.children,[sun],[x,1,2]);
+        reflected.update(scene.children,[sun],[x,1,2],null,0,null,scene,new T.Matrix4());
         reflected.collect({count:3,first:0,vertexBuffers:[vbo]},prop,layout,prop.matrixWorld.elements,[1,1,1,1]);
         const enc=device.createCommandEncoder();
         reflected.encode(enc);
@@ -814,7 +814,93 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       prop.material.metalness=1;
       await reflection(0);
       area.metalRed=mirrorRed;
+      // At mirror center the triangle reflects toward longitude 0.75.
+      // Narrow highlights should broaden with the reflected material.
+      const hot=new Float32Array(512*256*4);
+      for(let y=0;y<256;y++)for(const u of [383,384])hot[4*(y*512+u)]=8;
+      scene.background=new T.DataTexture(hot,512,256,T.RGBAFormat,T.FloatType);
+      scene.background.mapping=T.EquirectangularReflectionMapping;
+      scene.background.needsUpdate=true;
+      prop.material.roughness=0;
+      const sharp=await reflection(0);
+      area.sharp=[mirrorRed,sharp[1],sharp[2]];
+      prop.material.roughness=0.5;
+      const broad=await reflection(0);
+      area.broad=[mirrorRed,broad[1],broad[2]];
+      for(let y=0;y<256;y++)hot[4*(y*512+384)]=0;
+      scene.background.needsUpdate=true;
+      await reflection(0);
+      area.isolatedPeak=mirrorRed;
+      scene.background=null;
       prop.material.metalness=0;
+      // The large triangle arrives after more than two full sets of
+      // tiny fittings. Reverse the order, turn in place, then move it.
+      const fittings=Array.from({length:70},()=>{
+        const o=new T.Mesh(prop.geometry,prop.material);
+        o.position.x=-2;o.scale.setScalar(0.02);o.updateMatrixWorld();
+        return o;
+      });
+      const hero=new T.Mesh(prop.geometry.clone(),prop.material);
+      const ranked=createGpuBufferGeometry(device,hero.geometry);
+      const fixtureGpu=createGpuBufferGeometry(device,prop.geometry);
+      const tiny=bufferGeometrySnapshot(fixtureGpu,device);
+      const rankedCamera=new T.PerspectiveCamera(68,1,0.1,20);
+      rankedCamera.position.set(0,1,2);
+      async function crowded(order,aim=0){
+        rankedCamera.lookAt(aim,0,0);rankedCamera.updateMatrixWorld();
+        const vp=new T.Matrix4().multiplyMatrices(rankedCamera.projectionMatrix,rankedCamera.matrixWorldInverse);
+        const center=new T.Vector3().applyMatrix4(vp);
+        const pixel=[Math.floor(256*(1+0.92*center.x)),Math.floor(256*(1-0.92*center.y))];
+        reflected.update(scene.children,[sun],[0,1,2]);
+        ranked.update();
+        const large=bufferGeometrySnapshot(ranked,device);
+        for(const o of order){
+          const snapshot=o===hero?large:tiny;
+          reflected.collect({count:3,first:0,vertexBuffers:snapshot.vertexBuffers},o,snapshot,o.matrixWorld.elements,[1,1,1,1]);
+        }
+        const enc=device.createCommandEncoder();
+        reflected.encode(enc,vp.elements);
+        enc.copyTextureToBuffer({texture,origin:pixel},{buffer:read,bytesPerRow:256},[1,1]);
+        device.queue.submit([enc.finish()]);
+        await read.mapAsync(GPUMapMode.READ);
+        const covered=new Uint16Array(read.getMappedRange())[3]>0;
+        read.unmap();
+        const {frames,shadowFrames,draws,vertices}=reflected.diagnostics.mirror;
+        return {covered,frames,shadowFrames,draws,vertices};
+      }
+      const crowd=[...fittings,hero];
+      area.ranked=[await crowded(crowd),await crowded(crowd.reverse()),await crowded(crowd,0.92)];
+      hero.position.x=1.65;hero.updateMatrixWorld();
+      area.ranked.push(await crowded(crowd,0.92));
+      // CPU edits alone cannot evict a mesh. After the upload it ranks
+      // below every fitting, so moving it no longer dirties either pass.
+      const position=hero.geometry.attributes.position;
+      position.array.fill(0);
+      area.ranked.push(await crowded(crowd,0.92));
+      position.needsUpdate=true;
+      area.ranked.push(await crowded(crowd,0.92));
+      hero.position.x=0;hero.updateMatrixWorld();
+      area.ranked.push(await crowded(crowd,0.92));
+      // Two dense props together exceed the reference budget by six.
+      // Keep one and still admit a small draw after the one that did not fit.
+      const heavy=prop.geometry.clone();
+      const denseIndices=new Uint16Array(120003);
+      denseIndices.set([0,1,2]);
+      heavy.setIndex(new T.BufferAttribute(denseIndices,1));
+      const denseGpu=createGpuBufferGeometry(device,heavy);
+      const dense=bufferGeometrySnapshot(denseGpu,device);
+      reflected.update(scene.children,[sun],[0,1,2]);
+      for(const o of [new T.Mesh(heavy,prop.material),new T.Mesh(heavy,prop.material)]){
+        reflected.collect({...dense,first:0,count:dense.indexCount},o,dense,o.matrixWorld.elements,[1,1,1,1]);
+      }
+      reflected.collect({...tiny,first:0,count:3},fittings[0],tiny,fittings[0].matrixWorld.elements,[1,1,1,1]);
+      const packed=device.createCommandEncoder();
+      reflected.encode(packed);
+      device.queue.submit([packed.finish()]);
+      area.packed=reflected.diagnostics.mirror;
+      denseGpu.dispose();
+      fixtureGpu.dispose();
+      ranked.dispose();
       const pool=new T.Mesh(new T.PlaneGeometry(6,6),new T.MeshStandardMaterial({transparent:true,opacity:0.4}));
       pool.name='Water';
       pool.rotation.x=-Math.PI/2;
@@ -1233,6 +1319,18 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
     assert.deepEqual(result.mirror.slice(0,4).map(r=>r[2]),[1,1,1,1],'eye motion reuses the sun view');
     assert.deepEqual(result.cohort.map(r=>r.shadowDraws),[2,2,1,0]);
     assert.deepEqual(result.cohort.map(r=>r.fixedFrames),[0,1,1,1]);
+    assert.deepEqual([a.sharp[0],a.broad[0]],[0x4800,0x4000],'linear HDR peak 8 broadens to 2');
+    assert.deepEqual(a.broad.slice(1),[a.sharp[1]+1,a.sharp[2]]);
+    assert.ok(a.isolatedPeak>0 && a.isolatedPeak<0x3b00,'retain the isolated light below the unweighted peak');
+    const [full,reordered,rotated,shifted,unpublished,evicted,absent]=a.ranked;
+    assert.ok(full.covered && full.draws===32 && full.vertices===96);
+    assert.deepEqual(reordered,full);
+    assert.deepEqual(rotated,{...full,frames:full.frames+1});
+    assert.deepEqual(shifted,{...rotated,covered:false,frames:rotated.frames+1,shadowFrames:rotated.shadowFrames+1});
+    assert.deepEqual(unpublished,shifted);
+    assert.deepEqual(evicted,{...shifted,frames:shifted.frames+1,shadowFrames:shifted.shadowFrames+1});
+    assert.deepEqual(absent,evicted);
+    assert.deepEqual([a.packed.draws,a.packed.vertices],[2,120006]);
     assert.deepEqual(result.waves.map(r=>r.frames),[1,1,2,2,2]);
     const [start,paused,moving]=result.waves;
     assert.equal(new Set(start.layers.map(layer=>layer[1])).size,4,'distinct focal planes');

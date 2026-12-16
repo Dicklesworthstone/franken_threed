@@ -175,8 +175,19 @@ and `mirror.shadowDraws` counts prop shadow draws in the latest frame.
 The largest qualifying glossy plane reflects up to 32 rigid opaque meshes
 and 240,000 vertex references in a cached 512×512 mirrored view. Eligible
 meshes outside the camera frustum can still appear in reflections and
-shadows. Rectangular partitions occlude the view. The translated single-bulb shadow
-path uses up to four diffuse patches instead of lightmaps.
+shadows. Rectangular partitions occlude the view. Perspective cameras
+use the reflected view frustum to keep detail near the horizon.
+
+In dry rooms the renderer estimates object size from up to 32 triangles
+in each uploaded draw range. It considers the largest 64 candidates for
+the mirror and sunlight passes. Sampling can miss thin features. Camera
+sorting alone leaves the cached shadow intact. A reflected metal uses
+its material roughness to filter the sky and gives isolated bright HDR
+texels less weight. Water keeps its existing draw order so the renderer
+can check that the refracted image includes every required prop.
+
+The translated single-bulb shadow path uses up to four diffuse patches
+instead of lightmaps.
 
 In dry Studio rooms, upright opaque props cast soft contact shadows even
 when the camera cannot see the gap underneath. Studio fits an ellipse to
