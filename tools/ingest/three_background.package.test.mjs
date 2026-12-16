@@ -17,7 +17,15 @@ async function fixture(){
   for(const name of ['build_animation.mjs','three_scene.mjs','three_shadows.mjs','three_environment.mjs','three_background.mjs','animation_background.mjs']){
     const bytes=await fs.readFile(new URL('./'+name,import.meta.url));original.set(name,bytes);await fs.writeFile(path.join(toolkit,name),bytes);
   }
+  for(const name of ['animation_root_motion','animation_raster','animation_dfg','animation_program_mesh',
+    'animation_clipping','animation_uv','gpu_buffer_geometry','three_textures','three_scene_uv',
+    'three_program_stencil','gpu_compute_pmrem','visual_preset']){
+    await fs.copyFile(new URL('./'+name+'.mjs',import.meta.url),path.join(toolkit,name+'.mjs'));
+  }
   const boundaries={
+    // The build-only resolver needs Acorn. Its runtime dependencies are
+    // still emitted into the package and tested with the toolkit moved.
+    'animation_package_modules.mjs':`export * from ${JSON.stringify(import.meta.resolve('./animation_package_modules.mjs'))};`,
     'animation_gltf.mjs':'export const decodeGltfAnimation=model=>model;',
     'gltf_instancing.mjs':'export const expandGltfInstances=json=>({json,instanceCount:0});',
     'animation_runtime.mjs':`export class AnimationPoseError extends Error{constructor(code,message){super(message);this.code=code;}}
@@ -29,13 +37,11 @@ export const createAnimationPlayer=d=>({nodeCount:d.nodes.length,clips:[],instan
     'animation_scene.mjs':exportsSource('createGpuAnimationScene'),
     'animation_render.mjs':'export const createGpuAnimationRenderer=(d,o)=>d.testState.color(d,o);',
     'animation_render_bundles.mjs':'export {};',
-    'gpu_buffer_geometry.mjs':exportsSource('createGpuBufferGeometry bufferGeometrySnapshot createGpuInstanceAttributes instanceAttributesSnapshot inspectInstanceAttributes'),
     'animation_shadow.mjs':'export const createGpuAnimationShadowMap=(d,o)=>d.testState.map(d,o);',
     'animation_shadow_receiver.mjs':'export {};',
     'animation_shadow_view.mjs':exportsSource('fitAnimationShadowView animationShadowWorldBounds'),
     'animation_scene_shadow.mjs':'export {};',
     'animation_lod.mjs':'export {};','animation_draw_order.mjs':'export {};','animation_bounds.mjs':'export {};',
-    'three_textures.mjs':exportsSource('createGpuThreeTextures'),
     'three_deformation.mjs':exportsSource('hasThreeDeformation inspectThreeDeformation createGpuThreeDeformation createThreeDeformationBinding ThreeDeformationError')+'\nexport function updateGpuThreeDeformations(items){if(items.length)throw Error("unexpected deformation");}',
     'three_deformation_binding.mjs':'export {};',
     'three_canvas.mjs':exportsSource('createGpuThreeCanvas createGpuThreeHdrCanvas'),

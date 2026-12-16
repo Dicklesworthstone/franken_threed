@@ -202,16 +202,23 @@ The bottom depth is estimated from the nearest horizontal panel beneath
 the center. Flat, intact Three.js grids up to 262,144 cells can share a
 single chart. Custom water shaders keep their own shading.
 
-In these pool rooms, Studio samples an equirectangular `scene.background`
-for daylight and for reflections in the water and metal fittings. It follows
-`backgroundRotation` and `backgroundIntensity`. A readable RGBA unsigned-byte
-panorama also supplies the average sky color for reflected objects and water
-haze. For panoramas at least 2048×1024, the room buffer reserves 8 MiB for
-a 2048×1024 linear copy. Smaller profiles reserve 512 KiB for 512×256.
-After editing its pixels, set `texture.needsUpdate = true`. Camera motion
-and exposure changes reuse the copy. HDR, video, cube, render-target and
-unreadable backgrounds keep the room solver’s sky approximation. The
-visible background still uses its normal rendering path.
+Studio uses an equirectangular `scene.background` for daylight through
+windows and reflections on floors, metal and water in qualifying rooms.
+With no environment, lighting follows `backgroundRotation` and
+`backgroundIntensity`. When `scene.environment` uses the same texture,
+its rotation and intensity control the light independently of the view.
+Studio counts that light once. A separate environment takes precedence
+for lighting in dry rooms. The window view keeps the authored blur.
+
+Use a readable RGBA byte panorama or a 2:1 linear half-float or float
+`DataTexture` with `EquirectangularReflectionMapping`. Set
+`texture.needsUpdate = true` after editing pixels. Camera motion and
+exposure changes reuse the copy. Studio stores HDR radiance in RGB9E5
+(0 to 65,408). The room buffer reserves 8 MiB for a 2048×1024 copy when
+the source is at least that large, or 512 KiB for 512×256 otherwise.
+A 32 KiB filtered level softens rough reflections. Dry rooms without a
+panorama need neither copy. Video, cube, render-target and unreadable
+backgrounds keep the room solver’s sky approximation.
 
 From above the pool, Studio bends the view of submerged props as well as
 the tiled floor. A 512×512 RGBA16F view adds 2 MiB in water scenes and
