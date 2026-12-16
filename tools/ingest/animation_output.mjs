@@ -409,7 +409,9 @@ export function buildAnimationOutputWgsl({
     // Compress the last fifth of the distance from gray to the SDR gamut
     // boundary. A shared chroma scale avoids flattening one primary while
     // the others keep rising. The shoulder enters with unit slope.
-    base = base.replace(agxClamp, `var rgb=from_rec2020*color;
+    const shoulder = `
+fn f3d_sdr_shoulder(input_rgb: vec3f) -> vec3f {
+    var rgb=input_rgb;
     let brightest=max(rgb.r,max(rgb.g,rgb.b));
     if (brightest>0.8) {
       let gray=clamp(dot(rgb,vec3f(0.2126,0.7152,0.0722)),0.0,1.0);
@@ -420,7 +422,13 @@ export function buildAnimationOutputWgsl({
         rgb=mix(rgb,vec3f(gray),loss);
       }
     }
-    return clamp(rgb,vec3f(0),vec3f(1));`);
+    return clamp(rgb,vec3f(0),vec3f(1));
+}
+`;
+    base = shoulder + base
+      .replace(agxClamp, "return f3d_sdr_shoulder(from_rec2020*color);")
+      .replace("return clamp(output_matrix*color,vec3<f32>(0.0),vec3<f32>(1.0));",
+        "return f3d_sdr_shoulder(output_matrix*color);");
   }
   const quantizes8Bit = !format.endsWith("float");
   const applyDither = dither === "blue-noise-triangular" && quantizes8Bit;

@@ -3,8 +3,22 @@ import test from "node:test";
 import {
   ANIMATION_OUTPUT_WGSL,
   ANIMATION_TONE_MAPPINGS,
+  buildAnimationOutputWgsl,
   createGpuAnimationOutput,
 } from "./animation_output.mjs";
+
+test("auto-exposed SDR applies the same highlight shoulder after ACES and AgX", () => {
+  const studio = buildAnimationOutputWgsl({ autoExposure: true });
+  for (const matrix of ["output_matrix", "from_rec2020"]) {
+    assert.ok(studio.includes(`return f3d_sdr_shoulder(${matrix}*color);`));
+  }
+  for (const options of [{}, { autoExposure: true, sourceOutput: true },
+    { autoExposure: true, extendedHdr: true, format: "rgba16float" }]) {
+    const shader = buildAnimationOutputWgsl(options);
+    assert.doesNotMatch(shader, /f3d_sdr_shoulder/);
+    assert.ok(shader.includes("return clamp(output_matrix*color,vec3<f32>(0.0),vec3<f32>(1.0));"));
+  }
+});
 
 const later = () => {
   let resolve, reject;
