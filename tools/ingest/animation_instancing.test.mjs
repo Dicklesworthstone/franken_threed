@@ -275,10 +275,17 @@ test("ordinary models keep their existing decoded shape without new metadata or 
 // Only replace GPU scene execution: model decoding, pose and factory are real.
 // This is not a shader, device-limit, pixel or GPU-throughput test.
 const encoded = (s) => "data:text/javascript;base64," + Buffer.from(s).toString("base64");
+function importSpecifier(source, name) {
+  for (const quote of ['"', "'"]) {
+    const specifier = quote + "./" + name + quote;
+    if (source.includes(specifier)) return specifier;
+  }
+  assert.fail(`Missing fixture import ./${name}`);
+}
 let gpuSource = readFileSync(new URL("./animation_model_gpu.mjs", import.meta.url), "utf8");
 for (const name of ["animation_model.mjs", "animation_runtime.mjs", "animation_scene.mjs"])
   gpuSource = gpuSource.replace(
-    "'./" + name + "'",
+    importSpecifier(gpuSource, name),
     JSON.stringify(
       name === "animation_scene.mjs"
         ? encoded(
@@ -389,7 +396,7 @@ for (const [name, replacement] of [
   ["animation_model.mjs", new URL("./animation_model.mjs", import.meta.url).href],
   ["animation_model_gpu.mjs", encoded(gpuSource)],
 ])
-  loaderSource = loaderSource.replace("'./" + name + "'", JSON.stringify(replacement));
+  loaderSource = loaderSource.replace(importSpecifier(loaderSource, name), JSON.stringify(replacement));
 const { loadGpuGltfAnimationScene } = await import(encoded(loaderSource));
 test("owning loader retains instance origins across texture preparation and model disposal", async () => {
   const f = fixture({ textured: true }),

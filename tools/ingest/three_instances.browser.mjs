@@ -57,7 +57,9 @@ export async function runThreeInstanceSceneChecks(device,T){
       // transpose for a nonuniform, non-sheared transform and oblique normals.
       const n=new T.Vector3(1,0,1).normalize(),a=geometry.attributes.normal;
       for(let i=0;i<a.count;i++)a.setXYZ(i,n.x,n.y,n.z);a.needsUpdate=true;
-      crowd.material=new T.MeshLambertMaterial();const light=new T.DirectionalLight(0xffffff,Math.PI);light.position.z=2;scene.add(light);
+      crowd.material=new T.MeshLambertMaterial();const light=new T.DirectionalLight(0xffffff,Math.PI);
+      // The CPU reference uses normal.z. Clear DirectionalLight's default +Y.
+      light.position.set(0,0,2);scene.add(light);
       for(let i=0;i<2;i++){
         const m=new T.Matrix4().makeRotationY((i?-.5:.5)).scale(new T.Vector3(2,1,.5));m.setPosition(i?.5:-.5,0,0);
         crowd.setMatrixAt(i,m);crowd.setColorAt(i,new T.Color(1,1,1));
