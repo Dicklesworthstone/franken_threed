@@ -43,7 +43,7 @@ struct Room {
   chartMoment: array<vec4f,ROOM_CELLS>,
   panelAxes: array<vec4f,384>,
   optics: vec4f, // water chart + 1, time, moving shadow enabled, focal depth
-  waves: array<vec4f,${WAKES}>, // impact point, time and radius in surface coordinates
+  waves: array<vec4f,${WAKES}>, // water impulses, or inverse prop volume extent in dry rooms
   drift: array<vec2f,${WAKES}>, // horizontal velocities in the same coordinates per second
   boxCount: vec4f, // x = count, y = incomplete refraction, z = submerged draws, w = pool shelter
   boxes: array<ContactBox,${BOX_LIMIT}>,
@@ -1070,12 +1070,47 @@ fn pool_view(rgb:vec3f,eye:vec4f,x:vec3f,pixel:vec2f) -> vec3f {
 }
 `;
 
-function fragment(group,mirror,glazing,water,shadows) {
+function fragment(group,mirror,glazing,water,shadows,volume) {
   return /* wgsl */ `
 @group(${group}) @binding(12) var<storage,read> room: Room;
 ${mirror?`@group(${group}) @binding(13) var mirror_map:texture_2d<f32>;
 @group(${group}) @binding(14) var mirror_sampler:sampler;`:""}
 ${common}
+${volume?`
+@group(${group}) @binding(16) var nearby:texture_3d<f32>;
+fn nearby_prop(x:vec3f,n:vec3f,d:vec3f,limit:f32,cone:f32) -> vec4f {
+  if(room.eye.w==0.0 || !projected_mirror()){return vec4f(0);}
+  let scale=room.waves[0].xyz;
+  let uv=(x-room.bounds.xyz-2.0*room.bounds.w)*scale+0.5;
+  let dir=d*scale;
+  let cells=vec3f(textureDimensions(nearby));
+  let step=1.0/max(length(dir*cells),0.00001);
+  let bias=n*scale*(0.95/max(length(n*scale*cells),0.00001));
+  var hit=vec4f(0);
+  let span=limit/step;
+  for(var i=2;i<22;i++){
+    if(hit.a>=0.98){break;}
+    // Reserve four taps for frames, trim and slats just in front of
+    // the analytic panel. A clear sky has no far endpoint.
+    let end=i>=18;
+    if(end && span>256.0){break;}
+    let s=select(f32(i),span+f32(i)-21.5,end);
+    if(!end && s>=span){i=17;continue;}
+    if(s<1.0){continue;}
+    let t=step*s;
+    let q=uv+dir*t+bias*(1.0-smoothstep(2.0,6.0,s));
+    let edge=(0.5-abs(q-0.5))*cells;
+    if(any(edge<=vec3f(0))){continue;}
+    let cell=textureSampleLevel(nearby,mirror_sampler,q,0);
+    let near=smoothstep(1.5,4.0,s)*(1.0-smoothstep(2.0,8.0,s*cone));
+    let far=select((1.0-smoothstep(12.0,18.0,s))*smoothstep(0.0,4.0,span-s),
+      1.0-smoothstep(2.0,4.0,span-s),end);
+    let weight=(1.0-hit.a)*near*far*smoothstep(0.0,0.6,min(edge.x,min(edge.y,edge.z)));
+    hit+=cell*weight;
+  }
+  return vec4f(hit.rgb*4.0,hit.a);
+}
+`:""}
 ${shadows?`@group(${group}) @binding(15) var prop_depth:texture_depth_2d;
 @group(${group}) @binding(17) var prop_sampler:sampler_comparison;
 fn prop_visibility(uv:vec2f,d:f32) -> f32 {
@@ -1537,6 +1572,11 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
       }
     }
     incoming=mix(incoming,reflection.light.rgb,reflection.light.w);
+    ${volume?`if(id<0 && metal>0.0 && finish<0.4){
+      let local=nearby_prop(origin,n,d,h.t,cone);
+      let confidence=smoothstep(0.0,0.35,metal)*(1.0-smoothstep(0.2,0.4,finish));
+      incoming+=(local.rgb-incoming*local.a)*(0.85*confidence);
+    }`:""}
     reflected=incoming*(1.0-planar.w)+planar.rgb;
     ${water?`if(waterFace && v.y<0.0){
       // pool_view handles eye to interface. The reflected segment ends
@@ -1758,12 +1798,58 @@ ${water?`
 }
 `;
 
-function createPropViews(device,glossy,shadows,layoutCode,baseBytes,water) {
+const volumeSize=[128,64,128];
+const [vx,vy,vz]=volumeSize, volumeBytes=vx*vy*vz*4;
+// Rasterize in the three principal directions so a thin vertical surface
+// is present even when it is edge-on to the floor or the sun.
+const volumeShader=/* wgsl */ `
+@group(0) @binding(1) var<storage,read_write> voxels:array<atomic<u32>>;
+const cells3=vec3i(${vx},${vy},${vz});
+struct Voxel { @builtin(position) clip:vec4f, @location(0) uv:vec3f, @location(1) @interpolate(flat) color:vec4f }
+@vertex fn cover(@location(0) pos:vec3f,@builtin(instance_index) i:u32) -> Voxel {
+  let obj=room.prop[i/3u];
+  let p=(obj.world*vec4f(pos,1)).xyz;
+  let q=(p-room.bounds.xyz-2.0*room.bounds.w)*room.waves[0].xyz;
+  let axis=i%3u;
+  let uv=select(select(q.xy,q.xz,axis==1u),q.zy,axis==2u);
+  return Voxel(vec4f(2.0*uv,0,1),q+0.5,vec4f(obj.color.rgb,f32(2u-axis)));
+}
+fn splat(index:vec3i,c:vec3f,w:f32){
+  // Coverage occupies the high byte. The best-covered surface wins
+  // independently of raster order. Store premultiplied linear light.
+  if(all(index>=vec3i(0)) && all(index<cells3)){
+    atomicMax(&voxels[index.x+cells3.x*(index.y+cells3.y*index.z)],pack4x8unorm(vec4f(c*w,w)));
+  }
+}
+@fragment fn deposit(in:Voxel,@builtin(front_facing) front:bool){
+  let p=in.uv/room.waves[0].xyz;
+  let raw=cross(dpdx(p),dpdy(p));
+  let voxel=in.uv*vec3f(cells3);
+  let axis=u32(in.color.w);
+  let normal=abs(cross(dpdx(voxel),dpdy(voxel)));
+  if(normal[axis]<max(normal.x,max(normal.y,normal.z))*0.99){return;}
+  if(any(abs(in.uv-0.5)>=vec3f(0.5))){return;}
+  let n=normalize(select(raw,-raw,front));
+  let x=p+room.bounds.xyz+2.0*room.bounds.w-0.5/room.waves[0].xyz;
+  let flux=room.sky.rgb*(0.2+0.13*n.y)+direct_sun(x+n*room.state.z,n)*0.31831;
+  let color=saturate(in.color.rgb*flux*0.25);
+  let t=voxel[axis]-0.5;
+  var cell=vec3i(voxel);
+  cell[axis]=i32(floor(t));
+  splat(cell,color,1.0-fract(t));
+  cell[axis]++;
+  splat(cell,color,fract(t));
+}
+`;
+
+function createPropViews(device,glossy,shadows,layoutCode,baseBytes,water,volume) {
   const size=ATLAS, slots=32, maxVertices=240000, pipelines=new Map();
   let texture,wet,depth,shadowDepth,fixedDepth,shader,shadowFrames=0,cast=false,wasCasting=false;
   let wetFrames=0, wetDraws=0, lastWet=false;
   let rebuild=false, shadowDraws=0, shadowVertices=0, fixedFrames=0;
   const words=new Float32Array(VIEW_WORDS+slots*20), prev=words.slice(), rows=[];
+  let grid,scratch,volumeFrames=0,volumeValid=false,volumeDraws=0,volumeVertices=0;
+  let tintChanged=false,finishChanged=false;
   let lastCount=0, draws=0, frames=0, vertices=0, changed=true;
   function allocate(remember) {
     const make=(format,bpp,usage)=>remember(device.createTexture({size:[size,size],format,usage}),size*size*bpp).createView();
@@ -1772,6 +1858,11 @@ function createPropViews(device,glossy,shadows,layoutCode,baseBytes,water) {
       texture=make('rgba16float',8,16|4|1);
       depth=make('depth24plus',4,16);
       entries.push({binding:13,resource:texture},{binding:14,resource:device.createSampler({magFilter:'linear',minFilter:'linear'})});
+      if(volume){
+        scratch=remember(device.createBuffer({label:'F3D prop coverage',size:volumeBytes,usage:128|8|4}),volumeBytes);
+        grid=remember(device.createTexture({label:'F3D local reflections',size:volumeSize,dimension:'3d',format:'rgba8unorm',usage:4|2}),volumeBytes);
+        entries.push({binding:16,resource:grid.createView()});
+      }
       if(water){
         wet=make('rgba16float',8,16|4|1);
         entries.push({binding:18,resource:wet});
@@ -1837,7 +1928,7 @@ function createPropViews(device,glossy,shadows,layoutCode,baseBytes,water) {
       let low=0;
       while(low<at){
         const mid=(low+at)>>>1,prior=candidates[mid];
-        const order=prior.area-area || object.id-prior.object.id || cmd.first-prior.first;
+        const order=prior.area-area || object.id-prior.id || cmd.first-prior.first;
         if(order<0)at=mid;
         else low=mid+1;
       }
@@ -1850,7 +1941,9 @@ function createPropViews(device,glossy,shadows,layoutCode,baseBytes,water) {
     kept=end+1;
     const g=object.geometry;
     item.area=area;
-    item.object=object;
+    // A recorded pass can use a fresh view of the same source object.
+    // The id identifies the caster, never the contents of its buffers.
+    item.id=object.id;
     item.vertex=cmd.vertexBuffers[index];
     item.indices=cmd.indexBuffer;
     item.offset=offset;
@@ -1872,6 +1965,7 @@ function createPropViews(device,glossy,shadows,layoutCode,baseBytes,water) {
   }
   function selectProps(){
     draws=vertices=0;
+    tintChanged=finishChanged=false;
     candidates.length=kept;
     for(const item of candidates){
       if(draws===slots)break;
@@ -1879,6 +1973,9 @@ function createPropViews(device,glossy,shadows,layoutCode,baseBytes,water) {
       const row=rows[draws]??={};
       const start=VIEW_WORDS+draws*20;
       words.set(item.data,start);
+      tintChanged ||= words[start+16]!==prev[start+16] || words[start+17]!==prev[start+17] ||
+        words[start+18]!==prev[start+18];
+      finishChanged ||= words[start+3]!==prev[start+3] || words[start+19]!==prev[start+19];
       draws++;
       vertices+=item.count;
       let moved=row.vertex!==item.vertex || row.indices!==item.indices || row.stride!==item.stride ||
@@ -1886,8 +1983,8 @@ function createPropViews(device,glossy,shadows,layoutCode,baseBytes,water) {
         row.av!==item.av || row.iv!==item.iv || row.format!==item.format;
       // Finish changes update reflected color, never the depth silhouette.
       for(let i=start;!moved && i<start+16;i++)moved=i!==start+3 && words[i]!==prev[i];
-      if(!moved && row.object===item.object && row.under===item.under)continue;
-      if(row.object!==item.object){
+      if(!moved && row.id===item.id && row.under===item.under)continue;
+      if(row.id!==item.id){
         row.moving=false;
         rebuild=changed=true;
       }else if(moved){
@@ -1903,13 +2000,21 @@ function createPropViews(device,glossy,shadows,layoutCode,baseBytes,water) {
   function encode(encoder,buffer,relight,daylight,complete,projection) {
     selectProps();
     if(!draws)words[3]=0;
-    if(words[3] && projection && (projection[3] || projection[7] || projection[11]))words.set(projection,4);
+    const perspective=words[3] && projection && (projection[3] || projection[7] || projection[11]);
+    if(perspective)words.set(projection,4);
     else words.fill(0,4,VIEW_WORDS);
     const end=VIEW_WORDS+draws*20;
     const casting=cast && draws>0;
-    const refresh=words[3] && (changed || relight || lastCount!==draws || !words.every((v,i)=>i>=end || v===prev[i]));
+    // Only the mirror uses camera and finish. The grid stores incident
+    // light times base color, and the sunlight pass uses geometry alone.
+    const sceneChanged=changed || lastCount!==draws || tintChanged;
+    let refresh=Boolean(words[3] && (sceneChanged || relight || finishChanged));
+    if(words[3])for(let i=0;!refresh && i<VIEW_WORDS;i++)refresh=words[i]!==prev[i];
     rebuild ||= !wasCasting || daylight || lastCount!==draws;
     const redraw=casting && (changed || rebuild);
+    const active=volume && perspective;
+    const fill=active && (sceneChanged || !volumeValid || daylight);
+    volumeValid=Boolean(active);
     if(refresh || redraw || words[3]!==prev[3]){
       device.queue.writeBuffer(buffer,baseBytes,words,0,end);
       prev.set(words);
@@ -1928,6 +2033,15 @@ function createPropViews(device,glossy,shadows,layoutCode,baseBytes,water) {
       shadowFrames++;
     }
     rebuild=false;
+    volumeDraws=volumeVertices=0;
+    if(fill){
+      encoder.clearBuffer(scratch);
+      draw(encoder,buffer,'volume');
+      encoder.copyBufferToTexture({buffer:scratch,bytesPerRow:vx*4,rowsPerImage:vy},{texture:grid},volumeSize);
+      volumeDraws=draws;
+      volumeVertices=3*vertices;
+      volumeFrames++;
+    }
     if(refresh){draw(encoder,buffer,'mirror');frames++;}
     const captureWet=complete && wetDraws>0;
     if(captureWet && (refresh || !lastWet)){draw(encoder,buffer,'wet');wetFrames++;}
@@ -1935,26 +2049,30 @@ function createPropViews(device,glossy,shadows,layoutCode,baseBytes,water) {
     return casting;
   }
   function draw(encoder,buffer,mode){
-    const under=mode==='wet', shadow=!under && mode!=='mirror';
-    shader??=device.createShaderModule({label:'F3D prop views',code:layoutCode+reflectionShader(water)});
-    const pass=encoder.beginRenderPass(shadow?{label:'F3D moving sunlight blockers',colorAttachments:[],
+    const voxel=mode==='volume', under=mode==='wet', shadow=!voxel && !under && mode!=='mirror';
+    shader??=device.createShaderModule({label:'F3D prop views',code:layoutCode+reflectionShader(water)+(volume?volumeShader:'')});
+    const pass=encoder.beginRenderPass(voxel?{label:'F3D local reflections',colorAttachments:[],
+      depthStencilAttachment:{view:depth,depthLoadOp:'clear',depthClearValue:1,depthStoreOp:'discard'}}
+      :shadow?{label:'F3D moving sunlight blockers',colorAttachments:[],
       depthStencilAttachment:{view:(mode==='fixed'?fixedDepth:shadowDepth).createView(),
         depthLoadOp:mode==='moving'?'load':'clear',depthClearValue:1,depthStoreOp:'store'}}
       :{label:under?'F3D refracted props':'F3D mirrored props',colorAttachments:[{
       view:under?wet:texture,loadOp:'clear',clearValue:[0,0,0,0],storeOp:'store'}],
       depthStencilAttachment:{view:depth,depthLoadOp:'clear',depthClearValue:1,depthStoreOp:'discard'}});
+    if(voxel)pass.setViewport(0,0,vx,vz,0,1);
     for(let i=0;i<draws;i++){
       const r=rows[i];
       if((under && !r.under) || (mode==='fixed' && r.moving) || (mode==='moving' && !r.moving))continue;
       if(shadow){shadowDraws++;shadowVertices+=r.count;}
-      const key=shadow?'sun:'+r.key:under?'wet:'+r.key:r.key;
+      const key=voxel?'volume:'+r.key:shadow?'sun:'+r.key:under?'wet:'+r.key:r.key;
       if(!pipelines.has(key)){
-        const pipe=device.createRenderPipeline({label:shadow?'F3D sun caster':'F3D reflected mesh',layout:'auto',
-          vertex:{module:shader,entryPoint:shadow?'shadow_vs':under?'wet_vs':'vs',buffers:[{arrayStride:r.stride,attributes:[
+        const pipe=device.createRenderPipeline({label:voxel?'F3D prop volume':shadow?'F3D sun caster':'F3D reflected mesh',layout:'auto',
+          vertex:{module:shader,entryPoint:voxel?'cover':shadow?'shadow_vs':under?'wet_vs':'vs',buffers:[{arrayStride:r.stride,attributes:[
             {shaderLocation:0,offset:r.offset,format:'float32x3'}]}]},
-          fragment:shadow?undefined:{module:shader,entryPoint:under?'wet_fs':'fs',targets:[{format:'rgba16float'}]},
-          depthStencil:{format:'depth24plus',depthCompare:'less',depthWriteEnabled:true}});
-        const group=device.createBindGroup({layout:pipe.getBindGroupLayout(0),entries:[{binding:0,resource:{buffer}}]});
+          fragment:voxel?{module:shader,entryPoint:'deposit',targets:[]}:shadow?undefined:{module:shader,entryPoint:under?'wet_fs':'fs',targets:[{format:'rgba16float'}]},
+          depthStencil:{format:'depth24plus',depthCompare:voxel?'always':'less',depthWriteEnabled:!voxel}});
+        const group=device.createBindGroup({layout:pipe.getBindGroupLayout(0),entries:[{binding:0,resource:{buffer}},
+          ...(voxel?[{binding:1,resource:{buffer:scratch}}]:[])]});
         pipelines.set(key,[pipe,group]);
       }
       const [pipeline,bg]=pipelines.get(key);
@@ -1963,13 +2081,14 @@ function createPropViews(device,glossy,shadows,layoutCode,baseBytes,water) {
       pass.setVertexBuffer(0,r.vertex);
       if(r.indices){
         pass.setIndexBuffer(r.indices,r.format);
-        pass.drawIndexed(r.count,1,r.first,0,i);
-      }else pass.draw(r.count,1,r.first,i);
+        pass.drawIndexed(r.count,voxel?3:1,r.first,0,voxel?3*i:i);
+      }else pass.draw(r.count,voxel?3:1,r.first,voxel?3*i:i);
     }
     pass.end();
   }
-  return {begin,collect,encode,allocate,bytes:size*size*((glossy?12:0)+(shadows?8:0)+(water?8:0)),
-    get stats(){return {frames,draws,vertices,size,shadowFrames,fixedFrames,shadowDraws,shadowVertices,...(water?{wetFrames,wetDraws}:{})};}};
+  return {begin,collect,encode,allocate,bytes:size*size*((glossy?12:0)+(shadows?8:0)+(water?8:0))+(volume?2*volumeBytes:0),
+    get stats(){return {frames,draws,vertices,size,shadowFrames,fixedFrames,shadowDraws,shadowVertices,
+      ...(volume?{volumeFrames,volumeDraws,volumeVertices}:{}),...(water?{wetFrames,wetDraws}:{})};}};
 }
 
 // A subdivided Three.js plane is still one lightmap chart. Verify every
@@ -2436,14 +2555,35 @@ function areaSource(m){
     !m.transparent && !m.transmission && Math.max(m.emissive.r,m.emissive.g,m.emissive.b)>0;
 }
 
-export function roomCandidate(root,background=root.background) {
+// Leave room for three environment textures, the source shadow, the mirror,
+// prop depth and the volume. Only physical materials can use all these maps.
+const physicalMaps=['map','normalMap','emissiveMap','aoMap','roughnessMap','metalnessMap','alphaMap',
+  'clearcoatMap','clearcoatNormalMap','clearcoatRoughnessMap','specularIntensityMap','specularColorMap'];
+export function roomCandidate(root,background=root.background,limits) {
+  let polished=false;
+  const textures=limits?.maxSampledTexturesPerShaderStage??16;
+  let fits=textures>=16 && (limits?.maxTextureDimension3D??128)>=128 &&
+    (limits?.maxStorageBufferBindingSize??volumeBytes)>=volumeBytes;
+  function crowded(m){
+    if(!m?.isMeshPhysicalMaterial)return false;
+    let slots=7;
+    for(const key of physicalMaps)if(m[key] && ++slots>textures)return true;
+    return false;
+  }
   let count=0, glossy=false, faces=0, ordinary=0, glazing=false, water=false, sun=false, props=false;
   const maps=new Set();
   root.traverseVisible?.(obj=>{
     if(obj.isDirectionalLight)sun=true;
+    if(fits && textures<19 && (Array.isArray(obj.material)?obj.material.some(crowded):crowded(obj.material)))fits=false;
     if(faces>LIT_LIMIT || ordinary>LIMIT || !standardMesh(obj))return;
     const charts=rects(obj.geometry);
-    if(!charts){if(!obj.material.transparent && !obj.material.transmission)props=true;return;}
+    if(!charts){
+      if(!obj.material.transparent && !obj.material.transmission){
+        props=true;
+        if(!obj.geometry.isInstancedBufferGeometry && obj.material.metalness>0 && obj.material.roughness<0.4)polished=true;
+      }
+      return;
+    }
     count++;
     faces+=charts.length;
     const tex=obj.material.map;
@@ -2456,6 +2596,7 @@ export function roomCandidate(root,background=root.background) {
   const image=panoramaSource(background);
   const detail=image?.width>=SKY_DETAIL && image.height>=SKY_DETAIL/2;
   return count>=2 && ordinary<=LIMIT && faces<=LIT_LIMIT ? {glossy:glossy||water,
+    ...(fits && polished && glossy && !water?{volume:true}:{}),
     ...(image && !water?{panorama:true}:{}),
     ...(maps.size>4?{mapCount:maps.size}:{}),
     ...(detail?{detailedSky:true}:{}),
@@ -2623,7 +2764,7 @@ function poolShelter(words,at,count) {
 
 // One resident buffer per participating scene. A settled, camera-only frame
 // neither dispatches the baker nor uploads the lightmaps.
-export function createSurfaceLight(device,{glossy=false,glazing=false,water=false,panorama=false,propShadows=false,large=false,detailedSky=false,mapCount=4}={}) {
+export function createSurfaceLight(device,{glossy=false,glazing=false,water=false,panorama=false,propShadows=false,volume=false,large=false,detailedSky=false,mapCount=4}={}) {
   glossy ||= water;
   glazing ||= water;
   // Use the larger layout only for rooms with many emitting faces. Shader
@@ -2641,7 +2782,8 @@ export function createSurfaceLight(device,{glossy=false,glazing=false,water=fals
   const layoutCode=`const ROOM_PANELS=${capacity}u; const ROOM_CELLS=${cells}u; const ROOM_SKY_WORDS=${skyWords}u;
 const ROOM_IMAGE_WORDS=${mapCapacity*MAP_WORDS}u;
 const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
-  const mirror=glossy||propShadows?createPropViews(device,glossy,propShadows,layoutCode,baseBytes,water):null;
+  volume=volume && glossy && !water;
+  const mirror=glossy||propShadows?createPropViews(device,glossy,propShadows,layoutCode,baseBytes,water,volume):null;
   const optics=new Float32Array(4+6*WAKES), uploaded=optics.slice();
   const boxOffset=BYTES+optics.byteLength;
   const boxes=new Float32Array(4+16*BOX_LIMIT), lastBoxes=boxes.slice();
@@ -3016,6 +3158,7 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
       panelWeight=extent>0?Math.min(1,4*emitted/(0.18*extent*extent)):0;
       next.set([count,0,Math.max(1e-5,extent*0.00005),lights.length||skyRecord?1:panelWeight],0);
       next.set([...lo.map((v,i)=>(v+hi[i]-extent)*0.5),extent/GRID],28);
+      if(volume)for(let i=0;i<3;i++)optics[4+i]=1/Math.max(hi[i]-lo[i],extent*0.12,1e-5);
       if(sun && Math.hypot(...sun.direction)>0){
         next.set(unit(sun.direction).map(x=>-x),4);
         next.set([...sun.color.map(x=>x*sun.intensity),glazing && sun.color.some(x=>x>0)?glass:0],8);
@@ -3210,12 +3353,13 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
     get panelLighting(){return hasEmission && panelWeight===1;},
     tiled:o=>ids.has(o) && previous[32+32*ids.get(o)+15]>=2,
     tileGrid:o=>ids.has(o)?previous[32+32*ids.get(o)+15]:0,
-    fragment:group=>layoutCode+fragment(group,glossy,glazing,water,propShadows), chart:object=>ids.get(object)??-1,
+    fragment:group=>layoutCode+fragment(group,glossy,glazing,water,propShadows,volume), chart:object=>ids.get(object)??-1,
     acceptsHidden:mirror?o=>count>0 && !ids.has(o) && isRoomProp(o):null,
     get patches(){return patchCount?patches:null;},
     collect,
     layouts:[{binding:12,visibility:2,buffer:{type:'read-only-storage',minBindingSize:bufferBytes}},
       ...(glossy?[{binding:13,visibility:2,texture:{}},{binding:14,visibility:2,sampler:{}}]:[]),
+      ...(volume?[{binding:16,visibility:2,texture:{viewDimension:'3d'}}]:[]),
       ...(propShadows?[{binding:15,visibility:2,texture:{sampleType:'depth'}},
         {binding:17,visibility:2,sampler:{type:'comparison'}}]:[]),
       ...(water?[{binding:16,visibility:2,texture:{}},{binding:18,visibility:2,texture:{}}]:[])],

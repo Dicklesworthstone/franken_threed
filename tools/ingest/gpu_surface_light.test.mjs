@@ -66,6 +66,34 @@ test('a BackSide room with six emissive boxes retains all faces under the bounde
   assert.equal(owner.diagnostics.charts,0);
 });
 
+test('only polished rigid props in dry mirror rooms opt into the local reflection volume',()=>{
+  const {scene,floor,wall}=interior(THREE);
+  const prop=new THREE.Mesh(new THREE.SphereGeometry(),new THREE.MeshStandardMaterial({roughness:0.2}));
+  scene.add(prop);
+  assert.equal(roomCandidate(scene).volume,undefined);
+  prop.material.metalness=0.8;
+  const profile=roomCandidate(scene);
+  assert.equal(profile.volume,true);
+  assert.equal(createSurfaceLight({},profile).bytes-createSurfaceLight({},{glossy:true}).bytes,8*128*64*128);
+  assert.equal(roomCandidate(scene,null,{maxTextureDimension3D:64}).volume,undefined);
+  const physical=new THREE.MeshPhysicalMaterial();
+  for(const key of ['map','normalMap','emissiveMap','aoMap','roughnessMap','metalnessMap','alphaMap',
+    'clearcoatMap','clearcoatNormalMap','clearcoatRoughnessMap'])physical[key]=new THREE.Texture();
+  const heavy=new THREE.Mesh(new THREE.SphereGeometry(),physical);
+  scene.add(heavy);
+  assert.equal(roomCandidate(scene,null,{maxSampledTexturesPerShaderStage:16}).volume,undefined);
+  assert.equal(roomCandidate(scene,null,{maxSampledTexturesPerShaderStage:17}).volume,true);
+  scene.remove(heavy);
+  prop.material.roughness=0.5;
+  assert.equal(roomCandidate(scene).volume,undefined);
+  prop.material.roughness=0.2;
+  floor.material.roughness=0.6;
+  assert.equal(roomCandidate(scene).volume,undefined);
+  floor.material.roughness=0.1;
+  wall.name='water';wall.material.transparent=true;wall.material.opacity=0.4;
+  assert.equal(roomCandidate(scene).volume,undefined);
+});
+
 test('contact boxes follow published positions, topology, transforms and draw coverage',t=>{
   const {scene,wall}=interior(THREE);
   wall.material.emissive.set(0xffffff);
@@ -764,9 +792,9 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       scene.remove(glass,glass2);
       floor.scale.x=-1;
       scene.updateMatrixWorld();
-      const reflected=createSurfaceLight(device,{glossy:true,propShadows:true,panorama:true});
+      const reflected=createSurfaceLight(device,{glossy:true,propShadows:true,panorama:true,volume:true});
       const resources=[];
-      reflected.allocate(r=>{resources.push(r);return r;});
+      const propEntries=reflected.allocate(r=>{resources.push(r);return r;});
       const texture=resources.find(r=>r.format==='rgba16float');
       const vertices=new Float32Array([-1,0,-2,1,0,-2,0,2,-2]);
       const vbo=device.createBuffer({size:vertices.byteLength,usage:GPUBufferUsage.VERTEX|GPUBufferUsage.COPY_DST});
@@ -846,30 +874,66 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       const tiny=bufferGeometrySnapshot(fixtureGpu,device);
       const rankedCamera=new T.PerspectiveCamera(68,1,0.1,20);
       rankedCamera.position.set(0,1,2);
-      async function crowded(order,aim=0){
+      area.orthographic=reflected.diagnostics.mirror.volumeFrames;
+      const localOut=device.createBuffer({size:32,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC});
+      const localShader=device.createShaderModule({code:reflected.fragment(0)+\`
+        @group(0) @binding(0) var<storage,read_write> sample_out:array<vec4f,2>;
+        @compute @workgroup_size(1) fn local_test(){
+          let x=vec3f(0,0.5,-1.6);
+          let n=vec3f(0,0,-1);
+          sample_out[0]=nearby_prop(x,n,n,1.4,0.01);
+          let rgb=surface_light(-1,x,n,n,vec3f(1),1,0.1,vec3f(1),vec3f(0),0);
+          sample_out[1]=vec4f(rgb,nearby_prop(x,n,n,0.2,0.01).a);
+        }\`});
+      const localPipe=device.createComputePipeline({layout:'auto',compute:{module:localShader,entryPoint:'local_test'}});
+      const localGroup=device.createBindGroup({layout:localPipe.getBindGroupLayout(0),entries:[
+        {binding:0,resource:{buffer:localOut}},...propEntries]});
+      area.local=[];
+      area.gridWork=[];
+      let tint=[0,0,1,1];
+      async function crowded(order,aim=0,source=ranked){
         rankedCamera.lookAt(aim,0,0);rankedCamera.updateMatrixWorld();
         const vp=new T.Matrix4().multiplyMatrices(rankedCamera.projectionMatrix,rankedCamera.matrixWorldInverse);
         const center=new T.Vector3().applyMatrix4(vp);
         const pixel=[Math.floor(256*(1+0.92*center.x)),Math.floor(256*(1-0.92*center.y))];
         reflected.update(scene.children,[sun],[0,1,2]);
-        ranked.update();
-        const large=bufferGeometrySnapshot(ranked,device);
+        source.update();
+        const large=bufferGeometrySnapshot(source,device);
         for(const o of order){
           const snapshot=o===hero?large:tiny;
-          reflected.collect({count:3,first:0,vertexBuffers:snapshot.vertexBuffers},o,snapshot,o.matrixWorld.elements,[1,1,1,1]);
+          reflected.collect({count:3,first:0,vertexBuffers:snapshot.vertexBuffers},o,snapshot,o.matrixWorld.elements,tint);
         }
         const enc=device.createCommandEncoder();
         reflected.encode(enc,vp.elements);
+        const local=enc.beginComputePass();
+        local.setPipeline(localPipe);local.setBindGroup(0,localGroup);local.dispatchWorkgroups(1);local.end();
+        enc.copyBufferToBuffer(localOut,0,read,256,32);
         enc.copyTextureToBuffer({texture,origin:pixel},{buffer:read,bytesPerRow:256},[1,1]);
         device.queue.submit([enc.finish()]);
         await read.mapAsync(GPUMapMode.READ);
-        const covered=new Uint16Array(read.getMappedRange())[3]>0;
+        const bytes=read.getMappedRange();
+        const covered=new Uint16Array(bytes)[3]>0;
+        const {volumeFrames,volumeDraws,volumeVertices}=reflected.diagnostics.mirror;
+        area.local.push([volumeFrames,...new Float32Array(bytes,256,8)]);
+        area.gridWork.push([volumeDraws,volumeVertices]);
         read.unmap();
         const {frames,shadowFrames,draws,vertices}=reflected.diagnostics.mirror;
         return {covered,frames,shadowFrames,draws,vertices};
       }
       const crowd=[...fittings,hero];
-      area.ranked=[await crowded(crowd),await crowded(crowd.reverse()),await crowded(crowd,0.92)];
+      hero.material=hero.material.clone();
+      hero.material.metalness=0.85;hero.material.roughness=0.3;
+      area.ranked=[await crowded(crowd),await crowded(crowd.reverse())];
+      // The first recorded camera pass can hand over to private views
+      // with the same source ids, bindings, geometry and transforms.
+      const views=crowd.map(o=>o===hero?o:Object.create(o));
+      area.handoff=await crowded(views);
+      area.ranked.push(await crowded(crowd,0.92));
+      hero.material.roughness=0.14;
+      area.polished=await crowded(crowd,0.92);
+      tint=[1,0,0,1];
+      area.tinted=await crowded(crowd,0.92);
+      tint=[0,0,1,1];
       hero.position.x=1.65;hero.updateMatrixWorld();
       area.ranked.push(await crowded(crowd,0.92));
       // CPU edits alone cannot evict a mesh. After the upload it ranks
@@ -881,6 +945,15 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       area.ranked.push(await crowded(crowd,0.92));
       hero.position.x=0;hero.updateMatrixWorld();
       area.ranked.push(await crowded(crowd,0.92));
+      // A new buffer can carry different bytes at the same initial revision.
+      // Restore the triangle, then change only the bound position stream.
+      hero.geometry=prop.geometry.clone();
+      const replacement=createGpuBufferGeometry(device,hero.geometry);
+      area.restored=await crowded(crowd,0.92,replacement);
+      hero.geometry=prop.geometry.clone().translate(1.65,0,0);
+      const other=createGpuBufferGeometry(device,hero.geometry);
+      area.rebound=await crowded(crowd,0.92,other);
+      replacement.dispose();other.dispose();
       // Two dense props together exceed the reference budget by six.
       // Keep one and still admit a small draw after the one that did not fit.
       const heavy=prop.geometry.clone();
@@ -900,6 +973,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       area.packed=reflected.diagnostics.mirror;
       denseGpu.dispose();
       fixtureGpu.dispose();
+      localOut.destroy();
       ranked.dispose();
       const pool=new T.Mesh(new T.PlaneGeometry(6,6),new T.MeshStandardMaterial({transparent:true,opacity:0.4}));
       pool.name='Water';
@@ -1325,8 +1399,21 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
     const [full,reordered,rotated,shifted,unpublished,evicted,absent]=a.ranked;
     assert.ok(full.covered && full.draws===32 && full.vertices===96);
     assert.deepEqual(reordered,full);
+    assert.deepEqual(a.handoff,full);
     assert.deepEqual(rotated,{...full,frames:full.frames+1});
-    assert.deepEqual(shifted,{...rotated,covered:false,frames:rotated.frames+1,shadowFrames:rotated.shadowFrames+1});
+    assert.deepEqual(a.polished,{...rotated,frames:rotated.frames+1});
+    assert.deepEqual(a.tinted,{...a.polished,frames:a.polished.frames+1});
+    assert.deepEqual(shifted,{...a.tinted,covered:false,frames:a.tinted.frames+1,shadowFrames:a.tinted.shadowFrames+1});
+    assert.equal(a.orthographic,0);
+    assert.deepEqual(a.local.map(v=>v[0]),[1,1,1,1,1,2,3,3,4,4,5,6]);
+    assert.ok(a.restored.covered && !a.rebound.covered);
+    assert.equal(a.rebound.shadowFrames,a.restored.shadowFrames+1);
+    assert.deepEqual(a.gridWork.slice(0,6),[[32,288],[0,0],[0,0],[0,0],[0,0],[32,288]]);
+    const [blueHit,,,,,redHit,localMiss]=a.local;
+    assert.ok(blueHit[3]>0 && blueHit[1]===0 && redHit[1]>0 && redHit[3]===0);
+    assert.ok(blueHit[7]>redHit[7] && blueHit[5]<redHit[5],'the polished surface sees the changed prop');
+    assert.equal(localMiss[4],0);
+    assert.ok(a.local.every(v=>v[8]===0),'nearer panels terminate the search');
     assert.deepEqual(unpublished,shifted);
     assert.deepEqual(evicted,{...shifted,frames:shifted.frames+1,shadowFrames:shifted.shadowFrames+1});
     assert.deepEqual(absent,evicted);

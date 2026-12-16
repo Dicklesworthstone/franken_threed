@@ -500,9 +500,10 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
             // prepare. Avoid a second traversal on ordinary render calls.
             const selectedBackground = passOptions?.backgroundState ? passOptions.backgroundState.background : scene.background;
             const room = enhance && forwardStudio && sourceScene && typeof device.createComputePipeline === 'function' &&
-              device.limits?.maxStorageBuffersPerShaderStage >= 2 && roomCandidate(scene, selectedBackground);
+              device.limits?.maxStorageBuffersPerShaderStage >= 2 && roomCandidate(scene, selectedBackground, device.limits);
             if (previous && previous.key === key && previous.glRows === glRows && (previous.clipping || !clipping) &&
                 (!room || previous.room && (!room.glossy || previous.room.glossy) &&
+                  room.volume === previous.room.volume &&
                   (!room.large || previous.room.large) &&
                   (!room.panorama || previous.room.panorama || previous.room.water) &&
                   (room.mapCount ?? 4) <= (previous.room.mapCount ?? 4) &&
