@@ -250,6 +250,13 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
     }
     pendingGroups = [];
   }
+  function retainShared(entry) {
+    const shared = validated.get(entry.key);
+    if (!shared) return null;
+    shared.owners++;
+    entry.shared = shared;
+    return shared.prepared;
+  }
   function releaseShared(entry) {
     if (!entry.shared) return;
     if (--entry.shared.owners === 0) validated.delete(entry.key);
@@ -350,12 +357,8 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
       pipelineEntry = {key, refs: 1, ready: null, shared: null};
       pipelineEntries.set(key, pipelineEntry);
       pipelineEntry.ready = (async () => {
-        const cached = validated.get(key);
-        if (cached) {
-          cached.owners++;
-          pipelineEntry.shared = cached;
-          return cached.prepared;
-        }
+        const cached = retainShared(pipelineEntry);
+        if (cached) return cached;
         let issued;
         try {
           let bindGroupLayouts;
@@ -380,10 +383,12 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
           const [pipelines] = await Promise.race([Promise.all([issued.value, issued.errors]), stopped]);
           if (issued.error) throw issued.error;
           live();
+          // Another target may have published while we validated. Join it
+          // only after our own scopes, modules and both windings succeeded.
+          const concurrent = retainShared(pipelineEntry);
+          if (concurrent) return concurrent;
           const prepared = Object.freeze({pipelines: Object.freeze(pipelines), bindGroupLayouts: Object.freeze(bindGroupLayouts)});
-          // Another target may have finished first. Never replace its live
-          // entry, and leave overflow with its original owner.
-          if (!validated.has(key) && validated.size < maxSharedPipelines) {
+          if (validated.size < maxSharedPipelines) {
             pipelineEntry.shared = {prepared, owners: 1};
             validated.set(key, pipelineEntry.shared);
           }

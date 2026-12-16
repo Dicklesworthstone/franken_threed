@@ -913,15 +913,34 @@ test('removing one shared record preserves peers while the final removal release
   assert.notEqual(replacement.pipelines.normal, c.pipelines.normal); assert.equal(f.pipelines.length, before + 2);
 });
 
+function peerTarget(t, f, overrides = {}) {
+  const owner = createThreeNodeProgramMeshes({device: f.device, format: 'rgba8unorm', depthFormat: 'depth24plus',
+    sampleCount: 1, maxDraws: 4, label: 'other-target', fail, scoped: f.scoped, ...overrides});
+  t.after(() => owner.dispose());
+  return owner;
+}
+
+test('overlapping successful targets retain one validated pair until the last owner retires', async t => {
+  const f = rig(t), peer = peerTarget(t, f), next = peerTarget(t, f);
+  const options = {nodeProgram: f.program([]), raster: f.raster};
+  const release = f.holdPipelines();
+  const pending = [f.add([], options), peer.add(f.gpu, options)];
+  assert.equal(f.pipelines.length, 4, 'each pending target validates its own pair');
+  release();
+  const [a, b] = await Promise.all(pending);
+  f.owner.dispose();
+  const c = await next.add(f.gpu, options);
+  assert.equal(f.pipelines.length, 4, 'a surviving peer retains the published pair');
+  assert.equal(a.pipelines.normal, b.pipelines.normal);
+  assert.equal(b.pipelines.flipped, c.pipelines.flipped);
+  peer.remove(b); next.remove(c);
+  assert.notEqual((await peer.add(f.gpu, options)).pipelines.normal, a.pipelines.normal);
+  assert.equal(f.pipelines.length, 6);
+});
+
 test('matching live targets share validated pipelines while owning separate draw bytes and resources', async t => {
   const f = rig(t), program = texturedProgram(f), options = {nodeProgram: program, raster: f.raster};
-  const target = () => {
-    const owner = createThreeNodeProgramMeshes({device: f.device, format: 'rgba8unorm', depthFormat: 'depth24plus',
-      sampleCount: 1, maxDraws: 4, label: 'other-target', fail, scoped: f.scoped});
-    t.after(() => owner.dispose());
-    return owner;
-  };
-  const first = await f.add([], options), other = target(), second = await other.add(f.gpu, options);
+  const first = await f.add([], options), other = peerTarget(t, f), second = await other.add(f.gpu, options);
   assert.equal(f.pipelines.length, 2);
   assert.equal(first.pipelines.normal, second.pipelines.normal);
   assert.equal(first.pipelines.flipped, second.pipelines.flipped);
@@ -935,18 +954,41 @@ test('matching live targets share validated pipelines while owning separate draw
   const independent = rig(t), foreign = await independent.add([], options);
   assert.notEqual(foreign.pipelines.normal, first.pipelines.normal);
   f.owner.dispose();
-  const third = target(), retained = await third.add(f.gpu, options);
+  const third = peerTarget(t, f), retained = await third.add(f.gpu, options);
   assert.equal(retained.pipelines.normal, second.pipelines.normal);
   other.remove(second); third.dispose();
   assert.notEqual((await other.add(f.gpu, options)).pipelines.normal, first.pipelines.normal);
   other.dispose();
 });
 
+test('other targets cannot inherit incompatible attachments, layouts or failed validation', async t => {
+  const f = rig(t), options = {nodeProgram: f.program([]), raster: f.raster};
+  const failure = Error('target scope rejected');
+  let rejectScope;
+  const errors = new Promise((_, reject) => { rejectScope = reject; });
+  const bad = peerTarget(t, f, {scoped: (d, fn) => {
+    const issued = f.scoped(d, fn);
+    return {...issued, errors};
+  }});
+  const failed = assert.rejects(bad.add(f.gpu, options), failure);
+  const good = await f.add([], options);
+  // The successful peer has published, but cannot mask our late scope error.
+  rejectScope(failure);
+  await failed;
+  assert.equal((await bad.add(f.gpu, options)).pipelines.normal, good.pipelines.normal);
+  for (const change of [{format: 'bgra8unorm'}, {sampleCount: 4}, {depthFormat: 'depth32float'}]) {
+    const variant = await peerTarget(t, f, change).add(f.gpu, options);
+    assert.notEqual(variant.pipelines.normal, good.pipelines.normal);
+  }
+  const target = peerTarget(t, f);
+  const uniform = await target.add(f.gpu, {...options, nodeProgram: f.program([16])});
+  assert.notEqual(uniform.pipelines.normal, good.pipelines.normal);
+  target.dispose();
+});
+
 test('disposing a compiling target cannot reject a peer or publish its abandoned pipeline', async t => {
   const f = rig(t), release = f.holdPipelines(), options = {nodeProgram: f.program([]), raster: f.raster};
-  const peer = createThreeNodeProgramMeshes({device: f.device, format: 'rgba8unorm', depthFormat: 'depth24plus',
-    sampleCount: 1, maxDraws: 8, label: 'peer', fail, scoped: f.scoped});
-  t.after(() => peer.dispose());
+  const peer = peerTarget(t, f);
   const abandoned = assert.rejects(f.add([], options), {code: 'ANIMATION_RENDER_DISPOSED'});
   const pending = peer.add(f.gpu, options);
   assert.equal(f.pipelines.length, 4, 'pending compilation belongs to each owner');
