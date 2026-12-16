@@ -184,6 +184,16 @@ The bottom depth is estimated from the nearest horizontal panel beneath
 the center. Flat, intact Three.js grids up to 262,144 cells can share a
 single chart. Custom water shaders keep their own shading.
 
+From above the pool, Studio bends the view of submerged props as well as
+the tiled floor. A 512×512 RGBA16F view adds 2 MiB in water scenes and
+shares the mirror's depth attachment. It refreshes when the camera, lighting
+or captured props change. The waves displace that view without redrawing
+static geometry. `mirror.wetFrames` counts refreshes and `mirror.wetDraws`
+counts candidate draws in the current frame. A fully resolved view also
+excludes straight-view contact shadows behind the water. Thin railings can
+lose detail at this resolution. Unsupported draws, including textured or
+instanced submerged props, keep the original blended path.
+
 The renderer filters each short ripple along both axes of the pixel.
 Resolved ripples break up the reflected image and sun glints. Smaller
 ripples broaden the highlights. Underwater, direct shading and prop

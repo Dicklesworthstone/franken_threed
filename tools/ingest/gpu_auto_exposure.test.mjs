@@ -71,7 +71,7 @@ test('forward contact light rejects depth breaks and transparent donors and trac
       }
       const input=device.createTexture({size,format:'rgba8unorm',usage:6});
       const target=device.createTexture({size,format:'rgba8unorm',usage:17});
-      const info=device.createBuffer({size:48,usage:72});
+      const info=device.createBuffer({size:96,usage:72});
       const read=device.createBuffer({size:1024*128,usage:9});
       device.queue.writeTexture({texture:input},pixels,{bytesPerRow:1024},size);
       const values=[];
@@ -94,21 +94,25 @@ test('forward contact light rejects depth breaks and transparent donors and trac
           const fill=await device.createRenderPipelineAsync({layout:'auto',vertex:{module,entryPoint:'vertex_main'},
             fragment:{module:fragment,entryPoint:'scene',targets:[]},multisample:{count},
             depthStencil:{format:'depth32float',depthWriteEnabled:true,depthCompare:'always'}});
-          device.queue.writeBuffer(info,0,new Float32Array([1,0,0,0,sign,0,0,0,0.5,0.125,-0.25,0]));
-          const enc=device.createCommandEncoder();
-          const pre=enc.beginRenderPass({colorAttachments:[],depthStencilAttachment:{
-            view:depth.createView(),depthLoadOp:'clear',depthClearValue:1,depthStoreOp:'store'}});
-          pre.setPipeline(fill);pre.draw(3);pre.end();
-          const pass=enc.beginRenderPass({colorAttachments:[{view:target.createView(),loadOp:'clear',storeOp:'store'}]});
-          pass.setPipeline(pipeline);pass.setBindGroup(0,group);pass.draw(3);pass.end();
-          enc.copyTextureToBuffer({texture:target},{buffer:read,bytesPerRow:1024},size);
-          device.queue.submit([enc.finish()]);await read.mapAsync(1);
-          const data=new Uint8Array(read.getMappedRange());
-          values.push([20,92,94,158,222,224,52].map(x=>[0,1,2,3].map(c=>{
-            let sum=0;for(let y=16;y<112;y++)sum+=data[4*(256*y+x)+c];
-            return sum/96;
-          })));
-          read.unmap();
+          // No pool, covering water, water behind the wall, water off to one side.
+          for(const [active,depthScale,offset] of [[0,0,0],[1,.6,0],[1,.4,0],[1,.6,2]]){
+            device.queue.writeBuffer(info,0,new Float32Array([1,0,0,0,sign,0,0,active,0.5,0.125,-0.25,0,
+              1,0,0,0,0,1,0,0,offset,0,-1,-depthScale]));
+            const enc=device.createCommandEncoder();
+            const pre=enc.beginRenderPass({colorAttachments:[],depthStencilAttachment:{
+              view:depth.createView(),depthLoadOp:'clear',depthClearValue:1,depthStoreOp:'store'}});
+            pre.setPipeline(fill);pre.draw(3);pre.end();
+            const pass=enc.beginRenderPass({colorAttachments:[{view:target.createView(),loadOp:'clear',storeOp:'store'}]});
+            pass.setPipeline(pipeline);pass.setBindGroup(0,group);pass.draw(3);pass.end();
+            enc.copyTextureToBuffer({texture:target},{buffer:read,bytesPerRow:1024},size);
+            device.queue.submit([enc.finish()]);await read.mapAsync(1);
+            const data=new Uint8Array(read.getMappedRange());
+            values.push([20,92,94,158,222,224,52].map(x=>[0,1,2,3].map(c=>{
+              let sum=0;for(let y=16;y<112;y++)sum+=data[4*(256*y+x)+c];
+              return sum/96;
+            })));
+            read.unmap();
+          }
         }
         depth.destroy();
       }
@@ -116,17 +120,18 @@ test('forward contact light rejects depth breaks and transparent donors and trac
       return values;
     }`,codes);
     assert.equal(gpu.ok,true,JSON.stringify(gpu));
-    for(const [tilt,alpha,crease,far,clear,hidden,distant] of gpu.result){
+    for(const [i,[tilt,alpha,crease,far,clear,hidden,distant]] of gpu.result.entries()){
       assert.deepEqual(tilt,[160,160,160,255]);
       assert.deepEqual(distant,tilt);
       assert.deepEqual(alpha,[160,160,160,128]);
-      assert.ok(crease[0]<155 && crease[0]>crease[1]+5 && crease[1]===crease[2],JSON.stringify(crease));
+      if(i%4===1)assert.deepEqual(crease,tilt,'the straight-view contact is behind the water');
+      else assert.ok(crease[0]<155 && crease[0]>crease[1]+5 && crease[1]===crease[2],JSON.stringify(crease));
       assert.deepEqual(far,tilt);
       assert.deepEqual(clear,tilt);
       assert.equal(hidden[3],0);
     }
-    assert.deepEqual(gpu.result[0],gpu.result[1]);
-    assert.deepEqual(gpu.result[2],gpu.result[3]);
+    assert.equal(gpu.result.length,16);
+    for(const i of [0,8])assert.deepEqual(gpu.result.slice(i,i+4),gpu.result.slice(i+4,i+8));
   }finally{await session.close();}
 });
 
@@ -242,7 +247,7 @@ test('forward glare spreads a bounded HDR source without coloring transparent ed
       const size=[512,288],input=device.createTexture({size,format:'rgba16float',usage:6});
       const depth=device.createTexture({size,format:'depth24plus',usage:4});
       const target=device.createTexture({size,format:'rgba8unorm',usage:17});
-      const params=device.createBuffer({size:48,usage:72});
+      const params=device.createBuffer({size:96,usage:72});
       const read=device.createBuffer({size:2064,usage:9});
       const group=device.createBindGroup({layout:pipeline.getBindGroupLayout(0),entries:[
         {binding:0,resource:input.createView()},{binding:1,resource:{buffer:params}},

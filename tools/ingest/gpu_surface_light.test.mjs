@@ -188,6 +188,31 @@ test('ordinary windows stay glass and only water requests a caustic target',()=>
   assert.equal(roomCandidate(scene).propShadows,undefined);
 });
 
+test('contact rejection follows the finite drawn pool in camera space',()=>{
+  const {scene,floor}=interior(THREE);
+  floor.material.transparent=true;
+  floor.material.opacity=.45;
+  floor.name='Water';
+  floor.position.set(1,.5,0);
+  floor.rotation.z=.37;
+  const camera=new THREE.PerspectiveCamera(60,2,.1,100);
+  camera.position.set(4,3,5);
+  camera.lookAt(floor.position);
+  camera.updateMatrixWorld();
+  scene.updateMatrixWorld();
+  const surface=createSurfaceLight({},roomCandidate(scene));
+  surface.update(scene.children,[{type:'ambient',color:[1,1,1],intensity:1}],camera.position.toArray());
+  assert.equal(surface.contactWater(camera),null);
+  surface.collect({count:6},floor);
+  const rows=surface.contactWater(camera);
+  for(const [x,y] of [[0,0],[2.8,2.8],[3.2,0],[0,-3.2]]){
+    const pt=new THREE.Vector3(x,y,0).applyMatrix4(floor.matrixWorld).applyMatrix4(camera.matrixWorldInverse);
+    const hit=Array.from({length:4},(_,i)=>(rows[i]*pt.x+rows[i+4]*pt.y)/-pt.z-rows[i+8]);
+    assert.equal(Math.max(Math.abs(hit[0]),Math.abs(hit[1]))<=hit[2],Math.max(Math.abs(x),Math.abs(y))<3);
+    assert.ok(Math.abs(hit[3]+camera.near*camera.far/((camera.far-camera.near)*pt.z))<1e-7);
+  }
+});
+
 test('a regular subdivided pool is one chart until positions, indices or draw coverage change',()=>{
   const {scene}=interior(THREE);
   const g=new THREE.PlaneGeometry(9,12,8,16);
@@ -592,6 +617,14 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
         @compute @workgroup_size(1) fn probe(){
           let id=i32(room.optics.x)-1;
           let p=room.panels[id];
+          if(room.eye.y>p.center.y){
+            let up=vec3f(0,1,0);
+            samples[0]=submerged(p,p.center.xyz,up,-up,1.0);
+            let nearer=submerged(p,p.center.xyz,up,-up,0.2);
+            let rgb=surface_light(id,p.center.xyz,up,up,vec3f(1),0,0.08,vec3f(0.02),vec3f(0),1);
+            samples[1]=vec4f(nearer.w,f32(water_resolved),rgb.r,rgb.b);
+            return;
+          }
           let a=vec3f(0,0.5,0);
           let b=vec3f(2,0.5,0);
           samples[0]=vec4f(water_column(vec3f(0),a,b,0.5),1);
@@ -657,8 +690,8 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       const pipeline=await device.createComputePipelineAsync({layout:'auto',compute:{module,entryPoint:'probe'}});
       const group=device.createBindGroup({layout:pipeline.getBindGroupLayout(0),
         entries:[{binding:0,resource:{buffer:out}},...wetBindings]});
-      async function underwater(propZ,blockX,blockY,time=3){
-        wet.update(scene.children,[sun],[0,0.5,2],null,time);
+      async function underwater(propZ,blockX,blockY,time=3,eye=[0,0.5,2],tint=[1,1,1,1]){
+        wet.update(scene.children,[sun],eye,null,time);
         if(propZ!==undefined){
           if(blockX!==undefined){
             prop.rotation.x=-Math.PI/2;
@@ -666,7 +699,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
             prop.position.set(blockX,blockY+0.1,0.1);
           }else{prop.position.set(0,0,propZ+2);}
           prop.updateMatrixWorld();
-          wet.collect({count:3,first:0,vertexBuffers:[vbo]},prop,layout,prop.matrixWorld.elements,[1,1,1,1]);
+          wet.collect({count:3,first:0,vertexBuffers:[vbo]},prop,layout,prop.matrixWorld.elements,tint);
         }
         const enc=device.createCommandEncoder();
         wet.encode(enc);
@@ -728,9 +761,18 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
         return [await sample(1.3),await sample(1.3),await sample(2.6)];
       }
       const trails=[await trail(0.36),await trail(-0.36),await trail(0,0.1),await trail(0.05)];
+      scene.remove(ball);
+      prop.material=prop.material.clone();
+      prop.geometry.computeBoundingSphere();
+      const refraction=[];
+      for(const [time,y,alphaTest] of [[4,.5,0],[4.1,.5,0],[4.2,.5,.5],[4.3,.5,0],[4.4,2,0],[4.5,.75,0],[4.6,null,0]]){
+        prop.material.alphaTest=alphaTest;
+        const values=await underwater(y==null?undefined:0,0,y,time,[0,2,0],[1,0,0,1]);
+        refraction.push([wet.diagnostics.mirror.wetFrames,...values.slice(0,8)]);
+      }
       out.destroy();
       for(const r of [...resources,read,vbo])r.destroy();
-      return {lit,off,blocked,settled,moved,turn,edit,split,red,blue,stale,green,dark,transmitted,mirror,shafts,cohort,area,
+      return {lit,off,blocked,settled,moved,turn,edit,split,red,blue,stale,green,dark,transmitted,mirror,shafts,cohort,area,refraction,
         waves,clearPool,shelfPool,coveredPool,bentPane,straightPane,oblique,blockers,trails,nearMirror,farMirror,blackBed,noBed,uncapturedErrors};
     })()`);
     console.log(JSON.stringify({adapter:chrome.adapterInfo,...result}));
@@ -789,7 +831,16 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
     }
     assert.ok(start.layers[2][0]<0.7 && start.layers[2][1]>1.4);
     assert.equal(moving.samples,24,'ripples do not restart the diffuse bake');
-    const {clearPool:pool,coveredPool:roof}=result;
+    const {clearPool:pool,coveredPool:roof,refraction}=result;
+    assert.deepEqual(refraction.map(row=>row[0]),[1,1,1,2,2,3,3],'only refresh complete, changed submerged views');
+    const [first,,cutout,restored,dry,raised,removed]=refraction;
+    assert.ok(first[1]>0 && first[2]===0 && first[3]===0 && Math.abs(first[4]-.5)<.001);
+    assert.equal(first[5],0,'nearer room panels occlude the submerged prop');
+    assert.ok(first[6]===1 && first[7]>first[8],'the resolved surface sees the red prop');
+    assert.equal(cutout[6],0,'incomplete views keep ordinary blending');
+    assert.equal(restored[4],first[4]);
+    assert.ok(Math.abs(raised[4]-.25)<.001);
+    for(const row of [dry,removed])assert.deepEqual(row.slice(1,5),[0,0,0,0],'no stale underwater silhouette');
     assert.ok(pool.every(Number.isFinite) && roof.every(Number.isFinite));
     assert.ok(pool[2]>roof[2]+0.001,'a solid roof blocks the underwater sun shaft');
     assert.ok(pool[4]-pool[0]<pool[6]-pool[2],'red attenuates more than blue');

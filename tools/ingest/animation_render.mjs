@@ -1344,7 +1344,7 @@ ${(() => {
       if (!emitMrt) {
         const inAir = roomLighting?.glazing ? "select(sun_air(rgb,air),rgb,draw_info.options.z == 5.0)" : "rgb";
         const shaded = roomLighting?.water ? `pool_view(${inAir},lighting.camera,input.world,input.position.xy)` : inAir;
-        const opacity = roomLighting?.water ? "max(rgba.a,water_reflection)" : "rgba.a";
+        const opacity = roomLighting?.water ? "max(select(rgba.a,smoothstep(0.0,0.3,rgba.a),water_resolved && lighting.camera.w<=0.0),water_reflection)" : "rgba.a";
         const baseColorExpr = fogCode ? `apply_distance_fog(${shaded}, input.fog_depth)` : shaded;
         const blendColorExpr = useAerialBlend && forBlend ? `f3d_apply_aerial_blend(${baseColorExpr}, input.position)` : baseColorExpr;
         if (premultipliedAlpha) {
@@ -1417,6 +1417,7 @@ ${(() => {
     return `@fragment fn ${fnName}(input: VertexOutput${lit ? ", @builtin(front_facing) front: bool" : ""})${retSig} {${instanceStride ? "\n  draw_info = instance_draws[input.draw_index].info;" : ""}${shadowed ? "\n  f3d_frag_coord = input.position.xy;" : ""}
   ${roomLighting?.glazing ? "let air = sun_filter(input.world, lighting.camera, input.position.xy);" : ""}
   ${roomLighting?.water ? "water_pixel = mat2x3f(dpdx(input.world),dpdy(input.world));" : ""}
+  ${roomLighting && lit && !flat ? "normal_spread = max(length(dpdx(input.normal)),length(dpdy(input.normal)));" : ""}
   ${mipVariance ? `let bump_pixels = fwidth(${coordinates(2)}) * vec2f(textureDimensions(normal_map_texture));` : ""}
   // Sample every map before discard or nonuniform lighting flow: implicit
   // derivatives must be evaluated in uniform control flow.

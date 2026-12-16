@@ -275,13 +275,19 @@ fn contact_gather(p:vec2i,z:f32) -> vec3f {
 fn contact_light(p:vec2i,color:vec3f,alpha:f32) -> vec3f {
   if(info.contact.x==0.0){return color;}
   let z=textureLoad(contact_z,p,0);
-  let valid=z>0.0 && z<1.0 && alpha>=0.999 && all(p<vec2i(textureDimensions(contact_z)));
+  let inv=select(1.0-z,z,info.contact.x<0.0)+info.contact.y;
+  var valid=z>0.0 && z<1.0 && alpha>=0.999 && all(p<vec2i(textureDimensions(contact_z)));
+  if(info.contact.w>0.0){
+    let uv=(vec2f(p)+0.5)/vec2f(textureDimensions(contact_z));
+    let ray=(uv-0.5-info.lens.yz)/vec2f(info.lens.x,-abs(info.contact.x));
+    let pool=info.water*vec3f(ray,-1.0);
+    if(pool.w>inv && all(abs(pool.xy)<=vec2f(pool.z))){valid=false;}
+  }
   var blocked=vec3f(0);
   if(valid){blocked=contact_gather(p,z);}
   // Share estimates between adjacent lanes of the raster quad. Weight
   // against relative depth as in a bilateral upsample, so sky and distant
   // silhouettes cannot contaminate a surface. Derivatives stay uniform.
-  let inv=select(1.0-z,z,info.contact.x<0.0)+info.contact.y;
   let value=vec4f(blocked,select(-1.0,inv,valid));
   let dx=dpdxFine(value);
   let dy=dpdyFine(value);
@@ -457,7 +463,7 @@ fn f3d_sdr_shoulder(input_rgb: vec3f) -> vec3f {
       .replace(
         "output_alpha: u32 }",
         "output_alpha: u32" + (outputColorMatrix ? ", output_matrix: mat3x3<f32>" : "") +
-          (contactSamples ? ", contact: vec4f, lens: vec4f" : "") + " }",
+          (contactSamples ? ", contact: vec4f, lens: vec4f, water: mat3x4f" : "") + " }",
       )
       .replace("// OUTPUT_GAMUT", outputColorMatrix ? "color=info.output_matrix*color;" : "")
       .replace("// OUTPUT_TRANSFER", transferChunk)
@@ -524,7 +530,8 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
   if (options.localExposure !== undefined && typeof options.localExposure !== "boolean")
     fail("OPTIONS", "localExposure must be boolean");
   const outputColorMatrix = animationOutputColorMatrix(options.outputColorMatrix);
-  const parameterBytes = (outputColorMatrix ? 64 : 16) + (contactSamples ? 32 : 0);
+  const contactOffset = outputColorMatrix ? 64 : 16;
+  const parameterBytes = contactOffset + (contactSamples ? 80 : 0);
   if (options.sourceOutput !== undefined && typeof options.sourceOutput !== 'boolean')
     fail("OPTIONS", "sourceOutput must be boolean");
   if (
@@ -773,7 +780,7 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
         object(frame, "output frame");
         for (const key of Object.keys(frame))
           if (
-            !["source", "target", "toneMapping", "exposure", "inputAlpha", "outputAlpha", "timestamp", "autoExposureBuffer", "localExposureView", "localExposureSampler", "contactDepth", "contactProjection"].includes(
+            !["source", "target", "toneMapping", "exposure", "inputAlpha", "outputAlpha", "timestamp", "autoExposureBuffer", "localExposureView", "localExposureSampler", "contactDepth", "contactProjection", "contactWater"].includes(
               key,
             )
           )
@@ -813,13 +820,20 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
           if (projection) {
             if (!Number.isFinite(Math.fround(projection[0])) || !Number.isFinite(Math.fround(projection[1])) || projection[1] < 0)
               fail("OPTIONS", "Invalid contact depth projection");
-            data.setFloat32(parameterBytes - 32, projection[0], true);
-            data.setFloat32(parameterBytes - 28, projection[1], true);
-            if (glareAtlas) data.setFloat32(parameterBytes - 24, 1, true);
+            data.setFloat32(contactOffset, projection[0], true);
+            data.setFloat32(contactOffset+4, projection[1], true);
+            if (glareAtlas) data.setFloat32(contactOffset+8, 1, true);
             for(let i=0;i<3;i++){
               const lens=projection[i+2] ?? 0;
               if(!Number.isFinite(Math.fround(lens))) fail("OPTIONS","Invalid contact lens");
-              data.setFloat32(parameterBytes-16+i*4,lens,true);
+              data.setFloat32(contactOffset+16+i*4,lens,true);
+            }
+            const water=frame.contactWater;
+            if(water && projection[2]>0){
+              if(!(water instanceof Float32Array && water.length===12 && water.every(Number.isFinite)))
+                fail("OPTIONS","Invalid water contact projection");
+              data.setFloat32(contactOffset+12,1,true);
+              for(let i=0;i<12;i++)data.setFloat32(contactOffset+32+i*4,water[i],true);
             }
           }
         }

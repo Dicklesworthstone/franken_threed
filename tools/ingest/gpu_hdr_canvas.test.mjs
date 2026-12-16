@@ -264,10 +264,13 @@ for(const sampleCount of [1,4]) test(`automatic forward output samples ${sampleC
   f.source.forwardStudio=true;
   const owner=await make(f,{forwardExposure:true,target:{alphaMode:'premultiplied'},renderTarget:{sampleCount}});
   const camera={isPerspectiveCamera:true,projectionMatrix:{elements:[1,0,0,0,0,2,0,0,-0.25,0.5]},near:0.1,far:100};
+  const contactWater=new Float32Array([1,0,0,0,0,1,0,0,0,0,-1,-.6]);
+  f.source.bridge={lastRenderMetadata:{contactWater}};
   owner.render({camera});
   assert.equal(owner.diagnostics.renderer.contactActive,true);
   const packet=f.calls.writes.at(-1).bytes;
-  assert.deepEqual([...new Float32Array(packet.buffer,packet.byteOffset+packet.byteLength-16,4)],[.5,.125,.25,0]);
+  const tail=new Float32Array(packet.buffer,packet.byteOffset+packet.byteLength-68,17);
+  assert.deepEqual([...tail],[1,.5,.125,.25,0,...contactWater]);
   assert.equal(owner.diagnostics.renderer.sensorGlare,true);
   assert.equal(owner.diagnostics.renderer.autoExposureEnabled,true);
   assert.equal(compute.length,2);
@@ -280,6 +283,8 @@ for(const sampleCount of [1,4]) test(`automatic forward output samples ${sampleC
   assert.equal(first.sampleCount,sampleCount);
   assert.equal(first,f.sceneFrames[0].frame.depthView.texture);
   owner.render({camera:{isOrthographicCamera:true}});
+  const reset=f.calls.writes.at(-1).bytes;
+  assert.ok(new Float32Array(reset.buffer,reset.byteOffset+reset.byteLength-68,17).every(x=>x===0));
   assert.equal(owner.diagnostics.renderer.contactActive,false);
   assert.equal(owner.diagnostics.renderer.sensorGlare,false);
   assert.equal(depth(),first);

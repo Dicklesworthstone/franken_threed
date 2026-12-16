@@ -3764,6 +3764,7 @@ export async function createGpuThreeScene(device,scene,{
           contactSlots:lighting.contactSlots,
           continuousLaw:frameContinuousLaw,
           panelLighting:surfaceLight?.panelLighting,
+          contactWater:surfaceLight?.contactWater?.(camera),
           synthesizedShadowProbe,
           csm3Shadow,
           probeGiScene,
