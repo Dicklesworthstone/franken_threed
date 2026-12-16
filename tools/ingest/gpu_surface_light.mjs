@@ -1849,8 +1849,13 @@ function createPropViews(device,glossy,shadows,layoutCode,baseBytes,water,volume
   let rebuild=false, shadowDraws=0, shadowVertices=0, fixedFrames=0;
   const words=new Float32Array(VIEW_WORDS+slots*20), prev=words.slice(), rows=[];
   let grid,scratch,volumeFrames=0,volumeValid=false,volumeDraws=0,volumeVertices=0;
+  let fixedVolume=null, volumeReuses=0;
   let tintChanged=false,finishChanged=false;
   let lastCount=0, draws=0, frames=0, vertices=0, changed=true;
+  function dropCache(){
+    fixedVolume?.destroy();
+    fixedVolume=null;
+  }
   function allocate(remember) {
     const make=(format,bpp,usage)=>remember(device.createTexture({size:[size,size],format,usage}),size*size*bpp).createView();
     const entries=[];
@@ -1964,6 +1969,7 @@ function createPropViews(device,glossy,shadows,layoutCode,baseBytes,water,volume
     return true;
   }
   function selectProps(){
+    let baseChanged=false;
     draws=vertices=0;
     tintChanged=finishChanged=false;
     candidates.length=kept;
@@ -1973,8 +1979,9 @@ function createPropViews(device,glossy,shadows,layoutCode,baseBytes,water,volume
       const row=rows[draws]??={};
       const start=VIEW_WORDS+draws*20;
       words.set(item.data,start);
-      tintChanged ||= words[start+16]!==prev[start+16] || words[start+17]!==prev[start+17] ||
+      const tinted=words[start+16]!==prev[start+16] || words[start+17]!==prev[start+17] ||
         words[start+18]!==prev[start+18];
+      tintChanged ||= tinted;
       finishChanged ||= words[start+3]!==prev[start+3] || words[start+19]!==prev[start+19];
       draws++;
       vertices+=item.count;
@@ -1983,9 +1990,16 @@ function createPropViews(device,glossy,shadows,layoutCode,baseBytes,water,volume
         row.av!==item.av || row.iv!==item.iv || row.format!==item.format;
       // Finish changes update reflected color, never the depth silhouette.
       for(let i=start;!moved && i<start+16;i++)moved=i!==start+3 && words[i]!==prev[i];
+      // Color can animate independently of shadow depth. Once a prop
+      // changes, keep it out of the stationary field until slot turnover.
+      if(volume && row.id===item.id && !row.dynamic && (moved || tinted)){
+        row.dynamic=true;
+        baseChanged=true;
+      }
       if(!moved && row.id===item.id && row.under===item.under)continue;
       if(row.id!==item.id){
-        row.moving=false;
+        row.dynamic=row.moving=false;
+        baseChanged=true;
         rebuild=changed=true;
       }else if(moved){
         // Once a caster moves it must never leave an old silhouette behind.
@@ -1996,9 +2010,10 @@ function createPropViews(device,glossy,shadows,layoutCode,baseBytes,water,volume
       if(row.stride!==item.stride || row.offset!==item.offset)row.key=item.stride+':'+item.offset;
       Object.assign(row,item);
     }
+    return baseChanged;
   }
-  function encode(encoder,buffer,relight,daylight,complete,projection) {
-    selectProps();
+  function encode(encoder,buffer,relight,daylight,complete,projection,spareBytes) {
+    const membershipChanged=selectProps();
     if(!draws)words[3]=0;
     const perspective=words[3] && projection && (projection[3] || projection[7] || projection[11]);
     if(perspective)words.set(projection,4);
@@ -2013,6 +2028,7 @@ function createPropViews(device,glossy,shadows,layoutCode,baseBytes,water,volume
     rebuild ||= !wasCasting || daylight || lastCount!==draws;
     const redraw=casting && (changed || rebuild);
     const active=volume && perspective;
+    const baseChanged=membershipChanged || daylight || !volumeValid || lastCount!==draws;
     const fill=active && (sceneChanged || !volumeValid || daylight);
     volumeValid=Boolean(active);
     if(refresh || redraw || words[3]!==prev[3]){
@@ -2035,11 +2051,30 @@ function createPropViews(device,glossy,shadows,layoutCode,baseBytes,water,volume
     rebuild=false;
     volumeDraws=volumeVertices=0;
     if(fill){
-      encoder.clearBuffer(scratch);
-      draw(encoder,buffer,'volume');
+      let stationary=0;
+      for(const row of rows)if(!row.dynamic)stationary+=row.count;
+      // Avoid a 4 MiB transfer for a handful of triangles. Small rooms,
+      // uniform motion and tight budgets retain the full raster path.
+      const split=stationary>=4096 && stationary<vertices && spareBytes>=volumeBytes;
+      if(!split){
+        dropCache();
+        encoder.clearBuffer(scratch);
+        draw(encoder,buffer,'volume');
+      }else{
+        if(!fixedVolume || baseChanged){
+          fixedVolume??=device.createBuffer({label:'F3D stationary coverage',size:volumeBytes,usage:4|8});
+          encoder.clearBuffer(scratch);
+          draw(encoder,buffer,'volume',false);
+          encoder.copyBufferToBuffer(scratch,0,fixedVolume,0,volumeBytes);
+        }else{
+          encoder.copyBufferToBuffer(fixedVolume,0,scratch,0,volumeBytes);
+          volumeReuses++;
+        }
+        // atomicMax on packed coverage is order independent. Restoring
+        // before depositing movers also uncovers any props behind them.
+        draw(encoder,buffer,'volume',true);
+      }
       encoder.copyBufferToTexture({buffer:scratch,bytesPerRow:vx*4,rowsPerImage:vy},{texture:grid},volumeSize);
-      volumeDraws=draws;
-      volumeVertices=3*vertices;
       volumeFrames++;
     }
     if(refresh){draw(encoder,buffer,'mirror');frames++;}
@@ -2048,7 +2083,7 @@ function createPropViews(device,glossy,shadows,layoutCode,baseBytes,water,volume
     lastWet=captureWet;
     return casting;
   }
-  function draw(encoder,buffer,mode){
+  function draw(encoder,buffer,mode,dynamic){
     const voxel=mode==='volume', under=mode==='wet', shadow=!voxel && !under && mode!=='mirror';
     shader??=device.createShaderModule({label:'F3D prop views',code:layoutCode+reflectionShader(water)+(volume?volumeShader:'')});
     const pass=encoder.beginRenderPass(voxel?{label:'F3D local reflections',colorAttachments:[],
@@ -2062,7 +2097,9 @@ function createPropViews(device,glossy,shadows,layoutCode,baseBytes,water,volume
     if(voxel)pass.setViewport(0,0,vx,vz,0,1);
     for(let i=0;i<draws;i++){
       const r=rows[i];
+      if(dynamic!==undefined && r.dynamic!==dynamic)continue;
       if((under && !r.under) || (mode==='fixed' && r.moving) || (mode==='moving' && !r.moving))continue;
+      if(voxel){volumeDraws++;volumeVertices+=3*r.count;}
       if(shadow){shadowDraws++;shadowVertices+=r.count;}
       const key=voxel?'volume:'+r.key:shadow?'sun:'+r.key:under?'wet:'+r.key:r.key;
       if(!pipelines.has(key)){
@@ -2086,9 +2123,10 @@ function createPropViews(device,glossy,shadows,layoutCode,baseBytes,water,volume
     }
     pass.end();
   }
-  return {begin,collect,encode,allocate,bytes:size*size*((glossy?12:0)+(shadows?8:0)+(water?8:0))+(volume?2*volumeBytes:0),
+  return {begin,collect,encode,allocate,dropCache,get cacheBytes(){return fixedVolume?volumeBytes:0;},
+    bytes:size*size*((glossy?12:0)+(shadows?8:0)+(water?8:0))+(volume?2*volumeBytes:0),
     get stats(){return {frames,draws,vertices,size,shadowFrames,fixedFrames,shadowDraws,shadowVertices,
-      ...(volume?{volumeFrames,volumeDraws,volumeVertices}:{}),...(water?{wetFrames,wetDraws}:{})};}};
+      ...(volume?{volumeFrames,volumeDraws,volumeVertices,volumeReuses}:{}),...(water?{wetFrames,wetDraws}:{})};}};
 }
 
 // A subdivided Three.js plane is still one lightmap chart. Verify every
@@ -3237,9 +3275,9 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
     }
     return matrix;
   }
-  function encodeViews(encoder,relight,projection){
+  function encodeViews(encoder,relight,projection,spareBytes){
     const view=water && waterLevel==null?null:projection;
-    optics[2]=mirror?.encode(encoder,buffer,relight,dirty,boxes[1]===0,view)?1:0;
+    optics[2]=mirror?.encode(encoder,buffer,relight,dirty,boxes[1]===0,view,spareBytes)?1:0;
     const wavesChanged=dirty || optics[1]!==uploaded[1] || optics[0]!==uploaded[0];
     if(!optics.every((v,i)=>v===uploaded[i])){
       device.queue.writeBuffer(buffer,BYTES,optics);
@@ -3262,7 +3300,7 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
     waterFrames++;
   }
 
-  function encode(encoder,projection) {
+  function encode(encoder,projection,spareBytes=0) {
     // Visibility and instance poses can change after illumination settles.
     // Only publish the active prefix, including a transition to zero.
     const take=Math.min(BOX_LIMIT-boxes[0],supportCount);
@@ -3280,7 +3318,7 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
     // A second encode (e.g. transparency) sees the same candidates.
     boxes[0]-=take;
     const relight=dirty||lampDirty;
-    if(!relight && (samples>=budget || !count)){encodeViews(encoder,false,projection);return;}
+    if(!relight && (samples>=budget || !count)){encodeViews(encoder,false,projection,spareBytes);return;}
     const accumulate=samples<budget;
     previous[1]=accumulate?samples:-1;
     previous[15]=Number(relight)+(hasEmission?2:0);
@@ -3345,7 +3383,7 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
       if(accumulate)samples+=RAYS;
       frames++;
     }
-    encodeViews(encoder,relight,projection);
+    encodeViews(encoder,relight,projection,spareBytes);
     dirty=lampDirty=false;
   }
   return {
@@ -3364,13 +3402,15 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
         {binding:17,visibility:2,sampler:{type:'comparison'}}]:[]),
       ...(water?[{binding:16,visibility:2,texture:{}},{binding:18,visibility:2,texture:{}}]:[])],
     bytes:bufferBytes+(mirror?.bytes??0)+(water?ATLAS*ATLAS*8:0),
+    get cacheBytes(){return mirror?.cacheBytes??0;},
+    dropCache(){mirror?.dropCache();},
     allocate(remember) {
       buffer=remember(device.createBuffer({label:'F3D room lightmaps',size:bufferBytes,usage:128|8|4}),bufferBytes);
       if(water)flux=remember(device.createTexture({label:'F3D pool light',format:'rgba16float',
         size:[ATLAS,ATLAS],usage:16|4|1}),ATLAS*ATLAS*8).createView();
       return [{binding:12,resource:{buffer}},...(mirror?.allocate(remember)??[]),...(water?[{binding:16,resource:flux}]:[])];
     },
-    get diagnostics(){return {charts:count,samples,budget:buffer?budget:0,frames,uploads,boxCount:boxes[0],boxUploads,supportCount,supportScans,bytes:buffer?this.bytes:0,
+    get diagnostics(){return {charts:count,samples,budget:buffer?budget:0,frames,uploads,boxCount:boxes[0],boxUploads,supportCount,supportScans,bytes:buffer?this.bytes+this.cacheBytes:0,
       probes:buffer&&count?64:0,reflectionLobes:samples?384:0,pointPatches:patchCount,beamUpdates,sunUpdates,waterFrames,wakeCount,mirror:mirror?.stats??null};},
   };
 }

@@ -211,12 +211,19 @@ middle of a long ray can miss objects. Thin features can blur together,
 and the grid approximates color from the material, sky and sun.
 
 The grid and its scratch buffer cost 8 MiB and one sampled texture
-binding. Building it adds one pass with three projections per selected
-draw. Camera movement and finish changes reuse it. Changes to geometry,
-base color or daylight can rebuild it. The mirror diagnostics report
-total builds in `volumeFrames` and the latest pass cost in `volumeDraws`
-and `volumeVertices`. Rooms with insufficient texture slots keep their
-panel and floor reflections.
+binding. Each selected draw uses three projections. Camera movement and
+finish changes reuse the grid. Rooms with insufficient texture slots
+keep their panel and floor reflections.
+
+When a prop moves or changes color and at least 4,096 vertex references
+remain stationary, Studio can save the stationary coverage in another
+4 MiB. The first update splits the pass in two. Later updates restore
+that copy before drawing the changing props. Daylight or membership
+changes rebuild the stationary layer. If the renderer needs the memory
+for scene resources, it discards the copy and draws the full grid.
+Mirror diagnostics count grid updates in `volumeFrames`, restores in
+`volumeReuses` and actual work on the latest update in `volumeDraws`
+and `volumeVertices` (both zero when the grid stays unchanged).
 
 In these rooms, name a transparent `MeshStandardMaterial` or its mesh
 `Water` and use an upward-facing horizontal `PlaneGeometry`. A single

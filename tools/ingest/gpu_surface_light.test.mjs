@@ -891,20 +891,21 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       area.local=[];
       area.gridWork=[];
       let tint=[0,0,1,1];
-      async function crowded(order,aim=0,source=ranked){
+      async function crowded(order,aim=0,source=ranked,{back,spare,lights=[sun]}={}){
         rankedCamera.lookAt(aim,0,0);rankedCamera.updateMatrixWorld();
         const vp=new T.Matrix4().multiplyMatrices(rankedCamera.projectionMatrix,rankedCamera.matrixWorldInverse);
         const center=new T.Vector3().applyMatrix4(vp);
         const pixel=[Math.floor(256*(1+0.92*center.x)),Math.floor(256*(1-0.92*center.y))];
-        reflected.update(scene.children,[sun],[0,1,2]);
+        reflected.update(scene.children,lights,[0,1,2]);
         source.update();
         const large=bufferGeometrySnapshot(source,device);
+        if(back)reflected.collect({...back.g,first:0,count:back.g.indexCount},back.o,back.g,back.o.matrixWorld.elements,back.tint);
         for(const o of order){
           const snapshot=o===hero?large:tiny;
           reflected.collect({count:3,first:0,vertexBuffers:snapshot.vertexBuffers},o,snapshot,o.matrixWorld.elements,tint);
         }
         const enc=device.createCommandEncoder();
-        reflected.encode(enc,vp.elements);
+        reflected.encode(enc,vp.elements,spare);
         const local=enc.beginComputePass();
         local.setPipeline(localPipe);local.setBindGroup(0,localGroup);local.dispatchWorkgroups(1);local.end();
         enc.copyBufferToBuffer(localOut,0,read,256,32);
@@ -913,11 +914,14 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
         await read.mapAsync(GPUMapMode.READ);
         const bytes=read.getMappedRange();
         const covered=new Uint16Array(bytes)[3]>0;
-        const {volumeFrames,volumeDraws,volumeVertices}=reflected.diagnostics.mirror;
-        area.local.push([volumeFrames,...new Float32Array(bytes,256,8)]);
-        area.gridWork.push([volumeDraws,volumeVertices]);
+        const {volumeFrames,volumeDraws,volumeVertices,volumeReuses,frames,shadowFrames,draws,vertices}=reflected.diagnostics.mirror;
+        const samples=[...new Float32Array(bytes,256,8)];
         read.unmap();
-        const {frames,shadowFrames,draws,vertices}=reflected.diagnostics.mirror;
+        const work=[volumeDraws,volumeVertices];
+        if(spare!==undefined)return {work,hit:samples.slice(0,4),volumeReuses,shadowFrames,
+          extra:reflected.diagnostics.bytes-reflected.bytes};
+        area.local.push([volumeFrames,...samples]);
+        area.gridWork.push(work);
         return {covered,frames,shadowFrames,draws,vertices};
       }
       const crowd=[...fittings,hero];
@@ -962,6 +966,30 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       heavy.setIndex(new T.BufferAttribute(denseIndices,1));
       const denseGpu=createGpuBufferGeometry(device,heavy);
       const dense=bufferGeometrySnapshot(denseGpu,device);
+      // Coincident triangles exercise the coverage tie break. Blue wins
+      // until it moves aside and reveals the red indexed triangle.
+      const back={o:new T.Mesh(heavy,prop.material),g:dense,tint:[1,0,0,1]};
+      const cache=4*128*64*128;
+      area.motion=[];
+      async function pose(x,spare=cache,lights=[sun],fixed=back){
+        prop.position.x=x;prop.updateMatrixWorld();
+        area.motion.push(await crowded([prop],0,fixtureGpu,{back:fixed,spare,lights}));
+      }
+      await pose(0);
+      await pose(1.65,cache-1);
+      await pose(0);
+      await pose(1.65);
+      await pose(0);
+      tint=[0,1,0,1];
+      await pose(0);
+      await pose(1.65,cache,[]);
+      await pose(1.7,cache,[]);
+      reflected.dropCache();
+      await pose(1.65,0,[]);
+      await pose(0);
+      back.tint=[0,0,1,1];
+      await pose(1.65);
+      await pose(1.7,cache,[sun],null);
       reflected.update(scene.children,[sun],[0,1,2]);
       for(const o of [new T.Mesh(heavy,prop.material),new T.Mesh(heavy,prop.material)]){
         reflected.collect({...dense,first:0,count:dense.indexCount},o,dense,o.matrixWorld.elements,[1,1,1,1]);
@@ -1418,6 +1446,24 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
     assert.deepEqual(evicted,{...shifted,frames:shifted.frames+1,shadowFrames:shifted.shadowFrames+1});
     assert.deepEqual(absent,evicted);
     assert.deepEqual([a.packed.draws,a.packed.vertices],[2,120006]);
+    const [both,limited,seed,revealed,overlap,tint,dim,dimReuse,evictedBase,litBase,repaint,noBack]=a.motion;
+    const cache=4*128*64*128;
+    assert.deepEqual(a.motion.map(m=>m.extra),[0,0,cache,cache,cache,cache,cache,cache,0,cache,0,0]);
+    assert.deepEqual(a.motion.map(m=>m.volumeReuses),[0,0,0,1,2,3,3,4,4,4,4,4]);
+    const allProps=[2,3*(120003+3)], mover=[1,9];
+    assert.deepEqual(a.motion.map(m=>m.work),[allProps,allProps,allProps,mover,mover,mover,
+      allProps,mover,allProps,allProps,allProps,mover]);
+    assert.ok(both.hit[2]>0 && limited.hit[0]>0 && limited.hit[2]===0);
+    assert.deepEqual(seed.hit,both.hit);
+    assert.deepEqual(overlap.hit,both.hit);
+    assert.deepEqual(revealed.hit,limited.hit);
+    assert.equal(tint.shadowFrames,overlap.shadowFrames);
+    assert.ok(tint.hit[1]>0 && tint.hit[2]===0);
+    assert.deepEqual(dim.hit,dimReuse.hit);
+    assert.deepEqual(dimReuse.hit,evictedBase.hit);
+    assert.deepEqual(litBase.hit,tint.hit);
+    assert.deepEqual(repaint.hit,both.hit);
+    assert.equal(noBack.hit[3],0);
     assert.deepEqual(result.waves.map(r=>r.frames),[1,1,2,2,2]);
     const [start,paused,moving]=result.waves;
     assert.equal(new Set(start.layers.map(layer=>layer[1])).size,4,'distinct focal planes');

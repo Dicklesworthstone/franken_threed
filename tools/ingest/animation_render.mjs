@@ -2298,6 +2298,9 @@ export async function createGpuAnimationRenderer(
   function remember(buffer, bytes) {
     buffers.set(buffer, bytes);
     allocatedBytes += bytes;
+    // Optional reflection data must yield to new scene resources.
+    if (surfaceLight?.cacheBytes && allocatedBytes + surfaceLight.cacheBytes > maxBytes)
+      surfaceLight.dropCache();
     return buffer;
   }
   function forget(buffer) {
@@ -2314,6 +2317,7 @@ export async function createGpuAnimationRenderer(
     bundleCache?.dispose();
     programs?.dispose();
     nodePrograms?.dispose();
+    surfaceLight?.dropCache?.();
     for (const buffer of buffers.keys()) forget(buffer);
     if (sharedBuffers)
       for (const bucket of sharedBuffers.values())
@@ -4186,7 +4190,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
         }
         const encoder = device.createCommandEncoder({ label });
         if (usesLighting && clusterGrid) clusterGrid.encode(encoder, lightWords);
-        if (usesLighting && surfaceLight) surfaceLight.encode(encoder, viewProjection);
+        if (usesLighting && surfaceLight) surfaceLight.encode(encoder, viewProjection, maxBytes - allocatedBytes);
 
         // F3D-VQ2.28: Optional 2-phase GPU frustum + conservative Hi-Z occlusion culling
         const hizCullSpec = frame.hizCull ?? null;
@@ -4563,7 +4567,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
       return drawCallCount;
     },
     get allocatedBytes() {
-      return allocatedBytes;
+      return allocatedBytes + (surfaceLight?.cacheBytes ?? 0);
     },
     get version() {
       return version;
