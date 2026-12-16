@@ -42,6 +42,29 @@ test('only bounded room geometry participates, without mutating public transform
   assert.equal(bake.diagnostics.charts,0);
 });
 
+test('lighting follows chart aspect and area, retaining the budget after a resize',()=>{
+  const {floor,wall,scene}=interior(THREE);
+  const owner=createSurfaceLight({});
+  const update=()=>{scene.updateMatrixWorld();owner.update(scene.children,[]);};
+  wall.scale.set(3,.3,1);
+  update();
+  const a=owner.chartSize(owner.chart(floor)),b=owner.chartSize(owner.chart(wall));
+  assert.equal(a[0],a[1]);
+  assert.ok(a[0]>16 && Math.max(...b)>a[0] && Math.min(...b)<a[0]);
+  assert.equal(owner.diagnostics.texels,a[0]*a[1]+b[0]*b[1]);
+  for(let i=0;i<30;i++)scene.add(wall.clone());
+  update();
+  assert.ok(owner.diagnostics.texels<=65536);
+  for(let i=0;i<32;i++)for(const size of owner.chartSize(i)){
+    assert.ok(size>=8 && size%8===0);
+  }
+  floor.scale.set(8,2,1);
+  update();
+  assert.notDeepEqual(owner.chartSize(owner.chart(floor)),a);
+  assert.ok(owner.diagnostics.texels<=65536);
+  assert.equal(owner.chartSize(32),null);
+});
+
 test('a single polished plane needs a rigid prop and never promotes a room bake or shadow',()=>{
   const {scene,floor,wall}=interior(THREE);
   scene.remove(wall);
@@ -504,6 +527,10 @@ test('grout classification follows the published texture and repeat mode',()=>{
   assert.equal(owner.tileGrid(floor),8+32*4);
   tex.repeat.set(1,1);
   assert.equal(tiled(),false);
+  const uv=floor.geometry.attributes.uv;
+  for(let i=0;i<uv.count;i++)uv.setXY(i,uv.getX(i)*6,uv.getY(i)*7);
+  uv.needsUpdate=true;
+  assert.equal(tiled(),true,'baked repeats have the same joints as the texture transform');
 });
 
 test('thin grout survives reduction and distinct maps after the first four reach reflections',()=>{
@@ -601,7 +628,8 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       async function sample(){
         const read=device.createBuffer({size:48,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
         const enc=device.createCommandEncoder();
-        enc.copyBufferToBuffer(buffer,(8*4+32*32)*4+136*48,read,0,48);
+        const [w,h]=owner.chartSize(0);
+        enc.copyBufferToBuffer(buffer,(8*4+32*32)*4+(w*h/2+w/2)*48,read,0,48);
         device.queue.submit([enc.finish()]);
         await read.mapAsync(GPUMapMode.READ);
         const cell=Array.from(new Float32Array(read.getMappedRange()));
@@ -865,6 +893,22 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       mirror.push(await reflection(0));
       scene.remove(barrier);
       const still=new T.Mesh(prop.geometry,prop.material);
+      // Project the same triangle onto the floor. Its footprint is stable
+      // across camera motion and must disappear when the prop is lifted.
+      const contactsMap=resources.find(r=>r.label==='F3D floor contacts');
+      async function footprint(x,y){
+        prop.rotation.x=Math.PI/2;
+        prop.position.y=y-2;
+        prop.updateMatrixWorld();
+        await reflection(x);
+        const enc=device.createCommandEncoder();
+        enc.copyTextureToBuffer({texture:contactsMap,origin:[768,1024]}, {buffer:read,bytesPerRow:256},[1,1]);
+        device.queue.submit([enc.finish()]);
+        await read.mapAsync(GPUMapMode.READ);
+        const height=new Float16Array(read.getMappedRange())[0];
+        read.unmap();
+        return [height,reflected.diagnostics.mirror.supportFrames];
+      }
       const cohort=[];
       for(const dx of [0,0.2,0.4,0.4]){
         reflected.update(scene.children,[sun],[0,1,2]);
@@ -876,6 +920,9 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
         device.queue.submit([enc.finish()]);
         cohort.push(reflected.diagnostics.mirror);
       }
+      prop.position.x=0;
+      area.footprints=[await footprint(0,0),await footprint(1,0),await footprint(1,1)];
+      prop.rotation.x=0;
       prop.position.set(0,0,0);
       prop.updateMatrixWorld();
       await reflection(0);
@@ -1231,6 +1278,14 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
           }
           let id=i32(room.optics.x)-1;
           let p=room.panels[id];
+          if(room.gridStep.w>0.0){
+            let roof=room_hit(p.center.xyz,vec3f(0,1,0),5.0);
+            if(roof.id>=0 && room.panels[roof.id].color.w==0.0){
+              let x=p.center.xyz+vec3f(0,roof.t,0);
+              samples[0]=vec4f(window_return(u32(roof.id),roof.uv,x),pool_return(x,vec3f(0,-1,0)).r);
+              return;
+            }
+          }
           samples[18]=vec4f(water_surface(p,vec2f(0.36,-0.29)).xyz,room.boxCount.w);
           let rim=p.center.xyz+p.u.xyz*(p.u.w+0.012);
           samples[19]=vec4f(deck_film(rim),deck_film(rim+vec3f(0,1,0)),
@@ -1277,7 +1332,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
           samples[8]=vec4f(mirror_fraction(uv,-1.0),length(hit.xy-uv),hit.z,
             water_gloss(-under,-under,-under,0.0008));
           let critical=sqrt(1.0-1.0/(1.333*1.333));
-          let layers=textureSampleLevel(pool_flux,mirror_sampler,uv,0.0);
+          let layers=textureSampleLevel(pool_flux,mirror_sampler,uv,0,0.0);
           let depth=room.optics.w;
           let resolved=vec3f(pool_focus(uv,0.25*depth),pool_focus(uv,0.58*depth),pool_focus(uv,depth));
           samples[9]=vec4f(water_fresnel(critical-0.001,1.333),water_fresnel(critical+0.001,1.333),
@@ -1355,6 +1410,18 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       roof.rotation.x=Math.PI/2;roof.position.y=2;scene.add(roof);scene.updateMatrixWorld();
       const coveredPool=await underwater();
       const sheltered=(await underwater(undefined,undefined,undefined,3.25)).slice(72);
+      // At grazing incidence the flat reflected solar ray misses the
+      // entire basin. The elevated window still illuminates the ceiling.
+      const opening=new T.Mesh(new T.PlaneGeometry(5,.7),new T.MeshStandardMaterial({
+        transparent:true,opacity:.08,color:0xff0000}));
+      opening.position.set(2.95,1.48,0);opening.rotation.y=-Math.PI/2;
+      scene.add(opening);scene.updateMatrixWorld();
+      sun.direction=[-1,-.11,0];
+      area.glassReturn=(await underwater()).slice(0,4);
+      const shutter=opening.clone();shutter.material=floor.material;
+      shutter.position.x=3.05;scene.add(shutter);scene.updateMatrixWorld();
+      area.closedReturn=(await underwater()).slice(0,4);
+      scene.remove(shutter,opening);sun.direction=[0,-1,0];
       roof.scale.x=0.59;scene.updateMatrixWorld();
       const partial=(await underwater()).slice(72);
       roof.scale.x=1;scene.updateMatrixWorld();
@@ -1509,6 +1576,13 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
     const {lit,off,blocked,settled,moved,turn,edit}=result;
     assert.deepEqual(result.uncapturedErrors,[]);
     const a=result.area;
+    const [floorHit,cameraMove,lifted]=a.footprints;
+    assert.ok(floorHit[0]>.95);
+    assert.deepEqual(cameraMove,floorHit);
+    assert.deepEqual(lifted,[0,floorHit[1]+1]);
+    assert.ok(a.glassReturn[0]>0 && a.glassReturn.slice(1).every(v=>v===0),
+      'the elevated red window lights the vault where the solar ray misses');
+    assert.deepEqual(a.closedReturn,[0,0,0,0],'an opaque shutter blocks the second path');
     const [base,clear,cap,contacts,r,b,centerRed,centerBlue]=a.contact;
     assert.ok(base>0 && base<0.25 && cap>0 && cap<0.06 && clear===1 && contacts===1);
     assert.deepEqual(a.still,a.contact);
