@@ -203,6 +203,9 @@ export function createThreeTimestampQueries({getDevice, enabled, signal = null, 
       },
       cancel() {
         cancelled = true;
+        // Once sealed the mapping also belongs to other calls. Keep their
+        // range alive but exclude this sample from publication.
+        if (record) record.cancelled = true;
         if (record && state.pending.delete(record)) { release(record); skip(state, frame); }
       },
     });
@@ -235,10 +238,11 @@ export function createThreeTimestampQueries({getDevice, enabled, signal = null, 
         const values = new Map(), totals = new Map(), frames = new Set(skipped);
         const samples = new Map(pages.map(page => [page, new BigUint64Array(page.read.getMappedRange(0, page.next * 8))]));
         for (const record of batch) {
+          frames.add(record.frame);
+          if (record.cancelled) continue;
           const times = samples.get(record.page);
           const duration = Number(times[record.index + 1] - times[record.index]) / 1e6;
           if (!Number.isFinite(duration) || duration < 0) fail('VALUE', 'GPU returned invalid timestamp ordering');
-          frames.add(record.frame);
           values.set(record.uid, (values.get(record.uid) ?? 0) + duration);
           totals.set(record.frame, (totals.get(record.frame) ?? 0) + duration);
         }

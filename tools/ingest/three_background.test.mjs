@@ -48,15 +48,15 @@ test('perspective rays use camera rotation and ignore camera translation',()=>{
   h.scene.backgroundRotation.y=Math.PI/2;near(direction(threeBackgroundFrame(h.scene,h.camera,THREE)),[0,0,-1]);
 });
 test('reflector clipping changes surface depth while preserving sky rays on both sides of the horizon',()=>{
-  const h=setup();
+  const {camera,scene}=setup();
   for(const convention of [2000,2001]){
-    h.camera.coordinateSystem=convention;
-    h.camera.setProjection({aspect:1.6,offsetX:.2,offsetY:-.3});
-    h.camera.matrixWorld.makeRotationFromEuler(new Euler(.25,-.4,.1));
-    const sky=threeBackgroundFrame(h.scene,h.camera,THREE);
-    const p=h.camera.projectionMatrix.elements;
+    camera.coordinateSystem=convention;
+    camera.setProjection({aspect:1.6,offsetX:.2,offsetY:-.3});
+    camera.matrixWorld.makeRotationFromEuler(new Euler(.25,-.4,.1));
+    const sky=threeBackgroundFrame(scene,camera,THREE);
+    const p=camera.projectionMatrix.elements;
     p[2]=.1;p[6]=-1.5;p[10]=convention===2001?-.4:.6;p[14]=-.8;
-    const snapshot=[...p],mirror=threeBackgroundFrame(h.scene,h.camera,THREE);
+    const snapshot=[...p],mirror=threeBackgroundFrame(scene,camera,THREE);
     for(const x of [-1,0,1])for(const y of [-1,0,1])near(direction(mirror,x,y),direction(sky,x,y));
     assert.deepEqual(p,snapshot);
   }

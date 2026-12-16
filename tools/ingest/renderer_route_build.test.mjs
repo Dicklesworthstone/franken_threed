@@ -751,9 +751,14 @@ test("Inspector compute admission requires pinned addons, the shared renderer an
   const file = path.resolve(upstreamBuild, '../examples/webgpu_compute_particles_fluid.html');
   const graph = await buildModuleGraph(file);
   const {entry, contract} = inspectorRendererContract(graph);
-  const source = /<script type="module">([\s\S]*?)<\/script>/.exec(fs.readFileSync(file, 'utf8'))[1];
+  const html = await fs.promises.readFile(file, 'utf8');
+  const source = /<script type="module">([\s\S]*?)<\/script>/.exec(html)[1];
   const opaque = tail => analyzeModuleAst(source + '\n' + tail, entry.id, {}, contract).routing_facts.has_opaque_gl_escapes;
   assert.equal(opaque(''), false);
+  const folder = "const group = renderer.inspector.createParameters('A').addFolder('B'); const nested = group.addFolder('C');";
+  assert.equal(opaque(folder + "nested.addColor(params, 'color').onChange(update);"), false);
+  for (const tail of ['plugin(nested)', 'nested.parameters.inspector.settings.extensions = {}', 'plugin(group.addFolder)'])
+    assert.equal(opaque(folder + tail), true, tail);
   for (const tail of ['plugin(renderer)', 'renderer.backend.device', 'renderer.getContext()',
     'renderer.compute = plugin', 'plugin(renderer.compute)', 'plugin(renderer.compileAsync)', 'plugin(renderer.compileComputeAsync)'])
     assert.equal(opaque(tail), true, tail);

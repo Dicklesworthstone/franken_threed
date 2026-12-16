@@ -68,6 +68,20 @@ test('compute calls share a mapped range, retain distinct end indices and skip c
   assert.ok([...f.queries, ...f.buffers].every(resource => resource.destroyed));
 });
 
+test('cancelling during readback preserves the remaining calls in the same mapping', async t => {
+  const f = fixture(t), gate = deferred(); f.d.map = gate.promise;
+  const cancelled = f.owner.begin('compute', 'a:f1');
+  cancelled.writes();
+  f.owner.begin('compute', 'b:f1').writes();
+  const pending = f.owner.resolve('compute');
+  cancelled.cancel();
+  gate.resolve();
+  assert.equal(await pending, .75);
+  assert.equal(f.owner.hasTimestampQuery('a:f1'), false);
+  assert.equal(f.owner.getTimestamp('b:f1'), .75);
+  assert.equal(f.owner.pendingCount, 0);
+});
+
 test('failed readback retires both the sealed page and later pending calls', async t => {
   const f = fixture(t), gate = deferred(); f.d.map = gate.promise;
   const first = f.owner.begin('compute', 'a:f0').writes();
