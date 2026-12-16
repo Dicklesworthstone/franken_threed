@@ -1248,18 +1248,24 @@ ${matcap ? "" : `fn illuminate(base: vec3<f32>, position: vec3<f32>, normal: vec
     if (room.state.w >= 1.0) { return transported; }
     result = mix(result, transported, room.state.w);
   }` : ""}
-  ${studio ? `// Two extended studio lights in camera space. Integrate a softened
-  // rectangular footprint about the reflection ray, widening with GGX alpha.
-  // Use the existing camera rows and material samples, with no light textures.
+  ${studio ? `// Use the existing camera rows for the fill on lit scenes.
+  // Without lights or an environment, keep the studio fixed in world
+  // space so orbiting a model moves its highlights, not the diffuse key.
   if (lighting.light_params.z > 0.0${sourceCoat ? " && !specular_lobe" : ""}) {
-    let basis = transpose(mat3x3f(lighting.view_x.xyz, lighting.view_y.xyz, lighting.view_z.xyz));
+    var basis = transpose(mat3x3f(lighting.view_x.xyz, lighting.view_y.xyz, lighting.view_z.xyz));
+    ${environmentCode ? "" : `if (lighting.light_params.x == 0.0) {
+      basis = mat3x3f(vec3f(1,0,0),vec3f(0,1,0),vec3f(0,0,1));
+    }`}
     let n = basis * normal;
     let m = select(0.0, metallic, draw_info.options.z == 2.0);
     let key = max(dot(n, vec3f(-0.645, 0.685, 0.34)), 0.0);
     let rim = max(dot(n, vec3f(0.817, 0.39, -0.425)), 0.0);
     let sky = vec3f(0.045, 0.10, 0.23) * (0.6 + 0.4 * n.y);
     let bounce = vec3f(0.33, 0.135, 0.06) * max(-n.y, 0.0);
-    let fill = sky + bounce + ${shadowedKey ? "studio_key * " : ""}key * vec3f(1.56, 1.13, 0.65) + rim * vec3f(0.70, 1.65, 3.45);
+    let fill = ${environmentCode ? `sky + bounce + ${shadowedKey ? "studio_key * " : ""}key * vec3f(1.56, 1.13, 0.65) + rim * vec3f(0.70, 1.65, 3.45)` :
+      `vec3f(0.032,0.042,0.057) + bounce * 0.46 + sky * max(0.0,n.y) * 0.55 +
+      ${shadowedKey ? "studio_key * " : ""}vec3f(1.37,1.18,0.93) * (key * 0.78 + key * key * 0.22) +
+      vec3f(0.53,0.72,1.05) * rim + vec3f(0.19,0.165,0.16) * max(0.0,dot(n,vec3f(0.48,0.32,0.81)))`};
     let strength = lighting.light_params.z${roomLighting ? " * (1.0 - room.state.w)" : ""};
     ${environmentCode ? `// A PBR environment already supplies the reflected lobe. Keep the
     // diffuse fill without superimposing camera-fixed cards on the image.
@@ -1283,8 +1289,24 @@ ${matcap ? "" : `fn illuminate(base: vec3<f32>, position: vec3<f32>, normal: vec
     let edge = 1.0 - clamp(nv, 0.0, 1.0);
     let f0 = mix(${phong ? "vec3f(draw_info.options.w, draw_info.normal_from_local.specular_g, draw_info.normal_from_local.specular_b) * specular_strength" : "specular_color"}, base, m);
     let fresnel = mix(f0, vec3f(1.0 - 0.75 * a), edge * edge * edge * edge * edge);
-    let spec = cards + sky + vec3f(0.95, 0.76, 0.58) * (0.5 + 0.5 * r.y) * smoothstep(-0.88, 0.10, r.z) +
-      edge * edge * (vec3f(0.45, 1.5, 3.1) * rim + vec3f(1.7, 1.05, 0.58) * key);
+    ${environmentCode ? `let spec = cards + sky + vec3f(0.95, 0.76, 0.58) * (0.5 + 0.5 * r.y) * smoothstep(-0.88, 0.10, r.z) +
+      edge * edge * (vec3f(0.45, 1.5, 3.1) * rim + vec3f(1.7, 1.05, 0.58) * key);` :
+    `// With no image lighting, reflect a broad overhead diffuser, a warm
+    // floor and the narrow openings between flags. Widen their angular
+    // footprints with the specular lobe, conserving the strip's area.
+    let spread = 0.012 + 0.69 * a;
+    let ceiling = smoothstep(0.22 - spread, 0.72 + spread, r.y);
+    let floor_light = smoothstep(0.12 - spread, 0.82 + spread, -r.y);
+    let room_light = vec3f(0.016,0.019,0.028) + ceiling * vec3f(1.38,1.62,1.95)
+      + floor_light * vec3f(0.35,0.27,0.19) * smoothstep(-0.54-spread,0.18+spread,r.z);
+    let bands = vec2f(r.y + 0.245, dot(r,vec3f(-0.79,0.0,0.613)));
+    let band_width = vec2f(0.020,0.052);
+    let radius = band_width + spread;
+    let profile = radius * radius / (radius * radius + bands * bands);
+    let window_light = profile * profile * band_width / radius *
+      vec2f(smoothstep(-0.38,0.52,-r.z),smoothstep(0.18,0.78,r.z) * (1.0-smoothstep(0.28,0.84,abs(r.y))));
+    let spec = (cards + room_light) * mix(0.48,1.0,m) + vec3f(9.6,6.2,4.3)*window_light.x +
+      vec3f(7.6,8.7,10.0)*window_light.y + edge*edge*(vec3f(0.28,0.54,0.82)*rim + vec3f(0.8,0.59,0.35)*key);`}
     ${environmentCode ? "" : `result = emission + (result - emission) * mix(vec3f(1.0), vec3f(0.24, 0.27, 0.36), strength);`}
     result += strength * (base * (1.0 - m) * fill + fresnel * spec${planeLighting && !environmentCode ? " * (1.0 - plane.a)" : ""})${ambientOcclusion ? " * occlusion" : ""};
   }` : ""}

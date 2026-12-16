@@ -1358,7 +1358,9 @@ test("default softboxes fade both reflected lobes at the horizon only on the stu
       if (forwardStudio) {
         assert.match(shader, /energy \* smoothstep\(vec2f\(0\.0\), vec2f\(0\.55\), facing\)/);
         assert.match(shader, /let cards = .*projected\.x .*projected\.y/);
-      } else assert.doesNotMatch(shader, /let cards =/);
+        assert.match(shader, /if \(lighting.light_params.x == 0\.0\) \{\s+basis = mat3x3f/);
+        assert.match(shader, /let window_light = profile \* profile \* band_width \/ radius/);
+      } else assert.doesNotMatch(shader, /let cards =|window_light|room_light/);
     } finally { r.dispose(); }
   }
 });
