@@ -4150,7 +4150,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
         }
         const encoder = device.createCommandEncoder({ label });
         if (usesLighting && clusterGrid) clusterGrid.encode(encoder, lightWords);
-        if (usesLighting && surfaceLight) surfaceLight.encode(encoder);
+        if (usesLighting && surfaceLight) surfaceLight.encode(encoder, viewProjection);
 
         // F3D-VQ2.28: Optional 2-phase GPU frustum + conservative Hi-Z occlusion culling
         const hizCullSpec = frame.hizCull ?? null;

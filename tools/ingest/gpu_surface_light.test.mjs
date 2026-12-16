@@ -177,6 +177,13 @@ test('ordinary windows stay glass and only water requests a caustic target',()=>
   assert.equal(roomCandidate(scene).water,undefined);
   wall.name='Pool Water';
   assert.equal(roomCandidate(scene).water,true);
+  const sky=new THREE.Texture({width:4096,height:2048});
+  sky.mapping=THREE.EquirectangularReflectionMapping;
+  const small=createSurfaceLight({},roomCandidate(scene));
+  const detailed=createSurfaceLight({},roomCandidate(scene,sky));
+  assert.equal(detailed.bytes-small.bytes,4*(2048*1024-512*256));
+  sky.type=THREE.HalfFloatType;
+  assert.equal(roomCandidate(scene,sky).detailedSky,undefined);
   wall.name='';
   wall.material=new THREE.MeshPhysicalMaterial({transmission:0.97,ior:1.333});
   assert.equal(roomCandidate(scene).water,true);
@@ -559,7 +566,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       const prop=new T.Mesh(new T.BufferGeometry(),wall.material);
       prop.geometry.setAttribute('position',new T.BufferAttribute(vertices,3));
       const layout={layouts:[{arrayStride:12,attributes:[{shaderLocation:0,offset:0,format:'float32x3'}]}]};
-      const read=device.createBuffer({size:288,usage:GPUBufferUsage.MAP_READ|GPUBufferUsage.COPY_DST});
+      const read=device.createBuffer({size:304,usage:GPUBufferUsage.MAP_READ|GPUBufferUsage.COPY_DST});
       async function reflection(x){
         reflected.update(scene.children,[sun],[x,1,2]);
         reflected.collect({count:3,first:0,vertexBuffers:[vbo]},prop,layout,prop.matrixWorld.elements,[1,1,1,1]);
@@ -622,9 +629,9 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       // Exercise the production optical functions with fixed rays. In an
       // open pool there is no window upstream of the sun field.
       pool.name='Water';
-      const out=device.createBuffer({size:288,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC});
+      const out=device.createBuffer({size:304,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC});
       const code=wet.fragment(0)+\`
-        @group(0) @binding(0) var<storage,read_write> samples:array<vec4f,18>;
+        @group(0) @binding(0) var<storage,read_write> samples:array<vec4f,19>;
         @compute @workgroup_size(1) fn probe(){
           if(room.exterior[0].w>0.0){
             samples[0]=vec4f(outdoor_light(vec3f(1,0,0)),1);
@@ -641,12 +648,20 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
             pane_opacity=0.25;
             let oblique=surface_light(on.hit.id,vec3f(0,2,-2),-dir,normalize(vec3f(1,0,0.1)),vec3f(1),0,0.05,vec3f(0.04),vec3f(0),1);
             samples[4]=vec4f(a,pane_opacity,normal.x,oblique.x);
+            samples[5]=room.sky;
             return;
           }
           let id=i32(room.optics.x)-1;
           let p=room.panels[id];
+          samples[18]=vec4f(water_surface(p,vec2f(0.36,-0.29)).xyz,room.boxCount.w);
           if(room.eye.y>p.center.y){
             let up=vec3f(0,1,0);
+            if(projected_mirror()){
+              let ray=reflect(normalize(p.center.xyz-room.eye.xyz),up);
+              let hit=water_mirror(p,p.center.xyz,ray,vec2f(0.5));
+              samples[0]=vec4f(hit,mirror_fraction(hit.xy,-1.0));
+              return;
+            }
             samples[0]=submerged(p,p.center.xyz,up,-up,1.0);
             let nearer=submerged(p,p.center.xyz,up,-up,0.2);
             let rgb=surface_light(id,p.center.xyz,up,up,vec3f(1),0,0.08,vec3f(0.02),vec3f(0),1);
@@ -718,7 +733,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       const pipeline=await device.createComputePipelineAsync({layout:'auto',compute:{module,entryPoint:'probe'}});
       const group=device.createBindGroup({layout:pipeline.getBindGroupLayout(0),
         entries:[{binding:0,resource:{buffer:out}},...wetBindings]});
-      async function underwater(propZ,blockX,blockY,time=3,eye=[0,0.5,2],tint=[1,1,1,1]){
+      async function underwater(propZ,blockX,blockY,time=3,eye=[0,0.5,2],tint=[1,1,1,1],projection){
         wet.update(scene.children,[sun],eye,null,time,null,scene,new T.Matrix4());
         if(propZ!==undefined){
           if(blockX!==undefined){
@@ -730,7 +745,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
           wet.collect({count:3,first:0,vertexBuffers:[vbo]},prop,layout,prop.matrixWorld.elements,tint);
         }
         const enc=device.createCommandEncoder();
-        wet.encode(enc);
+        wet.encode(enc,projection);
         const pass=enc.beginComputePass();
         pass.setPipeline(pipeline);pass.setBindGroup(0,group);pass.dispatchWorkgroups(1);pass.end();
         enc.copyBufferToBuffer(out,0,read,0,out.size);
@@ -758,10 +773,15 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       const roof=new T.Mesh(new T.PlaneGeometry(6,6),floor.material);
       roof.rotation.x=Math.PI/2;roof.position.y=2;scene.add(roof);scene.updateMatrixWorld();
       const coveredPool=await underwater();
+      const sheltered=(await underwater(undefined,undefined,undefined,3.25)).slice(72);
+      roof.scale.x=0.59;scene.updateMatrixWorld();
+      const partial=(await underwater()).slice(72);
+      roof.scale.x=1;scene.updateMatrixWorld();
       // At y=2 the 45° ray from (1.5,0.25,0) would hit x=3.25
       // without refraction. Snell's law shifts it to x≈2.97.
       sun.direction=[-1,-1,0];
       roof.material=new T.MeshStandardMaterial({transparent:true,opacity:0.2,color:0xff0000});
+      const skylight=(await underwater()).slice(72);
       roof.scale.x=0.05;
       roof.position.x=2.97;scene.updateMatrixWorld();
       const bentPane=(await underwater()).slice(20,23);
@@ -781,7 +801,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       async function trail(dx,dy=0){
         ball.position.set(0,1,0);
         scene.updateMatrixWorld();
-        const sample=async t=>(await underwater(undefined,undefined,undefined,t)).slice(64);
+        const sample=async t=>(await underwater(undefined,undefined,undefined,t)).slice(64,72);
         await sample(1);
         ball.position.set(dx,1+dy,0);
         scene.updateMatrixWorld();
@@ -789,6 +809,9 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
         return [await sample(1.3),await sample(1.3),await sample(2.6)];
       }
       const trails=[await trail(0.36),await trail(-0.36),await trail(0,0.1),await trail(0.05)];
+      roof.material=floor.material;roof.scale.x=1;roof.position.x=0;scene.add(roof);
+      const indoorTrail=await trail(0.36);
+      scene.remove(roof);
       scene.remove(ball);
       prop.material=prop.material.clone();
       prop.geometry.computeBoundingSphere();
@@ -797,6 +820,17 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
         prop.material.alphaTest=alphaTest;
         const values=await underwater(y==null?undefined:0,0,y,time,[0,2,0],[1,0,0,1]);
         refraction.push([wet.diagnostics.mirror.wetFrames,...values.slice(0,8)]);
+      }
+      // A pure camera turn must reproject a prop, even with a stationary eye.
+      const camera=new T.PerspectiveCamera(60,1,0.1,20);
+      camera.position.set(0,1.5,2);
+      prop.rotation.set(0,0,0);prop.scale.setScalar(1);
+      const turns=[];
+      for(const x of [0,0,0.6]){
+        camera.lookAt(x,1,0);camera.updateMatrixWorld();
+        const vp=new T.Matrix4().multiplyMatrices(camera.projectionMatrix,camera.matrixWorldInverse);
+        const v=await underwater(-2,undefined,undefined,5,camera.position.toArray(),undefined,vp.elements);
+        turns.push([...v.slice(0,4),wet.diagnostics.mirror.frames,wet.diagnostics.mirror.shadowFrames]);
       }
       // A published panorama should follow the same rotation as the
       // background, filtering across the seam in linear light.
@@ -816,11 +850,15 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       glass.material.map=null;
       scene.add(glass,strip);
       scene.updateMatrixWorld();
-      const skyRays=(await underwater()).slice(0,20);
+      const skyProbe=await underwater();
+      const skyRays=skyProbe.slice(0,20);
+      const fill=skyProbe.slice(20,23);
       sky.fill(0);
       scene.backgroundRotation.y=Math.PI/2;
       scene.backgroundIntensity=2;
-      const rotated=(await underwater()).slice(0,4);
+      const turned=await underwater();
+      const rotated=turned.slice(0,4);
+      const bright=turned.slice(20,23);
       pano.needsUpdate=true;
       const published=(await underwater()).slice(0,4);
       scene.background=null;
@@ -829,7 +867,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       for(const r of [...resources,read,vbo])r.destroy();
       return {lit,off,blocked,settled,moved,turn,edit,split,red,blue,stale,green,dark,transmitted,mirror,shafts,filtered,cohort,area,refraction,
         waves,clearPool,shelfPool,coveredPool,bentPane,straightPane,oblique,blockers,trails,nearMirror,farMirror,blackBed,noBed,uncapturedErrors,
-        skyRays,rotated,published,removed};
+        skyRays,rotated,published,removed,fill,bright,turns,sheltered,partial,skylight,indoorTrail};
     })()`);
     console.log(JSON.stringify({adapter:chrome.adapterInfo,...result}));
     const {lit,off,blocked,settled,moved,turn,edit}=result;
@@ -900,6 +938,23 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
     assert.ok(start.layers[2][0]<0.7 && start.layers[2][1]>1.4);
     assert.equal(moving.samples,24,'ripples do not restart the diffuse bake');
     const {clearPool:pool,coveredPool:roof,refraction}=result;
+    assert.deepEqual(result.fill.map(c=>c*2),result.bright,'exposure scales cached sky irradiance');
+    assert.ok(result.fill.every(c=>c>0 && c<1));
+    const [centered,reused,panned]=result.turns;
+    assert.deepEqual(centered,reused);
+    assert.ok(Math.abs(centered[0]-0.5)<0.001 && Math.abs(panned[0]-0.5)>0.1);
+    for(const hit of [centered,panned])assert.ok(Math.abs(hit[3]-0.5)<0.01,'same triangle in the reflected view');
+    assert.equal(panned[4],reused[4]+1);
+    assert.equal(panned[5],reused[5],'panning leaves the light view intact');
+    const exposed=pool.slice(72),covered=roof.slice(72);
+    const slope=v=>Math.hypot(v[0],v[2]);
+    assert.equal(exposed[3],0);
+    assert.equal(covered[3],1);
+    assert.ok(slope(covered)>0 && slope(covered)<0.12*slope(exposed));
+    assert.notDeepEqual(covered,result.sheltered,'residual ripples still travel');
+    assert.ok(slope(result.partial)>slope(covered) && slope(result.partial)<slope(exposed));
+    assert.deepEqual(result.skylight,exposed,'glass alone does not qualify as an opaque ceiling');
+    assert.deepEqual(result.indoorTrail,result.trails[0],'shelter damps wind but preserves the wake');
     assert.deepEqual(refraction.map(row=>row[0]),[1,1,1,2,2,3,3],'only refresh complete, changed submerged views');
     const [first,,cutout,restored,dry,raised,removed]=refraction;
     assert.ok(first[1]>0 && first[2]===0 && first[3]===0 && Math.abs(first[4]-.5)<.001);

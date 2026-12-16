@@ -498,11 +498,13 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
               (owner._shaderEncodedOutput ? owner._hdrVisualPreset : owner._usesVisualPipelineCanvas()));
             // An asynchronously loaded room may first qualify on a later
             // prepare. Avoid a second traversal on ordinary render calls.
+            const selectedBackground = passOptions?.backgroundState ? passOptions.backgroundState.background : scene.background;
             const room = enhance && forwardStudio && sourceScene && typeof device.createComputePipeline === 'function' &&
-              device.limits?.maxStorageBuffersPerShaderStage >= 2 && roomCandidate(scene);
+              device.limits?.maxStorageBuffersPerShaderStage >= 2 && roomCandidate(scene, selectedBackground);
             if (previous && previous.key === key && previous.glRows === glRows && (previous.clipping || !clipping) &&
                 (!room || previous.room && (!room.glossy || previous.room.glossy) &&
                   (!room.large || previous.room.large) &&
+                  (!room.detailedSky || previous.room.detailedSky) &&
                   (!room.glazing || previous.room.glazing) && (!room.water || previous.room.water) &&
                   (!room.propShadows || previous.room.propShadows)) && !previous.bridge.failed) {
               const {privateSnapshot, canvasFrameToken, ...bridgeOptions} = passOptions ?? {};
@@ -511,7 +513,6 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
             }
             // A changed feature profile selects different bridge pipelines.
             // Retire the old owner only after the replacement is published.
-            const selectedBackground = passOptions?.backgroundState ? passOptions.backgroundState.background : scene.background;
             const background = sourceScene && selectedBackground && !selectedBackground.isColor;
             // The captured background and live structural options must select
             // the same profile during preparation and submission.

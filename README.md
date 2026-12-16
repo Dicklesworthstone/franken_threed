@@ -171,7 +171,11 @@ refraction (about 1.333) can also qualify. Mixed transmissive materials and
 custom shader hooks keep the general transmission path.
 The default studio path gives the largest qualifying plane the mirrored
 view. It bends reflected and transmitted rays with the same travelling
-waves and projects sunlight onto a 512×512 caustic texture. A moving prop
+waves and projects sunlight onto a 512×512 caustic texture. Opaque overhead
+panels covering most of the pool soften the wind ripples and water haze.
+Studio estimates coverage on a 5×5 grid over the water. From above, a
+perspective camera projects reflected props into a 512×512 view with a
+margin for ripples. Turning the camera refreshes this view. A moving prop
 whose bounding sphere crosses the surface can leave a spreading wake.
 Slow or vertical motion sends out rings. Faster horizontal motion also
 sheds two angled crests with patches of foam. The last four impulses
@@ -186,8 +190,10 @@ single chart. Custom water shaders keep their own shading.
 
 In these pool rooms, Studio samples an equirectangular `scene.background`
 for daylight and for reflections in the water and metal fittings. It follows
-`backgroundRotation` and `backgroundIntensity`. The room buffer reserves
-512 KiB for a 512×256 linear copy of a readable RGBA unsigned-byte panorama.
+`backgroundRotation` and `backgroundIntensity`. A readable RGBA unsigned-byte
+panorama also supplies the average sky color for reflected objects and water
+haze. For panoramas at least 2048×1024, the room buffer reserves 8 MiB for
+a 2048×1024 linear copy. Smaller profiles reserve 512 KiB for 512×256.
 After editing its pixels, set `texture.needsUpdate = true`. Camera motion
 and exposure changes reuse the copy. HDR, video, cube, render-target and
 unreadable backgrounds keep the room solver’s sky approximation. The
