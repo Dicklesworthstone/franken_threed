@@ -185,6 +185,14 @@ test('ordinary windows stay glass and only water requests a caustic target',()=>
   sky.type=THREE.HalfFloatType;
   assert.equal(roomCandidate(scene,sky).detailedSky,undefined);
   wall.name='';
+  const dry=createSurfaceLight({},roomCandidate(scene));
+  sky.type=THREE.UnsignedByteType;
+  const view=roomCandidate(scene,sky);
+  assert.equal(view.panorama,true);
+  assert.equal(view.water,undefined);
+  assert.equal(createSurfaceLight({},view).bytes-dry.bytes,4*(2048*1024+128*64-4));
+  sky.mapping=THREE.UVMapping;
+  assert.equal(roomCandidate(scene,sky).panorama,undefined);
   wall.material=new THREE.MeshPhysicalMaterial({transmission:0.97,ior:1.333});
   assert.equal(roomCandidate(scene).water,true);
   wall.material.ior=1.51;
@@ -440,7 +448,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       const {createSurfaceLight}=await import("${url('./gpu_surface_light.mjs')}");
       const {device,uncapturedErrors}=await window.__f3dGpuVerify.ensureDevice();
       const {floor,wall,scene}=(${interior})(T);
-      const owner=createSurfaceLight(device,{glazing:true});
+      const owner=createSurfaceLight(device,{glazing:true,panorama:true});
       const buffer=owner.allocate(x=>x)[0].resource.buffer;
       const sun={type:'directional',direction:[0,0,-1],color:[1,1,1],intensity:5};
       const lamp={type:'spot',direction:[0,0,-1],position:[0,1.5,-1.5],range:12,decay:2,
@@ -563,8 +571,8 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       screen.rotation.x=Math.PI/2;
       screen.position.y=1.5;
       screen.updateMatrixWorld();
-      async function illuminate(objects,lights=[]){
-        owner.update(objects,lights);
+      async function illuminate(objects,lights=[],environment){
+        owner.update(objects,lights,undefined,null,undefined,null,scene,new T.Matrix4(),environment);
         const encoder=device.createCommandEncoder();
         owner.encode(encoder);
         device.queue.submit([encoder.finish()]);
@@ -607,6 +615,25 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       const afterStop=owner.diagnostics.frames;
       const extinguished=await illuminate(panels,[{type:'ambient',intensity:0}]);
       const area={away,toward,continued,screened,whole,ends,coveredStrip,clear,shaded,mapped,recolored,beforeStop,afterStop,extinguished};
+      // No water, no lamps. The only light comes through the open sides.
+      const data=new Float32Array(32);
+      for(let i=0;i<data.length;i+=4)data.set([4,2,1,1],i);
+      const windowMap=scene.background=new T.DataTexture(data,4,2,T.RGBAFormat,T.FloatType);
+      windowMap.mapping=T.EquirectangularReflectionMapping;
+      windowMap.needsUpdate=true;
+      const daylight=async env=>(await illuminate([floor,wall],[{type:'ambient',intensity:0}],env)).slice(0,3);
+      area.daylight=await daylight();
+      const env={map:{source:windowMap},intensity:0.5,rotation:[1,0,0,0,1,0,0,0,1]};
+      area.dim=await daylight(env);
+      area.separate=await daylight({...env,map:{source:new T.Texture()}});
+      // Compare equal sample counts after a real lighting change. Merely
+      // switching owners for identical lighting must preserve accumulation.
+      area.auto=await daylight({...env,map:{autoIblSource:'scene.background'}});
+      const beforeReuse=owner.diagnostics.samples;
+      await daylight(env);
+      area.reused=owner.diagnostics.samples>beforeReuse;
+      scene.background=null;
+      area.night=await daylight();
       buffer.destroy();
       // A triangle above a negatively scaled floor reflects at its center.
       // Only a partition on the real half of the path should hide it.
@@ -632,11 +659,14 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
         enc.copyTextureToBuffer({texture,origin:[256,256]}, {buffer:read,bytesPerRow:256},[1,1]);
         device.queue.submit([enc.finish()]);
         await read.mapAsync(GPUMapMode.READ);
-        const alpha=new Uint16Array(read.getMappedRange())[3];
+        const pixel=new Uint16Array(read.getMappedRange());
+        const alpha=pixel[3];
+        mirrorRed=pixel[0];
         read.unmap();
         const stats=reflected.diagnostics.mirror;
         return [alpha,stats.frames,stats.shadowFrames,stats.shadowDraws,stats.fixedFrames];
       }
+      let mirrorRed;
       const mirror=[await reflection(0),await reflection(0),await reflection(0.00001),await reflection(-0.00001)];
       scene.add(barrier);
       mirror.push(await reflection(0));
@@ -653,6 +683,14 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
         device.queue.submit([enc.finish()]);
         cohort.push(reflected.diagnostics.mirror);
       }
+      prop.position.set(0,0,0);
+      prop.updateMatrixWorld();
+      await reflection(0);
+      area.diffuseRed=mirrorRed;
+      prop.material.metalness=1;
+      await reflection(0);
+      area.metalRed=mirrorRed;
+      prop.material.metalness=0;
       const pool=new T.Mesh(new T.PlaneGeometry(6,6),new T.MeshStandardMaterial({transparent:true,opacity:0.4}));
       pool.name='Water';
       pool.rotation.x=-Math.PI/2;
@@ -716,6 +754,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
             let oblique=surface_light(on.hit.id,vec3f(0,2,-2),-dir,normalize(vec3f(1,0,0.1)),vec3f(1),0,0.05,vec3f(0.04),vec3f(0),1);
             samples[4]=vec4f(a,pane_opacity,normal.x,oblique.x);
             samples[5]=room.sky;
+            samples[8]=vec4f(sky_reflection(vec3f(1,0,0),0.1),room.exterior[2].w);
             return;
           }
           let id=i32(room.optics.x)-1;
@@ -800,8 +839,8 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       const pipeline=await device.createComputePipelineAsync({layout:'auto',compute:{module,entryPoint:'probe'}});
       const group=device.createBindGroup({layout:pipeline.getBindGroupLayout(0),
         entries:[{binding:0,resource:{buffer:out}},...wetBindings]});
-      async function underwater(propZ,blockX,blockY,time=3,eye=[0,0.5,2],tint=[1,1,1,1],projection){
-        wet.update(scene.children,[sun],eye,null,time,null,scene,new T.Matrix4());
+      async function underwater(propZ,blockX,blockY,time=3,eye=[0,0.5,2],tint=[1,1,1,1],projection,env){
+        wet.update(scene.children,[sun],eye,null,time,null,scene,new T.Matrix4(),env);
         if(propZ!==undefined){
           if(blockX!==undefined){
             prop.rotation.x=-Math.PI/2;
@@ -918,6 +957,9 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       scene.add(glass,strip);
       scene.updateMatrixWorld();
       const skyProbe=await underwater();
+      const fromEnvironment=env=>underwater(undefined,undefined,undefined,3,undefined,undefined,undefined,env);
+      area.rotated=(await fromEnvironment({map:{source:pano},intensity:2,
+        rotation:[0,0,1,0,1,0,-1,0,0]})).slice(0,4);
       const skyRays=skyProbe.slice(0,20).concat(skyProbe.slice(24,26));
       const fill=skyProbe.slice(20,23);
       sky.fill(0);
@@ -938,6 +980,37 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       strip.position.x=1.5;
       scene.updateMatrixWorld();
       area.tilt=(await underwater()).slice(28,31);
+      const raw=new Uint16Array(8*4*4+4).subarray(4);
+      for(let i=0;i<32;i++){
+        raw.set(i>=24?[0,0,0x4000,0x3c00]:i%8===0?[0x4800,0,0,0x3c00]:
+          i%8===7?[0,0x4000,0,0x3c00]:[0x4400,0,0,0x3c00],i*4);
+      }
+      const hdr=scene.background=new T.DataTexture(raw,8,4,T.RGBAFormat,T.HalfFloatType);
+      hdr.mapping=T.EquirectangularReflectionMapping;
+      hdr.needsUpdate=true;
+      scene.backgroundIntensity=1.5;
+      scene.backgroundRotation.set(0,0,0);
+      area.hdr=(await underwater()).slice(0,12);
+      raw.fill(0);
+      area.cpuOnly=(await underwater()).slice(0,12);
+      hdr.needsUpdate=true;
+      area.replaced=(await underwater()).slice(0,4);
+      data.fill(0);
+      for(let i=0;i<16;i+=4)data.set([12,4,-1,1],i);
+      windowMap.flipY=true;
+      windowMap.needsUpdate=true;
+      scene.background=windowMap;
+      area.north=(await underwater()).slice(8,12);
+      // The central pair of texels is bright red against black. A glossy
+      // ray at the same angle integrates one bright sample per four.
+      const stripe=new Float32Array(512*256*4);
+      for(let i=0;i<256;i++)for(const x of [255,256])stripe[4*(i*512+x)]=8;
+      const stripeMap=scene.background=new T.DataTexture(stripe,512,256,T.RGBAFormat,T.FloatType);
+      stripeMap.mapping=T.EquirectangularReflectionMapping;
+      stripeMap.needsUpdate=true;
+      const spec=await fromEnvironment({...env,map:{source:stripeMap}});
+      area.lobes=[spec[0],spec[32],spec[35]];
+      area.unshared=(await underwater())[35];
       out.destroy();
       for(const r of [...resources,read,vbo])r.destroy();
       return {lit,off,blocked,settled,moved,turn,edit,split,red,blue,stale,green,dark,transmitted,mirror,shafts,filtered,cohort,area,refraction,
@@ -947,6 +1020,20 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
     console.log(JSON.stringify({adapter:chrome.adapterInfo,...result}));
     const {lit,off,blocked,settled,moved,turn,edit}=result;
     assert.deepEqual(result.uncapturedErrors,[]);
+    const a=result.area;
+    assert.deepEqual(a.hdr,[6,0,0,1,6,1.5,0,1,0,0,3,1]);
+    assert.deepEqual(a.cpuOnly,a.hdr);
+    assert.deepEqual(a.replaced,[0,0,0,1]);
+    assert.deepEqual(a.north,[18,6,0,1]);
+    assert.ok(a.daylight[0]>1);
+    assert.deepEqual(a.dim,a.daylight.map(v=>v*0.5));
+    assert.deepEqual(a.auto,a.dim);
+    assert.ok(a.reused);
+    assert.deepEqual(a.lobes,[4,1,1]);
+    assert.equal(a.unshared,0);
+    assert.deepEqual(a.separate,[0,0,0]);
+    assert.deepEqual(a.night,a.separate);
+    assert.notEqual(a.diffuseRed,a.metalRed);
     assert.ok(Math.abs(result.skyRays[0]-0.216)<0.003);
     assert.deepEqual(result.skyRays.slice(4,12),[0.5,0.5,0,1,0,0,1,1]);
     const [center,halo,miss,distance,normalAlpha,obliqueAlpha]=result.skyRays.slice(12);
@@ -958,6 +1045,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
     assert.ok(Math.abs(normalAlpha-0.28)<0.001 && obliqueAlpha>0.6);
     assert.ok(result.skyRays.every(Number.isFinite));
     assert.deepEqual(result.rotated,[0,2,0,1]);
+    assert.deepEqual(a.rotated,result.rotated);
     assert.deepEqual(result.published,[0,0,0,1]);
     assert.notDeepEqual(result.removed,result.published);
     const {away,toward,continued,screened,recolored,beforeStop,afterStop,extinguished}=result.area;

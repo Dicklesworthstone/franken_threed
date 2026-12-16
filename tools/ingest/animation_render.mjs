@@ -848,6 +848,10 @@ function surfaceShader(
   const studio = visualQuality?.forwardStudio === true && threeLights && !toon && !matcap && !depthOnly && !mrtActive;
   const shadowedKey = studio && shadowed && !spotShadows;
   const roomLighting = lit && studio && visualQuality.surfaceLight;
+  // A shared panorama arrives through the room's windows. Sampling the
+  // full sphere again here would light closed walls from the outside.
+  const environmentGate = mrtDeferredEligible ? "!defer_indirect" :
+    roomLighting ? "room.state.w < 1.0 || room.exterior[2].w == 0.0" + (sourceCoat ? " || specular_lobe" : "") : "";
   const deriveFinish = lit && studio && !phong && !coated && (mapMask & 1) && !(mapMask & (2 | 4 | 256 | (1 << 12)));
   const mipVariance = lit && studio && normalMapped && useKaplanyanAA;
   // Independent PBR/specular maps must fit with coating/opacity maps, fog and
@@ -968,7 +972,8 @@ ${matcap ? "" : `fn illuminate(base: vec3<f32>, position: vec3<f32>, normal: vec
   let nv = max(dot(normal, view), 0.0);${threeLights || useMultiScatterDirect ? `
   let dfg = f3d_dfg(roughness, clamp(dot(normal, view), 0.0, 1.0));
   let dfg_ess = dfg.x + dfg.y;` : ""}
-  var result = emission;${environmentCode ? (mrtDeferredEligible ? "\n  if (!defer_indirect) { result += environment_lighting(base, normal, view, metallic, roughness, draw_info.options.z == 2.0" + (sourcePhysical ? ", specular_color, specular_f90" : "") + ")" + (ambientOcclusion ? " * occlusion" : "") + "; }" : "\n  result += environment_lighting(base, normal, view, metallic, roughness, draw_info.options.z == 2.0" + (sourcePhysical ? ", specular_color, specular_f90" : "") + ")" + (ambientOcclusion ? " * occlusion" : "") + ";") : ""}
+  var result = emission;${environmentCode ? `
+  ${environmentGate ? "if (" + environmentGate + ") { " : ""}result += environment_lighting(base, normal, view, metallic, roughness, draw_info.options.z == 2.0${sourcePhysical ? ", specular_color, specular_f90" : ""})${ambientOcclusion ? " * occlusion" : ""};${environmentGate ? " }" : ""}` : ""}
   ${shadowedKey ? "var studio_key = vec3f(1.0);" : ""}
   ${compact ? `let cell = forward_cell(position);
   for (var k = 0u; k < cell.count; k++) {

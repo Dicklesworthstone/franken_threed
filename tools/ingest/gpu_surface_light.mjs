@@ -5,7 +5,8 @@ const LIMIT = 32, LIT_LIMIT = 48, TILE = 16, RAYS = 8, GRID = 4;
 const MAP_WORDS=128*128+16*16, MAP_BYTES=4*MAP_WORDS;
 const PATCHES=12;
 const SUN_GRID=256, SUN_BYTES=SUN_GRID*SUN_GRID*8;
-const SKY_BASE=512, SKY_DETAIL=2048;
+const SKY_BASE=512, SKY_DETAIL=2048, SKY_ROUGH=128;
+const skySize=w=>(w*w+SKY_ROUGH*SKY_ROUGH)/2;
 const WATER_GRID=192, ATLAS=512;
 const VIEW_WORDS=4+16; // eye and reflection view-projection
 const MIRROR_SCALE=0.92; // leave space around the frustum for wave displacement
@@ -44,7 +45,7 @@ struct Room {
   drift: array<vec2f,${WAKES}>, // horizontal velocities in the same coordinates per second
   boxCount: vec4f, // x = count, y = incomplete refraction, z = submerged draws, w = pool shelter
   boxes: array<ContactBox,${BOX_LIMIT}>,
-  exterior: array<vec4f,3>, // inverse background rotation, enabled and intensity
+  exterior: array<vec4f,3>, // inverse rotation, w = encoding, intensity, replaces IBL
   panorama: array<u32,ROOM_SKY_WORDS>,
   // Projected, tinted intervals. One dummy entry for rooms without glazing.
   columns: array<vec2u>,
@@ -52,7 +53,29 @@ struct Room {
 fn projected_mirror() -> bool {
   return any(vec3f(room.mirrorClip[0].w,room.mirrorClip[1].w,room.mirrorClip[2].w)!=vec3f(0));
 }
-fn outdoor_light(d:vec3f) -> vec3f {
+fn sky_texel(i:u32) -> vec3f {
+  let bits=room.panorama[i];
+  if(room.exterior[0].w==2.0){
+    // RGB9E5 has one exponent per texel. Decode before interpolation.
+    let m=vec3u(bits,bits>>9u,bits>>18u)&vec3u(511u);
+    return vec3f(m)*exp2(f32(bits>>27u)-24.0);
+  }
+  return unpack4x8unorm(bits).rgb;
+}
+fn sky_level(uv:vec2f,width:i32,start:u32) -> vec3f {
+  let height=width/2;
+  let xy=uv*vec2f(f32(width),f32(height))-0.5;
+  let base=vec2i(floor(xy));
+  let x0=u32((base.x+width)%width);
+  let x1=(x0+1u)%u32(width);
+  let y0=start+u32(clamp(base.y,0,height-1)*width);
+  let y1=start+u32(clamp(base.y+1,0,height-1)*width);
+  let f=fract(xy);
+  let a=mix(sky_texel(y0+x0),sky_texel(y0+x1),f.x);
+  let b=mix(sky_texel(y1+x0),sky_texel(y1+x1),f.x);
+  return mix(a,b,f.y);
+}
+fn sky_reflection(d:vec3f,cone:f32) -> vec3f {
   if(ROOM_SKY_WORDS<=4u || room.exterior[0].w==0.0){
     return room.sky.rgb*(0.38+0.62*max(0.0,d.y));
   }
@@ -62,16 +85,19 @@ fn outdoor_light(d:vec3f) -> vec3f {
   var u=0.5;
   if(any(r.xz!=vec2f(0))){u+=atan2(r.z,r.x)*0.159154943;}
   let v=0.5+asin(clamp(r.y,-1.0,1.0))*0.318309886;
-  let xy=vec2f(u,v)*vec2f(f32(SKY_WIDTH),f32(SKY_HEIGHT))-0.5;
-  let base=vec2i(floor(xy));
-  let x0=u32((base.x+SKY_WIDTH)%SKY_WIDTH);
-  let x1=(x0+1u)%u32(SKY_WIDTH);
-  let y0=u32(clamp(base.y,0,SKY_HEIGHT-1)*SKY_WIDTH);
-  let y1=u32(clamp(base.y+1,0,SKY_HEIGHT-1)*SKY_WIDTH);
-  let f=fract(xy);
-  let a=mix(unpack4x8unorm(room.panorama[y0+x0]),unpack4x8unorm(room.panorama[y0+x1]),f.x);
-  let b=mix(unpack4x8unorm(room.panorama[y1+x0]),unpack4x8unorm(room.panorama[y1+x1]),f.x);
-  return mix(a.rgb,b.rgb,f.y)*room.exterior[1].w;
+  let uv=vec2f(u,v);
+  // A cone's diameter in radians covers 2*cone*width/(2*pi) texels.
+  // Bilinear reconstruction broadens the coarse texel to a tent.
+  let blend=smoothstep(3.14159265/f32(SKY_WIDTH),4.71238898/f32(SKY_ROUGH),cone);
+  var radiance=vec3f(0);
+  if(blend<1.0){radiance=sky_level(uv,SKY_WIDTH,0u);}
+  if(blend>0.0){
+    radiance=mix(radiance,sky_level(uv,SKY_ROUGH,u32(SKY_WIDTH*SKY_WIDTH/2)),blend);
+  }
+  return radiance*room.exterior[1].w;
+}
+fn outdoor_light(d:vec3f) -> vec3f {
+  return sky_reflection(d,0.0);
 }
 fn sun_frame() -> mat3x3f {
   let w=room.sun.xyz;
@@ -1416,7 +1442,7 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
   if(blur<1.0){
     let h=reflection.hit;
     var incoming=vec3f(0);
-    if(h.id<0){incoming=outdoor_light(d);}
+    if(h.id<0){incoming=sky_reflection(d,cone);}
     if(h.id>=0){
       let p=room.panels[h.id];
       let hn=faceForward(p.n.xyz,d,p.n.xyz);
@@ -1443,7 +1469,7 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
         let radiance=emission*select(vec3f(1),texel.rgb,p.emission.w==1.0)+p.color.rgb*texel.rgb*(bounce
           +(surface_sun(q,hn)+lamp_flux(q,hn))*0.31830989);
         if(p.color.w>0.0){
-          incoming=outdoor_light(d);
+          incoming=sky_reflection(d,cone);
           incoming=mix(incoming,radiance*(1.0-p.color.w)+incoming*p.color.rgb*texel.rgb*p.color.w,texel.a);
         }else{incoming=radiance;}
         if(id<0){
@@ -1554,9 +1580,8 @@ const reflectionShader = water => /* wgsl */ `
 ${common}
 ${water?poolSun:""}
 struct Vertex { @builtin(position) clip:vec4f, @location(0) x:vec3f, @location(1) color:vec4f }
-${water?`
-// Reuse room geometry for metallic fittings in the two secondary views.
-// Diffuse-only capture turns sunlit steel into a white stripe at the seam.
+// Retain the reflected lobe on metals in every secondary view. A floor
+// should show the same metal and window as a water surface in its place.
 fn prop_light(in:Vertex,n:vec3f,view:vec3f,diffuse:vec3f) -> vec3f {
   if(in.color.w<=0.0){return in.color.rgb*diffuse;}
   let d=reflect(-view,n);
@@ -1571,11 +1596,14 @@ fn prop_light(in:Vertex,n:vec3f,view:vec3f,diffuse:vec3f) -> vec3f {
       let normal=faceForward(panel.n.xyz,d,panel.n.xyz);
       let flux=0.14*room.sky.rgb+0.31830989*direct_sun(point,normal);
       let base=panel.color.rgb*panel_level(panel,h.uv,true).rgb;
-      gloss=panel.emission.rgb+base*mix(flux,gloss,panel.color.w);
+      let back=dot(normal,panel.n.xyz)<0.0 && panel.emission.w==2.0;
+      let emission=select(panel.emission.rgb,vec3f(0),back);
+      gloss=emission+base*mix(flux,gloss,panel.color.w);
     }
   }
   return in.color.rgb*mix(diffuse,gloss,in.color.w);
 }
+${water?`
 // Solve for the intersection of the refracted sightline with a flat
 // interface. The air/water slope ratio depends on the distance from the
 // eye to that intersection. Three fixed iterations keep the waterline fixed.
@@ -1653,18 +1681,18 @@ fn prop_light(in:Vertex,n:vec3f,view:vec3f,diffuse:vec3f) -> vec3f {
   let n=faceForward(normal,ray,normal);
   let direct=direct_sun(in.x,n)+lamp_flux(in.x,n);
   let flux=room.sky.rgb*(0.21+0.16*n.y)+direct*0.31830989;
+  let view=-normalize(ray);
+  var color=prop_light(in,n,view,flux);
   ${water?`if(p.n.w<0.0){
-    let view=-normalize(ray);
-    var color=prop_light(in,n,view,flux);
     // A dark dielectric still reflects the bright sky at the rim. Use
     // the broad environment lobe without tracing a second glossy path.
     let rim=pow(1.0-saturate(dot(n,view)),5.0);
-    let fill=(0.04+0.18*rim)*(1.0-in.color.w)*room.exterior[0].w;
+    let fill=(0.04+0.18*rim)*(1.0-in.color.w)*min(room.exterior[0].w,1.0);
     color=mix(color,room.sky.rgb*(0.28+0.22*n.y),fill);
     return vec4f(color*transmission,1.0-0.5*fraction);
   }`:""}
   let proximity=exp(-abs(height)/max(room.state.z,room.bounds.w*0.04));
-  return vec4f(in.color.rgb*flux*transmission,0.5+0.5*proximity);
+  return vec4f(color*transmission,0.5+0.5*proximity);
 }
 `;
 
@@ -1735,7 +1763,7 @@ function createPropViews(device,glossy,shadows,layoutCode,baseBytes,water) {
     Object.assign(row,{object,vertex,indices,key,offset,stride:layout.arrayStride,first:cmd.first,count:cmd.count,under,
       format:cmd.indexFormat,av,iv});
     words.set(rgba,start+16);
-    words[start+19]=water?(object.material.metalness??0):0;
+    words[start+19]=object.material.metalness??0;
     draws++;
     vertices+=cmd.count;
     return true;
@@ -1961,24 +1989,108 @@ function imageSource(texture,targetWidth,targetHeight) {
 }
 
 function panoramaSource(tex) {
-  // EquirectangularReflectionMapping, UnsignedByteType, RGBAFormat.
-  return tex?.isTexture && tex.mapping===303 && tex.type===1009 && tex.format===1023 &&
-    !tex.isRenderTargetTexture && !tex.isVideoTexture && !tex.isCubeTexture && !tex.isCompressedTexture && tex.image;
+  // r186 EquirectangularReflectionMapping, RGBAFormat. Only published,
+  // CPU-backed linear HDR data can enter the packed radiance path.
+  if(!tex?.isTexture || tex.mapping!==303 || tex.format!==1023 || tex.isRenderTargetTexture ||
+      tex.isVideoTexture || tex.isCubeTexture || tex.isCompressedTexture)return null;
+  const image=tex.image;
+  if(tex.type===1009)return image;
+  if(!tex.isDataTexture || !image || (tex.colorSpace!=='' && tex.colorSpace!=='srgb-linear') ||
+      !Number.isSafeInteger(image.height) || image.height<1 || image.width!==image.height*2 ||
+      image.data?.length!==image.width*image.height*4)return null;
+  return (tex.type===1015 && image.data instanceof Float32Array) ||
+    (tex.type===1016 && image.data instanceof Uint16Array)?image:null;
+}
+
+// Linear RGB9E5 covers HDR glass and sun highlights in the same four
+// bytes as an LDR sky. Round up the exponent on a mantissa carry.
+function packRadiance(r,g,b) {
+  const peak=Math.max(r,g,b);
+  if(peak===0)return 0;
+  let e=Math.max(0,Math.floor(Math.log2(peak))+16);
+  let scale=2**(24-e);
+  if(peak*scale>=511.5){e++;scale*=0.5;}
+  return (e<<27)|(Math.round(b*scale)<<18)|(Math.round(g*scale)<<9)|Math.round(r*scale);
+}
+
+// One prefiltered level for glossy rays. Average linear radiance before
+// packing and leave sharp rays, diffuse transport and the backdrop alone.
+function finishSky(pixels,w,low,hdr) {
+  const scale=(SKY_ROUGH/w)**2;
+  for(let i=0,j=w*w/2;i<low.length;i+=3,j++){
+    const r=low[i]*scale,g=low[i+1]*scale,b=low[i+2]*scale;
+    pixels[j]=hdr?packRadiance(r,g,b):Math.round(r)|(Math.round(g)<<8)|(Math.round(b)<<16);
+  }
+}
+
+function hdrPanorama(texture,w,h) {
+  const {data:source,width,height}=texture.image;
+  // Half-float input is a Uint16Array, including on engines without
+  // Float16Array. Decode its actual subview, never the entire backing store.
+  const data=texture.type===1016 && typeof Float16Array==='function'?
+    new Float16Array(source.buffer,source.byteOffset,source.length):source;
+  const half=data instanceof Uint16Array;
+  const pixels=new Uint32Array(skySize(w));
+  const low=new Float32Array(SKY_ROUGH*SKY_ROUGH/2*3);
+  const block=w/SKY_ROUGH;
+  const mean=[0,0,0];
+  const nx=Math.max(1,Math.min(4,Math.floor(width/w)));
+  const ny=Math.max(1,Math.min(4,Math.floor(height/h)));
+  const weight=1/(nx*ny);
+  const rgb=[0,0,0];
+  let total=0;
+  for(let y=0;y<h;y++){
+    const row=texture.flipY?h-y-1:y;
+    const area=Math.sin(Math.PI*(y+0.5)/h);
+    total+=area*w;
+    for(let x=0;x<w;x++){
+      rgb.fill(0);
+      for(let j=0;j<ny;j++)for(let i=0;i<nx;i++){
+        const u=Math.floor((x+(i+0.5)/nx)*width/w);
+        const v=Math.floor((row+(j+0.5)/ny)*height/h);
+        const src=4*(v*width+u);
+        for(let k=0;k<3;k++){
+          let a=data[src+k];
+          if(half){
+            const exp=(a>>10)&31;
+            if(exp===31)return null;
+            a=(a&32768)?0:exp===0?a*2**-24:(1024+(a&1023))*2**(exp-25);
+          }else if(!Number.isFinite(a)){return null;}
+          rgb[k]+=Math.max(0,Math.min(65408,a))*weight;
+        }
+      }
+      pixels[y*w+x]=packRadiance(rgb[0],rgb[1],rgb[2]);
+      const dst=3*(Math.floor(y/block)*SKY_ROUGH+Math.floor(x/block));
+      for(let k=0;k<3;k++){
+        mean[k]+=area*rgb[k];
+        low[dst+k]+=rgb[k];
+      }
+    }
+  }
+  finishSky(pixels,w,low,true);
+  return {pixels,mean:mean.map(c=>c/total),hdr:true};
 }
 
 function panoramaPixels(texture,w) {
   const h=w/2;
+  if(texture.type!==1009)return hdrPanorama(texture,w,h);
   const source=imageSource(texture,w,h);
   if(!source)return null;
   const {data,width,height}=source;
-  const out=new Uint8Array(4*w*h);
+  const out=new Uint8Array(4*skySize(w));
+  const low=new Float32Array(SKY_ROUGH*SKY_ROUGH/2*3);
+  const block=w/SKY_ROUGH;
   const srgb=texture.colorSpace==='srgb';
   for(let y=0;y<h;y++){
     const j=Math.floor((texture.flipY?h-y-0.5:y+0.5)*height/h);
     for(let x=0;x<w;x++){
       const src=(j*width+Math.floor((x+0.5)*width/w))*4;
       const dst=4*(y*w+x);
-      for(let k=0;k<3;k++)out[dst+k]=srgb?Math.round(linearByte[data[src+k]]):data[src+k];
+      const cell=3*(Math.floor(y/block)*SKY_ROUGH+Math.floor(x/block));
+      for(let k=0;k<3;k++){
+        out[dst+k]=srgb?Math.round(linearByte[data[src+k]]):data[src+k];
+        low[cell+k]+=out[dst+k];
+      }
     }
   }
   // Solid-angle mean for secondary views and in-scattering. The panorama
@@ -1993,6 +2105,7 @@ function panoramaPixels(texture,w) {
       weight+=area;
     }
   }
+  finishSky(new Uint32Array(out.buffer),w,low,false);
   return {pixels:out,mean:mean.map(c=>c/(255*weight))};
 }
 
@@ -2207,9 +2320,10 @@ export function roomCandidate(root,background=root.background) {
     if(charts.length===1 && !obj.material.transparent && obj.material.roughness<0.4)glossy=true;
     if(charts.length===1 && waterMaterial(obj))water=true;
   });
-  const image=water && panoramaSource(background);
+  const image=panoramaSource(background);
   const detail=image?.width>=SKY_DETAIL && image.height>=SKY_DETAIL/2;
   return count>=2 && ordinary<=LIMIT && faces<=LIT_LIMIT ? {glossy:glossy||water,
+    ...(image && !water?{panorama:true}:{}),
     ...(maps.size>4?{mapCount:maps.size}:{}),
     ...(detail?{detailedSky:true}:{}),
     ...(faces>LIMIT?{large:true}:{}),...(glazing?{glazing}: {}),
@@ -2336,7 +2450,7 @@ function poolShelter(words,at,count) {
 
 // One resident buffer per participating scene. A settled, camera-only frame
 // neither dispatches the baker nor uploads the lightmaps.
-export function createSurfaceLight(device,{glossy=false,glazing=false,water=false,propShadows=false,large=false,detailedSky=false,mapCount=4}={}) {
+export function createSurfaceLight(device,{glossy=false,glazing=false,water=false,panorama=false,propShadows=false,large=false,detailedSky=false,mapCount=4}={}) {
   glossy ||= water;
   glazing ||= water;
   // Use the larger layout only for rooms with many emitting faces. Shader
@@ -2350,10 +2464,10 @@ export function createSurfaceLight(device,{glossy=false,glazing=false,water=fals
   const IMAGE_OFFSET=baseBytes+(VIEW_WORDS+32*20)*4;
   const BYTES=IMAGE_OFFSET+mapCapacity*MAP_BYTES+PATCHES*48+GRID**3*12*16+cells*32;
   const skyWidth=detailedSky?SKY_DETAIL:SKY_BASE;
-  const skyWords=water?skyWidth*skyWidth/2:4;
+  const skyWords=water || panorama?skySize(skyWidth):4;
   const layoutCode=`const ROOM_PANELS=${capacity}u; const ROOM_CELLS=${cells}u; const ROOM_SKY_WORDS=${skyWords}u;
 const ROOM_IMAGE_WORDS=${mapCapacity*MAP_WORDS}u;
-const SKY_WIDTH=${skyWidth}i; const SKY_HEIGHT=SKY_WIDTH/2;\n`;
+const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
   const mirror=glossy||propShadows?createPropViews(device,glossy,propShadows,layoutCode,baseBytes,water):null;
   const optics=new Float32Array(4+6*WAKES), uploaded=optics.slice();
   const boxOffset=BYTES+optics.byteLength;
@@ -2483,13 +2597,20 @@ const SKY_WIDTH=${skyWidth}i; const SKY_HEIGHT=SKY_WIDTH/2;\n`;
   // last published pixels across camera cuts and texture switches.
   const skies=new WeakMap();
   let skyRecord=null,skyUpload=false,transformUpload=false;
-  function updateExterior(background,matrix) {
+  function updateExterior(background,matrix,environment) {
     const tex=background?.background;
+    const map=environment?.map;
+    const shared=!!tex && (map?.source===tex || map?.autoIblSource==='scene.background');
+    const authored=map && !map.autoIblSource || background?.environment;
     let record=null;
-    if(panoramaSource(tex)){
+    // A separately authored IBL remains in charge of a dry room. When
+    // both use the same sky, its lighting controls may differ from the
+    // visible backdrop (e.g. a dim backdrop behind a bright window).
+    if((!authored || shared || water) && panoramaSource(tex) && tex.version>0 &&
+        tex.source?.dataReady!==false && !tex.updateRanges?.length && !tex.premultiplyAlpha){
       record=skies.get(tex);
-      if(!record || record.version!==tex.version){
-        record={version:tex.version,...panoramaPixels(tex,skyWidth)};
+      if(!record || record.version!==tex.version || record.sourceVersion!==tex.source?.version){
+        record={version:tex.version,sourceVersion:tex.source?.version,...panoramaPixels(tex,skyWidth)};
         skies.set(tex,record);
       }
     }
@@ -2498,24 +2619,26 @@ const SKY_WIDTH=${skyWidth}i; const SKY_HEIGHT=SKY_WIDTH/2;\n`;
       skyRecord=record;
       skyUpload=!!record;
       transformUpload=true;
-      exterior[3]=Number(!!record);
+      exterior[3]=record?.hdr?2:Number(!!record);
     }
+    const replace=Number(!!record && (shared || !!map?.autoIblSource));
+    if(exterior[11]!==replace){exterior[11]=replace;transformUpload=true;}
     if(record){
       const rot=background.backgroundRotation;
-      const e=rot?.isEuler?matrix.makeRotationFromEuler(rot).elements:matrix.identity().elements;
-      const intensity=background.backgroundIntensity;
+      const e=shared?environment.rotation:(rot?.isEuler?matrix.makeRotationFromEuler(rot):matrix.identity()).elements;
+      const intensity=shared?environment.intensity:background.backgroundIntensity;
       const gain=Number.isFinite(intensity)&&intensity>=0?Math.fround(intensity):1;
       if(exterior[7]!==gain){exterior[7]=gain;transformUpload=true;}
       for(let i=0;i<11;i++){
         if(i===3 || i===7)continue;
-        const value=Math.fround(e[i]);
+        const value=Math.fround(shared?e[3*(i%4)+(i>>2)]:e[i]);
         if(value!==exterior[i]){exterior[i]=value;transformUpload=true;}
       }
     }
     if(transformUpload)dirty=true;
   }
-  function update(meshes,lights,eye,point,time,roomPanels,background,matrix) {
-    if(water)updateExterior(background,matrix);
+  function update(meshes,lights,eye,point,time,roomPanels,background,matrix,environment) {
+    if(water || panorama)updateExterior(background,matrix,environment);
     waterDrawn=false;
     boxes[0]=boxes[1]=boxes[2]=0;
     next.fill(0);

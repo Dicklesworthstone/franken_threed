@@ -1082,7 +1082,8 @@ export async function createGpuThreeScene(device,scene,{
     if(!background?.isTexture)return null;
     // Reuse the filtered radiance pyramid as a defocused backdrop. The
     // object still samples the full authored range for its reflections.
-    const backdrop=renderOptions.visualQuality?.forwardStudio && background===sourceEnvironment() &&
+    // In rooms the window view has to line up with the reflected exterior.
+    const backdrop=renderOptions.visualQuality?.forwardStudio && !surfaceLight && background===sourceEnvironment() &&
       background.mapping===three.EquirectangularReflectionMapping;
     const blur=backdrop?Math.max(0.25,scene.backgroundBlurriness):scene.backgroundBlurriness;
     if(background.isF3DSceneEnvironment===true||background.isF3DPMREMSource===true){
@@ -2526,7 +2527,7 @@ export async function createGpuThreeScene(device,scene,{
       if(lighting.lights.length>fixedLightCapacity)fail('LIMIT','Visible source lights exceed the renderer capacity');
       if(surfaceLight && phase!=='transparent')
         surfaceLight.update(probeGiObjects,lighting.lights,lighting.cameraPosition,programPoint,undefined,
-          passNodeFrame?.roomPanels,backgroundScene(),bgRotation??=new three.Matrix4());
+          passNodeFrame?.roomPanels,backgroundScene(),bgRotation??=new three.Matrix4(),environmentFrame);
       if(emitters){
         const selected=lighting.fixtures=fixtures.select(emitters,lighting.lights,fixedLightCapacity);
         if(surfaceLight && selected.length){
