@@ -298,10 +298,19 @@ for(const sampleCount of [1,4]) test(`automatic forward output samples ${sampleC
   const payload=new Float32Array(multi.buffer,multi.byteOffset+multi.byteLength-size,size/4);
   assert.deepEqual([...payload.slice(0,41)],[-2,.5,.125,.25,0,...pair]);
   assert.ok(payload.slice(41).every(x=>x===0));
+  const contactSky=new Float32Array([1,0,0,.1,0,1,0,.5,0,.6,-.8,.65,.4,.55,.7,1,0,0,-2,.3,1,2,6,8]);
+  f.source.bridge.lastRenderMetadata={contactSky};
+  owner.render({camera});
+  assert.equal(owner.diagnostics.renderer.daylightSky,true);
+  assert.equal(owner.diagnostics.renderer.studioSweep,false);
+  const sky=f.calls.writes.at(-1).bytes;
+  assert.deepEqual([...new Float32Array(sky.buffer,sky.byteOffset+sky.byteLength-size,29)],
+    [2,.5,.125,.25,0,...contactSky]);
   owner.render({camera:{isOrthographicCamera:true}});
   const reset=f.calls.writes.at(-1).bytes;
   assert.ok(new Float32Array(reset.buffer,reset.byteOffset+reset.byteLength-size,size/4).every(x=>x===0));
   assert.equal(owner.diagnostics.renderer.contactActive,false);
+  assert.equal(owner.diagnostics.renderer.daylightSky,false);
   assert.equal(owner.diagnostics.renderer.studioSweep,false);
   assert.equal(owner.diagnostics.renderer.sensorGlare,false);
   assert.equal(depth(),first);

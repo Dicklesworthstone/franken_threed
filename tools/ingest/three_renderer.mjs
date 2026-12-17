@@ -563,8 +563,8 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
                   ...(forwardStudio ? {fixtures: {capture:createFixtureCapture(),select:selectFixtures}} : {}),
                   // WebGL allocates an alpha-capable context even for opaque
                   // displays. Respect the app's alpha request and the live clear.
-                  ...(forwardStudio && !room && resolvedVisualStaging === 'full' && !owner.alpha
-                    ? {studioFootprint:createStudioFootprint()} : {}),
+                  ...(forwardStudio && resolvedVisualStaging === 'full' && !owner.alpha
+                    ? {daylightSky: !room?.water, ...(!room ? {studioFootprint:createStudioFootprint()} : {})} : {}),
                   ...(room ? {surfaceLight: createSurfaceLight(device,room)} : {}),
                   pennerSss: !forwardStudio,
                   internalReversedZ: owner._internalReversedZ === true && destination === owner && !passOptions?.backgroundState?.nativeSceneProfile && !(passOptions?.nodeFrame?.draws?.length > 0),
@@ -3200,6 +3200,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
               this.info.f3d.visualPreset.aoMode = sessDiag.contactActive ? 'surface-contact' : 'none';
               this.info.f3d.visualPreset.sensorGlare = sessDiag.sensorGlare === true;
               this.info.f3d.visualPreset.studioSweep = sessDiag.studioSweep === true;
+              this.info.f3d.visualPreset.daylightSky = sessDiag.daylightSky === true;
               this.info.f3d.visualPreset.autoExposure = sessDiag.autoExposureEnabled === true;
             }
             this.info.f3d.visualPreset.renderScale = sessDiag.renderScale ?? (this._renderScale ?? resolvedRenderScale);

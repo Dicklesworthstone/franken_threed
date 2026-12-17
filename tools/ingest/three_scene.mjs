@@ -59,6 +59,73 @@ const samePassRaster=(a,b)=>a===b||!!a&&!!b&&a.writeMask===b.writeMask&&
 const rgba=(color,alpha=1)=>[color.r,color.g,color.b,alpha];
 const rgb=color=>[color.r,color.g,color.b];
 const position=object=>{const e=object.matrixWorld.elements;return [e[12],e[13],e[14]];};
+// Only infer open air from a sky-coloured clear and an above-horizon key.
+// An arbitrary backdrop or a depthless overlay must keep its authored colour.
+function daylightProjection(draws,camera,clear,lights,three){
+  const [r,g,b]=clear;
+  if(!camera.isPerspectiveCamera || camera.isArrayCamera ||
+     !(b>=.28 && b<=1 && b>=g && g>=r && r>=.23*b && g>=.54*b && b-r>=.04))return null;
+  let key,lum=0;
+  for(const light of lights){
+    if(light.type!=='directional'||light.direction[1]>=0)continue;
+    const [x,y,z]=light.color;
+    const power=(.2126*x+.7152*y+.0722*z)*light.intensity;
+    if(power>lum){key=light;lum=power;}
+  }
+  if(!key)return null;
+  const [x,y,z]=key.direction,n=-Math.hypot(x,y,z);
+  const e=camera.matrixWorld.elements;
+  if(Math.abs(Math.hypot(e[1],e[5],e[9])-1)>.001)return null;
+  // In large-unit worlds a fixed nine-unit clear zone can already be
+  // behind the nearest surface. Scale only when both clip planes agree.
+  const unit=Math.max(1,Math.min(camera.near*40,camera.far/850));
+  // The sky must survive looking upwards until every mesh is culled.
+  // Only the optional ground reflection depends on visible geometry.
+  let paving;
+  for(const d of draws){
+    const state=d.desc?.[0]?.options;
+    if(d.program||d.nodeProgram||!state?.depthWrite||!state.depthTest||!state.colorWrite)return null;
+    if(d.studioWorld&&paving!==null){
+      const plane=daylightPaving(d,e,three);
+      if(plane)paving=paving?null:plane;
+    }
+  }
+  // Camera basis rows for the world-locked sky, perspective depth numerator,
+  // colour temperature of the sun, direction and smoothly bounded radiance.
+  const payload=new Float32Array([
+    e[0],e[4],e[8],camera.near/(1-camera.near/camera.far),
+    e[1],e[5],e[9],Math.max(0,key.color[0]-key.color[2]),
+    x/n,y/n,z/n,lum/(lum+1),
+    r,g,b,1/unit,...(paving??[]),
+  ]);
+  return payload.every(Number.isFinite)?payload:null;
+}
+// A single broad, dark, satin slab can receive broken sky reflections.
+// Use resident positions and instance transforms so unuploaded CPU edits
+// cannot move the reflecting plane. Do not guess across a field of instances.
+function daylightPaving(d,eye,three){
+  const g=d.studioShape,v=d.desc[0].values;
+  if(!g.positionBounds||g.vertexCount>36||g.indexCount>36||d.group||g.drawRange.first||
+     g.drawRange.count!==(g.indexBuffer?g.indexCount:g.vertexCount)||d.object.instanceColor)return null;
+  const [r,green,b]=v.baseColor,peak=Math.max(r,green,b);
+  if(peak>.22||Math.min(r,green,b)<.56*peak)return null;
+  let e=d.studioWorld;
+  if(d.object.isInstancedMesh){
+    const inst=d.studioInstance;
+    if(inst?.instanceCount!==1)return null;
+    const mat=new Float32Array(16);
+    if(!inst.copyPrimaryFloats?.(mat))return null;
+    e=new three.Matrix4().multiplyMatrices({elements:e},{elements:mat}).elements;
+  }
+  const box=g.positionBounds(e[1],e[5],e[9]);
+  if(!box)return null;
+  const dx=Math.abs(e[0])*box.dx+Math.abs(e[4])*box.dy+Math.abs(e[8])*box.dz;
+  const dz=Math.abs(e[2])*box.dx+Math.abs(e[6])*box.dy+Math.abs(e[10])*box.dz;
+  const y=box.top+e[13]-eye[13];
+  if(!(y<-.12&&Math.min(dx,dz)>1.8&&box.top-box.bottom<.09*Math.min(dx,dz)))return null;
+  return [e[0]*box.x+e[4]*box.y+e[8]*box.z+e[12],e[2]*box.x+e[6]*box.y+e[10]*box.z+e[14],
+    y,v.roughnessFactor,eye[12],eye[14],dx,dz];
+}
 const MAPS=[['map','baseColorTexture'],['normalMap','normalTexture'],['emissiveMap','emissiveTexture'],
   ['aoMap','occlusionTexture'],['specularMap','specularTexture'],['gradientMap','gradientTexture'],['alphaMap','alphaTexture']];
 const COAT_MAPS=[['clearcoatMap','clearcoatTexture'],['clearcoatRoughnessMap','clearcoatRoughnessTexture'],
@@ -1488,6 +1555,10 @@ export async function createGpuThreeScene(device,scene,{
     const sides=poolInterface(source,object)?['double']:!promoteBimodal&&m.transparent&&m.side===three.DoubleSide&&!m.forceSinglePass?['back','front']:[['front','back','double'][m.side]];
     // Let authored normals, relief and finish maps win. Decide this from the
     // accepted material, never from a later mutation of the public mesh.
+    const paving=!!studioFootprint && shading==='metallic-roughness' && !m.isMeshPhysicalMaterial &&
+      options.alphaMode==='OPAQUE' && values.roughnessFactor>=.15 && values.roughnessFactor<=.41 &&
+      values.metallicFactor<=.08 && !values.emissiveFactor.some(x=>x>0) && !textureKey.length &&
+      !m.vertexColors && !m.bumpMap && !m.wireframe;
     let finish=0;
     if(renderOptions.visualQuality?.forwardStudio && m.isMeshStandardMaterial && m.map &&
         !m.normalMap && !m.roughnessMap && !m.metalnessMap && !m.bumpMap && !coat &&
@@ -1500,7 +1571,7 @@ export async function createGpuThreeScene(device,scene,{
       const config={...options,side};
       const structural=[epoch,shading,topology,side,config.vertexColors,config.flatShading,config.alphaMode,config.alphaTest,!!coat,
         config.depthTest,config.depthWrite,config.depthCompare,config.colorWrite,raster.key,...(hashedAlphaKind?[hashedAlphaKind]:[]),...(shadowEnabled?[m.shadowSide??null]:[]),...textureKey];
-      return {options:config,values,structural,clipped,coat,hashedAlphaKind,finish,...(fogEnabled?{receiveFog:m.fog}:{})};
+      return {options:config,values,structural,clipped,coat,hashedAlphaKind,finish,paving,...(fogEnabled?{receiveFog:m.fog}:{})};
     });
   }
   // Derived wireframe geometries share the source attributes; only the edge
@@ -3203,13 +3274,15 @@ export async function createGpuThreeScene(device,scene,{
           const gpu=geometries.get(item.geometry);
           if(!updated.has(gpu)){gpu.update({maxAdditionalBytes:Math.max(0,maxGeometryBytes-geometryBytes())});updated.add(gpu);}
           shape=bufferGeometrySnapshot(gpu,device);
-          if(studioFootprint&&!item.shadowPass&&opaque.length<=64)item.studioShape=shape;
+          if(studioFootprint&&!item.shadowPass&&(opaque.length<=64||item.desc[0].paving))item.studioShape=shape;
         }
         const instanceSource=item.bindings[0].instanceSource;
         if(instanceSource){
           const native=instances.get(instanceSource);
           if(!updated.has(native)){native.update({maxAdditionalBytes:Math.max(0,maxInstanceBytes-instanceBytes())});updated.add(native);}
-          if(item.bindings.some(e=>e.instanceSignature!==instanceAttributesSnapshot(native,device).signature))
+          const snapshot=instanceAttributesSnapshot(native,device);
+          if(item.studioShape&&item.desc[0].paving)item.studioInstance=snapshot;
+          if(item.bindings.some(e=>e.instanceSignature!==snapshot.signature))
             fail('PREPARE','Instance layout changed; call prepare() before drawing it');
         }
         if(item.bindings.some(e=>e.signature!==surfaceSignature(shape,item.desc[0].options.topology)))fail('PREPARE','Geometry layout changed; call prepare() before drawing it');
@@ -3240,6 +3313,7 @@ export async function createGpuThreeScene(device,scene,{
           // Later view callbacks may rewrite the public transform before these
           // immutable per-view draw spans reach GPU packing.
           const common={worldMatrix:programArray?worldMatrix.slice():worldMatrix,first,count};
+          if(item.studioShape&&item.desc[i].paving)item.studioWorld=worldMatrix;
           if(motionFrame&&!item.shadowPass&&!item.object.isBatchedMesh){
             const object=item.object;
             let entry=motionFrame.get(object);
@@ -3785,11 +3859,15 @@ export async function createGpuThreeScene(device,scene,{
             :hemiLights);
         if(phase==='opaque'&&transmissionPasses.length)
           opaqueTransmission={camera,sortState:options.sortState,materialFrame:options.materialFrame,backgroundState:options.backgroundState};
-        const studio=studioFootprint&&phase==='all'&&!transparentItems.length&&!backgroundOwner&&!fogFrame&&!passOverride&&
+        const allowSky=renderOptions.visualQuality?.daylightSky;
+        const plainStage=(studioFootprint||allowSky)&&phase==='all'&&!transparentItems.length&&!backgroundOwner&&!fogFrame&&!passOverride&&
           !clippingFrame?.planes.length&&!arrayViews&&clearPolicy.clearColor?.[3]===1&&
-          clearPolicy.loadOp!=='load'&&clearPolicy.depthLoadOp!=='load'
+          clearPolicy.loadOp!=='load'&&clearPolicy.depthLoadOp!=='load';
+        const studio=plainStage&&studioFootprint
           ? studioFootprint(opaque,camera,clearPolicy.clearColor,
               !lightSources.length&&!environmentEnabled&&!lighting.fixtures?.length) : null;
+        const daylight=plainStage&&allowSky&&!studio&&!passNodeFrame?.background&&!sourceBackground()&&!scene.fog
+          ? daylightProjection(opaque,camera,clearPolicy.clearColor,lighting.lights,three) : null;
         lastRenderMetadata={
           ...(motionFrame?{hasMotionDraws,
             encodeMotion:streams.size?encoder=>encodeMotionStreams(encoder,streams):null,
@@ -3817,6 +3895,7 @@ export async function createGpuThreeScene(device,scene,{
           panelLighting:surfaceLight?.panelLighting,
           contactWater:surfaceLight?.contactWater?.(camera),
           contactGround:studio?.plane??null,
+          contactSky:daylight,
           studioShadow:studio?.shadow??null,
           synthesizedShadowProbe,
           csm3Shadow,

@@ -74,7 +74,7 @@ test('forward contact light rejects depth breaks and transparent donors and trac
       const info=device.createBuffer({size:256,usage:72});
       const read=device.createBuffer({size:1024*128,usage:9});
       device.queue.writeTexture({texture:input},pixels,{bytesPerRow:1024},size);
-      const values=[],edges=[],pairs=[],shadows=[];
+      const values=[],edges=[],pairs=[],shadows=[],skies=[],roads=[];
       const mask=device.createTexture({size:[1,1],format:'rgba8unorm',usage:6});
       for(const count of [1,4]){
         const depth=device.createTexture({size,sampleCount:count,format:'depth32float',usage:20});
@@ -89,7 +89,7 @@ test('forward contact light rejects depth breaks and transparent donors and trac
             '@fragment fn scene(@builtin(position) p:vec4f'+(count===4?',@builtin(sample_index) s:u32':'')+')->@builtin(frag_depth) f32 {'+
             'let x=floor(p.x); var z=0.5; if(x<64.0){z+=0.005*x;} '+
             // Opposite halves of the depth samples, then a fully clear pixel.
-            (count===4?'if(p.y<1 && (x==2 || (x==0 && s<2u) || (x==1 && s>=2u))){discard;} ':'')+
+            (count===4?'if(p.y<1 && (x==2 || (x==0 && s<2u) || (x==1 && s>=2u))){discard;} ':'if(p.y<1 && x==2){discard;} ')+
             // A distant plane rising by 3/8 of a depth step per pixel on
             // each axis. A one-sided slope repeatedly sees flat terraces.
             'if(x>=36 && x<68){z=1.0-(256.0-floor((x+floor(p.y))*0.375))/16777216.0;} '+
@@ -100,14 +100,22 @@ test('forward contact light rejects depth breaks and transparent donors and trac
             '@fragment fn pair(@builtin(position) p:vec4f)->@builtin(frag_depth) f32 {'+
             'var z=1.0; if(p.y<80 && p.x>=96 && p.x<128){z=.98;} '+
             'if(p.y<80 && p.x>=160 && p.x<192){z=.98-.02*(p.x-176.5)/128.0;} '+
+            (sign===1?'return z;}':'return 1.0-z;}')+
+            // A level road 0.8 units below the eye facing an open blue sky.
+            '@fragment fn road(@builtin(position) p:vec4f)->@builtin(frag_depth) f32 {'+
+            'let z=1.0-max(0.0,floor(p.y)+0.5-64.0)/1024.0;'+
             (sign===1?'return z;}':'return 1.0-z;}')});
           const depthPass=entryPoint=>device.createRenderPipelineAsync({layout:'auto',vertex:{module,entryPoint:'vertex_main'},
             fragment:{module:fragment,entryPoint,targets:[]},multisample:{count},
             depthStencil:{format:'depth32float',depthWriteEnabled:true,depthCompare:'always'}});
-          const fill=await depthPass('scene'),pair=await depthPass('pair');
+          const fill=await depthPass('scene'),pair=await depthPass('pair'),road=await depthPass('road');
           // No pool, covering water, water behind the wall, water off to one side.
           const cases=[[0,0,0],[1,.6,0],[1,.4,0],[1,.6,2]];
           if(count===4)cases.push([-1,0,0]);
+          // Same ray through a shifted lens, then rotate the camera by 90°.
+          cases.push([2,0,0],[2,1,0],[2,0,1]);
+          // Matching receiver, displaced plane, and outside the footprint.
+          cases.push([3,0,0],[3,.6,0],[3,0,40]);
           // Polished, rough, then the red donor outside its declared bounds.
           cases.push([-2,1,-1.25],[-2,0,-1.25],[-2,1,4]);
           // A solid occluder split across blur bands must cast the same
@@ -115,7 +123,11 @@ test('forward contact light rejects depth breaks and transparent donors and trac
           for(const bands of [[0,0,0,0],[255,0,0,0],[0,127,128,0],[0,0,0,255]])cases.push([-2,0,-1.25,bands]);
           for(const [active,depthScale,offset,bands] of cases){
             if(bands)device.queue.writeTexture({texture:mask},new Uint8Array(bands),{},[1,1]);
-            device.queue.writeBuffer(info,0,new Float32Array(active===-2?
+            device.queue.writeBuffer(info,0,new Float32Array(active===3?
+              [1,0,0,0,sign,0,0,2,.5,0,0,0,1,0,0,.1,0,1,0,0,0,1,0,.5,.14,.5,.9,1,offset,0,-.8+depthScale,.3,0,0,10,10]:
+              active===2?
+              [1,0,0,0,sign,0,0,2,.5,depthScale/256,0,0,1-offset,0,offset,.1,0,1,0,.3,0,.6,.8,.5,160/255,160/255,160/255,1,0,0,0,0]:
+              active===-2?
               [1,0,0,0,sign,0,0,-2,.5,48.5/256,0,bands ? .1 : 0,-1.25,-1,-5,.1,0,1,0,2,1,0,0,1,
                160/255,160/255,160/255,1,0,0,0,0,1.25,0,1,1,depthScale,depthScale,depthScale,2,offset,0,1,1,0,0,0,2]:
               active<0?
@@ -125,13 +137,15 @@ test('forward contact light rejects depth breaks and transparent donors and trac
             const enc=device.createCommandEncoder();
             const pre=enc.beginRenderPass({colorAttachments:[],depthStencilAttachment:{
               view:depth.createView(),depthLoadOp:'clear',depthClearValue:sign===1?1:0,depthStoreOp:'store'}});
-            pre.setPipeline(active===-2?pair:fill);pre.draw(3);pre.end();
+            pre.setPipeline(active===-2?pair:active===3?road:fill);pre.draw(3);pre.end();
             const pass=enc.beginRenderPass({colorAttachments:[{view:target.createView(),loadOp:'clear',storeOp:'store'}]});
             pass.setPipeline(pipeline);pass.setBindGroup(0,group);pass.draw(3);pass.end();
             enc.copyTextureToBuffer({texture:target},{buffer:read,bytesPerRow:1024},size);
             device.queue.submit([enc.finish()]);await read.mapAsync(1);
             const data=new Uint8Array(read.getMappedRange());
-            if(bands)shadows.push(data[4*(256*90+144)+1]);
+            if(active===3)roads.push([0,1,2].map(c=>data[4*(256*84+144)+c]));
+            else if(active===2)skies.push([data[0],data[4],data[8],data[4*(256*64+52)],data[4*(256*64+92)]]);
+            else if(bands)shadows.push(data[4*(256*90+144)+1]);
             else if(active===-2){
               const rgb=(x,y)=>Array.from(data.slice((256*y+x)*4,(256*y+x)*4+3));
               pairs.push([rgb(176,64),rgb(112,90)[1],rgb(144,90)[1],rgb(176,90)[1]]);
@@ -146,10 +160,32 @@ test('forward contact light rejects depth breaks and transparent donors and trac
         depth.destroy();
       }
       for(const resource of [input,target,info,read,mask])resource.destroy();
-      return {values,edges,pairs,shadows};
+      return {values,edges,pairs,shadows,skies,roads};
     }`,codes);
     assert.equal(gpu.ok,true,JSON.stringify(gpu));
-    const {values,edges,pairs,shadows}=gpu.result;
+    const {values,edges,pairs,shadows,skies,roads}=gpu.result;
+    assert.equal(roads.length,12);
+    for(let i=0;i<12;i+=3){
+      const [r,g,b]=roads[i];
+      assert.ok(r<g && g<b,JSON.stringify(roads));
+      assert.deepEqual(roads[i+1],[160,160,160]);
+      assert.deepEqual(roads[i+2],roads[i+1]);
+    }
+    assert.equal(skies.length,12);
+    for(let i=0;i<12;i+=3){
+      const [a,b,sky,distant,transparent]=skies[i];
+      assert.notEqual(sky,160);
+      // The silver air is cooler and slightly darker than this grey plane.
+      assert.ok(Math.abs(distant-157)<=1,JSON.stringify(skies));
+      assert.equal(transparent,160);
+      assert.notEqual(sky,skies[i+2][2],'world-locked clouds respond to yaw');
+      if(i<6)assert.deepEqual([a,b],[160,160]);
+      else{
+        assert.ok(Math.abs(b-(160+sky)/2)<=1,'only the clear half of the resolve sees sky');
+        assert.equal(skies[i+1][1],a,'same ray, opposite covered samples and shifted lens');
+      }
+    }
+    for(const i of [0,6])assert.deepEqual(skies.slice(i,i+3),skies.slice(i+3,i+6));
     assert.equal(shadows.length,16);
     for(let i=0;i<shadows.length;i+=4){
       const [clear,near,split,far]=shadows.slice(i,i+4);

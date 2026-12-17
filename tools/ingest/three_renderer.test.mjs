@@ -1480,6 +1480,62 @@ test('forward Studio only grounds opaque model views without an authored floor',
   mesh.geometry.dispose();mesh.material.dispose();floor.geometry.dispose();
 });
 
+test('Studio follows daylight and resident paving while respecting authored backgrounds and depthless overlays',async()=>{
+  const TC=await import(pathToFileURL(path.join(root,'build/three.module.js')));
+  const Renderer=createWebGLRendererClass(TC,{visualPreset:'studio',forwardStudio:true});
+  const scene=new TC.Scene(),camera=new TC.PerspectiveCamera(55,2,.1,600);
+  camera.position.set(0,2,6);
+  const sun=new TC.DirectionalLight(0xffe7bf,3);
+  sun.position.set(0,3,-4);
+  const floor=new TC.InstancedMesh(new TC.BoxGeometry(),new TC.MeshStandardMaterial({color:0x535555,roughness:.32}),1);
+  floor.setMatrixAt(0,new TC.Matrix4().makeScale(30,.2,60).setPosition(0,-.1,0));
+  scene.add(floor,sun);
+  const blue=new TC.Color(0xb7c8da);
+  scene.background=blue;
+  for(const alpha of [false,true]){
+    const renderer=new Renderer({canvas:canvasFixture().canvas,device:recordingDevice(),alpha});
+    const draw=async()=>{
+      await renderer.renderAsync(scene,camera);
+      const sky=renderer._dispatcher.entry(scene).bridge.lastRenderMetadata.contactSky;
+      assert.equal(renderer.info.f3d.visualPreset.daylightSky,!!sky);
+      return sky;
+    };
+    try{
+      await renderer.init();
+      const sky=await draw();
+      if(alpha){assert.equal(sky,null);continue;}
+      assert.deepEqual([...sky.slice(8,11)],[...new Float32Array([-0,.6,-.8])]);
+      assert.equal(sky[18],-2);
+      floor.instanceMatrix.array[13]=-.6;
+      assert.equal((await draw())[18],-2,'unuploaded edit');
+      floor.instanceMatrix.needsUpdate=true;
+      assert.equal((await draw())[18],-2.5);
+      floor.visible=false;
+      assert.equal((await draw()).length,16,'an unobstructed sky stays visible');
+      floor.visible=true;
+      floor.material.roughness=.84;
+      assert.equal((await draw()).length,16);
+      camera.near=1;camera.far=20000;camera.updateProjectionMatrix();
+      assert.equal((await draw())[15],Math.fround(850/20000));
+      camera.near=.1;camera.far=600;camera.updateProjectionMatrix();
+      floor.material.depthWrite=false;
+      assert.equal(await draw(),null);
+      floor.material.depthWrite=true;
+      scene.fog=new TC.Fog(0xaaaaaa,2,16);
+      assert.equal(await draw(),null);
+      scene.fog=null;
+      scene.background=new TC.Color(0x00ff55);
+      assert.equal(await draw(),null);
+      scene.background=blue;
+      sun.position.y=-3;
+      assert.equal(await draw(),null);
+      sun.position.y=3;
+      assert.ok(await draw());
+    }finally{renderer.dispose();}
+  }
+  floor.geometry.dispose();floor.material.dispose();floor.dispose();
+});
+
 test('Studio projects distinct poses once per caster change and skips authored lighting',async()=>{
   const TC=await import(pathToFileURL(path.join(root,'build/three.module.js')));
   const Renderer=createWebGLRendererClass(TC,{visualPreset:'studio',forwardStudio:true});

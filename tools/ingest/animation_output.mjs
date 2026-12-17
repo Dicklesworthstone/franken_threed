@@ -684,13 +684,131 @@ fn studio_surface(p:vec2i,inv:f32,normal:vec3f,color:vec3f) -> vec3f {
   }
   return base*(1.0-weight*gloss)+weight*finish*bounce;
 }
+// World-space weather, evaluated only for clear samples. Integer lattice
+// hashes keep the cloud field stationary across camera turns and GPUs.
+fn cloud_noise(p:vec2f) -> f32 {
+  let cell=bitcast<vec2u>(vec2i(floor(p)));
+  let stride=vec2u(0x9e3779b9u,0x85ebca6bu);
+  var h=vec4u(dot(cell,stride))+vec4u(0u,stride,stride.x+stride.y);
+  h=(h^(h>>vec4u(16u)))*0x7feb352du;
+  h=(h^(h>>vec4u(15u)))*0x846ca68bu;
+  let v=vec4f(h>>vec4u(8u))*(1.0/16777216.0);
+  let f=fract(p);
+  let t=f*f*(3.0-2.0*f);
+  let rows=mix(v.xz,v.yw,t.x);
+  return mix(rows.x,rows.y,t.y);
+}
+fn daylight_sky(dir:vec3f,sun:vec3f,clear:vec3f,key:vec3f) -> vec3f {
+  let elevation=max(0.0,dir.y);
+  let q=dir.xz*vec2f(2.3,3.6)/(elevation+0.21);
+  let turn=mat2x2f(1.69,1.28,-1.28,1.69);
+  let broad=cloud_noise(q);
+  var density=0.38*broad;
+  var octave=turn*q+vec2f(1.6,-2.1)*broad;
+  var amplitude=0.265;
+  for(var i=0;i<5;i++){
+    density+=amplitude*cloud_noise(octave);
+    octave=turn*octave;
+    amplitude*=0.61;
+  }
+  // Offset the upper deck towards the sun. A gap there illuminates
+  // the leading edge of the lower deck even outside the solar halo.
+  let light=cloud_noise(q+0.38*sun.xz);
+  let cover=smoothstep(0.38,0.56,density);
+  let rim=smoothstep(-0.16,0.24,0.55*(broad-light)+0.48-density);
+  let angle=max(0.0,1.0-dot(dir,sun));
+  let halo=1.0/(1.0+19.0*angle);
+  let blue=clear*mix(vec3f(1.55,1.42,1.34),vec3f(0.17,0.47,1.07),pow(elevation,0.31));
+  let silver=clear.g*vec3f(0.76,0.87,1.05)*(1.52-density)+key*(0.12+2.14*rim);
+  let vault=mix(blue,silver,cover)+key*(2.4*halo+12.0*exp2(-122.0*angle))*(1.0-0.84*cover);
+  return mix(clear*1.32+key*(0.34+halo),vault,smoothstep(0.0,0.13,elevation));
+}
+// A thin water film on satin paving. The same hollows absorb diffuse
+// light, settle the reflected normal and narrow the reflection cone.
+fn paving_light(uv:vec2f,ray:vec3f,dir:vec3f,normal:vec3f,depth:f32,color:vec3f,sky:vec3f) -> vec3f {
+  let up=info.surface[1].xyz;
+  let plane=info.lifts;
+  let bounds=info.supports[0][0];
+  let point=dir*(length(ray)*depth);
+  let w=point.xz+bounds.xy;
+  if(dot(normal,up)<0.96 || abs(point.y-plane.z)>max(0.008,0.00035*depth) ||
+     any(abs(w-plane.xy)>bounds.zw)){return color;}
+  let span=depth/(abs(info.contact.x)*f32(textureDimensions(contact_z).y)*max(0.04,-dir.y));
+  let grit=(cloud_noise(w*63.0)-0.5)*(1.0-smoothstep(0.006,0.028,span));
+  let chip=(cloud_noise(w*8.0)-0.5)*(1.0-smoothstep(0.035,0.17,span));
+  let low=0.72*cloud_noise(w*vec2f(0.67,0.41))+0.28*cloud_noise(w*2.17)+0.19*chip+0.12*grit;
+  let wet=smoothstep(0.29,0.71,low);
+  let film=smoothstep(0.51,0.62,low);
+  let base=color*(1.01-0.51*wet+0.68*grit+0.38*chip);
+  let reflected=reflect(ray,up);
+  if(reflected.z>=-0.12){return base;}
+  let scale=vec2f(info.lens.x,-abs(info.contact.x));
+  let jitter=vec2f(chip+grit,chip-grit)*(0.029-0.024*film);
+  let delta=0.5+info.lens.yz+scale*(reflected.xy/(-reflected.z)+jitter)-uv;
+  let size=vec2f(textureDimensions(contact_z));
+  // Inverse view depth is affine along the projected ray. Bracket the
+  // first crossing, then bisect it without tracing past foreground objects.
+  var lo=0.0;
+  var hi=1.125;
+  for(var i=0;i<13;i++){
+    let s=select(lo+0.125,0.5*(lo+hi),hi<=1.0);
+    let st=uv+s*delta;
+    if(any(st<vec2f(0))||any(st>=vec2f(1))){return base;}
+    let z=textureLoad(contact_z,vec2i(st*size),0);
+    let d=select(1.0-z,z,info.contact.x<0.0);
+    if(d>0.0 && (d+info.contact.y)*depth>info.surface[0].w*(1.0-s)){hi=s;}
+    else{lo=s;if(s==1.0){hi=s;break;}}
+    if(hi-lo<=0.004){break;}
+  }
+  let sample_px=(uv+hi*delta)*size;
+  let width=1.0+size.y*abs(scale.y)*plane.w*hi*(0.061-0.048*film);
+  var mirror=vec3f(0);
+  for(var i=-2;i<=2;i++){
+    let q=vec2i(clamp(sample_px+vec2f(f32(i)*0.22,f32(i))*width,vec2f(0),size-1.0));
+    let z=textureLoad(contact_z,q,0);
+    mirror+=select(textureLoad(source,q,0).rgb,sky,z==select(1.0,0.0,info.contact.x<0.0));
+  }
+  let fresnel=0.035+0.81*pow(clamp(1.0+dir.y,0.0,1.0),5.0);
+  let edge=min(sample_px,size-sample_px);
+  let confidence=smoothstep(0.0,2.0*width,min(edge.x,edge.y));
+  return mix(base,mirror*0.2,confidence*(0.10+0.32*wet+0.58*film)*fresnel);
+}
+fn daylight(p:vec2i,color:vec3f,inv:f32,uncovered:f32,normal:vec3f) -> vec3f {
+  let uv=(vec2f(p)+0.5)/vec2f(textureDimensions(contact_z));
+  let ray=vec3f((uv-0.5-info.lens.yz)/vec2f(info.lens.x,-abs(info.contact.x)),-1.0);
+  let x=info.surface[0].xyz;
+  let up=info.surface[1].xyz;
+  let dir=normalize(vec3f(dot(x,ray),dot(up,ray),dot(cross(x,up),ray)));
+  let clear=info.sweep_clear.rgb;
+  let sun=info.surface[2].xyz;
+  let key=info.surface[2].w*mix(vec3f(1),vec3f(1.32,0.81,0.42),info.surface[1].w);
+  var sky=vec3f(0);
+  if(uncovered>0.0){
+    sky=daylight_sky(dir,sun,clear,key);
+    if(uncovered==1.0){return sky;}
+  }
+  // Recover path length in scene units before applying airlight. Leave
+  // the first few metres alone, cap the veil for very large worlds.
+  let distance=length(ray)*info.surface[0].w*info.sweep_clear.w/max(inv,1e-9);
+  let veil=min(0.47,1.0-exp2(-0.0019*max(0.0,distance-9.0)));
+  let air=clear*0.94+key*(0.29/(1.0+6.0*max(0.0,1.0-dot(dir,sun))));
+  if(uncovered>0.0){
+    let covered=max(vec3f(0),textureLoad(source,p,0).rgb-clear*uncovered);
+    return covered*(1.0-veil)+air*(veil*(1.0-uncovered))+sky*uncovered;
+  }
+  var surface=color;
+  if(info.lifts.w>0.0 && dir.y<0.0){
+    surface=paving_light(uv,ray,dir,normal,info.surface[0].w/max(inv,1e-9),color,air);
+  }
+  return mix(surface,air,veil);
+}
 fn contact_light(p:vec2i,input_rgb:vec3f,alpha:f32) -> vec3f {
   if(info.contact.x==0.0){return input_rgb;}
   var color=input_rgb;
   var z=textureLoad(contact_z,p,0);
   ${samples===4 ? `var uncovered=0.0;
   var floor_color=vec3f(0);
-  if(info.contact.w<0.0 && alpha>=0.999){
+  if((info.contact.w<0.0 || info.contact.w==2.0) && alpha>=0.999){
     let clear_z=select(1.0,0.0,info.contact.x<0.0);
     let depths=vec4f(z,textureLoad(contact_z,p,1),textureLoad(contact_z,p,2),textureLoad(contact_z,p,3));
     uncovered=dot(vec4f(0.25),select(vec4f(0),vec4f(1),depths==vec4f(clear_z)));
@@ -699,7 +817,7 @@ fn contact_light(p:vec2i,input_rgb:vec3f,alpha:f32) -> vec3f {
   }` : ""}
   let inv=select(1.0-z,z,info.contact.x<0.0)+info.contact.y;
   var valid=z>0.0 && z<1.0 && alpha>=0.999 && all(p<vec2i(textureDimensions(contact_z)));
-  if(info.contact.w>0.0){
+  if(info.contact.w==1.0){
     let uv=(vec2f(p)+0.5)/vec2f(textureDimensions(contact_z));
     let ray=(uv-0.5-info.lens.yz)/vec2f(info.lens.x,-abs(info.contact.x));
     let pool=info.surface*vec3f(ray,-1.0);
@@ -714,6 +832,10 @@ fn contact_light(p:vec2i,input_rgb:vec3f,alpha:f32) -> vec3f {
   let value=vec4f(blocked,select(-1.0,inv,valid));
   let dx=dpdxFine(value);
   let dy=dpdyFine(value);
+  if(info.contact.w==2.0 && alpha>=0.999){
+    ${samples===4 ? "if(uncovered>0.0){return daylight(p,color,inv,uncovered,view_normal);}" :
+      "if(z==select(1.0,0.0,info.contact.x<0.0)){return daylight(p,color,inv,1.0,view_normal);}"}
+  }
   if(info.contact.w<0.0 && alpha>=0.999){
     ${samples===4 ? `// Undo only the known clear contribution of the HDR resolve. Shade
     // the covered fraction too, or bright sky leaks under metal edges.
@@ -750,7 +872,9 @@ fn contact_light(p:vec2i,input_rgb:vec3f,alpha:f32) -> vec3f {
     lit=studio_surface(p,inv,view_normal,color);
   }
   ${samples===4 ? `if(uncovered>0.0){return mix(lit,floor_color,uncovered);}` : ""}
-  return lit*(1.0-occlusion/(1.0+0.25*peak*peak));
+  lit*=1.0-occlusion/(1.0+0.25*peak*peak);
+  if(info.contact.w==2.0){return daylight(p,lit,inv,0.0,view_normal);}
+  return lit;
 }
 `;
 }
@@ -1256,7 +1380,7 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
         object(frame, "output frame");
         for (const key of Object.keys(frame))
           if (
-            !["source", "target", "toneMapping", "exposure", "inputAlpha", "outputAlpha", "timestamp", "autoExposureBuffer", "localExposureView", "localExposureSampler", "contactDepth", "contactProjection", "contactWater", "contactGround", "studioShadow"].includes(
+            !["source", "target", "toneMapping", "exposure", "inputAlpha", "outputAlpha", "timestamp", "autoExposureBuffer", "localExposureView", "localExposureSampler", "contactDepth", "contactProjection", "contactWater", "contactGround", "contactSky", "studioShadow"].includes(
               key,
             )
           )
@@ -1308,22 +1432,23 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
               if(!Number.isFinite(Math.fround(lens))) fail("OPTIONS","Invalid contact lens");
               data.setFloat32(contactOffset+16+i*4,lens,true);
             }
-            // Water and a plain studio clear share the plane payload.
-            // Negative counts select one through four studio supports.
-            const surface=frame.contactWater??frame.contactGround;
+            // Shared payload. 1 selects water, 2 daylight, negative counts
+            // select one through four studio supports.
+            const surface=frame.contactWater??frame.contactGround??frame.contactSky;
             if(contactSamples && surface && projection[2]>0){
               const water=Boolean(frame.contactWater);
+              const sky=!water&&!frame.contactGround;
               const count=surface.length===16?1:(surface.length-20)/8;
-              const validLength=water?surface.length===12:
+              const validLength=water?surface.length===12:sky?surface.length===16||surface.length===24:
                 surface.length===16 || (Number.isInteger(count)&&count>=2&&count<=4);
               if(!(surface instanceof Float32Array && validLength && surface.every(Number.isFinite)))
                 fail("OPTIONS","Invalid surface contact projection");
-              for(let i=20;i<surface.length;i+=8){
+              for(let i=20;!sky&&i<surface.length;i+=8){
                 if(surface[i+2]<=0 || surface[i+3]<=0 || surface[i+7]<=0)
                   fail("OPTIONS","Invalid studio support dimensions");
               }
-              data.setFloat32(contactOffset+12,water?1:-count,true);
-              if(!water && studioMask && frame.studioShadow){
+              data.setFloat32(contactOffset+12,water?1:sky?2:-count,true);
+              if(!water && !sky && studioMask && frame.studioShadow){
                 shadow=frame.studioShadow;
                 data.setFloat32(contactOffset+28,shadow.scale,true);
               }
