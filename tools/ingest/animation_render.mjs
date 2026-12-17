@@ -822,6 +822,16 @@ const EXTERIOR_WGSL = /* wgsl */ `
 var<private> pane_reflection:f32;
 var<private> behind_glass:vec3f;
 var<private> shade_transmission:f32=1.0;
+// The eye and the sun see the same opening at different points on the
+// shade. Positive distances are inside the cloth. Gather each curtain
+// near its tie and let the hem fall back towards the center.
+fn fabric_distance(p:vec2f,size:vec2f,style:vec3f) -> f32 {
+  if(style.x>0.53){return p.y-size.y*(0.95-style.z*1.43);}
+  let h=clamp(p.y/size.y,-1.0,1.0);
+  let gather=exp2(-3.7*(h+0.23)*(h+0.23));
+  let opening=0.23+0.42*style.z+0.23*gather+0.058*h;
+  return abs(p.x-size.x*0.17*(style.y-0.5))-size.x*opening;
+}
 // Intersect a ray through the opening with an inset room. All distances
 // below use the pane's metric basis, independent of the camera and mesh UVs.
 fn window_light(panel:vec4f,width:vec2f,eye_depth:f32,slope:vec2f,sun:vec3f,seed:f32,shop:bool) -> vec3f {
@@ -848,6 +858,44 @@ fn window_light(panel:vec4f,width:vec2f,eye_depth:f32,slope:vec2f,sun:vec3f,seed
   let exit=(extent-sign(slope)*origin)/max(abs(slope),vec2f(0.0001));
   let depth=1.9+1.65*variation.x;
   let z=min(depth,min(exit.x,exit.y));
+  let sun_slope=sun.xy/max(sun.z,0.01);
+  let reveal=smoothstep(-pixel,pixel,opening);
+  // Diffuse transmission through a closed shade carries the room wash.
+  // Only uncovered pixels and the filtered edge need a view of the walls.
+  var shade=vec4f(0);
+  if(!wide && z>0.19){
+    let cloth=p+slope*0.19;
+    let edge=half_size-abs(cloth);
+    let mask=fabric_distance(cloth,half_size,variation);
+    let covered=smoothstep(-pixel,pixel,min(mask,min(edge.x,edge.y)));
+    if(covered>0.0){
+      let light_edge=half_size-abs(cloth+0.19*sun_slope);
+      let direct=draw_info.uv_x.w*max(0.0,sun.z)*smoothstep(-pixel-0.013,pixel+0.013,min(light_edge.x,light_edge.y));
+      let ambient=natural*(0.28+0.61*smoothstep(0.0,0.29,min(edge.x,edge.y)));
+      let linen=mix(vec3f(0.31,0.35,0.38),vec3f(0.78,0.56,0.36),variation.y);
+      let light=ambient+vec3f(1.0,0.82,0.63)*direct*0.56;
+      var fabric=linen*light;
+      if(variation.x>0.53){
+        let slat=fract(mask*22.0);
+        let rib=smoothstep(0.02,0.87,slat)*(1.0-smoothstep(0.85,1.0,slat));
+        let cord=abs(abs(cloth.x)-half_size.x*0.81);
+        let ladder=1.0-smoothstep(0.002,0.006+pixel,cord);
+        let rail=1.0-smoothstep(0.023,0.027+pixel,mask);
+        let resolve_slat=1.0-smoothstep(0.009,0.035,width.y);
+        fabric*=mix(0.56,0.16+0.81*rib,resolve_slat)*(1.0-0.53*ladder*detail)*(1.0-0.74*rail);
+      }else{
+        let wave=59.0*(abs(cloth.x)-0.26*mask)+0.68*sin(19.0*cloth.x+variation.y*7.0)+0.73*cloth.y;
+        let fold=sin(wave);
+        let tilt=cos(wave)*sign(cloth.x);
+        let key=max(0.0,sun.z+0.91*tilt*sun.x)*saturate(direct);
+        let relief=(0.59+0.31*fold)*(0.66+0.5*key);
+        let hem=1.0-0.49*exp2(-92.0*abs(mask-0.023));
+        fabric*=mix(0.57,relief*hem,detail);
+      }
+      shade=vec4f(mix(distant,fabric,0.96),covered);
+      if(covered>=1.0){return mix(distant,mix(lining,shade.rgb,reveal),resolve);}
+    }
+  }
   let hit=origin+z*slope;
   let side=z==exit.x;
   let overhead=z==exit.y;
@@ -860,10 +908,16 @@ fn window_light(panel:vec4f,width:vec2f,eye_depth:f32,slope:vec2f,sun:vec3f,seed
   if(overhead){lit*=select(0.42,1.24,hit.y>0.0);}
   // Project the same aperture back towards the actual sun. The penumbra
   // broadens with distance from the frame.
-  let from_sun=hit-vec2f(0,0.12)+z*sun.xy/max(sun.z,0.01);
+  let from_sun=hit-vec2f(0,0.12)+z*sun_slope;
   let penumbra=pixel+0.018*z;
   let aperture=half_size-abs(from_sun);
-  let sunlit=smoothstep(-penumbra,penumbra,min(aperture.x,aperture.y));
+  var sunlit=smoothstep(-penumbra,penumbra,min(aperture.x,aperture.y));
+  if(!wide && z>0.19 && sun.z>0.0 && sunlit>0.0){
+    let shade_hit=from_sun-0.19*sun_slope;
+    let edge=half_size-abs(shade_hit);
+    let mask=min(fabric_distance(shade_hit,half_size,variation),min(edge.x,edge.y));
+    sunlit*=1.0-0.93*smoothstep(-penumbra,penumbra,mask);
+  }
   let incidence=select(sun.z,select(-sign(hit.x)*sun.x,-sign(hit.y)*sun.y,overhead),z<depth);
   lit+=paint*vec3f(1,0.77,0.49)*draw_info.uv_x.w*sunlit*max(0.0,incidence)*smoothstep(0.0,0.08,sun.z);
   if(wide && !overhead && (side != (variation.x<0.58))){
@@ -918,21 +972,7 @@ fn window_light(panel:vec4f,width:vec2f,eye_depth:f32,slope:vec2f,sun:vec3f,seed
       lit=mix(lit,warm*max(0.8,3.6-24.0*globe),1.0-smoothstep(0.083-pixel,0.083+pixel,globe));
     }
   }
-  // The shade sits just behind the reveal, in front of the far wall.
-  let cloth=p+slope*0.19;
-  if(!wide && variation.x>0.53){
-    let drop=half_size.y*(0.95-variation.z*1.43);
-    let covered=smoothstep(-pixel,pixel,min(cloth.y-drop,half_size.x-abs(cloth.x)));
-    let rib=cos((cloth.y-drop)*139.6)*(1.0-smoothstep(0.009,0.029,width.y));
-    let shade=natural*(0.27+0.3*variation.y+0.14*rib)*smoothstep(0.0,0.13,half_size.y-cloth.y);
-    lit=mix(lit,shade,covered);
-  }else if(!wide){
-    let tuck=half_size.x*(0.34+0.45*variation.z)+0.084*cos(cloth.y*3.1-1.7);
-    let fold=cos(51.0*cloth.x+0.83*cloth.y)*detail;
-    let fabric=mix(natural,warm*0.54,variation.y)*(0.52+0.22*fold);
-    lit=mix(lit,fabric,smoothstep(-pixel,pixel,abs(cloth.x)-tuck)*0.85);
-  }
-  return mix(distant,mix(lining,lit,smoothstep(-pixel,pixel,opening)),resolve);
+  return mix(distant,mix(lining,mix(lit,shade.rgb,shade.a),reveal),resolve);
 }
 fn exterior_finish(panel:vec4f,world:vec3f,n:vec3f,variation:f32,thickness:f32) -> vec4f {
   let fallback=vec4f(0,0,0,-1);
@@ -986,7 +1026,8 @@ fn exterior_finish(panel:vec4f,world:vec3f,n:vec3f,variation:f32,thickness:f32) 
       let sun=vec3f(dot(light,along),dot(light,across),dot(light,n));
       let ray=-vec2f(dot(eye,along),dot(eye,across))/facing;
       let shop=window==2.0 && abs(world.y-panel.y-draw_info.world_from_local[2].w)<0.05;
-      behind_glass=window_light(panel,width,facing,ray,sun,variation,shop);
+      let room_seed=variation+select(0.0,draw_info.world_from_local[2].w,window==1.0);
+      behind_glass=window_light(panel,width,facing,ray,sun,room_seed,shop);
     }
     return vec4f(normalize(n+along*slope.x+across*slope.y),rough);
   }
@@ -4402,12 +4443,15 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
             staged[offset + 35] = sky ? 1 : 0;
             if (sky) {
               // Unmapped affine padding. A negative half-height restricts
-              // the shade to matching emitters. Only a multi-row batch has
-              // the extra world-height reference for street-level displays.
-              const {windowRows, paneHeight, desc} = input.source;
+              // the shade to matching emitters. Instance batches use the last
+              // slot for shop height. Single panes use it for a stable room
+              // seed, independent of camera sorting and automatic batching.
+              const {windowRows, paneHeight, desc, object} = input.source;
               staged[offset + 39] = paneHeight ? -paneHeight : windowRows?.shopRow != null ? 2 :
                 windowRows || desc?.[0]?.glazing ? 1 : 0;
-              staged[offset + 43] = windowRows?.shopRow ?? 0;
+              staged[offset + 43] = desc?.[0]?.glazing && object && !object.isInstancedMesh
+                ? (Math.imul(object.id, 0x9e3779b1) >>> 0) * (53 / 4294967296)
+                : windowRows?.shopRow ?? 0;
               for (let k = 0; k < 4; k++) staged[offset + 24 + k] = sky[8 + k];
               for (let k = 0; k < 3; k++) staged[offset + 28 + k] = sky[12 + k];
               staged[offset + 31] = sky[7];

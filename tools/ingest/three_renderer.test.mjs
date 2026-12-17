@@ -1865,21 +1865,26 @@ test('Studio keeps named glazing local to each mesh when panels share geometry a
   left.scale.set(1.8,2,.1);right.scale.copy(left.scale);
   scene.add(sun,left,right);
   t.after(()=>{renderer.dispose();box.dispose();paint.dispose();});
-  const flags=async()=>{
+  const panels=async()=>{
     const start=device.snapshots.length;
     await renderer.renderAsync(scene,camera);
-    return studioSurfaceRows(device,start).map(({words})=>words[39]);
+    return studioSurfaceRows(device,start).map(({words})=>[words[39],words[43]]);
   };
   right.name='East window';
-  assert.deepEqual(await flags(),[0,1]);
+  const initial=await panels();
+  assert.deepEqual(initial.map(([flag])=>flag),[0,1]);
+  assert.equal(initial[0][1],0);
   left.name='Shopfront';right.name='Sign';
-  assert.deepEqual(await flags(),[1,0]);
+  const renamed=await panels();
+  assert.deepEqual(renamed.map(([flag])=>flag),[1,0]);
+  assert.notEqual(renamed[0][1],initial[1][1],'adjacent panes get distinct rooms');
   scene.remove(left);scene.add(left);renderer.sortObjects=false;
-  assert.deepEqual(await flags(),[0,1]);
+  camera.position.x=.4;left.position.y=1.2;
+  assert.deepEqual(await panels(),[renamed[1],renamed[0]],'room follows the mesh through motion and reordering');
   paint.name='Glazing';
-  assert.deepEqual(await flags(),[1,1]);
+  assert.deepEqual(await panels(),[initial[1],renamed[0]]);
   paint.roughness=.65;
-  assert.deepEqual(await flags(),[0,0]);
+  assert.deepEqual(await panels(),[[0,0],[0,0]]);
 });
 
 test('Studio infers shop rows from resident glazing and restricts shades to matching batches',async()=>{
