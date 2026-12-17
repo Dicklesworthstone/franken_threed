@@ -315,6 +315,7 @@ test('F3D-VQ2.1: buildStaticShadowSignature invalidates on geometry/pose/instanc
 
   const sigBase = buildStaticShadowSignature(frame, [baseDraw()], resolveMeta);
   assert.deepEqual(sigBase, buildStaticShadowSignature(frame, [baseDraw()], resolveMeta), 'identical inputs must match');
+  assert.equal(buildStaticShadowSignature(frame, [baseDraw()], resolveMeta, sigBase), sigBase);
   const solid = changes => buildStaticShadowSignature(frame, [{mesh, worldMatrix: identity(), first: 0, count: 36,
     baseColor: [1, 0, 0, 1], ...changes}], () => ({gpu, solidDepth: true}));
   assert.deepEqual(solid({}), solid({baseColor: [0, 1, 0, 1]}), 'opaque paint has no depth input');
@@ -349,4 +350,31 @@ test('F3D-VQ2.1: buildStaticShadowSignature invalidates on geometry/pose/instanc
     buildStaticShadowSignature(cFrameB, [baseDraw()], resolveMeta),
     'static shadow signature MUST invalidate when cascade viewport changes',
   );
+});
+
+test('Static shadow hits share only complete signatures and a failed replacement leaves the prior map valid', () => {
+  const frame = {viewProjection: identity()};
+  const gpu = {version: 1}, meta = {gpu, solidDepth: true};
+  const draws = Array.from({length: 128}, () => ({mesh: {}, worldMatrix: identity(), first: 0, count: 36}));
+  const read = previous => buildStaticShadowSignature(frame, draws, () => meta, previous);
+  const original = Object.freeze(read());
+  assert.equal(read(original), original);
+  const last = draws.at(-1);
+  last.worldMatrix[12] = .25;
+  const moved = read(original);
+  assert.notEqual(moved, original);
+  assert.deepEqual(moved, read());
+  assert.equal(read(moved), moved);
+  last.worldMatrix[12] = 0;
+  const shorter = Object.freeze(original.slice(0, -1));
+  assert.deepEqual(read(shorter), original, 'a matching prefix alone is insufficient');
+  assert.deepEqual(read([...original, 0]), original, 'a stale suffix cannot survive');
+  gpu.version++;
+  assert.throws(() => buildStaticShadowSignature(frame, draws, mesh => {
+    if (mesh === last.mesh) throw new Error('retired caster');
+    return meta;
+  }, original), /retired caster/);
+  assert.deepEqual(read(original), read());
+  gpu.version--;
+  assert.equal(read(original), original);
 });

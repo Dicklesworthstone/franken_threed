@@ -399,28 +399,36 @@ function inspectSunShadow(light, three) {
     signature: Object.freeze([light, shadow, width, height])});
 }
 
-export function buildStaticShadowSignature(frame, draws, resolveMeta = null) {
-  const parts = [];
+export function buildStaticShadowSignature(frame, draws, resolveMeta = null, previous = null) {
+  // Compare while reading the live inputs. On a miss, copy once at the
+  // prior capacity. Never modify the signature of the submitted depth map,
+  // even if a later read or the replacement render throws.
+  let parts = previous ?? [], index = 0;
+  function append(value) {
+    if (parts === previous) {
+      if (index < parts.length && parts[index] === value) { index++; return; }
+      parts = previous.slice();
+    }
+    parts[index++] = value;
+  }
   if (frame.cascades) {
     for (const c of frame.cascades) {
-      for (let i = 0; i < 16; i++) parts.push(Math.fround(c.viewProjection[i]));
+      for (let i = 0; i < 16; i++) append(Math.fround(c.viewProjection[i]));
       if (c.viewport) {
         if (Array.isArray(c.viewport) || ArrayBuffer.isView(c.viewport)) {
-          for (let i = 0; i < Math.min(c.viewport.length, 4); i++) parts.push(Math.fround(c.viewport[i]));
+          for (let i = 0; i < Math.min(c.viewport.length, 4); i++) append(Math.fround(c.viewport[i]));
         } else {
-          parts.push(
-            Math.fround(c.viewport.x ?? 0),
-            Math.fround(c.viewport.y ?? 0),
-            Math.fround(c.viewport.z ?? c.viewport.width ?? 0),
-            Math.fround(c.viewport.w ?? c.viewport.height ?? 0),
-          );
+          append(Math.fround(c.viewport.x ?? 0));
+          append(Math.fround(c.viewport.y ?? 0));
+          append(Math.fround(c.viewport.z ?? c.viewport.width ?? 0));
+          append(Math.fround(c.viewport.w ?? c.viewport.height ?? 0));
         }
       }
     }
   } else if (frame.viewProjection) {
-    for (let i = 0; i < 16; i++) parts.push(Math.fround(frame.viewProjection[i]));
+    for (let i = 0; i < 16; i++) append(Math.fround(frame.viewProjection[i]));
   }
-  parts.push(draws.length);
+  append(draws.length);
   let previousGpu, previousDiagnostics;
   for (let i = 0; i < draws.length; i++) {
     const d = draws[i];
@@ -438,82 +446,74 @@ export function buildStaticShadowSignature(frame, draws, resolveMeta = null) {
     const gpuPoseVer = gpuDiag ? gpuDiag.generation : (gpu?.poseVersion ?? -1);
     const instDiag = instances?.diagnostics;
     const instContentVer = instDiag ? (instDiag.sharedAttributes > 0 ? instances.version : instDiag.uploads) : (instances?.version ?? -1);
-    parts.push(
-      d.mesh,
-      gpuContentVer,
-      gpuPoseVer,
-      instContentVer,
-      instances?.activeCount ?? instances?.instanceCount ?? -1,
-      baseTex?.version ?? -1,
-      alphaTex?.version ?? -1,
-      d.first ?? -1,
-      d.count ?? -1,
-      d.instanceCount ?? 1,
-      d.flipShadowSide === true ? 1 : 0,
-      d.hashedAlpha === true ? 1 : 0,
-      d.alphaCutoff ?? -1,
-      d.clipIntersection === true ? 1 : 0,
-    );
+    append(d.mesh);
+    append(gpuContentVer);
+    append(gpuPoseVer);
+    append(instContentVer);
+    append(instances?.activeCount ?? instances?.instanceCount ?? -1);
+    append(baseTex?.version ?? -1);
+    append(alphaTex?.version ?? -1);
+    append(d.first ?? -1);
+    append(d.count ?? -1);
+    append(d.instanceCount ?? 1);
+    append(d.flipShadowSide === true ? 1 : 0);
+    append(d.hashedAlpha === true ? 1 : 0);
+    append(d.alphaCutoff ?? -1);
+    append(d.clipIntersection === true ? 1 : 0);
     const m = d.worldMatrix ?? d.modelMatrix ?? d.matrix;
     if (m && m.length >= 16) {
-      for (let k = 0; k < 16; k++) parts.push(Math.fround(m[k]));
+      for (let k = 0; k < 16; k++) append(Math.fround(m[k]));
     } else {
-      parts.push(null);
+      append(null);
     }
     if (resolved?.solidDepth && !d.clippingPlanes?.length && !d.hashedAlpha && !d.mapTransforms && !d.uvTransform) {
       // The registered opaque depth shader has no color/UV coverage test.
       // Its transform, geometry, side and effective draw range still matter.
-      parts.push('solid');
+      append('solid');
       continue;
     }
     if (d.baseColor && d.baseColor.length >= 4) {
-      parts.push(
-        Math.fround(d.baseColor[0]),
-        Math.fround(d.baseColor[1]),
-        Math.fround(d.baseColor[2]),
-        Math.fround(d.baseColor[3]),
-      );
+      for (let k = 0; k < 4; k++) append(Math.fround(d.baseColor[k]));
     } else {
-      parts.push(null);
+      append(null);
     }
     if (d.uvTransform && d.uvTransform.length >= 9) {
-      for (let k = 0; k < 9; k++) parts.push(Math.fround(d.uvTransform[k]));
+      for (let k = 0; k < 9; k++) append(Math.fround(d.uvTransform[k]));
     } else {
-      parts.push(null);
+      append(null);
     }
     if (d.mapTransforms && typeof d.mapTransforms === 'object') {
       const keys = Object.keys(d.mapTransforms).sort();
-      parts.push(keys.length);
+      append(keys.length);
       for (const key of keys) {
-        parts.push(key);
+        append(key);
         const mt = d.mapTransforms[key];
         if (mt && (Array.isArray(mt) || ArrayBuffer.isView(mt))) {
-          parts.push(mt.length);
-          for (let k = 0; k < mt.length; k++) parts.push(Math.fround(mt[k]));
+          append(mt.length);
+          for (let k = 0; k < mt.length; k++) append(Math.fround(mt[k]));
         } else {
-          parts.push(mt ?? null);
+          append(mt ?? null);
         }
       }
     } else {
-      parts.push(0);
+      append(0);
     }
     if (Array.isArray(d.clippingPlanes)) {
-      parts.push(d.clippingPlanes.length);
+      append(d.clippingPlanes.length);
       for (const plane of d.clippingPlanes) {
         if (plane && plane.length >= 4) {
-          parts.push(
-            Math.fround(plane[0]),
-            Math.fround(plane[1]),
-            Math.fround(plane[2]),
-            Math.fround(plane[3]),
-          );
+          for (let k = 0; k < 4; k++) append(Math.fround(plane[k]));
         } else {
-          parts.push(null);
+          append(null);
         }
       }
     } else {
-      parts.push(0);
+      append(0);
     }
+  }
+  if (index < parts.length) {
+    if (parts === previous) return previous.slice(0, index);
+    parts.length = index;
   }
   return parts;
 }
@@ -1748,8 +1748,8 @@ export async function createGpuThreeShadow(device, light, {three, maxBytes = 64 
         }
         if (frame.update) {
           const canReuseStatic = staticCache && snapshot !== null && !shape.shadow.needsUpdate;
-          const sig = staticCache ? buildStaticShadowSignature(frame, draws, resolveCasterMeta) : null;
-          if (canReuseStatic && lastStaticSig && same(lastStaticSig, sig)) {
+          const sig = staticCache ? buildStaticShadowSignature(frame, draws, resolveCasterMeta, canReuseStatic ? lastStaticSig : null) : null;
+          if (canReuseStatic && lastStaticSig && lastStaticSig === sig) {
             cachedHits++;
           } else {
             const cleanNonCsmDraws = draws.map(raw => {
