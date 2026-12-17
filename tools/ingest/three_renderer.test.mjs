@@ -1545,6 +1545,14 @@ test('Studio keeps off-camera casters and reuses a rigid surface when the camera
     right.material.side=TC.DoubleSide;
     await renderer.renderAsync(scene,camera);
     assert.ok(bridge.diagnostics.prepareVersion>version,'a new raster state requires its own binding');
+    assert.equal(bridge.diagnostics.shadowStats.casters,2,'repreparing the visible box retains its off-camera neighbor');
+    assert.equal(bridge.diagnostics.materialBindings,2);
+    right.material.dispose();
+    assert.equal(bridge.diagnostics.materialBindings,1,'disposed bindings leave the live count immediately');
+    await renderer.renderAsync(scene,camera);
+    assert.equal(bridge.diagnostics.materialBindings,2,'the reused material gets a fresh binding');
+    assert.equal(bridge.diagnostics.shadowStats.casters,2,'both boxes cast after material reuse');
+    assert.deepEqual(submittedMaterialColor(colorDraws().at(-1)),[0,.5,.25]);
   }finally{
     renderer.dispose();box.dispose();left.material.dispose();blue.dispose();glass.dispose();
   }

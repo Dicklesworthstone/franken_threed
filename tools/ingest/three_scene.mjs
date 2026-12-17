@@ -48,7 +48,11 @@ const integer=(n,min,max,label)=>{
   if(!Number.isSafeInteger(n)||n<min||n>max)fail('LIMIT',`Invalid ${label}`);return n;
 };
 const finite=(n,label)=>{if(typeof n!=='number'||!Number.isFinite(n))fail('VALUE',`Invalid ${label}`);return n;};
-const same=(a,b)=>a.length===b.length&&a.every((v,i)=>v===b[i]);
+function same(a,b){
+  if(a.length!==b.length)return false;
+  for(let i=0;i<a.length;i++)if(a[i]!==b[i])return false;
+  return true;
+}
 // A private pass changes only these raster fields. Geometry, shaders, texture
 // bindings and the remaining material raster stay on the prepared registration.
 const samePassRaster=(a,b)=>a===b||!!a&&!!b&&a.writeMask===b.writeMask&&
@@ -464,7 +468,7 @@ export async function createGpuThreeScene(device,scene,{
   let programTargetSize=null;
   // Native node draws the last preparation left out, kept for later passes: entry -> preparations since drawn.
   let retired=new Map();
-  let entries=[],lookup=new Map(),renderer,disposed=false,terminal=null,busy=false,preparing=false,prepareVersion=0,sourceDraws=0,logicalDraws=0,drawCalls=0,lastRenderMetadata=null,lastOpaqueShadowFrame=null;
+  let entries=[],lookup=new Map(),renderer,meshOwner,disposed=false,terminal=null,busy=false,preparing=false,prepareVersion=0,sourceDraws=0,logicalDraws=0,drawCalls=0,lastRenderMetadata=null,lastOpaqueShadowFrame=null;
   // End the owner's wait without claiming to cancel already-issued GPU work.
   // Renderer registration still retires its private resources if it resolves late.
   let rejectStopped;
@@ -560,15 +564,18 @@ export async function createGpuThreeScene(device,scene,{
     // these public fields and need not be installed for every culled object.
     const fixed=fixedGeometry(object),view=fixed?.geometry??passMaterialFrame?.instanceFrame?.geometryView?.(g)??g;
     const groups=fixed?.groups??view?.groups;
-    const list=colorMaterials(object);
     // Captured effect passes retain the source morph-atlas generation and bone
     // palette. ShaderLib consumes those accepted inputs directly; rebuilding
     // deformation from later CPU attributes would lose source upload history.
     if(programRoute()&&passMaterialFrame?.instanceFrame?.deformations?.has(object))programDeformed.add(object);
-    const programs=list.every(m=>m?.isShaderMaterial)||(programRoute()&&list.every(m=>!m||programCapable(m)));
-    if(!(g instanceof three.BufferGeometry)||(view.isInstancedBufferGeometry&&!programs&&!capturedNodeObject(object)))fail('GEOMETRY','Expected source BufferGeometry');
+    if(!(g instanceof three.BufferGeometry))fail('GEOMETRY','Expected source BufferGeometry');
     // InstancedBufferGeometry (renderInstances over geometry.instanceCount) draws through programs.
-    if(view.isInstancedBufferGeometry)programGeometries_.add(g);
+    if(view.isInstancedBufferGeometry){
+      const list=colorMaterials(object);
+      const programs=list.every(m=>m?.isShaderMaterial)||(programRoute()&&list.every(m=>!m||programCapable(m)));
+      if(!programs&&!capturedNodeObject(object))fail('GEOMETRY','Expected source BufferGeometry');
+      programGeometries_.add(g);
+    }
     // Captured fixed views already proved rigid. A later geometry replacement
     // cannot redirect an accepted draw into the live deformation owner.
     if(!fixed&&hasThreeDeformation(object)&&!programDeformed.has(object)&&!programToneMapping()&&!programDepthMode()&&!capturedNodeObject(object)){
@@ -1039,23 +1046,24 @@ export async function createGpuThreeScene(device,scene,{
   // blending and sRGB encoding. With tone mapping on the shader-encoded path,
   // every draw is its ShaderLib program; anything else is a TONE_MAPPING error
   // (the facade then keeps its whole-image output pass instead).
-  const programToneMapping=()=>programRoute()&&(programSupport.state?.().toneMapping??three.NoToneMapping)!==three.NoToneMapping;
+  const programToneMapping=(state=programSupport?.state?.())=>(state?.toneMapping??three.NoToneMapping)!==three.NoToneMapping;
   // Non-sRGB WebGL canvas outputs need the source primary/transfer functions
   // in each material. Offscreen programs keep their existing linear contract.
-  const programColorOutput=()=>programRoute()&&programSupport.state?.().canvasOutput===true&&
-    programSupport.state().outputColorSpace!==three.SRGBColorSpace;
+  const programColorOutput=(state=programSupport?.state?.())=>state?.canvasOutput===true&&
+    state.outputColorSpace!==three.SRGBColorSpace;
   // Source logarithmic/reversed depth changes shader and raster conventions,
   // including shadow/deformation variants; every material uses its program.
   const programReversedDepth=()=>programRoute()&&programSupport.state?.().reversedDepthBuffer===true;
-  const programDepthMode=()=>programRoute()&&(programSupport.state?.().logarithmicDepthBuffer===true||programReversedDepth());
+  const programDepthMode=(state=programSupport?.state?.())=>state?.logarithmicDepthBuffer===true||state?.reversedDepthBuffer===true;
   // scene.environment read by programs through r186 PMREM instead of the core's
   // panorama owner: always under in-shader tone mapping, otherwise when the core
   // owner cannot take the source.
-  function programEnvironmentOwned(){
+  function programEnvironmentOwned(state){
     const env=sourceEnvironment();
     if(!programRoute()||!env)return false;
     // Renderer-route PMREMGenerator.fromScene captures: r186 PMREM through programs.
-    if(programToneMapping()||programColorOutput()||programDepthMode()||!environmentEnabled||env.isF3DSceneEnvironment===true)return true;
+    state??=programSupport.state?.();
+    if(programToneMapping(state)||programColorOutput(state)||programDepthMode(state)||!environmentEnabled||env.isF3DSceneEnvironment===true)return true;
     try{environmentApi.inspectThreeEnvironment(env,three,environmentOptions);return false;}
     catch(error){if(String(error?.code).startsWith('THREE_ENVIRONMENT_'))return true;throw error;}
   }
@@ -1370,6 +1378,9 @@ export async function createGpuThreeScene(device,scene,{
   const descriptionKey=(m,topology,object,selected)=>(programCapable(m)&&object?topology+'|'+programVariant(object,selected):topology)+(implicitFlatOf(m,topology,object,selected)?'|flat':'')+(poolInterface(m,object)?'|water':'');
   function materialDescription(m,clippingFrame,topology='triangles',object=null,selected){
     if(materialState(m)?.isShaderMaterial)return programDescription(m,topology,object);
+    // The facade builds a fresh snapshot including device features. Share
+    // it within this route decision only, never across materials or passes.
+    const state=programSupport?.state?.();
     if(object&&programRoute()&&programSupport.shaderLibMaterial(m)){
       // GL point sizes need the program route; elsewhere the core path renders
       // what it admits and the ShaderLib program covers what it rejects.
@@ -1380,10 +1391,9 @@ export async function createGpuThreeScene(device,scene,{
       if(m.isPointsMaterial||m.isLineDashedMaterial||m.isMeshMatcapMaterial||m.isMeshNormalMaterial||object.isLineLoop||object.isSprite)return programDescription(m,topology,object);
       // Keep GL stencil conversion on its existing ShaderLib route. The core
       // material mapper below follows WebGPU's unsigned reference contract.
-      if((m.stencilWrite&&stencilAttachment)||programSupport.state?.().passState)return programDescription(m,topology,object);
-      if(programToneMapping())return toneMappedProgram(()=>programDescription(m,topology,object));
-      if(programColorOutput())return programDescription(m,topology,object);
-      if(programDepthMode())return programDescription(m,topology,object);
+      if((m.stencilWrite&&stencilAttachment)||state?.passState)return programDescription(m,topology,object);
+      if(programToneMapping(state))return toneMappedProgram(()=>programDescription(m,topology,object));
+      if(programColorOutput(state)||programDepthMode(state))return programDescription(m,topology,object);
       if(programTransmissionMode)return programDescription(m,topology,object);
       // Shader hooks (onBeforeCompile/onBeforeRender) need the material's own program.
       if(programDeformed.has(object)||programHooked.has(object)||
@@ -1392,10 +1402,10 @@ export async function createGpuThreeScene(device,scene,{
         m.onBeforeCompile!==three.Material.prototype.onBeforeCompile||m.onBeforeRender!==three.Material.prototype.onBeforeRender)return programDescription(m,topology,object);
       // Program shadow maps are only read by programs: every receiver draws one.
       if(programLightMode&&programSupport.needsLights(m))return programDescription(m,topology,object);
-      if(programEnvironmentOwned()&&(m.isMeshStandardMaterial||m.isMeshLambertMaterial||m.isMeshPhongMaterial))return programDescription(m,topology,object);
+      if(programEnvironmentOwned(state)&&(m.isMeshStandardMaterial||m.isMeshLambertMaterial||m.isMeshPhongMaterial))return programDescription(m,topology,object);
       // WebGL ShaderLib applies fog_fragment AFTER colorspace_fragment (blending in sRGB on
       // sRGB canvas output), whereas the core path blends fog in linear working space.
-      if(sourceFog()!==null&&m.fog===true&&three.SRGBColorSpace!==undefined&&programSupport.state?.().outputColorSpace===three.SRGBColorSpace)return programDescription(m,topology,object);
+      if(sourceFog()!==null&&m.fog===true&&three.SRGBColorSpace!==undefined&&state?.outputColorSpace===three.SRGBColorSpace)return programDescription(m,topology,object);
       // Avoid throwing & capturing ThreeSceneError stacks every frame for ordinary
       // ShaderLib maps rejected by coreDescription, while still falling through to
       // coreDescription whenever an accessor or custom material hook must fail.
@@ -1423,13 +1433,13 @@ export async function createGpuThreeScene(device,scene,{
         catch(programError){throw new ThreeSceneError(programError.code?.replace(/^THREE_(SCENE|PROGRAM|WEBGL_PROGRAM)_/,'')||'MATERIAL',`${error.message}; ShaderLib route: ${programError.message}`);}
       }
     }
+    if(programToneMapping(state))fail('TONE_MAPPING',`In-shader tone mapping needs every draw on the program route: ${m?.type}`);
+    if(programColorOutput(state))fail('MATERIAL',`The selected output color space needs the source material program: ${m?.type}`);
+    if(programDepthMode(state))fail('DEPTH_MODE',`The selected depth mode needs the source material program: ${m?.type}`);
     return coreDescription(m,clippingFrame,topology,object,selected);
   }
   function coreDescription(m,clippingFrame,topology='triangles',object=null,selected){
     const source=m;m=materialState(m);
-    if(programToneMapping())fail('TONE_MAPPING',`In-shader tone mapping needs every draw on the program route: ${m?.type}`);
-    if(programColorOutput())fail('MATERIAL',`The selected output color space needs the source material program: ${m?.type}`);
-    if(programDepthMode())fail('DEPTH_MODE',`The selected depth mode needs the source material program: ${m?.type}`);
     const shading=models.get(Object.getPrototypeOf(m));
     if(!shading)fail('MATERIAL',`Unsupported source material: ${m?.type}`);
     const primitive=m.isLineBasicMaterial?'line':m.isPointsMaterial?'point':'surface';
@@ -4123,7 +4133,11 @@ export async function createGpuThreeScene(device,scene,{
       drawCalls,geometryCount:geometries.size,geometryBytes:geometryBytes(),
       instanceMeshCount:instances.size,instanceBytes:instanceBytes(),
       deformedMeshCount:deformations.size,deformationBytes:deformationBytes(),
-      materialBindings:entries.filter(e=>!e.mesh.disposed).length,rendererBytes:renderer?.allocatedBytes??0,
+      // The normal steady state owns one renderer record per binding.
+      // Retired variants, pending preparation and disposal can break that correspondence.
+      materialBindings:!preparing&&!retired.size&&meshOwner?.meshCount===entries.length
+        ? entries.length : entries.filter(e=>!e.mesh.disposed).length,
+      rendererBytes:renderer?.allocatedBytes??0,
       textures:textureOwner?.diagnostics??null,
       batchHistoryBytes,
       shadowBytes:(shadowOwner?.allocatedBytes??0)+(pendingShadow?.allocatedBytes??0),shadowStats,
@@ -4160,6 +4174,7 @@ export async function createGpuThreeScene(device,scene,{
     const construction=createGpuAnimationRenderer(device,{...renderOptions,shadowPalette,textureTransforms,alphaMaps,alphaTextureComponent:programRoute()?'g':'r',clipping:clippingEnabled,...(backgroundEnabled?{format:renderOptions.format??'rgba8unorm',sampleCount:renderOptions.sampleCount??1}:{}),...(shadowEnabled?{shadows:true,...(shadowCsm3?{shadowMode:'csm3'}:shadowSpotLayers?{shadowMode:'spots'}:{})}:{}),...(environmentEnabled?{environment:true}:{}),...(fogEnabled?{fog:true}:{}),indirectLights:true,threeLights:true,maxMeshes:2*maxBindings}).then(value=>{
       if(disposed||terminal){value.dispose();throw terminal??new ThreeSceneError('DISPOSED','Source scene is disposed');}
       prepareNodeDraws=value.prepareNodeDraws;
+      meshOwner=value;
       renderer=shadowEnabled?shadowApi.withThreeShadowReceivers(value,renderOptions.maxDraws??1024):value;
       if(environmentEnabled)renderer=environmentApi.withThreeEnvironmentReceivers(renderer,renderOptions.maxDraws??1024);
       if(fogEnabled)renderer=fogApi.withThreeFogReceivers(renderer,renderOptions.maxDraws??1024);

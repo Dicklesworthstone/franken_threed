@@ -789,6 +789,15 @@ export function resolveShadowCascadeHashedAlphaFrame(
   return -1;
 }
 
+// Pick the extremal corner independently for each affine row. Keep the
+// corner dot product's operation order, including for shear and reflection.
+function boxEndpoint(m, row, lo, hi, upper) {
+  const a = m[row], b = m[row + 4], c = m[row + 8];
+  return a * ((a >= 0) === upper ? hi.x : lo.x) +
+    b * ((b >= 0) === upper ? hi.y : lo.y) +
+    c * ((c >= 0) === upper ? hi.z : lo.z) + m[row + 12];
+}
+
 function readMeshWorldBounds(mesh) {
   const g = mesh?.geometry;
   if (!g) return null;
@@ -813,17 +822,12 @@ function readMeshWorldBounds(mesh) {
     cz = mw[2] * bs.center.x + mw[6] * bs.center.y + mw[10] * bs.center.z + mw[14];
     r = bs.radius * maxS;
     if (bb) {
-      minX = Infinity; minY = Infinity; minZ = Infinity;
-      maxX = -Infinity; maxY = -Infinity; maxZ = -Infinity;
-      const xs = [bb.min.x, bb.max.x], ys = [bb.min.y, bb.max.y], zs = [bb.min.z, bb.max.z];
-      for (const x of xs) for (const y of ys) for (const z of zs) {
-        const wx = mw[0] * x + mw[4] * y + mw[8] * z + mw[12];
-        const wy = mw[1] * x + mw[5] * y + mw[9] * z + mw[13];
-        const wz = mw[2] * x + mw[6] * y + mw[10] * z + mw[14];
-        if (wx < minX) minX = wx; if (wx > maxX) maxX = wx;
-        if (wy < minY) minY = wy; if (wy > maxY) maxY = wy;
-        if (wz < minZ) minZ = wz; if (wz > maxZ) maxZ = wz;
-      }
+      minX = boxEndpoint(mw, 0, bb.min, bb.max, false);
+      minY = boxEndpoint(mw, 1, bb.min, bb.max, false);
+      minZ = boxEndpoint(mw, 2, bb.min, bb.max, false);
+      maxX = boxEndpoint(mw, 0, bb.min, bb.max, true);
+      maxY = boxEndpoint(mw, 1, bb.min, bb.max, true);
+      maxZ = boxEndpoint(mw, 2, bb.min, bb.max, true);
     } else {
       minX = cx - r; maxX = cx + r; minY = cy - r; maxY = cy + r; minZ = cz - r; maxZ = cz + r;
     }
@@ -975,6 +979,7 @@ export function planAutoShadowStaging(nodes, {
   const directionalLights = [];
   const spotLights = [];
   const candidateMeshes = [];
+  let needsMedian = false;
   let explicitCasterMeshCount = 0;
   let litMeshCount = 0;
 
@@ -1022,6 +1027,7 @@ export function planAutoShadowStaging(nodes, {
 
     const bounds = readMeshWorldBounds(obj);
     const hasBackSide = mats.some(m => m && (m.side === 1 || (three && m.side === three.BackSide)));
+    if (bounds && (hasBackSide || bounds.maxY - bounds.minY < bounds.r * 1e-4)) needsMedian = true;
     candidateMeshes.push({ mesh: obj, bounds, hasBackSide, material });
   }
 
@@ -1112,8 +1118,9 @@ export function planAutoShadowStaging(nodes, {
   const useCsm3 = allowCsm3 && chosen.isDirectionalLight === true && !chosen.isSunLight;
   const camPos = camera ? readWorldPoint(camera, [0, 0, 0]) : null;
 
-  // Compute median bounding radius to filter sky-dome shells (> 50x median or enclosing camera with huge radius)
-  const radii = candidateMeshes.map(c => c.bounds?.r ?? 0).filter(r => r > 1e-4).sort((a, b) => a - b);
+  // Only a thin floor or a back-facing shell can be excluded by size.
+  // When present they still use the median of the entire candidate set.
+  const radii = needsMedian ? candidateMeshes.map(c => c.bounds?.r ?? 0).filter(r => r > 1e-4).sort((a, b) => a - b) : [];
   // Choose the lower middle value so one subject and one enormous plane
   // cannot make the plane itself the baseline for the exclusion test.
   const medianR = radii.length ? radii[Math.floor((radii.length - 1) / 2)] : 0;
@@ -1123,8 +1130,6 @@ export function planAutoShadowStaging(nodes, {
   for (const item of candidateMeshes) {
     const b = item.bounds;
     if (b && medianR > 1e-4) {
-      const distCam = camPos ? Math.hypot(b.cx - camPos[0], b.cy - camPos[1], b.cz - camPos[2]) : Infinity;
-      const enclosesCam = camPos !== null && distCam < b.r * 0.98;
       const oversized = b.r > medianR * 50;
       // A large floor should catch the subject's shadow without expanding
       // the light frustum to the scale of the entire ground plane.
@@ -1134,7 +1139,8 @@ export function planAutoShadowStaging(nodes, {
       }
       // Scale alone cannot distinguish a sky dome from a building. Preserve
       // front-facing geometry in both the caster and receiver depth fits.
-      if (item.hasBackSide && (oversized || (enclosesCam && b.r > Math.max(medianR * 25, 40)))) {
+      if (item.hasBackSide && (oversized || (camPos && b.r > Math.max(medianR * 25, 40) &&
+          Math.hypot(b.cx - camPos[0], b.cy - camPos[1], b.cz - camPos[2]) < b.r * 0.98))) {
         bumpExcluded('sky-shell');
         continue;
       }

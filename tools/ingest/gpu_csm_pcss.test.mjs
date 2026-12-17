@@ -657,6 +657,28 @@ test('F3D-VQ2.7 unit: non-mutating Shadows-by-Default Auto-Stager policy matrix,
   assert.equal(postGuard.casters.has(rTable), true, 'interior furniture must remain a shadow caster');
 });
 
+test('Automatic shadow bounds agree with transformed corners under shear and reflection', () => {
+  const camera = new THREE.PerspectiveCamera();
+  const sun = new THREE.DirectionalLight(0xffffff, 2);
+  const box = new THREE.BoxGeometry(2, 3, 5).translate(2, -1, 3);
+  const mesh = new THREE.Mesh(box, new THREE.MeshStandardMaterial());
+  mesh.matrixWorld.set(-2, .25, .5, 17, .3, 1.5, -.4, 6, .7, -.5, -1.25, -11, 0, 0, 0, 1);
+  box.computeBoundingBox();
+  const world = box.boundingBox.clone().applyMatrix4(mesh.matrixWorld);
+  for (const axis of ['x', 'y', 'z']) for (const sign of [-1, 1]) {
+    const face = (sign < 0 ? world.min : world.max)[axis];
+    for (const offset of [.049, .051]) {
+      world.getCenter(camera.position);
+      camera.position[axis] = face + offset * sign;
+      camera.updateMatrixWorld(true);
+      const plan = planAutoShadowStaging([sun, mesh], {camera, three: THREE, stagingMode: 'full'});
+      assert.equal(plan.cameraInsideCasterBounds, offset < .05, `${axis} face ${sign} at ${offset}`);
+    }
+  }
+  box.dispose();
+  mesh.material.dispose();
+});
+
 test('F3D-VQ2.8 unit: bimodal-alpha classifier, conservative admission, cascade static-vs-temporal hash & shadow-terminator offset', async () => {
   // 1. Bimodal foliage cutout texture (~45% transparent, ~45% opaque, ~10% soft edge) -> ADMIT
   const makeRgbaDataTex = (w, h, alphaFn) => {

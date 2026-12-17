@@ -2075,6 +2075,28 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       try { return this._renderFrame(scene, camera); }
       finally { this._timestampScope = previousTimestamp; this._operationScope = previousOperations; this._inspector.finishRender(uid); }
     }
+    // A warm draw can still queue on a new binding. Its lighting must
+    // retain the same off-camera inputs as a cold capture.
+    _captureLightingOptions(scene, destination, overrideMaterial, passCameraRequired) {
+      if (destination !== this || overrideMaterial || passCameraRequired || !scene.isScene) return {};
+      let profile = destination._dispatcher?.entry(scene)?.room, propCount = 0, propVertices = 0;
+      return {
+        stageCasters: resolvedVisualStaging !== 'none',
+        selectRoomProp: forwardStudio ? object => {
+          if (profile !== null && isRoomPanel(object)) {
+            if (profile === undefined) profile = roomCandidate(scene);
+            return Boolean(profile);
+          }
+          if (propCount >= 32 || !isRoomProp(object)) return false;
+          const g = object.geometry, size = g.index?.count ?? g.attributes.position?.count;
+          if (g.type === 'PlaneGeometry' || !(size > 36 && size + propVertices <= 240000)) return false;
+          if (profile === undefined) profile = roomCandidate(scene);
+          if (!profile?.glossy && !profile?.volume && !profile?.propShadows) return false;
+          propCount++; propVertices += size;
+          return true;
+        } : null,
+      };
+    }
     _makeRequest(scene, camera, clearOnly = null, captureCameras = true, sourceTarget = this._renderTarget,
       sceneLifecycle = null, sourceCanvasOutput = false) {
       const target = this._renderTarget, mipLevel = this._activeMipmapLevel, face = this._activeCubeFace, mrt = this._mrt;
@@ -2298,6 +2320,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
               request.programFrame.cameraSource ??= liveCamera;
               request.programFrame.cameraSnapshot = camSnap;
               mf.instanceFrame = this._passInstances.capture(scene, camSnap, mf, {
+                ...this._captureLightingOptions(scene, destination, overrideMaterial, passCameraRequired),
                 maxValues: Math.max(0, MAX_MATERIAL_CAPTURE_VALUES - this._materialCaptureValues), sortObjects: liveSortObjects, required: false,
                 captureTexture: texture => this._capturePMREMTexture(texture, null, 'Instance morph')});
               if (mf.instanceFrame) {
@@ -2322,24 +2345,8 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
           webglSourceCamera = camera;
           cameraSource ??= camera;
           camera = captureThreeCamera(THREE, camera);
-          let profile = destination._dispatcher?.entry(scene)?.room, propCount = 0, propVertices = 0;
           materialFrame.instanceFrame = this._passInstances.capture(scene, camera, materialFrame, {
-            stageCasters: resolvedVisualStaging !== 'none' && destination === this && !overrideMaterial && !passCameraRequired && scene.isScene,
-            selectRoomProp: forwardStudio && destination === this && !overrideMaterial && !passCameraRequired && scene.isScene ? object => {
-              // The camera can turn away from an emitter or a partition
-              // without removing it from the room's light transport.
-              if (profile !== null && isRoomPanel(object)) {
-                if (profile === undefined) profile = roomCandidate(scene);
-                return Boolean(profile);
-              }
-              if (propCount >= 32 || !isRoomProp(object)) return false;
-              const g = object.geometry, size = g.index?.count ?? g.attributes.position?.count;
-              if (g.type === 'PlaneGeometry' || !(size > 36 && size + propVertices <= 240000)) return false;
-              if (profile === undefined) profile = roomCandidate(scene);
-              if (!profile?.glossy && !profile?.volume && !profile?.propShadows) return false;
-              propCount++; propVertices += size;
-              return true;
-            } : null,
+            ...this._captureLightingOptions(scene, destination, overrideMaterial, passCameraRequired),
             maxValues: MAX_MATERIAL_CAPTURE_VALUES - this._materialCaptureValues - (requiredShadows?.values ?? 0), sortObjects: this.sortObjects, required: passCameraRequired,
             shadowCasters: requiredShadows?.casters,
             selectShadowCasters: requiredShadows?.selectCasters,
@@ -3143,7 +3150,8 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       if (materialFrame?.shadowOnly) return;
       if (initializeOutputDepth) this._targetDepthInitialized.add(initializeOutputDepth);
       const d = destination._dispatcher.entry(scene)?.lastDiagnostics;
-      const idleReused = Boolean(destination === this && this._session?.diagnostics?.renderer?.idleReused);
+      const displayStats = destination === this ? this._session?.diagnostics?.renderer : null;
+      const idleReused = Boolean(displayStats?.idleReused);
       if (idleReused && !this._disposed) {
         // F3D-VQ2.14: Honest actual GPU draw reporting — 0 draws on reused converged frames!
         this.info.f3d.nativeDrawCalls = 0;
@@ -3189,13 +3197,13 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
           this.info.f3d.visualPreset.staging = this._lastStudioGroundTelemetry
             ? {...(d.staging ?? {}), ground: this._lastStudioGroundTelemetry}
             : (d.staging ?? null);
+          const sessDiag = destination === this ? displayStats : this._session?.diagnostics?.renderer;
           if (resolvedDof) {
             this.info.f3d.visualPreset.dof = {
               ...resolvedDof,
-              active: Boolean(this._session?.diagnostics?.renderer?.dofActive),
+              active: Boolean(sessDiag?.dofActive),
             };
           }
-          const sessDiag = this._session?.diagnostics?.renderer;
           if (sessDiag) {
             if (forwardStudio) {
               this.info.f3d.visualPreset.aoMode = sessDiag.contactActive ? 'surface-contact' : 'none';
