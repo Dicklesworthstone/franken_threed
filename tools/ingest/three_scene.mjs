@@ -190,16 +190,19 @@ export function intersectsDaylightMesh(object,frustum,three){
 }
 // Project the local sphere onto view Z. The row length includes nonuniform
 // scale and parent shear, without transforming a box or allocating a matrix.
-function shadowReceiverDepth(bounds,m,v){
+function includeShadowReceiver(bounds,m,v,range){
   if(bounds.boundingSphere===null)bounds.computeBoundingSphere?.();
   const sphere=bounds.boundingSphere;
-  if(!sphere||sphere.radius<0)return 0;
+  if(!sphere||sphere.radius<0)return;
   const x=v[2]*m[0]+v[6]*m[1]+v[10]*m[2];
   const y=v[2]*m[4]+v[6]*m[5]+v[10]*m[6];
   const z=v[2]*m[8]+v[6]*m[9]+v[10]*m[10];
   const depth=-(x*sphere.center.x+y*sphere.center.y+z*sphere.center.z+v[2]*m[12]+v[6]*m[13]+v[10]*m[14]+v[14]);
-  const far=depth+sphere.radius*Math.hypot(x,y,z);
-  return Number.isFinite(far)?far:0;
+  const extent=sphere.radius*Math.hypot(x,y,z);
+  if(Number.isFinite(depth+extent)){
+    range.near=Math.min(range.near,depth-extent);
+    range.far=Math.max(range.far,depth+extent);
+  }
 }
 const DEPTH=['never','always','less','less-equal','equal','greater-equal','greater','not-equal'];
 // Source renderable family -> native primitive topology. LineLoop is excluded:
@@ -2702,11 +2705,11 @@ export async function createGpuThreeScene(device,scene,{
       if(queuedLights)for(const [source,value] of queuedLights)addLight(source,value);
       // The automatic light needs the receiver bounds even with a neutral
       // or default clear. Sky replacement has its own checks below.
-      const daylightView=renderOptions.visualQuality?.daylightSky&&camera.isPerspectiveCamera&&
+      const daylightView=renderOptions.visualQuality?.daylightSky&&(camera.isPerspectiveCamera||camera.isOrthographicCamera)&&
         !camera.isArrayCamera&&phase==='all'&&!passOverride;
       const fitSun=daylightView&&frameStagingPlan?.synthesized&&!shadowOwner?.csm3Active&&shadowOwner?.source.isDirectionalLight;
       const fitReceivers=fitSun||(shadowOwner?.csm3Active&&frameStagingPlan?.synthesized&&shadowCsm3MaxDistance==null);
-      let receiverFar=0;
+      const receiverRange=fitReceivers?{near:Infinity,far:0}:null;
       const opaque=[],transmissive=[],transparent=[],transmissionBacks=[],stack=[{object:root,groupOrder:0}],descriptions=new Map();
       const projectionOrder=!sorting&&passNodeFrame?new Map():null;
       const get=(m,topology,object,selected)=>{
@@ -2832,7 +2835,7 @@ export async function createGpuThreeScene(device,scene,{
             append(object,groupOrder,z);
             if(fitReceivers&&frameStagingPlan.receivers.has(object)&&opaque.length+transmissive.length+transparent.length>before){
               const bounds=object.boundingSphere!==undefined?object:g;
-              receiverFar=Math.max(receiverFar,shadowReceiverDepth(bounds,fixedObject(object).matrixWorld.elements,camera.matrixWorldInverse.elements));
+              includeShadowReceiver(bounds,fixedObject(object).matrixWorld.elements,camera.matrixWorldInverse.elements,receiverRange);
             }
             }else if(hiddenProps && object.isMesh && hiddenProps.length<32 && !object.isBatchedMesh)hiddenProps.push(object);
           }
@@ -2922,8 +2925,11 @@ export async function createGpuThreeScene(device,scene,{
         if(cy-y<min[1])min[1]=cy-y; if(cy+y>max[1])max[1]=cy+y;
         if(cz-z<min[2])min[2]=cz-z; if(cz+z>max[2])max[2]=cz+z;
       };
+      // Moving the eye along the orthographic view axis changes depth, not
+      // image scale. Fit the occupied interval instead of the first 32 units.
+      const receiverFar=receiverRange?.far??0;
       const fitSunDistance=fitSun&&lighting.lights[lightIndex]?.direction?.[1]<0
-        ? Math.min(receiverFar,32*daylightUnit(camera)):0;
+        ? (camera.isOrthographicCamera?receiverFar:Math.min(receiverFar,32*daylightUnit(camera))):0;
       let casterBounds=null;
       if(lightIndex>=0&&!reuseOpaqueShadow&&(shadowOwner.csm3Active||fitSunDistance>0)&&casterObjects.length){
         const box={min:[Infinity,Infinity,Infinity],max:[-Infinity,-Infinity,-Infinity]};
@@ -2939,9 +2945,8 @@ export async function createGpuThreeScene(device,scene,{
         : shadowSpotLayers?shadowOwner.capture(camera,{spots:frameStagingPlan.spots.map(source=>({source,lightIndex:lightSources.indexOf(source)}))})
         : shadowOwner.capture(camera,{
             stagingPlan:frameStagingPlan,casterBounds,
-            // Limit expansive landscapes to the near field. A compact
-            // subject can use the entire map at any camera distance.
             fitSunDistance,
+            fitSunNear:camera.isOrthographicCamera?receiverRange?.near:undefined,
           });
       // Fitted automatic maps can see many more objects than the camera.
       // Avoid describing a color program for each depth draw. The normal
@@ -3660,7 +3665,9 @@ export async function createGpuThreeScene(device,scene,{
       const prepared=preparedFrame();
       // Snapshot daylight before encoding so the material and the camera
       // see the same sky, including on an asynchronous first presentation.
-      const allowSky=renderOptions.visualQuality?.daylightSky;
+      // Orthographic views have no perspective sky projection. Keep their
+      // Studio fill even on a neutral clear when fitting the sun.
+      const allowSky=renderOptions.visualQuality?.daylightSky&&!camera.isOrthographicCamera;
       const plainStage=(studioFootprint||allowSky)&&phase==='all'&&!transparentItems.length&&!backgroundOwner&&!fogFrame&&!passOverride&&
         !clippingFrame?.planes.length&&!arrayViews&&clearPolicy.clearColor?.[3]===1&&
         clearPolicy.loadOp!=='load'&&clearPolicy.depthLoadOp!=='load';

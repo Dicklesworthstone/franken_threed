@@ -85,6 +85,7 @@ export function computeAutoCsmCascades(light, viewCamera, {
   layerHeight,
   mapWidth,
   mapHeight,
+  minDistance = 0,
   maxDistance,
   receiverFar = 0,
   texelSnap = true,
@@ -101,7 +102,7 @@ export function computeAutoCsmCascades(light, viewCamera, {
   }
   const tileW = Math.max(1, layerWidth ?? mapWidth ?? 1024);
   const tileH = Math.max(1, layerHeight ?? mapHeight ?? tileW);
-  const near = Math.max(viewCamera?.near ?? 0.1, 1e-3);
+  const near = Math.max(viewCamera?.near ?? 0.1, 1e-3, Math.min(minDistance, viewCamera?.far ?? 100));
   const far = Math.min(Math.max(viewCamera?.far ?? 100, near + 0.1), Math.max(maxDistance ?? 120, near + 1.0));
   const lam = Math.max(0.0, Math.min(1.0, lambda));
   const ovRatio = Math.max(0.0, Math.min(0.4, overlapRatio));
@@ -151,10 +152,15 @@ export function computeAutoCsmCascades(light, viewCamera, {
   let tanX = 0, tanY = 0;
   let orthoLeft = -1, orthoRight = 1, orthoBottom = -1, orthoTop = 1;
   if (isOrtho) {
-    orthoLeft = (viewCamera.left ?? -1) / camZoom;
-    orthoRight = (viewCamera.right ?? 1) / camZoom;
-    orthoBottom = (viewCamera.bottom ?? -1) / camZoom;
-    orthoTop = (viewCamera.top ?? 1) / camZoom;
+    // OrthographicCamera zooms about its frustum midpoint, even off axis.
+    const left = viewCamera.left ?? -1, right = viewCamera.right ?? 1;
+    const bottom = viewCamera.bottom ?? -1, top = viewCamera.top ?? 1;
+    const cx = (left + right) / 2, cy = (bottom + top) / 2;
+    const dx = (right - left) / (2 * camZoom), dy = (top - bottom) / (2 * camZoom);
+    orthoLeft = cx - dx;
+    orthoRight = cx + dx;
+    orthoBottom = cy - dy;
+    orthoTop = cy + dy;
   } else {
     const effFovDeg = typeof viewCamera?.getEffectiveFOV === 'function'
       ? viewCamera.getEffectiveFOV()
@@ -1514,14 +1520,15 @@ export async function createGpuThreeShadow(device, light, {three, maxBytes = 64 
         if (staged && light.isSpotLight) {
           ({viewProjection, frustum} = stagedSpotProjection(three, light));
         } else if (captureOptions.fitSunDistance > 0 && autoSun &&
-                   viewCamera?.isPerspectiveCamera && !viewCamera.view?.enabled && !viewCamera.filmOffset &&
+                   (viewCamera?.isPerspectiveCamera || viewCamera?.isOrthographicCamera) && !viewCamera.view?.enabled && !viewCamera.filmOffset &&
                    detectUntouchedShadowDefaults(light).cameraUntouched && camera.zoom === 1 && !camera.view?.enabled &&
                    camera.projectionMatrix.equals(clip.makeOrthographic(-5, 5, 5, -5, .5, 500, camera.coordinateSystem))) {
           // Fit the existing single map. Keep small camera moves within
           // its texel-snapped guard band, without moving the public light.
           const [fit] = computeAutoCsmCascades(light, viewCamera, {
             cascades: 1, layerWidth: effWidth, layerHeight: effHeight, texelSnap,
-            maxDistance: captureOptions.fitSunDistance, casterBounds: captureOptions.casterBounds, focusCasters: true,
+            minDistance: captureOptions.fitSunNear, maxDistance: captureOptions.fitSunDistance,
+            casterBounds: captureOptions.casterBounds, focusCasters: true,
             guardBandStates: staticCache ? guardBandStates : null,
           });
           fitted = true;

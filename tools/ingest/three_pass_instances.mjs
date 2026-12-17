@@ -232,7 +232,7 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
     for (const object of geometries.keys()) {
       const candidate = candidates.get(object);
       if (visibility.get(object) && (layers.get(object) & camera.layers.mask) !== 0) {
-        const colorVisible = !object.frustumCulled || (intersectsCamera && camera.isPerspectiveCamera && !camera.isArrayCamera
+        const colorVisible = !object.frustumCulled || (intersectsCamera && (camera.isPerspectiveCamera || camera.isOrthographicCamera) && !camera.isArrayCamera
           ? intersectsCamera(object, frustum, three) : object.intersectsFrustum(frustum));
         if (colorVisible) colorSelected.add(object);
         // Shadows project the whole caster set from the light. An object outside

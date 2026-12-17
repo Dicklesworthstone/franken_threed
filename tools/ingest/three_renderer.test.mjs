@@ -1662,23 +1662,29 @@ test('Studio keeps a sheared caster crossing the fitted sun boundary and drops i
   box.boundingSphere.radius*=.5;
   await renderer.renderAsync(scene,camera);
   assert.equal(colorCount(),1,'shrinking the sphere must also be observed');
-  edge.matrix.elements[12]=right+1.3;edge.matrixWorldNeedsUpdate=true;
   // A supplied device initializes synchronously and hides the pre-init
   // selection made by the first animation frame in a compiled WebGL app.
-  const owned=recordingDevice();
-  let destroyed=0;
-  owned.destroy=()=>{destroyed++;};
-  const Pending=createWebGLRendererClass(TC,{visualPreset:'studio',forwardStudio:true,
-    gpu:{requestAdapter:async()=>({requestDevice:async()=>owned})}});
-  const cold=new Pending({canvas:canvasFixture().canvas});
-  t.after(()=>{cold.dispose();assert.equal(destroyed,1);});
-  cold.render(scene,camera);
-  edge.matrix.elements[12]+=3;edge.matrixWorldNeedsUpdate=true;
-  await flush(cold);
-  assert.equal(cold._deferredError,null);
-  assert.equal(cold._dispatcher.entry(scene).bridge.diagnostics.sourceDraws,2,'the first captured frame must match the live view');
-  await renderer.renderAsync(scene,camera);
-  assert.equal(colorCount(),1,'only the subject remains in the camera');
+  const ortho=new TC.OrthographicCamera(-right,right,right/2,-right/2,.1,900);
+  ortho.position.copy(camera.position);
+  for(const view of [camera,ortho]){
+    const owned=recordingDevice();
+    let destroyed=0;
+    owned.destroy=()=>{destroyed++;};
+    const Pending=createWebGLRendererClass(TC,{visualPreset:'studio',forwardStudio:true,
+      gpu:{requestAdapter:async()=>({requestDevice:async()=>owned})}});
+    const cold=new Pending({canvas:canvasFixture().canvas});
+    t.after(()=>{cold.dispose();assert.equal(destroyed,1);});
+    edge.matrix.elements[12]=right+1.3;edge.matrixWorldNeedsUpdate=true;
+    await renderer.renderAsync(scene,view);
+    assert.equal(colorCount(),2);
+    cold.render(scene,view);
+    edge.matrix.elements[12]+=3;edge.matrixWorldNeedsUpdate=true;
+    await flush(cold);
+    assert.equal(cold._deferredError,null);
+    assert.equal(cold._dispatcher.entry(scene).bridge.diagnostics.sourceDraws,2,'the first captured frame must match the live view');
+    await renderer.renderAsync(scene,view);
+    assert.equal(colorCount(),1,'only the subject remains in the camera');
+  }
 });
 
 test('Studio fits the daylight map off origin, reuses it and respects authored shadow settings',async()=>{
@@ -1692,9 +1698,9 @@ test('Studio fits the daylight map off origin, reuses it and respects authored s
   const lightCamera=sun.shadow.camera,original=lightCamera.matrixWorld.clone();
   scene.background=new TC.Color(0xa5bddc);
   scene.add(sun,subject);
-  const draw=async()=>{
+  const draw=async(view=camera)=>{
     const start=device.snapshots.length;
-    await renderer.renderAsync(scene,camera);
+    await renderer.renderAsync(scene,view);
     const list=device.snapshots.slice(start).flat();
     const surface=list.find(d=>d.pipeline.fragment?.module.code.includes('fn projected_shadow('));
     const words=index=>{
@@ -1746,6 +1752,32 @@ test('Studio fits the daylight map off origin, reuses it and respects authored s
     assert.ok(Math.max(Math.abs(farPoint.x),Math.abs(farPoint.y))<.68,'a compact subject stays inside the unfaded region');
     const halfWidth=1/new TC.Vector3().setFromMatrixColumn(distant.clip.clone().transpose(),0).length();
     assert.ok(halfWidth<6.2,`a 3 by 3 slab wastes the daylight map at half-width ${halfWidth}`);
+    // An unrelated caster prevents the compact-caster fit from masking an
+    // oversized depth interval or an incorrectly centered zoom.
+    const outlier=new TC.Mesh(subject.geometry,subject.material);
+    outlier.position.x=-400;
+    scene.add(outlier);
+    const ortho=new TC.OrthographicCamera(36,44,3,-3,.1,600);
+    ortho.zoom=2;
+    ortho.updateProjectionMatrix();
+    scene.background.set(0xf0f0f0);
+    for(const x of [40,160]){
+      ortho.position.set(x-40,0,160);
+      subject.position.x=x;
+      const frame=await draw(ortho);
+      assert.equal(frame.mode,6,'automatic orthographic daylight');
+      assert.equal(frame.fill,1,'a fitted orthographic sun keeps the Studio fill');
+      const point=subject.position.clone().applyMatrix4(frame.clip);
+      assert.ok(Math.max(Math.abs(point.x),Math.abs(point.y))<.68&&point.z>0&&point.z<1);
+      const radius=1/new TC.Vector3().setFromMatrixColumn(frame.clip.clone().transpose(),0).length();
+      assert.ok(radius<6,`orthographic fit spans empty space between camera and subject: ${radius}`);
+      assert.ok(frame.depth,'panning to a new subject must refresh the map');
+      assert.equal((await draw(ortho)).depth,undefined,'unchanged orthographic view reuses depth');
+      assert.equal(renderer.info.f3d.visualPreset.daylightSky,false);
+    }
+    assert.ok(lightCamera.matrixWorld.equals(original));
+    scene.remove(outlier);
+    scene.background.set(0xa5bddc);
     subject.matrixAutoUpdate=false;
     subject.matrix.set(-3,2,1,160, 0,.1,0,0, 0,1,2,0, 0,0,0,1);
     subject.matrixWorldNeedsUpdate=true;
