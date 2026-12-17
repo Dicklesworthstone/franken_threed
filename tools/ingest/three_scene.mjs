@@ -61,10 +61,15 @@ const rgb=color=>[color.r,color.g,color.b];
 const position=object=>{const e=object.matrixWorld.elements;return [e[12],e[13],e[14]];};
 // Only infer open air from a sky-coloured clear and an above-horizon key.
 // An arbitrary backdrop or a depthless overlay must keep its authored colour.
+function daylightBackdrop(camera,r,g,b){
+  return camera.isPerspectiveCamera && !camera.isArrayCamera &&
+    b>=.28 && b<=1 && b>=g && g>=r && r>=.23*b && g>=.54*b && b-r>=.04;
+}
+// Scale only when both clip planes indicate a large-unit world.
+const daylightUnit=camera=>Math.max(1,Math.min(camera.near*40,camera.far/850));
 function daylightProjection(draws,camera,clear,lights,three){
   const [r,g,b]=clear;
-  if(!camera.isPerspectiveCamera || camera.isArrayCamera ||
-     !(b>=.28 && b<=1 && b>=g && g>=r && r>=.23*b && g>=.54*b && b-r>=.04))return null;
+  if(!daylightBackdrop(camera,r,g,b))return null;
   let key,lum=0;
   for(const light of lights){
     if(light.type!=='directional'||light.direction[1]>=0)continue;
@@ -78,7 +83,7 @@ function daylightProjection(draws,camera,clear,lights,three){
   if(Math.abs(Math.hypot(e[1],e[5],e[9])-1)>.001)return null;
   // In large-unit worlds a fixed nine-unit clear zone can already be
   // behind the nearest surface. Scale only when both clip planes agree.
-  const unit=Math.max(1,Math.min(camera.near*40,camera.far/850));
+  const unit=daylightUnit(camera);
   // The sky must survive looking upwards until every mesh is culled.
   // Only the optional ground reflection depends on visible geometry.
   let paving;
@@ -2559,7 +2564,11 @@ export async function createGpuThreeScene(device,scene,{
       };
       const queuedLights=passBackgroundState?.queuedLights;
       if(queuedLights)for(const [source,value] of queuedLights)addLight(source,value);
-      const fitReceivers=shadowOwner?.csm3Active&&frameStagingPlan?.synthesized&&shadowCsm3MaxDistance==null;
+      const backdrop=renderOptions.visualQuality?.daylightSky&&frameStagingPlan?.synthesized&&backgroundScene().background;
+      const fitSun=backdrop?.isColor&&!shadowOwner?.csm3Active&&shadowOwner?.source.isDirectionalLight&&phase==='all'&&
+        !environmentFrame&&!fogFrame&&!scene.fog&&!passOverride&&!passNodeFrame?.background&&
+        daylightBackdrop(camera,backdrop.r,backdrop.g,backdrop.b);
+      const fitReceivers=fitSun||(shadowOwner?.csm3Active&&frameStagingPlan?.synthesized&&shadowCsm3MaxDistance==null);
       let receiverFar=0;
       const opaque=[],transmissive=[],transparent=[],transmissionBacks=[],stack=[{object:root,groupOrder:0}],descriptions=new Map(),projectionOrder=new Map();
       const get=(m,topology,object=null)=>{
@@ -2746,10 +2755,10 @@ export async function createGpuThreeScene(device,scene,{
         return [cx,cy,cz,bs.radius*maxScale];
       };
       let casterBounds=null;
-      if(!reuseOpaqueShadow&&shadowOwner?.csm3Active&&casterObjects.length){
+      if(!reuseOpaqueShadow&&(shadowOwner?.csm3Active||fitSun)&&casterObjects.length){
         let minX=Infinity,minY=Infinity,minZ=Infinity,maxX=-Infinity,maxY=-Infinity,maxZ=-Infinity;
         for(const obj of casterObjects){
-          const sp=objectWorldSphere(obj);
+          const sp=objectWorldSphere(obj,fitSun);
           if(!sp)continue;
           const [cx,cy,cz,r]=sp;
           if(cx-r<minX)minX=cx-r; if(cy-r<minY)minY=cy-r; if(cz-r<minZ)minZ=cz-r;
@@ -2760,7 +2769,13 @@ export async function createGpuThreeScene(device,scene,{
       const shadowFrame=lightIndex<0?null:reuseOpaqueShadow?lastOpaqueShadowFrame.frame:shadowOwner.csm3Active
         ? shadowOwner.capture(camera,{frameIndex:options.temporalFrameIndex??0,taaEnabled:options.taaEnabled!==false,taaResetFrame:options.taaResetFrame===true,casterBounds,receiverFar})
         : shadowSpotLayers?shadowOwner.capture(camera,{spots:frameStagingPlan.spots.map(source=>({source,lightIndex:lightSources.indexOf(source)}))})
-        : shadowOwner.capture(camera);
+        : shadowOwner.capture(camera,{
+            stagingPlan:frameStagingPlan,casterBounds,
+            // Limit expansive landscapes to the near field. A compact
+            // subject can use the entire map at any camera distance.
+            fitSunDistance:fitSun&&lighting.lights[lightIndex]?.direction?.[1]<0
+              ? Math.min(receiverFar,32*daylightUnit(camera)):0,
+          });
       if(!reuseOpaqueShadow&&shadowFrame?.update)for(const object of casterObjects)
         if(!object.frustumCulled||shadowFrame.frustum===null||object.intersectsFrustum(shadowFrame.frustum))append(object,0,0,true);
       let nativeBackground = null;
@@ -3381,7 +3396,11 @@ export async function createGpuThreeScene(device,scene,{
           }
           const hk=item.desc[i].hashedAlphaKind??null;
           if(!item.shadowPass&&item.desc[i].coat)item.bindings[i].mesh.setClearcoat(item.desc[i].coat);
+          // With receiver-plane bias we can store the entry surface.
+          // Exit depths detach a curved caster from the ground at contact.
           if(item.shadowPass)shadowDraws.push({mesh:casters.get(item.bindings[i]),...common,baseColor:values.baseColor,
+            ...(shadowFrame.fitted&&shadowFrame.receiverPlane&&item.desc[i].options.side==='front'&&
+                materialState(item.material).shadowSide==null?{flipShadowSide:true}:{}),
             ...(shadowOwner?.csm3Active||shadowSpotLayers?{casterKey:item.object,casterSubKey:`${i}:${first}:${count}`,worldSphere:objectWorldSphere(item.object,shadowSpotLayers),neverPromote:Boolean(item.object.isSkinnedMesh||item.object.isInstancedMesh||item.object.morphTargetInfluences?.length||item.bindings[i].deformation)}:{}),
             ...(hk&&hashedAlphaEnabled&&options.taaEnabled!==false&&hashedAlphaTaaActive?{hashedAlpha:true}:{}),
             ...(textureTransforms&&shadowUsesAlpha(item.desc[i])?{mapTransforms:opacityFields(values.mapTransforms)}:{}),
@@ -3426,6 +3445,7 @@ export async function createGpuThreeScene(device,scene,{
       const daylight=plainStage&&allowSky&&!studio&&!passNodeFrame?.background&&!sourceBackground()&&!scene.fog
         ? daylightProjection(opaque,camera,clearPolicy.clearColor,lighting.lights,three) : null;
       if(daylight && !environmentFrame){
+        if(shadowFrame?.fitted)lighting.daylight=daylight[11];
         let panes,emitters;
         for(const item of opaque){
           if(item.object.instanceColor||item.bindings[0].deformation)continue;

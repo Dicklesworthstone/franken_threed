@@ -1483,6 +1483,91 @@ test('forward Studio only grounds opaque model views without an authored floor',
   mesh.geometry.dispose();mesh.material.dispose();floor.geometry.dispose();
 });
 
+test('Studio fits the daylight map off origin, reuses it and respects authored shadow settings',async()=>{
+  const TC=await import(pathToFileURL(path.join(root,'build/three.module.js')));
+  const Renderer=createWebGLRendererClass(TC,{visualPreset:'studio',forwardStudio:true});
+  const device=recordingDevice(),renderer=new Renderer({canvas:canvasFixture().canvas,device});
+  const scene=new TC.Scene(),camera=new TC.PerspectiveCamera(50,2,.1,900);
+  const sun=new TC.DirectionalLight(0xffdfaa,4),subject=new TC.Mesh(new TC.BoxGeometry(),new TC.MeshStandardMaterial());
+  subject.scale.set(3,.1,3); // A slab supplies its own ground, disabling the studio sweep.
+  sun.position.set(-9,6,4);
+  const lightCamera=sun.shadow.camera,original=lightCamera.matrixWorld.clone();
+  scene.background=new TC.Color(0xa5bddc);
+  scene.add(sun,subject);
+  const draw=async()=>{
+    const start=device.snapshots.length;
+    await renderer.renderAsync(scene,camera);
+    const list=device.snapshots.slice(start).flat();
+    const surface=list.find(d=>d.pipeline.fragment?.module.code.includes('fn projected_shadow('));
+    const words=index=>{
+      const buffer=surface.groups.get(1).group.entries.find(e=>e.binding===index).resource.buffer;
+      const bytes=surface.contents.get(buffer);
+      return new Float32Array(bytes.buffer,bytes.byteOffset);
+    };
+    const data=words(1);
+    return {clip:new TC.Matrix4().fromArray(data),mode:data[23],bias:data[17],fill:words(0)[6],
+      depth:list.find(d=>d.pipeline.label?.startsWith('f3d-three-shadow/'))?.pipeline.primitive};
+  };
+  try{
+    await renderer.init();
+    for(const x of [0,160]){
+      camera.position.set(x,0,6);
+      subject.position.x=x;
+      const f=await draw();
+      assert.equal(f.mode,6);
+      assert.ok(f.fill>0&&f.fill<.2,`daylight fill ${f.fill} at ${x}`);
+      const p=subject.position.clone().applyMatrix4(f.clip);
+      assert.ok(Math.abs(p.x)<.8&&Math.abs(p.y)<.8&&p.z>0&&p.z<1);
+      assert.equal(f.depth.frontFace,'cw');
+      assert.equal(f.depth.cullMode,'front');
+      assert.equal((await draw()).depth,undefined,'unchanged view reuses the static depth');
+    }
+    assert.ok(lightCamera.matrixWorld.equals(original));
+    camera.position.z=180;
+    const distant=await draw();
+    const farPoint=subject.position.clone().applyMatrix4(distant.clip);
+    assert.ok(Math.max(Math.abs(farPoint.x),Math.abs(farPoint.y))<.68,'a compact subject stays inside the unfaded region');
+    camera.position.z=6;
+    const stable=await draw();
+    camera.position.x+=.03;
+    assert.equal((await draw()).depth,undefined,'guard band covers a sub-step');
+    sun.shadow.autoUpdate=false;
+    sun.position.x=9;
+    const frozen=await draw();
+    assert.equal(frozen.mode,6);
+    assert.equal(frozen.depth,undefined);
+    assert.ok(frozen.clip.equals(stable.clip));
+    sun.shadow.autoUpdate=true;
+    assert.ok(!(await draw()).clip.equals(stable.clip));
+    subject.scale.x=-3;
+    assert.equal((await draw()).depth.frontFace,'ccw');
+    subject.material.shadowSide=TC.BackSide;
+    assert.equal((await draw()).depth.frontFace,'cw');
+    sun.shadow.bias=-.001;
+    const biased=await draw();
+    assert.equal(biased.mode,5);
+    assert.equal(biased.bias,Math.fround(.001));
+    sun.shadow.bias=0;
+    lightCamera.projectionMatrix.elements[12]=.25;
+    assert.equal((await draw()).mode,4,'a custom light projection is authoritative');
+    lightCamera.zoom=2;
+    lightCamera.updateProjectionMatrix();
+    const authored=await draw();
+    assert.equal(authored.mode,4);
+    assert.equal(authored.fill,1);
+    assert.ok(Math.abs(subject.position.clone().applyMatrix4(authored.clip).x)>1);
+    lightCamera.zoom=1;
+    lightCamera.updateProjectionMatrix();
+    assert.equal((await draw()).mode,6);
+    sun.castShadow=subject.castShadow=subject.receiveShadow=renderer.shadowMap.enabled=true;
+    const explicit=await draw();
+    assert.equal(explicit.mode,3,'explicit shadows use the authored camera and bias policy');
+    assert.ok(Math.abs(subject.position.clone().applyMatrix4(explicit.clip).x)>1);
+    subject.castShadow=false;
+    assert.equal((await draw()).mode,6,'dropping the last explicit caster resumes staging');
+  }finally{renderer.dispose();subject.geometry.dispose();subject.material.dispose();}
+});
+
 test('Studio follows daylight and resident paving while respecting authored backgrounds and depthless overlays',async()=>{
   const TC=await import(pathToFileURL(path.join(root,'build/three.module.js')));
   const Renderer=createWebGLRendererClass(TC,{visualPreset:'studio',forwardStudio:true});

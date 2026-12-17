@@ -91,6 +91,7 @@ export function computeAutoCsmCascades(light, viewCamera, {
   overlapRatio = 0.10,
   baseNormalBias = 0,
   casterBounds = null,
+  focusCasters = false,
   guardBandStates = null,
   guardBandFactors = [1.12, 1.25, 1.25],
   three,
@@ -198,6 +199,19 @@ export function computeAutoCsmCascades(light, viewCamera, {
     let tightRadius = 0.01;
     for (const p of corners) {
       tightRadius = Math.max(tightRadius, Math.hypot(p[0] - cx, p[1] - cy, p[2] - cz));
+    }
+    // For a compact subject the projection of every shadow lies inside
+    // its casters' light-space footprint, even with a distant camera.
+    // Leave the outer third free for filtering and the edge fade.
+    if (focusCasters && cascades === 1 && casterBounds?.min && casterBounds.max) {
+      const {min, max} = casterBounds;
+      const radius = 0.75 * Math.hypot(max[0] - min[0], max[1] - min[1], max[2] - min[2]);
+      if (radius > 0 && radius < tightRadius) {
+        cx = (min[0] + max[0]) * 0.5;
+        cy = (min[1] + max[1]) * 0.5;
+        cz = (min[2] + max[2]) * 0.5;
+        tightRadius = radius;
+      }
     }
     tightRadius = Math.ceil(tightRadius * (1 + 2 / tileW) * 16) / 16;
 
@@ -426,6 +440,7 @@ export function buildStaticShadowSignature(frame, draws, resolveMeta = null) {
       d.first ?? -1,
       d.count ?? -1,
       d.instanceCount ?? 1,
+      d.flipShadowSide === true ? 1 : 0,
       d.alphaCutoff ?? -1,
       d.clipIntersection === true ? 1 : 0,
     );
@@ -1448,9 +1463,31 @@ export async function createGpuThreeShadow(device, light, {three, maxBytes = 64 
           normalBias: shadow.normalBias, strength: shadow.intensity, radius: shadow.radius});
         frames.add(frame); return frame;
       }
+      // Toggling castShadow can change staging without replacing the light
+      // or allocating a different map. Use the same plan as caster selection.
+      const staged = captureOptions.stagingPlan?.synthesized ?? synthesized;
+      const stagedBias = captureOptions.stagingPlan ? captureOptions.stagingPlan.overrideBias : overrideBias;
+      const autoSun = staged && light.isDirectionalLight && filter === 'pcss';
+      let fitted = !update && renderedFrame?.fitted === true;
+      let fitState = null;
       if (update) {
-        if (synthesized && light.isSpotLight) {
+        if (staged && light.isSpotLight) {
           ({viewProjection, frustum} = stagedSpotProjection(three, light));
+        } else if (captureOptions.fitSunDistance > 0 && autoSun &&
+                   viewCamera?.isPerspectiveCamera && !viewCamera.view?.enabled && !viewCamera.filmOffset &&
+                   detectUntouchedShadowDefaults(light).cameraUntouched && camera.zoom === 1 && !camera.view?.enabled &&
+                   camera.projectionMatrix.equals(clip.makeOrthographic(-5, 5, 5, -5, .5, 500, camera.coordinateSystem))) {
+          // Fit the existing single map. Keep small camera moves within
+          // its texel-snapped guard band, without moving the public light.
+          const [fit] = computeAutoCsmCascades(light, viewCamera, {
+            cascades: 1, layerWidth: effWidth, layerHeight: effHeight, texelSnap,
+            maxDistance: captureOptions.fitSunDistance, casterBounds: captureOptions.casterBounds, focusCasters: true,
+            guardBandStates: staticCache ? guardBandStates : null,
+          });
+          fitted = true;
+          fitState = fit.nextGuardBandState;
+          viewProjection = fit.viewProjection;
+          frustum = new three.Frustum().setFromProjectionMatrix(clip.fromArray(viewProjection), three.WebGPUCoordinateSystem);
         } else {
           shadow.updateMatrices(light); check();
           clip.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
@@ -1468,11 +1505,11 @@ export async function createGpuThreeShadow(device, light, {three, maxBytes = 64 
       // A fixed fraction of the default 499.5-unit depth range can detach
       // small casters by 20 cm. Only synthesized directional PCSS can infer
       // a receiver footprint. Capture edits to authored bias on every frame.
-      const defaults = shadowBiasIsZero(light) && overrideBias !== null;
-      const autoSun = synthesized && light.isDirectionalLight && filter === 'pcss';
+      const defaults = shadowBiasIsZero(light) && stagedBias !== null;
       const receiverPlane = defaults && autoSun && shadow.normalBias === 0;
       const frame = Object.freeze({update, viewProjection, frustum,
-        bias: defaults ? (autoSun ? 0 : -overrideBias) : -shadow.bias,
+        ...(fitted ? {fitted, fitState} : {}),
+        bias: defaults ? (autoSun ? 0 : -stagedBias) : -shadow.bias,
         ...(receiverPlane ? {receiverPlane:true} : {}),
         normalBias: shadow.normalBias, strength: shadow.intensity,
         radius: autoSun ? Math.max(3, shadow.radius) : shadow.radius});
@@ -1696,6 +1733,7 @@ export async function createGpuThreeShadow(device, light, {three, maxBytes = 64 
             const next = map.sample(device); live();
             snapshot = next; rendered++;
             lastStaticSig = sig;
+            guardBandStates[0] = frame.fitState ?? null;
             shape.shadow.needsUpdate = false;
           }
         } else if (draws.length) fail('FRAME', 'A frozen shadow frame does not accept new caster draws');
@@ -1735,6 +1773,7 @@ export async function createGpuThreeShadow(device, light, {three, maxBytes = 64 
       }
       return {map: owner, lightIndex, bias: frame.bias, normalBias: frame.normalBias, strength: frame.strength,
         filter, radius: frame.radius,
+        ...(frame.fitted ? {fitted:true} : {}),
         ...(frame.receiverPlane ? {receiverPlane:true} : {}),
         ...(frame.cascades ? {cascades: frame.cascades.map(c => ({viewProjection: c.viewProjection, tile: c.tile, cascade: c.cascade}))} : {})};
     },

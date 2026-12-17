@@ -215,8 +215,9 @@ fn sun_cascade_shadow(clip_from_world: mat4x4<f32>, tile: vec4<f32>, shifted: ve
   let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
   let reference = ndc.z - shadow_info.options.y;
   var visible = 0.0;
-  let plane = shadow_info.texel.w == 4.0;
-  if (shadow_info.texel.w == 3.0 || plane) {
+  let plane = shadow_info.texel.w == 4.0 || shadow_info.texel.w == 6.0;
+  let fitted = shadow_info.texel.w >= 5.0;
+  if (shadow_info.texel.w == 3.0 || plane || fitted) {
     // Opt-in PCSS (Percentage-Closer Soft Shadows): 12-tap IGN Vogel blocker search
     // using raw depth reads via textureLoad(shadow_depth, ...), contact-hardening
     // penumbra estimation, and 16-tap variable-radius hardware PCF.
@@ -278,7 +279,13 @@ fn sun_cascade_shadow(clip_from_world: mat4x4<f32>, tile: vec4<f32>, shifted: ve
       let tap = clamp(uv + vec2<f32>(cos(theta), sin(theta)) * r * filter_radius, vec2<f32>(0.0), vec2<f32>(1.0));
       visible += textureSampleCompareLevel(shadow_depth, shadow_sampler, tap, ${layer}compare_z + dot(gradient,tap-uv));
     }
-    return mix(1.0, visible / 16.0, shadow_info.options.w);
+    // Only the camera-fitted map has a moving boundary. Taper its
+    // outer band before the out-of-map return above becomes visible.
+    var strength = shadow_info.options.w;
+    if (fitted) {
+      strength *= 1.0 - smoothstep(0.68, 0.98, max(abs(ndc.x), abs(ndc.y)));
+    }
+    return mix(1.0, visible / 16.0, strength);
   }
   if (shadow_info.texel.w == 1.0) {
     // r186 PCFShadowFilter: five Vogel-disk taps of radius * texelSize.x,
@@ -341,7 +348,7 @@ export function packProjectedShadow(device, input, lighting, output, fail, spots
   if (!input || typeof input !== "object" || Array.isArray(input))
     fail("ANIMATION_RENDER_SHADOW", "Expected a projected shadow descriptor");
   for (const key of Object.keys(input))
-    if (!["map", "lightIndex", "bias", "normalBias", "strength", "filter", "radius", "cascades", "glFragHeight", "receiverPlane"].includes(key))
+    if (!["map", "lightIndex", "bias", "normalBias", "strength", "filter", "radius", "cascades", "glFragHeight", "receiverPlane", "fitted"].includes(key))
       fail("ANIMATION_RENDER_SHADOW", `Unsupported shadow field: ${key}`);
   const { map, lightIndex = 0, bias = 0.0005, normalBias = 0, strength = 1, filter = "pcf3x3", radius = 1, glFragHeight = 0 } = input;
   if (!["pcf3x3", "vogel5", "pcss"].includes(filter) || typeof radius !== "number" || !Number.isFinite(Math.fround(radius)) || radius < 0 ||
@@ -386,12 +393,14 @@ export function packProjectedShadow(device, input, lighting, output, fail, spots
   output.set(snapshot.viewProjection);
   output.set([lightIndex, bias, normalBias, strength], 16);
   const plane = input.receiverPlane ?? false;
-  if (typeof plane !== "boolean" || (plane && (filter !== "pcss" || input.cascades !== undefined ||
+  const fitted = input.fitted ?? false;
+  if (typeof plane !== "boolean" || typeof fitted !== "boolean" || ((plane || fitted) && (filter !== "pcss" || input.cascades !== undefined ||
       lighting[8 + lightIndex * 16 + 7] !== 0 || output[3] || output[7] || output[11] || output[15] !== 1 ||
       [0,1,2].some(i => Math.hypot(output[i],output[i+4],output[i+8]) < 1e-12))))
     fail("ANIMATION_RENDER_SHADOW", "Receiver plane requires orthographic directional PCSS");
   const usesVogel = input.cascades !== undefined || filter === "vogel5";
-  output.set([1 / snapshot.width, usesVogel ? glFragHeight : 1 / snapshot.height, radius, plane ? 4 : filter === "pcss" ? 3 : filter === "vogel5" ? 1 : 0], 20);
+  const pcssMode = 3 + Number(plane) + 2 * Number(fitted);
+  output.set([1 / snapshot.width, usesVogel ? glFragHeight : 1 / snapshot.height, radius, filter === "pcss" ? pcssMode : filter === "vogel5" ? 1 : 0], 20);
   if (input.cascades !== undefined) {
     // Two cascades: matrices, atlas tiles (uv rects) and (begin, end, fade) depths.
     const cascades = input.cascades;

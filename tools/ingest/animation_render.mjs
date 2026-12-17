@@ -1493,7 +1493,10 @@ ${matcap ? "" : `fn illuminate(base: vec3<f32>, position: vec3<f32>, normal: vec
       let sky_light=mix(clear.rgb*vec3f(0.14,0.13,0.12),clouds,horizon);
       let reflectance=mix(mix(vec3f(0.04),base,m),vec3f(1),pow(1.0-saturate(nv),5.0));
       let glazing=reflectance*sky_light+(1.0-reflectance)*behind_glass;
-      return result+strength*(0.28*base*fill+pane_reflection*glazing);
+      // Reducing the studio rig in sunlight should not dim the sky
+      // reflected in a pane or the lights behind it.
+      let glass_light=max(strength,smoothstep(0.0,0.67,sun.w));
+      return result+strength*0.28*base*fill+glass_light*pane_reflection*glazing;
     }` : ""}
     ${environmentCode ? `// A PBR environment already supplies the reflected lobe. Keep the
     // diffuse fill without superimposing camera-fixed cards on the image.
@@ -1923,7 +1926,7 @@ ${(() => {
 }
 function packLighting(input, output, indirectLights, threeLights, capacity, bulbHighlights, forwardStudio) {
   keys(input, ["cameraPosition", "viewDirection", "lights", ...(threeLights ? ["viewMatrix", "contactSlots"] : []),
-    ...(forwardStudio ? ["fixtures"] : [])], "lighting");
+    ...(forwardStudio ? ["fixtures", "daylight"] : [])], "lighting");
   const orthographic = input.viewDirection !== undefined;
   if (orthographic && input.cameraPosition !== undefined)
     fail("ANIMATION_RENDER_LIGHT", "Choose cameraPosition or viewDirection, not both");
@@ -4120,6 +4123,13 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
           // A pipeline can support IBL while its panorama is still loading.
           // Reduce the fallback fill only when this pass has a bound map.
           lightWords[6] = lightWords[4] ? Math.min(1, Math.max(0, (daylight - minimum) / ramp)) : environmentInput ? 0.12 : 0.6;
+          // Let the actual sun set the contrast outdoors. As the sky's
+          // bounded solar radiance rises, retire the camera-relative fill
+          // and its direct-light attenuation together, once per view.
+          if (lighting.daylight !== undefined) {
+            const solar = Math.max(0, Math.min(1, finite(lighting.daylight, "Daylight") * 1.5));
+            lightWords[6] *= 1 - 0.88 * solar * solar * (3 - 2 * solar);
+          }
           // Directional lights use vector.xyz for their axis. Pack their RGB
           // share into the unused direction.xyz once per view. A dim sun next
           // to a bright sky only controls a fraction of the full Studio key.
@@ -4242,9 +4252,12 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
             "clippingPlanes",
             "clipIntersection",
             "blendConstant", "stencilReference",
+            "flipShadowSide",
           ],
           "draw",
         );
+        if (input.flipShadowSide !== undefined && (format !== null || typeof input.flipShadowSide !== "boolean"))
+          fail("ANIMATION_RENDER_OPTIONS", "flipShadowSide is a depth-only boolean");
         const record = owned.get(input.mesh);
         if (!record || record.disposed)
           fail("ANIMATION_RENDER_MESH", "Mesh is not live in this renderer");
@@ -4458,7 +4471,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
           indexBuffer: geometry ? geometry.indexBuffer : record.indexBuffer,
           indexFormat: geometry ? geometry.indexFormat : record.indexFormat,
           pipeline: pipelines.get(
-            `${lightingVariant(record.variant, Boolean(projected), Boolean(ambient))}/${record.alphaMode === "BLEND"}:${record.doubleSided ? (record.lit && determinant < 0 ? "none-cw" : "none") : determinant < 0 ? "cw" : "ccw"}`,
+            `${lightingVariant(record.variant, Boolean(projected), Boolean(ambient))}/${record.alphaMode === "BLEND"}:${record.doubleSided ? (record.lit && determinant < 0 ? "none-cw" : "none") : (determinant < 0) !== (input.flipShadowSide === true) ? "cw" : "ccw"}`,
           ),
         });
         surfaceLight?.collect?.(command, input.source?.object, geometry, world, rgba, instances);
