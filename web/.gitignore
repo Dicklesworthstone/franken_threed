@@ -1,0 +1,8 @@
+node_modules/
+out/
+.previous/
+.scenes/
+.preview/
+.wrangler/
+tmp/
+.DS_Store

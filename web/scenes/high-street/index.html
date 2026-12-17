@@ -1,0 +1,85 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>High Street</title>
+<style>body{margin:0;background:#b7c8da}canvas{display:block}</style>
+<script type="importmap">{"imports":{"three":"../../../upstream/three.js/build/three.module.js"}}</script>
+<script type="module">
+import * as THREE from 'three';
+const scene=new THREE.Scene(),camera=new THREE.PerspectiveCamera(52,innerWidth/innerHeight,.1,760);
+const sun=new THREE.DirectionalLight(0xffdfa5,2.6),fill=new THREE.HemisphereLight(0xb4c9f5,0xc79d77,.98);
+scene.add(sun,fill);
+const stone=[0x9d846c,0x766355,0xab9478,0x80766c,0x706357],slate=0x343638,glass=0x263339,lamp=0xffb056;
+const lots=new Map();
+function box(c,x,y,z,w,h,d){
+ if(!lots.has(c))lots.set(c,[]);
+ lots.get(c).push(new THREE.Matrix4().makeScale(w,h,d).setPosition(x,y,z));
+}
+box(0x4d5053,0,-.12,-130,38,.24,300);
+for(const sign of [-1,1]){
+ box(0x88827b,sign*7,.07,-130,4,.14,300);
+ box(0xbaa997,sign*5,.1,-130,.28,.2,300);
+ for(let i=0;i<17;i++){
+  const z=7-11*i, n=(i*23+sign+5)%5,c=stone[n],h=9+3*((i+sign+5)%4),x=sign*(8+(i>5?5:0)+n*.22);
+  box(c,x+sign*5,h/2,z,10,h,10.98);
+  box(slate,x+sign*5,h+.95,z,9.8,1.9,10.5);
+  box(c,x+sign*2,h+2,z-3,1,3,1.5);
+  for(const a of [-.45,.45])box(0x69392b,x+sign*2,h+3.8,z-3+a,.3,.66,.3);
+  for(const y of [3.1,h-.42,h])box(0xb4a493,x+sign*4.8,y,z,10.32,.23,11);
+  for(let j=0;j<4;j++){
+   const t=z-3.9+j*2.6;
+   box(slate,x,.45,t,.2,.66,2.6);
+   for(let k=0;k<h/3;k++){
+    const y=1.74+k*3,w=k===0?2.21:1.17;
+    box((j+7*k+3*i+sign+4)%8?glass:lamp,x-sign*.02,y,t,.16,1.94,w);
+    box(0x9f9180,x-sign*.12,y-1,t,.27,.15,w+.2);
+    box(slate,x-sign*.12,y+.32,t,.05,.07,w);
+    box(slate,x-sign*.12,y,t,.05,1.95,.07);
+   }
+  }
+  box(sign===1?0x24463d:0x612835,x-sign*.13,2.99,z,.4,.6,10.9);
+  if(i%2===0){
+   const a=sign*5.54;
+   box(slate,a,2,z,.12,4,.12);box(slate,a,.5,z,.26,.94,.26);
+   box(lamp,a,4.2,z,.49,.69,.49);box(slate,a,4.62,z,.68,.16,.68);
+   box(slate,a,4.78,z,.35,.16,.35);
+  }
+ }
+}
+for(let i=0;i<5;i++){
+ const x=[3,-12,-3,10,17][i],z=-[94,142,196,232,180][i],h=24+i*6;
+ box(stone[i],x,h*.5,z,7,h,7);box(slate,x,h,z,8,.7,8);
+ for(const a of [-3,3])box(stone[i],x+a,h+1,z+3,.8,3,.8);
+ for(let k=0;k<6;k++)box(glass,x,h-3-3*k,z+3.5,1.15,2,.15);
+ for(let k=0;k<16;k++)box(slate,x,h+.4+k*.84,z,6-.36*k,.86,6-.36*k);
+}
+const cube=new THREE.BoxGeometry();
+for(const [c,ms] of lots){
+ const mat=new THREE.MeshStandardMaterial({color:c,roughness:c===glass?.16:c===0x4d5053?.32:.79,
+  emissive:c===lamp?lamp:0,emissiveIntensity:3});
+ const batch=new THREE.InstancedMesh(cube,mat,ms.length);
+ ms.forEach((m,i)=>batch.setMatrixAt(i,m));scene.add(batch);
+}
+const views=[
+ [[-2,1.68,3],[0,4,-30],[-4,5,-13]],
+ [[3,15,-32],[-4,16,-80],[6,5,-6]],
+ [[-3,2.1,-47],[2,6,-85],[2,1.75,-10]],
+ [[3,4,-38],[-4,10,-80],[6,5,-6]],
+ [[-2,1.68,3],[0,4,-30],[-4,5,-13]],
+];
+let current=0;
+function setView(i){
+ current=(i+views.length)%views.length;
+ const [pos,target,dir]=views[current];
+ camera.position.set(...pos);camera.lookAt(...target);sun.position.set(...dir);
+ sun.color.set(current===2?0xffad6c:0xffdfa5);
+ sun.intensity=current===4?0:2.6;
+ scene.background=new THREE.Color(0xb7c8da);
+ scene.fog=current===3?new THREE.Fog(0xabb7cf,12,156):null;
+}
+setView(0);
+const renderer=new THREE.WebGLRenderer({antialias:true});
+renderer.setSize(innerWidth,innerHeight);
+document.body.appendChild(renderer.domElement);
+renderer.domElement.addEventListener('click',()=>setView(current+1));
+addEventListener('keydown',e=>{if(e.key==='ArrowLeft'||e.key==='ArrowRight')setView(current+(e.key==='ArrowRight'?1:-1));});
+addEventListener('resize',()=>{renderer.setSize(innerWidth,innerHeight);camera.aspect=innerWidth/innerHeight;camera.updateProjectionMatrix();});
+renderer.setAnimationLoop(()=>{renderer.render( scene, camera );});
+</script></html>

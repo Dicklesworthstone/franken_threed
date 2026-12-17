@@ -1,0 +1,1466 @@
+{
+ "examples": {
+  "total": 279,
+  "unique": 279,
+  "clean": 279,
+  "routed": 279,
+  "identical": 73,
+  "underOne": 249,
+  "agents": [
+   "Chrome/159"
+  ],
+  "list": [
+   {
+    "name": "clipping_stencil",
+    "mean": 0,
+    "max": 1
+   },
+   {
+    "name": "css2d_label",
+    "mean": 0,
+    "max": 0
+   },
+   {
+    "name": "css3d_orthographic",
+    "mean": 0,
+    "max": 0
+   },
+   {
+    "name": "games_fps",
+    "mean": 0,
+    "max": 1
+   },
+   {
+    "name": "misc_animation_groups",
+    "mean": 0,
+    "max": 0
+   },
+   {
+    "name": "misc_animation_keys",
+    "mean": 0,
+    "max": 0
+   },
+   {
+    "name": "misc_controls_map",
+    "mean": 0,
+    "max": 1
+   },
+   {
+    "name": "misc_controls_orbit",
+    "mean": 0,
+    "max": 1
+   },
+   {
+    "name": "misc_controls_pointerlock",
+    "mean": 0,
+    "max": 1
+   },
+   {
+    "name": "misc_controls_trackball",
+    "mean": 0,
+    "max": 1
+   },
+   {
+    "name": "misc_exporter_gltf_normals",
+    "mean": 0,
+    "max": 0
+   },
+   {
+    "name": "misc_exporter_obj",
+    "mean": 0,
+    "max": 0
+   },
+   {
+    "name": "misc_exporter_stl",
+    "mean": 0,
+    "max": 1
+   },
+   {
+    "name": "physics_ammo_instancing",
+    "mean": 0,
+    "max": 1
+   },
+   {
+    "name": "pointlight_shadow",
+    "mean": 0,
+    "max": 0
+   },
+   {
+    "name": "sky",
+    "mean": 0,
+    "max": 0
+   },
+   {
+    "name": "vsm",
+    "mean": 0,
+    "max": 1
+   },
+   {
+    "name": "webgl_animation_skinning_additive_blending",
+    "mean": 0,
+    "max": 1
+   },
+   {
+    "name": "webgl_buffergeometry_attributes_none",
+    "mean": 0,
+    "max": 1
+   },
+   {
+    "name": "webgl_buffergeometry_indexed",
+    "mean": 0,
+    "max": 1
+   },
+   {
+    "name": "webgl_buffergeometry_instancing",
+    "mean": 0,
+    "max": 0
+   },
+   {
+    "name": "webgl_buffergeometry_instancing_billboards",
+    "mean": 0,
+    "max": 0
+   },
+   {
+    "name": "webgl_buffergeometry_instancing_interleaved",
+    "mean": 0,
+    "max": 0
+   },
+   {
+    "name": "webgl_buffergeometry_lines_indexed",
+    "mean": 0,
+    "max": 0
+   },
+   {
+    "name": "webgl_buffergeometry_rawshader",
+    "mean": 0,
+    "max": 0
+   },
+   {
+    "name": "webgl_clipping",
+    "mean": 0,
+    "max": 1
+   },
+   {
+    "name": "webgl_clipping_advanced",
+    "mean": 0,
+    "max": 0
+   },
+   {
+    "name": "webgl_decals",
+    "mean": 0,
+    "max": 1
+   },
+   {
+    "name": "webgl_depth_texture",
+    "mean": 0,
+    "max": 0
+   },
+   {
+    "name": "webgl_effects_stereo",
+    "mean": 0,
+    "max": 0
+   },
+   {
+    "name": "webgl_furnace_test",
+    "mean": 0,
+    "max": 0
+   },
+   {
+    "name": "webgl_geometries",
+    "mean": 0,
+    "max": 1
+   },
+   {
+    "name": "webgl_geometry_convex",
+    "mean": 0,
+    "max": 3
+   },
+   {
+    "name": "webgl_geometry_cube",
+    "mean": 0,
+    "max": 0
+   },
+   {
+    "name": "webgl_geometry_extrude_shapes",
+    "mean": 0,
+    "max": 1
+   },
+   {
+    "name": "webgl_geometry_terrain",
+    "mean": 0,
+    "max": 0
+   },
+   {
+    "name": "webgl_geometry_terrain_raycast",
+    "mean": 0,
+    "max": 1
+   },
+   {
+    "name": "webgl_geometry_text",
+    "mean": 0,
+    "max": 1
+   },
+   {
+    "name": "webgl_interactive_cubes",
+    "mean": 0,
+    "max": 1
+   },
+   {
+    "name": "webgl_lights_physical",
+    "mean": 0,
+    "max": 1
+   },
+   {
+    "name": "webgl_lights_spotlights",
+    "mean": 0,
+    "max": 2
+   },
+   {
+    "name": "webgl_lines_dashed",
+    "mean": 0,
+    "max": 1
+   },
+   {
+    "name": "webgl_lines_fat",
+    "mean": 0,
+    "max": 1
+   },
+   {
+    "name": "webgl_lines_fat_raycasting",
+    "mean": 0,
+    "max": 1
+   },
+   {
+    "name": "webgl_lines_fat_wireframe",
+    "mean": 0,
+    "max": 1
+   },
+   {
+    "name": "webgl_loader_3ds",
+    "mean": 0,
+    "max": 1
+   },
+   {
+    "name": "webgl_loader_collada",
+    "mean": 0,
+    "max": 0
+   },
+   {
+    "name": "webgl_loader_collada_kinematics",
+    "mean": 0,
+    "max": 1
+   },
+   {
+    "name": "webgl_loader_collada_skinning",
+    "mean": 0,
+    "max": 1
+   },
+   {
+    "name": "webgl_loader_fbx_nurbs",
+    "mean": 0,
+    "max": 0
+   },
+   {
+    "name": "webgl_loader_imagebitmap",
+    "mean": 0,
+    "max": 0
+   },
+   {
+    "name": "webgl_loader_md2",
+    "mean": 0,
+    "max": 0
+   },
+   {
+    "name": "webgl_loader_md2_control",
+    "mean": 0,
+    "max": 1
+   },
+   {
+    "name": "webgl_loader_mdd",
+    "mean": 0,
+    "max": 0
+   },
+   {
+    "name": "webgl_loader_nrrd",
+    "mean": 0,
+    "max": 0
+   },
+   {
+    "name": "webgl_loader_obj",
+    "mean": 0,
+    "max": 1
+   },
+   {
+    "name": "webgl_loader_pdb",
+    "mean": 0,
+    "max": 1
+   },
+   {
+    "name": "webgl_loader_stl",
+    "mean": 0,
+    "max": 1
+   },
+   {
+    "name": "webgl_loader_texture_exr",
+    "mean": 0,
+    "max": 0
+   },
+   {
+    "name": "webgl_loader_texture_hdr",
+    "mean": 0,
+    "max": 0
+   },
+   {
+    "name": "webgl_loader_texture_tga",
+    "mean": 0,
+    "max": 0
+   },
+   {
+    "name": "webgl_loader_texture_tiff",
+    "mean": 0,
+    "max": 0
+   },
+   {
+    "name": "webgl_materials_blending",
+    "mean": 0,
+    "max": 0
+   },
+   {
+    "name": "webgl_materials_blending_custom",
+    "mean": 0,
+    "max": 0
+   },
+   {
+    "name": "webgl_materials_channels",
+    "mean": 0,
+    "max": 0
+   },
+   {
+    "name": "webgl_materials_cubemap",
+    "mean": 0,
+    "max": 1
+   },
+   {
+    "name": "webgl_materials_cubemap_mipmaps",
+    "mean": 0,
+    "max": 1
+   },
+   {
+    "name": "webgl_materials_cubemap_refraction",
+    "mean": 0,
+    "max": 1
+   },
+   {
+    "name": "webgl_materials_cubemap_render_to_mipmaps",
+    "mean": 0,
+    "max": 1
+   },
+   {
+    "name": "webgl_materials_envmaps",
+    "mean": 0,
+    "max": 0
+   },
+   {
+    "name": "webgl_materials_normalmap",
+    "mean": 0,
+    "max": 1
+   },
+   {
+    "name": "webgl_materials_subsurface_scattering",
+    "mean": 0,
+    "max": 1
+   },
+   {
+    "name": "webgl_materials_texture_rotation",
+    "mean": 0,
+    "max": 1
+   },
+   {
+    "name": "webgl_math_obb",
+    "mean": 0,
+    "max": 1
+   },
+   {
+    "name": "webgl_morphtargets",
+    "mean": 0,
+    "max": 1
+   },
+   {
+    "name": "webgl_morphtargets_sphere",
+    "mean": 0,
+    "max": 5
+   },
+   {
+    "name": "webgl_panorama_cube",
+    "mean": 0,
+    "max": 0
+   },
+   {
+    "name": "webgl_postprocessing",
+    "mean": 0,
+    "max": 6
+   },
+   {
+    "name": "webgl_postprocessing_afterimage",
+    "mean": 0,
+    "max": 0
+   },
+   {
+    "name": "webgl_postprocessing_backgrounds",
+    "mean": 0,
+    "max": 0
+   },
+   {
+    "name": "webgl_postprocessing_gtao",
+    "mean": 0,
+    "max": 1
+   },
+   {
+    "name": "webgl_postprocessing_outline",
+    "mean": 0,
+    "max": 0
+   },
+   {
+    "name": "webgl_postprocessing_pixel",
+    "mean": 0,
+    "max": 0
+   },
+   {
+    "name": "webgl_postprocessing_procedural",
+    "mean": 0,
+    "max": 0
+   },
+   {
+    "name": "webgl_postprocessing_rgb_halftone",
+    "mean": 0,
+    "max": 0
+   },
+   {
+    "name": "webgl_postprocessing_sobel",
+    "mean": 0,
+    "max": 0
+   },
+   {
+    "name": "webgl_postprocessing_ssao",
+    "mean": 0,
+    "max": 0
+   },
+   {
+    "name": "webgl_postprocessing_transition",
+    "mean": 0,
+    "max": 1
+   },
+   {
+    "name": "webgl_raycaster_sprite",
+    "mean": 0,
+    "max": 1
+   },
+   {
+    "name": "webgl_raycaster_texture",
+    "mean": 0,
+    "max": 0
+   },
+   {
+    "name": "webgl_rendertarget_texture2darray",
+    "mean": 0,
+    "max": 0
+   },
+   {
+    "name": "webgl_shader",
+    "mean": 0,
+    "max": 0
+   },
+   {
+    "name": "webgl_shadow_contact",
+    "mean": 0,
+    "max": 1
+   },
+   {
+    "name": "webgl_shadowmesh",
+    "mean": 0,
+    "max": 0
+   },
+   {
+    "name": "webgl_test_memory",
+    "mean": 0,
+    "max": 0
+   },
+   {
+    "name": "webgl_texture2darray",
+    "mean": 0,
+    "max": 0
+   },
+   {
+    "name": "webgl_texture3d_partialupdate",
+    "mean": 0,
+    "max": 0
+   },
+   {
+    "name": "webgl_ubo",
+    "mean": 0,
+    "max": 1
+   },
+   {
+    "name": "webgl_ubo_arrays",
+    "mean": 0,
+    "max": 1
+   },
+   {
+    "name": "webgl_volume_perlin",
+    "mean": 0,
+    "max": 0
+   },
+   {
+    "name": "webgpu_backdrop",
+    "mean": 0,
+    "max": 0
+   },
+   {
+    "name": "webgpu_camera",
+    "mean": 0,
+    "max": 0
+   },
+   {
+    "name": "webgpu_compile_async",
+    "mean": 0,
+    "max": 0
+   },
+   {
+    "name": "webgpu_custom_fog_background",
+    "mean": 0,
+    "max": 0
+   },
+   {
+    "name": "webgpu_depth_texture",
+    "mean": 0,
+    "max": 0
+   },
+   {
+    "name": "webgpu_furnace_test",
+    "mean": 0,
+    "max": 0
+   },
+   {
+    "name": "webgpu_lights_custom",
+    "mean": 0,
+    "max": 0
+   },
+   {
+    "name": "webgpu_lines_fat",
+    "mean": 0,
+    "max": 0
+   },
+   {
+    "name": "webgpu_loader_gltf_anisotropy",
+    "mean": 0,
+    "max": 0
+   },
+   {
+    "name": "webgpu_loader_gltf_compressed",
+    "mean": 0,
+    "max": 0
+   },
+   {
+    "name": "webgpu_loader_gltf_dispersion",
+    "mean": 0,
+    "max": 0
+   },
+   {
+    "name": "webgpu_loader_texture_ktx2",
+    "mean": 0,
+    "max": 0
+   },
+   {
+    "name": "webgpu_materials_cubemap_mipmaps",
+    "mean": 0,
+    "max": 0
+   },
+   {
+    "name": "webgpu_mrt_mask",
+    "mean": 0,
+    "max": 0
+   },
+   {
+    "name": "webgpu_multiple_rendertargets",
+    "mean": 0,
+    "max": 0
+   },
+   {
+    "name": "webgpu_occlusion",
+    "mean": 0,
+    "max": 0
+   },
+   {
+    "name": "webgpu_pmrem_cubemap",
+    "mean": 0,
+    "max": 0
+   },
+   {
+    "name": "webgpu_pmrem_equirectangular",
+    "mean": 0,
+    "max": 0
+   },
+   {
+    "name": "webgpu_skinning",
+    "mean": 0,
+    "max": 0
+   },
+   {
+    "name": "webgpu_skinning_points",
+    "mean": 0,
+    "max": 0
+   },
+   {
+    "name": "webgpu_struct_drawindirect",
+    "mean": 0,
+    "max": 0
+   },
+   {
+    "name": "webgpu_textures_2d_array",
+    "mean": 0,
+    "max": 0
+   },
+   {
+    "name": "webgpu_textures_2d_array_compressed",
+    "mean": 0,
+    "max": 0
+   },
+   {
+    "name": "css3d_mixed",
+    "mean": 0.01,
+    "max": 3
+   },
+   {
+    "name": "misc_exporter_ply",
+    "mean": 0.01,
+    "max": 1
+   },
+   {
+    "name": "refraction",
+    "mean": 0.01,
+    "max": 2
+   },
+   {
+    "name": "spotlight",
+    "mean": 0.01,
+    "max": 2
+   },
+   {
+    "name": "webgl_animation_multiple",
+    "mean": 0.01,
+    "max": 1
+   },
+   {
+    "name": "webgl_animation_skinning_blending",
+    "mean": 0.01,
+    "max": 1
+   },
+   {
+    "name": "webgl_buffergeometry",
+    "mean": 0.01,
+    "max": 1
+   },
+   {
+    "name": "webgl_buffergeometry_attributes_integer",
+    "mean": 0.01,
+    "max": 1
+   },
+   {
+    "name": "webgl_buffergeometry_lines",
+    "mean": 0.01,
+    "max": 1
+   },
+   {
+    "name": "webgl_custom_attributes_lines",
+    "mean": 0.01,
+    "max": 1
+   },
+   {
+    "name": "webgl_effects_anaglyph",
+    "mean": 0.01,
+    "max": 1
+   },
+   {
+    "name": "webgl_effects_parallaxbarrier",
+    "mean": 0.01,
+    "max": 1
+   },
+   {
+    "name": "webgl_geometry_minecraft",
+    "mean": 0.01,
+    "max": 2
+   },
+   {
+    "name": "webgl_geometry_nurbs",
+    "mean": 0.01,
+    "max": 1
+   },
+   {
+    "name": "webgl_helpers",
+    "mean": 0.01,
+    "max": 6
+   },
+   {
+    "name": "webgl_instancing_raycast",
+    "mean": 0.01,
+    "max": 1
+   },
+   {
+    "name": "webgl_interactive_cubes_ortho",
+    "mean": 0.01,
+    "max": 1
+   },
+   {
+    "name": "webgl_loader_bvh",
+    "mean": 0.01,
+    "max": 1
+   },
+   {
+    "name": "webgl_loader_draco",
+    "mean": 0.01,
+    "max": 1
+   },
+   {
+    "name": "webgl_loader_fbx",
+    "mean": 0.01,
+    "max": 1
+   },
+   {
+    "name": "webgl_loader_gltf_sheen",
+    "mean": 0.01,
+    "max": 1
+   },
+   {
+    "name": "webgl_loader_usdz",
+    "mean": 0.01,
+    "max": 1
+   },
+   {
+    "name": "webgl_loader_vox",
+    "mean": 0.01,
+    "max": 1
+   },
+   {
+    "name": "webgl_lod",
+    "mean": 0.01,
+    "max": 2
+   },
+   {
+    "name": "webgl_materials_alphahash",
+    "mean": 0.01,
+    "max": 1
+   },
+   {
+    "name": "webgl_materials_envmaps_exr",
+    "mean": 0.01,
+    "max": 2
+   },
+   {
+    "name": "webgl_materials_envmaps_hdr",
+    "mean": 0.01,
+    "max": 2
+   },
+   {
+    "name": "webgl_materials_modified",
+    "mean": 0.01,
+    "max": 1
+   },
+   {
+    "name": "webgl_modifier_tessellation",
+    "mean": 0.01,
+    "max": 1
+   },
+   {
+    "name": "webgl_multiple_scenes_comparison",
+    "mean": 0.01,
+    "max": 1
+   },
+   {
+    "name": "webgl_performance",
+    "mean": 0.01,
+    "max": 1
+   },
+   {
+    "name": "webgl_pmrem_cubemap",
+    "mean": 0.01,
+    "max": 1
+   },
+   {
+    "name": "webgl_postprocessing_ssaa",
+    "mean": 0.01,
+    "max": 1
+   },
+   {
+    "name": "bloom",
+    "mean": 0.02,
+    "max": 1
+   },
+   {
+    "name": "transmission",
+    "mean": 0.02,
+    "max": 2
+   },
+   {
+    "name": "webgl_animation_skinning_morph",
+    "mean": 0.02,
+    "max": 1
+   },
+   {
+    "name": "webgl_animation_walk",
+    "mean": 0.02,
+    "max": 2
+   },
+   {
+    "name": "webgl_buffergeometry_drawrange",
+    "mean": 0.02,
+    "max": 1
+   },
+   {
+    "name": "webgl_instancing_dynamic",
+    "mean": 0.02,
+    "max": 1
+   },
+   {
+    "name": "webgl_interactive_buffergeometry",
+    "mean": 0.02,
+    "max": 3
+   },
+   {
+    "name": "webgl_lightprobe",
+    "mean": 0.02,
+    "max": 2
+   },
+   {
+    "name": "webgl_lights_hemisphere",
+    "mean": 0.02,
+    "max": 4
+   },
+   {
+    "name": "webgl_materials_normalmap_object_space",
+    "mean": 0.02,
+    "max": 1
+   },
+   {
+    "name": "webgl_pmrem_equirectangular",
+    "mean": 0.02,
+    "max": 1
+   },
+   {
+    "name": "webgl_points_waves",
+    "mean": 0.02,
+    "max": 6
+   },
+   {
+    "name": "webgl_volume_cloud",
+    "mean": 0.02,
+    "max": 1
+   },
+   {
+    "name": "car",
+    "mean": 0.03,
+    "max": 2
+   },
+   {
+    "name": "rectarealight",
+    "mean": 0.03,
+    "max": 6
+   },
+   {
+    "name": "webgl_loader_ply",
+    "mean": 0.03,
+    "max": 3
+   },
+   {
+    "name": "webgl_loader_xyz",
+    "mean": 0.03,
+    "max": 3
+   },
+   {
+    "name": "webgl_materials_texture_filters",
+    "mean": 0.03,
+    "max": 4
+   },
+   {
+    "name": "webgl_custom_attributes_points2",
+    "mean": 0.04,
+    "max": 2
+   },
+   {
+    "name": "webgl_geometry_shapes",
+    "mean": 0.04,
+    "max": 5
+   },
+   {
+    "name": "webgl_geometry_teapot",
+    "mean": 0.04,
+    "max": 2
+   },
+   {
+    "name": "webgl_pmrem_test",
+    "mean": 0.04,
+    "max": 2
+   },
+   {
+    "name": "gpgpu",
+    "mean": 0.05,
+    "max": 7
+   },
+   {
+    "name": "webgl_buffergeometry_selective_draw",
+    "mean": 0.05,
+    "max": 1
+   },
+   {
+    "name": "webgl_buffergeometry_uint",
+    "mean": 0.05,
+    "max": 4
+   },
+   {
+    "name": "webgl_lines_colors",
+    "mean": 0.05,
+    "max": 7
+   },
+   {
+    "name": "webgl_materials_bumpmap",
+    "mean": 0.05,
+    "max": 4
+   },
+   {
+    "name": "webgl_materials_texture_manualmipmap",
+    "mean": 0.05,
+    "max": 7
+   },
+   {
+    "name": "webgl_geometry_colors_lookuptable",
+    "mean": 0.06,
+    "max": 5
+   },
+   {
+    "name": "webgl_points_billboards",
+    "mean": 0.06,
+    "max": 9
+   },
+   {
+    "name": "webgl_postprocessing_dof",
+    "mean": 0.06,
+    "max": 2
+   },
+   {
+    "name": "webgl_shadowmap_performance",
+    "mean": 0.06,
+    "max": 3
+   },
+   {
+    "name": "webgl_loader_gltf_variants",
+    "mean": 0.07,
+    "max": 4
+   },
+   {
+    "name": "webgl_loader_kmz",
+    "mean": 0.07,
+    "max": 1
+   },
+   {
+    "name": "webgl_materials_matcap",
+    "mean": 0.07,
+    "max": 4
+   },
+   {
+    "name": "webgl_modifier_simplifier",
+    "mean": 0.07,
+    "max": 3
+   },
+   {
+    "name": "webgpu_compute_texture",
+    "mean": 0.07,
+    "max": 4
+   },
+   {
+    "name": "webgl_math_orientation_transform",
+    "mean": 0.08,
+    "max": 89
+   },
+   {
+    "name": "webgl_multiple_rendertargets",
+    "mean": 0.08,
+    "max": 4
+   },
+   {
+    "name": "mirror",
+    "mean": 0.09,
+    "max": 9
+   },
+   {
+    "name": "multiple_views",
+    "mean": 0.09,
+    "max": 12
+   },
+   {
+    "name": "webgl_custom_attributes_points3",
+    "mean": 0.09,
+    "max": 8
+   },
+   {
+    "name": "webgl_loader_gltf_anisotropy",
+    "mean": 0.09,
+    "max": 3
+   },
+   {
+    "name": "webgl_modifier_edgesplit",
+    "mean": 0.09,
+    "max": 6
+   },
+   {
+    "name": "webgl_postprocessing_sao",
+    "mean": 0.09,
+    "max": 5
+   },
+   {
+    "name": "webgl_postprocessing_unreal_bloom_selective",
+    "mean": 0.09,
+    "max": 4
+   },
+   {
+    "name": "webgl_texture3d",
+    "mean": 0.09,
+    "max": 10
+   },
+   {
+    "name": "webgl_watch",
+    "mean": 0.09,
+    "max": 7
+   },
+   {
+    "name": "webgl_geometry_colors",
+    "mean": 0.1,
+    "max": 7
+   },
+   {
+    "name": "webgl_interactive_raycasting_points",
+    "mean": 0.1,
+    "max": 3
+   },
+   {
+    "name": "webgl_instancing_morph",
+    "mean": 0.11,
+    "max": 2
+   },
+   {
+    "name": "webgl_materials_displacementmap",
+    "mean": 0.11,
+    "max": 6
+   },
+   {
+    "name": "webgl_custom_attributes",
+    "mean": 0.12,
+    "max": 10
+   },
+   {
+    "name": "webgl_loader_amf",
+    "mean": 0.12,
+    "max": 2
+   },
+   {
+    "name": "webgl_materials_envmaps_groundprojected",
+    "mean": 0.12,
+    "max": 4
+   },
+   {
+    "name": "webgl_interactive_points",
+    "mean": 0.13,
+    "max": 44
+   },
+   {
+    "name": "webgl_loader_3mf",
+    "mean": 0.13,
+    "max": 4
+   },
+   {
+    "name": "webgpu_camera_array",
+    "mean": 0.13,
+    "max": 20
+   },
+   {
+    "name": "webgl_camera",
+    "mean": 0.14,
+    "max": 29
+   },
+   {
+    "name": "webgl_geometry_extrude_splines",
+    "mean": 0.14,
+    "max": 11
+   },
+   {
+    "name": "webgl_loader_3mf_materials",
+    "mean": 0.17,
+    "max": 5
+   },
+   {
+    "name": "webgl_loader_gltf_avif",
+    "mean": 0.17,
+    "max": 5
+   },
+   {
+    "name": "webgl_materials_physical_transmission_alpha",
+    "mean": 0.18,
+    "max": 5
+   },
+   {
+    "name": "webgl_tonemapping",
+    "mean": 0.18,
+    "max": 2
+   },
+   {
+    "name": "webgpu_skinning_instancing",
+    "mean": 0.19,
+    "max": 2
+   },
+   {
+    "name": "webgl_geometry_text_stroke",
+    "mean": 0.21,
+    "max": 10
+   },
+   {
+    "name": "points_sprites",
+    "mean": 0.22,
+    "max": 36
+   },
+   {
+    "name": "webgl_clipping_intersection",
+    "mean": 0.22,
+    "max": 6
+   },
+   {
+    "name": "webgl_geometry_text_shapes",
+    "mean": 0.22,
+    "max": 6
+   },
+   {
+    "name": "webgpu_textures_partialupdate",
+    "mean": 0.25,
+    "max": 100
+   },
+   {
+    "name": "webgl_volume_instancing",
+    "mean": 0.26,
+    "max": 8
+   },
+   {
+    "name": "webgl_instancing_scatter",
+    "mean": 0.31,
+    "max": 18
+   },
+   {
+    "name": "misc_controls_drag",
+    "mean": 0.32,
+    "max": 6
+   },
+   {
+    "name": "webgl_loader_gltf_dispersion",
+    "mean": 0.33,
+    "max": 6
+   },
+   {
+    "name": "clearcoat",
+    "mean": 0.35,
+    "max": 23
+   },
+   {
+    "name": "webgl_loader_gltf_iridescence",
+    "mean": 0.35,
+    "max": 9
+   },
+   {
+    "name": "webgl_framebuffer_texture",
+    "mean": 0.36,
+    "max": 11
+   },
+   {
+    "name": "webgl_interactive_voxelpainter",
+    "mean": 0.37,
+    "max": 4
+   },
+   {
+    "name": "gltf",
+    "mean": 0.38,
+    "max": 43
+   },
+   {
+    "name": "webgl_buffergeometry_custom_attributes_particles",
+    "mean": 0.48,
+    "max": 56
+   },
+   {
+    "name": "webgl_multisampled_renderbuffers",
+    "mean": 0.5,
+    "max": 14
+   },
+   {
+    "name": "webgpu_sprites",
+    "mean": 0.52,
+    "max": 12
+   },
+   {
+    "name": "css3d_sandbox",
+    "mean": 0.53,
+    "max": 13
+   },
+   {
+    "name": "webgl_buffergeometry_points",
+    "mean": 0.56,
+    "max": 10
+   },
+   {
+    "name": "webgl_buffergeometry_points_interleaved",
+    "mean": 0.57,
+    "max": 9
+   },
+   {
+    "name": "webgl_shadowmap_pcss",
+    "mean": 0.57,
+    "max": 24
+   },
+   {
+    "name": "webgl_loader_gcode",
+    "mean": 0.59,
+    "max": 15
+   },
+   {
+    "name": "webgl_loader_gltf_instancing",
+    "mean": 0.6,
+    "max": 8
+   },
+   {
+    "name": "webgl_custom_attributes_points",
+    "mean": 0.61,
+    "max": 58
+   },
+   {
+    "name": "webgl_loader_svg",
+    "mean": 0.62,
+    "max": 13
+   },
+   {
+    "name": "webgl_interactive_lines",
+    "mean": 0.77,
+    "max": 26
+   },
+   {
+    "name": "webgl_postprocessing_fxaa",
+    "mean": 0.89,
+    "max": 37
+   },
+   {
+    "name": "webgpu_materials_texture_manualmipmap",
+    "mean": 0.89,
+    "max": 24
+   },
+   {
+    "name": "webgl_loader_gltf_transmission",
+    "mean": 1.08,
+    "max": 27
+   },
+   {
+    "name": "webgpu_lights_pointlights",
+    "mean": 1.14,
+    "max": 32
+   },
+   {
+    "name": "taa",
+    "mean": 1.17,
+    "max": 25
+   },
+   {
+    "name": "webgpu_reversed_depth_buffer",
+    "mean": 1.22,
+    "max": 192
+   },
+   {
+    "name": "webgl_materials_texture_anisotropy",
+    "mean": 1.23,
+    "max": 51
+   },
+   {
+    "name": "webgl_loader_pcd",
+    "mean": 1.27,
+    "max": 16
+   },
+   {
+    "name": "webgl_rtt",
+    "mean": 1.36,
+    "max": 6
+   },
+   {
+    "name": "webgpu_textures_anisotropy",
+    "mean": 1.54,
+    "max": 12
+   },
+   {
+    "name": "webgl_morphtargets_horse",
+    "mean": 1.62,
+    "max": 90
+   },
+   {
+    "name": "webgl_points_dynamic",
+    "mean": 1.66,
+    "max": 50
+   },
+   {
+    "name": "webgl_postprocessing_advanced",
+    "mean": 1.67,
+    "max": 29
+   },
+   {
+    "name": "physics_ammo_rope",
+    "mean": 1.72,
+    "max": 25
+   },
+   {
+    "name": "webgl_camera_array",
+    "mean": 1.78,
+    "max": 87
+   },
+   {
+    "name": "webgl_postprocessing_dof2",
+    "mean": 1.8,
+    "max": 131
+   },
+   {
+    "name": "webgl_sprites",
+    "mean": 1.82,
+    "max": 159
+   },
+   {
+    "name": "webgl_materials_texture_canvas",
+    "mean": 2.07,
+    "max": 112
+   },
+   {
+    "name": "webgpu_compute_texture_pingpong",
+    "mean": 2.17,
+    "max": 59
+   },
+   {
+    "name": "webgl_panorama_equirectangular",
+    "mean": 2.32,
+    "max": 74
+   },
+   {
+    "name": "physics_ammo_terrain",
+    "mean": 2.47,
+    "max": 41
+   },
+   {
+    "name": "webgl_materials_wireframe",
+    "mean": 2.48,
+    "max": 39
+   },
+   {
+    "name": "webgl_gpgpu_protoplanet",
+    "mean": 2.55,
+    "max": 185
+   },
+   {
+    "name": "physics_ammo_break",
+    "mean": 2.57,
+    "max": 67
+   },
+   {
+    "name": "webgl_shadowmap_csm",
+    "mean": 2.6,
+    "max": 247
+   },
+   {
+    "name": "physics_ammo_cloth",
+    "mean": 3.02,
+    "max": 74
+   },
+   {
+    "name": "webgl_reversed_depth_buffer",
+    "mean": 3.91,
+    "max": 255
+   },
+   {
+    "name": "webgl_materials_toon",
+    "mean": 4.4,
+    "max": 46
+   },
+   {
+    "name": "webgl_postprocessing_3dlut",
+    "mean": 4.4,
+    "max": 148
+   },
+   {
+    "name": "webgpu_loader_gltf_transmission",
+    "mean": 4.95,
+    "max": 119
+   },
+   {
+    "name": "webgpu_loader_gltf_iridescence",
+    "mean": 9.66,
+    "max": 206
+   },
+   {
+    "name": "webgl_mesh_batch",
+    "mean": 12.57,
+    "max": 151
+   }
+  ]
+ },
+ "strict": {
+  "webgpu": {
+   "pass": 125,
+   "total": 127,
+   "outside": [
+    {
+     "name": "native_batches_array_camera_msaa",
+     "status": "reference-error",
+     "share": null
+    },
+    {
+     "name": "native_material_lobe_updates",
+     "status": "fail",
+     "share": 0.0012
+    }
+   ]
+  },
+  "webgl": {
+   "pass": 44,
+   "total": 46,
+   "outside": [
+    {
+     "name": "wireframes",
+     "status": "fail",
+     "share": 0.0029
+    },
+    {
+     "name": "shaderlib_background_cube",
+     "status": "fail",
+     "share": 0.0024
+    }
+   ]
+  }
+ },
+ "cubes": {
+  "host": "Apple M5 Ultra / shared",
+  "scene": "webgl_interactive_cubes",
+  "size": [
+   1920,
+   1080
+  ],
+  "stock": 275.875,
+  "studio": 85.776,
+  "ratio": [
+   0.301,
+   0.289,
+   0.313
+  ]
+ },
+ "h2": [
+  "- **Verdict:** `BELOW_TARGET` *(diagnostic batch)*",
+  "- **Bootstrap:** 4000 block resamples, seed `0x4633445f53544154`, 95% CI, floor `2.00x`, target `3.00x`",
+  "- **Stratum equal-weight geometric mean:** `0.9843x` (95% CI `[0.9545x, 1.0276x]`, weight `1.0000` × 1 cells)",
+  "| Cell | Blocks | Ref Med FPS | Cand Med FPS | Med Ratio | Geomean | 95% CI | Balanced Order | Verdict |",
+  "| `H2` | 5 (0 fail) | 286.6699 | 281.5580 | 0.9663x | 0.9843x | [0.9545x, 1.0275x] | no | `BELOW_FLOOR` |"
+ ]
+}

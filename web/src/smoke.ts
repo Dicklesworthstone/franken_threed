@@ -1,0 +1,161 @@
+/**
+ * Drives the built site in Chrome on a desktop and a phone viewport: every figure must start, the
+ * interactive ones must answer, nothing may scroll sideways, and the console must stay clean. With
+ * --live it also runs both scenes in the hero and opens the packed files straight from disk.
+ *
+ *   bun src/smoke.ts [--live] [--shots]      # after bun run build
+ */
+import { mkdirSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { chromium, type Page } from "playwright-core";
+import { serve } from "./serve";
+
+const web = resolve(import.meta.dir, "..");
+const shots = join(web, ".preview");
+const live = process.argv.includes("--live");
+const capture = process.argv.includes("--shots");
+mkdirSync(shots, { recursive: true });
+const server = serve(0);
+// BASE=https://frankenthreed.com/ checks the deployed site instead, identifying itself as the repository asks.
+const url = process.env.BASE ?? server.url.href;
+const userAgent = process.env.BASE ? "OpenAI File Downloader, XaiImageApiFetch/1.0" : undefined;
+const failures: string[] = [];
+const fail = (s: string) => failures.push(s);
+
+const browser = await chromium.launch({
+  channel: "chrome",
+  args: ["--use-angle=metal", "--enable-gpu", "--ignore-gpu-blocklist", "--enable-unsafe-webgpu"],
+});
+
+async function visit(name: string, viewport: { width: number; height: number }, mobile: boolean) {
+  const context = await browser.newContext({ viewport, deviceScaleFactor: mobile ? 2 : 1, isMobile: mobile, hasTouch: mobile, userAgent });
+  const page = await context.newPage();
+  const errors: string[] = [];
+  page.on("console", (m) => m.type() === "error" && errors.push(m.text()));
+  page.on("pageerror", (e) => errors.push(String(e)));
+  page.on("response", (r) => r.status() >= 400 && errors.push(`${r.status()} ${r.url()}`));
+  await page.goto(url, { waitUntil: "load" });
+
+  // Scroll through so every figure mounts and every entrance plays.
+  const height = await page.evaluate(() => document.documentElement.scrollHeight);
+  for (let y = 0; y < height; y += viewport.height * 0.8) {
+    await page.evaluate((top) => scrollTo(0, top), y);
+    await page.waitForTimeout(60);
+  }
+  await page.waitForFunction(() => [...document.querySelectorAll("[data-fig]")].every((f) => !(f as HTMLElement).dataset.fig || "ready" in (f as HTMLElement).dataset || ["source", "terminal", "bytes"].includes((f as HTMLElement).dataset.fig!)), null, { timeout: 15_000 }).catch(() => fail(`${name}: not every figure started`));
+
+  const wide = await page.evaluate(() => {
+    const out: string[] = [];
+    const limit = document.documentElement.clientWidth;
+    for (const el of document.querySelectorAll("body *")) {
+      const box = el.getBoundingClientRect();
+      if (box.width && box.right > limit + 1 && !el.closest(".scroll, pre, .seg, .ex-grid, .all, .live, details:not([open])")) out.push(`${el.tagName.toLowerCase()}.${(el as HTMLElement).className}`);
+    }
+    return { scroll: document.documentElement.scrollWidth > limit, out: out.slice(0, 6) };
+  });
+  if (wide.scroll || wide.out.length) fail(`${name}: wider than the screen: ${wide.out.join(", ")}`);
+
+  await checkFigures(page, name);
+  if (capture) {
+    await page.evaluate(() => scrollTo(0, 0));
+    await page.waitForTimeout(300);
+    await page.screenshot({ path: join(shots, `${name}-top.png`) });
+    if (mobile) {
+      await page.locator(".menu summary").click();
+      await page.screenshot({ path: join(shots, `${name}-menu.png`) });
+      await page.keyboard.press("Escape");
+      if (await page.locator(".menu[open]").count()) fail(`${name}: Escape left the menu open`);
+    }
+    // Chrome tiles tall full-page captures badly under phone emulation, so take the phone a screen at a time.
+    if (!mobile) await page.screenshot({ path: join(shots, `${name}-full.png`), fullPage: true });
+    else
+      for (let y = 0, i = 0; y < height; y += viewport.height - 60, i++) {
+        await page.evaluate((top) => scrollTo(0, top), y);
+        await page.waitForTimeout(250);
+        await page.screenshot({ path: join(shots, `${name}-${String(i).padStart(2, "0")}.png`) });
+      }
+  }
+  if (live && !mobile) await runLive(page, name);
+  if (errors.length) fail(`${name}: console: ${errors.slice(0, 4).join(" | ")}`);
+  await context.close();
+}
+
+async function checkFigures(page: Page, name: string) {
+  // The guard: overlapping windows fall back, separate ones run the Wasm.
+  const guard = page.locator("#fig-guard");
+  await guard.scrollIntoViewIfNeeded();
+  const slider = guard.locator("[data-at]");
+  await slider.fill("1");
+  const overlap = await guard.getAttribute("data-path");
+  const after = await guard.locator("[data-after] span").allTextContents();
+  await slider.fill("5");
+  const apart = await guard.getAttribute("data-path");
+  if (overlap !== "fallback" || after.slice(0, 5).join() !== "1,3,6,10,15") fail(`${name}: guard overlap gave ${overlap} ${after}`);
+  if (apart !== "wasm") fail(`${name}: guard with separate windows gave ${apart}`);
+
+  // Routing: a refusal beats a look fallback.
+  const route = page.locator("#fig-route");
+  await route.locator('label:has([data-rule="hud"])').click();
+  const hud = await route.locator("[data-reason]").textContent();
+  await route.locator('label:has([data-rule="context"])').click();
+  const kept = await route.locator("[data-renderer]").textContent();
+  if (!hud?.includes("manual-composition") || kept !== "Your original renderer") fail(`${name}: routing gave ${hud} / ${kept}`);
+
+  // The examples answer a tap.
+  const grid = page.locator("[data-grid] i").last();
+  await grid.scrollIntoViewIfNeeded();
+  await grid.click();
+  const read = await page.locator(".ex-name").textContent();
+  if (read !== "webgl_mesh_batch") fail(`${name}: the last example reads ${read}`);
+
+  // The comparison swaps views together.
+  await page.locator('[data-seg="view"] button').nth(2).click();
+  await page.waitForFunction(() => !document.querySelector(".stage")!.classList.contains("loading"));
+  const srcs = await page.locator(".stage img").evaluateAll((imgs) => imgs.map((i) => (i as HTMLImageElement).currentSrc));
+  if (!srcs.every((s) => s.includes("-3-"))) fail(`${name}: the view buttons left ${srcs}`);
+  await page.locator('[data-seg="view"] button').first().click();
+}
+
+async function runLive(page: Page, name: string) {
+  await page.evaluate(() => scrollTo(0, 0));
+  await page.locator("[data-live]").click();
+  await page.waitForFunction(() => document.querySelector(".stage")!.classList.contains("is-live"), null, { timeout: 60_000 }).catch(() => fail(`${name}: live never started`));
+  await page.waitForTimeout(6000);
+  await page.screenshot({ path: join(shots, `${name}-live.png`) });
+  const said = await page.locator("[data-status]").textContent();
+  if (!said?.startsWith("Live")) fail(`${name}: live status says ${said}`);
+}
+
+/** The packed files must start from disk and ask the network for nothing. */
+async function fromDisk(id: string) {
+  const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
+  const requests: string[] = [];
+  const errors: string[] = [];
+  page.on("request", (r) => !/^(file|blob|data):/.test(r.url()) && requests.push(r.url()));
+  page.on("pageerror", (e) => errors.push(String(e)));
+  await page.goto(`file://${join(web, "out/scenes", id, "studio.html")}`);
+  const drew = await page
+    .waitForFunction(() => !!document.querySelector("canvas"), null, { timeout: 60_000 })
+    .then(() => page.waitForTimeout(5000))
+    .then(() => true)
+    .catch(() => false);
+  if (capture) await page.screenshot({ path: join(shots, `disk-${id}.png`) });
+  await page.close();
+  if (!drew || errors.length) fail(`${id} from disk: ${drew ? errors.join(" | ") : "no canvas"}`);
+  if (requests.length) fail(`${id} from disk asked the network for ${requests.slice(0, 3).join(", ")}`);
+  return { id, drew, requests: requests.length };
+}
+
+try {
+  await visit("desktop", { width: 1440, height: 900 }, false);
+  await visit("phone", { width: 390, height: 844 }, true);
+  if (live) for (const id of ["high-street", "winter-baths"]) console.log(await fromDisk(id));
+} finally {
+  await browser.close();
+  await server.stop(true);
+}
+if (failures.length) {
+  console.error(failures.map((f) => `  ✗ ${f}`).join("\n"));
+  process.exit(1);
+}
+console.log(`smoke: desktop and phone pass${live ? ", live scenes and files from disk too" : ""}`);

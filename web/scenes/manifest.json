@@ -1,0 +1,32 @@
+{
+  "build": "20261217213000-7d81a4de",
+  "commit": "7d81a4de4a2705e9b7af74f9b79e66d6ba1e0bde",
+  "edited": [
+    "tools/ingest/animation_output.mjs",
+    "tools/ingest/build_application.mjs",
+    "tools/ingest/gpu_hdr_canvas.mjs",
+    "tools/ingest/gpu_hdr_canvas.test.mjs",
+    "tools/ingest/renderer_route_build.test.mjs",
+    "tools/ingest/three_renderer.mjs"
+  ],
+  "scenes": {
+    "high-street": {
+      "id": "high-street",
+      "sourceBytes": 3876,
+      "sourceLines": 80,
+      "imageBytes": 0,
+      "studioBytes": 6366648,
+      "studioSha256": "126d10a76b6aeb9439dad2d47a1270b003d1befe271c60cca343fb3971d84d0c",
+      "buildSeconds": 10.3
+    },
+    "winter-baths": {
+      "id": "winter-baths",
+      "sourceBytes": 16636,
+      "sourceLines": 363,
+      "imageBytes": 3864616,
+      "studioBytes": 11591210,
+      "studioSha256": "275ceb1eaad7fc4b0e46abb797e3a8861f5074196efbd72112fe4dd456a788e4",
+      "buildSeconds": 10.2
+    }
+  }
+}
