@@ -34,14 +34,34 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
   const skeletons = createThreePassSkeletons(three);
   history.geometryView = geometry.live;
   history.wireframeGeometry = geometry.wireframeGeometry;
-  const sources = new Map(); let attributes = new WeakMap(), rigidSources = new WeakMap();
+  const sources = new Map(); let rigidSources = new WeakMap();
+  // Shader inspection only needs the identity. It must not install live
+  // selectors over a queued packet.
+  history.instanceKey = source => sources.get(source)?.view ?? source;
+  // The first queued draw prepared its instance buffers against the private
+  // view. Reuse that identity for live draws, with the public attribute owners
+  // so upload versions and partial ranges still flow through the same history.
+  // A packet passes its view directly and install() restores its own selectors.
+  history.instanceView = source => {
+    const state = sources.get(source);
+    if (!state || state.refs || source.morphTexture != null) return source;
+    const view = state.view;
+    history.markPrivateGeometry(view, state.owners);
+    view.count = source.count;
+    view.instanceMatrix = source.instanceMatrix;
+    view.instanceColor = source.instanceColor;
+    view.morphTexture = null;
+    return view;
+  };
   let pendingBytes = 0;
   const fail = message => { throw Object.assign(new Error(`F3D_RENDERER_UNSUPPORTED: ${message}`), {code: 'F3D_RENDERER_UNSUPPORTED'}); };
-  function privateAttribute(source) {
-    let attribute = attributes.get(source);
+  function privateAttribute(state, source) {
+    // Transferring a released buffer clears its old view. Meshes which
+    // share a source therefore share accepted bytes, not the mutable view.
+    let attribute = state.owners.get(source);
     if (!attribute) {
       attribute = new three.InstancedBufferAttribute(new Float32Array(0), source.itemSize);
-      history.markPrivate(attribute); attributes.set(source, attribute);
+      history.markPrivate(attribute, source); state.owners.set(source, attribute);
     }
     return attribute;
   }
@@ -58,10 +78,11 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
           computeBoundingSphere: three.InstancedMesh.prototype.computeBoundingSphere,
           getMatrixAt: three.InstancedMesh.prototype.getMatrixAt} : {}),
       }).map(([key, value]) => [key, {value, writable: true, configurable: true, enumerable: true}])));
-      state = {view, attributes: new Set(), dispose: null};
+      state = {view, owners: instanced ? new Map() : null, refs: 0, dispose: null};
       if (instanced) {
         state.dispose = () => {
-          for (const attribute of state.attributes) { history.forget(attribute); attributes.delete(attribute); }
+          for (const attribute of state.owners.keys()) history.forget(attribute);
+          for (const attribute of [source.instanceMatrix, source.instanceColor]) if (attribute) history.forget(attribute);
           view.dispatchEvent({type: 'dispose'});
           source.removeEventListener('dispose', state.dispose); sources.delete(source);
         };
@@ -338,9 +359,8 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
       if (captured) for (const key of ['instanceMatrix', 'instanceColor']) {
         const attribute = source[key];
         if (!attribute) { captured.push([key, null, null]); continue; }
-        state.attributes.add(attribute);
         if (!accepted.has(attribute)) accepted.set(attribute, attribute.array.slice());
-        captured.push([key, privateAttribute(attribute), accepted.get(attribute)]);
+        captured.push([key, privateAttribute(state, attribute), accepted.get(attribute)]);
       }
       objects.set(source, view);
       hierarchy.set(view, hierarchy.get(source)); visibility.set(view, visibility.get(source));
@@ -382,6 +402,10 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
     // hidden after the captured preorder, including inherited visibility.
     if (frame.lods?.size && frame.excludedObjects)
       frame.excludedObjects = new Set([...frame.excludedObjects].filter(object => visibility.get(object) !== true));
+    for (const {state, captured} of packets) if (captured) {
+      state.refs++;
+      history.markPrivateGeometry(state.view);
+    }
     pendingBytes += bytes;
     let released = false, publishedLod = false;
     return {objects, hierarchy, visibility, layers, orders, lights, geometries, values, bytes, wireframes, deformations, deformationObjects, lods: frame.lods, roomOnly,
@@ -422,6 +446,7 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
       },
       release() { if (!released) {
         released = true; pendingBytes -= bytes;
+        for (const {state, captured} of packets) if (captured) history.deferPrivateRelease(() => { state.refs--; });
         for (const packet of geometryPackets.values()) packet.release();
         for (const packet of skeletonPackets.values()) packet.release();
         for (const input of morphInputs.values()) input.release();
@@ -435,7 +460,7 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
     }
   }
   return {history, capture,
-    dispose() { for (const [source, state] of sources) source.removeEventListener('dispose', state.dispose); sources.clear(); attributes = new WeakMap(); rigidSources = new WeakMap(); skeletons.dispose(); geometry.dispose(); history.dispose(); },
+    dispose() { for (const [source, state] of sources) source.removeEventListener('dispose', state.dispose); sources.clear(); rigidSources = new WeakMap(); skeletons.dispose(); geometry.dispose(); history.dispose(); },
     get pendingBytes() { return pendingBytes; },
   };
 }

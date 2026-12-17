@@ -37,7 +37,8 @@ function instanceDraws(device) {
     const color = layouts.findIndex(layout => layout.stepMode === 'instance' && layout.arrayStride === 12);
     if (matrix === -1) return [];
     const values = slot => new Float32Array(draw.contents.get(draw.streams.get(slot)).buffer).slice();
-    return [{count: draw.args[1], matrix: values(matrix), color: color === -1 ? null : values(color)}];
+    return [{count: draw.args[1], matrix: values(matrix), matrixBuffer: draw.streams.get(matrix),
+      color: color === -1 ? null : values(color)}];
   });
 }
 function rigidPackets(device) {
@@ -440,6 +441,86 @@ function oracle() {
       bound.bytes.set(new Uint8Array(array.buffer, array.byteOffset + 4 * start, 4 * (count || array.length - start)), offset);
     }, deleteBuffer() {}});
 }
+
+test('warm WebGL instances submit immediately across captured and live upload histories', async t => {
+  const {renderer, mesh, scene, camera, device} = await fixture(t);
+  renderer.render(scene, camera); await drain(renderer);
+  const bridge = renderer._dispatcher.entry(scene).bridge, prepared = bridge.diagnostics.prepareVersion;
+  const matrix = mesh.instanceMatrix, color = mesh.instanceColor;
+  const resident = matrix.array.byteLength + color.array.byteLength;
+  const original = instanceDraws(device).at(-1);
+  assert.equal(bridge.diagnostics.instanceBytes, resident);
+  const live = () => {
+    const before = device.snapshots.length;
+    renderer.render(scene, camera);
+    assert.equal(device.snapshots.length, before + 1, 'a prepared instance must not defer to another prepare()');
+    assert.equal(bridge.diagnostics.prepareVersion, prepared);
+    assert.equal(bridge.diagnostics.instanceBytes, resident, 'reuse the accepted matrix and color buffers');
+    const draw = instanceDraws(device).at(-1);
+    assert.equal(draw.matrixBuffer, original.matrixBuffer);
+    return draw;
+  };
+  mesh.count = 2; matrix.array[12] = 90; color.array[0] = .875;
+  matrix.array[13] = .75; matrix.addUpdateRange(13, 1); matrix.needsUpdate = true;
+  const first = live();
+  assert.deepEqual([first.count, first.matrix[12], first.matrix[13], first.color[0]], [2, 0, .75, 1]);
+  assert.equal(matrix.updateRanges.length, 0);
+  assert.match(bridge.getShader(mesh, mesh.material)?.vertexShader ?? '', /@vertex/, 'inspect the prepared public mesh');
+  color.array[1] = .125; color.addUpdateRange(1, 1); color.needsUpdate = true;
+  renderThreePassScene(renderer, scene, camera);
+  mesh.count = 1; color.array[1] = .625;
+  await drain(renderer);
+  const captured = instanceDraws(device).at(-1);
+  assert.deepEqual([captured.count, captured.matrix[13], captured.color[0], captured.color[1]], [2, .75, 1, .125]);
+  const next = live();
+  assert.deepEqual([next.count, next.matrix[12], next.color[1]], [1, 0, .125]);
+  assert.equal(mesh.instanceMatrix, matrix); assert.equal(mesh.instanceColor, color);
+  mesh.dispose();
+  renderer.render(scene, camera); await drain(renderer);
+  const fresh = instanceDraws(device).at(-1);
+  assert.deepEqual([fresh.matrix[12], fresh.color[1]], [90, .625], 'disposal starts a new residency');
+});
+
+test('a nested captured instance draw cannot overwrite an outer live buffer', async t => {
+  const {renderer, mesh, scene, camera, device} = await fixture(t);
+  renderer.render(scene, camera); await drain(renderer);
+  renderer.render(scene, camera);
+  const outer = instanceDraws(device).at(-1).matrixBuffer;
+  const {history} = renderer._passInstances, finish = history.beginPrivateSubmission();
+  try {
+    mesh.instanceMatrix.array[12] = 2; mesh.instanceMatrix.needsUpdate = true;
+    renderThreePassScene(renderer, scene, camera);
+    const nested = instanceDraws(device).at(-1);
+    assert.notEqual(nested.matrixBuffer, outer);
+    assert.equal(nested.matrix[12], 2);
+    assert.equal(new Float32Array(outer.data)[12], 0);
+    assert.equal(outer.destroyed, false);
+  } finally { finish(); }
+  renderer.render(scene, camera); await drain(renderer);
+  assert.equal(instanceDraws(device).at(-1).matrix[12], 2);
+});
+
+test('live instances sharing arrays can change selectors independently and invalidate the color layout', async t => {
+  const {renderer, mesh, scene, camera, device} = await fixture(t);
+  const other = new T.InstancedMesh(mesh.geometry, mesh.material, 3);
+  other.instanceColor = mesh.instanceColor; other.instanceMatrix = mesh.instanceMatrix;
+  other.frustumCulled = false; other.count = 1; other.renderOrder = 1; scene.add(other);
+  t.after(() => other.dispose());
+  renderer.render(scene, camera); await drain(renderer);
+  const bridge = renderer._dispatcher.entry(scene).bridge, prepared = bridge.diagnostics.prepareVersion;
+  mesh.instanceColor.array[0] = .375; mesh.instanceColor.needsUpdate = true;
+  renderer.render(scene, camera);
+  const colors = () => instanceDraws(device).slice(-2).map(d => [d.count, d.color?.[0]]);
+  assert.deepEqual(colors(), [[3, .375], [1, .375]]);
+  other.instanceColor = mesh.instanceColor.clone(); other.instanceColor.array[0] = .75;
+  renderer.render(scene, camera);
+  assert.deepEqual(colors(), [[3, .375], [1, .75]]);
+  assert.equal(bridge.diagnostics.prepareVersion, prepared);
+  other.instanceColor = null;
+  renderer.render(scene, camera); await drain(renderer);
+  assert.deepEqual(colors(), [[3, .375], [1, undefined]]);
+  assert.ok(bridge.diagnostics.prepareVersion > prepared, 'removing a stream changes the layout');
+});
 
 test('ordinary and verified pass draws retain queued counts, colors and matrix upload history', async t => {
   const f = await fixture(t), {renderer, mesh, scene, camera} = f;

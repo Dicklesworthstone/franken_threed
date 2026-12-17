@@ -362,8 +362,10 @@ export function createWebGLInstanceHistory({maxBytes = 128 * 1024 * 1024, maxAtt
     },
     // A queued preparation may take the live slot between submissions. A
     // nested render must leave already encoded live draws untouched.
-    idleSource(geometry, view) {
-      if (submissions || !privateGeometries.has(geometry)) return;
+    idleSource(geometry, view, fixedInstances = false) {
+      // The scene updates a fixed instance residency once, before any of
+      // its draws. Other geometry can already have an encoded reader.
+      if (submissions > (fixedInstances ? 1 : 0) || !privateGeometries.has(geometry)) return;
       const source = privateAttributes.get(view);
       // Older packets still need their own copy of the earlier image.
       if (source && histories.get(source)?.array === view.array) return source;

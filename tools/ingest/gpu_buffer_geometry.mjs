@@ -616,7 +616,7 @@ function createResidency(device, geometry, {
           if ((fixedIndexed || (!current?.indexBuffer && !shape.indexOwner && source.elementType === Float32Array)) &&
               !conversion && divisor === 1 && sceneOwnedBuffers && sourceAttributeCallbacks && instanceHistory) {
             const donor = restorable(owner) && instanceHistory.eligible(entry)
-              ? instanceHistory.releasedView?.(geometry, owner) : instanceHistory.idleSource?.(geometry, owner);
+              ? instanceHistory.releasedView?.(geometry, owner) : instanceHistory.idleSource?.(geometry, owner, registry === instanceStates);
             const prior = donor && !shape.owners.has(donor) && records.get(donor);
             if (prior && !prior.borrowed && !prior.conversion && prior.divisor === 1 &&
                 (prior.releasePrivate || (prior.historyRevision !== undefined && restorable(donor))) &&

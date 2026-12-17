@@ -152,6 +152,23 @@ function setup(){
   return h;
 }
 
+test('warm automatic shadow selection ignores stronger lights outside the camera layers',async()=>{
+  const h=setup(),other=new DirectionalLight();
+  h.light.castShadow=false;
+  const b=await h.create({shadow:{stagingMode:'full',csm3:true}});
+  try{
+    h.render(b);
+    other.layers.mask=2;other.intensity=12;h.scene.add(other);
+    h.render(b);
+    assert.equal(h.calls('color').length,2);
+    assert.equal(h.maps.length,1);
+    other.layers.mask=1;
+    assert.throws(()=>h.render(b),{code:'THREE_SCENE_PREPARE'});
+    assert.equal(h.calls('color').length,2,'a change of owner requires preparation before submission');
+    await b.prepare();h.render(b);
+    assert.equal(h.maps.length,2);
+  }finally{b.dispose();}
+});
 test('synthesized cascades follow visible receiver depth while respecting camera and authored limits',async()=>{
   const h=setup(),offscreen=new Mesh();
   h.light.castShadow=false;
