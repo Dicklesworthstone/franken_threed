@@ -714,8 +714,10 @@ fn paving_light(uv:vec2f,ray:vec3f,dir:vec3f,normal:vec3f,sample_depth:f32,color
   let p=local_plane*unit;
   let footprint=depth*pixel*unit;
   let span=footprint/max(0.04,-dir.y);
-  let grit=(cloud_noise(p*73.0)-0.5)*(1.0-smoothstep(0.006,0.028,span));
-  let chip=(cloud_noise(p*9.0)-0.5)*(1.0-smoothstep(0.035,0.17,span));
+  var grit=0.0;
+  var chip=0.0;
+  if(span<0.028){grit=(cloud_noise(p*73.0)-0.5)*(1.0-smoothstep(0.006,0.028,span));}
+  if(span<0.17){chip=(cloud_noise(p*9.0)-0.5)*(1.0-smoothstep(0.035,0.17,span));}
   var joint=0.0;
   var glint=0.0;
   var crown=vec2f(0);
@@ -767,39 +769,54 @@ fn paving_light(uv:vec2f,ray:vec3f,dir:vec3f,normal:vec3f,sample_depth:f32,color
   // first crossing, then bisect it without tracing past foreground objects.
   var lo=0.0;
   var hi=1.125;
+  var hit_depth=0.0;
   for(var i=0;i<13;i++){
     let s=select(lo+0.125,0.5*(lo+hi),hi<=1.0);
     let st=uv+s*delta;
     if(any(st<vec2f(0))||any(st>=vec2f(1))){return base;}
     let z=textureLoad(contact_z,vec2i(st*size),0);
     let d=select(1.0-z,z,info.contact.x<0.0);
-    if(d>0.0 && (d+info.contact.y)*depth>info.surface[0].w*(1.0-s)){hi=s;}
+    if(d>0.0 && (d+info.contact.y)*depth>info.surface[0].w*(1.0-s)){hi=s;hit_depth=d;}
     else{lo=s;if(s==1.0){hi=s;break;}}
     if(hi-lo<=0.004){break;}
   }
   let sample_px=(uv+hi*delta)*size;
   let width=1.0+size.y*abs(scale.y)*plane.w*hi*(0.061-0.048*film);
   var mirror=vec3f(0);
-  var open=0.0;
-  for(var i=-2;i<=2;i++){
-    let q=vec2i(clamp(sample_px+vec2f(f32(i)*0.22,f32(i))*width,vec2f(0),size-1.0));
-    let z=textureLoad(contact_z,q,0);
-    if(z==select(1.0,0.0,info.contact.x<0.0)){open+=1.0;}
-    else{mirror+=textureLoad(source,q,0).rgb;}
-  }
+  var support=1.0;
   // A smooth pool resolves clouds. A broken coat also sees diffuse
   // skylight across the wider cone, even when its center hits white cloud.
-  if(open>0.0){
+  if(hit_depth==0.0){
     let clear=info.sweep_clear.rgb;
     let clouds=daylight_sky(reflected_dir,info.surface[2].xyz,clear,key);
-    mirror+=open*mix(clouds,clear,plane.w*(1.0-0.84*film));
+    mirror=mix(clouds,clear,plane.w*(1.0-0.84*film));
+  }else{
+    // The trace already sampled the center depth. Reject unrelated
+    // foreground donors before fetching their color. Use relative
+    // inverse depth so the tolerance follows the reflected distance.
+    var total=1.0;
+    mirror=textureLoad(source,vec2i(sample_px),0).rgb;
+    let tolerance=(hit_depth+info.contact.y)*(0.16-0.08*film);
+    for(var i=-2;i<=2;i++){
+      if(i==0){continue;}
+      let q=vec2i(clamp(sample_px+vec2f(f32(i)*0.22,f32(i))*width,vec2f(0),size-1.0));
+      let z=textureLoad(contact_z,q,0);
+      let d=select(1.0-z,z,info.contact.x<0.0);
+      let gap=abs(d-hit_depth);
+      if(d<=0.0 || gap>=tolerance){continue;}
+      let weight=1.0-smoothstep(0.25*tolerance,tolerance,gap);
+      mirror+=weight*textureLoad(source,q,0).rgb;
+      total+=weight;
+    }
+    mirror/=total;
+    support=smoothstep(1.0,3.0,total);
   }
   let fresnel=0.021+0.979*pow(clamp(1.0+dir.y,0.0,1.0),5.0);
   let edge=min(sample_px,size-sample_px);
   let confidence=smoothstep(0.0,2.0*width,min(edge.x,edge.y));
   let coat=(0.068+0.17*wet+0.762*film)*(1.0-0.86*joint*relief);
   let glancing=glint*(1.0-film)*wet*fresnel;
-  return mix(base,mirror*0.2,confidence*coat*fresnel)+info.sweep_clear.rgb*0.53*glancing;
+  return mix(base,mirror,support*confidence*coat*fresnel)+info.sweep_clear.rgb*0.53*glancing;
 }
 fn daylight(p:vec2i,color:vec3f,inv:f32,uncovered:f32,normal:vec3f) -> vec3f {
   let uv=(vec2f(p)+0.5)/vec2f(textureDimensions(contact_z));
@@ -924,6 +941,10 @@ fn cloud_noise(p:vec2f) -> f32 {
 }
 fn daylight_sky(dir:vec3f,sun:vec3f,clear:vec3f,key:vec3f) -> vec3f {
   let elevation=max(0.0,dir.y);
+  let angle=max(0.0,1.0-dot(dir,sun));
+  let halo=1.0/(1.0+19.0*angle);
+  let horizon=clear*1.32+key*(0.34+halo);
+  if(elevation==0.0){return horizon;}
   let q=dir.xz*vec2f(2.3,3.6)/(elevation+0.21);
   let turn=mat2x2f(1.69,1.28,-1.28,1.69);
   let broad=cloud_noise(q);
@@ -940,12 +961,10 @@ fn daylight_sky(dir:vec3f,sun:vec3f,clear:vec3f,key:vec3f) -> vec3f {
   let light=cloud_noise(q+0.38*sun.xz);
   let cover=smoothstep(0.38,0.56,density);
   let rim=smoothstep(-0.16,0.24,0.55*(broad-light)+0.48-density);
-  let angle=max(0.0,1.0-dot(dir,sun));
-  let halo=1.0/(1.0+19.0*angle);
   let blue=clear*mix(vec3f(1.55,1.42,1.34),vec3f(0.17,0.47,1.07),pow(elevation,0.31));
   let silver=clear.g*vec3f(0.76,0.87,1.05)*(1.52-density)+key*(0.12+2.14*rim);
   let vault=mix(blue,silver,cover)+key*(2.4*halo+12.0*exp2(-122.0*angle))*(1.0-0.84*cover);
-  return mix(clear*1.32+key*(0.34+halo),vault,smoothstep(0.0,0.13,elevation));
+  return mix(horizon,vault,smoothstep(0.0,0.13,elevation));
 }
 `;
 /** Builds the final output shader WGSL for inspection, compilation, or hardware GPU testing. */
