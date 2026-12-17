@@ -775,7 +775,7 @@ fn surface_finish(n:vec3f, w:vec3f, map_uv:vec2f, paint:vec3f, rough:f32, mode:f
 // A solid texture follows the object through rotation, instancing and
 // translation. No UV seams or screen-space noise in the specular lobe.
 const SOLID_FINISH_WGSL = /* wgsl */ `
-var<private> finish_albedo:f32=1.0;
+var<private> finish_albedo=vec3f(1);
 fn solid_grain(p:vec3f) -> f32 {
   let i=vec3u(vec3i(floor(p)));
   let f=smoothstep(vec3f(0),vec3f(1),fract(p));
@@ -807,7 +807,7 @@ fn solid_finish(n:vec3f,p:vec3f,w:vec3f,rough:f32,metal:f32,allow:bool) -> vec4f
   let grad=cross(dy,n)*dpdx(height)+cross(n,dx)*dpdy(height);
   if(amount==0.0 || abs(det)<1e-16){return vec4f(n,rough);}
   let slope=grad*(span/(max(length(dx),length(dy))*det));
-  finish_albedo=1.0+(body*0.054+grain*0.14+pore*0.42)*(0.42+matte);
+  finish_albedo=vec3f(1.0+(body*0.054+grain*0.14+pore*0.42)*(0.42+matte));
   let polish=rough-(0.11*body+0.14*grain+0.09*pore);
   return vec4f(normalize(n-slope*inverseSqrt(1.0+9.0*dot(slope,slope))),clamp(polish,0.045,1.0));
 }
@@ -1006,7 +1006,7 @@ fn exterior_finish(panel:vec4f,world:vec3f,n:vec3f,variation:f32,thickness:f32) 
     let spread=exp2(-5.0*dot(panel.xy,panel.xy));
     let frame=smoothstep(0.0,0.16,min(edge.x,edge.y));
     shade_transmission=frame*(0.21+0.62*spread+0.081*rib*(1.0-smoothstep(0.02,0.08,width.x)));
-    finish_albedo=0.075;
+    finish_albedo=vec3f(0.075);
     pane_reflection=frame;
     return vec4f(n,0.19);
   }
@@ -1033,34 +1033,62 @@ fn exterior_finish(panel:vec4f,world:vec3f,n:vec3f,variation:f32,thickness:f32) 
   }
   if(!neutral || metal>0.08 || rough<0.56 || (!wall && !paving) ||
      any(panel.zw<vec2f(0.55)) || max(panel.z,panel.w)<1.5){return fallback;}
-  // Stagger dressed courses, jitter joint widths with worn aggregate and
-  // filter each axis separately on foreshortened walls and pavements.
+  // Split pairs of courses and blocks at shared, irregular boundaries.
+  // The two sides of a joint must agree even across separate triangles.
   let rise=select(0.376,0.61,paving);
-  let course=floor(st.y/rise);
-  let seed=cloud_noise(vec2f(course,panel.z+variation));
-  let pitch=vec2f(mix(0.53,1.13,seed),rise);
-  let uv=st/pitch+vec2f(3.7*seed,0);
-  let block=floor(uv);
-  let shade=cloud_noise(block+floor(panel.zw*11.0)+variation)-0.5;
-  let local=fract(uv)-0.5;
-  let chip=(cloud_noise(st*48.0)-0.5)*(1.0-smoothstep(0.009,0.049,max(width.x,width.y)));
-  let seam=(0.5-abs(local))*pitch;
+  let pair=st.y/(2.0*rise);
+  let cut=select(0.36+0.28*cloud_noise(vec2f(floor(pair),variation+panel.z)),0.5,paving);
+  let upper=fract(pair)>=cut;
+  let course=2.0*floor(pair)+select(0.0,1.0,upper);
+  let seed=cloud_noise(vec2f(course,panel.w+variation));
+  let run=mix(1.24,2.07,seed);
+  let bay=st.x/run+seed*3.7;
+  let split=0.29+0.42*cloud_noise(vec2f(floor(bay),course+7.1)+variation);
+  let right=fract(bay)>=split;
+  let block=vec2f(floor(bay)*2.0+select(0.0,1.0,right),course);
+  let stone=cloud_noise(block+floor(panel.zw*11.0+variation));
+  let pitch=vec2f(run*select(split,1.0-split,right),2.0*rise*select(cut,1.0-cut,upper));
+  let inside=vec2f(run*(fract(bay)-select(0.0,split,right)),2.0*rise*(fract(pair)-select(0.0,cut,upper)));
+  let local=inside-0.5*pitch;
+  let span=max(width.x,width.y);
+  let grain=mat2x2f(43,29,-29,43)*st+variation;
+  var chip=(cloud_noise(grain)-0.5)*(1.0-smoothstep(0.007,0.024,span));
+  if(span<0.009){
+    let fine=cloud_noise(st*173.0+stone*8.0)-0.5;
+    chip=mix(0.65*chip+fine,chip,smoothstep(0.002,0.009,span));
+  }
+  let seam=min(inside,pitch-inside);
   let radius=max(width*0.54,vec2f(0.001));
-  let gap=0.0055+0.006*chip;
-  let joint=1.0-smoothstep(vec2f(gap)-radius,vec2f(gap)+radius,seam);
-  let ramp=clamp((seam+radius-0.002)/(0.016+2.0*radius),vec2f(0),vec2f(1));
+  let corner=max(vec2f(0),vec2f(0.007+0.027*stone)-seam);
+  let broken=length(corner)-max(corner.x,corner.y);
+  let gap=max(0.002,0.005+0.007*chip)+broken;
+  let joint=saturate((min(seam+radius,vec2f(gap))-max(seam-radius,vec2f(-gap)))/(2.0*radius));
+  let bevel_width=0.009+0.014*stone;
+  let ramp=saturate((seam+radius-0.002-broken)/(bevel_width+2.0*radius));
   let fade=1.0-smoothstep(0.14*pitch,0.60*pitch,width);
-  let bevel=sign(local)*ramp*(1.0-ramp)*fade*(0.039/(0.016+2.0*radius));
+  let bevel=sign(local)*ramp*(1.0-ramp)*fade*(0.042/(bevel_width+2.0*radius));
   let mortar=max(joint.x*fade.x,joint.y*fade.y);
-  let band=vec2f(3.8,19.0);
-  let strata=(cloud_noise(st*band+shade*4.0)-0.5)*(1.0-smoothstep(0.35,1.0,dot(width,band)));
-  let streak=vec2f(4.6,0.48);
-  let runoff=mix(cloud_noise(st*streak+variation),0.5,smoothstep(0.35,1.0,dot(width,streak)));
-  let damp=select(smoothstep(0.58,0.91,runoff),exp2(-st.y*1.75)*(0.42+runoff),wall);
-  let patina=1.0-0.39*damp-0.14*runoff;
-  let detail=(shade*0.46+0.20*strata+0.32*chip)*min(fade.x,fade.y);
-  finish_albedo=patina*(1.0+detail)*(1.0-0.56*mortar);
-  let slope=bevel+vec2f(chip,strata)*0.13*fade;
+  let band=vec2f(3.8,32.0);
+  let strata=(cloud_noise(st*band+stone*4.0)-0.5)*(1.0-smoothstep(0.35,1.0,dot(width,band)));
+  // Weather spans several blocks. Rain washes exposed faces, leaving a
+  // darker crust under the coping and mineral streaks down the corners.
+  let exposure=cloud_noise(st*vec2f(0.69,0.47)+variation);
+  let streak=vec2f(7.8,0.72);
+  let runoff=mix(cloud_noise(st*streak+exposure*0.55+variation),0.5,smoothstep(0.35,1.0,dot(width,streak)));
+  let foot=exp2(-st.y*1.95);
+  let shelter=exp2(-max(0.0,panel.w-panel.y)*1.9)+0.58*exp2(-edge.x*3.9);
+  let damp=select(smoothstep(0.56,0.90,runoff),saturate(foot*(0.52+runoff)+0.22*shelter),wall);
+  let crust=saturate(0.12+0.5*(exposure-0.5)+0.28*(runoff-0.5)+select(0.0,shelter*(0.35+0.54*runoff),wall));
+  let visible=min(fade.x,fade.y);
+  let shade=(stone-0.5)*visible;
+  let detail=shade*0.43+0.28*strata*visible+0.34*chip;
+  let mineral=vec3f(1)+vec3f(0.10,0.01,-0.15)*(shade+runoff-0.5);
+  let patina=mineral*(1.04-0.72*crust)*(vec3f(1)-vec3f(0.53,0.42,0.59)*damp);
+  // Short occlusion falloff under the proud course above this block.
+  let recess=exp2(-42.0*(pitch.y-inside.y))*(0.17+0.31*stone)*fade.y;
+  finish_albedo=patina*(1.0+detail)*(1.0-0.64*mortar)*(1.0-recess);
+  let tilt=vec2f(shade,fract(stone*9.75)-0.5)*visible*0.038;
+  let slope=bevel+tilt+vec2f(chip,strata)*0.17*fade;
   return vec4f(normalize(n+along*slope.x+across*slope.y),
     clamp(rough-0.23*damp-0.17*detail+0.16*mortar,0.11,1.0));
 }

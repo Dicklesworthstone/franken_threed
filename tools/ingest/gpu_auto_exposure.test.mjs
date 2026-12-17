@@ -74,7 +74,7 @@ test('forward contact light rejects depth breaks and transparent donors and trac
       const info=device.createBuffer({size:256,usage:72});
       const read=device.createBuffer({size:1024*128,usage:9});
       device.queue.writeTexture({texture:input},pixels,{bytesPerRow:1024},size);
-      const values=[],edges=[],pairs=[],shadows=[],skies=[],roads=[];
+      const values=[],edges=[],pairs=[],shadows=[],skies=[],roads=[],strips=[];
       const mask=device.createTexture({size:[1,1],format:'rgba8unorm',usage:6});
       for(const count of [1,4]){
         const depth=device.createTexture({size,sampleCount:count,format:'depth32float',usage:20});
@@ -121,15 +121,18 @@ test('forward contact light rejects depth breaks and transparent donors and trac
           cases.push([2,0,0],[2,1,0],[2,0,1]);
           // Matching receiver, displaced plane, and outside the footprint.
           cases.push([3,0,0],[3,.6,0],[3,0,40],[3,0,0,null,offsetRoad]);
+          // Same paving, subpixel depth offset and a quarter-turn of the road.
+          cases.push([3,0,0,null,road,[0,1]],[3,0,0,null,offsetRoad,[0,1]],[3,0,0,null,road,[1,0]]);
           // Polished, rough, then the red donor outside its declared bounds.
           cases.push([-2,1,-1.25],[-2,0,-1.25],[-2,1,4]);
           // A solid occluder split across blur bands must cast the same
           // shadow as the same coverage concentrated in a single band.
           for(const bands of [[0,0,0,0],[255,0,0,0],[0,127,128,0],[0,0,0,255]])cases.push([-2,0,-1.25,bands]);
-          for(const [active,depthScale,offset,bands,depthPipeline] of cases){
+          for(const [active,depthScale,offset,bands,depthPipeline,axis] of cases){
             if(bands)device.queue.writeTexture({texture:mask},new Uint8Array(bands),{},[1,1]);
             device.queue.writeBuffer(info,0,new Float32Array(active===3?
-              [1,0,0,0,sign,0,0,2,.5,0,0,0,1,0,0,.1,0,1,0,0,0,1,0,.5,.14,.5,.9,1,offset,0,-.8+depthScale,.3,0,0,10,10]:
+              [1,0,0,0,sign,0,0,2,.5,0,0,0,1,0,0,.1,0,1,0,0,0,1,0,.5,.14,.5,.9,1,offset,0,-.8+depthScale,.3,0,0,10,10,
+                ...(axis?[...axis,5,40]:[0,0,0,0])]:
               active===2?
               [1,0,0,0,sign,0,0,2,.5,depthScale/256,0,0,1-offset,0,offset,.1,0,1,0,.3,0,.6,.8,.5,160/255,160/255,160/255,1,0,0,0,0]:
               active===-2?
@@ -148,7 +151,8 @@ test('forward contact light rejects depth breaks and transparent donors and trac
             enc.copyTextureToBuffer({texture:target},{buffer:read,bytesPerRow:1024},size);
             device.queue.submit([enc.finish()]);await read.mapAsync(1);
             const data=new Uint8Array(read.getMappedRange());
-            if(active===3)roads.push([0,1,2].map(c=>data[4*(256*84+144)+c]));
+            if(axis)strips.push(Array.from(data.slice(4*(256*117+130),4*(256*117+210))));
+            else if(active===3)roads.push([0,1,2].map(c=>data[4*(256*84+144)+c]));
             else if(active===2)skies.push([data[0],data[4],data[8],data[4*(256*64+52)],data[4*(256*64+92)]]);
             else if(bands)shadows.push(data[4*(256*90+144)+1]);
             else if(active===-2){
@@ -165,10 +169,15 @@ test('forward contact light rejects depth breaks and transparent donors and trac
         depth.destroy();
       }
       for(const resource of [input,target,info,read,mask])resource.destroy();
-      return {values,edges,pairs,shadows,skies,roads};
+      return {values,edges,pairs,shadows,skies,roads,strips};
     }`,codes);
     assert.equal(gpu.ok,true,JSON.stringify(gpu));
-    const {values,edges,pairs,shadows,skies,roads}=gpu.result;
+    const {values,edges,pairs,shadows,skies,roads,strips}=gpu.result;
+    assert.equal(strips.length,12);
+    for(let i=0;i<strips.length;i+=3){
+      assert.deepEqual(strips[i],strips[i+1],'sample placement must not move the paving');
+      assert.notDeepEqual(strips[i],strips[i+2],'rotating the slab must rotate its courses');
+    }
     assert.equal(roads.length,16);
     for(let i=0;i<16;i+=4){
       const [r,g,b]=roads[i];

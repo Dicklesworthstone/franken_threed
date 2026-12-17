@@ -132,8 +132,26 @@ function daylightPaving(d,eye,three){
   const dz=Math.abs(e[2])*box.dx+Math.abs(e[6])*box.dy+Math.abs(e[10])*box.dz;
   const y=box.top+e[13]-eye[13];
   if(!(y<-.12&&Math.min(dx,dz)>1.8&&box.top-box.bottom<.09*Math.min(dx,dz)))return null;
-  return [e[0]*box.x+e[4]*box.y+e[8]*box.z+e[12],e[2]*box.x+e[6]*box.y+e[10]*box.z+e[14],
+  const plane=[e[0]*box.x+e[4]*box.y+e[8]*box.z+e[12],e[2]*box.x+e[6]*box.y+e[10]*box.z+e[14],
     y,v.roughnessFactor,eye[12],eye[14],dx,dz];
+  // Long, dark strips of untextured paving can resolve individual setts.
+  // Use the resident long axis, not the world AABB or the camera heading.
+  // Keep polished floors, named continuous finishes and sheared slabs smooth.
+  if(v.roughnessFactor<.27||/(asphalt|tarmac|concrete|resin|marble|metal)/i.test(d.material.name+' '+d.object.name))return plane;
+  let u=0,w=0,half=0,across=0,otherX=0,otherZ=0;
+  for(let i=0;i<12;i+=4){
+    const r=i===0?box.dx:i===4?box.dy:box.dz;
+    const x=r*e[i],z=r*e[i+2],length=Math.hypot(x,z);
+    if(length>half){
+      across=half;otherX=u;otherZ=w;
+      half=length;u=x;w=z;
+    }else if(length>across){
+      across=length;otherX=x;otherZ=z;
+    }
+  }
+  if(across>1.8&&half>3*across&&Math.abs(u*otherX+w*otherZ)<.001*half*across)
+    plane.push(u/half,w/half,across,half);
+  return plane;
 }
 const MAPS=[['map','baseColorTexture'],['normalMap','normalTexture'],['emissiveMap','emissiveTexture'],
   ['aoMap','occlusionTexture'],['specularMap','specularTexture'],['gradientMap','gradientTexture'],['alphaMap','alphaTexture']];

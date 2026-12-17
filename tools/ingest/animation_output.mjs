@@ -687,7 +687,7 @@ fn studio_surface(p:vec2i,inv:f32,normal:vec3f,color:vec3f) -> vec3f {
 ${DAYLIGHT_SKY_WGSL}
 // A thin water film on satin paving. The same hollows absorb diffuse
 // light, settle the reflected normal and narrow the reflection cone.
-fn paving_light(uv:vec2f,ray:vec3f,dir:vec3f,normal:vec3f,sample_depth:f32,color:vec3f,sky:vec3f) -> vec3f {
+fn paving_light(uv:vec2f,ray:vec3f,dir:vec3f,normal:vec3f,sample_depth:f32,color:vec3f,key:vec3f) -> vec3f {
   let up=info.surface[1].xyz;
   let plane=info.lifts;
   let bounds=info.supports[0][0];
@@ -696,21 +696,72 @@ fn paving_light(uv:vec2f,ray:vec3f,dir:vec3f,normal:vec3f,sample_depth:f32,color
   let pixel=1.0/(abs(info.contact.x)*f32(textureDimensions(contact_z).y));
   let slope=dot(ray,up);
   if(dot(normal,up)<0.96 || abs(slope*sample_depth-plane.z)>max(0.008,0.55*pixel*sample_depth)){return color;}
+  if(slope>=-1e-6){return color;}
   let depth=plane.z/slope;
   let w=dir.xz*(length(ray)*depth)+bounds.xy;
   if(any(abs(w-plane.xy)>bounds.zw)){return color;}
-  let span=depth*pixel/max(0.04,-dir.y);
-  let grit=(cloud_noise(w*63.0)-0.5)*(1.0-smoothstep(0.006,0.028,span));
-  let chip=(cloud_noise(w*8.0)-0.5)*(1.0-smoothstep(0.035,0.17,span));
-  let low=0.72*cloud_noise(w*vec2f(0.67,0.41))+0.28*cloud_noise(w*2.17)+0.19*chip+0.12*grit;
-  let wet=smoothstep(0.29,0.71,low);
-  let film=smoothstep(0.51,0.62,low);
-  let base=color*(1.01-0.51*wet+0.68*grit+0.38*chip);
-  let reflected=reflect(ray,up);
+  let strip=info.supports[0][1];
+  let unit=info.sweep_clear.w;
+  var basis=mat2x2f(1,0,0,1);
+  var local_plane=w;
+  let setts=strip.z>0.0 && strip.w>3.0*strip.z;
+  if(setts){
+    basis=mat2x2f(vec2f(strip.y,strip.x),vec2f(-strip.x,strip.y));
+    let offset=basis*(w-plane.xy);
+    if(any(abs(offset)>strip.zw)){return color;}
+    local_plane=offset+strip.zw;
+  }
+  let p=local_plane*unit;
+  let footprint=depth*pixel*unit;
+  let span=footprint/max(0.04,-dir.y);
+  let grit=(cloud_noise(p*73.0)-0.5)*(1.0-smoothstep(0.006,0.028,span));
+  let chip=(cloud_noise(p*9.0)-0.5)*(1.0-smoothstep(0.035,0.17,span));
+  var joint=0.0;
+  var glint=0.0;
+  var crown=vec2f(0);
+  var bed=0.0;
+  if(setts && span<0.19){
+    // Stagger courses across the street. Filter the long and short axes
+    // separately at grazing angles, where many rows fit inside one pixel.
+    let view_xz=basis*dir.xz;
+    let radius=max(vec2f(0.0002),0.54*sqrt(vec2f(footprint*footprint)+span*span*view_xz*view_xz));
+    let row=floor(p.y/0.174);
+    let phase=cloud_noise(vec2f(row,1.35));
+    let pitch=vec2f(0.25+0.13*phase,0.174);
+    let cell=p/pitch+vec2f(phase*2.41,0);
+    let stone=cloud_noise(floor(cell)+4.0)-0.5;
+    let local=fract(cell)-0.5;
+    let seam=(0.5-abs(local))*pitch;
+    let corner=max(vec2f(0),vec2f(0.017)-seam);
+    let wear=0.004+0.004*chip+0.002*grit+0.0015*stone+
+      (length(corner)-max(corner.x,corner.y));
+    let fade=1.0-smoothstep(0.035,0.19,span);
+    // Integrate both sides of a narrow joint inside the footprint.
+    let cut=saturate((min(seam+radius,vec2f(wear))-max(seam-radius,vec2f(-wear)))/(2.0*radius));
+    joint=fade*max(cut.x,cut.y);
+    bed=fade*stone;
+    // Integrate the raised lip over the same footprint. Only the edge
+    // tipping away from the eye catches the grazing sky reflection.
+    let lip=saturate((min(seam+radius,vec2f(wear+0.006))-max(seam-radius,vec2f(wear)))/(2.0*radius));
+    glint=fade*dot(lip,max(vec2f(0),sign(local)*view_xz))*(0.6+stone);
+    crown=fade*(local*(0.35+0.9*stone)+sign(local)*lip);
+  }
+  // The recessed joints retain water first. Higher crowns stay rough
+  // until a deeper continuous film overtops the whole course.
+  let low=0.60*cloud_noise(p*vec2f(0.62,0.37))+0.30*cloud_noise(p*2.17)+0.10*cloud_noise(p*vec2f(2.8,0.2))+0.17*chip+0.08*grit;
+  let wet=smoothstep(0.28,0.65,low+0.17*joint);
+  let film=smoothstep(0.56,0.67,low-0.13*bed);
+  let relief=1.0-smoothstep(0.61,0.77,low);
+  let base=color*(1.06+0.65*grit+0.34*chip+0.48*bed)*(1.0-0.53*wet)*(1.0-0.76*joint*relief);
+  // Tilt the reflection in the stone's own basis. The depth trace and
+  // reflected sky must follow the same ray as the camera turns.
+  let tilt=transpose(basis)*(vec2f(chip+grit,chip-grit)+crown*relief)*(0.017-0.015*film);
+  let reflected_dir=reflect(dir,normalize(vec3f(tilt.x,1.0,tilt.y)));
+  let x=info.surface[0].xyz;
+  let reflected=reflected_dir.x*x+reflected_dir.y*up+reflected_dir.z*cross(x,up);
   if(reflected.z>=-0.12){return base;}
   let scale=vec2f(info.lens.x,-abs(info.contact.x));
-  let jitter=vec2f(chip+grit,chip-grit)*(0.029-0.024*film);
-  let delta=0.5+info.lens.yz+scale*(reflected.xy/(-reflected.z)+jitter)-uv;
+  let delta=0.5+info.lens.yz+scale*reflected.xy/(-reflected.z)-uv;
   let size=vec2f(textureDimensions(contact_z));
   // Inverse view depth is affine along the projected ray. Bracket the
   // first crossing, then bisect it without tracing past foreground objects.
@@ -729,15 +780,26 @@ fn paving_light(uv:vec2f,ray:vec3f,dir:vec3f,normal:vec3f,sample_depth:f32,color
   let sample_px=(uv+hi*delta)*size;
   let width=1.0+size.y*abs(scale.y)*plane.w*hi*(0.061-0.048*film);
   var mirror=vec3f(0);
+  var open=0.0;
   for(var i=-2;i<=2;i++){
     let q=vec2i(clamp(sample_px+vec2f(f32(i)*0.22,f32(i))*width,vec2f(0),size-1.0));
     let z=textureLoad(contact_z,q,0);
-    mirror+=select(textureLoad(source,q,0).rgb,sky,z==select(1.0,0.0,info.contact.x<0.0));
+    if(z==select(1.0,0.0,info.contact.x<0.0)){open+=1.0;}
+    else{mirror+=textureLoad(source,q,0).rgb;}
   }
-  let fresnel=0.035+0.81*pow(clamp(1.0+dir.y,0.0,1.0),5.0);
+  // A smooth pool resolves clouds. A broken coat also sees diffuse
+  // skylight across the wider cone, even when its center hits white cloud.
+  if(open>0.0){
+    let clear=info.sweep_clear.rgb;
+    let clouds=daylight_sky(reflected_dir,info.surface[2].xyz,clear,key);
+    mirror+=open*mix(clouds,clear,plane.w*(1.0-0.84*film));
+  }
+  let fresnel=0.021+0.979*pow(clamp(1.0+dir.y,0.0,1.0),5.0);
   let edge=min(sample_px,size-sample_px);
   let confidence=smoothstep(0.0,2.0*width,min(edge.x,edge.y));
-  return mix(base,mirror*0.2,confidence*(0.10+0.32*wet+0.58*film)*fresnel);
+  let coat=(0.068+0.17*wet+0.762*film)*(1.0-0.86*joint*relief);
+  let glancing=glint*(1.0-film)*wet*fresnel;
+  return mix(base,mirror*0.2,confidence*coat*fresnel)+info.sweep_clear.rgb*0.53*glancing;
 }
 fn daylight(p:vec2i,color:vec3f,inv:f32,uncovered:f32,normal:vec3f) -> vec3f {
   let uv=(vec2f(p)+0.5)/vec2f(textureDimensions(contact_z));
@@ -764,7 +826,7 @@ fn daylight(p:vec2i,color:vec3f,inv:f32,uncovered:f32,normal:vec3f) -> vec3f {
   }
   var surface=color;
   if(info.lifts.w>0.0 && dir.y<0.0){
-    surface=paving_light(uv,ray,dir,normal,info.surface[0].w/max(inv,1e-9),color,air);
+    surface=paving_light(uv,ray,dir,normal,info.surface[0].w/max(inv,1e-9),color,key);
   }
   return mix(surface,air,veil);
 }
@@ -1447,7 +1509,7 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
               const water=Boolean(frame.contactWater);
               const sky=!water&&!frame.contactGround;
               const count=surface.length===16?1:(surface.length-20)/8;
-              const validLength=water?surface.length===12:sky?surface.length===16||surface.length===24:
+              const validLength=water?surface.length===12:sky?surface.length===16||surface.length===24||surface.length===28:
                 surface.length===16 || (Number.isInteger(count)&&count>=2&&count<=4);
               if(!(surface instanceof Float32Array && validLength && surface.every(Number.isFinite)))
                 fail("OPTIONS","Invalid surface contact projection");
