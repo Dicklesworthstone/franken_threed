@@ -1813,6 +1813,75 @@ test('Studio follows daylight and resident paving while respecting authored back
   floor.geometry.dispose();floor.material.dispose();floor.dispose();
 });
 
+// Opaque surfaces may be coalesced into a single instanced draw. Inspect
+// every submitted material row, including those after the dynamic offset.
+function studioSurfaceRows(device,start){
+  const rows=[];
+  for(const draw of device.snapshots.slice(start).flat()){
+    if(!draw.streams.has(0)||!draw.pipeline.fragment?.targets.length)continue;
+    const words=submittedMaterialWords(draw),stride=draw.groups.get(0).group.layout.entries[0].buffer.minBindingSize/4;
+    for(let i=0;i<draw.args[1];i++)rows.push({words:words.subarray(i*stride,(i+1)*stride),pipeline:draw.pipeline});
+  }
+  return rows;
+}
+
+test('Studio reuses opaque layouts without sharing emissive values or depth edits',async t=>{
+  const TC=await import(pathToFileURL(path.join(root,'build/three.module.js')));
+  const Renderer=createWebGLRendererClass(TC,{visualPreset:'studio',forwardStudio:true});
+  const device=recordingDevice(),renderer=new Renderer({canvas:canvasFixture().canvas,device});
+  const scene=new TC.Scene(),camera=new TC.PerspectiveCamera(55,2,.1,100);
+  const box=new TC.BoxGeometry(),red=new TC.MeshLambertMaterial({color:0xff0000}),blue=new TC.MeshLambertMaterial({color:0x0000ff});
+  const a=new TC.Mesh(box,red),b=new TC.Mesh(box,blue);
+  camera.position.z=4;a.position.x=-1;b.position.x=1;
+  scene.add(a,b,new TC.AmbientLight());
+  t.after(()=>{renderer.dispose();box.dispose();red.dispose();blue.dispose();});
+  const draw=async()=>{
+    const start=device.snapshots.length;
+    await renderer.renderAsync(scene,camera);
+    return studioSurfaceRows(device,start).map(({words,pipeline})=>
+      [words[16],words[18],words[61],pipeline.depthStencil.depthWriteEnabled]).sort((x,y)=>y[0]-x[0]);
+  };
+  const initial=[[1,0,0,true],[0,1,0,true]];
+  assert.deepEqual(await draw(),initial);
+  blue.emissive.setRGB(0,.5,0);blue.emissiveIntensity=1.5;
+  assert.deepEqual(await draw(),[[1,0,0,true],[0,1,.75,true]]);
+  red.depthWrite=false;
+  assert.deepEqual(await draw(),[[1,0,0,false],[0,1,.75,true]]);
+  red.depthWrite=true;blue.emissiveIntensity=0;red.dispose();box.dispose();
+  assert.deepEqual(await draw(),initial);
+});
+
+test('Studio keeps named glazing local to each mesh when panels share geometry and paint',async t=>{
+  const TC=await import(pathToFileURL(path.join(root,'build/three.module.js')));
+  const Renderer=createWebGLRendererClass(TC,{visualPreset:'studio',forwardStudio:true});
+  const device=recordingDevice(),renderer=new Renderer({canvas:canvasFixture().canvas,device});
+  const scene=new TC.Scene(),camera=new TC.PerspectiveCamera(55,2,.1,600);
+  const sun=new TC.DirectionalLight(0xffe7bf,3);
+  scene.background=new TC.Color(0xb7c8da);
+  sun.position.set(0,3,4);camera.position.set(0,1,6);
+  const box=new TC.BoxGeometry(),paint=new TC.MeshStandardMaterial({color:0x263339,roughness:.16});
+  const left=new TC.Mesh(box,paint),right=new TC.Mesh(box,paint);
+  left.position.set(-1,1,0);right.position.set(1,1,0);
+  left.scale.set(1.8,2,.1);right.scale.copy(left.scale);
+  scene.add(sun,left,right);
+  t.after(()=>{renderer.dispose();box.dispose();paint.dispose();});
+  const flags=async()=>{
+    const start=device.snapshots.length;
+    await renderer.renderAsync(scene,camera);
+    return studioSurfaceRows(device,start).map(({words})=>words[39]);
+  };
+  right.name='East window';
+  assert.deepEqual(await flags(),[0,1]);
+  left.name='Shopfront';right.name='Sign';
+  assert.deepEqual(await flags(),[1,0]);
+  scene.remove(left);scene.add(left);renderer.sortObjects=false;
+  assert.deepEqual(await flags(),[0,1]);
+  paint.name='Glazing';
+  assert.deepEqual(await flags(),[1,1]);
+  paint.roughness=.65;
+  assert.deepEqual(await flags(),[0,0]);
+});
+
 test('Studio infers shop rows from resident glazing and restricts shades to matching batches',async()=>{
   const TC=await import(pathToFileURL(path.join(root,'build/three.module.js')));
   const Renderer=createWebGLRendererClass(TC,{visualPreset:'studio',forwardStudio:true});

@@ -49,6 +49,7 @@ const integer=(n,min,max,label)=>{
 };
 const finite=(n,label)=>{if(typeof n!=='number'||!Number.isFinite(n))fail('VALUE',`Invalid ${label}`);return n;};
 function same(a,b){
+  if(a===b)return true;
   if(a.length!==b.length)return false;
   for(let i=0;i<a.length;i++)if(a[i]!==b[i])return false;
   return true;
@@ -398,6 +399,7 @@ export async function createGpuThreeScene(device,scene,{
   const sourceFog=()=>passNodeFrame?.sceneFogNode||passNodeFrame?.sceneHierarchy?null:(scene.fog??null);
   const stencilAttachment=['depth24plus-stencil8','depth32float-stencil8'].includes(renderOptions.depthFormat);
   const sourceRaster=createThreeSceneRaster(three,{stencilAttachment,fail});
+  const opaqueLayouts=new Map();
   const models=new Map([
     [three.MeshBasicMaterial.prototype,'unlit'],[three.MeshLambertMaterial.prototype,'lambert'],
     [three.MeshPhongMaterial.prototype,'phong'],[three.MeshToonMaterial.prototype,'toon'],
@@ -990,11 +992,14 @@ export async function createGpuThreeScene(device,scene,{
   // Program variants depend on the object (instancing, geometry streams), not
   // only the material: WebGLPrograms.getParameters reads both.
   const programVariant=(object,geometry=executionGeometry(object.geometry))=>{
-    const a=geometry.attributes;
-    return [object.isInstancedMesh===true,object.isInstancedMesh===true&&object.instanceColor!==null,!!a.normal,a.color?.itemSize??0,!!a.uv1,!!a.uv2,!!a.uv3,
-      geometry.index?.array.constructor.name??'',object.isSkinnedMesh===true?'skin:'+object.id:'',
-      assetAo && hasDracoOcclusion(geometry),
-      ...['position','normal','color'].map(k=>a&&geometry.morphAttributes[k]?.length||0)].join(',');
+    const a=geometry.attributes,instanced=object.isInstancedMesh===true,instanceColor=instanced&&object.instanceColor!==null;
+    const normal=!!a.normal,color=a.color?.itemSize??0,uv1=!!a.uv1,uv2=!!a.uv2,uv3=!!a.uv3;
+    const index=geometry.index?.array.constructor.name??'',skin=object.isSkinnedMesh===true?'skin:'+object.id:'';
+    const ao=assetAo&&hasDracoOcclusion(geometry),morph=geometry.morphAttributes;
+    const positions=morph.position?.length||0,normals=morph.normal?.length||0,colors=morph.color?.length||0;
+    if(!instanced&&normal&&color===0&&!uv1&&!uv2&&!uv3&&!skin&&!ao&&!positions&&!normals&&!colors)
+      return 'rigid:'+index;
+    return [instanced,instanceColor,normal,color,uv1,uv2,uv3,index,skin,ao,positions,normals,colors].join(',');
   };
   // The attribute source a program reads: the geometry, or for InstancedMesh a
   // per-object view adding instanceMatrix/instanceColor as WebGLRenderer binds them.
@@ -1385,10 +1390,19 @@ export async function createGpuThreeScene(device,scene,{
     return Boolean(g?.attributes&&g.attributes.normal===undefined);
   };
   const poolInterface=(m,object)=>m.side===three.FrontSide && object && m===object.material && surfaceLight?.waterPlane?.(object);
+  const windowName=/(?:^|[ _.-])(?:windows?|glazing|shopfront|storefront)(?:$|[ _.-])/i;
+  // A shared finish can cover windows and opaque trim. Only unnamed
+  // instances are eligible for the automatic facade and lamp heuristics.
+  function panelKey(m,object){
+    if(!studioFootprint||!object||models.get(Object.getPrototypeOf(materialState(m)))!=='metallic-roughness')return '';
+    const name=object.name;
+    return name?(windowName.test(name)?'|window':''):object.isInstancedMesh?'|unnamed-batch':'';
+  }
   // Two meshes sharing a material and every stream can still require
   // different execution paths. Only program draws run object callbacks.
   const descriptionKey=(m,topology,object,selected)=>(programCapable(m)&&object?topology+'|'+programVariant(object,selected):topology)+
-    (programHooked.has(object)?'|hooks':'')+(implicitFlatOf(m,topology,object,selected)?'|flat':'')+(poolInterface(m,object)?'|water':'');
+    (programHooked.has(object)?'|hooks':'')+(implicitFlatOf(m,topology,object,selected)?'|flat':'')+
+    (poolInterface(m,object)?'|water':'')+panelKey(m,object);
   function materialDescription(m,clippingFrame,topology='triangles',object=null,selected){
     if(materialState(m)?.isShaderMaterial)return programDescription(m,topology,object);
     // The facade builds a fresh snapshot including device features. Share
@@ -1450,6 +1464,9 @@ export async function createGpuThreeScene(device,scene,{
     if(programColorOutput(state))fail('MATERIAL',`The selected output color space needs the source material program: ${m?.type}`);
     if(programDepthMode(state))fail('DEPTH_MODE',`The selected depth mode needs the source material program: ${m?.type}`);
     return coreDescription(m,clippingFrame,topology,object,selected);
+  }
+  function checkMaterialWord(word,key){
+    if(!Number.isFinite(Math.fround(finite(word,key))))fail('VALUE',`${key} exceeds the material f32 profile`);
   }
   function coreDescription(m,clippingFrame,topology='triangles',object=null,selected){
     const source=m;m=materialState(m);
@@ -1560,7 +1577,11 @@ export async function createGpuThreeScene(device,scene,{
       }
     }
     if(options.alphaTest&&!promoteBimodal)values.alphaCutoff=m.alphaTest;
-    if(!['unlit','normal','matcap'].includes(shading))values.emissiveFactor=rgb(m.emissive).map(v=>v*m.emissiveIntensity);
+    if(!['unlit','normal','matcap'].includes(shading)){
+      const emission=rgb(m.emissive);
+      for(let i=0;i<3;i++)emission[i]*=m.emissiveIntensity;
+      values.emissiveFactor=emission;
+    }
     if(shading==='phong'){values.specularColor=rgb(m.specular);values.shininess=m.shininess;}
     if(shading==='metallic-roughness'){
       values.metallicFactor=m.metalness;values.roughnessFactor=m.roughness;
@@ -1613,8 +1634,12 @@ export async function createGpuThreeScene(device,scene,{
     }
     if(m.aoMap)values.occlusionStrength=m.aoMapIntensity;
     if(transform)values.uvTransform=transform;
-    for(const [key,value] of Object.entries(values))for(const word of Array.isArray(value)?value:[value])
-      if(!Number.isFinite(Math.fround(finite(word,key))))fail('VALUE',`${key} exceeds the material f32 profile`);
+    for(const key in values)if(Object.hasOwn(values,key)){
+      const value=values[key];
+      if(Array.isArray(value)){
+        for(let i=0;i<value.length;i++)checkMaterialWord(value[i],key);
+      }else checkMaterialWord(value,key);
+    }
     if(values.baseColor.some(v=>v<0)||m.opacity>1||(!['unlit','matcap'].includes(shading)&&values.baseColor.some(v=>v>1))||
         values.emissiveFactor?.some(v=>v<0)||values.specularColor?.some(v=>v<0)||values.shininess<0||
         values.metallicFactor<0||values.metallicFactor>1||values.roughnessFactor<0||values.roughnessFactor>1||
@@ -1635,8 +1660,7 @@ export async function createGpuThreeScene(device,scene,{
     // Single panes need a semantic cue. The renderer can also recognize
     // repeated thin panes from the resident instance stream.
     const clearPane=exterior && values.roughnessFactor<.29 && values.metallicFactor<=.08;
-    const glazing=clearPane &&
-      /(?:^|[ _.-])(?:windows?|glazing|shopfront|storefront)(?:$|[ _.-])/i.test(m.name+' '+(object?.name??''));
+    const glazing=clearPane && (windowName.test(m.name)||windowName.test(object?.name));
     const paint=values.baseColor;
     const repeated=clearPane && !m.name && !object?.name && object?.isInstancedMesh &&
       Math.max(paint[0],paint[1],paint[2])<.12 &&
@@ -1653,10 +1677,18 @@ export async function createGpuThreeScene(device,scene,{
         Math.max(Math.abs(m.map.repeat.x),Math.abs(m.map.repeat.y))>1){
       finish=/(?:^|[ _.-])(?:tiles?|ceramic|porcelain)(?:$|[ _.-])/i.test(m.name+' '+m.map.name)?2:1;
     }
+    // One immutable layout per shading model for ordinary front faces. Only
+    // share pipeline inputs. Colors, maps, clips and Studio cues stay local.
+    const ordinary=epoch===0&&topology==='triangles'&&sides.length===1&&sides[0]==='front'&&
+      !options.vertexColors&&!options.flatShading&&options.alphaMode==='OPAQUE'&&!options.alphaTest&&
+      options.depthTest&&options.depthWrite&&options.colorWrite&&m.depthFunc===three.LessEqualDepth&&
+      raster.key==='{}'&&!coat&&!hashedAlphaKind&&!textureKey.length&&(!shadowEnabled||m.shadowSide==null);
     return sides.map(side=>{
-      const config={...options,side};
-      const structural=[epoch,shading,topology,side,config.vertexColors,config.flatShading,config.alphaMode,config.alphaTest,!!coat,
+      const layout=ordinary&&opaqueLayouts.get(shading);
+      const config=layout?layout.config:{...options,side};
+      const structural=layout?layout.structural:[epoch,shading,topology,side,config.vertexColors,config.flatShading,config.alphaMode,config.alphaTest,!!coat,
         config.depthTest,config.depthWrite,config.depthCompare,config.colorWrite,raster.key,...(hashedAlphaKind?[hashedAlphaKind]:[]),...(shadowEnabled?[m.shadowSide??null]:[]),...textureKey];
+      if(ordinary&&!layout)opaqueLayouts.set(shading,{config,structural});
       return {options:config,values,structural,clipped,coat,hashedAlphaKind,finish,paving,exterior,glazing,repeated,backlit,...(fogEnabled?{receiveFog:m.fog}:{})};
     });
   }

@@ -9,14 +9,19 @@ const DEPTH=['never','always','less','less-equal','equal','greater-equal','great
 // Pinned ReversedDepthFuncs complements every source comparison, including
 // Never/Always and Equal/NotEqual; preserve that public backend contract.
 const REVERSED_DEPTH=['always','never','greater','greater-equal','not-equal','less-equal','less','equal'];
+const DEFAULT_RASTER=Object.freeze({options:Object.freeze({}),values:Object.freeze({}),key:'{}'});
 export function createThreeSceneRaster(three,{stencilAttachment=false,fail}={}){
   const factors=new Map(FACTORS.map(([k,v])=>[three[k],v])),equations=new Map(EQUATIONS.map(([k,v])=>[three[k],v]));
   const finite=(n,key)=>{if(typeof n!=='number'||!Number.isFinite(n))fail('VALUE',`Invalid ${key}`);return n;};
   function describe(m,topology='triangles',complete=false){
-    const options={},values={};
     const blended=m.blending!==three.NoBlending&&(m.blending!==three.NormalBlending||m.transparent!==false);
     const premultiplied=m.premultipliedAlpha===true;
     if(m.premultipliedAlpha!==undefined&&typeof m.premultipliedAlpha!=='boolean')fail('MATERIAL','Expected boolean premultipliedAlpha');
+    // Straight-alpha NormalBlending is implicit on the core route. Native
+    // programs still need the complete state even for an ordinary surface.
+    if(!complete&&m.blending===three.NormalBlending&&!premultiplied&&
+        m.polygonOffset!==true&&(!stencilAttachment||!m.stencilWrite))return DEFAULT_RASTER;
+    const options={},values={};
     const set=(src,dst,srcAlpha,dstAlpha)=>({color:{operation:'add',srcFactor:src,dstFactor:dst},alpha:{operation:'add',srcFactor:srcAlpha,dstFactor:dstAlpha}});
     if(!blended)options.blend=null;
     else if(m.blending===three.CustomBlending){
