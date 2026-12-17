@@ -222,6 +222,10 @@ fn sun_cascade_shadow(clip_from_world: mat4x4<f32>, tile: vec4<f32>, shifted: ve
     // using raw depth reads via textureLoad(shadow_depth, ...), contact-hardening
     // penumbra estimation, and 16-tap variable-radius hardware PCF.
     let phi = fract(52.9829189 * fract(dot(f3d_frag_coord, vec2<f32>(0.06711056, 0.00583715)))) * 6.28318530718;
+    // Rotate a single jittered direction by the golden angle at each tap.
+    let start = vec2f(cos(phi), sin(phi));
+    let turn = mat2x2f(-0.737368878, 0.675490294, -0.675490294, -0.737368878);
+    var direction = start;
     let dims = vec2<f32>(textureDimensions(shadow_depth));
     let max_coord = vec2<i32>(dims) - vec2<i32>(1);
     let light_size = max(shadow_info.texel.z, 0.5);
@@ -247,9 +251,12 @@ fn sun_cascade_shadow(clip_from_world: mat4x4<f32>, tile: vec4<f32>, shifted: ve
     var blocker_sum = 0.0;
     var blocker_count = 0.0;
     for (var i = 0; i < 12; i++) {
-      let r = sqrt((f32(i) + select(0.5,0.0,plane)) / 12.0);
-      let theta = f32(i) * 2.399963229728653 + phi;
-      let tap_uv = clamp(uv + vec2<f32>(cos(theta), sin(theta)) * r * search_radius, vec2<f32>(0.0), vec2<f32>(1.0));
+      // Retain a center sample and concentrate the next taps near it so
+      // narrow blockers cannot fall between the center and the outer ring.
+      let t = (f32(i) + select(0.5,0.0,plane)) / 12.0;
+      let r = select(sqrt(t), t, plane && fitted);
+      let tap_uv = clamp(uv + direction * r * search_radius, vec2<f32>(0.0), vec2<f32>(1.0));
+      direction = turn * direction;
       let texel_coord = clamp(vec2<i32>(tap_uv * dims), vec2<i32>(0), max_coord);
       let depth_sample = textureLoad(shadow_depth, texel_coord, ${layer}0);
       let delta = (vec2f(texel_coord)+0.5)/dims - uv;
@@ -270,17 +277,18 @@ fn sun_cascade_shadow(clip_from_world: mat4x4<f32>, tile: vec4<f32>, shifted: ve
     if (plane) {
       // A directional source subtends a constant angle. Its penumbra
       // depends on separation in texels, not absolute light-camera Z.
-      // Fitting exposes much longer caster-to-receiver paths. At the
-      // default radius of three use a 0.009-radian solar spread. The old
-      // wide cone scattered the taps across unrelated distant surfaces.
-      let spread = select(0.034, 0.003, fitted) * light_size;
-      penumbra_texels = min(0.8 + spread*receiver_dist/max(step_z,1e-12), light_size*6.0);
+      // The filter samples a disk radius. The 0.009-radian solar spread
+      // at the default light size of three is its full diameter.
+      let spread = select(0.034, 0.0015, fitted) * light_size;
+      let width = spread*receiver_dist/max(step_z,1e-12);
+      penumbra_texels = min(select(0.8 + width, sqrt(0.64 + width*width), fitted), light_size*6.0);
     }
     let filter_radius = penumbra_texels * shadow_info.texel.xy;
+    direction = start;
     for (var j = 0; j < 16; j++) {
       let r = sqrt((f32(j) + 0.5) / 16.0);
-      let theta = f32(j) * 2.399963229728653 + phi;
-      let tap = clamp(uv + vec2<f32>(cos(theta), sin(theta)) * r * filter_radius, vec2<f32>(0.0), vec2<f32>(1.0));
+      let tap = clamp(uv + direction * r * filter_radius, vec2<f32>(0.0), vec2<f32>(1.0));
+      direction = turn * direction;
       visible += textureSampleCompareLevel(shadow_depth, shadow_sampler, tap, ${layer}compare_z + dot(gradient,tap-uv));
     }
     // Only the camera-fitted map has a moving boundary. Taper its

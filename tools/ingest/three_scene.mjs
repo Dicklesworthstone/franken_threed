@@ -2812,7 +2812,7 @@ export async function createGpuThreeScene(device,scene,{
       const lightIndex=shadowOwner?lightSources.indexOf(shadowLightSource):-1;
       const reuseOpaqueShadow=phase==='transparent'&&shadowOwner&&lightIndex>=0&&
         lastOpaqueShadowFrame?.owner===shadowOwner&&lastOpaqueShadowFrame?.lightIndex===lightIndex;
-      const objectWorldSphere=(object,conservative=false)=>{
+      const worldBounds=(object,conservative=false,box=null)=>{
         const g=sourceGeometry(object);
         const bounds=object.boundingSphere!==undefined?object:g;
         if(!bounds)return null;
@@ -2820,25 +2820,36 @@ export async function createGpuThreeScene(device,scene,{
         const bs=bounds.boundingSphere;
         if(!bs||!Number.isFinite(bs.radius))return null;
         const e=object.matrixWorld.elements;
-        const sx=Math.hypot(e[0],e[1],e[2]),sy=Math.hypot(e[4],e[5],e[6]),sz=Math.hypot(e[8],e[9],e[10]);
-        // The Frobenius norm also bounds a sheared parent transform.
-        const maxScale=conservative?Math.hypot(sx,sy,sz):Math.max(sx,sy,sz,1e-6);
         const cx=e[0]*bs.center.x+e[4]*bs.center.y+e[8]*bs.center.z+e[12];
         const cy=e[1]*bs.center.x+e[5]*bs.center.y+e[9]*bs.center.z+e[13];
         const cz=e[2]*bs.center.x+e[6]*bs.center.y+e[10]*bs.center.z+e[14];
-        return [cx,cy,cz,bs.radius*maxScale];
-      };
-      let casterBounds=null;
-      if(!reuseOpaqueShadow&&(shadowOwner?.csm3Active||fitSun)&&casterObjects.length){
-        let minX=Infinity,minY=Infinity,minZ=Infinity,maxX=-Infinity,maxY=-Infinity,maxZ=-Infinity;
-        for(const obj of casterObjects){
-          const sp=objectWorldSphere(obj,fitSun);
-          if(!sp)continue;
-          const [cx,cy,cz,r]=sp;
-          if(cx-r<minX)minX=cx-r; if(cy-r<minY)minY=cy-r; if(cz-r<minZ)minZ=cz-r;
-          if(cx+r>maxX)maxX=cx+r; if(cy+r>maxY)maxY=cy+r; if(cz+r>maxZ)maxZ=cz+r;
+        // The support of an affine-transformed sphere along each world
+        // axis is its radius times the corresponding matrix row length.
+        // This also covers negative scale and shear without inflating
+        // every axis to the length of the longest one.
+        let x,y,z;
+        if(box&&fitSun){
+          x=bs.radius*Math.hypot(e[0],e[4],e[8]);
+          y=bs.radius*Math.hypot(e[1],e[5],e[9]);
+          z=bs.radius*Math.hypot(e[2],e[6],e[10]);
+        }else{
+          const sx=Math.hypot(e[0],e[1],e[2]),sy=Math.hypot(e[4],e[5],e[6]),sz=Math.hypot(e[8],e[9],e[10]);
+          const r=bs.radius*(conservative?Math.hypot(sx,sy,sz):Math.max(sx,sy,sz,1e-6));
+          if(!box)return [cx,cy,cz,r];
+          x=y=z=r;
         }
-        if(minX<=maxX)casterBounds={min:[minX,minY,minZ],max:[maxX,maxY,maxZ]};
+        const {min,max}=box;
+        if(cx-x<min[0])min[0]=cx-x; if(cx+x>max[0])max[0]=cx+x;
+        if(cy-y<min[1])min[1]=cy-y; if(cy+y>max[1])max[1]=cy+y;
+        if(cz-z<min[2])min[2]=cz-z; if(cz+z>max[2])max[2]=cz+z;
+      };
+      const fitSunDistance=fitSun&&lighting.lights[lightIndex]?.direction?.[1]<0
+        ? Math.min(receiverFar,32*daylightUnit(camera)):0;
+      let casterBounds=null;
+      if(lightIndex>=0&&!reuseOpaqueShadow&&(shadowOwner.csm3Active||fitSunDistance>0)&&casterObjects.length){
+        const box={min:[Infinity,Infinity,Infinity],max:[-Infinity,-Infinity,-Infinity]};
+        for(const obj of casterObjects)worldBounds(obj,false,box);
+        if(box.min[0]<=box.max[0])casterBounds=box;
       }
       const shadowFrame=lightIndex<0?null:reuseOpaqueShadow?lastOpaqueShadowFrame.frame:shadowOwner.csm3Active
         ? shadowOwner.capture(camera,{frameIndex:options.temporalFrameIndex??0,taaEnabled:options.taaEnabled!==false,taaResetFrame:options.taaResetFrame===true,casterBounds,receiverFar})
@@ -2847,8 +2858,7 @@ export async function createGpuThreeScene(device,scene,{
             stagingPlan:frameStagingPlan,casterBounds,
             // Limit expansive landscapes to the near field. A compact
             // subject can use the entire map at any camera distance.
-            fitSunDistance:fitSun&&lighting.lights[lightIndex]?.direction?.[1]<0
-              ? Math.min(receiverFar,32*daylightUnit(camera)):0,
+            fitSunDistance,
           });
       // Fitted automatic maps can see many more objects than the camera.
       // Avoid describing a color program for each depth draw. The normal
@@ -3529,7 +3539,7 @@ export async function createGpuThreeScene(device,scene,{
           if(item.shadowPass)shadowDraws.push({mesh:casters.get(item.bindings[i]),...common,baseColor:values.baseColor,
             ...(shadowFrame.fitted&&shadowFrame.receiverPlane&&item.desc[i].options.side==='front'&&
                 materialState(item.material).shadowSide==null?{flipShadowSide:true}:{}),
-            ...(shadowOwner?.csm3Active||shadowSpotLayers?{casterKey:item.object,casterSubKey:`${i}:${first}:${count}`,worldSphere:objectWorldSphere(item.object,shadowSpotLayers),neverPromote:Boolean(item.object.isSkinnedMesh||item.object.isInstancedMesh||item.object.morphTargetInfluences?.length||item.bindings[i].deformation)}:{}),
+            ...(shadowOwner?.csm3Active||shadowSpotLayers?{casterKey:item.object,casterSubKey:`${i}:${first}:${count}`,worldSphere:worldBounds(item.object,shadowSpotLayers),neverPromote:Boolean(item.object.isSkinnedMesh||item.object.isInstancedMesh||item.object.morphTargetInfluences?.length||item.bindings[i].deformation)}:{}),
             ...(hk&&hashedAlphaEnabled&&options.taaEnabled!==false&&hashedAlphaTaaActive?{hashedAlpha:true}:{}),
             ...(textureTransforms&&shadowUsesAlpha(item.desc[i])?{mapTransforms:opacityFields(values.mapTransforms)}:{}),
             ...(clipped?{clippingPlanes:clipped.clipShadows?clipped.clippingPlanes:[],clipIntersection:clipped.clipIntersection}:{}),
@@ -4003,7 +4013,7 @@ export async function createGpuThreeScene(device,scene,{
             const isMulti=Array.isArray(obj.material)&&Array.isArray(g.groups)&&g.groups.length>0;
             const singleMat=Array.isArray(obj.material)?obj.material[0]:obj.material;
             if(!isMulti&&(!singleMat||singleMat.visible===false||(singleMat.transparent===true&&!(singleMat.alphaTest>0))))continue;
-            const spRaw=objectWorldSphere(obj);
+            const spRaw=worldBounds(obj);
             const worldSphere=spRaw?{center:[spRaw[0],spRaw[1],spRaw[2]],radius:spRaw[3]}:null;
             if(obj.isInstancedMesh&&obj.instanceMatrix?.array){
               const cnt=Math.min(obj.count|0,64);

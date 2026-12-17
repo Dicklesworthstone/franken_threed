@@ -1672,6 +1672,19 @@ test('Studio fits the daylight map off origin, reuses it and respects authored s
     const distant=await draw();
     const farPoint=subject.position.clone().applyMatrix4(distant.clip);
     assert.ok(Math.max(Math.abs(farPoint.x),Math.abs(farPoint.y))<.68,'a compact subject stays inside the unfaded region');
+    const halfWidth=1/new TC.Vector3().setFromMatrixColumn(distant.clip.clone().transpose(),0).length();
+    assert.ok(halfWidth<6.2,`a 3 by 3 slab wastes the daylight map at half-width ${halfWidth}`);
+    subject.matrixAutoUpdate=false;
+    subject.matrix.set(-3,2,1,160, 0,.1,0,0, 0,1,2,0, 0,0,0,1);
+    subject.matrixWorldNeedsUpdate=true;
+    const sheared=await draw();
+    assert.ok(sheared.depth,'a changed caster transform must refresh the depth map');
+    const clipFromLocal=sheared.clip.clone().multiply(subject.matrixWorld);
+    for(const x of [-.5,.5])for(const y of [-.5,.5])for(const z of [-.5,.5]){
+      const p=new TC.Vector3(x,y,z).applyMatrix4(clipFromLocal);
+      assert.ok(Math.max(Math.abs(p.x),Math.abs(p.y))<.68&&p.z>0&&p.z<1,'sheared corners remain in the unfaded region');
+    }
+    subject.matrixAutoUpdate=true;
     camera.position.z=6;
     const stable=await draw();
     camera.position.x+=.03;

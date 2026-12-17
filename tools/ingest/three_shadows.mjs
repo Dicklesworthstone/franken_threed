@@ -200,17 +200,25 @@ export function computeAutoCsmCascades(light, viewCamera, {
     for (const p of corners) {
       tightRadius = Math.max(tightRadius, Math.hypot(p[0] - cx, p[1] - cy, p[2] - cz));
     }
-    // For a compact subject the projection of every shadow lies inside
-    // its casters' light-space footprint, even with a distant camera.
-    // Leave the outer third free for filtering and the edge fade.
+    // Orthographic shadows stay within their casters' light-space XY
+    // footprint. Project the box onto the two map axes, reserving the
+    // outer third for filtering. Fit depth independently so a small high
+    // caster can still cast onto the entire visible floor.
+    let focused = false, receiverDepth = -Infinity;
     if (focusCasters && cascades === 1 && casterBounds?.min && casterBounds.max) {
       const {min, max} = casterBounds;
-      const radius = 0.75 * Math.hypot(max[0] - min[0], max[1] - min[1], max[2] - min[2]);
+      const dx = max[0] - min[0], dy = max[1] - min[1], dz = max[2] - min[2];
+      const radius = 0.75 * Math.max(
+        Math.abs(rx) * dx + Math.abs(ry) * dy + Math.abs(rz) * dz,
+        Math.abs(ux) * dx + Math.abs(uy) * dy + Math.abs(uz) * dz);
       if (radius > 0 && radius < tightRadius) {
+        focused = true;
         cx = (min[0] + max[0]) * 0.5;
         cy = (min[1] + max[1]) * 0.5;
         cz = (min[2] + max[2]) * 0.5;
         tightRadius = radius;
+        for (const p of corners) receiverDepth = Math.max(receiverDepth,
+          (p[0] - cx) * fwd[0] + (p[1] - cy) * fwd[1] + (p[2] - cz) * fwd[2]);
       }
     }
     tightRadius = Math.ceil(tightRadius * (1 + 2 / tileW) * 16) / 16;
@@ -218,11 +226,12 @@ export function computeAutoCsmCascades(light, viewCamera, {
     // Optional guard-band hysteresis: reuse cached static cascade while frustum stays inside sphere
     const prev = Array.isArray(guardBandStates) ? guardBandStates[c] : null;
     const projBounds = projectBoundsAlongDir(casterBounds, [cx, cy, cz], fwd);
+    const depthLimit = focused ? Infinity : 500;
     const reqPullback = projBounds
-      ? Math.max(tightRadius * 2.5, 25.0, Math.min(Math.max(0, -projBounds.minD) + 2.0, 500.0))
+      ? Math.max(tightRadius * 2.5, 25.0, Math.min(Math.max(0, -projBounds.minD) + 2.0, depthLimit))
       : Math.max(tightRadius * 3.0, 40.0);
     const reqForward = projBounds
-      ? Math.max(tightRadius * 2.0, Math.min(Math.max(0, projBounds.maxD) + 2.0, 500.0))
+      ? Math.max(tightRadius * 2.0, Math.min(Math.max(0, receiverDepth, projBounds.maxD) + 2.0, depthLimit))
       : tightRadius * 2.0;
 
     const gbFactor = Array.isArray(guardBandStates) ? (guardBandFactors[c] ?? 1.25) : 1.0;
@@ -233,10 +242,12 @@ export function computeAutoCsmCascades(light, viewCamera, {
       const dirDot = prev.fwd[0] * fwd[0] + prev.fwd[1] * fwd[1] + prev.fwd[2] * fwd[2];
       const centerDist = Math.hypot(cx - prev.center[0], cy - prev.center[1], cz - prev.center[2]);
       const boundsCovered = !projBounds || (
-        (prev.zPullback >= Math.min(Math.max(0, -(projBounds.minD - centerDist)) + 1.0, 500.0)) &&
-        (prev.zForward >= Math.min(Math.max(0, projBounds.maxD + centerDist) + 1.0, 500.0))
+        (prev.zPullback >= Math.min(Math.max(0, -(projBounds.minD - centerDist)) + 1.0, depthLimit)) &&
+        (prev.zForward >= Math.min(Math.max(0, projBounds.maxD + centerDist, receiverDepth + centerDist) + 1.0, depthLimit))
       );
-      if (dirDot > 0.999999 && centerDist + tightRadius <= prev.radius && boundsCovered) {
+      // A long thin caster can leave a tight footprint even on a small sun turn.
+      const sameDirection = focused ? fwd.every((v, i) => v === prev.fwd[i]) : dirDot > 0.999999;
+      if (sameDirection && centerDist + tightRadius <= prev.radius && boundsCovered) {
         const normalBiasWorld = baseNormalBias + prev.texelWorldSize * 1.25;
         const meta = Object.freeze([prev.zDepth, prev.texelWorldSize, normalBiasWorld, prev.depthBiasExtra]);
         out.push(Object.freeze({
@@ -982,6 +993,9 @@ export function planAutoShadowStaging(nodes, {
   let needsMedian = false;
   let explicitCasterMeshCount = 0;
   let litMeshCount = 0;
+  const blended = m => isTransparentMaterial(m) &&
+    !(hashedAlpha && classifyHashedAlphaMaterial(m, three, { enabled: true, taaActive, alphaTextureComponent }).mode === 'bimodal-blend');
+  const backSide = m => m && (m.side === 1 || (three && m.side === three.BackSide));
 
   for (const obj of nodes) {
     if (!obj) continue;
@@ -1014,19 +1028,16 @@ export function planAutoShadowStaging(nodes, {
 
     if (obj.castShadow) explicitCasterMeshCount++;
     const material = captured?.materials.has(obj) ? captured.materials.get(obj) : obj.material;
-    const mats = Array.isArray(material) ? material : material ? [material] : [];
-    if (!mats.length) { bumpExcluded('no-material'); continue; }
-    const allUnlit = mats.every(isUnlitMaterial);
+    const multi = Array.isArray(material);
+    if (!material || (multi && !material.length)) { bumpExcluded('no-material'); continue; }
+    const allUnlit = multi ? material.every(isUnlitMaterial) : isUnlitMaterial(material);
     if (allUnlit) { bumpExcluded('unlit'); continue; }
     litMeshCount++;
-    const allTransparent = mats.every(m =>
-      isTransparentMaterial(m) &&
-      !(hashedAlpha && classifyHashedAlphaMaterial(m, three, { enabled: true, taaActive, alphaTextureComponent }).mode === 'bimodal-blend')
-    );
+    const allTransparent = multi ? material.every(blended) : blended(material);
     if (allTransparent) { bumpExcluded('transparent'); continue; }
 
     const bounds = readMeshWorldBounds(obj);
-    const hasBackSide = mats.some(m => m && (m.side === 1 || (three && m.side === three.BackSide)));
+    const hasBackSide = multi ? material.some(backSide) : Boolean(backSide(material));
     if (bounds && (hasBackSide || bounds.maxY - bounds.minY < bounds.r * 1e-4)) needsMedian = true;
     candidateMeshes.push({ mesh: obj, bounds, hasBackSide, material });
   }

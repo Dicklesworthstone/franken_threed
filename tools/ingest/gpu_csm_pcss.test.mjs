@@ -16,7 +16,7 @@ import {
   hashedAlphaEffectiveCoverage,
   computeShadowTerminatorOffset,
 } from './animation_render.mjs';
-import {projectedCsm3PcssWgsl, packCsm3Shadow, CSM3_SHADOW_UNIFORM_BYTES} from './animation_shadow_receiver.mjs';
+import {projectedCsm3PcssWgsl, projectedShadowWgsl, packCsm3Shadow, CSM3_SHADOW_UNIFORM_BYTES} from './animation_shadow_receiver.mjs';
 import {resolveVisualPreset, resolveVisualStaging} from './visual_preset.mjs';
 import {launchChromeWebGpuSession} from '../../tests/e2e/webgpu_renderer/chrome_gpu_verify.mjs';
 
@@ -168,6 +168,31 @@ test('Auto-fitted 3-cascade texture_depth_2d_array CSM3: 320B layout, >=10% over
   cam.updateMatrixWorld(true);
   const rotated = computeAutoCsmCascades(light, cam, {cascades: 3, layerWidth: 1024, layerHeight: 1024, maxDistance: 120, texelSnap: true, three: THREE});
   assert.deepEqual(rotated.map(c => c.cascade[3]), r0, 'cascade bounding sphere radius must stay rotation-invariant');
+});
+
+test('a focused sun resolves the caster footprint without clipping receivers below it', () => {
+  const light = new THREE.DirectionalLight();
+  light.position.set(0, 10, 0);
+  light.updateMatrixWorld();
+  const cam = new THREE.PerspectiveCamera(60, 1, .1, 100);
+  const options = {cascades: 1, focusCasters: true, maxDistance: 30,
+    casterBounds: {min: [-1, 8, -1], max: [1, 10, 1]}, guardBandStates: []};
+  const fit = () => computeAutoCsmCascades(light, cam, options)[0];
+  const first = fit();
+  const project = (frame, y) => new THREE.Vector3(1, y, -1)
+    .applyMatrix4(new THREE.Matrix4().fromArray(frame.viewProjection));
+  const caster = project(first, 10);
+  assert.ok(caster.z > 0 && caster.z < 1);
+  assert.ok(project(first, -9).z < 1, 'shadows must reach a receiver well below a compact overhead caster');
+  assert.ok(Math.abs(caster.x) > .5 && Math.abs(caster.x) < .68, 'use at least half the map without entering the edge fade');
+  options.guardBandStates.push(first.nextGuardBandState);
+  assert.equal(fit().cacheRebuilt, false);
+  cam.position.y = -20;
+  cam.updateMatrixWorld();
+  const lower = fit();
+  assert.equal(lower.cacheRebuilt, true, 'a receiver beyond the old depth range needs a new projection');
+  assert.ok(project(lower, -34).z < 1);
+  assert.equal(lower.texelWorldSize, first.texelWorldSize);
 });
 
 test('computeAutoCsmCascades supports parented lights, zoomed PerspectiveCamera, OrthographicCamera, and casterBounds pullback', () => {
@@ -427,9 +452,13 @@ ${projectedCsm3PcssWgsl(0)}
   try {
     const val = await session.verifyWgslModules([
       {name: 'csm3_temporal_pcss_array', code: wgsl, vertexEntryPoints: ['vs'], fragmentEntryPoints: ['fs']},
+      {name: 'daylight_pcss', code: projectedShadowWgsl(0)},
+      {name: 'spot_pcss_array', code: projectedShadowWgsl(0, false, false, true)},
     ]);
     assert.equal(val.ok, true, JSON.stringify(val));
     assert.equal(val.result[0].ok, true, `CSM3 PCSS shader failed: ${JSON.stringify(val.result[0])}`);
+    assert.equal(val.result.length, 3);
+    for (const mod of val.result.slice(1)) assert.equal(mod.ok, true, JSON.stringify(mod));
   } finally {
     await session.close();
   }
