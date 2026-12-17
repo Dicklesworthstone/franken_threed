@@ -333,6 +333,35 @@ test("nonindexed ranges and reflected/double-sided winding are explicit", async 
   r.dispose();
 });
 
+test("prepared depth pipelines select reflected and flipped sides for each use", async t => {
+  const d = deviceSpy(), r = await createGpuAnimationRenderer(d, {format: null, deferDrawArena: true});
+  t.after(() => r.dispose());
+  const g = gpu(), a = await r.addMesh(g), b = await r.addMesh(g);
+  const two = await r.addMesh(g, {doubleSided: true});
+  const reflected = identity();
+  reflected[0] = -1;
+  const count = d.pipelines.length;
+  const draw = draws => {
+    r.render({depthView: {}, viewProjection: identity(), draws});
+    return d.passes.at(-1).draws.map(d => d.pipeline);
+  };
+  const [normal, flipped, mirror, both, uncull] = draw([a, {mesh: b, flipShadowSide: true},
+    {mesh: a, worldMatrix: reflected}, {mesh: b, worldMatrix: reflected, flipShadowSide: true},
+    {mesh: two, flipShadowSide: true}]);
+  assert.equal(normal.primitive.frontFace, "ccw");
+  assert.equal(flipped.primitive.frontFace, "cw");
+  assert.equal(mirror, flipped);
+  assert.equal(both, normal);
+  assert.equal(uncull.primitive.cullMode, "none");
+  a.dispose();
+  const next = draw([{mesh: two, worldMatrix: reflected}, b, {mesh: b, flipShadowSide: true}]);
+  assert.equal(next[0], uncull);
+  assert.equal(next[1], normal);
+  assert.equal(next[2], flipped);
+  assert.equal(d.pipelines.length, count);
+  await r.whenIdle();
+});
+
 test("opaque, alpha-mask and straight-alpha blend use correct uniforms and depth state", async () => {
   const d = deviceSpy(),
     r = await createGpuAnimationRenderer(d),

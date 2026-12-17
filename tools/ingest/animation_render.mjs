@@ -2192,6 +2192,13 @@ function keys(object, allowed, label) {
     if (isSet ? !allowed.has(key) : !allowed.includes(key))
       fail("ANIMATION_RENDER_OPTIONS", `Unsupported ${label} field: ${key}`);
 }
+const CORE_DRAW_KEYS = new Set([
+  "mesh", "source", "worldMatrix", "motionClip", "baseColor", "first", "count",
+  "uvTransform", "mapTransforms", "normalScale", "occlusionStrength", "metallicFactor",
+  "roughnessFactor", "emissiveFactor", "specularColor", "ior", "specularIntensity",
+  "shininess", "alphaCutoff", "hashedAlphaFrame", "sssParams", "clippingPlanes",
+  "clipIntersection", "blendConstant", "stencilReference", "flipShadowSide",
+]);
 const RENDER_FRAME_KEYS = new Set([
   "colorView", "colorViews", "depthSlice", "depthView", "resolveTarget", "resolveTargets",
   "viewProjection", "draws", "loadOp", "loadOps", "storeOp", "depthLoadOp", "depthStoreOp",
@@ -2477,6 +2484,7 @@ export async function createGpuAnimationRenderer(
     owned = new WeakMap(),
     buffers = new Map(),
     pipelines = new Map(),
+    pipelineChoices = new Map(),
     shaderSources = new Map();
   let allocatedBytes = 0,
     pendingMeshes = 0,
@@ -2713,7 +2721,8 @@ export async function createGpuAnimationRenderer(
     aerialFallbackSampler = null;
     environmentGroups.clear();
     rasterStates.clear(); rasterIds.clear();
-    pipelines.clear(); variants.clear(); shaderSources.clear();
+    for (const choices of pipelineChoices.values()) choices.length = 0;
+    pipelineChoices.clear(); pipelines.clear(); variants.clear(); shaderSources.clear();
     sharedBuffers?.clear();
     sharedGroups?.clear();
     clearPipelines?.clear(); clearUniform = null;
@@ -3116,6 +3125,24 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
   function publishPipelines([entries]) {
     live();
     for (const [key, pipeline] of entries) pipelines.set(key, pipeline);
+  }
+  // Only called after all requested variants have passed their device scopes.
+  // Each pair holds the two windings for one lighting combination. Blend and
+  // side are fixed at registration, while the frame and transform remain live.
+  function preparedPipelines(variant, lit, blend, doubleSided) {
+    const key = `${variant}/${blend}:${doubleSided}`;
+    const cached = pipelineChoices.get(key);
+    if (cached) return cached;
+    const choices = [];
+    for (let mode = 0; mode < 4; mode++) {
+      const shadowed = !!(mode & 1), environmentLit = !!(mode & 2);
+      if ((shadowed && !shadows) || (environmentLit && !environment)) continue;
+      const prefix = `${lightingVariant(variant, shadowed, environmentLit)}/${blend}:`;
+      choices[mode * 2] = pipelines.get(prefix + (doubleSided ? "none" : "ccw"));
+      choices[mode * 2 + 1] = pipelines.get(prefix + (doubleSided ? (lit ? "none-cw" : "none") : "cw"));
+    }
+    pipelineChoices.set(key, choices);
+    return choices;
   }
   // The pipeline needs only the layouts. Allocate light data and bind groups
   // on the first real lit registration, including after a program-only start.
@@ -3951,6 +3978,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
         indexBuffer,
         indexFormat,
         variant,
+        pipelines: preparedPipelines(variant, lit, alphaMode === "BLEND", side === "double"),
         transform,
         mapDefaults,
         mapFields,
@@ -4041,6 +4069,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
     if ((!mrtGbuffer && !visualQuality?.forwardStudio) || typeof continueScene !== "function") continueScene = null;
     if (busy) fail("ANIMATION_RENDER_REENTRANT", "Render submission cannot be reentered");
     busy = true;
+    let usedCommands = 0;
     try {
       keys(frame, RENDER_FRAME_KEYS, "frame");
       const globalPlanes = snapshotAnimationClipping(frame.clippingPlanes, maxClippingPlanes);
@@ -4248,19 +4277,20 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
       }
       programs.begin();
       nodePrograms?.begin();
+      const lightingOffset = (projected ? 2 : 0) + (ambient ? 4 : 0);
       let firstCoreDraw = -1, lastCoreDraw = -1;
       for (let i = 0; i < draws.length; i++) {
         const input = owned.has(draws[i]) ? { mesh: draws[i] } : draws[i];
         const programRecord = owned.get(input?.mesh);
-        const cmdSlot = commands[i] ?? (commands[i] = {});
-        cmdSlot.source = input?.source;
-        cmdSlot.cullIndirect = null;
+        const command = commands[i] ?? (commands[i] = {});
+        usedCommands = i + 1;
+        command.source = input?.source;
+        command.cullIndirect = null;
         if (programRecord?.nodeProgram) {
           keys(input, ["mesh", "first", "count", "instanceCount", "firstInstance", "nodeUniforms", "nodeResources", "nodeIndirect", "frontFaceCW", "nodeRangeCaptured", "source"], "node program draw");
           if (programRecord.disposed) fail("ANIMATION_RENDER_MESH", "Mesh is not live in this renderer");
           if (input.nodeRangeCaptured !== undefined && typeof input.nodeRangeCaptured !== "boolean")
             fail("ANIMATION_RENDER_OPTIONS", "nodeRangeCaptured must be boolean");
-          const command = commands[i] ?? (commands[i] = {});
           command.program = null;
           command.firstInstance = 0;
           nodePrograms.stage(programRecord, input, command);
@@ -4270,41 +4300,11 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
         if (programRecord?.program) {
           keys(input, ["mesh", "first", "count", "programUniforms", "frontFaceCW", "instanceCount", "programRangeCaptured", "programRangeGroup", "source"], "program draw");
           if (programRecord.disposed) fail("ANIMATION_RENDER_MESH", "Mesh is not live in this renderer");
-          programs.stage(programRecord, input, commands[i] ?? (commands[i] = {}));
+          programs.stage(programRecord, input, command);
           dependencies.add(programRecord.gpu);
           continue;
         }
-        keys(
-          input,
-          [
-            "mesh",
-            "source",
-            "worldMatrix",
-            "motionClip",
-            "baseColor",
-            "first",
-            "count",
-            "uvTransform",
-            "mapTransforms",
-            "normalScale",
-            "occlusionStrength",
-            "metallicFactor",
-            "roughnessFactor",
-            "emissiveFactor",
-            "specularColor",
-            "ior",
-            "specularIntensity",
-            "shininess",
-            "alphaCutoff",
-            "hashedAlphaFrame",
-            "sssParams",
-            "clippingPlanes",
-            "clipIntersection",
-            "blendConstant", "stencilReference",
-            "flipShadowSide",
-          ],
-          "draw",
-        );
+        keys(input, CORE_DRAW_KEYS, "draw");
         if (input.flipShadowSide !== undefined && (format !== null || typeof input.flipShadowSide !== "boolean"))
           fail("ANIMATION_RENDER_OPTIONS", "flipShadowSide is a depth-only boolean");
         const record = owned.get(input.mesh);
@@ -4515,24 +4515,21 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
           staged[offset + 51] = first === 0 && count === extent &&
             record.vertexAo.active(input.source?.object, world) ? 1 : 0;
         }
-        const command = commands[i] ?? (commands[i] = {});
-        Object.assign(command, {
-          record,
-          program: null,
-          nodeProgram: null,
-          ...rasterUse,
-          first,
-          count,
-          vertexBuffers: record.vertexAo ? [...geometry.vertexBuffers, record.aoBuffer] :
-            instances ? [...geometry.vertexBuffers, ...instances.vertexBuffers] : geometry?.vertexBuffers ?? [gpu.vertexBuffer],
-          instanceCount: instances?.instanceCount ?? null,
-          instanceBindGroup: instances ? (instancing ? instanceBindGroup : bindGroup) : null,
-          indexBuffer: geometry ? geometry.indexBuffer : record.indexBuffer,
-          indexFormat: geometry ? geometry.indexFormat : record.indexFormat,
-          pipeline: pipelines.get(
-            `${lightingVariant(record.variant, Boolean(projected), Boolean(ambient))}/${record.alphaMode === "BLEND"}:${record.doubleSided ? (record.lit && determinant < 0 ? "none-cw" : "none") : (determinant < 0) !== (input.flipShadowSide === true) ? "cw" : "ccw"}`,
-          ),
-        });
+        command.record = record;
+        command.program = null;
+        command.nodeProgram = null;
+        command.blendConstant = rasterUse.blendConstant;
+        command.stencilReference = rasterUse.stencilReference;
+        command.first = first;
+        command.count = count;
+        command.vertexBuffers = record.vertexAo ? [...geometry.vertexBuffers, record.aoBuffer] :
+          instances ? [...geometry.vertexBuffers, ...instances.vertexBuffers] : geometry?.vertexBuffers ?? [gpu.vertexBuffer];
+        command.instanceCount = instances?.instanceCount ?? null;
+        command.instanceBindGroup = instances ? (instancing ? instanceBindGroup : bindGroup) : null;
+        command.indexBuffer = geometry ? geometry.indexBuffer : record.indexBuffer;
+        command.indexFormat = geometry ? geometry.indexFormat : record.indexFormat;
+        const reflected = (determinant < 0) !== (!record.doubleSided && input.flipShadowSide === true);
+        command.pipeline = record.pipelines[lightingOffset + Number(reflected)];
         surfaceLight?.collect?.(command, input.source?.object, geometry, world, rgba, instances);
         if (motionPipelines?.has(command.pipeline)) {
           if (record.surfaceBuffer) command.vertexBuffers.push(record.surfaceBuffer);
@@ -4944,8 +4941,16 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
       drawCallCount = submittedDrawCalls;
       return renderer;
     } finally {
-      for (const command of commands) {
+      // A small pass after a large one touches only its own slots. Include a
+      // partially staged command when a later input getter throws.
+      for (let i = 0; i < usedCommands; i++) {
+        const command = commands[i];
         command.record = null;
+        command.pipeline = null;
+        // Bundle identity includes both fields, even when the next use is
+        // an ordinary draw with no native starting instance or argument buffer.
+        command.firstInstance = 0;
+        command.nodeIndirect = null;
         command.vertexBuffers = null;
         command.indexBuffer = null;
         command.indexFormat = null;

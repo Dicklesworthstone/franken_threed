@@ -335,6 +335,25 @@ test(`native instance counts reach draws, omit zero calls and invalidate bundles
   await r.whenIdle();r.dispose();gpu.dispose();ordinary.dispose();
 });
 
+test('an ordinary bundle survives native instance offsets and indirect draws in the same slot',async t=>{
+  const {d,r,ordinary,gpu,builtin,node}=await setup({renderBundles:true});
+  const buffer=d.createBuffer({size:20,usage:256});
+  t.after(()=>{r.dispose();gpu.dispose();ordinary.dispose();buffer.destroy();});
+  r.render(frame([builtin]));
+  r.render(frame([{...draw(node,1),firstInstance:3}]));
+  assert.equal(d.snapshots.at(-1)[0].args[4],3);
+  r.render(frame([builtin]));
+  assert.equal(d.snapshots.at(-1)[0].args[4],0);
+  assert.equal(r.bundleDiagnostics.reuses,1,'the native starting instance must leave the slot');
+  r.render(frame([{...draw(node,2),nodeIndirect:{buffer,offsets:[0]}}]));
+  assert.equal(d.snapshots.at(-1)[0].indirect.buffer,buffer);
+  r.render(frame([builtin]));
+  assert.equal(d.snapshots.at(-1)[0].indirect,undefined);
+  assert.equal(r.bundleDiagnostics.reuses,2,'the ordinary key must not retain the indirect buffer');
+  assert.equal(r.bundleDiagnostics.builds,3);
+  await r.whenIdle();
+});
+
 test('bundle keys own every native group identity and offset instead of mutable packet wrappers',async()=>{
   const {d,r,ordinary,gpu,node}=await setup();r.render(frame([draw(node,1)]));
   const submitted=d.snapshots[0][0],groups=[0,1].map(index=>({group:submitted.groups.get(index).group,offset:0}));
