@@ -212,6 +212,7 @@ export async function createGpuThreeScene(device,scene,{
   const sourceMaterials=o=>{const m=sourceMaterial(o);return Array.isArray(m)?m:[m];};
   const colorMaterial=m=>m&&materialState(m).allowOverride===true&&passOverride!==null?passOverride:m;
   const colorPhaseEnabled=original=>{
+    if(!passNodeFrame?.phases)return true;
     const state=materialState(original);
     const bimodalHashed=hashedAlphaKindOf(state)==='bimodal-blend';
     const transparent=!bimodalHashed&&(state?.transparent===true||state?.transmission>0||state?.transmissionNode?.isNode===true||state?.backdropNode?.isNode===true);
@@ -346,6 +347,9 @@ export async function createGpuThreeScene(device,scene,{
   const shadowPalette=shadowEnabled&&renderOptions.fixedMaterials?.length?{}:undefined;
   const hashedAlphaKindOf=(m,taaOn=hashedAlphaTaaActive)=>{
     if(!hashedAlphaEnabled||!shadowApi||!m)return null;
+    // The mask path requires a cutoff, and only transparent draws can
+    // be promoted from blending. Neither applies to ordinary opaque paint.
+    if(m.transparent===false&&m.alphaTest===0)return null;
     const cls=shadowApi.classifyHashedAlphaMaterial(m,three,{
       enabled:true,
       taaActive:taaOn,
@@ -628,7 +632,8 @@ export async function createGpuThreeScene(device,scene,{
       if(passNodeFrame?.sceneHierarchy&&capturedNodeObject(object))continue;
       // Suppressed color lists retain hierarchy traversal and shadow casters,
       // but acquire no color material, geometry or upload work for this pass.
-      if(sourceMaterial(object)&&!sourceMaterials(object).some(colorPhaseEnabled)&&!(shadowEnabled&&object.castShadow))continue;
+      const material=sourceMaterial(object);
+      if(material&&!(Array.isArray(material)?material.some(colorPhaseEnabled):colorPhaseEnabled(material))&&!(shadowEnabled&&object.castShadow))continue;
       if(!fixedGeometry(object)&&(object.onBeforeRender!==three.Object3D.prototype.onBeforeRender||object.onAfterRender!==three.Object3D.prototype.onAfterRender)){
         // WebGL surface: program draws run the callbacks around each draw, in
         // draw order, as renderObject does; the core path never could.
@@ -636,7 +641,7 @@ export async function createGpuThreeScene(device,scene,{
         if(!capturedNodeObject(object)&&(!programRoute()||!(object.isMesh||object.isLine||object.isPoints)||!list.every(m=>!m||programCapable(m))))
           fail('HOOK','Custom render callbacks are not admitted by this source bridge');
         if(!capturedNodeObject(object))programHooked.add(object);
-      }
+      }else programHooked.delete(object);
       if(object.isMesh){
         if(Array.isArray(sourceMaterial(object))&&sourceMaterial(object).length>maxBindings)fail('LIMIT','Source material array exceeds capacity');
         if(!programRoute()&&!capturedNodeObject(object)&&colorMaterials(object).some(m=>m?.isSpriteMaterial||m?.isSpriteNodeMaterial))
@@ -713,12 +718,17 @@ export async function createGpuThreeScene(device,scene,{
     // Transmissive materials (r186 renderTransmissionPass) re-render the opaque
     // list offscreen through programs: every draw takes the program route.
     waterTransmission=null;
-    programTransmissionMode=passOverride===null&&programRoute()&&!!programSupport.createTransmission&&activeNodes.some(o=>sourceMaterials(o).some(m=>materialState(m)?.transmission>0));
+    const transmits=m=>materialState(m)?.transmission>0;
+    const hasTransmission=o=>{
+      const m=sourceMaterial(o);
+      return Array.isArray(m)?m.some(transmits):transmits(m);
+    };
+    programTransmissionMode=passOverride===null&&programRoute()&&!!programSupport.createTransmission&&activeNodes.some(hasTransmission);
     if(programTransmissionMode && surfaceLight?.waterPlane && !programLightMode && !camera?.isArrayCamera){
       // A single ordinary pool can trace its own refraction against room
       // charts. Keep mixed glass, shader hooks and program-only variants on
       // the original transmission path, including their opaque replay.
-      const surfaces=activeNodes.filter(o=>sourceMaterials(o).some(m=>materialState(m)?.transmission>0));
+      const surfaces=activeNodes.filter(hasTransmission);
       const o=surfaces[0],m=sourceMaterial(o);
       if(surfaces.length===1 && m?.isMeshPhysicalMaterial && m.side===three.FrontSide &&
           m.onBeforeCompile===three.Material.prototype.onBeforeCompile &&
@@ -1375,7 +1385,10 @@ export async function createGpuThreeScene(device,scene,{
     return Boolean(g?.attributes&&g.attributes.normal===undefined);
   };
   const poolInterface=(m,object)=>m.side===three.FrontSide && object && m===object.material && surfaceLight?.waterPlane?.(object);
-  const descriptionKey=(m,topology,object,selected)=>(programCapable(m)&&object?topology+'|'+programVariant(object,selected):topology)+(implicitFlatOf(m,topology,object,selected)?'|flat':'')+(poolInterface(m,object)?'|water':'');
+  // Two meshes sharing a material and every stream can still require
+  // different execution paths. Only program draws run object callbacks.
+  const descriptionKey=(m,topology,object,selected)=>(programCapable(m)&&object?topology+'|'+programVariant(object,selected):topology)+
+    (programHooked.has(object)?'|hooks':'')+(implicitFlatOf(m,topology,object,selected)?'|flat':'')+(poolInterface(m,object)?'|water':'');
   function materialDescription(m,clippingFrame,topology='triangles',object=null,selected){
     if(materialState(m)?.isShaderMaterial)return programDescription(m,topology,object);
     // The facade builds a fresh snapshot including device features. Share
@@ -1562,7 +1575,7 @@ export async function createGpuThreeScene(device,scene,{
       }
     }
     registerConditioningHints(m);
-    let transform=null;const textureKey=[],mapChannels={},mapTransforms={};
+    let transform=null,mapChannels,mapTransforms;const textureKey=[];
     function texture(t,field){
       const generated=field==='matcapTexture';
       if(!(t instanceof three.Texture)||t.isCubeTexture||(t.isCompressedTexture===true&&!t.isCompressedArrayTexture&&Array.isArray(t.image))||t.isVideoTexture||(!generated&&!textureTransforms&&t.channel!==0))fail('TEXTURE','Expected a current, ordinary UV0 texture binding');
@@ -1571,8 +1584,8 @@ export async function createGpuThreeScene(device,scene,{
       options[field]={view:binding.view,sampler:binding.sampler};textureKey.push(field,t,binding.view,binding.sampler);
       if(textureTransforms&&field!=='gradientTexture'){
         const coordinate=uvApi.threeTextureCoordinates(t,three,{generated});
-        if(!generated){mapChannels[field]=coordinate.channel;textureKey.push(coordinate.channel);}
-        mapTransforms[field]=coordinate.transform;
+        if(!generated){(mapChannels??={})[field]=coordinate.channel;textureKey.push(coordinate.channel);}
+        (mapTransforms??={})[field]=coordinate.transform;
       }else if(field!=='gradientTexture'){
         if(t.matrixAutoUpdate)t.updateMatrix();const e=t.matrix.elements,next=[e[0],e[1],e[3],e[4],e[6],e[7]];
         if(transform&&!same(transform,next))fail('TEXTURE','Independent mutable map transforms require an extended geometry profile');
@@ -1606,7 +1619,8 @@ export async function createGpuThreeScene(device,scene,{
         values.emissiveFactor?.some(v=>v<0)||values.specularColor?.some(v=>v<0)||values.shininess<0||
         values.metallicFactor<0||values.metallicFactor>1||values.roughnessFactor<0||values.roughnessFactor>1||
         values.occlusionStrength<0||values.occlusionStrength>1)fail('VALUE','Source material is outside the admitted factor profile');
-    if(textureTransforms){options.mapChannels=mapChannels;values.mapTransforms=mapTransforms;}
+    if(mapChannels)options.mapChannels=mapChannels;
+    if(mapTransforms)values.mapTransforms=mapTransforms;
     const epoch=trackMaterial(source);
     // Draw a flat pool once, from either side. The fragment shader selects
     // the index ratio from the eye height. Leave material.side untouched.
@@ -1782,13 +1796,14 @@ export async function createGpuThreeScene(device,scene,{
         if(wire&&!isProgram&&(instanceSource||deformationSource))fail('MATERIAL','Wireframe instanced or deformed meshes are not admitted');
         const t=wire?'lines':topology,geometry=wire?wireframeGeometry(g):g,itemKey=isProgram?programKeyOf(object):wire?geometry:key;
         let set=seen.get(itemKey);if(!set)seen.set(itemKey,set=new Map());
-        const topologies=set.get(m)??new Set();if(topologies.has(t))continue;topologies.add(t);set.set(m,topologies);
+        const route=isProgram?t+'|program':t;
+        const topologies=set.get(m)??new Set();if(topologies.has(route))continue;topologies.add(route);set.set(m,topologies);
         usedGeometry.add(geometry);if(instanceSource&&!isProgram)usedInstances.add(instanceSource);
         if(deformationSource)usedDeformations.add(deformationSource);
         if(usedDeformations.size>maxDeformedMeshes)fail('LIMIT','Source deformed mesh capacity exceeded');
         for(const desc of get(m,t,object)){
           if(desc.program){out.push({key:itemKey,geometry,instanceSource:null,instanceSignature:null,deformationSource:null,material:m,desc,programSource:programSource(object,wire)});continue;}
-          if(textureTransforms)uvApi.checkThreeMapChannels(g,desc.options.mapChannels);
+          if(desc.options.mapChannels)uvApi.checkThreeMapChannels(g,desc.options.mapChannels);
           out.push({key:itemKey,geometry,objectGeometry:object.geometry,instanceSource,instanceSignature,deformationSource,material:m,desc});
           if(out.length>maxBindings||usedGeometry.size>maxGeometries||usedInstances.size>maxInstanceMeshes)fail('LIMIT','Source geometry/material binding capacity exceeded');
         }
@@ -2057,7 +2072,7 @@ export async function createGpuThreeScene(device,scene,{
         if(!entry){
           const surface=deformation?{indices:deformation.surface.indices,texCoords:deformation.surface.texCoords,
             vertexColors:item.desc.options.vertexColors?deformation.surface.vertexColors:null,
-            ...(textureTransforms?uvApi.threeDeformedMapCoordinates(item.desc.options.mapChannels,deformation.surface):{})}:{};
+            ...(item.desc.options.mapChannels?uvApi.threeDeformedMapCoordinates(item.desc.options.mapChannels,deformation.surface):{})}:{};
           const mesh=await Promise.race([renderer.addMesh(gpu,{...item.desc.options,...item.desc.values,...item.desc.coat,...surface,...(instanceGpu?{instances:instanceGpu}:{})}),stopped]);
           entry={key:item.key,geometry:item.geometry,instanceSource:item.instanceSource,instanceSignature:item.instanceSignature,
             material:item.material,structural:item.desc.structural,topology:item.desc.options.topology,signature,deformation,mesh};created.push(entry);live();
@@ -2615,11 +2630,15 @@ export async function createGpuThreeScene(device,scene,{
         shadowOwner?.source.isDirectionalLight&&phase==='all'&&!passOverride;
       const fitReceivers=fitSun||(shadowOwner?.csm3Active&&frameStagingPlan?.synthesized&&shadowCsm3MaxDistance==null);
       let receiverFar=0;
-      const opaque=[],transmissive=[],transparent=[],transmissionBacks=[],stack=[{object:root,groupOrder:0}],descriptions=new Map(),projectionOrder=new Map();
+      const opaque=[],transmissive=[],transparent=[],transmissionBacks=[],stack=[{object:root,groupOrder:0}],descriptions=new Map();
+      const projectionOrder=!sorting&&passNodeFrame?new Map():null;
       const get=(m,topology,object,selected)=>{
-        let byTopology=descriptions.get(m);if(!byTopology)descriptions.set(m,byTopology=new Map());
+        // Common layouts are shared by many materials in the same pass.
         const key=descriptionKey(m,topology,object,selected);
-        if(!byTopology.has(key))byTopology.set(key,materialDescription(m,clippingFrame,topology,object,selected));return byTopology.get(key);
+        let materials=descriptions.get(key);if(!materials)descriptions.set(key,materials=new Map());
+        let desc=materials.get(m);
+        if(!desc){desc=materialDescription(m,clippingFrame,topology,object,selected);materials.set(m,desc);}
+        return desc;
       };
       let liveView;
       function projectedGeometry(source){
@@ -2637,7 +2656,7 @@ export async function createGpuThreeScene(device,scene,{
               // selection. A later visible flag belongs to the next call.
               const projected=passMaterialFrame?.instanceFrame?.deformations?.has(object);
               if(!originalState||!projected&&!originalState.visible||!shadowPass&&!colorPhaseEnabled(original))return;
-              const originalHashedKind=hashedAlphaKindOf(originalState);
+              const originalHashedKind=originalState.transparent?hashedAlphaKindOf(originalState):null;
               if(shadowPass&&originalState.transparent&&originalHashedKind!=='bimodal-blend'){
                 if(shadowBlend==='skip')return;
                 fail('SHADOW','BLEND casters require the explicit skip policy');
@@ -2669,7 +2688,7 @@ export async function createGpuThreeScene(device,scene,{
               const instanceSignature=instanceSource?instanceAdmission(instanceSource).signature:null;
               const deformationSource=!fixed&&hasThreeDeformation(object)?object:null;
               const records=lookup.get(deformationSource??instanceSource??g)?.get(material);
-              if(textureTransforms)for(const d of desc)uvApi.checkThreeMapChannels(g,d.options.mapChannels);
+              if(textureTransforms)for(const d of desc)if(d.options.mapChannels)uvApi.checkThreeMapChannels(g,d.options.mapChannels);
               const bindings=desc.map(d=>records?.find(e=>!e.mesh.disposed&&e.geometry===g&&
                 e.instanceSignature===instanceSignature&&same(e.structural,d.structural)));
               if(bindings.some(e=>!e))fail('PREPARE','Call prepare() after changing geometry, instance layout, material structure or texture bindings');
@@ -2689,7 +2708,7 @@ export async function createGpuThreeScene(device,scene,{
       while(stack.length){
         const item=stack.pop(),object=capturedInstance(item.object);let groupOrder=item.groupOrder;
         if(++visited>maxNodes)fail('LIMIT','Source traversal capacity exceeded');
-        projectionOrder.set(object,visited);
+        projectionOrder?.set(object,visited);
         if(excludedNodeObject(object)||bundledNodeObject(object)||(passNodeFrame?.visibility?.get(object)??passMaterialFrame?.instanceFrame?.visibility.get(object)??object.visible!==false)===false)continue;
         if(surfaceLight && phase!=='transparent' && passNodeFrame?.roomPanels?.has(object))probeGiObjects.push(object);
         if(fixedGeometry(object)!==null&&sourceLayers(object,camera)){
@@ -2900,7 +2919,7 @@ export async function createGpuThreeScene(device,scene,{
         sortList(transmissive,options.sortState?.transparentSort,transparentDefault);
         sortList(transparent,options.sortState?.transparentSort,transparentDefault);
         transmissionBacks.sort((a,b)=>order(a,b)||b.z-a.z||a.object.id-b.object.id);
-      }else if(!sorting&&passNodeFrame){
+      }else if(projectionOrder){
         // Fixed and native packets are prepared separately, but disabling
         // sorting preserves their original shared projection order.
         const order=(a,b)=>projectionOrder.get(a.object)-projectionOrder.get(b.object);
@@ -3356,6 +3375,11 @@ export async function createGpuThreeScene(device,scene,{
             if(programArray&&item.bindings.length===2){item.material.side=d.programSide;item.material.needsUpdate=true;}
             const mesh=passMesh(item.bindings[i],d,item.material);
             const clip=programSupport.clippingState(programClippingControls(),item.material,drawCamera);
+            // Built-in uniforms are copies. A before hook may just have
+            // repainted the material, or an earlier after hook restored it.
+            // ShaderMaterial already supplies its own live uniform values.
+            const refreshPaint=drawCallbacksRan&&!item.material.isShaderMaterial;
+            const paint=refreshPaint&&(!multi||multi.length)?programSupport.refresh(item.material,d.refreshOptions):null;
             for(const sub of multi??[null]){
               const bytes=new Uint8Array(reflection.uniformBufferSize);
               const values={...(programSupport.bindsClippingPlanes(item.material)?{clippingPlanes:clip.planes}:{}),...(sub?{_gl_DrawID:sub.id}:{})};
@@ -3364,7 +3388,7 @@ export async function createGpuThreeScene(device,scene,{
                  item.material.onBeforeCompile===three.Material.prototype.onBeforeCompile)
                 values.f3dRadiantPanels=surfaceLight.patches;
               const targetSize=view?.viewport&&programTargetSize?[...programTargetSize.slice(0,2),...view.viewport.slice(2,4)]:programTargetSize;
-              const uniforms=programArray?programSupport.refresh(item.material,d.refreshOptions):programSupport.uniformsFor(item.material);
+              const uniforms=paint??(programArray?programSupport.refresh(item.material,d.refreshOptions):programSupport.uniformsFor(item.material));
               const current=programSupport.pack(reflection,uniforms,object,drawCamera,bytes,{targetSize,material:item.material,textureBindings:d.options.textures,values});
               if(current.some((t,k)=>(t??null)!==d.programTextures[k]))fail('PREPARE','Program texture uniforms changed; call prepare()');
               for(let k=0;k<current.length;k++){

@@ -1030,6 +1030,57 @@ test('WebGL accepted material-array slots survive in-place GUI edits during prep
   assert.equal(renderer._deferredError, null); assert.equal(renderer._materialCaptureValues, 0);
 });
 
+test('A shared material keeps render hooks on the second mesh when the first has none', async t => {
+  const TC = await import(pathToFileURL(path.join(root, 'build/three.module.js')));
+  const device = recordingDevice(), Renderer = createWebGLRendererClass(TC);
+  const renderer = new Renderer({canvas: canvasFixture().canvas, device});
+  const scene = new TC.Scene(), camera = new TC.PerspectiveCamera(50, 2, .1, 10);
+  camera.position.z = 4;
+  const geometry = new TC.BoxGeometry(), material = new TC.MeshBasicMaterial();
+  const plain = new TC.Mesh(geometry, material), hooked = new TC.Mesh(geometry, material);
+  plain.position.x = -1; hooked.position.x = 1;
+  scene.add(plain, hooked);
+  const calls = [];
+  hooked.onBeforeRender = function () {
+    assert.equal(this, hooked); calls.push('before');
+    material.color.setRGB(.375, .125, .625);
+  };
+  hooked.onAfterRender = function () {
+    assert.equal(this, hooked); calls.push('after');
+    material.color.setRGB(1, 1, 1);
+  };
+  const hasTint = draw => {
+    const layout = draw.groups.get(0).group.layout.entries[0].buffer;
+    const words = submittedMaterialWords(draw).subarray(0, layout.minBindingSize / 4);
+    return words.some((v, i) => v === .375 && words[i + 1] === .125 && words[i + 2] === .625);
+  };
+  t.after(() => { renderer.dispose(); geometry.dispose(); material.dispose(); });
+  await renderer.renderAsync(scene, camera);
+  assert.deepEqual(calls, ['before', 'after']);
+  assert.deepEqual(submittedSurfaceDraws(device).map(hasTint), [false, true], 'only the hooked use receives its tint');
+  scene.remove(plain); scene.add(plain);
+  renderer.sortObjects = false;
+  await renderer.renderAsync(scene, camera);
+  assert.deepEqual(calls, ['before', 'after', 'before', 'after']);
+  assert.deepEqual(submittedSurfaceDraws(device).map(hasTint), [false, true, true, false]);
+  hooked.onBeforeRender = TC.Object3D.prototype.onBeforeRender;
+  hooked.onAfterRender = TC.Object3D.prototype.onAfterRender;
+  plain.onAfterRender = function () { assert.equal(this, plain); calls.push('late'); };
+  await renderer.renderAsync(scene, camera);
+  assert.deepEqual(calls, ['before', 'after', 'before', 'after', 'late']);
+  assert.deepEqual(submittedSurfaceDraws(device).map(hasTint), [false, true, true, false, false, false]);
+  plain.onAfterRender = TC.Object3D.prototype.onAfterRender;
+  await renderer.renderAsync(scene, camera);
+  const draws = submittedSurfaceDraws(device);
+  assert.equal(draws.length, 7);
+  assert.equal(draws.at(-1).args[1], 2, 'both meshes batch again once their hooks are gone');
+  assert.deepEqual(calls, ['before', 'after', 'before', 'after', 'late']);
+  const shader = draw => draw.pipeline.fragment.module.code;
+  assert.ok(shader(draws[0]) !== shader(draws[1]), 'the two uses initially take distinct shading paths');
+  assert.ok(shader(draws.at(-1)) === shader(draws[0]), 'removing callbacks restores the original shading path');
+  assert.deepEqual(submittedMaterialColor(draws.at(-1)), [1, 1, 1]);
+});
+
 test('WebGL hooked draws retain original source identities and live shader uniforms across preparation', async t => {
   const TC = await import(pathToFileURL(path.join(root, 'build/three.module.js')));
   const device = recordingDevice(), c = canvasFixture(), Renderer = createWebGLRendererClass(TC);

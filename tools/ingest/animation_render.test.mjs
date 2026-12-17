@@ -952,6 +952,33 @@ test("independent affine UV transforms are snapshotted at each submitted use", a
   r.dispose();
 });
 
+test("reused draw slots restore all 13 UV transforms between mapped and bare uses", async () => {
+  const d = deviceSpy();
+  d.limits.maxInterStageShaderVariables = 16;
+  const r = await createGpuAnimationRenderer(d, {textureTransforms: true, threeLights: true});
+  const bare = await r.addMesh(gpu());
+  const mapped = await r.addMesh(gpu(), {texCoords: uvTriangle(), baseColorTexture: texture()});
+  const affine = [2, 3, 4, 5, 6, 7];
+  const authored = [2, 4, 6, 0, 3, 5, 7, 0];
+  const identity = [1, 0, 0, 0, 0, 1, 0, 0];
+  const draw = input => {
+    r.render(frame([input]));
+    const {group, offset} = d.passes.at(-1).draws[0].uniform;
+    return [...new Float32Array(group.entries[0].resource.buffer.data, offset + 256, 13 * 8)];
+  };
+  try {
+    assert.deepEqual(draw({mesh: mapped, uvTransform: affine}), Array(13).fill(authored).flat());
+    assert.deepEqual(draw(bare), Array(13).fill(identity).flat());
+    const maps = {baseColorTexture: affine};
+    assert.deepEqual(draw({mesh: mapped, mapTransforms: maps}), [authored, ...Array(12).fill(identity)].flat());
+    assert.deepEqual(draw({mesh: bare, uvTransform: affine}), Array(13).fill(authored).flat());
+    const writes = d.writes.length;
+    assert.throws(() => draw({mesh: bare, mapTransforms: maps}), {code: "ANIMATION_UV_INPUT"});
+    assert.equal(d.writes.length, writes);
+    assert.deepEqual(draw(bare), Array(13).fill(identity).flat());
+  } finally { r.dispose(); }
+});
+
 test("invalid surface descriptors and capabilities fail before device allocation", async () => {
   const d = deviceSpy(),
     r = await createGpuAnimationRenderer(d);

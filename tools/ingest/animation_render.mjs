@@ -2381,6 +2381,13 @@ export async function createGpuAnimationRenderer(
   const uvSlots = threeLights ? 13 : alphaMaps ? 9 : 8;
   const uvOffset = UNIFORM_BYTES + (clipping ? clippingBytes : 0);
   const physicalOffset = uvOffset + (textureTransforms ? animationUvBytes(uvSlots) : 0);
+  // An unmapped draw still owns its entire row. Restore every slot when
+  // reusing space occupied by a previous draw with authored transforms.
+  const identityMaps = textureTransforms ? new Float32Array(uvSlots * 8) : null;
+  if (identityMaps) {
+    const empty = snapshotAnimationMapTransforms(undefined, [], 0, 0, uvSlots);
+    packAnimationMapTransforms(empty, empty, UV_IDENTITY, identityMaps, 0);
+  }
   const motionOffset = physicalOffset + (threeLights ? PHYSICAL_SPECULAR_BYTES : 0);
   const pennerSssEnabled = visualQuality?.pennerSss === true && format !== null &&
     typeof device.createTexture === "function" && typeof device.createSampler === "function" &&
@@ -3604,7 +3611,8 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
     const noSurface = generatedMask && mapMask === 2 && (mutable
       ? !mutable.channels.uv && !(geometryColors && mutable.channels.colorSize)
       : texCoords === null && vertexColors === null);
-    const transform = Float64Array.from(uvTransform(options.uvTransform ?? UV_IDENTITY));
+    const initialUv = options.uvTransform ?? UV_IDENTITY;
+    const transform = initialUv === UV_IDENTITY ? UV_IDENTITY : Float64Array.from(uvTransform(initialUv));
     const attributeVariant = mapMask
       ? mapMask === 1
         ? "texture"
@@ -4319,11 +4327,18 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
         } else {
           staged[offset + 21] = record.alphaMode === "BLEND" ? 1 : 0;
         }
-        const uv = uvTransform(input.uvTransform ?? record.transform);
-        staged.set([uv[0], uv[2], uv[4], 0, uv[1], uv[3], uv[5], 0], offset + 24);
+        const useUv = input.uvTransform ?? record.transform;
+        const uv = useUv === UV_IDENTITY ? UV_IDENTITY : uvTransform(useUv);
+        staged[offset + 24] = uv[0]; staged[offset + 25] = uv[2]; staged[offset + 26] = uv[4]; staged[offset + 27] = 0;
+        staged[offset + 28] = uv[1]; staged[offset + 29] = uv[3]; staged[offset + 30] = uv[5]; staged[offset + 31] = 0;
         if (textureTransforms) {
-          const overrides = snapshotAnimationMapTransforms(input.mapTransforms, record.mapFields, record.mapMask, record.uvExcluded, uvSlots);
-          packAnimationMapTransforms(record.mapDefaults, overrides, uv, staged, offset + uvOffset / 4);
+          const maps = input.mapTransforms;
+          if (!record.mapMask && maps === undefined && uv === UV_IDENTITY) {
+            staged.set(identityMaps, offset + uvOffset / 4);
+          } else {
+            const overrides = snapshotAnimationMapTransforms(maps, record.mapFields, record.mapMask, record.uvExcluded, uvSlots);
+            packAnimationMapTransforms(record.mapDefaults, overrides, uv, staged, offset + uvOffset / 4);
+          }
         } else if (input.mapTransforms !== undefined) {
           fail("ANIMATION_RENDER_OPTIONS", "Enable textureTransforms before supplying draw map transforms");
         }
