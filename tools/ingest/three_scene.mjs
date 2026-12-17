@@ -147,6 +147,47 @@ const opacityFields=values=>Object.fromEntries(['baseColorTexture','alphaTexture
 // Only a discard can make color or opacity affect the depth pass. Keep the
 // full material on the color path, including texture updates and callbacks.
 const shadowUsesAlpha=desc=>desc.options.alphaMode!=='OPAQUE'||desc.options.alphaTest||desc.hashedAlphaKind;
+// The all-zero initial row also describes the zero scale exactly.
+function sunSpan(rows,i,x,y,z){
+  if(rows[i]===x&&rows[i+1]===y&&rows[i+2]===z)return rows[i+3];
+  const extent=Math.hypot(x,y,z);
+  rows[i]=x;rows[i+1]=y;rows[i+2]=z;rows[i+3]=extent;
+  return extent;
+}
+// A transformed sphere has support r * |M^T n| along a plane normal.
+// The longest column alone can miss sheared casters. For an interior
+// center no scale calculation is needed. Keep the source radius as a
+// lower bound so neither the camera nor its fitted light loses a draw.
+export function intersectsDaylightMesh(object,frustum,three){
+  if(!object.isMesh||object.isInstancedMesh||object.isSkinnedMesh||object.isBatchedMesh||
+      object.intersectsFrustum!==three.Mesh.prototype.intersectsFrustum||frustum.planes?.length!==6)
+    return object.intersectsFrustum(frustum);
+  const matrix=object.matrixWorld,m=matrix.elements;
+  if(m[3]!==0||m[7]!==0||m[11]!==0||m[15]!==1||
+      matrix.getMaxScaleOnAxis!==three.Matrix4.prototype.getMaxScaleOnAxis)return object.intersectsFrustum(frustum);
+  const bounds=object.boundingSphere===undefined?object.geometry:object;
+  if(bounds.boundingSphere===null)bounds.computeBoundingSphere();
+  const sphere=bounds.boundingSphere;
+  if(!sphere||!(sphere.radius>=0))return object.intersectsFrustum(frustum);
+  const c=sphere.center;
+  const x=m[0]*c.x+m[4]*c.y+m[8]*c.z+m[12];
+  const y=m[1]*c.x+m[5]*c.y+m[9]*c.z+m[13];
+  const z=m[2]*c.x+m[6]*c.y+m[10]*c.z+m[14];
+  let radius;
+  for(let i=0;i<6;i++){
+    const plane=frustum.planes[i],n=plane.normal;
+    const d=n.x*x+n.y*y+n.z*z+plane.constant;
+    if(d>=0)continue;
+    radius??=sphere.radius*matrix.getMaxScaleOnAxis();
+    if(!(d < -radius))continue;
+    // For unit normals the support is at most sqrt(3) times that radius.
+    if(d < -2*radius)return false;
+    const support=sphere.radius*Math.hypot(n.x*m[0]+n.y*m[1]+n.z*m[2],
+      n.x*m[4]+n.y*m[5]+n.z*m[6],n.x*m[8]+n.y*m[9]+n.z*m[10]);
+    if(d < -support)return false;
+  }
+  return true;
+}
 // Project the local sphere onto view Z. The row length includes nonuniform
 // scale and parent shear, without transforming a box or allocating a matrix.
 function shadowReceiverDepth(bounds,m,v){
@@ -480,6 +521,9 @@ export async function createGpuThreeScene(device,scene,{
   let rejectStopped;
   const stopped=new Promise((_,reject)=>{rejectStopped=reject;});stopped.catch(()=>{});
   const vp=new three.Matrix4(),clip=new three.Matrix4(),frustum=new three.Frustum(),center=new three.Vector3();
+  // One numeric row per fitted caster, independent of object identity.
+  // Translation and local sphere edits always use the current values.
+  let sunSpans=null;
   // Only the main visual canvas publishes motion history. Keep the previous
   // unjittered clip transform through any shadow, target or preparation work.
   let presentedMotion=null;
@@ -525,6 +569,7 @@ export async function createGpuThreeScene(device,scene,{
     }
   }
   function release(){
+    sunSpans=null;
     if(motionStreams){for(const buffer of motionStreams.values())buffer.destroy();motionStreams.clear();}
     presentedMotion=null;
     signal?.removeEventListener('abort',onAbort);
@@ -2657,9 +2702,9 @@ export async function createGpuThreeScene(device,scene,{
       if(queuedLights)for(const [source,value] of queuedLights)addLight(source,value);
       // The automatic light needs the receiver bounds even with a neutral
       // or default clear. Sky replacement has its own checks below.
-      const fitSun=renderOptions.visualQuality?.daylightSky&&frameStagingPlan?.synthesized&&
-        camera.isPerspectiveCamera&&!camera.isArrayCamera&&!shadowOwner?.csm3Active&&
-        shadowOwner?.source.isDirectionalLight&&phase==='all'&&!passOverride;
+      const daylightView=renderOptions.visualQuality?.daylightSky&&camera.isPerspectiveCamera&&
+        !camera.isArrayCamera&&phase==='all'&&!passOverride;
+      const fitSun=daylightView&&frameStagingPlan?.synthesized&&!shadowOwner?.csm3Active&&shadowOwner?.source.isDirectionalLight;
       const fitReceivers=fitSun||(shadowOwner?.csm3Active&&frameStagingPlan?.synthesized&&shadowCsm3MaxDistance==null);
       let receiverFar=0;
       const opaque=[],transmissive=[],transparent=[],transmissionBacks=[],stack=[{object:root,groupOrder:0}],descriptions=new Map();
@@ -2768,7 +2813,8 @@ export async function createGpuThreeScene(device,scene,{
               }
             }
             if(passMaterialFrame?.instanceFrame?.roomOnly?.has(object))hiddenProps?.push(object);
-            else if(fixedGeometry(object)||!object.frustumCulled||object.intersectsFrustum(cullingFrustum)){
+            else if(fixedGeometry(object)||!object.frustumCulled||
+                (daylightView?intersectsDaylightMesh(object,cullingFrustum,three):object.intersectsFrustum(cullingFrustum))){
             const g=sourceGeometry(object),fixed=fixedGeometry(object);
             let z=fixed?.z??0;
             if(sorting&&!fixed){
@@ -2844,7 +2890,7 @@ export async function createGpuThreeScene(device,scene,{
       const lightIndex=shadowOwner?lightSources.indexOf(shadowLightSource):-1;
       const reuseOpaqueShadow=phase==='transparent'&&shadowOwner&&lightIndex>=0&&
         lastOpaqueShadowFrame?.owner===shadowOwner&&lastOpaqueShadowFrame?.lightIndex===lightIndex;
-      const worldBounds=(object,conservative=false,box=null)=>{
+      const worldBounds=(object,conservative=false,box=null,slot=0)=>{
         const g=sourceGeometry(object);
         const bounds=object.boundingSphere!==undefined?object:g;
         if(!bounds)return null;
@@ -2861,9 +2907,10 @@ export async function createGpuThreeScene(device,scene,{
         // every axis to the length of the longest one.
         let x,y,z;
         if(box&&fitSun){
-          x=bs.radius*Math.hypot(e[0],e[4],e[8]);
-          y=bs.radius*Math.hypot(e[1],e[5],e[9]);
-          z=bs.radius*Math.hypot(e[2],e[6],e[10]);
+          const i=slot*12;
+          x=bs.radius*sunSpan(sunSpans,i,e[0],e[4],e[8]);
+          y=bs.radius*sunSpan(sunSpans,i+4,e[1],e[5],e[9]);
+          z=bs.radius*sunSpan(sunSpans,i+8,e[2],e[6],e[10]);
         }else{
           const sx=Math.hypot(e[0],e[1],e[2]),sy=Math.hypot(e[4],e[5],e[6]),sz=Math.hypot(e[8],e[9],e[10]);
           const r=bs.radius*(conservative?Math.hypot(sx,sy,sz):Math.max(sx,sy,sz,1e-6));
@@ -2880,7 +2927,11 @@ export async function createGpuThreeScene(device,scene,{
       let casterBounds=null;
       if(lightIndex>=0&&!reuseOpaqueShadow&&(shadowOwner.csm3Active||fitSunDistance>0)&&casterObjects.length){
         const box={min:[Infinity,Infinity,Infinity],max:[-Infinity,-Infinity,-Infinity]};
-        for(const obj of casterObjects)worldBounds(obj,false,box);
+        if(fitSun){
+          const capacity=sunSpans?.length??0,required=casterObjects.length*12;
+          if(capacity<required)sunSpans=new Float64Array(Math.max(required,Math.min(maxNodes*12,capacity*2)));
+        }
+        for(let i=0;i<casterObjects.length;i++)worldBounds(casterObjects[i],false,box,i);
         if(box.min[0]<=box.max[0])casterBounds=box;
       }
       const shadowFrame=lightIndex<0?null:reuseOpaqueShadow?lastOpaqueShadowFrame.frame:shadowOwner.csm3Active
@@ -2902,7 +2953,11 @@ export async function createGpuThreeScene(device,scene,{
         !programSupport?.state?.()?.passState&&
         !clippingFrame?.planes.length&&!clippingFrame?.localClippingEnabled;
       if(!reuseOpaqueShadow&&shadowFrame?.update)for(const object of casterObjects){
-        if(object.frustumCulled&&shadowFrame.frustum!==null&&!object.intersectsFrustum(shadowFrame.frustum))continue;
+        if(object.frustumCulled&&shadowFrame.frustum!==null){
+          const visible=shadowFrame.fitted
+            ? intersectsDaylightMesh(object,shadowFrame.frustum,three):object.intersectsFrustum(shadowFrame.frustum);
+          if(!visible)continue;
+        }
         if(simpleDepth&&!object.isInstancedMesh&&!object.isBatchedMesh&&!hasThreeDeformation(object)&&
             !programHooked.has(object)&&!programDeformed.has(object)){
           const m=object.material;

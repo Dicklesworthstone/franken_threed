@@ -101,7 +101,8 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
     }
     return state;
   }
-  function capture(root, camera, frame, {maxValues = 1048576, sortObjects = true, required = true, captureTexture = null, shadowCasters = null, selectShadowCasters = null, selectRoomProp = null, stageCasters = false} = {}) {
+  function capture(root, camera, frame, {maxValues = 1048576, sortObjects = true, required = true, captureTexture = null,
+    shadowCasters = null, selectShadowCasters = null, selectRoomProp = null, stageCasters = false, intersectsCamera = null} = {}) {
     if (!frame?.objects) return null;
     const candidates = new Map(), deformationObjects = new Set(), skeletonSources = new Set();
     for (const source of frame.objects.keys()) {
@@ -231,7 +232,8 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
     for (const object of geometries.keys()) {
       const candidate = candidates.get(object);
       if (visibility.get(object) && (layers.get(object) & camera.layers.mask) !== 0) {
-        const colorVisible = !object.frustumCulled || object.intersectsFrustum(frustum);
+        const colorVisible = !object.frustumCulled || (intersectsCamera && camera.isPerspectiveCamera && !camera.isArrayCamera
+          ? intersectsCamera(object, frustum, three) : object.intersectsFrustum(frustum));
         if (colorVisible) colorSelected.add(object);
         // Shadows project the whole caster set from the light. An object outside
         // this pass's jittered camera can still cast into its visible image.

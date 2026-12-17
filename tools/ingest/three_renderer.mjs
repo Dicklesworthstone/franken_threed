@@ -32,7 +32,7 @@
 import {createGpuCanvasRenderer} from './gpu_canvas_renderer.mjs';
 import {createThreeRendererCanvases} from './three_renderer_canvas.mjs';
 import {createGpuHdrCanvasRenderer} from './gpu_hdr_canvas.mjs';
-import {createGpuThreeScene} from './three_scene.mjs';
+import {createGpuThreeScene, intersectsDaylightMesh} from './three_scene.mjs';
 import {createSurfaceLight, createFixtureCapture, createStudioFootprint, selectFixtures, isRoomPanel, isRoomProp, roomCandidate} from './gpu_surface_light.mjs';
 import {createThreeRenderTargets, inspectThreeRenderTargetMip} from './three_render_targets.mjs';
 import {createThreeRendererTransfers} from './three_renderer_transfers.mjs';
@@ -2082,6 +2082,12 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       let profile = destination._dispatcher?.entry(scene)?.room, propCount = 0, propVertices = 0;
       return {
         stageCasters: resolvedVisualStaging !== 'none',
+        // A queued frame can precede device acquisition. Use the requested
+        // canvas profile here, before _hdrVisualPreset has been initialized.
+        intersectsCamera: forwardStudio && resolvedVisualStaging === 'full' && !this.alpha &&
+          !profile?.water && (this._shaderEncodedOutput
+            ? !this._webglVisualReason(this._toneMapping(this._programFrame?.toneMapping ?? this.toneMapping))
+            : this._usesVisualPipelineCanvas()) ? intersectsDaylightMesh : null,
         selectRoomProp: forwardStudio ? object => {
           if (profile !== null && isRoomPanel(object)) {
             if (profile === undefined) profile = roomCandidate(scene);

@@ -1609,6 +1609,78 @@ test('Studio keeps off-camera casters and reuses a rigid surface when the camera
   }
 });
 
+test('Studio keeps a sheared caster crossing the fitted sun boundary and drops it when clear',async t=>{
+  const TC=await import(pathToFileURL(path.join(root,'build/three.module.js')));
+  const Renderer=createWebGLRendererClass(TC,{visualPreset:'studio',forwardStudio:true});
+  const device=recordingDevice(),renderer=new Renderer({canvas:canvasFixture().canvas,device});
+  const scene=new TC.Scene(),camera=new TC.PerspectiveCamera(50,2,.1,900);
+  const sun=new TC.DirectionalLight(0xffdfaa,4),box=new TC.BoxGeometry(),paint=new TC.MeshLambertMaterial();
+  const subject=new TC.Mesh(box,paint),edge=new TC.Mesh(box,paint),far=new TC.Mesh(box,paint);
+  camera.position.z=6;sun.position.set(0,10,0);
+  subject.scale.set(3,.1,3);
+  // Keep the fitted map centered on the camera, even as the edge caster moves.
+  far.position.x=-200;edge.position.x=50;
+  scene.add(sun,subject,edge,far);
+  t.after(()=>{renderer.dispose();box.dispose();paint.dispose();});
+  await renderer.renderAsync(scene,camera);
+  const surface=submittedSurfaceDraws(device).find(d=>d.pipeline.fragment?.module.code.includes('fn projected_shadow('));
+  const buffer=surface.groups.get(1).group.entries.find(e=>e.binding===1).resource.buffer;
+  const bytes=surface.contents.get(buffer),clip=new TC.Matrix4().fromArray(new Float32Array(bytes.buffer,bytes.byteOffset));
+  const horizontal=clip.elements[0];
+  assert.ok(Number.isFinite(horizontal)&&horizontal!==0,'the test projects world X onto the shadow map');
+  const limit=(Math.sign(horizontal)-clip.elements[12])/horizontal;
+  const stats=()=>renderer._dispatcher.entry(scene).bridge.diagnostics.shadowStats;
+  renderer.render(scene,camera);
+  assert.equal(stats().casters,1,'the two off-map meshes should be culled on the live pass');
+  edge.matrixAutoUpdate=false;
+  edge.matrix.set(1,1,1,limit+1.1, 0,.2,0,0, 0,0,.2,0, 0,0,0,1);
+  edge.matrixWorldNeedsUpdate=true;
+  await renderer.renderAsync(scene,camera);
+  const corner=new TC.Vector3(-.5,-.5,-.5).applyMatrix4(edge.matrixWorld).applyMatrix4(clip);
+  assert.ok(Math.abs(corner.x)<1&&Math.abs(corner.y)<1&&corner.z>0&&corner.z<1);
+  assert.equal(stats().casters,2,'the near corner is inside even though the longest-column sphere misses');
+  const version=stats().mapVersion;
+  await renderer.renderAsync(scene,camera);
+  assert.equal(stats().mapVersion,version);
+  edge.matrix.elements[12]+=3;edge.matrixWorldNeedsUpdate=true;
+  await renderer.renderAsync(scene,camera);
+  assert.equal(stats().casters,1);
+  assert.ok(stats().mapVersion>version);
+  // The camera also sees a corner before the longest-column sphere enters.
+  const right=camera.aspect*camera.position.z*Math.tan(TC.MathUtils.degToRad(camera.fov/2));
+  const colorCount=()=>renderer._dispatcher.entry(scene).bridge.diagnostics.sourceDraws;
+  assert.equal(colorCount(),1);
+  edge.matrix.elements[12]=right+1.3;edge.matrixWorldNeedsUpdate=true;
+  await renderer.renderAsync(scene,camera);
+  const visibleCorner=new TC.Vector3(-.5,-.5,-.5).applyMatrix4(edge.matrixWorld).project(camera);
+  assert.ok(Math.abs(visibleCorner.x)<1&&Math.abs(visibleCorner.y)<1&&Math.abs(visibleCorner.z)<1);
+  assert.equal(colorCount(),2,'the camera must also retain a visible sheared corner');
+  box.boundingSphere.radius*=2;
+  edge.matrix.elements[12]+=1.4;edge.matrixWorldNeedsUpdate=true;
+  await renderer.renderAsync(scene,camera);
+  assert.equal(colorCount(),2,'a changed local sphere must reach the live frustum');
+  box.boundingSphere.radius*=.5;
+  await renderer.renderAsync(scene,camera);
+  assert.equal(colorCount(),1,'shrinking the sphere must also be observed');
+  edge.matrix.elements[12]=right+1.3;edge.matrixWorldNeedsUpdate=true;
+  // A supplied device initializes synchronously and hides the pre-init
+  // selection made by the first animation frame in a compiled WebGL app.
+  const owned=recordingDevice();
+  let destroyed=0;
+  owned.destroy=()=>{destroyed++;};
+  const Pending=createWebGLRendererClass(TC,{visualPreset:'studio',forwardStudio:true,
+    gpu:{requestAdapter:async()=>({requestDevice:async()=>owned})}});
+  const cold=new Pending({canvas:canvasFixture().canvas});
+  t.after(()=>{cold.dispose();assert.equal(destroyed,1);});
+  cold.render(scene,camera);
+  edge.matrix.elements[12]+=3;edge.matrixWorldNeedsUpdate=true;
+  await flush(cold);
+  assert.equal(cold._deferredError,null);
+  assert.equal(cold._dispatcher.entry(scene).bridge.diagnostics.sourceDraws,2,'the first captured frame must match the live view');
+  await renderer.renderAsync(scene,camera);
+  assert.equal(colorCount(),1,'only the subject remains in the camera');
+});
+
 test('Studio fits the daylight map off origin, reuses it and respects authored shadow settings',async()=>{
   const TC=await import(pathToFileURL(path.join(root,'build/three.module.js')));
   const Renderer=createWebGLRendererClass(TC,{visualPreset:'studio',forwardStudio:true});
