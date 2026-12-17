@@ -1,5 +1,6 @@
 /** Explicit final output pass for linear-sRGB scene textures. No frame loop,
- * scene traversal, texture allocation, or ownership of the device/input/output.
+ * scene traversal, or ownership of the device/input/output. The forward Studio
+ * path owns a cached, filtered floor shadow when it supplies a virtual ground.
  * Tone operators port the pinned Three.js r186 shader equations (MIT):
  * https://github.com/mrdoob/three.js/blob/148ef33ecb6d2502ff796d4554abd1549c95d519/src/renderers/shaders/ShaderChunk/tonemapping_pars_fragment.glsl.js
  * Copyright three.js authors. This is an opt-in whole-image operation, NOT a
@@ -259,12 +260,139 @@ fn lens_scatter(color:vec3f, xy:vec2f) -> vec3f {
 }
 `;
 
+// Project the actual triangles into four height bands. A near occluder
+// casts a sharp contact, a high one a penumbra. Max blending keeps coverage
+// independent of face order, winding and the number of overlapping parts.
+// Filter when the projection changes, leaving one texture fetch per receiver.
+function createStudioMask(device) {
+  const size=320, format="rgba8unorm";
+  const pipelines=new Map();
+  let mask, scratch, view, poses, group, shapeLayout, module, filters, previous;
+  function allocate(n) {
+    return device.createTexture({label:"Studio key mask",size:[n,n],format,usage:4|16});
+  }
+  function init() {
+    mask?.destroy();
+    mask=allocate(size);
+    view=mask.createView();
+    scratch=allocate(size);
+    const temp=scratch.createView();
+    poses=device.createBuffer({label:"Studio shadow transforms",size:64*48,usage:64|8});
+    const layout=device.createBindGroupLayout({entries:[{binding:0,visibility:1,buffer:{type:"uniform"}}]});
+    group=device.createBindGroup({layout,entries:[{binding:0,resource:{buffer:poses}}]});
+    shapeLayout=device.createPipelineLayout({bindGroupLayouts:[layout]});
+    module=device.createShaderModule({label:"Studio key projection",code:/* wgsl */ `
+      @group(0) @binding(0) var<uniform> poses:array<mat3x4f,64>;
+      struct Projected { @builtin(position) clip:vec4f, @location(0) spread:f32 }
+      @vertex fn project_key(@location(0) p:vec3f,@builtin(instance_index) i:u32) -> Projected {
+        let q=vec4f(p,1)*poses[i];
+        return Projected(vec4f(q.x,-q.y,0.5,1),q.z*${size}.0*0.095);
+      }
+      @fragment fn cover(inpt:Projected) -> @location(0) vec4f {
+        let band=smoothstep(vec3f(1.1,2.7,5.4),vec3f(1.6,3.7,7.4),vec3f(inpt.spread));
+        return vec4f(1.0-band.x,band.x-band.y,band.y-band.z,band.z);
+      }
+      @group(0) @binding(1) var src:texture_2d<f32>;
+      @vertex fn full(@builtin(vertex_index) i:u32) -> @builtin(position) vec4f {
+        return vec4f(vec2f(f32((i<<1u)&2u),f32(i&2u))*2.0-1.0,0,1);
+      }
+      override horizontal:bool;
+      @fragment fn blur(@builtin(position) p:vec4f) -> @location(0) vec4f {
+        let axis=select(vec2i(0,1),vec2i(1,0),horizontal);
+        let center=vec2i(p.xy);
+        var total=textureLoad(src,center,0);
+        var norm=vec4f(1);
+        for(var j=1;j<=18;j++){
+          let d=axis*j;
+          let w=exp2(-0.721348*vec4f(f32(j*j))/vec4f(0.81,4.84,20.25,64));
+          total+=w*(textureLoad(src,max(center-d,vec2i(0)),0)+
+                    textureLoad(src,min(center+d,vec2i(${size-1})),0));
+          norm+=2.0*w;
+        }
+        return total/norm;
+      }`});
+    filters=[true,false].map(horizontal=>{
+      const pipeline=device.createRenderPipeline({layout:"auto",vertex:{module,entryPoint:"full"},
+        fragment:{module,entryPoint:"blur",constants:{horizontal},targets:[{format}]}});
+      const bind=device.createBindGroup({layout:pipeline.getBindGroupLayout(0),
+        entries:[{binding:1,resource:horizontal?view:temp}]});
+      return {pipeline,bind,target:horizontal?temp:view};
+    });
+  }
+  function begin(encoder,label,target){
+    return encoder.beginRenderPass({label,colorAttachments:[{view:target,loadOp:"clear",
+      clearValue:[0,0,0,0],storeOp:"store"}]});
+  }
+  function encode(encoder,shadow,fallback){
+    if(!shadow){
+      if(!mask && fallback)return fallback;
+      if(!mask){mask=allocate(1);view=mask.createView();}
+      return view;
+    }
+    // A fresh scene snapshot may wrap the same resident buffers. Compare
+    // their upload revisions and actual vertex inputs, never wrapper identity.
+    if(previous===shadow)return view;
+    if(previous && previous.casters.length===shadow.casters.length &&
+      shadow.casters.every((c,i)=>{
+        const p=previous.casters[i];
+        return c.vertex===p.vertex && c.index===p.index && c.stride===p.stride && c.offset===p.offset &&
+          c.format===p.format && c.count===p.count && c.primaryRevision===p.primaryRevision &&
+          c.indexRevision===p.indexRevision;
+      }) && shadow.poses.every((v,i)=>v===previous.poses[i])){
+      previous=shadow;
+      return view;
+    }
+    if(!poses)init();
+    device.queue.writeBuffer(poses,0,shadow.poses);
+    const pass=begin(encoder,"F3D studio shadow",view);
+    pass.setBindGroup(0,group);
+    for(let i=0;i<shadow.casters.length;i++){
+      const c=shadow.casters[i];
+      let pipeline=pipelines.get(c.stride);
+      if(!pipeline){
+        const max={operation:"max",srcFactor:"one",dstFactor:"one"};
+        pipeline=device.createRenderPipeline({layout:shapeLayout,vertex:{module,entryPoint:"project_key",
+          buffers:[{arrayStride:c.stride,attributes:[{shaderLocation:0,offset:0,format:"float32x3"}]}]},
+          fragment:{module,entryPoint:"cover",targets:[{format,blend:{color:max,alpha:max}}]}});
+        pipelines.set(c.stride,pipeline);
+      }
+      pass.setPipeline(pipeline);
+      pass.setVertexBuffer(0,c.vertex,c.offset);
+      if(c.index){
+        pass.setIndexBuffer(c.index,c.format);
+        pass.drawIndexed(c.count,1,0,0,i);
+      }else pass.draw(c.count,1,0,i);
+    }
+    pass.end();
+    for(const filter of filters){
+      const blur=begin(encoder,"Studio shadow blur",filter.target);
+      blur.setPipeline(filter.pipeline);blur.setBindGroup(0,filter.bind);blur.draw(3);blur.end();
+    }
+    previous=shadow;
+    return view;
+  }
+  return {encode,get bytes(){return poses ? 64*48+8*size*size : mask ? 4 : 0;},
+    dispose(){mask?.destroy();scratch?.destroy();poses?.destroy();pipelines.clear();previous=null;}};
+}
+
 // Gather the hemisphere above the visible tangent plane. Perspective depth
 // is affine on a plane. The nearer of the two one-sided derivatives usually
 // stays on the receiver even where a silhouette cuts across the pixel quad.
-function contactWgsl(samples) {
+function contactWgsl(samples, studioShadows) {
   return /* wgsl */ `
 @group(0) @binding(7) var contact_z: texture_depth_${samples === 4 ? "multisampled_" : ""}2d;
+${studioShadows ? `
+@group(0) @binding(8) var studio_mask: texture_2d<f32>;
+@group(0) @binding(9) var studio_filter: sampler;
+fn studio_key_shadow(uv:vec2f) -> f32 {
+  let key=vec2f(0.645,-0.34)/0.685;
+  let st=0.5+(uv-key*(0.5*info.surface[1].w))*info.lens.w;
+  if(any(abs(st-0.5)>=vec2f(0.5))){return 0.0;}
+  // Bands divide the coverage of a single triangle. Two half weights
+  // still cover the whole ray. Composing them as layers leaked 25% light.
+  let coverage=textureSampleLevel(studio_mask,studio_filter,st,0.0);
+  return min(1.0,dot(coverage,vec4f(1)));
+}` : ""}
 fn contact_slope(p:vec2i, axis:vec2i, last:vec2i, z:f32) -> f32 {
   let a=textureLoad(contact_z,max(p-axis,vec2i(0)),0);
   let b=textureLoad(contact_z,min(p+axis,last),0);
@@ -337,7 +465,8 @@ fn studio_shadow(local:vec2f,lift:f32) -> f32 {
   let soft=(local-vec2f(0.4,-0.24)*(1.0+lift))/(1.0+0.55*lift);
   let r2=dot(local,local);
   let close=exp2(-5.0*lift);
-  return (1.0-0.74*exp2(-0.89*dot(soft,soft)-1.5*lift))*
+  let broad=select(0.74,0.23,info.lens.w>0.0);
+  return (1.0-broad*exp2(-0.89*dot(soft,soft)-1.5*lift))*
     (1.0-0.86*close*exp2(-2.6*r2))*(1.0-0.77*close*exp2(-12.0*r2));
 }
 // Intersect the camera ray with the support plane. Only clear samples ever
@@ -397,6 +526,11 @@ fn studio_sweep(p:vec2i,color:vec3f) -> vec3f {
     let aspect=info.surface[2].w;
     shade=studio_shadow(uv*vec2f(1.0/aspect,aspect),0.0);
   }
+  ${studioShadows ? `if(info.lens.w>0.0){
+    // Keep local contact under the bases. The projected silhouette
+    // replaces the broad oval occlusion from the directional key.
+    shade*=1.0-0.63*studio_key_shadow(uv);
+  }` : ""}
   let floor_rgb=sweep*shade;
   if(distance2>12.0 || center_z>=0.0){return floor_rgb;}
   // The near surface can hide the underside. Limit the parallax correction
@@ -549,9 +683,19 @@ fn studio_surface(p:vec2i,inv:f32,normal:vec3f,color:vec3f) -> vec3f {
   }
   return base*(1.0-weight*gloss)+weight*finish*bounce;
 }
-fn contact_light(p:vec2i,color:vec3f,alpha:f32) -> vec3f {
-  if(info.contact.x==0.0){return color;}
-  let z=textureLoad(contact_z,p,0);
+fn contact_light(p:vec2i,input_rgb:vec3f,alpha:f32) -> vec3f {
+  if(info.contact.x==0.0){return input_rgb;}
+  var color=input_rgb;
+  var z=textureLoad(contact_z,p,0);
+  ${samples===4 ? `var uncovered=0.0;
+  var floor_color=vec3f(0);
+  if(info.contact.w<0.0 && alpha>=0.999){
+    let clear_z=select(1.0,0.0,info.contact.x<0.0);
+    let depths=vec4f(z,textureLoad(contact_z,p,1),textureLoad(contact_z,p,2),textureLoad(contact_z,p,3));
+    uncovered=dot(vec4f(0.25),select(vec4f(0),vec4f(1),depths==vec4f(clear_z)));
+    // Take depth from a covered sample even when sample zero is clear.
+    if(z==clear_z){z=select(depths.y,select(depths.z,depths.w,depths.z==clear_z),depths.y==clear_z);}
+  }` : ""}
   let inv=select(1.0-z,z,info.contact.x<0.0)+info.contact.y;
   var valid=z>0.0 && z<1.0 && alpha>=0.999 && all(p<vec2i(textureDimensions(contact_z)));
   if(info.contact.w>0.0){
@@ -570,17 +714,27 @@ fn contact_light(p:vec2i,color:vec3f,alpha:f32) -> vec3f {
   let dx=dpdxFine(value);
   let dy=dpdyFine(value);
   if(info.contact.w<0.0 && alpha>=0.999){
-    let clear_z=select(1.0,0.0,info.contact.x<0.0);
-    ${samples===4 ? `// The HDR resolve has already averaged the object and the clear.
-    // Replace only the uncovered fraction before sharpening or tone mapping.
-    let depths=vec4f(z,textureLoad(contact_z,p,1),textureLoad(contact_z,p,2),textureLoad(contact_z,p,3));
-    let uncovered=dot(vec4f(0.25),select(vec4f(0),vec4f(1),depths==vec4f(clear_z)));
+    ${samples===4 ? `// Undo only the known clear contribution of the HDR resolve. Shade
+    // the covered fraction too, or bright sky leaks under metal edges.
     if(uncovered>0.0){
-      let bg=info.sweep_clear.rgb;
-      let floor_color=studio_sweep(p,bg);
+      floor_color=studio_sweep(p,info.sweep_clear.rgb);
       if(uncovered==1.0){return floor_color;}
-      return max(vec3f(0),textureLoad(source,p,0).rgb+uncovered*(floor_color-bg));
-    }` : `if(z==clear_z){return studio_sweep(p,color);}`}
+      color=max(vec3f(0),textureLoad(source,p,0).rgb-uncovered*info.sweep_clear.rgb)/(1.0-uncovered);
+      // Neighbour depths represent sample zero and may straddle the
+      // silhouette. They cannot establish occlusion for a partial pixel.
+      if(info.contact.w>=-1.0 || !valid){return mix(color,floor_color,uncovered);}
+      // The pixel center can be outside the triangle, where extrapolated
+      // Fresnel turns into isolated white points. Limit only that overshoot
+      // against a fully covered sample just inside the same silhouette.
+      let q=p+vec2i(round(vec2f(-view_normal.x,view_normal.y)));
+      if(any(q!=p) && all(q>=vec2i(0)) && all(q<vec2i(textureDimensions(contact_z)))){
+        let dz=vec4f(textureLoad(contact_z,q,0),textureLoad(contact_z,q,1),
+                     textureLoad(contact_z,q,2),textureLoad(contact_z,q,3));
+        if(all(abs(dz-z)<vec4f(0.04*inv)) && all(dz>vec4f(0)) && all(dz<vec4f(1))){
+          color=min(color,1.2*textureLoad(source,q,0).rgb+0.002);
+        }
+      }
+    }` : `if(z==select(1.0,0.0,info.contact.x<0.0)){return studio_sweep(p,color);}`}
   }
   if(!valid){return color;}
   let gap=vec2f(dx.w,dy.w)*(abs(info.contact.x)*f32(textureDimensions(contact_z).y)/max(inv,1e-7));
@@ -594,6 +748,7 @@ fn contact_light(p:vec2i,color:vec3f,alpha:f32) -> vec3f {
   if(info.contact.w < -1.0){
     lit=studio_surface(p,inv,view_normal,color);
   }
+  ${samples===4 ? `if(uncovered>0.0){return mix(lit,floor_color,uncovered);}` : ""}
   return lit*(1.0-occlusion/(1.0+0.25*peak*peak));
 }
 `;
@@ -608,6 +763,7 @@ export function buildAnimationOutputWgsl({
   dither = "none",
   autoExposure = false,
   contactSamples = 0,
+  studioShadows = false,
   sensorGlare = false,
   agxLook = "none",
   localExposure = false,
@@ -764,7 +920,7 @@ fn f3d_sdr_shoulder(input_rgb: vec3f) -> vec3f {
     (punchy ? AGX_PUNCHY_SHADOW_WGSL : "") +
     (applyDither ? ANIMATION_OUTPUT_DITHER_WGSL : "") +
     (sensorGlare ? sensorGlareWgsl : "") +
-    (contactSamples ? contactWgsl(contactSamples) : "") +
+    (contactSamples ? contactWgsl(contactSamples,studioShadows) : "") +
     base
       .replace(
         "output_alpha: u32 }",
@@ -838,6 +994,8 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
     fail("OPTIONS", "localExposure must be boolean");
   const outputColorMatrix = animationOutputColorMatrix(options.outputColorMatrix);
   const contactOffset = outputColorMatrix ? 64 : 16;
+  const studioShadows=Boolean(contactSamples && device?.createRenderPipeline && device.createTexture && device.createSampler);
+  let studioMask, studioFilter, boundMask;
   // Contact + lens, shared plane, clear, lifts and four pairs of support rows.
   const parameterBytes = contactOffset + (contactSamples ? 15*16 : glareAtlas ? 32 : 0);
   if (options.sourceOutput !== undefined && typeof options.sourceOutput !== 'boolean')
@@ -907,6 +1065,8 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
     pendingValidation.clear();
     uniform?.destroy();
     uniform = undefined;
+    studioMask?.dispose();
+    studioMask = studioFilter = boundMask = undefined;
     boundSource = undefined;
     boundDepth = undefined;
     boundAutoExposure = undefined;
@@ -977,6 +1137,7 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
       dither,
       autoExposure,
       contactSamples,
+      studioShadows,
       sensorGlare: Boolean(glareAtlas),
       agxLook,
       localExposure,
@@ -987,6 +1148,10 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
     ) : outputCode;
     const compiled = checked(() => {
       const module = device.createShaderModule({ label: "Animation HDR output", code });
+      if(studioShadows){
+        studioMask=createStudioMask(device);
+        studioFilter=glareAtlas?.sampler??device.createSampler({magFilter:"linear",minFilter:"linear"});
+      }
       layout = device.createBindGroupLayout({
         entries: [
           {
@@ -996,6 +1161,8 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
           },
           { binding: 1, visibility: 2, buffer: { type: "uniform", minBindingSize: parameterBytes } },
           ...(contactSamples ? [{binding: 7, visibility: 2, texture: {sampleType: "depth", multisampled: contactSamples === 4}}] : []),
+          ...(studioShadows ? [{binding:8,visibility:2,texture:{sampleType:"float"}},
+            {binding:9,visibility:2,sampler:{type:"filtering"}}] : []),
           ...(glareAtlas ? [
             {binding: 3, visibility: 2, texture: {sampleType: "float"}},
             {binding: 4, visibility: 2, sampler: {type: "filtering"}},
@@ -1070,7 +1237,7 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
       return version;
     },
     get allocatedBytes() {
-      return uniform ? parameterBytes : 0;
+      return uniform ? parameterBytes+(studioMask?.bytes??0) : 0;
     },
     get disposed() {
       return disposed;
@@ -1088,7 +1255,7 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
         object(frame, "output frame");
         for (const key of Object.keys(frame))
           if (
-            !["source", "target", "toneMapping", "exposure", "inputAlpha", "outputAlpha", "timestamp", "autoExposureBuffer", "localExposureView", "localExposureSampler", "contactDepth", "contactProjection", "contactWater", "contactGround"].includes(
+            !["source", "target", "toneMapping", "exposure", "inputAlpha", "outputAlpha", "timestamp", "autoExposureBuffer", "localExposureView", "localExposureSampler", "contactDepth", "contactProjection", "contactWater", "contactGround", "studioShadow"].includes(
               key,
             )
           )
@@ -1126,6 +1293,7 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
               !depth.format?.startsWith("depth") || typeof depth.createView !== "function")
             fail("TEXTURE", "Contact depth must match the scene target");
         }
+        let shadow;
         if (contactSamples || glareAtlas) {
           const projection = frame.contactProjection;
           if (projection) {
@@ -1154,6 +1322,10 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
                   fail("OPTIONS","Invalid studio support dimensions");
               }
               data.setFloat32(contactOffset+12,water?1:-count,true);
+              if(!water && studioMask && frame.studioShadow){
+                shadow=frame.studioShadow;
+                data.setFloat32(contactOffset+28,shadow.scale,true);
+              }
               for(let i=0;i<surface.length;i++)data.setFloat32(contactOffset+32+i*4,surface[i],true);
             }
           }
@@ -1164,7 +1336,10 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
         let syncError;
         const next = checked(() => {
           try {
+            const encoder = pendingEncoder ?? device.createCommandEncoder({ label: "Animation output" });
+            const mask = studioMask?.encode(encoder,shadow,glareAtlas?.view);
             if (
+              boundMask !== mask ||
               boundSource !== source.texture ||
               (contactSamples && boundDepth !== frame.contactDepth) ||
               boundBloom !== bloom ||
@@ -1184,6 +1359,7 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
                   { binding: 0, resource: view },
                   { binding: 1, resource: { buffer: uniform, size: parameterBytes } },
                   ...(contactSamples ? [{binding: 7, resource: frame.contactDepth.createView({aspect: "depth-only"})}] : []),
+                  ...(mask ? [{binding:8,resource:mask},{binding:9,resource:studioFilter}] : []),
                   ...(glareAtlas ? [
                     {binding: 3, resource: glareAtlas.view}, {binding: 4, resource: glareAtlas.sampler},
                   ] : []),
@@ -1201,6 +1377,7 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
                 ],
               });
               boundSource = source.texture;
+              boundMask = mask;
               boundDepth = frame.contactDepth;
               boundBloom = bloom;
               boundAutoExposure = autoExposure ? frame.autoExposureBuffer : undefined;
@@ -1216,7 +1393,6 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
               arrayLayerCount: 1,
             });
             device.queue.writeBuffer(uniform, 0, bytes);
-            const encoder = pendingEncoder ?? device.createCommandEncoder({ label: "Animation output" });
             const pass = encoder.beginRenderPass({
               label: "Animation output",
               timestampWrites: frame.timestamp?.writes(),

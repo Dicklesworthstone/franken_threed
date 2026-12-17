@@ -21,8 +21,23 @@ test('studio support follows interleaved uploads and the view without mutating s
   const draws=[{object,material,get studioShape(){return bufferGeometrySnapshot(gpu,device);}}];
   const camera=new THREE.PerspectiveCamera(45,1,.1,100);
   camera.position.set(0,1,5);camera.updateMatrixWorld();
-  const capture=createStudioFootprint();
+  const measure=createStudioFootprint();
+  const capture=(...args)=>measure(...args)?.plane??null;
   const start=capture(draws,camera);
+  const project=()=>measure(draws,camera,undefined,true).shadow;
+  const mask=project(),stream=mask.casters[0];
+  assert.deepEqual([stream.stride,stream.offset,stream.format,stream.count],[20,4,'uint16',6]);
+  // One unit of height projects away from the key. Undo the clip-space
+  // factor of two and compare with the direction used to shade the mesh.
+  const [dx,dz]=[mask.poses[1],mask.poses[5]].map(v=>v/(2*mask.scale));
+  assert.ok(Math.abs(dx-.645/.685)<1e-6 && Math.abs(dz+.34/.685)<1e-6);
+  assert.equal(mask.poses[9],mask.poses[11]);
+  camera.position.x=1;camera.updateMatrixWorld();
+  assert.equal(project(),mask);
+  camera.position.x=0;camera.updateMatrixWorld();
+  object.rotation.y=Math.PI;object.updateMatrixWorld();
+  assert.notEqual(project(),mask);
+  object.rotation.y=0;object.updateMatrixWorld();
   const other=new THREE.Mesh(geometry,material);
   const pair=[...draws,{object:other,studioShape:draws[0].studioShape,material}];
   assert.equal(capture(pair,camera),null);
@@ -62,7 +77,8 @@ test('a Studio arrangement tracks independent contacts, lift and the current met
   const gpu=createGpuBufferGeometry(device,geometry),studioShape=bufferGeometrySnapshot(gpu,device);
   const camera=new THREE.PerspectiveCamera(45,2,.1,100);
   camera.position.set(0,1,8);camera.updateMatrixWorld();
-  const capture=createStudioFootprint();
+  const measure=createStudioFootprint();
+  const capture=(...args)=>measure(...args)?.plane??null;
   const draws=[-1.5,1.5,-3,3,0].map((x,i)=>{
     const material=new THREE.MeshStandardMaterial({metalness:i?0:1,roughness:.1});
     const object=new THREE.Mesh(geometry,material);

@@ -777,7 +777,7 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
               finalOutput.render({
                 source: presentSource,
                 ...(contactSamples ? {contactDepth: handles.depth, contactWater:renderMeta?.contactWater} : {}),
-                ...(studioSweep ? {contactGround: renderMeta.contactGround} : {}),
+                ...(studioSweep ? {contactGround: renderMeta.contactGround, studioShadow: renderMeta.studioShadow} : {}),
                 ...(contactActive || sensorGlare ? {contactProjection:
                   [yScale * ((input.frameReversedZ ?? reversedDepthBuffer) ? -0.5 : 0.5), cam.near / (cam.far - cam.near),
                     0.5*Math.abs(lens[0] ?? 0), -0.5*(lens[8] ?? 0), 0.5*(lens[9] ?? 0)]} : {}),

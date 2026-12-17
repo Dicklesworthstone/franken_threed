@@ -3117,7 +3117,43 @@ export function isRoomProp(o){
 // computeBoundingBox on a borrowed geometry or visit the scene a second time.
 export function createStudioFootprint(){
   const bounds=new WeakMap();
-  return function footprint(draws,camera,clear=[0,0,0,1]){
+  const transforms=new Map();
+  let previous;
+  function project(draws,cx,floor,cz,rx,rz,h,r){
+    // Orbit without re-sorting, packing poses or allocating per-mesh data.
+    // A replacement bounds record has no previous transform.
+    if(previous && draws.length===previous.casters.length && draws.every(({object})=>{
+      const world=transforms.get(bounds.get(object));
+      if(!world)return false;
+      const e=object.matrixWorld.elements;
+      for(let j=0;j<16;j++)if(world[j]!==e[j])return false;
+      return true;
+    }))return previous;
+    // Parallel projection onto y=floor along the world-space Studio key
+    // in animation_render. Center its swept box and leave room for the blur.
+    const kx=.645/.685,kz=-.34/.685;
+    const span=2.4*Math.max(rx+.5*kx*h,rz-.5*kz*h);
+    // Draw order may change on orbit. Each caster gets its own 48-byte
+    // affine pose, independent of material sorting and queue write order.
+    const objects=draws.map(d=>d.object).sort((a,b)=>a.id-b.id);
+    const casters=objects.map(o=>bounds.get(o));
+    const poses=new Float32Array(12*objects.length);
+    transforms.clear();
+    for(let i=0;i<objects.length;i++){
+      const e=objects[i].matrixWorld.elements;
+      transforms.set(casters[i],e.slice());
+      for(let j=0;j<4;j++){
+        const y=e[4*j+1]-(j===3?floor:0),dy=y-(j===3 ? .5*h : 0);
+        const k=12*i+j;
+        poses[k]=2*(e[4*j]-(j===3?cx:0)+kx*dy)/span;
+        poses[k+4]=2*(e[4*j+2]-(j===3?cz:0)+kz*dy)/span;
+        poses[k+8]=y/span;
+      }
+    }
+    previous=poses.every(Number.isFinite)?{casters,poses,scale:r/span}:null;
+    return previous;
+  }
+  return function footprint(draws,camera,clear=[0,0,0,1],castKey=false){
     if(!draws.length || draws.length>64 || !camera.isPerspectiveCamera || camera.isArrayCamera)return null;
     let x0=Infinity,y0=Infinity,z0=Infinity,x1=-Infinity,y1=-Infinity,z1=-Infinity;
     let vertices=0,corners=0,lit=false;
@@ -3134,12 +3170,13 @@ export function createStudioFootprint(){
       // on tilt or accepted GPU writes, including edits to just the indices.
       let b=bounds.get(object);
       if(b && (b.vertex!==g.vertexBuffers[0] || b.index!==g.indexBuffer || b.layout!==layout ||
-          b.count!==count || b.vertices!==g.vertexCount ||
+          b.count!==count || b.vertices!==g.vertexCount || b.format!==g.indexFormat ||
           b.primaryRevision!==g.primaryRevision || b.indexRevision!==g.indexRevision))b=null;
       if(!b || b.upX!==e[1] || b.upY!==e[5] || b.upZ!==e[9]){
         const box=g.positionBounds(e[1],e[5],e[9],b);
         if(!box)return null;
         b={...box,vertex:g.vertexBuffers[0],index:g.indexBuffer,layout,count,vertices:g.vertexCount,
+          stride:g.layouts[0].arrayStride,offset:g.layouts[0].attributes[0].offset,format:g.indexFormat,
           primaryRevision:g.primaryRevision,indexRevision:g.indexRevision};
         bounds.set(object,b);
       }
@@ -3225,7 +3262,9 @@ export function createStudioFootprint(){
         }
       }
     }
-    return rows.every(Number.isFinite)?rows:null;
+    if(!rows.every(Number.isFinite))return null;
+    const shadow=castKey?project(draws,(x0+x1)*.5,y0,(z0+z1)*.5,rx,rz,h,r):null;
+    return {plane:rows,shadow};
   };
 }
 

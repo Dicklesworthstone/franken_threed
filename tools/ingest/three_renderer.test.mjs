@@ -1480,6 +1480,49 @@ test('forward Studio only grounds opaque model views without an authored floor',
   mesh.geometry.dispose();mesh.material.dispose();floor.geometry.dispose();
 });
 
+test('Studio projects distinct poses once per caster change and skips authored lighting',async()=>{
+  const TC=await import(pathToFileURL(path.join(root,'build/three.module.js')));
+  const Renderer=createWebGLRendererClass(TC,{visualPreset:'studio',forwardStudio:true});
+  const device=recordingDevice(),renderer=new Renderer({canvas:canvasFixture().canvas,device});
+  const scene=new TC.Scene(),camera=new TC.PerspectiveCamera(40,2,.1,30);
+  const geometry=new TC.BoxGeometry(),material=new TC.MeshStandardMaterial();
+  const a=new TC.Mesh(geometry,material),b=new TC.Mesh(geometry.toNonIndexed(),material);
+  a.position.x=-1;b.position.x=1;b.scale.x=-1;scene.add(a,b);
+  camera.position.set(1,1,5);camera.lookAt(0,0,0);
+  const draw=async()=>{
+    const start=device.passes.length;
+    await renderer.renderAsync(scene,camera);
+    return device.passes.slice(start).filter(p=>p.desc.label==='F3D studio shadow');
+  };
+  try{
+    await renderer.init();
+    const first=(await draw()).at(-1);
+    assert.deepEqual(first.draws.map(d=>[d.indexed,...d.args]),[[true,36,1,0,0,0],[false,36,1,0,1]]);
+    const buffer=first.draws[0].groups.get(0).group.entries[0].resource.buffer;
+    const rows=new Float32Array(buffer.data);
+    assert.ok(rows[3]<0 && rows[15]>0 && rows[0]===-rows[12]);
+    const writes=()=>device.writes.filter(w=>w.buffer===buffer).length;
+    const warm=writes();
+    camera.position.x=-1;camera.lookAt(0,0,0);
+    assert.equal((await draw()).length,0);
+    assert.equal(writes(),warm);
+    b.position.y=.2;
+    assert.equal((await draw()).length,1);
+    geometry.index.array[0]=geometry.index.array[1];
+    assert.equal((await draw()).length,0);
+    geometry.index.needsUpdate=true;
+    assert.equal((await draw()).length,1);
+    geometry.attributes.position.needsUpdate=true;
+    assert.equal((await draw()).length,1);
+    scene.add(new TC.DirectionalLight());
+    b.position.y=.3;
+    assert.equal((await draw()).length,0);
+    assert.equal(renderer._dispatcher.entry(scene).bridge.lastRenderMetadata.studioShadow,null);
+  }finally{renderer.dispose();geometry.dispose();b.geometry.dispose();material.dispose();}
+  const masks=device.textures.filter(t=>t.label==='Studio key mask');
+  assert.ok(masks.length>=2 && masks.every(t=>t.destroyed));
+});
+
 test('resize during queued WebGL pipeline creation keeps accepted delivery and latest canvas size', async () => {
   const TC=await import(pathToFileURL(path.join(root,'build/three.module.js')));
   const device=recordingDevice(), {canvas,calls}=canvasFixture(), Renderer=createWebGLRendererClass(TC);

@@ -3785,6 +3785,11 @@ export async function createGpuThreeScene(device,scene,{
             :hemiLights);
         if(phase==='opaque'&&transmissionPasses.length)
           opaqueTransmission={camera,sortState:options.sortState,materialFrame:options.materialFrame,backgroundState:options.backgroundState};
+        const studio=studioFootprint&&phase==='all'&&!transparentItems.length&&!backgroundOwner&&!fogFrame&&!passOverride&&
+          !clippingFrame?.planes.length&&!arrayViews&&clearPolicy.clearColor?.[3]===1&&
+          clearPolicy.loadOp!=='load'&&clearPolicy.depthLoadOp!=='load'
+          ? studioFootprint(opaque,camera,clearPolicy.clearColor,
+              !lightSources.length&&!environmentEnabled&&!lighting.fixtures?.length) : null;
         lastRenderMetadata={
           ...(motionFrame?{hasMotionDraws,
             encodeMotion:streams.size?encoder=>encodeMotionStreams(encoder,streams):null,
@@ -3811,10 +3816,8 @@ export async function createGpuThreeScene(device,scene,{
           continuousLaw:frameContinuousLaw,
           panelLighting:surfaceLight?.panelLighting,
           contactWater:surfaceLight?.contactWater?.(camera),
-          contactGround:studioFootprint&&phase==='all'&&!transparentItems.length&&!backgroundOwner&&!fogFrame&&!passOverride&&
-            !clippingFrame?.planes.length&&!arrayViews&&clearPolicy.clearColor?.[3]===1&&
-            clearPolicy.loadOp!=='load'&&clearPolicy.depthLoadOp!=='load'
-            ? studioFootprint(opaque,camera,clearPolicy.clearColor) : null,
+          contactGround:studio?.plane??null,
+          studioShadow:studio?.shadow??null,
           synthesizedShadowProbe,
           csm3Shadow,
           probeGiScene,
