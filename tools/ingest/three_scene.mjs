@@ -292,6 +292,33 @@ export async function createGpuThreeScene(device,scene,{
   const hashedAlphaEnabled=renderOptions.visualQuality?.hashedAlpha===true;
   const surfaceLight=renderOptions.visualQuality?.surfaceLight;
   const studioFootprint=renderOptions.visualQuality?.studioFootprint;
+  // Bound automatic recognition to three resident panels per candidate.
+  // Keep their world-space row stable when the camera moves or pans up.
+  let paneSample,paneLocal,paneMatrix;
+  function windowRows(item){
+    const g=item.studioShape;
+    if(!g?.positionBounds || !((item.geometry.type==='BoxGeometry'&&g.vertexCount===24&&g.indexCount===36)||
+        (item.geometry.type==='PlaneGeometry'&&g.vertexCount===4&&g.indexCount===6)))return null;
+    paneSample??=new Float32Array(48);
+    if(!item.studioInstance.copyPrimaryFloats?.(paneSample))return null;
+    const box=g.positionBounds(0,1,0);
+    if(!box||Math.abs(box.y)>.001)return null;
+    paneLocal??=new three.Matrix4();paneMatrix??=new three.Matrix4();
+    let height,low=Infinity,high=-Infinity;
+    for(let i=0;i<3;i++){
+      paneLocal.fromArray(paneSample,16*i);
+      const e=paneMatrix.multiplyMatrices({elements:item.paneWorld},paneLocal).elements;
+      const h=Math.abs(e[5])*box.dy;
+      const x=Math.hypot(e[0],e[2])*box.dx,z=Math.hypot(e[8],e[10])*box.dz;
+      const w=Math.max(x,z);
+      if(!(h>.42&&h<2.2&&w>.26&&w<2.6&&Math.min(x,z)<Math.min(.17,.19*Math.min(h,w)))||
+         Math.abs(e[1])+Math.abs(e[9])+Math.abs(e[4])+Math.abs(e[6])>.001||
+         (i&&Math.abs(h-height)>.015*height))return null;
+      height??=h;
+      low=Math.min(low,e[13]);high=Math.max(high,e[13]);
+    }
+    return {height,shopRow:high-low>2*height?low:null};
+  }
   const roomLighting=surfaceLight && !surfaceLight.singlePlane;
   const assetAo=renderOptions.visualQuality?.forwardStudio===true && !roomLighting && !renderOptions.mrtGbuffer;
   if(assetAo)renderOptions={...renderOptions,visualQuality:{...renderOptions.visualQuality,dracoOcclusion}};
@@ -1555,11 +1582,24 @@ export async function createGpuThreeScene(device,scene,{
     const sides=poolInterface(source,object)?['double']:!promoteBimodal&&m.transparent&&m.side===three.DoubleSide&&!m.forceSinglePass?['back','front']:[['front','back','double'][m.side]];
     // Let authored normals, relief and finish maps win. Decide this from the
     // accepted material, never from a later mutation of the public mesh.
-    const bare=!!studioFootprint && shading==='metallic-roughness' && !m.isMeshPhysicalMaterial &&
-      options.alphaMode==='OPAQUE' && !textureKey.length && !m.vertexColors && !m.bumpMap && !m.wireframe &&
-      !values.emissiveFactor.some(x=>x>0);
+    const plain=!!studioFootprint && shading==='metallic-roughness' && !m.isMeshPhysicalMaterial &&
+      options.alphaMode==='OPAQUE' && !textureKey.length && !m.vertexColors && !m.bumpMap && !m.wireframe;
+    const bare=plain && !values.emissiveFactor.some(x=>x>0);
     const paving=bare && values.roughnessFactor>=.15 && values.roughnessFactor<=.41 && values.metallicFactor<=.08;
     const exterior=bare && !m.envMap && !m.alphaHash && topology==='triangles';
+    // Single panes need a semantic cue. The renderer can also recognize
+    // repeated thin panes from the resident instance stream.
+    const clearPane=exterior && values.roughnessFactor<.29 && values.metallicFactor<=.08;
+    const glazing=clearPane &&
+      /(?:^|[ _.-])(?:windows?|glazing|shopfront|storefront)(?:$|[ _.-])/i.test(m.name+' '+(object?.name??''));
+    const paint=values.baseColor;
+    const repeated=clearPane && !m.name && !object?.name && object?.isInstancedMesh &&
+      Math.max(paint[0],paint[1],paint[2])<.12 &&
+      Math.min(paint[0],paint[1],paint[2])>=.30*Math.max(paint[0],paint[1],paint[2]);
+    const backlit=plain && !bare && !m.name && !object?.name && object?.isInstancedMesh &&
+      !m.envMap && !m.alphaHash && topology==='triangles' && values.metallicFactor<=.08 &&
+      values.emissiveFactor[0]>=values.emissiveFactor[1] && values.emissiveFactor[1]>=values.emissiveFactor[2] &&
+      values.emissiveFactor[2]>.04*values.emissiveFactor[0];
     let finish=0;
     if(renderOptions.visualQuality?.forwardStudio && m.isMeshStandardMaterial && m.map &&
         !m.normalMap && !m.roughnessMap && !m.metalnessMap && !m.bumpMap && !coat &&
@@ -1572,7 +1612,7 @@ export async function createGpuThreeScene(device,scene,{
       const config={...options,side};
       const structural=[epoch,shading,topology,side,config.vertexColors,config.flatShading,config.alphaMode,config.alphaTest,!!coat,
         config.depthTest,config.depthWrite,config.depthCompare,config.colorWrite,raster.key,...(hashedAlphaKind?[hashedAlphaKind]:[]),...(shadowEnabled?[m.shadowSide??null]:[]),...textureKey];
-      return {options:config,values,structural,clipped,coat,hashedAlphaKind,finish,paving,exterior,...(fogEnabled?{receiveFog:m.fog}:{})};
+      return {options:config,values,structural,clipped,coat,hashedAlphaKind,finish,paving,exterior,glazing,repeated,backlit,...(fogEnabled?{receiveFog:m.fog}:{})};
     });
   }
   // Derived wireframe geometries share the source attributes; only the edge
@@ -3275,14 +3315,14 @@ export async function createGpuThreeScene(device,scene,{
           const gpu=geometries.get(item.geometry);
           if(!updated.has(gpu)){gpu.update({maxAdditionalBytes:Math.max(0,maxGeometryBytes-geometryBytes())});updated.add(gpu);}
           shape=bufferGeometrySnapshot(gpu,device);
-          if(studioFootprint&&!item.shadowPass&&(opaque.length<=64||item.desc[0].paving))item.studioShape=shape;
+          if(studioFootprint&&!item.shadowPass&&(opaque.length<=64||item.desc[0].paving||item.desc[0].repeated))item.studioShape=shape;
         }
         const instanceSource=item.bindings[0].instanceSource;
         if(instanceSource){
           const native=instances.get(instanceSource);
           if(!updated.has(native)){native.update({maxAdditionalBytes:Math.max(0,maxInstanceBytes-instanceBytes())});updated.add(native);}
           const snapshot=instanceAttributesSnapshot(native,device);
-          if(item.studioShape&&item.desc[0].paving)item.studioInstance=snapshot;
+          if(item.desc[0].paving||item.desc[0].repeated||item.desc[0].backlit)item.studioInstance=snapshot;
           if(item.bindings.some(e=>e.instanceSignature!==snapshot.signature))
             fail('PREPARE','Instance layout changed; call prepare() before drawing it');
         }
@@ -3315,6 +3355,7 @@ export async function createGpuThreeScene(device,scene,{
           // immutable per-view draw spans reach GPU packing.
           const common={worldMatrix:programArray?worldMatrix.slice():worldMatrix,first,count};
           if(item.studioShape&&item.desc[i].paving)item.studioWorld=worldMatrix;
+          if(item.desc[i].repeated)item.paneWorld=worldMatrix;
           if(motionFrame&&!item.shadowPass&&!item.object.isBatchedMesh){
             const object=item.object;
             let entry=motionFrame.get(object);
@@ -3385,8 +3426,26 @@ export async function createGpuThreeScene(device,scene,{
       const daylight=plainStage&&allowSky&&!studio&&!passNodeFrame?.background&&!sourceBackground()&&!scene.fog
         ? daylightProjection(opaque,camera,clearPolicy.clearColor,lighting.lights,three) : null;
       if(daylight && !environmentFrame){
+        let panes,emitters;
         for(const item of opaque){
-          if(item.desc[0].exterior&&!item.object.instanceColor&&!item.bindings[0].deformation)item.daylight=daylight;
+          if(item.object.instanceColor||item.bindings[0].deformation)continue;
+          const desc=item.desc[0];
+          if(desc.exterior)item.daylight=daylight;
+          if(item.studioInstance?.instanceCount>=3 && !item.group){
+            if(desc.repeated){
+              item.windowRows=windowRows(item);
+              if(item.windowRows?.shopRow!=null)(panes??=new Map()).set(item.geometry,item.windowRows);
+            }
+            if(desc.backlit)(emitters??=[]).push(item);
+          }
+        }
+        // A light batch can contain street lamps and illuminated windows.
+        // Only accept panes sharing a dark batch's geometry and height.
+        if(panes && emitters)for(const item of emitters){
+          const rows=panes.get(item.geometry);
+          if(!rows)continue;
+          item.paneHeight=rows.height;
+          item.daylight=daylight;
         }
       }
       if(programArray){

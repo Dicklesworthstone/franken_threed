@@ -1563,6 +1563,65 @@ test('Studio follows daylight and resident paving while respecting authored back
   floor.geometry.dispose();floor.material.dispose();floor.dispose();
 });
 
+test('Studio infers shop rows from resident glazing and restricts shades to matching batches',async()=>{
+  const TC=await import(pathToFileURL(path.join(root,'build/three.module.js')));
+  const Renderer=createWebGLRendererClass(TC,{visualPreset:'studio',forwardStudio:true});
+  const device=recordingDevice(),renderer=new Renderer({canvas:canvasFixture().canvas,device});
+  const scene=new TC.Scene(),camera=new TC.PerspectiveCamera(55,2,.1,600);
+  const sun=new TC.DirectionalLight(0xffe7bf,3);
+  scene.background=new TC.Color(0xb7c8da);
+  sun.position.set(0,3,4);camera.position.set(0,3,11);
+  const box=new TC.BoxGeometry();
+  const panes=new TC.InstancedMesh(box,new TC.MeshStandardMaterial({color:0x263339,roughness:.16}),3);
+  const lamps=new TC.InstancedMesh(box,new TC.MeshStandardMaterial({color:0xffb056,emissive:0xffb056}),3);
+  const panel=(y,d=.12)=>new TC.Matrix4().makeScale(2,1.8,d).setPosition(0,y,0);
+  for(let i=0;i<3;i++){
+    panes.setMatrixAt(i,panel(1.5+i*2.6));
+    lamps.setMatrixAt(i,panel(1.5+i*2.6).setPosition(2.5,1.5+i*2.6,0));
+  }
+  scene.add(sun,panes,lamps);
+  const draw=async()=>{
+    const start=device.snapshots.length;
+    await renderer.renderAsync(scene,camera);
+    const words=device.snapshots.slice(start).flat().filter(d=>d.streams.has(0)&&
+      d.pipeline.fragment?.module.code.includes('fn window_light')).map(submittedMaterialWords);
+    assert.equal(words.length,2);
+    words.sort((a,b)=>a[16]-b[16]);
+    return words.map(w=>[w[35],w[39],w[43]]);
+  };
+  try{
+    await renderer.init();
+    const rows=[[1,2,1.5],[1,-Math.fround(.9),0]];
+    assert.deepEqual(await draw(),rows);
+    lamps.material.name='Illuminated sign';
+    assert.deepEqual(await draw(),[[1,2,1.5],[0,0,0]],'named emitters keep their authored appearance');
+    lamps.material.name='';
+    const other=new TC.BoxGeometry();
+    lamps.geometry=other;
+    try{
+      assert.deepEqual(await draw(),[[1,2,1.5],[0,0,0]],'the same dimensions alone do not establish a match');
+    }finally{lamps.geometry=box;other.dispose();}
+    assert.deepEqual(await draw(),rows);
+    camera.position.y=4;
+    panes.setMatrixAt(0,panel(1.5,1));
+    assert.deepEqual(await draw(),rows,'unuploaded edit and a camera move');
+    panes.instanceMatrix.needsUpdate=true;
+    assert.deepEqual(await draw(),[[1,0,0],[0,0,0]],'thick boxes');
+    panes.setMatrixAt(0,panel(4.1));panes.setMatrixAt(2,panel(4.1));
+    panes.instanceMatrix.needsUpdate=true;
+    assert.deepEqual(await draw(),[[1,1,0],[0,0,0]],'a single row has no inferred storefront');
+    panes.count=1;
+    assert.deepEqual(await draw(),[[1,0,0],[0,0,0]]);
+    panes.material.name='West window';
+    assert.deepEqual(await draw(),[[1,1,0],[0,0,0]],'named glazing');
+    panes.material.metalness=1;
+    assert.deepEqual(await draw(),[[1,0,0],[0,0,0]],'metal');
+  }finally{
+    renderer.dispose();box.dispose();
+    for(const batch of [panes,lamps]){batch.material.dispose();batch.dispose();}
+  }
+});
+
 test('Studio projects distinct poses once per caster change and skips authored lighting',async()=>{
   const TC=await import(pathToFileURL(path.join(root,'build/three.module.js')));
   const Renderer=createWebGLRendererClass(TC,{visualPreset:'studio',forwardStudio:true});

@@ -820,7 +820,121 @@ const BOX_PANEL = { vertices: 24, indices: 36 };
 const PLANE_PANEL = { vertices: 4, indices: 6 };
 const EXTERIOR_WGSL = /* wgsl */ `
 var<private> pane_reflection:f32;
-fn exterior_finish(panel:vec4f,world:vec3f,n:vec3f,variation:f32) -> vec4f {
+var<private> behind_glass:vec3f;
+var<private> shade_transmission:f32=1.0;
+// Intersect a ray through the opening with an inset room. All distances
+// below use the pane's metric basis, independent of the camera and mesh UVs.
+fn window_light(panel:vec4f,width:vec2f,eye_depth:f32,slope:vec2f,sun:vec3f,seed:f32,shop:bool) -> vec3f {
+  let half_size=panel.zw;
+  let p=panel.xy;
+  let pixel=max(0.001,max(width.x,width.y));
+  let detail=1.0-smoothstep(0.016,0.095,pixel);
+  let tint=draw_info.uv_y.rgb;
+  let natural=tint*vec3f(0.67,0.62,0.52);
+  let variation=fract(vec3f(0.21,0.64,0.31)+seed*vec3f(0.72,1.51,2.33));
+  let wide=shop && half_size.x>half_size.y*0.88;
+  let warm=mix(vec3f(1.0,0.39,0.115),vec3f(0.78,0.64,0.46),variation.y);
+  let distant=select(natural*0.24,warm*0.064,wide);
+  if(pixel>=0.18){return distant;}
+  // A reveal hides part of the room in oblique views. Give its edge a
+  // filtered highlight rather than letting the virtual wall leak past it.
+  let frame=half_size-abs(p+slope*0.105);
+  let opening=min(frame.x,frame.y);
+  let lining=natural*(0.055+0.23*exp2(-abs(opening+0.013)*77.0));
+  let resolve=1.0-smoothstep(0.07,0.18,pixel);
+  if(opening < -pixel){return mix(distant,lining,resolve);}
+  let extent=half_size+vec2f(0.67,0.48);
+  let origin=p+vec2f(0.0,0.12);
+  let exit=(extent-sign(slope)*origin)/max(abs(slope),vec2f(0.0001));
+  let depth=1.9+1.65*variation.x;
+  let z=min(depth,min(exit.x,exit.y));
+  let hit=origin+z*slope;
+  let side=z==exit.x;
+  let overhead=z==exit.y;
+  let along=select(hit.x,z-depth*0.5,side);
+  let seams=extent-abs(hit);
+  let corner=select(min(seams.x,seams.y),min(depth-z,select(seams.x,seams.y,side)),z<depth);
+  let ao=0.33+0.67*smoothstep(0.0,0.48,corner);
+  let paint=mix(vec3f(0.57,0.65,0.68),vec3f(0.94,0.72,0.49),variation.y);
+  var lit=natural*paint*(0.12+0.54*exp2(-z*1.5));
+  if(overhead){lit*=select(0.42,1.24,hit.y>0.0);}
+  // Project the same aperture back towards the actual sun. The penumbra
+  // broadens with distance from the frame.
+  let from_sun=hit-vec2f(0,0.12)+z*sun.xy/max(sun.z,0.01);
+  let penumbra=pixel+0.018*z;
+  let aperture=half_size-abs(from_sun);
+  let sunlit=smoothstep(-penumbra,penumbra,min(aperture.x,aperture.y));
+  let incidence=select(sun.z,select(-sign(hit.x)*sun.x,-sign(hit.y)*sun.y,overhead),z<depth);
+  lit+=paint*vec3f(1,0.77,0.49)*draw_info.uv_x.w*sunlit*max(0.0,incidence)*smoothstep(0.0,0.08,sun.z);
+  if(wide && !overhead && (side != (variation.x<0.58))){
+    // Backlit cabinets. Vary the profile and spacing of the contents on
+    // each shelf and integrate them into the wash at a distance.
+    let footprint=pixel*(1.0+z/eye_depth);
+    let resolved=1.0-smoothstep(0.013,0.054,footprint);
+    let cell=vec2f(along*0.78+0.5,(hit.y+extent.y)*(1.76+0.51*variation.y));
+    let bay=fract(cell.x)-0.5;
+    let shelf=fract(cell.y);
+    let row=floor(cell.y)+seed;
+    let u=along*(8.0+5.0*fract(0.723*row))+row;
+    let k=cloud_noise(vec2f(floor(u),floor(row)));
+    let dx=abs(fract(u)-0.5);
+    let profile=0.41-select(0.0,0.25,variation.y<0.48)*smoothstep(0.28+0.31*k,0.34+0.31*k,shelf);
+    let shape=min((profile-dx)*0.085,(0.51+0.32*k-shelf)*0.46);
+    let inside=smoothstep(-footprint,footprint,shape)*smoothstep(0.11,0.24,k);
+    let wash=exp2(-6.0*bay*bay-1.9*(1.0-shelf));
+    let lip=min(min(shelf,1.0-shelf)*0.46,0.5-abs(bay));
+    let trim=1.0-smoothstep(0.006,0.019+pixel,lip);
+    let lacquer=mix(vec3f(0.03,0.09,0.075),vec3f(0.53,0.21,0.065),k*k);
+    let label=1.0-smoothstep(0.062,0.077+pixel,abs(shelf-0.19));
+    let goods=wash*(lacquer+warm*(label*0.38+exp2(-1250.0*(dx-0.27)*(dx-0.27))));
+    let display=mix(warm*wash*0.54,mix(warm*wash,goods,inside),resolved);
+    lit=0.23*lit+(0.23+0.68*variation.y)*mix(warm*0.20,display*(1.0-0.94*trim),detail);
+  }else if(!overhead){
+    let pool=exp2(-3.5*along*along-1.6*(hit.y-0.65)*(hit.y-0.65));
+    lit+=warm*paint*pool*select(0.07,0.12+0.52*variation.z,wide);
+    if(hit.y<0.12){
+      let rail=exp2(-67.0*abs(hit.y-0.083));
+      let board=0.5-abs(fract(along*5.6)-0.5);
+      lit=lit*vec3f(0.42,0.25,0.19)*(1.0-detail*exp2(-22.0*board))+warm*0.07*rail;
+    }
+  }
+  lit*=ao;
+  if(wide && z>0.83){
+    // The counter and the hanging fittings move in front of the back wall.
+    let near=p+slope*0.83;
+    let counter=near.y+0.39+0.31*variation.y;
+    let brass=exp2(-156.0*abs(counter+0.015));
+    let inset=min(0.78*(0.5-abs(fract(near.x/0.78)-0.5)),-counter)-0.056;
+    let moulding=exp2(-87.0*abs(inset))-0.54*exp2(-90.0*abs(inset-0.018));
+    let grain=cloud_noise(near*vec2f(82,4)+seed);
+    let wood=0.054*exp2(counter*1.8)*(1.0+detail*(0.72*moulding+0.45*(grain-0.5)));
+    lit=mix(warm*(wood+0.37*brass),lit,smoothstep(-pixel,pixel,counter));
+    if(variation.y<0.58){
+      let lamp=vec2f(fract(near.x*0.84+variation.z)-0.5,near.y-0.39-0.37*variation.x);
+      let globe=length(lamp);
+      let cable=smoothstep(0.05,0.09,lamp.y)*(1.0-smoothstep(0.002,0.005+pixel,abs(lamp.x)));
+      lit*=1.0-0.84*cable*detail;
+      lit+=warm*exp2(-12.0*globe)*0.86;
+      lit=mix(lit,warm*max(0.8,3.6-24.0*globe),1.0-smoothstep(0.083-pixel,0.083+pixel,globe));
+    }
+  }
+  // The shade sits just behind the reveal, in front of the far wall.
+  let cloth=p+slope*0.19;
+  if(!wide && variation.x>0.53){
+    let drop=half_size.y*(0.95-variation.z*1.43);
+    let covered=smoothstep(-pixel,pixel,min(cloth.y-drop,half_size.x-abs(cloth.x)));
+    let rib=cos((cloth.y-drop)*139.6)*(1.0-smoothstep(0.009,0.029,width.y));
+    let shade=natural*(0.27+0.3*variation.y+0.14*rib)*smoothstep(0.0,0.13,half_size.y-cloth.y);
+    lit=mix(lit,shade,covered);
+  }else if(!wide){
+    let tuck=half_size.x*(0.34+0.45*variation.z)+0.084*cos(cloth.y*3.1-1.7);
+    let fold=cos(51.0*cloth.x+0.83*cloth.y)*detail;
+    let fabric=mix(natural,warm*0.54,variation.y)*(0.52+0.22*fold);
+    lit=mix(lit,fabric,smoothstep(-pixel,pixel,abs(cloth.x)-tuck)*0.85);
+  }
+  return mix(distant,mix(lining,lit,smoothstep(-pixel,pixel,opening)),resolve);
+}
+fn exterior_finish(panel:vec4f,world:vec3f,n:vec3f,variation:f32,thickness:f32) -> vec4f {
   let fallback=vec4f(0,0,0,-1);
   let ux=dpdx(panel.xy);
   let uy=dpdy(panel.xy);
@@ -841,6 +955,21 @@ fn exterior_finish(panel:vec4f,world:vec3f,n:vec3f,variation:f32) -> vec4f {
   let across=(dy*ux.x-dx*uy.x)/det;
   let st=panel.xy+panel.zw;
   let edge=max(vec2f(0),panel.zw-abs(panel.xy));
+  let thin=wall && thickness>=0.0 && thickness<min(0.17,0.19*min(panel.z,panel.w)) &&
+    panel.z>0.26 && panel.w>0.42 && panel.z<2.6 && panel.w<2.2;
+  let window=draw_info.world_from_local[1].w;
+  if(window<0.0){
+    if(!thin || abs(panel.w+window)>0.015*panel.w){return fallback;}
+    // Diffuse the authored emission through a pleated shade. Keep the
+    // source hue, and leave differently sized lamps in this draw alone.
+    let rib=cos(54.0*st.x+variation+0.5*sin(st.y*2.3));
+    let spread=exp2(-5.0*dot(panel.xy,panel.xy));
+    let frame=smoothstep(0.0,0.16,min(edge.x,edge.y));
+    shade_transmission=frame*(0.21+0.62*spread+0.081*rib*(1.0-smoothstep(0.02,0.08,width.x)));
+    finish_albedo=0.075;
+    pane_reflection=frame;
+    return vec4f(n,0.19);
+  }
   if(wall && neutral && rough<0.29 && (peak<0.23 || metal>0.65)){
     // Thin glass bows slightly between its supports. Reflect the actual
     // daylight field with a dielectric Fresnel response, without changing
@@ -850,6 +979,15 @@ fn exterior_finish(panel:vec4f,world:vec3f,n:vec3f,variation:f32) -> vec4f {
     let warp=vec2f(cloud_noise(uv),cloud_noise(uv+11.0))-0.5;
     let slope=0.014*bow+0.021*warp;
     pane_reflection=0.12+0.88*smoothstep(0.0,0.028,min(edge.x,edge.y));
+    let eye=lighting.camera.xyz-world;
+    let facing=dot(eye,n);
+    if(thin && metal<=0.08 && peak<0.12 && facing>0.001){
+      let light=draw_info.uv_x.xyz;
+      let sun=vec3f(dot(light,along),dot(light,across),dot(light,n));
+      let ray=-vec2f(dot(eye,along),dot(eye,across))/facing;
+      let shop=window==2.0 && abs(world.y-panel.y-draw_info.world_from_local[2].w)<0.05;
+      behind_glass=window_light(panel,width,facing,ray,sun,variation,shop);
+    }
     return vec4f(normalize(n+along*slope.x+across*slope.y),rough);
   }
   if(!neutral || metal>0.08 || rough<0.56 || (!wall && !paving) ||
@@ -1101,7 +1239,7 @@ ${matcap ? "" : `fn illuminate(base: vec3<f32>, position: vec3<f32>, normal: vec
   if (draw_info.world_from_local[0].w == 0.0 && draw_info.options.z == 2.0) {
     plane = plane_reflection(position, roughness);
   }` : ""}
-  var result = emission;${environmentCode ? `
+  var result = emission${exterior ? " * shade_transmission" : ""};${environmentCode ? `
   ${environmentGate ? "if (" + environmentGate + ") { " : ""}result += environment_lighting(base, normal, view, metallic, roughness, draw_info.options.z == 2.0${sourcePhysical ? ", specular_color, specular_f90" : ""}${planeLighting ? ", plane" : ""})${ambientOcclusion ? " * occlusion" : ""};${environmentGate ? " }" : ""}` : ""}
   ${shadowedKey ? "var studio_key = vec3f(1.0);" : ""}
   ${compact ? `let cell = forward_cell(position);
@@ -1354,7 +1492,8 @@ ${matcap ? "" : `fn illuminate(base: vec3<f32>, position: vec3<f32>, normal: vec
       let horizon=smoothstep(-0.17,0.28,ray.y);
       let sky_light=mix(clear.rgb*vec3f(0.14,0.13,0.12),clouds,horizon);
       let reflectance=mix(mix(vec3f(0.04),base,m),vec3f(1),pow(1.0-saturate(nv),5.0));
-      return result+strength*(0.28*base*fill+pane_reflection*reflectance*sky_light);
+      let glazing=reflectance*sky_light+(1.0-reflectance)*behind_glass;
+      return result+strength*(0.28*base*fill+pane_reflection*glazing);
     }` : ""}
     ${environmentCode ? `// A PBR environment already supplies the reflected lobe. Keep the
     // diffuse fill without superimposing camera-fixed cards on the image.
@@ -1513,6 +1652,9 @@ struct VertexOutput {${mrtActive ? "\n  @location(14) current_xyw: vec3<f32>, @l
     out.uv.y=${nativeInstances ? "fract(f32(draw_index)*0.618034)*53.0" : "0.0"};
     let axis=unit_vector(out.normal);
     let rel=(draw_info.world_from_local*vec4f(${nativeInstances ? "instance_basis*position" : "position"},0)).xyz;
+    // The second private affine-row flag admits candidate windows. Measure
+    // thickness separately for every face after the instance transform.
+    ${vertexAo ? "" : "out.uv.x=select(-1.0,abs(dot(rel,axis)),draw_info.world_from_local[1].w!=0.0);"}
     var u=cross(vec3f(0,1,0),axis);
     if(axis.y>0.999){u=(draw_info.world_from_local*vec4f(${nativeInstances ? "instance_basis[0]" : "vec3f(1,0,0)"},0)).xyz;}
     let t=unit_vector(u);
@@ -1654,7 +1796,7 @@ ${(() => {
   ${roomLighting?.glazing ? "pane_opacity = select(1.0,rgba.a,draw_info.options.y > 0.0);" : ""}
   ${deriveFinish ? `let finish = surface_finish(${flat ? "flat_normal" : "unit_vector(input.normal)"}, input.world,
     ${coordinates(0)}, color_texel.rgb, draw_info.emission_roughness.w, draw_info.world_from_local[1].w);` : ""}
-  ${exterior ? `let panel=exterior_finish(input.panel,input.world,${finishNormal},input.uv.y);` : ""}
+  ${exterior ? `let panel=exterior_finish(input.panel,input.world,${finishNormal},input.uv.y,${vertexAo ? "-1.0" : "input.uv.x"});` : ""}
   ${solidFinish ? `${exterior ? "var" : "let"} finish = solid_finish(${finishNormal}, ${finishPosition ? "input.finish_pos" : hashPosExpr}, input.world,
     draw_info.emission_roughness.w, draw_info.options.w,
     ${exterior ? "panel.w < 0.0 && " : ""}draw_info.options.z == 2.0 && draw_info.options.y <= 0.0 && all(draw_info.emission_roughness.rgb == vec3f(0)));` : ""}
@@ -4231,6 +4373,13 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
             const sky = simple ? input.source?.daylight : null;
             staged[offset + 35] = sky ? 1 : 0;
             if (sky) {
+              // Unmapped affine padding. A negative half-height restricts
+              // the shade to matching emitters. Only a multi-row batch has
+              // the extra world-height reference for street-level displays.
+              const {windowRows, paneHeight, desc} = input.source;
+              staged[offset + 39] = paneHeight ? -paneHeight : windowRows?.shopRow != null ? 2 :
+                windowRows || desc?.[0]?.glazing ? 1 : 0;
+              staged[offset + 43] = windowRows?.shopRow ?? 0;
               for (let k = 0; k < 4; k++) staged[offset + 24 + k] = sky[8 + k];
               for (let k = 0; k < 3; k++) staged[offset + 28 + k] = sky[12 + k];
               staged[offset + 31] = sky[7];
