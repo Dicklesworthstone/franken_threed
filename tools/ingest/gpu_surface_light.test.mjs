@@ -57,6 +57,40 @@ test('studio support follows interleaved uploads and the view without mutating s
   gpu.dispose();
 });
 
+test('a Studio arrangement tracks independent contacts, lift and the current metal finish',()=>{
+  const geometry=new THREE.SphereGeometry(1,16,12),device=geometryDevice();
+  const gpu=createGpuBufferGeometry(device,geometry),studioShape=bufferGeometrySnapshot(gpu,device);
+  const camera=new THREE.PerspectiveCamera(45,2,.1,100);
+  camera.position.set(0,1,8);camera.updateMatrixWorld();
+  const capture=createStudioFootprint();
+  const draws=[-1.5,1.5,-3,3,0].map((x,i)=>{
+    const material=new THREE.MeshStandardMaterial({metalness:i?0:1,roughness:.1});
+    const object=new THREE.Mesh(geometry,material);
+    object.position.set(x,0,i>1?-2:0);object.updateMatrixWorld();
+    return {object,material,studioShape};
+  });
+  try{
+    const pair=draws.slice(0,2);
+    const first=capture(pair,camera);
+    assert.equal(first.length,36);
+    assert.deepEqual([...first.slice(20,24)],[-1.5,0,1,1]);
+    assert.deepEqual([...first.slice(28,32)],[1.5,0,1,1]);
+    assert.ok(first[24]>.8 && first[32]===0);
+    pair[0].material.roughness=.9;
+    pair[1].object.position.y=.45;pair[1].object.updateMatrixWorld();
+    const moved=capture(pair,camera);
+    assert.equal(moved[24],0);
+    assert.ok(Math.abs(moved[17]-.45)<1e-5);
+    assert.equal(first[17],0);
+    assert.equal(capture(draws.slice(0,4),camera).length,52);
+    assert.equal(capture(draws,camera),null);
+    pair[1].object.position.y=4;pair[1].object.updateMatrixWorld();
+    assert.equal(capture(pair,camera),null);
+    pair[1].object.position.set(36,0,0);pair[1].object.updateMatrixWorld();
+    assert.equal(capture(pair,camera),null);
+  }finally{gpu.dispose();}
+});
+
 test('rotating Studio support matches all submitted vertices across complete and partial blocks',()=>{
   const mesh=new THREE.TorusKnotGeometry(.8,.2,32,7);
   for(const geometry of [mesh,mesh.toNonIndexed()]){

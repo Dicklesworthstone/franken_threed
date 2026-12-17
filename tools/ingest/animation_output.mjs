@@ -277,7 +277,7 @@ fn contact_slope(p:vec2i, axis:vec2i, last:vec2i, z:f32) -> f32 {
   if(left && right && abs((a-z)-(z-b))<=2.0/16777216.0){return (a-b)*0.5;}
   return select(z-b,a-z,left && (!right || abs(a-z)<abs(b-z)));
 }
-fn contact_gather(p:vec2i,z:f32) -> vec3f {
+fn contact_gather(p:vec2i,z:f32,view_normal:ptr<function,vec3f>) -> vec3f {
   let extent=vec2i(textureDimensions(contact_z));
   let h=f32(extent.y);
   let focal=h*abs(info.contact.x);
@@ -289,6 +289,7 @@ fn contact_gather(p:vec2i,z:f32) -> vec3f {
   let axis=vec2f(aspect,1.0);
   let ray=(vec2f(p)+0.5-(0.5+info.lens.yz)*vec2f(extent))/(focal*axis);
   let normal=normalize(vec3f(-g*axis,1.0-dot(g*axis,ray)));
+  *view_normal=normal*vec3f(1,-1,1);
   // Work in projected pixel units at the receiver. The radius tracks lens
   // magnification without assuming a particular world unit or near plane.
   let radius=clamp(0.105*focal,4.0,max(4.0,0.13*h));
@@ -332,6 +333,13 @@ fn contact_gather(p:vec2i,z:f32) -> vec3f {
   // Return some intercepted radiance in the neighbour's hue.
   return vec3f(blocked)-0.58*returned;
 }
+fn studio_shadow(local:vec2f,lift:f32) -> f32 {
+  let soft=(local-vec2f(0.4,-0.24)*(1.0+lift))/(1.0+0.55*lift);
+  let r2=dot(local,local);
+  let close=exp2(-5.0*lift);
+  return (1.0-0.74*exp2(-0.89*dot(soft,soft)-1.5*lift))*
+    (1.0-0.86*close*exp2(-2.6*r2))*(1.0-0.77*close*exp2(-12.0*r2));
+}
 // Intersect the camera ray with the support plane. Only clear samples ever
 // get a sweep. Reflections borrow visible linear HDR color before lens flare.
 fn studio_sweep(p:vec2i,color:vec3f) -> vec3f {
@@ -357,22 +365,46 @@ fn studio_sweep(p:vec2i,color:vec3f) -> vec3f {
   let uv=vec2f(dot(delta,x),dot(delta,z));
   let d2=dot(uv,uv);
   if(d2>=64.0){return wall;}
-  let aspect=info.surface[2].w;
-  let local=uv*vec2f(1.0/aspect,aspect);
-  let soft=local-vec2f(0.4,-0.24);
   let key=uv+vec2f(1.1,-0.4);
   let radiance=color+neutral;
   let sweep=mix(wall,radiance*(0.78+1.3*exp2(-0.17*dot(key,key))),1.0-smoothstep(4.0,64.0,d2));
-  let r2=dot(local,local);
-  let shade=(1.0-0.74*exp2(-0.89*dot(soft,soft)))*(1.0-0.86*exp2(-2.6*r2))*(1.0-0.77*exp2(-12.0*r2));
+  var shade=1.0;
+  var distance2=d2;
+  var center_z=c.z;
+  var inverse_radius=1.0;
+  var base_box=vec4f(0);
+  var separation=1e8;
+  if(info.contact.w < -1.0){
+    // Accumulate contact from every base. Trace only one reflection cone
+    // at the local scale and depth of the closest projected footprint.
+    distance2=1e8;
+    for(var i=0u;i<u32(-info.contact.w);i++){
+      let part=info.supports[i][0];
+      let local=(uv-part.xy)*part.zw;
+      let r2=dot(local,local);
+      shade*=studio_shadow(local,info.lifts[i]);
+      if(r2<distance2){
+        separation=distance2;
+        distance2=r2;
+        base_box=part;
+        center_z=c.z+dot(part.xy,vec2f(x.z,z.z));
+        inverse_radius=sqrt(part.z*part.w);
+      }else{
+        separation=min(separation,r2);
+      }
+    }
+  }else{
+    let aspect=info.surface[2].w;
+    shade=studio_shadow(uv*vec2f(1.0/aspect,aspect),0.0);
+  }
   let floor_rgb=sweep*shade;
-  if(d2>12.0){return floor_rgb;}
+  if(distance2>12.0 || center_z>=0.0){return floor_rgb;}
   // The near surface can hide the underside. Limit the parallax correction
   // to the footprint instead of cutting a hole in the reflection there.
   let reflected=reflect(ray,up);
   if(reflected.z>=-0.12){return floor_rgb;}
-  let span=(-c.z-t)/(-reflected.z);
-  if(span < -1.35){return floor_rgb;}
+  let span=(-center_z-t)/(-reflected.z);
+  if(span*inverse_radius < -1.35){return floor_rgb;}
   let first=t*ray+span*reflected;
   let projected=origin+scale*first.xy/(-first.z);
   let depth=textureLoad(contact_z,vec2i(clamp(projected*extent,vec2f(0),extent-1.0)),0);
@@ -380,15 +412,16 @@ fn studio_sweep(p:vec2i,color:vec3f) -> vec3f {
   if(depth>0.0&&depth<1.0){
     let inverse=select(1.0-depth,depth,info.contact.x<0.0)+info.contact.y;
     let surface=(info.surface[0].w/inverse-t)/(-reflected.z);
-    reach=mix(span,surface,0.55*smoothstep(0.0,0.7,surface)*(1.0-smoothstep(1.0,1.5,abs(surface-span))));
+    reach=mix(span,surface,0.55*smoothstep(0.0,0.7,surface*inverse_radius)*(1.0-smoothstep(1.0,1.5,abs(surface-span)*inverse_radius)));
   }
   let hit=t*ray+reach*reflected;
   if(hit.z>=0.0){return floor_rgb;}
   let sample_px=(origin+scale*hit.xy/(-hit.z))*extent;
-  let height=max(0.0,reach*slope);
-  let fade=(1.0-smoothstep(2.0,12.0,d2))*smoothstep(-1.25,0.0,span);
+  let height=max(0.0,reach*slope)*inverse_radius;
+  let fade=(1.0-smoothstep(2.0,12.0,distance2))*smoothstep(-1.25,0.0,span*inverse_radius)*
+           smoothstep(0.0,1.2,separation-distance2);
   let strength=0.26*exp2(-height*4.6);
-  let blur=0.85+extent.y*abs(scale.y)*min(0.19,0.16*height)/(-hit.z);
+  let blur=0.85+extent.y*abs(scale.y)*min(0.19,0.16*height)/(-hit.z*inverse_radius);
   var mirror=vec3f(0);
   var tap=vec2f(0.0,1.0);
   for(var i=0;i<8;i++){
@@ -401,14 +434,120 @@ fn studio_sweep(p:vec2i,color:vec3f) -> vec3f {
         // where the donor is close in 3D, even on thin feet and ledges.
         let donor_depth=info.surface[0].w/(select(1.0-d,d,info.contact.x<0.0)+info.contact.y);
         let donor_ray=vec3f(((vec2f(q)+0.5)/extent-origin)/scale,-1.0);
-        let gap=donor_ray*donor_depth-ray*t;
+        let point=donor_ray*donor_depth;
+        let gap=(point-ray*t)*inverse_radius;
         let contact=1.0/(1.0+42.0*dot(gap,gap));
-        mirror+=mix(strength*(min(rgb,3.0*radiance+0.2)-floor_rgb),-0.78*floor_rgb,contact);
+        // Another object may cover the reflected silhouette. A sample from
+        // outside this footprint would paint its color onto the wrong floor.
+        let donor_uv=vec2f(dot(point-c,x),dot(point-c,z));
+        let offset=abs((donor_uv-base_box.xy)*base_box.zw);
+        let inside=1.0-smoothstep(0.98,1.04,max(offset.x,offset.y));
+        mirror+=inside*mix(strength*(min(rgb,3.0*radiance+0.2)-floor_rgb),-0.78*floor_rgb,contact);
       }
     }
     tap=mat2x2f(-0.73737,0.67549,-0.67549,-0.73737)*tap;
   }
   return floor_rgb+mirror*(fade/8.0);
+}
+// Borrow a nearby subject's visible HDR silhouette for polished metal.
+// Rotate the reflected ray's transverse offset into the donor's camera
+// plane. A side-on reflection would otherwise collapse to a thin line.
+fn studio_surface(p:vec2i,inv:f32,normal:vec3f,color:vec3f) -> vec3f {
+  let extent=vec2f(textureDimensions(contact_z));
+  let scale=vec2f(info.lens.x,-abs(info.contact.x));
+  let origin=0.5+info.lens.yz;
+  let ray=vec3f(((vec2f(p)+0.5)/extent-origin)/scale,-1.0);
+  let point=ray*(info.surface[0].w/inv);
+  let c=info.surface[0].xyz;
+  let up=info.surface[1].xyz;
+  let x=info.surface[2].xyz;
+  let axes=mat3x3f(x,up,cross(x,up));
+  let local=(point-c)*axes;
+  var finish=vec3f(0);
+  var receiver=-1;
+  var inv_size=vec3f(0);
+  var radial=vec3f(0);
+  for(var i=0u;i<u32(-info.contact.w);i++){
+    let box=info.supports[i][0];
+    let material=info.supports[i][1];
+    let bottom=info.lifts[i]*inverseSqrt(box.z*box.w);
+    if(all(abs(local.xz-box.xy)*box.zw<=vec2f(1.003)) &&
+       abs(local.y-bottom-0.5*material.w)<=0.502*material.w){
+      if(receiver>=0){return color;}
+      finish=material.rgb;
+      receiver=i32(i);
+      inv_size=vec3f(box.z,2.0/material.w,box.w);
+      radial=(local-vec3f(box.x,bottom+0.5*material.w,box.y))*inv_size;
+    }
+  }
+  if(receiver<0){return color;}
+  // The virtual floor masks the bright studio cards at the underside.
+  let height=max(0.0,local.y)*sqrt(inv_size.x*inv_size.z);
+  let base=color*(1.0-0.85*exp2(-7.0*height)*smoothstep(-0.18,0.92,-dot(normal,up)));
+  if(all(finish==vec3f(0))){return base;}
+  // A one-pixel depth difference can move a reflected highlight by many
+  // texels. Average across a wider baseline only on the same smooth face.
+  let last=vec2i(extent)-1;
+  var n=normal;
+  if(all(p>=vec2i(3)) && all(p+3<=last)){
+    let dx=vec2i(3,0);
+    let dy=vec2i(0,3);
+    let g=scale*extent*sign(info.contact.x)/(6.0*inv)*vec2f(
+      textureLoad(contact_z,p-dx,0)-textureLoad(contact_z,p+dx,0),
+      textureLoad(contact_z,p-dy,0)-textureLoad(contact_z,p+dy,0));
+    let broad=normalize(vec3f(-g,1.0-dot(g,ray.xy)));
+    n=normalize(mix(normal,broad,smoothstep(0.976,0.998,dot(normal,broad))));
+  }
+  // On a smooth ellipsoid use its continuous normal where both depth and
+  // slope agree. Retain geometric normals on flat faces and silhouettes.
+  if(abs(dot(radial,radial)-1.0)<0.04){
+    let curved=normalize(axes*(radial*inv_size));
+    let fit=1.0-smoothstep(0.012,0.04,abs(dot(radial,radial)-1.0));
+    n=normalize(mix(n,curved,fit*smoothstep(0.98,0.997,dot(curved,n))));
+  }
+  let reflected=reflect(normalize(ray),n);
+  let gloss=max(finish.x,max(finish.y,finish.z));
+  var closest=1e6;
+  var bounce=vec3f(0);
+  var weight=0.0;
+  for(var i=0u;i<u32(-info.contact.w);i++){
+    if(i32(i)==receiver){continue;}
+    let box=info.supports[i][0];
+    let material=info.supports[i][1];
+    let half_size=vec3f(1.0/box.z,0.5*material.w,1.0/box.w);
+    let middle=vec3f(box.x,half_size.y+info.lifts[i]*sqrt(half_size.x*half_size.z),box.y);
+    let center=c+axes*middle;
+    let travel=dot(center-point,reflected);
+    if(travel<=0.0 || travel>=closest || center.z>=0.0){continue;}
+    let delta=point+travel*reflected-center;
+    if(dot(delta,delta)>dot(half_size,half_size)){continue;}
+    let incident=normalize(center);
+    let denom=1.0+dot(incident,reflected);
+    if(denom<0.12){continue;}
+    let sample_pos=center+delta-(incident+reflected)*(dot(delta,incident)/denom);
+    if(sample_pos.z>=0.0){continue;}
+    let px=(origin+scale*sample_pos.xy/(-sample_pos.z))*extent;
+    let width=1.0+min(extent.y*0.035,extent.y*abs(scale.y)*travel*(0.005+0.043*(1.0-gloss))/(-sample_pos.z));
+    let taps=array<vec2f,5>(vec2f(0),vec2f(.81,.36),vec2f(-.81,-.36),vec2f(.36,-.81),vec2f(-.36,.81));
+    var total=vec3f(0);
+    var hits=0.0;
+    for(var j=0u;j<5u;j++){
+      let q=vec2i(floor(px+width*taps[j]));
+      if(any(q<vec2i(0)) || any(q>last)){continue;}
+      let d=textureLoad(contact_z,q,0);
+      if(d<=0.0 || d>=1.0){continue;}
+      let depth=info.surface[0].w/(select(1.0-d,d,info.contact.x<0.0)+info.contact.y);
+      let donor=vec3f(((vec2f(q)+0.5)/extent-origin)/scale,-1.0)*depth;
+      if(any(abs((donor-c)*axes-middle)>half_size*1.003)){continue;}
+      total+=textureLoad(source,q,0).rgb;
+      hits+=1.0;
+    }
+    if(hits==0.0){continue;}
+    closest=travel;
+    bounce=total/hits;
+    weight=0.2*hits*smoothstep(0.12,0.35,denom);
+  }
+  return base*(1.0-weight*gloss)+weight*finish*bounce;
 }
 fn contact_light(p:vec2i,color:vec3f,alpha:f32) -> vec3f {
   if(info.contact.x==0.0){return color;}
@@ -422,7 +561,8 @@ fn contact_light(p:vec2i,color:vec3f,alpha:f32) -> vec3f {
     if(pool.w>inv && all(abs(pool.xy)<=vec2f(pool.z))){valid=false;}
   }
   var blocked=vec3f(0);
-  if(valid){blocked=contact_gather(p,z);}
+  var view_normal=vec3f(0);
+  if(valid){blocked=contact_gather(p,z,&view_normal);}
   // Share estimates between adjacent lanes of the raster quad. Weight
   // against relative depth as in a bilateral upsample, so sky and distant
   // silhouettes cannot contaminate a surface. Derivatives stay uniform.
@@ -450,7 +590,11 @@ fn contact_light(p:vec2i,color:vec3f,alpha:f32) -> vec3f {
   // Protect self-luminous pixels and keep lens glare outside the AO.
   let peak=max(color.r,max(color.g,color.b));
   let occlusion=clamp(1.0-exp2(-0.82*filtered),vec3f(0),vec3f(0.82));
-  return color*(1.0-occlusion/(1.0+0.25*peak*peak));
+  var lit=color;
+  if(info.contact.w < -1.0){
+    lit=studio_surface(p,inv,view_normal,color);
+  }
+  return lit*(1.0-occlusion/(1.0+0.25*peak*peak));
 }
 `;
 }
@@ -626,8 +770,7 @@ fn f3d_sdr_shoulder(input_rgb: vec3f) -> vec3f {
         "output_alpha: u32 }",
         "output_alpha: u32" + (outputColorMatrix ? ", output_matrix: mat3x3<f32>" : "") +
           (contactSamples || sensorGlare ? ", contact: vec4f, lens: vec4f" : "") +
-          (contactSamples ? ", surface: mat3x4f" : "") +
-          (contactSamples === 4 ? ", sweep_clear: vec4f" : "") + " }",
+          (contactSamples ? ", surface: mat3x4f, sweep_clear: vec4f, lifts: vec4f, supports: array<mat2x4f,4>" : "") + " }",
       )
       .replace("// OUTPUT_GAMUT", outputColorMatrix ? "color=info.output_matrix*color;" : "")
       .replace("// OUTPUT_TRANSFER", transferChunk)
@@ -695,7 +838,8 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
     fail("OPTIONS", "localExposure must be boolean");
   const outputColorMatrix = animationOutputColorMatrix(options.outputColorMatrix);
   const contactOffset = outputColorMatrix ? 64 : 16;
-  const parameterBytes = contactOffset + (contactSamples === 4 ? 96 : contactSamples ? 80 : glareAtlas ? 32 : 0);
+  // Contact + lens, shared plane, clear, lifts and four pairs of support rows.
+  const parameterBytes = contactOffset + (contactSamples ? 15*16 : glareAtlas ? 32 : 0);
   if (options.sourceOutput !== undefined && typeof options.sourceOutput !== 'boolean')
     fail("OPTIONS", "sourceOutput must be boolean");
   if (
@@ -996,14 +1140,21 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
               data.setFloat32(contactOffset+16+i*4,lens,true);
             }
             // Water and a plain studio clear share the plane payload.
-            // Only a multisampled sweep also needs the clear color.
+            // Negative counts select one through four studio supports.
             const surface=frame.contactWater??frame.contactGround;
             if(contactSamples && surface && projection[2]>0){
-              if(!(surface instanceof Float32Array && surface.length===(frame.contactWater?12:16) && surface.every(Number.isFinite)))
+              const water=Boolean(frame.contactWater);
+              const count=surface.length===16?1:(surface.length-20)/8;
+              const validLength=water?surface.length===12:
+                surface.length===16 || (Number.isInteger(count)&&count>=2&&count<=4);
+              if(!(surface instanceof Float32Array && validLength && surface.every(Number.isFinite)))
                 fail("OPTIONS","Invalid surface contact projection");
-              data.setFloat32(contactOffset+12,frame.contactWater?1:-1,true);
-              const n=contactSamples===4?surface.length:12;
-              for(let i=0;i<n;i++)data.setFloat32(contactOffset+32+i*4,surface[i],true);
+              for(let i=20;i<surface.length;i+=8){
+                if(surface[i+2]<=0 || surface[i+3]<=0 || surface[i+7]<=0)
+                  fail("OPTIONS","Invalid studio support dimensions");
+              }
+              data.setFloat32(contactOffset+12,water?1:-count,true);
+              for(let i=0;i<surface.length;i++)data.setFloat32(contactOffset+32+i*4,surface[i],true);
             }
           }
         }

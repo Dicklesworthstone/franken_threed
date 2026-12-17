@@ -71,10 +71,10 @@ test('forward contact light rejects depth breaks and transparent donors and trac
       }
       const input=device.createTexture({size,format:'rgba8unorm',usage:6});
       const target=device.createTexture({size,format:'rgba8unorm',usage:17});
-      const info=device.createBuffer({size:112,usage:72});
+      const info=device.createBuffer({size:256,usage:72});
       const read=device.createBuffer({size:1024*128,usage:9});
       device.queue.writeTexture({texture:input},pixels,{bytesPerRow:1024},size);
-      const values=[],edges=[];
+      const values=[],edges=[],pairs=[];
       for(const count of [1,4]){
         const depth=device.createTexture({size,sampleCount:count,format:'depth32float',usage:20});
         const module=device.createShaderModule({code:codes[count===1?0:1]});
@@ -92,28 +92,43 @@ test('forward contact light rejects depth breaks and transparent donors and trac
             // each axis. A one-sided slope repeatedly sees flat terraces.
             'if(x>=36 && x<68){z=1.0-(256.0-floor((x+floor(p.y))*0.375))/16777216.0;} '+
             'if((x>=96 && x<128) || x>=224){z-=0.015625;} if(x>=160 && x<192){z-=0.375;} '+
+            (sign===1?'return z;}':'return 1.0-z;}')+
+            // At (176,64) the polished plane reflects to the left, towards
+            // the red object at (112,64). Only clear depth below the pair.
+            '@fragment fn pair(@builtin(position) p:vec4f)->@builtin(frag_depth) f32 {'+
+            'var z=1.0; if(p.y<80 && p.x>=96 && p.x<128){z=.98;} '+
+            'if(p.y<80 && p.x>=160 && p.x<192){z=.98-.02*(p.x-176.5)/128.0;} '+
             (sign===1?'return z;}':'return 1.0-z;}')});
-          const fill=await device.createRenderPipelineAsync({layout:'auto',vertex:{module,entryPoint:'vertex_main'},
-            fragment:{module:fragment,entryPoint:'scene',targets:[]},multisample:{count},
+          const depthPass=entryPoint=>device.createRenderPipelineAsync({layout:'auto',vertex:{module,entryPoint:'vertex_main'},
+            fragment:{module:fragment,entryPoint,targets:[]},multisample:{count},
             depthStencil:{format:'depth32float',depthWriteEnabled:true,depthCompare:'always'}});
+          const fill=await depthPass('scene'),pair=await depthPass('pair');
           // No pool, covering water, water behind the wall, water off to one side.
           const cases=[[0,0,0],[1,.6,0],[1,.4,0],[1,.6,2]];
           if(count===4)cases.push([-1,0,0]);
+          // Polished, rough, then the red donor outside its declared bounds.
+          cases.push([-2,1,-1.25],[-2,0,-1.25],[-2,1,4]);
           for(const [active,depthScale,offset] of cases){
-            device.queue.writeBuffer(info,0,new Float32Array(active<0?
+            device.queue.writeBuffer(info,0,new Float32Array(active===-2?
+              [1,0,0,0,sign,0,0,-2,.5,48.5/256,0,0,-1.25,-1,-5,.1,0,1,0,2,1,0,0,1,
+               160/255,160/255,160/255,1,0,0,0,0,1.25,0,1,1,depthScale,depthScale,depthScale,2,offset,0,1,1,0,0,0,2]:
+              active<0?
               [1,0,0,0,sign,0,0,-1,.5,0,0,0,0,-1,-8,.1,0,1,0,2,1,0,0,1,160/255,160/255,160/255,1]:
               [1,0,0,0,sign,0,0,active,0.5,0.125,-0.25,0,
               1,0,0,0,0,1,0,0,offset,0,-1,-depthScale]));
             const enc=device.createCommandEncoder();
             const pre=enc.beginRenderPass({colorAttachments:[],depthStencilAttachment:{
               view:depth.createView(),depthLoadOp:'clear',depthClearValue:sign===1?1:0,depthStoreOp:'store'}});
-            pre.setPipeline(fill);pre.draw(3);pre.end();
+            pre.setPipeline(active===-2?pair:fill);pre.draw(3);pre.end();
             const pass=enc.beginRenderPass({colorAttachments:[{view:target.createView(),loadOp:'clear',storeOp:'store'}]});
             pass.setPipeline(pipeline);pass.setBindGroup(0,group);pass.draw(3);pass.end();
             enc.copyTextureToBuffer({texture:target},{buffer:read,bytesPerRow:1024},size);
             device.queue.submit([enc.finish()]);await read.mapAsync(1);
             const data=new Uint8Array(read.getMappedRange());
-            if(active<0)edges.push([data[0],data[4],data[8]]);
+            if(active===-2){
+              const rgb=(x,y)=>Array.from(data.slice((256*y+x)*4,(256*y+x)*4+3));
+              pairs.push([rgb(176,64),rgb(112,90)[1],rgb(144,90)[1],rgb(176,90)[1]]);
+            }else if(active<0)edges.push([data[0],data[4],data[8]]);
             else values.push([20,92,94,158,222,224,52].map(x=>[0,1,2,3].map(c=>{
               let sum=0;for(let y=16;y<112;y++)sum+=data[4*(256*y+x)+c];
               return sum/96;
@@ -124,10 +139,18 @@ test('forward contact light rejects depth breaks and transparent donors and trac
         depth.destroy();
       }
       for(const resource of [input,target,info,read])resource.destroy();
-      return {values,edges};
+      return {values,edges,pairs};
     }`,codes);
     assert.equal(gpu.ok,true,JSON.stringify(gpu));
-    const {values,edges}=gpu.result;
+    const {values,edges,pairs}=gpu.result;
+    assert.equal(pairs.length,12);
+    for(let i=0;i<pairs.length;i+=3){
+      const [[red,green,blue],left,gap,right]=pairs[i];
+      assert.ok(red>230 && green<15 && blue<15,JSON.stringify(pairs[i]));
+      assert.ok(gap>left+30 && gap>right+30,JSON.stringify(pairs[i]));
+      assert.deepEqual(pairs[i+1][0],[160,160,160]);
+      assert.deepEqual(pairs[i+2][0],pairs[i+1][0]);
+    }
     assert.equal(edges.length,2);
     for(const [a,b,clear] of edges){
       assert.ok(clear>0 && clear<120);
@@ -266,7 +289,7 @@ test('forward glare spreads a bounded HDR source without coloring transparent ed
       const size=[512,288],input=device.createTexture({size,format:'rgba16float',usage:6});
       const depth=device.createTexture({size,format:'depth24plus',usage:4});
       const target=device.createTexture({size,format:'rgba8unorm',usage:17});
-      const params=device.createBuffer({size:96,usage:72});
+      const params=device.createBuffer({size:256,usage:72});
       const read=device.createBuffer({size:2064,usage:9});
       const bind=pipeline=>device.createBindGroup({layout:pipeline.getBindGroupLayout(0),entries:[
         {binding:0,resource:input.createView()},{binding:1,resource:{buffer:params}},

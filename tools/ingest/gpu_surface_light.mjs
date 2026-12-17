@@ -3112,28 +3112,18 @@ export function isRoomProp(o){
     !o.geometry.isInstancedBufferGeometry;
 }
 
-// A compact object on an opaque clear can receive a virtual studio sweep in
-// the output pass. Work from the draws that survived projection. Never call
+// A compact arrangement on an opaque clear can receive a virtual studio sweep
+// in the output pass. Work from the draws that survived projection. Never call
 // computeBoundingBox on a borrowed geometry or visit the scene a second time.
 export function createStudioFootprint(){
   const bounds=new WeakMap();
   return function footprint(draws,camera,clear=[0,0,0,1]){
     if(!draws.length || draws.length>64 || !camera.isPerspectiveCamera || camera.isArrayCamera)return null;
     let x0=Infinity,y0=Infinity,z0=Infinity,x1=-Infinity,y1=-Infinity,z1=-Infinity;
-    let vertices=0,corners=0,lit=false,assembly=null;
+    let vertices=0,corners=0,lit=false;
+    const assemblies=draws.length>1?new Map():null;
     for(const {object,studioShape:g,material:m,group} of draws){
       if(!g?.positionBounds || group || !isRoomProp(object) || m.alphaHash || !m.depthWrite || !m.depthTest || !m.colorWrite)return null;
-      // Multiple mesh parts may share a glTF root. Independent subjects
-      // must not cast one shadow into the empty space between them.
-      if(draws.length>1){
-        let root=object,depth=0;
-        while(root.parent&&!root.parent.isScene){
-          if(++depth>32)return null;
-          root=root.parent;
-        }
-        if(assembly&&root!==assembly)return null;
-        assembly=root;
-      }
       lit ||= m.isMeshStandardMaterial || m.isMeshPhongMaterial || m.isMeshLambertMaterial;
       const count=g.indexBuffer?g.indexCount:g.vertexCount;
       if(g.primaryRevision===undefined || g.drawRange.first || g.drawRange.count!==count || count%3)return null;
@@ -3157,11 +3147,43 @@ export function createStudioFootprint(){
       const z=e[2]*b.x+e[6]*b.y+e[10]*b.z+e[14],dz=Math.abs(e[2])*b.dx+Math.abs(e[6])*b.dy+Math.abs(e[10])*b.dz;
       // A broad horizontal slab or plane supplies its own ground.
       if(b.top-b.bottom<.12*Math.max(dx,dz) && Math.min(dx,dz)>.2*Math.max(dx,dz))return null;
+      // Parts of one glTF root share a contact patch. Separate objects
+      // get independent patches so the gaps between them stay lit.
+      if(assemblies){
+        let root=object,depth=0;
+        while(root.parent&&!root.parent.isScene){
+          if(++depth>32)return null;
+          root=root.parent;
+        }
+        let part=assemblies.get(root);
+        if(!part){
+          if(assemblies.size===4)return null;
+          part={l:Infinity,d:Infinity,n:Infinity,r:-Infinity,u:-Infinity,f:-Infinity,material:m};
+          assemblies.set(root,part);
+        }
+        if(part.material!==m)part.material=null;
+        part.l=Math.min(part.l,x-dx);part.r=Math.max(part.r,x+dx);
+        part.d=Math.min(part.d,b.bottom+e[13]);part.u=Math.max(part.u,b.top+e[13]);
+        part.n=Math.min(part.n,z-dz);part.f=Math.max(part.f,z+dz);
+      }
       x0=Math.min(x0,x-dx);x1=Math.max(x1,x+dx);
       y0=Math.min(y0,b.bottom+e[13]);y1=Math.max(y1,b.top+e[13]);
       z0=Math.min(z0,z-dz);z1=Math.max(z1,z+dz);
     }
-    const rx=(x1-x0)*.5,rz=(z1-z0)*.5,h=y1-y0,r=Math.sqrt(rx*rz);
+    const rx=(x1-x0)*.5,rz=(z1-z0)*.5,h=y1-y0;
+    const count=assemblies?.size??1;
+    let r=Math.sqrt(rx*rz);
+    if(count>1){
+      r=0;
+      for(const part of assemblies.values()){
+        const a=(part.r-part.l)*.5,b=(part.f-part.n)*.5,s=Math.sqrt(a*b);
+        if(!(s>0 && part.u-part.d>.4*s && part.u-part.d<12*s && a<5*b && b<5*a))return null;
+        r=Math.max(r,s);
+      }
+      // Avoid inferring a tabletop across a landscape or a vertical stack.
+      if(Math.max(rx,rz)>5*r)return null;
+      r=Math.max(r,.36*Math.max(rx,rz));
+    }
     if(!lit || !(r>0 && h>.4*r && h<12*r && rx<5*rz && rz<5*rx))return null;
     const e=camera.matrixWorld.elements,x=(x0+x1)*.5-e[12],y=y0-e[13],z=(z0+z1)*.5-e[14];
     const depth=-(e[8]*x+e[9]*y+e[10]*z);
@@ -3169,9 +3191,40 @@ export function createStudioFootprint(){
     if(!(depth>1.25*r && -y>.08*r && -y<depth*.92 && depth<40*r))return null;
     // Plane center in view space, world up and world X. Express distances
     // in footprint radii so centimeter and meter assets look alike.
-    const rows=new Float32Array([(e[0]*x+e[1]*y+e[2]*z)/r,(e[4]*x+e[5]*y+e[6]*z)/r,-depth/r,
+    const plane=[(e[0]*x+e[1]*y+e[2]*z)/r,(e[4]*x+e[5]*y+e[6]*z)/r,-depth/r,
       camera.near/(1-camera.near/camera.far)/r,e[1],e[5],e[9],h/r,e[0],e[4],e[8],rx/r,
-      clear[0],clear[1],clear[2],1]);
+      clear[0],clear[1],clear[2],1];
+    // An arrangement adds four lifts, then two vec4 rows per assembly.
+    // Store offsets and inverse extents in the same units as the plane.
+    const rows=count>1?new Float32Array(20+8*count):new Float32Array(plane);
+    if(count>1){
+      rows.set(plane);
+      let i=0;
+      for(const part of assemblies.values()){
+        const ox=(part.l-x0+part.r-x1)*.5/r,oz=(part.n-z0+part.f-z1)*.5/r;
+        const sx=2*r/(part.r-part.l),sz=2*r/(part.f-part.n);
+        const lift=(part.d-y0)*Math.sqrt(sx*sz)/r;
+        if(lift>1.25 || sx*sz>100)return null;
+        for(let j=20;j<20+8*i;j+=8){
+          if(Math.hypot(rows[j]-ox,rows[j+1]-oz)<.1)return null;
+        }
+        rows[16+i]=lift;
+        const j=20+8*i;
+        rows[j]=ox;rows[j+1]=oz;rows[j+2]=sx;rows[j+3]=sz;
+        rows[j+7]=(part.u-part.d)/r;
+        i++;
+        // The resolved color has no material ID. Allow polished receivers
+        // only when the entire assembly has one known, uniform metal finish.
+        const m=part.material;
+        if(m?.isMeshStandardMaterial && m.metalness>.6 && m.roughness<.38 &&
+           !m.map && !m.metalnessMap && !m.roughnessMap && !m.normalMap && !m.vertexColors &&
+           !m.emissiveMap && m.emissive && !m.emissive.r && !m.emissive.g && !m.emissive.b && !m.clearcoat){
+          const gloss=Math.min(.94,3*(.38-m.roughness))*Math.min(1,m.metalness)/
+            Math.max(1,m.color.r,m.color.g,m.color.b);
+          rows[j+4]=gloss*m.color.r;rows[j+5]=gloss*m.color.g;rows[j+6]=gloss*m.color.b;
+        }
+      }
+    }
     return rows.every(Number.isFinite)?rows:null;
   };
 }

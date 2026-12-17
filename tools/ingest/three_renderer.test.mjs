@@ -1466,6 +1466,14 @@ test('forward Studio only grounds opaque model views without an authored floor',
       scene.background=new TC.Color(.125,.25,.5);
       assert.equal(await draw(),!alpha);
       if(!alpha)assert.deepEqual([...renderer._dispatcher.entry(scene).bridge.lastRenderMetadata.contactGround.slice(12)],[.125,.25,.5,1]);
+      const neighbor=new TC.Mesh(mesh.geometry,mesh.material);
+      neighbor.position.x=2.25;
+      scene.add(neighbor);
+      assert.equal(await draw(),!alpha);
+      if(!alpha)assert.equal(renderer._dispatcher.entry(scene).bridge.lastRenderMetadata.contactGround.length,36);
+      scene.add(floor);
+      assert.equal(await draw(),false);
+      scene.remove(floor,neighbor);
       scene.background=null;
     } finally { renderer.dispose(); }
   }

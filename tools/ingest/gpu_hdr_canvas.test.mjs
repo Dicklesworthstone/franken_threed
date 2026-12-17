@@ -269,7 +269,7 @@ for(const sampleCount of [1,4]) test(`automatic forward output samples ${sampleC
   owner.render({camera});
   assert.equal(owner.diagnostics.renderer.contactActive,true);
   const packet=f.calls.writes.at(-1).bytes;
-  const size=sampleCount===4?84:68;
+  const size=240-12; // from contact.w through the fourth support
   const tail=new Float32Array(packet.buffer,packet.byteOffset+packet.byteLength-size,17);
   assert.deepEqual([...tail],[1,.5,.125,.25,0,...contactWater]);
   assert.equal(owner.diagnostics.renderer.studioSweep,false);
@@ -289,8 +289,15 @@ for(const sampleCount of [1,4]) test(`automatic forward output samples ${sampleC
   owner.render({camera});
   assert.equal(owner.diagnostics.renderer.studioSweep,true);
   const ground=f.calls.writes.at(-1).bytes;
-  assert.deepEqual([...new Float32Array(ground.buffer,ground.byteOffset+ground.byteLength-size,size/4)],
-    [-1,.5,.125,.25,0,...contactGround.slice(0,sampleCount===4?16:12)]);
+  assert.deepEqual([...new Float32Array(ground.buffer,ground.byteOffset+ground.byteLength-size,21)],
+    [-1,.5,.125,.25,0,...contactGround]);
+  const pair=new Float32Array([...contactGround,0,.4,0,0,-1,0,1,1,.9,.8,.7,2,1,0,1,1,0,0,0,2]);
+  f.source.bridge.lastRenderMetadata={contactGround:pair};
+  owner.render({camera});
+  const multi=f.calls.writes.at(-1).bytes;
+  const payload=new Float32Array(multi.buffer,multi.byteOffset+multi.byteLength-size,size/4);
+  assert.deepEqual([...payload.slice(0,41)],[-2,.5,.125,.25,0,...pair]);
+  assert.ok(payload.slice(41).every(x=>x===0));
   owner.render({camera:{isOrthographicCamera:true}});
   const reset=f.calls.writes.at(-1).bytes;
   assert.ok(new Float32Array(reset.buffer,reset.byteOffset+reset.byteLength-size,size/4).every(x=>x===0));
