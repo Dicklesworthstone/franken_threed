@@ -290,7 +290,7 @@ fn resolve_source(i:u32) {
 
 function histogramTextureShader(compact, premultiplied, glare = false) {
   const coord = compact
-    ? 'vec2i((vec2f(gid.xy)+0.5)*vec2f(textureDimensions(hdr_color))/vec2f(f32(params.width),f32(params.height)))'
+    ? 'meter_pixel(gid.xy)'
     : 'vec2<i32>(gid.xy)';
   return /* wgsl */ `
 ${AUTO_EXPOSURE_PARAMS_WGSL}
@@ -302,6 +302,16 @@ ${meterLayout(glare)}
 
 var<workgroup> local_hist: array<atomic<u32>, 256>;
 ${glare ? glareExtraction : ''}
+${compact ? `
+// A fixed R2 sequence breaks lock with repeating window and lamp spacing.
+// No frame seed: a held view must meter identically after an exposure reset.
+fn meter_pixel(p:vec2u)->vec2i{
+  let size=textureDimensions(hdr_color);
+  let grid=vec2u(params.width,params.height);
+  let offset=fract(vec2f(0.5)+f32(p.y*grid.x+p.x)*vec2f(0.754877666,0.569840291));
+  let q=vec2u((vec2f(p)+offset)*vec2f(size)/vec2f(grid));
+  return vec2i(select(min(q,size-1u),p,grid==size));
+}` : ''}
 
 @compute @workgroup_size(16, 16, 1)
 fn main(

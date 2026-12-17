@@ -117,7 +117,10 @@ The default `forward-studio` path keeps the source resolution and MSAA
 request. It meters HDR scenes on the GPU, darkening the image when you face
 bright windows and recovering more slowly in shade. Other defaults include
 softbox reflections, fill and shadows. The exposure meter weights visible
-color by alpha. On full-frame perspective views with ordinary depth, the
+color by alpha. To avoid exposure pulses while panning past evenly spaced
+lights, the compact meter takes one sample at a fixed offset within each
+cell of a grid up to 256×144. The offsets vary across cells and stay fixed
+across frames. On full-frame perspective views with ordinary depth, the
 output shader samples nearby depth to shade creases and contact points.
 It skips translucent pixels and keeps the original 1× or 4× scene samples.
 
@@ -168,9 +171,11 @@ roughness. It skips animated skinning, instancing and transparent meshes.
 
 Rooms with at least two rectangular meshes and up to 32 faces can use
 progressive WebGPU lightmaps. The renderer traces up to five diffuse bounces,
-keeps skylight separate and lights uncharted objects from 64 probes. Six
-directional colors at each probe provide rough reflections. Each
-16×16 chart accumulates 128 to 768 samples per texel across rendered frames.
+keeps skylight separate and lights uncharted objects from a 12×8×12 grid.
+The outer probes sit closer to walls, floors and ceilings, with tighter
+spacing in narrow recesses. Six directional colors at each probe provide
+rough reflections. Charts share 65,536 texels according to surface area
+and accumulate 128 to 768 samples per texel across rendered frames.
 Camera movement preserves the bake. The strongest spotlight (or the strongest
 point light when no spotlight is present) samples 12 directions for one
 bounce. The visible part of the spotlight cone also scatters light.
@@ -183,6 +188,8 @@ windows and metal fittings and breaks up reflections on dark tile seams.
 With glazing and a directional light, a 256×256 field (512 KiB) caches
 where sunlight passes through the panes and stops at solid room surfaces.
 The shader samples it along the line of sight to form tinted light shafts.
+It skips steps outside the projected window bounds and keeps the original
+sample positions, jitter and blocker tests inside them.
 Camera and flashlight motion reuse this field. Opaque props can also
 interrupt the shafts and cast filtered shadows on the room. With a moving
 prop and a stationary group, the renderer caches the stationary depth and
@@ -254,7 +261,9 @@ waves and projects sunlight onto a 512×512 caustic texture. Opaque overhead
 panels covering most of the pool soften the wind ripples and water haze.
 Studio estimates coverage on a 5×5 grid over the water. From above, a
 perspective camera projects reflected props into a 512×512 view with a
-margin for ripples. Turning the camera refreshes this view. A moving prop
+margin for ripples. Turning the camera refreshes this view. Four reflection
+samples follow the projected footprint of the pixel at a single reflected
+height, with a two-texel limit on extra spread at grazing angles. A moving prop
 whose bounding sphere crosses the surface can leave a spreading wake.
 Slow or vertical motion sends out rings. Faster horizontal motion also
 sheds two angled crests with patches of foam. The last four impulses
@@ -263,6 +272,21 @@ bounding sphere and speed relative to the pool size, so an irregular hull
 can leave a wider wake than its outline suggests. Moving or resizing the
 pool clears the wake history. `waterFrames` counts caustic passes and
 `wakeCount` counts emitted ripples.
+
+Several changes draw on [Afterlight’s La Renverse](https://afterlight-piscine-des-ormes.openai.chatgpt.site/?start=renverse).
+Near an edge, a wake can wet the adjoining deck. The surface film dries
+over up to five seconds. Rough stone and recessed joints retain moisture
+for up to 18 seconds. Mineral traces fade into the distance. The renderer
+tracks 33 points per side and clears this history when the pool changes
+or the clock rewinds.
+
+With 893,976 spare bytes, a compute pass evaluates the wave slopes at
+193×193 points once per caustic update. The sun, window and submerged
+light passes reuse the slopes at their original focal depths. Under memory
+pressure each vertex evaluates the waves directly. Rounding between shader
+stages can shift individual caustic edges. Both paths use the same grid
+and two 512×512 RGBA16F layers.
+
 The bottom depth is estimated from the nearest horizontal panel beneath
 the center. Flat, intact Three.js grids up to 262,144 cells can share a
 single chart. Custom water shaders keep their own shading.
@@ -287,8 +311,9 @@ backgrounds keep the room solver’s sky approximation.
 
 From above the pool, Studio bends the view of submerged props as well as
 the tiled floor. A 512×512 RGBA16F view adds 2 MiB in water scenes and
-shares the mirror's depth attachment. It refreshes when the camera, lighting
-or captured props change. The waves displace that view without redrawing
+shares the mirror's depth attachment. It refreshes when the eye position,
+lighting, pool or captured props change. Pure turns and field-of-view changes
+reuse it. The waves displace that view without redrawing
 static geometry. `mirror.wetFrames` counts refreshes and `mirror.wetDraws`
 counts candidate draws in the current frame. A fully resolved view also
 excludes straight-view contact shadows behind the water. Thin railings can

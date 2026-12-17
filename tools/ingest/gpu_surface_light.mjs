@@ -12,7 +12,8 @@ const WATER_GRID=192, ATLAS=512, PROP_VERTICES=240000;
 const VIEW_WORDS=4+16; // eye and reflection view-projection
 const MIRROR_SCALE=0.92; // leave space around the frustum for wave displacement
 const STRIP=2*(WATER_GRID+1)+2;
-const WAKES=4;
+const WAVE_POINTS=(WATER_GRID+1)**2, WAVE_BYTES=WAVE_POINTS*24;
+const WAKES=4, RIM_BINS=32, SKIN_DRY=5, PORE_DRY=18;
 const BOX_LIMIT=8;
 const CONTACT=1536;
 const common = /* wgsl */ `
@@ -48,12 +49,15 @@ struct Room {
   waterLight: array<vec4f,ROOM_WET_CELLS>, // window irradiance and packed water entry
   gridMin: vec4f, gridStep: vec4f, // w = chart texel count, window lighting enabled
   sampling: vec4f, // floor Y, paths per batch, submerged emitters
+  sunRect: vec4f, // conservative min/max UV of transmitting panes
+  probeLo: vec4f, probeHi: vec4f, // second and penultimate centres in grid units
   charts: array<vec4u,ROOM_PANELS>, // width, height, first cell, reserved
   owners: array<u32,ROOM_BLOCKS>, // one panel per 64-thread bake group
   supportMap: array<u32,ROOM_SUPPORT_WORDS>, // two half-float heights per word
   optics: vec4f, // water chart + 1, time, moving shadow enabled, focal depth
   waves: array<vec4f,${WAKES}>, // water impulses, or inverse prop volume extent in dry rooms
   drift: array<vec2f,${WAKES}>, // horizontal velocities in the same coordinates per second
+  rim: array<vec2f,ROOM_RIM>, // dry times for the exposed film and porous substrate
   boxCount: vec4f, // x = count, y = incomplete refraction, z = submerged draws, w = pool shelter
   boxes: array<ContactBox,${BOX_LIMIT}>,
   exterior: array<vec4f,3>, // inverse rotation, w = encoding, intensity, replaces IBL
@@ -141,8 +145,24 @@ fn chart_coord(c:vec4u,uv:vec2f) -> vec2f {
 fn chart_index(c:vec4u,xy:vec2u) -> u32 {
   return c.z+xy.x+xy.y*c.x;
 }
+// Stretch the interior while retaining two centres near each boundary.
+// Interpolate linearly *between* centres, including the two breakpoints.
+const probe_size=vec3f(${NX},${NY},${NZ});
+fn probe_position(ijk:vec3f)->vec3f {
+  let a=room.probeLo.xyz;
+  let b=room.probeHi.xyz;
+  let mid=a+(ijk-1.0)*(b-a)/(probe_size-3.0);
+  let q=select(select(mid,a/3.0,ijk<vec3f(1)),probe_size-(probe_size-b)/3.0,ijk>probe_size-2.0);
+  return room.gridMin.xyz+q*room.gridStep.xyz;
+}
 fn probe_coord(x:vec3f) -> vec3f {
-  return clamp((x-room.gridMin.xyz)/room.gridStep.xyz-0.5,vec3f(0),vec3f(${NX},${NY},${NZ})-1.0001);
+  let q=(x-room.gridMin.xyz)/room.gridStep.xyz;
+  let a=room.probeLo.xyz;
+  let b=room.probeHi.xyz;
+  let mid=1.0+(q-a)*(probe_size-3.0)/(b-a);
+  let lo=q*1.5/a-0.5;
+  let hi=probe_size-0.5-(probe_size-q)*1.5/(probe_size-b);
+  return clamp(select(select(mid,lo,q<a),hi,q>b),vec3f(0),probe_size-1.0001);
 }
 fn probe_index(t:vec3f) -> u32 {
   return u32(t.x)+${NX}u*u32(t.y)+${SLICE}u*u32(t.z);
@@ -395,7 +415,7 @@ fn cell_position(idx:u32,end:u32) -> vec3f {
   if(idx>=end){
     let k=idx-end;
     let ijk=vec3f(f32(k%${NX}u),f32((k/${NX}u)%${NY}u),f32(k/${SLICE}u));
-    x=room.gridMin.xyz+(ijk+0.5)*room.gridStep.xyz;
+    x=probe_position(ijk);
   }else{
     let id=room.owners[idx/64u];
     let c=room.charts[id];
@@ -737,6 +757,18 @@ fn resolve_main(@builtin(global_invocation_id) gid:vec3u) {
 // Integrate in sun coordinates, stopping exactly at the shaded surface.
 // Stable per-ray jitter trades regularly spaced bands for a fine grain.
 const daylightScatter=/* wgsl */ `
+// Clip whole step indices, never the ray or the sampling phase. A near
+// parallel axis can reject the entire segment but cannot shorten it.
+fn sun_steps(a:vec2f,s:vec2f)->vec2i {
+  let lo=room.sunRect.xy-a;
+  let hi=room.sunRect.zw-a;
+  if(any(max(s*16.0,vec2f(0))<lo) || any(min(s*16.0,vec2f(0))>hi)){return vec2i(0);}
+  let flat=abs(s)<vec2f(1e-6);
+  let inv=1.0/select(s,vec2f(1),flat);
+  let entry=select(min(lo*inv,hi*inv),vec2f(0),flat);
+  let exit=select(max(lo*inv,hi*inv),vec2f(16),flat);
+  return vec2i(i32(floor(max(0.0,max(entry.x,entry.y)))),i32(ceil(min(16.0,min(exit.x,exit.y)))));
+}
 fn sun_integral(x:vec3f, eye:vec4f, pixel:vec2f) -> vec4f {
   if(room.sunlight.w<=0.0 || eye.w>0.0){return vec4f(0);}
   if(room.optics.x>0.0){
@@ -758,6 +790,8 @@ fn sun_integral(x:vec3f, eye:vec4f, pixel:vec2f) -> vec4f {
   if(path<=0.0 || any(abs(p)>vec3f(0.286))){return vec4f(0);}
   let a=basis*p+0.5;
   let stepRay=basis*v*(path/16.0);
+  let steps=sun_steps(a.xy,stepRay.xy);
+  if(steps.x>=steps.y){return vec4f(0);}
   let seed=fract(dot(pixel,vec2f(0.06711056,0.00583715)));
   let jitter=fract(52.983*seed);
   // Integrate the overlap of a step and the illuminated depth interval.
@@ -767,7 +801,7 @@ fn sun_integral(x:vec3f, eye:vec4f, pixel:vec2f) -> vec4f {
   let invDz=1.0/dz;
   var fog=vec3f(0);
   var litSteps=0.0;
-  for(var k=0;k<16;k++){
+  for(var k=steps.x;k<steps.y;k++){
     let q=a+stepRay*(f32(k)+0.5);
     let uv=q.xy+stepRay.xy*(fract(jitter+0.618034*f32(k))-0.5);
     let ij=vec2u(clamp(uv*${SUN_GRID}.0,vec2f(0),vec2f(${SUN_GRID-1})));
@@ -863,7 +897,7 @@ fn wake_at(st:vec2f) -> vec3f {
   }
   return wake;
 }
-fn water_surface(p:Panel,uv:vec2f) -> vec4f {
+fn wave_slope(p:Panel,uv:vec2f) -> vec3f {
   let st=uv*vec2f(p.u.w,p.v.w)*(5.0/max(p.u.w,p.v.w));
   let wake=wake_at(st);
   let swell=water_slope(st,vec2f(3,1),0.049,1.1)+water_slope(st,vec2f(-1,4),0.038,0.3)
@@ -884,7 +918,14 @@ fn water_surface(p:Panel,uv:vec2f) -> vec4f {
   // A sheltered basin has no sustained wind fetch. Weak residual waves
   // carry the reflected image, while a swimmer still displaces the water.
   let slope=wind*mix(1.0,0.072,room.boxCount.w)+wake.xy;
-  return vec4f(normalize(p.n.xyz*sign(p.n.y)-p.u.xyz*slope.x-p.v.xyz*slope.y),saturate(wake.z));
+  return vec3f(slope,saturate(wake.z));
+}
+fn wave_normal(p:Panel,slope:vec2f)->vec3f {
+  return normalize(p.n.xyz*sign(p.n.y)-p.u.xyz*slope.x-p.v.xyz*slope.y);
+}
+fn water_surface(p:Panel,uv:vec2f) -> vec4f {
+  let slope=wave_slope(p,uv);
+  return vec4f(wave_normal(p,slope.xy),slope.z);
 }
 fn water_path(n:vec3f) -> vec3f {
   let ray=refract(-room.sun.xyz,n,0.75019);
@@ -906,27 +947,46 @@ fn water_fresnel(cosine:f32,eta:f32) -> f32 {
 
 // Project equal-energy patches to three depths (RGB) and back into air (A).
 // Each instance writes one additive channel, including overlapping folds.
-const focusShader=/* wgsl */ `
+const focusShader=shared=>/* wgsl */ `
 @group(0) @binding(0) var<storage,read> room:Room;
 ${common}
 ${ripples}
+${shared?`
+struct Slopes { wind:vec2f, broad:vec2f, close:vec2f }
+@group(0) @binding(1) var<storage,read_write> wave_out:array<Slopes>;
+@group(0) @binding(2) var<storage,read> wave_in:array<Slopes>;
+@compute @workgroup_size(64)
+fn wave_grid(@builtin(global_invocation_id) gid:vec3u){
+  let j=gid.x;
+  if(j>=${WAVE_POINTS}u){return;}
+  let p=room.panels[u32(room.optics.x)-1u];
+  let uv=vec2f(f32(j%${WATER_GRID+1}u),f32(j/${WATER_GRID+1}u))/${WATER_GRID}.0;
+  wave_out[j].wind=wave_slope(p,2.0*uv-1.0).xy;
+  if(room.gridStep.w>0.0){
+    let st=(2.0*uv-1.0)*vec2f(p.u.w,p.v.w)*(5.0/max(p.u.w,p.v.w));
+    wave_out[j].broad=circulation(st,true);
+    wave_out[j].close=circulation(st,false);
+  }
+}`:''}
 struct Focus { @builtin(position) clip:vec4f, @location(0) source:vec2f, @location(1) @interpolate(flat) layer:u32 }
 @vertex fn focus(@builtin(vertex_index) id:u32,@builtin(instance_index) layer:u32) -> Focus {
-  let p=room.panels[u32(room.optics.x)-1u];
   // Duplicate the first and last vertex so the strip can turn the corner
   // without a triangle transporting light across the entire pool.
   let row=id/${STRIP}u;
   let i=clamp(id%${STRIP}u,1u,${STRIP-2}u)-1u;
   let uv=vec2f(f32(i/2u),f32(row+(i&1u)))/${WATER_GRID}.0;
-  let n=water_surface(p,2.0*uv-1.0).xyz;
+  let p=room.panels[u32(room.optics.x)-1u];
+  ${shared?`let slopes=wave_in[(row+(i&1u))*${WATER_GRID+1}u+i/2u];
+  let n=wave_normal(p,slopes.wind);`:'let n=water_surface(p,2.0*uv-1.0).xyz;'}
   var offset:vec3f;
   if(layer>=4u){
     // The broad, elevated sky and the grazing sun have very different
     // focal lengths. Integrate the same waves at two reflected heights
     // and at the refracted bed, independent of the solar direction.
     let sky=vec3f(0,-1,0);
+    ${shared?'let local=select(slopes.close,slopes.broad,layer<6u);':`
     let st=(2.0*uv-1.0)*vec2f(p.u.w,p.v.w)*(5.0/max(p.u.w,p.v.w));
-    let local=circulation(st,layer==4u || layer==5u);
+    let local=circulation(st,layer==4u || layer==5u);`}
     let lens=normalize(n-(p.u.xyz*local.x+p.v.xyz*local.y));
     let ray=reflect(sky,lens);
     let depth=room.optics.w;
@@ -1026,20 +1086,40 @@ fn foam_patch(uv:vec2f,width:f32) -> f32 {
   let rows=mix(values.xz,values.yw,f.x);
   return mix(mix(rows.x,rows.y,f.y),0.5,smoothstep(0.35,1.0,width));
 }
-// Anchor the broken film in basin space, independent of deck UV seams.
-fn deck_film(x:vec3f) -> f32 {
-  if(room.optics.x<=0.0){return 0.0;}
+fn rim_water(side:u32,q:f32) -> vec2f {
+  let t=clamp((q+1.0)*${RIM_BINS/2}.0,0.0,${RIM_BINS}.0);
+  let j=min(u32(t),${RIM_BINS-1}u);
+  let i=side*${RIM_BINS+1}u+j;
+  let dry=vec2f(${SKIN_DRY},${PORE_DRY});
+  // Decay before interpolation so a dry neighbour never resets a splash.
+  let a=saturate((room.rim[i]-room.optics.y)/dry);
+  let b=saturate((room.rim[i+1u]-room.optics.y)/dry);
+  return mix(a,b,t-f32(j));
+}
+// Anchor the broken film in basin space. Mineral edges and absorbent
+// joints follow the authored tile transform instead.
+fn deck_film(p:Panel,uv:vec2f,x:vec3f,rough:f32) -> vec3f {
+  if(room.optics.x<=0.0){return vec3f(0);}
   let pool=room.panels[u32(room.optics.x)-1u];
   let size=vec2f(pool.u.w,pool.v.w);
   let scale=4.0/min(size.x,size.y);
   let height=(x.y-pool.center.y)*scale;
-  if(height<0.0 || height>0.24){return 0.0;}
-  let st=panel_uv(pool,x)*size*scale;
+  if(height<0.0 || height>0.24){return vec3f(0);}
+  let q=panel_uv(pool,x);
+  let st=q*size*scale;
   let edge=abs(st)-size*scale;
-  if(all(edge<vec2f(0))){return 0.0;}
+  if(all(edge<vec2f(0))){return vec3f(0);}
   let distance=length(max(vec2f(0),edge));
-  if(distance>=2.6){return 0.0;}
+  if(distance>=2.6){return vec3f(0);}
   let width=max(length(water_pixel[0]),length(water_pixel[1]))*scale;
+  var water=vec2f(0);
+  if(edge.x>=0.0){water=rim_water(select(0u,1u,q.x>0.0),q.y);}
+  if(edge.y>=0.0){water=max(water,rim_water(select(2u,3u,q.y>0.0),q.x));}
+  var joint=0.0;
+  if(p.n.w>=2.0 && p.tex_u.w>0.0){
+    let tile=tile_detail(p,uv,width/scale);
+    joint=tile.grout*tile.fade;
+  }
   let patches=foam_patch(st*2.1,width*2.1);
   let beads=foam_patch(st*9.7,width*9.7);
   let drops=foam_patch(st*43.0,width*43.0);
@@ -1047,7 +1127,16 @@ fn deck_film(x:vec3f) -> f32 {
   let falloff=(1.0-smoothstep(0.52,2.6,distance))*(1.0-smoothstep(0.08,0.24,height));
   let rim=0.028+0.075*smoothstep(0.01,0.12,width);
   let meniscus=(1.0-smoothstep(0.01,0.11,distance))*0.43;
-  return max(meniscus,smoothstep(0.54-rim,0.54+rim,coverage-0.27*(1.0-falloff)))*falloff;
+  let pores=max(joint,smoothstep(0.27,0.8,rough));
+  let splash=water*(1.0-smoothstep(0.02,0.42+0.8*patches,distance));
+  let wet=mix(splash.x,splash.y,pores);
+  let puddle=smoothstep(0.54-rim,0.54+rim,coverage-0.27*(1.0-falloff));
+  let standing=max(meniscus,puddle);
+  let damp=max(standing,wet*(0.63+0.37*beads))*falloff;
+  let film=mix(damp,min(damp,max(standing,splash.x)),pores)*(1.0-0.82*joint);
+  let mark=abs(distance-0.12-0.13*beads);
+  let chalk=(1.0-smoothstep(0.01,0.045+width,mark))*(1.0-smoothstep(0.025,0.16,width));
+  return vec3f(film,damp,falloff*(1.0-damp)*drops*(0.47*joint+0.28*chalk));
 }
 fn capillary(st:vec2f,pixel:mat2x2f,exposure:f32) -> vec3f {
   let kx=vec4f(62,-46,9,113);
@@ -1098,6 +1187,35 @@ fn water_mirror(p:Panel,x:vec3f,d:vec3f,uv:vec2f) -> vec3f {
   let f=mirror_fraction(uv,guess/(guess+h));
   let refined=mirror_fraction(uv+shift*f,f);
   return vec3f(uv+shift*refined,scale*refined/max(0.0001,1.0-refined));
+}
+// Project both screen differentials to a *single* reflected height. Taking
+// differences of neighbouring hit points instead would blur across railings.
+fn mirror_axis(dp:vec3f,n:vec3f,d:vec3f,ratio:f32,clip:vec4f)->vec2f {
+  let delta=dp+ratio*reflect(dp,n);
+  let atHeight=delta-d*(delta.y/d.y);
+  let dc=room.mirrorClip*vec4f(atHeight,0);
+  return vec2f(0.5,-0.5)*${MIRROR_SCALE}*(dc.xy-dc.w*clip.xy/clip.w)/clip.w;
+}
+fn mirror_kernel(x:vec3f,n:vec3f,d:vec3f,path:f32,r:f32)->mat2x2f {
+  let base=mat2x2f(r,0,0,r);
+  if(abs(d.y)<0.002){return base;}
+  let level=room.panels[u32(room.optics.x)-1u].center.y;
+  let pos=x+d*path;
+  let clip=room.mirrorClip*vec4f(pos.x,2.0*level-pos.y,pos.z,1);
+  if(clip.w<=1e-5){return base;}
+  let ratio=path/max(length(room.eye.xyz-x),1e-5);
+  let a=mirror_axis(water_pixel[0],n,d,ratio,clip);
+  let b=mirror_axis(water_pixel[1],n,d,ratio,clip);
+  let major=select(a,b,dot(a,a)<dot(b,b));
+  let span=length(major);
+  // A four-tap cross has variance r²/2. Match a pixel box along its
+  // long axis and retain the roughness floor across the short one.
+  if(span<=2.45*r){return base;}
+  let u=major/span;
+  let v=vec2f(-u.y,u.x);
+  let limit=max(r,2.0/${ATLAS}.0);
+  let minor=abs(dot(v,a+b));
+  return mat2x2f(u*min(0.40825*span,limit),v*clamp(0.40825*minor,r,limit));
 }
 // GGX with a finite angular footprint to keep glints bounded on a
 // polished surface. The incident irradiance already includes N.L.
@@ -1197,7 +1315,8 @@ fn window_return(id:u32,uv:vec2f,x:vec3f) -> vec3f {
 // a transport mip, so a thin ceramic joint can disappear at this stage.
 // Keep its phase locked to the source UVs, including rotated charts.
 struct Glaze { color:vec3f, normal:vec3f, roughness:f32 }
-fn wet_glaze(p:Panel,uv:vec2f,span:f32,n:vec3f) -> Glaze {
+struct TileDetail { grid:vec2f, st:vec2f, rate:vec2f, edge:vec2f, width:f32, grout:f32, fade:f32 }
+fn tile_detail(p:Panel,uv:vec2f,span:f32) -> TileDetail {
   let grid=vec2f(p.n.w%32.0,floor(p.n.w/32.0));
   let q=vec3f(0.5+uv*0.5,1);
   let st=grid*vec2f(dot(p.tex_u.xyz,q),dot(p.tex_v.xyz,q));
@@ -1207,9 +1326,20 @@ fn wet_glaze(p:Panel,uv:vec2f,span:f32,n:vec3f) -> Glaze {
   let edge=0.5-abs(fract(st)-0.5);
   let d=min(edge.x,edge.y);
   let grout=1.0-smoothstep(0.018-width,0.018+width,d);
+  return TileDetail(grid,st,rate,edge,width,grout,1.0-smoothstep(0.045,0.32,width));
+}
+fn wet_glaze(p:Panel,uv:vec2f,span:f32,n:vec3f) -> Glaze {
+  let tile=tile_detail(p,uv,span);
+  let grid=tile.grid;
+  let st=tile.st;
+  let rate=tile.rate;
+  let edge=tile.edge;
+  let width=tile.width;
+  let grout=tile.grout;
+  let fade=tile.fade;
+  let invSize=0.5/vec2f(p.u.w,p.v.w);
   let cell=floor(st);
   let grain=fract(sin(dot(cell,vec2f(47.13,19.37)))*1251.6)-0.5;
-  let fade=1.0-smoothstep(0.045,0.32,width);
   let mineral=grain*vec3f(0.21,0.14,0.085)-0.76*grout;
   // Rotate the two tile slopes through the actual texture transform.
   // A bevel tilts the specular peak away from the tile, while the grout
@@ -1898,13 +2028,14 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
         finish=mix(finish,0.12,wet*(1.0-chalk));
       }
     }`:""}
-    ${water?`if(p.n.y>0.999 && n.y>0.65 && p.color.w==0.0 && metal<0.05 && rough>0.16 && rough<0.85){
-      film=deck_film(x);
+    ${water?`if(p.n.y>0.999 && n.y>0.65 && p.color.w==0.0 && p.emission.w==0.0 && metal<0.05 && rough>0.16 && rough<0.85){
+      let coat=deck_film(p,uv,x,rough);
+      film=coat.x;
       // A water coating smooths the microfacets and attenuates the
       // substrate on both trips. Preserve the original dry finish.
       reflectedN=normalize(mix(n,p.n.xyz,0.79*film));
       finish=mix(finish,0.075,film);
-      tint*=mix(vec3f(1),vec3f(0.47,0.51,0.54),film);
+      tint*=mix(vec3f(1),vec3f(0.47,0.51,0.54),coat.y)+coat.z*vec3f(1,0.96,0.88);
     }`:""}
     if(abs(p.n.y)<0.15 && p.color.w==0.0 && metal<0.5){
       let wear=chart_wear(u32(face),uv);
@@ -1947,8 +2078,12 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
           r=max(r,footprint+0.0016*smoothstep(0.5,2.0,reflectedPath));
         }
       }`:""}
-      let a=vec2f(r,0.0);
-      let b=vec2f(0.0,r);
+      var kernel=mat2x2f(r,0,0,r);
+      ${water?`if((waterFace || deck) && projected_mirror()){
+        kernel=mirror_kernel(x,reflectedN,reflect(-v,reflectedN),reflectedPath,r);
+      }`:""}
+      let a=kernel[0];
+      let b=kernel[1];
       planar=0.25*(textureSampleLevel(mirror_map,mirror_sampler,center+a,0.0)
         +textureSampleLevel(mirror_map,mirror_sampler,center-a,0.0)
         +textureSampleLevel(mirror_map,mirror_sampler,center+b,0.0)
@@ -2608,11 +2743,15 @@ function createPropViews(device,layoutCode,baseBytes,profile) {
     else words.fill(0,4,VIEW_WORDS);
     const end=VIEW_WORDS+draws*20;
     const casting=cast && draws>0;
-    // Only the mirror uses camera and finish. The grid stores incident
-    // light times base color, and the sunlight pass uses geometry alone.
+    // Both captures use the eye and finish, but the submerged projection
+    // is anchored to the pool. Only the mirror uses the camera matrix.
+    // The grid stores incident light times base color. The sunlight pass
+    // uses geometry alone.
     const sceneChanged=changed || lastCount!==draws || tintChanged;
     let refresh=words[3]>0 && (sceneChanged || relight || finishChanged);
-    if(words[3]>0)for(let i=0;!refresh && i<VIEW_WORDS;i++)refresh=words[i]!==prev[i];
+    if(words[3]>0)for(let i=0;!refresh && i<4;i++)refresh=words[i]!==prev[i];
+    const refreshWet=refresh;
+    if(words[3]>0)for(let i=4;!refresh && i<VIEW_WORDS;i++)refresh=words[i]!==prev[i];
     rebuild ||= !wasCasting || daylight || lastCount!==draws;
     const redraw=casting && (changed || rebuild);
     const active=volume && Boolean(perspective);
@@ -2682,7 +2821,7 @@ function createPropViews(device,layoutCode,baseBytes,profile) {
       frames++;
     }
     const captureWet=complete && wetDraws>0;
-    if(captureWet && (refresh || !lastWet)){draw(encoder,buffer,'wet');wetFrames++;}
+    if(captureWet && (refreshWet || !lastWet)){draw(encoder,buffer,'wet');wetFrames++;}
     lastWet=captureWet;
     return casting;
   }
@@ -3605,7 +3744,7 @@ export function createSurfaceLight(device,{glossy=false,glazing=false,water=fals
   const IMAGE_OFFSET=baseBytes+(VIEW_WORDS+32*20)*4;
   const wetCells=water?2*texels:1;
   const chartOffset=IMAGE_OFFSET+mapCapacity*MAP_BYTES+PATCHES*48+probes*12*16+cells*48+wetCells*16;
-  const chartHeader=12;
+  const chartHeader=24;
   const chartData=new Float32Array(chartHeader+4*capacity+texels/64);
   const sizes=new Uint32Array(chartData.buffer,4*chartHeader,4*capacity);
   const owners=new Uint32Array(chartData.buffer,4*chartHeader+16*capacity);
@@ -3613,6 +3752,31 @@ export function createSurfaceLight(device,{glossy=false,glazing=false,water=fals
   const supportWords=supportOffset?CONTACT*CONTACT/2:4;
   const BYTES=chartOffset+chartData.byteLength+4*supportWords;
   let activeTexels=0, rays=RAYS;
+  // Project the actual panes onto the same basis as sun_main. Pad for
+  // texel-centre quantization and float rounding. Ambiguous frames use
+  // the full interval, including skew and large world offsets.
+  function sunRect(){
+    const w=next.subarray(4,7),span=7*next[31];
+    const center=next.slice(28,31).map(x=>x+2*next[31]);
+    const full=[0,0,1,1];
+    if(!next[11] || Math.abs(Math.abs(w[1])-0.95)<1e-6 ||
+       center.some(x=>Math.abs(x)>span*1024))return full;
+    const u=unit(cross(w,Math.abs(w[1])>0.95?[1,0,0]:[0,1,0]));
+    const axes=[u,cross(w,u)],rect=[1,1,0,0];
+    for(let i=32;i<32+count*32;i+=32){
+      if(next[i+19]<=0 || next[i+15]<0)continue;
+      const a=next.subarray(i+4,i+7),b=next.subarray(i+8,i+11);
+      if(Math.abs(dot(a,b))>1e-5)return full;
+      const delta=sub(next.subarray(i,i+3),center);
+      for(let k=0;k<2;k++){
+        const axis=axes[k],t=0.5+dot(axis,delta)/span;
+        const r=(Math.abs(dot(axis,a))*next[i+7]+Math.abs(dot(axis,b))*next[i+11])/span+2/SUN_GRID;
+        rect[k]=Math.min(rect[k],t-r);
+        rect[k+2]=Math.max(rect[k+2],t+r);
+      }
+    }
+    return rect;
+  }
   // Allocate by projected surface area in world space. Round each dimension
   // to eight so groups never straddle receivers. The grid fits the real
   // enclosure independently of the cubic sunlight projection.
@@ -3642,8 +3806,21 @@ export function createSurfaceLight(device,{glossy=false,glazing=false,water=fals
     for(let i=0;i<3;i++){
       const length=Math.max(hi[i]-lo[i],span*0.08,1e-6);
       chartData[i]=(hi[i]+lo[i]-length)*0.5;
-      chartData[4+i]=length/[NX,NY,NZ][i];
+      const cells=[NX,NY,NZ][i],step=length/cells;
+      chartData[4+i]=step;
+      // Pull the outer probes into narrow recesses behind inset panels.
+      // Bound the distortion so a trim strip cannot collapse the grid.
+      let near=1.125,far=1.125;
+      for(let j=32;j<32+count*32;j+=32){
+        if(Math.abs(next[j+12+i])<0.999 || next[j+19]>0 || next[j+23]>=2)continue;
+        const d=(next[j+i]-chartData[i])/step;
+        if(d>0.125)near=Math.min(near,Math.max(0.625,d*0.84));
+        if(cells-d>0.125)far=Math.min(far,Math.max(0.625,(cells-d)*0.84));
+      }
+      chartData[16+i]=near;
+      chartData[20+i]=cells-far;
     }
+    chartData.set(sunRect(),12);
     chartData[3]=activeTexels;
     // Limit the work of each batch in dense rooms without changing the
     // final sample count or the sequence of ray seeds.
@@ -3664,13 +3841,17 @@ export function createSurfaceLight(device,{glossy=false,glazing=false,water=fals
   const layoutCode=`const ROOM_PANELS=${capacity}u; const ROOM_CELLS=${cells}u; const ROOM_SKY_WORDS=${skyWords}u;
 const ROOM_IMAGE_WORDS=${mapCapacity*MAP_WORDS}u;
 const ROOM_WET_CELLS=${wetCells}u;
+const ROOM_RIM=${water?4*(RIM_BINS+1):2}u;
 const ROOM_SUPPORT_WORDS=${supportWords}u;
 const ROOM_BLOCKS=${texels/64}u; const ROOM_PROBES=${probes}u; const ROOM_LOBES=${6*probes}u;
 const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
   const profile={glossy,glazing,water,propShadows,volume,singlePlane,supportOffset};
   const mirror=glossy||volume||propShadows?createPropViews(device,layoutCode,baseBytes,profile):null;
   const optics=new Float32Array(4+6*WAKES), uploaded=optics.slice();
-  const boxOffset=BYTES+optics.byteLength;
+  const rimOffset=BYTES+optics.byteLength;
+  const rimWater=new Float32Array(water?8*(RIM_BINS+1):4);
+  let rimDirty=false;
+  const boxOffset=rimOffset+rimWater.byteLength;
   const boxes=new Float32Array(4+16*BOX_LIMIT), lastBoxes=boxes.slice();
   const skyOffset=boxOffset+boxes.byteLength;
   const exterior=new Float32Array(12);
@@ -3787,6 +3968,28 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
   }
   const contacts=new Map();
   let wakeCount=0, waterSource=null, stepId=0;
+  // Record only contacts close enough to throw water over the coping.
+  // A weak splash cannot erase an earlier, stronger one. Calm frames need
+  // no history upload, even after the four travelling wakes have expired.
+  function splash(at,u,v,radius,speed,t){
+    const reach=radius*(1.15+0.7*Math.min(speed,3));
+    if(!(reach>0))return;
+    for(let side=0;side<4;side++){
+      const along=side<2?v:u,across=side<2?u:v;
+      const half=next[at+(side<2?11:7)];
+      const gap=next[at+(side<2?7:11)]-(side%2?across:-across);
+      if(gap>=reach)continue;
+      for(let j=0;j<=RIM_BINS;j++){
+        const d=(2*j/RIM_BINS-1)*half-along;
+        const weight=1-(gap*gap+d*d)/(reach*reach);
+        if(weight<=0)continue;
+        const i=2*(side*(RIM_BINS+1)+j);
+        rimWater[i]=Math.max(rimWater[i],t+weight*SKIN_DRY);
+        rimWater[i+1]=Math.max(rimWater[i+1],t+weight*PORE_DRY);
+        rimDirty=true;
+      }
+    }
+  }
   function disturb(meshes,at,size){
     const scale=5/size, t=optics[1];
     stepId++;
@@ -3821,6 +4024,7 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
           const radius=Math.sqrt(Math.max(0,r*r-y*y))*scale;
           const slot=wakeCount++%WAKES;
           const rate=scale/(t-last.t);
+          splash(at,u,v,radius/scale,step*rate,t);
           optics.set([u*scale,v*scale,t,radius],4+4*slot);
           optics[4+4*WAKES+2*slot]=(u-last.u)*rate;
           optics[5+4*WAKES+2*slot]=(v-last.v)*rate;
@@ -3830,7 +4034,7 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
     }
     for(const [key,c] of contacts)if(c.seen!==stepId)contacts.delete(key);
   }
-  let flux,skyFlux,focus,focusGroup,waterFrames=0;
+  let flux,skyFlux,inlineFocus,sharedFocus,waveGrid,waterFrames=0;
   let sunPipeline,sunGroup,sunUpdates=0;
   let buffer, pipeline, group, module, beamPipeline, beamGroup, areaPipeline, areaGroup;
   let resolvePipeline,resolveGroup;
@@ -4066,6 +4270,7 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
     }
     if(moved || waterSource!==surface || optics[0]!==waterId+1 || waveTime<optics[1]){
       optics.fill(0);
+      if(water){rimWater.fill(-1e30);rimDirty=true;}
       contacts.clear();
       waterSource=surface;
     }
@@ -4200,22 +4405,55 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
     }
     return matrix;
   }
+  function causticPipeline(shared){
+    const shader=device.createShaderModule({label:'F3D refracted sunlight',code:layoutCode+focusShader(shared)});
+    const add={operation:'add',srcFactor:'one',dstFactor:'one'};
+    const focus=device.createRenderPipeline({layout:'auto',primitive:{topology:'triangle-strip'},vertex:{module:shader,entryPoint:'focus'},
+      fragment:{module:shader,entryPoint:'energy',targets:[{format:'rgba16float',blend:{color:add,alpha:add}}]}});
+    const build=shared && device.createComputePipeline({layout:'auto',compute:{module:shader,entryPoint:'wave_grid'}});
+    return {focus,build};
+  }
+  function dropWaves(){
+    waveGrid?.destroy();
+    waveGrid=null;
+    if(sharedFocus)sharedFocus.focusGroup=sharedFocus.buildGroup=null;
+  }
   function encodeViews(encoder,relight,projection,spareBytes){
     const view=water && waterLevel==null?null:projection;
-    optics[2]=mirror?.encode(encoder,buffer,relight,dirty,boxes[1]===0,view,spareBytes)?1:0;
+    if(waveGrid && (spareBytes<WAVE_BYTES || !optics[0]))dropWaves();
+    const available=spareBytes-(waveGrid?WAVE_BYTES:0);
+    optics[2]=mirror?.encode(encoder,buffer,relight,dirty,boxes[1]===0,view,available)?1:0;
     const wavesChanged=dirty || optics[1]!==uploaded[1] || optics[0]!==uploaded[0];
     if(!optics.every((v,i)=>v===uploaded[i])){
       device.queue.writeBuffer(buffer,BYTES,optics);
       uploaded.set(optics);
     }
-    if(!wavesChanged || !optics[0] || (previous[5]<=0 && !chartData[7]))return;
-    if(!focus){
-      const shader=device.createShaderModule({label:'F3D refracted sunlight',code:layoutCode+focusShader});
-      const add={operation:'add',srcFactor:'one',dstFactor:'one'};
-      focus=device.createRenderPipeline({layout:'auto',primitive:{topology:'triangle-strip'},vertex:{module:shader,entryPoint:'focus'},
-        fragment:{module:shader,entryPoint:'energy',targets:[{format:'rgba16float',blend:{color:add,alpha:add}}]}});
-      focusGroup=device.createBindGroup({layout:focus.getBindGroupLayout(0),entries:[{binding:0,resource:{buffer}}]});
+    if(rimDirty){
+      device.queue.writeBuffer(buffer,rimOffset,rimWater);
+      rimDirty=false;
     }
+    if(!wavesChanged || !optics[0] || (previous[5]<=0 && !chartData[7]))return;
+    // Reuse the slope across strip turns, depths and light sources. Keep
+    // normalization and ray bends together in the vertex stage.
+    // Float contraction across the stage boundary can move a caustic edge.
+    const shared=spareBytes-(mirror?.cacheBytes??0)>=WAVE_BYTES;
+    const state=shared?(sharedFocus??=causticPipeline(true)):(inlineFocus??=causticPipeline(false));
+    if(!state.focusGroup){
+      const entries=[{binding:0,resource:{buffer}}];
+      if(shared){
+        waveGrid=device.createBuffer({label:'F3D caustic slopes',size:WAVE_BYTES,usage:128});
+        const resource={buffer:waveGrid};
+        state.buildGroup=device.createBindGroup({layout:state.build.getBindGroupLayout(0),entries:[...entries,{binding:1,resource}]});
+        entries.push({binding:2,resource});
+      }
+      state.focusGroup=device.createBindGroup({layout:state.focus.getBindGroupLayout(0),entries});
+    }
+    if(shared){
+      const pass=encoder.beginComputePass({label:'F3D caustic slopes'});
+      pass.setPipeline(state.build);pass.setBindGroup(0,state.buildGroup);
+      pass.dispatchWorkgroups(Math.ceil(WAVE_POINTS/64));pass.end();
+    }
+    const {focus,focusGroup}=state;
     if(previous[5]>0){
       const pass=encoder.beginRenderPass({label:'F3D water caustics',colorAttachments:[
         {view:flux,loadOp:'clear',clearValue:[0,0,0,0],storeOp:'store'}]});
@@ -4346,8 +4584,8 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
         {binding:17,visibility:2,sampler:{type:'comparison'}}]:[]),
       ...(water?[{binding:16,visibility:2,texture:{viewDimension:'2d-array'}},{binding:18,visibility:2,texture:{}}]:[])],
     bytes:bufferBytes+(mirror?.bytes??0)+(water?ATLAS*ATLAS*16:0),
-    get cacheBytes(){return mirror?.cacheBytes??0;},
-    dropCache(){mirror?.dropCache();},
+    get cacheBytes(){return (mirror?.cacheBytes??0)+(waveGrid?WAVE_BYTES:0);},
+    dropCache(){mirror?.dropCache();dropWaves();},
     allocate(remember) {
       buffer=remember(device.createBuffer({label:'F3D room lightmaps',size:bufferBytes,usage:128|8|4}),bufferBytes);
       let atlas;

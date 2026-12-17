@@ -1045,7 +1045,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       const prop=new T.Mesh(new T.BufferGeometry(),wall.material);
       prop.geometry.setAttribute('position',new T.BufferAttribute(vertices,3));
       const layout={layouts:[{arrayStride:12,attributes:[{shaderLocation:0,offset:0,format:'float32x3'}]}]};
-      const read=device.createBuffer({size:320,usage:GPUBufferUsage.MAP_READ|GPUBufferUsage.COPY_DST});
+      const read=device.createBuffer({size:400,usage:GPUBufferUsage.MAP_READ|GPUBufferUsage.COPY_DST});
       async function reflection(x){
         reflected.update(scene.children,[sun],[x,1,2],null,0,null,scene,new T.Matrix4());
         reflected.collect({count:3,first:0,vertexBuffers:[vbo]},prop,layout,prop.matrixWorld.elements,[1,1,1,1]);
@@ -1390,11 +1390,12 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
         sun.direction=[0,-1,0];
         wet.update(scene.children,[sun],[0,2,3],null,t);
         const enc=device.createCommandEncoder();
-        wet.encode(enc);
+        const spare=t===1.25?193*193*24:0;
+        wet.encode(enc,null,spare);
         enc.copyTextureToBuffer({texture:flux,origin:[0,256]}, {buffer:row,bytesPerRow:4096},[512,1]);
         device.queue.submit([enc.finish()]);
         const transparent=device.createCommandEncoder();
-        wet.encode(transparent);
+        wet.encode(transparent,null,spare);
         device.queue.submit([transparent.finish()]);
         await row.mapAsync(GPUMapMode.READ);
         const data=new Float16Array(row.getMappedRange());
@@ -1402,19 +1403,55 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
           const values=Array.from({length:448},(_,i)=>data[4*(i+32)+c]);
           return [Math.min(...values),Math.max(...values),values.reduce((a,b)=>a+b,0)/values.length];
         });
-        waves.push({frames:wet.diagnostics.waterFrames,layers,samples:wet.diagnostics.samples});
+        waves.push({frames:wet.diagnostics.waterFrames,layers,samples:wet.diagnostics.samples,cache:wet.cacheBytes});
+        wet.dropCache();
+        if(wet.cacheBytes)throw Error('caustic cache still charged after eviction');
         row.unmap();
       }
       row.destroy();
       // Exercise the production optical functions with fixed rays. In an
       // open pool there is no window upstream of the sun field.
       pool.name='Water';
-      const out=device.createBuffer({size:320,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC});
+      const out=device.createBuffer({size:400,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC});
       const code=wet.fragment(0)+\`
-        @group(0) @binding(0) var<storage,read_write> samples:array<vec4f,20>;
+        @group(0) @binding(0) var<storage,read_write> samples:array<vec4f,25>;
         @compute @workgroup_size(1) fn probe(){
           let id=i32(room.optics.x)-1;
           let p=room.panels[id];
+          var tilePanel=p;
+          tilePanel.n.w=66;
+          tilePanel.tex_u=vec4f(1,0,0,1);
+          tilePanel.tex_v=vec4f(0,1,0,0);
+          let deck=p.center.xyz+vec3f(3.03,0,0);
+          let east=panel_uv(p,deck);
+          let sideId=select(select(2u,3u,east.y>0.0),select(0u,1u,east.x>0.0),abs(east.x)>abs(east.y));
+          samples[20]=vec4f(rim_water(sideId,0),rim_water(sideId^1u,0));
+          // Integrate across the coping. Some individual patches are
+          // already saturated without a splash.
+          var moisture=vec4f(0);
+          for(var k=0;k<12;k++){
+            let point=deck+vec3f(f32(k)*0.035,0,0);
+            let face=deck_film(tilePanel,vec2f(-0.5),point,0.2);
+            let joint=deck_film(tilePanel,vec2f(0,-0.5),point,0.2);
+            moisture+=vec4f(face.xy,joint.xy);
+          }
+          samples[21]=moisture/12.0;
+          var error=0.0;
+          for(var j=0;j<12;j++){
+            let q=vec3f(f32(j),f32(j%8),f32(11-j));
+            error=max(error,length(probe_coord(probe_position(q))-q));
+          }
+          samples[22]=vec4f((probe_position(vec3f(0))-room.gridMin.xyz)/room.gridStep.xyz,error);
+          if(room.sunlight.w>0.0){
+            let mid=0.5*(room.sunRect.xy+room.sunRect.zw);
+            let step=vec2f(0.0625,0);
+            let forward=sun_steps(vec2f(0,mid.y),step);
+            let reverse=sun_steps(vec2f(1,mid.y),-step);
+            let miss=sun_steps(vec2f(0,room.sunRect.y-0.01),step);
+            let along=sun_steps(mid,vec2f(0));
+            samples[23]=vec4f(f32(forward.y-forward.x),f32(reverse.y-reverse.x),
+              f32(miss.y-miss.x),f32(along.y-along.x));
+          }
           if(room.gridStep.w>0.0){
             let roof=room_hit(p.center.xyz,vec3f(0,1,0),5.0);
             if(roof.id>=0 && room.panels[roof.id].color.w==0.0){
@@ -1472,14 +1509,18 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
           }
           samples[18]=vec4f(water_surface(p,vec2f(0.36,-0.29)).xyz,room.boxCount.w);
           let rim=p.center.xyz+p.u.xyz*(p.u.w+0.012);
-          samples[19]=vec4f(deck_film(rim),deck_film(rim+vec3f(0,1,0)),
-            deck_film(p.center.xyz),deck_film(rim+p.u.xyz*p.u.w));
+          samples[19]=vec4f(deck_film(p,vec2f(0),rim,0.4).x,deck_film(p,vec2f(0),rim+vec3f(0,1,0),0.4).x,
+            deck_film(p,vec2f(0),p.center.xyz,0.4).x,deck_film(p,vec2f(0),rim+p.u.xyz*p.u.w,0.4).x);
           if(room.eye.y>p.center.y){
             let up=vec3f(0,1,0);
             if(projected_mirror()){
               let ray=reflect(normalize(p.center.xyz-room.eye.xyz),up);
               let hit=water_mirror(p,p.center.xyz,ray,vec2f(0.5));
               samples[0]=vec4f(hit,mirror_fraction(hit.xy,-1.0));
+              samples[1]=submerged(p,p.center.xyz,up,-up,1.0);
+              water_pixel=mat2x3f(vec3f(0.12,0,0.16),vec3f(0,0,0.0001));
+              let k=mirror_kernel(p.center.xyz,up,ray,hit.z,0.0008);
+              samples[24]=vec4f(k[0],length(k[1]),dot(k[0],k[1]));
               return;
             }
             samples[0]=submerged(p,p.center.xyz,up,-up,1.0);
@@ -1553,6 +1594,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       const pipeline=await device.createComputePipelineAsync({layout:'auto',compute:{module,entryPoint:'probe'}});
       const group=device.createBindGroup({layout:pipeline.getBindGroupLayout(0),
         entries:[{binding:0,resource:{buffer:out}},...wetBindings]});
+      let detail;
       async function underwater(propZ,blockX,blockY,time=3,eye=[0,0.5,2],tint=[1,1,1,1],projection,env){
         wet.update(scene.children,[sun],eye,null,time,null,scene,new T.Matrix4(),env);
         if(propZ!==undefined){
@@ -1573,9 +1615,11 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
         await read.mapAsync(GPUMapMode.READ);
         const values=Array.from(new Float32Array(read.getMappedRange(),0,out.size/4));
         read.unmap();
+        detail=values.splice(80);
         return values;
       }
       const clearPool=await underwater();
+      area.probes=detail.slice(8,12);
       // The virtual eye is 0.5 above the water at z=2. A ray through
       // the centre travels 0.125 and 0.5 below water at z=-0.5 and -2.
       const nearMirror=(await underwater(-0.5)).slice(32);
@@ -1602,6 +1646,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       scene.add(opening);scene.updateMatrixWorld();
       sun.direction=[-1,-.11,0];
       area.glassReturn=(await underwater()).slice(0,4);
+      area.sunSteps=detail.slice(12,16);
       scene.background=windowMap;
       const daylightIntensity=sun.intensity;
       sun.intensity=0;
@@ -1664,6 +1709,18 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       roof.material=floor.material;roof.scale.x=1;roof.position.x=0;scene.add(roof);
       const indoorTrail=await trail(0.36);
       scene.remove(roof);
+      area.moisture=[];
+      async function splash(t,x){
+        ball.position.set(x,1,0);scene.updateMatrixWorld();
+        await underwater(undefined,undefined,undefined,t);
+        area.moisture.push(detail.slice(0,8));
+      }
+      await splash(3,2.55);await splash(3.2,2.95);await splash(3.2,2.95);
+      await splash(9,2.95);await splash(23,2.95);
+      await splash(23.2,2.55);await splash(23.4,2.95);await splash(3,2.55);
+      await splash(3.2,2.95);
+      pool.scale.x=1.1;await splash(3.4,2.95);
+      pool.scale.x=1;scene.updateMatrixWorld();
       scene.remove(ball);
       prop.material=prop.material.clone();
       prop.geometry.computeBoundingSphere();
@@ -1683,7 +1740,20 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
         const vp=new T.Matrix4().multiplyMatrices(camera.projectionMatrix,camera.matrixWorldInverse);
         const v=await underwater(-2,undefined,undefined,5,camera.position.toArray(),undefined,vp.elements);
         turns.push([...v.slice(0,4),wet.diagnostics.mirror.frames,wet.diagnostics.mirror.shadowFrames]);
+        area.kernel=detail.slice(16,20);
       }
+      const submergedTurns=[];
+      camera.position.set(0,2,0);
+      for(const [x,fov,dx,red,light] of [[0,60,0,1,4],[0,60,0,1,4],[0.6,60,0,1,4],
+        [0.6,72,0,1,4],[0.6,72,0.2,1,4],[0.6,72,0.2,0.5,4],[0.6,72,0.2,0.5,2]]){
+        camera.position.x=dx;camera.fov=fov;camera.updateProjectionMatrix();
+        camera.lookAt(x,1,-2);camera.updateMatrixWorld();
+        sun.intensity=light;
+        const vp=new T.Matrix4().multiplyMatrices(camera.projectionMatrix,camera.matrixWorldInverse);
+        const v=await underwater(0,0,0.5,5,camera.position.toArray(),[red,0,0,1],vp.elements);
+        submergedTurns.push([wet.diagnostics.mirror.wetFrames,wet.diagnostics.mirror.frames,...v.slice(4,8)]);
+      }
+      sun.intensity=4;
       // A published panorama should follow the same rotation as the
       // background, filtering across the seam in linear light.
       const sky=new Uint8Array(8*4*4);
@@ -1774,12 +1844,25 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       for(const r of [...resources,read,vbo])r.destroy();
       return {lit,off,blocked,settled,moved,turn,edit,split,red,blue,stale,green,dark,transmitted,mirror,shafts,filtered,cohort,area,refraction,
         waves,clearPool,shelfPool,coveredPool,bentPane,straightPane,oblique,blockers,trails,nearMirror,farMirror,blackBed,noBed,uncapturedErrors,
-        skyRays,rotated,published,removed,fill,bright,turns,sheltered,partial,skylight,indoorTrail};
+        skyRays,rotated,published,removed,fill,bright,turns,submergedTurns,sheltered,partial,skylight,indoorTrail};
     })()`);
     console.log(JSON.stringify({adapter:chrome.adapterInfo,...result}));
     const {lit,off,blocked,settled,moved,turn,edit}=result;
     assert.deepEqual(result.uncapturedErrors,[]);
     const a=result.area;
+    assert.ok(a.probes.slice(0,3).every(v=>v>0 && v<0.5) && a.probes[3]<0.0002);
+    const [left,right,outsideSteps,parallel]=a.sunSteps;
+    assert.ok(left>0 && left<16 && left===right && outsideSteps===0 && parallel===16);
+    const [dx,dy,minor,orthogonal]=a.kernel;
+    assert.ok(dx*dy!==0 && Math.hypot(dx,dy)>minor && Math.hypot(dx,dy)<=2/512+1e-8);
+    assert.ok(Math.abs(minor-0.0008)<1e-7 && Math.abs(orthogonal)<1e-9);
+    const [dryDeck,splash,held,porous,evaporated,,rewet,rewound,again,resized]=a.moisture;
+    assert.ok(splash[0]>0.9 && splash[1]>0.9 && splash[2]===0 && splash[3]===0);
+    assert.deepEqual(held,splash);
+    assert.ok(splash[4]>dryDeck[4] && splash[4]>splash[6],'joint interrupts the wet highlight');
+    assert.ok(porous[0]===0 && porous[1]>0 && porous[7]>porous[5],'joint retains moisture');
+    assert.ok(rewet[0]>0 && again[0]>0);
+    for(const dry of [evaporated,rewound,resized])assert.deepEqual(dry.slice(0,4),[0,0,0,0]);
     const [floorHit,cameraMove,lifted]=a.footprints;
     assert.ok(floorHit[0]>.95);
     assert.deepEqual(cameraMove,floorHit);
@@ -1961,6 +2044,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
     assert.equal(solo.mirror.volumeFrames,undefined);
     assert.deepEqual([solo.samples,solo.probes,solo.mirror.shadowFrames],[0,0,0]);
     assert.deepEqual(result.waves.map(r=>r.frames),[1,1,2,2,2]);
+    assert.deepEqual(result.waves.map(r=>r.cache),[0,0,193*193*24,0,0]);
     const [start,paused,moving]=result.waves;
     assert.equal(new Set(start.layers.map(layer=>layer[1])).size,4,'distinct focal planes');
     for(const [i,[lo,hi,mean]] of start.layers.entries()){
@@ -1979,6 +2063,11 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
     for(const hit of [centered,panned])assert.ok(Math.abs(hit[3]-0.5)<0.01,'same triangle in the reflected view');
     assert.equal(panned[4],reused[4]+1);
     assert.equal(panned[5],reused[5],'panning leaves the light view intact');
+    const wetTurns=result.submergedTurns;
+    assert.ok(wetTurns[0][2]>0 && Math.abs(wetTurns[0][5]-0.5)<0.001);
+    assert.deepEqual(wetTurns.map(r=>r[0]-wetTurns[0][0]),[0,0,0,0,1,2,3]);
+    assert.deepEqual(wetTurns.map(r=>r[1]-wetTurns[0][1]),[0,0,1,2,3,4,5]);
+    for(const row of wetTurns.slice(1,4))assert.deepEqual(row.slice(2),wetTurns[0].slice(2));
     const exposed=pool.slice(72),covered=roof.slice(72);
     const slope=v=>Math.hypot(v[0],v[2]);
     assert.equal(exposed[3],0);

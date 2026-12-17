@@ -445,13 +445,43 @@ test('forward exposure meters visible color independent of canvas coverage', asy
         return value;
       }
       const values=[await expose(204,255),await expose(68,85),await expose(255,0)];
-      meter.dispose();input.destroy();read.destroy();
-      return {values,uncapturedErrors};
+      meter.dispose();input.destroy();
+      // Two-pixel lights repeating at a multiple of the original grid pitch.
+      const stripes=device.createTexture({format:'rgba16float',size:[1600,144],usage:6});
+      const compact=await createGpuAutoExposure(device,{compactMeter:true,centerWeighted:true,
+        highlightCap:true,minExposure:0.6,maxExposure:3,lowPercent:0.16,highPercent:0.95});
+      const pixels=new Uint16Array(1600*144*4), gains=[];
+      for(const pitch of [50,64]){
+        const phases=[];
+        for(const phase of [0,1,2,3,5,8,13,21,34,0]){
+          for(let i=0;i<1600;i++){
+            const g=(i+phase)%pitch<2?0x4400:0x3000;
+            pixels.set([g,g,g,0x3c00],4*i);
+          }
+          for(let y=1;y<144;y*=2)pixels.copyWithin(y*6400,0,y*6400);
+          device.queue.writeTexture({texture:stripes},pixels,{bytesPerRow:12800},[1600,144]);
+          const enc=device.createCommandEncoder();
+          compact.dispatchTexture(enc,stripes,{reset:true});
+          enc.copyBufferToBuffer(compact.stateBuffer,0,read,0,16);
+          device.queue.submit([enc.finish()]);
+          await read.mapAsync(1);
+          phases.push(new Float32Array(read.getMappedRange())[0]);
+          read.unmap();
+        }
+        gains.push(phases);
+      }
+      compact.dispose();stripes.destroy();read.destroy();
+      return {values,gains,uncapturedErrors};
     })()`);
     assert.deepEqual(result.uncapturedErrors,[]);
     assert.ok(result.values[0]<0.5);
     assert.equal(result.values[0],result.values[1]);
     assert.equal(result.values[2],1);
+    for(const phases of result.gains){
+      assert.equal(phases[0],phases.at(-1));
+      assert.ok(Math.log2(Math.max(...phases)/Math.min(...phases))<0.06,String(phases));
+    }
+    assert.ok(Math.max(...result.gains[0])<Math.min(...result.gains[1]));
   }finally{await session.close();}
 });
 
