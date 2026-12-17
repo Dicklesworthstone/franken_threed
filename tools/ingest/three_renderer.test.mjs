@@ -1483,6 +1483,62 @@ test('forward Studio only grounds opaque model views without an authored floor',
   mesh.geometry.dispose();mesh.material.dispose();floor.geometry.dispose();
 });
 
+test('Studio keeps off-camera casters and reuses a rigid surface when the camera turns',async()=>{
+  const TC=await import(pathToFileURL(path.join(root,'build/three.module.js')));
+  const Renderer=createWebGLRendererClass(TC,{visualPreset:'studio',forwardStudio:true});
+  const device=recordingDevice(),renderer=new Renderer({canvas:canvasFixture().canvas,device});
+  const scene=new TC.Scene(),camera=new TC.PerspectiveCamera(50,1,.1,100);
+  const sun=new TC.DirectionalLight(0xffffff,3),box=new TC.BoxGeometry();
+  const left=new TC.Mesh(box,new TC.MeshLambertMaterial({color:0xff0000}));
+  const right=new TC.Mesh(box,new TC.MeshLambertMaterial({color:0x0000ff}));
+  const blue=right.material,glass=new TC.MeshLambertMaterial({transparent:true,opacity:.25});
+  sun.position.set(-9,6,4);camera.position.z=4;right.position.x=3;
+  const hidden=new TC.Group(),masked=new TC.Mesh(box,blue);
+  hidden.add(new TC.Mesh(box,blue));hidden.visible=false;masked.layers.set(1);
+  hidden.position.x=masked.position.x=3;
+  scene.background=new TC.Color(0xa5bddc);scene.add(sun,left,right,hidden,masked);
+  try{
+    await renderer.init();
+    renderer.render(scene,camera);
+    right.material=glass;
+    right.visible=false;
+    hidden.visible=true;masked.layers.set(0);
+    await flush(renderer);
+    right.material=blue;
+    right.visible=true;
+    hidden.visible=false;masked.layers.set(1);
+    assert.equal(renderer._deferredError,null);
+    const bridge=renderer._dispatcher.entry(scene).bridge,version=bridge.diagnostics.prepareVersion;
+    assert.equal(bridge.diagnostics.shadowStats.casters,2,'both boxes cast on the first accepted frame');
+    const colorDraws=()=>submittedSurfaceDraws(device).filter(d=>d.pipeline.fragment?.module.code.includes('fn projected_shadow('));
+    assert.deepEqual(colorDraws().map(submittedMaterialColor),[[1,0,0]],'only the on-camera box reaches color');
+    const draw=()=>{
+      const before=device.submissions.length;
+      renderer.render(scene,camera);
+      assert.ok(device.submissions.length>before,'camera changes must submit synchronously');
+      assert.equal(bridge.diagnostics.prepareVersion,version);
+      return submittedMaterialColor(colorDraws().at(-1));
+    };
+    assert.deepEqual(draw(),[1,0,0]);
+    camera.position.x=3;
+    assert.deepEqual(draw(),[0,0,1]);
+    right.material.color.setRGB(0,.5,.25);
+    assert.deepEqual(draw(),[0,.5,.25]);
+    sun.position.x=9;
+    assert.deepEqual(draw(),[0,.5,.25]);
+    assert.equal(bridge.diagnostics.shadowStats.casters,2,'the moved light still sees both boxes');
+    right.visible=false;camera.position.x=0;
+    assert.deepEqual(draw(),[1,0,0]);
+    assert.equal(bridge.diagnostics.shadowStats.casters,1,'a genuinely hidden object no longer casts');
+    right.visible=true;camera.position.x=3;
+    right.material.side=TC.DoubleSide;
+    await renderer.renderAsync(scene,camera);
+    assert.ok(bridge.diagnostics.prepareVersion>version,'a new raster state requires its own binding');
+  }finally{
+    renderer.dispose();box.dispose();left.material.dispose();blue.dispose();glass.dispose();
+  }
+});
+
 test('Studio fits the daylight map off origin, reuses it and respects authored shadow settings',async()=>{
   const TC=await import(pathToFileURL(path.join(root,'build/three.module.js')));
   const Renderer=createWebGLRendererClass(TC,{visualPreset:'studio',forwardStudio:true});

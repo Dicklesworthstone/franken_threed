@@ -895,6 +895,7 @@ function rankSpotCoverage(spots, receivers, camera, frustum) {
  */
 export function planAutoShadowStaging(nodes, {
   stagingMode = 'none',
+  captured = null,
   spotLayers = false,
   previousSpotOwner = null,
   receiverFrustum = null,
@@ -944,6 +945,9 @@ export function planAutoShadowStaging(nodes, {
   const bumpExcluded = (reason) => { excludedByReason[reason] = (excludedByReason[reason] ?? 0) + 1; };
 
   const isVisibleChain = (obj) => {
+    // Projection already folded ancestor visibility, exclusions and LOD
+    // into the accepted view. Its public parents may since have changed.
+    if (captured?.visibility.has(obj)) return captured.visibility.get(obj) && !excludedNodeObject?.(obj);
     for (let cur = obj; cur; cur = cur.parent) {
       if (cur.visible === false) return false;
       if (excludedNodeObject?.(cur)) return false;
@@ -964,6 +968,7 @@ export function planAutoShadowStaging(nodes, {
       if (obj.isMesh) bumpExcluded('hidden');
       continue;
     }
+    if (captured?.layers.has(obj) && !(captured.layers.get(obj) & captured.mask)) continue;
     if (layerFilter && !layerFilter(obj)) continue;
 
     if (obj.isLight) {
@@ -987,7 +992,8 @@ export function planAutoShadowStaging(nodes, {
     if (!obj.isMesh) continue;
 
     if (obj.castShadow) explicitCasterMeshCount++;
-    const mats = Array.isArray(obj.material) ? obj.material : obj.material ? [obj.material] : [];
+    const material = captured?.materials.has(obj) ? captured.materials.get(obj) : obj.material;
+    const mats = Array.isArray(material) ? material : material ? [material] : [];
     if (!mats.length) { bumpExcluded('no-material'); continue; }
     const allUnlit = mats.every(isUnlitMaterial);
     if (allUnlit) { bumpExcluded('unlit'); continue; }
@@ -1000,7 +1006,7 @@ export function planAutoShadowStaging(nodes, {
 
     const bounds = readMeshWorldBounds(obj);
     const hasBackSide = mats.some(m => m && (m.side === 1 || (three && m.side === three.BackSide)));
-    candidateMeshes.push({ mesh: obj, bounds, hasBackSide });
+    candidateMeshes.push({ mesh: obj, bounds, hasBackSide, material });
   }
 
   // Policy: unlit-only scene or no eligible directional/spot lights -> do nothing
@@ -1168,8 +1174,7 @@ export function planAutoShadowStaging(nodes, {
   // Sort casters by projected screen-space solid angle (r^2 / dist^2) and cap total
   // emitted draw weight (accounting for multi-material groups) strictly to maxDraws!
   const cap = Math.max(1, maxDraws);
-  const drawWeightOf = (mesh) => {
-    const mat = mesh?.material;
+  const drawWeightOf = ({mesh, material: mat}) => {
     if (Array.isArray(mat)) {
       const groups = mesh?.geometry?.groups;
       return Math.max(1, Array.isArray(groups) && groups.length ? groups.length : mat.length);
@@ -1177,12 +1182,12 @@ export function planAutoShadowStaging(nodes, {
     return 1;
   };
   let totalWeight = 0;
-  for (const item of casterPool) totalWeight += drawWeightOf(item.mesh);
+  for (const item of casterPool) totalWeight += drawWeightOf(item);
   let selectedCasters = casterPool;
   if (totalWeight > cap) {
     const scored = casterPool.map(item => {
       const b = item.bounds;
-      const w = drawWeightOf(item.mesh);
+      const w = drawWeightOf(item);
       if (!b || !camPos) return { item, weight: w, solidAngle: b?.r ?? 1 };
       const d2 = Math.max((b.cx - camPos[0]) ** 2 + (b.cy - camPos[1]) ** 2 + (b.cz - camPos[2]) ** 2, 1e-4);
       return { item, weight: w, solidAngle: (b.r * b.r) / d2 };

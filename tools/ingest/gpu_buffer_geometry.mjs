@@ -259,12 +259,13 @@ function describe(geometry, device) {
   return {owners, streams, layouts: Object.freeze(layouts), signature: JSON.stringify(layouts), channels,
     vertexCount, indexOwner, indexFormat, indexCount};
 }
-function range(geometry, extent) {
+function range(geometry, extent, previous) {
   const source = geometry.drawRange ?? {start: 0, count: Infinity};
   const start = integer(source.start, 0, Number.MAX_SAFE_INTEGER, 'draw-range start');
   const count = source.count === Infinity ? Infinity : integer(source.count, 0, Number.MAX_SAFE_INTEGER, 'draw-range count');
-  const first = Math.min(start, extent);
-  return Object.freeze({first, count: Math.min(count, extent - first)});
+  const first = Math.min(start, extent), remaining = Math.min(count, extent - first);
+  if (previous && Object.is(previous.first, first) && Object.is(previous.count, remaining)) return previous;
+  return Object.freeze({first, count: remaining});
 }
 function checkRanges(owner, length, sourceAttributeCallbacks) {
   if (!Array.isArray(owner.updateRanges) || typeof owner.clearUpdateRanges !== 'function' ||
@@ -289,6 +290,10 @@ function mergeRanges(ranges) {
   ranges.length = mergeIndex + 1;
 }
 
+// Shadow, color and spatial queries can consume the same residency many
+// times. Keep only its last frozen draw. Each update publishes a new key,
+// but an onUpload callback can see writes before publication (even on throw).
+const drawSnapshots = new WeakMap();
 /** Internal renderer handshake; ordinary deformers return null. No public shape
  * duck-typing admits fake buffers or a foreign device into the mutable path. */
 export function bufferGeometrySnapshot(handle, device) {
@@ -299,7 +304,17 @@ export function bufferGeometrySnapshot(handle, device) {
   const snapshot = state.current();
   if (!snapshot) fail('RELEASED', 'Call geometry.update() after releasing residency');
   snapshot.assertCurrent?.();
-  return {...snapshot, source: state.geometry, drawRange: range(state.geometry, snapshot.indexBuffer ? snapshot.indexCount : snapshot.vertexCount)};
+  const previous = drawSnapshots.get(snapshot);
+  const unchanged = previous && previous.primaryRevision === snapshot.primaryRevision &&
+    previous.indexRevision === snapshot.indexRevision;
+  // Snapshot the revisions before reading a potentially effectful drawRange.
+  const draw = unchanged ? null : {...snapshot, source: state.geometry};
+  const drawRange = range(state.geometry, snapshot.indexBuffer ? snapshot.indexCount : snapshot.vertexCount, previous?.drawRange);
+  if (unchanged && drawRange === previous.drawRange) return previous;
+  const result = draw ?? {...previous};
+  result.drawRange = drawRange;
+  drawSnapshots.set(snapshot, result);
+  return Object.freeze(result);
 }
 
 // A bit per referenced vertex and one box per 32 vertices. The boxes are
@@ -1231,5 +1246,10 @@ export function instanceAttributesSnapshot(handle, device) {
   const snapshot = state.current();
   if (!snapshot) fail('RELEASED', 'Call instances.update() after releasing residency');
   snapshot.assertCurrent?.();
-  return {...snapshot, instanceCount: instanceRange(state.geometry, snapshot.vertexCount).count};
+  const instanceCount = instanceRange(state.geometry, snapshot.vertexCount).count;
+  const previous = drawSnapshots.get(snapshot);
+  if (previous && Object.is(previous.instanceCount, instanceCount)) return previous;
+  const draw = Object.freeze({...snapshot, instanceCount});
+  drawSnapshots.set(snapshot, draw);
+  return draw;
 }

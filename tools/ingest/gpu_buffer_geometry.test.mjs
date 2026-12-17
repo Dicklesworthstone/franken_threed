@@ -450,16 +450,47 @@ test('spatial queries copy resident instance matrices, preserving partial writes
   assert.ok(read());
   assert.equal(values[28],9);
   const snapshot=instanceAttributesSnapshot(gpu,d);
+  assert.equal(instanceAttributesSnapshot(gpu,d),snapshot);
+  assert.ok(Object.isFrozen(snapshot));
+  object.count=1;
+  assert.equal(instanceAttributesSnapshot(gpu,d).instanceCount,1);
+  assert.equal(snapshot.instanceCount,2);
+  object.count=3;
+  assert.throws(()=>instanceAttributesSnapshot(gpu,d),{code:'GEOMETRY_GPU_SHAPE'});
   assert.equal(snapshot.copyPrimaryFloats(new Float32Array(33)),false);
   gpu.release();
+  assert.throws(()=>instanceAttributesSnapshot(gpu,d),{code:'GEOMETRY_GPU_RELEASED'});
   assert.equal(snapshot.copyPrimaryFloats(values),false);
 });
 
 test('draw ranges are read at consumption time without uploading CPU arrays',()=>{
   const d=geometryDevice(),g=geometry(),gpu=createGpuBufferGeometry(d,g);
+  const before=bufferGeometrySnapshot(gpu,d);
+  assert.equal(bufferGeometrySnapshot(gpu,d),before);
+  assert.ok(Object.isFrozen(before)&&Object.isFrozen(before.drawRange));
+  g.setDrawRange(-0,Infinity);
+  assert.ok(Object.is(bufferGeometrySnapshot(gpu,d).drawRange.first,-0));
   g.setDrawRange(1,1);assert.deepEqual(bufferGeometrySnapshot(gpu,d).drawRange,{first:1,count:1});
   g.setDrawRange(7,Infinity);assert.deepEqual(bufferGeometrySnapshot(gpu,d).drawRange,{first:3,count:0});
+  assert.deepEqual(before.drawRange,{first:0,count:3});
   assert.equal(d.writes.length,1);gpu.dispose();
+});
+
+test('draws in a throwing upload see the new resident revision without changing prior draws',t=>{
+  const d=geometryDevice(),g=geometry().setIndex([0,1,2]),gpu=createGpuBufferGeometry(d,g);
+  t.after(()=>gpu.dispose());
+  for(const [attribute,key] of [[g.attributes.position,'primaryRevision'],[g.index,'indexRevision']]){
+    const before=bufferGeometrySnapshot(gpu,d),revision=before[key];
+    let during;
+    attribute.array[0]=2;attribute.needsUpdate=true;
+    attribute.onUpload(()=>{during=bufferGeometrySnapshot(gpu,d);throw new Error('after write');});
+    assert.throws(()=>gpu.update(),/after write/);
+    assert.ok(during[key]>revision);
+    assert.equal(before[key],revision);
+    assert.equal(bufferGeometrySnapshot(gpu,d)[key],during[key]);
+    attribute.onUpload(()=>{});gpu.update();
+    assert.notEqual(bufferGeometrySnapshot(gpu,d),during);
+  }
 });
 
 test('native failures and device loss terminate and retire allocations',async()=>{

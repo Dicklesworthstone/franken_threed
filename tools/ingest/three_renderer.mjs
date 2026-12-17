@@ -2324,6 +2324,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
           camera = captureThreeCamera(THREE, camera);
           let profile = destination._dispatcher?.entry(scene)?.room, propCount = 0, propVertices = 0;
           materialFrame.instanceFrame = this._passInstances.capture(scene, camera, materialFrame, {
+            stageCasters: resolvedVisualStaging !== 'none' && destination === this && !overrideMaterial && !passCameraRequired && scene.isScene,
             selectRoomProp: forwardStudio && destination === this && !overrideMaterial && !passCameraRequired && scene.isScene ? object => {
               // The camera can turn away from an emitter or a partition
               // without removing it from the room's light transport.

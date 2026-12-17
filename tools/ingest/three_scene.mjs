@@ -793,6 +793,7 @@ export async function createGpuThreeScene(device,scene,{
     if(passOverride!==null&&!explicitShadowMap)return {light:null,plan:null};
     const plan=shadowApi.planAutoShadowStaging(nodes,{
       stagingMode:shadowStagingMode,
+      captured:passMaterialFrame?.instanceFrame?.staging,
       spotLayers:shadowSpotLayers,
       previousSpotOwner:shadowOwner?.source,
       receiverFrustum:camera&&!camera.isArrayCamera?frustum:null,
@@ -1363,7 +1364,7 @@ export async function createGpuThreeScene(device,scene,{
   };
   const poolInterface=(m,object)=>m.side===three.FrontSide && object && m===object.material && surfaceLight?.waterPlane?.(object);
   const descriptionKey=(m,topology,object,selected)=>(programCapable(m)&&object?topology+'|'+programVariant(object,selected):topology)+(implicitFlatOf(m,topology,object,selected)?'|flat':'')+(poolInterface(m,object)?'|water':'');
-  function materialDescription(m,clippingFrame,topology='triangles',object=null){
+  function materialDescription(m,clippingFrame,topology='triangles',object=null,selected){
     if(materialState(m)?.isShaderMaterial)return programDescription(m,topology,object);
     if(object&&programRoute()&&programSupport.shaderLibMaterial(m)){
       // GL point sizes need the program route; elsewhere the core path renders
@@ -1382,7 +1383,7 @@ export async function createGpuThreeScene(device,scene,{
       if(programTransmissionMode)return programDescription(m,topology,object);
       // Shader hooks (onBeforeCompile/onBeforeRender) need the material's own program.
       if(programDeformed.has(object)||programHooked.has(object)||
-        programGeometries_.has(object.geometry)||programGeometries_.has(fixedGeometry(object)?.geometry??executionGeometry(object.geometry))||
+        programGeometries_.has(object.geometry)||programGeometries_.has(selected??fixedGeometry(object)?.geometry??executionGeometry(object.geometry))||
         wireframeMaterial(m)&&(object.isInstancedMesh||hasThreeDeformation(object))||
         m.onBeforeCompile!==three.Material.prototype.onBeforeCompile||m.onBeforeRender!==three.Material.prototype.onBeforeRender)return programDescription(m,topology,object);
       // Program shadow maps are only read by programs: every receiver draws one.
@@ -1411,16 +1412,16 @@ export async function createGpuThreeScene(device,scene,{
             return programDescription(m,topology,object);
         }
       }
-      try{return coreDescription(m,clippingFrame,topology,object);}
+      try{return coreDescription(m,clippingFrame,topology,object,selected);}
       catch(error){
         if(error?.code!=='THREE_SCENE_MATERIAL'&&error?.code!=='THREE_SCENE_TEXTURE')throw error;
         try{return programDescription(m,topology,object);}
         catch(programError){throw new ThreeSceneError(programError.code?.replace(/^THREE_(SCENE|PROGRAM|WEBGL_PROGRAM)_/,'')||'MATERIAL',`${error.message}; ShaderLib route: ${programError.message}`);}
       }
     }
-    return coreDescription(m,clippingFrame,topology,object);
+    return coreDescription(m,clippingFrame,topology,object,selected);
   }
-  function coreDescription(m,clippingFrame,topology='triangles',object=null){
+  function coreDescription(m,clippingFrame,topology='triangles',object=null,selected){
     const source=m;m=materialState(m);
     if(programToneMapping())fail('TONE_MAPPING',`In-shader tone mapping needs every draw on the program route: ${m?.type}`);
     if(programColorOutput())fail('MATERIAL',`The selected output color space needs the source material program: ${m?.type}`);
@@ -1435,11 +1436,19 @@ export async function createGpuThreeScene(device,scene,{
       fail('MATERIAL',`Lit ${m.type} on ${topology} primitives is not admitted`);
     if(topology!=='triangles'&&!wire&&(m.map||m.alphaMap))fail('MATERIAL','Textured line/point primitives are not admitted');
     if(wire&&m.flatShading)fail('MATERIAL','Flat-shaded wireframes are not admitted');
-    for(const [key,descriptor] of Object.entries(Object.getOwnPropertyDescriptors(m)))
-      // r186 MeshPhysicalMaterial defines its own `reflectivity` accessor (an
-      // alias of ior, which is read directly); no other accessor is admitted.
-      if(!Object.hasOwn(descriptor,'value')&&!(key==='reflectivity'&&m.isMeshPhysicalMaterial))
-        fail('HOOK','Accessor-backed material fields are not admitted');
+    // Probe all descriptors, including proxy traps for symbols, without
+    // materializing a descriptor map and an entries array for every draw.
+    // Only string keys participated in Object.entries. The pinned physical
+    // material's reflectivity alias is the sole admitted accessor.
+    let accessor=false,reflectivity=false;
+    for(const key of Reflect.ownKeys(m)){
+      const descriptor=Object.getOwnPropertyDescriptor(m,key);
+      if(descriptor&&typeof key==='string'&&!Object.hasOwn(descriptor,'value')){
+        if(key==='reflectivity')reflectivity=true;
+        else accessor=true;
+      }
+    }
+    if(accessor||reflectivity&&!m.isMeshPhysicalMaterial)fail('HOOK','Accessor-backed material fields are not admitted');
     // The translated GL program cannot sample the local mirror. The
     // forward physical path supports clearcoat and authored F0/F90.
     const nativePhysical=m.isMeshPhysicalMaterial && (!programRoute() || object && surfaceLight?.planeReceiver?.(object));
@@ -1487,7 +1496,7 @@ export async function createGpuThreeScene(device,scene,{
     }
     const hashedAlphaKind=hashedAlphaKindOf(m);
     const promoteBimodal=hashedAlphaKind==='bimodal-blend';
-    const options={shading,...(topology==='triangles'?{}:{topology}),vertexColors:m.vertexColors,flatShading:shading==='unlit'?false:(m.flatShading===true||implicitFlatOf(source,topology,object)),
+    const options={shading,...(topology==='triangles'?{}:{topology}),vertexColors:m.vertexColors,flatShading:shading==='unlit'?false:(m.flatShading===true||implicitFlatOf(source,topology,object,selected)),
       // r186 NodeBuilder.isOpaque(): only non-transparent NormalBlending forces
       // output alpha to one; every other blending keeps the diffuse alpha.
       // F3D-VQ2.8: admitted bimodal foliage/hair cards render into opaque Thin-MRT
@@ -1720,7 +1729,7 @@ export async function createGpuThreeScene(device,scene,{
     const planned=new Map();
     for(const packet of nodeFrame.draws)nativeDrawBinding(packet,planned);
   }
-  function desired(nodes){
+  function desired(nodes,stagingPlan){
     const clippingFrame=clippingState();
     const out=[],descriptions=new Map(),seen=new Map(),usedGeometry=new Set(),usedInstances=new Set(),usedDeformations=new Set();
     const get=(m,topology='triangles',object=null)=>{
@@ -1743,8 +1752,12 @@ export async function createGpuThreeScene(device,scene,{
       const g=fixed?.geometry??executionGeometry(object.geometry),instanceSource=!fixed&&object.isInstancedMesh?executionInstance(object):null;
       const deformationSource=!fixed&&hasThreeDeformation(object)?object:null,key=deformationSource??instanceSource??g;
       const instanceSignature=instanceSource&&!instancedMorph(instanceSource)?instanceAdmission(instanceSource).signature:null;
-      const prop=surfaceLight && passMaterialFrame?.instanceFrame?.roomOnly?.get(object);
-      const source=prop?[prop]:sourceMaterials(object);
+      const captured=passMaterialFrame?.instanceFrame;
+      const prop=surfaceLight && captured?.roomOnly?.get(object);
+      // Only texture-free solids can enter here after the texture scan.
+      // Prepare their own binding so a later camera turn can use it directly.
+      const hidden=prop||(captured?.staging&&stagingPlan?.synthesized&&stagingPlan.casters.has(object)&&captured.staging.offCamera.get(object));
+      const source=hidden?[hidden]:sourceMaterials(object);
       for(const original of source){
         if(!original||!colorPhaseEnabled(original)&&!(shadowEnabled&&object.castShadow))continue;
         // The original controls list admission, not the selected program. Do not
@@ -1927,9 +1940,10 @@ export async function createGpuThreeScene(device,scene,{
       for(const source of pmremRequests)if(!pendingTextures.has(source)){await Promise.race([pmrem().generate(source),stopped]);live();}
       for(const source of cubeRequests)if(!pendingTextures.has(source)){await Promise.race([pmrem().convert(source),stopped]);live();}
       for(const source of sceneRequests){await Promise.race([pmrem().generateScene(source),stopped]);live();}
-      const nodes=graph(),request=desired(nodes),next=[];
+      const nodes=graph(),next=[];
       const selShadow=shadowEnabled?resolveShadowSelection(nodes,null):{light:null,plan:null};
       const selected=selShadow.light,prepStagingPlan=selShadow.plan;
+      const request=desired(nodes,prepStagingPlan);
       const shadowSignature=selected?shadowApi.inspectThreeShadow(selected,three).signature:null;
       const selectedBackground=backgroundEnabled?sourceBackground():null;
       const backgroundSignature=selectedBackground?backgroundApi.inspectThreeBackground(selectedBackground,three,backgroundOptions).signature:null;
@@ -2239,7 +2253,7 @@ export async function createGpuThreeScene(device,scene,{
         }
       }
       if(observeLiveOverride&&scene.overrideMaterial!==selectedOverride)fail('CHANGED','Source override material changed during preparation');
-      if(!sameDesired(request,desired(graph())))fail('CHANGED','Source structure changed while pipelines were being prepared');
+      if(!sameDesired(request,desired(graph(),prepStagingPlan)))fail('CHANGED','Source structure changed while pipelines were being prepared');
       if(shadowEnabled){
         const current=shadowLight(graph());
         if(current!==selected||(current&&!same(shadowSignature,shadowApi.inspectThreeShadow(current,three).signature)))
@@ -2579,7 +2593,7 @@ export async function createGpuThreeScene(device,scene,{
       const get=(m,topology,object,selected)=>{
         let byTopology=descriptions.get(m);if(!byTopology)descriptions.set(m,byTopology=new Map());
         const key=descriptionKey(m,topology,object,selected);
-        if(!byTopology.has(key))byTopology.set(key,materialDescription(m,clippingFrame,topology,object));return byTopology.get(key);
+        if(!byTopology.has(key))byTopology.set(key,materialDescription(m,clippingFrame,topology,object,selected));return byTopology.get(key);
       };
       function append(object,groupOrder,z,shadowPass=false){
         const fixed=fixedGeometry(object);
@@ -2635,7 +2649,8 @@ export async function createGpuThreeScene(device,scene,{
               (shadowPass?casterItems:object===waterTransmission?transparent:originalState.transmission>0?transmissive:(originalState.transparent&&!routeOpaqueHashed)?transparent:opaque).push({object,geometry:g,material,listMaterial:original,group,groupOrder,z,desc,bindings,shadowPass,
                 sourceGeometry:source,sourceGroup,renderOrder:sourceOrder(object)});
             }
-        const selectedMaterial=sourceMaterial(object);
+        const selectedMaterial=sourceMaterial(object)??(shadowPass&&frameStagingPlan?.synthesized
+          ?passMaterialFrame?.instanceFrame?.staging?.offCamera.get(object):null);
         if(Array.isArray(selectedMaterial))for(const group of fixed?.groups??source.groups)push(selectedMaterial[group.materialIndex],group);
         else push(selectedMaterial,null);
       }

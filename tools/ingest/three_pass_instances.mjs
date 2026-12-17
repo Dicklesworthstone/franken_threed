@@ -3,6 +3,7 @@ import {createThreePassGeometry} from './three_pass_geometry.mjs';
 import {createThreePassSkeletons, isOrdinaryPassMorphTexture} from './three_pass_deformation.mjs';
 
 const applyLodUpdate = Reflect.apply;
+const forwardProperties = Object.freeze(Object.create(null));
 
 // Keep light identity (including id and resource references) while freezing
 // the values consumed by the fixed packet and WebGLLights for this draw.
@@ -69,7 +70,13 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
     const owners = instanced ? sources : rigidSources;
     let state = owners.get(source);
     if (!state) {
-      const view = Object.create(source, Object.fromEntries(Object.entries({matrixWorld: new three.Matrix4(),
+      // Making every public Mesh a prototype gives otherwise identical
+      // meshes distinct shapes in V8, even after this packet retires. Keep
+      // inherited reads and writes on the private view through an empty
+      // forwarding proxy. Live draws continue to use the original mesh.
+      const base = !instanced && !skinned && Object.getPrototypeOf(source) === three.Mesh.prototype
+        ? new Proxy(source, forwardProperties) : source;
+      const view = Object.create(base, Object.fromEntries(Object.entries({matrixWorld: new three.Matrix4(),
         modelViewMatrix: new three.Matrix4(), normalMatrix: new three.Matrix3(),
         _listeners: {}, frustumCulled: false, isInstancedMesh: instanced, isSkinnedMesh: skinned, isBatchedMesh: false, morphTexture: null,
         onBeforeRender: three.Object3D.prototype.onBeforeRender, onAfterRender: three.Object3D.prototype.onAfterRender,
@@ -94,7 +101,7 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
     }
     return state;
   }
-  function capture(root, camera, frame, {maxValues = 1048576, sortObjects = true, required = true, captureTexture = null, shadowCasters = null, selectShadowCasters = null, selectRoomProp = null} = {}) {
+  function capture(root, camera, frame, {maxValues = 1048576, sortObjects = true, required = true, captureTexture = null, shadowCasters = null, selectShadowCasters = null, selectRoomProp = null, stageCasters = false} = {}) {
     if (!frame?.objects) return null;
     const candidates = new Map(), deformationObjects = new Set(), skeletonSources = new Set();
     for (const source of frame.objects.keys()) {
@@ -218,6 +225,9 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
     // upload: a hidden or layer-excluded updating light cannot thaw a map.
     if (selectShadowCasters) shadowCasters = selectShadowCasters(visibility, layers, camera);
     let roomOnly;
+    const staging = stageCasters ? {materials: new WeakMap(), offCamera: new WeakMap(),
+      visibility, layers, mask: camera.layers.mask} : null;
+    const materialState = material => frame.materials.get(material) ?? material;
     for (const object of geometries.keys()) {
       const candidate = candidates.get(object);
       if (visibility.get(object) && (layers.get(object) & camera.layers.mask) !== 0) {
@@ -366,6 +376,29 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
       hierarchy.set(view, hierarchy.get(source)); visibility.set(view, visibility.get(source));
       layers.set(view, layers.get(source)); orders.set(view, orders.get(source));
       let materials = frame.objects.get(source);
+      if (staging) {
+        // Private mesh views inherit the public material. Classifying that
+        // live value after a queued GUI edit would change this pass's sun.
+        staging.materials.set(view, Array.isArray(materials) ? materials.map(materialState) : materialState(materials));
+      }
+      // An ordinary camera turn can reveal other users of the exact same
+      // accepted streams. Keep their original material identities separately
+      // from the color list. Never make a culled object request an upload.
+      const shape = shapes.get(candidate.geometry);
+      if (!active && staging && shape && (!shape.index || shape.uploadIndex) &&
+          visibility.get(source) && (layers.get(source) & camera.layers.mask) &&
+          source.isMesh && !candidate.instanced && !candidate.skinned && !candidate.morph &&
+          materials && !Array.isArray(materials)) {
+        const m = frame.materials.get(materials);
+        const prototype = m && Object.getPrototypeOf(m);
+        if (m?.visible && !m.transparent && !m.alphaTest && !m.alphaHash && !m.alphaToCoverage &&
+            !m.wireframe && m.blending === three.NormalBlending &&
+            (prototype === three.MeshLambertMaterial?.prototype || prototype === three.MeshPhongMaterial?.prototype ||
+              prototype === three.MeshStandardMaterial?.prototype) &&
+            !Object.getOwnPropertyNames(m).some(key => (key === 'map' || key.endsWith('Map')) && m[key] != null)) {
+          staging.offCamera.set(view, materials);
+        }
+      }
       if (shapes.has(candidate.geometry)) {
         // Keep only material slots that actually entered geometry capture above
         // (visible, referenced by a group when multi-material, and in-range so
@@ -408,7 +441,7 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
     }
     pendingBytes += bytes;
     let released = false, publishedLod = false;
-    return {objects, hierarchy, visibility, layers, orders, lights, geometries, values, bytes, wireframes, deformations, deformationObjects, lods: frame.lods, roomOnly,
+    return {objects, hierarchy, visibility, layers, orders, lights, geometries, values, bytes, wireframes, deformations, deformationObjects, lods: frame.lods, roomOnly, staging,
       geometryView: source => geometryPackets.get(source)?.view,
       geometrySafe: () => [...geometryPackets.values()].every(packet => packet.safe()),
       deformationSafe: () => [...skeletonPackets.values()].every(packet => packet.safe()) &&
