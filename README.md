@@ -124,6 +124,16 @@ across frames. On full-frame perspective views with ordinary depth, the
 output shader samples nearby depth to shade creases and contact points.
 It skips translucent pixels and keeps the original 1× or 4× scene samples.
 
+Several forward Studio refinements draw on [Kinmel the Unquiet](https://kinmel-the-unquiet.norace.chatgpt.site/).
+On polished materials, Studio gives synthesized sunlight a finite disc
+to spread the brightest highlights. The effect fades out by roughness
+0.3. With a reused 1024×1024 directional shadow map and a light radius
+up to five texels, Studio can store depth bounds for 64×64 tiles in
+2,080 extra bytes per shadow uniform. It skips soft-shadow filtering
+only where the whole footprint is uniformly lit or shaded. Wet paving
+uses the reflected hit depth to keep foreground colors out of distant
+reflections and fades isolated hits back to the underlying stone.
+
 The default path also adapts three techniques from [Open Water](https://github.com/ivanfioravanti/open-water-webgpu/tree/71bd9234e783cbd370a34e573dfc6aca80f278c8).
 On eligible full-frame perspective views the HDR meter packs four scales
 of highlights into a 432 KiB texture. The output shader uses a cubic
@@ -176,7 +186,17 @@ The outer probes sit closer to walls, floors and ceilings, with tighter
 spacing in narrow recesses. Six directional colors at each probe provide
 rough reflections. Charts share 65,536 texels according to surface area
 and accumulate 128 to 768 samples per texel across rendered frames.
-Camera movement preserves the bake. The strongest spotlight (or the strongest
+Camera movement preserves the bake. In dry rooms lit by a directional
+light and its inferred sky, changing the light’s intensity preserves the
+accumulated paths. Independent ambient light, emissive panels and panorama
+lighting require a fresh bake when the sun changes. A fixed lamp can also
+reuse its bounce when its intensity changes and no area emitter shares
+its stored contribution. Moving a partition rebuilds the affected lighting.
+Within a probe cell, an axis-aligned opaque panel spanning the entire
+cross-section limits interpolation to the same side of the wall. Partial
+panels, panes of glass and ambiguous splits keep the ordinary blend.
+
+The strongest spotlight (or the strongest
 point light when no spotlight is present) samples 12 directions for one
 bounce. The visible part of the spotlight cone also scatters light.
 Transport stores 128×128 copies of color maps and uses each surface’s UV
@@ -196,8 +216,12 @@ prop and a stationary group, the renderer caches the stationary depth and
 draws the moving geometry over a copy. `sunUpdates` counts field rebuilds
 and `mirror.shadowDraws` counts prop shadow draws in the latest frame.
 
-The largest qualifying glossy plane reflects up to 32 rigid opaque meshes
-and 240,000 vertex references in a cached 512×512 mirrored view. Eligible
+In dry perspective views, Studio selects the glossy plane with the
+largest projected area inside the camera frustum. It skips an empty
+mirror view and restricts drawing to the projected region plus filter
+padding when the sampling footprint is bounded. Orthographic room
+views use physical area. The cached 512×512 mirrored view reflects up to
+32 rigid opaque meshes and 240,000 vertex references. Eligible
 meshes outside the camera frustum can still appear in reflections and
 shadows. Rectangular partitions occlude the view. Perspective cameras
 use the reflected view frustum to keep detail near the horizon.
