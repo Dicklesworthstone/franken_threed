@@ -19,11 +19,14 @@ pub mod csm_cache;
 pub mod deps;
 pub mod hierarchy;
 pub mod marching_cubes;
+#[cfg(feature = "std")]
+mod marching_cubes_field;
 pub mod marching_cubes_tables;
 pub mod marching_cubes_upload;
 pub mod scene_state;
 pub mod simd_compose;
 pub mod skeleton;
+pub mod transform_batch;
 
 pub use attribute_history::{
     AttributeHistory, ByteRange, PlannedUploadSlice, ReplicaGpuHistory, ReplicaUploadResult,
@@ -55,6 +58,8 @@ pub use marching_cubes::{
     AttributeDirtyFlags, DEFAULT_ISOLATION, DEFAULT_MAX_POLY_COUNT, DrawRange, MarchingCubesKernel,
     MarchingCubesUpdateReport,
 };
+#[cfg(feature = "std")]
+pub use marching_cubes::{MarchingCubesError, marching_cubes_field};
 pub use marching_cubes_upload::{
     MarchingCubesUploadFrame, MarchingCubesUploadPlanner, MarchingCubesUploadPolicy,
 };
@@ -66,4 +71,8 @@ pub use simd_compose::{
 };
 pub use skeleton::{
     SkeletonBatchError, evaluate_skeleton_palette_affine, evaluate_skeleton_palette_mat4,
+};
+pub use transform_batch::{
+    TRANSFORM_BATCH_STRIDE, TransformBatchError, update_transform_batch,
+    update_transform_batch_owned,
 };

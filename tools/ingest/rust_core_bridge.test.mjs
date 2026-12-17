@@ -7,12 +7,12 @@ import {buildApplication} from './build_application.mjs';
 import {createRustCoreWebGpuBridge} from './rust_core_bridge.mjs';
 import {launchChromeWebGpuSession} from '../../tests/e2e/webgpu_renderer/chrome_gpu_verify.mjs';
 
-test('buildApplication --specialize-rust-core bundles bridge + single-instance Wasm package and enforces requireRustWasm', async () => {
+test('buildApplication --specialize-rust-core packages CPU-only apps without claiming runtime ownership and enforces requireRustWasm', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'f3d-rust-core-build-'));
   const entry = path.join(tmp, 'app.mjs');
   fs.writeFileSync(entry, 'export const answer = 42;\n', 'utf8');
 
-  // Fake wasm-bindgen package directory to verify bundling & single-instance reporting
+  // A packaged dependency is not an executed Rust renderer component.
   const fakePkg = path.join(tmp, 'wasm_pkg');
   fs.mkdirSync(fakePkg);
   fs.writeFileSync(path.join(fakePkg, 'f3d_runtime.js'), 'export default async function init() {}\n', 'utf8');
@@ -26,8 +26,9 @@ test('buildApplication --specialize-rust-core bundles bridge + single-instance W
   });
   assert.equal(res1.rustCore.enabled, true);
   assert.equal(res1.rustCore.wasmBundled, true);
-  assert.equal(res1.rustCore.singleWasmInstance, true);
-  assert.equal(res1.rustCore.implementationOwner, 'rust-wasm-f3d-runtime');
+  assert.equal(res1.rustCore.runtimeIntegrated, false);
+  assert.equal(res1.rustCore.singleWasmInstance, false);
+  assert.equal(res1.rustCore.implementationOwner, 'packaged-wasm-not-executed');
   assert.equal(res1.rustCore.wasmBytes, 8);
   assert.ok(res1.emittedFiles.includes('f3d_rust_core_bridge.mjs'));
   assert.ok(res1.emittedFiles.includes('f3d_wasm/f3d_runtime.js'));

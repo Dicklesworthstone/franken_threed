@@ -518,8 +518,26 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       throw error;
     }
   };
+  const nativeDeformationProfile = object =>
+    (!object.isSkinnedMesh || object.skeleton?.boneMatrices instanceof Float32Array) &&
+    (object.geometry?.morphAttributes?.position?.length > 0 ||
+      !Object.values(object.geometry?.morphAttributes ?? {}).some(targets => targets?.length));
+  const normalMaterials = renderer?.isWebGPURenderer === true ? hookCandidates.flatMap(object =>
+    (Array.isArray(object.material) ? object.material : [object.material]).map(material =>
+      material?.allowOverride === true && overrideMaterial !== null ? overrideMaterial : material))
+    .filter(material => material?.isMeshNormalMaterial === true || material?.isMeshNormalNodeMaterial === true) : [];
+  // Normal colors contain a cached source color-space conversion even in the
+  // default working space. Own their first graph, while preserving legacy
+  // deformation companions that cannot join the native attribute owner.
+  const nativeNormalScene = normalMaterials.length > 0 &&
+    !normalMaterials.some(material => fixedMaterialHistory.get(renderer)?.has(material)) &&
+    hookCandidates.every(object => nativeDeformationProfile(object) &&
+      (!object.isInstancedMesh || object.instanceMatrix?.count > 0 &&
+        (object.instanceColor == null || object.instanceColor.count > 0)) &&
+      !attributeOwners(object).some(owner => fixedAttributeHistory.get(renderer)?.has(owner)));
   const nativeSelection = (object, effective) => bundleMembers.has(object) ||
     object.geometry?.isInstancedBufferGeometry === true || object.isBatchedMesh === true ||
+    nativeNormalScene && effective.some(material => material?.isMeshNormalMaterial === true || material?.isMeshNormalNodeMaterial === true) ||
     // Ordinary native-WebGPU instances need the source uniform/attribute
     // split from their first draw. A later node or callback must reuse those
     // uploaded generations, not initialize another owner from edited CPU data.
@@ -535,9 +553,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     // Nonstandard palettes and morph channels outside the source node owner
     // keep their established deformation route.
     (object.isSkinnedMesh === true || object.geometry?.morphAttributes?.position?.length > 0) &&
-      (!object.isSkinnedMesh || object.skeleton?.boneMatrices instanceof Float32Array) &&
-      (object.geometry?.morphAttributes?.position?.length > 0 ||
-        !Object.values(object.geometry?.morphAttributes ?? {}).some(targets => targets?.length)) &&
+      nativeDeformationProfile(object) &&
       !visualMotion(object, effective) &&
       !attributeOwners(object).some(owner => fixedAttributeHistory.get(renderer)?.has(owner)) ||
     // Mesh billboards and point materials need the source primitive builder.
@@ -564,9 +580,16 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   // taking fixed snapshots before/after all node callbacks would move effects.
   // The retained builder prepares shaders, while the new backend submits every
   // draw. Keep this owner when nodes are later removed from the same root.
+  // Fixed normal shaders decode packed sRGB without a primary conversion.
+  // Other working spaces need the source graph; keep that existing captured
+  // owner after a switch back, including its shader and attribute histories.
+  const nativeWorkingColorSpace = renderer?.isWebGPURenderer === true && renderer._shaderEncodedOutput !== true &&
+    three.ColorManagement?.workingColorSpace !== undefined &&
+    three.ColorManagement.workingColorSpace !== three.LinearSRGBColorSpace;
   let nativeCompanionScene = false;
   if (bundles && renderer && !shadowPass) {
     nativeCompanionScene = nativeSceneHistory.get(renderer)?.has(renderRoot) === true ||
+      nativeWorkingColorSpace ||
       freshOrdinaryShadowScene(three, renderRoot, camera, renderer, hierarchy, visibility, preferFixedVisualPipeline);
     let native = bundleSelections.some(selection => selection.warm && selection.entry.draws.length > 0), fixed = false;
     for (const object of hierarchy.keys()) {
@@ -604,6 +627,13 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       fail('SHADOW', 'Native shadow casters currently require the source shadow override material');
     const effective = originals.map(original => object !== backgroundMesh && original?.allowOverride === true && overrideMaterial !== null ? overrideMaterial : original);
     if (!(nativeCompanionScene && renderable(object)) && !nativeSelection(object, effective)) continue;
+    // ColorManagement changes do not invalidate an existing source shader.
+    // A prior fixed normal program has no retained source conversion graph to
+    // promote. Disposal supplies the source reconstruction boundary instead.
+    if (nativeWorkingColorSpace && effective.some(material =>
+      (material?.isMeshNormalMaterial === true || material?.isMeshNormalNodeMaterial === true) &&
+      fixedMaterialHistory.get(renderer)?.has(material)))
+      fail('COLOR_SPACE_CACHE', 'Changing a fixed normal material to another working color space requires material.dispose()');
     for (const material of effective) nativeMaterialExtension(material);
     if (!shadowPass && effective.some((material, index) => material !== originals[index])) nativeOverrides = true;
     // A mesh's material groups share one geometry owner. Admit all its groups

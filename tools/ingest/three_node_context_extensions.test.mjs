@@ -282,6 +282,151 @@ test('context admission retains unsupported-field, accessor and material-context
   assert.equal(reads, 0); assert.deepEqual(f.trace, []); assert.equal(f.programs.diagnostics.programs, 0);
 });
 
+for (const ownership of ['custom-geometry', 'lazy-geometry'])
+for (const family of ['MeshBasic', 'MeshStandard', 'MeshPhysical'])
+test(`${ownership} ${family} material contexts override renderer lighting and retain source construction`, t => {
+  const f = fixture(t, family, ownership), a = f.add(), b = f.add();
+  const rendererAO = N.uniform(.125).setName('rendererGeometryAO');
+  const materialAO = N.uniform(.375).setName('materialGeometryAO');
+  const irradiance = N.uniform(new T.Vector3(.25, .5, .75)).setName('materialGeometryGI');
+  f.renderer.contextNode = N.builtinAOContext(rendererAO);
+  f.material.contextNode = N.builtinGIContext(materialAO, irradiance);
+  const hooks = f.material.contextNode.value;
+  for (const key of ['getAO', 'getGI']) {
+    const original = hooks[key]; hooks[key] = (...args) => { f.trace.push('material-' + key); return original(...args); };
+  }
+  f.programs.inspect(f.material, a.object, f.context(a));
+  assert.deepEqual(f.trace, [], 'admission does not run authored context or geometry setup');
+  const first = f.compare(a), shared = f.compare(b);
+  assert.equal(first.reference, shared.reference);
+  assert.notEqual(first.descriptor, shared.descriptor);
+  assert.match(first.descriptor.fragment, /materialGeometryAO/);
+  assert.doesNotMatch(first.descriptor.fragment, /rendererGeometryAO/);
+  const accepted = f.capture(a, first), saved = accepted.uniforms.map(bytes => bytes.slice());
+  materialAO.value = .875; irradiance.value.set(.125, .625, .875); f.renderer.info.calls++;
+  assert.equal(f.compare(a).descriptor, first.descriptor);
+  assert.notDeepEqual(f.capture(a, first).uniforms, accepted.uniforms);
+  assert.deepEqual(accepted.uniforms, saved);
+
+  const replacement = N.uniform(.625).setName('replacementGeometryAO');
+  f.material.contextNode = N.builtinAOContext(replacement); f.renderer.info.calls++;
+  assert.equal(f.compare(a).descriptor, first.descriptor, 'unversioned material context replacement retains the source graph');
+  f.capture(a, first);
+  f.material.needsUpdate = true;
+  const rebuilt = f.compare(a);
+  assert.notEqual(rebuilt.reference, first.reference);
+  assert.notEqual(rebuilt.descriptor, first.descriptor);
+  assert.match(rebuilt.descriptor.fragment, /replacementGeometryAO/);
+  f.capture(a, rebuilt);
+});
+
+for (const ownership of ['custom-geometry', 'lazy-geometry'])
+test(`${ownership} material UV and LOD contexts keep nested source precedence and invalidation`, t => {
+  const f = fixture(t, 'MeshBasic', ownership), item = f.add();
+  const texture = new T.DataTexture(new Uint8Array(16).fill(255), 2, 2);
+  texture.minFilter = texture.magFilter = T.LinearFilter; texture.needsUpdate = true;
+  f.material.map = texture; t.after(() => texture.dispose());
+  const uv = N.uniform(new T.Vector2(.125, .375)).setName('materialGeometryUV');
+  const replacement = N.uniform(new T.Vector2(.625, .875)).setName('replacementGeometryUV');
+  f.renderer.contextNode = N.context({getUV: () => { f.trace.push('renderer-uv'); return N.vec2(0); }});
+  const child = N.context({getUV: () => { f.trace.push('material-child-uv'); return uv; }});
+  f.material.contextNode = N.context(child, {getUV: () => { f.trace.push('material-parent-uv'); return N.vec2(1); },
+    getTextureLevel: () => { f.trace.push('material-lod'); return N.float(0); }, forceUVContext: true});
+  const first = f.compare(item); assert.match(first.descriptor.fragment, /materialGeometryUV/);
+  assert.match(first.descriptor.fragment, /textureSampleLevel/);
+  f.capture(item, first);
+  child.value.getUV = () => { f.trace.push('replacement-uv'); return replacement; };
+  child.needsUpdate = true; f.renderer.info.calls++;
+  assert.equal(f.compare(item).descriptor, first.descriptor); f.capture(item, first);
+  f.material.needsUpdate = true;
+  assert.equal(f.compare(item).descriptor, first.descriptor, 'cached root graph key retains a child-only version');
+  f.material.contextNode.needsUpdate = true; f.material.needsUpdate = true;
+  assert.equal(f.compare(item).descriptor, first.descriptor, 'hook closures are not part of the source node graph key');
+  f.material.contextNode = N.context(child, {getTextureLevel: () => N.float(0), forceUVContext: true});
+  f.material.needsUpdate = true;
+  const rebuilt = f.compare(item);
+  assert.notEqual(rebuilt.descriptor, first.descriptor);
+  assert.match(rebuilt.descriptor.fragment, /replacementGeometryUV/); f.capture(item, rebuilt);
+});
+
+for (const ownership of ['custom-geometry', 'lazy-geometry'])
+for (const sceneLighting of [true, false])
+test(`${ownership} authored material lights retain source selection, uniforms and disposal with scene lighting=${sceneLighting}`, t => {
+  const f = fixture(t, 'MeshStandard', ownership), a = f.add(), b = f.add();
+  const firstLight = new T.AmbientLight(new T.Color(.125, .25, .5));
+  const nextLight = new T.AmbientLight(new T.Color(.625, .75, .875));
+  const irradiance = N.uniform(new T.Vector3(.1875, .3125, .5625)).setName('authoredGeometryGI');
+  const ao = N.uniform(.375).setName('authoredGeometryAO');
+  const list = [firstLight, new T.IrradianceNode(irradiance), new T.AONode(ao)];
+  f.material.lightsNode = N.lights(list); f.material.lights = false;
+  f.renderer.lighting.enabled = sceneLighting;
+  firstLight.visible = false; firstLight.layers.set(3);
+  const first = f.compare(a), shared = f.compare(b);
+  assert.equal(first.reference, shared.reference);
+  const accepted = f.capture(a, first), saved = accepted.uniforms.map(bytes => bytes.slice());
+  assert.ok(values(accepted).includes(.375)); assert.match(first.descriptor.fragment, /authoredGeometryGI/);
+  firstLight.color.setRGB(.25, .5, .75); irradiance.value.set(.625, .75, .875); ao.value = .8125;
+  f.renderer.info.calls++;
+  assert.equal(f.compare(a).descriptor, first.descriptor);
+  assert.notDeepEqual(f.capture(a, first).uniforms, accepted.uniforms);
+  assert.deepEqual(accepted.uniforms, saved);
+
+  list.splice(0, 1, nextLight); f.renderer.info.calls++;
+  assert.equal(f.compare(a).descriptor, first.descriptor, 'unversioned authored light edits retain source construction');
+  f.capture(a, first);
+  f.material.lightsNode.needsUpdate = true; f.material.needsUpdate = true;
+  const rebuilt = f.compare(a); assert.notEqual(rebuilt.descriptor, first.descriptor); f.capture(a, rebuilt);
+  f.material.dispose();
+  const disposed = f.compare(a); assert.notEqual(disposed.descriptor, rebuilt.descriptor); f.capture(a, disposed);
+  assert.equal(firstLight.parent, null, 'explicit selection does not reparent authored lights');
+});
+
+for (const ownership of ['custom-geometry', 'lazy-geometry'])
+for (const feature of ['context', 'lights'])
+for (const phase of ['context', 'before', 'update'])
+test(`${ownership} material ${feature} replacement during ${phase} preserves the selected source graph`, t => {
+  const run = reference => {
+    const f = fixture(t, 'MeshStandard', ownership), item = f.add();
+    const original = N.uniform(.375).setName('initialGeometryAO');
+    const replacement = N.uniform(.875).setName('nextGeometryAO'); let changed = false;
+    const change = at => {
+      if (changed || at !== phase) return;
+      changed = true; f.trace.push('change:' + at);
+      if (feature === 'context') f.material.contextNode = N.builtinAOContext(replacement);
+      else f.material.lightsNode = N.lights([new T.IrradianceNode(N.vec3(.625))]);
+      f.material.needsUpdate = true;
+    };
+    f.material.contextNode = N.context({getAO() { f.trace.push('ao'); change('context'); return original; }});
+    if (feature === 'lights') f.material.lightsNode = N.lights([new T.IrradianceNode(N.vec3(.125))]);
+    original.updateBeforeType = 'object';
+    original.updateBefore = frame => {
+      assert.equal(frame.object, item.object); assert.equal(frame.material, f.material);
+      f.trace.push('before'); change('before');
+    };
+    original.onObjectUpdate(frame => {
+      assert.equal(frame.object, item.object); assert.equal(frame.renderer, f.renderer);
+      f.trace.push('update'); change('update'); return original.value;
+    });
+    const snapshots = [], selected = [], shaders = [];
+    for (let i = 0; i < 2; i++) {
+      f.renderer.info.calls++;
+      if (reference) {
+        const result = f.reference(item); selected.push(result.reference);
+        shaders.push([canonical(result.reference.vertexShader), canonical(result.reference.fragmentShader)]);
+        snapshots.push(f.referenceDraw(result.source));
+      } else {
+        const descriptor = f.compile(item); selected.push(descriptor);
+        shaders.push([canonical(descriptor.vertex), canonical(descriptor.fragment)]);
+        f.programs.before(descriptor, f.context(item));
+        const packet = f.programs.captureDraw(descriptor, {...f.context(item), beforeDone: true});
+        f.programs.after(descriptor, f.context(item)); snapshots.push(unpack(descriptor, packet));
+      }
+    }
+    assert.equal(changed, true); return {trace: f.trace, shaders, snapshots, rebuilt: selected[0] !== selected[1]};
+  };
+  assert.deepEqual(run(false), run(true));
+});
+
 for (const phase of ['key', 'setup', 'context', 'before', 'update'])
 for (const transition of ['version', 'replacement'])
 test(`renderer context ${transition} during ${phase} preserves source construction and update timing`, t => {
@@ -327,6 +472,32 @@ test(`renderer context ${transition} during ${phase} preserves source constructi
   const expected = run(true), actual = run(false);
   assert.deepEqual(actual, expected, 'the current draw retains its selected graph and the following draw observes the source root key');
   assert.equal(actual.rebuilt, phase !== 'key', 'a key callback already contributes its new context to the initial cache key');
+});
+
+for (const ownership of ['custom-geometry', 'lazy-geometry'])
+for (const action of ['throw', 'dispose'])
+test(`${ownership} material context edits survive cache-key ${action} without replaying the selected graph`, t => {
+  const run = reference => {
+    const f = fixture(t, 'MeshStandard', ownership), item = f.add();
+    f.material.contextNode = N.builtinAOContext(N.uniform(.375).setName('priorMaterialAO'));
+    const select = () => reference ? f.reference(item) : {descriptor: f.compile(item)};
+    const initial = select(); let changed = false;
+    f.material.userData.onKey = () => {
+      if (changed) return;
+      changed = true; f.trace.push(action);
+      f.material.contextNode.value.getAO = () => N.uniform(.875).setName('editedMaterialAO');
+      if (action === 'throw') throw new Error('geometry material key failure');
+      f.material.dispose();
+    };
+    f.material.needsUpdate = true;
+    if (action === 'throw') assert.throws(select, /geometry material key failure/);
+    const selected = select(), graph = selected.reference ?? selected.descriptor;
+    const uniforms = reference ? f.referenceDraw(selected.source) :
+      unpack(selected.descriptor, f.programs.captureDraw(selected.descriptor, f.context(item)));
+    return {trace: f.trace, shader: [canonical(graph.vertexShader ?? graph.vertex), canonical(graph.fragmentShader ?? graph.fragment)],
+      uniforms, retained: (initial.reference ?? initial.descriptor) === graph};
+  };
+  assert.deepEqual(run(false), run(true));
 });
 
 test('renderer context changes remain visible when a custom key comparison throws or disposes its owner', t => {

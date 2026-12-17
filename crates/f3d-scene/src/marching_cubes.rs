@@ -19,6 +19,8 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
+#[cfg(feature = "std")]
+pub use crate::marching_cubes_field::{MarchingCubesError, marching_cubes_field};
 use f3d_math::{Sphere, Vector3, js_sign};
 
 use crate::marching_cubes_tables::{EDGE_TABLE, TRI_TABLE};

@@ -90,6 +90,7 @@ function addAllocationWitnesses(code, enabled, edits, headers) {
   addNumericAllocations(code,role,OBJECTS,edits,headers,{
     dispatcher, vector:attributes || skin, interleaved:attributes, box,
   });
+  return dispatcher && (role === 'core' || role === 'dispatcher');
 }
 
 /**
@@ -143,7 +144,7 @@ export function marchingCubesRollupPlugin(options={}) {
       }
       const normalCandidate=code.includes('class BufferGeometry') || code.includes('class BufferAttribute') || code.includes('class Vector3');
       const finish=(sources={})=>withNormalClassIndex(code,()=>{
-        addAllocationWitnesses(code,kernelEnabled,edits,headers);
+        if (addAllocationWitnesses(code,kernelEnabled,edits,headers)) registrations++;
         if(kernelEnabled('skinnedBounds') && ['SkinnedMesh','Mesh','Vector4','Sphere','Box3','Vector3','BufferAttribute','BufferGeometry'].some(name=>code.includes('class '+name))) {
           const skinned=specializeSkinnedBounds(code,{...sources,runtimeModule:SKIN_BOUNDS,maxMemoryPages,maxIterations});
           if(skinned.report)skinBoundsReports.push({id,...skinned.report});

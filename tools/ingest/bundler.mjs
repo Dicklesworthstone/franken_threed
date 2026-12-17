@@ -576,7 +576,7 @@ export function f3dRollupPlugin(options = {}) {
       // to rewrite; skipping redundant Acorn AST reparsing avoids multi-second
       // overhead on every routed application build.
       if (
-        (id.startsWith(INGEST_RUNTIME_PREFIX) || id.startsWith(COMPAT_RUNTIME_PREFIX) ||
+        (id === RUST_CORE_LOADER_ID || id.startsWith(INGEST_RUNTIME_PREFIX) || id.startsWith(COMPAT_RUNTIME_PREFIX) ||
           id.startsWith(ROUTED_RENDERER_PREFIX)) &&
         !inlineModules.has(id) &&
         !options.entryUrls?.has(id) &&
@@ -924,6 +924,7 @@ export function f3dRollupPlugin(options = {}) {
  * }>}
  */
 const ROUTED_RENDERER_PREFIX = "\0f3d-renderer-route:";
+const RUST_CORE_LOADER_ID = "\0f3d-rust-core-loader";
 const THREE_RENDERER_URL = new URL("./three_renderer.mjs", import.meta.url).href;
 const RENDERER_FACTORIES = {
   WebGPURenderer: "createWebGPURendererClass",
@@ -945,6 +946,7 @@ const RENDERER_FACTORIES = {
  * @returns {import('rollup').Plugin}
  */
 export function rendererRoutePlugin({ targets, exactSites = [], postprocessingTransforms = [], gpuComputationTransforms = [], visualPreset = "parity", forwardStudio = false, visualStaging, agxLook, dof = null, renderScale, idleRefine, shaderF16, adaptiveGovernor, motionBlur, hizCulling, skyBackdrop = false,
+  rustCoreModuleUrl = null, rustTransformBatches = false, rustMarchingCubesFields = false,
   visualWasm = false, requireRustWasm = false, webglFramebufferCopy = false, pretranslatedShaders = [], fixedMaterials = [] }) {
   const runtime = "./f3d_wasm/f3d_runtime.js";
   // Expanded ShaderLib sources repeat entire chunks. Decode a large table
@@ -1028,6 +1030,7 @@ const f3dOcclusion = import.meta.f3dDracoOcclusion;
     },
     async resolveId(source, importer, resolveOptions) {
       if (codec && source === codecId && importer?.startsWith(ROUTED_RENDERER_PREFIX)) return codecId;
+      if (rustCoreModuleUrl && source === RUST_CORE_LOADER_ID) return source;
       if (source.startsWith(ROUTED_RENDERER_PREFIX)) return source;
       // Resolve facade imports from the backing module's URL. Passing the
       // virtual ID to the ingestion resolver turns its NUL prefix into an
@@ -1039,12 +1042,32 @@ const f3dOcclusion = import.meta.f3dDracoOcclusion;
           ...resolveOptions, skipSelf: true,
         });
       }
+      if (importer === RUST_CORE_LOADER_ID) {
+        return this.resolve(source, rustCoreModuleUrl, { ...resolveOptions, skipSelf: true });
+      }
       const resolved = await this.resolve(source, importer, { ...resolveOptions, skipSelf: true });
       if (!resolved || resolved.external || !byUrl.has(resolved.id)) return null;
       routed.add(resolved.id);
       return ROUTED_RENDERER_PREFIX + resolved.id;
     },
     load(id) {
+      if (rustCoreModuleUrl && id === RUST_CORE_LOADER_ID) {
+        // One lazy edge and one initialization promise serve every routed
+        // renderer in this graph. Constructor/import evaluation stays sync;
+        // renderer.init() owns both initialization and ABI failures.
+        return `${rustTransformBatches ? 'import {installRustTransformBatch} from "\\u0000f3d-transform-batch-adapter";\n' : ''}${rustMarchingCubesFields ? 'import {installRustMarchingCubesField} from "\\u0000f3d-marching-cubes-adapter";\n' : ''}let pending;
+export function loadRustCore() {
+  return pending ??= import(${JSON.stringify(rustCoreModuleUrl)}).then(async module => {
+    if (typeof module.default !== 'function' || typeof module.WasmUniformPageAllocator !== 'function')
+      throw new Error('RUST_CORE_ABI: expected wasm-bindgen initializer and WasmUniformPageAllocator');
+    await module.default();
+    ${rustTransformBatches ? 'installRustTransformBatch(module);' : ''}
+    ${rustMarchingCubesFields ? 'installRustMarchingCubesField(module);' : ''}
+    return module;
+  });
+}
+`;
+      }
       if (codec && id === codecId) return codec;
       if (!id.startsWith(ROUTED_RENDERER_PREFIX)) return null;
       const url = id.slice(ROUTED_RENDERER_PREFIX.length);
@@ -1058,12 +1081,14 @@ const f3dOcclusion = import.meta.f3dDracoOcclusion;
         (fixedMaterials.length ? `, fixedMaterials: ${JSON.stringify(fixedMaterials)}` : "") : "";
       const runtimeArg = encodedCopy ? ", webglFramebufferCopy: true" : visualWasm && presetArg
         ? `, loadVisualWasm: () => import(${JSON.stringify(runtime)}), requireRustWasm: ${Boolean(requireRustWasm)}` : "";
+      const rustArg = rustCoreModuleUrl ? ", loadRustCore: F3D_LOAD_RUST_CORE" : "";
       return (
         (codec && name === "WebGLRenderer" ? `import { inflateSync } from ${JSON.stringify(codecId)};\n` : "") +
         `export * from ${upstream};\n` +
         `import * as F3D_THREE from ${upstream};\n` +
         `import { ${factory}, createPMREMGeneratorClass } from ${JSON.stringify(THREE_RENDERER_URL)};\n` +
-        `export const ${name} = ${factory}(F3D_THREE, { exactBackend: F3D_THREE.${name}, scene: { texture: { maxTextureBytes: 1024 * 1024 * 1024 } }${presetArg}${runtimeArg}${shaderArg} });\n` +
+        (rustCoreModuleUrl ? `import { loadRustCore as F3D_LOAD_RUST_CORE } from ${JSON.stringify(RUST_CORE_LOADER_ID)};\n` : "") +
+        `export const ${name} = ${factory}(F3D_THREE, { exactBackend: F3D_THREE.${name}, scene: { texture: { maxTextureBytes: 1024 * 1024 * 1024 } }${presetArg}${rustArg}${runtimeArg}${shaderArg} });\n` +
         // PMREM needs renderer internals; new-backend renderers get the
         // environment-capture substitute, any other renderer the upstream class.
         `export const PMREMGenerator = createPMREMGeneratorClass(F3D_THREE, { exactBackend: F3D_THREE.PMREMGenerator });\n`
@@ -1225,7 +1250,10 @@ export async function bundleWithRollup(entryPath, options = {}) {
     orderedEntryIds.push(entryUrl);
   }
 
-  const routePlugin = options.rendererRoute ? rendererRoutePlugin(options.rendererRoute) : null;
+  const routePlugin = options.rendererRoute ? rendererRoutePlugin({...options.rendererRoute,
+    rustTransformBatches: Boolean(marchingPlugin && (!options.enabledLibraryKernels || options.enabledLibraryKernels.has('transformBatches'))),
+    rustMarchingCubesFields: Boolean(marchingPlugin && (!options.enabledLibraryKernels || options.enabledLibraryKernels.has('marchingCubes'))),
+  }) : null;
   const publicPeers = new Map();
   if (options.networkedImports && isHtml) {
     for (const [name, value] of Object.entries(importMap.imports ?? {})) {

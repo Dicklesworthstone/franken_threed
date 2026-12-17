@@ -26,7 +26,7 @@ const validatedByDevice = new WeakMap(), maxSharedPipelines = 256;
 const NO_RESOURCES = Object.freeze([]);
 
 export function createThreeNodeProgramMeshes({device, format, colorFormats = format === null ? [] : [format], depthFormat, sampleCount, maxDraws, initialDraws = maxDraws,
-  label, fail, scoped, lost = device.lost, maxUniformBytes = 64 * 1024 * 1024, maxBindGroups = 4}) {
+  label, fail, scoped, lost = device.lost, maxUniformBytes = 64 * 1024 * 1024, maxBindGroups = 4, createUniformPageAllocator}) {
   const limit = message => fail('ANIMATION_RENDER_LIMIT', message);
   if (!Number.isSafeInteger(maxDraws) || maxDraws < 1 || maxDraws > 65536 ||
       !Number.isSafeInteger(initialDraws) || initialDraws < 1 || initialDraws > maxDraws ||
@@ -69,7 +69,7 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
     let arena = arenas.get(index);
     if (!arena) {
       arena = createProgramUniformArena(device, {maxDraws, initialDraws, label: `${label}/node-group-${index}`,
-        fail, scoped, lost, maxBytes: perGroupBytes});
+        fail, scoped, lost, maxBytes: perGroupBytes, createUniformPageAllocator});
       arenas.set(index, arena);
     }
     return arena;

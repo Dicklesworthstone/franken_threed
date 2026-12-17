@@ -2378,6 +2378,7 @@ export async function createGpuAnimationRenderer(
     glRows = false,
     visualQuality = null,
     mrtGbuffer = null,
+    createUniformPageAllocator,
   } = {},
 ) {
   if (mrtGbuffer !== null) {
@@ -2499,6 +2500,8 @@ export async function createGpuAnimationRenderer(
     fail("ANIMATION_RENDER_LIMIT", "Uniform alignment must be a power of two");
   const stride = Math.ceil(packetBytes / alignment) * alignment,
     arenaBytes = stride * maxDraws;
+  if (createUniformPageAllocator && arenaBytes > 0xfffffffc)
+    fail("ANIMATION_RENDER_LIMIT", "Draw arena exceeds the uniform allocator page capacity");
   limit("maxBufferSize", arenaBytes);
   limit("maxUniformBufferBindingSize", packetBytes);
   limit("maxDynamicUniformBuffersPerPipelineLayout", 1);
@@ -2542,7 +2545,7 @@ export async function createGpuAnimationRenderer(
     disposed = false,
     terminal = null,
     busy = false;
-  let drawCallCount = 0, bundleCache = null;
+  let drawCallCount = 0, bundleCache = null, fixedUniformAllocator = null, fixedUniformPlan = null;
   let releaseDeviceLoss = null;
   let version = 0,
     drawCount = 0,
@@ -2756,6 +2759,9 @@ export async function createGpuAnimationRenderer(
     programs?.dispose();
     nodePrograms?.dispose();
     surfaceLight?.dropCache?.();
+    const previousAllocator = fixedUniformAllocator; fixedUniformAllocator = null;
+    fixedUniformPlan = null;
+    previousAllocator?.dispose();
     for (const buffer of buffers.keys()) forget(buffer);
     if (sharedBuffers)
       for (const bucket of sharedBuffers.values())
@@ -2795,7 +2801,7 @@ export async function createGpuAnimationRenderer(
   stopped.catch(() => {});
   // Compiled source programs (ShaderMaterial) share this renderer's passes/order.
   const programs = createProgramMeshes({device, format, colorFormats, depthFormat, sampleCount, maxDraws, label, fail, scoped, lost,
-    preparedPrograms, prepareFixedLayout: fixedMaterials.length ? prepareFixedLayout : null});
+    createUniformPageAllocator, preparedPrograms, prepareFixedLayout: fixedMaterials.length ? prepareFixedLayout : null});
   // Native Three node builders provide WGSL and bind-group layouts directly.
   // Keep their group order/uniform arenas separate from ESSL-reflected programs.
   let nodePrograms = null, nodeDraws = maxDraws;
@@ -2906,7 +2912,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
     let record;
     try {
       nodePrograms ??= createThreeNodeProgramMeshes({device, format, colorFormats, depthFormat, sampleCount, maxDraws, initialDraws: nodeDraws, label, fail, scoped, lost,
-        maxBindGroups: Math.min(4, device.limits.maxBindGroups)});
+        createUniformPageAllocator, maxBindGroups: Math.min(4, device.limits.maxBindGroups)});
       record = await nodePrograms.add(gpu, options);
       live();
       const mesh = Object.freeze({
@@ -4329,7 +4335,9 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
       programs.begin();
       nodePrograms?.begin();
       const lightingOffset = (projected ? 2 : 0) + (ambient ? 4 : 0);
-      let firstCoreDraw = -1, lastCoreDraw = -1;
+      if (!fixedUniformPlan) fixedUniformAllocator?.begin();
+      let fixedDrawIndex = 0;
+      let firstCoreOffset = -1, lastCoreOffset = -1;
       for (let i = 0; i < draws.length; i++) {
         const input = owned.has(draws[i]) ? { mesh: draws[i] } : draws[i];
         const programRecord = owned.get(input?.mesh);
@@ -4372,10 +4380,59 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
         const world = array(input.worldMatrix ?? gpu.worldMatrix, 16, "World matrix");
         if (world[3] !== 0 || world[7] !== 0 || world[11] !== 1 - 1 || world[15] !== 1)
           fail("ANIMATION_RENDER_VALUE", "World matrix must be affine");
-        const rgba = color(input.baseColor ?? record.rgba),
-          offset = (i * stride) / 4;
-        if (firstCoreDraw === -1) firstCoreDraw = i;
-        lastCoreDraw = i;
+        const rgba = color(input.baseColor ?? record.rgba);
+        let uniformOffset = i * stride;
+        if (createUniformPageAllocator) {
+          if (!fixedUniformAllocator) {
+            let candidate, plan = null;
+            try {
+              candidate = createUniformPageAllocator({alignment, maxBytes: arenaBytes});
+              if (!candidate || ['addPages', 'allocate', 'begin', 'dispose'].some(name => typeof candidate[name] !== 'function'))
+                fail("ANIMATION_RENDER_OPTIONS", "Uniform page allocator has an invalid interface");
+              // This buffer completed GPU validation before renderer publication.
+              // Reserve complete slots so storage instance indices stay integral.
+              candidate.addPages(Uint32Array.of(arenaBytes));
+              candidate.begin();
+              if (typeof candidate.allocateRun === 'function') {
+                const run = candidate.allocateRun(stride, maxDraws);
+                if (run === null) fail("ANIMATION_RENDER_LIMIT", "Draw uniform allocator exhausted the fixed plan capacity");
+                const {pageIndex, offset, stride: step, count} = run ?? {};
+                if (pageIndex !== 0 || !Number.isSafeInteger(offset) || offset < 0 || offset % alignment ||
+                    step !== stride || count !== maxDraws || offset + count * step > arenaBytes ||
+                    instancing && offset % stride)
+                  fail("ANIMATION_RENDER_VALUE", "Uniform allocator returned an invalid fixed draw plan");
+                plan = Object.freeze({offset, stride: step, count});
+              }
+            } catch (error) {
+              if (typeof candidate?.dispose === 'function') candidate.dispose();
+              throw error;
+            }
+            fixedUniformAllocator = candidate;
+            fixedUniformPlan = plan;
+          }
+          let pageIndex;
+          if (fixedUniformPlan) {
+            // The immutable one-page layout is reused only after the preceding
+            // commands were submitted or discarded. Program draws do not consume
+            // these slots, and no source getter is read early to count them.
+            if (fixedDrawIndex >= fixedUniformPlan.count)
+              fail("ANIMATION_RENDER_LIMIT", "Fixed draw plan exhausted the frame capacity");
+            pageIndex = 0;
+            uniformOffset = fixedUniformPlan.offset + fixedDrawIndex * fixedUniformPlan.stride;
+          } else {
+            const slice = fixedUniformAllocator.allocate(stride);
+            if (slice === null) fail("ANIMATION_RENDER_LIMIT", "Draw uniform allocator exhausted the frame capacity");
+            pageIndex = slice?.pageIndex; uniformOffset = slice?.offset;
+          }
+          fixedDrawIndex++;
+          if (pageIndex !== 0 || !Number.isSafeInteger(uniformOffset) || uniformOffset < 0 ||
+              uniformOffset % alignment || instancing && uniformOffset % stride ||
+              uniformOffset + stride > arenaBytes || lastCoreOffset !== -1 && uniformOffset < lastCoreOffset + stride)
+            fail("ANIMATION_RENDER_VALUE", "Uniform allocator returned an invalid draw slice");
+        }
+        const offset = uniformOffset / 4;
+        if (firstCoreOffset === -1) firstCoreOffset = uniformOffset;
+        lastCoreOffset = uniformOffset;
         if (mrtGbuffer) {
           const start = offset + motionOffset / 4;
           if (input.motionClip) {
@@ -4567,6 +4624,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
             record.vertexAo.active(input.source?.object, world) ? 1 : 0;
         }
         command.record = record;
+        command.uniformOffset = uniformOffset;
         command.program = null;
         command.nodeProgram = null;
         command.blendConstant = rasterUse.blendConstant;
@@ -4928,16 +4986,16 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
         }
         queryPlan?.resolve(encoder);
         const command = continueScene ? null : encoder.finish();
-        // Node/ESSL programs upload their own arenas. Keep the core packets at
-        // their logical draw offsets for bindings/bundles, but omit unused ends
+        // Node/ESSL programs upload their own arenas. Core packets use the same
+        // selected offsets as their bindings/bundles, while omitting unused ends
         // (or the entire core upload for a frame containing only program draws).
-        if (firstCoreDraw !== -1)
+        if (firstCoreOffset !== -1)
           device.queue.writeBuffer(
             uniformBuffer,
-            firstCoreDraw * stride,
+            firstCoreOffset,
             staged,
-            (firstCoreDraw * stride) / 4,
-            ((lastCoreDraw - firstCoreDraw) * stride + packetBytes) / 4,
+            firstCoreOffset / 4,
+            (lastCoreOffset - firstCoreOffset + packetBytes) / 4,
           );
         // Reset disabled frames too: a prior fogged submission must not leak
         // into a later unfogged span. Queue writes precede their consuming submit.
@@ -5008,6 +5066,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
         command.indexBuffer = null;
         command.indexFormat = null;
         command.instanceBindGroup = null;
+        command.uniformOffset = null;
         command.program = null;
         command.nodeProgram = null;
         command.source = null;

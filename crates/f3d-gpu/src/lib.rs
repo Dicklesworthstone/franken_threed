@@ -22,6 +22,7 @@ pub mod resources;
 pub mod route_attribution;
 pub mod staging_ring;
 pub mod telemetry;
+pub mod uniform_arena;
 
 pub use aliasing::{
     AliasingError, AliasingPlan, PhysicalTextureSlot, TextureDescriptor, TextureLifetimeKind,
@@ -60,4 +61,7 @@ pub use telemetry::{
     F3D_HOST_TELEMETRY_GLOBAL, F3D_TELEMETRY_NAMESPACE, F3dActualGpuCounters, FrameTelemetryEntry,
     GpuTimestampCapability, GpuTimestampUnavailableReason, GpuTimingSample, SourceLogicalInfo,
     TelemetryMeasurementKind, TelemetryRing, TelemetrySamplingMode,
+};
+pub use uniform_arena::{
+    UniformArenaError, UniformPageAllocator, UniformPageRun, UniformPageSlice,
 };

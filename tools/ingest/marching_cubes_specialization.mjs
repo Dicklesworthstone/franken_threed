@@ -123,7 +123,7 @@ export function specializeMarchingCubesModule(source,{
     registration+=`${attach}(${token},${JSON.stringify(specifications)},()=>Math);\n`;
   }
   if (balls) {
-    registration+=`${attachBalls}(${token},${JSON.stringify(Buffer.from(balls.wasm).toString('base64'))},()=>Math);\n`;
+    registration+=`${attachBalls}(${token},${JSON.stringify(Buffer.from(balls.wasm).toString('base64'))},()=>Math,${maxMemoryPages},${maxIterations});\n`;
   }
   return {changed:true,code:header+transformed+registration,wasm:artifact?.wasm,report:{...report,
     route:artifact?'retained-addon-with-guarded-wasm-polygonizer':
@@ -145,11 +145,13 @@ export function specializeMarchingCubesModule(source,{
  * The pinned core build is recognized too, so normal `three` package imports work.
  */
 export function specializeMarchingCubesBase(source,{
-  runtimeModule='./marching_cubes_adapter.mjs',expectedBlob=EVENT_DISPATCHER_SOURCE_BLOB,
+  allocationOnly=false,
+  runtimeModule=allocationOnly?'./numeric_objects.mjs':'./marching_cubes_adapter.mjs',
+  expectedBlob=EVENT_DISPATCHER_SOURCE_BLOB,
   marchingCubesKernels,
 }={}) {
   if (typeof source!=='string' || typeof runtimeModule!=='string' || !runtimeModule ||
-      typeof expectedBlob!=='string' || !/^[a-f0-9]{40}$/.test(expectedBlob)) throw new TypeError('Invalid base source options');
+      typeof allocationOnly!=='boolean' || typeof expectedBlob!=='string' || !/^[a-f0-9]{40}$/.test(expectedBlob)) throw new TypeError('Invalid base source options');
   const hash=sourceBlob(source),defaultPin=expectedBlob===EVENT_DISPATCHER_SOURCE_BLOB;
   const core=defaultPin && createHash('sha256').update(source).digest('hex')===CORE_BUILD_SHA256;
   const colorSource=defaultPin && hash===COLOR_SOURCE_BLOB;
@@ -157,11 +159,14 @@ export function specializeMarchingCubesBase(source,{
   const materialSource=defaultPin && hash===MATERIAL_SOURCE_BLOB;
   const shaderSource=defaultPin && hash===SHADER_MATERIAL_SOURCE_BLOB;
   if (hash!==expectedBlob && !core && !colorSource && !managementSource && !materialSource && !shaderSource) return {changed:false,code:source};
-  const stages=marchingCubesStages(marchingCubesKernels);
+  // Ordinary transform/Euler batches need the fresh EventDispatcher identity
+  // even when no MarchingCubes kernel or material/color support is reachable.
+  if (allocationOnly && hash!==expectedBlob && !core) return {changed:false,code:source};
+  const stages=allocationOnly?[]:marchingCubesStages(marchingCubesKernels);
   const polygonize=stages.includes('polygonize'),batch=stages.includes('batch');
   const color=(core||colorSource)&&(batch||stages.includes('fields'));
   const management=(core||managementSource)&&batch;
-  if (!stages.length || (colorSource&&!color) || (managementSource&&!management) ||
+  if ((!allocationOnly && !stages.length) || (colorSource&&!color) || (managementSource&&!management) ||
       ((materialSource||shaderSource)&&!polygonize)) return {changed:false,code:source};
   const ast=parse(source),register=fresh(source,'register'),registerPrototype=fresh(source,'material_prototype');
   const registerBallColor=fresh(source,'ball_color'),registerManagement=fresh(source,'color_management');
@@ -204,7 +209,7 @@ export function specializeMarchingCubesBase(source,{
   let code=source;
   for (const edit of edits.sort((a,b)=>b.at-a.at)) code=code.slice(0,edit.at)+edit.text+code.slice(edit.at);
   const imports=[];
-  if(registeredClasses.length)imports.push(`registerMarchingCubesObject as ${register}`);
+  if(registeredClasses.length)imports.push(`${allocationOnly?'registerNumericObject':'registerMarchingCubesObject'} as ${register}`);
   if(registeredPrototypes.length)imports.push(`registerMarchingCubesMaterialPrototype as ${registerPrototype}`);
   if(color&&batch)imports.push(`registerMarchingCubesBallColorClass as ${registerBallColor}`);
   if(management)imports.push(`registerMarchingCubesBallManagement as ${registerManagement}`);

@@ -66,6 +66,7 @@ import {resolveVisualPreset, resolveVisualStaging, resolveAgxLook, resolveVisual
 import {evaluateStudioGroundStaging} from './studio_cyclorama.mjs';
 import {createIdleRefinementTracker} from './idle_refinement.mjs';
 import {createAdaptiveQualityGovernor} from './gpu_vq_f16_governor.mjs';
+import {createRustUniformPageOwner} from './rust_uniform_pages.mjs';
 import {createGpuVisualQualityPipeline} from './gpu_visual_pipeline.mjs';
 import {createGpuTextureVisualPipeline} from './gpu_texture_visual_pipeline.mjs';
 import {formatF3dDiagnosticHud} from './gpu_geometry_opt.mjs';
@@ -205,7 +206,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
   const {gpu: defaultGpu, maxDraws = 16384, maxBindings = 16384, scene: sceneLimits = {}, exactBackend = null,
     maxTransferBytes = 128 * 1024 * 1024, maxTransfers = 64, maxPendingRenders = MAX_PENDING, targetTextureFlipY = false,
     nodePrograms = {}, visualPreset = 'parity', skyBackdrop = false, autoIbl, foldFlatAmbient, visualStaging, agxLook, dof = null, renderScale, idleRefine, idleMaxSamples = 64, shaderF16 = 'auto', adaptiveGovernor = false, motionBlur = false, hizCulling = true, wasm: suppliedWasm = null,
-    loadVisualWasm = null, requireRustWasm = false, webglFramebufferCopy = false} = classOptions;
+    loadRustCore = null, loadVisualWasm = null, requireRustWasm = false, webglFramebufferCopy = false} = classOptions;
   if (typeof skyBackdrop !== 'boolean') fail('OPTIONS', 'Expected boolean skyBackdrop');
   if (autoIbl !== undefined && !['auto', 'none', 'studio-softbox', 'sky-dome', 'twilight', 'nocturnal'].includes(autoIbl))
     fail('OPTIONS', `Unsupported autoIbl override: ${autoIbl}`);
@@ -241,6 +242,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
   if (!Number.isSafeInteger(maxPendingRenders) || maxPendingRenders < 1)
     fail('OPTIONS', 'Expected a positive pending renderer request limit');
   if (exactBackend !== null && typeof exactBackend !== 'function') fail('OPTIONS', 'exactBackend must be a renderer constructor');
+  if (loadRustCore !== null && typeof loadRustCore !== 'function') fail('OPTIONS', 'loadRustCore must initialize the shared Rust runtime');
   if (typeof targetTextureFlipY !== 'boolean') fail('OPTIONS', 'Expected a target sampling orientation');
   if (!Number.isSafeInteger(maxDraws) || maxDraws < 1 || !Number.isSafeInteger(maxBindings) || maxBindings < 1)
     fail('OPTIONS', 'Expected positive draw and binding capacities');
@@ -553,6 +555,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
                 owner._shaderEncodedOutput ? owner._framebufferBindings(sceneLimits.textures) : sceneLimits.textures,
                 owner._shaderEncodedOutput ? texture => owner._programFrame?.passTextureEntries?.get(texture) : null),
               renderer: {...attachments, instancing: true, renderBundles: true, maxDraws, glRows,
+                createUniformPageAllocator: owner._rustUniformOwner?.createUniformPageAllocator,
                 fixedMaterials: destination === owner ? classOptions.fixedMaterials : undefined,
                 preparedPrograms: warmRows?.get(glRows),
                 deferDrawArena: resolvedVisualPreset.isParity || forwardStudio,
@@ -917,6 +920,8 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
         pendingTransferBytes: {enumerable: true, get: () => this._transfers.allocatedBytes},
         sessionDiagnostics: {enumerable: true, get: () => this._session?.diagnostics ?? null},
         pretranslatedShaders: {enumerable: true, get: () => this._programSupport?.pretranslatedShaders ?? []},
+        ...(loadRustCore ? {rustCore: {enumerable: true, get: () => this._rustUniformOwner?.getTelemetry() ??
+          Object.freeze({enabled: true, initialized: false, component: 'program-uniform-allocation'})}} : {}),
       });
       this._renderUid = 0;
       const timestamps = this._timestamps = createThreeTimestampQueries({getDevice: () => this._device,
@@ -1006,8 +1011,10 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
     get coordinateSystem() { return THREE.WebGPUCoordinateSystem; }
     get isOutputTarget() { return this._renderTarget === null || this._renderTarget === this._outputRenderTarget; }
     get currentToneMapping() { return this.isOutputTarget ? this.toneMapping : NoToneMapping; }
-    get currentColorSpace() { return this.isOutputTarget ? this.outputColorSpace : THREE.LinearSRGBColorSpace; }
-    get needsFrameBufferTarget() { return this.currentToneMapping !== NoToneMapping || this.currentColorSpace !== THREE.LinearSRGBColorSpace; }
+    _workingColorSpace() { return this._shaderEncodedOutput ? THREE.LinearSRGBColorSpace :
+      THREE.ColorManagement?.workingColorSpace ?? THREE.LinearSRGBColorSpace; }
+    get currentColorSpace() { return this.isOutputTarget ? this.outputColorSpace : this._workingColorSpace(); }
+    get needsFrameBufferTarget() { return this.currentToneMapping !== NoToneMapping || this.currentColorSpace !== this._workingColorSpace(); }
     get currentSamples() { return this._renderTarget ? this._renderTarget.samples : this.needsFrameBufferTarget ? 0 : this.samples; }
     get backend() { this._backend.device = this._device; return this._backend; }
 
@@ -1065,6 +1072,12 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
         live();
       }
       if (this.isWebGPURenderer) this._releaseDeviceEvents = observeRendererDevice(this, this._device);
+      let sharedWasm;
+      if (loadRustCore) {
+        sharedWasm = await wait(loadRustCore());
+        live();
+        this._rustUniformOwner = createRustUniformPageOwner(sharedWasm);
+      }
       // Synchronous WebGL PMREM captures can precede device acquisition. Bind
       // their accepted geometry histories before any renderer bridge uploads.
       this._passSnapshots.bindDevice(this._device);
@@ -1081,7 +1094,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       const hdr = !outputProfile.sourceCanvasOutput && this._wantsHdr(this._toneMapping());
       if (!forwardStudio && !resolvedVisualPreset.isParity && typeof this._device?.createComputePipelineAsync === 'function' &&
           (!this._shaderEncodedOutput || !this._webglVisualReason('none'))) {
-        let wasm = suppliedWasm;
+        let wasm = sharedWasm ?? suppliedWasm;
         if (!wasm && loadVisualWasm) {
           try { wasm = await wait(initializeVisualRuntime(loadVisualWasm)); }
           catch (error) {
@@ -1138,7 +1151,10 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
         this.info.f3d.visualTimings?.dispose();
         this._releaseDeviceEvents?.(); this._releaseDeviceEvents = null;
         try { this._canvases.dispose(); }
-        finally { if (this._ownsDevice) { this._ownsDevice = false; this._device.destroy(); } }
+        finally {
+          this._rustUniformOwner?.dispose(); this._rustUniformOwner = null;
+          if (this._ownsDevice) { this._ownsDevice = false; this._device.destroy(); }
+        }
         throw signal.aborted ? signal.reason : error;
       } finally { signal.removeEventListener('abort', abort); }
     }
@@ -1246,6 +1262,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
         if (target !== this._canvasTarget) dispose(() => target.dispose());
       dispose(() => this._targets.dispose());
       dispose(() => this._canvases.dispose());
+      dispose(() => this._rustUniformOwner?.dispose());
       this._wanted.clear();
       dispose(() => this._passSnapshots.dispose());
       dispose(() => this._passInstances.dispose());
@@ -1280,9 +1297,9 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       if (!forwardStudio && this._device && typeof this._device.createComputePipelineAsync !== 'function') return 'compute-unavailable';
       return null;
     }
-    _wantsHdr(tone, space = this.outputColorSpace) { return this._shaderEncodedOutput && !this._webglVisualReason(tone) ||
+    _wantsHdr(tone, space = this.outputColorSpace, workingColorSpace = this._workingColorSpace()) { return this._shaderEncodedOutput && !this._webglVisualReason(tone) ||
       !this._shaderEncodedOutput && tone !== 'source' &&
-      (!resolvedVisualPreset.isParity || tone !== 'none' || space !== THREE.LinearSRGBColorSpace) ||
+      (!resolvedVisualPreset.isParity || tone !== 'none' || space !== workingColorSpace) ||
       tone !== 'none' && tone !== 'custom' && this._hdrFallback === true; }
     _outputBufferFormat() {
       if (this._hdrVisualPreset) return 'rgba16float';
@@ -1328,9 +1345,13 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
           transfer: space === THREE.LinearSRGBColorSpace ? 'linear' : 'srgb', matrix: null, sourceOutput: false,
           key: JSON.stringify([space, canvasKey])});
       }
-      const management = THREE.ColorManagement;
-      if (management && management.workingColorSpace !== THREE.LinearSRGBColorSpace)
-        fail('UNSUPPORTED', 'Native output conversion requires the linear-sRGB working color space');
+      const management = THREE.ColorManagement, workingColorSpace = this._workingColorSpace();
+      if (management) {
+        if (typeof workingColorSpace !== 'string' || !management.spaces[workingColorSpace])
+          fail('UNSUPPORTED', `Native working color space is not registered: ${workingColorSpace}`);
+        if (management.getTransfer(workingColorSpace) !== THREE.LinearTransfer)
+          fail('UNSUPPORTED', 'Native rendering requires a linear working color space');
+      }
       let transfer = space === SRGBColorSpace ? 'srgb' : 'linear', matrix = null;
       const standard = space === SRGBColorSpace || space === THREE.LinearSRGBColorSpace;
       // RenderOutputNode delegates to ColorSpaceNode, which skips both the
@@ -1344,10 +1365,10 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
         if (sourceTransfer !== THREE.LinearTransfer && sourceTransfer !== THREE.SRGBTransfer)
           fail('UNSUPPORTED', 'Native output color spaces require the source linear or sRGB transfer');
         transfer = sourceTransfer === THREE.SRGBTransfer ? 'srgb' : 'linear';
-        if (management.getPrimaries(THREE.LinearSRGBColorSpace) !== management.getPrimaries(space)) {
+        if (management.getPrimaries(workingColorSpace) !== management.getPrimaries(space)) {
           // Preserve the pinned node's matrix construction and column ordering,
           // rather than substituting a separately derived color-science matrix.
-          const elements = management._getMatrix(new THREE.Matrix3(), THREE.LinearSRGBColorSpace, space).elements;
+          const elements = management._getMatrix(new THREE.Matrix3(), workingColorSpace, space).elements;
           if (elements.length !== 9 || elements.some(value => typeof value !== 'number' || !Number.isFinite(Math.fround(value))))
             fail('UNSUPPORTED', 'Native output conversion requires a finite 3x3 color matrix');
           matrix = Object.freeze(Array.from(elements));
@@ -1366,9 +1387,9 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
         matrix = resolvedVisualPreset.output.outputColorMatrix;
       }
       const sourceOutput = !standard || !enabled || matrix !== null;
-      return Object.freeze({space, canvasColorSpace, transfer, matrix, sourceOutput, sourceCanvasOutput,
+      return Object.freeze({space, workingColorSpace, canvasColorSpace, transfer, matrix, sourceOutput, sourceCanvasOutput,
         ...(this._shaderEncodedOutput ? {canvasKey: JSON.stringify([canvasColorSpace, this._drawingBufferVersion ?? 0])} : {}),
-        key: JSON.stringify([space, canvasColorSpace, transfer, matrix, sourceOutput, sourceCanvasOutput])});
+        key: JSON.stringify([space, workingColorSpace, canvasColorSpace, transfer, matrix, sourceOutput, sourceCanvasOutput])});
     }
     // Source RenderPipeline writes its output transform in the graph and sets
     // working-linear output to suppress a second transfer. Each queued frame
@@ -1912,10 +1933,12 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
         fail('UNSUPPORTED', 'Registered native tone mapping requires an output render target or a RenderPipeline output graph');
       // Switching between direct and tone-mapped output rebuilds the canvas
       // session (same device) at the next preparation boundary.
-      if (!target) this._rebuild = this._wantsHdr(tone) !== this._hdr ||
-        !this._hdr && this._canvasSrgbView(this.outputColorSpace, this._wantsHdr(tone), outputProfile) !== this._srgbView ||
+      const outputSpace = outputProfile?.space ?? this.outputColorSpace;
+      const wantsHdr = this._wantsHdr(tone, outputSpace, outputProfile?.workingColorSpace);
+      if (!target) this._rebuild = wantsHdr !== this._hdr ||
+        !this._hdr && this._canvasSrgbView(outputSpace, wantsHdr, outputProfile) !== this._srgbView ||
         (outputProfile?.key ?? null) !== this._outputProfileKey;
-      const hdr = !target && !outputProfile?.sourceCanvasOutput && this._wantsHdr(tone);
+      const hdr = !target && !outputProfile?.sourceCanvasOutput && wantsHdr;
       const clear = this.autoClear === true;
       const color = this._clearColor, a = this._clearAlpha;
       // Source Background semantics: the renderer clear color is premultiplied
@@ -2554,11 +2577,12 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
         this._outputQuads.set(target, cache);
       }
       const transform = `${this.toneMapping},${this.currentColorSpace}`;
-      cache.sourceTransforms ||= this._toneMapping() === 'source';
+      cache.sourceTransforms ||= this._toneMapping() === 'source' || this._workingColorSpace() !== THREE.LinearSRGBColorSpace;
       if (cache.sourceTransforms && cache.transform !== transform) {
         // NodeManager's output key selects one current graph. Switching away
-        // and back reconstructs a registered function, including its effects
-        // and current library entry. Accepted older graphs keep their leases.
+        // and back reconstructs registered functions and working-to-output
+        // color conversions. An unchanged key keeps its first construction,
+        // even if the global working space changes. Older graphs keep leases.
         cache.epoch++;
         for (const record of cache.records) { record.retired = true; record.release(); }
       }
@@ -3585,7 +3609,10 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
             const sourceCanvasOutput = request?.sourceCanvasOutput === true;
             const tone = sourceCanvasOutput ? 'none' : this._toneMapping(request?.programFrame.toneMapping ?? this.toneMapping);
             const selectOutput = () => {
-              const hdr = !sourceCanvasOutput && this._wantsHdr(tone, request?.programFrame.outputColorSpace ?? this.outputColorSpace);
+              // A later global working-space edit cannot reinterpret an
+              // accepted direct output as a new whole-image conversion pass.
+              const hdr = !sourceCanvasOutput && this._wantsHdr(tone,
+                request?.programFrame.outputColorSpace ?? this.outputColorSpace, request?.outputProfile?.workingColorSpace);
               if (request) {
                 request.hdr = hdr;
                 // A preceding queued request may have activated sticky HDR

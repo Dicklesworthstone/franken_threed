@@ -10,6 +10,7 @@ const weakHas=WeakSet.prototype.has,weakAdd=WeakSet.prototype.add,mapGet=WeakMap
 const setHas=Set.prototype.has,setAdd=Set.prototype.add,decode=host.atob,charCode=String.prototype.charCodeAt,floor=Math.floor,same=Object.is;
 const objects=new WeakSet(),numbers=new WeakSet(),arrays=new WeakSet(),dispatches=new WeakMap(),statistics=new WeakMap();
 const registeredClasses=new WeakMap(),registeredConstructors=new WeakMap();
+let rustTransformBatch=null;
 const own=(object,key)=>{const d=descriptor(object,key);return d && ownKey(d,'value')?d:null;};
 const data=(object,key)=>own(object,key)?.value;
 const nodeKinds=['Object3D','Group','BundleGroup','Scene','Bone','Mesh','InstancedMesh',
@@ -27,16 +28,48 @@ export function registerTransformChildren(array){apply(weakAdd,arrays,[array]);r
 // Shared by source update islands; inspection never invokes a Proxy trap.
 export function isTransformChildren(array){return apply(weakHas,arrays,[array]);}
 export function isTransformNumeric(object){return apply(weakHas,numbers,[object]);}
-export function createTransformBatchDispatch(base64,stride,maxMemoryPages,Matrix4){
+export function createTransformBatchDispatch(base64,stride,maxMemoryPages,Matrix4,maxIterations=100000000){
   const token=freeze({});
   const classes=create(null);
   // A source Object3D module binds only its own imported, already registered
   // Matrix4. Separate source/core instances never merge their method identities.
   const matrix=Matrix4 && apply(mapGet,registeredConstructors,[Matrix4]);
   if(matrix?.name==='Matrix4')classes.Matrix4=matrix;
-  apply(mapSet,dispatches,[token,{base64,stride,maxRows:floor((maxMemoryPages*65536-128)/(stride*8)),
+  apply(mapSet,dispatches,[token,{base64,stride,maxIterations,maxRows:floor((maxMemoryPages*65536-128)/(stride*8)),
     attempted:false,kernel:null,classes,cachedWorkspace:null,cacheOwner:null}]);
   return token;
+}
+/** Compiler-private registration after the application's shared runtime has
+ * initialized. Cold CPU imports and exact renderers never initiate that load.
+ * Older runtime packages keep the existing source-derived execution path. */
+export function installRustTransformBatch(wasm){
+  const entry=wasm?.f3d_update_transform_batch;
+  if(typeof entry!=='function')return false;
+  if(rustTransformBatch && rustTransformBatch!==entry)
+    throw new Error('TRANSFORM_BATCH_RUNTIME: one application runtime must own transform execution');
+  rustTransformBatch=entry;
+  return true;
+}
+function rustKernel(record){
+  let workspace=null;
+  const entry=rustTransformBatch;
+  function run(state,parent,count,force){
+    if(count>record.maxIterations)throw new Error('TRANSFORM_BATCH_BUDGET');
+    // wasm-bindgen copies both inputs and returns an owned result. No public
+    // object, host callback or borrowed Wasm view crosses this synchronous call.
+    const result=apply(entry,undefined,[state,parent,force===1]);
+    if(!(result instanceof F64) || result.length!==state.length)
+      throw new Error('TRANSFORM_BATCH_WASM_OUTPUT');
+    for(let i=0;i<result.length;i++)state[i]=result[i];
+  }
+  return {rust:true,run,reserveF64(length,parentLength){
+    if(length%record.stride || length/record.stride>record.maxRows || parentLength!==16)return null;
+    if(!workspace || workspace.views[0].length!==length){
+      const state=new F64(length),parent=new F64(16);
+      workspace={views:[state,parent],run(count,force){run(state,parent,count,force);}};
+    }
+    return workspace;
+  }};
 }
 /** Emitted immediately after each pinned class definition, before later source
  * initializers can expose its methods through ordinary application callbacks. */
@@ -194,10 +227,10 @@ function input(record,owner,children,force,methodName,start,end,partial,previous
     if(!automatic && worldWrite)for(let j=0;j<16;j++)state[offset+13+j]=elements[j];
     if(!worldWrite)for(let j=0;j<16;j++)state[offset+29+j]=worldElements[j];
     entry.reuse=match.unchanged;
-    // Slot 46 is scratch for inherited force. Automatic nodes always update,
-    // so that lane can hold the compact list of changed rows instead.
+    // Only the generated kernel accepts a compact list in slot 46. Rust
+    // validates every row's inherited-force flag before a dense transaction.
     if(canReuse && !entry.reuse){
-      state[changed*record.stride+46]=i;
+      if(!record.kernel.rust)state[changed*record.stride+46]=i;
       changed++;
     }
     entry.elements=elements;entry.worldElements=worldElements;entry.localWrite=automatic;
@@ -233,7 +266,7 @@ function input(record,owner,children,force,methodName,start,end,partial,previous
   }
   if(!partial)for(let i=0;i<count;i++)if(!prepare(entries[i],i,entries))return null;
   // A manual flag anywhere selects the original dense force propagation.
-  const sparse=canReuse && allAutomatic && changed<count;
+  const sparse=canReuse && allAutomatic && changed<count && (!record.kernel.rust || changed===0);
   return {workspace,state,parent:parentState,entries,count:sparse?changed:count,end:tree.end,
     force:force===true?1:0,allAutomatic,sparse};
 }
@@ -263,6 +296,12 @@ function transaction(owner,children,force,token,methodName,start,end,partial){
   const record=apply(mapGet,dispatches,[token]);
   if(!record || !matrixNumericPlatformIntact() ||
     (methodName!=='updateMatrixWorld' && methodName!=='updateWorldMatrix'))return fallback('TRANSFORM_BATCH_PLATFORM');
+  // Adopt only the exact checked row contract. The existing source guards and
+  // publication logic still own every observable property and callback boundary.
+  if(rustTransformBatch && record.stride===51 && !record.kernel?.rust){
+    record.kernel=rustKernel(record);record.attempted=true;
+    record.cachedWorkspace=null;record.cacheOwner=null;
+  }
   // Keep just the last successful whole automatic batch per kernel. The
   // diagnostics record identifies the owner without retaining its scene.
   // A partial run or late refusal can overwrite scratch before returning.
@@ -281,7 +320,7 @@ function transaction(owner,children,force,token,methodName,start,end,partial){
       if(prepared.workspace)prepared.workspace.run(prepared.count,prepared.force,prepared.sparse?1:0);
       else runtime.run(prepared.state,prepared.parent,prepared.count,prepared.force,0);
     }
-  }catch{return fallback(runtime?.diagnostics.lastGuardFailure??'TRANSFORM_BATCH_EXECUTION');}
+  }catch{return fallback(runtime?.diagnostics?.lastGuardFailure??'TRANSFORM_BATCH_EXECUTION');}
   // All writes target proven writable own data properties, with no aliases or
   // callbacks in the borrowed interval. Publish only fields the source writes.
   let repaired=0;
@@ -308,6 +347,11 @@ function transaction(owner,children,force,token,methodName,start,end,partial){
   if(!prepared.count)stats.reusedCalls=(stats.reusedCalls??0)+1;
   else{stats.wasmCalls++;stats.objects+=prepared.count;}
   if(!prepared.count || repaired)stats.repairedMatrixCells=(stats.repairedMatrixCells??0)+repaired;
+  if(prepared.count && runtime.rust){
+      stats.rustWasmCalls=(stats.rustWasmCalls??0)+1;
+      stats.rustObjects=(stats.rustObjects??0)+prepared.count;
+      stats.implementationOwner='rust-wasm-f3d-scene';
+  }
   if(prepared.allAutomatic && prepared.workspace){
     record.cachedWorkspace=prepared.workspace;record.cacheOwner=stats;
   }

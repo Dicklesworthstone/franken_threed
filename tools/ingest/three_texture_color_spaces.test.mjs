@@ -9,6 +9,8 @@ import {DisplayP3ColorSpace, DisplayP3ColorSpaceImpl, LinearDisplayP3ColorSpace,
   LinearDisplayP3ColorSpaceImpl, LinearRec2020ColorSpace, LinearRec2020ColorSpaceImpl,
   ExtendedSRGBColorSpace, ExtendedSRGBColorSpaceImpl} from '../../upstream/three.js/examples/jsm/math/ColorSpaces.js';
 import {createGpuThreeTextures, inspectThreeTexture} from './three_textures.mjs';
+import {createThreeRenderTargets, inspectThreeRenderTarget} from './three_render_targets.mjs';
+import {targetDevice} from './fixtures/target_residency_fixture.mjs';
 import {device as textureDevice} from './tests/volume_texture_test_fixture.mjs';
 
 const definitions = {
@@ -122,4 +124,50 @@ test('unsupported native spaces fail before any upload and legacy boundaries rem
   const blocks = compressed(t, T.SRGBColorSpace, T.RGB_BPTC_UNSIGNED_Format, 16, T.HalfFloatType);
   assert.throws(() => inspectThreeTexture(blocks, T, {features}), {code: 'THREE_TEXTURE_COLOR'});
   assert.equal(inspectThreeTexture(blocks, T, native).viewFormat, getFormat(blocks, {features}));
+});
+
+for (const space of [LinearDisplayP3ColorSpace, LinearRec2020ColorSpace])
+test(`registered ${space} target storage follows source transfer without changing its primaries`, t => {
+  register(t);
+  for (const [format, type] of [[T.RGBAFormat, T.UnsignedByteType], [T.RedFormat, T.UnsignedByteType],
+    [T.RGBFormat, T.UnsignedInt101111Type], ...[T.RedFormat, T.RGFormat, T.RGBAFormat]
+      .flatMap(format => [T.HalfFloatType, T.FloatType].map(type => [format, type]))]) {
+    const target = new T.RenderTarget(4, 2, {format, type, colorSpace: space, depthBuffer: false});
+    t.after(() => target.dispose());
+    const shape = inspectThreeRenderTarget(target, T);
+    assert.equal(shape.format, getFormat(target.texture, {features}));
+    assert.equal(shape.texture, target.texture); assert.equal(target.texture.colorSpace, space);
+  }
+});
+
+test('working-gamut target sampling retains one native image and its storage precision', async t => {
+  register(t);
+  const {device, calls} = targetDevice(), owner = createThreeRenderTargets(T, {getDevice: () => device, flipY: false});
+  const target = new T.RenderTarget(4, 2, {type: T.HalfFloatType, colorSpace: LinearDisplayP3ColorSpace,
+    depthBuffer: false});
+  t.after(() => { target.dispose(); owner.dispose(); });
+  const entry = owner.capture(target); owner.ensure(entry);
+  const source = owner.captureNativeTexture(target.texture);
+  owner.withNativeTexture(source, texture => {
+    assert.equal(texture, calls.textures[0]);
+    assert.equal(texture.format, getFormat(target.texture, {features}));
+  });
+  assert.equal(calls.textures.length, 1, 'native sampling borrows the existing color image');
+  assert.equal(owner.allocatedBytes, 4 * 2 * 8, 'no conversion image or quantization');
+  assert.equal(target.texture.colorSpace, LinearDisplayP3ColorSpace);
+  assert.equal(calls.submissions.length, 0, 'sampling introduces no color transform pass');
+  await owner.whenIdle();
+});
+
+test('unregistered target spaces and color-tagged integer storage remain rejected before allocation', t => {
+  register(t);
+  const {device, calls} = targetDevice(), owner = createThreeRenderTargets(T, {getDevice: () => device});
+  t.after(() => owner.dispose());
+  for (const [space, type] of [['missing-working-space', T.HalfFloatType],
+    [LinearDisplayP3ColorSpace, T.IntType], [LinearRec2020ColorSpace, T.UnsignedIntType]]) {
+    const target = new T.RenderTarget(4, 2, {type, colorSpace: space});
+    t.after(() => target.dispose());
+    assert.throws(() => owner.capture(target), {code: 'THREE_TARGET_UNSUPPORTED'});
+  }
+  assert.equal(calls.textures.length, 0); assert.equal(owner.allocatedBytes, 0);
 });

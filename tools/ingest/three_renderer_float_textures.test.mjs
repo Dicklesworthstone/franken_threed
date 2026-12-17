@@ -1,0 +1,122 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import * as N from '../../upstream/three.js/src/Three.WebGPU.js';
+import {createWebGPURendererClass} from './three_renderer.mjs';
+import {geometryDevice} from './fixtures/gpu_geometry_device.mjs';
+
+const drain = async renderer => { while (renderer._drain) await renderer._drain; };
+const extent = size => Array.isArray(size) ? size : [size.width, size.height ?? 1, size.depthOrArrayLayers ?? 1];
+const channels = new Map([[N.RedFormat, 1], [N.RGFormat, 2], [N.RGBAFormat, 4]]);
+
+async function fixture(t, dimension, filterable = false, format = N.RGBAFormat) {
+  // The pinned builder caches feature support at module scope. Separate original
+  // module instances keep the two device capabilities independent in this test.
+  const {default: SourceBuilder} = await import(new URL(
+    `../../upstream/three.js/src/renderers/webgpu/nodes/WGSLNodeBuilder.js?float-textures=${filterable}`, import.meta.url));
+  const T = {...N, WGSLNodeBuilder: SourceBuilder}, device = geometryDevice(), uploads = [];
+  device.features = new Set(filterable ? ['float32-filterable'] : []);
+  Object.assign(device.limits, {maxTextureDimension2D: 8192, maxTextureDimension3D: 128,
+    maxTextureArrayLayers: 256, maxBindingsPerBindGroup: 1000});
+  device.createTexture = descriptor => {
+    const [width, height, depthOrArrayLayers = 1] = extent(descriptor.size);
+    return {dimension: '2d', sampleCount: 1, ...descriptor, width, height, depthOrArrayLayers,
+      createView(options = {}) { return {texture: this, ...options}; }, destroy() { this.destroyed = true; }};
+  };
+  device.createSampler = descriptor => ({...descriptor});
+  device.queue.writeTexture = (destination, data, layout, size) => uploads.push({destination, layout: {...layout},
+    size: extent(size), bytes: new Uint8Array(data.buffer ?? data, data.byteOffset ?? 0, data.byteLength).slice()});
+  device.createRenderPipeline = descriptor => ({...descriptor, getBindGroupLayout: index => ({index})});
+  let configured;
+  const canvas = {width: 32, height: 24, style: {}, getContext: () => ({configure(value) { configured = value; },
+    unconfigure() {}, getCurrentTexture: () => device.createTexture({size: [32, 24], format: configured.format,
+      usage: configured.usage})})};
+  const Renderer = createWebGPURendererClass(T, {maxDraws: 8, maxBindings: 16}), renderer = new Renderer({canvas, device});
+  renderer.outputColorSpace = N.LinearSRGBColorSpace;
+  const count = channels.get(format), data = Float32Array.from({length: 4 * (dimension === 3 ? 2 : 1) * count},
+    (_, index) => (index - 4) / 8);
+  const texture = dimension === 3 ? new N.Data3DTexture(data, 2, 2, 2) : new N.DataTexture(data, 2, 2, format, N.FloatType);
+  Object.assign(texture, {format, type: N.FloatType, minFilter: N.LinearFilter, magFilter: N.LinearFilter,
+    generateMipmaps: false});
+  texture.needsUpdate = true;
+  const sample = dimension === 3 ? N.TSL.texture3D(texture, N.TSL.vec3(.25, .5, .75))
+    : N.TSL.texture(texture, N.TSL.vec2(.25, .75));
+  const material = new N.MeshBasicNodeMaterial(); material.fragmentNode = sample;
+  const scene = new N.Scene(), camera = new N.PerspectiveCamera(50, 1, .1, 30); camera.position.z = 4;
+  const geometry = new N.PlaneGeometry(), object = new N.Mesh(geometry, material);
+  object.frustumCulled = false; scene.add(object);
+  t.after(() => { renderer.dispose(); material.dispose(); geometry.dispose(); texture.dispose(); });
+  await renderer.init();
+  return {SourceBuilder, renderer, device, uploads, texture, data, sample, material, scene, camera, object, count};
+}
+
+function sourceShader(f) {
+  const builder = new f.SourceBuilder(f.object, f.renderer);
+  builder.material = f.material; builder.context.material = f.material;
+  builder.scene = f.scene; builder.camera = f.camera;
+  builder.clippingContext = {unionPlanes: [], intersectionPlanes: []};
+  builder.build();
+  return builder.fragmentShader;
+}
+function draws(f) { return f.device.snapshots.flat().filter(draw => draw.streams.size); }
+function layouts(draw) { return [...draw.groups.values()].flatMap(({group}) => group.layout.entries); }
+function pixels(upload, count) {
+  const [width, height, depth = 1] = upload.size, values = [];
+  const rowBytes = upload.layout.bytesPerRow ?? width * count * 4;
+  const rows = upload.layout.rowsPerImage ?? height;
+  for (let z = 0; z < depth; z++) for (let y = 0; y < height; y++) {
+    const offset = (upload.layout.offset ?? 0) + (z * rows + y) * rowBytes;
+    values.push(...new Float32Array(upload.bytes.buffer, offset, width * count));
+  }
+  return values;
+}
+function sourceUploads(f) { return f.uploads.filter(upload => upload.destination.texture.width === 2 &&
+  upload.destination.texture.height === 2 && upload.destination.texture.format.endsWith('32float')); }
+
+async function renderAndCheck(f, filterable) {
+  const expected = sourceShader(f);
+  f.renderer.render(f.scene, f.camera); await drain(f.renderer);
+  const draw = draws(f).at(-1); assert.ok(draw, 'native owner submits the source graph');
+  assert.equal(draw.pipeline.fragment.module.code, expected, 'preserve the pinned source WGSL exactly');
+  assert.match(expected, filterable ? /textureSample\s*\(/ : /textureLoad\s*\(/);
+  const entries = layouts(draw), sampled = entries.filter(entry => entry.texture);
+  assert.equal(sampled.length, 1);
+  assert.equal(sampled[0].texture.sampleType, filterable ? 'float' : 'unfilterable-float');
+  assert.equal(sampled[0].texture.viewDimension, f.texture.isData3DTexture ? '3d' : '2d');
+  assert.equal(entries.filter(entry => entry.sampler).length, filterable ? 1 : 0,
+    'a source texel load must not acquire a filtering sampler');
+  if (filterable) assert.equal(entries.find(entry => entry.sampler).sampler.type, 'filtering');
+  assert.deepEqual(pixels(sourceUploads(f).at(-1), f.count), [...f.data], 'upload float32 values without conversion');
+}
+
+test('native float32 2D and volume graphs keep source load fallback without filterable feature', async t => {
+  for (const dimension of [2, 3]) for (const format of [N.RedFormat, N.RGFormat, N.RGBAFormat])
+    await renderAndCheck(await fixture(t, dimension, false, format), false);
+});
+
+test('native float32 filtering keeps the source sampler path when the device enables it', async t => {
+  for (const dimension of [2, 3]) await renderAndCheck(await fixture(t, dimension, true), true);
+});
+
+test('native float32 explicit levels admit source 2D filtering and reject unsupported 3D filtering', async t => {
+  const f = await fixture(t, 2); f.material.fragmentNode = f.sample.level(0);
+  const expected = sourceShader(f); assert.match(expected, /tsl_biquadraticTexture\s*\(/);
+  f.renderer.render(f.scene, f.camera); await drain(f.renderer);
+  assert.equal(draws(f).at(-1).pipeline.fragment.module.code, expected);
+  assert.equal(layouts(draws(f).at(-1)).filter(entry => entry.sampler).length, 0);
+  const volume = await fixture(t, 3); volume.material.fragmentNode = volume.sample.level(0);
+  await assert.rejects(volume.renderer.compileAsync(volume.scene, volume.camera), /filtered 3D|3D.*level|volume.*level/i);
+  assert.equal(draws(volume).length, 0);
+});
+
+test('queued native float32 volumes retain each callback upload after later source edits', async t => {
+  const f = await fixture(t, 3);
+  await f.renderer.compileAsync(f.scene, f.camera); f.uploads.length = 0;
+  let callbacks = 0;
+  f.object.onBeforeRender = () => { f.data.fill(++callbacks + .25); f.texture.needsUpdate = true; };
+  f.renderer.render(f.scene, f.camera); f.renderer.render(f.scene, f.camera);
+  f.data.fill(99); await drain(f.renderer);
+  assert.equal(callbacks, 2, 'source callbacks are neither skipped nor replayed');
+  assert.equal(draws(f).length, 2);
+  assert.deepEqual(sourceUploads(f).map(upload => pixels(upload, f.count)),
+    [Array(f.data.length).fill(1.25), Array(f.data.length).fill(2.25)]);
+});

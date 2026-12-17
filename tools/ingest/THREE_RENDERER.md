@@ -4,13 +4,109 @@
 r186 `WebGPURenderer` public surface that ordinary applications use, executing
 admitted frames through the source scene bridge (`three_scene.mjs`) on an owned
 canvas. Route: **general-webgpu** — new WebGPU execution with retained JavaScript
-command preparation. Not a Rust/Wasm specialization and not an acceleration claim.
+command preparation. The default route retains JavaScript allocation; the optional
+Rust uniform planner below owns one specific component. Neither route implies a
+measured acceleration result.
 
 ## Building an application onto it
 
 ```sh
 node tools/ingest/cli.mjs path/to/index.html --build-app out --route-webgpu-renderer
 ```
+
+### Executing Rust uniform allocation
+
+Add `--specialize-rust-core --rust-wasm-pkg path/to/pkg` to
+include a built `f3d_runtime.js` / `f3d_runtime_bg.wasm` package. Routed renderers
+share one lazy module initializer. Their existing initialization boundary awaits
+it and validates the allocator ABI before publishing the renderer. CPU-only and
+source-selected applications do not initialize the package. The build also keeps
+the lazy Wasm asset reachable after relocation and standalone HTML packing.
+
+Direct factory users may provide `loadRustCore: async () => initializedModule`.
+The initialized module must export `WasmUniformPageAllocator`; the application
+owns sharing that module across its renderer factories. Each renderer owns and
+disposes its separate page planners. Rust chooses aligned slices for ordinary
+fixed-material draws, ESSL and native-node program uniforms, including shadow,
+VSM blur and transmission programs. Fixed draws use those selected offsets for
+CPU staging, dynamic uniform bindings and storage instance indices. Automatic
+instancing merges only contiguous slots, and render-bundle keys include their
+offsets. GPU page identity, bind groups, byte snapshots, uploads and queue order
+retain their existing owners. Uniform pages are reused without waiting for GPU
+completion or rotating their identities.
+
+Current packages reserve the fixed-material arena in one `allocate_run` call.
+Its four-word plan describes the page, start, stride and capacity; subsequent
+draws and frames reuse it without per-draw Wasm allocation. Native-node and ESSL
+draws keep their separate planners. Packages without `allocate_run` retain the
+scalar allocator path.
+
+`renderer.info.f3d.rustCore` reports initialization, the
+`program-uniform-allocation` component, live allocators and actual allocation
+calls. The build report distinguishes an integrated allocator from a package that
+is only copied. This does not move the whole renderer or its scene preparation
+into Rust, and does not establish browser pixel parity or speedup.
+
+The generated-binding execution check is:
+
+```sh
+F3D_TEST_RUNTIME_PACKAGE=path/to/pkg node --test --test-concurrency=1 tools/ingest/three_renderer_rust_uniforms.test.mjs
+```
+
+It runs real Wasm through the renderer's program owners with a recording GPU;
+omitting the environment variable uses a host ABI fixture. See
+`PACKED_MODULES.md` for the emitted-application and standalone tests.
+
+### Executing guarded Rust transform batches
+
+Combine the Rust package flags with `--specialize-numeric` to connect admitted
+transform batches to the same initialized runtime. A package exporting
+`f3d_update_transform_batch` executes the numeric portion of pinned
+`Object3D.updateMatrixWorld` and `updateWorldMatrix` descendant updates in
+`f3d-scene`. Existing source fingerprints, identity and alias guards, manual
+matrix flags, callback boundaries and synchronous public matrix publication
+remain enforced by the compiler's adapter. Each callback-free batch crosses the
+boundary once using owned `f64` inputs and output. An unchanged automatic batch
+can reuse its previous result without another call.
+
+Registration happens after the shared renderer initializer completes. CPU-only
+applications, pre-initialization updates and older packages without this export
+retain the source-derived numeric Wasm or original JavaScript path. The build
+report labels this optional connection separately from uniform allocation;
+`transformBatchDiagnostics` records `rustWasmCalls`, `rustObjects` and the
+`rust-wasm-f3d-scene` owner only after successful execution. A failed transaction
+publishes no partial matrices and runs the original synchronous update.
+
+Run `tools/ingest/transform_batch.test.mjs` with `F3D_TEST_RUNTIME_PACKAGE` set to
+exercise the generated export. The default host ABI cases verify adapter behavior
+against unmodified Three.js objects; they do not establish actual Rust execution.
+This component does not establish full scene ownership, pixel parity or speedup.
+
+### Executing Rust MarchingCubes field updates
+
+The same package and numeric-specialization flags connect admitted MarchingCubes
+ball loops to `f3d_marching_cubes_field` when that export is present. One owned
+Rust transaction evaluates the complete ordered ball sequence and its following
+guarded floor/wall updates. The existing source proof still owns color conversion,
+method identity, callback exclusion and the affected grid windows. Each numerical
+addition narrows at the original Float32 store; public field/palette arrays keep
+their identities, offsets, untouched bytes and synchronous visibility.
+
+The runtime checks grid dimensions, record shapes, cell bounds and the source
+loop budget. The host checks transport memory, independent writable windows and
+the complete owned return before publishing either output. A failed transaction
+or a NaN store retains original source execution, preserving observable NaN
+payloads. Pre-initialization updates and packages lacking the
+export keep the source-derived numeric Wasm path. Polygonization, geometry
+publication and upload versions retain their existing owners.
+
+The build report exposes `rustCore.marchingCubesFields`; the private
+`marchingCubesDiagnostics(...).ballLoops` counters distinguish successful
+`rustWasmCalls`, `rustBalls` and `rustPlanes`. The H2 ball-loop application suite
+checks all material selectors, wall combinations and current OBJ exports. Set
+`F3D_TEST_RUNTIME_PACKAGE` to a generated package to exercise the real export;
+the default package fixture tests the host contract. This connection establishes
+the implementation route, without a browser parity or hardware speedup claim.
 
 The build decides the route from the whole module graph with the existing route
 decider. It substitutes when at least one `WebGPURenderer` construction site routes
@@ -2162,14 +2258,34 @@ NodeFrame route; explicit application disposal still invalidates queued uses.
 builder and recording devices. It verifies resource lifetime and command
 generation; it does not establish browser pixel parity or hardware performance.
 
-## Registered native output color spaces
+## Registered native working and output color spaces
 
 The native `WebGPURenderer` route accepts output spaces registered through the
 pinned `ColorManagement.define()` API, including the optional `ColorSpaces.js`
-addon's Display-P3, linear Display-P3 and extended-sRGB definitions. The working
-space remains linear-sRGB. Output follows the source transfer and matrix
-construction after tone mapping and before alpha premultiplication. Disabling
-color management skips both the primaries conversion and transfer.
+addon's Display-P3, linear Display-P3 and extended-sRGB definitions. Registered
+linear working spaces, including linear Display-P3 and Rec. 2020, also use the
+native path. Ordinary materials select the retained source node builder so
+working-space shading, including normal-material color conversion, agrees with
+the final output transform. Output follows the source transfer and matrix
+construction from the selected working space after tone mapping and before
+alpha premultiplication. Disabling color management skips both the primaries
+conversion and transfer. Unregistered or nonlinear working spaces remain
+outside this profile.
+
+Private framebuffers retain their source creation-time working-space tags;
+linear primaries do not change the attachment format or introduce a conversion
+image. Matching working/output spaces render directly, including MSAA and
+signed half-float clears. Source output graph keys remain authoritative:
+changing only global color management keeps a constructed graph, while changing
+the output key away and back rebuilds its current conversion. Queued older
+graphs retain their leases until their draws finish. Ordinary normal-material
+scenes use the native owner from their first draw, including in linear-sRGB,
+when their companion geometry fits the existing native deformation profile.
+Later working-space changes retain their constructed normal shader; source
+material disposal reconstructs it. Legacy normal-only morphs and nonstandard
+skin palettes retain their established fixed owner. Unsafe promotion of an
+already cached fixed normal conversion remains explicit, and a rejected
+promotion leaves that previous route usable.
 
 Queued draws and clears retain their accepted output profiles and exposure.
 Changing only the output conversion replaces the final output program while
@@ -2181,12 +2297,16 @@ asynchronous preparation and remain stable across explicit device recovery.
 This preserves the pinned backend's canvas configuration: its effective display
 color space remains sRGB. Selecting Display-P3 changes the source-authored
 output transform; it does not establish physical wide-gamut display accuracy.
-`native_color_spaces.mjs` compares actual canvas storage with unchanged r186:
-10 cases and 16 presentations match all 15,872 bytes exactly in Chromium
-141.0.7390.37 and 151.0.7922.34 / SwiftShader, with zero GPU/browser errors. Cases include byte and
-half-float output, ordinary and node materials, signed/HDR values, tone mapping,
-alpha, MSAA, queued changes and retained drawing. Hardware performance remains
-unmeasured.
+`native_color_spaces.mjs` compares actual canvas storage with unchanged r186.
+The expanded working/output-space suite matches all 33,280 bytes across 21
+cases and 33 presentations in Chromium 158.0.8127.0 / SwiftShader, with zero
+GPU/browser errors. Cases include byte and half-float output, ordinary basic
+and normal materials, signed/HDR values, tone mapping, alpha, MSAA, queued
+working/output changes, cached graph reconstruction, live normal-material
+working-space changes and retained drawing.
+The earlier output-only 10-case, 16-presentation suite also matched all 15,872
+bytes in Chromium 141.0.7390.37 and 151.0.7922.34 / SwiftShader. Hardware
+performance remains unmeasured.
 
 ## Native depth texture copies
 

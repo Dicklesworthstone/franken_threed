@@ -308,3 +308,128 @@ test('packet and standalone registrations share pages while retaining separate b
   arena.begin(); const reused = arena.stage(standalone, new Uint8Array(16).fill(11));
   assert.equal(reused.group, second.group); assert.equal(reused.offset, 0);
 });
+
+// Scripted allocator responses exercise the host boundary independently of the
+// Rust first-fit algorithm. Native Rust tests cover allocation and bounds; these
+// cases establish that actual buffers/bindings/history follow its decisions.
+function externalAllocator(slices) {
+  const state = {slices, calls: [], additions: [], created: 0, disposed: 0, begins: 0, rejectAddition: null};
+  state.factory = options => {
+    state.created++; state.options = options; let next = 0;
+    return {
+      addPages(capacities) {
+        if (state.rejectAddition) throw state.rejectAddition;
+        assert.ok(capacities instanceof Uint32Array);
+        state.additions.push([...capacities]);
+      },
+      allocate(bytes) {
+        state.calls.push(bytes);
+        const slice = state.slices[next++];
+        return slice ? {pageIndex: slice[0], offset: slice[1]} : null;
+      },
+      begin() { next = 0; state.begins++; },
+      dispose() { state.disposed++; },
+    };
+  };
+  return state;
+}
+
+test('external page allocator receives validated growth and owns stable draw offsets', async t => {
+  const f = fixture(t, {maxDraws: 8, maxBufferSize: 65536, alignment: 64});
+  const planner = externalAllocator([[0, 0], [1, 0]]);
+  const arena = f.arena({createUniformPageAllocator: planner.factory});
+  const release = f.holdScopes(), pending = arena.register(16);
+  await Promise.resolve(); assert.equal(planner.created, 0, 'unvalidated pages cannot enter Rust');
+  release(); const small = await pending;
+  assert.deepEqual(planner.options, {alignment: 64, maxBytes: 1 << 22});
+  const first = arena.stage(small, new Uint8Array(16).fill(11));
+  const large = await arena.register(65536), second = arena.stage(large, new Uint8Array(65536).fill(23));
+  arena.write();
+  assert.equal(first.resource.buffer, f.buffers[0]);
+  assert.equal(second.resource.buffer, f.buffers[1]);
+  assert.ok(first.resource.buffer.bytes.slice(0, 16).every(x => x === 11));
+  assert.ok(second.resource.buffer.bytes.every(x => x === 23));
+  assert.deepEqual(planner.additions, [[65536], Array(7).fill(65536)]);
+  arena.begin(); const repeated = arena.stage(small, new Uint8Array(16).fill(11)); arena.write();
+  assert.equal(repeated.group, first.group); assert.equal(repeated.offset, first.offset);
+  assert.equal(f.writes.length, 2, 'identical bytes still elide uploads across frames');
+  assert.equal(planner.created, 1); arena.dispose(); assert.equal(planner.disposed, 1);
+});
+
+test('shared byte-identical packets reuse Rust slices and changed bytes reserve another range', async t => {
+  const f = fixture(t), planner = externalAllocator([[0, 0], [0, 256], [0, 512]]);
+  const arena = f.arena({createUniformPageAllocator: planner.factory}), binding = await arena.registerPacket(16);
+  const first = arena.stage(binding, new Uint8Array(16).fill(17), true);
+  const identical = arena.stage(binding, new Uint8Array(16).fill(17), true);
+  const changed = arena.stage(binding, new Uint8Array(16).fill(29), true);
+  const ordinary = arena.stage(binding, new Uint8Array(16).fill(31)); arena.write();
+  assert.equal(identical.offset, first.offset); assert.equal(identical.resource.buffer, first.resource.buffer);
+  assert.deepEqual([changed.offset, ordinary.offset], [256, 512]);
+  assert.deepEqual(planner.calls, [16, 16, 16]); assert.equal(arena.diagnostics.draws, 4);
+  for (const [draw, value] of [[first, 17], [changed, 29], [ordinary, 31]])
+    assert.ok(draw.resource.buffer.bytes.slice(draw.offset, draw.offset + 16).every(x => x === value));
+});
+
+test('failed GPU page growth never advances the external allocator', async t => {
+  const f = fixture(t, {maxDraws: 8, maxBufferSize: 65536});
+  const planner = externalAllocator([[0, 0], [0, 256]]);
+  const arena = f.arena({createUniformPageAllocator: planner.factory}), small = await arena.register(16);
+  const first = arena.stage(small, new Uint8Array(16).fill(3));
+  const failure = Error('GPU rejected new pages'); f.errors({scope: failure});
+  await assert.rejects(arena.register(65536), error => error === failure); f.errors();
+  assert.deepEqual(planner.additions, [[65536]]);
+  const second = arena.stage(small, new Uint8Array(16).fill(5)); arena.write();
+  assert.equal(second.resource.buffer, first.resource.buffer); assert.equal(second.offset, 256);
+  assert.equal(arena.diagnostics.allocatedBytes, 65536);
+});
+
+for (const immediate of [false, true]) test(`external allocator growth rejection rolls back ${immediate ? 'immediate' : 'async'} GPU pages`, async t => {
+  const f = fixture(t, {maxDraws: 8, maxBufferSize: 65536});
+  const planner = externalAllocator([[0, 0], [0, 256]]);
+  const arena = f.arena({createUniformPageAllocator: planner.factory}), small = await arena.register(16);
+  const first = arena.stage(small, new Uint8Array(16).fill(7));
+  const failure = Error('allocator rejected growth'); planner.rejectAddition = failure;
+  if (immediate) assert.throws(() => arena.registerImmediate(65536), error => error === failure);
+  else await assert.rejects(arena.register(65536), error => error === failure);
+  assert.equal(arena.diagnostics.allocatedBytes, 65536);
+  assert.ok(f.buffers.slice(1).every(buffer => buffer.dead)); assert.equal(planner.disposed, 0);
+  planner.rejectAddition = null;
+  const next = arena.stage(small, new Uint8Array(16).fill(9)); arena.write();
+  assert.equal(first.resource.buffer, next.resource.buffer); assert.equal(next.offset, 256);
+  await arena.register(65536); assert.equal(planner.additions.length, 2);
+});
+
+test('external allocator preserves abandoned-frame upload histories and exhaustion errors', async t => {
+  const f = fixture(t, {maxDraws: 8, maxBytes: 65536});
+  const planner = externalAllocator([[0, 0], [0, 256]]);
+  const arena = f.arena({createUniformPageAllocator: planner.factory}), binding = await arena.register(16);
+  const stage = value => arena.stage(binding, new Uint8Array(16).fill(value));
+  stage(1); const second = stage(2); arena.write();
+  arena.begin(); stage(1); stage(9); // Discard these commands before any queue write.
+  arena.begin(); stage(1); arena.write();
+  assert.equal(f.writes.length, 1); assert.equal(second.resource.buffer.bytes[256], 2);
+  stage(9); assert.throws(() => stage(13), {code: 'ANIMATION_RENDER_LIMIT'}); arena.write();
+  assert.equal(f.writes.length, 2); assert.equal(f.writes[1].offset, 256);
+  assert.equal(second.resource.buffer.bytes[256], 9); assert.equal(arena.diagnostics.draws, 2);
+});
+
+test('native multi-block packets retain borrowed bindings with external allocation', async t => {
+  const f = fixture(t, {maxDraws: 2, maxBytes: 262144, maxBufferSize: 262144});
+  const planner = externalAllocator([[0, 0], [0, 65792]]);
+  const arena = f.arena({createUniformPageAllocator: planner.factory}), binding = await arena.registerPacket(65552);
+  const first = arena.stage(binding, new Uint8Array(65552).fill(1));
+  const second = arena.stage(binding, new Uint8Array(65552).fill(2)); arena.write();
+  assert.equal(first.group, null); assert.equal(second.group, null); assert.equal(f.groups.length, 0);
+  assert.equal(first.resource.buffer, second.resource.buffer); assert.equal(second.offset, 65792);
+  assert.ok(second.resource.buffer.bytes.slice(second.offset, second.offset + 65552).every(x => x === 2));
+});
+
+test('device loss releases the external allocator once and blocks later reservations', async t => {
+  const f = fixture(t), planner = externalAllocator([[0, 0]]);
+  const arena = f.arena({createUniformPageAllocator: planner.factory}), binding = await arena.register(16);
+  arena.stage(binding, new Uint8Array(16)); f.lose({message: 'fixture loss'});
+  await assert.rejects(arena.whenIdle(), {code: 'ANIMATION_RENDER_LOST'});
+  assert.equal(planner.disposed, 1);
+  assert.throws(() => arena.stage(binding, new Uint8Array(16)), {code: 'ANIMATION_RENDER_LOST'});
+  arena.dispose(); assert.equal(planner.disposed, 1); assert.deepEqual(planner.calls, [16]);
+});

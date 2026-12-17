@@ -1600,16 +1600,21 @@ export async function buildApplication(entryPath, outDir, options = {}) {
   if (resolvedPreset.isParity && options.hizCulling === true) {
     throw new RangeError("F3D_HIZ_CULL_PRESET: hizCulling requires a non-parity visualPreset");
   }
-  let runtimePackage = null;
+  let rustWasmPackage = null;
   if (options.specializeRustCore) {
     const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
     const pkgDir = path.resolve(options.rustWasmPkgDir ?? path.join(repoRoot, "out", "browser-probe"));
-    const js = path.join(pkgDir, "f3d_runtime.js");
-    const binary = path.join(pkgDir, "f3d_runtime_bg.wasm");
-    if (fs.existsSync(js) && fs.existsSync(binary)) runtimePackage = {js, binary};
-    else if (options.requireRustWasm)
-      throw new Error(`RUST_CORE_WASM_MISSING: --specialize-rust-core requires built f3d_runtime.js and f3d_runtime_bg.wasm in ${pkgDir}`);
+    const jsPath = path.join(pkgDir, "f3d_runtime.js"), binaryPath = path.join(pkgDir, "f3d_runtime_bg.wasm");
+    if (fs.existsSync(jsPath) && fs.existsSync(binaryPath)) {
+      rustWasmPackage = {moduleUrl: pathToFileURL(jsPath).href,
+        js: fs.readFileSync(jsPath), binary: fs.readFileSync(binaryPath)};
+    } else if (options.requireRustWasm) {
+      throw new Error(
+        `RUST_CORE_WASM_MISSING: --specialize-rust-core requires built f3d_runtime.js and f3d_runtime_bg.wasm in ${pkgDir}`,
+      );
+    }
   }
+  const integrateRustCore = Boolean(rendererRoute?.routed && rustWasmPackage);
   if (options.skyBackdrop !== undefined && typeof options.skyBackdrop !== "boolean") {
     throw new TypeError("F3D_SKY_BACKDROP_INVALID: options.skyBackdrop must be a boolean");
   }
@@ -1639,6 +1644,7 @@ export async function buildApplication(entryPath, outDir, options = {}) {
       pretranslatedShaders, fixedMaterials,
       postprocessingTransforms: rendererRoute.postprocessingTransforms,
       gpuComputationTransforms: rendererRoute.gpuComputationTransforms,
+      ...(integrateRustCore ? {rustCoreModuleUrl: rustWasmPackage.moduleUrl} : {}),
       visualPreset: resolvedPreset.name,
       forwardStudio,
       ...(options.visualStaging !== undefined ? { visualStaging: resolvedStaging } : {}),
@@ -1651,7 +1657,7 @@ export async function buildApplication(entryPath, outDir, options = {}) {
       ...(options.motionBlur !== undefined && !resolvedPreset.isParity ? { motionBlur: options.motionBlur } : {}),
       ...(options.hizCulling !== undefined && !resolvedPreset.isParity ? { hizCulling: Boolean(options.hizCulling) } : {}),
       webglFramebufferCopy: rendererRoute.webglFramebufferCopy,
-      visualWasm: Boolean(runtimePackage && !resolvedPreset.isParity),
+      visualWasm: Boolean(rustWasmPackage && !integrateRustCore && !resolvedPreset.isParity),
       requireRustWasm: Boolean(options.requireRustWasm),
       ...(skyBackdrop ? { skyBackdrop: true } : {}) } } : {}),
   });
@@ -1762,26 +1768,36 @@ export async function buildApplication(entryPath, outDir, options = {}) {
     const bridgeCode = fs.readFileSync(bridgeSrcPath, "utf8");
     targetFiles.set("f3d_rust_core_bridge.mjs", bridgeCode);
 
-    const hasWasmPkg = runtimePackage !== null;
-    let wasmBytes = 0;
-    if (hasWasmPkg) {
-      const jsBuf = fs.readFileSync(runtimePackage.js);
-      const binBuf = fs.readFileSync(runtimePackage.binary);
-      wasmBytes = binBuf.byteLength;
-      targetFiles.set("f3d_wasm/f3d_runtime.js", jsBuf);
-      targetFiles.set("f3d_wasm/f3d_runtime_bg.wasm", binBuf);
+    if (rustWasmPackage) {
+      targetFiles.set("f3d_wasm/f3d_runtime.js", rustWasmPackage.js);
+      targetFiles.set("f3d_wasm/f3d_runtime_bg.wasm", rustWasmPackage.binary);
     }
     rustCoreReport = {
       enabled: true,
-      wasmBundled: hasWasmPkg,
-      singleWasmInstance: true,
-      implementationOwner: hasWasmPkg ? "rust-wasm-f3d-runtime" : "host-bridge-awaiting-wasm",
+      wasmBundled: Boolean(rustWasmPackage),
+      runtimeIntegrated: integrateRustCore,
+      initialization: integrateRustCore ? "renderer-init" : "not-injected",
+      singleWasmInstance: integrateRustCore,
+      ...(integrateRustCore ? {instanceScope: "routed-renderers", component: "program-uniform-allocation"} : {}),
+      ...(integrateRustCore && options.specializeNumeric &&
+        (!enabledLibraryKernels || enabledLibraryKernels.has("transformBatches")) ? {transformBatches: {
+          initialization: "renderer-init", implementationOwner: "rust-wasm-f3d-scene-when-export-present",
+          fallback: "source-derived-wasm-or-retained-js", accelerationClaim: false,
+        }} : {}),
+      ...(integrateRustCore && options.specializeNumeric &&
+        (!enabledLibraryKernels || enabledLibraryKernels.has("marchingCubes")) ? {marchingCubesFields: {
+          initialization: "renderer-init", implementationOwner: "rust-wasm-f3d-scene-when-export-present",
+          operation: "ordered-ball-and-plane-field-transaction",
+          fallback: "source-derived-wasm-or-retained-js", accelerationClaim: false,
+        }} : {}),
+      implementationOwner: integrateRustCore ? "rust-wasm-program-uniform-allocation"
+        : rustWasmPackage ? "packaged-wasm-not-executed" : "host-bridge-awaiting-wasm",
       bridgeEntry: "f3d_rust_core_bridge.mjs",
-      ...(hasWasmPkg
+      ...(rustWasmPackage
         ? {
             wasmEntry: "f3d_wasm/f3d_runtime.js",
             wasmBinary: "f3d_wasm/f3d_runtime_bg.wasm",
-            wasmBytes,
+            wasmBytes: rustWasmPackage.binary.byteLength,
           }
         : {}),
     };

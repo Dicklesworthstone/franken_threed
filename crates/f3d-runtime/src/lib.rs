@@ -19,6 +19,20 @@ pub mod regions;
 pub mod scene_bridge;
 pub mod simd_compose;
 pub mod skeleton;
+pub mod transform_batch;
+pub mod uniform_bridge;
+
+#[cfg(all(feature = "browser", target_arch = "wasm32"))]
+pub use marching_cubes::f3d_marching_cubes_field;
+pub use marching_cubes::{MarchingCubesError, marching_cubes_field};
+#[cfg(all(feature = "browser", target_arch = "wasm32"))]
+pub use transform_batch::f3d_update_transform_batch;
+pub use transform_batch::{
+    TransformBatchError, update_transform_batch, update_transform_batch_owned,
+};
+pub use uniform_bridge::UniformPageBridge;
+#[cfg(all(feature = "browser", target_arch = "wasm32"))]
+pub use uniform_bridge::WasmUniformPageAllocator;
 
 pub use regions::{
     AssetPrepRegion, BoundedTurnScheduler, PolicyViolation, PriorityLevel, PriorityPolicy,
