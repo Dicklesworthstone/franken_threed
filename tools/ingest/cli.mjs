@@ -659,7 +659,9 @@ async function main() {
         console.log(
           route.routed
             ? `Renderer route: general-webgpu (new backend, retained JS command preparation) for ${route.targets.map((t) => t.exportName).join(", ")}; substituted ${route.substitutedModules.join(", ")}. No speedup claim.`
-            : `Renderer route: unchanged retained upstream (${route.reason}).`,
+            : route.surfaceEnhancement
+              ? `Three.js retains renderer submission with enhanced built-in materials (${route.reason}).`
+              : `Renderer route: unchanged retained upstream (${route.reason}).`,
         );
       }
       console.log(`Runnable application build emitted to: ${appResult.outDir}`);

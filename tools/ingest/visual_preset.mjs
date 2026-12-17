@@ -670,6 +670,42 @@ export function visualPresetProvenance(presetOrName = "parity", forwardStudio = 
   });
 }
 
+// Apply only to r186's built-in lit fragments, after include expansion.
+// The same pairs are compiled into the retained WebGL material path. No
+// display transfer, radiance from synthetic lights or extra render target.
+export const surfaceLightingEdits = [
+  ...['material.diffuseContribution', 'material.diffuseColor'].map(albedo => {
+    const direct = `reflectedLight.directDiffuse += irradiance * BRDF_Lambert( ${albedo} )`;
+    // Single-scattering rough diffuse, using the same normalized angular
+    // factor as the forward EON model. Legacy diffuse has no roughness map.
+    const width = albedo === 'material.diffuseColor' ? '0.14' : '0.28 * pow2(pow2(material.roughness))';
+    return [direct, `float f3dSurfaceNV = saturate(dot(geometryNormal, geometryViewDir));
+      float f3dSurfaceS = dot(directLight.direction, geometryViewDir) - dotNL * f3dSurfaceNV;
+      float f3dSurfaceR = ${width};
+      float f3dSurfaceT = max(max(dotNL, f3dSurfaceNV), 1e-5);
+      float f3dSurfaceDiffuse = (1.0 + f3dSurfaceR * (min(f3dSurfaceS, 0.0) + max(f3dSurfaceS, 0.0) / f3dSurfaceT))
+        / (1.0 + 0.2877934 * f3dSurfaceR);
+      ${direct} * f3dSurfaceDiffuse`];
+  }),
+  // Bound the GGX slope variance from the normal footprint. Keep the
+  // existing curvature term when it is wider, and cap the additional blur.
+  ['material.roughness += geometryRoughness;', `material.roughness += geometryRoughness;
+    vec3 f3dSurfaceDx = dFdx(normal), f3dSurfaceDy = dFdy(normal);
+    float f3dSurfaceVariance = dot(f3dSurfaceDx, f3dSurfaceDx) + dot(f3dSurfaceDy, f3dSurfaceDy);
+    material.roughness = max(material.roughness, sqrt(sqrt(min(0.0081, 0.16 * f3dSurfaceVariance))));`],
+  // Project the geometric normal gradient on the pixel footprint. A
+  // concave surface bends toward the viewer (vViewPosition = -position).
+  // Leave direct light, emissions and authored occlusion untouched.
+  ['vec3 totalDiffuse = reflectedLight.directDiffuse + reflectedLight.indirectDiffuse;', `
+#if !defined(USE_AOMAP) && !defined(USE_LIGHTMAP) && !defined(FLAT_SHADED)
+    vec3 f3dSurfaceX = dFdx(vViewPosition), f3dSurfaceY = dFdy(vViewPosition);
+    float f3dSurfaceBend = dot(dFdx(nonPerturbedNormal), f3dSurfaceX) + dot(dFdy(nonPerturbedNormal), f3dSurfaceY);
+    float f3dSurfaceSize = max(dot(f3dSurfaceX, f3dSurfaceX) + dot(f3dSurfaceY, f3dSurfaceY), 1e-12);
+    reflectedLight.indirectDiffuse *= 1.0 - 0.24 * smoothstep(0.001, 0.028, f3dSurfaceBend * inversesqrt(f3dSurfaceSize));
+#endif
+    vec3 totalDiffuse = reflectedLight.directDiffuse + reflectedLight.indirectDiffuse;`],
+];
+
 /**
  * Enforces the Four-Promises honesty guard: non-parity visual presets must
  * never be submitted as r186 parity benchmark or pixel-parity evidence.

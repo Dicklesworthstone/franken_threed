@@ -233,7 +233,7 @@ test('disposing a renderer during pre-init scene baking cancels pending resource
  output.dispose();room.dispose();room.children.find(object=>object.isInstancedMesh).dispose();
 });
 
-import {createGpuBufferGeometry} from './gpu_buffer_geometry.mjs';
+import {createGpuBufferGeometry,bufferGeometrySnapshot} from './gpu_buffer_geometry.mjs';
 import {WebGLAttributes} from '../../upstream/three.js/src/renderers/webgl/WebGLAttributes.js';
 import {WebGLMorphtargets} from '../../upstream/three.js/src/renderers/webgl/WebGLMorphtargets.js';
 import {threeMorphTargets, createThreeProgramSupport} from './three_program.mjs';
@@ -266,6 +266,31 @@ test('scene histories acknowledge only source visible/layer/frustum selection, w
  geometry.dispose();attribute.array[0]=23;reference.array[0]=23;
  const reset=take();assert.equal(reset[0],23,'source disposal starts a new upload lifetime without a version bump');
  owner.dispose();geometry.dispose();mesh.material.dispose();
+});
+test('the captured sky and live background exchange only published box attributes',()=>{
+ const device=geometryDevice(),owner=createThreePassSnapshots(T),camera=new T.PerspectiveCamera();
+ const geometry=new T.BoxGeometry(),sky=new T.Mesh(geometry,new T.MeshBasicMaterial({side:T.BackSide}));
+ sky.isSky=true;
+ const position=geometry.attributes.position;
+ const capture=()=>owner.capturePMREMScene(sky,camera,device,{cube:true,position:new T.Vector3()});
+ const first=capture(),initial=position.array[0];
+ position.array[0]=9; // not published
+ const live=createGpuBufferGeometry(device,geometry);
+ const read=()=>new Float32Array(bufferGeometrySnapshot(live,device).vertexBuffers[0].data);
+ assert.equal(read()[0],initial);
+ position.array[1]=2;position.addUpdateRange(1,1);position.needsUpdate=true;live.update();
+ assert.deepEqual([...read().subarray(0,2)],[initial,2]);
+ position.array[2]=3;position.addUpdateRange(2,1);position.needsUpdate=true;
+ const second=capture();
+ first.install();assert.notEqual(first.root.geometry.attributes.position.array[1],2);
+ second.install();
+ assert.deepEqual([...second.root.geometry.attributes.position.array.subarray(0,3)],[initial,2,3]);
+ assert.equal(position.updateRanges.length,0);
+ live.update();assert.deepEqual([...read().subarray(0,3)],[initial,2,3]);
+ first.release();second.release();geometry.dispose();
+ const fresh=createGpuBufferGeometry(device,geometry);
+ assert.equal(new Float32Array(bufferGeometrySnapshot(fresh,device).vertexBuffers[0].data)[0],9);
+ fresh.dispose();live.dispose();owner.dispose();sky.material.dispose();
 });
 test('PMREM and ordinary WebGL geometry owners require disposal to transfer history',()=>{
  const device=geometryDevice(),geometry=new T.BoxGeometry(),mesh=new T.Mesh(geometry,new T.MeshBasicMaterial()),camera=new T.PerspectiveCamera();

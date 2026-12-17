@@ -33,6 +33,7 @@ import { analyzeDocumentStylesheets } from "./document_stylesheet_assets.mjs";
 import { gltfAssetUris } from "./pack_gltf.mjs";
 import { cssResources } from "./css_resources.mjs";
 import { createCoreLoaderBuildCheck, FFLATE_SHA256, isPinnedRendererSource } from "./pinned_renderer_builds.mjs";
+import { surfaceLightingEdits } from "./visual_preset.mjs";
 import { collectThreeLoaderAssets, createThreeLoaderDiscovery } from "./three_loader_assets.mjs";
 import { prepareUsdAssetUris } from "./pack_usd.mjs";
 import {
@@ -627,6 +628,7 @@ export function f3dRollupPlugin(options = {}) {
         edits.push({type: "replace", pos, end, priority: 2,
           text: /[\r\n\u2028\u2029]/.test(body) ? "\n" : " "});
       } : null;
+      if (omitDocs && id === options.surfaceModule) addSurfaceLighting(code, id, edits);
       const ast = parseModuleSource(code, id, {}, false, omitDocs);
       const classifyImport = createDynamicImportClassifier(ast, importedStrings(referrerUrl));
       const assetRefs = [];
@@ -926,6 +928,77 @@ export function f3dRollupPlugin(options = {}) {
 const ROUTED_RENDERER_PREFIX = "\0f3d-renderer-route:";
 const RUST_CORE_LOADER_ID = "\0f3d-rust-core-loader";
 const THREE_RENDERER_URL = new URL("./three_renderer.mjs", import.meta.url).href;
+// These anchors operate on a verified r186 renderer build in the emitted
+// bundle only. Preserve public ShaderChunk strings, native objects, renderer
+// construction, render passes, color management and the app's effect chain.
+function addSurfaceLighting(code, id, edits) {
+  function replace(anchor, text) {
+    const pos = code.indexOf(anchor);
+    if (pos < 0 || pos !== code.lastIndexOf(anchor)) throw Error('Unexpected pinned material source in ' + id);
+    edits.push({type:'replace', pos, end:pos+anchor.length, priority:2, text});
+  }
+  if (new URL(id).pathname.endsWith('/three.module.js')) {
+    const expand = 'fragmentShader = resolveIncludes( fragmentShader );';
+    replace(expand, expand + `
+      if ( (parameters.shaderID === 'physical' || parameters.shaderID === 'phong' || parameters.shaderID === 'lambert')
+        && parameters.fragmentShader === ShaderLib[parameters.shaderID].fragmentShader ) {
+        for (const [source, shaded] of ${JSON.stringify(surfaceLightingEdits)})
+          fragmentShader = fragmentShader.replace(source, shaded);
+      }`);
+    return;
+  }
+  // Mirror the GLSL direct-light factor in the built-in node models. The
+  // Lambert node shares Phong's diffuse branch. Toon keeps its two authored
+  // bands and any gradient map, widening only the subpixel transition.
+  for (const [albedo, width] of [['diffuseColor.rgb', 'float(0.14)'], ['diffuseContribution', 'roughness.pow2().pow2().mul(0.28)']]) {
+    const direct = 'reflectedLight.directDiffuse.addAssign( irradiance.mul( BRDF_Lambert( { diffuseColor: ' + albedo + ' } ) )';
+    const anchor = albedo === 'diffuseColor.rgb' ? direct + ' );\n\n\t\tif ( this.specular === true )' : direct;
+    replace(anchor, `const nv = normalView.dot(positionViewDirection).clamp();
+      const s = lightDirection.dot(positionViewDirection).sub(dotNL.mul(nv));
+      const r = ${width};
+      const t = dotNL.max(nv).max(1e-5);
+      const response = r.mul(s.min(0).add(s.max(0).div(t))).add(1).div(r.mul(0.2877934).add(1));
+      ${anchor.replace(direct, direct + '.mul(response)')}`);
+  }
+  const curvature = 'const getRoughness = /*@__PURE__*/ Fn( ( inputs ) => {';
+  replace(curvature, `const getRoughness = /*@__PURE__*/ Fn( ( inputs, builder ) => {
+    let footprint = float(0);
+    if (builder.geometry.hasAttribute('normal') && !builder.isFlatShading()) {
+      const dx = normalViewGeometry.dFdx(), dy = normalViewGeometry.dFdy();
+      footprint = dx.dot(dx).add(dy.dot(dy)).mul(0.16).min(0.0081).sqrt().sqrt();
+    }`);
+  replace('roughnessFactor = roughnessFactor.add( geometryRoughness );',
+    'roughnessFactor = roughnessFactor.add( geometryRoughness ).max(footprint);');
+  const ambient = 'this.ambientOcclusion( builder );';
+  replace(ambient, ambient + `
+    if (builder.geometry.hasAttribute('normal') && !builder.isFlatShading() &&
+        !builder.material.aoMap && !builder.material.aoNode && !builder.material.lightMap) {
+      const dx = positionView.dFdx(), dy = positionView.dFdy();
+      const normal = negateOnBackSide(normalViewGeometry);
+      const bend = normal.dFdx().dot(dx).add(normal.dFdy().dot(dy)).negate();
+      const size = dx.dot(dx).add(dy.dot(dy)).max(1e-12).sqrt();
+      builder.context.reflectedLight.indirectDiffuse.mulAssign(smoothstep(0.001, 0.028, bend.div(size)).mul(0.24).oneMinus());
+    }`);
+  replace('const fw = coord.fwidth().mul( 0.5 );', 'const fw = coord.fwidth().mul( 0.75 ).max(1e-5);');
+  // Grazing views of repeated image maps (water, paving) lose detail with
+  // isotropic filtering. Keep the public Texture and all data samplers
+  // untouched. Two otherwise identical samplers must not share a cache key
+  // when only one qualifies for the higher filtering level.
+  const key = 'const samplerKey = texture.minFilter';
+  replace(key, `const image = texture.source?.data;
+    const surfaceAnisotropy = texture.anisotropy === 1 && texture.generateMipmaps &&
+      texture.mapping === UVMapping && texture.type === UnsignedByteType &&
+      texture.minFilter === LinearMipmapLinearFilter && texture.magFilter === LinearFilter &&
+      (texture.wrapS === RepeatWrapping || texture.wrapT === RepeatWrapping) &&
+      !texture.isRenderTargetTexture && !texture.isDepthTexture && !texture.isStorageTexture &&
+      ((typeof ImageBitmap !== 'undefined' && image instanceof ImageBitmap) ||
+       (typeof HTMLImageElement !== 'undefined' && image instanceof HTMLImageElement)) &&
+      !backend.device.adapterInfo?.isFallbackAdapter ? 4 : texture.anisotropy;
+    ${key}`);
+  replace("texture.anisotropy + '-' + ( texture.isDepthTexture", "surfaceAnisotropy + '-' + ( texture.isDepthTexture");
+  replace('_samplerDescriptor.maxAnisotropy = texture.anisotropy;', '_samplerDescriptor.maxAnisotropy = surfaceAnisotropy;');
+}
+
 const RENDERER_FACTORIES = {
   WebGPURenderer: "createWebGPURendererClass",
   WebGLRenderer: "createWebGLRendererClass",
@@ -947,7 +1020,8 @@ const RENDERER_FACTORIES = {
  */
 export function rendererRoutePlugin({ targets, exactSites = [], postprocessingTransforms = [], gpuComputationTransforms = [], visualPreset = "parity", forwardStudio = false, visualStaging, agxLook, dof = null, renderScale, idleRefine, shaderF16, adaptiveGovernor, motionBlur, hizCulling, skyBackdrop = false,
   rustCoreModuleUrl = null, rustTransformBatches = false, rustMarchingCubesFields = false,
-  visualWasm = false, requireRustWasm = false, webglFramebufferCopy = false, pretranslatedShaders = [], fixedMaterials = [] }) {
+  visualWasm = false, requireRustWasm = false, webglFramebufferCopy = false, pretranslatedShaders = [], fixedMaterials = [],
+  probeAdapter = false, surfaceLighting = false }) {
   const runtime = "./f3d_wasm/f3d_runtime.js";
   // Expanded ShaderLib sources repeat entire chunks. Decode a large table
   // once, synchronously, so the first draw still has no async boundary.
@@ -1074,7 +1148,7 @@ export function loadRustCore() {
       const upstream = JSON.stringify(url), name = byUrl.get(url), factory = RENDERER_FACTORIES[name];
       const presetArg = forwardStudio ? ', visualPreset: "studio", forwardStudio: true' : visualPreset && visualPreset !== "parity"
         ? `, visualPreset: ${JSON.stringify(visualPreset)}${skyBackdrop ? ", skyBackdrop: true" : ""}${visualStaging !== undefined ? `, visualStaging: ${JSON.stringify(visualStaging)}` : ""}${agxLook !== undefined ? `, agxLook: ${JSON.stringify(agxLook)}` : ""}${dof ? `, dof: ${JSON.stringify(dof)}` : ""}${renderScale !== undefined ? `, renderScale: ${JSON.stringify(renderScale)}` : ""}${idleRefine !== undefined ? `, idleRefine: ${JSON.stringify(Boolean(idleRefine))}` : ""}${shaderF16 !== undefined ? `, shaderF16: ${JSON.stringify(shaderF16)}` : ""}${adaptiveGovernor !== undefined ? `, adaptiveGovernor: ${JSON.stringify(Boolean(adaptiveGovernor))}` : ""}${motionBlur !== undefined ? `, motionBlur: ${JSON.stringify(motionBlur)}` : ""}${hizCulling !== undefined ? `, hizCulling: ${JSON.stringify(Boolean(hizCulling))}` : ""}`
-        : "";
+        : surfaceLighting && name === "WebGLRenderer" ? ", surfaceLighting: true" : "";
       const encodedCopy = name === "WebGLRenderer" && presetArg && webglFramebufferCopy;
       const shaderArg = name === "WebGLRenderer" ?
         (pretranslatedShaders.length ? `, pretranslatedShaders: ${shaderTable}` : "") +
@@ -1082,13 +1156,17 @@ export function loadRustCore() {
       const runtimeArg = encodedCopy ? ", webglFramebufferCopy: true" : visualWasm && presetArg
         ? `, loadVisualWasm: () => import(${JSON.stringify(runtime)}), requireRustWasm: ${Boolean(requireRustWasm)}` : "";
       const rustArg = rustCoreModuleUrl ? ", loadRustCore: F3D_LOAD_RUST_CORE" : "";
+      const probe = probeAdapter && name === "WebGLRenderer";
       return (
         (codec && name === "WebGLRenderer" ? `import { inflateSync } from ${JSON.stringify(codecId)};\n` : "") +
         `export * from ${upstream};\n` +
         `import * as F3D_THREE from ${upstream};\n` +
         `import { ${factory}, createPMREMGeneratorClass } from ${JSON.stringify(THREE_RENDERER_URL)};\n` +
         (rustCoreModuleUrl ? `import { loadRustCore as F3D_LOAD_RUST_CORE } from ${JSON.stringify(RUST_CORE_LOADER_ID)};\n` : "") +
-        `export const ${name} = ${factory}(F3D_THREE, { exactBackend: F3D_THREE.${name}, scene: { texture: { maxTextureBytes: 1024 * 1024 * 1024 } }${presetArg}${rustArg}${runtimeArg}${shaderArg} });\n` +
+        (probe ? `import { probeWebGLHost } from ${JSON.stringify(THREE_RENDERER_URL)};
+const firstAdapter = await probeWebGLHost();
+` : "") +
+        `export const ${name} = ${probe ? "firstAdapter === null ? F3D_THREE.WebGLRenderer : " : ""}${factory}(F3D_THREE, { ${probe ? "firstAdapter, " : ""}exactBackend: F3D_THREE.${name}, scene: { texture: { maxTextureBytes: 1024 * 1024 * 1024 } }${presetArg}${rustArg}${runtimeArg}${shaderArg} });\n` +
         // PMREM needs renderer internals; new-backend renderers get the
         // environment-capture substitute, any other renderer the upstream class.
         `export const PMREMGenerator = createPMREMGeneratorClass(F3D_THREE, { exactBackend: F3D_THREE.PMREMGenerator });\n`
@@ -1277,6 +1355,11 @@ export async function bundleWithRollup(entryPath, options = {}) {
         {
           name: "f3d-async-module-boundaries",
           moduleParsed({ id, ast }) {
+            // The generated renderer already has a dedicated chunk. Its
+            // adapter probe cannot import application code or wait on an
+            // application cycle. Keep the ordinary chunk layout unless a
+            // real source module also has asynchronous evaluation.
+            if (options.rendererRoute?.probeAdapter && id.startsWith(ROUTED_RENDERER_PREFIX)) return;
             // Await inside an async function does not suspend module evaluation.
             // Use Rollup's transformed AST so project/library transforms share
             // the same boundary as the code actually being emitted.
@@ -1333,6 +1416,7 @@ export async function bundleWithRollup(entryPath, options = {}) {
         }),
         f3dRollupPlugin({
           target,
+          surfaceModule: options.surfaceModule,
           soleModuleScript,
           _numericRuntime: marchingPlugin,
           entryUrls: new Set(orderedEntryIds),

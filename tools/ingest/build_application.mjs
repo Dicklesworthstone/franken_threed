@@ -1557,6 +1557,12 @@ export async function buildApplication(entryPath, outDir, options = {}) {
     rendererRoute.webglFramebufferCopy ? "framebuffer-copy" :
     rendererRoute.postprocessingTransforms?.length ? "authored-postprocessing" :
     rendererRoute.webglManualComposition ? "manual-composition" : null;
+  // A source display transform is independent of material lighting. Never
+  // grade a composer's output or route around a native backend requirement.
+  const surfaceLighting = automaticFallback && !options.networkedImports && !retainedModuleUrls.size &&
+    !rendererRoute.readsImageData &&
+    (automaticFallback === "authored-postprocessing" || automaticFallback === "manual-composition" ||
+      (automaticFallback === "source-renderer" && rendererRoute.surfaceModule));
   const forwardStudio = automatic && !automaticFallback &&
     !options.dof && !options.motionBlur && !options.adaptiveGovernor && !options.skyBackdrop &&
     options.renderScale === undefined && options.visualStaging === undefined && options.agxLook === undefined &&
@@ -1640,6 +1646,7 @@ export async function buildApplication(entryPath, outDir, options = {}) {
     prepareStandaloneLoaders: options.prepareStandaloneLoaders,
     prepareStandaloneWorkers: options.prepareStandaloneWorkers,
     networkedImports: options.networkedImports,
+    surfaceModule: surfaceLighting && !rendererRoute.routed ? rendererRoute.surfaceModule : undefined,
     ...(rendererRoute?.routed ? { rendererRoute: { targets: rendererRoute.targets, exactSites: rendererRoute.exactSites,
       pretranslatedShaders, fixedMaterials,
       postprocessingTransforms: rendererRoute.postprocessingTransforms,
@@ -1647,6 +1654,8 @@ export async function buildApplication(entryPath, outDir, options = {}) {
       ...(integrateRustCore ? {rustCoreModuleUrl: rustWasmPackage.moduleUrl} : {}),
       visualPreset: resolvedPreset.name,
       forwardStudio,
+      surfaceLighting: Boolean(surfaceLighting),
+      probeAdapter: rendererRoute.probeAdapter && !options.networkedImports && !retainedModuleUrls.size,
       ...(options.visualStaging !== undefined ? { visualStaging: resolvedStaging } : {}),
       ...(options.agxLook !== undefined ? { agxLook: resolvedAgxLook } : {}),
       ...(resolvedDof ? { dof: resolvedDof } : {}),
@@ -1881,6 +1890,7 @@ export async function buildApplication(entryPath, outDir, options = {}) {
             routed: rendererRoute.routed,
             reason: rendererRoute.reason,
             ...(automaticFallback ? {visualFallback: automaticFallback} : {}),
+            ...(surfaceLighting ? {surfaceEnhancement: rendererRoute.routed ? 'webgpu-materials' : 'retained-materials'} : {}),
             decisions: rendererRoute.decisions,
             targets: rendererRoute.targets,
             exactConstructionSites: rendererRoute.exactSites.map(({moduleId, sourceSpan}) => ({moduleId, sourceSpan})),
@@ -2092,6 +2102,16 @@ function decideRendererRoutes(graph, entryAbs, packageRootUrl, enabled, moduleSo
     else if (urls.length === 0) reason = gl ? "no-three-module-import" : "no-three-webgpu-import";
     else if (gl && readsGlContextState(graph, entryAbs, packageRootUrl, moduleSources, documentRoot, glUsage)) reason = "gl-context-state-read";
     else if (gl && glUsage.integerTarget) reason = "webgl-integer-render-target";
+    else if (gl && enabled.automatic && (glUsage.sharedCapture || (glUsage.composers > 1 && glUsage.viewport))) {
+      // Keep one upload owner for an arbitrary shared PMREM input. Likewise
+      // keep a split display on one synchronous owner: deferred preparation
+      // can otherwise present only the first few viewports of a frame.
+      reason = glUsage.sharedCapture ? "webgl-pmrem-shared-geometry" : "webgl-composer-viewports";
+      for (const site of sites) {
+        site.route = "exact-backend";
+        site.reasons = [reason];
+      }
+    }
     if (reason) reasons.push(reason);
     else for (const url of urls) targets.push({ url, exportName });
   }
@@ -2111,7 +2131,21 @@ function decideRendererRoutes(graph, entryAbs, packageRootUrl, enabled, moduleSo
   const gpuComputationTransforms = targets.some(target => target.exportName === 'WebGLRenderer')
     ? Object.entries(graph.modules).filter(([, mod]) => mod.gpu_computation_transform)
       .map(([id, mod]) => ({id, ...mod.gpu_computation_transform})) : [];
-  return { routed: targets.length > 0, reason: targets.length ? "routed" : reasons.join(","), decisions, targets, exactSites,
+  const native = candidates.find(c => c.exportName === decisions[0]?.constructorName);
+  const readsImageData = glUsage.imageReadback || Object.values(graph.modules).some(mod => {
+    if (pinned.has(mod.id) || /\/examples\/jsm\//.test(mod.id)) return false;
+    const facts = mod.routing_facts;
+    return facts?.has_native_context_access || facts?.has_unresolved_context_access ||
+      facts?.escapes?.some(e => e.type === 'opaque_gl_method_call' && e.method === 'readPixels');
+  });
+  const surfaceModule = enabled.automatic && !changedThree && !targets.length && decisions.length === 1 &&
+    native?.urls.length === 1 && pinned.has(native.urls[0]) &&
+    decisions[0].reasons.length === 1 && (['opaque-gl-escape', 'inspector-bundle-cost', 'webgl-composer-viewports'].includes(decisions[0].reasons[0]) ||
+      (native.exportName === 'WebGLRenderer' && decisions[0].reasons[0] === 'explicit-source-selection'))
+      ? native.urls[0] : null;
+  return { routed: targets.length > 0, reason: targets.length ? "routed" : reasons.join(","), decisions, targets, exactSites, surfaceModule, readsImageData,
+    probeAdapter: enabled.automatic && targets.length === 1 && targets[0].exportName === 'WebGLRenderer' &&
+      glUsage.singleEntry === true && !glUsage.observesStartup,
     postprocessingTransforms, gpuComputationTransforms, materialSets: glUsage.materialSets,
     webglManualComposition: glUsage.manualComposition === true,
     webglFramebufferCopy: glUsage.framebufferCopy === true };
@@ -2204,7 +2238,14 @@ export function readsGlContextState(graph, entryAbs, packageRootUrl, moduleSourc
   let document;
   if (/\.html?$/.test(entryAbs)) {
     const entryUrl = pathToFileURL(entryAbs).href;
-    const page = parseHtmlEntries(fs.readFileSync(entryAbs, "utf-8"), entryUrl, {documentRoot});
+    const html = fs.readFileSync(entryAbs, "utf-8");
+    const page = parseHtmlEntries(html, entryUrl, {documentRoot});
+    // Only a lone module with no neighboring scripts or document lifecycle
+    // observers can wait for a browser adapter before application startup.
+    const scripts = [...htmlContextTags(html)].filter(tag => !tag.closing && tag.name === 'script' &&
+      parseTagAttributes(tag.attributes).type?.toLowerCase() !== 'importmap');
+    usage.singleEntry = scripts.length === 1 && page.moduleScripts.length === 1 &&
+      !/\son\w+\s*=|\b(?:DOMContentLoaded|readystatechange|readyState)\b/i.test(html);
     document = {documentUrl: entryUrl, documentBaseUrl: page.baseUrl, documentRoot, packageRootUrl};
     for (const script of page.moduleScripts)
       if (script.inlineContent !== null) inline.set(script.id, script.inlineContent);
@@ -2217,6 +2258,8 @@ export function readsGlContextState(graph, entryAbs, packageRootUrl, moduleSourc
     let ast, source;
     try {
       source = moduleSources.read(id, {source: inline.get(id)}).code;
+      if (/\b(?:DOMContentLoaded|readystatechange|readyState|onload|requestAdapter)\b|['"`]load['"`]/.test(source))
+        usage.observesStartup = true;
       if (graph.modules[id].gpu_computation_transform)
         source = transformThreeGpuComputation(source, graph.modules[id].gpu_computation_transform);
       ast = acorn.parse(source, { ecmaVersion: "latest", sourceType: "module" });
@@ -2233,10 +2276,73 @@ export function readsGlContextState(graph, entryAbs, packageRootUrl, moduleSourc
     }
     const sourceNames = node => node.type === "MemberExpression" ? propertyNames(node) :
       node.type === "Identifier" ? [aliases.get(node.name) ?? node.name] : [];
+    const freshRoom = node => {
+      if (node?.type !== "NewExpression" || node.arguments.length) return false;
+      const names = sourceNames(node.callee);
+      return names?.length === 1 && names[0] === "RoomEnvironment";
+    };
+    // The pinned Sky constructs its own box. Only admit a direct, top-level
+    // capture before any live draw, with no escape of its geometry.
+    function sharedSky(root, call, ancestors) {
+      if (root?.type !== 'Identifier' || !call || call.arguments.length !== 1 ||
+          ancestors.some(n => /Function|BlockStatement/.test(n.type))) return false;
+      const declaration = ast.body.find(n => n.type === 'VariableDeclaration' && n.kind === 'const' &&
+        n.declarations.some(d => d.id.name === root.name))?.declarations.find(d => d.id.name === root.name);
+      const init = declaration?.init;
+      if (init?.type !== 'NewExpression' || init.arguments.length || init.callee.type !== 'Identifier' ||
+          !graph.modules[id].static_imports?.some(edge =>
+            graph.modules[edge.resolved_id]?.content_hash === 'sha256:34121b60a3bd9adc004a5a637f6135e9d2b72757eeb9e476ae1988fe2db6a9fb' &&
+            edge.imported_bindings.some(b => b.imported === 'Sky' && b.local === init.callee.name))) return false;
+      let safe = true;
+      walk.ancestor(ast, {
+        Identifier(node, _, parents) {
+          if (node.name !== root.name || node === root) return;
+          const parent = parents.at(-2);
+          if (parent.type === 'MemberExpression' && parent.object === node && !parent.computed &&
+              ['scale', 'material'].includes(parent.property.name)) return;
+          if (parent.type === 'CallExpression' && parent.callee.property?.name === 'add' &&
+              parent.arguments.includes(node)) return;
+          safe = false;
+        },
+        MemberExpression(node) {
+          if (node.start < call.start && propertyNames(node)?.some(k => ['render','renderAsync','compile','compileAsync'].includes(k)))
+            safe = false;
+        }
+      });
+      return safe;
+    }
+    function privateCapture(root, ancestors) {
+      if (freshRoom(root)) return true;
+      if (root?.type !== "Identifier") return false;
+      const scope = ancestors.findLast(node => node.type === "BlockStatement" || node.type === "Program");
+      if (!scope?.body.some(stmt => stmt.type === "VariableDeclaration" && stmt.kind === "const" &&
+          stmt.declarations.some(d => d.id.name === root.name && freshRoom(d.init)))) return false;
+      // Count both the declaration and the capture. An alias, another use
+      // or even an ambiguous shadowing declaration keeps the source route.
+      let mentions = 0;
+      walk.full(scope, node => { if (node.type === "Identifier" && node.name === root.name) mentions++; });
+      return mentions === 2;
+    }
     let found = false;
     walk.ancestor(ast, {
       NewExpression(node) {
-        if (!sourceNames(node.callee)?.some(name => name === "WebGLRenderTarget" || name === "RenderTarget")) return;
+        const constructors = sourceNames(node.callee);
+        if (constructors?.includes('EffectComposer')) usage.composers = (usage.composers ?? 0) + 1;
+        // Blending an ungraded shadow or overlay into the display buffer
+        // differs from multiplying linear HDR and applying one final curve.
+        const material = node.arguments[0];
+        if (material?.type === "ObjectExpression" && constructors?.some(name => name.endsWith("Material"))) {
+          let display = false, blend = false;
+          for (const p of material.properties) {
+            if (p.type !== "Property" || p.kind !== "init" || p.computed && p.key.type !== "Literal") continue;
+            const key = p.key.name ?? p.key.value;
+            if (key === "toneMapped" && p.value.type === "Literal" && p.value.value === false) display = true;
+            if (key === "blending" && sourceNames(p.value)?.some(name =>
+                ["MultiplyBlending", "SubtractiveBlending", "AdditiveBlending", "CustomBlending"].includes(name))) blend = true;
+          }
+          if (display && blend) usage.manualComposition = true;
+        }
+        if (!constructors?.some(name => name === "WebGLRenderTarget" || name === "RenderTarget")) return;
         const options = node.arguments[2];
         if (options?.type !== "ObjectExpression") return;
         for (const p of options.properties) {
@@ -2255,7 +2361,16 @@ export function readsGlContextState(graph, entryAbs, packageRootUrl, moduleSourc
         // A WebGL copy can read the encoded drawing buffer. Keep that output
         // contract from construction, before any HDR scene has been submitted.
         if (names?.includes("copyFramebufferToTexture")) usage.framebufferCopy = true;
+        if (names?.includes('setViewport')) usage.viewport = true;
+        if (names?.some(name => name === 'readRenderTargetPixels' || name === 'readRenderTargetPixelsAsync'))
+          usage.imageReadback = true;
         const parent = ancestors.at(-2);
+        // A capture root may also be drawn (for example a sky added to
+        // the main scene). Only accept a fresh, private environment here.
+        if (names?.some(name => name === "fromScene" || name === "fromSceneAsync")) {
+          const root = parent?.type === "CallExpression" && parent.callee === node && parent.arguments[0];
+          if (!privateCapture(root, ancestors) && !sharedSky(root, parent, ancestors)) usage.sharedCapture = true;
+        }
         // A scene and its overlay can share a drawing buffer. Metering each
         // render/clear independently would expose the same pixels repeatedly.
         if (names?.some(name => name === "autoClear" || name === "autoClearColor") &&

@@ -124,6 +124,25 @@ across frames. On full-frame perspective views with ordinary depth, the
 output shader samples nearby depth to shade creases and contact points.
 It skips translucent pixels and keeps the original 1× or 4× scene samples.
 
+On an ordinary SDR canvas with no authored tone mapping, the automatic
+AgX curve fades in as the scene gets darker. In a bright view it leaves
+the linear colors alone. An explicit tone curve keeps a narrower range
+of automatic gain outside HDR interiors. When an app sets exposure to
+a value other than one, the renderer applies that exposure with no extra
+meter gain or lens glare. It reuses the fixed gain until the app returns
+to one, then meters the current view again.
+
+The optional lens effect switches off above 2560 × 1440 pixels. On a
+fallback adapter or under sustained frame pressure, Studio also skips
+extra screen-space contact shading where the scene needs no ground,
+sky or water treatment. Authored shadows and scene samples stay intact.
+Studio samples the delay from encoding through queue completion about
+once every 24 displayed frames. Three samples above 20 ms trigger the
+reduction and six below 12 ms restore the effects. These are control
+thresholds. The delay includes queue backlog and browser scheduling.
+Inspect `renderer.info.f3d.visualPreset` for `forwardBudget`,
+`budgetSamples` and `exposureLocked`.
+
 Several forward Studio refinements draw on [Kinmel the Unquiet](https://kinmel-the-unquiet.norace.chatgpt.site/).
 On polished materials, Studio gives synthesized sunlight a finite disc
 to spread the brightest highlights. The effect fades out by roughness
@@ -373,7 +392,51 @@ reflection and patch counts. Custom shaders keep their own lighting.
 Native GL access and statically recognized integer picking targets can
 keep a WebGL app on its original renderer. Framebuffer copies, authored
 postprocessing and manual color composition can keep the new backend
-with the original display transform. Inspect `rendererRoute.reason` and
+with the original display transform. This includes ungraded multiply
+shadows that must blend in display space. When a WebGL app may draw
+geometry also used for a PMREM scene capture, the automatic build keeps
+the original renderer. Two common exceptions can use the new backend.
+A private `RoomEnvironment` has independent geometry. An r186 `Sky`
+captured before the first draw, as in Littlest Tokyo, can share the
+uploaded box attributes between the sky draw and the environment capture.
+
+When the app handles the final image, the automatic build can still
+improve built-in materials. It uses rough diffuse lighting and filters
+narrow highlights based on how quickly the normal changes across a pixel.
+On smooth physical materials without a light map or occlusion map,
+inward bends reduce indirect diffuse light by up to 24%. These changes
+run in the material shader, before the app applies effects. Toon nodes
+without a gradient map get a smoother transition between the two bands.
+There is no second exposure adjustment or additional full-screen pass.
+
+Check `rendererRoute.surfaceEnhancement` in the build report.
+`webgpu-materials` uses the FrankenThreeD backend with the app's original
+composition. `retained-materials` means that Three.js still submits the
+draws with a material shader variant compiled into the bundle. For example,
+multiple composers drawing separate viewports keep synchronous Three.js
+presentation so that the display receives all the views together.
+Both values describe eligible shaders. An unlit mesh, a custom shader,
+or a diagnostic output such as depth can still show the original image.
+Retained WebGPU builds also give repeating, trilinear UV image maps
+4× anisotropic filtering when the application leaves it at one.
+The sampler keeps explicit higher settings and skips data textures,
+render targets and fallback adapters.
+Use explicit parity for source comparisons.
+
+The [40 example entries](tests/e2e/webgpu_renderer/automatic_scenes.txt)
+are file stems under `upstream/three.js/examples/`. For example, build
+`webgl_animation_keyframes.html` for Littlest Tokyo or
+`webgpu_custom_fog.html` for the forest. Use the same source HTML and
+viewport for the reference. The Sponza example fetches assets over the
+network. In `webgl_postprocessing_gtao.html`, compare both the initial
+occlusion display and the **Default** color output.
+
+Eligible single-module WebGL pages check for an adapter before application
+startup. If the browser exposes WebGPU but refuses the adapter, they use
+Three.js. Pages with multiple scripts or recognized document load handlers
+skip this extra startup step. Once an app receives a renderer, later device
+failures cannot switch its canvas to another backend.
+Inspect `rendererRoute.reason` and
 `rendererRoute.visualFallback` in the build report.
 
 Use `--visual-preset parity` for source rendering or explicitly select

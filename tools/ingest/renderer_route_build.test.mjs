@@ -1029,6 +1029,122 @@ test("a WebGL integer picking target retains the source renderer before canvas a
   assert.equal(result.visualPreset, undefined);
 });
 
+test("automatic WebGL builds keep a shared environment capture on one renderer", async () => {
+  const a = app(GL_PROGRAM + `
+    const scene = new THREE.Scene();
+    const sky = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial());
+    scene.add(sky);
+    const generator = new THREE.PMREMGenerator(renderer);
+    scene.environment = generator.fromScene(sky).texture;
+    renderer.render(scene, new THREE.PerspectiveCamera());
+  `);
+  const result = await buildApplication(a.entry, a.out);
+  assert.equal(result.rendererRoute.routed, false);
+  assert.match(result.rendererRoute.reason, /webgl-pmrem-shared-geometry/);
+  assert.equal(result.rendererRoute.decisions[0].route, "exact-backend");
+  assert.equal(result.rendererRoute.visualFallback, "source-renderer");
+  assert.deepEqual(result.rendererRoute.substitutedModules, []);
+  const direct = await buildApplication(a.entry, path.join(a.dir, "forced"), {routeWebGLRenderer: true});
+  assert.equal(direct.rendererRoute.routed, true);
+});
+
+test("capture ownership accounts for computed access and fresh environments", () => {
+  const id = 'file:///application/main.mjs';
+  for (const [code, shared] of [
+    ['gen["from" + "Scene"](sky)', true],
+    ['gen?.fromSceneAsync(scene)', true],
+    ['const sky = new Sky(); gen.fromScene(sky)', true],
+    ['gen.fromScene(new RoomEnvironment())', false],
+    ['const room = new RoomEnvironment(); gen.fromScene(room)', false],
+    ['const room = new RoomEnvironment(); scene.add(room); gen.fromScene(room)', true],
+    ['const room = new RoomEnvironment(); gen.fromScene(room); draw(room)', true],
+    ['gen.fromEquirectangular(map)', false],
+  ]) {
+    const usage = {};
+    readsGlContextState({modules:{[id]:{}}}, '/application/main.mjs', undefined, {read:()=>({code})}, undefined, usage);
+    assert.equal(Boolean(usage.sharedCapture), shared, code);
+  }
+});
+
+test('automatic lighting admits the pinned Sky with a shared box and rejects raw context consumers', async () => {
+  const out = fs.mkdtempSync(path.join(tmpdir(), 'f3d_route_sky_'));
+  const city = await buildApplication(path.resolve(upstreamBuild, '../examples/webgl_animation_keyframes.html'), out);
+  assert.equal(city.rendererRoute.routed, true);
+  assert.equal(city.visualPreset.pipeline, 'forward-studio');
+  const a = app(GL_PROGRAM + 'export const context = renderer.getContext();');
+  const raw = await buildApplication(a.entry, a.out);
+  assert.equal(raw.rendererRoute.routed, false);
+  assert.equal(raw.rendererRoute.surfaceEnhancement, undefined);
+  assert.ok(!raw.chunks.some(c=>fs.readFileSync(path.join(a.out,c.fileName),'utf8').includes('f3dSurfaceBend')));
+});
+
+test('split composer viewports retain synchronous presentation and get material shading', async () => {
+  const out = fs.mkdtempSync(path.join(tmpdir(), 'f3d_route_composers_'));
+  const result = await buildApplication(path.resolve(upstreamBuild, '../examples/webgl_postprocessing_advanced.html'), out);
+  assert.equal(result.rendererRoute.reason.split(',').includes('webgl-composer-viewports'), true);
+  assert.equal(result.rendererRoute.routed, false);
+  assert.equal(result.rendererRoute.surfaceEnhancement,'retained-materials');
+  assert.ok(result.chunks.some(c=>fs.readFileSync(path.join(out,c.fileName),'utf8').includes('f3dSurfaceDiffuse')));
+});
+
+test('automatic material lighting reaches pinned retained builds while explicit parity keeps the original shaders', async () => {
+  for (const [name, marker] of [['webgl_morphtargets_face','f3dSurfaceBend'], ['webgpu_postprocessing_lensflare','0.2877934']]) {
+    const dir = fs.mkdtempSync(path.join(tmpdir(), 'f3d_route_surface_'));
+    const entry = path.resolve(upstreamBuild, '../examples', name+'.html');
+    for (const parity of [false,true]) {
+      const out = path.join(dir,parity?'parity':'auto');
+      const r = await buildApplication(entry, out, parity ? {visualPreset:'parity'} : {});
+      if (!parity) {
+        assert.equal(r.rendererRoute.routed, false);
+        assert.equal(r.rendererRoute.surfaceEnhancement,'retained-materials');
+        assert.deepEqual(r.rendererRoute.substitutedModules,[]);
+      } else assert.equal(r.rendererRoute, undefined);
+      assert.equal(r.chunks.some(c=>fs.readFileSync(path.join(out,c.fileName),'utf8').includes(marker)), !parity);
+      if (name.startsWith('webgpu_')) {
+        const source = r.chunks.map(c=>fs.readFileSync(path.join(out,c.fileName),'utf8')).join('\n');
+        assert.equal(source.includes('surfaceAnisotropy'), !parity);
+        if (!parity) {
+          assert.match(source, /surfaceAnisotropy \+ '-' \+ \( texture.isDepthTexture/);
+          assert.match(source, /maxAnisotropy = surfaceAnisotropy/);
+        }
+      }
+    }
+  }
+});
+
+test('automatic WebGL startup probes only before a lone, lifecycle-independent module', async () => {
+  for (const [suffix, expected] of [
+    ['', true],
+    ['window.addEventListener("load", () => renderer.render(scene, camera));', false],
+  ]) {
+    const a = app(GL_PROGRAM + suffix);
+    const result = await buildApplication(a.entry, a.out);
+    assert.equal(result.rendererRoute.routed, true);
+    const chunks = fs.readdirSync(a.out).filter(file => file.endsWith('.js'));
+    const probes = chunks.filter(file =>
+      fs.readFileSync(path.join(a.out, file), 'utf8').includes('await probeWebGLHost('));
+    assert.equal(probes.length, Number(expected));
+    assert.ok(!chunks.some(file => file.startsWith('f3d-async-')));
+  }
+});
+
+test("only an ungraded display blend needs the original composition", () => {
+  const id = 'file:///application/main.mjs';
+  for (const [options, expected] of [
+    ['blending: THREE.MultiplyBlending, toneMapped: false', true],
+    ['blending: multiply, "toneMapped": false', true],
+    ['blending: THREE.NormalBlending, toneMapped: false', false],
+    ['blending: THREE.MultiplyBlending, toneMapped: true', false],
+    ['transparent: true, toneMapped: false', false],
+  ]) {
+    const usage = {};
+    const code = `import {MultiplyBlending as multiply} from 'three';
+      new THREE.MeshBasicMaterial({${options}})`;
+    readsGlContextState({modules:{[id]:{}}}, '/application/main.mjs', undefined, {read:()=>({code})}, undefined, usage);
+    assert.equal(Boolean(usage.manualComposition), expected, options);
+  }
+});
+
 test("automatic lighting preserves manually composed scenes and HUDs on the routed backend", async () => {
   const a = app(GL_PROGRAM + `
     renderer["auto" + "Clear"] = false;
@@ -1041,6 +1157,7 @@ test("automatic lighting preserves manually composed scenes and HUDs on the rout
   const result = await buildApplication(a.entry, a.out);
   assert.equal(result.rendererRoute.routed, true);
   assert.equal(result.rendererRoute.visualFallback, "manual-composition");
+  assert.equal(result.rendererRoute.surfaceEnhancement, "webgpu-materials");
   assert.equal(result.visualPreset, undefined);
 });
 

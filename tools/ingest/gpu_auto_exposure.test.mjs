@@ -281,7 +281,7 @@ test('AgX separates extended highlights and metered ACES preserves reflective de
       const exposure=device.createBuffer({size:16,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST});
       const read=device.createBuffer({size:256,usage:9});
       device.queue.writeTexture({texture:input},new Float16Array(ramp.flat()),{},size);
-      const values=[],aces=[];
+      const values=[],aces=[],automatic=[];
       for(const {code,metered,sourceOutput} of codes){
         const module=device.createShaderModule({code});
         const pipeline=await device.createRenderPipelineAsync({layout:'auto',vertex:{module,entryPoint:'vertex_main'},
@@ -307,12 +307,19 @@ test('AgX separates extended highlights and metered ACES preserves reflective de
         if(metered && !sourceOutput)for(const [manual,gain] of [[3,1],[.5,1],[1,3],[1,.5],[1,1]]){
           aces.push(await render(4,manual,gain));
         }
+        if(metered && !sourceOutput)for(const [mode,gain] of [[7,.6],[7,1],[7,2],[5,2]]){
+          automatic.push(await render(mode,1,gain));
+        }
       }
       for(const resource of [read,exposure,params,target,input])resource.destroy();
-      return [...values,...aces];
+      return [...values,...aces,...automatic];
     }`,codes);
     assert.equal(gpu.ok,true,JSON.stringify(gpu));
-    const [sdr,hdr,plain,metered,meteredSource,manual,dim,boosted,reduced,unit]=gpu.result;
+    const [sdr,hdr,plain,metered,meteredSource,manual,dim,boosted,reduced,unit,
+      brightView,transition,darkView,explicitDark]=gpu.result;
+    assert.deepEqual(brightView[3],[1,1,1,.5], 'white remains white in a bright, ungraded scene');
+    assert.ok(transition[3][0] > metered[3][0] && transition[3][0] < 1);
+    assert.deepEqual(darkView,explicitDark,'retain full AgX response in a dark scene');
     assert.deepEqual(reduced,dim);
     assert.deepEqual(boosted[0],[0,0,0,.5]);
     assert.ok(boosted[1][0]>unit[1][0] && boosted[1][0]>.9*manual[1][0]);

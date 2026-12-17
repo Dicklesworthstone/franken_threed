@@ -25,6 +25,7 @@ import {compileEsslProgram} from './essl_wgsl.mjs';
 import {threeUniformGroupState} from './three_uniform_group_state.mjs';
 import {SHADER_IDS, webglParameters, webglProgramSources, webglLights, webglMaterialUniforms, refreshWebGLMaterialUniforms, materialNeedsLights} from './three_webgl_program.mjs';
 import {createGpuProgramGeometry, programGeometrySnapshot} from './gpu_buffer_geometry.mjs';
+import {surfaceLightingEdits} from './visual_preset.mjs';
 import {animationDfgHalves} from './animation_dfg.mjs';
 import {threeProgramStencil} from './three_program_stencil.mjs';
 
@@ -516,7 +517,9 @@ export function createThreeProgramSupport({three: T, state, prepared = [], maxPr
     // program, including the raster interpolation of the existing varyings.
     vertexAo = vertexAo && (envMap != null || lights.state.hemi.length > 0 ||
       lights.state.numLightProbes > 0 || lights.state.ambient.some(x => x !== 0));
-    const modeSuffix = (vertexAo ? '\u0000vertex-ao' : '') + (points ? '\u0000points' : '') + (rows === 'gl' ? '\u0000gl-rows' : '') +
+    const surface = s.surfaceLighting && ['physical', 'phong', 'lambert'].includes(SHADER_IDS[material.type]) &&
+      material.onBeforeCompile === T.Material.prototype.onBeforeCompile;
+    const modeSuffix = (surface ? '\u0000surface' : '') + (vertexAo ? '\u0000vertex-ao' : '') + (points ? '\u0000points' : '') + (rows === 'gl' ? '\u0000gl-rows' : '') +
       (forwardMrt ? '\u0000forward-mrt' : '') + (studio ? '\u0000studio' : '') + '\u0000' + clipDepth;
     let byMode = compiledBySourceKey.get(sources.key);
     let entry = byMode?.get(modeSuffix);
@@ -530,6 +533,7 @@ export function createThreeProgramSupport({three: T, state, prepared = [], maxPr
       // Only the final sources, after the material hook and chunk expansion,
       // can select a prepared program. Uniforms still belong to this material.
       let vertex = sources.vertex, fragment = studio ? studioStandardFragment(sources.fragment, lights.state) : sources.fragment;
+      if (surface) for (const [source, shaded] of surfaceLightingEdits) fragment = fragment.replace(source, shaded);
       const diffuse = 'vec3 totalDiffuse = reflectedLight.directDiffuse + reflectedLight.indirectDiffuse;';
       vertexAo = vertexAo && sources.vertex.includes('void main() {') && sources.fragment.includes('void main() {') &&
         sources.fragment.includes(diffuse);

@@ -44,6 +44,36 @@ test('forward studio lights only change stock display programs, including on cac
   } finally { support.dispose(); }
 });
 
+test('surface lighting shades built-in color passes before composition and preserves hooks and data passes', () => {
+  const profile = {...state};
+  const support = createThreeProgramSupport({three:T, state:()=>profile});
+  const geometry = new T.BoxGeometry();
+  try {
+    support.setLights([new T.DirectionalLight()]);
+    for (const Material of [T.MeshStandardMaterial,T.MeshPhysicalMaterial,T.MeshPhongMaterial,T.MeshLambertMaterial,
+      T.MeshNormalMaterial,T.MeshDepthMaterial,T.MeshBasicMaterial]) {
+      const m = new Material(), mesh = new T.Mesh(geometry,m);
+      const lit = m.isMeshStandardMaterial || m.isMeshPhongMaterial || m.isMeshLambertMaterial;
+      for (const renderTarget of [false,true]) {
+        profile.surfaceLighting = false;
+        const plain = support.compile(m,mesh,{renderTarget}).program;
+        profile.surfaceLighting = true;
+        const shaded = support.compile(m,mesh,{renderTarget}).program;
+        assert.equal(shaded.vertex, plain.vertex);
+        if (lit) {
+          assert.match(shaded.fragment,/f3dSurfaceDiffuse/);
+          if (m.isMeshStandardMaterial) assert.match(shaded.fragment,/f3dSurfaceBend/);
+        } else assert.equal(shaded, plain);
+        m.onBeforeCompile = () => {};
+        assert.equal(support.compile(m,mesh,{renderTarget}).program.fragment, plain.fragment);
+        m.onBeforeCompile = T.Material.prototype.onBeforeCompile;
+        assert.equal(support.compile(m,mesh,{renderTarget}).program, shaded);
+      }
+      m.dispose();
+    }
+  } finally { support.dispose(); geometry.dispose(); }
+});
+
 test('stock Studio reflections use every directional light across intensity changes', () => {
   const m = new T.MeshStandardMaterial(), mesh = new T.Mesh(new T.BoxGeometry(), m);
   const profile = {...state, outputColorSpace: T.LinearSRGBColorSpace, forwardStudio: true};

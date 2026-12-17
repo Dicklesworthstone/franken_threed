@@ -129,6 +129,18 @@ function targetViewportDepth({minDepth = 0, maxDepth = 1}) {
 // replacing an already exposed renderer with another owner.
 const hasWebGPUHost = gpu => typeof (gpu ?? globalThis.navigator?.gpu)?.requestAdapter === 'function';
 
+// Called only from the generated single-entry browser dependency. Resolve
+// adapter refusal before publishing a constructor. No canvas is touched.
+export async function probeWebGLHost() {
+  if (globalThis.window !== globalThis) return undefined;
+  const gpu = globalThis.navigator?.gpu;
+  if (!hasWebGPUHost(gpu)) return undefined;
+  try {
+    const adapter = await gpu.requestAdapter({});
+    return adapter ? {gpu, adapter} : null;
+  } catch { return null; }
+}
+
 // The compiler keeps opaque option receivers on the source-constructor path.
 // This descriptor check covers ordinary option objects; it is not a purity
 // test for Proxies. A selector accessor or inherited/custom container goes
@@ -203,6 +215,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
   if (THREE?.REVISION !== '186' || typeof THREE.Scene !== 'function' || typeof THREE.Color !== 'function' ||
       typeof THREE.Vector2 !== 'function') fail('SOURCE', 'Supply the pinned r186 three module namespace');
   if (!classOptions || typeof classOptions !== 'object' || Array.isArray(classOptions)) fail('OPTIONS', 'Expected class options');
+  let firstAdapter = classOptions.firstAdapter;
   const {gpu: defaultGpu, maxDraws = 16384, maxBindings = 16384, scene: sceneLimits = {}, exactBackend = null,
     maxTransferBytes = 128 * 1024 * 1024, maxTransfers = 64, maxPendingRenders = MAX_PENDING, targetTextureFlipY = false,
     nodePrograms = {}, visualPreset = 'parity', skyBackdrop = false, autoIbl, foldFlatAmbient, visualStaging, agxLook, dof = null, renderScale, idleRefine, idleMaxSamples = 64, shaderF16 = 'auto', adaptiveGovernor = false, motionBlur = false, hizCulling = true, wasm: suppliedWasm = null,
@@ -213,6 +226,10 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
   if (foldFlatAmbient !== undefined && typeof foldFlatAmbient !== 'boolean') fail('OPTIONS', 'Expected boolean foldFlatAmbient');
   const resolvedVisualPreset = resolveVisualPreset(visualPreset);
   const forwardStudio = classOptions.forwardStudio === true && resolvedVisualPreset.name === 'studio';
+  const surface = classOptions.surfaceLighting === true && resolvedVisualPreset.isParity ? {
+    specularAA: 'kaplanyan-hill', specularAAVariance: 0.08, specularAAThreshold: 0.0081,
+    multiScattering: 'multiple', diffuseModel: 'eon', horizonSpecularOcclusion: true, mipLodBias: false,
+  } : null;
   const resolvedAutoIbl = resolvedVisualPreset.isParity || forwardStudio ? 'none' : (autoIbl ?? resolvedVisualPreset.environment.autoIbl);
   const resolvedFoldFlatAmbient = !resolvedVisualPreset.isParity && !forwardStudio && (foldFlatAmbient !== undefined ? foldFlatAmbient : resolvedVisualPreset.environment.foldFlatAmbient);
   const resolvedVisualStaging = resolveVisualStaging(visualStaging, resolvedVisualPreset);
@@ -559,7 +576,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
                 fixedMaterials: destination === owner ? classOptions.fixedMaterials : undefined,
                 preparedPrograms: warmRows?.get(glRows),
                 deferDrawArena: resolvedVisualPreset.isParity || forwardStudio,
-                ...(!enhance ? {} : {visualQuality: {
+                ...(surface ? {visualQuality:surface} : !enhance ? {} : {visualQuality: {
                   ...resolvedVisualPreset.material,
                   presetName: resolvedVisualPreset.name,
                   forwardStudio,
@@ -587,6 +604,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
                 state: () => ({toneMapping: owner.toneMapping, toneMappingExposure: owner.toneMappingExposure, outputColorSpace: owner.outputColorSpace,
                   canvasOutput: destination === owner && !owner._hdrVisualPreset,
                   forwardStudio: forwardStudio && destination === owner && owner._hdrVisualPreset,
+                  surfaceLighting: !!surface,
                   studioReflections: destination === owner && owner._hdrVisualPreset,
                   forwardMrt: destination === owner && owner._hdrVisualPreset && destination._dispatcher?.forwardMrt,
                   pixelRatio: owner._pixelRatio, height: owner._height, shadowMap: owner.shadowMap, shadowMapType: owner.shadowMap.type, renderer: owner,
@@ -777,7 +795,9 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
           offscreenRenders: 0,
           nativeDrawCalls: 0,
           preparations: 0,
-          visualPreset: resolvedVisualPreset.isParity ? visualPresetInfo : { ...visualPresetInfo, staging: null },
+          visualPreset: surface ? {name:'surface-lighting', pipeline:'surface-lighting',
+            isParity:false, allowParityBenchmarkClaim:false, output:'source', fixedMaterials:surface} :
+            resolvedVisualPreset.isParity ? visualPresetInfo : { ...visualPresetInfo, staging: null },
           visualPipeline: null,
           autoIbl: null,
           idle: null,
@@ -1048,7 +1068,11 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       else {
         const gpu = defaultGpu ?? globalThis.navigator?.gpu;
         if (!gpu || typeof gpu.requestAdapter !== 'function') fail('UNAVAILABLE', 'WebGPU is unavailable in this host');
-        const adapter = await wait(gpu.requestAdapter(p.powerPreference ? {powerPreference: p.powerPreference} : {}));
+        // Consume the startup adapter at most once, before any concurrent
+        // init can request a second device from the same adapter.
+        const ready = firstAdapter?.gpu === gpu && !p.powerPreference ? firstAdapter.adapter : null;
+        firstAdapter = undefined;
+        const adapter = ready ?? await wait(gpu.requestAdapter(p.powerPreference ? {powerPreference: p.powerPreference} : {}));
         live();
         if (!adapter) fail('UNAVAILABLE', 'No WebGPU adapter is available');
         // As r186 WebGPUBackend: request every GPUFeatureName the adapter supports.
@@ -3113,6 +3137,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
             }
             this._session.render({scene, camera, overrideMaterial, matricesUpdated, nodeFrame, backgroundState, materialFrame, sortState,
               frameReversedZ,
+              ...(forwardStudio ? {automaticTone: programFrame?.toneMapping === THREE.NoToneMapping} : {}),
               renderScale: this._renderScale ?? resolvedRenderScale,
               ...(this._governor?.enabled ? {governorKnobs: this._governor.knobs} : {}),
               ...(idleState ? {idleState} : {}),
@@ -3238,6 +3263,9 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
             if (forwardStudio) {
               this.info.f3d.visualPreset.aoMode = sessDiag.contactActive ? 'surface-contact' : 'none';
               this.info.f3d.visualPreset.sensorGlare = sessDiag.sensorGlare === true;
+              this.info.f3d.visualPreset.forwardBudget = sessDiag.forwardBudget;
+              this.info.f3d.visualPreset.budgetSamples = sessDiag.budgetSamples;
+              this.info.f3d.visualPreset.exposureLocked = sessDiag.exposureLocked === true;
               this.info.f3d.visualPreset.studioSweep = sessDiag.studioSweep === true;
               this.info.f3d.visualPreset.daylightSky = sessDiag.daylightSky === true;
               this.info.f3d.visualPreset.autoExposure = sessDiag.autoExposureEnabled === true;

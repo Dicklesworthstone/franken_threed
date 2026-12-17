@@ -594,8 +594,15 @@ function createResidency(device, geometry, {
       for (const entry of shape.owners.values()) {
         const {owner, source, requiredBytes, conversion, stride, borrowed, divisor = 1} = entry;
         integer(owner.version, 0, Number.MAX_SAFE_INTEGER, 'upload version');
-        if (sourceAttributeCallbacks && webglHistory(device, owner).snapshot)
-          fail('HISTORY', 'PMREM-captured attributes require disposal before moving to a separate WebGL scene owner');
+        const snapshot = sourceAttributeCallbacks && webglHistory(device, owner).snapshot;
+        if (snapshot) {
+          const image = snapshot.skyImage?.(owner);
+          if (!image || borrowed || conversion || divisor !== 1 ||
+              image.array.constructor !== source.elementType || image.array.length !== source.length)
+            fail('HISTORY', 'PMREM-captured attributes require disposal before moving to a separate WebGL scene owner');
+          if (image.version < owner.version) checkRanges(owner, source.length, true);
+          entry.skyImage = image;
+        }
         const previous = records.get(owner);
         if (previous && !!previous.borrowed !== !!borrowed) fail('SHAPE', 'Replace the attribute when changing its CPU/compute ownership');
         if (borrowed) {
@@ -709,7 +716,14 @@ function createResidency(device, geometry, {
           if (sourceAttributeCallbacks) webglHistory(device, owner).residents++;
           record.releasePrivate = instanceHistory?.onPrivateRetire?.(owner, () => retirePrivate(owner, record));
         }
-        if (sourceAttributeCallbacks && instanceHistory?.eligible(entry)) {
+        const sky = entry.skyImage;
+        if (sky && record.version < sky.version) {
+          // Seed from the last published image, never the potentially newer
+          // CPU buffer. A recapture may also have consumed partial updates.
+          write(record, sky.array, 0, sky.array.length, true);
+          record.version = sky.version;
+        }
+        if (!sky && sourceAttributeCallbacks && instanceHistory?.eligible(entry)) {
           const writeSpan = sceneOwnedBuffers && !record.conversion && record.divisor === 1 &&
             array instanceof Float32Array && array.byteLength >= 64 * 1024
             ? (start, words) => writeAlignedWords(record, start, words)
@@ -726,7 +740,7 @@ function createResidency(device, geometry, {
             remember(owner, array); owner.onUploadCallback();
           }, record.historyRevision, writeSpan);
           record.version = state.version; record.historyRevision = state.revision;
-        } else if (fresh) {
+        } else if (fresh && !sky) {
           if (!imageResident) write(record, array, 0, array.length, true);
           remember(owner, array);
           if (sourceAttributeCallbacks) owner.onUploadCallback();
@@ -741,6 +755,11 @@ function createResidency(device, geometry, {
               write(record, array, r.start, r.count === 0 ? array.length : r.start + r.count);
             }
             owner.clearUpdateRanges();
+          }
+          if (sky) {
+            new Uint8Array(sky.array.buffer, sky.array.byteOffset, sky.array.byteLength)
+              .set(record.shadow.subarray(0, sky.array.byteLength));
+            sky.version = owner.version;
           }
           remember(owner, array);
           if (sourceAttributeCallbacks) owner.onUploadCallback();

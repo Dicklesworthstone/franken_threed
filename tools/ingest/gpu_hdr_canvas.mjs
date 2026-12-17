@@ -130,7 +130,7 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
     let lastDofDispatched = false, lastStudioGroundDispatched = false;
     let convergedCache = null, lastIdleReused = false;
     const visualCameraState = {initialized: false};
-    let previousMeter = null, pendingMeter = null;
+    let previousMeter = null, pendingMeter = null, exposureLocked = false;
     if (forwardExposure && !activePreset) {
       previousMeter = {initialized: false};
       pendingMeter = {initialized: false};
@@ -143,6 +143,30 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
     let rejectStopped;
     const stopped = new Promise((_, reject) => { rejectStopped = reject; }); stopped.catch(() => {});
     const closed = () => disposed || terminal !== null;
+    // Sample end-to-queue-completion latency, including encoding and backlog.
+    // Reuse the scene fence when possible. Never wait for it in render().
+    const fallbackAdapter = forwardExposure && device.adapterInfo?.isFallbackAdapter === true;
+    let framesUntilProbe = 24, probePending = false, pressure = false, streak = 0;
+    let forwardBudget = 'standard', budgetSamples = 0;
+    function sampleCompletion(start, fence) {
+      if (start === undefined || probePending) return;
+      framesUntilProbe = 24;
+      let completion;
+      try { completion = fence ?? device.queue.onSubmittedWorkDone(); }
+      catch { return; } // A diagnostic failure cannot replay a submitted draw.
+      probePending = true;
+      Promise.resolve(completion).then(() => {
+        probePending = false;
+        if (closed()) return;
+        const elapsed = performance.now() - start;
+        if (!(elapsed > 0 && elapsed < 250)) { streak = 0; return; }
+        budgetSamples++;
+        // Sustained misses of a 60 Hz target reduce optional optics. Require
+        // more headroom and a longer dwell before bringing them back.
+        streak = (pressure ? elapsed < 12 : elapsed > 20) ? streak + 1 : 0;
+        if (streak >= (pressure ? 6 : 3)) { pressure = !pressure; streak = 0; }
+      }, () => { probePending = false; });
+    }
     const wait = promise => waitForGpuWork(promise, stopped);
     function makeEncoder(label, encoder = device.createCommandEncoder({label})) {
       return visualTimings ? visualTimings.wrap(encoder) : encoder;
@@ -282,7 +306,7 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
       get diagnostics() { return Object.freeze({scene: renderer?.diagnostics ?? null,
         hdr: offscreen?.diagnostics ?? null, outputSubmissions: finalOutput?.version ?? 0,
         outputBytes: finalOutput?.allocatedBytes ?? 0,
-        ...(forwardExposure ? {contactActive, sensorGlare, studioSweep, daylightSky,
+        ...(forwardExposure ? {contactActive, sensorGlare, studioSweep, daylightSky, forwardBudget, budgetSamples, exposureLocked,
           autoExposureEnabled: Boolean(autoExposure && !autoExposure.disposed)} : {}),
         ...(activePreset ? {
           visualPreset: activePreset.name,
@@ -330,8 +354,10 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
         let joined = null;
         function sceneSubmitted() {
           if (!joined) return;
-          joined.resolve(device.queue.onSubmittedWorkDone());
+          const fence = device.queue.onSubmittedWorkDone();
+          joined.resolve(fence);
           joined = null;
+          return fence;
         }
         try {
           const {output: selectedOutput = {}, outputEnabled = true} = frame;
@@ -502,6 +528,8 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
             const opaqueFrame = mrtClearColors
               ? {...scaledSceneFrame, ...attachments, clearColors: mrtClearColors}
               : {...scaledSceneFrame, ...attachments};
+            const probeStart = joinForward && forwardExposure && !fallbackAdapter && !probePending &&
+              --framesUntilProbe <= 0 ? performance.now() : undefined;
             const result = canSplitPhases
               ? renderer.render(input, opaqueFrame, source, handles.depth, taaJitter, 'opaque', temporalShadow)
               : temporalShadow
@@ -733,20 +761,35 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
               const singleLens = Boolean(cam?.isPerspectiveCamera && !cam.isArrayCamera && !renderMeta?.hasArrayViews &&
                 cam.near > 0 && cam.far > cam.near && yScale > 0 && Number.isFinite(yScale) &&
                 !sceneFrame.scissor && !sceneFrame.viewport);
-              contactActive = singleLens && Boolean(contactSamples);
+              // Keep authored shadows, staging, samples and resolution. Only
+              // the extra display-space gather and lens are discretionary.
+              forwardBudget = fallbackAdapter ? 'fallback-adapter' : pressure ? 'frame-pressure' :
+                source.width * source.height > 2560 * 1440 ? 'pixel-limit' : 'standard';
+              const staged = renderMeta?.contactWater || renderMeta?.contactGround || renderMeta?.contactSky;
+              contactActive = singleLens && Boolean(contactSamples) &&
+                (Boolean(staged) || !(pressure || fallbackAdapter));
               const plainStage = contactActive && !renderMeta?.contactWater &&
                 lens[0]>0 && sceneFrame.loadOp!=='load' && sceneFrame.depthLoadOp!=='load';
               studioSweep = plainStage && Boolean(renderMeta?.contactGround);
               daylightSky = plainStage && !studioSweep && Boolean(renderMeta?.contactSky);
-              sensorGlare = singleLens && Boolean(autoExposure?.glareAtlas);
+              const authoredExposure = forwardExposure && !activePreset && selected.exposure !== 1;
+              sensorGlare = singleLens && Boolean(autoExposure?.glareAtlas) &&
+                forwardBudget === 'standard' && !authoredExposure;
+              const automaticTone = forwardExposure && input?.automaticTone === true &&
+                selected.toneMapping === 'agx' && !renderMeta?.panelLighting;
               const freezeAutoExposure = Boolean(activePreset && (idleState?.progressiveN ?? 0) > 0 && autoExposure?.frameCount > 0);
               let meteredView = false;
-              if (autoExposure && !autoExposure.disposed && !freezeAutoExposure) {
+              // One ordered submission establishes unit gain. The meter owns
+              // its state buffer, so subsequent manual frames can reuse it
+              // even as the app edits exposure. Remeter on the return to auto.
+              const reuseGain = authoredExposure && exposureLocked;
+              if (autoExposure && !autoExposure.disposed && !freezeAutoExposure && !reuseGain) {
                 let reset = lastVisualResult?.effectiveReset;
                 if (pendingMeter) {
                   reset = captureVisualCameraHistory(cam, input?.visualCamera ?? cam, lens,
                     cam?.matrixWorld?.elements, previousMeter, pendingMeter, true) ||
-                    previousMeter.width !== source.width || previousMeter.height !== source.height;
+                    previousMeter.width !== source.width || previousMeter.height !== source.height ||
+                    authoredExposure || exposureLocked;
                   pendingMeter.width = source.width;
                   pendingMeter.height = source.height;
                   meteredView = true;
@@ -755,11 +798,14 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
                   timestamp: frame.timestamp,
                   glareEnabled: sensorGlare,
                   bloom,
-                  // Permit the existing meter to expose HDR interiors below
-                  // the floor used to brighten under-lit legacy scenes.
-                  ...(forwardExposure && renderMeta?.panelLighting ? {minExposure:0.08} : {}),
                   ...(reset ? {reset: true} : {}),
                   ...(renderMeta?.continuousLaw?.maxExposure !== undefined ? {maxExposure: renderMeta.continuousLaw.maxExposure} : {}),
+                  // The meter multiplies the app's own exposure. Never fight
+                  // an exposure control. Give HDR interiors their full travel
+                  // and protect the white point of an authored tone curve.
+                  ...(forwardExposure && !activePreset && (authoredExposure ? {minExposure:1, maxExposure:1} :
+                    renderMeta?.panelLighting ? {minExposure:0.08} :
+                    !automaticTone ? {minExposure:0.96, maxExposure:Math.min(1.12, renderMeta?.continuousLaw?.maxExposure ?? 1.12)} : {})),
                 });
                 if (activePreset) autoExposure.encodeConvergenceProbe(post);
               }
@@ -778,6 +824,7 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
               }
               finalOutput.render({
                 source: presentSource,
+                ...(forwardExposure ? {automaticTone, sensorGlare} : {}),
                 ...(contactSamples ? {contactDepth: handles.depth, contactWater:renderMeta?.contactWater} : {}),
                 ...(studioSweep ? {contactGround: renderMeta.contactGround, studioShadow: renderMeta.studioShadow} : {}),
                 ...(daylightSky ? {contactSky: renderMeta.contactSky} : {}),
@@ -794,12 +841,13 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
               }, post, bloom);
               // A skipped or failed presentation must not consume the next cut.
               if (meteredView) {
+                exposureLocked = authoredExposure;
                 const old = previousMeter;
                 previousMeter = pendingMeter;
                 pendingMeter = old;
                 pendingMeter.camera = null;
               }
-              sceneSubmitted();
+              sampleCompletion(probeStart, sceneSubmitted());
               renderMeta?.commitMotion?.();
               activeVisualPipeline?.pollInteriorOcclusionProbe?.();
               hizCuller?.pollStats?.();

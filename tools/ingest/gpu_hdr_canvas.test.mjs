@@ -351,6 +351,78 @@ test(`forward lens uses metered color without sampling ${options.renderTarget?'m
   drained(f);
 });
 
+test('forward output honors exposure edits, distinguishes explicit AgX and clears a stale glare binding', async () => {
+  const {f,compute} = studioFixture();
+  f.source.forwardStudio = true;
+  const owner = await make(f, {forwardExposure:true});
+  const camera = {isPerspectiveCamera:true, projectionMatrix:{elements:[1,0,0,0,0,2]}, near:0.1, far:100};
+  function present(automaticTone, exposure) {
+    owner.render({camera, automaticTone}, {output:{toneMapping:'agx', exposure}});
+    const write = f.calls.writes.findLast(w => w.buffer.descriptor.label === 'f3d-auto-exposure-u').bytes;
+    const meter = new DataView(write.buffer, write.byteOffset);
+    const bytes = f.calls.writes.at(-1).bytes, output = new DataView(bytes.buffer, bytes.byteOffset);
+    return [output.getUint32(4,true), meter.getFloat32(32,true), meter.getFloat32(36,true),
+      Boolean(meter.getUint32(8,true) & 8), output.getFloat32(bytes.byteLength - 240 + 8, true)];
+  }
+  try {
+    assert.deepEqual(present(true,1), [7,Math.fround(0.6),3,true,1]);
+    assert.deepEqual(present(false,0.85), [5,1,1,false,0]);
+    assert.equal(owner.diagnostics.renderer.contactActive,true);
+    assert.equal(owner.diagnostics.renderer.exposureLocked,true);
+    assert.deepEqual(present(false,0.5), [5,1,1,false,0]);
+    assert.equal(parameters(f).at(-1)[0],0.5);
+    assert.equal(compute.length,4,'manual edits do not rerun histogram or adaptation');
+    assert.deepEqual(present(false,1), [5,Math.fround(0.96),Math.fround(1.12),true,1]);
+    assert.equal(owner.diagnostics.renderer.exposureLocked,false);
+    assert.equal(compute.length,6);
+    const lastMeter = f.calls.writes.findLast(w => w.buffer.descriptor.label === 'f3d-auto-exposure-u').bytes;
+    assert.equal(lastMeter[8] & 1,1,'returning to auto reinitializes the meter');
+    f.source.bridge = {lastRenderMetadata:{panelLighting:true}};
+    assert.deepEqual(present(true,1), [5,Math.fround(0.08),3,true,1]);
+  } finally { owner.dispose(); }
+  drained(f);
+});
+
+test('forward budget waits for sustained completion pressure and recovers without changing scene resolution', async t => {
+  const {f} = studioFixture();
+  f.source.forwardStudio = true;
+  const owner = await make(f, {forwardExposure:true, renderTarget:{sampleCount:4}});
+  const camera = {isPerspectiveCamera:true, projectionMatrix:{elements:[1,0,0,0,0,2]}, near:0.1, far:100};
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  async function sample(duration) {
+    const pending = deferred();
+    f.controls.completion = pending;
+    for (let i=0; i<24; i++) owner.render({camera});
+    now += duration;
+    pending.resolve();
+    await Promise.resolve();
+    return owner.diagnostics.renderer.forwardBudget;
+  }
+  try {
+    for (const ms of [25,25,300,25,25,25]) assert.equal(await sample(ms), 'standard');
+    for (let i=0; i<6; i++) assert.equal(await sample(8), 'frame-pressure');
+    assert.equal(owner.diagnostics.renderer.sensorGlare,false);
+    assert.equal(owner.diagnostics.renderer.contactActive,false);
+    assert.equal(owner.diagnostics.renderer.budgetSamples,11);
+    assert.equal(await sample(16),'standard');
+    assert.equal(owner.diagnostics.renderer.sensorGlare,true);
+    assert.equal(owner.diagnostics.renderer.contactActive,true);
+    for (const {frame} of f.sceneFrames) {
+      const {width,height,sampleCount} = frame.colorView.texture;
+      assert.deepEqual([width,height,sampleCount],[16,8,4]);
+    }
+    assert.equal(f.factoryOptions.sampleCount,4);
+    owner.setSize(2880,1620);
+    owner.render({camera});
+    assert.equal(owner.diagnostics.renderer.forwardBudget,'pixel-limit');
+    assert.equal(owner.diagnostics.renderer.sensorGlare,false);
+    assert.equal(owner.diagnostics.renderer.contactActive,true);
+    await owner.whenIdle();
+  } finally { owner.dispose(); }
+  drained(f);
+});
+
 test('forward exposure follows presented camera snapshots across cuts and smooth motion', async () => {
   const {f, compute} = studioFixture();
   f.source.forwardStudio = true;

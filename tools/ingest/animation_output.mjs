@@ -33,6 +33,9 @@ export const ANIMATION_TONE_MAPPINGS = Object.freeze([
   "agx",
   "neutral",
 ]);
+// Private output mode. The source requested no tone mapping. Use the
+// existing adapted light meter to fade AgX in only for dark scenes.
+const AUTOMATIC_AGX = 7;
 const formats = [
   "rgba8unorm",
   "bgra8unorm",
@@ -247,14 +250,14 @@ fn lens_scatter(color:vec3f, xy:vec2f) -> vec3f {
       let veil=0.13/(1.0+410.0*r2)+1.22/(1.0+5600.0*r2);
       let energy=radiance*emitter.z;
       let flux=max(energy.r,max(energy.g,energy.b));
-      result+=energy*inverseSqrt(1.0+0.021*flux*flux)*(veil+0.74*rays)*(1.0-smoothstep(0.18,0.4,r));
+      result+=energy*inverseSqrt(1.0+0.021*flux*flux)*(veil+0.14*rays)*(1.0-smoothstep(0.18,0.4,r));
     }
   }
-  if(info.mode==5u && info.lens.x>0.0 && info.contact.x!=0.0){
+  if(info.mode==${AUTOMATIC_AGX}u && info.lens.x>0.0 && info.contact.x!=0.0){
     // Off-axis falloff follows the projection, including shifted lenses.
     let ray=(st-0.5-info.lens.yz)/vec2f(info.lens.x,abs(info.contact.x));
     let cos2=1.0/(1.0+dot(ray,ray));
-    result*=mix(0.58,1.0,cos2*cos2);
+    result*=mix(0.92,1.0,cos2*cos2);
   }
   return result;
 }
@@ -1028,7 +1031,8 @@ export function buildAnimationOutputWgsl({
         )
     : base0;
   if (sensorGlare) base = base.replace("color=tone_map(color);",
-    "if(info.mode==5u && info.contact.z>0.0 && alpha>=0.999){color=lens_detail(color,vec2i(position.xy));}\n  color=tone_map(color);");
+    `if(info.mode==${AUTOMATIC_AGX}u && info.contact.z>0.0 && alpha>=0.999){color=lens_detail(color,vec2i(position.xy));}
+  color=tone_map(color);`);
   if (contactSamples) base = base.replace("color=tone_map(color);",
     "color=contact_light(vec2i(position.xy),color,alpha);\n  color=tone_map(color);");
   if (sensorGlare) base = base.replace("color=tone_map(color);",
@@ -1122,6 +1126,19 @@ fn f3d_sdr_shoulder(input_rgb: vec3f) -> vec3f {
       .replace("return clamp(output_matrix*color,vec3<f32>(0.0),vec3<f32>(1.0));",
         "return f3d_sdr_shoulder(output_matrix*color);");
   }
+  if (autoExposure && !sourceOutput && !extendedHdr && !localExposure) {
+    // Near daylight white, avoid mapping an already exposed surface to
+    // middle gray. The gain is temporally adapted on the GPU. Preserve the
+    // explicit AgX operator and the HDR shoulder on their original paths.
+    base = base.replace("if (info.mode == 5u) {", `if (info.mode == 5u || info.mode == ${AUTOMATIC_AGX}u) {
+    if (info.mode == ${AUTOMATIC_AGX}u && auto_exposure.x <= 0.75) { return input_color; }`)
+      .replace("return f3d_sdr_shoulder(from_rec2020*color);",
+        `if (info.mode == ${AUTOMATIC_AGX}u && auto_exposure.x < 1.35) {
+      return mix(clamp(input_color,vec3f(0),vec3f(1)), f3d_sdr_shoulder(from_rec2020*color),
+        smoothstep(0.75, 1.35, auto_exposure.x));
+    }
+    return f3d_sdr_shoulder(from_rec2020*color);`);
+  }
   const quantizes8Bit = !format.endsWith("float");
   const applyDither = dither === "blue-noise-triangular" && quantizes8Bit;
   const transferChunk = [
@@ -1190,6 +1207,7 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
     outputColorSpace = options.outputColorSpace ?? "srgb",
     dither = options.dither ?? "none",
     autoExposure = options.autoExposure === true,
+    automaticAgx = autoExposure && !options.sourceOutput && !options.extendedHdr && !options.localExposure,
     contactSamples = options.contactSamples ?? 0,
     glareAtlas = options.glareAtlas,
     agxLook = options.agxLook ?? "none",
@@ -1469,7 +1487,7 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
         object(frame, "output frame");
         for (const key of Object.keys(frame))
           if (
-            !["source", "target", "toneMapping", "exposure", "inputAlpha", "outputAlpha", "timestamp", "autoExposureBuffer", "localExposureView", "localExposureSampler", "contactDepth", "contactProjection", "contactWater", "contactGround", "contactSky", "studioShadow"].includes(
+            !["source", "target", "toneMapping", "exposure", "inputAlpha", "outputAlpha", "timestamp", "autoExposureBuffer", "localExposureView", "localExposureSampler", "contactDepth", "contactProjection", "contactWater", "contactGround", "contactSky", "studioShadow", "automaticTone", "sensorGlare"].includes(
               key,
             )
           )
@@ -1497,7 +1515,8 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
         const bytes = new ArrayBuffer(parameterBytes),
           data = new DataView(bytes);
         data.setFloat32(0, selected.exposure, true);
-        data.setUint32(4, ANIMATION_TONE_MAPPINGS.indexOf(selected.toneMapping), true);
+        const autoCurve = automaticAgx && frame.automaticTone === true && selected.toneMapping === "agx";
+        data.setUint32(4, autoCurve ? AUTOMATIC_AGX : ANIMATION_TONE_MAPPINGS.indexOf(selected.toneMapping), true);
         data.setUint32(8, selected.inputAlpha === "premultiplied" ? 1 : 0, true);
         data.setUint32(12, alphaModes.indexOf(selected.outputAlpha), true);
         if (contactSamples) {
@@ -1515,7 +1534,7 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
               fail("OPTIONS", "Invalid contact depth projection");
             data.setFloat32(contactOffset, projection[0], true);
             data.setFloat32(contactOffset+4, projection[1], true);
-            if (glareAtlas) data.setFloat32(contactOffset+8, 1, true);
+            if (glareAtlas && frame.sensorGlare !== false) data.setFloat32(contactOffset+8, 1, true);
             for(let i=0;i<3;i++){
               const lens=projection[i+2] ?? 0;
               if(!Number.isFinite(Math.fround(lens))) fail("OPTIONS","Invalid contact lens");

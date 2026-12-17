@@ -535,7 +535,14 @@ function createPMREMSceneSnapshots(T, {maxBytes, maxCaptureBytes, maxRoots, maxV
   const states = new WeakMap(), retained = new Set(), records = new Set(), histories = new Map(), resources = new Map();
   const morphHistories = new Map();
   const duplicate = value => new (TYPED_ARRAYS.get(Object.getPrototypeOf(value)))(value);
-  const token = {}, math = new Set([...MATH, 'Fog', 'FogExp2'].map(name => T[name]?.prototype).filter(Boolean));
+  // A captured Sky is also the visible background mesh. Its small, ordinary
+  // box buffers can use the same accepted image for both draws. Each pending
+  // cube already owns a deep copy, so live uploads cannot alter earlier faces.
+  const token = {skyImage(owner) {
+    const history = histories.get(owner);
+    return history?.sky ? history : null;
+  }};
+  const math = new Set([...MATH, 'Fog', 'FogExp2'].map(name => T[name]?.prototype).filter(Boolean));
   let bytes = 0, historyBytes = 0, disposed = false, boundDevice = null;
   const field = (object, key) => {
     for (let value = object; value; value = Object.getPrototypeOf(value))
@@ -852,7 +859,11 @@ function createPMREMSceneSnapshots(T, {maxBytes, maxCaptureBytes, maxRoots, maxV
       if (array.byteLength > maxCaptureBytes - charged ||
           charged + copies * array.byteLength + bytes + historyBytes + addedHistory > Math.min(maxBytes, available()))
         fail('BUDGET', 'PMREM attribute history exceeds the remaining snapshot budget');
-      const next = {array: previous?.array ?? duplicate(array), version: previous?.version ?? version, clear: false, release: previous?.release};
+      const sky = previous?.sky ?? (own(root, 'isSky') === true && root.isMesh && root.children.length === 0 &&
+        root.geometry instanceof T.BoxGeometry && owner instanceof T.BufferAttribute &&
+        !owner.isInstancedBufferAttribute && (array instanceof Float32Array || array instanceof Uint16Array));
+      const next = {array: previous?.array ?? duplicate(array), version: previous?.version ?? version,
+        clear: false, release: previous?.release, sky};
       if (!previous) {
         addedHistory += array.byteLength;
         if (boundDevice) next.release = claimWebGLGeometrySnapshot(boundDevice, owner, token);
