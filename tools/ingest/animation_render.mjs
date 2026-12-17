@@ -256,12 +256,14 @@ import {snapshotAnimationRaster, snapshotAnimationRasterUse, hasAnimationStencil
 import {bufferGeometrySnapshot, instanceAttributesSnapshot} from "./gpu_buffer_geometry.mjs";
 import {
   CSM3_SHADOW_UNIFORM_BYTES,
+  createShadowTiles,
   packCsm3Shadow,
   packProjectedShadow,
   projectedCsm3PcssWgsl,
   projectedShadowWgsl,
   SHADOW_UNIFORM_BYTES,
   SUN_SHADOW_EXTRA_BYTES,
+  TILED_SHADOW_BYTES,
 } from "./animation_shadow_receiver.mjs";
 import { emitPennerSssWgsl, getOrCreatePennerSssLut } from "./gpu_penner_sss.mjs";
 export class AnimationRenderError extends Error {
@@ -1171,6 +1173,7 @@ function surfaceShader(
   const sourcePhysical = threeLights && !phong && !toon && !matcap;
   const studio = visualQuality?.forwardStudio === true && threeLights && !toon && !matcap && !depthOnly && !mrtActive;
   const shadowedKey = studio && shadowed && !spotShadows;
+  const solarDisc = shadowedKey && sourcePhysical && !csm3Shadow;
   const surface = lit && studio && visualQuality.surfaceLight;
   const roomLighting = surface?.singlePlane ? null : surface;
   const planeLighting = surface?.singlePlane && sourcePhysical;
@@ -1282,7 +1285,7 @@ ${solidFinish ? SOLID_FINISH_WGSL : ""}
 ${exterior ? DAYLIGHT_SKY_WGSL + EXTERIOR_WGSL : ""}
 struct Lighting { camera: vec4<f32>, light_params: vec4<f32>, lights: array<Light, ${clusters?.FORWARD_LIGHTS ?? MAX_LIGHTS}>${threeLights ? ", view_x: vec4<f32>, view_y: vec4<f32>, view_z: vec4<f32>" : ""} }
 @group(${textured ? 2 : 1}) @binding(0) var<uniform> lighting: Lighting;${(threeLights || useMultiScatterDirect) && !matcap ? animationDfgWgsl() : ""}${useKaplanyanAA ? "\n" + KAPLANYAN_HILL_SPECULAR_AA_WGSL : ""}${useMultiScatterDirect ? "\n" + MULTI_SCATTERING_GGX_WGSL : ""}${useEonDiffuse ? "\n" + EON_DIFFUSE_WGSL : ""}${useHorizonSpec ? "\n" + HORIZON_SPECULAR_OCCLUSION_WGSL : ""}${shadowTerminatorStrength > 0 ? "\n" + SHADOW_TERMINATOR_OFFSET_WGSL : ""}
-${bulbs ? BULB_SPECULAR_WGSL : ""}${compact ? clusters.forwardClusterWgsl(textured ? 2 : 1) : ""}${shadowed ? (csm3Shadow ? projectedCsm3PcssWgsl(textured ? 2 : 1, true) : projectedShadowWgsl(textured ? 2 : 1, threeLights && !spotShadows, glRows, spotShadows)) : ""}${environmentCode ? "\n" + environmentCode : ""}
+${bulbs ? BULB_SPECULAR_WGSL : ""}${compact ? clusters.forwardClusterWgsl(textured ? 2 : 1) : ""}${shadowed ? (csm3Shadow ? projectedCsm3PcssWgsl(textured ? 2 : 1, true) : projectedShadowWgsl(textured ? 2 : 1, threeLights && !spotShadows, glRows, spotShadows, visualQuality?.shadowTiles)) : ""}${environmentCode ? "\n" + environmentCode : ""}
 ${mrtDeferredEligible ? "var<private> f3d_contact_owner: u32;\n" : ""}${contactPairs ? `var<private> f3d_contact_second: u32;
 var<private> f3d_first_rgb: vec3f;
 var<private> f3d_second_rgb: vec3f;
@@ -1408,7 +1411,21 @@ ${matcap ? "" : `fn illuminate(base: vec3<f32>, position: vec3<f32>, normal: vec
       let a2 = alpha * alpha;
       let nh2 = nh * nh;
       let denominator = nh2 * (a2 - 1.0) + 1.0;
-      let distribution = a2 / (3.141592653589793 * denominator * denominator)${bulbs ? " * bulb.w" : ""};
+      ${solarDisc ? "var" : "let"} distribution = a2 / (3.141592653589793 * denominator * denominator)${bulbs ? " * bulb.w" : ""};${solarDisc ? `
+      // Only the staged sun has a known angular footprint. Integrate
+      // the GGX peak over a disk in half-vector space, using a circle
+      // of equal projected area at oblique incidence. Leave Lambert,
+      // Fresnel and the shadow test at the true center of the source.
+      if (roughness < 0.3 && i == u32(shadow_info.options.x) && shadow_info.texel.w >= 4.0) {
+        let radius = 0.0015 * clamp(shadow_info.texel.z, 0.5, 16.0);
+        let r2 = 0.25 * radius * radius * (1.0 - a2) / max(vh, 0.1);
+        let t = a2 + (1.0 - nh2) * (1.0 - a2) - r2;
+        let root = sqrt(t*t + 4.0*a2*r2);
+        // Rationalize the difference for small sources off the peak.
+        var disk = (1.0 - t/root) / (6.28318530718*r2);
+        if (t >= 0.0) { disk = 2.0*a2 / (3.141592653589793 * root * (root + t)); }
+        distribution = mix(disk,distribution,smoothstep(0.15,0.3,roughness));
+      }` : ""}
       let gv = nl * sqrt(a2 + (1.0 - a2) * nv * nv);
       let gl = nv * sqrt(a2 + (1.0 - a2) * nl * nl);
       let visibility = 0.5 / max(gv + gl, 1e-6);
@@ -2394,7 +2411,7 @@ export async function createGpuAnimationRenderer(
   let surfaceEntries = [];
   const lightCapacity = clusters?.FORWARD_LIGHTS ?? MAX_LIGHTS;
   const lightBytes = LIGHT_BYTES + (lightCapacity - MAX_LIGHTS) * 64 + (threeLights ? 48 : 0);
-  const shadowBytes = csm3ShadowMode
+  const shadowHeaderBytes = csm3ShadowMode
     ? CSM3_SHADOW_UNIFORM_BYTES
     : spotShadowMode ? 3 * SHADOW_UNIFORM_BYTES
     : SHADOW_UNIFORM_BYTES + (threeLights ? SUN_SHADOW_EXTRA_BYTES : 0);
@@ -2468,9 +2485,6 @@ export async function createGpuAnimationRenderer(
   const pennerSssEnabled = visualQuality?.pennerSss === true && format !== null &&
     typeof device.createTexture === "function" && typeof device.createSampler === "function" &&
     typeof device.queue?.writeTexture === "function";
-  const effectiveVisualQuality = visualQuality
-    ? (pennerSssEnabled || visualQuality.pennerSss !== true ? visualQuality : { ...visualQuality, pennerSss: false })
-    : null;
   const sssOffset = motionOffset + (mrtGbuffer ? 128 : 0);
   const packetBytes = sssOffset + (pennerSssEnabled ? 32 : 0);
   const limits = device.limits;
@@ -2500,6 +2514,15 @@ export async function createGpuAnimationRenderer(
   limit("maxVertexAttributes", 1);
   limit("maxVertexBufferArrayStride", 40);
   if (arenaBytes > maxBytes) fail("ANIMATION_RENDER_LIMIT", "Uniform arena exceeds byte budget");
+  const shadowTiles = shadows && threeLights && shadowMode === "standard" && visualQuality?.forwardStudio &&
+    typeof device.createComputePipeline === "function" && limits.minStorageBufferOffsetAlignment <= 256 &&
+    limits.maxStorageBufferBindingSize >= TILED_SHADOW_BYTES && limits.maxUniformBufferBindingSize >= TILED_SHADOW_BYTES &&
+    limits.maxBufferSize >= TILED_SHADOW_BYTES &&
+    maxBytes >= arenaBytes + lightBytes + (surfaceLight?.bytes ?? 0) +
+      (clusters?.FORWARD_GRID_BYTES ?? 0) + 2*TILED_SHADOW_BYTES ? createShadowTiles(device) : null;
+  const shadowBytes = shadowTiles ? TILED_SHADOW_BYTES : shadowHeaderBytes;
+  const effectiveVisualQuality = visualQuality ?
+    {...visualQuality, pennerSss:pennerSssEnabled, shadowTiles:!!shadowTiles} : null;
   if (instancing) {
     limit("maxStorageBuffersPerShaderStage", 1);
     limit("maxStorageBufferBindingSize", arenaBytes);
@@ -2534,7 +2557,7 @@ export async function createGpuAnimationRenderer(
     lightGroup,
     lightingReady, clusterGrid;
   const lightWords = new Float32Array(lightBytes / 4),
-    shadowWords = new Float32Array(shadowBytes / 4);
+    shadowWords = new Float32Array(shadowHeaderBytes / 4);
   let shadowBuffer, shadowGroup, shadowView, shadowSampler;
   let fogReceiver, fogBuffer, fogCode = "";
   const fogLayoutEntries = () => fog ? [{binding: 1, visibility: VERTEX_STAGE | FRAGMENT_STAGE,
@@ -3235,7 +3258,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
             device.createBuffer({
               label: `${label}/shadow`,
               size: shadowBytes,
-              usage: UNIFORM | COPY_DST,
+              usage: UNIFORM | COPY_DST | (shadowTiles ? STORAGE : 0),
             }),
             shadowBytes,
           );
@@ -4644,6 +4667,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
           frameLightGroup = cached.group;
         }
         const encoder = device.createCommandEncoder({ label });
+        if (usesLighting && projected && shadowTiles) shadowTiles(encoder, shadowBuffer, projected.snapshot, shadowWords);
         if (usesLighting && clusterGrid) clusterGrid.encode(encoder, lightWords);
         if (usesLighting && surfaceLight) surfaceLight.encode(encoder, viewProjection, maxBytes - allocatedBytes);
 

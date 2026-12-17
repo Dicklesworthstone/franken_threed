@@ -475,7 +475,7 @@ test("shadow receiver binds depth comparison to only the selected direct light",
 test("Studio keeps a directional shadow local to its share of the soft key", async () => {
   const d = deviceSpy(), map = await createGpuAnimationShadowMap(d, { width: 8 });
   const r = await createGpuAnimationRenderer(d, {
-    shadows: true, threeLights: true, indirectLights: true, visualQuality: { forwardStudio: true },
+    shadows: true, threeLights: true, indirectLights: true, environment: true, visualQuality: { forwardStudio: true },
   });
   try {
     const mesh = await r.addMesh(gpu(), { shading: "metallic-roughness" });
@@ -497,7 +497,14 @@ test("Studio keeps a directional shadow local to its share of the soft key", asy
     assert.deepEqual([...words.slice(32, 35)], [0.5, Math.fround(2 / 3), 1]);
     assert.deepEqual([...words.slice(48, 51)], [2, 4, 0]);
     assert.deepEqual([...words.slice(64, 68)], [0, 0, -1, 5]);
-    assert.match(shader, /sky \+ bounce \+ studio_key \* key/);
+    // The bound environment and the fallback fill use separate soft keys.
+    const environment = d.pipelines.find(p=>p.label.includes("lit-shadow-environment-")).fragment.module.code;
+    assert.match(environment, /sky \+ bounce \+ studio_key \* key/);
+    assert.match(shader, /studio_key \* vec3f\(1.37,1.18,0.93\) \* \(key/);
+    for (const code of [shader,environment]) {
+      assert.match(code,/roughness < 0.3 && i == u32\(shadow_info.options.x\) && shadow_info.texel.w >= 4.0/);
+      assert.match(code,/distribution = mix\(disk,distribution,smoothstep/);
+    }
     assert.doesNotMatch(shader, /studio_visibility|strength \* visible/);
     rig.lighting.lights.splice(1, 1);
     sun.intensity = 0.32;
@@ -508,8 +515,43 @@ test("Studio keeps a directional shadow local to its share of the soft key", asy
     rig.shadow = null;
     const off = capture();
     assert.deepEqual([...off.words.slice(16, 19)], [0, 0, 0]);
-    assert.doesNotMatch(off.shader, /studio_key/);
+    assert.doesNotMatch(off.shader, /studio_key|let disk =/);
   } finally { r.dispose(); map.dispose(); }
+});
+test("Studio summarizes a reused sun map once and falls back under a tight uniform limit",async()=>{
+  for(const supported of [false,true]){
+    const d=deviceSpy(),dispatches=[];
+    Object.assign(d.limits,{minStorageBufferOffsetAlignment:256,maxStorageBufferBindingSize:65536});
+    if(!supported)d.limits.maxUniformBufferBindingSize=1024;
+    const command=d.createCommandEncoder;
+    d.createComputePipeline=()=>({getBindGroupLayout:()=>({})});
+    d.createCommandEncoder=()=>({...command(),beginComputePass:()=>({
+      setPipeline(){},setBindGroup(){},dispatchWorkgroups(...size){dispatches.push(size);},end(){},
+    })});
+    const map=await createGpuAnimationShadowMap(d,{width:1024,maxDraws:1});
+    const renderer=await createGpuAnimationRenderer(d,{maxDraws:1,shadows:true,threeLights:true,
+      visualQuality:{forwardStudio:true,bulbHighlights:true}});
+    try{
+      const mesh=await renderer.addMesh(gpu(),{shading:'metallic-roughness'});
+      const frame=colorFrame([mesh],{map,filter:'pcss',radius:3,receiverPlane:true});
+      const draw=()=>{
+        renderer.render(frame);
+        const group=d.passes.at(-1).draws[0].groups.get(1).group;
+        const uniform=group.entries.find(e=>e.binding===1).resource.buffer;
+        assert.equal(uniform.size,supported?2304:224);
+        return new Float32Array(uniform.data)[24];
+      };
+      for(let i=0;i<2;i++){
+        map.render({viewProjection:identity(),draws:[]});
+        assert.deepEqual([draw(),draw(),draw()],[0,+supported,+supported]);
+      }
+      frame.shadow.radius=6;
+      assert.equal(draw(),0);
+      frame.shadow={map,filter:'pcss',radius:3};
+      assert.equal(draw(),0);
+      assert.deepEqual(dispatches,supported?[[16,16],[16,16]]:[]);
+    }finally{renderer.dispose();map.dispose();}
+  }
 });
 test("all mapped material variants preserve their texture groups alongside shadows", async () => {
   const d = deviceSpy(),

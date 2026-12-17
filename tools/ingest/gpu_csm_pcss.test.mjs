@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
 import * as THREE from '../../upstream/three.js/build/three.module.js';
 import {
   computeAutoCsmCascades,
@@ -462,6 +463,71 @@ ${projectedCsm3PcssWgsl(0)}
   } finally {
     await session.close();
   }
+});
+
+test('reused Studio sun tiles agree with full PCSS across boundaries, slopes and depth redraws',async()=>{
+  const src=readFileSync(new URL('./animation_shadow_receiver.mjs',import.meta.url));
+  const session=await launchChromeWebGpuSession({requireHardware:true});
+  try{
+    const check=await session.runGpuScript(`async ({device},url)=>{
+      const {createShadowTiles,TILED_SHADOW_BYTES,projectedShadowWgsl}=await import(url);
+      const summarize=createShadowTiles(device);
+      const depth=device.createTexture({format:'depth32float',size:[1024,1024],usage:20});
+      const view=depth.createView(),sampler=device.createSampler({compare:'less-equal',minFilter:'linear',magFilter:'linear'});
+      const buffer=device.createBuffer({size:TILED_SHADOW_BYTES,usage:200});
+      const result=device.createBuffer({size:65536,usage:132}),read=device.createBuffer({size:65536,usage:9});
+      const shader=device.createShaderModule({code:projectedShadowWgsl(0,true,false,false,true)+\`
+        struct Light {view_z:vec4f}
+        var<private> lighting:Light;
+        @group(0) @binding(0) var<storage,read_write> values:array<f32>;
+        @compute @workgroup_size(8,8)
+        fn compare(@builtin(global_invocation_id) id:vec3u){
+          f3d_frag_coord=vec2f(id.xy)+0.5;
+          let xy=(f3d_frag_coord-64.0)/64.0;
+          let n=normalize(vec3f(xy.y*2.0,0.03,1.0));
+          values[id.x+128u*id.y]=projected_shadow(vec3f(xy,0.6),n);
+        }
+        @vertex fn vs(@builtin(vertex_index) i:u32)->@builtin(position) vec4f {
+          return vec4f(vec2f(f32(i&1u),f32(i>>1u))*4.0-1.0,0.2,1);
+        }\`});
+      const pipeline=await device.createComputePipelineAsync({layout:'auto',compute:{module:shader,entryPoint:'compare'}});
+      const caster=await device.createRenderPipelineAsync({layout:'auto',vertex:{module:shader,entryPoint:'vs'},
+        depthStencil:{format:'depth32float',depthWriteEnabled:true,depthCompare:'always'}});
+      const group=device.createBindGroup({layout:pipeline.getBindGroupLayout(0),entries:[
+        {binding:0,resource:{buffer:result}},{binding:1,resource:{buffer}},
+        {binding:2,resource:view},{binding:3,resource:sampler}]});
+      const flags=[],changes=[],ranges=[];
+      for(const edge of [513,769]){
+        const snapshot=Object.freeze({view,width:1024,height:1024});
+        let original;
+        for(let iteration=0;iteration<3;iteration++){
+          const enc=device.createCommandEncoder(),words=new Float32Array(56);
+          if(!iteration){
+            const p=enc.beginRenderPass({colorAttachments:[],depthStencilAttachment:{view,
+              depthLoadOp:'clear',depthClearValue:1,depthStoreOp:'store'}});
+            p.setPipeline(caster);p.setScissorRect(0,0,edge,1024);p.draw(3);p.end();
+          }
+          words.set([1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1,0,.0001,.002,.75,1/1024,1/1024,3,6]);
+          summarize(enc,buffer,snapshot,words);flags.push(words[24]);
+          device.queue.writeBuffer(buffer,0,words);
+          const pass=enc.beginComputePass();
+          pass.setPipeline(pipeline);pass.setBindGroup(0,group);pass.dispatchWorkgroups(16,16);pass.end();
+          enc.copyBufferToBuffer(result,0,read,0,65536);device.queue.submit([enc.finish()]);
+          await read.mapAsync(1);
+          const data=new Float32Array(read.getMappedRange());
+          if(!iteration){original=data.slice();ranges.push([Math.min(...data),Math.max(...data),data[64*128+80]]);}
+          else changes.push(data.reduce((n,x,i)=>n+Number(x!==original[i]),0));
+          read.unmap();
+        }
+      }
+      for(const item of [depth,buffer,result,read])item.destroy();
+      return {flags,changes,ranges};
+    }`,'data:text/javascript;base64,'+src.toString('base64'));
+    assert.equal(check.ok,true,JSON.stringify(check));
+    assert.deepEqual(check.result.flags,[0,1,1,0,1,1]);
+    assert.deepEqual(check.result.ranges,[[.25,1,1],[.25,1,.25]]);
+    assert.deepEqual(check.result.changes,[0,0,0,0]);
+  }finally{await session.close();}
 });
 
 test('spotlight ranking follows visible receivers without changing the array owner or forward list', () => {
