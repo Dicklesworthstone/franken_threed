@@ -518,28 +518,32 @@ test("Studio keeps a directional shadow local to its share of the soft key", asy
     assert.doesNotMatch(off.shader, /studio_key|let disk =/);
   } finally { r.dispose(); map.dispose(); }
 });
-test("Studio summarizes a reused sun map once and falls back under a tight uniform limit",async()=>{
+test("Studio shadow bounds keep indexed meshes within budget and respect compute limits",async()=>{
   for(const supported of [false,true]){
     const d=deviceSpy(),dispatches=[];
-    Object.assign(d.limits,{minStorageBufferOffsetAlignment:256,maxStorageBufferBindingSize:65536});
-    if(!supported)d.limits.maxUniformBufferBindingSize=1024;
+    Object.assign(d.limits,{maxStorageBufferBindingSize:65536,maxUniformBufferBindingSize:1024,
+      maxComputeInvocationsPerWorkgroup:supported?256:128,maxComputeWorkgroupSizeX:256,
+      maxComputeWorkgroupSizeY:256,maxComputeWorkgroupStorageSize:16384});
     const command=d.createCommandEncoder;
     d.createComputePipeline=()=>({getBindGroupLayout:()=>({})});
     d.createCommandEncoder=()=>({...command(),beginComputePass:()=>({
       setPipeline(){},setBindGroup(){},dispatchWorkgroups(...size){dispatches.push(size);},end(){},
     })});
     const map=await createGpuAnimationShadowMap(d,{width:1024,maxDraws:1});
-    const renderer=await createGpuAnimationRenderer(d,{maxDraws:1,shadows:true,threeLights:true,
+    const renderer=await createGpuAnimationRenderer(d,{maxDraws:1,maxBytes:8192,shadows:true,threeLights:true,
       visualQuality:{forwardStudio:true,bulbHighlights:true}});
     try{
-      const mesh=await renderer.addMesh(gpu(),{shading:'metallic-roughness'});
+      const mesh=await renderer.addMesh(gpu(),{shading:'metallic-roughness',indices:new Array(3000).fill(0)});
+      assert.equal(renderer.allocatedBytes,7328);
       const frame=colorFrame([mesh],{map,filter:'pcss',radius:3,receiverPlane:true});
       const draw=()=>{
         renderer.render(frame);
         const group=d.passes.at(-1).draws[0].groups.get(1).group;
         const uniform=group.entries.find(e=>e.binding===1).resource.buffer;
-        assert.equal(uniform.size,supported?2304:224);
-        return new Float32Array(uniform.data)[24];
+        assert.equal(uniform.size,224);
+        const tiled=new Float32Array(uniform.data)[23]>=8;
+        assert.equal(d.writes.findLast(w=>w.buffer===uniform).data.byteLength,tiled?96:224);
+        return Number(tiled);
       };
       for(let i=0;i<2;i++){
         map.render({viewProjection:identity(),draws:[]});
@@ -549,7 +553,9 @@ test("Studio summarizes a reused sun map once and falls back under a tight unifo
       assert.equal(draw(),0);
       frame.shadow={map,filter:'pcss',radius:3};
       assert.equal(draw(),0);
-      assert.deepEqual(dispatches,supported?[[16,16],[16,16]]:[]);
+      frame.shadow={map,filter:'pcss',radius:3,receiverPlane:true};
+      assert.deepEqual([draw(),draw()],[0,+supported]);
+      assert.deepEqual(dispatches,supported?[[4,8],[4,8],[4,8]]:[]);
     }finally{renderer.dispose();map.dispose();}
   }
 });

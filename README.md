@@ -128,8 +128,9 @@ Several forward Studio refinements draw on [Kinmel the Unquiet](https://kinmel-t
 On polished materials, Studio gives synthesized sunlight a finite disc
 to spread the brightest highlights. The effect fades out by roughness
 0.3. With a reused 1024×1024 directional shadow map and a light radius
-up to five texels, Studio can store depth bounds for 64×64 tiles in
-2,080 extra bytes per shadow uniform. It skips soft-shadow filtering
+up to five texels, Studio can store conservative depth bounds for
+128×128 tiles in the unused cascade portion of the 224-byte shadow
+uniform. It skips soft-shadow filtering
 only where the whole footprint is uniformly lit or shaded. Wet paving
 uses the reflected hit depth to keep foreground colors out of distant
 reflections and fades isolated hits back to the underlying stone.

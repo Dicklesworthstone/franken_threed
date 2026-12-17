@@ -2515,12 +2515,12 @@ export async function createGpuAnimationRenderer(
   limit("maxVertexBufferArrayStride", 40);
   if (arenaBytes > maxBytes) fail("ANIMATION_RENDER_LIMIT", "Uniform arena exceeds byte budget");
   const shadowTiles = shadows && threeLights && shadowMode === "standard" && visualQuality?.forwardStudio &&
-    typeof device.createComputePipeline === "function" && limits.minStorageBufferOffsetAlignment <= 256 &&
+    typeof device.createComputePipeline === "function" && limits.maxComputeInvocationsPerWorkgroup >= 256 &&
+    limits.maxComputeWorkgroupSizeX >= 16 && limits.maxComputeWorkgroupSizeY >= 16 &&
+    limits.maxComputeWorkgroupStorageSize >= 4096 &&
     limits.maxStorageBufferBindingSize >= TILED_SHADOW_BYTES && limits.maxUniformBufferBindingSize >= TILED_SHADOW_BYTES &&
-    limits.maxBufferSize >= TILED_SHADOW_BYTES &&
-    maxBytes >= arenaBytes + lightBytes + (surfaceLight?.bytes ?? 0) +
-      (clusters?.FORWARD_GRID_BYTES ?? 0) + 2*TILED_SHADOW_BYTES ? createShadowTiles(device) : null;
-  const shadowBytes = shadowTiles ? TILED_SHADOW_BYTES : shadowHeaderBytes;
+    limits.maxBufferSize >= TILED_SHADOW_BYTES ? createShadowTiles(device) : null;
+  const shadowBytes = shadowHeaderBytes;
   const effectiveVisualQuality = visualQuality ?
     {...visualQuality, pennerSss:pennerSssEnabled, shadowTiles:!!shadowTiles} : null;
   if (instancing) {
@@ -4667,7 +4667,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
           frameLightGroup = cached.group;
         }
         const encoder = device.createCommandEncoder({ label });
-        if (usesLighting && projected && shadowTiles) shadowTiles(encoder, shadowBuffer, projected.snapshot, shadowWords);
+        const tiled = usesLighting && projected && shadowTiles?.(encoder, shadowBuffer, projected.snapshot, shadowWords);
         if (usesLighting && clusterGrid) clusterGrid.encode(encoder, lightWords);
         if (usesLighting && surfaceLight) surfaceLight.encode(encoder, viewProjection, maxBytes - allocatedBytes);
 
@@ -4946,7 +4946,8 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
         programs.write();
         nodePrograms?.write();
         if (usesLighting) device.queue.writeBuffer(lightBuffer, 0, lightWords);
-        if (usesLighting && projected) device.queue.writeBuffer(shadowBuffer, 0, shadowWords);
+        if (usesLighting && projected)
+          device.queue.writeBuffer(shadowBuffer, 0, shadowWords, 0, tiled ? SHADOW_UNIFORM_BYTES / 4 : shadowWords.length);
         if (usesLighting && ambient)
           device.queue.writeBuffer(environmentBuffer, 0, environmentWords);
         if (continueScene) phaseDone = continueScene(encoder);

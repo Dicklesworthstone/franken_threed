@@ -3,35 +3,40 @@ export const SHADOW_UNIFORM_BYTES = 96;
 // The Three.js light profile appends a second cascade matrix plus two
 // (tile, cascade) vec4 pairs for cascaded SunLight shadows.
 export const SUN_SHADOW_EXTRA_BYTES = 128;
-// A single forward Studio map can use the tail of its existing uniform.
-// Keep the 224-byte header, align the storage write to 256, and pack
-// two 64x64 tile intervals per vec4. No extra fragment binding.
-export const TILED_SHADOW_BYTES = 256 + 16 * 16 * 8;
+// Single-map Studio shadows leave the 128-byte cascade payload free.
+// Two conservative 8-bit intervals per word cover an 8x8 grid. Packing
+// pairs in one workgroup gives every output word exactly one writer.
+export const TILED_SHADOW_BYTES = SHADOW_UNIFORM_BYTES + SUN_SHADOW_EXTRA_BYTES;
 const tileReduction = /* wgsl */ `
 @group(0) @binding(0) var depths:texture_depth_2d;
-@group(0) @binding(1) var<storage,read_write> tiles:array<vec2f,256>;
-var<workgroup> ranges:array<vec2f,64>;
-@compute @workgroup_size(8,8)
+@group(0) @binding(1) var<storage,read_write> words:array<u32,56>;
+var<workgroup> ranges:array<vec4f,256>;
+@compute @workgroup_size(16,16)
 fn summarize(@builtin(workgroup_id) block:vec3u,@builtin(local_invocation_id) lane:vec3u,
              @builtin(local_invocation_index) i:u32){
-  let origin=block.xy*64u+lane.xy;
-  var bounds=vec2f(1,0);
-  for(var y=0u;y<64u;y+=8u){
-    for(var x=0u;x<64u;x+=8u){
-      let z=textureLoad(depths,vec2i(origin+vec2u(x,y)),0);
-      bounds=vec2f(min(bounds.x,z),max(bounds.y,z));
+  let origin=block.xy*vec2u(256,128)+lane.xy;
+  var bounds=vec4f(1,1,0,0);
+  for(var y=0u;y<128u;y+=16u){
+    for(var x=0u;x<128u;x+=16u){
+      let p=vec2i(origin+vec2u(x,y));
+      let z=vec2f(textureLoad(depths,p,0),textureLoad(depths,p+vec2i(128,0),0));
+      bounds=vec4f(min(bounds.xy,z),max(bounds.zw,z));
     }
   }
   ranges[i]=bounds;
-  for(var stride=32u;stride>0u;stride>>=1u){
+  for(var stride=128u;stride>0u;stride>>=1u){
     workgroupBarrier();
     if(i<stride){
       let other=ranges[i+stride];
-      bounds=vec2f(min(bounds.x,other.x),max(bounds.y,other.y));
+      bounds=vec4f(min(bounds.xy,other.xy),max(bounds.zw,other.zw));
       ranges[i]=bounds;
     }
   }
-  if(i==0u){tiles[block.x+16u*block.y]=bounds;}
+  if(i==0u){
+    let lo=vec2u(floor(bounds.xy*255.0));
+    let hi=vec2u(ceil(bounds.zw*255.0));
+    words[24u+block.x+4u*block.y]=lo.x|(hi.x<<8u)|(lo.y<<16u)|(hi.y<<24u);
+  }
 }`;
 
 export function createShadowTiles(device) {
@@ -40,7 +45,11 @@ export function createShadowTiles(device) {
     // Only synthesized directional PCSS with a bounded footprint. A new
     // frozen snapshot is published even for an in-place depth redraw.
     if (words[23] < 4 || words[23] > 6 || words[22] > 5 ||
-        snapshot.width !== 1024 || snapshot.height !== 1024) return;
+        snapshot.width !== 1024 || snapshot.height !== 1024) {
+      // A full header upload (including a cascade) replaces the bounds.
+      ready = last = null;
+      return;
+    }
     if (last !== snapshot) {
       last = snapshot;
       ready = null;
@@ -50,13 +59,15 @@ export function createShadowTiles(device) {
       pipeline ??= device.createComputePipeline({layout:"auto", compute:{
         module:device.createShaderModule({label:"F3D shadow depth bounds",code:tileReduction}),entryPoint:"summarize"}});
       const group=device.createBindGroup({layout:pipeline.getBindGroupLayout(0),entries:[
-        {binding:0,resource:snapshot.view},{binding:1,resource:{buffer,offset:256}}]});
+        {binding:0,resource:snapshot.view},{binding:1,resource:{buffer}}]});
       const pass=encoder.beginComputePass({label:"F3D shadow depth bounds"});
-      pass.setPipeline(pipeline);pass.setBindGroup(0,group);pass.dispatchWorkgroups(16,16);pass.end();
+      pass.setPipeline(pipeline);pass.setBindGroup(0,group);pass.dispatchWorkgroups(4,8);pass.end();
       ready=buffer;
     }
-    // The second cascade matrix is otherwise unused in modes 4 through 6.
-    words[24]=1;
+    // Modes 8..10 select the tiled form of modes 4..6. Publish only
+    // the 96-byte header so subsequent submissions retain the ranges.
+    words[23]+=4;
+    return true;
   };
 }
 // Opt-in 3-cascade texture_depth_2d_array Auto-CSM3 + orthographic world-space
@@ -220,15 +231,16 @@ export function projectedShadowWgsl(group, sun = false, glRows = false, spots = 
   // Its Vogel offsets need the GL sign independently of the noise coordinate.
   const tapSign = glRows ? '-1.0' : 'select(1.0, -1.0, gl_h > 0.0)';
   return /* wgsl */ `
-struct ProjectedShadow { clip_from_world: mat4x4<f32>, options: vec4<f32>, texel: vec4<f32>${sun ? ", clip_from_world_1: mat4x4<f32>, tile_0: vec4<f32>, tile_1: vec4<f32>, cascade_0: vec4<f32>, cascade_1: vec4<f32>" : ""}${tiles ? ", padding: array<vec4f,2>, bounds: array<vec4f,128>" : ""} }
+struct ProjectedShadow { clip_from_world: mat4x4<f32>, options: vec4<f32>, texel: vec4<f32>${tiles ? ", payload: array<vec4u,8>" : sun ? ", clip_from_world_1: mat4x4<f32>, tile_0: vec4<f32>, tile_1: vec4<f32>, cascade_0: vec4<f32>, cascade_1: vec4<f32>" : ""} }
 // Fragment framebuffer coordinate (screenCoordinate), set by fragment_main.
 var<private> f3d_frag_coord: vec2<f32>;
 @group(${group}) @binding(1) var<uniform> ${spots ? "spot_layers: array<ProjectedShadow, 3>" : "shadow_info: ProjectedShadow"};
 @group(${group}) @binding(2) var shadow_depth: texture_depth_2d${spots ? "_array" : ""};
 @group(${group}) @binding(3) var shadow_sampler: sampler_comparison;
 ${tiles ? `fn depth_range(tile:vec2u)->vec2f {
-  let pair=shadow_info.bounds[tile.y*8u+tile.x/2u];
-  return select(pair.xy,pair.zw,(tile.x&1u)!=0u);
+  let pair=shadow_info.payload[tile.y][tile.x/2u];
+  let interval=pair>>((tile.x&1u)*16u);
+  return vec2f(f32(interval&255u),f32((interval>>8u)&255u))/255.0;
 }` : ""}
 ${sun ? `// r186 SunShadowNode / getSunShadow: one cascade, filtered over the atlas.
 fn sun_cascade_shadow(clip_from_world: mat4x4<f32>, tile: vec4<f32>, shifted: vec3<f32>) -> f32 {
@@ -254,17 +266,30 @@ fn sun_cascade_shadow(clip_from_world: mat4x4<f32>, tile: vec4<f32>, shifted: ve
 }
 ` : ""}fn projected_shadow(position: vec3<f32>, normal: vec3<f32>${spots ? ", layer: i32" : ""}) -> f32 {${spots ? "\n  let shadow_info = spot_layers[layer];" : ""}
   let shifted = position + normal * shadow_info.options.z;${sun ? `
-  if (shadow_info.texel.w == 2.0) {
+  if (shadow_info.texel.w == 2.0) {${tiles ? `
+    // The same 128 bytes carry the original two-cascade parameters.
+    let payload=shadow_info.payload;
+    let second=mat4x4f(bitcast<vec4f>(payload[0]),bitcast<vec4f>(payload[1]),
+                        bitcast<vec4f>(payload[2]),bitcast<vec4f>(payload[3]));
+    let tile0=bitcast<vec4f>(payload[4]);
+    let tile1=bitcast<vec4f>(payload[5]);
+    let cascade0=bitcast<vec4f>(payload[6]);
+    let cascade1=bitcast<vec4f>(payload[7]);` : `
+    let second=shadow_info.clip_from_world_1;
+    let tile0=shadow_info.tile_0;
+    let tile1=shadow_info.tile_1;
+    let cascade0=shadow_info.cascade_0;
+    let cascade1=shadow_info.cascade_1;`}
     // Cascades back to front; each fade band blends into the one behind it.
     let view_depth = -(dot(lighting.view_z.xyz, position) + lighting.view_z.w);
     var shadow = 1.0;
-    if (view_depth >= shadow_info.cascade_1.x && view_depth < shadow_info.cascade_1.y) {
-      shadow = mix(sun_cascade_shadow(shadow_info.clip_from_world_1, shadow_info.tile_1, shifted), shadow,
-        smoothstep(shadow_info.cascade_1.z, shadow_info.cascade_1.y, view_depth));
+    if (view_depth >= cascade1.x && view_depth < cascade1.y) {
+      shadow = mix(sun_cascade_shadow(second, tile1, shifted), shadow,
+        smoothstep(cascade1.z, cascade1.y, view_depth));
     }
-    if (view_depth >= shadow_info.cascade_0.x && view_depth < shadow_info.cascade_0.y) {
-      shadow = mix(sun_cascade_shadow(shadow_info.clip_from_world, shadow_info.tile_0, shifted), shadow,
-        smoothstep(shadow_info.cascade_0.z, shadow_info.cascade_0.y, view_depth));
+    if (view_depth >= cascade0.x && view_depth < cascade0.y) {
+      shadow = mix(sun_cascade_shadow(shadow_info.clip_from_world, tile0, shifted), shadow,
+        smoothstep(cascade0.z, cascade0.y, view_depth));
     }
     return mix(1.0, shadow, shadow_info.options.w);
   }` : ""}
@@ -275,8 +300,9 @@ fn sun_cascade_shadow(clip_from_world: mat4x4<f32>, tile: vec4<f32>, shifted: ve
   let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
   let reference = ndc.z - shadow_info.options.y;
   var visible = 0.0;
-  let plane = shadow_info.texel.w == 4.0 || shadow_info.texel.w == 6.0;
-  let fitted = shadow_info.texel.w >= 5.0;
+  let mode = ${tiles ? "select(shadow_info.texel.w, shadow_info.texel.w - 4.0, shadow_info.texel.w >= 8.0)" : "shadow_info.texel.w"};
+  let plane = mode == 4.0 || mode == 6.0;
+  let fitted = mode >= 5.0;
   if (shadow_info.texel.w == 3.0 || plane || fitted) {
     // Opt-in PCSS (Percentage-Closer Soft Shadows): 12-tap IGN Vogel blocker search
     // using raw depth reads via textureLoad(shadow_depth, ...), contact-hardening
@@ -312,12 +338,12 @@ fn sun_cascade_shadow(clip_from_world: mat4x4<f32>, tile: vec4<f32>, shifted: ve
     if (fitted) {
       strength *= 1.0 - smoothstep(0.68, 0.98, max(abs(ndc.x), abs(ndc.y)));
     }${tiles ? `
-    if (shadow_info.clip_from_world_1[0].x == 1.0) {
+    if (shadow_info.texel.w >= 8.0) {
       // The blocker disk reaches 4 radii, PCF reaches 6 plus its bilinear
       // neighbors. With radius <=5 the full span is under 64 texels.
       let reach=6.0*light_size+1.5;
-      let lo=vec2u(max(vec2f(0),uv*dims-reach))/64u;
-      let hi=vec2u(min(dims-1.0,uv*dims+reach))/64u;
+      let lo=vec2u(max(vec2f(0),uv*dims-reach))/128u;
+      let hi=vec2u(min(dims-1.0,uv*dims+reach))/128u;
       let a=depth_range(lo);
       let b=depth_range(hi);
       let c=depth_range(vec2u(lo.x,hi.y));

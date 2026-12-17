@@ -508,8 +508,8 @@ test('reused Studio sun tiles agree with full PCSS across boundaries, slopes and
             p.setPipeline(caster);p.setScissorRect(0,0,edge,1024);p.draw(3);p.end();
           }
           words.set([1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1,0,.0001,.002,.75,1/1024,1/1024,3,6]);
-          summarize(enc,buffer,snapshot,words);flags.push(words[24]);
-          device.queue.writeBuffer(buffer,0,words);
+          const tiled=summarize(enc,buffer,snapshot,words);flags.push(Number(words[23]===10));
+          device.queue.writeBuffer(buffer,0,words,0,tiled?24:words.length);
           const pass=enc.beginComputePass();
           pass.setPipeline(pipeline);pass.setBindGroup(0,group);pass.dispatchWorkgroups(16,16);pass.end();
           enc.copyBufferToBuffer(result,0,read,0,65536);device.queue.submit([enc.finish()]);
