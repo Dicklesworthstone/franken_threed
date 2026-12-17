@@ -388,10 +388,11 @@ fn studio_key_shadow(uv:vec2f) -> f32 {
   let key=vec2f(0.645,-0.34)/0.685;
   let st=0.5+(uv-key*(0.5*info.surface[1].w))*info.lens.w;
   if(any(abs(st-0.5)>=vec2f(0.5))){return 0.0;}
-  // Bands divide the coverage of a single triangle. Two half weights
-  // still cover the whole ray. Composing them as layers leaked 25% light.
+  // Bands divide the coverage of a single triangle. Sum before applying
+  // the penumbra curve so a change of filter width inside a solid does
+  // not leave a bright contour between height bands.
   let coverage=textureSampleLevel(studio_mask,studio_filter,st,0.0);
-  return min(1.0,dot(coverage,vec4f(1)));
+  return smoothstep(0.0,0.9,dot(coverage,vec4f(1)));
 }` : ""}
 fn contact_slope(p:vec2i, axis:vec2i, last:vec2i, z:f32) -> f32 {
   let a=textureLoad(contact_z,max(p-axis,vec2i(0)),0);

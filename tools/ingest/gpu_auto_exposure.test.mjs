@@ -61,7 +61,7 @@ test('forward contact light rejects depth breaks and transparent donors and trac
   const session=await launchChromeWebGpuSession();
   try{
     const codes=[1,4].map(contactSamples=>buildAnimationOutputWgsl({
-      format:'rgba8unorm',outputColorSpace:'linear',contactSamples,
+      format:'rgba8unorm',outputColorSpace:'linear',contactSamples,studioShadows:true,
     }));
     const gpu=await session.runGpuScript(`async ({device},codes)=>{
       const size=[256,128],pixels=new Uint8Array(256*128*4);
@@ -74,14 +74,16 @@ test('forward contact light rejects depth breaks and transparent donors and trac
       const info=device.createBuffer({size:256,usage:72});
       const read=device.createBuffer({size:1024*128,usage:9});
       device.queue.writeTexture({texture:input},pixels,{bytesPerRow:1024},size);
-      const values=[],edges=[],pairs=[];
+      const values=[],edges=[],pairs=[],shadows=[];
+      const mask=device.createTexture({size:[1,1],format:'rgba8unorm',usage:6});
       for(const count of [1,4]){
         const depth=device.createTexture({size,sampleCount:count,format:'depth32float',usage:20});
         const module=device.createShaderModule({code:codes[count===1?0:1]});
         const pipeline=await device.createRenderPipelineAsync({layout:'auto',vertex:{module,entryPoint:'vertex_main'},
           fragment:{module,entryPoint:'fragment_main',targets:[{format:'rgba8unorm'}]}});
         const group=device.createBindGroup({layout:pipeline.getBindGroupLayout(0),entries:[
-          {binding:0,resource:input.createView()},{binding:1,resource:{buffer:info}},{binding:7,resource:depth.createView()}]});
+          {binding:0,resource:input.createView()},{binding:1,resource:{buffer:info}},{binding:7,resource:depth.createView()},
+          {binding:8,resource:mask.createView()},{binding:9,resource:device.createSampler()}]});
         for(const sign of [1,-1]){
           const fragment=device.createShaderModule({code:
             '@fragment fn scene(@builtin(position) p:vec4f'+(count===4?',@builtin(sample_index) s:u32':'')+')->@builtin(frag_depth) f32 {'+
@@ -108,9 +110,13 @@ test('forward contact light rejects depth breaks and transparent donors and trac
           if(count===4)cases.push([-1,0,0]);
           // Polished, rough, then the red donor outside its declared bounds.
           cases.push([-2,1,-1.25],[-2,0,-1.25],[-2,1,4]);
-          for(const [active,depthScale,offset] of cases){
+          // A solid occluder split across blur bands must cast the same
+          // shadow as the same coverage concentrated in a single band.
+          for(const bands of [[0,0,0,0],[255,0,0,0],[0,127,128,0],[0,0,0,255]])cases.push([-2,0,-1.25,bands]);
+          for(const [active,depthScale,offset,bands] of cases){
+            if(bands)device.queue.writeTexture({texture:mask},new Uint8Array(bands),{},[1,1]);
             device.queue.writeBuffer(info,0,new Float32Array(active===-2?
-              [1,0,0,0,sign,0,0,-2,.5,48.5/256,0,0,-1.25,-1,-5,.1,0,1,0,2,1,0,0,1,
+              [1,0,0,0,sign,0,0,-2,.5,48.5/256,0,bands ? .1 : 0,-1.25,-1,-5,.1,0,1,0,2,1,0,0,1,
                160/255,160/255,160/255,1,0,0,0,0,1.25,0,1,1,depthScale,depthScale,depthScale,2,offset,0,1,1,0,0,0,2]:
               active<0?
               [1,0,0,0,sign,0,0,-1,.5,0,0,0,0,-1,-8,.1,0,1,0,2,1,0,0,1,160/255,160/255,160/255,1]:
@@ -125,7 +131,8 @@ test('forward contact light rejects depth breaks and transparent donors and trac
             enc.copyTextureToBuffer({texture:target},{buffer:read,bytesPerRow:1024},size);
             device.queue.submit([enc.finish()]);await read.mapAsync(1);
             const data=new Uint8Array(read.getMappedRange());
-            if(active===-2){
+            if(bands)shadows.push(data[4*(256*90+144)+1]);
+            else if(active===-2){
               const rgb=(x,y)=>Array.from(data.slice((256*y+x)*4,(256*y+x)*4+3));
               pairs.push([rgb(176,64),rgb(112,90)[1],rgb(144,90)[1],rgb(176,90)[1]]);
             }else if(active<0)edges.push([data[0],data[4],data[8]]);
@@ -138,11 +145,18 @@ test('forward contact light rejects depth breaks and transparent donors and trac
         }
         depth.destroy();
       }
-      for(const resource of [input,target,info,read])resource.destroy();
-      return {values,edges,pairs};
+      for(const resource of [input,target,info,read,mask])resource.destroy();
+      return {values,edges,pairs,shadows};
     }`,codes);
     assert.equal(gpu.ok,true,JSON.stringify(gpu));
-    const {values,edges,pairs}=gpu.result;
+    const {values,edges,pairs,shadows}=gpu.result;
+    assert.equal(shadows.length,16);
+    for(let i=0;i<shadows.length;i+=4){
+      const [clear,near,split,far]=shadows.slice(i,i+4);
+      assert.ok(clear>near+30,JSON.stringify(shadows));
+      assert.equal(near,split);
+      assert.equal(near,far);
+    }
     assert.equal(pairs.length,12);
     for(let i=0;i<pairs.length;i+=3){
       const [[red,green,blue],left,gap,right]=pairs[i];
