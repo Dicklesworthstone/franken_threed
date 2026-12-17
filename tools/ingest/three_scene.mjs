@@ -1555,10 +1555,11 @@ export async function createGpuThreeScene(device,scene,{
     const sides=poolInterface(source,object)?['double']:!promoteBimodal&&m.transparent&&m.side===three.DoubleSide&&!m.forceSinglePass?['back','front']:[['front','back','double'][m.side]];
     // Let authored normals, relief and finish maps win. Decide this from the
     // accepted material, never from a later mutation of the public mesh.
-    const paving=!!studioFootprint && shading==='metallic-roughness' && !m.isMeshPhysicalMaterial &&
-      options.alphaMode==='OPAQUE' && values.roughnessFactor>=.15 && values.roughnessFactor<=.41 &&
-      values.metallicFactor<=.08 && !values.emissiveFactor.some(x=>x>0) && !textureKey.length &&
-      !m.vertexColors && !m.bumpMap && !m.wireframe;
+    const bare=!!studioFootprint && shading==='metallic-roughness' && !m.isMeshPhysicalMaterial &&
+      options.alphaMode==='OPAQUE' && !textureKey.length && !m.vertexColors && !m.bumpMap && !m.wireframe &&
+      !values.emissiveFactor.some(x=>x>0);
+    const paving=bare && values.roughnessFactor>=.15 && values.roughnessFactor<=.41 && values.metallicFactor<=.08;
+    const exterior=bare && !m.envMap && !m.alphaHash && topology==='triangles';
     let finish=0;
     if(renderOptions.visualQuality?.forwardStudio && m.isMeshStandardMaterial && m.map &&
         !m.normalMap && !m.roughnessMap && !m.metalnessMap && !m.bumpMap && !coat &&
@@ -1571,7 +1572,7 @@ export async function createGpuThreeScene(device,scene,{
       const config={...options,side};
       const structural=[epoch,shading,topology,side,config.vertexColors,config.flatShading,config.alphaMode,config.alphaTest,!!coat,
         config.depthTest,config.depthWrite,config.depthCompare,config.colorWrite,raster.key,...(hashedAlphaKind?[hashedAlphaKind]:[]),...(shadowEnabled?[m.shadowSide??null]:[]),...textureKey];
-      return {options:config,values,structural,clipped,coat,hashedAlphaKind,finish,paving,...(fogEnabled?{receiveFog:m.fog}:{})};
+      return {options:config,values,structural,clipped,coat,hashedAlphaKind,finish,paving,exterior,...(fogEnabled?{receiveFog:m.fog}:{})};
     });
   }
   // Derived wireframe geometries share the source attributes; only the edge
@@ -3372,6 +3373,22 @@ export async function createGpuThreeScene(device,scene,{
         item.material.side=three.DoubleSide;
       }
       const prepared=preparedFrame();
+      // Snapshot daylight before encoding so the material and the camera
+      // see the same sky, including on an asynchronous first presentation.
+      const allowSky=renderOptions.visualQuality?.daylightSky;
+      const plainStage=(studioFootprint||allowSky)&&phase==='all'&&!transparentItems.length&&!backgroundOwner&&!fogFrame&&!passOverride&&
+        !clippingFrame?.planes.length&&!arrayViews&&clearPolicy.clearColor?.[3]===1&&
+        clearPolicy.loadOp!=='load'&&clearPolicy.depthLoadOp!=='load';
+      const studio=plainStage&&studioFootprint
+        ? studioFootprint(opaque,camera,clearPolicy.clearColor,
+            !lightSources.length&&!environmentEnabled&&!lighting.fixtures?.length) : null;
+      const daylight=plainStage&&allowSky&&!studio&&!passNodeFrame?.background&&!sourceBackground()&&!scene.fog
+        ? daylightProjection(opaque,camera,clearPolicy.clearColor,lighting.lights,three) : null;
+      if(daylight && !environmentFrame){
+        for(const item of opaque){
+          if(item.desc[0].exterior&&!item.object.instanceColor&&!item.bindings[0].deformation)item.daylight=daylight;
+        }
+      }
       if(programArray){
         // Clear once, then submit each camera's span with immutable packed
         // uniforms. Empty arrays still clear, but never fall back to the parent.
@@ -3859,15 +3876,6 @@ export async function createGpuThreeScene(device,scene,{
             :hemiLights);
         if(phase==='opaque'&&transmissionPasses.length)
           opaqueTransmission={camera,sortState:options.sortState,materialFrame:options.materialFrame,backgroundState:options.backgroundState};
-        const allowSky=renderOptions.visualQuality?.daylightSky;
-        const plainStage=(studioFootprint||allowSky)&&phase==='all'&&!transparentItems.length&&!backgroundOwner&&!fogFrame&&!passOverride&&
-          !clippingFrame?.planes.length&&!arrayViews&&clearPolicy.clearColor?.[3]===1&&
-          clearPolicy.loadOp!=='load'&&clearPolicy.depthLoadOp!=='load';
-        const studio=plainStage&&studioFootprint
-          ? studioFootprint(opaque,camera,clearPolicy.clearColor,
-              !lightSources.length&&!environmentEnabled&&!lighting.fixtures?.length) : null;
-        const daylight=plainStage&&allowSky&&!studio&&!passNodeFrame?.background&&!sourceBackground()&&!scene.fog
-          ? daylightProjection(opaque,camera,clearPolicy.clearColor,lighting.lights,three) : null;
         lastRenderMetadata={
           ...(motionFrame?{hasMotionDraws,
             encodeMotion:streams.size?encoder=>encodeMotionStreams(encoder,streams):null,

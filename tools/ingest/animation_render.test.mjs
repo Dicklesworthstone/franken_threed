@@ -1338,6 +1338,27 @@ test("studio relief follows each accepted draw and leaves authored normal maps a
   }
 });
 
+test("daylight leaves unrelated and UV-mapped shaders alone with alpha hashing enabled", async () => {
+  const d = deviceSpy();
+  const renderer = await createGpuAnimationRenderer(d, { threeLights: true,
+    visualQuality: { forwardStudio: true, daylightSky: true, hashedAlpha: true } });
+  try {
+    const material = { shading: "metallic-roughness" };
+    const bare = await renderer.addMesh(normalGpu(), material);
+    const mapped = await renderer.addMesh(normalGpu(), { ...material, baseColorTexture: texture(), texCoords: uvTriangle() });
+    const daylight = new Float32Array([1,0,0,.1, 0,1,0,.3, 0,.6,-.8,.75, .2,.4,.6,1]);
+    const source = { daylight };
+    renderer.render(frame([{ mesh: bare, source }, bare, { mesh: mapped, source }, mapped], { lighting: lighting() }));
+    const [unmapped, plain, textured, reference] = d.passes[0].draws;
+    assert.deepEqual(unmapped.snapshot, plain.snapshot);
+    assert.deepEqual(textured.snapshot, reference.snapshot);
+    const code = unmapped.pipeline.fragment.module.code;
+    assert.match(code, /hash_pos:/);
+    assert.doesNotMatch(code, /exterior_finish|daylight_sky/);
+    assert.doesNotMatch(textured.pipeline.fragment.module.code, /exterior_finish|daylight_sky/);
+  } finally { renderer.dispose(); }
+});
+
 test("forward studio filters normal-map variance before normalization only for mapped standard materials", async () => {
   for (const forwardStudio of [true,false]) {
     const d=deviceSpy();

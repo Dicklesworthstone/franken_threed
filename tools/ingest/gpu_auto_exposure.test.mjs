@@ -104,24 +104,29 @@ test('forward contact light rejects depth breaks and transparent donors and trac
             // A level road 0.8 units below the eye facing an open blue sky.
             '@fragment fn road(@builtin(position) p:vec4f)->@builtin(frag_depth) f32 {'+
             'let z=1.0-max(0.0,floor(p.y)+0.5-64.0)/1024.0;'+
+            (sign===1?'return z;}':'return 1.0-z;}')+
+            // Depth evaluated 3/8 of a pixel above the pixel-centre ray.
+            '@fragment fn offset_road(@builtin(position) p:vec4f)->@builtin(frag_depth) f32 {'+
+            'let z=1.0-max(0.0,floor(p.y)+0.125-64.0)/1024.0;'+
             (sign===1?'return z;}':'return 1.0-z;}')});
           const depthPass=entryPoint=>device.createRenderPipelineAsync({layout:'auto',vertex:{module,entryPoint:'vertex_main'},
             fragment:{module:fragment,entryPoint,targets:[]},multisample:{count},
             depthStencil:{format:'depth32float',depthWriteEnabled:true,depthCompare:'always'}});
           const fill=await depthPass('scene'),pair=await depthPass('pair'),road=await depthPass('road');
+          const offsetRoad=await depthPass('offset_road');
           // No pool, covering water, water behind the wall, water off to one side.
           const cases=[[0,0,0],[1,.6,0],[1,.4,0],[1,.6,2]];
           if(count===4)cases.push([-1,0,0]);
           // Same ray through a shifted lens, then rotate the camera by 90°.
           cases.push([2,0,0],[2,1,0],[2,0,1]);
           // Matching receiver, displaced plane, and outside the footprint.
-          cases.push([3,0,0],[3,.6,0],[3,0,40]);
+          cases.push([3,0,0],[3,.6,0],[3,0,40],[3,0,0,null,offsetRoad]);
           // Polished, rough, then the red donor outside its declared bounds.
           cases.push([-2,1,-1.25],[-2,0,-1.25],[-2,1,4]);
           // A solid occluder split across blur bands must cast the same
           // shadow as the same coverage concentrated in a single band.
           for(const bands of [[0,0,0,0],[255,0,0,0],[0,127,128,0],[0,0,0,255]])cases.push([-2,0,-1.25,bands]);
-          for(const [active,depthScale,offset,bands] of cases){
+          for(const [active,depthScale,offset,bands,depthPipeline] of cases){
             if(bands)device.queue.writeTexture({texture:mask},new Uint8Array(bands),{},[1,1]);
             device.queue.writeBuffer(info,0,new Float32Array(active===3?
               [1,0,0,0,sign,0,0,2,.5,0,0,0,1,0,0,.1,0,1,0,0,0,1,0,.5,.14,.5,.9,1,offset,0,-.8+depthScale,.3,0,0,10,10]:
@@ -137,7 +142,7 @@ test('forward contact light rejects depth breaks and transparent donors and trac
             const enc=device.createCommandEncoder();
             const pre=enc.beginRenderPass({colorAttachments:[],depthStencilAttachment:{
               view:depth.createView(),depthLoadOp:'clear',depthClearValue:sign===1?1:0,depthStoreOp:'store'}});
-            pre.setPipeline(active===-2?pair:active===3?road:fill);pre.draw(3);pre.end();
+            pre.setPipeline(depthPipeline??(active===-2?pair:active===3?road:fill));pre.draw(3);pre.end();
             const pass=enc.beginRenderPass({colorAttachments:[{view:target.createView(),loadOp:'clear',storeOp:'store'}]});
             pass.setPipeline(pipeline);pass.setBindGroup(0,group);pass.draw(3);pass.end();
             enc.copyTextureToBuffer({texture:target},{buffer:read,bytesPerRow:1024},size);
@@ -164,12 +169,13 @@ test('forward contact light rejects depth breaks and transparent donors and trac
     }`,codes);
     assert.equal(gpu.ok,true,JSON.stringify(gpu));
     const {values,edges,pairs,shadows,skies,roads}=gpu.result;
-    assert.equal(roads.length,12);
-    for(let i=0;i<12;i+=3){
+    assert.equal(roads.length,16);
+    for(let i=0;i<16;i+=4){
       const [r,g,b]=roads[i];
       assert.ok(r<g && g<b,JSON.stringify(roads));
       assert.deepEqual(roads[i+1],[160,160,160]);
       assert.deepEqual(roads[i+2],roads[i+1]);
+      assert.deepEqual(roads[i+3],roads[i],'the same wet patch under a subpixel depth shift');
     }
     assert.equal(skies.length,12);
     for(let i=0;i<12;i+=3){

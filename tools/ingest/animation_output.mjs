@@ -684,56 +684,22 @@ fn studio_surface(p:vec2i,inv:f32,normal:vec3f,color:vec3f) -> vec3f {
   }
   return base*(1.0-weight*gloss)+weight*finish*bounce;
 }
-// World-space weather, evaluated only for clear samples. Integer lattice
-// hashes keep the cloud field stationary across camera turns and GPUs.
-fn cloud_noise(p:vec2f) -> f32 {
-  let cell=bitcast<vec2u>(vec2i(floor(p)));
-  let stride=vec2u(0x9e3779b9u,0x85ebca6bu);
-  var h=vec4u(dot(cell,stride))+vec4u(0u,stride,stride.x+stride.y);
-  h=(h^(h>>vec4u(16u)))*0x7feb352du;
-  h=(h^(h>>vec4u(15u)))*0x846ca68bu;
-  let v=vec4f(h>>vec4u(8u))*(1.0/16777216.0);
-  let f=fract(p);
-  let t=f*f*(3.0-2.0*f);
-  let rows=mix(v.xz,v.yw,t.x);
-  return mix(rows.x,rows.y,t.y);
-}
-fn daylight_sky(dir:vec3f,sun:vec3f,clear:vec3f,key:vec3f) -> vec3f {
-  let elevation=max(0.0,dir.y);
-  let q=dir.xz*vec2f(2.3,3.6)/(elevation+0.21);
-  let turn=mat2x2f(1.69,1.28,-1.28,1.69);
-  let broad=cloud_noise(q);
-  var density=0.38*broad;
-  var octave=turn*q+vec2f(1.6,-2.1)*broad;
-  var amplitude=0.265;
-  for(var i=0;i<5;i++){
-    density+=amplitude*cloud_noise(octave);
-    octave=turn*octave;
-    amplitude*=0.61;
-  }
-  // Offset the upper deck towards the sun. A gap there illuminates
-  // the leading edge of the lower deck even outside the solar halo.
-  let light=cloud_noise(q+0.38*sun.xz);
-  let cover=smoothstep(0.38,0.56,density);
-  let rim=smoothstep(-0.16,0.24,0.55*(broad-light)+0.48-density);
-  let angle=max(0.0,1.0-dot(dir,sun));
-  let halo=1.0/(1.0+19.0*angle);
-  let blue=clear*mix(vec3f(1.55,1.42,1.34),vec3f(0.17,0.47,1.07),pow(elevation,0.31));
-  let silver=clear.g*vec3f(0.76,0.87,1.05)*(1.52-density)+key*(0.12+2.14*rim);
-  let vault=mix(blue,silver,cover)+key*(2.4*halo+12.0*exp2(-122.0*angle))*(1.0-0.84*cover);
-  return mix(clear*1.32+key*(0.34+halo),vault,smoothstep(0.0,0.13,elevation));
-}
+${DAYLIGHT_SKY_WGSL}
 // A thin water film on satin paving. The same hollows absorb diffuse
 // light, settle the reflected normal and narrow the reflection cone.
-fn paving_light(uv:vec2f,ray:vec3f,dir:vec3f,normal:vec3f,depth:f32,color:vec3f,sky:vec3f) -> vec3f {
+fn paving_light(uv:vec2f,ray:vec3f,dir:vec3f,normal:vec3f,sample_depth:f32,color:vec3f,sky:vec3f) -> vec3f {
   let up=info.surface[1].xyz;
   let plane=info.lifts;
   let bounds=info.supports[0][0];
-  let point=dir*(length(ray)*depth);
-  let w=point.xz+bounds.xy;
-  if(dot(normal,up)<0.96 || abs(point.y-plane.z)>max(0.008,0.00035*depth) ||
-     any(abs(w-plane.xy)>bounds.zw)){return color;}
-  let span=depth/(abs(info.contact.x)*f32(textureDimensions(contact_z).y)*max(0.04,-dir.y));
+  // MSAA depth and the pixel-centre ray can differ by half a pixel.
+  // Check coverage in pixel units, then anchor the film to the plane.
+  let pixel=1.0/(abs(info.contact.x)*f32(textureDimensions(contact_z).y));
+  let slope=dot(ray,up);
+  if(dot(normal,up)<0.96 || abs(slope*sample_depth-plane.z)>max(0.008,0.55*pixel*sample_depth)){return color;}
+  let depth=plane.z/slope;
+  let w=dir.xz*(length(ray)*depth)+bounds.xy;
+  if(any(abs(w-plane.xy)>bounds.zw)){return color;}
+  let span=depth*pixel/max(0.04,-dir.y);
   let grit=(cloud_noise(w*63.0)-0.5)*(1.0-smoothstep(0.006,0.028,span));
   let chip=(cloud_noise(w*8.0)-0.5)*(1.0-smoothstep(0.035,0.17,span));
   let low=0.72*cloud_noise(w*vec2f(0.67,0.41))+0.28*cloud_noise(w*2.17)+0.19*chip+0.12*grit;
@@ -878,6 +844,48 @@ fn contact_light(p:vec2i,input_rgb:vec3f,alpha:f32) -> vec3f {
 }
 `;
 }
+// Shared by visible sky and daylight material reflections.
+export const DAYLIGHT_SKY_WGSL = /* wgsl */ `
+// Integer lattice hashes keep the cloud field stationary across camera
+// turns and consistent between direct and reflected rays.
+fn cloud_noise(p:vec2f) -> f32 {
+  let cell=bitcast<vec2u>(vec2i(floor(p)));
+  let stride=vec2u(0x9e3779b9u,0x85ebca6bu);
+  var h=vec4u(dot(cell,stride))+vec4u(0u,stride,stride.x+stride.y);
+  h=(h^(h>>vec4u(16u)))*0x7feb352du;
+  h=(h^(h>>vec4u(15u)))*0x846ca68bu;
+  let v=vec4f(h>>vec4u(8u))*(1.0/16777216.0);
+  let f=fract(p);
+  let t=f*f*(3.0-2.0*f);
+  let rows=mix(v.xz,v.yw,t.x);
+  return mix(rows.x,rows.y,t.y);
+}
+fn daylight_sky(dir:vec3f,sun:vec3f,clear:vec3f,key:vec3f) -> vec3f {
+  let elevation=max(0.0,dir.y);
+  let q=dir.xz*vec2f(2.3,3.6)/(elevation+0.21);
+  let turn=mat2x2f(1.69,1.28,-1.28,1.69);
+  let broad=cloud_noise(q);
+  var density=0.38*broad;
+  var octave=turn*q+vec2f(1.6,-2.1)*broad;
+  var amplitude=0.265;
+  for(var i=0;i<5;i++){
+    density+=amplitude*cloud_noise(octave);
+    octave=turn*octave;
+    amplitude*=0.61;
+  }
+  // Offset the upper deck towards the sun. A gap there illuminates
+  // the leading edge of the lower deck even outside the solar halo.
+  let light=cloud_noise(q+0.38*sun.xz);
+  let cover=smoothstep(0.38,0.56,density);
+  let rim=smoothstep(-0.16,0.24,0.55*(broad-light)+0.48-density);
+  let angle=max(0.0,1.0-dot(dir,sun));
+  let halo=1.0/(1.0+19.0*angle);
+  let blue=clear*mix(vec3f(1.55,1.42,1.34),vec3f(0.17,0.47,1.07),pow(elevation,0.31));
+  let silver=clear.g*vec3f(0.76,0.87,1.05)*(1.52-density)+key*(0.12+2.14*rim);
+  let vault=mix(blue,silver,cover)+key*(2.4*halo+12.0*exp2(-122.0*angle))*(1.0-0.84*cover);
+  return mix(clear*1.32+key*(0.34+halo),vault,smoothstep(0.0,0.13,elevation));
+}
+`;
 /** Builds the final output shader WGSL for inspection, compilation, or hardware GPU testing. */
 export function buildAnimationOutputWgsl({
   format = "bgra8unorm",

@@ -955,12 +955,15 @@ test('WebGL material and procedural geometry changes do not acquire unused canva
 });
 
 const submittedSurfaceDraws = device => device.snapshots.flat().filter(draw => draw.streams.has(0));
-function submittedMaterialColor(draw) {
+function submittedMaterialWords(draw) {
   const {group, offsets} = draw.groups.get(0), resource = group.entries[0].resource;
   const layout = group.layout.entries[0].buffer, bytes = draw.contents.get(resource.buffer);
   const offset = (resource.offset ?? 0) + (offsets[0] ??
     (layout.type === 'read-only-storage' ? draw.args.at(-1) * layout.minBindingSize : 0));
-  return Array.from(new Float32Array(bytes.buffer, bytes.byteOffset + offset).slice(16, 19));
+  return new Float32Array(bytes.buffer, bytes.byteOffset + offset);
+}
+function submittedMaterialColor(draw) {
+  return Array.from(submittedMaterialWords(draw).slice(16, 19));
 }
 
 test('WebGL keeps the accepted material and color through preparation and observes edits on reuse', async t => {
@@ -1493,7 +1496,8 @@ test('Studio follows daylight and resident paving while respecting authored back
   const blue=new TC.Color(0xb7c8da);
   scene.background=blue;
   for(const alpha of [false,true]){
-    const renderer=new Renderer({canvas:canvasFixture().canvas,device:recordingDevice(),alpha});
+    const device=recordingDevice(),renderer=new Renderer({canvas:canvasFixture().canvas,device,alpha});
+    const material=()=>submittedMaterialWords(submittedSurfaceDraws(device).at(-1));
     const draw=async()=>{
       await renderer.renderAsync(scene,camera);
       const sky=renderer._dispatcher.entry(scene).bridge.lastRenderMetadata.contactSky;
@@ -1503,11 +1507,21 @@ test('Studio follows daylight and resident paving while respecting authored back
     try{
       await renderer.init();
       const sky=await draw();
+      assert.equal(material()[35],alpha?0:1);
       if(alpha){assert.equal(sky,null);continue;}
       assert.deepEqual([...sky.slice(8,11)],[...new Float32Array([-0,.6,-.8])]);
+      assert.deepEqual([...material().slice(24,32)],[...sky.slice(8,15),sky[7]]);
+      const code=submittedSurfaceDraws(device).at(-1).pipeline.fragment.module.code;
+      assert.match(code,/exterior_finish\(input.panel/);
+      assert.match(code,/daylight_sky\(ray,sun.xyz/);
+      floor.material.emissive.setHex(0x442211);
+      await draw();
+      assert.equal(material()[35],0,'authored emission');
+      floor.material.emissive.setHex(0);
       assert.equal(sky[18],-2);
       floor.instanceMatrix.array[13]=-.6;
       assert.equal((await draw())[18],-2,'unuploaded edit');
+      assert.equal(material()[35],1);
       floor.instanceMatrix.needsUpdate=true;
       assert.equal((await draw())[18],-2.5);
       floor.visible=false;
@@ -1523,14 +1537,27 @@ test('Studio follows daylight and resident paving while respecting authored back
       floor.material.depthWrite=true;
       scene.fog=new TC.Fog(0xaaaaaa,2,16);
       assert.equal(await draw(),null);
+      assert.equal(material()[35],0);
       scene.fog=null;
       scene.background=new TC.Color(0x00ff55);
       assert.equal(await draw(),null);
       scene.background=blue;
       sun.position.y=-3;
       assert.equal(await draw(),null);
+      assert.equal(material()[35],0);
       sun.position.y=3;
       assert.ok(await draw());
+      assert.equal(material()[35],1);
+      const box=floor.geometry;
+      try{
+        for(const segments of [1,2]){
+          const plane=new TC.PlaneGeometry(1,1,segments,segments);
+          floor.geometry=plane;
+          await draw();
+          assert.equal(material()[35],segments===1?1:0,'only four corners define a simple panel');
+          plane.dispose();
+        }
+      }finally{floor.geometry=box;}
     }finally{renderer.dispose();}
   }
   floor.geometry.dispose();floor.material.dispose();floor.dispose();

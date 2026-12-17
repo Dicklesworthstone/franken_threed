@@ -240,6 +240,7 @@
  * already submitted GPU work or dispose borrowed geometry or the device.
  */
 import { animationDfgWgsl } from "./animation_dfg.mjs";
+import { DAYLIGHT_SKY_WGSL } from "./animation_output.mjs";
 import {animationUvBytes, animationUvFields, snapshotAnimationMapTransforms,
   animationMapChannelKey, packAnimationMapTransforms} from "./animation_uv.mjs";
 import {animationClippingBytes, animationClippingFields, animationClippingWgsl,
@@ -812,6 +813,80 @@ fn solid_finish(n:vec3f,p:vec3f,w:vec3f,rough:f32,metal:f32,allow:bool) -> vec4f
 }
 `;
 
+// A panel carries signed distances along its face and its half extents.
+// Both are in scene units after instancing. A unit box can be a ten metre
+// wall in one instance and a narrow frame in the next.
+const BOX_PANEL = { vertices: 24, indices: 36 };
+const PLANE_PANEL = { vertices: 4, indices: 6 };
+const EXTERIOR_WGSL = /* wgsl */ `
+var<private> pane_reflection:f32;
+fn exterior_finish(panel:vec4f,world:vec3f,n:vec3f,variation:f32) -> vec4f {
+  let fallback=vec4f(0,0,0,-1);
+  let ux=dpdx(panel.xy);
+  let uy=dpdy(panel.xy);
+  let dx=dpdx(world);
+  let dy=dpdy(world);
+  let width=abs(ux)+abs(uy);
+  let drift=fwidth(panel.zw);
+  let det=ux.x*uy.y-ux.y*uy.x;
+  if(any(panel.zw<vec2f(0.14)) || abs(det)<1e-12 || any(drift>0.02*width+0.00001)){return fallback;}
+  let paint=draw_info.color.rgb;
+  let peak=max(paint.r,max(paint.g,paint.b));
+  let neutral=min(paint.r,min(paint.g,paint.b))>=0.30*peak;
+  let rough=draw_info.emission_roughness.w;
+  let metal=draw_info.options.w;
+  let wall=abs(n.y)<0.01;
+  let paving=n.y>0.999;
+  let along=(dx*uy.y-dy*ux.y)/det;
+  let across=(dy*ux.x-dx*uy.x)/det;
+  let st=panel.xy+panel.zw;
+  let edge=max(vec2f(0),panel.zw-abs(panel.xy));
+  if(wall && neutral && rough<0.29 && (peak<0.23 || metal>0.65)){
+    // Thin glass bows slightly between its supports. Reflect the actual
+    // daylight field with a dielectric Fresnel response, without changing
+    // transmission, alpha, or the app's material.
+    let bow=panel.xy/panel.zw;
+    let uv=st*2.4+variation;
+    let warp=vec2f(cloud_noise(uv),cloud_noise(uv+11.0))-0.5;
+    let slope=0.014*bow+0.021*warp;
+    pane_reflection=0.12+0.88*smoothstep(0.0,0.028,min(edge.x,edge.y));
+    return vec4f(normalize(n+along*slope.x+across*slope.y),rough);
+  }
+  if(!neutral || metal>0.08 || rough<0.56 || (!wall && !paving) ||
+     any(panel.zw<vec2f(0.55)) || max(panel.z,panel.w)<1.5){return fallback;}
+  // Stagger dressed courses, jitter joint widths with worn aggregate and
+  // filter each axis separately on foreshortened walls and pavements.
+  let rise=select(0.376,0.61,paving);
+  let course=floor(st.y/rise);
+  let seed=cloud_noise(vec2f(course,panel.z+variation));
+  let pitch=vec2f(mix(0.53,1.13,seed),rise);
+  let uv=st/pitch+vec2f(3.7*seed,0);
+  let block=floor(uv);
+  let shade=cloud_noise(block+floor(panel.zw*11.0)+variation)-0.5;
+  let local=fract(uv)-0.5;
+  let chip=(cloud_noise(st*48.0)-0.5)*(1.0-smoothstep(0.009,0.049,max(width.x,width.y)));
+  let seam=(0.5-abs(local))*pitch;
+  let radius=max(width*0.54,vec2f(0.001));
+  let gap=0.0055+0.006*chip;
+  let joint=1.0-smoothstep(vec2f(gap)-radius,vec2f(gap)+radius,seam);
+  let ramp=clamp((seam+radius-0.002)/(0.016+2.0*radius),vec2f(0),vec2f(1));
+  let fade=1.0-smoothstep(0.14*pitch,0.60*pitch,width);
+  let bevel=sign(local)*ramp*(1.0-ramp)*fade*(0.039/(0.016+2.0*radius));
+  let mortar=max(joint.x*fade.x,joint.y*fade.y);
+  let band=vec2f(3.8,19.0);
+  let strata=(cloud_noise(st*band+shade*4.0)-0.5)*(1.0-smoothstep(0.35,1.0,dot(width,band)));
+  let streak=vec2f(4.6,0.48);
+  let runoff=mix(cloud_noise(st*streak+variation),0.5,smoothstep(0.35,1.0,dot(width,streak)));
+  let damp=select(smoothstep(0.58,0.91,runoff),exp2(-st.y*1.75)*(0.42+runoff),wall);
+  let patina=1.0-0.39*damp-0.14*runoff;
+  let detail=(shade*0.46+0.20*strata+0.32*chip)*min(fade.x,fade.y);
+  finish_albedo=patina*(1.0+detail)*(1.0-0.56*mortar);
+  let slope=bevel+vec2f(chip,strata)*0.13*fade;
+  return vec4f(normalize(n+along*slope.x+across*slope.y),
+    clamp(rough-0.23*damp-0.17*detail+0.16*mortar,0.11,1.0));
+}
+`;
+
 function surfaceShader(
   mapMask,
   lit,
@@ -843,6 +918,7 @@ function surfaceShader(
   shadowMode = "standard",
   motionLocations = null,
   glRows = false,
+  panelSurface = false,
 ) {
   // Keep the original screen-space derivative basis for generated normals.
   const dy = glRows ? "-" : "";
@@ -900,6 +976,9 @@ function surfaceShader(
   const colorWidth = attributes ? (geometryChannels?.colorSize ?? 4) : 0;
   const solidFinish = lit && studio && !phong && !coated && !mapMask && !colorWidth;
   const finishPosition = solidFinish && (!useHashedAlpha || nativeInstances);
+  const normalInput = lit && !(flat && geometryChannels?.normal === false);
+  const exterior = panelSurface && solidFinish && normalInput && !surface && !instanceColor;
+  const finishNormal = flat ? "flat_normal" : "unit_vector(input.normal)";
   const mipVariance = lit && studio && normalMapped && useKaplanyanAA;
   // Independent PBR/specular maps must fit with coating/opacity maps, fog and
   // batched draw indices. Pack pairs of UVs into vec4
@@ -923,6 +1002,7 @@ function surfaceShader(
     if (lit || clippingCapacity) used.add(2);
     if (lit) used.add(3);
     if (tangentAttribute || finishPosition) used.add(4);
+    if (exterior) used.add(5);
     if (packedMapUvs) {
       const pairCount = Math.ceil(varyingMaps.length / 2);
       for (let i = 0; i < pairCount; i++) used.add(5 + i);
@@ -939,9 +1019,6 @@ function surfaceShader(
   const hashPosExpr = hashPosLocation !== null
     ? "input.hash_pos"
     : (lit || clippingCapacity ? "input.world" : "vec3<f32>(input.uv, 0.0)");
-  // Flat shading derives normals from world-position derivatives; geometry
-  // without a normal stream (e.g. GLTFLoader flatShading meshes) binds none.
-  const normalInput = lit && !(flat && geometryChannels?.normal === false);
   const uvAttribute = attributes && (geometryChannels?.uv ?? true);
   const vertexAo = geometryChannels?.vertexAo === true;
   const occluded = vertexAo || (mapMask & 16) !== 0,
@@ -995,6 +1072,7 @@ ${roomLighting || planeLighting ? surface.fragment(textured ? 2 : 1) : ""}
 ${studio ? fixtureWgsl(roomLighting) : ""}
 ${deriveFinish ? SURFACE_FINISH_WGSL : ""}
 ${solidFinish ? SOLID_FINISH_WGSL : ""}
+${exterior ? DAYLIGHT_SKY_WGSL + EXTERIOR_WGSL : ""}
 struct Lighting { camera: vec4<f32>, light_params: vec4<f32>, lights: array<Light, ${clusters?.FORWARD_LIGHTS ?? MAX_LIGHTS}>${threeLights ? ", view_x: vec4<f32>, view_y: vec4<f32>, view_z: vec4<f32>" : ""} }
 @group(${textured ? 2 : 1}) @binding(0) var<uniform> lighting: Lighting;${(threeLights || useMultiScatterDirect) && !matcap ? animationDfgWgsl() : ""}${useKaplanyanAA ? "\n" + KAPLANYAN_HILL_SPECULAR_AA_WGSL : ""}${useMultiScatterDirect ? "\n" + MULTI_SCATTERING_GGX_WGSL : ""}${useEonDiffuse ? "\n" + EON_DIFFUSE_WGSL : ""}${useHorizonSpec ? "\n" + HORIZON_SPECULAR_OCCLUSION_WGSL : ""}${shadowTerminatorStrength > 0 ? "\n" + SHADOW_TERMINATOR_OFFSET_WGSL : ""}
 ${bulbs ? BULB_SPECULAR_WGSL : ""}${compact ? clusters.forwardClusterWgsl(textured ? 2 : 1) : ""}${shadowed ? (csm3Shadow ? projectedCsm3PcssWgsl(textured ? 2 : 1, true) : projectedShadowWgsl(textured ? 2 : 1, threeLights && !spotShadows, glRows, spotShadows)) : ""}${environmentCode ? "\n" + environmentCode : ""}
@@ -1267,6 +1345,17 @@ ${matcap ? "" : `fn illuminate(base: vec3<f32>, position: vec3<f32>, normal: vec
       ${shadowedKey ? "studio_key * " : ""}vec3f(1.37,1.18,0.93) * (key * 0.78 + key * key * 0.22) +
       vec3f(0.53,0.72,1.05) * rim + vec3f(0.19,0.165,0.16) * max(0.0,dot(n,vec3f(0.48,0.32,0.81)))`};
     let strength = lighting.light_params.z${roomLighting ? " * (1.0 - room.state.w)" : ""};
+    ${exterior ? `if(pane_reflection>0.0){
+      let ray=reflect(-view,normal);
+      let sun=draw_info.uv_x;
+      let clear=draw_info.uv_y;
+      let solar=sun.w*mix(vec3f(1),vec3f(1.32,0.81,0.42),clear.w);
+      let clouds=daylight_sky(ray,sun.xyz,clear.rgb,solar);
+      let horizon=smoothstep(-0.17,0.28,ray.y);
+      let sky_light=mix(clear.rgb*vec3f(0.14,0.13,0.12),clouds,horizon);
+      let reflectance=mix(mix(vec3f(0.04),base,m),vec3f(1),pow(1.0-saturate(nv),5.0));
+      return result+strength*(0.28*base*fill+pane_reflection*reflectance*sky_light);
+    }` : ""}
     ${environmentCode ? `// A PBR environment already supplies the reflected lobe. Keep the
     // diffuse fill without superimposing camera-fixed cards on the image.
     if (draw_info.options.z == 2.0) {
@@ -1388,6 +1477,7 @@ struct VertexOutput {${mrtActive ? "\n  @location(14) current_xyw: vec3<f32>, @l
   @builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32>, @location(1) color: vec4<f32>,${instanceStride ? `\n  @location(${drawLocation}) @interpolate(flat) draw_index: u32,` : ""}
   ${lit || clippingCapacity ? "@location(2) world: vec3<f32>," : ""}${lit ? " @location(3) normal: vec3<f32>," : ""}
   ${finishPosition ? "@location(4) finish_pos: vec3f," : ""}
+  ${exterior ? "@location(5) panel: vec4f," : ""}
   ${tangentAttribute ? "@location(4) tangent: vec4<f32>," : ""}${fogCode ? `\n  @location(${fogLocation}) fog_depth: f32,` : ""}
   ${(packedMapUvs ? Array.from({length: Math.ceil(varyingMaps.length / 2)}, (_, i) => i) : varyingMaps)
     .map((slot) => packedMapUvs ? `@location(${5 + slot}) map_uv_${slot}: vec4<f32>,` : `@location(${5 + slot}) uv_${slot}: vec2<f32>,`)
@@ -1399,7 +1489,7 @@ struct VertexOutput {${mrtActive ? "\n  @location(14) current_xyw: vec3<f32>, @l
     .map((slot) => `, @location(${coordinateLocation(slot)}) uv_${slot}: vec2<f32>`)
     .join(
       "",
-    )}${sourceChannels.map(c => `, @location(${9 + c}) uv${c}: vec2<f32>`).join("")}${nativeInstances ? ", @location(5) instance_0: vec4<f32>, @location(6) instance_1: vec4<f32>, @location(7) instance_2: vec4<f32>, @location(8) instance_3: vec4<f32>" : ""}${instanceColor ? ", @location(9) instance_color: vec3<f32>" : ""}${instanceStride ? ", @builtin(instance_index) draw_index: u32" : ""}${previousInputs}) -> VertexOutput {
+    )}${sourceChannels.map(c => `, @location(${9 + c}) uv${c}: vec2<f32>`).join("")}${nativeInstances ? ", @location(5) instance_0: vec4<f32>, @location(6) instance_1: vec4<f32>, @location(7) instance_2: vec4<f32>, @location(8) instance_3: vec4<f32>" : ""}${instanceColor ? ", @location(9) instance_color: vec3<f32>" : ""}${instanceStride || (exterior && nativeInstances) ? ", @builtin(instance_index) draw_index: u32" : ""}${previousInputs}) -> VertexOutput {
   var out: VertexOutput;${instanceStride ? "\n  draw_info = instance_draws[draw_index].info;\n  out.draw_index = draw_index;" : ""}
   ${nativeInstances ? `let instance_matrix = mat4x4<f32>(instance_0, instance_1, instance_2, instance_3);
   let instance_position = instance_matrix * vec4<f32>(position, 1.0);
@@ -1417,6 +1507,18 @@ struct VertexOutput {${mrtActive ? "\n  @location(14) current_xyw: vec3<f32>, @l
   ${lit || clippingCapacity ? "out.world = (draw_info.world_from_local * " + localPosition + ").xyz;" : ""}
   ${finishPosition ? "out.finish_pos = position;" : ""}
   ${lit && !normalInput ? "out.normal = vec3<f32>(0.0);" : ""}${normalInput ? `out.normal = ${varyingNormal};` : ""}
+  ${exterior ? `out.panel=vec4f(0);
+  if(draw_info.world_from_local[0].w==1.0){
+    // Stable per-instance variation in a spare untextured interpolant.
+    out.uv.y=${nativeInstances ? "fract(f32(draw_index)*0.618034)*53.0" : "0.0"};
+    let axis=unit_vector(out.normal);
+    let rel=(draw_info.world_from_local*vec4f(${nativeInstances ? "instance_basis*position" : "position"},0)).xyz;
+    var u=cross(vec3f(0,1,0),axis);
+    if(axis.y>0.999){u=(draw_info.world_from_local*vec4f(${nativeInstances ? "instance_basis[0]" : "vec3f(1,0,0)"},0)).xyz;}
+    let t=unit_vector(u);
+    let face=vec2f(dot(rel,t),dot(rel,cross(axis,t)));
+    out.panel=vec4f(face,abs(face));
+  }` : ""}
   ${tangentAttribute ? "out.tangent = vec4<f32>((draw_info.world_from_local * vec4<f32>(" + localTangent + ", 0.0)).xyz, tangent.w * draw_info.uv_y.w);" : ""}
   ${mapSlots(mappedMask)
     .map(slot => {
@@ -1552,9 +1654,11 @@ ${(() => {
   ${roomLighting?.glazing ? "pane_opacity = select(1.0,rgba.a,draw_info.options.y > 0.0);" : ""}
   ${deriveFinish ? `let finish = surface_finish(${flat ? "flat_normal" : "unit_vector(input.normal)"}, input.world,
     ${coordinates(0)}, color_texel.rgb, draw_info.emission_roughness.w, draw_info.world_from_local[1].w);` : ""}
-  ${solidFinish ? `let finish = solid_finish(${flat ? "flat_normal" : "unit_vector(input.normal)"}, ${finishPosition ? "input.finish_pos" : hashPosExpr}, input.world,
+  ${exterior ? `let panel=exterior_finish(input.panel,input.world,${finishNormal},input.uv.y);` : ""}
+  ${solidFinish ? `${exterior ? "var" : "let"} finish = solid_finish(${finishNormal}, ${finishPosition ? "input.finish_pos" : hashPosExpr}, input.world,
     draw_info.emission_roughness.w, draw_info.options.w,
-    draw_info.options.z == 2.0 && draw_info.options.y <= 0.0 && all(draw_info.emission_roughness.rgb == vec3f(0)));` : ""}
+    ${exterior ? "panel.w < 0.0 && " : ""}draw_info.options.z == 2.0 && draw_info.options.y <= 0.0 && all(draw_info.emission_roughness.rgb == vec3f(0)));` : ""}
+  ${exterior ? "if(panel.w>=0.0){finish=panel;}" : ""}
   ${toon || matcap ? "// Generated-map derivatives/samples run before alpha discard, including instanced MASK draws." : alphaDiscardCode}
   ${
     lit
@@ -2711,6 +2815,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
               shadowMode,
               motionLocations,
               glRows,
+              variant.includes("panel-"),
             )
           : ANIMATION_RENDER_WGSL;
     const module = device.createShaderModule({label, code});
@@ -3422,6 +3527,12 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
       !coated && !flat && !mapMask && topology === "triangles" && alphaMode === "OPAQUE"
       ? visualQuality.dracoOcclusion?.(mutable.source) : null;
     const vertexAo = bake && bake.data.length === mutable.vertexCount ? bake : null;
+    // Keep the daylight field and its derivatives out of unrelated shaders.
+    // Check the resident corner counts again at submission for mutable geometry.
+    const panel = visualQuality?.forwardStudio && visualQuality.daylightSky && !surfaceLight &&
+      mutable && !instances?.channels.instanceColor && mode === 2 && !coated && !mapMask &&
+      topology === "triangles" && alphaMode === "OPAQUE" && !geometryColors
+      ? (mutable.source.type === "BoxGeometry" ? BOX_PANEL : mutable.source.type === "PlaneGeometry" ? PLANE_PANEL : null) : null;
     const layout = vertexAo ? {
       signature: mutable.signature + ":vertex-ao",
       layouts: [...mutable.layouts, {arrayStride: 4, stepMode: "vertex",
@@ -3429,6 +3540,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
       channels: {...mutable.channels, vertexAo: true},
     } : mutable;
     const variant = prefix +
+      (panel ? "panel-" : "") +
       (phong ? "phong-" : "") +
       (toon ? "toon-" : "") +
       (matcap ? "matcap-" : "") +
@@ -3654,6 +3766,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
         surfaceBuffer: vertexAo ? null : surfaceBuffer,
         aoBuffer: vertexAo ? surfaceBuffer : null,
         textureGroup,
+        panel,
         lit,
         mode,
         metallic,
@@ -4111,6 +4224,18 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
           // Only xyz is read from affine products. Reuse the unused bottom
           // row of this private copy, keeping the clip transform untouched.
           if (surfaceLight) staged[offset + 35] = surfaceLight.chart(input.source?.object);
+          // Untextured, non-room draws have no UV map transforms. Reuse
+          // their two rows for exactly the sky seen by this camera.
+          if (record.panel) {
+            const simple = geometry.vertexCount === record.panel.vertices && geometry.indexCount === record.panel.indices;
+            const sky = simple ? input.source?.daylight : null;
+            staged[offset + 35] = sky ? 1 : 0;
+            if (sky) {
+              for (let k = 0; k < 4; k++) staged[offset + 24 + k] = sky[8 + k];
+              for (let k = 0; k < 3; k++) staged[offset + 28 + k] = sky[12 + k];
+              staged[offset + 31] = sky[7];
+            }
+          }
           if (visualQuality?.forwardStudio && (record.mapMask & 1)) {
             const finish = input.source?.desc?.[0]?.finish ?? 0;
             const grid = finish && surfaceLight?.tileGrid?.(input.source.object);
