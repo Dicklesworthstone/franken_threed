@@ -188,6 +188,104 @@ test('lighting follows chart aspect and area, retaining the budget after a resiz
   assert.equal(owner.chartSize(32),null);
 });
 
+// Record production command selection separately from the hardware readbacks below.
+function roomCommands(){
+  const device=geometryDevice(),calls=[],scissors=[];
+  const pipeline=({compute})=>({entry:compute?.entryPoint,getBindGroupLayout(){}});
+  Object.assign(device,{createComputePipeline:pipeline,createRenderPipeline:pipeline,
+    createTexture:()=>({createView:()=>({})}),createSampler:()=>({})});
+  const encoder={beginComputePass:()=>({setPipeline(p){calls.push(p.entry);},setBindGroup(){},dispatchWorkgroups(){},end(){}}),
+    beginRenderPass({label}){
+      calls.push(label);
+      return {setScissorRect(...box){scissors.push(box);},setPipeline(){},setBindGroup(){},setVertexBuffer(){},draw(){},end(){}};
+    }};
+  return {device,calls,scissors,encoder};
+}
+
+test('turning away drops the mirror and three filters, re-entry refreshes the visible floor',()=>{
+  const {device,calls,scissors,encoder}=roomCommands();
+  const {floor}=interior(THREE);
+  floor.scale.setScalar(2/3);floor.updateMatrixWorld();
+  const far=floor.clone();far.scale.setScalar(4/3);far.position.z=13;far.updateMatrixWorld();
+  const prop=new THREE.Mesh(new THREE.SphereGeometry(),new THREE.MeshStandardMaterial());
+  prop.position.set(0,2.2,-2);prop.updateMatrixWorld();
+  const layout={layouts:[{arrayStride:12,attributes:[{shaderLocation:0,offset:0,format:'float32x3'}]}]};
+  const camera=new THREE.PerspectiveCamera(60,16/9,.1,80);
+  camera.coordinateSystem=THREE.WebGPUCoordinateSystem;camera.updateProjectionMatrix();
+  const vertex={};
+  camera.position.set(0,2,5);
+  function view(owner,panels,angle){
+    camera.lookAt(0,2+5*Math.tan(angle*Math.PI/180),0);camera.updateMatrixWorld();
+    const vp=new THREE.Matrix4().multiplyMatrices(camera.projectionMatrix,camera.matrixWorldInverse);
+    calls.length=0;
+    owner.update(panels,[],camera.position.toArray());
+    owner.collect({count:3,first:0,vertexBuffers:[vertex]},prop,layout,prop.matrixWorld.elements,[1,1,1,1]);
+    owner.encode(encoder,vp.elements);
+    return calls.filter(c=>c.startsWith('F3D')).length;
+  }
+  const solo=createSurfaceLight(device,{singlePlane:true});
+  solo.allocate(x=>x);
+  for(let angle=-27;angle<=32;angle++)assert.equal(view(solo,[floor],angle),angle<=14?4:0);
+  assert.equal(scissors.length,42);
+  assert.ok(scissors.at(-1)[3]<100);
+  assert.equal(view(solo,[floor],-27),4);
+  assert.equal(view(solo,[floor],-27),0);
+  camera.far=2;camera.updateProjectionMatrix();
+  assert.equal(view(solo,[floor],-27),0,'beyond the far plane');
+  camera.near=8;camera.far=80;camera.updateProjectionMatrix();
+  assert.equal(view(solo,[floor],-27),0,'inside the near plane');
+  camera.near=.1;camera.updateProjectionMatrix();
+  assert.equal(view(solo,[floor],-27),4);
+  const room=createSurfaceLight(device,{glossy:true});
+  room.allocate(x=>x);
+  assert.equal(view(room,[floor,far],-22),1);
+  const upload=device.writes.findLast(w=>w.offset>0 && w.input.length===40*4);
+  assert.equal(new Float32Array(upload.input.buffer)[3],room.chart(floor)+1);
+  // A large polygon crossing the eye plane can fill the viewport even
+  // when none of the original corners are inside it.
+  floor.scale.setScalar(100);floor.updateMatrixWorld();
+  assert.equal(view(solo,[floor],-70),4);
+});
+
+test('fixed sun and beam gains preserve paths, independent lights and edits invalidate selectively',()=>{
+  const {device,encoder,calls}=roomCommands(),{scene,wall}=interior(THREE);
+  const pane=wall.clone();pane.position.z=2;
+  pane.material=new THREE.MeshStandardMaterial({transparent:true,opacity:0.25});
+  scene.add(pane);
+  const sun={type:'directional',direction:[0,0,-1],intensity:5,color:[1,1,1]};
+  const lamp={type:'spot',position:[0,2,1],direction:[0,0,-1],intensity:40,color:[1,1,1],outerConeAngle:.45};
+  const lights=[sun,lamp],owner=createSurfaceLight(device,{glazing:true});
+  owner.allocate(x=>x);
+  function frame(){
+    calls.length=0;scene.updateMatrixWorld();owner.update(scene.children,lights);owner.encode(encoder);
+    return owner.diagnostics.samples;
+  }
+  assert.equal(frame(),8);
+  sun.intensity=4;
+  assert.equal(frame(),16);
+  assert.deepEqual(calls,['bake_main']);
+  for(let i=2;i<96;i++)frame();
+  for(let i=0;i<60;i++){
+    sun.intensity+=0.01;lamp.intensity+=1;
+    assert.equal(frame(),768);assert.deepEqual(calls,[]);
+  }
+  lamp.position[0]=1;
+  assert.equal(frame(),768);assert.deepEqual(calls,['beam_main','bake_main']);
+  sun.direction[0]=0.5;
+  assert.equal(frame(),8);assert.ok(calls.includes('sun_main'));
+  lights.push({type:'ambient',intensity:1,color:[1,1,1]});
+  frame();sun.intensity=2;
+  assert.equal(frame(),8);assert.ok(!calls.includes('sun_main'));
+  pane.position.z+=0.1;
+  assert.equal(frame(),8);assert.ok(calls.includes('sun_main'));
+  lamp.intensity=0;frame();assert.ok(!calls.includes('beam_main'));
+  lamp.intensity=2;frame();assert.ok(calls.includes('beam_main'));
+  lights.pop();wall.material.emissive.setRGB(.25,.1,0);frame();
+  sun.intensity=1;assert.equal(frame(),8,'emission is independent of sunlight');
+  sun.intensity=0;frame();sun.intensity=1;frame();
+  assert.ok(calls.includes('sun_main'));
+});
+
 test('a single polished plane needs a rigid prop and never promotes a room bake or shadow',()=>{
   const {scene,floor,wall}=interior(THREE);
   scene.remove(wall);
@@ -814,6 +912,34 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       const lit=await sample(), settled=owner.diagnostics;
       frame([0.00001,1,2]);
       const moved=owner.diagnostics;
+      const sampleModule=device.createShaderModule({code:owner.fragment(0)+\`
+        @group(0) @binding(0) var<storage,read_write> result:array<vec4f,2>;
+        @compute @workgroup_size(1) fn sample_room(){
+          let c=room.charts[0];
+          result[0]=vec4f(cached_light(c.x*(c.y/2u)+c.x/2u),1);
+          for(var i=0u;i<2u;i++){
+            let x=vec3f(0,1.5,select(-0.01,0.01,i==1u));
+            let t=probe_coord(x);
+            result[1][i]=probe_fraction(x,t,probe_index(t)).z;
+          }
+        }\`});
+      const samplePipe=device.createComputePipeline({layout:'auto',compute:{module:sampleModule,entryPoint:'sample_room'}});
+      const output=device.createBuffer({size:32,usage:GPUBufferUsage.COPY_SRC|GPUBufferUsage.STORAGE});
+      const staging=device.createBuffer({size:32,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
+      const selection=device.createBindGroup({layout:samplePipe.getBindGroupLayout(0),entries:[
+        {binding:0,resource:{buffer:output}},{binding:12,resource:{buffer}}]});
+      async function response(){
+        const enc=device.createCommandEncoder(),pass=enc.beginComputePass();
+        pass.setPipeline(samplePipe);pass.setBindGroup(0,selection);pass.dispatchWorkgroups(1);pass.end();
+        enc.copyBufferToBuffer(output,0,staging,0,32);device.queue.submit([enc.finish()]);
+        await staging.mapAsync(GPUMapMode.READ);
+        const values=[...new Float32Array(staging.getMappedRange())];
+        staging.unmap();return values;
+      }
+      const gains=[await response()];
+      sun.intensity*=2;frame();gains.push(await response());
+      lamp.intensity*=2;frame();gains.push(await response());
+      sun.intensity/=2;lamp.intensity/=2;frame();
       lamp.direction=[1,0,0];
       frame();
       const off=await sample(),turn=owner.diagnostics;
@@ -901,6 +1027,19 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       frame();
       const filtered=await column();
       glass.material.map=oldMap;
+      const divider=barrier.clone();
+      divider.material=wall.material.clone();divider.position.z=0;
+      const splits=[];
+      for(const mode of ['solid','moved','opening','glass']){
+        divider.position.z=mode==='moved'?1:0;
+        divider.scale.x=mode==='opening'?0.04:1;
+        divider.material.transparent=mode==='glass';divider.material.opacity=0.35;
+        divider.updateMatrixWorld();
+        owner.update([floor,wall,divider],[sun]);
+        const enc=device.createCommandEncoder();owner.encode(enc);device.queue.submit([enc.finish()]);
+        splits.push((await response()).slice(4,6));
+      }
+      output.destroy();staging.destroy();
       // The same floor must see the underside of a panel without a
       // Three.js light. Neither its back nor an intervening wall emits.
       const panel=new T.Mesh(new T.PlaneGeometry(2,2),
@@ -1842,13 +1981,20 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       area.unshared=(await underwater())[35];
       out.destroy();
       for(const r of [...resources,read,vbo])r.destroy();
-      return {lit,off,blocked,settled,moved,turn,edit,split,red,blue,stale,green,dark,transmitted,mirror,shafts,filtered,cohort,area,refraction,
+      return {gains,splits,lit,off,blocked,settled,moved,turn,edit,split,red,blue,stale,green,dark,transmitted,mirror,shafts,filtered,cohort,area,refraction,
         waves,clearPool,shelfPool,coveredPool,bentPane,straightPane,oblique,blockers,trails,nearMirror,farMirror,blackBed,noBed,uncapturedErrors,
         skyRays,rotated,published,removed,fill,bright,turns,submergedTurns,sheltered,partial,skylight,indoorTrail};
     })()`);
     console.log(JSON.stringify({adapter:chrome.adapterInfo,...result}));
     const {lit,off,blocked,settled,moved,turn,edit}=result;
     assert.deepEqual(result.uncapturedErrors,[]);
+    assert.deepEqual(result.splits[0],[0,1]);
+    for(const pair of result.splits.slice(1))assert.ok(pair[0]>0.45 && pair[1]<0.55 && pair[0]<pair[1]);
+    for(let i=0;i<3;i++){
+      const [original,sunOnly,both]=result.gains.map(g=>g[i]);
+      assert.ok(Math.abs(sunOnly-original-lit[i]-lit[4+i])<1e-5);
+      assert.ok(Math.abs(both-2*original)<1e-5);
+    }
     const a=result.area;
     assert.ok(a.probes.slice(0,3).every(v=>v>0 && v<0.5) && a.probes[3]<0.0002);
     const [left,right,outsideSteps,parallel]=a.sunSteps;

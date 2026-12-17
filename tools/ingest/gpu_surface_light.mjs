@@ -43,14 +43,14 @@ struct Room {
   emitters: array<Emitter,${PATCHES}>,
   lobes: array<vec4f,ROOM_LOBES>,
   panelFlux: array<vec4f,ROOM_CELLS>,
-  chartMoment: array<vec4f,ROOM_CELLS>,
+  chartMoment: array<vec4f,ROOM_CELLS>, // probe tail holds cell separators
   panelAxes: array<vec4f,ROOM_LOBES>,
   radiance: array<vec4f,ROOM_CELLS>,
   waterLight: array<vec4f,ROOM_WET_CELLS>, // window irradiance and packed water entry
   gridMin: vec4f, gridStep: vec4f, // w = chart texel count, window lighting enabled
-  sampling: vec4f, // floor Y, paths per batch, submerged emitters
+  sampling: vec4f, // floor Y, paths per batch, submerged emitters, daylight gain
   sunRect: vec4f, // conservative min/max UV of transmitting panes
-  probeLo: vec4f, probeHi: vec4f, // second and penultimate centres in grid units
+  probeLo: vec4f, probeHi: vec4f, // second and penultimate centres, probeLo.w = lamp gain
   charts: array<vec4u,ROOM_PANELS>, // width, height, first cell, reserved
   owners: array<u32,ROOM_BLOCKS>, // one panel per 64-thread bake group
   supportMap: array<u32,ROOM_SUPPORT_WORDS>, // two half-float heights per word
@@ -589,6 +589,34 @@ fn window_bounce(idx:u32,x:vec3f,n:vec3f) -> vec4f {
   let pos=vec2u(0.5+4095.0*saturate(center*(0.5/max(power(sum),1e-6))+0.5));
   return vec4f(sum,f32(pos.x+4096u*pos.y));
 }
+// Only a solid rectangle covering the entire cross-section proves that
+// taps on the far side cannot be reached. Leave doors and glass open.
+fn cell_separators(k:u32,low:vec3f) -> vec4f {
+  let ijk=vec3u(k%${NX}u,(k/${NX}u)%${NY}u,k/${SLICE}u);
+  if(any(ijk+1u>=vec3u(probe_size))){return vec4f(0);}
+  let high=probe_position(vec3f(ijk+1u));
+  let half_size=(high-low)*0.5;
+  let mid=low+half_size;
+  var cut=vec3f(0);
+  var mask=0u;
+  var ambiguous=0u;
+  for(var j=0u;j<u32(room.state.x);j++){
+    let p=room.panels[j];
+    if(p.color.w>0.0){continue;}
+    let axis=select(select(2u,1u,abs(p.n.y)>0.99999),0u,abs(p.n.x)>0.99999);
+    let normal=abs(p.n.xyz);
+    if(normal[axis]<0.99999 || normal[(axis+1u)%3u]+normal[(axis+2u)%3u]>1e-6){continue;}
+    let d=p.center[axis];
+    if(d<=low[axis]+room.state.z || d>=high[axis]-room.state.z){continue;}
+    let delta=mid-p.center.xyz;
+    if(abs(dot(delta,p.u.xyz))+dot(half_size,abs(p.u.xyz))>p.u.w ||
+       abs(dot(delta,p.v.xyz))+dot(half_size,abs(p.v.xyz))>p.v.w){continue;}
+    let bit=1u<<axis;
+    if((mask&bit)!=0u && cut[axis]!=d){ambiguous|=bit;}
+    cut[axis]=d;mask|=bit;
+  }
+  return vec4f(cut,f32(mask & ~ambiguous));
+}
 @compute @workgroup_size(64)
 fn bake_main(@builtin(global_invocation_id) gid: vec3u) {
   let idx=gid.x;
@@ -603,6 +631,7 @@ fn bake_main(@builtin(global_invocation_id) gid: vec3u) {
     var wear=vec2f(room.cells[idx].sky.w,room.cells[idx].bounce.w);
     if(prior==0.0){
       wear=vec2f(0);
+      if(probe){room.chartMoment[idx]=cell_separators(idx-end,x);}
       if(ROOM_WET_CELLS>1u && !probe){room.waterLight[idx]=window_bounce(idx,x,n);}
       if(!probe && abs(n.y)<0.15 && room.panels[room.owners[idx/64u]].color.w==0.0){wear=runoff(x,n);}
     }
@@ -692,6 +721,14 @@ fn bake_main(@builtin(global_invocation_id) gid: vec3u) {
           let k=2u*axis+select(0u,1u,initial[axis]<0.0);
           lobes[k]+=vec4f(light,1)*w2[axis]*w2[axis];
         }
+      }
+    }
+    // A gain change during convergence must leave every sample in the
+    // original exposure. Keep geometric weights and wear unscaled.
+    if(room.sampling.w!=1.0){
+      sky/=room.sampling.w;indirect/=room.sampling.w;moment/=room.sampling.w;
+      if(probe){
+        for(var k=0u;k<6u;k++){lobes[k]=vec4f(lobes[k].rgb/room.sampling.w,lobes[k].w);}
       }
     }
     let denom=1.0/(prior+f32(rays));
@@ -1642,8 +1679,9 @@ fn surface_sun(x:vec3f,n:vec3f) -> vec3f {
 }
 ${glazing?daylightScatter:""}
 fn cached_light(i:u32) -> vec3f {
-  if(room.lamp.w<=0.0 && room.sky.w<2.0){return room.radiance[i].rgb;}
-  return room.radiance[i].rgb+room.cells[i].lamp.rgb;
+  let light=room.radiance[i].rgb*room.sampling.w;
+  if(room.lamp.w<=0.0 && room.sky.w<2.0){return light;}
+  return light+room.cells[i].lamp.rgb*room.probeLo.w;
 }
 fn bilerp_light(i:u32,step:u32,f:vec2f) -> vec3f {
   return mix(mix(cached_light(i),cached_light(i+1u),f.x),
@@ -1655,7 +1693,7 @@ fn chart_light(id:u32,uv:vec2f) -> vec3f {
   return bilerp_light(chart_index(c,vec2u(t)),c.x,fract(t));
 }
 fn chart_moment(i:u32) -> vec4f {
-  var m=room.chartMoment[i];
+  var m=room.chartMoment[i]*room.sampling.w;
   if(room.sky.w>=2.0){
     let lamp=room.panelFlux[i];
     m+=vec4f(unpack4x8snorm(u32(lamp.w)).xyz,1.0)*dot(lamp.rgb,vec3f(0.2126,0.7152,0.0722));
@@ -1704,19 +1742,27 @@ fn probe_lamp(i:u32,f:vec2f) -> vec3f {
   return mix(mix(room.cells[i].lamp.rgb,room.cells[i+1u].lamp.rgb,f.x),
     mix(room.cells[i+${NX}u].lamp.rgb,room.cells[i+${NX+1}u].lamp.rgb,f.x),f.y);
 }
+// Keep the original lower corner even when the near-side weight is
+// exactly one. Re-indexing could walk past the last probe in a row.
+fn probe_fraction(x:vec3f,t:vec3f,k:u32) -> vec3f {
+  let cut=room.chartMoment[u32(room.gridMin.w)+k];
+  let split=(vec3u(u32(cut.w))&vec3u(1,2,4))!=vec3u(0);
+  return select(fract(t),select(vec3f(0),vec3f(1),x>=cut.xyz),split);
+}
 fn grid_light(x:vec3f,n:vec3f,v:vec3f,rough:f32) -> vec3f {
   let t=probe_coord(x);
   let k=probe_index(t);
+  let f=probe_fraction(x,t,k);
   let i=u32(room.gridMin.w)+k;
   if(room.sky.w>=2.0){
     // The baked directional colors include the panels. The moving lamp
     // updates independently and must never enter the accumulation.
-    var rgb=rough_reflection(x,n);
-    if(room.lamp.w>0.0){rgb+=mix(probe_lamp(i,fract(t.xy)),probe_lamp(i+${SLICE}u,fract(t.xy)),fract(t.z));}
+    var rgb=probe_reflection(k,f,n);
+    if(room.lamp.w>0.0){rgb+=mix(probe_lamp(i,f.xy),probe_lamp(i+${SLICE}u,f.xy),f.z);}
     return rgb;
   }
-  let a=mix(probe_moment(k,fract(t.xy)),probe_moment(k+${SLICE}u,fract(t.xy)),fract(t.z));
-  let flux=mix(bilerp_light(i,${NX}u,fract(t.xy)),bilerp_light(i+${SLICE}u,${NX}u,fract(t.xy)),fract(t.z));
+  let a=mix(probe_moment(k,f.xy),probe_moment(k+${SLICE}u,f.xy),f.z)*room.sampling.w;
+  let flux=mix(bilerp_light(i,${NX}u,f.xy),bilerp_light(i+${SLICE}u,${NX}u,f.xy),f.z);
   let strength=length(a.xyz);
   let key=a.xyz/max(strength,1e-6);
   let facing=dot(key,n);
@@ -1738,14 +1784,16 @@ fn probe_gloss(i:u32,dirs:vec3u,w:vec3f) -> vec3f {
 fn rough_reflection(x:vec3f,d:vec3f) -> vec3f {
   let t=probe_coord(x);
   let i=probe_index(t);
-  let f=fract(t);
+  return probe_reflection(i,probe_fraction(x,t,i),d);
+}
+fn probe_reflection(i:u32,f:vec3f,d:vec3f) -> vec3f {
   let dirs=select(vec3u(0,2,4),vec3u(1,3,5),d<vec3f(0));
   let w=d*d;
   let a=mix(probe_gloss(i,dirs,w),probe_gloss(i+1u,dirs,w),f.x);
   let b=mix(probe_gloss(i+${NX}u,dirs,w),probe_gloss(i+${NX+1}u,dirs,w),f.x);
   let c=mix(probe_gloss(i+${SLICE}u,dirs,w),probe_gloss(i+${SLICE+1}u,dirs,w),f.x);
   let e=mix(probe_gloss(i+${SLICE+NX}u,dirs,w),probe_gloss(i+${SLICE+NX+1}u,dirs,w),f.x);
-  return mix(mix(a,b,f.y),mix(c,e,f.y),f.z);
+  return mix(mix(a,b,f.y),mix(c,e,f.y),f.z)*room.sampling.w;
 }
 // Integrate along the visible view segment. Reject occluded samples even
 // when the wall between the light and the camera is outside the frustum.
@@ -2535,6 +2583,57 @@ const mirrorMips = /* wgsl */ `
 }
 `;
 
+// Clip the receiver in homogeneous space. A large floor can surround the
+// whole viewport without a single visible corner. Never cull the reflected
+// props by this frustum. Ambiguous projections keep the uncropped capture.
+function mirrorFootprint(){
+  // Four vertices plus at most one new vertex per WebGPU clip plane.
+  let a=new Float64Array(40),b=a.slice();
+  return (p,m,rect)=>{
+    let n=4;
+    for(let i=0;i<4;i++){
+      const u=i===1||i===2?p.w:-p.w,v=i>=2?p.h:-p.h;
+      const x=p.center[0]+p.u[0]*u+p.v[0]*v;
+      const y=p.center[1]+p.u[1]*u+p.v[1]*v;
+      const z=p.center[2]+p.u[2]*u+p.v[2]*v;
+      for(let k=0;k<4;k++){
+        a[i*4+k]=m[k]*x+m[k+4]*y+m[k+8]*z+m[k+12];
+        if(!Number.isFinite(a[i*4+k]))return -1;
+      }
+    }
+    // The caller has converted GL clip depth to 0..w. Test both ends,
+    // including reversed depth. Expand slightly for f32 boundary error.
+    for(let side=0;side<6;side++){
+      let out=0,prev=4*(n-1);
+      const axis=side>>1,sign=side%2?1:-1;
+      const scale=side===5?2e-6:1.000002;
+      for(let i=0;i<n*4;i+=4){
+        const d=scale*a[i+3]+sign*a[i+axis];
+        const e=scale*a[prev+3]+sign*a[prev+axis];
+        if((d<0)!==(e<0)){
+          const f=e/(e-d);
+          for(let j=0;j<4;j++)b[out++]=a[prev+j]+f*(a[i+j]-a[prev+j]);
+        }
+        if(d>=0)for(let j=0;j<4;j++)b[out++]=a[i+j];
+        prev=i;
+      }
+      if(!out)return 0;
+      const tmp=a;a=b;b=tmp;n=out/4;
+    }
+    let left=1,right=-1,top=1,bottom=-1,area=0;
+    for(let i=0;i<n*4;i+=4){
+      const w=a[i+3],j=(i+4)%(n*4);
+      if(w<=1e-6)return -1;
+      const x=a[i]/w,y=-a[i+1]/w;
+      area+=(y*a[j]+x*a[j+1])/a[j+3];
+      left=Math.min(left,x);right=Math.max(right,x);
+      top=Math.min(top,y);bottom=Math.max(bottom,y);
+    }
+    rect[0]=left;rect[1]=top;rect[2]=right;rect[3]=bottom;
+    return Number.isFinite(area)?Math.abs(area):-1;
+  };
+}
+
 function createPropViews(device,layoutCode,baseBytes,profile) {
   const {glossy,propShadows:shadows,water,volume,singlePlane,supportOffset}=profile;
   let supportMap,supportFrames=0;
@@ -2628,19 +2727,22 @@ function createPropViews(device,layoutCode,baseBytes,profile) {
     return Math.fround(w*h+h*d+w*d)||0;
   }
   let kept=0;
-  function begin(eye,index,sun) {
+  const footprintOf=mirrorFootprint(),rect=new Float64Array(4),crop=new Int32Array(4);
+  let planes,bufferPanels,initialIndex,cropped=false;
+  function begin(eye,index,sun,receivers,panels) {
+    planes=receivers;bufferPanels=panels;
     wetDraws=kept=0;
     words.set(eye??[0,0,0]);
     // eye.w is zero without reflections, negative for the grid alone
     // and a one-based panel index only when a mirror view is available.
-    words[3]=eye?(volume && index<0?-1:index+1):0;
+    initialIndex=words[3]=eye?(volume && index<0?-1:index+1):0;
     cast=shadows && sun;
     draws=vertices=0;
     rebuild=false;
     shadowDraws=shadowVertices=0;
   }
   function collect(cmd,object,geometry,world,rgba,under) {
-    if((!words[3] && !cast) || !cmd.count || cmd.count>maxVertices || !object ||
+    if((!initialIndex && !cast) || !cmd.count || cmd.count>maxVertices || !object ||
         !standardMesh(object) || object.material.transparent || object.material.transmission ||
         cmd.instanceCount!=null || !geometry || object.geometry.isInstancedBufferGeometry)return;
     // Wet draws decide whether the refracted image is complete during
@@ -2734,9 +2836,29 @@ function createPropViews(device,layoutCode,baseBytes,profile) {
     }
     return baseChanged;
   }
-  function encode(encoder,buffer,relight,daylight,complete,projection,spareBytes) {
+  function encode(encoder,buffer,relight,daylight,complete,projection,spareBytes,sunGain) {
     const membershipChanged=selectProps();
-    if(!draws)words[3]=0;
+    words[3]=draws?initialIndex:0;
+    cropped=false;
+    if(!water && words[3]>0 && projection && (projection[3] || projection[7] || projection[11])){
+      let best=0;
+      words[3]=volume?-1:0;
+      for(let i=0;i<planes.length;i++){
+        if(!planes[i])continue;
+        const score=footprintOf(planes[i],projection,rect);
+        if(score<0){words[3]=initialIndex;cropped=false;break;}
+        if(score<=best)continue;
+        best=score;words[3]=i+1;
+        // Three six-texel filters plus trilinear sampling fit in 32
+        // source texels. Perturbed tile sightlines need the full atlas.
+        cropped=singlePlane || bufferPanels[i*32+47]<2;
+        const pad=singlePlane?32:10;
+        for(let k=0;k<2;k++){
+          crop[k]=Math.max(0,Math.floor(size*(0.5+0.5*MIRROR_SCALE*rect[k]))-pad);
+          crop[k+2]=Math.min(size,Math.ceil(size*(0.5+0.5*MIRROR_SCALE*rect[k+2]))+pad)-crop[k];
+        }
+      }
+    }
     const perspective=words[3] && projection && (projection[3] || projection[7] || projection[11]);
     if(singlePlane && !perspective)words[3]=0;
     if(perspective)words.set(projection,4);
@@ -2755,8 +2877,8 @@ function createPropViews(device,layoutCode,baseBytes,profile) {
     rebuild ||= !wasCasting || daylight || lastCount!==draws;
     const redraw=casting && (changed || rebuild);
     const active=volume && Boolean(perspective);
-    const baseChanged=membershipChanged || daylight || !volumeValid || lastCount!==draws;
-    const fill=active && (sceneChanged || !volumeValid || daylight);
+    const baseChanged=membershipChanged || daylight || sunGain || !volumeValid || lastCount!==draws;
+    const fill=active && (sceneChanged || !volumeValid || daylight || sunGain);
     // Publish projection changes that enable or disable grid sampling
     // even when there is no mirror or directional light to redraw.
     const footprint=supportMap && (daylight || changed || lastCount!==draws);
@@ -2840,6 +2962,7 @@ function createPropViews(device,layoutCode,baseBytes,profile) {
       view:under?wet:texture,loadOp:'clear',clearValue:[0,0,0,0],storeOp:'store'}],
       depthStencilAttachment:{view:depth,depthLoadOp:'clear',depthClearValue:1,depthStoreOp:'discard'}});
     if(voxel)pass.setViewport(0,0,vx,vz,0,1);
+    if(mode==='mirror' && cropped)pass.setScissorRect(...crop);
     for(let i=0;i<draws;i++){
       const r=rows[i];
       if(dynamic!==undefined && r.dynamic!==dynamic)continue;
@@ -4039,6 +4162,21 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
   let buffer, pipeline, group, module, beamPipeline, beamGroup, areaPipeline, areaGroup;
   let resolvePipeline,resolveGroup;
   let samples=0, dirty=true, lampDirty=false, frames=0, uploads=0, beamUpdates=0;
+  let gainDirty=false,sunGainDirty=false,columnsDirty=true;
+  // Compare with the power at the last bake, never the last frame.
+  // A source crossing zero, changing tint or leaving the supported
+  // numerical range gets a fresh response.
+  const sunBase=new Float64Array(4),lampBase=new Float64Array(4);
+  function gain(base,light){
+    if(!light || !base[3])return 0;
+    for(let i=0;i<3;i++)if(light.color[i]!==base[i])return 0;
+    const ratio=light.intensity/base[3];
+    return ratio>=1e-4 && ratio<=1e4?Math.fround(ratio):0;
+  }
+  function anchor(base,light){
+    if(light)base.set(light.color);
+    base[3]=light?.intensity??0;
+  }
   let poolBaked=false;
   let count=0, previous=new Float32Array(WORDS), next=new Float32Array(WORDS);
   const ids=new Map(), cache=new WeakMap();
@@ -4168,7 +4306,9 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
     }
     return picked.sort((a,b)=>a.order-b.order);
   }
+  const reflectors=[];
   function update(meshes,lights,eye,point,time,roomPanels,background,matrix,environment) {
+    reflectors.length=0;
     poolBaked=false;
     if(water || panorama)updateExterior(background,matrix,environment);
     waterDrawn=false;
@@ -4181,7 +4321,7 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
     panelWeight=0;
     const lo=[Infinity,Infinity,Infinity],hi=[-Infinity,-Infinity,-Infinity];
     let glass=0, mirrorId=-1, largest=0, used=0, waterId=-1, waterArea=0, surface=null;
-    let emitted=0;
+    let emitted=0,independentSky=false;
     for(const {source,o,group,trans} of receivers(meshes,roomPanels)){
       const {faces}=group;
       const m=o.material,g=o.geometry;
@@ -4189,7 +4329,10 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
       if(glossy && eye && faces.length===1 && m.roughness<0.4 && !m.transparent && !trans &&
          (!singlePlane || polishedPlane(m))){
         const p=faces[0], area=p.w*p.h;
-        if(area>largest && dot(sub(eye,p.center),p.n)>0.0001){mirrorId=count;largest=area;}
+        if(dot(sub(eye,p.center),p.n)>0.0001){
+          reflectors[count]=p;
+          if(area>largest){mirrorId=count;largest=area;}
+        }
       }
       if(trans>0)glass++;
       if(water && faces.length===1 && waterMaterial(o) && faces[0].n[1]>0.9999){
@@ -4216,6 +4359,7 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
       }
       const albedo=color(m.color,trans>0?1:m.isMeshBasicMaterial?0:1-(m.metalness??0));
       const em=m.isMeshBasicMaterial?color(m.color):color(m.emissive,m.emissiveIntensity);
+      if(em.some(v=>v!==0))independentSky=true;
       const radiance=areaSource(m)?Math.max(0,...em):0;
       const head=32+32*count;
       for(const p of faces){
@@ -4305,8 +4449,10 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
         if(!lamp || (l.type==='spot' && lamp.type!=='spot') ||
            (l.type===lamp.type && l.intensity>lamp.intensity))lamp=l;
       }
-      if(l.type==='ambient'||l.type==='hemisphere')
+      if(l.type==='ambient'||l.type==='hemisphere'){
+        independentSky=true;
         for(let i=0;i<3;i++)next[12+i]+=l.color[i]*l.intensity/Math.PI;
+      }
     }
     if(count){
       const extent=Math.max(...sub(hi,lo));
@@ -4332,12 +4478,29 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
       }
       if(!next.every(Number.isFinite)){next.fill(0);optics.fill(0);count=0;ids.clear();}
     }
+    hasEmission=!singlePlane && count>0 && emitted>0;
+    const dry=count && !singlePlane && !water;
+    const sunSource=dry && !independentSky && !skyRecord && sun && Math.hypot(...sun.direction)>0 ? sun:null;
+    // The lamp cell also contains panel flux in area-lit rooms.
+    const beamSource=dry && !hasEmission?lamp:null;
+    const daylight=gain(sunBase,sunSource),beam=gain(lampBase,beamSource);
+    columnsDirty ||= dirty;
     for(let i=0;i<WORDS;i++){
       if(i===1 || i===15 || previous[i]===next[i])continue;
+      if((i>=8 && i<=10 || i>=12 && i<=14) && daylight){sunGainDirty=gainDirty=true;continue;}
+      if(i>=20 && i<=22 && beam){gainDirty=true;continue;}
       if(i===7 || (i>=16&&i<28))lampDirty=true;
-      else dirty=true;
+      else{
+        dirty=true;
+        if(i<8 || i===11 || i>=28)columnsDirty=true;
+      }
     }
-    hasEmission=!singlePlane && count>0 && emitted>0;
+    if(Boolean(sunBase[3])!==Boolean(sunSource) || (sunSource && !daylight))dirty=true;
+    if(Boolean(lampBase[3])!==Boolean(beamSource) || (beamSource && !beam))lampDirty=true;
+    if(dirty)anchor(sunBase,sunSource);
+    if(dirty || lampDirty)anchor(lampBase,beamSource);
+    chartData[11]=dirty?1:daylight||1;
+    chartData[19]=dirty||lampDirty?1:beam||1;
     if(dirty){
       samples=0;
       layoutCharts(lo,hi);
@@ -4356,7 +4519,7 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
     budget=singlePlane || !next[3]?0:count<=10?768:count<=16?384:128;
     patchCount=point && !singlePlane?pointPatches(next,count,point,patches):0;
     waterLevel=count && waterId>=0 && waterId===mirrorId && eye?.[1]>next[33+32*waterId]?next[33+32*waterId]:null;
-    mirror?.begin(count?eye:null,mirrorId,Boolean(next[8] || next[9] || next[10]));
+    mirror?.begin(count?eye:null,mirrorId,Boolean(next[8] || next[9] || next[10]),reflectors,next);
     [previous,next]=[next,previous];
   }
 
@@ -4422,7 +4585,7 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
     const view=water && waterLevel==null?null:projection;
     if(waveGrid && (spareBytes<WAVE_BYTES || !optics[0]))dropWaves();
     const available=spareBytes-(waveGrid?WAVE_BYTES:0);
-    optics[2]=mirror?.encode(encoder,buffer,relight,dirty,boxes[1]===0,view,available)?1:0;
+    optics[2]=mirror?.encode(encoder,buffer,relight||gainDirty,dirty,boxes[1]===0,view,available,sunGainDirty)?1:0;
     const wavesChanged=dirty || optics[1]!==uploaded[1] || optics[0]!==uploaded[0];
     if(!optics.every((v,i)=>v===uploaded[i])){
       device.queue.writeBuffer(buffer,BYTES,optics);
@@ -4494,7 +4657,7 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
     // Opaque and transparent submissions share a scene update. Refracted
     // tiles must see the very same lighting as the exposed ones. Keep
     // collecting and publishing per-pass geometry and camera changes.
-    if(!relight && (poolBaked || samples>=budget || !count)){encodeViews(encoder,false,projection,spareBytes);return;}
+    if(!relight && !gainDirty && (poolBaked || samples>=budget || !count)){encodeViews(encoder,false,projection,spareBytes);return;}
     const accumulate=samples<budget;
     previous[1]=accumulate?samples:-1;
     previous[15]=Number(relight)+(hasEmission?2:0);
@@ -4504,10 +4667,11 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
     for(const i of pending)device.queue.writeBuffer(buffer,IMAGE_OFFSET+i*MAP_BYTES,slots[i].pixels);
     pending.clear();
     // Continuation only changes the sample cursor and the lamp flag.
-    device.queue.writeBuffer(buffer,0,previous,0,dirty?32+count*32:lampDirty?28:16);
+    device.queue.writeBuffer(buffer,0,previous,0,dirty?32+count*32:lampDirty||gainDirty?28:16);
     if(dirty && activeTexels)device.queue.writeBuffer(buffer,chartOffset,chartData,0,chartHeader+4*capacity+activeTexels/64);
+    else if(gainDirty || lampDirty)device.queue.writeBuffer(buffer,chartOffset,chartData,0,chartHeader);
     uploads++;
-    if(budget){
+    if(budget && (relight || accumulate)){
       if(!pipeline){
         module=device.createShaderModule({label:'F3D room transport',code:layoutCode+bake});
         pipeline=device.createComputePipeline({label:'F3D diffuse surface transport',layout:'auto',
@@ -4515,7 +4679,7 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
         group=device.createBindGroup({layout:pipeline.getBindGroupLayout(0),entries:[{binding:0,resource:{buffer}}]});
       }
       const pass=encoder.beginComputePass({label:'F3D surface light bake'});
-      if(dirty && (previous[11]>0 || (optics[0]>0 && previous[5]>0))){
+      if(columnsDirty && (previous[11]>0 || (optics[0]>0 && previous[5]>0))){
         if(!sunPipeline){
           sunPipeline=device.createComputePipeline({label:'F3D window illumination',layout:'auto',compute:{module,entryPoint:'sun_main'}});
           sunGroup=device.createBindGroup({layout:sunPipeline.getBindGroupLayout(0),entries:[{binding:0,resource:{buffer}}]});
@@ -4562,7 +4726,7 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
       frames++;
     }
     encodeViews(encoder,relight,projection,spareBytes);
-    dirty=lampDirty=false;
+    columnsDirty=sunGainDirty=gainDirty=dirty=lampDirty=false;
   }
   return {
     update, encode, glazing, water, singlePlane, fixtureClearance, waterPlane:water?waterPlane:null, contactWater,
