@@ -1,12 +1,85 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {createSurfaceLight,createFixtureCapture,selectFixtures,isRoomProp,roomCandidate} from './gpu_surface_light.mjs';
+import {createSurfaceLight,createFixtureCapture,createStudioFootprint,selectFixtures,isRoomProp,roomCandidate} from './gpu_surface_light.mjs';
 import {createThreePassInstances} from './three_pass_instances.mjs';
 import {createGpuBufferGeometry,createGpuInstanceAttributes,bufferGeometrySnapshot,instanceAttributesSnapshot} from './gpu_buffer_geometry.mjs';
 import {geometryDevice} from './fixtures/gpu_geometry_device.mjs';
 import {captureThreeMaterialState} from './three_material_snapshot.mjs';
 import * as THREE from '../../upstream/three.js/build/three.core.js';
+
+test('studio support follows interleaved uploads and the view without mutating source bounds',()=>{
+  const geometry=new THREE.BufferGeometry(), material=new THREE.MeshStandardMaterial();
+  const data=new THREE.InterleavedBuffer(new Float32Array([
+    300,-1,-1,-1,400, 300,1,-1,-1,400, 300,-1,1,1,400, 300,1,1,1,400,
+    300,1,-3,1,400,
+  ]),5);
+  geometry.setAttribute('position',new THREE.InterleavedBufferAttribute(data,3,1));
+  geometry.setIndex([0,1,2,1,2,3]);
+  const device=geometryDevice(), gpu=createGpuBufferGeometry(device,geometry);
+  const object=new THREE.Mesh(geometry,material);
+  const draws=[{object,material,get studioShape(){return bufferGeometrySnapshot(gpu,device);}}];
+  const camera=new THREE.PerspectiveCamera(45,1,.1,100);
+  camera.position.set(0,1,5);camera.updateMatrixWorld();
+  const capture=createStudioFootprint();
+  const start=capture(draws,camera);
+  const other=new THREE.Mesh(geometry,material);
+  const pair=[...draws,{object:other,studioShape:draws[0].studioShape,material}];
+  assert.equal(capture(pair,camera),null);
+  new THREE.Group().add(object,other);
+  assert.deepEqual(capture(pair,camera),start);
+  assert.deepEqual([...start.slice(0,3)],[0,-2,-5]);
+  assert.equal(start[7],2);assert.equal(start[11],1);
+  assert.equal(geometry.boundingBox,null);
+  geometry.index.array[5]=4;geometry.index.needsUpdate=true;gpu.update();
+  assert.equal(capture(draws,camera)[1],-4);
+  geometry.index.array[5]=3;geometry.index.needsUpdate=true;gpu.update();
+  // A tilted mesh does not fill the corners of its bounding box.
+  object.rotation.x=Math.PI/6;object.updateMatrixWorld();
+  const tilted=capture(draws,camera);
+  // Divide height by view depth to cancel the footprint radius.
+  assert.ok(Math.abs(tilted[7]*5/-tilted[2]-(Math.sqrt(3)-1))<1e-5);
+  object.rotation.x=0;object.updateMatrixWorld();
+  data.array[2]=-2;
+  data.addUpdateRange(6,1);data.needsUpdate=true;gpu.update();
+  assert.deepEqual(capture(draws,camera),start);
+  data.needsUpdate=true;gpu.update();
+  assert.equal(capture(draws,camera)[1],-3);
+  object.position.set(2,1,0);object.scale.set(-1,1,1);object.updateMatrixWorld();
+  assert.deepEqual([...capture(draws,camera).slice(0,3)],[2,-2,-5]);
+  camera.position.y=-3;camera.updateMatrixWorld();
+  assert.equal(capture(draws,camera),null);
+  camera.position.y=1;camera.updateMatrixWorld();
+  material.transparent=true;
+  assert.equal(capture(draws,camera),null);
+  material.transparent=false;geometry.setDrawRange(0,3);
+  assert.equal(capture(draws,camera),null);
+  gpu.dispose();
+});
+
+test('rotating Studio support matches all submitted vertices across complete and partial blocks',()=>{
+  const mesh=new THREE.TorusKnotGeometry(.8,.2,32,7);
+  for(const geometry of [mesh,mesh.toNonIndexed()]){
+    const device=geometryDevice(),gpu=createGpuBufferGeometry(device,geometry);
+    try{
+      const g=bufferGeometrySnapshot(gpu,device),p=geometry.attributes.position;
+      let previous;
+      for(let i=0;i<24;i++){
+        const axis=new THREE.Vector3(Math.sin(i*.7),Math.cos(i*.4),Math.sin(i*1.1)).normalize();
+        const box=g.positionBounds(axis.x,axis.y,axis.z,previous);
+        const ref=new THREE.Vector3();
+        let lo=Infinity,hi=-Infinity;
+        for(let j=0;j<g.drawRange.count;j++){
+          const h=ref.fromBufferAttribute(p,geometry.index?.getX(j)??j).dot(axis);
+          lo=Math.min(lo,h);hi=Math.max(hi,h);
+        }
+        assert.equal(box.bottom,lo);assert.equal(box.top,hi);
+        if(previous)assert.equal(box.boxes,previous.boxes);
+        previous=box;
+      }
+    }finally{gpu.dispose();}
+  }
+});
 
 function interior(T){
   const floor=new T.Mesh(new T.PlaneGeometry(6,6),new T.MeshStandardMaterial({roughness:0.1}));

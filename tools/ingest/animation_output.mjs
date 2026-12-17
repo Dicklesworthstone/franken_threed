@@ -332,6 +332,84 @@ fn contact_gather(p:vec2i,z:f32) -> vec3f {
   // Return some intercepted radiance in the neighbour's hue.
   return vec3f(blocked)-0.58*returned;
 }
+// Intersect the camera ray with the support plane. Only clear samples ever
+// get a sweep. Reflections borrow visible linear HDR color before lens flare.
+fn studio_sweep(p:vec2i,color:vec3f) -> vec3f {
+  let extent=vec2f(textureDimensions(contact_z));
+  let scale=vec2f(info.lens.x,-abs(info.contact.x));
+  let origin=0.5+info.lens.yz;
+  let ray=vec3f(((vec2f(p)+0.5)/extent-origin)/scale,-1.0);
+  let c=info.surface[0].xyz;
+  let up=info.surface[1].xyz;
+  let x=info.surface[2].xyz;
+  let z=cross(x,up);
+  let slope=-dot(up,ray);
+  let elevation=-dot(c,up);
+  let screen=ray*(-c.z)-c;
+  let offset=screen/max(1.0,info.surface[1].w);
+  let glow=offset.xy-vec2f(-0.36,0.38);
+  let halo=exp2(-2.4*dot(glow,glow));
+  let neutral=vec3f(0.010,0.013,0.019);
+  let wall=color*(0.48+halo*0.95)+neutral*(0.26+halo);
+  if(slope<=0.0){return wall;}
+  let t=elevation/slope;
+  let delta=ray*t-c;
+  let uv=vec2f(dot(delta,x),dot(delta,z));
+  let d2=dot(uv,uv);
+  if(d2>=64.0){return wall;}
+  let aspect=info.surface[2].w;
+  let local=uv*vec2f(1.0/aspect,aspect);
+  let soft=local-vec2f(0.4,-0.24);
+  let key=uv+vec2f(1.1,-0.4);
+  let radiance=color+neutral;
+  let sweep=mix(wall,radiance*(0.78+1.3*exp2(-0.17*dot(key,key))),1.0-smoothstep(4.0,64.0,d2));
+  let r2=dot(local,local);
+  let shade=(1.0-0.74*exp2(-0.89*dot(soft,soft)))*(1.0-0.86*exp2(-2.6*r2))*(1.0-0.77*exp2(-12.0*r2));
+  let floor_rgb=sweep*shade;
+  if(d2>12.0){return floor_rgb;}
+  // The near surface can hide the underside. Limit the parallax correction
+  // to the footprint instead of cutting a hole in the reflection there.
+  let reflected=reflect(ray,up);
+  if(reflected.z>=-0.12){return floor_rgb;}
+  let span=(-c.z-t)/(-reflected.z);
+  if(span < -1.35){return floor_rgb;}
+  let first=t*ray+span*reflected;
+  let projected=origin+scale*first.xy/(-first.z);
+  let depth=textureLoad(contact_z,vec2i(clamp(projected*extent,vec2f(0),extent-1.0)),0);
+  var reach=span;
+  if(depth>0.0&&depth<1.0){
+    let inverse=select(1.0-depth,depth,info.contact.x<0.0)+info.contact.y;
+    let surface=(info.surface[0].w/inverse-t)/(-reflected.z);
+    reach=mix(span,surface,0.55*smoothstep(0.0,0.7,surface)*(1.0-smoothstep(1.0,1.5,abs(surface-span))));
+  }
+  let hit=t*ray+reach*reflected;
+  if(hit.z>=0.0){return floor_rgb;}
+  let sample_px=(origin+scale*hit.xy/(-hit.z))*extent;
+  let height=max(0.0,reach*slope);
+  let fade=(1.0-smoothstep(2.0,12.0,d2))*smoothstep(-1.25,0.0,span);
+  let strength=0.26*exp2(-height*4.6);
+  let blur=0.85+extent.y*abs(scale.y)*min(0.19,0.16*height)/(-hit.z);
+  var mirror=vec3f(0);
+  var tap=vec2f(0.0,1.0);
+  for(var i=0;i<8;i++){
+    let q=vec2i(sample_px+tap*(blur*sqrt((f32(i)+0.5)/8.0)));
+    if(all(q>=vec2i(0))&&all(q<vec2i(extent))){
+      let d=textureLoad(contact_z,q,0);
+      if(d>0.0&&d<1.0){
+        let rgb=textureLoad(source,q,0).rgb;
+        // Reuse the reflection cone for contact. Suppress light only
+        // where the donor is close in 3D, even on thin feet and ledges.
+        let donor_depth=info.surface[0].w/(select(1.0-d,d,info.contact.x<0.0)+info.contact.y);
+        let donor_ray=vec3f(((vec2f(q)+0.5)/extent-origin)/scale,-1.0);
+        let gap=donor_ray*donor_depth-ray*t;
+        let contact=1.0/(1.0+42.0*dot(gap,gap));
+        mirror+=mix(strength*(min(rgb,3.0*radiance+0.2)-floor_rgb),-0.78*floor_rgb,contact);
+      }
+    }
+    tap=mat2x2f(-0.73737,0.67549,-0.67549,-0.73737)*tap;
+  }
+  return floor_rgb+mirror*(fade/8.0);
+}
 fn contact_light(p:vec2i,color:vec3f,alpha:f32) -> vec3f {
   if(info.contact.x==0.0){return color;}
   let z=textureLoad(contact_z,p,0);
@@ -340,7 +418,7 @@ fn contact_light(p:vec2i,color:vec3f,alpha:f32) -> vec3f {
   if(info.contact.w>0.0){
     let uv=(vec2f(p)+0.5)/vec2f(textureDimensions(contact_z));
     let ray=(uv-0.5-info.lens.yz)/vec2f(info.lens.x,-abs(info.contact.x));
-    let pool=info.water*vec3f(ray,-1.0);
+    let pool=info.surface*vec3f(ray,-1.0);
     if(pool.w>inv && all(abs(pool.xy)<=vec2f(pool.z))){valid=false;}
   }
   var blocked=vec3f(0);
@@ -351,6 +429,19 @@ fn contact_light(p:vec2i,color:vec3f,alpha:f32) -> vec3f {
   let value=vec4f(blocked,select(-1.0,inv,valid));
   let dx=dpdxFine(value);
   let dy=dpdyFine(value);
+  if(info.contact.w<0.0 && alpha>=0.999){
+    let clear_z=select(1.0,0.0,info.contact.x<0.0);
+    ${samples===4 ? `// The HDR resolve has already averaged the object and the clear.
+    // Replace only the uncovered fraction before sharpening or tone mapping.
+    let depths=vec4f(z,textureLoad(contact_z,p,1),textureLoad(contact_z,p,2),textureLoad(contact_z,p,3));
+    let uncovered=dot(vec4f(0.25),select(vec4f(0),vec4f(1),depths==vec4f(clear_z)));
+    if(uncovered>0.0){
+      let bg=info.sweep_clear.rgb;
+      let floor_color=studio_sweep(p,bg);
+      if(uncovered==1.0){return floor_color;}
+      return max(vec3f(0),textureLoad(source,p,0).rgb+uncovered*(floor_color-bg));
+    }` : `if(z==clear_z){return studio_sweep(p,color);}`}
+  }
   if(!valid){return color;}
   let gap=vec2f(dx.w,dy.w)*(abs(info.contact.x)*f32(textureDimensions(contact_z).y)/max(inv,1e-7));
   let blend=0.83*(1.0-smoothstep(vec2f(1.0),vec2f(5.0),abs(gap)));
@@ -535,7 +626,8 @@ fn f3d_sdr_shoulder(input_rgb: vec3f) -> vec3f {
         "output_alpha: u32 }",
         "output_alpha: u32" + (outputColorMatrix ? ", output_matrix: mat3x3<f32>" : "") +
           (contactSamples || sensorGlare ? ", contact: vec4f, lens: vec4f" : "") +
-          (contactSamples ? ", water: mat3x4f" : "") + " }",
+          (contactSamples ? ", surface: mat3x4f" : "") +
+          (contactSamples === 4 ? ", sweep_clear: vec4f" : "") + " }",
       )
       .replace("// OUTPUT_GAMUT", outputColorMatrix ? "color=info.output_matrix*color;" : "")
       .replace("// OUTPUT_TRANSFER", transferChunk)
@@ -603,7 +695,7 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
     fail("OPTIONS", "localExposure must be boolean");
   const outputColorMatrix = animationOutputColorMatrix(options.outputColorMatrix);
   const contactOffset = outputColorMatrix ? 64 : 16;
-  const parameterBytes = contactOffset + (contactSamples ? 80 : glareAtlas ? 32 : 0);
+  const parameterBytes = contactOffset + (contactSamples === 4 ? 96 : contactSamples ? 80 : glareAtlas ? 32 : 0);
   if (options.sourceOutput !== undefined && typeof options.sourceOutput !== 'boolean')
     fail("OPTIONS", "sourceOutput must be boolean");
   if (
@@ -852,7 +944,7 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
         object(frame, "output frame");
         for (const key of Object.keys(frame))
           if (
-            !["source", "target", "toneMapping", "exposure", "inputAlpha", "outputAlpha", "timestamp", "autoExposureBuffer", "localExposureView", "localExposureSampler", "contactDepth", "contactProjection", "contactWater"].includes(
+            !["source", "target", "toneMapping", "exposure", "inputAlpha", "outputAlpha", "timestamp", "autoExposureBuffer", "localExposureView", "localExposureSampler", "contactDepth", "contactProjection", "contactWater", "contactGround"].includes(
               key,
             )
           )
@@ -903,12 +995,15 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
               if(!Number.isFinite(Math.fround(lens))) fail("OPTIONS","Invalid contact lens");
               data.setFloat32(contactOffset+16+i*4,lens,true);
             }
-            const water=frame.contactWater;
-            if(contactSamples && water && projection[2]>0){
-              if(!(water instanceof Float32Array && water.length===12 && water.every(Number.isFinite)))
-                fail("OPTIONS","Invalid water contact projection");
-              data.setFloat32(contactOffset+12,1,true);
-              for(let i=0;i<12;i++)data.setFloat32(contactOffset+32+i*4,water[i],true);
+            // Water and a plain studio clear share the plane payload.
+            // Only a multisampled sweep also needs the clear color.
+            const surface=frame.contactWater??frame.contactGround;
+            if(contactSamples && surface && projection[2]>0){
+              if(!(surface instanceof Float32Array && surface.length===(frame.contactWater?12:16) && surface.every(Number.isFinite)))
+                fail("OPTIONS","Invalid surface contact projection");
+              data.setFloat32(contactOffset+12,frame.contactWater?1:-1,true);
+              const n=contactSamples===4?surface.length:12;
+              for(let i=0;i<n;i++)data.setFloat32(contactOffset+32+i*4,surface[i],true);
             }
           }
         }

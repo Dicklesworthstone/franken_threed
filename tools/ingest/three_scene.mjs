@@ -224,6 +224,7 @@ export async function createGpuThreeScene(device,scene,{
   // Keep ordinary source-scene packages independent of this optional module.
   const hashedAlphaEnabled=renderOptions.visualQuality?.hashedAlpha===true;
   const surfaceLight=renderOptions.visualQuality?.surfaceLight;
+  const studioFootprint=renderOptions.visualQuality?.studioFootprint;
   const roomLighting=surfaceLight && !surfaceLight.singlePlane;
   const assetAo=renderOptions.visualQuality?.forwardStudio===true && !roomLighting && !renderOptions.mrtGbuffer;
   if(assetAo)renderOptions={...renderOptions,visualQuality:{...renderOptions.visualQuality,dracoOcclusion}};
@@ -3202,6 +3203,7 @@ export async function createGpuThreeScene(device,scene,{
           const gpu=geometries.get(item.geometry);
           if(!updated.has(gpu)){gpu.update({maxAdditionalBytes:Math.max(0,maxGeometryBytes-geometryBytes())});updated.add(gpu);}
           shape=bufferGeometrySnapshot(gpu,device);
+          if(studioFootprint&&!item.shadowPass&&opaque.length<=64)item.studioShape=shape;
         }
         const instanceSource=item.bindings[0].instanceSource;
         if(instanceSource){
@@ -3809,6 +3811,10 @@ export async function createGpuThreeScene(device,scene,{
           continuousLaw:frameContinuousLaw,
           panelLighting:surfaceLight?.panelLighting,
           contactWater:surfaceLight?.contactWater?.(camera),
+          contactGround:studioFootprint&&phase==='all'&&!transparentItems.length&&!backgroundOwner&&!fogFrame&&!passOverride&&
+            !clippingFrame?.planes.length&&!arrayViews&&clearPolicy.clearColor?.[3]===1&&
+            clearPolicy.loadOp!=='load'&&clearPolicy.depthLoadOp!=='load'
+            ? studioFootprint(opaque,camera,clearPolicy.clearColor) : null,
           synthesizedShadowProbe,
           csm3Shadow,
           probeGiScene,

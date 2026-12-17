@@ -3112,6 +3112,70 @@ export function isRoomProp(o){
     !o.geometry.isInstancedBufferGeometry;
 }
 
+// A compact object on an opaque clear can receive a virtual studio sweep in
+// the output pass. Work from the draws that survived projection. Never call
+// computeBoundingBox on a borrowed geometry or visit the scene a second time.
+export function createStudioFootprint(){
+  const bounds=new WeakMap();
+  return function footprint(draws,camera,clear=[0,0,0,1]){
+    if(!draws.length || draws.length>64 || !camera.isPerspectiveCamera || camera.isArrayCamera)return null;
+    let x0=Infinity,y0=Infinity,z0=Infinity,x1=-Infinity,y1=-Infinity,z1=-Infinity;
+    let vertices=0,corners=0,lit=false,assembly=null;
+    for(const {object,studioShape:g,material:m,group} of draws){
+      if(!g?.positionBounds || group || !isRoomProp(object) || m.alphaHash || !m.depthWrite || !m.depthTest || !m.colorWrite)return null;
+      // Multiple mesh parts may share a glTF root. Independent subjects
+      // must not cast one shadow into the empty space between them.
+      if(draws.length>1){
+        let root=object,depth=0;
+        while(root.parent&&!root.parent.isScene){
+          if(++depth>32)return null;
+          root=root.parent;
+        }
+        if(assembly&&root!==assembly)return null;
+        assembly=root;
+      }
+      lit ||= m.isMeshStandardMaterial || m.isMeshPhongMaterial || m.isMeshLambertMaterial;
+      const count=g.indexBuffer?g.indexCount:g.vertexCount;
+      if(g.primaryRevision===undefined || g.drawRange.first || g.drawRange.count!==count || count%3)return null;
+      vertices+=g.vertexCount;corners+=count;
+      if(vertices>300000 || corners>1800000)return null;
+      const e=object.matrixWorld.elements,layout=g.signature;
+      // Translation and yaw leave the local up row unchanged. Invalidate
+      // on tilt or accepted GPU writes, including edits to just the indices.
+      let b=bounds.get(object);
+      if(b && (b.vertex!==g.vertexBuffers[0] || b.index!==g.indexBuffer || b.layout!==layout ||
+          b.count!==count || b.vertices!==g.vertexCount ||
+          b.primaryRevision!==g.primaryRevision || b.indexRevision!==g.indexRevision))b=null;
+      if(!b || b.upX!==e[1] || b.upY!==e[5] || b.upZ!==e[9]){
+        const box=g.positionBounds(e[1],e[5],e[9],b);
+        if(!box)return null;
+        b={...box,vertex:g.vertexBuffers[0],index:g.indexBuffer,layout,count,vertices:g.vertexCount,
+          primaryRevision:g.primaryRevision,indexRevision:g.indexRevision};
+        bounds.set(object,b);
+      }
+      const x=e[0]*b.x+e[4]*b.y+e[8]*b.z+e[12],dx=Math.abs(e[0])*b.dx+Math.abs(e[4])*b.dy+Math.abs(e[8])*b.dz;
+      const z=e[2]*b.x+e[6]*b.y+e[10]*b.z+e[14],dz=Math.abs(e[2])*b.dx+Math.abs(e[6])*b.dy+Math.abs(e[10])*b.dz;
+      // A broad horizontal slab or plane supplies its own ground.
+      if(b.top-b.bottom<.12*Math.max(dx,dz) && Math.min(dx,dz)>.2*Math.max(dx,dz))return null;
+      x0=Math.min(x0,x-dx);x1=Math.max(x1,x+dx);
+      y0=Math.min(y0,b.bottom+e[13]);y1=Math.max(y1,b.top+e[13]);
+      z0=Math.min(z0,z-dz);z1=Math.max(z1,z+dz);
+    }
+    const rx=(x1-x0)*.5,rz=(z1-z0)*.5,h=y1-y0,r=Math.sqrt(rx*rz);
+    if(!lit || !(r>0 && h>.4*r && h<12*r && rx<5*rz && rz<5*rx))return null;
+    const e=camera.matrixWorld.elements,x=(x0+x1)*.5-e[12],y=y0-e[13],z=(z0+z1)*.5-e[14];
+    const depth=-(e[8]*x+e[9]*y+e[10]*z);
+    if(!(camera.near>0 && camera.far>camera.near) || Math.abs(e[1]*e[1]+e[5]*e[5]+e[9]*e[9]-1)>.001)return null;
+    if(!(depth>1.25*r && -y>.08*r && -y<depth*.92 && depth<40*r))return null;
+    // Plane center in view space, world up and world X. Express distances
+    // in footprint radii so centimeter and meter assets look alike.
+    const rows=new Float32Array([(e[0]*x+e[1]*y+e[2]*z)/r,(e[4]*x+e[5]*y+e[6]*z)/r,-depth/r,
+      camera.near/(1-camera.near/camera.far)/r,e[1],e[5],e[9],h/r,e[0],e[4],e[8],rx/r,
+      clear[0],clear[1],clear[2],1]);
+    return rows.every(Number.isFinite)?rows:null;
+  };
+}
+
 // Finite light sources for the ordinary forward path. Use accepted geometry
 // bytes, not constructor parameters (which miss translate/scale and edits).
 // The cache owns no scene state. Recompute the world pose and power per view.

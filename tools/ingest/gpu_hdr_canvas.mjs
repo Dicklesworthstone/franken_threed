@@ -103,7 +103,7 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
   // stores premultiplied output after the transfer function.
   const transparent = target.alphaMode === 'premultiplied';
   const contactSamples = forwardExposure === true && !activePreset && hdr.depthFormat && !logarithmicDepthBuffer ? hdr.sampleCount : 0;
-  let contactActive = false, sensorGlare = false;
+  let contactActive = false, sensorGlare = false, studioSweep = false;
   if (target.alphaMode !== undefined && !['opaque', 'premultiplied'].includes(target.alphaMode))
     fail('OPTIONS', 'HDR canvas alpha mode must be opaque or premultiplied');
   const capturedOutput = capture(output, OUTPUT_KEYS, 'output');
@@ -282,7 +282,7 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
       get diagnostics() { return Object.freeze({scene: renderer?.diagnostics ?? null,
         hdr: offscreen?.diagnostics ?? null, outputSubmissions: finalOutput?.version ?? 0,
         outputBytes: finalOutput?.allocatedBytes ?? 0,
-        ...(forwardExposure ? {contactActive, sensorGlare,
+        ...(forwardExposure ? {contactActive, sensorGlare, studioSweep,
           autoExposureEnabled: Boolean(autoExposure && !autoExposure.disposed)} : {}),
         ...(activePreset ? {
           visualPreset: activePreset.name,
@@ -734,6 +734,8 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
                 cam.near > 0 && cam.far > cam.near && yScale > 0 && Number.isFinite(yScale) &&
                 !sceneFrame.scissor && !sceneFrame.viewport);
               contactActive = singleLens && Boolean(contactSamples);
+              studioSweep = contactActive && Boolean(renderMeta?.contactGround) && !renderMeta?.contactWater &&
+                lens[0]>0 && sceneFrame.loadOp!=='load' && sceneFrame.depthLoadOp!=='load';
               sensorGlare = singleLens && Boolean(autoExposure?.glareAtlas);
               const freezeAutoExposure = Boolean(activePreset && (idleState?.progressiveN ?? 0) > 0 && autoExposure?.frameCount > 0);
               let meteredView = false;
@@ -775,6 +777,7 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
               finalOutput.render({
                 source: presentSource,
                 ...(contactSamples ? {contactDepth: handles.depth, contactWater:renderMeta?.contactWater} : {}),
+                ...(studioSweep ? {contactGround: renderMeta.contactGround} : {}),
                 ...(contactActive || sensorGlare ? {contactProjection:
                   [yScale * ((input.frameReversedZ ?? reversedDepthBuffer) ? -0.5 : 0.5), cam.near / (cam.far - cam.near),
                     0.5*Math.abs(lens[0] ?? 0), -0.5*(lens[8] ?? 0), 0.5*(lens[9] ?? 0)]} : {}),

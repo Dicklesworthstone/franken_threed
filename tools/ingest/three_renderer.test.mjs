@@ -1437,6 +1437,41 @@ test('only the Studio display borrows a panorama for lighting and never writes s
   sky.dispose();mesh.geometry.dispose();mesh.material.dispose();
 });
 
+test('forward Studio only grounds opaque model views without an authored floor', async () => {
+  const TC = await import(pathToFileURL(path.join(root, 'build/three.module.js')));
+  const Renderer = createWebGLRendererClass(TC, {visualPreset:'studio',forwardStudio:true});
+  const scene = new TC.Scene(), camera = new TC.PerspectiveCamera(40, 2, .1, 30);
+  camera.position.set(0,.4,4); camera.lookAt(0,0,0);
+  const mesh = new TC.Mesh(new TC.SphereGeometry(), new TC.MeshStandardMaterial());
+  const floor = new TC.Mesh(new TC.PlaneGeometry(12,12), mesh.material);
+  floor.position.y = -1;
+  floor.rotation.x = -Math.PI/2;
+  scene.add(mesh);
+  for (const alpha of [false,true]) {
+    const renderer = new Renderer({canvas:canvasFixture().canvas,device:recordingDevice(),alpha});
+    try {
+      await renderer.init();
+      const draw = async () => {
+        await renderer.renderAsync(scene,camera);
+        return renderer.info.f3d.visualPreset.studioSweep;
+      };
+      assert.equal(await draw(),!alpha);
+      assert.deepEqual(scene.children,[mesh]);
+      renderer.setClearAlpha(.5);
+      assert.ok(!await draw());
+      renderer.setClearAlpha(1);
+      scene.add(floor);
+      assert.ok(!await draw());
+      scene.remove(floor);
+      scene.background=new TC.Color(.125,.25,.5);
+      assert.equal(await draw(),!alpha);
+      if(!alpha)assert.deepEqual([...renderer._dispatcher.entry(scene).bridge.lastRenderMetadata.contactGround.slice(12)],[.125,.25,.5,1]);
+      scene.background=null;
+    } finally { renderer.dispose(); }
+  }
+  mesh.geometry.dispose();mesh.material.dispose();floor.geometry.dispose();
+});
+
 test('resize during queued WebGL pipeline creation keeps accepted delivery and latest canvas size', async () => {
   const TC=await import(pathToFileURL(path.join(root,'build/three.module.js')));
   const device=recordingDevice(), {canvas,calls}=canvasFixture(), Renderer=createWebGLRendererClass(TC);

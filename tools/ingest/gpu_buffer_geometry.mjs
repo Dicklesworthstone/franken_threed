@@ -302,6 +302,59 @@ export function bufferGeometrySnapshot(handle, device) {
   return {...snapshot, source: state.geometry, drawRange: range(state.geometry, snapshot.indexBuffer ? snapshot.indexCount : snapshot.vertexCount)};
 }
 
+// A bit per referenced vertex and one box per 32 vertices. The boxes are
+// conservative bounds only. A rotated model still touches the plane at an
+// actual vertex. No view into mutable residency leaves the uploader.
+function rigidBounds(p,offset,stride,count,index,upX,upY,upZ,previous){
+  let b=previous;
+  if(!b){
+    const bits=new Uint32Array(Math.ceil(count/32)), boxes=new Float32Array(6*bits.length);
+    if(index){
+      for(let i=0;i<index.length;i++){
+        const v=index[i];
+        if(v>=count)return null;
+        bits[v>>>5]|=1<<(v&31);
+      }
+    }else{
+      bits.fill(0xffffffff);
+      if(count%32)bits[bits.length-1]=(1<<(count%32))-1;
+    }
+    let l=Infinity,d=Infinity,n=Infinity,r=-Infinity,u=-Infinity,f=-Infinity;
+    for(let i=0;i<bits.length;i++){
+      if(!bits[i])continue;
+      let x0=Infinity,y0=Infinity,z0=Infinity,x1=-Infinity,y1=-Infinity,z1=-Infinity;
+      for(let mask=bits[i];mask;mask&=mask-1){
+        const j=offset+stride*(32*i+31-Math.clz32(mask&-mask));
+        x0=Math.min(x0,p[j]);x1=Math.max(x1,p[j]);
+        y0=Math.min(y0,p[j+1]);y1=Math.max(y1,p[j+1]);
+        z0=Math.min(z0,p[j+2]);z1=Math.max(z1,p[j+2]);
+      }
+      const k=6*i;
+      boxes[k]=x0;boxes[k+1]=x1;boxes[k+2]=y0;boxes[k+3]=y1;boxes[k+4]=z0;boxes[k+5]=z1;
+      l=Math.min(l,x0);r=Math.max(r,x1);
+      d=Math.min(d,y0);u=Math.max(u,y1);
+      n=Math.min(n,z0);f=Math.max(f,z1);
+    }
+    if(!Number.isFinite(r-l+u-d+f-n))return null;
+    b={bits,boxes,x:(l+r)*.5,y:(u+d)*.5,z:(n+f)*.5,dx:(r-l)*.5,dy:(u-d)*.5,dz:(f-n)*.5};
+  }
+  const {bits,boxes}=b;
+  const xs=upX<0?1:0,ys=upY<0?3:2,zs=upZ<0?5:4;
+  let bottom=Infinity,top=-Infinity;
+  for(let i=0;i<bits.length;i++){
+    if(!bits[i])continue;
+    const k=6*i;
+    if(upX*boxes[k+xs]+upY*boxes[k+ys]+upZ*boxes[k+zs]>=bottom &&
+       upX*boxes[k+(xs^1)]+upY*boxes[k+(ys^1)]+upZ*boxes[k+(zs^1)]<=top)continue;
+    for(let mask=bits[i];mask;mask&=mask-1){
+      const j=offset+stride*(32*i+31-Math.clz32(mask&-mask));
+      const height=upX*p[j]+upY*p[j+1]+upZ*p[j+2];
+      bottom=Math.min(bottom,height);top=Math.max(top,height);
+    }
+  }
+  return {...b,upX,upY,upZ,bottom,top};
+}
+
 function createResidency(device, geometry, {
   maxBytes = 64 * 1024 * 1024, maxInitialBytes = maxBytes, maxAttributes = 128, label = 'f3d-buffer-geometry',
   sourceAttributeCallbacks = true, instanceHistory = null, sceneOwnedBuffers = false, account = null,
@@ -734,6 +787,14 @@ function createResidency(device, geometry, {
           const record = residentPositions();
           return record ? (record.lastUpload ?? 0) : undefined;
         },
+        // Full rigid draws only. Project height from the referenced vertices,
+        // since a tilted local box can extend far below the visible model.
+        positionBounds: positions ? (upX,upY,upZ,previous) => {
+          const record=residentPositions();
+          if(!record)return null;
+          return rigidBounds(new Float32Array(record.shadow.buffer),first.offset/4,primary.stride,shape.vertexCount,
+            indexData?.subarray(0,shape.indexCount),upX,upY,upZ,previous);
+        } : null,
         // Size estimate for ranking secondary views only. Never cull or
         // infer solid coverage from a sample. Include complete triangles
         // at both ends even for very large, interleaved or partial draws.

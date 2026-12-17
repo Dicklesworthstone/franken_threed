@@ -71,10 +71,10 @@ test('forward contact light rejects depth breaks and transparent donors and trac
       }
       const input=device.createTexture({size,format:'rgba8unorm',usage:6});
       const target=device.createTexture({size,format:'rgba8unorm',usage:17});
-      const info=device.createBuffer({size:96,usage:72});
+      const info=device.createBuffer({size:112,usage:72});
       const read=device.createBuffer({size:1024*128,usage:9});
       device.queue.writeTexture({texture:input},pixels,{bytesPerRow:1024},size);
-      const values=[];
+      const values=[],edges=[];
       for(const count of [1,4]){
         const depth=device.createTexture({size,sampleCount:count,format:'depth32float',usage:20});
         const module=device.createShaderModule({code:codes[count===1?0:1]});
@@ -84,8 +84,10 @@ test('forward contact light rejects depth breaks and transparent donors and trac
           {binding:0,resource:input.createView()},{binding:1,resource:{buffer:info}},{binding:7,resource:depth.createView()}]});
         for(const sign of [1,-1]){
           const fragment=device.createShaderModule({code:
-            '@fragment fn scene(@builtin(position) p:vec4f)->@builtin(frag_depth) f32 {'+
+            '@fragment fn scene(@builtin(position) p:vec4f'+(count===4?',@builtin(sample_index) s:u32':'')+')->@builtin(frag_depth) f32 {'+
             'let x=floor(p.x); var z=0.5; if(x<64.0){z+=0.005*x;} '+
+            // Opposite halves of the depth samples, then a fully clear pixel.
+            (count===4?'if(p.y<1 && (x==2 || (x==0 && s<2u) || (x==1 && s>=2u))){discard;} ':'')+
             // A distant plane rising by 3/8 of a depth step per pixel on
             // each axis. A one-sided slope repeatedly sees flat terraces.
             'if(x>=36 && x<68){z=1.0-(256.0-floor((x+floor(p.y))*0.375))/16777216.0;} '+
@@ -95,19 +97,24 @@ test('forward contact light rejects depth breaks and transparent donors and trac
             fragment:{module:fragment,entryPoint:'scene',targets:[]},multisample:{count},
             depthStencil:{format:'depth32float',depthWriteEnabled:true,depthCompare:'always'}});
           // No pool, covering water, water behind the wall, water off to one side.
-          for(const [active,depthScale,offset] of [[0,0,0],[1,.6,0],[1,.4,0],[1,.6,2]]){
-            device.queue.writeBuffer(info,0,new Float32Array([1,0,0,0,sign,0,0,active,0.5,0.125,-0.25,0,
+          const cases=[[0,0,0],[1,.6,0],[1,.4,0],[1,.6,2]];
+          if(count===4)cases.push([-1,0,0]);
+          for(const [active,depthScale,offset] of cases){
+            device.queue.writeBuffer(info,0,new Float32Array(active<0?
+              [1,0,0,0,sign,0,0,-1,.5,0,0,0,0,-1,-8,.1,0,1,0,2,1,0,0,1,160/255,160/255,160/255,1]:
+              [1,0,0,0,sign,0,0,active,0.5,0.125,-0.25,0,
               1,0,0,0,0,1,0,0,offset,0,-1,-depthScale]));
             const enc=device.createCommandEncoder();
             const pre=enc.beginRenderPass({colorAttachments:[],depthStencilAttachment:{
-              view:depth.createView(),depthLoadOp:'clear',depthClearValue:1,depthStoreOp:'store'}});
+              view:depth.createView(),depthLoadOp:'clear',depthClearValue:sign===1?1:0,depthStoreOp:'store'}});
             pre.setPipeline(fill);pre.draw(3);pre.end();
             const pass=enc.beginRenderPass({colorAttachments:[{view:target.createView(),loadOp:'clear',storeOp:'store'}]});
             pass.setPipeline(pipeline);pass.setBindGroup(0,group);pass.draw(3);pass.end();
             enc.copyTextureToBuffer({texture:target},{buffer:read,bytesPerRow:1024},size);
             device.queue.submit([enc.finish()]);await read.mapAsync(1);
             const data=new Uint8Array(read.getMappedRange());
-            values.push([20,92,94,158,222,224,52].map(x=>[0,1,2,3].map(c=>{
+            if(active<0)edges.push([data[0],data[4],data[8]]);
+            else values.push([20,92,94,158,222,224,52].map(x=>[0,1,2,3].map(c=>{
               let sum=0;for(let y=16;y<112;y++)sum+=data[4*(256*y+x)+c];
               return sum/96;
             })));
@@ -117,10 +124,17 @@ test('forward contact light rejects depth breaks and transparent donors and trac
         depth.destroy();
       }
       for(const resource of [input,target,info,read])resource.destroy();
-      return values;
+      return {values,edges};
     }`,codes);
     assert.equal(gpu.ok,true,JSON.stringify(gpu));
-    for(const [i,[tilt,alpha,crease,far,clear,hidden,distant]] of gpu.result.entries()){
+    const {values,edges}=gpu.result;
+    assert.equal(edges.length,2);
+    for(const [a,b,clear] of edges){
+      assert.ok(clear>0 && clear<120);
+      assert.equal(a,b,'half coverage must not depend on sample zero');
+      assert.ok(Math.abs(a-(160+clear)/2)<=1);
+    }
+    for(const [i,[tilt,alpha,crease,far,clear,hidden,distant]] of values.entries()){
       assert.deepEqual(tilt,[160,160,160,255]);
       assert.deepEqual(distant,tilt);
       assert.deepEqual(alpha,[160,160,160,128]);
@@ -130,8 +144,8 @@ test('forward contact light rejects depth breaks and transparent donors and trac
       assert.deepEqual(clear,tilt);
       assert.equal(hidden[3],0);
     }
-    assert.equal(gpu.result.length,16);
-    for(const i of [0,8])assert.deepEqual(gpu.result.slice(i,i+4),gpu.result.slice(i+4,i+8));
+    assert.equal(values.length,16);
+    for(const i of [0,8])assert.deepEqual(values.slice(i,i+4),values.slice(i+4,i+8));
   }finally{await session.close();}
 });
 

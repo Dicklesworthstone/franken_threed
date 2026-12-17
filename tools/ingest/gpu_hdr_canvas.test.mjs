@@ -269,8 +269,10 @@ for(const sampleCount of [1,4]) test(`automatic forward output samples ${sampleC
   owner.render({camera});
   assert.equal(owner.diagnostics.renderer.contactActive,true);
   const packet=f.calls.writes.at(-1).bytes;
-  const tail=new Float32Array(packet.buffer,packet.byteOffset+packet.byteLength-68,17);
+  const size=sampleCount===4?84:68;
+  const tail=new Float32Array(packet.buffer,packet.byteOffset+packet.byteLength-size,17);
   assert.deepEqual([...tail],[1,.5,.125,.25,0,...contactWater]);
+  assert.equal(owner.diagnostics.renderer.studioSweep,false);
   assert.equal(owner.diagnostics.renderer.sensorGlare,true);
   assert.equal(owner.diagnostics.renderer.autoExposureEnabled,true);
   assert.equal(compute.length,2);
@@ -282,10 +284,18 @@ for(const sampleCount of [1,4]) test(`automatic forward output samples ${sampleC
   const first=depth();
   assert.equal(first.sampleCount,sampleCount);
   assert.equal(first,f.sceneFrames[0].frame.depthView.texture);
+  const contactGround=new Float32Array([0,-1,-5,.1,0,1,0,2,1,0,0,1,.2,.3,.5,1]);
+  f.source.bridge.lastRenderMetadata={contactGround};
+  owner.render({camera});
+  assert.equal(owner.diagnostics.renderer.studioSweep,true);
+  const ground=f.calls.writes.at(-1).bytes;
+  assert.deepEqual([...new Float32Array(ground.buffer,ground.byteOffset+ground.byteLength-size,size/4)],
+    [-1,.5,.125,.25,0,...contactGround.slice(0,sampleCount===4?16:12)]);
   owner.render({camera:{isOrthographicCamera:true}});
   const reset=f.calls.writes.at(-1).bytes;
-  assert.ok(new Float32Array(reset.buffer,reset.byteOffset+reset.byteLength-68,17).every(x=>x===0));
+  assert.ok(new Float32Array(reset.buffer,reset.byteOffset+reset.byteLength-size,size/4).every(x=>x===0));
   assert.equal(owner.diagnostics.renderer.contactActive,false);
+  assert.equal(owner.diagnostics.renderer.studioSweep,false);
   assert.equal(owner.diagnostics.renderer.sensorGlare,false);
   assert.equal(depth(),first);
   owner.setSize(32,16);

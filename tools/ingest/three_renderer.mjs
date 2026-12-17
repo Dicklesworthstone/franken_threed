@@ -33,7 +33,7 @@ import {createGpuCanvasRenderer} from './gpu_canvas_renderer.mjs';
 import {createThreeRendererCanvases} from './three_renderer_canvas.mjs';
 import {createGpuHdrCanvasRenderer} from './gpu_hdr_canvas.mjs';
 import {createGpuThreeScene} from './three_scene.mjs';
-import {createSurfaceLight, createFixtureCapture, selectFixtures, isRoomPanel, isRoomProp, roomCandidate} from './gpu_surface_light.mjs';
+import {createSurfaceLight, createFixtureCapture, createStudioFootprint, selectFixtures, isRoomPanel, isRoomProp, roomCandidate} from './gpu_surface_light.mjs';
 import {createThreeRenderTargets, inspectThreeRenderTargetMip} from './three_render_targets.mjs';
 import {createThreeRendererTransfers} from './three_renderer_transfers.mjs';
 import {createThreeTimestampQueries, createVisualPassTimings} from './three_timestamp_queries.mjs';
@@ -561,6 +561,10 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
                   presetName: resolvedVisualPreset.name,
                   forwardStudio,
                   ...(forwardStudio ? {fixtures: {capture:createFixtureCapture(),select:selectFixtures}} : {}),
+                  // WebGL allocates an alpha-capable context even for opaque
+                  // displays. Respect the app's alpha request and the live clear.
+                  ...(forwardStudio && !room && resolvedVisualStaging === 'full' && !owner.alpha
+                    ? {studioFootprint:createStudioFootprint()} : {}),
                   ...(room ? {surfaceLight: createSurfaceLight(device,room)} : {}),
                   pennerSss: !forwardStudio,
                   internalReversedZ: owner._internalReversedZ === true && destination === owner && !passOptions?.backgroundState?.nativeSceneProfile && !(passOptions?.nodeFrame?.draws?.length > 0),
@@ -3195,6 +3199,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
             if (forwardStudio) {
               this.info.f3d.visualPreset.aoMode = sessDiag.contactActive ? 'surface-contact' : 'none';
               this.info.f3d.visualPreset.sensorGlare = sessDiag.sensorGlare === true;
+              this.info.f3d.visualPreset.studioSweep = sessDiag.studioSweep === true;
               this.info.f3d.visualPreset.autoExposure = sessDiag.autoExposureEnabled === true;
             }
             this.info.f3d.visualPreset.renderScale = sessDiag.renderScale ?? (this._renderScale ?? resolvedRenderScale);
