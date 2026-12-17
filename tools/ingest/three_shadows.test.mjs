@@ -315,8 +315,14 @@ test('F3D-VQ2.1: buildStaticShadowSignature invalidates on geometry/pose/instanc
 
   const sigBase = buildStaticShadowSignature(frame, [baseDraw()], resolveMeta);
   assert.deepEqual(sigBase, buildStaticShadowSignature(frame, [baseDraw()], resolveMeta), 'identical inputs must match');
+  const solid = changes => buildStaticShadowSignature(frame, [{mesh, worldMatrix: identity(), first: 0, count: 36,
+    baseColor: [1, 0, 0, 1], ...changes}], () => ({gpu, solidDepth: true}));
+  assert.deepEqual(solid({}), solid({baseColor: [0, 1, 0, 1]}), 'opaque paint has no depth input');
+  for (const change of [{first: 3}, {count: 6}, {flipShadowSide: true}, {hashedAlpha: true},
+    {clippingPlanes: [[1, 0, 0, -1]]}]) assert.notDeepEqual(solid({}), solid(change));
 
   const mutations = [
+    ['hashedAlpha', () => buildStaticShadowSignature(frame, [{...baseDraw(), hashedAlpha: true}], resolveMeta)],
     ['gpu.version', () => { gpu.version = 2; const s = buildStaticShadowSignature(frame, [baseDraw()], resolveMeta); gpu.version = 1; return s; }],
     ['gpu.poseVersion', () => { gpu.poseVersion = 2; const s = buildStaticShadowSignature(frame, [baseDraw()], resolveMeta); gpu.poseVersion = 1; return s; }],
     ['instances.version', () => { instances.version = 2; const s = buildStaticShadowSignature(frame, [baseDraw()], resolveMeta); instances.version = 1; return s; }],

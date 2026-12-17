@@ -270,7 +270,11 @@ fn sun_cascade_shadow(clip_from_world: mat4x4<f32>, tile: vec4<f32>, shifted: ve
     if (plane) {
       // A directional source subtends a constant angle. Its penumbra
       // depends on separation in texels, not absolute light-camera Z.
-      penumbra_texels = min(0.8 + 0.034*light_size*receiver_dist/max(step_z,1e-12), light_size*6.0);
+      // Fitting exposes much longer caster-to-receiver paths. At the
+      // default radius of three use a 0.009-radian solar spread. The old
+      // wide cone scattered the taps across unrelated distant surfaces.
+      let spread = select(0.034, 0.003, fitted) * light_size;
+      penumbra_texels = min(0.8 + spread*receiver_dist/max(step_z,1e-12), light_size*6.0);
     }
     let filter_radius = penumbra_texels * shadow_info.texel.xy;
     for (var j = 0; j < 16; j++) {

@@ -297,9 +297,19 @@ export function createThreePassGeometry(three, history, {maxGeometries = 4096, m
     };
   }
   return {inspect, validate, capture, edgePlan, wireframeGeometry,
-    live(source) {
+    live(source, previous) {
       const state = sources.get(source)?.state;
-      if (!state || state.closed || !dataOnly(source)) return source;
+      if (!state || state.closed) return source;
+      // Adjacent rigid draws may share the live mirror. A fresh call still
+      // checks ownership and every selector, including drawRange replacement.
+      // The caller never carries this hint across a frame or queued capture.
+      if (previous === state.view && state.acceptedEdge === null &&
+          previous.attributes === source.attributes && previous.index === source.index &&
+          previous.groups === source.groups && previous.drawRange === source.drawRange &&
+          previous.morphAttributes === source.morphAttributes && previous.morphTargetsRelative === source.morphTargetsRelative &&
+          previous.instanceCount === source.instanceCount && previous.isInstancedBufferGeometry === (source.isInstancedBufferGeometry === true))
+        return previous;
+      if (!dataOnly(source)) return source;
       // Keep the prepared geometry identity when a callback-bearing draw moves
       // back to original live attributes. Upload history supplies the same raw
       // versions, and callbacks still receive the original public geometry.

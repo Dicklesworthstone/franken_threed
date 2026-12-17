@@ -325,7 +325,11 @@ const positive = (v, label) => {
   if (!Number.isSafeInteger(v) || v < 1) fail('LIMIT', `Invalid ${label}`);
   return v;
 };
-const same = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
+function same(a, b) {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
 // The public r186 build exports lights, but not their shadow constructors.
 // Derive the native class from a fresh public light, never from the inspected
 // shadow (which could carry custom hooks). Cache per source light constructor
@@ -417,6 +421,7 @@ export function buildStaticShadowSignature(frame, draws, resolveMeta = null) {
     for (let i = 0; i < 16; i++) parts.push(Math.fround(frame.viewProjection[i]));
   }
   parts.push(draws.length);
+  let previousGpu, previousDiagnostics;
   for (let i = 0; i < draws.length; i++) {
     const d = draws[i];
     const resolved = typeof resolveMeta === 'function' ? resolveMeta(d.mesh) : (d.gpu ?? null);
@@ -424,7 +429,11 @@ export function buildStaticShadowSignature(frame, draws, resolveMeta = null) {
     const instances = resolved && typeof resolved === 'object' && 'instances' in resolved ? resolved.instances : null;
     const baseTex = resolved && typeof resolved === 'object' && 'baseColorTexture' in resolved ? resolved.baseColorTexture : null;
     const alphaTex = resolved && typeof resolved === 'object' && 'alphaTexture' in resolved ? resolved.alphaTexture : null;
-    const gpuDiag = gpu?.diagnostics;
+    // Consecutive rigid draws often reference the very same residency.
+    // No queue effects intervene during this private signature scan.
+    const gpuDiag = gpu && previousGpu === gpu ? previousDiagnostics : gpu?.diagnostics;
+    previousGpu = gpu;
+    previousDiagnostics = gpuDiag;
     const gpuContentVer = gpuDiag ? (gpuDiag.sharedAttributes > 0 ? gpu.version : gpuDiag.uploads) : (gpu?.version ?? -1);
     const gpuPoseVer = gpuDiag ? gpuDiag.generation : (gpu?.poseVersion ?? -1);
     const instDiag = instances?.diagnostics;
@@ -441,6 +450,7 @@ export function buildStaticShadowSignature(frame, draws, resolveMeta = null) {
       d.count ?? -1,
       d.instanceCount ?? 1,
       d.flipShadowSide === true ? 1 : 0,
+      d.hashedAlpha === true ? 1 : 0,
       d.alphaCutoff ?? -1,
       d.clipIntersection === true ? 1 : 0,
     );
@@ -449,6 +459,12 @@ export function buildStaticShadowSignature(frame, draws, resolveMeta = null) {
       for (let k = 0; k < 16; k++) parts.push(Math.fround(m[k]));
     } else {
       parts.push(null);
+    }
+    if (resolved?.solidDepth && !d.clippingPlanes?.length && !d.hashedAlpha && !d.mapTransforms && !d.uvTransform) {
+      // The registered opaque depth shader has no color/UV coverage test.
+      // Its transform, geometry, side and effective draw range still matter.
+      parts.push('solid');
+      continue;
     }
     if (d.baseColor && d.baseColor.length >= 4) {
       parts.push(
@@ -1358,6 +1374,8 @@ export async function createGpuThreeShadow(device, light, {three, maxBytes = 64 
         if (mesh && typeof mesh === 'object') {
           casterMetaByMesh.set(mesh, {
             gpu,
+            solidDepth: material?.alphaMode === 'OPAQUE' && !material.alphaTest &&
+              !material.baseColorTexture && !material.alphaTexture,
             deformed: Boolean(gpu?.deformer || gpu?.skeleton || gpu?.morphTargetInfluences),
             instances: material?.instances ?? null,
             baseColorTexture: material?.baseColorTexture ?? null,
@@ -1723,16 +1741,16 @@ export async function createGpuThreeShadow(device, light, {three, maxBytes = 64 
           frames.delete(frame); renderedFrame = frame; live(); return owner;
         }
         if (frame.update) {
-          const cleanNonCsmDraws = draws.map(raw => {
-            if (!raw || typeof raw !== 'object') return raw;
-            const {hashedAlpha: drawHashedAlpha = false, ...rest} = raw;
-            return hashedAlpha && drawHashedAlpha ? {...rest, hashedAlphaFrame: -1} : rest;
-          });
           const canReuseStatic = staticCache && snapshot !== null && !shape.shadow.needsUpdate;
-          const sig = staticCache ? buildStaticShadowSignature(frame, cleanNonCsmDraws, resolveCasterMeta) : null;
+          const sig = staticCache ? buildStaticShadowSignature(frame, draws, resolveCasterMeta) : null;
           if (canReuseStatic && lastStaticSig && same(lastStaticSig, sig)) {
             cachedHits++;
           } else {
+            const cleanNonCsmDraws = draws.map(raw => {
+              if (!raw || typeof raw !== 'object' || !Object.hasOwn(raw, 'hashedAlpha')) return raw;
+              const {hashedAlpha: drawHashedAlpha, ...rest} = raw;
+              return hashedAlpha && drawHashedAlpha ? {...rest, hashedAlphaFrame: -1} : rest;
+            });
             if (frame.cascades) map.render({cascades: frame.cascades.map(c => ({viewProjection: c.viewProjection, viewport: c.viewport})), draws: cleanNonCsmDraws});
             else map.render({viewProjection: frame.viewProjection, draws: cleanNonCsmDraws});
             const next = map.sample(device); live();
