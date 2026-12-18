@@ -1435,8 +1435,12 @@ pre.code code {
 }
 #fig-rendering [data-seg="topic"] {
   display: grid;
-  grid-template-columns: repeat(6, 1fr);
+  grid-template-columns: repeat(8, minmax(0, 1fr));
   margin-bottom: var(--inset);
+}
+#fig-rendering [data-seg="topic"] button {
+  padding-inline: 0.2rem;
+  white-space: normal;
 }
 #fig-rendering .drawing .seg {
   display: grid;
@@ -1510,7 +1514,7 @@ html:not(.js) .spread + .spread {
 }
 @media (max-width: 900px) {
   #fig-rendering [data-seg="topic"] {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-columns: repeat(4, minmax(0, 1fr));
   }
   #fig-rendering .seg button {
     padding-inline: 0.15rem;

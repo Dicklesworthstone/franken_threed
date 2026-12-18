@@ -70,6 +70,53 @@ const daylight = `
   ${repeat(16, i => `<path d="M${235 + i * 37 % 47} ${179 + 6 * i}h${i * 17 % 42}" stroke="#ffdb97" stroke-width="2"/>`)}
   <path d="M0 179H480M0 207H480M0 252H480" stroke="#0c0d1a" stroke-width="3"/>`;
 
+// In each illustration vary one quantity. Keep the starting drawing
+// and its caption readable even before the figure script starts.
+function study(name: string, title: string, states: [string, string, string][]) {
+  const initial = states.length - 1;
+  return {
+    art: states.map(([, , drawing], i) => `<g data-study="${name}" data-step="${i}"${i === initial ? "" : ' display="none"'}>${drawing}</g>`).join(""),
+    controls: seg(name, title, states.map(([label], i) => [String(i), label]), String(initial)) +
+      states.map(([, caption], i) => `<p data-legend="${name}" data-step="${i}"${i === initial ? "" : " hidden"}>${caption}</p>`).join(""),
+  };
+}
+
+// For a ray along screen X, the contact basis stretches X by sec(theta).
+const lens = study("angle", "Angle from the centre of the lens", [0, 35, 55, 70].map(degrees => {
+  const stretch = 1 / Math.cos(degrees * Math.PI / 180);
+  return [`${degrees}°`, degrees ? `At ${degrees}° from centre, the spokes spread unevenly on screen so they stay evenly spaced around the viewing ray.`
+    : "At the centre of the lens, equal angles on screen give equal angles around the viewing ray.",
+  repeat(2, side => `<g transform="translate(${128 + 224 * side} 132)">
+    <circle r="94" fill="#101728" stroke="#475771"/>
+    <circle r="61" stroke="#39475e" stroke-dasharray="2 5" fill="none"/>
+    ${repeat(12, i => {
+      const t = i * Math.PI / 6;
+      const a = Math.atan2(Math.sin(t), Math.cos(t) * (side ? stretch : 1));
+      return `<g transform="rotate(${a * 180 / Math.PI})" fill="${i % 3 === 0 ? "#ffd38a" : "#64dae9"}">
+        <path d="M9 0H81" stroke="currentColor" opacity=".45"/>
+        <circle cx="81" r="5"/></g>`;
+    })}
+    <circle r="8" fill="#fff6d9"/>
+    <text y="128">${side ? "ON SCREEN" : "AROUND THE RAY"}</text>
+  </g>`)];
+}));
+
+const water = study("glance", "Shape of a reflected pixel", [1, 2, 3, 5].map(ratio => {
+  // The production filter turns the four taps in unit-circle space above 3:1.
+  const phase = ratio > 3 ? Math.atan(1 / 3) : 0;
+  const a = 88 + ratio * 12, b = a / ratio;
+  return [`${ratio}∶1`, ratio > 3 ? "At a grazing angle the four samples land at four different points along the long axis. The dotted line traces one reflected pixel."
+    : ratio === 1 ? "Viewed straight on, this pixel covers a circle. The four dots mark the places Studio reads the reflection."
+    : "As the view tilts, the footprint narrows. Two samples follow its length and two measure its width.",
+  `<g transform="translate(240 144) rotate(-22)">
+    ${repeat(19, i => `<rect x="${(i - 9) * 34 - 6}" y="-245" width="12" height="490" fill="${i % 4 === 0 ? "#ffd6a5" : "#4992b1"}" opacity=".23"/>`)}
+    ${repeat(12, i => `<path d="M-310 ${-168+i*31}q70 -9 151 0t151 0t151 0t151 0" stroke="#86d7fa" opacity=".18" fill="none"/>`)}
+    <ellipse rx="${a}" ry="${b}" fill="#124556" fill-opacity=".58" stroke="#8ef6ff" stroke-dasharray="4 4" stroke-width="2"/>
+    <path d="M${-a} 0H${a}M0 ${-b}V${b}" stroke="#82dada" opacity=".68"/>
+    ${repeat(4, i => `<circle cx="${a*Math.cos(phase+i*Math.PI/2)}" cy="${b*Math.sin(phase+i*Math.PI/2)}" r="8" fill="#ffda89" stroke="#181525" stroke-width="3"/>`)}
+  </g>`];
+}));
+
 const surfaces = `
   <defs>
     <linearGradient id="alloy" x1=".1" y1="0" x2=".9" y2="1"><stop stop-color="#596277"/><stop offset=".4" stop-color="#ced5e8"/><stop offset=".52" stop-color="#fff"/><stop offset=".67" stop-color="#959db4"/><stop offset="1" stop-color="#2a3146"/></linearGradient>
@@ -114,11 +161,12 @@ const budget = `
 
 const topics = [
   {
-    id: "shadows", label: "Shadows", art: shadows,
+    id: "shadows", label: "Shadows", art: shadows, controls: shadowControls,
     title: "Which shadows need redrawing?",
     text: [
       "Take the sphere out of spotlight A and put a second one under B. Studio checks both positions against each light’s reach. That clears the old shadow as well as drawing the new one.",
       "C keeps its cached shadow map. If Studio can’t tell how far the object extends, it refreshes every layer. The same check works for sun shadow cascades.",
+      "For large groups of repeated objects under a fitted sun, Studio can skip rows whose shadows miss the view. A roof outside the frame still counts if it shades the street.",
     ],
   },
   {
@@ -135,8 +183,25 @@ const topics = [
     caption: "A cloud crosses the sun. The street and its reflection share the sky.",
     title: "A cloud softens the light below it.",
     text: [
-      "With an r186 `Sky`, an environment and no explicit lights, forward Studio can infer sunlight. It samples the cloud cover towards the sun to soften the light and its ground shadow. Wet paving checks the reflected sky against the visible scene.",
+      "With an r186 `Sky`, an environment and no explicit lights, forward Studio can infer sunlight. Cloud cover weakens that light. In a sunlit corner, contact shading darkens the diffuse fill while the direct beam keeps its own shadow.",
+      "When Studio draws its own clouds, it can share a 144 KiB table of noise values across views on the same device. The first frame calculates them directly while the table gets ready.",
       "Walk from the street into shade and the exposure meter adjusts in photographic stops. Cut to a different camera and it takes the new reading immediately.",
+    ],
+  },
+  {
+    id: "lens", label: "Lens", ...lens,
+    title: "A corner through a wide lens.",
+    text: [
+      "Look where a chair leg meets the floor. Studio checks nearby depths in twelve directions to estimate how much light the leg blocks.",
+      "Move that corner towards the edge of a wide photograph and the lens stretches it. Studio adjusts the directions of the same twelve checks. Try the angles below the drawing to see the effect on a ring of evenly spaced directions.",
+    ],
+  },
+  {
+    id: "water", label: "Water", ...water,
+    title: "A railing reflected in a pool.",
+    text: [
+      "Lower the camera towards the water. A single pixel can now cover a long, narrow strip of the reflected railing. The shape can tilt across both axes of the image.",
+      "Studio measures that shape in the reflection map for the pool and wet deck. When the strip gets thin, it staggers the same four samples along its length to pick up more of the gaps between rails.",
     ],
   },
   {
@@ -154,6 +219,7 @@ const topics = [
     title: "The wall behind a moving hand.",
     text: [
       "As the hand moves away, the wall comes back into view. Even if the colours match, Studio can tell them apart by checking the depth of each sample it wants to reuse from the previous frame.",
+      "A hand coming straight towards you can stay in the same pixel. When the device has room, Studio carries the hand’s previous depth alongside its motion, even when the sideways motion is zero.",
       "If only an outer sample fails, the four central samples can still give a bilinear blend. If one of those fails, the current frame wins. A camera cut or a visibility change resets history. The material keeps its own alpha.",
     ],
   },
@@ -173,13 +239,13 @@ export const renderingSection = section({
   title: "What’s new in *Studio*.",
   kicker: "Follow a shadow from one pool of light to the next, see how a brushed finish catches the light, or find out when the renderer can trust the last frame.",
   body: figure({
-    name: "rendering", live: true, badge: "interactive", title: "Inside the renderer, in six diagrams",
+    name: "rendering", live: true, badge: "interactive", title: "Inside the renderer, in eight diagrams",
     body: `${seg("topic", "Rendering feature", topics.map(({ id, label }) => [id, label]), "shadows")}
-      <div class="spreads" aria-live="polite">${topics.map(({ id, label, art, caption, title, text, fullEffects }, index) => `
+      <div class="spreads" aria-live="polite">${topics.map(({ id, label, art, caption, controls, title, text, fullEffects }, index) => `
         <div class="spread" data-topic="${id}">
           <div class="drawing">
             <svg viewBox="0 0 480 288" aria-hidden="true" text-anchor="middle" fill="#dce4f4">${art}</svg>
-            ${id === "shadows" ? shadowControls : `<p>${caption}</p>`}
+            ${controls ?? `<p>${caption}</p>`}
           </div>
           <div class="feature-copy">
             <p class="micro">0${index + 1} / ${label} · ${fullEffects ? "Full effects" : "Studio"}</p>

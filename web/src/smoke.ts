@@ -90,6 +90,19 @@ async function checkFigures(page: Page, name: string) {
     if (redraws !== count || !(await studio.locator(`[data-caption="${frame}"]`).isVisible()))
       fail(`${name}: shadow step ${frame} shows ${redraws} redraws`);
   }
+  for (const [topic, nameOfControl] of [["water", "glance"], ["lens", "angle"]] as const) {
+    await studio.locator(`button[data-v="${topic}"]`).click();
+    const group = studio.locator(`[data-seg="${nameOfControl}"]`);
+    for (const step of [0, 1, 2, 3]) {
+      const button = group.locator("button").nth(step);
+      if (step === 1) await button.press("Space");
+      else await button.click();
+      const art = studio.locator(`[data-study="${nameOfControl}"]:visible`);
+      const legend = studio.locator(`[data-legend="${nameOfControl}"]:visible`);
+      if (await art.getAttribute("data-step") !== String(step) || await legend.getAttribute("data-step") !== String(step)
+        || await button.getAttribute("aria-pressed") !== "true") fail(`${name}: ${topic} step ${step} out of sync`);
+    }
+  }
   await studio.locator('button[data-v="motion"]').click();
   if (!(await studio.locator('[data-topic="motion"]').isVisible()) || await studio.locator('[data-topic="shadows"]').isVisible())
     fail(`${name}: the motion diagram did not replace the shadows`);

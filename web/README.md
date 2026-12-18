@@ -24,7 +24,7 @@ Nothing on the page is typed in by hand if it can be measured.
 - File sizes and module breakdown: the scene builds themselves, through `src/sizes.ts`.
 - The guard figure's kernel: compiled at build time by `../tools/ingest/numeric_kernel.mjs` and run by the unmodified `numeric_kernel_runtime.mjs`.
 - Routing rules: `../tools/ingest/renderer_route_build.test.mjs` and the fallback order in `build_application.mjs`; `src/site.test.ts` keeps the figure's logic in step.
-- Relight diagrams in `src/relight.ts` illustrate the renderer. The light grid reads its current allocation from `gpu_clustered_lighting.mjs` and compares it with the list grid at `b9e1ae38`. The shadow sequence follows the cached spotlight case in `gpu_csm_pcss.test.mjs`.
+- Relight diagrams in `src/relight.ts` illustrate the renderer. The light grid reads its current allocation from `gpu_clustered_lighting.mjs` and compares it with the list grid at `b9e1ae38`. The shadow sequence follows the cached spotlight case in `gpu_csm_pcss.test.mjs`. The lens diagram projects an evenly spaced ring through the contact basis in `animation_output.mjs`. The water diagram shows the four sample positions from `mirror_taps` in `gpu_surface_light.mjs` for four example ellipses.
 - Fern cutouts in `src/coverage.ts` use the two filters in `asset_conditioning.mjs`. The site build samples both mip chains with clamped bilinear filtering, counts the passing pixels and encodes those same masks as PNGs.
 
 `scenes/manifest.json` records the commit each scene build came from and any uncommitted files under `tools/`, `crates/` or `examples/` at the time.
