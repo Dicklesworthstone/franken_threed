@@ -530,6 +530,38 @@ test('reused Studio sun tiles agree with full PCSS across boundaries, slopes and
   }finally{await session.close();}
 });
 
+test('cached spot layers erase old bounds, add new casters and conservatively handle missing bounds', async () => {
+  const mock = createMockShadowDevice();
+  const spots = [-4, 0, 4].map((x, lightIndex) => {
+    const source = new THREE.SpotLight(0xffffff, 1, 8, Math.PI / 8);
+    source.position.set(x, 0, 3);
+    source.target.position.set(x, 0, 0);
+    source.updateMatrixWorld(); source.target.updateMatrixWorld();
+    return {source, lightIndex};
+  });
+  const owner = await createGpuThreeShadow(mock.device, spots[0].source,
+    {three: THREE, synthesized: true, staticCache: true, spotLayers: true});
+  try {
+    const matrix = new THREE.Matrix4().elements;
+    const mesh = await owner.addMesh(makeFakeDeformer(mock.device, matrix), {});
+    const submit = draws => {
+      const before = mock.depthSubmits;
+      owner.render(owner.capture(null, {spots}), draws);
+      return mock.depthSubmits - before;
+    };
+    const sphere = [-4,0,0,.1];
+    const left = {mesh, worldSphere:sphere, worldMatrix:new THREE.Matrix4().makeTranslation(-4,0,0).elements};
+    assert.equal(submit([left]), 3);
+    assert.equal(submit([left]), 0);
+    sphere[0] = 0; // callers may recycle a bounds array
+    const center = {mesh, casterKey:{}, worldMatrix:matrix, worldSphere:sphere};
+    assert.equal(submit([center]), 2, 'vacate left and fill center, leave right cached');
+    assert.equal(submit([]), 1, 'erase center');
+    assert.equal(submit([{mesh, casterKey:{}, worldMatrix:matrix}]), 3);
+    assert.equal(submit([]), 3);
+  } finally { owner.dispose(); }
+});
+
 test('spotlight ranking follows visible receivers without changing the array owner or forward list', () => {
   const receiver = x => {
     const mesh = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshStandardMaterial());

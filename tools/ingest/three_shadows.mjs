@@ -1334,7 +1334,9 @@ export async function createGpuThreeShadow(device, light, {three, maxBytes = 64 
   const hasBuiltStatic = [false, false, false];
   const staticLayerDirty = [true, true, true];
   const casterMobility = new WeakMap();
-  let lastStaticMeshes = new Set();
+  // Retain the actual footprint written into the static atlas. A demoted
+  // or removed caster no longer has a current draw to tell us what to erase.
+  let lastStaticMeshes = new Map();
   const casterMetaByMesh = new WeakMap();
   const resolveCasterMeta = mesh => (mesh && typeof mesh === 'object' ? casterMetaByMesh.get(mesh) ?? null : null);
   const stopped = new Promise((_, reject) => { rejectStopped = reject; }); stopped.catch(() => {});
@@ -1572,8 +1574,8 @@ export async function createGpuThreeShadow(device, light, {three, maxBytes = 64 
           if (frame.update) {
             const staticDraws = [];
             const dynamicDraws = [];
-            const currentStaticMeshes = new Set();
-            let staticMembershipChanged = false;
+            const currentStaticMeshes = new Map();
+            const edits = [];
 
             for (let i = 0; i < draws.length; i++) {
               const rawDraw = draws[i];
@@ -1585,7 +1587,8 @@ export async function createGpuThreeShadow(device, light, {three, maxBytes = 64 
                 meta?.deformed ||
                 meta?.instances,
               );
-              const worldSphere = frame.spots && (neverPromote || !bounds?.every(Number.isFinite) || bounds[3] < 0) ? null : bounds;
+              const worldSphere = !bounds || bounds.length < 4 || !bounds.every(Number.isFinite) ||
+                bounds[3] < 0 || (frame.spots && neverPromote) ? null : bounds;
               if (!staticCache) {
                 staticDraws.push({cleanDraw, worldSphere, hashedAlpha: Boolean(hashedAlpha && drawHashedAlpha)});
                 continue;
@@ -1609,17 +1612,14 @@ export async function createGpuThreeShadow(device, light, {three, maxBytes = 64 
                   lastFp: fp,
                 };
                 subMap.set(casterSubKey, state);
-                if (state.cls === 'static') staticMembershipChanged = true;
               } else {
                 const moved = !same(state.lastFp, fp);
                 state.lastFp = fp;
                 if (neverPromote) {
-                  if (state.cls === 'static') staticMembershipChanged = true;
                   state.cls = 'pinned-dynamic';
                   state.stillFrames = 0;
                 } else if (state.cls === 'static') {
                   if (moved) {
-                    staticMembershipChanged = true;
                     const idx = state.demotionCount;
                     state.demotionCount++;
                     state.stillFrames = 0;
@@ -1638,30 +1638,32 @@ export async function createGpuThreeShadow(device, light, {three, maxBytes = 64 
                     if (state.stillFrames >= state.cooldown) {
                       state.cls = 'static';
                       state.stillFrames = 0;
-                      staticMembershipChanged = true;
                     }
                   }
                 }
               }
               if (state.cls === 'static') {
                 staticDraws.push({cleanDraw, worldSphere, hashedAlpha: Boolean(hashedAlpha && drawHashedAlpha)});
-                currentStaticMeshes.add(state);
+                const old = lastStaticMeshes.get(state);
+                // Ambiguous duplicate keys cannot identify a unique old footprint.
+                if (currentStaticMeshes.has(state)) {
+                  currentStaticMeshes.set(state, null);
+                  edits.push(null);
+                } else if (old !== undefined && (old === worldSphere || old && worldSphere && same(old, worldSphere))) {
+                  currentStaticMeshes.set(state, old);
+                } else {
+                  if (old !== undefined) edits.push(old);
+                  edits.push(worldSphere);
+                  currentStaticMeshes.set(state, worldSphere && Array.from(worldSphere));
+                }
               } else {
                 dynamicDraws.push({cleanDraw, worldSphere, hashedAlpha: Boolean(hashedAlpha && drawHashedAlpha)});
               }
             }
 
             if (staticCache) {
-              if (currentStaticMeshes.size !== lastStaticMeshes.size) {
-                staticMembershipChanged = true;
-              } else {
-                for (const m of lastStaticMeshes) {
-                  if (!currentStaticMeshes.has(m)) { staticMembershipChanged = true; break; }
-                }
-              }
-              lastStaticMeshes = currentStaticMeshes;
-              if (staticMembershipChanged) {
-                staticLayerDirty[0] = staticLayerDirty[1] = staticLayerDirty[2] = true;
+              for (const [state, sphere] of lastStaticMeshes) {
+                if (!currentStaticMeshes.has(state)) edits.push(sphere);
               }
             }
 
@@ -1675,13 +1677,13 @@ export async function createGpuThreeShadow(device, light, {three, maxBytes = 64 
                 return {viewProjection: frame.spots[0].viewProjection, rebuildStatic: !!previous, staticDraws: [], dynamicDraws: []};
               }
               const changed = frame.spots
-                ? previous?.source !== c.source || !same(previous.viewProjection, c.viewProjection)
+                ? previous?.source !== c.source || !same(previous.viewProjection, c.viewProjection) || c.source.shadow.needsUpdate
                 : c.cacheRebuilt || shape.shadow.needsUpdate;
               const overlaps = sphere => frame.spots
                 ? !sphere || c.frustum.planes.every(p => p.normal.x * sphere[0] + p.normal.y * sphere[1] +
                     p.normal.z * sphere[2] + p.constant >= -sphere[3])
                 : sphereOverlapsOrthoCascade(sphere, c.viewProjection, c.cascade[3], c.zDepth);
-              const rebuildStatic = !hasBuiltStatic[idx] || changed || staticLayerDirty[idx] || !staticCache;
+              const rebuildStatic = !hasBuiltStatic[idx] || changed || staticLayerDirty[idx] || !staticCache || edits.some(overlaps);
               if (rebuildStatic) {
                 staticCascadeRebuilds++;
                 staticCascadeRebuildsByLayer[idx]++;
@@ -1749,6 +1751,7 @@ export async function createGpuThreeShadow(device, light, {three, maxBytes = 64 
               staticLayerDirty.fill(true);
               throw error;
             }
+            if (staticCache) lastStaticMeshes = currentStaticMeshes;
             if (staticCache && frame.csm3) {
               for (let idx = 0; idx < frame.cascades.length; idx++) {
                 if (frame.cascades[idx].nextGuardBandState) {
