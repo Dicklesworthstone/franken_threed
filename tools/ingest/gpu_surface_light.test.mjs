@@ -278,8 +278,14 @@ test('the forward draw bounds polish only for uniform uploaded normals without p
       lighting:{cameraPosition,viewMatrix:camera.matrixWorldInverse.elements,lights:[]}});
     return device.passes.filter(p=>p.desc.label==='F3D mirror filter').length;
   }
+  floor.material.roughness=.04;
   assert.equal(filters(0,.04),1);
-  assert.equal(filters(0,.1),2,'the same capture needs the other levels for grain');
+  assert.equal(filters(0,.1),2,'a draw-only change needs the other levels for grain');
+  assert.equal(surfaceLight.diagnostics.mirror.frames,1);
+  floor.material.roughness=.1;
+  assert.equal(filters(0,.1),3,'the material also controls the floor reflected in shiny props');
+  assert.equal(surfaceLight.diagnostics.mirror.frames,2);
+  floor.material.roughness=.04;
   floor.geometry.attributes.normal.setX(0,1);
   floorGpu.update();
   assert.equal(filters(.1,.04),1,'pending edits do not affect the GPU');
@@ -1246,7 +1252,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       const moved=owner.diagnostics;
       const sampleModule=device.createShaderModule({code:owner.fragment(0,true)+
         ${JSON.stringify(INDIRECT_HORIZON_WGSL+environmentLightingWgsl(1,true,true,true))}+\`
-        @group(0) @binding(0) var<storage,read_write> result:array<vec4f,7>;
+        @group(0) @binding(0) var<storage,read_write> result:array<vec4f,8>;
         @compute @workgroup_size(1) fn sample_room(){
           let c=room.charts[0];
           result[0]=vec4f(cached_light(c.x*(c.y/2u)+c.x/2u),1);
@@ -1266,16 +1272,21 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
             indirect_visibility(n,vec3f(0),n,0),indirect_visibility(vec3f(0),tilt,n,0));
           result[6]=vec4f(indirect_visibility(n,tilt,n,0),indirect_visibility(n,tilt,n,1),
             indirect_visibility(-n,-tilt,-n,0),indirect_visibility(-n,-tilt,-n,1));
+          // The interpolated normal of a visible triangle can face away at its silhouette.
+          let grazing=normalize(vec3f(1,0,-0.18));
+          let almost=normalize(vec3f(0.00001,0,1));
+          result[7]=vec4f(indirect_visibility(n,n,grazing,0),indirect_visibility(n,almost,grazing,0),
+            indirect_visibility(-n,-almost,-grazing,0),indirect_visibility(n,normalize(vec3f(-0.2,0,1)),grazing,0));
         }\`});
       const samplePipe=device.createComputePipeline({layout:'auto',compute:{module:sampleModule,entryPoint:'sample_room'}});
-      const output=device.createBuffer({size:112,usage:GPUBufferUsage.COPY_SRC|GPUBufferUsage.STORAGE});
-      const staging=device.createBuffer({size:112,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
+      const output=device.createBuffer({size:128,usage:GPUBufferUsage.COPY_SRC|GPUBufferUsage.STORAGE});
+      const staging=device.createBuffer({size:128,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
       const selection=device.createBindGroup({layout:samplePipe.getBindGroupLayout(0),entries:[
         {binding:0,resource:{buffer:output}},{binding:12,resource:{buffer}}]});
       async function response(){
         const enc=device.createCommandEncoder(),pass=enc.beginComputePass();
         pass.setPipeline(samplePipe);pass.setBindGroup(0,selection);pass.dispatchWorkgroups(1);pass.end();
-        enc.copyBufferToBuffer(output,0,staging,0,112);device.queue.submit([enc.finish()]);
+        enc.copyBufferToBuffer(output,0,staging,0,128);device.queue.submit([enc.finish()]);
         await staging.mapAsync(GPUMapMode.READ);
         const values=[...new Float32Array(staging.getMappedRange())];
         staging.unmap();return values;
@@ -2352,7 +2363,8 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
     assert.deepEqual(segments.slice(20,24),[1,1,1,1]);
     assert.equal(segments[24],0);
     assert.ok(segments[25]>0 && segments[25]<1);
-    assert.deepEqual(segments.slice(24,26),segments.slice(26));
+    assert.deepEqual(segments.slice(24,26),segments.slice(26,28));
+    assert.deepEqual(segments.slice(28),[1,1,1,0],'a tiny perturbation must not black out a silhouette');
     for(const pair of result.splits.slice(1))assert.ok(pair[0]>0.45 && pair[1]<0.55 && pair[0]<pair[1]);
     for(let i=0;i<3;i++){
       const [original,sunOnly,both]=result.gains.map(g=>g[i]);

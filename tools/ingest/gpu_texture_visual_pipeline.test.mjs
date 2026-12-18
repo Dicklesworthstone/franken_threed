@@ -809,11 +809,46 @@ test('F3D-VQ2.1 regressions on live Apple Metal-3 GPU: TSR unjitter cancels +j s
           const poison=new Uint16Array([y===13 ? 0 : 100,0,0,1].map(f32ToF16));
           device.queue.writeTexture({texture:histTex,origin:[9,y]},poison,{},[1,1]);
         }
+        // Two invalid taps on the right share the missing weight. Test
+        // their sum against the cutoff, not just each individual tap.
+        for(const y of [0,6]){
+          previous[y*W+9]=previous[(y+1)*W+9]=2;
+          speeds[(y*W+8)*4]=f32ToF16(-(y ? .125 : .0625)/W);
+          speeds[(y*W+8)*4+1]=f32ToF16(-.5/H);
+        }
+        // The guide's diagonal sample at (1/4,3/4) loses its top right
+        // corner. All other taps agree with the current HDR highlight.
+        for(const [x,value] of [[1,16384],[12,65504]]){
+          const bright=new Uint16Array(4*4*4);
+          const rgba=[value,value,value,.375].map(f32ToF16);
+          for(let i=0;i<bright.length;i+=4)bright.set(rgba,i);
+          for(const texture of [curTex,histTex])
+            device.queue.writeTexture({texture,origin:[x,9]},bright,{bytesPerRow:32},[4,4]);
+        }
+        // A complete half-pixel cross can overflow half precision before
+        // the negative lobes are added, even for constant radiance.
+        speeds[(10*W+13)*4+1]=f32ToF16(-.5/H);
+        previous[10*W+3]=2;
+        device.queue.writeTexture({texture:histTex,origin:[3,10]},glint,{},[1,1]);
+        speeds[(10*W+2)*4]=f32ToF16(-.25/W);
+        speeds[(10*W+2)*4+1]=f32ToF16(-.75/H);
+        // Give the variance box a range of HDR values so a dimmer valid
+        // sample must actually blend. Its occluded neighbour is black.
+        for(const [y,value] of [[3,8192],[4,16384],[5,32768]]){
+          const row=new Uint16Array(3*4);
+          for(let i=0;i<row.length;i+=4)row.set([value,value,value,.375].map(f32ToF16),i);
+          device.queue.writeTexture({texture:curTex,origin:[1,y]},row,{},[3,1]);
+        }
+        device.queue.writeTexture({texture:histTex,origin:[2,4]},
+          new Uint16Array([8192,8192,8192,1,0,0,0,1].map(f32ToF16)),{},[2,1]);
+        previous[4*W+3]=2;
+        speeds[(4*W+2)*4]=f32ToF16(-.0625/W);
         speeds[(5*W+8)*4] = 0;
         speeds[(5*W+9)*4] = f32ToF16(1/W);
         device.queue.writeTexture({texture:velTex}, speeds, {bytesPerRow:W*8}, [W,H]);
         tu[15]=1; tf[18]=1;
         const edge = [];
+        const highlights = [];
         const alpha = [];
         const recorded = [];
         const variants = [tsrPipe];
@@ -838,7 +873,11 @@ test('F3D-VQ2.1 regressions on live Apple Metal-3 GPU: TSR unjitter cancels +j s
           device.queue.submit([enc.finish()]);
           await readTsr.mapAsync(GPUMapMode.READ);
           const edgePixels = new Uint16Array(readTsr.getMappedRange());
-          edge.push([9,10,11,12,5,2,3,13,14,15].map(y=>f16ToF32(edgePixels[y*128+8*4])));
+          edge.push([9,10,11,12,5,2,3,13,14,15,0,6].map(y=>f16ToF32(edgePixels[y*128+8*4])));
+          highlights.push([[2,10],[13,10],[2,4]].map(([x,y])=>{
+            const start=y*128+x*4;
+            return Array.from(edgePixels.subarray(start,start+4),f16ToF32);
+          }));
           alpha.push([8,9,10,11,12,13,14,15].map(y=>f16ToF32(edgePixels[y*128+8*4+3])));
           readTsr.unmap();
           enc = device.createCommandEncoder();
@@ -1023,7 +1062,7 @@ test('F3D-VQ2.1 regressions on live Apple Metal-3 GPU: TSR unjitter cancels +j s
         pipe.dispose();
         for (const r of [s32.cTex, s32.dTex, s32.outT, s48.cTex, s48.dTex, s48.outT, readVel]) r.destroy();
         return {
-          resolvedX8, expectedX8, reactive, retained, trail, edge, recorded, alpha,
+          resolvedX8, expectedX8, reactive, retained, trail, edge, recorded, alpha, highlights,
           ldrCol7, ldrCol8, hdrCol7, hdrCol8,
           maxAbsVel,
           zLogWebGpu, zLogWebGl,
@@ -1053,10 +1092,25 @@ test('F3D-VQ2.1 regressions on live Apple Metal-3 GPU: TSR unjitter cancels +j s
     assert.equal(r.edge.length, session.features.includes('shader-f16') ? 8 : 4);
     for (const depths of r.recorded) assert.deepEqual(depths, [4,4,4,4], 'reactive and disoccluded pixels publish current depth');
     for (const values of r.alpha) assert.deepEqual(values, Array(8).fill(.375), 'history cannot overwrite authored alpha');
-    for (const [i,[valid, exposed, outer, unoccluded, vacated, axial, wrongObject, dark, red, border]] of r.edge.entries()) {
+    for (const [i,[valid, exposed, outer, unoccluded, vacated, axial, wrongObject, dark, red, border, two, both]] of r.edge.entries()) {
       assert.equal(dark,red,'rejected taps must contribute no color');
       assert.ok(valid<red && red<exposed,'partial support must reduce trust');
       assert.equal(border,exposed,'one eighth missing rejects the entire footprint');
+      assert.ok(two<exposed && two>valid,'two light taps can be dropped');
+      assert.equal(both,exposed,'two missing sixteenths must reject');
+      assert.deepEqual(r.highlights[i].slice(0,2),[[16384,16384,16384,.375],[65504,65504,65504,.375]],
+        'partial and complete HDR footprints must preserve constant highlights and alpha');
+      const [rHdr,gHdr,bHdr,aHdr]=r.highlights[i][2];
+      // The rows map to 7/9, 7/8 and 14/15. Clip history to 1.25 standard
+      // deviations below the mean, then halve its weight at 1/16 loss.
+      const rows=[7/9,7/8,14/15], mean=rows.reduce((a,b)=>a+b)/3;
+      const sigma=Math.sqrt(rows.reduce((sum,v)=>sum+(v-mean)**2,0)/3);
+      const trust=.5*(1-(.06+.16*.0625/8));
+      const mixed=(1-trust)*rows[1]+trust*Math.max(rows[0],mean-1.25*sigma);
+      const expected=16384/7*mixed/(1-mixed);
+      // Half precision loses some precision in the difference of moments.
+      assert.ok(Math.abs(rHdr/expected-1)<(i<4 ? .001 : .04), `HDR blend ${rHdr} vs ${expected}`);
+      assert.deepEqual([gHdr,bHdr,aHdr],[rHdr,rHdr,.375]);
       if(i%2===0){
         assert.ok(axial < exposed, 'object depth recovers axial motion despite a closer neighbour');
         assert.equal(wrongObject, exposed, 'camera depth alone cannot validate a moving object');

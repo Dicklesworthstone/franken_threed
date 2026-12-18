@@ -232,7 +232,7 @@ const topics = [
       "From across a room, hundreds of scratches can fit inside one pixel. Studio reads the spread of directions in a normal map and adds less roughness when the scratches line up. That keeps highlights from spreading too far across the grain.",
       "Load matching normal and roughness images and the GPU does this as it builds the smaller copies. It adjusts only the green channel, so a metalness map packed into blue stays intact. [Try another texture filter on a fern](#coverage).",
       "If a scratch tilts a reflection down into the metal, Studio fades that reflection. A rough finish can still catch light from above. Fully metallic props outside the room’s lightmaps skip diffuse lookups.",
-      "On a smooth, polished floor, Studio can leave the blurriest copies of the reflection undrawn. Scuff the finish and it can build the missing copies from the same view.",
+      "On a polished floor, Studio can skip the blurriest copies of the reflection. Change the finish and it refreshes the view, including how the floor looks in the metal above it.",
     ],
   },
   {

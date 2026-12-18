@@ -578,7 +578,10 @@ export const INDIRECT_HORIZON_WGSL = /* wgsl */ `
 fn indirect_visibility(geo:vec3f,n:vec3f,v:vec3f,rough:f32) -> f32 {
   if (dot(n,n)==0.0 || all(n==geo)) { return 1.0; }
   let width = mix(0.14, 0.65, saturate(rough*rough));
-  return smoothstep(-width, 0.0, dot(reflect(-v,n),geo));
+  // At a smooth silhouette even the unperturbed reflection can be
+  // below the horizon. Only attenuate the additional tilt from the map.
+  let baseline = min(0.0, dot(v,geo));
+  return smoothstep(-width, 0.0, dot(reflect(-v,n),geo) - baseline);
 }
 `;
 

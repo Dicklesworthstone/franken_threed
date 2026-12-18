@@ -1272,44 +1272,6 @@ fn untonemap_weight(c: vec3<f32>) -> vec3<f32> {
   return c / max(1.0 - luma_hdr(c), 1e-4);
 }
 
-// Hardware-bilinear 5-tap Catmull-Rom bicubic filter (Jimenez / UE4 TSR)
-fn sample_history_catmull_rom(uv: vec2<f32>) -> vec3<f32> {
-  let dim = vec2<f32>(f32(tp.out_width), f32(tp.out_height));
-  let inv_dim = vec2<f32>(1.0) / dim;
-  let pos = uv * dim;
-  let tex_pos1 = floor(pos - vec2<f32>(0.5)) + vec2<f32>(0.5);
-  let f = pos - tex_pos1;
-  let f2 = f * f;
-  let f3 = f2 * f;
-
-  let w0 = f2 - 0.5 * (f3 + f);
-  let w1 = 1.5 * f3 - 2.5 * f2 + 1.0;
-  let w3 = 0.5 * (f3 - f2);
-  let w2 = 1.0 - w0 - w1 - w3;
-
-  let w12 = w1 + w2;
-  let offset12 = w2 / max(w12, vec2<f32>(1e-5));
-
-  let uv0 = clamp((tex_pos1 - vec2<f32>(1.0)) * inv_dim, vec2<f32>(0.0), vec2<f32>(1.0));
-  let uv3 = clamp((tex_pos1 + vec2<f32>(2.0)) * inv_dim, vec2<f32>(0.0), vec2<f32>(1.0));
-  let uv12 = clamp((tex_pos1 + offset12) * inv_dim, vec2<f32>(0.0), vec2<f32>(1.0));
-
-  let w_top = w12.x * w0.y;
-  let w_left = w0.x * w12.y;
-  let w_mid = w12.x * w12.y;
-  let w_right = w3.x * w12.y;
-  let w_bot = w12.x * w3.y;
-  let w_sum = w_top + w_left + w_mid + w_right + w_bot;
-
-  var res = vec3<f32>(0.0);
-  res += textureSampleLevel(history_hdr, linear_sampler, vec2<f32>(uv12.x, uv0.y), 0.0).rgb * w_top;
-  res += textureSampleLevel(history_hdr, linear_sampler, vec2<f32>(uv0.x, uv12.y), 0.0).rgb * w_left;
-  res += textureSampleLevel(history_hdr, linear_sampler, vec2<f32>(uv12.x, uv12.y), 0.0).rgb * w_mid;
-  res += textureSampleLevel(history_hdr, linear_sampler, vec2<f32>(uv3.x, uv12.y), 0.0).rgb * w_right;
-  res += textureSampleLevel(history_hdr, linear_sampler, vec2<f32>(uv12.x, uv3.y), 0.0).rgb * w_bot;
-  return clamp(res / max(w_sum, 1e-5), vec3<f32>(0.0), vec3<f32>(65504.0));
-}
-
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (gid.x >= tp.out_width || gid.y >= tp.out_height) { return; }
@@ -1362,13 +1324,22 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     return;
   }
 
+  let hist_raw = sample_history(support, partial, uv, prev_uv, out_coord);
+  // Identical samples need neither neighbourhood clipping nor a lossy
+  // round trip through the HDR weighting function.
+  if (all(hist_raw == cur)) {
+    textureStore(resolved_out, out_coord, vec4f(cur, cur_rgba.a));
+    return;
+  }
   // 3x3 YCoCg neighborhood variance bounding box (in active internal resolution)
+  let exposure = history_exposure(cur);
   var m1 = vec3<f32>(0.0);
   var m2 = vec3<f32>(0.0);
   for (var dy: i32 = -1; dy <= 1; dy = dy + 1) {
     for (var dx: i32 = -1; dx <= 1; dx = dx + 1) {
       let sc = clamp(in_coord + vec2<i32>(dx, dy), vec2<i32>(0), in_max);
-      let s = rgb_to_ycocg(tonemap_weight(clamp(textureLoad(current_hdr, sc, 0).rgb, vec3<f32>(0.0), vec3<f32>(65504.0))));
+      let c_s = clamp(textureLoad(current_hdr, sc, 0).rgb, vec3f(0), vec3f(65504));
+      let s = rgb_to_ycocg(tonemap_weight(c_s * exposure));
       m1 += s;
       m2 += s * s;
     }
@@ -1378,18 +1349,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let box_min = mean - sigma * tp.variance_gamma;
   let box_max = mean + sigma * tp.variance_gamma;
 
-  var hist_raw: vec3f;
-  if (support == 3u) {
-    hist_raw = clamp(partial.rgb, vec3f(0), vec3f(65504));
-  } else if (all(prev_uv == uv)) {
-    hist_raw = clamp(textureLoad(history_hdr, out_coord, 0).rgb, vec3f(0), vec3f(65504));
-  } else if (support == 1u) {
-    hist_raw = clamp(textureSampleLevel(history_hdr, linear_sampler, prev_uv, 0.0).rgb, vec3f(0), vec3f(65504));
-  } else { hist_raw = sample_history_catmull_rom(prev_uv); }
-  let hist_y = clamp(rgb_to_ycocg(tonemap_weight(hist_raw)), box_min, box_max);
+  let hist_y = clamp(rgb_to_ycocg(tonemap_weight(hist_raw * exposure)), box_min, box_max);
   let hist_clamped = ycocg_to_rgb(hist_y);
 
-  let cur_tm = tonemap_weight(cur);
+  let cur_tm = tonemap_weight(cur * exposure);
   let speed = length(vel * out_dim);
   let alpha = clamp(mix(tp.blend_min, tp.blend_max, clamp(speed * 0.125, 0.0, 1.0)), 0.02, 0.95);
   // A moving glint can stay inside the neighborhood box after it leaves
@@ -1400,7 +1363,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let delta = abs(hist_clamped - cur_tm);
   var reject = smoothstep(0.4 * scale, 0.8 * scale, max(delta.r, max(delta.g, delta.b)));
   if (support == 3u) { reject = mix(1.0, reject, partial.a); }
-  let blended = untonemap_weight(mix(hist_clamped, cur_tm, mix(alpha, 1.0, reject)));
+  let blended = untonemap_weight(mix(hist_clamped, cur_tm, mix(alpha, 1.0, reject))) / exposure;
   textureStore(resolved_out, out_coord, vec4<f32>(clamp(blended, vec3<f32>(0.0), vec3<f32>(65504.0)), cur_rgba.a));
 }
 `;

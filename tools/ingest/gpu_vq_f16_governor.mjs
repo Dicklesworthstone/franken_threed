@@ -330,9 +330,62 @@ fn history_support(uv: vec2f, projected: vec3f, z: f32, partial: ptr<function,ve
   *partial = vec4f(color/(1.0-missing), 1.0-smoothstep(0.0,0.125,missing));
   return 3u;
 }
+
+// Keep the current pixel's Reinhard denominator away from zero on
+// inversion. A peak of 7 maps to exactly 7/8 in half precision. Apply
+// the same scale to the neighbourhood and history, then undo it once.
+fn history_exposure(cur: vec3f) -> f32 {
+  return 7.0 / max(7.0, max(cur.r, max(cur.g, cur.b)));
+}
+
+// The central Catmull-Rom weight can exceed one. Accumulate the five
+// bilinear samples in f32 before converting to the working precision.
+fn sample_history_catmull_rom(uv: vec2<f32>) -> vec3f {
+  let dim = vec2<f32>(f32(tp.out_width), f32(tp.out_height));
+  let inv_dim = vec2<f32>(1.0) / max(dim, vec2<f32>(1.0));
+  let sample_pos = uv * dim;
+  let tc1 = floor(sample_pos - vec2<f32>(0.5)) + vec2<f32>(0.5);
+  let f = sample_pos - tc1;
+  let f2 = f * f;
+  let f3 = f2 * f;
+
+  let w0 = f2 - 0.5 * (f3 + f);
+  let w1 = 1.5 * f3 - 2.5 * f2 + vec2<f32>(1.0);
+  let w3 = 0.5 * (f3 - f2);
+  let w2 = vec2<f32>(1.0) - w0 - w1 - w3;
+
+  let w12 = w1 + w2;
+  let offset12 = w2 / max(w12, vec2<f32>(1e-5));
+  let uv0 = clamp((tc1 - vec2<f32>(1.0)) * inv_dim, vec2<f32>(0.0), vec2<f32>(1.0));
+  let uv3 = clamp((tc1 + vec2<f32>(2.0)) * inv_dim, vec2<f32>(0.0), vec2<f32>(1.0));
+  let uv12 = clamp((tc1 + offset12) * inv_dim, vec2<f32>(0.0), vec2<f32>(1.0));
+
+  let w_top = w12.x * w0.y;
+  let w_left = w0.x * w12.y;
+  let w_mid = w12.x * w12.y;
+  let w_right = w3.x * w12.y;
+  let w_bot = w12.x * w3.y;
+  let w_sum = w_top + w_left + w_mid + w_right + w_bot;
+
+  var res = textureSampleLevel(history_hdr, linear_sampler, vec2f(uv12.x, uv0.y), 0.0).rgb * w_top;
+  res += textureSampleLevel(history_hdr, linear_sampler, vec2f(uv0.x, uv12.y), 0.0).rgb * w_left;
+  res += textureSampleLevel(history_hdr, linear_sampler, uv12, 0.0).rgb * w_mid;
+  res += textureSampleLevel(history_hdr, linear_sampler, vec2f(uv3.x, uv12.y), 0.0).rgb * w_right;
+  res += textureSampleLevel(history_hdr, linear_sampler, vec2f(uv12.x, uv3.y), 0.0).rgb * w_bot;
+  return res / max(w_sum, 1e-5);
+}
+
+fn sample_history(support: u32, partial: vec4f, uv: vec2f, prev: vec2f, pixel: vec2i) -> vec3f {
+  var rgb: vec3f;
+  if (support == 3u) { rgb = partial.rgb; }
+  else if (all(prev == uv)) { rgb = textureLoad(history_hdr, pixel, 0).rgb; }
+  else if (support == 1u) { rgb = textureSampleLevel(history_hdr, linear_sampler, prev, 0.0).rgb; }
+  else { rgb = sample_history_catmull_rom(prev); }
+  return clamp(rgb, vec3f(0), vec3f(65504));
+}
 `;
 
-/** TsrParams occupies 80 bytes. Only the color filtering runs in f16. */
+/** TsrParams occupies 80 bytes. Variance clipping and blending run in f16. */
 export const TEX_TSR_TAA_RESOLVE_F16_WGSL = /* wgsl */ `
 enable f16;
 ${TSR_DEPTH_WGSL}
@@ -359,42 +412,6 @@ fn untonemap_weight_h(c: vec3<f16>) -> vec3<f16> {
   return c / max(1.0h - l, 1e-3h);
 }
 
-fn sample_history_catmull_rom_h(uv: vec2<f32>) -> vec3<f16> {
-  let dim = vec2<f32>(f32(tp.out_width), f32(tp.out_height));
-  let inv_dim = vec2<f32>(1.0) / max(dim, vec2<f32>(1.0));
-  let sample_pos = uv * dim;
-  let tc1 = floor(sample_pos - vec2<f32>(0.5)) + vec2<f32>(0.5);
-  let f = sample_pos - tc1;
-  let f2 = f * f;
-  let f3 = f2 * f;
-
-  let w0 = f2 - 0.5 * (f3 + f);
-  let w1 = 1.5 * f3 - 2.5 * f2 + vec2<f32>(1.0);
-  let w3 = 0.5 * (f3 - f2);
-  let w2 = vec2<f32>(1.0) - w0 - w1 - w3;
-
-  let w12 = w1 + w2;
-  let offset12 = w2 / max(w12, vec2<f32>(1e-5));
-  let uv0 = clamp((tc1 - vec2<f32>(1.0)) * inv_dim, vec2<f32>(0.0), vec2<f32>(1.0));
-  let uv3 = clamp((tc1 + vec2<f32>(2.0)) * inv_dim, vec2<f32>(0.0), vec2<f32>(1.0));
-  let uv12 = clamp((tc1 + offset12) * inv_dim, vec2<f32>(0.0), vec2<f32>(1.0));
-
-  let w_top = f16(w12.x * w0.y);
-  let w_left = f16(w0.x * w12.y);
-  let w_mid = f16(w12.x * w12.y);
-  let w_right = f16(w3.x * w12.y);
-  let w_bot = f16(w12.x * w3.y);
-  let w_sum = max(w_top + w_left + w_mid + w_right + w_bot, 1e-4h);
-
-  var res = vec3<f16>(0.0h);
-  res += vec3<f16>(clamp(textureSampleLevel(history_hdr, linear_sampler, vec2<f32>(uv12.x, uv0.y), 0.0).rgb, vec3<f32>(0.0), vec3<f32>(65000.0))) * w_top;
-  res += vec3<f16>(clamp(textureSampleLevel(history_hdr, linear_sampler, vec2<f32>(uv0.x, uv12.y), 0.0).rgb, vec3<f32>(0.0), vec3<f32>(65000.0))) * w_left;
-  res += vec3<f16>(clamp(textureSampleLevel(history_hdr, linear_sampler, vec2<f32>(uv12.x, uv12.y), 0.0).rgb, vec3<f32>(0.0), vec3<f32>(65000.0))) * w_mid;
-  res += vec3<f16>(clamp(textureSampleLevel(history_hdr, linear_sampler, vec2<f32>(uv3.x, uv12.y), 0.0).rgb, vec3<f32>(0.0), vec3<f32>(65000.0))) * w_right;
-  res += vec3<f16>(clamp(textureSampleLevel(history_hdr, linear_sampler, vec2<f32>(uv12.x, uv3.y), 0.0).rgb, vec3<f32>(0.0), vec3<f32>(65000.0))) * w_bot;
-  return max(res / w_sum, vec3<f16>(0.0h));
-}
-
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (gid.x >= tp.out_width || gid.y >= tp.out_height) { return; }
@@ -411,8 +428,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let unjitter_px = uv * in_dim + vec2<f32>(tp.jitter_x, tp.jitter_y);
   let unjitter_uv = clamp(unjitter_px / tex_dim, active_min, active_max);
   let cur_rgba = textureSampleLevel(current_hdr, linear_sampler, unjitter_uv, 0.0);
-  let cur_f32 = clamp(cur_rgba.rgb, vec3<f32>(0.0), vec3<f32>(65000.0));
-  let cur = vec3<f16>(cur_f32);
+  let cur_f32 = clamp(cur_rgba.rgb, vec3<f32>(0.0), vec3<f32>(65504.0));
 
   let in_max = vec2<i32>(i32(tp.in_width) - 1, i32(tp.in_height) - 1);
   let in_coord = clamp(vec2<i32>(unjitter_px), vec2<i32>(0), in_max);
@@ -446,14 +462,20 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     return;
   }
 
-  // 3x3 YCoCg variance box in f16 (values already tonemap-compressed in [0, 1] -> zero overflow risk!)
+  let hist_raw = sample_history(support, partial, uv, prev_uv, out_coord);
+  if (all(hist_raw == cur_f32)) {
+    textureStore(resolved_out, out_coord, vec4f(cur_f32, cur_rgba.a));
+    return;
+  }
+  // 3x3 YCoCg variance box in f16 after compression to [0, 1].
+  let exposure = history_exposure(cur_f32);
   var m1 = vec3<f16>(0.0h);
   var m2 = vec3<f16>(0.0h);
   for (var dy: i32 = -1; dy <= 1; dy = dy + 1) {
     for (var dx: i32 = -1; dx <= 1; dx = dx + 1) {
       let sc = clamp(in_coord + vec2<i32>(dx, dy), vec2<i32>(0), in_max);
-      let c_s = vec3<f16>(clamp(textureLoad(current_hdr, sc, 0).rgb, vec3<f32>(0.0), vec3<f32>(65000.0)));
-      let s = rgb_to_ycocg_h(tonemap_weight_h(c_s));
+      let c_s = clamp(textureLoad(current_hdr, sc, 0).rgb, vec3f(0), vec3f(65504));
+      let s = rgb_to_ycocg_h(tonemap_weight_h(vec3h(c_s * exposure)));
       m1 += s;
       m2 += s * s;
     }
@@ -465,18 +487,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let box_min = mean - sigma * gamma_h;
   let box_max = mean + sigma * gamma_h;
 
-  var hist_raw: vec3h;
-  if (support == 3u) {
-    hist_raw = vec3h(clamp(partial.rgb, vec3f(0), vec3f(65000)));
-  } else if (all(prev_uv == uv)) {
-    hist_raw = vec3h(clamp(textureLoad(history_hdr, out_coord, 0).rgb, vec3f(0), vec3f(65000)));
-  } else if (support == 1u) {
-    hist_raw = vec3h(clamp(textureSampleLevel(history_hdr, linear_sampler, prev_uv, 0.0).rgb, vec3f(0), vec3f(65000)));
-  } else { hist_raw = sample_history_catmull_rom_h(prev_uv); }
-  let hist_y = clamp(rgb_to_ycocg_h(tonemap_weight_h(hist_raw)), box_min, box_max);
+  let hist_y = clamp(rgb_to_ycocg_h(tonemap_weight_h(vec3h(hist_raw * exposure))), box_min, box_max);
   let hist_clamped = ycocg_to_rgb_h(hist_y);
 
-  let cur_tm = tonemap_weight_h(cur);
+  let cur_tm = tonemap_weight_h(vec3h(cur_f32 * exposure));
   let speed = length(vel * out_dim);
   let alpha = f16(clamp(mix(tp.blend_min, tp.blend_max, clamp(speed * 0.125, 0.0, 1.0)), 0.02, 0.95));
   // Match the f32 resolve's local rejection of displaced highlights.
@@ -486,7 +500,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   var reject = smoothstep(0.4h * scale, 0.8h * scale, max(delta.r, max(delta.g, delta.b)));
   if (support == 3u) { reject = mix(1.0h, reject, f16(partial.a)); }
   let blended = untonemap_weight_h(mix(hist_clamped, cur_tm, mix(alpha, 1.0h, reject)));
-  textureStore(resolved_out, out_coord, vec4<f32>(clamp(vec3<f32>(blended), vec3<f32>(0.0), vec3<f32>(65504.0)), cur_rgba.a));
+  textureStore(resolved_out, out_coord, vec4<f32>(clamp(vec3f(blended) / exposure, vec3f(0), vec3f(65504)), cur_rgba.a));
 }
 `;
 

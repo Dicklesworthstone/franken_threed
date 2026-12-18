@@ -249,8 +249,9 @@ shadows and model shading. No room lightmaps or probes run for this case.
 Studio filters the 512×512 reflection into up to three smaller levels.
 Each filter covers the visible region plus the pixels its neighbours need.
 On small, rigid floors with uniform uploaded normals and a predictable
-finish, Studio builds only the levels the material can sample. A roughness
-edit can add a missing level without recapturing an unchanged view.
+finish, Studio builds only the levels the material can sample. A draw can
+request another level from the same capture. Changing the floor material
+refreshes the capture because the floor can appear in a metal prop’s reflection.
 Varying normals, procedural grain and unknown finishes keep all three.
 The mirror, depth and filter levels still total 3.66 MiB. The
 reflected view approximates materials from base color, metalness and
@@ -293,8 +294,8 @@ The shader samples it along the line of sight to form tinted light shafts.
 It skips steps outside the projected window bounds and keeps the original
 sample positions, jitter and blocker tests inside them.
 Each illuminated segment contributes according to its length, pane tint
-and distance through the room air to the viewer. An entirely unlit ray
-adds no haze.
+and distance through the room air to the viewer. Where all three
+neighbouring rays miss the beam, Studio adds no haze.
 Camera and flashlight motion reuse this field. Opaque props can also
 interrupt the shafts and cast filtered shadows on the room. With a moving
 prop and a stationary group, the renderer caches the stationary depth and
@@ -635,7 +636,8 @@ HDR memory cap keeps the compact motion attachment. Orthographic views,
 devices with limited attachment space and pixels without object depth
 use camera depth for validation. Forward Studio skips this pass.
 
-The temporal filter checks each previous depth before mixing colours.
+When motion history and scene depth are available, the temporal filter
+checks the depth of each contributing sample before mixing colours.
 If only the outer samples fail, it uses the four central samples.
 If the rejected central samples carry less than one eighth of the
 bilinear weight, the filter rebalances the remaining samples and reduces
