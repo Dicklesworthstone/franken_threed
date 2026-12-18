@@ -125,14 +125,18 @@ function daylightBackdrop(camera,r,g,b){
 const daylightUnit=camera=>Math.max(1,Math.min(camera.near*40,camera.far/850));
 // A visible r186 Sky used alongside image lighting still carries its
 // original solar direction. The PMREM alone has lost that information.
-function skySun(draws,camera,three){
+function skySun(draws,camera,three,captured){
   let values;
   for(const d of draws){
     if(!d.program || !d.material.isShaderMaterial)continue;
-    if(Object.getOwnPropertyDescriptor(d.object,'isSky')?.value!==true)continue;
+    // A queued rigid draw can be a private view inheriting the source
+    // Sky. Only unwrap the exact view registered for this pass.
+    const proto=Object.getPrototypeOf(d.object);
+    const source=captured?.get(proto)===d.object?proto:d.object;
+    if(Object.getOwnPropertyDescriptor(source,'isSky')?.value!==true)continue;
     const m=d.material;
     // A replacement shader may interpret the same uniform names differently.
-    const sky=Object.getOwnPropertyDescriptor(Object.getPrototypeOf(d.object),'constructor')?.value;
+    const sky=Object.getOwnPropertyDescriptor(Object.getPrototypeOf(source),'constructor')?.value;
     const shader=sky && Object.getOwnPropertyDescriptor(sky,'SkyShader')?.value;
     if(!shader || m.vertexShader!==shader.vertexShader || m.fragmentShader!==shader.fragmentShader)return null;
     if(values || m.depthWrite || m.side!==three.BackSide || m.transparent ||
@@ -3892,7 +3896,7 @@ export async function createGpuThreeScene(device,scene,{
       const sun=allowSky&&!studio&&!daylight&&!lightSources.length&&phase==='all'&&!passOverride&&
         !fogFrame&&!arrayViews&&!clippingFrame?.planes.length&&!shadowFrame&&!drawCallbacksRan&&
         clearPolicy.loadOp!=='load'&&clearPolicy.depthLoadOp!=='load'&&sourceEnvironment()?.isTexture
-        ? skySun(opaque,camera,three) : null;
+        ? skySun(opaque,camera,three,passMaterialFrame?.instanceFrame?.objects) : null;
       if(sun&&studioFootprint)studio=skyGround(opaque,camera,sun,studioFootprint);
       const bulb=programPoint && !studio && !daylight && !sun && phase==='all' && !passOverride &&
         !arrayViews && !drawCallbacksRan && lightSources.filter(light=>light.isPointLight).length===1

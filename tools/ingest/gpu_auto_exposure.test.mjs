@@ -85,7 +85,7 @@ test('forward contact light rejects depth breaks and transparent donors and trac
       const values=[],edges=[],pairs=[],shadows=[],skies=[],roads=[],strips=[],donors=[],lamps=[],contacts=[],floors=[];
       const mask=device.createTexture({size:[1,1],format:'rgba8unorm',usage:6});
       const heights=device.createTexture({size:[32,32],format:'r16float',usage:6});
-      const keyValues=[];
+      const keyValues=[],authored=[];
       for(const count of [1,4]){
         const depth=device.createTexture({size,sampleCount:count,format:'depth32float',usage:20});
         const module=device.createShaderModule({code:codes[count===1?0:1]});
@@ -116,6 +116,7 @@ test('forward contact light rejects depth breaks and transparent donors and trac
             'var z=1.0; if(p.y<80 && p.x>=96 && p.x<128){z=.98;} '+
             'if(p.y<80 && p.x>=160 && p.x<192){z=.98-.02*(p.x-176.5)/128.0;} '+
             (sign===1?'return z;}':'return 1.0-z;}')+
+            '@fragment fn sky()->@builtin(frag_depth) f32 {return '+(sign===1?'1.0':'0.0')+';} '+
             // A level road 0.8 units below the eye facing an open blue sky.
             '@fragment fn road(@builtin(position) p:vec4f)->@builtin(frag_depth) f32 {'+
             'let z=1.0-max(0.0,floor(p.y)+0.5-64.0)/1024.0;'+
@@ -132,7 +133,7 @@ test('forward contact light rejects depth breaks and transparent donors and trac
             fragment:{module:fragment,entryPoint,targets:[]},multisample:{count},
             depthStencil:{format:'depth32float',depthWriteEnabled:true,depthCompare:'always'}});
           const fill=await depthPass('scene'),pair=await depthPass('pair'),road=await depthPass('road');
-          const offsetRoad=await depthPass('offset_road');
+          const offsetRoad=await depthPass('offset_road'),sky=await depthPass('sky');
           const ledge=await depthPass('ledge');
           // No pool, covering water, water behind the wall, water off to one side.
           const cases=[[0,0,0],[1,.6,0],[1,.4,0],[1,.6,2]];
@@ -151,6 +152,9 @@ test('forward contact light rejects depth breaks and transparent donors and trac
           // Same paving, subpixel depth offset and a quarter-turn of the road.
           cases.push([3,0,0,null,road,[0,1]],[3,0,0,null,offsetRoad,[0,1]],[3,0,0,null,road,[1,0]]);
           cases.push([3,0,0,null,ledge],[3,0,1,null,ledge]);
+          // The HDR source already includes the authored sky. Toggle the
+          // source hue without changing the sun or the receiver.
+          cases.push([8,0,0,null,sky],[8,0,1,null,sky],[8,1,0,null,sky],[8,1,1,null,sky]);
           // Polished, rough, then the red donor outside its declared bounds.
           cases.push([-2,1,-1.25],[-2,0,-1.25],[-2,1,4]);
           // A solid occluder split across blur bands must cast the same
@@ -159,6 +163,11 @@ test('forward contact light rejects depth breaks and transparent donors and trac
           // Empty, coplanar (1/8), above (1/2), outside the projected square.
           cases.push([7,0,0],[7,0x3000,0],[7,0x3800,0],[7,0x3800,10]);
           for(const [active,depthScale,offset,bands,depthPipeline,axis] of cases){
+            if(active===8){
+              const colors=pixels.slice();
+              for(let i=0;i<256*64;i++)colors.set(offset?[20,20,235,255]:[235,20,20,255],4*i);
+              device.queue.writeTexture({texture:input},colors,{bytesPerRow:1024},size);
+            }
             if(depthPipeline===ledge){
               const colors=pixels.slice();
               for(let i=0;i<256*64;i++)colors.set(i<256*57 && offset?[255,0,0,255]:[0,0,255,255],i*4);
@@ -168,7 +177,9 @@ test('forward contact light rejects depth breaks and transparent donors and trac
             if(bands)device.queue.writeTexture({texture:mask},new Uint8Array(bands),{},[1,1]);
             if(active===7)device.queue.writeTexture({texture:heights},
               new Uint16Array(32*32).fill(depthScale),{bytesPerRow:64},[32,32]);
-            device.queue.writeBuffer(info,0,new Float32Array(active===7?
+            device.queue.writeBuffer(info,0,new Float32Array(active===8?
+              [1,0,0,0,sign,0,0,3,.5,0,0,.1,0,-.8,-5,.1,0,1,0,2,1,0,0,1,0,.6,-.8,depthScale,depthScale,depthScale]:
+              active===7?
               [1,0,0,0,sign,0,0,-1,.5,0,0,.125,offset,-1,-.2,.1,0,1,0,2,1,0,0,1,0,0,0,1]:
               active===5?
               [1,0,0,0,sign,0,0,5,.5,0,0,0,0,1,0,depthScale,.1,0,0,offset,0,0,.1,0,.1,0,0,0]:
@@ -195,7 +206,11 @@ test('forward contact light rejects depth breaks and transparent donors and trac
             enc.copyTextureToBuffer({texture:target},{buffer:read,bytesPerRow:1024},size);
             device.queue.submit([enc.finish()]);await read.mapAsync(1);
             const data=new Uint8Array(read.getMappedRange());
-            if(active===7)keyValues.push(data[4*(256*64+144)+1]);
+            if(active===8){
+              const rgb=y=>Array.from(data.slice(4*(y*256+144),4*(y*256+144)+3));
+              authored.push([rgb(43),rgb(84)]);
+              device.queue.writeTexture({texture:input},pixels,{bytesPerRow:1024},size);
+            }else if(active===7)keyValues.push(data[4*(256*64+144)+1]);
             else if(active===6){
               for(const x of [20,92,94,158,222]){
                 let sum=0;
@@ -225,10 +240,17 @@ test('forward contact light rejects depth breaks and transparent donors and trac
         depth.destroy();
       }
       for(const resource of [input,target,info,read,mask,heights])resource.destroy();
-      return {values,edges,pairs,shadows,skies,roads,strips,donors,lamps,contacts,floors,keyValues};
+      return {values,edges,pairs,shadows,skies,roads,strips,donors,lamps,contacts,floors,keyValues,authored};
     }`,codes);
     assert.equal(gpu.ok,true,JSON.stringify(gpu));
     const {values,edges,pairs,shadows,skies,roads,strips}=gpu.result;
+    assert.equal(gpu.result.authored.length,16);
+    for(let i=0;i<16;i+=2){
+      const [[redSky,red],[blueSky,blue]]=gpu.result.authored.slice(i,i+2);
+      assert.deepEqual(redSky,[235,20,20]);
+      assert.deepEqual(blueSky,[20,20,235]);
+      assert.ok(red[0]>blue[0]+8 && blue[2]>red[2]+8,JSON.stringify({red,blue}));
+    }
     assert.equal(gpu.result.keyValues.length,16);
     for(let i=0;i<16;i+=4){
       const [empty,level,above,outside]=gpu.result.keyValues.slice(i,i+4);

@@ -761,6 +761,17 @@ fn studio_surface(p:vec2i,inv:f32,normal:vec3f,color:vec3f) -> vec3f {
   return base*(1.0-weight*gloss)+weight*finish*bounce;
 }
 ${DAYLIGHT_SKY_WGSL}
+// An authored Sky already occupies the clear samples of the linear HDR
+// source. A partially covered resolve cannot supply sky radiance alone.
+fn reflected_sky_texel(q:vec2i) -> vec4f {
+  if(any(q<vec2i(0)) || any(q>=vec2i(textureDimensions(contact_z)))){return vec4f(0);}
+  let clear=select(1.0,0.0,info.contact.x<0.0);
+  if(textureLoad(contact_z,q,0)!=clear){return vec4f(0);}
+  ${samples===4 ? `if(textureLoad(contact_z,q,1)!=clear || textureLoad(contact_z,q,2)!=clear ||
+     textureLoad(contact_z,q,3)!=clear){return vec4f(0);}` : ""}
+  let sky=textureLoad(source,q,0);
+  return select(vec4f(0),vec4f(sky.rgb,1),sky.a>=0.999);
+}
 // A thin water film on satin paving. The same hollows absorb diffuse
 // light, settle the reflected normal and narrow the reflection cone.
 fn paving_light(uv:vec2f,ray:vec3f,dir:vec3f,normal:vec3f,sample_depth:f32,color:vec3f,key:vec3f) -> vec3f {
@@ -867,9 +878,20 @@ fn paving_light(uv:vec2f,ray:vec3f,dir:vec3f,normal:vec3f,sample_depth:f32,color
   // A smooth pool resolves clouds. A broken coat also sees diffuse
   // skylight across the wider cone, even when its center hits white cloud.
   if(hit_depth==0.0){
-    let clear=select(info.sweep_clear.rgb,vec3f(0.18,0.39,0.72),ground);
-    let clouds=daylight_sky(reflected_dir,select(info.surface[2].xyz,info.sweep_clear.xyz,ground),clear,key);
-    mirror=mix(clouds,clear,plane.w*(1.0-0.84*film));
+    if(ground){
+      // No independent PMREM is guaranteed to match this frame's Sky.
+      let center=reflected_sky_texel(vec2i(sample_px));
+      if(center.w==0.0){return base;}
+      let dx=vec2f(width,0);
+      let dy=dx.yx;
+      let sky=2.0*center+reflected_sky_texel(vec2i(sample_px+dx))+reflected_sky_texel(vec2i(sample_px-dx))
+        +reflected_sky_texel(vec2i(sample_px+dy))+reflected_sky_texel(vec2i(sample_px-dy));
+      mirror=sky.rgb/sky.w;
+    }else{
+      let clear=info.sweep_clear.rgb;
+      let clouds=daylight_sky(reflected_dir,info.surface[2].xyz,clear,key);
+      mirror=mix(clouds,clear,plane.w*(1.0-0.84*film));
+    }
   }else{
     // The trace already sampled the center depth. Reject unrelated
     // foreground donors before fetching their color. Use relative
@@ -901,7 +923,8 @@ fn paving_light(uv:vec2f,ray:vec3f,dir:vec3f,normal:vec3f,sample_depth:f32,color
   let edge=min(sample_px,size-sample_px);
   let confidence=smoothstep(0.0,2.0*width,min(edge.x,edge.y));
   let coat=select(0.068+0.17*wet+0.762*film,0.37+0.25*wet+0.38*film,ground)*(1.0-0.86*joint*relief);
-  let glancing=glint*(1.0-film)*wet*fresnel;
+  // In the authored Sky layout sweep_clear holds a direction, not RGB.
+  let glancing=select(glint*(1.0-film)*wet*fresnel,0.0,ground);
   return mix(base,mirror,support*confidence*coat*fresnel)+info.sweep_clear.rgb*0.53*glancing;
 }
 // Along a directional ray, both the pixel offset and the inverse depth
@@ -986,11 +1009,9 @@ fn sky_light(p:vec2i,color:vec3f,inv:f32,normal:vec3f,uncovered:f32) -> vec3f {
   let solar=mix(vec3f(1,0.96,0.89),vec3f(1.42,0.72,0.32),low);
   if(uncovered>0.0){
     let dir=normalize(vec3f(dot(ray,east),dot(ray,up),dot(ray,south)));
-    let altitude=smoothstep(-0.15,0.48,dir.y);
-    let zenith=mix(vec3f(1.16,0.70,0.41),vec3f(0.07,0.34,0.78),altitude);
-    let deck=clamp(info.lifts.x*info.lifts.y*3.5,0.0,1.0);
-    let cloud=daylight_sky(dir,sun,vec3f(0.18,0.39,0.72),0.45*solar*saturate(info.sweep_clear.w));
-    var sky=mix(color,color*mix(zenith,cloud,deck*smoothstep(0.0,0.13,dir.y)),0.86);
+    // The source has already shaded clouds and the sun disc, including
+    // its MSAA silhouette. Only the optional ground needs composition.
+    var sky=color;
     ${studioShadows ? `if(grounded && dir.y<0.0){
       let c=info.surface[0].xyz;
       let depth=dot(c,up)/dot(ray,up);

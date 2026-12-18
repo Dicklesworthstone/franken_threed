@@ -1837,6 +1837,39 @@ test('Studio fits the daylight map off origin, reuses it and respects authored s
   }finally{renderer.dispose();subject.geometry.dispose();subject.material.dispose();}
 });
 
+test('Studio tracks the live r186 Sky independently of its captured environment',async()=>{
+  const TC=await import(pathToFileURL(path.join(root,'build/three.module.js')));
+  const {Sky}=await import(pathToFileURL(path.join(root,'examples/jsm/objects/Sky.js')));
+  const Renderer=createWebGLRendererClass(TC,{visualPreset:'studio',forwardStudio:true});
+  const scene=new TC.Scene(),camera=new TC.PerspectiveCamera(55,2,.1,100);
+  const sky=new Sky(),values=sky.material.uniforms;
+  sky.scale.setScalar(50);
+  values.sunPosition.value.set(0,.6,-.8);
+  scene.add(sky);
+  const map=scene.environment=new TC.DataTexture(new Uint8Array(336*256*4).fill(255),336,256);
+  map.mapping=TC.CubeUVReflectionMapping;map.needsUpdate=true;
+  const renderer=new Renderer({canvas:canvasFixture().canvas,device:recordingDevice()});
+  const draw=async()=>{
+    await renderer.renderAsync(scene,camera);
+    return renderer._dispatcher.entry(scene).bridge.lastRenderMetadata.contactSun;
+  };
+  try{
+    await renderer.init();
+    const first=await draw();
+    assert.equal(first[11],1);
+    values.cloudCoverage.value=values.cloudDensity.value=values.showSunDisc.value=0;
+    values.time.value=2;
+    camera.rotation.y=.4;
+    const next=await draw();
+    assert.deepEqual([next[3],next[7],next[11]],[0,0,0]);
+    assert.notEqual(next[0],first[0]);
+    assert.equal(scene.environment,map);
+    sky.material.fragmentShader+='\n// custom sky';
+    sky.material.needsUpdate=true;
+    assert.equal(await draw(),null);
+  }finally{renderer.dispose();sky.geometry.dispose();sky.material.dispose();map.dispose();}
+});
+
 test('Studio fields require dense opaque depth, active environment illumination and a sky clear',async()=>{
   const TC=await import(pathToFileURL(path.join(root,'build/three.module.js')));
   const Renderer=createWebGLRendererClass(TC,{visualPreset:'studio',forwardStudio:true});
