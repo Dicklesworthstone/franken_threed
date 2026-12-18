@@ -842,6 +842,8 @@ fn window_light(panel:vec4f,width:vec2f,eye_depth:f32,slope:vec2f,sun:vec3f,seed
   let pixel=max(0.001,max(width.x,width.y));
   let detail=1.0-smoothstep(0.016,0.095,pixel);
   let tint=draw_info.uv_y.rgb;
+  let transmission=draw_info.world_from_local[3].w;
+  let sunlight=daylight_key(draw_info.uv_x.w*transmission,draw_info.uv_y.w);
   let natural=tint*vec3f(0.67,0.62,0.52);
   let variation=fract(vec3f(0.21,0.64,0.31)+seed*vec3f(0.72,1.51,2.33));
   let wide=shop && half_size.x>half_size.y*0.88;
@@ -872,10 +874,10 @@ fn window_light(panel:vec4f,width:vec2f,eye_depth:f32,slope:vec2f,sun:vec3f,seed
     let covered=smoothstep(-pixel,pixel,min(mask,min(edge.x,edge.y)));
     if(covered>0.0){
       let light_edge=half_size-abs(cloth+0.19*sun_slope);
-      let direct=draw_info.uv_x.w*max(0.0,sun.z)*smoothstep(-pixel-0.013,pixel+0.013,min(light_edge.x,light_edge.y));
+      let direct=max(0.0,sun.z)*smoothstep(-pixel-0.013,pixel+0.013,min(light_edge.x,light_edge.y));
       let ambient=natural*(0.28+0.61*smoothstep(0.0,0.29,min(edge.x,edge.y)));
       let linen=mix(vec3f(0.31,0.35,0.38),vec3f(0.78,0.56,0.36),variation.y);
-      let light=ambient+vec3f(1.0,0.82,0.63)*direct*0.56;
+      let light=ambient+sunlight*direct*0.56;
       var fabric=linen*light;
       if(variation.x>0.53){
         let slat=fract(mask*22.0);
@@ -889,7 +891,7 @@ fn window_light(panel:vec4f,width:vec2f,eye_depth:f32,slope:vec2f,sun:vec3f,seed
         let wave=59.0*(abs(cloth.x)-0.26*mask)+0.68*sin(19.0*cloth.x+variation.y*7.0)+0.73*cloth.y;
         let fold=sin(wave);
         let tilt=cos(wave)*sign(cloth.x);
-        let key=max(0.0,sun.z+0.91*tilt*sun.x)*saturate(direct);
+        let key=max(0.0,sun.z+0.91*tilt*sun.x)*saturate(direct*draw_info.uv_x.w*transmission);
         let relief=(0.59+0.31*fold)*(0.66+0.5*key);
         let hem=1.0-0.49*exp2(-92.0*abs(mask-0.023));
         fabric*=mix(0.57,relief*hem,detail);
@@ -921,7 +923,7 @@ fn window_light(panel:vec4f,width:vec2f,eye_depth:f32,slope:vec2f,sun:vec3f,seed
     sunlit*=1.0-0.93*smoothstep(-penumbra,penumbra,mask);
   }
   let incidence=select(sun.z,select(-sign(hit.x)*sun.x,-sign(hit.y)*sun.y,overhead),z<depth);
-  lit+=paint*vec3f(1,0.77,0.49)*draw_info.uv_x.w*sunlit*max(0.0,incidence)*smoothstep(0.0,0.08,sun.z);
+  lit+=paint*sunlight*sunlit*max(0.0,incidence)*smoothstep(0.0,0.08,sun.z);
   if(wide && !overhead && (side != (variation.x<0.58))){
     // Backlit cabinets. Vary the profile and spacing of the contents on
     // each shelf and integrate them into the wash at a distance.
@@ -1611,7 +1613,7 @@ ${matcap ? "" : `fn illuminate(base: vec3<f32>, position: vec3<f32>, normal: vec
       let ray=reflect(-view,normal);
       let sun=draw_info.uv_x;
       let clear=draw_info.uv_y;
-      let solar=sun.w*mix(vec3f(1),vec3f(1.32,0.81,0.42),clear.w);
+      let solar=daylight_key(sun.w,clear.w);
       let clouds=daylight_sky(ray,sun.xyz,clear.rgb,solar);
       let horizon=smoothstep(-0.17,0.28,ray.y);
       let sky_light=mix(clear.rgb*vec3f(0.14,0.13,0.12),clouds,horizon);
@@ -4663,6 +4665,9 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
               for (let k = 0; k < 4; k++) staged[offset + 24 + k] = sky[8 + k];
               for (let k = 0; k < 3; k++) staged[offset + 28 + k] = sky[12 + k];
               staged[offset + 31] = sky[7];
+              // The affine transform only consumes xyz. Preserve the
+              // unattenuated key for glazing's own reflected cloud field.
+              staged[offset + 47] = 1 - (input.source.cloudShade ?? 0);
             }
           }
           if (visualQuality?.forwardStudio && (record.mapMask & 1)) {

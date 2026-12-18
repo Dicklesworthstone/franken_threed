@@ -830,6 +830,7 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
                 ...(contactSamples ? {contactDepth: handles.depth, contactWater:renderMeta?.contactWater} : {}),
                 ...(studioSweep ? {contactGround: renderMeta.contactGround, studioShadow: renderMeta.studioShadow} : {}),
                 ...(daylightSky ? {contactSky: renderMeta.contactSky} : {}),
+                ...(plainStage && (daylightSky || sun) ? {cloudShade:renderMeta.cloudShade} : {}),
                 ...(plainStage && !daylightSky && sun ? {contactSun: sun} : {}),
                 ...(plainStage && authoredExposure && renderMeta?.contactLamp ? {contactLamp: renderMeta.contactLamp} : {}),
                 ...(plainStage && renderMeta?.contactCatcher ? {contactCatcher: renderMeta.contactCatcher} : {}),

@@ -430,7 +430,11 @@ uploaded box attributes between the sky draw and the environment capture.
 
 With an unmodified r186 `Sky`, environment lighting and no explicit
 lights, Forward Studio can use the sky's sun direction in a perspective
-view. It estimates short shadows from the visible depth buffer. Occluders
+view. It estimates cloud opacity in that direction from the sky's noise,
+drift and density. A cloud softens the added light and its ground shadow.
+Hiding the solar disc alone leaves the light on. Camera motion reuses
+the world-space estimate. The original sky and captured environment keep
+their own radiance. Studio estimates short shadows from the visible depth buffer. Occluders
 outside the view cannot contribute to those shadows. For a compact model
 where one rigid assembly dominates, Studio also projects that assembly
 onto a matte ground plane. Moving details with separate transforms stay
@@ -472,7 +476,10 @@ with color and occlusion maps can also receive less frontal fill.
 On a blue clear color, a single field of at least 64 opaque standard
 instances lit by an environment can receive a cloud bank, distance haze
 and short directional shadows in the existing depth pass for composition.
-The light direction is inferred. Six depth samples look for nearby blockers,
+The light direction is inferred. Studio samples its generated cloud field
+along that direction for the added key, highlights and haze. The same
+estimate reaches sunlit window interiors on eligible facades. Reflected
+sky already includes the clouds. Six depth samples look for nearby blockers,
 so shadows can disappear at a screen edge. Alpha canvases, authored fog
 and materials that disable depth writes keep their own presentation.
 

@@ -1857,7 +1857,31 @@ test('Studio tracks the live r186 Sky independently of its captured environment'
     await renderer.init();
     const first=await draw();
     assert.equal(first[11],1);
-    values.cloudCoverage.value=values.cloudDensity.value=values.showSunDisc.value=0;
+    const shade=()=>renderer._dispatcher.entry(scene).bridge.lastRenderMetadata.cloudShade;
+    // At the origin the cloud gradient vanishes. Unit coverage leaves a
+    // depth of 1/2. Density, not disc visibility, sets the transmission.
+    values.cloudScale.value=0;
+    values.cloudCoverage.value=1;
+    values.cloudDensity.value=.5;
+    values.time.value=0;
+    await draw();
+    const covered=shade();
+    assert.ok(Math.abs(covered-(1-Math.exp(-3)))<1e-6,String(covered));
+    camera.rotation.y=.2;
+    values.showSunDisc.value=0;
+    await draw();
+    assert.equal(shade(),covered);
+    values.time.value=83;
+    await draw();
+    assert.notEqual(shade(),covered);
+    values.cloudDensity.value=0;
+    await draw();
+    assert.equal(shade(),0);
+    values.cloudDensity.value=1;
+    values.cloudCoverage.value=0;
+    await draw();
+    assert.equal(shade(),0);
+    values.cloudDensity.value=0;
     values.time.value=2;
     camera.rotation.y=.4;
     const next=await draw();
@@ -1933,6 +1957,20 @@ test('Studio follows daylight and resident paving while respecting authored back
       if(alpha){assert.equal(sky,null);continue;}
       assert.deepEqual([...sky.slice(8,11)],[...new Float32Array([-0,.6,-.8])]);
       assert.deepEqual([...material().slice(24,32)],[...sky.slice(8,15),sky[7]]);
+      const shade=()=>renderer._dispatcher.entry(scene).bridge.lastRenderMetadata.cloudShade;
+      const firstShade=shade();
+      assert.equal(material()[47],Math.fround(1-firstShade));
+      camera.rotation.y=.21;
+      await draw();
+      assert.equal(shade(),firstShade);
+      camera.rotation.y=0;
+      sun.position.set(2,1,5);
+      await draw();
+      assert.notEqual(shade(),firstShade);
+      assert.equal(material()[47],Math.fround(1-shade()));
+      sun.position.set(0,3,-4);
+      await draw();
+      assert.equal(shade(),firstShade);
       const code=submittedSurfaceDraws(device).at(-1).pipeline.fragment.module.code;
       assert.match(code,/exterior_finish\(input.panel/);
       assert.match(code,/daylight_sky\(ray,sun.xyz/);

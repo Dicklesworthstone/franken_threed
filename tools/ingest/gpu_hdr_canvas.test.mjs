@@ -299,21 +299,21 @@ for(const sampleCount of [1,4]) test(`automatic forward output samples ${sampleC
   assert.deepEqual([...payload.slice(0,41)],[-2,.5,.125,.25,0,...pair]);
   assert.ok(payload.slice(41).every(x=>x===0));
   const contactSky=new Float32Array([1,0,0,.1,0,1,0,.5,0,.6,-.8,.65,.4,.55,.7,1,0,0,-2,.3,1,2,6,8]);
-  f.source.bridge.lastRenderMetadata={contactSky};
+  f.source.bridge.lastRenderMetadata={contactSky,cloudShade:0.375};
   owner.render({camera});
   assert.equal(owner.diagnostics.renderer.daylightSky,true);
   assert.equal(owner.diagnostics.renderer.studioSweep,false);
   const sky=f.calls.writes.at(-1).bytes;
   assert.deepEqual([...new Float32Array(sky.buffer,sky.byteOffset+sky.byteLength-size,29)],
-    [2,.5,.125,.25,0,...contactSky]);
+    [2,.5,.125,.25,.375,...contactSky]);
   // Without the projected mask, keep the sky basis instead of reading
   // a model center as the world X axis. Cloud settings stay independent.
   const contactSun=new Float32Array([1,0,0,.4,0,1,0,.6,-.8,.19,.56,1]);
-  f.source.bridge.lastRenderMetadata={contactSun,contactGround};
+  f.source.bridge.lastRenderMetadata={contactSun,contactGround,cloudShade:0.625};
   owner.render({camera});
   const solar=f.calls.writes.at(-1).bytes;
-  assert.deepEqual([...new Float32Array(solar.buffer,solar.byteOffset+solar.byteLength-size,23)],
-    [3,.5,.125,.25,0,...contactSun,...contactSun.slice(8),contactSun[3],contactSun[7]]);
+  assert.deepEqual([...new Float32Array(solar.buffer,solar.byteOffset+solar.byteLength-size,24)],
+    [3,.5,.125,.25,0,...contactSun,...contactSun.slice(8),contactSun[3],contactSun[7],.625]);
   const contactCatcher=new Float32Array([0,1,0,2,1,0,0,0,0,0,1,0,.1,0,0,0]);
   f.source.bridge.lastRenderMetadata={contactCatcher};
   owner.render({camera});

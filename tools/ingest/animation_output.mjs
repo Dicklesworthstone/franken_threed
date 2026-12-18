@@ -995,7 +995,9 @@ fn daylight(p:vec2i,color:vec3f,inv:f32,uncovered:f32,normal:vec3f) -> vec3f {
   let dir=normalize(vec3f(dot(x,ray),dot(up,ray),dot(cross(x,up),ray)));
   let clear=info.sweep_clear.rgb;
   let sun=info.surface[2].xyz;
-  let key=info.surface[2].w*mix(vec3f(1),vec3f(1.32,0.81,0.42),info.surface[1].w);
+  let key=daylight_key(info.surface[2].w,info.surface[1].w);
+  // The sky and its reflections already include their own cloud mask.
+  let transmission=1.0-info.lens.w;
   let field=info.sweep_clear.w<0.0;
   var sky=vec3f(0);
   if(uncovered>0.0){
@@ -1015,7 +1017,7 @@ fn daylight(p:vec2i,color:vec3f,inv:f32,uncovered:f32,normal:vec3f) -> vec3f {
   // the first few metres alone, cap the veil for very large worlds.
   let distance=length(ray)*info.surface[0].w*abs(info.sweep_clear.w)/max(inv,1e-9);
   let veil=min(0.47,1.0-exp2(-0.0019*max(0.0,distance-9.0)));
-  let air=clear*0.94+key*(0.29/(1.0+6.0*max(0.0,1.0-dot(dir,sun))));
+  let air=clear*0.94+transmission*key*(0.29/(1.0+6.0*max(0.0,1.0-dot(dir,sun))));
   if(uncovered>0.0){
     let covered=max(vec3f(0),textureLoad(source,p,0).rgb-clear*uncovered);
     return covered*(1.0-veil)+air*(veil*(1.0-uncovered))+sky*uncovered;
@@ -1026,9 +1028,11 @@ fn daylight(p:vec2i,color:vec3f,inv:f32,uncovered:f32,normal:vec3f) -> vec3f {
     let nl=saturate(dot(light,normal));
     var shade=0.0;
     if(nl>0.0){shade=projected_occlusion(p,ray,light,inv,6);}
-    let diffuse=vec3f(0.31,0.39,0.54)+vec3f(1.58,1.12,0.78)*(nl*(1.0-shade));
+    let beam=transmission*(1.0-shade);
+    let diffuse=mix(vec3f(0.31,0.39,0.54),clear,0.18*info.lens.w)+
+      daylight_key(1.0,info.surface[1].w)*vec3f(1.44,1.16,0.95)*(nl*beam);
     let sheen=pow(saturate(dot(reflect(normalize(ray),normal),light)),18.0);
-    surface=color*diffuse+key*(sheen*(1.0-shade)*min(1.0,max(color.g,color.b)));
+    surface=color*diffuse+key*(sheen*beam*min(1.0,max(color.g,color.b)));
   }
   if(info.lifts.w>0.0 && dir.y<0.0){
     surface=paving_light(uv,ray,dir,normal,info.surface[0].w/max(inv,1e-9),color,key);
@@ -1046,6 +1050,7 @@ fn sky_light(p:vec2i,color:vec3f,inv:f32,normal:vec3f,uncovered:f32) -> vec3f {
   let sun=info.sweep_clear.xyz;
   let key=sun.x*east+sun.y*up+sun.z*south;
   let low=1.0-smoothstep(0.08,0.55,sun.y);
+  let transmission=1.0-info.lifts.z;
   let solar=mix(vec3f(1,0.96,0.89),vec3f(1.42,0.72,0.32),low);
   if(uncovered>0.0){
     let dir=normalize(vec3f(dot(ray,east),dot(ray,up),dot(ray,south)));
@@ -1061,8 +1066,8 @@ fn sky_light(p:vec2i,color:vec3f,inv:f32,normal:vec3f,uncovered:f32) -> vec3f {
       let near=(1.0-smoothstep(8.0,64.0,r2))*smoothstep(0.0,0.18,-dir.y);
       let shade=studio_key_shadow(uv);
       let matte=mix(vec3f(0.46,0.35,0.31),vec3f(0.105,0.135,0.19),smoothstep(0.0,0.57,-dir.y));
-      let shadow=mix(vec3f(1),vec3f(0.18,0.25,0.37),shade)*(1.0-0.52*exp2(-1.5*r2));
-      var floor_light=matte*shadow;
+      let shadow=mix(vec3f(1),vec3f(0.18,0.25,0.37),shade*transmission)*(1.0-0.52*exp2(-1.5*r2));
+      var floor_light=matte*shadow*mix(vec3f(0.70,0.76,0.84),vec3f(1),transmission);
       if(r2<24.0 && near>0.0){
         let uv0=(vec2f(p)+0.5)/extent;
         let gloss=paving_light(uv0,ray,dir,up,depth,floor_light,0.45*solar);
@@ -1082,7 +1087,8 @@ fn sky_light(p:vec2i,color:vec3f,inv:f32,normal:vec3f,uncovered:f32) -> vec3f {
     shade=projected_occlusion(p,ray,key,inv,10);
     ${studioShadows ? "}" : ""}
   }
-  let diffuse=vec3f(0.52,0.68,0.87)+solar*(ndl*(1.0-shade)*0.94);
+  let fill=mix(vec3f(0.52,0.68,0.87),vec3f(0.76,0.81,0.88),info.lifts.z);
+  let diffuse=fill+solar*(ndl*transmission*(1.0-shade)*0.94);
   let energy=max(color.r,max(color.g,color.b));
   return mix(color*diffuse,color,smoothstep(1.3,4.5,energy));
 }
@@ -1259,6 +1265,9 @@ fn cloud_noise(p:vec2f) -> f32 {
   let t=f*f*(3.0-2.0*f);
   let rows=mix(v.xz,v.yw,t.x);
   return mix(rows.x,rows.y,t.y);
+}
+fn daylight_key(power:f32,warmth:f32) -> vec3f {
+  return power*mix(vec3f(1),vec3f(1.32,0.81,0.42),saturate(warmth));
 }
 fn daylight_sky(dir:vec3f,sun:vec3f,clear:vec3f,key:vec3f) -> vec3f {
   let elevation=max(0.0,dir.y);
@@ -1807,7 +1816,7 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
         object(frame, "output frame");
         for (const key of Object.keys(frame))
           if (
-            !["source", "target", "toneMapping", "exposure", "inputAlpha", "outputAlpha", "timestamp", "autoExposureBuffer", "localExposureView", "localExposureSampler", "contactDepth", "contactProjection", "contactWater", "contactGround", "contactSky", "contactSun", "contactLamp", "contactCatcher", "studioShadow", "automaticTone", "sensorGlare"].includes(
+            !["source", "target", "toneMapping", "exposure", "inputAlpha", "outputAlpha", "timestamp", "autoExposureBuffer", "localExposureView", "localExposureSampler", "contactDepth", "contactProjection", "contactWater", "contactGround", "contactSky", "contactSun", "cloudShade", "contactLamp", "contactCatcher", "studioShadow", "automaticTone", "sensorGlare"].includes(
               key,
             )
           )
@@ -1892,6 +1901,13 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
                 data.setFloat32(contactOffset+28,shadow.scale,true);
               }
               for(let i=0;i<surface.length;i++)data.setFloat32(contactOffset+32+i*4,surface[i],true);
+              if(sun || (!water && sky)){
+                // Authored ground uses lens.w for the shadow scale. Its
+                // third lift and the inferred sky's lens.w are otherwise free.
+                const shade=frame.cloudShade??0;
+                if(!Number.isFinite(shade) || shade<0 || shade>1)fail("OPTIONS","Invalid daylight occlusion");
+                data.setFloat32(contactOffset+(sun?104:28),shade,true);
+              }
               if(sun){
                 if(!(sun instanceof Float32Array && sun.length===12 && sun.every(Number.isFinite) && sun[9]>0) ||
                    (ground && surface.length!==16))fail("OPTIONS","Invalid solar projection");

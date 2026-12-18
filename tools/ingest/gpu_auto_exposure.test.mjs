@@ -87,7 +87,7 @@ test('forward contact light rejects depth breaks and transparent donors and trac
       const heights=device.createTexture({size:[32,32],format:'r16float',usage:6});
       const keyValues=[],authored=[],folds=[],pans=[];
       const shifts=[-37,-40,-42,-43,-44,-46,-49],wallShifts=[0,-51,-53,-55,-56,-57,-58,-59,-60,-61,-62];
-      const walls=[],blockedSky=[],partial=[];
+      const walls=[],blockedSky=[],partial=[],sunlit=[];
       const stone=pixels.slice();
       new Uint32Array(stone.buffer).fill(0xffa0a0a0);
       const rolls=[[0,1],[0,-1],[1,0],[-1,0],[-Math.SQRT1_2,Math.SQRT1_2]];
@@ -195,6 +195,9 @@ test('forward contact light rejects depth breaks and transparent donors and trac
           // The projection has left the image. An unrelated border color
           // cannot stand in for the missing authored environment.
           for(const hue of [0,1])cases.push([8,1,hue,null,sky,null,-48]);
+          // A diffuse face sees a dimmer synthetic key under a cloud.
+          // Hiding only the authored sun disc leaves that key unchanged.
+          cases.push([9,0,1],[9,0,0],[9,.95,1]);
           // Polished, rough, then the red donor outside its declared bounds.
           cases.push([-2,1,-1.25],[-2,0,-1.25],[-2,1,4]);
           // A solid occluder split across blur bands must cast the same
@@ -236,7 +239,9 @@ test('forward contact light rejects depth breaks and transparent donors and trac
             if(bands)device.queue.writeTexture({texture:mask},new Uint8Array(bands),{},[1,1]);
             if(active===7)device.queue.writeTexture({texture:heights},
               new Uint16Array(32*32).fill(depthScale),{bytesPerRow:64},[32,32]);
-            device.queue.writeBuffer(info,0,new Float32Array(active===8?
+            device.queue.writeBuffer(info,0,new Float32Array(active===9?
+              [1,0,0,0,sign,0,0,3,.5,0,0,0,1,0,0,1,0,1,0,.5,0,.6,.8,offset,0,.6,.8,offset,1,.5,depthScale]:
+              active===8?
               [1,0,0,0,sign,0,0,3,.5,0,dy/128,.1,0,-.8,-5,.1,0,1,0,2,1,0,0,1,0,.6,-.8,depthScale,depthScale,depthScale]:
               active===7?
               [1,0,0,0,sign,0,0,-1,.5,0,0,.125,offset,-1,-.2,.1,0,1,0,2,1,0,0,1,0,0,0,1]:
@@ -281,7 +286,8 @@ test('forward contact light rejects depth breaks and transparent donors and trac
               if(dy)blockedSky.push(rgb(84+dy));
               else authored.push([rgb(43),rgb(84)]);
               device.queue.writeTexture({texture:input},pixels,{bytesPerRow:1024},size);
-            }else if(active===7)keyValues.push(data[4*(256*64+144)+1]);
+            }else if(active===9)sunlit.push(data[4*(256*90+144)+1]);
+            else if(active===7)keyValues.push(data[4*(256*64+144)+1]);
             else if(active===6){
               for(const x of [20,92,94,158,222]){
                 let sum=0;
@@ -317,7 +323,7 @@ test('forward contact light rejects depth breaks and transparent donors and trac
         depth.destroy();
       }
       for(const resource of [input,target,info,read,mask,heights])resource.destroy();
-      return {values,edges,pairs,shadows,skies,roads,strips,donors,lamps,contacts,floors,keyValues,authored,folds,pans,pathLength:shifts.length*rolls.length,walls,wallShifts,partial,blockedSky};
+      return {values,edges,pairs,shadows,skies,roads,strips,donors,lamps,contacts,floors,keyValues,authored,folds,pans,pathLength:shifts.length*rolls.length,walls,wallShifts,partial,blockedSky,sunlit};
     }`,codes);
     assert.equal(gpu.ok,true,JSON.stringify(gpu));
     const {values,edges,pairs,shadows,skies,roads,strips}=gpu.result;
@@ -327,6 +333,12 @@ test('forward contact light rejects depth breaks and transparent donors and trac
       assert.deepEqual([red,green],[160,160]);
       if(offset<4)assert.ok(otherRed>otherGreen+5 && otherGreen<150,JSON.stringify(row));
       else assert.deepEqual([otherRed,otherGreen],[160,160]);
+    }
+    assert.equal(gpu.result.sunlit.length,12);
+    for(let i=0;i<12;i+=3){
+      const [clear,hidden,covered]=gpu.result.sunlit.slice(i,i+3);
+      assert.equal(clear,hidden);
+      assert.ok(covered<clear-30,JSON.stringify(gpu.result.sunlit));
     }
     assert.equal(gpu.result.authored.length,16);
     for(let i=0;i<16;i+=2){

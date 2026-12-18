@@ -125,7 +125,86 @@ function daylightBackdrop(camera,r,g,b){
 const daylightUnit=camera=>Math.max(1,Math.min(camera.near*40,camera.far/850));
 // A visible r186 Sky used alongside image lighting still carries its
 // original solar direction. The PMREM alone has lost that information.
-function skySun(draws,camera,three,captured){
+// One world-space sample along the key, independent of the camera. Match
+// the two admitted cloud fields. Neither a coverage knob nor the visibility
+// of the disc itself measures how much daylight reaches a surface.
+function skyGradient(x,y,u,v){
+  // r186 Sky's sinless gradient hash is sensitive to f32 rounding.
+  const f=Math.fround, fract=t=>t-Math.floor(t);
+  const a=fract(f(x*f(.1031))), b=fract(f(y*f(.1030))), c=fract(f(x*f(.0973)));
+  const k=f(33.33);
+  const d=f(f(f(a*f(b+k))+f(b*f(c+k)))+f(c*f(a+k)));
+  const p=f(a+d), q=f(b+d), r=f(c+d);
+  return (2*fract(f(f(p+q)*r))-1)*u+(2*fract(f(f(p+r)*q))-1)*v;
+}
+function skyNoise(x,y){
+  const i=Math.floor(x), j=Math.floor(y), u=x-i, v=y-j;
+  const fade=t=>t*t*t*(t*(6*t-15)+10);
+  const s=fade(u), t=fade(v);
+  const a=skyGradient(i,j,u,v)*(1-s)+skyGradient(i+1,j,u-1,v)*s;
+  const b=skyGradient(i,j+1,u,v-1)*(1-s)+skyGradient(i+1,j+1,u-1,v-1)*s;
+  return 1.6*(a*(1-t)+b*t);
+}
+const clampSun=x=>Math.min(1,Math.max(0,x));
+function sunFade(x){
+  const t=clampSun(x);
+  return t*t*(3-2*t);
+}
+function skyOpacity(x,y,z,coverage,density,elevation,scale,drift){
+  if(coverage<=0 || density<=0)return 0;
+  const height=y*(1-.9*elevation);
+  if(!(height>0))return 0;
+  const u=x/height*scale+drift, v=z/height*scale+drift;
+  let noise=0, a=u*1000, b=v*1000;
+  for(let i=0;i<4;i++){
+    noise+=skyNoise(a,b)/(1<<i);
+    a=2*a+300*drift;
+    b=2*b+300*drift;
+  }
+  const local=clampSun(coverage+.222*skyNoise(u*300,v*300));
+  const depth=Math.max(0,clampSun(.7*noise+.5)+local-1);
+  return (1-Math.exp(-12*depth*density))*sunFade(y/(.03+.06*elevation));
+}
+// Same integer lattice and octave transforms as DAYLIGHT_SKY_WGSL.
+function cloudValue(h){
+  h=Math.imul(h^(h>>>16),0x7feb352d);
+  h=Math.imul(h^(h>>>15),0x846ca68b);
+  return (h>>>8)/16777216;
+}
+function cloudNoise(x,y){
+  const i=Math.floor(x), j=Math.floor(y), u=sunFade(x-i), v=sunFade(y-j);
+  const dx=0x9e3779b9,dy=0x85ebca6b,h=Math.imul(i,dx)+Math.imul(j,dy);
+  const a=cloudValue(h)*(1-u)+cloudValue(h+dx)*u;
+  const b=cloudValue(h+dy)*(1-u)+cloudValue(h+dy+dx)*u;
+  return a*(1-v)+b*v;
+}
+function daylightOpacity(x,y,z){
+  let u=2.3*x/(y+.21), v=3.6*z/(y+.21);
+  const broad=cloudNoise(u,v);
+  let density=.38*broad, amplitude=.265;
+  for(let i=0;i<5;i++){
+    const a=1.69*u-1.28*v, b=1.28*u+1.69*v;
+    u=a+(i===0?1.6*broad:0);
+    v=b+(i===0?-2.1*broad:0);
+    density+=amplitude*cloudNoise(u,v);
+    amplitude*=.61;
+  }
+  return .84*sunFade((density-.38)/.18)*sunFade(y/.13);
+}
+function solarOcclusion(cache,view,values){
+  const x=view[8],y=view[9],z=view[10];
+  const coverage=values?view[3]:0, density=values?view[7]:0;
+  const elevation=values?.cloudElevation?.value??0, scale=values?.cloudScale?.value??0;
+  const drift=coverage>0 && density>0 ? Math.fround(values.time?.value)*Math.fround(values.cloudSpeed?.value) : 0;
+  if(cache.x===x && cache.y===y && cache.z===z && cache.authored===!!values &&
+     cache.coverage===coverage && cache.density===density && cache.elevation===elevation &&
+     cache.scale===scale && cache.drift===drift)return cache.opacity;
+  const result=values?skyOpacity(x,y,z,coverage,density,elevation,scale,drift):daylightOpacity(x,y,z);
+  const opacity=Number.isFinite(result)?clampSun(result):0;
+  Object.assign(cache,{x,y,z,authored:!!values,coverage,density,elevation,scale,drift,opacity});
+  return opacity;
+}
+function skySun(draws,camera,three,captured,cache){
   let values;
   for(const d of draws){
     if(!d.program || !d.material.isShaderMaterial)continue;
@@ -149,7 +228,9 @@ function skySun(draws,camera,three,captured){
   const e=camera.matrixWorld.elements;
   const view=new Float32Array([e[0],e[4],e[8],values.cloudCoverage?.value,
     e[1],e[5],e[9],values.cloudDensity?.value,sun.x/size,sun.y/size,sun.z/size,values.showSunDisc?.value]);
-  return view.every(Number.isFinite) && Math.abs(Math.hypot(e[1],e[5],e[9])-1)<.001 ? view : null;
+  if(!view.every(Number.isFinite) || !(Math.abs(Math.hypot(e[1],e[5],e[9])-1)<.001))return null;
+  solarOcclusion(cache,view,values);
+  return view;
 }
 // Keep a moving vehicle or articulated detail out of the ground fit.
 // Require one shared rigid pose to account for most of the model, and
@@ -480,6 +561,9 @@ export async function createGpuThreeScene(device,scene,{
   const hashedAlphaEnabled=renderOptions.visualQuality?.hashedAlpha===true;
   const surfaceLight=renderOptions.visualQuality?.surfaceLight;
   const studioFootprint=renderOptions.visualQuality?.studioFootprint;
+  // Only world direction and the cloud inputs affect the one-entry
+  // estimate. Camera, clear color, light and IBL stay live each frame.
+  const solarCache={};
   // Bound automatic recognition to three resident panels per candidate.
   // Keep their world-space row stable when the camera moves or pans up.
   let paneSample,paneLocal,paneMatrix;
@@ -3915,7 +3999,8 @@ export async function createGpuThreeScene(device,scene,{
       const sun=allowSky&&!studio&&!daylight&&!lightSources.length&&phase==='all'&&!passOverride&&
         !fogFrame&&!arrayViews&&!clippingFrame?.planes.length&&!shadowFrame&&!drawCallbacksRan&&
         clearPolicy.loadOp!=='load'&&clearPolicy.depthLoadOp!=='load'&&sourceEnvironment()?.isTexture
-        ? skySun(opaque,camera,three,passMaterialFrame?.instanceFrame?.objects) : null;
+        ? skySun(opaque,camera,three,passMaterialFrame?.instanceFrame?.objects,solarCache) : null;
+      const cloudShade=sun?solarCache.opacity:daylight&&sky?solarOcclusion(solarCache,daylight,null):0;
       if(sun&&studioFootprint)studio=skyGround(opaque,camera,sun,studioFootprint);
       const bulb=programPoint && !studio && !daylight && !sun && phase==='all' && !passOverride &&
         !arrayViews && !drawCallbacksRan && lightSources.filter(light=>light.isPointLight).length===1
@@ -3929,7 +4014,10 @@ export async function createGpuThreeScene(device,scene,{
         for(const item of opaque){
           if(item.object.instanceColor||item.bindings[0].deformation)continue;
           const desc=item.desc[0];
-          if(desc.exterior)item.daylight=daylight;
+          if(desc.exterior){
+            item.daylight=daylight;
+            item.cloudShade=cloudShade;
+          }
           if(item.studioInstance?.instanceCount>=3 && !item.group){
             if(desc.repeated){
               item.windowRows=windowRows(item);
@@ -3944,6 +4032,7 @@ export async function createGpuThreeScene(device,scene,{
           const rows=panes.get(item.geometry);
           if(!rows)continue;
           item.paneHeight=rows.height;
+          item.cloudShade=cloudShade;
           item.daylight=daylight;
         }
       }
@@ -4462,7 +4551,7 @@ export async function createGpuThreeScene(device,scene,{
           contactWater:surfaceLight?.contactWater?.(camera),
           contactGround:studio?.plane??null,
           contactSky:sky?daylight:null,
-          contactSun:sun,
+          contactSun:sun,cloudShade,
           contactLamp:bulb,
           contactCatcher:catcher,
           studioShadow:studio?.shadow??null,
