@@ -22,7 +22,7 @@
  *        Tier 0..9 : TSR `renderScale` in `[1.00 .. 0.55]` (0.05 steps, 0 reallocations via VQ2.13)
  *        Tier 10   : SSR roughness cutoff tightening
  *        Tier 11   : SSGI slice/step reduction
- *        Tier 12   : CSM / probe relight budget reduction
+ *        Tier 12   : halve active probe relighting batches, retain shadow resolution
  *    - Records full `scaleHistogram` and `tierChanges` log in `renderer.info.f3d.visualPreset.governor`
  *      (Honesty Rule #7: never silent quality or resolution reduction!).
  */
@@ -580,7 +580,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 // Tiers 0..9  : TSR renderScale 1.00 -> 0.55 in 0.05 increments (zero reallocation via VQ2.13)
 // Tier 10     : SSR roughness cutoff tightened
 // Tier 11     : SSGI slice/step reduction
-// Tier 12     : CSM / probe relight budget scale reduction
+// Tier 12     : probe relight budget scale reduction
 const GOVERNOR_LADDER = Object.freeze([
   Object.freeze({ tier: 0,  renderScale: 1.00, ssrRoughnessScale: 1.0,  ssgiSlices: null, ssgiSteps: null, csmScale: 1.0,  probeBudgetScale: 1.0 }),
   Object.freeze({ tier: 1,  renderScale: 0.95, ssrRoughnessScale: 1.0,  ssgiSlices: null, ssgiSteps: null, csmScale: 1.0,  probeBudgetScale: 1.0 }),
@@ -594,7 +594,7 @@ const GOVERNOR_LADDER = Object.freeze([
   Object.freeze({ tier: 9,  renderScale: 0.55, ssrRoughnessScale: 1.0,  ssgiSlices: null, ssgiSteps: null, csmScale: 1.0,  probeBudgetScale: 1.0 }),
   Object.freeze({ tier: 10, renderScale: 0.55, ssrRoughnessScale: 0.55, ssgiSlices: null, ssgiSteps: null, csmScale: 1.0,  probeBudgetScale: 1.0 }),
   Object.freeze({ tier: 11, renderScale: 0.55, ssrRoughnessScale: 0.55, ssgiSlices: 1,    ssgiSteps: 3,    csmScale: 1.0,  probeBudgetScale: 1.0 }),
-  Object.freeze({ tier: 12, renderScale: 0.55, ssrRoughnessScale: 0.55, ssgiSlices: 1,    ssgiSteps: 3,    csmScale: 0.75, probeBudgetScale: 0.5 }),
+  Object.freeze({ tier: 12, renderScale: 0.55, ssrRoughnessScale: 0.55, ssgiSlices: 1,    ssgiSteps: 3,    csmScale: 1.0,  probeBudgetScale: 0.5 }),
 ]);
 
 /**
@@ -666,6 +666,7 @@ export function createAdaptiveQualityGovernor({
       state,
       tier: k.tier,
       renderScale: k.renderScale,
+      probeBudgetScale: k.probeBudgetScale,
       targetFrameMs: targetMs,
       minDwellFrames: dwellMin,
       samplesObserved: sampleCount,
@@ -701,7 +702,7 @@ export function createAdaptiveQualityGovernor({
 
     /**
      * Ingests one measured GPU timestamp sample from `createVisualPassTimings` / `TelemetryRing`
-     * (`{ frame, totalNs, gpuMs, nominalQuantizationUs, matchesNominalGrid, unavailable }`)
+     * (`{ frame, totalNs, gpuMs, nominalQuantizationUs, matchesNominalGrid, probeRelighting, unavailable }`)
      * and returns the current (or newly adjusted) quality knobs.
      */
     observe(sample = {}) {
@@ -781,8 +782,10 @@ export function createAdaptiveQualityGovernor({
         integralErr = Math.min(targetMs * 4, Math.max(0, integralErr) + (ewmaMs - upperThresholdMs));
         const severeOverrun = ewmaMs > targetMs * 1.25;
         const step = severeOverrun && tier <= 7 ? 2 : 1;
-        if (tier < GOVERNOR_LADDER.length - 1) {
-          nextTier = Math.min(GOVERNOR_LADDER.length - 1, tier + step);
+        // Frozen or absent probes offer no additional work to trim.
+        const limit = sample.probeRelighting === false ? 11 : GOVERNOR_LADDER.length - 1;
+        if (tier < limit) {
+          nextTier = Math.min(limit, tier + step);
           reason = severeOverrun ? 'over-budget-step-down-fast' : 'over-budget-step-down';
         }
       } else if (ewmaMs < lowerThresholdMs && gpuMs < lowerThresholdMs) {
@@ -811,6 +814,7 @@ export function createAdaptiveQualityGovernor({
             fromTier,
             toTier: tier,
             renderScale: scale,
+            probeBudgetScale: GOVERNOR_LADDER[tier].probeBudgetScale,
             ewmaMs: +ewmaMs.toFixed(3),
             reason,
           });

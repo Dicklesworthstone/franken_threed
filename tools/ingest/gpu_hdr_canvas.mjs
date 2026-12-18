@@ -849,6 +849,7 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
               // actual dimensions at submission, before a resize or scale edit.
               if (sample?.timestamp.written) {
                 sample.raster = {width, height, requestedScale: activeRenderScale, activeWidth: activeW, activeHeight: activeH};
+                sample.probeRelighting = lastVisualResult?.relitProbes > 0;
                 sample.version = canvasVersion();
               }
               finalOutput.render({

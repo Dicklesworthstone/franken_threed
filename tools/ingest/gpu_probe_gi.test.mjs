@@ -6,12 +6,66 @@ import {
   computeToroidalProbeVolume,
   shouldCullSubTexelProbeMesh,
   selectDirtyProbeCaptureBatch,
+  probeRelightCount,
+  createProbeRelightUniforms,
   createProbeGiConvergenceState,
   computeBitmaskComplementarityIndirect,
   packProbeGiSampleUniforms,
   PROBE_GI_SAMPLE_UNIFORM_BYTES,
 } from './gpu_probe_gi.mjs';
 import { resolveVisualPreset } from './visual_preset.mjs';
+
+test('relight pressure preserves the full anchor and never wraps a dispatch into the next sweep', () => {
+  for (const count of [256, 512]) {
+    assert.equal(probeRelightCount(count, 0, .5, true), count);
+    assert.equal(probeRelightCount(count, 0, 1, false), 128);
+    assert.equal(probeRelightCount(count, 0, .5, false), 64);
+    assert.equal(probeRelightCount(count, count - 64, 1, false), 64);
+  }
+  assert.equal(probeRelightCount(150, 128, .5, false), 22);
+});
+
+test('only complete sweeps after the latest scene edit can freeze probe updates', () => {
+  const conv = createProbeGiConvergenceState();
+  conv.nextRelightHysteresis({ capturedCount: 256 });
+  for (const invalidate of [conv.onLightChanged, conv.onGeometryCaptured, conv.onHardReset]) {
+    const sweepRevision = conv.revision;
+    invalidate();
+    conv.nextRelightHysteresis({ capturedCount: 256 });
+    conv.recordSweepDelta(0, { sweepRevision });
+    assert.equal(conv.recordSweepDelta(0), 'converging');
+    assert.equal(conv.recordSweepDelta(0), 'frozen');
+  }
+});
+
+test('probe invalidation tracks the packed light and bound views independently of batch position', () => {
+  const uniforms = createProbeRelightUniforms();
+  const lamp = { position: [1, 2, 3], color: [.1, .2, .3], distance: 10, decay: 2 };
+  const scene = { punctualLights: [lamp], skyFallback: [.1, .2, .3], envIntensity: 1 };
+  const changed = () => uniforms.updateLighting(scene);
+  assert.equal(changed(), false);
+  uniforms.u32[5] = 64;
+  uniforms.f32[19] = .5;
+  lamp.color[1] = Math.fround(lamp.color[1]);
+  assert.equal(changed(), false);
+  for (const [v, key] of [[lamp.color, 1], [lamp.color, 2], [lamp, 'distance'], [lamp, 'decay'],
+    [lamp.position, 2], [scene.skyFallback, 0]]) {
+    v[key] += .0001;
+    assert.equal(changed(), true);
+    assert.equal(changed(), false);
+  }
+  scene.envDiffuseView = {};
+  assert.equal(changed(), true);
+  scene.skyFallback[0] = .25;
+  assert.equal(changed(), false);
+  scene.envDiffuseView = {};
+  assert.equal(changed(), true);
+  scene.envIntensity = .5;
+  assert.equal(changed(), true);
+  scene.punctualLights.length = 0;
+  assert.equal(changed(), true);
+  assert.equal(uniforms.u32[9], 0);
+});
 
 test('F3D-VQ2.17 unit: toroidal clipmap scroll, sub-texel cull, frame-0 anchor, convergence-freeze & bitmask complementarity', () => {
   // 1. Preset gating & honesty

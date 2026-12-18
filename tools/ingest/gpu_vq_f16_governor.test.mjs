@@ -54,6 +54,19 @@ test('overload preserves an explicit half-scale raster through the lower effects
   assert.deepEqual(gov.provenance.scaleHistogram, {'0.50': 32});
 });
 
+test('the last pressure tier needs active relighting and preserves shadow resolution', () => {
+  const gov = createAdaptiveQualityGovernor({ visualPreset: 'studio', warmupFrames: 2, initialRenderScale: .55 });
+  for (let frame = 0; frame < 48; frame++) gov.observe({ frame, gpuMs: 40, probeRelighting: false });
+  assert.equal(gov.tier, 11);
+  assert.equal(gov.knobs.probeBudgetScale, 1);
+  gov.observe({ frame: 48, gpuMs: 40, probeRelighting: true });
+  assert.equal(gov.tier, 12);
+  assert.equal(gov.knobs.probeBudgetScale, .5);
+  assert.equal(gov.provenance.probeBudgetScale, .5);
+  assert.equal(gov.provenance.tierChanges.at(-1).probeBudgetScale, .5);
+  assert.equal(gov.knobs.csmScale, 1);
+});
+
 test('only complete, ordered GPU measurements contribute to governor warmup and dwell', () => {
   const gov = createAdaptiveQualityGovernor({visualPreset: 'studio', warmupFrames: 2});
   assert.equal(gov.observe({frame: 7, gpuMs: 25}).changed, false);

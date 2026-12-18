@@ -1409,6 +1409,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
         }
         const gpuMs = queries.getTimestamp(uid), nominalQuantizationUs = nominalTimestampGridUs();
         this.observeVisualGovernorSample({frame, gpuMs, raster, nominalQuantizationUs,
+          probeRelighting: sample.probeRelighting,
           matchesNominalGrid: nominalQuantizationUs !== null && Math.round(gpuMs * 1e6) % (1000 * nominalQuantizationUs) === 0});
       } catch {
         // A failed readback must never fail or replay a submitted frame.

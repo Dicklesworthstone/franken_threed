@@ -18,12 +18,12 @@
  *      sub-texel meshes).
  *   3. Core-WebGPU 1.0 fragment shader (`RENDER_ATTACHMENT`) updates padded
  *      `18x18` `rg16float` Chebyshev `(r, r^2)` radial visibility tiles.
- *   4. Flat cache-resident infinite-bounce compute relighting (`128` workgroups
- *      x `128` threads = `196.6 KB` sequential L2 read/frame) reusing live
+ *   4. Flat cache-resident infinite-bounce compute relighting (normally up to
+ *      128 probes per frame after seeding, 64 at the lowest adaptive tier) reusing live
  *      CSM3 cascade-2 `texture_depth_2d_array` (0 MB extra GI shadow map!),
  *      active punctual lights, emissives, live PMREM sky misses, and recursive
  *      bilinear feedback of the `10x10` `rgba16float` irradiance atlas.
- *      Auto-freezes to `0.00 ms` update cost once converged (`maxRelDelta < 1e-3`).
+ *      Skips relighting after two stable, complete sweeps (`maxRelDelta < 1e-3`).
  *
  * Honesty & Parity Contract:
  *   - Strictly inactive under `--visual-preset parity` (0 allocations, 0 passes).
@@ -307,12 +307,65 @@ export function selectDirtyProbeCaptureBatch({
   return candidates.slice(0, limit).map((c) => c.slot);
 }
 
+// Never wrap a dispatch across a sweep boundary. A budget increase can
+// leave a short tail, and the next sweep must start with a fresh delta.
+export function probeRelightCount(probeCount, start, budgetScale, firstFrame) {
+  if (firstFrame) return probeCount;
+  const batch = Math.min(128, probeCount);
+  return Math.min(probeCount - start, budgetScale === .5 ? Math.ceil(batch / 2) : batch);
+}
+
+// Compare the actual RelightParams lighting words, including all RGB channels
+// and attenuation. Batch position, camera scroll and hysteresis vary within a
+// sweep and must never wake a frozen grid. writeBuffer snapshots this staging
+// array synchronously, so the next frame can reuse it.
+export function createProbeRelightUniforms() {
+  const u32 = new Uint32Array(52 + 4 * 8); // RelightParams prefix and four PunctualLight records
+  const f32 = new Float32Array(u32.buffer);
+  const previous = new Uint32Array(u32.length);
+  let initialized = false, lastShadow, lastEnv;
+  return {
+    u32, f32, i32: new Int32Array(u32.buffer),
+    updateLighting({ sun, punctualLights, csm2, envDiffuseView, envIntensity, skyFallback }) {
+      u32[8] = (sun ? 1 : 0) | (csm2?.view ? 2 : 0) | (envDiffuseView ? 4 : 0);
+      u32[9] = Math.min(4, punctualLights.length);
+      u32[10] = csm2?.layer ?? 2;
+      if (sun) {
+        f32.set(sun.direction, 24);
+        f32.set(sun.color, 28);
+      }
+      if (envDiffuseView) f32[27] = envIntensity;
+      else f32.set(skyFallback, 32);
+      f32[31] = csm2?.bias ?? 0.002;
+      f32[35] = csm2?.normalBias ?? 0.03;
+      if (csm2?.view) f32.set(csm2.viewProjection ?? [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1], 36);
+      for (let i = 0; i < u32[9]; i++) {
+        const pl = punctualLights[i], o = 52 + i * 8;
+        f32.set(pl.position, o);
+        f32[o + 3] = pl.distance ?? 0;
+        f32.set(pl.color, o + 4);
+        f32[o + 7] = pl.decay ?? 2;
+      }
+      let changed = lastEnv !== envDiffuseView || lastShadow !== csm2?.view ||
+        previous[8] !== u32[8] || previous[9] !== u32[9] || previous[10] !== u32[10];
+      for (let i = 24; !changed && i < 52 + u32[9] * 8; i++) changed = previous[i] !== u32[i];
+      if (!changed && initialized) return false;
+      previous.set(u32);
+      lastShadow = csm2?.view;
+      lastEnv = envDiffuseView;
+      const wake = initialized;
+      initialized = true;
+      return wake;
+    },
+  };
+}
+
 /**
  * Convergence & Auto-Freeze Hysteresis State Machine (`'cold' | 'converging' | 'frozen'`).
  *  - Cold / hard lighting cut: `h = 0.0` Jacobi burst (zero Monte Carlo direction noise!).
  *  - Smooth live light rotation: `h = 0.5` temporal smoothing.
  *  - Static scene + `maxRelDelta < maxDeltaThreshold` across `freezeConfirmSweeps`:
- *    transitions to `'frozen'` -> `0.00 ms` relight GPU cost!
+ *    transitions to `'frozen'` and skips relight dispatches.
  */
 export function createProbeGiConvergenceState({
   probeCount = 256,
@@ -324,12 +377,15 @@ export function createProbeGiConvergenceState({
   let postCaptureSettle = 0;
   let stableSweeps = 0;
   let lastMaxRelDelta = 1.0;
+  let revision = 0;
 
   return {
     get state() { return state; },
     get lastMaxRelDelta() { return lastMaxRelDelta; },
     get isFrozen() { return state === 'frozen'; },
+    get revision() { return revision; },
     onHardReset() {
+      revision++;
       state = 'cold';
       hardBurstRemaining = 24;
       postCaptureSettle = 0;
@@ -337,6 +393,7 @@ export function createProbeGiConvergenceState({
       lastMaxRelDelta = 1.0;
     },
     onLightChanged({ hardCut = false } = {}) {
+      revision++;
       if (state === 'frozen') state = 'converging';
       if (hardCut) hardBurstRemaining = Math.max(hardBurstRemaining, 16);
       postCaptureSettle = 0;
@@ -344,6 +401,7 @@ export function createProbeGiConvergenceState({
       lastMaxRelDelta = 1.0;
     },
     onGeometryCaptured() {
+      revision++;
       if (state === 'frozen') state = 'converging';
       stableSweeps = 0;
     },
@@ -366,7 +424,8 @@ export function createProbeGiConvergenceState({
       }
       return 0.5;
     },
-    recordSweepDelta(maxRelDelta, { allCaptured = true } = {}) {
+    recordSweepDelta(maxRelDelta, { allCaptured = true, sweepRevision = revision } = {}) {
+      if (sweepRevision !== revision) return state;
       lastMaxRelDelta = Number.isFinite(maxRelDelta) ? maxRelDelta : 1.0;
       if (!allCaptured) {
         stableSweeps = 0;
@@ -1263,7 +1322,6 @@ export async function createGpuProbeGiEngine(device, {
   const probeCount = gx * gy * gz;
   const cols = probeCount >= 512 ? 32 : 16;
   const rows = Math.ceil(probeCount / cols);
-  const batchProbes = Math.min(128, probeCount);
 
   const linearSampler = device.createSampler({
     label: `${label}/linear`, magFilter: 'linear', minFilter: 'linear',
@@ -1317,7 +1375,8 @@ export async function createGpuProbeGiEngine(device, {
   const compactUniBuf = device.createBuffer({ label: `${label}/u-compact`, size: 48, usage: BUF_UNIFORM | BUF_COPY_DST });
   const seedUniBuf = device.createBuffer({ label: `${label}/u-seed`, size: 16, usage: BUF_UNIFORM | BUF_COPY_DST });
   const visUniBuf = device.createBuffer({ label: `${label}/u-vis`, size: 32, usage: BUF_UNIFORM | BUF_COPY_DST });
-  const relightUniBuf = device.createBuffer({ label: `${label}/u-relight`, size: 336, usage: BUF_UNIFORM | BUF_COPY_DST });
+  const relightUniforms = createProbeRelightUniforms();
+  const relightUniBuf = device.createBuffer({ label: `${label}/u-relight`, size: relightUniforms.u32.byteLength, usage: BUF_UNIFORM | BUF_COPY_DST });
   const sampleUniBuf = device.createBuffer({ label: `${label}/u-sample`, size: PROBE_GI_SAMPLE_UNIFORM_BYTES, usage: BUF_UNIFORM | BUF_COPY_DST });
 
   const faceLayout = device.createBindGroupLayout({
@@ -1555,11 +1614,10 @@ export async function createGpuProbeGiEngine(device, {
   const capturedSet = new Set();
   let ping = 0;
   let relightCursor = 0;
-  let lastLightSig = null;
+  let relitProbes = 0;
   let lastSceneGeomSig = null;
   let deltaReadInFlight = false;
-  let deltaReadPending = false;
-  let sweepCounter = 0;
+  let sweepRevision = null, pendingRevision = null;
   let lastUpdateMs = 0;
   let isActive = false;
   const conv = createProbeGiConvergenceState({ probeCount });
@@ -1576,8 +1634,9 @@ export async function createGpuProbeGiEngine(device, {
     (cols * 18) * (rows * 18) * 4;
 
   function pollDeltaReadback() {
-    if (disposed || deltaReadInFlight || !deltaReadPending) return;
-    deltaReadPending = false;
+    if (disposed || deltaReadInFlight || pendingRevision === null) return;
+    const submittedRevision = pendingRevision;
+    pendingRevision = null;
     deltaReadInFlight = true;
     deltaReadBuf.mapAsync(BUF_MAP_READ).then(() => {
       if (disposed) {
@@ -1589,7 +1648,7 @@ export async function createGpuProbeGiEngine(device, {
       const maxRelDelta = f[0];
       deltaReadBuf.unmap();
       deltaReadInFlight = false;
-      conv.recordSweepDelta(maxRelDelta, { allCaptured: capturedSet.size >= probeCount });
+      conv.recordSweepDelta(maxRelDelta, { sweepRevision: submittedRevision });
     }).catch(() => {
       deltaReadInFlight = false;
     });
@@ -1598,6 +1657,7 @@ export async function createGpuProbeGiEngine(device, {
   return Object.freeze({
     get disposed() { return disposed; },
     get active() { return isActive; },
+    get relitProbes() { return relitProbes; },
     get compositeBinding() {
       return {
         uniformBuffer: sampleUniBuf,
@@ -1612,6 +1672,7 @@ export async function createGpuProbeGiEngine(device, {
         mode: PROBE_GI_POLICY.mode,
         probeCount,
         capturedProbes: capturedSet.size,
+        relitProbes,
         state: isActive ? conv.state : 'inactive',
         maxRelDelta: +conv.lastMaxRelDelta.toFixed(6),
         updateMs: +lastUpdateMs.toFixed(3),
@@ -1623,7 +1684,7 @@ export async function createGpuProbeGiEngine(device, {
 
     /**
      * Records capture (0 probes once static!) + flat infinite-bounce relight
-     * (0.00 ms once frozen!) directly into `commandEncoder`.
+     * (no relight dispatch once frozen) directly into `commandEncoder`.
      * Updates `sampleUniBuf` for `MRT_V15_DEFERRED_INDIRECT_COMPOSITE_WGSL`.
      */
     encodeFrame(commandEncoder, {
@@ -1637,9 +1698,11 @@ export async function createGpuProbeGiEngine(device, {
       envDiffuseView = null,
       envIntensity = 1.0,
       skyFallback = [0.08, 0.12, 0.18],
+      probeBudgetScale = 1,
     } = {}) {
       if (disposed) throw new Error('F3D_PROBE_GI_DISPOSED');
       const t0 = performance.now();
+      relitProbes = 0;
 
       // Require >= 2 opaque meshes so single-sphere void turntables use pure smooth PMREM
       if (!probeMeshes || probeMeshes.length < 2) {
@@ -1675,18 +1738,9 @@ export async function createGpuProbeGiEngine(device, {
       }
       lastSceneGeomSig = sceneGeomSig;
 
-      // Detect lighting / IBL changes
-      const sunSig = sun
-        ? `${Math.round(sun.direction[0] * 1e3)}:${Math.round(sun.direction[1] * 1e3)}:${Math.round(sun.direction[2] * 1e3)}:${Math.round(sun.color[0] * 1e2)}:${Math.round(sun.color[1] * 1e2)}:${Math.round(sun.color[2] * 1e2)}`
-        : 'none';
-      const pSig = punctualLights.slice(0, 4).map((l) =>
-        `${Math.round(l.position[0] * 1e2)}:${Math.round(l.position[1] * 1e2)}:${Math.round(l.position[2] * 1e2)}:${Math.round(l.color[0] * 1e2)}`,
-      ).join('|');
-      const lightSig = `${sunSig}|${pSig}|${Math.round(envIntensity * 1e2)}|${Boolean(envDiffuseView)}|${Boolean(csm2)}`;
-      if (lastLightSig !== null && lightSig !== lastLightSig) {
+      if (relightUniforms.updateLighting({ sun, punctualLights, csm2, envDiffuseView, envIntensity, skyFallback })) {
         conv.onLightChanged({ hardCut: false });
       }
-      lastLightSig = lightSig;
 
       const maxDist = Math.max(
         6.0,
@@ -1870,40 +1924,26 @@ export async function createGpuProbeGiEngine(device, {
         }
       }
 
-      // 3. Stage B: Flat Cache-Resident Infinite-Bounce Relighting (0.00 ms when frozen!)
+      // 3. Stage B: Skip relighting once the current grid and lights converge.
       const hyst = conv.nextRelightHysteresis({ capturedCount: capturedSet.size });
       if (hyst !== null) {
         const startProbe = isFrame0 ? 0 : relightCursor;
-        const countNow = isFrame0 ? probeCount : batchProbes;
+        const countNow = probeRelightCount(probeCount, startProbe, probeBudgetScale, isFrame0);
         const isSweepStart = startProbe === 0;
-        const isSweepEnd = (startProbe + countNow) >= probeCount;
+        const isSweepEnd = startProbe + countNow === probeCount;
         if (isSweepStart) {
+          // A slow readback from before a light edit, or a sweep that
+          // straddled re-capture, cannot certify the new irradiance.
+          sweepRevision = !dirtySet.size && capturedSet.size === probeCount ? conv.revision : null;
           device.queue.writeBuffer(deltaBuf, 0, new Uint32Array([0, 0, 0, 0]));
         }
 
-        const rAb = new ArrayBuffer(336);
-        const rU = new Uint32Array(rAb);
-        const rI = new Int32Array(rAb);
-        const rF = new Float32Array(rAb);
+        const { u32: rU, i32: rI, f32: rF } = relightUniforms;
         rU.set([gx, gy, gz, cols, rows, startProbe, countNow, probeCount], 0);
-        const rFlags = (sun ? 1 : 0) | (csm2?.view ? 2 : 0) | (envDiffuseView ? 4 : 0);
-        rU.set([rFlags, Math.min(4, punctualLights.length), csm2?.layer ?? 2, 0], 8);
         rI.set([volume.scroll[0], volume.scroll[1], volume.scroll[2], 0], 12);
         rF.set([...volume.bmin, hyst], 16);
         rF.set([...volume.bmax, maxDist], 20);
-        rF.set([...(sun?.direction ?? [0, 1, 0]), envIntensity], 24);
-        rF.set([...(sun?.color ?? [0, 0, 0]), csm2?.bias ?? 0.002], 28);
-        rF.set([...skyFallback, csm2?.normalBias ?? 0.03], 32);
-        rF.set(csm2?.viewProjection ?? [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1], 36);
-        for (let i = 0; i < 4; i++) {
-          const pl = punctualLights[i];
-          const o = 52 + i * 8;
-          if (pl) {
-            rF.set([pl.position[0], pl.position[1], pl.position[2], pl.distance ?? 0], o);
-            rF.set([pl.color[0], pl.color[1], pl.color[2], pl.decay ?? 2.0], o + 4);
-          }
-        }
-        device.queue.writeBuffer(relightUniBuf, 0, rAb);
+        device.queue.writeBuffer(relightUniBuf, 0, rU.buffer);
 
         if (countNow < probeCount) {
           const cp = commandEncoder.beginComputePass({ label: `${label}/copy-irr` });
@@ -1928,14 +1968,11 @@ export async function createGpuProbeGiEngine(device, {
         passes++;
 
         ping ^= 1;
-        relightCursor = (startProbe + countNow) % probeCount;
-        if (isSweepEnd) {
-          sweepCounter++;
-          const wantReadback = capturedSet.size >= probeCount || (sweepCounter % 2 === 0);
-          if (!deltaReadInFlight && !deltaReadPending && wantReadback) {
-            commandEncoder.copyBufferToBuffer(deltaBuf, 0, deltaReadBuf, 0, 16);
-            deltaReadPending = true;
-          }
+        relitProbes = countNow;
+        relightCursor = isSweepEnd ? 0 : startProbe + countNow;
+        if (isSweepEnd && sweepRevision === conv.revision && !deltaReadInFlight && pendingRevision === null) {
+          commandEncoder.copyBufferToBuffer(deltaBuf, 0, deltaReadBuf, 0, 16);
+          pendingRevision = sweepRevision;
         }
       }
 

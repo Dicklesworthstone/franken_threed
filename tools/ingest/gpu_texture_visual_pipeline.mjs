@@ -2528,6 +2528,7 @@ export async function createGpuTextureVisualPipeline(device, {
         if (probeGi && !probeGi.disposed && deferredIndirect?.probeGiScene) {
           const giRes = probeGi.encodeFrame(commandEncoder, {
             ...deferredIndirect.probeGiScene,
+            probeBudgetScale: governorKnobs?.probeBudgetScale ?? 1,
             envDiffuseView: hasEnv ? envSnap.diffuseView : null,
             envIntensity: deferredIndirect?.environmentFrame?.intensity ?? 1.0,
           });
@@ -2839,6 +2840,7 @@ export async function createGpuTextureVisualPipeline(device, {
         depthNormalsSkipped,
         deferredIndirectActive,
         hasBentNormal,
+        relitProbes: usingProbes ? probeGi.relitProbes : 0,
         effectiveReset,
         zeroStorageIngress: true,
         zeroBufferBlit: true,
@@ -2896,7 +2898,7 @@ export async function createGpuTextureVisualPipeline(device, {
     get probeGiProvenance() {
       if (!probeGi || probeGi.disposed) return null;
       const info = probeGi.provenance;
-      return usingProbes ? info : Object.freeze({...info, state: 'inactive', updateMs: 0});
+      return usingProbes ? info : Object.freeze({...info, state: 'inactive', relitProbes: 0, updateMs: 0});
     },
     get reflectionProbesProvenance() {
       if (!reflectionProbes || reflectionProbes.disposed) return null;
