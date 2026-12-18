@@ -60,6 +60,22 @@ test('instance block bounds follow resident matrix and position bytes, including
   owner.dispose();gpu.dispose();
 });
 
+test('late instance color storage takes precedence over cached range bounds',()=>{
+  const d=geometryDevice(),s=source(513),maxBytes=513*(64+12);
+  s.geometry=new T.BoxGeometry();
+  const gpu=createGpuBufferGeometry(d,s.geometry),owner=createGpuInstanceAttributes(d,s,{maxBytes});
+  const clip=new T.Matrix4().makeTranslation(5,0,0).elements;
+  const range=()=>instanceAttributesSnapshot(owner,d).visibleInstances(bufferGeometrySnapshot(gpu,d),clip,0,s.count);
+  assert.deepEqual(range(),{first:0,count:0});
+  assert.equal(owner.shadowBytes-owner.bufferBytes,5*49);
+  s.setColorAt(0,new T.Color());
+  owner.update();
+  assert.equal(owner.bufferBytes,maxBytes);
+  assert.equal(owner.shadowBytes,maxBytes);
+  assert.equal(range(),null,'draw all instances when bounds no longer fit');
+  owner.dispose();gpu.dispose();
+});
+
 test('shear, reflection, perspective and reversed depth guard clip boundaries',()=>{
   const device=geometryDevice(),s=source(513),matrix=new T.Matrix4();
   s.geometry=new T.BoxGeometry();s.geometry.computeBoundingBox();

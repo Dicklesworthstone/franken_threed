@@ -495,7 +495,13 @@ function createResidency(device, geometry, {
   const detached = new Map();
   const worldMatrix = new Float64Array([1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]);
   // Every bufferBytes change goes through here so an account sees each delta.
-  function setAllocatedBytes(bytes) { ledger?.charge(bytes - allocatedBytes); allocatedBytes = bytes; }
+  function setAllocatedBytes(bytes) {
+    ledger?.charge(bytes - allocatedBytes);
+    allocatedBytes = bytes;
+    // A later attribute (for example instanceColor) can consume the
+    // remaining shadow budget. Only the optional bounds can be evicted.
+    if (ranges && bytes + ranges.bounds.byteLength + ranges.lengths.byteLength > maxBytes) ranges=null;
+  }
   function destroyRecord(owner, record) {
     if (ranges?.record===record) ranges=null;
     if (record.closed) return;
@@ -804,6 +810,7 @@ function createResidency(device, geometry, {
               // snapshot accepted by another draw or another geometry.
               imageResident = prior.historyRevision === instanceHistory.imageRevision?.(donor, array);
             }
+            if (ranges?.record===prior) ranges=null;
             prior.releasePrivate?.(); records.delete(donor); webglHistory(device, donor).residents--;
           }
           // Topology and spatial caches follow the physical bytes. A new
