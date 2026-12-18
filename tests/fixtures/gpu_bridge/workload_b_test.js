@@ -51,6 +51,25 @@ function buildExpectedBytes(buffer, floatCount) {
   return expected;
 }
 
+// Reserve uploads 0 and 1 for the last write to each slot. A previous successful
+// copy must never satisfy the final readback if a submission was dropped.
+export function buildUploadFrames(count) {
+  if (!Number.isSafeInteger(count) || count < 2 || count % 2 !== 0) {
+    throw new RangeError("Expected complete pairs of upload frames");
+  }
+  const [last611, last612, earlier611, earlier612] = [0, 1, 2, 3].map(
+    index => generateDistinctAffineRows(WORKLOAD_B_RECORD_COUNT, index).floats,
+  );
+  const frames = Array.from({ length: count }, (_, i) => i % 2 === 0 ? earlier611 : earlier612);
+  frames[count - 2] = last611;
+  frames[count - 1] = last612;
+  return {
+    frames,
+    expected0: buildExpectedBytes(last611.buffer, last611.length),
+    expected1: buildExpectedBytes(last612.buffer, last612.length),
+  };
+}
+
 function assertSpecialBits(bytes, label, upload) {
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const negZero = dv.getUint32(4, true);
@@ -166,6 +185,18 @@ function calculateP95(arr) {
   const s = [...arr].sort((a, b) => a - b);
   const idx = Math.min(s.length - 1, Math.floor(s.length * 0.95));
   return s[idx];
+}
+
+// executePacket already scopes the bulk path. For the other routes a queue
+// acknowledgement alone can succeed even when WebGPU discarded the command.
+export function scopedUpload(host, submit) {
+  return (floats, slot) => {
+    let completion;
+    const validation = host.withErrorScopes(["validation", "out-of-memory"], () => {
+      completion = submit(floats, slot);
+    });
+    return Promise.all([validation, completion]);
+  };
 }
 
 /**
@@ -299,7 +330,7 @@ function createVariant(
             host.device.queue.submit([encoder.finish()]);
           };
         },
-        submitFrame: (floats, slot) => {
+        submitFrame: scopedUpload(host, (floats, slot) => {
           const callbackCount = wasmExports.f3d_bridge_callback_storage_upload_frame(
             floats,
             recordCount,
@@ -311,7 +342,7 @@ function createVariant(
             );
           }
           return host.device.queue.onSubmittedWorkDone();
-        },
+        }),
         readback: async (slot) => {
           await host.device.queue.onSubmittedWorkDone();
           const buf = cbBuffers?.[slot];
@@ -349,9 +380,7 @@ function createVariant(
         init: async () => {
           directRunner = createDirectPersistentPackedBufferRunner(host.device, recordCount);
         },
-        submitFrame: (floats, slot) => {
-          return directRunner.submitFrame(floats, null, slot);
-        },
+        submitFrame: scopedUpload(host, (floats, slot) => directRunner.submitFrame(floats, null, slot)),
         readback: async (slot) => {
           return directRunner.readback(slot);
         },
@@ -395,9 +424,7 @@ function createVariant(
           const buffers = genMod.initStaticPackedBuffers4000(host.device);
           genRunner = genMod.createStaticPackedUploadRunner4000(host.device, buffers);
         },
-        submitFrame: (floats, slot) => {
-          return genRunner.submitFrame(floats, null, slot);
-        },
+        submitFrame: scopedUpload(host, (floats, slot) => genRunner.submitFrame(floats, null, slot)),
         readback: async (slot) => {
           return genRunner.readback(slot);
         },
@@ -422,7 +449,7 @@ function createVariant(
 /**
  * Executes a credit loop for the default correctness mode (8 frames total, all recorded).
  */
-async function runVariantCreditLoop(variant, upload0, upload1, expected0, expected1) {
+async function runVariantCreditLoop(variant, { frames, expected0, expected1 }) {
   try {
     await variant.init();
 
@@ -446,12 +473,11 @@ async function runVariantCreditLoop(variant, upload0, upload1, expected0, expect
       }
 
       const slot = i % 2 === 0 ? 611 : 612;
-      const upload = i % 2 === 0 ? upload0 : upload1;
 
       const tFrameStart = performance.now();
       let framePromise;
       try {
-        framePromise = variant.submitFrame(upload.floats, slot);
+        framePromise = variant.submitFrame(frames[i], slot);
       } catch (submitErr) {
         if (!firstError) firstError = submitErr;
         break;
@@ -535,13 +561,7 @@ async function runVariantCreditLoop(variant, upload0, upload1, expected0, expect
 export async function testWorkloadBVariants(host, wasmExports) {
   if (!host || !host.device) throw new Error("WebGpuBridgeHost device not initialized");
 
-  const recordCount = WORKLOAD_B_RECORD_COUNT;
-  const floatCount = recordCount * 12;
-
-  const upload0 = generateDistinctAffineRows(recordCount, 0);
-  const upload1 = generateDistinctAffineRows(recordCount, 1);
-  const expected0 = buildExpectedBytes(upload0.buffer, floatCount);
-  const expected1 = buildExpectedBytes(upload1.buffer, floatCount);
+  const uploads = buildUploadFrames(8);
 
   const bulkVariant = createVariant("workload_b_bulk_packet", host, wasmExports);
   const cbVariant = createVariant("workload_b_wasm_callbacks", host, wasmExports);
@@ -549,34 +569,10 @@ export async function testWorkloadBVariants(host, wasmExports) {
   const genVariant = createVariant("workload_b_generated_js", host, wasmExports);
 
   const variants = {
-    workload_b_bulk_packet: await runVariantCreditLoop(
-      bulkVariant,
-      upload0,
-      upload1,
-      expected0,
-      expected1,
-    ),
-    workload_b_wasm_callbacks: await runVariantCreditLoop(
-      cbVariant,
-      upload0,
-      upload1,
-      expected0,
-      expected1,
-    ),
-    workload_b_direct_js: await runVariantCreditLoop(
-      directVariant,
-      upload0,
-      upload1,
-      expected0,
-      expected1,
-    ),
-    workload_b_generated_js: await runVariantCreditLoop(
-      genVariant,
-      upload0,
-      upload1,
-      expected0,
-      expected1,
-    ),
+    workload_b_bulk_packet: await runVariantCreditLoop(bulkVariant, uploads),
+    workload_b_wasm_callbacks: await runVariantCreditLoop(cbVariant, uploads),
+    workload_b_direct_js: await runVariantCreditLoop(directVariant, uploads),
+    workload_b_generated_js: await runVariantCreditLoop(genVariant, uploads),
   };
 
   const measurements = {
@@ -605,13 +601,10 @@ export async function testWorkloadBMeasurementMode(host, wasmExports,
   if (!host || !host.device) throw new Error("WebGpuBridgeHost device not initialized");
 
   const recordCount = WORKLOAD_B_RECORD_COUNT;
-  const floatCount = recordCount * 12;
   const expectedBytes = WORKLOAD_B_EXPECTED_BYTES;
-
-  const upload0 = generateDistinctAffineRows(recordCount, 0);
-  const upload1 = generateDistinctAffineRows(recordCount, 1);
-  const expected0 = buildExpectedBytes(upload0.buffer, floatCount);
-  const expected1 = buildExpectedBytes(upload1.buffer, floatCount);
+  const { frames, expected0, expected1 } = buildUploadFrames(
+    WORKLOAD_B_MEASURE_WARMUP + WORKLOAD_B_MEASURE_MEASURED,
+  );
 
   const variantKeys = [
     "workload_b_bulk_packet",
@@ -737,9 +730,7 @@ export async function testWorkloadBMeasurementMode(host, wasmExports,
         currentStats.js_bytes_copied = 0;
 
         const slot = f % 2 === 0 ? 611 : 612;
-        const upload = f % 2 === 0 ? upload0 : upload1;
-
-        await variant.submitFrame(upload.floats, slot);
+        await variant.submitFrame(frames[f], slot);
 
         frameStatsList.push({
           frame: f,
@@ -866,7 +857,7 @@ export async function testWorkloadBMeasurementMode(host, wasmExports,
       try {
         const tInit0 = performance.now();
         await vInit.init();
-        await vInit.submitFrame(upload0.floats, 611);
+        await vInit.submitFrame(frames[0], 611);
         const initDurationMs = performance.now() - tInit0;
         initSamplesMap[vKey].push(initDurationMs);
         passData.variants[vKey] = { init_ms: initDurationMs };
@@ -927,7 +918,7 @@ export async function testWorkloadBMeasurementMode(host, wasmExports,
         await variant.init();
 
         const round = await measureBridgeRound(warmupCount, measuredCount, (f) =>
-          variant.submitFrame((f % 2 === 0 ? upload0 : upload1).floats, slotFor(f)));
+          variant.submitFrame(frames[f], slotFor(f)));
         for (const row of round.per_frame) row.slot = slotFor(warmupCount + row.frame);
 
         // Drain GPU queue before readback
@@ -1056,7 +1047,7 @@ export async function testWorkloadBMeasurementMode(host, wasmExports,
         gpu_elapsed_ms: "runs from submit start to completion callback, including credit-loop wait",
         elapsed_ms: "round wall time over measured frames only",
         counts:
-          "wasm_boundary_calls (JS-Wasm exports plus Wasm-JS callbacks), webgpu_api_calls (device, queue, command encoder, buffer methods), js_bytes_copied (JS-to-Wasm input copies, Wasm-to-JS output copies, and writeBuffer payloads; excludes Rust-internal copies) measured across 8 untimed frames per variant with counting wrappers removed before timed rounds",
+          "wasm_boundary_calls (JS-Wasm exports plus Wasm-JS callbacks), webgpu_api_calls (createCommandEncoder, copyBufferToBuffer, finish, writeBuffer, submit, onSubmittedWorkDone, excluding error scopes), js_bytes_copied (JS-to-Wasm input copies, Wasm-to-JS output copies, and writeBuffer payloads; excludes Rust-internal copies) measured across 8 untimed frames per variant with counting wrappers removed before timed rounds",
         queue_identity_stable:
           "asserts host.device.queue === countedQueue on every counted frame; if false, per-frame counts are reported as null with unavailable_reason naming the frame",
         init_ms:

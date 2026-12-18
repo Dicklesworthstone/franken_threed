@@ -2,7 +2,48 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { measureBridgeRound, startBridgeWasm } from "./bridge_measurement.js";
+import { WebGpuBridgeHost } from "./bridge_runtime.js";
 import { BATCH_READBACK_SIZE, testWorkloadAMeasurementMode } from "./workload_ac_measure.js";
+import {
+  buildUploadFrames, scopedUpload, WORKLOAD_B_MEASURE_WARMUP, WORKLOAD_B_MEASURE_MEASURED,
+} from "./workload_b_test.js";
+
+test("neither upload slot can pass final readback with bytes from an earlier frame", () => {
+  for (const count of [8, WORKLOAD_B_MEASURE_WARMUP + WORKLOAD_B_MEASURE_MEASURED]) {
+    const { frames, expected0, expected1 } = buildUploadFrames(count);
+    assert.equal(frames.length, count);
+    for (const [slot, expected] of [expected0, expected1].entries()) {
+      const last = count - 2 + slot;
+      assert.equal(expected.byteLength, 192000);
+      assert.deepEqual(new Uint8Array(frames[last].buffer), expected);
+      const bits = new DataView(expected.buffer);
+      assert.equal(bits.getUint32(4, true), 0x80000000);
+      assert.equal(bits.getUint32(8, true), 0x7fc01337);
+      for (let i = 0; i < count; i++) {
+        if (i !== last) assert.notDeepEqual(new Uint8Array(frames[i].buffer), expected);
+      }
+    }
+  }
+});
+
+test("a completed upload still fails on delayed validation, with both scopes popped before yielding", async () => {
+  const host = new WebGpuBridgeHost();
+  const validation = Promise.withResolvers();
+  const scopes = [];
+  host.device = {
+    pushErrorScope(kind) { scopes.push(kind); },
+    popErrorScope() { return scopes.pop() === "validation" ? validation.promise : Promise.resolve(null); },
+  };
+  const submit = scopedUpload(host, () => {
+    assert.deepEqual(scopes, ["validation", "out-of-memory"]);
+    return Promise.resolve();
+  });
+  const completion = submit(new Float32Array(12), 611);
+  assert.deepEqual(scopes, []);
+  await nextTurn();
+  validation.resolve({ message: "discarded copy" });
+  await assert.rejects(completion, /discarded copy/);
+});
 
 test("drain both warmup credits before timing and both measured credits before readback", async () => {
   let clock = 0;
