@@ -957,7 +957,10 @@ const lensLight = `
     reflectedLight.directDiffuse *= mix(vec3(1.0),f3dKeySide+f3dGrazing,f3dAxial);
     reflectedLight.directSpecular *= mix(vec3(1.0),0.25 + 0.65*f3dKeySide,f3dAxial);
     #if NUM_POINT_LIGHTS == 1
-      reflectedLight.indirectDiffuse *= mix(vec3(1.0),vec3(0.40,0.50,0.71),f3dAxial);
+      // Only the one point light wrote directLight. Its incident color
+      // already includes intensity, decay and the finite range window.
+      float f3dIncident = max(directLight.color.r,max(directLight.color.g,directLight.color.b));
+      reflectedLight.indirectDiffuse *= mix(vec3(1.0),vec3(0.40,0.50,0.71),f3dAxial*smoothstep(0.0,0.01,f3dIncident));
     #endif
   #endif
 #endif

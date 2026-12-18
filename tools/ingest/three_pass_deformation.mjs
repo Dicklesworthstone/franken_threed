@@ -149,6 +149,10 @@ export function isOrdinaryPassDeformation(T, object, {maxValues = 1048576} = {})
 export function createThreePassSkeletons(T) {
   let states = new WeakMap();
   const active = new Set(); let closed = false;
+  // Keep only small private palette textures between animation callbacks.
+  // A new texture would invalidate every program that samples this skeleton.
+  // Never retain a captured pose or lend the texture to a different skeleton.
+  const idle = new Map(), maxIdle = 8, maxSide = 64;
   const fields = values => Object.fromEntries(Object.entries(values).map(([key, value]) => [key,
     {value, writable: true, configurable: true, enumerable: true}]));
   const fail = () => { throw Object.assign(new Error('F3D_RENDERER_UNSUPPORTED: A queued skeleton was released before submission'), {code: 'F3D_RENDERER_UNSUPPORTED'}); };
@@ -177,8 +181,12 @@ export function createThreePassSkeletons(T) {
       return {view,
         install() {
           if (closed || released) fail();
+          if (idle.has(state)) {
+            view.boneTexture = idle.get(state);
+            idle.delete(state);
+          }
           const texture = view.boneTexture;
-          if (texture && texture.image.data.length !== palette.length) {
+          if (texture && texture.image.width !== size) {
             texture.dispose(); view.boneTexture = null;
           } else if (texture && texture.image.data !== palette) {
             texture.image.data = palette; texture.needsUpdate = true;
@@ -190,10 +198,28 @@ export function createThreePassSkeletons(T) {
         release() {
           if (released) return;
           released = true;
-          if (--state.references === 0) { retire(state); active.delete(state); }
+          if (--state.references === 0) {
+            const texture = view.boneTexture;
+            if (!closed && texture && texture.image.width <= maxSide) {
+              view.boneTexture = null;
+              texture.image.data = null;
+              idle.set(state, texture);
+              if (idle.size > maxIdle) {
+                const oldest = idle.keys().next().value;
+                idle.get(oldest).dispose(); idle.delete(oldest);
+              }
+            }
+            retire(state); active.delete(state);
+          }
         },
       };
     },
-    dispose() { if (!closed) { closed = true; for (const state of active) retire(state); active.clear(); states = new WeakMap(); } },
+    dispose() {
+      if (closed) return;
+      closed = true;
+      for (const state of active) retire(state);
+      for (const texture of idle.values()) texture.dispose();
+      active.clear(); idle.clear(); states = new WeakMap();
+    },
   };
 }

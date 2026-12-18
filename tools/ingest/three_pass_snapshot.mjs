@@ -296,7 +296,8 @@ export function createThreePassSnapshots(T, {targets = null, maxBytes = 32 * 102
     }
     if (!state) {
       state = {root: root ? view(root) : null, record: null, material: overrideMaterial ? view(material) : null,
-        materialSource: overrideMaterial, geometry: null, attributeViews: new Map(), uniformViews: new WeakMap()};
+        materialSource: overrideMaterial, materialViews: new WeakMap(),
+        geometry: null, attributeViews: new Map(), uniformViews: new WeakMap()};
       // Type flags suffice until the first serialized install; it is not an
       // independently traversed render root until that request is prepared.
       if (state.root) { put(state.root, 'isMesh', true); put(state.root, 'isObject3D', true); }
@@ -338,7 +339,20 @@ export function createThreePassSnapshots(T, {targets = null, maxBytes = 32 * 102
       if (state.record === record) return;
       const previous = state.record;
       if (previous) { previous.installed = false; collect(previous); }
-      if (state.materialSource !== sourceMaterial) { state.material = view(material); state.materialSource = sourceMaterial; }
+      // A FullScreenQuad cycles through different shaders even when each
+      // destination always sees the same material. Recover that destination's
+      // prepared identity, never the previous call's values. Keep the views
+      // local to this root so independently captured meshes cannot alias.
+      if (state.materialSource !== sourceMaterial) {
+        if (state.material) overwrite(state.material, {});
+        let target = state.materialViews.get(sourceMaterial)?.deref();
+        if (!target || Object.getPrototypeOf(target) !== Object.getPrototypeOf(material)) {
+          target = view(material);
+          state.materialViews.set(sourceMaterial, new WeakRef(target));
+        }
+        state.material = target;
+        state.materialSource = sourceMaterial;
+      }
       // WebGL programs retain their first uniforms dictionary. Keep its private
       // identity while installing each accepted value set, just as mutations
       // of the original dictionary remain visible to an already linked program.

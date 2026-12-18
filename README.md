@@ -460,6 +460,28 @@ warm clear color. The renderer draws the backdrop before transparent
 edges and leaves the scene graph and source background value intact.
 Use `--visual-preset parity` when the flat color is part of the design.
 
+For a single light aimed from the camera, eligible opaque WebGL materials
+can use their normals to shape a warmer key and cooler edge. This changes
+the light reaching a composer while keeping its bloom, exposure, color
+conversion and masks under application control. Image-lit, rough surfaces
+with color and occlusion maps can also receive less frontal fill.
+
+On a blue clear color, a single field of at least 64 opaque standard
+instances lit by an environment can receive a cloud bank, distance haze
+and short directional shadows in the existing depth pass for composition.
+The light direction is inferred. Six depth samples look for nearby blockers,
+so shadows can disappear at a screen edge. Alpha canvases, authored fog
+and materials that disable depth writes keep their own presentation.
+
+In retained WebGPU scenes, an eligible shadowed spotlight can illuminate
+the air in front of opaque receivers. Four points along the eye ray use
+the light's existing depth comparison sampler. Adjacent pixels share their
+samples. Thin obstacles and rapid motion can reveal the sampling pattern.
+A shadowed point light can give nearby surfaces a colored return that
+depends on distance, orientation and diffuse reflectance. This approximates
+bounce light and can reach across walls. Toon materials without a custom
+gradient map get a cooler shadow band and a brighter grazing edge.
+
 For retained WebGPU effects that read the primary color of an ordinary
 perspective scene pass, Studio can reuse its depth buffer in the composition
 shader. Nearby opaque surfaces darken corners and return some of their color.

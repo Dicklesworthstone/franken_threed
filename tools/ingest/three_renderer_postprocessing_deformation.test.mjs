@@ -11,7 +11,7 @@ import {createWebGLRendererClass} from './three_renderer.mjs';
 import {createThreeProgramSupport} from './three_program.mjs';
 import {transformThreePostProcessing} from './postprocessing_contracts.mjs';
 import {renderThreePassScene} from './three_pass_state.mjs';
-import {isOrdinaryPassDeformation} from './three_pass_deformation.mjs';
+import {createThreePassSkeletons, isOrdinaryPassDeformation} from './three_pass_deformation.mjs';
 import {geometryDevice} from './fixtures/gpu_geometry_device.mjs';
 
 // Use the compiler's existing exact-source transforms, including TAA's SSAA
@@ -105,6 +105,36 @@ function animatedMesh(t, {skin = false, morph = false, relative = false} = {}) {
   return {mesh, geometry, material, root, tip, skeleton, target};
 }
 
+test('private bone textures release poses, invalidate on resize and dispose on eviction and shutdown', () => {
+  const owner = createThreePassSkeletons(T);
+  const source = new T.Skeleton([new T.Bone()]);
+  const draw = skeleton => {
+    const packet = owner.capture(skeleton); packet.install();
+    if (!packet.view.boneTexture) packet.view.computeBoneTexture();
+    const texture = packet.view.boneTexture;
+    packet.release();
+    assert.equal(packet.view.boneMatrices, null);
+    assert.equal(texture.image.data, null);
+    return texture;
+  };
+  const first = draw(source);
+  let disposals = 0;
+  first.addEventListener('dispose', () => disposals++);
+  source.bones = Array.from({length: 5}, () => new T.Bone());
+  source.boneInverses = [];
+  source.init();
+  const changed = draw(source);
+  assert.notEqual(changed, first);
+  assert.equal(disposals, 1);
+  changed.addEventListener('dispose', () => disposals++);
+  for (let i = 0; i < 8; i++) draw(new T.Skeleton([new T.Bone()]));
+  assert.equal(disposals, 2);
+  const last = draw(source);
+  last.addEventListener('dispose', () => disposals++);
+  owner.dispose(); owner.dispose();
+  assert.equal(disposals, 3);
+});
+
 test('skinning probes all matrix descriptors before checking sparse indices in numeric order', t => {
   const {mesh} = animatedMesh(t, {skin: true}), log = [], extra = Symbol('extra');
   const elements = [1], keys = ['0', '7', '4', '3', extra, 'length'];
@@ -160,6 +190,61 @@ function sourcePalette(mesh) {
   reference.update(); reference.computeBoneTexture();
   const result = reference.boneMatrices.slice(); reference.dispose(); return result;
 }
+test('a fullscreen pass alternates warm sampler bindings and replaces a resized input', async t => {
+  const {renderer, device, camera, read, write} = await fixture(t);
+  const material = new T.ShaderMaterial({
+    uniforms: {sourceMap: {value: null}},
+    fragmentShader: 'uniform sampler2D sourceMap; void main(){ gl_FragColor = texture2D(sourceMap, vec2(0.5)); }',
+  });
+  const quad = new T.Mesh(new T.PlaneGeometry(2, 2), material);
+  t.after(() => { material.dispose(); quad.geometry.dispose(); });
+  const output = read.clone();
+  t.after(() => output.dispose());
+  const initialize = async (input, width) => {
+    input.setSize(width, 32);
+    renderer.setRenderTarget(input); renderer.clear(); await drain(renderer);
+    renderer.setRenderTarget(output);
+  };
+  await initialize(read, 16); await initialize(write, 24);
+  let preparations = 0;
+  const prepare = renderer._prepare;
+  renderer._prepare = function (...args) { preparations++; return prepare.apply(this, args); };
+  const sample = async input => {
+    material.uniforms.sourceMap.value = input.texture;
+    renderer.render(quad, camera); await drain(renderer);
+    const draw = device.snapshots.flat().at(-1);
+    const sampled = [...draw.groups.values()].flatMap(({group}) => group.entries)
+      .find(entry => entry.resource?.texture).resource.texture;
+    assert.equal(sampled.width, input.width);
+    return sampled;
+  };
+  const a = await sample(read), b = await sample(write);
+  const cold = preparations;
+  assert.equal(await sample(read), a);
+  assert.equal(await sample(write), b);
+  assert.equal(preparations, cold);
+  await initialize(read, 20);
+  assert.notEqual(await sample(read), a);
+});
+
+test('drained skinned passes reuse one GPU palette while uploading each accepted pose', async t => {
+  const f = await fixture(t), a = animatedMesh(t, {skin: true});
+  f.scene.add(a.mesh);
+  const seen = new Set();
+  for (const rotation of [.25, -.75, .5]) {
+    a.tip.rotation.z = rotation;
+    renderThreePassScene(f.renderer, f.scene, f.camera);
+    const expected = sourcePalette(a.mesh);
+    a.tip.rotation.z = 1;
+    await drain(f.renderer);
+    const draw = programDraws(f.device).at(-1);
+    assert.deepEqual(palette(draw), expected);
+    seen.add([...draw.texturePixels.keys()].find(texture => texture.format === 'rgba32float' && texture.width === 4));
+  }
+  assert.equal(programDraws(f.device).length, 3);
+  assert.equal(seen.size, 1);
+});
+
 function morphOracle() {
   const values = new Map(), source = WebGLMorphtargets({}, {maxTextureSize: 8192}, {});
   return object => {

@@ -1449,6 +1449,8 @@ test("fixed composed lighting shares one lens shader across light order and fram
       assert.equal(shader.includes("lens_key"),lensLighting);
       assert.equal(shader.includes("lens_fill"),lensLighting);
       if(lensLighting){
+        assert.match(shader,/smoothstep\(0\.0,0\.01,incident\)/);
+        assert.match(shader,/d \/ head\.direction\.w/);
         assert.match(shader,/lighting.camera.w == 0.0 && draw_info.options.y == 0.0/);
         assert.match(shader,/var result = emission;/);
       }

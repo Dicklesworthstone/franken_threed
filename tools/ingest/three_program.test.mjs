@@ -57,7 +57,10 @@ test('late Studio edits resolve light counts on cached, fogged, shadowed and hea
     const front = compile([sun]);
     assert.match(front,/f3dAxial/);
     assert.doesNotMatch(front,/f3dLens/);
-    assert.match(compile([bulb]),/f3dLens/);
+    const point = compile([bulb]);
+    assert.match(point,/f3dLens/);
+    assert.match(point,/f3dIncident/);
+    assert.doesNotMatch(front,/f3dIncident/);
     assert.doesNotMatch(compile([sun, bulb]),/f3dAxial/);
     assert.equal(compile([sun]),front);
     material.transparent = true;

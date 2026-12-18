@@ -1338,7 +1338,19 @@ ${matcap ? "" : `fn illuminate(base: vec3<f32>, position: vec3<f32>, normal: vec
     let side = vec3f(0.24,0.25,0.34)+vec3f(1.10,0.94,0.77)*key+vec3f(0.54,1.14,2.06)*edge*edge;
     let grazing = (1.0-nv)*(1.0-nv)*(vec3f(0.94,0.62,0.43)*key+vec3f(0.44,1.17,2.28)*edge);
     lens_key = mix(vec3f(1.0),side+grazing,weight);
-    if (point) { lens_fill = mix(vec3f(1.0),vec3f(0.40,0.50,0.71),weight); }
+    if (point && weight > 0.0 && lighting.light_params.x == 2.0) {
+      // Ambient can be first in the packet. Match the point's attenuation
+      // before applying the fill so a dark or out-of-range lamp has no effect.
+      let d = length(head.vector.xyz - position);
+      let peak = max(head.radiance.r,max(head.radiance.g,head.radiance.b));
+      var incident = peak / max(pow(d, head.cone.z), 0.01);
+      if (head.direction.w > 0.0) {
+        let ratio = d / head.direction.w;
+        let falloff = saturate(1.0 - ratio*ratio*ratio*ratio);
+        incident *= falloff * falloff;
+      }
+      lens_fill = mix(vec3f(1.0),vec3f(0.40,0.50,0.71),weight * smoothstep(0.0,0.01,incident));
+    }
   }` : ""}
   ${compact ? `let cell = forward_cell(position);
   for (var k = 0u; k < cell.count; k++) {

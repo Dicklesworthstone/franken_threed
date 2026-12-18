@@ -568,6 +568,8 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
               three: THREE, signal, maxBindings, overrideMaterial, nodeFrame: passOptions?.nodeFrame ?? null,
               backgroundState: passOptions?.backgroundState, materialFrame: passOptions?.materialFrame, excludedObjects: passOptions?.excludedObjects ?? null,
               sourceAttributeCallbacks: owner._shaderEncodedOutput === true,
+              fullscreenPass: !!passOptions?.privateSnapshot && scene.isMesh === true &&
+                scene.geometry.attributes.position.count <= 6,
               instanceHistory: owner._shaderEncodedOutput && !passOptions?.privateSnapshot ? owner._passInstances.history : null,
               textures: owner._targets.bindingsFor(destination === owner ? null : destination.target,
                 owner._shaderEncodedOutput ? owner._framebufferBindings(sceneLimits.textures) : sceneLimits.textures,

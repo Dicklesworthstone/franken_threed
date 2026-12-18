@@ -19,6 +19,32 @@ test('reused fullscreen uniforms retain every call without mutating live objects
   first.release(); second.release(); owner.dispose(); assert.equal(owner.allocatedBytes, 0);
 });
 
+test('alternating fullscreen passes reuse private material identities with fresh values per draw', () => {
+  const {owner, root, camera, material} = setup();
+  const first = owner.capture(root, camera);
+  root.material = new T.RawShaderMaterial();
+  const other = owner.capture(root, camera);
+  root.material = material;
+  material.uniforms.factor.value = 3;
+  material.defines.PASS = 7;
+  const last = owner.capture(root, camera);
+  material.uniforms.factor.value = 99;
+  first.install();
+  const view = first.root.material, uniforms = view.uniforms;
+  assert.equal(uniforms.factor.value, 1);
+  other.install();
+  assert.notEqual(other.root.material, view);
+  assert.equal(Object.hasOwn(view, 'uniforms'), false);
+  last.install();
+  assert.equal(last.root.material, view);
+  assert.equal(view.uniforms, uniforms);
+  assert.equal(uniforms.factor.value, 3);
+  assert.equal(view.defines.PASS, 7);
+  assert.equal(material.uniforms.factor.value, 99);
+  first.release(); other.release(); last.release(); owner.dispose();
+  assert.equal(owner.allocatedBytes, 0);
+});
+
 test('material replacement and defines/shader/raster changes are captured separately', () => {
   const {owner, root, camera, material} = setup();
   material.defines.PASS = 1; material.opacity = 0.2;

@@ -347,7 +347,7 @@ export async function createGpuThreeScene(device,scene,{
   maxInstanceMeshes=256,maxInstanceBytes=128*1024*1024,
   deformation:deformationOptions={},maxDeformedMeshes=256,maxDeformationBytes=128*1024*1024,shadow=null,environment=null,background=null,fog=null,clipping=null,textureTransforms=false,alphaMaps=false,signal,
   program:programSupport=null,overrideMaterial:initialOverride=undefined,nodeFrame:initialNodeFrame=null,backgroundState:initialBackgroundState=undefined,
-  materialFrame:initialMaterialFrame=null,excludedObjects:initialExcludedObjects=null,sourceAttributeCallbacks=true,instanceHistory=null,
+  materialFrame:initialMaterialFrame=null,excludedObjects:initialExcludedObjects=null,sourceAttributeCallbacks=true,instanceHistory=null,fullscreenPass=false,
 }={}) {
   if(three?.REVISION!=='186'||typeof three.Matrix4!=='function'||typeof three.Frustum!=='function'||
       typeof three.Mesh!=='function'||!(scene instanceof three.Object3D))fail('SOURCE','Supply the pinned r186 module and an Object3D root');
@@ -1261,6 +1261,10 @@ export async function createGpuThreeScene(device,scene,{
     // Renderer-route PMREMGenerator.fromScene captures: r186 PMREM through programs.
     state??=programSupport.state?.();
     if(programToneMapping(state)||programColorOutput(state)||programDepthMode(state)||!environmentEnabled||env.isF3DSceneEnvironment===true)return true;
+    // A baked PMREM target is already a GPU atlas, never a CPU panorama.
+    // Selecting its program directly avoids constructing a source rejection
+    // for every material on every pass of an environment-lit composer.
+    if(env.isRenderTargetTexture===true&&env.mapping===three.CubeUVReflectionMapping)return true;
     try{environmentApi.inspectThreeEnvironment(env,three,environmentOptions);return false;}
     catch(error){if(String(error?.code).startsWith('THREE_ENVIRONMENT_'))return true;throw error;}
   }
@@ -2099,8 +2103,15 @@ export async function createGpuThreeScene(device,scene,{
     // A storage view drawn now replaces its base view's draws for good.
     const replaced=new Set();
     for(const entry of next){const base=bundleGeometryBase(entry.programSource);if(base)replaced.add(base);}
+    // Composer ping-pong inputs and multi-use blur targets alternate two
+    // immutable bindings on one private quad. Keep just the preceding draw
+    // when it shares the same geometry and layout. Lookup still checks the
+    // material, program, raster, texture, view and sampler on every use.
+    const quad=fullscreenPass&&next.length===1&&next[0].programGeometry?next[0]:null;
     // Pass variants and direct bindings keep their own lifetimes.
-    const retainable=kept.filter(([entry,age])=>entry.nodeProgram===true&&entry.programGeometry&&entry.passVariant!==true&&entry.direct!==true&&
+    const retainable=kept.filter(([entry,age])=>(entry.nodeProgram===true||
+      (quad&&age===1&&entries.length===1&&entry.programGeometry===quad.programGeometry&&entry.signature===quad.signature))&&
+      entry.programGeometry&&entry.passVariant!==true&&entry.direct!==true&&
       // A source its bundle owner retired (replaced attributes) is never drawn again.
       !entry.mesh.disposed&&age<=RETAIN_PREPARES&&!isRetiredBundleGeometry(entry.programSource)&&!replaced.has(entry.programSource))
       .sort((a,b)=>a[1]-b[1]);
