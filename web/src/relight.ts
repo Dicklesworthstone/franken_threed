@@ -210,7 +210,7 @@ const topics = [
     title: "Brushed metal keeps its grain.",
     text: [
       "From across a room, hundreds of scratches can fit inside one pixel. Studio reads the spread of directions in a normal map and adds less roughness when the scratches line up. That keeps highlights from spreading too far across the grain.",
-      "For matching power-of-two normal and roughness maps, each smaller texture reuses the sums from the last. Odd sizes use the original pixels so the last row and column still count. [Try another texture filter on a fern](#coverage).",
+      "Load matching normal and roughness images and the GPU does this as it builds the smaller copies. It adjusts only the green channel, so a metalness map packed into blue stays intact. [Try another texture filter on a fern](#coverage).",
     ],
   },
   {

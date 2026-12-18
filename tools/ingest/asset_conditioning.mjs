@@ -1,6 +1,6 @@
 /**
- * Opt-in texture conditioning (`--visual-preset studio|cinematic`, `F3D-VQ2.19`).
- * The live uploader also runs these filters on eligible source updates.
+ * Studio and Cinematic texture conditioning (`F3D-VQ2.19`).
+ * The live uploader includes eligible automatic Forward Studio builds.
  * Offline defaults mirror `crates/f3d-assets/src/texture_conditioning.rs`
  * (with offline MikkTSpace tangent generation in `crates/f3d-assets/src/mesh_opt.rs`):
  * - Toksvig / vMF normal-map variance folding into roughness mips `1..N`
@@ -12,7 +12,7 @@
  */
 
 export const ASSET_CONDITIONING_POLICY = Object.freeze({
-  optInOnly: true,
+  optInOnly: false,
   isParity: false,
   allowParityBenchmarkClaim: false,
   presets: Object.freeze(['studio', 'cinematic']),
@@ -64,6 +64,32 @@ export function kaiserSincWeight(x, radius = 3.0, alpha = 4.0) {
   return (sinc * besselI0(alpha * Math.sqrt(inside))) / Math.max(besselI0(alpha), 1e-6);
 }
 
+// Every row uses the same horizontal filter and every column the same
+// vertical filter. Keep duplicate edge taps in source order and normalize
+// after summing, just as in the scalar filter.
+function kaiserAxis(size, count, wrap, radius, alpha) {
+  const scale = size / count, support = radius * Math.max(1, scale);
+  const starts = new Uint32Array(count + 1), inverse = new Float64Array(count);
+  const indices = [], weights = [];
+  for (let i = 0; i < count; i++) {
+    const center = (i + 0.5) * scale - 0.5;
+    const last = Math.ceil(center + support) + 1;
+    let sum = 0;
+    for (let j = Math.floor(center - support) - 1; j <= last; j++) {
+      const w = kaiserSincWeight((j - center) / Math.max(1, scale), radius, alpha);
+      if (w === 0) continue;
+      indices.push(wrap ? ((j % size) + size) % size : Math.max(0, Math.min(size - 1, j)));
+      weights.push(w);
+      sum += w;
+    }
+    starts[i + 1] = indices.length;
+    inverse[i] = Math.abs(sum) > 1e-6 ? 1 / sum : 0;
+  }
+  return { starts, indices, weights, inverse };
+}
+
+let srgbTable;
+
 export function downsampleKaiserOnce(src, {
   alpha = 4.0,
   radius = 3.0,
@@ -77,42 +103,33 @@ export function downsampleKaiserOnce(src, {
   const dw = Math.max(1, sw >> 1);
   const dh = Math.max(1, sh >> 1);
   const data = src.data;
-  const lin = new Float32Array(sw * sh * 4);
-  for (let i = 0; i < sw * sh; i++) {
-    const o = i * 4;
-    const a = data[o + 3] / 255;
-    const r = isSrgb ? srgbU8ToLinear(data[o]) : data[o] / 255;
-    const g = isSrgb ? srgbU8ToLinear(data[o + 1]) : data[o + 1] / 255;
-    const b = isSrgb ? srgbU8ToLinear(data[o + 2]) : data[o + 2] / 255;
-    lin[o] = alphaWeightedRgb ? r * a : r;
-    lin[o + 1] = alphaWeightedRgb ? g * a : g;
-    lin[o + 2] = alphaWeightedRgb ? b * a : b;
-    lin[o + 3] = a;
-  }
-
-  const scaleX = sw / dw;
-  const supX = radius * Math.max(1, scaleX);
+  const x = kaiserAxis(sw, dw, wrapX, radius, alpha);
+  const vertical = sw === sh && wrapX === wrapY ? x : kaiserAxis(sh, dh, wrapY, radius, alpha);
+  // Convert only the current row. Preserve the f64 color * alpha product
+  // before the f32 store, including the transfer curve's toe.
+  if (isSrgb) srgbTable ??= Float64Array.from({length: 256}, (_, i) => srgbU8ToLinear(i));
+  const lin = new Float32Array(sw * 4);
   const horiz = new Float32Array(dw * sh * 4);
   for (let y = 0; y < sh; y++) {
-    const rowSrc = y * sw;
+    for (let j = 0; j < lin.length; j += 4) {
+      const o = y * lin.length + j, a = data[o + 3] / 255;
+      const weight = alphaWeightedRgb ? a : 1;
+      lin[j] = (isSrgb ? srgbTable[data[o]] : data[o] / 255) * weight;
+      lin[j + 1] = (isSrgb ? srgbTable[data[o + 1]] : data[o + 1] / 255) * weight;
+      lin[j + 2] = (isSrgb ? srgbTable[data[o + 2]] : data[o + 2] / 255) * weight;
+      lin[j + 3] = a;
+    }
     const rowDst = y * dw;
     for (let dx = 0; dx < dw; dx++) {
-      const center = (dx + 0.5) * scaleX - 0.5;
-      const kMin = Math.floor(center - supX) - 1;
-      const kMax = Math.ceil(center + supX) + 1;
-      let r = 0, g = 0, b = 0, a = 0, wSum = 0;
-      for (let sx = kMin; sx <= kMax; sx++) {
-        const w = kaiserSincWeight((sx - center) / Math.max(1, scaleX), radius, alpha);
-        if (w === 0) continue;
-        const cx = wrapX ? ((sx % sw) + sw) % sw : Math.max(0, Math.min(sw - 1, sx));
-        const o = (rowSrc + cx) * 4;
+      let r = 0, g = 0, b = 0, a = 0;
+      for (let k = x.starts[dx]; k < x.starts[dx + 1]; k++) {
+        const w = x.weights[k], o = x.indices[k] * 4;
         r += lin[o] * w;
         g += lin[o + 1] * w;
         b += lin[o + 2] * w;
         a += lin[o + 3] * w;
-        wSum += w;
       }
-      const inv = Math.abs(wSum) > 1e-6 ? 1 / wSum : 0;
+      const inv = x.inverse[dx];
       const doff = (rowDst + dx) * 4;
       horiz[doff] = r * inv;
       horiz[doff + 1] = g * inv;
@@ -121,27 +138,18 @@ export function downsampleKaiserOnce(src, {
     }
   }
 
-  const scaleY = sh / dh;
-  const supY = radius * Math.max(1, scaleY);
   const out = new Uint8Array(dw * dh * 4);
   for (let dy = 0; dy < dh; dy++) {
-    const center = (dy + 0.5) * scaleY - 0.5;
-    const kMin = Math.floor(center - supY) - 1;
-    const kMax = Math.ceil(center + supY) + 1;
+    const inv = vertical.inverse[dy];
     for (let dx = 0; dx < dw; dx++) {
-      let r = 0, g = 0, b = 0, a = 0, wSum = 0;
-      for (let sy = kMin; sy <= kMax; sy++) {
-        const w = kaiserSincWeight((sy - center) / Math.max(1, scaleY), radius, alpha);
-        if (w === 0) continue;
-        const cy = wrapY ? ((sy % sh) + sh) % sh : Math.max(0, Math.min(sh - 1, sy));
-        const o = (cy * dw + dx) * 4;
+      let r = 0, g = 0, b = 0, a = 0;
+      for (let k = vertical.starts[dy]; k < vertical.starts[dy + 1]; k++) {
+        const w = vertical.weights[k], o = (vertical.indices[k] * dw + dx) * 4;
         r += horiz[o] * w;
         g += horiz[o + 1] * w;
         b += horiz[o + 2] * w;
         a += horiz[o + 3] * w;
-        wSum += w;
       }
-      const inv = Math.abs(wSum) > 1e-6 ? 1 / wSum : 0;
       const aClamped = Math.max(0, Math.min(1, a * inv));
       let rf = r * inv, gf = g * inv, bf = b * inv;
       if (alphaWeightedRgb) {

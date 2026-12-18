@@ -55,16 +55,79 @@ function fixedBuffer(buffer){
 }
 // Same native downsample profile as gltf_textures.mjs. The source and destination
 // views select linear vs sRGB filtering; no gamma approximation or CPU mip bake.
-const MIP_SHADER=`
+const MIP_VERTEX=`
 @group(0) @binding(0) var source: texture_2d<f32>;
-@group(0) @binding(1) var linearSampler: sampler;
 @vertex fn vs(@builtin(vertex_index) i:u32) -> @builtin(position) vec4<f32> {
   let p=vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
   return vec4<f32>(p*2.0-1.0,0.0,1.0);
 }
+`;
+const MIP_SHADER=MIP_VERTEX+`
+@group(0) @binding(1) var linearSampler: sampler;
 @fragment fn fs(@builtin(position) p:vec4<f32>) -> @location(0) vec4<f32> {
   let size=max(textureDimensions(source)/2u,vec2<u32>(1u));
   return textureSampleLevel(source,linearSampler,p.xy/vec2<f32>(size),0.0);
+}`;
+
+// Match the ordinary bilinear footprint, including odd sizes and 1D tails.
+// Compute over the uploaded, correctly oriented pixels in their sampling
+// color space. No canvas readback or extra pyramid for large image maps.
+const IMAGE_MIP=MIP_VERTEX+`
+@group(0) @binding(1) var linearSampler: sampler;
+struct Footprint { uv:vec2f, lo:vec2i, hi:vec2i, w:vec4f }
+fn footprint(p:vec2f)->Footprint {
+  let size=textureDimensions(source);
+  let uv=p/vec2f(max(size/2u,vec2u(1)));
+  let q=uv*vec2f(size)-0.5;
+  let f=fract(q);
+  let lo=vec2i(floor(q));
+  let w=vec4f(1.0-f.x,f.x,1.0-f.x,f.x)*vec4f(1.0-f.y,1.0-f.y,f.y,f.y);
+  return Footprint(uv,lo,min(lo+1,vec2i(size)-1),w);
+}
+`;
+// Color weighting alone has no dependency on the material's cutoff.
+const GPU_CUTOUT=Object.freeze({kind:'alpha-cutout'});
+const CUTOUT_MIP=IMAGE_MIP+`
+@fragment fn fs(@builtin(position) p:vec4f)->@location(0) vec4f {
+  let k=footprint(p.xy);
+  let a=textureLoad(source,k.lo,0);
+  let b=textureLoad(source,vec2i(k.hi.x,k.lo.y),0);
+  let c=textureLoad(source,vec2i(k.lo.x,k.hi.y),0);
+  let d=textureLoad(source,k.hi,0);
+  let w=k.w*vec4f(a.a,b.a,c.a,d.a);
+  let color=(a.rgb*w.x+b.rgb*w.y+c.rgb*w.z+d.rgb*w.w)/max(dot(w,vec4f(1)),1e-8);
+  // Preserve the ordinary alpha decision at every level.
+  return vec4f(color,textureSampleLevel(source,linearSampler,k.uv,0.0).a);
+}`;
+
+const ROUGHNESS_MIP=IMAGE_MIP+`
+@group(0) @binding(2) var normals: texture_2d<f32>;
+fn axis(p:vec2i)->vec3f {
+  let n=textureLoad(normals,p,0).xyz*2.0-1.0;
+  return n*inverseSqrt(max(dot(n,n),1e-10));
+}
+@fragment fn fs(@builtin(position) p:vec4f)->@location(0) vec4f {
+  let k=footprint(p.xy);
+  var orm=textureSampleLevel(source,linearSampler,k.uv,0.0);
+  // The previous roughness level already incorporates finer detail.
+  // Add only the spread between these four child directions.
+  let a=axis(k.lo);
+  let b=axis(vec2i(k.hi.x,k.lo.y));
+  let c=axis(vec2i(k.lo.x,k.hi.y));
+  let d=axis(k.hi);
+  let mean=a*k.w.x+b*k.w.y+c*k.w.z+d*k.w.w;
+  let len=length(mean);
+  if(len<0.99999){
+    let x=vec4f(a.x,b.x,c.x,d.x)-mean.x;
+    let y=vec4f(a.y,b.y,c.y,d.y)-mean.y;
+    let gap=vec2f(dot(x*x-y*y,k.w),2.0*dot(x*y,k.w));
+    let variance=1.0-len*len;
+    let spread=1.0-0.75*saturate(dot(gap,gap)/(variance*variance));
+    let sigma2=min(4.0,(1.0-len)/max(len,1e-4));
+    let r2=orm.g*orm.g;
+    orm.g=sqrt(sqrt(saturate(r2*r2+2.0*sigma2*spread)));
+  }
+  return orm;
 }`;
 
 // A 3D mip reduces all three axes. Each destination slice is a distinct color
@@ -730,9 +793,11 @@ export function createGpuThreeTextures(device,{
     }
     return out;
   }
-  function downsample(resource,d,force=false){
+  function downsample(resource,d,force=false,filter=null){
     if((d.manual||d.reservedMips)&&!force||d.levels===1)return;
-    const key=(d.volume?'3d/':'2d/')+d.viewFormat,code=d.volume?VOLUME_MIP_SHADER:MIP_SHADER;
+    const normal=filter?.normalResource;
+    const key=(filter?.kind??(d.volume?'3d':'2d'))+'/'+d.viewFormat;
+    const code=normal?ROUGHNESS_MIP:filter?CUTOUT_MIP:d.volume?VOLUME_MIP_SHADER:MIP_SHADER;
     let pipeline=pipelines.get(key);
     if(!pipeline){pipeline=native(()=>device.createRenderPipeline({label:label+'/mips',layout:'auto',
       vertex:{module:device.createShaderModule({code}),entryPoint:'vs'},
@@ -743,7 +808,9 @@ export function createGpuThreeTextures(device,{
     const drawMip=(level,layer)=>native(()=>{
       const view=i=>resource.texture.createView({format:d.viewFormat,baseMipLevel:i,mipLevelCount:1,
         ...(d.volume?{dimension:'3d'}:d.cube||d.array?{dimension:'2d',baseArrayLayer:layer,arrayLayerCount:1}:{})});
-      const group=device.createBindGroup({layout:pipeline.getBindGroupLayout(0),entries:[{binding:0,resource:view(level-1)},{binding:1,resource:mipSampler}]});
+      const entries=[{binding:0,resource:view(level-1)},{binding:1,resource:mipSampler}];
+      if(normal)entries.push({binding:2,resource:normal.texture.createView({baseMipLevel:level-1,mipLevelCount:1})});
+      const group=device.createBindGroup({layout:pipeline.getBindGroupLayout(0),entries});
       const pass=encoder.beginRenderPass({colorAttachments:[{view:view(level),...(d.volume?{depthSlice:layer}:{}),loadOp:'clear',storeOp:'store',clearValue:[0,0,0,0]}]});
       pass.setPipeline(pipeline);pass.setBindGroup(0,group);
       if(d.volume)pass.draw(3,1,0,layer);else pass.draw(3);
@@ -764,10 +831,82 @@ export function createGpuThreeTextures(device,{
     return n.rotation===t.rotation&&n.offset.x===t.offset.x&&n.offset.y===t.offset.y&&
       n.repeat.x===t.repeat.x&&n.repeat.y===t.repeat.y&&n.center.x===t.center.x&&n.center.y===t.center.y;
   }
+  // Only qualify actual external copies. A version-zero placeholder, authored
+  // pyramid, canvas, video or borrowed GPU texture may have unrelated levels.
+  function imageShape(t,d){
+    if(!normalUploads||d.data||d.manual||d.reservedMips||d.levels<2||d.sampler.lodMaxClamp===0||
+       t.minFilter===T.LinearFilter||t.minFilter===T.NearestFilter||
+       d.cube||d.layered||d.video||t.isCanvasTexture||d.nativeAllocation||d.premultiplyAlpha||
+       d.format!=='rgba8unorm'||d.uploads?.length!==1)return null;
+    const {image,decodedBitmap}=d.uploads[0];
+    if(!instance(image,'HTMLImageElement')&&!instance(image,'ImageBitmap')&&!instance(image,'ImageData'))return null;
+    return {width:d.width,height:d.height,levels:d.levels,linear:d.viewFormat==='rgba8unorm',
+      flipY:!decodedBitmap&&d.flipY};
+  }
+  // Bilinear coverage search is bounded to small decoded masks. Retain
+  // copyExternalImageToTexture for level zero and use its flip convention.
+  function maskBytes(image,shape){
+    const {width,height,flipY}=shape;
+    if(width*height>128*128)return null;
+    try{
+      let data;
+      if(instance(image,'ImageData'))data=image.data;
+      else{
+        if(typeof OffscreenCanvas!=='function')return null;
+        const ctx=new OffscreenCanvas(width,height).getContext('2d',{willReadFrequently:true});
+        if(!ctx)return null;
+        ctx.drawImage(image,0,0,width,height);
+        data=ctx.getImageData(0,0,width,height).data;
+      }
+      if(componentKind.call(data)!=='Uint8ClampedArray'||!fixedBuffer(data.buffer))return null;
+      if(!flipY)return data;
+      const flipped=new Uint8Array(data.length),stride=width*4;
+      for(let y=0;y<height;y++)flipped.set(data.subarray(y*stride,(y+1)*stride),(height-1-y)*stride);
+      return flipped;
+    }catch{return null;} // e.g. a browser without readable 2D pixels
+  }
+  function imagePair(t,a,hint){
+    const n=hint.normalTexture,normal=records.get(n),b=normal?.resource;
+    const x=a.imageShape,y=b?.imageShape;
+    if(!x?.linear||!y?.linear||b===a||b.conditioned||normal.version!==n.version||b.source!==n.source||
+       conditioningHints.get(n)?.kind!=='normal'||x.width!==y.width||x.height!==y.height||
+       x.flipY!==y.flipY||x.levels!==y.levels||!matchingUV(t,n))return null;
+    const old=a.conditioned;
+    if(old?.normalTexture===n&&old.normalResource===b&&old.normalVersion===b.sourceVersion)return old;
+    return {...hint,normalResource:b,normalVersion:b.sourceVersion};
+  }
+  // Uniform order can put roughness first, and a later normal-only upload
+  // can change its mips. Resolve against resident versions after the whole
+  // batch without moving callbacks or reading newer public image contents.
+  function finishImagePairs(list){
+    if(!normalUploads)return;
+    for(const {t,d} of list){
+      if(d.data)continue;
+      const hint=conditioningHints.get(t);
+      if(hint?.kind!=='toksvig-roughness')continue;
+      const a=records.get(t)?.resource;
+      if(!a?.imageShape)continue;
+      const next=imagePair(t,a,hint);
+      if((a.conditioned??null)===next)continue;
+      downsample(a,d,false,next);
+      a.conditioned=next;
+      if(next)stats.conditionedUploads++;
+    }
+  }
   // A new use can invalidate a previous filter without a texture upload.
   // Regenerate from GPU level zero, which may differ from the public array.
   function checkConditionedMips(t,d,a){
     const old=a.conditioned,hint=conditioningHints.get(t);
+    if(a.imageShape&&hint?.kind==='alpha-cutout'){
+      if(old===GPU_CUTOUT||old?.kind===hint.kind&&old.alphaTest===hint.alphaTest)return;
+      // A new cutoff invalidates CPU coverage correction. Only the resident
+      // base is authoritative until another source upload is requested.
+      downsample(a,d,false,GPU_CUTOUT);
+      a.conditioned=GPU_CUTOUT;stats.conditionedUploads++;
+      return;
+    }
+    if(!old)return;
+    if(a.imageShape&&old.kind==='toksvig-roughness'&&hint?.kind===old.kind)return; // finishImagePairs
     if(old.kind==='alpha-cutout'&&hint?.kind===old.kind&&hint.alphaTest===old.alphaTest)return;
     if(old.kind==='toksvig-roughness'&&hint?.normalTexture===old.normalTexture&&
         conditioningHints.get(old.normalTexture)?.kind==='normal'){
@@ -813,7 +952,7 @@ export function createGpuThreeTextures(device,{
       t.update();
     }
     const a=r.resource;
-    if(a.conditioned&&(r.version===t.version||a.sourceVersion===t.source.version))checkConditionedMips(t,d,a);
+    if((a.conditioned||a.imageShape)&&(r.version===t.version||a.sourceVersion===t.source.version))checkConditionedMips(t,d,a);
     if(r.version===t.version)return;
     // Target clones receive independent zero-initialized storage. Like the
     // source Textures.updateTexture target branch, allocation never uploads an
@@ -821,6 +960,7 @@ export function createGpuThreeTextures(device,{
     if(d.nativeAllocation==='target'){r.version=t.version;return;}
     if(a.sourceVersion!==t.source.version){
       let conditioned=null;
+      a.imageShape=imageShape(t,d);
       if(d.nativeAllocation==='unready'){ /* Keep allocated or GPU-seeded pixels until a ready requested version. */ }
       else if(d.data){
         if(d.blockUploads){
@@ -896,6 +1036,11 @@ export function createGpuThreeTextures(device,{
             ...(d.cube?{origin:[0,0,layer]}:{})},
           [Math.max(1,d.width>>level),Math.max(1,d.height>>level)]));stats.externalCopies++;
       }
+      const hint=a.imageShape&&conditioningHints.get(t);
+      if(hint?.kind==='alpha-cutout'){
+        const data=maskBytes(d.uploads[0].image,a.imageShape);
+        if(data)conditioned=conditionMips(t,d,data);
+      }
       if(conditioned){
         for(let level=1;level<d.levels;level++){
           const mip=conditioned[level];
@@ -908,8 +1053,11 @@ export function createGpuThreeTextures(device,{
         a.conditioned=normalResource?{...hint,normalResource,normalVersion:normalResource.sourceVersion}:hint;
         stats.conditionedUploads++;
       }else{
-        if(a.conditioned)a.conditioned=null;
-        downsample(a,d);
+        const filter=hint?.kind==='alpha-cutout'?GPU_CUTOUT:
+          hint?.kind==='toksvig-roughness'?imagePair(t,a,hint):null;
+        downsample(a,d,false,filter);
+        a.conditioned=filter;
+        if(filter)stats.conditionedUploads++;
       }
       if(!d.nativeAllocation)stats.uploads++;a.sourceVersion=t.source.version;
       // WebGLTextures.uploadTexture: authored 2D mips turn generation off.
@@ -990,6 +1138,7 @@ export function createGpuThreeTextures(device,{
         remember(r,d);
         if(!copyOnly)upload(t,r,d);
       }
+      if(!copyOnly)finishImagePairs(list);
       return api;
     }finally{normalUploads?.clear();busy=false;}
   }
@@ -1000,7 +1149,7 @@ export function createGpuThreeTextures(device,{
   function update(input){
     const list=plans(input);if(busy)fail('REENTRANT','Cannot update during a texture operation');
     for(const {t,d} of list)if(!match(t,d))fail('PREPARE','Texture structure changed; call prepare');
-    busy=true;try{for(const {t,d} of list){const r=match(t,d);remember(r,d);upload(t,r,d);}return api;}
+    busy=true;try{for(const {t,d} of list){const r=match(t,d);remember(r,d);upload(t,r,d);}finishImagePairs(list);return api;}
     finally{normalUploads?.clear();busy=false;}
   }
   const api=Object.freeze({prepare,update,binding,inspect,
@@ -1026,7 +1175,13 @@ export function createGpuThreeTextures(device,{
       try{return checked(()=>{
         const value=run(r.resource.texture);
         if(value?.then){Promise.resolve(value).catch(()=>{});fail('OPTIONS','Native sampled writes cannot cross an await');}
-        live();if(generateMipmaps)downsample(r.resource,d,true);return value;
+        live();
+        // Native copies can replace individual mips without advancing the
+        // source version. Never re-filter those levels from older metadata.
+        r.resource.imageShape=null;
+        r.resource.conditioned=null;
+        if(generateMipmaps)downsample(r.resource,d,true);
+        return value;
       });}finally{
         busy=false;
         if(validation){pending=Promise.all([pending,validation]).then(()=>{}).catch(error=>{throw stop(error);});pending.catch(()=>{});}

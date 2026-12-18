@@ -709,7 +709,7 @@ export async function createGpuThreeScene(device,scene,{
     conditioningHints?.clear();conditioningSources?.clear();
   }
   function registerConditioningUse(t,hint){
-    if(!t?.isDataTexture||!t.source)return;
+    if(!t?.isTexture||!t.source)return;
     const alias=conditioningSources.get(t.source);
     if(alias&&alias!==t){conditioningHints.set(alias,null);hint=null;}
     else conditioningSources.set(t.source,t);
@@ -719,7 +719,7 @@ export async function createGpuThreeScene(device,scene,{
       conditioningHints.set(t,null);
   }
   function registerConditioningHints(m){
-    if(m.map?.isDataTexture){
+    if(m.map?.isTexture){
       // A single texture cutoff only describes a hard mask with no other
       // alpha input. One material can be shared by RGB and RGBA geometries.
       const cutout=m.alphaTest>0&&m.alphaTest<=1&&!m.alphaMap&&!m.transparent&&m.opacity===1&&
@@ -730,7 +730,8 @@ export async function createGpuThreeScene(device,scene,{
     const normal=m.normalMap;
     // Variance from unscaled normal texels is invariant to axis reflection,
     // but not to changes in normal strength, including disabling the map.
-    const paired=m.roughnessMap?.isDataTexture&&normal?.isDataTexture&&
+    const paired=m.roughnessMap?.isTexture&&normal?.isTexture&&
+      Boolean(m.roughnessMap.isDataTexture)===Boolean(normal.isDataTexture)&&
       m.normalMapType===three.TangentSpaceNormalMap&&Math.abs(m.normalScale?.x)===1&&Math.abs(m.normalScale?.y)===1;
     registerConditioningUse(m.roughnessMap,paired?{kind:'toksvig-roughness',normalTexture:normal}:null);
     registerConditioningUse(normal,paired?{kind:'normal'}:null);
@@ -1682,7 +1683,7 @@ export async function createGpuThreeScene(device,scene,{
         }
         const value=samplers?.[t.name]??uniforms?.[t.name]?.value,texture=t.element===null?value:value?.[t.element];
         if(texture!=null&&!(texture instanceof three.Texture))fail('TEXTURE',`Uniform ${t.name} is not a texture`);
-        if(conditioningHints&&texture?.isDataTexture&&(m.isShaderMaterial||
+        if(conditioningHints&&texture?.isTexture&&(m.isShaderMaterial||
           !['map','normalMap','roughnessMap','metalnessMap','aoMap'].includes(t.name)))registerConditioningUse(texture,null);
         if(texture&&t.dimension!==textureBindings.dimension(texture))fail('TEXTURE',`Uniform ${t.name} texture dimension differs from its sampler`);
         const shadowMap=!!texture&&!!(programShadowOwner?.binding(texture)??programSupport?.shadowBinding?.(texture));

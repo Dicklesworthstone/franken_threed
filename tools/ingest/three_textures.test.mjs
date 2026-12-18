@@ -7,7 +7,7 @@ import {createGpuThreeTextures,createThreeTextureBindings} from './three_texture
 import {createThreeComputeTextures} from './three_compute_textures.mjs';
 import {createGpuThreeScene} from './three_scene.mjs';
 import {textureDevice} from './fixtures/gpu_texture_device.mjs';
-import {foldToksvigNormalVarianceMips, foldToksvigRoughnessScalar, generateCoveragePreservingAlphaMips} from './asset_conditioning.mjs';
+import {foldToksvigNormalVarianceMips, foldToksvigRoughnessScalar, generateCoveragePreservingAlphaMips, generateKaiserMipChain} from './asset_conditioning.mjs';
 const root=process.env.F3D_THREE_ROOT??path.resolve('upstream/three.js');
 const T=await import(pathToFileURL(path.join(root,'build/three.core.js')));
 const make=(w=2,h=2,format=T.RGBAFormat)=>{
@@ -164,6 +164,20 @@ test('opt-in scene mips use accepted normal pixels and reject incompatible map u
       }
     }finally{bridge.dispose();}
   }
+});
+
+test('separable Kaiser rows keep the scalar filter bytes on odd, mixed-wrap and one-row levels', () => {
+  const base={width:7,height:3,data:Uint8Array.from({length:84},(_,i)=>i*59+i*i)};
+  // Reference from the per-pixel scalar kernel in db753847.
+  const bytes=(isSrgb,wrapX,wrapY)=>generateKaiserMipChain(base,{
+    isSrgb,wrapX,wrapY,alphaWeightedRgb:true,radius:2.5,
+  }).slice(1).map(m=>[m.width,m.height,...m.data]);
+  assert.deepEqual(bytes(true,false,true),[
+    [3,1,151,186,107,153,162,149,146,109,111,151,176,107],[1,1,145,166,142,123],
+  ]);
+  assert.deepEqual(bytes(false,true,false),[
+    [3,1,128,162,105,140,150,127,125,109,68,132,158,113],[1,1,116,142,128,121],
+  ]);
 });
 
 test('bilinear cutout coverage includes repeat seams and clamped half texels', () => {

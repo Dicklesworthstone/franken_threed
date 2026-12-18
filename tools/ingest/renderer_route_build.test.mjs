@@ -1085,6 +1085,72 @@ test('capture ownership requires the imported r186 room constructor at the use s
   }
 });
 
+async function openStudioApp(t, out) {
+  const {startApplicationServer} = await import('./serve_application.mjs');
+  const {launchChromeWebGpuSession} = await import('../../tests/e2e/webgpu_renderer/chrome_gpu_verify.mjs');
+  const server = await startApplicationServer(out, {port:0});
+  t.after(() => server.close());
+  const browser = await launchChromeWebGpuSession({requireHardware:true});
+  t.after(() => browser.close());
+  await browser.navigate(server.url);
+  // Navigation can return while the previous execution context is retiring.
+  for (let i=0; i<100; ++i) {
+    if (await browser.evaluate('location.href').catch(() => '') === server.url) break;
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  assert.equal(await browser.evaluate('location.href'), server.url);
+  return browser;
+}
+
+for(const webgl of [true,false])
+test(`automatic Studio filters loaded cutouts and paired material images in a packaged ${webgl?'WebGL':'WebGPU'} application`, {
+  skip: process.env.F3D_SURFACE_GPU !== '1' && 'set F3D_SURFACE_GPU=1 for Chrome WebGPU',
+}, async t => {
+  const a = app(`
+    import * as T from '${webgl?'three/legacy':'three/webgpu'}';
+    export async function draw(maskUrl) {
+      const renderer=new T.${webgl?'WebGLRenderer':'WebGPURenderer'}();
+      ${webgl?'':'await renderer.init();'}
+      renderer.setSize(128,128);
+      const scene=new T.Scene(),camera=new T.PerspectiveCamera(55,1,.1,20);
+      camera.position.z=3;
+      const map=await new T.TextureLoader().loadAsync(maskUrl);
+      map.colorSpace=T.SRGBColorSpace;
+      const make=values=>{
+        const tex=new T.Texture(new ImageData(Uint8ClampedArray.from(values),2,2));
+        tex.needsUpdate=true;
+        return tex;
+      };
+      const normalMap=make([160,128,250,255,95,127,250,255,160,128,250,255,95,127,250,255]);
+      const roughnessMap=make([12,40,0,255,12,40,0,255,12,40,0,255,12,40,0,255]);
+      const material=new T.MeshStandardMaterial({map,alphaTest:.5,normalMap,roughnessMap,metalnessMap:roughnessMap});
+      const mesh=new T.Mesh(new T.PlaneGeometry(2,2),material);
+      scene.add(mesh,new T.DirectionalLight(0xffffff,2));
+      const versions=[map,normalMap,roughnessMap].map(t=>t.version);
+      const frames=[];
+      try{
+        for(const strength of [1,1,0,1]){
+          material.normalScale.set(strength,1);
+          renderer.render(scene,camera);
+          await renderer.waitForGPU();
+          const info=renderer.info.f3d;
+          const textures=info.sessionDiagnostics.renderer.scene.bridges[0].textures;
+          frames.push([textures.externalCopies,textures.conditionedUploads,info.presentedRenders]);
+        }
+        return {frames,versions,after:[map,normalMap,roughnessMap].map(t=>t.version)};
+      }finally{renderer.dispose();}
+    }
+  `);
+  const result=await buildApplication(a.entry,a.out);
+  assert.equal(result.rendererRoute.routed,true,result.rendererRoute.reason);
+  assert.equal(result.visualPreset.pipeline,'forward-studio');
+  const browser=await openStudioApp(t,a.out);
+  const png=fs.readFileSync(path.resolve(upstreamBuild,'../examples/textures/sprites/disc.png'),'base64');
+  const {frames,versions,after}=await browser.evaluate(`import('./main.js').then(m=>m.draw('data:image/png;base64,${png}'))`);
+  assert.deepEqual(frames,[[3,2,1],[3,2,2],[3,2,3],[3,3,4]]);
+  assert.deepEqual(after,versions);
+});
+
 test('automatic Studio doorway keeps the forward path through moving light and camera changes', {
   skip: process.env.F3D_SURFACE_GPU !== '1' && 'set F3D_SURFACE_GPU=1 for Chrome WebGPU',
 }, async t => {
@@ -1132,19 +1198,7 @@ test('automatic Studio doorway keeps the forward path through moving light and c
   const parity = await buildApplication(a.entry, path.join(a.dir,'parity'), {visualPreset:'parity'});
   assert.equal(parity.rendererRoute, undefined);
   assert.equal(parity.visualPreset?.pipeline, undefined);
-  const {startApplicationServer} = await import('./serve_application.mjs');
-  const {launchChromeWebGpuSession} = await import('../../tests/e2e/webgpu_renderer/chrome_gpu_verify.mjs');
-  const server = await startApplicationServer(a.out, {port:0});
-  t.after(() => server.close());
-  const browser = await launchChromeWebGpuSession({requireHardware:true});
-  t.after(() => browser.close());
-  await browser.navigate(server.url);
-  // Navigation can return while the previous execution context is retiring.
-  for (let i=0; i<100; ++i) {
-    if (await browser.evaluate('location.href').catch(() => '') === server.url) break;
-    await new Promise(resolve => setTimeout(resolve, 25));
-  }
-  assert.equal(await browser.evaluate('location.href'), server.url);
+  const browser = await openStudioApp(t,a.out);
   const shot = await browser.evaluate(`(async () => {
     const {draw, stats, ready, lamp, framing} = await import('./main.js');
     await ready();

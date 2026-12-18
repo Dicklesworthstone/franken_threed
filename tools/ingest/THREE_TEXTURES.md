@@ -124,32 +124,51 @@ measurement. The focused `three_texture_packed_hdr.test.mjs` and
 queued histories and allocation capabilities with recording devices. They do
 not establish browser pixel parity.
 
-## Opt-in generated mipmaps
+## Studio generated mipmaps
 
-With `texture.visualConditioning` enabled, the scene bridge can use the
-JavaScript asset filters on full RGBA8 DataTexture uploads. Alpha-tested
-color maps use alpha-weighted mips that target the base level's coverage
-at the first normalized byte value passing the shader's float32 cutoff.
-Coarse levels can only approximate that coverage. Vertex-colored materials,
-separate alpha maps, alpha hashing and alpha-to-coverage use ordinary mips.
-Linear roughness maps can fold normal variance into the green channel when
-a matching tangent-space normal map was uploaded earlier in the same batch.
-The magnitude of each normal scale component must be one. Mirroring either
-axis preserves variance. Pairing also requires matching dimensions, UV
-channel and transform, wrapping and orientation. The owner
-uses the normal pixels accepted by the queue and releases its temporary
-copy at the end of that batch.
+The routed renderer enables `texture.visualConditioning` for enhanced
+scenes, including automatic Forward Studio. Parity leaves it off. These
+filters apply only to generated levels of eligible 2D RGBA8 textures.
+The application image, level zero and authored mipmaps keep their ordinary
+upload semantics.
 
-The source array, level zero and authored mipmaps keep their normal upload
-semantics. Partial row updates regenerate from GPU pixels. Conflicting map
-uses (including matcaps and custom shader samplers), unavailable pairs,
-nonmip samplers and premultiplied inputs keep the ordinary filter.
-If material usage, the cutoff or an accepted normal map invalidates a
-conditioned chain, the owner restores ordinary mips from GPU level zero.
-It does not read unrequested CPU edits or replay the upload callback.
-The next eligible full upload can apply the filters again.
-The parity preset leaves these visual changes off. The texture diagnostic
-`conditionedUploads` counts uploaded chains that used the filters.
+**Hard cutouts.** Transparent texels contribute less RGB when filtering
+an alpha-tested color map. Full DataTexture uploads and readable decoded
+masks of up to 16,384 pixels with clamp or repeat wrapping use JavaScript
+Kaiser filtering. A search adjusts quantized alpha toward the base level's
+coverage at the shader's float32 cutoff. Linear sampling estimates the
+area between texels. Nearest sampling and single-texel levels use discrete
+coverage. Coarse levels can only approximate the original shape.
+Larger images, mirror-wrapped images and images without readable 2D
+pixels use a GPU pass that weights RGB by alpha and keeps the ordinary
+bilinear alpha. The GPU path requires no image readback.
+When a material becomes a cutout or the cutoff changes without a new
+image upload, the GPU uses this same color filter on resident pixels.
+Another full upload can apply the small-mask coverage correction again.
+
+**Roughness.** A linear roughness map can fold tangent-space normal
+variation into green. Both maps need matching dimensions, UV channel,
+transform, wrapping and orientation. Each normal scale component must have
+unit magnitude. Directional variation contributes less than isotropic
+variation. Packed occlusion and metalness channels retain their usual
+filtering.
+
+- Two decoded images with matching generated mip chains use the GPU.
+  Each roughness level incorporates the spread between directions at
+  the preceding normal level. The owner resolves pairs in either upload
+  order and revisits them when just the normal image changes.
+- Two DataTextures use the JavaScript filter when the normal map uploads
+  first in the same batch. It snapshots the queued bytes for that batch
+  and reuses partial sums for nested power-of-two footprints.
+
+Decoded sources include HTML images, ImageBitmap and ImageData. Canvas,
+video, partial row updates, premultiplied inputs, nonmip samplers and
+conflicting uses keep ordinary filtering. Cutouts also exclude blending,
+vertex colors, separate alpha maps, alpha hashing and alpha-to-coverage.
+If a use becomes incompatible, the owner restores the ordinary chain from
+GPU level zero without exposing unrequested CPU edits or replaying the
+upload callback. The diagnostic `conditionedUploads` counts filtered chains,
+including regeneration from resident images.
 
 ## Source history and lifetime
 

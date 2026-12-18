@@ -87,7 +87,7 @@ export async function coverageSection(publish: (png: Uint8Array) => string) {
       title: "Visible area of one cutout, enlarged",
       body: `<div class="leaf-tools"><span class="micro">Texture size</span>${seg("mip", "Texture size in pixels", levels.map(({ size }) => [String(size), `${size} × ${size}`]), String(initial))}</div>
         <div class="leaves" aria-live="polite" aria-atomic="true">${await tile("original", "Original", original.size, original)}${pairs.join("")}</div>`,
-      note: `Both copies use FrankenThreeD’s Kaiser filter. For eligible RGBA8 \`DataTexture\` cutouts, Studio also measures coverage between texels and adjusts the alpha values. Each percentage counts the area that passes \`alphaTest = ${cutoff}\` on a ${side} × ${side} grid with bilinear filtering. At small sizes the area can survive even when the shape changes.`,
+      note: `Both copies use the same Kaiser filter. Each percentage measures the area that passes \`alphaTest = ${cutoff}\` on a ${side} × ${side} grid with bilinear filtering. Studio adjusts alpha on eligible RGBA8 data textures and small images like this 128 × 128 fern. On larger images the GPU keeps the usual alpha and filters out stray colour from transparent pixels along the edges.`,
     }),
   });
 }

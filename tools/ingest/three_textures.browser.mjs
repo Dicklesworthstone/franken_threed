@@ -1,6 +1,7 @@
 /** Actual source-scene texture pixels. Invoke with a real GPUDevice and the pinned
  * r186 module. Missing GPU support is failure, never a passing skip. */
 import {createGpuThreeScene} from './three_scene.mjs';
+import {createGpuThreeTextures} from './three_textures.mjs';
 export async function runThreeTextureSceneChecks(device,T){
   if(!device?.queue||T?.REVISION!=='186')throw Error('Real WebGPU and pinned Three r186 are required');
   const resources=[],results=[],errors=[];let bridge;
@@ -78,7 +79,7 @@ export async function runThreeTextureSceneChecks(device,T){
       bridge.dispose();bridge=null;
     }
     // At the last mip, ordinary filtering averages in the transparent green
-    // texels. The opt-in cutout filter weights RGB by the visible red texels.
+    // texels. The Studio cutout filter weights RGB by the visible red texels.
     const cutout=texture([255,0,0,255,0,255,0,0,0,255,0,0,255,0,0,255],2,2);
     cutout.wrapS=cutout.wrapT=T.RepeatWrapping;cutout.repeat.set(128,128);
     cutout.generateMipmaps=true;cutout.minFilter=T.LinearMipmapLinearFilter;
@@ -101,6 +102,77 @@ export async function runThreeTextureSceneChecks(device,T){
         pixel(await image(),32,32,[128,128,0,255],'shared matcap invalidates the cutout filter');
       }
       bridge.dispose();bridge=null;
+    }
+    // Exercise both image paths. Read the generated levels themselves so
+    // tone mapping or lighting cannot obscure a packed-channel regression.
+    const decoded=(fill,w=2,h=2)=>{
+      const image=new ImageData(w,h);
+      for(let i=0;i<w*h;i++)image.data.set(fill(i),4*i);
+      const t=new T.Texture(image);t.needsUpdate=true;return t;
+    };
+    const small=decoded(i=>i===1?[0,255,0,0]:[255,0,0,140]);
+    const large=decoded(i=>i%2?[0,255,0,0]:[255,0,0,255],256,128);
+    small.colorSpace=large.colorSpace=T.SRGBColorSpace;
+    const normal=decoded(i=>i%2?[95,127,250,255]:[160,128,250,255]);
+    const rough=decoded(()=>[48,40,23,255]);
+    // A distant hard mask should still cover the center pixel. An opaque
+    // consumer of the same source must instead see ordinary mips.
+    const leaves=new T.Scene();
+    const leaf=new T.Mesh(mesh.geometry,new T.MeshBasicMaterial({map:small,alphaTest:.5}));
+    small.wrapS=small.wrapT=T.RepeatWrapping;small.repeat.set(128,128);
+    leaves.add(leaf);
+    bridge=await createGpuThreeScene(device,leaves,{three:T,texture:{visualConditioning:true},renderer:{depthFormat:'depth32float'}});
+    bridge.render(camera,frame);await bridge.whenIdle();
+    pixel(await image(),32,32,[255,0,0,255],'minified decoded cutout');
+    const alias=new T.Mesh(mesh.geometry,new T.MeshBasicMaterial({map:small.clone()}));
+    alias.position.x=1.5;leaves.add(alias);
+    await bridge.prepare();bridge.render(camera,frame);await bridge.whenIdle();
+    pixel(await image(),32,32,[0,0,0,0],'opaque source alias disables cutout filtering');
+    bridge.dispose();bridge=null;
+    const hints=new Map([[small,{kind:'alpha-cutout',alphaTest:.5}],[large,{kind:'alpha-cutout',alphaTest:.5}],
+      [rough,{kind:'toksvig-roughness',normalTexture:normal}],[normal,{kind:'normal'}]]);
+    const batch=[small,large,rough,normal]; // roughness first, including on re-upload
+    for(const visualConditioning of [false,true]){
+      const pool=createGpuThreeTextures(device,{three:T,visualConditioning,conditioningHints:hints});
+      async function check(t,mipLevel,expected,name){
+        const encoder=device.createCommandEncoder();
+        encoder.copyTextureToBuffer({texture:pool.nativeTexture(t),mipLevel},{buffer:readback,bytesPerRow:256},[1,1]);
+        device.queue.submit([encoder.finish()]);await readback.mapAsync(1);
+        try{pixel(new Uint8Array(readback.getMappedRange()),0,0,expected,name);}finally{readback.unmap();}
+      }
+      try{
+        pool.prepare(batch);await pool.whenIdle();
+        await check(small,0,[255,0,0,140],'decoded source level');
+        if(!visualConditioning){
+          await check(small,1,[225,137,0,105],'ordinary sRGB mask');
+          await check(rough,1,[48,40,23,255],'ordinary packed channels');
+          continue;
+        }
+        await check(small,1,[255,0,0,158],'decoded coverage clears the cutoff');
+        await check(large,1,[255,0,0,128],'alpha-weighted GPU color');
+        await check(large,8,[255,0,0,128],'alpha-weighted GPU 1D tail');
+        await check(rough,1,[48,93,23,255],'only roughness changes');
+        for(let i=0;i<4;i++)normal.image.data.set([128,128,255,255],4*i);
+        normal.offset.x=.1;pool.update(batch);
+        await check(rough,1,[48,40,23,255],'UV mismatch restores ordinary roughness');
+        normal.offset.x=0;pool.update(batch);
+        await check(rough,1,[48,93,23,255],'unrequested normal edits stay invisible');
+        normal.needsUpdate=true;pool.update(batch);
+        await check(rough,1,[48,40,23,255],'normal-only upload refreshes roughness');
+        hints.set(small,null);pool.update(batch);
+        await check(small,1,[225,137,0,105],'opaque use restores ordinary image');
+        small.image.data.fill(255);
+        hints.set(small,{kind:'alpha-cutout',alphaTest:.3});pool.update(batch);
+        await check(small,1,[255,0,0,105],'new cutout weights resident pixels only');
+        const passes=pool.diagnostics.mipPasses;
+        hints.set(small,{kind:'alpha-cutout',alphaTest:.4});pool.update(batch);
+        if(pool.diagnostics.mipPasses!==passes)throw Error('Cutoff-only change regenerated GPU color mips');
+        pool.writeTexture(rough,dst=>device.queue.writeTexture({texture:dst,mipLevel:1},
+          Uint8Array.of(9,31,85,127),{bytesPerRow:4},[1,1]));
+        normal.needsUpdate=true;pool.update(batch);
+        await check(rough,1,[9,31,85,127],'explicit GPU mip survives a later normal upload');
+        await pool.whenIdle();
+      }finally{pool.dispose();}
     }
     if(errors.length)throw Error(errors.join('\n'));
     return {status:'passed',execution:'actual WebGPU source texture pixels',results,performanceClaim:false};

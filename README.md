@@ -571,6 +571,15 @@ Retained WebGPU builds also give repeating, trilinear UV image maps
 4× anisotropic filtering when the application leaves it at one.
 The sampler keeps explicit higher settings and skips data textures,
 render targets and fallback adapters.
+
+On eligible routed builds, Forward Studio also filters ordinary images
+loaded with `TextureLoader`. Transparent pixels contribute less color to
+distant cutouts, and readable masks up to 16,384 pixels get an additional
+alpha adjustment to help thin shapes survive. When a tangent-space normal
+map and a roughness map line up, the GPU uses the normal variation to
+soften distant highlights. Packed occlusion and metalness channels keep
+their ordinary filtering. These changes apply to generated mipmaps only.
+See [texture filtering and fallbacks](tools/ingest/THREE_TEXTURES.md#studio-generated-mipmaps).
 Use explicit parity for source comparisons.
 
 The [40 example entries](tests/e2e/webgpu_renderer/automatic_scenes.txt)
