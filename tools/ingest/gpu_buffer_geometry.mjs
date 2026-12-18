@@ -370,6 +370,50 @@ function rigidBounds(p,offset,stride,count,index,upX,upY,upZ,previous){
   return {...b,upX,upY,upZ,bottom,top};
 }
 
+// Keep the GPU's original instance indices. Only blocks at the ends
+// need inspection, and a camera change never invalidates their local boxes.
+const INSTANCE_BLOCK = 128;
+function fitInstanceBlock(m, first, end, box, bounds, k) {
+  const {x,y,z,dx,dy,dz} = box;
+  let l=Infinity, r=-Infinity, d=Infinity, u=-Infinity, n=Infinity, f=-Infinity;
+  for (let i=first*16; i<end*16; i+=16) {
+    if (m[i+3]!==0 || m[i+7]!==0 || m[i+11]!==0 || m[i+15]!==1) return false;
+    const cx=m[i]*x+m[i+4]*y+m[i+8]*z+m[i+12];
+    const cy=m[i+1]*x+m[i+5]*y+m[i+9]*z+m[i+13];
+    const cz=m[i+2]*x+m[i+6]*y+m[i+10]*z+m[i+14];
+    // Expand for f32 dot rounding even under severe cancellation.
+    const ex=Math.abs(m[i])*dx+Math.abs(m[i+4])*dy+Math.abs(m[i+8])*dz+Math.abs(m[i+12])*1e-6;
+    const ey=Math.abs(m[i+1])*dx+Math.abs(m[i+5])*dy+Math.abs(m[i+9])*dz+Math.abs(m[i+13])*1e-6;
+    const ez=Math.abs(m[i+2])*dx+Math.abs(m[i+6])*dy+Math.abs(m[i+10])*dz+Math.abs(m[i+14])*1e-6;
+    l=Math.min(l,cx-ex); r=Math.max(r,cx+ex);
+    d=Math.min(d,cy-ey); u=Math.max(u,cy+ey);
+    n=Math.min(n,cz-ez); f=Math.max(f,cz+ez);
+  }
+  if (!(Math.max(Math.abs(l),Math.abs(r),Math.abs(d),Math.abs(u),Math.abs(n),Math.abs(f))<1e24)) return false;
+  bounds[k]=l; bounds[k+1]=r; bounds[k+2]=d; bounds[k+3]=u; bounds[k+4]=n; bounds[k+5]=f;
+  return true;
+}
+
+// Test the actual staged clip_from_local against all six WebGPU planes.
+// Bound dot-product error before combining rows, including reversed depth.
+function outsideInstanceBlock(b,k,m,o) {
+  const x=Math.max(Math.abs(b[k]),Math.abs(b[k+1]));
+  const y=Math.max(Math.abs(b[k+2]),Math.abs(b[k+3]));
+  const z=Math.max(Math.abs(b[k+4]),Math.abs(b[k+5]));
+  const w=Math.abs(m[o+3])*x+Math.abs(m[o+7])*y+Math.abs(m[o+11])*z+Math.abs(m[o+15]);
+  for (let j=0;j<3;j++) {
+    const a=m[o+j], c=m[o+j+4], d=m[o+j+8], t=m[o+j+12];
+    const eps=2e-6*(1+w+Math.abs(a)*x+Math.abs(c)*y+Math.abs(d)*z+Math.abs(t));
+    for (let s=-1;s<=1;s+=2) {
+      const h=j===2 && s===1 ? 0 : 1;
+      const px=h*m[o+3]+s*a, py=h*m[o+7]+s*c, pz=h*m[o+11]+s*d;
+      if (px*b[k+(px>0?1:0)] + py*b[k+(py>0?3:2)] + pz*b[k+(pz>0?5:4)] + h*m[o+15]+s*t < -eps)
+        return true;
+    }
+  }
+  return false;
+}
+
 function createResidency(device, geometry, {
   maxBytes = 64 * 1024 * 1024, maxInitialBytes = maxBytes, maxAttributes = 128, label = 'f3d-buffer-geometry',
   sourceAttributeCallbacks = true, instanceHistory = null, sceneOwnedBuffers = false, account = null,
@@ -394,11 +438,65 @@ function createResidency(device, geometry, {
   let settled = null, settledShape = null;
   const stopped = new Promise((_, reject) => { rejectStopped = reject; }); stopped.catch(() => {});
   const stats = {allocations: 0, uploads: 0, uploadedBytes: 0, updates: 0};
+  if (registry===instanceStates) stats.instanceRefits=0;
+  // One cache per matrix residency. A changed geometry invalidates every
+  // box. The byte per block records its fitted length (including a tail).
+  let ranges=null;
+  function visibleInstances(record, shape, clip, offset, count) {
+    if (!shape?.positionBounds || shape.primaryRevision===undefined || !count ||
+        !record || record.shadowStale || record.closed || record.borrowed || busy ||
+        !Number.isInteger(count) || count<0 || count*64>record.logicalBytes || disposed || terminal) return null;
+    for (let i=0;i<16;i++) if (!(Math.abs(clip[offset+i])<1e12)) return null;
+    const blocks=Math.ceil(count/INSTANCE_BLOCK);
+    if (ranges?.record!==record || ranges.vertex!==shape.vertexBuffers[0] || ranges.index!==shape.indexBuffer ||
+        ranges.layout!==shape.signature || ranges.positions!==shape.primaryRevision ||
+        ranges.indices!==shape.indexRevision || ranges.lengths.length<blocks) {
+      const size=blocks*49;
+      if (allocatedBytes+size>maxBytes) return null;
+      const local=shape.positionBounds(0,1,0);
+      if (!local) return null;
+      const {x,y,z,dx,dy,dz}=local, box={x,y,z,dx,dy,dz};
+      for (const key of ['x','y','z']) {
+        const extent='d'+key;
+        box[extent]+=1e-6*(1+Math.abs(box[key])+box[extent]);
+      }
+      ranges={record,vertex:shape.vertexBuffers[0],index:shape.indexBuffer,layout:shape.signature,
+        positions:shape.primaryRevision,indices:shape.indexRevision,box,
+        matrices:new Float32Array(record.shadow.buffer),bounds:new Float64Array(blocks*6),lengths:new Uint8Array(blocks)};
+    }
+    const {matrices,bounds,lengths,box}=ranges;
+    function outside(block) {
+      const first=block*INSTANCE_BLOCK, end=Math.min(count,first+INSTANCE_BLOCK);
+      if (lengths[block]!==end-first) {
+        if (!fitInstanceBlock(matrices,first,end,box,bounds,6*block)) return null;
+        lengths[block]=end-first;
+        stats.instanceRefits++;
+      }
+      return outsideInstanceBlock(bounds,6*block,clip,offset);
+    }
+    let lo=0, hi=blocks;
+    while (lo<hi) {
+      const skip=outside(lo);
+      if (skip===null) return null;
+      if (!skip) break;
+      lo++;
+    }
+    if (lo===hi) return {first:0,count:0};
+    while (hi>lo+1) {
+      const skip=outside(hi-1);
+      if (skip===null) return null;
+      if (!skip) break;
+      hi--;
+    }
+    const first=lo*INSTANCE_BLOCK;
+    return first===0 && hi===blocks ? null : {first,count:Math.min(count,hi*INSTANCE_BLOCK)-first};
+  }
   const detached = new Map();
   const worldMatrix = new Float64Array([1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]);
   // Every bufferBytes change goes through here so an account sees each delta.
   function setAllocatedBytes(bytes) { ledger?.charge(bytes - allocatedBytes); allocatedBytes = bytes; }
   function destroyRecord(owner, record) {
+    if (ranges?.record===record) ranges=null;
     if (record.closed) return;
     record.closed = true; record.releasePrivate?.(); retiredRecords.delete(record);
     if (!record.borrowed) {
@@ -564,6 +662,10 @@ function createResidency(device, geometry, {
   }
   function writeBytes(record, from, bytes) {
     record.shadow.set(bytes, from);
+    if (ranges?.record===record) {
+      const span=64*INSTANCE_BLOCK;
+      ranges.lengths.fill(0,Math.floor(from/span),Math.ceil((from+bytes.byteLength)/span));
+    }
     if (from === 0 && bytes.byteLength >= record.logicalBytes) record.shadowStale = false;
     const offset = Math.floor(from / 4) * 4, limit = align4(from + bytes.byteLength);
     native(() => device.queue.writeBuffer(record.buffer, offset, record.shadow, offset, limit - offset));
@@ -574,7 +676,8 @@ function createResidency(device, geometry, {
     // Program draws can expand indexed corners from the resident bytes,
     // even if the index is attached after this upload. Mirror just the
     // accepted span, leaving unrequested source edits out of the shadow.
-    if (registry === programStates) return writeBytes(record, start * 4, bytes);
+    if (registry === programStates || registry === instanceStates && record.stride===16)
+      return writeBytes(record, start * 4, bytes);
     record.shadowStale = true;
     native(() => device.queue.writeBuffer(record.buffer, start * 4, bytes, 0, bytes.byteLength));
     uploaded(record, bytes.byteLength);
@@ -855,6 +958,12 @@ function createResidency(device, geometry, {
           }
           return Number.isFinite(x1-x0+y1-y0+z1-z0)?[x1-x0,y1-y0,z1-z0]:null;
         } : null,
+        ...(registry === instanceStates && packed ? {
+          visibleInstances(shape, clip, offset, count) {
+            const record=records.get(primary.owner);
+            return record?.buffer===vertexBuffers[0] ? visibleInstances(record, shape, clip, offset, count) : null;
+          },
+        } : {}),
         copyPrimaryFloats: packed ? destination => {
           const record = records.get(primary.owner);
           if (!record || record.buffer !== vertexBuffers[0] || record.shadowStale || record.conversion ||
@@ -1010,7 +1119,7 @@ function createResidency(device, geometry, {
     get version() { return version; },
     get poseVersion() { return version; },
     get bufferBytes() { return allocatedBytes; },
-    get shadowBytes() { return allocatedBytes; },
+    get shadowBytes() { return allocatedBytes + (ranges ? ranges.bounds.byteLength+ranges.lengths.byteLength : 0); },
     get diagnostics() { return Object.freeze({...stats, generation, residentAttributes: records.size + detached.size, sharedAttributes: current?.shared.length ?? 0}); },
     get disposed() { return disposed; },
     get failed() { return terminal !== null; },

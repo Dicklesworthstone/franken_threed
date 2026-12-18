@@ -2,12 +2,141 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
-import {createGpuInstanceAttributes,instanceAttributesSnapshot} from './gpu_buffer_geometry.mjs';
+import {createGpuBufferGeometry,bufferGeometrySnapshot,createGpuInstanceAttributes,instanceAttributesSnapshot} from './gpu_buffer_geometry.mjs';
 import {geometryDevice} from './fixtures/gpu_geometry_device.mjs';
 const root=process.env.F3D_THREE_ROOT??path.resolve('upstream/three.js');
 const T=await import(pathToFileURL(path.join(root,'build/three.core.js')));
 const {WebGLAttributes}=await import(pathToFileURL(path.join(root,'src/renderers/webgl/WebGLAttributes.js')));
 const source=(n=4)=>new T.InstancedMesh(new T.BufferGeometry(),new T.MeshBasicMaterial(),n);
+test('instance block bounds follow resident matrix and position bytes, including partial writes',()=>{
+  const d=geometryDevice(), s=source(513);
+  s.geometry=new T.BoxGeometry();
+  s.setColorAt(0,new T.Color());
+  for(let i=0;i<513;i++)s.instanceMatrix.array[i*16+12]=5;
+  const owner=createGpuInstanceAttributes(d,s), gpu=createGpuBufferGeometry(d,s.geometry);
+  const clip=new T.Matrix4().elements, matrix=s.instanceMatrix;
+  const range=()=>{
+    const inst=instanceAttributesSnapshot(owner,d);
+    return inst.visibleInstances(bufferGeometrySnapshot(gpu,d),clip,0,inst.instanceCount)??{first:0,count:s.count};
+  };
+  for(const count of [0,1,127,128,129,512,513]){
+    s.count=count;
+    assert.deepEqual(range(),{first:0,count:0});
+  }
+  const refits=owner.diagnostics.instanceRefits;
+  matrix.array[12]=0;
+  s.instanceColor.needsUpdate=true;
+  owner.update();
+  assert.equal(range().count,0);
+  assert.equal(owner.diagnostics.instanceRefits,refits);
+  // One accepted span touches two blocks. A CPU-only edit in a third
+  // remains invisible. One box just touches the right clip plane.
+  matrix.array[16*127+12]=1.5;
+  matrix.array[16*128+12]=0;
+  matrix.array[16*512+12]=0;
+  matrix.addUpdateRange(16*127+12,17);matrix.needsUpdate=true;owner.update();
+  assert.deepEqual(range(),{first:0,count:256});
+  assert.equal(owner.diagnostics.instanceRefits,refits+2);
+  matrix.array[16*127+12]=5;
+  matrix.addUpdateRange(16*127+12,1);matrix.needsUpdate=true;
+  matrix.onUpload(()=>{throw Error('after write');});
+  assert.throws(()=>owner.update(),/after write/);
+  assert.deepEqual(range(),{first:128,count:128});
+  matrix.onUpload(()=>{});
+  matrix.addUpdateRange(16*512+12,1);owner.update();
+  assert.deepEqual(range(),{first:128,count:385});
+  s.count=129;assert.deepEqual(range(),{first:128,count:1});
+  s.count=513;assert.deepEqual(range(),{first:128,count:385});
+  const pos=s.geometry.attributes.position;
+  for(let i=0;i<pos.count;i++)pos.setX(i,pos.getX(i)-5);
+  gpu.update();assert.equal(range().first,128);
+  pos.needsUpdate=true;gpu.update();
+  assert.deepEqual(range(),{first:0,count:512});
+  matrix.array[0]=NaN;matrix.needsUpdate=true;owner.update();
+  assert.deepEqual(range(),{first:0,count:513});
+  assert.equal(owner.shadowBytes-owner.bufferBytes,5*49);
+  s.dispose();assert.equal(owner.shadowBytes,0);
+  assert.throws(range,{code:'GEOMETRY_GPU_RELEASED'});
+  owner.dispose();gpu.dispose();
+});
+
+test('shear, reflection, perspective and reversed depth guard clip boundaries',()=>{
+  const device=geometryDevice(),s=source(513),matrix=new T.Matrix4();
+  s.geometry=new T.BoxGeometry();s.geometry.computeBoundingBox();
+  const geometry=createGpuBufferGeometry(device,s.geometry),shape=bufferGeometrySnapshot(geometry,device);
+  for(let i=0;i<s.count;i++){
+    matrix.makeScale(-1.5,.5,2);
+    matrix.elements[4]=3;
+    matrix.setPosition(i-256,.05*i-12,0);
+    s.setMatrixAt(i,matrix);
+  }
+  const gpu=createGpuInstanceAttributes(device,s),instance=instanceAttributesSnapshot(gpu,device);
+  const frustum=new T.Frustum(),box=new T.Box3(),object=new T.Matrix4().makeRotationY(.3);
+  for(const reverse of [false,true])for(const x of [-256,-128,0,127,255,800]){
+    const clip=new T.Matrix4().makePerspective(-.1,.1,.1,-.1,.1,150,T.WebGPUCoordinateSystem,reverse)
+      .multiply(new T.Matrix4().makeTranslation(-x,0,-30)).multiply(object);
+    frustum.setFromProjectionMatrix(clip,T.WebGPUCoordinateSystem,reverse);
+    const span=instance.visibleInstances(shape,new Float32Array(clip.elements),0,s.count);
+    assert.ok(span);
+    for(let i=0;i<s.count;i++){
+      s.getMatrixAt(i,matrix);
+      if(frustum.intersectsBox(box.copy(s.geometry.boundingBox).applyMatrix4(matrix)))
+        assert.ok(i>=span.first && i<span.first+span.count);
+    }
+  }
+  assert.equal(instance.visibleInstances(shape,new Float32Array(16).fill(NaN),0,s.count),null);
+  assert.equal(instance.visibleInstances(null,matrix.elements,0,s.count),null);
+  gpu.dispose();geometry.dispose();
+});
+
+test('resident block query contains every intersecting r186 box across moving H5 views',t=>{
+  const d=geometryDevice(),s=source(10000),m=new T.Matrix4(),bounds=new T.Box3(),frustum=new T.Frustum();
+  s.geometry=new T.BoxGeometry();s.geometry.computeBoundingBox();
+  const gpu=createGpuBufferGeometry(d,s.geometry),shape=bufferGeometrySnapshot(gpu,d);
+  const owner=createGpuInstanceAttributes(d,s,{sceneOwnedBuffers:true});
+  const camera=new T.PerspectiveCamera(60,1,.1,100);
+  camera.coordinateSystem=T.WebGPUCoordinateSystem;
+  const vp=new T.Matrix4(),clip=new Float32Array(16),excluded=[];
+  let refitMs=0,warmMs=0;
+  for(const aspect of [16/9,1,9/16]){
+    camera.aspect=aspect;camera.updateProjectionMatrix();
+    let skipped=0;
+    for(let frame=0;frame<26;frame++){
+      const time=frame;
+      camera.position.set(Math.sin(time/4)*10,8+Math.cos(time/2)*2,Math.cos(time/4)*10);
+      camera.lookAt(-8*Math.sin(time/4),0,-8*Math.cos(time/2));camera.up.x=Math.sin(time/400);
+      camera.updateMatrixWorld();
+      vp.multiplyMatrices(camera.projectionMatrix,camera.matrixWorldInverse);
+      clip.set(vp.elements);frustum.setFromProjectionMatrix(vp,T.WebGPUCoordinateSystem);
+      for(let i=0;i<s.count;i++){
+        const seed=(i*16807%21401)/21401;
+        m.makeScale(1,2,1).setPosition(49.5-Math.floor(i/100),Math.abs(Math.sin(time*2+3*seed)),49.5-i%100);
+        s.setMatrixAt(i,m);
+      }
+      s.instanceMatrix.needsUpdate=true;owner.update();
+      const stream=instanceAttributesSnapshot(owner,d);
+      const start=performance.now();
+      const result=stream.visibleInstances(shape,clip,0,s.count);
+      const mid=performance.now();
+      const again=stream.visibleInstances(shape,clip,0,s.count);
+      warmMs+=performance.now()-mid;refitMs+=mid-start;
+      assert.deepEqual(again,result);
+      if(!result)continue;
+      skipped+=s.count-result.count;
+      const matrices=new Float32Array(stream.vertexBuffers[0].data);
+      for(let i=0;i<s.count;i++){
+        if(i>=result.first && i<result.first+result.count)continue;
+        m.fromArray(matrices,16*i);
+        bounds.copy(s.geometry.boundingBox).applyMatrix4(m);
+        assert.ok(!frustum.intersectsBox(bounds),[aspect,frame,i]);
+      }
+    }
+    assert.ok(skipped>0);excluded.push(skipped);
+  }
+  t.diagnostic(JSON.stringify({excluded,refitMs,warmMs,bytes:owner.shadowBytes-owner.bufferBytes}));
+  owner.dispose();gpu.dispose();
+});
+
 function oracle(){
   let bound;
   return WebGLAttributes({createBuffer:()=>({}),bindBuffer(_t,b){bound=b;},
