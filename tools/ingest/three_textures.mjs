@@ -759,7 +759,8 @@ export function createGpuThreeTextures(device,{
   function checkConditionedMips(t,d,a){
     const old=a.conditioned,hint=conditioningHints.get(t);
     if(old.kind==='alpha-cutout'&&hint?.kind===old.kind&&hint.alphaTest===old.alphaTest)return;
-    if(old.kind==='toksvig-roughness'&&hint?.normalTexture===old.normalTexture){
+    if(old.kind==='toksvig-roughness'&&hint?.normalTexture===old.normalTexture&&
+        conditioningHints.get(old.normalTexture)?.kind==='normal'){
       const normal=records.get(old.normalTexture);
       if(normal?.resource===old.normalResource&&normal.resource.sourceVersion===old.normalVersion&&
           normal.version===old.normalTexture.version&&matchingUV(t,old.normalTexture))return;
@@ -782,7 +783,7 @@ export function createGpuThreeTextures(device,{
       if(!srgb)normalUploads.set(t,{...base,data:data.slice(),flipY:d.flipY});
       return null;
     }
-    if(d.levels===1)return null;
+    if(d.levels===1||d.sampler.lodMaxClamp===0)return null;
     const wrap={wrapX:d.sampler.addressModeU==='repeat',wrapY:d.sampler.addressModeV==='repeat'};
     if(hint.kind==='alpha-cutout')
       return generateCoveragePreservingAlphaMips(base,{...wrap,alphaTest:hint.alphaTest,shaderCutoff:true,isSrgb:srgb});

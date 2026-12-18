@@ -95,6 +95,10 @@ export async function runThreeTextureSceneChecks(device,T){
         material.alphaTest=.5;cutout.image.data.set(original);cutout.needsUpdate=true;
         await bridge.prepare();bridge.render(camera,frame);await bridge.whenIdle();
         pixel(await image(),32,32,[255,0,0,255],'cutout mip after a fresh upload');
+        const other=new T.Mesh(mesh.geometry,new T.MeshMatcapMaterial({matcap:cutout}));
+        other.position.x=1.5;scene.add(other);cutout.image.data.fill(255);
+        await bridge.prepare();bridge.render(camera,frame);await bridge.whenIdle();
+        pixel(await image(),32,32,[128,128,0,255],'shared matcap invalidates the cutout filter');
       }
       bridge.dispose();bridge=null;
     }
