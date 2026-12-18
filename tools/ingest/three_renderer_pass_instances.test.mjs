@@ -442,6 +442,35 @@ function oracle() {
     }, deleteBuffer() {}});
 }
 
+test('queued Studio views keep original instance indices and the captured frustum policy',async t=>{
+  const Studio=createWebGLRendererClass(T,{visualPreset:'studio',forwardStudio:true});
+  const {renderer,scene,camera,mesh,device}=await fixture(t,Studio);
+  scene.remove(mesh);
+  const boxes=new T.InstancedMesh(new T.BoxGeometry(),new T.MeshStandardMaterial(),768);
+  scene.add(boxes);
+  t.after(()=>{boxes.geometry.dispose();boxes.material.dispose();boxes.dispose();});
+  for(let i=0;i<boxes.count;i++){
+    boxes.setMatrixAt(i,new T.Matrix4().makeTranslation(10*(Math.floor(i/128)-2),0,0));
+    boxes.setColorAt(i,new T.Color(i/768,1,0));
+  }
+  renderer.toneMapping=T.NeutralToneMapping;
+  renderer.render(scene,camera);
+  camera.position.x=10;renderer.render(scene,camera);
+  boxes.frustumCulled=false;
+  await drain(renderer);
+  renderer.render(scene,camera);await drain(renderer);
+  const rows=()=>device.snapshots.flat().filter(d=>d.args[0]===36).map(d=>d.args);
+  assert.deepEqual(rows(),[[36,128,0,0,256],[36,128,0,0,384],[36,768,0,0,0]]);
+  // A custom vertex hook can move a source box across the frustum.
+  boxes.frustumCulled=true;
+  boxes.material.onBeforeCompile=shader=>{
+    shader.vertexShader=shader.vertexShader.replace('#include <begin_vertex>','vec3 transformed = position + vec3(10.,0.,0.);');
+  };
+  boxes.material.needsUpdate=true;
+  renderer.render(scene,camera);await drain(renderer);
+  assert.deepEqual(rows().at(-1),[36,768,0,0,0]);
+});
+
 test('warm WebGL instances submit immediately across captured and live upload histories', async t => {
   const {renderer, mesh, scene, camera, device} = await fixture(t);
   renderer.render(scene, camera); await drain(renderer);

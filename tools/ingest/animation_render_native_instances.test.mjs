@@ -78,6 +78,24 @@ for(const renderBundles of [false,true])test(`native instance streams retain sou
   r.dispose();assert.equal(freed,1);
 });
 
+test('each depth view selects its own original instance range independently of the color pass',async t=>{
+  const {d,s,gpu,instances}=fixture(768,true);
+  for(let i=0;i<s.count;i++)s.setMatrixAt(i,new T.Matrix4().makeTranslation(3*(Math.floor(i/128)-1),0,0));
+  s.instanceMatrix.needsUpdate=true;instances.update();
+  const color=await createGpuAnimationRenderer(d,{renderBundles:true});
+  const depth=await createGpuAnimationRenderer(d,{format:null,renderBundles:true});
+  t.after(()=>{color.dispose();depth.dispose();gpu.dispose();instances.dispose();});
+  const mesh=await color.addMesh(gpu,{instances}),caster=await depth.addMesh(gpu,{instances});
+  color.render(frame([{mesh,trimInstances:true}]));
+  for(const x of [6,9]){
+    const viewProjection=new T.Matrix4().makeTranslation(-x,0,0).elements;
+    depth.render({depthView:{},viewProjection,draws:[{mesh:caster,trimInstances:true}]});
+  }
+  color.render(frame([{mesh,trimInstances:true}]));
+  assert.deepEqual(d.snapshots.map(p=>p[0].args),[128,384,512,128].map(i=>[3,128,0,0,i]));
+  await color.whenIdle();await depth.whenIdle();
+});
+
 test('source byte versions and partial instance uploads survive queued old/new submissions and bundle reuse',async()=>{
   const {d,s,gpu,instances}=fixture(),r=await createGpuAnimationRenderer(d,{instancing:true,renderBundles:true});
   const m=await r.addMesh(gpu,{instances}),matrix=instanceAttributesSnapshot(instances,d).vertexBuffers[0];
