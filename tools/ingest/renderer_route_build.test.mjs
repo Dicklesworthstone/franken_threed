@@ -1,6 +1,7 @@
 /** Build-time WebGPURenderer route substitution over the real module graph,
  * route decider and Rollup bundle. The emitted bundle is imported in Node to
- * prove which constructor the application actually receives; no GPU work runs.
+ * prove which constructor the application actually receives. The optional
+ * doorway test also runs the emitted application in Chrome on hardware.
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -1082,6 +1083,115 @@ test('capture ownership requires the imported r186 room constructor at the use s
     readsGlContextState({modules}, entry, undefined, {read:()=>({code})}, undefined, usage);
     assert.equal(Boolean(usage.sharedCapture), shared, code);
   }
+});
+
+test('automatic Studio doorway keeps the forward path through moving light and camera changes', {
+  skip: process.env.F3D_SURFACE_GPU !== '1' && 'set F3D_SURFACE_GPU=1 for Chrome WebGPU',
+}, async t => {
+  const a = app(`
+    import * as T from 'three/legacy';
+    const renderer=new T.WebGLRenderer({antialias:true});
+    renderer.setSize(320,192);document.body.appendChild(renderer.domElement);
+    const camera=new T.PerspectiveCamera(58,320/192,.1,40),scene=new T.Scene();
+    scene.background=new T.Color(0x9bc7ff);
+    const add=(geometry,x,y,z,params={})=>{
+      const material=new T.MeshStandardMaterial({color:0x998574,roughness:.8,...params});
+      const o=new T.Mesh(geometry,material);
+      o.position.set(x,y,z);scene.add(o);return o;
+    };
+    const plane=(w,h,x,y,z,p)=>add(new T.PlaneGeometry(w,h),x,y,z,p);
+    const normalMap=new T.DataTexture(new Uint8Array([75,128,245,255,178,128,245,255,178,138,245,255,75,118,245,255]),2,2);
+    normalMap.wrapS=normalMap.wrapT=T.RepeatWrapping;normalMap.repeat.set(10,8);normalMap.needsUpdate=true;
+    plane(8,8,0,0,0).rotation.x=-Math.PI/2;
+    plane(8,8,0,4,0).rotation.x=Math.PI/2;
+    plane(4.5,4,-1.75,2,-4,{normalMap}).rotation.y=.08;
+    plane(1,4,3.5,2,-4);
+    plane(8,4,-4,2,0).rotation.y=Math.PI/2;
+    plane(8,4,4,2,0).rotation.y=-Math.PI/2;
+    const framing=add(new T.BoxGeometry(.12,4,.18),.55,2,-3.85,{color:0x462514});
+    plane(3.5,4,1.75,2,-5,{color:0xffffff,emissive:0xffecd7,emissiveIntensity:9});
+    const panel=plane(1.6,.8,-1.1,3.95,0,{color:0x112233,emissive:0x365fff,emissiveIntensity:2});
+    panel.rotation.x=Math.PI/2;
+    add(new T.SphereGeometry(.53),-.4,.53,-1.3,{color:0xd4bb93});
+    const lamp=new T.SpotLight(0xff5c22,40,12,.44,.18,2);
+    lamp.position.set(-1.65,1.8,-1.8);lamp.target.position.set(-1.6,1.5,-4);
+    scene.add(lamp,lamp.target);
+    function draw(pos=0,exposure=1){
+      renderer.toneMappingExposure=exposure;
+      camera.position.set(pos*.45,1.55,2.9);camera.lookAt(-1.7+pos*5,1.6,-4);
+      renderer.render(scene,camera);
+    }
+    draw();
+    export {draw, lamp, framing};
+    export const stats = () => renderer.info.f3d;
+    export const ready = () => renderer.waitForGPU?.();
+  `);
+  const result = await buildApplication(a.entry, a.out);
+  assert.equal(result.rendererRoute.routed, true, result.rendererRoute.reason);
+  assert.equal(result.visualPreset.pipeline, 'forward-studio');
+  const parity = await buildApplication(a.entry, path.join(a.dir,'parity'), {visualPreset:'parity'});
+  assert.equal(parity.rendererRoute, undefined);
+  assert.equal(parity.visualPreset?.pipeline, undefined);
+  const {startApplicationServer} = await import('./serve_application.mjs');
+  const {launchChromeWebGpuSession} = await import('../../tests/e2e/webgpu_renderer/chrome_gpu_verify.mjs');
+  const server = await startApplicationServer(a.out, {port:0});
+  t.after(() => server.close());
+  const browser = await launchChromeWebGpuSession({requireHardware:true});
+  t.after(() => browser.close());
+  await browser.navigate(server.url);
+  // Navigation can return while the previous execution context is retiring.
+  for (let i=0; i<100; ++i) {
+    if (await browser.evaluate('location.href').catch(() => '') === server.url) break;
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  assert.equal(await browser.evaluate('location.href'), server.url);
+  const shot = await browser.evaluate(`(async () => {
+    const {draw, stats, ready, lamp, framing} = await import('./main.js');
+    await ready();
+    const info = stats();
+    const lighting = () => {
+      const {samples, budget, beamUpdates} = info.visualPreset.surfaceLight;
+      return {samples, budget, beamUpdates};
+    };
+    const frame = async (x=0, gain=1) => { draw(x, gain); await ready(); };
+    for (let i=0; i<96 && lighting().samples<lighting().budget; ++i) await frame();
+    const before = info.presentedRenders;
+    const start = lighting();
+    for (let i=1; i<=60; ++i) { lamp.intensity=40-i/2; await frame(); }
+    const ramp = lighting();
+    lamp.position.x += 0.6;
+    await frame();
+    const moved = lighting();
+    framing.position.x += 0.12;
+    await frame();
+    const blocked = lighting();
+    const locks = [];
+    for (const gain of [1, 1.01]) {
+      for (let i=0; i<=48; ++i) await frame(1-Math.abs(i/12-2), gain);
+      locks.push(info.visualPreset.exposureLocked);
+    }
+    await frame(-1);
+    locks.push(info.visualPreset.exposureLocked);
+    await frame(1.7);
+    await frame(1.7);
+    const {pipeline, autoExposure, aoMode, renderScale} = info.visualPreset;
+    return {pipeline, autoExposure, aoMode, renderScale, route:info.route,
+      presented:info.presentedRenders-before, locks, start, ramp, moved, blocked};
+  })()`);
+  t.diagnostic(JSON.stringify(shot));
+  assert.equal(shot.pipeline, 'forward-studio');
+  assert.equal(shot.route, 'general-webgpu');
+  assert.equal(shot.presented, 60+2+2*49+3);
+  assert.equal(shot.renderScale, 1);
+  assert.equal(shot.autoExposure, true);
+  assert.deepEqual(shot.locks, [false,true,false]);
+  assert.equal(shot.aoMode, 'surface-contact');
+  assert.ok(shot.start.beamUpdates > 0);
+  assert.equal(shot.start.samples, shot.start.budget);
+  assert.equal(shot.ramp.samples, shot.start.samples);
+  assert.equal(shot.ramp.beamUpdates, shot.start.beamUpdates);
+  assert.ok(shot.moved.beamUpdates > shot.ramp.beamUpdates);
+  assert.ok(shot.blocked.beamUpdates > shot.moved.beamUpdates);
 });
 
 test('automatic lighting admits the pinned Sky with a shared box and rejects raw context consumers', async () => {
