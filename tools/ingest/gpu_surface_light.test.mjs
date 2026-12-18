@@ -988,6 +988,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU lamp gain keeps panel energy i
             let ray=vec3f(1,0,0);
             out[0]=vec4f(beam(eye,ray,4).r,beam(eye+vec3f(0,.0002,0),ray,4).r,
               lamp_cone(normalize(vec3f(.0000875,0,-1))),lamp_cone(room.cone.xyz));
+            out[1]=vec4f(room.emitters[0].radiance.r,room.emitters[0].hit.w,0,0);
             return;
           }
           let up=vec3f(0,1,0);
@@ -1026,6 +1027,13 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU lamp gain keeps panel energy i
       lamp.outerConeAngle=.0001;
       lamp.innerConeAngle=.000075;
       const narrow=(await sample(40)).slice(0,4);
+      // Close to the wall at 45 degrees, the tracing offset exceeds
+      // the entire beam width. The center patch still sees the lamp.
+      lamp.position=[0,1.5,-2.5];
+      lamp.direction=[1,0,-1];
+      const oblique=(await sample(40)).slice(4,6);
+      lamp.position=[0,1.5,-1.5];
+      lamp.direction=[0,0,-1];
       lamp.outerConeAngle=.45;
       lamp.innerConeAngle=0;
       const pairs=[];
@@ -1091,11 +1099,13 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU lamp gain keeps panel energy i
       }
       shades.destroy();pixels.destroy();
       output.destroy();read.destroy();binding.resource.buffer.destroy();
-      return {pairs,values,changed,bad,times,narrow};
+      return {pairs,values,changed,bad,times,narrow,oblique};
     }`);
     assert.ok(result.ok,result.error);
     const {pairs,values,changed,bad,times,narrow}=result.result;
     const [crossing,miss,penumbra,axis]=narrow;
+    const [bounce,area]=result.result.oblique;
+    assert.ok(area>0 && Math.abs(bounce-40*Math.SQRT2/Math.PI)<.01, JSON.stringify({bounce,area}));
     assert.ok(crossing>0 && Number.isFinite(crossing),JSON.stringify(narrow));
     assert.equal(miss,0);
     assert.equal(axis,1);

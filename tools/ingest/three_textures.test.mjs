@@ -184,6 +184,51 @@ test('bilinear cutout coverage includes repeat seams and clamped half texels', (
   }
 });
 
+test('Kaiser ringing cannot cut holes or add islands to a uniform cutout decision', () => {
+  for (const wrapX of [false,true]) for (const visible of [false,true]) {
+    const data = new Uint8Array(16*4);
+    for (let x=0; x<16; x++) data[4*x+3] = visible ? (x<3 ? 128 : 255) : (x<1 ? 0 : 127);
+    const mips = generateCoveragePreservingAlphaMips({width:16,height:1,data}, {shaderCutoff:true,wrapX});
+    assert.deepEqual(mips[0].data, data);
+    for (const mip of mips.slice(1)) for (let i=3; i<mip.data.length; i+=4)
+      assert.equal(mip.data[i] >= 128, visible);
+  }
+});
+
+test('cutout scaling reaches sparse highlights and tiny nonzero cutoffs', () => {
+  const data = new Uint8Array(16*16*4);
+  data[3] = 255;
+  const mip = generateCoveragePreservingAlphaMips({width:16,height:16,data}, {shaderCutoff:true}).at(-2);
+  // A single opaque texel at threshold 1/2 covers four identical bilinear
+  // patches of area integral(1 - 0.5/x, x=0.5..1) in the source.
+  const target = 4*(.5+.5*Math.log(.5))/(16*16);
+  let hits = 0;
+  const [a,b,c,d] = mip.data.filter((_,i)=>i%4===3);
+  for (let y=0; y<256; y++) for (let x=0; x<256; x++) {
+    const u=(x+.5)/256, v=(y+.5)/256;
+    if ((a+(b-a)*u)*(1-v)+(c+(d-c)*u)*v >= 127.5) hits++;
+  }
+  assert.ok(Math.abs(hits/65536-target) < .001);
+  const stripe = Uint8Array.from({length:8*4}, (_,i)=>i===3 ? 255 : 0);
+  const last = generateCoveragePreservingAlphaMips({width:8,height:1,data:stripe}, {shaderCutoff:true,alphaTest:.001}).at(-1);
+  assert.equal(last.data[3], 0, 'one passing texel in eight must round to hidden at 1x1');
+});
+
+test('cutout search resolves adjacent UNORM transitions around half scale', () => {
+  const stripe = [214,156,158,249,253,246,196,9];
+  const data = Uint8Array.from(stripe.flatMap(a=>[0,0,0,a]));
+  const mip = generateCoveragePreservingAlphaMips({width:8,height:1,data}, {shaderCutoff:true,alphaTest:.25})[1];
+  // Only the last texel is below the cutoff. Measure the two crossing
+  // segments, including the seam, independently of the area integrator.
+  const loss = a => {
+    const low = a.at(-1);
+    assert.ok(low < 63.75 && a.slice(0,-1).every(v=>v>=63.75));
+    return (63.75-low)*(1/(a[0]-low)+1/(a.at(-2)-low))/a.length;
+  };
+  const result = mip.data.filter((_,i)=>i%4===3);
+  assert.ok(Math.abs(loss(stripe)-loss(result)) < .003, String(result));
+});
+
 test('rotating a stripe preserves its bilinear silhouette through the 2x2 mip', () => {
   const width=128;
   const coverage=horizontal=>{

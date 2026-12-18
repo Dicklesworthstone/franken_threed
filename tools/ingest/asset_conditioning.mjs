@@ -347,7 +347,16 @@ export function generateCoveragePreservingAlphaMips(base, {
   const thresh = shaderCutoff ? lower + Number(Math.fround(lower / 255) < cutoff)
     : roundU8(Math.max(1 / 255, Math.min(254 / 255, alphaTest)));
   const centerTarget = measureAlphaCoverage(base, thresh / 255);
-  if (centerTarget <= 0 || centerTarget >= 1) return levels;
+  if (centerTarget === 0 || centerTarget === 1) {
+    // Negative Kaiser lobes can cross the cutoff even if every source
+    // texel was on the same side. Limit only the overshooting alpha bytes.
+    for (let lvl = 1; lvl < levels.length; lvl++) {
+      const {data} = levels[lvl];
+      for (let i = 3; i < data.length; i += 4)
+        data[i] = centerTarget === 1 ? Math.max(thresh, data[i]) : Math.min(thresh - 1, data[i]);
+    }
+    return levels;
+  }
   const cut = Math.fround(thresh / 255) === cutoff ? thresh : cutoff * 255;
   const codes = Uint8Array.from({length: 256}, (_, i) => i);
   const target = bilinear ? filteredCoverage(base, codes, cut, wrapX, wrapY) : centerTarget;
@@ -374,8 +383,19 @@ export function generateCoveragePreservingAlphaMips(base, {
       for (let i = 3; i < mip.data.length; i += 4) if (codes[mip.data[i]] >= thresh) c++;
       return last = c / n;
     };
-    let lo = 0.0625, hi = 16.0, bestScale = 1.0, bestErr = Math.abs(evalCov(1.0) - targetCov);
-    for (let it = 0; it < 24 && bestErr > 0; it++) {
+    const initial = evalCov(1);
+    if (initial === targetCov) continue;
+    // Coverage is monotone after quantization. Zero clears every byte,
+    // and by 256 even a single surviving code has saturated.
+    let lo = 0, hi = 1, bestScale = 1, bestErr = Math.abs(initial - targetCov);
+    while (hi < 256 && evalCov(hi) < targetCov) {
+      lo = hi;
+      hi *= 2;
+    }
+    // The f32 codes for odd bytes can round upward at slightly different
+    // scales near 0.5. The closest distinct transitions are ~1.17e-10
+    // apart on [0,1]. Unchanged codes reuse the last coverage above.
+    for (let it = 0; it < 34 && bestErr > 0; it++) {
       const mid = 0.5 * (lo + hi);
       const cov = evalCov(mid);
       const err = Math.abs(cov - targetCov);

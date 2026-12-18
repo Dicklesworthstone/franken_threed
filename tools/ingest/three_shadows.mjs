@@ -1431,6 +1431,7 @@ export async function createGpuThreeShadow(device, light, {three, maxBytes = 64 
         const spots = slots.map(({source, lightIndex}) => {
           const {shadow} = inspectThreeShadow(source, three);
           return Object.freeze({...stagedSpotProjection(three, source), source, lightIndex,
+            needsUpdate: shadow.needsUpdate,
             bias: overrideBias !== null && shadowBiasIsZero(source) ? -overrideBias : -shadow.bias,
             normalBias: shadow.normalBias, strength: shadow.intensity, radius: shadow.radius});
         });
@@ -1473,6 +1474,7 @@ export async function createGpuThreeShadow(device, light, {three, maxBytes = 64 
         const frame = Object.freeze({
           csm3: true,
           update,
+          needsUpdate: shadow.needsUpdate,
           viewProjection,
           frustum: null,
           cascades,
@@ -1587,8 +1589,11 @@ export async function createGpuThreeShadow(device, light, {three, maxBytes = 64 
                 meta?.deformed ||
                 meta?.instances,
               );
-              const worldSphere = !bounds || bounds.length < 4 || !bounds.every(Number.isFinite) ||
-                bounds[3] < 0 || (frame.spots && neverPromote) ? null : bounds;
+              // Bind-pose and instance bounds can be stale on either shadow
+              // route. Read all four coordinates, including holes in arrays.
+              const worldSphere = neverPromote || !bounds || !Number.isFinite(bounds[0]) ||
+                !Number.isFinite(bounds[1]) || !Number.isFinite(bounds[2]) ||
+                !Number.isFinite(bounds[3]) || bounds[3] < 0 ? null : bounds;
               if (!staticCache) {
                 staticDraws.push({cleanDraw, worldSphere, hashedAlpha: Boolean(hashedAlpha && drawHashedAlpha)});
                 continue;
@@ -1676,9 +1681,11 @@ export async function createGpuThreeShadow(device, light, {three, maxBytes = 64 
                 if (previous) anyWork = true;
                 return {viewProjection: frame.spots[0].viewProjection, rebuildStatic: !!previous, staticDraws: [], dynamicDraws: []};
               }
+              // Another queued frame may have replaced a projection that
+              // was reusable at capture. Check the last submitted layer.
               const changed = frame.spots
-                ? previous?.source !== c.source || !same(previous.viewProjection, c.viewProjection) || c.source.shadow.needsUpdate
-                : c.cacheRebuilt || shape.shadow.needsUpdate;
+                ? previous?.source !== c.source || !same(previous.viewProjection, c.viewProjection) || c.needsUpdate
+                : c.cacheRebuilt || c.nextGuardBandState !== guardBandStates[idx] || frame.needsUpdate;
               const overlaps = sphere => frame.spots
                 ? !sphere || c.frustum.planes.every(p => p.normal.x * sphere[0] + p.normal.y * sphere[1] +
                     p.normal.z * sphere[2] + p.constant >= -sphere[3])
@@ -1761,7 +1768,7 @@ export async function createGpuThreeShadow(device, light, {three, maxBytes = 64 
             }
             snapshot = next;
             if (anyWork) rendered++;
-            if (!frame.spots) shape.shadow.needsUpdate = false;
+            if (frame.csm3 && frame.needsUpdate) shape.shadow.needsUpdate = false;
           } else if (draws.length) {
             fail('FRAME', 'A frozen shadow frame does not accept new caster draws');
           }

@@ -298,15 +298,17 @@ fn lamp_cone(d: vec3f) -> f32 {
   }
   return smoothstep(room.cone.w, max(room.lampColor.w,room.cone.w+0.0001),dot(d,room.cone.xyz));
 }
-fn lamp_flux(x: vec3f,n: vec3f) -> vec3f {
-  let delta=room.lamp.xyz-x;
-  let dist=max(length(delta),room.state.z);
-  let l=delta/dist;
+fn lamp_ray_flux(x: vec3f,n: vec3f,l: vec3f,dist: f32) -> vec3f {
   let range=dist/max(room.lamp.w,room.state.z);
   let gate=max(0.0,1.0-range*range*range*range);
   let gain=max(dot(n,l),0.0)*lamp_cone(-l)*gate*gate;
   if(gain<=0.0){return vec3f(0);}
   return room.lampColor.rgb * gain / max(0.01,pow(dist,room.sun.w)) * room_visibility(x,l,dist);
+}
+fn lamp_flux(x: vec3f,n: vec3f) -> vec3f {
+  let delta=room.lamp.xyz-x;
+  let dist=max(length(delta),room.state.z);
+  return lamp_ray_flux(x,n,delta/dist,dist);
 }
 `;
 
@@ -413,7 +415,9 @@ fn beam_main(@builtin(local_invocation_index) i:u32) {
     let hit=origin+normal*room.state.z;
     let area=2.0*solid*distance*distance/(${PATCHES}.0*max(0.1,-dot(normal,d)));
     let r2=min(1.27324*p.u.w*p.v.w,area);
-    let radiance=lamp_flux(hit,normal)*p.color.rgb*panel_map(p,h.uv).rgb*0.31830989;
+    // Bias the visibility origin only. Reconstructing the lamp direction
+    // from that offset can move an oblique hit outside a narrow cone.
+    let radiance=lamp_ray_flux(hit,normal,-d,distance)*p.color.rgb*panel_map(p,h.uv).rgb*0.31830989;
     room.emitters[i]=Emitter(vec4f(hit,r2),vec4f(normal,0),vec4f(radiance,0));
     return;
   }

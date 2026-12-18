@@ -367,6 +367,36 @@ test('createGpuThreeShadow Auto-CSM3: 3-layer array, lazy workingAtlas, split st
   const retried = owner.capture(cam, {frameIndex: 8});
   assert.equal(retried.cascades[0].cacheRebuilt, true, 'unrendered capture() must not commit guardBandStates early');
 
+  // Queue the return view before submitting the jump. A distant caster
+  // edit misses every returning layer, but all their projections changed.
+  cam.position.set(0, 5, 15);
+  cam.updateMatrixWorld(true);
+  const returned = owner.capture(cam, {frameIndex: 9});
+  assert.ok(returned.cascades.every(c => !c.cacheRebuilt));
+  const box = {mesh: boxCaster, casterKey: {}, worldMatrix: idMat, worldSphere: [0,0,0,1]};
+  owner.render(retried, [box]);
+  const beforeReturn = owner.csm3Diagnostics.staticCascadeRebuilds;
+  const draws = [box, {mesh: boxCaster, casterKey: {}, worldSphere: [1000,0,0,1],
+    worldMatrix: new THREE.Matrix4().makeTranslation(1000,0,0).elements}];
+  owner.render(returned, draws);
+  assert.equal(owner.csm3Diagnostics.staticCascadeRebuilds - beforeReturn, 3,
+    'the cached projection must match the layer actually submitted');
+  const steady = owner.capture(cam);
+  light.shadow.needsUpdate = true;
+  owner.render(steady, draws);
+  assert.equal(owner.csm3Diagnostics.staticCascadeRebuilds - beforeReturn, 3);
+  assert.equal(light.shadow.needsUpdate, true, 'leave a later request pending');
+  owner.render(owner.capture(cam), draws);
+  assert.equal(owner.csm3Diagnostics.staticCascadeRebuilds - beforeReturn, 6);
+  assert.equal(light.shadow.needsUpdate, false);
+
+  // A deformed caster can move back into view without updating its bind-pose sphere.
+  const copies = mock.copyCalls;
+  owner.render(owner.capture(cam), [...draws, {mesh: sphereCaster, worldMatrix: idMat,
+    neverPromote: true, worldSphere: [1000,0,0,1]}]);
+  assert.equal(mock.copyCalls - copies, 3, 'keep uncertain deformation in every dynamic overlay');
+  assert.equal(owner.csm3Diagnostics.staticCascadeRebuilds - beforeReturn, 6);
+
   owner.dispose();
 });
 
@@ -544,14 +574,21 @@ test('cached spot layers erase old bounds, add new casters and conservatively ha
   try {
     const matrix = new THREE.Matrix4().elements;
     const mesh = await owner.addMesh(makeFakeDeformer(mock.device, matrix), {});
-    const submit = draws => {
+    const submit = (draws, frame = owner.capture(null, {spots})) => {
       const before = mock.depthSubmits;
-      owner.render(owner.capture(null, {spots}), draws);
+      owner.render(frame, draws);
       return mock.depthSubmits - before;
     };
     const sphere = [-4,0,0,.1];
     const left = {mesh, worldSphere:sphere, worldMatrix:new THREE.Matrix4().makeTranslation(-4,0,0).elements};
     assert.equal(submit([left]), 3);
+    assert.equal(submit([left]), 0);
+    const queued = owner.capture(null, {spots});
+    spots[1].source.shadow.needsUpdate = true;
+    assert.equal(submit([left], queued), 0, 'a later refresh cannot change an already captured frame');
+    const refresh = owner.capture(null, {spots});
+    spots[1].source.shadow.needsUpdate = false;
+    assert.equal(submit([left], refresh), 1, 'honor the captured refresh on just that layer');
     assert.equal(submit([left]), 0);
     sphere[0] = 0; // callers may recycle a bounds array
     const center = {mesh, casterKey:{}, worldMatrix:matrix, worldSphere:sphere};
@@ -559,6 +596,8 @@ test('cached spot layers erase old bounds, add new casters and conservatively ha
     assert.equal(submit([]), 1, 'erase center');
     assert.equal(submit([{mesh, casterKey:{}, worldMatrix:matrix}]), 3);
     assert.equal(submit([]), 3);
+    assert.equal(submit([{mesh, casterKey:{}, worldMatrix:matrix, worldSphere:[,0,0,.1]}]), 3,
+      'a missing coordinate is an unknown footprint');
   } finally { owner.dispose(); }
 });
 

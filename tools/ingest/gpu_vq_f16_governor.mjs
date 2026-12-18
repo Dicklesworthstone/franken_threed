@@ -235,6 +235,11 @@ fn record_depth(coord: vec2i, pixel: vec2i) -> f32 {
   return z;
 }
 
+fn depth_tolerance(z: f32) -> f32 {
+  // An absolute floor in world units merges distinct surfaces in small scenes.
+  return 0.015 * z;
+}
+
 fn reproject_uv(uv: vec2f, coord: vec2i, hi: vec2i, z: f32) -> vec2f {
   // The camera pass clears velocity when there is no reprojection.
   // Only bypass dilation when there was also no object-motion merge.
@@ -242,12 +247,15 @@ fn reproject_uv(uv: vec2f, coord: vec2i, hi: vec2i, z: f32) -> vec2f {
   var best = coord;
   var nearest = z;
   if (z > 0.0) {
+    // History is validated against the center surface. Borrowing motion
+    // across its silhouette can skip over an occluder in the previous frame.
+    let min_depth = z - depth_tolerance(z);
     for (var y = -1; y <= 1; y++) {
       for (var x = -1; x <= 1; x++) {
         if (x == 0 && y == 0) { continue; }
         let p = clamp(coord + vec2i(x,y), vec2i(0), hi);
         let d = textureLoad(linear_depth, p, 0).x;
-        if (d > 0.0 && d < nearest) { nearest = d; best = p; }
+        if (d > min_depth && d < nearest) { nearest = d; best = p; }
       }
     }
   }
@@ -262,7 +270,7 @@ fn history_support(uv: vec2f, prev: vec2f, z: f32) -> u32 {
   let scale = select(z, 1.0, (tp.flags & 2u) != 0u);
   let expected = dot(tp.previous_z, vec4f((uv*2.0 - 1.0)*scale, z, 1.0));
   if (!(z > 0.0 && expected > 0.0)) { return 0u; }
-  let tolerance = max(0.005, 0.015 * expected);
+  let tolerance = depth_tolerance(expected);
   let extent = vec2i(i32(tp.out_width), i32(tp.out_height));
   if (all(uv == prev)) {
     let old = textureLoad(history_depth, vec2i(uv * vec2f(extent)), 0).x;
