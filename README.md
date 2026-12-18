@@ -164,11 +164,14 @@ fallback adapter or under sustained frame pressure, Studio also skips
 extra screen-space contact shading where the scene needs no ground,
 sky or water treatment. Authored shadows and scene samples stay intact.
 Studio samples the delay from encoding through queue completion about
-once every 24 displayed frames. Three samples above 20 ms trigger the
-reduction and six below 12 ms restore the effects. These are control
-thresholds. The delay includes queue backlog and browser scheduling.
+once every 24 displayed frames. Three consecutive samples above 20 ms
+trigger the reduction and six below 12 ms restore the effects. Failed
+samples and completions from a different canvas size break the streak.
+The delay includes queue backlog and browser scheduling. On pressure
+changes, glare and lens detail fade over eight frames. Studio keeps
+updating the glare pyramid for the seven intermediate frames.
 Inspect `renderer.info.f3d.visualPreset` for `forwardBudget`,
-`budgetSamples` and `exposureLocked`.
+`budgetSamples`, `sensorGlare` and `exposureLocked`.
 
 Several forward Studio refinements draw on [Kinmel the Unquiet](https://kinmel-the-unquiet.norace.chatgpt.site/).
 On polished materials, Studio gives synthesized sunlight a finite disc
@@ -434,11 +437,12 @@ view. It estimates cloud opacity in that direction from the sky's noise,
 drift and density. A cloud softens the added light and its ground shadow.
 Hiding the solar disc alone leaves the light on. Camera motion reuses
 the world-space estimate. The original sky and captured environment keep
-their own radiance. Studio estimates short shadows from the visible depth buffer. Occluders
-outside the view cannot contribute to those shadows. For a compact model
-where one rigid assembly dominates, Studio also projects that assembly
-onto a matte ground plane. Moving details with separate transforms stay
-out of the projection. Rotating the camera reuses the cached silhouette.
+their own radiance. Studio estimates short shadows from the visible
+depth buffer. Occluders outside the view cannot contribute to those
+shadows. When one rigid assembly dominates a compact model, Studio
+also projects that assembly onto a matte ground plane. Moving details
+with separate transforms stay out of the projection. Rotating the
+camera reuses the cached silhouette.
 
 On eligible physical glass in Forward Studio, narrow, roughness-filtered
 reflections enter the material's specular term. The source shader still
