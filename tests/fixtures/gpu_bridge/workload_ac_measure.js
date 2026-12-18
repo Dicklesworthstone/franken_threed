@@ -92,8 +92,12 @@ export function buildRepeatedFrames(sharedRows, count = WORKLOAD_AC_MEASURE_TOTA
   for (let f = 0; f < count; f++) {
     const fRows = new Float32Array(sharedRows);
     const deltaX = (f % 2 === 0 ? 0.005 : -0.005) * ((f % 8) + 1);
+    // The X cycle repeats the last warmup pose at final readback. Move every
+    // draw, including the direct tail after bundle replay, one pixel up once.
+    const finalFrame = f === count - 1;
     for (let i = 0; i < BATCH_DRAW_COUNT; i++) {
       fRows[i * 12 + 3] += deltaX;
+      if (finalFrame) fRows[i * 12 + 7] += 2 / BATCH_HEIGHT;
     }
     repeatedFrames.push(fRows);
   }

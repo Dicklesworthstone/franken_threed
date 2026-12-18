@@ -3,10 +3,23 @@ import test from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { measureBridgeRound, startBridgeWasm } from "./bridge_measurement.js";
 import { WebGpuBridgeHost } from "./bridge_runtime.js";
-import { BATCH_READBACK_SIZE, testWorkloadAMeasurementMode } from "./workload_ac_measure.js";
+import {
+  BATCH_HEIGHT, BATCH_PREFIX_COUNT, BATCH_READBACK_SIZE,
+  buildRepeatedFrames, buildSharedRows, testWorkloadAMeasurementMode,
+} from "./workload_ac_measure.js";
 import {
   buildUploadFrames, scopedUpload, WORKLOAD_B_MEASURE_WARMUP, WORKLOAD_B_MEASURE_MEASURED,
 } from "./workload_b_test.js";
+
+test("the final draw and bundle pose differs from every earlier frame by a visible pixel", () => {
+  const frames = buildRepeatedFrames(buildSharedRows());
+  const final = frames.at(-1);
+  for (const earlier of frames.slice(0, -1)) {
+    for (const y of [7, BATCH_PREFIX_COUNT * 12 + 7]) {
+      assert.equal(Math.round((final[y] - earlier[y]) * BATCH_HEIGHT / 2), 1);
+    }
+  }
+});
 
 test("neither upload slot can pass final readback with bytes from an earlier frame", () => {
   for (const count of [8, WORKLOAD_B_MEASURE_WARMUP + WORKLOAD_B_MEASURE_MEASURED]) {
