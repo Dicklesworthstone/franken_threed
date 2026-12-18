@@ -8,6 +8,7 @@ import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, w
 import { dirname, join, resolve } from "node:path";
 import manifest from "../scenes/manifest.json";
 import { home, homeNav } from "./home";
+import { examplesDescription, examplesNav, examplesPage } from "./examples";
 import { origin, shell, type Shell } from "./layout";
 import { icon } from "./parts";
 import { compile } from "./kernel";
@@ -114,13 +115,26 @@ const share = {
   x: asset("/media/share/home-x.jpg"),
   alt: "FrankenThreeD: Three.js, rebuilt for WebGPU. A street scene split by a stitched seam, flat stock Three.js on the left and the f3d build with wet stone and a sky on the right.",
 };
-const page = (path: string, o: Omit<Shell, "version" | "share">) => emit(path, shell({ ...o, share, version: asset }));
+const page = (path: string, o: Omit<Shell, "version" | "share"> & { share?: Shell["share"] }) => emit(path, shell({ share, ...o, version: asset }));
 page("index.html", {
   path: "/",
   title: "FrankenThreeD · Three.js, rebuilt for WebGPU",
   body: home(asset, kernel, runtime),
   nav: homeNav,
   // If the script fails to load, the page falls back to what it shows without one.
+  head: `${js}<link rel="stylesheet" href="${homeCss}"><link rel="modulepreload" href="${client}"><script type="module" src="${client}" onerror="document.documentElement.classList.remove('js')"></script>`,
+});
+page("examples/index.html", {
+  path: "/examples/",
+  title: "Forty Three.js examples, relit",
+  description: examplesDescription,
+  body: examplesPage(asset),
+  nav: examplesNav,
+  share: {
+    src: asset("/media/share/examples.jpg"),
+    x: asset("/media/share/examples-x.jpg"),
+    alt: "Forty Three.js examples, relit. Littlest Tokyo split by a stitched seam, stock Three.js r186 on the left and the f3d build with Studio on the right.",
+  },
   head: `${js}<link rel="stylesheet" href="${homeCss}"><link rel="modulepreload" href="${client}"><script type="module" src="${client}" onerror="document.documentElement.classList.remove('js')"></script>`,
 });
 page("404.html", {
@@ -142,7 +156,7 @@ for (const [font, pkg, file] of [
   emit(`fonts/${font}.woff2`, readFileSync(join(dir, "files", `${file}.woff2`)));
   emit(`fonts/${pkg}-license.txt`, readFileSync(join(dir, "LICENSE")));
 }
-emit("sitemap.xml", `<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>${origin}/</loc></url></urlset>`);
+emit("sitemap.xml", `<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>${origin}/</loc></url><url><loc>${origin}/examples/</loc></url></urlset>`);
 emit("robots.txt", `User-agent: *\nAllow: /\nSitemap: ${origin}/sitemap.xml\n`);
 
 const previous = join(root, ".previous", `out-${stamp}`);

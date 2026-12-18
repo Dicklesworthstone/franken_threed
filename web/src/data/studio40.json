@@ -1,0 +1,338 @@
+{
+ "source": {
+  "gallery": "FrankenThreeD-Studio-40-key-light-nmf9.html",
+  "gallerySha256": "f76eb3eac77693ae63d0a303fef6b8e05df64e26634edc7d7b35496838b044c4",
+  "measurements": "FrankenThreeD-Key-Light-nmf9.csv",
+  "measurementsSha256": "27a9ec4190955af616dd8fa68a8583780647d206ac7ebd912bd8269724a4df22"
+ },
+ "captured": "2026-12-17",
+ "build": "Studio, Key Light iteration (f3d-01-upstream-pin-and-census-nmf9)",
+ "three": "r186 at 148ef33ecb6d2502ff796d4554abd1549c95d519",
+ "machine": "Apple M5 Ultra, headless Chrome 159, Metal",
+ "size": [
+  1440,
+  900
+ ],
+ "scenes": [
+  {
+   "slug": "webgl_postprocessing_advanced",
+   "title": "Four-way postprocessing",
+   "route": "retained-materials",
+   "orbit": false,
+   "mean": 9.887,
+   "changed": 23.35
+  },
+  {
+   "slug": "webgl_instancing_dynamic",
+   "title": "Dynamic instancing",
+   "route": "forward-studio",
+   "orbit": false,
+   "mean": 37.631,
+   "changed": 98.43
+  },
+  {
+   "slug": "webgl_shadowmap_performance",
+   "title": "Horse herd",
+   "route": "webgpu-materials",
+   "orbit": false,
+   "mean": 46.612,
+   "changed": 77.84
+  },
+  {
+   "slug": "webgpu_shadowmap",
+   "title": "Shadows in WebGPU",
+   "route": "retained-materials",
+   "orbit": true,
+   "mean": 7.098,
+   "changed": 23.98
+  },
+  {
+   "slug": "webgpu_performance_renderbundle",
+   "title": "Render bundles",
+   "route": "retained-materials",
+   "orbit": false,
+   "mean": 20.25,
+   "changed": 40.31
+  },
+  {
+   "slug": "webgpu_postprocessing_godrays",
+   "title": "Volumetric light",
+   "route": "retained-materials",
+   "orbit": true,
+   "mean": 8.049,
+   "changed": 54.39
+  },
+  {
+   "slug": "webgl_postprocessing_unreal_bloom",
+   "title": "Unreal Bloom",
+   "route": "webgpu-materials",
+   "orbit": true,
+   "mean": 7.433,
+   "changed": 48.53
+  },
+  {
+   "slug": "webgl_postprocessing_gtao",
+   "title": "Littlest Tokyo · GTAO",
+   "route": "webgpu-materials",
+   "orbit": false,
+   "mean": 4.129,
+   "changed": 17.86
+  },
+  {
+   "slug": "webgl_shadowmap",
+   "title": "Shadows in WebGL",
+   "route": "retained-materials",
+   "orbit": false,
+   "mean": 40.557,
+   "changed": 73.88
+  },
+  {
+   "slug": "webgl_animation_keyframes",
+   "title": "Littlest Tokyo",
+   "route": "forward-studio",
+   "orbit": true,
+   "mean": 44.01,
+   "changed": 90.99
+  },
+  {
+   "slug": "webgl_materials_car",
+   "title": "Ferrari 458 Italia",
+   "route": "webgpu-materials",
+   "orbit": true,
+   "mean": 16.626,
+   "changed": 77.61
+  },
+  {
+   "slug": "webgl_loader_gltf_avif",
+   "title": "Forest house",
+   "route": "forward-studio",
+   "orbit": true,
+   "mean": 49.613,
+   "changed": 86.14
+  },
+  {
+   "slug": "webgl_loader_gltf_compressed",
+   "title": "Coffee machine",
+   "route": "retained-materials",
+   "orbit": true,
+   "mean": 47.495,
+   "changed": 93.78
+  },
+  {
+   "slug": "webgl_morphtargets_face",
+   "title": "Animated face",
+   "route": "retained-materials",
+   "orbit": true,
+   "mean": 26.147,
+   "changed": 92.43
+  },
+  {
+   "slug": "webgl_loader_gltf_sheen",
+   "title": "Sheen chair",
+   "route": "forward-studio",
+   "orbit": true,
+   "mean": 38.284,
+   "changed": 86.53
+  },
+  {
+   "slug": "webgpu_postprocessing_lensflare",
+   "title": "Spacecraft hallway",
+   "route": "retained-materials",
+   "orbit": false,
+   "mean": 15.572,
+   "changed": 49.2
+  },
+  {
+   "slug": "webgpu_postprocessing_ssr",
+   "title": "Steampunk camera",
+   "route": "retained-materials",
+   "orbit": true,
+   "mean": 19.488,
+   "changed": 42.68
+  },
+  {
+   "slug": "webgl_animation_skinning_blending",
+   "title": "Soldier animation",
+   "route": "forward-studio",
+   "orbit": false,
+   "mean": 46.711,
+   "changed": 70.5
+  },
+  {
+   "slug": "webgl_animation_multiple",
+   "title": "Three soldiers",
+   "route": "forward-studio",
+   "orbit": false,
+   "mean": 62.738,
+   "changed": 78.7
+  },
+  {
+   "slug": "webgl_lights_physical",
+   "title": "Physical lighting",
+   "route": "forward-studio",
+   "orbit": false,
+   "mean": 2.015,
+   "changed": 6.75
+  },
+  {
+   "slug": "webgpu_water",
+   "title": "The Night Pool",
+   "route": "retained-materials",
+   "orbit": false,
+   "mean": 11.029,
+   "changed": 41.84
+  },
+  {
+   "slug": "webgpu_postprocessing_dof_basic",
+   "title": "Bathroom miniature",
+   "route": "retained-materials",
+   "orbit": false,
+   "mean": 4.454,
+   "changed": 23.42
+  },
+  {
+   "slug": "webgpu_postprocessing_ssr_denoise",
+   "title": "Dungeon reflections",
+   "route": "retained-materials",
+   "orbit": false,
+   "mean": 10.486,
+   "changed": 52.86
+  },
+  {
+   "slug": "webgl_watch",
+   "title": "Wristwatch",
+   "route": "webgpu-materials",
+   "orbit": false,
+   "mean": 1.317,
+   "changed": 3.91
+  },
+  {
+   "slug": "webgpu_generator_city",
+   "title": "Procedural city",
+   "route": "retained-materials",
+   "orbit": false,
+   "mean": 12.223,
+   "changed": 78.91
+  },
+  {
+   "slug": "webgl_lightprobes_sponza",
+   "title": "Sponza atrium",
+   "route": "retained-materials",
+   "orbit": false,
+   "mean": 20.046,
+   "changed": 72.71
+  },
+  {
+   "slug": "webgpu_custom_fog",
+   "title": "Forest and mountain fog",
+   "route": "retained-materials",
+   "orbit": false,
+   "mean": 5.622,
+   "changed": 28.83
+  },
+  {
+   "slug": "webgpu_postprocessing_sss",
+   "title": "Nemetona",
+   "route": "retained-materials",
+   "orbit": false,
+   "mean": 7.72,
+   "changed": 57.09
+  },
+  {
+   "slug": "games_fps",
+   "title": "First-person environment",
+   "route": "forward-studio",
+   "orbit": false,
+   "mean": 25.215,
+   "changed": 86.38
+  },
+  {
+   "slug": "webgpu_loader_gltf_transmission",
+   "title": "Iridescent dish",
+   "route": "forward-studio",
+   "orbit": false,
+   "mean": 4.868,
+   "changed": 9.29
+  },
+  {
+   "slug": "webgl_materials_physical_transmission_alpha",
+   "title": "Amber dragon",
+   "route": "forward-studio",
+   "orbit": false,
+   "mean": 19.479,
+   "changed": 54.73
+  },
+  {
+   "slug": "webgl_materials_physical_transmission",
+   "title": "Glass sphere",
+   "route": "forward-studio",
+   "orbit": false,
+   "mean": 3.626,
+   "changed": 2.72
+  },
+  {
+   "slug": "webgl_marchingcubes",
+   "title": "Marching Cubes",
+   "route": "forward-studio",
+   "orbit": false,
+   "mean": 17.735,
+   "changed": 32.22
+  },
+  {
+   "slug": "webgl_tonemapping",
+   "title": "Venetian mask",
+   "route": "forward-studio",
+   "orbit": false,
+   "mean": 59.767,
+   "changed": 88.5
+  },
+  {
+   "slug": "webgl_materials_envmaps_groundprojected",
+   "title": "Coastal car",
+   "route": "webgpu-materials",
+   "orbit": false,
+   "mean": 1.672,
+   "changed": 4.37
+  },
+  {
+   "slug": "webgl_performance",
+   "title": "Dungeon cutaway",
+   "route": "forward-studio",
+   "orbit": false,
+   "mean": 2.111,
+   "changed": 7.13
+  },
+  {
+   "slug": "webgpu_compute_particles_fluid",
+   "title": "Fluid simulation",
+   "route": "forward-studio",
+   "orbit": false,
+   "mean": 5.794,
+   "changed": 20.84
+  },
+  {
+   "slug": "webgpu_skinning_instancing_individual",
+   "title": "Dancing crowd",
+   "route": "retained-materials",
+   "orbit": true,
+   "mean": 2.599,
+   "changed": 10.88
+  },
+  {
+   "slug": "webgpu_tsl_procedural_terrain",
+   "title": "Procedural terrain",
+   "route": "retained-materials",
+   "orbit": false,
+   "mean": 6.97,
+   "changed": 33.51
+  },
+  {
+   "slug": "webgpu_materials_lightmap",
+   "title": "Baked light map",
+   "route": "forward-studio",
+   "orbit": false,
+   "mean": 2.408,
+   "changed": 1.62
+  }
+ ]
+}

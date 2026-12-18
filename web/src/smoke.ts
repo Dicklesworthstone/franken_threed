@@ -146,6 +146,50 @@ async function rustFigures(page: Page, name: string) {
   }
 }
 
+/** The examples page: the viewer opens on the linked example, steps, switches modes and filters the cards. */
+async function examples(name: string, viewport: { width: number; height: number }, mobile: boolean) {
+  const context = await browser.newContext({ viewport, deviceScaleFactor: mobile ? 2 : 1, isMobile: mobile, hasTouch: mobile, userAgent });
+  const page = await context.newPage();
+  const errors: string[] = [];
+  page.on("console", (m) => m.type() === "error" && errors.push(m.text()));
+  page.on("pageerror", (e) => errors.push(String(e)));
+  page.on("response", (r) => r.status() >= 400 && errors.push(`${r.status()} ${r.url()}`));
+  await page.goto(new URL("examples/#webgl_shadowmap", url).href, { waitUntil: "load" });
+  const title = () => page.locator("#viewer-title").textContent();
+  await page.waitForFunction(() => "ready" in document.querySelector<HTMLElement>('[data-fig="gallery"]')!.dataset, null, { timeout: 15_000 }).catch(() => fail(`${name} examples: the viewer never started`));
+  if ((await title()) !== "Shadows in WebGL") fail(`${name} examples: #webgl_shadowmap opened ${await title()}`);
+
+  const first = await page.locator("[data-count]").textContent();
+  await page.locator('[data-step="1"]').click();
+  if ((await page.locator("[data-count]").textContent()) === first) fail(`${name} examples: Next did not move`);
+  for (const mode of ["pair", "flip", "wipe"]) {
+    await page.locator(`[data-seg="mode"] [data-v="${mode}"]`).click();
+    if ((await page.locator(".xstage").getAttribute("data-mode")) !== mode) fail(`${name} examples: ${mode} did not take`);
+  }
+  await page.locator("[data-expand]").click();
+  await page.keyboard.press("Escape");
+  if (await page.evaluate(() => document.body.classList.contains("expanded"))) fail(`${name} examples: Escape left full screen open`);
+
+  await page.locator("#all").scrollIntoViewIfNeeded();
+  await page.waitForFunction(() => "ready" in document.querySelector<HTMLElement>("#all [data-fig]")!.dataset, null, { timeout: 15_000 }).catch(() => fail(`${name} examples: the cards never started`));
+  await page.locator('[data-seg="show"] [data-v="theirs"]').click();
+  const shown = await page.locator(".xgrid .xcard:not([hidden])").count();
+  const theirs = await page.locator('.xgrid .xcard[data-ours="false"]').count();
+  if (!shown || shown !== theirs) fail(`${name} examples: the filter shows ${shown} of ${theirs}`);
+
+  const height = await page.evaluate(() => document.documentElement.scrollHeight);
+  for (let y = 0; y < height; y += viewport.height * 0.8) await page.evaluate((top) => scrollTo(0, top), y);
+  const wide = await page.evaluate(() => {
+    const limit = document.documentElement.clientWidth;
+    const out = [...document.querySelectorAll("body *")].filter((el) => el.getBoundingClientRect().right > limit + 1 && !el.closest(".film, details:not([open])"));
+    return { scroll: document.documentElement.scrollWidth > limit, out: out.slice(0, 6).map((el) => `${el.tagName.toLowerCase()}.${(el as HTMLElement).className}`) };
+  });
+  if (wide.scroll || wide.out.length) fail(`${name} examples: wider than the screen: ${wide.out.join(", ")}`);
+  if (capture) await page.screenshot({ path: join(shots, `${name}-examples.png`) });
+  if (errors.length) fail(`${name} examples: console: ${errors.slice(0, 4).join(" | ")}`);
+  await context.close();
+}
+
 /** The packed files must start from disk and ask the network for nothing. */
 async function fromDisk(id: string) {
   const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
@@ -169,6 +213,8 @@ async function fromDisk(id: string) {
 try {
   await visit("desktop", { width: 1440, height: 900 }, false);
   await visit("phone", { width: 390, height: 844 }, true);
+  await examples("desktop", { width: 1440, height: 900 }, false);
+  await examples("phone", { width: 390, height: 844 }, true);
   if (live) for (const id of ["high-street", "winter-baths"]) console.log(await fromDisk(id));
 } finally {
   await browser.close();
@@ -178,4 +224,4 @@ if (failures.length) {
   console.error(failures.map((f) => `  ✗ ${f}`).join("\n"));
   process.exit(1);
 }
-console.log(`smoke: desktop and phone pass${live ? ", live scenes and files from disk too" : ""}`);
+console.log(`smoke: desktop and phone pass on both pages${live ? ", live scenes and files from disk too" : ""}`);

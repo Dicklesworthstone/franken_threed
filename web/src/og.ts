@@ -2,26 +2,54 @@
  * Renders the share cards in Chrome from one template: 1200×630 for most sites, 1200×600 for X.
  * Everything on them is the site's own: its fonts, colours, numbers and a real pair of stills.
  *
- *   bun src/og.ts            writes media/share/home.jpg and media/share/home-x.jpg
+ *   bun src/og.ts            writes media/share/{home,examples}.jpg and their -x.jpg versions for X
  */
 import { readFileSync, mkdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { chromium } from "playwright-core";
 import facts from "./data/facts.json";
+import studio40 from "./data/studio40.json";
 import { mark } from "./layout";
 
 const root = resolve(import.meta.dir, "..");
 const data = (path: string, type: string) => `data:${type};base64,${readFileSync(join(root, path)).toString("base64")}`;
 const inter = data("node_modules/@fontsource-variable/inter/files/inter-latin-opsz-normal.woff2", "font/woff2");
 const mono = data("node_modules/@fontsource-variable/jetbrains-mono/files/jetbrains-mono-latin-wght-normal.woff2", "font/woff2");
-const stock = data("media/scenes/high-street-1-stock-tall.webp", "image/webp");
-const studio = data("media/scenes/high-street-1-studio-tall.webp", "image/webp");
 
 const ex = facts.examples;
 const strict = facts.strict.webgpu.pass + facts.strict.webgl.pass;
 const strictTotal = facts.strict.webgpu.total + facts.strict.webgl.total;
 
-function card(width: number, height: number) {
+/** What changes from one card to the next; the frame, type and seam stay the same. */
+type Card = { pill: string; title: string; sub: string; stats: string; stock: string; studio: string };
+
+const home: Card = {
+  pill: "WebGPU build step · Three.js r186",
+  title: "Three.js, <em>rebuilt</em> for WebGPU.",
+  sub: "One command moves the page you already have onto a new renderer. No source edits.",
+  stats: `<div><b>${ex.routed}<small>/${ex.total}</small></b><span>examples routed</span></div>
+<div><b>${strict}<small>/${strictTotal}</small></b><span>strict scenarios</span></div>
+<div class="ok"><b>0<small> bits apart</small></b><span>Rust vs Three.js</span></div>`,
+  stock: "media/scenes/high-street-1-stock-tall.webp",
+  studio: "media/scenes/high-street-1-studio-tall.webp",
+};
+
+const n = studio40.scenes.length;
+const ours = studio40.scenes.filter((s) => s.route !== "retained-materials").length;
+const examples: Card = {
+  pill: "Studio on the Three.js examples · r186",
+  title: `${n} Three.js examples, <em>relit</em>.`,
+  sub: "Each official example as published, then after <code>f3d build</code>, from the same camera.",
+  stats: `<div><b>${n}</b><span>examples</span></div>
+<div><b>${n + studio40.scenes.filter((s) => s.orbit).length}</b><span>viewpoints</span></div>
+<div class="ok"><b>${ours}<small>/${n}</small></b><span>on our renderer</span></div>`,
+  stock: "media/examples/webgl_animation_keyframes-stock.webp",
+  studio: "media/examples/webgl_animation_keyframes-studio.webp",
+};
+
+function card(width: number, height: number, c: Card) {
+  const stock = data(c.stock, "image/webp");
+  const studio = data(c.studio, "image/webp");
   const panelW = Math.round(height * 0.74);
   return `<!doctype html><html><head><meta charset="utf-8"><style>
 @font-face{font-family:Inter;src:url(${inter}) format("woff2");font-weight:100 900}
@@ -43,7 +71,7 @@ body{position:relative;font-family:Inter,sans-serif;color:#eef0f4;-webkit-font-s
 h1{margin-top:${Math.round(height * 0.04)}px;font-weight:850;font-size:${height > 610 ? 82 : 78}px;line-height:.95;letter-spacing:-.055em;color:#fff}
 h1 em{font-style:normal;background:linear-gradient(95deg,#ff5470,#ff8a5b 45%,#ffc66e);-webkit-background-clip:text;background-clip:text;color:transparent}
 p.sub{margin-top:${Math.round(height * 0.035)}px;font-size:23px;line-height:1.38;color:#c5cad6;letter-spacing:-.01em}
-p.sub code{font:600 .9em Mono,monospace;color:#fff;background:rgb(255 255 255/.08);padding:2px 8px;border-radius:7px}
+p.sub code{white-space:nowrap;font:600 .9em Mono,monospace;color:#fff;background:rgb(255 255 255/.08);padding:2px 8px;border-radius:7px}
 .stats{margin-top:auto;display:flex;gap:12px}
 .stats div{flex:1;padding:13px 15px 14px;border:1.5px solid rgb(200 212 240/.16);border-radius:16px;background:linear-gradient(180deg,rgb(22 26 35/.92),rgb(11 13 18/.92))}
 .stats b{display:block;font-weight:850;font-size:32px;line-height:1;letter-spacing:-.04em;color:#fff}
@@ -63,13 +91,11 @@ p.sub code{font:600 .9em Mono,monospace;color:#fff;background:rgb(255 255 255/.0
 </style></head><body><div class="glow"></div><div class="grid"></div>
 <div class="copy">
 <div class="brand">${mark}FrankenThreeD</div>
-<div class="pill"><i></i>WebGPU build step · Three.js r186</div>
-<h1>Three.js, <em>rebuilt</em> for WebGPU.</h1>
-<p class="sub">One command moves the page you already have onto a new renderer. No source edits.</p>
+<div class="pill"><i></i>${c.pill}</div>
+<h1>${c.title}</h1>
+<p class="sub">${c.sub}</p>
 <div class="stats">
-<div><b>${ex.routed}<small>/${ex.total}</small></b><span>examples routed</span></div>
-<div><b>${strict}<small>/${strictTotal}</small></b><span>strict scenarios</span></div>
-<div class="ok"><b>0<small> bits apart</small></b><span>Rust vs Three.js</span></div>
+${c.stats}
 </div></div>
 <div class="panel"><img src="${studio}" alt=""><img class="before" src="${stock}" alt=""><span class="tag l">Stock r186</span><span class="tag r">f3d build</span><span class="seam"></span><span class="knot"><svg viewBox="0 0 24 24"><path d="M9 7l-5 5 5 5M15 7l5 5-5 5"/></svg></span></div>
 </body></html>`;
@@ -79,12 +105,14 @@ if (import.meta.main) {
   const out = join(root, "media/share");
   mkdirSync(out, { recursive: true });
   const browser = await chromium.launch({ channel: "chrome" });
-  for (const [name, width, height] of [
-    ["home.jpg", 1200, 630],
-    ["home-x.jpg", 1200, 600],
+  for (const [name, width, height, c] of [
+    ["home.jpg", 1200, 630, home],
+    ["home-x.jpg", 1200, 600, home],
+    ["examples.jpg", 1200, 630, examples],
+    ["examples-x.jpg", 1200, 600, examples],
   ] as const) {
     const page = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: 1 });
-    await page.setContent(card(width, height), { waitUntil: "load" });
+    await page.setContent(card(width, height, c), { waitUntil: "load" });
     await page.evaluate(() => document.fonts.ready);
     await page.screenshot({ path: join(out, name), type: "jpeg", quality: 92 });
     await page.close();

@@ -68,10 +68,14 @@ export default async function cubes(root: HTMLElement) {
   const blobs = input("blobs"), iso = input("iso"), floor = input("floor");
   const out = (name: string) => $(box, `[data-o="${name}"]`);
   const read = (name: string) => $(box, `[data-r="${name}"]`);
+  // Times average from the last settings change: Safari's 1 ms clock needs many frames to resolve a 0.2 ms step.
+  const tally = { frames: 0, differ: 0, rust: 0, three: 0, n: 0 };
+  const retime = () => void (tally.rust = tally.three = tally.n = 0);
   const sync = () => {
     out("blobs").textContent = blobs.value;
     out("iso").textContent = iso.value;
     rs.isolation = js.isolation = Number(iso.value);
+    retime();
     view.draw();
   };
   for (const el of [blobs, iso, floor]) el.addEventListener("input", sync);
@@ -79,6 +83,7 @@ export default async function cubes(root: HTMLElement) {
     resolution = Number(v);
     rs.init(resolution);
     js.init(resolution);
+    retime();
     view.draw();
   });
   const play = $<HTMLButtonElement>(box, "[data-play]");
@@ -89,7 +94,6 @@ export default async function cubes(root: HTMLElement) {
   };
   play.addEventListener("click", () => setPlaying(!view.state.playing));
 
-  const tally = { frames: 0, differ: 0, rust: 0, three: 0, n: 0 };
   const fill = (target: Three, isRust: boolean, time: number) => fillField(target, isRust, time, Number(blobs.value), floor.checked, colours);
 
   function frame(t: number) {
@@ -133,7 +137,6 @@ export default async function cubes(root: HTMLElement) {
       read("hj").textContent = hex(fnv(js.colorArray, n, fnv(js.normalArray, n, fnv(js.positionArray, n))));
       box.dataset.same = String(tally.differ === 0);
       read("same").textContent = tally.differ === 0 ? "Bit for bit the same as Three.js" : `${tally.differ} frames differ from Three.js`;
-      tally.rust = tally.three = tally.n = 0;
     }
   }
 

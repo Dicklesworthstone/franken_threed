@@ -8,6 +8,7 @@ import { download, kb, mb, modules } from "./sizes";
 import { source as kernelSource } from "./kernel";
 import { code, session } from "./highlight";
 import { visualPresetProvenance } from "../../tools/ingest/visual_preset.mjs";
+import { studioCount, teaser } from "./examples";
 
 type Asset = (file: string) => string;
 
@@ -366,6 +367,7 @@ const relight = (a: Asset) =>
       thesis: "Studio is the default look. It reads what your scene is made of and adds the light it would have in the real world: wet stone and a sky on a street, caustics around a pool, bounced light in a room.",
       chips: [
         ["source", "The whole file"],
+        ["forty", `${studioCount} Three.js examples`],
         ["patterns", "What it looks for"],
         ["settings", "Studio against parity"],
       ],
@@ -386,6 +388,12 @@ const relight = (a: Asset) =>
         note: `${kb(streetFacts.sourceBytes)} of source, built in ${streetFacts.buildSeconds} seconds. No textures, no shadow maps, no environment map.`,
       }),
     }) +
+      section({
+        id: "forty",
+        title: `${studioCount} Three.js examples, *relit*.`,
+        kicker: `The official r186 examples as Three.js publishes them, and again after \`f3d build\`: same camera, same frame. Open one to compare it full size.`,
+        body: figure({ name: "forty", title: "Six of the forty, stock Three.js against Studio", badge: "real", body: teaser(a) }),
+      }) +
       section({
         id: "patterns",
         title: "Six things Studio *looks for*.",
