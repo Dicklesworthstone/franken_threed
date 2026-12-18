@@ -72,8 +72,7 @@ const daylight = `
 
 // In each illustration vary one quantity. Keep the starting drawing
 // and its caption readable even before the figure script starts.
-function study(name: string, title: string, states: [string, string, string][]) {
-  const initial = states.length - 1;
+function study(name: string, title: string, states: [string, string, string][], initial = states.length - 1) {
   return {
     art: states.map(([, , drawing], i) => `<g data-study="${name}" data-step="${i}"${i === initial ? "" : ' display="none"'}>${drawing}</g>`).join(""),
     controls: seg(name, title, states.map(([label], i) => [String(i), label]), String(initial)) +
@@ -133,21 +132,40 @@ const surfaces = `
     <circle r="86" fill="url(#${texture})"/><circle r="20" fill="#090b10" stroke="#afb6c9" stroke-width="3"/>
     <text y="127">${i ? "BRUSHED" : "SCATTERED"}</text></g>`).join("")}`;
 
-const motion = `
-  ${repeat(2, i => `<g transform="translate(${46 + 224 * i} 42)">
+// Match history_support's four central bilinear weights. Moving the
+// sample point changes the weight of the rejected top-right corner.
+const motion = study("history", "Weight lost to a depth mismatch", [
+  ["Clear", "All twelve depths agree. Studio can use the full Catmull–Rom filter."],
+  ["Outer", "One outer sample hits the hand. Studio falls back to the four samples inside the dotted box."],
+  ["1/16", "The red sample carries 1/16 of the blend. Studio removes its colour, rebalances the other three and halves its trust in the result."],
+  ["1/8", "The red sample now carries 1/8 of the blend. At this threshold the current frame supplies all the colour."],
+].map(([label, caption], i) => {
+  const u = i === 3 ? 0.5 : 0.25, v = 0.75;
+  const lost = i < 2 ? 0 : u * (1 - v);
+  const t = Math.min(1, 8 * lost), trust = 1 - t * t * (3 - 2 * t);
+  return [label!, caption!, `<g transform="translate(38 45)">
     ${repeat(16, j => {
       const x = j % 4, y = Math.floor(j / 4);
       const core = x > 0 && x < 3 && y > 0 && y < 3;
       if (!core && (x === 0 || x === 3) && (y === 0 || y === 3)) return "";
-      const wrong = x === 3 - i && y === 1;
+      const wrong = i > 0 && x === (i === 1 ? 3 : 2) && y === 1;
       return `<g transform="translate(${x * 42} ${y * 42})">
         <rect width="37" height="37" rx="6" fill="${wrong ? "var(--x)" : core ? "var(--pool)" : "#35475b"}" opacity="${core || wrong ? 1 : 0.65}"/>
         ${wrong ? '<path d="M12 12l13 13m0-13L12 25" stroke="white" stroke-width="3"/>' : ""}
       </g>`;
     })}
     <rect x="39" y="39" width="84" height="84" rx="9" stroke="#e2fcff" stroke-dasharray="3 4" fill="none"/>
-    <text x="82" y="208">${i ? "CURRENT FRAME" : "BILINEAR"}</text>
-  </g>`)}`;
+    <circle cx="${60.5 + 42 * u}" cy="${60.5 + 42 * v}" r="6" stroke="#111728" stroke-width="3" fill="#fff3bb"/>
+    <text x="82" y="206">PREVIOUS FRAME</text>
+  </g>
+  <g transform="translate(348 126)">
+    <circle r="73" fill="#0a101d" stroke="#2e3a50" stroke-width="10"/>
+    ${trust ? `<circle r="73" fill="none" stroke="var(--pool)" stroke-width="10" pathLength="100"
+      stroke-dasharray="${100 * trust} 100" transform="rotate(-90)"/>` : ""}
+    <text y="12" style="font-size:38px;letter-spacing:-.04em">${100 * trust}%</text>
+    <text y="125">WEIGHT KEPT</text>
+  </g>`];
+}), 2);
 
 const budget = `
   <defs><linearGradient id="duration"><stop stop-color="#6ea4ff"/><stop offset="1" stop-color="#46d4e6"/></linearGradient></defs>
@@ -186,6 +204,7 @@ const topics = [
       "With an r186 `Sky`, an environment and no explicit lights, forward Studio can infer sunlight. Cloud cover weakens that light. In a sunlit corner, contact shading darkens the diffuse fill while the direct beam keeps its own shadow.",
       "When Studio draws its own clouds, it can share a 144 KiB table of noise values across views on the same device. The first frame calculates them directly while the table gets ready.",
       "Walk from the street into shade and the exposure meter adjusts in photographic stops. Cut to a different camera and it takes the new reading immediately.",
+      "Inside a room, a shaft of sunlight picks up the colour of each pane it crosses. Light scattered near the far wall travels through more air before reaching the eye, so it contributes a little less.",
     ],
   },
   {
@@ -193,6 +212,7 @@ const topics = [
     title: "A corner through a wide lens.",
     text: [
       "Look where a chair leg meets the floor. Studio checks nearby depths in twelve directions to estimate how much light the leg blocks.",
+      "A red chair can also warm the floor beside it. The same patch of red has less influence on a brightly lit floor than on one in shade.",
       "Move that corner towards the edge of a wide photograph and the lens stretches it. Studio adjusts the directions of the same twelve checks. Try the angles below the drawing to see the effect on a ring of evenly spaced directions.",
     ],
   },
@@ -211,16 +231,18 @@ const topics = [
     text: [
       "From across a room, hundreds of scratches can fit inside one pixel. Studio reads the spread of directions in a normal map and adds less roughness when the scratches line up. That keeps highlights from spreading too far across the grain.",
       "Load matching normal and roughness images and the GPU does this as it builds the smaller copies. It adjusts only the green channel, so a metalness map packed into blue stays intact. [Try another texture filter on a fern](#coverage).",
+      "If a scratch tilts a reflection down into the metal, Studio fades that reflection. A rough finish can still catch light from above. Fully metallic props outside the room’s lightmaps skip diffuse lookups.",
+      "On a smooth, polished floor, Studio can leave the blurriest copies of the reflection undrawn. Scuff the finish and it can build the missing copies from the same view.",
     ],
   },
   {
-    id: "motion", label: "Motion", art: motion, fullEffects: true,
-    caption: "Red marks a depth mismatch. The four squares inside the dotted box decide whether any history survives.",
+    id: "motion", label: "Motion", ...motion, fullEffects: true,
     title: "The wall behind a moving hand.",
     text: [
       "As the hand moves away, the wall comes back into view. Even if the colours match, Studio can tell them apart by checking the depth of each sample it wants to reuse from the previous frame.",
       "A hand coming straight towards you can stay in the same pixel. When the device has room, Studio carries the hand’s previous depth alongside its motion, even when the sideways motion is zero.",
-      "If only an outer sample fails, the four central samples can still give a bilinear blend. If one of those fails, the current frame wins. A camera cut or a visibility change resets history. The material keeps its own alpha.",
+      "The yellow dot marks the sample point. Move it closer to the red square and more of the blend lands on the wrong surface. The dial shows how much of the usual history weight survives the depth check.",
+      "A camera cut or a visibility change resets history. The current frame always supplies the alpha.",
     ],
   },
   {

@@ -90,7 +90,7 @@ async function checkFigures(page: Page, name: string) {
     if (redraws !== count || !(await studio.locator(`[data-caption="${frame}"]`).isVisible()))
       fail(`${name}: shadow step ${frame} shows ${redraws} redraws`);
   }
-  for (const [topic, nameOfControl] of [["water", "glance"], ["lens", "angle"]] as const) {
+  for (const [topic, nameOfControl] of [["water", "glance"], ["lens", "angle"], ["motion", "history"]] as const) {
     await studio.locator(`button[data-v="${topic}"]`).click();
     const group = studio.locator(`[data-seg="${nameOfControl}"]`);
     for (const step of [0, 1, 2, 3]) {
@@ -99,6 +99,8 @@ async function checkFigures(page: Page, name: string) {
       else await button.click();
       const art = studio.locator(`[data-study="${nameOfControl}"]:visible`);
       const legend = studio.locator(`[data-legend="${nameOfControl}"]:visible`);
+      if (topic === "motion" && (await art.locator("text").nth(1).textContent()) !== ["100%", "100%", "50%", "0%"][step])
+        fail(`${name}: unexpected history weight at step ${step}`);
       if (await art.getAttribute("data-step") !== String(step) || await legend.getAttribute("data-step") !== String(step)
         || await button.getAttribute("aria-pressed") !== "true") fail(`${name}: ${topic} step ${step} out of sync`);
     }

@@ -8,7 +8,7 @@ export default function rendering(root: HTMLElement) {
   const picker = seg(root, "topic", show);
   show(picker.value);
 
-  for (const name of ["angle", "glance"]) {
+  for (const name of ["angle", "glance", "history"]) {
     const steps = $$<SVGGElement>(root, `[data-study="${name}"]`);
     const legends = $$(root, `[data-legend="${name}"]`);
     seg(root, name, (step) => {
