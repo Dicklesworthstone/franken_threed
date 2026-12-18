@@ -14,7 +14,9 @@ const IDENTITY = Object.freeze([1, 0, 0, 0, 1, 0, 0, 0, 1]);
 /** Bindings 4..8 share the lighting group with direct light and optional shadow
  * bindings 0..3. Explicit LOD permits use after alpha discard and lit branches.
  */
-export function environmentLightingWgsl(group, physicalSpecular = false, planar = false) {
+export function environmentLightingWgsl(group, physicalSpecular = false, planar = false, horizon = false) {
+  const visibility = horizon ? " * horizon" : "";
+  const sample = `textureSampleLevel(environment_specular, environment_sampler, reflected, perceptual * environment_info.options.y).rgb${visibility}`;
   return /* wgsl */ `
 struct EnvironmentInfo { from_world: mat3x3<f32>, options: vec4<f32> }
 @group(${group}) @binding(4) var<uniform> environment_info: EnvironmentInfo;
@@ -36,7 +38,7 @@ fn environment_multiple_scattering(f0: vec3<f32>, f90: f32, dfg: vec2<f32>) -> v
   // Exact zero-energy/perfect-reflector limit; never evaluate a 0/0 division.
   return select(repeated, vec3<f32>(1.0), denominator == vec3<f32>(0.0));
 }
-fn environment_lighting(base: vec3<f32>, normal: vec3<f32>, view: vec3<f32>, metallic: f32, roughness: f32, pbr: bool${physicalSpecular ? ", dielectric_f0: vec3<f32>, specular_f90: f32" : ""}${planar ? ", plane: vec4f" : ""}) -> vec3<f32> {
+fn environment_lighting(base: vec3<f32>, normal: vec3<f32>, view: vec3<f32>, metallic: f32, roughness: f32, pbr: bool${physicalSpecular ? ", dielectric_f0: vec3<f32>, specular_f90: f32" : ""}${planar ? ", plane: vec4f" : ""}${horizon ? ", horizon: f32" : ""}) -> vec3<f32> {
   // A zero normal/view is possible at a degenerate surface/camera singularity.
   // Do not ask a cubemap to sample an undefined zero direction.
   if (dot(normal, normal) == 0.0) { return vec3<f32>(0.0); }
@@ -46,7 +48,8 @@ fn environment_lighting(base: vec3<f32>, normal: vec3<f32>, view: vec3<f32>, met
   let nv = clamp(dot(normal, view), 0.0, 1.0);
   let perceptual = clamp(roughness, 0.045, 1.0);
   let reflected = environment_info.from_world * reflect(-view, normal);
-  let radiance = textureSampleLevel(environment_specular, environment_sampler, reflected, perceptual * environment_info.options.y).rgb${planar ? " * (1.0 - plane.a)" : ""};
+  ${planar ? `var radiance = vec3f(0);
+  if (plane.a != 1.0) { radiance = ${sample} * (1.0 - plane.a); }` : `let radiance = ${sample};`}
   let dfg = textureSampleLevel(environment_brdf, environment_sampler, vec2<f32>(perceptual, nv), 0.0).rg;
   if (environment_info.options.z == 1.0) {
     // Finite quadrature and half-float interpolation can overshoot unit energy.
@@ -65,14 +68,14 @@ fn environment_lighting(base: vec3<f32>, normal: vec3<f32>, view: vec3<f32>, met
     let multiple = mix(multiple_dielectric, multiple_metal, metallic);
     let diffuse = max(vec3<f32>(0.0), vec3<f32>(1.0) - single_dielectric - multiple_dielectric) * (1.0 - metallic) * base;
     // Repeated bounces use cosine-weighted irradiance, not the specular mip.
-    return (radiance * single + irradiance * (multiple + diffuse)) * environment_info.options.x${planar ? " + plane.rgb * single" : ""};
+    return (radiance * single + irradiance * (multiple + diffuse)) * environment_info.options.x${planar ? " + plane.rgb * single" + visibility : ""};
   }
   let f0 = mix(${physicalSpecular ? "dielectric_f0" : "vec3<f32>(0.04)"}, base, metallic);
   let specular = f0 * dfg.x + vec3<f32>(${physicalSpecular ? "specular_f90 * " : ""}dfg.y);
   // Quadrature/interpolation can overshoot one slightly. Never subtract diffuse
   // light; leave the specular integral itself unchanged.
   let diffuse = max(vec3<f32>(0.0), vec3<f32>(1.0) - specular) * (1.0 - metallic) * base;
-  return (radiance * specular + irradiance * diffuse) * environment_info.options.x${planar ? " + plane.rgb * specular" : ""};
+  return (radiance * specular + irradiance * diffuse) * environment_info.options.x${planar ? " + plane.rgb * specular" + visibility : ""};
 }
 `;
 }

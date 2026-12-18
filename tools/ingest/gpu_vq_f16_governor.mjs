@@ -272,9 +272,9 @@ fn reproject_uv(uv: vec2f, coord: vec2i, hi: vec2i, z: f32) -> vec3f {
   return vec3f(uv-velocity,0);
 }
 
-// Return 0 to reject history, 1 for a validated bilinear footprint and
-// 2 for the complete five-sample Catmull-Rom cross. Never blend depths.
-fn history_support(uv: vec2f, projected: vec3f, z: f32) -> u32 {
+// 0 rejects history, 1 uses bilinear filtering, 2 uses the complete
+// Catmull-Rom cross and 3 returns a depth-masked color and confidence.
+fn history_support(uv: vec2f, projected: vec3f, z: f32, partial: ptr<function,vec4f>) -> u32 {
   let prev = projected.xy;
   if (!all(prev >= vec2f(0)) || !all(prev <= vec2f(1))) { return 0u; }
   if ((tp.flags & 1u) == 0u) { return 2u; }
@@ -295,6 +295,8 @@ fn history_support(uv: vec2f, projected: vec3f, z: f32) -> u32 {
   let first = origin;
   let last = first + select(vec2i(0), vec2i(1), fractional);
   var support = 2u;
+  var invalid = 0u;
+  var missing = 0.0;
   for (var y = first.y - i32(fractional.y); y <= last.y + i32(fractional.y); y++) {
     for (var x = first.x - i32(fractional.x); x <= last.x + i32(fractional.x); x++) {
       let outside = (x < first.x || x > last.x);
@@ -302,12 +304,31 @@ fn history_support(uv: vec2f, projected: vec3f, z: f32) -> u32 {
       if (outside && vertical) { continue; }
       let old = textureLoad(history_depth, clamp(vec2i(x,y),vec2i(0),extent-1), 0).x;
       if (!(old > 0.0 && abs(old - expected) <= tolerance)) {
-        if (!outside && !vertical) { return 0u; }
+        if (!outside && !vertical) {
+          let corner = vec2i(x,y) - first;
+          let w = select(1.0-fract(at), fract(at), corner != vec2i(0));
+          missing += w.x*w.y;
+          if (missing >= 0.125) { return 0u; }
+          invalid |= 1u << u32(corner.x + 2*corner.y);
+        }
         support = 1u;
       }
     }
   }
-  return support;
+  if (invalid == 0u) { return support; }
+  // Hardware bilinear sampling would mix the occluder into the surviving
+  // color. Fetch only the valid taps, using the same clamp-to-edge rule.
+  var color = vec3f(0);
+  for (var i=0u; i<4u; i++) {
+    if ((invalid & (1u << i)) != 0u) { continue; }
+    let corner = vec2i(i32(i & 1u), i32(i >> 1u));
+    let w = select(1.0-fract(at), fract(at), corner != vec2i(0));
+    if (w.x*w.y > 0.0) {
+      color += textureLoad(history_hdr,clamp(first+corner,vec2i(0),extent-1),0).rgb * (w.x*w.y);
+    }
+  }
+  *partial = vec4f(color/(1.0-missing), 1.0-smoothstep(0.0,0.125,missing));
+  return 3u;
 }
 `;
 
@@ -418,7 +439,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let projected = reproject_uv(uv, in_coord, in_max, surface_z);
   let prev_uv = projected.xy;
   let vel = uv - prev_uv;
-  let support = history_support(uv, projected, surface_z);
+  var partial = vec4f(0,0,0,1);
+  let support = history_support(uv, projected, surface_z, &partial);
   if (support == 0u) {
     textureStore(resolved_out, out_coord, vec4<f32>(cur_f32, cur_rgba.a));
     return;
@@ -444,7 +466,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let box_max = mean + sigma * gamma_h;
 
   var hist_raw: vec3h;
-  if (all(prev_uv == uv)) {
+  if (support == 3u) {
+    hist_raw = vec3h(clamp(partial.rgb, vec3f(0), vec3f(65000)));
+  } else if (all(prev_uv == uv)) {
     hist_raw = vec3h(clamp(textureLoad(history_hdr, out_coord, 0).rgb, vec3f(0), vec3f(65000)));
   } else if (support == 1u) {
     hist_raw = vec3h(clamp(textureSampleLevel(history_hdr, linear_sampler, prev_uv, 0.0).rgb, vec3f(0), vec3f(65000)));
@@ -459,7 +483,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let peak = max(hist_clamped, cur_tm);
   let scale = max(0.002h, max(peak.r, max(peak.g, peak.b)));
   let delta = abs(hist_clamped - cur_tm);
-  let reject = smoothstep(0.4h * scale, 0.8h * scale, max(delta.r, max(delta.g, delta.b)));
+  var reject = smoothstep(0.4h * scale, 0.8h * scale, max(delta.r, max(delta.g, delta.b)));
+  if (support == 3u) { reject = mix(1.0h, reject, f16(partial.a)); }
   let blended = untonemap_weight_h(mix(hist_clamped, cur_tm, mix(alpha, 1.0h, reject)));
   textureStore(resolved_out, out_coord, vec4<f32>(clamp(vec3<f32>(blended), vec3<f32>(0.0), vec3<f32>(65504.0)), cur_rgba.a));
 }

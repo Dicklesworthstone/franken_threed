@@ -1355,7 +1355,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let projected = reproject_uv(uv, in_coord, in_max, surface_z);
   let prev_uv = projected.xy;
   let vel = uv - prev_uv;
-  let support = history_support(uv, projected, surface_z);
+  var partial = vec4f(0,0,0,1);
+  let support = history_support(uv, projected, surface_z, &partial);
   if (support == 0u) {
     textureStore(resolved_out, out_coord, vec4<f32>(cur, cur_rgba.a));
     return;
@@ -1378,7 +1379,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let box_max = mean + sigma * tp.variance_gamma;
 
   var hist_raw: vec3f;
-  if (all(prev_uv == uv)) {
+  if (support == 3u) {
+    hist_raw = clamp(partial.rgb, vec3f(0), vec3f(65504));
+  } else if (all(prev_uv == uv)) {
     hist_raw = clamp(textureLoad(history_hdr, out_coord, 0).rgb, vec3f(0), vec3f(65504));
   } else if (support == 1u) {
     hist_raw = clamp(textureSampleLevel(history_hdr, linear_sampler, prev_uv, 0.0).rgb, vec3f(0), vec3f(65504));
@@ -1395,7 +1398,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let peak = max(hist_clamped, cur_tm);
   let scale = max(0.002, max(peak.r, max(peak.g, peak.b)));
   let delta = abs(hist_clamped - cur_tm);
-  let reject = smoothstep(0.4 * scale, 0.8 * scale, max(delta.r, max(delta.g, delta.b)));
+  var reject = smoothstep(0.4 * scale, 0.8 * scale, max(delta.r, max(delta.g, delta.b)));
+  if (support == 3u) { reject = mix(1.0, reject, partial.a); }
   let blended = untonemap_weight(mix(hist_clamped, cur_tm, mix(alpha, 1.0, reject)));
   textureStore(resolved_out, out_coord, vec4<f32>(clamp(blended, vec3<f32>(0.0), vec3<f32>(65504.0)), cur_rgba.a));
 }

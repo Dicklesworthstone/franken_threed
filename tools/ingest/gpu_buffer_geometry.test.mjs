@@ -30,6 +30,22 @@ function same(actual, expected) {
   assert.ok(a.slice(b.length).every(v=>v===0),'alignment tail');
 }
 
+test('mirror filtering follows resident normals including interleaved partial edits',()=>{
+  const d=geometryDevice(), g=geometry();
+  const data=new InterleavedBuffer(new Float32Array([1,0,0,1, 2,0,0,1, 3,0,0,1]),4);
+  g.setAttribute('normal',new InterleavedBufferAttribute(data,3,1));
+  const gpu=createGpuBufferGeometry(d,g);
+  const constant=()=>bufferGeometrySnapshot(gpu,d).constantNormal();
+  assert.equal(constant(),true);
+  data.array[9]=1;
+  gpu.update();
+  assert.equal(constant(),true);
+  data.addUpdateRange(9,1);data.needsUpdate=true;
+  gpu.update();
+  assert.equal(constant(),false);
+  gpu.dispose();
+});
+
 test('live program draws capture their own range and revisions while reading only uploaded vertices and indices',()=>{
   const d=geometryDevice(),g=geometry().setIndex([0,1,2]);
   const gpu=createGpuProgramGeometry(d,g,[{name:'position',location:0,locations:1,components:3,scalar:'float'}]);

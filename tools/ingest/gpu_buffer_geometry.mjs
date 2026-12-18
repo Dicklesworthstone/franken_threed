@@ -974,6 +974,26 @@ function createResidency(device, geometry, {
           const record = residentPositions();
           return record ? (record.lastUpload ?? 0) : undefined;
         },
+        // Only small rigid reflectors need this proof. CPU edits without
+        // an upload must not change the mirror's filtering requirements.
+        constantNormal: registry === states && !shared.length && shape.vertexCount <= 64 ? () => {
+          for (let i = 0; i < shape.streams.length; i++) {
+            const stream = shape.streams[i];
+            const normal = stream.attributes.find(a => a.shaderLocation === 1 && a.format === 'float32x3');
+            if (!normal) continue;
+            const resident = records.get(stream.owner);
+            if (!resident || resident.buffer !== vertexBuffers[i] || resident.shadowStale) return false;
+            const data = new Float32Array(resident.shadow.buffer), start = normal.offset / 4;
+            const length = Math.hypot(data[start], data[start+1], data[start+2]);
+            if (!(length > 0 && Number.isFinite(length))) return false;
+            for (let j = 1; j < shape.vertexCount; j++) {
+              const at = start + j * stream.stride;
+              if (data[at] !== data[start] || data[at+1] !== data[start+1] || data[at+2] !== data[start+2]) return false;
+            }
+            return true;
+          }
+          return false;
+        } : null,
         // Full rigid draws only. Project height from the referenced vertices,
         // since a tilted local box can extend far below the visible model.
         positionBounds: positions ? (upX,upY,upZ,previous) => {

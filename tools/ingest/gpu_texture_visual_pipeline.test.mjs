@@ -801,6 +801,14 @@ test('F3D-VQ2.1 regressions on live Apple Metal-3 GPU: TSR unjitter cancels +j s
         device.queue.writeTexture({texture:histTex}, history, {bytesPerRow:W*8}, [W,H]);
         const speeds = new Uint16Array(4*W*H);
         for (let i=0;i<speeds.length;i+=4) speeds[i]=f32ToF16(-.5/W);
+        // A small invalid fraction is recoverable. Changing just the
+        // rejected texel from black to bright red cannot tint the result.
+        for(const y of [13,14,15]){
+          previous[y*W+9]=2;
+          speeds[(y*W+8)*4]=f32ToF16(-(y===15 ? .125 : .0625)/W);
+          const poison=new Uint16Array([y===13 ? 0 : 100,0,0,1].map(f32ToF16));
+          device.queue.writeTexture({texture:histTex,origin:[9,y]},poison,{},[1,1]);
+        }
         speeds[(5*W+8)*4] = 0;
         speeds[(5*W+9)*4] = f32ToF16(1/W);
         device.queue.writeTexture({texture:velTex}, speeds, {bytesPerRow:W*8}, [W,H]);
@@ -830,8 +838,8 @@ test('F3D-VQ2.1 regressions on live Apple Metal-3 GPU: TSR unjitter cancels +j s
           device.queue.submit([enc.finish()]);
           await readTsr.mapAsync(GPUMapMode.READ);
           const edgePixels = new Uint16Array(readTsr.getMappedRange());
-          edge.push([9,10,11,12,5,2,3].map(y=>f16ToF32(edgePixels[y*128+8*4])));
-          alpha.push([8,9,10,11,12].map(y=>f16ToF32(edgePixels[y*128+8*4+3])));
+          edge.push([9,10,11,12,5,2,3,13,14,15].map(y=>f16ToF32(edgePixels[y*128+8*4])));
+          alpha.push([8,9,10,11,12,13,14,15].map(y=>f16ToF32(edgePixels[y*128+8*4+3])));
           readTsr.unmap();
           enc = device.createCommandEncoder();
           enc.copyTextureToBuffer({texture:nextZ}, {buffer:readTsr,bytesPerRow:256}, [W,H]);
@@ -1044,8 +1052,11 @@ test('F3D-VQ2.1 regressions on live Apple Metal-3 GPU: TSR unjitter cancels +j s
     assert.equal(r.reactive, r.resolvedX8);
     assert.equal(r.edge.length, session.features.includes('shader-f16') ? 8 : 4);
     for (const depths of r.recorded) assert.deepEqual(depths, [4,4,4,4], 'reactive and disoccluded pixels publish current depth');
-    for (const values of r.alpha) assert.deepEqual(values, Array(5).fill(.375), 'history cannot overwrite authored alpha');
-    for (const [i,[valid, exposed, outer, unoccluded, vacated, axial, wrongObject]] of r.edge.entries()) {
+    for (const values of r.alpha) assert.deepEqual(values, Array(8).fill(.375), 'history cannot overwrite authored alpha');
+    for (const [i,[valid, exposed, outer, unoccluded, vacated, axial, wrongObject, dark, red, border]] of r.edge.entries()) {
+      assert.equal(dark,red,'rejected taps must contribute no color');
+      assert.ok(valid<red && red<exposed,'partial support must reduce trust');
+      assert.equal(border,exposed,'one eighth missing rejects the entire footprint');
       if(i%2===0){
         assert.ok(axial < exposed, 'object depth recovers axial motion despite a closer neighbour');
         assert.equal(wrongObject, exposed, 'camera depth alone cannot validate a moving object');

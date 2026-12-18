@@ -1486,7 +1486,7 @@ test("fixed composed lighting shares one lens shader across light order and fram
 test("forward studio filters normal-map variance before normalization only for mapped standard materials", async () => {
   for (const forwardStudio of [true,false]) {
     const d=deviceSpy();
-    const r=await createGpuAnimationRenderer(d,{threeLights:true,visualQuality:{forwardStudio,specularAA:'kaplanyan-hill'}});
+    const r=await createGpuAnimationRenderer(d,{threeLights:true,visualQuality:{forwardStudio,specularAA:'kaplanyan-hill',horizonSpecularOcclusion:true}});
     try {
       const mesh=await r.addMesh(normalGpu(),{shading:'metallic-roughness',roughnessFactor:0.1,
         normalTexture:texture(),texCoords:uvTriangle(),normalScale:[0.8,0.5]});
@@ -1497,7 +1497,9 @@ test("forward studio filters normal-map variance before normalization only for m
         assert.match(shader,/let slope_variance = subpixel .*dot\(mapped,mapped\)/);
         assert.ok(shader.indexOf('let slope_variance') < shader.indexOf('normal = unit_vector(tangent'));
         assert.match(shader,/f3d_kaplanyan_hill_roughness\(max\(mip_roughness/);
-      } else assert.doesNotMatch(shader,/slope_variance/);
+        assert.match(shader,/fresnel \* spec \* indirect_horizon/);
+        assert.match(shader,/indirect_visibility\(horizon_geo_n, normal, view, roughness\)/);
+      } else assert.doesNotMatch(shader,/slope_variance|indirect_horizon/);
     } finally { r.dispose(); }
   }
 });

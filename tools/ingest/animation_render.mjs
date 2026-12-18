@@ -572,6 +572,16 @@ fn f3d_horizon_specular_occlusion(geo_n: vec3<f32>, n: vec3<f32>, v: vec3<f32>, 
 }
 `;
 
+export const INDIRECT_HORIZON_WGSL = /* wgsl */ `
+// A mapped reflection can point into the surface. Broader lobes still
+// see part of the sky. Preserve unperturbed and degenerate directions.
+fn indirect_visibility(geo:vec3f,n:vec3f,v:vec3f,rough:f32) -> f32 {
+  if (dot(n,n)==0.0 || all(n==geo)) { return 1.0; }
+  let width = mix(0.14, 0.65, saturate(rough*rough));
+  return smoothstep(-width, 0.0, dot(reflect(-v,n),geo));
+}
+`;
+
 /**
  * Pure JS reference evaluator for EON (Portsmouth et al. 2025) rough diffuse BRDF
  * (matches `EON_DIFFUSE_WGSL` bit-for-bit in f32).
@@ -1202,7 +1212,10 @@ function surfaceShader(
   const surface = lit && studio && visualQuality.surfaceLight;
   const roomLighting = surface?.singlePlane ? null : surface;
   const planeLighting = surface?.singlePlane && sourcePhysical;
-  const environmentCode = environmentReceiver?.environmentLightingWgsl(textured ? 2 : 1, sourcePhysical, planeLighting) ?? "";
+  const indirectHorizon = studio && useHorizonSpec;
+  const horizonArg = indirectHorizon ? ", indirect_horizon" : "";
+  const horizonFactor = indirectHorizon ? " * indirect_horizon" : "";
+  const environmentCode = environmentReceiver?.environmentLightingWgsl(textured ? 2 : 1, sourcePhysical, planeLighting, indirectHorizon) ?? "";
   // A shared panorama arrives through the room's windows. Sampling the
   // full sphere again here would light closed walls from the outside.
   const environmentGate = mrtDeferredEligible ? "!defer_indirect" :
@@ -1303,7 +1316,8 @@ function surfaceShader(
   const lighting = lit
     ? /* wgsl */ `
 struct Light { vector: vec4<f32>, radiance: vec4<f32>, direction: vec4<f32>, cone: vec4<f32> }
-${roomLighting || planeLighting ? surface.fragment(textured ? 2 : 1) : ""}
+${indirectHorizon ? INDIRECT_HORIZON_WGSL : ""}
+${roomLighting || planeLighting ? surface.fragment(textured ? 2 : 1, indirectHorizon) : ""}
 ${studio ? fixtureWgsl(roomLighting) : ""}
 ${deriveFinish ? SURFACE_FINISH_WGSL : ""}
 ${solidFinish ? SOLID_FINISH_WGSL : ""}
@@ -1332,12 +1346,16 @@ ${matcap ? "" : `fn illuminate(base: vec3<f32>, position: vec3<f32>, normal: vec
   let nv = max(dot(normal, view), 0.0);${threeLights || useMultiScatterDirect ? `
   let dfg = f3d_dfg(roughness, clamp(dot(normal, view), 0.0, 1.0));
   let dfg_ess = dfg.x + dfg.y;` : ""}
+  ${indirectHorizon ? `var indirect_horizon = 1.0;
+  if (draw_info.options.z == 2.0 && draw_info.options.y <= 0.0${sourceCoat ? " && !specular_lobe" : ""}) {
+    indirect_horizon = indirect_visibility(horizon_geo_n, normal, view, roughness);
+  }` : ""}
   ${planeLighting ? `var plane = vec4f(0);
   if (draw_info.world_from_local[0].w == 0.0 && draw_info.options.z == 2.0) {
     plane = plane_reflection(position, roughness);
   }` : ""}
   var result = emission${exterior ? " * shade_transmission" : ""};${environmentCode ? `
-  ${environmentGate ? "if (" + environmentGate + ") { " : ""}result += environment_lighting(base, normal, view, metallic, roughness, draw_info.options.z == 2.0${sourcePhysical ? ", specular_color, specular_f90" : ""}${planeLighting ? ", plane" : ""})${ambientOcclusion ? " * occlusion" : ""};${environmentGate ? " }" : ""}` : ""}
+  ${environmentGate ? "if (" + environmentGate + ") { " : ""}result += environment_lighting(base, normal, view, metallic, roughness, draw_info.options.z == 2.0${sourcePhysical ? ", specular_color, specular_f90" : ""}${planeLighting ? ", plane" : ""}${horizonArg})${ambientOcclusion ? " * occlusion" : ""};${environmentGate ? " }" : ""}` : ""}
   ${shadowedKey ? "var studio_key = vec3f(1.0);" : ""}
   ${lensLighting ? `
   // One direct light, optionally accompanied by ambient illumination.
@@ -1612,7 +1630,7 @@ ${matcap ? "" : `fn illuminate(base: vec3<f32>, position: vec3<f32>, normal: vec
     let r = ${phong ? "sqrt(2.0 / (2.0 + max(roughness, 0.0)))" : "select(0.8, roughness, draw_info.options.z == 2.0)"};
     let indirect_base = base${ambientOcclusion ? " * occlusion" : ""};
     let scatter = select(0.0,length(lighting.camera.xyz-position),lighting.camera.w <= 0.0);
-    let transported = emission + surface_light(i32(draw_info.world_from_local[0].w), position, normal, view, indirect_base, m, r, f0, result - emission, scatter);
+    let transported = emission + surface_light(i32(draw_info.world_from_local[0].w), position, normal, view, indirect_base, m, r, f0, result - emission, scatter${horizonArg});
     if (room.state.w >= 1.0) { return transported; }
     result = mix(result, transported, room.state.w);
   }` : ""}
@@ -1691,9 +1709,9 @@ ${matcap ? "" : `fn illuminate(base: vec3<f32>, position: vec3<f32>, normal: vec
     let spec = (cards + room_light) * mix(0.48,1.0,m) + vec3f(9.6,6.2,4.3)*window_light.x +
       vec3f(7.6,8.7,10.0)*window_light.y + edge*edge*(vec3f(0.28,0.54,0.82)*rim + vec3f(0.8,0.59,0.35)*key);`}
     ${environmentCode ? "" : `result = emission + (result - emission) * mix(vec3f(1.0), vec3f(0.24, 0.27, 0.36), strength);`}
-    result += strength * (base * (1.0 - m) * fill + fresnel * spec${planeLighting && !environmentCode ? " * (1.0 - plane.a)" : ""})${ambientOcclusion ? " * occlusion" : ""};
+    result += strength * (base * (1.0 - m) * fill + fresnel * spec${horizonFactor}${planeLighting && !environmentCode ? " * (1.0 - plane.a)" : ""})${ambientOcclusion ? " * occlusion" : ""};
   }` : ""}
-  ${planeLighting && !environmentCode ? `result += plane.rgb * (mix(specular_color, base, metallic) * dfg.x + vec3f(specular_f90 * dfg.y))${ambientOcclusion ? " * occlusion" : ""};` : ""}
+  ${planeLighting && !environmentCode ? `result += plane.rgb * (mix(specular_color, base, metallic) * dfg.x + vec3f(specular_f90 * dfg.y))${horizonFactor}${ambientOcclusion ? " * occlusion" : ""};` : ""}
   ${shadowCatcher && shadowedKey && !csm3Shadow && phong && !mapMask && !colorWidth && !environmentCode ? `
   // A matte shadow catcher can have no depth in the final image. Shape
   // its light here using the directional projection, before scene fog.
@@ -4164,6 +4182,11 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
         aoBuffer: vertexAo ? surfaceBuffer : null,
         textureGroup,
         panel,
+        // Only this rigid variant can bound the filtered roughness by
+        // the draw factor. Solid grain starts just above 0.055.
+        plainPlane: surfaceLight?.singlePlane && mode === 2 && mutable && !flat && !coated &&
+          !instances && !mapMask && topology === "triangles",
+        planeGrain: !(geometryColors && mutable?.channels.colorSize),
         lit,
         mode,
         metallic,
@@ -4779,6 +4802,13 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
         command.indexFormat = geometry ? geometry.indexFormat : record.indexFormat;
         const reflected = (determinant < 0) !== (!record.doubleSided && input.flipShadowSide === true);
         command.pipeline = record.pipelines[lightingOffset + Number(reflected)];
+        if (surfaceLight?.singlePlane && staged[offset + 35] === 0 && record.mode === 2 && count) {
+          const r = staged[offset + 63];
+          const grain = record.planeGrain && r > 0.055 && staged[offset + 21] <= 0 &&
+            !staged[offset + 60] && !staged[offset + 61] && !staged[offset + 62];
+          surfaceLight.planeRoughness(record.plainPlane && !grain && geometry?.constantNormal?.()
+            ? Math.max(0.0525, r) : 1);
+        }
         surfaceLight?.collect?.(command, input.source?.object, geometry, world, rgba, instances);
         // The room and reflection collectors above need the whole source.
         // Use this pass's actual f32 clip matrix (including jitter and Z

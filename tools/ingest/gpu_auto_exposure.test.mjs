@@ -142,10 +142,14 @@ test('contact sectors have uniform local azimuth and occlusion preserves the vis
         let lit=sky_diffuse(vec3f(0.5),vec3f(0.75),vec3f(sun),&beam);
         let rgb=contact_visibility(lit,beam,vec3f(f32(id.x)/11.0));
         result[id.y*12+id.x]=vec4f(local,rgb.x);
+        let level=f3d_bounce_level(vec3f(sun));
+        let donor=vec3f(0.2,0.1,-0.1);
+        result[36+id.y*12+id.x]=vec4f(f3d_contact_return(donor,level),
+          f3d_contact_return(vec3f(0,0,65504),level).b);
       }`;
     const run=await session.runGpuScript(`async({device:d},code)=>{
       const pipe=await d.createComputePipelineAsync({layout:'auto',compute:{module:d.createShaderModule({code}),entryPoint:'probe'}});
-      const size=36*16,b=d.createBuffer({size,usage:132}),r=d.createBuffer({size,usage:9});
+      const size=72*16,b=d.createBuffer({size,usage:132}),r=d.createBuffer({size,usage:9});
       const enc=d.createCommandEncoder(),pass=enc.beginComputePass();
       pass.setPipeline(pipe);pass.setBindGroup(0,d.createBindGroup({layout:pipe.getBindGroupLayout(0),entries:[{binding:12,resource:{buffer:b}}]}));
       pass.dispatchWorkgroups(1,3);pass.end();enc.copyBufferToBuffer(b,0,r,0,size);d.queue.submit([enc.finish()]);
@@ -154,6 +158,12 @@ test('contact sectors have uniform local azimuth and occlusion preserves the vis
     }`,shader);
     assert.equal(run.ok,true,run.thrown);assert.deepEqual(run.gpuErrors,[]);
     const v=run.result;
+    assert.ok(v[144]>v[192] && v[192]>v[240] && v[240]>0);
+    for(let i=144;i<288;i+=4){
+      assert.equal(v[i],2*v[i+1]);
+      assert.equal(v[i+2],0);
+      assert.ok(v[i+3]<=1 && v[i+3]>.9);
+    }
     for(let i=0;i<36;i++){
       const at=i*4,next=at+(i%12===11?-44:4);
       const dot=v[at]*v[next]+v[at+1]*v[next+1]+v[at+2]*v[next+2];

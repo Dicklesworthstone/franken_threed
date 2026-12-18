@@ -827,6 +827,26 @@ fn sun_steps(a:vec2f,s:vec2f)->vec2i {
   let exit=select(max(lo*inv,hi*inv),vec2f(16),flat);
   return vec2i(i32(floor(max(0.0,max(entry.x,entry.y)))),i32(ceil(min(16.0,min(exit.x,exit.y)))));
 }
+const air_density=vec3f(0.035,0.039,0.045);
+// The march runs from the receiver towards the eye. The depth stored
+// in a sun column runs opposite to q.z. Locate the lit interval's center
+// in view distance even if the ray crosses the column in reverse.
+fn air_segment(interval:vec2f,step_z:f32,center:f32,stride:f32)->vec4f {
+  var width=1.0;
+  var distance=center;
+  if(step_z==0.0){
+    if(interval.x>0.0 || interval.y<0.0 || interval.x>=interval.y){return vec4f(0);}
+  }else{
+    let edge=clamp(interval/abs(step_z),vec2f(-0.5),vec2f(0.5));
+    width=edge.y-edge.x;
+    if(width<=0.0){return vec4f(0);}
+    distance+=sign(step_z)*(edge.x+edge.y)*0.5*stride;
+  }
+  // The clipped box diagonal is below one span, so optical depth is
+  // below 0.045. The quadratic transmittance error is below 0.000016.
+  let tau=air_density*distance;
+  return vec4f(1.0-tau*(1.0-0.5*tau),1.0)*width;
+}
 fn sun_integral(x:vec3f, eye:vec4f, pixel:vec2f) -> vec4f {
   if(room.sunlight.w<=0.0 || eye.w>0.0){return vec4f(0);}
   if(room.optics.x>0.0){
@@ -855,8 +875,7 @@ fn sun_integral(x:vec3f, eye:vec4f, pixel:vec2f) -> vec4f {
   // Integrate the overlap of a step and the illuminated depth interval.
   // Only jitter the lateral lookup. Moving the step ends as well would
   // leave gaps at the eye and sample behind the visible surface.
-  let dz=max(abs(stepRay.z),1e-6);
-  let invDz=1.0/dz;
+  let stride=path/16.0;
   var fog=vec3f(0);
   var litSteps=0.0;
   for(var k=steps.x;k<steps.y;k++){
@@ -866,10 +885,12 @@ fn sun_integral(x:vec3f, eye:vec4f, pixel:vec2f) -> vec4f {
     let c=room.columns[ij.y*${SUN_GRID}u+ij.x];
     let z=unpack2x16float(c.y);
     let d=1.0-q.z;
-    var weight=saturate((min(0.5*dz,z.y-d)-max(-0.5*dz,z.x-d))*invDz);
-    if(weight>0.0){weight*=prop_visibility(uv,d);}
-    fog+=unpack4x8unorm(c.x).rgb*weight;
-    litSteps+=weight;
+    let segment=air_segment(z-d,stepRay.z,(15.5-f32(k))*stride,stride);
+    if(segment.w>0.0){
+      let visibility=prop_visibility(uv,d);
+      fog+=unpack4x8unorm(c.x).rgb*segment.rgb*visibility;
+      litSteps+=segment.w*visibility;
+    }
   }
   // A broad air component and a Henyey-Greenstein forward lobe. Haze
   // should peak near the light, not across an entire bank of windows.
@@ -888,8 +909,10 @@ fn sun_filter(x:vec3f,eye:vec4f,pixel:vec2f) -> vec4f {
 }
 fn sun_air(color:vec3f,s:vec4f) -> vec3f {
   if(s.w<=0.0){return color;}
-  let transmission=exp(-s.w*vec3f(0.035,0.039,0.045));
-  return color*transmission+(1.0-transmission)*(room.sky.rgb*0.012+room.sunlight.rgb*s.rgb/s.w);
+  let transmission=exp(-s.w*air_density);
+  // Sunlight already includes eye-path extinction. Keep the original
+  // illuminated length for sky haze and attenuation of the receiver.
+  return color*transmission+(1.0-transmission)*room.sky.rgb*0.012+room.sunlight.rgb*air_density*s.rgb;
 }
 `;
 
@@ -1584,7 +1607,7 @@ fn pool_view(rgb:vec3f,eye:vec4f,x:vec3f,pixel:vec2f) -> vec3f {
 }
 `;
 
-function fragment(group,profile) {
+function fragment(group,profile,horizon) {
   const {glossy:mirror,glazing,water,propShadows:shadows,volume,singlePlane}=profile;
   const opaque=[water&&"!waterFace",glazing&&"pane_opacity>=1.0"].filter(Boolean).join(" && ");
   const header = /* wgsl */ `
@@ -2039,9 +2062,12 @@ fn box_finish(id:i32,x:vec3f,n:vec3f) -> vec3f {
   return normalize(n+0.92*(p.u.xyz*tilt.x+p.v.xyz*tilt.y));
 }
 ${glazing?"var<private> pane_opacity:f32;":""}
-fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f0:vec3f,lit:vec3f,depth:f32) -> vec3f {
+fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f0:vec3f,lit:vec3f,depth:f32${horizon?",horizon:f32":""}) -> vec3f {
   let origin=x+n*room.state.z;
-  var indirect:vec3f;
+  // A fully metallic prop has no substrate. Its broad reflection comes
+  // entirely from rough_reflection, even at the matte cutoff.
+  let needsDiffuse=id>=0 || metal!=1.0;
+  var indirect=vec3f(0);
   var glossyCorrection=vec3f(0);
   var relief=vec3f(0);
   var finish=rough;
@@ -2051,7 +2077,7 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
   ${water?"var waterFace=false; var reflectedPath=1e8; var sparkleN=n; var subpixel=0.0; var froth=0.0; var film=0.0;":""}
   var contact=1.0;
   if(id<0){
-    indirect=grid_light(origin,n,v,rough);
+    if(needsDiffuse){indirect=grid_light(origin,n,v,rough);}
   }else{
     var face=id;
     var best=-1.0;
@@ -2227,8 +2253,8 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
       }else`:""}{planar.a=min(1.0,planar.a*2.0);}
     }`:""}
   }
-  ${water?`if(!waterFace){indirect+=pool_return(x,n)*0.31830989;}`:""}
-  ${volume?`${opaque?`if(${opaque})`:""}{
+  ${water?`if(needsDiffuse && !waterFace){indirect+=pool_return(x,n)*0.31830989;}`:""}
+  ${volume?`if(needsDiffuse${opaque?" && "+opaque:""}){
     let nearbyLight=local_diffuse(x,n,indirect);
     relief*=nearbyLight/max(indirect,vec3f(1e-7));
     indirect=nearbyLight;
@@ -2250,7 +2276,10 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
   var glint=vec3f(0);
   var reflection:ReflectionHit;
   var cone=max(finish*finish,2.0*normal_spread);
-  if(blur<1.0 || (room.sky.w>=2.0 && finish<0.68)){
+  // Coverage masks both the sharp room image and the emitter glint.
+  // Underwater reflection still needs the distance to the traced panel.
+  let covered=planar.w==1.0${water?" && !waterFace":""};
+  if(!covered && (blur<1.0 || (room.sky.w>=2.0 && finish<0.68))){
     // Intersect the reflected view ray with the same world-space surfaces
     // used by the baker. The reflected point can be behind the camera.
     ${water?`if(waterFace){
@@ -2264,7 +2293,9 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
     // into probe lighting. Split its energy over the same crossfade.
     glint=reflection.light.rgb*(reflection.light.w*(1.0-planar.w)*(1.0-smoothstep(0.42,0.68,finish)));
   }
-  if(blur<1.0){
+  if(covered){
+    reflected=planar.rgb;
+  }else if(blur<1.0){
     let h=reflection.hit;
     var extent=vec2f(0);
     if(h.id>=0){extent=panel_cone(room.panels[h.id],d,h.t,cone);}
@@ -2430,7 +2461,7 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
     }
   }`:""}
   let roughVisibility=max(smoothstep(0.1,0.5,finish),-n.y);
-  rgb+=F*reflected*mix(1.0,visibility.y,roughVisibility);
+  rgb+=F*reflected*mix(1.0,visibility.y,roughVisibility)${horizon?"*select(1.0,horizon,id<0 || room.panels[id].color.w==0.0)":""};
   return rgb*contact+beam(x,v,depth);
 }
 `;
@@ -2731,6 +2762,10 @@ function createPropViews(device,layoutCode,baseBytes,profile) {
   let lastCount=0, draws=0, frames=0, vertices=0, changed=true;
   const mipBytes=singlePlane?8*((size/2)**2+(size/4)**2+(size/8)**2):0;
   const levels=[];
+  let filtered=0, maxRoughness=null;
+  function planeRoughness(rough){
+    maxRoughness=Math.max(maxRoughness??0,rough);
+  }
   let soften;
   function dropCache(){
     fixedVolume?.destroy();
@@ -2813,6 +2848,7 @@ function createPropViews(device,layoutCode,baseBytes,profile) {
   const footprintOf=mirrorFootprint(),rect=new Float64Array(4),crop=new Int32Array(4);
   let planes,bufferPanels,initialIndex,cropped=false;
   function begin(eye,index,sun,receivers,panels) {
+    maxRoughness=null;
     planes=receivers;bufferPanels=panels;
     wetDraws=kept=0;
     words.set(eye??[0,0,0]);
@@ -3019,11 +3055,28 @@ function createPropViews(device,layoutCode,baseBytes,profile) {
     }
     if(refresh){
       draw(encoder,buffer,'mirror');
-      for(const {view,group} of levels){
-        const pass=encoder.beginRenderPass({label:'F3D mirror filter',colorAttachments:[{view,loadOp:'clear',storeOp:'store'}]});
-        pass.setPipeline(soften);pass.setBindGroup(0,group);pass.draw(3);pass.end();
-      }
+      filtered=0;
       frames++;
+    }
+    if(singlePlane && words[3]>0 && filtered<levels.length){
+      // Match plane_reflection's trilinear footprint, allowing for f32
+      // rounding. Missing or varying material bounds need the full chain.
+      const needed=maxRoughness===null ? levels.length : Math.min(levels.length,
+        Math.ceil(Math.log2(1+maxRoughness**2*size*0.22/Math.sqrt(3))+1e-4));
+      let x=crop[0],y=crop[1],right=x+crop[2],bottom=y+crop[3];
+      for(let i=0;filtered<needed;i++){
+        // Output j touches [2j-2,2j+3]. Clear the full attachment so a
+        // smaller crop cannot expose stale reflections from a previous view.
+        const dim=size>>(i+1);
+        x=Math.max(0,Math.floor((x-2)/2));y=Math.max(0,Math.floor((y-2)/2));
+        right=Math.min(dim,Math.ceil((right+2)/2));bottom=Math.min(dim,Math.ceil((bottom+2)/2));
+        if(i<filtered)continue;
+        const {view,group}=levels[i];
+        const pass=encoder.beginRenderPass({label:'F3D mirror filter',colorAttachments:[{view,loadOp:'clear',storeOp:'store'}]});
+        if(cropped)pass.setScissorRect(x,y,right-x,bottom-y);
+        pass.setPipeline(soften);pass.setBindGroup(0,group);pass.draw(3);pass.end();
+        filtered=i+1;
+      }
     }
     const captureWet=complete && wetDraws>0;
     if(captureWet && (refreshWet || !lastWet)){draw(encoder,buffer,'wet');wetFrames++;}
@@ -3076,7 +3129,7 @@ function createPropViews(device,layoutCode,baseBytes,profile) {
     }
     pass.end();
   }
-  return {begin,collect,encode,allocate,dropCache,get cacheBytes(){return fixedVolume?volumeBytes:0;},
+  return {begin,collect,encode,allocate,dropCache,planeRoughness,get cacheBytes(){return fixedVolume?volumeBytes:0;},
     bytes:mipBytes+size*size*((glossy?12:0)+(shadows?8:0)+(water?8:0))+(volume?2*volumeBytes+(glossy?0:vx*vz*4):0)+(supportOffset?CONTACT*CONTACT*2:0),
     get stats(){return {frames,draws,vertices,size,shadowFrames,fixedFrames,shadowDraws,shadowVertices,supportFrames,
       ...(volume?{volumeFrames,volumeDraws,volumeVertices,volumeReuses}:{}),...(water?{wetFrames,wetDraws}:{})};}};
@@ -4824,10 +4877,11 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
     // Keep the shader route stable as roughness changes. The chart ID
     // and the virtual view control whether this frame receives a hit.
     planeReceiver:singlePlane?isRoomPanel:null,
+    planeRoughness:singlePlane?mirror.planeRoughness:null,
     get panelLighting(){return hasEmission && panelWeight===1;},
     tiled:o=>ids.has(o) && previous[32+32*ids.get(o)+15]>=2,
     tileGrid:o=>ids.has(o)?previous[32+32*ids.get(o)+15]:0,
-    fragment:group=>layoutCode+fragment(group,profile), chart:object=>ids.get(object)??-1,
+    fragment:(group,horizon=false)=>layoutCode+fragment(group,profile,horizon), chart:object=>ids.get(object)??-1,
     acceptsHidden:mirror?o=>count>0 && !ids.has(o) && isRoomProp(o) && (!singlePlane || o.material.colorWrite!==false):null,
     get patches(){return patchCount?patches:null;},
     collect,

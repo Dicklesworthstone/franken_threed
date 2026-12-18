@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
+import {createGpuAnimationRenderer,INDIRECT_HORIZON_WGSL} from './animation_render.mjs';
+import {environmentLightingWgsl} from './animation_environment_receiver.mjs';
 import {createSurfaceLight,createFixtureCapture,createStudioFootprint,selectFixtures,isRoomProp,roomCandidate} from './gpu_surface_light.mjs';
 import {createThreePassInstances} from './three_pass_instances.mjs';
 import {createGpuBufferGeometry,createGpuInstanceAttributes,bufferGeometrySnapshot,instanceAttributesSnapshot,
@@ -239,7 +241,7 @@ function roomCommands(){
   const device=geometryDevice(),calls=[],scissors=[];
   const pipeline=({compute})=>({entry:compute?.entryPoint,getBindGroupLayout(){}});
   Object.assign(device,{createComputePipeline:pipeline,createRenderPipeline:pipeline,
-    createTexture:()=>({createView:()=>({})}),createSampler:()=>({})});
+    createTexture:()=>({createView:()=>({}),destroy(){}}),createSampler:()=>({})});
   const encoder={beginComputePass:()=>({setPipeline(p){calls.push(p.entry);},setBindGroup(){},dispatchWorkgroups(){},end(){}}),
     beginRenderPass({label}){
       calls.push(label);
@@ -247,6 +249,44 @@ function roomCommands(){
     }};
   return {device,calls,scissors,encoder};
 }
+
+test('the forward draw bounds polish only for uniform uploaded normals without procedural grain',async t=>{
+  const {device}=roomCommands(),{floor}=interior(THREE);
+  const prop=new THREE.Mesh(new THREE.SphereGeometry(),new THREE.MeshStandardMaterial());
+  const surfaceLight=createSurfaceLight(device,{singlePlane:true});
+  const renderer=await createGpuAnimationRenderer(device,{threeLights:true,
+    visualQuality:{forwardStudio:true,surfaceLight,specularAA:'kaplanyan-hill'}});
+  t.after(()=>renderer.dispose());
+  const draws=[];
+  let floorGpu;
+  for(const object of [floor,prop]){
+    const gpu=createGpuBufferGeometry(device,object.geometry);
+    if(object===floor)floorGpu=gpu;
+    t.after(()=>gpu.dispose());
+    const mesh=await renderer.addMesh(gpu,{shading:'metallic-roughness',vertexColors:false});
+    draws.push({mesh,source:{object},worldMatrix:object.matrixWorld.elements});
+  }
+  const camera=new THREE.PerspectiveCamera(60,1,.1,80);
+  function filters(x,roughness){
+    camera.position.set(x,2,5);camera.lookAt(0,0,0);camera.updateMatrixWorld();
+    const viewProjection=new THREE.Matrix4().multiplyMatrices(camera.projectionMatrix,camera.matrixWorldInverse).elements;
+    const cameraPosition=camera.position.toArray();
+    surfaceLight.update([floor],[],cameraPosition);
+    draws[0].roughnessFactor=roughness;
+    device.passes.length=0;
+    renderer.render({draws,colorView:{},depthView:{},viewProjection,
+      lighting:{cameraPosition,viewMatrix:camera.matrixWorldInverse.elements,lights:[]}});
+    return device.passes.filter(p=>p.desc.label==='F3D mirror filter').length;
+  }
+  assert.equal(filters(0,.04),1);
+  assert.equal(filters(0,.1),2,'the same capture needs the other levels for grain');
+  floor.geometry.attributes.normal.setX(0,1);
+  floorGpu.update();
+  assert.equal(filters(.1,.04),1,'pending edits do not affect the GPU');
+  floor.geometry.attributes.normal.needsUpdate=true;
+  floorGpu.update();
+  assert.equal(filters(.2,.04),3,'new normal variation can broaden the lobe');
+});
 
 test('turning away drops the mirror and three filters, re-entry refreshes the visible floor',()=>{
   const {device,calls,scissors,encoder}=roomCommands();
@@ -260,11 +300,12 @@ test('turning away drops the mirror and three filters, re-entry refreshes the vi
   camera.coordinateSystem=THREE.WebGPUCoordinateSystem;camera.updateProjectionMatrix();
   const vertex={};
   camera.position.set(0,2,5);
-  function view(owner,panels,angle){
+  function view(owner,panels,angle,...roughness){
     camera.lookAt(0,2+5*Math.tan(angle*Math.PI/180),0);camera.updateMatrixWorld();
     const vp=new THREE.Matrix4().multiplyMatrices(camera.projectionMatrix,camera.matrixWorldInverse);
     calls.length=0;
     owner.update(panels,[],camera.position.toArray());
+    for(const r of roughness)owner.planeRoughness(r);
     owner.collect({count:3,first:0,vertexBuffers:[vertex]},prop,layout,prop.matrixWorld.elements,[1,1,1,1]);
     owner.encode(encoder,vp.elements);
     return calls.filter(c=>c.startsWith('F3D')).length;
@@ -272,8 +313,19 @@ test('turning away drops the mirror and three filters, re-entry refreshes the vi
   const solo=createSurfaceLight(device,{singlePlane:true});
   solo.allocate(x=>x);
   for(let angle=-27;angle<=32;angle++)assert.equal(view(solo,[floor],angle),angle<=14?4:0);
-  assert.equal(scissors.length,42);
-  assert.ok(scissors.at(-1)[3]<100);
+  assert.equal(scissors.length,42*4);
+  assert.ok(scissors.at(-4)[3]<100);
+  for(let i=0;i<scissors.length;i++)if(i%4){
+    const dim=512>>(i%4),[x,y,w,h]=scissors[i-1];
+    const a=Math.max(0,Math.floor(x/2)-1),b=Math.max(0,Math.floor(y/2)-1);
+    assert.deepEqual(scissors[i],[a,b,Math.min(dim,Math.ceil((x+w)/2)+1)-a,Math.min(dim,Math.ceil((y+h)/2)+1)-b]);
+  }
+  assert.equal(view(solo,[floor],-25,.1),2);
+  assert.equal(view(solo,[floor],-25,.16,.1),1,'only the newly reachable level');
+  assert.equal(view(solo,[floor],-25,.1,.25),1);
+  assert.equal(view(solo,[floor],-25,.1),0);
+  assert.equal(view(solo,[floor],-24,.16),3);
+  assert.equal(view(solo,[floor],-24),1,'unknown receiver needs every level');
   assert.equal(view(solo,[floor],-27),4);
   assert.equal(view(solo,[floor],-27),0);
   camera.far=2;camera.updateProjectionMatrix();
@@ -1192,8 +1244,9 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       const lit=await sample(), settled=owner.diagnostics;
       frame([0.00001,1,2]);
       const moved=owner.diagnostics;
-      const sampleModule=device.createShaderModule({code:owner.fragment(0)+\`
-        @group(0) @binding(0) var<storage,read_write> result:array<vec4f,2>;
+      const sampleModule=device.createShaderModule({code:owner.fragment(0,true)+
+        ${JSON.stringify(INDIRECT_HORIZON_WGSL+environmentLightingWgsl(1,true,true,true))}+\`
+        @group(0) @binding(0) var<storage,read_write> result:array<vec4f,7>;
         @compute @workgroup_size(1) fn sample_room(){
           let c=room.charts[0];
           result[0]=vec4f(cached_light(c.x*(c.y/2u)+c.x/2u),1);
@@ -1202,16 +1255,27 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
             let t=probe_coord(x);
             result[1][i]=probe_fraction(x,t,probe_index(t)).z;
           }
+          result[2]=air_segment(vec2f(0,0.8),1,0.75,0.05);
+          result[3]=air_segment(vec2f(0,0.8),-1,0.75,0.05);
+          result[4]=vec4f(air_segment(vec2f(-1,1),0,0.05,0.05).r,
+            air_segment(vec2f(-1,1),0,0.95,0.05).r,
+            air_segment(vec2f(0.1,0.2),0,0.05,0.05).w,air_segment(vec2f(-1,-0.6),1,0.05,0.05).w);
+          let n=vec3f(0,0,1);
+          let tilt=normalize(vec3f(1.2,0,1));
+          result[5]=vec4f(indirect_visibility(n,n,n,0),indirect_visibility(-n,-n,-n,0),
+            indirect_visibility(n,vec3f(0),n,0),indirect_visibility(vec3f(0),tilt,n,0));
+          result[6]=vec4f(indirect_visibility(n,tilt,n,0),indirect_visibility(n,tilt,n,1),
+            indirect_visibility(-n,-tilt,-n,0),indirect_visibility(-n,-tilt,-n,1));
         }\`});
       const samplePipe=device.createComputePipeline({layout:'auto',compute:{module:sampleModule,entryPoint:'sample_room'}});
-      const output=device.createBuffer({size:32,usage:GPUBufferUsage.COPY_SRC|GPUBufferUsage.STORAGE});
-      const staging=device.createBuffer({size:32,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
+      const output=device.createBuffer({size:112,usage:GPUBufferUsage.COPY_SRC|GPUBufferUsage.STORAGE});
+      const staging=device.createBuffer({size:112,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
       const selection=device.createBindGroup({layout:samplePipe.getBindGroupLayout(0),entries:[
         {binding:0,resource:{buffer:output}},{binding:12,resource:{buffer}}]});
       async function response(){
         const enc=device.createCommandEncoder(),pass=enc.beginComputePass();
         pass.setPipeline(samplePipe);pass.setBindGroup(0,selection);pass.dispatchWorkgroups(1);pass.end();
-        enc.copyBufferToBuffer(output,0,staging,0,32);device.queue.submit([enc.finish()]);
+        enc.copyBufferToBuffer(output,0,staging,0,112);device.queue.submit([enc.finish()]);
         await staging.mapAsync(GPUMapMode.READ);
         const values=[...new Float32Array(staging.getMappedRange())];
         staging.unmap();return values;
@@ -2277,6 +2341,18 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
     const {lit,off,blocked,settled,moved,turn,edit}=result;
     assert.deepEqual(result.uncapturedErrors,[]);
     assert.deepEqual(result.splits[0],[0,1]);
+    const segments=result.gains[0];
+    assert.equal(segments[11],.5);assert.equal(segments[15],.5);
+    for(const [i,density] of [.035,.039,.045].entries()){
+      assert.ok(Math.abs(segments[8+i]-.5*Math.exp(-density*.7625))<1e-5);
+      assert.ok(Math.abs(segments[12+i]-.5*Math.exp(-density*.7375))<1e-5);
+    }
+    assert.ok(segments[16]>segments[17] && segments[17]>0);
+    assert.deepEqual(segments.slice(18,20),[0,0]);
+    assert.deepEqual(segments.slice(20,24),[1,1,1,1]);
+    assert.equal(segments[24],0);
+    assert.ok(segments[25]>0 && segments[25]<1);
+    assert.deepEqual(segments.slice(24,26),segments.slice(26));
     for(const pair of result.splits.slice(1))assert.ok(pair[0]>0.45 && pair[1]<0.55 && pair[0]<pair[1]);
     for(let i=0;i<3;i++){
       const [original,sunOnly,both]=result.gains.map(g=>g[i]);

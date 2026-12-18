@@ -461,8 +461,19 @@ fn f3d_contact_basis(ray:vec2f) -> mat2x2f {
   let radial=ray/(1.0+sqrt(1.0+dot(ray,ray)));
   return mat2x2f(vec2f(1,0)+radial*ray.x,vec2f(0,1)+radial*ray.y);
 }
+fn f3d_bounce_level(rgb:vec3f) -> f32 {
+  return dot(max(rgb,vec3f(0)),vec3f(0.2126,0.7152,0.0722));
+}
+fn f3d_contact_return(donor:vec3f,receiver_level:f32) -> vec3f {
+  // Screen radiance is a proxy for incident light. A dim neighbour has
+  // less influence on a bright receiver. A common divisor keeps the hue
+  // and bounds even a saturated HDR emitter to one return per channel.
+  let light=max(donor,vec3f(0));
+  let peak=max(light.r,max(light.g,light.b));
+  return light/max(peak,0.10+0.20*receiver_level+mix(peak,f3d_bounce_level(light),0.25));
+}
 fn f3d_gather(zbuf:${depthType},image:texture_2d<f32>,contact:vec2f,lens:vec3f,
-              p:vec2i,z:f32,view_normal:ptr<function,vec3f>) -> vec3f {
+              p:vec2i,z:f32,receiver:vec3f,view_normal:ptr<function,vec3f>) -> vec3f {
   let extent=vec2i(textureDimensions(zbuf));
   let h=f32(extent.y);
   let focal=h*abs(contact.x);
@@ -489,6 +500,7 @@ fn f3d_gather(zbuf:${depthType},image:texture_2d<f32>,contact:vec2f,lens:vec3f,
   let angle=f32((p.x & 1)+2*(p.y & 1))*1.57079633+${composition ? "0.31" : "0.68"}*j;
   var dir=vec2f(cos(angle),sin(angle));
   let basis=f3d_contact_basis(ray);
+  let level=f3d_bounce_level(receiver);
   var blocked=0.0;
   var returned=vec3f(0);
   for(var i=0u;i<12u;i++){
@@ -511,9 +523,7 @@ fn f3d_gather(zbuf:${depthType},image:texture_2d<f32>,contact:vec2f,lens:vec3f,
     if(weight>0.0){
       let donor=textureLoad(image,q,0);
       if(donor.a<0.999){continue;}
-      let radiance=max(vec3f(0),donor.rgb);
-      let peak=max(radiance.r,max(radiance.g,radiance.b));
-      returned+=weight*radiance/(0.22+peak);
+      returned+=weight*f3d_contact_return(donor.rgb,level);
       blocked+=weight;
     }
   }
@@ -536,7 +546,7 @@ fn f3dPassLight(beauty: vec4f, image: texture_2d<f32>, zbuf: texture_depth_2d, c
   var blocked=vec3f(0);
   if(valid){
     let lens=0.5*vec3f(abs(proj[0].x),-proj[2].x,proj[2].y);
-    blocked=f3d_gather(zbuf,image,vec2f(focal,max(0.0,-proj[2].z-1.0)),lens,p,z,&normal);
+    blocked=f3d_gather(zbuf,image,vec2f(focal,max(0.0,-proj[2].z-1.0)),lens,p,z,beauty.rgb,&normal);
   }
   let v=vec4f(blocked,select(-1.0,inv,valid));
   let dx=dpdxFine(v);
@@ -1196,7 +1206,7 @@ fn contact_light(p:vec2i,input_rgb:vec3f,alpha:f32) -> vec3f {
   }
   var blocked=vec3f(0);
   var view_normal=vec3f(0);
-  if(valid){blocked=f3d_gather(contact_z,source,info.contact.xy,info.lens.xyz,p,z,&view_normal);}
+  if(valid){blocked=f3d_gather(contact_z,source,info.contact.xy,info.lens.xyz,p,z,color,&view_normal);}
   // Share estimates between adjacent lanes of the raster quad. Weight
   // against relative depth as in a bilateral upsample, so sky and distant
   // silhouettes cannot contaminate a surface. Derivatives stay uniform.

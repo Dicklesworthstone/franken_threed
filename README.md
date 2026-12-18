@@ -190,7 +190,10 @@ reflections and fades isolated hits back to the underlying stone.
 
 Several Studio changes draw on [CDMX Eagle](https://github.com/nim442/cdmx-eagle/tree/fc648fd3307e3a8e2e44286209ea4e9998e01248).
 On wide perspective views, the contact shader accounts for the local
-viewing angle when placing its twelve depth samples. On an eligible
+viewing angle when placing its twelve depth samples. The same samples
+estimate the colour of nearby surfaces. A red chair warms a shaded floor
+more than a sunlit one. The shader limits the return from bright surfaces
+and skips translucent neighbours. On an eligible
 fitted sun map, Studio projects the whole camera frustum onto the light
 plane. This keeps offscreen objects that can shade a visible surface.
 For large, rigid instance draws it can skip groups of 16 outside the
@@ -206,7 +209,11 @@ filter within each level to smooth the glow of thin lights before tone
 mapping, preserving alpha.
 Check `renderer.info.f3d.visualPreset.sensorGlare` for activation.
 On standard materials, filtered normal maps broaden glossy reflections
-when several texels fall within a pixel.
+when several texels fall within a pixel. On opaque forward Studio draws,
+if a mapped normal tilts the reflection below the original surface,
+Studio fades the reflected light. Rough surfaces get a wider transition.
+Diffuse lighting, repeated scattering and the clearcoat keep their own
+responses.
 
 For HDR panorama lighting, the GGX filter uses the source panorama near
 the center of a sharp reflection. Where the sample directions spread
@@ -239,8 +246,13 @@ objects in an opaque `MeshStandardMaterial` or `MeshPhysicalMaterial` floor
 with roughness below 0.4. The reflection replaces the covered part of the
 specular environment. The scene keeps its direct lights, diffuse environment,
 shadows and model shading. No room lightmaps or probes run for this case.
-Studio filters the 512×512 reflection into three smaller levels when the
-view changes. The mirror, depth and filter levels total 3.66 MiB. The
+Studio filters the 512×512 reflection into up to three smaller levels.
+Each filter covers the visible region plus the pixels its neighbours need.
+On small, rigid floors with uniform uploaded normals and a predictable
+finish, Studio builds only the levels the material can sample. A roughness
+edit can add a missing level without recapturing an unchanged view.
+Varying normals, procedural grain and unknown finishes keep all three.
+The mirror, depth and filter levels still total 3.66 MiB. The
 reflected view approximates materials from base color, metalness and
 roughness. It skips animated skinning, instancing and transparent meshes.
 
@@ -249,7 +261,11 @@ progressive WebGPU lightmaps. The renderer traces up to five diffuse bounces,
 keeps skylight separate and lights uncharted objects from a 12×8×12 grid.
 The outer probes sit closer to walls, floors and ceilings, with tighter
 spacing in narrow recesses. Six directional colors at each probe provide
-rough reflections. Charts share 65,536 texels according to surface area
+rough reflections. Fully metallic uncharted props skip diffuse lookups.
+Where a dry mirror completely covers a sharp reflection, the shader can
+skip the hidden room ray. Partial coverage, broad reflections and water
+that needs the ray distance retain their respective lighting paths.
+Charts share 65,536 texels according to surface area
 and accumulate 128 to 768 samples per texel across rendered frames.
 Camera movement preserves the bake. In dry rooms lit by a directional
 light and its inferred sky, changing the light’s intensity preserves the
@@ -276,6 +292,9 @@ where sunlight passes through the panes and stops at solid room surfaces.
 The shader samples it along the line of sight to form tinted light shafts.
 It skips steps outside the projected window bounds and keeps the original
 sample positions, jitter and blocker tests inside them.
+Each illuminated segment contributes according to its length, pane tint
+and distance through the room air to the viewer. An entirely unlit ray
+adds no haze.
 Camera and flashlight motion reuse this field. Opaque props can also
 interrupt the shafts and cast filtered shadows on the room. With a moving
 prop and a stationary group, the renderer caches the stationary depth and
@@ -615,6 +634,13 @@ previously supported, including the old target during a resize. An explicit
 HDR memory cap keeps the compact motion attachment. Orthographic views,
 devices with limited attachment space and pixels without object depth
 use camera depth for validation. Forward Studio skips this pass.
+
+The temporal filter checks each previous depth before mixing colours.
+If only the outer samples fail, it uses the four central samples.
+If the rejected central samples carry less than one eighth of the
+bilinear weight, the filter rebalances the remaining samples and reduces
+their influence. At one eighth or more it uses the current frame alone.
+The current frame always supplies alpha.
 
 With an explicit Studio or Cinematic preset, `--visual-adaptive-governor`
 allows the renderer to adjust internal resolution and effects on eligible
