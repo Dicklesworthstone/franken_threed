@@ -2285,12 +2285,41 @@ function keys(object, allowed, label) {
     if (isSet ? !allowed.has(key) : !allowed.includes(key))
       fail("ANIMATION_RENDER_OPTIONS", `Unsupported ${label} field: ${key}`);
 }
+// A translated stock GL vertex shader rounds after both matrix products.
+// Read its actual packed f32 values and bound error before cancellation.
+function programInstanceRange(record, input, geometry, count) {
+  if (!geometry.programInstances || record.points || record.provoking || record.topology!=='triangles' ||
+      count>geometry.instanceCapacity) return null;
+  const matrix = name => {
+    const u=record.reflection.uniforms.find(field=>field.name===name && field.blockName===undefined)?.node;
+    return u?.k==='mat' && u.c===4 && u.r===4 && u.colStride===16 ?
+      new Float32Array(input.programUniforms.buffer,input.programUniforms.byteOffset+u.offset,16) : null;
+  };
+  const p=matrix('projectionMatrix'), v=matrix('modelViewMatrix');
+  if (!p || !v) return null;
+  const clip=new Float64Array(16);
+  let error=0;
+  for (let col=0;col<16;col+=4) {
+    for (let r=0;r<4;r++) {
+      let size=0;
+      for (let j=0;j<4;j++) {
+        const term=p[j*4+r]*v[col+j];
+        size+=Math.abs(term);
+        clip[col+r]+=term;
+      }
+      error=Math.max(error,size);
+    }
+    clip[col+2]=(clip[col+2]+clip[col+3])*0.5;
+  }
+  return error<1e12 ? geometry.programInstances(clip,count,4e-6*error) : null;
+}
+
 const CORE_DRAW_KEYS = new Set([
   "mesh", "source", "worldMatrix", "motionClip", "baseColor", "first", "count",
   "uvTransform", "mapTransforms", "normalScale", "occlusionStrength", "metallicFactor",
   "roughnessFactor", "emissiveFactor", "specularColor", "ior", "specularIntensity",
   "shininess", "alphaCutoff", "hashedAlphaFrame", "sssParams", "clippingPlanes",
-  "clipIntersection", "blendConstant", "stencilReference", "flipShadowSide",
+  "clipIntersection", "blendConstant", "stencilReference", "flipShadowSide", "trimInstances",
 ]);
 const RENDER_FRAME_KEYS = new Set([
   "colorView", "colorViews", "depthSlice", "depthView", "resolveTarget", "resolveTargets",
@@ -4422,7 +4451,15 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
         if (programRecord?.program) {
           keys(input, ["mesh", "first", "count", "programUniforms", "frontFaceCW", "instanceCount", "programRangeCaptured", "programRangeGroup", "source"], "program draw");
           if (programRecord.disposed) fail("ANIMATION_RENDER_MESH", "Mesh is not live in this renderer");
-          programs.stage(programRecord, input, command);
+          const geometry = programs.stage(programRecord, input, command);
+          if (input.source?.trimProgramInstances && command.instanceCount > 512 && command.count > 0 &&
+              !frame.occlusion && (!frame.operations || frame.operations.canEncodeDirectly?.())) {
+            const span = programInstanceRange(programRecord, input, geometry, command.instanceCount);
+            if (span) {
+              command.firstInstance = span.count ? span.first : command.instanceCount;
+              command.instanceCount = span.count;
+            }
+          }
           dependencies.add(programRecord.gpu);
           continue;
         }
@@ -4703,6 +4740,19 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
         const reflected = (determinant < 0) !== (!record.doubleSided && input.flipShadowSide === true);
         command.pipeline = record.pipelines[lightingOffset + Number(reflected)];
         surfaceLight?.collect?.(command, input.source?.object, geometry, world, rgba, instances);
+        // The room and reflection collectors above need the whole source.
+        // Use this pass's actual f32 clip matrix (including jitter and Z
+        // convention) only for the fixed, direct vertex-fetch command.
+        command.firstInstance = 0;
+        if (instances?.instanceCount > 512 && input.trimInstances === true && count > 0 &&
+            !frame.occlusion && !frame.hizCull?.objectBounds?.[i] &&
+            (!frame.operations || frame.operations.canEncodeDirectly?.())) {
+          const span = instances.visibleInstances?.(geometry, staged, offset, instances.instanceCount);
+          if (span) {
+            command.firstInstance = span.count ? span.first : instances.instanceCount;
+            command.instanceCount = span.count;
+          }
+        }
         if (motionPipelines?.has(command.pipeline)) {
           if (record.surfaceBuffer) command.vertexBuffers.push(record.surfaceBuffer);
           command.vertexBuffers.push(input.motionClip?.buffer ?? instances?.vertexBuffers[0] ?? gpu.vertexBuffer);

@@ -396,14 +396,14 @@ function fitInstanceBlock(m, first, end, box, bounds, k) {
 
 // Test the actual staged clip_from_local against all six WebGPU planes.
 // Bound dot-product error before combining rows, including reversed depth.
-function outsideInstanceBlock(b,k,m,o) {
+function outsideInstanceBlock(b,k,m,o,projectionError) {
   const x=Math.max(Math.abs(b[k]),Math.abs(b[k+1]));
   const y=Math.max(Math.abs(b[k+2]),Math.abs(b[k+3]));
   const z=Math.max(Math.abs(b[k+4]),Math.abs(b[k+5]));
   const w=Math.abs(m[o+3])*x+Math.abs(m[o+7])*y+Math.abs(m[o+11])*z+Math.abs(m[o+15]);
   for (let j=0;j<3;j++) {
     const a=m[o+j], c=m[o+j+4], d=m[o+j+8], t=m[o+j+12];
-    const eps=2e-6*(1+w+Math.abs(a)*x+Math.abs(c)*y+Math.abs(d)*z+Math.abs(t));
+    const eps=projectionError*(1+x+y+z)+2e-6*(1+w+Math.abs(a)*x+Math.abs(c)*y+Math.abs(d)*z+Math.abs(t));
     for (let s=-1;s<=1;s+=2) {
       const h=j===2 && s===1 ? 0 : 1;
       const px=h*m[o+3]+s*a, py=h*m[o+7]+s*c, pz=h*m[o+11]+s*d;
@@ -438,17 +438,18 @@ function createResidency(device, geometry, {
   let settled = null, settledShape = null;
   const stopped = new Promise((_, reject) => { rejectStopped = reject; }); stopped.catch(() => {});
   const stats = {allocations: 0, uploads: 0, uploadedBytes: 0, updates: 0};
-  if (registry===instanceStates) stats.instanceRefits=0;
+  if (registry===instanceStates || registry===programStates) stats.instanceRefits=0;
   // One cache per matrix residency. A changed geometry invalidates every
   // box. The byte per block records its fitted length (including a tail).
   let ranges=null;
-  function visibleInstances(record, shape, clip, offset, count) {
+  function visibleInstances(record, shape, clip, offset, count, projectionError=0) {
     if (!shape?.positionBounds || shape.primaryRevision===undefined || !count ||
         !record || record.shadowStale || record.closed || record.borrowed || busy ||
         !Number.isInteger(count) || count<0 || count*64>record.logicalBytes || disposed || terminal) return null;
     for (let i=0;i<16;i++) if (!(Math.abs(clip[offset+i])<1e12)) return null;
     const blocks=Math.ceil(count/INSTANCE_BLOCK);
     if (ranges?.record!==record || ranges.vertex!==shape.vertexBuffers[0] || ranges.index!==shape.indexBuffer ||
+        ranges.vertexCount!==shape.vertexCount || ranges.indexCount!==shape.indexCount ||
         ranges.layout!==shape.signature || ranges.positions!==shape.primaryRevision ||
         ranges.indices!==shape.indexRevision || ranges.lengths.length<blocks) {
       const size=blocks*49;
@@ -461,7 +462,7 @@ function createResidency(device, geometry, {
         box[extent]+=1e-6*(1+Math.abs(box[key])+box[extent]);
       }
       ranges={record,vertex:shape.vertexBuffers[0],index:shape.indexBuffer,layout:shape.signature,
-        positions:shape.primaryRevision,indices:shape.indexRevision,box,
+        vertexCount:shape.vertexCount,indexCount:shape.indexCount,positions:shape.primaryRevision,indices:shape.indexRevision,box,
         matrices:new Float32Array(record.shadow.buffer),bounds:new Float64Array(blocks*6),lengths:new Uint8Array(blocks)};
     }
     const {matrices,bounds,lengths,box}=ranges;
@@ -472,7 +473,7 @@ function createResidency(device, geometry, {
         lengths[block]=end-first;
         stats.instanceRefits++;
       }
-      return outsideInstanceBlock(bounds,6*block,clip,offset);
+      return outsideInstanceBlock(bounds,6*block,clip,offset,projectionError);
     }
     let lo=0, hi=blocks;
     while (lo<hi) {
@@ -914,6 +915,11 @@ function createResidency(device, geometry, {
       const packed = !shared.length && !indexRecord?.shadowStale && (
         registry === states && positions && primary.stride === 3 && !first.offset ||
         registry === instanceStates && primary?.stride === 16 && first?.shaderLocation === 5);
+      // In translated ShaderLib draws the matrix may precede position.
+      // Keep nonzero position locations private to this range query.
+      const matrix = !shared.length && registry===programStates && shape.streams.find(s=>s.instanceMatrix);
+      const pos = matrix && shape.streams.find(s=>s.instancePosition);
+      const positionSlot = pos && shape.streams.indexOf(pos);
       function residentPositions(){
         const record = positions && records.get(primary.owner);
         return record && record.buffer === vertexBuffers[0] && !record.shadowStale &&
@@ -958,6 +964,20 @@ function createResidency(device, geometry, {
           }
           return Number.isFinite(x1-x0+y1-y0+z1-z0)?[x1-x0,y1-y0,z1-z0]:null;
         } : null,
+        ...(pos ? {
+          programInstances(clip,count,error) {
+            const p=records.get(pos.owner), m=records.get(matrix.owner);
+            if (!p || p.shadowStale || p.buffer!==vertexBuffers[positionSlot] ||
+                !m || m.buffer!==vertexBuffers[shape.streams.indexOf(matrix)] ||
+                indexRecord && (indexRecord.shadowStale || records.get(shape.indexOwner)!==indexRecord)) return null;
+            return visibleInstances(m,{
+              signature:shape.signature,vertexBuffers:[p.buffer],indexBuffer:indexRecord?.buffer??null,
+              vertexCount:shape.vertexCount,indexCount:shape.indexCount,primaryRevision:p.lastUpload??0,indexRevision:indexRecord?.revision??0,
+              positionBounds:()=>rigidBounds(new Float32Array(p.shadow.buffer),0,3,shape.vertexCount,
+                indexData?.subarray(0,shape.indexCount),0,1,0),
+            },clip,0,count,error);
+          },
+        } : {}),
         ...(registry === instanceStates && packed ? {
           visibleInstances(shape, clip, offset, count) {
             const record=records.get(primary.owner);
@@ -1240,6 +1260,11 @@ function describeProgram(program, attributeTypes, topology, privateAttribute) {
       if (attributeTypes === 'webgl' && a.name === 'position' && a.location === 0 &&
           columns === 1 && !perInstance && !conversion && !usePrivate)
         entry.programPosition = true;
+      if (attributeTypes==='webgl' && !conversion && !usePrivate && !offset && !integerInput) {
+        if (a.name==='position' && !perInstance && stride===3 && itemSize===3) entry.instancePosition=true;
+        if (a.name==='instanceMatrix' && perInstance && columns===4 && stride===16 && divisor===1)
+          entry.instanceMatrix=true;
+      }
       entry.requiredBytes = Math.max(entry.requiredBytes, count ? ((count - 1) * stride + offset + itemSize) * 4 : 0);
       for (let k = 0; k < columns; k++)
         entry.attributes.push({shaderLocation: a.location + k, offset: (offset + k * width) * 4,
@@ -1300,7 +1325,7 @@ export function programGeometrySnapshot(handle, device) {
     return {
       assertCurrent:snapshot.assertCurrent, primaryRevision:snapshot.primaryRevision,
       positionBounds:snapshot.positionBounds, samplePositionSpan:snapshot.samplePositionSpan,
-      copyPrimaryFloats:snapshot.copyPrimaryFloats, shared:snapshot.shared,
+      copyPrimaryFloats:snapshot.copyPrimaryFloats, programInstances:snapshot.programInstances, shared:snapshot.shared,
       indexRevision:snapshot.indexRevision, corners:snapshot.corners, readIndex:snapshot.readIndex,
       layouts:snapshot.layouts, signature:snapshot.signature, channels:snapshot.channels,
       vertexBuffers:snapshot.vertexBuffers, vertexCount:snapshot.vertexCount, indexBuffer:snapshot.indexBuffer,

@@ -54,6 +54,38 @@ test(`live InstancedMesh scene submits one packet for 1024 source instances (${i
   assert.equal(f.mesh.instanceMatrix,sourceMatrix);assert.equal(b.diagnostics.instanceBytes,0);
 });
 
+for(const renderBundles of [false,true])for(const indexed of [false,true])
+test(`Studio trims only invisible end blocks and tracks camera changes (${renderBundles}/${indexed})`,async t=>{
+  const f=fixture(768);
+  if(indexed)f.g.setIndex([0,1,2]);
+  f.mesh.frustumCulled=true;
+  for(let i=0;i<f.mesh.count;i++){
+    f.mesh.setMatrixAt(i,new T.Matrix4().makeTranslation(10*(Math.floor(i/128)-2),0,0));
+    f.mesh.setColorAt(i,new T.Color(i/768,1,0));
+  }
+  const bridge=await create(f,{renderer:{instancing:true,renderBundles,visualQuality:{forwardStudio:true}}});
+  t.after(()=>bridge.dispose());
+  for(const x of [0,10,10,0]){
+    f.camera.position.x=x;
+    bridge.render(f.camera,frame());
+    const [draw]=f.d.snapshots.at(-1),first=(2+x/10)*128;
+    assert.deepEqual(draw.args,indexed?[3,128,0,0,first]:[3,128,0,first]);
+    assert.equal(words(draw,attribute(draw,5))[first*16+12],x);
+    assert.equal(words(draw,attribute(draw,9))[first*3],Math.fround(first/768));
+    assert.equal(f.mesh.count,768);
+    assert.deepEqual([bridge.diagnostics.logicalDraws,bridge.diagnostics.drawCalls],[1,1]);
+  }
+  if(renderBundles)assert.ok(bridge.diagnostics.bundles.reuses>=1);
+  f.camera.position.x=5;
+  bridge.render(f.camera,frame());
+  assert.equal(bridge.diagnostics.logicalDraws,1);
+  assert.equal(bridge.diagnostics.drawCalls,0);
+  f.mesh.frustumCulled=false;
+  bridge.render(f.camera,frame());
+  assert.equal(f.d.snapshots.at(-1)[0].args[1],768);
+  await bridge.whenIdle();
+});
+
 test('shared geometry/material does not alias different native sources or ordinary mesh batches',async()=>{
   const f=fixture(2),other=new T.InstancedMesh(f.g,f.material,5);other.frustumCulled=false;
   other.setMatrixAt(0,new T.Matrix4().makeTranslation(.5,0,0));f.mesh.setMatrixAt(0,new T.Matrix4().makeTranslation(-.5,0,0));

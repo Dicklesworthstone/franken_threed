@@ -59,7 +59,7 @@ export function encodeAnimationDrawCommand(encoder, command, {bindGroup, lightGr
     }
     if (command.indexBuffer) {
       encoder.setIndexBuffer(command.indexBuffer, command.indexFormat);
-      encoder.drawIndexed(count, command.instanceCount, first, 0, 0);
+      encoder.drawIndexed(count, command.instanceCount, first, 0, command.firstInstance ?? 0);
     } else encoder.draw(count, command.instanceCount, first, command.firstInstance ?? 0);
     return 1;
   }
@@ -86,10 +86,11 @@ export function encodeAnimationDrawCommand(encoder, command, {bindGroup, lightGr
     }
     return 1;
   }
+  const firstInstance = native ? command.firstInstance ?? 0 : instancing ? offset / stride : 0;
   if (command.indexBuffer) {
     encoder.setIndexBuffer(command.indexBuffer, command.indexFormat);
-    encoder.drawIndexed(count, native ? command.instanceCount : instances, first, 0, instancing && !native ? offset / stride : 0);
-  } else encoder.draw(count, native ? command.instanceCount : instances, first, instancing && !native ? offset / stride : 0);
+    encoder.drawIndexed(count, native ? command.instanceCount : instances, first, 0, firstInstance);
+  } else encoder.draw(count, native ? command.instanceCount : instances, first, firstInstance);
   return 1;
 }
 
@@ -105,6 +106,11 @@ export function encodeAnimationDraws(encoder, commands, length, parameters) {
     // Empty native draws still run source updates but issue no GPU command.
     if (command.nodeProgram && ((!command.nodeIndirect && command.count === 0) ||
         command.instanceCount === 0 || command.nodeIndirect?.skip)) { i++; continue; }
+    // A fully trimmed range starts at the original end. Keep authored
+    // zero-count draws and observable program operations unchanged.
+    if (!command.nodeProgram && !command.program?.pointRuns && command.instanceCount === 0 && command.firstInstance > 0) {
+      i++; continue;
+    }
     let instances = 1;
     if (!command.nodeProgram && !command.program && !command.cullIndirect && instancing && command.instanceCount == null && !blended(command.record))
       while (i + instances < end && compatible(command, commands[i + instances]) &&

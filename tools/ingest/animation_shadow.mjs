@@ -222,7 +222,7 @@ export async function createGpuAnimationShadowMap(device, options = {}) {
     if (!Array.isArray(list) || list.length > maxDraws) fail("Invalid caster draw list");
     return list.map((value) => {
       const input = owned.has(value) ? { mesh: value } : value;
-      fields(input, ["mesh", "worldMatrix", "baseColor", "first", "count", "uvTransform", "alphaCutoff", "hashedAlphaFrame", "clippingPlanes", "clipIntersection", "mapTransforms", "flipShadowSide"]);
+      fields(input, ["mesh", "worldMatrix", "baseColor", "first", "count", "uvTransform", "alphaCutoff", "hashedAlphaFrame", "clippingPlanes", "clipIntersection", "mapTransforms", "flipShadowSide", "trimInstances"]);
       const record = owned.get(input.mesh);
       if (!record || record.mesh.disposed) fail("Caster does not belong to this live map");
       const { gpu, mesh } = record,
@@ -237,6 +237,7 @@ export async function createGpuAnimationShadowMap(device, options = {}) {
         world: input.worldMatrix === undefined ? world : null,
       });
       const draw = { mesh, worldMatrix: world };
+      if (input.trimInstances === true) draw.trimInstances = true;
       if (input.flipShadowSide !== undefined) draw.flipShadowSide = input.flipShadowSide;
       for (const key of ["baseColor", "uvTransform"])
         if (input[key] !== undefined) {

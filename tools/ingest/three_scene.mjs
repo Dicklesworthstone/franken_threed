@@ -382,6 +382,8 @@ export async function createGpuThreeScene(device,scene,{
   let passMaterialFrame=initialMaterialFrame;
   let passExcludedObjects=initialExcludedObjects;
   const capturedInstance=o=>passMaterialFrame?.instanceFrame?.objects.get(o)??o;
+  const trimAllowed=o=>passMaterialFrame?.instanceFrame?.trimInstances?.has(o) ||
+    Object.getOwnPropertyDescriptor(o,'frustumCulled')?.value===true;
   const materialState=m=>passMaterialFrame?.materials.get(m)??m;
   const wireframeMaterial=m=>passMaterialFrame?.instanceFrame?.wireframes?.get(m)??materialState(m)?.wireframe===true;
   const sourceMaterial=o=>passMaterialFrame?.objects.has(o)?passMaterialFrame.objects.get(o):o.material;
@@ -3665,6 +3667,18 @@ export async function createGpuThreeScene(device,scene,{
           const frontFaceCW=(object.isMesh===true&&object.matrixWorld.determinant()<0)!==(renderOptions.glRows===true);
           const g=object.geometry;
           const instanceCount=object.isInstancedMesh?integer(object.count,0,0xffffffff,'instance count'):g.isInstancedBufferGeometry?Math.min(g.instanceCount,0xffffffff):1;
+          // Only the stock rigid ShaderLib transform is bounded by the
+          // accepted position and instanceMatrix streams.
+          if(instanceCount>512 && object.isInstancedMesh && renderOptions.visualQuality?.forwardStudio &&
+             !programArray && !arrayViews && !hasBeforeRender && !hasAfterRender && !drawCallbacksRan &&
+             !object.isBatchedMesh && !hasThreeDeformation(object) && !object.morphTexture &&
+             !programDepthMode() && !occlusion && three.MeshStandardMaterial &&
+             Object.getPrototypeOf(item.material)===three.MeshStandardMaterial.prototype &&
+             !item.material.displacementMap && !item.material.wireframe &&
+             item.material.onBeforeCompile===three.Material.prototype.onBeforeCompile &&
+             item.material.onBeforeRender===three.Material.prototype.onBeforeRender &&
+             item.material.defines && Object.keys(item.material.defines).every(k=>k==='STANDARD') &&
+             trimAllowed(object))item.trimProgramInstances=true;
           // BatchedMesh: onBeforeRender just rewrote the indirect ids; upload them
           // (setProgram binds textures after the callback), then r186's
           // no-multi-draw loop: _gl_DrawID = i, render(starts[i] / bytes, counts[i]).
@@ -3803,6 +3817,11 @@ export async function createGpuThreeScene(device,scene,{
           // Later view callbacks may rewrite the public transform before these
           // immutable per-view draw spans reach GPU packing.
           const common={worldMatrix:programArray?worldMatrix.slice():worldMatrix,first,count};
+          if(instanceSource && renderOptions.visualQuality?.forwardStudio && !deformation && !occlusion &&
+              !item.object.isBatchedMesh && !item.object.isSkinnedMesh && !item.object.morphTargetInfluences?.length &&
+              !materialState(item.material).displacementMap && !arrayViews && !programArray && trimAllowed(item.object)){
+            common.trimInstances=true;
+          }
           if(item.studioShape&&item.desc[i].paving)item.studioWorld=worldMatrix;
           if(item.desc[i].repeated)item.paneWorld=worldMatrix;
           if(motionFrame&&!item.shadowPass&&!item.object.isBatchedMesh){

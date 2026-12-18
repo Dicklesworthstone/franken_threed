@@ -232,7 +232,9 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
     for (const object of geometries.keys()) {
       const candidate = candidates.get(object);
       if (visibility.get(object) && (layers.get(object) & camera.layers.mask) !== 0) {
-        const colorVisible = !object.frustumCulled || (intersectsCamera && (camera.isPerspectiveCamera || camera.isOrthographicCamera) && !camera.isArrayCamera
+        const cull = object.frustumCulled;
+        candidate.trimInstances = candidate.instanced && cull === true && !candidate.morph && !candidate.skinned;
+        const colorVisible = !cull || (intersectsCamera && (camera.isPerspectiveCamera || camera.isOrthographicCamera) && !camera.isArrayCamera
           ? intersectsCamera(object, frustum, three) : object.intersectsFrustum(frustum));
         if (colorVisible) colorSelected.add(object);
         // Shadows project the whole caster set from the light. An object outside
@@ -365,8 +367,12 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
     for (const source of skeletonSources) skeletonPackets.set(source, skeletons.capture(source));
     for (const [source, shape] of shapes) geometryPackets.set(source, geometry.capture(shape, accepted));
     const deformations = new Set();
+    // Queued views skip a second whole-object frustum test. Preserve the
+    // original decision separately for pass-local instance range tests.
+    let trimInstances;
     for (const [source, candidate] of candidates) {
       const state = privateObject(source, candidate.instanced, candidate.skinned), view = state.view, active = colorSelected.has(source);
+      if (candidate.trimInstances) (trimInstances ??= new WeakSet()).add(view);
       const captured = candidate.instanced ? [] : null;
       if (captured) for (const key of ['instanceMatrix', 'instanceColor']) {
         const attribute = source[key];
@@ -443,7 +449,7 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
     }
     pendingBytes += bytes;
     let released = false, publishedLod = false;
-    return {objects, hierarchy, visibility, layers, orders, lights, geometries, values, bytes, wireframes, deformations, deformationObjects, lods: frame.lods, roomOnly, staging,
+    return {objects, hierarchy, visibility, layers, orders, lights, geometries, values, bytes, wireframes, trimInstances, deformations, deformationObjects, lods: frame.lods, roomOnly, staging,
       geometryView: source => geometryPackets.get(source)?.view,
       geometrySafe: () => [...geometryPackets.values()].every(packet => packet.safe()),
       deformationSafe: () => [...skeletonPackets.values()].every(packet => packet.safe()) &&
