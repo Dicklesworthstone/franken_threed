@@ -8,7 +8,7 @@ import { download, kb, mb, modules } from "./sizes";
 import { source as kernelSource } from "./kernel";
 import { code, session } from "./highlight";
 import { visualPresetProvenance } from "../../tools/ingest/visual_preset.mjs";
-import { liveNote, studioCount, teaser } from "./examples";
+import { liveNote, promo, studioCount, teaser } from "./examples";
 
 type Asset = (file: string) => string;
 
@@ -122,7 +122,7 @@ const hero = (a: Asset) => `
 <section class="hero" aria-labelledby="hero-title"><div class="hero-bg" aria-hidden="true"></div><div class="wrap">
 <div class="hero-copy">
 <p class="pill"><span class="pulse" aria-hidden="true"></span>A WebGPU build step for Three.js r186<span class="sep" aria-hidden="true"></span><span class="warn">Rust · WebGPU · open source</span></p>
-<h1 class="d1" id="hero-title">Three.js, <em class="g">rebuilt</em> for&nbsp;WebGPU.</h1>
+<div class="hero-head"><h1 class="d1" id="hero-title">Three.js, <em class="g">rebuilt</em> for&nbsp;WebGPU.</h1>${promo(a)}</div>
 <div class="hero-side"><p class="lede"><code>f3d build</code> takes the Three.js page you already have and writes a new one on FrankenThreeD’s own WebGPU renderer. Keep the frame you wrote, or let Studio relight the scenes it recognises. You don’t edit a line.</p>
 <div class="cta"><a class="btn go" href="#build">See how it works${icon("down")}</a><a class="btn" href="#rust">${icon("play")}Watch the Rust run</a></div></div>
 </div>

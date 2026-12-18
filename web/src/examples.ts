@@ -94,19 +94,22 @@ function viewer(a: Asset) {
 
 export const examplesNav = `<a href="/">Front page</a><a href="#viewer">Viewer</a><a href="#all">All ${data.scenes.length}</a><a href="#method">Method</a>`;
 
+// What the page says about running live follows src/data/live.json: every pair, some of them, or none.
 export const examplesDescription =
   liveCount === data.scenes.length
     ? `${data.scenes.length} official Three.js r186 examples, live in your browser as published and again after f3d build with Studio, with matched captures.`
-    : `${data.scenes.length} official Three.js r186 examples as published and again after f3d build with Studio, with matched captures and ${liveCount} of them live in your browser.`;
+    : `${data.scenes.length} official Three.js r186 examples as published and again after f3d build with Studio, with matched captures${liveCount ? ` and ${liveCount} of them live in your browser` : ""}.`;
 const liveLede =
   liveCount === data.scenes.length
     ? "Both versions of every one run live right here, under one seam, and captures from the same camera stand in while they load."
-    : `${liveCount} of them run live right here, both versions under one seam, and captures from the same camera stand in while they load.`;
+    : liveCount
+      ? `${liveCount} of them run live right here, both versions under one seam, and captures from the same camera stand in while they load.`
+      : "The viewer sets each pair under one seam, both captured from the same camera.";
 
 export function examplesPage(a: Asset) {
   return `
 <section class="hero xhero" aria-labelledby="hero-title"><div class="hero-bg" aria-hidden="true"></div><div class="wrap">
-<div class="hero-copy"><p class="pill"><span class="pulse" aria-hidden="true"></span>Studio on the Three.js examples<span class="sep" aria-hidden="true"></span><span class="warn">r186 · live</span></p>
+<div class="hero-copy"><p class="pill"><span class="pulse" aria-hidden="true"></span>Studio on the Three.js examples<span class="sep" aria-hidden="true"></span><span class="warn">r186${liveCount ? " · live" : ""}</span></p>
 <h1 class="d1" id="hero-title">${title(`${words(data.scenes.length)} Three.js examples, *relit*.`)}</h1>
 <div class="hero-side"><p class="lede">We took ${data.scenes.length} of the official Three.js examples and ran each one through <code>f3d build</code> with its default Studio look. ${liveLede}</p>
 <div class="cta"><a class="btn go" href="#viewer">Open the viewer${icon("down")}</a><a class="btn" href="#all">See all ${data.scenes.length}</a></div></div></div>
@@ -138,6 +141,18 @@ function words(n: number) {
 /** The front page's window onto the page: six pairs and the way in. */
 export const teaser = (a: Asset) =>
   `<div class="xall" data-fig="cards"><ul class="xgrid six">${teaserScenes.map((s) => card(a, s, `/examples/#${s.slug}`)).join("")}</ul><div class="xmore"><a class="btn go" href="/examples/">Compare all ${data.scenes.length} examples${icon("right")}</a><p>${views} viewpoints, each captured from the same camera in stock Three.js r186 and in Studio.</p></div></div>`;
+
+/**
+ * The front page's way in from the hero: a small wipe of the example the viewer opens on, sweeping by itself.
+ * On a phone it comes before the lede, so it names stock Three.js and `f3d build` rather than Studio. Its pictures
+ * load at low priority, behind the hero's own comparison.
+ */
+export const promo = (a: Asset) => {
+  const all = liveCount === data.scenes.length;
+  const pic = (v: "stock" | "studio") =>
+    `<img class="${v === "stock" ? "before" : "after"}" src="${img(a, OPEN, v, true)}" width="720" height="450" alt="" decoding="async" fetchpriority="low">`;
+  return `<a class="xpromo" href="/examples/"><span class="mini" aria-hidden="true">${pic("studio")}${pic("stock")}<span class="mini-seam"></span></span><span class="xpromo-text"><span class="micro" aria-hidden="true">${all ? `<span class="pulse"></span>Live · ` : ""}r186</span><b>${words(data.scenes.length)} Three.js examples, relit</b><span>Stock Three.js next to the f3d build, ${all ? "both running live in your browser." : "from the same camera."}</span></span><span class="xpromo-go" aria-hidden="true">${icon("right")}</span></a>`;
+};
 
 export const studioCount = data.scenes.length;
 export const liveNote =

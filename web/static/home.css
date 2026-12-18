@@ -121,6 +121,119 @@
     margin-top: 1.5rem;
   }
 }
+/* The way into /examples/ under the headline: a small wipe of a real pair that sweeps by itself. */
+.xpromo {
+  display: grid;
+  grid-template-columns: 7.5rem minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 1rem;
+  max-width: 31rem;
+  margin-top: 2rem;
+  padding: 0.55rem 0.9rem 0.55rem 0.55rem;
+  border: 1px solid var(--line-2);
+  border-radius: 1.15rem;
+  background: linear-gradient(100deg, rgb(255 84 112 / 0.1), rgb(255 255 255 / 0.025) 60%);
+  transition:
+    border-color 0.25s,
+    transform 0.35s var(--ease),
+    box-shadow 0.35s;
+}
+.xpromo:hover {
+  border-color: var(--line-3);
+  transform: translateY(-1px);
+  box-shadow: 0 20px 50px -26px rgb(255 84 112 / 0.55);
+}
+.xpromo .mini {
+  border-radius: 0.75rem;
+  cursor: inherit;
+  box-shadow: 0 0 0 1px rgb(255 255 255 / 0.08);
+  animation: xpromo-sweep 7s ease-in-out infinite;
+}
+.xpromo .mini-seam::after {
+  width: 0.85rem;
+  height: 0.85rem;
+  border-width: 1.5px;
+}
+@keyframes xpromo-sweep {
+  0%,
+  100% {
+    --cut: 28%;
+  }
+  50% {
+    --cut: 72%;
+  }
+}
+.xpromo-text {
+  display: grid;
+  gap: 0.25rem;
+  min-width: 0;
+}
+.xpromo-text .micro {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  color: var(--soft);
+}
+.xpromo-text b {
+  font-size: 1.02rem;
+  line-height: 1.25;
+  text-wrap: balance;
+  letter-spacing: -0.015em;
+  color: #fff;
+}
+.xpromo-text > span:last-child {
+  font-size: 0.84rem;
+  line-height: 1.45;
+  color: var(--muted);
+}
+.xpromo-go {
+  display: grid;
+  place-items: center;
+  width: 2.25rem;
+  height: 2.25rem;
+  border-radius: 50%;
+  border: 1px solid var(--line-2);
+  color: #fff;
+  transition:
+    transform 0.35s var(--ease),
+    background-color 0.25s,
+    border-color 0.25s,
+    color 0.25s;
+}
+.xpromo-go svg {
+  width: 1rem;
+  height: 1rem;
+}
+.xpromo:is(:hover, :focus-visible) .xpromo-go {
+  transform: translateX(3px);
+  border-color: var(--x);
+  background: var(--x);
+  color: #19040a;
+}
+/* A phone gives the words the arrow's room: the whole card is the link. */
+@media (max-width: 459px) {
+  .xpromo {
+    grid-template-columns: 5.75rem minmax(0, 1fr);
+    gap: 0.85rem;
+    margin-top: 1.6rem;
+  }
+  .xpromo-go {
+    display: none;
+  }
+  .xpromo-text > span:last-child {
+    font-size: 0.8rem;
+    line-height: 1.4;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .xpromo .mini {
+    animation: none;
+  }
+  .xpromo,
+  .xpromo-go {
+    transition: none;
+  }
+}
 .credit {
   max-width: 60rem;
   margin-top: 0.9rem;
@@ -2665,7 +2778,9 @@ a.file:hover {
   .hero .d1 {
     font-size: clamp(2.7rem, 12.5vw, 3.6rem);
   }
+  /* On the narrowest phones the words wrap beside the light rather than under it. */
   .pill {
+    flex-wrap: nowrap;
     font-size: 0.6rem;
     letter-spacing: 0.1em;
   }

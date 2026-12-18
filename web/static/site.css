@@ -450,6 +450,16 @@ a:hover > .joint,
   grid-column: 3;
   justify-self: end;
 }
+/* The examples run live, so their link carries a small live light. */
+.tools .ex::before {
+  content: "";
+  flex: none;
+  width: 0.45rem;
+  height: 0.45rem;
+  border-radius: 50%;
+  background: var(--y);
+  box-shadow: 0 0 10px rgb(136 224 90 / 0.7);
+}
 .progress {
   position: absolute;
   inset: auto 0 -1px;
@@ -471,7 +481,8 @@ a:hover > .joint,
 .menu {
   display: none;
 }
-@media (max-width: 899px) {
+/* Below this the home page's seven chapters, the brand and the buttons don't share one bar, so a page's links fold into the menu. */
+@media (max-width: 1099px) {
   .chapters {
     display: none;
   }
