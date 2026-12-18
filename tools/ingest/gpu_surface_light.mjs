@@ -455,6 +455,45 @@ fn rectangle_flux(delta:vec3f,u:vec3f,v:vec3f) -> vec3f {
   // mirrored or swapped, independent of the material's emitting side.
   return vector*(0.159154943*sign(dot(cross(u,v),delta)));
 }
+// A strip straddling the tangent plane contributes from its positive
+// half-space only. Close the spherical polygon along the horizon and aim
+// the visibility ray inside the surviving portion of the physical panel.
+fn clipped_flux(p:vec3f,u:vec3f,v:vec3f,n:vec3f,aim:ptr<function,vec3f>) -> f32 {
+  let corners=array<vec3f,4>(p-u-v,p+u-v,p+u+v,p-u+v);
+  // A convex quad clips to at most five vertices. Allow a sixth for
+  // alternating signs from roundoff on a nearly coplanar strip.
+  var polygon:array<vec3f,6>;
+  var count=0u;
+  var sum=vec3f(0);
+  var a=corners[3];
+  var da=dot(a,n);
+  for(var i=0u;i<4u;i++){
+    let b=corners[i];
+    let db=dot(b,n);
+    if((da<0.0 && db>0.0) || (da>0.0 && db<0.0)){
+      let contact=mix(a,b,da/(da-db));
+      polygon[count]=normalize(contact);
+      sum+=contact;
+      count++;
+    }
+    if(db>=0.0){
+      polygon[count]=normalize(b);
+      sum+=b;
+      count++;
+    }
+    a=b;
+    da=db;
+  }
+  if(count<3u){return 0.0;}
+  *aim=sum/f32(count);
+  a=polygon[count-1u];
+  var vector=vec3f(0);
+  for(var i=0u;i<count;i++){
+    vector+=arc_flux(a,polygon[i]);
+    a=polygon[i];
+  }
+  return max(0.0,dot(n,vector)*(0.159154943*sign(dot(cross(u,v),p))));
+}
 fn power(rgb:vec3f) -> f32 {
   return dot(rgb,vec3f(0.2126,0.7152,0.0722));
 }
@@ -491,19 +530,36 @@ fn area_main(@builtin(global_invocation_id) gid: vec3u) {
     let v=p.v.xyz*(p.v.w/f32(count));
     for(var j=0u;j<count;j++){
       let toLight=delta+v*(2.0*f32(j)+1.0-f32(count));
-      if(idx<end && dot(n,toLight)+abs(dot(n,u))+abs(dot(n,v))<=0.0){continue;}
-      let d=length(toLight);
-      let energy=rectangle_flux(toLight,u,v);
-      let facingN=dot(n,energy);
-      if(idx<end && facingN<=0.0){continue;}
-      let incoming=p.emission.rgb*room_visibility(x,toLight/d,d-room.state.z);
       if(idx<end){
+        let center=dot(n,toLight);
+        let span=abs(dot(n,u))+abs(dot(n,v));
+        if(center<= -span){continue;}
+        var aim=toLight;
+        var facingN:f32;
+        if(center>=span){facingN=dot(n,rectangle_flux(toLight,u,v));}
+        else{facingN=clipped_flux(toLight,u,v,n,&aim);}
+        if(facingN<=0.0){continue;}
+        let d=length(aim);
+        let incoming=p.emission.rgb*room_visibility(x,aim/d,d-room.state.z);
         flux+=incoming*facingN;
-        direction+=normalize(toLight)*(power(incoming)*facingN);
+        direction+=(aim/d)*(power(incoming)*facingN);
       }else{
+        let d=length(toLight);
+        let incoming=p.emission.rgb*room_visibility(x,toLight/d,d-room.state.z);
+        let energy=rectangle_flux(toLight,u,v);
         for(var a=0u;a<3u;a++){
           let k=2u*a+select(0u,1u,energy[a]<0.0);
           axes[k]+=abs(energy[a])*incoming;
+          // The signed integral is the difference between two hemispheres.
+          // Recover their common part with one clip, sharing strip visibility.
+          if(abs(toLight[a])<abs(u[a])+abs(v[a])){
+            var opposite=vec3f(0);
+            opposite[a]=select(-1.0,1.0,energy[a]<0.0);
+            var unused=toLight;
+            let sharedFlux=clipped_flux(toLight,u,v,opposite,&unused)*incoming;
+            axes[k]+=sharedFlux;
+            axes[k^1u]+=sharedFlux;
+          }
         }
       }
     }
@@ -1841,7 +1897,7 @@ fn grid_light(x:vec3f,n:vec3f,v:vec3f,rough:f32) -> vec3f {
   if(room.sky.w>=2.0){
     // The baked directional colors include the panels. The moving lamp
     // updates independently and must never enter the accumulation.
-    var rgb=probe_reflection(k,f,n);
+    var rgb=probe_diffuse(k,f,n);
     if(room.lamp.w>0.0){rgb+=mix(probe_lamp(i,f.xy),probe_lamp(i+${SLICE}u,f.xy),f.z)*room.probeLo.w;}
     return rgb;
   }
@@ -1864,6 +1920,28 @@ fn probe_gloss(i:u32,dirs:vec3u,w:vec3f) -> vec3f {
   let b=room.lobes[i*6u+dirs.y];
   let c=room.lobes[i*6u+dirs.z];
   return a.rgb*(w.x/max(a.w,0.02))+b.rgb*(w.y/max(b.w,0.02))+c.rgb*(w.z/max(c.w,0.02));
+}
+// Flat faces can use one of the six lobes at each corner. Keep the
+// generic path for varying normals and glossy rays. Even a tiny nonzero
+// component can pick up a bright source on a different axis.
+var<private> perturbed_normal:bool;
+fn axis_sample(i:u32,dir:u32,w:f32) -> vec3f {
+  let lobe=room.lobes[i*6u+dir];
+  return lobe.rgb*(w/max(lobe.w,0.02));
+}
+fn probe_diffuse(i:u32,f:vec3f,n:vec3f) -> vec3f {
+  let used=vec3u(n!=vec3f(0));
+  if(perturbed_normal || normal_spread!=0.0 || used.x+used.y+used.z!=1u){
+    return probe_reflection(i,f,n);
+  }
+  let axis=used.y+2u*used.z;
+  let dir=2u*axis+u32(n[axis]<0.0);
+  let w=n[axis]*n[axis];
+  let a=mix(axis_sample(i,dir,w),axis_sample(i+1u,dir,w),f.x);
+  let b=mix(axis_sample(i+${NX}u,dir,w),axis_sample(i+${NX+1}u,dir,w),f.x);
+  let c=mix(axis_sample(i+${SLICE}u,dir,w),axis_sample(i+${SLICE+1}u,dir,w),f.x);
+  let e=mix(axis_sample(i+${SLICE+NX}u,dir,w),axis_sample(i+${SLICE+NX+1}u,dir,w),f.x);
+  return mix(mix(a,b,f.y),mix(c,e,f.y),f.z)*room.sampling.w;
 }
 fn rough_reflection(x:vec3f,d:vec3f) -> vec3f {
   let t=probe_coord(x);
@@ -2748,6 +2826,51 @@ function mirrorFootprint(){
   };
 }
 
+// Reject only if every corner lies beyond the same homogeneous side
+// plane. The prop shader replaces clip Z, so the camera's depth planes
+// cannot reject a reflection. Include cancellation in the f32 margin.
+function outsideView(view,p,at,box,m){
+  const cx=p[at],cy=p[at+1],cz=p[at+2];
+  const nx=p[at+12],ny=p[at+13],nz=p[at+14];
+  const side=(view[0]-cx)*nx+(view[1]-cy)*ny+(view[2]-cz)*nz;
+  const origin=1+Math.abs(cx)+Math.abs(cy)+Math.abs(cz);
+  const eyeError=1e-5*(origin+Math.abs(view[0])+Math.abs(view[1])+Math.abs(view[2]));
+  const scale=box?MIRROR_SCALE:1;
+  let mask=box && Math.abs(side)>eyeError?31:15;
+  for(let i=0;i<(box?8:4);i++){
+    let x,y,z,error;
+    if(box){
+      const a=box.x+(i&1?box.dx:-box.dx), b=box.y+(i&2?box.dy:-box.dy), c=box.z+(i&4?box.dz:-box.dz);
+      x=m[0]*a+m[4]*b+m[8]*c+m[12];
+      y=m[1]*a+m[5]*b+m[9]*c+m[13];
+      z=m[2]*a+m[6]*b+m[10]*c+m[14];
+      error=1e-5*(origin+Math.abs(a)*(Math.abs(m[0])+Math.abs(m[1])+Math.abs(m[2]))+
+        Math.abs(b)*(Math.abs(m[4])+Math.abs(m[5])+Math.abs(m[6]))+
+        Math.abs(c)*(Math.abs(m[8])+Math.abs(m[9])+Math.abs(m[10]))+Math.abs(m[12])+Math.abs(m[13])+Math.abs(m[14]));
+      const h=(x-cx)*nx+(y-cy)*ny+(z-cz)*nz;
+      if(!(h*Math.sign(side)< -error))mask&=15;
+      x-=2*h*nx;y-=2*h*ny;z-=2*h*nz;
+    }else{
+      // The water surface is planar. Its shader bends rays, not vertices.
+      const a=p[at+7]*(i&1?1:-1),b=p[at+11]*(i&2?1:-1);
+      x=cx+p[at+4]*a+p[at+8]*b;
+      y=cy+p[at+5]*a+p[at+9]*b;
+      z=cz+p[at+6]*a+p[at+10]*b;
+      error=1e-5*origin+0.001*(Math.abs(a)+Math.abs(b));
+    }
+    const u=scale*(view[4]*x+view[8]*y+view[12]*z+view[16]);
+    const v=scale*(view[5]*x+view[9]*y+view[13]*z+view[17]);
+    let w=view[7]*x+view[11]*y+view[15]*z+view[19];
+    const margin=error*(Math.abs(view[4])+Math.abs(view[5])+Math.abs(view[7])+
+      Math.abs(view[8])+Math.abs(view[9])+Math.abs(view[11])+Math.abs(view[12])+Math.abs(view[13])+Math.abs(view[15]));
+    w+=margin+1e-5*(1+Math.abs(view[16])+Math.abs(view[17])+Math.abs(view[19]));
+    if(!Number.isFinite(u+v+w) || !(Math.abs(u)+Math.abs(v)+Math.abs(w)<1e35))return false;
+    mask&=16|(u< -w?1:0)|(u>w?2:0)|(v< -w?4:0)|(v>w?8:0);
+    if(!mask)return false;
+  }
+  return true;
+}
+
 function createPropViews(device,layoutCode,baseBytes,profile) {
   const {glossy,propShadows:shadows,water,volume,singlePlane,supportOffset}=profile;
   let supportMap,supportFrames=0;
@@ -2824,6 +2947,25 @@ function createPropViews(device,layoutCode,baseBytes,profile) {
   // Keep one extra set of candidates to fill gaps in the vertex budget.
   const candidates=[];
   const extents=new WeakMap();
+  const localBoxes=new WeakMap();
+  function mirrorBounds(g,cmd,index){
+    // A complete resident bound also encloses any legal subrange. The
+    // sampled span used for priority can miss even a large triangle.
+    if(index!==0 || !g.positionBounds || g.primaryRevision==null ||
+       cmd.vertexBuffers[0]!==g.vertexBuffers[0] || (cmd.indexBuffer??null)!==(g.indexBuffer??null) ||
+       (g.indexBuffer && (!g.readIndex || cmd.indexFormat!==g.indexFormat || g.indexRevision==null)) ||
+       !(cmd.first>=0 && cmd.first+cmd.count<=(g.indexBuffer?g.indexCount:g.vertexCount)) ||
+       g.vertexCount>maxVertices || g.indexCount>maxVertices)return null;
+    const key=g.vertexBuffers[0],old=localBoxes.get(key);
+    if(old && old.av===g.primaryRevision && old.iv===g.indexRevision && old.index===g.indexBuffer &&
+       old.format===g.indexFormat && old.signature===g.signature && old.vertices===g.vertexCount &&
+       old.count===g.indexCount)return old.box;
+    const b=g.positionBounds(0,1,0);
+    const box=b && {x:b.x,y:b.y,z:b.z,dx:b.dx,dy:b.dy,dz:b.dz};
+    localBoxes.set(key,{av:g.primaryRevision,iv:g.indexRevision,index:g.indexBuffer,format:g.indexFormat,
+      signature:g.signature,vertices:g.vertexCount,count:g.indexCount,box});
+    return box;
+  }
   function propArea(g,cmd,m,stride,offset){
     if(g.primaryRevision==null || !g.samplePositionSpan)return 0;
     const key=g.vertexBuffers[0];
@@ -2889,6 +3031,7 @@ function createPropViews(device,layoutCode,baseBytes,profile) {
     kept=end+1;
     const g=object.geometry;
     item.area=area;
+    item.box=initialIndex>0?mirrorBounds(geometry,cmd,index):null;
     // A recorded pass can use a fresh view of the same source object.
     // The id identifies the caster, never the contents of its buffers.
     item.id=object.id;
@@ -2920,6 +3063,10 @@ function createPropViews(device,layoutCode,baseBytes,profile) {
       if(draws===slots)break;
       if(vertices+item.count>maxVertices)continue;
       const row=rows[draws]??={};
+      // Sorting can recycle a different candidate for an unchanged slot.
+      // The culler must use the transform about to be uploaded, even then.
+      row.data=item.data;
+      row.box=item.box;
       const start=VIEW_WORDS+draws*20;
       words.set(item.data,start);
       const tinted=words[start+16]!==prev[start+16] || words[start+17]!==prev[start+17] ||
@@ -3078,7 +3225,11 @@ function createPropViews(device,layoutCode,baseBytes,profile) {
         filtered=i+1;
       }
     }
-    const captureWet=complete && wetDraws>0;
+    // Only the water face reads the submerged atlas. The mirror also
+    // serves deck reflections, and caustics can illuminate dry geometry.
+    // Leaving lastWet false forces a fresh capture on re-entry.
+    const captureWet=complete && wetDraws>0 &&
+      !(perspective && words[3]>0 && bufferPanels[32*words[3]+15]<0 && outsideView(words,bufferPanels,32*words[3]));
     if(captureWet && (refreshWet || !lastWet)){draw(encoder,buffer,'wet');wetFrames++;}
     lastWet=captureWet;
     return casting;
@@ -3102,6 +3253,8 @@ function createPropViews(device,layoutCode,baseBytes,profile) {
     for(let i=0;i<draws;i++){
       const r=rows[i];
       if(dynamic!==undefined && r.dynamic!==dynamic)continue;
+      if(mode==='mirror' && r.box && (words[7] || words[11] || words[15]) &&
+         outsideView(words,bufferPanels,32*words[3],r.box,r.data))continue;
       if((under && !r.under) || (mode==='fixed' && r.moving) || (mode==='moving' && !r.moving))continue;
       if(voxel){volumeDraws++;volumeVertices+=3*r.count;}
       if(shadow){shadowDraws++;shadowVertices+=r.count;}

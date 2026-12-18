@@ -188,11 +188,13 @@ export function foldToksvigRoughnessScalar(baseRoughness, nAvgLen, spread = 1) {
 
 /**
  * Folds sub-texel normal-map variance from `normalBase` into glTF metallic-roughness
- * mips `1..N` (Green channel), leaving mip 0 and flat-normal maps bit-identical.
+ * mips `1..N`, leaving mip 0 and flat-normal maps bit-identical. When the
+ * owner proves alpha is opaque and unused, store 1 - variance^(1/4) there
+ * so a draw can apply the material factor to the original green first.
  * Two-channel normals store tangent XY and imply a positive Z hemisphere.
  */
 export function foldToksvigNormalVarianceMips(normalBase, roughnessBase, {
-  wrapX = true, wrapY = true, directional = false,
+  wrapX = true, wrapY = true, directional = false, separateVariance = false,
 } = {}) {
   const levels = generateKaiserMipChain(roughnessBase, { isSrgb: false, wrapX, wrapY });
   const nw = normalBase.width;
@@ -267,6 +269,10 @@ export function foldToksvigNormalVarianceMips(normalBase, roughnessBase, {
           spread -= 0.75 * Math.min(1, gap2 / (1 - avgLen * avgLen) ** 2);
         }
         const idx = (y * mw + x) * 4;
+        if (separateVariance) {
+          mip.data[idx + 3] = 255 - roundU8(foldToksvigRoughnessScalar(0, avgLen, spread));
+          continue;
+        }
         const rU8 = mip.data[idx + 1];
         const folded = roundU8(foldToksvigRoughnessScalar(rU8 / 255, avgLen, spread));
         mip.data[idx + 1] = Math.max(rU8, folded);

@@ -258,6 +258,20 @@ export async function runThreeTextureSceneChecks(device,T){
         rg.image.data.set(xy);rg.needsUpdate=true;orm.needsUpdate=true;
         pool.update([orm,rg]);
         await check(orm,1,[76,152,193,255],'RG8 Kaiser roughness');
+        hints.set(orm,{kind:'toksvig-roughness',normalTexture:rg,separateVariance:true});
+        rg.needsUpdate=true;orm.needsUpdate=true;
+        pool.update([orm,rg]);
+        const paired=pool.binding(orm);
+        if(paired.roughnessMode!==2)throw Error('missing independent variance');
+        await check(orm,0,[76,40,193,255],'untouched opaque base');
+        await check(orm,1,[76,40,193,103],'independent Kaiser variance');
+        rg.image.data.fill(128);rg.needsUpdate=true;pool.update([rg,orm]);
+        await check(orm,1,[76,40,193,255],'normal-only variance reset');
+        rg.image.data.set(xy);rg.needsUpdate=true;pool.update([rg,orm]);
+        await check(orm,1,[76,40,193,103],'resident RG variance');
+        hints.set(orm,null);pool.update([orm,rg]);
+        if(paired.roughnessMode!==0)throw Error('stale independent variance');
+        await check(orm,1,[76,40,193,255],'alias restores ordinary alpha');
         rg.flipY=true;rg.needsUpdate=true;
         const mixed=decoded(()=>[48,40,23,255]);
         hints.set(mixed,{kind:'toksvig-roughness',normalTexture:rg});
@@ -279,7 +293,7 @@ export async function runThreeTextureSceneChecks(device,T){
         const grooves=texture(Array.from({length:8},(_,i)=>i%2?[95,127,250,255]:[160,128,250,255]).flat(),4,2);
         for(const t of [striped,grooves]){t.generateMipmaps=true;t.minFilter=T.LinearMipmapLinearFilter;}
         hints.set(grooves,{kind:'normal'});
-        hints.set(striped,{kind:'toksvig-roughness',normalTexture:grooves});
+        hints.set(striped,{kind:'toksvig-roughness',normalTexture:grooves,separateVariance:true});
         pool.prepare([striped,grooves]);
         await check(striped,1,[240,93,15,171],'Kaiser packed edge with grooves');
         for(let i=0;i<8;i++)grooves.image.data.set([128,128,255,255],i*4);
@@ -290,6 +304,39 @@ export async function runThreeTextureSceneChecks(device,T){
         await check(striped,1,[17,40,162,201],'new packed upload replaces every channel');
         await pool.whenIdle();
       }finally{pool.dispose();}
+    }
+    // Equivalent source factors must give the same minified highlight.
+    // Reuse a live pair across factor edits without re-uploading the normals.
+    for(const packed of [true,false]){
+      const n=packed?new T.DataTexture(Uint8Array.of(204,128,51,127,204,128,51,127),2,2,T.RGFormat):
+        texture([204,128,230,255,51,127,230,255,204,128,230,255,51,127,230,255],2,2);
+      const orm=texture([0,64,0,255,0,64,0,255,0,64,0,255,0,64,0,255],2,2);
+      for(const t of [n,orm]){
+        t.generateMipmaps=true;t.minFilter=T.LinearMipmapLinearFilter;
+        t.wrapS=t.wrapT=T.RepeatWrapping;t.repeat.set(256,256);t.needsUpdate=true;
+      }
+      const lit=new T.Scene(),light=new T.DirectionalLight(0xffffff,6);
+      light.position.z=1;light.position.y=0;
+      const m=new T.MeshStandardMaterial({color:0x111111,normalMap:n,roughnessMap:orm,metalnessMap:packed?orm:null});
+      lit.add(light,new T.Mesh(mesh.geometry,m));
+      bridge=await createGpuThreeScene(device,lit,{three:T,texture:{visualConditioning:true},
+        renderer:{depthFormat:'depth32float',visualQuality:{forwardStudio:true,specularAA:'kaplanyan-hill'}}});
+      const sample=async()=>{
+        bridge.render(camera,frame);await bridge.whenIdle();
+        return (await image())[(32*64+32)*4];
+      };
+      const reference=await sample();
+      for(let i=1;i<16;i+=4)orm.image.data[i]=255;
+      orm.needsUpdate=true;m.roughness=64/255;
+      const scaled=await sample();
+      m.roughness=1;
+      const matte=await sample();
+      m.roughness=64/255;m.normalScale.set(0,0);
+      const flat=await sample();
+      if(reference<=matte || flat<=reference || Math.abs(reference-scaled)>1)
+        throw Error('material variance '+JSON.stringify({packed,reference,scaled,matte,flat}));
+      results.push({name:packed?'RG shared variance':'RGB shared variance',reference,scaled,matte,flat});
+      bridge.dispose();bridge=null;
     }
     if(errors.length)throw Error(errors.join('\n'));
     return {status:'passed',execution:'actual WebGPU source texture pixels',results,performanceClaim:false};

@@ -1235,6 +1235,7 @@ function surfaceShader(
   const finishNormal = flat ? "flat_normal" : "unit_vector(input.normal)";
   // Reconstructing Z from XY discards the filtered vector length.
   const mipVariance = lit && studio && normalMapped && !packedNormalMap && useKaplanyanAA;
+  const pairedVariance = lit && studio && normalMapped && useKaplanyanAA && (mapMask & (2 | (1 << 12)));
   // Independent PBR/specular maps must fit with coating/opacity maps, fog and
   // batched draw indices. Pack pairs of UVs into vec4
   // varyings in this profile, without changing the legacy shader interfaces.
@@ -1963,6 +1964,7 @@ ${(() => {
   ${roomLighting?.glazing ? "let air = sun_filter(input.world, lighting.camera, input.position.xy);" : ""}
   ${roomLighting?.water ? "water_pixel = mat2x3f(dpdx(input.world),dpdy(input.world));" : ""}
   ${roomLighting && lit && !flat ? "normal_spread = max(length(dpdx(input.normal)),length(dpdy(input.normal)));" : ""}
+  ${roomLighting && lit && normalMapped ? "perturbed_normal = true;" : ""}
   ${mipVariance ? `let bump_pixels = fwidth(${coordinates(2)}) * vec2f(textureDimensions(normal_map_texture));` : ""}
   // Sample every map before discard or nonuniform lighting flow: implicit
   // derivatives must be evaluated in uniform control flow.
@@ -1991,6 +1993,7 @@ ${(() => {
     draw_info.emission_roughness.w, draw_info.options.w,
     ${exterior ? "panel.w < 0.0 && " : ""}draw_info.options.z == 2.0 && draw_info.options.y <= 0.0 && all(draw_info.emission_roughness.rgb == vec3f(0)));` : ""}
   ${exterior ? "if(panel.w>=0.0){finish=panel;}" : ""}
+  ${roomLighting && (solidFinish || deriveFinish) ? "perturbed_normal = any(fwidth(finish.xyz)>vec3f(0));" : ""}
   ${toon || matcap ? "// Generated-map derivatives/samples run before alpha discard, including instanced MASK draws." : alphaDiscardCode}
   ${
     lit
@@ -2049,9 +2052,17 @@ ${(() => {
     normal=box_finish(i32(draw_info.world_from_local[0].w), input.world, normal);
   }` : ""}
   ${threeLights && !phong && !toon ? "let source_roughness" : useKaplanyanAA ? "let source_roughness" : "let roughness"} = ${deriveFinish || solidFinish ? "finish.w" : "draw_info.emission_roughness.w"} ${!phong && !toon && mapMask & 2 ? "* metallic_roughness_texel.g" : mapMask & (1 << 12) ? "* roughness_texel.g" : ""};${useKaplanyanAA ? `
-  ${mipVariance ? `let source_alpha = source_roughness * source_roughness;
-  let mip_roughness = sqrt(sqrt(min(1.0,source_alpha*source_alpha+min(0.15,0.24*slope_variance))));` : ""}
-  let roughness = select(source_roughness, max(f3d_kaplanyan_hill_roughness(max(${mipVariance?"mip_roughness":"source_roughness"}, 0.045), normal, ${specAAVariance}, ${specAAThreshold}), 0.045), draw_info.options.z == 2.0);` : threeLights && !phong && !toon ? `
+  ${mipVariance || pairedVariance ? `let source_alpha = source_roughness * source_roughness;
+  var extra_variance = ${mipVariance ? "min(0.15,0.24*slope_variance)" : "0.0"};${pairedVariance ? `
+  // Mode 1 already folds the variance into green. Mode 2 retains authored
+  // green and adds the variance after multiplication by material roughness.
+  if(draw_info.normal_from_local.pad1>0.0){
+    let width=1.0-${mapMask & 2 ? "metallic_roughness" : "roughness"}_texel.a;
+    let variance_alpha=width*width;
+    extra_variance=select(0.0,variance_alpha*variance_alpha,draw_info.normal_from_local.pad1==2.0);
+  }` : ""}
+  let mip_roughness = sqrt(sqrt(min(1.0,source_alpha*source_alpha+extra_variance)));` : ""}
+  let roughness = select(source_roughness, max(f3d_kaplanyan_hill_roughness(max(${mipVariance || pairedVariance?"mip_roughness":"source_roughness"}, 0.045), normal, ${specAAVariance}, ${specAAThreshold}), 0.045), draw_info.options.z == 2.0);` : threeLights && !phong && !toon ? `
   // r186 getRoughness: max(roughness, 0.0525) + geometry roughness, clamped to
   // one. Geometry roughness uses world-space (not view-space) normal
   // derivatives here: equal footprint, but the per-axis maximum can differ.
@@ -4745,6 +4756,8 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
           // Phong stores specular G at 55. Its normal-mapped draws can use
           // affine word 43 instead, since only unmapped panels need it.
           if (record.mapMask & 4) staged[offset + (record.mode === 3 ? 43 : 55)] = normalScaleY;
+          if (visualQuality?.forwardStudio && record.mode === 2 && (record.mapMask & 4))
+            staged[offset + 59] = input.source?.desc?.[0]?.roughnessBinding?.roughnessMode ?? 0;
           if (record.mapMask & 16) {
             const strength = finite(
               input.occlusionStrength ?? record.occlusionStrength,

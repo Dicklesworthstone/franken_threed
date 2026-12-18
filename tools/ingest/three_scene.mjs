@@ -702,6 +702,8 @@ export async function createGpuThreeScene(device,scene,{
   let waterTransmission=null;
   let opaqueTransmission=null;
   const conditioningHints=textureOptions.visualConditioning===true?new Map():null;
+  const separateVariance=!!conditioningHints && renderOptions.visualQuality?.forwardStudio===true &&
+    renderOptions.visualQuality.specularAA==='kaplanyan-hill' && !renderOptions.mrtGbuffer;
   // One Source can back several public maps. Incompatible uses must agree
   // on ordinary mip generation, regardless of material traversal order.
   const conditioningSources=conditioningHints&&new Map();
@@ -733,7 +735,7 @@ export async function createGpuThreeScene(device,scene,{
     // The upload owner checks the actual sampled orientations and mip chains.
     const paired=m.roughnessMap?.isTexture&&normal?.isTexture&&
       m.normalMapType===three.TangentSpaceNormalMap&&Math.abs(m.normalScale?.x)===1&&Math.abs(m.normalScale?.y)===1;
-    registerConditioningUse(m.roughnessMap,paired?{kind:'toksvig-roughness',normalTexture:normal}:null);
+    registerConditioningUse(m.roughnessMap,paired?{kind:'toksvig-roughness',normalTexture:normal,separateVariance}:null);
     registerConditioningUse(normal,paired?{kind:'normal'}:null);
     if(m.metalnessMap!==m.roughnessMap)registerConditioningUse(m.metalnessMap,null);
     for(const [name] of MAPS)if(name!=='map'&&name!=='normalMap'&&
@@ -1639,6 +1641,12 @@ export async function createGpuThreeScene(device,scene,{
     return plane;
   }
   function programDescription(m,topology,object,direct=null){
+    // Source programs expect conventional mip channels, even when a core
+    // draw in the same scene would understand independent normal variance.
+    if(separateVariance && m.roughnessMap){
+      const hint=conditioningHints.get(m.roughnessMap);
+      if(hint)hint.separateVariance=false;
+    }
     if(!programRoute())fail('MATERIAL',`Unsupported source material: ${m?.type}`);
     if(!object)fail('MATERIAL','Program materials need their object for program assembly');
     // The program owner already collected the visible lights for this
@@ -1933,11 +1941,12 @@ export async function createGpuThreeScene(device,scene,{
         }
       }
     }
-    let transform=null,mapChannels,mapTransforms;const textureKey=[];
+    let transform=null,mapChannels,mapTransforms,roughnessBinding;const textureKey=[];
     function texture(t,field){
       const generated=field==='matcapTexture';
       if(!(t instanceof three.Texture)||t.isCubeTexture||(t.isCompressedTexture===true&&!t.isCompressedArrayTexture&&Array.isArray(t.image))||t.isVideoTexture||(!generated&&!textureTransforms&&t.channel!==0))fail('TEXTURE','Expected a current, ordinary UV0 texture binding');
       const binding=textureBinding(t);
+      if(separateVariance && t===m.roughnessMap && !textures.has(t))roughnessBinding=binding;
       if(binding.sampleType&&binding.sampleType!=='float')fail('TEXTURE','Unfilterable float textures need the program route');
       options[field]={view:binding.view,sampler:binding.sampler};textureKey.push(field,t,binding.view,binding.sampler);
       if(textureTransforms&&field!=='gradientTexture'){
@@ -2031,7 +2040,7 @@ export async function createGpuThreeScene(device,scene,{
       const structural=layout?layout.structural:[epoch,shading,topology,side,config.vertexColors,config.flatShading,config.alphaMode,config.alphaTest,!!coat,
         config.depthTest,config.depthWrite,config.depthCompare,config.colorWrite,raster.key,...(hashedAlphaKind?[hashedAlphaKind]:[]),...(shadowEnabled?[m.shadowSide??null]:[]),...textureKey];
       if(ordinary&&!layout)opaqueLayouts.set(shading,{config,structural});
-      return {options:config,values,structural,clipped,coat,hashedAlphaKind,finish,paving,exterior,glazing,repeated,backlit,...(fogEnabled?{receiveFog:m.fog}:{})};
+      return {options:config,values,structural,clipped,coat,hashedAlphaKind,finish,paving,exterior,glazing,repeated,backlit,roughnessBinding,...(fogEnabled?{receiveFog:m.fog}:{})};
     });
   }
   // Derived wireframe geometries share the source attributes; only the edge

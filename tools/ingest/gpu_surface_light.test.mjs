@@ -238,17 +238,64 @@ test('lighting follows chart aspect and area, retaining the budget after a resiz
 
 // Record production command selection separately from the hardware readbacks below.
 function roomCommands(){
-  const device=geometryDevice(),calls=[],scissors=[];
+  const device=geometryDevice(),calls=[],scissors=[],reflected=[];
   const pipeline=({compute})=>({entry:compute?.entryPoint,getBindGroupLayout(){}});
   Object.assign(device,{createComputePipeline:pipeline,createRenderPipeline:pipeline,
     createTexture:()=>({createView:()=>({}),destroy(){}}),createSampler:()=>({})});
   const encoder={beginComputePass:()=>({setPipeline(p){calls.push(p.entry);},setBindGroup(){},dispatchWorkgroups(){},end(){}}),
     beginRenderPass({label}){
       calls.push(label);
-      return {setScissorRect(...box){scissors.push(box);},setPipeline(){},setBindGroup(){},setVertexBuffer(){},draw(){},end(){}};
+      return {setScissorRect(...box){scissors.push(box);},setPipeline(){},setBindGroup(){},setVertexBuffer(){},setIndexBuffer(){},
+        drawIndexed(count,instances,first,base,slot){if(label==='F3D mirrored props')reflected.push(slot);},
+        draw(){},end(){}};
     }};
-  return {device,calls,scissors,encoder};
+  return {device,calls,scissors,encoder,reflected};
 }
+
+test('virtual camera uses uploaded bounds while underwater capture follows the pool alone',t=>{
+  const {device,encoder,calls,reflected}=roomCommands(),{floor,wall}=interior(THREE);
+  encoder.copyTextureToBuffer=()=>{};
+  const pool=floor.clone();
+  pool.material=new THREE.MeshStandardMaterial({transparent:true,opacity:.6});
+  pool.name='Water';pool.position.y=1;pool.updateMatrixWorld();
+  const owner=createSurfaceLight(device,{water:true});
+  owner.allocate(x=>x);
+  const prop=new THREE.Mesh(new THREE.BoxGeometry(.5,.5,.5),new THREE.MeshStandardMaterial());
+  const gpu=createGpuBufferGeometry(device,prop.geometry);
+  t.after(()=>gpu.dispose());
+  const camera=new THREE.PerspectiveCamera(60,1,.1,50);
+  camera.position.set(0,3,5);
+  function view(aim=1,tint=1){
+    calls.length=reflected.length=0;
+    camera.lookAt(0,aim,0);camera.updateMatrixWorld();
+    owner.update([floor,wall,pool],[],camera.position.toArray(),null,1);
+    gpu.update();
+    const g=bufferGeometrySnapshot(gpu,device);
+    for(const [x,y] of [[50,1],[0,2],[0,.25]]){
+      const m=new THREE.Matrix4().makeTranslation(x,y,0);
+      owner.collect({...g,first:0,count:g.indexCount},prop,g,m.elements,[tint,1,1,1]);
+    }
+    owner.encode(encoder,new THREE.Matrix4().multiplyMatrices(camera.projectionMatrix,camera.matrixWorldInverse).elements);
+    return calls.includes('F3D refracted props');
+  }
+  assert.equal(view(),true);
+  assert.deepEqual(reflected,[1],'an off-axis prop and a submerged prop are absent, with slot one intact');
+  assert.equal(view(80,.5),false);
+  assert.ok(calls.includes('F3D mirrored props'),'the deck still gets a mirror');
+  assert.equal(view(1,.5),true,'return after an unseen tint edit');
+  assert.equal(view(1,.5),false);
+  const position=prop.geometry.attributes.position;
+  for(let i=0;i<position.count;i++)position.setX(i,position.getX(i)-50);
+  view(.9,.5);
+  assert.deepEqual(reflected,[1],'CPU edits alone do not move reflected bounds');
+  position.needsUpdate=true;
+  view(.9,.5);
+  assert.deepEqual(reflected,[0],'a resident position revision replaces cached bounds');
+  camera.setViewOffset(1000,1000,4000,0,1000,1000);
+  assert.equal(view(),false);
+  camera.clearViewOffset();
+  assert.equal(view(),true);
+});
 
 test('the forward draw bounds polish only for uniform uploaded normals without procedural grain',async t=>{
   const {device}=roomCommands(),{floor}=interior(THREE);
@@ -1039,6 +1086,27 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU lamp gain keeps panel energy i
           let n=vec3f(sin(tilt),0,cos(tilt));
           sweep[i]=1.0+lamp_tilt(vec4f(1,0,0,packed),n,vec3f(0,0,1),1).r;
         }
+        @compute @workgroup_size(24) fn horizon(@builtin(local_invocation_index) j:u32){
+          if(j==0u){
+            let c=room.charts[0];
+            let i=chart_index(c,c.xy/2u);
+            out[0]=room.panelFlux[i];
+            var both=0.0;
+            for(var k=0u;k<ROOM_LOBES;k+=6u){
+              both=max(both,min(room.panelAxes[k+2u].r,room.panelAxes[k+3u].r));
+            }
+            out[1]=vec4f(both,0,0,0);
+          }
+          let k=probe_index(probe_coord(vec3f(0)));
+          var n=vec3f(0);
+          n[j%3u]=select(1.0,-1.0,(j&1u)!=0u);
+          if(j>=18u){n[(j+1u)%3u]=0.01;}
+          let f=vec3f(f32(j%2u),0.37,f32(j/6u)/3.0);
+          let fast=probe_diffuse(k,f,n);
+          let full=probe_reflection(k,f,n);
+          sweep[j]=length(fast-full);
+          sweep[j+24u]=length(full);
+        }
         @compute @workgroup_size(1) fn sample_room(){
           if(room.cone.w<0.0 && room.cone.w>=-1.0){
             // Cross the cone one unit down its axis, then miss it by a full radius.
@@ -1066,7 +1134,6 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU lamp gain keeps panel energy i
       encoder.copyBufferToBuffer(sweep,0,results,0,size);device.queue.submit([encoder.finish()]);
       await results.mapAsync(1);
       const values=Array.from(new Float32Array(results.getMappedRange()));results.unmap();
-      results.destroy();sweep.destroy();
       const pipe=await device.createComputePipelineAsync({layout:'auto',compute:{module,entryPoint:'sample_room'}});
       const output=device.createBuffer({size:32,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC});
       const read=device.createBuffer({size:32,usage:GPUBufferUsage.MAP_READ|GPUBufferUsage.COPY_DST});
@@ -1156,11 +1223,40 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU lamp gain keeps panel energy i
         if(i)times.push(pair);
       }
       shades.destroy();pixels.destroy();
+      const horizon=await device.createComputePipelineAsync({layout:'auto',compute:{module,entryPoint:'horizon'}});
+      const bind=device.createBindGroup({layout:horizon.getBindGroupLayout(0),entries:[binding,{binding:0,resource:{buffer:output}},{binding:15,resource:{buffer:sweep}}]});
+      const floor=new T.Mesh(new T.PlaneGeometry(2,2),new T.MeshStandardMaterial());
+      floor.rotation.x=-Math.PI/2;floor.updateMatrixWorld();
+      const emitter=new T.Mesh(new T.PlaneGeometry(2,2),new T.MeshStandardMaterial({emissive:0xffffff,emissiveIntensity:20}));
+      const barrier=new T.Mesh(new T.PlaneGeometry(4,2),floor.material);
+      const heights=[];
+      for(const [y,flip,wall] of [[0,1],[0,-1],[1.5,1],[-1.5,1],[0,1,0],[0,1,-.875]]){
+        emitter.position.set(0,y,-2);emitter.scale.x=flip;emitter.updateMatrixWorld();
+        barrier.position.set(0,wall??0,-1);barrier.updateMatrixWorld();
+        owner.update(wall===undefined?[floor,emitter]:[floor,emitter,barrier],[],[0,2,5]);
+        const enc=device.createCommandEncoder();owner.encode(enc);
+        const pass=enc.beginComputePass();
+        pass.setPipeline(horizon);pass.setBindGroup(0,bind);pass.dispatchWorkgroups(1);pass.end();
+        enc.copyBufferToBuffer(output,0,results,0,32);
+        enc.copyBufferToBuffer(sweep,0,results,32,48*4);device.queue.submit([enc.finish()]);
+        await results.mapAsync(1);
+        const data=new Float32Array(results.getMappedRange());
+        heights.push([data[0],data[4],Math.max(...data.subarray(8,32)),Math.max(...data.subarray(32,56))]);
+        results.unmap();
+      }
+      results.destroy();sweep.destroy();
       output.destroy();read.destroy();binding.resource.buffer.destroy();
-      return {pairs,values,changed,bad,times,narrow,oblique};
+      return {pairs,values,changed,bad,times,narrow,oblique,heights};
     }`);
     assert.ok(result.ok,result.error);
     const {pairs,values,changed,bad,times,narrow}=result.result;
+    const [[partial,both],[flipped],[above],[below],[hidden],[low]]=result.result.heights;
+    assert.ok(result.result.heights.some(row=>row[3]>0));
+    assert.ok(result.result.heights.every(row=>row[2]<1e-6),'axis and oblique probe samples match the full filter '+JSON.stringify(result.result.heights));
+    assert.ok(partial>0 && above>partial && both>0,JSON.stringify(result.result.heights));
+    assert.ok(Math.abs(partial-flipped)<1e-5);
+    assert.deepEqual([below,hidden],[0,0]);
+    assert.ok(low>0,'the center can be occluded while the upper half is visible');
     const [crossing,miss,penumbra,axis]=narrow;
     const [bounce,area]=result.result.oblique;
     assert.ok(area>0 && Math.abs(bounce-40*Math.SQRT2/Math.PI)<.01, JSON.stringify({bounce,area}));
