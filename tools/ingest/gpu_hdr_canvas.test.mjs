@@ -627,6 +627,14 @@ test('forward exposure follows presented camera snapshots across cuts and smooth
   present(view(a), 0, 'offscreen and failed draws leave the last view intact');
   present(view(b), 1, 'new camera at identical pose');
   present(view(b), 0, 'same view');
+  const rolled = view(b);
+  rolled.camera.matrixWorld.elements.splice(0, 8, 0, 1, 0, 0, -1, 0, 0, 0);
+  present(rolled, 1, 'quarter roll at the same position and heading');
+  present(rolled, 0, 'settled roll');
+  rolled.camera.projectionMatrix.elements[8] = 1;
+  present(rolled, 1, 'shift to a different tile');
+  present(rolled, 0, 'same tile');
+  present(view(b), 1, 'return to the original view');
   present(view(b, 8), 1, 'teleport');
   present(view(b, 8, 1.5), 1, 'turn');
   present(view(b, 8, 1.5, 4), 1, 'perspective zoom');

@@ -618,7 +618,20 @@ export function captureVisualCameraHistory(camera, identity, pm, mw, previous, n
   const fx = valid ? -mw[8] / len : 0;
   const fy = valid ? -mw[9] / len : 0;
   const fz = valid ? -mw[10] / len : -1;
-  const lens = Number.isFinite(pm?.[5]) ? Math.abs(pm[5]) : 0;
+  // A roll leaves the forward vector unchanged. Use the same normalized
+  // up axis for cut detection and the shading basis.
+  const upLen = hasMw ? Math.hypot(mw[4], mw[5], mw[6]) : 0;
+  const validUp = Number.isFinite(upLen) && upLen > 1e-6;
+  const ux = validUp ? mw[4] / upLen : 0;
+  const uy = validUp ? mw[5] / upLen : 1;
+  const uz = validUp ? mw[6] / upLen : 0;
+  // setViewOffset can change the actual frustum without changing the
+  // nominal FOV. One NDC unit shifts the picture by half a frame.
+  const scaleX = Number.isFinite(pm?.[0]) ? pm[0] : 0;
+  const scaleY = Number.isFinite(pm?.[5]) ? pm[5] : 0;
+  const centerX = pm?.[orthographic ? 12 : 8] ?? 0;
+  const centerY = pm?.[orthographic ? 13 : 9] ?? 0;
+  const lens = Math.abs(scaleY);
   let fovYRadians = Math.PI / 3;
   if (!orthographic && camera) {
     const hasLens = lens > 1e-5;
@@ -633,7 +646,6 @@ export function captureVisualCameraHistory(camera, identity, pm, mw, previous, n
     }
   }
   fovYRadians = Math.max(0.05, Math.min(Math.PI - 0.05, fovYRadians));
-  const orthoScale = orthographic ? lens : 0;
   // Five world units can be a single orbit step in a large scene. Estimate
   // half a frame of travel at the logarithmic midpoint of the clip range.
   // Orthographic view height is independent of depth. Partial cameras
@@ -646,21 +658,26 @@ export function captureVisualCameraHistory(camera, identity, pm, mw, previous, n
     Math.abs(previous.near - near) / Math.max(near, 1e-4) > 0.05 ||
     Math.abs(previous.far - far) / Math.max(far, 1e-4) > 0.05 ||
     Math.abs(previous.fovYRadians - fovYRadians) > 0.05 ||
-    (orthographic && Math.abs(previous.orthoScale - orthoScale) > 0.05 * orthoScale) ||
+    Math.abs(previous.scaleX - scaleX) > 0.05 * Math.abs(scaleX) ||
+    Math.abs(previous.scaleY - scaleY) > 0.05 * lens ||
+    Math.abs(previous.centerX - centerX) >= 1 || Math.abs(previous.centerY - centerY) >= 1 ||
     (hasMw && previous.hasMw && (
       ((px - previous.px) ** 2 + (py - previous.py) ** 2 + (pz - previous.pz) ** 2) *
         (useLens ? lens * lens : 1) > jumpSquared ||
-      fx * previous.fx + fy * previous.fy + fz * previous.fz < 0.7));
+      fx * previous.fx + fy * previous.fy + fz * previous.fz < 0.7 ||
+      ux * previous.ux + uy * previous.uy + uz * previous.uz < 0.7));
   next.initialized = true;
   next.camera = identity;
   next.orthographic = orthographic;
-  next.orthoScale = orthoScale;
+  next.scaleX = scaleX; next.scaleY = scaleY;
+  next.centerX = centerX; next.centerY = centerY;
   next.near = near;
   next.far = far;
   next.fovYRadians = fovYRadians;
   next.hasMw = hasMw;
   next.px = px; next.py = py; next.pz = pz;
   next.fx = fx; next.fy = fy; next.fz = fz;
+  next.ux = ux; next.uy = uy; next.uz = uz;
   return cut;
 }
 
@@ -695,7 +712,7 @@ export function extractVisualCameraAndLightParams(input, prevState = null) {
   const cameraCut = captureVisualCameraHistory(camera, input?.visualCamera ?? camera, pm, mw, prevState, pose);
   const resetHistory = tracked && (cameraCut || prevState.scene !== pose.scene ||
     prevState.layers !== pose.layers || !sameVisualSelection(prevState.selection, selection));
-  const {orthographic, near, far, fovYRadians, hasMw, fx, fy, fz} = pose;
+  const {orthographic, near, far, fovYRadians, hasMw, fx, fy, fz, ux, uy, uz} = pose;
 
   let orthoHalfWidth = 1.0;
   let orthoHalfHeight = 1.0;
@@ -796,15 +813,10 @@ export function extractVisualCameraAndLightParams(input, prevState = null) {
   }
 
   const rawRightLen = hasMw ? Math.hypot(mw[0], mw[1], mw[2]) : 0;
-  const rawUpLen = hasMw ? Math.hypot(mw[4], mw[5], mw[6]) : 0;
   const validRight = Number.isFinite(rawRightLen) && rawRightLen > 1e-6;
-  const validUp = Number.isFinite(rawUpLen) && rawUpLen > 1e-6;
   const rx = validRight ? mw[0] / rawRightLen : 1;
   const ry = validRight ? mw[1] / rawRightLen : 0;
   const rz = validRight ? mw[2] / rawRightLen : 0;
-  const ux = validUp ? mw[4] / rawUpLen : 0;
-  const uy = validUp ? mw[5] / rawUpLen : 1;
-  const uz = validUp ? mw[6] / rawUpLen : 0;
 
   let prevClipFromCurView = null;
   const mwiCam = camera?.matrixWorldInverse?.elements;

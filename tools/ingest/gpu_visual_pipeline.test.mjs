@@ -1781,6 +1781,44 @@ test('extractVisualCameraAndLightParams resets on accepted visibility changes ev
   assert.equal(cut([1, 4]), false);
 });
 
+test('camera history distinguishes a smooth roll or crop from a new view on the same camera', async () => {
+  const {PerspectiveCamera, OrthographicCamera} = await import('../../upstream/three.js/build/three.core.js');
+  for (const camera of [new PerspectiveCamera(50, 2, 0.1, 100), new OrthographicCamera(-2, 2, 1, -1)]) {
+    const state = {};
+    const view = (cut, reproject) => {
+      camera.updateMatrixWorld();
+      const input = {camera: camera.clone(), visualCamera: camera};
+      const result = extractVisualCameraAndLightParams(input, state);
+      assert.equal(result.resetHistory, cut, camera.type);
+      assert.equal(result.prevClipFromCurView !== null, reproject, camera.type);
+    };
+    view(true, false);
+    camera.rotateZ(0.03);
+    view(false, true);
+    camera.rotateZ(Math.PI / 2);
+    view(true, false);
+    view(false, false);
+    camera.rotateZ(-0.02);
+    view(false, true);
+    camera.setViewOffset(800, 400, 0, 0, 400, 200);
+    view(true, false);
+    camera.setViewOffset(800, 400, 0.25, 0.25, 400, 200);
+    view(false, true);
+    camera.setViewOffset(800, 400, 400, 0.25, 400, 200);
+    view(true, false);
+    camera.setViewOffset(800, 400, 400, 200, 400, 200);
+    view(true, false);
+    view(false, false);
+    camera.clearViewOffset();
+    view(true, false);
+    if (camera.isPerspectiveCamera) camera.aspect *= 2;
+    else { camera.left *= 2; camera.right *= 2; }
+    camera.updateProjectionMatrix();
+    view(true, false);
+    view(false, false);
+  }
+});
+
 test('extractVisualCameraAndLightParams extracts exact Perspective/Ortho projection, view-space DirectionalLight, and TAA camera-cut resetHistory', () => {
   const state = {initialized: false};
   const camA = {

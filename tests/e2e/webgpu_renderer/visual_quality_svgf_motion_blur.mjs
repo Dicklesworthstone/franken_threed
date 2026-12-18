@@ -8,6 +8,7 @@
  *        cleanly PAST its silhouette over the background (unlike naive per-pixel blur!).
  *      - Distant stationary tiles early-out uniformly (`staticCornerMaxDiff <= 1`).
  *   3. Parity isolation: `parityMaxPixelDiff === 0`, 0 GPU errors.
+ *   4. Native-scale walking robot: cuts on one camera match a fresh camera.
  *
  * Usage:
  *   node tests/e2e/webgpu_renderer/visual_quality_svgf_motion_blur.mjs [chrome|safari]
@@ -58,6 +59,7 @@ const PAGE_HTML = `<!doctype html>
 </script>
 <script type="module">
 import * as THREE from 'three';
+import { GLTFLoader } from '/upstream/three.js/examples/jsm/loaders/GLTFLoader.js';
 import { createWebGPURendererClass } from '/tools/ingest/three_renderer.mjs';
 
 const W = 256, H = 144;
@@ -352,7 +354,53 @@ async function run() {
     parityMaxPixelDiff = maxD;
   }
 
-  const report = { ok: true, gpuErrors, svgfPan, motionBlurTest, parityMaxPixelDiff };
+  // Render identical walking poses twice. Only the reference replaces
+  // the camera on each hard cut. Keep jitter and animation in lockstep.
+  const robotCuts = [];
+  {
+    const {scene, animations} = await new GLTFLoader().loadAsync('/upstream/three.js/examples/models/gltf/RobotExpressive/RobotExpressive.glb');
+    const mixer = new THREE.AnimationMixer(scene);
+    mixer.clipAction(THREE.AnimationClip.findByName(animations, 'Walking')).play();
+    scene.background = new THREE.Color(0x292e39);
+    const key = new THREE.DirectionalLight(0xfff8e0, 2.5);
+    key.position.set(4, 5, 2);
+    scene.add(key, new THREE.HemisphereLight(0xfffaff, 0x888888, 1));
+    const R = createWebGPURendererClass(THREE, {visualPreset: 'studio', renderScale: 1, motionBlur: 0.85, idleRefine: false});
+    async function walk(fresh) {
+      const canvas = document.createElement('canvas'), renderer = new R({canvas, antialias: false});
+      renderer.setSize(W, H, false);
+      await renderer.init();
+      renderer._device.addEventListener('uncapturederror', e => gpuErrors.push('robot: ' + e.error.message));
+      const cap = attachSwapchainCapture(canvas, renderer._device, W, H);
+      let camera = new THREE.PerspectiveCamera(45, W / H, 0.1, 100);
+      camera.position.set(0, 2.2, 7.6);
+      const frames = [];
+      try {
+        for (let i = 0; i < 10; i++) {
+          mixer.setTime(i / 30);
+          if (i === 2) camera.rotateZ(0.035);
+          if (i === 3) camera.rotateZ(Math.PI / 2);
+          if (i === 5 || i === 6) camera.setViewOffset(2 * W, H, i === 5 ? 0 : W, 0, W, H);
+          if (i === 8) camera.clearViewOffset();
+          if (i === 9) { camera.aspect *= 0.5; camera.updateProjectionMatrix(); }
+          if (fresh && [3, 5, 6, 8, 9].includes(i)) camera = camera.clone();
+          frames.push(await cap.captureFrame(() => renderer.renderAsync(scene, camera)));
+          if (!renderer.info.f3d.nativeDrawCalls) throw new Error('No native robot draws on frame ' + i);
+        }
+        return frames;
+      } finally {
+        cap.dispose();
+        await renderer.dispose();
+      }
+    }
+    const actual = await walk(false), reference = await walk(true);
+    for (const [i, frame] of actual.entries()) {
+      let maxDiff = 0;
+      for (let j = 0; j < frame.length; j++) maxDiff = Math.max(maxDiff, Math.abs(frame[j] - reference[i][j]));
+      robotCuts.push(maxDiff);
+    }
+  }
+  const report = { ok: true, gpuErrors, svgfPan, motionBlurTest, parityMaxPixelDiff, robotCuts };
   await fetch('/__report', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(report) });
 }
 
@@ -458,6 +506,7 @@ async function main() {
   );
 
   assert.equal(report.motionBlurTest.cutMaxDiff, 0, 'Camera cut must not blur using the previous shot');
+  assert.deepEqual(report.robotCuts, Array(10).fill(0), 'Robot cuts and subsequent motion must match fresh cameras');
 
   // Part 3: Parity isolation
   assert.equal(report.parityMaxPixelDiff, 0);
