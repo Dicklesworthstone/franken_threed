@@ -193,6 +193,44 @@ test('live alpha coverage follows the first visible UNORM8 texel across cutoff c
   }finally{bridge.dispose();}
 });
 
+test('roughness mips follow normal strength without rereading either source',async()=>{
+  const d=textureDevice(),scene=new T.Scene(),normal=make(),rough=make();
+  for(const t of [normal,rough]){t.generateMipmaps=true;t.minFilter=T.LinearMipmapLinearFilter;}
+  normal.image.data.set([255,128,140,255,0,127,140,255,0,127,140,255,255,128,140,255]);
+  rough.image.data.fill(34);
+  const m=new T.MeshStandardMaterial({normalMap:normal,roughnessMap:rough,metalnessMap:rough});
+  scene.add(new T.Mesh(new T.PlaneGeometry(),m));
+  const bridge=await createGpuThreeScene(d,scene,{three:T,texture:{visualConditioning:true}});
+  try{
+    assert.equal(d.textureWrites.at(-1).pixels[1],255);
+    const writes=d.textureWrites.length,passes=d.mipPasses.length;
+    m.normalScale.set(1,-1);await bridge.prepare();
+    assert.equal(d.mipPasses.length,passes,'axis reflection preserves variance');
+    normal.image.data.fill(0);rough.image.data.fill(0);m.normalScale.set(0,0);
+    await bridge.prepare();await bridge.prepare();
+    assert.equal(d.mipPasses.length,passes+1);
+    assert.equal(d.textureWrites.length,writes);
+    m.normalScale.set(.25,1);normal.needsUpdate=true;rough.needsUpdate=true;await bridge.prepare();
+    assert.equal(bridge.diagnostics.textures.conditionedUploads,1,'non-unit strength uses ordinary mips');
+  }finally{bridge.dispose();}
+});
+
+test('cutout filtering skips vertex-modulated alpha and levels hidden by a nonmip sampler',async()=>{
+  const d=textureDevice(),scene=new T.Scene(),map=make(),g=new T.PlaneGeometry();
+  map.generateMipmaps=true;map.minFilter=T.LinearMipmapLinearFilter;
+  g.setAttribute('color',new T.Float32BufferAttribute(Array(16).fill(.5),4));
+  const m=new T.MeshBasicMaterial({map,alphaTest:.5,vertexColors:true});
+  scene.add(new T.Mesh(g,m));
+  const bridge=await createGpuThreeScene(d,scene,{three:T,texture:{visualConditioning:true}});
+  try{
+    assert.equal(bridge.diagnostics.textures.conditionedUploads,0);
+    m.vertexColors=false;map.minFilter=T.LinearFilter;map.needsUpdate=true;await bridge.prepare();
+    assert.equal(bridge.diagnostics.textures.conditionedUploads,0);
+    map.minFilter=T.LinearMipmapLinearFilter;map.needsUpdate=true;await bridge.prepare();
+    assert.equal(bridge.diagnostics.textures.conditionedUploads,1);
+  }finally{bridge.dispose();}
+});
+
 test('authored mips are uploaded verbatim with no generated replacement levels',()=>{
   const d=textureDevice(),p=pool(d),t=make(4,2);t.minFilter=T.LinearMipmapLinearFilter;
   t.mipmaps=[t.image,{width:2,height:1,data:new Uint8Array(8).fill(88)},{width:1,height:1,data:new Uint8Array(4).fill(99)}];
